@@ -3356,6 +3356,505 @@ unsafe fn score_striped_pssm_i16_wasm_simd128(
     }
 }
 
+/// 32-byte-aligned 16-lane Farrar (2007) striped `i16` profile for true Local Smith–Waterman
+/// Gotoh score-only Pass-1 gating (`query_len <= MAX_I16_SCORE_ONLY_DP_LEN`, `gap_open <= 0`,
+/// `gap_ext <= 0`, saturation guard `>= 30_000` -> `None` for exact `i32` fallback).
+#[derive(Clone, Debug)]
+pub struct StripedLocalSwProfileI16 {
+    query_len: usize,
+    num_segs: usize,
+    /// `Residue::COUNT * num_segs` striped substitution + bias vectors (`i16::MIN` on padding).
+    sub_vecs: Vec<SimdVecI16>,
+    /// Per-segment horizontal first-gap penalties (`g_open(q) + g_ext(q)`; `i16::MIN` on padding).
+    e_open: Vec<SimdVecI16>,
+    /// Per-segment horizontal gap-extension penalties (`g_ext(q)`; `i16::MIN` on padding).
+    e_ext: Vec<SimdVecI16>,
+    /// Per-segment vertical next-row first-gap penalties (`g_open(q+1) + g_ext(q+1)`; `i16::MIN`
+    /// when `q + 1 >= query_len` so padding lanes never receive positive `F`).
+    nf_open: Vec<SimdVecI16>,
+    /// Per-segment vertical next-row extension penalties (`g_ext(q+1)`; `i16::MIN` when `q + 1 >= query_len`).
+    nf_ext: Vec<SimdVecI16>,
+}
+
+impl StripedLocalSwProfileI16 {
+    /// Saturation guard strictly below `i16::MAX - 127` (`32_640`) so any cell approaching `i16`
+    /// overflow triggers an exact `i32` fallback before wrapping or clamping.
+    pub const OVERFLOW_GUARD: i16 = 30_000;
+
+    /// Builds a 16-lane striped `i16` Local SW profile from arbitrary per-column substitution and
+    /// gap-penalty accessors. Returns `None` if `query_len == 0`, `query_len > 1024`, or any
+    /// column violates `gap_open <= 0 && gap_ext <= 0 && gap_open + gap_ext < 0`.
+    #[must_use]
+    pub fn try_new_from_accessors<'a, R, B, G>(
+        query_len: usize,
+        row_fn: R,
+        bias_fn: B,
+        gap_fn: G,
+    ) -> Option<Self>
+    where
+        R: Fn(usize) -> &'a [i8; Residue::COUNT],
+        B: Fn(usize) -> i8,
+        G: Fn(usize) -> (i16, i16),
+    {
+        if query_len == 0 || query_len > MAX_I16_SCORE_ONLY_DP_LEN {
+            return None;
+        }
+        for q in 0..query_len {
+            let (go, ge) = gap_fn(q);
+            if go > 0 || ge > 0 || go.saturating_add(ge) >= 0 {
+                return None;
+            }
+        }
+        let num_segs = query_len.div_ceil(16);
+        let pad = SimdVecI16([i16::MIN; 16]);
+        let mut sub_vecs = vec![pad; Residue::COUNT * num_segs];
+        let mut e_open = vec![pad; num_segs];
+        let mut e_ext = vec![pad; num_segs];
+        let mut nf_open = vec![pad; num_segs];
+        let mut nf_ext = vec![pad; num_segs];
+
+        for lane in 0..16 {
+            for seg in 0..num_segs {
+                let q = lane * num_segs + seg;
+                if q >= query_len {
+                    continue;
+                }
+                let row = row_fn(q);
+                let q_bias = i16::from(bias_fn(q));
+                for aa in 0..Residue::COUNT {
+                    sub_vecs[aa * num_segs + seg].0[lane] =
+                        i16::from(row[aa]).saturating_add(q_bias);
+                }
+                let (go, ge) = gap_fn(q);
+                e_open[seg].0[lane] = go.saturating_add(ge);
+                e_ext[seg].0[lane] = ge;
+                if q + 1 < query_len {
+                    let (ngo, nge) = gap_fn(q + 1);
+                    nf_open[seg].0[lane] = ngo.saturating_add(nge);
+                    nf_ext[seg].0[lane] = nge;
+                }
+            }
+        }
+
+        Some(Self {
+            query_len,
+            num_segs,
+            sub_vecs,
+            e_open,
+            e_ext,
+            nf_open,
+            nf_ext,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn query_len(&self) -> usize {
+        self.query_len
+    }
+}
+
+#[inline]
+const fn shift_left_1_lane_scalar(v: SimdVecI16, lane0: i16) -> SimdVecI16 {
+    SimdVecI16([
+        lane0, v.0[0], v.0[1], v.0[2], v.0[3], v.0[4], v.0[5], v.0[6], v.0[7], v.0[8], v.0[9],
+        v.0[10], v.0[11], v.0[12], v.0[13], v.0[14],
+    ])
+}
+
+/// Scalar reference for [`StripedLocalSwProfileI16`], returning `None` iff the `i16` saturation
+/// guard (`>= 30_000`) is reached.
+#[must_use]
+pub fn score_striped_local_sw_i16_scalar(
+    profile: &StripedLocalSwProfileI16,
+    target: &[Residue],
+) -> Option<i32> {
+    let num_segs = profile.num_segs;
+    if profile.query_len == 0 || target.is_empty() {
+        return Some(0);
+    }
+    let mut v_h = [SimdVecI16::ZERO; MAX_I16_SCORE_ONLY_DP_LEN / 16];
+    let mut v_e = [SimdVecI16::ZERO; MAX_I16_SCORE_ONLY_DP_LEN / 16];
+    let mut max_score = 0i16;
+
+    for &t_res in target {
+        let sub_row =
+            &profile.sub_vecs[t_res.as_usize() * num_segs..(t_res.as_usize() + 1) * num_segs];
+        let mut v_diag = shift_left_1_lane_scalar(v_h[num_segs - 1], 0);
+        let mut v_f = SimdVecI16::ZERO;
+
+        for seg in 0..num_segs {
+            let h_prev = v_h[seg];
+            let mut e_curr = SimdVecI16::ZERO;
+            let mut h_curr = SimdVecI16::ZERO;
+            let mut f_next = SimdVecI16::ZERO;
+            for lane in 0..16 {
+                let ec = v_e[seg].0[lane]
+                    .saturating_add(profile.e_ext[seg].0[lane])
+                    .max(h_prev.0[lane].saturating_add(profile.e_open[seg].0[lane]))
+                    .max(0);
+                e_curr.0[lane] = ec;
+                let diag = v_diag.0[lane].saturating_add(sub_row[seg].0[lane]);
+                let hc = diag.max(ec).max(v_f.0[lane]);
+                h_curr.0[lane] = hc;
+                max_score = max_score.max(hc);
+                f_next.0[lane] = v_f.0[lane]
+                    .saturating_add(profile.nf_ext[seg].0[lane])
+                    .max(hc.saturating_add(profile.nf_open[seg].0[lane]));
+            }
+            v_e[seg] = e_curr;
+            v_h[seg] = h_curr;
+            v_f = f_next;
+            v_diag = h_prev;
+        }
+
+        v_f = shift_left_1_lane_scalar(v_f, 0);
+        if v_f.0.iter().any(|&x| x > 0) {
+            let mut seg = 0usize;
+            loop {
+                let old_h = v_h[seg];
+                let mut any_gt = false;
+                for lane in 0..16 {
+                    let hc = old_h.0[lane].max(v_f.0[lane]);
+                    v_h[seg].0[lane] = hc;
+                    max_score = max_score.max(hc);
+                    let thresh = old_h.0[lane]
+                        .saturating_add(profile.nf_open[seg].0[lane])
+                        .max(0);
+                    let nf = v_f.0[lane].saturating_add(profile.nf_ext[seg].0[lane]);
+                    v_f.0[lane] = nf;
+                    if nf > thresh {
+                        any_gt = true;
+                    }
+                }
+                if !any_gt {
+                    break;
+                }
+                seg += 1;
+                if seg == num_segs {
+                    seg = 0;
+                    v_f = shift_left_1_lane_scalar(v_f, 0);
+                    if !v_f.0.iter().any(|&x| x > 0) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if max_score >= StripedLocalSwProfileI16::OVERFLOW_GUARD {
+        None
+    } else {
+        Some(i32::from(max_score.max(0)))
+    }
+}
+
+/// Evaluates exact Local Smith–Waterman Gotoh score for [`StripedLocalSwProfileI16`] using
+/// 16-lane `x86_64` `AVX2`, `2 x 8`-lane `aarch64` `NEON`, `2 x 8`-lane `wasm32` `simd128`,
+/// or [`score_striped_local_sw_i16_scalar`]. Returns `None` iff `i16` saturation (`>= 30_000`)
+/// is reached so the caller can fall back to exact `i32`.
+#[inline]
+#[must_use]
+pub fn score_striped_local_sw_i16_simd(
+    profile: &StripedLocalSwProfileI16,
+    target: &[Residue],
+) -> Option<i32> {
+    if profile.query_len == 0 || target.is_empty() {
+        return Some(0);
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: `target_feature = "avx2"` is enabled and `profile.num_segs <= 64`.
+        unsafe { score_striped_local_sw_i16_avx2(profile, target) }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `neon` is enabled on `aarch64` and `profile.num_segs <= 64`.
+        unsafe { score_striped_local_sw_i16_neon(profile, target) }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: `target_feature = "simd128"` is enabled and `profile.num_segs <= 64`.
+        unsafe { score_striped_local_sw_i16_wasm_simd128(profile, target) }
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        score_striped_local_sw_i16_scalar(profile, target)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn eval_local_sw_striped_avx2(
+    profile: &StripedLocalSwProfileI16,
+    target: &[Residue],
+    v_h: &mut [core::arch::x86_64::__m256i],
+    v_e: &mut [core::arch::x86_64::__m256i],
+) -> Option<i32> {
+    use core::arch::x86_64::{
+        _mm256_adds_epi16, _mm256_cmpgt_epi16, _mm256_max_epi16, _mm256_movemask_epi8,
+        _mm256_setzero_si256,
+    };
+    let num_segs = profile.num_segs;
+    // SAFETY: Caller guarantees `v_h.len() == num_segs`, `v_e.len() == num_segs`, and `avx2` is enabled.
+    unsafe {
+        let v_zero = _mm256_setzero_si256();
+        let mut v_max = v_zero;
+        let e_open = &profile.e_open[..num_segs];
+        let e_ext = &profile.e_ext[..num_segs];
+        let nf_open = &profile.nf_open[..num_segs];
+        let nf_ext = &profile.nf_ext[..num_segs];
+
+        for &t_res in target {
+            let aa = t_res.as_usize();
+            let sub_row = &profile.sub_vecs[aa * num_segs..(aa + 1) * num_segs];
+            let mut v_diag = shift_left_1_lane_avx2(v_h[num_segs - 1], 0);
+            let mut v_f = v_zero;
+
+            for seg in 0..num_segs {
+                let h_prev = v_h[seg];
+                let e_curr = _mm256_max_epi16(
+                    _mm256_max_epi16(
+                        _mm256_adds_epi16(v_e[seg], load_avx2_vec(&e_ext[seg])),
+                        _mm256_adds_epi16(h_prev, load_avx2_vec(&e_open[seg])),
+                    ),
+                    v_zero,
+                );
+                v_e[seg] = e_curr;
+                let w_curr = _mm256_max_epi16(
+                    _mm256_adds_epi16(v_diag, load_avx2_vec(&sub_row[seg])),
+                    e_curr,
+                );
+                let h_curr = _mm256_max_epi16(w_curr, v_f);
+                v_h[seg] = h_curr;
+                v_max = _mm256_max_epi16(v_max, h_curr);
+                v_f = _mm256_max_epi16(
+                    _mm256_adds_epi16(v_f, load_avx2_vec(&nf_ext[seg])),
+                    _mm256_adds_epi16(h_curr, load_avx2_vec(&nf_open[seg])),
+                );
+                v_diag = h_prev;
+            }
+
+            v_f = shift_left_1_lane_avx2(v_f, 0);
+            if _mm256_movemask_epi8(_mm256_cmpgt_epi16(v_f, v_zero)) != 0 {
+                let mut seg = 0usize;
+                loop {
+                    let old_h = v_h[seg];
+                    let new_h = _mm256_max_epi16(old_h, v_f);
+                    v_h[seg] = new_h;
+                    v_max = _mm256_max_epi16(v_max, new_h);
+                    let thresh = _mm256_max_epi16(
+                        _mm256_adds_epi16(old_h, load_avx2_vec(&nf_open[seg])),
+                        v_zero,
+                    );
+                    v_f = _mm256_adds_epi16(v_f, load_avx2_vec(&nf_ext[seg]));
+                    if _mm256_movemask_epi8(_mm256_cmpgt_epi16(v_f, thresh)) == 0 {
+                        break;
+                    }
+                    seg += 1;
+                    if seg == num_segs {
+                        seg = 0;
+                        v_f = shift_left_1_lane_avx2(v_f, 0);
+                        if _mm256_movemask_epi8(_mm256_cmpgt_epi16(v_f, v_zero)) == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let max_s = horizontal_max_i16_avx2(v_max);
+        if max_s >= StripedLocalSwProfileI16::OVERFLOW_GUARD {
+            None
+        } else {
+            Some(i32::from(max_s.max(0)))
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn score_striped_local_sw_i16_avx2(
+    profile: &StripedLocalSwProfileI16,
+    target: &[Residue],
+) -> Option<i32> {
+    use core::arch::x86_64::_mm256_setzero_si256;
+    const SMALL_SEGS: usize = 16;
+    const MAX_SEGS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 16;
+    let num_segs = profile.num_segs;
+    // SAFETY: `target_feature = "avx2"` is enabled; `num_segs <= MAX_SEGS` (`64`).
+    unsafe {
+        let v_zero = _mm256_setzero_si256();
+        if num_segs <= SMALL_SEGS {
+            let mut v_h = [v_zero; SMALL_SEGS];
+            let mut v_e = [v_zero; SMALL_SEGS];
+            eval_local_sw_striped_avx2(profile, target, &mut v_h[..num_segs], &mut v_e[..num_segs])
+        } else {
+            let mut v_h = [v_zero; MAX_SEGS];
+            let mut v_e = [v_zero; MAX_SEGS];
+            eval_local_sw_striped_avx2(profile, target, &mut v_h[..num_segs], &mut v_e[..num_segs])
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+unsafe fn score_striped_local_sw_i16_neon(
+    profile: &StripedLocalSwProfileI16,
+    target: &[Residue],
+) -> Option<i32> {
+    const MAX_SEGS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 16;
+    let num_segs = profile.num_segs;
+    // SAFETY: `neon` is enabled on `aarch64` and `num_segs <= MAX_SEGS`.
+    unsafe {
+        let v_zero = NeonVecI16Pair::splat(0);
+        let mut v_h = [v_zero; MAX_SEGS];
+        let mut v_e = [v_zero; MAX_SEGS];
+        let mut v_max = v_zero;
+
+        for &t_res in target {
+            let aa = t_res.as_usize();
+            let sub_row = &profile.sub_vecs[aa * num_segs..(aa + 1) * num_segs];
+            let mut v_diag = v_h[num_segs - 1].shift_left_1_lane(0);
+            let mut v_f = v_zero;
+
+            for seg in 0..num_segs {
+                let h_prev = v_h[seg];
+                let e_curr = v_e[seg]
+                    .adds(NeonVecI16Pair::load(&profile.e_ext[seg]))
+                    .max(h_prev.adds(NeonVecI16Pair::load(&profile.e_open[seg])))
+                    .max(v_zero);
+                v_e[seg] = e_curr;
+                let h_curr = v_diag
+                    .adds(NeonVecI16Pair::load(&sub_row[seg]))
+                    .max(e_curr)
+                    .max(v_f);
+                v_h[seg] = h_curr;
+                v_max = v_max.max(h_curr);
+                v_f = v_f
+                    .adds(NeonVecI16Pair::load(&profile.nf_ext[seg]))
+                    .max(h_curr.adds(NeonVecI16Pair::load(&profile.nf_open[seg])));
+                v_diag = h_prev;
+            }
+
+            v_f = v_f.shift_left_1_lane(0);
+            if v_f.any_lane_gt(v_zero) {
+                let mut seg = 0usize;
+                loop {
+                    let old_h = v_h[seg];
+                    let new_h = old_h.max(v_f);
+                    v_h[seg] = new_h;
+                    v_max = v_max.max(new_h);
+                    let thresh = old_h
+                        .adds(NeonVecI16Pair::load(&profile.nf_open[seg]))
+                        .max(v_zero);
+                    v_f = v_f.adds(NeonVecI16Pair::load(&profile.nf_ext[seg]));
+                    if !v_f.any_lane_gt(thresh) {
+                        break;
+                    }
+                    seg += 1;
+                    if seg == num_segs {
+                        seg = 0;
+                        v_f = v_f.shift_left_1_lane(0);
+                        if !v_f.any_lane_gt(v_zero) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let max_s = v_max.horizontal_max();
+        if max_s >= StripedLocalSwProfileI16::OVERFLOW_GUARD {
+            None
+        } else {
+            Some(i32::from(max_s.max(0)))
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn score_striped_local_sw_i16_wasm_simd128(
+    profile: &StripedLocalSwProfileI16,
+    target: &[Residue],
+) -> Option<i32> {
+    const MAX_SEGS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 16;
+    let num_segs = profile.num_segs;
+    // SAFETY: `simd128` is enabled on `wasm32` and `num_segs <= MAX_SEGS`.
+    unsafe {
+        let v_zero = WasmVecI16Pair::splat(0);
+        let mut v_h = [v_zero; MAX_SEGS];
+        let mut v_e = [v_zero; MAX_SEGS];
+        let mut v_max = v_zero;
+
+        for &t_res in target {
+            let aa = t_res.as_usize();
+            let sub_row = &profile.sub_vecs[aa * num_segs..(aa + 1) * num_segs];
+            let mut v_diag = v_h[num_segs - 1].shift_left_1_lane(0);
+            let mut v_f = v_zero;
+
+            for seg in 0..num_segs {
+                let h_prev = v_h[seg];
+                let e_curr = v_e[seg]
+                    .adds(WasmVecI16Pair::load(&profile.e_ext[seg]))
+                    .max(h_prev.adds(WasmVecI16Pair::load(&profile.e_open[seg])))
+                    .max(v_zero);
+                v_e[seg] = e_curr;
+                let h_curr = v_diag
+                    .adds(WasmVecI16Pair::load(&sub_row[seg]))
+                    .max(e_curr)
+                    .max(v_f);
+                v_h[seg] = h_curr;
+                v_max = v_max.max(h_curr);
+                v_f = v_f
+                    .adds(WasmVecI16Pair::load(&profile.nf_ext[seg]))
+                    .max(h_curr.adds(WasmVecI16Pair::load(&profile.nf_open[seg])));
+                v_diag = h_prev;
+            }
+
+            v_f = v_f.shift_left_1_lane(0);
+            if v_f.any_lane_gt(v_zero) {
+                let mut seg = 0usize;
+                loop {
+                    let old_h = v_h[seg];
+                    let new_h = old_h.max(v_f);
+                    v_h[seg] = new_h;
+                    v_max = v_max.max(new_h);
+                    let thresh = old_h
+                        .adds(WasmVecI16Pair::load(&profile.nf_open[seg]))
+                        .max(v_zero);
+                    v_f = v_f.adds(WasmVecI16Pair::load(&profile.nf_ext[seg]));
+                    if !v_f.any_lane_gt(thresh) {
+                        break;
+                    }
+                    seg += 1;
+                    if seg == num_segs {
+                        seg = 0;
+                        v_f = v_f.shift_left_1_lane(0);
+                        if !v_f.any_lane_gt(v_zero) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let max_s = v_max.horizontal_max();
+        if max_s >= StripedLocalSwProfileI16::OVERFLOW_GUARD {
+            None
+        } else {
+            Some(i32::from(max_s.max(0)))
+        }
+    }
+}
+
 /// Branchless 16-lane `u16` bitmask hit accumulator (`INV-KMER-MULTISCORER-L1-1`).
 ///
 /// Accumulates per-scorer exact 3-mer hit counts across 16 queries simultaneously
@@ -3631,13 +4130,15 @@ mod tests;
 pub mod i32_long;
 pub use i32_long::{
     MAX_STRIPED_I32_GAP_MAGNITUDE, MAX_STRIPED_I32_QUERY_LEN, NEG_INF_I32, PAD_SENTINEL_I32,
-    SimdVecI32, StripedProfileI32, SubStripeI8, score_striped_i32_scalar, score_striped_i32_simd,
+    SimdVecI32, StripedLocalSwProfileI32, StripedProfileI32, SubStripeI8, score_striped_i32_scalar,
+    score_striped_i32_simd, score_striped_local_sw_i32_scalar, score_striped_local_sw_i32_simd,
     score_uniform_i32_matrix_scalar, score_uniform_i32_matrix_simd,
 };
 
 pub mod joint_local_sw;
 pub use joint_local_sw::{
     JointLocalSwPeak, JointLocalSwScratch, JointLocalSwSimdParams, can_use_joint_local_sw_i16_simd,
-    score_local_sw_joint_1d_3di_simd, score_local_sw_joint_i32_scalar,
+    can_use_local_sw_1d_i16_trace_simd, score_local_sw_joint_1d_3di_simd,
+    score_local_sw_joint_i32_scalar, try_fill_local_sw_1d_trace_simd,
     try_fill_local_sw_joint_trace_simd,
 };

@@ -20,10 +20,10 @@ use crate::prosite::PrositePattern;
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
-    ScoringMode, compute_local_composition_bias, homolog_centroid_len_bounds,
-    min_raw_score_for_e_value_with_num_seqs,
+    LocalSwPass1Profile, ScoringMode, StripedLocalSwPssmI16, compute_local_composition_bias,
+    homolog_centroid_len_bounds, min_raw_score_for_e_value_with_num_seqs,
 };
-use pvault_core::simd::{MAX_I16_SCORE_ONLY_DP_LEN, StripedProfileI32};
+use pvault_core::simd::{MAX_I16_SCORE_ONLY_DP_LEN, StripedLocalSwProfileI32};
 use pvault_core::types::{
     CentroidColSpan1, ClusterId, ConstructSpan1, EntropyBin, RawClusterMeta, Residue, SeqId,
     SequenceDelta, Span1,
@@ -383,7 +383,8 @@ pub(super) struct HomologSearchContext<'a, S: VaultStorage> {
     pub(super) db_total_residues: u64,
     pub(super) db_num_seqs: u64,
     pub(super) query_comp_bias: Vec<i8>,
-    pub(super) query_striped_i32: OnceLock<Option<StripedProfileI32>>,
+    pub(super) query_striped_local_sw_i16: OnceLock<Option<StripedLocalSwPssmI16>>,
+    pub(super) query_striped_local_sw_i32: OnceLock<Option<StripedLocalSwProfileI32>>,
 }
 
 impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
@@ -413,6 +414,14 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         let mut query_comp_bias = Vec::new();
         if matches!(params.comp_bias, CompositionBiasMode::LocalSlidingWindow20) {
             compute_local_composition_bias(query, &mut query_comp_bias);
+            // Under 21-aa single-sequence BLOSUM62 sliding windows, unbiased globular secondary
+            // structures produce `E[max(local_mean - bg, 0)] ~ 0.5` half-bits (rounding to `-1`),
+            // which under Local SW (`max(..., 0)`) prematurely truncates ~25-35% identity helices.
+            // Applying a 1-half-bit deadzone preserves `[-5..-1]` suppression on true low-complexity
+            // / biased regions while keeping unbiased globular termini at `0`.
+            for b in &mut query_comp_bias {
+                *b = b.saturating_add(1).min(0);
+            }
         }
         Self {
             reader,
@@ -425,23 +434,33 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             db_total_residues,
             db_num_seqs,
             query_comp_bias,
-            query_striped_i32: OnceLock::new(),
+            query_striped_local_sw_i16: OnceLock::new(),
+            query_striped_local_sw_i32: OnceLock::new(),
         }
     }
 
-    /// Returns a lazily hoisted [`StripedProfileI32`] for `> MAX_I16_SCORE_ONLY_DP_LEN` queries
-    /// shared immutably across all Pass-1 Rayon worker threads (`INV-SIMD-DP-I32-LONG-1`).
+    /// Returns a lazily hoisted Pass-1 Local Smith–Waterman striped profile (`16`-lane `i16` for
+    /// `<= MAX_I16_SCORE_ONLY_DP_LEN`, cross-ISA `i32` for `> MAX_I16_SCORE_ONLY_DP_LEN`,
+    /// `INV-SIMD-DP-I32-LONG-1`), shared immutably across all Pass-1 Rayon worker threads.
     #[inline]
-    pub(super) fn hoisted_query_striped_i32(&self) -> Option<&StripedProfileI32> {
+    pub(super) fn hoisted_query_local_sw_pass1(&self) -> Option<LocalSwPass1Profile<'_>> {
         if self.query.len() <= MAX_I16_SCORE_ONLY_DP_LEN {
-            return None;
+            self.query_striped_local_sw_i16
+                .get_or_init(|| {
+                    let bias = self.precomputed_comp_bias().unwrap_or(&[]);
+                    StripedLocalSwPssmI16::try_new_uniform_blosum62(self.query, bias)
+                })
+                .as_ref()
+                .map(LocalSwPass1Profile::I16)
+        } else {
+            self.query_striped_local_sw_i32
+                .get_or_init(|| {
+                    let bias = self.precomputed_comp_bias().unwrap_or(&[]);
+                    StripedLocalSwProfileI32::try_new_uniform_blosum62(self.query, bias, -11, -1)
+                })
+                .as_ref()
+                .map(LocalSwPass1Profile::I32)
         }
-        self.query_striped_i32
-            .get_or_init(|| {
-                let bias = self.precomputed_comp_bias().unwrap_or(&[]);
-                StripedProfileI32::try_new_uniform_blosum62(self.query, bias, -11, -1)
-            })
-            .as_ref()
     }
 
     #[inline]

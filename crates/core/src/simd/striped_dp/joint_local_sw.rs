@@ -6,7 +6,7 @@
 use super::kogge_stone_e_scan_i16_avx2;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use super::kogge_stone_e_scan_i16_neon;
-use super::select_max_i32;
+use super::{PrecomputedSimdRowI16, select_max_i32};
 use crate::blosum::BLOSUM62_SCORES;
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
@@ -1470,6 +1470,346 @@ pub fn try_fill_local_sw_joint_trace_simd(
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
         let _ = (params, h_row_i16, f_row_i16, trace_buf);
+        None
+    }
+}
+
+/// Verifies all closed-form `i64`/`u64` sign, Kogge-Stone (`gap_open <= 0` => `gap_first <= gap_ext`),
+/// and non-saturation preconditions across **every** row of `rows` required for 16-lane `i16` AVX2
+/// 1D Local Smith–Waterman traceback to match exact `i32` scalar traceback byte-for-byte
+/// (`INV-JOINT-LOCAL-SW-SIMD-PARITY-1`).
+#[inline]
+#[must_use]
+pub fn can_use_local_sw_1d_i16_trace_simd(
+    rows: &[PrecomputedSimdRowI16],
+    target_len: usize,
+) -> bool {
+    let q_len = rows.len();
+    if q_len == 0
+        || target_len < 16
+        || q_len > usize::from(u16::MAX)
+        || target_len > usize::from(u16::MAX)
+    {
+        return false;
+    }
+    let mut max_pos_sub = 0u64;
+    for row in rows {
+        if row.gap_open > 0 || row.gap_ext > 0 {
+            return false;
+        }
+        let gap_first = i64::from(row.gap_open) + i64::from(row.gap_ext);
+        if !(-16_384..0).contains(&gap_first) || i64::from(row.gap_ext) < -2_048 {
+            return false;
+        }
+        for &v in &row.lut_lo {
+            if v > 0 {
+                max_pos_sub = max_pos_sub.max(u64::from(v.cast_unsigned()));
+            }
+        }
+        for &v in &row.lut_hi[..10] {
+            if v > 0 {
+                max_pos_sub = max_pos_sub.max(u64::from(v.cast_unsigned()));
+            }
+        }
+    }
+    let min_dim = (q_len.min(target_len)) as u64;
+    min_dim
+        .checked_mul(max_pos_sub)
+        .is_some_and(|bound| i16::try_from(bound).is_ok())
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm_loadu_si128, _mm256_loadu_si256, and _mm256_storeu_si256 support arbitrary unaligned byte addresses"
+)]
+unsafe fn step_avx2_local_sw_1d_trace_block16(
+    t1_ptr: *const u8,
+    h_ptr_col: *mut i16,
+    f_ptr_col: *mut i16,
+    t_ptr_col: *mut u8,
+    carry: &mut Avx2LocalSwTraceCarry,
+    consts: &Avx2LocalSwRowConsts,
+) {
+    use core::arch::x86_64::{
+        __m128i, __m256i, _mm_blendv_epi8, _mm_loadu_si128, _mm_shuffle_epi8, _mm_sub_epi8,
+        _mm256_adds_epi16, _mm256_alignr_epi8, _mm256_cvtepi8_epi16, _mm256_loadu_si256,
+        _mm256_max_epi16, _mm256_permute2x128_si256, _mm256_storeu_si256,
+    };
+
+    // SAFETY: Caller guarantees `target_feature = "avx2"`, `t1_ptr` has >= 16 readable bytes,
+    // `h_ptr_col`/`f_ptr_col` have >= 16 writable `i16` lanes, and `t_ptr_col` has >= 16 writable bytes.
+    unsafe {
+        let h_up = _mm256_loadu_si256(h_ptr_col.cast::<__m256i>());
+        let h_diag = _mm256_alignr_epi8::<14>(
+            h_up,
+            _mm256_permute2x128_si256::<0x21>(carry.prev_h_up, h_up),
+        );
+        carry.prev_h_up = h_up;
+
+        let t1_bytes = _mm_loadu_si128(t1_ptr.cast::<__m128i>());
+        let idx1_hi = _mm_sub_epi8(t1_bytes, consts.v16);
+        let s1_i8 = _mm_blendv_epi8(
+            _mm_shuffle_epi8(consts.lut1_hi, idx1_hi),
+            _mm_shuffle_epi8(consts.lut1_lo, t1_bytes),
+            idx1_hi,
+        );
+        let v_sub = _mm256_cvtepi8_epi16(s1_i8);
+
+        let f_prev = _mm256_loadu_si256(f_ptr_col.cast::<__m256i>());
+        let f_from_f = _mm256_adds_epi16(f_prev, consts.v_gap_ext);
+        let f_from_m = _mm256_adds_epi16(h_up, consts.v_gap_first);
+        let f_curr = _mm256_max_epi16(consts.v_zero, _mm256_max_epi16(f_from_f, f_from_m));
+        _mm256_storeu_si256(f_ptr_col.cast::<__m256i>(), f_curr);
+
+        let diag = _mm256_adds_epi16(h_diag, v_sub);
+        let v_curr = _mm256_max_epi16(consts.v_zero, _mm256_max_epi16(diag, f_curr));
+        let v_open = _mm256_max_epi16(consts.v_zero, _mm256_adds_epi16(v_curr, consts.v_gap_first));
+        let e_vec = kogge_stone_e_scan_i16_avx2(
+            v_open,
+            carry.e_prev,
+            consts.v_gap_ext,
+            consts.v_2gap_ext,
+            consts.v_4gap_ext,
+            consts.v_8gap_ext,
+            consts.v_zero,
+        );
+
+        let h_curr = _mm256_max_epi16(v_curr, e_vec);
+        _mm256_storeu_si256(h_ptr_col.cast::<__m256i>(), h_curr);
+        carry.row_max_h = _mm256_max_epi16(carry.row_max_h, h_curr);
+
+        store_avx2_trace_block16(
+            t_ptr_col,
+            Avx2TraceVectors {
+                diag,
+                f_curr,
+                f_from_f,
+                f_from_m,
+                e_vec,
+                h_curr,
+            },
+            carry,
+            consts,
+        );
+
+        carry.last_e_vec = e_vec;
+        carry.last_h_vec = h_curr;
+        carry.e_prev = _mm256_max_epi16(
+            consts.v_zero,
+            _mm256_max_epi16(
+                _mm256_adds_epi16(e_vec, consts.v_gap_ext),
+                _mm256_adds_epi16(h_curr, consts.v_gap_first),
+            ),
+        );
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+struct LocalSw1dTailState<'a> {
+    c_start: usize,
+    t_len: usize,
+    gap_first: i16,
+    gap_extend: i16,
+    prev_h_diag: i16,
+    e_val: i16,
+    h_left: i16,
+    row: &'a PrecomputedSimdRowI16,
+    target_aa: &'a [Residue],
+    h_row: &'a mut [i16],
+    f_row: &'a mut [i16],
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+fn step_local_sw_1d_trace_i16_scalar_tail(
+    st: &mut LocalSw1dTailState<'_>,
+    row_trace: &mut [u8],
+    row_best_tail: &mut i16,
+) {
+    for c_idx in st.c_start..st.t_len {
+        let col = c_idx + 1;
+        let sub = i16::from(st.row.sub_score_i8(st.target_aa[c_idx].as_usize()));
+        let h_up = st.h_row[col];
+        let f_from_f = st.f_row[col].saturating_add(st.gap_extend);
+        let f_from_m = h_up.saturating_add(st.gap_first);
+        let ext_f = f_from_f >= f_from_m;
+        let f_curr = f_from_f.max(f_from_m).max(0);
+        st.f_row[col] = f_curr;
+
+        let e_from_e = st.e_val.saturating_add(st.gap_extend);
+        let e_from_m = st.h_left.saturating_add(st.gap_first);
+        let ext_e = e_from_e >= e_from_m;
+        let e_curr = e_from_e.max(e_from_m).max(0);
+        st.e_val = e_curr;
+
+        let diag = st.prev_h_diag.saturating_add(sub);
+        st.prev_h_diag = h_up;
+
+        let best_gap = f_curr.max(e_curr);
+        let h_curr = diag.max(best_gap).max(0);
+        st.h_row[col] = h_curr;
+        st.h_left = h_curr;
+        if h_curr > *row_best_tail {
+            *row_best_tail = h_curr;
+        }
+        let is_gap = u8::from(diag < best_gap);
+        let is_ins = u8::from(f_curr < e_curr);
+        let pred = is_gap + (is_gap & is_ins);
+        let stop_mask = u8::from(h_curr <= 0) * 3;
+        row_trace[col] = pred | stop_mask | (u8::from(ext_e) << 2) | (u8::from(ext_f) << 3);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm_loadu_si128 supports arbitrary unaligned byte addresses"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "can_use_local_sw_1d_i16_trace_simd verified gap_first >= -16384 and gap_ext >= -2048 fit in i16, and _mm256_extract_epi16 returns a 16-bit lane"
+)]
+fn fill_local_sw_1d_trace_i16_avx2(
+    rows: &[PrecomputedSimdRowI16],
+    target_aa: &[Residue],
+    h_row_buf: &mut Vec<i16>,
+    f_row_buf: &mut Vec<i16>,
+    trace_buf: &mut Vec<u8>,
+) -> JointLocalSwPeak {
+    use core::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm256_cmpgt_epi16, _mm256_extract_epi16, _mm256_movemask_epi8,
+        _mm256_set1_epi16,
+    };
+
+    let q_len = rows.len();
+    let t_len = target_aa.len();
+    let stride = t_len + 1;
+    let trace_len = (q_len + 1) * stride;
+    if trace_buf.len() < trace_len {
+        trace_buf.resize(trace_len, 3);
+    }
+    trace_buf[..stride].fill(3);
+    h_row_buf.clear();
+    h_row_buf.resize(stride, 0);
+    f_row_buf.clear();
+    f_row_buf.resize(stride, 0);
+
+    let simd_end = t_len & !15;
+    let t1_ptr = residue_slice_as_u8(&target_aa[..t_len]).as_ptr();
+    let mut peak_score = 0i16;
+    let mut peak = JointLocalSwPeak::default();
+
+    let first_gap_first = rows[0].gap_open.saturating_add(rows[0].gap_ext);
+    let first_gap_ext = rows[0].gap_ext;
+
+    // SAFETY: `target_feature = "avx2"` is enabled; `h_row_buf`/`f_row_buf` have `stride` elements,
+    // `trace_buf` has `>= (q_len + 1) * stride` bytes, and `c + 16 <= simd_end <= t_len`.
+    unsafe {
+        let mut cur_gap_first = first_gap_first;
+        let mut cur_gap_ext = first_gap_ext;
+        let mut consts = Avx2LocalSwRowConsts::new_with_gaps(cur_gap_first, cur_gap_ext);
+        let v_zero = consts.v_zero;
+        let mut v_peak = v_zero;
+
+        for (q_idx, row) in rows.iter().enumerate() {
+            let gap_first = row.gap_open.saturating_add(row.gap_ext);
+            let gap_ext = row.gap_ext;
+            if gap_first != cur_gap_first || gap_ext != cur_gap_ext {
+                cur_gap_first = gap_first;
+                cur_gap_ext = gap_ext;
+                consts.v_gap_first = _mm256_set1_epi16(gap_first);
+                consts.v_gap_ext = _mm256_set1_epi16(gap_ext);
+                consts.v_2gap_ext = _mm256_set1_epi16(gap_ext.saturating_mul(2));
+                consts.v_4gap_ext = _mm256_set1_epi16(gap_ext.saturating_mul(4));
+                consts.v_8gap_ext = _mm256_set1_epi16(gap_ext.saturating_mul(8));
+            }
+            consts.lut1_lo = _mm_loadu_si128(row.lut_lo.as_ptr().cast::<__m128i>());
+            consts.lut1_hi = _mm_loadu_si128(row.lut_hi.as_ptr().cast::<__m128i>());
+
+            let row_start = (q_idx + 1) * stride;
+            let row_trace = &mut trace_buf[row_start..row_start + stride];
+            row_trace[0] = 3;
+            let t_row_ptr = row_trace.as_mut_ptr();
+
+            let mut carry = Avx2LocalSwTraceCarry {
+                prev_h_up: v_zero,
+                e_prev: v_zero,
+                last_e_vec: v_zero,
+                last_h_vec: v_zero,
+                row_max_h: v_zero,
+            };
+            let (h_ptr, f_ptr) = (h_row_buf.as_mut_ptr(), f_row_buf.as_mut_ptr());
+            let mut c = 0usize;
+            while c < simd_end {
+                step_avx2_local_sw_1d_trace_block16(
+                    t1_ptr.add(c),
+                    h_ptr.add(c + 1),
+                    f_ptr.add(c + 1),
+                    t_row_ptr.add(c + 1),
+                    &mut carry,
+                    &consts,
+                );
+                c += 16;
+            }
+            let mut row_tail_best = 0i16;
+            if c < t_len {
+                let mut tail = LocalSw1dTailState {
+                    c_start: c,
+                    t_len,
+                    gap_first,
+                    gap_extend: gap_ext,
+                    prev_h_diag: _mm256_extract_epi16::<15>(carry.prev_h_up) as i16,
+                    e_val: _mm256_extract_epi16::<15>(carry.last_e_vec) as i16,
+                    h_left: _mm256_extract_epi16::<15>(carry.last_h_vec) as i16,
+                    row,
+                    target_aa,
+                    h_row: &mut h_row_buf[..stride],
+                    f_row: &mut f_row_buf[..stride],
+                };
+                step_local_sw_1d_trace_i16_scalar_tail(&mut tail, row_trace, &mut row_tail_best);
+            }
+            if row_tail_best > peak_score
+                || _mm256_movemask_epi8(_mm256_cmpgt_epi16(carry.row_max_h, v_peak)) != 0
+            {
+                update_peak_from_row_i16(
+                    &h_row_buf[1..=t_len],
+                    q_idx + 1,
+                    &mut peak_score,
+                    &mut peak,
+                );
+                v_peak = _mm256_set1_epi16(peak_score);
+            }
+        }
+    }
+    peak
+}
+
+/// Attempts to fill the 1D (BLOSUM62 or variable-gap PSSM) Local Smith–Waterman traceback matrix
+/// using `AVX2` 16-lane `i16` SIMD with per-row gap loading (`INV-JOINT-LOCAL-SW-SIMD-PARITY-1`),
+/// returning `None` when exact `i32` scalar fallback is required.
+#[must_use]
+pub fn try_fill_local_sw_1d_trace_simd(
+    rows: &[PrecomputedSimdRowI16],
+    target_aa: &[Residue],
+    h_row_i16: &mut Vec<i16>,
+    f_row_i16: &mut Vec<i16>,
+    trace_buf: &mut Vec<u8>,
+) -> Option<JointLocalSwPeak> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        if !can_use_local_sw_1d_i16_trace_simd(rows, target_aa.len()) {
+            return None;
+        }
+        Some(fill_local_sw_1d_trace_i16_avx2(
+            rows, target_aa, h_row_i16, f_row_i16, trace_buf,
+        ))
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        let _ = (rows, target_aa, h_row_i16, f_row_i16, trace_buf);
         None
     }
 }

@@ -1,20 +1,23 @@
 //! 1D BLOSUM62 Sequence-to-Centroid Gotoh Affine-Gap Aligner (`pvault_core::search::align_dp::seq_dp`).
 
+use super::joint_3di_dp::LocalSwPeak;
 use super::{
     AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, GAP_EXTEND_I16, GAP_OPEN,
-    GAP_OPEN_I16, NEG_INF, NEG_INF_PACKED, Pass1RowQuery, Pass1RowState, ScoreOnlyRowState,
-    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
-    empty_centroid_alignment, init_pass1_first_row, init_score_only_first_row,
-    init_score_only_first_row_i16, init_trace_first_row, step_pass1_row_score_only_uniform,
+    GAP_OPEN_I16, LocalSwPass1Profile, NEG_INF, NEG_INF_PACKED, Pass1RowQuery, Pass1RowState,
+    ScoreOnlyRowState, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_STOP,
+    TraceRowQuery, TraceRowState, empty_centroid_alignment, finalize_centroid_alignment_from_cols,
+    init_pass1_first_row, init_score_only_first_row, init_score_only_first_row_i16,
+    init_trace_first_row, pack_trace_byte, step_pass1_row_score_only_uniform,
     step_pass1_row_uniform_gaps, step_pass1_row_uniform_gaps_banded, step_trace_row_uniform_gaps,
-    traceback_affine_dp, unpack_dp_stats, with_tls_aligner_scratch,
+    traceback_affine_dp, traceback_local_sw_to_cols, unpack_dp_stats, with_tls_aligner_scratch,
 };
 use crate::blosum::BLOSUM62_SCORES;
 use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
 use crate::simd::{
     MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedProfileI32,
     TraceMatrixI16Scratch, can_use_uniform_i16_trace_simd, fill_uniform_i16_trace_matrix_simd,
-    score_striped_i32_simd, score_uniform_i16_matrix_simd, score_uniform_i32_matrix_simd,
+    score_striped_i32_simd, score_striped_local_sw_i32_simd, score_uniform_i16_matrix_simd,
+    score_uniform_i32_matrix_simd, select_max_i32, try_fill_local_sw_1d_trace_simd,
 };
 use crate::types::{EntropyBin, Residue};
 
@@ -750,6 +753,316 @@ fn align_with_trace_into_scratch_with_options_reusing(
     super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, None)
 }
 
+/// Score-only 1D-row Pass-1 Local Smith–Waterman Gotoh DP for a single-sequence BLOSUM62 query
+/// against `target` with affine gaps `(-11, -1)` and optional `comp_bias` (zero 2D trace allocation;
+/// exact bit-for-bit parity with Pass-2 traceback score).
+#[must_use]
+pub fn score_pass1_seq_local_sw(
+    query: &[Residue],
+    target: &[Residue],
+    comp_bias: &[i8],
+    scratch: &mut AlignerScratch,
+) -> i32 {
+    let query_len = query.len().min(usize::from(u16::MAX));
+    let target_len = target.len().min(usize::from(u16::MAX));
+    if query_len == 0 || target_len == 0 {
+        return 0;
+    }
+    let stride = target_len + 1;
+    scratch.h_row.clear();
+    scratch.h_row.resize(stride, 0);
+    scratch.f_row.clear();
+    scratch.f_row.resize(stride, 0);
+
+    let h_row = &mut scratch.h_row[..stride];
+    let f_row = &mut scratch.f_row[..stride];
+    let gap_first = GAP_OPEN + GAP_EXTEND;
+    let gap_ext = GAP_EXTEND;
+    let mut best_score = 0i32;
+
+    for (q_idx, &q_res) in query[..query_len].iter().enumerate() {
+        let q_bias = i32::from(comp_bias.get(q_idx).copied().unwrap_or(0));
+        let scores_q = &BLOSUM62_SCORES[q_res.as_usize()];
+        let mut sub_lut = [0i32; Residue::COUNT];
+        for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
+            *slot = i32::from(scores_q[aa_idx]) + q_bias;
+        }
+
+        let mut prev_h_diag = 0i32;
+        let mut e_val = 0i32;
+        let mut h_left = 0i32;
+
+        for ((&t_res, h_slot), f_slot) in target[..target_len]
+            .iter()
+            .zip(&mut h_row[1..=target_len])
+            .zip(&mut f_row[1..=target_len])
+        {
+            let h_up = *h_slot;
+            let f_curr = select_max_i32(select_max_i32(*f_slot + gap_ext, h_up + gap_first), 0);
+            *f_slot = f_curr;
+
+            let e_curr = select_max_i32(select_max_i32(e_val + gap_ext, h_left + gap_first), 0);
+            e_val = e_curr;
+
+            let diag = prev_h_diag + sub_lut[t_res.as_usize()];
+            prev_h_diag = h_up;
+
+            let h_curr = select_max_i32(select_max_i32(diag, select_max_i32(f_curr, e_curr)), 0);
+            *h_slot = h_curr;
+            h_left = h_curr;
+            if h_curr > best_score {
+                best_score = h_curr;
+            }
+        }
+    }
+    best_score
+}
+
+fn fill_seq_local_sw_trace_scalar(
+    query: &[Residue],
+    target: &[Residue],
+    comp_bias: &[i8],
+    scratch: &mut AlignerScratch,
+) -> LocalSwPeak {
+    let query_len = query.len().min(usize::from(u16::MAX));
+    let target_len = target.len().min(usize::from(u16::MAX));
+    let stride = target_len + 1;
+    let trace_len = (query_len + 1) * stride;
+
+    if scratch.trace.len() < trace_len {
+        scratch.trace.resize(trace_len, TRACE_PRED_STOP);
+    }
+    scratch.h_row.clear();
+    scratch.h_row.resize(stride, 0);
+    scratch.f_row.clear();
+    scratch.f_row.resize(stride, 0);
+
+    let trace = &mut scratch.trace[..trace_len];
+    let h_row = &mut scratch.h_row[..stride];
+    let f_row = &mut scratch.f_row[..stride];
+    trace[..stride].fill(TRACE_PRED_STOP);
+
+    let gap_first = GAP_OPEN + GAP_EXTEND;
+    let gap_ext = GAP_EXTEND;
+    let mut peak = LocalSwPeak::default();
+
+    for q_idx in 1..=query_len {
+        let q0 = q_idx - 1;
+        let q_bias = i32::from(comp_bias.get(q0).copied().unwrap_or(0));
+        let scores_q = &BLOSUM62_SCORES[query[q0].as_usize()];
+        let mut sub_lut = [0i32; Residue::COUNT];
+        for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
+            *slot = i32::from(scores_q[aa_idx]) + q_bias;
+        }
+
+        h_row[0] = 0;
+        f_row[0] = 0;
+        let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
+        row_trace[0] = TRACE_PRED_STOP;
+
+        let mut prev_h_diag = 0i32;
+        let mut e_val = 0i32;
+        let mut h_left = 0i32;
+
+        for (c_idx, (((&t_res, h_slot), f_slot), t_slot)) in target[..target_len]
+            .iter()
+            .zip(&mut h_row[1..=target_len])
+            .zip(&mut f_row[1..=target_len])
+            .zip(&mut row_trace[1..=target_len])
+            .enumerate()
+        {
+            let h_up = *h_slot;
+            let f_from_m = h_up + gap_first;
+            let f_from_f = *f_slot + gap_ext;
+            let ext_f = f_from_f >= f_from_m;
+            let f_curr = select_max_i32(select_max_i32(f_from_f, f_from_m), 0);
+            *f_slot = f_curr;
+
+            let e_from_m = h_left + gap_first;
+            let e_from_e = e_val + gap_ext;
+            let ext_e = e_from_e >= e_from_m;
+            let e_curr = select_max_i32(select_max_i32(e_from_e, e_from_m), 0);
+            e_val = e_curr;
+
+            let diag = prev_h_diag + sub_lut[t_res.as_usize()];
+            prev_h_diag = h_up;
+
+            let best_gap = select_max_i32(f_curr, e_curr);
+            let h_curr = select_max_i32(select_max_i32(diag, best_gap), 0);
+            *h_slot = h_curr;
+            h_left = h_curr;
+
+            let raw_trace = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
+            *t_slot = raw_trace | (u8::from(h_curr <= 0) * TRACE_PRED_STOP);
+
+            if h_curr > peak.score {
+                peak.score = h_curr;
+                peak.best_i = q_idx;
+                peak.best_j = c_idx + 1;
+            }
+        }
+    }
+    peak
+}
+
+fn fill_seq_local_sw_trace(
+    query: &[Residue],
+    target: &[Residue],
+    comp_bias: &[i8],
+    scratch: &mut AlignerScratch,
+) -> LocalSwPeak {
+    let query_len = query.len().min(usize::from(u16::MAX));
+    let target_len = target.len().min(usize::from(u16::MAX));
+    if query_len <= MAX_I16_SCORE_ONLY_DP_LEN
+        && target_len >= 16
+        && populate_seq_simd_rows_i16(&query[..query_len], comp_bias, &mut scratch.simd_rows_i16)
+        && let Some(p) = try_fill_local_sw_1d_trace_simd(
+            &scratch.simd_rows_i16[..query_len],
+            &target[..target_len],
+            &mut scratch.h_row_i16,
+            &mut scratch.f_row_i16,
+            &mut scratch.trace,
+        )
+    {
+        return LocalSwPeak {
+            score: p.score,
+            best_i: p.best_i,
+            best_j: p.best_j,
+        };
+    }
+    fill_seq_local_sw_trace_scalar(query, target, comp_bias, scratch)
+}
+
+#[inline]
+fn score_pass1_seq_local_sw_with_profile(
+    query: &[Residue],
+    centroid: &[Residue],
+    comp_bias: &[i8],
+    pass1_profile: Option<LocalSwPass1Profile<'_>>,
+    scratch: &mut AlignerScratch,
+) -> i32 {
+    let query_len = query.len();
+    match pass1_profile {
+        Some(LocalSwPass1Profile::I16(s)) if s.query_len() == query_len => {
+            if let Some(score) = s.score_target(centroid) {
+                return score;
+            }
+        }
+        Some(LocalSwPass1Profile::I32(s32)) if s32.query_len() == query_len => {
+            return score_striped_local_sw_i32_simd(
+                s32,
+                centroid,
+                &mut scratch.striped_h_i32,
+                &mut scratch.striped_e_i32,
+            );
+        }
+        _ => {}
+    }
+    score_pass1_seq_local_sw(query, centroid, comp_bias, scratch)
+}
+
+/// Aligns `query` against `centroid` via true two-pass Local Smith–Waterman Gotoh BLOSUM62 DP
+/// (`(-11, -1)` affine gaps) with optional hoisted Pass-1 striped profile (`INV-DP-SCORE-GATE-1`,
+/// `INV-SIMD-DP-I32-LONG-1`) and lossless local `SequenceDelta` reconstruction.
+#[must_use]
+pub fn align_query_local_sw_centroid(
+    query: &[Residue],
+    centroid: &[Residue],
+    opts: SeqAlignmentOptions<'_>,
+    pass1_profile: Option<LocalSwPass1Profile<'_>>,
+    scratch: &mut AlignerScratch,
+) -> Option<CentroidAlignment> {
+    let query_len = query.len().min(usize::from(u16::MAX));
+    let centroid_len = centroid.len().min(usize::from(u16::MAX));
+    if query_len == 0 || centroid_len == 0 {
+        return None;
+    }
+
+    let query_slice = &query[..query_len];
+    let centroid_slice = &centroid[..centroid_len];
+
+    if opts.precomputed_comp_bias.is_none() {
+        if opts.comp_bias == CompositionBiasMode::LocalSlidingWindow20 {
+            compute_local_composition_bias(query_slice, &mut scratch.comp_bias);
+        } else {
+            scratch.comp_bias.clear();
+        }
+    }
+    let ScoringMode::StandardBlosum62 = opts.scoring_mode;
+    let effective_min = opts.min_score.max(1);
+
+    if opts.min_score > i32::MIN || pass1_profile.is_some() {
+        let pass1_score = if let Some(bias) = opts.precomputed_comp_bias {
+            score_pass1_seq_local_sw_with_profile(
+                query_slice,
+                centroid_slice,
+                bias,
+                pass1_profile,
+                scratch,
+            )
+        } else {
+            let comp_bias = core::mem::take(&mut scratch.comp_bias);
+            let s = score_pass1_seq_local_sw_with_profile(
+                query_slice,
+                centroid_slice,
+                &comp_bias,
+                pass1_profile,
+                scratch,
+            );
+            scratch.comp_bias = comp_bias;
+            s
+        };
+        if pass1_score < effective_min {
+            return None;
+        }
+    }
+
+    let peak = if let Some(bias) = opts.precomputed_comp_bias {
+        fill_seq_local_sw_trace(query_slice, centroid_slice, bias, scratch)
+    } else {
+        let comp_bias = core::mem::take(&mut scratch.comp_bias);
+        let p = fill_seq_local_sw_trace(query_slice, centroid_slice, &comp_bias, scratch);
+        scratch.comp_bias = comp_bias;
+        p
+    };
+    if peak.score < effective_min || peak.best_i == 0 || peak.best_j == 0 {
+        return None;
+    }
+
+    let stride = centroid_len + 1;
+    let trace_len = (query_len + 1) * stride;
+    let cols = traceback_local_sw_to_cols(
+        query_slice,
+        centroid_slice,
+        &scratch.trace[..trace_len],
+        peak,
+        stride,
+    );
+    let aln = finalize_centroid_alignment_from_cols(
+        peak.score,
+        query_slice,
+        centroid_slice,
+        cols,
+        opts.centroid_entropy_bins,
+    );
+    (aln.pct_id >= opts.min_pct_id && aln.score >= effective_min).then_some(aln)
+}
+
+/// Aligns `query` against `scratch.target_aa` via true two-pass Local Smith–Waterman Gotoh
+/// BLOSUM62 DP with optional hoisted Pass-1 striped profile.
+#[must_use]
+pub fn align_query_local_sw_scratch_target(
+    query: &[Residue],
+    opts: SeqAlignmentOptions<'_>,
+    pass1_profile: Option<LocalSwPass1Profile<'_>>,
+    scratch: &mut AlignerScratch,
+) -> Option<CentroidAlignment> {
+    let target_aa = core::mem::take(&mut scratch.target_aa);
+    let res = align_query_local_sw_centroid(query, &target_aa, opts, pass1_profile, scratch);
+    scratch.target_aa = target_aa;
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1231,5 +1544,162 @@ mod tests {
             &mut s_scratch,
         );
         assert_eq!(local_score.0, local_aln.score);
+    }
+
+    #[test]
+    fn local_sw_seq_multi_domain_partial_homolog_stops_cleanly_and_preserves_semiglobal() {
+        use super::super::StripedLocalSwPssmI16;
+        use crate::delta::decode_sequence;
+
+        // Query = [Domain A (40 aa) | Domain B (40 aa)]
+        let dom_a = parse_aa("MKWVTFISLLFLFSSAYSRGVFRRDAEHKSEVAHRFKDLG");
+        let dom_b = parse_aa("CPQWRTYHNMKDFGLVASTIWYQCPQWRTYHNMKDFGLVA");
+        let mut query = dom_a.clone();
+        query.extend_from_slice(&dom_b);
+
+        // Target = [Unrelated X (30 aa) | Domain A (40 aa) | Unrelated Y (30 aa)]
+        let mut target = vec![Residue::P; 30];
+        target.extend_from_slice(&dom_a);
+        target.extend_from_slice(&[Residue::E; 30]);
+
+        let striped =
+            StripedLocalSwPssmI16::try_new_uniform_blosum62(&query, &[]).expect("striped i16");
+        let mut scratch = AlignerScratch::new();
+        let aln = align_query_local_sw_centroid(
+            &query,
+            &target,
+            SeqAlignmentOptions {
+                min_pct_id: 30,
+                min_score: 1,
+                comp_bias: CompositionBiasMode::Disabled,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: None,
+                precomputed_comp_bias: None,
+            },
+            Some(LocalSwPass1Profile::I16(&striped)),
+            &mut scratch,
+        )
+        .expect("local SW seq hit");
+
+        let lca = aln.alignment.as_ref().expect("local CIGAR");
+        assert_eq!(lca.query_span.start_1based(), 1);
+        assert_eq!(lca.query_span.end_1based(), 40);
+        assert_eq!(lca.target_span.start_1based(), 31);
+        assert_eq!(lca.target_span.end_1based(), 70);
+        assert_eq!(lca.cigar, "40M");
+        assert_eq!(aln.pct_id_aligned, 100);
+        assert_eq!(
+            decode_sequence(&query, &aln.query_to_centroid).expect("lossless decode"),
+            target
+        );
+
+        // Semi-global align_query_to_centroid remains intact for fixed-span callers
+        let semi = align_query_to_centroid(&query, &dom_a);
+        assert_eq!(
+            decode_sequence(&query, &semi.query_to_centroid).expect("semi decode"),
+            dom_a
+        );
+        assert_eq!(semi.pct_id_aligned, 100);
+    }
+
+    #[test]
+    fn local_sw_seq_cross_tier_parity_bias_long_and_x_guard() {
+        use super::super::StripedLocalSwPssmI16;
+        use crate::simd::{
+            StripedLocalSwProfileI32, score_striped_local_sw_i32_scalar,
+            score_striped_local_sw_i32_simd,
+        };
+
+        let mut scratch = AlignerScratch::new();
+        for &(q_len, t_len) in &[(5usize, 9usize), (48, 61), (1_060, 88)] {
+            let query: Vec<Residue> = (0..q_len).map(|i| Residue::ALL[(i * 7 + 2) % 20]).collect();
+            let mut target: Vec<Residue> = (0..t_len)
+                .map(|i| Residue::ALL[(i * 17 + 4) % 20])
+                .collect();
+            let shared = q_len.min(t_len).min(40);
+            if shared > 0 {
+                let qo = q_len / 3;
+                let to = t_len / 4;
+                if qo + shared <= q_len && to + shared <= t_len {
+                    target[to..to + shared].copy_from_slice(&query[qo..qo + shared]);
+                }
+            }
+            let mut bias = Vec::new();
+            compute_local_composition_bias(&query, &mut bias);
+
+            for (mode, active_bias) in [
+                (CompositionBiasMode::Disabled, &[][..]),
+                (CompositionBiasMode::LocalSlidingWindow20, bias.as_slice()),
+            ] {
+                let scalar_p1 =
+                    score_pass1_seq_local_sw(&query, &target, active_bias, &mut scratch);
+                if let Some(s16) =
+                    StripedLocalSwPssmI16::try_new_uniform_blosum62(&query, active_bias)
+                {
+                    assert_eq!(s16.score_target(&target), Some(scalar_p1));
+                }
+                let s32 = StripedLocalSwProfileI32::try_new_uniform_blosum62(
+                    &query,
+                    active_bias,
+                    GAP_OPEN,
+                    GAP_EXTEND,
+                )
+                .expect("striped i32");
+                assert_eq!(
+                    score_striped_local_sw_i32_simd(
+                        &s32,
+                        &target,
+                        &mut scratch.striped_h_i32,
+                        &mut scratch.striped_e_i32,
+                    ),
+                    scalar_p1
+                );
+                assert_eq!(
+                    score_striped_local_sw_i32_scalar(
+                        &s32,
+                        &target,
+                        &mut scratch.striped_h_i32,
+                        &mut scratch.striped_e_i32,
+                    ),
+                    scalar_p1
+                );
+                let aln = align_query_local_sw_centroid(
+                    &query,
+                    &target,
+                    SeqAlignmentOptions {
+                        min_pct_id: 0,
+                        min_score: 1,
+                        comp_bias: mode,
+                        scoring_mode: ScoringMode::StandardBlosum62,
+                        centroid_entropy_bins: None,
+                        precomputed_comp_bias: Some(active_bias),
+                    },
+                    Some(LocalSwPass1Profile::I32(&s32)),
+                    &mut scratch,
+                )
+                .expect("local SW hit");
+                assert_eq!(aln.score, scalar_p1);
+            }
+        }
+
+        // Residue::X guard (INV-W1A-X-GUARD-3LAYER-2)
+        let poly_x = vec![Residue::X; 20];
+        assert!(
+            align_query_local_sw_centroid(
+                &poly_x,
+                &poly_x,
+                SeqAlignmentOptions {
+                    min_pct_id: 0,
+                    min_score: 1,
+                    comp_bias: CompositionBiasMode::Disabled,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: None,
+                    precomputed_comp_bias: None,
+                },
+                None,
+                &mut scratch,
+            )
+            .is_none()
+        );
     }
 }

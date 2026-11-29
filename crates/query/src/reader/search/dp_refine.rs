@@ -17,12 +17,11 @@ use pvault_codec::delta_codec::{
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, HomologSearchPassMode, PSSM_PROJECTED_GAP_BYTE,
-    PssmAlignmentOptions, PssmProjectedMemberSlab, PssmProjectedRowMeta, PssmSeedCentroid,
-    QueryKmerScorer, QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN, SeqAlignmentOptions,
-    align_pssm_to_scratch_target_with_score_floor, align_query_to_scratch_target_with_score_floor,
-    align_query_to_scratch_target_with_striped_profile,
-    compute_karlin_altschul_stats_with_num_seqs, homolog_centroid_len_bounds,
-    with_tls_aligner_scratch,
+    PssmAlignmentOptions, PssmLocalCentroidSpec, PssmProjectedMemberSlab, PssmProjectedRowMeta,
+    PssmSeedCentroid, QueryKmerScorer, QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN,
+    SeqAlignmentOptions, align_pssm_local_sw_scratch_target_centroid,
+    align_query_local_sw_scratch_target, compute_karlin_altschul_stats_with_num_seqs,
+    homolog_centroid_len_bounds, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
     ClusterId, ClusterMemberRole, DeltaOp, EntropyBin, RawClusterMeta, Residue, SeqId,
@@ -633,7 +632,7 @@ struct Pass2RepeatProbeSpec<'a> {
     meta: &'a RawClusterMeta,
     pssm: &'a QueryPssmProfile,
     opts: PssmAlignmentOptions<'a>,
-    min_score: i32,
+    min_half_bits: i32,
     policy: TwilightAcceptancePolicy,
     base_idx: usize,
 }
@@ -761,6 +760,15 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             if !passes_len_scaled_homolog && !passes_global_twilight && !passes_domain_unit {
                 return None;
             }
+        } else if self.params.min_pct_id > 0 && self.full_query_len < 40 {
+            // Under true Local SW, short (<40 aa) queries can otherwise match unrelated proteins
+            // on spurious 2-5 aa local islands; require >=50% query coverage (and short-query
+            // E-value cap when not a high-identity >=60% exact/short-peptide hit on large vaults).
+            if full_cov_query < PASS2_TWILIGHT_MIN_COV
+                || (ka.e_value > PASS2_SHORT_QUERY_MAX_E_VALUE && aln.pct_id_aligned < 60)
+            {
+                return None;
+            }
         }
         self.build_transitive_hit(c_idx, meta, aln, full_cov_query, local_offset_0based, ka)
     }
@@ -881,7 +889,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         }
         let ent_bins = self.unpack_centroid_entropy(c_idx, meta.centroid_len as usize);
         let min_score = self.min_pass1_score_for_len(meta.centroid_len);
-        let aln = align_query_to_scratch_target_with_striped_profile(
+        let aln = align_query_local_sw_scratch_target(
             self.query,
             SeqAlignmentOptions {
                 min_pct_id: self.params.min_pct_id,
@@ -891,7 +899,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 centroid_entropy_bins: ent_bins.as_deref(),
                 precomputed_comp_bias: self.precomputed_comp_bias(),
             },
-            self.hoisted_query_striped_i32(),
+            self.hoisted_query_local_sw_pass1(),
             scratch,
         )?;
         self.finalize_hit(c_idx, meta, &aln, ent_bins.as_deref())
@@ -910,7 +918,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let c_len = meta.centroid_len as usize;
         let ent_bins = self.unpack_centroid_entropy(c_idx, c_len);
         let min_score = self.min_pass1_score_for_len(meta.centroid_len);
-        let Some(aln) = align_query_to_scratch_target_with_striped_profile(
+        let Some(aln) = align_query_local_sw_scratch_target(
             self.query,
             SeqAlignmentOptions {
                 min_pct_id: self.params.min_pct_id,
@@ -920,7 +928,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 centroid_entropy_bins: ent_bins.as_deref(),
                 precomputed_comp_bias: self.precomputed_comp_bias(),
             },
-            self.hoisted_query_striped_i32(),
+            self.hoisted_query_local_sw_pass1(),
             scratch,
         ) else {
             return;
@@ -951,7 +959,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         {
             let sub_q = &self.query[seg_s0..seg_e0];
             let sub_bias = self.precomputed_comp_bias().map(|b| &b[seg_s0..seg_e0]);
-            let Some(sub_aln) = align_query_to_scratch_target_with_score_floor(
+            let Some(sub_aln) = align_query_local_sw_scratch_target(
                 sub_q,
                 SeqAlignmentOptions {
                     min_pct_id: self.params.min_pct_id,
@@ -961,6 +969,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                     centroid_entropy_bins: ent_bins.as_deref(),
                     precomputed_comp_bias: sub_bias,
                 },
+                None,
                 scratch,
             ) else {
                 continue;
@@ -1359,15 +1368,23 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             }
             let c_len = meta.centroid_len as usize;
             let ent_bins = self.unpack_centroid_entropy(c_idx, c_len);
-            let min_score = self.min_pass2_score_for_len(meta.centroid_len);
+            let min_half_bits = self.min_pass2_score_for_len(meta.centroid_len);
+            let min_raw_score = pssm.min_raw_score_for_half_bits(min_half_bits);
             let opts = PssmAlignmentOptions {
                 min_pct_id: pssm_min_pct_id,
                 comp_bias: self.params.comp_bias,
                 scoring_mode: self.params.scoring_mode,
                 centroid_entropy_bins: ent_bins.as_deref(),
             };
-            let Some(aln) = align_pssm_to_scratch_target_with_score_floor(
-                self.query, pssm, opts, min_score, None, scratch,
+            let Some(aln) = align_pssm_local_sw_scratch_target_centroid(
+                self.query,
+                pssm,
+                PssmLocalCentroidSpec {
+                    opts,
+                    min_score: min_raw_score,
+                    precomputed_comp_bias: None,
+                },
+                scratch,
             ) else {
                 return;
             };
@@ -1389,7 +1406,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                     meta,
                     pssm,
                     opts,
-                    min_score,
+                    min_half_bits,
                     policy,
                     base_idx,
                 },
@@ -1427,12 +1444,15 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         {
             let sub_q = &self.query[seg_s0..seg_e0];
             let sub_pssm = spec.pssm.slice_subwindow(sub_q, seg_s0, seg_e0);
-            let Some(sub_aln) = align_pssm_to_scratch_target_with_score_floor(
+            let sub_min_raw_score = sub_pssm.min_raw_score_for_half_bits(spec.min_half_bits);
+            let Some(sub_aln) = align_pssm_local_sw_scratch_target_centroid(
                 sub_q,
                 &sub_pssm,
-                spec.opts,
-                spec.min_score,
-                None,
+                PssmLocalCentroidSpec {
+                    opts: spec.opts,
+                    min_score: sub_min_raw_score,
+                    precomputed_comp_bias: None,
+                },
                 scratch,
             ) else {
                 continue;

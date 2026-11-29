@@ -1083,6 +1083,92 @@ pub(super) fn traceback_affine_dp(
     cols_rev
 }
 
+/// Cohesive borrowed reference to a hoisted Pass-1 Local Smith–Waterman striped profile
+/// (`16`-lane `i16` for `<= 1,024 aa` or cross-ISA `i32` for `> 1,024 aa`, `INV-SIMD-DP-I32-LONG-1`).
+#[derive(Copy, Clone, Debug)]
+pub enum LocalSwPass1Profile<'a> {
+    I16(&'a StripedLocalSwPssmI16),
+    I32(&'a crate::simd::StripedLocalSwProfileI32),
+}
+
+/// Traces back a Local Smith–Waterman Gotoh alignment from `(peak.best_i, peak.best_j)` until
+/// `TRACE_PRED_STOP` (`H[i, j] <= 0`) or boundary `i == 0 || j == 0`, returning a lossless
+/// `AlignedCol` sequence (`[0..q_start)` query `Delete` -> `[0..c_start)` target `Insert` ->
+/// local aligned core -> `[c_end..centroid.len())` target `Insert`).
+///
+/// Trailing unaligned query residues `[q_end..query.len())` are intentionally omitted (symmetric
+/// with `SequenceDelta::start_pos` for `[0..q_start)`) while preserving `Decode(Q, Delta) == C`,
+/// `INV-CIGAR-MMSEQS-BIJECTION-1`, and `INV-COLABFOLD-EXPANDALN-1` bit-for-bit.
+#[inline]
+fn traceback_local_sw_to_cols(
+    query: &[Residue],
+    centroid: &[Residue],
+    trace: &[u8],
+    peak: joint_3di_dp::LocalSwPeak,
+    stride: usize,
+) -> Vec<AlignedCol> {
+    let mut i = peak.best_i.min(query.len());
+    let mut j = peak.best_j.min(centroid.len());
+    let q_end = i;
+    let c_end = j;
+    let mut local_rev = Vec::with_capacity(i.min(j) + 16);
+    let mut state = DpTraceState::MatchOrSub;
+
+    while i > 0 && j > 0 {
+        let t = trace[i * stride + j];
+        match state {
+            DpTraceState::MatchOrSub => match t & TRACE_PREDECESSOR_MASK {
+                TRACE_PRED_STOP => break,
+                TRACE_PRED_MATCH_OR_SUB => {
+                    i -= 1;
+                    j -= 1;
+                    local_rev.push(AlignedCol::MatchOrSub {
+                        ref_aa: query[i],
+                        target_aa: centroid[j],
+                    });
+                }
+                TRACE_PRED_DELETE_FROM_QUERY => state = DpTraceState::DeleteFromQuery,
+                _ => state = DpTraceState::InsertInCentroid,
+            },
+            DpTraceState::DeleteFromQuery => {
+                let stay_f = (t & TRACE_EXTEND_F) != 0;
+                i -= 1;
+                local_rev.push(AlignedCol::Delete { ref_aa: query[i] });
+                if !stay_f {
+                    state = DpTraceState::MatchOrSub;
+                }
+            }
+            DpTraceState::InsertInCentroid => {
+                let stay_e = (t & TRACE_EXTEND_E) != 0;
+                j -= 1;
+                local_rev.push(AlignedCol::Insert {
+                    target_aa: centroid[j],
+                });
+                if !stay_e {
+                    state = DpTraceState::MatchOrSub;
+                }
+            }
+        }
+    }
+
+    let q_start = i;
+    let c_start = j;
+    let c_tail = centroid.len().saturating_sub(c_end);
+    let mut cols = Vec::with_capacity(q_start + c_start + local_rev.len() + c_tail);
+    for &q_res in &query[..q_start] {
+        cols.push(AlignedCol::Delete { ref_aa: q_res });
+    }
+    for &c_res in &centroid[..c_start] {
+        cols.push(AlignedCol::Insert { target_aa: c_res });
+    }
+    cols.extend(local_rev.into_iter().rev());
+    for &c_res in &centroid[c_end..] {
+        cols.push(AlignedCol::Insert { target_aa: c_res });
+    }
+    let _ = q_end;
+    cols
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

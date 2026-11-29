@@ -1818,3 +1818,662 @@ unsafe fn score_striped_i32_wasm_simd128(
         select_max_i32(m01, m23).max(0)
     }
 }
+
+/// Pre-transposed column-outer vertical Farrar striped 32-bit `i32` **Local Smith–Waterman**
+/// Gotoh profile supporting both uniform BLOSUM62 and position-specific PSSM gap penalties up to
+/// `MAX_SEQ_LEN = 65,535` (`INV-SIMD-DP-I32-LONG-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StripedLocalSwProfileI32 {
+    query_len: usize,
+    num_segs: usize,
+    sub_vecs: Box<[SubStripeI8]>,
+    e_open: Box<[SimdVecI32]>,
+    e_ext: Box<[SimdVecI32]>,
+    next_f_open: Box<[SimdVecI32]>,
+    next_f_ext: Box<[SimdVecI32]>,
+    valid_q_mask: Box<[SimdVecI32]>,
+}
+
+impl StripedLocalSwProfileI32 {
+    /// Builds a [`StripedLocalSwProfileI32`] from per-position substitution rows, optional
+    /// `comp_bias`, and per-position `(gap_open, gap_ext)` penalties.
+    ///
+    /// Returns `None` if `query_len == 0`, `query_len > MAX_STRIPED_I32_QUERY_LEN`, any biased
+    /// substitution entry overflows `i8` (`[-128, 127]`), or any gap penalty violates
+    /// `gap_open <= 0`, `gap_ext <= 0`, `gap_open + gap_ext < 0`, or
+    /// `[-MAX_STRIPED_I32_GAP_MAGNITUDE, 0]`.
+    #[must_use]
+    pub fn try_new(
+        rows: &[[i8; Residue::COUNT]],
+        comp_bias: &[i8],
+        col_gaps: &[(i32, i32)],
+    ) -> Option<Self> {
+        let query_len = rows.len();
+        if query_len == 0 || query_len > MAX_STRIPED_I32_QUERY_LEN || col_gaps.len() < query_len {
+            return None;
+        }
+        Self::build_from_accessors(
+            query_len,
+            |q| &rows[q],
+            |q| comp_bias.get(q).copied().unwrap_or(0),
+            |q| col_gaps[q],
+        )
+    }
+
+    /// Builds a [`StripedLocalSwProfileI32`] for a uniform-gap BLOSUM62 query sequence with
+    /// optional per-position composition bias (`INV-SIMD-DP-I32-LONG-1`).
+    #[must_use]
+    pub fn try_new_uniform_blosum62(
+        query: &[Residue],
+        comp_bias: &[i8],
+        gap_open: i32,
+        gap_ext: i32,
+    ) -> Option<Self> {
+        let query_len = query.len();
+        if query_len == 0 || query_len > MAX_STRIPED_I32_QUERY_LEN {
+            return None;
+        }
+        Self::build_from_accessors(
+            query_len,
+            |q| &BLOSUM62_SCORES[query[q].as_usize()],
+            |q| comp_bias.get(q).copied().unwrap_or(0),
+            |_| (gap_open, gap_ext),
+        )
+    }
+
+    fn build_from_accessors<'a, FRow, FBias, FGap>(
+        query_len: usize,
+        row_fn: FRow,
+        bias_fn: FBias,
+        gap_fn: FGap,
+    ) -> Option<Self>
+    where
+        FRow: Fn(usize) -> &'a [i8; Residue::COUNT],
+        FBias: Fn(usize) -> i8,
+        FGap: Fn(usize) -> (i32, i32),
+    {
+        for q in 0..query_len {
+            let (go, ge) = gap_fn(q);
+            if !(-MAX_STRIPED_I32_GAP_MAGNITUDE..=0).contains(&go)
+                || !(-MAX_STRIPED_I32_GAP_MAGNITUDE..=0).contains(&ge)
+                || go.saturating_add(ge) >= 0
+            {
+                return None;
+            }
+        }
+        let num_segs = query_len.div_ceil(8);
+        let mut sub_vecs = vec![SubStripeI8::ZERO; Residue::COUNT * num_segs].into_boxed_slice();
+        let mut e_open = vec![SimdVecI32::NEG_INF; num_segs].into_boxed_slice();
+        let mut e_ext = vec![SimdVecI32::NEG_INF; num_segs].into_boxed_slice();
+        let mut next_f_open = vec![SimdVecI32::NEG_INF; num_segs].into_boxed_slice();
+        let mut next_f_ext = vec![SimdVecI32::NEG_INF; num_segs].into_boxed_slice();
+        let mut valid_q_mask = vec![SimdVecI32::ZERO; num_segs].into_boxed_slice();
+
+        for seg in 0..num_segs {
+            for k in 0..8 {
+                let q = k * num_segs + seg;
+                if q < query_len {
+                    let scores_q = row_fn(q);
+                    let q_bias = i16::from(bias_fn(q));
+                    for aa in 0..Residue::COUNT {
+                        let biased = i8::try_from(i16::from(scores_q[aa]) + q_bias).ok()?;
+                        sub_vecs[aa * num_segs + seg].0[k] = biased;
+                    }
+                    valid_q_mask[seg].0[k] = -1i32;
+                    let (go, ge) = gap_fn(q);
+                    e_open[seg].0[k] = go + ge;
+                    e_ext[seg].0[k] = ge;
+                    if q + 1 < query_len {
+                        let (next_go, next_ge) = gap_fn(q + 1);
+                        next_f_open[seg].0[k] = next_go + next_ge;
+                        next_f_ext[seg].0[k] = next_ge;
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            query_len,
+            num_segs,
+            sub_vecs,
+            e_open,
+            e_ext,
+            next_f_open,
+            next_f_ext,
+            valid_q_mask,
+        })
+    }
+
+    /// Returns the number of query positions encoded in this striped Local SW profile.
+    #[inline]
+    #[must_use]
+    pub const fn query_len(&self) -> usize {
+        self.query_len
+    }
+
+    /// Returns the number of 8-lane striped segments (`query_len.div_ceil(8)`).
+    #[inline]
+    #[must_use]
+    pub const fn num_segs(&self) -> usize {
+        self.num_segs
+    }
+}
+
+impl SimdVecI32 {
+    #[inline]
+    #[must_use]
+    fn bitand(self, mask: Self) -> Self {
+        let mut out = [0i32; 8];
+        for ((slot, &a), &m) in out.iter_mut().zip(&self.0).zip(&mask.0) {
+            *slot = a & m;
+        }
+        Self(out)
+    }
+}
+
+/// Evaluates [`StripedLocalSwProfileI32`] against `target` using exact scalar 8-lane `SimdVecI32`
+/// arithmetic (`INV-SIMD-DP-I32-LONG-1`).
+#[must_use]
+pub fn score_striped_local_sw_i32_scalar(
+    profile: &StripedLocalSwProfileI32,
+    target: &[Residue],
+    v_h: &mut Vec<SimdVecI32>,
+    v_e: &mut Vec<SimdVecI32>,
+) -> i32 {
+    let num_segs = profile.num_segs;
+    if profile.query_len == 0 || target.is_empty() {
+        return 0;
+    }
+    v_h.clear();
+    v_h.resize(num_segs, SimdVecI32::ZERO);
+    v_e.clear();
+    v_e.resize(num_segs, SimdVecI32::ZERO);
+
+    let mut v_max = SimdVecI32::ZERO;
+    for &t_res in target {
+        let aa = t_res.as_usize();
+        let sub_row = &profile.sub_vecs[aa * num_segs..(aa + 1) * num_segs];
+        let mut v_diag = v_h[num_segs - 1].shift_left_1_lane(0);
+        let mut v_f = SimdVecI32::ZERO;
+
+        for seg in 0..num_segs {
+            let h_prev = v_h[seg];
+            let e_curr = v_e[seg]
+                .add(profile.e_ext[seg])
+                .max(h_prev.add(profile.e_open[seg]))
+                .max(SimdVecI32::ZERO);
+            v_e[seg] = e_curr;
+
+            let w_curr = v_diag
+                .add_sub_i8(sub_row[seg])
+                .max(e_curr)
+                .max(SimdVecI32::ZERO);
+            let h_curr = w_curr.max(v_f).bitand(profile.valid_q_mask[seg]);
+            v_h[seg] = h_curr;
+            v_max = v_max.max(h_curr);
+
+            v_f = v_f
+                .add(profile.next_f_ext[seg])
+                .max(h_curr.add(profile.next_f_open[seg]))
+                .max(SimdVecI32::ZERO);
+            v_diag = h_prev;
+        }
+
+        v_f = v_f.shift_left_1_lane(0);
+        let mut seg = 0usize;
+        loop {
+            let old_h = v_h[seg];
+            let h_new = old_h.max(v_f).bitand(profile.valid_q_mask[seg]);
+            v_h[seg] = h_new;
+            v_max = v_max.max(h_new);
+            let thresh = old_h.add(profile.next_f_open[seg]).max(SimdVecI32::ZERO);
+            v_f = v_f.add(profile.next_f_ext[seg]).max(SimdVecI32::ZERO);
+            if !v_f.any_lane_gt(thresh) {
+                break;
+            }
+            seg += 1;
+            if seg == num_segs {
+                seg = 0;
+                v_f = v_f.shift_left_1_lane(0);
+            }
+        }
+    }
+    v_max.horizontal_max().max(0)
+}
+
+/// Evaluates [`StripedLocalSwProfileI32`] against `target` using 8-lane `x86_64` `AVX2`,
+/// `2 x 4`-lane `aarch64` `NEON`, `2 x 4`-lane `wasm32 simd128`, or
+/// [`score_striped_local_sw_i32_scalar`] (`INV-SIMD-DP-I32-LONG-1`).
+#[inline]
+#[must_use]
+pub fn score_striped_local_sw_i32_simd(
+    profile: &StripedLocalSwProfileI32,
+    target: &[Residue],
+    v_h: &mut Vec<SimdVecI32>,
+    v_e: &mut Vec<SimdVecI32>,
+) -> i32 {
+    if profile.query_len == 0 || target.is_empty() {
+        return 0;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: `target_feature = "avx2"` is enabled; `profile.num_segs >= 1`.
+        unsafe { score_striped_local_sw_i32_avx2(profile, target, v_h, v_e) }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `neon` is enabled on `aarch64`; `profile.num_segs >= 1`.
+        unsafe { score_striped_local_sw_i32_neon(profile, target, v_h, v_e) }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: `target_feature = "simd128"` is enabled; `profile.num_segs >= 1`.
+        unsafe { score_striped_local_sw_i32_wasm_simd128(profile, target, v_h, v_e) }
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        score_striped_local_sw_i32_scalar(profile, target, v_h, v_e)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn eval_striped_local_sw_i32_col_avx2(
+    profile: &StripedLocalSwProfileI32,
+    sub_row: &[SubStripeI8],
+    v_h: &mut [SimdVecI32],
+    v_e: &mut [SimdVecI32],
+    v_max: &mut core::arch::x86_64::__m256i,
+) {
+    use core::arch::x86_64::{
+        _mm256_add_epi32, _mm256_and_si256, _mm256_cmpgt_epi32, _mm256_max_epi32,
+        _mm256_movemask_epi8, _mm256_setzero_si256,
+    };
+    let num_segs = profile.num_segs;
+    // SAFETY: Caller guarantees `v_h`, `v_e`, and `sub_row` have `>= num_segs` elements.
+    unsafe {
+        let v_zero = _mm256_setzero_si256();
+        let mut v_diag = shift_left_1_lane_i32_avx2(load_avx2_i32(&v_h[num_segs - 1]), 0);
+        let mut v_f = v_zero;
+        let mut col_max = *v_max;
+
+        for seg in 0..num_segs {
+            let h_prev = load_avx2_i32(&v_h[seg]);
+            let e_prev = load_avx2_i32(&v_e[seg]);
+            let e_curr = _mm256_max_epi32(
+                v_zero,
+                _mm256_max_epi32(
+                    _mm256_add_epi32(e_prev, load_avx2_i32(&profile.e_ext[seg])),
+                    _mm256_add_epi32(h_prev, load_avx2_i32(&profile.e_open[seg])),
+                ),
+            );
+            store_avx2_i32(&mut v_e[seg], e_curr);
+
+            let w_curr = _mm256_max_epi32(
+                v_zero,
+                _mm256_max_epi32(
+                    _mm256_add_epi32(v_diag, load_sub_i8_as_i32x8_avx2(&sub_row[seg])),
+                    e_curr,
+                ),
+            );
+            let h_curr = _mm256_and_si256(
+                _mm256_max_epi32(w_curr, v_f),
+                load_avx2_i32(&profile.valid_q_mask[seg]),
+            );
+            store_avx2_i32(&mut v_h[seg], h_curr);
+            col_max = _mm256_max_epi32(col_max, h_curr);
+
+            v_f = _mm256_max_epi32(
+                v_zero,
+                _mm256_max_epi32(
+                    _mm256_add_epi32(v_f, load_avx2_i32(&profile.next_f_ext[seg])),
+                    _mm256_add_epi32(h_curr, load_avx2_i32(&profile.next_f_open[seg])),
+                ),
+            );
+            v_diag = h_prev;
+        }
+
+        v_f = shift_left_1_lane_i32_avx2(v_f, 0);
+        let mut seg = 0usize;
+        loop {
+            let old_h = load_avx2_i32(&v_h[seg]);
+            let h_new = _mm256_and_si256(
+                _mm256_max_epi32(old_h, v_f),
+                load_avx2_i32(&profile.valid_q_mask[seg]),
+            );
+            store_avx2_i32(&mut v_h[seg], h_new);
+            col_max = _mm256_max_epi32(col_max, h_new);
+            let thresh = _mm256_max_epi32(
+                v_zero,
+                _mm256_add_epi32(old_h, load_avx2_i32(&profile.next_f_open[seg])),
+            );
+            v_f = _mm256_max_epi32(
+                v_zero,
+                _mm256_add_epi32(v_f, load_avx2_i32(&profile.next_f_ext[seg])),
+            );
+            if _mm256_movemask_epi8(_mm256_cmpgt_epi32(v_f, thresh)) == 0 {
+                break;
+            }
+            seg += 1;
+            if seg == num_segs {
+                seg = 0;
+                v_f = shift_left_1_lane_i32_avx2(v_f, 0);
+            }
+        }
+        *v_max = col_max;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn score_striped_local_sw_i32_avx2(
+    profile: &StripedLocalSwProfileI32,
+    target: &[Residue],
+    v_h: &mut Vec<SimdVecI32>,
+    v_e: &mut Vec<SimdVecI32>,
+) -> i32 {
+    use core::arch::x86_64::_mm256_setzero_si256;
+
+    let num_segs = profile.num_segs;
+    v_h.clear();
+    v_h.resize(num_segs, SimdVecI32::ZERO);
+    v_e.clear();
+    v_e.resize(num_segs, SimdVecI32::ZERO);
+
+    let t_u8 = residue_slice_as_u8(target);
+    // SAFETY: `target_feature = "avx2"` is enabled; `v_h` and `v_e` have `num_segs` elements.
+    unsafe {
+        let mut v_max = _mm256_setzero_si256();
+        for &aa_u8 in t_u8 {
+            let aa = usize::from(aa_u8);
+            let sub_row = &profile.sub_vecs[aa * num_segs..(aa + 1) * num_segs];
+            eval_striped_local_sw_i32_col_avx2(profile, sub_row, v_h, v_e, &mut v_max);
+        }
+        horizontal_max_i32_avx2(v_max).max(0)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+unsafe fn eval_striped_local_sw_i32_col_neon(
+    profile: &StripedLocalSwProfileI32,
+    sub_row: &[SubStripeI8],
+    v_h: &mut [SimdVecI32],
+    v_e: &mut [SimdVecI32],
+    v_max: &mut (
+        core::arch::aarch64::int32x4_t,
+        core::arch::aarch64::int32x4_t,
+    ),
+) {
+    use core::arch::aarch64::{
+        vaddq_s32, vandq_s32, vcgtq_s32, vdupq_n_s32, vmaxq_s32, vmaxvq_u32, vorrq_u32,
+    };
+    let num_segs = profile.num_segs;
+    // SAFETY: Caller guarantees `v_h`, `v_e`, and `sub_row` have `>= num_segs` elements.
+    unsafe {
+        let v_zero = vdupq_n_s32(0);
+        let mut v_diag = shift_left_1_lane_i32_neon(load_neon_i32x8(&v_h[num_segs - 1]), 0);
+        let mut v_f = (v_zero, v_zero);
+        let mut col_max = *v_max;
+
+        for seg in 0..num_segs {
+            let h_prev = load_neon_i32x8(&v_h[seg]);
+            let e_prev = load_neon_i32x8(&v_e[seg]);
+            let e_ext = load_neon_i32x8(&profile.e_ext[seg]);
+            let e_open = load_neon_i32x8(&profile.e_open[seg]);
+            let e_curr = (
+                vmaxq_s32(
+                    v_zero,
+                    vmaxq_s32(vaddq_s32(e_prev.0, e_ext.0), vaddq_s32(h_prev.0, e_open.0)),
+                ),
+                vmaxq_s32(
+                    v_zero,
+                    vmaxq_s32(vaddq_s32(e_prev.1, e_ext.1), vaddq_s32(h_prev.1, e_open.1)),
+                ),
+            );
+            store_neon_i32x8(&mut v_e[seg], e_curr);
+
+            let sub = load_sub_i8_as_i32x8_neon(&sub_row[seg]);
+            let w_curr = (
+                vmaxq_s32(v_zero, vmaxq_s32(vaddq_s32(v_diag.0, sub.0), e_curr.0)),
+                vmaxq_s32(v_zero, vmaxq_s32(vaddq_s32(v_diag.1, sub.1), e_curr.1)),
+            );
+            let mask = load_neon_i32x8(&profile.valid_q_mask[seg]);
+            let h_curr = (
+                vandq_s32(vmaxq_s32(w_curr.0, v_f.0), mask.0),
+                vandq_s32(vmaxq_s32(w_curr.1, v_f.1), mask.1),
+            );
+            store_neon_i32x8(&mut v_h[seg], h_curr);
+            col_max = (
+                vmaxq_s32(col_max.0, h_curr.0),
+                vmaxq_s32(col_max.1, h_curr.1),
+            );
+
+            let nf_ext = load_neon_i32x8(&profile.next_f_ext[seg]);
+            let nf_open = load_neon_i32x8(&profile.next_f_open[seg]);
+            v_f = (
+                vmaxq_s32(
+                    v_zero,
+                    vmaxq_s32(vaddq_s32(v_f.0, nf_ext.0), vaddq_s32(h_curr.0, nf_open.0)),
+                ),
+                vmaxq_s32(
+                    v_zero,
+                    vmaxq_s32(vaddq_s32(v_f.1, nf_ext.1), vaddq_s32(h_curr.1, nf_open.1)),
+                ),
+            );
+            v_diag = h_prev;
+        }
+
+        v_f = shift_left_1_lane_i32_neon(v_f, 0);
+        let mut seg = 0usize;
+        loop {
+            let old_h = load_neon_i32x8(&v_h[seg]);
+            let mask = load_neon_i32x8(&profile.valid_q_mask[seg]);
+            let h_new = (
+                vandq_s32(vmaxq_s32(old_h.0, v_f.0), mask.0),
+                vandq_s32(vmaxq_s32(old_h.1, v_f.1), mask.1),
+            );
+            store_neon_i32x8(&mut v_h[seg], h_new);
+            col_max = (vmaxq_s32(col_max.0, h_new.0), vmaxq_s32(col_max.1, h_new.1));
+
+            let nf_open = load_neon_i32x8(&profile.next_f_open[seg]);
+            let nf_ext = load_neon_i32x8(&profile.next_f_ext[seg]);
+            let thresh = (
+                vmaxq_s32(v_zero, vaddq_s32(old_h.0, nf_open.0)),
+                vmaxq_s32(v_zero, vaddq_s32(old_h.1, nf_open.1)),
+            );
+            v_f = (
+                vmaxq_s32(v_zero, vaddq_s32(v_f.0, nf_ext.0)),
+                vmaxq_s32(v_zero, vaddq_s32(v_f.1, nf_ext.1)),
+            );
+            if vmaxvq_u32(vorrq_u32(
+                vcgtq_s32(v_f.0, thresh.0),
+                vcgtq_s32(v_f.1, thresh.1),
+            )) == 0
+            {
+                break;
+            }
+            seg += 1;
+            if seg == num_segs {
+                seg = 0;
+                v_f = shift_left_1_lane_i32_neon(v_f, 0);
+            }
+        }
+        *v_max = col_max;
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+unsafe fn score_striped_local_sw_i32_neon(
+    profile: &StripedLocalSwProfileI32,
+    target: &[Residue],
+    v_h: &mut Vec<SimdVecI32>,
+    v_e: &mut Vec<SimdVecI32>,
+) -> i32 {
+    use core::arch::aarch64::{vdupq_n_s32, vmaxq_s32, vmaxvq_s32};
+
+    let num_segs = profile.num_segs;
+    v_h.clear();
+    v_h.resize(num_segs, SimdVecI32::ZERO);
+    v_e.clear();
+    v_e.resize(num_segs, SimdVecI32::ZERO);
+
+    let t_u8 = residue_slice_as_u8(target);
+    // SAFETY: `neon` is enabled on `aarch64`; `v_h` and `v_e` have `num_segs` elements.
+    unsafe {
+        let v_zero = vdupq_n_s32(0);
+        let mut v_max = (v_zero, v_zero);
+        for &aa_u8 in t_u8 {
+            let aa = usize::from(aa_u8);
+            let sub_row = &profile.sub_vecs[aa * num_segs..(aa + 1) * num_segs];
+            eval_striped_local_sw_i32_col_neon(profile, sub_row, v_h, v_e, &mut v_max);
+        }
+        vmaxvq_s32(vmaxq_s32(v_max.0, v_max.1)).max(0)
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn eval_striped_local_sw_i32_col_wasm(
+    profile: &StripedLocalSwProfileI32,
+    sub_row: &[SubStripeI8],
+    v_h: &mut [SimdVecI32],
+    v_e: &mut [SimdVecI32],
+    v_max: &mut (core::arch::wasm32::v128, core::arch::wasm32::v128),
+) {
+    use core::arch::wasm32::{
+        i32x4_add, i32x4_gt, i32x4_max, i32x4_splat, v128_and, v128_any_true, v128_or,
+    };
+    let num_segs = profile.num_segs;
+    // SAFETY: Caller guarantees `v_h`, `v_e`, and `sub_row` have `>= num_segs` elements.
+    unsafe {
+        let v_zero = i32x4_splat(0);
+        let mut v_diag = shift_left_1_lane_i32_wasm(load_wasm_i32x8(&v_h[num_segs - 1]), 0);
+        let mut v_f = (v_zero, v_zero);
+        let mut col_max = *v_max;
+
+        for seg in 0..num_segs {
+            let h_prev = load_wasm_i32x8(&v_h[seg]);
+            let e_prev = load_wasm_i32x8(&v_e[seg]);
+            let e_ext = load_wasm_i32x8(&profile.e_ext[seg]);
+            let e_open = load_wasm_i32x8(&profile.e_open[seg]);
+            let e_curr = (
+                i32x4_max(
+                    v_zero,
+                    i32x4_max(i32x4_add(e_prev.0, e_ext.0), i32x4_add(h_prev.0, e_open.0)),
+                ),
+                i32x4_max(
+                    v_zero,
+                    i32x4_max(i32x4_add(e_prev.1, e_ext.1), i32x4_add(h_prev.1, e_open.1)),
+                ),
+            );
+            store_wasm_i32x8(&mut v_e[seg], e_curr);
+
+            let sub = load_sub_i8_as_i32x8_wasm(&sub_row[seg]);
+            let w_curr = (
+                i32x4_max(v_zero, i32x4_max(i32x4_add(v_diag.0, sub.0), e_curr.0)),
+                i32x4_max(v_zero, i32x4_max(i32x4_add(v_diag.1, sub.1), e_curr.1)),
+            );
+            let mask = load_wasm_i32x8(&profile.valid_q_mask[seg]);
+            let h_curr = (
+                v128_and(i32x4_max(w_curr.0, v_f.0), mask.0),
+                v128_and(i32x4_max(w_curr.1, v_f.1), mask.1),
+            );
+            store_wasm_i32x8(&mut v_h[seg], h_curr);
+            col_max = (
+                i32x4_max(col_max.0, h_curr.0),
+                i32x4_max(col_max.1, h_curr.1),
+            );
+
+            let nf_ext = load_wasm_i32x8(&profile.next_f_ext[seg]);
+            let nf_open = load_wasm_i32x8(&profile.next_f_open[seg]);
+            v_f = (
+                i32x4_max(
+                    v_zero,
+                    i32x4_max(i32x4_add(v_f.0, nf_ext.0), i32x4_add(h_curr.0, nf_open.0)),
+                ),
+                i32x4_max(
+                    v_zero,
+                    i32x4_max(i32x4_add(v_f.1, nf_ext.1), i32x4_add(h_curr.1, nf_open.1)),
+                ),
+            );
+            v_diag = h_prev;
+        }
+
+        v_f = shift_left_1_lane_i32_wasm(v_f, 0);
+        let mut seg = 0usize;
+        loop {
+            let old_h = load_wasm_i32x8(&v_h[seg]);
+            let mask = load_wasm_i32x8(&profile.valid_q_mask[seg]);
+            let h_new = (
+                v128_and(i32x4_max(old_h.0, v_f.0), mask.0),
+                v128_and(i32x4_max(old_h.1, v_f.1), mask.1),
+            );
+            store_wasm_i32x8(&mut v_h[seg], h_new);
+            col_max = (i32x4_max(col_max.0, h_new.0), i32x4_max(col_max.1, h_new.1));
+
+            let nf_open = load_wasm_i32x8(&profile.next_f_open[seg]);
+            let nf_ext = load_wasm_i32x8(&profile.next_f_ext[seg]);
+            let thresh = (
+                i32x4_max(v_zero, i32x4_add(old_h.0, nf_open.0)),
+                i32x4_max(v_zero, i32x4_add(old_h.1, nf_open.1)),
+            );
+            v_f = (
+                i32x4_max(v_zero, i32x4_add(v_f.0, nf_ext.0)),
+                i32x4_max(v_zero, i32x4_add(v_f.1, nf_ext.1)),
+            );
+            if !v128_any_true(v128_or(
+                i32x4_gt(v_f.0, thresh.0),
+                i32x4_gt(v_f.1, thresh.1),
+            )) {
+                break;
+            }
+            seg += 1;
+            if seg == num_segs {
+                seg = 0;
+                v_f = shift_left_1_lane_i32_wasm(v_f, 0);
+            }
+        }
+        *v_max = col_max;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn score_striped_local_sw_i32_wasm_simd128(
+    profile: &StripedLocalSwProfileI32,
+    target: &[Residue],
+    v_h: &mut Vec<SimdVecI32>,
+    v_e: &mut Vec<SimdVecI32>,
+) -> i32 {
+    use core::arch::wasm32::{i32x4_extract_lane, i32x4_max, i32x4_splat};
+
+    let num_segs = profile.num_segs;
+    v_h.clear();
+    v_h.resize(num_segs, SimdVecI32::ZERO);
+    v_e.clear();
+    v_e.resize(num_segs, SimdVecI32::ZERO);
+
+    let t_u8 = residue_slice_as_u8(target);
+    // SAFETY: `target_feature = "simd128"` is enabled; `v_h` and `v_e` have `num_segs` elements.
+    unsafe {
+        let v_zero = i32x4_splat(0);
+        let mut v_max = (v_zero, v_zero);
+        for &aa_u8 in t_u8 {
+            let aa = usize::from(aa_u8);
+            let sub_row = &profile.sub_vecs[aa * num_segs..(aa + 1) * num_segs];
+            eval_striped_local_sw_i32_col_wasm(profile, sub_row, v_h, v_e, &mut v_max);
+        }
+        let m4 = i32x4_max(v_max.0, v_max.1);
+        let m01 = select_max_i32(i32x4_extract_lane::<0>(m4), i32x4_extract_lane::<1>(m4));
+        let m23 = select_max_i32(i32x4_extract_lane::<2>(m4), i32x4_extract_lane::<3>(m4));
+        select_max_i32(m01, m23).max(0)
+    }
+}

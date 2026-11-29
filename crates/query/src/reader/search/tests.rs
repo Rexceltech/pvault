@@ -882,3 +882,120 @@ fn rw14_audit_tie_band_stabilization_is_permutation_invariant_and_depth_first() 
     sort_audit_homolog_hits_with_classifier(&mut degenerate, |_| true);
     assert_eq!(degenerate[0].cluster_id.get(), 80);
 }
+
+#[test]
+fn local_sw_search_stops_cleanly_at_multidomain_partial_homolog_boundaries() -> anyhow::Result<()> {
+    use super::{HomologSearchParams, VaultSearchExt};
+    use crate::colabfold::{MultiClusterMsaQuery, VaultColabFoldExt};
+    use pvault_core::delta::decode_sequence;
+    use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode};
+    use pvault_core::types::{Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    // Query = [Domain A (55 aa) | Domain B (55 aa)] = 110 aa.
+    // Target = [Unrelated X (55 aa) | Domain A (55 aa) | Unrelated Y (55 aa)] = 165 aa.
+    let domain_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAV";
+    let domain_b = "WPNCHQDEKMRFYTVLSAGIPKNHWDQCEFMVRLGTAYSPKNDHCEQWFMTYVAS";
+    let unrelated_x = "CCWWYYHHPPNNDDQQEECCWWYYHHPPNNDDQQEECCWWYYHHPPNNDDQQEEC";
+    let unrelated_y = "HHPPNNCCWWYYDDQQEEHHPPNNCCWWYYDDQQEEHHPPNNCCWWYYDDQQEEH";
+    assert_eq!(domain_a.len(), 55);
+    assert_eq!(domain_b.len(), 55);
+    assert_eq!(unrelated_x.len(), 55);
+    assert_eq!(unrelated_y.len(), 55);
+
+    let query_str = format!("{domain_a}{domain_b}");
+    let target_str = format!("{unrelated_x}{domain_a}{unrelated_y}");
+    let query_res: Vec<Residue> = query_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid aa"))
+        .collect();
+    let target_res: Vec<Residue> = target_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid aa"))
+        .collect();
+
+    // Cluster 0: close Domain-A-only seed (55 aa) to anchor Pass-2 PSSM;
+    // Cluster 1: multi-domain partial homolog [Unrelated X | Domain A | Unrelated Y] (165 aa).
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID DomA\n#=GF AC PF92001.1\nSEED_A/1-55 {domain_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID MultiDom\n#=GF AC PF92002.1\nTARGET_XAY/1-165 {target_str}\n//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("local_sw_multidom.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let storage = LocalMmapStorage::open(&vault_path)?;
+    let reader = VaultReader::open(storage)?;
+
+    for pass_mode in [
+        HomologSearchPassMode::SinglePassFast,
+        HomologSearchPassMode::TwoPassForced,
+    ] {
+        let params = HomologSearchParams {
+            min_pct_id: 20,
+            min_cov: 0,
+            max_e_value: None,
+            comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+            pass_mode,
+            ..HomologSearchParams::default()
+        };
+        let hits = reader.search_homologous_clusters_with_params(&query_res, &params);
+        let multi_hit = hits
+            .iter()
+            .find(|h| h.centroid_len == 165)
+            .expect("multi-domain partial homolog must be recovered by Local SW");
+
+        // Must align strictly to Domain A (1..=55 on query, 56..=110 on target) without forcing
+        // non-homologous Domain B vs Unrelated Y or Unrelated X flanks into the alignment.
+        assert_eq!(multi_hit.query_span.start_1based(), 1);
+        assert_eq!(multi_hit.query_span.end_1based(), 55);
+        assert_eq!(multi_hit.centroid_span.start_1based(), 56);
+        assert_eq!(multi_hit.centroid_span.end_1based(), 110);
+        assert_eq!(multi_hit.pct_id_aligned, 100);
+        assert_eq!(multi_hit.cov_query, 50);
+        assert_eq!(multi_hit.cigar, "55M");
+        assert_eq!(multi_hit.matches_1d, 55);
+        assert_eq!(multi_hit.mismatches_1d, 0);
+        assert_eq!(
+            decode_sequence(&query_res, &multi_hit.query_to_centroid)?,
+            target_res,
+            "local SW SequenceDelta must losslessly decode the full 165-aa target centroid"
+        );
+    }
+
+    // Verify ColabFold A3M projection emits Domain A uppercase and Domain B as `-` with zero
+    // terminal target overhang leaks (`INV-COLABFOLD-EXPANDALN-1`).
+    let mut msa_query = MultiClusterMsaQuery::new("101", &query_res);
+    msa_query.pass_mode = HomologSearchPassMode::TwoPassForced;
+    let bundle = reader.synthesize_query_msa(&msa_query)?;
+    let a3m = String::from_utf8(
+        bundle.to_wire_bytes(crate::colabfold::ColabFoldA3mWireFormat::StandaloneCardinalityA3m),
+    )?;
+    let member_rows: Vec<&str> = a3m
+        .lines()
+        .skip(3)
+        .filter(|l| !l.starts_with('>'))
+        .collect();
+    assert!(
+        !member_rows.is_empty(),
+        "expected projected member rows in synthesized A3M"
+    );
+    for row in &member_rows {
+        assert_eq!(
+            row.len(),
+            query_str.len(),
+            "no terminal lowercase overhang may leak into projected A3M row: {row}"
+        );
+        assert_eq!(&row[..55], domain_a);
+        assert!(
+            row[55..].bytes().all(|b| b == b'-'),
+            "unaligned Domain B suffix must be emitted strictly as `-` gaps, got: {row}"
+        );
+    }
+    Ok(())
+}
