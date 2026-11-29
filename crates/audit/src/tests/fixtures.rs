@@ -155,10 +155,10 @@ fn derive_test_clade_and_fitness(
     let neff = chain.neff.unwrap_or(0.0);
     if chain.homolog_count >= 2 && neff > 1.5 {
         (
-            crate::chain_eval::CladeEvalOutcome::Evaluated {
+            crate::chain_eval::CladeEvalOutcome::Audited {
                 cluster_homologs: chain.homolog_count,
                 aligned_homologs: chain.homolog_count,
-                aligned_neff: neff,
+                neff,
                 aligned_pct_id: 95.0,
                 aligned_span: None,
                 unaudited_segments: Vec::new(),
@@ -174,7 +174,7 @@ fn derive_test_clade_and_fitness(
             crate::chain_eval::CladeEvalOutcome::ShallowClade {
                 cluster_homologs: chain.homolog_count,
                 aligned_homologs: chain.homolog_count,
-                aligned_neff: neff,
+                neff,
                 aligned_pct_id: 95.0,
                 reason: crate::chain_eval::ShallowCladeReason::SingletonOrLowNeff,
             },

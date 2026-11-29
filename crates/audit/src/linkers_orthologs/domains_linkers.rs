@@ -633,6 +633,7 @@ impl PdomFamilySummary {
     }
 }
 
+#[derive(Clone, Default)]
 pub(crate) struct PreDomakPdomResult {
     pub(crate) spans: Vec<LabeledDomainSpan>,
     pub(crate) sea_spans: Vec<pvault_core::types::ConstructSpan1>,

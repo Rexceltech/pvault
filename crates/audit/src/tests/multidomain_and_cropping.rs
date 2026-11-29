@@ -1425,13 +1425,41 @@ fn edge_case_2a_terminal_idr_prose_guard_partially_trimmed() {
     assert!(!partial_rem.contains("Δloop -> GGS"));
 }
 
+fn build_synthetic_test_spine(
+    full_seq: &[Residue],
+    atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    quality_q: Vec<u8>,
+) -> super::super::chain_eval::PrecomputedChainSpine {
+    use super::super::chain_eval::PrecomputedChainSpine;
+    use super::super::surface_and_rescue::PrecomputedChainSpineCore;
+    let poly = pvault_core::types::PolypeptideSlice::full_length(full_seq);
+    let mut p3d = build_synthetic_precomputed_3d(full_seq, atoms0, None);
+    p3d.resolved_3d.ensemble.state0.quality_q = quality_q;
+    let core = PrecomputedChainSpineCore::build(poly, Some(&p3d));
+    PrecomputedChainSpine {
+        matched_motifs: Vec::new(),
+        pre_resolved_3d: Some(std::sync::Arc::new(p3d)),
+        core,
+        quaternary_interface_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
+        interchain_3d_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
+        interchain_disulfide_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
+        cofactor_pocket_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
+        vetted_cofactor_contacts:
+            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
+        vetted_primary_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
+        direct_primary_verified_cofactors: Vec::new(),
+        propagated_metal_cys_construct_indices: Vec::new(),
+        verified_3d_cofactors: Vec::new(),
+        verified_3d_cofactor_spans: Vec::new(),
+        has_shared_3d_co_complex: false,
+    }
+}
+
 #[test]
 fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() {
-    use super::super::chain_eval::PrecomputedChainSpine;
     use super::super::crop_3d::{FourLayerCropInput, resolve_4layer_3d_soluble_core_crop};
-    use super::super::surface_and_rescue::{
-        PrecomputedChainSpineCore, build_single_sequence_clade_and_hoisted,
-    };
+    use super::super::surface_and_rescue::build_single_sequence_clade_and_hoisted;
     use pvault_core::types::{CentroidCol0, PolypeptideSlice};
 
     // 120-aa construct: 40-aa N-terminal low-complexity tail + 80-aa folded core (41..=120)
@@ -1445,30 +1473,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     let poly = PolypeptideSlice::full_length(&full_seq);
     let base_crop = compute_soluble_core_crop(poly);
     let atoms0 = synthesize_compact_core_with_extended_tails(&full_seq, 40, 120);
-
-    let make_spine = |quality_q: Vec<u8>| {
-        let mut p3d = build_synthetic_precomputed_3d(&full_seq, atoms0.clone(), None);
-        p3d.resolved_3d.ensemble.state0.quality_q = quality_q;
-        let core = PrecomputedChainSpineCore::build(poly, Some(&p3d));
-        PrecomputedChainSpine {
-            matched_motifs: Vec::new(),
-            pre_resolved_3d: Some(std::sync::Arc::new(p3d)),
-            core,
-            quaternary_interface_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
-            interchain_3d_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
-            interchain_disulfide_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
-            cofactor_pocket_mask: pvault_core::types::FrameMask::falses(full_seq.len()),
-            vetted_cofactor_contacts:
-                crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
-            vetted_primary_atom_contacts:
-                crate::chain_eval::holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
-            direct_primary_verified_cofactors: Vec::new(),
-            propagated_metal_cys_construct_indices: Vec::new(),
-            verified_3d_cofactors: Vec::new(),
-            verified_3d_cofactor_spans: Vec::new(),
-            has_shared_3d_co_complex: false,
-        }
-    };
+    let make_spine = |quality_q| build_synthetic_test_spine(&full_seq, atoms0.clone(), quality_q);
 
     // (a) MSA-conserved motif anchor at aa 6..=10 blocks N-terminal crop over mobile (pLDDT 32) tail
     let mut q_msa = vec![32u8; 120];
@@ -1483,6 +1488,11 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     let aligned: Vec<Option<CentroidCol0>> = (0..120)
         .map(|i| CentroidCol0::new(u16::try_from(i).expect("u16")))
         .collect();
+    let cargo_cleavage = pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+        poly,
+        ConstructCompartmentIntent::Cytosolic,
+        pvault_core::biophysics::CleavageEvalOptions::default(),
+    );
     let run_crop = |crop_in, spine, clade_profile, aligned_query_cols| {
         resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
             construct_slice: poly,
@@ -1494,9 +1504,10 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
             base_crop: crop_in,
             pre_abstention_reason: None,
             spine,
+            admitted_domains: &[],
             clade_profile,
             aligned_query_cols,
-            cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
+            cargo_cleavage_profile: &cargo_cleavage,
         })
     };
     let out_msa = run_crop(base_crop.clone(), &spine_msa, Some(&clade), Some(&aligned));
@@ -1504,7 +1515,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     let msa_msg = out_msa.abstention_reason.expect("MSA abstention reason");
     assert!(
         msa_msg.contains("aa 6..=10") && msa_msg.contains("conserved MSA anchor"),
-        "Expected MSA motif span aa 6..=10, got: {msa_msg}"
+        "{msa_msg}"
     );
 
     // (b) Single-tailed chain: N-term has moderate pLDDT 58 (fails <50 mobility gate) while folded C-term

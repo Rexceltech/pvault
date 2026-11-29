@@ -6,9 +6,10 @@
 //! affinity tag or protease scar leakage (`DDDDK`, `IEGR`, `TEV`, `HRV-3C`, `Thrombin`, `SUMO`)
 //! into `violations[]` unrepresentable by construction.
 
+use super::SingleChainAuditInput;
 use super::domain_cover::{
-    CladeEpistasisEvalInput, ClusterParentMatch, ClusterParentMatchSpec, InitiatorMet1Exemption,
-    MultiDomainEvalState, MultidomainWindowEvalInput, align_query_slice_to_explicit_parent,
+    ClusterParentMatch, ClusterParentMatchSpec, InitiatorMet1Exemption, MultiDomainEvalState,
+    MultidomainWindowEvalInput, align_query_slice_to_explicit_parent,
     compute_window_aligned_identity_counts, detect_synthetic_initiator_m1_vs_ref,
     drop_leading_residue_from_map, expand_window_cols_to_construct,
 };
@@ -373,7 +374,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// invariant while pre-cleavage affinity tags and protease scars (`DDDDK`, `IEGR`, `TEV`,
     /// `HRV-3C`, `Thrombin`, `SUMO`) can never leak into `violations[]` (`INV-SEAM-TARGET-CORE-5`).
     pub(super) fn collect_clustered_single_chain_violations(
-        eval_in: &CladeEpistasisEvalInput<'_>,
+        input: &SingleChainAuditInput<'_>,
         target_core: TargetCoreView<'_>,
         centroid_residues: &[Residue],
         clade_profile: &CladeConservationProfile,
@@ -385,10 +386,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Option<Vec<Option<CentroidCol0>>>,
         bool,
     ) {
-        let chain = eval_in.chain;
+        let chain = input.chain;
+        let spine = input.spine;
+        let pre_resolved_3d = spine.pre_resolved_3d.as_deref();
         let core_res = target_core.residues();
         let core_map = target_core.to_residue_map();
-        let explicit_parent_aln = eval_in.explicit_parent.and_then(|parent| {
+        let explicit_parent_aln = input.explicit_parent.and_then(|parent| {
             align_query_slice_to_explicit_parent(core_res, &parent.residues, None, true).map(
                 |aln| {
                     (
@@ -410,9 +413,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             core_res,
             &core_map,
             centroid_residues,
-            eval_in.pre_resolved_3d,
-            eval_in.vetted_contacts,
-            eval_in.vetted_primary_atom_contacts,
+            pre_resolved_3d,
+            spine.vetted_cofactor_contacts.as_ref(),
+            spine.vetted_primary_atom_contacts.as_ref(),
         );
         let (mut violations, core_cols_opt, has_unanchored_impossible_site) =
             Self::collect_window_column_violations(&WindowViolationEvalArgs {
@@ -423,7 +426,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 starts_at_bio_nterm: true,
                 clade_profile,
                 contact_positions: &projected_contacts,
-                p3d_opt: eval_in.pre_resolved_3d,
+                p3d_opt: pre_resolved_3d,
                 is_exact_vault_member,
                 has_explicit_reference_parent: explicit_cluster_selector,
                 explicit_parent_residues: explicit_parent_slice,

@@ -478,10 +478,10 @@ fn wave4a_req1_natural_ortholog_drift_omits_negative_delta_e_in_pass() {
         fitness_scope: None,
         unscored_out_of_domain_positions: Vec::new(),
     };
-    let drift_clade = CladeEvalOutcome::Evaluated {
+    let drift_clade = CladeEvalOutcome::Audited {
         cluster_homologs: 60,
         aligned_homologs: 60,
-        aligned_neff: 30.0,
+        neff: 30.0,
         aligned_pct_id: 96.0,
         violations: Vec::new(),
         aligned_span: None,
@@ -643,10 +643,10 @@ fn wave4a_req2_domak_3d_bisected_globular_domain_and_controls() {
     let mut ch_half = make_minimal_chain_dto(half_seq);
     ch_half.homolog_count = 40;
     ch_half.neff = Some(20.0);
-    let clean_clade = CladeEvalOutcome::Evaluated {
+    let clean_clade = CladeEvalOutcome::Audited {
         cluster_homologs: 40,
         aligned_homologs: 40,
-        aligned_neff: 20.0,
+        neff: 20.0,
         aligned_pct_id: 98.0,
         violations: Vec::new(),
         aligned_span: None,

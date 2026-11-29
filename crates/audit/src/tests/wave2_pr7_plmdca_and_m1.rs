@@ -759,6 +759,7 @@ fn test_pool_pass2_policy_matrix_and_lazy_topo() {
         query: &q_def,
         explicit_parent: None,
         mature_bounds: Some((0, 180)),
+        stage1_topology_spans: None,
     };
     let mut lazy_topo = None;
     assert_eq!(
@@ -786,6 +787,7 @@ fn test_pool_pass2_policy_matrix_and_lazy_topo() {
         query: &q_dms,
         explicit_parent: None,
         mature_bounds: Some((0, 180)),
+        stage1_topology_spans: None,
     };
     assert_eq!(
         resolve_segment_pool_pass2_policy(&ctx_dms, &map_long, true, &mut lazy_topo),
@@ -806,6 +808,7 @@ fn test_pool_pass2_policy_matrix_and_lazy_topo() {
         query: &q_epi,
         explicit_parent: Some(&parent),
         mature_bounds: Some((45, 180)),
+        stage1_topology_spans: None,
     };
     assert_eq!(
         resolve_segment_pool_pass2_policy(&ctx_epi, &map_short, false, &mut lazy_topo),
@@ -906,6 +909,7 @@ fn test_pool_pass2_pre_reduction_permutation_invariance() {
         query: &q_epi,
         explicit_parent: None,
         mature_bounds: Some((0, 200)),
+        stage1_topology_spans: None,
     };
     let cid_shared = ClusterId::new(7).expect("cid 7");
     let make_hit = |cid: ClusterId, s1: u16, e1: u16| {

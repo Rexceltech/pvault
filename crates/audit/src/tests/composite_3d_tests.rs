@@ -1,9 +1,9 @@
 //! Evicted unit tests for `pvault_audit::composite_3d`.
 
 use crate::chain_eval::PrecomputedChainSpine;
-use crate::composite_3d::{CompositeSurfaceAccumulator, CompositeWindowAccumulators};
 use crate::dto::{ChainSurfaceAuditDto, ProjectedDomainTemplateDto};
 use crate::structural_model::DomainResidueMap;
+use crate::surface_and_rescue::CompositeSurfaceAccumulator;
 use pvault_core::types::{CofactorCode, ConstructSpan1, Residue, StructureSource};
 
 fn mk_domain(
@@ -254,20 +254,16 @@ fn composite_p1d_fallback_upgrades_60pct_apo_afdb_to_100pct_holo_pdb_and_preserv
     assert!(best.1.is_none());
 
     // Verify verified 3D cofactor extraction on the winning template retains ZN
-    let mut acc = CompositeWindowAccumulators {
-        cofactor_pocket_mask: vec![false; dom_res.len()],
-        ..CompositeWindowAccumulators::default()
-    };
-    let _ = audit.merge_window_holo_cofactors(
+    let holo = audit.resolve_window_holo_vetting(
         best.0.as_ref(),
         best.1.as_ref().map(|t| t.p3d.as_ref()),
         &dom_res,
         &id_map,
+        dom_res.len(),
         crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(false),
-        &mut acc,
     );
     assert!(
-        acc.verified_3d_cofactors.contains(&zn),
+        holo.verified_cofactors.contains(&zn),
         "merged window holo cofactors must contain verified ZN"
     );
 }

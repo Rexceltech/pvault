@@ -680,14 +680,14 @@ impl FitnessEvalOutcome {
     ) -> Self {
         if !self.is_mpnn_3d_only()
             && let CladeEvalOutcome::ShallowClade {
-                aligned_neff,
+                neff,
                 aligned_pct_id,
                 reason,
                 ..
             } = cropped_clade
         {
             return Self::AbstainedShallowClade {
-                neff: *aligned_neff,
+                neff: *neff,
                 aligned_pct_id: *aligned_pct_id,
                 reason: *reason,
             };
@@ -803,11 +803,12 @@ impl FitnessEvalOutcome {
 }
 
 /// Fail-closed, mutually exclusive clade conservation outcome (`INV-W0-3`, `INV-W4A-7`,
-/// `INV-SCI-EXTERNAL-ORACLE-1`).
+/// `INV-W3-RW12-NEFF-2`, `INV-SCI-EXTERNAL-ORACLE-1`).
 ///
-/// Violations can exist strictly under [`Self::Evaluated`], making `UnalignedMismatch` +
-/// `ULTRACONSERVED_VIOLATION` unrepresentable at compile time. Mutational `ΔE` fitness lives in
-/// the single unified [`FitnessEvalOutcome`] channel on `ChainEvolutionaryAnd3dExtras`.
+/// Violations and audited evolutionary depth (`neff >= 1.0`, finite) live strictly inside
+/// [`Self::Audited`], making both `UnalignedMismatch + ULTRACONSERVED_VIOLATION` and
+/// `Audited + n_eff == 0.0` unrepresentable at compile time. Mutational `ΔE` fitness lives in
+/// the single unified [`FitnessEvalOutcome`] channel on `ChainHomologyStage2`.
 #[derive(Clone, Debug, Default)]
 pub(crate) enum CladeEvalOutcome {
     #[default]
@@ -820,14 +821,14 @@ pub(crate) enum CladeEvalOutcome {
     ShallowClade {
         cluster_homologs: usize,
         aligned_homologs: usize,
-        aligned_neff: f32,
+        neff: f32,
         aligned_pct_id: f32,
         reason: ShallowCladeReason,
     },
-    Evaluated {
+    Audited {
         cluster_homologs: usize,
         aligned_homologs: usize,
-        aligned_neff: f32,
+        neff: f32,
         aligned_pct_id: f32,
         /// Honest expressed/eval-frame 1-based span actually aligned to the clade MSA (`P0-4`).
         aligned_span: Option<ConstructSpan1>,
@@ -855,6 +856,19 @@ impl CladeEvalOutcome {
     /// (`neff >= 5.0 && aligned_homologs >= 5`, `INV-W4A-7`).
     pub(crate) const TWILIGHT_ZONE_DEEP_CLADE_ID_PCT: f32 = 40.0;
 
+    /// Clamps any non-empty aligned clade's effective depth to a finite value `>= 1.0`
+    /// (`INV-W3-RW12-NEFF-2`: since the weighted sum of any non-empty alignment is `>= 1.0`, an audited
+    /// or shallow aligned clade can never carry `neff == 0.0` or `NaN`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn sanitize_aligned_neff(raw_neff: f32) -> f32 {
+        if raw_neff.is_finite() {
+            raw_neff.max(1.0)
+        } else {
+            1.0
+        }
+    }
+
     /// Evaluates whether a zero-violation clade fails closed into [`Self::ShallowClade`] and
     /// returns the exact [`ShallowCladeReason`]. Shared identically by [`Self::from_alignment`]
     /// and [`Self::for_cropped_span`] (`INV-W4A-7`).
@@ -862,13 +876,13 @@ impl CladeEvalOutcome {
     #[must_use]
     fn classify_zero_violation_shallow_reason(
         aligned_homologs: usize,
-        aligned_neff: f32,
+        neff: f32,
         aligned_pct_id: f32,
     ) -> Option<ShallowCladeReason> {
-        if aligned_homologs < 2 || !aligned_neff.is_finite() || aligned_neff <= 1.5 {
+        if aligned_homologs < 2 || !neff.is_finite() || neff <= 1.5 {
             Some(ShallowCladeReason::SingletonOrLowNeff)
         } else if aligned_pct_id < Self::TWILIGHT_ZONE_DEEP_CLADE_ID_PCT
-            && DeepCladeEvidence::try_new(aligned_neff, aligned_homologs).is_none()
+            && DeepCladeEvidence::try_new(neff, aligned_homologs).is_none()
         {
             Some(ShallowCladeReason::TwilightZoneShallowClade)
         } else {
@@ -876,14 +890,28 @@ impl CladeEvalOutcome {
         }
     }
 
+    /// Single-authority effective clade depth (`INV-W3-RW12-NEFF-2`), returning `Some(neff >= 1.0)`
+    /// for [`Self::Audited`] and [`Self::ShallowClade`] and `None` otherwise.
+    #[inline]
+    #[must_use]
+    pub(crate) fn neff(&self) -> Option<f32> {
+        match *self {
+            Self::Audited { neff, .. } | Self::ShallowClade { neff, .. } => {
+                Some(Self::sanitize_aligned_neff(neff))
+            }
+            Self::NoCluster | Self::EmptyWhereFilter | Self::UnalignedMismatch { .. } => None,
+        }
+    }
+
     /// Builds [`Self`] from alignment statistics, discarding any raw violations whenever the chain
     /// fails the `15.0%` identity / non-empty alignment gate (`UnalignedMismatch`) or is a
     /// singleton (`aligned_homologs < 2`).
     ///
-    /// For multi-sequence low-diversity (`aligned_neff <= 1.5`) or low-identity twilight-zone
+    /// For multi-sequence low-diversity (`neff <= 1.5`) or low-identity twilight-zone
     /// shallow clades (`aligned_pct_id < 40.0%` and `DeepCladeEvidence::try_new == None`),
     /// zero-violation queries fail closed into [`Self::ShallowClade`] (never emitting a false-green
-    /// `CLADE_CONSERVATION_PASS`), while explicit conserved-column violations stay [`Self::Evaluated`].
+    /// `CLADE_CONSERVATION_PASS`), while explicit conserved-column violations stay [`Self::Audited`]
+    /// with a guaranteed finite `neff >= 1.0` (`INV-W3-RW12-NEFF-2`).
     #[must_use]
     pub(crate) fn from_alignment(
         stats: CladeAlignmentStats,
@@ -905,37 +933,36 @@ impl CladeEvalOutcome {
             Self::ShallowClade {
                 cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
                 aligned_homologs: stats.aligned_homologs,
-                aligned_neff: if stats.aligned_neff.is_finite() {
-                    stats.aligned_neff
-                } else {
-                    1.0
-                },
+                neff: Self::sanitize_aligned_neff(stats.aligned_neff),
                 aligned_pct_id: stats.aligned_pct_id,
                 reason: ShallowCladeReason::SingletonOrLowNeff,
             }
-        } else if violations.is_empty()
-            && let Some(reason) = Self::classify_zero_violation_shallow_reason(
-                stats.aligned_homologs,
-                stats.aligned_neff,
-                stats.aligned_pct_id,
-            )
-        {
-            Self::ShallowClade {
-                cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
-                aligned_homologs: stats.aligned_homologs,
-                aligned_neff: stats.aligned_neff,
-                aligned_pct_id: stats.aligned_pct_id,
-                reason,
-            }
         } else {
-            Self::Evaluated {
-                cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
-                aligned_homologs: stats.aligned_homologs,
-                aligned_neff: stats.aligned_neff,
-                aligned_pct_id: stats.aligned_pct_id,
-                aligned_span: None,
-                unaudited_segments: Vec::new(),
-                violations,
+            let safe_neff = Self::sanitize_aligned_neff(stats.aligned_neff);
+            if violations.is_empty()
+                && let Some(reason) = Self::classify_zero_violation_shallow_reason(
+                    stats.aligned_homologs,
+                    safe_neff,
+                    stats.aligned_pct_id,
+                )
+            {
+                Self::ShallowClade {
+                    cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
+                    aligned_homologs: stats.aligned_homologs,
+                    neff: safe_neff,
+                    aligned_pct_id: stats.aligned_pct_id,
+                    reason,
+                }
+            } else {
+                Self::Audited {
+                    cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
+                    aligned_homologs: stats.aligned_homologs,
+                    neff: safe_neff,
+                    aligned_pct_id: stats.aligned_pct_id,
+                    aligned_span: None,
+                    unaudited_segments: Vec::new(),
+                    violations,
+                }
             }
         }
     }
@@ -950,18 +977,15 @@ impl CladeEvalOutcome {
         msa_fitness: FitnessEvalOutcome,
     ) -> FitnessEvalOutcome {
         match self {
-            Self::Evaluated {
-                aligned_neff,
+            Self::Audited {
+                neff,
                 aligned_pct_id,
                 ..
             } => {
-                if !aligned_neff.is_finite() || *aligned_neff <= 1.5 {
+                let safe_neff = Self::sanitize_aligned_neff(*neff);
+                if safe_neff <= 1.5 {
                     FitnessEvalOutcome::AbstainedShallowClade {
-                        neff: if aligned_neff.is_finite() {
-                            *aligned_neff
-                        } else {
-                            1.0
-                        },
+                        neff: safe_neff,
                         aligned_pct_id: *aligned_pct_id,
                         reason: ShallowCladeReason::SingletonOrLowNeff,
                     }
@@ -970,12 +994,12 @@ impl CladeEvalOutcome {
                 }
             }
             Self::ShallowClade {
-                aligned_neff,
+                neff,
                 aligned_pct_id,
                 reason,
                 ..
             } => FitnessEvalOutcome::AbstainedShallowClade {
-                neff: *aligned_neff,
+                neff: Self::sanitize_aligned_neff(*neff),
                 aligned_pct_id: *aligned_pct_id,
                 reason: *reason,
             },
@@ -1017,14 +1041,14 @@ impl CladeEvalOutcome {
 
     /// Reconciles `cluster_homologs` against the chain's vault-wide `homolog_count`
     /// computed across matched clusters so `CLADE_CONSERVATION_SKIPPED` (including after a
-    /// `CroppedCore` downgrade from low-diversity `Evaluated` to `ShallowClade`) never
+    /// `CroppedCore` downgrade from low-diversity `Audited` to `ShallowClade`) never
     /// contradicts `ChainViabilityDto.homolog_count`.
     pub(crate) fn reconcile_vault_homolog_count(&mut self, vault_homolog_count: usize) {
         match self {
             Self::ShallowClade {
                 cluster_homologs, ..
             }
-            | Self::Evaluated {
+            | Self::Audited {
                 cluster_homologs, ..
             } => {
                 *cluster_homologs = (*cluster_homologs).max(vault_homolog_count);
@@ -1036,7 +1060,7 @@ impl CladeEvalOutcome {
     #[must_use]
     pub(crate) fn violations(&self) -> &[ConstructColumnViolationDto] {
         match self {
-            Self::Evaluated { violations, .. } => violations.as_slice(),
+            Self::Audited { violations, .. } => violations.as_slice(),
             Self::NoCluster
             | Self::EmptyWhereFilter
             | Self::UnalignedMismatch { .. }
@@ -1050,11 +1074,11 @@ impl CladeEvalOutcome {
     #[must_use]
     pub(crate) fn deep_clade_evidence(&self) -> Option<DeepCladeEvidence> {
         match self {
-            Self::Evaluated {
+            Self::Audited {
                 aligned_homologs,
-                aligned_neff,
+                neff,
                 ..
-            } => DeepCladeEvidence::try_new(*aligned_neff, *aligned_homologs),
+            } => DeepCladeEvidence::try_new(Self::sanitize_aligned_neff(*neff), *aligned_homologs),
             Self::NoCluster
             | Self::EmptyWhereFilter
             | Self::UnalignedMismatch { .. }
@@ -1062,8 +1086,8 @@ impl CladeEvalOutcome {
         }
     }
 
-    /// Projects [`Self`] onto a `CroppedCore` span, filtering `Evaluated.violations` to `span`.
-    /// If cropping removes all violations from a low-diversity (`aligned_neff <= 1.5`) or
+    /// Projects [`Self`] onto a `CroppedCore` span, filtering `Audited.violations` to `span`.
+    /// If cropping removes all violations from a low-diversity (`neff <= 1.5`) or
     /// twilight-zone shallow (`aligned_pct_id < 40.0%`, `DeepCladeEvidence == None`) cluster,
     /// degrades to [`Self::ShallowClade`] so `CroppedCore` never emits a false-green PASS
     /// (`INV-W4A-7`).
@@ -1072,15 +1096,16 @@ impl CladeEvalOutcome {
         let cs = span.start_1based();
         let ce = span.end_1based();
         match self {
-            Self::Evaluated {
+            Self::Audited {
                 cluster_homologs,
                 aligned_homologs,
-                aligned_neff,
+                neff,
                 aligned_pct_id,
                 aligned_span,
                 unaudited_segments,
                 violations,
             } => {
+                let safe_neff = Self::sanitize_aligned_neff(*neff);
                 let cropped_violations: Vec<_> = violations
                     .iter()
                     .filter(|v| {
@@ -1106,26 +1131,22 @@ impl CladeEvalOutcome {
                 if cropped_violations.is_empty()
                     && let Some(reason) = Self::classify_zero_violation_shallow_reason(
                         *aligned_homologs,
-                        *aligned_neff,
+                        safe_neff,
                         *aligned_pct_id,
                     )
                 {
                     Self::ShallowClade {
                         cluster_homologs: (*cluster_homologs).max(*aligned_homologs),
                         aligned_homologs: *aligned_homologs,
-                        aligned_neff: if aligned_neff.is_finite() {
-                            *aligned_neff
-                        } else {
-                            1.0
-                        },
+                        neff: safe_neff,
                         aligned_pct_id: *aligned_pct_id,
                         reason,
                     }
                 } else {
-                    Self::Evaluated {
+                    Self::Audited {
                         cluster_homologs: *cluster_homologs,
                         aligned_homologs: *aligned_homologs,
-                        aligned_neff: *aligned_neff,
+                        neff: safe_neff,
                         aligned_pct_id: *aligned_pct_id,
                         aligned_span: cropped_aligned_span,
                         unaudited_segments: cropped_unaudited,

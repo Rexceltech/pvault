@@ -477,7 +477,7 @@ fn wave0_outcomes_cropped_low_diversity_preserves_reconciled_cluster_homologs() 
     low_div_viol.reconcile_vault_homolog_count(23);
     assert!(matches!(
         low_div_viol,
-        CladeEvalOutcome::Evaluated {
+        CladeEvalOutcome::Audited {
             cluster_homologs: 23,
             aligned_homologs: 3,
             ..
@@ -557,10 +557,10 @@ fn wave0_outcomes_shallow_homolog_reconciliation_and_low_coverage_fitness() {
     );
 
     // 2. FitnessEvalOutcome::AbstainedLowCoverage renders cleanly.
-    let low_cov = CladeEvalOutcome::Evaluated {
+    let low_cov = CladeEvalOutcome::Audited {
         cluster_homologs: 40,
         aligned_homologs: 40,
-        aligned_neff: 25.0,
+        neff: 25.0,
         aligned_pct_id: 95.0,
         aligned_span: None,
         unaudited_segments: Vec::new(),

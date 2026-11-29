@@ -1228,6 +1228,7 @@ fn append_no_cluster_diagnostic(
 
 fn append_evaluated_clade_diagnostics(
     chain: &ChainViabilityDto,
+    audited_neff: f32,
     violations: &[ConstructColumnViolationDto],
     aligned_span: Option<ConstructSpan1>,
     unaudited_segments: &[ConstructSpan1],
@@ -1259,15 +1260,18 @@ fn append_evaluated_clade_diagnostics(
             }
             _ => String::new(),
         };
+        let display_neff = chain
+            .neff
+            .filter(|n| n.is_finite() && *n >= 1.0)
+            .unwrap_or(audited_neff);
         out.push(make_chain_pass_diagnostic(
             chain,
             cat,
             aligned_span,
             AuditDiagnosticCode::CladeConservationPass,
             format!(
-                "0 conserved clade or cofactor-contact column violations across {} homologs (Neff = {:.1}{delta_str}).",
+                "0 conserved clade or cofactor-contact column violations across {} homologs (Neff = {display_neff:.1}{delta_str}).",
                 chain.homolog_count,
-                chain.neff.unwrap_or(1.0)
             ),
         ));
     } else if !violations.is_empty() {
@@ -1304,7 +1308,8 @@ pub(super) fn append_chain_evolutionary_diagnostics(
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
     match ctx.clade_outcome {
-        CladeEvalOutcome::Evaluated {
+        CladeEvalOutcome::Audited {
+            neff,
             violations,
             aligned_span,
             unaudited_segments,
@@ -1312,6 +1317,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         } => {
             append_evaluated_clade_diagnostics(
                 chain,
+                CladeEvalOutcome::sanitize_aligned_neff(*neff),
                 violations,
                 *aligned_span,
                 unaudited_segments,
@@ -1338,7 +1344,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         CladeEvalOutcome::ShallowClade {
             cluster_homologs,
             aligned_homologs,
-            aligned_neff,
+            neff,
             aligned_pct_id,
             reason,
         } => {
@@ -1348,7 +1354,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
                 ShallowCladeDiagInfo {
                     cluster_homologs: *cluster_homologs,
                     aligned_homologs: *aligned_homologs,
-                    aligned_neff: *aligned_neff,
+                    aligned_neff: CladeEvalOutcome::sanitize_aligned_neff(*neff),
                     aligned_pct_id: *aligned_pct_id,
                     reason: *reason,
                 },
@@ -1405,13 +1411,19 @@ fn append_chain_fitness_track(
 ) {
     if matches!(ctx.fitness_outcome, FitnessEvalOutcome::NotApplicable)
         && let CladeEvalOutcome::ShallowClade {
-            aligned_neff,
+            neff,
             aligned_pct_id,
             reason,
             ..
         } = ctx.clade_outcome
     {
-        append_shallow_clade_fitness_skipped(chain, *aligned_neff, *aligned_pct_id, *reason, out);
+        append_shallow_clade_fitness_skipped(
+            chain,
+            CladeEvalOutcome::sanitize_aligned_neff(*neff),
+            *aligned_pct_id,
+            *reason,
+            out,
+        );
     } else {
         append_fitness_outcome_diagnostic(
             chain,

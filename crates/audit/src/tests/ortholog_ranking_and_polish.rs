@@ -464,6 +464,11 @@ fn partial_trim_stop_reason_transparency_for_non_3d_anchors_and_clean_core_trims
     let (residues, base_crop, clean_spine) =
         build_disordered_overhang_crop_fixture(seq_len, 60, 110);
     let slice = PolypeptideSlice::full_length(&residues);
+    let cargo_cleavage = pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+        slice,
+        ConstructCompartmentIntent::Cytosolic,
+        pvault_core::biophysics::CleavageEvalOptions::default(),
+    );
 
     // 1. Clean trim directly to 3D folded core (aa 60..=110) -> NO "; halted before" noise
     let clean_out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
@@ -475,9 +480,10 @@ fn partial_trim_stop_reason_transparency_for_non_3d_anchors_and_clean_core_trims
         base_crop: base_crop.clone(),
         pre_abstention_reason: None,
         spine: &clean_spine,
+        admitted_domains: &[],
         clade_profile: None,
         aligned_query_cols: None,
-        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
+        cargo_cleavage_profile: &cargo_cleavage,
     });
     assert!(clean_out.crop.crop_applied);
     assert_eq!(clean_out.crop.rationale.len(), 2);
@@ -511,9 +517,10 @@ fn partial_trim_stop_reason_transparency_for_non_3d_anchors_and_clean_core_trims
         base_crop: base_crop.clone(),
         pre_abstention_reason: None,
         spine: &clean_spine,
+        admitted_domains: &[],
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&aligned_cols),
-        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
+        cargo_cleavage_profile: &cargo_cleavage,
     });
     assert!(
         msa_out.crop.rationale[0].contains("; halted before conserved MSA island (aa 30..=34)"),
@@ -532,6 +539,11 @@ fn partial_trim_stop_reason_transparency_for_interface_cofactor_coiled_coil_and_
     let seq_len = 160usize;
     let (residues, base_crop, _) = build_disordered_overhang_crop_fixture(seq_len, 60, 110);
     let slice = PolypeptideSlice::full_length(&residues);
+    let cargo_cleavage = pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+        slice,
+        ConstructCompartmentIntent::Cytosolic,
+        pvault_core::biophysics::CleavageEvalOptions::default(),
+    );
 
     // 3. N-term halted by single-residue interchain interface anchor (aa 32) & C-term halted by cofactor pocket (aa 130 -> ±2 = 128..=132)
     let (_, _, mut iface_spine) = build_disordered_overhang_crop_fixture(seq_len, 60, 110);
@@ -546,9 +558,10 @@ fn partial_trim_stop_reason_transparency_for_interface_cofactor_coiled_coil_and_
         base_crop: base_crop.clone(),
         pre_abstention_reason: None,
         spine: &iface_spine,
+        admitted_domains: &[],
         clade_profile: None,
         aligned_query_cols: None,
-        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
+        cargo_cleavage_profile: &cargo_cleavage,
     });
     assert!(
         iface_out.crop.rationale[0].contains("; halted before interchain interface anchor (aa 32)"),
@@ -590,9 +603,10 @@ fn partial_trim_stop_reason_transparency_for_interface_cofactor_coiled_coil_and_
         base_crop: cc_crop,
         pre_abstention_reason: None,
         spine: &core_spine,
+        admitted_domains: &[],
         clade_profile: None,
         aligned_query_cols: None,
-        cleavage_opts: pvault_core::biophysics::CleavageEvalOptions::default(),
+        cargo_cleavage_profile: &cargo_cleavage,
     });
     assert!(
         cc_out.crop.rationale[0].contains("; halted before coiled-coil anchor (aa 30..=42)"),

@@ -286,6 +286,11 @@ fn w1b_req1_omp_beta_barrel_cytosolic_warning_and_crop_block() {
     base_crop.crop_applied = true;
     base_crop.recommended_span = ConstructSpan1::from_raw_1based(22, 160);
     base_crop.trimmed_n_term_residues = 21;
+    let cargo_cleavage = pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+        poly,
+        ConstructCompartmentIntent::Cytosolic,
+        CleavageEvalOptions::default(),
+    );
     let out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent: ConstructCompartmentIntent::Cytosolic,
@@ -295,9 +300,10 @@ fn w1b_req1_omp_beta_barrel_cytosolic_warning_and_crop_block() {
         base_crop,
         pre_abstention_reason: None,
         spine: &spine,
+        admitted_domains: &[],
         clade_profile: None,
         aligned_query_cols: None,
-        cleavage_opts: CleavageEvalOptions::default(),
+        cargo_cleavage_profile: &cargo_cleavage,
     });
     assert!(
         !out.crop.crop_applied,
@@ -349,6 +355,11 @@ fn w1b_req1_multipass_tm_residual_fragment_gate_and_membrane_intent_hygiene() {
     base_crop.rationale = vec!["Excised 2 TM helices.".to_owned()];
 
     let spine = build_empty_spine(poly);
+    let cargo_cleavage = pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+        poly,
+        ConstructCompartmentIntent::Cytosolic,
+        CleavageEvalOptions::default(),
+    );
     let out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent: ConstructCompartmentIntent::Cytosolic,
@@ -358,9 +369,10 @@ fn w1b_req1_multipass_tm_residual_fragment_gate_and_membrane_intent_hygiene() {
         base_crop: base_crop.clone(),
         pre_abstention_reason: None,
         spine: &spine,
+        admitted_domains: &[],
         clade_profile: None,
         aligned_query_cols: None,
-        cleavage_opts: CleavageEvalOptions::default(),
+        cargo_cleavage_profile: &cargo_cleavage,
     });
     assert!(
         !out.crop.crop_applied,

@@ -667,6 +667,11 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
         verified_3d_cofactor_spans: Vec::new(),
         has_shared_3d_co_complex: false,
     };
+    let cargo_cleavage = pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+        poly,
+        ConstructCompartmentIntent::Cytosolic,
+        CleavageEvalOptions::default(),
+    );
     let out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent: ConstructCompartmentIntent::Cytosolic,
@@ -676,9 +681,10 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
         base_crop: compute_soluble_core_crop(poly),
         pre_abstention_reason: None,
         spine: &spine,
+        admitted_domains: &[],
         clade_profile: None,
         aligned_query_cols: None,
-        cleavage_opts: CleavageEvalOptions::default(),
+        cargo_cleavage_profile: &cargo_cleavage,
     });
     assert_eq!(
         out.fold_authority,

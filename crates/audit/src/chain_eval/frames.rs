@@ -6,11 +6,10 @@
 //! total cargo-to-expressed 1-based coordinate rebasing (`CargoToExpressedFrame`) for N- and
 //! C-terminal built-in fusion constructs (`INV-W2A-THREE-PHASE-BIFURCATION-2`, `INV-W0-1`).
 
-use super::ChainAuditExecutionMode;
-use super::ChainEvolutionaryAnd3dExtras;
 use super::biology::ResolvedSignalPeptide;
 use super::motifs::PartitionedChainMotifs;
 use super::outcomes::{CladeEvalOutcome, RescueTrackOutcome};
+use super::{ChainAuditExecutionMode, ChainHomologyStage2, ChainStructureStage3};
 use crate::ExactMemberAnchor;
 use crate::ExactMemberMatchFrame;
 use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
@@ -748,7 +747,7 @@ impl<'a> TargetCoreView<'a> {
 /// Unconditionally extracted expressed-frame signal peptide bounds for an N-terminally shifted
 /// fusion construct (`cargo_offset0 > 0`), preserving cassette-masked leaders (`sp_start > 1`).
 #[derive(Clone, Debug, Default)]
-pub(super) struct ExpressedSpContext {
+pub(crate) struct ExpressedSpContext {
     pub(super) has_signal_peptide: bool,
     pub(super) provenance: Option<SignalPeptideProvenance>,
     pub(super) cleavage_pos: Option<ConstructPos1>,
@@ -1014,17 +1013,21 @@ impl CargoToExpressedFrame {
         }
     }
 
-    pub(crate) fn rebase_evo_3d(self, evo_3d: &mut ChainEvolutionaryAnd3dExtras) {
+    pub(crate) fn rebase_stage2_and_stage3(
+        self,
+        stage2: &mut ChainHomologyStage2,
+        stage3: &mut ChainStructureStage3,
+    ) {
         if !self.is_bifurcated {
             return;
         }
         if self.offset0 > 0 {
-            if let CladeEvalOutcome::Evaluated {
+            if let CladeEvalOutcome::Audited {
                 ref mut aligned_span,
                 ref mut unaudited_segments,
                 ref mut violations,
                 ..
-            } = evo_3d.clade_outcome
+            } = stage2.clade_outcome
             {
                 *aligned_span = aligned_span.map(|sp| self.shift_span(sp));
                 for seg in unaudited_segments {
@@ -1034,13 +1037,13 @@ impl CargoToExpressedFrame {
                     viol.query_pos_1based = viol.query_pos_1based.map(|p| self.shift_pos(p));
                 }
             }
-            self.rebase_fitness_outcome(&mut evo_3d.fitness_outcome);
-            if let RescueTrackOutcome::Proposed(ref mut muts) = evo_3d.pross_outcome {
+            self.rebase_fitness_outcome(&mut stage2.fitness_outcome);
+            if let RescueTrackOutcome::Proposed(ref mut muts) = stage3.pross_outcome {
                 for m in muts {
                     m.position_1based = self.shift_pos(m.position_1based);
                 }
             }
-            if let RescueTrackOutcome::Proposed(ref mut patches) = evo_3d.serp_outcome {
+            if let RescueTrackOutcome::Proposed(ref mut patches) = stage3.serp_outcome {
                 for patch in patches {
                     patch.span = self.shift_span(patch.span);
                     for tok in &mut patch.suggested_substitutions {
@@ -1051,11 +1054,11 @@ impl CargoToExpressedFrame {
                 }
             }
         }
-        evo_3d
+        stage3
             .structural_model
             .rebase_construct_positions(usize::from(self.offset0), self.expressed_len);
-        if let Some(cols) = evo_3d.aligned_query_cols.take() {
-            evo_3d.aligned_query_cols = Some(self.expand_aligned_cols(cols));
+        if let Some(cols) = stage2.aligned_query_cols.take() {
+            stage2.aligned_query_cols = Some(self.expand_aligned_cols(cols));
         }
     }
 

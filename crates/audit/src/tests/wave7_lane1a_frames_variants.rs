@@ -879,20 +879,17 @@ fn lane1a_5a_omp_beta_barrel_pross_abstention_and_coherence_rule3() {
     assert_omp_pross_skipped_and_coherent(&seq, rep_clustered);
 }
 
-#[test]
-fn lane1a_5b_composite_multidomain_omp_abstains_early_without_pross_scoring() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let dom_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
-    let dom_b = "PGLVAPSQSLSITCTVSGFSLTDYGVHWVRQPPGKGLEWLGVIWAGGSTNYNSALMSRLS";
-    let full = format!("{dom_a}GGGGSGGGGS{dom_b}");
-    let full_res = parse_res(&full);
+fn build_omp_composite_test_svc(
+    tmp: &tempfile::TempDir,
+    dom_a: &str,
+    dom_b: &str,
+) -> VaultService<LocalMmapStorage> {
     let sto = format!(
         "{}{}",
         build_deep_stockholm_cluster("OMP_A", "P0A910_A", dom_a, &[], 28),
         build_deep_stockholm_cluster("OMP_B", "P0A910_B", dom_b, &[], 28),
     );
-    let svc_base = open_sto_service(&tmp, "omp_comp.pvault", &sto);
-
+    let svc_base = open_sto_service(tmp, "omp_comp.pvault", &sto);
     let p3d_path = tmp.path().join("omp_comp.p3d");
     let mut p3d_writer = StructureVaultWriter::new();
     for (acc, s) in [("1OMP_A", dom_a), ("1OMP_B", dom_b)] {
@@ -928,7 +925,17 @@ fn lane1a_5b_composite_multidomain_omp_abstains_early_without_pross_scoring() {
         StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("mmap p3d"))
             .expect("open p3d"),
     );
-    let svc = svc_base.with_structure_vault(p3d);
+    svc_base.with_structure_vault(p3d)
+}
+
+#[test]
+fn lane1a_5b_composite_multidomain_omp_abstains_early_without_pross_scoring() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dom_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let dom_b = "PGLVAPSQSLSITCTVSGFSLTDYGVHWVRQPPGKGLEWLGVIWAGGSTNYNSALMSRLS";
+    let full = format!("{dom_a}GGGGSGGGGS{dom_b}");
+    let full_res = parse_res(&full);
+    let svc = build_omp_composite_test_svc(&tmp, dom_a, dom_b);
 
     let hits = svc.reader().search_homologous_clusters(&full_res, 8, None);
     let cover: Vec<&_> = hits.iter().take(2).collect();
@@ -952,27 +959,47 @@ fn lane1a_5b_composite_multidomain_omp_abstains_early_without_pross_scoring() {
         )
         .collect();
     let audit_svc = crate::AuditSvc(&svc);
-    if let Some(admitted) = audit_svc.admit_multidomain_composite_domains(
-        &crate::composite_3d::CompositeDomain3dAdmitInput {
-            construct_slice: PolypeptideSlice::full_length(&full_res),
-            segments: &segments,
-            domain_evo_cache: &[],
-            query: &q,
-            spine: &spine,
-        },
+    let construct_slice = PolypeptideSlice::full_length(&full_res);
+    let cargo_cleavage_profile =
+        pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+            construct_slice,
+            q.intent,
+            CleavageEvalOptions::default(),
+        );
+    let stage2 = crate::chain_eval::ChainHomologyStage2::default();
+    if let Some(admitted) = audit_svc.try_admit_composite_3d_domains(
+        &full_res,
+        &segments,
+        &spine,
+        &stage2,
+        crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(false),
     ) {
-        let outcome = audit_svc.evaluate_admitted_composite_domains(
+        let resolved_3d_mask =
+            crate::structural_model::ChainStructuralModel::compute_resolved_3d_mask(
+                &admitted,
+                full_res.len(),
+            );
+        let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+        let outcome = audit_svc.evaluate_chain_domains_surface_and_rescue(
             admitted,
-            &crate::composite_3d::CompositeDomain3dEvalInput {
-                construct_slice: PolypeptideSlice::full_length(&full_res),
-                query: &q,
+            &crate::surface_and_rescue::UnifiedDomain3dEvalInput {
+                construct_slice,
+                intent: q.intent,
+                include_rescue: q.include_rescue,
+                vault_name: q.vault_name,
+                rescue_caps: (8, 4),
                 spine: &spine,
-                active_crop: &crop,
+                cargo_cleavage_profile: &cargo_cleavage_profile,
                 cleavage_opts: CleavageEvalOptions::default(),
+                active_crop: &crop,
+                has_signal_peptide: false,
                 antibody_ig_v: false,
                 topology_class: ChainTopologyClass::OuterMembraneBetaBarrel,
                 labeled_domains: &[],
+                resolved_3d_mask,
+                single_track_fold_authority: None,
             },
+            &mut mpnn_cache,
         );
         assert_eq!(
             outcome.pross_outcome,

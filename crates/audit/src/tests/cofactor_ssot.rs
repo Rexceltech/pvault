@@ -327,11 +327,19 @@ fn rw17_post_3d_redox_reconciliation_disulfide_over_16_metal_bifurcated_and_seco
         "Single-Cys-occupied CxxC must remain surfaced"
     );
 
-    // 4. Spine propagated metal Cys flows into `collect_chain_redox_occupied_cys_1based`.
+    // 4. Spine propagated metal Cys flows into `collect_spine_disulfide_and_redox_cys`.
     let mut spine = PrecomputedChainSpine::empty_short_circuit(80);
     spine.propagated_metal_cys_construct_indices = vec![10, 13];
-    let collected =
-        super::super::chain_eval::collect_chain_redox_occupied_cys_1based(&[], &spine, None);
+    let mut ss = Vec::new();
+    let mut collected = Vec::new();
+    super::super::surface_and_rescue::collect_spine_disulfide_and_redox_cys(
+        &spine,
+        true,
+        &mut ss,
+        &mut collected,
+    );
+    collected.sort_unstable();
+    collected.dedup();
     assert_eq!(collected, occupied_first);
 }
 

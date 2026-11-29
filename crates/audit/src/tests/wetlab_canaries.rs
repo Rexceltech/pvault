@@ -975,11 +975,11 @@ fn canary_p0_2_and_p2_1_entropy_sort_and_reference_anchor_prose() {
     let chain = make_minimal_chain_dto(&parse_canary_res(wt_base));
     let v_high_h = make_test_ultra_violation(5, "V", "I", 0.81, false);
     let v_zero_h = make_test_ultra_violation(10, "H", "A", 0.0, true);
-    let clade = crate::chain_eval::CladeEvalOutcome::Evaluated {
+    let clade = crate::chain_eval::CladeEvalOutcome::Audited {
         violations: vec![v_high_h, v_zero_h],
         cluster_homologs: 20,
         aligned_homologs: 20,
-        aligned_neff: 12.0,
+        neff: 12.0,
         aligned_pct_id: 95.0,
         aligned_span: None,
         unaudited_segments: Vec::new(),
@@ -1024,11 +1024,11 @@ fn canary_p0_2_and_p2_1_entropy_sort_and_reference_anchor_prose() {
         cov_diag.message
     );
 
-    let unanchored_clade = crate::chain_eval::CladeEvalOutcome::Evaluated {
+    let unanchored_clade = crate::chain_eval::CladeEvalOutcome::Audited {
         violations: Vec::new(),
         cluster_homologs: 20,
         aligned_homologs: 20,
-        aligned_neff: 12.0,
+        neff: 12.0,
         aligned_pct_id: 98.0,
         aligned_span: None,
         unaudited_segments: Vec::new(),

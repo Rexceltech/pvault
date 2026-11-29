@@ -384,12 +384,12 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
         identity_pct: 99,
     };
     let frame = CargoToExpressedFrame::from_fusion(Some(fusion_hit), 221);
-    let mut evo_3d = crate::chain_eval::ChainEvolutionaryAnd3dExtras {
-        clade_outcome: CladeEvalOutcome::Evaluated {
+    let mut stage2 = crate::chain_eval::ChainHomologyStage2 {
+        clade_outcome: CladeEvalOutcome::Audited {
             violations: Vec::new(),
             cluster_homologs: 20,
             aligned_homologs: 20,
-            aligned_neff: 12.0,
+            neff: 12.0,
             aligned_pct_id: 99.0,
             aligned_span: Some(cspan(56, 121)),
             unaudited_segments: Vec::new(),
@@ -408,11 +408,9 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
         ),
         ..Default::default()
     };
-    frame.rebase_evo_3d(&mut evo_3d);
-    let rebased = evo_3d
-        .resolved_fitness_outcome()
-        .scored()
-        .expect("rebased fitness");
+    let mut stage3 = crate::chain_eval::ChainStructureStage3::default();
+    frame.rebase_stage2_and_stage3(&mut stage2, &mut stage3);
+    let rebased = stage2.fitness_outcome.scored().expect("rebased fitness");
     assert_eq!(
         rebased.fitness_scope,
         Some(FitnessScope::DomainScoped {
