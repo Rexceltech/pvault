@@ -6,8 +6,8 @@ use crate::chain_eval::mpnn::{ChainMpnnCache, try_evaluate_mpnn_3d_only_fitness_
 use crate::chain_eval::outcomes::CropDecision;
 use crate::chain_eval::{CladeEvalOutcome, FitnessEvalOutcome, RescueTrackOutcome};
 use crate::diagnostics::{
-    AuditDiagnosticCode, AuditSuiteRequestFlags, ChainDiagnosticsInput, OneDDiagnosticsContext,
-    OrthologComplexContext, build_single_chain_diagnostics,
+    AuditDiagnosticCode, AuditSuiteRequestFlags, AuditedSlice, OneDDiagnosticsContext,
+    OrthologComplexContext, emit_slice_diagnostics,
 };
 use crate::{ConstructAuditQuery, VaultAuditExt};
 use pvault_3d::ProssRescueSource;
@@ -145,7 +145,7 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics_suppress_skipped_and_respect_v
         .collect();
     let chain = make_minimal_chain_dto(&seq);
     let run_mpnn_diags = |fitness_outcome: &FitnessEvalOutcome| {
-        build_single_chain_diagnostics(&ChainDiagnosticsInput {
+        emit_slice_diagnostics(&AuditedSlice {
             chain: &chain,
             vault_name: Some("sprot2503"),
             execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
@@ -168,9 +168,11 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics_suppress_skipped_and_respect_v
             domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
             linker_eval: &crate::chain_eval::LinkerEvalOutcome::Unannotated,
             crop_decision: &CropDecision::NotNeeded,
-            raw_has_native_leading_sp: false,
             suite_flags: AuditSuiteRequestFlags::default(),
-            is_cropped_slice: false,
+            slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+            pyrrolysine_positions: &[],
+            bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+            organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
             one_d_ctx: OneDDiagnosticsContext::default(),
         })
     };

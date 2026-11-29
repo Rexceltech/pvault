@@ -1,4 +1,4 @@
-use super::super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
+use super::super::diagnostics::{AuditedSlice, SliceKind, emit_slice_diagnostics};
 use super::super::surface_and_rescue::build_single_sequence_clade_and_hoisted;
 use super::super::*;
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -244,20 +244,26 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
         .iter()
         .map(|&span| crate::chain_eval::ClassifiedNglycSite::high_occupancy_lumenal(span))
         .collect();
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain,
+        slice_kind: SliceKind::FullConstruct,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
         policy: crate::AuditPolicyContext::new(intent, host, include_rescue, false),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
         ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
+        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         biology: derive_test_biology_class(chain),
+        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
+        post_sp_cys_count: chain.cys_count,
+        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
         liability_motifs,
         nglyc_sites: &nglyc_sites,
         selenocysteine_positions: &[],
-        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+        pyrrolysine_positions: &[],
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::new(quaternary_interface_mask),
-        post_sp_cys_count: chain.cys_count,
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         clade_outcome: &clade_outcome,
         fitness_outcome: &fitness_outcome,
         pross_outcome: &pross_outcome,
@@ -266,11 +272,51 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
         crop_decision: &crop_decision,
-        raw_has_native_leading_sp: chain.has_signal_peptide,
-        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        is_cropped_slice: false,
-        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
+}
+
+/// Test-only helper constructing a [`ChainEvaluatedSummary`] from a synthetic [`ChainViabilityDto`]
+/// for Stage-4 multimer pairing & cofactor unit tests (`INV-W4-3`).
+pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::ChainEvaluatedSummary {
+    let biology = derive_test_biology_class(chain);
+    let cleavage_mechanism = chain
+        .cleavage_profile
+        .as_ref()
+        .map_or(pvault_core::biophysics::CleavageMechanism::None, |cp| {
+            cp.n_cleavage_mechanism
+        });
+    let (primary_template_source, primary_template_accession) =
+        chain.surface_audit.as_ref().map_or_else(
+            || (None, chain.primary_template.clone()),
+            |s| (s.template_source, s.template_accession.clone()),
+        );
+    let covalent_heteromer =
+        crate::diagnostics::complex_buffer::CovalentHeteromerEvidence::from_stage_data(
+            chain.seq_len,
+            chain.cys_count,
+            &chain.domains,
+            chain.family_name.as_deref(),
+            biology,
+            chain.surface_audit.as_ref(),
+            &crate::chain_eval::RescueTrackOutcome::NotRequested,
+        );
+    crate::ChainEvaluatedSummary {
+        chain_id: chain.chain_id,
+        header: chain.header.clone(),
+        identical_to_chain_id: chain.identical_to_chain_id,
+        biology,
+        cleavage_mechanism,
+        primary_template_source,
+        primary_template_accession,
+        buffer_audit: chain.buffer_audit,
+        cropped_buffer_audit: chain.cropped_buffer_audit,
+        covalent_heteromer,
+        compartment_hints: chain.compartment_hints.clone(),
+        oxidizing_3d_disulfides: crate::multimer::count_oxidizing_3d_disulfides(
+            chain.surface_audit.as_ref(),
+        ),
+        cofactors: chain.cofactors.clone(),
+    }
 }
 
 pub(super) fn build_synthetic_precomputed_3d(

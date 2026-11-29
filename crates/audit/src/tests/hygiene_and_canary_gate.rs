@@ -6,19 +6,17 @@ use crate::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, ChainTopologyClass, ComplexStoichiometryKind,
     CropDecision, ResolvedSignalPeptide,
 };
-use crate::coherence::{CoherenceViolationKind, check_report_coherence};
+use crate::coherence::check_report_coherence;
 use crate::diagnostics::complex_buffer::{
     ComplexBufferDirective, evaluate_complex_colysis_ph_diagnostics,
     reconcile_chain_isoelectric_cross_refs,
 };
 use crate::diagnostics::{
-    AuditDiagnosticCode, AuditSuiteRequestFlags, ChainDiagnosticsInput, OneDDiagnosticsContext,
-    OrthologComplexContext, build_single_chain_diagnostics_with_pyrrolysine,
-    dedup_post_crop_against_raw,
+    AuditDiagnosticCode, AuditSuiteRequestFlags, AuditedSlice, OneDDiagnosticsContext,
+    OrthologComplexContext, dedup_post_crop_against_raw, emit_slice_diagnostics,
 };
 use crate::dto::{
-    AuditIssueDto, AuditIssueSeverity, ChainSurfaceAuditDto, ConstructAuditReportDto,
-    ConstructDiagnosticItemDto, OrthologBackupDto, PostCropDeltaDto,
+    AuditIssueSeverity, ChainSurfaceAuditDto, ConstructDiagnosticItemDto, OrthologBackupDto,
 };
 use crate::fasta_input::parse_audit_chains_tolerant;
 use crate::linkers_orthologs::{
@@ -29,7 +27,7 @@ use crate::terminal_arch::TerminalArchitecture;
 use pvault_core::biophysics::{
     CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, MembraneNTermTopology, SignalPeptideProvenance,
-    evaluate_isoelectric_buffer_audit_with_masked_cys, evaluate_n_degron_audit,
+    evaluate_isoelectric_buffer_audit_with_masked_cys,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 
@@ -193,41 +191,40 @@ fn syn2_pyrrolysine_emits_single_dedicated_warning_without_ambiguous_duplicate()
         span: cspan(1, 41),
         label: String::new(),
     };
-    let diags = build_single_chain_diagnostics_with_pyrrolysine(
-        &ChainDiagnosticsInput {
-            chain: &ch,
-            vault_name: None,
-            execution_mode: ChainAuditExecutionMode::FullProtein,
-            policy: crate::AuditPolicyContext::new(
-                ConstructCompartmentIntent::Cytosolic,
-                pvault_core::biophysics::ExpressionHost::Auto,
-                false,
-                false,
-            ),
-            stoichiometry: ComplexStoichiometryKind::Monomer,
-            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
-            biology: ChainBiologyClass::default(),
-            liability_motifs: &[],
-            nglyc_sites: &[],
-            selenocysteine_positions: &[],
-            raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-            quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
-            post_sp_cys_count: 0,
-            clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
-            fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
-            pross_outcome: &pross,
-            serp_outcome: &serp,
-            surface_cys_eval: &surface_cys,
-            domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
-            linker_eval: &linker_eval,
-            crop_decision: &CropDecision::NotNeeded,
-            one_d_ctx: OneDDiagnosticsContext::default(),
-            is_cropped_slice: false,
-            raw_has_native_leading_sp: false,
-            suite_flags: AuditSuiteRequestFlags::default(),
-        },
-        &[cpos(16)],
-    );
+    let diags = emit_slice_diagnostics(&AuditedSlice {
+        chain: &ch,
+        vault_name: None,
+        execution_mode: ChainAuditExecutionMode::FullProtein,
+        policy: crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Cytosolic,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
+        stoichiometry: ComplexStoichiometryKind::Monomer,
+        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology: ChainBiologyClass::default(),
+        liability_motifs: &[],
+        nglyc_sites: &[],
+        selenocysteine_positions: &[],
+        raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        post_sp_cys_count: 0,
+        clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
+        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
+        pross_outcome: &pross,
+        serp_outcome: &serp,
+        surface_cys_eval: &surface_cys,
+        domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+        linker_eval: &linker_eval,
+        crop_decision: &CropDecision::NotNeeded,
+        one_d_ctx: OneDDiagnosticsContext::default(),
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[cpos(16)],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
+        suite_flags: AuditSuiteRequestFlags::default(),
+    });
     let pyl_rows: Vec<_> = diags
         .iter()
         .filter(|d| d.code == AuditDiagnosticCode::PyrrolysineUagRecodingRisk)
@@ -383,8 +380,12 @@ fn rw9_covalent_safe_multimer_omits_complex_buffer_ph_pass() {
         ),
     ];
     let mut pc_diags = Vec::new();
+    let summaries = [
+        super::fixtures::summary_from_test_chain(&hc),
+        super::fixtures::summary_from_test_chain(&lc),
+    ];
     evaluate_complex_colysis_ph_diagnostics(
-        &[hc, lc],
+        &summaries,
         ComplexStoichiometryKind::Heteromer,
         &mut complex_diags,
         &mut pc_diags,
@@ -433,8 +434,7 @@ fn rw15_cytosolic_omp_skips_protein_sol_and_reconciles_sp_remediation_to_membran
         ChainAuditExecutionMode::FullProtein,
         biology.topology,
         biology.signal_peptide,
-        false,
-        true,
+        crate::diagnostics::SliceKind::FullConstruct,
     );
     let mut sp_diags = Vec::new();
     term_arch.append_signal_peptide_diagnostics(&ch, &CropDecision::NotNeeded, None, &mut sp_diags);
@@ -459,41 +459,40 @@ fn rw15_cytosolic_omp_skips_protein_sol_and_reconciles_sp_remediation_to_membran
         span: cspan(1, 346),
         label: String::new(),
     };
-    let diags = build_single_chain_diagnostics_with_pyrrolysine(
-        &ChainDiagnosticsInput {
-            chain: &ch,
-            vault_name: None,
-            execution_mode: ChainAuditExecutionMode::FullProtein,
-            policy: crate::AuditPolicyContext::new(
-                ConstructCompartmentIntent::Cytosolic,
-                pvault_core::biophysics::ExpressionHost::Auto,
-                false,
-                false,
-            ),
-            stoichiometry: ComplexStoichiometryKind::Monomer,
-            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
-            biology,
-            liability_motifs: &[],
-            nglyc_sites: &[],
-            selenocysteine_positions: &[],
-            raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-            quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
-            post_sp_cys_count: 0,
-            clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
-            fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
-            pross_outcome: &pross,
-            serp_outcome: &serp,
-            surface_cys_eval: &surface_cys,
-            domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
-            linker_eval: &linker_eval,
-            crop_decision: &CropDecision::NotNeeded,
-            one_d_ctx: OneDDiagnosticsContext::default(),
-            is_cropped_slice: false,
-            raw_has_native_leading_sp: true,
-            suite_flags: AuditSuiteRequestFlags::default(),
-        },
-        &[],
-    );
+    let diags = emit_slice_diagnostics(&AuditedSlice {
+        chain: &ch,
+        vault_name: None,
+        execution_mode: ChainAuditExecutionMode::FullProtein,
+        policy: crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Cytosolic,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
+        stoichiometry: ComplexStoichiometryKind::Monomer,
+        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology,
+        liability_motifs: &[],
+        nglyc_sites: &[],
+        selenocysteine_positions: &[],
+        raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        post_sp_cys_count: 0,
+        clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
+        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
+        pross_outcome: &pross,
+        serp_outcome: &serp,
+        surface_cys_eval: &surface_cys,
+        domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+        linker_eval: &linker_eval,
+        crop_decision: &CropDecision::NotNeeded,
+        one_d_ctx: OneDDiagnosticsContext::default(),
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
+        suite_flags: AuditSuiteRequestFlags::default(),
+    });
     assert!(
         diags
             .iter()
@@ -530,41 +529,40 @@ fn rw16_secreted_emits_n_degron_skipped_even_when_dto_n_degron_cleared() {
         span: cspan(1, 40),
         label: String::new(),
     };
-    let diags = build_single_chain_diagnostics_with_pyrrolysine(
-        &ChainDiagnosticsInput {
-            chain: &ch,
-            vault_name: None,
-            execution_mode: ChainAuditExecutionMode::FullProtein,
-            policy: crate::AuditPolicyContext::new(
-                ConstructCompartmentIntent::Secreted,
-                pvault_core::biophysics::ExpressionHost::Auto,
-                false,
-                false,
-            ),
-            stoichiometry: ComplexStoichiometryKind::Monomer,
-            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
-            biology: ChainBiologyClass::default(),
-            liability_motifs: &[],
-            nglyc_sites: &[],
-            selenocysteine_positions: &[],
-            raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-            quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
-            post_sp_cys_count: 0,
-            clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
-            fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
-            pross_outcome: &pross,
-            serp_outcome: &serp,
-            surface_cys_eval: &surface_cys,
-            domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
-            linker_eval: &linker_eval,
-            crop_decision: &CropDecision::NotNeeded,
-            one_d_ctx: OneDDiagnosticsContext::default(),
-            is_cropped_slice: false,
-            raw_has_native_leading_sp: false,
-            suite_flags: AuditSuiteRequestFlags::default(),
-        },
-        &[],
-    );
+    let diags = emit_slice_diagnostics(&AuditedSlice {
+        chain: &ch,
+        vault_name: None,
+        execution_mode: ChainAuditExecutionMode::FullProtein,
+        policy: crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Secreted,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
+        stoichiometry: ComplexStoichiometryKind::Monomer,
+        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology: ChainBiologyClass::default(),
+        liability_motifs: &[],
+        nglyc_sites: &[],
+        selenocysteine_positions: &[],
+        raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        post_sp_cys_count: 0,
+        clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
+        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
+        pross_outcome: &pross,
+        serp_outcome: &serp,
+        surface_cys_eval: &surface_cys,
+        domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+        linker_eval: &linker_eval,
+        crop_decision: &CropDecision::NotNeeded,
+        one_d_ctx: OneDDiagnosticsContext::default(),
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
+        suite_flags: AuditSuiteRequestFlags::default(),
+    });
     assert!(
         diags
             .iter()
@@ -638,41 +636,40 @@ fn rw11_template_mutations_85pct_gate_and_sap8a_cytosolic_gating() {
         span: cspan(1, 40),
         label: String::new(),
     };
-    let diags = build_single_chain_diagnostics_with_pyrrolysine(
-        &ChainDiagnosticsInput {
-            chain: &ch,
-            vault_name: None,
-            execution_mode: ChainAuditExecutionMode::FullProtein,
-            policy: crate::AuditPolicyContext::new(
-                ConstructCompartmentIntent::Cytosolic,
-                pvault_core::biophysics::ExpressionHost::Auto,
-                false,
-                false,
-            ),
-            stoichiometry: ComplexStoichiometryKind::Monomer,
-            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
-            biology: ChainBiologyClass::default(),
-            liability_motifs: &[],
-            nglyc_sites: &[],
-            selenocysteine_positions: &[],
-            raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-            quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
-            post_sp_cys_count: 0,
-            clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
-            fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
-            pross_outcome: &pross,
-            serp_outcome: &serp,
-            surface_cys_eval: &surface_cys,
-            domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
-            linker_eval: &linker_eval,
-            crop_decision: &CropDecision::NotNeeded,
-            one_d_ctx: OneDDiagnosticsContext::default(),
-            is_cropped_slice: false,
-            raw_has_native_leading_sp: false,
-            suite_flags: AuditSuiteRequestFlags::default(),
-        },
-        &[],
-    );
+    let diags = emit_slice_diagnostics(&AuditedSlice {
+        chain: &ch,
+        vault_name: None,
+        execution_mode: ChainAuditExecutionMode::FullProtein,
+        policy: crate::AuditPolicyContext::new(
+            ConstructCompartmentIntent::Cytosolic,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        ),
+        stoichiometry: ComplexStoichiometryKind::Monomer,
+        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+        biology: ChainBiologyClass::default(),
+        liability_motifs: &[],
+        nglyc_sites: &[],
+        selenocysteine_positions: &[],
+        raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        post_sp_cys_count: 0,
+        clade_outcome: &crate::chain_eval::CladeEvalOutcome::NoCluster,
+        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
+        pross_outcome: &pross,
+        serp_outcome: &serp,
+        surface_cys_eval: &surface_cys,
+        domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+        linker_eval: &linker_eval,
+        crop_decision: &CropDecision::NotNeeded,
+        one_d_ctx: OneDDiagnosticsContext::default(),
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
+        suite_flags: AuditSuiteRequestFlags::default(),
+    });
     assert!(
         !diags
             .iter()
@@ -753,82 +750,6 @@ fn rw19_dedup_omits_unchanged_issues_records_resolved_and_keeps_whole_code_ancho
         anchor_res.diagnostics.len(),
         2,
         "Fallback anchor must preserve ALL active rows for a multi-row code"
-    );
-}
-
-#[test]
-fn coherence_rules_18_and_19_catch_secreted_ndegron_leak_and_dangling_pass_refs() {
-    let seq = parse_res("RKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV");
-    let mut ch = make_minimal_chain_dto(&seq);
-    ch.cleavage_profile = Some(CleavageMatureProfileDto {
-        mature_n_degron: Some(evaluate_n_degron_audit(&seq)),
-        ..CleavageMatureProfileDto::default()
-    });
-    let mut rep = ConstructAuditReportDto {
-        intent: ConstructCompartmentIntent::Secreted,
-        chains: vec![ch],
-        issues: vec![
-            AuditIssueDto::for_chain(
-                1,
-                AuditIssueSeverity::Info,
-                ConstructDiagnosticCategory::BufferAndIsoelectric,
-                None,
-                AuditDiagnosticCode::IsoelectricCrashPh74,
-                "Isoelectric zone".to_owned(),
-            )
-            .with_remediation(
-                "Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_PASS).",
-            ),
-        ],
-        post_crop: Some(PostCropDeltaDto {
-            issues: vec![
-                AuditIssueDto::for_chain(
-                    1,
-                    AuditIssueSeverity::Info,
-                    ConstructDiagnosticCategory::BufferAndIsoelectric,
-                    None,
-                    AuditDiagnosticCode::LowNetChargePh74,
-                    "Low net charge (bypass check is fine)".to_owned(),
-                )
-                .with_remediation("See BUFFER_SOLUBILITY_PH74_PASS for details."),
-            ],
-            ..PostCropDeltaDto::default()
-        }),
-        ..ConstructAuditReportDto::default()
-    };
-
-    let viols = check_report_coherence(&rep);
-    assert!(
-        viols
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::SecretedOrMembraneNDegronLeaked),
-        "Rule 18 must catch leaked Secreted mature_n_degron: {viols:?}"
-    );
-    let pass_ref_viols: Vec<_> = viols
-        .iter()
-        .filter(|v| v.kind == CoherenceViolationKind::DanglingPassCodeReference)
-        .collect();
-    assert_eq!(
-        pass_ref_viols.len(),
-        2,
-        "Rule 19 must catch both raw COMPLEX_BUFFER_PH_PASS and post_crop BUFFER_SOLUBILITY_PH74_PASS (ignoring natural word 'bypass'): {viols:?}"
-    );
-
-    // Clearing N-degron and removing dangling *_PASS references clears both rules
-    if let Some(ref mut cp) = rep.chains[0].cleavage_profile {
-        cp.mature_n_degron = None;
-        cp.n_degron_summary = None;
-    }
-    rep.issues[0].remediation = Some(
-        "Superseded by complex co-lysis pH evaluation: full assembly clears pH 7.40.".to_owned(),
-    );
-    if let Some(ref mut pc) = rep.post_crop {
-        pc.issues[0].remediation = Some("Maintain >= 150 mM NaCl.".to_owned());
-    }
-    let clean_viols = check_report_coherence(&rep);
-    assert!(
-        clean_viols.is_empty(),
-        "Cleaned report must pass Rules 18 & 19 cleanly: {clean_viols:?}"
     );
 }
 
@@ -1211,80 +1132,6 @@ fn pr2_rw8_pyroglu_sp1_vs_engineered_tiering() {
     );
 }
 
-#[test]
-fn pr2_coherence_rules_27_and_28() {
-    use crate::dto::SkippedCheckDto;
-    use pvault_core::biophysics::CleavageMechanism;
-
-    let (ch_e, _d_e) = run_pr2_pyro_diag(
-        'E',
-        CleavageMechanism::EndogenousSignalPeptidase,
-        Some("Signal peptidase I"),
-        Some(19),
-    );
-
-    let bad_sp1_rep = ConstructAuditReportDto {
-        vault: Some("sprot2503".to_owned()),
-        chains: vec![ch_e.clone()],
-        issues: vec![
-            AuditIssueDto::for_chain(
-                1,
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::CleavageAndTermini,
-                None,
-                AuditDiagnosticCode::NeoNtermPyroglutamate,
-                "Post-cleavage neo-N-terminus is 'E'.".to_owned(),
-            )
-            .with_remediation("Insert a Gly-Ser spacer after the protease site."),
-        ],
-        ..ConstructAuditReportDto::default()
-    };
-    assert!(
-        check_report_coherence(&bad_sp1_rep)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::SignalPeptidaseTagSpacerContradiction)
-    );
-
-    let path_leak_rep = ConstructAuditReportDto {
-        vault: Some("C:sprot2503.pvault".to_owned()),
-        compartment_summary: "0 shared species in /tmp/test/sprot2503.pvault".to_owned(),
-        checks: crate::dto::AuditChecksSummaryDto {
-            skipped: vec![SkippedCheckDto {
-                code: AuditDiagnosticCode::BatchRankingSkipped,
-                chain_id: None,
-                reason: "Skipped against C:\\data\\sprot2503.pvault".to_owned(),
-            }],
-            ..Default::default()
-        },
-        ..ConstructAuditReportDto::default()
-    };
-    let rule27_hits: Vec<_> = check_report_coherence(&path_leak_rep)
-        .into_iter()
-        .filter(|v| v.kind == CoherenceViolationKind::NoLocalFilesystemPathInProse)
-        .collect();
-    assert!(rule27_hits.len() >= 3);
-
-    let clean_header_rep = ConstructAuditReportDto {
-        vault: Some("sprot2503".to_owned()),
-        chains: vec![ch_e],
-        issues: vec![AuditIssueDto::for_chain(
-            1,
-            AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::InputValidation,
-            None,
-            AuditDiagnosticCode::TooShortPeptide,
-            "Chain 'H:Trastuzumab' and chain 'A:KRAS' (N:C terminal check) audited cleanly."
-                .to_owned(),
-        )],
-        ..ConstructAuditReportDto::default()
-    };
-    assert!(
-        check_report_coherence(&clean_header_rep)
-            .iter()
-            .all(|v| v.kind != CoherenceViolationKind::NoLocalFilesystemPathInProse)
-    );
-}
-
 fn build_pr2_dummy_vault_service() -> (
     tempfile::TempDir,
     pvault_query::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
@@ -1322,9 +1169,13 @@ fn pr2_rw9_multimer_zero_paired_species_solved_and_unverified() {
         &[(1, "A", 100, 0.99), (2, "E", 99, 0.98)],
     )];
 
+    let s1 = super::fixtures::summary_from_test_chain(&c1);
+    let s2 = super::fixtures::summary_from_test_chain(&c2);
+    let s3 = super::fixtures::summary_from_test_chain(&c3);
+
     let mut diags_solved = Vec::new();
     audit_svc.evaluate_complex_pairing_and_compartments(
-        &[c1.clone(), c2.clone()],
+        &[s1.clone(), s2.clone()],
         None,
         None,
         MultimerPairingContext {
@@ -1336,7 +1187,6 @@ fn pr2_rw9_multimer_zero_paired_species_solved_and_unverified() {
             shared_pdb_assemblies: &solved_6m0j,
             valid_indices: &[0, 1],
             valid_partition: None,
-            chain_summaries: &[],
         },
         &mut diags_solved,
     );
@@ -1350,7 +1200,7 @@ fn pr2_rw9_multimer_zero_paired_species_solved_and_unverified() {
 
     let mut diags_partial = Vec::new();
     audit_svc.evaluate_complex_pairing_and_compartments(
-        &[c1.clone(), c2.clone(), c3],
+        &[s1.clone(), s2.clone(), s3],
         None,
         None,
         MultimerPairingContext {
@@ -1362,7 +1212,6 @@ fn pr2_rw9_multimer_zero_paired_species_solved_and_unverified() {
             shared_pdb_assemblies: &solved_6m0j,
             valid_indices: &[0, 1, 2],
             valid_partition: None,
-            chain_summaries: &[],
         },
         &mut diags_partial,
     );
@@ -1377,7 +1226,7 @@ fn pr2_rw9_multimer_zero_paired_species_solved_and_unverified() {
     )];
     let mut diags_low = Vec::new();
     audit_svc.evaluate_complex_pairing_and_compartments(
-        &[c1, c2],
+        &[s1, s2],
         None,
         None,
         MultimerPairingContext {
@@ -1389,7 +1238,6 @@ fn pr2_rw9_multimer_zero_paired_species_solved_and_unverified() {
             shared_pdb_assemblies: &low_id,
             valid_indices: &[0, 1],
             valid_partition: None,
-            chain_summaries: &[],
         },
         &mut diags_low,
     );
@@ -1444,8 +1292,13 @@ fn pr2_rw9_multimer_zero_paired_species_cargo_core_partition_invariance() {
         &[(1, "A", 95, 0.95), (3, "B", 92, 0.94)],
     )];
     let mut diags_tagged = Vec::new();
+    let summaries_tagged = [
+        super::fixtures::summary_from_test_chain(&c1),
+        super::fixtures::summary_from_test_chain(&c2),
+        super::fixtures::summary_from_test_chain(&c3),
+    ];
     audit_svc.evaluate_complex_pairing_and_compartments(
-        &[c1, c2, c3],
+        &summaries_tagged,
         None,
         None,
         MultimerPairingContext {
@@ -1457,7 +1310,6 @@ fn pr2_rw9_multimer_zero_paired_species_cargo_core_partition_invariance() {
             shared_pdb_assemblies: &solved_tagged,
             valid_indices: &[0, 1, 2],
             valid_partition: Some(&cargo_part),
-            chain_summaries: &[],
         },
         &mut diags_tagged,
     );

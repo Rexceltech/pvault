@@ -20,8 +20,8 @@ use crate::chain_eval::{
     SurfaceCysEval, SurfaceCysEvalContext, apply_pure_antibody_substrate_gate,
 };
 use crate::diagnostics::{
-    AuditSuiteRequestFlags, ChainDiagnosticsInput, OneDDiagnosticsContext, OrthologComplexContext,
-    build_single_chain_diagnostics,
+    AuditSuiteRequestFlags, AuditedSlice, OneDDiagnosticsContext, OrthologComplexContext,
+    emit_slice_diagnostics,
 };
 use crate::dto::{
     AuditIssueSeverity, AuditPolicyContext, ChainSurfaceAuditDto, CofactorAnnotationDto,
@@ -110,7 +110,7 @@ fn run_surface_diag_fixture(
     let serp = RescueTrackOutcome::NotRequested;
     let linker = LinkerEvalOutcome::Unannotated;
     let crop_dec = CropDecision::NotNeeded;
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain,
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -133,8 +133,10 @@ fn run_surface_diag_fixture(
         linker_eval: &linker,
         crop_decision: &crop_dec,
         one_d_ctx: OneDDiagnosticsContext::default(),
-        is_cropped_slice: false,
-        raw_has_native_leading_sp: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         suite_flags: AuditSuiteRequestFlags::default(),
     })
 }

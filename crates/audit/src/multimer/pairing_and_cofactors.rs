@@ -42,13 +42,13 @@ const P1_9_DOMINANT_MEMBER_DEN: u64 = 5;
 const P1_9_MINORITY_MEMBER_FRACTION_INV: u64 = 10;
 
 fn emit_homomer_coevolution_skipped(
-    chains: &[ChainViabilityDto],
+    summaries: &[crate::ChainEvaluatedSummary],
     total_chain_count: usize,
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) -> ComplexPairingEvaluation {
-    let hints = chains
+    let hints = summaries
         .first()
-        .map_or(&[][..], |c| c.compartment_hints.as_slice());
+        .map_or(&[][..], |s| s.compartment_hints.as_slice());
     let compartment_summary = if hints.is_empty() {
         format!(
             "Homo-oligomer ({total_chain_count} identical copies; cross-family taxonomic/operon co-evolution pairing not applicable)."
@@ -76,18 +76,19 @@ fn emit_homomer_coevolution_skipped(
 }
 
 fn emit_monomer_pairing_skipped(
-    chains: &[ChainViabilityDto],
+    summaries: &[crate::ChainEvaluatedSummary],
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) -> ComplexPairingEvaluation {
-    if let Some(first) = chains.first() {
-        diagnostics.push(ConstructDiagnosticItemDto::for_chain(
-            first,
+    if let Some(first) = summaries.first() {
+        let mut item = ConstructDiagnosticItemDto::for_complex(
             ConstructDiagnosticSeverity::Skipped,
             ConstructDiagnosticCategory::MultimerCoEvolution,
-            None,
             AuditDiagnosticCode::MultimerPairingSkipped,
             "Single-chain monomer construct; inter-chain taxonomic species pairing, operon proximity, and compartment co-localization checks skipped.".to_owned(),
-        ));
+        );
+        item.chain_id = Some(first.chain_id);
+        item.chain_header = Some(first.header.clone());
+        diagnostics.push(item);
     }
     ComplexPairingEvaluation {
         compartment_conflict: false,
@@ -177,18 +178,14 @@ struct CompartmentConflictSummary {
 }
 
 fn collect_compartment_conflict_summary(
-    chains: &[ChainViabilityDto],
-    chain_summaries: &[crate::ChainEvaluatedSummary],
+    summaries: &[crate::ChainEvaluatedSummary],
 ) -> Option<CompartmentConflictSummary> {
     let mut intra_ids = Vec::new();
     let mut extra_ids = Vec::new();
-    for chain in chains {
-        let summary = chain_summaries
-            .iter()
-            .find(|s| s.chain_id == chain.chain_id);
-        match classify_chain_conflict_compartment_with_summary(chain, summary) {
-            ChainConflictCompartment::PureIntracellular => intra_ids.push(chain.chain_id),
-            ChainConflictCompartment::PureExtracellular => extra_ids.push(chain.chain_id),
+    for summary in summaries {
+        match classify_chain_conflict_compartment_from_summary(summary) {
+            ChainConflictCompartment::PureIntracellular => intra_ids.push(summary.chain_id),
+            ChainConflictCompartment::PureExtracellular => extra_ids.push(summary.chain_id),
             ChainConflictCompartment::Abstain => {}
         }
     }
@@ -214,10 +211,7 @@ fn collect_compartment_conflict_summary(
 enum VerifiedCoComplexMode<'a> {
     /// Matches an assembly whose verified (`pct_id_1d >= 80`) subunit mappings bridge at least one
     /// `PureIntracellular` and at least one `PureExtracellular` conflicting chain (`coherence.rs` Rule 2).
-    BridgingCompartmentConflict {
-        conflict_chain_ids: &'a [u32],
-        chain_summaries: &'a [crate::ChainEvaluatedSummary],
-    },
+    BridgingCompartmentConflict { conflict_chain_ids: &'a [u32] },
     /// Matches an assembly whose verified (`pct_id_1d >= min_pct_id`) subunit mappings cover every
     /// distinct cargo-core unique valid subunit equivalence class (`>= 2` unique subunits,
     /// `INV-W2A-PARTITION-SEPARATION-4`).
@@ -229,9 +223,8 @@ enum VerifiedCoComplexMode<'a> {
 }
 
 fn find_bridging_compartment_conflict_pdb<'a>(
-    chains: &[ChainViabilityDto],
+    summaries: &[crate::ChainEvaluatedSummary],
     conflict_chain_ids: &[u32],
-    chain_summaries: &[crate::ChainEvaluatedSummary],
     assemblies: &'a [SharedPdbAssemblyDto],
 ) -> Option<&'a str> {
     for asm in assemblies {
@@ -243,11 +236,8 @@ fn find_bridging_compartment_conflict_pdb<'a>(
             {
                 continue;
             }
-            if let Some(chain) = chains.iter().find(|c| c.chain_id == m.query_chain_id) {
-                let summary = chain_summaries
-                    .iter()
-                    .find(|s| s.chain_id == chain.chain_id);
-                match classify_chain_conflict_compartment_with_summary(chain, summary) {
+            if let Some(summary) = summaries.iter().find(|s| s.chain_id == m.query_chain_id) {
+                match classify_chain_conflict_compartment_from_summary(summary) {
                     ChainConflictCompartment::PureIntracellular => has_verified_intra = true,
                     ChainConflictCompartment::PureExtracellular => has_verified_extra = true,
                     ChainConflictCompartment::Abstain => {}
@@ -262,7 +252,7 @@ fn find_bridging_compartment_conflict_pdb<'a>(
 }
 
 fn find_covering_unique_subunits_pdb<'a>(
-    chains: &[ChainViabilityDto],
+    summaries: &[crate::ChainEvaluatedSummary],
     assemblies: &'a [SharedPdbAssemblyDto],
     valid_indices: &[usize],
     valid_partition: Option<&crate::sibling_assembly::SequenceEquivalencePartition>,
@@ -303,10 +293,10 @@ fn find_covering_unique_subunits_pdb<'a>(
         }
         return None;
     }
-    let unique_rep_ids: Vec<u32> = chains
+    let unique_rep_ids: Vec<u32> = summaries
         .iter()
-        .filter(|c| c.identical_to_chain_id.is_none())
-        .map(|c| c.chain_id)
+        .filter(|s| s.identical_to_chain_id.is_none())
+        .map(|s| s.chain_id)
         .collect();
     if unique_rep_ids.len() < 2 || assemblies.is_empty() {
         return None;
@@ -318,10 +308,13 @@ fn find_covering_unique_subunits_pdb<'a>(
             if mapping.pct_id_1d < min_pct_id {
                 continue;
             }
-            let Some(chain) = chains.iter().find(|c| c.chain_id == mapping.query_chain_id) else {
+            let Some(summary) = summaries
+                .iter()
+                .find(|s| s.chain_id == mapping.query_chain_id)
+            else {
                 continue;
             };
-            let rep_id = chain.identical_to_chain_id.unwrap_or(chain.chain_id);
+            let rep_id = summary.identical_to_chain_id.unwrap_or(summary.chain_id);
             if unique_rep_ids.contains(&rep_id) && !covered_reps.contains(&rep_id) {
                 covered_reps.push(rep_id);
                 if covered_reps.len() == unique_rep_ids.len() {
@@ -336,26 +329,20 @@ fn find_covering_unique_subunits_pdb<'a>(
 /// Shared experimental PDB co-complex verification predicate consumed by `MULTIMER_COMPARTMENT_CONFLICT`,
 /// `MULTIMER_ZERO_PAIRED_SPECIES`, and `P1-9` clade-breadth pairing bypass (`INV-PR2-COCOMPLEX-SSOT-4`).
 fn verified_co_complex_pdb<'a>(
-    chains: &[ChainViabilityDto],
+    summaries: &[crate::ChainEvaluatedSummary],
     assemblies: &'a [SharedPdbAssemblyDto],
     mode: VerifiedCoComplexMode<'_>,
 ) -> Option<&'a str> {
     match mode {
-        VerifiedCoComplexMode::BridgingCompartmentConflict {
-            conflict_chain_ids,
-            chain_summaries,
-        } => find_bridging_compartment_conflict_pdb(
-            chains,
-            conflict_chain_ids,
-            chain_summaries,
-            assemblies,
-        ),
+        VerifiedCoComplexMode::BridgingCompartmentConflict { conflict_chain_ids } => {
+            find_bridging_compartment_conflict_pdb(summaries, conflict_chain_ids, assemblies)
+        }
         VerifiedCoComplexMode::CoveringAllUniqueSubunits {
             valid_indices,
             valid_partition,
             min_pct_id,
         } => find_covering_unique_subunits_pdb(
-            chains,
+            summaries,
             assemblies,
             valid_indices,
             valid_partition,
@@ -422,27 +409,26 @@ fn emit_compartment_conflict_outcome(
 }
 
 fn emit_multimer_pairing_and_compartment_outcome(
-    chains: &[ChainViabilityDto],
+    summaries: &[crate::ChainEvaluatedSummary],
     summary: MultimerPairingSummary,
     ctx: MultimerPairingContext<'_>,
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) -> ComplexPairingEvaluation {
     let paired_species_count = summary.paired_species_count;
     let operon_pair_count = summary.operon_pair_count;
-    if let Some(conflict) = collect_compartment_conflict_summary(chains, ctx.chain_summaries) {
+    if let Some(conflict) = collect_compartment_conflict_summary(summaries) {
         let verified_pdb = verified_co_complex_pdb(
-            chains,
+            summaries,
             ctx.shared_pdb_assemblies,
             VerifiedCoComplexMode::BridgingCompartmentConflict {
                 conflict_chain_ids: &conflict.chain_ids,
-                chain_summaries: ctx.chain_summaries,
             },
         );
         return emit_compartment_conflict_outcome(conflict, verified_pdb, summary, diagnostics);
     }
     if paired_species_count == 0 {
         let verified_pdb = verified_co_complex_pdb(
-            chains,
+            summaries,
             ctx.shared_pdb_assemblies,
             VerifiedCoComplexMode::CoveringAllUniqueSubunits {
                 valid_indices: ctx.valid_indices,
@@ -531,48 +517,20 @@ pub(crate) enum ChainConflictCompartment {
 
 const _: () = assert!(core::mem::size_of::<Option<ChainConflictCompartment>>() == 1);
 
-/// Returns `true` iff `hints` represent a peripheral inner-leaflet / prenylated cytosolic protein
-/// (`cell_membrane` / `plasma_membrane` paired with an intracellular/cytoplasmic hint, zero
-/// extracellular/secretory-organelle/outer-membrane hints) backed by 0 TM helices, 0 signal
-/// peptide, and `< 2` oxidizing 3D disulfides (`INV-PR3-RW7-PERIPHERAL-MEMBRANE-5`).
-fn is_peripheral_inner_leaflet_cytosolic(
-    chain: &ChainViabilityDto,
-    summary: Option<&crate::ChainEvaluatedSummary>,
+/// Pure macro-compartment classifier shared by Stage 4 [`ChainEvaluatedSummary`] evaluation and
+/// wire-level `coherence.rs` Rule 2 (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`,
+/// `INV-PR3-RW7-PERIPHERAL-MEMBRANE-5`, `INV-W4-3`).
+fn is_peripheral_inner_leaflet_cytosolic_hints(
+    compartment_hints: &[String],
+    has_sp_or_mem_topology: bool,
+    oxidizing_3d_disulfides: Option<u16>,
 ) -> bool {
-    let has_sp_or_mem_topology = summary.map_or_else(
-        || {
-            chain.tm_helices > 0
-                || chain.has_signal_peptide
-                || crate::chain_eval::ChainTopologyClass::has_outer_membrane_hint(
-                    &chain.compartment_hints,
-                )
-        },
-        |s| {
-            s.biology.topology != crate::chain_eval::ChainTopologyClass::Globular
-                || s.biology.signal_peptide.is_active()
-                || matches!(
-                    s.cleavage_mechanism,
-                    pvault_core::biophysics::CleavageMechanism::EndogenousSignalPeptidase
-                )
-        },
-    );
-    if has_sp_or_mem_topology {
-        return false;
-    }
-    let total_oxidizing_disulfides = chain.surface_audit.as_ref().map_or(0usize, |surf| {
-        let non_cxxc = surf
-            .disulfide_pairs
-            .iter()
-            .filter(|pair| pair.res_j_1based.get().abs_diff(pair.res_i_1based.get()) >= 4)
-            .count();
-        non_cxxc.saturating_add(usize::from(surf.interchain_disulfide_cysteines_count))
-    });
-    if total_oxidizing_disulfides >= 2 {
+    if has_sp_or_mem_topology || oxidizing_3d_disulfides.unwrap_or(0) >= 2 {
         return false;
     }
     let mut has_cell_membrane = false;
     let mut has_intracellular = false;
-    for hint in &chain.compartment_hints {
+    for hint in compartment_hints {
         let lower = hint.to_ascii_lowercase();
         if lower.contains("secreted")
             || lower.contains("extracellular")
@@ -611,28 +569,15 @@ fn is_peripheral_inner_leaflet_cytosolic(
     has_cell_membrane && has_intracellular
 }
 
-/// Classifies a chain into a pure conflict macro-compartment using curated/consensus
-/// `compartment_hints` first (with peripheral inner-leaflet cytosolic recognition for 0-TM/0-SP
-/// `cell_membrane` + intracellular chains under `INV-PR3-RW7-PERIPHERAL-MEMBRANE-5`), falling back
-/// to first-principles biophysical indicators (`SP || >= 2 non-CXXC 3D disulfides` vs.
-/// `!SP && tm_helices == 0 && non_cxxc_disulfides == 0`) strictly when `compartment_hints` is empty
-/// (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
-#[must_use]
-pub(crate) fn classify_chain_conflict_compartment(
-    chain: &ChainViabilityDto,
+fn classify_conflict_compartment_core(
+    compartment_hints: &[String],
+    has_tm: bool,
+    has_sp: bool,
+    has_outer_membrane: bool,
+    oxidizing_3d_disulfides: Option<u16>,
 ) -> ChainConflictCompartment {
-    classify_chain_conflict_compartment_with_summary(chain, None)
-}
-
-#[must_use]
-fn classify_chain_conflict_compartment_with_summary(
-    chain: &ChainViabilityDto,
-    summary: Option<&crate::ChainEvaluatedSummary>,
-) -> ChainConflictCompartment {
-    if !chain.compartment_hints.is_empty() {
-        return match crate::linkers_orthologs::CompartmentHintClass::classify(
-            &chain.compartment_hints,
-        ) {
+    if !compartment_hints.is_empty() {
+        return match crate::linkers_orthologs::CompartmentHintClass::classify(compartment_hints) {
             crate::linkers_orthologs::CompartmentHintClass::PureExtracellular => {
                 ChainConflictCompartment::PureExtracellular
             }
@@ -641,7 +586,11 @@ fn classify_chain_conflict_compartment_with_summary(
                 ChainConflictCompartment::PureIntracellular
             }
             crate::linkers_orthologs::CompartmentHintClass::MixedOrUnknown
-                if is_peripheral_inner_leaflet_cytosolic(chain, summary) =>
+                if is_peripheral_inner_leaflet_cytosolic_hints(
+                    compartment_hints,
+                    has_tm || has_sp || has_outer_membrane,
+                    oxidizing_3d_disulfides,
+                ) =>
             {
                 ChainConflictCompartment::PureIntracellular
             }
@@ -653,20 +602,10 @@ fn classify_chain_conflict_compartment_with_summary(
         };
     }
 
-    let has_tm = summary.map_or(chain.tm_helices > 0, |s| {
-        s.biology.topology != crate::chain_eval::ChainTopologyClass::Globular
-    });
     if has_tm {
         return ChainConflictCompartment::Abstain;
     }
-    let has_sp = summary.map_or(chain.has_signal_peptide, |s| {
-        s.biology.signal_peptide.is_active()
-            || matches!(
-                s.cleavage_mechanism,
-                pvault_core::biophysics::CleavageMechanism::EndogenousSignalPeptidase
-            )
-    });
-    let Some(surf) = chain.surface_audit.as_ref() else {
+    let Some(total_oxidizing_disulfides) = oxidizing_3d_disulfides else {
         // Without a 3D structure to verify disulfides, 0 observed 3D disulfides is missing data
         // rather than proof of an intracellular disulfide-free fold (`INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`).
         return if has_sp {
@@ -675,13 +614,6 @@ fn classify_chain_conflict_compartment_with_summary(
             ChainConflictCompartment::Abstain
         };
     };
-    let non_cxxc_disulfides = surf
-        .disulfide_pairs
-        .iter()
-        .filter(|pair| pair.res_j_1based.get().abs_diff(pair.res_i_1based.get()) >= 4)
-        .count();
-    let interchain_disulfides = usize::from(surf.interchain_disulfide_cysteines_count);
-    let total_oxidizing_disulfides = non_cxxc_disulfides.saturating_add(interchain_disulfides);
     if has_sp || total_oxidizing_disulfides >= 2 {
         ChainConflictCompartment::PureExtracellular
     } else if !has_sp && !has_tm && total_oxidizing_disulfides == 0 {
@@ -689,6 +621,59 @@ fn classify_chain_conflict_compartment_with_summary(
     } else {
         ChainConflictCompartment::Abstain
     }
+}
+
+/// Computes `Some(non_cxxc_disulfides + interchain_disulfides)` from a 3D surface audit (`None`
+/// when no 3D surface audit was resolved).
+#[must_use]
+pub(crate) fn count_oxidizing_3d_disulfides(
+    surface_audit: Option<&crate::dto::ChainSurfaceAuditDto>,
+) -> Option<u16> {
+    let surf = surface_audit?;
+    let non_cxxc = surf
+        .disulfide_pairs
+        .iter()
+        .filter(|pair| pair.res_j_1based.get().abs_diff(pair.res_i_1based.get()) >= 4)
+        .count();
+    let non_cxxc_u16 = u16::try_from(non_cxxc).unwrap_or(u16::MAX);
+    Some(non_cxxc_u16.saturating_add(surf.interchain_disulfide_cysteines_count))
+}
+
+/// Classifies a Stage 3 [`crate::ChainEvaluatedSummary`] into a pure conflict macro-compartment
+/// with zero wire-DTO readback (`INV-W4-3`).
+#[must_use]
+pub(crate) fn classify_chain_conflict_compartment_from_summary(
+    summary: &crate::ChainEvaluatedSummary,
+) -> ChainConflictCompartment {
+    let has_tm = summary.biology.topology != crate::chain_eval::ChainTopologyClass::Globular;
+    let has_sp = summary.biology.signal_peptide.is_active()
+        || matches!(
+            summary.cleavage_mechanism,
+            pvault_core::biophysics::CleavageMechanism::EndogenousSignalPeptidase
+        );
+    classify_conflict_compartment_core(
+        &summary.compartment_hints,
+        has_tm,
+        has_sp,
+        has_tm,
+        summary.oxidizing_3d_disulfides,
+    )
+}
+
+/// Wire-level adapter for `coherence.rs` Rule 2 delegating to the single shared pure classifier.
+#[must_use]
+pub(crate) fn classify_chain_conflict_compartment(
+    chain: &ChainViabilityDto,
+) -> ChainConflictCompartment {
+    let has_outer_membrane =
+        crate::chain_eval::ChainTopologyClass::has_outer_membrane_hint(&chain.compartment_hints);
+    classify_conflict_compartment_core(
+        &chain.compartment_hints,
+        chain.tm_helices > 0,
+        chain.has_signal_peptide,
+        has_outer_membrane,
+        count_oxidizing_3d_disulfides(chain.surface_audit.as_ref()),
+    )
 }
 
 #[cfg(test)]
@@ -731,17 +716,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     pub(crate) fn evaluate_complex_pairing_and_compartments(
         self,
-        chains: &[ChainViabilityDto],
+        summaries: &[crate::ChainEvaluatedSummary],
         paired_msa: Option<&SynthesizedPairedMsa>,
         precomputed_paired_counts: Option<MultimerPairingSummary>,
         ctx: MultimerPairingContext<'_>,
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     ) -> ComplexPairingEvaluation {
-        if chains.len() <= 1 {
-            return emit_monomer_pairing_skipped(chains, diagnostics);
+        if summaries.len() <= 1 {
+            return emit_monomer_pairing_skipped(summaries, diagnostics);
         }
         if ctx.unique_subunit_count == 1 && ctx.total_chain_count >= 2 {
-            return emit_homomer_coevolution_skipped(chains, ctx.total_chain_count, diagnostics);
+            return emit_homomer_coevolution_skipped(summaries, ctx.total_chain_count, diagnostics);
         }
         let summary = precomputed_paired_counts.unwrap_or_else(|| {
             let (paired_species_count, operon_pair_count) =
@@ -758,7 +743,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 total_chains,
             }
         });
-        emit_multimer_pairing_and_compartment_outcome(chains, summary, ctx, diagnostics)
+        emit_multimer_pairing_and_compartment_outcome(summaries, summary, ctx, diagnostics)
     }
 
     pub(crate) fn count_paired_and_operon_rows(
@@ -906,19 +891,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 
     pub(crate) fn collect_complex_cofactors_with_host(
-        chains: &[ChainViabilityDto],
+        summaries: &[crate::ChainEvaluatedSummary],
         effective_host: pvault_core::biophysics::EffectiveExpressionHost,
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     ) -> Vec<CofactorAnnotationDto> {
         let mut all_annotations: Vec<CofactorAnnotationDto> = Vec::new();
-        for c in chains {
-            for ann in &c.cofactors {
+        for s in summaries {
+            for ann in &s.cofactors {
                 let mut attributed = ann.clone();
                 // P1-5: Clear chain-local `binding_span` strictly BEFORE canonical upsert so
                 // complex-level `report.cofactors` never leaks cross-chain coordinates or emits
                 // duplicate rows when two chains bind the same cofactor at disjoint spans.
                 attributed.binding_span = None;
-                attributed.chain_ids = vec![c.chain_id];
+                attributed.chain_ids = vec![s.chain_id];
                 crate::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical(
                     &mut all_annotations,
                     attributed,
@@ -944,11 +929,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     #[cfg(test)]
     pub(crate) fn collect_complex_cofactors(
-        chains: &[ChainViabilityDto],
+        summaries: &[crate::ChainEvaluatedSummary],
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     ) -> Vec<CofactorAnnotationDto> {
         Self::collect_complex_cofactors_with_host(
-            chains,
+            summaries,
             pvault_core::biophysics::EffectiveExpressionHost::EColi,
             diagnostics,
         )

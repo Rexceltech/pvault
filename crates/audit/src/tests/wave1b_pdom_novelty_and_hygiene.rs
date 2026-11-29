@@ -7,9 +7,7 @@ use super::super::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, LinkerEvalOutcome,
     RescueTrackOutcome, ResolvedSignalPeptide, SurfaceCysEval,
 };
-use super::super::diagnostics::{
-    ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
-};
+use super::super::diagnostics::{AuditedSlice, OrthologComplexContext, emit_slice_diagnostics};
 use super::super::dto::{
     ChainSurfaceAuditDto, ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
 };
@@ -248,7 +246,7 @@ fn run_wave1b_chain_diags(
         &chain.domains,
         chain.inter_domain_linkers.clone(),
     );
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain,
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -275,9 +273,11 @@ fn run_wave1b_chain_diags(
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        is_cropped_slice: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
 }

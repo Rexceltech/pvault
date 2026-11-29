@@ -594,8 +594,9 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
         },
     ];
     let mut out_diags = Vec::new();
+    let fes_summary = super::fixtures::summary_from_test_chain(&fes_chain);
     let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
-        &[fes_chain],
+        &[fes_summary],
         &mut out_diags,
     );
     assert!(
@@ -1187,9 +1188,17 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
             true,
         ),
     ];
-    let mut otsa_diags = Vec::new();
-    let otsa_cofs =
-        crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch_otsa], &mut otsa_diags);
+    let collect = |chains: &[ChainViabilityDto]| {
+        let summaries: Vec<_> = chains
+            .iter()
+            .map(super::fixtures::summary_from_test_chain)
+            .collect();
+        let mut diags = Vec::new();
+        let cofs =
+            crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&summaries, &mut diags);
+        (cofs, diags)
+    };
+    let (otsa_cofs, otsa_diags) = collect(&[ch_otsa]);
     assert!(
         otsa_cofs.iter().any(|c| c.label == "VDO"
             && c.cofactor_class == CofactorClass::SmallMoleculeLigandOrInhibitor)
@@ -1218,9 +1227,7 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
         CofactorProvenance::PdbHolo,
         true,
     )];
-    let mut inh_diags = Vec::new();
-    let _ =
-        crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch_inh], &mut inh_diags);
+    let (_, inh_diags) = collect(&[ch_inh]);
     assert!(
         inh_diags
             .iter()
@@ -1249,11 +1256,7 @@ fn req3_small_molecule_ligand_routing_pocket_protection_and_non_leaky_provenance
         CofactorProvenance::PdbHolo,
         true,
     )];
-    let mut leak_diags = Vec::new();
-    let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
-        &[ch_motif, ch_holo_sub],
-        &mut leak_diags,
-    );
+    let (_, leak_diags) = collect(&[ch_motif, ch_holo_sub]);
     let hint = leak_diags
         .iter()
         .find(|d| d.code.as_str() == "COFACTOR_SUPPLEMENTATION_HINT")
@@ -1282,7 +1285,11 @@ fn req3_small_molecule_motif1d_never_claims_3d_pocket_protection() {
         bayesian_posterior: None,
     }];
     let mut ec_diags = Vec::new();
-    let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch_ec], &mut ec_diags);
+    let ec_summary = super::fixtures::summary_from_test_chain(&ch_ec);
+    let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
+        &[ec_summary],
+        &mut ec_diags,
+    );
     let ec_note = ec_diags
         .iter()
         .find(|d| d.code.as_str() == "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE")

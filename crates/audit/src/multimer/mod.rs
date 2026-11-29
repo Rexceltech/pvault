@@ -6,11 +6,13 @@ mod pairing_and_cofactors;
 mod templates;
 
 pub(crate) use complex_novelty::rank_monomer_pdb_novelty_hit_indices;
-#[cfg(test)]
-pub(crate) use pairing_and_cofactors::has_multimer_compartment_conflict;
 pub use pairing_and_cofactors::is_o2_labile_fes_hint;
 pub(crate) use pairing_and_cofactors::{
-    ChainConflictCompartment, classify_chain_conflict_compartment,
+    ChainConflictCompartment, classify_chain_conflict_compartment, count_oxidizing_3d_disulfides,
+};
+#[cfg(test)]
+pub(crate) use pairing_and_cofactors::{
+    classify_chain_conflict_compartment_from_summary, has_multimer_compartment_conflict,
 };
 #[cfg(test)]
 pub(crate) use templates::{ClassPdbRepRank, has_all_class_distinct_rank0_stem};
@@ -95,5 +97,4 @@ pub(super) struct MultimerPairingContext<'a> {
     pub(super) shared_pdb_assemblies: &'a [SharedPdbAssemblyDto],
     pub(super) valid_indices: &'a [usize],
     pub(super) valid_partition: Option<&'a super::sibling_assembly::SequenceEquivalencePartition>,
-    pub(super) chain_summaries: &'a [super::ChainEvaluatedSummary],
 }

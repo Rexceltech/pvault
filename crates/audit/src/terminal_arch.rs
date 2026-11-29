@@ -14,7 +14,7 @@
 use crate::chain_eval::{
     ChainAuditExecutionMode, ChainTopologyClass, CropDecision, ResolvedSignalPeptide,
 };
-use crate::diagnostics::AuditDiagnosticCode;
+use crate::diagnostics::{AuditDiagnosticCode, SliceKind};
 use crate::dto::{
     AuditPolicyContext, ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind,
 };
@@ -54,8 +54,7 @@ pub(crate) struct TerminalArchitecture<'a> {
     pub(crate) detected_tags: &'a [DetectedTerminalTagDto],
     pub(crate) blocked_protease_sites: &'a [BlockedProteaseSiteDto],
     pub(crate) signal_peptide: SignalPeptideOrderStatus,
-    pub(crate) is_cropped_slice: bool,
-    pub(crate) raw_has_native_leading_sp: bool,
+    pub(crate) slice_kind: SliceKind,
 }
 
 impl<'a> TerminalArchitecture<'a> {
@@ -67,8 +66,7 @@ impl<'a> TerminalArchitecture<'a> {
         execution_mode: ChainAuditExecutionMode,
         topology: ChainTopologyClass,
         resolved_sp: ResolvedSignalPeptide,
-        is_cropped_slice: bool,
-        raw_has_native_leading_sp: bool,
+        slice_kind: SliceKind,
     ) -> Self {
         let signal_peptide = resolve_signal_peptide_order_status(chain, resolved_sp);
         let (detected_tags, blocked_protease_sites) =
@@ -88,9 +86,23 @@ impl<'a> TerminalArchitecture<'a> {
             detected_tags,
             blocked_protease_sites,
             signal_peptide,
-            is_cropped_slice,
-            raw_has_native_leading_sp,
+            slice_kind,
         }
+    }
+
+    /// Returns `true` iff this slice must preserve a native leading secretory signal peptide
+    /// (`P0-5`, `INV-SEAM-4`), honoring both localized [`SignalPeptideOrderStatus::NativeLeading`],
+    /// unlocalized curated [`SignalPeptideOrderStatus::UnlocalizedCurated`], and raw-parent native
+    /// SP provenance carried on [`SliceKind::CroppedCore`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn preserves_native_leading_sp(&self) -> bool {
+        self.slice_kind.suppresses_missing_sp()
+            || matches!(
+                self.signal_peptide,
+                SignalPeptideOrderStatus::NativeLeading { .. }
+                    | SignalPeptideOrderStatus::UnlocalizedCurated
+            )
     }
 
     /// Returns `true` iff this chain has an N-terminal tag/fusion preceding a secretory SP.
@@ -233,7 +245,9 @@ impl<'a> TerminalArchitecture<'a> {
                 ..
             }
         );
-        if self.is_cropped_slice && (self.raw_has_native_leading_sp || preserves_native_sp) {
+        if self.slice_kind.is_cropped()
+            && (self.slice_kind.suppresses_missing_sp() || preserves_native_sp)
+        {
             return;
         }
         let has_n_tag = self
@@ -613,8 +627,7 @@ mod tests {
             ChainAuditExecutionMode::FullProtein,
             ChainTopologyClass::Globular,
             resolved_sp,
-            false,
-            false,
+            SliceKind::FullConstruct,
         );
         assert_eq!(
             arch.signal_peptide,
@@ -641,8 +654,7 @@ mod tests {
             ChainAuditExecutionMode::FullProtein,
             ChainTopologyClass::Globular,
             resolved_sp,
-            false,
-            false,
+            SliceKind::FullConstruct,
         );
         assert_eq!(
             arch_no_tags.signal_peptide,
@@ -666,8 +678,7 @@ mod tests {
             ChainAuditExecutionMode::FullProtein,
             ChainTopologyClass::Globular,
             resolved_sp,
-            false,
-            false,
+            SliceKind::FullConstruct,
         );
         assert_eq!(
             arch_degen.signal_peptide,

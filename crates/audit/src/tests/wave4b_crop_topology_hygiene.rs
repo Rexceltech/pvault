@@ -33,12 +33,12 @@ use crate::crop_3d::{
     resolve_intent_crop_decision,
 };
 use crate::diagnostics::{
-    ChainDiagnosticsInput, OneDDiagnosticsContext, OrthologComplexContext,
-    build_single_chain_diagnostics,
+    AuditedSlice, OneDDiagnosticsContext, OrthologComplexContext,
     complex_buffer::{
         ComplexBufferDirective, evaluate_complex_colysis_ph_diagnostics,
         reconcile_chain_isoelectric_cross_refs,
     },
+    emit_slice_diagnostics,
 };
 use crate::dto::{ChainSurfaceAuditDto, ChainViabilityDto, ConstructDiagnosticItemDto};
 use crate::surface_and_rescue::{PrecomputedChainSpineCore, SpineCoreBuildSpec};
@@ -258,7 +258,7 @@ fn wave4b_1_secreted_high_gravy_uses_secretory_remediation_never_cytosolic_sumo(
     let serp = RescueTrackOutcome::NotRequested;
     let surface_cys = SurfaceCysEval::Skipped;
     let linkers = LinkerEvalOutcome::Unannotated;
-    let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    let diags = emit_slice_diagnostics(&AuditedSlice {
         chain: &chain,
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -280,13 +280,15 @@ fn wave4b_1_secreted_high_gravy_uses_secretory_remediation_never_cytosolic_sumo(
         domain_completeness: DomainCompleteness::NotApplicable,
         linker_eval: &linkers,
         crop_decision: &crate::CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         one_d_ctx: OneDDiagnosticsContext {
             mature_post_sp_gravy: Some(0.62),
             ..OneDDiagnosticsContext::default()
         },
-        is_cropped_slice: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
     });
     let gravy_diag = diags
         .iter()
@@ -1037,8 +1039,12 @@ fn wave4b_4_homomer_buffer_remediation_never_advises_splitting_subcomplexes() {
         evidence_terms: Vec::new(),
     }];
     let mut post_crop_diags = Vec::new();
+    let flat_summaries: Vec<_> = flat_homomer
+        .iter()
+        .map(super::fixtures::summary_from_test_chain)
+        .collect();
     evaluate_complex_colysis_ph_diagnostics(
-        &flat_homomer,
+        &flat_summaries,
         ComplexStoichiometryKind::Homomer,
         &mut homomer_diags,
         &mut post_crop_diags,
@@ -1307,7 +1313,7 @@ fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
         None,
         None,
     );
-    let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    let diags = emit_slice_diagnostics(&AuditedSlice {
         chain: &chain,
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -1329,10 +1335,12 @@ fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
         domain_completeness: DomainCompleteness::NotApplicable,
         linker_eval: &linkers,
         crop_decision: &crop_decision,
-        raw_has_native_leading_sp: true,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         one_d_ctx: OneDDiagnosticsContext::default(),
-        is_cropped_slice: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
     });
     let idr_diag = diags
         .iter()

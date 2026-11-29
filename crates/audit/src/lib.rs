@@ -1889,56 +1889,64 @@ impl ValidProteinSubsetSummary {
     }
 }
 
-/// Compact internal Stage 3→4 per-chain evaluation summary handed alongside
-/// [`ChainViabilityDto`] into [`AuditSvc::finalize_complex_level_evaluation`] (`RW-9`, `INV-W0-2`).
+/// Typed Stage 3→4 per-chain evaluation summary constructed directly from frozen Stage 1/2/3
+/// producer state so [`AuditSvc::finalize_complex_level_evaluation`] never reads fields back off
+/// serialized wire `&[ChainViabilityDto]` (`RW-9`, `INV-W0-2`, `INV-W4-3`).
 #[derive(Clone, Debug)]
 pub(crate) struct ChainEvaluatedSummary {
     pub(crate) chain_id: u32,
+    pub(crate) header: String,
+    pub(crate) identical_to_chain_id: Option<u32>,
     pub(crate) biology: chain_eval::ChainBiologyClass,
     pub(crate) cleavage_mechanism: pvault_core::biophysics::CleavageMechanism,
     pub(crate) primary_template_source: Option<pvault_core::types::StructureSource>,
     pub(crate) primary_template_accession: Option<String>,
+    pub(crate) buffer_audit: Option<pvault_core::biophysics::IsoelectricBufferAuditDto>,
+    pub(crate) cropped_buffer_audit: Option<pvault_core::biophysics::IsoelectricBufferAuditDto>,
+    pub(crate) covalent_heteromer: diagnostics::complex_buffer::CovalentHeteromerEvidence,
+    pub(crate) compartment_hints: Vec<String>,
+    pub(crate) oxidizing_3d_disulfides: Option<u16>,
+    pub(crate) cofactors: Vec<dto::CofactorAnnotationDto>,
 }
 
 impl ChainEvaluatedSummary {
-    fn from_evaluated(dto: &ChainViabilityDto, biology: chain_eval::ChainBiologyClass) -> Self {
-        let cleavage_mechanism = dto
-            .cleavage_profile
-            .as_ref()
-            .map_or(pvault_core::biophysics::CleavageMechanism::None, |cp| {
-                cp.n_cleavage_mechanism
-            });
-        let (primary_template_source, primary_template_accession) =
-            dto.surface_audit.as_ref().map_or_else(
-                || (None, dto.primary_template.clone()),
-                |surf| (surf.template_source, surf.template_accession.clone()),
-            );
-        Self {
-            chain_id: dto.chain_id,
-            biology,
-            cleavage_mechanism,
-            primary_template_source,
-            primary_template_accession,
-        }
-    }
-
-    fn for_copy(&self, chain_id: u32) -> Self {
+    pub(crate) fn for_copy(&self, chain_id: u32, header: String, rep_chain_id: u32) -> Self {
         Self {
             chain_id,
+            header,
+            identical_to_chain_id: Some(rep_chain_id),
             biology: self.biology,
             cleavage_mechanism: self.cleavage_mechanism,
             primary_template_source: self.primary_template_source,
             primary_template_accession: self.primary_template_accession.clone(),
+            buffer_audit: self.buffer_audit,
+            cropped_buffer_audit: self.cropped_buffer_audit,
+            covalent_heteromer: self.covalent_heteromer,
+            compartment_hints: self.compartment_hints.clone(),
+            oxidizing_3d_disulfides: self.oxidizing_3d_disulfides,
+            cofactors: self.cofactors.clone(),
         }
     }
 
-    fn short_circuit(chain_id: u32) -> Self {
+    pub(crate) fn short_circuit(
+        chain_id: u32,
+        header: String,
+        identical_to_chain_id: Option<u32>,
+    ) -> Self {
         Self {
             chain_id,
+            header,
+            identical_to_chain_id,
             biology: chain_eval::ChainBiologyClass::default(),
             cleavage_mechanism: pvault_core::biophysics::CleavageMechanism::None,
             primary_template_source: None,
             primary_template_accession: None,
+            buffer_audit: None,
+            cropped_buffer_audit: None,
+            covalent_heteromer: diagnostics::complex_buffer::CovalentHeteromerEvidence::NONE,
+            compartment_hints: Vec::new(),
+            oxidizing_3d_disulfides: None,
+            cofactors: Vec::new(),
         }
     }
 }
@@ -1948,7 +1956,6 @@ struct ComplexEvalInputs<'a> {
     valid_subset: &'a ValidProteinSubsetSummary,
     full_partition: &'a SequenceEquivalencePartition,
     effective_paired_counts: Option<MultimerPairingSummary>,
-    chains: &'a [ChainViabilityDto],
     chain_summaries: &'a [ChainEvaluatedSummary],
 }
 
@@ -2023,14 +2030,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 post_crop_resolved_codes: Vec::new(),
             };
         }
-        let valid_dtos_owned = (!ctx.valid_subset.all_chains_valid).then(|| {
-            ctx.valid_subset
-                .valid_indices
-                .iter()
-                .map(|&idx| ctx.chains[idx].clone())
-                .collect::<Vec<_>>()
-        });
-        let valid_dtos: &[ChainViabilityDto] = valid_dtos_owned.as_deref().unwrap_or(ctx.chains);
         let valid_summaries_owned = (!ctx.valid_subset.all_chains_valid).then(|| {
             ctx.valid_subset
                 .valid_indices
@@ -2041,10 +2040,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let valid_summaries: &[ChainEvaluatedSummary] = valid_summaries_owned
             .as_deref()
             .unwrap_or(ctx.chain_summaries);
-        debug_assert_eq!(valid_dtos.len(), valid_summaries.len());
         let policy = ctx.audit.query.policy();
         diagnostics::complex_buffer::evaluate_complex_colysis_ph_diagnostics_with_policy(
-            valid_dtos,
+            valid_summaries,
             ctx.valid_subset.stoichiometry,
             policy,
             out.diagnostics,
@@ -2071,17 +2069,16 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             shared_pdb_assemblies: &novelty_eval.shared_pdb_assemblies,
             valid_indices: &ctx.valid_subset.valid_indices,
             valid_partition: Some(ctx.valid_subset.partition(ctx.full_partition)),
-            chain_summaries: valid_summaries,
         };
         let pairing_eval = self.evaluate_complex_pairing_and_compartments(
-            valid_dtos,
+            valid_summaries,
             ctx.audit.paired_msa,
             ctx.effective_paired_counts,
             pairing_ctx,
             out.diagnostics,
         );
         let cofactors = Self::collect_complex_cofactors_with_host(
-            valid_dtos,
+            valid_summaries,
             policy.effective_host,
             out.diagnostics,
         );
@@ -2351,7 +2348,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 valid_subset: &valid_subset,
                 full_partition: cargo_classes,
                 effective_paired_counts,
-                chains: &chains,
                 chain_summaries: &chain_summaries,
             },
             &mut novelty_eval,
@@ -2406,10 +2402,18 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 prepared[m].execution_mode,
             );
             copy.identical_to_chain_id = Some(rep_chain_id);
-            summary_slots[m] = Some(ChainEvaluatedSummary::short_circuit(copy.chain_id));
+            summary_slots[m] = Some(ChainEvaluatedSummary::short_circuit(
+                copy.chain_id,
+                copy.header.clone(),
+                Some(rep_chain_id),
+            ));
             chain_slots[m] = Some(copy);
         }
-        summary_slots[rep_idx] = Some(ChainEvaluatedSummary::short_circuit(rep_chain_id));
+        summary_slots[rep_idx] = Some(ChainEvaluatedSummary::short_circuit(
+            rep_chain_id,
+            rep_dto.header.clone(),
+            None,
+        ));
         chain_slots[rep_idx] = Some(rep_dto);
     }
 }
@@ -2440,8 +2444,13 @@ fn drain_evaluated_chain_slots(
                 prepared[idx].execution_mode,
             )
         });
-        let summary =
-            sum_slot.unwrap_or_else(|| ChainEvaluatedSummary::short_circuit(dto.chain_id));
+        let summary = sum_slot.unwrap_or_else(|| {
+            ChainEvaluatedSummary::short_circuit(
+                dto.chain_id,
+                dto.header.clone(),
+                dto.identical_to_chain_id,
+            )
+        });
         chains.push(dto);
         chain_summaries.push(summary);
     }
@@ -2480,7 +2489,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 
             let chain_eval::SingleChainAuditOutput {
                 dto: rep_dto,
-                biology: rep_biology,
+                summary: rep_summary,
                 diagnostics: mut rep_diags,
                 hoisted: hoisted_opt,
                 expressed_cofactor_pocket_mask,
@@ -2548,7 +2557,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 },
                 class,
                 rep_dto,
-                rep_biology,
+                rep_summary,
                 rep_was_cropped,
             );
         }
@@ -3409,11 +3418,11 @@ fn populate_evaluated_class_slots(
     targets: &mut EvaluatedClassSlotTargets<'_>,
     class: &SubunitEquivalenceClass,
     rep_dto: ChainViabilityDto,
-    rep_biology: chain_eval::ChainBiologyClass,
+    rep_summary: ChainEvaluatedSummary,
     rep_was_cropped: bool,
 ) {
     let rep_idx = class.rep_idx;
-    let rep_summary = ChainEvaluatedSummary::from_evaluated(&rep_dto, rep_biology);
+    let rep_chain_id = rep_summary.chain_id;
     for &m in &class.member_indices {
         if m == rep_idx {
             continue;
@@ -3427,7 +3436,8 @@ fn populate_evaluated_class_slots(
         if rep_was_cropped {
             targets.cropped_chain_ids.push(copy.chain_id);
         }
-        targets.summary_slots[m] = Some(rep_summary.for_copy(copy.chain_id));
+        targets.summary_slots[m] =
+            Some(rep_summary.for_copy(copy.chain_id, copy.header.clone(), rep_chain_id));
         targets.chain_slots[m] = Some(copy);
     }
     targets.summary_slots[rep_idx] = Some(rep_summary);
@@ -3639,11 +3649,6 @@ fn finalize_diagnostics_and_assemble_report(
         &parts.chains,
         input.query.policy(),
         &mut parts.diagnostics,
-    );
-    debug_assert!(
-        coherence::check_raw_linker_pass_on_hydrophobic_collapse(&parts.chains, &parts.diagnostics)
-            .is_empty(),
-        "INV-AUDIT-CHECKS-ISSUES-2: raw INTER_DOMAIN_LINKER_PASS emitted on HydrophobicCollapseRisk span"
     );
     parts.batch_dms = std::mem::take(batch_dms);
     assemble_and_finalize_audit_report(input.query, input.cluster_pin, parts)

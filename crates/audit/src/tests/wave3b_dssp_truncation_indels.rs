@@ -7,9 +7,7 @@ use super::super::chain_eval::{
     ChainAuditExecutionMode, CladeEvalOutcome, LinkerEvalOutcome, RescueTrackOutcome,
     SurfaceCysEval,
 };
-use super::super::diagnostics::{
-    ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
-};
+use super::super::diagnostics::{AuditedSlice, OrthologComplexContext, emit_slice_diagnostics};
 use super::super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use super::super::*;
 use super::fixtures::{derive_test_biology_class, make_minimal_chain_dto};
@@ -55,7 +53,7 @@ fn run_diag_input(
         &chain.domains,
         chain.inter_domain_linkers.clone(),
     );
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain,
         vault_name,
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -82,9 +80,11 @@ fn run_diag_input(
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        is_cropped_slice: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
 }
@@ -228,23 +228,13 @@ fn wave3b_dssp_severed_fold_emits_warning_with_outward_extension_remediation_and
         "severed fold must never emit TERMINAL_BOUNDARY_CAP_PASS"
     );
 
-    // CroppedCore slice (`is_cropped_slice = true`) with severed 3D DSSP element must also
-    // NEVER emit a false TERMINAL_BOUNDARY_CAP_PASS (`INV-D1-CLI-CASSETTE-8`).
-    let clade_outcome = CladeEvalOutcome::NoCluster;
-    let pross_off = RescueTrackOutcome::NotRequested;
-    let serp_off = RescueTrackOutcome::NotRequested;
-    let surface_cys_eval = SurfaceCysEval::Skipped;
-    let linker_eval = LinkerEvalOutcome::Unannotated;
-    let cropped_diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    // CroppedCore slice with severed 3D DSSP element must also NEVER emit a false
+    // TERMINAL_BOUNDARY_CAP_PASS (`INV-D1-CLI-CASSETTE-8`).
+    let cropped_diags = emit_slice_diagnostics(&AuditedSlice {
         chain: &chain,
         vault_name: Some("sprot2503"),
         execution_mode: ChainAuditExecutionMode::FullProtein,
-        policy: crate::AuditPolicyContext::new(
-            ConstructCompartmentIntent::Cytosolic,
-            pvault_core::biophysics::ExpressionHost::Auto,
-            false,
-            false,
-        ),
+        policy: crate::AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
         ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
         biology: derive_test_biology_class(&chain),
@@ -254,17 +244,26 @@ fn wave3b_dssp_severed_fold_emits_warning_with_outward_extension_remediation_and
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
         post_sp_cys_count: chain.cys_count,
-        clade_outcome: &clade_outcome,
+        clade_outcome: &CladeEvalOutcome::NoCluster,
         fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
-        pross_outcome: &pross_off,
-        serp_outcome: &serp_off,
-        surface_cys_eval: &surface_cys_eval,
+        pross_outcome: &RescueTrackOutcome::NotRequested,
+        serp_outcome: &RescueTrackOutcome::NotRequested,
+        surface_cys_eval: &SurfaceCysEval::Skipped,
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
-        linker_eval: &linker_eval,
+        linker_eval: &LinkerEvalOutcome::Unannotated,
         crop_decision: &crate::CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        is_cropped_slice: true,
+        slice_kind: crate::diagnostics::SliceKind::CroppedCore {
+            crop_span: ConstructSpan1::from_raw_1based(
+                1,
+                u16::try_from(chain.seq_len.max(1)).expect("u16"),
+            )
+            .expect("span"),
+            raw_has_native_leading_sp: false,
+        },
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     assert!(

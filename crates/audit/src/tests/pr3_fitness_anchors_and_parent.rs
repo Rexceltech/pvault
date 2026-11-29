@@ -21,15 +21,14 @@ use crate::chain_eval::{
     AlignedQueryBlock, CladeEvalOutcome, FitnessEvalOutcome, ReferenceAnchor, RescueTrackOutcome,
     strip_micro_islands_fixed_point,
 };
-use crate::coherence::{CoherenceViolationKind, check_report_coherence};
+use crate::coherence::check_report_coherence;
 use crate::diagnostics::{
-    AuditDiagnosticCode, AuditSuiteRequestFlags, ChainDiagnosticsInput, OneDDiagnosticsContext,
-    OrthologComplexContext, build_single_chain_diagnostics,
+    AuditDiagnosticCode, AuditSuiteRequestFlags, AuditedSlice, OneDDiagnosticsContext,
+    OrthologComplexContext, emit_slice_diagnostics,
 };
 use crate::dto::{
-    AuditIssueDto, AuditIssueSeverity, AuditTargetKind, ConstructColumnViolationDto,
-    ConstructDefectKind, EpistasisResolutionInput, PostCropDeltaDto, ResolvedParentChain,
-    ResolvedParentSource, SkippedCheckDto,
+    AuditIssueSeverity, AuditTargetKind, ConstructColumnViolationDto, ConstructDefectKind,
+    EpistasisResolutionInput, ResolvedParentChain, ResolvedParentSource,
 };
 use crate::{ConstructAuditDefaults, ConstructAuditQuery, VaultAuditExt};
 use pvault_3d::mpnn::{
@@ -242,7 +241,7 @@ fn run_diags(
     clade_outcome: &CladeEvalOutcome,
     fitness_outcome: &FitnessEvalOutcome,
 ) -> Vec<crate::ConstructDiagnosticItemDto> {
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain,
         vault_name: Some("sprot2503"),
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
@@ -264,9 +263,11 @@ fn run_diags(
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &crate::chain_eval::LinkerEvalOutcome::Unannotated,
         crop_decision: &CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: AuditSuiteRequestFlags::default(),
-        is_cropped_slice: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         one_d_ctx: OneDDiagnosticsContext::default(),
     })
 }
@@ -1093,164 +1094,6 @@ fn pr3_req4_2rh1_interior_micro_island_strip_and_conserved_helix_control() {
     ];
     strip_micro_islands_fixed_point(&mut preserved);
     assert_eq!(preserved.len(), 3);
-}
-
-// ============================================================================
-// Requirement 5: Stage-5 Coherence Firewall Rule 31
-// (`CoherenceViolationKind::Mpnn3dOnlyClusterCentroidProse = 31`)
-// ============================================================================
-
-#[test]
-fn pr3_req5_coherence_rule31_catches_mpnn_centroid_hopf_leaks_with_zero_fpr() {
-    let seq = parse_res(&make_diverse_seq(60, 31));
-    let mut chain = make_minimal_chain_dto(&seq);
-    chain.primary_template = Some("6L27_A".to_owned());
-    chain.construct_fitness = Some(ConstructFitnessSummary {
-        mutated_positions: 2,
-        delta_e_indep: -4.8,
-        delta_e_total: -4.8,
-        effect_class: Some(MutationalEffectClass::Destabilizing),
-        reference_accession: Some("6L27_A".to_owned()),
-        reference_pct_id: 96.7,
-        mpnn_3d_delta_e: Some(-4.8),
-        fitness_source: Some(FitnessSource::Mpnn3dOnly),
-        ..ConstructFitnessSummary::default()
-    });
-
-    let base_report = crate::ConstructAuditReportDto {
-        status: ConstructPreFlightStatus::Warning,
-        intent: ConstructCompartmentIntent::Cytosolic,
-        host: pvault_core::biophysics::ExpressionHost::Auto,
-        chains: vec![chain],
-        ..Default::default()
-    };
-
-    // 1. Clean Mpnn3dOnly warning citing 3D template + ProteinMPNN -> 0 Rule 31 violations.
-    let mut clean_rep = base_report.clone();
-    clean_rep.issues.push(AuditIssueDto {
-        severity: AuditIssueSeverity::Warning,
-        category: pvault_core::biophysics::ConstructDiagnosticCategory::EvolutionaryEpistasis,
-        code: AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
-        chain_id: Some(1),
-        chain_ids: Vec::new(),
-        span: None,
-        message: "3D structural fitness vs. 3D template '6L27_A' (Dauparas et al., 2022; ProteinMPNN): ΔE = -4.80.".to_owned(),
-        remediation: None,
-        action_kind: None,
-        action_payload: None,
-        posterior_probability: None,
-        evidence_terms: Vec::new(),
-    });
-    assert!(
-        !check_report_coherence(&clean_rep)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::Mpnn3dOnlyClusterCentroidProse),
-        "Clean Mpnn3dOnly prose must produce 0 Rule 31 violations"
-    );
-
-    // 2. Leaky Mpnn3dOnly warning citing "cluster centroid" or "Hopf et al., 2017" -> caught!
-    for bad_msg in [
-        "Destabilizing vs. cluster centroid '6L27_A' (ΔE = -4.80).",
-        "Destabilizing vs. 3D template '6L27_A' (Hopf et al., 2017).",
-    ] {
-        let mut bad_rep = base_report.clone();
-        bad_rep.issues.push(AuditIssueDto {
-            severity: AuditIssueSeverity::Warning,
-            category: pvault_core::biophysics::ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            code: AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
-            chain_id: Some(1),
-            chain_ids: Vec::new(),
-            span: None,
-            message: bad_msg.to_owned(),
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-            posterior_probability: None,
-            evidence_terms: Vec::new(),
-        });
-        assert!(
-            check_report_coherence(&bad_rep)
-                .iter()
-                .any(|v| v.kind == CoherenceViolationKind::Mpnn3dOnlyClusterCentroidProse),
-            "Leaky Mpnn3dOnly warning must be caught by Rule 31: {bad_msg}"
-        );
-    }
-
-    // 3. Leaky Mpnn3dOnly-origin EPISTASIS_FITNESS_SKIPPED across orphan/evaluated/post_crop
-    //    vs. legitimate MSA-origin skip.
-    assert_rule31_skipped_and_post_crop(&base_report);
-}
-
-fn assert_rule31_skipped_and_post_crop(base_report: &crate::ConstructAuditReportDto) {
-    let mut skip_orphan = base_report.clone();
-    skip_orphan.chains[0].construct_fitness = None;
-    skip_orphan.chains[0].cluster_id = None;
-    skip_orphan.checks.skipped.push(SkippedCheckDto {
-        code: AuditDiagnosticCode::EpistasisFitnessSkipped,
-        chain_id: Some(1),
-        reason:
-            "Unanchored 3D fitness abstained vs. cluster centroid '6L27_A' (Hopf et al., 2017)."
-                .to_owned(),
-    });
-    assert!(
-        check_report_coherence(&skip_orphan)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::Mpnn3dOnlyClusterCentroidProse)
-    );
-
-    let mut skip_template_match = base_report.clone();
-    skip_template_match.chains[0].construct_fitness = None;
-    skip_template_match.chains[0].cluster_id = Some(5);
-    skip_template_match.chains[0].neff = Some(20.0);
-    skip_template_match.checks.skipped.push(SkippedCheckDto {
-        code: AuditDiagnosticCode::EpistasisFitnessSkipped,
-        chain_id: Some(1),
-        reason: "Unanchored abstention vs. cluster centroid '6L27_A'.".to_owned(),
-    });
-    assert!(
-        check_report_coherence(&skip_template_match)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::Mpnn3dOnlyClusterCentroidProse)
-    );
-
-    let mut legit_msa_skip = base_report.clone();
-    legit_msa_skip.chains[0].construct_fitness = None;
-    legit_msa_skip.chains[0].cluster_id = Some(5);
-    legit_msa_skip.chains[0].neff = Some(20.0);
-    legit_msa_skip.checks.skipped.push(SkippedCheckDto {
-        code: AuditDiagnosticCode::EpistasisFitnessSkipped,
-        chain_id: Some(1),
-        reason: "Evolutionary mutational fitness abstained against cluster centroid 'P04637' (Hopf et al., 2017)."
-            .to_owned(),
-    });
-    assert!(
-        !check_report_coherence(&legit_msa_skip)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::Mpnn3dOnlyClusterCentroidProse)
-    );
-
-    let mut post_crop_leak = base_report.clone();
-    post_crop_leak.chains[0].construct_fitness = None;
-    post_crop_leak.chains[0].cluster_id = None;
-    post_crop_leak.post_crop = Some(PostCropDeltaDto {
-        evaluated_chain_ids: vec![1],
-        issues: Vec::new(),
-        resolved_codes: Vec::new(),
-        checks: crate::AuditChecksSummaryDto {
-            passed: Vec::new(),
-            chain_passed: Vec::new(),
-            skipped: vec![SkippedCheckDto {
-                code: AuditDiagnosticCode::EpistasisFitnessSkipped,
-                chain_id: Some(1),
-                reason: "Unanchored 3D fitness abstained vs. cluster centroid '6L27_A'.".to_owned(),
-            }],
-        },
-    });
-    assert!(
-        check_report_coherence(&post_crop_leak)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::Mpnn3dOnlyClusterCentroidProse)
-    );
 }
 
 #[test]

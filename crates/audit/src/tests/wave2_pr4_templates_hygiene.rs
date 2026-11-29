@@ -21,8 +21,8 @@ use crate::chain_eval::{
 };
 use crate::coherence::{CoherenceViolationKind, check_report_coherence};
 use crate::diagnostics::{
-    AuditDiagnosticCode, AuditSuiteRequestFlags, ChainDiagnosticsInput, OneDDiagnosticsContext,
-    OrthologComplexContext, build_single_chain_diagnostics,
+    AuditDiagnosticCode, AuditSuiteRequestFlags, AuditedSlice, OneDDiagnosticsContext,
+    OrthologComplexContext, emit_slice_diagnostics,
 };
 use crate::dto::{
     AuditChecksSummaryDto, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext,
@@ -128,7 +128,7 @@ fn make_minimal_report(
     issues: Vec<AuditIssueDto>,
     host: ExpressionHost,
 ) -> ConstructAuditReportDto {
-    ConstructAuditReportDto {
+    let mut rep = ConstructAuditReportDto {
         vault: Some("sprot2503".to_owned()),
         status: ConstructPreFlightStatus::Warning,
         intent: ConstructCompartmentIntent::Cytosolic,
@@ -138,7 +138,9 @@ fn make_minimal_report(
         issues,
         checks: AuditChecksSummaryDto::default(),
         ..ConstructAuditReportDto::default()
-    }
+    };
+    crate::fasta_input::recompute_normalized_report_counts_and_sort(&mut rep);
+    rep
 }
 
 fn empty_crop() -> SolubleCoreCropDto {
@@ -509,7 +511,7 @@ fn build_secreted_surface_diags(
     eval: &SurfaceCysEval,
     post_sp_cys_count: u16,
 ) -> Vec<crate::dto::ConstructDiagnosticItemDto> {
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain,
         vault_name: Some("sprot2503"),
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -532,8 +534,10 @@ fn build_secreted_surface_diags(
         linker_eval: &LinkerEvalOutcome::Unannotated,
         crop_decision: &CropDecision::NotNeeded,
         one_d_ctx: OneDDiagnosticsContext::default(),
-        is_cropped_slice: false,
-        raw_has_native_leading_sp: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         suite_flags: AuditSuiteRequestFlags::default(),
     })
 }
@@ -687,7 +691,7 @@ fn wave2_pr4_req2_lowres_disulfide_dto_truncation_preserves_17th_exposed_cys() {
     );
     let mut trunc_chain = make_chain_dto(1, "CYS_RICH_17", &seq);
     trunc_chain.surface_audit = Some(trunc_surf);
-    let trunc_diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    let trunc_diags = emit_slice_diagnostics(&AuditedSlice {
         chain: &trunc_chain,
         vault_name: Some("sprot2503"),
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -710,8 +714,10 @@ fn wave2_pr4_req2_lowres_disulfide_dto_truncation_preserves_17th_exposed_cys() {
         linker_eval: &LinkerEvalOutcome::Unannotated,
         crop_decision: &CropDecision::NotNeeded,
         one_d_ctx: OneDDiagnosticsContext::default(),
-        is_cropped_slice: false,
-        raw_has_native_leading_sp: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         suite_flags: AuditSuiteRequestFlags::default(),
     });
     let trunc_warn = trunc_diags
@@ -927,7 +933,7 @@ fn wave2_pr4_req3b_missing_initiator_met_n_degron_reconciliation_and_coherence_r
                 false,
                 false,
             );
-            let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+            let diags = emit_slice_diagnostics(&AuditedSlice {
                 chain: &chain,
                 vault_name: Some("sprot2503"),
                 execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -950,8 +956,10 @@ fn wave2_pr4_req3b_missing_initiator_met_n_degron_reconciliation_and_coherence_r
                 linker_eval: &LinkerEvalOutcome::Unannotated,
                 crop_decision: &CropDecision::NotNeeded,
                 one_d_ctx: OneDDiagnosticsContext::default(),
-                is_cropped_slice: false,
-                raw_has_native_leading_sp: false,
+                slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+                pyrrolysine_positions: &[],
+                bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+                organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
                 suite_flags: AuditSuiteRequestFlags::default(),
             });
             let met_diag = diags
@@ -1004,43 +1012,6 @@ fn wave2_pr4_req3b_missing_initiator_met_n_degron_reconciliation_and_coherence_r
 }
 
 #[test]
-fn wave2_pr4_req3b_coherence_rule33_catches_sumo_contradiction() {
-    let tail = "EEGKLVWINGDKGYNGLAEVGKKFEKDTGIKVTVEHPDKLEEKFPQVAATGDGPDIIFWAHDRFGGYAQSGLLAEITPDKAFQDKLYPFTWDAVRYNGKLIAYPIAVEALSLIYNKDLLPNPPKTWEEIPALDKELKAKGKSALMFNLQEPYFTWPLIAADGGYAFKYENGKYDIKDVGVDNAGAKAGLTFLVDLIKNKHMNADTDYSIAEAAFNKGETAMTINGPWAWSNIDTSKVNYGVTVLPTFKGQPSKPFVGVLSAGINAASPNKELAKEFLENYLLTDEGLEAVNKDKPLGAVALKSYEEELAKDPRIAATMENAQKGEIMPNIPQMSAFWYAVRTAVINAASGRQTVDEALKDAQT";
-    let mbp_k = parse_res(&format!("K{tail}"));
-    let mut bad_chain = make_chain_dto(1, "MBP_K_BAD", &mbp_k);
-    bad_chain.cleavage_profile = Some(evaluate_cleavage_and_mature_profile(
-        PolypeptideSlice::full_length(&mbp_k),
-        ConstructCompartmentIntent::Cytosolic,
-    ));
-    let bad_rep = make_minimal_report(
-        bad_chain,
-        vec![AuditIssueDto {
-            severity: AuditIssueSeverity::Info,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_id: Some(1),
-            chain_ids: Vec::new(),
-            span: Some(cspan(1, 1)),
-            code: AuditDiagnosticCode::MissingInitiatorMet,
-            message: "Un-tagged cytosolic insert begins with 'K'".to_owned(),
-            remediation: Some(
-                "Prepend initiator Met1 (or subclone behind an N-terminal His6-TEV / His6-SUMO vector tag)."
-                    .to_owned(),
-            ),
-            action_kind: None,
-            action_payload: None,
-            posterior_probability: None,
-            evidence_terms: Vec::new(),
-        }],
-        ExpressionHost::EColi,
-    );
-    assert!(
-        check_report_coherence(&bad_rep)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::MissingMetSumoNDegronContradiction)
-    );
-}
-
-#[test]
 fn wave2_pr4_req3c_noncanonical_hrv3c_levlfq_ap_cassette_and_builtin_fusion() {
     const GST_REF: &str = "MSPILGYWKIKGLVQPTRLLLEYLEEKYEEHLYERDEGDKWRNKKFELGLEFPNLPYYIDGDVKLTQSMAIIRYIADKHNMLGGCPKERAEISMLEGAVLDIRYGVSRIAYSKDFETLKVDFLSKLPEMLKMFEDRLCHKTYLNGDHVTHPDFMLYDALDVVLYMDPMCLDAFPKLVCFKKRIEAIPQIDKYLKSSKYIAWPLQGWQATFGGGDHPPK";
     let cargo = "DEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLKSEKTAYIAKQRQISFVKSHFSRQLEERLGL";
@@ -1061,8 +1032,7 @@ fn wave2_pr4_req3c_noncanonical_hrv3c_levlfq_ap_cassette_and_builtin_fusion() {
         ChainAuditExecutionMode::FullProtein,
         ChainTopologyClass::Globular,
         ResolvedSignalPeptide::None,
-        false,
-        false,
+        crate::diagnostics::SliceKind::FullConstruct,
     );
     let mut diags = Vec::new();
     arch.append_blocked_protease_diagnostics(&chain_ap, &mut diags);

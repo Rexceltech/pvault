@@ -14,8 +14,8 @@ use super::super::chain_eval::{
 use super::super::coherence::check_report_coherence;
 use super::super::crop_3d::resolve_intent_crop_decision;
 use super::super::diagnostics::{
-    AuditDiagnosticCode, ChainDiagnosticsInput, OneDDiagnosticsContext, OrthologComplexContext,
-    build_single_chain_diagnostics,
+    AuditDiagnosticCode, AuditedSlice, OneDDiagnosticsContext, OrthologComplexContext,
+    emit_slice_diagnostics,
 };
 use super::super::dto::{ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditReportDto};
 use super::super::rescue::{
@@ -87,7 +87,7 @@ fn build_chain_diags_for_test(
     serp_outcome: &RescueTrackOutcome<SerpPatchDto, SerpRescueAbstention>,
     surface_cys_eval: &SurfaceCysEval,
 ) -> Vec<crate::ConstructDiagnosticItemDto> {
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain,
         vault_name,
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -115,8 +115,10 @@ fn build_chain_diags_for_test(
         linker_eval: &LinkerEvalOutcome::Unannotated,
         crop_decision: &CropDecision::NotNeeded,
         one_d_ctx: OneDDiagnosticsContext::default(),
-        is_cropped_slice: false,
-        raw_has_native_leading_sp: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
     })
 }

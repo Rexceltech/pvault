@@ -9,9 +9,7 @@ use super::super::chain_eval::{
     LinkerEvalOutcome, RescueTrackOutcome, SurfaceCysEval, partition_chain_motifs,
 };
 use super::super::crop_3d::{GlobularFoldAuthority, classify_3d_fold_authority};
-use super::super::diagnostics::{
-    ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
-};
+use super::super::diagnostics::{AuditedSlice, OrthologComplexContext, emit_slice_diagnostics};
 use super::super::surface_and_rescue::{
     ProssRescueAbstention, SerpRescueAbstention, filter_pross_proposals_colloidal_safe,
 };
@@ -272,7 +270,7 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         &chain.domains,
         chain.inter_domain_linkers.clone(),
     );
-    let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    let diags = emit_slice_diagnostics(&AuditedSlice {
         chain: &chain,
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -299,9 +297,11 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        is_cropped_slice: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     assert!(

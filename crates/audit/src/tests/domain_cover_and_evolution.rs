@@ -2,17 +2,15 @@
 //! `diagnostics::surface_and_evolution` (Boy Scout eviction from megafiles).
 
 use crate::chain_eval::{
-    ChainAuditExecutionMode, ChainBiologyClass, ChainTopologyClass, CladeEvalOutcome,
-    DomainCompleteness, DomainScopedFitnessGuards, FitnessAnchoringMode, FitnessUnanchoredGuard,
-    MultiDomainFitnessAccumulator, MultiDomainFitnessInput, RescueTrackOutcome,
-    ResolvedSignalPeptide, SurfaceCysEval, build_buried_structured_core_centroid_states,
+    ChainBiologyClass, ChainTopologyClass, DomainScopedFitnessGuards, FitnessAnchoringMode,
+    FitnessUnanchoredGuard, MultiDomainFitnessAccumulator, MultiDomainFitnessInput,
+    RescueTrackOutcome, ResolvedSignalPeptide, build_buried_structured_core_centroid_states,
     build_multidomain_fitness_outcome, fused_sp_cys_cleavage_posterior,
     has_high_confidence_core_deletion,
 };
 use crate::diagnostics::surface_and_evolution::{
-    DisulfideCytosolicActionPolicy, EvolutionaryDiagnosticsCtx, OrthologComplexContext,
-    chain_warrants_ortholog_rescue, format_homolog_complex_coverage_range_note,
-    format_pross_skip_message,
+    DisulfideCytosolicActionPolicy, chain_warrants_ortholog_rescue,
+    format_homolog_complex_coverage_range_note, format_pross_skip_message,
 };
 use crate::dto::{
     AuditPolicyContext, ConstructColumnViolationDto, ConstructDefectKind, PdbSubunitMappingDto,
@@ -393,39 +391,26 @@ fn ortholog_rescue_gate_suppresses_healthy_soluble_and_omp_but_triggers_on_defec
         signal_peptide: ResolvedSignalPeptide::None,
         ig_class: crate::chain_eval::IgBiologyClass::None,
     };
-    let clade = CladeEvalOutcome::NoCluster;
-    let pross = RescueTrackOutcome::NotRequested;
-    let serp = RescueTrackOutcome::NotRequested;
-    let cys_skipped = SurfaceCysEval::Skipped;
-    let make_ctx = |intent, biology| EvolutionaryDiagnosticsCtx {
-        vault_name: None,
-        policy: AuditPolicyContext::new(
+    let make_policy = |intent| {
+        AuditPolicyContext::new(
             intent,
             pvault_core::biophysics::ExpressionHost::Auto,
             false,
             false,
-        ),
-        execution_mode: ChainAuditExecutionMode::FullProtein,
-        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
-        biology,
-        mature_post_sp_gravy: None,
-        surface_cys_eval: &cys_skipped,
-        clade_outcome: &clade,
-        fitness_outcome: &crate::chain_eval::FitnessEvalOutcome::NotApplicable,
-        domain_completeness: DomainCompleteness::NotApplicable,
-        pross_outcome: &pross,
-        serp_outcome: &serp,
-        has_batch_construct_seqs: false,
-        has_dms_span: false,
-        has_explicit_parent: false,
+        )
     };
 
     let mut healthy_soluble = crate::diagnostics::test_stub_chain(1, "GFP", 238);
     healthy_soluble.cys_count = 2;
     healthy_soluble.gravy = Some(-0.45);
     healthy_soluble.protein_sol_score = Some(0.62);
-    let cyto_ctx = make_ctx(ConstructCompartmentIntent::Cytosolic, soluble_bio);
-    assert!(!chain_warrants_ortholog_rescue(&healthy_soluble, &cyto_ctx));
+    let cyto_policy = make_policy(ConstructCompartmentIntent::Cytosolic);
+    assert!(!chain_warrants_ortholog_rescue(
+        &healthy_soluble,
+        cyto_policy,
+        soluble_bio,
+        None,
+    ));
 
     let mut healthy_omp = crate::diagnostics::test_stub_chain(2, "OmpF", 362);
     healthy_omp.gravy = Some(-0.20);
@@ -433,12 +418,22 @@ fn ortholog_rescue_gate_suppresses_healthy_soluble_and_omp_but_triggers_on_defec
         max_sap_8a: 1.80,
         ..crate::dto::ChainSurfaceAuditDto::default()
     });
-    let omp_ctx = make_ctx(ConstructCompartmentIntent::Membrane, omp_bio);
-    assert!(!chain_warrants_ortholog_rescue(&healthy_omp, &omp_ctx));
+    let omp_policy = make_policy(ConstructCompartmentIntent::Membrane);
+    assert!(!chain_warrants_ortholog_rescue(
+        &healthy_omp,
+        omp_policy,
+        omp_bio,
+        None,
+    ));
 
     let mut insoluble = healthy_soluble;
     insoluble.protein_sol_score = Some(0.30);
-    assert!(chain_warrants_ortholog_rescue(&insoluble, &cyto_ctx));
+    assert!(chain_warrants_ortholog_rescue(
+        &insoluble,
+        cyto_policy,
+        soluble_bio,
+        None,
+    ));
 }
 
 #[test]

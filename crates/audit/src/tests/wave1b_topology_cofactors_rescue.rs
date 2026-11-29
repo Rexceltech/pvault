@@ -16,9 +16,7 @@ use super::super::crop_3d::{
     evaluate_predicted_sp_clamp, filter_compartment_implausible_removed_motifs,
     is_removed_functional_motif_compartment_plausible, resolve_4layer_3d_soluble_core_crop,
 };
-use super::super::diagnostics::{
-    ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
-};
+use super::super::diagnostics::{AuditedSlice, OrthologComplexContext, emit_slice_diagnostics};
 use super::super::linkers_orthologs::{
     LabeledDomainSpan, TAX_ID_SYNTHETIC_CONSTRUCT, TAX_ID_UNIDENTIFIED,
     is_authoritative_ig_domain_chain_with_cues, is_excluded_ortholog_tax_id,
@@ -69,8 +67,8 @@ fn default_diagnostics_input<'a>(
     biology: ChainBiologyClass,
     pross_outcome: &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
-) -> ChainDiagnosticsInput<'a> {
-    ChainDiagnosticsInput {
+) -> AuditedSlice<'a> {
+    AuditedSlice {
         chain,
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -97,9 +95,11 @@ fn default_diagnostics_input<'a>(
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &LinkerEvalOutcome::Unannotated,
         crop_decision: &crate::CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        is_cropped_slice: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     }
 }
@@ -259,7 +259,7 @@ fn w1b_req1_omp_beta_barrel_cytosolic_warning_and_crop_block() {
     };
     let pross = RescueTrackOutcome::NotRequested;
     let serp = RescueTrackOutcome::NotRequested;
-    let diags = build_single_chain_diagnostics(&default_diagnostics_input(
+    let diags = emit_slice_diagnostics(&default_diagnostics_input(
         &chain,
         ConstructCompartmentIntent::Cytosolic,
         bio,
@@ -414,7 +414,7 @@ fn w1b_req1_membrane_intent_skips_globular_pass_and_n_out_myristoylation() {
         &serp,
     );
     input.raw_membrane_n_term_topology = MembraneNTermTopology::LumenalOrPeriplasmicOutside;
-    let diags = build_single_chain_diagnostics(&input);
+    let diags = emit_slice_diagnostics(&input);
     assert!(
         !diags
             .iter()
@@ -534,7 +534,7 @@ fn w1b_req2_pross_ig_v_serp_colloidal_and_none_needed_diagnostics() {
     let chain = minimal_chain_dto(240);
     let pross_ig = RescueTrackOutcome::Skipped(ProssRescueAbstention::AntibodyIgV);
     let serp_colloidal = RescueTrackOutcome::Skipped(SerpRescueAbstention::ColloidalChargeBlocked);
-    let diags_ig = build_single_chain_diagnostics(&default_diagnostics_input(
+    let diags_ig = emit_slice_diagnostics(&default_diagnostics_input(
         &chain,
         ConstructCompartmentIntent::Secreted,
         ChainBiologyClass {
@@ -562,7 +562,7 @@ fn w1b_req2_pross_ig_v_serp_colloidal_and_none_needed_diagnostics() {
 
     let pross_none = RescueTrackOutcome::NoneNeeded;
     let serp_none = RescueTrackOutcome::NoneNeeded;
-    let diags_both_none = build_single_chain_diagnostics(&default_diagnostics_input(
+    let diags_both_none = emit_slice_diagnostics(&default_diagnostics_input(
         &chain,
         ConstructCompartmentIntent::Cytosolic,
         ChainBiologyClass::default(),
@@ -576,7 +576,7 @@ fn w1b_req2_pross_ig_v_serp_colloidal_and_none_needed_diagnostics() {
         }),
         "Both PROSS & SERp NoneNeeded must emit Pass PROSS_SERP_RESCUE_NONE_NEEDED: {diags_both_none:?}"
     );
-    let diags_pross_only_none = build_single_chain_diagnostics(&default_diagnostics_input(
+    let diags_pross_only_none = emit_slice_diagnostics(&default_diagnostics_input(
         &chain,
         ConstructCompartmentIntent::Cytosolic,
         ChainBiologyClass::default(),
@@ -988,7 +988,7 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
     });
     let pross = RescueTrackOutcome::NotRequested;
     let serp = RescueTrackOutcome::NotRequested;
-    let diags_ubq = build_single_chain_diagnostics(&default_diagnostics_input(
+    let diags_ubq = emit_slice_diagnostics(&default_diagnostics_input(
         &ubq_chain,
         ConstructCompartmentIntent::Cytosolic,
         ChainBiologyClass::default(),
@@ -1013,7 +1013,7 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
     // is demoted to Info buffer-selection hint (`INV-5`), routed accurately to LOW_NET_CHARGE_PH74.
     let mut flz1_chain = ubq_chain;
     flz1_chain.protein_sol_score = Some(0.42);
-    let diags_flz1 = build_single_chain_diagnostics(&default_diagnostics_input(
+    let diags_flz1 = emit_slice_diagnostics(&default_diagnostics_input(
         &flz1_chain,
         ConstructCompartmentIntent::Cytosolic,
         ChainBiologyClass::default(),

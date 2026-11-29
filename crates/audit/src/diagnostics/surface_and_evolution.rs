@@ -1,7 +1,7 @@
 //! 3D Surface/Cysteine/Electrostatic, Evolutionary Conservation, & PDB Novelty Diagnostic Builders
 //! (`pvault_query::service::audit::diagnostics::surface_and_evolution`).
 
-use super::{AuditDiagnosticCode, make_chain_pass_diagnostic};
+use super::{AuditDiagnosticCode, AuditedSlice, make_chain_pass_diagnostic};
 use crate::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, DeepCladeEvidence,
     DomainCompleteness, FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage,
@@ -52,30 +52,20 @@ fn append_truncated_globular_domain_diagnostic(
     }
 }
 
-/// Cohesive borrowed context for 3D surface and 1D cysteine redox diagnostic formatting.
-pub(super) struct SurfaceAndCysDiagCtx<'a> {
-    pub(super) surface_cys_eval: &'a SurfaceCysEval,
-    pub(super) domain_completeness: DomainCompleteness,
-    pub(super) policy: AuditPolicyContext,
-    pub(super) biology: ChainBiologyClass,
-    pub(super) post_sp_cys_count: u16,
-    pub(super) one_d_ctx: super::OneDDiagnosticsContext,
-}
-
 pub(super) fn append_chain_surface_and_cys_diagnostics(
-    chain: &ChainViabilityDto,
-    ctx: &SurfaceAndCysDiagCtx<'_>,
+    slice: &AuditedSlice<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    append_truncated_globular_domain_diagnostic(chain, ctx.domain_completeness, out);
-    match ctx.surface_cys_eval {
+    let chain = slice.chain;
+    append_truncated_globular_domain_diagnostic(chain, slice.domain_completeness, out);
+    match slice.surface_cys_eval {
         SurfaceCysEval::Audited { .. } => {
             append_chain_3d_surface_diagnostics(
                 chain,
-                ctx.surface_cys_eval,
-                ctx.policy,
-                ctx.biology,
-                ctx.post_sp_cys_count,
+                slice.surface_cys_eval,
+                slice.policy,
+                slice.biology,
+                slice.post_sp_cys_count,
                 out,
             );
             return;
@@ -90,17 +80,17 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         AuditDiagnosticCode::Surface3dSkipped,
         "No linked .p3d 3D structure with sufficient coverage (>= 50% and >= 30 aa, or >= 90% coverage / >= 80% identity / >= 15 aa for experimental PDB templates) resolved for this chain; 3D cysteine redox and disulfide geometry checks skipped.".to_owned(),
     ));
-    append_1d_cysteine_fallback_diagnostics(chain, ctx, out);
+    append_1d_cysteine_fallback_diagnostics(slice, out);
 }
 
 fn append_1d_cysteine_fallback_diagnostics(
-    chain: &ChainViabilityDto,
-    ctx: &SurfaceAndCysDiagCtx<'_>,
+    slice: &AuditedSlice<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    let policy = ctx.policy;
+    let chain = slice.chain;
+    let policy = slice.policy;
     let intent = policy.intent;
-    let post_sp_cys_count = ctx.post_sp_cys_count;
+    let post_sp_cys_count = slice.post_sp_cys_count;
     if chain.cys_count >= 8 && intent == ConstructCompartmentIntent::Cytosolic {
         let (message, remediation) = if chain.cofactors.is_empty() {
             let rem = if policy.effective_host.is_ecoli() {
@@ -158,7 +148,7 @@ fn append_1d_cysteine_fallback_diagnostics(
                 "Identify and mutate the unpaired free cysteine to Ser/Ala to prevent intermolecular dimerization.",
             ),
         );
-    } else if super::LowComplexityEntropyEvidence::resolve(chain, ctx.one_d_ctx).is_none() {
+    } else if super::LowComplexityEntropyEvidence::resolve(chain, slice.one_d_ctx).is_none() {
         let effective_cys = if intent == ConstructCompartmentIntent::Secreted {
             post_sp_cys_count
         } else {
@@ -1001,25 +991,6 @@ pub(crate) enum OrthologComplexContext {
     Heteromer { top_in_paired_species: bool },
 }
 
-pub(crate) struct EvolutionaryDiagnosticsCtx<'a> {
-    pub(crate) vault_name: Option<&'a str>,
-    pub(crate) policy: AuditPolicyContext,
-    pub(crate) execution_mode: ChainAuditExecutionMode,
-    pub(crate) ortholog_ctx: OrthologComplexContext,
-    pub(crate) biology: ChainBiologyClass,
-    pub(crate) mature_post_sp_gravy: Option<f32>,
-    pub(crate) surface_cys_eval: &'a SurfaceCysEval,
-    pub(crate) clade_outcome: &'a CladeEvalOutcome,
-    pub(crate) fitness_outcome: &'a FitnessEvalOutcome,
-    pub(crate) domain_completeness: DomainCompleteness,
-    pub(crate) pross_outcome:
-        &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
-    pub(crate) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
-    pub(crate) has_batch_construct_seqs: bool,
-    pub(crate) has_dms_span: bool,
-    pub(crate) has_explicit_parent: bool,
-}
-
 fn cmp_violation_priority(
     a: &ConstructColumnViolationDto,
     b: &ConstructColumnViolationDto,
@@ -1227,16 +1198,16 @@ fn append_no_cluster_diagnostic(
 }
 
 fn append_evaluated_clade_diagnostics(
-    chain: &ChainViabilityDto,
+    slice: &AuditedSlice<'_>,
     audited_neff: f32,
     violations: &[ConstructColumnViolationDto],
     aligned_span: Option<ConstructSpan1>,
     unaudited_segments: &[ConstructSpan1],
-    ctx: &EvolutionaryDiagnosticsCtx<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let chain = slice.chain;
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
-    let fitness = ctx.fitness_outcome;
+    let fitness = slice.fitness_outcome;
     let fitness_destabilizing = matches!(
         fitness,
         FitnessEvalOutcome::Scored {
@@ -1245,7 +1216,7 @@ fn append_evaluated_clade_diagnostics(
         }
     );
     let fold_truncated = matches!(
-        ctx.domain_completeness,
+        slice.domain_completeness,
         DomainCompleteness::TruncatedFold { .. }
     );
     if violations.is_empty() && !fitness_destabilizing && !fold_truncated {
@@ -1275,8 +1246,8 @@ fn append_evaluated_clade_diagnostics(
             ),
         ));
     } else if !violations.is_empty() {
-        let explicit_parent_active =
-            ctx.has_explicit_parent || ctx.fitness_outcome.is_explicit_parent_anchored();
+        let explicit_parent_active = slice.suite_flags.has_explicit_parent
+            || slice.fitness_outcome.is_explicit_parent_anchored();
         append_clade_violations_diagnostic(chain, violations, explicit_parent_active, out);
     }
     for &seg in unaudited_segments {
@@ -1302,12 +1273,12 @@ fn append_evaluated_clade_diagnostics(
 }
 
 pub(super) fn append_chain_evolutionary_diagnostics(
-    chain: &ChainViabilityDto,
-    ctx: &EvolutionaryDiagnosticsCtx<'_>,
+    slice: &AuditedSlice<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let chain = slice.chain;
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
-    match ctx.clade_outcome {
+    match slice.clade_outcome {
         CladeEvalOutcome::Audited {
             neff,
             violations,
@@ -1316,12 +1287,11 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             ..
         } => {
             append_evaluated_clade_diagnostics(
-                chain,
+                slice,
                 CladeEvalOutcome::sanitize_aligned_neff(*neff),
                 violations,
                 *aligned_span,
                 unaudited_segments,
-                ctx,
                 out,
             );
         }
@@ -1350,7 +1320,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         } => {
             append_shallow_clade_diagnostics(
                 chain,
-                ctx.vault_name,
+                slice.vault_name,
                 ShallowCladeDiagInfo {
                     cluster_homologs: *cluster_homologs,
                     aligned_homologs: *aligned_homologs,
@@ -1377,9 +1347,9 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             );
         }
         CladeEvalOutcome::NoCluster => {
-            append_no_cluster_diagnostic(chain, ctx.execution_mode, out);
-            if ctx.execution_mode != ChainAuditExecutionMode::ShortPeptide1dOnly
-                && matches!(ctx.surface_cys_eval, SurfaceCysEval::Skipped)
+            append_no_cluster_diagnostic(chain, slice.execution_mode, out);
+            if slice.execution_mode != ChainAuditExecutionMode::ShortPeptide1dOnly
+                && matches!(slice.surface_cys_eval, SurfaceCysEval::Skipped)
             {
                 out.push(
                     ConstructDiagnosticItemDto::for_chain(
@@ -1397,25 +1367,22 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             }
         }
     }
-    if !matches!(ctx.clade_outcome, CladeEvalOutcome::EmptyWhereFilter) {
-        append_chain_fitness_track(chain, ctx, out);
+    if !matches!(slice.clade_outcome, CladeEvalOutcome::EmptyWhereFilter) {
+        append_chain_fitness_track(slice, out);
     }
-    append_rescue_track_diagnostics(chain, ctx, out);
-    append_backup_ortholog_diagnostic(chain, ctx, out);
+    append_rescue_track_diagnostics(slice, out);
+    append_backup_ortholog_diagnostic(slice, out);
 }
 
-fn append_chain_fitness_track(
-    chain: &ChainViabilityDto,
-    ctx: &EvolutionaryDiagnosticsCtx<'_>,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
-) {
-    if matches!(ctx.fitness_outcome, FitnessEvalOutcome::NotApplicable)
+fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut Vec<ConstructDiagnosticItemDto>) {
+    let chain = slice.chain;
+    if matches!(slice.fitness_outcome, FitnessEvalOutcome::NotApplicable)
         && let CladeEvalOutcome::ShallowClade {
             neff,
             aligned_pct_id,
             reason,
             ..
-        } = ctx.clade_outcome
+        } = slice.clade_outcome
     {
         append_shallow_clade_fitness_skipped(
             chain,
@@ -1427,16 +1394,16 @@ fn append_chain_fitness_track(
     } else {
         append_fitness_outcome_diagnostic(
             chain,
-            ctx.fitness_outcome,
-            ctx.clade_outcome.has_confirmed_active_site_defect(),
-            ctx.has_batch_construct_seqs,
-            ctx.has_dms_span,
+            slice.fitness_outcome,
+            slice.clade_outcome.has_confirmed_active_site_defect(),
+            slice.suite_flags.has_batch_construct_seqs,
+            slice.suite_flags.has_dms_span,
             out,
         );
         append_stability_function_tradeoff_diagnostic(
             chain,
-            ctx.fitness_outcome,
-            ctx.clade_outcome,
+            slice.fitness_outcome,
+            slice.clade_outcome,
             out,
         );
     }
@@ -1951,15 +1918,15 @@ fn format_serp_skip_message(
 }
 
 fn append_rescue_track_diagnostics(
-    chain: &ChainViabilityDto,
-    ctx: &EvolutionaryDiagnosticsCtx<'_>,
+    slice: &AuditedSlice<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let chain = slice.chain;
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
     if let Some(message) = format_pross_skip_message(
-        ctx.pross_outcome,
-        ctx.vault_name,
-        ctx.serp_outcome.is_skipped(),
+        slice.pross_outcome,
+        slice.vault_name,
+        slice.serp_outcome.is_skipped(),
     ) {
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
@@ -1970,7 +1937,7 @@ fn append_rescue_track_diagnostics(
             message,
         ));
     }
-    if let Some(message) = format_serp_skip_message(ctx.serp_outcome, ctx.vault_name) {
+    if let Some(message) = format_serp_skip_message(slice.serp_outcome, slice.vault_name) {
         out.push(ConstructDiagnosticItemDto::for_chain(
             chain,
             ConstructDiagnosticSeverity::Skipped,
@@ -1980,7 +1947,7 @@ fn append_rescue_track_diagnostics(
             message,
         ));
     }
-    match (ctx.pross_outcome, ctx.serp_outcome) {
+    match (slice.pross_outcome, slice.serp_outcome) {
         (RescueTrackOutcome::NoneNeeded, RescueTrackOutcome::NoneNeeded) => {
             out.push(make_chain_pass_diagnostic(
                 chain,
@@ -2010,17 +1977,17 @@ fn append_rescue_track_diagnostics(
 /// or non-Membrane `GRAVY >= 0.10`) or carries non-Membrane α-helical TM segments.
 pub(crate) fn chain_warrants_ortholog_rescue(
     chain: &ChainViabilityDto,
-    ctx: &EvolutionaryDiagnosticsCtx<'_>,
+    policy: AuditPolicyContext,
+    biology: ChainBiologyClass,
+    mature_post_sp_gravy: Option<f32>,
 ) -> bool {
-    if ctx.biology.ig_class.is_antibody_ig_v()
-        || ctx.biology.topology.is_outer_membrane_beta_barrel()
-    {
+    if biology.ig_class.is_antibody_ig_v() || biology.topology.is_outer_membrane_beta_barrel() {
         return false;
     }
-    if ctx.policy.include_rescue {
+    if policy.include_rescue {
         return true;
     }
-    let intent = ctx.policy.intent;
+    let intent = policy.intent;
     if intent != ConstructCompartmentIntent::Membrane && chain.tm_helices > 0 {
         return true;
     }
@@ -2032,7 +1999,7 @@ pub(crate) fn chain_warrants_ortholog_rescue(
     }
     if intent != ConstructCompartmentIntent::Membrane {
         let eval_gravy = if intent == ConstructCompartmentIntent::Secreted {
-            ctx.mature_post_sp_gravy.or(chain.gravy)
+            mature_post_sp_gravy.or(chain.gravy)
         } else {
             chain.gravy
         };
@@ -2044,19 +2011,24 @@ pub(crate) fn chain_warrants_ortholog_rescue(
 }
 
 fn append_backup_ortholog_diagnostic(
-    chain: &ChainViabilityDto,
-    ctx: &EvolutionaryDiagnosticsCtx<'_>,
+    slice: &AuditedSlice<'_>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    let biology = ctx.biology;
-    let ortholog_ctx = ctx.ortholog_ctx;
+    let chain = slice.chain;
+    let biology = slice.biology;
+    let ortholog_ctx = slice.ortholog_ctx;
     if biology.ig_class.is_antibody_ig_v() || biology.topology.is_outer_membrane_beta_barrel() {
         return;
     }
     let Some(top_orth) = chain.backup_orthologs.first() else {
         return;
     };
-    if !chain_warrants_ortholog_rescue(chain, ctx) {
+    if !chain_warrants_ortholog_rescue(
+        chain,
+        slice.policy,
+        biology,
+        slice.one_d_ctx.mature_post_sp_gravy,
+    ) {
         return;
     }
     let id_clause = top_orth

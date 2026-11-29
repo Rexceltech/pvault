@@ -8,8 +8,7 @@ use super::super::diagnostics::complex_buffer::{
     ComplexBufferDirective, reconcile_chain_isoelectric_cross_refs,
 };
 use super::super::diagnostics::{
-    AuditDiagnosticCode, ChainDiagnosticsInput, OneDDiagnosticsContext,
-    build_single_chain_diagnostics,
+    AuditDiagnosticCode, AuditedSlice, OneDDiagnosticsContext, emit_slice_diagnostics,
 };
 use super::super::dto::{
     ChainViabilityDto, ConstructAuditReportDto, ConstructDiagnosticItemDto, ConstructDomainSource,
@@ -562,9 +561,13 @@ fn lane1b_req5_verified_cocomplex_downgrades_compartment_conflict_to_info() {
     let audit_svc = crate::AuditSvc(&svc);
 
     let verified_asms = vec![make_test_shared_assembly("3DA7", &[(1, 100), (2, 100)])];
+    let summaries_ok = [
+        super::fixtures::summary_from_test_chain(&barnase),
+        super::fixtures::summary_from_test_chain(&barstar),
+    ];
     let mut diags_ok = Vec::new();
     let eval_ok = audit_svc.evaluate_complex_pairing_and_compartments(
-        &[barnase.clone(), barstar.clone()],
+        &summaries_ok,
         None,
         None,
         MultimerPairingContext {
@@ -576,7 +579,6 @@ fn lane1b_req5_verified_cocomplex_downgrades_compartment_conflict_to_info() {
             shared_pdb_assemblies: &verified_asms,
             valid_indices: &[0, 1],
             valid_partition: None,
-            chain_summaries: &[],
         },
         &mut diags_ok,
     );
@@ -614,9 +616,13 @@ fn lane1b_req5_unverified_or_non_bridging_compartment_conflicts_stay_error() {
 
     // 1. Subunit identity 79% < 80% -> Error
     let low_id_asms = vec![make_test_shared_assembly("3DA7", &[(1, 100), (2, 79)])];
+    let summaries_bb = [
+        super::fixtures::summary_from_test_chain(&barnase),
+        super::fixtures::summary_from_test_chain(&barstar),
+    ];
     let mut diags_low = Vec::new();
     let eval_low = audit_svc.evaluate_complex_pairing_and_compartments(
-        &[barnase.clone(), barstar.clone()],
+        &summaries_bb,
         None,
         None,
         MultimerPairingContext {
@@ -628,7 +634,6 @@ fn lane1b_req5_unverified_or_non_bridging_compartment_conflicts_stay_error() {
             shared_pdb_assemblies: &low_id_asms,
             valid_indices: &[0, 1],
             valid_partition: None,
-            chain_summaries: &[],
         },
         &mut diags_low,
     );
@@ -643,9 +648,14 @@ fn lane1b_req5_unverified_or_non_bridging_compartment_conflicts_stay_error() {
     let intra2 = make_compartment_chain(&seq, 2, "nucleus");
     let extra3 = make_compartment_chain(&seq, 3, "secreted");
     let non_bridging = vec![make_test_shared_assembly("1ABC", &[(1, 100), (2, 100)])];
+    let summaries_3 = [
+        super::fixtures::summary_from_test_chain(&intra1),
+        super::fixtures::summary_from_test_chain(&intra2),
+        super::fixtures::summary_from_test_chain(&extra3),
+    ];
     let mut diags_3 = Vec::new();
     let eval_3 = audit_svc.evaluate_complex_pairing_and_compartments(
-        &[intra1, intra2, extra3],
+        &summaries_3,
         None,
         None,
         MultimerPairingContext {
@@ -657,7 +667,6 @@ fn lane1b_req5_unverified_or_non_bridging_compartment_conflicts_stay_error() {
             shared_pdb_assemblies: &non_bridging,
             valid_indices: &[0, 1, 2],
             valid_partition: None,
-            chain_summaries: &[],
         },
         &mut diags_3,
     );
@@ -670,7 +679,7 @@ fn lane1b_req5_unverified_or_non_bridging_compartment_conflicts_stay_error() {
     // 3. Zero shared PDBs -> Error
     let mut diags_none = Vec::new();
     let eval_none = audit_svc.evaluate_complex_pairing_and_compartments(
-        &[barnase, barstar],
+        &summaries_bb,
         None,
         None,
         MultimerPairingContext {
@@ -682,7 +691,6 @@ fn lane1b_req5_unverified_or_non_bridging_compartment_conflicts_stay_error() {
             shared_pdb_assemblies: &[],
             valid_indices: &[0, 1],
             valid_partition: None,
-            chain_summaries: &[],
         },
         &mut diags_none,
     );
@@ -846,7 +854,7 @@ fn lane1b_req6_multimer_low_net_charge_cross_ref_reconciliation() {
     );
     let linker_eval = crate::chain_eval::LinkerEvalOutcome::Unannotated;
     let crop_decision = crate::chain_eval::CropDecision::NotNeeded;
-    let mut diags_multi = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    let mut diags_multi = emit_slice_diagnostics(&AuditedSlice {
         chain: &ch_pep,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
@@ -876,8 +884,10 @@ fn lane1b_req6_multimer_low_net_charge_cross_ref_reconciliation() {
         linker_eval: &linker_eval,
         crop_decision: &crop_decision,
         one_d_ctx: OneDDiagnosticsContext::default(),
-        is_cropped_slice: false,
-        raw_has_native_leading_sp: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
     });
     reconcile_chain_isoelectric_cross_refs(

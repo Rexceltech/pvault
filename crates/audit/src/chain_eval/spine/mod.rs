@@ -8,6 +8,7 @@ mod tm_3d_bayes;
 
 pub(super) use self::crop_tm::InitialCropTmSpec;
 pub(crate) use self::interfaces::AssemblyInterfaceMaskInput;
+#[cfg(test)]
 pub(crate) use self::templates::HeaderTemplatePin;
 pub(super) use self::tm_3d_bayes::{
     ChainLoopSidednessInput, evaluate_chain_tm_loop_sidedness_posteriors,
