@@ -1133,17 +1133,19 @@ impl ChainMpnnCache {
             return Err(());
         }
         let canon_gaps = canonicalize_polymer_gap_runs(raw_gaps, atoms.len());
-        let identity = BackboneIdentityKey::from_atoms_and_gaps(atoms, &canon_gaps);
+        let mem_identity =
+            BackboneIdentityKey::from_atoms_gaps_and_labels(atoms, &canon_gaps, Some(labels));
+        let prot_identity = BackboneIdentityKey::from_atoms_and_gaps(atoms, &canon_gaps);
         let misses = usize::from(self.slot_needs_encode(
             MpnnCacheSlot::Membrane,
-            identity,
+            mem_identity,
             atoms,
             &canon_gaps,
             conditioning_residues,
             Some(labels),
         )) + usize::from(self.slot_needs_encode(
             MpnnCacheSlot::Protein020,
-            identity,
+            prot_identity,
             atoms,
             &canon_gaps,
             conditioning_residues,
@@ -1151,7 +1153,7 @@ impl ChainMpnnCache {
         )) + usize::from(set.protein_mpnn_002().is_some_and(|_| {
             self.slot_needs_encode(
                 MpnnCacheSlot::Protein002,
-                identity,
+                prot_identity,
                 atoms,
                 &canon_gaps,
                 conditioning_residues,
@@ -3027,5 +3029,90 @@ mod tests {
         cache.evict_before_backbone_alloc(MpnnModelKind::ProteinMpnn, budget_fill, None);
         assert_eq!(cache.membrane.entries.len(), 0);
         assert_eq!(cache.combined_he_floats(), 0);
+    }
+
+    #[test]
+    fn prepare_shared_membrane_features_uses_labeled_membrane_identity() {
+        use pvault_query::service::{
+            MEMBRANE_MPNN_WEIGHTS_FILENAME, PROTEIN_MPNN_002_WEIGHTS_FILENAME,
+            PROTEIN_MPNN_WEIGHTS_FILENAME,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_tiny_deterministic_pvmpnn(
+            &tmp.path().join(PROTEIN_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::ProteinMpnn,
+            11,
+        );
+        write_tiny_deterministic_pvmpnn(
+            &tmp.path().join(PROTEIN_MPNN_002_WEIGHTS_FILENAME),
+            MpnnModelKind::ProteinMpnn,
+            22,
+        );
+        write_tiny_deterministic_pvmpnn(
+            &tmp.path().join(MEMBRANE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::MembraneMpnn,
+            33,
+        );
+        let set = MpnnModelSet::discover_from_dir_strict(tmp.path()).expect("3-model set");
+        let w_mem = set.membrane_mpnn().expect("membrane");
+        let w020 = set.protein_mpnn().expect("protein020");
+
+        let seq = parse_seq("ACDEFGHIKLMNPQRSTVWY");
+        let p3d = make_p3d_from_atoms(
+            &seq,
+            make_helix_atoms(&seq),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            vec![92; seq.len()],
+        );
+        let mut labels = vec![MembraneResidueLabel::Soluble; seq.len()];
+        labels[8..14].fill(MembraneResidueLabel::Buried);
+
+        let mut cache = ChainMpnnCache::default();
+        // Cold cache: all 3 slots miss -> builds shared PreparedBackboneFeatures once.
+        assert!(
+            cache
+                .prepare_shared_membrane_and_protein_features(
+                    &set, w_mem, w020, &p3d, &seq, &labels
+                )
+                .expect("cold ok")
+                .is_some()
+        );
+        // Populate all 3 slots via eval_protein_mpnn.
+        assert!(
+            cache
+                .eval_protein_mpnn(Some(&set), &p3d, &seq, Some(&labels))
+                .is_some()
+        );
+        // All 3 slots warm -> 0 misses -> skips PreparedBackboneFeatures.
+        assert!(
+            cache
+                .prepare_shared_membrane_and_protein_features(
+                    &set, w_mem, w020, &p3d, &seq, &labels
+                )
+                .expect("warm ok")
+                .is_none()
+        );
+        // Evict ONLY Protein002 while Membrane + Protein020 stay warm -> 1 miss -> skips shared prep.
+        cache.protein_002.entries.clear();
+        assert!(
+            cache
+                .prepare_shared_membrane_and_protein_features(
+                    &set, w_mem, w020, &p3d, &seq, &labels
+                )
+                .expect("single-miss ok")
+                .is_none()
+        );
+        // Evict Protein020 too (2 misses: Protein020 + Protein002; Membrane still warm) -> builds prep.
+        cache.protein.entries.clear();
+        assert!(
+            cache
+                .prepare_shared_membrane_and_protein_features(
+                    &set, w_mem, w020, &p3d, &seq, &labels
+                )
+                .expect("two-miss ok")
+                .is_some()
+        );
     }
 }
