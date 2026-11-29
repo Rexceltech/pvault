@@ -44,7 +44,7 @@ Before allocating temporary spools or scanning multi-gigabyte archives, `pvault 
 `pvault ingest-3d` converts atomic coordinates (`N`, `CA`, `C`, `O`, `CB`) and `HETATM` cofactors from `.pdb`, `.cif` (mmCIF / ModelCIF), `.gz`, flat or divided 2-character shard directories (such as `wwPDB` `mmCIF` trees, deduplicating `.pdb`/`.ent` entries when a matching `.cif` stem exists in the same directory), or AlphaFold `.tar` bundles into a `.p3d` v2 Structure Vault containing:
 - Anchored NeRF v2 internal coordinates (`ANCHOR_STRIDE = 25` residues + bond-angle residuals, `< 0.02 Å` closed-loop reconstruction RMSD)
 - Precomputed 5-bit packed Foldseek-compatible `State3Di-v2` structural alphabets and `Syncmer3DiIndex` (`Section 6`)
-- Embedded `PV3DCOF1` cofactor contact sub-arena ($\le 4.5\text{ Å}$ `HETATM` bitmaps) and sorted UniProt/PDB chain join keys
+- Embedded `PV3DCOF2` per-ligand heavy-atom donor-chemistry & cofactor contact sub-arena (`64 B` header, `8 B` `RawLigandChemistryDesc`, per-ligand `ModelAtomIdx0` contact CSRs & $\le 4.5\text{ Å}$ `HETATM` bitmaps; `0 B` apo overhead) and sorted UniProt/PDB chain join keys
 
 ### Example: Ingesting an AlphaFold Swiss-Prot Tar Archive
 ```bash
