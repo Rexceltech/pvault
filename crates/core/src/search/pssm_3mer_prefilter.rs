@@ -27,7 +27,11 @@ pub struct Pssm3MerDiagonalPrefilter {
     lut: Option<Box<[[u16; 2]; Self::SPACE]>>,
     /// LUT-derived background score per 256 target residues in a 2-band window (`1.05 * E[2-band/res]`).
     bg_per_256_res: u32,
+    /// Number of non-zero posting entries populated in `lut` (`0..=16_000`).
+    populated_postings: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<Pssm3MerDiagonalPrefilter>() <= 16);
 
 type TopColAas = ([(u8, i16); Pssm3MerDiagonalPrefilter::MAX_COL_AAS], usize);
 
@@ -159,6 +163,7 @@ impl Pssm3MerDiagonalPrefilter {
     const EMPTY: Self = Self {
         lut: None,
         bg_per_256_res: 0,
+        populated_postings: 0,
     };
 
     #[expect(clippy::cast_possible_truncation, reason = "aa < 20 fits in u8")]
@@ -287,14 +292,19 @@ impl Pssm3MerDiagonalPrefilter {
         // E[score/res in 2 of 64 bins] = (sum_lut_scores / 8000) * (2 / 64); scale by 1.05 * 256 ~= 269.
         // 269 / (8000 * 32) ~= 1 / 950.
         let mut total_lut_score: u64 = 0;
+        let mut populated_postings: u32 = 0;
         for pair in &*lut {
-            total_lut_score += u64::from(pair[0] >> 6) + u64::from(pair[1] >> 6);
+            let s0 = pair[0] >> 6;
+            let s1 = pair[1] >> 6;
+            total_lut_score += u64::from(s0) + u64::from(s1);
+            populated_postings += u32::from(pair[0] != 0) + u32::from(pair[1] != 0);
         }
         let bg_per_256_res = (total_lut_score / 950).max(16) as u32;
 
         Self {
             lut: Some(lut),
             bg_per_256_res,
+            populated_postings,
         }
     }
 
@@ -303,6 +313,14 @@ impl Pssm3MerDiagonalPrefilter {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.lut.is_none()
+    }
+
+    /// Returns `true` when at least one canonical 20-AA 3-mer cleared the biased score threshold
+    /// (returns `false` on `< 3`-residue, all-`X`, or composition-suppressed homopolymer profiles).
+    #[inline]
+    #[must_use]
+    pub const fn has_postings(&self) -> bool {
+        self.populated_postings > 0
     }
 
     /// Returns the LUT-derived random 2-band background score per 256 target residues.
@@ -473,5 +491,38 @@ mod tests {
             truncated,
             u16::try_from(homolog.len()).expect("len fits u16"),
         );
+    }
+
+    #[test]
+    fn test_pssm_3mer_prefilter_has_postings_false_for_short_all_x_and_homopolymers() {
+        let short =
+            Pssm3MerDiagonalPrefilter::build(&QueryPssmProfile::from_query_blosum62_prior(&[
+                Residue::A,
+                Residue::L,
+            ]));
+        assert!(short.is_empty());
+        assert!(!short.has_postings());
+
+        let all_x = Pssm3MerDiagonalPrefilter::build(&QueryPssmProfile::from_query_blosum62_prior(
+            &[Residue::X; 40],
+        ));
+        assert!(!all_x.is_empty());
+        assert!(!all_x.has_postings());
+
+        let poly_a = Pssm3MerDiagonalPrefilter::build(
+            &QueryPssmProfile::from_query_blosum62_prior(&[Residue::A; 40]),
+        );
+        assert!(!poly_a.has_postings());
+
+        let poly_e = Pssm3MerDiagonalPrefilter::build(
+            &QueryPssmProfile::from_query_blosum62_prior(&[Residue::E; 40]),
+        );
+        assert!(!poly_e.has_postings());
+
+        let globular =
+            Pssm3MerDiagonalPrefilter::build(&QueryPssmProfile::from_query_blosum62_prior(
+                &deterministic_residues(40, 0x1234, false),
+            ));
+        assert!(globular.has_postings());
     }
 }

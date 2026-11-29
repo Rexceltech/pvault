@@ -1,13 +1,18 @@
 //! DP Alignment, Tandem-Repeat Probing, Hit Finalization & Multi-Domain Search (`pvault_query::reader::search::dp_refine`).
 
-use super::prefilter::{ProfilePassShortlistSpec, ProfilePassTier, TwilightAcceptancePolicy};
+use super::prefilter::{
+    OrphanCentroidRange, OrphanRangeScanSpec, ProfilePassShortlistSpec, ProfilePassTier,
+    TwilightAcceptancePolicy,
+};
 use super::{
     ClusterFacetFilter, HomologSearchContext, HomologSearchParams, MAX_PASS1_PROFILE_SEEDS,
     MAX_PASS2_SYNCMER_SEEDS, MAX_REPEATS_PER_CLUSTER, MAX_UNCOVERED_DOMAIN_SPANS,
-    MIN_UNCOVERED_DOMAIN_LEN, MULTIDOMAIN_UNIT_MAX_E_VALUE, PASS2_DEEP_TWILIGHT_MAX_E_VALUE,
-    PASS2_SHORT_QUERY_MAX_E_VALUE, PASS2_TWILIGHT_MAX_E_VALUE, PASS2_TWILIGHT_MIN_COV,
-    PASS2_TWILIGHT_MIN_PCT_ID, PASS2_TWILIGHT_MIN_QUERY_COV, SeedCentroidEntry,
-    TransitiveClusterHit, VaultSearchExt, spans1_overlap,
+    MIN_UNCOVERED_DOMAIN_LEN, MULTIDOMAIN_UNIT_MAX_E_VALUE, ORPHAN_FALLBACK_MAX_MIN_PCT_ID,
+    ORPHAN_FALLBACK_MIN_DIAG_SCORE, ORPHAN_FALLBACK_MIN_QUERY_LEN,
+    ORPHAN_FALLBACK_RANGE_A_HIT_CEILING, ORPHAN_FALLBACK_RANGE_B_HIT_CEILING,
+    PASS2_DEEP_TWILIGHT_MAX_E_VALUE, PASS2_SHORT_QUERY_MAX_E_VALUE, PASS2_TWILIGHT_MAX_E_VALUE,
+    PASS2_TWILIGHT_MIN_COV, PASS2_TWILIGHT_MIN_PCT_ID, PASS2_TWILIGHT_MIN_QUERY_COV,
+    SeedCentroidEntry, TransitiveClusterHit, VaultSearchExt, spans1_overlap,
 };
 use crate::reader::epistasis_pool::select_diverse_cluster_member_ids;
 use pvault_codec::delta_codec::{
@@ -17,11 +22,12 @@ use pvault_codec::delta_codec::{
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, HomologSearchPassMode, PSSM_PROJECTED_GAP_BYTE,
-    PssmAlignmentOptions, PssmLocalCentroidSpec, PssmProjectedMemberSlab, PssmProjectedRowMeta,
-    PssmSeedCentroid, QueryKmerScorer, QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN,
-    SeqAlignmentOptions, align_pssm_local_sw_scratch_target_centroid,
-    align_query_local_sw_scratch_target, compute_karlin_altschul_stats_with_num_seqs,
-    homolog_centroid_len_bounds, with_tls_aligner_scratch,
+    Pssm3MerDiagonalPrefilter, PssmAlignmentOptions, PssmLocalCentroidSpec,
+    PssmProjectedMemberSlab, PssmProjectedRowMeta, PssmSeedCentroid, QueryKmerScorer,
+    QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN, SeqAlignmentOptions,
+    align_pssm_local_sw_scratch_target_centroid, align_query_local_sw_scratch_target,
+    compute_karlin_altschul_stats_with_num_seqs, homolog_centroid_len_bounds,
+    with_tls_aligner_scratch,
 };
 use pvault_core::types::{
     ClusterId, ClusterMemberRole, DeltaOp, EntropyBin, RawClusterMeta, Residue, SeqId,
@@ -627,6 +633,61 @@ pub(crate) fn build_member_enriched_query_pssm<S: VaultStorage>(
     )
 }
 
+/// Closed policy governing whether a search window is permitted to trigger the A2 adaptive
+/// orphan-fallback `CentroidArena` sweep (`INV-A2-TRIGGER-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum OrphanFallbackPolicy {
+    Enabled = 0,
+    Disabled = 1,
+}
+
+/// Closed ADT reporting which `CentroidArena` partitions were swept by the A2 orphan fallback.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum OrphanScanCoverage {
+    Skipped = 0,
+    RangeAOnly = 1,
+    RangeBOnly = 2,
+    RangeAAndRangeB = 3,
+}
+
+/// Deterministic per-call A2 orphan fallback execution telemetry (zero global mutable state).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct OrphanScanStats {
+    pub(super) coverage: OrphanScanCoverage,
+    pub(super) range_a_added: usize,
+    pub(super) range_b_added: usize,
+    pub(super) followup_added: usize,
+}
+
+impl OrphanScanStats {
+    pub(super) const SKIPPED: Self = Self {
+        coverage: OrphanScanCoverage::Skipped,
+        range_a_added: 0,
+        range_b_added: 0,
+        followup_added: 0,
+    };
+}
+
+struct OrphanSweepCtx<'a> {
+    view: &'a pvault_storage::format::PinnedIndexView<'a>,
+    pssm: &'a QueryPssmProfile,
+    pssm_prefilter: &'a Pssm3MerDiagonalPrefilter,
+    pssm_min_pct_id: u8,
+    top_k: usize,
+}
+
+struct Pass2EvGateInput {
+    ka_e_value: f64,
+    scaled_score: i32,
+    effective_pct: u8,
+    full_cov_query: u8,
+    pct_id_aligned: u8,
+    passes_global_cov: bool,
+    policy: TwilightAcceptancePolicy,
+}
+
 struct Pass2RepeatProbeSpec<'a> {
     c_idx: usize,
     meta: &'a RawClusterMeta,
@@ -785,6 +846,43 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
     }
 
     #[inline]
+    fn passes_pass2_e_value_gate(&self, input: &Pass2EvGateInput) -> bool {
+        if matches!(input.policy, TwilightAcceptancePolicy::OrphanCentroidSweep) {
+            let effective_ev_cap = self.orphan_effective_ev_cap();
+            let required_ev = if input.passes_global_cov {
+                effective_ev_cap
+            } else {
+                effective_ev_cap.min(MULTIDOMAIN_UNIT_MAX_E_VALUE)
+            };
+            return input.ka_e_value <= required_ev;
+        }
+        let twilight_ev_cap =
+            if self.full_query_len < 40 && input.effective_pct >= self.params.min_pct_id {
+                PASS2_SHORT_QUERY_MAX_E_VALUE
+            } else if input.effective_pct >= self.params.min_pct_id
+                || (input.full_cov_query >= 60 && input.pct_id_aligned >= 15)
+                || (matches!(input.policy, TwilightAcceptancePolicy::PssmShortlistFloor)
+                    && input.full_cov_query >= 50
+                    && input.pct_id_aligned >= 12)
+            {
+                PASS2_TWILIGHT_MAX_E_VALUE
+            } else {
+                PASS2_DEEP_TWILIGHT_MAX_E_VALUE
+            };
+        if let Some(user_max_ev) = self.params.max_e_value {
+            input.ka_e_value <= user_max_ev.get()
+        } else if !input.passes_global_cov {
+            input.ka_e_value <= MULTIDOMAIN_UNIT_MAX_E_VALUE
+        } else {
+            let min_len_scaled_score = i32::from(self.full_query_len_u16 / 3).max(28);
+            let passes_len_scaled_homolog = input.full_cov_query >= 60
+                && input.effective_pct >= self.params.min_pct_id
+                && input.scaled_score >= min_len_scaled_score;
+            passes_len_scaled_homolog || input.ka_e_value <= twilight_ev_cap
+        }
+    }
+
+    #[inline]
     fn finalize_pass2_hit_with_offset(
         &self,
         c_idx: usize,
@@ -823,7 +921,8 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             aln.pct_id
         };
         let min_pct = match policy {
-            TwilightAcceptancePolicy::PssmShortlistFloor => PASS2_TWILIGHT_MIN_PCT_ID,
+            TwilightAcceptancePolicy::PssmShortlistFloor
+            | TwilightAcceptancePolicy::OrphanCentroidSweep => PASS2_TWILIGHT_MIN_PCT_ID,
             TwilightAcceptancePolicy::StrictKmerPrefilter => PASS2_TWILIGHT_MIN_PCT_ID.max(12),
         };
         if (effective_pct < min_pct && effective_pct < self.params.min_pct_id) || aln.score <= 0 {
@@ -844,35 +943,16 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             self.db_total_residues,
             self.db_num_seqs,
         );
-        let twilight_ev_cap = if self.full_query_len < 40 && effective_pct >= self.params.min_pct_id
-        {
-            PASS2_SHORT_QUERY_MAX_E_VALUE
-        } else if effective_pct >= self.params.min_pct_id
-            || (full_cov_query >= 60 && aln.pct_id_aligned >= 15)
-            || (matches!(policy, TwilightAcceptancePolicy::PssmShortlistFloor)
-                && full_cov_query >= 50
-                && aln.pct_id_aligned >= 12)
-        {
-            PASS2_TWILIGHT_MAX_E_VALUE
-        } else {
-            PASS2_DEEP_TWILIGHT_MAX_E_VALUE
-        };
-        if let Some(user_max_ev) = self.params.max_e_value {
-            if ka.e_value > user_max_ev.get() {
-                return None;
-            }
-        } else if !passes_global_cov {
-            if ka.e_value > MULTIDOMAIN_UNIT_MAX_E_VALUE {
-                return None;
-            }
-        } else {
-            let min_len_scaled_score = i32::from(self.full_query_len_u16 / 3).max(28);
-            let passes_len_scaled_homolog = full_cov_query >= 60
-                && effective_pct >= self.params.min_pct_id
-                && scaled_score >= min_len_scaled_score;
-            if !passes_len_scaled_homolog && ka.e_value > twilight_ev_cap {
-                return None;
-            }
+        if !self.passes_pass2_e_value_gate(&Pass2EvGateInput {
+            ka_e_value: ka.e_value,
+            scaled_score,
+            effective_pct,
+            full_cov_query,
+            pct_id_aligned: aln.pct_id_aligned,
+            passes_global_cov,
+            policy,
+        }) {
+            return None;
         }
         self.build_transitive_hit(c_idx, meta, aln, full_cov_query, local_offset_0based, ka)
     }
@@ -1368,7 +1448,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             }
             let c_len = meta.centroid_len as usize;
             let ent_bins = self.unpack_centroid_entropy(c_idx, c_len);
-            let min_half_bits = self.min_pass2_score_for_len(meta.centroid_len);
+            let min_half_bits = self.min_pass2_score_for_len(meta.centroid_len, policy);
             let min_raw_score = pssm.min_raw_score_for_half_bits(min_half_bits);
             let opts = PssmAlignmentOptions {
                 min_pct_id: pssm_min_pct_id,
@@ -1596,6 +1676,196 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             hits.extend(pass2_hits);
         }
         added
+    }
+
+    pub(super) fn should_run_orphan_centroid_scan(
+        &self,
+        hits: &[TransitiveClusterHit],
+        orphan_policy: OrphanFallbackPolicy,
+    ) -> bool {
+        if orphan_policy == OrphanFallbackPolicy::Disabled
+            || matches!(self.params.pass_mode, HomologSearchPassMode::SinglePassFast)
+            || self.query.len() < ORPHAN_FALLBACK_MIN_QUERY_LEN
+            || self.params.min_pct_id >= ORPHAN_FALLBACK_MAX_MIN_PCT_ID
+            || hits
+                .len()
+                .saturating_add(self.params.external_seed_centroids.len())
+                >= ORPHAN_FALLBACK_RANGE_A_HIT_CEILING
+            || self
+                .params
+                .candidate_seqs
+                .is_some_and(RoaringBitmap::is_empty)
+        {
+            return false;
+        }
+        let view = self.reader.index_view();
+        view.num_clusters() > self.shortlist_cap() && view.syncmer_index().is_some()
+    }
+
+    fn build_orphan_fallback_pssm(
+        &self,
+        hits: &[TransitiveClusterHit],
+        seed_cache: &mut std::collections::HashMap<ClusterId, SeedCentroidEntry>,
+    ) -> QueryPssmProfile {
+        if hits.is_empty() && self.params.external_seed_centroids.is_empty() {
+            return QueryPssmProfile::from_query_blosum62_prior(self.query);
+        }
+        let collected = self.collect_pass2_seed_centroids(hits, 0, seed_cache);
+        if collected.seed_centroids.is_empty() {
+            return QueryPssmProfile::from_query_blosum62_prior(self.query);
+        }
+        let seed_refs: Vec<PssmSeedCentroid<'_>> = collected
+            .seed_centroids
+            .iter()
+            .map(|entry| PssmSeedCentroid {
+                residues: entry.residues.as_slice(),
+                query_to_centroid: &entry.query_to_centroid,
+                pct_id_aligned: entry.pct_id_aligned,
+                member_count: entry.member_count,
+            })
+            .collect();
+        QueryPssmProfile::from_seed_centroids(self.query, &seed_refs)
+    }
+
+    fn run_orphan_range_stage(
+        &self,
+        sweep: &OrphanSweepCtx<'_>,
+        range: OrphanCentroidRange,
+        seen_clusters: &mut RoaringBitmap,
+        hits: &mut Vec<TransitiveClusterHit>,
+    ) -> usize {
+        let candidates = self.scan_orphan_centroid_range(&OrphanRangeScanSpec {
+            view: sweep.view,
+            pssm_prefilter: sweep.pssm_prefilter,
+            seen_clusters,
+            range,
+            min_diag_floor: ORPHAN_FALLBACK_MIN_DIAG_SCORE,
+            top_k: sweep.top_k,
+        });
+        if candidates.is_empty() {
+            return 0;
+        }
+        for &c_idx in &candidates {
+            if let Ok(raw_cid) = u32::try_from(c_idx) {
+                seen_clusters.insert(raw_cid);
+            }
+        }
+        let mut stage_hits: Vec<TransitiveClusterHit> = candidates
+            .into_par_iter()
+            .fold(Vec::new, |mut acc, c_idx| {
+                if let Ok(raw_cid) = u32::try_from(c_idx)
+                    && let Some(cid) = ClusterId::new(raw_cid)
+                    && let Some(meta) = sweep.view.cluster_meta(cid)
+                    && meta.centroid_len >= self.min_centroid_len
+                    && meta.centroid_len <= self.max_centroid_len
+                {
+                    self.push_pass2_candidate_hits(
+                        c_idx,
+                        &meta,
+                        sweep.pssm,
+                        sweep.pssm_min_pct_id,
+                        TwilightAcceptancePolicy::OrphanCentroidSweep,
+                        &mut acc,
+                    );
+                }
+                acc
+            })
+            .reduce(Vec::new, |mut a, b| {
+                a.extend(b);
+                a
+            });
+        let added = stage_hits.len();
+        if added > 0 {
+            sort_homolog_hits(&mut stage_hits);
+            hits.extend(stage_hits);
+        }
+        added
+    }
+
+    pub(super) fn run_orphan_centroid_fallback(
+        &self,
+        hits: &mut Vec<TransitiveClusterHit>,
+        seen_clusters: &mut RoaringBitmap,
+        seed_cache: &mut std::collections::HashMap<ClusterId, SeedCentroidEntry>,
+    ) -> OrphanScanStats {
+        let view = self.reader.index_view();
+        let total_clusters = view.num_clusters();
+        if seen_clusters.len() >= total_clusters as u64 {
+            return OrphanScanStats::SKIPPED;
+        }
+        let pssm = self.build_orphan_fallback_pssm(hits, seed_cache);
+        let pssm_prefilter = Pssm3MerDiagonalPrefilter::build(&pssm);
+        if !pssm_prefilter.has_postings() {
+            return OrphanScanStats::SKIPPED;
+        }
+
+        let range_a_clusters = view.num_multi_clusters();
+        let sweep = OrphanSweepCtx {
+            view: &view,
+            pssm: &pssm,
+            pssm_prefilter: &pssm_prefilter,
+            pssm_min_pct_id: self.pass2_min_pct_id(),
+            top_k: self.budget_tier().orphan_fallback_top_k(),
+        };
+        let pre_a2_hits = hits.len();
+        let mut scanned_a = false;
+        let mut scanned_b = false;
+        let mut range_a_added = 0usize;
+        let mut range_b_added = 0usize;
+
+        let seq_guard = self.reader.scoped_sequential_centroids();
+        if range_a_clusters > 0 {
+            scanned_a = true;
+            range_a_added = self.run_orphan_range_stage(
+                &sweep,
+                OrphanCentroidRange::RangeAMultiMember {
+                    end_cluster: range_a_clusters,
+                },
+                seen_clusters,
+                hits,
+            );
+        }
+        if hits
+            .len()
+            .saturating_add(self.params.external_seed_centroids.len())
+            < ORPHAN_FALLBACK_RANGE_B_HIT_CEILING
+            && range_a_clusters < total_clusters
+        {
+            scanned_b = true;
+            range_b_added = self.run_orphan_range_stage(
+                &sweep,
+                OrphanCentroidRange::RangeBSingletons {
+                    start_cluster: range_a_clusters,
+                    end_cluster: total_clusters,
+                    multi_member_seq_end: view.header().multi_member_seq_end,
+                },
+                seen_clusters,
+                hits,
+            );
+        }
+        drop(seq_guard);
+
+        let a2_added = range_a_added + range_b_added;
+        if a2_added > 0 {
+            sort_homolog_hits(&mut hits[pre_a2_hits..]);
+        }
+        let followup_added = if a2_added > 0 && pre_a2_hits < ORPHAN_FALLBACK_RANGE_B_HIT_CEILING {
+            self.run_profile_pass(hits, seen_clusters, pre_a2_hits, seed_cache)
+        } else {
+            0
+        };
+        let coverage = match (scanned_a, scanned_b) {
+            (false, false) => OrphanScanCoverage::Skipped,
+            (true, false) => OrphanScanCoverage::RangeAOnly,
+            (false, true) => OrphanScanCoverage::RangeBOnly,
+            (true, true) => OrphanScanCoverage::RangeAAndRangeB,
+        };
+        OrphanScanStats {
+            coverage,
+            range_a_added,
+            range_b_added,
+            followup_added,
+        }
     }
 }
 
@@ -1849,13 +2119,14 @@ fn extract_uncovered_domain_segments(
     segments
 }
 
-pub(super) fn run_window_homolog_search<S: VaultStorage>(
+pub(super) fn run_window_homolog_search_with_stats<S: VaultStorage>(
     reader: &VaultReader<S>,
     window_query: &[Residue],
     params: &HomologSearchParams<'_>,
     centroid_len_bounds: (u16, u16),
     full_query_len: usize,
-) -> Vec<TransitiveClusterHit> {
+    orphan_policy: OrphanFallbackPolicy,
+) -> (Vec<TransitiveClusterHit>, OrphanScanStats) {
     let ctx = HomologSearchContext::new_with_bounds_and_full_len(
         reader,
         window_query,
@@ -1865,19 +2136,53 @@ pub(super) fn run_window_homolog_search<S: VaultStorage>(
     );
     let mut hits = ctx.run_pass1();
     sort_homolog_hits(&mut hits);
-    if ctx.should_run_pass2(&hits) {
-        let mut seen_clusters = RoaringBitmap::new();
+    let run_pass2 = ctx.should_run_pass2(&hits);
+    let mut seen_clusters = RoaringBitmap::new();
+    let mut seed_cache = std::collections::HashMap::new();
+    let mut initialized_tracking = false;
+    if run_pass2 {
         for hit in &hits {
             seen_clusters.insert(hit.cluster_id.get());
         }
+        seed_cache.reserve(MAX_PASS1_PROFILE_SEEDS * 2);
+        initialized_tracking = true;
         let pass1_len = hits.len();
-        let mut seed_cache = std::collections::HashMap::with_capacity(MAX_PASS1_PROFILE_SEEDS * 2);
         let pass2_added = ctx.run_profile_pass(&mut hits, &mut seen_clusters, 0, &mut seed_cache);
         if ctx.should_run_pass3(&hits, pass2_added) {
             let _ = ctx.run_profile_pass(&mut hits, &mut seen_clusters, pass1_len, &mut seed_cache);
         }
     }
-    hits
+    let orphan_stats = if ctx.should_run_orphan_centroid_scan(&hits, orphan_policy) {
+        if !initialized_tracking {
+            for hit in &hits {
+                seen_clusters.insert(hit.cluster_id.get());
+            }
+            seed_cache.reserve(MAX_PASS1_PROFILE_SEEDS * 2);
+        }
+        ctx.run_orphan_centroid_fallback(&mut hits, &mut seen_clusters, &mut seed_cache)
+    } else {
+        OrphanScanStats::SKIPPED
+    };
+    (hits, orphan_stats)
+}
+
+pub(super) fn run_window_homolog_search<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    window_query: &[Residue],
+    params: &HomologSearchParams<'_>,
+    centroid_len_bounds: (u16, u16),
+    full_query_len: usize,
+    orphan_policy: OrphanFallbackPolicy,
+) -> Vec<TransitiveClusterHit> {
+    run_window_homolog_search_with_stats(
+        reader,
+        window_query,
+        params,
+        centroid_len_bounds,
+        full_query_len,
+        orphan_policy,
+    )
+    .0
 }
 
 pub(super) fn run_audit_window_search<S: VaultStorage>(
@@ -1886,6 +2191,7 @@ pub(super) fn run_audit_window_search<S: VaultStorage>(
     params: &HomologSearchParams<'_>,
     centroid_len_bounds: (u16, u16),
     full_query_len: usize,
+    orphan_policy: OrphanFallbackPolicy,
 ) -> Vec<TransitiveClusterHit> {
     if !matches!(
         params.pass_mode,
@@ -1914,6 +2220,7 @@ pub(super) fn run_audit_window_search<S: VaultStorage>(
         params,
         centroid_len_bounds,
         full_query_len,
+        orphan_policy,
     );
     sort_audit_homolog_hits_for_reader(reader, &mut hits);
     hits

@@ -42,6 +42,15 @@ pub(super) const SHORTLIST_CAP_GIANT_PASS1: usize = 512;
 pub(super) const SHORTLIST_CAP_GIANT_SPARSE_PASS2: usize = 1_024;
 pub(super) const SHORTLIST_CAP_ULTRA_GIANT_PASS1: usize = 256;
 pub(super) const SHORTLIST_CAP_ULTRA_GIANT_SPARSE_PASS2: usize = 512;
+pub(super) const ORPHAN_FALLBACK_TOP_K_STANDARD: usize = 512;
+pub(super) const ORPHAN_FALLBACK_TOP_K_GIANT: usize = 256;
+pub(super) const ORPHAN_FALLBACK_TOP_K_ULTRA_GIANT: usize = 128;
+pub(super) const ORPHAN_FALLBACK_MIN_QUERY_LEN: usize = 20;
+pub(super) const ORPHAN_FALLBACK_MAX_MIN_PCT_ID: u8 = 50;
+pub(super) const ORPHAN_FALLBACK_RANGE_A_HIT_CEILING: usize = 32;
+pub(super) const ORPHAN_FALLBACK_RANGE_B_HIT_CEILING: usize = 8;
+pub(super) const ORPHAN_FALLBACK_MIN_DIAG_SCORE: u16 = 22;
+pub(super) const ORPHAN_FALLBACK_MAX_E_VALUE: f64 = PASS2_DEEP_TWILIGHT_MAX_E_VALUE;
 
 /// Closed length-tier ADT bounding Pass-1 and Pass-2 DP shortlist budgets on giant (`> 2,048 aa`)
 /// queries while preserving `<= 2,048 aa` sensitivity unchanged (`INV-GIANT-QUERY-CAP-4`).
@@ -91,6 +100,16 @@ impl GiantQueryBudgetTier {
             Self::UltraLongGt4096 => SHORTLIST_CAP_ULTRA_GIANT_SPARSE_PASS2,
         };
         if base > sparse { base } else { sparse }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn orphan_fallback_top_k(self) -> usize {
+        match self {
+            Self::StandardLe2048 => ORPHAN_FALLBACK_TOP_K_STANDARD,
+            Self::Long2049To4096 => ORPHAN_FALLBACK_TOP_K_GIANT,
+            Self::UltraLongGt4096 => ORPHAN_FALLBACK_TOP_K_ULTRA_GIANT,
+        }
     }
 }
 pub(super) const SPARSE_PASS1_HIT_THRESHOLD: usize = 128;
@@ -518,7 +537,33 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     }
 
     #[inline]
-    pub(super) fn min_pass2_score_for_len(&self, centroid_len: u16) -> i32 {
+    pub(super) fn orphan_effective_ev_cap(&self) -> f64 {
+        self.params
+            .max_e_value
+            .map_or(ORPHAN_FALLBACK_MAX_E_VALUE, |u| {
+                u.get().min(ORPHAN_FALLBACK_MAX_E_VALUE)
+            })
+    }
+
+    #[inline]
+    fn min_pass2_score_for_len(
+        &self,
+        centroid_len: u16,
+        policy: prefilter::TwilightAcceptancePolicy,
+    ) -> i32 {
+        if matches!(
+            policy,
+            prefilter::TwilightAcceptancePolicy::OrphanCentroidSweep
+        ) {
+            return min_raw_score_for_e_value_with_num_seqs(
+                self.full_query_len_u16,
+                centroid_len,
+                self.db_total_residues,
+                self.db_num_seqs,
+                self.orphan_effective_ev_cap(),
+            )
+            .max(1);
+        }
         if let Some(user_max_ev) = self.params.max_e_value {
             return min_raw_score_for_e_value_with_num_seqs(
                 self.full_query_len_u16,
@@ -678,6 +723,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             params,
             effective_bounds,
             query.len(),
+            dp_refine::OrphanFallbackPolicy::Enabled,
         );
         let sub_params = HomologSearchParams {
             external_seed_centroids: &[],
@@ -691,7 +737,14 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             dp_refine::HitRankingOrder::Standard,
             &mut hits,
             |sub_q, bounds| {
-                dp_refine::run_window_homolog_search(self, sub_q, &sub_params, bounds, query.len())
+                dp_refine::run_window_homolog_search(
+                    self,
+                    sub_q,
+                    &sub_params,
+                    bounds,
+                    query.len(),
+                    dp_refine::OrphanFallbackPolicy::Disabled,
+                )
             },
         );
         hits
@@ -724,8 +777,14 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             }
         }
         let default_bounds = homolog_centroid_len_bounds(query.len());
-        let mut hits =
-            dp_refine::run_audit_window_search(self, query, &params, default_bounds, query.len());
+        let mut hits = dp_refine::run_audit_window_search(
+            self,
+            query,
+            &params,
+            default_bounds,
+            query.len(),
+            dp_refine::OrphanFallbackPolicy::Enabled,
+        );
         dp_refine::finalize_multidomain_homolog_hits(
             Some(self),
             query,
@@ -734,7 +793,14 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             dp_refine::HitRankingOrder::AuditBidirectional,
             &mut hits,
             |sub_q, bounds| {
-                dp_refine::run_audit_window_search(self, sub_q, &params, bounds, query.len())
+                dp_refine::run_audit_window_search(
+                    self,
+                    sub_q,
+                    &params,
+                    bounds,
+                    query.len(),
+                    dp_refine::OrphanFallbackPolicy::Disabled,
+                )
             },
         );
         hits

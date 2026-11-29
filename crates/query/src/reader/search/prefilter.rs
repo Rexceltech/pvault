@@ -27,6 +27,39 @@ use roaring::RoaringBitmap;
 pub(super) enum TwilightAcceptancePolicy {
     StrictKmerPrefilter,
     PssmShortlistFloor,
+    /// Exhaustive `CentroidArena` orphan fallback sweep (A2): strictly enforces Karlin–Altschul
+    /// E-value significance without small-shortlist bypasses (`INV-A2-SCIENTIFIC-ZERO-FP-5`).
+    OrphanCentroidSweep,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum OrphanCentroidRange {
+    RangeAMultiMember {
+        end_cluster: usize,
+    },
+    RangeBSingletons {
+        start_cluster: usize,
+        end_cluster: usize,
+        multi_member_seq_end: u64,
+    },
+}
+
+#[derive(Copy, Clone, Debug)]
+struct RangeBChunkBounds {
+    start_c: usize,
+    end_c: usize,
+    range_b_start: usize,
+    multi_member_seq_end: u64,
+}
+
+pub(super) struct OrphanRangeScanSpec<'a> {
+    pub(super) view: &'a pvault_storage::format::PinnedIndexView<'a>,
+    pub(super) pssm_prefilter: &'a Pssm3MerDiagonalPrefilter,
+    pub(super) seen_clusters: &'a RoaringBitmap,
+    pub(super) range: OrphanCentroidRange,
+    pub(super) min_diag_floor: u16,
+    pub(super) top_k: usize,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -562,6 +595,214 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 pvault_core::sort::TopKU64Selector::merge,
             );
         merged_sel.into_id_sorted_usize_vec()
+    }
+
+    /// Streams a contiguous Range A (multi-member) or Range B (singleton) cluster interval over
+    /// packed 5-bit `CentroidArena` with planar pre-skip before touching `centroid_aa_arena()`,
+    /// returning top-K `Pssm3MerDiagonalPrefilter` candidate `ClusterId`s sorted ascending for
+    /// cache-local AVX2 DP refinement (`INV-A2-PLANAR-PRESKIP-2`, `INV-A2-STREAMING-ZERO-ALLOC-3`).
+    pub(super) fn scan_orphan_centroid_range(&self, spec: &OrphanRangeScanSpec<'_>) -> Vec<usize> {
+        if spec.top_k == 0 || !spec.pssm_prefilter.has_postings() {
+            return Vec::new();
+        }
+        let (range_start, range_end) = match spec.range {
+            OrphanCentroidRange::RangeAMultiMember { end_cluster } => (0usize, end_cluster),
+            OrphanCentroidRange::RangeBSingletons {
+                start_cluster,
+                end_cluster,
+                ..
+            } => (start_cluster, end_cluster),
+        };
+        let range_len = range_end.saturating_sub(range_start);
+        if range_len == 0 {
+            return Vec::new();
+        }
+        let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+        let chunk_len = range_len
+            .div_ceil(target_chunks)
+            .clamp(256, 65_536)
+            .next_multiple_of(64);
+        let num_chunks = range_len.div_ceil(chunk_len);
+
+        let merged_sel = (0..num_chunks)
+            .into_par_iter()
+            .fold(
+                || pvault_core::sort::TopKU64Selector::with_capacity(spec.top_k),
+                |mut sel, chunk_idx| {
+                    let start_c = range_start.saturating_add(chunk_idx.saturating_mul(chunk_len));
+                    let end_c = start_c.saturating_add(chunk_len).min(range_end);
+                    match spec.range {
+                        OrphanCentroidRange::RangeAMultiMember { .. } => {
+                            self.scan_orphan_range_a_chunk(spec, start_c, end_c, &mut sel);
+                        }
+                        OrphanCentroidRange::RangeBSingletons {
+                            start_cluster,
+                            multi_member_seq_end,
+                            ..
+                        } => {
+                            self.scan_orphan_range_b_chunk(
+                                spec,
+                                RangeBChunkBounds {
+                                    start_c,
+                                    end_c,
+                                    range_b_start: start_cluster,
+                                    multi_member_seq_end,
+                                },
+                                &mut sel,
+                            );
+                        }
+                    }
+                    sel
+                },
+            )
+            .reduce(
+                || pvault_core::sort::TopKU64Selector::with_capacity(spec.top_k),
+                pvault_core::sort::TopKU64Selector::merge,
+            );
+        merged_sel.into_id_sorted_usize_vec()
+    }
+
+    fn scan_orphan_range_a_chunk(
+        &self,
+        spec: &OrphanRangeScanSpec<'_>,
+        start_c: usize,
+        end_c: usize,
+        sel: &mut pvault_core::sort::TopKU64Selector,
+    ) {
+        let Ok(start_raw) = u32::try_from(start_c) else {
+            return;
+        };
+        let Some(start_cid) = ClusterId::new(start_raw) else {
+            return;
+        };
+        let Some(raw_off) = spec.view.canonical_seq_offset(start_cid) else {
+            return;
+        };
+        let Ok(mut running_off) = usize::try_from(raw_off) else {
+            return;
+        };
+
+        let centroid_lens = spec.view.cluster_dir().centroid_lens();
+        let seq_offsets = spec.view.cluster_dir().seq_offsets();
+        let aa_arena = spec.view.centroid_aa_arena();
+        let has_seen = !spec.seen_clusters.is_empty();
+        let candidate_seqs = self.params.candidate_seqs;
+
+        for c_idx in start_c..end_c {
+            let Some(&len) = centroid_lens.get(c_idx) else {
+                break;
+            };
+            let aa_bytes = packed_5bit_byte_len(usize::from(len));
+            let off = running_off;
+            let Some(next_off) = off.checked_add(aa_bytes) else {
+                break;
+            };
+            running_off = next_off;
+
+            if len < self.min_centroid_len || len > self.max_centroid_len {
+                continue;
+            }
+            let Ok(raw_cid) = u32::try_from(c_idx) else {
+                break;
+            };
+            if has_seen && spec.seen_clusters.contains(raw_cid) {
+                continue;
+            }
+            if let Some(filter_bm) = candidate_seqs {
+                let (Some(&s_start), Some(&s_end)) =
+                    (seq_offsets.get(c_idx), seq_offsets.get(c_idx + 1))
+                else {
+                    break;
+                };
+                if filter_bm.range_cardinality(s_start..s_end) == 0 {
+                    continue;
+                }
+            }
+            let Some(slice) = aa_arena.get(off..next_off) else {
+                break;
+            };
+            let diag_score = spec.pssm_prefilter.score_packed_5bit(slice, len);
+            if diag_score >= spec.min_diag_floor {
+                sel.push(u32::from(u16::MAX - diag_score), raw_cid);
+            }
+        }
+    }
+
+    fn scan_orphan_range_b_chunk(
+        &self,
+        spec: &OrphanRangeScanSpec<'_>,
+        bounds: RangeBChunkBounds,
+        sel: &mut pvault_core::sort::TopKU64Selector,
+    ) {
+        let RangeBChunkBounds {
+            start_c,
+            end_c,
+            range_b_start,
+            multi_member_seq_end,
+        } = bounds;
+        let Ok(start_raw) = u32::try_from(start_c) else {
+            return;
+        };
+        let Some(start_cid) = ClusterId::new(start_raw) else {
+            return;
+        };
+        let Some(raw_off) = spec.view.canonical_seq_offset(start_cid) else {
+            return;
+        };
+        let Ok(mut running_off) = usize::try_from(raw_off) else {
+            return;
+        };
+
+        let seq_lens = spec.view.seq_lens();
+        let aa_arena = spec.view.centroid_aa_arena();
+        let has_seen = !spec.seen_clusters.is_empty();
+        let candidate_seqs = self.params.candidate_seqs;
+
+        for c_idx in start_c..end_c {
+            let Some(rank) = c_idx.checked_sub(range_b_start) else {
+                break;
+            };
+            let Some(seq_idx_u64) = multi_member_seq_end.checked_add(rank as u64) else {
+                break;
+            };
+            let Ok(seq_idx) = usize::try_from(seq_idx_u64) else {
+                break;
+            };
+            let Some(&len) = seq_lens.get(seq_idx) else {
+                break;
+            };
+            let aa_bytes = packed_5bit_byte_len(usize::from(len));
+            let off = running_off;
+            let Some(next_off) = off.checked_add(aa_bytes) else {
+                break;
+            };
+            running_off = next_off;
+
+            if len < self.min_centroid_len || len > self.max_centroid_len {
+                continue;
+            }
+            let Ok(raw_cid) = u32::try_from(c_idx) else {
+                break;
+            };
+            if has_seen && spec.seen_clusters.contains(raw_cid) {
+                continue;
+            }
+            if let Some(filter_bm) = candidate_seqs {
+                let Ok(raw_sid) = u32::try_from(seq_idx_u64) else {
+                    break;
+                };
+                if !filter_bm.contains(raw_sid) {
+                    continue;
+                }
+            }
+            let Some(slice) = aa_arena.get(off..next_off) else {
+                break;
+            };
+            let diag_score = spec.pssm_prefilter.score_packed_5bit(slice, len);
+            if diag_score >= spec.min_diag_floor {
+                sel.push(u32::from(u16::MAX - diag_score), raw_cid);
+            }
+        }
     }
 }
 

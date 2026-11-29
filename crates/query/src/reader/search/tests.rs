@@ -1137,3 +1137,584 @@ fn pass2_pssm_3mer_stage1_ranking_and_fail_closed_bounds() -> anyhow::Result<()>
     );
     Ok(())
 }
+
+/// Constructs a deterministic 120-aa globular query and a diverged `< 25%` exact-identity homolog
+/// engineered to share **zero** exact or BLOSUM62-prior-expanded Murphy-8 7-mer open syncmers with
+/// the query while retaining coherent high-BLOSUM62 3-mer diagonal signal (`Pssm3MerDiagonalPrefilter`).
+fn make_zero_syncmer_twilight_pair(
+    stronger: bool,
+) -> (
+    Vec<pvault_core::types::Residue>,
+    Vec<pvault_core::types::Residue>,
+) {
+    use pvault_core::search::{
+        PssmSyncmerExpansionConfig, QueryPssmProfile, expand_pssm_open_syncmers,
+        extract_open_syncmers_residues,
+    };
+    use pvault_core::types::Residue;
+
+    // 20 varied 6-aa blocks = 120 aa:
+    // - Positions (0,1,2): conserved high-BLOSUM62 3-mer cores (1 exact anchor + 2 conservative
+    //   substitutions => 20/120 = 16.7% exact identity, +12..+17 per 3-mer).
+    // - Positions (3,4,5): cross-Murphy-group neutral/mild swaps (A<->V, S<->N, K<->S, E<->S,
+    //   M<->F, R<->Q, H<->N) so every 7-mer window differs at >= 3 Murphy-8 groups (0 exact or
+    //   2-step expanded 7-mer syncmers) without destroying Local SW BLOSUM62 alignment score.
+    let q_str = concat!(
+        "WIVASK", "YLMERH", "FDEAMN", "PKVSQT", "CDIKSA", "HFMENR", "WVIQTS", "YEDKMA", "FLRNSA",
+        "PIVKEH", "CFMQAS", "HVLERN", "WDEKST", "YIVQMA", "PKLNSA", "FDVKEH", "HIMQAS", "WLRENS",
+        "YVKSTA", "PFDEQM",
+    );
+    let h_strong_str = concat!(
+        "WVLVSQ", "YIMSQN", "FEDVFS", "PRITNA", "CEIVNV", "HYFSQQ", "WIVNAN", "YDESFV", "FIMSKV",
+        "PLISQN", "CYFSVA", "HIISQS", "WEDSNA", "YVIFFV", "PRISKV", "FEISQN", "HLFSVA", "WIMSQN",
+        "YIRNAV", "PYEDAF",
+    );
+    let h_weak_str = concat!(
+        "WVLVSQ", "YIMSQN", "FEDVFS", "PRITNA", "CEIVNV", "HYFSQQ", "WIVNAN", "YDESFV", "FIMSKV",
+        "PLISQN", "CYFSVA", "HIISQS", "WEDSNA", "YVIFFV", "GGGGGG", "AAAAAA", "TTTTTT", "SSSSSS",
+        "NNNNNN", "QQQQQQ",
+    );
+    let parse = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    };
+    let query = parse(q_str);
+    let homolog = parse(if stronger { h_strong_str } else { h_weak_str });
+    assert_eq!(query.len(), 120);
+    assert_eq!(homolog.len(), 120);
+
+    let exact_matches = query.iter().zip(&homolog).filter(|(a, b)| a == b).count();
+    assert!(
+        exact_matches * 100 / query.len() < 25,
+        "homolog must be twilight-zone (< 25% exact ID), got {}%",
+        exact_matches * 100 / query.len()
+    );
+
+    let mut q_buckets = Vec::new();
+    extract_open_syncmers_residues(&query, &mut q_buckets);
+    let prior = QueryPssmProfile::from_query_blosum62_prior(&query);
+    let mut expanded_buckets = Vec::new();
+    expand_pssm_open_syncmers(
+        &query,
+        &prior,
+        PssmSyncmerExpansionConfig {
+            min_alt_log_odds: 1,
+            max_mutations_per_window: 6,
+            max_total_buckets: 512,
+        },
+        &mut expanded_buckets,
+    );
+    let mut h_buckets = Vec::new();
+    extract_open_syncmers_residues(&homolog, &mut h_buckets);
+    for hb in &h_buckets {
+        assert!(
+            !q_buckets.contains(hb) && !expanded_buckets.contains(hb),
+            "test homolog must share 0 exact or expanded Murphy-8 open syncmers with query"
+        );
+    }
+    (query, homolog)
+}
+
+fn make_random_decoy_seq(seed: u64, len: usize) -> Vec<pvault_core::types::Residue> {
+    use pvault_core::types::Residue;
+    // Natural Robinson & Robinson (1991) protein background frequencies (100-entry LUT) so random
+    // decoys match real BLOSUM62 Karlin-Altschul background statistics without 4x W/C/Y inflation.
+    const NATURAL_AA_100: &[u8; 100] =
+        b"AAAAAAAAALLLLLLLLLLGGGGGGGVVVVVVVEEEEEEESSSSSSSIIIIIIKKKKKKRRRRRDDDDDTTTTTPPPPPNNNNQQQQFFFFYYYMMHHCW";
+    let mut seq = Vec::with_capacity(len);
+    let mut x = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    for _ in 0..len {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let idx = usize::try_from((x >> 33) % 100).expect("rem < 100");
+        seq.push(Residue::from_ascii(NATURAL_AA_100[idx]).expect("valid aa"));
+    }
+    seq
+}
+
+fn add_test_cluster(
+    writer: &mut pvault_storage::writer::VaultWriter,
+    idx: usize,
+    centroid: Vec<pvault_core::types::Residue>,
+    multi_member: bool,
+) -> anyhow::Result<()> {
+    use pvault_core::types::{DeltaOp, SequenceDelta};
+    use pvault_storage::writer::{IngestCluster, IngestMember};
+    use std::num::NonZeroU16;
+
+    let c_len = u16::try_from(centroid.len()).expect("len fits u16");
+    let mut members = vec![IngestMember::centroid(
+        format!("CENT_{idx:05}"),
+        String::new(),
+        None,
+        c_len,
+    )];
+    if multi_member {
+        let delta = SequenceDelta {
+            start_pos: 0,
+            ops: vec![DeltaOp::Match {
+                len: NonZeroU16::new(c_len).expect("non-zero len"),
+            }],
+        };
+        members.push(IngestMember::aligned_member(
+            format!("MEM_{idx:05}"),
+            String::new(),
+            None,
+            c_len,
+            100,
+            100,
+            delta,
+        ));
+    }
+    writer.add_cluster(IngestCluster {
+        family_accession: format!("PF{idx:05}"),
+        family_id_name: format!("FAM_{idx:05}"),
+        col_entropy_bins: vec![pvault_core::types::EntropyBin::Low; centroid.len()],
+        centroid,
+        members,
+    })
+}
+
+const TEST_ORPHAN_RANGE_A_CLUSTERS: usize = 4_200;
+const TEST_ORPHAN_RANGE_B_CLUSTERS: usize = 4_100;
+const TEST_ORPHAN_RANGE_B_START_CID: u32 = 4_200;
+
+fn build_orphan_a2_test_vault(
+    dir: &std::path::Path,
+    range_a_special: &[Vec<pvault_core::types::Residue>],
+    range_b_special: &[Vec<pvault_core::types::Residue>],
+) -> anyhow::Result<std::path::PathBuf> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::writer::VaultWriter;
+
+    let vault_path = dir.join("orphan_a2_test.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    for idx in 0..TEST_ORPHAN_RANGE_A_CLUSTERS {
+        let seq = if idx < range_a_special.len() {
+            range_a_special[idx].clone()
+        } else {
+            make_random_decoy_seq(10_000 + idx as u64, 120)
+        };
+        add_test_cluster(&mut writer, idx, seq, true)?;
+    }
+    for b_idx in 0..TEST_ORPHAN_RANGE_B_CLUSTERS {
+        let global_idx = TEST_ORPHAN_RANGE_A_CLUSTERS + b_idx;
+        let seq = if b_idx < range_b_special.len() {
+            range_b_special[b_idx].clone()
+        } else {
+            make_random_decoy_seq(50_000 + b_idx as u64, 120)
+        };
+        add_test_cluster(&mut writer, global_idx, seq, false)?;
+    }
+    writer.finish(&vault_path)?;
+    Ok(vault_path)
+}
+
+#[test]
+fn orphan_a2_rescues_zero_syncmer_range_a_homologs_in_score_order() -> anyhow::Result<()> {
+    use super::dp_refine::{
+        OrphanFallbackPolicy, OrphanScanCoverage, run_window_homolog_search_with_stats,
+    };
+    use super::{HomologSearchParams, VaultSearchExt};
+    use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let (query, h_strong) = make_zero_syncmer_twilight_pair(true);
+    let (_, h_weak) = make_zero_syncmer_twilight_pair(false);
+    // Place weaker homolog at ClusterId 0 and stronger homolog at ClusterId 1 to prove descending
+    // score ordering (`INV-A2-DETERMINISM-4`) rather than ascending ClusterId order.
+    let tmp = tempfile::tempdir()?;
+    let vault_path = build_orphan_a2_test_vault(tmp.path(), &[h_weak, h_strong], &[])?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    assert!(reader.index_view().num_clusters() > super::SHORTLIST_CAP_SPARSE_QUERY);
+    assert_eq!(
+        reader.index_view().num_multi_clusters(),
+        TEST_ORPHAN_RANGE_A_CLUSTERS
+    );
+
+    let fast_params = HomologSearchParams {
+        min_pct_id: 20,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::SinglePassFast,
+        ..HomologSearchParams::default()
+    };
+    let bounds = fast_params.resolved_centroid_len_bounds(query.len());
+    let (fast_hits, fast_stats) = run_window_homolog_search_with_stats(
+        &reader,
+        &query,
+        &fast_params,
+        bounds,
+        query.len(),
+        OrphanFallbackPolicy::Enabled,
+    );
+    assert!(
+        fast_hits.is_empty(),
+        "SinglePassFast must miss 0-syncmer homologs"
+    );
+    assert_eq!(fast_stats.coverage, OrphanScanCoverage::Skipped);
+
+    for pass_mode in [
+        HomologSearchPassMode::TwoPassAdaptive,
+        HomologSearchPassMode::TwoPassForced,
+    ] {
+        let params = HomologSearchParams {
+            min_pct_id: 20,
+            comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+            pass_mode,
+            ..HomologSearchParams::default()
+        };
+        let (hits, stats) = run_window_homolog_search_with_stats(
+            &reader,
+            &query,
+            &params,
+            bounds,
+            query.len(),
+            OrphanFallbackPolicy::Enabled,
+        );
+        assert_eq!(stats.coverage, OrphanScanCoverage::RangeAAndRangeB);
+        assert_eq!(stats.range_a_added, 2);
+        assert_eq!(stats.range_b_added, 0);
+        assert_eq!(
+            hits.len(),
+            2,
+            "must rescue both Range A homologs with 0 decoy FPs"
+        );
+        assert_eq!(
+            hits[0].cluster_id.get(),
+            1,
+            "higher-scoring Range A homolog (cid=1) must rank first at hits[0]"
+        );
+        assert_eq!(hits[1].cluster_id.get(), 0);
+        assert!(hits[0].alignment_score > hits[1].alignment_score);
+
+        // End-to-end public search_homologous_clusters_with_params matches.
+        let pub_hits = reader.search_homologous_clusters_with_params(&query, &params);
+        assert_eq!(pub_hits.len(), 2);
+        assert_eq!(pub_hits[0].cluster_id.get(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn orphan_a2_spills_to_range_b_strictly_below_8_hits() -> anyhow::Result<()> {
+    use super::HomologSearchParams;
+    use super::dp_refine::{
+        OrphanFallbackPolicy, OrphanScanCoverage, run_window_homolog_search_with_stats,
+    };
+    use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let (query, h_strong) = make_zero_syncmer_twilight_pair(true);
+    let params = HomologSearchParams {
+        min_pct_id: 20,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::TwoPassForced,
+        ..HomologSearchParams::default()
+    };
+    let bounds = params.resolved_centroid_len_bounds(query.len());
+
+    // Case A: 0 Range A homologs (< 8) -> spills into Range B and rescues singleton at cid=2200.
+    let tmp_a = tempfile::tempdir()?;
+    let vault_a = build_orphan_a2_test_vault(tmp_a.path(), &[], std::slice::from_ref(&h_strong))?;
+    let reader_a = VaultReader::open(LocalMmapStorage::open(&vault_a)?)?;
+    let (hits_a, stats_a) = run_window_homolog_search_with_stats(
+        &reader_a,
+        &query,
+        &params,
+        bounds,
+        query.len(),
+        OrphanFallbackPolicy::Enabled,
+    );
+    assert_eq!(stats_a.coverage, OrphanScanCoverage::RangeAAndRangeB);
+    assert_eq!(stats_a.range_a_added, 0);
+    assert_eq!(stats_a.range_b_added, 1);
+    assert_eq!(hits_a.len(), 1);
+    assert_eq!(hits_a[0].cluster_id.get(), TEST_ORPHAN_RANGE_B_START_CID);
+
+    // Case B: 8 Range A homologs (>= 8, < 32) -> Stage A2-1 runs (RangeAOnly), Range B NOT scanned.
+    // Put a clone of h_strong at cid=RANGE_B_START (rescued by follow-up indexed Syncmer pass!)
+    // AND a distinct zero-syncmer homolog `h_alt` at cid=RANGE_B_START+1 (shares 0 syncmers with
+    // query AND h_strong) which MUST NOT be found because Stage A2-2 is skipped.
+    let mut h_alt = h_strong.clone();
+    // Flip positions (3,4,5) in every 6-aa block to a distinct Murphy-8 group (C/P/G/D/K/W) so
+    // h_alt shares 0 syncmers with h_strong while keeping identical conserved 3-mer cores (0,1,2).
+    let alt_breakers = [
+        pvault_core::types::Residue::C,
+        pvault_core::types::Residue::P,
+        pvault_core::types::Residue::G,
+    ];
+    for block in h_alt.as_chunks_mut::<6>().0 {
+        block[3] = alt_breakers[0];
+        block[4] = alt_breakers[1];
+        block[5] = alt_breakers[2];
+    }
+    let eight_range_a = vec![h_strong.clone(); 8];
+    let tmp_b = tempfile::tempdir()?;
+    let vault_b = build_orphan_a2_test_vault(tmp_b.path(), &eight_range_a, &[h_strong, h_alt])?;
+    let reader_b = VaultReader::open(LocalMmapStorage::open(&vault_b)?)?;
+    let (hits_b, stats_b) = run_window_homolog_search_with_stats(
+        &reader_b,
+        &query,
+        &params,
+        bounds,
+        query.len(),
+        OrphanFallbackPolicy::Enabled,
+    );
+    assert_eq!(stats_b.coverage, OrphanScanCoverage::RangeAOnly);
+    assert_eq!(stats_b.range_a_added, 8);
+    assert_eq!(stats_b.range_b_added, 0);
+    assert_eq!(
+        stats_b.followup_added, 1,
+        "bounded follow-up indexed Syncmer pass should harvest syncmer-connected family members"
+    );
+    assert!(
+        !hits_b
+            .iter()
+            .any(|h| h.cluster_id.get() == TEST_ORPHAN_RANGE_B_START_CID + 1),
+        "distinct zero-syncmer Range B singleton must not be scanned when >= 8 Range A hits exist"
+    );
+    Ok(())
+}
+
+#[test]
+fn orphan_a2_respects_candidate_seqs_tenant_isolation() -> anyhow::Result<()> {
+    use super::HomologSearchParams;
+    use super::dp_refine::{
+        OrphanFallbackPolicy, OrphanScanCoverage, run_window_homolog_search_with_stats,
+    };
+    use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode};
+    use pvault_core::types::ClusterId;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use roaring::RoaringBitmap;
+
+    let (query, h_strong) = make_zero_syncmer_twilight_pair(true);
+    let tmp = tempfile::tempdir()?;
+    let vault_path = build_orphan_a2_test_vault(
+        tmp.path(),
+        std::slice::from_ref(&h_strong),
+        std::slice::from_ref(&h_strong),
+    )?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let view = reader.index_view();
+    let bounds = HomologSearchParams::default().resolved_centroid_len_bounds(query.len());
+
+    // 1. Disallow both cid=0 (Range A) and cid=2200 (Range B), allow only decoy cid=5.
+    let mut decoy_only = RoaringBitmap::new();
+    let decoy_rng = view.cluster_seq_id_range(ClusterId::new(5).expect("cid"));
+    decoy_only.insert_range(decoy_rng);
+    let params_excl = HomologSearchParams {
+        min_pct_id: 20,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::TwoPassForced,
+        candidate_seqs: Some(&decoy_only),
+        ..HomologSearchParams::default()
+    };
+    let (hits_excl, stats_excl) = run_window_homolog_search_with_stats(
+        &reader,
+        &query,
+        &params_excl,
+        bounds,
+        query.len(),
+        OrphanFallbackPolicy::Enabled,
+    );
+    assert!(
+        hits_excl.is_empty(),
+        "excluded clusters must never be returned by A2"
+    );
+    assert_eq!(stats_excl.range_a_added, 0);
+    assert_eq!(stats_excl.range_b_added, 0);
+
+    // 2. Allow only Range B singleton -> only TEST_ORPHAN_RANGE_B_START_CID returned (cid=0 excluded).
+    let mut range_b_only = RoaringBitmap::new();
+    range_b_only.insert_range(
+        view.cluster_seq_id_range(ClusterId::new(TEST_ORPHAN_RANGE_B_START_CID).expect("cid")),
+    );
+    let params_rb = HomologSearchParams {
+        candidate_seqs: Some(&range_b_only),
+        ..params_excl
+    };
+    let (hits_rb, stats_rb) = run_window_homolog_search_with_stats(
+        &reader,
+        &query,
+        &params_rb,
+        bounds,
+        query.len(),
+        OrphanFallbackPolicy::Enabled,
+    );
+    assert_eq!(hits_rb.len(), 1);
+    assert_eq!(hits_rb[0].cluster_id.get(), TEST_ORPHAN_RANGE_B_START_CID);
+    assert_eq!(stats_rb.range_a_added, 0);
+    assert_eq!(stats_rb.range_b_added, 1);
+
+    // 3. Empty candidate_seqs short-circuits immediately (`Skipped`).
+    let empty_bm = RoaringBitmap::new();
+    let params_empty = HomologSearchParams {
+        candidate_seqs: Some(&empty_bm),
+        ..params_excl
+    };
+    let (hits_empty, stats_empty) = run_window_homolog_search_with_stats(
+        &reader,
+        &query,
+        &params_empty,
+        bounds,
+        query.len(),
+        OrphanFallbackPolicy::Enabled,
+    );
+    assert!(hits_empty.is_empty());
+    assert_eq!(stats_empty.coverage, OrphanScanCoverage::Skipped);
+    Ok(())
+}
+
+#[test]
+fn orphan_a2_bypasses_fast_deep_high_id_short_and_external_seeds() -> anyhow::Result<()> {
+    use super::dp_refine::{
+        OrphanFallbackPolicy, OrphanScanCoverage, run_window_homolog_search_with_stats,
+    };
+    use super::{HomologSearchParams, SeedCentroidEntry};
+    use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode};
+    use pvault_core::types::{DeltaOp, Residue, SequenceDelta};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let (query, h_strong) = make_zero_syncmer_twilight_pair(true);
+    let base_params = HomologSearchParams {
+        min_pct_id: 20,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::TwoPassForced,
+        ..HomologSearchParams::default()
+    };
+    let bounds = base_params.resolved_centroid_len_bounds(query.len());
+
+    // 1. Deep query (`>= 32` existing hits) bypasses A2 completely.
+    let tmp_deep = tempfile::tempdir()?;
+    let vault_deep = build_orphan_a2_test_vault(tmp_deep.path(), &vec![query.clone(); 32], &[])?;
+    let reader_deep = VaultReader::open(LocalMmapStorage::open(&vault_deep)?)?;
+    let (deep_hits, deep_stats) = run_window_homolog_search_with_stats(
+        &reader_deep,
+        &query,
+        &base_params,
+        bounds,
+        query.len(),
+        OrphanFallbackPolicy::Enabled,
+    );
+    assert!(deep_hits.len() >= 32);
+    assert_eq!(deep_stats.coverage, OrphanScanCoverage::Skipped);
+
+    // Shallow vault (1 zero-syncmer homolog) for all remaining bypass checks.
+    let tmp_shallow = tempfile::tempdir()?;
+    let vault_shallow =
+        build_orphan_a2_test_vault(tmp_shallow.path(), std::slice::from_ref(&h_strong), &[])?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_shallow)?)?;
+    let assert_skipped = |q: &[Residue], p: &HomologSearchParams<'_>, pol: OrphanFallbackPolicy| {
+        let b = p.resolved_centroid_len_bounds(q.len());
+        let (hits, st) = run_window_homolog_search_with_stats(&reader, q, p, b, q.len(), pol);
+        assert_eq!(st.coverage, OrphanScanCoverage::Skipped);
+        hits
+    };
+
+    // 2. VaultGroup / envdb short-circuit: `>= 32` bridged external_seed_centroids skips A2.
+    let dummy_seed = SeedCentroidEntry {
+        residues: query.clone(),
+        query_to_centroid: SequenceDelta {
+            start_pos: 0,
+            ops: vec![DeltaOp::Match {
+                len: std::num::NonZeroU16::new(u16::try_from(query.len()).expect("len"))
+                    .expect("nz"),
+            }],
+        },
+        pct_id_aligned: 100,
+        member_count: 2,
+    };
+    let bridged_seeds = vec![dummy_seed; 32];
+    let p_bridged = HomologSearchParams {
+        external_seed_centroids: &bridged_seeds,
+        ..base_params.clone()
+    };
+    assert_skipped(&query, &p_bridged, OrphanFallbackPolicy::Enabled);
+
+    // 3. min_pct_id >= 50 skips A2.
+    let p_hi = HomologSearchParams {
+        min_pct_id: 50,
+        ..base_params.clone()
+    };
+    assert_skipped(&query, &p_hi, OrphanFallbackPolicy::Enabled);
+
+    // 4. Short query (< 20 aa) skips A2.
+    assert_skipped(&query[..19], &base_params, OrphanFallbackPolicy::Enabled);
+
+    // 5. Homopolymer query (`poly-A`, 0 prefilter postings) skips A2 in O(1).
+    let poly_hits = assert_skipped(
+        &[Residue::A; 40],
+        &base_params,
+        OrphanFallbackPolicy::Enabled,
+    );
+    assert!(poly_hits.is_empty());
+
+    // 6. OrphanFallbackPolicy::Disabled (sub-window) skips A2.
+    assert_skipped(&query, &base_params, OrphanFallbackPolicy::Disabled);
+    Ok(())
+}
+
+#[test]
+fn orphan_a2_zero_false_positives_on_synthetic_orphans() -> anyhow::Result<()> {
+    use super::HomologSearchParams;
+    use super::dp_refine::{OrphanFallbackPolicy, run_window_homolog_search_with_stats};
+    use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode};
+    use pvault_core::types::Residue;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let (_, h_strong) = make_zero_syncmer_twilight_pair(true);
+    let tmp = tempfile::tempdir()?;
+    let vault_path = build_orphan_a2_test_vault(tmp.path(), std::slice::from_ref(&h_strong), &[])?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    // Synthetic orphans (`SYN_ORPHAN_*` 30 aa & 100 aa) yield 0 false positives under TwoPassForced & ThreePassIterative.
+    let syn_orphan_30: Vec<Residue> = b"MDEKRSTVWYACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("valid aa"))
+        .collect();
+    let syn_orphan_100 = make_random_decoy_seq(0xDEAD_BEEF_9999, 100);
+    for orphan_q in [&syn_orphan_30, &syn_orphan_100] {
+        for pass_mode in [
+            HomologSearchPassMode::TwoPassForced,
+            HomologSearchPassMode::ThreePassIterative,
+        ] {
+            let p = HomologSearchParams {
+                min_pct_id: 20,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                pass_mode,
+                ..HomologSearchParams::default()
+            };
+            let (orphan_hits, stats) = run_window_homolog_search_with_stats(
+                &reader,
+                orphan_q,
+                &p,
+                p.resolved_centroid_len_bounds(orphan_q.len()),
+                orphan_q.len(),
+                OrphanFallbackPolicy::Enabled,
+            );
+            assert!(
+                orphan_hits.is_empty(),
+                "synthetic orphan (len={}, mode={pass_mode:?}) must yield 0 false positives (stats={stats:?}, first_hit={:?})",
+                orphan_q.len(),
+                orphan_hits.first().map(|h| (
+                    h.cluster_id.get(),
+                    h.alignment_score,
+                    h.e_value,
+                    h.pct_id_aligned,
+                    h.cov_query,
+                    h.cov_target
+                ))
+            );
+        }
+    }
+    Ok(())
+}
