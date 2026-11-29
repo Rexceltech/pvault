@@ -28,9 +28,10 @@ pub(crate) use self::clade_violations::{
     build_buried_structured_core_centroid_states, has_high_confidence_core_deletion,
 };
 #[cfg(test)]
-pub(super) use self::diagnostics_view::{
-    count_post_sp_mature_cysteines, evaluate_mature_buffer_and_boundary_caps_with_crop,
-    filter_liability_motifs_to_bounds,
+pub(crate) use self::diagnostics_view::{
+    DsspChainBoundaryCtx, DsspSliceBoundarySpec, count_post_sp_mature_cysteines,
+    evaluate_cropped_cleavage_and_dssp_cap, evaluate_mature_buffer_and_boundary_caps_with_crop,
+    filter_liability_motifs_to_bounds, has_post_snap_tertiary_packing,
 };
 #[cfg(test)]
 pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
@@ -79,7 +80,9 @@ pub(crate) use self::outcomes::{
 pub(crate) use self::outcomes::{
     CladeAlignmentStats, CropAbstentionReason, CropReason, ReferenceAnchor,
 };
-pub(crate) use self::spine::{AssemblyInterfaceMaskInput, HeaderTemplatePin};
+pub(crate) use self::spine::AssemblyInterfaceMaskInput;
+#[cfg(test)]
+pub(crate) use self::spine::HeaderTemplatePin;
 #[cfg(test)]
 pub(crate) use pvault_core::types::ReferenceAccessionTier;
 
@@ -444,7 +447,7 @@ pub(super) type HoistedEpistasisTuple = (
 /// `INV-MPNN-WAVE2-BOUNDED-MEM-3`, `INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
 pub(crate) struct SingleChainAuditOutput {
     pub(crate) dto: ChainViabilityDto,
-    pub(crate) biology: ChainBiologyClass,
+    pub(crate) summary: crate::ChainEvaluatedSummary,
     pub(crate) diagnostics: ChainTwoSliceDiagnostics,
     pub(crate) hoisted: Option<HoistedEpistasisTuple>,
     /// Expressed-frame verified 3D cofactor-pocket mask (`len == expressed_len`, `Some` iff at
@@ -1936,7 +1939,7 @@ fn assemble_stage4_chain_output(
         &bundle.buf_state.cleavage_profile,
         &domains,
     );
-    let (mut chain_dto, mut chain_diags) = assemble_and_finalize_chain_viability(
+    let (mut chain_dto, summary, mut chain_diags) = assemble_and_finalize_chain_viability(
         ChainViabilityBuildParts {
             input,
             bio: &stage1.bio,
@@ -1982,7 +1985,7 @@ fn assemble_stage4_chain_output(
     );
     SingleChainAuditOutput {
         dto: chain_dto,
-        biology,
+        summary,
         diagnostics: chain_diags,
         hoisted: bundle.hoisted,
         expressed_cofactor_pocket_mask,

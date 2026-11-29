@@ -1201,7 +1201,7 @@ fn run_idr_diags(
     abstention: Option<&str>,
     is_cropped: bool,
 ) -> Vec<ConstructDiagnosticItemDto> {
-    use super::super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
+    use super::super::diagnostics::{AuditedSlice, emit_slice_diagnostics};
     let clade_outcome = crate::chain_eval::CladeEvalOutcome::NoCluster;
     let pross_off = crate::chain_eval::RescueTrackOutcome::NotRequested;
     let serp_off = crate::chain_eval::RescueTrackOutcome::NotRequested;
@@ -1221,7 +1221,7 @@ fn run_idr_diags(
             span: ch.crop().recommended_span,
         },
     );
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain: ch,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
@@ -1246,9 +1246,25 @@ fn run_idr_diags(
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
         crop_decision: &crop_decision,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        is_cropped_slice: is_cropped,
+        slice_kind: if is_cropped {
+            crate::diagnostics::SliceKind::CroppedCore {
+                crop_span: ch
+                    .soluble_core_crop
+                    .as_ref()
+                    .and_then(|c| c.recommended_span)
+                    .unwrap_or_else(|| {
+                        let end = u16::try_from(ch.seq_len.max(1)).expect("u16");
+                        pvault_core::types::ConstructSpan1::from_raw_1based(1, end).expect("span")
+                    }),
+                raw_has_native_leading_sp: false,
+            }
+        } else {
+            crate::diagnostics::SliceKind::FullConstruct
+        },
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         raw_membrane_n_term_topology:
             pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
         selenocysteine_positions: &[],

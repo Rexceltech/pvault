@@ -5,9 +5,7 @@ use super::super::chain_eval::{
     CladeEvalOutcome, ExpressedPolypeptide, FitnessEvalOutcome, LinkerEvalOutcome, MatureCargoView,
     RescueTrackOutcome, ResolvedSignalPeptide, SurfaceCysEval,
 };
-use super::super::diagnostics::{
-    ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
-};
+use super::super::diagnostics::{AuditedSlice, OrthologComplexContext, emit_slice_diagnostics};
 use super::super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use super::super::*;
 use super::fixtures::*;
@@ -162,7 +160,7 @@ fn run_wave0_diags_with_fitness(
     f: &Wave0DiagFixture<'_>,
     fitness_outcome: &FitnessEvalOutcome,
 ) -> Vec<ConstructDiagnosticItemDto> {
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain: f.chain,
         vault_name: f.vault_name,
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -189,9 +187,11 @@ fn run_wave0_diags_with_fitness(
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: f.linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        is_cropped_slice: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
 }

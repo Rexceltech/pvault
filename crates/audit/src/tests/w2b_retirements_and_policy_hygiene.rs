@@ -25,11 +25,11 @@ use super::super::chain_eval::{
 };
 use super::super::coherence::{CoherenceViolationKind, check_report_coherence};
 use super::super::diagnostics::surface_and_evolution::{
-    EvolutionaryDiagnosticsCtx, OrthologComplexContext, chain_warrants_ortholog_rescue,
+    OrthologComplexContext, chain_warrants_ortholog_rescue,
 };
 use super::super::diagnostics::{
-    AuditDiagnosticCode, AuditSuiteRequestFlags, ChainDiagnosticsInput, OneDDiagnosticsContext,
-    build_single_chain_diagnostics,
+    AuditDiagnosticCode, AuditSuiteRequestFlags, AuditedSlice, OneDDiagnosticsContext,
+    emit_slice_diagnostics,
 };
 use super::super::dto::{
     AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainSurfaceAuditDto,
@@ -92,7 +92,7 @@ struct DiagTestCase<'a> {
 }
 
 fn run_diag_case(tc: &DiagTestCase<'_>) -> Vec<ConstructDiagnosticItemDto> {
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain: tc.chain,
         vault_name: Some("sprot2503"),
         execution_mode: tc.execution_mode,
@@ -115,8 +115,10 @@ fn run_diag_case(tc: &DiagTestCase<'_>) -> Vec<ConstructDiagnosticItemDto> {
         linker_eval: &LinkerEvalOutcome::Unannotated,
         crop_decision: &CropDecision::NotNeeded,
         one_d_ctx: OneDDiagnosticsContext::default(),
-        is_cropped_slice: false,
-        raw_has_native_leading_sp: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         suite_flags: tc.suite_flags,
     })
 }
@@ -923,72 +925,49 @@ fn w2b_inv5_ph74_buffer_demotion_symmetry_and_nan_fail_closed() {
 #[test]
 fn w2b_inv6_ortholog_rescue_policy_gate_matrix() {
     let seq = parse_res("MDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
-    let clade = CladeEvalOutcome::NoCluster;
-    let pross = RescueTrackOutcome::NotRequested;
-    let serp = RescueTrackOutcome::NotRequested;
-    let cys = SurfaceCysEval::Skipped;
-    let make_ctx = |intent, include_rescue, topology, ig_class| EvolutionaryDiagnosticsCtx {
-        vault_name: None,
-        policy: AuditPolicyContext::new(intent, ExpressionHost::Auto, include_rescue, false),
-        execution_mode: ChainAuditExecutionMode::FullProtein,
-        ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
-        biology: ChainBiologyClass {
-            topology,
-            signal_peptide: ResolvedSignalPeptide::None,
-            ig_class,
-        },
-        mature_post_sp_gravy: None,
-        surface_cys_eval: &cys,
-        clade_outcome: &clade,
-        fitness_outcome: &FitnessEvalOutcome::NotApplicable,
-        domain_completeness: DomainCompleteness::NotApplicable,
-        pross_outcome: &pross,
-        serp_outcome: &serp,
-        has_batch_construct_seqs: false,
-        has_dms_span: false,
-        has_explicit_parent: false,
+    let make_args = |intent, include_rescue, topology, ig_class| {
+        (
+            AuditPolicyContext::new(intent, ExpressionHost::Auto, include_rescue, false),
+            ChainBiologyClass {
+                topology,
+                signal_peptide: ResolvedSignalPeptide::None,
+                ig_class,
+            },
+        )
     };
 
     let mut passing = make_minimal_chain_dto(&seq);
     passing.protein_sol_score = Some(0.42);
     passing.gravy = Some(-0.30);
     passing.tm_helices = 0;
-    assert!(!chain_warrants_ortholog_rescue(
-        &passing,
-        &make_ctx(
-            ConstructCompartmentIntent::Cytosolic,
-            false,
-            ChainTopologyClass::Globular,
-            IgBiologyClass::None,
-        )
-    ));
-    assert!(chain_warrants_ortholog_rescue(
-        &passing,
-        &make_ctx(
-            ConstructCompartmentIntent::Cytosolic,
-            true,
-            ChainTopologyClass::Globular,
-            IgBiologyClass::None,
-        )
-    ));
-    assert!(!chain_warrants_ortholog_rescue(
-        &passing,
-        &make_ctx(
-            ConstructCompartmentIntent::Cytosolic,
-            true,
-            ChainTopologyClass::OuterMembraneBetaBarrel,
-            IgBiologyClass::None,
-        )
-    ));
-    assert!(!chain_warrants_ortholog_rescue(
-        &passing,
-        &make_ctx(
-            ConstructCompartmentIntent::Secreted,
-            true,
-            ChainTopologyClass::Globular,
-            IgBiologyClass::Vhh,
-        )
-    ));
+    let (pol, bio) = make_args(
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        ChainTopologyClass::Globular,
+        IgBiologyClass::None,
+    );
+    assert!(!chain_warrants_ortholog_rescue(&passing, pol, bio, None));
+    let (pol, bio) = make_args(
+        ConstructCompartmentIntent::Cytosolic,
+        true,
+        ChainTopologyClass::Globular,
+        IgBiologyClass::None,
+    );
+    assert!(chain_warrants_ortholog_rescue(&passing, pol, bio, None));
+    let (pol, bio) = make_args(
+        ConstructCompartmentIntent::Cytosolic,
+        true,
+        ChainTopologyClass::OuterMembraneBetaBarrel,
+        IgBiologyClass::None,
+    );
+    assert!(!chain_warrants_ortholog_rescue(&passing, pol, bio, None));
+    let (pol, bio) = make_args(
+        ConstructCompartmentIntent::Secreted,
+        true,
+        ChainTopologyClass::Globular,
+        IgBiologyClass::Vhh,
+    );
+    assert!(!chain_warrants_ortholog_rescue(&passing, pol, bio, None));
 }
 
 #[test]

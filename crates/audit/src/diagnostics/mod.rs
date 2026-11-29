@@ -10,7 +10,14 @@ mod one_d_and_topology;
 pub(crate) mod surface_and_evolution;
 
 pub use codes::AuditDiagnosticCode;
-pub(crate) use one_d_and_topology::{is_cytosolic_n_degron_skipped, resolve_active_idr_window};
+#[cfg(test)]
+pub(crate) use one_d_and_topology::{
+    append_chain_boundary_cap_diagnostic, append_secondary_small_molecule_ligand_note,
+    append_secreted_nglyc_diagnostics,
+};
+pub(crate) use one_d_and_topology::{
+    append_chain_pyrrolysine_diagnostic, is_cytosolic_n_degron_skipped, resolve_active_idr_window,
+};
 pub(crate) use surface_and_evolution::OrthologComplexContext;
 pub(super) use surface_and_evolution::{
     append_novelty_diagnostics, collapse_uniform_opt_out_skipped_diagnostics,
@@ -32,17 +39,59 @@ use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
     append_chain_disorder_and_gravy_diagnostics, append_chain_linker_diagnostics,
     append_chain_nterm_and_cap_diagnostics, append_chain_organelle_targeting_diagnostic,
-    append_chain_pyrrolysine_diagnostic, append_chain_selenocysteine_diagnostic,
-    append_chain_signal_and_tm_diagnostics,
+    append_chain_selenocysteine_diagnostic, append_chain_signal_and_tm_diagnostics,
 };
 use pvault_core::biophysics::{
     ConstructDiagnosticCategory, ConstructDiagnosticSeverity, MembraneNTermTopology,
 };
 use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1, FrameMaskRef};
 use surface_and_evolution::{
-    EvolutionaryDiagnosticsCtx, SurfaceAndCysDiagCtx, append_chain_evolutionary_diagnostics,
-    append_chain_surface_and_cys_diagnostics,
+    append_chain_evolutionary_diagnostics, append_chain_surface_and_cys_diagnostics,
 };
+
+/// Closed slice identity replacing raw `(is_cropped_slice: bool, raw_has_native_leading_sp: bool)`
+/// pairs across `diagnostics_view`, `diagnostics`, and `TerminalArchitecture` (`INV-W4-1`,
+/// `INV-SEAM-4`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SliceKind {
+    /// Full-length expressed/mature construct slice (`MatureRaw`).
+    #[default]
+    FullConstruct,
+    /// Post-crop soluble/membrane core slice (`CroppedCore`) in full-length 1-based coordinates.
+    CroppedCore {
+        crop_span: ConstructSpan1,
+        raw_has_native_leading_sp: bool,
+    },
+}
+
+impl SliceKind {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_cropped(self) -> bool {
+        matches!(self, Self::CroppedCore { .. })
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn crop_span(self) -> Option<ConstructSpan1> {
+        match self {
+            Self::FullConstruct => None,
+            Self::CroppedCore { crop_span, .. } => Some(crop_span),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn suppresses_missing_sp(self) -> bool {
+        matches!(
+            self,
+            Self::CroppedCore {
+                raw_has_native_leading_sp: true,
+                ..
+            }
+        )
+    }
+}
 
 /// Closed low-complexity Wootton–Federhen (1993) Shannon-entropy applicability evidence
 /// (`H < 0.50 bits`, `INV-S3A-SYN-GUARDS-8`), separating exact computed entropy from provable
@@ -122,152 +171,78 @@ pub(crate) struct OneDDiagnosticsContext {
 
 /// Suite-level optional request flags forwarded into per-chain diagnostic hint gating (`P2`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct AuditSuiteRequestFlags {
-    pub(super) has_batch_construct_seqs: bool,
-    pub(super) has_dms_span: bool,
-    pub(super) has_explicit_parent: bool,
+pub(crate) struct AuditSuiteRequestFlags {
+    pub(crate) has_batch_construct_seqs: bool,
+    pub(crate) has_dms_span: bool,
+    pub(crate) has_explicit_parent: bool,
 }
 
-pub(super) struct ChainDiagnosticsInput<'a> {
-    pub(super) chain: &'a ChainViabilityDto,
-    pub(super) vault_name: Option<&'a str>,
-    pub(super) execution_mode: ChainAuditExecutionMode,
-    pub(super) policy: AuditPolicyContext,
-    pub(super) stoichiometry: ComplexStoichiometryKind,
-    pub(super) ortholog_ctx: OrthologComplexContext,
-    pub(super) biology: ChainBiologyClass,
-    pub(super) liability_motifs: &'a [StructuredLiabilityMotif],
-    pub(super) nglyc_sites: &'a [ClassifiedNglycSite],
-    pub(super) selenocysteine_positions: &'a [ConstructPos1],
-    pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
-    pub(super) quaternary_interface_mask: FrameMaskRef<'a, Construct>,
-    pub(super) post_sp_cys_count: u16,
-    pub(super) clade_outcome: &'a CladeEvalOutcome,
-    pub(super) fitness_outcome: &'a FitnessEvalOutcome,
-    pub(super) pross_outcome:
+/// Single cohesive read-only consumer view borrowing slice-scoped metrics and frozen Stage 1/2/3
+/// outcomes directly for [`emit_slice_diagnostics`] (`INV-W4-1`).
+pub(crate) struct AuditedSlice<'a> {
+    pub(crate) chain: &'a ChainViabilityDto,
+    pub(crate) slice_kind: SliceKind,
+    pub(crate) vault_name: Option<&'a str>,
+    pub(crate) execution_mode: ChainAuditExecutionMode,
+    pub(crate) policy: AuditPolicyContext,
+    pub(crate) stoichiometry: ComplexStoichiometryKind,
+    pub(crate) ortholog_ctx: OrthologComplexContext,
+    pub(crate) suite_flags: AuditSuiteRequestFlags,
+    pub(crate) biology: ChainBiologyClass,
+    pub(crate) one_d_ctx: OneDDiagnosticsContext,
+    pub(crate) post_sp_cys_count: u16,
+    pub(crate) raw_membrane_n_term_topology: MembraneNTermTopology,
+    pub(crate) liability_motifs: &'a [StructuredLiabilityMotif],
+    pub(crate) nglyc_sites: &'a [ClassifiedNglycSite],
+    pub(crate) selenocysteine_positions: &'a [ConstructPos1],
+    pub(crate) pyrrolysine_positions: &'a [ConstructPos1],
+    pub(crate) quaternary_interface_mask: FrameMaskRef<'a, Construct>,
+    pub(crate) bayesian_evidence: crate::chain_eval::ChainBayesianEvidence,
+    pub(crate) organelle_outcome: OrganelleTargetingOutcome,
+    pub(crate) clade_outcome: &'a CladeEvalOutcome,
+    pub(crate) fitness_outcome: &'a FitnessEvalOutcome,
+    pub(crate) pross_outcome:
         &'a RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
-    pub(super) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
-    pub(super) surface_cys_eval: &'a SurfaceCysEval,
-    pub(super) domain_completeness: DomainCompleteness,
-    pub(super) linker_eval: &'a LinkerEvalOutcome,
-    pub(super) crop_decision: &'a CropDecision,
-    pub(super) one_d_ctx: OneDDiagnosticsContext,
-    pub(super) is_cropped_slice: bool,
-    pub(super) raw_has_native_leading_sp: bool,
-    pub(super) suite_flags: AuditSuiteRequestFlags,
+    pub(crate) serp_outcome: &'a RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    pub(crate) surface_cys_eval: &'a SurfaceCysEval,
+    pub(crate) domain_completeness: DomainCompleteness,
+    pub(crate) linker_eval: &'a LinkerEvalOutcome,
+    pub(crate) crop_decision: &'a CropDecision,
 }
 
-/// Supplemental per-chain slices threaded alongside [`ChainDiagnosticsInput`] without altering
-/// its struct layout across unit-test fixtures (`RM-128` Phase 2B).
-#[derive(Copy, Clone, Default)]
-pub(super) struct ChainSupplementalDiagInputs<'a> {
-    pub(super) pyrrolysine_positions: &'a [ConstructPos1],
-    pub(super) bayesian_evidence: crate::chain_eval::ChainBayesianEvidence,
-    pub(super) organelle_outcome: OrganelleTargetingOutcome,
-}
-
-#[cfg(test)]
-pub(super) fn build_single_chain_diagnostics(
-    input: &ChainDiagnosticsInput<'_>,
-) -> Vec<ConstructDiagnosticItemDto> {
-    build_single_chain_diagnostics_with_extras(input, &ChainSupplementalDiagInputs::default())
-}
-
-#[cfg(test)]
-pub(super) fn build_single_chain_diagnostics_with_pyrrolysine(
-    input: &ChainDiagnosticsInput<'_>,
-    pyrrolysine_positions: &[ConstructPos1],
-) -> Vec<ConstructDiagnosticItemDto> {
-    build_single_chain_diagnostics_with_extras(
-        input,
-        &ChainSupplementalDiagInputs {
-            pyrrolysine_positions,
-            bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
-            organelle_outcome: OrganelleTargetingOutcome::NotApplicable,
-        },
-    )
-}
-
-pub(super) fn build_single_chain_diagnostics_with_extras(
-    input: &ChainDiagnosticsInput<'_>,
-    extras: &ChainSupplementalDiagInputs<'_>,
-) -> Vec<ConstructDiagnosticItemDto> {
+/// Single pure diagnostic emitter consuming an [`AuditedSlice`] for either [`SliceKind::FullConstruct`]
+/// or [`SliceKind::CroppedCore`] (`INV-W4-1`, `INV-W4-2`).
+pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> Vec<ConstructDiagnosticItemDto> {
     let term_arch = TerminalArchitecture::from_chain(
-        input.chain,
-        input.policy,
-        input.execution_mode,
-        input.biology.topology,
-        input.biology.signal_peptide,
-        input.is_cropped_slice,
-        input.raw_has_native_leading_sp,
+        slice.chain,
+        slice.policy,
+        slice.execution_mode,
+        slice.biology.topology,
+        slice.biology.signal_peptide,
+        slice.slice_kind,
     );
     let mut out = Vec::new();
-    append_chain_selenocysteine_diagnostic(input.chain, input.selenocysteine_positions, &mut out);
-    append_chain_pyrrolysine_diagnostic(input.chain, extras.pyrrolysine_positions, &mut out);
+    append_chain_selenocysteine_diagnostic(slice.chain, slice.selenocysteine_positions, &mut out);
+    append_chain_pyrrolysine_diagnostic(slice.chain, slice.pyrrolysine_positions, &mut out);
     append_chain_cleavage_tag_diagnostics(
-        input.chain,
+        slice.chain,
         &term_arch,
-        input.liability_motifs,
+        slice.liability_motifs,
         &mut out,
     );
-    append_chain_nterm_and_cap_diagnostics(
-        input.chain,
-        &term_arch,
-        input.biology,
-        input.raw_membrane_n_term_topology,
-        input.one_d_ctx,
-        &mut out,
-    );
-    append_chain_linker_diagnostics(input.chain, input.linker_eval, &mut out);
-    append_chain_signal_and_tm_diagnostics(input, &term_arch, &extras.bayesian_evidence, &mut out);
+    append_chain_nterm_and_cap_diagnostics(slice, &term_arch, &mut out);
+    append_chain_linker_diagnostics(slice.chain, slice.linker_eval, &mut out);
+    append_chain_signal_and_tm_diagnostics(slice, &term_arch, &mut out);
     append_chain_organelle_targeting_diagnostic(
-        input.chain,
-        input.policy,
-        extras.organelle_outcome,
+        slice.chain,
+        slice.policy,
+        slice.organelle_outcome,
         &mut out,
     );
-    append_chain_disorder_and_gravy_diagnostics(
-        input.chain,
-        input.policy,
-        input.crop_decision,
-        input.one_d_ctx,
-        input.is_cropped_slice,
-        &mut out,
-    );
-    append_chain_buffer_and_chemical_diagnostics(input, &mut out);
-    append_chain_surface_and_cys_diagnostics(
-        input.chain,
-        &SurfaceAndCysDiagCtx {
-            surface_cys_eval: input.surface_cys_eval,
-            domain_completeness: input.domain_completeness,
-            policy: input.policy,
-            biology: input.biology,
-            post_sp_cys_count: input.post_sp_cys_count,
-            one_d_ctx: input.one_d_ctx,
-        },
-        &mut out,
-    );
-    append_chain_evolutionary_diagnostics(
-        input.chain,
-        &EvolutionaryDiagnosticsCtx {
-            vault_name: input.vault_name,
-            policy: input.policy,
-            execution_mode: input.execution_mode,
-            ortholog_ctx: input.ortholog_ctx,
-            biology: input.biology,
-            mature_post_sp_gravy: input.one_d_ctx.mature_post_sp_gravy,
-            surface_cys_eval: input.surface_cys_eval,
-            clade_outcome: input.clade_outcome,
-            fitness_outcome: input.fitness_outcome,
-            domain_completeness: input.domain_completeness,
-            pross_outcome: input.pross_outcome,
-            serp_outcome: input.serp_outcome,
-            has_batch_construct_seqs: input.suite_flags.has_batch_construct_seqs,
-            has_dms_span: input.suite_flags.has_dms_span,
-            has_explicit_parent: input.suite_flags.has_explicit_parent,
-        },
-        &mut out,
-    );
+    append_chain_disorder_and_gravy_diagnostics(slice, &mut out);
+    append_chain_buffer_and_chemical_diagnostics(slice, &mut out);
+    append_chain_surface_and_cys_diagnostics(slice, &mut out);
+    append_chain_evolutionary_diagnostics(slice, &mut out);
     out
 }
 
@@ -351,7 +326,7 @@ const fn is_issue_severity(sev: ConstructDiagnosticSeverity) -> bool {
 }
 
 #[inline]
-fn canonical_f32_bits(v: f32) -> u32 {
+pub(crate) fn canonical_f32_bits(v: f32) -> u32 {
     if v.is_nan() {
         u32::MAX
     } else if v == 0.0 {

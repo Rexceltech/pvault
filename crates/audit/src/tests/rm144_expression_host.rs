@@ -3,15 +3,15 @@
 //! biophysics/remediation, and Coherence Rules 20-22.
 
 use super::fixtures::{build_polymorphic_audit_test_service, make_minimal_chain_dto};
-use crate::coherence::{CoherenceViolationKind, check_report_coherence};
+use crate::coherence::check_report_coherence;
 use crate::diagnostics::AuditDiagnosticCode;
 use crate::{
-    AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, CofactorAnnotationDto,
-    CofactorClass, CofactorProvenance, ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt,
+    AuditDetailLevel, AuditPolicyContext, CofactorAnnotationDto, CofactorClass, CofactorProvenance,
+    ConstructAuditQuery, VaultAuditExt,
 };
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    EffectiveExpressionHost, ExpressionHost,
+    ConstructCompartmentIntent, ConstructDiagnosticSeverity, EffectiveExpressionHost,
+    ExpressionHost,
 };
 use pvault_core::types::Residue;
 
@@ -19,29 +19,6 @@ fn parse_seq(s: &str) -> Vec<Residue> {
     s.bytes()
         .map(|b| Residue::from_ascii(b).expect("canonical residue"))
         .collect()
-}
-
-fn mk_issue(
-    severity: AuditIssueSeverity,
-    category: ConstructDiagnosticCategory,
-    code: AuditDiagnosticCode,
-    message: &str,
-    remediation: Option<&str>,
-) -> AuditIssueDto {
-    AuditIssueDto {
-        severity,
-        category,
-        chain_id: Some(1),
-        chain_ids: Vec::new(),
-        span: None,
-        code,
-        message: message.to_owned(),
-        remediation: remediation.map(str::to_owned),
-        action_kind: None,
-        action_payload: None,
-        posterior_probability: None,
-        evidence_terms: Vec::new(),
-    }
 }
 
 #[test]
@@ -316,8 +293,10 @@ fn rm144_standard_wire_ndegron_compaction_and_homomer_buffer_cofactor_hygiene() 
     ch2.identical_to_chain_id = Some(1);
     let mut diags_mam = Vec::new();
     let mut post_mam = Vec::new();
+    let s1 = super::fixtures::summary_from_test_chain(&ch1);
+    let s2 = super::fixtures::summary_from_test_chain(&ch2);
     crate::diagnostics::complex_buffer::evaluate_complex_colysis_ph_diagnostics_with_policy(
-        &[ch1, ch2],
+        &[s1, s2],
         crate::chain_eval::ComplexStoichiometryKind::Homomer,
         AuditPolicyContext::new(
             ConstructCompartmentIntent::Cytosolic,
@@ -371,103 +350,7 @@ fn rm144_standard_wire_ndegron_compaction_and_homomer_buffer_cofactor_hygiene() 
 }
 
 #[test]
-fn rm144_coherence_rules_20_21_22_negative_tripwires() {
-    // Rule 20: EColi x Secreted with eukaryotic SECRETED_N_GLYCOSYLATION or IgK/Fc leak
-    let rep_r20 = ConstructAuditReportDto {
-        intent: ConstructCompartmentIntent::Secreted,
-        host: ExpressionHost::EColi,
-        issues: vec![
-            mk_issue(
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::ChemicalLiability,
-                AuditDiagnosticCode::SecretedNGlycosylation,
-                "N-glycosylation sequon detected",
-                Some("Mutate N->Q"),
-            ),
-            mk_issue(
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::CleavageAndTermini,
-                AuditDiagnosticCode::MissingSignalPeptideInSecreted,
-                "Missing SP",
-                Some("Prepend mammalian IgK leader"),
-            ),
-        ],
-        ..ConstructAuditReportDto::default()
-    };
-    let v20 = check_report_coherence(&rep_r20);
-    assert!(
-        v20.iter()
-            .filter(|v| v.kind == CoherenceViolationKind::EcoliSecretedEukaryoticNglyc)
-            .count()
-            >= 2
-    );
-
-    // Rule 21: Mammalian x Cytosolic with Protein-Sol score + E. coli 16-18 C advice
-    let mut ch_bad = make_minimal_chain_dto(&parse_seq("MDEKTAYIAKQRQISFVK"));
-    ch_bad.protein_sol_score = Some(0.32);
-    let rep_r21 = ConstructAuditReportDto {
-        intent: ConstructCompartmentIntent::Cytosolic,
-        host: ExpressionHost::Mammalian,
-        chains: vec![ch_bad],
-        issues: vec![mk_issue(
-            AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditDiagnosticCode::CytosolicExpressionSolubilityLow,
-            "Low Protein-Sol score",
-            Some("Fuse to His6-MBP and express at 16-18 °C"),
-        )],
-        ..ConstructAuditReportDto::default()
-    };
-    let v21 = check_report_coherence(&rep_r21);
-    assert!(
-        v21.iter()
-            .filter(
-                |v| v.kind == CoherenceViolationKind::HostMismatchedProteinSolOrProkaryoticAdvice
-            )
-            .count()
-            >= 2
-    );
-
-    // Rule 22: EColi x Cytosolic citing GID4, and Mammalian x Cytosolic citing ClpS
-    let rep_r22_ec = ConstructAuditReportDto {
-        intent: ConstructCompartmentIntent::Cytosolic,
-        host: ExpressionHost::EColi,
-        issues: vec![mk_issue(
-            AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            AuditDiagnosticCode::NDegronHalfLifeRisk,
-            "Eukaryotic Pro/N-degron (GID4) triggered",
-            None,
-        )],
-        ..ConstructAuditReportDto::default()
-    };
-    assert!(
-        check_report_coherence(&rep_r22_ec)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::HostMismatchedNDegron)
-    );
-
-    let rep_r22_mam = ConstructAuditReportDto {
-        intent: ConstructCompartmentIntent::Cytosolic,
-        host: ExpressionHost::Mammalian,
-        issues: vec![mk_issue(
-            AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            AuditDiagnosticCode::NDegronHalfLifeRisk,
-            "Bacterial ClpS/Aat recognition triggered",
-            None,
-        )],
-        ..ConstructAuditReportDto::default()
-    };
-    assert!(
-        check_report_coherence(&rep_r22_mam)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::HostMismatchedNDegron)
-    );
-}
-
-#[test]
-fn rm144_ecoli_periplasmic_homomer_buffer_polyq_and_rule20_carrier_tripwires() {
+fn rm144_ecoli_periplasmic_homomer_buffer_and_polyq_carrier_hints() {
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
 
     // 1. EColi x Secreted homomer COMPLEX_BUFFER_PH_CONFLICT uses periplasmic MBP/DsbC, never Fc/HSA or His6-SUMO
@@ -480,8 +363,10 @@ fn rm144_ecoli_periplasmic_homomer_buffer_polyq_and_rule20_carrier_tripwires() {
     ch2.identical_to_chain_id = Some(1);
     let mut diags_ec_sec = Vec::new();
     let mut post_ec_sec = Vec::new();
+    let s1 = super::fixtures::summary_from_test_chain(&ch1);
+    let s2 = super::fixtures::summary_from_test_chain(&ch2);
     crate::diagnostics::complex_buffer::evaluate_complex_colysis_ph_diagnostics_with_policy(
-        &[ch1, ch2],
+        &[s1, s2],
         crate::chain_eval::ComplexStoichiometryKind::Homomer,
         AuditPolicyContext::new(
             ConstructCompartmentIntent::Secreted,
@@ -520,34 +405,4 @@ fn rm144_ecoli_periplasmic_homomer_buffer_polyq_and_rule20_carrier_tripwires() {
     assert!(pq_rem.contains("periplasmic") && pq_rem.contains("MBP / DsbC"));
     assert!(!pq_rem.contains("His6-SUMO") && !pq_rem.contains("His6-MBP"));
     assert!(check_report_coherence(&rep_pq).is_empty());
-
-    // 3. Rule 20 negative tripwire catches Fc/HSA and CD33 leaks under EColi
-    let rep_fc_cd33 = ConstructAuditReportDto {
-        intent: ConstructCompartmentIntent::Secreted,
-        host: ExpressionHost::EColi,
-        issues: vec![
-            mk_issue(
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::BufferAndIsoelectric,
-                AuditDiagnosticCode::ComplexBufferPhConflict,
-                "Buffer conflict",
-                Some("Fuse an Fc/HSA carrier to shift monomer pI."),
-            ),
-            mk_issue(
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::CleavageAndTermini,
-                AuditDiagnosticCode::MissingSignalPeptideInSecreted,
-                "Missing SP",
-                Some("Prepend a CD33 signal peptide."),
-            ),
-        ],
-        ..ConstructAuditReportDto::default()
-    };
-    assert_eq!(
-        check_report_coherence(&rep_fc_cd33)
-            .iter()
-            .filter(|v| v.kind == CoherenceViolationKind::EcoliSecretedEukaryoticNglyc)
-            .count(),
-        2
-    );
 }

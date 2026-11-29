@@ -373,8 +373,8 @@ fn canary_p1_5_missing_signal_peptide_in_secreted_info_and_cropped_sp_suppressio
     let serp = crate::chain_eval::RescueTrackOutcome::NotRequested;
     let surf = crate::chain_eval::SurfaceCysEval::Skipped;
     let linkers = crate::chain_eval::LinkerEvalOutcome::Unannotated;
-    let post_diags = crate::diagnostics::build_single_chain_diagnostics(
-        &crate::diagnostics::ChainDiagnosticsInput {
+    let post_diags =
+        crate::diagnostics::emit_slice_diagnostics(&crate::diagnostics::AuditedSlice {
             chain: &ecto_chain,
             vault_name: None,
             execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
@@ -402,12 +402,22 @@ fn canary_p1_5_missing_signal_peptide_in_secreted_info_and_cropped_sp_suppressio
             domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
             linker_eval: &linkers,
             crop_decision: &CropDecision::NotNeeded,
-            raw_has_native_leading_sp: true,
             suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-            is_cropped_slice: true,
+            slice_kind: crate::diagnostics::SliceKind::CroppedCore {
+                crop_span: ecto_chain
+                    .soluble_core_crop
+                    .as_ref()
+                    .and_then(|c| c.recommended_span)
+                    .unwrap_or_else(|| {
+                        cspan(1, u16::try_from(ecto_chain.seq_len.max(1)).expect("u16"))
+                    }),
+                raw_has_native_leading_sp: true,
+            },
+            pyrrolysine_positions: &[],
+            bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+            organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
             one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
-        },
-    );
+        });
     assert!(
         !post_diags
             .iter()
@@ -912,7 +922,7 @@ fn build_clade_only_diagnostics(
     clade_outcome: &crate::chain_eval::CladeEvalOutcome,
     fitness_outcome: &crate::chain_eval::FitnessEvalOutcome,
 ) -> Vec<ConstructDiagnosticItemDto> {
-    crate::diagnostics::build_single_chain_diagnostics(&crate::diagnostics::ChainDiagnosticsInput {
+    crate::diagnostics::emit_slice_diagnostics(&crate::diagnostics::AuditedSlice {
         chain,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
@@ -939,9 +949,11 @@ fn build_clade_only_diagnostics(
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &crate::chain_eval::LinkerEvalOutcome::Unannotated,
         crop_decision: &CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        is_cropped_slice: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     })
 }

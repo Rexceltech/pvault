@@ -5,8 +5,10 @@
 
 use super::AuditDiagnosticCode;
 pub(crate) use super::one_d_and_topology::reconcile_chain_isoelectric_cross_refs;
-use crate::chain_eval::ComplexStoichiometryKind;
-use crate::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
+use crate::ChainEvaluatedSummary;
+use crate::chain_eval::{ChainBiologyClass, ComplexStoichiometryKind, RescueTrackOutcome};
+use crate::dto::{ChainSurfaceAuditDto, ConstructDiagnosticItemDto, ConstructDomainSpanDto};
+use crate::rescue::ProssRescueAbstention;
 use pvault_core::biophysics::{
     ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructCompartmentIntent,
     ConstructDiagnosticCategory, ConstructDiagnosticSeverity, EffectiveExpressionHost,
@@ -15,6 +17,7 @@ use pvault_core::biophysics::{
     PH_GRID_POINTS, evaluate_complex_colysis_ph_window, evaluate_complex_narrow_colysis_ph_window,
     interpolate_charge_curve_at_grid, ph_at_grid_index, recommend_goods_buffer_for_ph,
 };
+use std::num::NonZeroU8;
 
 /// Closed concrete co-lysis pH buffer directive carrying exact safe pH window parameters from
 /// [`evaluate_effective_species_colysis`] into [`reconcile_chain_isoelectric_cross_refs`] so
@@ -441,7 +444,7 @@ fn compute_covalent_assembly_pi(curve: &[f64; 17]) -> f32 {
     clippy::cast_possible_truncation,
     reason = "summed polypeptide net charge across <= 16 chains fits finite IEEE-754 f32 (verified post-sum with is_finite)"
 )]
-fn try_sum_covalent_group_audit(
+pub(crate) fn try_sum_covalent_group_audit(
     audits: &[IsoelectricBufferAuditDto],
 ) -> Option<IsoelectricBufferAuditDto> {
     if audits.len() < 2 {
@@ -489,6 +492,138 @@ fn try_sum_covalent_group_audit(
     Some(dto)
 }
 
+/// Closed 1-byte immunoglobulin Fab covalent-assembly evidence tier (`INV-S3A-COV-BUFFER-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum IgFabCovalentTier {
+    #[default]
+    None = 0,
+    Explicit = 1,
+    Structural = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<IgFabCovalentTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<IgFabCovalentTier>>() == 1);
+
+/// Lossless 1-byte orthogonal covalent-heteromer evidence carried from Stage 3 into Stage 4 on
+/// [`ChainEvaluatedSummary`] (`INV-S3A-COV-BUFFER-5`, `INV-W4-3`, `INV-W4-4`).
+///
+/// Bit layout inside [`NonZeroU8`] (sentinel bit `0x80` always set so `0x00` is the `Option` niche):
+/// - bit `0`: `has_direct_interchain_disulfide` (`interchain_disulfide_cysteines_count > 0`)
+/// - bits `1..=2`: [`IgFabCovalentTier`] (`0 = None`, `1 = Explicit`, `2 = Structural`)
+/// - bit `3`: `has_unpaired_cys` (`cys_count > disulfide_pairs_total_count * 2`)
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CovalentHeteromerEvidence(NonZeroU8);
+
+const _: () = assert!(core::mem::size_of::<CovalentHeteromerEvidence>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CovalentHeteromerEvidence>>() == 1);
+
+impl Default for CovalentHeteromerEvidence {
+    #[inline]
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl CovalentHeteromerEvidence {
+    const SENTINEL_BIT: u8 = 0x80;
+    const DIRECT_SS_BIT: u8 = 0x01;
+    const IG_TIER_SHIFT: u8 = 1;
+    const IG_TIER_MASK: u8 = 0x03;
+    const UNPAIRED_CYS_BIT: u8 = 0x08;
+
+    pub(crate) const NONE: Self = Self(NonZeroU8::MIN.saturating_add(Self::SENTINEL_BIT - 1));
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(
+        has_direct_interchain_disulfide: bool,
+        ig_fab_tier: IgFabCovalentTier,
+        has_unpaired_cys: bool,
+    ) -> Self {
+        let mut bits = Self::SENTINEL_BIT;
+        if has_direct_interchain_disulfide {
+            bits |= Self::DIRECT_SS_BIT;
+        }
+        bits |= (ig_fab_tier as u8) << Self::IG_TIER_SHIFT;
+        if has_unpaired_cys {
+            bits |= Self::UNPAIRED_CYS_BIT;
+        }
+        // `SENTINEL_BIT` (`0x80`) guarantees `bits != 0`.
+        match NonZeroU8::new(bits) {
+            Some(nz) => Self(nz),
+            None => Self::NONE,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_direct_interchain_disulfide(self) -> bool {
+        (self.0.get() & Self::DIRECT_SS_BIT) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn ig_fab_tier(self) -> IgFabCovalentTier {
+        match (self.0.get() >> Self::IG_TIER_SHIFT) & Self::IG_TIER_MASK {
+            1 => IgFabCovalentTier::Explicit,
+            2 => IgFabCovalentTier::Structural,
+            _ => IgFabCovalentTier::None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_unpaired_cys(self) -> bool {
+        (self.0.get() & Self::UNPAIRED_CYS_BIT) != 0
+    }
+
+    /// Computes orthogonal covalent-heteromer evidence directly from frozen Stage 1/3 data without
+    /// reading serialized wire DTOs or diagnostic prose (`INV-W4-3`, `INV-S3A-COV-BUFFER-5`).
+    #[must_use]
+    pub(crate) fn from_stage_data(
+        seq_len: usize,
+        cys_count: u16,
+        domains: &[ConstructDomainSpanDto],
+        family_name: Option<&str>,
+        biology: ChainBiologyClass,
+        surface_audit: Option<&ChainSurfaceAuditDto>,
+        pross_outcome: &RescueTrackOutcome<
+            pvault_3d::ProssRescueMutationDto,
+            ProssRescueAbstention,
+        >,
+    ) -> Self {
+        let Some(surf) = surface_audit else {
+            return Self::NONE;
+        };
+        let has_direct_ss = surf.interchain_disulfide_cysteines_count > 0;
+        let has_unpaired_cys = cys_count > surf.disulfide_pairs_total_count.saturating_mul(2);
+        let ig_fab_tier = if surf.protected_interface_residues_count
+            >= MIN_VERIFIED_FAB_INTERFACE_RESIDUES
+            && surf.disulfide_pairs_total_count >= 2
+        {
+            let has_explicit_ig = biology.ig_class.is_antibody_ig_v()
+                || domains.iter().any(|d| is_ig_domain_label(&d.label))
+                || family_name.is_some_and(is_ig_domain_label)
+                || matches!(
+                    pross_outcome,
+                    RescueTrackOutcome::Skipped(ProssRescueAbstention::AntibodyIgV)
+                );
+            if has_explicit_ig {
+                IgFabCovalentTier::Explicit
+            } else if has_canonical_two_domain_ig_fab_architecture(seq_len, domains, surf) {
+                IgFabCovalentTier::Structural
+            } else {
+                IgFabCovalentTier::None
+            }
+        } else {
+            IgFabCovalentTier::None
+        };
+        Self::new(has_direct_ss, ig_fab_tier, has_unpaired_cys)
+    }
+}
+
 #[inline]
 fn matches_ig_domain_token(tok: &str) -> bool {
     let trimmed = tok.trim();
@@ -520,14 +655,15 @@ fn is_ig_domain_label(label: &str) -> bool {
 const MIN_VERIFIED_FAB_INTERFACE_RESIDUES: u16 = 40;
 
 fn has_canonical_two_domain_ig_fab_architecture(
-    dto: &ChainViabilityDto,
-    surf: &crate::dto::ChainSurfaceAuditDto,
+    seq_len: usize,
+    domains: &[ConstructDomainSpanDto],
+    surf: &ChainSurfaceAuditDto,
 ) -> bool {
-    if !(195..=265).contains(&dto.seq_len) || dto.domains.len() != 2 {
+    if !(195..=265).contains(&seq_len) || domains.len() != 2 {
         return false;
     }
-    let dom0 = dto.domains[0].span;
-    let dom1 = dto.domains[1].span;
+    let dom0 = domains[0].span;
+    let dom1 = domains[1].span;
     if !(80..=145).contains(&dom0.len_u16()) || !(80..=145).contains(&dom1.len_u16()) {
         return false;
     }
@@ -549,62 +685,31 @@ fn has_canonical_two_domain_ig_fab_architecture(
     has_dom0_ss && has_dom1_ss
 }
 
-fn has_explicit_ig_authority(
-    dto: &ChainViabilityDto,
-    diagnostics: &[ConstructDiagnosticItemDto],
-) -> bool {
-    dto.domains.iter().any(|d| is_ig_domain_label(&d.label))
-        || dto.family_name.as_deref().is_some_and(is_ig_domain_label)
-        || diagnostics.iter().any(|d| {
-            d.chain_id == Some(dto.chain_id)
-                && d.code == AuditDiagnosticCode::ProssRescueSkipped
-                && d.message.contains("immunoglobulin variable domain")
-        })
-}
-
 /// Identifies the subset of heteromer subunits that form a covalently interchain-disulfide-linked
-/// assembly (`INV-S3A-COV-BUFFER-5`):
-/// 1. Direct 3D interchain disulfide evidence (`interchain_disulfide_cysteines_count > 0` on
-///    `>= 2` chains).
-/// 2. Verified 3D immunoglobulin Fab (`HC + LC`) obligate covalent heterodimer when crystal
-///    structures omit flexible C-terminal hinge disulfide atoms (e.g., PDB `1N8Z`): requires
-///    `>= 2` heteromer chains each carrying an extensive 3D quaternary interface
-///    (`protected_interface_residues_count >= 40`), `>= 2` verified intrachain Ig disulfide pairs,
-///    and either authoritative Ig identity (`PF07686`/`PF07654`/`PF00047` or IMGT V-domain) or
-///    canonical 2-domain V+C1 Fab disulfide architecture backed by an unpaired hinge/C-terminal
-///    cysteine on at least one partner.
+/// assembly (`INV-S3A-COV-BUFFER-5`) strictly from Stage 3 [`ChainEvaluatedSummary`] records:
+/// 1. Pass 1: Direct 3D interchain disulfide evidence (`has_direct_interchain_disulfide` on `>= 2` chains).
+/// 2. Pass 2 (fallback across ALL valid chains, including any singleton direct-SS chain): verified
+///    3D Ig Fab obligate covalent heterodimer (`IgFabCovalentTier::Explicit` on `>= 2` chains, or
+///    combined `Explicit + Structural` `>= 2` chains with at least one unpaired hinge/tail Cys).
 fn select_covalent_heteromer_chains<'a>(
-    valid_chains: &[&'a ChainViabilityDto],
-    diagnostics: &[ConstructDiagnosticItemDto],
-) -> Vec<&'a ChainViabilityDto> {
-    let direct_ss: Vec<&'a ChainViabilityDto> = valid_chains
+    valid_summaries: &[&'a ChainEvaluatedSummary],
+) -> Vec<&'a ChainEvaluatedSummary> {
+    let direct_ss: Vec<&'a ChainEvaluatedSummary> = valid_summaries
         .iter()
         .copied()
-        .filter(|dto| {
-            dto.surface_audit
-                .as_ref()
-                .is_some_and(|s| s.interchain_disulfide_cysteines_count > 0)
-        })
+        .filter(|s| s.covalent_heteromer.has_direct_interchain_disulfide())
         .collect();
     if direct_ss.len() >= 2 {
         return direct_ss;
     }
 
-    let mut ig_fab_explicit: Vec<&'a ChainViabilityDto> = Vec::new();
-    let mut ig_fab_structural: Vec<&'a ChainViabilityDto> = Vec::new();
-    for &dto in valid_chains {
-        let Some(surf) = dto.surface_audit.as_ref() else {
-            continue;
-        };
-        if surf.protected_interface_residues_count < MIN_VERIFIED_FAB_INTERFACE_RESIDUES
-            || surf.disulfide_pairs_total_count < 2
-        {
-            continue;
-        }
-        if has_explicit_ig_authority(dto, diagnostics) {
-            ig_fab_explicit.push(dto);
-        } else if has_canonical_two_domain_ig_fab_architecture(dto, surf) {
-            ig_fab_structural.push(dto);
+    let mut ig_fab_explicit: Vec<&'a ChainEvaluatedSummary> = Vec::new();
+    let mut ig_fab_structural: Vec<&'a ChainEvaluatedSummary> = Vec::new();
+    for &summary in valid_summaries {
+        match summary.covalent_heteromer.ig_fab_tier() {
+            IgFabCovalentTier::Explicit => ig_fab_explicit.push(summary),
+            IgFabCovalentTier::Structural => ig_fab_structural.push(summary),
+            IgFabCovalentTier::None => {}
         }
     }
     if ig_fab_explicit.len() >= 2 {
@@ -613,11 +718,9 @@ fn select_covalent_heteromer_chains<'a>(
     if !ig_fab_structural.is_empty() {
         let mut combined = ig_fab_explicit;
         combined.extend(ig_fab_structural);
-        let any_unpaired_hinge_cys = combined.iter().any(|dto| {
-            dto.surface_audit
-                .as_ref()
-                .is_some_and(|s| dto.cys_count > s.disulfide_pairs_total_count.saturating_mul(2))
-        });
+        let any_unpaired_hinge_cys = combined
+            .iter()
+            .any(|s| s.covalent_heteromer.has_unpaired_cys());
         if combined.len() >= 2 && any_unpaired_hinge_cys {
             return combined;
         }
@@ -626,27 +729,26 @@ fn select_covalent_heteromer_chains<'a>(
 }
 
 fn build_effective_titration_species(
-    valid_chains: &[&ChainViabilityDto],
+    valid_summaries: &[&ChainEvaluatedSummary],
     stoichiometry: ComplexStoichiometryKind,
-    diagnostics: &[ConstructDiagnosticItemDto],
     use_cropped: bool,
 ) -> (Vec<EffectiveTitrationSpecies>, bool) {
-    let resolve_buf = |dto: &ChainViabilityDto| -> Option<IsoelectricBufferAuditDto> {
+    let resolve_buf = |s: &ChainEvaluatedSummary| -> Option<IsoelectricBufferAuditDto> {
         if use_cropped {
-            dto.cropped_buffer_audit.or(dto.buffer_audit)
+            s.cropped_buffer_audit.or(s.buffer_audit)
         } else {
-            dto.buffer_audit
+            s.buffer_audit
         }
     };
     let build_individual = || -> (Vec<EffectiveTitrationSpecies>, bool) {
-        let species = valid_chains
+        let species = valid_summaries
             .iter()
-            .filter_map(|dto| {
-                let buf = resolve_buf(dto)?;
-                let idx = usize::try_from(dto.chain_id).unwrap_or(0);
+            .filter_map(|s| {
+                let buf = resolve_buf(s)?;
+                let idx = usize::try_from(s.chain_id).unwrap_or(0);
                 Some(EffectiveTitrationSpecies {
                     input: ComplexSubunitTitrationInput::from_buffer_audit(idx, buf),
-                    member_chain_ids: vec![dto.chain_id],
+                    member_chain_ids: vec![s.chain_id],
                 })
             })
             .collect();
@@ -655,26 +757,27 @@ fn build_effective_titration_species(
     if stoichiometry != ComplexStoichiometryKind::Heteromer {
         return build_individual();
     }
-    let mut cov_chains = select_covalent_heteromer_chains(valid_chains, diagnostics);
+    let mut cov_chains = select_covalent_heteromer_chains(valid_summaries);
     if cov_chains.len() < 2 {
         return build_individual();
     }
-    cov_chains.sort_unstable_by_key(|dto| dto.chain_id);
+    cov_chains.sort_unstable_by_key(|s| s.chain_id);
     let mut cov_audits = Vec::with_capacity(cov_chains.len());
     let mut cov_ids = Vec::with_capacity(cov_chains.len());
-    for dto in &cov_chains {
-        let Some(buf) = resolve_buf(dto) else {
+    for s in &cov_chains {
+        let Some(buf) = resolve_buf(s) else {
             return build_individual();
         };
         cov_audits.push(buf);
-        cov_ids.push(dto.chain_id);
+        cov_ids.push(s.chain_id);
     }
     let Some(summed_audit) = try_sum_covalent_group_audit(&cov_audits) else {
         return build_individual();
     };
     cov_ids.dedup();
     let rep_id = cov_ids.first().copied().unwrap_or(1);
-    let mut species = Vec::with_capacity(valid_chains.len().saturating_sub(cov_chains.len()) + 1);
+    let mut species =
+        Vec::with_capacity(valid_summaries.len().saturating_sub(cov_chains.len()) + 1);
     species.push(EffectiveTitrationSpecies {
         input: ComplexSubunitTitrationInput::from_buffer_audit(
             usize::try_from(rep_id).unwrap_or(0),
@@ -682,17 +785,17 @@ fn build_effective_titration_species(
         ),
         member_chain_ids: cov_ids.clone(),
     });
-    for dto in valid_chains {
-        if cov_ids.binary_search(&dto.chain_id).is_ok() {
+    for s in valid_summaries {
+        if cov_ids.binary_search(&s.chain_id).is_ok() {
             continue;
         }
-        if let Some(buf) = resolve_buf(dto) {
+        if let Some(buf) = resolve_buf(s) {
             species.push(EffectiveTitrationSpecies {
                 input: ComplexSubunitTitrationInput::from_buffer_audit(
-                    usize::try_from(dto.chain_id).unwrap_or(0),
+                    usize::try_from(s.chain_id).unwrap_or(0),
                     buf,
                 ),
-                member_chain_ids: vec![dto.chain_id],
+                member_chain_ids: vec![s.chain_id],
             });
         }
     }
@@ -909,28 +1012,29 @@ fn evaluate_effective_species_colysis(
 
 /// Evaluates raw and post-crop complex co-lysis pH diagnostics across valid complex subunits,
 /// collapsing covalently interchain-disulfide-linked heteromer assemblies via exact
-/// Henderson–Hasselbalch curve linearity (`INV-S3A-COV-BUFFER-5`, `INV-PR3-RW9-INLINE-COLYSIS-PH-6`).
+/// Henderson–Hasselbalch curve linearity (`INV-S3A-COV-BUFFER-5`, `INV-PR3-RW9-INLINE-COLYSIS-PH-6`,
+/// `INV-W4-3`).
 pub(crate) fn evaluate_complex_colysis_ph_diagnostics_with_policy(
-    chains: &[ChainViabilityDto],
+    summaries: &[ChainEvaluatedSummary],
     stoichiometry: ComplexStoichiometryKind,
     policy: crate::dto::AuditPolicyContext,
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     post_crop_diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    if chains.len() < 2 {
+    if summaries.len() < 2 {
         return;
     }
-    let valid_chains: Vec<&ChainViabilityDto> = chains
+    let valid_summaries: Vec<&ChainEvaluatedSummary> = summaries
         .iter()
-        .filter(|dto| dto.buffer_audit.is_some())
+        .filter(|s| s.buffer_audit.is_some())
         .collect();
-    if valid_chains.len() < 2 {
+    if valid_summaries.len() < 2 {
         return;
     }
     let (raw_species, raw_covalent) =
-        build_effective_titration_species(&valid_chains, stoichiometry, diagnostics, false);
+        build_effective_titration_species(&valid_summaries, stoichiometry, false);
     let (raw_directive, raw_diag) = evaluate_effective_species_colysis(
-        valid_chains.len(),
+        valid_summaries.len(),
         &raw_species,
         raw_covalent,
         stoichiometry,
@@ -938,18 +1042,18 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics_with_policy(
     );
     reconcile_chain_isoelectric_cross_refs(diagnostics, raw_directive);
 
-    let any_cropped = valid_chains
+    let any_cropped = valid_summaries
         .iter()
-        .any(|c| c.cropped_buffer_audit.is_some());
+        .any(|s| s.cropped_buffer_audit.is_some());
     if !any_cropped {
         diagnostics.push(raw_diag);
         return;
     }
 
     let (cropped_species, cropped_covalent) =
-        build_effective_titration_species(&valid_chains, stoichiometry, diagnostics, true);
+        build_effective_titration_species(&valid_summaries, stoichiometry, true);
     let (cropped_directive, cropped_diag) = evaluate_effective_species_colysis(
-        valid_chains.len(),
+        valid_summaries.len(),
         &cropped_species,
         cropped_covalent,
         stoichiometry,
@@ -976,7 +1080,7 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics_with_policy(
 /// Test-only convenience wrapper defaulting to `Cytosolic × Auto`.
 #[cfg(test)]
 pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
-    chains: &[ChainViabilityDto],
+    summaries: &[ChainEvaluatedSummary],
     stoichiometry: ComplexStoichiometryKind,
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     post_crop_diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
@@ -988,222 +1092,10 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
         false,
     );
     evaluate_complex_colysis_ph_diagnostics_with_policy(
-        chains,
+        summaries,
         stoichiometry,
         policy,
         diagnostics,
         post_crop_diagnostics,
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dto::{ChainSurfaceAuditDto, ConstructDomainSource, ConstructDomainSpanDto};
-    use pvault_3d::DisulfideCysPairDto;
-    use pvault_core::biophysics::evaluate_isoelectric_buffer_audit_with_masked_cys;
-    use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
-
-    fn make_chain_with_seq(
-        chain_id: u32,
-        seq: &str,
-        masked_cys: u16,
-        surf: Option<ChainSurfaceAuditDto>,
-    ) -> ChainViabilityDto {
-        let residues: Vec<Residue> = seq
-            .bytes()
-            .map(|b| Residue::from_ascii(b).expect("aa"))
-            .collect();
-        let buf = evaluate_isoelectric_buffer_audit_with_masked_cys(&residues, masked_cys);
-        let mut chain =
-            super::super::test_stub_chain(chain_id, &format!("chain{chain_id}"), residues.len());
-        chain.cys_count =
-            u16::try_from(residues.iter().filter(|&&r| r == Residue::C).count()).unwrap_or(0);
-        chain.buffer_audit = Some(buf);
-        chain.surface_audit = surf;
-        chain
-    }
-
-    #[test]
-    fn covalent_interchain_disulfide_heterodimer_sums_charge_and_clears_ph74_conflict() {
-        // Basic HC-like chain (strong positive charge at pH 7.4) + near-neutral LC-like chain
-        // (pH 7.4 precipitation crash individually, but covalent sum Z >> +1.50).
-        let hc_seq = format!("{}C{}", "AKR".repeat(30), "AG".repeat(15));
-        let lc_seq = format!("{}C{}", "ADK".repeat(25), "AEK".repeat(25));
-        let hc = make_chain_with_seq(
-            1,
-            &hc_seq,
-            1,
-            Some(ChainSurfaceAuditDto {
-                interchain_disulfide_cysteines_count: 1,
-                ..ChainSurfaceAuditDto::default()
-            }),
-        );
-        let lc = make_chain_with_seq(
-            2,
-            &lc_seq,
-            1,
-            Some(ChainSurfaceAuditDto {
-                interchain_disulfide_cysteines_count: 1,
-                ..ChainSurfaceAuditDto::default()
-            }),
-        );
-        assert!(
-            lc.buffer_audit.expect("lc buf").in_precipitation_zone,
-            "LC subunit must individually fall in pH 7.4 precipitation zone"
-        );
-
-        let mut diags = Vec::new();
-        let mut post_diags = Vec::new();
-        evaluate_complex_colysis_ph_diagnostics(
-            &[hc, lc],
-            ComplexStoichiometryKind::Heteromer,
-            &mut diags,
-            &mut post_diags,
-        );
-        assert!(
-            diags
-                .iter()
-                .any(|d| d.code == AuditDiagnosticCode::ComplexBufferPhPass),
-            "Covalent heterodimer clearing pH 7.40 must emit COMPLEX_BUFFER_PH_PASS: {diags:?}"
-        );
-        assert!(
-            !diags
-                .iter()
-                .any(|d| d.code == AuditDiagnosticCode::ComplexBufferPhConflict),
-            "Covalent heterodimer clearing pH 7.40 must NOT emit COMPLEX_BUFFER_PH_CONFLICT"
-        );
-    }
-
-    #[test]
-    fn verified_ig_fab_without_modeled_hinge_ss_sums_covalent_assembly() {
-        let hc_seq = format!("{}{}", "AKR".repeat(35), "AGS".repeat(38));
-        let lc_seq = format!("{}C{}", "ADK".repeat(35), "AEK".repeat(36));
-        let make_fab_chain = |id: u32, seq: &str, cys_count: u16| {
-            let mut c = make_chain_with_seq(
-                id,
-                seq,
-                4,
-                Some(ChainSurfaceAuditDto {
-                    disulfide_pairs_total_count: 2,
-                    disulfide_pairs: vec![
-                        DisulfideCysPairDto {
-                            res_i_1based: ConstructPos1::new(22).expect("22"),
-                            res_j_1based: ConstructPos1::new(92).expect("92"),
-                            cb_distance_a: 3.85,
-                            ca_distance_a: 5.40,
-                        },
-                        DisulfideCysPairDto {
-                            res_i_1based: ConstructPos1::new(140).expect("140"),
-                            res_j_1based: ConstructPos1::new(200).expect("200"),
-                            cb_distance_a: 3.85,
-                            ca_distance_a: 5.40,
-                        },
-                    ],
-                    protected_interface_residues_count: 75,
-                    ..ChainSurfaceAuditDto::default()
-                }),
-            );
-            c.cys_count = cys_count;
-            c.domains = vec![
-                ConstructDomainSpanDto {
-                    span: ConstructSpan1::from_raw_1based(1, 112).expect("d1"),
-                    source: ConstructDomainSource::Domak3d,
-                    label: "Domain 1".to_owned(),
-                },
-                ConstructDomainSpanDto {
-                    span: ConstructSpan1::from_raw_1based(116, 214).expect("d2"),
-                    source: ConstructDomainSource::Domak3d,
-                    label: "Domain 2".to_owned(),
-                },
-            ];
-            c
-        };
-        let hc = make_fab_chain(1, &hc_seq, 4);
-        let lc = make_fab_chain(2, &lc_seq, 5);
-        let mut diags = Vec::new();
-        let mut post_diags = Vec::new();
-        evaluate_complex_colysis_ph_diagnostics(
-            &[hc, lc],
-            ComplexStoichiometryKind::Heteromer,
-            &mut diags,
-            &mut post_diags,
-        );
-        assert!(
-            diags
-                .iter()
-                .any(|d| d.code == AuditDiagnosticCode::ComplexBufferPhPass),
-            "Verified 3D Ig Fab pair must sum covalent titration curve: {diags:?}"
-        );
-    }
-
-    #[test]
-    fn mixed_covalent_pair_plus_third_chain_expands_constituent_chain_ids_on_crash() {
-        // Two near-neutral covalent chains (crash together) + one strongly basic non-covalent chain
-        let neu_seq = format!("{}C{}", "ADK".repeat(25), "AEK".repeat(25));
-        let basic_seq = "AKR".repeat(35);
-        let c1 = make_chain_with_seq(
-            1,
-            &neu_seq,
-            1,
-            Some(ChainSurfaceAuditDto {
-                interchain_disulfide_cysteines_count: 1,
-                ..ChainSurfaceAuditDto::default()
-            }),
-        );
-        let c2 = make_chain_with_seq(
-            2,
-            &neu_seq,
-            1,
-            Some(ChainSurfaceAuditDto {
-                interchain_disulfide_cysteines_count: 1,
-                ..ChainSurfaceAuditDto::default()
-            }),
-        );
-        let c3 = make_chain_with_seq(3, &basic_seq, 0, None);
-        let mut diags = Vec::new();
-        let mut post_diags = Vec::new();
-        evaluate_complex_colysis_ph_diagnostics(
-            &[c1, c2, c3],
-            ComplexStoichiometryKind::Heteromer,
-            &mut diags,
-            &mut post_diags,
-        );
-        let conflict = diags
-            .iter()
-            .find(|d| d.code == AuditDiagnosticCode::ComplexBufferPhConflict)
-            .expect("crashing covalent pair must emit COMPLEX_BUFFER_PH_CONFLICT");
-        assert_eq!(
-            conflict.chain_ids,
-            vec![1, 2],
-            "Crashed covalent species must expand all constituent chain IDs"
-        );
-    }
-
-    #[test]
-    fn covalent_curve_summation_fails_closed_on_corrupted_or_zero_cancelled_curve() {
-        let a = IsoelectricBufferAuditDto {
-            charge_curve_ph55_95: Some([1.0; 17]),
-            ..IsoelectricBufferAuditDto::default()
-        };
-        let b = IsoelectricBufferAuditDto {
-            charge_curve_ph55_95: Some([-1.0; 17]),
-            ..IsoelectricBufferAuditDto::default()
-        };
-        assert!(
-            try_sum_covalent_group_audit(&[a, b]).is_none(),
-            "Exact zero-cancelled curve must fail closed"
-        );
-
-        let mut curve = [1.0; 17];
-        curve[8] = f32::NAN;
-        let nan_audit = IsoelectricBufferAuditDto {
-            charge_curve_ph55_95: Some(curve),
-            ..IsoelectricBufferAuditDto::default()
-        };
-        assert!(
-            try_sum_covalent_group_audit(&[a, nan_audit]).is_none(),
-            "Non-finite curve must fail closed"
-        );
-    }
 }

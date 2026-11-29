@@ -636,7 +636,7 @@ fn rw20_multidomain_secondary_violation_stamps_domain_attribution_and_surfaces_p
 }
 
 #[test]
-fn rw20_coherence_rules_23_and_24_detect_every_invalid_scope_and_attribution() {
+fn rw20_coherence_rule38_detects_out_of_bounds_fitness_and_violation_spans() {
     let mut chain = crate::diagnostics::test_stub_chain(1, "P53", 393);
     chain.cluster_id = Some(41304);
     let mut rep = ConstructAuditReportDto {
@@ -676,60 +676,22 @@ fn rw20_coherence_rules_23_and_24_detect_every_invalid_scope_and_attribution() {
     });
     assert!(check_report_coherence(&rep).is_empty());
 
-    // Rule 23a: unscored position overlaps scored_span
-    rep.chains[0]
-        .construct_fitness
-        .as_mut()
-        .expect("fit")
-        .unscored_out_of_domain_positions = vec![cpos(175)];
-    assert!(
-        check_report_coherence(&rep)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::FitnessScopeInvalid)
-    );
-
-    // Rule 23b: coverage > 100.0 / non-finite / scored_span > seq_len
+    // Rule 38: out-of-bounds DomainScoped scored_span + violation query_pos_1based > seq_len
     rep.chains[0].construct_fitness = Some(ConstructFitnessSummary {
         fitness_scope: Some(FitnessScope::DomainScoped {
             scored_span: cspan(94, 500),
-            cargo_coverage_pct: f32::NAN,
+            cargo_coverage_pct: 60.8,
         }),
         unscored_out_of_domain_positions: Vec::new(),
         ..ConstructFitnessSummary::default()
     });
-    let r23b = check_report_coherence(&rep);
-    assert!(
-        r23b.iter()
-            .filter(|v| v.kind == CoherenceViolationKind::FitnessScopeInvalid)
-            .count()
-            >= 2
-    );
-
-    // Rule 23c: WholeCargo with non-empty unscored positions
-    rep.chains[0].construct_fitness = Some(ConstructFitnessSummary {
-        fitness_scope: Some(FitnessScope::WholeCargo),
-        unscored_out_of_domain_positions: vec![cpos(10)],
-        ..ConstructFitnessSummary::default()
-    });
-    assert!(
-        check_report_coherence(&rep)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::FitnessScopeInvalid)
-    );
-
-    // Clear fitness, test Rule 24 violations: empty label, primary cluster_id match, out-of-bounds pos
-    rep.chains[0].construct_fitness = None;
-    rep.chains[0].violations[0].domain_attribution = Some(DomainAttributionDto {
-        cluster_id: ClusterId::new(41304).expect("cid"),
-        label: "   ".to_owned(),
-    });
     rep.chains[0].violations[0].query_pos_1based = Some(cpos(500));
-    let r24 = check_report_coherence(&rep);
-    assert_eq!(
-        r24.iter()
-            .filter(|v| v.kind == CoherenceViolationKind::ViolationDomainAttributionInvalid)
-            .count(),
-        3,
-        "expected all 3 Rule 24 defects (empty label, primary cid match, query_pos > seq_len): {r24:?}"
+    let r38 = check_report_coherence(&rep);
+    assert!(
+        r38.iter()
+            .filter(|v| v.kind == CoherenceViolationKind::InvalidCoordinateSpan)
+            .count()
+            >= 2,
+        "expected Rule 38 to catch both scored_span > seq_len and query_pos > seq_len: {r38:?}"
     );
 }

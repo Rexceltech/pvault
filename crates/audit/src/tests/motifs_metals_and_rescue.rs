@@ -1,5 +1,5 @@
 use super::super::chain_eval::ContextualMotifContext;
-use super::super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
+use super::super::diagnostics::{AuditedSlice, emit_slice_diagnostics};
 use super::super::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };
@@ -963,7 +963,7 @@ fn build_test_multimer_cytosolic_diags(
         &chain.domains,
         chain.inter_domain_linkers.clone(),
     );
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain,
         vault_name: None,
         execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
@@ -988,9 +988,11 @@ fn build_test_multimer_cytosolic_diags(
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        is_cropped_slice: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         raw_membrane_n_term_topology:
             pvault_core::biophysics::MembraneNTermTopology::CytosolicInside,
         selenocysteine_positions: &[],
@@ -1043,8 +1045,13 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
     let mut multi_diags = build_test_multimer_cytosolic_diags(&rep.chains[0]);
     multi_diags.extend(build_test_multimer_cytosolic_diags(&rep.chains[1]));
     let mut multi_post_diags = Vec::new();
+    let multi_summaries: Vec<_> = rep
+        .chains
+        .iter()
+        .map(super::fixtures::summary_from_test_chain)
+        .collect();
     crate::diagnostics::complex_buffer::evaluate_complex_colysis_ph_diagnostics(
-        &rep.chains,
+        &multi_summaries,
         crate::chain_eval::ComplexStoichiometryKind::Heteromer,
         &mut multi_diags,
         &mut multi_post_diags,

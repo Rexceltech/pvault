@@ -1,21 +1,27 @@
-use crate::coherence::*;
-use crate::diagnostics::AuditDiagnosticCode;
-use crate::dto::{
-    AuditIssueDto, AuditIssueSeverity, ChainPassedChecksDto, ChainViabilityDto,
-    ConstructAuditReportDto, ConstructDiagnosticItemDto, ConstructDomainSource,
-    DiagnosticActionKind, PdbSubunitMappingDto, SharedPdbAssemblyDto,
-    SynthesizedConstructVariantDto,
+use crate::chain_eval::{
+    ChainAuditExecutionMode, ChainBiologyClass, ChainTopologyClass, CladeEvalOutcome,
+    ComplexStoichiometryKind, FitnessEvalOutcome, IgBiologyClass, LinkerEvalOutcome,
+    RescueTrackOutcome, ResolvedSignalPeptide, SurfaceCysEval,
 };
+use crate::coherence::*;
+use crate::diagnostics::{
+    AuditDiagnosticCode, AuditSuiteRequestFlags, AuditedSlice, OneDDiagnosticsContext,
+    OrthologComplexContext, SliceKind, emit_slice_diagnostics,
+};
+use crate::dto::{
+    AuditChecksSummaryDto, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext,
+    ChainPassedChecksDto, ChainViabilityDto, ConstructAuditReportDto, ConstructDiagnosticItemDto,
+    ConstructDomainSource, DiagnosticActionKind, PdbSubunitMappingDto, PostCropDeltaDto,
+    SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
+};
+use crate::terminal_arch::TerminalArchitecture;
 use pvault_core::biophysics::{
     CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    ConstructDiagnosticSeverity, ConstructPreFlightStatus, DetectedTerminalTagDto,
-    InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, LinkerClass, TagTerminus,
+    ConstructPreFlightStatus, DetectedTerminalTagDto, IsoelectricBufferAuditDto,
+    MembraneNTermTopology, SignalPeptideProvenance, SolubleCoreCropDto, TagTerminus,
     TerminalBoundaryCapAuditDto, TerminalTagKind, compute_soluble_core_crop,
 };
-use pvault_core::epistasis::{
-    DmsDoubleMutantEntry, DmsSingleMutantEntry, DmsWindowTarget, WindowedDmsReport,
-};
-use pvault_core::types::{CentroidCol1, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
+use pvault_core::types::{ConstructPos1, ConstructSpan1, FrameMaskRef, PolypeptideSlice, Residue};
 use pvault_query::service::ConstructRescueReportDto;
 
 fn span(s: u16, e: u16) -> ConstructSpan1 {
@@ -107,6 +113,10 @@ fn make_variant(
     }
 }
 
+fn sync_counts(rep: &mut ConstructAuditReportDto) {
+    crate::fasta_input::recompute_normalized_report_counts_and_sort(rep);
+}
+
 fn single_chain_report(chain: ChainViabilityDto) -> ConstructAuditReportDto {
     ConstructAuditReportDto {
         intent: ConstructCompartmentIntent::Cytosolic,
@@ -129,10 +139,13 @@ fn push_chain_pass(rep: &mut ConstructAuditReportDto, chain_id: u32, code: Audit
             codes: vec![code],
         });
     }
+    sync_counts(rep);
 }
 
 #[test]
 fn empty_and_clean_reports_produce_zero_violations() {
+    assert_eq!(core::mem::size_of::<CoherenceViolationKind>(), 1);
+    assert_eq!(core::mem::size_of::<Option<CoherenceViolationKind>>(), 1);
     assert!(check_report_coherence(&ConstructAuditReportDto::default()).is_empty());
 
     let mut chain = minimal_chain(1);
@@ -141,14 +154,6 @@ fn empty_and_clean_reports_produce_zero_violations() {
         terminus: TagTerminus::NTerm,
         span: span(1, 8),
     }];
-    chain.inter_domain_linkers.push(InterDomainLinkerAuditDto {
-        span: span(45, 54),
-        sequence: "GGGGSGGGGS".to_owned(),
-        linker_class: LinkerClass::FlexibleGs,
-        protease_liability: None,
-        end_to_end_distance_a: None,
-        is_geometrically_strained: false,
-    });
     chain
         .recommended_variants
         .push(make_variant("wt_cropped_core", 5.5, -4.0));
@@ -157,36 +162,8 @@ fn empty_and_clean_reports_produce_zero_violations() {
         .push(make_variant("pross_conservative", 5.2, -5.0));
 
     let mut rep = single_chain_report(chain);
-    push_chain_pass(
-        &mut rep,
-        1,
-        AuditDiagnosticCode::RetainedAffinityTagDetected,
-    );
     push_chain_pass(&mut rep, 1, AuditDiagnosticCode::InterDomainLinkerPass);
     assert!(check_report_coherence(&rep).is_empty());
-}
-
-#[test]
-fn rule1_retained_affinity_tag_only_signal_peptide() {
-    let mut chain = minimal_chain(1);
-    chain.cleavage_profile.as_mut().expect("cp").detected_tags = vec![DetectedTerminalTagDto {
-        kind: TerminalTagKind::SignalPeptide,
-        terminus: TagTerminus::NTerm,
-        span: span(1, 20),
-    }];
-    let mut rep = single_chain_report(chain);
-    push_chain_pass(
-        &mut rep,
-        1,
-        AuditDiagnosticCode::RetainedAffinityTagDetected,
-    );
-    let v = check_report_coherence(&rep);
-    assert_eq!(v.len(), 1);
-    assert_eq!(
-        v[0].kind,
-        CoherenceViolationKind::RetainedAffinityTagOnlySignalPeptide
-    );
-    assert_eq!(v[0].chain_id, Some(1));
 }
 
 #[test]
@@ -236,6 +213,7 @@ fn rule2_compartment_conflict_error_with_verified_co_complex_positive_and_negati
         }],
         ..ConstructAuditReportDto::default()
     };
+    sync_counts(&mut rep_pos);
     let v_pos = check_report_coherence(&rep_pos);
     assert_eq!(v_pos.len(), 1);
     assert_eq!(
@@ -251,7 +229,7 @@ fn rule2_compartment_conflict_error_with_verified_co_complex_positive_and_negati
     );
 
     // Negative (b): 3-chain partial same-compartment sub-assembly (1 intra + 3 intra in PDB, 2 extra excluded)
-    let rep_partial_same = ConstructAuditReportDto {
+    let mut rep_partial_same = ConstructAuditReportDto {
         chains: vec![c1, c2, c3],
         issues: vec![conflict_diag],
         shared_pdb_assemblies: vec![SharedPdbAssemblyDto {
@@ -280,141 +258,11 @@ fn rule2_compartment_conflict_error_with_verified_co_complex_positive_and_negati
         }],
         ..ConstructAuditReportDto::default()
     };
+    sync_counts(&mut rep_partial_same);
     assert!(
         check_report_coherence(&rep_partial_same).is_empty(),
         "same-compartment intra+intra PDB sub-assembly must not falsely flag conflict with secreted chain #2"
     );
-}
-
-#[test]
-fn rule3_pross_pass_on_membrane_omp_covers_pass_info_and_active_mutations() {
-    // Case A: Cytosolic OMP + PROSS_SERP_RESCUE_NONE_NEEDED (Pass)
-    let chain = minimal_chain(1);
-    let mut rep_a = single_chain_report(chain.clone());
-    rep_a.issues.push(AuditIssueDto::for_chain(
-        1,
-        AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::TopologyAndIntent,
-        None,
-        AuditDiagnosticCode::OmpBetaBarrelInCytosolic,
-        "OMP in cytosolic".to_owned(),
-    ));
-    push_chain_pass(
-        &mut rep_a,
-        1,
-        AuditDiagnosticCode::ProssSerpRescueNoneNeeded,
-    );
-    let v_a = check_report_coherence(&rep_a);
-    assert_eq!(v_a.len(), 1);
-    assert_eq!(v_a[0].kind, CoherenceViolationKind::ProssPassOnMembraneOmp);
-
-    // Case B: Membrane OMP_BETA_BARREL_TOPOLOGY_CONFIRMED + PROSS_RESCUE_NONE_NEEDED (Info)
-    let mut chain_b = chain;
-    chain_b.protein_sol_score = None;
-    let mut rep_b = single_chain_report(chain_b);
-    rep_b.intent = ConstructCompartmentIntent::Membrane;
-    push_chain_pass(
-        &mut rep_b,
-        1,
-        AuditDiagnosticCode::OmpBetaBarrelTopologyConfirmed,
-    );
-    rep_b.issues.push(AuditIssueDto::for_chain(
-        1,
-        AuditIssueSeverity::Info,
-        ConstructDiagnosticCategory::EvolutionaryEpistasis,
-        None,
-        AuditDiagnosticCode::ProssRescueNoneNeeded,
-        "PROSS none needed".to_owned(),
-    ));
-    let v_b = check_report_coherence(&rep_b);
-    assert_eq!(v_b.len(), 1);
-    assert_eq!(v_b[0].kind, CoherenceViolationKind::ProssPassOnMembraneOmp);
-
-    // Case C: Secreted OMP + active pross_rescue_mutations
-    let mut chain_c = minimal_chain(1);
-    chain_c.protein_sol_score = None;
-    chain_c.construct_rescue = Some(ConstructRescueReportDto {
-        pross_rescue_mutations: vec![pvault_3d::ProssRescueMutationDto {
-            position_1based: pos(40),
-            wt_aa: 'L',
-            target_aa: 'E',
-            wt_sap_8a: 0.42,
-            predicted_delta_sap_8a: -0.35,
-            pssm_log2_odds: Some(1.2),
-            homolog_freq_pct: Some(35),
-            shannon_entropy_bits: Some(1.8),
-            mpnn_ddg_log_odds: None,
-        }],
-        serp_patches: Vec::new(),
-        pross_rescue_source: None,
-        rescue_note: None,
-    });
-    let mut rep_c = single_chain_report(chain_c);
-    rep_c.issues.push(AuditIssueDto::for_chain(
-        1,
-        AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::TopologyAndIntent,
-        None,
-        AuditDiagnosticCode::OmpBetaBarrelInSecreted,
-        "OMP in secreted".to_owned(),
-    ));
-    let v_c = check_report_coherence(&rep_c);
-    assert_eq!(v_c.len(), 1);
-    assert_eq!(v_c[0].kind, CoherenceViolationKind::ProssPassOnMembraneOmp);
-}
-
-#[test]
-fn rule4_uncaught_internal_tag_protease_ignores_unrelated_endogenous_sea() {
-    let mut chain = minimal_chain(1);
-    chain.cleavage_profile.as_mut().expect("cp").protease_site = Some("TEV (ENLYFQ↓X)".to_owned());
-    chain.liability_motifs = vec![
-        "@tev_protease (TEV Protease Cleavage Site [62..=68])".to_owned(),
-        "@sea_autoproteolysis (SEA-Domain Autoproteolysis [88..=92])".to_owned(),
-    ];
-    let mut rep = single_chain_report(chain);
-    push_chain_pass(&mut rep, 1, AuditDiagnosticCode::CleavableTagDetected);
-    // Unrelated SEA endogenous autoproteolysis warning must NOT mask uncaught internal TEV site!
-    rep.issues.push(AuditIssueDto::for_chain(
-        1,
-        AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::CleavageAndTermini,
-        Some(span(88, 92)),
-        AuditDiagnosticCode::EndogenousProteaseCleavageSite,
-        "1 internal autoproteolytic processing motif(s) detected: @sea_autoproteolysis (SEA-Domain Autoproteolysis [88..=92])."
-            .to_owned(),
-    ));
-    let v = check_report_coherence(&rep);
-    assert_eq!(v.len(), 1);
-    assert_eq!(
-        v[0].kind,
-        CoherenceViolationKind::UncaughtInternalTagProtease
-    );
-
-    // Once ENDOGENOUS_PROTEASE_CLEAVAGE_SITE cites @tev_protease, violation clears.
-    rep.issues[0].message =
-        "1 internal protease motif detected: @tev_protease (TEV [62..=68]).".to_owned();
-    assert!(check_report_coherence(&rep).is_empty());
-
-    // Also verifies HRV-3C (@hrv3c_prescission) and Thrombin (@thrombin_site).
-    for (prot_site, motif) in [
-        (
-            "HRV-3C (LEVLFQ↓GP)",
-            "@hrv3c_prescission (HRV-3C [45..=52])",
-        ),
-        ("Thrombin (LVPR↓GS)", "@thrombin_site (Thrombin [50..=55])"),
-    ] {
-        let mut ch = minimal_chain(1);
-        ch.cleavage_profile.as_mut().expect("cp").protease_site = Some(prot_site.to_owned());
-        ch.liability_motifs = vec![motif.to_owned()];
-        let mut r = single_chain_report(ch);
-        push_chain_pass(&mut r, 1, AuditDiagnosticCode::CleavableTagDetected);
-        let res = check_report_coherence(&r);
-        assert_eq!(res.len(), 1, "expected violation for {prot_site} / {motif}");
-        assert_eq!(
-            res[0].kind,
-            CoherenceViolationKind::UncaughtInternalTagProtease
-        );
-    }
 }
 
 #[test]
@@ -458,134 +306,6 @@ fn rule5_synthesized_variant_induces_isoelectric_crash_positive_and_already_cras
 }
 
 #[test]
-fn rule6_linker_pass_on_hydrophobic_collapse() {
-    let mut chain = minimal_chain(1);
-    chain.inter_domain_linkers.push(InterDomainLinkerAuditDto {
-        span: span(40, 49),
-        sequence: "VLVLGSLVLI".to_owned(),
-        linker_class: LinkerClass::HydrophobicCollapseRisk,
-        protease_liability: None,
-        end_to_end_distance_a: None,
-        is_geometrically_strained: false,
-    });
-    // Span-exact raw pre-finalization check
-    let raw_pass = ConstructDiagnosticItemDto::for_chain(
-        &chain,
-        ConstructDiagnosticSeverity::Pass,
-        ConstructDiagnosticCategory::CleavageAndTermini,
-        Some(span(40, 49)),
-        AuditDiagnosticCode::InterDomainLinkerPass,
-        "Inter-domain linker pass".to_owned(),
-    );
-    let raw_v = check_raw_linker_pass_on_hydrophobic_collapse(&[chain.clone()], &[raw_pass]);
-    assert_eq!(raw_v.len(), 1);
-    assert_eq!(
-        raw_v[0].kind,
-        CoherenceViolationKind::LinkerPassOnHydrophobicCollapse
-    );
-
-    // Normalized wire check: catches both missing liability issue and spurious chain pass
-    let mut rep = single_chain_report(chain);
-    push_chain_pass(&mut rep, 1, AuditDiagnosticCode::InterDomainLinkerPass);
-    let v = check_report_coherence(&rep);
-    assert!(!v.is_empty());
-    assert!(
-        v.iter()
-            .all(|x| x.kind == CoherenceViolationKind::LinkerPassOnHydrophobicCollapse)
-    );
-}
-
-#[test]
-fn rule7_n_degron_hrv3c_contradiction() {
-    let mut chain = minimal_chain(1);
-    chain.protein_sol_score = None;
-    let mut rep = single_chain_report(chain);
-    rep.host = pvault_core::biophysics::ExpressionHost::Mammalian;
-    rep.issues.push(
-        AuditIssueDto::for_chain(
-            1,
-            AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            Some(span(1, 2)),
-            AuditDiagnosticCode::NDegronHalfLifeRisk,
-            "Uninitiated cropped insert begins with destabilizing residue; prepend Met-Gly or use TEV/HRV-3C."
-                .to_owned(),
-        )
-        .with_remediation(
-            "Use TEV (ENLYFQ|G) leaving a stabilizing Gly scar (avoid HRV-3C, which leaves a Gly-Pro GID4 Pro/N-degron).",
-        ),
-    );
-    let v = check_report_coherence(&rep);
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0].kind, CoherenceViolationKind::NDegronHrv3cContradiction);
-}
-
-#[test]
-fn rule8_dms_scored_inside_stripped_tag_covers_singles_and_doubles() {
-    let mut chain = minimal_chain(1);
-    let cp = chain.cleavage_profile.as_mut().expect("cp");
-    cp.cleavage_pos = Some(pos(14));
-    cp.mature_span = Some(span(15, 120));
-    let mut rep = single_chain_report(chain);
-    rep.dms_window = Some(WindowedDmsReport {
-        target: DmsWindowTarget::Construct { span: span(1, 25) },
-        centroid_span: None,
-        window_cols: 10,
-        evaluated_single_mutants: 1,
-        evaluated_double_mutants: 1,
-        mutable_columns_count: 10,
-        locked_columns_count: 0,
-        locked_columns_hex: Some(String::new()),
-        fitness_source: None,
-        top_single_mutants: vec![DmsSingleMutantEntry {
-            rank: 1,
-            centroid_col: Some(CentroidCol1::new(5).expect("col")),
-            construct_pos: Some(pos(10)),
-            wt_aa: 'H',
-            mut_aa: 'A',
-            mutation_code: "H10A".to_owned(),
-            composite_score: 0.5,
-            delta_log_odds: 0.5,
-            epistatic_penalty: 0.0,
-            ultraconserved: false,
-        }],
-        top_double_mutants: vec![DmsDoubleMutantEntry {
-            rank: 1,
-            centroid_col_i: CentroidCol1::new(5).expect("col"),
-            construct_pos_i: Some(pos(12)),
-            wt_i: 'Q',
-            mut_i: 'G',
-            centroid_col_j: CentroidCol1::new(18).expect("col"),
-            construct_pos_j: Some(pos(20)),
-            wt_j: 'A',
-            mut_j: 'V',
-            mutation_code: "Q12G+A20V".to_owned(),
-            composite_score: 0.7,
-            delta_log_odds: 0.6,
-            epistatic_synergy: 0.1,
-            mutual_info_apc_bits: 0.25,
-        }],
-    });
-
-    let v = check_report_coherence(&rep);
-    assert_eq!(
-        v.len(),
-        2,
-        "must flag both offending single and double mutants: {v:?}"
-    );
-    assert!(
-        v.iter()
-            .all(|x| x.kind == CoherenceViolationKind::DmsScoredInsideStrippedTag)
-    );
-
-    // Moving all positions inside mature_span (15..=120) clears violations.
-    let dms = rep.dms_window.as_mut().expect("dms");
-    dms.top_single_mutants[0].construct_pos = Some(pos(15));
-    dms.top_double_mutants[0].construct_pos_i = Some(pos(16));
-    assert!(check_report_coherence(&rep).is_empty());
-}
-
-#[test]
 fn rule9_strip_signal_exceeds_cleavage_pos_positive_and_negative() {
     let mut chain = minimal_chain(1);
     chain.seq_len = 154;
@@ -608,6 +328,7 @@ fn rule9_strip_signal_exceeds_cleavage_pos_positive_and_negative() {
         )
         .with_action(DiagnosticActionKind::StripSignal, "30:154"),
     );
+    sync_counts(&mut rep);
     let v = check_report_coherence(&rep);
     assert_eq!(v.len(), 1);
     assert_eq!(
@@ -628,6 +349,7 @@ fn rule9_strip_signal_exceeds_cleavage_pos_positive_and_negative() {
         )
         .with_action(DiagnosticActionKind::StripSignal, "27:154"),
     );
+    sync_counts(&mut rep_cyto);
     let v_cyto = check_report_coherence(&rep_cyto);
     assert_eq!(v_cyto.len(), 1);
     assert_eq!(
@@ -647,7 +369,6 @@ fn rule9_strip_signal_exceeds_cleavage_pos_positive_and_negative() {
 #[test]
 fn rule10_crop_bisects_intact_domain_positive_negative_and_whole_precursor_sp() {
     use crate::dto::ConstructDomainSpanDto;
-    use pvault_core::biophysics::SolubleCoreCropDto;
 
     // Positive: CYP3A4 PF00067 (38..=493) sliced at 242..=503 (excises 204 aa).
     let mut cyp = minimal_chain(1);
@@ -757,9 +478,7 @@ fn rule10_crop_bisects_intact_domain_positive_negative_and_whole_precursor_sp() 
 
 #[test]
 fn rule11_crop_leaves_all_idr_positive_and_negative() {
-    use pvault_core::biophysics::{
-        DisorderSpanProvenance, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
-    };
+    use pvault_core::biophysics::{DisorderSpanProvenance, TopologySpanDto, TopologySpanKind};
 
     // Positive: 100%-IDR chain (Tau-like) cropped to 244..=372 while full chain is IDR.
     let mut tau = minimal_chain(1);
@@ -1004,109 +723,7 @@ fn rule12_serp_trevino_guard_window_hydrophobic_and_summary_abstention() {
 }
 
 #[test]
-fn rule13_solubility_low_warning_with_enhancer_tag_positive_negative_and_post_crop_scoping() {
-    use crate::dto::{AuditChecksSummaryDto, PostCropDeltaDto};
-    use pvault_core::biophysics::{
-        CleavageMatureProfileDto, DetectedTerminalTagDto, SolubleCoreCropDto, TagTerminus,
-        TerminalTagKind,
-    };
-
-    let mk_crop = |rec: ConstructSpan1| SolubleCoreCropDto {
-        recommended_span: Some(rec),
-        crop_applied: true,
-        trimmed_n_term_residues: rec.start_1based() - 1,
-        trimmed_c_term_residues: 450 - rec.end_1based(),
-        signal_peptide_cleavage_pos: None,
-        topology_spans: Vec::new(),
-        rationale: Vec::new(),
-        removed_functional_motifs: Vec::new(),
-    };
-    let mk_enhancer_chain = |rec_span: Option<ConstructSpan1>| {
-        let mut ch = minimal_chain(1);
-        ch.seq_len = 450;
-        ch.cleavage_profile = Some(CleavageMatureProfileDto {
-            detected_tags: vec![DetectedTerminalTagDto {
-                kind: TerminalTagKind::Mbp,
-                terminus: TagTerminus::NTerm,
-                span: span(1, 200),
-            }],
-            ..CleavageMatureProfileDto::default()
-        });
-        ch.soluble_core_crop = rec_span.map(mk_crop);
-        ch
-    };
-    let mk_sol_issue = |sev: AuditIssueSeverity, rem: &str| {
-        AuditIssueDto::for_chain(
-            1,
-            sev,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            None,
-            AuditDiagnosticCode::CytosolicExpressionSolubilityLow,
-            "Low predicted solubility".to_owned(),
-        )
-        .with_remediation(rem)
-    };
-
-    // 1. Positive: Warning on raw report when MBP enhancer is attached -> violation.
-    let mut rep_warn = single_chain_report(mk_enhancer_chain(None));
-    rep_warn.issues.push(mk_sol_issue(
-        AuditIssueSeverity::Warning,
-        "Post-cleavage precipitation risk after MBP removal.",
-    ));
-    let v1 = check_report_coherence(&rep_warn);
-    assert_eq!(v1.len(), 1);
-    assert_eq!(
-        v1[0].kind,
-        CoherenceViolationKind::SolubilityLowWarningWithEnhancerTag
-    );
-
-    // 2. Positive: Info severity with stale "Fuse to an N-terminal solubility enhancer" remediation -> violation.
-    let mut rep_stale = single_chain_report(mk_enhancer_chain(None));
-    rep_stale.issues.push(mk_sol_issue(
-        AuditIssueSeverity::Info,
-        "Fuse to an N-terminal solubility enhancer (His6-MBP).",
-    ));
-    assert_eq!(
-        check_report_coherence(&rep_stale)[0].kind,
-        CoherenceViolationKind::SolubilityLowWarningWithEnhancerTag
-    );
-
-    // 3. Negative: Info severity + post-cleavage remediation passes cleanly.
-    let mut rep_ok = single_chain_report(mk_enhancer_chain(None));
-    rep_ok.issues.push(mk_sol_issue(
-        AuditIssueSeverity::Info,
-        "Monitor post-cleavage precipitation after MBP removal.",
-    ));
-    assert!(check_report_coherence(&rep_ok).is_empty());
-
-    // 4. Post-crop scoping: when crop EXCISES MBP (`221..=450`), Warning in `post_crop` is VALID.
-    let mut rep_excised = single_chain_report(mk_enhancer_chain(Some(span(221, 450))));
-    rep_excised.post_crop = Some(PostCropDeltaDto {
-        issues: vec![mk_sol_issue(AuditIssueSeverity::Warning, "Excised MBP.")],
-        resolved_codes: Vec::new(),
-        checks: AuditChecksSummaryDto::default(),
-        evaluated_chain_ids: vec![1],
-    });
-    assert!(check_report_coherence(&rep_excised).is_empty());
-
-    // 5. Post-crop scoping: when crop RETAINS MBP (`1..=435`), Warning in `post_crop` MUST FAIL.
-    let mut rep_retained = single_chain_report(mk_enhancer_chain(Some(span(1, 435))));
-    rep_retained.post_crop = Some(PostCropDeltaDto {
-        issues: vec![mk_sol_issue(AuditIssueSeverity::Warning, "Retained MBP.")],
-        resolved_codes: Vec::new(),
-        checks: AuditChecksSummaryDto::default(),
-        evaluated_chain_ids: vec![1],
-    });
-    assert_eq!(
-        check_report_coherence(&rep_retained)[0].kind,
-        CoherenceViolationKind::SolubilityLowWarningWithEnhancerTag
-    );
-}
-
-#[test]
 fn rule14_crop_span_frame_accounting_mismatch_positive_and_negative() {
-    use pvault_core::biophysics::SolubleCoreCropDto;
-
     // 1. Positive: silent tag deletion (`recommended_span: 227..=435`, `trimmed_n: 0`, `trimmed_c: 15`, `seq_len: 450`).
     let mut ch = minimal_chain(1);
     ch.seq_len = 450;
@@ -1154,327 +771,364 @@ fn rule14_crop_span_frame_accounting_mismatch_positive_and_negative() {
     );
 }
 
-#[test]
-fn rule15_free_dithiol_on_occupied_3d_cys_positive_and_negative() {
-    use crate::dto::ChainSurfaceAuditDto;
-    use pvault_3d::DisulfideCysPairDto;
-
-    let make_sa = |pairs: Vec<DisulfideCysPairDto>, metals: Vec<ConstructPos1>| {
-        let pair_count = u16::try_from(pairs.len()).unwrap_or(0);
-        ChainSurfaceAuditDto {
-            max_sap_8a: 0.0,
-            folded_surface_residues_count: 100,
-            disulfide_pairs: pairs,
-            disulfide_pairs_total_count: pair_count,
-            interchain_disulfide_cysteines_count: 0,
-            exposed_free_cysteines: Vec::new(),
-            exposed_free_cysteines_total_count: 0,
-            buried_free_cysteines_count: 0,
-            metal_coordinated_cysteines_count: u16::try_from(metals.len()).unwrap_or(0),
-            metal_coordinated_residues: metals,
-            protected_interface_residues_count: 0,
-            template_accession: None,
-            template_source: None,
-            template_coverage_pct: None,
-            projected_domains: Vec::new(),
-        }
-    };
-
-    // 1. Positive (disulfide-occupied endpoints 187 & 190 -> violation)
-    let mut ch_ss = minimal_chain(1);
-    ch_ss.seq_len = 220;
-    ch_ss.liability_motifs = vec!["@free_dithiol_cx2c (Free Dithiol CxxC [187..=190])".to_owned()];
-    ch_ss.surface_audit = Some(make_sa(
-        vec![
-            DisulfideCysPairDto {
-                res_i_1based: ConstructPos1::new(187).expect("pos"),
-                res_j_1based: ConstructPos1::new(201).expect("pos"),
-                cb_distance_a: 3.9,
-                ca_distance_a: 5.5,
-            },
-            DisulfideCysPairDto {
-                res_i_1based: ConstructPos1::new(190).expect("pos"),
-                res_j_1based: ConstructPos1::new(210).expect("pos"),
-                cb_distance_a: 4.0,
-                ca_distance_a: 5.6,
-            },
-        ],
-        Vec::new(),
-    ));
-    let v_ss = check_report_coherence(&single_chain_report(ch_ss));
-    assert_eq!(v_ss.len(), 1);
-    assert_eq!(
-        v_ss[0].kind,
-        CoherenceViolationKind::FreeDithiolOnOccupied3dCys
-    );
-
-    // 2. Positive (metal-coordinated endpoints 48 & 51 -> violation)
-    let mut ch_met = minimal_chain(1);
-    ch_met.liability_motifs = vec!["@free_dithiol_cx2c (Free Dithiol CxxC [48..=51])".to_owned()];
-    ch_met.surface_audit = Some(make_sa(
-        Vec::new(),
-        vec![
-            ConstructPos1::new(48).expect("pos"),
-            ConstructPos1::new(51).expect("pos"),
-        ],
-    ));
-    let v_met = check_report_coherence(&single_chain_report(ch_met));
-    assert_eq!(v_met.len(), 1);
-    assert_eq!(
-        v_met[0].kind,
-        CoherenceViolationKind::FreeDithiolOnOccupied3dCys
-    );
-
-    // 3. Negative (only one endpoint occupied -> genuinely free dithiol half, allowed)
-    let mut ch_half = minimal_chain(1);
-    ch_half.liability_motifs = vec!["@free_dithiol_cx2c (Free Dithiol CxxC [48..=51])".to_owned()];
-    ch_half.surface_audit = Some(make_sa(
-        Vec::new(),
-        vec![ConstructPos1::new(48).expect("pos")],
-    ));
-    assert!(check_report_coherence(&single_chain_report(ch_half)).is_empty());
-}
+// ============================================================================
+// Wave 4 Consolidated End-to-End Wire-Contract Invariants (Rules 37-40)
+// ============================================================================
 
 #[test]
-fn rule16_dms_mutant_on_locked_column_construct_and_centroid() {
-    use pvault_core::epistasis::{
-        DmsDoubleMutantEntry, DmsSingleMutantEntry, DmsWindowTarget, WindowedDmsReport,
-    };
-    use pvault_core::types::{CentroidCol1, CentroidColSpan1};
-
-    // Construct frame: span 10..=15, bit 2 (pos 12) locked (`0x4`).
+fn rule37_status_and_severity_count_consistency_including_summary_mode() {
     let mut rep = single_chain_report(minimal_chain(1));
-    rep.dms_window = Some(WindowedDmsReport {
-        target: DmsWindowTarget::Construct { span: span(10, 15) },
-        centroid_span: CentroidColSpan1::from_raw_1based(10, 15),
-        window_cols: 6,
-        evaluated_single_mutants: 95,
-        evaluated_double_mutants: 0,
-        mutable_columns_count: 5,
-        locked_columns_count: 1,
-        locked_columns_hex: Some("0x0000000000000004".to_owned()),
-        top_single_mutants: vec![DmsSingleMutantEntry {
-            rank: 1,
-            centroid_col: CentroidCol1::new(12),
-            construct_pos: ConstructPos1::new(12),
-            wt_aa: 'G',
-            mut_aa: 'A',
-            mutation_code: "G12A".to_owned(),
-            composite_score: 0.5,
-            delta_log_odds: 0.5,
-            epistatic_penalty: 0.0,
-            ultraconserved: false,
-        }],
-        top_double_mutants: Vec::new(),
-        fitness_source: None,
-    });
-    let v1 = check_report_coherence(&rep);
-    assert_eq!(v1.len(), 1);
-    assert_eq!(v1[0].kind, CoherenceViolationKind::DmsMutantOnLockedColumn);
+    rep.issues.push(AuditIssueDto::for_chain(
+        1,
+        AuditIssueSeverity::Warning,
+        ConstructDiagnosticCategory::BufferAndIsoelectric,
+        None,
+        AuditDiagnosticCode::LowNetChargePh74,
+        "Low charge".to_owned(),
+    ));
+    // Desynced counts & status -> Rule 37 fires.
+    let viols = check_report_coherence(&rep);
+    assert!(
+        viols
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::ReportStatusCountMismatch),
+        "desynced warning_count / status must trigger Rule 37: {viols:?}"
+    );
 
-    // Mutable position 13 (bit 3) passes cleanly.
-    if let Some(dms) = rep.dms_window.as_mut() {
-        dms.top_single_mutants[0].construct_pos = ConstructPos1::new(13);
-        dms.top_single_mutants[0].centroid_col = CentroidCol1::new(13);
-        dms.top_single_mutants[0].mutation_code = "A13V".to_owned();
-    }
+    // Syncing counts & status clears Rule 37, including after Summary compaction.
+    sync_counts(&mut rep);
     assert!(check_report_coherence(&rep).is_empty());
 
-    // Centroid frame double mutant touching locked bit 0 (col 20) triggers violation.
-    rep.dms_window = Some(WindowedDmsReport {
-        target: DmsWindowTarget::Centroid {
-            span: CentroidColSpan1::from_raw_1based(20, 25).expect("cspan"),
-        },
-        centroid_span: CentroidColSpan1::from_raw_1based(20, 25),
-        window_cols: 6,
-        evaluated_single_mutants: 95,
-        evaluated_double_mutants: 10,
-        mutable_columns_count: 5,
-        locked_columns_count: 1,
-        locked_columns_hex: Some("0x0000000000000001".to_owned()),
-        top_single_mutants: Vec::new(),
-        top_double_mutants: vec![DmsDoubleMutantEntry {
-            rank: 1,
-            centroid_col_i: CentroidCol1::new(20).expect("col"),
-            construct_pos_i: None,
-            wt_i: 'G',
-            mut_i: 'A',
-            centroid_col_j: CentroidCol1::new(23).expect("col"),
-            construct_pos_j: None,
-            wt_j: 'L',
-            mut_j: 'V',
-            mutation_code: "G20A+L23V".to_owned(),
-            composite_score: 0.4,
-            delta_log_odds: 0.2,
-            epistatic_synergy: 0.2,
-            mutual_info_apc_bits: 0.3,
-        }],
-        fitness_source: None,
-    });
-    let v2 = check_report_coherence(&rep);
-    assert_eq!(v2.len(), 1);
-    assert_eq!(v2[0].kind, CoherenceViolationKind::DmsMutantOnLockedColumn);
-}
-
-#[test]
-fn rule17_violation_cofactor_contact_without_cofactor_positive_and_negative() {
-    use crate::dto::{
-        CofactorAnnotationDto, CofactorProvenance, ConstructColumnViolationDto,
-        ConstructDefectKind, SkippedCheckDto,
-    };
-    use pvault_core::types::{CentroidCol1, CofactorClass};
-    use pvault_query::reader::ViolationSeverityTier;
-
-    let mk_viol = |in_contact: bool| ConstructColumnViolationDto {
-        centroid_col_1based: CentroidCol1::new(17).expect("col"),
-        conserved_residue: "T".to_owned(),
-        shannon_entropy_bits: 0.3,
-        clade_occupancy: 0.98,
-        in_cofactor_contact: in_contact,
-        defect_kind: ConstructDefectKind::Substituted,
-        query_pos_1based: ConstructPos1::new(17),
-        actual_residue: Some("A".to_owned()),
-        severity_tier: ViolationSeverityTier::ConservativeWarning,
-        domain_attribution: None,
-    };
-
-    // 1. Positive: `in_cofactor_contact == true` with `cofactors: []` -> violation.
-    let mut ch = minimal_chain(1);
-    ch.violations = vec![mk_viol(true)];
-    let v1 = check_report_coherence(&single_chain_report(ch.clone()));
-    assert_eq!(v1.len(), 1);
-    assert_eq!(
-        v1[0].kind,
-        CoherenceViolationKind::ViolationCofactorContactWithoutCofactor
-    );
-
-    // 2. Negative: backed by a verified cofactor and NOT skipped -> clean.
-    ch.cofactors = vec![CofactorAnnotationDto {
-        label: "MG (Mg2+)".to_owned(),
-        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        provenance: CofactorProvenance::PdbHolo,
-        verified_3d: true,
-        chain_ids: vec![1],
-        binding_span: None,
-        bayesian_posterior: None,
-    }];
-    let mut rep = single_chain_report(ch);
-    assert!(check_report_coherence(&rep).is_empty());
-
-    // 3. Positive: `COFACTOR_CHECK_SKIPPED` present even with a cofactor entry -> violation.
-    rep.checks.skipped.push(SkippedCheckDto {
-        code: AuditDiagnosticCode::CofactorCheckSkipped,
-        chain_id: Some(1),
-        reason: "no experimental holo structure".to_owned(),
-    });
-    let v3 = check_report_coherence(&rep);
-    assert_eq!(v3.len(), 1);
-    assert_eq!(
-        v3[0].kind,
-        CoherenceViolationKind::ViolationCofactorContactWithoutCofactor
+    let mut summary_rep = rep;
+    summary_rep.chains[0].soluble_core_crop = None;
+    summary_rep.chains[0].cleavage_profile = None;
+    summary_rep.chains[0].buffer_audit = None;
+    assert!(
+        check_report_coherence(&summary_rep).is_empty(),
+        "Summary compaction must not trigger Rule 37"
     );
 }
 
 #[test]
-fn rule34_violation_outside_target_core_positive_and_negative() {
-    use crate::dto::{ConstructColumnViolationDto, ConstructDefectKind};
-    use pvault_core::types::CentroidCol1;
-    use pvault_query::reader::ViolationSeverityTier;
-
-    let mk_viol = |qpos: u16| ConstructColumnViolationDto {
-        centroid_col_1based: CentroidCol1::new(10).expect("col"),
-        conserved_residue: "G".to_owned(),
-        shannon_entropy_bits: 0.2,
-        clade_occupancy: 0.99,
-        in_cofactor_contact: false,
-        defect_kind: ConstructDefectKind::Substituted,
-        query_pos_1based: ConstructPos1::new(qpos),
-        actual_residue: Some("A".to_owned()),
-        severity_tier: ViolationSeverityTier::UltraconservedError,
-        domain_attribution: None,
-    };
-
-    let mut ch = minimal_chain(1);
-    ch.cleavage_profile.as_mut().expect("cp").target_core_span = Some(span(21, 110));
-
-    // Inside target_core_span (21..=110) -> clean.
-    ch.violations = vec![mk_viol(21), mk_viol(110)];
-    assert!(check_report_coherence(&single_chain_report(ch.clone())).is_empty());
-
-    // Pre-cleavage scar at pos 20 -> ViolationOutsideTargetCore.
-    ch.violations = vec![mk_viol(20)];
-    let v_pre = check_report_coherence(&single_chain_report(ch.clone()));
-    assert_eq!(v_pre.len(), 1);
-    assert_eq!(
-        v_pre[0].kind,
-        CoherenceViolationKind::ViolationOutsideTargetCore
-    );
-    assert_eq!(v_pre[0].chain_id, Some(1));
-
-    // C-terminal post-cleavage residue at pos 111 -> ViolationOutsideTargetCore.
-    ch.violations = vec![mk_viol(111)];
-    let v_post = check_report_coherence(&single_chain_report(ch));
-    assert_eq!(v_post.len(), 1);
-    assert_eq!(
-        v_post[0].kind,
-        CoherenceViolationKind::ViolationOutsideTargetCore
-    );
+fn rule38_invalid_coordinate_spans_across_issues_and_chains() {
+    let mut rep = single_chain_report(minimal_chain(1));
+    rep.issues.push(AuditIssueDto::for_chain(
+        1,
+        AuditIssueSeverity::Warning,
+        ConstructDiagnosticCategory::CleavageAndTermini,
+        Some(span(10, 150)), // seq_len is 120
+        AuditDiagnosticCode::BlockedProteaseCleavageSite,
+        "OOB span".to_owned(),
+    ));
+    sync_counts(&mut rep);
+    let viols = check_report_coherence(&rep);
+    assert_eq!(viols.len(), 1);
+    assert_eq!(viols[0].kind, CoherenceViolationKind::InvalidCoordinateSpan);
 }
 
 #[test]
-fn rule27_cluster_pin_exemption_only_for_user_explicit_monomer() {
-    use crate::dto::{ChainSurfaceAuditDto, ConstructNoveltyStatus};
-    use pvault_core::types::{ClusterId, StructureSource};
-
-    let mut ch = minimal_chain(1);
-    ch.header = "CAH2_WT".to_owned();
-    ch.primary_template = Some("4YWP_A".to_owned());
-    ch.surface_audit = Some(ChainSurfaceAuditDto {
-        template_accession: Some("4YWP_A".to_owned()),
-        template_source: Some(StructureSource::WwPdb),
-        ..ChainSurfaceAuditDto::default()
-    });
-    let rep = ConstructAuditReportDto {
-        intent: ConstructCompartmentIntent::Cytosolic,
-        novelty_status: ConstructNoveltyStatus::AlreadySolved,
-        shared_pdb_assemblies: vec![SharedPdbAssemblyDto {
-            pdb_id: "2FOU".to_owned(),
-            subunit_mappings: vec![PdbSubunitMappingDto {
-                query_chain_id: 1,
-                pdb_chain: "A".to_owned(),
-                template_accession: "2FOU_A".to_owned(),
-                pct_id_1d: 100,
-                cov_query: 100,
-                tm_score: 0.99,
-            }],
-            max_pct_id_1d: 100,
-            max_cov_query: 100,
-            max_tm_score: 0.99,
-        }],
-        chains: vec![ch],
+fn rule39_multimer_stoichiometry_and_buffer_consistency() {
+    let c1 = minimal_chain(1);
+    let mut c2 = minimal_chain(2);
+    c2.identical_to_chain_id = Some(99); // dangling chain reference
+    let mut rep = ConstructAuditReportDto {
+        chains: vec![c1, c2],
         ..ConstructAuditReportDto::default()
     };
-    let cid = ClusterId::new(1).expect("cid");
-
-    // Unpinned and AutoSeededForSuite MUST flag Rule 27 (SolvedPdbTemplateDrift).
-    let v_none = check_report_coherence_for_pin(&rep, crate::ClusterPin::None);
-    assert_eq!(v_none.len(), 1);
-    assert_eq!(
-        v_none[0].kind,
-        CoherenceViolationKind::SolvedPdbTemplateDrift
-    );
-
-    let v_suite = check_report_coherence_for_pin(&rep, crate::ClusterPin::AutoSeededForSuite(cid));
-    assert_eq!(v_suite.len(), 1);
-    assert_eq!(
-        v_suite[0].kind,
-        CoherenceViolationKind::SolvedPdbTemplateDrift
-    );
-
-    // UserExplicit on a monomer intentionally overrides PDB promotion -> exempt from Rule 27.
-    let v_user = check_report_coherence_for_pin(&rep, crate::ClusterPin::UserExplicit(cid));
+    let viols = check_report_coherence(&rep);
     assert!(
-        v_user.is_empty(),
-        "UserExplicit monomer pin must exempt Rule 27 (got {v_user:?})"
+        viols
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::MultimerStoichiometryOrBufferInconsistent),
+        "dangling identical_to_chain_id must trigger Rule 39: {viols:?}"
+    );
+
+    // Fix stoichiometry, then inject mutually exclusive ComplexBufferPhPass + ComplexBufferPhConflict
+    rep.chains[1].identical_to_chain_id = Some(1);
+    rep.issues.push(AuditIssueDto::for_complex(
+        AuditIssueSeverity::Warning,
+        ConstructDiagnosticCategory::BufferAndIsoelectric,
+        AuditDiagnosticCode::ComplexBufferPhConflict,
+        "Conflict".to_owned(),
+    ));
+    rep.checks
+        .passed
+        .push(AuditDiagnosticCode::ComplexBufferPhPass);
+    sync_counts(&mut rep);
+    let viols2 = check_report_coherence(&rep);
+    assert!(
+        viols2
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::MultimerStoichiometryOrBufferInconsistent),
+        "simultaneous ComplexBufferPhPass + ComplexBufferPhConflict must trigger Rule 39: {viols2:?}"
+    );
+}
+
+#[test]
+fn rule40_post_crop_parity_presence_pass_and_bare_tag_info() {
+    let mut rep = single_chain_report(minimal_chain(1));
+
+    // 1. Presence-only Pass code (InterDomainLinkerPass) leaked into resolved_codes -> FAIL.
+    rep.post_crop = Some(PostCropDeltaDto {
+        evaluated_chain_ids: vec![1],
+        resolved_codes: vec![ChainPassedChecksDto {
+            chain_id: 1,
+            codes: vec![AuditDiagnosticCode::InterDomainLinkerPass],
+        }],
+        ..PostCropDeltaDto::default()
+    });
+    let v_pass_leak = check_report_coherence(&rep);
+    assert!(
+        v_pass_leak
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::PostCropParityViolation),
+        "presence-only Pass code in resolved_codes must fail Rule 40: {v_pass_leak:?}"
+    );
+
+    // 2. Legitimate Info-severity BareTagCassette (`RetainedAffinityTagDetected`) resolved on crop -> PASS!
+    rep.issues = vec![AuditIssueDto::for_chain(
+        1,
+        AuditIssueSeverity::Info,
+        ConstructDiagnosticCategory::CleavageAndTermini,
+        Some(span(1, 8)),
+        AuditDiagnosticCode::RetainedAffinityTagDetected,
+        "Retained His6 tag".to_owned(),
+    )];
+    rep.post_crop = Some(PostCropDeltaDto {
+        evaluated_chain_ids: vec![1],
+        resolved_codes: vec![ChainPassedChecksDto {
+            chain_id: 1,
+            codes: vec![AuditDiagnosticCode::RetainedAffinityTagDetected],
+        }],
+        ..PostCropDeltaDto::default()
+    });
+    sync_counts(&mut rep);
+    assert!(
+        check_report_coherence(&rep).is_empty(),
+        "Info-severity RetainedAffinityTagDetected in raw issues may legitimately appear in resolved_codes"
+    );
+}
+
+#[test]
+fn rule40_post_crop_parity_whole_code_and_anchor_fallback() {
+    let mut rep = single_chain_report(minimal_chain(1));
+
+    // 3. Whole-code completeness (`k -> k-1` surviving identical row) -> PASS!
+    let warn_a = AuditIssueDto::for_chain(
+        1,
+        AuditIssueSeverity::Warning,
+        ConstructDiagnosticCategory::CleavageAndTermini,
+        Some(span(10, 15)),
+        AuditDiagnosticCode::BlockedProteaseCleavageSite,
+        "Site A".to_owned(),
+    );
+    let warn_b = AuditIssueDto::for_chain(
+        1,
+        AuditIssueSeverity::Warning,
+        ConstructDiagnosticCategory::CleavageAndTermini,
+        Some(span(50, 55)),
+        AuditDiagnosticCode::BlockedProteaseCleavageSite,
+        "Site B".to_owned(),
+    );
+    rep.issues = vec![warn_a.clone(), warn_b];
+    rep.post_crop = Some(PostCropDeltaDto {
+        evaluated_chain_ids: vec![1],
+        issues: vec![warn_a.clone()],
+        resolved_codes: Vec::new(),
+        checks: AuditChecksSummaryDto {
+            chain_passed: vec![ChainPassedChecksDto {
+                chain_id: 1,
+                codes: vec![AuditDiagnosticCode::BufferSolubilityPh74Pass],
+            }],
+            ..AuditChecksSummaryDto::default()
+        },
+    });
+    sync_counts(&mut rep);
+    assert!(
+        check_report_coherence(&rep).is_empty(),
+        "whole-code completeness (2 -> 1 surviving row) must pass Rule 40"
+    );
+
+    // 4. Mandatory anchor fallback with NON-EMPTY resolved_codes (e.g., SP stripped + 1 persisting warning) -> PASS!
+    let sp_warn = AuditIssueDto::for_chain(
+        1,
+        AuditIssueSeverity::Warning,
+        ConstructDiagnosticCategory::TopologyAndIntent,
+        Some(span(1, 20)),
+        AuditDiagnosticCode::SignalPeptideInCytosolic,
+        "SP in cytosolic".to_owned(),
+    );
+    rep.issues = vec![sp_warn, warn_a.clone()];
+    rep.post_crop = Some(PostCropDeltaDto {
+        evaluated_chain_ids: vec![1],
+        issues: vec![warn_a],
+        resolved_codes: vec![ChainPassedChecksDto {
+            chain_id: 1,
+            codes: vec![AuditDiagnosticCode::SignalPeptideInCytosolic],
+        }],
+        checks: AuditChecksSummaryDto::default(),
+    });
+    sync_counts(&mut rep);
+    assert!(
+        check_report_coherence(&rep).is_empty(),
+        "anchor fallback with non-empty resolved_codes and 0 post-crop checks must pass Rule 40"
+    );
+
+    // 5. Genuine duplicate row (not anchor fallback because chain_passed is non-empty, and raw_count == pc_count == 1) -> FAIL!
+    rep.post_crop
+        .as_mut()
+        .expect("pc")
+        .checks
+        .chain_passed
+        .push(ChainPassedChecksDto {
+            chain_id: 1,
+            codes: vec![AuditDiagnosticCode::BufferSolubilityPh74Pass],
+        });
+    let v_dup = check_report_coherence(&rep);
+    assert!(
+        v_dup
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::PostCropParityViolation),
+        "spurious un-deduplicated post-crop issue must fail Rule 40: {v_dup:?}"
+    );
+}
+
+// ============================================================================
+// Wave 4 Unit Tests: AuditedSlice, UnlocalizedCurated SP & ChainEvaluatedSummary
+// ============================================================================
+
+#[test]
+fn w4_unlocalized_curated_sp_preserves_native_leading_sp_in_boundary_action() {
+    let mut chain = minimal_chain(1);
+    chain.has_signal_peptide = true;
+    chain.signal_peptide_provenance = Some(SignalPeptideProvenance::Curated);
+    chain.signal_peptide_cleavage_pos = None;
+    let arch = TerminalArchitecture::from_chain(
+        &chain,
+        AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted),
+        ChainAuditExecutionMode::FullProtein,
+        ChainTopologyClass::Globular,
+        ResolvedSignalPeptide::ActiveUnlocalizedCurated,
+        SliceKind::FullConstruct,
+    );
+    assert!(
+        arch.preserves_native_leading_sp(),
+        "UnlocalizedCurated SP must preserve native leading SP in TerminalArchitecture"
+    );
+    let cropped_arch = TerminalArchitecture::from_chain(
+        &chain,
+        AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted),
+        ChainAuditExecutionMode::FullProtein,
+        ChainTopologyClass::Globular,
+        ResolvedSignalPeptide::None,
+        SliceKind::CroppedCore {
+            crop_span: span(25, 120),
+            raw_has_native_leading_sp: true,
+        },
+    );
+    assert!(cropped_arch.preserves_native_leading_sp());
+}
+
+#[test]
+fn w4_audited_slice_unified_emitter_pre_and_post_crop_set_diff() {
+    let mut raw_chain = minimal_chain(1);
+    raw_chain.has_signal_peptide = true;
+    raw_chain.signal_peptide_cleavage_pos = Some(pos(20));
+    raw_chain.signal_peptide_provenance = Some(SignalPeptideProvenance::Predicted);
+    let mut cropped_chain = minimal_chain(1);
+    cropped_chain.seq_len = 100;
+
+    let make_slice = |ch: &ChainViabilityDto,
+                      sp: ResolvedSignalPeptide,
+                      slice_kind: SliceKind|
+     -> Vec<ConstructDiagnosticItemDto> {
+        emit_slice_diagnostics(&AuditedSlice {
+            chain: ch,
+            vault_name: Some("sprot2503"),
+            execution_mode: ChainAuditExecutionMode::FullProtein,
+            policy: AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),
+            stoichiometry: ComplexStoichiometryKind::Monomer,
+            ortholog_ctx: OrthologComplexContext::MonomerOrHomomer,
+            biology: ChainBiologyClass {
+                topology: ChainTopologyClass::Globular,
+                signal_peptide: sp,
+                ig_class: IgBiologyClass::None,
+            },
+            liability_motifs: &[],
+            nglyc_sites: &[],
+            selenocysteine_positions: &[],
+            pyrrolysine_positions: &[],
+            raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+            quaternary_interface_mask: FrameMaskRef::empty(),
+            post_sp_cys_count: 0,
+            clade_outcome: &CladeEvalOutcome::NoCluster,
+            fitness_outcome: &FitnessEvalOutcome::NotApplicable,
+            pross_outcome: &RescueTrackOutcome::NotRequested,
+            serp_outcome: &RescueTrackOutcome::NotRequested,
+            surface_cys_eval: &SurfaceCysEval::Skipped,
+            domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+            linker_eval: &LinkerEvalOutcome::Unannotated,
+            crop_decision: &crate::CropDecision::NotNeeded,
+            one_d_ctx: OneDDiagnosticsContext::default(),
+            bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+            organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
+            suite_flags: AuditSuiteRequestFlags::default(),
+            slice_kind,
+        })
+    };
+
+    let raw_diags = make_slice(
+        &raw_chain,
+        ResolvedSignalPeptide::Active {
+            cleavage_pos: pos(20),
+            provenance: SignalPeptideProvenance::Predicted,
+        },
+        SliceKind::FullConstruct,
+    );
+    let post_diags = make_slice(
+        &cropped_chain,
+        ResolvedSignalPeptide::None,
+        SliceKind::CroppedCore {
+            crop_span: span(21, 120),
+            raw_has_native_leading_sp: true,
+        },
+    );
+    let diff = crate::diagnostics::dedup_post_crop_against_raw(&raw_diags, post_diags);
+    assert!(
+        diff.resolved_codes
+            .contains(&AuditDiagnosticCode::SignalPeptideInCytosolic),
+        "stripping SP in CroppedCore must resolve SIGNAL_PEPTIDE_IN_CYTOSOLIC: {:?}",
+        diff.resolved_codes
+    );
+    assert!(
+        diff.resolved_codes
+            .iter()
+            .all(|c| !c.is_presence_only_pass()),
+        "resolved_codes must never contain presence-only Pass codes (INV-W1C-2)"
+    );
+}
+
+#[test]
+fn w4_chain_evaluated_summary_copy_and_short_circuit_zero_dto_readback() {
+    let mut base = minimal_chain(1);
+    base.compartment_hints = vec!["Secreted".to_owned()];
+    base.has_signal_peptide = true;
+    let summary = super::fixtures::summary_from_test_chain(&base);
+    assert_eq!(
+        crate::multimer::classify_chain_conflict_compartment_from_summary(&summary),
+        crate::multimer::ChainConflictCompartment::PureExtracellular
+    );
+    let copy = summary.for_copy(2, "CHAIN_2_COPY".to_owned(), 1);
+    assert_eq!(copy.chain_id, 2);
+    assert_eq!(copy.identical_to_chain_id, Some(1));
+    assert_eq!(copy.compartment_hints, summary.compartment_hints);
+    assert_eq!(copy.covalent_heteromer, summary.covalent_heteromer);
+
+    let sc = crate::ChainEvaluatedSummary::short_circuit(3, "SHORT".to_owned(), None);
+    assert_eq!(sc.chain_id, 3);
+    assert!(sc.cofactors.is_empty());
+    assert_eq!(
+        sc.covalent_heteromer,
+        crate::diagnostics::complex_buffer::CovalentHeteromerEvidence::NONE
     );
 }

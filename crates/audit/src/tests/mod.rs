@@ -3,9 +3,11 @@
 mod cofactor_ssot;
 mod coherence_oracle;
 mod composite_3d_tests;
+mod consumer_diagnostics_unit;
 mod dag1_and_surface;
 mod domain_cover_and_evolution;
 mod domak_novelty_and_batch;
+mod dssp_boundary_tests;
 mod fixtures;
 mod frames_and_reviewed_hints;
 mod homomer_phase_a;

@@ -1,14 +1,13 @@
 //! Comprehensive Wave D1 P0 Remediation Regression Tests (`INV-D1-*`).
 
 use super::super::chain_eval::{ContextualMotifContext, partition_chain_motifs};
-use super::super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
+use super::super::diagnostics::{AuditedSlice, emit_slice_diagnostics};
 use super::super::*;
 use super::fixtures::*;
 use super::motifs_metals_and_rescue::build_deep_clade_w12_test_service;
 use pvault_core::biophysics::{
-    CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructPreFlightStatus,
-    IsoelectricBufferAuditDto, MembraneNTermTopology, SolubleCoreCropDto,
-    TerminalBoundaryCapAuditDto,
+    ConstructCompartmentIntent, ConstructPreFlightStatus, MembraneNTermTopology,
+    SolubleCoreCropDto, TerminalBoundaryCapAuditDto,
 };
 use pvault_core::epistasis::MutationalEffectClass;
 use pvault_core::types::{ClusterId, ModelAtomSpan1, Residue, TopologyMode};
@@ -423,63 +422,24 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
     cap.snapped_span = Some(cspan(30, 100));
     assert!(cap.has_cap_defect());
 
-    let chain = ChainViabilityDto {
-        chain_id: 1,
-        identical_to_chain_id: None,
-        header: "proinsulin_crop".to_owned(),
-        seq_len: 86,
-        matched_accession: None,
-        matched_seq_id: None,
-        cluster_id: None,
-        family_name: None,
-        primary_template: None,
-        neff: Some(10.0),
-        homolog_count: 10,
-        has_signal_peptide: false,
-        signal_peptide_provenance: None,
+    let seq = vec![Residue::A; 86];
+    let mut chain = make_minimal_chain_dto(&seq);
+    chain.header = "proinsulin_crop".to_owned();
+    chain.cys_count = 6;
+    chain.protein_sol_score = None;
+    chain.boundary_cap_audit = Some(cap);
+    chain.soluble_core_crop = Some(SolubleCoreCropDto {
+        recommended_span: Some(cspan(25, 110)),
+        crop_applied: false,
+        trimmed_n_term_residues: 0,
+        trimmed_c_term_residues: 0,
         signal_peptide_cleavage_pos: None,
-        tm_helices: 0,
-        coiled_coils: 0,
-        longest_idr: 0,
-        max_hydro_19: Some(0.5),
-        gravy: Some(0.0),
-        cys_count: 6,
-        aliphatic_index: Some(80.0),
-        net_charge_ph74: Some(-2.0),
-        protein_sol_score: None,
-        status: ConstructPreFlightStatus::Pass,
-        liability_motifs: Vec::new(),
-        compartment_hints: Vec::new(),
-        cofactors: Vec::new(),
-        backup_orthologs: Vec::new(),
-        cleavage_profile: Some(CleavageMatureProfileDto::default()),
-        buffer_audit: Some(IsoelectricBufferAuditDto::default()),
-        cropped_buffer_audit: None,
-        boundary_cap_audit: Some(cap),
-        soluble_core_crop: Some(SolubleCoreCropDto {
-            recommended_span: Some(cspan(25, 110)),
-            crop_applied: false,
-            trimmed_n_term_residues: 0,
-            trimmed_c_term_residues: 0,
-            signal_peptide_cleavage_pos: None,
-            topology_spans: Vec::new(),
-            rationale: Vec::new(),
-            removed_functional_motifs: Vec::new(),
-        }),
-        domains: Vec::new(),
-        template_mutations: Vec::new(),
-        putative_nglyc_positions: Vec::new(),
-        inter_domain_linkers: Vec::new(),
-        recommended_variants: Vec::new(),
-        violations: Vec::new(),
-        construct_fitness: None,
-        surface_audit: None,
-        construct_rescue: None,
-        epistasis_gating_mode: None,
-        epistasis: None,
-    };
+        topology_spans: Vec::new(),
+        rationale: Vec::new(),
+        removed_functional_motifs: Vec::new(),
+    });
 
-    let cropped_diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    let cropped_diags = emit_slice_diagnostics(&AuditedSlice {
         chain: &chain,
         vault_name: None,
         execution_mode: super::super::chain_eval::ChainAuditExecutionMode::FullProtein,
@@ -501,9 +461,21 @@ fn d1_8_auto_cropped_core_with_cap_defect_omits_self_contradictory_warning_and_f
         domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
         linker_eval: &super::super::chain_eval::LinkerEvalOutcome::Unannotated,
         crop_decision: &crate::CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        is_cropped_slice: true,
+        slice_kind: crate::diagnostics::SliceKind::CroppedCore {
+            crop_span: chain
+                .soluble_core_crop
+                .as_ref()
+                .and_then(|c| c.recommended_span)
+                .unwrap_or_else(|| {
+                    let end = u16::try_from(chain.seq_len.max(1)).expect("u16");
+                    pvault_core::types::ConstructSpan1::from_raw_1based(1, end).expect("span")
+                }),
+            raw_has_native_leading_sp: false,
+        },
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
     });
     assert!(

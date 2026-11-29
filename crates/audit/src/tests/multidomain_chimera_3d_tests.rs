@@ -470,11 +470,11 @@ fn test_pdom_boundary_touch_clamping_preserves_both_domains() {
 }
 
 #[test]
-fn test_coherence_rules_25_and_26_projected_domains_and_composite_surface() {
+fn test_coherence_rule38_projected_domains_and_enum_niche() {
     assert_eq!(core::mem::size_of::<CoherenceViolationKind>(), 1);
     assert_eq!(core::mem::size_of::<Option<CoherenceViolationKind>>(), 1);
 
-    // Valid composite surface audit passes Rules 25 and 26 cleanly.
+    // Valid composite surface audit passes coherence cleanly.
     let mut rep = make_minimal_report(421);
     rep.chains[0].surface_audit = Some(ChainSurfaceAuditDto {
         template_accession: Some("2QLE_B+9IAY_A".to_owned()),
@@ -514,32 +514,19 @@ fn test_coherence_rules_25_and_26_projected_domains_and_composite_surface() {
     });
     let ok_viols = check_report_coherence(&rep);
     assert!(
-        !ok_viols.iter().any(|v| matches!(
-            v.kind,
-            CoherenceViolationKind::ProjectedDomainsInvalid
-                | CoherenceViolationKind::Composite3dSurfaceInconsistent
-        )),
-        "valid composite surface should have zero Rules 25-26 violations: {ok_viols:?}"
+        ok_viols.is_empty(),
+        "valid composite surface should have zero coherence violations: {ok_viols:?}"
     );
 
-    // Trigger Rule 25 (overlapping projected_domains + identity > 100) and Rule 26
-    // (disulfide_pairs_total_count < disulfide_pairs.len() + missing template_accession).
+    // Trigger Rule 38: projected_domain query_span exceeding seq_len (421).
     let sa = rep.chains[0].surface_audit.as_mut().expect("sa");
-    sa.template_accession = None;
-    sa.disulfide_pairs_total_count = 0;
-    sa.projected_domains[1].query_span = ConstructSpan1::from_raw_1based(230, 421).expect("ov");
-    sa.projected_domains[1].identity_pct = 105;
-
+    sa.projected_domains[1].query_span = ConstructSpan1::from_raw_1based(254, 450).expect("oob");
     let bad_viols = check_report_coherence(&rep);
     assert!(
         bad_viols
             .iter()
-            .any(|v| v.kind == CoherenceViolationKind::ProjectedDomainsInvalid)
-    );
-    assert!(
-        bad_viols
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::Composite3dSurfaceInconsistent)
+            .any(|v| v.kind == CoherenceViolationKind::InvalidCoordinateSpan),
+        "out-of-bounds projected_domain must trigger Rule 38: {bad_viols:?}"
     );
 }
 
@@ -709,11 +696,7 @@ fn structural_model_rebase_shifts_all_construct_fields_and_passes_coherence() {
     report.chains[0].surface_audit = Some(surf);
     let viols = check_report_coherence(&report);
     assert!(
-        !viols.iter().any(|v| matches!(
-            v.kind,
-            CoherenceViolationKind::ProjectedDomainsInvalid
-                | CoherenceViolationKind::Composite3dSurfaceInconsistent
-        )),
-        "rebased composite surface_audit must pass coherence Rules 25-26: {viols:?}"
+        viols.is_empty(),
+        "rebased composite surface_audit must pass coherence cleanly: {viols:?}"
     );
 }

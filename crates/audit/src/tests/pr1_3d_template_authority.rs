@@ -9,17 +9,14 @@
 //! - Req 5 (`INV-PR1-COHERENCE-FIREWALL-5`): Stage-5 Coherence Rules 20, 27
 //!   (`SolvedPdbTemplateDrift`), and 28 (`NglycMotifStericContradiction`).
 
-use super::super::coherence::{CoherenceViolationKind, check_report_coherence};
+use super::super::coherence::check_report_coherence;
 use super::super::multimer::passes_monomer_pdb_novelty_floor;
 use super::super::structural_model::ChainStructuralModel;
 use super::super::*;
-use super::fixtures::{make_minimal_chain_dto, synthesize_compact_globular_backbone};
+use super::fixtures::synthesize_compact_globular_backbone;
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_3d::state3di::extract_3di_sequence;
-use pvault_core::biophysics::{
-    CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    DetectedTerminalTagDto, ExpressionHost, TagTerminus, TerminalTagKind,
-};
+use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::types::{
     CanonicalSpan0, Construct, ConstructPos1, ConstructSpan1, ExperimentalResolution, FrameMask,
     ModelAtomSpan1, Residue, StructureSource, TaxId, TopologyMode,
@@ -230,51 +227,6 @@ fn make_cys_pair_atoms(
         atoms[c2_idx0] = place_residue_at([35.0, 0.0, 0.0], true);
     }
     atoms
-}
-
-fn minimal_chain_with_len(chain_id: u32, header: &str, seq_len: usize) -> ChainViabilityDto {
-    let dummy = vec![Residue::A; seq_len.clamp(4, 16)];
-    let mut ch = make_minimal_chain_dto(&dummy);
-    ch.chain_id = chain_id;
-    ch.header = header.to_owned();
-    ch.seq_len = seq_len;
-    ch.has_signal_peptide = false;
-    ch.signal_peptide_cleavage_pos = None;
-    ch.cleavage_profile = None;
-    ch.soluble_core_crop = None;
-    ch.buffer_audit = Some(pvault_core::biophysics::IsoelectricBufferAuditDto {
-        in_precipitation_zone: false,
-        active_pi: 5.5,
-        net_charge_ph74: -4.0,
-        ..pvault_core::biophysics::IsoelectricBufferAuditDto::default()
-    });
-    ch
-}
-
-fn make_solved_drift_report(
-    chain: ChainViabilityDto,
-    solved_pdb: &str,
-    map_cov: u8,
-) -> ConstructAuditReportDto {
-    ConstructAuditReportDto {
-        novelty_status: ConstructNoveltyStatus::AlreadySolved,
-        shared_pdb_assemblies: vec![SharedPdbAssemblyDto {
-            pdb_id: solved_pdb.to_owned(),
-            subunit_mappings: vec![PdbSubunitMappingDto {
-                query_chain_id: chain.chain_id,
-                pdb_chain: "L".to_owned(),
-                template_accession: format!("{solved_pdb}_L"),
-                pct_id_1d: 100,
-                cov_query: map_cov,
-                tm_score: 0.96,
-            }],
-            max_pct_id_1d: 100,
-            max_cov_query: map_cov,
-            max_tm_score: 0.96,
-        }],
-        chains: vec![chain],
-        ..ConstructAuditReportDto::default()
-    }
 }
 
 fn run_core_audit(
@@ -659,155 +611,6 @@ fn pr1_req3_structural_model_cterm_and_nterm_rebase_and_primary_template() {
     assert!(model.cofactor_pocket_mask.as_bool_slice()[67]);
     assert_eq!(model.redox_occupied_cys_1based, vec![cpos(40), cpos(80)]);
     assert!(model.primary_template().is_none());
-}
-
-#[test]
-fn pr1_req5_coherence_rule27_drift_detection_across_sp_and_fusions() {
-    // 1. Plain drift: AlreadySolved 5DK3 vs surface_audit 6K0Y_B -> FIRES Rule 27.
-    let mut drift_ch = minimal_chain_with_len(1, "PEMBRO_LC", 214);
-    drift_ch.surface_audit = Some(ChainSurfaceAuditDto {
-        template_accession: Some("6K0Y_B".to_owned()),
-        template_source: Some(StructureSource::WwPdb),
-        template_coverage_pct: Some(99),
-        ..ChainSurfaceAuditDto::default()
-    });
-    assert!(
-        check_report_coherence(&make_solved_drift_report(drift_ch, "5DK3", 99))
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::SolvedPdbTemplateDrift)
-    );
-
-    // 2. Intact-SP secreted precursor (20 aa SP + 120 aa mature = 140 aa, surf=85, map=85): FIRES.
-    let mut sp_drift = minimal_chain_with_len(1, "SEC_VHH", 140);
-    sp_drift.has_signal_peptide = true;
-    sp_drift.signal_peptide_cleavage_pos = Some(cpos(20));
-    sp_drift.cleavage_profile = Some(CleavageMatureProfileDto {
-        mature_span: Some(cspan(21, 140)),
-        target_core_span: Some(cspan(21, 140)),
-        detected_tags: vec![DetectedTerminalTagDto {
-            kind: TerminalTagKind::SignalPeptide,
-            terminus: TagTerminus::NTerm,
-            span: cspan(1, 20),
-        }],
-        ..CleavageMatureProfileDto::default()
-    });
-    sp_drift.surface_audit = Some(ChainSurfaceAuditDto {
-        template_accession: Some("6Y0E_B".to_owned()),
-        template_source: Some(StructureSource::WwPdb),
-        template_coverage_pct: Some(85),
-        ..ChainSurfaceAuditDto::default()
-    });
-    assert!(
-        check_report_coherence(&make_solved_drift_report(sp_drift, "3K1K", 85))
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::SolvedPdbTemplateDrift)
-    );
-
-    // 3. Bifurcated MBP-TEV-Cargo (380 aa MBP+TEV + 200 aa cargo = 580 aa, surf=85, map=85): FIRES.
-    let mut mbp_drift = minimal_chain_with_len(1, "MBP_CARGO", 580);
-    mbp_drift.cleavage_profile = Some(CleavageMatureProfileDto {
-        mature_span: Some(cspan(381, 580)),
-        target_core_span: Some(cspan(381, 580)),
-        detected_tags: vec![DetectedTerminalTagDto {
-            kind: TerminalTagKind::Mbp,
-            terminus: TagTerminus::NTerm,
-            span: cspan(1, 368),
-        }],
-        ..CleavageMatureProfileDto::default()
-    });
-    mbp_drift.surface_audit = Some(ChainSurfaceAuditDto {
-        template_accession: Some("6Y0E_B".to_owned()),
-        template_source: Some(StructureSource::WwPdb),
-        template_coverage_pct: Some(85),
-        ..ChainSurfaceAuditDto::default()
-    });
-    assert!(
-        check_report_coherence(&make_solved_drift_report(mbp_drift, "3K1K", 85))
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::SolvedPdbTemplateDrift)
-    );
-}
-
-#[test]
-fn pr1_req5_coherence_rule27_valid_exemptions() {
-    let mut ch = minimal_chain_with_len(1, "PEMBRO_LC", 214);
-    ch.surface_audit = Some(ChainSurfaceAuditDto {
-        template_accession: Some("5DK3_L".to_owned()),
-        template_source: Some(StructureSource::WwPdb),
-        template_coverage_pct: Some(99),
-        ..ChainSurfaceAuditDto::default()
-    });
-    assert!(check_report_coherence(&make_solved_drift_report(ch.clone(), "5DK3", 99)).is_empty());
-
-    ch.surface_audit.as_mut().expect("surf").template_accession = Some("6K0Y_B".to_owned());
-    ch.header = "6K0Y_B".to_owned();
-    assert!(check_report_coherence(&make_solved_drift_report(ch.clone(), "5DK3", 99)).is_empty());
-
-    ch.header = "chain_42".to_owned();
-    assert!(check_report_coherence(&make_solved_drift_report(ch.clone(), "5DK3", 99)).is_empty());
-
-    ch.header = "PEMBRO_LC".to_owned();
-    ch.surface_audit.as_mut().expect("surf").template_source = Some(StructureSource::AfdbSwissProt);
-    assert!(check_report_coherence(&make_solved_drift_report(ch, "5DK3", 99)).is_empty());
-
-    let mut cov_deficit = minimal_chain_with_len(1, "HIS_CARGO", 220);
-    cov_deficit.cleavage_profile = Some(CleavageMatureProfileDto {
-        mature_span: Some(cspan(21, 220)),
-        target_core_span: Some(cspan(21, 220)),
-        ..CleavageMatureProfileDto::default()
-    });
-    cov_deficit.surface_audit = Some(ChainSurfaceAuditDto {
-        template_accession: Some("6K0Y_B".to_owned()),
-        template_source: Some(StructureSource::WwPdb),
-        template_coverage_pct: Some(87), // 87 * 220 / 200 = 95% cargo coverage
-        ..ChainSurfaceAuditDto::default()
-    });
-    assert!(check_report_coherence(&make_solved_drift_report(cov_deficit, "5DK3", 80)).is_empty());
-}
-
-#[test]
-fn pr1_req5_coherence_rule28_and_rule20_ecoli_nglyc() {
-    let mut bad_ch = minimal_chain_with_len(1, "VHH", 120);
-    bad_ch.liability_motifs =
-        vec!["@n_glycosylation (N-linked glycosylation [71..=74])".to_owned()];
-    bad_ch.putative_nglyc_positions = Vec::new();
-    let mut rep = ConstructAuditReportDto {
-        intent: ConstructCompartmentIntent::Secreted,
-        chains: vec![bad_ch],
-        ..ConstructAuditReportDto::default()
-    };
-    rep.checks.chain_passed.push(ChainPassedChecksDto {
-        chain_id: 1,
-        codes: vec![AuditDiagnosticCode::SecretedNglycPass],
-    });
-    assert!(
-        check_report_coherence(&rep)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::NglycMotifStericContradiction)
-    );
-
-    rep.chains[0].liability_motifs.clear();
-    assert!(check_report_coherence(&rep).is_empty());
-
-    let ecoli_leak = ConstructAuditReportDto {
-        intent: ConstructCompartmentIntent::Secreted,
-        host: ExpressionHost::EColi,
-        chains: vec![minimal_chain_with_len(1, "VHH", 120)],
-        issues: vec![AuditIssueDto::for_chain(
-            1,
-            AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::ChemicalLiability,
-            Some(cspan(71, 74)),
-            AuditDiagnosticCode::SecretedNGlycosylation,
-            "1 N-linked glycosylation sequon".to_owned(),
-        )],
-        ..ConstructAuditReportDto::default()
-    };
-    assert!(
-        check_report_coherence(&ecoli_leak)
-            .iter()
-            .any(|v| v.kind == CoherenceViolationKind::EcoliSecretedEukaryoticNglyc)
-    );
 }
 
 fn build_asymmetric_homomer_fixture(

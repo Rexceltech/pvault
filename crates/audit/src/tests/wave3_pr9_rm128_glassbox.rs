@@ -227,8 +227,7 @@ fn curated_signal_peptide_omits_hmm_posterior_and_evidence_terms() {
             provenance: SignalPeptideProvenance::Curated,
             cleavage_pos: ConstructPos1::new(20).expect("20"),
         },
-        false,
-        true,
+        crate::diagnostics::SliceKind::FullConstruct,
     );
     let mut curated_diags = Vec::new();
     term_arch.append_signal_peptide_diagnostics(
@@ -273,8 +272,9 @@ fn cofactor_fusion_abstains_posterior_while_surfacing_evidence_terms_and_ligand_
         bayesian_posterior: Some(post),
     }];
     let mut cof_diags = Vec::new();
+    let cof_summary = super::fixtures::summary_from_test_chain(&cof_chain);
     let report_cofs = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
-        std::slice::from_ref(&cof_chain),
+        std::slice::from_ref(&cof_summary),
         &mut cof_diags,
     );
     assert_eq!(report_cofs.len(), 1);
@@ -296,8 +296,9 @@ fn cofactor_fusion_abstains_posterior_while_surfacing_evidence_terms_and_ligand_
         bayesian_posterior: None,
     }];
     let mut lig_diags = Vec::new();
+    let lig_summary = super::fixtures::summary_from_test_chain(&lig_chain);
     let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
-        &[lig_chain],
+        &[lig_summary],
         &mut lig_diags,
     );
     let lig_diag = lig_diags

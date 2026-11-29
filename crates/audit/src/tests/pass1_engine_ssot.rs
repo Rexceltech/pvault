@@ -8,8 +8,8 @@ use super::super::chain_eval::{
 };
 use super::super::coherence::check_report_coherence;
 use super::super::diagnostics::{
-    AuditDiagnosticCode, ChainDiagnosticsInput, OneDDiagnosticsContext, OrthologComplexContext,
-    build_single_chain_diagnostics,
+    AuditDiagnosticCode, AuditedSlice, OneDDiagnosticsContext, OrthologComplexContext,
+    emit_slice_diagnostics,
 };
 use super::super::dto::{CofactorAnnotationDto, CofactorProvenance, ConstructAuditQuery};
 use super::super::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
@@ -195,7 +195,7 @@ fn pass1_p1_2_pross_and_serp_share_membrane_and_non_globular_abstention() {
             "non-globular",
         ),
     ] {
-        let diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+        let diags = emit_slice_diagnostics(&AuditedSlice {
             chain: &chain,
             vault_name: Some("uniref30_2601"),
             execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -226,8 +226,10 @@ fn pass1_p1_2_pross_and_serp_share_membrane_and_non_globular_abstention() {
             linker_eval: &LinkerEvalOutcome::Unannotated,
             crop_decision: &CropDecision::NotNeeded,
             one_d_ctx: OneDDiagnosticsContext::default(),
-            is_cropped_slice: false,
-            raw_has_native_leading_sp: false,
+            slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+            pyrrolysine_positions: &[],
+            bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+            organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
             suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         });
         let pross_row = diags
@@ -268,8 +270,9 @@ fn pass1_p1_5_cofactor_binding_span_disjoint_pockets_and_complex_clear() {
     let mut ch = make_minimal_chain_dto(&seq);
     ch.cofactors = per_chain;
     let mut diags = Vec::new();
+    let ch_summary = super::fixtures::summary_from_test_chain(&ch);
     let complex_cofs =
-        crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch], &mut diags);
+        crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&[ch_summary], &mut diags);
     assert_eq!(complex_cofs.len(), 1);
     assert_eq!(complex_cofs[0].binding_span, None);
     assert_eq!(complex_cofs[0].chain_ids, vec![1]);
@@ -405,7 +408,7 @@ fn run_secreted_sp_boundary_diags(
     ch: &crate::ChainViabilityDto,
 ) -> Vec<crate::ConstructDiagnosticItemDto> {
     use crate::tests::fixtures::derive_test_biology_class;
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain: ch,
         vault_name: None,
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -433,8 +436,10 @@ fn run_secreted_sp_boundary_diags(
         linker_eval: &LinkerEvalOutcome::Unannotated,
         crop_decision: &CropDecision::NotNeeded,
         one_d_ctx: OneDDiagnosticsContext::default(),
-        is_cropped_slice: false,
-        raw_has_native_leading_sp: true,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
     })
 }

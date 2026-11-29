@@ -211,7 +211,9 @@ fn wave3_complex_buffer_outcome_codes_and_early_exit() {
         AuditDiagnosticCode::ComplexBufferPhNarrowWindow
     );
 
-    let single_chain = [make_minimal_chain_dto(&acidic)];
+    let single_chain = [super::fixtures::summary_from_test_chain(
+        &make_minimal_chain_dto(&acidic),
+    )];
     let mut diags = Vec::new();
     let mut post_diags = Vec::new();
     evaluate_complex_colysis_ph_diagnostics(

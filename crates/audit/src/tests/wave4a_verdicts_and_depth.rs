@@ -11,9 +11,7 @@ use super::super::chain_eval::{
     DomainCompleteness, FitnessEvalOutcome, LinkerEvalOutcome, RescueTrackOutcome,
     ShallowCladeReason, SurfaceCysEval,
 };
-use super::super::diagnostics::{
-    ChainDiagnosticsInput, OrthologComplexContext, build_single_chain_diagnostics,
-};
+use super::super::diagnostics::{AuditedSlice, OrthologComplexContext, emit_slice_diagnostics};
 use super::super::domak_3d::evaluate_construct_domain_completeness_domak_3d;
 use super::super::projection::AtomConstructProjection;
 use super::super::surface_and_rescue::{
@@ -207,7 +205,7 @@ fn run_diags_with_completeness_and_fitness(
         &chain.domains,
         chain.inter_domain_linkers.clone(),
     );
-    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+    emit_slice_diagnostics(&AuditedSlice {
         chain,
         vault_name,
         execution_mode: ChainAuditExecutionMode::FullProtein,
@@ -234,10 +232,12 @@ fn run_diags_with_completeness_and_fitness(
         domain_completeness,
         linker_eval: &linker_eval,
         crop_decision: &crate::CropDecision::NotNeeded,
-        raw_has_native_leading_sp: false,
         suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
         one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
-        is_cropped_slice: false,
+        slice_kind: crate::diagnostics::SliceKind::FullConstruct,
+        pyrrolysine_positions: &[],
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
     })
 }
 
