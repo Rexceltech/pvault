@@ -386,13 +386,14 @@ fn resolve_diff_slice_pair<'a>(
     cand: CandFrameSlices<'a>,
     frame: &'a ParentConstructFrame<'a>,
 ) -> Option<DiffSlicePair<'a>> {
+    let parent_omits_met1 = parent_missing_native_met1(table, frame);
     let cand_tag_replaced_parent_met1 = cand.stripped_n
-        && !frame.stripped_n
+        && !parent_omits_met1
         && frame.stripped.first() == Some(&Residue::M)
         && cand_dropped_initiator_met1(cand.stripped, frame.stripped);
-    let parent_tag_replaced_cand_met1 = !cand.stripped_n
-        && parent_missing_native_met1(table, frame)
-        && cand.stripped.first() == Some(&Residue::M);
+    let parent_tag_replaced_cand_met1 = parent_omits_met1
+        && cand.stripped.first() == Some(&Residue::M)
+        && (!cand.stripped_n || cand.stripped.get(1) == frame.stripped.first());
     if cand.stripped == frame.stripped
         || (cand_tag_replaced_parent_met1
             && frame.stripped.len() > 1
@@ -411,8 +412,10 @@ fn resolve_diff_slice_pair<'a>(
         && parent_tag_replaced_cand_met1
         && cand.stripped.len() > 1
         && slices_match_closely(&cand.stripped[1..], frame.stripped);
-    let use_stripped = cand.stripped_n != frame.stripped_n
-        || cand.stripped_c != frame.stripped_c
+    let use_stripped = cand.stripped_n
+        || frame.stripped_n
+        || cand.stripped_c
+        || frame.stripped_c
         || shift_cand_met1;
     let pair = if use_stripped {
         if shift_parent_met1 {
@@ -545,7 +548,7 @@ fn record_terminal_indel_diffs(
             && slices.r_offset == frame.strip_offset0
             && slices.parent_slice.first() == Some(&Residue::M)
             && slices.cand_stripped_n
-            && !frame.stripped_n
+            && !parent_missing_native_met1(table, frame)
             && cand_dropped_initiator_met1(slices.cand_slice, slices.parent_slice);
         if !is_cand_tag_replaced_parent_met1 {
             let before1 = extrema

@@ -6190,6 +6190,10 @@ fn compute_parent_anchored_axis_scores(
     let mpnn_nats =
         if ctx.mpnn_context.is_none() || diff.s_3d_count == 0 || diff.mpnn_overhang_poisoned {
             None
+        } else if diff.s_msa_count == 0 {
+            diff.overhang_mpnn_nats
+                .is_finite()
+                .then(|| clean_zero_f32(diff.overhang_mpnn_nats))
         } else {
             subtract_finite_mpnn_nats(
                 cand.mpnn_raw_nats.map(|v| v + diff.overhang_mpnn_nats),

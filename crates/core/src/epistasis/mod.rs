@@ -277,4 +277,6 @@ pub use self::site_context::{
 };
 
 #[cfg(test)]
+mod proptest_batch_frame;
+#[cfg(test)]
 mod tests;
