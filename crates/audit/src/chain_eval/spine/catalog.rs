@@ -9,10 +9,9 @@ use super::{FreshChainSpineBuildSpec, ResolvedSpineTemplatesAndSp};
 use crate::ExactAnchorClusterScope;
 use crate::ExactMemberAnchor;
 use crate::ExactMemberMatchFrame;
-use crate::chain_eval::ChainAuditExecutionMode;
 use crate::chain_eval::frames::{
-    CassetteStripKind, PreparedChain, ResolvedChainTemplateEntry, ResolvedTemplateCatalog,
-    TemplateCatalogBuildInput, clone_dual_track, is_low_complexity_sequence,
+    CassetteStripKind, PreparedChainState, ResolvedChainTemplateEntry, ResolvedTemplateCatalog,
+    TemplateCatalogBuildInput, ValidPreparedChain, clone_dual_track, is_low_complexity_sequence,
     is_unmodeled_or_low_complexity_p3d_chain_packed, is_unmodeled_or_low_complexity_p3d_template,
 };
 use crate::dto::ConstructNoveltyStatus;
@@ -271,10 +270,10 @@ pub(super) fn extract_solved_promotion_targets(
     // solved subunit (e.g. WT CAH2 `2FOU_A`) does not drift to a mutant homolog crystal (`4YWP_A`).
     if asm_input.novelty_status == ConstructNoveltyStatus::NovelComplex && n >= 2 {
         for (idx, prep) in asm_input.prepared.iter().enumerate() {
-            if prep.execution_mode != ChainAuditExecutionMode::FullProtein {
+            let Some(valid) = prep.as_full_protein() else {
                 continue;
-            }
-            let query_low_complexity = is_low_complexity_sequence(&prep.cargo_chain.residues);
+            };
+            let query_low_complexity = is_low_complexity_sequence(&valid.cargo_chain.residues);
             let hits = asm_input.per_chain_hits.hits_for_chain(idx);
             let ranked = crate::multimer::rank_monomer_pdb_novelty_hit_indices(
                 hits,
@@ -435,12 +434,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
         members: &[usize],
-        prepared: &[PreparedChain],
+        prepared: &[PreparedChainState],
         cargo_residues: &[Residue],
     ) -> Vec<P3dChainId> {
         let mut pooled: Vec<P3dChainId> = Vec::new();
         for &m in members {
-            let (pin, tok_opt) = HeaderTemplatePin::classify(&prepared[m].cargo_chain.header);
+            let (pin, tok_opt) = HeaderTemplatePin::classify(&prepared[m].cargo_chain().header);
             if pin != HeaderTemplatePin::ExplicitChainOrPdb {
                 continue;
             }
@@ -537,43 +536,45 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_member_curated_sp_reusing_rep(
         self,
         input: &TemplateCatalogBuildInput<'_>,
-        rep_prep: &PreparedChain,
+        rep_valid: &ValidPreparedChain,
         rep_anchor: Option<ExactMemberAnchor>,
         rep_sp_res: ChainCuratedSpResolution,
         member_idx: usize,
     ) -> ChainCuratedSpResolution {
-        let m_prep = &input.prepared[member_idx];
+        let Some(m_valid) = input.prepared[member_idx].as_full_protein() else {
+            return rep_sp_res;
+        };
         let m_anchor = input
             .exact_member_anchors
             .get(member_idx)
             .copied()
             .flatten();
-        if m_prep.cassette_strip_kind == rep_prep.cassette_strip_kind
-            && m_prep.eval_chain.residues == rep_prep.eval_chain.residues
+        if m_valid.cassette_strip_kind == rep_valid.cassette_strip_kind
+            && m_valid.eval_chain.residues == rep_valid.eval_chain.residues
             && m_anchor == rep_anchor
         {
             rep_sp_res
         } else {
             self.resolve_cargo_and_eval_curated_sp_context(
-                &m_prep.eval_chain.residues,
-                &m_prep.cargo_chain.residues,
+                &m_valid.eval_chain.residues,
+                &m_valid.cargo_chain.residues,
                 input.primary_clusters.hits_for_chain(member_idx).first(),
                 m_anchor,
-                m_prep.cassette_strip_kind,
+                m_valid.cassette_strip_kind,
             )
         }
     }
 
     fn group_catalog_members_by_exact_cargo(
         active_members: &[usize],
-        prepared: &[PreparedChain],
+        prepared: &[PreparedChainState],
     ) -> Vec<(usize, Vec<usize>)> {
         let mut exact_subgroups: Vec<(usize, Vec<usize>)> = Vec::new();
         for &m in active_members {
-            let seq = prepared[m].cargo_chain.residues.as_slice();
+            let seq = prepared[m].cargo_chain().residues.as_slice();
             if let Some((_, members)) = exact_subgroups
                 .iter_mut()
-                .find(|(rep, _)| prepared[*rep].cargo_chain.residues.as_slice() == seq)
+                .find(|(rep, _)| prepared[*rep].cargo_chain().residues.as_slice() == seq)
             {
                 members.push(m);
             } else {
@@ -587,7 +588,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
         active_members: &[usize],
-        prepared: &[PreparedChain],
+        prepared: &[PreparedChainState],
         cargo_residues: &[Residue],
         dest: &mut Vec<P3dChainId>,
     ) {
@@ -625,13 +626,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return ResolvedTemplateCatalog { entries };
         }
         let is_monomer = n == 1;
-        let chain_modes: Vec<ChainAuditExecutionMode> =
-            input.prepared.iter().map(|p| p.execution_mode).collect();
         let multimer_has_shared_exact = n > 1
             && crate::multimer::multimer_hits_already_have_exact_shared_stem(
                 p3d,
+                input.prepared,
                 input.cargo_chains,
-                &chain_modes,
                 input.per_chain_hits,
             );
 
@@ -640,9 +639,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .member_indices
                 .iter()
                 .copied()
-                .filter(|&m| {
-                    input.prepared[m].execution_mode == ChainAuditExecutionMode::FullProtein
-                })
+                .filter(|&m| input.prepared[m].is_full_protein())
                 .collect();
             if active_members.is_empty() {
                 continue;
@@ -651,7 +648,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             for (sub_rep_idx, sub_members) in
                 Self::group_catalog_members_by_exact_cargo(&active_members, input.prepared)
             {
-                let rep_prep = &input.prepared[sub_rep_idx];
+                let Some(rep_valid) = input.prepared[sub_rep_idx].as_full_protein() else {
+                    continue;
+                };
                 let pinned_cid = input
                     .cluster_pin
                     .for_chain(sub_rep_idx, is_monomer)
@@ -669,14 +668,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .copied()
                     .flatten();
                 let rep_sp_res = self.resolve_cargo_and_eval_curated_sp_context(
-                    &rep_prep.eval_chain.residues,
-                    &rep_prep.cargo_chain.residues,
+                    &rep_valid.eval_chain.residues,
+                    &rep_valid.cargo_chain.residues,
                     input.primary_clusters.hits_for_chain(sub_rep_idx).first(),
                     rep_anchor,
-                    rep_prep.cassette_strip_kind,
+                    rep_valid.cassette_strip_kind,
                 );
                 let mut rep_entry = self.build_fresh_catalog_entry(&FreshCatalogEntrySpec {
-                    cargo_chain: &rep_prep.cargo_chain,
+                    cargo_chain: &rep_valid.cargo_chain,
                     header_override: is_multi_copy.then_some(""),
                     sp_res: rep_sp_res,
                     target_cid,
@@ -690,13 +689,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         p3d,
                         &active_members,
                         input.prepared,
-                        &rep_prep.cargo_chain.residues,
+                        &rep_valid.cargo_chain.residues,
                         &mut rep_entry.experimental_cids,
                     );
                 }
                 for &m in sub_members.iter().skip(1) {
                     let m_sp_res = self.resolve_member_curated_sp_reusing_rep(
-                        input, rep_prep, rep_anchor, rep_sp_res, m,
+                        input, rep_valid, rep_anchor, rep_sp_res, m,
                     );
                     entries[m] = Some(ResolvedChainTemplateEntry {
                         dual_track: clone_dual_track(&rep_entry.dual_track),

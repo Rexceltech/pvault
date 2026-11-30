@@ -1,28 +1,17 @@
 //! Unified Terminal Architecture ADT (`pvault_audit::terminal_arch`).
 //!
-//! Combines affinity/epitope tags, built-in solubility/purification fusion partners, secretory
-//! signal peptide ordering, canonical `P1' == Pro` blocked protease cleavage sites, and
-//! [`ConstructCompartmentIntent`] into a single authoritative diagnostic model (`INV-SEAM-4`):
-//! - `P0-5`: `MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE` (`Warning`) when any N-terminal tag or
-//!   built-in N-terminal fusion precedes an active secretory signal peptide (`sp_start > 1`).
-//! - `P1-4`: `BLOCKED_PROTEASE_CLEAVAGE_SITE` (`Warning`) with actionable `P1'` spacer
-//!   remediation when a terminal protease site is sterically blocked by `P1' == Pro`.
-//! - `P1-5`: `MISSING_SIGNAL_PEPTIDE_IN_SECRETED` (`Info`) under `Secreted` intent when a valid
-//!   construct lacks an active secretory leader (suppressed on `CroppedCore` slices whose raw
-//!   construct carries a native leading signal peptide or whose `CropDecision` preserves it).
+//! Pure Stage-1/2 typed model combining affinity/epitope tags, built-in solubility/purification
+//! fusion partners, secretory signal peptide ordering, canonical `P1' == Pro` blocked protease
+//! cleavage sites, and [`ConstructCompartmentIntent`] (`INV-SEAM-4`, `INV-AUDIT-WRITEONLY-SINK-1`,
+//! `INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`). All wire diagnostic emission lives exclusively in
+//! `crate::diagnostics::one_d_and_topology`.
 
-use crate::chain_eval::{
-    ChainAuditExecutionMode, ChainTopologyClass, CropDecision, ResolvedSignalPeptide,
-};
-use crate::diagnostics::{AuditIssueCode, AuditPassCode, SliceKind};
-use crate::dto::{
-    AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainViabilityDto, CheckEmission,
-    DiagnosticAction,
-};
+use crate::chain_eval::{ChainTopologyClass, ResolvedSignalPeptide};
+use crate::diagnostics::SliceKind;
+use crate::dto::{AuditPolicyContext, ChainViabilityDto};
 use pvault_core::biophysics::{
-    BlockedProteaseSiteDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    DetectedTerminalTagDto, EffectiveExpressionHost, SignalPeptideProvenance, TagTerminus,
-    TerminalTagKind, TopologySpanKind,
+    BlockedProteaseSiteDto, ConstructCompartmentIntent, DetectedTerminalTagDto,
+    SignalPeptideProvenance, TerminalTagKind, TopologySpanKind,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
 
@@ -46,11 +35,11 @@ pub(crate) enum SignalPeptideOrderStatus {
     },
 }
 
-/// Single-authority ordered summary of a chain's terminal engineering architecture (`INV-SEAM-4`).
+/// Single-authority ordered summary of a non-short-circuited chain's terminal engineering
+/// architecture (`INV-SEAM-4`, `INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`).
 #[derive(Clone, Debug)]
 pub(crate) struct TerminalArchitecture<'a> {
     pub(crate) policy: AuditPolicyContext,
-    pub(crate) execution_mode: ChainAuditExecutionMode,
     pub(crate) topology: ChainTopologyClass,
     pub(crate) detected_tags: &'a [DetectedTerminalTagDto],
     pub(crate) blocked_protease_sites: &'a [BlockedProteaseSiteDto],
@@ -59,12 +48,11 @@ pub(crate) struct TerminalArchitecture<'a> {
 }
 
 impl<'a> TerminalArchitecture<'a> {
-    /// Builds a cohesive [`TerminalArchitecture`] view for `chain`.
+    /// Builds a cohesive [`TerminalArchitecture`] view for a valid non-short-circuited `chain`.
     #[must_use]
     pub(crate) fn from_chain(
         chain: &'a ChainViabilityDto,
         policy: AuditPolicyContext,
-        execution_mode: ChainAuditExecutionMode,
         topology: ChainTopologyClass,
         resolved_sp: ResolvedSignalPeptide,
         slice_kind: SliceKind,
@@ -82,7 +70,6 @@ impl<'a> TerminalArchitecture<'a> {
                 });
         Self {
             policy,
-            execution_mode,
             topology,
             detected_tags,
             blocked_protease_sites,
@@ -127,193 +114,6 @@ impl<'a> TerminalArchitecture<'a> {
                 self.policy.intent,
                 ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
             )
-    }
-
-    /// Emits `BLOCKED_PROTEASE_CLEAVAGE_SITE` (`Warning`) for every un-superseded `P1' == Pro`
-    /// or non-canonical HRV-3C `LEVLFQ|XP` (`P1' != Gly`, `P2' == Pro`) blocked terminal protease
-    /// site (`P1-4`, `INV-HRV3C-NONCANONICAL-P1P2-BLOCK-5`).
-    pub(crate) fn append_blocked_protease_diagnostics(
-        &self,
-        chain: &ChainViabilityDto,
-        out: &mut Vec<CheckEmission>,
-    ) {
-        if self.execution_mode.is_short_circuit() || self.blocked_protease_sites.is_empty() {
-            return;
-        }
-        for site in self.blocked_protease_sites {
-            let term_label = match site.terminus {
-                TagTerminus::NTerm => "N-terminal",
-                TagTerminus::CTerm => "C-terminal",
-            };
-            let s1 = site.motif_span.start_1based();
-            let e1 = site.motif_span.end_1based();
-            let p1_pos = e1.saturating_add(1);
-            let p1_ch = site.p1_prime.to_char();
-            let (message, remediation) = if site.p1_prime == pvault_core::types::Residue::P {
-                (
-                    format!(
-                        "{term_label} {} recognition site ({s1}..={e1}) is sterically blocked by '{p1_ch}' at P1' (position {p1_pos}); tag will not cleave cleanly and remains covalently attached.",
-                        site.label,
-                    ),
-                    format!(
-                        "Avoid Pro at P1' (position {p1_pos}) immediately downstream of {} by inserting a Gly or Ser spacer (e.g., G/S/GS) between the cleavage motif and the target insert.",
-                        site.label,
-                    ),
-                )
-            } else {
-                let p2_pos = e1.saturating_add(2);
-                (
-                    format!(
-                        "{term_label} {} recognition site ({s1}..={e1}) carries non-canonical '{p1_ch}P' at P1'/P2' (positions {p1_pos}..={p2_pos}, missing mandatory P1' Gly before Pro; Cordingley et al., 1990); PreScission/HRV-3C cleavage is severely impaired and tag remains covalently attached.",
-                        site.label,
-                    ),
-                    format!(
-                        "Restore canonical P1' Gly (LEVLFQ|GP) at position {p1_pos} or switch to a TEV protease site (ENLYFQ|G or ENLYFQ|S) for efficient cleavage.",
-                    ),
-                )
-            };
-            out.push(CheckEmission::Issue(
-                AuditIssueDto::for_chain(
-                    chain.chain_id,
-                    AuditIssueSeverity::Warning,
-                    ConstructDiagnosticCategory::CleavageAndTermini,
-                    Some(site.motif_span),
-                    AuditIssueCode::BlockedProteaseCleavageSite,
-                    message,
-                )
-                .with_remediation(remediation),
-            ));
-        }
-    }
-
-    /// Emits secretory signal peptide ordering, cytosolic mismatch, valid leader confirmation, and
-    /// secreted missing-leader advisory diagnostics (`P0-5`, `P1-5`).
-    pub(crate) fn append_signal_peptide_diagnostics(
-        &self,
-        chain: &ChainViabilityDto,
-        crop_decision: &CropDecision,
-        sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
-        out: &mut Vec<CheckEmission>,
-    ) {
-        if self.execution_mode.is_short_circuit() {
-            return;
-        }
-        match self.signal_peptide {
-            SignalPeptideOrderStatus::NativeLeading { span, provenance } => {
-                let pred_post = (provenance == SignalPeptideProvenance::Predicted)
-                    .then_some(sp_posterior)
-                    .flatten();
-                emit_native_leading_sp_diagnostic(
-                    chain,
-                    self.policy.intent,
-                    self.topology,
-                    span,
-                    pred_post,
-                    out,
-                );
-            }
-            SignalPeptideOrderStatus::MisorderedBehindTag {
-                leading_tag_span,
-                sp_span,
-                provenance,
-            } => {
-                let pred_post = (provenance == SignalPeptideProvenance::Predicted)
-                    .then_some(sp_posterior)
-                    .flatten();
-                emit_misordered_sp_diagnostic(
-                    chain,
-                    self.policy.intent,
-                    self.topology,
-                    leading_tag_span,
-                    sp_span,
-                    pred_post,
-                    out,
-                );
-            }
-            SignalPeptideOrderStatus::Absent => {
-                self.maybe_emit_missing_sp_in_secreted(chain, crop_decision, sp_posterior, out);
-            }
-            SignalPeptideOrderStatus::UnlocalizedCurated
-            | SignalPeptideOrderStatus::SuppressedCytoplasmic { .. } => {}
-        }
-    }
-
-    fn maybe_emit_missing_sp_in_secreted(
-        &self,
-        chain: &ChainViabilityDto,
-        crop_decision: &CropDecision,
-        sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
-        out: &mut Vec<CheckEmission>,
-    ) {
-        if self.policy.intent != ConstructCompartmentIntent::Secreted
-            || !self.execution_mode.is_valid_protein()
-        {
-            return;
-        }
-        // Suppress on CroppedCore slices when the full-length construct already carried a native
-        // leading SP or the recommended variant preserves the native SP (`INV-SEAM-4`).
-        let preserves_native_sp = matches!(
-            crop_decision,
-            CropDecision::Recommended {
-                preserve_native_sp_in_variant: true,
-                ..
-            }
-        );
-        if self.slice_kind.is_cropped()
-            && (self.slice_kind.suppresses_missing_sp() || preserves_native_sp)
-        {
-            return;
-        }
-        let has_n_tag = self
-            .detected_tags
-            .iter()
-            .any(|t| t.terminus == TagTerminus::NTerm && t.kind != TerminalTagKind::SignalPeptide);
-        let (leader_examples, host_remediation) = match self.policy.effective_host {
-            EffectiveExpressionHost::EColi => (
-                "PelB, OmpA, or DsbA periplasmic leader",
-                "Subclone behind a prokaryotic periplasmic signal peptide (PelB, OmpA, or DsbA) for oxidizing E. coli periplasmic translocation, or switch intent to Cytosolic if cytoplasmic expression is intended.",
-            ),
-            EffectiveExpressionHost::Mammalian => (
-                "IgK, CD33, or IL-2 SP",
-                "Subclone behind a mammalian N-terminal secretory signal peptide (e.g., IgK, CD33, or IL-2 SP for HEK293/CHO), or switch intent to Cytosolic if intracellular expression is intended.",
-            ),
-            EffectiveExpressionHost::Insect => (
-                "gp67 or honeybee melittin leader",
-                "Subclone behind an insect baculovirus secretory signal peptide (e.g., gp67 or honeybee melittin for Sf9/High Five), or switch intent to Cytosolic if intracellular expression is intended.",
-            ),
-            EffectiveExpressionHost::Yeast => (
-                "α-factor (MFα1) pre-pro leader",
-                "Subclone behind a yeast secretory signal peptide (e.g., α-factor pre-pro leader for P. pastoris/S. cerevisiae), or switch intent to Cytosolic if intracellular expression is intended.",
-            ),
-            EffectiveExpressionHost::Unspecified => (
-                "PelB, OmpA, IgK, or IL-2 SP",
-                "Subclone behind a host-matched N-terminal secretory signal peptide (e.g., PelB/OmpA for E. coli periplasm, IgK/CD33/IL-2 for mammalian HEK293/CHO, gp67 for insect, or α-factor for yeast), or switch intent to Cytosolic if intracellular expression is intended.",
-            ),
-        };
-        let note = if has_n_tag {
-            format!(
-                "No N-terminal secretory signal peptide detected under Secreted intent (construct starts with an affinity/fusion tag); verify that the expression vector supplies an upstream secretory leader (e.g., {leader_examples}) ahead of the tag."
-            )
-        } else {
-            format!(
-                "No N-terminal secretory signal peptide detected under Secreted intent; if expressing a mature secreted insert (e.g., scFv, nanobody, or ectodomain), ensure the expression vector supplies an exogenous secretory leader (e.g., {leader_examples})."
-            )
-        };
-        let mut item = AuditIssueDto::for_chain(
-            chain.chain_id,
-            AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::TopologyAndIntent,
-            None,
-            AuditIssueCode::MissingSignalPeptideInSecreted,
-            note,
-        )
-        .with_remediation(host_remediation);
-        if let Some(post) = sp_posterior {
-            item = item.with_calibrated_evidence(
-                pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, true),
-            );
-        }
-        out.push(CheckEmission::Issue(item));
     }
 }
 
@@ -379,150 +179,5 @@ fn resolve_signal_peptide_order_status(
                 }
             }
         }
-    }
-}
-
-fn emit_native_leading_sp_diagnostic(
-    chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    topology: ChainTopologyClass,
-    sp_span: ConstructSpan1,
-    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
-    out: &mut Vec<CheckEmission>,
-) {
-    let sp_end_u16 = sp_span.end_1based();
-    let next_start = sp_end_u16.saturating_add(1);
-    let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
-    match intent {
-        ConstructCompartmentIntent::Cytosolic => {
-            let remediation = build_cytosolic_sp_remediation(chain, topology, next_start, end_pos);
-            let mut item = AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                Some(sp_span),
-                AuditIssueCode::SignalPeptideInCytosolic,
-                format!(
-                    "Cleavable N-terminal signal peptide (1..{sp_end_u16}) retained under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
-                ),
-            )
-            .with_remediation(remediation)
-            .with_opt_typed_action(
-                ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal),
-            );
-            if let Some(post) = sp_posterior {
-                item = item.with_calibrated_evidence(
-                    pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
-                );
-            }
-            out.push(CheckEmission::Issue(item));
-        }
-        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
-            out.push(CheckEmission::pass_chain(
-                chain.chain_id,
-                AuditPassCode::SignalPeptideDetected,
-            ));
-        }
-    }
-}
-
-fn emit_misordered_sp_diagnostic(
-    chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    topology: ChainTopologyClass,
-    leading_tag_span: ConstructSpan1,
-    sp_span: ConstructSpan1,
-    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
-    out: &mut Vec<CheckEmission>,
-) {
-    let sp_start = sp_span.start_1based();
-    let sp_end_u16 = sp_span.end_1based();
-    let tag_end = leading_tag_span.end_1based();
-    let next_start = sp_end_u16.saturating_add(1);
-    let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
-    let strip_action =
-        ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal);
-    match intent {
-        ConstructCompartmentIntent::Cytosolic => {
-            let remediation = build_cytosolic_sp_remediation(chain, topology, next_start, end_pos);
-            let mut item = AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                Some(sp_span),
-                AuditIssueCode::SignalPeptideInCytosolic,
-                format!(
-                    "Cleavable secretory signal peptide ({sp_start}..{sp_end_u16}) retained behind N-terminal tag cassette (1..{tag_end}) under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
-                ),
-            )
-            .with_remediation(remediation)
-            .with_opt_typed_action(strip_action);
-            if let Some(post) = sp_posterior {
-                item = item.with_calibrated_evidence(
-                    pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
-                );
-            }
-            out.push(CheckEmission::Issue(item));
-        }
-        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
-            let leader_span = ConstructSpan1::from_raw_1based(1, sp_end_u16);
-            let mut item = AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                leader_span,
-                AuditIssueCode::MisorderedTagBeforeSignalPeptide,
-                format!(
-                    "N-terminal tag/fusion cassette (1..{tag_end}) precedes secretory signal peptide ({sp_start}..{sp_end_u16}); hydrophilic tags upstream of an ER/periplasmic leader impair SRP/Sec61 translocation or are cleaved off by Signal Peptidase I."
-                ),
-            )
-            .with_remediation(format!(
-                "Place the secretory signal peptide ({sp_start}..{sp_end_u16}) flush at residue 1 ahead of the affinity tag (SP-Tag-Target) or strip 1..={sp_end_u16} ({next_start}..={end_pos}) and supply an exogenous vector leader."
-            ))
-            .with_opt_typed_action(strip_action);
-            if let Some(post) = sp_posterior {
-                item = item.with_calibrated_evidence(
-                    pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
-                );
-            }
-            out.push(CheckEmission::Issue(item));
-        }
-    }
-}
-
-fn build_cytosolic_sp_remediation(
-    chain: &ChainViabilityDto,
-    topology: ChainTopologyClass,
-    next_start: u16,
-    end_pos: u16,
-) -> String {
-    // INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7: reconcile SP remediation with
-    // `OMP_BETA_BARREL_IN_CYTOSOLIC` / uncroppable `TM_IN_CYTOSOLIC` by advising "Membrane"
-    // rather than contradicting with "Secreted".
-    if topology.is_outer_membrane_beta_barrel() {
-        return format!(
-            "Switch compartment intent to Membrane for native outer-membrane β-barrel translocation (or strip signal peptide 1..={} to {next_start}..={end_pos} for inclusion-body refolding in detergent/liposomes).",
-            next_start.saturating_sub(1),
-        );
-    }
-    if let Some(crop) = chain.soluble_core_crop.as_ref()
-        && chain.tm_helices > 0
-        && crop.crop_applied
-        && !crop.contains_transmembrane_helix()
-        && let Some(rec) = crop.recommended_span
-    {
-        format!(
-            "Strip signal peptide (crop to {next_start}..={end_pos}; downstream transmembrane anchor(s) also require soluble core crop {}..={}) or switch compartment intent to Secreted.",
-            rec.start_1based(),
-            rec.end_1based(),
-        )
-    } else if chain.tm_helices > 0 {
-        format!(
-            "Switch compartment intent to Membrane for native membrane translocation (or strip signal peptide to {next_start}..={end_pos} alongside transmembrane removal if a soluble ectodomain exists)."
-        )
-    } else {
-        format!(
-            "Strip signal peptide (crop to {next_start}..={end_pos}) or switch compartment intent to Secreted."
-        )
     }
 }

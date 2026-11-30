@@ -304,7 +304,7 @@ fn canary_req1_melittin_igk_pelb_ompa_post_leader_tags_and_mfa_prepro_nglyc_clea
             .as_ref()
             .expect("cleavage_profile");
         assert!(
-            cp.protease_site
+            cp.n_protease_site
                 .as_deref()
                 .is_some_and(|s| s.contains("TEV")),
             "{name} must detect post-leader TEV cleavage"

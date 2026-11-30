@@ -669,6 +669,30 @@ fn format_acc_label(noun: &str, acc: Option<&str>) -> String {
         .map_or_else(|| noun.to_owned(), |a| format!("{noun} '{a}'"))
 }
 
+/// Closed cause of an explicit user-supplied `parent` homology mismatch
+/// (`SYN-6`, `INV-W1B-5`, `INV-AUDIT-WRITEONLY-SINK-1`), formatted strictly inside
+/// `diagnostics::surface_and_evolution` as `Warning: PARENT_HOMOLOGY_MISMATCH`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ExplicitParentMismatchKind {
+    /// Clade/MSA evaluation abstained on `< 90.0%` aligned identity to `reference`.
+    LowAlignedIdentity {
+        aligned_pct_id: f32,
+        reference: ReferenceAnchor,
+    },
+    /// Pairwise indel-consistent alignment to the explicit `parent` had adequate overlap (`>= 50%`
+    /// and `>= min(25, min_len)`) but `< 90.0%` identity.
+    PairwiseLowIdentity { parent_label: String, pct_id: f32 },
+    /// Pairwise indel-consistent alignment to the explicit `parent` fell below the `50.0%` /
+    /// `min(25, min_len)`-aa overlap floor.
+    PairwiseLowOverlap {
+        parent_label: String,
+        aligned: usize,
+        min_len: usize,
+        min_aligned_cols: usize,
+        pct_id: f32,
+    },
+}
+
 /// Exhaustive outcome of evolutionary or 3D structural mutational `ΔE` fitness evaluation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum FitnessEvalOutcome {
@@ -681,6 +705,9 @@ pub(crate) enum FitnessEvalOutcome {
         /// (`INV-PR4-FITNESS-SCOPE-1`).
         aligned_cols_in_mature: u16,
     },
+    /// Explicit user-supplied `parent` failed the `>= 90.0%` identity or `>= 50%` overlap homology
+    /// contract (`SYN-6`, `INV-W1B-5`, `INV-AUDIT-WRITEONLY-SINK-1`).
+    ExplicitParentMismatch(ExplicitParentMismatchKind),
     AbstainedLowIdentity {
         aligned_pct_id: f32,
         reference: ReferenceAnchor,
@@ -774,7 +801,8 @@ impl FitnessEvalOutcome {
     pub(crate) fn scored(&self) -> Option<&ConstructFitnessSummary> {
         match self {
             Self::Scored { summary, .. } => Some(summary.as_ref()),
-            Self::AbstainedLowIdentity { .. }
+            Self::ExplicitParentMismatch(_)
+            | Self::AbstainedLowIdentity { .. }
             | Self::AbstainedLowCoverage { .. }
             | Self::AbstainedShallowClade { .. }
             | Self::AbstainedUnanchoredOrtholog { .. }
@@ -801,7 +829,9 @@ impl FitnessEvalOutcome {
             | Self::AbstainedParentMutationsOutsideDomain { reference, .. } => {
                 reference.is_structure_template()
             }
-            Self::AbstainedShallowClade { .. } | Self::NotApplicable => false,
+            Self::ExplicitParentMismatch(_)
+            | Self::AbstainedShallowClade { .. }
+            | Self::NotApplicable => false,
         }
     }
 
@@ -811,6 +841,7 @@ impl FitnessEvalOutcome {
     #[must_use]
     pub(crate) fn is_explicit_parent_anchored(&self) -> bool {
         match self {
+            Self::ExplicitParentMismatch(_) => true,
             Self::Scored { reference, .. }
             | Self::AbstainedLowIdentity { reference, .. }
             | Self::AbstainedLowCoverage { reference, .. }
@@ -831,6 +862,9 @@ impl FitnessEvalOutcome {
         rec_span: ConstructSpan1,
         cropped_clade: &CladeEvalOutcome,
     ) -> Self {
+        if matches!(self, Self::ExplicitParentMismatch(_)) {
+            return self.clone();
+        }
         if !self.is_mpnn_3d_only()
             && let CladeEvalOutcome::ShallowClade {
                 neff,
@@ -2157,15 +2191,26 @@ impl TagCassetteOutcome {
                 blocked_sites: profile.blocked_protease_sites.clone(),
             };
         }
-        let synthetic_protease = profile
-            .protease_site
+        let n_synth = profile
+            .n_protease_site
             .as_deref()
             .map(str::trim)
             .filter(|ps| !ps.is_empty() && !ps.eq_ignore_ascii_case("Signal peptidase I"));
+        let c_synth = profile
+            .c_protease_site
+            .as_deref()
+            .map(str::trim)
+            .filter(|ps| !ps.is_empty());
+        let synthetic_protease = match (n_synth, c_synth) {
+            (Some(n), Some(c)) => Some(format!("{n} + C-term {c}")),
+            (Some(n), None) => Some(n.to_owned()),
+            (None, Some(c)) => Some(format!("C-term {c}")),
+            (None, None) => None,
+        };
         if let Some(ps) = synthetic_protease {
             Self::CleavableSyntheticTag {
                 synthetic_tags,
-                protease_site: ps.to_owned(),
+                protease_site: ps,
             }
         } else if let Some(bare_ps) = profile
             .bare_cassette_protease_site

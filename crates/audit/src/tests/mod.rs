@@ -9,7 +9,7 @@ mod surface_cys_cofactors;
 mod tags_cleavage_degron;
 mod topology_crop_idr;
 
-use crate::dto::CheckEmission;
+use crate::diagnostics::CheckEmission;
 use crate::{
     AuditChecksSummaryDto, AuditIssueCode, AuditIssueDto, AuditIssueSeverity, AuditPassCode,
     AuditSkippedCode, ChainViabilityDto, ConstructAuditReportDto, DiagnosticActionKind,
@@ -131,7 +131,6 @@ fn category_for_skipped(code: AuditSkippedCode) -> ConstructDiagnosticCategory {
         S::BatchRankingSkipped
         | S::CladeConservationSkipped
         | S::DmsSkipped
-        | S::DmsWindowUnalignedSkipped
         | S::EpistasisFitnessSkipped
         | S::ParentMutationsOutsideScoredDomainSkipped
         | S::ProssRescueSkipped
@@ -169,56 +168,62 @@ pub(crate) fn flatten_check_emissions(
     };
     emissions
         .iter()
-        .map(|em| match em {
-            CheckEmission::Issue(issue) => TestDiagnosticItem {
-                severity: match issue.severity {
-                    AuditIssueSeverity::Error => ConstructDiagnosticSeverity::Error,
-                    AuditIssueSeverity::Warning => ConstructDiagnosticSeverity::Warning,
-                    AuditIssueSeverity::Info => ConstructDiagnosticSeverity::Info,
-                },
-                category: issue.category,
-                chain_id: issue.chain_id,
-                chain_ids: issue.chain_ids.clone(),
-                chain_header: header_for(issue.chain_id),
-                span: issue.span,
-                code: TestDiagCode::Issue(issue.code),
-                message: issue.message.clone(),
-                remediation: issue.remediation.clone(),
-                action_kind: issue.action_kind,
-                action_payload: issue.action_payload.clone(),
-                posterior_probability: issue.posterior_probability,
-                evidence_terms: issue.evidence_terms.clone(),
-            },
-            CheckEmission::Pass(pass) => TestDiagnosticItem {
-                severity: ConstructDiagnosticSeverity::Pass,
-                category: category_for_pass(pass.code),
-                chain_id: pass.chain_id,
-                chain_ids: Vec::new(),
-                chain_header: header_for(pass.chain_id),
-                span: None,
-                code: TestDiagCode::Pass(pass.code),
-                message: format!("Passed: {}", pass.code.as_str()),
-                remediation: None,
-                action_kind: None,
-                action_payload: None,
-                posterior_probability: None,
-                evidence_terms: Vec::new(),
-            },
-            CheckEmission::Skipped(skip) => TestDiagnosticItem {
-                severity: ConstructDiagnosticSeverity::Skipped,
-                category: category_for_skipped(skip.code),
-                chain_id: skip.chain_id,
-                chain_ids: Vec::new(),
-                chain_header: header_for(skip.chain_id),
-                span: None,
-                code: TestDiagCode::Skipped(skip.code),
-                message: skip.reason.clone(),
-                remediation: None,
-                action_kind: None,
-                action_payload: None,
-                posterior_probability: None,
-                evidence_terms: Vec::new(),
-            },
+        .map(|em| {
+            if let Some(issue) = em.as_issue() {
+                TestDiagnosticItem {
+                    severity: match issue.severity {
+                        AuditIssueSeverity::Error => ConstructDiagnosticSeverity::Error,
+                        AuditIssueSeverity::Warning => ConstructDiagnosticSeverity::Warning,
+                        AuditIssueSeverity::Info => ConstructDiagnosticSeverity::Info,
+                    },
+                    category: issue.category,
+                    chain_id: issue.chain_id,
+                    chain_ids: issue.chain_ids.clone(),
+                    chain_header: header_for(issue.chain_id),
+                    span: issue.span,
+                    code: TestDiagCode::Issue(issue.code),
+                    message: issue.message.clone(),
+                    remediation: issue.remediation.clone(),
+                    action_kind: issue.action_kind,
+                    action_payload: issue.action_payload.clone(),
+                    posterior_probability: issue.posterior_probability,
+                    evidence_terms: issue.evidence_terms.clone(),
+                }
+            } else if let Some(pass) = em.as_pass() {
+                TestDiagnosticItem {
+                    severity: ConstructDiagnosticSeverity::Pass,
+                    category: category_for_pass(pass.code),
+                    chain_id: pass.chain_id,
+                    chain_ids: Vec::new(),
+                    chain_header: header_for(pass.chain_id),
+                    span: None,
+                    code: TestDiagCode::Pass(pass.code),
+                    message: format!("Passed: {}", pass.code.as_str()),
+                    remediation: None,
+                    action_kind: None,
+                    action_payload: None,
+                    posterior_probability: None,
+                    evidence_terms: Vec::new(),
+                }
+            } else if let Some(skip) = em.as_skipped() {
+                TestDiagnosticItem {
+                    severity: ConstructDiagnosticSeverity::Skipped,
+                    category: category_for_skipped(skip.code),
+                    chain_id: skip.chain_id,
+                    chain_ids: Vec::new(),
+                    chain_header: header_for(skip.chain_id),
+                    span: None,
+                    code: TestDiagCode::Skipped(skip.code),
+                    message: skip.reason.clone(),
+                    remediation: None,
+                    action_kind: None,
+                    action_payload: None,
+                    posterior_probability: None,
+                    evidence_terms: Vec::new(),
+                }
+            } else {
+                unreachable!("CheckEmission has exactly 3 variants")
+            }
         })
         .collect()
 }

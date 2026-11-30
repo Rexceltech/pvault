@@ -4,13 +4,12 @@
 //! stoichiometry-aware buffer remediation and cross-referenced [`AuditIssueCode`] /
 //! [`AuditPassCode`] emission.
 
-pub(crate) use super::one_d_and_topology::reconcile_chain_isoelectric_cross_refs;
+use super::one_d_and_topology::emit_chain_ph74_buffer_diagnostic;
+use super::sink::{CheckEmission, CheckEmissionInner, DiagnosticSink};
 use super::{AuditIssueCode, AuditPassCode};
 use crate::ChainEvaluatedSummary;
 use crate::chain_eval::{ChainBiologyClass, ComplexStoichiometryKind, RescueTrackOutcome};
-use crate::dto::{
-    AuditIssueDto, AuditIssueSeverity, ChainSurfaceAuditDto, CheckEmission, ConstructDomainSpanDto,
-};
+use crate::dto::{AuditIssueDto, AuditIssueSeverity, ChainSurfaceAuditDto, ConstructDomainSpanDto};
 use crate::rescue::ProssRescueAbstention;
 use pvault_core::biophysics::{
     ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructCompartmentIntent,
@@ -188,7 +187,7 @@ fn build_no_joint_safe_window_diagnostic(
         } else {
             format!(" ({crashed_ids})")
         };
-        let diag = CheckEmission::Issue(
+        let diag = CheckEmission::issue(
             AuditIssueDto::for_complex(
                 AuditIssueSeverity::Info,
                 ConstructDiagnosticCategory::BufferAndIsoelectric,
@@ -252,7 +251,7 @@ fn build_no_joint_safe_window_diagnostic(
                 .to_owned(),
         ),
     };
-    let diag = CheckEmission::Issue(
+    let diag = CheckEmission::issue(
         AuditIssueDto::for_complex(
             AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
@@ -301,7 +300,7 @@ pub(crate) fn build_complex_colysis_ph_diagnostic_with_directive(
             } else {
                 format!(" ({crashed_ids})")
             };
-            let diag = CheckEmission::Issue(
+            let diag = CheckEmission::issue(
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
                     ConstructDiagnosticCategory::BufferAndIsoelectric,
@@ -893,7 +892,7 @@ fn evaluate_single_covalent_assembly_ph_diagnostic(
             optimal_ph,
             recommended_buffer: buffer,
         };
-        let diag = CheckEmission::Issue(
+        let diag = CheckEmission::issue(
             AuditIssueDto::for_complex(
                 AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::BufferAndIsoelectric,
@@ -919,7 +918,7 @@ fn evaluate_single_covalent_assembly_ph_diagnostic(
             optimal_ph,
             recommended_buffer: buffer,
         };
-        let diag = CheckEmission::Issue(
+        let diag = CheckEmission::issue(
             AuditIssueDto::for_complex(
                 AuditIssueSeverity::Info,
                 ConstructDiagnosticCategory::BufferAndIsoelectric,
@@ -937,7 +936,7 @@ fn evaluate_single_covalent_assembly_ph_diagnostic(
         return (directive, diag);
     }
     let directive = ComplexBufferDirective::NoJointSafeWindow;
-    let diag = CheckEmission::Issue(
+    let diag = CheckEmission::issue(
         AuditIssueDto::for_complex(
             AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
@@ -974,7 +973,7 @@ fn evaluate_effective_species_colysis(
         policy,
     );
     if used_covalent_merge
-        && let CheckEmission::Issue(ref mut issue) = diag
+        && let CheckEmissionInner::Issue(ref mut issue) = diag.0
         && !issue.chain_ids.is_empty()
     {
         let rep_usize: Vec<usize> = issue
@@ -999,10 +998,10 @@ fn evaluate_effective_species_colysis(
 }
 
 fn colysis_emissions_unchanged(raw: &CheckEmission, cropped: &CheckEmission) -> bool {
-    match (raw, cropped) {
-        (CheckEmission::Pass(a), CheckEmission::Pass(b)) => a == b,
-        (CheckEmission::Skipped(a), CheckEmission::Skipped(b)) => a.code == b.code,
-        (CheckEmission::Issue(a), CheckEmission::Issue(b)) => {
+    match (&raw.0, &cropped.0) {
+        (CheckEmissionInner::Pass(a), CheckEmissionInner::Pass(b)) => a == b,
+        (CheckEmissionInner::Skipped(a), CheckEmissionInner::Skipped(b)) => a.code == b.code,
+        (CheckEmissionInner::Issue(a), CheckEmissionInner::Issue(b)) => {
             a.code == b.code
                 && a.severity == b.severity
                 && a.message == b.message
@@ -1012,18 +1011,18 @@ fn colysis_emissions_unchanged(raw: &CheckEmission, cropped: &CheckEmission) -> 
     }
 }
 
-/// Evaluates raw and post-crop complex co-lysis pH diagnostics across valid complex subunits,
-/// collapsing covalently interchain-disulfide-linked heteromer assemblies via exact
-/// Henderson–Hasselbalch curve linearity (`INV-S3A-COV-BUFFER-5`, `INV-PR3-RW9-INLINE-COLYSIS-PH-6`,
-/// `INV-W4-3`).
-pub(crate) fn evaluate_complex_colysis_ph_diagnostics_with_policy(
+/// Emits deferred multimer per-chain pH 7.40 buffer diagnostics (strictly on canonical
+/// non-duplicate summaries, inline with the resolved [`ComplexBufferDirective`]) alongside raw
+/// and post-crop complex co-lysis pH diagnostics into write-only [`DiagnosticSink`]s
+/// (`INV-S3A-COV-BUFFER-5`, `INV-PR3-RW9-INLINE-COLYSIS-PH-6`, `INV-AUDIT-WRITEONLY-SINK-1`).
+pub(crate) fn emit_multimer_buffer_and_colysis_diagnostics(
     summaries: &[ChainEvaluatedSummary],
     stoichiometry: ComplexStoichiometryKind,
     policy: crate::dto::AuditPolicyContext,
-    diagnostics: &mut Vec<CheckEmission>,
-    post_crop_diagnostics: &mut Vec<CheckEmission>,
+    raw_sink: &mut DiagnosticSink,
+    post_crop_sink: &mut DiagnosticSink,
 ) {
-    if summaries.len() < 2 {
+    if !stoichiometry.is_multimer() {
         return;
     }
     let valid_summaries: Vec<&ChainEvaluatedSummary> = summaries
@@ -1031,6 +1030,26 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics_with_policy(
         .filter(|s| s.buffer_audit.is_some())
         .collect();
     if valid_summaries.len() < 2 {
+        for s in &valid_summaries {
+            if s.identical_to_chain_id.is_none() {
+                emit_chain_ph74_buffer_diagnostic(
+                    s.chain_id,
+                    s.raw_buffer_slice,
+                    stoichiometry,
+                    None,
+                    raw_sink,
+                );
+                if let Some(cropped_slice) = s.cropped_buffer_slice {
+                    emit_chain_ph74_buffer_diagnostic(
+                        s.chain_id,
+                        cropped_slice,
+                        stoichiometry,
+                        None,
+                        post_crop_sink,
+                    );
+                }
+            }
+        }
         return;
     }
     let (raw_species, raw_covalent) =
@@ -1042,13 +1061,23 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics_with_policy(
         stoichiometry,
         policy,
     );
-    reconcile_chain_isoelectric_cross_refs(diagnostics, raw_directive);
+    for s in &valid_summaries {
+        if s.identical_to_chain_id.is_none() {
+            emit_chain_ph74_buffer_diagnostic(
+                s.chain_id,
+                s.raw_buffer_slice,
+                stoichiometry,
+                Some(raw_directive),
+                raw_sink,
+            );
+        }
+    }
 
     let any_cropped = valid_summaries
         .iter()
         .any(|s| s.cropped_buffer_audit.is_some());
     if !any_cropped {
-        diagnostics.push(raw_diag);
+        raw_sink.emit(raw_diag);
         return;
     }
 
@@ -1061,34 +1090,23 @@ pub(crate) fn evaluate_complex_colysis_ph_diagnostics_with_policy(
         stoichiometry,
         policy,
     );
-    reconcile_chain_isoelectric_cross_refs(post_crop_diagnostics, cropped_directive);
+    for s in &valid_summaries {
+        if s.identical_to_chain_id.is_none()
+            && let Some(cropped_slice) = s.cropped_buffer_slice
+        {
+            emit_chain_ph74_buffer_diagnostic(
+                s.chain_id,
+                cropped_slice,
+                stoichiometry,
+                Some(cropped_directive),
+                post_crop_sink,
+            );
+        }
+    }
 
     let unchanged = colysis_emissions_unchanged(&raw_diag, &cropped_diag);
-    diagnostics.push(raw_diag);
+    raw_sink.emit(raw_diag);
     if !unchanged {
-        post_crop_diagnostics.push(cropped_diag);
+        post_crop_sink.emit(cropped_diag);
     }
-}
-
-/// Test-only convenience wrapper defaulting to `Cytosolic × Auto`.
-#[cfg(test)]
-pub(crate) fn evaluate_complex_colysis_ph_diagnostics(
-    summaries: &[ChainEvaluatedSummary],
-    stoichiometry: ComplexStoichiometryKind,
-    diagnostics: &mut Vec<CheckEmission>,
-    post_crop_diagnostics: &mut Vec<CheckEmission>,
-) {
-    let policy = crate::dto::AuditPolicyContext::new(
-        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
-        pvault_core::biophysics::ExpressionHost::Auto,
-        false,
-        false,
-    );
-    evaluate_complex_colysis_ph_diagnostics_with_policy(
-        summaries,
-        stoichiometry,
-        policy,
-        diagnostics,
-        post_crop_diagnostics,
-    );
 }

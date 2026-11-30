@@ -12,8 +12,8 @@
 //! - Bounded Pass-2 uncovered-flank enrichment and shallow-cluster near-exact stabilization.
 
 use crate::AuditSvc;
-use crate::chain_eval::frames::{PreparedChain, normalize_sequence_for_batch_seeding};
-use crate::chain_eval::{self, ChainAuditExecutionMode};
+use crate::chain_eval;
+use crate::chain_eval::frames::{PreparedChainState, normalize_sequence_for_batch_seeding};
 use crate::dto::{ConstructAuditQuery, ConstructAuditReportDto, ResolvedParentChain};
 use crate::fasta_input::finalize_empty_audit_report;
 use crate::sibling_assembly::{SequenceEquivalencePartition, SubunitEquivalencePartition};
@@ -812,8 +812,7 @@ fn seed_empty_chains_from_parent(
         {
             *cluster_pin = ClusterPin::AutoSeededForSuite(cid);
         }
-        parsed.issues.clear();
-        parsed.chains.push(ParsedFastaChain {
+        parsed.replace_with_seeded_chain(ParsedFastaChain {
             chain_id: 0,
             header: p0.label.clone(),
             raw_header: p0.label.clone(),
@@ -1077,8 +1076,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             };
             let rep = &spec.sampled_batch_candidates[rep_idx];
             *cluster_pin = ClusterPin::AutoSeededForSuite(modal_cid);
-            parsed.issues.clear();
-            parsed.chains.push(ParsedFastaChain {
+            parsed.replace_with_seeded_chain(ParsedFastaChain {
                 chain_id: 0,
                 header: rep.label.clone(),
                 raw_header: rep.label.clone(),
@@ -1104,10 +1102,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         if let Some(cid) = cluster_pin.cluster_id() {
             let profile = self.reader().unpack_centroid_profile(cid)?;
             if !profile.residues.is_empty() {
-                parsed.issues.clear();
                 let centroid_hdr = format!("cluster_{}_centroid", cid.get());
                 let termini = self.reader().cluster_centroid_termini(cid);
-                parsed.chains.push(ParsedFastaChain {
+                parsed.replace_with_seeded_chain(ParsedFastaChain {
                     chain_id: 0,
                     header: centroid_hdr.clone(),
                     raw_header: centroid_hdr,
@@ -1175,8 +1172,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 format!("{acc} {desc}")
             };
             let termini = self.reader().seq_termini_at(sid);
-            parsed.issues.clear();
-            parsed.chains.push(ParsedFastaChain {
+            parsed.replace_with_seeded_chain(ParsedFastaChain {
                 chain_id: 0,
                 header: acc,
                 raw_header,
@@ -2020,7 +2016,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 
     pub(crate) fn search_audit_chain_clusters_prepared(
         self,
-        prepared: &[PreparedChain],
+        prepared: &[PreparedChainState],
         cargo_chains: &[ParsedFastaChain],
         cluster_pin: ClusterPin,
         seeded_unique_member_sid: Option<SeqId>,
@@ -2052,7 +2048,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .member_indices
                 .iter()
                 .copied()
-                .filter(|&idx| prepared[idx].execution_mode == ChainAuditExecutionMode::FullProtein)
+                .filter(|&idx| prepared[idx].is_full_protein())
                 .collect();
             if active_members.is_empty() {
                 continue;
@@ -2060,9 +2056,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             let is_multi_copy = class.is_multi_copy();
             // INV-SEAM-5: preserve multi-copy permutation invariance by only enabling blocked
             // P1'==Pro scar probing when ALL active copies in the equivalence class carry that scar.
-            let all_blocked_scar = active_members
-                .iter()
-                .all(|&m| prepared[m].blocked_n_p1_prime_scar);
+            let all_blocked_scar = active_members.iter().all(|&m| {
+                prepared[m]
+                    .as_full_protein()
+                    .is_some_and(|v| v.blocked_n_p1_prime_scar)
+            });
             // RW-13: search once per exact distinct `cargo_chain.residues` sub-group so 1-aa
             // `Met1`-delta members never drop hits during `rebase_cargo_hits_to_eval_frame`.
             let exact_subgroups = group_members_by_exact_cargo(&active_members, cargo_chains);
@@ -2087,15 +2085,17 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     candidate_seqs,
                 );
                 for &m in &sub_members {
-                    let prep = &prepared[m];
+                    let Some(valid) = prepared[m].as_valid_chain() else {
+                        continue;
+                    };
                     hit_slots[m] = rebase_cargo_hits_to_eval_frame(
                         &raw_hits,
-                        prep.cargo_offset_in_eval,
-                        prep.eval_chain.residues.len(),
+                        valid.cargo_offset_in_eval,
+                        valid.eval_chain.residues.len(),
                     );
                     exact_member_anchors[m] = raw_anchor.map(|a| ExactMemberAnchor {
                         seq_id: a.seq_id,
-                        match_frame: prep
+                        match_frame: valid
                             .cassette_strip_kind
                             .compose_exact_match_frame(a.match_frame),
                         scope: a.scope,
@@ -2153,17 +2153,18 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 
     pub(crate) fn search_audit_chain_clusters(
         self,
-        parsed_chains: &[ParsedFastaChain],
-        chain_modes: &[ChainAuditExecutionMode],
+        prepared: &[PreparedChainState],
         cluster_pin: ClusterPin,
         seeded_unique_member_sid: Option<SeqId>,
         pass_mode: HomologSearchPassMode,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> anyhow::Result<ChainAuditSearchOutcome> {
+        let parsed_chains: Vec<ParsedFastaChain> =
+            prepared.iter().map(|p| p.cargo_chain().clone()).collect();
         let mut clusters = ChainClusterHitCsr::with_chain_capacity(parsed_chains.len());
         let mut exact_member_anchors: Vec<Option<ExactMemberAnchor>> =
             Vec::with_capacity(parsed_chains.len());
-        let partition = SequenceEquivalencePartition::from_parsed_chains(parsed_chains);
+        let partition = SequenceEquivalencePartition::from_parsed_chains(&parsed_chains);
         let mut chain_search_keys: Vec<(Option<ClusterId>, Option<ClusterId>)> =
             Vec::with_capacity(parsed_chains.len());
         let is_monomer = parsed_chains.len() == 1;
@@ -2177,11 +2178,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     chain.residues.len()
                 );
             }
-            let mode = chain_modes
-                .get(idx)
-                .copied()
-                .unwrap_or(ChainAuditExecutionMode::FullProtein);
-            if mode != ChainAuditExecutionMode::FullProtein {
+            if !prepared[idx].is_full_protein() {
                 chain_search_keys.push((None, None));
                 clusters.push_chain_hits(Vec::new());
                 exact_member_anchors.push(None);

@@ -27,14 +27,15 @@ use crate::crop_3d::{
     resolve_intent_crop_decision, score_nterm_cut_candidate,
 };
 use crate::diagnostics::complex_buffer::{
-    ComplexBufferDirective, evaluate_complex_colysis_ph_diagnostics,
-    reconcile_chain_isoelectric_cross_refs,
+    ComplexBufferDirective, emit_multimer_buffer_and_colysis_diagnostics,
 };
-use crate::diagnostics::{OneDDiagnosticsContext, SliceKind, dedup_post_crop_against_raw};
+use crate::diagnostics::{
+    CheckEmission, DiagnosticSink, OneDDiagnosticsContext, SliceKind, dedup_post_crop_against_raw,
+};
 use crate::domak_3d::{Domak3dInput, segment_domains_domak_3d};
 use crate::dto::{
-    ChainSurfaceAuditDto, ChainViabilityDto, CheckEmission, CofactorAnnotationDto,
-    CofactorProvenance, DiagnosticActionKind,
+    ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance,
+    DiagnosticActionKind,
 };
 use crate::linkers_orthologs::{
     CompartmentHintClass, LabeledDomainSpan, PdomFamilySummary, PreDomakPdomResult,
@@ -394,7 +395,7 @@ fn step1_cropped_inserts_pass_and_synthetic_tag_cassettes_do_not_pollute_liabili
         ),
     );
     let ch_ret = &rep_ret.chains[0];
-    assert_eq!(ch_ret.cp().protease_site, None);
+    assert!(!ch_ret.cp().has_any_protease_site());
     assert!(ch_ret.cp().target_core_span.is_some() && ch_ret.inter_domain_linkers.is_empty());
     assert_has_code(
         &rep_ret.all_diagnostics(),
@@ -1528,7 +1529,7 @@ fn edge_case_1b_1c_surface_audit_raw_cys_alignment_and_cropped_complex_ph_sweep(
 fn wave1c_dedup_post_crop_anchor_and_presence_only_pass_exemption() {
     let ch = make_idr_test_chain(150, (1, 30), true, (31, 150), None);
     let mk_issue = |sev, cat, span, code, msg: &str| {
-        CheckEmission::Issue(AuditIssueDto::for_chain(
+        CheckEmission::from_issue(AuditIssueDto::for_chain(
             ch.chain_id,
             sev,
             cat,
@@ -1537,8 +1538,8 @@ fn wave1c_dedup_post_crop_anchor_and_presence_only_pass_exemption() {
             msg.to_owned(),
         ))
     };
-    let mk_pass = |code| CheckEmission::pass_chain(ch.chain_id, code);
-    let mk_skip = |code, msg: &str| CheckEmission::skipped_chain(ch.chain_id, code, msg);
+    let mk_pass = |code| CheckEmission::test_pass_chain(ch.chain_id, code);
+    let mk_skip = |code, msg: &str| CheckEmission::test_skipped_chain(ch.chain_id, code, msg);
 
     // 1. Non-Empty Resolution Anchor retains one canonical Pass row when raw warning resolved
     let raw_warn = vec![
@@ -2105,12 +2106,13 @@ fn w1b_req3_canonical_cofactor_dedup_rule3_mofes_and_unverified_wording() {
     );
 
     // 4. Unverified 1D cofactor wording
-    let mut cof_diags = Vec::new();
-    crate::AuditSvc::<LocalMmapStorage>::emit_classified_cofactor_diagnostics(
+    let mut cof_diags = DiagnosticSink::new();
+    crate::diagnostics::multimer::emit_classified_cofactor_diagnostics_with_host(
         &[motif_heme],
+        pvault_core::biophysics::EffectiveExpressionHost::EColi,
         &mut cof_diags,
     );
-    let cof_flat = flatten_check_emissions(&cof_diags, &[]);
+    let cof_flat = flatten_check_emissions(&cof_diags.into_emissions(), &[]);
     assert_eq!(cof_flat.len(), 1);
     assert!(
         !cof_flat[0].message.contains("Structurally coordinated")
@@ -4124,27 +4126,15 @@ fn wave4b_4_homomer_buffer_remediation_and_hba_hbb_narrow_window_cross_ref() {
             summary_from_test_chain(&c)
         })
         .collect();
-    let d0 = CheckEmission::Issue(
-        AuditIssueDto::for_chain(
-            flat_chain.chain_id,
-            AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            None,
-            AuditIssueCode::IsoelectricCrashPh74,
-            "Isoelectric precipitation risk".to_owned(),
-        )
-        .with_remediation(
-            "Avoid pH 7.4 lysis/purification; use the complex-wide safe co-lysis pH window (see COMPLEX_BUFFER_PH_CONFLICT).".to_owned(),
-        ),
-    );
-    let (mut homomer_diags, mut post_diags) = (vec![d0], Vec::new());
-    evaluate_complex_colysis_ph_diagnostics(
+    let (mut homomer_sink, mut post_sink) = (DiagnosticSink::new(), DiagnosticSink::new());
+    emit_multimer_buffer_and_colysis_diagnostics(
         &flat_summaries,
         ComplexStoichiometryKind::Homomer,
-        &mut homomer_diags,
-        &mut post_diags,
+        AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),
+        &mut homomer_sink,
+        &mut post_sink,
     );
-    let flat_homomer = flatten_check_emissions(&homomer_diags, &[]);
+    let flat_homomer = flatten_check_emissions(&homomer_sink.into_emissions(), &[]);
     let rem = find_code(&flat_homomer, AuditIssueCode::ComplexBufferPhConflict)
         .expect("COMPLEX_BUFFER_PH_CONFLICT")
         .remediation
@@ -4157,7 +4147,7 @@ fn wave4b_4_homomer_buffer_remediation_and_hba_hbb_narrow_window_cross_ref() {
             || rem.contains("solubility tag")
     );
 
-    // 2. HBA+HBB narrow window cross-reference + reconcile_chain_isoelectric_cross_refs
+    // 2. HBA+HBB narrow window cross-reference emitted in one pass (no post-hoc rewrite)
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let hb_rep = audit_fasta(
         &svc,
@@ -4180,31 +4170,31 @@ fn wave4b_4_homomer_buffer_remediation_and_hba_hbb_narrow_window_cross_ref() {
         }
     }
 
-    let synth = CheckEmission::Issue(
-        AuditIssueDto::for_chain(
-            default_stub_chain("HBB_HUMAN", 147).chain_id,
-            AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            None,
-            AuditIssueCode::IsoelectricCrashPh74,
-            "Isoelectric risk".to_owned(),
-        )
-        .with_remediation(
-            "Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_CONFLICT). Monomer note: Shift buffer pH.".to_owned(),
-        ),
-    );
-    let mut synth_diags = vec![synth];
-    reconcile_chain_isoelectric_cross_refs(
-        &mut synth_diags,
-        ComplexBufferDirective::NarrowWindow {
-            ph_min: 6.50,
-            ph_max: 6.75,
-            optimal_ph: 6.60,
-            recommended_buffer: "MES",
-        },
-    );
-    let flat_synth = flatten_check_emissions(&synth_diags, &[]);
-    assert!(flat_synth[0].remediation.as_deref().is_some_and(|r| {
+    let mut synth_ch = make_minimal_chain_dto(&parse_res(HBB_SEQ));
+    synth_ch.buffer_audit = Some(IsoelectricBufferAuditDto {
+        in_precipitation_zone: true,
+        active_pi: 7.40,
+        net_charge_ph74: 0.10,
+        charge_curve_ph55_95: Some([0.10; 17]),
+        recommended_acidic_buffer: Some("MES pH 6.0"),
+        recommended_acidic_charge: Some(3.2),
+        ..IsoelectricBufferAuditDto::default()
+    });
+    let flat_synth = TestDiagFixtureSpec::new(&synth_ch)
+        .stoichiometry(ComplexStoichiometryKind::Heteromer)
+        .one_d_ctx(OneDDiagnosticsContext {
+            complex_buffer_directive: Some(ComplexBufferDirective::NarrowWindow {
+                ph_min: 6.50,
+                ph_max: 6.75,
+                optimal_ph: 6.60,
+                recommended_buffer: "MES",
+            }),
+            ..OneDDiagnosticsContext::default()
+        })
+        .emit();
+    let iso_synth =
+        find_code(&flat_synth, AuditIssueCode::IsoelectricCrashPh74).expect("inline narrow");
+    assert!(iso_synth.remediation.as_deref().is_some_and(|r| {
         r.contains("COMPLEX_BUFFER_PH_NARROW_WINDOW")
             && r.contains("6.60")
             && !r.contains("COMPLEX_BUFFER_PH_CONFLICT")

@@ -4474,7 +4474,8 @@ fn rm153_unmapped_msa_column_fail_closed() {
         },
         &[(u_pos, Residue::W)],
     );
-    assert!((fold_i - scale.alpha * mpnn[6][Residue::W.as_usize()]).abs() < 1e-5);
+    let rel_ddg = mpnn[6][Residue::W.as_usize()] - mpnn[6][ext_wt[u_pos].as_usize()];
+    assert!((fold_i - scale.alpha * rel_ddg).abs() < 1e-5);
     assert_eq!(fold_e, 0.0);
 }
 
@@ -6347,4 +6348,144 @@ fn rm171_r3_mpnn_3d_only_overhang_internal_insertion_abstains() -> anyhow::Resul
         assert!(ci.unscored_positions.is_empty());
     }
     Ok(())
+}
+
+#[test]
+fn mpnn_relative_ddg_tri_state_contract_and_baseline_shift_invariance() {
+    use super::mpnn_ensemble::{
+        MpnnRelativeDdg, mpnn_relative_ddg, mpnn_relative_ddg_from_baseline, mpnn_row_ref_baseline,
+    };
+
+    let mut row = [0.0_f32; 20];
+    for (i, slot) in row.iter_mut().enumerate() {
+        *slot = (i as f32) * 0.25 - 1.5;
+    }
+    // Canonical finite relative delta & exact zero self-substitution.
+    let d_ac = mpnn_relative_ddg(&row, Residue::A, Residue::C);
+    assert_eq!(d_ac, MpnnRelativeDdg::Finite(row[1] - row[0]));
+    assert_eq!(
+        mpnn_relative_ddg(&row, Residue::D, Residue::D),
+        MpnnRelativeDdg::Finite(0.0)
+    );
+    // Hoisted baseline matches direct lookup bit-for-bit.
+    let base = mpnn_row_ref_baseline(&row, Residue::A)
+        .into_finite()
+        .expect("finite");
+    assert_eq!(
+        mpnn_relative_ddg_from_baseline(&row, base, Residue::C.as_usize()),
+        d_ac
+    );
+
+    // Non-canonical residues (`U`/`O`/`B`/`Z`/`J`/`X`) return `NonCanonicalResidue`, never panic/poison.
+    for non_can in [
+        Residue::B,
+        Residue::Z,
+        Residue::J,
+        Residue::U,
+        Residue::O,
+        Residue::X,
+    ] {
+        assert_eq!(
+            mpnn_relative_ddg(&row, non_can, Residue::A),
+            MpnnRelativeDdg::NonCanonicalResidue
+        );
+        assert_eq!(
+            mpnn_relative_ddg(&row, Residue::A, non_can),
+            MpnnRelativeDdg::NonCanonicalResidue
+        );
+        assert_eq!(
+            mpnn_row_ref_baseline(&row, non_can),
+            MpnnRelativeDdg::NonCanonicalResidue
+        );
+    }
+
+    // Non-finite ref or alt entry returns `NonFiniteTensor` (including self-sub when ref is NaN).
+    let mut bad_ref = row;
+    bad_ref[Residue::A.as_usize()] = f32::NAN;
+    assert_eq!(
+        mpnn_relative_ddg(&bad_ref, Residue::A, Residue::C),
+        MpnnRelativeDdg::NonFiniteTensor
+    );
+    assert_eq!(
+        mpnn_relative_ddg(&bad_ref, Residue::A, Residue::A),
+        MpnnRelativeDdg::NonFiniteTensor
+    );
+    assert_eq!(
+        mpnn_row_ref_baseline(&bad_ref, Residue::A),
+        MpnnRelativeDdg::NonFiniteTensor
+    );
+
+    let mut bad_alt = row;
+    bad_alt[Residue::C.as_usize()] = f32::INFINITY;
+    assert_eq!(
+        mpnn_relative_ddg(&bad_alt, Residue::A, Residue::C),
+        MpnnRelativeDdg::NonFiniteTensor
+    );
+    assert_eq!(
+        mpnn_relative_ddg_from_baseline(&bad_alt, base, Residue::C.as_usize()),
+        MpnnRelativeDdg::NonFiniteTensor
+    );
+}
+
+#[test]
+fn mpnn_ensemble_scale_and_wt_delta_are_invariant_to_per_position_baseline_shift() {
+    // Uniform per-position additive shift `c` cancels identically across `compute_from_input`
+    // and `combine_wt_delta_mutations_with_ablation` (`INV-EPISTASIS-MPNN-REL-DDG-SSOT-4`).
+    let (table, ref_res, mpnn_zero) = build_rm153_synthetic_fixture(12);
+    let len = ref_res.len();
+    let ref_to_col: Vec<Option<usize>> = (0..len).map(Some).collect();
+    let ref_to_atom: Vec<Option<usize>> = (0..len).map(Some).collect();
+    let mut mpnn_shifted = mpnn_zero.clone();
+    for (p, s_row) in mpnn_shifted.iter_mut().enumerate() {
+        let shift = 3.25_f32 + (p as f32) * 0.1;
+        for slot in s_row.iter_mut() {
+            *slot += shift;
+        }
+    }
+    let scale_zero = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &table,
+        ref_residues: &ref_res,
+        ref_to_col: &ref_to_col,
+        ref_to_mpnn_atom: &ref_to_atom,
+        mpnn_ddg_nats: &mpnn_zero,
+        atom_reliability: None,
+    })
+    .expect("zero scale");
+    let scale_shifted = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &table,
+        ref_residues: &ref_res,
+        ref_to_col: &ref_to_col,
+        ref_to_mpnn_atom: &ref_to_atom,
+        mpnn_ddg_nats: &mpnn_shifted,
+        atom_reliability: None,
+    })
+    .expect("shifted scale");
+    assert!((scale_zero.alpha - scale_shifted.alpha).abs() < 1e-5);
+
+    let wt_ctx = table.prepare_wt_epistasis_context(&ref_res);
+    let muts = [(2usize, Residue::W), (5usize, Residue::D)];
+    let s_zero = scale_zero.combine_wt_delta_mutations_with_ablation(
+        &WtDeltaMpnnInput {
+            table: &table,
+            wt_ctx: &wt_ctx,
+            wt_residues: &ref_res,
+            ref_to_mpnn_atom: &ref_to_atom,
+            mpnn_ddg_nats: &mpnn_zero,
+            atom_reliability: None,
+        },
+        &muts,
+    );
+    let s_shifted = scale_shifted.combine_wt_delta_mutations_with_ablation(
+        &WtDeltaMpnnInput {
+            table: &table,
+            wt_ctx: &wt_ctx,
+            wt_residues: &ref_res,
+            ref_to_mpnn_atom: &ref_to_atom,
+            mpnn_ddg_nats: &mpnn_shifted,
+            atom_reliability: None,
+        },
+        &muts,
+    );
+    assert!((s_zero.total - s_shifted.total).abs() < 1e-4);
+    assert!((s_zero.raw_mpnn_nats - s_shifted.raw_mpnn_nats).abs() < 1e-4);
 }

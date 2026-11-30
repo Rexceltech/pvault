@@ -44,6 +44,99 @@ pub const MIN_MPNN_ENSEMBLE_WEIGHT_SUM: f64 = 2.0;
 /// division by zero when computing $\alpha = \sigma_{\text{MSA}} / \sigma_{\text{MPNN}}$.
 pub const MIN_MPNN_ENSEMBLE_STD: f64 = 1e-6;
 
+/// Closed 3-state outcome of evaluating a parent-relative `ProteinMPNN` substitution delta
+/// (`row[alt_idx] - row[ref_idx]`, `INV-EPISTASIS-MPNN-REL-DDG-SSOT-4`).
+///
+/// Explicitly separates non-canonical residues (`U`/`O`/`B`/`Z`/`J`/`X`, which MUST abstain without
+/// panicking or poisoning) from non-finite tensor corruption (`NaN`/`±Inf`, which MUST poison
+/// fail-closed MPNN accumulators).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum MpnnRelativeDdg {
+    Finite(f32),
+    NonCanonicalResidue,
+    NonFiniteTensor,
+}
+
+impl MpnnRelativeDdg {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn into_finite(self) -> Option<f32> {
+        match self {
+            Self::Finite(v) => Some(v),
+            Self::NonCanonicalResidue | Self::NonFiniteTensor => None,
+        }
+    }
+}
+
+/// Evaluates the parent-relative `ProteinMPNN` `ddG` (`row[alt_idx] - row[ref_idx]`) for
+/// `(ref_aa, alt_aa)` via the single-source-of-truth tri-state contract
+/// (`INV-EPISTASIS-MPNN-REL-DDG-SSOT-4`).
+#[inline]
+#[must_use]
+pub(crate) fn mpnn_relative_ddg(
+    row: &[f32; 20],
+    ref_aa: Residue,
+    alt_aa: Residue,
+) -> MpnnRelativeDdg {
+    let (Some(ref_idx), Some(alt_idx)) = (canonical_aa_index(ref_aa), canonical_aa_index(alt_aa))
+    else {
+        return MpnnRelativeDdg::NonCanonicalResidue;
+    };
+    let ref_v = row[ref_idx];
+    let alt_v = row[alt_idx];
+    if !ref_v.is_finite() || !alt_v.is_finite() {
+        return MpnnRelativeDdg::NonFiniteTensor;
+    }
+    let delta = alt_v - ref_v;
+    if delta.is_finite() {
+        MpnnRelativeDdg::Finite(delta)
+    } else {
+        MpnnRelativeDdg::NonFiniteTensor
+    }
+}
+
+/// Hoisted per-column reference baseline lookup for 20-AA inner DMS loops
+/// (`INV-EPISTASIS-MPNN-REL-DDG-SSOT-4`).
+#[inline]
+#[must_use]
+pub(crate) fn mpnn_row_ref_baseline(row: &[f32; 20], ref_aa: Residue) -> MpnnRelativeDdg {
+    let Some(ref_idx) = canonical_aa_index(ref_aa) else {
+        return MpnnRelativeDdg::NonCanonicalResidue;
+    };
+    let ref_v = row[ref_idx];
+    if ref_v.is_finite() {
+        MpnnRelativeDdg::Finite(ref_v)
+    } else {
+        MpnnRelativeDdg::NonFiniteTensor
+    }
+}
+
+/// Computes `row[alt_idx] - ref_ddg` given a pre-validated finite `ref_ddg` from
+/// [`mpnn_row_ref_baseline`].
+#[inline]
+#[must_use]
+pub(crate) fn mpnn_relative_ddg_from_baseline(
+    row: &[f32; 20],
+    ref_ddg: f32,
+    alt_idx: usize,
+) -> MpnnRelativeDdg {
+    if !ref_ddg.is_finite() {
+        return MpnnRelativeDdg::NonFiniteTensor;
+    }
+    let Some(&alt_v) = row.get(alt_idx) else {
+        return MpnnRelativeDdg::NonCanonicalResidue;
+    };
+    if !alt_v.is_finite() {
+        return MpnnRelativeDdg::NonFiniteTensor;
+    }
+    let delta = alt_v - ref_ddg;
+    if delta.is_finite() {
+        MpnnRelativeDdg::Finite(delta)
+    } else {
+        MpnnRelativeDdg::NonFiniteTensor
+    }
+}
+
 /// Minimum fraction (`50%`) of MSA-aligned reference positions mapped onto the 3D template required
 /// before activating [`FitnessSource::MsaPlusMpnn3d`].
 pub const MIN_MPNN_3D_COVERAGE_FRAC: f32 = 0.50;
@@ -1251,21 +1344,30 @@ impl MpnnEnsembleScale {
             let rsalor_r = site_opt.map_or(1.0_f64, |s| {
                 f64::from(s.rsalor_msa_scale(msa_context, col_cons))
             });
-            let Some(wt_idx) = canonical_aa_index(inp.ref_residues[r]) else {
+            let ref_aa = inp.ref_residues[r];
+            let Some(wt_idx) = canonical_aa_index(ref_aa) else {
                 continue;
             };
             let wt_msa_total = inp.table.dms_delta_e[col_idx][wt_idx];
             if !wt_msa_total.is_finite() {
                 continue;
             }
+            let Some(ref_mpnn_ddg) = mpnn_row_ref_baseline(mpnn_row, ref_aa).into_finite() else {
+                continue;
+            };
             let msa_row = &inp.table.dms_delta_e[col_idx];
-            for alt_idx in 0..20 {
+            for (alt_idx, &msa_val) in msa_row.iter().enumerate() {
                 if alt_idx == wt_idx {
                     continue;
                 }
+                let Some(rel_mpnn) =
+                    mpnn_relative_ddg_from_baseline(mpnn_row, ref_mpnn_ddg, alt_idx).into_finite()
+                else {
+                    continue;
+                };
                 welford.push(
-                    rsalor_r * f64::from(msa_row[alt_idx] - wt_msa_total),
-                    f64::from(mpnn_row[alt_idx]),
+                    rsalor_r * f64::from(msa_val - wt_msa_total),
+                    f64::from(rel_mpnn),
                     q_r,
                 );
             }
@@ -1596,8 +1698,7 @@ impl MpnnEnsembleScale {
             let atom_opt = inp.ref_to_mpnn_atom.get(pos0).copied().flatten();
             let mpnn_ddg = atom_opt
                 .and_then(|atom_idx| inp.mpnn_ddg_nats.get(atom_idx))
-                .and_then(|row| canonical_aa_index(alt_aa).map(|alt_idx| row[alt_idx]))
-                .filter(|v| v.is_finite());
+                .and_then(|row| mpnn_relative_ddg(row, wt_aa, alt_aa).into_finite());
             let site_rel = atom_opt.and_then(|atom_idx| {
                 inp.atom_reliability
                     .and_then(|rel| rel.get(atom_idx).copied())
@@ -1704,8 +1805,7 @@ impl MsaMpnnSiteAccum {
         ref_aa: Residue,
         q_aa: Residue,
     ) {
-        let (Some(_), Some(alt_idx)) = (canonical_aa_index(ref_aa), canonical_aa_index(q_aa))
-        else {
+        let (Some(_), Some(_)) = (canonical_aa_index(ref_aa), canonical_aa_index(q_aa)) else {
             return;
         };
         let col_opt = inp
@@ -1717,8 +1817,8 @@ impl MsaMpnnSiteAccum {
         let Some(col_idx) = col_opt else {
             if let Some(atom_idx) = inp.ref_to_mpnn_atom.get(r_idx).copied().flatten()
                 && let Some(row) = inp.mpnn_ddg_nats.get(atom_idx)
+                && let Some(ddg) = mpnn_relative_ddg(row, ref_aa, q_aa).into_finite()
             {
-                let ddg = row[alt_idx];
                 let site_rel = inp
                     .atom_reliability
                     .and_then(|rel| rel.get(atom_idx).copied());
@@ -1741,25 +1841,23 @@ impl MsaMpnnSiteAccum {
 
         if let Some(atom_idx) = inp.ref_to_mpnn_atom.get(r_idx).copied().flatten()
             && let Some(row) = inp.mpnn_ddg_nats.get(atom_idx)
+            && let Some(ddg) = mpnn_relative_ddg(row, ref_aa, q_aa).into_finite()
         {
-            let ddg = row[alt_idx];
-            if ddg.is_finite() {
-                let site_rel = inp
-                    .atom_reliability
-                    .and_then(|rel| rel.get(atom_idx).copied());
-                let col_cons = inp.table.column_conservation(col_idx);
-                let base = inp.scale.site_fusion_baseline(site_rel, col_cons);
-                let terms = inp
-                    .scale
-                    .asymmetric_terms_from_baseline(base, site_indep, site_epi, ddg);
-                self.mapped_sub_sites += 1;
-                self.sum_mapped_w_base += 1.0 - base.msa_eff;
-                self.sum_mapped_w_rebal += 1.0 - terms.msa_eff_rebal;
-                self.raw_mpnn_nats += ddg;
-                self.indep_adjust += (terms.msa_eff_indep - 1.0) * site_indep
-                    + terms.w_eff * (inp.scale.alpha * terms.ddg_eff);
-                self.epi_site_adjust += (terms.msa_eff_epi - 1.0) * site_epi;
-            }
+            let site_rel = inp
+                .atom_reliability
+                .and_then(|rel| rel.get(atom_idx).copied());
+            let col_cons = inp.table.column_conservation(col_idx);
+            let base = inp.scale.site_fusion_baseline(site_rel, col_cons);
+            let terms = inp
+                .scale
+                .asymmetric_terms_from_baseline(base, site_indep, site_epi, ddg);
+            self.mapped_sub_sites += 1;
+            self.sum_mapped_w_base += 1.0 - base.msa_eff;
+            self.sum_mapped_w_rebal += 1.0 - terms.msa_eff_rebal;
+            self.raw_mpnn_nats += ddg;
+            self.indep_adjust += (terms.msa_eff_indep - 1.0) * site_indep
+                + terms.w_eff * (inp.scale.alpha * terms.ddg_eff);
+            self.epi_site_adjust += (terms.msa_eff_epi - 1.0) * site_epi;
         }
     }
 }
@@ -2226,41 +2324,44 @@ impl Mpnn3dSubAccum {
             self.events.push(ConstructMutationEvent::Sub { pos1 });
         }
         let mut site_scored = false;
-        if let Some(ref_idx) = canonical_aa_index(ref_aa)
-            && let Some(alt_idx) = canonical_aa_index(q_aa)
-            && let Some(atom_idx) = ctx.ref_to_mpnn_atom.get(r_idx).copied().flatten()
+        if let Some(atom_idx) = ctx.ref_to_mpnn_atom.get(r_idx).copied().flatten()
             && let Some(row) = ctx.mpnn_ddg_nats.get(atom_idx)
         {
-            let ddg = row[alt_idx] - row[ref_idx];
-            let site_rel = ctx
-                .atom_reliability
-                .and_then(|rel| rel.get(atom_idx).copied())
-                .unwrap_or(SiteFusionReliability::NEUTRAL);
-            let w0 = adaptive_mpnn_weight(MsaFusionContext::ZERO, site_rel);
-            if !ddg.is_finite() {
-                self.mpnn_nats_finite = false;
-            } else if w0 > 0.0 {
-                site_scored = true;
-                self.scored_sites = self.scored_sites.saturating_add(1);
-                self.raw_mpnn_nats += ddg;
-                let bits = mpnn_nats_to_bits(ddg);
-                if ctx
-                    .buried_core_atom_mask
-                    .and_then(|m| m.get(atom_idx).copied())
-                    .unwrap_or(false)
-                {
-                    self.worst_buried_core_site_bits = Some(
-                        self.worst_buried_core_site_bits
-                            .map_or(bits, |cur: f32| cur.min(bits)),
-                    );
+            match mpnn_relative_ddg(row, ref_aa, q_aa) {
+                MpnnRelativeDdg::NonCanonicalResidue => {}
+                MpnnRelativeDdg::NonFiniteTensor => {
+                    self.mpnn_nats_finite = false;
                 }
-                let desc = format!(
-                    "{}{}{} (MPNN={ddg:+.2} nats)",
-                    ref_aa.to_char(),
-                    r_idx + 1,
-                    q_aa.to_char()
-                );
-                update_worst_defect(&mut self.worst_sub, (bits, desc));
+                MpnnRelativeDdg::Finite(ddg) => {
+                    let site_rel = ctx
+                        .atom_reliability
+                        .and_then(|rel| rel.get(atom_idx).copied())
+                        .unwrap_or(SiteFusionReliability::NEUTRAL);
+                    let w0 = adaptive_mpnn_weight(MsaFusionContext::ZERO, site_rel);
+                    if w0 > 0.0 {
+                        site_scored = true;
+                        self.scored_sites = self.scored_sites.saturating_add(1);
+                        self.raw_mpnn_nats += ddg;
+                        let bits = mpnn_nats_to_bits(ddg);
+                        if ctx
+                            .buried_core_atom_mask
+                            .and_then(|m| m.get(atom_idx).copied())
+                            .unwrap_or(false)
+                        {
+                            self.worst_buried_core_site_bits = Some(
+                                self.worst_buried_core_site_bits
+                                    .map_or(bits, |cur: f32| cur.min(bits)),
+                            );
+                        }
+                        let desc = format!(
+                            "{}{}{} (MPNN={ddg:+.2} nats)",
+                            ref_aa.to_char(),
+                            r_idx + 1,
+                            q_aa.to_char()
+                        );
+                        update_worst_defect(&mut self.worst_sub, (bits, desc));
+                    }
+                }
             }
         }
         if !site_scored && let Some(pos1) = pos1_opt {
@@ -3019,18 +3120,18 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_extra_locks(
             continue;
         }
         let ref_char = ref_aa.to_char();
-        let ref_ddg = row[ref_aa.as_usize()];
-        if !ref_ddg.is_finite() {
+        let Some(ref_ddg) = mpnn_row_ref_baseline(row, ref_aa).into_finite() else {
             continue;
-        }
+        };
         for &cand_aa in &Residue::ALL[..20] {
             if cand_aa == ref_aa {
                 continue;
             }
-            let ddg = row[cand_aa.as_usize()] - ref_ddg;
-            if !ddg.is_finite() {
+            let Some(ddg) =
+                mpnn_relative_ddg_from_baseline(row, ref_ddg, cand_aa.as_usize()).into_finite()
+            else {
                 continue;
-            }
+            };
             let score_bits = mpnn_nats_to_bits(ddg);
             let mut_char = cand_aa.to_char();
             singles.push(DmsSingleMutantEntry {

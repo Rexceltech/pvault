@@ -258,9 +258,11 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             chain,
             slice_kind: SliceKind::FullConstruct,
             vault_name: None,
-            execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            chain_kind: crate::chain_eval::EvaluatedChainKind::FullProtein,
             policy: crate::AuditPolicyContext::new(intent, host, include_rescue, false),
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
+            opt_out_collapse_mask: crate::diagnostics::ComplexOptOutCollapseMask::NONE,
+            sp_cys_adjustment: &crate::diagnostics::SpCleavedCysAdjustment::None,
             ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
             suite: crate::diagnostics::AuditSuiteRequest::default(),
             has_explicit_parent: false,
@@ -295,7 +297,8 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
             linker_eval: &linker_eval,
             crop_decision: &crop_decision,
-        }),
+        })
+        .into_emissions(),
         std::slice::from_ref(chain),
     )
 }
@@ -334,6 +337,19 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         primary_template_accession,
         buffer_audit: chain.buffer_audit,
         cropped_buffer_audit: chain.cropped_buffer_audit,
+        raw_buffer_slice: crate::diagnostics::ChainBufferEmitSlice {
+            buffer_audit: chain.buffer_audit,
+            gravy: chain.gravy,
+            protein_sol_score: chain.protein_sol_score,
+        },
+        cropped_buffer_slice: chain.cropped_buffer_audit.map(|buf| {
+            crate::diagnostics::ChainBufferEmitSlice {
+                buffer_audit: Some(buf),
+                gravy: chain.gravy,
+                protein_sol_score: chain.protein_sol_score,
+            }
+        }),
+        has_truncated_globular_domain: false,
         covalent_heteromer,
         compartment_hints: chain.compartment_hints.clone(),
         oxidizing_3d_disulfides: crate::multimer::count_oxidizing_3d_disulfides(
@@ -1672,11 +1688,12 @@ pub(super) struct TestDiagFixtureSpec<'a> {
     pub(super) chain: &'a ChainViabilityDto,
     pub(super) slice_kind: SliceKind,
     pub(super) vault_name: Option<&'a str>,
-    pub(super) execution_mode: crate::chain_eval::ChainAuditExecutionMode,
+    pub(super) chain_kind: crate::chain_eval::EvaluatedChainKind,
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) host: pvault_core::biophysics::ExpressionHost,
     pub(super) include_rescue: bool,
     pub(super) stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
+    pub(super) opt_out_collapse_mask: crate::diagnostics::ComplexOptOutCollapseMask,
     pub(super) ortholog_ctx: crate::diagnostics::OrthologComplexContext,
     pub(super) suite: crate::diagnostics::AuditSuiteRequest,
     pub(super) has_explicit_parent: bool,
@@ -1717,11 +1734,12 @@ impl<'a> TestDiagFixtureSpec<'a> {
             chain,
             slice_kind: SliceKind::FullConstruct,
             vault_name: None,
-            execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            chain_kind: crate::chain_eval::EvaluatedChainKind::FullProtein,
             intent: ConstructCompartmentIntent::Cytosolic,
             host: pvault_core::biophysics::ExpressionHost::Auto,
             include_rescue: false,
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
+            opt_out_collapse_mask: crate::diagnostics::ComplexOptOutCollapseMask::NONE,
             ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
             suite: crate::diagnostics::AuditSuiteRequest::default(),
             has_explicit_parent: false,
@@ -1778,11 +1796,16 @@ impl<'a> TestDiagFixtureSpec<'a> {
         self
     }
 
-    pub(super) fn execution_mode(
+    pub(super) fn chain_kind(mut self, kind: crate::chain_eval::EvaluatedChainKind) -> Self {
+        self.chain_kind = kind;
+        self
+    }
+
+    pub(super) fn opt_out_collapse_mask(
         mut self,
-        mode: crate::chain_eval::ChainAuditExecutionMode,
+        mask: crate::diagnostics::ComplexOptOutCollapseMask,
     ) -> Self {
-        self.execution_mode = mode;
+        self.opt_out_collapse_mask = mask;
         self
     }
 
@@ -1887,11 +1910,19 @@ impl<'a> TestDiagFixtureSpec<'a> {
         self
     }
 
-    pub(super) fn emit_raw(self) -> Vec<crate::dto::CheckEmission> {
-        let (def_clade, def_fit) = derive_test_clade_and_fitness(self.chain);
-        let clade = self.clade_outcome.unwrap_or(def_clade);
-        let fitness = self.fitness_outcome.unwrap_or(def_fit);
-        let (def_pross, def_serp) = if !self.include_rescue {
+    fn default_rescue_outcomes(
+        &self,
+    ) -> (
+        crate::chain_eval::RescueTrackOutcome<
+            pvault_3d::ProssRescueMutationDto,
+            crate::surface_and_rescue::ProssRescueAbstention,
+        >,
+        crate::chain_eval::RescueTrackOutcome<
+            pvault_3d::SerpPatchDto,
+            crate::surface_and_rescue::SerpRescueAbstention,
+        >,
+    ) {
+        if !self.include_rescue {
             (
                 crate::chain_eval::RescueTrackOutcome::NotRequested,
                 crate::chain_eval::RescueTrackOutcome::NotRequested,
@@ -1917,7 +1948,14 @@ impl<'a> TestDiagFixtureSpec<'a> {
                 crate::chain_eval::RescueTrackOutcome::NoneNeeded,
                 crate::chain_eval::RescueTrackOutcome::NoneNeeded,
             )
-        };
+        }
+    }
+
+    pub(super) fn emit_raw(self) -> Vec<crate::diagnostics::CheckEmission> {
+        let (def_pross, def_serp) = self.default_rescue_outcomes();
+        let (def_clade, def_fit) = derive_test_clade_and_fitness(self.chain);
+        let clade = self.clade_outcome.unwrap_or(def_clade);
+        let fitness = self.fitness_outcome.unwrap_or(def_fit);
         let pross = self.pross_outcome.unwrap_or(def_pross);
         let serp = self.serp_outcome.unwrap_or(def_serp);
         let surface_cys = self.surface_cys_eval.unwrap_or_else(|| {
@@ -1934,13 +1972,18 @@ impl<'a> TestDiagFixtureSpec<'a> {
             )
         });
         let crop_dec = self.crop_decision.unwrap_or_else(|| {
-            crate::crop_3d::resolve_intent_crop_decision(self.chain.crop(), self.intent, None, None)
+            self.chain
+                .soluble_core_crop
+                .as_ref()
+                .map_or(crate::chain_eval::CropDecision::NotNeeded, |crop| {
+                    crate::crop_3d::resolve_intent_crop_decision(crop, self.intent, None, None)
+                })
         });
         emit_slice_diagnostics(&AuditedSlice {
             chain: self.chain,
             slice_kind: self.slice_kind,
             vault_name: self.vault_name,
-            execution_mode: self.execution_mode,
+            chain_kind: self.chain_kind,
             policy: crate::AuditPolicyContext::new(
                 self.intent,
                 self.host,
@@ -1948,6 +1991,8 @@ impl<'a> TestDiagFixtureSpec<'a> {
                 false,
             ),
             stoichiometry: self.stoichiometry,
+            opt_out_collapse_mask: self.opt_out_collapse_mask,
+            sp_cys_adjustment: &crate::diagnostics::SpCleavedCysAdjustment::None,
             ortholog_ctx: self.ortholog_ctx,
             suite: self.suite,
             has_explicit_parent: self.has_explicit_parent,
@@ -1984,6 +2029,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             linker_eval: &linker,
             crop_decision: &crop_dec,
         })
+        .into_emissions()
     }
 
     pub(super) fn emit(self) -> Vec<TestDiagnosticItem> {

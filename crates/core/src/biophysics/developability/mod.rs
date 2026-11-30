@@ -457,8 +457,13 @@ pub struct CleavageMatureProfileDto {
     pub detected_tags: Vec<DetectedTerminalTagDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
+    /// Active N-terminal cleavage protease label (e.g., `"TEV (ENLYFQ↓X)"`, `"Signal peptidase I"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protease_site: Option<String>,
+    pub n_protease_site: Option<String>,
+    /// Active C-terminal cleavage protease label without ad-hoc `"C-term "` prefix
+    /// (e.g., `"TEV (ENLYFQ↓X)"`, `"Sortase A (LPXT↓G)"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_protease_site: Option<String>,
     /// Closed authoritative N-terminal cleavage mechanism (`RW-1`, `RW-8`).
     #[serde(default, skip_serializing_if = "CleavageMechanism::is_none")]
     pub n_cleavage_mechanism: CleavageMechanism,
@@ -496,6 +501,35 @@ pub struct CleavageMatureProfileDto {
 }
 
 impl CleavageMatureProfileDto {
+    /// Returns `true` iff either an N-terminal or C-terminal active protease cleavage site is set.
+    #[inline]
+    #[must_use]
+    pub const fn has_any_protease_site(&self) -> bool {
+        self.n_protease_site.is_some() || self.c_protease_site.is_some()
+    }
+
+    /// Formats a human-readable combined display string (`"<N>"`, `"C-term <C>"`, or
+    /// `"<N> + C-term <C>"`) strictly for CLI/remediation prose (`INV-AUDIT-PROTEASE-TERM-SPLIT-3`).
+    #[must_use]
+    pub fn display_protease_sites(&self) -> Option<String> {
+        let n = self
+            .n_protease_site
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let c = self
+            .c_protease_site
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (n, c) {
+            (Some(n_lbl), Some(c_lbl)) => Some(format!("{n_lbl} + C-term {c_lbl}")),
+            (Some(n_lbl), None) => Some(n_lbl.to_owned()),
+            (None, Some(c_lbl)) => Some(format!("C-term {c_lbl}")),
+            (None, None) => None,
+        }
+    }
+
     /// Returns `true` iff this chain has zero detected terminal tags, protease cleavage cuts,
     /// blocked protease sites, pyroglutamate risks, or destabilizing N-degron outcomes.
     #[inline]
@@ -503,7 +537,7 @@ impl CleavageMatureProfileDto {
     pub fn is_untagged_and_stable(&self) -> bool {
         self.detected_tags.is_empty()
             && self.blocked_protease_sites.is_empty()
-            && self.protease_site.is_none()
+            && !self.has_any_protease_site()
             && self.n_cleavage_mechanism.is_none()
             && self.bare_cassette_protease_site.is_none()
             && self.cleavage_pos.is_none()
@@ -570,18 +604,6 @@ fn compute_molar_extinction_280(comp: &AaComposition, intent: ConstructCompartme
 #[inline]
 pub(super) fn round_2dp(v: f32) -> f32 {
     (v * 100.0).round() / 100.0
-}
-
-fn format_combined_protease_site(
-    n_prot: Option<&'static str>,
-    c_prot: Option<&'static str>,
-) -> Option<String> {
-    match (n_prot, c_prot) {
-        (Some(n), Some(c)) => Some(format!("{n} + C-term {c}")),
-        (Some(n), None) => Some(n.to_owned()),
-        (None, Some(c)) => Some(format!("C-term {c}")),
-        (None, None) => None,
-    }
 }
 
 /// Evaluates the expressed construct (`1..=expressed_len`), the physically produced mature
@@ -872,7 +894,8 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
 struct ResolvedCleavageBounds {
     detected_tags: Vec<DetectedTerminalTagDto>,
     blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
-    protease_site: Option<String>,
+    n_protease_site: Option<String>,
+    c_protease_site: Option<String>,
     n_cleavage_mechanism: CleavageMechanism,
     bare_cassette_protease_site: Option<String>,
     cleavage_pos_1based: Option<u16>,
@@ -1128,8 +1151,9 @@ fn resolve_cleavage_and_core_bounds(
         };
     }
 
-    let protease_site = format_combined_protease_site(n_state.n_prot_label, c_prot_label);
-    let bare_cassette_protease_site = if protease_site.is_none() {
+    let n_protease_site = n_state.n_prot_label.map(str::to_owned);
+    let c_protease_site = c_prot_label.map(str::to_owned);
+    let bare_cassette_protease_site = if n_protease_site.is_none() && c_protease_site.is_none() {
         cassette.bare_cassette_protease_site.map(str::to_owned)
     } else {
         None
@@ -1148,7 +1172,8 @@ fn resolve_cleavage_and_core_bounds(
     ResolvedCleavageBounds {
         detected_tags,
         blocked_protease_sites,
-        protease_site,
+        n_protease_site,
+        c_protease_site,
         n_cleavage_mechanism: n_state.n_cleavage_mechanism,
         bare_cassette_protease_site,
         cleavage_pos_1based: n_state.cleavage_pos_1based,
@@ -1229,7 +1254,8 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
     CleavageMatureProfileDto {
         detected_tags: bounds.detected_tags,
         blocked_protease_sites: bounds.blocked_protease_sites,
-        protease_site: bounds.protease_site,
+        n_protease_site: bounds.n_protease_site,
+        c_protease_site: bounds.c_protease_site,
         n_cleavage_mechanism: bounds.n_cleavage_mechanism,
         bare_cassette_protease_site: bounds.bare_cassette_protease_site,
         cleavage_pos: bounds.cleavage_pos_1based.and_then(ConstructPos1::new),

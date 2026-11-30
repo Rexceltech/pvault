@@ -200,7 +200,7 @@ proptest! {
         prop_assert_eq!(rep.chains.len(), 1);
         let cp = rep.chains[0].cleavage_profile.as_ref().expect("cp");
         prop_assert!(
-            cp.protease_site.is_some(),
+            cp.has_any_protease_site(),
             "expected protease site detection for {}",
             site
         );

@@ -1,37 +1,43 @@
-//! Construct Audit Diagnostic Prose Formatting (`pvault_audit::diagnostics`).
+//! Construct Audit Diagnostic Prose Formatting & Write-Only Emission Boundary
+//! (`pvault_audit::diagnostics`).
 //!
-//! Translates Stage 1–3 typed ADTs into closed [`CheckEmission`] records (`Issue` / `Pass` /
-//! `Skipped`) backed by three compile-time disjoint 1-byte code registries:
-//! [`AuditIssueCode`], [`AuditPassCode`], and [`AuditSkippedCode`] (`INV-AUDIT-STAGE-SSOT-4`).
+//! Translates Stage 0–3 typed ADTs into opaque [`CheckEmission`] records (`Issue` / `Pass` /
+//! `Skipped`) inside write-only [`DiagnosticSink`]s backed by three compile-time disjoint 1-byte
+//! code registries: [`AuditIssueCode`], [`AuditPassCode`], and [`AuditSkippedCode`]
+//! (`INV-AUDIT-STAGE-SSOT-4`, `INV-AUDIT-WRITEONLY-SINK-1`).
 
 mod codes;
 pub(crate) mod complex_buffer;
+pub(crate) mod dna;
+pub(crate) mod input_and_suite;
+pub(crate) mod multimer;
 mod one_d_and_topology;
+mod sink;
 pub(crate) mod surface_and_evolution;
 
 pub use codes::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 #[cfg(test)]
 pub(crate) use one_d_and_topology::{
     append_chain_boundary_cap_diagnostic, append_secondary_small_molecule_ligand_note,
-    append_secreted_nglyc_diagnostics,
+    append_secreted_nglyc_diagnostics, append_signal_peptide_diagnostics,
 };
 pub(crate) use one_d_and_topology::{
     append_chain_pyrrolysine_diagnostic, is_cytosolic_n_degron_skipped, resolve_active_idr_window,
 };
-pub(crate) use surface_and_evolution::OrthologComplexContext;
-pub(super) use surface_and_evolution::{
-    append_novelty_diagnostics, collapse_uniform_opt_out_skipped_diagnostics,
+pub(crate) use sink::{CheckEmission, DiagnosticSink, partition_check_emissions};
+pub(crate) use surface_and_evolution::{
+    OrthologComplexContext, emit_complex_opt_out_skipped_diagnostics,
 };
 
 use super::chain_eval::{
-    ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, ClassifiedNglycSite,
-    ComplexStoichiometryKind, CropDecision, DomainCompleteness, FitnessEvalOutcome,
-    LinkerEvalOutcome, OrganelleTargetingOutcome, RescueTrackOutcome, Structural3dRegime,
+    ChainBiologyClass, CladeEvalOutcome, ClassifiedNglycSite, ComplexStoichiometryKind,
+    CropDecision, DomainCompleteness, EvaluatedChainKind, FitnessEvalOutcome, LinkerEvalOutcome,
+    OrganelleTargetingOutcome, PreparedChainState, RescueTrackOutcome, Structural3dRegime,
     StructuredLiabilityMotif, SurfaceCysEval, TractHazards,
 };
 use super::dto::{
-    AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainViabilityDto, CheckEmission,
-    DiagnosticActionKind,
+    AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainResolvedCodesDto,
+    ChainViabilityDto, DiagnosticActionKind,
 };
 use super::rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use super::terminal_arch::TerminalArchitecture;
@@ -42,11 +48,126 @@ use one_d_and_topology::{
     append_chain_nterm_and_cap_diagnostics, append_chain_organelle_targeting_diagnostic,
     append_chain_selenocysteine_diagnostic, append_chain_signal_and_tm_diagnostics,
 };
-use pvault_core::biophysics::MembraneNTermTopology;
+use pvault_core::biophysics::{
+    CalibratedDiagnosticEvidence, ConstructCompartmentIntent, IsoelectricBufferAuditDto,
+    MembraneNTermTopology,
+};
 use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1, FrameMaskRef};
+use sink::CheckEmissionInner;
 use surface_and_evolution::{
     append_chain_evolutionary_diagnostics, append_chain_surface_and_cys_diagnostics,
 };
+
+/// Closed 1-byte bitmask of uniform report-level opt-out `Skipped` diagnostics collapsed from
+/// per-chain slices into one complex-scoped emission on multi-chain reports (`INV-W1C-7`,
+/// `INV-AUDIT-WRITEONLY-SINK-1`).
+///
+/// Computed once up front from `(prepared, non_dup_count, policy)` and passed identically into
+/// BOTH [`SliceKind::FullConstruct`] and [`SliceKind::CroppedCore`] so `dedup_post_crop_against_raw`
+/// never leaks per-chain skips into `post_crop.checks.skipped` and zero `diagnostics.retain(...)`
+/// mutation is required.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ComplexOptOutCollapseMask(u8);
+
+const _: () = assert!(core::mem::size_of::<ComplexOptOutCollapseMask>() == 1);
+
+impl ComplexOptOutCollapseMask {
+    const PROSS_RESCUE: u8 = 0x01;
+    const SECRETED_NGLYC: u8 = 0x02;
+    const CYTOSOLIC_PROTEIN_SOL: u8 = 0x04;
+    const N_DEGRON: u8 = 0x08;
+
+    pub(crate) const NONE: Self = Self(0);
+
+    /// Resolves which report-level opt-out skips collapse to complex scope.
+    ///
+    /// Requires `>= 2` non-duplicate chains AND zero `ShortCircuited` chains (`ShortPeptide1d`
+    /// chains do emit all four opt-out skips, so they participate symmetrically).
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_prepared_and_policy(
+        prepared: &[PreparedChainState],
+        non_dup_count: usize,
+        policy: AuditPolicyContext,
+    ) -> Self {
+        if non_dup_count < 2 || prepared.iter().any(PreparedChainState::is_short_circuit) {
+            return Self::NONE;
+        }
+        let mut bits = 0u8;
+        if !policy.include_rescue {
+            bits |= Self::PROSS_RESCUE;
+        }
+        if policy.intent == ConstructCompartmentIntent::Cytosolic
+            || !policy.effective_host.has_eukaryotic_er_ost()
+        {
+            bits |= Self::SECRETED_NGLYC;
+        }
+        if !policy.runs_ecoli_protein_sol() {
+            bits |= Self::CYTOSOLIC_PROTEIN_SOL;
+        }
+        if policy.intent == ConstructCompartmentIntent::Secreted {
+            bits |= Self::N_DEGRON;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn collapses_pross_rescue(self) -> bool {
+        (self.0 & Self::PROSS_RESCUE) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn collapses_secreted_nglyc(self) -> bool {
+        (self.0 & Self::SECRETED_NGLYC) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn collapses_cytosolic_protein_sol(self) -> bool {
+        (self.0 & Self::CYTOSOLIC_PROTEIN_SOL) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn collapses_n_degron(self) -> bool {
+        (self.0 & Self::N_DEGRON) != 0
+    }
+}
+
+/// Closed Stage-3 posterior SP-cleaved N-terminal cysteine calibration adjustment passed into
+/// `diagnostics::surface_and_evolution` (`INV-S2A-3`, `INV-AUDIT-WRITEONLY-SINK-1`), retiring
+/// post-hoc `apply_sp_cys_calibration_to_slice` mutation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum SpCleavedCysAdjustment {
+    #[default]
+    None,
+    /// Odd count of unmodeled N-terminal Cys have `P_cleaved >= 0.50`: suppress
+    /// `ODD_CYSTEINE_COUNT_SECRETED` so the slice emits `Surface3dAndCysPass` / `Surface3dSkipped`
+    /// or `Cysteine1dCountPass` cleanly in one pass.
+    ExcludeOddSpCleaved,
+    /// `high_sp_cys == 0 && ambig_sp_cys % 2 == 1`: soften `ODD_CYSTEINE_COUNT_SECRETED` to
+    /// `Info`, append the SignalP-HMM uncertainty band note, and attach optional calibrated
+    /// evidence (`Some` only when `is_probabilistic_sp`).
+    SoftenedAmbiguousSpBand {
+        evidence: Option<CalibratedDiagnosticEvidence>,
+    },
+    /// Keep severity unchanged and attach calibrated SP-retained Cys evidence (`is_probabilistic_sp`).
+    AttachEvidence(CalibratedDiagnosticEvidence),
+}
+
+/// Compact Stage-3 per-slice buffer metrics carried on `ChainEvaluatedSummary` so multimer
+/// chain-level `ISOELECTRIC_CRASH_PH74` / `LOW_NET_CHARGE_PH74` / `BufferSolubilityPh74Pass`
+/// diagnostics emit ONCE in Stage 4 with the resolved [`ComplexBufferDirective`]
+/// (`INV-PR3-RW9-INLINE-COLYSIS-PH-6`, `INV-AUDIT-WRITEONLY-SINK-1`).
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct ChainBufferEmitSlice {
+    pub(crate) buffer_audit: Option<IsoelectricBufferAuditDto>,
+    pub(crate) gravy: Option<f32>,
+    pub(crate) protein_sol_score: Option<f32>,
+}
 
 /// Closed slice identity replacing raw `(is_cropped_slice: bool, raw_has_native_leading_sp: bool)`
 /// pairs across `diagnostics_view`, `diagnostics`, and `TerminalArchitecture` (`INV-W4-1`,
@@ -155,9 +276,11 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) chain: &'a ChainViabilityDto,
     pub(crate) slice_kind: SliceKind,
     pub(crate) vault_name: Option<&'a str>,
-    pub(crate) execution_mode: ChainAuditExecutionMode,
+    pub(crate) chain_kind: EvaluatedChainKind,
     pub(crate) policy: AuditPolicyContext,
     pub(crate) stoichiometry: ComplexStoichiometryKind,
+    pub(crate) opt_out_collapse_mask: ComplexOptOutCollapseMask,
+    pub(crate) sp_cys_adjustment: &'a SpCleavedCysAdjustment,
     pub(crate) ortholog_ctx: OrthologComplexContext,
     pub(crate) suite: AuditSuiteRequest,
     pub(crate) has_explicit_parent: bool,
@@ -184,50 +307,52 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) crop_decision: &'a CropDecision,
 }
 
-/// Single pure diagnostic emitter consuming an [`AuditedSlice`] for either [`SliceKind::FullConstruct`]
-/// or [`SliceKind::CroppedCore`] (`INV-W4-1`, `INV-W4-2`, `INV-AUDIT-STAGE-SSOT-4`).
-pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> Vec<CheckEmission> {
+/// Single pure write-only diagnostic emitter consuming an [`AuditedSlice`] for either
+/// [`SliceKind::FullConstruct`] or [`SliceKind::CroppedCore`] (`INV-W4-1`, `INV-W4-2`,
+/// `INV-AUDIT-WRITEONLY-SINK-1`).
+pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink {
     let term_arch = TerminalArchitecture::from_chain(
         slice.chain,
         slice.policy,
-        slice.execution_mode,
         slice.biology.topology,
         slice.biology.signal_peptide,
         slice.slice_kind,
     );
-    let mut out = Vec::new();
-    append_chain_selenocysteine_diagnostic(slice.chain, slice.selenocysteine_positions, &mut out);
-    append_chain_pyrrolysine_diagnostic(slice.chain, slice.pyrrolysine_positions, &mut out);
+    let mut sink = DiagnosticSink::new();
+    append_chain_selenocysteine_diagnostic(slice.chain, slice.selenocysteine_positions, &mut sink);
+    append_chain_pyrrolysine_diagnostic(slice.chain, slice.pyrrolysine_positions, &mut sink);
     append_chain_cleavage_tag_diagnostics(
         slice.chain,
         &term_arch,
         slice.liability_motifs,
-        &mut out,
+        &mut sink,
     );
-    append_chain_nterm_and_cap_diagnostics(slice, &term_arch, &mut out);
-    append_chain_linker_diagnostics(slice.chain, slice.linker_eval, &mut out);
-    append_chain_signal_and_tm_diagnostics(slice, &term_arch, &mut out);
+    append_chain_nterm_and_cap_diagnostics(slice, &term_arch, &mut sink);
+    append_chain_linker_diagnostics(slice.chain, slice.linker_eval, &mut sink);
+    append_chain_signal_and_tm_diagnostics(slice, &term_arch, &mut sink);
     append_chain_organelle_targeting_diagnostic(
         slice.chain,
         slice.policy,
         slice.organelle_outcome,
-        &mut out,
+        &mut sink,
     );
-    append_chain_disorder_and_gravy_diagnostics(slice, &mut out);
-    append_chain_buffer_and_chemical_diagnostics(slice, &mut out);
-    append_chain_surface_and_cys_diagnostics(slice, &mut out);
-    append_chain_evolutionary_diagnostics(slice, &mut out);
-    out
+    append_chain_disorder_and_gravy_diagnostics(slice, &mut sink);
+    append_chain_buffer_and_chemical_diagnostics(slice, &mut sink);
+    append_chain_surface_and_cys_diagnostics(slice, &mut sink);
+    append_chain_evolutionary_diagnostics(slice, &mut sink);
+    sink
 }
 
-/// Typed two-slice diagnostic result for a single construct chain (`INV-W1C-2`).
+/// Typed two-slice diagnostic result for a single construct chain (`INV-W1C-2`,
+/// `INV-AUDIT-WRITEONLY-SINK-1`).
 ///
 /// Carries `raw` (`MatureRaw`) alongside the **pre-deduplicated** `full_post_crop` (`CroppedCore`)
-/// slice so homomer asymmetric comparison runs prior to wire deduplication.
+/// sink and explicit `has_post_crop` derived directly from `CropDecision::Recommended`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ChainTwoSliceDiagnostics {
-    pub(crate) raw: Vec<CheckEmission>,
-    pub(crate) full_post_crop: Vec<CheckEmission>,
+    pub(crate) raw: DiagnosticSink,
+    pub(crate) full_post_crop: DiagnosticSink,
+    pub(crate) has_post_crop: bool,
 }
 
 #[cfg(test)]
@@ -361,13 +486,13 @@ fn issue_multisets_equal(raw_rows: &[&AuditIssueDto], post_rows: &[&AuditIssueDt
 fn select_canonical_post_crop_anchor_rows(full_post_crop: &[CheckEmission]) -> Vec<CheckEmission> {
     if let Some(pass_row) = full_post_crop
         .iter()
-        .find(|d| matches!(d, CheckEmission::Pass(_)))
+        .find(|d| matches!(d.0, CheckEmissionInner::Pass(_)))
     {
         return vec![pass_row.clone()];
     }
     if let Some(skip_row) = full_post_crop
         .iter()
-        .find(|d| matches!(d, CheckEmission::Skipped(_)))
+        .find(|d| matches!(d.0, CheckEmissionInner::Skipped(_)))
     {
         return vec![skip_row.clone()];
     }
@@ -435,19 +560,19 @@ pub(crate) fn dedup_post_crop_against_raw(
 
     let mut deduped: Vec<CheckEmission> = full_post_crop
         .into_iter()
-        .filter(|c| match c {
-            CheckEmission::Issue(issue) => {
+        .filter(|c| match &c.0 {
+            CheckEmissionInner::Issue(issue) => {
                 unchanged_issue_codes.binary_search(&issue.code).is_err()
             }
-            CheckEmission::Pass(pass) => {
+            CheckEmissionInner::Pass(pass) => {
                 pass.code.is_presence_only_pass()
-                    || !raw
-                        .iter()
-                        .any(|r| matches!(r, CheckEmission::Pass(rp) if rp.code == pass.code))
+                    || !raw.iter().any(
+                        |r| matches!(r.0, CheckEmissionInner::Pass(rp) if rp.code == pass.code),
+                    )
             }
-            CheckEmission::Skipped(skip) => !raw
+            CheckEmissionInner::Skipped(skip) => !raw
                 .iter()
-                .any(|r| matches!(r, CheckEmission::Skipped(rs) if rs.code == skip.code)),
+                .any(|r| matches!(&r.0, CheckEmissionInner::Skipped(rs) if rs.code == skip.code)),
         })
         .collect();
     if deduped.is_empty() && !anchor_rows.is_empty() {
@@ -457,4 +582,49 @@ pub(crate) fn dedup_post_crop_against_raw(
         emissions: deduped,
         resolved_codes,
     }
+}
+
+/// Partitions finalized pre-dedup post-crop diagnostics by `chain_id` and executes
+/// [`dedup_post_crop_against_raw`] per chain strictly AFTER deferred multimer buffer + complex
+/// co-lysis pH directives have been emitted into both sinks, and strictly BEFORE non-buffer
+/// complex/novelty-phase emissions are appended to `raw_sink` (`INV-PR3-RW9-INLINE-COLYSIS-PH-6`,
+/// `INV-PR3-RW19-POST-CROP-DELTA-10`, `INV-AUDIT-WRITEONLY-SINK-1`).
+pub(crate) fn dedup_all_reconciled_post_crop_diagnostics(
+    reconciled_raw: &DiagnosticSink,
+    pre_dedup_post_crop: DiagnosticSink,
+) -> (Vec<CheckEmission>, Vec<ChainResolvedCodesDto>) {
+    let post_emissions = pre_dedup_post_crop.into_emissions();
+    if post_emissions.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let raw_slice = reconciled_raw.as_slice();
+    let mut complex_rows = Vec::new();
+    let mut per_chain: std::collections::BTreeMap<u32, Vec<CheckEmission>> =
+        std::collections::BTreeMap::new();
+    for diag in post_emissions {
+        if let Some(cid) = diag.chain_id() {
+            per_chain.entry(cid).or_default().push(diag);
+        } else {
+            complex_rows.push(diag);
+        }
+    }
+    let mut out_diags = Vec::new();
+    let mut resolved_codes = Vec::new();
+    for (cid, full_pc) in per_chain {
+        let raw_for_chain: Vec<CheckEmission> = raw_slice
+            .iter()
+            .filter(|d| d.chain_id() == Some(cid))
+            .cloned()
+            .collect();
+        let res = dedup_post_crop_against_raw(&raw_for_chain, full_pc);
+        out_diags.extend(res.emissions);
+        if !res.resolved_codes.is_empty() {
+            resolved_codes.push(ChainResolvedCodesDto {
+                chain_id: cid,
+                codes: res.resolved_codes,
+            });
+        }
+    }
+    out_diags.extend(complex_rows);
+    (out_diags, resolved_codes)
 }

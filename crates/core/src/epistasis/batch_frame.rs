@@ -1,9 +1,8 @@
 //! Construct-frame parent-anchored variant diffing, 3D-only overhang calibration, and bounded
 //! `RM-171` `site` / `top_defect` synthesis (`INV-AUDIT-STAGE-SSOT-3`, `INV-BATCH-3AXIS-SITE-CTX-1`).
 
-use super::canonical_aa_index;
 use super::evaluator::HoistedClusterEpistasisTable;
-use super::mpnn_ensemble::BatchMpnnContext;
+use super::mpnn_ensemble::{BatchMpnnContext, MpnnRelativeDdg, mpnn_relative_ddg};
 use super::site_context::ConstructMutationEvent;
 use crate::types::{Construct, ConstructPos1, FrameProjection, Residue};
 
@@ -167,12 +166,11 @@ impl DiffAccumulator {
                 ),
             );
             if let Some(mpnn) = mpnn_context
-                && let Some(ref_idx) = canonical_aa_index(ref_aa)
-                && let Some(alt_idx) = canonical_aa_index(cand_aa)
                 && let Some(atom_idx) = mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
                 && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
-                && row[alt_idx].is_finite()
-                && row[ref_idx].is_finite()
+                && mpnn_relative_ddg(row, ref_aa, cand_aa)
+                    .into_finite()
+                    .is_some()
             {
                 self.s_3d_count = self.s_3d_count.saturating_add(1);
             }
@@ -182,36 +180,38 @@ impl DiffAccumulator {
         // Outside MSA envelope: attempt single-SSOT 3D-only overhang calibration.
         let mut scored_3d = false;
         if let Some(mpnn) = mpnn_context
-            && let Some(ref_idx) = canonical_aa_index(ref_aa)
-            && let Some(alt_idx) = canonical_aa_index(cand_aa)
             && let Some(atom_idx) = mpnn
                 .ref_to_mpnn_atom
                 .and_then(|map| map.get(r_idx).copied().flatten())
             && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
         {
-            let ddg = row[alt_idx] - row[ref_idx];
-            if ddg.is_finite() {
-                let site_rel = mpnn
-                    .atom_reliability
-                    .and_then(|rel| rel.get(atom_idx).copied());
-                if let Some(overhang_bits) = mpnn.scale.combine_3d_only_overhang_site(ddg, site_rel)
-                {
-                    scored_3d = true;
-                    self.s_3d_count = self.s_3d_count.saturating_add(1);
-                    self.overhang_composite_bits += overhang_bits;
-                    self.overhang_mpnn_nats += ddg;
-                    self.update_defect(
-                        overhang_bits,
-                        format!(
-                            "{}{}{} (3D:{ddg:+.2} nats)",
-                            ref_aa.to_char(),
-                            q_pos1_disp,
-                            cand_aa.to_char()
-                        ),
-                    );
+            match mpnn_relative_ddg(row, ref_aa, cand_aa) {
+                MpnnRelativeDdg::NonCanonicalResidue => {}
+                MpnnRelativeDdg::NonFiniteTensor => {
+                    self.mpnn_overhang_poisoned = true;
                 }
-            } else {
-                self.mpnn_overhang_poisoned = true;
+                MpnnRelativeDdg::Finite(ddg) => {
+                    let site_rel = mpnn
+                        .atom_reliability
+                        .and_then(|rel| rel.get(atom_idx).copied());
+                    if let Some(overhang_bits) =
+                        mpnn.scale.combine_3d_only_overhang_site(ddg, site_rel)
+                    {
+                        scored_3d = true;
+                        self.s_3d_count = self.s_3d_count.saturating_add(1);
+                        self.overhang_composite_bits += overhang_bits;
+                        self.overhang_mpnn_nats += ddg;
+                        self.update_defect(
+                            overhang_bits,
+                            format!(
+                                "{}{}{} (3D:{ddg:+.2} nats)",
+                                ref_aa.to_char(),
+                                q_pos1_disp,
+                                cand_aa.to_char()
+                            ),
+                        );
+                    }
+                }
             }
         }
         if !scored_3d && let Some(pos1) = pos1_opt {

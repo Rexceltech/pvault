@@ -19,8 +19,9 @@ use super::indel_hmm::{
     normalize_column_insertion_counts, score_deletion_run,
 };
 use super::mpnn_ensemble::{
-    BatchMpnnContext, MsaFusionContext, SiteFusionBaseline, SiteFusionReliability,
-    adaptive_mpnn_weight,
+    BatchMpnnContext, MpnnRelativeDdg, MsaFusionContext, SiteFusionBaseline, SiteFusionReliability,
+    adaptive_mpnn_weight, mpnn_relative_ddg, mpnn_relative_ddg_from_baseline,
+    mpnn_row_ref_baseline,
 };
 use super::msa_mi::{
     SampledRowBitmask, column_pair_damped_mi_bits_prehoisted,
@@ -3686,16 +3687,17 @@ impl HoistedClusterEpistasisTable {
             if is_canonical_sub {
                 total_sub_sites += 1;
             }
-            if let Some(ref_idx) = canonical_aa_index(ref_aa)
-                && let Some(alt_idx) = canonical_aa_index(cand_aa)
-                && let Some(atom_idx) = inp.mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
+            if let Some(atom_idx) = inp.mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
                 && let Some(row) = inp.mpnn.ddg_log_odds.get(atom_idx)
             {
-                let ddg = row[alt_idx] - row[ref_idx];
-                if !ddg.is_finite() {
-                    mpnn_poisoned = true;
-                    continue;
-                }
+                let ddg = match mpnn_relative_ddg(row, ref_aa, cand_aa) {
+                    MpnnRelativeDdg::NonCanonicalResidue => continue,
+                    MpnnRelativeDdg::NonFiniteTensor => {
+                        mpnn_poisoned = true;
+                        continue;
+                    }
+                    MpnnRelativeDdg::Finite(d) => d,
+                };
                 if !is_canonical_sub && !is_ref_sub && ddg == 0.0 {
                     continue;
                 }
@@ -5089,14 +5091,13 @@ impl HoistedClusterEpistasisTable {
                 let display_pos = target
                     .construct_pos
                     .map_or(col_1idx.get(), ConstructPos1::get);
-                let mpnn_col = canonical_aa_index(ref_aa).and_then(|ref_idx| {
-                    self.resolve_dms_mpnn_col(mpnn_context, col_idx)
-                        .and_then(|col| {
-                            col.row[ref_idx]
-                                .is_finite()
-                                .then_some((col, col.row[ref_idx]))
-                        })
-                });
+                let mpnn_col = self
+                    .resolve_dms_mpnn_col(mpnn_context, col_idx)
+                    .and_then(|col| {
+                        mpnn_row_ref_baseline(col.row, ref_aa)
+                            .into_finite()
+                            .map(|ref_ddg| (col, ref_ddg))
+                    });
 
                 for &cand_aa in &Residue::ALL[..20] {
                     if cand_aa == ref_aa {
@@ -5105,22 +5106,26 @@ impl HoistedClusterEpistasisTable {
                     let (cand_indep, cand_epi) = self.site_delta_e_parts(col_idx, cand_aa);
                     let raw_indep = cand_indep - ref_indep;
                     let raw_epi = cand_epi - ref_epi;
-                    let (composite_score, mpnn_3d_delta_e) = match mpnn_col {
-                        Some((col, ref_ddg)) if col.row[cand_aa.as_usize()].is_finite() => {
-                            let ddg = col.row[cand_aa.as_usize()] - ref_ddg;
-                            let terms = col.scale.asymmetric_terms_from_baseline(
-                                col.baseline,
-                                raw_indep,
-                                raw_epi,
-                                ddg,
-                            );
-                            let fused = (terms.msa_eff_indep * raw_indep
-                                + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
-                                + terms.msa_eff_epi * raw_epi;
-                            (fused, Some(ddg))
-                        }
-                        _ => (raw_indep + raw_epi, None),
-                    };
+                    let (composite_score, mpnn_3d_delta_e) =
+                        match mpnn_col.and_then(|(col, ref_ddg)| {
+                            mpnn_relative_ddg_from_baseline(col.row, ref_ddg, cand_aa.as_usize())
+                                .into_finite()
+                                .map(|ddg| (col, ddg))
+                        }) {
+                            Some((col, ddg)) => {
+                                let terms = col.scale.asymmetric_terms_from_baseline(
+                                    col.baseline,
+                                    raw_indep,
+                                    raw_epi,
+                                    ddg,
+                                );
+                                let fused = (terms.msa_eff_indep * raw_indep
+                                    + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
+                                    + terms.msa_eff_epi * raw_epi;
+                                (fused, Some(ddg))
+                            }
+                            None => (raw_indep + raw_epi, None),
+                        };
                     let mut_char = cand_aa.to_char();
                     singles.push(DmsSingleMutantEntry {
                         rank: 0,
@@ -5154,16 +5159,12 @@ impl HoistedClusterEpistasisTable {
         mpnn: BatchMpnnContext<'_>,
         singles: &mut Vec<DmsSingleMutantEntry>,
     ) {
-        let Some(ref_idx) = canonical_aa_index(ref_aa) else {
-            return;
-        };
         let Some(row) = mpnn.ddg_log_odds.get(atom_idx) else {
             return;
         };
-        let ref_ddg = row[ref_idx];
-        if !ref_ddg.is_finite() {
+        let Some(ref_ddg) = mpnn_row_ref_baseline(row, ref_aa).into_finite() else {
             return;
-        }
+        };
         let site_rel = mpnn
             .atom_reliability
             .and_then(|rel| rel.get(atom_idx).copied());
@@ -5173,10 +5174,11 @@ impl HoistedClusterEpistasisTable {
             if cand_aa == ref_aa {
                 continue;
             }
-            let ddg = row[cand_aa.as_usize()] - ref_ddg;
-            if !ddg.is_finite() {
+            let Some(ddg) =
+                mpnn_relative_ddg_from_baseline(row, ref_ddg, cand_aa.as_usize()).into_finite()
+            else {
                 continue;
-            }
+            };
             let Some(composite_score) = mpnn.scale.combine_3d_only_overhang_site(ddg, site_rel)
             else {
                 continue;
@@ -5269,24 +5271,22 @@ impl HoistedClusterEpistasisTable {
         raw_indep: f32,
         raw_epi: f32,
         mpnn_col: Option<DmsMpnnColumn<'_>>,
-        ref_idx: usize,
-        aa_idx: usize,
+        ref_aa: Residue,
+        alt_aa: Residue,
     ) -> f32 {
-        match mpnn_col {
-            Some(col)
-                if let Some(&cand_v) = col.row.get(aa_idx)
-                    && let Some(&ref_v) = col.row.get(ref_idx)
-                    && cand_v.is_finite()
-                    && ref_v.is_finite() =>
-            {
-                let ddg = cand_v - ref_v;
+        match mpnn_col.and_then(|col| {
+            mpnn_relative_ddg(col.row, ref_aa, alt_aa)
+                .into_finite()
+                .map(|ddg| (col, ddg))
+        }) {
+            Some((col, ddg)) => {
                 let terms =
                     col.scale
                         .asymmetric_terms_from_baseline(col.baseline, raw_indep, raw_epi, ddg);
                 (terms.msa_eff_indep * raw_indep + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
                     + terms.msa_eff_epi * raw_epi
             }
-            _ => raw_indep + raw_epi,
+            None => raw_indep + raw_epi,
         }
     }
 
@@ -5352,8 +5352,8 @@ impl HoistedClusterEpistasisTable {
                 cand_indep_b - b_ctx.base_indep_b,
                 cand_epi_b - b_ctx.base_epi_b,
                 b_ctx.mpnn_col_b,
-                b_ctx.ref_b_idx,
-                b_idx,
+                pair.ref_b,
+                mut_b,
             );
             doubles.push(build_dms_double_mutant_entry(
                 pair,
@@ -5445,8 +5445,8 @@ impl HoistedClusterEpistasisTable {
                 cand_indep_a - base_indep_a,
                 cand_epi_a - base_epi_a,
                 mpnn_col_a,
-                ref_a_idx,
-                a_idx,
+                pair.ref_a,
+                mut_a,
             );
             evaluated = evaluated.saturating_add(self.sweep_coupled_pair_mut_b(
                 pair,

@@ -471,34 +471,32 @@ pub enum AuditSkippedCode {
     CofactorCheckSkipped = 2,
     CytosolicExpressionSolubilitySkipped = 3,
     DmsSkipped = 4,
-    DmsWindowUnalignedSkipped = 5,
-    EpistasisFitnessSkipped = 6,
-    HomomerCoevolutionSkipped = 7,
-    InterDomainLinkerSkipped = 8,
-    MultimerPairingSkipped = 9,
-    NDegronSkipped = 10,
-    OrganelleTargetingCheckSkipped = 11,
-    ParentMutationsOutsideScoredDomainSkipped = 12,
-    PdbNoveltySkipped = 13,
-    ProssRescueSkipped = 14,
-    SecretedNglycSkipped = 15,
-    SerpRescueSkipped = 16,
-    ShortPeptideHomologySkipped = 17,
-    SolubleCoreCropSkipped = 18,
-    Surface3dSkipped = 19,
-    TerminalBoundaryCapSkipped = 20,
+    EpistasisFitnessSkipped = 5,
+    HomomerCoevolutionSkipped = 6,
+    InterDomainLinkerSkipped = 7,
+    MultimerPairingSkipped = 8,
+    NDegronSkipped = 9,
+    OrganelleTargetingCheckSkipped = 10,
+    ParentMutationsOutsideScoredDomainSkipped = 11,
+    PdbNoveltySkipped = 12,
+    ProssRescueSkipped = 13,
+    SecretedNglycSkipped = 14,
+    SerpRescueSkipped = 15,
+    ShortPeptideHomologySkipped = 16,
+    SolubleCoreCropSkipped = 17,
+    Surface3dSkipped = 18,
+    TerminalBoundaryCapSkipped = 19,
 }
 
 impl AuditSkippedCode {
     /// Complete ordered table of every [`AuditSkippedCode`] variant aligned 1-to-1 with its
     /// `#[repr(u8)]` discriminant and [`Self::WIRE_NAMES`].
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 20] = [
         Self::BatchRankingSkipped,
         Self::CladeConservationSkipped,
         Self::CofactorCheckSkipped,
         Self::CytosolicExpressionSolubilitySkipped,
         Self::DmsSkipped,
-        Self::DmsWindowUnalignedSkipped,
         Self::EpistasisFitnessSkipped,
         Self::HomomerCoevolutionSkipped,
         Self::InterDomainLinkerSkipped,
@@ -517,13 +515,12 @@ impl AuditSkippedCode {
     ];
 
     /// Strictly sorted canonical wire JSON `code` strings indexed by `AuditSkippedCode as usize`.
-    pub const WIRE_NAMES: [&'static str; 21] = [
+    pub const WIRE_NAMES: [&'static str; 20] = [
         "BATCH_RANKING_SKIPPED",
         "CLADE_CONSERVATION_SKIPPED",
         "COFACTOR_CHECK_SKIPPED",
         "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED",
         "DMS_SKIPPED",
-        "DMS_WINDOW_UNALIGNED_SKIPPED",
         "EPISTASIS_FITNESS_SKIPPED",
         "HOMOMER_COEVOLUTION_SKIPPED",
         "INTER_DOMAIN_LINKER_SKIPPED",

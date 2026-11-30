@@ -20,7 +20,7 @@ pub(crate) use templates::{
     is_solved_experimental_hit, multimer_hits_already_have_exact_shared_stem,
 };
 
-use super::dto::{CheckEmission, ConstructNoveltyStatus, SharedPdbAssemblyDto};
+use super::dto::{ConstructNoveltyStatus, SharedPdbAssemblyDto};
 use super::sibling_assembly::ResolvedAssemblyChain;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use std::collections::BTreeMap;
@@ -71,20 +71,78 @@ pub(crate) fn passes_monomer_pdb_novelty_floor(hit: &P3dStructuralSearchHitDto) 
     already_solved || same_fold_tm || high_id_short
 }
 
-pub(super) struct PdbNoveltyEvaluation {
-    pub(super) novelty_status: ConstructNoveltyStatus,
-    pub(super) novelty_note: String,
-    pub(super) shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
-    pub(super) resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
-    pub(super) paralog_competition_diagnostics: Vec<CheckEmission>,
-    pub(super) monomer_assembly_diagnostics: Vec<CheckEmission>,
+/// Typed Stage-4 paralogous subunit competition finding emitted in `diagnostics::multimer`
+/// (`INV-AUDIT-WRITEONLY-SINK-1`).
+#[derive(Clone, Debug)]
+pub(crate) struct ParalogCompetitionFinding {
+    pub(crate) id_lo: u32,
+    pub(crate) id_hi: u32,
+    pub(crate) hdr_lo: String,
+    pub(crate) hdr_hi: String,
+    pub(crate) pdb_id: String,
+    pub(crate) pdb_chain: String,
+    pub(crate) copy_count: usize,
+    pub(crate) chain_ids: Vec<u32>,
 }
 
-pub(super) struct ComplexPairingEvaluation {
-    pub(super) compartment_conflict: bool,
-    pub(super) compartment_summary: String,
-    pub(super) paired_species_count: usize,
-    pub(super) operon_pair_count: usize,
+/// Typed Stage-4 monomer/short-peptide PDB assembly outcome emitted in `diagnostics::multimer`
+/// (`INV-AUDIT-WRITEONLY-SINK-1`).
+#[derive(Clone, Debug, Default)]
+pub(crate) enum MonomerAssemblyOutcome {
+    #[default]
+    None,
+    AllShortPeptideSkipped {
+        note: String,
+    },
+    NativeHomooligomerInfo {
+        chain_id: u32,
+        template_label: String,
+        copies: u16,
+        total_chains: u16,
+    },
+}
+
+pub(crate) struct PdbNoveltyEvaluation {
+    pub(crate) novelty_status: ConstructNoveltyStatus,
+    pub(crate) novelty_note: String,
+    pub(crate) shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
+    pub(crate) resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
+    pub(crate) paralog_competitions: Vec<ParalogCompetitionFinding>,
+    pub(crate) monomer_assembly_outcome: MonomerAssemblyOutcome,
+}
+
+/// Closed Stage-4 multimer pairing & compartment diagnostic outcome emitted in
+/// `diagnostics::multimer` (`INV-AUDIT-WRITEONLY-SINK-1`).
+#[derive(Clone, Debug)]
+pub(crate) enum ComplexPairingDiagOutcome {
+    MonomerSkipped {
+        chain_id: Option<u32>,
+    },
+    HomomerSkipped {
+        total_chain_count: usize,
+    },
+    CompartmentConflictVerifiedPdb {
+        chain_ids: Vec<u32>,
+    },
+    CompartmentConflictError {
+        chain_ids: Vec<u32>,
+    },
+    ZeroPairedSpeciesVerifiedPdb {
+        pdb_id: String,
+    },
+    ZeroPairedSpeciesUnverified {
+        is_partial_subset: bool,
+        remediation: String,
+    },
+    PairedPass,
+}
+
+pub(crate) struct ComplexPairingEvaluation {
+    pub(crate) compartment_conflict: bool,
+    pub(crate) compartment_summary: String,
+    pub(crate) paired_species_count: usize,
+    pub(crate) operon_pair_count: usize,
+    pub(crate) diag_outcome: ComplexPairingDiagOutcome,
 }
 
 #[derive(Copy, Clone)]

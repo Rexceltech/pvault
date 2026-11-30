@@ -24,8 +24,8 @@ use crate::chain_eval::holo_propagate::{
     validate_holo_chain_cofactors,
 };
 use crate::chain_eval::{
-    ChainAuditExecutionMode, ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass,
-    CladeEvalOutcome, ComplexStoichiometryKind, ContextualMotifContext, DomainCompleteness,
+    ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass, CladeEvalOutcome,
+    ComplexStoichiometryKind, ContextualMotifContext, DomainCompleteness, EvaluatedChainKind,
     FitnessEvalOutcome, IgBiologyClass, InterchainDisulfideCoverage, LinkerEvalOutcome,
     MonomericSecretedCysGuardReason, MotifStructuralExtras, NglycSiteRole, ReferenceAnchor,
     RescueTrackOutcome, ResolvedSignalPeptide, SurfaceCysEval, SurfaceCysEvalContext,
@@ -49,7 +49,6 @@ use crate::surface_and_rescue::{
     build_spine_crop_with_3d_tm_guard, detect_putative_lowres_conserved_disulfides,
     evaluate_standalone_3d_rescue_without_cluster, project_msa_cys_his_freq_to_atoms,
 };
-use crate::terminal_arch::TerminalArchitecture;
 use crate::variants::{
     VariantProtectedCys, synthesize_chain_variant_panel,
     synthesize_variant_panel_with_protected_cys,
@@ -1944,8 +1943,14 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
         None,
     );
     assert!(nov_mono.shared_pdb_assemblies.is_empty());
+    let mut mono_sink = crate::diagnostics::DiagnosticSink::new();
+    crate::diagnostics::multimer::emit_pdb_novelty_and_assembly_diagnostics(
+        &nov_mono,
+        false,
+        &mut mono_sink,
+    );
     assert_has_code(
-        &flatten_check_emissions(&nov_mono.paralog_competition_diagnostics, &[]),
+        &flatten_check_emissions(&mono_sink.into_emissions(), &[]),
         AuditIssueCode::ParalogousSubunitCompetition,
         "mono",
     );
@@ -2229,17 +2234,23 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
             ))
             .emit_raw()
     };
-    let mut multi = run_multi(&rep.chains[0]);
-    multi.extend(run_multi(&rep.chains[1]));
-    let mut post = Vec::new();
+    let mut multi_sink = crate::diagnostics::DiagnosticSink::new();
+    for em in run_multi(&rep.chains[0]) {
+        multi_sink.push_test_emission(em);
+    }
+    for em in run_multi(&rep.chains[1]) {
+        multi_sink.push_test_emission(em);
+    }
+    let mut post_sink = crate::diagnostics::DiagnosticSink::new();
     let summaries: Vec<_> = rep.chains.iter().map(summary_from_test_chain).collect();
-    crate::diagnostics::complex_buffer::evaluate_complex_colysis_ph_diagnostics(
+    crate::diagnostics::complex_buffer::emit_multimer_buffer_and_colysis_diagnostics(
         &summaries,
         ComplexStoichiometryKind::Heteromer,
-        &mut multi,
-        &mut post,
+        AuditPolicyContext::for_intent(Intent::Cytosolic),
+        &mut multi_sink,
+        &mut post_sink,
     );
-    let multi_flat = flatten_check_emissions(&multi, &rep.chains);
+    let multi_flat = flatten_check_emissions(&multi_sink.into_emissions(), &rep.chains);
     assert_has_code_sev(
         &multi_flat,
         AuditIssueCode::ComplexBufferPhConflict,
@@ -3159,12 +3170,19 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
             true,
         ),
     ];
-    let mut out_diags = Vec::new();
-    let _ = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
-        &[summary_from_test_chain(&fes_chain)],
+    let mut out_diags = DiagnosticSink::new();
+    let cofs = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors_aggregated(&[
+        summary_from_test_chain(&fes_chain),
+    ]);
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+        &cofs,
+        pvault_core::biophysics::EffectiveExpressionHost::EColi,
         &mut out_diags,
     );
-    let flat_out = flatten_check_emissions(&out_diags, std::slice::from_ref(&fes_chain));
+    let flat_out = flatten_check_emissions(
+        &out_diags.into_emissions(),
+        std::slice::from_ref(&fes_chain),
+    );
     assert_has_code_sev(
         &flat_out,
         AuditIssueCode::FeSClusterO2LabileWarn,
@@ -3618,10 +3636,15 @@ fn req3_small_molecule_ligand_routing_motif1d_provenance_and_pocket_mask() {
                 summary_from_test_chain(&ch)
             })
             .collect();
-        let mut diags = Vec::new();
+        let mut diags = DiagnosticSink::new();
         let cofs =
-            crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(&summaries, &mut diags);
-        (cofs, flatten_check_emissions(&diags, &[]))
+            crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors_aggregated(&summaries);
+        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+            &cofs,
+            pvault_core::biophysics::EffectiveExpressionHost::EColi,
+            &mut diags,
+        );
+        (cofs, flatten_check_emissions(&diags.into_emissions(), &[]))
     };
 
     let (otsa_cofs, otsa_d) = collect(&[vec![
@@ -5531,6 +5554,12 @@ fn w2b_inv5_ph74_buffer_demotion_symmetry_and_nan_fail_closed() {
         });
         let diags = w2b_diag_spec(&ch, Intent::Cytosolic)
             .stoichiometry(stoich)
+            .one_d_ctx(crate::diagnostics::OneDDiagnosticsContext {
+                complex_buffer_directive: stoich.is_multimer().then_some(
+                    crate::diagnostics::complex_buffer::ComplexBufferDirective::NoJointSafeWindow,
+                ),
+                ..crate::diagnostics::OneDDiagnosticsContext::default()
+            })
             .emit();
         find_code(&diags, AuditIssueCode::IsoelectricCrashPh74)
             .expect("crash")
@@ -5812,18 +5841,18 @@ fn w2b_inv8_rw11_orphan_unverified_novel_fold_visibility_vs_short_peptide() {
     );
     assert!(orph.remediation.is_some());
 
-    for (mode, clade) in [
+    for (kind, clade) in [
         (
-            ChainAuditExecutionMode::ShortPeptide1dOnly,
+            EvaluatedChainKind::ShortPeptide1d,
             CladeEvalOutcome::NoCluster,
         ),
         (
-            ChainAuditExecutionMode::FullProtein,
+            EvaluatedChainKind::FullProtein,
             CladeEvalOutcome::EmptyWhereFilter,
         ),
     ] {
         let d = w2b_diag_spec(&ch, Intent::Cytosolic)
-            .execution_mode(mode)
+            .chain_kind(kind)
             .clade(clade)
             .emit();
         assert_no_code(&d, AuditIssueCode::OrphanUnverifiedNovelFold, "suppressed");
@@ -6451,17 +6480,9 @@ fn wave2_pr4_req3c_noncanonical_hrv3c_levlfq_ap_cassette_and_builtin_fusion() {
 
     let mut chain_ap = stub_chain_cys("HIS_3C_AP", &seq_ap);
     chain_ap.cleavage_profile = Some(cp_ap);
-    let arch = TerminalArchitecture::from_chain(
-        &chain_ap,
-        AuditPolicyContext::for_intent(Intent::Cytosolic),
-        ChainAuditExecutionMode::FullProtein,
-        ChainTopologyClass::Globular,
-        ResolvedSignalPeptide::None,
-        crate::diagnostics::SliceKind::FullConstruct,
-    );
-    let mut diags = Vec::new();
-    arch.append_blocked_protease_diagnostics(&chain_ap, &mut diags);
-    let flat_diags = flatten_check_emissions(&diags, std::slice::from_ref(&chain_ap));
+    let flat_diags = TestDiagFixtureSpec::new(&chain_ap)
+        .intent(Intent::Cytosolic)
+        .emit();
     let blk = find_code(&flat_diags, AuditIssueCode::BlockedProteaseCleavageSite)
         .expect("blocked_protease");
     assert_eq!(blk.severity, Sev::Warning);

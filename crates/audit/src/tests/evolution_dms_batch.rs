@@ -32,17 +32,19 @@ use crate::coherence::{CoherenceViolationKind, check_report_coherence};
 use crate::crop_3d::{
     FourLayerCropInput, resolve_4layer_3d_soluble_core_crop, resolve_intent_crop_decision,
 };
-use crate::diagnostics::collapse_uniform_opt_out_skipped_diagnostics;
+use crate::diagnostics::multimer::format_homolog_complex_coverage_range_note;
 use crate::diagnostics::surface_and_evolution::{
     DisulfideCytosolicActionPolicy, append_stability_function_tradeoff_diagnostic,
-    chain_warrants_ortholog_rescue, format_homolog_complex_coverage_range_note,
-    format_pross_skip_message, format_top_violation_detail,
+    chain_warrants_ortholog_rescue, format_pross_skip_message, format_top_violation_detail,
+};
+use crate::diagnostics::{
+    CheckEmission, ComplexOptOutCollapseMask, DiagnosticSink,
+    emit_complex_opt_out_skipped_diagnostics, partition_check_emissions,
 };
 use crate::domak_3d::{
     Domak3dInput, evaluate_construct_domain_completeness_domak_3d,
     evaluate_domain_completeness_domak_3d,
 };
-use crate::dto::CheckEmission;
 use crate::dto::{
     AuditIssueSeverity, AuditPolicyContext, AuditTargetKind, ConstructColumnViolationDto,
     ConstructDefectKind, DomainAttributionDto, EpistasisResolutionInput, PdbSubunitMappingDto,
@@ -849,7 +851,7 @@ fn vault_ortholog_pipeline_rejects_non_improving_wt_scores_indel_query_id_and_su
     let diags = rep_indel.all_diagnostics();
     let rescue_diag = diags
         .iter()
-        .find(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
+        .find(|d| d.code == AuditIssueCode::SolubleOrthologRescueAvailable)
         .expect("rescue diag");
     assert!(rescue_diag.message.contains(&format!("{qid}% query id")));
     assert!(!rescue_diag.message.contains("heteromer"));
@@ -935,7 +937,7 @@ fn heteromer_strain_normalized_paired_species_boost_and_interface_caution() {
     let diag_a = rep
         .all_diagnostics()
         .into_iter()
-        .find(|d| d.chain_id == Some(1) && d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
+        .find(|d| d.chain_id == Some(1) && d.code == AuditIssueCode::SolubleOrthologRescueAvailable)
         .expect("Chain A rescue diag");
     assert!(
         diag_a.message.contains("co-evolving paired-species taxon")
@@ -955,7 +957,7 @@ fn heteromer_strain_normalized_paired_species_boost_and_interface_caution() {
     let hom_diag = hom_rep
         .all_diagnostics()
         .into_iter()
-        .find(|d| d.code.as_str() == "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE")
+        .find(|d| d.code == AuditIssueCode::SolubleOrthologRescueAvailable)
         .expect("Homomer rescue diag");
     assert!(!hom_diag.message.contains("heteromer"));
 }
@@ -2516,7 +2518,7 @@ fn make_tradeoff_fit(
 #[test]
 fn stability_function_tradeoff_emission_matrix() {
     let fx = make_tradeoff_fixture();
-    let mut diags = Vec::new();
+    let mut diags = DiagnosticSink::new();
     append_stability_function_tradeoff_diagnostic(
         &fx.chain,
         &make_tradeoff_fit(
@@ -2529,7 +2531,8 @@ fn stability_function_tradeoff_emission_matrix() {
         &fx.clade_warn,
         &mut diags,
     );
-    let flat_diags = flatten_check_emissions(&diags, std::slice::from_ref(&fx.chain));
+    let flat_diags =
+        flatten_check_emissions(&diags.into_emissions(), std::slice::from_ref(&fx.chain));
     assert_eq!(flat_diags.len(), 1);
     assert_eq!(
         flat_diags[0].code,
@@ -2576,9 +2579,9 @@ fn stability_function_tradeoff_emission_matrix() {
             "+0.58 bits",
         ),
     ] {
-        diags.clear();
-        append_stability_function_tradeoff_diagnostic(&fx.chain, &fit, clade, &mut diags);
-        let flat = flatten_check_emissions(&diags, std::slice::from_ref(&fx.chain));
+        let mut sink = DiagnosticSink::new();
+        append_stability_function_tradeoff_diagnostic(&fx.chain, &fit, clade, &mut sink);
+        let flat = flatten_check_emissions(&sink.into_emissions(), std::slice::from_ref(&fx.chain));
         assert_eq!(flat.len(), 1);
         assert_eq!(flat[0].code, AuditIssueCode::StabilityFunctionTradeoff);
         assert!(flat[0].message.contains(expect_sub));
@@ -2588,7 +2591,6 @@ fn stability_function_tradeoff_emission_matrix() {
 #[test]
 fn stability_function_tradeoff_abstention_matrix() {
     let fx = make_tradeoff_fixture();
-    let mut diags = Vec::new();
     let cases = [
         (
             0,
@@ -2636,9 +2638,10 @@ fn stability_function_tradeoff_abstention_matrix() {
     ];
     for (idx, (muts, src, mpnn, total, clade)) in cases.into_iter().enumerate() {
         let fit = make_tradeoff_fit(muts, src, mpnn, total, FitnessVerdict::NeutralOrBeneficial);
-        diags.clear();
+        let mut diags = DiagnosticSink::new();
         append_stability_function_tradeoff_diagnostic(&fx.chain, &fit, clade, &mut diags);
-        assert!(diags.is_empty(), "abstention case {idx}: {diags:?}");
+        let emitted = diags.into_emissions();
+        assert!(emitted.is_empty(), "abstention case {idx}: {emitted:?}");
     }
 }
 
@@ -3404,65 +3407,44 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
     );
 }
 
-fn mk_skip_diag(
-    ch: &ChainViabilityDto,
-    _cat: ConstructDiagnosticCategory,
-    code: AuditSkippedCode,
-    msg: &str,
-) -> CheckEmission {
-    CheckEmission::skipped_chain(ch.chain_id, code, msg.to_owned())
-}
-
 #[test]
 fn wave1c_cross_chain_opt_out_skipped_collapsing_cytosolic_unit() {
     let c1 = stub_chain_with_id(1, "INS_A", 21);
     let c2 = stub_chain_with_id(2, "INS_B", 30);
     let chains = vec![c1.clone(), c2.clone()];
-
-    // Cytosolic (!include_rescue): collapses PROSS & SECRETED_NGLYC; preserves SURFACE_3D per-chain
-    let mut diags_cyto = vec![
-        mk_skip_diag(
-            &c1,
-            ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            AuditSkippedCode::ProssRescueSkipped,
-            "not requested",
-        ),
-        mk_skip_diag(
-            &c2,
-            ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            AuditSkippedCode::ProssRescueSkipped,
-            "not requested",
-        ),
-        mk_skip_diag(
-            &c1,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditSkippedCode::SecretedNglycSkipped,
-            "cytosolic (0)",
-        ),
-        mk_skip_diag(
-            &c2,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditSkippedCode::SecretedNglycSkipped,
-            "cytosolic (1)",
-        ),
-        mk_skip_diag(
-            &c1,
-            ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            AuditSkippedCode::Surface3dSkipped,
-            "no 3d",
-        ),
-    ];
-    collapse_uniform_opt_out_skipped_diagnostics(
-        &chains,
-        AuditPolicyContext::new(
-            ConstructCompartmentIntent::Cytosolic,
-            ExpressionHost::Auto,
-            false,
-            false,
-        ),
-        &mut diags_cyto,
+    let parsed = parse_audit_chains_tolerant(
+        ">INS_A\nGIVEQCCTSICSLYQLENYCN\n>INS_B\nFVNQHLCGSHLVEALYLVCGERGFFYTPKT",
     );
-    let flat_cyto = flatten_check_emissions(&diags_cyto, &chains);
+    let prepared = [
+        crate::chain_eval::PreparedChainState::from_raw_full(parsed.chains[0].clone()),
+        crate::chain_eval::PreparedChainState::from_raw_full(parsed.chains[1].clone()),
+    ];
+    let policy = AuditPolicyContext::new(
+        ConstructCompartmentIntent::Cytosolic,
+        ExpressionHost::Auto,
+        false,
+        false,
+    );
+    let mask = ComplexOptOutCollapseMask::from_prepared_and_policy(&prepared, 2, policy);
+    assert!(mask.collapses_pross_rescue() && mask.collapses_secreted_nglyc());
+    assert!(!mask.collapses_cytosolic_protein_sol() && !mask.collapses_n_degron());
+
+    // Cytosolic (!include_rescue): collapses PROSS & SECRETED_NGLYC via single-pass mask;
+    // preserves chain-specific SURFACE_3D per-chain
+    let mut sink = DiagnosticSink::new();
+    for ch in &chains {
+        for em in TestDiagFixtureSpec::new(ch)
+            .intent(ConstructCompartmentIntent::Cytosolic)
+            .include_rescue(false)
+            .stoichiometry(ComplexStoichiometryKind::Heteromer)
+            .opt_out_collapse_mask(mask)
+            .emit_raw()
+        {
+            sink.push_test_emission(em);
+        }
+    }
+    emit_complex_opt_out_skipped_diagnostics(2, mask, policy, &mut sink);
+    let flat_cyto = flatten_check_emissions(&sink.into_emissions(), &chains);
     let pross_rows: Vec<_> = flat_cyto
         .iter()
         .filter(|d| d.code == AuditSkippedCode::ProssRescueSkipped)
@@ -3494,33 +3476,38 @@ fn wave1c_cross_chain_opt_out_skipped_collapsing_rescue_and_secreted_unit() {
     let c1 = stub_chain_with_id(1, "INS_A", 21);
     let c2 = stub_chain_with_id(2, "INS_B", 30);
     let chains = vec![c1.clone(), c2.clone()];
+    let parsed = parse_audit_chains_tolerant(
+        ">INS_A\nGIVEQCCTSICSLYQLENYCN\n>INS_B\nFVNQHLCGSHLVEALYLVCGERGFFYTPKT",
+    );
+    let prepared = [
+        crate::chain_eval::PreparedChainState::from_raw_full(parsed.chains[0].clone()),
+        crate::chain_eval::PreparedChainState::from_raw_full(parsed.chains[1].clone()),
+    ];
 
     // include_rescue == true does NOT collapse chain-specific PROSS_RESCUE_SKIPPED
-    let mut diags_rescue = vec![
-        mk_skip_diag(
-            &c1,
-            ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            AuditSkippedCode::ProssRescueSkipped,
-            "No linked .p3d",
-        ),
-        mk_skip_diag(
-            &c2,
-            ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            AuditSkippedCode::ProssRescueSkipped,
-            "Shallow clade",
-        ),
-    ];
-    collapse_uniform_opt_out_skipped_diagnostics(
-        &chains,
-        AuditPolicyContext::new(
-            ConstructCompartmentIntent::Cytosolic,
-            ExpressionHost::Auto,
-            true,
-            false,
-        ),
-        &mut diags_rescue,
+    let policy_rescue = AuditPolicyContext::new(
+        ConstructCompartmentIntent::Cytosolic,
+        ExpressionHost::Auto,
+        true,
+        false,
     );
-    let flat_rescue = flatten_check_emissions(&diags_rescue, &chains);
+    let mask_rescue =
+        ComplexOptOutCollapseMask::from_prepared_and_policy(&prepared, 2, policy_rescue);
+    assert!(!mask_rescue.collapses_pross_rescue());
+    let mut rescue_sink = DiagnosticSink::new();
+    for ch in &chains {
+        for em in TestDiagFixtureSpec::new(ch)
+            .intent(ConstructCompartmentIntent::Cytosolic)
+            .include_rescue(true)
+            .stoichiometry(ComplexStoichiometryKind::Heteromer)
+            .opt_out_collapse_mask(mask_rescue)
+            .emit_raw()
+        {
+            rescue_sink.push_test_emission(em);
+        }
+    }
+    emit_complex_opt_out_skipped_diagnostics(2, mask_rescue, policy_rescue, &mut rescue_sink);
+    let flat_rescue = flatten_check_emissions(&rescue_sink.into_emissions(), &chains);
     assert_eq!(
         flat_rescue
             .iter()
@@ -3530,44 +3517,42 @@ fn wave1c_cross_chain_opt_out_skipped_collapsing_rescue_and_secreted_unit() {
     );
 
     // Secreted collapses CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED & N_DEGRON_SKIPPED
-    let mut diags_sec = vec![
-        mk_skip_diag(
-            &c1,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditSkippedCode::CytosolicExpressionSolubilitySkipped,
-            "sec",
-        ),
-        mk_skip_diag(
-            &c2,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditSkippedCode::CytosolicExpressionSolubilitySkipped,
-            "sec",
-        ),
-        mk_skip_diag(
-            &c1,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            AuditSkippedCode::NDegronSkipped,
-            "sec",
-        ),
-        mk_skip_diag(
-            &c2,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            AuditSkippedCode::NDegronSkipped,
-            "sec",
+    let policy_sec = AuditPolicyContext::new(
+        ConstructCompartmentIntent::Secreted,
+        ExpressionHost::Auto,
+        true,
+        false,
+    );
+    let mask_sec = ComplexOptOutCollapseMask::from_prepared_and_policy(&prepared, 2, policy_sec);
+    assert!(mask_sec.collapses_cytosolic_protein_sol() && mask_sec.collapses_n_degron());
+    let mut sec_sink = DiagnosticSink::new();
+    emit_complex_opt_out_skipped_diagnostics(2, mask_sec, policy_sec, &mut sec_sink);
+    let sec_ems = sec_sink.into_emissions();
+    assert_eq!(sec_ems.len(), 2);
+    assert!(sec_ems.iter().all(|d| d.chain_id().is_none()));
+
+    // Mixed FullProtein + ShortCircuited MUST NOT collapse (prevents phantom complex skip);
+    // Mixed FullProtein + ShortPeptide1d DOES collapse symmetrically (`INV-AUDIT-WRITEONLY-SINK-1`)
+    let mixed_short_circuit = [
+        crate::chain_eval::PreparedChainState::from_raw_full(parsed.chains[0].clone()),
+        crate::chain_eval::PreparedChainState::short_circuited(
+            parsed.chains[1].clone(),
+            crate::chain_eval::ShortCircuitReason::TooShortPeptide,
         ),
     ];
-    collapse_uniform_opt_out_skipped_diagnostics(
-        &chains,
-        AuditPolicyContext::new(
-            ConstructCompartmentIntent::Secreted,
-            ExpressionHost::Auto,
-            true,
-            false,
-        ),
-        &mut diags_sec,
+    assert_eq!(
+        ComplexOptOutCollapseMask::from_prepared_and_policy(&mixed_short_circuit, 2, policy_sec),
+        ComplexOptOutCollapseMask::NONE
     );
-    assert_eq!(diags_sec.len(), 2);
-    assert!(diags_sec.iter().all(|d| d.chain_id().is_none()));
+    let mixed_short_pep = [
+        crate::chain_eval::PreparedChainState::from_raw_full(parsed.chains[0].clone()),
+        crate::chain_eval::PreparedChainState::from_raw_short_peptide(parsed.chains[1].clone()),
+    ];
+    let mixed_pep_mask =
+        ComplexOptOutCollapseMask::from_prepared_and_policy(&mixed_short_pep, 2, policy_sec);
+    assert!(
+        mixed_pep_mask.collapses_cytosolic_protein_sol() && mixed_pep_mask.collapses_n_degron()
+    );
 }
 
 #[test]
@@ -5953,7 +5938,7 @@ fn lane1a_5_omp_beta_barrel_pross_abstention_rule3_coherence() {
         d.code == AuditPassCode::ProssSerpRescueNoneNeeded
             || d.code == AuditIssueCode::ProssRescueNoneNeeded
     }));
-    raw_emissions.push(CheckEmission::Issue(AuditIssueDto::for_chain(
+    raw_emissions.push(CheckEmission::from_issue(AuditIssueDto::for_chain(
         ch.chain_id,
         AuditIssueSeverity::Warning,
         ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -5961,7 +5946,7 @@ fn lane1a_5_omp_beta_barrel_pross_abstention_rule3_coherence() {
         AuditIssueCode::OmpBetaBarrelInCytosolic,
         "OMP detected".to_owned(),
     )));
-    let (issues, checks) = crate::fasta_input::partition_check_emissions(raw_emissions);
+    let (issues, checks) = partition_check_emissions(raw_emissions);
     let mut report = make_minimal_report(vec![ch]);
     report.issues = issues;
     report.checks = checks;

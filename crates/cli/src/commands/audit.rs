@@ -1246,7 +1246,7 @@ fn append_cleavage_profile_text(
     use std::fmt::Write as _;
 
     if cp.detected_tags.is_empty()
-        && cp.protease_site.is_none()
+        && !cp.has_any_protease_site()
         && cp.blocked_protease_sites.is_empty()
     {
         return;
@@ -1267,7 +1267,7 @@ fn append_cleavage_profile_text(
     let (c_s, c_e) = cp
         .target_core_span
         .map_or((0, 0), |s| (s.start_1based(), s.end_1based()));
-    if let Some(ref ps) = cp.protease_site {
+    if let Some(ps) = cp.display_protease_sites() {
         let _ = writeln!(
             out,
             "  Cleavage & Tags: tags=[{tag_str}] protease={ps} mature={m_s}..={m_e} target_core={c_s}..={c_e}"

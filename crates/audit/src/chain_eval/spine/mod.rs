@@ -33,7 +33,7 @@ use super::frames::{
     shift_usize_indices_at_offset,
 };
 use super::motifs::scan_sequence_motifs_with_projected_3di;
-use super::{ChainAuditExecutionMode, PrecomputedChainSpine};
+use super::{EvaluatedChainKind, PrecomputedChainSpine};
 use crate::ExactMemberAnchor;
 use crate::surface_and_rescue::{
     AfdbDisorderTrack, DualTrackTemplateResolveSpec, PrecomputedChainSpineCore, SpineCoreBuildSpec,
@@ -81,7 +81,7 @@ struct FreshChainSpineBuildSpec<'a> {
     header_agnostic: bool,
     cargo_offset_in_eval: u16,
     cassette_strip_kind: CassetteStripKind,
-    execution_mode: ChainAuditExecutionMode,
+    chain_kind: EvaluatedChainKind,
     cluster_pin: crate::ClusterPin,
     target_cid: Option<ClusterId>,
     top_cluster_hit: Option<&'a TransitiveClusterHit>,
@@ -119,7 +119,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spec: &FreshChainSpineBuildSpec<'_>,
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
     ) -> ResolvedSpineTemplatesAndSp {
-        if spec.execution_mode != ChainAuditExecutionMode::FullProtein {
+        if !spec.chain_kind.is_full_protein() {
             return ResolvedSpineTemplatesAndSp::default();
         }
         let mut resolved = if let Some(entry) = spec.catalog_entry {
@@ -177,7 +177,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         afdb_p3d: Option<&PrecomputedCluster3d>,
     ) -> SpineHoloEvalResult {
         let eval_len = spec.eval_chain.residues.len();
-        if spec.execution_mode != ChainAuditExecutionMode::FullProtein {
+        if !spec.chain_kind.is_full_protein() {
             return SpineHoloEvalResult::empty(eval_len);
         }
         let cargo_offset0 = usize::from(spec.cargo_offset_in_eval);
@@ -258,9 +258,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> PrecomputedChainSpine {
         let chain = spec.eval_chain;
         let eval_len = chain.residues.len();
-        if spec.execution_mode.is_short_circuit() {
-            return PrecomputedChainSpine::empty_short_circuit(eval_len);
-        }
         let cargo_offset0 = usize::from(spec.cargo_offset_in_eval);
         let resolved = self.resolve_spine_templates_and_sp(spec, p3d_cache);
         let needs_rebase = cargo_offset0 > 0 || spec.cargo_chain.residues.len() != eval_len;
@@ -358,15 +355,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         propagate_homotypic_partial_template_masks(asm_input.prepared, asm_input.partition, spines);
 
         for (sp, prep) in spines.iter_mut().zip(asm_input.prepared) {
-            if !prep.execution_mode.is_valid_protein() {
+            let Some((_, valid)) = prep.as_valid() else {
                 continue;
-            }
+            };
             sp.interchain_3d_mask
                 .clone_from(&sp.quaternary_interface_mask);
             sp.core
                 .soluble_core_crop
                 .mark_canonical_coiled_coil_heptad_mask(
-                    &prep.eval_chain.residues,
+                    &valid.eval_chain.residues,
                     sp.quaternary_interface_mask.as_bool_mut_slice(),
                 );
         }
@@ -381,7 +378,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> Vec<PrecomputedChainSpine> {
         #[derive(Copy, Clone, PartialEq, Eq)]
         struct SpineClassKey {
-            execution_mode: ChainAuditExecutionMode,
+            chain_kind: EvaluatedChainKind,
             cassette_strip_kind: CassetteStripKind,
             cargo_offset_in_eval: u16,
             target_cid: Option<ClusterId>,
@@ -402,11 +399,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let mut class_built: Vec<(SpineClassKey, usize)> = Vec::new();
             for &idx in &class.member_indices {
                 let prep = &asm_input.prepared[idx];
-                let eval_len = prep.eval_chain.residues.len();
-                if prep.execution_mode.is_short_circuit() {
-                    spine_slots[idx] = Some(PrecomputedChainSpine::empty_short_circuit(eval_len));
+                let Some((chain_kind, valid)) = prep.as_valid() else {
+                    spine_slots[idx] = Some(PrecomputedChainSpine::empty_short_circuit(
+                        prep.expressed_chain().residues.len(),
+                    ));
                     continue;
-                }
+                };
+                let eval_len = valid.eval_chain.residues.len();
                 let chain_pin = cluster_pin.for_chain(idx, is_monomer);
                 let target_cid = chain_pin.cluster_id().or_else(|| {
                     primary_clusters
@@ -415,15 +414,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         .map(|h| h.cluster_id)
                 });
                 let key = SpineClassKey {
-                    execution_mode: prep.execution_mode,
-                    cassette_strip_kind: prep.cassette_strip_kind,
-                    cargo_offset_in_eval: prep.cargo_offset_in_eval,
+                    chain_kind,
+                    cassette_strip_kind: valid.cassette_strip_kind,
+                    cargo_offset_in_eval: valid.cargo_offset_in_eval,
                     target_cid,
                 };
                 if let Some(&(_, donor_idx)) = class_built.iter().find(|&&(k, donor_idx)| {
                     k == key
-                        && asm_input.prepared[donor_idx].eval_chain.residues
-                            == prep.eval_chain.residues
+                        && asm_input.prepared[donor_idx].eval_chain().residues
+                            == valid.eval_chain.residues
                 }) && let Some(donor) = spine_slots[donor_idx].as_ref()
                 {
                     spine_slots[idx] = Some(Self::clone_reusable_chain_spine(donor, eval_len));
@@ -435,12 +434,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .and_then(Option::as_ref);
                 let spine = self.build_fresh_chain_spine(
                     &FreshChainSpineBuildSpec {
-                        eval_chain: &prep.eval_chain,
-                        cargo_chain: &prep.cargo_chain,
+                        eval_chain: &valid.eval_chain,
+                        cargo_chain: &valid.cargo_chain,
                         header_agnostic: class.is_multi_copy(),
-                        cargo_offset_in_eval: prep.cargo_offset_in_eval,
-                        cassette_strip_kind: prep.cassette_strip_kind,
-                        execution_mode: prep.execution_mode,
+                        cargo_offset_in_eval: valid.cargo_offset_in_eval,
+                        cassette_strip_kind: valid.cassette_strip_kind,
+                        chain_kind,
                         cluster_pin: chain_pin,
                         target_cid,
                         top_cluster_hit: primary_clusters.hits_for_chain(idx).first(),
@@ -462,7 +461,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .map(|(i, s)| {
                 s.unwrap_or_else(|| {
                     PrecomputedChainSpine::empty_short_circuit(
-                        asm_input.prepared[i].eval_chain.residues.len(),
+                        asm_input.prepared[i].eval_chain().residues.len(),
                     )
                 })
             })

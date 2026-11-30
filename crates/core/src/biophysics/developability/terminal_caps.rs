@@ -837,7 +837,7 @@ pub fn evaluate_target_core_boundary_caps_with_sp_and_clamp(
         return TerminalBoundaryCapAuditDto::default();
     }
     let full_end_1based = seq_len as u16;
-    if cleavage.detected_tags.is_empty() && cleavage.protease_site.is_none() {
+    if cleavage.detected_tags.is_empty() && !cleavage.has_any_protease_site() {
         return evaluate_terminal_boundary_caps_with_sp_and_clamp(
             polypeptide,
             1,
@@ -1056,7 +1056,7 @@ pub fn evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
         return cap;
     }
 
-    let has_tags = !cleavage.detected_tags.is_empty() || cleavage.protease_site.is_some();
+    let has_tags = !cleavage.detected_tags.is_empty() || cleavage.has_any_protease_site();
     let (core_s0, core_e0) = if has_tags {
         let (cs1, ce1) = cleavage
             .target_core_span

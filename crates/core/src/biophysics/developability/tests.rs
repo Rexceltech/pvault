@@ -23,7 +23,8 @@ fn test_cleavage_mature_profile_his_tev_and_pyroglutamate() {
             .iter()
             .any(|t| t.kind == super::super::TerminalTagKind::HisTag)
     );
-    assert_eq!(prof.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
+    assert_eq!(prof.n_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
+    assert_eq!(prof.c_protease_site, None);
     assert_eq!(prof.cleavage_pos.map(ConstructPos1::get), Some(16));
     assert_eq!(prof.mature_span.map(|s| s.start_1based()), Some(17));
     assert_eq!(prof.target_core_span.map(|s| s.start_1based()), Some(17));
@@ -40,7 +41,7 @@ fn test_cleavage_mature_profile_his_tev_and_pyroglutamate() {
             .iter()
             .any(|t| t.kind == super::super::TerminalTagKind::HisTag)
     );
-    assert_eq!(prof_pro.protease_site, None);
+    assert!(!prof_pro.has_any_protease_site());
     assert_eq!(prof_pro.cleavage_pos, None);
     assert_eq!(prof_pro.blocked_protease_sites.len(), 1);
     assert_eq!(prof_pro.blocked_protease_sites[0].p1_prime, Residue::P);
@@ -51,7 +52,7 @@ fn test_cleavage_mature_profile_his_tev_and_pyroglutamate() {
     let seq_tev = parse_seq("MHHHHHHSSGENLYFQGQACDEFGIKLMNPQRSTVWY");
     let prof_tev =
         evaluate_cleavage_and_mature_profile(full(&seq_tev), ConstructCompartmentIntent::Cytosolic);
-    assert_eq!(prof_tev.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
+    assert_eq!(prof_tev.n_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
     assert_eq!(prof_tev.neo_n_terminus, 'G');
     assert_eq!(prof_tev.mature_span.map(|s| s.start_1based()), Some(17));
     assert_eq!(
@@ -620,7 +621,7 @@ fn test_step1_retained_tags_preserve_mature_mass_pi_and_a280_while_isolating_tar
             .collect::<Vec<_>>(),
         vec!["C-term Strep-tag II"]
     );
-    assert_eq!(prof_strep.protease_site, None);
+    assert!(!prof_strep.has_any_protease_site());
     assert_eq!(prof_strep.cleavage_pos, None);
     assert_eq!(prof_strep.c_cleavage_pos, None);
     assert_eq!(
@@ -648,7 +649,7 @@ fn test_step1_retained_tags_preserve_mature_mass_pi_and_a280_while_isolating_tar
             .collect::<Vec<_>>(),
         vec!["N-term Twin-Strep"]
     );
-    assert_eq!(prof_twin.protease_site, None);
+    assert!(!prof_twin.has_any_protease_site());
     assert_eq!(
         prof_twin.target_core_span.map(|s| s.start_1based()),
         Some(35)
@@ -665,7 +666,7 @@ fn test_step1_retained_tags_preserve_mature_mass_pi_and_a280_while_isolating_tar
             .collect::<Vec<_>>(),
         vec!["N-term 3xFLAG"]
     );
-    assert_eq!(prof_f3.protease_site, None);
+    assert!(!prof_f3.has_any_protease_site());
     assert_eq!(prof_f3.mature_span.map(|s| s.start_1based()), Some(1));
     assert_eq!(prof_f3.target_core_span.map(|s| s.start_1based()), Some(24));
 
@@ -707,8 +708,10 @@ fn test_step1_c_terminal_protease_and_sortase_scars_and_specificity_guards() {
         .map(DetectedTerminalTagDto::display_string)
         .collect();
     assert_eq!(ctev_tag_labels, vec!["C-term His-tag"]);
+    assert_eq!(prof_ctev.n_protease_site, None);
+    assert_eq!(prof_ctev.c_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
     assert_eq!(
-        prof_ctev.protease_site.as_deref(),
+        prof_ctev.display_protease_sites().as_deref(),
         Some("C-term TEV (ENLYFQ↓X)")
     );
     assert_eq!(prof_ctev.cleavage_pos, None);
@@ -730,7 +733,14 @@ fn test_step1_c_terminal_protease_and_sortase_scars_and_specificity_guards() {
         ConstructCompartmentIntent::Cytosolic,
     );
     assert_eq!(
-        prof_srt.protease_site.as_deref(),
+        (
+            prof_srt.n_protease_site.as_deref(),
+            prof_srt.c_protease_site.as_deref()
+        ),
+        (None, Some("Sortase A (LPXT↓G)"))
+    );
+    assert_eq!(
+        prof_srt.display_protease_sites().as_deref(),
         Some("C-term Sortase A (LPXT↓G)")
     );
     assert_eq!(
@@ -747,13 +757,20 @@ fn test_step1_c_terminal_protease_and_sortase_scars_and_specificity_guards() {
         full(&sortase_pro),
         ConstructCompartmentIntent::Cytosolic,
     );
-    assert_eq!(prof_srt_pro.protease_site, None);
+    assert!(!prof_srt_pro.has_any_protease_site());
+}
 
+#[test]
+fn test_step1_n_terminal_protease_specificity_and_internal_negative_controls() {
+    let domain = "GSHWPKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     // WELQut, Factor Xa, Enterokinase with N-tag vs internal globular negative control; G/S-initial domain invariance
     let welq = parse_seq(&format!("MHHHHHHSSGWELQ{domain}"));
     let prof_welq =
         evaluate_cleavage_and_mature_profile(full(&welq), ConstructCompartmentIntent::Cytosolic);
-    assert_eq!(prof_welq.protease_site.as_deref(), Some("WELQut (WELQ↓X)"));
+    assert_eq!(
+        prof_welq.n_protease_site.as_deref(),
+        Some("WELQut (WELQ↓X)")
+    );
     assert_eq!(prof_welq.neo_n_terminus, 'G');
     assert_eq!(prof_welq.target_core_span.unwrap().start_1based(), 15);
 
@@ -761,7 +778,7 @@ fn test_step1_c_terminal_protease_and_sortase_scars_and_specificity_guards() {
     let prof_ek =
         evaluate_cleavage_and_mature_profile(full(&ek), ConstructCompartmentIntent::Cytosolic);
     assert_eq!(
-        prof_ek.protease_site.as_deref(),
+        prof_ek.n_protease_site.as_deref(),
         Some("Enterokinase (DDDDK↓X)")
     );
     assert_eq!(prof_ek.target_core_span.unwrap().start_1based(), 16);
@@ -782,7 +799,7 @@ fn test_step1_c_terminal_protease_and_sortase_scars_and_specificity_guards() {
         ConstructCompartmentIntent::Cytosolic,
     );
     assert_eq!(
-        prof_t7_thr.protease_site.as_deref(),
+        prof_t7_thr.n_protease_site.as_deref(),
         Some("Thrombin (LVPR↓GS)")
     );
     assert_eq!(prof_t7_thr.cleavage_pos.map(ConstructPos1::get), Some(18));
@@ -794,7 +811,7 @@ fn test_step1_c_terminal_protease_and_sortase_scars_and_specificity_guards() {
         ConstructCompartmentIntent::Cytosolic,
     );
     assert_eq!(
-        prof_mk_thr.protease_site.as_deref(),
+        prof_mk_thr.n_protease_site.as_deref(),
         Some("Thrombin (LVPR↓GS)")
     );
     assert_eq!(prof_mk_thr.cleavage_pos.map(ConstructPos1::get), Some(6));
@@ -808,7 +825,7 @@ fn test_step1_c_terminal_protease_and_sortase_scars_and_specificity_guards() {
         ConstructCompartmentIntent::Cytosolic,
     );
     assert!(prof_internal.detected_tags.is_empty());
-    assert_eq!(prof_internal.protease_site, None);
+    assert!(!prof_internal.has_any_protease_site());
 }
 
 #[test]
@@ -847,7 +864,7 @@ fn test_step1_cassette_crop_anchor_alignment_and_boundary_cap_invariance() {
     let prof_sec =
         evaluate_cleavage_and_mature_profile(full(&post_sp), ConstructCompartmentIntent::Secreted);
     assert_eq!(
-        prof_sec.protease_site.as_deref(),
+        prof_sec.n_protease_site.as_deref(),
         Some("HRV-3C (LEVLFQ↓GP)")
     );
     assert_eq!(
@@ -1240,7 +1257,7 @@ fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard()
                 && t.kind == super::super::TerminalTagKind::Sumo)
     );
     assert_eq!(
-        prof_sumo.protease_site.as_deref(),
+        prof_sumo.n_protease_site.as_deref(),
         Some("Ulp1/SENP1 (SUMO GG↓X)")
     );
     assert_eq!(prof_sumo.cleavage_pos.map(ConstructPos1::get), Some(118));
@@ -1814,7 +1831,7 @@ fn test_s1a_blocked_hrv3c_levlfq_pro_and_sp_tag_protease_layering() {
         full(&blocked_3c),
         ConstructCompartmentIntent::Cytosolic,
     );
-    assert_eq!(prof_blk.protease_site, None);
+    assert!(!prof_blk.has_any_protease_site());
     assert_eq!(prof_blk.cleavage_pos, None);
     assert_eq!(prof_blk.blocked_protease_sites.len(), 1);
     assert_eq!(
@@ -1857,7 +1874,8 @@ fn test_s1a_blocked_hrv3c_levlfq_pro_and_sp_tag_protease_layering() {
             "{label}: SignalPeptide and HisTag spans must not overlap: {:?}",
             prof.detected_tags
         );
-        assert_eq!(prof.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
+        assert_eq!(prof.n_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
+        assert_eq!(prof.c_protease_site, None);
         let expected_tev_cut = 20 + spacer.len() + 6 + 3 + 6;
         assert_eq!(
             prof.cleavage_pos.map(ConstructPos1::get),
@@ -1904,9 +1922,10 @@ fn rw6_cterm_protease_requires_downstream_tag_except_sortase_and_preserves_built
     );
     assert_eq!(prof_internal.c_cleavage_pos, None);
     assert_eq!(
-        prof_internal.protease_site.as_deref(),
+        prof_internal.n_protease_site.as_deref(),
         Some("TEV (ENLYFQ↓X)")
     );
+    assert_eq!(prof_internal.c_protease_site, None);
     assert_eq!(
         prof_internal.mature_span.map(|s| s.end_1based()),
         Some(u16::try_from(seq_internal.len()).unwrap())
@@ -1939,11 +1958,12 @@ fn rw6_cterm_protease_requires_downstream_tag_except_sortase_and_preserves_built
     );
     assert!(
         prof_srt
-            .protease_site
+            .c_protease_site
             .as_deref()
             .is_some_and(|s| s.contains("Sortase A")),
         "Tagless C-term Sortase A must remain detected: {prof_srt:?}"
     );
+    assert_eq!(prof_srt.n_protease_site, None);
     assert!(prof_srt.c_cleavage_pos.is_some());
 
     // 4. Large C-term built-in fusions (`Cargo-TEV-MBP`, `Cargo-TEV-GST`) continue to detect C-term TEV.

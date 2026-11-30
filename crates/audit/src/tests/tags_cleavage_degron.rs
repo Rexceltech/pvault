@@ -5,8 +5,8 @@ use super::fixtures::*;
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical;
 use crate::chain_eval::{
-    ChainAuditExecutionMode, ChainBiologyClass, ChainTopologyClass, CladeEvalOutcome,
-    ComplexStoichiometryKind, CropDecision, DsspChainBoundaryCtx, DsspSliceBoundarySpec,
+    ChainBiologyClass, ChainTopologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
+    CropDecision, DsspChainBoundaryCtx, DsspSliceBoundarySpec, EvaluatedChainKind,
     FitnessEvalOutcome, LinkerEvalOutcome, PrecomputedChainSpine, ReferenceAccessionTier,
     RescueTrackOutcome, ResolvedSignalPeptide, SingleChainAuditInput, SurfaceCysEval,
     evaluate_cropped_cleavage_and_dssp_cap, has_post_snap_tertiary_packing,
@@ -138,11 +138,13 @@ fn make_monomer_audit_input<'a>(
 ) -> SingleChainAuditInput<'a> {
     SingleChainAuditInput {
         idx: 0,
-        execution_mode: ChainAuditExecutionMode::FullProtein,
+        chain_kind: EvaluatedChainKind::FullProtein,
         stoichiometry: ComplexStoichiometryKind::Monomer,
+        opt_out_collapse_mask: crate::diagnostics::ComplexOptOutCollapseMask::NONE,
         paired_tax_ids: &[],
         expressed_chain,
         chain,
+        search_cargo_residues: &chain.residues,
         builtin_fusion: None,
         cluster_hits: &[],
         exact_member_anchor: None,
@@ -858,11 +860,10 @@ fn pass1_p1_5_cofactor_binding_span_disjoint_pockets_and_complex_clear() {
 
     let mut ch = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
     ch.cofactors = per_chain;
-    let mut diags = Vec::new();
-    let complex_cofs = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors(
-        &[summary_from_test_chain(&ch)],
-        &mut diags,
-    );
+    let complex_cofs =
+        crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors_aggregated(&[
+            summary_from_test_chain(&ch),
+        ]);
     assert_eq!(complex_cofs.len(), 1);
     assert_eq!(complex_cofs[0].binding_span, None);
     assert_eq!(complex_cofs[0].chain_ids, vec![1]);
@@ -1076,15 +1077,18 @@ fn homomer_buffer_diags(
     ch2.chain_id = 2;
     ch2.header = "H2".to_owned();
     ch2.identical_to_chain_id = Some(1);
-    let (mut diags, mut post) = (Vec::new(), Vec::new());
-    crate::diagnostics::complex_buffer::evaluate_complex_colysis_ph_diagnostics_with_policy(
+    let (mut raw_sink, mut post_sink) = (
+        crate::diagnostics::DiagnosticSink::new(),
+        crate::diagnostics::DiagnosticSink::new(),
+    );
+    crate::diagnostics::complex_buffer::emit_multimer_buffer_and_colysis_diagnostics(
         &[summary_from_test_chain(&ch1), summary_from_test_chain(&ch2)],
         ComplexStoichiometryKind::Homomer,
         AuditPolicyContext::new(intent, host, false, false),
-        &mut diags,
-        &mut post,
+        &mut raw_sink,
+        &mut post_sink,
     );
-    flatten_check_emissions(&diags, &[ch1, ch2])
+    flatten_check_emissions(&raw_sink.into_emissions(), &[ch1, ch2])
 }
 
 #[test]
@@ -1336,13 +1340,13 @@ fn rm144_standard_wire_ndegron_homomer_buffer_cofactor_and_polyq_hygiene() {
     );
     fe_s_ann.chain_ids = vec![1];
     let fes_text = |eff: EffectiveExpressionHost| {
-        let mut out = Vec::new();
-        crate::AuditSvc::<'_, LocalMmapStorage>::emit_classified_cofactor_diagnostics_with_host(
+        let mut out = DiagnosticSink::new();
+        crate::diagnostics::multimer::emit_classified_cofactor_diagnostics_with_host(
             std::slice::from_ref(&fe_s_ann),
             eff,
             &mut out,
         );
-        flatten_check_emissions(&out, &[])
+        flatten_check_emissions(&out.into_emissions(), &[])
             .iter()
             .map(|d| format!("{} {}", d.message, d.remediation.as_deref().unwrap_or("")))
             .collect::<Vec<_>>()
@@ -1406,7 +1410,7 @@ fn rw6_his6_tev_gfp_internal_enlyfqs_emits_endogenous_protease_site_not_cterm_te
         .as_ref()
         .expect("cleavage_profile");
     assert_eq!(cp.c_cleavage_pos, None);
-    assert_eq!(cp.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
+    assert_eq!(cp.n_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
     assert_has_issue(
         &report,
         AuditIssueCode::EndogenousProteaseCleavageSite,
@@ -1771,7 +1775,7 @@ fn wave1a_req3_iterative_n_terminal_cleavage_peel_his6_sumo_tev_gfp() {
             .any(|t| t.display_string() == "N-term SUMO")
     );
     assert_eq!(
-        cp.protease_site.as_deref(),
+        cp.n_protease_site.as_deref(),
         Some("Ulp1 (SUMO GG↓X) -> TEV (ENLYFQ↓X)")
     );
     assert_eq!(cp.cleavage_pos.map(ConstructPos1::get), Some(124));
@@ -2077,7 +2081,7 @@ fn wave2a_his6_mbp_tev_gfp_bifurcates_without_pdom_and_translates_all_coords() {
             .iter()
             .any(|t| t.display_string() == "N-term MBP")
     );
-    assert_eq!(ch.cp().protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
+    assert_eq!(ch.cp().n_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
     assert!(ch.cp().expressed_mw_da > 65_000.0 && ch.cp().mature_mw_da < 30_000.0);
     assert_eq!(
         (ch.matched_accession.as_deref(), ch.family_name.as_deref()),
@@ -2138,7 +2142,7 @@ fn wave2a_his6_sumo_ulp1_and_c_term_target_tev_mbp_bifurcate_cleanly() {
             .any(|t| t.display_string() == "N-term SUMO")
     );
     assert_eq!(
-        sumo_ch.cp().protease_site.as_deref(),
+        sumo_ch.cp().n_protease_site.as_deref(),
         Some("Ulp1 (SUMO GG↓X)")
     );
     assert!(
@@ -2159,7 +2163,12 @@ fn wave2a_his6_sumo_ulp1_and_c_term_target_tev_mbp_bifurcate_cleanly() {
             .iter()
             .any(|t| t.display_string() == "C-term MBP")
     );
-    assert_eq!(cp.protease_site.as_deref(), Some("C-term TEV (ENLYFQ↓X)"));
+    assert_eq!(cp.n_protease_site, None);
+    assert_eq!(cp.c_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
+    assert_eq!(
+        cp.display_protease_sites().as_deref(),
+        Some("C-term TEV (ENLYFQ↓X)")
+    );
     let expected_c_cut = u16::try_from(t4l_query.len() + "GGGGSENLYFQ".len()).expect("cut");
     assert_eq!(
         cp.c_cleavage_pos.map(ConstructPos1::get),
@@ -2231,7 +2240,7 @@ fn wave2a_non_fusion_controls_are_never_falsely_stripped() {
         gfp_rep.chains[0].matched_accession.as_deref(),
         Some("P42212")
     );
-    assert!(gfp_rep.chains[0].cp().protease_site.is_none());
+    assert!(!gfp_rep.chains[0].cp().has_any_protease_site());
 }
 
 #[test]
@@ -2314,7 +2323,8 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
         (cp1.cleavage_pos, cp1.c_cleavage_pos.map(ConstructPos1::get)),
         (None, Some(46))
     );
-    assert_eq!(cp1.protease_site.as_deref(), Some("C-term TEV (ENLYFQ↓X)"));
+    assert_eq!(cp1.n_protease_site, None);
+    assert_eq!(cp1.c_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
     assert_eq!(cp1.mature_span, Some(cspan(1, 46)));
     assert_eq!(cp1.target_core_span, Some(cspan(1, 40)));
     assert!(cp1.mature_mw_da < 10_000.0 && cp1.expressed_mw_da > 45_000.0);
@@ -2337,7 +2347,8 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
         (cp2.cleavage_pos, cp2.c_cleavage_pos.map(ConstructPos1::get)),
         (None, Some(51))
     );
-    assert_eq!(cp2.protease_site.as_deref(), Some("C-term TEV (ENLYFQ↓X)"));
+    assert_eq!(cp2.n_protease_site, None);
+    assert_eq!(cp2.c_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
     assert_eq!(cp2.mature_span, Some(cspan(1, 51)));
     assert!(cp2.mature_mw_da < 10_000.0 && (ch2.buf().active_pi - cp2.mature_pi).abs() < 1e-4);
 
@@ -2354,8 +2365,10 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
         ),
         (Some(16), Some(59))
     );
+    assert_eq!(cp3.n_protease_site.as_deref(), Some("HRV-3C (LEVLFQ↓GP)"));
+    assert_eq!(cp3.c_protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
     assert_eq!(
-        cp3.protease_site.as_deref(),
+        cp3.display_protease_sites().as_deref(),
         Some("HRV-3C (LEVLFQ↓GP) + C-term TEV (ENLYFQ↓X)")
     );
     assert!(
@@ -2656,7 +2669,7 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
         &format!(">HIS_TEV_PRO_GFP\nMGSSHHHHHHSSGENLYFQP{gfp}\n"),
     );
     let cp = rep_blocked.chains[0].cp();
-    assert!(cp.protease_site.is_none());
+    assert!(!cp.has_any_protease_site());
     assert_eq!(cp.blocked_protease_sites.len(), 1);
     assert_eq!(
         (
@@ -2689,7 +2702,7 @@ fn canary_p1_4_blocked_protease_cleavage_site_p1_prime_pro_and_negative_controls
         &format!(">HIS_TEV_SER_GFP\nMGSSHHHHHHSSGENLYFQ{gfp}\n"),
     );
     assert!(
-        rep_clear.chains[0].cp().protease_site.is_some()
+        rep_clear.chains[0].cp().has_any_protease_site()
             && rep_clear.chains[0].cp().blocked_protease_sites.is_empty()
     );
     assert_no_code(
@@ -2725,7 +2738,7 @@ fn canary_p2_8_flag_tag_atomic_span_excludes_enterokinase_and_preserves_target_n
     assert!(cp.detected_tags.iter().any(|t| {
         t.kind == TerminalTagKind::Flag && t.terminus == TagTerminus::NTerm && t.span == cspan(2, 9)
     }));
-    assert!(cp.protease_site.is_none() && cp.blocked_protease_sites.is_empty());
+    assert!(!cp.has_any_protease_site() && cp.blocked_protease_sites.is_empty());
     assert_eq!(
         cp.target_core_span
             .expect("target_core_span")
@@ -3474,7 +3487,6 @@ fn misordered_sp_clamps_unclamped_topology_span_to_cleavage_pos() {
         TerminalArchitecture::from_chain(
             ch,
             secreted,
-            ChainAuditExecutionMode::FullProtein,
             ChainTopologyClass::Globular,
             resolved_sp,
             SliceKind::FullConstruct,
@@ -3510,9 +3522,15 @@ fn misordered_sp_clamps_unclamped_topology_span_to_cleavage_pos() {
 
     let arch = build_arch(&chain, secreted, resolved_sp);
     assert_eq!(arch.signal_peptide, expected_misordered);
-    let mut diags = Vec::new();
-    arch.append_signal_peptide_diagnostics(&chain, &CropDecision::NotNeeded, None, &mut diags);
-    let flat_diags = flatten_check_emissions(&diags, std::slice::from_ref(&chain));
+    let mut diags = DiagnosticSink::new();
+    crate::diagnostics::append_signal_peptide_diagnostics(
+        &chain,
+        &arch,
+        &CropDecision::NotNeeded,
+        None,
+        &mut diags,
+    );
+    let flat_diags = flatten_check_emissions(&diags.into_emissions(), std::slice::from_ref(&chain));
     let diag = find_code(
         &flat_diags,
         AuditIssueCode::MisorderedTagBeforeSignalPeptide,
@@ -3555,11 +3573,13 @@ fn tag_cassette_outcome_filters_signal_peptides_and_classifies_all_states() {
     let his_n = mk_tag(TerminalTagKind::HisTag, TagTerminus::NTerm, 1, 8);
     let his_c = mk_tag(TerminalTagKind::HisTag, TagTerminus::CTerm, 120, 125);
     let mk_cp = |tags: Vec<DetectedTerminalTagDto>,
-                 site: Option<&str>,
+                 n_site: Option<&str>,
+                 c_site: Option<&str>,
                  blocked: Vec<BlockedProteaseSiteDto>| {
         CleavageMatureProfileDto {
             detected_tags: tags,
-            protease_site: site.map(str::to_owned),
+            n_protease_site: n_site.map(str::to_owned),
+            c_protease_site: c_site.map(str::to_owned),
             blocked_protease_sites: blocked,
             ..CleavageMatureProfileDto::default()
         }
@@ -3569,26 +3589,42 @@ fn tag_cassette_outcome_filters_signal_peptides_and_classifies_all_states() {
         TagCassetteOutcome::from_cleavage_profile(&mk_cp(
             vec![sp_tag],
             Some("Signal peptidase I"),
+            None,
             vec![]
         )),
         TagCassetteOutcome::NoSyntheticTags
     );
     assert_eq!(
-        TagCassetteOutcome::from_cleavage_profile(&mk_cp(vec![sp_tag], None, vec![])),
+        TagCassetteOutcome::from_cleavage_profile(&mk_cp(vec![sp_tag], None, None, vec![])),
         TagCassetteOutcome::NoSyntheticTags
     );
     assert_eq!(
         TagCassetteOutcome::from_cleavage_profile(&mk_cp(
             vec![sp_tag, his_c],
             Some("Signal peptidase I"),
+            None,
             vec![]
         )),
         TagCassetteOutcome::RetainedSyntheticTag {
             synthetic_tags: vec![his_c]
         }
     );
+    // SP on N-term + synthetic protease on C-term must classify as CleavableSyntheticTag
+    // (filtering "Signal peptidase I" strictly on n_protease_site, INV-AUDIT-PROTEASE-TERM-SPLIT-3).
     assert_eq!(
-        TagCassetteOutcome::from_cleavage_profile(&mk_cp(vec![his_n], None, vec![])),
+        TagCassetteOutcome::from_cleavage_profile(&mk_cp(
+            vec![sp_tag, his_c],
+            Some("Signal peptidase I"),
+            Some("TEV (ENLYFQ↓X)"),
+            vec![]
+        )),
+        TagCassetteOutcome::CleavableSyntheticTag {
+            synthetic_tags: vec![his_c],
+            protease_site: "C-term TEV (ENLYFQ↓X)".to_owned()
+        }
+    );
+    assert_eq!(
+        TagCassetteOutcome::from_cleavage_profile(&mk_cp(vec![his_n], None, None, vec![])),
         TagCassetteOutcome::RetainedSyntheticTag {
             synthetic_tags: vec![his_n]
         }
@@ -3597,6 +3633,7 @@ fn tag_cassette_outcome_filters_signal_peptides_and_classifies_all_states() {
         TagCassetteOutcome::from_cleavage_profile(&mk_cp(
             vec![his_n],
             Some("TEV (ENLYFQ↓X)"),
+            None,
             vec![]
         )),
         TagCassetteOutcome::CleavableSyntheticTag {
@@ -3613,7 +3650,8 @@ fn tag_cassette_outcome_filters_signal_peptides_and_classifies_all_states() {
     assert_eq!(
         TagCassetteOutcome::from_cleavage_profile(&mk_cp(
             vec![his_n, sp_tag],
-            Some("C-term HRV-3C (LEVLFQ↓GP)"),
+            None,
+            Some("HRV-3C (LEVLFQ↓GP)"),
             vec![blocked_site.clone()]
         )),
         TagCassetteOutcome::BlockedCleavageTag {

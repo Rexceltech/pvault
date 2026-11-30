@@ -34,19 +34,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(crate) fn augment_multimer_hits_with_cluster_pdb_intersection(
         self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        prepared: &[crate::chain_eval::PreparedChainState],
         chains: &[ParsedFastaChain],
-        chain_modes: &[crate::chain_eval::ChainAuditExecutionMode],
         primary_clusters: &ChainClusterHitCsr,
         per_chain_hits: &mut ChainStructuralHitCsr,
     ) {
-        let valid_indices: Vec<usize> = (0..chains.len())
-            .filter(|&idx| {
-                chain_modes
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(crate::chain_eval::ChainAuditExecutionMode::FullProtein)
-                    == crate::chain_eval::ChainAuditExecutionMode::FullProtein
-            })
+        let valid_indices: Vec<usize> = (0..chains.len().min(prepared.len()))
+            .filter(|&idx| prepared[idx].is_full_protein())
             .collect();
         if valid_indices.len() < 2 {
             return;
@@ -145,18 +139,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ///   `cid`s, merges into `per_chain_hits`, and boosts shared quaternary hits.
     pub(crate) fn union_resolved_template_catalog_into_novelty_hits(
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        prepared: &[crate::chain_eval::PreparedChainState],
         cargo_chains: &[ParsedFastaChain],
-        chain_modes: &[crate::chain_eval::ChainAuditExecutionMode],
         catalog: &ResolvedTemplateCatalog,
         per_chain_hits: &ChainStructuralHitCsr,
     ) -> Option<ChainStructuralHitCsr> {
-        let valid_indices: Vec<usize> = (0..cargo_chains.len())
+        let valid_indices: Vec<usize> = (0..cargo_chains.len().min(prepared.len()))
             .filter(|&idx| {
-                chain_modes
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(crate::chain_eval::ChainAuditExecutionMode::FullProtein)
-                    == crate::chain_eval::ChainAuditExecutionMode::FullProtein
+                prepared[idx].is_full_protein()
                     && !is_low_complexity_sequence(&cargo_chains[idx].residues)
             })
             .collect();
@@ -635,17 +625,13 @@ fn stem_for_p3d_chain_id(
 /// `INV-W1A-X-GUARD-3LAYER-2`, `INV-W4C-POLYALA-ENTROPY-4`).
 pub(crate) fn multimer_hits_already_have_exact_shared_stem(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    prepared: &[crate::chain_eval::PreparedChainState],
     cargo_chains: &[ParsedFastaChain],
-    chain_modes: &[crate::chain_eval::ChainAuditExecutionMode],
     per_chain_hits: &ChainStructuralHitCsr,
 ) -> bool {
-    let valid_indices: Vec<usize> = (0..cargo_chains.len())
+    let valid_indices: Vec<usize> = (0..cargo_chains.len().min(prepared.len()))
         .filter(|&idx| {
-            chain_modes
-                .get(idx)
-                .copied()
-                .unwrap_or(crate::chain_eval::ChainAuditExecutionMode::FullProtein)
-                == crate::chain_eval::ChainAuditExecutionMode::FullProtein
+            prepared[idx].is_full_protein()
                 && !is_low_complexity_sequence(&cargo_chains[idx].residues)
         })
         .collect();

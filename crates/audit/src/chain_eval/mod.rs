@@ -94,14 +94,13 @@ use self::domain_cover::ChainDomainArchitecture;
 use self::domain_cover::select_non_overlapping_domain_cover;
 use self::frames::{CargoToExpressedFrame, ExpressedSpContext};
 use self::motifs::{MotifMergePdomInputs, partition_and_merge_chain_motifs};
+use super::diagnostics::input_and_suite::BatchDmsDiagOutcome;
 use super::diagnostics::{
-    AuditIssueCode, AuditPassCode, AuditSkippedCode, ChainTwoSliceDiagnostics,
-    OrthologComplexContext,
+    ChainTwoSliceDiagnostics, ComplexOptOutCollapseMask, OrthologComplexContext,
 };
 use super::dto::{
-    AuditIssueDto, AuditIssueSeverity, ChainPassEmission, ChainViabilityDto, CheckEmission,
-    CofactorAnnotationDto, ConstructAuditQuery, ConstructDomainSpanDto,
-    ConstructTemplateMutationDto, OrthologBackupDto, SkippedCheckDto,
+    ChainViabilityDto, CofactorAnnotationDto, ConstructAuditQuery, ConstructDomainSpanDto,
+    ConstructTemplateMutationDto, OrthologBackupDto,
 };
 use super::linkers_orthologs::{
     BackupOrthologCollection, BackupOrthologQueryCtx, ChainVaultAnnotations,
@@ -114,9 +113,9 @@ use super::structural_model::ChainStructuralModel;
 use super::surface_and_rescue::PrecomputedChainSpineCore;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions, CleavageMatureProfileDto,
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructPreFlightStatus,
-    ExtremeCTagPolicy, FusionTagTerminus, IsoelectricBufferAuditDto, MembraneNTermTopology,
-    PredictedSpClampPolicy, SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto,
+    ConstructCompartmentIntent, ConstructPreFlightStatus, ExtremeCTagPolicy, FusionTagTerminus,
+    IsoelectricBufferAuditDto, MembraneNTermTopology, PredictedSpClampPolicy,
+    SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto,
     TerminalBoundaryCapAuditDto, TopologySpanKind, compute_soluble_core_crop_with_anchors_and_sp,
 };
 use pvault_core::epistasis::{
@@ -205,55 +204,7 @@ impl Default for ChainStructureStage3 {
     }
 }
 
-/// Per-chain audit execution regime (`INV-AUDIT-SHORT-CIRCUIT-5`, `INV-W1A-X-GUARD-3LAYER-2`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ChainAuditExecutionMode {
-    /// Normal protein chain audited across 1D biophysics, homology, 3D, and evolutionary layers.
-    FullProtein,
-    /// Chain `< SYNCMER_BYPASS_QUERY_LEN` (`16 aa`) on a large unfiltered vault: runs fast $O(L)$
-    /// 1D biophysics/cleavage/buffer/N-degron checks and skips homology/3D search cleanly.
-    ShortPeptide1dOnly,
-    /// Chain `< MIN_PROTEIN_AUDIT_PEPTIDE_LEN` (`10 aa`, e.g., single-residue `"M"`): flagged
-    /// `TOO_SHORT_PEPTIDE` and short-circuits globular biophysics, topology, hydropathy, buffer/pI,
-    /// homology, and 3D pipelines cleanly (`INV-P2-7-ULTRA-SHORT-PEPTIDE`).
-    TooShortPeptideShortCircuit,
-    /// Chain flagged `NUCLEOTIDE_LIKE_SEQUENCE`: short-circuits homology, 3D, motif/cofactor,
-    /// and downstream biophysical diagnostics while preserving `InputValidation` diagnostics.
-    NucleotideLikeShortCircuit,
-    /// Chain flagged `AMBIGUOUS_RESIDUE_SEQUENCE`: short-circuits homology, 3D, motif/cofactor,
-    /// and downstream biophysical diagnostics while preserving `InputValidation` diagnostics.
-    AmbiguousSequenceShortCircuit,
-}
-
-impl ChainAuditExecutionMode {
-    #[inline]
-    pub(crate) const fn is_valid_protein(self) -> bool {
-        matches!(self, Self::FullProtein | Self::ShortPeptide1dOnly)
-    }
-
-    #[inline]
-    pub(crate) const fn is_short_circuit(self) -> bool {
-        matches!(
-            self,
-            Self::TooShortPeptideShortCircuit
-                | Self::NucleotideLikeShortCircuit
-                | Self::AmbiguousSequenceShortCircuit
-        )
-    }
-
-    /// Monotonic precedence rank for short-circuit conflict resolution (`INV-P2-7-ULTRA-SHORT-PEPTIDE`):
-    /// `AmbiguousSequenceShortCircuit > NucleotideLikeShortCircuit > TooShortPeptideShortCircuit > ShortPeptide1dOnly > FullProtein`.
-    #[inline]
-    pub(crate) const fn precedence_rank(self) -> u8 {
-        match self {
-            Self::FullProtein => 0,
-            Self::ShortPeptide1dOnly => 1,
-            Self::TooShortPeptideShortCircuit => 2,
-            Self::NucleotideLikeShortCircuit => 3,
-            Self::AmbiguousSequenceShortCircuit => 4,
-        }
-    }
-}
+pub(crate) use frames::{EvaluatedChainKind, PreparedChainState, ShortCircuitReason};
 
 pub(crate) struct PrecomputedChainSpine {
     pub(super) matched_motifs: Vec<pvault_query::prosite::MatchedCatalogMotifDto>,
@@ -327,14 +278,18 @@ impl ComplexStoichiometryKind {
 
 pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) idx: usize,
-    pub(super) execution_mode: ChainAuditExecutionMode,
+    pub(super) chain_kind: EvaluatedChainKind,
     pub(super) stoichiometry: ComplexStoichiometryKind,
+    pub(super) opt_out_collapse_mask: ComplexOptOutCollapseMask,
     pub(super) paired_tax_ids: &'a [TaxId],
     /// Full expressed construct sequence (`1..=L_exp`).
     pub(super) expressed_chain: &'a ParsedFastaChain,
     /// Cargo-frame evaluation chain (`1..=L_cargo`; identical to `expressed_chain` when
     /// `builtin_fusion.is_none()`).
     pub(super) chain: &'a ParsedFastaChain,
+    /// Tag-stripped search cargo residues (`valid.cargo_chain.residues`), used for explicit-parent
+    /// pairwise homology verification (`SYN-6`).
+    pub(super) search_cargo_residues: &'a [Residue],
     pub(super) builtin_fusion: Option<BuiltInFusionTagHit>,
     pub(super) cluster_hits: &'a [TransitiveClusterHit],
     pub(super) exact_member_anchor: Option<crate::ExactMemberAnchor>,
@@ -352,11 +307,11 @@ pub(crate) struct SingleChainAuditInput<'a> {
 /// biophysical sub-audits (`cleavage_profile`, `buffer_audit`, `boundary_cap_audit`,
 /// `soluble_core_crop`), eliminating synthetic `active_pi = 7.0` / `IsoelectricCrash` /
 /// `NDegronStabilityTier::Stable` artifacts (`INV-W2A-NUCLEOTIDE-SHORT-CIRCUIT-5`,
-/// `INV-W1A-X-GUARD-3LAYER-2`, `P1-9`).
+/// `INV-W1A-X-GUARD-3LAYER-2`, `P1-9`, `INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`).
 pub(crate) fn build_short_circuit_chain_dto(
     idx: usize,
     chain: &ParsedFastaChain,
-    mode: ChainAuditExecutionMode,
+    reason: ShortCircuitReason,
 ) -> ChainViabilityDto {
     ChainViabilityDto {
         chain_id: u32::try_from(idx + 1).unwrap_or(1),
@@ -382,10 +337,10 @@ pub(crate) fn build_short_circuit_chain_dto(
         net_charge_ph74: None,
         protein_sol_score: None,
         primary_template: None,
-        status: if mode == ChainAuditExecutionMode::TooShortPeptideShortCircuit {
-            ConstructPreFlightStatus::Warning
-        } else {
-            ConstructPreFlightStatus::Error
+        status: match reason {
+            ShortCircuitReason::TooShortPeptide => ConstructPreFlightStatus::Warning,
+            ShortCircuitReason::NucleotideLikeSequence
+            | ShortCircuitReason::AmbiguousResidueSequence => ConstructPreFlightStatus::Error,
         },
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
@@ -1920,7 +1875,7 @@ fn evaluate_stage4_organelle_targeting(
     domains: &[ConstructDomainSpanDto],
 ) -> organelle::OrganelleTargetingOutcome {
     organelle::evaluate_corroborated_organelle_targeting(&organelle::OrganelleEvalInput {
-        execution_mode: input.execution_mode,
+        chain_kind: input.chain_kind,
         expressed_residues: &input.expressed_chain.residues,
         intent: input.query.intent,
         biology,
@@ -1935,13 +1890,79 @@ fn evaluate_stage4_organelle_targeting(
     })
 }
 
+/// Resolves explicit `parent` low-identity/low-overlap mismatch into
+/// [`FitnessEvalOutcome::ExplicitParentMismatch`] strictly before Stage-4 diagnostic emission,
+/// retiring post-hoc substring rewriting (`SYN-6`, `INV-W1B-5`, `INV-AUDIT-WRITEONLY-SINK-1`).
+fn finalize_explicit_parent_mismatch_outcome(
+    input: &SingleChainAuditInput<'_>,
+    fitness_outcome: &mut FitnessEvalOutcome,
+) {
+    let Some(parent) = input.explicit_parent else {
+        return;
+    };
+    match fitness_outcome {
+        FitnessEvalOutcome::Scored { .. }
+        | FitnessEvalOutcome::ExplicitParentMismatch(_)
+        | FitnessEvalOutcome::AbstainedParentMutationsOutsideDomain { .. }
+        | FitnessEvalOutcome::AbstainedLowCoverage { .. } => return,
+        FitnessEvalOutcome::AbstainedLowIdentity {
+            aligned_pct_id,
+            reference,
+        } => {
+            *fitness_outcome = FitnessEvalOutcome::ExplicitParentMismatch(
+                outcomes::ExplicitParentMismatchKind::LowAlignedIdentity {
+                    aligned_pct_id: *aligned_pct_id,
+                    reference: reference.clone(),
+                },
+            );
+            return;
+        }
+        FitnessEvalOutcome::AbstainedShallowClade { .. }
+        | FitnessEvalOutcome::AbstainedUnanchoredOrtholog { .. }
+        | FitnessEvalOutcome::NotApplicable => {}
+    }
+    if input.chain_kind != EvaluatedChainKind::FullProtein {
+        return;
+    }
+    let cargo = input.search_cargo_residues;
+    let pair_id =
+        pvault_core::epistasis::compute_pairwise_indel_consistent_identity(cargo, &parent.residues);
+    let min_len = cargo.len().min(parent.residues.len());
+    let min_aligned_cols = 25usize.min(min_len);
+    let aligned = usize::from(pair_id.aligned_positions);
+    let has_adequate_cov = aligned >= min_aligned_cols && aligned.saturating_mul(2) >= min_len;
+    let pct_id = pair_id.pct_id();
+    if has_adequate_cov && pct_id >= pvault_core::epistasis::MIN_BATCH_PARENT_IDENTITY_PCT {
+        return;
+    }
+    *fitness_outcome = if has_adequate_cov {
+        FitnessEvalOutcome::ExplicitParentMismatch(
+            outcomes::ExplicitParentMismatchKind::PairwiseLowIdentity {
+                parent_label: parent.label.clone(),
+                pct_id,
+            },
+        )
+    } else {
+        FitnessEvalOutcome::ExplicitParentMismatch(
+            outcomes::ExplicitParentMismatchKind::PairwiseLowOverlap {
+                parent_label: parent.label.clone(),
+                aligned,
+                min_len,
+                min_aligned_cols,
+                pct_id,
+            },
+        )
+    };
+}
+
 fn assemble_stage4_chain_output(
     input: &SingleChainAuditInput<'_>,
     mut stage1: ChainBiologyStage1<'_>,
-    stage2: ChainHomologyStage2,
+    mut stage2: ChainHomologyStage2,
     mut stage3: ChainStructureStage3,
     mut bundle: Stage4ResolvedBundle,
 ) -> SingleChainAuditOutput {
+    finalize_explicit_parent_mismatch_outcome(input, &mut stage2.fitness_outcome);
     let centroid_residues = bundle
         .hoisted
         .as_ref()
@@ -1955,7 +1976,6 @@ fn assemble_stage4_chain_output(
         &mut bundle.motifs,
     );
     let primary_3d = stage3.structural_model.primary_template();
-    let resolved_3d_mask = stage3.structural_model.resolved_3d_mask.clone();
     let site_track = std::mem::take(&mut stage3.structural_model.site_track);
     let (epistasis_gating_mode, epistasis) = project_chain_epistasis_for_frame(
         bundle.hoisted.as_ref(),
@@ -1982,7 +2002,7 @@ fn assemble_stage4_chain_output(
         &bundle.buf_state.cleavage_profile,
         &domains,
     );
-    let (mut dto, summary, mut diagnostics) = assemble_and_finalize_chain_viability(
+    let (dto, summary, diagnostics) = assemble_and_finalize_chain_viability(
         ChainViabilityBuildParts {
             input,
             bio: &stage1.bio,
@@ -2021,14 +2041,6 @@ fn assemble_stage4_chain_output(
         },
         &bundle.motifs.nglyc_sites,
         bundle.raw_membrane_n_term_topology,
-    );
-    calibrate_posterior_sp_cys_diagnostics(
-        input,
-        resolved_3d_mask.as_bool_slice(),
-        stage1.resolved_sp,
-        bundle.raw_membrane_n_term_topology,
-        &mut dto,
-        &mut diagnostics,
     );
     SingleChainAuditOutput {
         dto,
@@ -2270,18 +2282,6 @@ fn build_pre_domak_pdom_from_reviewed_domains(
     }
 }
 
-struct SpCysSliceCalibrationCtx<'a> {
-    chain_dto: &'a ChainViabilityDto,
-    input: &'a SingleChainAuditInput<'a>,
-    resolved_3d_mask: &'a [bool],
-    resolved_sp: ResolvedSignalPeptide,
-    raw_membrane_n_term_topology: MembraneNTermTopology,
-    hmm_resolved: pvault_core::biophysics::ResolvedSignalPeptide,
-    hmm: &'a pvault_core::biophysics::SignalPeptideHmmPosterior,
-    sp_post: &'a pvault_core::biophysics::NTermSpVsTm1Posterior,
-    tm_spans: &'a [(u16, u16)],
-}
-
 /// Evaluates the exact conditional Bayesian product-law posterior cleavage probability
 /// $P_{\text{fused}}(C \ge \text{pos}_1 \mid X) = P_{\text{fused}}(\text{SP} \mid X) \cdot
 /// \frac{P_{\text{hmm}}(C \ge \text{pos}_1 \mid X)}{P_{\text{hmm}}(\text{SP} \mid X)}$,
@@ -2318,22 +2318,13 @@ pub(crate) fn fused_sp_cys_cleavage_posterior(
     (hmm.p_cleaved_before(pos1) * scale).clamp(0.0, 1.0)
 }
 
-/// Queries the single canonical primary-template `resolved_3d_mask` (`RW-6`,
-/// `INV-W3-RW6-STAGE3-ORDER-4`), already rebased to `expressed_len` and excluding
-/// `afdb_disorder_track` so unmodeled mature-PDB signal-peptide cysteines remain `true`.
-#[inline]
-fn is_expressed_pos_unmodeled_in_3d(pos1: u16, resolved_3d_mask: &[bool]) -> bool {
-    let pos0 = usize::from(pos1.saturating_sub(1));
-    !resolved_3d_mask.get(pos0).copied().unwrap_or(false)
-}
-
 /// Resolves the probabilistic `SP-vs-TM1` posterior strictly for `Predicted` (non-curated,
 /// non-retracted) signal-peptide evaluations (`INV-AUDIT-BAYESIAN-CALIBRATION-1`).
 fn resolve_probabilistic_sp_vs_tm1_evidence(
     input: &SingleChainAuditInput<'_>,
     resolved_sp: ResolvedSignalPeptide,
 ) -> Option<pvault_core::biophysics::NTermSpVsTm1Posterior> {
-    if !input.execution_mode.is_valid_protein()
+    if input.chain_kind != EvaluatedChainKind::FullProtein
         || resolved_sp.provenance() == Some(SignalPeptideProvenance::Curated)
         || resolved_sp.is_suppressed_cytoplasmic()
         || pvault_core::biophysics::detect_canonical_expression_leader_with_core(
@@ -2355,310 +2346,6 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
         None
     } else {
         Some(sp_post)
-    }
-}
-
-#[derive(Copy, Clone, Default)]
-struct SpCysSliceCounts {
-    high_sp_cys: usize,
-    ambig_sp_cys: usize,
-    /// Highest `p_cleaved` strictly in `(0.20, 0.50)` (tie-break lowest `pos1`).
-    best_ambig: Option<(u16, f32)>,
-    /// Highest `p_cleaved` strictly in `(0.0, 0.20]` (tie-break lowest `pos1`).
-    best_low_pos: Option<(u16, f32)>,
-}
-
-#[inline]
-fn update_best_sp_cys_candidate(slot: &mut Option<(u16, f32)>, pos1: u16, p_cleaved: f32) {
-    let replace = match *slot {
-        None => true,
-        Some((cur_pos, cur_p)) => {
-            p_cleaved.total_cmp(&cur_p).is_gt()
-                || (p_cleaved.total_cmp(&cur_p).is_eq() && pos1 < cur_pos)
-        }
-    };
-    if replace {
-        *slot = Some((pos1, p_cleaved));
-    }
-}
-
-fn count_posterior_sp_unmodeled_cys_in_slice(
-    ctx: &SpCysSliceCalibrationCtx<'_>,
-    slice_start1: u16,
-    slice_end1: u16,
-) -> SpCysSliceCounts {
-    let residues = &ctx.input.expressed_chain.residues;
-    let active_sp_end1 = ctx
-        .resolved_sp
-        .cleavage_pos()
-        .map_or(0u16, pvault_core::types::Pos1::get);
-    let mature_start1 = ctx
-        .chain_dto
-        .cleavage_profile
-        .as_ref()
-        .and_then(|cp| cp.mature_span)
-        .map_or(1u16, |sp| sp.start_1based());
-    let mature_end1 = ctx
-        .chain_dto
-        .cleavage_profile
-        .as_ref()
-        .and_then(|cp| cp.mature_span)
-        .map_or(u16::try_from(residues.len()).unwrap_or(u16::MAX), |sp| {
-            sp.end_1based()
-        });
-    let eff_start1 = slice_start1
-        .max(mature_start1)
-        .max(active_sp_end1.saturating_add(1));
-    let eff_end1 = slice_end1.min(mature_end1);
-    if eff_start1 > eff_end1 {
-        return SpCysSliceCounts::default();
-    }
-
-    let mut counts = SpCysSliceCounts::default();
-    for pos1 in eff_start1..=eff_end1 {
-        let idx0 = usize::from(pos1 - 1);
-        if residues.get(idx0).copied() != Some(Residue::C) {
-            continue;
-        }
-        if !ctx.tm_spans.is_empty()
-            && ctx.raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate
-            && !motifs::is_position_lumenal_extracellular(
-                pos1,
-                ctx.tm_spans,
-                ctx.raw_membrane_n_term_topology,
-            )
-        {
-            continue;
-        }
-        if !is_expressed_pos_unmodeled_in_3d(pos1, ctx.resolved_3d_mask) {
-            continue;
-        }
-        let p_cleaved = fused_sp_cys_cleavage_posterior(
-            pos1,
-            ctx.resolved_sp,
-            ctx.hmm_resolved,
-            ctx.hmm,
-            ctx.sp_post,
-        );
-        if p_cleaved >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN {
-            counts.high_sp_cys += 1;
-        } else if p_cleaved > pvault_core::biophysics::CHOW_CONFIDENT_NEGATIVE_MAX {
-            counts.ambig_sp_cys += 1;
-            if pos1 <= 64 {
-                update_best_sp_cys_candidate(&mut counts.best_ambig, pos1, p_cleaved);
-            }
-        } else if p_cleaved > 0.0 && pos1 <= 64 {
-            update_best_sp_cys_candidate(&mut counts.best_low_pos, pos1, p_cleaved);
-        }
-    }
-    counts
-}
-
-fn apply_sp_cys_calibration_to_slice(
-    ctx: &SpCysSliceCalibrationCtx<'_>,
-    slice_start1: u16,
-    slice_end1: u16,
-    diags: &mut Vec<CheckEmission>,
-) -> bool {
-    let Some(odd_idx) = diags.iter().position(|d| {
-        d.as_issue()
-            .is_some_and(|i| i.code == AuditIssueCode::OddCysteineCountSecreted)
-    }) else {
-        return false;
-    };
-    let counts = count_posterior_sp_unmodeled_cys_in_slice(ctx, slice_start1, slice_end1);
-    let high_sp_cys = counts.high_sp_cys;
-    let ambig_sp_cys = counts.ambig_sp_cys;
-    if high_sp_cys % 2 == 1 {
-        diags.remove(odd_idx);
-        if let Some(surf) = ctx.chain_dto.surface_audit.as_ref() {
-            let has_other_3d_cys_issue = diags.iter().any(|d| {
-                d.as_issue().is_some_and(|i| {
-                    matches!(
-                        i.code,
-                        AuditIssueCode::ExposedFreeCysteine3d
-                            | AuditIssueCode::DisulfideInCytosolic
-                    )
-                })
-            });
-            let has_3d_pass_or_skip = diags.iter().any(|d| {
-                matches!(
-                    d,
-                    CheckEmission::Pass(ChainPassEmission {
-                        code: AuditPassCode::Surface3dAndCysPass,
-                        ..
-                    }) | CheckEmission::Skipped(SkippedCheckDto {
-                        code: AuditSkippedCode::Surface3dSkipped,
-                        ..
-                    })
-                )
-            });
-            if !has_other_3d_cys_issue && !has_3d_pass_or_skip {
-                if ctx.input.stoichiometry.is_multimer()
-                    && !ctx.input.spine.has_shared_3d_co_complex
-                    && surf.disulfide_pairs_total_count == 0
-                    && surf.interchain_disulfide_cysteines_count == 0
-                {
-                    diags.push(CheckEmission::Skipped(SkippedCheckDto::for_chain(
-                        ctx.chain_dto.chain_id,
-                        AuditSkippedCode::Surface3dSkipped,
-                        "No shared experimental 3D co-complex template spans this multimer; monomeric 3D free-Cys check abstained after excluding SP-cleaved N-terminal Cys.".to_owned(),
-                    )));
-                } else {
-                    diags.push(CheckEmission::Pass(ChainPassEmission {
-                        chain_id: Some(ctx.chain_dto.chain_id),
-                        code: AuditPassCode::Surface3dAndCysPass,
-                    }));
-                }
-            }
-        } else if !diags.iter().any(|d| {
-            matches!(
-                d,
-                CheckEmission::Pass(ChainPassEmission {
-                    code: AuditPassCode::Cysteine1dCountPass,
-                    ..
-                })
-            )
-        }) {
-            diags.push(CheckEmission::Pass(ChainPassEmission {
-                chain_id: Some(ctx.chain_dto.chain_id),
-                code: AuditPassCode::Cysteine1dCountPass,
-            }));
-        }
-        return true;
-    }
-    let is_probabilistic_sp = ctx.resolved_sp.provenance()
-        != Some(SignalPeptideProvenance::Curated)
-        && !ctx.resolved_sp.is_suppressed_cytoplasmic();
-    if high_sp_cys == 0 && ambig_sp_cys % 2 == 1 {
-        if let CheckEmission::Issue(diag) = &mut diags[odd_idx] {
-            diag.severity = AuditIssueSeverity::Info;
-            diag.message.push_str(
-                " [Softened to Info: unmodeled N-terminal cysteine lies in the SignalP-HMM cleavage uncertainty band (0.20 < P_cleaved < 0.50).]",
-            );
-            if is_probabilistic_sp && let Some((pos1, p_cleaved)) = counts.best_ambig {
-                attach_sp_cys_retained_evidence(ctx.sp_post, p_cleaved, pos1, diag);
-            }
-        }
-        return true;
-    }
-    if is_probabilistic_sp
-        && let Some((pos1, p_cleaved)) = counts.best_ambig.or(counts.best_low_pos)
-        && let CheckEmission::Issue(diag) = &mut diags[odd_idx]
-    {
-        attach_sp_cys_retained_evidence(ctx.sp_post, p_cleaved, pos1, diag);
-    }
-    false
-}
-
-fn attach_sp_cys_retained_evidence(
-    sp_post: &pvault_core::biophysics::NTermSpVsTm1Posterior,
-    p_cleaved: f32,
-    pos1: u16,
-    diag: &mut AuditIssueDto,
-) {
-    let ev = pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(
-        sp_post, p_cleaved, pos1,
-    );
-    diag.posterior_probability = ev.posterior_probability;
-    diag.evidence_terms = ev.evidence_terms;
-}
-
-fn recompute_chain_status_from_raw_diags(diags: &[CheckEmission]) -> ConstructPreFlightStatus {
-    if diags.iter().any(|d| {
-        d.as_issue()
-            .is_some_and(|i| i.severity == AuditIssueSeverity::Error)
-    }) {
-        ConstructPreFlightStatus::Error
-    } else if diags.iter().any(|d| {
-        d.as_issue()
-            .is_some_and(|i| i.severity == AuditIssueSeverity::Warning)
-    }) {
-        ConstructPreFlightStatus::Warning
-    } else {
-        ConstructPreFlightStatus::Pass
-    }
-}
-
-/// Posterior-gates N-terminal unmodeled Cys in `ODD_CYSTEINE_COUNT_SECRETED` directly via
-/// `SignalPeptideHmmPosterior::p_cleaved_before(cys_pos1)` (or curated cleavage pos) with zero
-/// hardcoded residue windows across both `raw` and `full_post_crop` slices (`INV-S2A-3`).
-fn calibrate_posterior_sp_cys_diagnostics(
-    input: &SingleChainAuditInput<'_>,
-    resolved_3d_mask: &[bool],
-    resolved_sp: ResolvedSignalPeptide,
-    raw_membrane_n_term_topology: MembraneNTermTopology,
-    chain_dto: &mut ChainViabilityDto,
-    chain_diags: &mut ChainTwoSliceDiagnostics,
-) {
-    if input.query.intent != ConstructCompartmentIntent::Secreted {
-        return;
-    }
-    let has_odd_raw = chain_diags.raw.iter().any(|d| {
-        d.as_issue()
-            .is_some_and(|i| i.code == AuditIssueCode::OddCysteineCountSecreted)
-    });
-    let has_odd_crop = chain_diags.full_post_crop.iter().any(|d| {
-        d.as_issue()
-            .is_some_and(|i| i.code == AuditIssueCode::OddCysteineCountSecreted)
-    });
-    if !has_odd_raw && !has_odd_crop {
-        return;
-    }
-    let (hmm_resolved, hmm, sp_post) =
-        pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
-            input.expressed_chain.as_polypeptide_slice(),
-            SignalPeptideOverride::Predicted,
-        );
-    let mut tm_spans: Vec<(u16, u16)> = chain_dto
-        .soluble_core_crop
-        .as_ref()
-        .map_or(&[][..], |c| c.topology_spans.as_slice())
-        .iter()
-        .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix)
-        .map(|sp| (sp.span.start_1based(), sp.span.end_1based()))
-        .collect();
-    tm_spans.sort_unstable();
-    let seq_len_u16 = u16::try_from(input.expressed_chain.residues.len()).unwrap_or(u16::MAX);
-    let active_sp_pos = resolved_sp
-        .cleavage_pos()
-        .map_or(0u16, pvault_core::types::Pos1::get);
-    let raw_changed = {
-        let ctx = SpCysSliceCalibrationCtx {
-            chain_dto,
-            input,
-            resolved_3d_mask,
-            resolved_sp,
-            raw_membrane_n_term_topology,
-            hmm_resolved,
-            hmm: &hmm,
-            sp_post: &sp_post,
-            tm_spans: &tm_spans,
-        };
-        let mut changed = false;
-        if has_odd_raw {
-            changed |=
-                apply_sp_cys_calibration_to_slice(&ctx, 1, seq_len_u16, &mut chain_diags.raw);
-        }
-        if has_odd_crop
-            && let Some(crop_span) = chain_dto
-                .soluble_core_crop
-                .as_ref()
-                .and_then(|c| c.recommended_span)
-            && (crop_span.start_1based() == 1
-                || (active_sp_pos > 0 && crop_span.start_1based() == active_sp_pos + 1))
-        {
-            let _ = apply_sp_cys_calibration_to_slice(
-                &ctx,
-                crop_span.start_1based(),
-                crop_span.end_1based(),
-                &mut chain_diags.full_post_crop,
-            );
-        }
-        changed
-    };
-    if raw_changed {
-        chain_dto.status = recompute_chain_status_from_raw_diags(&chain_diags.raw);
     }
 }
 
@@ -3195,13 +2882,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 }
 
 /// Cohesive outcome of optional batch construct ranking and windowed DMS evaluation,
-/// carrying explicit `Skipped` diagnostics on graceful orphan/singleton degradation (`INV-W3A-4`).
+/// carrying typed suite diagnostic outcomes emitted solely via `diagnostics::input_and_suite`
+/// (`INV-W3A-4`, `INV-AUDIT-WRITEONLY-SINK-1`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BatchAndDmsEvalOutcome {
     pub(crate) batch_leaderboard_meta: Option<BatchLeaderboardMeta>,
     pub(crate) batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
     pub(crate) dms_window: Option<WindowedDmsReport>,
-    pub(crate) skipped_diagnostics: Vec<CheckEmission>,
+    pub(crate) diag_outcomes: Vec<BatchDmsDiagOutcome>,
 }
 
 fn is_deep_vault_name(vault_name: Option<&str>) -> bool {
@@ -3285,12 +2973,12 @@ fn validate_optional_batch_and_dms_inputs(
     Ok(())
 }
 
-fn build_batch_dms_skipped_diagnostics(
+fn build_batch_dms_skipped_outcomes(
     primary_chain: Option<&ChainViabilityDto>,
     query: &ConstructAuditQuery<'_>,
     sampled_rows: u16,
     is_uniref_or_metagenomic: bool,
-) -> Vec<CheckEmission> {
+) -> Vec<BatchDmsDiagOutcome> {
     let vault = query
         .vault_name
         .map(str::trim)
@@ -3308,31 +2996,27 @@ fn build_batch_dms_skipped_diagnostics(
         )
     };
     let remediation = format_deeper_vault_retry_hint(query.vault_name, is_uniref_or_metagenomic);
-    let mut skipped = Vec::new();
+    let chain_id = primary_chain.map(|ch| ch.chain_id);
+    let mut outcomes = Vec::new();
     if query.batch_construct_seqs.is_some_and(|s| !s.is_empty()) {
-        let msg =
-            format!("Evolutionary batch construct ranking skipped because {reason}. {remediation}");
-        let diag = match primary_chain {
-            Some(ch) => {
-                SkippedCheckDto::for_chain(ch.chain_id, AuditSkippedCode::BatchRankingSkipped, msg)
-            }
-            None => SkippedCheckDto::for_complex(AuditSkippedCode::BatchRankingSkipped, msg),
-        };
-        skipped.push(CheckEmission::Skipped(diag));
+        outcomes.push(BatchDmsDiagOutcome::BatchRankingSkipped {
+            chain_id,
+            reason: format!(
+                "Evolutionary batch construct ranking skipped because {reason}. {remediation}"
+            ),
+        });
     }
     if let Some(span) = query.dms_span {
-        let msg = format!(
-            "Windowed in-silico DMS ({}..={}) skipped because {reason}. {remediation}",
-            span.start_1based(),
-            span.end_1based()
-        );
-        let diag = match primary_chain {
-            Some(ch) => SkippedCheckDto::for_chain(ch.chain_id, AuditSkippedCode::DmsSkipped, msg),
-            None => SkippedCheckDto::for_complex(AuditSkippedCode::DmsSkipped, msg),
-        };
-        skipped.push(CheckEmission::Skipped(diag));
+        outcomes.push(BatchDmsDiagOutcome::DmsSkipped {
+            chain_id,
+            reason: format!(
+                "Windowed in-silico DMS ({}..={}) skipped because {reason}. {remediation}",
+                span.start_1based(),
+                span.end_1based()
+            ),
+        });
     }
-    skipped
+    outcomes
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -3398,7 +3082,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 batch_leaderboard_meta: None,
                 batch_leaderboard: None,
                 dms_window: None,
-                skipped_diagnostics: build_batch_dms_skipped_diagnostics(
+                diag_outcomes: build_batch_dms_skipped_outcomes(
                     primary_chain,
                     query,
                     sampled_rows,
@@ -3438,9 +3122,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         // INV-DMS-FRAME-PARITY-1 & INV-W1C-6: `evaluate_windowed_dms_in_frame` aligns strictly
         // the tag-masked mature cargo slice against the centroid while accepting and reporting
-        // coordinates in the submitted expressed-construct frame (`1..=L_exp`), emitting
-        // `DMS_WINDOW_UNALIGNED_SKIPPED` when the requested span lies inside a stripped tag.
-        let mut skipped_diagnostics = Vec::new();
+        // coordinates in the submitted expressed-construct frame (`1..=L_exp`), recording
+        // `BatchDmsDiagOutcome::DmsWindowUnaligned` when the requested span lies inside a tag.
+        let mut diag_outcomes = Vec::new();
         let dms_window = match query.dms_span {
             Some(span) => {
                 let dms_primary_3d = mpnn
@@ -3459,13 +3143,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         mpnn_ctx,
                     },
                 )?;
-                append_dms_window_abstention_diagnostics(
-                    primary_chain,
+                if let Some(outcome) = BatchDmsDiagOutcome::from_dms_report(
+                    primary_chain.map(|c| c.chain_id),
                     span,
                     query.include_epistasis,
                     &dms,
-                    &mut skipped_diagnostics,
-                );
+                ) {
+                    diag_outcomes.push(outcome);
+                }
                 Some(dms)
             }
             None => None,
@@ -3474,7 +3159,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             batch_leaderboard_meta,
             batch_leaderboard,
             dms_window,
-            skipped_diagnostics,
+            diag_outcomes,
         })
     }
 }
@@ -3641,7 +3326,7 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
         _ => (None, None),
     };
 
-    let (dms_window, skipped_diagnostics) = eval_orphan_mpnn_dms_window(
+    let (dms_window, diag_outcomes) = eval_orphan_mpnn_dms_window(
         query.dms_span,
         residues.dms_frame,
         &Mpnn3dDmsEvalContext {
@@ -3659,7 +3344,7 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
         batch_leaderboard_meta,
         batch_leaderboard,
         dms_window,
-        skipped_diagnostics,
+        diag_outcomes,
     }))
 }
 
@@ -3671,24 +3356,25 @@ fn eval_orphan_mpnn_dms_window(
     dms_top_k: usize,
 ) -> anyhow::Result<(
     Option<pvault_core::epistasis::WindowedDmsReport>,
-    Vec<CheckEmission>,
+    Vec<BatchDmsDiagOutcome>,
 )> {
-    let mut skipped_diagnostics = Vec::new();
+    let mut diag_outcomes = Vec::new();
     let dms_window = match dms_span {
         Some(span) => {
             let dms = evaluate_windowed_dms_mpnn_3d_only_in_frame(dms_frame, ctx, span, dms_top_k)?;
-            append_dms_window_abstention_diagnostics(
-                primary_chain,
+            if let Some(outcome) = BatchDmsDiagOutcome::from_dms_report(
+                primary_chain.map(|c| c.chain_id),
                 span,
                 false,
                 &dms,
-                &mut skipped_diagnostics,
-            );
+            ) {
+                diag_outcomes.push(outcome);
+            }
             Some(dms)
         }
         None => None,
     };
-    Ok((dms_window, skipped_diagnostics))
+    Ok((dms_window, diag_outcomes))
 }
 
 struct Mpnn3dDmsEvalContext<'a> {
@@ -3943,80 +3629,6 @@ fn evaluate_windowed_dms_in_frame(
     ))
 }
 
-fn append_dms_window_abstention_diagnostics(
-    primary_chain: Option<&ChainViabilityDto>,
-    span: ConstructSpan1,
-    include_epistasis: bool,
-    dms: &WindowedDmsReport,
-    out: &mut Vec<CheckEmission>,
-) {
-    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
-    if dms.window_cols == 0 {
-        let msg = format!(
-            "Windowed in-silico DMS ({}..={}) mapped 0 aligned centroid columns (requested span lies inside an unaligned terminal tag, signal peptide, or insertion); 0 single/double mutants evaluated. Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).",
-            span.start_1based(),
-            span.end_1based()
-        );
-        let diag = match primary_chain {
-            Some(ch) => SkippedCheckDto::for_chain(
-                ch.chain_id,
-                AuditSkippedCode::DmsWindowUnalignedSkipped,
-                msg,
-            ),
-            None => SkippedCheckDto::for_complex(AuditSkippedCode::DmsWindowUnalignedSkipped, msg),
-        };
-        out.push(CheckEmission::Skipped(diag));
-    } else if dms.top_single_mutants.is_empty() {
-        let msg = if dms.locked_columns_count > 0 && dms.mutable_columns_count == 0 {
-            format!(
-                "Windowed in-silico DMS ({}..={}) evaluated 0 single mutants: all {} aligned column(s) in the requested window are locked/ultraconserved or cofactor-protected ({}/{} locked). Widen or shift scan_mutagenesis_span to include mutable positions.",
-                span.start_1based(),
-                span.end_1based(),
-                dms.window_cols,
-                dms.locked_columns_count,
-                dms.window_cols
-            )
-        } else {
-            format!(
-                "Windowed in-silico DMS ({}..={}) evaluated 0 scoreable single mutants across {} aligned window column(s). Widen or shift scan_mutagenesis_span to include mutable positions.",
-                span.start_1based(),
-                span.end_1based(),
-                dms.window_cols
-            )
-        };
-        let diag = match primary_chain {
-            Some(ch) => SkippedCheckDto::for_chain(ch.chain_id, AuditSkippedCode::DmsSkipped, msg),
-            None => SkippedCheckDto::for_complex(AuditSkippedCode::DmsSkipped, msg),
-        };
-        out.push(CheckEmission::Skipped(diag));
-    } else if include_epistasis && dms.evaluated_double_mutants == 0 {
-        let msg = format!(
-            "Windowed in-silico DMS ({}..={}) evaluated {} single mutant(s) across {} aligned column(s), but 0 active epistatic double-mutant pairs fell inside the window (no positively coupled / 3D-contact-gated column pairs in span).",
-            span.start_1based(),
-            span.end_1based(),
-            dms.evaluated_single_mutants,
-            dms.window_cols
-        );
-        let diag = match primary_chain {
-            Some(ch) => AuditIssueDto::for_chain(
-                ch.chain_id,
-                AuditIssueSeverity::Info,
-                cat,
-                Some(span),
-                AuditIssueCode::DmsEpistasisNoActivePairs,
-                msg,
-            ),
-            None => AuditIssueDto::for_complex(
-                AuditIssueSeverity::Info,
-                cat,
-                AuditIssueCode::DmsEpistasisNoActivePairs,
-                msg,
-            ),
-        };
-        out.push(CheckEmission::Issue(diag));
-    }
-}
-
 fn rebase_expressed_span_to_cargo_0based(
     span: ConstructSpan1,
     batch_ref_offset0: usize,
@@ -4038,7 +3650,7 @@ fn rebase_expressed_span_to_cargo_0based(
 /// precedence (`RW-3`). Returns `None` when the entire cargo is a folded core (zero terminal
 /// IDR attenuation).
 pub(crate) fn derive_parent_folded_core_cargo_span(
-    prepared: &frames::PreparedChain,
+    prepared: &frames::ValidPreparedChain,
     primary_chain: &ChainViabilityDto,
 ) -> Option<(usize, usize)> {
     const MIN_TRIM_PER_TERMINUS_AA: usize = 15;

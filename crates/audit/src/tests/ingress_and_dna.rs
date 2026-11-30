@@ -960,10 +960,13 @@ fn nucleotide_short_circuit_stage5_chain_id_preservation() {
     let dna = "ATGGCCATTGTAATGGGCCGCTGAAAGGGTGCCCGATAGCCATTGTAATGGGCCGCTGAA";
     let parsed_mix =
         parse_audit_chains_tolerant(&format!(">cds\n{dna}\n>protA\n{prot_a}\n>protB\n{prot_b}"));
-    let modes = [
-        crate::chain_eval::ChainAuditExecutionMode::NucleotideLikeShortCircuit,
-        crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+    let prepared = [
+        crate::chain_eval::PreparedChainState::short_circuited(
+            parsed_mix.chains[0].clone(),
+            crate::chain_eval::ShortCircuitReason::NucleotideLikeSequence,
+        ),
+        crate::chain_eval::PreparedChainState::from_raw_full(parsed_mix.chains[1].clone()),
+        crate::chain_eval::PreparedChainState::from_raw_full(parsed_mix.chains[2].clone()),
     ];
     let mut csr = ChainStructuralHitCsr::with_chain_capacity(3);
     csr.push_chain_hits(Vec::new());
@@ -973,7 +976,7 @@ fn nucleotide_short_circuit_stage5_chain_id_preservation() {
         &parsed_mix.chains,
         &csr,
         None,
-        &modes,
+        &prepared,
     );
     assert_eq!(nov.novelty_status, ConstructNoveltyStatus::AlreadySolved);
     let cids: Vec<u32> = nov.shared_pdb_assemblies[0]
@@ -991,18 +994,18 @@ fn nucleotide_short_circuit_stage5_chain_id_preservation() {
         &parsed_mix.chains,
         &csr_para,
         None,
-        &modes,
+        &prepared,
     );
-    let para = nov_p
-        .paralog_competition_diagnostics
+    let mut sink = crate::diagnostics::DiagnosticSink::new();
+    crate::diagnostics::multimer::emit_pdb_novelty_and_assembly_diagnostics(
+        &nov_p, false, &mut sink,
+    );
+    let ems = sink.into_emissions();
+    let para = ems
         .iter()
-        .find_map(|d| match d {
-            crate::dto::CheckEmission::Issue(i)
-                if i.code == AuditIssueCode::ParalogousSubunitCompetition =>
-            {
-                Some(i)
-            }
-            _ => None,
+        .find_map(|d| {
+            d.as_issue()
+                .filter(|i| i.code == AuditIssueCode::ParalogousSubunitCompetition)
         })
         .expect("paralog");
     assert!(

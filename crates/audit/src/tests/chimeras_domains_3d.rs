@@ -54,9 +54,9 @@ use crate::chain_eval::frames::{
     shannon_sequence_entropy_bits,
 };
 use crate::chain_eval::{
-    ChainAuditExecutionMode, ChainBiologyClass, ChainTopologyClass, CladeAlignmentStats,
-    CladeEvalOutcome, ComplexStoichiometryKind, DomainCompleteness, FitnessEvalOutcome,
-    PrecomputedChainSpine, RescueTrackOutcome, ResolvedSignalPeptide,
+    ChainBiologyClass, ChainTopologyClass, CladeAlignmentStats, CladeEvalOutcome,
+    ComplexStoichiometryKind, DomainCompleteness, FitnessEvalOutcome, PrecomputedChainSpine,
+    PreparedChainState, RescueTrackOutcome, ResolvedSignalPeptide,
     aligned_intervals_from_cols_with_map,
     compute_aligned_span_and_unaudited_segments_with_topology, compute_domain_cover_topologies,
     extract_effective_domain_topology, find_uncovered_domain_segments,
@@ -427,7 +427,7 @@ fn wave6_domak_2_and_3_globule_segmentation_and_unannotated_abstention() {
     let skip_diag = rep_rod
         .all_diagnostics()
         .into_iter()
-        .find(|d| d.code.as_str() == "INTER_DOMAIN_LINKER_SKIPPED")
+        .find(|d| d.code == AuditSkippedCode::InterDomainLinkerSkipped)
         .expect("skip");
     assert!(
         skip_diag
@@ -593,7 +593,7 @@ fn wave6_p3d_seqhash64_heteroparalog_permutation_invariance() {
     let comp: Vec<_> = rep_fwd
         .all_diagnostics()
         .into_iter()
-        .filter(|d| d.code.as_str() == "PARALOGOUS_SUBUNIT_COMPETITION")
+        .filter(|d| d.code == AuditIssueCode::ParalogousSubunitCompetition)
         .collect();
     assert_eq!(comp.len(), 1);
     assert!(comp[0].message.contains("Chain #1") && comp[0].message.contains("Chain #2"));
@@ -657,7 +657,7 @@ fn wave6_uniprot_header_lookup_sv_glued_suffix_ox_species_credit_and_uniref_pros
     let zero_diag = rep_3
         .all_diagnostics()
         .into_iter()
-        .find(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES")
+        .find(|d| d.code == AuditIssueCode::MultimerZeroPairedSpecies)
         .expect("zero");
     let rem = zero_diag.remediation.as_deref().unwrap_or("");
     assert!(
@@ -1536,18 +1536,18 @@ fn run_core_audit(
     let parsed = parse_audit_chains_tolerant(fasta);
     let mut q = ConstructAuditQuery::new(fasta);
     q.intent = intent;
-    let modes = vec![ChainAuditExecutionMode::FullProtein; parsed.chains.len()];
     let prepared = crate::AuditSvc(svc)
-        .prepare_chains_for_audit(&parsed.chains, &modes, cluster_pin, None)
+        .prepare_chain_states_for_audit(&parsed, cluster_pin, None, None)
         .expect("prep");
-    let cargo_chains: Vec<_> = prepared.iter().map(|p| p.cargo_chain.clone()).collect();
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters(&cargo_chains, &[], cluster_pin, None, q.pass_mode, None)
+        .search_audit_chain_clusters(&prepared, cluster_pin, None, q.pass_mode, None)
         .expect("search");
     crate::AuditSvc(svc)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
             prepared: &prepared,
-            extra_input_issues: &[],
+            input_findings: &[],
+            batch_findings: &[],
+            dna_translations: &[],
             primary_clusters: &search.clusters,
             exact_member_anchors: &search.exact_member_anchors,
             primary_bundles: &[],
@@ -3071,6 +3071,39 @@ fn wave1b_req3_nan_anchors_and_solvent_exposed_eaaak_symmetry() {
     );
 }
 
+fn assert_short_peptide_boundary_cap_guards() {
+    for len in [1usize, 5] {
+        let ch = make_minimal_chain_dto(&vec![Residue::M; len]);
+        let diags = wave1b_diags(
+            &ch,
+            ConstructCompartmentIntent::Cytosolic,
+            derive_test_biology_class(&ch),
+            ch.cys_count,
+            false,
+        );
+        assert_has_code_sev(
+            &diags,
+            AuditSkippedCode::TerminalBoundaryCapSkipped,
+            ConstructDiagnosticSeverity::Skipped,
+            "short",
+        );
+        assert_no_code(&diags, AuditPassCode::TerminalBoundaryCapPass, "short");
+    }
+    let ch6 = make_minimal_chain_dto(&parse_res("MGGGGG"));
+    let diags6 = wave1b_diags(
+        &ch6,
+        ConstructCompartmentIntent::Cytosolic,
+        derive_test_biology_class(&ch6),
+        ch6.cys_count,
+        false,
+    );
+    assert_no_code(
+        &diags6,
+        AuditSkippedCode::TerminalBoundaryCapSkipped,
+        "len6",
+    );
+}
+
 #[test]
 fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
     let mono_eval = |hits: Vec<P3dStructuralSearchHitDto>| {
@@ -3130,45 +3163,24 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
         &short_chain,
         &csr_empty,
         None,
-        &[ChainAuditExecutionMode::ShortPeptide1dOnly],
+        &[PreparedChainState::from_raw_short_peptide(
+            short_chain[0].clone(),
+        )],
     );
     assert_eq!(eval_skip.novelty_status, ConstructNoveltyStatus::None);
+    let mut skip_sink = crate::diagnostics::DiagnosticSink::new();
+    crate::diagnostics::multimer::emit_pdb_novelty_and_assembly_diagnostics(
+        &eval_skip,
+        false,
+        &mut skip_sink,
+    );
     assert_has_code_sev(
-        &flatten_check_emissions(&eval_skip.monomer_assembly_diagnostics, &[]),
+        &flatten_check_emissions(&skip_sink.into_emissions(), &[]),
         AuditSkippedCode::PdbNoveltySkipped,
         ConstructDiagnosticSeverity::Skipped,
         "short_pep",
     );
-
-    for len in [1usize, 5] {
-        let ch = make_minimal_chain_dto(&vec![Residue::M; len]);
-        let diags = wave1b_diags(
-            &ch,
-            ConstructCompartmentIntent::Cytosolic,
-            derive_test_biology_class(&ch),
-            ch.cys_count,
-            false,
-        );
-        assert_has_code_sev(
-            &diags,
-            AuditSkippedCode::TerminalBoundaryCapSkipped,
-            ConstructDiagnosticSeverity::Skipped,
-            "short",
-        );
-        assert_no_code(&diags, AuditPassCode::TerminalBoundaryCapPass, "short");
-    }
-    let ch6 = make_minimal_chain_dto(&parse_res("MGGGGG"));
-    assert_no_code(
-        &wave1b_diags(
-            &ch6,
-            ConstructCompartmentIntent::Cytosolic,
-            derive_test_biology_class(&ch6),
-            ch6.cys_count,
-            false,
-        ),
-        AuditSkippedCode::TerminalBoundaryCapSkipped,
-        "len6",
-    );
+    assert_short_peptide_boundary_cap_guards();
 }
 
 #[test]
@@ -3259,7 +3271,7 @@ fn wave1b_req5_where_filter_empty_and_rescue_none_needed() -> anyhow::Result<()>
     let d_emp = svc.audit_construct(&q_empty)?.all_diagnostics();
     let wf = d_emp
         .iter()
-        .find(|d| d.code.as_str() == "WHERE_FILTER_EMPTY")
+        .find(|d| d.code == AuditIssueCode::WhereFilterEmpty)
         .expect("where_empty");
     assert_eq!(
         (wf.severity, wf.category),
@@ -4929,31 +4941,21 @@ fn run_core_audit_with_hits(
 ) -> ConstructAuditReportDto {
     let parsed = parse_audit_chains_tolerant(fasta);
     let q = ConstructAuditQuery::new(fasta);
-    let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters(
-            &parsed.chains,
-            &[],
-            ClusterPin::None,
-            None,
-            q.pass_mode,
-            None,
-        )
-        .expect("search");
     let prepared: Vec<_> = parsed
         .chains
         .iter()
         .cloned()
-        .map(|c| {
-            crate::chain_eval::frames::PreparedChain::from_raw(
-                c,
-                ChainAuditExecutionMode::FullProtein,
-            )
-        })
+        .map(PreparedChainState::from_raw_full)
         .collect();
+    let search = crate::AuditSvc(svc)
+        .search_audit_chain_clusters(&prepared, ClusterPin::None, None, q.pass_mode, None)
+        .expect("search");
     crate::AuditSvc(svc)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
             prepared: &prepared,
-            extra_input_issues: &[],
+            input_findings: &[],
+            batch_findings: &[],
+            dna_translations: &[],
             primary_clusters: &search.clusters,
             exact_member_anchors: &search.exact_member_anchors,
             primary_bundles: &[],
@@ -5098,10 +5100,10 @@ fn wave4c_req1_mixed_tag_and_sp_permutation_invariance() {
         );
     }
     assert!(rep_ab.all_diagnostics().iter().any(
-        |d| d.chain_id == Some(2) && d.code.as_str() == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"
+        |d| d.chain_id == Some(2) && d.code == AuditIssueCode::MisorderedTagBeforeSignalPeptide
     ));
     assert!(rep_ba.all_diagnostics().iter().any(
-        |d| d.chain_id == Some(1) && d.code.as_str() == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"
+        |d| d.chain_id == Some(1) && d.code == AuditIssueCode::MisorderedTagBeforeSignalPeptide
     ));
 }
 
@@ -5263,7 +5265,7 @@ fn wave4c_req1_heterogeneous_batch_family_warning_thresholds() {
             .all_diagnostics()
             .iter()
             .any(|d| {
-                d.code.as_str() == "BATCH_HETEROGENEOUS_FAMILIES_WARN"
+                d.code == AuditIssueCode::BatchHeterogeneousFamiliesWarn
                     && d.severity == ConstructDiagnosticSeverity::Warning
                     && d.chain_id.is_none()
             })
@@ -5538,26 +5540,14 @@ fn resolve_catalog_primary_accs(
         .chains
         .iter()
         .cloned()
-        .map(|c| {
-            crate::chain_eval::frames::PreparedChain::from_raw(
-                c,
-                ChainAuditExecutionMode::FullProtein,
-            )
-        })
+        .map(PreparedChainState::from_raw_full)
         .collect();
-    let cargo_chains: Vec<_> = prepared.iter().map(|p| p.cargo_chain.clone()).collect();
+    let cargo_chains: Vec<_> = prepared.iter().map(|p| p.cargo_chain().clone()).collect();
     let cargo_partition =
         crate::sibling_assembly::SequenceEquivalencePartition::from_parsed_chains(&cargo_chains);
     let q = ConstructAuditQuery::new(fasta);
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters(
-            &cargo_chains,
-            &[],
-            ClusterPin::None,
-            None,
-            q.pass_mode,
-            None,
-        )
+        .search_audit_chain_clusters(&prepared, ClusterPin::None, None, q.pass_mode, None)
         .expect("search");
     let mut hits = ChainStructuralHitCsr::with_chain_capacity(cargo_chains.len());
     for _ in 0..cargo_chains.len() {
@@ -6113,7 +6103,7 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_mask_unio
         .emit();
     let ss = diags
         .iter()
-        .find(|d| d.code.as_str() == "DISULFIDE_IN_CYTOSOLIC")
+        .find(|d| d.code == AuditIssueCode::DisulfideInCytosolic)
         .expect("ss");
     assert_eq!(ss.severity, ConstructDiagnosticSeverity::Warning);
     assert!(ss.message.contains("inter-chain"), "msg={}", ss.message);
@@ -6189,7 +6179,7 @@ fn d3_4_domain2_offset_protection_and_composite_info_diagnostic() {
         &[],
     );
     assert!(diags.iter().any(|d| {
-        d.code.as_str() == "MULTIDOMAIN_COMPOSITE_3D_PROJECTION"
+        d.code == AuditIssueCode::MultidomainComposite3dProjection
             && d.severity == ConstructDiagnosticSeverity::Info
             && d.message.contains("2LZM_A")
             && d.message.contains("1EMA_A")

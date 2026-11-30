@@ -19,6 +19,10 @@ use super::topology_spans::{
 use crate::types::{ConstructPos1, ConstructSpan1};
 use serde::{Deserialize, Serialize};
 
+/// Canonical rationale prefix for trimming an N-terminal secretory signal peptide, shared between
+/// `soluble_crop.rs` emitters and `pvault-audit::crop_3d` retraction filters.
+pub const SP_TRIM_RATIONALE_PREFIX: &str = "Trimmed N-terminal secretory signal peptide";
+
 /// High-specificity terminal trafficking, lipidation, or nuclear sorting motif excised by auto-cropping.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1496,12 +1500,9 @@ impl CassetteCropParams<'_> {
                 {
                     state.crop_bounds.start_pos = post_sp_start;
                     if self.core_s0 > 0 {
-                        state.rationale.insert(
-                            0,
-                            format!(
-                                "Trimmed N-terminal secretory signal peptide (aa 1..{sp_outer})"
-                            ),
-                        );
+                        state
+                            .rationale
+                            .insert(0, format!("{SP_TRIM_RATIONALE_PREFIX} (aa 1..{sp_outer})"));
                     }
                 } else {
                     state.crop_bounds.start_pos = 1;
@@ -1561,10 +1562,9 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
         {
             state.crop_bounds.start_pos = cand_start;
             if sp.start_pos == 1 {
-                state.rationale.push(format!(
-                    "Trimmed N-terminal secretory signal peptide (aa 1..{})",
-                    sp.end_pos
-                ));
+                state
+                    .rationale
+                    .push(format!("{SP_TRIM_RATIONALE_PREFIX} (aa 1..{})", sp.end_pos));
             } else {
                 state.rationale.push(format!(
                     "Trimmed masked N-terminal secretory signal peptide and upstream tag cassette (aa 1..{})",
@@ -1848,9 +1848,9 @@ fn compute_soluble_core_crop_impl(
             >= CoreCropWindowState::MIN_FOLDED_CORE_LEN
         {
             state.crop_bounds.start_pos = cand_start;
-            state.rationale.push(format!(
-                "Trimmed N-terminal secretory signal peptide (aa 1..{sp_end})"
-            ));
+            state
+                .rationale
+                .push(format!("{SP_TRIM_RATIONALE_PREFIX} (aa 1..{sp_end})"));
         }
     }
 

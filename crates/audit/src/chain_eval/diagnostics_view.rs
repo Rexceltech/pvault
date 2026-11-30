@@ -12,10 +12,11 @@ use super::outcomes::{
 use crate::ChainEvaluatedSummary;
 use crate::diagnostics::complex_buffer::CovalentHeteromerEvidence;
 use crate::diagnostics::{
-    AuditedSlice, ChainTwoSliceDiagnostics, OneDDiagnosticsContext, SliceKind,
-    emit_slice_diagnostics, is_cytosolic_n_degron_skipped, resolve_active_idr_window,
+    AuditedSlice, ChainBufferEmitSlice, ChainTwoSliceDiagnostics, DiagnosticSink,
+    OneDDiagnosticsContext, SliceKind, SpCleavedCysAdjustment, emit_slice_diagnostics,
+    is_cytosolic_n_degron_skipped, resolve_active_idr_window,
 };
-use crate::dto::{AuditIssueSeverity, ChainSurfaceAuditDto, ChainViabilityDto, CheckEmission};
+use crate::dto::{ChainSurfaceAuditDto, ChainViabilityDto};
 use crate::multimer::count_oxidizing_3d_disulfides;
 use crate::structural_model::ChainStructuralModel;
 use crate::variants::{
@@ -87,7 +88,7 @@ fn recover_upstream_n_cleavage_for_short_c_fusion(
     }
     let Some(prefix_poly) = slice_poly.subslice(0..cargo_end0.min(seq_len)) else {
         cp.cleavage_pos = None;
-        cp.protease_site = None;
+        cp.n_protease_site = None;
         cp.n_cleavage_mechanism = pvault_core::biophysics::CleavageMechanism::None;
         return (0, 0);
     };
@@ -104,12 +105,7 @@ fn recover_upstream_n_cleavage_for_short_c_fusion(
     );
     cp.cleavage_pos = prefix_cp.cleavage_pos;
     cp.n_cleavage_mechanism = prefix_cp.n_cleavage_mechanism;
-    cp.protease_site = prefix_cp.cleavage_pos.and_then(|_| {
-        prefix_cp
-            .protease_site
-            .as_deref()
-            .map(|s| s.split_once(" + C-term ").map_or(s, |(n, _)| n).to_owned())
-    });
+    cp.n_protease_site = prefix_cp.cleavage_pos.and(prefix_cp.n_protease_site);
     for tag in prefix_cp.detected_tags {
         if tag.terminus == TagTerminus::NTerm
             && !cp
@@ -181,18 +177,7 @@ fn apply_builtin_c_term_fusion_to_cleavage_profile(
     {
         cp.detected_tags.push(c_tag_dto);
     }
-    cp.protease_site = if cp.cleavage_pos.is_some() {
-        let n_prefix = cp
-            .protease_site
-            .as_deref()
-            .map(|s| s.split_once(" + C-term ").map_or(s, |(n, _)| n));
-        match n_prefix {
-            Some(n) if !n.is_empty() => Some(format!("{n} + C-term {}", hit.protease_label)),
-            _ => Some(format!("C-term {}", hit.protease_label)),
-        }
-    } else {
-        Some(format!("C-term {}", hit.protease_label))
-    };
+    cp.c_protease_site = Some(hit.protease_label.to_owned());
     cp.c_cleavage_pos = ConstructPos1::new(mature_end0 as u16);
     cp.mature_span =
         ConstructSpan1::from_raw_1based((mature_start0 + 1) as u16, mature_end0 as u16);
@@ -400,7 +385,7 @@ fn resolve_target_core_bounds_0based(
     cleavage: &CleavageMatureProfileDto,
 ) -> (usize, usize) {
     let clamped_len = seq_len.min(usize::from(u16::MAX));
-    let has_tags = !cleavage.detected_tags.is_empty() || cleavage.protease_site.is_some();
+    let has_tags = !cleavage.detected_tags.is_empty() || cleavage.has_any_protease_site();
     if !has_tags {
         return (0, clamped_len);
     }
@@ -1206,6 +1191,12 @@ fn build_chain_evaluated_summary(parts: &ChainViabilityBuildParts<'_>) -> ChainE
         primary_template_accession,
         buffer_audit: Some(parts.buffer_audit),
         cropped_buffer_audit: parts.cropped_buffer_audit,
+        raw_buffer_slice: ChainBufferEmitSlice::default(),
+        cropped_buffer_slice: None,
+        has_truncated_globular_domain: matches!(
+            parts.stage3.structural_model.domain_completeness,
+            super::DomainCompleteness::TruncatedFold { .. }
+        ),
         covalent_heteromer,
         compartment_hints: parts.annotations.compartment_hints.clone(),
         oxidizing_3d_disulfides: count_oxidizing_3d_disulfides(surf),
@@ -1245,7 +1236,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         evaluate_cytosolic_protein_sol_for_mature_slice(mature_view, input.query.policy());
     // Materialize Stage 3->4 `ChainEvaluatedSummary` directly from frozen Stage 1/2/3 producer
     // state BEFORE moving fields into the wire `ChainViabilityDto` (`INV-W4-3`).
-    let summary = build_chain_evaluated_summary(&parts);
+    let mut summary = build_chain_evaluated_summary(&parts);
     let mut dto = build_initial_chain_viability_dto(
         &mut parts,
         boundary_cap_audit,
@@ -1253,7 +1244,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         liability_motif_strings,
         nglyc_sites,
     );
-    let diags = attach_variants_and_finalize_diagnostics(
+    let (diags, cropped_buffer_slice) = attach_variants_and_finalize_diagnostics(
         &mut dto,
         expressed_poly,
         &parts,
@@ -1262,6 +1253,12 @@ pub(super) fn assemble_and_finalize_chain_viability(
         nglyc_sites,
         raw_membrane_n_term_topology,
     );
+    summary.raw_buffer_slice = ChainBufferEmitSlice {
+        buffer_audit: dto.buffer_audit,
+        gravy: dto.gravy,
+        protein_sol_score: dto.protein_sol_score,
+    };
+    summary.cropped_buffer_slice = cropped_buffer_slice;
     (dto, summary, diags)
 }
 
@@ -1909,19 +1906,314 @@ fn resolve_raw_crop_and_variants(
     })
 }
 
-fn chain_preflight_status_from_emissions(emissions: &[CheckEmission]) -> ConstructPreFlightStatus {
-    let mut err = 0usize;
-    let mut warn = 0usize;
-    for d in emissions {
-        if let Some(issue) = d.as_issue() {
-            match issue.severity {
-                AuditIssueSeverity::Error => err += 1,
-                AuditIssueSeverity::Warning => warn += 1,
-                AuditIssueSeverity::Info => {}
-            }
+#[derive(Copy, Clone, Default)]
+struct SpCysSliceCounts {
+    high_sp_cys: usize,
+    ambig_sp_cys: usize,
+    best_ambig: Option<(u16, f32)>,
+    best_low_pos: Option<(u16, f32)>,
+}
+
+#[inline]
+fn update_best_sp_cys_candidate(slot: &mut Option<(u16, f32)>, pos1: u16, p_cleaved: f32) {
+    let replace = match *slot {
+        None => true,
+        Some((cur_pos, cur_p)) => {
+            p_cleaved.total_cmp(&cur_p).is_gt()
+                || (p_cleaved.total_cmp(&cur_p).is_eq() && pos1 < cur_pos)
+        }
+    };
+    if replace {
+        *slot = Some((pos1, p_cleaved));
+    }
+}
+
+/// Returns `true` iff this slice will evaluate `ODD_CYSTEINE_COUNT_SECRETED`, guarding lazy
+/// `SignalPeptideHmmPosterior` resolution so non-odd / non-secreted chains pay zero overhead.
+fn slice_would_emit_odd_secreted_cys(
+    intent: ConstructCompartmentIntent,
+    surface_cys_eval: &SurfaceCysEval,
+    post_sp_cys_count: u16,
+) -> bool {
+    if intent != ConstructCompartmentIntent::Secreted {
+        return false;
+    }
+    match surface_cys_eval {
+        SurfaceCysEval::Skipped => post_sp_cys_count % 2 == 1,
+        SurfaceCysEval::Audited {
+            actionable_exposed_free_cys,
+            actionable_exposed_free_cys_total_count,
+            suppressed_exposed_free_cys_count,
+            putative_disulfide_suppressed_exposed_count,
+            disulfide_pairs_total_count,
+            interchain_disulfide_cys_count,
+            metal_coordinated_cys_count,
+            buried_free_cys_count,
+            ..
+        } => {
+            let bonded_3d_cys = usize::from(*disulfide_pairs_total_count)
+                .saturating_mul(2)
+                .saturating_add(usize::from(*interchain_disulfide_cys_count))
+                .saturating_add(usize::from(*metal_coordinated_cys_count));
+            let exposed_free_total = usize::from(*actionable_exposed_free_cys_total_count)
+                .max(actionable_exposed_free_cys.len())
+                .saturating_add(usize::from(*suppressed_exposed_free_cys_count))
+                .saturating_add(usize::from(*putative_disulfide_suppressed_exposed_count));
+            let accounted_3d_cys = bonded_3d_cys
+                .saturating_add(exposed_free_total)
+                .saturating_add(usize::from(*buried_free_cys_count));
+            let post_sp_total = usize::from(post_sp_cys_count);
+            let unmodeled_cys = post_sp_total.saturating_sub(accounted_3d_cys);
+            let unpaired_or_unmodeled_cys = post_sp_total.saturating_sub(bonded_3d_cys);
+            unmodeled_cys > 0 && unmodeled_cys % 2 == 1 && unpaired_or_unmodeled_cys % 2 == 1
         }
     }
-    ConstructPreFlightStatus::from_counts(err, warn)
+}
+
+struct CachedSpPosterior {
+    hmm_resolved: pvault_core::biophysics::ResolvedSignalPeptide,
+    hmm: pvault_core::biophysics::SignalPeptideHmmPosterior,
+    sp_post: pvault_core::biophysics::NTermSpVsTm1Posterior,
+    tm_spans: Vec<(u16, u16)>,
+}
+
+/// Lazy per-chain posterior SP-cleaved N-terminal Cys resolver (`INV-S2A-3`,
+/// `INV-AUDIT-WRITEONLY-SINK-1`), invoked strictly when a `Secreted` slice would emit
+/// `ODD_CYSTEINE_COUNT_SECRETED`.
+struct LazySpCysCalibrator<'a> {
+    expressed_poly: ExpressedPolypeptide<'a>,
+    resolved_3d_mask: &'a [bool],
+    resolved_sp: super::biology::ResolvedSignalPeptide,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+    raw_mature_span: Option<ConstructSpan1>,
+    raw_topo_spans: &'a [TopologySpanDto],
+    cached: Option<CachedSpPosterior>,
+}
+
+impl<'a> LazySpCysCalibrator<'a> {
+    fn new(
+        expressed_poly: ExpressedPolypeptide<'a>,
+        chain_dto: &'a ChainViabilityDto,
+        parts: &'a ChainViabilityBuildParts<'a>,
+        raw_membrane_n_term_topology: MembraneNTermTopology,
+    ) -> Self {
+        let raw_mature_span = chain_dto
+            .cleavage_profile
+            .as_ref()
+            .and_then(|cp| cp.mature_span);
+        let raw_topo_spans = chain_dto
+            .soluble_core_crop
+            .as_ref()
+            .map_or(&[][..], |c| c.topology_spans.as_slice());
+        Self {
+            expressed_poly,
+            resolved_3d_mask: parts
+                .stage3
+                .structural_model
+                .resolved_3d_mask
+                .as_bool_slice(),
+            resolved_sp: parts.biology.signal_peptide,
+            raw_membrane_n_term_topology,
+            raw_mature_span,
+            raw_topo_spans,
+            cached: None,
+        }
+    }
+
+    fn ensure_cached(&mut self) -> &CachedSpPosterior {
+        if self.cached.is_none() {
+            let (hmm_resolved, hmm, sp_post) =
+                pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
+                    self.expressed_poly.as_slice(),
+                    pvault_core::biophysics::SignalPeptideOverride::Predicted,
+                );
+            let mut tm_spans: Vec<(u16, u16)> = self
+                .raw_topo_spans
+                .iter()
+                .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix)
+                .map(|sp| (sp.span.start_1based(), sp.span.end_1based()))
+                .collect();
+            tm_spans.sort_unstable();
+            self.cached = Some(CachedSpPosterior {
+                hmm_resolved,
+                hmm,
+                sp_post,
+                tm_spans,
+            });
+        }
+        match self.cached.as_ref() {
+            Some(c) => c,
+            None => unreachable!("cached initialized immediately above"),
+        }
+    }
+
+    fn compute_adjustment_for_slice(
+        &mut self,
+        intent: ConstructCompartmentIntent,
+        surface_cys_eval: &SurfaceCysEval,
+        post_sp_cys_count: u16,
+        slice_bounds: (u16, u16),
+    ) -> SpCleavedCysAdjustment {
+        if !slice_would_emit_odd_secreted_cys(intent, surface_cys_eval, post_sp_cys_count) {
+            return SpCleavedCysAdjustment::None;
+        }
+        let (slice_start1, slice_end1) = slice_bounds;
+        let residues = self.expressed_poly.residues();
+        let active_sp_end1 = self
+            .resolved_sp
+            .cleavage_pos()
+            .map_or(0u16, pvault_core::types::Pos1::get);
+        let mature_start1 = self.raw_mature_span.map_or(1u16, |sp| sp.start_1based());
+        let mature_end1 = self
+            .raw_mature_span
+            .map_or(u16::try_from(residues.len()).unwrap_or(u16::MAX), |sp| {
+                sp.end_1based()
+            });
+        let eff_start1 = slice_start1
+            .max(mature_start1)
+            .max(active_sp_end1.saturating_add(1));
+        let eff_end1 = slice_end1.min(mature_end1);
+        if eff_start1 > eff_end1 {
+            return SpCleavedCysAdjustment::None;
+        }
+        let resolved_sp = self.resolved_sp;
+        let resolved_3d_mask = self.resolved_3d_mask;
+        let raw_topo = self.raw_membrane_n_term_topology;
+        let cached = self.ensure_cached();
+        let mut counts = SpCysSliceCounts::default();
+        for pos1 in eff_start1..=eff_end1 {
+            let idx0 = usize::from(pos1 - 1);
+            if residues.get(idx0).copied() != Some(Residue::C) {
+                continue;
+            }
+            if !cached.tm_spans.is_empty()
+                && raw_topo != MembraneNTermTopology::Indeterminate
+                && !is_position_lumenal_extracellular(pos1, &cached.tm_spans, raw_topo)
+            {
+                continue;
+            }
+            if resolved_3d_mask.get(idx0).copied().unwrap_or(false) {
+                continue;
+            }
+            let p_cleaved = super::fused_sp_cys_cleavage_posterior(
+                pos1,
+                resolved_sp,
+                cached.hmm_resolved,
+                &cached.hmm,
+                &cached.sp_post,
+            );
+            if p_cleaved >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN {
+                counts.high_sp_cys += 1;
+            } else if p_cleaved > pvault_core::biophysics::CHOW_CONFIDENT_NEGATIVE_MAX {
+                counts.ambig_sp_cys += 1;
+                if pos1 <= 64 {
+                    update_best_sp_cys_candidate(&mut counts.best_ambig, pos1, p_cleaved);
+                }
+            } else if p_cleaved > 0.0 && pos1 <= 64 {
+                update_best_sp_cys_candidate(&mut counts.best_low_pos, pos1, p_cleaved);
+            }
+        }
+        if counts.high_sp_cys % 2 == 1 {
+            return SpCleavedCysAdjustment::ExcludeOddSpCleaved;
+        }
+        let is_probabilistic_sp = resolved_sp.provenance()
+            != Some(SignalPeptideProvenance::Curated)
+            && !resolved_sp.is_suppressed_cytoplasmic();
+        if counts.high_sp_cys == 0 && counts.ambig_sp_cys % 2 == 1 {
+            let evidence = is_probabilistic_sp
+                .then_some(counts.best_ambig)
+                .flatten()
+                .map(|(pos1, p)| {
+                    pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(
+                        &cached.sp_post,
+                        p,
+                        pos1,
+                    )
+                });
+            return SpCleavedCysAdjustment::SoftenedAmbiguousSpBand { evidence };
+        }
+        if is_probabilistic_sp
+            && let Some((pos1, p_cleaved)) = counts.best_ambig.or(counts.best_low_pos)
+        {
+            return SpCleavedCysAdjustment::AttachEvidence(
+                pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(
+                    &cached.sp_post,
+                    p_cleaved,
+                    pos1,
+                ),
+            );
+        }
+        SpCleavedCysAdjustment::None
+    }
+}
+
+struct RawSliceEmitInputs<'a> {
+    chain_dto: &'a ChainViabilityDto,
+    expressed_poly: ExpressedPolypeptide<'a>,
+    parts: &'a ChainViabilityBuildParts<'a>,
+    raw_protein_sol_outcome: Option<ProteinSolEvalOutcome>,
+    nglyc_sites: &'a [ClassifiedNglycSite],
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+    iface_mask_ref: FrameMaskRef<'a, Construct>,
+    raw_surface_cys_eval: &'a super::SurfaceCysEval,
+    crop_decision: &'a super::CropDecision,
+}
+
+fn emit_raw_slice_for_chain(
+    inputs: &RawSliceEmitInputs<'_>,
+    sp_calibrator: &mut LazySpCysCalibrator<'_>,
+) -> DiagnosticSink {
+    let raw_topo_spans = inputs
+        .chain_dto
+        .soluble_core_crop
+        .as_ref()
+        .map_or(&[][..], |c| c.topology_spans.as_slice());
+    let raw_mature_view = inputs
+        .chain_dto
+        .cleavage_profile
+        .as_ref()
+        .and_then(|cp| MatureCargoView::from_cleavage_profile(inputs.expressed_poly, cp));
+    let raw_sec = collect_selenocysteine_positions(inputs.expressed_poly.residues(), 0);
+    let raw_pyl = collect_pyrrolysine_positions(inputs.expressed_poly.residues(), 0);
+    let raw_post_sp_cys_count = count_secreted_lumenal_cysteines(
+        raw_mature_view,
+        inputs.parts.biology.signal_peptide,
+        raw_topo_spans,
+        inputs.parts.input.query.intent,
+        inputs.raw_membrane_n_term_topology,
+    );
+    let seq_len_u16 = u16::try_from(inputs.expressed_poly.residues().len()).unwrap_or(u16::MAX);
+    let raw_sp_cys_adjustment = sp_calibrator.compute_adjustment_for_slice(
+        inputs.parts.input.query.intent,
+        inputs.raw_surface_cys_eval,
+        raw_post_sp_cys_count,
+        (1, seq_len_u16),
+    );
+    emit_slice_for_parts(
+        inputs.parts,
+        &SliceEmissionSpec {
+            chain: inputs.chain_dto,
+            slice_kind: SliceKind::FullConstruct,
+            biology: inputs.parts.biology,
+            mature_view: raw_mature_view,
+            post_sp_cys_count: raw_post_sp_cys_count,
+            sp_cys_adjustment: &raw_sp_cys_adjustment,
+            protein_sol_outcome: inputs.raw_protein_sol_outcome,
+            raw_membrane_n_term_topology: inputs.raw_membrane_n_term_topology,
+            liability_motifs: &inputs.parts.liability_motifs,
+            nglyc_sites: inputs.nglyc_sites,
+            selenocysteine_positions: &raw_sec,
+            pyrrolysine_positions: &raw_pyl,
+            quaternary_interface_mask: inputs.iface_mask_ref,
+            bayesian_evidence: inputs.parts.bayesian_evidence,
+            organelle_outcome: inputs.parts.organelle_outcome,
+            clade_outcome: &inputs.parts.stage2.clade_outcome,
+            fitness_outcome: &inputs.parts.stage2.fitness_outcome,
+            surface_cys_eval: inputs.raw_surface_cys_eval,
+            linker_eval: &inputs.parts.linker_eval,
+            crop_decision: inputs.crop_decision,
+        },
+    )
 }
 
 fn attach_variants_and_finalize_diagnostics(
@@ -1932,7 +2224,7 @@ fn attach_variants_and_finalize_diagnostics(
     dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
     nglyc_sites: &[ClassifiedNglycSite],
     raw_membrane_n_term_topology: MembraneNTermTopology,
-) -> ChainTwoSliceDiagnostics {
+) -> (ChainTwoSliceDiagnostics, Option<ChainBufferEmitSlice>) {
     let model = &parts.stage3.structural_model;
     let cropped_core_surface = merge_raw_tail_cysteines_and_snapshot_core(
         &mut chain_dto.surface_audit,
@@ -1963,7 +2255,7 @@ fn attach_variants_and_finalize_diagnostics(
         pocket_mask_ref,
         &monomeric_protected_cys,
     ) else {
-        return ChainTwoSliceDiagnostics::default();
+        return (ChainTwoSliceDiagnostics::default(), None);
     };
     chain_dto.recommended_variants = resolved.recommended_variants;
     apply_raw_dto_protein_sol_and_ndegron_gates(
@@ -1974,55 +2266,52 @@ fn attach_variants_and_finalize_diagnostics(
         raw_membrane_n_term_topology,
     );
 
-    let raw_topo_spans = chain_dto
-        .soluble_core_crop
-        .as_ref()
-        .map_or(&[][..], |c| c.topology_spans.as_slice());
-    let raw_mature_view = chain_dto
-        .cleavage_profile
-        .as_ref()
-        .and_then(|cp| MatureCargoView::from_cleavage_profile(expressed_poly, cp));
-    let raw_sec = collect_selenocysteine_positions(expressed_poly.residues(), 0);
-    let raw_pyl = collect_pyrrolysine_positions(expressed_poly.residues(), 0);
-    let raw_diags = emit_slice_for_parts(
+    let mut sp_calibrator = LazySpCysCalibrator::new(
+        expressed_poly,
+        chain_dto,
         parts,
-        &SliceEmissionSpec {
-            chain: chain_dto,
-            slice_kind: SliceKind::FullConstruct,
-            biology: parts.biology,
-            mature_view: raw_mature_view,
-            raw_topo_spans,
-            protein_sol_outcome: raw_protein_sol_outcome,
-            raw_membrane_n_term_topology,
-            liability_motifs: &parts.liability_motifs,
+        raw_membrane_n_term_topology,
+    );
+    let raw_sink = emit_raw_slice_for_chain(
+        &RawSliceEmitInputs {
+            chain_dto,
+            expressed_poly,
+            parts,
+            raw_protein_sol_outcome,
             nglyc_sites,
-            selenocysteine_positions: &raw_sec,
-            pyrrolysine_positions: &raw_pyl,
-            quaternary_interface_mask: iface_mask_ref,
-            bayesian_evidence: parts.bayesian_evidence,
-            organelle_outcome: parts.organelle_outcome,
-            clade_outcome: &parts.stage2.clade_outcome,
-            fitness_outcome: &parts.stage2.fitness_outcome,
-            surface_cys_eval: &raw_surface_cys_eval,
-            linker_eval: &parts.linker_eval,
+            raw_membrane_n_term_topology,
+            iface_mask_ref,
+            raw_surface_cys_eval: &raw_surface_cys_eval,
             crop_decision: &resolved.crop_decision,
         },
+        &mut sp_calibrator,
     );
-    let full_post_crop = build_cropped_core_chain_diagnostics(
-        chain_dto,
-        cropped_core_surface.as_ref(),
-        parts,
-        dssp_boundary_ctx,
-        nglyc_sites,
-        raw_membrane_n_term_topology,
-        resolved.has_native_leading_sp,
+    let (full_post_crop, cropped_buffer_slice, has_post_crop) =
+        match build_cropped_core_chain_diagnostics(
+            chain_dto,
+            cropped_core_surface.as_ref(),
+            parts,
+            &resolved.crop_decision,
+            CroppedCoreAuxInputs {
+                dssp_boundary_ctx,
+                nglyc_sites,
+                raw_membrane_n_term_topology,
+                raw_has_native_leading_sp: resolved.has_native_leading_sp,
+                sp_calibrator: &mut sp_calibrator,
+            },
+        ) {
+            Some((sink, buf_slice)) => (sink, Some(buf_slice), true),
+            None => (DiagnosticSink::new(), None, false),
+        };
+    chain_dto.status = raw_sink.preflight_status();
+    (
+        ChainTwoSliceDiagnostics {
+            raw: raw_sink,
+            full_post_crop,
+            has_post_crop,
+        },
+        cropped_buffer_slice,
     )
-    .unwrap_or_default();
-    chain_dto.status = chain_preflight_status_from_emissions(&raw_diags);
-    ChainTwoSliceDiagnostics {
-        raw: raw_diags,
-        full_post_crop,
-    }
 }
 
 fn collect_special_residue_positions(
@@ -2123,7 +2412,8 @@ struct SliceEmissionSpec<'a> {
     slice_kind: SliceKind,
     biology: ChainBiologyClass,
     mature_view: Option<MatureCargoView<'a>>,
-    raw_topo_spans: &'a [TopologySpanDto],
+    post_sp_cys_count: u16,
+    sp_cys_adjustment: &'a SpCleavedCysAdjustment,
     protein_sol_outcome: Option<ProteinSolEvalOutcome>,
     raw_membrane_n_term_topology: MembraneNTermTopology,
     liability_motifs: &'a [StructuredLiabilityMotif],
@@ -2141,19 +2431,12 @@ struct SliceEmissionSpec<'a> {
 }
 
 /// Unified pure slice emitter used identically for both [`SliceKind::FullConstruct`] and
-/// [`SliceKind::CroppedCore`] (`INV-W4-1`, `INV-W4-2`).
+/// [`SliceKind::CroppedCore`] (`INV-W4-1`, `INV-W4-2`, `INV-AUDIT-WRITEONLY-SINK-1`).
 fn emit_slice_for_parts(
     parts: &ChainViabilityBuildParts<'_>,
     spec: &SliceEmissionSpec<'_>,
-) -> Vec<CheckEmission> {
+) -> DiagnosticSink {
     let query = parts.input.query;
-    let post_sp_cys_count = count_secreted_lumenal_cysteines(
-        spec.mature_view,
-        spec.biology.signal_peptide,
-        spec.raw_topo_spans,
-        query.intent,
-        spec.raw_membrane_n_term_topology,
-    );
     let one_d_ctx = build_one_d_diagnostics_context(
         spec.mature_view,
         spec.biology.signal_peptide,
@@ -2164,9 +2447,11 @@ fn emit_slice_for_parts(
         chain: spec.chain,
         slice_kind: spec.slice_kind,
         vault_name: query.vault_name,
-        execution_mode: parts.input.execution_mode,
+        chain_kind: parts.input.chain_kind,
         policy: query.policy(),
         stoichiometry: parts.input.stoichiometry,
+        opt_out_collapse_mask: parts.input.opt_out_collapse_mask,
+        sp_cys_adjustment: spec.sp_cys_adjustment,
         ortholog_ctx: parts.ortholog_ctx,
         suite: crate::diagnostics::AuditSuiteRequest::from_flags(
             query.batch_construct_seqs.is_some(),
@@ -2175,7 +2460,7 @@ fn emit_slice_for_parts(
         has_explicit_parent: query.parent.is_some(),
         biology: spec.biology,
         one_d_ctx,
-        post_sp_cys_count,
+        post_sp_cys_count: spec.post_sp_cys_count,
         raw_membrane_n_term_topology: spec.raw_membrane_n_term_topology,
         liability_motifs: spec.liability_motifs,
         nglyc_sites: spec.nglyc_sites,
@@ -2280,14 +2565,12 @@ fn filter_nglyc_sites_to_mature(
 }
 
 fn resolve_cropped_polypeptide<'a>(
-    chain_dto: &ChainViabilityDto,
+    crop_decision: &super::CropDecision,
     raw_slice: PolypeptideSlice<'a>,
 ) -> Option<(ConstructSpan1, usize, PolypeptideSlice<'a>)> {
-    let crop = chain_dto.soluble_core_crop.as_ref()?;
-    let rec_span = crop
-        .crop_applied
-        .then_some(crop.recommended_span)
-        .flatten()?;
+    let super::CropDecision::Recommended { span: rec_span, .. } = *crop_decision else {
+        return None;
+    };
     let raw_len = raw_slice.residues().len();
     let crop_s0 = usize::from(rec_span.start_1based() - 1).min(raw_len);
     let crop_e0 = usize::from(rec_span.end_1based()).min(raw_len).max(crop_s0);
@@ -2399,24 +2682,70 @@ fn cropped_bayesian_evidence(
     }
 }
 
+struct CroppedCoreAuxInputs<'a, 'b, 'c> {
+    dssp_boundary_ctx: Option<&'a mut DsspChainBoundaryCtx<'b>>,
+    nglyc_sites: &'a [ClassifiedNglycSite],
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+    raw_has_native_leading_sp: bool,
+    sp_calibrator: &'a mut LazySpCysCalibrator<'c>,
+}
+
+fn compute_cropped_sp_cys_adjustment(
+    parts: &ChainViabilityBuildParts<'_>,
+    rec_span: ConstructSpan1,
+    cropped_surface_cys: &super::SurfaceCysEval,
+    cropped_post_sp_cys_count: u16,
+    sp_calibrator: &mut LazySpCysCalibrator<'_>,
+) -> SpCleavedCysAdjustment {
+    let active_sp_pos = parts
+        .biology
+        .signal_peptide
+        .cleavage_pos()
+        .map_or(0u16, pvault_core::types::Pos1::get);
+    if rec_span.start_1based() == 1
+        || (active_sp_pos > 0 && rec_span.start_1based() == active_sp_pos + 1)
+    {
+        sp_calibrator.compute_adjustment_for_slice(
+            parts.input.query.intent,
+            cropped_surface_cys,
+            cropped_post_sp_cys_count,
+            (rec_span.start_1based(), rec_span.end_1based()),
+        )
+    } else {
+        SpCleavedCysAdjustment::None
+    }
+}
+
+struct CroppedPreparedSlice<'a> {
+    cropped_view: ChainViabilityDto,
+    cropped_biology: ChainBiologyClass,
+    cropped_crop_decision: super::CropDecision,
+    cropped_mature_view: Option<MatureCargoView<'a>>,
+    cropped_protein_sol_outcome: Option<ProteinSolEvalOutcome>,
+    cropped_motifs: Vec<StructuredLiabilityMotif>,
+    cropped_nglyc: Vec<ClassifiedNglycSite>,
+    cropped_sec: Vec<ConstructPos1>,
+    cropped_pyl: Vec<ConstructPos1>,
+    slice_kind: SliceKind,
+    rec_span: ConstructSpan1,
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "crop_s0 <= raw_residues.len() <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
 )]
-fn build_cropped_core_chain_diagnostics(
+fn prepare_cropped_slice_data<'a>(
     chain_dto: &ChainViabilityDto,
     cropped_core_surface: Option<&ChainSurfaceAuditDto>,
-    parts: &ChainViabilityBuildParts<'_>,
-    dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
-    nglyc_sites: &[ClassifiedNglycSite],
-    raw_membrane_n_term_topology: MembraneNTermTopology,
-    raw_has_native_leading_sp: bool,
-) -> Option<Vec<CheckEmission>> {
+    parts: &'a ChainViabilityBuildParts<'a>,
+    crop_decision: &super::CropDecision,
+    aux: &mut CroppedCoreAuxInputs<'_, '_, '_>,
+) -> Option<CroppedPreparedSlice<'a>> {
     let query = parts.input.query;
     let expressed_poly = ExpressedPolypeptide::from_parsed_chain(parts.input.expressed_chain);
     let raw_slice = expressed_poly.as_slice();
     let cropped_buf = chain_dto.cropped_buffer_audit?;
-    let (rec_span, crop_s0, cropped_poly) = resolve_cropped_polypeptide(chain_dto, raw_slice)?;
+    let (rec_span, crop_s0, cropped_poly) = resolve_cropped_polypeptide(crop_decision, raw_slice)?;
     let cropped_slice = cropped_poly.residues();
     let cropped_bio = BiophysicsSummaryDto::from_polypeptide_with_sp_override(
         cropped_poly,
@@ -2433,9 +2762,9 @@ fn build_cropped_core_chain_diagnostics(
             parts.centroid_residues,
         ),
         cropped_buf.non_titratable_cys_masked,
-        dssp_boundary_ctx,
+        aux.dssp_boundary_ctx.as_deref_mut(),
     );
-    let cropped_nglyc = filter_nglyc_sites_to_mature(nglyc_sites, cropped_cp.mature_span);
+    let cropped_nglyc = filter_nglyc_sites_to_mature(aux.nglyc_sites, cropped_cp.mature_span);
     let cropped_motifs =
         filter_liability_motifs_to_bounds(&parts.liability_motifs, cropped_cp.target_core_span);
     let cropped_mature_view = MatureCargoView::from_cleavage_profile(expressed_poly, &cropped_cp);
@@ -2443,7 +2772,7 @@ fn build_cropped_core_chain_diagnostics(
         evaluate_cytosolic_protein_sol_for_mature_slice(cropped_mature_view, query.policy());
     let slice_kind = SliceKind::CroppedCore {
         crop_span: rec_span,
-        raw_has_native_leading_sp,
+        raw_has_native_leading_sp: aux.raw_has_native_leading_sp,
     };
     let (cropped_view, cropped_biology, cropped_crop_decision) = prepare_cropped_view_and_gates(
         chain_dto,
@@ -2457,56 +2786,107 @@ fn build_cropped_core_chain_diagnostics(
             parts,
             slice_kind,
             rec_span,
-            raw_membrane_n_term_topology,
+            aux.raw_membrane_n_term_topology,
         ),
     );
-    let cropped_sec = collect_selenocysteine_positions(cropped_slice, crop_s0 as u16);
-    let cropped_pyl = collect_pyrrolysine_positions(cropped_slice, crop_s0 as u16);
-    let cropped_clade = parts.stage2.clade_outcome.for_cropped_span(rec_span);
+    Some(CroppedPreparedSlice {
+        cropped_view,
+        cropped_biology,
+        cropped_crop_decision,
+        cropped_mature_view,
+        cropped_protein_sol_outcome,
+        cropped_motifs,
+        cropped_nglyc,
+        cropped_sec: collect_selenocysteine_positions(cropped_slice, crop_s0 as u16),
+        cropped_pyl: collect_pyrrolysine_positions(cropped_slice, crop_s0 as u16),
+        slice_kind,
+        rec_span,
+    })
+}
+
+fn build_cropped_core_chain_diagnostics(
+    chain_dto: &ChainViabilityDto,
+    cropped_core_surface: Option<&ChainSurfaceAuditDto>,
+    parts: &ChainViabilityBuildParts<'_>,
+    crop_decision: &super::CropDecision,
+    mut aux: CroppedCoreAuxInputs<'_, '_, '_>,
+) -> Option<(DiagnosticSink, ChainBufferEmitSlice)> {
+    let prep = prepare_cropped_slice_data(
+        chain_dto,
+        cropped_core_surface,
+        parts,
+        crop_decision,
+        &mut aux,
+    )?;
+    let expressed_poly = ExpressedPolypeptide::from_parsed_chain(parts.input.expressed_chain);
+    let cropped_clade = parts.stage2.clade_outcome.for_cropped_span(prep.rec_span);
     let cropped_fitness = parts
         .stage2
         .fitness_outcome
-        .for_cropped_span_with_clade(rec_span, &cropped_clade);
+        .for_cropped_span_with_clade(prep.rec_span, &cropped_clade);
     let cropped_surface_cys = evaluate_surface_cys_for_slice(&MonomericSecretedCysSliceCtx {
-        chain_dto: &cropped_view,
+        chain_dto: &prep.cropped_view,
         expressed_residues: expressed_poly.residues(),
         parts,
-        ig_class: cropped_biology.ig_class,
+        ig_class: prep.cropped_biology.ig_class,
         iface_mask: FrameMaskRef::new(parts.quaternary_interface_mask.as_ref()),
-        active_slice_span: Some(rec_span),
+        active_slice_span: Some(prep.rec_span),
     });
     let cropped_linker = LinkerEvalOutcome::from_domains_and_linkers(
-        &cropped_view.domains,
-        cropped_view.inter_domain_linkers.clone(),
+        &prep.cropped_view.domains,
+        prep.cropped_view.inter_domain_linkers.clone(),
     );
     let raw_topo_spans = chain_dto
         .soluble_core_crop
         .as_ref()
         .map_or(&[][..], |c| c.topology_spans.as_slice());
-    let bayesian_evidence =
-        cropped_bayesian_evidence(parts.bayesian_evidence, rec_span, cropped_view.tm_helices);
-    let spec = SliceEmissionSpec {
-        chain: &cropped_view,
-        slice_kind,
-        biology: cropped_biology,
-        mature_view: cropped_mature_view,
+    let cropped_post_sp_cys_count = count_secreted_lumenal_cysteines(
+        prep.cropped_mature_view,
+        prep.cropped_biology.signal_peptide,
         raw_topo_spans,
-        protein_sol_outcome: cropped_protein_sol_outcome,
-        raw_membrane_n_term_topology,
-        liability_motifs: &cropped_motifs,
-        nglyc_sites: &cropped_nglyc,
-        selenocysteine_positions: &cropped_sec,
-        pyrrolysine_positions: &cropped_pyl,
+        parts.input.query.intent,
+        aux.raw_membrane_n_term_topology,
+    );
+    let cropped_sp_cys_adjustment = compute_cropped_sp_cys_adjustment(
+        parts,
+        prep.rec_span,
+        &cropped_surface_cys,
+        cropped_post_sp_cys_count,
+        aux.sp_calibrator,
+    );
+    let bayesian_evidence = cropped_bayesian_evidence(
+        parts.bayesian_evidence,
+        prep.rec_span,
+        prep.cropped_view.tm_helices,
+    );
+    let spec = SliceEmissionSpec {
+        chain: &prep.cropped_view,
+        slice_kind: prep.slice_kind,
+        biology: prep.cropped_biology,
+        mature_view: prep.cropped_mature_view,
+        post_sp_cys_count: cropped_post_sp_cys_count,
+        sp_cys_adjustment: &cropped_sp_cys_adjustment,
+        protein_sol_outcome: prep.cropped_protein_sol_outcome,
+        raw_membrane_n_term_topology: aux.raw_membrane_n_term_topology,
+        liability_motifs: &prep.cropped_motifs,
+        nglyc_sites: &prep.cropped_nglyc,
+        selenocysteine_positions: &prep.cropped_sec,
+        pyrrolysine_positions: &prep.cropped_pyl,
         quaternary_interface_mask: FrameMaskRef::empty(),
         bayesian_evidence,
-        organelle_outcome: parts.organelle_outcome.for_cropped_span(rec_span),
+        organelle_outcome: parts.organelle_outcome.for_cropped_span(prep.rec_span),
         clade_outcome: &cropped_clade,
         fitness_outcome: &cropped_fitness,
         surface_cys_eval: &cropped_surface_cys,
         linker_eval: &cropped_linker,
-        crop_decision: &cropped_crop_decision,
+        crop_decision: &prep.cropped_crop_decision,
     };
-    Some(emit_slice_for_parts(parts, &spec))
+    let buf_slice = ChainBufferEmitSlice {
+        buffer_audit: prep.cropped_view.buffer_audit,
+        gravy: prep.cropped_view.gravy,
+        protein_sol_score: prep.cropped_view.protein_sol_score,
+    };
+    Some((emit_slice_for_parts(parts, &spec), buf_slice))
 }
 
 fn rebase_cropped_cleavage_and_cap(

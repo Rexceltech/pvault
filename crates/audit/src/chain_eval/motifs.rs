@@ -186,17 +186,20 @@ impl StructuredLiabilityMotif {
     }
 
     /// Returns the colliding active tag protease label (`"TEV"`, `"HRV-3C"`, or `"Thrombin"`)
-    /// iff this motif matches `active_protease_site` and lies inside `mature_span` (failing
-    /// closed when `self.span` or `mature_span` is `None`, matching `filter_liability_motifs_to_bounds`
-    /// and Coherence Rule 4).
+    /// iff this motif matches either `n_protease_site` or `c_protease_site` and lies inside
+    /// `mature_span` (failing closed when `self.span` or `mature_span` is `None`, matching
+    /// `filter_liability_motifs_to_bounds`, Coherence Rule 4, and `INV-AUDIT-PROTEASE-TERM-SPLIT-3`).
     #[must_use]
     pub(crate) fn colliding_active_tag_protease(
         &self,
-        active_protease_site: &str,
+        n_protease_site: Option<&str>,
+        c_protease_site: Option<&str>,
         mature_span: Option<ConstructSpan1>,
     ) -> Option<&'static str> {
         let protease = self.protease_kind.active_tag_protease()?;
-        if !protease.matches_active_site_label(active_protease_site) {
+        let matches_n = n_protease_site.is_some_and(|s| protease.matches_active_site_label(s));
+        let matches_c = c_protease_site.is_some_and(|s| protease.matches_active_site_label(s));
+        if !matches_n && !matches_c {
             return None;
         }
         let within_mature = self.span.is_none_or(|sp| {

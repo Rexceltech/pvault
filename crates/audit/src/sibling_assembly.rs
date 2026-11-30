@@ -230,15 +230,15 @@ pub(crate) struct SubunitEquivalencePartition {
 impl SubunitEquivalencePartition {
     #[must_use]
     pub(crate) fn from_prepared_chains(
-        prepared: &[crate::chain_eval::frames::PreparedChain],
+        prepared: &[crate::chain_eval::frames::PreparedChainState],
     ) -> Self {
         let exp_keys: Vec<&[Residue]> = prepared
             .iter()
-            .map(|p| p.expressed_chain.residues.as_slice())
+            .map(|p| p.expressed_chain().residues.as_slice())
             .collect();
         let cargo_keys: Vec<&[Residue]> = prepared
             .iter()
-            .map(|p| canonical_cargo_core_key(&p.cargo_chain.residues))
+            .map(|p| canonical_cargo_core_key(&p.cargo_chain().residues))
             .collect();
         Self {
             expressed_identity_classes: SequenceEquivalencePartition::from_key_slices(&exp_keys),
@@ -248,16 +248,16 @@ impl SubunitEquivalencePartition {
 
     #[must_use]
     pub(crate) fn from_prepared_subset(
-        prepared: &[crate::chain_eval::frames::PreparedChain],
+        prepared: &[crate::chain_eval::frames::PreparedChainState],
         indices: &[usize],
     ) -> Self {
         let exp_keys: Vec<&[Residue]> = indices
             .iter()
-            .map(|&idx| prepared[idx].expressed_chain.residues.as_slice())
+            .map(|&idx| prepared[idx].expressed_chain().residues.as_slice())
             .collect();
         let cargo_keys: Vec<&[Residue]> = indices
             .iter()
-            .map(|&idx| canonical_cargo_core_key(&prepared[idx].cargo_chain.residues))
+            .map(|&idx| canonical_cargo_core_key(&prepared[idx].cargo_chain().residues))
             .collect();
         Self {
             expressed_identity_classes: SequenceEquivalencePartition::from_key_slices(&exp_keys),

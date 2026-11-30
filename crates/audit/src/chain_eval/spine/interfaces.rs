@@ -1,7 +1,7 @@
 //! Quaternary 3D Inter-Chain Interface & Disulfide Mask Projection (ASU & `SE(3)` Mates).
 
 use crate::chain_eval::PrecomputedChainSpine;
-use crate::chain_eval::frames::{PreparedChain, ResolvedTemplateCatalog};
+use crate::chain_eval::frames::{PreparedChainState, ResolvedTemplateCatalog};
 use crate::dto::{ConstructNoveltyStatus, SharedPdbAssemblyDto};
 use crate::projection::AtomConstructProjection;
 use crate::sibling_assembly::{
@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 /// masking (`INV-3`, `INV-W4C-CARGO-NORM-1`, `INV-W4C-TEMPLATE-CATALOG-3`, `INV-SEAM-5`,
 /// `INV-PR1-TEMPLATE-AUTHORITY-1`).
 pub(crate) struct AssemblyInterfaceMaskInput<'a> {
-    pub(crate) prepared: &'a [PreparedChain],
+    pub(crate) prepared: &'a [PreparedChainState],
     pub(crate) novelty_status: ConstructNoveltyStatus,
     pub(crate) shared_pdb_assemblies: &'a [SharedPdbAssemblyDto],
     pub(crate) resolved_assembly_chains: &'a BTreeMap<(String, String), ResolvedAssemblyChain>,
@@ -190,7 +190,7 @@ type AssemblyChainArg<'a> = (
 );
 
 fn project_ordered_assembly_pair(
-    prepared: &[PreparedChain],
+    prepared: &[PreparedChainState],
     spines: &mut [PrecomputedChainSpine],
     a: AssemblyChainArg<'_>,
     b: AssemblyChainArg<'_>,
@@ -202,7 +202,7 @@ fn project_ordered_assembly_pair(
     let mut ca = InterfaceChainProjection {
         atoms: atoms_lo,
         p3d_ctx: p3d_lo,
-        construct_residues: &prepared[lo].eval_chain.residues,
+        construct_residues: &prepared[lo].eval_chain().residues,
         projection: proj_lo,
         mask: &mut left[lo].quaternary_interface_mask,
         disulfide_mask: &mut left[lo].interchain_disulfide_mask,
@@ -210,7 +210,7 @@ fn project_ordered_assembly_pair(
     let mut cb = InterfaceChainProjection {
         atoms: atoms_hi,
         p3d_ctx: p3d_hi,
-        construct_residues: &prepared[hi].eval_chain.residues,
+        construct_residues: &prepared[hi].eval_chain().residues,
         projection: proj_hi,
         mask: &mut right[0].quaternary_interface_mask,
         disulfide_mask: &mut right[0].interchain_disulfide_mask,
@@ -298,7 +298,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .unwrap_or(0);
                 let any_unmarked_cys =
                     asm_input.prepared.iter().zip(spines.iter()).any(|(p, sp)| {
-                        p.eval_chain.residues.iter().enumerate().any(|(i, &r)| {
+                        p.eval_chain().residues.iter().enumerate().any(|(i, &r)| {
                             r == Residue::C
                                 && !sp
                                     .interchain_disulfide_mask
@@ -355,7 +355,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
             let proj = AtomConstructProjection::build(
                 &p3d_arc,
-                &asm_input.prepared[q_idx].eval_chain.residues,
+                &asm_input.prepared[q_idx].eval_chain().residues,
             );
             entries.push((q_idx, mapping.pdb_chain.as_str(), resolved, p3d_arc, proj));
         }
@@ -400,7 +400,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 /// so identical-length classes preserve `Met1` symmetry while mixed 1-aa `Met1`-delta classes
 /// propagate interface and disulfide masks without ±1 coordinate drift.
 pub(super) fn propagate_homotypic_partial_template_masks(
-    prepared: &[PreparedChain],
+    prepared: &[PreparedChainState],
     partition: &SequenceEquivalencePartition,
     spines: &mut [PrecomputedChainSpine],
 ) {
@@ -409,11 +409,7 @@ pub(super) fn propagate_homotypic_partial_template_masks(
             .member_indices
             .iter()
             .copied()
-            .filter(|&i| {
-                i < spines.len()
-                    && i < prepared.len()
-                    && prepared[i].execution_mode.is_valid_protein()
-            })
+            .filter(|&i| i < spines.len() && i < prepared.len() && prepared[i].is_valid_protein())
             .collect();
         if members.len() < 2 {
             continue;
@@ -425,7 +421,7 @@ pub(super) fn propagate_homotypic_partial_template_masks(
         }
         let common_cargo_len = members
             .iter()
-            .map(|&m| prepared[m].cargo_chain.residues.len())
+            .map(|&m| prepared[m].cargo_chain().residues.len())
             .min()
             .unwrap_or(0);
         if common_cargo_len == 0 {
@@ -435,13 +431,15 @@ pub(super) fn propagate_homotypic_partial_template_masks(
         let mut union_ss_mask = vec![false; common_cargo_len];
         let mut any_set = false;
         for &m in &members {
-            let prep = &prepared[m];
-            let met_delta = prep
+            let Some((_, valid)) = prepared[m].as_valid() else {
+                continue;
+            };
+            let met_delta = valid
                 .cargo_chain
                 .residues
                 .len()
                 .saturating_sub(common_cargo_len);
-            let start0 = usize::from(prep.cargo_offset_in_eval).saturating_add(met_delta);
+            let start0 = usize::from(valid.cargo_offset_in_eval).saturating_add(met_delta);
             let q_slice = spines[m].quaternary_interface_mask.as_bool_slice();
             if start0 < q_slice.len() {
                 let end0 = start0.saturating_add(common_cargo_len).min(q_slice.len());
@@ -467,13 +465,15 @@ pub(super) fn propagate_homotypic_partial_template_masks(
             continue;
         }
         for &m in &members {
-            let prep = &prepared[m];
-            let met_delta = prep
+            let Some((_, valid)) = prepared[m].as_valid() else {
+                continue;
+            };
+            let met_delta = valid
                 .cargo_chain
                 .residues
                 .len()
                 .saturating_sub(common_cargo_len);
-            let start0 = usize::from(prep.cargo_offset_in_eval).saturating_add(met_delta);
+            let start0 = usize::from(valid.cargo_offset_in_eval).saturating_add(met_delta);
             let q_mut = spines[m].quaternary_interface_mask.as_bool_mut_slice();
             if start0 < q_mut.len() {
                 let end0 = start0.saturating_add(common_cargo_len).min(q_mut.len());
@@ -615,7 +615,7 @@ fn project_shared_entry_pairwise_interfaces(
 }
 
 pub(super) fn mark_pairwise_interchain_3d_interfaces(
-    prepared: &[PreparedChain],
+    prepared: &[PreparedChainState],
     spines: &mut [PrecomputedChainSpine],
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
 ) {
@@ -644,7 +644,7 @@ pub(super) fn mark_pairwise_interchain_3d_interfaces(
             let mut iface_i = InterfaceChainProjection {
                 atoms: &p3d_i.atoms0,
                 p3d_ctx: p3d_i.as_ref(),
-                construct_residues: &prepared[i].eval_chain.residues,
+                construct_residues: &prepared[i].eval_chain().residues,
                 projection: proj_i,
                 mask: &mut sp_i.quaternary_interface_mask,
                 disulfide_mask: &mut sp_i.interchain_disulfide_mask,
@@ -652,7 +652,7 @@ pub(super) fn mark_pairwise_interchain_3d_interfaces(
             let mut iface_j = InterfaceChainProjection {
                 atoms: &p3d_j.atoms0,
                 p3d_ctx: p3d_j.as_ref(),
-                construct_residues: &prepared[j].eval_chain.residues,
+                construct_residues: &prepared[j].eval_chain().residues,
                 projection: proj_j,
                 mask: &mut sp_j.quaternary_interface_mask,
                 disulfide_mask: &mut sp_j.interchain_disulfide_mask,

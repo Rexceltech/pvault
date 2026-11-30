@@ -9,7 +9,7 @@
 use super::biology::ResolvedSignalPeptide;
 use super::motifs::PartitionedChainMotifs;
 use super::outcomes::{CladeEvalOutcome, RescueTrackOutcome};
-use super::{ChainAuditExecutionMode, ChainHomologyStage2, ChainStructureStage3};
+use super::{ChainHomologyStage2, ChainStructureStage3};
 use crate::ExactMemberAnchor;
 use crate::ExactMemberMatchFrame;
 use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
@@ -246,8 +246,62 @@ impl CassetteStripKind {
 /// `cargo_chain` (both large fusions and canonical small terminal cassettes stripped for
 /// cluster/novelty/3D template invariance) alongside its execution regime (`INV-SEAM-5`,
 /// `INV-W4C-CARGO-NORM-1`).
+/// Closed 1-byte Stage-0 short-circuit reason (`INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`,
+/// `INV-P2-7-ULTRA-SHORT-PEPTIDE`, `INV-W1A-X-GUARD-3LAYER-2`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ShortCircuitReason {
+    /// Chain `< MIN_PROTEIN_AUDIT_PEPTIDE_LEN` (`10 aa`): short-circuits globular biophysics,
+    /// topology, buffer/pI, homology, and 3D pipelines cleanly.
+    TooShortPeptide = 0,
+    /// Chain flagged `NUCLEOTIDE_LIKE_SEQUENCE`.
+    NucleotideLikeSequence = 1,
+    /// Chain flagged `AMBIGUOUS_RESIDUE_SEQUENCE`.
+    AmbiguousResidueSequence = 2,
+}
+
+impl ShortCircuitReason {
+    /// Monotonic precedence rank for short-circuit conflict resolution:
+    /// `AmbiguousResidueSequence > NucleotideLikeSequence > TooShortPeptide`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn precedence_rank(self) -> u8 {
+        match self {
+            Self::TooShortPeptide => 1,
+            Self::NucleotideLikeSequence => 2,
+            Self::AmbiguousResidueSequence => 3,
+        }
+    }
+}
+
+/// Closed 1-byte execution regime for non-short-circuited valid protein/peptide chains
+/// (`INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`).
+///
+/// Stage 2–4 evaluation functions accept `(EvaluatedChainKind, &ValidPreparedChain)` so
+/// short-circuited chains are physically excluded at compile time.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum EvaluatedChainKind {
+    /// Normal protein chain audited across 1D biophysics, homology, 3D, and evolutionary layers.
+    #[default]
+    FullProtein = 0,
+    /// Chain `< SYNCMER_BYPASS_QUERY_LEN` (`16 aa`) on a large unfiltered vault: runs fast $O(L)$
+    /// 1D biophysics/cleavage/buffer/N-degron checks and skips homology/3D search cleanly.
+    ShortPeptide1d = 1,
+}
+
+impl EvaluatedChainKind {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_full_protein(self) -> bool {
+        matches!(self, Self::FullProtein)
+    }
+}
+
+/// Prepared valid protein/peptide chain carrying `expressed_chain`, `eval_chain`, and tag-stripped
+/// `cargo_chain` (`INV-SEAM-5`, `INV-W4C-CARGO-NORM-1`, `INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`).
 #[derive(Clone, Debug)]
-pub(crate) struct PreparedChain {
+pub(crate) struct ValidPreparedChain {
     pub(crate) expressed_chain: ParsedFastaChain,
     pub(crate) eval_chain: ParsedFastaChain,
     pub(crate) cargo_chain: ParsedFastaChain,
@@ -258,17 +312,11 @@ pub(crate) struct PreparedChain {
     /// before initiator `M` during exact-member lookup.
     pub(crate) blocked_n_p1_prime_scar: bool,
     pub(crate) builtin_fusion: Option<BuiltInFusionTagHit>,
-    pub(crate) execution_mode: ChainAuditExecutionMode,
 }
 
-impl PreparedChain {
-    /// Builds an un-bifurcated [`PreparedChain`] from a raw [`ParsedFastaChain`] (used by
-    /// `build_complex_viability_report_with_options` and short-circuit paths).
+impl ValidPreparedChain {
     #[must_use]
-    pub(crate) fn from_raw(
-        chain: ParsedFastaChain,
-        execution_mode: ChainAuditExecutionMode,
-    ) -> Self {
+    pub(crate) fn from_raw(chain: ParsedFastaChain) -> Self {
         Self {
             expressed_chain: chain.clone(),
             eval_chain: chain.clone(),
@@ -277,8 +325,130 @@ impl PreparedChain {
             cassette_strip_kind: CassetteStripKind::None,
             blocked_n_p1_prime_scar: false,
             builtin_fusion: None,
-            execution_mode,
         }
+    }
+}
+
+/// Consuming per-chain Stage-1 typestate replacing `PreparedChain { execution_mode }` + parallel
+/// `chain_modes: &[ChainAuditExecutionMode]` slices (`INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`).
+#[derive(Clone, Debug)]
+pub(crate) enum PreparedChainState {
+    ShortCircuited {
+        expressed_chain: ParsedFastaChain,
+        reason: ShortCircuitReason,
+    },
+    ShortPeptide1d(Box<ValidPreparedChain>),
+    FullProtein(Box<ValidPreparedChain>),
+}
+
+impl PreparedChainState {
+    #[must_use]
+    pub(crate) fn from_raw_full(chain: ParsedFastaChain) -> Self {
+        Self::FullProtein(Box::new(ValidPreparedChain::from_raw(chain)))
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_raw_short_peptide(chain: ParsedFastaChain) -> Self {
+        Self::ShortPeptide1d(Box::new(ValidPreparedChain::from_raw(chain)))
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn short_circuited(chain: ParsedFastaChain, reason: ShortCircuitReason) -> Self {
+        Self::ShortCircuited {
+            expressed_chain: chain,
+            reason,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn expressed_chain(&self) -> &ParsedFastaChain {
+        match self {
+            Self::ShortCircuited {
+                expressed_chain, ..
+            } => expressed_chain,
+            Self::ShortPeptide1d(v) | Self::FullProtein(v) => &v.expressed_chain,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn cargo_chain(&self) -> &ParsedFastaChain {
+        match self {
+            Self::ShortCircuited {
+                expressed_chain, ..
+            } => expressed_chain,
+            Self::ShortPeptide1d(v) | Self::FullProtein(v) => &v.cargo_chain,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn eval_chain(&self) -> &ParsedFastaChain {
+        match self {
+            Self::ShortCircuited {
+                expressed_chain, ..
+            } => expressed_chain,
+            Self::ShortPeptide1d(v) | Self::FullProtein(v) => &v.eval_chain,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn evaluated_kind(&self) -> Option<EvaluatedChainKind> {
+        match self {
+            Self::ShortCircuited { .. } => None,
+            Self::ShortPeptide1d(_) => Some(EvaluatedChainKind::ShortPeptide1d),
+            Self::FullProtein(_) => Some(EvaluatedChainKind::FullProtein),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_valid_chain(&self) -> Option<&ValidPreparedChain> {
+        match self {
+            Self::ShortCircuited { .. } => None,
+            Self::ShortPeptide1d(v) | Self::FullProtein(v) => Some(v),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_valid(&self) -> Option<(EvaluatedChainKind, &ValidPreparedChain)> {
+        match self {
+            Self::ShortCircuited { .. } => None,
+            Self::ShortPeptide1d(v) => Some((EvaluatedChainKind::ShortPeptide1d, v)),
+            Self::FullProtein(v) => Some((EvaluatedChainKind::FullProtein, v)),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_full_protein(&self) -> Option<&ValidPreparedChain> {
+        match self {
+            Self::FullProtein(v) => Some(v),
+            Self::ShortCircuited { .. } | Self::ShortPeptide1d(_) => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_full_protein(&self) -> bool {
+        matches!(self, Self::FullProtein(_))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_valid_protein(&self) -> bool {
+        matches!(self, Self::FullProtein(_) | Self::ShortPeptide1d(_))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_short_circuit(&self) -> bool {
+        matches!(self, Self::ShortCircuited { .. })
     }
 }
 
@@ -314,7 +484,7 @@ pub(crate) struct ResolvedTemplateCatalog {
 /// Cohesive inputs for Phase A single-pass [`ResolvedTemplateCatalog`] construction
 /// (`INV-W4C-TEMPLATE-CATALOG-3`, `INV-SEAM-5`).
 pub(crate) struct TemplateCatalogBuildInput<'a> {
-    pub(crate) prepared: &'a [PreparedChain],
+    pub(crate) prepared: &'a [PreparedChainState],
     pub(crate) cargo_chains: &'a [ParsedFastaChain],
     pub(crate) cargo_partition: &'a crate::sibling_assembly::SequenceEquivalencePartition,
     pub(crate) primary_clusters: &'a ChainClusterHitCsr,

@@ -1,21 +1,20 @@
 //! Stage-5 PDB Novelty Evaluation, BIOMT Assembly Canonicalization, & Bipartite Subunit Matching.
 
 use super::templates::{enumerate_stem_prefix_chains, select_top_homomer_expansion_stems};
-use super::{PdbNoveltyEvaluation, passes_monomer_pdb_novelty_floor};
+use super::{
+    MonomerAssemblyOutcome, ParalogCompetitionFinding, PdbNoveltyEvaluation,
+    passes_monomer_pdb_novelty_floor,
+};
 use crate::chain_eval::frames::{
-    is_low_complexity_sequence, is_unmodeled_or_low_complexity_p3d_chain_packed,
+    EvaluatedChainKind, PreparedChainState, is_low_complexity_sequence,
+    is_unmodeled_or_low_complexity_p3d_chain_packed,
 };
-use crate::diagnostics::{AuditIssueCode, AuditSkippedCode};
-use crate::dto::{
-    AuditIssueDto, AuditIssueSeverity, CheckEmission, ConstructNoveltyStatus, PdbSubunitMappingDto,
-    SharedPdbAssemblyDto,
-};
+use crate::dto::{ConstructNoveltyStatus, PdbSubunitMappingDto, SharedPdbAssemblyDto};
 use crate::sibling_assembly::{
     EntityCandidateChains, ResolvedAssemblyChain, SiblingMatchContext,
     chains_belong_to_same_polymer_entity, select_physically_connected_assembly_chains,
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
-use pvault_core::biophysics::ConstructDiagnosticCategory;
 use pvault_core::types::{
     ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, MAX_ASSEMBLY1_OPS_PER_ENTRY, P3dChainId,
     RawAssemblyOp, RawChainAssemblyMeta, Residue, SeqHash64,
@@ -95,15 +94,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         parsed_chains: &[ParsedFastaChain],
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
-        chain_modes: &[crate::chain_eval::ChainAuditExecutionMode],
+        prepared: &[PreparedChainState],
     ) -> PdbNoveltyEvaluation {
         let valid_indices: Vec<usize> = (0..parsed_chains.len())
             .filter(|&idx| {
-                chain_modes
+                prepared
                     .get(idx)
-                    .copied()
-                    .unwrap_or(crate::chain_eval::ChainAuditExecutionMode::FullProtein)
-                    .is_valid_protein()
+                    .is_none_or(PreparedChainState::is_valid_protein)
             })
             .collect();
         if valid_indices.is_empty() {
@@ -112,13 +109,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 novelty_note: String::new(),
                 shared_pdb_assemblies: Vec::new(),
                 resolved_assembly_chains: BTreeMap::new(),
-                paralog_competition_diagnostics: Vec::new(),
-                monomer_assembly_diagnostics: Vec::new(),
+                paralog_competitions: Vec::new(),
+                monomer_assembly_outcome: MonomerAssemblyOutcome::None,
             };
         }
         let all_short_peptide = valid_indices.iter().all(|&idx| {
-            chain_modes.get(idx).copied()
-                == Some(crate::chain_eval::ChainAuditExecutionMode::ShortPeptide1dOnly)
+            prepared
+                .get(idx)
+                .and_then(PreparedChainState::evaluated_kind)
+                == Some(EvaluatedChainKind::ShortPeptide1d)
         });
         if all_short_peptide {
             let note = format!(
@@ -131,11 +130,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 novelty_note: note.clone(),
                 shared_pdb_assemblies: Vec::new(),
                 resolved_assembly_chains: BTreeMap::new(),
-                paralog_competition_diagnostics: Vec::new(),
-                monomer_assembly_diagnostics: vec![CheckEmission::skipped_complex(
-                    AuditSkippedCode::PdbNoveltySkipped,
-                    note,
-                )],
+                paralog_competitions: Vec::new(),
+                monomer_assembly_outcome: MonomerAssemblyOutcome::AllShortPeptideSkipped { note },
             };
         }
         if valid_indices.len() == parsed_chains.len() {
@@ -202,7 +198,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let BipartiteAssembliesOutcome {
             shared,
             resolved_assembly_chains,
-            paralog_competition_diagnostics,
+            paralog_competitions,
         } = collect_bipartite_shared_pdb_assemblies(
             parsed_chains,
             per_chain_hits,
@@ -244,8 +240,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ),
                     shared_pdb_assemblies: shared,
                     resolved_assembly_chains,
-                    paralog_competition_diagnostics,
-                    monomer_assembly_diagnostics: Vec::new(),
+                    paralog_competitions,
+                    monomer_assembly_outcome: MonomerAssemblyOutcome::None,
                 }
             } else {
                 let denom_clause = if num_chains == submitted_total {
@@ -268,8 +264,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ),
                     shared_pdb_assemblies: shared,
                     resolved_assembly_chains,
-                    paralog_competition_diagnostics,
-                    monomer_assembly_diagnostics: Vec::new(),
+                    paralog_competitions,
+                    monomer_assembly_outcome: MonomerAssemblyOutcome::None,
                 }
             }
         } else {
@@ -280,8 +276,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         .to_owned(),
                 shared_pdb_assemblies: shared,
                 resolved_assembly_chains,
-                paralog_competition_diagnostics,
-                monomer_assembly_diagnostics: Vec::new(),
+                paralog_competitions,
+                monomer_assembly_outcome: MonomerAssemblyOutcome::None,
             }
         }
     }
@@ -301,19 +297,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .to_owned(),
                 shared_pdb_assemblies: assemblies,
                 resolved_assembly_chains,
-                paralog_competition_diagnostics: Vec::new(),
-                monomer_assembly_diagnostics: Vec::new(),
+                paralog_competitions: Vec::new(),
+                monomer_assembly_outcome: MonomerAssemblyOutcome::None,
             };
         };
         if top.max_pct_id_1d >= 85 && top.max_cov_query >= 80 {
-            let monomer_assembly_diagnostics = build_monomer_native_homooligomer_diagnostic(
+            let monomer_assembly_outcome = build_monomer_native_homooligomer_outcome(
                 top,
                 top_hit_cid,
                 p3d_opt,
                 monomer_chain_id,
-            )
-            .into_iter()
-            .collect();
+            );
             let novelty_note = if total_submitted_chains > 1 {
                 format!(
                     "Experimental PDB structure {} already covers the 1 valid protein chain (1/{total_submitted_chains} submitted chains) at {}% sequence identity ({}% query coverage).",
@@ -330,8 +324,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 novelty_note,
                 shared_pdb_assemblies: assemblies,
                 resolved_assembly_chains,
-                paralog_competition_diagnostics: Vec::new(),
-                monomer_assembly_diagnostics,
+                paralog_competitions: Vec::new(),
+                monomer_assembly_outcome,
             };
         }
         let novelty_note = if top.max_pct_id_1d >= 85 {
@@ -350,8 +344,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             novelty_note,
             shared_pdb_assemblies: assemblies,
             resolved_assembly_chains,
-            paralog_competition_diagnostics: Vec::new(),
-            monomer_assembly_diagnostics: Vec::new(),
+            paralog_competitions: Vec::new(),
+            monomer_assembly_outcome: MonomerAssemblyOutcome::None,
         }
     }
 
@@ -515,18 +509,6 @@ fn resolve_authoritative_monomer_assembly1_meta(
     None
 }
 
-fn format_homomer_stoichiometry_noun(copies: u16) -> String {
-    match copies {
-        2 => "homodimer".to_owned(),
-        3 => "homotrimer".to_owned(),
-        4 => "homotetramer".to_owned(),
-        5 => "homopentamer".to_owned(),
-        6 => "homohexamer".to_owned(),
-        8 => "homo-octamer".to_owned(),
-        n => format!("{n}-mer homo-oligomer"),
-    }
-}
-
 #[inline]
 fn resolve_orig_chain_id(orig_chain_ids: Option<&[u32]>, sub_idx: usize) -> u32 {
     orig_chain_ids
@@ -534,55 +516,33 @@ fn resolve_orig_chain_id(orig_chain_ids: Option<&[u32]>, sub_idx: usize) -> u32 
         .unwrap_or_else(|| u32::try_from(sub_idx.saturating_add(1)).unwrap_or(1))
 }
 
-fn build_monomer_native_homooligomer_diagnostic(
+fn build_monomer_native_homooligomer_outcome(
     top: &SharedPdbAssemblyDto,
     top_hit_cid: Option<P3dChainId>,
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     monomer_chain_id: u32,
-) -> Option<CheckEmission> {
+) -> MonomerAssemblyOutcome {
     let (Some(p3d), Some(top_cid)) = (p3d_opt, top_hit_cid) else {
-        return None;
+        return MonomerAssemblyOutcome::None;
     };
-    let meta = resolve_authoritative_monomer_assembly1_meta(p3d, &top.pdb_id, top_cid)?;
+    let Some(meta) = resolve_authoritative_monomer_assembly1_meta(p3d, &top.pdb_id, top_cid) else {
+        return MonomerAssemblyOutcome::None;
+    };
     if meta.assembly1_homomer_copies < 2 {
-        return None;
+        return MonomerAssemblyOutcome::None;
     }
     let copies = meta.assembly1_homomer_copies;
-    let total = meta.assembly1_total_chains.max(copies);
+    let total_chains = meta.assembly1_total_chains.max(copies);
     let template_label = top.subunit_mappings.first().map_or_else(
         || top.pdb_id.clone(),
         |m| format!("{}_{}", top.pdb_id, m.pdb_chain),
     );
-    let (message, remediation) = if total == copies {
-        let noun = format_homomer_stoichiometry_noun(copies);
-        (
-            format!(
-                "Experimental template {template_label} is a biological {noun} (Assembly 1 stoichiometry = {copies} identical copies); monomer audit leaves surface patches unmasked."
-            ),
-            format!(
-                "Consider auditing this construct as a {copies}-chain homo-oligomer to enable homomeric 3D interface masking (quaternary_interface_mask) and avoid flagging buried oligomerization interfaces as aggregation-prone surface patches."
-            ),
-        )
-    } else {
-        (
-            format!(
-                "Experimental template {template_label} contains {copies} copies of this subunit within a {total}-chain biological assembly (Assembly 1); monomer audit leaves surface patches unmasked."
-            ),
-            format!(
-                "Consider auditing this construct with its oligomeric partners ({copies} copies / {total}-chain assembly) to enable quaternary 3D interface masking (quaternary_interface_mask) and avoid flagging buried oligomerization interfaces as aggregation-prone surface patches."
-            ),
-        )
-    };
-    let diag = AuditIssueDto::for_chain(
-        monomer_chain_id,
-        AuditIssueSeverity::Info,
-        ConstructDiagnosticCategory::StructuralNovelty,
-        None,
-        AuditIssueCode::PdbNativeHomooligomerInfo,
-        message,
-    )
-    .with_remediation(remediation);
-    Some(CheckEmission::Issue(diag))
+    MonomerAssemblyOutcome::NativeHomooligomerInfo {
+        chain_id: monomer_chain_id,
+        template_label,
+        copies,
+        total_chains,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1287,7 +1247,7 @@ fn filter_homomer_crystal_packing_chains(
 struct BipartiteAssembliesOutcome {
     shared: Vec<SharedPdbAssemblyDto>,
     resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
-    paralog_competition_diagnostics: Vec<CheckEmission>,
+    paralog_competitions: Vec<ParalogCompetitionFinding>,
 }
 
 struct RankedSharedAssembly {
@@ -1439,7 +1399,7 @@ fn collect_bipartite_shared_pdb_assemblies(
     let kept_stems: BTreeSet<&str> = shared.iter().map(|a| a.pdb_id.as_str()).collect();
     resolved_chains.retain(|(pdb_id, _), _| kept_stems.contains(pdb_id.as_str()));
 
-    let diags = build_paralog_competition_diagnostics(
+    let paralog_competitions = build_paralog_competition_findings(
         parsed_chains,
         &classes,
         paralog_witnesses,
@@ -1448,7 +1408,7 @@ fn collect_bipartite_shared_pdb_assemblies(
     BipartiteAssembliesOutcome {
         shared,
         resolved_assembly_chains: resolved_chains,
-        paralog_competition_diagnostics: diags,
+        paralog_competitions,
     }
 }
 
@@ -1801,13 +1761,13 @@ fn record_paralog_competition_witnesses(
     }
 }
 
-fn build_paralog_competition_diagnostics(
+fn build_paralog_competition_findings(
     parsed_chains: &[ParsedFastaChain],
     classes: &[QueryEquivalenceClass],
     witnesses: BTreeMap<(usize, usize), ParalogWitness>,
     orig_chain_ids: Option<&[u32]>,
-) -> Vec<CheckEmission> {
-    let mut rows: Vec<((u32, u32), CheckEmission)> = Vec::new();
+) -> Vec<ParalogCompetitionFinding> {
+    let mut rows: Vec<((u32, u32), ParalogCompetitionFinding)> = Vec::new();
     for ((u_a, u_b), wit) in witnesses {
         let Some(idx_a) = classes
             .get(u_a)
@@ -1834,11 +1794,6 @@ fn build_paralog_competition_diagnostics(
         let hdr_hi = parsed_chains
             .get(hi_idx)
             .map_or("chain", |c| c.header.as_str());
-        let copy_noun = if wit.copy_count == 1 {
-            "1 template copy"
-        } else {
-            "shared polymer entity"
-        };
         let mut paralog_chain_ids: Vec<u32> = Vec::new();
         if let Some(cls_a) = classes.get(u_a) {
             paralog_chain_ids.extend(
@@ -1858,23 +1813,20 @@ fn build_paralog_competition_diagnostics(
         }
         paralog_chain_ids.sort_unstable();
         paralog_chain_ids.dedup();
-        let diag = CheckEmission::Issue(
-            AuditIssueDto::for_complex(
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::StructuralNovelty,
-                AuditIssueCode::ParalogousSubunitCompetition,
-                format!(
-                    "Non-identical paralogous subunits Chain #{id_lo} ('{hdr_lo}') and Chain #{id_hi} ('{hdr_hi}') compete for the same PDB polymer entity {}_{} ({copy_noun}); subunits may represent mutually exclusive alternative isoforms rather than a simultaneous stoichiometric assembly.",
-                    wit.pdb_id, wit.pdb_chain
-                ),
-            )
-            .with_chain_ids(paralog_chain_ids)
-            .with_remediation(
-                "Verify whether competing paralogs co-assemble simultaneously or partition them into separate isoform-specific sub-complex audits.",
-            ),
-        );
-        rows.push(((id_lo, id_hi), diag));
+        rows.push((
+            (id_lo, id_hi),
+            ParalogCompetitionFinding {
+                id_lo,
+                id_hi,
+                hdr_lo: hdr_lo.to_owned(),
+                hdr_hi: hdr_hi.to_owned(),
+                pdb_id: wit.pdb_id,
+                pdb_chain: wit.pdb_chain,
+                copy_count: wit.copy_count,
+                chain_ids: paralog_chain_ids,
+            },
+        ));
     }
     rows.sort_by_key(|&(pair_ids, _)| pair_ids);
-    rows.into_iter().map(|(_, d)| d).collect()
+    rows.into_iter().map(|(_, f)| f).collect()
 }

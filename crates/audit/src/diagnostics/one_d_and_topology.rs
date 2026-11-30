@@ -2,9 +2,10 @@
 //! (`pvault_query::service::audit::diagnostics::one_d_and_topology`).
 
 use super::complex_buffer::ComplexBufferDirective;
+use super::sink::DiagnosticSink;
 use super::{
-    AuditIssueCode, AuditPassCode, AuditSkippedCode, AuditedSlice, OneDDiagnosticsContext,
-    SliceKind,
+    AuditIssueCode, AuditPassCode, AuditSkippedCode, AuditedSlice, ChainBufferEmitSlice,
+    ComplexOptOutCollapseMask, OneDDiagnosticsContext, SliceKind,
 };
 use crate::TagCassetteOutcome;
 use crate::chain_eval::{
@@ -15,15 +16,15 @@ use crate::chain_eval::{
 };
 use crate::crop_3d::crop_decision_variant_span;
 use crate::dto::{
-    AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainViabilityDto, CheckEmission,
-    DiagnosticAction, DiagnosticActionKind,
+    AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainViabilityDto, DiagnosticAction,
 };
-use crate::terminal_arch::TerminalArchitecture;
+use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
 use pvault_core::biophysics::{
     BufferZoneVerdict, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING, DLVO_LOW_CHARGE_HYDROPHILIC_SOL_FLOOR,
     DetectedTerminalTagDto, DisorderSpanProvenance, EffectiveExpressionHost, LinkerClass,
-    MembraneNTermTopology, NglycOccupancyTier, TopologySpanKind,
+    MembraneNTermTopology, NglycOccupancyTier, SignalPeptideProvenance, TagTerminus,
+    TerminalTagKind, TopologySpanKind,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
 
@@ -33,7 +34,7 @@ use pvault_core::types::{ConstructPos1, ConstructSpan1};
 pub(super) fn append_chain_selenocysteine_diagnostic(
     chain: &ChainViabilityDto,
     selenocysteine_positions: &[ConstructPos1],
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let Some(&first_pos) = selenocysteine_positions.first() else {
         return;
@@ -51,7 +52,7 @@ pub(super) fn append_chain_selenocysteine_diagnostic(
     } else {
         String::new()
     };
-    out.push(CheckEmission::Issue(
+    out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Warning,
@@ -67,7 +68,7 @@ pub(super) fn append_chain_selenocysteine_diagnostic(
         .with_remediation(
             "Co-express bacterial SelB/SelA/SelC with an engineered in-frame SECIS element (or eukaryotic 3'-UTR SECIS), or substitute U->C if thiol catalysis is acceptable.",
         ),
-    ));
+    );
 }
 
 /// Emits an explicit UAG-amber-recoding (`pylT`/`pylS`) warning whenever a construct chain encodes
@@ -75,7 +76,7 @@ pub(super) fn append_chain_selenocysteine_diagnostic(
 pub(crate) fn append_chain_pyrrolysine_diagnostic(
     chain: &ChainViabilityDto,
     pyrrolysine_positions: &[ConstructPos1],
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let Some(&first_pos) = pyrrolysine_positions.first() else {
         return;
@@ -90,7 +91,7 @@ pub(crate) fn append_chain_pyrrolysine_diagnostic(
     } else {
         String::new()
     };
-    out.push(CheckEmission::Issue(
+    out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Warning,
@@ -106,7 +107,7 @@ pub(crate) fn append_chain_pyrrolysine_diagnostic(
         .with_remediation(
             "Co-express an orthogonal pylT/pylS (tRNA^Pyl/PylRS) amber-suppression cassette with pyrrolysine or Boc-Lys analog supplementation, or substitute O->K if canonical lysine functionality is acceptable.",
         ),
-    ));
+    );
 }
 
 #[inline]
@@ -117,11 +118,66 @@ const fn span_bounds_or_zero(span: Option<ConstructSpan1>) -> (u16, u16) {
     }
 }
 
+fn append_blocked_protease_diagnostics(
+    chain: &ChainViabilityDto,
+    term_arch: &TerminalArchitecture<'_>,
+    out: &mut DiagnosticSink,
+) {
+    if term_arch.blocked_protease_sites.is_empty() {
+        return;
+    }
+    for site in term_arch.blocked_protease_sites {
+        let term_label = match site.terminus {
+            TagTerminus::NTerm => "N-terminal",
+            TagTerminus::CTerm => "C-terminal",
+        };
+        let s1 = site.motif_span.start_1based();
+        let e1 = site.motif_span.end_1based();
+        let p1_pos = e1.saturating_add(1);
+        let p1_ch = site.p1_prime.to_char();
+        let (message, remediation) = if site.p1_prime == pvault_core::types::Residue::P {
+            (
+                format!(
+                    "{term_label} {} recognition site ({s1}..={e1}) is sterically blocked by '{p1_ch}' at P1' (position {p1_pos}); tag will not cleave cleanly and remains covalently attached.",
+                    site.label,
+                ),
+                format!(
+                    "Avoid Pro at P1' (position {p1_pos}) immediately downstream of {} by inserting a Gly or Ser spacer (e.g., G/S/GS) between the cleavage motif and the target insert.",
+                    site.label,
+                ),
+            )
+        } else {
+            let p2_pos = e1.saturating_add(2);
+            (
+                format!(
+                    "{term_label} {} recognition site ({s1}..={e1}) carries non-canonical '{p1_ch}P' at P1'/P2' (positions {p1_pos}..={p2_pos}, missing mandatory P1' Gly before Pro; Cordingley et al., 1990); PreScission/HRV-3C cleavage is severely impaired and tag remains covalently attached.",
+                    site.label,
+                ),
+                "Restore canonical P1' Gly (LEVLFQ|GP) at position ".to_owned()
+                    + &format!(
+                        "{p1_pos} or switch to a TEV protease site (ENLYFQ|G or ENLYFQ|S) for efficient cleavage."
+                    ),
+            )
+        };
+        out.emit_issue(
+            AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::CleavageAndTermini,
+                Some(site.motif_span),
+                AuditIssueCode::BlockedProteaseCleavageSite,
+                message,
+            )
+            .with_remediation(remediation),
+        );
+    }
+}
+
 pub(super) fn append_chain_cleavage_tag_diagnostics(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
     liability_motifs: &[StructuredLiabilityMotif],
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let Some(cp) = chain.cleavage_profile.as_ref() else {
         return;
@@ -130,10 +186,7 @@ pub(super) fn append_chain_cleavage_tag_diagnostics(
     match TagCassetteOutcome::from_cleavage_profile(cp) {
         TagCassetteOutcome::CleavableSyntheticTag { .. } => {
             if !term_arch.is_misordered_behind_tag() {
-                out.push(CheckEmission::pass_chain(
-                    chain.chain_id,
-                    AuditPassCode::CleavableTagDetected,
-                ));
+                out.emit_pass_chain(chain.chain_id, AuditPassCode::CleavableTagDetected);
             }
         }
         TagCassetteOutcome::BareTagCassette {
@@ -145,7 +198,7 @@ pub(super) fn append_chain_cleavage_tag_diagnostics(
                 .map(DetectedTerminalTagDto::display_string)
                 .collect();
             parts.push(format!("{protease_site} site"));
-            out.push(CheckEmission::Issue(AuditIssueDto::for_chain(
+            out.emit_issue(AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Info,
                 ConstructDiagnosticCategory::CleavageAndTermini,
@@ -160,19 +213,16 @@ pub(super) fn append_chain_cleavage_tag_diagnostics(
                     cp.expressed_mw_da / 1000.0,
                     cp.expressed_pi,
                 ),
-            )));
+            ));
         }
         TagCassetteOutcome::RetainedSyntheticTag { .. } => {
             if !term_arch.suppresses_retained_tag_pass() {
-                out.push(CheckEmission::pass_chain(
-                    chain.chain_id,
-                    AuditPassCode::RetainedAffinityTagDetected,
-                ));
+                out.emit_pass_chain(chain.chain_id, AuditPassCode::RetainedAffinityTagDetected);
             }
         }
         TagCassetteOutcome::NoSyntheticTags | TagCassetteOutcome::BlockedCleavageTag { .. } => {}
     }
-    term_arch.append_blocked_protease_diagnostics(chain, out);
+    append_blocked_protease_diagnostics(chain, term_arch, out);
     append_neo_nterm_pyroglutamate_diagnostic(chain, cp, m_start, out);
     append_endogenous_protease_liability_diagnostics(chain, liability_motifs, out);
 }
@@ -181,7 +231,7 @@ fn append_neo_nterm_pyroglutamate_diagnostic(
     chain: &ChainViabilityDto,
     cp: &pvault_core::biophysics::CleavageMatureProfileDto,
     m_start: u16,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     if !cp.nt_pyroglutamate_risk {
         return;
@@ -233,7 +283,7 @@ fn append_neo_nterm_pyroglutamate_diagnostic(
             "Prepend initiator Met1/Met-Gly (or subclone behind a cleavable tag leaving a non-Gln P1' spacer) or mutate N-terminal Gln if charge heterogeneity is undesirable.",
         ),
     };
-    out.push(CheckEmission::Issue(
+    out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             severity,
@@ -243,13 +293,13 @@ fn append_neo_nterm_pyroglutamate_diagnostic(
             msg,
         )
         .with_remediation(rem),
-    ));
+    );
 }
 
 fn append_endogenous_protease_liability_diagnostics(
     chain: &ChainViabilityDto,
     liability_motifs: &[StructuredLiabilityMotif],
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let actionable_hits: Vec<&StructuredLiabilityMotif> = liability_motifs
         .iter()
@@ -262,7 +312,7 @@ fn append_endogenous_protease_liability_diagnostics(
             .map(|m| m.display.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        out.push(CheckEmission::Issue(
+        out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
@@ -277,7 +327,7 @@ fn append_endogenous_protease_liability_diagnostics(
             .with_remediation(
                 "Verify whether internal SEA-domain Gly|Ser autoproteolysis is desired or mutate the cleavage motif for single-chain integrity.",
             ),
-        ));
+        );
     }
     append_internal_tag_protease_collision_diagnostics(chain, liability_motifs, out);
 }
@@ -285,20 +335,22 @@ fn append_endogenous_protease_liability_diagnostics(
 fn append_internal_tag_protease_collision_diagnostics(
     chain: &ChainViabilityDto,
     liability_motifs: &[StructuredLiabilityMotif],
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let Some(cp) = chain.cleavage_profile.as_ref() else {
         return;
     };
-    let Some(active_protease_site) = cp.protease_site.as_deref() else {
+    let Some(active_protease_site) = cp.display_protease_sites() else {
         return;
     };
     let mut colliding_hits: Vec<(&StructuredLiabilityMotif, &'static str)> = Vec::new();
     let mut colliding_proteases: Vec<&'static str> = Vec::new();
     for motif in liability_motifs {
-        if let Some(protease_label) =
-            motif.colliding_active_tag_protease(active_protease_site, cp.mature_span)
-        {
+        if let Some(protease_label) = motif.colliding_active_tag_protease(
+            cp.n_protease_site.as_deref(),
+            cp.c_protease_site.as_deref(),
+            cp.mature_span,
+        ) {
             colliding_hits.push((motif, protease_label));
             if !colliding_proteases.contains(&protease_label) {
                 colliding_proteases.push(protease_label);
@@ -315,7 +367,7 @@ fn append_internal_tag_protease_collision_diagnostics(
         .collect::<Vec<_>>()
         .join(", ");
     let protease_names = colliding_proteases.join(" / ");
-    out.push(CheckEmission::Issue(
+    out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Warning,
@@ -329,25 +381,25 @@ fn append_internal_tag_protease_collision_diagnostics(
         .with_remediation(format!(
             "Switch the affinity-tag cleavage protease away from {protease_names} (e.g., to SUMO/Ulp1 or a non-colliding protease) or silently mutate the internal cargo recognition motif."
         )),
-    ));
+    );
 }
 
 pub(super) fn append_chain_linker_diagnostics(
     chain: &ChainViabilityDto,
     linker_eval: &LinkerEvalOutcome,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let linkers = match linker_eval {
         LinkerEvalOutcome::Unannotated => {
-            out.push(CheckEmission::skipped_chain(
+            out.emit_skipped_chain(
                 chain.chain_id,
                 AuditSkippedCode::InterDomainLinkerSkipped,
                 "Domain boundaries unannotated — abstaining from inter-domain linker strain and protease audit (fewer than 2 annotated .pdom domains, segmented 3D globules, or synthetic fusion linkers resolved).",
-            ));
+            );
             return;
         }
         LinkerEvalOutcome::SingleDomain { label, span } => {
-            out.push(CheckEmission::skipped_chain(
+            out.emit_skipped_chain(
                 chain.chain_id,
                 AuditSkippedCode::InterDomainLinkerSkipped,
                 format!(
@@ -355,30 +407,30 @@ pub(super) fn append_chain_linker_diagnostics(
                     span.start_1based(),
                     span.end_1based(),
                 ),
-            ));
+            );
             return;
         }
         LinkerEvalOutcome::AdjacentOrOverlapping { domain_count } => {
-            out.push(CheckEmission::skipped_chain(
+            out.emit_skipped_chain(
                 chain.chain_id,
                 AuditSkippedCode::InterDomainLinkerSkipped,
                 format!(
                     "{domain_count} domains resolved with no inter-domain linker gap >= 4 aa (adjacent/overlapping domains)."
                 ),
-            ));
+            );
             return;
         }
         LinkerEvalOutcome::FilteredOut {
             domain_count,
             max_gap_aa,
         } => {
-            out.push(CheckEmission::skipped_chain(
+            out.emit_skipped_chain(
                 chain.chain_id,
                 AuditSkippedCode::InterDomainLinkerSkipped,
                 format!(
                     "{domain_count} domains resolved (max inter-domain gap = {max_gap_aa} aa), but 0 inter-domain linkers qualified after target-core/3D boundary and length (4..=60 aa) filtering."
                 ),
-            ));
+            );
             return;
         }
         LinkerEvalOutcome::Audited(linkers) => linkers,
@@ -452,12 +504,12 @@ fn classify_hydrophobic_linker_origin(
 fn append_single_linker_diagnostic(
     chain: &ChainViabilityDto,
     lnk: &pvault_core::biophysics::InterDomainLinkerAuditDto,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let l_start = lnk.span.start_1based();
     let l_end = lnk.span.end_1based();
     if lnk.is_geometrically_strained {
-        out.push(CheckEmission::Issue(
+        out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
@@ -474,7 +526,7 @@ fn append_single_linker_diagnostic(
             .with_remediation(
                 "Extend flexible (G4S)n spacer length so contour length exceeds 3D anchor distance.",
             ),
-        ));
+        );
     } else if let Some(ref prot) = lnk.protease_liability {
         let (sev, rem) = match lnk.linker_class {
             LinkerClass::NaturalInterdomain => (
@@ -489,7 +541,7 @@ fn append_single_linker_diagnostic(
                 "Replace dibasic/protease-sensitive synthetic linker motif with a neutral (GGGGS)n or (EAAAK)n spacer.",
             ),
         };
-        out.push(CheckEmission::Issue(
+        out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 sev,
@@ -502,7 +554,7 @@ fn append_single_linker_diagnostic(
                 ),
             )
             .with_remediation(rem),
-        ));
+        );
     } else {
         match lnk.linker_class {
             LinkerClass::HydrophobicCollapseRisk => {
@@ -519,7 +571,7 @@ fn append_single_linker_diagnostic(
                         "Replace this hydrophobic linker with a polar (GGGGS)n or rigid helical (EAAAK)n spacer to prevent hydrophobic collapse and aggregation.",
                     ),
                 };
-                out.push(CheckEmission::Issue(
+                out.emit_issue(
                     AuditIssueDto::for_chain(
                         chain.chain_id,
                         sev,
@@ -532,16 +584,13 @@ fn append_single_linker_diagnostic(
                         ),
                     )
                     .with_remediation(rem),
-                ));
+                );
             }
             LinkerClass::FlexibleGs
             | LinkerClass::RigidHelicalEaaak
             | LinkerClass::RigidProlinePapap
             | LinkerClass::NaturalInterdomain => {
-                out.push(CheckEmission::pass_chain(
-                    chain.chain_id,
-                    AuditPassCode::InterDomainLinkerPass,
-                ));
+                out.emit_pass_chain(chain.chain_id, AuditPassCode::InterDomainLinkerPass);
             }
         }
     }
@@ -611,10 +660,67 @@ fn format_missing_initiator_met_remediation(
     }
 }
 
+fn emit_crop_excised_functional_motifs(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    biology: ChainBiologyClass,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
+    out: &mut DiagnosticSink,
+) {
+    let Some(crop) = chain.soluble_core_crop.as_ref() else {
+        return;
+    };
+    let plausible_removed: Vec<&pvault_core::biophysics::RemovedFunctionalMotifDto> = crop
+        .removed_functional_motifs
+        .iter()
+        .filter(|m| {
+            crate::crop_3d::is_removed_functional_motif_compartment_plausible(
+                m,
+                &crop.topology_spans,
+                intent,
+                raw_membrane_n_term_topology,
+                biology.signal_peptide.is_active(),
+            )
+        })
+        .collect();
+    let Some(first) = plausible_removed.first() else {
+        return;
+    };
+    let (cs, ce) = span_bounds_or_zero(crop.recommended_span);
+    let summary = plausible_removed
+        .iter()
+        .map(|m| {
+            format!(
+                "{} [{}..={}]",
+                m.name,
+                m.span.start_1based(),
+                m.span.end_1based()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Info,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            Some(first.span),
+            AuditIssueCode::CropExcisesFunctionalMotif,
+            format!(
+                "Cropping to soluble core ({cs}..={ce}) excises {} terminal functional signaling motif(s): {summary}.",
+                plausible_removed.len(),
+            ),
+        )
+        .with_remediation(
+            "Retain the native terminal signaling motif (or co-express modifying enzymes such as NMT for N-myristoylation) if lipid/organelle targeting is required.",
+        ),
+    );
+}
+
 pub(super) fn append_chain_nterm_and_cap_diagnostics(
     slice: &AuditedSlice<'_>,
     term_arch: &TerminalArchitecture<'_>,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let chain = slice.chain;
     let biology = slice.biology;
@@ -630,7 +736,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
         .map_or(cp.neo_n_terminus, |nd| nd.first_residue);
     let missing_met = intent == ConstructCompartmentIntent::Cytosolic
         && cp.detected_tags.is_empty()
-        && cp.protease_site.is_none()
+        && !cp.has_any_protease_site()
         && !biology.signal_peptide.is_active()
         && first_res != 'M'
         && first_res != '-';
@@ -642,7 +748,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
             cp.mature_n_degron.as_ref(),
             policy.effective_host,
         );
-        out.push(CheckEmission::Issue(
+        out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Info,
@@ -654,64 +760,33 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
                 ),
             )
             .with_remediation(met_remediation),
-        ));
+        );
     }
     append_chain_n_degron_diagnostic(
         chain,
         policy,
+        slice.opt_out_collapse_mask,
         biology,
         raw_membrane_n_term_topology,
         missing_met,
         out,
     );
-    append_chain_boundary_cap_diagnostic(chain, term_arch, biology, slice.structural_regime, out);
-    if term_arch.slice_kind.is_cropped()
-        && let Some(crop) = chain.soluble_core_crop.as_ref()
-    {
-        let plausible_removed: Vec<&pvault_core::biophysics::RemovedFunctionalMotifDto> = crop
-            .removed_functional_motifs
-            .iter()
-            .filter(|m| {
-                crate::crop_3d::is_removed_functional_motif_compartment_plausible(
-                    m,
-                    &crop.topology_spans,
-                    intent,
-                    raw_membrane_n_term_topology,
-                    biology.signal_peptide.is_active(),
-                )
-            })
-            .collect();
-        if let Some(first) = plausible_removed.first() {
-            let (cs, ce) = span_bounds_or_zero(crop.recommended_span);
-            let summary = plausible_removed
-                .iter()
-                .map(|m| {
-                    format!(
-                        "{} [{}..={}]",
-                        m.name,
-                        m.span.start_1based(),
-                        m.span.end_1based()
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push(CheckEmission::Issue(
-                AuditIssueDto::for_chain(
-                    chain.chain_id,
-                    AuditIssueSeverity::Info,
-                    ConstructDiagnosticCategory::CleavageAndTermini,
-                    Some(first.span),
-                    AuditIssueCode::CropExcisesFunctionalMotif,
-                    format!(
-                        "Cropping to soluble core ({cs}..={ce}) excises {} terminal functional signaling motif(s): {summary}.",
-                        plausible_removed.len(),
-                    ),
-                )
-                .with_remediation(
-                    "Retain the native terminal signaling motif (or co-express modifying enzymes such as NMT for N-myristoylation) if lipid/organelle targeting is required.",
-                ),
-            ));
-        }
+    append_chain_boundary_cap_diagnostic(
+        chain,
+        term_arch,
+        biology,
+        slice.structural_regime,
+        slice.crop_decision,
+        out,
+    );
+    if term_arch.slice_kind.is_cropped() {
+        emit_crop_excised_functional_motifs(
+            chain,
+            intent,
+            biology,
+            raw_membrane_n_term_topology,
+            out,
+        );
     }
 }
 
@@ -810,10 +885,11 @@ pub(crate) fn is_cytosolic_n_degron_skipped(
 fn append_chain_n_degron_diagnostic(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
+    opt_out_collapse_mask: ComplexOptOutCollapseMask,
     biology: ChainBiologyClass,
     raw_membrane_n_term_topology: MembraneNTermTopology,
     missing_met: bool,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let intent = policy.intent;
     let host = policy.effective_host;
@@ -829,6 +905,11 @@ fn append_chain_n_degron_diagnostic(
     // INV-PR3-RW16-NDEGRON-CLEAR-8: check skip predicate BEFORE unwrapping `cp.mature_n_degron`
     // because sequestered Secreted/Membrane chains clear `mature_n_degron = None`.
     if is_cytosolic_n_degron_skipped(intent, biology, raw_membrane_n_term_topology) {
+        if opt_out_collapse_mask.collapses_n_degron()
+            && intent == ConstructCompartmentIntent::Secreted
+        {
+            return;
+        }
         let recognin_label = if host.is_ecoli() {
             "bacterial ClpS/Aat"
         } else if host.is_eukaryotic() {
@@ -845,11 +926,7 @@ fn append_chain_n_degron_diagnostic(
                 "Cytosolic Arg/N-end rule ({recognin_label}) check skipped under Membrane intent: N-terminus is predicted ER-lumenal/periplasmic (signal peptide or von Heijne positive-inside N_out topology)."
             )
         };
-        out.push(CheckEmission::skipped_chain(
-            chain.chain_id,
-            AuditSkippedCode::NDegronSkipped,
-            msg,
-        ));
+        out.emit_skipped_chain(chain.chain_id, AuditSkippedCode::NDegronSkipped, msg);
         return;
     }
     let Some(nd) = cp.mature_n_degron.as_ref() else {
@@ -863,14 +940,16 @@ fn append_chain_n_degron_diagnostic(
             cp.cleavage_pos.is_some(),
             missing_met,
         );
-        let remediation = if cp.cleavage_pos.is_some() {
-            Some(
-                nd.format_cleaved_neo_nterm_remediation_for_host(cp.protease_site.as_deref(), host),
-            )
-        } else {
-            nd.format_non_cleaved_remediation_for_host(host)
-        };
-        out.push(CheckEmission::Issue(
+        let remediation =
+            if cp.cleavage_pos.is_some() {
+                Some(nd.format_cleaved_neo_nterm_remediation_for_host(
+                    cp.n_protease_site.as_deref(),
+                    host,
+                ))
+            } else {
+                nd.format_non_cleaved_remediation_for_host(host)
+            };
+        out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 sev,
@@ -880,12 +959,9 @@ fn append_chain_n_degron_diagnostic(
                 msg,
             )
             .with_opt_remediation(remediation),
-        ));
+        );
     } else if !missing_met && !cp.nt_pyroglutamate_risk {
-        out.push(CheckEmission::pass_chain(
-            chain.chain_id,
-            AuditPassCode::NTermHalfLifePass,
-        ));
+        out.emit_pass_chain(chain.chain_id, AuditPassCode::NTermHalfLifePass);
     }
 }
 
@@ -944,7 +1020,7 @@ fn append_boundary_cap_defect_diagnostic(
     term_arch: &TerminalArchitecture<'_>,
     cp: &pvault_core::biophysics::CleavageMatureProfileDto,
     cap: &pvault_core::biophysics::TerminalBoundaryCapAuditDto,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let (tc_s, tc_e) = span_bounds_or_zero(cp.target_core_span);
     let offending_span = cap.offending_span(tc_s, tc_e);
@@ -975,7 +1051,7 @@ fn append_boundary_cap_defect_diagnostic(
     )
     .with_remediation(remediation)
     .with_opt_typed_action(action_span.map(DiagnosticAction::CropCore));
-    out.push(CheckEmission::Issue(item));
+    out.emit_issue(item);
 }
 
 pub(crate) fn append_chain_boundary_cap_diagnostic(
@@ -983,45 +1059,46 @@ pub(crate) fn append_chain_boundary_cap_diagnostic(
     term_arch: &TerminalArchitecture<'_>,
     biology: ChainBiologyClass,
     structural_regime: Structural3dRegime,
-    out: &mut Vec<CheckEmission>,
+    crop_decision: &CropDecision,
+    out: &mut DiagnosticSink,
 ) {
     let intent = term_arch.policy.intent;
     if chain.seq_len < MIN_BOUNDARY_CAP_SEQ_LEN {
-        out.push(CheckEmission::skipped_chain(
+        out.emit_skipped_chain(
             chain.chain_id,
             AuditSkippedCode::TerminalBoundaryCapSkipped,
             format!(
                 "Sequence length ({} aa) is below the {MIN_BOUNDARY_CAP_SEQ_LEN}-aa minimum window for N/C-terminal hydrophobic overhang and loop-cap auditing; terminal boundary cap check skipped.",
                 chain.seq_len
             ),
-        ));
+        );
         return;
     }
-    let (Some(cp), Some(cap), Some(crop)) = (
+    let (Some(cp), Some(cap)) = (
         chain.cleavage_profile.as_ref(),
         chain.boundary_cap_audit.as_ref(),
-        chain.soluble_core_crop.as_ref(),
     ) else {
         return;
     };
-    let (cs, ce) = span_bounds_or_zero(crop.recommended_span);
-    if crop.crop_applied {
-        out.push(CheckEmission::skipped_chain(
+    if let CropDecision::Recommended { span, .. } = *crop_decision {
+        out.emit_skipped_chain(
             chain.chain_id,
             AuditSkippedCode::TerminalBoundaryCapSkipped,
             format!(
-                "Full-length terminal boundary cap check superseded by recommended soluble core crop ({cs}..={ce})."
+                "Full-length terminal boundary cap check superseded by recommended soluble core crop ({}..={}).",
+                span.start_1based(),
+                span.end_1based(),
             ),
-        ));
+        );
     } else if let SequenceComplexityClass::LowComplexity {
         shannon_entropy_milli_bits,
     } = biology.complexity
     {
-        out.push(CheckEmission::skipped_chain(
+        out.emit_skipped_chain(
             chain.chain_id,
             AuditSkippedCode::TerminalBoundaryCapSkipped,
             format_low_complexity_boundary_cap_skip_reason(shannon_entropy_milli_bits),
-        ));
+        );
     } else if cap.has_cap_defect() {
         // INV-D1-CLI-CASSETTE-8: when auditing the auto-cropper's own recommended core slice,
         // omit the self-contradictory `CroppedOnly` `TERMINAL_BOUNDARY_CAP` warning (and strictly
@@ -1041,17 +1118,288 @@ pub(crate) fn append_chain_boundary_cap_diagnostic(
     } else if !(structural_regime.is_severed_globular_core()
         || (chain.seq_len < 19 && chain.gravy.unwrap_or(0.0) >= 1.0))
     {
-        out.push(CheckEmission::pass_chain(
-            chain.chain_id,
-            AuditPassCode::TerminalBoundaryCapPass,
-        ));
+        out.emit_pass_chain(chain.chain_id, AuditPassCode::TerminalBoundaryCapPass);
+    }
+}
+
+fn build_cytosolic_sp_remediation(
+    chain: &ChainViabilityDto,
+    topology: ChainTopologyClass,
+    crop_decision: &CropDecision,
+    next_start: u16,
+    end_pos: u16,
+) -> String {
+    // INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7: reconcile SP remediation with
+    // `OMP_BETA_BARREL_IN_CYTOSOLIC` / uncroppable `TM_IN_CYTOSOLIC` by advising "Membrane"
+    // rather than contradicting with "Secreted".
+    if topology.is_outer_membrane_beta_barrel() {
+        return format!(
+            "Switch compartment intent to Membrane for native outer-membrane β-barrel translocation (or strip signal peptide 1..={} to {next_start}..={end_pos} for inclusion-body refolding in detergent/liposomes).",
+            next_start.saturating_sub(1),
+        );
+    }
+    if let CropDecision::Recommended { span: rec, .. } = *crop_decision
+        && chain.tm_helices > 0
+        && chain
+            .soluble_core_crop
+            .as_ref()
+            .is_some_and(|crop| !crop.contains_transmembrane_helix())
+    {
+        format!(
+            "Strip signal peptide (crop to {next_start}..={end_pos}; downstream transmembrane anchor(s) also require soluble core crop {}..={}) or switch compartment intent to Secreted.",
+            rec.start_1based(),
+            rec.end_1based(),
+        )
+    } else if chain.tm_helices > 0 {
+        format!(
+            "Switch compartment intent to Membrane for native membrane translocation (or strip signal peptide to {next_start}..={end_pos} alongside transmembrane removal if a soluble ectodomain exists)."
+        )
+    } else {
+        format!(
+            "Strip signal peptide (crop to {next_start}..={end_pos}) or switch compartment intent to Secreted."
+        )
+    }
+}
+
+fn emit_native_leading_sp_diagnostic(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    topology: ChainTopologyClass,
+    crop_decision: &CropDecision,
+    sp_span: ConstructSpan1,
+    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    out: &mut DiagnosticSink,
+) {
+    let sp_end_u16 = sp_span.end_1based();
+    let next_start = sp_end_u16.saturating_add(1);
+    let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+    match intent {
+        ConstructCompartmentIntent::Cytosolic => {
+            let remediation =
+                build_cytosolic_sp_remediation(chain, topology, crop_decision, next_start, end_pos);
+            let mut item = AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::TopologyAndIntent,
+                Some(sp_span),
+                AuditIssueCode::SignalPeptideInCytosolic,
+                format!(
+                    "Cleavable N-terminal signal peptide (1..{sp_end_u16}) retained under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
+                ),
+            )
+            .with_remediation(remediation)
+            .with_opt_typed_action(
+                ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal),
+            );
+            if let Some(post) = sp_posterior {
+                item = item.with_calibrated_evidence(
+                    pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
+                );
+            }
+            out.emit_issue(item);
+        }
+        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
+            out.emit_pass_chain(chain.chain_id, AuditPassCode::SignalPeptideDetected);
+        }
+    }
+}
+
+fn emit_misordered_sp_diagnostic(
+    chain: &ChainViabilityDto,
+    term_arch: &TerminalArchitecture<'_>,
+    crop_decision: &CropDecision,
+    leading_tag_span: ConstructSpan1,
+    sp_span: ConstructSpan1,
+    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    out: &mut DiagnosticSink,
+) {
+    let sp_start = sp_span.start_1based();
+    let sp_end_u16 = sp_span.end_1based();
+    let tag_end = leading_tag_span.end_1based();
+    let next_start = sp_end_u16.saturating_add(1);
+    let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+    let strip_action =
+        ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal);
+    match term_arch.policy.intent {
+        ConstructCompartmentIntent::Cytosolic => {
+            let remediation = build_cytosolic_sp_remediation(
+                chain,
+                term_arch.topology,
+                crop_decision,
+                next_start,
+                end_pos,
+            );
+            let mut item = AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::TopologyAndIntent,
+                Some(sp_span),
+                AuditIssueCode::SignalPeptideInCytosolic,
+                format!(
+                    "Cleavable secretory signal peptide ({sp_start}..{sp_end_u16}) retained behind N-terminal tag cassette (1..{tag_end}) under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
+                ),
+            )
+            .with_remediation(remediation)
+            .with_opt_typed_action(strip_action);
+            if let Some(post) = sp_posterior {
+                item = item.with_calibrated_evidence(
+                    pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
+                );
+            }
+            out.emit_issue(item);
+        }
+        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
+            let leader_span = ConstructSpan1::from_raw_1based(1, sp_end_u16);
+            let mut item = AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::TopologyAndIntent,
+                leader_span,
+                AuditIssueCode::MisorderedTagBeforeSignalPeptide,
+                format!(
+                    "N-terminal tag/fusion cassette (1..{tag_end}) precedes secretory signal peptide ({sp_start}..{sp_end_u16}); hydrophilic tags upstream of an ER/periplasmic leader impair SRP/Sec61 translocation or are cleaved off by Signal Peptidase I."
+                ),
+            )
+            .with_remediation(format!(
+                "Place the secretory signal peptide ({sp_start}..{sp_end_u16}) flush at residue 1 ahead of the affinity tag (SP-Tag-Target) or strip 1..={sp_end_u16} ({next_start}..={end_pos}) and supply an exogenous vector leader."
+            ))
+            .with_opt_typed_action(strip_action);
+            if let Some(post) = sp_posterior {
+                item = item.with_calibrated_evidence(
+                    pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
+                );
+            }
+            out.emit_issue(item);
+        }
+    }
+}
+
+fn maybe_emit_missing_sp_in_secreted(
+    chain: &ChainViabilityDto,
+    term_arch: &TerminalArchitecture<'_>,
+    crop_decision: &CropDecision,
+    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    out: &mut DiagnosticSink,
+) {
+    if term_arch.policy.intent != ConstructCompartmentIntent::Secreted {
+        return;
+    }
+    let preserves_native_sp = matches!(
+        crop_decision,
+        CropDecision::Recommended {
+            preserve_native_sp_in_variant: true,
+            ..
+        }
+    );
+    if term_arch.slice_kind.is_cropped()
+        && (term_arch.slice_kind.suppresses_missing_sp() || preserves_native_sp)
+    {
+        return;
+    }
+    let has_n_tag = term_arch
+        .detected_tags
+        .iter()
+        .any(|t| t.terminus == TagTerminus::NTerm && t.kind != TerminalTagKind::SignalPeptide);
+    let (leader_examples, host_remediation) = match term_arch.policy.effective_host {
+        EffectiveExpressionHost::EColi => (
+            "PelB, OmpA, or DsbA periplasmic leader",
+            "Subclone behind a prokaryotic periplasmic signal peptide (PelB, OmpA, or DsbA) for oxidizing E. coli periplasmic translocation, or switch intent to Cytosolic if cytoplasmic expression is intended.",
+        ),
+        EffectiveExpressionHost::Mammalian => (
+            "IgK, CD33, or IL-2 SP",
+            "Subclone behind a mammalian N-terminal secretory signal peptide (e.g., IgK, CD33, or IL-2 SP for HEK293/CHO), or switch intent to Cytosolic if intracellular expression is intended.",
+        ),
+        EffectiveExpressionHost::Insect => (
+            "gp67 or honeybee melittin leader",
+            "Subclone behind an insect baculovirus secretory signal peptide (e.g., gp67 or honeybee melittin for Sf9/High Five), or switch intent to Cytosolic if intracellular expression is intended.",
+        ),
+        EffectiveExpressionHost::Yeast => (
+            "α-factor (MFα1) pre-pro leader",
+            "Subclone behind a yeast secretory signal peptide (e.g., α-factor pre-pro leader for P. pastoris/S. cerevisiae), or switch intent to Cytosolic if intracellular expression is intended.",
+        ),
+        EffectiveExpressionHost::Unspecified => (
+            "PelB, OmpA, IgK, or IL-2 SP",
+            "Subclone behind a host-matched N-terminal secretory signal peptide (e.g., PelB/OmpA for E. coli periplasm, IgK/CD33/IL-2 for mammalian HEK293/CHO, gp67 for insect, or α-factor for yeast), or switch intent to Cytosolic if intracellular expression is intended.",
+        ),
+    };
+    let note = if has_n_tag {
+        format!(
+            "No N-terminal secretory signal peptide detected under Secreted intent (construct starts with an affinity/fusion tag); verify that the expression vector supplies an upstream secretory leader (e.g., {leader_examples}) ahead of the tag."
+        )
+    } else {
+        format!(
+            "No N-terminal secretory signal peptide detected under Secreted intent; if expressing a mature secreted insert (e.g., scFv, nanobody, or ectodomain), ensure the expression vector supplies an exogenous secretory leader (e.g., {leader_examples})."
+        )
+    };
+    let mut item = AuditIssueDto::for_chain(
+        chain.chain_id,
+        AuditIssueSeverity::Info,
+        ConstructDiagnosticCategory::TopologyAndIntent,
+        None,
+        AuditIssueCode::MissingSignalPeptideInSecreted,
+        note,
+    )
+    .with_remediation(host_remediation);
+    if let Some(post) = sp_posterior {
+        item = item.with_calibrated_evidence(
+            pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, true),
+        );
+    }
+    out.emit_issue(item);
+}
+
+pub(crate) fn append_signal_peptide_diagnostics(
+    chain: &ChainViabilityDto,
+    term_arch: &TerminalArchitecture<'_>,
+    crop_decision: &CropDecision,
+    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    out: &mut DiagnosticSink,
+) {
+    match term_arch.signal_peptide {
+        SignalPeptideOrderStatus::NativeLeading { span, provenance } => {
+            let pred_post = (provenance == SignalPeptideProvenance::Predicted)
+                .then_some(sp_posterior)
+                .flatten();
+            emit_native_leading_sp_diagnostic(
+                chain,
+                term_arch.policy.intent,
+                term_arch.topology,
+                crop_decision,
+                span,
+                pred_post,
+                out,
+            );
+        }
+        SignalPeptideOrderStatus::MisorderedBehindTag {
+            leading_tag_span,
+            sp_span,
+            provenance,
+        } => {
+            let pred_post = (provenance == SignalPeptideProvenance::Predicted)
+                .then_some(sp_posterior)
+                .flatten();
+            emit_misordered_sp_diagnostic(
+                chain,
+                term_arch,
+                crop_decision,
+                leading_tag_span,
+                sp_span,
+                pred_post,
+                out,
+            );
+        }
+        SignalPeptideOrderStatus::Absent => {
+            maybe_emit_missing_sp_in_secreted(chain, term_arch, crop_decision, sp_posterior, out);
+        }
+        SignalPeptideOrderStatus::UnlocalizedCurated
+        | SignalPeptideOrderStatus::SuppressedCytoplasmic { .. } => {}
     }
 }
 
 pub(super) fn append_chain_signal_and_tm_diagnostics(
     slice: &AuditedSlice<'_>,
     term_arch: &TerminalArchitecture<'_>,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let chain = slice.chain;
     let policy = slice.policy;
@@ -1060,8 +1408,9 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
     let quaternary_interface_mask = slice.quaternary_interface_mask;
     let bayesian_evidence = &slice.bayesian_evidence;
     let intent = policy.intent;
-    term_arch.append_signal_peptide_diagnostics(
+    append_signal_peptide_diagnostics(
         chain,
+        term_arch,
         crop_decision,
         bayesian_evidence.sp_vs_tm1.as_ref(),
         out,
@@ -1077,9 +1426,8 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
     let Some(crop) = chain.soluble_core_crop.as_ref() else {
         return;
     };
-    if crop.crop_applied
+    if let CropDecision::Recommended { span: rec_span, .. } = *crop_decision
         && !quaternary_interface_mask.is_empty()
-        && let Some(rec_span) = crop.recommended_span
     {
         let s0 = usize::from(rec_span.start_1based() - 1);
         let e0 = usize::from(rec_span.end_1based()).min(quaternary_interface_mask.len());
@@ -1114,7 +1462,7 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
                     "Retain the inter-chain oligomerization interface domain if native multimer assembly is required.",
                 )
             };
-            out.push(CheckEmission::Issue(
+            out.emit_issue(
                 AuditIssueDto::for_chain(
                     chain.chain_id,
                     AuditIssueSeverity::Warning,
@@ -1128,7 +1476,7 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
                     ),
                 )
                 .with_remediation(rem_desc),
-            ));
+            );
         }
     }
 }
@@ -1151,7 +1499,7 @@ fn append_chain_tm_diagnostics(
     biology: ChainBiologyClass,
     crop_decision: &CropDecision,
     tm_posterior: Option<&pvault_core::biophysics::TmHelixPosterior>,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let intent = policy.intent;
     let Some(crop) = chain.soluble_core_crop.as_ref() else {
@@ -1205,10 +1553,7 @@ fn append_chain_tm_diagnostics(
             )
             .with_remediation(rem)
             .with_opt_typed_action(action);
-            out.push(CheckEmission::Issue(with_opt_tm_posterior(
-                item,
-                tm_posterior,
-            )));
+            out.emit_issue(with_opt_tm_posterior(item, tm_posterior));
         }
         (ConstructCompartmentIntent::Secreted, tm) if tm >= 1 => {
             let rem = if can_crop_tm && preserves_native_sp {
@@ -1235,16 +1580,10 @@ fn append_chain_tm_diagnostics(
             )
             .with_remediation(rem)
             .with_opt_typed_action(crop_action);
-            out.push(CheckEmission::Issue(with_opt_tm_posterior(
-                item,
-                tm_posterior,
-            )));
+            out.emit_issue(with_opt_tm_posterior(item, tm_posterior));
         }
         (ConstructCompartmentIntent::Membrane, tm) if tm >= 1 => {
-            out.push(CheckEmission::pass_chain(
-                chain.chain_id,
-                AuditPassCode::TmTopologyConfirmed,
-            ));
+            out.emit_pass_chain(chain.chain_id, AuditPassCode::TmTopologyConfirmed);
         }
         (_, 0) => append_zero_tm_intent_diagnostics(chain, intent, biology, out),
         _ => {}
@@ -1255,12 +1594,12 @@ fn append_zero_tm_intent_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
     biology: ChainBiologyClass,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let cat = ConstructDiagnosticCategory::TopologyAndIntent;
     if biology.topology.is_outer_membrane_beta_barrel() {
         match intent {
-            ConstructCompartmentIntent::Cytosolic => out.push(CheckEmission::Issue(
+            ConstructCompartmentIntent::Cytosolic => out.emit_issue(
                 AuditIssueDto::for_chain(
                     chain.chain_id,
                     AuditIssueSeverity::Warning,
@@ -1275,12 +1614,11 @@ fn append_zero_tm_intent_diagnostics(
                 .with_typed_action(DiagnosticAction::SwitchIntent(
                     ConstructCompartmentIntent::Membrane,
                 )),
-            )),
-            ConstructCompartmentIntent::Membrane => out.push(CheckEmission::pass_chain(
-                chain.chain_id,
-                AuditPassCode::OmpBetaBarrelTopologyConfirmed,
-            )),
-            ConstructCompartmentIntent::Secreted => out.push(CheckEmission::Issue(
+            ),
+            ConstructCompartmentIntent::Membrane => {
+                out.emit_pass_chain(chain.chain_id, AuditPassCode::OmpBetaBarrelTopologyConfirmed);
+            }
+            ConstructCompartmentIntent::Secreted => out.emit_issue(
                 AuditIssueDto::for_chain(
                     chain.chain_id,
                     AuditIssueSeverity::Warning,
@@ -1295,12 +1633,12 @@ fn append_zero_tm_intent_diagnostics(
                 .with_typed_action(DiagnosticAction::SwitchIntent(
                     ConstructCompartmentIntent::Membrane,
                 )),
-            )),
+            ),
         }
         return;
     }
     match intent {
-        ConstructCompartmentIntent::Membrane => out.push(CheckEmission::Issue(
+        ConstructCompartmentIntent::Membrane => out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
@@ -1313,19 +1651,15 @@ fn append_zero_tm_intent_diagnostics(
             .with_typed_action(DiagnosticAction::SwitchIntent(
                 ConstructCompartmentIntent::Cytosolic,
             )),
-        )),
+        ),
         ConstructCompartmentIntent::Cytosolic
             if !biology.signal_peptide.is_active() && biology.complexity.is_normal() =>
         {
-            out.push(CheckEmission::pass_chain(
-                chain.chain_id,
-                AuditPassCode::CytosolicSolubleTopologyPass,
-            ));
+            out.emit_pass_chain(chain.chain_id, AuditPassCode::CytosolicSolubleTopologyPass);
         }
-        ConstructCompartmentIntent::Secreted => out.push(CheckEmission::pass_chain(
-            chain.chain_id,
-            AuditPassCode::SecretedEctodomainTopologyPass,
-        )),
+        ConstructCompartmentIntent::Secreted => {
+            out.emit_pass_chain(chain.chain_id, AuditPassCode::SecretedEctodomainTopologyPass);
+        }
         ConstructCompartmentIntent::Cytosolic => {}
     }
 }
@@ -1559,12 +1893,13 @@ fn resolve_long_idr_span_and_provenance(
         .map(|span| (span, DisorderSpanProvenance::Fallback1d))
 }
 
-fn build_long_disordered_segment_diagnostic(
+fn append_long_disordered_segment_diagnostic(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
     crop_decision: &CropDecision,
     slice_kind: SliceKind,
-) -> CheckEmission {
+    out: &mut DiagnosticSink,
+) {
     let (idr_span, provenance) = chain.soluble_core_crop.as_ref().map_or(
         (None, DisorderSpanProvenance::Fallback1d),
         |crop| {
@@ -1616,7 +1951,7 @@ fn build_long_disordered_segment_diagnostic(
             )
         }
     };
-    CheckEmission::Issue(
+    out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             severity,
@@ -1627,7 +1962,7 @@ fn build_long_disordered_segment_diagnostic(
         )
         .with_remediation(remediation)
         .with_opt_typed_action(action),
-    )
+    );
 }
 
 fn is_high_aromatic_molar_absorptivity(chain: &ChainViabilityDto) -> bool {
@@ -1645,7 +1980,7 @@ fn append_low_complexity_homopolymer_diagnostic(
     chain: &ChainViabilityDto,
     complexity: SequenceComplexityClass,
     one_d_ctx: OneDDiagnosticsContext,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) -> bool {
     let floor = pvault_core::biophysics::SEG_APPLICABILITY_MIN_ENTROPY_BITS;
     let aromatic_span = one_d_ctx.tract_hazards.aromatic_run_span;
@@ -1682,7 +2017,7 @@ fn append_low_complexity_homopolymer_diagnostic(
                 "Verify the input sequence is a genuine target polypeptide rather than a synthetic homopolymer or degenerate repeat tract before expression.",
             )
         };
-        out.push(CheckEmission::Issue(
+        out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
@@ -1692,11 +2027,11 @@ fn append_low_complexity_homopolymer_diagnostic(
                 msg,
             )
             .with_remediation(rem),
-        ));
+        );
         return true;
     }
     if let Some(span) = aromatic_span {
-        out.push(CheckEmission::Issue(
+        out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
@@ -1713,7 +2048,7 @@ fn append_low_complexity_homopolymer_diagnostic(
             .with_remediation(
                 "Truncate or interrupt the contiguous aromatic (F/W/Y) repeat tract or verify construct boundaries before recombinant expression.",
             ),
-        ));
+        );
         return true;
     }
     false
@@ -1724,7 +2059,7 @@ fn append_chain_gravy_diagnostic(
     policy: AuditPolicyContext,
     one_d_ctx: OneDDiagnosticsContext,
     is_low_complexity_homopolymer: bool,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let intent = policy.intent;
     if intent == ConstructCompartmentIntent::Membrane {
@@ -1776,7 +2111,7 @@ fn append_chain_gravy_diagnostic(
                 rem,
             )
         };
-        out.push(CheckEmission::Issue(
+        out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Info,
@@ -1786,12 +2121,12 @@ fn append_chain_gravy_diagnostic(
                 msg,
             )
             .with_remediation(rem),
-        ));
+        );
     } else if chain.longest_idr < 50 && !is_low_complexity_homopolymer {
-        out.push(CheckEmission::pass_chain(
+        out.emit_pass_chain(
             chain.chain_id,
             AuditPassCode::GlobularOrderAndHydropathyPass,
-        ));
+        );
     }
 }
 
@@ -1815,7 +2150,7 @@ fn append_soluble_core_crop_available_diagnostic(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
     crop_decision: &CropDecision,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let CropDecision::Recommended {
         span: rec_span,
@@ -1828,10 +2163,7 @@ fn append_soluble_core_crop_available_diagnostic(
     let Some(action_span) = crop_decision_variant_span(crop_decision) else {
         return;
     };
-    if out.iter().any(|d| {
-        d.as_issue()
-            .is_some_and(|i| i.action_kind == Some(DiagnosticActionKind::CropCore))
-    }) {
+    if out.has_crop_core_action() {
         return;
     }
     let Some(crop) = chain.soluble_core_crop.as_ref() else {
@@ -1896,7 +2228,7 @@ fn append_soluble_core_crop_available_diagnostic(
             format!("Crop construct to soluble core ({act_s}..={act_e})."),
         )
     };
-    out.push(CheckEmission::Issue(
+    out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Info,
@@ -1907,12 +2239,12 @@ fn append_soluble_core_crop_available_diagnostic(
         )
         .with_remediation(rem)
         .with_typed_action(DiagnosticAction::CropCore(action_span)),
-    ));
+    );
 }
 
 pub(super) fn append_chain_disorder_and_gravy_diagnostics(
     slice: &AuditedSlice<'_>,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let chain = slice.chain;
     let policy = slice.policy;
@@ -1920,19 +2252,20 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
     let one_d_ctx = slice.one_d_ctx;
     let intent = policy.intent;
     if let CropDecision::Abstained { reason, .. } = crop_decision {
-        out.push(CheckEmission::skipped_chain(
+        out.emit_skipped_chain(
             chain.chain_id,
             AuditSkippedCode::SolubleCoreCropSkipped,
             reason.clone(),
-        ));
+        );
     }
     if chain.longest_idr >= 50 {
-        out.push(build_long_disordered_segment_diagnostic(
+        append_long_disordered_segment_diagnostic(
             chain,
             intent,
             crop_decision,
             slice.slice_kind,
-        ));
+            out,
+        );
     }
     let is_low_complexity_homopolymer = append_low_complexity_homopolymer_diagnostic(
         chain,
@@ -1973,8 +2306,6 @@ fn format_buffer_escape_remediation(
     }
 }
 
-const MULTIMER_PI_MONOMER_NOTE_SEP: &str = " Monomer note: ";
-
 /// Reflection-symmetric extreme pH 7.40 isoelectric crash threshold (`INV-5`):
 /// `|pI - 7.40| <= 0.30` (with `+1e-5` tolerance so IEEE-754 `7.10_f32` and `7.70_f32` classify
 /// identically) AND `|Z(pH 7.40)| < 1.0`. Non-finite `(active_pi, net_charge_ph74)` fails closed.
@@ -1998,7 +2329,7 @@ fn format_ph74_buffer_remediation(
     if stoichiometry.is_multimer() {
         let directive = complex_directive.unwrap_or(ComplexBufferDirective::NoJointSafeWindow);
         format!(
-            "{}{MULTIMER_PI_MONOMER_NOTE_SEP}{esc}",
+            "{} Monomer note: {esc}",
             directive.format_inline_supersede_clause()
         )
     } else {
@@ -2018,36 +2349,6 @@ fn resolve_isoelectric_crash_severity_and_remediation(
         AuditIssueSeverity::Info
     };
     (sev, rem)
-}
-
-/// Reconciles already-emitted chain-level multimer `ISOELECTRIC_CRASH_PH74` / `LOW_NET_CHARGE_PH74`
-/// cross-references against the evaluated complex [`ComplexBufferDirective`], inlining the
-/// concrete co-lysis pH window and eliminating dangling `COMPLEX_BUFFER_PH_PASS` references
-/// (`INV-W4B-HOMOMER-BUFFER-4`, `INV-PR3-RW9-INLINE-COLYSIS-PH-6`).
-pub(crate) fn reconcile_chain_isoelectric_cross_refs(
-    diagnostics: &mut [CheckEmission],
-    directive: ComplexBufferDirective,
-) {
-    let inline_clause = directive.format_inline_supersede_clause();
-    for emission in diagnostics {
-        let CheckEmission::Issue(diag) = emission else {
-            continue;
-        };
-        if diag.chain_id.is_none()
-            || !matches!(
-                diag.code,
-                AuditIssueCode::IsoelectricCrashPh74 | AuditIssueCode::LowNetChargePh74
-            )
-        {
-            continue;
-        }
-        let Some(ref mut rem) = diag.remediation else {
-            continue;
-        };
-        if let Some((_, monomer_note)) = rem.split_once(MULTIMER_PI_MONOMER_NOTE_SEP) {
-            *rem = format!("{inline_clause}{MULTIMER_PI_MONOMER_NOTE_SEP}{monomer_note}");
-        }
-    }
 }
 
 /// Resolves the reflection-symmetric pH 7.40 [`BufferZoneVerdict`] for `buf`, reconciling
@@ -2090,13 +2391,17 @@ fn format_isoelectric_crash_reason(z_ph74: f32) -> &'static str {
     }
 }
 
-fn append_chain_ph74_buffer_diagnostic(
-    chain: &ChainViabilityDto,
+/// Emits chain-level pH 7.40 buffer/isoelectric diagnostic (`ISOELECTRIC_CRASH_PH74`,
+/// `LOW_NET_CHARGE_PH74`, or `BufferSolubilityPh74Pass`) once in a single write-only pass
+/// (`INV-PR3-RW9-INLINE-COLYSIS-PH-6`, `INV-AUDIT-WRITEONLY-SINK-1`).
+pub(super) fn emit_chain_ph74_buffer_diagnostic(
+    chain_id: u32,
+    slice: ChainBufferEmitSlice,
     stoichiometry: ComplexStoichiometryKind,
     complex_buffer_directive: Option<ComplexBufferDirective>,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
-    let Some(buf) = chain.buffer_audit.as_ref() else {
+    let Some(ref buf) = slice.buffer_audit else {
         return;
     };
     let cys_note = if buf.non_titratable_cys_masked > 0 {
@@ -2115,9 +2420,9 @@ fn append_chain_ph74_buffer_diagnostic(
                 stoichiometry,
                 complex_buffer_directive,
             );
-            out.push(CheckEmission::Issue(
+            out.emit_issue(
                 AuditIssueDto::for_chain(
-                    chain.chain_id,
+                    chain_id,
                     sev,
                     ConstructDiagnosticCategory::BufferAndIsoelectric,
                     None,
@@ -2128,19 +2433,19 @@ fn append_chain_ph74_buffer_diagnostic(
                     ),
                 )
                 .with_remediation(rem),
-            ));
+            );
         }
         BufferZoneVerdict::LowNetChargeOnly => {
-            let chain_gravy = chain.gravy.unwrap_or(f32::NAN);
-            let hydrophilic_soluble = chain
+            let chain_gravy = slice.gravy.unwrap_or(f32::NAN);
+            let hydrophilic_soluble = slice
                 .protein_sol_score
                 .is_some_and(|s| s.is_finite() && s >= DLVO_LOW_CHARGE_HYDROPHILIC_SOL_FLOOR)
                 && chain_gravy.is_finite()
                 && chain_gravy < DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING;
             if hydrophilic_soluble {
-                out.push(CheckEmission::Issue(
+                out.emit_issue(
                     AuditIssueDto::for_chain(
-                        chain.chain_id,
+                        chain_id,
                         AuditIssueSeverity::Info,
                         ConstructDiagnosticCategory::BufferAndIsoelectric,
                         None,
@@ -2149,20 +2454,20 @@ fn append_chain_ph74_buffer_diagnostic(
                             "Low net charge at pH 7.40 (Z = {:+.2}, |Z| < 1.50), but active pI = {:.2}{cys_note} clears pH 7.40 by > 0.50 and hydrophilic solubility is high (Protein-Sol = {:.2}, GRAVY = {:+.2}).",
                             buf.net_charge_ph74,
                             buf.active_pi,
-                            chain.protein_sol_score.unwrap_or(0.0),
+                            slice.protein_sol_score.unwrap_or(0.0),
                             chain_gravy,
                         ),
                     )
                     .with_remediation(
                         "Maintain >= 150 mM NaCl in pH 7.40 lysis/SEC buffers (or shift pH away from pI if concentrating above 10 mg/mL).",
                     ),
-                ));
+                );
             } else {
                 let rem =
                     format_ph74_buffer_remediation(buf, stoichiometry, complex_buffer_directive);
-                out.push(CheckEmission::Issue(
+                out.emit_issue(
                     AuditIssueDto::for_chain(
-                        chain.chain_id,
+                        chain_id,
                         AuditIssueSeverity::Info,
                         ConstructDiagnosticCategory::BufferAndIsoelectric,
                         None,
@@ -2173,14 +2478,11 @@ fn append_chain_ph74_buffer_diagnostic(
                         ),
                     )
                     .with_remediation(rem),
-                ));
+                );
             }
         }
         BufferZoneVerdict::Safe => {
-            out.push(CheckEmission::pass_chain(
-                chain.chain_id,
-                AuditPassCode::BufferSolubilityPh74Pass,
-            ));
+            out.emit_pass_chain(chain_id, AuditPassCode::BufferSolubilityPh74Pass);
         }
     }
 }
@@ -2188,12 +2490,12 @@ fn append_chain_ph74_buffer_diagnostic(
 /// Emits a secondary `Info` `COFACTOR_SMALL_MOLECULE_LIGAND_NOTE` when a non-cropped chain binds
 /// BOTH `>= 1` primary cofactor (`ProstheticMetalOrRedox | FoldingEssentialLigand |
 /// ReversibleCatalyticSubstrate`) AND `>= 1` 3D-verified `SmallMoleculeLigandOrInhibitor`
-/// (the exact complement of `multimer::pairing_and_cofactors::has_only_small_molecule_ligands`,
+/// (the exact complement of `diagnostics::multimer::has_only_small_molecule_ligands`,
 /// `INV-S3A-RW14-POLISH-9`).
 pub(crate) fn append_secondary_small_molecule_ligand_note(
     chain: &ChainViabilityDto,
     slice_kind: SliceKind,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     use pvault_core::types::CofactorClass;
 
@@ -2222,7 +2524,7 @@ pub(crate) fn append_secondary_small_molecule_ligand_note(
     if verified_ligands.is_empty() {
         return;
     }
-    out.push(CheckEmission::Issue(
+    out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Info,
@@ -2237,28 +2539,43 @@ pub(crate) fn append_secondary_small_molecule_ligand_note(
         .with_remediation(
             "Reference only; non-cofactor small-molecule ligands and synthetic inhibitors bound alongside primary cofactors do NOT require expression-media supplementation.",
         ),
-    ));
+    );
 }
 
 pub(super) fn append_chain_buffer_and_chemical_diagnostics(
     slice: &AuditedSlice<'_>,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
-    append_chain_ph74_buffer_diagnostic(
-        slice.chain,
-        slice.stoichiometry,
-        slice.one_d_ctx.complex_buffer_directive,
-        out,
-    );
+    // Monomers (or direct slice tests supplying a pre-resolved ComplexBufferDirective) emit pH 7.40
+    // buffer diagnostics inline; multimers defer to Stage-4 `emit_multimer_buffer_and_colysis_diagnostics`
+    // so the resolved co-lysis pH directive is embedded in a single write-only pass.
+    if !slice.stoichiometry.is_multimer() || slice.one_d_ctx.complex_buffer_directive.is_some() {
+        emit_chain_ph74_buffer_diagnostic(
+            slice.chain.chain_id,
+            ChainBufferEmitSlice {
+                buffer_audit: slice.chain.buffer_audit,
+                gravy: slice.chain.gravy,
+                protein_sol_score: slice.chain.protein_sol_score,
+            },
+            slice.stoichiometry,
+            slice.one_d_ctx.complex_buffer_directive,
+            out,
+        );
+    }
 
-    append_cytosolic_protein_sol_diagnostics(
-        slice.chain,
-        slice.policy,
-        slice.biology.topology,
-        slice.crop_decision,
-        slice.one_d_ctx.protein_sol_outcome,
-        out,
-    );
+    if !slice
+        .opt_out_collapse_mask
+        .collapses_cytosolic_protein_sol()
+    {
+        append_cytosolic_protein_sol_diagnostics(
+            slice.chain,
+            slice.policy,
+            slice.biology.topology,
+            slice.crop_decision,
+            slice.one_d_ctx.protein_sol_outcome,
+            out,
+        );
+    }
     append_poly_gln_amyloid_diagnostic(
         slice.chain,
         slice.policy,
@@ -2266,21 +2583,23 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
         out,
     );
     append_secondary_small_molecule_ligand_note(slice.chain, slice.slice_kind, out);
-    append_secreted_nglyc_diagnostics(
-        slice.chain,
-        slice.policy,
-        slice.biology.topology,
-        slice.raw_membrane_n_term_topology,
-        slice.nglyc_sites,
-        out,
-    );
+    if !slice.opt_out_collapse_mask.collapses_secreted_nglyc() {
+        append_secreted_nglyc_diagnostics(
+            slice.chain,
+            slice.policy,
+            slice.biology.topology,
+            slice.raw_membrane_n_term_topology,
+            slice.nglyc_sites,
+            out,
+        );
+    }
 }
 
 fn append_poly_gln_amyloid_diagnostic(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
     poly_gln_span: Option<ConstructSpan1>,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let Some(span) = poly_gln_span else {
         return;
@@ -2297,7 +2616,7 @@ fn append_poly_gln_amyloid_diagnostic(
             "Truncate or interrupt the poly-Q tract below 36 residues, or express fused to a host-compatible solubility carrier (e.g., GFP/HaloTag or GST fusion) for biochemical assays."
         }
     };
-    out.push(CheckEmission::Issue(
+    out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Warning,
@@ -2312,7 +2631,7 @@ fn append_poly_gln_amyloid_diagnostic(
             ),
         )
         .with_remediation(rem),
-    ));
+    );
 }
 
 fn cytosolic_protein_sol_skip_reason(
@@ -2393,7 +2712,7 @@ fn append_cytosolic_protein_sol_diagnostics(
     topology: ChainTopologyClass,
     crop_decision: &CropDecision,
     protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     use pvault_core::biophysics::{PROTEIN_SOL_LOW_THRESHOLD, PROTEIN_SOL_POP_AVG_SCALED};
 
@@ -2405,11 +2724,11 @@ fn append_cytosolic_protein_sol_diagnostics(
         crop_decision,
         protein_sol_outcome,
     ) {
-        out.push(CheckEmission::skipped_chain(
+        out.emit_skipped_chain(
             chain.chain_id,
             AuditSkippedCode::CytosolicExpressionSolubilitySkipped,
             skip_msg,
-        ));
+        );
         return;
     }
     let Some(score) = chain.protein_sol_score else {
@@ -2445,7 +2764,7 @@ fn append_cytosolic_protein_sol_diagnostics(
                     .to_owned(),
             )
         };
-        out.push(CheckEmission::Issue(
+        out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 severity,
@@ -2455,7 +2774,7 @@ fn append_cytosolic_protein_sol_diagnostics(
                 msg,
             )
             .with_remediation(rem),
-        ));
+        );
     } else if score < PROTEIN_SOL_POP_AVG_SCALED {
         let rem = if let Some(enhancer) = attached_enhancer {
             format!(
@@ -2465,7 +2784,7 @@ fn append_cytosolic_protein_sol_diagnostics(
             "Standard E. coli expression is viable; consider 18 °C induction or a cleavable His6-SUMO tag if inclusion bodies occur."
                 .to_owned()
         };
-        out.push(CheckEmission::Issue(
+        out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Info,
@@ -2477,12 +2796,12 @@ fn append_cytosolic_protein_sol_diagnostics(
                 ),
             )
             .with_remediation(rem),
-        ));
+        );
     } else {
-        out.push(CheckEmission::pass_chain(
+        out.emit_pass_chain(
             chain.chain_id,
             AuditPassCode::CytosolicExpressionSolubilityPass,
-        ));
+        );
     }
 }
 
@@ -2495,7 +2814,7 @@ pub(super) fn append_chain_organelle_targeting_diagnostic(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
     outcome: OrganelleTargetingOutcome,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let cat = ConstructDiagnosticCategory::TopologyAndIntent;
     match outcome {
@@ -2503,11 +2822,11 @@ pub(super) fn append_chain_organelle_targeting_diagnostic(
         OrganelleTargetingOutcome::Skipped(
             OrganelleTargetingAbstention::NoExperimental3dReference,
         ) => {
-            out.push(CheckEmission::skipped_chain(
+            out.emit_skipped_chain(
                 chain.chain_id,
                 AuditSkippedCode::OrganelleTargetingCheckSkipped,
                 "Organelle/GPI overhang check skipped: no experimental PDB 3D reference (>=80% id, >=40 aa).",
-            ));
+            );
         }
         OrganelleTargetingOutcome::Detected {
             kind,
@@ -2566,7 +2885,7 @@ pub(super) fn append_chain_organelle_targeting_diagnostic(
                     }
                 }
             };
-            out.push(CheckEmission::Issue(
+            out.emit_issue(
                 AuditIssueDto::for_chain(
                     chain.chain_id,
                     severity,
@@ -2576,7 +2895,7 @@ pub(super) fn append_chain_organelle_targeting_diagnostic(
                     msg,
                 )
                 .with_remediation(rem),
-            ));
+            );
         }
     }
 }
@@ -2585,7 +2904,7 @@ fn append_fc_n297_only_nglyc_diagnostic(
     chain: &ChainViabilityDto,
     fc_sites: &[&ClassifiedNglycSite],
     intent_label: &str,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let Some(&first_fc) = fc_sites.first() else {
         return;
@@ -2602,7 +2921,7 @@ fn append_fc_n297_only_nglyc_diagnostic(
         })
         .unwrap_or(first_fc);
     let nglyc_ev = pvault_core::biophysics::project_nglyc_diagnostic_evidence(&best_site.posterior);
-    out.push(CheckEmission::Issue(
+    out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Info,
@@ -2619,7 +2938,7 @@ fn append_fc_n297_only_nglyc_diagnostic(
             "Retain the conserved IgG Fc CH2 N297 sequon for standard mammalian expression and native Fc stability/effector function; mutate (N297A/N297Q/N297G) or use GnTI-/EndoH enzymatic deglycosylation only if an aglycosylated effector-silent Fc or crystallography-grade glycan homogeneity is explicitly desired.",
         )
         .with_calibrated_evidence(nglyc_ev),
-    ));
+    );
 }
 
 struct NglycDiagnosticEmitCtx<'a> {
@@ -2707,7 +3026,7 @@ fn format_nglyc_message_and_remediation(
 fn append_standard_or_fab_nglyc_diagnostic(
     chain: &ChainViabilityDto,
     ctx: &NglycDiagnosticEmitCtx<'_>,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     let is_fab_warning =
         ctx.intent == ConstructCompartmentIntent::Secreted && !ctx.fab_var_sites.is_empty();
@@ -2745,7 +3064,7 @@ fn append_standard_or_fab_nglyc_diagnostic(
         .unwrap_or(first_site);
     let nglyc_ev =
         pvault_core::biophysics::project_nglyc_diagnostic_evidence(&best_nglyc_site.posterior);
-    out.push(CheckEmission::Issue(
+    out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             severity,
@@ -2756,7 +3075,7 @@ fn append_standard_or_fab_nglyc_diagnostic(
         )
         .with_remediation(combined_rem)
         .with_calibrated_evidence(nglyc_ev),
-    ));
+    );
 }
 
 fn append_active_nglyc_outcome(
@@ -2765,7 +3084,7 @@ fn append_active_nglyc_outcome(
     tm_gated: bool,
     intent: ConstructCompartmentIntent,
     remediation: &str,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     use pvault_core::biophysics::BayesianDecisionTier;
 
@@ -2814,19 +3133,16 @@ fn append_active_nglyc_outcome(
         .iter()
         .any(|s| s.loop_sidedness_tier == BayesianDecisionTier::AmbiguousAbstain)
     {
-        out.push(CheckEmission::skipped_chain(
+        out.emit_skipped_chain(
             chain.chain_id,
             AuditSkippedCode::SecretedNglycSkipped,
             format!(
                 "Transmembrane N-linked glycosylation loop sidedness lies in the Chow abstention band (0.20 < P_lumenal < 0.80) under {intent_label} intent; abstaining from lumenal vs. cytosolic sequon assignment ({} TM-cleared N-X-[S/T] motif(s)).",
                 nglyc_sites.len()
             ),
-        ));
+        );
     } else {
-        out.push(CheckEmission::pass_chain(
-            chain.chain_id,
-            AuditPassCode::SecretedNglycPass,
-        ));
+        out.emit_pass_chain(chain.chain_id, AuditPassCode::SecretedNglycPass);
     }
 }
 
@@ -2853,13 +3169,13 @@ fn secreted_nglyc_remediation(
 fn push_secreted_nglyc_skipped(
     chain: &ChainViabilityDto,
     message: String,
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
-    out.push(CheckEmission::skipped_chain(
+    out.emit_skipped_chain(
         chain.chain_id,
         AuditSkippedCode::SecretedNglycSkipped,
         message,
-    ));
+    );
 }
 
 pub(crate) fn append_secreted_nglyc_diagnostics(
@@ -2868,7 +3184,7 @@ pub(crate) fn append_secreted_nglyc_diagnostics(
     topology: crate::chain_eval::ChainTopologyClass,
     raw_membrane_n_term_topology: MembraneNTermTopology,
     nglyc_sites: &[ClassifiedNglycSite],
-    out: &mut Vec<CheckEmission>,
+    out: &mut DiagnosticSink,
 ) {
     use pvault_core::biophysics::BayesianDecisionTier;
 

@@ -212,7 +212,7 @@ fn reset_sp_only_non_crop_for_secretory_intent(crop: &mut SolubleCoreCropDto, se
     crop.trimmed_n_term_residues = 0;
     crop.trimmed_c_term_residues = 0;
     crop.rationale
-        .retain(|r| !r.starts_with("Trimmed N-terminal secretory signal peptide"));
+        .retain(|r| !r.starts_with(pvault_core::biophysics::SP_TRIM_RATIONALE_PREFIX));
     crop.removed_functional_motifs.clear();
 }
 const MSA_ISLAND_WINDOW: usize = 5;
@@ -345,7 +345,7 @@ pub(crate) fn apply_predicted_sp_clamp_to_crop(
                 crop.crop_applied = crop.trimmed_c_term_residues > 0;
             }
             crop.rationale
-                .retain(|r| !r.starts_with("Trimmed N-terminal secretory signal peptide"));
+                .retain(|r| !r.starts_with(pvault_core::biophysics::SP_TRIM_RATIONALE_PREFIX));
             crop.populate_removed_functional_motifs(construct_slice);
         }
     }

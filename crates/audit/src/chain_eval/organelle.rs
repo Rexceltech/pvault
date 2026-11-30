@@ -219,7 +219,7 @@ impl OrganelleTargetingOutcome {
 
 /// Cohesive input descriptor for [`evaluate_corroborated_organelle_targeting`].
 pub(crate) struct OrganelleEvalInput<'a> {
-    pub(crate) execution_mode: super::ChainAuditExecutionMode,
+    pub(crate) chain_kind: super::EvaluatedChainKind,
     pub(crate) expressed_residues: &'a [Residue],
     pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) biology: ChainBiologyClass,
@@ -827,9 +827,7 @@ fn try_detect_n_terminal_transit_peptide(
 pub(crate) fn evaluate_corroborated_organelle_targeting(
     inp: &OrganelleEvalInput<'_>,
 ) -> OrganelleTargetingOutcome {
-    if inp.execution_mode != super::ChainAuditExecutionMode::FullProtein
-        || inp.expressed_residues.is_empty()
-    {
+    if !inp.chain_kind.is_full_protein() || inp.expressed_residues.is_empty() {
         return OrganelleTargetingOutcome::NotApplicable;
     }
 
