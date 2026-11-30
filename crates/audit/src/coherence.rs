@@ -678,7 +678,9 @@ fn check_fitness_unscored_and_batch_wt_zero(report: &ConstructAuditReportDto, ou
             }
             BatchVariantStatus::UnscoredOutsideCoverage => {
                 if e.composite_score.is_some()
-                    || e.unscored_positions.len() != usize::from(e.mutated_sites)
+                    || e.mutated_sites == 0
+                    || e.unscored_positions.is_empty()
+                    || e.unscored_positions.len() > usize::from(e.mutated_sites)
                 {
                     out.r(
                         K::AllParentMutationsUnscoredZeroDeltaE,

@@ -746,6 +746,7 @@ proptest! {
         let muts_vec = vec![
             format!("sub_in:{mut_token}"),
             format!("sub_out:G{overhang_pos1}P"),
+            format!("ins_out:ins{overhang_pos1}GGG"),
             format!("del_in:del{mut_pos1}-{del_end1}"),
             format!("ins_in:ins{mut_pos1}{ins_str}"),
         ];
@@ -770,17 +771,24 @@ proptest! {
 
         let row_sub_in = lb_muts.iter().find(|r| r.construct_label == "sub_in").expect("sub_in");
         let row_sub_out = lb_muts.iter().find(|r| r.construct_label == "sub_out").expect("sub_out");
+        let row_ins_out = lb_muts.iter().find(|r| r.construct_label == "ins_out").expect("ins_out");
         let row_del_in = lb_muts.iter().find(|r| r.construct_label == "del_in").expect("del_in");
         let row_ins_in = lb_muts.iter().find(|r| r.construct_label == "ins_in").expect("ins_in");
 
         // Non-synonymous changes never report mutated_sites == 0 or "WT"
-        for row in [row_sub_in, row_sub_out, row_del_in, row_ins_in] {
+        for row in [row_sub_in, row_sub_out, row_ins_out, row_del_in, row_ins_in] {
             prop_assert!(row.mutated_sites >= 1, "row {} had mutated_sites=0", row.construct_label);
             prop_assert_ne!(row.top_defect.as_deref(), Some("WT"));
             if let Some(site) = &row.site {
                 prop_assert!(site.len() <= 128, "site exceeded 128 B: {site}");
             }
         }
+
+        // Unaligned multi-residue overhang insertion yields UnscoredOutsideCoverage cleanly
+        prop_assert_eq!(row_ins_out.status, pvault_core::epistasis::BatchVariantStatus::UnscoredOutsideCoverage);
+        prop_assert!(row_ins_out.composite_score.is_none());
+        prop_assert_eq!(row_ins_out.mutated_sites, 3);
+        prop_assert!(!row_ins_out.unscored_positions.is_empty());
 
         // Single-construct vs mutations vs construct_seqs parity within 1e-4
         let single_score = rep_single.chains[0]

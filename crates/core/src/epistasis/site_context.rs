@@ -552,10 +552,55 @@ impl ConstructMutationEvent {
 }
 
 /// Formats bounded `RM-171` `site: Option<String>` from construct-frame mutation events and a
-/// [`PerResidue3dSiteTrack`] (`INV-AUDIT-STAGE-SSOT-3`):
+/// Hard serialized UTF-8 byte ceiling on `ConstructBatchRankEntry::site` (`INV-AUDIT-STAGE-SSOT-3`
+/// & `INV-BATCH-3AXIS-SITE-CTX-1`).
+pub const MAX_SITE_CTX_BYTES: usize = 128;
+
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn format_single_event_chunk(
+    ev: ConstructMutationEvent,
+    single_sub: bool,
+    token_buf: &str,
+) -> String {
+    if single_sub {
+        return token_buf.to_owned();
+    }
+    let mut chunk = String::with_capacity(token_buf.len() + 16);
+    match ev {
+        ConstructMutationEvent::Sub { pos1 } => {
+            let _ = write!(chunk, "{}:{token_buf}", pos1.get());
+        }
+        ConstructMutationEvent::DelSpan { start1, end1 } => {
+            if start1 == end1 {
+                let _ = write!(chunk, "del{start1}:{token_buf}");
+            } else {
+                let _ = write!(chunk, "del{start1}-{end1}:{token_buf}");
+            }
+        }
+        ConstructMutationEvent::InsJunction {
+            after_pos1,
+            inserted_len,
+        } => {
+            let _ = write!(chunk, "ins{after_pos1}+{inserted_len}:{token_buf}");
+        }
+    }
+    chunk
+}
+
+/// Formats a compact, strictly `<= MAX_SITE_CTX_BYTES` (`128 B`) per-variant 3D site tag string
+/// from a resident [`PerResidue3dSiteTrack`] (`INV-AUDIT-STAGE-SSOT-3`):
 /// - Returns `None` when `events.is_empty()` or when zero events have any 3D/1D annotation.
-/// - Expands at most [`MAX_SITE_CTX_SITES`] (`4`) ascending events (`;`-separated), appending
-///   `;+<rem>` if more events exist.
+/// - Expands at most [`MAX_SITE_CTX_SITES`] (`4`) ascending events (`;`-separated) while strictly
+///   enforcing `out.len() <= MAX_SITE_CTX_BYTES` (`128 B`), reserving exact byte budget for any
+///   trailing `;+<rem>` overflow suffix.
 /// - Single substitution omits redundant position prefix (`"core,E,cof:ZN"`); multi-site or indel
 ///   events include concise prefixes (`"94:core,E,cof:ZN;119:surf,C"`, `"del50-89:core,E"`,
 ///   `"ins50+3:surf,C"`).
@@ -571,8 +616,7 @@ pub fn format_bounded_site_context(
     ordered.sort_by_key(|e| e.sort_key());
 
     let single_sub = ordered.len() == 1 && matches!(ordered[0], ConstructMutationEvent::Sub { .. });
-    let mut out = String::new();
-    let mut emitted = 0usize;
+    let mut candidate_chunks: Vec<String> = Vec::with_capacity(MAX_SITE_CTX_SITES);
     let mut total_annotated = 0usize;
     let mut token_buf = String::new();
 
@@ -593,42 +637,50 @@ pub fn format_bounded_site_context(
             continue;
         }
         total_annotated += 1;
-        if emitted >= MAX_SITE_CTX_SITES {
-            continue;
+        if candidate_chunks.len() < MAX_SITE_CTX_SITES {
+            candidate_chunks.push(format_single_event_chunk(ev, single_sub, &token_buf));
         }
-        if emitted > 0 {
-            out.push(';');
-        }
-        if single_sub {
-            out.push_str(&token_buf);
-        } else {
-            match ev {
-                ConstructMutationEvent::Sub { pos1 } => {
-                    let _ = write!(out, "{}:{token_buf}", pos1.get());
-                }
-                ConstructMutationEvent::DelSpan { start1, end1 } => {
-                    if start1 == end1 {
-                        let _ = write!(out, "del{start1}:{token_buf}");
-                    } else {
-                        let _ = write!(out, "del{start1}-{end1}:{token_buf}");
-                    }
-                }
-                ConstructMutationEvent::InsJunction {
-                    after_pos1,
-                    inserted_len,
-                } => {
-                    let _ = write!(out, "ins{after_pos1}+{inserted_len}:{token_buf}");
-                }
-            }
-        }
-        emitted += 1;
     }
 
-    if emitted == 0 {
+    if total_annotated == 0 {
         return None;
     }
+
+    let mut out = String::with_capacity(MAX_SITE_CTX_BYTES);
+    let mut emitted = 0usize;
+    for (idx, chunk) in candidate_chunks.iter().enumerate() {
+        let rem_after = total_annotated - (idx + 1);
+        let suffix_len = if rem_after > 0 {
+            2 + decimal_digits(rem_after)
+        } else {
+            0
+        };
+        let sep_len = usize::from(emitted > 0);
+        if out.len() + sep_len + chunk.len() + suffix_len <= MAX_SITE_CTX_BYTES {
+            if emitted > 0 {
+                out.push(';');
+            }
+            out.push_str(chunk);
+            emitted += 1;
+        } else if emitted == 0 {
+            // Single extreme chunk exceeds budget: truncate cleanly at an ASCII/UTF-8 boundary
+            // while preserving room for any `;+<rem>` suffix.
+            let max_first = MAX_SITE_CTX_BYTES.saturating_sub(suffix_len);
+            let mut end = max_first.min(chunk.len());
+            while end > 0 && !chunk.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&chunk[..end]);
+            emitted = 1;
+            break;
+        } else {
+            break;
+        }
+    }
+
     if total_annotated > emitted {
         let _ = write!(out, ";+{}", total_annotated - emitted);
     }
+    debug_assert!(out.len() <= MAX_SITE_CTX_BYTES);
     Some(out)
 }

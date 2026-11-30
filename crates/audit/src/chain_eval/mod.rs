@@ -3441,13 +3441,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut skipped_diagnostics = Vec::new();
         let dms_window = match query.dms_span {
             Some(span) => {
+                let dms_primary_3d = mpnn
+                    .handoff
+                    .as_deref()
+                    .and_then(|h| h.primary_3d.as_deref());
                 let dms = evaluate_windowed_dms_in_frame(
                     h_table,
                     residues.dms_frame,
                     cargo_cofactor_pocket_mask,
                     span,
                     dms_top_k,
-                    mpnn_ctx,
+                    DmsMpnnAlignment {
+                        batch_ref: residues.batch_ref,
+                        primary_3d: dms_primary_3d,
+                        mpnn_ctx,
+                    },
                 )?;
                 append_dms_window_abstention_diagnostics(
                     primary_chain,
@@ -3851,13 +3859,20 @@ fn rebase_dms_report_to_expressed_frame(
     dms
 }
 
+#[derive(Copy, Clone)]
+struct DmsMpnnAlignment<'a> {
+    batch_ref: Option<&'a [Residue]>,
+    primary_3d: Option<&'a PrecomputedCluster3d>,
+    mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'a>>,
+}
+
 fn evaluate_windowed_dms_in_frame(
     h_table: &HoistedClusterEpistasisTable,
     dms_frame: Option<DmsConstructFrame<'_>>,
     cargo_cofactor_pocket_mask: Option<&[bool]>,
     requested_span: ConstructSpan1,
     dms_top_k: usize,
-    mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'_>>,
+    mpnn: DmsMpnnAlignment<'_>,
 ) -> anyhow::Result<WindowedDmsReport> {
     let Some(frame) = dms_frame.filter(|f| f.expressed_len > 0) else {
         return h_table.scan_windowed_dms_with_mpnn(
@@ -3865,7 +3880,7 @@ fn evaluate_windowed_dms_in_frame(
             requested_span.start_1based(),
             requested_span.end_1based(),
             dms_top_k,
-            mpnn_ctx,
+            mpnn.mpnn_ctx,
         );
     };
     let Some(cargo_span) = frame.cargo_span_expressed else {
@@ -3882,13 +3897,38 @@ fn evaluate_windowed_dms_in_frame(
     let cargo_shift = cargo_span.start_1based().saturating_sub(1);
     let local_start = inter_start.saturating_sub(cargo_shift);
     let local_end = inter_end.saturating_sub(cargo_shift);
+    let needs_reproj = mpnn.batch_ref != Some(frame.cargo_residues);
+    let owned_cargo_to_atom: Option<Vec<Option<usize>>> = if needs_reproj {
+        mpnn.mpnn_ctx.zip(mpnn.primary_3d).map(|(ctx, p3d)| {
+            let active_3d = p3d.active_3d_residues();
+            let proj = pvault_core::types::FrameProjection::<
+                pvault_core::types::Construct,
+                pvault_core::types::ModelAtom,
+            >::build(frame.cargo_residues, active_3d);
+            (0..frame.cargo_residues.len())
+                .map(|q| {
+                    proj.project_raw_0based(q)
+                        .map(pvault_core::types::Pos0::as_usize)
+                        .filter(|&a| a < ctx.ddg_log_odds.len())
+                })
+                .collect()
+        })
+    } else {
+        None
+    };
+    let aligned_mpnn_ctx = mpnn.mpnn_ctx.map(|mut ctx| {
+        if needs_reproj {
+            ctx.ref_to_mpnn_atom = owned_cargo_to_atom.as_deref();
+        }
+        ctx
+    });
     let local_dms = h_table.scan_windowed_dms_with_options(
         Some(frame.cargo_residues),
         local_start,
         local_end,
         dms_top_k,
         cargo_cofactor_pocket_mask,
-        mpnn_ctx,
+        aligned_mpnn_ctx,
     )?;
     Ok(rebase_dms_report_to_expressed_frame(
         local_dms,

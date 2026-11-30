@@ -2311,6 +2311,42 @@ impl Mpnn3dSubAccum {
             }
         }
     }
+
+    fn record_terminal_ins_events(
+        &mut self,
+        first_q: Option<usize>,
+        last_q: Option<usize>,
+        cand_len: usize,
+        ref_len: usize,
+    ) {
+        if let Some(f_q) = first_q
+            && f_q > 0
+        {
+            let ins_len = u16::try_from(f_q).unwrap_or(u16::MAX);
+            self.mutated_sites = self.mutated_sites.saturating_add(ins_len);
+            self.events.push(ConstructMutationEvent::InsJunction {
+                after_pos1: 0,
+                inserted_len: ins_len,
+            });
+            if let Some(pos1) = ConstructPos1::new(1) {
+                self.unscored_positions.push(pos1);
+            }
+        }
+        if let Some(l_q) = last_q
+            && l_q + 1 < cand_len
+        {
+            let ins_len = u16::try_from(cand_len - (l_q + 1)).unwrap_or(u16::MAX);
+            let after_pos1 = u16::try_from(ref_len).unwrap_or(u16::MAX);
+            self.mutated_sites = self.mutated_sites.saturating_add(ins_len);
+            self.events.push(ConstructMutationEvent::InsJunction {
+                after_pos1,
+                inserted_len: ins_len,
+            });
+            if let Some(pos1) = ConstructPos1::new(after_pos1.max(1)) {
+                self.unscored_positions.push(pos1);
+            }
+        }
+    }
 }
 
 fn score_aligned_candidate_mpnn_3d_only(
@@ -2322,6 +2358,7 @@ fn score_aligned_candidate_mpnn_3d_only(
     let mut indel_bits = 0.0_f32;
     let mut worst_indel = None;
     let (mut prev, mut first_r, mut last_r) = (None, None, None);
+    let (mut first_q, mut last_q) = (None, None);
     let mut acc = Mpnn3dSubAccum::new();
 
     for (r_idx, &ref_aa) in ref_residues.iter().enumerate() {
@@ -2334,6 +2371,8 @@ fn score_aligned_candidate_mpnn_3d_only(
         };
         first_r.get_or_insert(r_idx);
         last_r = Some(r_idx);
+        first_q.get_or_insert(q_idx);
+        last_q = Some(q_idx);
 
         if let Some(prev_pair) = prev {
             record_mpnn_gap_events(
@@ -2365,9 +2404,12 @@ fn score_aligned_candidate_mpnn_3d_only(
         ref_residues.len(),
         ctx.exempt_initiator_met,
     );
+    acc.record_terminal_ins_events(first_q, last_q, cand_residues.len(), ref_residues.len());
     indel_bits +=
         score_terminal_mpnn_truncations(first_r, last_r, ref_residues, ctx, &mut worst_indel);
 
+    acc.unscored_positions.sort_unstable();
+    acc.unscored_positions.dedup();
     let top_defect = match (worst_indel, acc.worst_sub) {
         (Some((ip, idesc)), Some((sp, sdesc))) => Some(if ip <= sp { idesc } else { sdesc }),
         (Some((_, idesc)), None) => Some(idesc),
@@ -2527,11 +2569,17 @@ fn score_single_mpnn_batch_entry(
     };
     let scored = score_aligned_candidate_mpnn_3d_only(residues, ref_residues, &proj, entry_ctx);
     let mutated_sites = scored.mutated_sites.max(pair_id.total_mutated_positions);
-    if mutated_sites > 0 && scored.scored_sites == 0 {
+    let raw_bits = mpnn_nats_to_bits(scored.raw_mpnn_nats) + scored.indel_bits;
+    if (mutated_sites > 0 && scored.scored_sites == 0) || !raw_bits.is_finite() {
+        let status = if scored.unscored_positions.is_empty() {
+            BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier)
+        } else {
+            BatchVariantStatus::UnscoredOutsideCoverage
+        };
         return Ok(RawMpnnBatchCand {
             construct_idx: idx as u16,
             construct_label: label,
-            status: BatchVariantStatus::UnscoredOutsideCoverage,
+            status,
             mutated_sites,
             raw_bits: None,
             raw_mpnn_nats: None,
@@ -2541,7 +2589,6 @@ fn score_single_mpnn_batch_entry(
             top_defect: None,
         });
     }
-    let raw_bits = mpnn_nats_to_bits(scored.raw_mpnn_nats) + scored.indel_bits;
     let raw_mpnn_nats = (scored.mpnn_nats_finite
         && scored.raw_mpnn_nats.is_finite()
         && (mutated_sites == 0 || scored.scored_sites > 0))
@@ -2551,7 +2598,7 @@ fn score_single_mpnn_batch_entry(
         construct_label: label,
         status: BatchVariantStatus::Scored,
         mutated_sites,
-        raw_bits: raw_bits.is_finite().then_some(raw_bits),
+        raw_bits: Some(raw_bits),
         raw_mpnn_nats,
         pct_id_to_ref: pct_id,
         unscored_positions: scored.unscored_positions,
@@ -2676,11 +2723,22 @@ fn finalize_mpnn_batch_entry(
     anchor: MpnnBatchAnchor,
     site_track: Option<&PerResidue3dSiteTrack>,
 ) -> ConstructBatchRankEntry {
-    let is_scored = c.status == BatchVariantStatus::Scored;
-    let composite_score = is_scored.then_some(c.raw_bits).flatten().map(|raw| {
-        let s = raw - anchor.bits_anchor;
-        if s == 0.0 { 0.0 } else { s }
-    });
+    let mut status = c.status;
+    let composite_score = (status == BatchVariantStatus::Scored)
+        .then_some(c.raw_bits)
+        .flatten()
+        .and_then(|raw| {
+            let s = raw - anchor.bits_anchor;
+            s.is_finite().then_some(if s == 0.0 { 0.0 } else { s })
+        });
+    if status == BatchVariantStatus::Scored && composite_score.is_none() {
+        status = if c.unscored_positions.is_empty() {
+            BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier)
+        } else {
+            BatchVariantStatus::UnscoredOutsideCoverage
+        };
+    }
+    let is_scored = status == BatchVariantStatus::Scored;
     let effect_class = if is_scored && anchor.ranking_mode == BatchRankingMode::ParentAnchored {
         composite_score.map(MutationalEffectClass::from_delta_e)
     } else {
@@ -2703,7 +2761,7 @@ fn finalize_mpnn_batch_entry(
         rank: 0,
         construct_idx: c.construct_idx,
         construct_label: c.construct_label,
-        status: c.status,
+        status,
         mutated_sites: c.mutated_sites,
         composite_score,
         msa_delta_e: None,

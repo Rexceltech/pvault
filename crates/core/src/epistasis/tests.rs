@@ -5841,3 +5841,154 @@ fn w1b_bom_stripping_and_batch_empty_record_preservation() -> anyhow::Result<()>
     assert_eq!(v1_res.len(), 10);
     Ok(())
 }
+
+#[test]
+fn rm171_r1_site_context_enforces_128b_ceiling_with_overflow_suffix() {
+    use super::site_context::{
+        ConstructMutationEvent, MAX_SITE_CTX_BYTES, PerResidue3dSiteTrack, Residue3dSiteEntry,
+        ResidueBurialClass, ResidueDsspClass, Site1dFlags, SmallAsciiTag,
+        format_bounded_site_context,
+    };
+    let mut flags = Site1dFlags::EMPTY;
+    flags.set(Site1dFlags::DISULFIDE);
+    flags.set(Site1dFlags::TM);
+    flags.set(Site1dFlags::SP);
+    flags.set(Site1dFlags::IDR);
+    let max_entry = Residue3dSiteEntry {
+        burial: Some(ResidueBurialClass::Core),
+        dssp: Some(ResidueDsspClass::Helix),
+        cofactor_ccd: SmallAsciiTag::from_ascii_str("12345678"),
+        interface_partner: SmallAsciiTag::from_ascii_str("ABCDEFGH"),
+        interface_dist_tenths: 80,
+        flags,
+    };
+    let track = PerResidue3dSiteTrack {
+        entries: vec![max_entry; 200],
+    };
+    let events: Vec<ConstructMutationEvent> = (1u16..=6)
+        .map(|k| ConstructMutationEvent::DelSpan {
+            start1: k * 20,
+            end1: k * 20 + 10,
+        })
+        .collect();
+    let site = format_bounded_site_context(&track, &events).expect("annotated site");
+    assert!(
+        site.len() <= MAX_SITE_CTX_BYTES,
+        "site len {} > {MAX_SITE_CTX_BYTES}: {site}",
+        site.len()
+    );
+    assert!(
+        site.contains(";+"),
+        "expected overflow suffix ';+<rem>' when truncated under 128 B: {site}"
+    );
+}
+
+#[test]
+fn rm171_r1_mpnn_3d_only_terminal_insertion_and_nan_demotion() -> anyhow::Result<()> {
+    let ref_seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let ref_res = extract_construct_residues_clean(ref_seq);
+    let ref_to_atom: Vec<Option<usize>> = (0..ref_res.len()).map(Some).collect();
+    let mut ddg = vec![[0.0_f32; 20]; ref_res.len()];
+    // Inject a NaN at position 10 -> Alanine so a candidate hitting it fails closed (never Scored+None)
+    ddg[10][Residue::A.as_usize()] = f32::NAN;
+
+    let batch = vec![
+        format!("wt:{ref_seq}"),
+        format!("n_term_ins:GGG{ref_seq}"),
+        format!("c_term_ins:{ref_seq}GGG"),
+        format!("nan_mut:{}A{}", &ref_seq[..10], &ref_seq[11..]),
+    ];
+    let res = evaluate_mpnn_3d_only_batch(&ref_res, &ref_to_atom, &ddg, None, &batch)?;
+    let n_ins = res
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "n_term_ins")
+        .expect("n_term_ins");
+    let c_ins = res
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "c_term_ins")
+        .expect("c_term_ins");
+    let nan_row = res
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "nan_mut")
+        .expect("nan_mut");
+
+    for row in [n_ins, c_ins] {
+        assert_eq!(row.status, BatchVariantStatus::UnscoredOutsideCoverage);
+        assert!(row.composite_score.is_none());
+        assert_eq!(row.mutated_sites, 3);
+        assert!(
+            !row.unscored_positions.is_empty()
+                && row.unscored_positions.len() <= usize::from(row.mutated_sites)
+        );
+    }
+    assert_ne!(
+        nan_row.status,
+        BatchVariantStatus::Scored,
+        "non-finite MPNN score must demote out of Scored"
+    );
+    assert!(nan_row.composite_score.is_none());
+    Ok(())
+}
+
+#[test]
+fn rm171_r1_auto_anchored_batch_drops_mismatched_ref_to_mpnn_atom_frame() -> anyhow::Result<()> {
+    // 20-aa MSA centroid; construct_seqs[0] has a 6-aa N-terminal overhang (unaligned to centroid)
+    // and Auto policy resolves ParentAnchored from construct_seqs[0]. Even with a non-empty
+    // `ref_to_mpnn_atom` (from centroid frame), overhang mutations at pos 2 MUST NOT read wrong
+    // centroid-frame MPNN scores; they must land in `UnscoredOutsideCoverage`.
+    let centroid_str = "MAKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKV";
+    let centroid_res = extract_construct_residues_clean(centroid_str);
+    let table = build_cropped_dms_test_table(&centroid_res);
+    let full_centroid: String = table
+        .centroid_residues
+        .iter()
+        .map(|r| r.to_char())
+        .collect();
+    let centroid_to_atom: Vec<Option<usize>> =
+        (0..table.centroid_residues.len()).map(Some).collect();
+    let ddg = vec![[-5.0_f32; 20]; table.centroid_residues.len()];
+    let rel = vec![SiteFusionReliability::NEUTRAL; table.centroid_residues.len()];
+    let mpnn_ctx = BatchMpnnContext {
+        col_to_mpnn_atom: &centroid_to_atom,
+        ref_to_mpnn_atom: Some(&centroid_to_atom),
+        ddg_log_odds: &ddg,
+        scale: build_a3_test_scale(64.0, 0.9, 1.0),
+        atom_reliability: Some(&rel),
+        model_label: Some("protein_mpnn_test"),
+    };
+    let anchor_seq = format!("GGGGGG{full_centroid}");
+    let mut overhang_mut = anchor_seq.clone().into_bytes();
+    overhang_mut[1] = b'P';
+    let seqs = vec![
+        format!("c0:{anchor_seq}"),
+        format!(
+            "c1_overhang:{}",
+            String::from_utf8(overhang_mut).expect("ascii")
+        ),
+    ];
+    let res = table.evaluate_construct_batch_with_options(
+        &seqs,
+        BatchEvalOptions {
+            parent_policy: BatchParentPolicy::Auto,
+            mpnn_context: Some(mpnn_ctx),
+            ..BatchEvalOptions::default()
+        },
+    )?;
+    assert_eq!(res.meta.ranking_mode, BatchRankingMode::ParentAnchored);
+    let c1 = res
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "c1_overhang")
+        .expect("c1_overhang");
+    assert_eq!(
+        c1.status,
+        BatchVariantStatus::UnscoredOutsideCoverage,
+        "unexpected c1 row: {c1:?}"
+    );
+    assert!(c1.composite_score.is_none());
+    assert!(c1.mpnn_3d_delta_e.is_none());
+    Ok(())
+}
