@@ -1741,7 +1741,6 @@ impl PreparedBatchEvaluator<'_> {
                 auto_anchor_cand_idx,
                 parent_frame: parent_frame.as_ref(),
                 mpnn_context: rank_mpnn_context,
-                has_indel_3d: self.indel_3d_context.is_some(),
                 site_track: rank_site_track,
             },
         );
@@ -6136,7 +6135,6 @@ struct BatchRankBuildCtx<'a> {
     auto_anchor_cand_idx: Option<usize>,
     parent_frame: Option<&'a ParentConstructFrame<'a>>,
     mpnn_context: Option<BatchMpnnContext<'a>>,
-    has_indel_3d: bool,
     site_track: Option<&'a PerResidue3dSiteTrack>,
 }
 
@@ -6231,7 +6229,6 @@ fn build_parent_anchored_entry(
         },
         frame,
         ctx.mpnn_context,
-        ctx.has_indel_3d,
     );
     if diff.mutated_sites > 0 && diff.s_msa_count == 0 && diff.s_3d_count == 0 {
         return unscored_batch_rank_entry(

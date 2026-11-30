@@ -2170,39 +2170,6 @@ fn score_mpnn_internal_gap(
     pen_total
 }
 
-fn record_mpnn_gap_events(
-    prev: (usize, usize),
-    curr: (usize, usize),
-    events: &mut Vec<ConstructMutationEvent>,
-    mutated_sites: &mut u16,
-    scored_sites: &mut u16,
-) {
-    let (prev_q, prev_r) = prev;
-    let (q_idx, r_idx) = curr;
-    if r_idx > prev_r + 1 {
-        let del_len = u16::try_from(r_idx - (prev_r + 1)).unwrap_or(u16::MAX);
-        *mutated_sites = mutated_sites.saturating_add(del_len);
-        *scored_sites = scored_sites.saturating_add(del_len);
-        if let (Ok(s1), Ok(e1)) = (u16::try_from(prev_r + 2), u16::try_from(r_idx)) {
-            events.push(ConstructMutationEvent::DelSpan {
-                start1: s1,
-                end1: e1,
-            });
-        }
-    }
-    if q_idx > prev_q + 1 {
-        let ins_len = u16::try_from(q_idx - (prev_q + 1)).unwrap_or(u16::MAX);
-        *mutated_sites = mutated_sites.saturating_add(ins_len);
-        *scored_sites = scored_sites.saturating_add(ins_len);
-        if let Ok(anchor1) = u16::try_from(prev_r + 1) {
-            events.push(ConstructMutationEvent::InsJunction {
-                after_pos1: anchor1,
-                inserted_len: ins_len,
-            });
-        }
-    }
-}
-
 #[derive(Default)]
 struct Mpnn3dSubAccum {
     raw_mpnn_nats: f32,
@@ -2278,37 +2245,78 @@ impl Mpnn3dSubAccum {
         }
     }
 
+    fn record_del_range(
+        &mut self,
+        start_r: usize,
+        end_r: usize,
+        ref_to_mpnn_atom: &[Option<usize>],
+    ) {
+        if end_r <= start_r {
+            return;
+        }
+        let del_len = u16::try_from(end_r - start_r).unwrap_or(u16::MAX);
+        self.mutated_sites = self.mutated_sites.saturating_add(del_len);
+        if let (Ok(s1), Ok(e1)) = (u16::try_from(start_r + 1), u16::try_from(end_r)) {
+            self.events.push(ConstructMutationEvent::DelSpan {
+                start1: s1,
+                end1: e1,
+            });
+        }
+        let any_modeled =
+            (start_r..end_r).any(|r| ref_to_mpnn_atom.get(r).copied().flatten().is_some());
+        if any_modeled {
+            self.scored_sites = self.scored_sites.saturating_add(del_len);
+        } else {
+            for r in start_r..end_r {
+                if let Some(pos1) = u16::try_from(r + 1).ok().and_then(ConstructPos1::new) {
+                    self.unscored_positions.push(pos1);
+                }
+            }
+        }
+    }
+
+    fn record_gap_events(
+        &mut self,
+        prev: (usize, usize),
+        curr: (usize, usize),
+        ref_to_mpnn_atom: &[Option<usize>],
+    ) {
+        let (prev_q, prev_r) = prev;
+        let (q_idx, r_idx) = curr;
+        if r_idx > prev_r + 1 {
+            self.record_del_range(prev_r + 1, r_idx, ref_to_mpnn_atom);
+        }
+        if q_idx > prev_q + 1 {
+            let ins_len = u16::try_from(q_idx - (prev_q + 1)).unwrap_or(u16::MAX);
+            self.mutated_sites = self.mutated_sites.saturating_add(ins_len);
+            self.scored_sites = self.scored_sites.saturating_add(ins_len);
+            if let Ok(anchor1) = u16::try_from(prev_r + 1) {
+                self.events.push(ConstructMutationEvent::InsJunction {
+                    after_pos1: anchor1,
+                    inserted_len: ins_len,
+                });
+            }
+        }
+    }
+
     fn record_terminal_del_events(
         &mut self,
         first_r: Option<usize>,
         last_r: Option<usize>,
         ref_len: usize,
         exempt_initiator_met: bool,
+        ref_to_mpnn_atom: &[Option<usize>],
     ) {
         if let Some(f_r) = first_r
             && f_r > 0
             && !(exempt_initiator_met && f_r == 1)
         {
-            let del_len = u16::try_from(f_r).unwrap_or(u16::MAX);
-            self.mutated_sites = self.mutated_sites.saturating_add(del_len);
-            self.scored_sites = self.scored_sites.saturating_add(del_len);
-            self.events.push(ConstructMutationEvent::DelSpan {
-                start1: 1,
-                end1: del_len,
-            });
+            self.record_del_range(0, f_r, ref_to_mpnn_atom);
         }
         if let Some(l_r) = last_r
             && l_r + 1 < ref_len
         {
-            let del_len = u16::try_from(ref_len - (l_r + 1)).unwrap_or(u16::MAX);
-            self.mutated_sites = self.mutated_sites.saturating_add(del_len);
-            self.scored_sites = self.scored_sites.saturating_add(del_len);
-            if let (Ok(s1), Ok(e1)) = (u16::try_from(l_r + 2), u16::try_from(ref_len)) {
-                self.events.push(ConstructMutationEvent::DelSpan {
-                    start1: s1,
-                    end1: e1,
-                });
-            }
+            self.record_del_range(l_r + 1, ref_len, ref_to_mpnn_atom);
         }
     }
 
@@ -2375,13 +2383,7 @@ fn score_aligned_candidate_mpnn_3d_only(
         last_q = Some(q_idx);
 
         if let Some(prev_pair) = prev {
-            record_mpnn_gap_events(
-                prev_pair,
-                (q_idx, r_idx),
-                &mut acc.events,
-                &mut acc.mutated_sites,
-                &mut acc.scored_sites,
-            );
+            acc.record_gap_events(prev_pair, (q_idx, r_idx), ctx.ref_to_mpnn_atom);
             indel_bits += score_mpnn_internal_gap(
                 prev_pair,
                 (q_idx, r_idx),
@@ -2403,6 +2405,7 @@ fn score_aligned_candidate_mpnn_3d_only(
         last_r,
         ref_residues.len(),
         ctx.exempt_initiator_met,
+        ctx.ref_to_mpnn_atom,
     );
     acc.record_terminal_ins_events(first_q, last_q, cand_residues.len(), ref_residues.len());
     indel_bits +=

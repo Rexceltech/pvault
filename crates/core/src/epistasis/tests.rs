@@ -5992,3 +5992,139 @@ fn rm171_r1_auto_anchored_batch_drops_mismatched_ref_to_mpnn_atom_frame() -> any
     assert!(c1.mpnn_3d_delta_e.is_none());
     Ok(())
 }
+
+#[test]
+fn rm171_r2_overhang_indels_with_indel_3d_and_terminal_insertions_abstain() -> anyhow::Result<()> {
+    let core_str = "MAKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKV";
+    let core_res = extract_construct_residues_clean(core_str);
+    let table = build_cropped_dms_test_table(&core_res);
+    let full_centroid: String = table
+        .centroid_residues
+        .iter()
+        .map(|r| r.to_char())
+        .collect();
+    let c_len = table.centroid_residues.len();
+
+    // 1. Parent with an 8-aa C-terminal overhang strictly outside the MSA centroid, WITH active
+    //    `indel_3d_context: Some(...)` (`has_indel_3d == true`). Both an overhang deletion and an
+    //    overhang insertion MUST abstain (`UnscoredOutsideCoverage`, `composite_score: None`,
+    //    `msa_delta_e: None`, `top_defect: None`, non-empty `unscored_positions`).
+    let parent_with_overhang = format!("{full_centroid}PPPPPPPP");
+    let parent_res = extract_construct_residues_clean(&parent_with_overhang);
+    let col_to_atom: Vec<Option<usize>> = (0..c_len).map(Some).collect();
+    let indel_sites: Vec<super::indel_3d::Indel3dAtomSite> = (0..c_len)
+        .map(|i| super::indel_3d::Indel3dAtomSite {
+            ca_xyz: [(i as f32) * 3.8, 0.0, 0.0],
+            chain_seg_id: 0,
+            reliability: SiteFusionReliability::NEUTRAL,
+            ss_class: super::indel_3d::IndelSsClass::CoilLoop,
+            mpnn_info_unit: super::OptionalUnitQ8::NONE,
+        })
+        .collect();
+    let indel_ctx = super::indel_3d::Indel3dContext {
+        sites: &indel_sites,
+        col_to_atom: &col_to_atom,
+        msa_context: MsaFusionContext::new_sanitized(64.0, 0.9),
+    };
+    let overhang_del = format!("{full_centroid}PPPPP");
+    let overhang_ins = format!("{full_centroid}PPPPGGGPPPP");
+    let seqs_overhang = vec![
+        format!("del_oh:{overhang_del}"),
+        format!("ins_oh:{overhang_ins}"),
+    ];
+    let res_oh = table.evaluate_construct_batch_with_options(
+        &seqs_overhang,
+        BatchEvalOptions {
+            parent_policy: BatchParentPolicy::ForcedVariantParent(&parent_res),
+            indel_3d_context: Some(indel_ctx),
+            ..BatchEvalOptions::default()
+        },
+    )?;
+    for lbl in ["del_oh", "ins_oh"] {
+        let row = res_oh
+            .entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect(lbl);
+        assert_eq!(
+            row.status,
+            BatchVariantStatus::UnscoredOutsideCoverage,
+            "{lbl} must abstain even with indel_3d_context active: {row:?}"
+        );
+        assert!(row.composite_score.is_none());
+        assert!(row.msa_delta_e.is_none());
+        assert!(row.top_defect.is_none());
+        assert!(!row.unscored_positions.is_empty());
+    }
+
+    // 2. Parent whose termini ARE MSA-aligned (`full_centroid`): N-/C-terminal insertions are
+    //    never scored by MSA HMM or 3D indel scorers and MUST yield `UnscoredOutsideCoverage`.
+    let aligned_parent_res = extract_construct_residues_clean(&full_centroid);
+    let seqs_term_ins = vec![
+        format!("n_ins:GGG{full_centroid}"),
+        format!("c_ins:{full_centroid}GGG"),
+    ];
+    let res_term = table.evaluate_construct_batch_with_options(
+        &seqs_term_ins,
+        BatchEvalOptions {
+            parent_policy: BatchParentPolicy::ForcedVariantParent(&aligned_parent_res),
+            indel_3d_context: Some(indel_ctx),
+            ..BatchEvalOptions::default()
+        },
+    )?;
+    for lbl in ["n_ins", "c_ins"] {
+        let row = res_term
+            .entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect(lbl);
+        assert_eq!(
+            row.status,
+            BatchVariantStatus::UnscoredOutsideCoverage,
+            "{lbl} terminal insertion must abstain: {row:?}"
+        );
+        assert!(row.composite_score.is_none());
+        assert!(row.msa_delta_e.is_none());
+        assert!(row.top_defect.is_none());
+        assert!(!row.unscored_positions.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn rm171_r2_mpnn_3d_only_unmodeled_deletion_abstains() -> anyhow::Result<()> {
+    let ref_seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let ref_res = extract_construct_residues_clean(ref_seq);
+    // Positions 0..5 (N-term) and 18..21 (internal loop) are unmodeled (`None`).
+    let mut ref_to_atom: Vec<Option<usize>> = (0..ref_res.len()).map(Some).collect();
+    for slot in &mut ref_to_atom[0..5] {
+        *slot = None;
+    }
+    for slot in &mut ref_to_atom[18..21] {
+        *slot = None;
+    }
+    let ddg = vec![[-1.0_f32; 20]; ref_res.len()];
+
+    let batch = vec![
+        format!("wt:{ref_seq}"),
+        format!("del_unmodeled_nterm:{}", &ref_seq[3..]),
+        format!("del_unmodeled_loop:{}{}", &ref_seq[..18], &ref_seq[21..]),
+    ];
+    let res = evaluate_mpnn_3d_only_batch(&ref_res, &ref_to_atom, &ddg, None, &batch)?;
+    for lbl in ["del_unmodeled_nterm", "del_unmodeled_loop"] {
+        let row = res
+            .entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect(lbl);
+        assert_eq!(
+            row.status,
+            BatchVariantStatus::UnscoredOutsideCoverage,
+            "{lbl} must abstain when all deleted residues are unmodeled: {row:?}"
+        );
+        assert!(row.composite_score.is_none());
+        assert!(row.mpnn_3d_delta_e.is_none());
+        assert_eq!(row.unscored_positions.len(), 3);
+    }
+    Ok(())
+}
