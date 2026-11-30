@@ -6,7 +6,7 @@ use super::construct_wire::{
     compact_dna_edits_for_inline_budget, compact_dna_report_for_inline_budget,
     evaluate_inline_or_spill, maybe_register_audit_handle, report_has_evidence_terms,
     serialize_normalized_audit_json, strip_evidence_terms_for_inline_budget,
-    write_atomic_audit_report_file,
+    strip_exact_mass_for_inline_budget, write_atomic_audit_report_file,
 };
 use crate::McpServer;
 use crate::compaction::{MAX_MCP_CONSTRUCT_AUDIT_BYTES, wrap_lossless_tool_call_response};
@@ -831,7 +831,8 @@ fn try_stage1_and_stage2_inline_compaction(
     // Stage-1 (`INV-5.1` / `RM-128` Phase 2B): strip `evidence_terms` FIRST while keeping every
     // issue and calibrated `posterior_probability` intact inline. Full `evidence_terms` stay 100%
     // intact in the spilled report and `pvault://audit/@a_xxxx/{issues,post_crop}` drill-down.
-    if strip_evidence_terms_for_inline_budget(&mut compacted.report) > 0 {
+    let evidence_stripped = strip_evidence_terms_for_inline_budget(&mut compacted.report) > 0;
+    if evidence_stripped {
         let (stage1_val, _) = serialize_normalized_audit_json(&compacted)?;
         if wrap_lossless_tool_call_response(
             req_id.clone(),
@@ -893,6 +894,57 @@ fn try_stage1_and_stage2_inline_compaction(
                 compact_val,
             )));
         }
+    }
+
+    // Stage-3 (`INV-EXACT-MASS-MCP-BUDGET-2`, `INV-5.1`): strip `chains[].exact_mass` only if
+    // Stage-1 and Stage-2a/2b still exceed budget, before degrading to `< 8,192 B` ExecutiveSummary.
+    try_stage3_exact_mass_inline_compaction(&mut compacted, has_dna, evidence_stripped, req_id)
+}
+
+fn try_stage3_exact_mass_inline_compaction(
+    compacted: &mut McpAuditInlineResponse,
+    has_dna: bool,
+    evidence_stripped: bool,
+    req_id: &Value,
+) -> anyhow::Result<Option<ConstructAuditWirePayload>> {
+    if strip_exact_mass_for_inline_budget(&mut compacted.report) == 0 {
+        return Ok(None);
+    }
+    let (stage3_val, _) = serialize_normalized_audit_json(compacted)?;
+    if has_dna {
+        if wrap_lossless_tool_call_response(
+            req_id.clone(),
+            stage3_val.clone(),
+            MAX_MCP_DNA_INLINE_BYTES,
+        )?
+        .is_some()
+        {
+            return Ok(Some(ConstructAuditWirePayload::InlineDnaBounded(
+                stage3_val,
+            )));
+        }
+        return Ok(None);
+    }
+    if evidence_stripped
+        && wrap_lossless_tool_call_response(
+            req_id.clone(),
+            stage3_val.clone(),
+            MAX_MCP_EVIDENCE_INLINE_BYTES,
+        )?
+        .is_some()
+    {
+        return Ok(Some(ConstructAuditWirePayload::InlineEvidenceTrimmed(
+            stage3_val,
+        )));
+    }
+    if wrap_lossless_tool_call_response(
+        req_id.clone(),
+        stage3_val.clone(),
+        MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+    )?
+    .is_some()
+    {
+        return Ok(Some(ConstructAuditWirePayload::Inline(stage3_val)));
     }
     Ok(None)
 }

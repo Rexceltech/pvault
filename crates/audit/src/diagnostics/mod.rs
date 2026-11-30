@@ -262,6 +262,7 @@ pub(super) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> Ch
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: None,
+        exact_mass: None,
         buffer_audit: None,
         cropped_buffer_audit: None,
         boundary_cap_audit: None,

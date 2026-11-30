@@ -1853,6 +1853,9 @@ pub struct Mpnn3dOnlyOptions<'a> {
     pub indel_3d_sites: Option<&'a [Indel3dAtomSite]>,
     pub atom_reliability: Option<&'a [SiteFusionReliability]>,
     pub site_track: Option<&'a PerResidue3dSiteTrack>,
+    /// Optional expressed parent sequence for `RM-136` `delta_mass_da` when `ref_residues` is
+    /// a cleaved cargo or truncated 3D template.
+    pub expressed_parent_residues: Option<&'a [Residue]>,
     pub model_label: Option<&'a str>,
     pub invalid_entry_indices: &'a [usize],
 }
@@ -2223,12 +2226,12 @@ impl Mpnn3dSubAccum {
             self.events.push(ConstructMutationEvent::Sub { pos1 });
         }
         let mut site_scored = false;
-        if canonical_aa_index(ref_aa).is_some()
+        if let Some(ref_idx) = canonical_aa_index(ref_aa)
             && let Some(alt_idx) = canonical_aa_index(q_aa)
             && let Some(atom_idx) = ctx.ref_to_mpnn_atom.get(r_idx).copied().flatten()
             && let Some(row) = ctx.mpnn_ddg_nats.get(atom_idx)
         {
-            let ddg = row[alt_idx];
+            let ddg = row[alt_idx] - row[ref_idx];
             let site_rel = ctx
                 .atom_reliability
                 .and_then(|rel| rel.get(atom_idx).copied())
@@ -2507,6 +2510,7 @@ struct RawMpnnBatchCand {
     mutated_sites: u16,
     raw_bits: Option<f32>,
     raw_mpnn_nats: Option<f32>,
+    raw_mono_da: Option<f64>,
     pct_id_to_ref: f32,
     unscored_positions: Vec<ConstructPos1>,
     events: Vec<ConstructMutationEvent>,
@@ -2527,6 +2531,7 @@ fn mpnn_outlier_cand(
         mutated_sites,
         raw_bits: None,
         raw_mpnn_nats: None,
+        raw_mono_da: None,
         pct_id_to_ref,
         unscored_positions: Vec::new(),
         events: Vec::new(),
@@ -2574,6 +2579,8 @@ fn score_single_mpnn_batch_entry(
             0.0,
         ));
     }
+    let raw_mono_da = crate::biophysics::ElementalFormula::from_residues(&residues)
+        .map(crate::biophysics::ElementalFormula::monoisotopic_mass_da);
     let stripped = super::strip_non_homologous_terminal_cassette_detailed(&residues, ref_residues);
     let residues = stripped.slice;
     let pair_id = compute_pairwise_indel_consistent_identity(residues, ref_residues);
@@ -2612,6 +2619,7 @@ fn score_single_mpnn_batch_entry(
             mutated_sites,
             raw_bits: None,
             raw_mpnn_nats: None,
+            raw_mono_da,
             pct_id_to_ref: pct_id,
             unscored_positions: scored.unscored_positions,
             events: Vec::new(),
@@ -2629,6 +2637,7 @@ fn score_single_mpnn_batch_entry(
         mutated_sites,
         raw_bits: Some(raw_bits),
         raw_mpnn_nats,
+        raw_mono_da,
         pct_id_to_ref: pct_id,
         unscored_positions: scored.unscored_positions,
         events: scored.events,
@@ -2751,6 +2760,7 @@ fn finalize_mpnn_batch_entry(
     c: RawMpnnBatchCand,
     anchor: MpnnBatchAnchor,
     site_track: Option<&PerResidue3dSiteTrack>,
+    expressed_parent_mono_da: Option<f64>,
 ) -> ConstructBatchRankEntry {
     let mut status = c.status;
     let composite_score = (status == BatchVariantStatus::Scored)
@@ -2786,6 +2796,14 @@ fn finalize_mpnn_batch_entry(
     } else {
         None
     };
+    let delta_mass_da =
+        if anchor.ranking_mode == BatchRankingMode::ParentAnchored && !status.is_outlier() {
+            c.raw_mono_da
+                .zip(expressed_parent_mono_da)
+                .map(|(cm, pm)| crate::biophysics::round_mass_da_4dp(cm - pm))
+        } else {
+            None
+        };
     ConstructBatchRankEntry {
         rank: 0,
         construct_idx: c.construct_idx,
@@ -2801,6 +2819,7 @@ fn finalize_mpnn_batch_entry(
         unscored_positions: c.unscored_positions,
         top_defect: if is_scored { c.top_defect } else { None },
         site,
+        delta_mass_da,
     }
 }
 
@@ -2852,9 +2871,17 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
     }
 
     let anchor = resolve_mpnn_batch_mode_and_anchor(&raw_cands);
+    let expressed_parent_mono_da = if anchor.ranking_mode == BatchRankingMode::ParentAnchored {
+        crate::biophysics::ElementalFormula::from_residues(
+            opts.expressed_parent_residues.unwrap_or(ref_residues),
+        )
+        .map(crate::biophysics::ElementalFormula::monoisotopic_mass_da)
+    } else {
+        None
+    };
     let mut entries: Vec<ConstructBatchRankEntry> = raw_cands
         .into_iter()
-        .map(|c| finalize_mpnn_batch_entry(c, anchor, opts.site_track))
+        .map(|c| finalize_mpnn_batch_entry(c, anchor, opts.site_track, expressed_parent_mono_da))
         .collect();
 
     entries.sort_by(|a, b| {
@@ -2992,11 +3019,15 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_extra_locks(
             continue;
         }
         let ref_char = ref_aa.to_char();
+        let ref_ddg = row[ref_aa.as_usize()];
+        if !ref_ddg.is_finite() {
+            continue;
+        }
         for &cand_aa in &Residue::ALL[..20] {
             if cand_aa == ref_aa {
                 continue;
             }
-            let ddg = row[cand_aa.as_usize()];
+            let ddg = row[cand_aa.as_usize()] - ref_ddg;
             if !ddg.is_finite() {
                 continue;
             }

@@ -28,6 +28,10 @@ mod terminal_arch;
 mod variants;
 
 #[cfg(test)]
+mod proptest_dna_roundtrip;
+#[cfg(test)]
+mod proptest_frames_multimer;
+#[cfg(test)]
 mod proptest_metamorphic;
 #[cfg(test)]
 mod tests;
@@ -2213,6 +2217,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             .map(|p| p.residues.as_slice());
         let explicit_primary_cargo = primary_parent_ref
             .or_else(|| primary_prepared.map(|p| p.cargo_chain.residues.as_slice()));
+        let expressed_primary_ref = primary_parent_ref
+            .or_else(|| primary_prepared.map(|p| p.expressed_chain.residues.as_slice()));
         let batch_ref_matches_primary_cargo = input.seeded_from_parent
             || primary_parent_ref.is_none()
             || primary_prepared
@@ -2262,6 +2268,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut outcome = Self::evaluate_optional_batch_and_dms_with_cofactor_locks(
             BatchDmsResidues {
                 batch_ref: explicit_primary_cargo,
+                expressed_batch_ref: expressed_primary_ref,
                 dms_frame,
                 parent_folded_core_cargo_span,
                 site_track: batch_site_track.as_ref(),

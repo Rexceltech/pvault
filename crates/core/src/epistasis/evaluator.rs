@@ -320,6 +320,9 @@ pub struct BatchEvalOptions<'a> {
     pub indel_3d_context: Option<Indel3dContext<'a>>,
     pub parent_folded_core_cols: Option<(usize, usize)>,
     pub site_track: Option<&'a PerResidue3dSiteTrack>,
+    /// Optional expressed parent sequence used strictly for `RM-136` `delta_mass_da` when the
+    /// scoring parent in `parent_policy` is a cleaved cargo or cropped core.
+    pub expressed_parent_residues: Option<&'a [Residue]>,
     pub invalid_entry_indices: &'a [usize],
 }
 
@@ -356,6 +359,9 @@ pub struct ConstructBatchRankEntry {
     /// Bounded `RM-171` 3D/1D site context (`<= 4` sites; strictly `None` on Mode 2, WT, or non-`Scored`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// Exact `f64` neutral monoisotopic mass shift (`cand - expressed_parent`) in Daltons (`RM-136`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_mass_da: Option<f64>,
 }
 
 /// Coordinate frame of a [`WindowedDmsReport`] (`INV-DMS-FRAME-PARITY-1`).
@@ -1602,6 +1608,7 @@ pub struct PreparedBatchEvaluator<'a> {
     indel_3d_context: Option<Indel3dContext<'a>>,
     hoisted_mpnn_coeffs: Option<Vec<Option<SiteFusionBaseline>>>,
     site_track: Option<&'a PerResidue3dSiteTrack>,
+    expressed_parent_residues: Option<&'a [Residue]>,
     invalid_entry_indices: &'a [usize],
     initiator_col: usize,
     ref_initiator_aa: Option<Residue>,
@@ -1732,6 +1739,19 @@ impl PreparedBatchEvaluator<'_> {
         } else {
             (self.mpnn_context, self.site_track)
         };
+        let expressed_parent_mono_da = if ranking_mode == BatchRankingMode::ParentAnchored {
+            let parent_slice = if auto_anchor_raw_owned.is_some() {
+                auto_anchor_raw_owned.as_deref()
+            } else {
+                self.expressed_parent_residues.or(self.parent_raw_residues)
+            };
+            parent_slice.and_then(|res| {
+                crate::biophysics::ElementalFormula::from_residues(res)
+                    .map(crate::biophysics::ElementalFormula::monoisotopic_mass_da)
+            })
+        } else {
+            None
+        };
         let mut entries = build_ranked_batch_entries(
             self.table,
             raw_candidates,
@@ -1742,6 +1762,7 @@ impl PreparedBatchEvaluator<'_> {
                 parent_frame: parent_frame.as_ref(),
                 mpnn_context: rank_mpnn_context,
                 site_track: rank_site_track,
+                expressed_parent_mono_da,
             },
         );
         sort_and_rank_batch_entries(&mut entries);
@@ -3398,6 +3419,7 @@ impl HoistedClusterEpistasisTable {
             indel_3d_context: opts.indel_3d_context,
             hoisted_mpnn_coeffs,
             site_track: opts.site_track,
+            expressed_parent_residues: opts.expressed_parent_residues,
             invalid_entry_indices: opts.invalid_entry_indices,
             initiator_col,
             ref_initiator_aa,
@@ -5076,8 +5098,11 @@ impl HoistedClusterEpistasisTable {
                     let raw_indep = cand_indep - ref_indep;
                     let raw_epi = cand_epi - ref_epi;
                     let (composite_score, mpnn_3d_delta_e) = match mpnn_col {
-                        Some(col) if col.row[cand_aa.as_usize()].is_finite() => {
-                            let ddg = col.row[cand_aa.as_usize()];
+                        Some(col)
+                            if col.row[cand_aa.as_usize()].is_finite()
+                                && col.row[ref_aa.as_usize()].is_finite() =>
+                        {
+                            let ddg = col.row[cand_aa.as_usize()] - col.row[ref_aa.as_usize()];
                             let terms = col.scale.asymmetric_terms_from_baseline(
                                 col.baseline,
                                 raw_indep,
@@ -5119,7 +5144,10 @@ impl HoistedClusterEpistasisTable {
                     if cand_aa == ref_aa {
                         continue;
                     }
-                    let ddg = row[cand_aa.as_usize()];
+                    let ddg = row[cand_aa.as_usize()] - row[ref_aa.as_usize()];
+                    if !ddg.is_finite() {
+                        continue;
+                    }
                     let Some(composite_score) =
                         mpnn.scale.combine_3d_only_overhang_site(ddg, site_rel)
                     else {
@@ -5217,11 +5245,12 @@ impl HoistedClusterEpistasisTable {
         raw_indep: f32,
         raw_epi: f32,
         mpnn_col: Option<DmsMpnnColumn<'_>>,
+        ref_idx: usize,
         aa_idx: usize,
     ) -> f32 {
         match mpnn_col {
-            Some(col) if col.row[aa_idx].is_finite() => {
-                let ddg = col.row[aa_idx];
+            Some(col) if col.row[aa_idx].is_finite() && col.row[ref_idx].is_finite() => {
+                let ddg = col.row[aa_idx] - col.row[ref_idx];
                 let terms =
                     col.scale
                         .asymmetric_terms_from_baseline(col.baseline, raw_indep, raw_epi, ddg);
@@ -5294,6 +5323,7 @@ impl HoistedClusterEpistasisTable {
                 cand_indep_b - b_ctx.base_indep_b,
                 cand_epi_b - b_ctx.base_epi_b,
                 b_ctx.mpnn_col_b,
+                b_ctx.ref_b_idx,
                 b_idx,
             );
             doubles.push(build_dms_double_mutant_entry(
@@ -5386,6 +5416,7 @@ impl HoistedClusterEpistasisTable {
                 cand_indep_a - base_indep_a,
                 cand_epi_a - base_epi_a,
                 mpnn_col_a,
+                ref_a_idx,
                 a_idx,
             );
             evaluated = evaluated.saturating_add(self.sweep_coupled_pair_mut_b(
@@ -6136,6 +6167,20 @@ struct BatchRankBuildCtx<'a> {
     parent_frame: Option<&'a ParentConstructFrame<'a>>,
     mpnn_context: Option<BatchMpnnContext<'a>>,
     site_track: Option<&'a PerResidue3dSiteTrack>,
+    expressed_parent_mono_da: Option<f64>,
+}
+
+#[inline]
+fn compute_cand_delta_mass_da(
+    cand_raw: &[Residue],
+    expressed_parent_mono_da: Option<f64>,
+) -> Option<f64> {
+    let parent_mono = expressed_parent_mono_da?;
+    let cand_mono =
+        crate::biophysics::ElementalFormula::from_residues(cand_raw)?.monoisotopic_mass_da();
+    Some(crate::biophysics::round_mass_da_4dp(
+        cand_mono - parent_mono,
+    ))
 }
 
 fn unscored_batch_rank_entry(
@@ -6145,6 +6190,7 @@ fn unscored_batch_rank_entry(
     mutated_sites: u16,
     ultraconserved_violations: u16,
     unscored_positions: Vec<ConstructPos1>,
+    delta_mass_da: Option<f64>,
 ) -> ConstructBatchRankEntry {
     ConstructBatchRankEntry {
         rank: 0,
@@ -6161,6 +6207,7 @@ fn unscored_batch_rank_entry(
         unscored_positions,
         top_defect: None,
         site: None,
+        delta_mass_da,
     }
 }
 
@@ -6234,6 +6281,8 @@ fn build_parent_anchored_entry(
         frame,
         ctx.mpnn_context,
     );
+    let delta_mass_da =
+        compute_cand_delta_mass_da(&cand.raw_residues, ctx.expressed_parent_mono_da);
     if diff.mutated_sites > 0 && diff.s_msa_count == 0 && diff.s_3d_count == 0 {
         return unscored_batch_rank_entry(
             cand.construct_idx,
@@ -6242,6 +6291,7 @@ fn build_parent_anchored_entry(
             diff.mutated_sites,
             0,
             diff.unscored_positions,
+            delta_mass_da,
         );
     }
 
@@ -6260,6 +6310,7 @@ fn build_parent_anchored_entry(
             diff.mutated_sites,
             cand.ultraconserved_violations,
             diff.unscored_positions,
+            (!status.is_outlier()).then_some(delta_mass_da).flatten(),
         );
     };
     let effect_class = Some(MutationalEffectClass::from_delta_e(composite_score));
@@ -6285,6 +6336,7 @@ fn build_parent_anchored_entry(
         unscored_positions: diff.unscored_positions,
         top_defect: diff.top_defect,
         site,
+        delta_mass_da,
     }
 }
 
@@ -6312,6 +6364,7 @@ fn build_ranked_batch_entries(
                     unscored_positions: Vec::new(),
                     top_defect: None,
                     site: None,
+                    delta_mass_da: None,
                 };
             }
             if ctx.ranking_mode == BatchRankingMode::ParentAnchored
@@ -6348,6 +6401,7 @@ fn build_ranked_batch_entries(
                     unscored_positions: Vec::new(),
                     top_defect: None,
                     site: None,
+                    delta_mass_da: None,
                 };
             }
             let mpnn_3d_delta_e = subtract_finite_mpnn_nats(cand.mpnn_raw_nats, anc_mpnn);
@@ -6362,6 +6416,11 @@ fn build_ranked_batch_entries(
             } else {
                 cand.top_defect
             };
+            let delta_mass_da = (ctx.ranking_mode == BatchRankingMode::ParentAnchored)
+                .then(|| {
+                    compute_cand_delta_mass_da(&cand.raw_residues, ctx.expressed_parent_mono_da)
+                })
+                .flatten();
             ConstructBatchRankEntry {
                 rank: 0,
                 construct_idx: cand.construct_idx,
@@ -6377,6 +6436,7 @@ fn build_ranked_batch_entries(
                 unscored_positions: Vec::new(),
                 top_defect,
                 site: None,
+                delta_mass_da,
             }
         })
         .collect()

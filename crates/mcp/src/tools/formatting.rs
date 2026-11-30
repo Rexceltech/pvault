@@ -635,6 +635,9 @@ pub(super) fn format_lookup_record_inline(
     }
     if mask.has_biophysics() {
         map.insert("biophysics".to_owned(), json!(rec.biophysics));
+        if let Some(em) = rec.exact_mass {
+            map.insert("exact_mass".to_owned(), json!(em));
+        }
     }
     if mask.has_motifs() {
         let mut compact_motifs = Vec::with_capacity(8);

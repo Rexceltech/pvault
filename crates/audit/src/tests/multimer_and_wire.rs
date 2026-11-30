@@ -145,6 +145,8 @@ fn make_variant(id: &str, pi: f32, z: f32) -> SynthesizedConstructVariantDto {
         mutation_count: 0,
         predicted_delta_sap_8a: 0.0,
         mw_da: 14_000.0,
+        monoisotopic_mw_da: None,
+        delta_mw_da: None,
         isoelectric_point: pi,
         net_charge_ph74: z,
         gravy: -0.3,
@@ -4075,6 +4077,7 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
     let out = AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
         crate::chain_eval::BatchDmsResidues {
             batch_ref: Some(&seq),
+            expressed_batch_ref: Some(&seq),
             dms_frame: Some(crate::chain_eval::DmsConstructFrame {
                 expressed_len: seq.len(),
                 cargo_residues: &seq,
@@ -4118,6 +4121,7 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
     let err = AuditSvc::<LocalMmapStorage>::evaluate_optional_batch_and_dms(
         crate::chain_eval::BatchDmsResidues {
             batch_ref: None,
+            expressed_batch_ref: None,
             dms_frame: None,
             parent_folded_core_cargo_span: None,
             invalid_entry_indices: &[],

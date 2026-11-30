@@ -1048,6 +1048,67 @@ fn build_dssp_ctx_and_upgrade_raw_boundary_caps<'a>(
     Some(ctx)
 }
 
+fn compute_chain_exact_mass_profile(
+    expressed_residues: &[Residue],
+    expressed_cys_count: u16,
+    cleavage_profile: &CleavageMatureProfileDto,
+    surface_audit: Option<&ChainSurfaceAuditDto>,
+) -> Option<pvault_core::biophysics::ConstructExactMassProfileDto> {
+    let has_cleavage =
+        cleavage_profile.cleavage_pos.is_some() || cleavage_profile.c_cleavage_pos.is_some();
+    let mature_span = has_cleavage
+        .then_some(cleavage_profile.mature_span)
+        .flatten();
+    let (mature_residues, active_span_1based, active_cys_count) = match mature_span {
+        Some(span) => {
+            let s0 =
+                usize::from(span.start_1based().saturating_sub(1)).min(expressed_residues.len());
+            let e0 = usize::from(span.end_1based()).min(expressed_residues.len());
+            if e0 > s0 && (s0 > 0 || e0 < expressed_residues.len()) {
+                let slice = &expressed_residues[s0..e0];
+                let cys = u16::try_from(slice.iter().filter(|&&r| r == Residue::C).count())
+                    .unwrap_or(u16::MAX);
+                (
+                    Some(slice),
+                    Some((span.start_1based(), span.end_1based())),
+                    cys,
+                )
+            } else {
+                (None, None, expressed_cys_count)
+            }
+        }
+        None => (None, None, expressed_cys_count),
+    };
+    let active_disulfide_bonds = surface_audit.map_or(0u16, |surf| {
+        let pairs: Vec<(u16, u16)> = surf
+            .disulfide_pairs
+            .iter()
+            .map(|p| (p.res_i_1based.get(), p.res_j_1based.get()))
+            .collect();
+        pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
+            &pairs,
+            surf.disulfide_pairs_total_count,
+            active_span_1based,
+            expressed_cys_count,
+            active_cys_count,
+        )
+    });
+    let map_outcome = cleavage_profile
+        .mature_n_degron
+        .as_ref()
+        .map(|nd| nd.map_outcome);
+    pvault_core::biophysics::compute_construct_exact_mass_profile(
+        pvault_core::biophysics::ConstructExactMassInput {
+            expressed_residues,
+            mature_residues,
+            has_n_cleavage: cleavage_profile.cleavage_pos.is_some(),
+            active_disulfide_bonds,
+            map_outcome,
+            nt_pyroglutamate_risk: cleavage_profile.nt_pyroglutamate_risk,
+        },
+    )
+}
+
 fn build_initial_chain_viability_dto(
     parts: &mut ChainViabilityBuildParts<'_>,
     boundary_cap_audit: TerminalBoundaryCapAuditDto,
@@ -1058,6 +1119,12 @@ fn build_initial_chain_viability_dto(
     let input = parts.input;
     let chain = input.expressed_chain;
     let bio = &parts.bio;
+    let exact_mass = compute_chain_exact_mass_profile(
+        &chain.residues,
+        bio.cys_count,
+        &parts.cleavage_profile,
+        parts.stage3.structural_model.surface_audit.as_ref(),
+    );
     ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         identical_to_chain_id: None,
@@ -1088,6 +1155,7 @@ fn build_initial_chain_viability_dto(
         cofactors: std::mem::take(&mut parts.cofactors),
         backup_orthologs: std::mem::take(&mut parts.backup_orthologs),
         cleavage_profile: Some(std::mem::take(&mut parts.cleavage_profile)),
+        exact_mass,
         buffer_audit: Some(std::mem::take(&mut parts.buffer_audit)),
         cropped_buffer_audit: parts.cropped_buffer_audit.take(),
         boundary_cap_audit: Some(boundary_cap_audit),

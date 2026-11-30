@@ -391,22 +391,29 @@ pub(crate) fn synthesize_variant_panel_with_protected_cys(
         .flatten()
         .unwrap_or(full_poly);
     let wt_gravy = BiophysicsSummaryDto::from_polypeptide(wt_mature_poly).gravy;
+    let wt_avg_mass_da =
+        pvault_core::biophysics::ElementalFormula::from_residues(wt_mature_poly.residues())
+            .map(pvault_core::biophysics::ElementalFormula::average_mass_da);
+    let wt_baseline = WtBaselineMetrics {
+        gravy: wt_gravy,
+        avg_mass_da: wt_avg_mass_da,
+    };
     let base = VariantBaseSpan::resolve(ctx, full_span, full_poly);
     let colloidal_gate = VariantColloidalGate::resolve(ctx, base);
     let mut panel = Vec::with_capacity(5);
 
-    append_cropped_core_variant(ctx, base, wt_gravy, &mut panel);
+    append_cropped_core_variant(ctx, base, wt_baseline, &mut panel);
     if !ctx.include_mutagenic_rescue {
         return panel;
     }
-    append_cys_scrubbed_variant(ctx, colloidal_gate, wt_gravy, protected_cys, &mut panel);
+    append_cys_scrubbed_variant(ctx, colloidal_gate, wt_baseline, protected_cys, &mut panel);
 
     if let Some(rescue) = ctx.construct_rescue {
         append_pross_and_serp_variants(
             &ProssSerpVariantCtx {
                 header: ctx.header,
                 raw_residues,
-                wt_gravy,
+                wt_baseline,
                 surface_audit: ctx.surface_audit,
                 base,
                 colloidal_gate,
@@ -422,7 +429,7 @@ pub(crate) fn synthesize_variant_panel_with_protected_cys(
 fn append_cropped_core_variant(
     ctx: &VariantSynthesisContext<'_>,
     base: VariantBaseSpan,
-    wt_gravy: f32,
+    wt_baseline: WtBaselineMetrics,
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
     if !base.is_cropped {
@@ -484,7 +491,7 @@ fn append_cropped_core_variant(
     };
     panel.push(build_synthesized_variant_entry(VariantEntrySpec {
         header: ctx.header,
-        wt_gravy,
+        wt_baseline,
         variant_id: SynthesizedVariantKind::WtCroppedCore,
         label: if retains_membrane_tm {
             "Membrane Core Crop"
@@ -505,7 +512,7 @@ fn append_cropped_core_variant(
 fn append_cys_scrubbed_variant(
     ctx: &VariantSynthesisContext<'_>,
     colloidal_gate: VariantColloidalGate,
-    wt_gravy: f32,
+    wt_baseline: WtBaselineMetrics,
     protected_cys: VariantProtectedCys<'_>,
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
@@ -558,7 +565,7 @@ fn append_cys_scrubbed_variant(
     };
     let entry = build_synthesized_variant_entry(VariantEntrySpec {
         header: ctx.header,
-        wt_gravy,
+        wt_baseline,
         variant_id: SynthesizedVariantKind::CysScrubbed,
         label: "Free-Cys Scrubbed",
         rationale: format!(
@@ -581,7 +588,7 @@ fn append_cys_scrubbed_variant(
 struct ProssSerpVariantCtx<'a> {
     header: &'a str,
     raw_residues: &'a [Residue],
-    wt_gravy: f32,
+    wt_baseline: WtBaselineMetrics,
     surface_audit: Option<&'a ChainSurfaceAuditDto>,
     base: VariantBaseSpan,
     colloidal_gate: VariantColloidalGate,
@@ -637,7 +644,7 @@ fn build_gated_pross_variant(
     }
     let entry = build_synthesized_variant_entry(VariantEntrySpec {
         header: ctx.header,
-        wt_gravy: ctx.wt_gravy,
+        wt_baseline: ctx.wt_baseline,
         variant_id,
         label,
         rationale: rationale.to_owned(),
@@ -853,7 +860,7 @@ fn append_serp_variant(
     if !serp_muts.is_empty() {
         let entry = build_synthesized_variant_entry(VariantEntrySpec {
             header: ctx.header,
-            wt_gravy: ctx.wt_gravy,
+            wt_baseline: ctx.wt_baseline,
             variant_id: SynthesizedVariantKind::SerpCrystallography,
             label: "SERp Crystallography Patch",
             rationale: format!(
@@ -930,7 +937,7 @@ fn apply_pross_mutations_in_span(
 
 struct VariantEntrySpec<'a> {
     header: &'a str,
-    wt_gravy: f32,
+    wt_baseline: WtBaselineMetrics,
     variant_id: SynthesizedVariantKind,
     label: &'a str,
     rationale: String,
@@ -941,6 +948,12 @@ struct VariantEntrySpec<'a> {
     remaining_exposed_free_cys: usize,
     non_titratable_cys_masked: u16,
     variant_slice: pvault_core::types::PolypeptideSlice<'a>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct WtBaselineMetrics {
+    gravy: f32,
+    avg_mass_da: Option<f64>,
 }
 
 fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedConstructVariantDto {
@@ -963,6 +976,15 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         .flatten()
         .unwrap_or(spec.variant_slice);
     let bio = BiophysicsSummaryDto::from_polypeptide(mature_poly);
+    let variant_formula =
+        pvault_core::biophysics::ElementalFormula::from_residues(mature_poly.residues());
+    let monoisotopic_mw_da = variant_formula
+        .map(|f| pvault_core::biophysics::round_mass_da_4dp(f.monoisotopic_mass_da()));
+    let delta_mw_da = variant_formula
+        .zip(spec.wt_baseline.avg_mass_da)
+        .map(|(f, wt_avg)| {
+            pvault_core::biophysics::round_mass_da_4dp(f.average_mass_da() - wt_avg)
+        });
     let (isoelectric_point, net_charge_ph74) =
         masked_pi_and_net_charge_ph74(mature_poly.residues(), spec.non_titratable_cys_masked);
     let sequence: String = spec
@@ -972,7 +994,7 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         .map(|r| char::from(r.to_ascii_upper()))
         .collect();
     let mutation_count = u16::try_from(spec.mutations_applied.len()).unwrap_or(u16::MAX);
-    let delta_gravy = ((bio.gravy - spec.wt_gravy) * 1000.0).round() / 1000.0;
+    let delta_gravy = ((bio.gravy - spec.wt_baseline.gravy) * 1000.0).round() / 1000.0;
     let muts_str = if spec.mutations_applied.is_empty() {
         "none".to_owned()
     } else {
@@ -1002,6 +1024,8 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         mutation_count,
         predicted_delta_sap_8a: spec.predicted_delta_sap_8a,
         mw_da: bio.mw_da,
+        monoisotopic_mw_da,
+        delta_mw_da,
         isoelectric_point,
         net_charge_ph74,
         gravy: bio.gravy,

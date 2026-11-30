@@ -5039,6 +5039,8 @@ fn make_cys_scrubbed_variant(
         mutation_count: 1,
         predicted_delta_sap_8a: 0.0,
         mw_da: 35_000.0,
+        monoisotopic_mw_da: None,
+        delta_mw_da: None,
         isoelectric_point: 7.0,
         net_charge_ph74: -2.0,
         gravy: -0.5,

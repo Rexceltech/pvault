@@ -377,6 +377,9 @@ pub struct SequenceLookupRecordDto {
     pub sequence: String,
     #[serde(default)]
     pub biophysics: BiophysicsSummaryDto,
+    /// Exact `f64` neutral monoisotopic/average mass & Hill elemental formula (`RM-136`; `None` on ambiguous `B/Z/J/X`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_mass: Option<pvault_core::biophysics::ExactMassSummaryDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_motifs: Vec<crate::prosite::MatchedCatalogMotifDto<Member>>,
 }

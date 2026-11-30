@@ -62,6 +62,7 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: Some(cleavage_profile),
+        exact_mass: None,
         buffer_audit: Some(buffer_audit),
         cropped_buffer_audit: None,
         boundary_cap_audit: Some(pvault_core::biophysics::evaluate_terminal_boundary_caps(
@@ -1425,6 +1426,7 @@ pub(super) fn default_stub_chain(header: &str, seq_len: usize) -> ChainViability
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: None,
+        exact_mass: None,
         buffer_audit: None,
         cropped_buffer_audit: None,
         boundary_cap_audit: None,

@@ -572,6 +572,19 @@ pub(crate) fn strip_evidence_terms_for_inline_budget(
     removed
 }
 
+/// Stage-3 MCP compaction (`INV-EXACT-MASS-MCP-BUDGET-2`, `INV-5.1`): strips `chains[].exact_mass`
+/// only after Stage-1 (`evidence_terms`) and Stage-2a/2b (`dna`) compaction still exceed budget,
+/// preserving full `exact_mass` in the spilled report and `pvault://audit/@a_xxxx/chain/{id}`.
+pub(crate) fn strip_exact_mass_for_inline_budget(report: &mut ConstructAuditReportDto) -> usize {
+    let mut removed = 0usize;
+    for chain in &mut report.chains {
+        if chain.exact_mass.take().is_some() {
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
+}
+
 fn format_dna_edits_summary(edits: &[pvault_core::dna::DnaEditSpanDto]) -> Option<String> {
     const LABELS: [(DnaEditReason, &str); 7] = [
         (DnaEditReason::RareCodon, "rare_codon"),
@@ -752,6 +765,7 @@ mod tests {
                 cofactors: Vec::new(),
                 backup_orthologs: Vec::new(),
                 cleavage_profile: None,
+                exact_mass: None,
                 buffer_audit: None,
                 cropped_buffer_audit: None,
                 boundary_cap_audit: None,
@@ -1068,5 +1082,74 @@ mod tests {
                 panic!("detail=summary must never return inline untouched");
             }
         }
+    }
+
+    #[test]
+    fn exact_mass_preserves_f64_sub_mda_precision_and_compacts_only_at_stage3() {
+        use pvault_core::biophysics::{ConstructExactMassProfileDto, ExactMassSummaryDto};
+
+        let sample_mass = ConstructExactMassProfileDto {
+            expressed: ExactMassSummaryDto {
+                monoisotopic_da: 8559.6167,
+                average_da: 8564.8448,
+                formula: "C378H629N105O118S".to_owned(),
+            },
+            mature_reduced: None,
+            mature_oxidized: None,
+            disulfide_bonds: 0,
+            met1_excised_mono_da: Some(8428.5762),
+            met1_excised_avg_da: Some(8433.6492),
+            pyroglu_mono_da: None,
+            pyroglu_avg_da: None,
+        };
+
+        // 1. Sub-mDa precision survives MCP JSON float normalization verbatim.
+        let mut rep_val = serde_json::to_value(&sample_mass).expect("serialize mass");
+        crate::compaction::normalize_mcp_json_floats(&mut rep_val);
+        assert_eq!(rep_val["expressed"]["monoisotopic_da"], json!(8559.6167));
+        assert_eq!(rep_val["met1_excised_mono_da"], json!(8428.5762));
+
+        // 2. Stage-3 strips exact_mass from inline report while leaving spilled chain drill-down lossless.
+        let mut rep = make_synthetic_report(2, 2);
+        for ch in &mut rep.chains {
+            ch.exact_mass = Some(sample_mass.clone());
+        }
+        let raw_json: Arc<str> = Arc::from(serde_json::to_string(&rep).expect("serialize full"));
+        let mut store = AuditReportStore::new();
+        let handle = maybe_register_audit_handle(
+            AuditHandlePolicy::Enabled,
+            &mut store,
+            &rep,
+            Some(10),
+            raw_json,
+        )
+        .expect("handle registered");
+
+        let mut stripped_rep = rep.clone();
+        assert_eq!(strip_exact_mass_for_inline_budget(&mut stripped_rep), 2);
+        assert!(stripped_rep.chains.iter().all(|c| c.exact_mass.is_none()));
+        assert_eq!(strip_exact_mass_for_inline_budget(&mut stripped_rep), 0);
+
+        let drill = crate::resources::read_audit_resource_payload(
+            &mut store,
+            &format!("pvault://audit/@{handle}/chain/1"),
+        )
+        .expect("chain 1 drill-down");
+        let drill_json: Value =
+            serde_json::from_str(drill["contents"][0]["text"].as_str().expect("text"))
+                .expect("parse chain drill-down");
+        assert_eq!(
+            drill_json["chain"]["exact_mass"]["expressed"]["monoisotopic_da"],
+            json!(8559.6167)
+        );
+        assert_eq!(
+            drill_json["chain"]["exact_mass"]["expressed"]["formula"],
+            json!("C378H629N105O118S")
+        );
+
+        // 3. Summary detail level strips exact_mass from chains.
+        let mut sum_rep = rep;
+        pvault_audit::project_report_for_detail(&mut sum_rep, AuditDetailLevel::Summary, false);
+        assert!(sum_rep.chains.iter().all(|c| c.exact_mass.is_none()));
     }
 }

@@ -531,6 +531,10 @@ pub struct SynthesizedConstructVariantDto {
     pub mutation_count: u16,
     pub predicted_delta_sap_8a: f32,
     pub mw_da: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monoisotopic_mw_da: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_mw_da: Option<f64>,
     pub isoelectric_point: f32,
     pub net_charge_ph74: f32,
     pub gravy: f32,
@@ -895,6 +899,9 @@ pub struct ChainViabilityDto {
     /// (`P1-9`), homomer stubs (`INV-AUDIT-HOMOMER-STUB-3`), or clean untagged chains in `Standard`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleavage_profile: Option<CleavageMatureProfileDto>,
+    /// Exact `f64` neutral monoisotopic/average mass, Hill formula, and LC-MS state deltas (`RM-136`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_mass: Option<pvault_core::biophysics::ConstructExactMassProfileDto>,
     /// Isoelectric precipitation / pH 7.40 solubility buffer audit; omitted (`None`) on short-circuit
     /// rejected chains (`P1-9`) or homomer stubs (`INV-AUDIT-HOMOMER-STUB-3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -969,6 +976,7 @@ impl ChainViabilityDto {
             cofactors: Vec::new(),
             backup_orthologs: Vec::new(),
             cleavage_profile: None,
+            exact_mass: None,
             buffer_audit: None,
             cropped_buffer_audit: None,
             boundary_cap_audit: None,

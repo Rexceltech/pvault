@@ -279,4 +279,10 @@ pub use self::site_context::{
 #[cfg(test)]
 mod proptest_batch_frame;
 #[cfg(test)]
+mod proptest_dms_oracle;
+#[cfg(test)]
+mod proptest_indel_and_wire;
+#[cfg(test)]
+mod proptest_mutation_spec;
+#[cfg(test)]
 mod tests;

@@ -392,6 +392,7 @@ pub(crate) fn build_short_circuit_chain_dto(
         cofactors: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: None,
+        exact_mass: None,
         buffer_audit: None,
         cropped_buffer_audit: None,
         boundary_cap_audit: None,
@@ -618,6 +619,7 @@ pub(crate) struct DmsConstructFrame<'a> {
 #[derive(Copy, Clone, Debug, Default)]
 pub(crate) struct BatchDmsResidues<'a> {
     pub(crate) batch_ref: Option<&'a [Residue]>,
+    pub(crate) expressed_batch_ref: Option<&'a [Residue]>,
     pub(crate) dms_frame: Option<DmsConstructFrame<'a>>,
     pub(crate) parent_folded_core_cargo_span: Option<(usize, usize)>,
     pub(crate) site_track: Option<&'a PerResidue3dSiteTrack>,
@@ -3535,12 +3537,14 @@ fn build_batch_eval_options<'a>(
                 project_cargo_span_to_centroid_cols(parent, &h_table.centroid_residues, span)
             }),
             site_track: residues.site_track,
+            expressed_parent_residues: residues.expressed_batch_ref,
             invalid_entry_indices: residues.invalid_entry_indices,
         },
         None => BatchEvalOptions {
             mpnn_context: mpnn_ctx,
             indel_3d_context: indel_3d_ctx,
             site_track: residues.site_track,
+            expressed_parent_residues: residues.expressed_batch_ref,
             invalid_entry_indices: residues.invalid_entry_indices,
             ..BatchEvalOptions::default()
         },
@@ -3627,6 +3631,7 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
                     atom_reliability: Some(&atom_reliability),
                     model_label: Some(mpnn_model),
                     site_track: residues.site_track,
+                    expressed_parent_residues: residues.expressed_batch_ref,
                     invalid_entry_indices: residues.invalid_entry_indices,
                 },
             )?;

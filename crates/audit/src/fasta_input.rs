@@ -2269,6 +2269,7 @@ fn project_chain_for_detail(
                 .and_then(|s| s.template_accession.clone());
             chain.backup_orthologs.clear();
             chain.cleavage_profile = None;
+            chain.exact_mass = None;
             chain.buffer_audit = None;
             chain.cropped_buffer_audit = None;
             chain.boundary_cap_audit = None;

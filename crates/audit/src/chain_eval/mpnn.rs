@@ -1945,6 +1945,7 @@ fn score_explicit_parent_mpnn_slice(
             }),
             invalid_entry_indices: &[],
             site_track: None,
+            expressed_parent_residues: None,
         },
         Some(parent_label.to_owned()),
     );
@@ -2098,6 +2099,7 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
             }),
             invalid_entry_indices: &[],
             site_track: None,
+            expressed_parent_residues: None,
         },
         template_acc.clone(),
     );

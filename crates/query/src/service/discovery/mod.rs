@@ -375,6 +375,9 @@ impl<S: VaultStorage> VaultService<S> {
         let aligned_span = MemberSpan1::from_raw_1based(1, seq_len);
         let canonical_span =
             (seq_len > 0).then(|| pvault_core::types::CanonicalSpan1::from(resolved.span));
+        let exact_mass =
+            pvault_core::biophysics::ElementalFormula::from_residues(&resolved.residues)
+                .map(pvault_core::biophysics::ElementalFormula::to_summary_dto);
         Some(SequenceLookupRecordDto {
             vault: None,
             seq_id: cid.get(),
@@ -396,6 +399,7 @@ impl<S: VaultStorage> VaultService<S> {
             has_3d: true,
             sequence,
             biophysics,
+            exact_mass,
             matched_motifs,
         })
     }
@@ -1637,6 +1641,9 @@ impl<S: VaultStorage> VaultService<S> {
                 };
                 let taxon_label = r.tax_id.map(|tid| meta_index.taxon_display_label(tid));
                 let has_3d = self.has_3d_for_seq(r.seq_id);
+                let exact_mass =
+                    pvault_core::biophysics::ElementalFormula::from_residues(&r.residues)
+                        .map(pvault_core::biophysics::ElementalFormula::to_summary_dto);
                 SequenceLookupRecordDto {
                     vault: owned_vault.clone(),
                     seq_id: r.seq_id.get(),
@@ -1660,6 +1667,7 @@ impl<S: VaultStorage> VaultService<S> {
                     has_3d,
                     sequence,
                     biophysics,
+                    exact_mass,
                     matched_motifs,
                 }
             })

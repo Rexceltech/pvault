@@ -2814,6 +2814,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
     let dms = AuditMmapSvc::evaluate_optional_batch_and_dms(
         crate::chain_eval::BatchDmsResidues {
             batch_ref: Some(&expressed_res),
+            expressed_batch_ref: Some(&expressed_res),
             dms_frame: Some(dms_frame),
             parent_folded_core_cargo_span: None,
             invalid_entry_indices: &[],
@@ -2907,6 +2908,7 @@ fn rm145_wave2_r1_singleton_batch_mpnn_top_defect() {
     let mut b_outcome = AuditMmapSvc::evaluate_optional_batch_and_dms(
         crate::chain_eval::BatchDmsResidues {
             batch_ref: Some(&core_res),
+            expressed_batch_ref: Some(&core_res),
             dms_frame: None,
             parent_folded_core_cargo_span: None,
             invalid_entry_indices: &[],
@@ -3010,6 +3012,7 @@ fn rm158_audit_batch_with_3d_indel() {
     batch_query.batch_construct_seqs = Some(&batch_seqs);
     let res = crate::chain_eval::BatchDmsResidues {
         batch_ref: Some(&fx.wt_res),
+        expressed_batch_ref: Some(&fx.wt_res),
         dms_frame: None,
         parent_folded_core_cargo_span: None,
         invalid_entry_indices: &[],

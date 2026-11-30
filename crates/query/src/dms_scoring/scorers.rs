@@ -334,6 +334,7 @@ pub fn score_indel_sequences_dual(
         parent_folded_core_cols: None,
         site_track: None,
         invalid_entry_indices: &[],
+        expressed_parent_residues: Some(wt),
     });
     let joint_scores = score_indel_sequences_with_evaluator(&joint_eval, wt.len(), mut_seqs);
     let msa_only_scores = if indel_3d.is_some() {
@@ -345,6 +346,7 @@ pub fn score_indel_sequences_dual(
             parent_folded_core_cols: None,
             site_track: None,
             invalid_entry_indices: &[],
+            expressed_parent_residues: Some(wt),
         });
         score_indel_sequences_with_evaluator(&msa_eval, wt.len(), mut_seqs)
     } else {

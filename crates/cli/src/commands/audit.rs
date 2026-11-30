@@ -923,6 +923,9 @@ fn append_batch_and_dms_audit_text(
             let mpnn_clause = row
                 .mpnn_3d_delta_e
                 .map_or_else(String::new, |v| format!(", mpnn_3d={v:+.3}"));
+            let mass_clause = row
+                .delta_mass_da
+                .map_or_else(String::new, |dm| format!(", dMW={dm:+.4} Da"));
             let site_clause = row
                 .site
                 .as_deref()
@@ -930,7 +933,7 @@ fn append_batch_and_dms_audit_text(
             let defect_disp = row.top_defect.as_deref().unwrap_or("-");
             let _ = writeln!(
                 out,
-                "    #{:<3} {:<24} score={}{class_clause} (msa={}, epistatic={}{mpnn_clause}, muts={}, ultra_viol={}, top_defect={defect_disp}{site_clause})",
+                "    #{:<3} {:<24} score={}{class_clause} (msa={}, epistatic={}{mpnn_clause}{mass_clause}, muts={}, ultra_viol={}, top_defect={defect_disp}{site_clause})",
                 row.rank,
                 row.construct_label,
                 fmt_opt(row.composite_score),
@@ -995,6 +998,9 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
     append_chain_fitness_and_epistasis_text(out, ch);
     if let Some(ref cp) = ch.cleavage_profile {
         append_cleavage_profile_text(out, cp);
+    }
+    if let Some(ref em) = ch.exact_mass {
+        append_exact_mass_profile_text(out, em);
     }
     let sp_prov = ch.signal_peptide_provenance.map_or(
         "predicted",
@@ -1158,9 +1164,12 @@ fn append_synthesized_variants_text(
         variants.len()
     );
     for v in variants {
+        let mw_clause = v
+            .delta_mw_da
+            .map_or_else(String::new, |dm| format!(", dMW={dm:+.4} Da"));
         let _ = writeln!(
             out,
-            "    - {} ({}) [muts={}, dSAP={:+.2}, pI={:.2}, GRAVY={:+.2}]",
+            "    - {} ({}) [muts={}, dSAP={:+.2}, pI={:.2}, GRAVY={:+.2}{mw_clause}]",
             v.variant_id,
             v.label,
             v.mutation_count,
@@ -1287,6 +1296,43 @@ fn append_cleavage_profile_text(
             out,
             "  Cleavage & Tags: tags=[{tag_str}] (retained, uncleaved; mature=1..={m_e}, target_core={c_s}..={c_e})"
         );
+    }
+}
+
+fn append_exact_mass_profile_text(
+    out: &mut String,
+    em: &pvault_core::biophysics::ConstructExactMassProfileDto,
+) {
+    use std::fmt::Write as _;
+
+    let _ = writeln!(
+        out,
+        "  Exact Mass (LC-MS, neutral): expressed mono={:.4} Da, avg={:.2} Da [{}]",
+        em.expressed.monoisotopic_da, em.expressed.average_da, em.expressed.formula,
+    );
+    if let Some(ref mr) = em.mature_reduced {
+        let _ = writeln!(
+            out,
+            "    Mature Reduced: mono={:.4} Da, avg={:.2} Da [{}]",
+            mr.monoisotopic_da, mr.average_da, mr.formula,
+        );
+    }
+    if let Some(ref mo) = em.mature_oxidized {
+        let _ = writeln!(
+            out,
+            "    Mature Oxidized ({} SS): mono={:.4} Da, avg={:.2} Da [{}]",
+            em.disulfide_bonds, mo.monoisotopic_da, mo.average_da, mo.formula,
+        );
+    }
+    if em.met1_excised_mono_da.is_some() || em.pyroglu_mono_da.is_some() {
+        let mut notes = Vec::new();
+        if let Some(m1) = em.met1_excised_mono_da {
+            notes.push(format!("-Met1={m1:.4} Da"));
+        }
+        if let Some(pg) = em.pyroglu_mono_da {
+            notes.push(format!("pyroGlu={pg:.4} Da"));
+        }
+        let _ = writeln!(out, "    LC-MS Proteoforms: {}", notes.join(", "));
     }
 }
 
@@ -1696,6 +1742,7 @@ mod tests {
                 empty_poly,
                 ConstructCompartmentIntent::Cytosolic,
             )),
+            exact_mass: None,
             buffer_audit: Some(evaluate_isoelectric_buffer_audit(&[])),
             cropped_buffer_audit: None,
             boundary_cap_audit: Some(evaluate_terminal_boundary_caps(empty_poly, 0, 0)),

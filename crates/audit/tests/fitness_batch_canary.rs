@@ -692,6 +692,7 @@ fn canary_batch_wt_mpnn_direct_evaluator_and_orphan_3d_anchoring() {
                 parent_folded_core_cols: None,
                 site_track: None,
                 invalid_entry_indices: &[],
+                expressed_parent_residues: None,
             },
         )
         .expect("direct batch");
@@ -788,6 +789,7 @@ fn canary_batch_mpnn_non_finite_fails_closed_to_none() {
                 parent_folded_core_cols: None,
                 site_track: None,
                 invalid_entry_indices: &[],
+                expressed_parent_residues: None,
             },
         )
         .expect("nan evaluator batch");
