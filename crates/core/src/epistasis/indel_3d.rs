@@ -981,7 +981,11 @@ pub(super) struct Mpnn3dDeletionRequest<'a> {
 /// preserving left/right monotonicity, N/C symmetry, continuity at `c_3D -> 0+`, and `RW-3` attenuation.
 #[must_use]
 pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> (f32, usize) {
-    if req.start_r >= req.end_r_exclusive || req.end_r_exclusive > req.ref_residues.len() {
+    if req.start_r >= req.end_r_exclusive
+        || req.end_r_exclusive > req.ref_residues.len()
+        || !(req.start_r..req.end_r_exclusive)
+            .any(|r| req.ref_to_atom.get(r).copied().flatten().is_some())
+    {
         return (0.0, 0);
     }
     let ctx = Indel3dContext {

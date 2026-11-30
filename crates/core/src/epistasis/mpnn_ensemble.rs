@@ -1942,6 +1942,7 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
         &proj,
         Mpnn3dScoringContext {
             ref_to_mpnn_atom,
+            modeled_r_bounds: modeled_envelope_bounds(ref_to_mpnn_atom),
             mpnn_ddg_nats,
             buried_core_atom_mask: opts.buried_core_atom_mask,
             indel_3d_sites: opts.indel_3d_sites,
@@ -1974,15 +1975,34 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
     }
 }
 
+#[inline]
+fn modeled_envelope_bounds(ref_to_mpnn_atom: &[Option<usize>]) -> Option<(usize, usize)> {
+    ref_to_mpnn_atom
+        .iter()
+        .position(Option::is_some)
+        .zip(ref_to_mpnn_atom.iter().rposition(Option::is_some))
+}
+
 #[derive(Copy, Clone)]
 struct Mpnn3dScoringContext<'a> {
     ref_to_mpnn_atom: &'a [Option<usize>],
+    /// Inclusive `[first_modeled_r, last_modeled_r]` 0-based parent index envelope with 3D atom
+    /// coverage; internal insertions outside this span abstain as `UnscoredOutsideCoverage`.
+    modeled_r_bounds: Option<(usize, usize)>,
     mpnn_ddg_nats: &'a [[f32; 20]],
     buried_core_atom_mask: Option<&'a [bool]>,
     indel_3d_sites: Option<&'a [Indel3dAtomSite]>,
     atom_reliability: Option<&'a [SiteFusionReliability]>,
     exempt_initiator_met: bool,
     parent_folded_core_span: Option<(usize, usize)>,
+}
+
+impl Mpnn3dScoringContext<'_> {
+    #[inline]
+    fn junction_in_modeled_envelope(self, prev_r: usize, r_idx: usize) -> bool {
+        self.modeled_r_bounds
+            .is_some_and(|(lo, hi)| prev_r >= lo && r_idx <= hi)
+    }
 }
 
 struct Mpnn3dCandidateScore {
@@ -2151,7 +2171,7 @@ fn score_mpnn_internal_gap(
             update_worst_defect(worst_indel, (del_pen, label));
         }
     }
-    if q_idx > prev_q + 1 {
+    if q_idx > prev_q + 1 && ctx.junction_in_modeled_envelope(prev_r, r_idx) {
         let ins_len = q_idx - (prev_q + 1);
         let pen = if let Some(sites) = ctx.indel_3d_sites {
             score_mpnn_3d_insertion_run(
@@ -2279,22 +2299,27 @@ impl Mpnn3dSubAccum {
         &mut self,
         prev: (usize, usize),
         curr: (usize, usize),
-        ref_to_mpnn_atom: &[Option<usize>],
+        ctx: Mpnn3dScoringContext<'_>,
     ) {
         let (prev_q, prev_r) = prev;
         let (q_idx, r_idx) = curr;
         if r_idx > prev_r + 1 {
-            self.record_del_range(prev_r + 1, r_idx, ref_to_mpnn_atom);
+            self.record_del_range(prev_r + 1, r_idx, ctx.ref_to_mpnn_atom);
         }
         if q_idx > prev_q + 1 {
             let ins_len = u16::try_from(q_idx - (prev_q + 1)).unwrap_or(u16::MAX);
             self.mutated_sites = self.mutated_sites.saturating_add(ins_len);
-            self.scored_sites = self.scored_sites.saturating_add(ins_len);
-            if let Ok(anchor1) = u16::try_from(prev_r + 1) {
+            let anchor1 = u16::try_from(prev_r + 1).ok();
+            if let Some(a1) = anchor1 {
                 self.events.push(ConstructMutationEvent::InsJunction {
-                    after_pos1: anchor1,
+                    after_pos1: a1,
                     inserted_len: ins_len,
                 });
+            }
+            if ctx.junction_in_modeled_envelope(prev_r, r_idx) {
+                self.scored_sites = self.scored_sites.saturating_add(ins_len);
+            } else if let Some(pos1) = anchor1.and_then(|a1| ConstructPos1::new(a1.max(1))) {
+                self.unscored_positions.push(pos1);
             }
         }
     }
@@ -2383,7 +2408,7 @@ fn score_aligned_candidate_mpnn_3d_only(
         last_q = Some(q_idx);
 
         if let Some(prev_pair) = prev {
-            acc.record_gap_events(prev_pair, (q_idx, r_idx), ctx.ref_to_mpnn_atom);
+            acc.record_gap_events(prev_pair, (q_idx, r_idx), ctx);
             indel_bits += score_mpnn_internal_gap(
                 prev_pair,
                 (q_idx, r_idx),
@@ -2567,7 +2592,8 @@ fn score_single_mpnn_batch_entry(
     let proj = FrameProjection::<Construct, Construct>::build(residues, ref_residues);
     let entry_ctx = Mpnn3dScoringContext {
         exempt_initiator_met: stripped.stripped_n_cassette
-            && ref_residues.first() == Some(&Residue::M),
+            && ref_residues.first() == Some(&Residue::M)
+            && (residues.first() != Some(&Residue::M) || ref_residues.get(1) == Some(&Residue::M)),
         ..base_ctx
     };
     let scored = score_aligned_candidate_mpnn_3d_only(residues, ref_residues, &proj, entry_ctx);
@@ -2806,6 +2832,7 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
 
     let base_ctx = Mpnn3dScoringContext {
         ref_to_mpnn_atom,
+        modeled_r_bounds: modeled_envelope_bounds(ref_to_mpnn_atom),
         mpnn_ddg_nats,
         buried_core_atom_mask: opts.buried_core_atom_mask,
         indel_3d_sites: opts.indel_3d_sites,

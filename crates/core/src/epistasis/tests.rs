@@ -6128,3 +6128,223 @@ fn rm171_r2_mpnn_3d_only_unmodeled_deletion_abstains() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rm171_r3_tagged_initiator_met1_symmetry_and_indel_guard() -> anyhow::Result<()> {
+    let base_str = "MTCDEFGHIKLNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let base_res = extract_construct_residues_clean(base_str);
+    let table = build_cropped_dms_test_table(&base_res);
+    let base: String = table
+        .centroid_residues
+        .iter()
+        .map(|r| r.to_char())
+        .collect();
+    assert!(base.starts_with('M'));
+    let tag = "MGSSHHHHHHSSGENLYFQS";
+
+    // (a) Tagged parent retaining intact Met1 + untagged candidate with 1-aa C-terminal insertion:
+    //     MUST abstain as UnscoredOutsideCoverage (no spurious N-terminal Met1 deletion!).
+    let tagged_parent_intact_m = format!("{tag}{base}");
+    let tagged_parent_res = extract_construct_residues_clean(&tagged_parent_intact_m);
+    let c_ins_1aa = format!("{base}G");
+    let res_a = table.evaluate_construct_batch_with_options(
+        &[format!("wt:{base}"), format!("c_ins_1aa:{c_ins_1aa}")],
+        BatchEvalOptions {
+            parent_policy: BatchParentPolicy::ForcedVariantParent(&tagged_parent_res),
+            ..BatchEvalOptions::default()
+        },
+    )?;
+    let row_a = res_a
+        .entries
+        .iter()
+        .find(|e| e.construct_label == "c_ins_1aa")
+        .expect("c_ins_1aa");
+    assert_eq!(
+        row_a.status,
+        BatchVariantStatus::UnscoredOutsideCoverage,
+        "1-aa C-term insertion vs tagged parent with intact Met1 must abstain: {row_a:?}"
+    );
+    assert!(row_a.composite_score.is_none());
+    assert!(row_a.top_defect.is_none());
+
+    // (b) Untagged parent vs tagged candidate retaining intact Met1 + 1-aa internal deletion:
+    //     MUST NOT fabricate an N-terminal Met1 insertion in unscored_positions.
+    let untagged_parent_res = extract_construct_residues_clean(&base);
+    let tagged_intact_m_del1 = format!("{tag}{}{}", &base[..20], &base[21..]);
+    let res_b = table.evaluate_construct_batch_with_options(
+        &[format!("del1:{tagged_intact_m_del1}")],
+        BatchEvalOptions {
+            parent_policy: BatchParentPolicy::ForcedVariantParent(&untagged_parent_res),
+            ..BatchEvalOptions::default()
+        },
+    )?;
+    let row_b = &res_b.entries[0];
+    assert_eq!(row_b.status, BatchVariantStatus::Scored);
+    assert_eq!(row_b.mutated_sites, 1, "expected exact 1-aa del: {row_b:?}");
+    assert!(
+        row_b.unscored_positions.is_empty(),
+        "must not fabricate unscored Met1 insertion: {row_b:?}"
+    );
+
+    // (c) Untagged parent with unaligned C-overhang vs tagged candidate replacing Met1 + overhang
+    //     deletion: symmetric f_r == 1 exemption MUST prevent spurious Met1 deletion scoring.
+    let parent_oh = format!("{base}PPPPPPPP");
+    let parent_oh_res = extract_construct_residues_clean(&parent_oh);
+    let tagged_no_m_oh_del = format!("{tag}{}PPPPP", &base[1..]);
+    let res_c = table.evaluate_construct_batch_with_options(
+        &[format!("oh_del:{tagged_no_m_oh_del}")],
+        BatchEvalOptions {
+            parent_policy: BatchParentPolicy::ForcedVariantParent(&parent_oh_res),
+            ..BatchEvalOptions::default()
+        },
+    )?;
+    let row_c = &res_c.entries[0];
+    assert_eq!(
+        row_c.status,
+        BatchVariantStatus::UnscoredOutsideCoverage,
+        "tagged Met1-replaced + overhang-only deletion must abstain: {row_c:?}"
+    );
+    assert!(row_c.composite_score.is_none());
+    assert!(row_c.top_defect.is_none());
+    Ok(())
+}
+
+#[test]
+fn rm171_r3_mpnn_3d_only_indel_3d_sites_unmodeled_deletion_zero_penalty() -> anyhow::Result<()> {
+    let ref_seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let ref_res = extract_construct_residues_clean(ref_seq);
+    let mut ref_to_atom: Vec<Option<usize>> = (0..ref_res.len()).map(Some).collect();
+    for slot in &mut ref_to_atom[0..5] {
+        *slot = None;
+    }
+    let ddg = vec![[0.0_f32; 20]; ref_res.len()];
+    let sites: Vec<super::indel_3d::Indel3dAtomSite> = (0..ref_res.len())
+        .map(|i| super::indel_3d::Indel3dAtomSite {
+            ca_xyz: [(i as f32) * 3.8, 0.0, 0.0],
+            chain_seg_id: 0,
+            reliability: SiteFusionReliability::NEUTRAL,
+            ss_class: super::indel_3d::IndelSsClass::CoilLoop,
+            mpnn_info_unit: super::OptionalUnitQ8::NONE,
+        })
+        .collect();
+    let opts = Mpnn3dOnlyOptions {
+        indel_3d_sites: Some(&sites),
+        ..Mpnn3dOnlyOptions::default()
+    };
+
+    // Pure unmodeled deletion: abstains in batch and yields 0.0 penalty in single-construct mode.
+    let del_only = &ref_seq[3..];
+    let del_only_res = extract_construct_residues_clean(del_only);
+    let single = evaluate_mpnn_3d_only_construct_with_options(
+        &del_only_res,
+        &ref_res,
+        &ref_to_atom,
+        &ddg,
+        opts,
+        None,
+    );
+    assert!(
+        single.summary.delta_e_total.abs() < 1e-6,
+        "pure unmodeled deletion must not add 3D gap penalty: {:?}",
+        single.summary
+    );
+
+    // Hybrid (unmodeled del(1..=3) + modeled neutral A21V at 0.0 nats):
+    // composite_score MUST be 0.0 (not -3.2) and top_defect MUST NOT blame del(1..=3).
+    let mut hybrid_bytes = del_only.as_bytes().to_vec();
+    hybrid_bytes[17] = b'V'; // ref pos 21 (0-based 20 -> 17 after 3-aa N-del)
+    let hybrid_seq = String::from_utf8(hybrid_bytes).expect("utf8");
+    let res = evaluate_mpnn_3d_only_batch_with_3d_options(
+        &ref_res,
+        &ref_to_atom,
+        &ddg,
+        &[
+            format!("wt:{ref_seq}"),
+            format!("del_only:{del_only}"),
+            format!("hybrid:{hybrid_seq}"),
+        ],
+        opts,
+    )?;
+    let by = |lbl: &str| {
+        res.entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect(lbl)
+    };
+    assert_eq!(
+        by("del_only").status,
+        BatchVariantStatus::UnscoredOutsideCoverage
+    );
+    assert!(by("del_only").composite_score.is_none());
+    let hyb = by("hybrid");
+    assert_eq!(hyb.status, BatchVariantStatus::Scored);
+    assert!(
+        hyb.composite_score.expect("hybrid score").abs() < 1e-5,
+        "unmodeled deletion must contribute 0.0 bits even with indel_3d_sites: {hyb:?}"
+    );
+    assert!(
+        !hyb.top_defect.as_deref().unwrap_or("").starts_with("del"),
+        "top_defect must not blame unscored deletion: {hyb:?}"
+    );
+    assert_eq!(hyb.unscored_positions.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn rm171_r3_mpnn_3d_only_overhang_internal_insertion_abstains() -> anyhow::Result<()> {
+    let core = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let ref_seq = format!("{core}PPPPPPPP");
+    let ref_res = extract_construct_residues_clean(&ref_seq);
+    let mut ref_to_atom: Vec<Option<usize>> = (0..core.len()).map(Some).collect();
+    ref_to_atom.resize(ref_res.len(), None);
+    let ddg = vec![[-1.0_f32; 20]; core.len()];
+    let sites: Vec<super::indel_3d::Indel3dAtomSite> = (0..core.len())
+        .map(|i| super::indel_3d::Indel3dAtomSite {
+            ca_xyz: [(i as f32) * 3.8, 0.0, 0.0],
+            chain_seg_id: 0,
+            reliability: SiteFusionReliability::NEUTRAL,
+            ss_class: super::indel_3d::IndelSsClass::CoilLoop,
+            mpnn_info_unit: super::OptionalUnitQ8::NONE,
+        })
+        .collect();
+    let batch = vec![
+        format!("wt:{ref_seq}"),
+        format!("oh_ins:{core}PPPPGGGPPPP"),
+        format!("core_ins:{}GGG{}PPPPPPPP", &core[..20], &core[20..]),
+    ];
+
+    for indel_3d_sites in [None, Some(sites.as_slice())] {
+        let res = evaluate_mpnn_3d_only_batch_with_3d_options(
+            &ref_res,
+            &ref_to_atom,
+            &ddg,
+            &batch,
+            Mpnn3dOnlyOptions {
+                indel_3d_sites,
+                ..Mpnn3dOnlyOptions::default()
+            },
+        )?;
+        let by = |lbl: &str| {
+            res.entries
+                .iter()
+                .find(|e| e.construct_label == lbl)
+                .expect(lbl)
+        };
+        let oh = by("oh_ins");
+        assert_eq!(
+            oh.status,
+            BatchVariantStatus::UnscoredOutsideCoverage,
+            "unmodeled overhang insertion must abstain: {oh:?}"
+        );
+        assert!(oh.composite_score.is_none());
+        assert!(oh.mpnn_3d_delta_e.is_none());
+        assert!(oh.top_defect.is_none());
+        assert!(!oh.unscored_positions.is_empty());
+
+        let ci = by("core_ins");
+        assert_eq!(ci.status, BatchVariantStatus::Scored);
+        assert!(ci.composite_score.expect("core_ins score") < 0.0);
+        assert!(ci.unscored_positions.is_empty());
+    }
+    Ok(())
+}

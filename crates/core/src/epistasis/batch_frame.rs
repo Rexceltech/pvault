@@ -336,6 +336,7 @@ struct DiffSlicePair<'a> {
     parent_slice: &'a [Residue],
     r_offset: usize,
     q_offset: usize,
+    cand_stripped_n: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -346,18 +347,38 @@ struct AlignedExtrema {
     last_q: Option<usize>,
 }
 
+/// Returns `true` when two equal-length residue slices differ at most at `2` positions, guarding
+/// fast-path single-residue initiator-`Met1` offset shifts against frame-shifting indels.
+#[inline]
+fn slices_match_closely(a: &[Residue], b: &[Residue]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .filter(|(x, y)| x != y)
+            .take(3)
+            .count()
+            <= 2
+}
+
 /// Returns `true` when the parent construct frame omitted the native initiator `Met1` because an
 /// N-terminal expression cassette replaced it (either stripped inside `batch_frame` via
-/// `frame.stripped_n` or pre-cleaved by the caller so parent residue 0 aligns to MSA column `1`
-/// while centroid column `0` is `Residue::M`).
+/// `frame.stripped_n` with `Met1` absent from `frame.stripped`, or pre-cleaved by the caller so
+/// parent residue 0 aligns to MSA column `1` while centroid column `0` is `Residue::M`).
 #[inline]
 fn parent_missing_native_met1(
     table: &HoistedClusterEpistasisTable,
     frame: &ParentConstructFrame<'_>,
 ) -> bool {
-    frame.stripped_n
-        || (frame.pos_to_col.get(frame.strip_offset0).copied().flatten() == Some(1)
-            && table.centroid_residues.first() == Some(&Residue::M))
+    let col0 = frame.pos_to_col.get(frame.strip_offset0).copied().flatten();
+    (frame.stripped_n && col0 != Some(0) && frame.stripped.first() != Some(&Residue::M))
+        || (col0 == Some(1) && table.centroid_residues.first() == Some(&Residue::M))
+}
+
+/// Returns `true` when a candidate's N-terminal cassette actually replaced `parent`'s initiator
+/// `Met1` rather than being fused in front of an intact `Met1`.
+#[inline]
+fn cand_dropped_initiator_met1(cand_slice: &[Residue], parent_slice: &[Residue]) -> bool {
+    cand_slice.first() != Some(&Residue::M) || parent_slice.get(1) == Some(&Residue::M)
 }
 
 fn resolve_diff_slice_pair<'a>(
@@ -365,8 +386,10 @@ fn resolve_diff_slice_pair<'a>(
     cand: CandFrameSlices<'a>,
     frame: &'a ParentConstructFrame<'a>,
 ) -> Option<DiffSlicePair<'a>> {
-    let cand_tag_replaced_parent_met1 =
-        cand.stripped_n && !frame.stripped_n && frame.stripped.first() == Some(&Residue::M);
+    let cand_tag_replaced_parent_met1 = cand.stripped_n
+        && !frame.stripped_n
+        && frame.stripped.first() == Some(&Residue::M)
+        && cand_dropped_initiator_met1(cand.stripped, frame.stripped);
     let parent_tag_replaced_cand_met1 = !cand.stripped_n
         && parent_missing_native_met1(table, frame)
         && cand.stripped.first() == Some(&Residue::M);
@@ -381,31 +404,32 @@ fn resolve_diff_slice_pair<'a>(
         return None;
     }
 
+    let shift_parent_met1 = cand_tag_replaced_parent_met1
+        && frame.stripped.len() > 1
+        && slices_match_closely(cand.stripped, &frame.stripped[1..]);
+    let shift_cand_met1 = !shift_parent_met1
+        && parent_tag_replaced_cand_met1
+        && cand.stripped.len() > 1
+        && slices_match_closely(&cand.stripped[1..], frame.stripped);
     let use_stripped = cand.stripped_n != frame.stripped_n
         || cand.stripped_c != frame.stripped_c
-        || (parent_tag_replaced_cand_met1
-            && cand.stripped.len() > 1
-            && cand.stripped.len() == frame.stripped.len() + 1);
+        || shift_cand_met1;
     let pair = if use_stripped {
-        if cand_tag_replaced_parent_met1
-            && frame.stripped.len() > 1
-            && cand.stripped.len() + 1 == frame.stripped.len()
-        {
+        if shift_parent_met1 {
             DiffSlicePair {
                 cand_slice: cand.stripped,
                 parent_slice: &frame.stripped[1..],
                 r_offset: frame.strip_offset0 + 1,
                 q_offset: cand.stripped_offset0,
+                cand_stripped_n: cand.stripped_n,
             }
-        } else if parent_tag_replaced_cand_met1
-            && cand.stripped.len() > 1
-            && cand.stripped.len() == frame.stripped.len() + 1
-        {
+        } else if shift_cand_met1 {
             DiffSlicePair {
                 cand_slice: &cand.stripped[1..],
                 parent_slice: frame.stripped,
                 r_offset: frame.strip_offset0,
                 q_offset: cand.stripped_offset0 + 1,
+                cand_stripped_n: cand.stripped_n,
             }
         } else {
             DiffSlicePair {
@@ -413,6 +437,7 @@ fn resolve_diff_slice_pair<'a>(
                 parent_slice: frame.stripped,
                 r_offset: frame.strip_offset0,
                 q_offset: cand.stripped_offset0,
+                cand_stripped_n: cand.stripped_n,
             }
         }
     } else {
@@ -421,6 +446,7 @@ fn resolve_diff_slice_pair<'a>(
             parent_slice: frame.raw,
             r_offset: 0,
             q_offset: 0,
+            cand_stripped_n: cand.stripped_n,
         }
     };
     Some(pair)
@@ -511,15 +537,27 @@ fn record_terminal_indel_diffs(
     if let Some(f_r) = extrema.first_r
         && f_r > 0
     {
-        let before1 = extrema
-            .first_q
-            .and_then(|fq| u16::try_from(slices.q_offset + fq + 1).ok());
-        acc.record_deletion_span(
-            frame,
-            slices.r_offset..(slices.r_offset + f_r),
-            (None, before1),
-            rel_indel_hint,
-        );
+        // Symmetric N-terminal initiator-Met1 tag-swap exemption: when a candidate's N-terminal
+        // cassette replaced the parent's native initiator Met1, omit the 1-aa Met1 deletion even
+        // when the candidate also carries other indels preventing equal-length fast-path slicing.
+        let is_cand_tag_replaced_parent_met1 = f_r == 1
+            && extrema.first_q == Some(0)
+            && slices.r_offset == frame.strip_offset0
+            && slices.parent_slice.first() == Some(&Residue::M)
+            && slices.cand_stripped_n
+            && !frame.stripped_n
+            && cand_dropped_initiator_met1(slices.cand_slice, slices.parent_slice);
+        if !is_cand_tag_replaced_parent_met1 {
+            let before1 = extrema
+                .first_q
+                .and_then(|fq| u16::try_from(slices.q_offset + fq + 1).ok());
+            acc.record_deletion_span(
+                frame,
+                slices.r_offset..(slices.r_offset + f_r),
+                (None, before1),
+                rel_indel_hint,
+            );
+        }
     }
     if let Some(l_r) = extrema.last_r
         && l_r + 1 < slices.parent_slice.len()
@@ -585,16 +623,7 @@ pub(super) fn analyze_parent_anchored_construct_diff(
         .or(cand.scan_indel_penalty);
 
     let mut acc = DiffAccumulator::default();
-    let equal_len_few_subs = slices.cand_slice.len() == slices.parent_slice.len()
-        && slices
-            .parent_slice
-            .iter()
-            .zip(slices.cand_slice.iter())
-            .filter(|(a, b)| a != b)
-            .take(3)
-            .count()
-            <= 2;
-    if equal_len_few_subs {
+    if slices_match_closely(slices.cand_slice, slices.parent_slice) {
         for (i, (&ref_aa, &cand_aa)) in slices
             .parent_slice
             .iter()
