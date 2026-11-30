@@ -267,10 +267,10 @@ fn looks_like_edit_atom(token: &str) -> bool {
     {
         return true;
     }
-    // `<WT><digits>...del`
+    // `<WT><digits>...del` or `<digits>...del` (e.g. `S54del`, `54del`, `54_56del`, `54-56del`)
     if lower.ends_with("del")
-        && b[0].is_ascii_alphabetic()
-        && b.get(1).is_some_and(u8::is_ascii_digit)
+        && (b[0].is_ascii_digit()
+            || (b[0].is_ascii_alphabetic() && b.get(1).is_some_and(u8::is_ascii_digit)))
     {
         return true;
     }
@@ -491,11 +491,14 @@ fn parse_single_edit_atom(token: &str, idx: usize) -> Result<MutationEditOp, Mut
         });
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("del") || lower.ends_with("del") {
+    if lower.starts_with("del") {
         return parse_deletion_atom(trimmed, &lower, idx);
     }
     if lower.starts_with("ins") || lower.contains("ins") {
         return parse_insertion_atom(trimmed, &lower, idx);
+    }
+    if lower.ends_with("del") {
+        return parse_deletion_atom(trimmed, &lower, idx);
     }
     let bytes = trimmed.as_bytes();
     let wt = parse_canonical_residue(bytes[0], idx, trimmed)?;
@@ -1054,5 +1057,63 @@ mod tests {
         assert_eq!(parsed.edits.len(), 16);
         assert!(parsed.label.len() <= MAX_MUTATION_LABEL_BYTES);
         assert!(parsed.label.ends_with("..."));
+    }
+
+    #[test]
+    fn mutation_spec_supports_del_suffixed_insertions_and_digit_led_del_permutation_invariance() {
+        let wt = to_res("MACDEFGHIK");
+        // Insertions ending in canonical amino-acid motifs `DEL` / `KDEL` / `INSDEL` must not be
+        // misrouted to deletion parsing (e.g. canonical ER-retention tag KDEL).
+        let del_suffix_specs = vec![
+            "ins5KDEL".to_owned(),
+            "V01:ins5KDEL".to_owned(),
+            "5_6insKDEL".to_owned(),
+            "E5_F6insKDEL".to_owned(),
+            "ins5DEL".to_owned(),
+            "ins5INSDEL".to_owned(),
+            "ins10HDEL".to_owned(),
+        ];
+        let out = materialize_mutation_specs(&del_suffix_specs, &wt)
+            .expect("DEL-suffixed insertions must parse and apply cleanly");
+        assert_eq!(out[0], ">ins5KDEL\nMACDEKDELFGHIK");
+        assert_eq!(out[1], ">V01\nMACDEKDELFGHIK");
+        assert_eq!(out[2], ">ins5KDEL\nMACDEKDELFGHIK");
+        assert_eq!(out[3], ">E5_F6insKDEL\nMACDEKDELFGHIK");
+        assert_eq!(out[4], ">ins5DEL\nMACDEDELFGHIK");
+        assert_eq!(out[5], ">ins5INSDEL\nMACDEINSDELFGHIK");
+        assert_eq!(out[6], ">ins10HDEL\nMACDEFGHIKHDEL");
+
+        // Digit-led deletions must remain permutation-invariant with substitutions and never be
+        // silently swallowed as variant labels.
+        let p_ab = parse_mutation_spec("4_6del:K10R", 0).expect("4_6del:K10R");
+        let p_ba = parse_mutation_spec("K10R:4_6del", 0).expect("K10R:4_6del");
+        assert_eq!(p_ab.edits.len(), 2);
+        assert_eq!(p_ba.edits.len(), 2);
+        assert_eq!(
+            apply_mutation_edits(&p_ab.edits, &wt, 0).expect("ab"),
+            apply_mutation_edits(&p_ba.edits, &wt, 0).expect("ba")
+        );
+        assert_eq!(
+            apply_mutation_edits(&p_ab.edits, &wt, 0).expect("ab"),
+            to_res("MACGHIR")
+        );
+
+        let s_ab = parse_mutation_spec("5del:K10R", 0).expect("5del:K10R");
+        let s_ba = parse_mutation_spec("K10R:5del", 0).expect("K10R:5del");
+        assert_eq!(s_ab.edits.len(), 2);
+        assert_eq!(
+            apply_mutation_edits(&s_ab.edits, &wt, 0).expect("s_ab"),
+            apply_mutation_edits(&s_ba.edits, &wt, 0).expect("s_ba")
+        );
+
+        // Malformed leading digit-led deletions must fail closed instead of becoming labels.
+        assert!(matches!(
+            parse_mutation_spec("6_4del:K10R", 0),
+            Err(MutationSpecError::MalformedToken { .. })
+        ));
+        assert!(matches!(
+            parse_mutation_spec("0del:K10R", 0),
+            Err(MutationSpecError::MalformedToken { .. })
+        ));
     }
 }

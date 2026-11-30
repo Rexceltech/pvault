@@ -657,6 +657,49 @@ impl<S: VaultStorage> McpServer<S> {
         })
     }
 
+    fn find_parent_accession_in_candidates(
+        candidates: &[(String, pvault_query::VaultService<S>)],
+        accession: &str,
+    ) -> Option<ResolvedEvaluateTarget<S>> {
+        if candidates.len() <= 1 {
+            return None;
+        }
+        for (vname, svc) in candidates {
+            let exact = svc
+                .lookup(
+                    LookupQuery::ExactAccession(accession),
+                    LookupEnrichment::FastSoa,
+                )
+                .is_ok_and(|v| !v.is_empty());
+            if exact {
+                return Some(ResolvedEvaluateTarget {
+                    vault_name: vname.clone(),
+                    svc: svc.clone(),
+                    cluster_pin: pvault_audit::ClusterPin::None,
+                });
+            }
+        }
+        for (vname, svc) in candidates {
+            let stem = svc
+                .lookup(
+                    LookupQuery::AccessionStem {
+                        stem: accession,
+                        limit: NonZeroU32::MIN,
+                    },
+                    LookupEnrichment::FastSoa,
+                )
+                .is_ok_and(|v| !v.is_empty());
+            if stem {
+                return Some(ResolvedEvaluateTarget {
+                    vault_name: vname.clone(),
+                    svc: svc.clone(),
+                    cluster_pin: pvault_audit::ClusterPin::None,
+                });
+            }
+        }
+        None
+    }
+
     fn resolve_parent_evaluate_target(
         &self,
         spec: &EvaluateTargetSpec<'_>,
@@ -666,42 +709,25 @@ impl<S: VaultStorage> McpServer<S> {
         let is_single_token = !trimmed.starts_with('>')
             && !trimmed.contains(':')
             && !trimmed.bytes().any(|b| b.is_ascii_whitespace());
-        if is_single_token
-            && let Ok(group) = self.resolve_vault_targets(spec.params.vault.as_deref())
-            && group.len() > 1
-        {
-            for (vname, svc) in &group.targets {
-                let exact = svc
-                    .lookup(
-                        LookupQuery::ExactAccession(trimmed),
-                        LookupEnrichment::FastSoa,
-                    )
-                    .is_ok_and(|v| !v.is_empty());
-                if exact {
-                    return Ok(ResolvedEvaluateTarget {
-                        vault_name: vname.clone(),
-                        svc: svc.clone(),
-                        cluster_pin: pvault_audit::ClusterPin::None,
-                    });
+        if is_single_token {
+            let group = self.resolve_vault_targets(spec.params.vault.as_deref())?;
+            let candidates: Vec<(String, pvault_query::VaultService<S>)> = if group.len() > 1 {
+                group.targets
+            } else if Self::is_default_vault_request(spec.params.vault.as_deref()) {
+                let (primary_name, primary_svc) =
+                    self.resolve_primary_vault(spec.params.vault.as_deref())?;
+                let mut cands = vec![(primary_name.clone(), primary_svc)];
+                for (name, svc) in self.sorted_named_vault_candidates() {
+                    if name != primary_name {
+                        cands.push((name, svc));
+                    }
                 }
-            }
-            for (vname, svc) in &group.targets {
-                let stem = svc
-                    .lookup(
-                        LookupQuery::AccessionStem {
-                            stem: trimmed,
-                            limit: NonZeroU32::MIN,
-                        },
-                        LookupEnrichment::FastSoa,
-                    )
-                    .is_ok_and(|v| !v.is_empty());
-                if stem {
-                    return Ok(ResolvedEvaluateTarget {
-                        vault_name: vname.clone(),
-                        svc: svc.clone(),
-                        cluster_pin: pvault_audit::ClusterPin::None,
-                    });
-                }
+                cands
+            } else {
+                Vec::new()
+            };
+            if let Some(found) = Self::find_parent_accession_in_candidates(&candidates, trimmed) {
+                return Ok(found);
             }
         }
         if let Some(parent_seq_hint) = extract_parent_seq_hint(trimmed) {

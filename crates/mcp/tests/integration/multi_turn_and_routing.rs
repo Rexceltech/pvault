@@ -1447,3 +1447,79 @@ fn test_wave2_mcp_default_vault_name_and_structure_vault_handle_resolution() -> 
     assert_eq!(reuse_named["matched_seq_count"].as_u64(), Some(1));
     Ok(())
 }
+
+#[test]
+fn rm168_single_default_multi_vault_parent_accession_routes_to_owning_named_vault()
+-> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let default_seq = "MKKLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL";
+    let named_seq = "MACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIK";
+    let named_seq_b = "MACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIR";
+
+    let sto_default = format!(
+        "# STOCKHOLM 1.0\n#=GF ID DefaultOnly\n#=GF AC PF93001.1\n\
+         #=GS P10001 DE Default protein\n\
+         P10001 {default_seq}\n//\n"
+    );
+    let sto_named = format!(
+        "# STOCKHOLM 1.0\n#=GF ID NamedOwner\n#=GF AC PF93002.1\n\
+         #=GS P20002 DE Secondary named vault protein\n\
+         #=GS P20003 DE Secondary homolog\n\
+         P20002 {named_seq}\n\
+         P20003 {named_seq_b}\n//\n"
+    );
+
+    let default_path = tmp.path().join("default_only.pvault");
+    let mut w_def = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_default.as_bytes()), |c| {
+        w_def.add_cluster(c)
+    })?;
+    w_def.finish(&default_path)?;
+
+    let named_path = tmp.path().join("sprot_named.pvault");
+    let mut w_named = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_named.as_bytes()), |c| {
+        w_named.add_cluster(c)
+    })?;
+    w_named.finish(&named_path)?;
+
+    let r_def = Arc::new(VaultReader::open(LocalMmapStorage::open(&default_path)?)?);
+    let r_named = Arc::new(VaultReader::open(LocalMmapStorage::open(&named_path)?)?);
+    let mut server = McpServer::with_shared(Arc::clone(&r_def))
+        .with_default_vault_name("default_only")
+        .with_named_vault("default_only", VaultService::new(r_def))
+        .with_named_vault("sprot_named", VaultService::new(r_named));
+
+    // Omitting `vault` must discover `P20002` inside `sprot_named` even though `default` is a
+    // single vault (`group.len() == 1`).
+    let res = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "parent": "P20002",
+            "mutations": ["A2V", "ins5KDEL"]
+        }),
+    )?;
+    let leaderboard = res["batch_leaderboard"]
+        .as_array()
+        .expect("batch_leaderboard for 2 mutations");
+    assert_eq!(leaderboard.len(), 2);
+
+    // Explicit `vault: "default_only"` must stay strictly scoped and fail closed on `P20002`.
+    let scoped_err = server
+        .call_tool(
+            "pvault_evaluate_construct",
+            &json!({
+                "vault": "default_only",
+                "parent": "P20002",
+                "mutations": ["A2V"]
+            }),
+        )
+        .expect_err("explicit vault must not cross-route to sprot_named");
+    assert!(
+        scoped_err.to_string().contains("P20002"),
+        "expected error mentioning P20002, got: {scoped_err}"
+    );
+    Ok(())
+}
