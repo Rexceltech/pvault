@@ -609,6 +609,69 @@ pub fn format_bounded_site_context(
     track: &PerResidue3dSiteTrack,
     events: &[ConstructMutationEvent],
 ) -> Option<String> {
+    format_bounded_site_context_with_offset(track, events, 0)
+}
+
+/// Frame-checked wrapper over [`format_bounded_site_context`] (`INV-BATCH-3AXIS-SITE-CTX-1`,
+/// `INV-AUDIT-ADT-TRUST-5`) preventing cross-frame indexing when `events` are in expressed-parent
+/// coordinates (`1..=parent_raw_len`) while `track` is either expressed-length (`parent_raw_len`)
+/// or cargo-length (`cargo_len` at `cargo_offset0`). Fails closed (`None`) on any other mismatch.
+#[must_use]
+pub(super) fn format_bounded_site_context_aligned(
+    track: &PerResidue3dSiteTrack,
+    events: &[ConstructMutationEvent],
+    parent_raw_len: usize,
+    cargo_offset0: usize,
+    cargo_len: usize,
+) -> Option<String> {
+    if track.entries.len() == parent_raw_len {
+        format_bounded_site_context_with_offset(track, events, 0)
+    } else if cargo_offset0 > 0 && track.entries.len() == cargo_len {
+        format_bounded_site_context_with_offset(track, events, cargo_offset0)
+    } else {
+        None
+    }
+}
+
+fn lookup_event_site_entry(
+    track: &PerResidue3dSiteTrack,
+    ev: ConstructMutationEvent,
+    track_pos_offset0: usize,
+) -> Option<Residue3dSiteEntry> {
+    let off = u16::try_from(track_pos_offset0).ok()?;
+    match ev {
+        ConstructMutationEvent::Sub { pos1 } => {
+            let shifted = pos1.get().checked_sub(off).and_then(ConstructPos1::new)?;
+            track.get_1based(shifted).copied()
+        }
+        ConstructMutationEvent::DelSpan { start1, end1 } => {
+            if off == 0 {
+                track.summarize_span(start1, end1)
+            } else {
+                let s = start1.max(off.saturating_add(1));
+                if end1 < s {
+                    return None;
+                }
+                track.summarize_span(s - off, end1 - off)
+            }
+        }
+        ConstructMutationEvent::InsJunction { after_pos1, .. } => {
+            if off == 0 {
+                let anchor = after_pos1.max(1);
+                ConstructPos1::new(anchor).and_then(|p| track.get_1based(p).copied())
+            } else {
+                let shifted = after_pos1.checked_sub(off).and_then(ConstructPos1::new)?;
+                track.get_1based(shifted).copied()
+            }
+        }
+    }
+}
+
+fn format_bounded_site_context_with_offset(
+    track: &PerResidue3dSiteTrack,
+    events: &[ConstructMutationEvent],
+    track_pos_offset0: usize,
+) -> Option<String> {
     if events.is_empty() || track.entries.is_empty() {
         return None;
     }
@@ -622,15 +685,7 @@ pub fn format_bounded_site_context(
 
     for &ev in &ordered {
         token_buf.clear();
-        let entry_opt = match ev {
-            ConstructMutationEvent::Sub { pos1 } => track.get_1based(pos1).copied(),
-            ConstructMutationEvent::DelSpan { start1, end1 } => track.summarize_span(start1, end1),
-            ConstructMutationEvent::InsJunction { after_pos1, .. } => {
-                let anchor = after_pos1.max(1);
-                ConstructPos1::new(anchor).and_then(|p| track.get_1based(p).copied())
-            }
-        };
-        let Some(entry) = entry_opt else {
+        let Some(entry) = lookup_event_site_entry(track, ev, track_pos_offset0) else {
             continue;
         };
         if !entry.write_tokens(&mut token_buf) {

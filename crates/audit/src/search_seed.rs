@@ -164,16 +164,18 @@ pub(crate) fn explicit_pin_passes_homology_gate(
 }
 
 impl ResolvedClusterMatch {
-    /// Classifies a chain's Stage-1 search result under `cluster_pin` and `raw_is_empty`.
+    /// Classifies a chain's Stage-1 search result under `cluster_pin` and
+    /// `seeded_from_cluster_centroid` (`true` ONLY for cluster-only audits whose sequence was
+    /// unpacked directly from the pinned cluster centroid, never for `parent`-seeded audits).
     #[must_use]
     pub(crate) fn classify(
         cluster_pin: ClusterPin,
-        raw_is_empty: bool,
+        seeded_from_cluster_centroid: bool,
         top_hit: Option<&TransitiveClusterHit>,
         pinned_family_name: Option<String>,
     ) -> Self {
         if let ClusterPin::UserExplicit(cid) = cluster_pin
-            && !raw_is_empty
+            && !seeded_from_cluster_centroid
             && !explicit_pin_passes_homology_gate(cid, top_hit)
         {
             let aligned_cols = top_hit
@@ -1120,18 +1122,39 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .flatten()
         })
     }
+}
 
+/// Outcome of Stage-0 empty-chain seeding (`INV-AUDIT-ADT-TRUST-3`).
+pub(crate) enum EmptyChainSeedOutcome {
+    EarlyEmptyReport(Box<ConstructAuditReportDto>),
+    Ready {
+        seeded_from_parent: bool,
+        seeded_from_cluster_centroid: bool,
+    },
+}
+
+impl EmptyChainSeedOutcome {
+    const READY_DIRECT: Self = Self::Ready {
+        seeded_from_parent: false,
+        seeded_from_cluster_centroid: false,
+    };
+    const READY_CLUSTER_CENTROID: Self = Self::Ready {
+        seeded_from_parent: false,
+        seeded_from_cluster_centroid: true,
+    };
+}
+
+impl<S: VaultStorage> AuditSvc<'_, S> {
     pub(crate) fn seed_or_bail_on_empty_chains(
         self,
         spec: EmptyChainSeedSpec<'_>,
         cluster_pin: &mut ClusterPin,
         seeded_unique_member_sid: &mut Option<SeqId>,
-        seeded_from_parent: &mut bool,
         parsed: &mut TolerantParsedChains,
-    ) -> anyhow::Result<Option<ConstructAuditReportDto>> {
+    ) -> anyhow::Result<EmptyChainSeedOutcome> {
         let query = spec.query;
         if !parsed.chains.is_empty() {
-            return Ok(None);
+            return Ok(EmptyChainSeedOutcome::READY_DIRECT);
         }
         let has_suite_req = query.batch_construct_seqs.is_some() || query.dms_span.is_some();
         if !spec.raw_is_empty {
@@ -1140,23 +1163,26 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     "construct_seq/fasta_query must contain at least one canonical amino acid"
                 );
             }
-            return Ok(Some(finalize_empty_audit_report(
-                query.policy(),
-                std::mem::take(&mut parsed.issues),
+            return Ok(EmptyChainSeedOutcome::EarlyEmptyReport(Box::new(
+                finalize_empty_audit_report(query.policy(), std::mem::take(&mut parsed.issues)),
             )));
         }
 
+        let mut seeded_from_parent = false;
         if !spec.raw_parents.is_empty()
             && seed_empty_chains_from_parent(
                 spec.raw_parents,
                 has_suite_req,
                 query.candidate_seqs.is_some(),
                 cluster_pin,
-                seeded_from_parent,
+                &mut seeded_from_parent,
                 parsed,
             )?
         {
-            return Ok(None);
+            return Ok(EmptyChainSeedOutcome::Ready {
+                seeded_from_parent,
+                seeded_from_cluster_centroid: false,
+            });
         }
 
         if !cluster_pin.is_pinned() && !spec.sampled_batch_candidates.is_empty() {
@@ -1176,7 +1202,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 residues: rep.residues.clone(),
                 termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
             });
-            return Ok(None);
+            return Ok(EmptyChainSeedOutcome::READY_DIRECT);
         }
 
         if spec.sampled_batch_candidates.is_empty()
@@ -1189,7 +1215,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             )?
             && done
         {
-            return Ok(None);
+            return Ok(EmptyChainSeedOutcome::READY_DIRECT);
         }
 
         if let Some(cid) = cluster_pin.cluster_id() {
@@ -1204,7 +1230,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     residues: profile.residues,
                     termini,
                 });
-                return Ok(None);
+                return Ok(EmptyChainSeedOutcome::READY_CLUSTER_CENTROID);
             }
         }
 
@@ -1213,9 +1239,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 "scan_mutagenesis_span / construct_seqs requires a resolved cluster_id/family or homologous construct sequence"
             );
         }
-        Ok(Some(finalize_empty_audit_report(
-            query.policy(),
-            std::mem::take(&mut parsed.issues),
+        Ok(EmptyChainSeedOutcome::EarlyEmptyReport(Box::new(
+            finalize_empty_audit_report(query.policy(), std::mem::take(&mut parsed.issues)),
         )))
     }
 

@@ -6604,3 +6604,190 @@ fn parent_anchored_cassette_edits_route_accurately_across_msa_and_mpnn_3d_only()
     .expect("mpnn 3d batch");
     assert_cassette_batch_rows(&lb_mpnn.entries, "mpnn");
 }
+
+fn build_tagged_site_track_fixture() -> (
+    Vec<Residue>,
+    Vec<Residue>,
+    Vec<String>,
+    super::site_context::PerResidue3dSiteTrack,
+    super::site_context::PerResidue3dSiteTrack,
+) {
+    use super::site_context::{
+        PerResidue3dSiteTrack, Residue3dSiteEntry, ResidueBurialClass, ResidueDsspClass,
+    };
+    const TAG_TEV: &str = "MGSSHHHHHHSSGENLYFQG";
+    const CORE: &str = "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITK";
+    let core_res = extract_construct_residues_clean(CORE);
+    let parent_str = format!("{TAG_TEV}{CORE}");
+    let parent_res = extract_construct_residues_clean(&parent_str);
+    let mutate_pos1 = |s: &str, pos1: usize, to: u8| -> String {
+        let mut b = s.as_bytes().to_vec();
+        b[pos1 - 1] = to;
+        String::from_utf8(b).expect("ascii")
+    };
+    let cand_h5a = mutate_pos1(&parent_str, 5, b'A');
+    let cand_q19a = mutate_pos1(&parent_str, 19, b'A');
+    let cand_hybrid = mutate_pos1(&cand_h5a, 31, b'A');
+    let batch = vec![
+        format!("wt:{parent_str}"),
+        format!("h5a:{cand_h5a}"),
+        format!("q19a:{cand_q19a}"),
+        format!("hybrid:{cand_hybrid}"),
+    ];
+    let mut cargo_track = PerResidue3dSiteTrack::empty(core_res.len());
+    cargo_track.entries[4] = Residue3dSiteEntry {
+        burial: Some(ResidueBurialClass::Surface),
+        dssp: Some(ResidueDsspClass::Strand),
+        ..Residue3dSiteEntry::default()
+    };
+    cargo_track.entries[10] = Residue3dSiteEntry {
+        burial: Some(ResidueBurialClass::Core),
+        dssp: Some(ResidueDsspClass::Helix),
+        ..Residue3dSiteEntry::default()
+    };
+    let mut exp_track = PerResidue3dSiteTrack::empty(parent_res.len());
+    exp_track.entries[TAG_TEV.len()..].copy_from_slice(&cargo_track.entries);
+    (core_res, parent_res, batch, cargo_track, exp_track)
+}
+
+#[test]
+fn parent_anchored_contextual_cargo_msa_site_track_frame_parity() {
+    let (core_res, parent_res, batch, cargo_track, exp_track) = build_tagged_site_track_fixture();
+    let (table, _) = build_rw3_kras_test_table(&core_res, "", None);
+    for (label, track) in [
+        ("msa_exp_track", &exp_track),
+        ("msa_cargo_track", &cargo_track),
+    ] {
+        let lb = table
+            .evaluate_construct_batch_with_options(
+                &batch,
+                BatchEvalOptions {
+                    parent_policy: BatchParentPolicy::ContextualParent(&core_res),
+                    reference_envelope: table.aligned_centroid_envelope(&core_res),
+                    site_track: Some(track),
+                    expressed_parent_residues: Some(&parent_res),
+                    ..BatchEvalOptions::default()
+                },
+            )
+            .expect(label);
+        let by = |k: &str| lb.entries.iter().find(|e| e.construct_label == k).expect(k);
+        assert_eq!(
+            by("h5a").status,
+            BatchVariantStatus::UnscoredOutsideCoverage,
+            "{label}"
+        );
+        assert_eq!(
+            by("q19a").status,
+            BatchVariantStatus::UnscoredOutsideCoverage,
+            "{label}"
+        );
+        let hyb = by("hybrid");
+        assert_eq!(hyb.status, BatchVariantStatus::Scored, "{label}");
+        assert_eq!(hyb.mutated_sites, 2, "{label}");
+        assert_eq!(
+            hyb.unscored_positions,
+            vec![ConstructPos1::new(5).expect("5")],
+            "{label}"
+        );
+        let site = hyb.site.as_deref().unwrap_or("");
+        assert!(
+            site.contains("31:core,H"),
+            "{label}: expected expressed pos 31 site, got {site:?}"
+        );
+        assert!(
+            !site.contains("5:"),
+            "{label}: tag pos 5 must never fabricate 3D context: {site:?}"
+        );
+    }
+}
+
+#[test]
+fn parent_anchored_mpnn_3d_only_site_track_frame_parity() {
+    let (core_res, parent_res, batch, cargo_track, exp_track) = build_tagged_site_track_fixture();
+    let ref_to_atom_cargo: Vec<Option<usize>> = (0..core_res.len()).map(Some).collect();
+    let mut ddg = vec![[-2.0_f32; 20]; core_res.len()];
+    for (i, &aa) in core_res.iter().enumerate() {
+        ddg[i][aa.as_usize()] = 0.0;
+    }
+    for (label, track) in [
+        ("mpnn_exp_track", &exp_track),
+        ("mpnn_cargo_track", &cargo_track),
+    ] {
+        let lb = evaluate_mpnn_3d_only_batch_with_3d_options(
+            &core_res,
+            &ref_to_atom_cargo,
+            &ddg,
+            &batch,
+            Mpnn3dOnlyOptions {
+                site_track: Some(track),
+                expressed_parent_residues: Some(&parent_res),
+                ..Mpnn3dOnlyOptions::default()
+            },
+        )
+        .expect(label);
+        let hyb = lb
+            .entries
+            .iter()
+            .find(|e| e.construct_label == "hybrid")
+            .expect("hybrid");
+        assert_eq!(hyb.status, BatchVariantStatus::Scored, "{label}");
+        assert_eq!(
+            hyb.unscored_positions,
+            vec![ConstructPos1::new(5).expect("5")],
+            "{label}"
+        );
+        assert!(
+            hyb.top_defect
+                .as_deref()
+                .is_some_and(|d| d.starts_with("E31A")),
+            "{label}: expected expressed-frame E31A top_defect, got {:?}",
+            hyb.top_defect
+        );
+        let site = hyb.site.as_deref().unwrap_or("");
+        assert!(
+            site.contains("31:core,H"),
+            "{label}: expected expressed pos 31 site, got {site:?}"
+        );
+        assert!(
+            !site.contains("5:"),
+            "{label}: tag pos 5 must never fabricate 3D context: {site:?}"
+        );
+    }
+}
+
+#[test]
+fn parent_anchored_alt_tag_replacing_met1_preserves_tag_peel_symmetry() {
+    const TAG_TEV: &str = "MHHHHHHENLYFQG";
+    const TAG_HRV3C: &str = "MHHHHHHLEVLFQGP";
+    const CORE: &str = "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITK";
+    let core_res = extract_construct_residues_clean(CORE);
+    let tev_with_met = format!("{TAG_TEV}{CORE}");
+    let hrv3c_no_met = format!("{TAG_HRV3C}{}", &CORE[1..]);
+    let (table, _) = build_rw3_kras_test_table(&core_res, "", None);
+
+    for (dir, parent_s, cand_s) in [
+        ("tev_to_hrv3c_drop_met1", &tev_with_met, &hrv3c_no_met),
+        ("hrv3c_to_tev_restore_met1", &hrv3c_no_met, &tev_with_met),
+    ] {
+        let p_res = extract_construct_residues_clean(parent_s);
+        let lb = table
+            .evaluate_construct_batch_with_options(
+                &[format!("swap:{cand_s}")],
+                BatchEvalOptions {
+                    parent_policy: BatchParentPolicy::ForcedVariantParent(&p_res),
+                    reference_envelope: table.aligned_centroid_envelope(&core_res),
+                    expressed_parent_residues: Some(&p_res),
+                    ..BatchEvalOptions::default()
+                },
+            )
+            .expect(dir);
+        let row = &lb.entries[0];
+        assert_eq!(row.status, BatchVariantStatus::Scored, "{dir}");
+        assert_eq!(
+            row.mutated_sites, 0,
+            "{dir}: intact swap replacing Met1 must be WT"
+        );
+        assert_eq!(row.top_defect.as_deref(), Some("WT"), "{dir}");
+        assert!(row.unscored_positions.is_empty(), "{dir}");
+    }
+}

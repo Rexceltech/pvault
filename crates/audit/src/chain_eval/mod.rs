@@ -1819,11 +1819,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                             .or_else(|| meta.seq_tax_id(sid))
                     })
             });
-        let acc_hint = stage1
-            .annotations
-            .matched_accession
-            .as_deref()
-            .or(Some(input.expressed_chain.header.as_str()));
+        let acc_hint = biology::TaxonomicKingdom::select_accession_hint(
+            input.exact_member_anchor.is_some() || top_hit_ok,
+            stage1.annotations.matched_accession.as_deref(),
+            input.expressed_chain.header.as_str(),
+        );
         biology::TaxonomicKingdom::resolve(
             matched_tax_id,
             meta.taxonomy().map(std::sync::Arc::as_ref),

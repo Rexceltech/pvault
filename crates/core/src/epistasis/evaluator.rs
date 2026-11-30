@@ -36,7 +36,7 @@ use super::potts::{
 };
 use super::site_context::{
     BatchEvalResult, BatchLeaderboardMeta, BatchOutlierKind, BatchVariantStatus,
-    PerResidue3dSiteTrack, format_bounded_site_context,
+    PerResidue3dSiteTrack, format_bounded_site_context_aligned,
 };
 use super::{
     DEFAULT_DMS_TOP_K, EPISTASIS_MARGINAL_SUPPORT_KAPPA, EPISTASIS_PMI_CONTINUITY_TAU,
@@ -1808,6 +1808,25 @@ impl PreparedBatchEvaluator<'_> {
             self.parent_stripped,
             self.parent_projection.as_ref(),
         ) {
+            if !p_strip.stripped_n_cassette
+                && !p_strip.stripped_c_cassette
+                && let Some(exp) = self.expressed_parent_residues
+                && exp.len() > p_raw.len()
+                && let Some(exp_offset0) = exp.windows(p_raw.len()).position(|w| w == p_raw)
+            {
+                return Some(
+                    ParentConstructFrame::from_pairs(
+                        exp,
+                        p_strip.slice,
+                        exp_offset0.saturating_add(p_strip.offset0),
+                        exp_offset0 > 0,
+                        exp_offset0.saturating_add(p_raw.len()) < exp.len(),
+                        p_proj.parent_pairs(),
+                        c_len,
+                    )
+                    .with_parent_raw_offset0(exp_offset0),
+                );
+            }
             return Some(ParentConstructFrame::from_pairs(
                 p_raw,
                 p_strip.slice,
@@ -6344,8 +6363,15 @@ fn build_parent_anchored_entry(
     };
     let effect_class = Some(MutationalEffectClass::from_delta_e(composite_score));
     let site = if diff.mutated_sites > 0 {
-        ctx.site_track
-            .and_then(|track| format_bounded_site_context(track, &diff.events))
+        ctx.site_track.and_then(|track| {
+            format_bounded_site_context_aligned(
+                track,
+                &diff.events,
+                frame.raw.len(),
+                frame.strip_offset0,
+                frame.stripped.len(),
+            )
+        })
     } else {
         None
     };

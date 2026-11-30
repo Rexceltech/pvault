@@ -12,6 +12,10 @@ pub(super) struct ParentConstructFrame<'a> {
     pub(super) raw: &'a [Residue],
     pub(super) stripped: &'a [Residue],
     pub(super) strip_offset0: usize,
+    /// Offset of `parent_raw_residues` inside `raw` when `raw` was promoted to
+    /// `expressed_parent_residues` (`0` otherwise). Guards `ref_to_mpnn_atom` & `site_track`
+    /// lookups against cross-frame shifts (`INV-AUDIT-ADT-TRUST-5`).
+    pub(super) parent_raw_offset0: usize,
     pub(super) stripped_n: bool,
     pub(super) stripped_c: bool,
     /// Mapping from `0..raw.len()` -> `Option<centroid_col0>`.
@@ -49,10 +53,33 @@ impl<'a> ParentConstructFrame<'a> {
             raw,
             stripped,
             strip_offset0,
+            parent_raw_offset0: 0,
             stripped_n,
             stripped_c,
             pos_to_col,
             msa_r_bounds,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn with_parent_raw_offset0(mut self, offset0: usize) -> Self {
+        self.parent_raw_offset0 = offset0;
+        self
+    }
+
+    /// Maps a 0-based `raw` position to its MPNN 3D atom index, accounting for `parent_raw_offset0`
+    /// when `ref_to_mpnn_atom` was built in the cargo frame rather than the expressed frame.
+    #[inline]
+    #[must_use]
+    fn mpnn_atom_for_raw_pos(&self, map: &[Option<usize>], r_idx: usize) -> Option<usize> {
+        if map.len() == self.raw.len() {
+            map.get(r_idx).copied().flatten()
+        } else if self.parent_raw_offset0 > 0 {
+            let cargo_idx = r_idx.checked_sub(self.parent_raw_offset0)?;
+            map.get(cargo_idx).copied().flatten()
+        } else {
+            map.get(r_idx).copied().flatten()
         }
     }
 }
@@ -182,7 +209,7 @@ impl DiffAccumulator {
         if let Some(mpnn) = mpnn_context
             && let Some(atom_idx) = mpnn
                 .ref_to_mpnn_atom
-                .and_then(|map| map.get(r_idx).copied().flatten())
+                .and_then(|map| frame.mpnn_atom_for_raw_pos(map, r_idx))
             && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
         {
             match mpnn_relative_ddg(row, ref_aa, cand_aa) {
@@ -923,8 +950,15 @@ fn partition_n_term_cassette(
         .unwrap_or(cand_stripped_offset0)
         .min(cand_raw.len());
     let cand_n_prefix = &cand_raw[..n_boundary];
+    let boundary_consistent = n_boundary == cand_stripped_offset0
+        || (cand_stripped_offset0 == n_boundary.saturating_add(1)
+            && parent.cargo.first() == Some(&Residue::M)
+            && cand_raw.get(cand_stripped_offset0) != Some(&Residue::M))
+        || (n_boundary == cand_stripped_offset0.saturating_add(1)
+            && cand_raw.get(cand_stripped_offset0) == Some(&Residue::M)
+            && parent.cargo.first() != Some(&Residue::M));
     let is_intact_swap = cand_stripped_n
-        && n_boundary == cand_stripped_offset0
+        && boundary_consistent
         && is_distinct_intact_cassette_swap(cand_raw, parent.raw, true);
     if !cand_n_prefix.is_empty()
         && !is_intact_swap

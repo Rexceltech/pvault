@@ -260,6 +260,23 @@ impl TaxonomicKingdom {
         }
     }
 
+    /// Selects the mnemonic fallback hint for [`Self::resolve`], gating `matched_accession` on
+    /// high-confidence homology (`exact_member_anchor` or `pct_id_to_query >= 50%`) so remote
+    /// cross-kingdom centroids (`*_ECOLI`) cannot coerce eukaryotic constructs to `Bacteria`
+    /// (`INV-AUDIT-ADT-TRUST-2`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn select_accession_hint<'a>(
+        has_trusted_homology: bool,
+        matched_accession: Option<&'a str>,
+        chain_header: &'a str,
+    ) -> Option<&'a str> {
+        has_trusted_homology
+            .then_some(matched_accession)
+            .flatten()
+            .or(Some(chain_header))
+    }
+
     #[inline]
     #[must_use]
     pub(crate) const fn is_prokaryotic(self) -> bool {

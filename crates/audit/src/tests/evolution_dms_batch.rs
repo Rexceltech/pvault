@@ -7227,3 +7227,68 @@ fn audit_adt_trust_rescue_and_ortholog_eligibility() {
         "Cytosolic MultiPassTm must veto SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"
     );
 }
+
+#[test]
+fn audit_adt_trust_parent_seeded_unrelated_pin_and_tagged_sequence_batch() {
+    use pvault_core::epistasis::BatchVariantStatus;
+    let (_dir, svc, seqs) = super::fixtures::build_polymorphic_audit_test_service();
+    // 1. Canonical `cluster + parent + mutations` (empty sequence) MUST enforce homology gate
+    //    (`INV-AUDIT-ADT-TRUST-3`): emit CLUSTER_HOMOLOGY_MISMATCH & BATCH_RANKING_SKIPPED.
+    let unrelated_parent = "MWWWWWWWWWWFYYYYYYYYYWHHHHHHHHHWCCCCCCCCCCWDDDDDDDDDDWEEEEEEEEEE";
+    let muts_unrel = vec!["V01=W2A".to_owned()];
+    let mut q_pin = ConstructAuditQuery::new("");
+    q_pin.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    q_pin.parent = Some(unrelated_parent);
+    q_pin.mutations = Some(&muts_unrel);
+    let rep_pin = svc
+        .audit_construct(&q_pin)
+        .expect("parent-seeded unrelated explicit pin");
+    assert_has_code_sev(
+        &rep_pin.all_diagnostics(),
+        AuditIssueCode::ClusterHomologyMismatch,
+        ConstructDiagnosticSeverity::Warning,
+        "parent-seeded unrelated cluster pin must emit CLUSTER_HOMOLOGY_MISMATCH",
+    );
+    assert_has_code(
+        &rep_pin.all_diagnostics(),
+        AuditSkippedCode::BatchRankingSkipped,
+        "parent-seeded unrelated cluster pin must abstain via BATCH_RANKING_SKIPPED",
+    );
+    assert!(rep_pin.batch_leaderboard.is_none());
+    assert_coherent(&rep_pin, "parent-seeded unrelated pin");
+
+    // 2. Production `sequence = <His6-TEV-cargo>` + `mutations` (no `parent`) MUST route
+    //    retained-cassette edits (`H5A`, `Q19A`) to UnscoredOutsideCoverage and hybrid edits
+    //    (`H5A:pos31`) to Scored with expressed-frame `unscored_positions = [5]` (`INV-AUDIT-ADT-TRUST-5`).
+    let tagged_seq = format!("MGSSHHHHHHSSGENLYFQG{}", seqs[0]);
+    let wt31 = tagged_seq.as_bytes()[30] as char;
+    let alt31 = if wt31 == 'A' { 'G' } else { 'A' };
+    let muts_tag = vec![
+        "h5a=H5A".to_owned(),
+        "q19a=Q19A".to_owned(),
+        format!("hybrid=H5A:{wt31}31{alt31}"),
+    ];
+    let mut q_tag = ConstructAuditQuery::new(&tagged_seq);
+    q_tag.mutations = Some(&muts_tag);
+    let rep_tag = svc
+        .audit_construct(&q_tag)
+        .expect("tagged sequence + mutations audit");
+    let lb = rep_tag.batch_leaderboard.as_deref().expect("leaderboard");
+    let by = |lbl: &str| lb.iter().find(|r| r.construct_label == lbl).expect(lbl);
+    assert_eq!(
+        by("h5a").status,
+        BatchVariantStatus::UnscoredOutsideCoverage
+    );
+    assert_eq!(by("h5a").unscored_positions, vec![cpos(5)]);
+    assert!(by("h5a").top_defect.is_none());
+    assert_eq!(
+        by("q19a").status,
+        BatchVariantStatus::UnscoredOutsideCoverage
+    );
+    assert_eq!(by("q19a").unscored_positions, vec![cpos(19)]);
+    assert!(by("q19a").top_defect.is_none());
+    assert_eq!(by("hybrid").status, BatchVariantStatus::Scored);
+    assert_eq!(by("hybrid").mutated_sites, 2);
+    assert_eq!(by("hybrid").unscored_positions, vec![cpos(5)]);
+    assert_coherent(&rep_tag, "tagged sequence + mutations");
+}

@@ -702,7 +702,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn apply_explicit_cluster_pin_homology_gate(
         self,
         prepared: &[PreparedChainState],
-        raw_is_empty: bool,
+        seeded_from_cluster_centroid: bool,
         cluster_pin: ClusterPin,
         search_outcome: &mut search_seed::ChainAuditSearchOutcome,
     ) -> (ClusterPin, Option<search_seed::ExplicitClusterPinMismatch>) {
@@ -718,7 +718,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             if let search_seed::ResolvedClusterMatch::UnrelatedExplicitPin(mismatch) =
                 search_seed::ResolvedClusterMatch::classify(
                     cluster_pin,
-                    raw_is_empty,
+                    seeded_from_cluster_centroid,
                     search_outcome.clusters.hits_for_chain(0).first(),
                     pinned_family,
                 )
@@ -765,24 +765,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             invalid_entry_indices,
         } = validate_batch_and_dms_request(&pre_query)?;
         let mut seeded_unique_member_sid: Option<SeqId> = None;
-        let mut seeded_from_parent = false;
-
-        if let Some(mut empty_report) = self.seed_or_bail_on_empty_chains(
-            EmptyChainSeedSpec {
-                query: &pre_query,
-                raw_is_empty,
-                sampled_batch_candidates: &sampled_batch_candidates,
-                raw_parents: &raw_parents,
-            },
-            &mut cluster_pin,
-            &mut seeded_unique_member_sid,
-            &mut seeded_from_parent,
-            &mut parsed,
-        )? {
-            empty_report.vault = sanitized_vault.map(VaultLabel::into_string);
-            assert_stage5_report_coherence(&empty_report, ClusterPin::None, "empty_report");
-            return Ok(empty_report);
-        }
+        let (seeded_from_parent, seeded_from_cluster_centroid) = match self
+            .seed_or_bail_on_empty_chains(
+                EmptyChainSeedSpec {
+                    query: &pre_query,
+                    raw_is_empty,
+                    sampled_batch_candidates: &sampled_batch_candidates,
+                    raw_parents: &raw_parents,
+                },
+                &mut cluster_pin,
+                &mut seeded_unique_member_sid,
+                &mut parsed,
+            )? {
+            search_seed::EmptyChainSeedOutcome::EarlyEmptyReport(report) => {
+                return Ok(Self::finalize_empty_seeded_report(*report, sanitized_vault));
+            }
+            search_seed::EmptyChainSeedOutcome::Ready {
+                seeded_from_parent,
+                seeded_from_cluster_centroid,
+            } => (seeded_from_parent, seeded_from_cluster_centroid),
+        };
         ensure_single_chain_for_batch_or_dms(&pre_query, parsed.chains.len())?;
 
         let effective_query = Self::build_effective_audit_query(
@@ -800,7 +802,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let resolved_parents = bind_resolved_parents_to_prepared_chains(&prepared, raw_parents)?;
         let cargo_chains: Vec<ParsedFastaChain> =
             prepared.iter().map(|p| p.cargo_chain().clone()).collect();
-
         let mut search_outcome = self.search_audit_chain_clusters_prepared(
             &prepared,
             &cargo_chains,
@@ -812,7 +813,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let (effective_cluster_pin, explicit_pin_mismatch) = self
             .apply_explicit_cluster_pin_homology_gate(
                 &prepared,
-                raw_is_empty,
+                seeded_from_cluster_centroid,
                 cluster_pin,
                 &mut search_outcome,
             );
@@ -844,6 +845,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             dna_translations: &parsed.dna_translations,
             invalid_entry_indices: &invalid_entry_indices,
         })
+    }
+
+    fn finalize_empty_seeded_report(
+        mut report: ConstructAuditReportDto,
+        sanitized_vault: Option<VaultLabel>,
+    ) -> ConstructAuditReportDto {
+        report.vault = sanitized_vault.map(VaultLabel::into_string);
+        assert_stage5_report_coherence(&report, ClusterPin::None, "empty_report");
+        report
     }
 
     fn prepare_chain_states_for_audit(
@@ -1932,13 +1942,16 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             if track.entries.is_empty() {
                 return None;
             }
-            let batch_ref = explicit_primary_cargo?;
             let p = primary_prepared?;
-            if batch_ref == p.expressed_chain.residues.as_slice()
-                && track.entries.len() == batch_ref.len()
+            // Preserve the expressed-frame 3D site track whenever batch ranking uses the
+            // expressed primary construct (both `parent=<tagged>` and `sequence=<tagged>`,
+            // `INV-AUDIT-ADT-TRUST-5`, `INV-BATCH-3AXIS-SITE-CTX-1`).
+            if expressed_primary_ref == Some(p.expressed_chain.residues.as_slice())
+                && track.entries.len() == p.expressed_chain.residues.len()
             {
                 return Some(track.clone());
             }
+            let batch_ref = explicit_primary_cargo?;
             if batch_ref == p.cargo_chain.residues.as_slice() {
                 let eval_offset0 = p.builtin_fusion.map_or(0usize, |hit| {
                     usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))

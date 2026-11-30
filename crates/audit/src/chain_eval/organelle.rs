@@ -939,6 +939,20 @@ mod tests {
             CompartmentHintFlags::NONE,
             TaxonomicKingdom::Bacteria,
         ));
+        // Remote `< 50%` ID cross-kingdom centroid (`*_ECOLI`) must NOT coerce an unanchored
+        // eukaryotic construct (`has_trusted_homology == false`) to `Bacteria` (`INV-AUDIT-ADT-TRUST-2`).
+        let low_id_hint =
+            TaxonomicKingdom::select_accession_hint(false, Some("FER_ECOLI"), "my_euk_query");
+        assert_eq!(
+            TaxonomicKingdom::resolve(None, None, low_id_hint),
+            TaxonomicKingdom::Unknown
+        );
+        let high_id_hint =
+            TaxonomicKingdom::select_accession_hint(true, Some("FER_ECOLI"), "my_euk_query");
+        assert_eq!(
+            TaxonomicKingdom::resolve(None, None, high_id_hint),
+            TaxonomicKingdom::Bacteria
+        );
 
         // Human CD59 (P13987) mature C-terminus (...NEQLEN, omega = N102) + 26-aa GPI propeptide
         let cd59_full = parse_res(concat!(
