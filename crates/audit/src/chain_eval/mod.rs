@@ -1921,9 +1921,6 @@ fn finalize_explicit_parent_mismatch_outcome(
         | FitnessEvalOutcome::AbstainedUnanchoredOrtholog { .. }
         | FitnessEvalOutcome::NotApplicable => {}
     }
-    if input.chain_kind != EvaluatedChainKind::FullProtein {
-        return;
-    }
     let cargo = input.search_cargo_residues;
     let pair_id =
         pvault_core::epistasis::compute_pairwise_indel_consistent_identity(cargo, &parent.residues);

@@ -7065,3 +7065,24 @@ fn rm168_mutations_shorthand_parity_template_precedence_and_fail_closed() {
         "multi-chain sequence must be rejected for mutations"
     );
 }
+
+#[test]
+fn short_peptide_1d_with_unrelated_explicit_parent_emits_parent_homology_mismatch() {
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID T4L_Fam\nP00720 {CANONICAL_T4L}\n//\n");
+    let h = open_sto_vault(&sto);
+    // 12-aa valid peptide (10..=15 aa -> PreparedChainState::ShortPeptide1d)
+    let pep = ">pep12\nMWWWWWWWWWWW\n";
+    let mut q = ConstructAuditQuery::new(pep);
+    q.parent = Some(CANONICAL_T4L);
+    let rep = h
+        .service
+        .audit_construct(&q)
+        .expect("short peptide with explicit parent");
+    assert_has_code_sev(
+        &rep.all_diagnostics(),
+        AuditIssueCode::ParentHomologyMismatch,
+        ConstructDiagnosticSeverity::Warning,
+        "ShortPeptide1d with unrelated explicit parent must emit Warning: PARENT_HOMOLOGY_MISMATCH",
+    );
+    assert_coherent(&rep, "short peptide explicit parent mismatch");
+}
