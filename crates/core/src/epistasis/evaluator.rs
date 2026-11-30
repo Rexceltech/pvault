@@ -5089,7 +5089,14 @@ impl HoistedClusterEpistasisTable {
                 let display_pos = target
                     .construct_pos
                     .map_or(col_1idx.get(), ConstructPos1::get);
-                let mpnn_col = self.resolve_dms_mpnn_col(mpnn_context, col_idx);
+                let mpnn_col = canonical_aa_index(ref_aa).and_then(|ref_idx| {
+                    self.resolve_dms_mpnn_col(mpnn_context, col_idx)
+                        .and_then(|col| {
+                            col.row[ref_idx]
+                                .is_finite()
+                                .then_some((col, col.row[ref_idx]))
+                        })
+                });
 
                 for &cand_aa in &Residue::ALL[..20] {
                     if cand_aa == ref_aa {
@@ -5099,11 +5106,8 @@ impl HoistedClusterEpistasisTable {
                     let raw_indep = cand_indep - ref_indep;
                     let raw_epi = cand_epi - ref_epi;
                     let (composite_score, mpnn_3d_delta_e) = match mpnn_col {
-                        Some(col)
-                            if col.row[cand_aa.as_usize()].is_finite()
-                                && col.row[ref_aa.as_usize()].is_finite() =>
-                        {
-                            let ddg = col.row[cand_aa.as_usize()] - col.row[ref_aa.as_usize()];
+                        Some((col, ref_ddg)) if col.row[cand_aa.as_usize()].is_finite() => {
+                            let ddg = col.row[cand_aa.as_usize()] - ref_ddg;
                             let terms = col.scale.asymmetric_terms_from_baseline(
                                 col.baseline,
                                 raw_indep,
@@ -5134,45 +5138,64 @@ impl HoistedClusterEpistasisTable {
                 }
             } else if let Some(atom_idx) = target.mpnn_atom_override
                 && let Some(mpnn) = mpnn_context
-                && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
                 && let Some(pos1) = target.construct_pos
             {
-                let site_rel = mpnn
-                    .atom_reliability
-                    .and_then(|rel| rel.get(atom_idx).copied());
-                let display_pos = pos1.get();
-                for &cand_aa in &Residue::ALL[..20] {
-                    if cand_aa == ref_aa {
-                        continue;
-                    }
-                    let ddg = row[cand_aa.as_usize()] - row[ref_aa.as_usize()];
-                    if !ddg.is_finite() {
-                        continue;
-                    }
-                    let Some(composite_score) =
-                        mpnn.scale.combine_3d_only_overhang_site(ddg, site_rel)
-                    else {
-                        continue;
-                    };
-                    let mut_char = cand_aa.to_char();
-                    singles.push(DmsSingleMutantEntry {
-                        rank: 0,
-                        centroid_col: None,
-                        construct_pos: Some(pos1),
-                        wt_aa: ref_char,
-                        mut_aa: mut_char,
-                        mutation_code: format!("{ref_char}{display_pos}{mut_char}"),
-                        composite_score,
-                        msa_delta_e: None,
-                        epistatic_penalty: None,
-                        mpnn_3d_delta_e: Some(ddg),
-                        ultraconserved: false,
-                    });
-                }
+                Self::sweep_dms_overhang_target_singles(ref_aa, pos1, atom_idx, mpnn, &mut singles);
             }
         }
         let evaluated = singles.len() as u32;
         (singles, evaluated)
+    }
+
+    fn sweep_dms_overhang_target_singles(
+        ref_aa: Residue,
+        pos1: ConstructPos1,
+        atom_idx: usize,
+        mpnn: BatchMpnnContext<'_>,
+        singles: &mut Vec<DmsSingleMutantEntry>,
+    ) {
+        let Some(ref_idx) = canonical_aa_index(ref_aa) else {
+            return;
+        };
+        let Some(row) = mpnn.ddg_log_odds.get(atom_idx) else {
+            return;
+        };
+        let ref_ddg = row[ref_idx];
+        if !ref_ddg.is_finite() {
+            return;
+        }
+        let site_rel = mpnn
+            .atom_reliability
+            .and_then(|rel| rel.get(atom_idx).copied());
+        let ref_char = ref_aa.to_char();
+        let display_pos = pos1.get();
+        for &cand_aa in &Residue::ALL[..20] {
+            if cand_aa == ref_aa {
+                continue;
+            }
+            let ddg = row[cand_aa.as_usize()] - ref_ddg;
+            if !ddg.is_finite() {
+                continue;
+            }
+            let Some(composite_score) = mpnn.scale.combine_3d_only_overhang_site(ddg, site_rel)
+            else {
+                continue;
+            };
+            let mut_char = cand_aa.to_char();
+            singles.push(DmsSingleMutantEntry {
+                rank: 0,
+                centroid_col: None,
+                construct_pos: Some(pos1),
+                wt_aa: ref_char,
+                mut_aa: mut_char,
+                mutation_code: format!("{ref_char}{display_pos}{mut_char}"),
+                composite_score,
+                msa_delta_e: None,
+                epistatic_penalty: None,
+                mpnn_3d_delta_e: Some(ddg),
+                ultraconserved: false,
+            });
+        }
     }
 
     #[expect(
@@ -5250,8 +5273,13 @@ impl HoistedClusterEpistasisTable {
         aa_idx: usize,
     ) -> f32 {
         match mpnn_col {
-            Some(col) if col.row[aa_idx].is_finite() && col.row[ref_idx].is_finite() => {
-                let ddg = col.row[aa_idx] - col.row[ref_idx];
+            Some(col)
+                if let Some(&cand_v) = col.row.get(aa_idx)
+                    && let Some(&ref_v) = col.row.get(ref_idx)
+                    && cand_v.is_finite()
+                    && ref_v.is_finite() =>
+            {
+                let ddg = cand_v - ref_v;
                 let terms =
                     col.scale
                         .asymmetric_terms_from_baseline(col.baseline, raw_indep, raw_epi, ddg);
@@ -6499,7 +6527,8 @@ fn collect_construct_dms_window_targets(
                 mpnn_atom_override: None,
                 ref_aa,
             });
-        } else if let Some(mpnn) = mpnn_context
+        } else if canonical_aa_index(ref_aa).is_some()
+            && let Some(mpnn) = mpnn_context
             && let Some(atom_idx) = mpnn
                 .ref_to_mpnn_atom
                 .and_then(|map| map.get(pos0.as_usize()).copied().flatten())

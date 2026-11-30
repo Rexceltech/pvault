@@ -678,3 +678,54 @@ fn regression_windowed_dms_fails_closed_on_nan_ref_mpnn_baseline() {
             .expect("nan 3d dms");
     assert!(dms_3d_nan.top_single_mutants.is_empty());
 }
+
+#[test]
+fn regression_windowed_dms_non_canonical_ref_aa_does_not_panic_with_mpnn() {
+    let table = dms_oracle_table();
+    let OverhangMpnnFixture {
+        mut base,
+        ref_to_atom,
+        col_to_atom,
+        ddg,
+        scale,
+        ..
+    } = make_overhang_mpnn_fixture();
+    // Place ambiguous X on 3D-only overhang pos 1 and selenocysteine U on MSA-aligned pos 4.
+    base[0] = Residue::X;
+    base[3] = Residue::U;
+    let dms = table
+        .scan_windowed_dms_with_options(
+            Some(&base),
+            1,
+            4,
+            128,
+            None,
+            Some(BatchMpnnContext {
+                scale,
+                col_to_mpnn_atom: &col_to_atom,
+                ref_to_mpnn_atom: Some(&ref_to_atom),
+                ddg_log_odds: &ddg,
+                atom_reliability: None,
+                model_label: Some("ProteinMPNN"),
+            }),
+        )
+        .expect("non-canonical ref_aa DMS must not panic");
+    // Overhang X (pos 1) must route to unaligned_positions, preserving exact column accounting.
+    assert!(dms.unaligned_positions.contains(&1));
+    assert_eq!(
+        usize::from(dms.window_cols) + dms.unaligned_positions.len(),
+        4
+    );
+    // Aligned U (pos 4) must fall back cleanly to MSA-only (mpnn_3d_delta_e == None, finite score).
+    let pos4_muts: Vec<_> = dms
+        .top_single_mutants
+        .iter()
+        .filter(|e| e.construct_pos.map(crate::types::ConstructPos1::get) == Some(4))
+        .collect();
+    assert_eq!(pos4_muts.len(), 20);
+    assert!(
+        pos4_muts
+            .iter()
+            .all(|e| e.mpnn_3d_delta_e.is_none() && e.composite_score.is_finite())
+    );
+}
