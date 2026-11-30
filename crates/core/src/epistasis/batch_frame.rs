@@ -167,10 +167,12 @@ impl DiffAccumulator {
                 ),
             );
             if let Some(mpnn) = mpnn_context
+                && let Some(ref_idx) = canonical_aa_index(ref_aa)
                 && let Some(alt_idx) = canonical_aa_index(cand_aa)
                 && let Some(atom_idx) = mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
                 && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
                 && row[alt_idx].is_finite()
+                && row[ref_idx].is_finite()
             {
                 self.s_3d_count = self.s_3d_count.saturating_add(1);
             }
@@ -180,14 +182,14 @@ impl DiffAccumulator {
         // Outside MSA envelope: attempt single-SSOT 3D-only overhang calibration.
         let mut scored_3d = false;
         if let Some(mpnn) = mpnn_context
-            && canonical_aa_index(ref_aa).is_some()
+            && let Some(ref_idx) = canonical_aa_index(ref_aa)
             && let Some(alt_idx) = canonical_aa_index(cand_aa)
             && let Some(atom_idx) = mpnn
                 .ref_to_mpnn_atom
                 .and_then(|map| map.get(r_idx).copied().flatten())
             && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
         {
-            let ddg = row[alt_idx];
+            let ddg = row[alt_idx] - row[ref_idx];
             if ddg.is_finite() {
                 let site_rel = mpnn
                     .atom_reliability

@@ -179,19 +179,57 @@ proptest! {
         // 2. Exact length conservation
         prop_assert_eq!(seq_a.len(), wt.len() - total_del + total_ins);
 
-        // 3. Exact monoisotopic mass conservation (wt + inserted - deleted)
+        // 3. Exact analytical monoisotopic mass conservation (wt + inserted - deleted)
         let f_wt = ElementalFormula::from_residues(&wt).expect("wt formula");
         let f_out = ElementalFormula::from_residues(&seq_a).expect("out formula");
-        prop_assert!(f_out.monoisotopic_mass_da() > 0.0 && f_wt.monoisotopic_mass_da() > 0.0);
+        let water_mono = ElementalFormula::WATER.monoisotopic_mass_da();
+        let dehydrated_mono = |r: Residue| -> f64 {
+            ElementalFormula::from_residues(&[r])
+                .expect("single residue")
+                .monoisotopic_mass_da()
+                - water_mono
+        };
+        let mut expected_delta = 0.0_f64;
+        for edit in &edits {
+            match edit {
+                MutationEditOp::Substitution {
+                    wt: w_aa,
+                    alt: a_aa,
+                    ..
+                } => {
+                    expected_delta += dehydrated_mono(*a_aa) - dehydrated_mono(*w_aa);
+                }
+                MutationEditOp::Deletion {
+                    start_1based,
+                    end_1based,
+                    ..
+                } => {
+                    let s0 = usize::from(*start_1based) - 1;
+                    let e0 = usize::from(*end_1based);
+                    for &r in &wt[s0..e0] {
+                        expected_delta -= dehydrated_mono(r);
+                    }
+                }
+                MutationEditOp::Insertion { inserted, .. } => {
+                    for &r in inserted {
+                        expected_delta += dehydrated_mono(r);
+                    }
+                }
+            }
+        }
+        let actual_delta = f_out.monoisotopic_mass_da() - f_wt.monoisotopic_mass_da();
+        prop_assert!(
+            (actual_delta - expected_delta).abs() <= 1e-8,
+            "exact mass delta conservation failed: actual={actual_delta} expected={expected_delta}"
+        );
 
-        // 4. materialize_mutation_specs round-trip & panic-free batch_frame alignment
+        // 4. materialize_mutation_specs round-trip & live batch_frame diff recovery
         let materialized =
             materialize_mutation_specs(&[canonical_spec, permuted_spec], &wt).expect("materialize");
         prop_assert_eq!(materialized.len(), 2);
         let body_a = materialized[0].split_once('\n').expect("fasta").1;
         let body_b = materialized[1].split_once('\n').expect("fasta").1;
         prop_assert_eq!(body_a, body_b);
-        // Round-trip into ParentConstructFrame + batch alignment without panic
         let identity_pairs: Vec<(u16, u16)> = (0..wt.len())
             .map(|i| {
                 let idx = u16::try_from(i).expect("u16");
@@ -207,7 +245,42 @@ proptest! {
             &identity_pairs,
             wt.len(),
         );
-        prop_assert_eq!(frame.raw.len(), wt.len());
+        let masks = vec![[super::SampledRowBitmask::default(); 21]; wt.len()];
+        let table = super::HoistedClusterEpistasisTable::from_input(super::HoistedEpistasisBuildInput {
+            centroid_residues: wt.clone(),
+            sampled_rows: 1,
+            effective_neff: 1.0,
+            col_residue_masks: masks,
+            dms_delta_e: vec![[-0.5_f32; 20]; wt.len()],
+            ultraconserved_flags: vec![false; wt.len()],
+            dominant_residues: wt.clone(),
+            epistasis_report: super::ColumnEpistasisReport {
+                cluster_id: crate::types::ClusterId::new(1).expect("cid"),
+                evaluated_seqs: 1,
+                active_columns: 0,
+                coordinate_frame: super::EpistasisCoordinateFrame::Centroid,
+                top_couplings: Vec::new(),
+            },
+            apc_init: super::ApcMiInitMode::DeferUntilGatingResolved,
+        });
+        let outcome = super::batch_frame::analyze_parent_anchored_construct_diff(
+            &table,
+            super::batch_frame::CandFrameSlices {
+                raw: &seq_a,
+                stripped: &seq_a,
+                stripped_offset0: 0,
+                stripped_n: false,
+                stripped_c: false,
+                rel_msa_indep_delta: 0.0,
+                scan_indel_penalty: None,
+            },
+            &frame,
+            None,
+        );
+        prop_assert!(
+            outcome.mutated_sites > 0,
+            "batch_frame must recover >= 1 mutated site for non-identity mutation_spec edits"
+        );
     }
 
     #[test]

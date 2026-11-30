@@ -301,11 +301,14 @@ proptest! {
             .map(|i| ((lock_mask >> (i % 64)) & 1) == 1 && (i % 4 == 0))
             .collect();
 
-        // Build partial col_to_mpnn_atom mapping with deterministic holes
-        let col_to_atom: Vec<Option<usize>> = (0..centroid.len())
-            .map(|c| (((hole_mask >> (c % 64)) & 1) == 0).then_some(c))
+        // Build partial ref_to_mpnn_atom (overhangs + core) and col_to_mpnn_atom with holes
+        let ref_to_atom: Vec<Option<usize>> = (0..base_len)
+            .map(|r| (((hole_mask >> (r % 64)) & 1) == 0).then_some(r))
             .collect();
-        let ddg = synthetic_mpnn_ddg(&core);
+        let col_to_atom: Vec<Option<usize>> = (0..centroid.len())
+            .map(|c| ref_to_atom[n_over + c])
+            .collect();
+        let ddg = synthetic_mpnn_ddg(&base);
         let scale = MpnnEnsembleScale {
             sigma_msa: 1.4,
             sigma_mpnn: 1.1,
@@ -319,7 +322,7 @@ proptest! {
         let mpnn_ctx = use_mpnn.then_some(BatchMpnnContext {
             scale,
             col_to_mpnn_atom: &col_to_atom,
-            ref_to_mpnn_atom: None,
+            ref_to_mpnn_atom: Some(&ref_to_atom),
             ddg_log_odds: &ddg,
             atom_reliability: None,
             model_label: Some("ProteinMPNN"),
@@ -487,67 +490,139 @@ proptest! {
     }
 }
 
-#[test]
-fn regression_windowed_dms_subtracts_nonzero_ref_mpnn_baseline_and_fails_closed_on_nan_ref() {
+struct OverhangMpnnFixture {
+    base: Vec<Residue>,
+    ref_to_atom: Vec<Option<usize>>,
+    col_to_atom: Vec<Option<usize>>,
+    ddg: Vec<[f32; 20]>,
+    scale: MpnnEnsembleScale,
+    aligned_cand: Residue,
+}
+
+fn make_overhang_mpnn_fixture() -> OverhangMpnnFixture {
     let table = dms_oracle_table();
-    let base = table.centroid_residues.clone();
-    let col_to_atom: Vec<Option<usize>> = (0..base.len()).map(Some).collect();
-    // Non-zero constant offset (+3.40 nats) on ref_aa at pos 1, with cand 'W' at -1.75 nats
-    // => relative ΔΔG must be -1.75 - 3.40 = -5.15 nats (NOT raw -1.75).
+    let core = table.centroid_residues.clone();
+    let mut base = vec![Residue::G, Residue::S, Residue::H];
+    base.extend_from_slice(&core);
+    let ref_to_atom: Vec<Option<usize>> = (0..base.len()).map(Some).collect();
+    let col_to_atom: Vec<Option<usize>> = (0..core.len()).map(|c| Some(c + 3)).collect();
     let mut ddg = vec![[3.40_f32; 20]; base.len()];
-    let target_pos0 = 0usize;
-    let cand_aa = if base[target_pos0] == Residue::W {
+    let aligned_cand = if base[3] == Residue::W {
         Residue::A
     } else {
         Residue::W
     };
-    ddg[target_pos0][cand_aa.as_usize()] = -1.75;
+    ddg[3][aligned_cand.as_usize()] = -1.75;
+    ddg[0][Residue::W.as_usize()] = -1.75;
     let scale = MpnnEnsembleScale {
         sigma_msa: 1.4,
         sigma_mpnn: 1.1,
         alpha: 1.0,
         shared_pairs: 240,
-        mapped_positions: base.len(),
-        total_aligned_positions: base.len(),
+        mapped_positions: core.len(),
+        total_aligned_positions: core.len(),
         msa_context: MsaFusionContext::new_sanitized(36.0, 0.95),
         gemme_w_epi: 0.0,
     };
+    OverhangMpnnFixture {
+        base,
+        ref_to_atom,
+        col_to_atom,
+        ddg,
+        scale,
+        aligned_cand,
+    }
+}
+
+#[test]
+fn regression_windowed_dms_and_batch_subtract_nonzero_ref_mpnn_baseline() {
+    let table = dms_oracle_table();
+    let OverhangMpnnFixture {
+        base,
+        ref_to_atom,
+        col_to_atom,
+        ddg,
+        scale,
+        aligned_cand,
+    } = make_overhang_mpnn_fixture();
+    let mpnn_ctx = BatchMpnnContext {
+        scale,
+        col_to_mpnn_atom: &col_to_atom,
+        ref_to_mpnn_atom: Some(&ref_to_atom),
+        ddg_log_odds: &ddg,
+        atom_reliability: None,
+        model_label: Some("ProteinMPNN"),
+    };
     let dms_msa_mpnn = table
-        .scan_windowed_dms_with_options(
-            Some(&base),
-            1,
-            1,
-            64,
-            None,
-            Some(BatchMpnnContext {
-                scale,
-                col_to_mpnn_atom: &col_to_atom,
-                ref_to_mpnn_atom: None,
-                ddg_log_odds: &ddg,
-                atom_reliability: None,
-                model_label: Some("ProteinMPNN"),
-            }),
-        )
+        .scan_windowed_dms_with_options(Some(&base), 1, 4, 128, None, Some(mpnn_ctx))
         .expect("msa+mpnn dms");
-    let hit = dms_msa_mpnn
-        .top_single_mutants
-        .iter()
-        .find(|e| e.mut_aa == cand_aa.to_char())
-        .expect("target mutant");
-    assert!(
-        hit.mpnn_3d_delta_e
-            .is_some_and(|v| (v - (-5.15)).abs() <= 1e-4),
-        "MSA+MPNN DMS must emit relative ΔΔG = -5.15, got {:?}",
-        hit.mpnn_3d_delta_e
-    );
+
+    let mut cand_aligned = base.clone();
+    cand_aligned[3] = aligned_cand;
+    let mut cand_overhang = base.clone();
+    cand_overhang[0] = Residue::W;
+    let to_str = |s: &[Residue]| s.iter().map(|r| r.to_char()).collect::<String>();
+    let batch_fasta = vec![
+        format!(">ALIGNED\n{}", to_str(&cand_aligned)),
+        format!(">OVERHANG\n{}", to_str(&cand_overhang)),
+    ];
+    let batch_res = table
+        .evaluate_construct_batch_with_options(
+            &batch_fasta,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&base),
+                mpnn_context: Some(mpnn_ctx),
+                expressed_parent_residues: Some(&base),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("batch parity");
+
+    for (label, pos1, cand_aa, b_idx) in [
+        ("aligned", 4u16, aligned_cand, 0u16),
+        ("overhang", 1u16, Residue::W, 1u16),
+    ] {
+        let hit = dms_msa_mpnn
+            .top_single_mutants
+            .iter()
+            .find(|e| {
+                e.construct_pos.map(crate::types::ConstructPos1::get) == Some(pos1)
+                    && e.mut_aa == cand_aa.to_char()
+            })
+            .expect("dms hit");
+        let brow = batch_res
+            .entries
+            .iter()
+            .find(|e| e.construct_idx == b_idx)
+            .expect("batch row");
+        assert!(
+            hit.mpnn_3d_delta_e
+                .is_some_and(|v| (v - (-5.15)).abs() <= 1e-4),
+            "{label} DMS must emit relative ΔΔG = -5.15, got {:?}",
+            hit.mpnn_3d_delta_e
+        );
+        assert!(
+            brow.mpnn_3d_delta_e
+                .is_some_and(|v| (v - (-5.15)).abs() <= 1e-4),
+            "{label} Batch must emit relative ΔΔG = -5.15, got {:?}",
+            brow.mpnn_3d_delta_e
+        );
+        assert!(
+            brow.composite_score
+                .is_some_and(|v| (v - hit.composite_score).abs() <= 1e-4),
+            "{label} DMS vs Batch composite_score mismatch: dms={} batch={:?}",
+            hit.composite_score,
+            brow.composite_score
+        );
+    }
 
     let dms_3d =
-        scan_windowed_dms_mpnn_3d_only_with_extra_locks(&base, &col_to_atom, &ddg, 1, 1, 64, None)
+        scan_windowed_dms_mpnn_3d_only_with_extra_locks(&base, &ref_to_atom, &ddg, 4, 4, 64, None)
             .expect("mpnn3d dms");
     let hit_3d = dms_3d
         .top_single_mutants
         .iter()
-        .find(|e| e.mut_aa == cand_aa.to_char())
+        .find(|e| e.mut_aa == aligned_cand.to_char())
         .expect("target 3d mutant");
     assert!(
         hit_3d
@@ -556,20 +631,32 @@ fn regression_windowed_dms_subtracts_nonzero_ref_mpnn_baseline_and_fails_closed_
         "Mpnn3dOnly DMS must emit relative ΔΔG = -5.15, got {:?}",
         hit_3d.mpnn_3d_delta_e
     );
+}
 
-    // NaN on ref_aa must fail closed cleanly (MSA-only fallback / skipped site, never Some(NaN))
-    ddg[target_pos0][base[target_pos0].as_usize()] = f32::NAN;
+#[test]
+fn regression_windowed_dms_fails_closed_on_nan_ref_mpnn_baseline() {
+    let table = dms_oracle_table();
+    let OverhangMpnnFixture {
+        base,
+        ref_to_atom,
+        col_to_atom,
+        mut ddg,
+        scale,
+        ..
+    } = make_overhang_mpnn_fixture();
+    ddg[3][base[3].as_usize()] = f32::NAN;
+    ddg[0][base[0].as_usize()] = f32::NAN;
     let dms_nan = table
         .scan_windowed_dms_with_options(
             Some(&base),
             1,
-            1,
-            64,
+            4,
+            128,
             None,
             Some(BatchMpnnContext {
                 scale,
                 col_to_mpnn_atom: &col_to_atom,
-                ref_to_mpnn_atom: None,
+                ref_to_mpnn_atom: Some(&ref_to_atom),
                 ddg_log_odds: &ddg,
                 atom_reliability: None,
                 model_label: Some("ProteinMPNN"),
@@ -580,10 +667,14 @@ fn regression_windowed_dms_subtracts_nonzero_ref_mpnn_baseline_and_fails_closed_
         dms_nan
             .top_single_mutants
             .iter()
+            .filter(|e| matches!(
+                e.construct_pos.map(crate::types::ConstructPos1::get),
+                Some(1 | 4)
+            ))
             .all(|e| e.mpnn_3d_delta_e.is_none() && e.composite_score.is_finite())
     );
     let dms_3d_nan =
-        scan_windowed_dms_mpnn_3d_only_with_extra_locks(&base, &col_to_atom, &ddg, 1, 1, 64, None)
+        scan_windowed_dms_mpnn_3d_only_with_extra_locks(&base, &ref_to_atom, &ddg, 4, 4, 64, None)
             .expect("nan 3d dms");
     assert!(dms_3d_nan.top_single_mutants.is_empty());
 }

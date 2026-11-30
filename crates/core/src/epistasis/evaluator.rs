@@ -3686,11 +3686,12 @@ impl HoistedClusterEpistasisTable {
             if is_canonical_sub {
                 total_sub_sites += 1;
             }
-            if let Some(alt_idx) = canonical_aa_index(cand_aa)
+            if let Some(ref_idx) = canonical_aa_index(ref_aa)
+                && let Some(alt_idx) = canonical_aa_index(cand_aa)
                 && let Some(atom_idx) = inp.mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
                 && let Some(row) = inp.mpnn.ddg_log_odds.get(atom_idx)
             {
-                let ddg = row[alt_idx];
+                let ddg = row[alt_idx] - row[ref_idx];
                 if !ddg.is_finite() {
                     mpnn_poisoned = true;
                     continue;
