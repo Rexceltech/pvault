@@ -615,7 +615,7 @@ fn rm168_cli_audit_mutations_and_mutations_file() {
     // 1. Inline --mutations with --parent
     let mut args = default_audit_args(vault_path.clone());
     args.parent = Some(wt.to_owned());
-    args.mutations = Some(vec!["V01:K2R".to_owned(), "V02:K2R:W5I".to_owned()]);
+    args.mutations = Some(vec!["V01=K2R".to_owned(), "V02=K2R:W5I".to_owned()]);
     let (_cid, report, _json_val) =
         build_cli_audit_report_and_json(&args, None, None).expect("cli inline mutations");
     let lb = report.batch_leaderboard.as_ref().expect("leaderboard");
@@ -623,7 +623,7 @@ fn rm168_cli_audit_mutations_and_mutations_file() {
 
     // 2. --mutations-file with blank lines and # comments
     let mut_file = tmp.path().join("variants.txt");
-    std::fs::write(&mut_file, "# variant list\n\nV01:K2R\nV02:K2R:W5I\n").expect("write mut file");
+    std::fs::write(&mut_file, "# variant list\n\nV01=K2R\nV02=K2R:W5I\n").expect("write mut file");
     let mut file_args = default_audit_args(vault_path);
     file_args.parent = Some(wt.to_owned());
     file_args.mutations_file = Some(mut_file);

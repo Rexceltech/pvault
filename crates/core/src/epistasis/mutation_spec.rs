@@ -7,7 +7,8 @@
 //! - Multi-mutants (`:`, `/`, or `+` delimited): `A42V:K89E`, `A42V/K89E`, `A42V+K89E`
 //! - Deletions: `del54`, `del54-56`, `del54_56`, `S54del`, `S54_G56del`
 //! - Insertions: `ins54G`, `ins54GSG`, `54_55insGSG`, `S54_G55insGSG`, `ins0M`, `0_1insM`
-//! - Optional explicit label prefixes: `V01:S100R`, `V02:A42V:K89E`, `V03:del54-56`
+//! - Optional explicit label prefix (`=` sole label delimiter, `INV-AUDIT-ADT-TRUST-6`):
+//!   `V01=S100R`, `V02=A42V:K89E`, `V03=del54-56`, `del1=E11A`
 //!
 //! All edits within a variant are validated against original 1-based WT coordinates, verified
 //! strictly disjoint (including co-located insertions and deletion-flanking insertions), and
@@ -182,11 +183,11 @@ impl fmt::Display for MutationSpecError {
             Self::EmptyEntry { idx } => write!(f, "mutations[{idx}] must not be empty"),
             Self::InvalidLabel { idx, label } => write!(
                 f,
-                "mutations[{idx}] has invalid label '{label}' (expected 1..={MAX_MUTATION_LABEL_BYTES} ASCII chars in [A-Za-z0-9_.-] with no whitespace, control characters, '>', or '\\')"
+                "mutations[{idx}] has invalid label '{label}' (use 'label=edits' with 1..={MAX_MUTATION_LABEL_BYTES} ASCII chars in [A-Za-z0-9_.-] and no whitespace, control characters, '=', '>', or '\\')"
             ),
             Self::MalformedToken { idx, token } => write!(
                 f,
-                "mutations[{idx}] contains malformed edit token '{token}' (expected e.g. 'S100R', 'del54-56', 'S54del', 'ins54G', or '54_55insGSG')"
+                "mutations[{idx}] contains malformed edit token '{token}' (expected e.g. 'S100R', 'del54-56', 'S54del', 'ins54G', '54_55insGSG', or labeled 'V01=S100R')"
             ),
             Self::NonCanonicalResidue {
                 idx,
@@ -242,47 +243,6 @@ fn is_valid_explicit_label(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-}
-
-/// Returns `true` when `token` matches an edit-like syntactic shape so malformed or semantically
-/// invalid leading edits (`S100X`, `S0R`, `del56-54`, `54_57insG`, `S54del`) are NEVER swallowed
-/// as a variant label prefix.
-fn looks_like_edit_atom(token: &str) -> bool {
-    let b = token.as_bytes();
-    if b.len() < 3 {
-        return false;
-    }
-    let lower = token.to_ascii_lowercase();
-    let lb = lower.as_bytes();
-    // Substitution-like: `<letter><digits><letter>` (e.g. `S100R`, `S100X`, `S0R`)
-    if b[0].is_ascii_alphabetic()
-        && b[b.len() - 1].is_ascii_alphabetic()
-        && b[1..b.len() - 1].iter().all(u8::is_ascii_digit)
-    {
-        return true;
-    }
-    // `del<digits>...` or `ins<digits>...`
-    if (lower.starts_with("del") || lower.starts_with("ins"))
-        && lb.get(3).is_some_and(u8::is_ascii_digit)
-    {
-        return true;
-    }
-    // `<WT><digits>...del` or `<digits>...del` (e.g. `S54del`, `54del`, `54_56del`, `54-56del`)
-    if lower.ends_with("del")
-        && (b[0].is_ascii_digit()
-            || (b[0].is_ascii_alphabetic() && b.get(1).is_some_and(u8::is_ascii_digit)))
-    {
-        return true;
-    }
-    // `<pos>_<pos>ins...` or `<WT><pos>_<WT><pos>ins...`
-    if let Some(ins_idx) = lower.find("ins")
-        && ins_idx >= 3
-        && lb[..ins_idx].contains(&b'_')
-        && lb[ins_idx - 1].is_ascii_digit()
-    {
-        return true;
-    }
-    false
 }
 
 fn parse_canonical_residue(b: u8, idx: usize, token: &str) -> Result<Residue, MutationSpecError> {
@@ -532,39 +492,37 @@ fn build_bounded_unlabeled_display(edits: &[MutationEditOp]) -> String {
     }
 }
 
-/// Parses a single parent-relative mutation specification string (with optional explicit label prefix).
+/// Parses a single parent-relative mutation specification string (with optional `label=edits`
+/// explicit prefix; `=` is the sole label delimiter and `:`, `/`, `+` separate multi-mutant edits,
+/// `INV-AUDIT-ADT-TRUST-6`).
 pub fn parse_mutation_spec(raw: &str, idx: usize) -> Result<ParsedMutationSpec, MutationSpecError> {
     let trimmed = trim_bom_and_whitespace(raw);
     if trimmed.is_empty() {
         return Err(MutationSpecError::EmptyEntry { idx });
     }
-    if trimmed.starts_with(':') {
-        return Err(MutationSpecError::InvalidLabel {
-            idx,
-            label: String::new(),
-        });
-    }
 
-    let (explicit_label, edit_expr) = match trimmed.split_once(':') {
+    let (explicit_label, edit_expr) = match trimmed.split_once('=') {
         Some((head, tail)) => {
-            if head.contains('/') || head.contains('+') || looks_like_edit_atom(head) {
-                (None, trimmed)
-            } else {
-                if !is_valid_explicit_label(head) {
-                    return Err(MutationSpecError::InvalidLabel {
-                        idx,
-                        label: head.chars().take(32).collect(),
-                    });
-                }
-                let tail_trimmed = tail.trim();
-                if tail_trimmed.is_empty() {
-                    return Err(MutationSpecError::MalformedToken {
-                        idx,
-                        token: trimmed.to_owned(),
-                    });
-                }
-                (Some(head.to_owned()), tail_trimmed)
+            if !is_valid_explicit_label(head) {
+                return Err(MutationSpecError::InvalidLabel {
+                    idx,
+                    label: head.chars().take(32).collect(),
+                });
             }
+            let tail_trimmed = tail.trim();
+            if tail_trimmed.is_empty() {
+                return Err(MutationSpecError::MalformedToken {
+                    idx,
+                    token: trimmed.to_owned(),
+                });
+            }
+            if tail_trimmed.contains('=') {
+                return Err(MutationSpecError::InvalidLabel {
+                    idx,
+                    label: trimmed.chars().take(32).collect(),
+                });
+            }
+            (Some(head.to_owned()), tail_trimmed)
         }
         None => (None, trimmed),
     };
@@ -871,18 +829,22 @@ mod tests {
         // 1-based: 1=M 2=A 3=C 4=D 5=E 6=F 7=G 8=H 9=I 10=K
         let wt = to_res("MACDEFGHIK");
         let specs = vec![
-            "V01:A2V".to_owned(),
-            "V02:A2V:K10R".to_owned(),
+            "V01=A2V".to_owned(),
+            "V02=A2V:K10R".to_owned(),
             "A2V/D4N+K10R".to_owned(),
-            "V03:del4-6".to_owned(),
+            "V03=del4-6".to_owned(),
             "D4del".to_owned(),
             "D4_F6del".to_owned(),
-            "V04:ins5GS".to_owned(),
+            "V04=ins5GS".to_owned(),
             "5_6insGS".to_owned(),
             "E5_F6insGS".to_owned(),
             "ins0M".to_owned(),
             "0_1insM".to_owned(),
-            "WT_ctrl:A2A".to_owned(),
+            "WT_ctrl=A2A".to_owned(),
+            // Edit-like label names are 100% unambiguous under `=` (`INV-AUDIT-ADT-TRUST-6`)
+            "del1=A2V".to_owned(),
+            "ins1=K10R".to_owned(),
+            "S10A=A2V".to_owned(),
         ];
         let out = materialize_mutation_specs(&specs, &wt).expect("materialize valid specs");
         assert_eq!(out[0], ">V01\nMVCDEFGHIK");
@@ -897,6 +859,9 @@ mod tests {
         assert_eq!(out[9], ">ins0M\nMMACDEFGHIK");
         assert_eq!(out[10], ">ins0M\nMMACDEFGHIK");
         assert_eq!(out[11], ">WT_ctrl\nMACDEFGHIK");
+        assert_eq!(out[12], ">del1\nMVCDEFGHIK");
+        assert_eq!(out[13], ">ins1\nMACDEFGHIR");
+        assert_eq!(out[14], ">S10A\nMVCDEFGHIK");
     }
 
     #[test]
@@ -930,22 +895,39 @@ mod tests {
     #[test]
     fn mutation_spec_fails_closed_on_injection_malformed_leading_edits_and_conflicts() {
         let wt = to_res("MACDEFGHIK");
-        // FASTA injection / invalid labels / leading colon
+        // FASTA injection / invalid labels / leading `=` / multiple `=` / legacy `:` label
         assert!(matches!(
-            parse_mutation_spec("V1\nMKVL:A2V", 0),
+            parse_mutation_spec("V1\nMKVL=A2V", 0),
             Err(MutationSpecError::InvalidLabel { .. })
         ));
         assert!(matches!(
-            parse_mutation_spec("V1>evil:A2V", 0),
+            parse_mutation_spec("V1>evil=A2V", 0),
             Err(MutationSpecError::InvalidLabel { .. })
         ));
         assert!(matches!(
-            parse_mutation_spec("V1\\nMKVL:A2V", 0),
+            parse_mutation_spec("V1\\nMKVL=A2V", 0),
             Err(MutationSpecError::InvalidLabel { .. })
+        ));
+        assert!(matches!(
+            parse_mutation_spec("=A2V", 0),
+            Err(MutationSpecError::InvalidLabel { .. })
+        ));
+        assert!(matches!(
+            parse_mutation_spec("V1=V2=A2V", 0),
+            Err(MutationSpecError::InvalidLabel { .. })
+        ));
+        assert!(matches!(
+            parse_mutation_spec("V1=", 0),
+            Err(MutationSpecError::MalformedToken { .. })
         ));
         assert!(matches!(
             parse_mutation_spec(":A2V", 0),
-            Err(MutationSpecError::InvalidLabel { .. })
+            Err(MutationSpecError::MalformedToken { .. })
+        ));
+        // Legacy `V01:A2V` colon label is rejected under `INV-AUDIT-ADT-TRUST-6` (`=` is sole label delimiter)
+        assert!(matches!(
+            parse_mutation_spec("V01:A2V", 0),
+            Err(MutationSpecError::MalformedToken { .. })
         ));
         // Malformed/invalid leading edits MUST NOT be swallowed as labels
         assert!(matches!(
@@ -1047,7 +1029,7 @@ mod tests {
             Residue::V,
             Residue::W,
         ];
-        let out = materialize_mutation_specs(&["V01:A2V".to_owned()], &wt)
+        let out = materialize_mutation_specs(&["V01=A2V".to_owned()], &wt)
             .expect("untouched WT X passes through");
         assert_eq!(out[0], ">V01\nMVCDXFGHI KLMNPQRSTVW".replace(' ', ""));
 
@@ -1066,7 +1048,7 @@ mod tests {
         // misrouted to deletion parsing (e.g. canonical ER-retention tag KDEL).
         let del_suffix_specs = vec![
             "ins5KDEL".to_owned(),
-            "V01:ins5KDEL".to_owned(),
+            "V01=ins5KDEL".to_owned(),
             "5_6insKDEL".to_owned(),
             "E5_F6insKDEL".to_owned(),
             "ins5DEL".to_owned(),

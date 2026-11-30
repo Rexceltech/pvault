@@ -1956,7 +1956,7 @@ pub(crate) fn compute_aligned_span_and_unaudited_segments_with_topology(
         .topology_spans;
         &owned_topo
     };
-    let unaudited = raw_gaps
+    let mut unaudited: Vec<pvault_core::types::ConstructSpan1> = raw_gaps
         .into_iter()
         .filter(|&(gs0, ge0)| !is_flank_idr_or_sp_tm_overhang(residues, gs0, ge0, topo))
         .filter_map(|(gs0, ge0)| {
@@ -1966,6 +1966,29 @@ pub(crate) fn compute_aligned_span_and_unaudited_segments_with_topology(
             )
         })
         .collect();
+    // Merge any overlapping or adjacent spans and deduplicate so tandem repeats never emit
+    // duplicate `UNAUDITED_UNALIGNED_SEGMENT` entries.
+    if unaudited.len() > 1 {
+        unaudited.sort_unstable_by_key(|s| (s.start_1based(), s.end_1based()));
+        let mut merged: Vec<pvault_core::types::ConstructSpan1> =
+            Vec::with_capacity(unaudited.len());
+        for span in unaudited {
+            if let Some(last) = merged.last_mut()
+                && span.start_1based() <= last.end_1based().saturating_add(1)
+            {
+                let new_end = last.end_1based().max(span.end_1based());
+                if let Some(u) = pvault_core::types::ConstructSpan1::from_raw_1based(
+                    last.start_1based(),
+                    new_end,
+                ) {
+                    *last = u;
+                }
+            } else {
+                merged.push(span);
+            }
+        }
+        unaudited = merged;
+    }
     (aligned_span, unaudited)
 }
 
@@ -3856,6 +3879,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         stage1: &ChainBiologyStage1<'_>,
         mpnn_cache: &mut super::mpnn::ChainMpnnCache,
     ) -> ChainHomologyStage2 {
+        if let Some(mismatch) = input.explicit_pin_mismatch {
+            return ChainHomologyStage2 {
+                clade_outcome: CladeEvalOutcome::UnrelatedExplicitPin(mismatch.clone()),
+                fitness_outcome: FitnessEvalOutcome::NotApplicable,
+                clade_profile: None,
+                aligned_query_cols: None,
+                domain_evo_cache: Vec::new(),
+                hoisted_tuple: None,
+            };
+        }
         let target_core = target_core_view_from_stage1(input.chain, stage1);
         let mature_bounds = target_core_bounds_0based(target_core);
         let ctx = Stage2WindowCtx {

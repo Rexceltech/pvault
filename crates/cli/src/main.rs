@@ -685,7 +685,7 @@ pub(crate) struct AuditArgs {
     /// Optional FASTA file of up to 128 candidate constructs for hoisted leaderboard ranking (`RM-43`)
     #[arg(long, conflicts_with_all = ["mutations", "mutations_file"])]
     pub(crate) batch_fasta: Option<PathBuf>,
-    /// Optional parent-relative mutation specs (`1..=128`, e.g. `V01:S100R,V02:A42V:K89E,V03:del54-56`; mutually exclusive with `--batch-fasta`)
+    /// Optional parent-relative mutation specs (`1..=128`, e.g. `V01=S100R,V02=A42V:K89E,V03=del54-56`; mutually exclusive with `--batch-fasta`)
     #[arg(long, value_delimiter = ',', conflicts_with = "batch_fasta")]
     pub(crate) mutations: Option<Vec<String>>,
     /// Optional newline-delimited file of parent-relative mutation specs (`1..=128`, `#` comments ignored; mutually exclusive with `--batch-fasta`)

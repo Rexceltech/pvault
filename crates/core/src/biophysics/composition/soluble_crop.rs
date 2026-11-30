@@ -452,6 +452,98 @@ impl CoreAnchorKind {
 /// Rule 10 `CropBisectsIntactDomain`).
 pub const CROP_DOMAIN_BISECTION_MIN_EXCISED_AA: u16 = 20;
 
+/// Maximum terminal-cap boundary slack (`<= 2 aa`) when shrinking a domain envelope against a
+/// `Confirmed3d` `LowComplexityIdr` terminal tail (`INV-AUDIT-ADT-TRUST-1`): prevents 1-residue
+/// off-by-one drift between `crop_3d.rs` and `coherence.rs` (e.g., `HLA-A` `PF06623` `[337..=364]`
+/// vs. `confirmed_3d` C-terminal IDR `[340..=363]`).
+pub const CONFIRMED_3D_IDR_DOMAIN_BOUNDARY_TOLERANCE_AA: u16 = 2;
+
+/// Single-authority domain-bisection predicate shared between `crop_3d.rs` and `coherence.rs`
+/// (`INV-CROP-DOMAIN-GUARD-1`, `INV-AUDIT-ADT-TRUST-1`).
+///
+/// Evaluates whether cropping to `[rec_start..=rec_end]` overlaps an intact domain span
+/// `[dom_start..=dom_end]` and excises `>= 20 aa` on either terminus after clamping out:
+/// 1. N-terminal secretory signal peptides on whole-precursor / N-terminal domains (`sp_end`),
+/// 2. Excised `TransmembraneHelix` spans outside `[rec_start..=rec_end]`, and
+/// 3. `Confirmed3d` `LowComplexityIdr` terminal tails overlapping the domain terminus within
+///    [`CONFIRMED_3D_IDR_DOMAIN_BOUNDARY_TOLERANCE_AA`] (`<= 2 aa`).
+#[must_use]
+pub fn domain_span_bisected_by_crop_with_topology(
+    rec_span: ConstructSpan1,
+    dom_span: ConstructSpan1,
+    is_whole_precursor_pdom: bool,
+    sp_end: u16,
+    topology_spans: &[TopologySpanDto],
+) -> bool {
+    let (rec_start, rec_end) = (rec_span.start_1based(), rec_span.end_1based());
+    let (dom_start, dom_end) = (dom_span.start_1based(), dom_span.end_1based());
+    let mut es = if (is_whole_precursor_pdom
+        || (dom_start == 1 && sp_end > 0 && sp_end < rec_start))
+        && sp_end > 0
+    {
+        sp_end.saturating_add(1)
+    } else {
+        dom_start
+    };
+    let mut ee = dom_end;
+    for t in topology_spans {
+        let (s, e) = (t.span.start_1based(), t.span.end_1based());
+        if t.kind == TopologySpanKind::TransmembraneHelix {
+            if s > rec_end && s <= ee {
+                ee = s.saturating_sub(1);
+            }
+            if e < rec_start && e >= es {
+                es = e.saturating_add(1);
+            }
+        } else if t.kind == TopologySpanKind::LowComplexityIdr
+            && t.provenance == Some(super::topology_spans::DisorderSpanProvenance::Confirmed3d)
+        {
+            if s <= es.saturating_add(CONFIRMED_3D_IDR_DOMAIN_BOUNDARY_TOLERANCE_AA) && e >= es {
+                es = es.max(e.saturating_add(1).min(rec_start));
+            }
+            if e.saturating_add(CONFIRMED_3D_IDR_DOMAIN_BOUNDARY_TOLERANCE_AA) >= ee && s <= ee {
+                ee = ee.min(s.saturating_sub(1).max(rec_end));
+            }
+        }
+    }
+    es <= ee
+        && rec_end >= es
+        && rec_start <= ee
+        && (rec_start.saturating_sub(es) >= CROP_DOMAIN_BISECTION_MIN_EXCISED_AA
+            || ee.saturating_sub(rec_end) >= CROP_DOMAIN_BISECTION_MIN_EXCISED_AA)
+}
+
+/// Returns `true` iff retaining `rec_span` bisects any domain-guard anchor in `anchors` under the
+/// single-authority [`domain_span_bisected_by_crop_with_topology`] predicate (`INV-AUDIT-ADT-TRUST-1`).
+#[must_use]
+pub fn anchors_bisected_by_crop_with_topology(
+    rec_span: ConstructSpan1,
+    anchors: &[ProtectedCoreAnchor],
+    seq_len: u16,
+    sp_end: u16,
+    topology_spans: &[TopologySpanDto],
+) -> bool {
+    anchors.iter().any(|anchor| {
+        if !anchor.kind.is_domain_bisection_guard() {
+            return false;
+        }
+        let dom_start = anchor.core_start_pos();
+        let dom_end = anchor.core_end_pos();
+        let Some(dom_span) = ConstructSpan1::from_raw_1based(dom_start, dom_end) else {
+            return false;
+        };
+        let is_whole_precursor_pdom =
+            anchor.kind == CoreAnchorKind::PfamPdom && dom_start == 1 && dom_end >= seq_len;
+        domain_span_bisected_by_crop_with_topology(
+            rec_span,
+            dom_span,
+            is_whole_precursor_pdom,
+            sp_end,
+            topology_spans,
+        )
+    })
+}
+
 /// Returns `true` iff retaining `[rec_start..=rec_end]` overlaps an intact domain-guard anchor
 /// (`PfamPdom`, `Fold3dDomain`, or `Folded3dCore`) and excises `>= 20 aa` on either terminus,
 /// honoring `INV-W1B-SP-CLAMP-1` for whole-precursor `[1..=seq_len]` `PfamPdom` envelopes.
@@ -2308,5 +2400,45 @@ mod tests {
         );
         assert_eq!(dto.trimmed_n_term_residues, 0);
         assert_eq!(dto.trimmed_c_term_residues, 0);
+    }
+
+    #[test]
+    fn shared_domain_bisection_predicate_honors_confirmed_3d_idr_terminal_tolerance() {
+        // HLA-A (`P04439`): cytoplasmic tail Pfam domain `PF06623` `[337..=364]` with
+        // single-pass TM `[309..=332]` and confirmed-3D IDR tail `[340..=363]` (1 aa shy of 364).
+        // Under Membrane intent (`crop = [25..=339]`), trimming the disordered tail `[340..=365]`
+        // must NOT flag `PF06623` `[337..=364]` as bisected (`INV-AUDIT-ADT-TRUST-1`).
+        let spans = [
+            TopologySpanDto {
+                kind: TopologySpanKind::SignalPeptide,
+                span: ConstructSpan1::from_raw_1based(1, 24).expect("sp"),
+                peak_score: 0.99,
+                provenance: None,
+                oligomer_state: None,
+                heptad_stutters: None,
+            },
+            make_tm_span(309, 332, 3.2),
+            TopologySpanDto {
+                kind: TopologySpanKind::LowComplexityIdr,
+                span: ConstructSpan1::from_raw_1based(340, 363).expect("idr"),
+                peak_score: 0.35,
+                provenance: Some(crate::biophysics::DisorderSpanProvenance::Confirmed3d),
+                oligomer_state: None,
+                heptad_stutters: None,
+            },
+        ];
+        let mem_crop = ConstructSpan1::from_raw_1based(25, 339).expect("crop");
+        let pf06623 = ConstructSpan1::from_raw_1based(337, 364).expect("pf06623");
+        assert!(
+            !domain_span_bisected_by_crop_with_topology(mem_crop, pf06623, false, 24, &spans),
+            "membrane crop [25..=339] must not flag PF06623 [337..=364] when confirmed-3D IDR covers [340..=363]"
+        );
+        // Cutting inside an intact folded domain `[120..=290]` that has NO TM/IDR overlap MUST still flag bisection.
+        let bad_crop = ConstructSpan1::from_raw_1based(25, 200).expect("bad_crop");
+        let ecto = ConstructSpan1::from_raw_1based(120, 290).expect("ecto");
+        assert!(
+            domain_span_bisected_by_crop_with_topology(bad_crop, ecto, false, 24, &spans),
+            "cutting through folded ectodomain [120..=290] must still report bisection"
+        );
     }
 }

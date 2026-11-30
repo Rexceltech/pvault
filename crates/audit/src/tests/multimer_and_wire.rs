@@ -1914,6 +1914,7 @@ fn evaluate_homomer_with_synthetic_mask(
         precomputed_paired: None,
         query: &query,
         cluster_pin: ClusterPin::None,
+        explicit_pin_mismatch: None,
         seeded_unique_member_sid: None,
         resolved_parents: &[],
         seeded_from_parent: false,
@@ -4081,6 +4082,7 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
             parent_folded_core_cargo_span: None,
             invalid_entry_indices: &[],
             site_track: None,
+            explicit_pin_mismatch: None,
         },
         Some(&sh_hoist),
         Some(&sh_ch),
@@ -4124,6 +4126,7 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
             parent_folded_core_cargo_span: None,
             invalid_entry_indices: &[],
             site_track: None,
+            explicit_pin_mismatch: None,
         },
         Some(&sh_hoist),
         Some(&sh_ch),
@@ -6537,4 +6540,116 @@ fn d1_5_cofactor_regex_sea_pdom_and_d1_8_cropped_cap_defect() {
         TestDiagCode::Issue(AuditIssueCode::TerminalBoundaryCap)
             | TestDiagCode::Pass(AuditPassCode::TerminalBoundaryCapPass)
     )));
+}
+
+#[test]
+fn audit_adt_trust_complex_membrane_intent_permutation_invariance_and_post_crop_gating() {
+    use crate::chain_eval::ChainTopologyClass;
+    use crate::diagnostics::multimer::emit_complex_membrane_intent_diagnostics;
+
+    let mk_summary = |cid: u32, topo: ChainTopologyClass| {
+        let mut s = crate::ChainEvaluatedSummary::short_circuit(cid, None);
+        s.biology.topology = topo;
+        s
+    };
+    let mk_shared_hla = |hla_cid: u32, b2m_cid: u32| {
+        [SharedPdbAssemblyDto {
+            pdb_id: "1HLA".to_owned(),
+            subunit_mappings: vec![
+                PdbSubunitMappingDto {
+                    query_chain_id: hla_cid,
+                    pdb_chain: "A".to_owned(),
+                    template_accession: "1HLA_A".to_owned(),
+                    pct_id_1d: 99,
+                    cov_query: 92,
+                    tm_score: 0.95,
+                },
+                PdbSubunitMappingDto {
+                    query_chain_id: b2m_cid,
+                    pdb_chain: "B".to_owned(),
+                    template_accession: "1HLA_B".to_owned(),
+                    pct_id_1d: 100,
+                    cov_query: 98,
+                    tm_score: 0.97,
+                },
+            ],
+            max_pct_id_1d: 100,
+            max_cov_query: 98,
+            max_tm_score: 0.97,
+        }]
+    };
+    let mem_policy = AuditPolicyContext::for_intent(ConstructCompartmentIntent::Membrane);
+
+    // Order A: Chain 1 = HLA-A (SinglePassTm), Chain 2 = B2M (Globular) bridged by verified PDB 1HLA
+    let sum_ab = [
+        mk_summary(1, ChainTopologyClass::SinglePassTm),
+        mk_summary(2, ChainTopologyClass::Globular),
+    ];
+    let asm_ab = mk_shared_hla(1, 2);
+    let (mut raw_ab, mut pc_ab) = (DiagnosticSink::new(), DiagnosticSink::new());
+    emit_complex_membrane_intent_diagnostics(
+        &sum_ab,
+        ComplexStoichiometryKind::Heteromer,
+        &asm_ab,
+        &[],
+        mem_policy,
+        &mut raw_ab,
+        &mut pc_ab,
+    );
+    assert!(
+        raw_ab.is_empty() && pc_ab.is_empty(),
+        "bridged B2M suppressed"
+    );
+
+    // Order B: Chain 1 = B2M (Globular), Chain 2 = HLA-A (SinglePassTm) — bit-identical suppression
+    let sum_ba = [
+        mk_summary(1, ChainTopologyClass::Globular),
+        mk_summary(2, ChainTopologyClass::SinglePassTm),
+    ];
+    let asm_ba = mk_shared_hla(2, 1);
+    let (mut raw_ba, mut pc_ba) = (DiagnosticSink::new(), DiagnosticSink::new());
+    emit_complex_membrane_intent_diagnostics(
+        &sum_ba,
+        ComplexStoichiometryKind::Heteromer,
+        &asm_ba,
+        &[],
+        mem_policy,
+        &mut raw_ba,
+        &mut pc_ba,
+    );
+    assert!(
+        raw_ba.is_empty() && pc_ba.is_empty(),
+        "reversed B2M:HLA-A suppressed identically"
+    );
+
+    // Unbridged 0-TM subunit (no shared PDB assembly): emits on raw_sink ONLY when uncropped!
+    let (mut raw_unb, mut pc_unb) = (DiagnosticSink::new(), DiagnosticSink::new());
+    emit_complex_membrane_intent_diagnostics(
+        &sum_ab,
+        ComplexStoichiometryKind::Heteromer,
+        &[],
+        &[],
+        mem_policy,
+        &mut raw_unb,
+        &mut pc_unb,
+    );
+    assert_eq!(raw_unb.len(), 1);
+    assert!(
+        pc_unb.is_empty(),
+        "uncropped 0-TM chain must NOT fabricate a phantom post_crop emission (Rule 40)"
+    );
+
+    // When chain #2 IS cropped, it mirrors to pre_dedup_post_crop_sink cleanly
+    let (mut raw_cr, mut pc_cr) = (DiagnosticSink::new(), DiagnosticSink::new());
+    emit_complex_membrane_intent_diagnostics(
+        &sum_ab,
+        ComplexStoichiometryKind::Heteromer,
+        &[],
+        &[2],
+        mem_policy,
+        &mut raw_cr,
+        &mut pc_cr,
+    );
+    assert_eq!(raw_cr.len(), 1);
+    assert_eq!(pc_cr.len(), 1);
 }

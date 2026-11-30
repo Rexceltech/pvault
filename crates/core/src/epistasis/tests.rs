@@ -6489,3 +6489,118 @@ fn mpnn_ensemble_scale_and_wt_delta_are_invariant_to_per_position_baseline_shift
     assert!((s_zero.total - s_shifted.total).abs() < 1e-4);
     assert!((s_zero.raw_mpnn_nats - s_shifted.raw_mpnn_nats).abs() < 1e-4);
 }
+
+fn assert_cassette_batch_rows(entries: &[ConstructBatchRankEntry], ctx: &str) {
+    let by = |lbl: &str| {
+        entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect(lbl)
+    };
+    assert_eq!(by("wt").status, BatchVariantStatus::Scored, "{ctx} wt");
+    assert_eq!(by("wt").mutated_sites, 0, "{ctx} wt");
+    assert_eq!(by("wt").top_defect.as_deref(), Some("WT"), "{ctx} wt");
+
+    for (lbl, pos) in [("h5a", 5u16), ("q19a", 19u16)] {
+        let row = by(lbl);
+        assert_eq!(
+            row.status,
+            BatchVariantStatus::UnscoredOutsideCoverage,
+            "{ctx} {lbl}"
+        );
+        assert_eq!(row.mutated_sites, 1, "{ctx} {lbl}");
+        assert_eq!(
+            row.unscored_positions,
+            vec![ConstructPos1::new(pos).expect("pos")],
+            "{ctx} {lbl}"
+        );
+        assert!(row.top_defect.is_none(), "{ctx} {lbl}");
+        assert!(row.composite_score.is_none(), "{ctx} {lbl}");
+    }
+
+    let hybrid = by("hybrid");
+    assert_eq!(hybrid.status, BatchVariantStatus::Scored, "{ctx} hybrid");
+    assert_eq!(hybrid.mutated_sites, 2, "{ctx} hybrid");
+    assert_eq!(
+        hybrid.unscored_positions,
+        vec![ConstructPos1::new(5).expect("pos5")],
+        "{ctx} hybrid"
+    );
+    assert_ne!(hybrid.top_defect.as_deref(), Some("WT"), "{ctx} hybrid");
+
+    for intact_swap in ["untagged", "hrv3c"] {
+        let row = by(intact_swap);
+        assert_eq!(
+            row.status,
+            BatchVariantStatus::Scored,
+            "{ctx} {intact_swap}"
+        );
+        assert_eq!(row.mutated_sites, 0, "{ctx} {intact_swap}");
+        assert_eq!(row.top_defect.as_deref(), Some("WT"), "{ctx} {intact_swap}");
+        assert!(row.unscored_positions.is_empty(), "{ctx} {intact_swap}");
+    }
+}
+
+#[test]
+fn parent_anchored_cassette_edits_route_accurately_across_msa_and_mpnn_3d_only() {
+    const TAG_TEV: &str = "MGSSHHHHHHSSGENLYFQG";
+    const TAG_HRV3C: &str = "MHHHHHHSSGLEVLFQGP";
+    const CORE: &str = "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITK";
+
+    let core_res = extract_construct_residues_clean(CORE);
+    let parent_str = format!("{TAG_TEV}{CORE}");
+    let parent_res = extract_construct_residues_clean(&parent_str);
+    let mutate_pos1 = |s: &str, pos1: usize, to: u8| -> String {
+        let mut b = s.as_bytes().to_vec();
+        b[pos1 - 1] = to;
+        String::from_utf8(b).expect("ascii")
+    };
+    let cand_h5a = mutate_pos1(&parent_str, 5, b'A');
+    let cand_q19a = mutate_pos1(&parent_str, 19, b'A');
+    let cand_hybrid = mutate_pos1(&cand_h5a, 31, b'A');
+    let batch = vec![
+        format!("wt:{parent_str}"),
+        format!("h5a:{cand_h5a}"),
+        format!("q19a:{cand_q19a}"),
+        format!("hybrid:{cand_hybrid}"),
+        format!("untagged:{CORE}"),
+        format!("hrv3c:{TAG_HRV3C}{CORE}"),
+    ];
+
+    // (A) MSA ParentAnchored path
+    let (table, _) = build_rw3_kras_test_table(&core_res, "", None);
+    let lb_msa = table
+        .evaluate_construct_batch_with_options(
+            &batch,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&parent_res),
+                reference_envelope: table.aligned_centroid_envelope(&core_res),
+                expressed_parent_residues: Some(&parent_res),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("msa batch");
+    assert_cassette_batch_rows(&lb_msa.entries, "msa");
+
+    // (B) Orphan Mpnn3dOnly parity with tagged expressed parent
+    let mut ref_to_atom: Vec<Option<usize>> = vec![None; parent_res.len()];
+    for i in 0..core_res.len() {
+        ref_to_atom[TAG_TEV.len() + i] = Some(i);
+    }
+    let mut ddg = vec![[-2.0_f32; 20]; core_res.len()];
+    for (i, &aa) in core_res.iter().enumerate() {
+        ddg[i][aa.as_usize()] = 0.0;
+    }
+    let lb_mpnn = evaluate_mpnn_3d_only_batch_with_3d_options(
+        &parent_res,
+        &ref_to_atom,
+        &ddg,
+        &batch,
+        Mpnn3dOnlyOptions {
+            expressed_parent_residues: Some(&parent_res),
+            ..Mpnn3dOnlyOptions::default()
+        },
+    )
+    .expect("mpnn 3d batch");
+    assert_cassette_batch_rows(&lb_mpnn.entries, "mpnn");
+}

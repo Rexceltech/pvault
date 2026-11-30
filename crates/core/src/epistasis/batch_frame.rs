@@ -607,19 +607,533 @@ fn record_terminal_indel_diffs(
     }
 }
 
+/// Parent cassette boundaries used for unified parent-anchored cassette + cargo diffing across
+/// both MSA/Hybrid (`batch_frame.rs`) and orphan 3D (`mpnn_ensemble.rs`) batch ranking
+/// (`INV-AUDIT-ADT-TRUST-5`).
+#[derive(Copy, Clone)]
+pub(super) struct ParentCassetteSpec<'a> {
+    pub(super) raw: &'a [Residue],
+    pub(super) cargo: &'a [Residue],
+    pub(super) cargo_offset0: usize,
+    pub(super) stripped_n: bool,
+    pub(super) stripped_c: bool,
+}
+
+/// Unscored edits detected in a retained homologous parent terminal cassette.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CassetteDiffSummary {
+    pub(super) mutated_sites: u16,
+    pub(super) unscored_positions: Vec<ConstructPos1>,
+    pub(super) events: Vec<ConstructMutationEvent>,
+}
+
+/// Partitioned candidate cargo slice and any in-place edits inside retained parent cassettes.
+pub(super) struct PartitionedCandCassette<'a> {
+    pub(super) cargo: &'a [Residue],
+    pub(super) cargo_offset0: usize,
+    pub(super) stripped_n: bool,
+    pub(super) stripped_c: bool,
+    pub(super) cassette_diff: CassetteDiffSummary,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TerminalCassetteKind {
+    Fusion(crate::biophysics::BuiltInFusionTagKind),
+    Protease(&'static str),
+    BareAffinity,
+}
+
+fn detect_terminal_cassette_kind(raw: &[Residue], is_n_term: bool) -> TerminalCassetteKind {
+    if let Some(hit) = crate::biophysics::detect_builtin_fusion_tag(
+        crate::types::PolypeptideSlice::full_length(raw),
+        crate::biophysics::SignalPeptideOverride::Predicted,
+    ) {
+        let hit_is_n = hit.terminus == crate::biophysics::FusionTagTerminus::NTerm;
+        if hit_is_n == is_n_term {
+            return TerminalCassetteKind::Fusion(hit.kind);
+        }
+    }
+    let scan = crate::biophysics::scan_terminal_engineering_cassettes(raw, None);
+    let protease = if is_n_term {
+        scan.n_protease
+    } else {
+        scan.c_protease
+    };
+    if let Some(hit) = protease.cleavable() {
+        return TerminalCassetteKind::Protease(hit.label);
+    }
+    TerminalCassetteKind::BareAffinity
+}
+
+/// Minimum pairwise identity percentage (`>= 65%`) required to classify a candidate terminal
+/// prefix/suffix as an in-place edit of a retained parent cassette rather than a distinct cassette
+/// swap or unrelated terminal insertion (`INV-AUDIT-ADT-TRUST-5`).
+const MIN_RETAINED_CASSETTE_IDENTITY_PCT: usize = 65;
+
+fn push_cassette_pos1(out: &mut Vec<ConstructPos1>, r_idx0: usize) {
+    if let Some(pos1) = u16::try_from(r_idx0.saturating_add(1))
+        .ok()
+        .and_then(ConstructPos1::new)
+    {
+        out.push(pos1);
+    }
+}
+
+/// Diffs a candidate terminal cassette segment against the parent's raw cassette at
+/// `parent_offset0`. Returns `None` when the segments share `< 65%` identity (indicating a
+/// distinct cassette swap or unrelated insertion rather than an in-place edit).
+fn diff_retained_cassette(
+    cand_cass: &[Residue],
+    parent_cass: &[Residue],
+    parent_offset0: usize,
+) -> Option<CassetteDiffSummary> {
+    if cand_cass.is_empty() || parent_cass.is_empty() {
+        return None;
+    }
+    if cand_cass == parent_cass {
+        return Some(CassetteDiffSummary::default());
+    }
+    if cand_cass.len() == parent_cass.len() {
+        return diff_retained_cassette_equal_len(cand_cass, parent_cass, parent_offset0);
+    }
+    diff_retained_cassette_projected(cand_cass, parent_cass, parent_offset0)
+}
+
+fn diff_retained_cassette_equal_len(
+    cand_cass: &[Residue],
+    parent_cass: &[Residue],
+    parent_offset0: usize,
+) -> Option<CassetteDiffSummary> {
+    let matches = cand_cass
+        .iter()
+        .zip(parent_cass.iter())
+        .filter(|(a, b)| a == b)
+        .count();
+    if matches.saturating_mul(100)
+        < parent_cass
+            .len()
+            .saturating_mul(MIN_RETAINED_CASSETTE_IDENTITY_PCT)
+    {
+        return None;
+    }
+    let mut summary = CassetteDiffSummary::default();
+    for (i, (&c_aa, &p_aa)) in cand_cass.iter().zip(parent_cass.iter()).enumerate() {
+        if c_aa != p_aa {
+            let r_idx = parent_offset0.saturating_add(i);
+            summary.mutated_sites = summary.mutated_sites.saturating_add(1);
+            if let Some(pos1) = u16::try_from(r_idx.saturating_add(1))
+                .ok()
+                .and_then(ConstructPos1::new)
+            {
+                summary.unscored_positions.push(pos1);
+                summary.events.push(ConstructMutationEvent::Sub { pos1 });
+            }
+        }
+    }
+    Some(summary)
+}
+
+fn diff_retained_cassette_projected(
+    cand_cass: &[Residue],
+    parent_cass: &[Residue],
+    parent_offset0: usize,
+) -> Option<CassetteDiffSummary> {
+    let proj = FrameProjection::<Construct, Construct>::build(cand_cass, parent_cass);
+    let mut matches = 0usize;
+    for (r, &p_aa) in parent_cass.iter().enumerate() {
+        if let Some(q0) = proj.project_back_raw_0based(r)
+            && cand_cass.get(q0.as_usize()) == Some(&p_aa)
+        {
+            matches += 1;
+        }
+    }
+    let denom = cand_cass.len().max(parent_cass.len());
+    if matches.saturating_mul(100) < denom.saturating_mul(MIN_RETAINED_CASSETTE_IDENTITY_PCT) {
+        return None;
+    }
+
+    let mut summary = CassetteDiffSummary::default();
+    let mut prev: Option<(usize, usize)> = None;
+    let mut extrema = AlignedExtrema {
+        first_r: None,
+        last_r: None,
+        first_q: None,
+        last_q: None,
+    };
+
+    for (r, &p_aa) in parent_cass.iter().enumerate() {
+        let Some(q0) = proj.project_back_raw_0based(r) else {
+            continue;
+        };
+        let q = q0.as_usize();
+        let Some(&c_aa) = cand_cass.get(q) else {
+            continue;
+        };
+        extrema.first_r.get_or_insert(r);
+        extrema.last_r = Some(r);
+        extrema.first_q.get_or_insert(q);
+        extrema.last_q = Some(q);
+        if let Some((prev_q, prev_r)) = prev {
+            if r > prev_r + 1 {
+                record_cassette_del_span(
+                    &mut summary,
+                    parent_offset0 + prev_r + 1,
+                    parent_offset0 + r,
+                );
+            }
+            if q > prev_q + 1 {
+                record_cassette_ins(
+                    &mut summary,
+                    u16::try_from(parent_offset0 + prev_r + 1).unwrap_or(u16::MAX),
+                    q - (prev_q + 1),
+                );
+            }
+        }
+        prev = Some((q, r));
+        if c_aa != p_aa {
+            let r_idx = parent_offset0.saturating_add(r);
+            summary.mutated_sites = summary.mutated_sites.saturating_add(1);
+            if let Some(pos1) = u16::try_from(r_idx.saturating_add(1))
+                .ok()
+                .and_then(ConstructPos1::new)
+            {
+                summary.unscored_positions.push(pos1);
+                summary.events.push(ConstructMutationEvent::Sub { pos1 });
+            }
+        }
+    }
+    record_cassette_terminal_indels(
+        &mut summary,
+        extrema,
+        parent_offset0,
+        parent_cass.len(),
+        cand_cass.len(),
+    );
+    Some(summary)
+}
+
+fn record_cassette_terminal_indels(
+    summary: &mut CassetteDiffSummary,
+    extrema: AlignedExtrema,
+    parent_offset0: usize,
+    parent_len: usize,
+    cand_len: usize,
+) {
+    if let Some(fr) = extrema.first_r
+        && fr > 0
+    {
+        record_cassette_del_span(summary, parent_offset0, parent_offset0 + fr);
+    }
+    if let Some(lr) = extrema.last_r
+        && lr + 1 < parent_len
+    {
+        record_cassette_del_span(
+            summary,
+            parent_offset0 + lr + 1,
+            parent_offset0 + parent_len,
+        );
+    }
+    if let Some(fq) = extrema.first_q
+        && fq > 0
+    {
+        let after_pos1 = u16::try_from(parent_offset0 + extrema.first_r.unwrap_or(0)).unwrap_or(0);
+        record_cassette_ins(summary, after_pos1, fq);
+    }
+    if let Some(lq) = extrema.last_q
+        && lq + 1 < cand_len
+    {
+        let end_r1 = parent_offset0 + extrema.last_r.unwrap_or(parent_len.saturating_sub(1)) + 1;
+        record_cassette_ins(
+            summary,
+            u16::try_from(end_r1).unwrap_or(u16::MAX),
+            cand_len - (lq + 1),
+        );
+    }
+}
+
+fn record_cassette_del_span(
+    summary: &mut CassetteDiffSummary,
+    start_r: usize,
+    end_r_exclusive: usize,
+) {
+    if end_r_exclusive <= start_r {
+        return;
+    }
+    let del_len = u16::try_from(end_r_exclusive - start_r).unwrap_or(u16::MAX);
+    summary.mutated_sites = summary.mutated_sites.saturating_add(del_len);
+    let start1 = u16::try_from(start_r + 1).unwrap_or(u16::MAX);
+    let end1 = u16::try_from(end_r_exclusive).unwrap_or(u16::MAX);
+    summary
+        .events
+        .push(ConstructMutationEvent::DelSpan { start1, end1 });
+    for r in start_r..end_r_exclusive {
+        push_cassette_pos1(&mut summary.unscored_positions, r);
+    }
+}
+
+fn record_cassette_ins(summary: &mut CassetteDiffSummary, after_pos1: u16, inserted_len: usize) {
+    if inserted_len == 0 {
+        return;
+    }
+    let ins_u16 = u16::try_from(inserted_len).unwrap_or(u16::MAX);
+    summary.mutated_sites = summary.mutated_sites.saturating_add(ins_u16);
+    summary.events.push(ConstructMutationEvent::InsJunction {
+        after_pos1,
+        inserted_len: ins_u16,
+    });
+    if let Some(pos1) = ConstructPos1::new(after_pos1.max(1)) {
+        summary.unscored_positions.push(pos1);
+    }
+}
+
+fn merge_cassette_summary(dst: &mut CassetteDiffSummary, src: CassetteDiffSummary) {
+    dst.mutated_sites = dst.mutated_sites.saturating_add(src.mutated_sites);
+    dst.unscored_positions.extend(src.unscored_positions);
+    dst.events.extend(src.events);
+}
+
+fn is_distinct_intact_cassette_swap(
+    cand_raw: &[Residue],
+    parent_raw: &[Residue],
+    is_n_term: bool,
+) -> bool {
+    let parent_kind = detect_terminal_cassette_kind(parent_raw, is_n_term);
+    let cand_kind = detect_terminal_cassette_kind(cand_raw, is_n_term);
+    parent_kind != cand_kind
+}
+
+fn partition_n_term_cassette(
+    cand_raw: &[Residue],
+    cand_stripped_offset0: usize,
+    cand_stripped_n: bool,
+    parent: ParentCassetteSpec<'_>,
+    parent_c_start: usize,
+    proj: &FrameProjection<Construct, Construct>,
+    cassette_diff: &mut CassetteDiffSummary,
+) -> Option<usize> {
+    let parent_n_cass = &parent.raw[..parent.cargo_offset0.min(parent.raw.len())];
+    if parent_n_cass.is_empty() {
+        return None;
+    }
+    let n_boundary = (parent.cargo_offset0..parent_c_start)
+        .find_map(|r| {
+            proj.project_back_raw_0based(r)
+                .map(|q0| q0.as_usize().saturating_sub(r - parent.cargo_offset0))
+        })
+        .unwrap_or(cand_stripped_offset0)
+        .min(cand_raw.len());
+    let cand_n_prefix = &cand_raw[..n_boundary];
+    let is_intact_swap = cand_stripped_n
+        && n_boundary == cand_stripped_offset0
+        && is_distinct_intact_cassette_swap(cand_raw, parent.raw, true);
+    if !cand_n_prefix.is_empty()
+        && !is_intact_swap
+        && let Some(n_diff) = diff_retained_cassette(cand_n_prefix, parent_n_cass, 0)
+    {
+        merge_cassette_summary(cassette_diff, n_diff);
+        return Some(n_boundary);
+    }
+    None
+}
+
+fn partition_c_term_cassette(
+    cand_raw: &[Residue],
+    cand_stripped_end: usize,
+    cand_stripped_c: bool,
+    parent: ParentCassetteSpec<'_>,
+    parent_c_start: usize,
+    proj: &FrameProjection<Construct, Construct>,
+    cassette_diff: &mut CassetteDiffSummary,
+) -> Option<usize> {
+    let parent_c_cass = &parent.raw[parent_c_start..];
+    if parent_c_cass.is_empty() {
+        return None;
+    }
+    let c_boundary = (parent.cargo_offset0..parent_c_start)
+        .rev()
+        .find_map(|r| {
+            proj.project_back_raw_0based(r).map(|q0| {
+                q0.as_usize()
+                    .saturating_add(1)
+                    .saturating_add(parent_c_start.saturating_sub(1).saturating_sub(r))
+            })
+        })
+        .unwrap_or(cand_stripped_end)
+        .min(cand_raw.len());
+    let cand_c_suffix = &cand_raw[c_boundary..];
+    let is_intact_swap = cand_stripped_c
+        && c_boundary == cand_stripped_end
+        && is_distinct_intact_cassette_swap(cand_raw, parent.raw, false);
+    if !cand_c_suffix.is_empty()
+        && !is_intact_swap
+        && let Some(c_diff) = diff_retained_cassette(cand_c_suffix, parent_c_cass, parent_c_start)
+    {
+        merge_cassette_summary(cassette_diff, c_diff);
+        return Some(c_boundary);
+    }
+    None
+}
+
+/// Partitions a candidate construct's terminal cassettes relative to a tagged parent
+/// (`INV-AUDIT-ADT-TRUST-5`, preserving `INV-BATCH-TAG-PEEL-1` symmetry):
+///
+/// 1. Whole-cassette removal or distinct intact cassette swap -> `0` cassette edits.
+/// 2. In-place edit of a retained homologous parent cassette (including cassette-breaking edits
+///    like `Q19A` in `ENLYFAG` where automated tag stripping partially peeled or missed the tag)
+///    -> accumulates 1-based parent-frame edited positions in `cassette_diff` and anchors the
+///    candidate's mature cargo slice at the true cargo boundary.
+pub(super) fn partition_cand_relative_to_parent_cassettes<'a>(
+    cand_raw: &'a [Residue],
+    cand_stripped: &'a [Residue],
+    cand_stripped_offset0: usize,
+    cand_stripped_n: bool,
+    cand_stripped_c: bool,
+    parent: ParentCassetteSpec<'_>,
+) -> PartitionedCandCassette<'a> {
+    let cand_stripped_end = cand_stripped_offset0
+        .saturating_add(cand_stripped.len())
+        .min(cand_raw.len());
+    let mut cargo_start = cand_stripped_offset0.min(cand_raw.len());
+    let mut cargo_end = cand_stripped_end.max(cargo_start);
+    let mut eff_stripped_n = cand_stripped_n;
+    let mut eff_stripped_c = cand_stripped_c;
+    let mut cassette_diff = CassetteDiffSummary::default();
+
+    if !parent.stripped_n && !parent.stripped_c {
+        return PartitionedCandCassette {
+            cargo: cand_stripped,
+            cargo_offset0: cand_stripped_offset0,
+            stripped_n: cand_stripped_n,
+            stripped_c: cand_stripped_c,
+            cassette_diff,
+        };
+    }
+
+    let parent_c_start = parent
+        .cargo_offset0
+        .saturating_add(parent.cargo.len())
+        .min(parent.raw.len());
+    let parent_n_cass = &parent.raw[..parent.cargo_offset0.min(parent.raw.len())];
+    let parent_c_cass = &parent.raw[parent_c_start..];
+
+    let n_exact_match = !parent.stripped_n
+        || (cand_stripped_n
+            && cand_stripped_offset0 == parent_n_cass.len()
+            && cand_raw.get(..cand_stripped_offset0) == Some(parent_n_cass));
+    let c_exact_match = !parent.stripped_c
+        || (cand_stripped_c
+            && cand_raw.len().saturating_sub(cand_stripped_end) == parent_c_cass.len()
+            && cand_raw.get(cand_stripped_end..) == Some(parent_c_cass));
+    if n_exact_match && c_exact_match {
+        return PartitionedCandCassette {
+            cargo: cand_stripped,
+            cargo_offset0: cand_stripped_offset0,
+            stripped_n: cand_stripped_n,
+            stripped_c: cand_stripped_c,
+            cassette_diff,
+        };
+    }
+
+    let proj = FrameProjection::<Construct, Construct>::build(cand_raw, parent.raw);
+    if parent.stripped_n
+        && !n_exact_match
+        && let Some(nb) = partition_n_term_cassette(
+            cand_raw,
+            cand_stripped_offset0,
+            cand_stripped_n,
+            parent,
+            parent_c_start,
+            &proj,
+            &mut cassette_diff,
+        )
+    {
+        cargo_start = nb;
+        eff_stripped_n = true;
+    }
+    if parent.stripped_c
+        && !c_exact_match
+        && let Some(cb) = partition_c_term_cassette(
+            cand_raw,
+            cand_stripped_end,
+            cand_stripped_c,
+            parent,
+            parent_c_start,
+            &proj,
+            &mut cassette_diff,
+        )
+    {
+        cargo_end = cb;
+        eff_stripped_c = true;
+    }
+
+    if cargo_end < cargo_start {
+        cargo_start = cand_stripped_offset0.min(cand_raw.len());
+        cargo_end = cand_stripped_end.max(cargo_start);
+    }
+    cassette_diff.unscored_positions.sort_unstable();
+    cassette_diff.unscored_positions.dedup();
+    PartitionedCandCassette {
+        cargo: &cand_raw[cargo_start..cargo_end],
+        cargo_offset0: cargo_start,
+        stripped_n: eff_stripped_n,
+        stripped_c: eff_stripped_c,
+        cassette_diff,
+    }
+}
+
 /// Computes exact construct-frame differences, 3D-only overhang contributions, unscored position
 /// accounting, and construct-frame `top_defect` / `events` between a candidate and its
-/// `ParentAnchored` parent (`INV-AUDIT-STAGE-SSOT-3`).
+/// `ParentAnchored` parent (`INV-AUDIT-STAGE-SSOT-3`, `INV-AUDIT-ADT-TRUST-5`).
 pub(super) fn analyze_parent_anchored_construct_diff(
     table: &HoistedClusterEpistasisTable,
     cand: CandFrameSlices<'_>,
     frame: &ParentConstructFrame<'_>,
     mpnn_context: Option<BatchMpnnContext<'_>>,
 ) -> ConstructDiffOutcome {
-    let Some(slices) = resolve_diff_slice_pair(table, cand, frame) else {
+    if cand.raw == frame.raw {
         return ConstructDiffOutcome {
             top_defect: Some("WT".to_owned()),
             ..ConstructDiffOutcome::default()
+        };
+    }
+
+    let partitioned = partition_cand_relative_to_parent_cassettes(
+        cand.raw,
+        cand.stripped,
+        cand.stripped_offset0,
+        cand.stripped_n,
+        cand.stripped_c,
+        ParentCassetteSpec {
+            raw: frame.raw,
+            cargo: frame.stripped,
+            cargo_offset0: frame.strip_offset0,
+            stripped_n: frame.stripped_n,
+            stripped_c: frame.stripped_c,
+        },
+    );
+    let eff_cand = CandFrameSlices {
+        stripped: partitioned.cargo,
+        stripped_offset0: partitioned.cargo_offset0,
+        stripped_n: partitioned.stripped_n,
+        stripped_c: partitioned.stripped_c,
+        ..cand
+    };
+    let cassette_diff = partitioned.cassette_diff;
+
+    let Some(slices) = resolve_diff_slice_pair(table, eff_cand, frame) else {
+        return if cassette_diff.mutated_sites == 0 {
+            ConstructDiffOutcome {
+                top_defect: Some("WT".to_owned()),
+                ..ConstructDiffOutcome::default()
+            }
+        } else {
+            ConstructDiffOutcome {
+                mutated_sites: cassette_diff.mutated_sites,
+                unscored_positions: cassette_diff.unscored_positions,
+                events: cassette_diff.events,
+                top_defect: None,
+                ..ConstructDiffOutcome::default()
+            }
         };
     };
 
@@ -627,7 +1141,12 @@ pub(super) fn analyze_parent_anchored_construct_diff(
         .then_some(cand.rel_msa_indep_delta)
         .or(cand.scan_indel_penalty);
 
-    let mut acc = DiffAccumulator::default();
+    let mut acc = DiffAccumulator {
+        mutated_sites: cassette_diff.mutated_sites,
+        unscored_positions: cassette_diff.unscored_positions,
+        events: cassette_diff.events,
+        ..DiffAccumulator::default()
+    };
     if slices_match_closely(slices.cand_slice, slices.parent_slice) {
         for (i, (&ref_aa, &cand_aa)) in slices
             .parent_slice

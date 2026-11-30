@@ -11,29 +11,34 @@ use pvault_core::biophysics::{
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 
-/// Closed 1-byte bitflags encoding canonical subcellular compartment hints parsed once in Stage 1
-/// (`INV-AUDIT-STAGE-SSOT-2`, `INV-AUDIT-STAGE-SSOT-6`), eliminating downstream string scanning
-/// and `Vec<String>` cloning across Stages 1–5.
+/// Closed 2-byte bitflags encoding canonical subcellular compartment hints parsed once in Stage 1
+/// (`INV-AUDIT-STAGE-SSOT-2`, `INV-AUDIT-STAGE-SSOT-6`, `INV-AUDIT-ADT-TRUST-2`), eliminating
+/// downstream string scanning and `Vec<String>` cloning across Stages 1–5.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct CompartmentHintFlags(u8);
+pub(crate) struct CompartmentHintFlags(u16);
 
-const _: () = assert!(core::mem::size_of::<CompartmentHintFlags>() == 1);
+const _: () = assert!(core::mem::size_of::<CompartmentHintFlags>() == 2);
 
 impl CompartmentHintFlags {
     pub(crate) const NONE: Self = Self(0);
-    pub(crate) const CYTOPLASM: u8 = 1 << 0;
-    pub(crate) const NUCLEUS: u8 = 1 << 1;
-    pub(crate) const SECRETED: u8 = 1 << 2;
-    pub(crate) const CELL_MEMBRANE: u8 = 1 << 3;
-    pub(crate) const OUTER_MEMBRANE: u8 = 1 << 4;
-    pub(crate) const MITOCHONDRIA: u8 = 1 << 5;
-    pub(crate) const CHLOROPLAST: u8 = 1 << 6;
-    pub(crate) const ER_GOLGI: u8 = 1 << 7;
+    pub(crate) const CYTOPLASM: u16 = 1 << 0;
+    pub(crate) const NUCLEUS: u16 = 1 << 1;
+    pub(crate) const SECRETED: u16 = 1 << 2;
+    pub(crate) const CELL_MEMBRANE: u16 = 1 << 3;
+    pub(crate) const OUTER_MEMBRANE: u16 = 1 << 4;
+    pub(crate) const MITOCHONDRIA: u16 = 1 << 5;
+    pub(crate) const CHLOROPLAST: u16 = 1 << 6;
+    pub(crate) const ER_GOLGI: u16 = 1 << 7;
+    pub(crate) const LYSOSOME: u16 = 1 << 8;
+    pub(crate) const SYNAPTIC: u16 = 1 << 9;
+    pub(crate) const PERIPLASM: u16 = 1 << 10;
+    pub(crate) const METAZOAN_EXPLICIT: u16 = 1 << 11;
+    pub(crate) const PROKARYOTIC_EXPLICIT: u16 = 1 << 12;
 
-    /// Parses canonical vault / `UniProt` compartment hint strings once into a 1-byte bitmask.
+    /// Parses canonical vault / `UniProt` compartment hint strings once into a 2-byte bitmask.
     #[must_use]
     pub(crate) fn from_hint_strings(hints: &[String]) -> Self {
-        let mut bits = 0u8;
+        let mut bits = 0u16;
         for raw in hints {
             let lower = raw.trim().to_ascii_lowercase();
             let s = lower.as_str();
@@ -49,11 +54,9 @@ impl CompartmentHintFlags {
             if s.contains("nucleus") || s.contains("nuclear") {
                 bits |= Self::NUCLEUS;
             }
-            if s.contains("secreted")
-                || s.contains("extracellular")
-                || s.contains("periplasm")
-                || s.contains("lumen")
-            {
+            if s.contains("periplasm") {
+                bits |= Self::PERIPLASM | Self::SECRETED;
+            } else if s.contains("secreted") || s.contains("extracellular") || s.contains("lumen") {
                 bits |= Self::SECRETED;
             }
             if s.contains("cell_membrane")
@@ -62,10 +65,10 @@ impl CompartmentHintFlags {
             {
                 bits |= Self::CELL_MEMBRANE;
             }
-            if s.contains("mitochondri") {
+            if s.contains("mitochondr") {
                 bits |= Self::MITOCHONDRIA;
             }
-            if s.contains("chloroplast") || s.contains("plastid") {
+            if s.contains("chloroplast") || s.contains("plastid") || s.contains("thylakoid") {
                 bits |= Self::CHLOROPLAST;
             }
             if s.contains("endoplasmic_reticulum")
@@ -75,13 +78,25 @@ impl CompartmentHintFlags {
             {
                 bits |= Self::ER_GOLGI;
             }
+            if s.contains("lysosom") {
+                bits |= Self::LYSOSOME;
+            }
+            if s.contains("synap") {
+                bits |= Self::SYNAPTIC;
+            }
+            if s.contains("metazo") {
+                bits |= Self::METAZOAN_EXPLICIT;
+            }
+            if s.contains("bacterial") || s.contains("archaeal") || s.contains("prokaryot") {
+                bits |= Self::PROKARYOTIC_EXPLICIT;
+            }
         }
         Self(bits)
     }
 
     #[inline]
     #[must_use]
-    pub(crate) const fn contains(self, flag: u8) -> bool {
+    pub(crate) const fn contains(self, flag: u16) -> bool {
         (self.0 & flag) != 0
     }
 
@@ -89,6 +104,175 @@ impl CompartmentHintFlags {
     #[must_use]
     pub(crate) const fn has_outer_membrane(self) -> bool {
         self.contains(Self::OUTER_MEMBRANE)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_chloroplast(self) -> bool {
+        self.contains(Self::CHLOROPLAST)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_prokaryotic_compartment(self) -> bool {
+        (self.0 & (Self::PERIPLASM | Self::OUTER_MEMBRANE | Self::PROKARYOTIC_EXPLICIT)) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_non_plastid_compartment(self) -> bool {
+        const NON_PLASTID: u16 = CompartmentHintFlags::SECRETED
+            | CompartmentHintFlags::ER_GOLGI
+            | CompartmentHintFlags::MITOCHONDRIA
+            | CompartmentHintFlags::LYSOSOME
+            | CompartmentHintFlags::SYNAPTIC
+            | CompartmentHintFlags::METAZOAN_EXPLICIT
+            | CompartmentHintFlags::PERIPLASM
+            | CompartmentHintFlags::OUTER_MEMBRANE
+            | CompartmentHintFlags::PROKARYOTIC_EXPLICIT;
+        (self.0 & NON_PLASTID) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_metazoan_or_mitochondrial_hint(self) -> bool {
+        const MASK: u16 = CompartmentHintFlags::MITOCHONDRIA
+            | CompartmentHintFlags::LYSOSOME
+            | CompartmentHintFlags::SYNAPTIC
+            | CompartmentHintFlags::METAZOAN_EXPLICIT;
+        (self.0 & MASK) != 0
+    }
+}
+
+/// Closed 1-byte native evolutionary kingdom resolved once from the matched sequence's NCBI
+/// `TaxId` via `tax.pvtax` Euler-interval containment (or canonical model-organism / Swiss-Prot
+/// mnemonic fallback) (`INV-AUDIT-ADT-TRUST-2`).
+///
+/// Explicitly distinct from `ExpressionHost` (which describes the recombinant production host,
+/// never the sequence's native evolutionary origin).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum TaxonomicKingdom {
+    #[default]
+    Unknown = 0,
+    Bacteria = 1,
+    Archaea = 2,
+    Metazoa = 3,
+    Fungi = 4,
+    Viridiplantae = 5,
+    OtherEukaryota = 6,
+    Virus = 7,
+}
+
+const _: () = assert!(core::mem::size_of::<TaxonomicKingdom>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TaxonomicKingdom>>() == 1);
+
+impl TaxonomicKingdom {
+    /// Resolves native evolutionary kingdom from `tax.pvtax` (when attached), with deterministic
+    /// fallback on canonical model-organism `TaxIDs` and Swiss-Prot organism mnemonics.
+    #[must_use]
+    pub(crate) fn resolve(
+        tax_id: Option<pvault_core::types::TaxId>,
+        taxonomy: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+        accession_or_entry_hint: Option<&str>,
+    ) -> Self {
+        if let Some(tid) = tax_id {
+            if let Some(pvtax) = taxonomy
+                && let Some(k) = Self::from_pvtax(tid, pvtax)
+            {
+                return k;
+            }
+            if let Some(k) = Self::from_known_tax_id(tid.get()) {
+                return k;
+            }
+        }
+        if let Some(hint) = accession_or_entry_hint
+            && let Some(k) = Self::from_uniprot_mnemonic(hint)
+        {
+            return k;
+        }
+        Self::Unknown
+    }
+
+    fn from_pvtax(
+        tid: pvault_core::types::TaxId,
+        pvtax: &pvault_storage::taxonomy::TaxPvtaxView,
+    ) -> Option<Self> {
+        let rank = pvtax.dfs_rank(tid)?;
+        let in_clade = |clade_raw: u32| -> bool {
+            pvault_core::types::TaxId::new(clade_raw)
+                .and_then(|c| pvtax.euler_interval(c))
+                .is_some_and(|iv| iv.contains(rank))
+        };
+        if in_clade(2) {
+            return Some(Self::Bacteria);
+        }
+        if in_clade(2157) {
+            return Some(Self::Archaea);
+        }
+        if in_clade(10239) {
+            return Some(Self::Virus);
+        }
+        if in_clade(33208) {
+            return Some(Self::Metazoa);
+        }
+        if in_clade(4751) {
+            return Some(Self::Fungi);
+        }
+        if in_clade(33090) {
+            return Some(Self::Viridiplantae);
+        }
+        if in_clade(2759) {
+            return Some(Self::OtherEukaryota);
+        }
+        None
+    }
+
+    const fn from_known_tax_id(raw: u32) -> Option<Self> {
+        match raw {
+            2 | 562 | 83333 | 1423 | 1773 | 287 | 1280 | 99287 | 2336 => Some(Self::Bacteria),
+            2157 | 2190 | 2287 | 243_232 => Some(Self::Archaea),
+            10239 | 10665 | 2_697_049 => Some(Self::Virus),
+            33208 | 9606 | 9913 | 10090 | 10116 | 9823 | 9986 | 9031 | 7227 | 6239 | 7955
+            | 8355 | 6100 => Some(Self::Metazoa),
+            4751 | 4932 | 559_292 | 284_812 => Some(Self::Fungi),
+            33090 | 3702 | 3562 | 4577 | 39947 | 3055 | 3888 | 4097 => Some(Self::Viridiplantae),
+            2759 => Some(Self::OtherEukaryota),
+            _ => None,
+        }
+    }
+
+    fn from_uniprot_mnemonic(hint: &str) -> Option<Self> {
+        let (_, suffix) = hint.rsplit_once('_')?;
+        match suffix.to_ascii_uppercase().as_str() {
+            "HUMAN" | "BOVIN" | "MOUSE" | "RAT" | "PIG" | "RABIT" | "CHICK" | "DROME" | "CAEEL"
+            | "DANRE" | "XENLA" | "SHEEP" | "HORSE" | "CANLF" | "FELCA" | "MACFA" => {
+                Some(Self::Metazoa)
+            }
+            "YEAST" | "SCHPO" | "NEUCR" | "ASPNC" | "CANAL" => Some(Self::Fungi),
+            "ARATH" | "SPIOL" | "PEA" | "MAIZE" | "ORYSJ" | "CHLRE" | "TOBAC" | "SOYBN"
+            | "WHEAT" => Some(Self::Viridiplantae),
+            "ECOLI" | "ECOLX" | "BACSU" | "MYCTU" | "PSEAE" | "SALTY" | "STAAU" | "THEMA"
+            | "THETH" | "VIBCH" => Some(Self::Bacteria),
+            "METJA" | "PYRFU" | "SACS2" | "HALSA" => Some(Self::Archaea),
+            "BPT4" | "LAMBD" | "SARS2" | "HV1H2" => Some(Self::Virus),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_prokaryotic(self) -> bool {
+        matches!(self, Self::Bacteria | Self::Archaea)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn forbids_chloroplast(self) -> bool {
+        matches!(
+            self,
+            Self::Metazoa | Self::Fungi | Self::Bacteria | Self::Archaea | Self::Virus
+        )
     }
 }
 

@@ -645,7 +645,8 @@ fn omp_ortholog_gate_and_complex_cov_range() {
         &healthy_sol,
         cyto_policy,
         sol_bio,
-        None
+        crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
+        None,
     ));
 
     let mut healthy_omp = crate::diagnostics::test_stub_chain(2, "OmpF", 362);
@@ -658,7 +659,8 @@ fn omp_ortholog_gate_and_complex_cov_range() {
         &healthy_omp,
         mem_policy,
         omp_bio,
-        None
+        crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
+        None,
     ));
 
     healthy_sol.protein_sol_score = Some(0.30);
@@ -666,7 +668,8 @@ fn omp_ortholog_gate_and_complex_cov_range() {
         &healthy_sol,
         cyto_policy,
         sol_bio,
-        None
+        crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
+        None,
     ));
 
     let asm = SharedPdbAssemblyDto {
@@ -2822,6 +2825,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
             parent_folded_core_cargo_span: None,
             invalid_entry_indices: &[],
             site_track: None,
+            explicit_pin_mismatch: None,
         },
         None,
         None,
@@ -2916,6 +2920,7 @@ fn rm145_wave2_r1_singleton_batch_mpnn_top_defect() {
             parent_folded_core_cargo_span: None,
             invalid_entry_indices: &[],
             site_track: None,
+            explicit_pin_mismatch: None,
         },
         Some(&hoisted_1row),
         None,
@@ -3020,6 +3025,7 @@ fn rm158_audit_batch_with_3d_indel() {
         parent_folded_core_cargo_span: None,
         invalid_entry_indices: &[],
         site_track: None,
+        explicit_pin_mismatch: None,
     };
     let score_of = |lb: &[pvault_core::epistasis::ConstructBatchRankEntry], label: &str| {
         lb.iter()
@@ -6979,8 +6985,8 @@ fn rm168_mutations_shorthand_parity_template_precedence_and_fail_closed() {
 
     // 1. `parent` + `mutations` (empty `fasta_or_seq`) vs equivalent `batch_construct_seqs` -> 0.0 ULP parity!
     let muts = vec![
-        format!("V01:{wt2}2{alt2}"),
-        format!("V02:{wt2}2{alt2}:{wt5}5{alt5}"),
+        format!("V01={wt2}2{alt2}"),
+        format!("V02={wt2}2{alt2}:{wt5}5{alt5}"),
     ];
     let full_batch = vec![format!(">V01\n{seq1}"), format!(">V02\n{seq2}")];
 
@@ -7026,7 +7032,7 @@ fn rm168_mutations_shorthand_parity_template_precedence_and_fail_closed() {
     assert_eq!(rep_seq.batch_leaderboard.as_ref().map(Vec::len), Some(2));
 
     // 3. Explicit `cluster_selector` centroid template fallback (pos 13='P', 14='Q' are invariant across all 16 rows)
-    let centroid_muts = vec!["C01:P13A".to_owned(), "C02:P13A:Q14E".to_owned()];
+    let centroid_muts = vec!["C01=P13A".to_owned(), "C02=P13A:Q14E".to_owned()];
     let mut q_cid = ConstructAuditQuery::new("");
     q_cid.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
     q_cid.mutations = Some(&centroid_muts);
@@ -7085,4 +7091,139 @@ fn short_peptide_1d_with_unrelated_explicit_parent_emits_parent_homology_mismatc
         "ShortPeptide1d with unrelated explicit parent must emit Warning: PARENT_HOMOLOGY_MISMATCH",
     );
     assert_coherent(&rep, "short peptide explicit parent mismatch");
+}
+
+#[test]
+fn audit_adt_trust_explicit_unrelated_cluster_pin() {
+    // Unrelated explicit cluster pin fails closed: emits Warning: CLUSTER_HOMOLOGY_MISMATCH,
+    // clears family/accession, suppresses ORPHAN_UNVERIFIED_NOVEL_FOLD, and cleanly abstains
+    // from coupled mutations + scan_mutagenesis_span (`INV-AUDIT-ADT-TRUST-3`).
+    let (_dir, svc, seqs) = super::fixtures::build_polymorphic_audit_test_service();
+    let unrelated_seq = "MWWWWWWWWWWFYYYYYYYYYWHHHHHHHHHWCCCCCCCCCCWDDDDDDDDDDWEEEEEEEEEE";
+    let mut q = ConstructAuditQuery::new(unrelated_seq);
+    q.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    let muts = vec!["V01=W2A".to_owned()];
+    q.mutations = Some(&muts);
+    q.dms_span = ConstructSpan1::from_raw_1based(1, 20);
+    let rep = svc
+        .audit_construct(&q)
+        .expect("unrelated explicit cluster pin");
+    assert_has_code_sev(
+        &rep.all_diagnostics(),
+        AuditIssueCode::ClusterHomologyMismatch,
+        ConstructDiagnosticSeverity::Warning,
+        "unrelated explicit cluster pin must emit CLUSTER_HOMOLOGY_MISMATCH",
+    );
+    assert_no_code(
+        &rep.all_diagnostics(),
+        AuditIssueCode::OrphanUnverifiedNovelFold,
+        "unrelated explicit pin must not masquerade as orphan",
+    );
+    assert!(rep.chains[0].family_name.is_none());
+    assert!(rep.batch_leaderboard.is_none());
+    assert!(rep.dms_window.is_none());
+    assert_has_code(
+        &rep.all_diagnostics(),
+        AuditSkippedCode::BatchRankingSkipped,
+        "coupled mutations must abstain via BATCH_RANKING_SKIPPED",
+    );
+    assert_has_code(
+        &rep.all_diagnostics(),
+        AuditSkippedCode::DmsSkipped,
+        "coupled dms_span must abstain via DMS_SKIPPED",
+    );
+    assert_coherent(&rep, "unrelated explicit pin");
+
+    // Cluster-only audit (empty sequence) bypasses mismatch gate
+    let mut q_empty = ConstructAuditQuery::new("");
+    q_empty.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    let rep_empty = svc.audit_construct(&q_empty).expect("cluster-only audit");
+    assert_no_code(
+        &rep_empty.all_diagnostics(),
+        AuditIssueCode::ClusterHomologyMismatch,
+        "cluster-only audit with empty sequence must not emit mismatch",
+    );
+
+    // Homologous explicit pin succeeds normally
+    let mut q_hom = ConstructAuditQuery::new(&seqs[0]);
+    q_hom.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    let rep_hom = svc
+        .audit_construct(&q_hom)
+        .expect("homologous explicit pin");
+    assert_no_code(
+        &rep_hom.all_diagnostics(),
+        AuditIssueCode::ClusterHomologyMismatch,
+        "homologous explicit pin must not emit mismatch",
+    );
+}
+
+#[test]
+fn audit_adt_trust_rescue_and_ortholog_eligibility() {
+    // 1. Post-crop-aware RescueEligibility (`INV-AUDIT-ADT-TRUST-7`)
+    let empty_crop = pvault_core::biophysics::compute_soluble_core_crop(
+        pvault_core::types::PolypeptideSlice::full_length(&[]),
+    );
+    assert_eq!(
+        crate::rescue::RescueEligibility::resolve(
+            true,
+            ConstructCompartmentIntent::Cytosolic,
+            ChainTopologyClass::MultiPassTm,
+            &empty_crop,
+        ),
+        crate::rescue::RescueEligibility::AbstainedFatalTopologyConflict
+    );
+    let mut cropped_0tm = empty_crop.clone();
+    cropped_0tm.crop_applied = true;
+    cropped_0tm.recommended_span = ConstructSpan1::from_raw_1based(25, 200);
+    assert_eq!(
+        crate::rescue::RescueEligibility::resolve(
+            true,
+            ConstructCompartmentIntent::Cytosolic,
+            ChainTopologyClass::SinglePassTm,
+            &cropped_0tm,
+        ),
+        crate::rescue::RescueEligibility::Eligible,
+        "SinglePassTm cropped to 0-TM soluble core must remain rescue-eligible"
+    );
+
+    // 3. Ortholog rescue vetoes AllDisordered3d (100% IDP) & Cytosolic MultiPassTm
+    let mut idp_chain = crate::diagnostics::test_stub_chain(1, "SNCA", 140);
+    idp_chain.protein_sol_score = Some(0.25);
+    let rescue_cyto = AuditPolicyContext::new(
+        ConstructCompartmentIntent::Cytosolic,
+        ExpressionHost::Auto,
+        true,
+        false,
+    );
+    let glob_bio = ChainBiologyClass {
+        topology: ChainTopologyClass::Globular,
+        signal_peptide: ResolvedSignalPeptide::None,
+        ig_class: crate::chain_eval::IgBiologyClass::None,
+        compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
+        complexity: crate::chain_eval::SequenceComplexityClass::Normal,
+    };
+    assert!(
+        !chain_warrants_ortholog_rescue(
+            &idp_chain,
+            rescue_cyto,
+            glob_bio,
+            crate::chain_eval::Structural3dRegime::AllDisordered3d,
+            None,
+        ),
+        "100% IDP (AllDisordered3d) must veto SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"
+    );
+    let mp_bio = ChainBiologyClass {
+        topology: ChainTopologyClass::MultiPassTm,
+        ..glob_bio
+    };
+    assert!(
+        !chain_warrants_ortholog_rescue(
+            &idp_chain,
+            rescue_cyto,
+            mp_bio,
+            crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
+            None,
+        ),
+        "Cytosolic MultiPassTm must veto SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"
+    );
 }

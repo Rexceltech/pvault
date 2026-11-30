@@ -1624,3 +1624,62 @@ fn rw14_summary_detail_compacts_report_dna_preserving_qc_primers_and_translation
     assert!(cds_opt.dna_spilled && cds_opt.optimized_dna.is_none() && cds_opt.before_qc.is_some());
     assert_coherent(&rep_cds, "rw14 summary dna");
 }
+
+#[test]
+fn audit_adt_trust_ingress_ensembl_glued_three_letter_pir_comments_and_monomer_truncation() {
+    // 1. Ensembl IDs rejected fail-closed as pasted accessions
+    for acc in ["ENSP00000269305", "ENSMUSP00000000001.2", "ENSG00000141510"] {
+        let p = parse_audit_chains_tolerant(acc);
+        assert!(p.chains.is_empty(), "{acc} must be rejected");
+        assert!(
+            p.issues
+                .iter()
+                .any(|i| i.code == AuditIssueCode::InvalidSequenceInput),
+            "{acc} must emit INVALID_SEQUENCE_INPUT: {:?}",
+            p.issues
+        );
+    }
+
+    // 2. Glued TitleCase 3-letter AA rejected fail-closed (single-letter all-caps preserved)
+    let glued = parse_audit_chains_tolerant("MetAsnIlePheGluMetLeuArg");
+    assert!(
+        glued.chains.is_empty(),
+        "glued 3-letter AA must be rejected"
+    );
+    assert!(
+        glued
+            .issues
+            .iter()
+            .any(|i| i.code == AuditIssueCode::InvalidSequenceInput),
+        "glued 3-letter AA must emit INVALID_SEQUENCE_INPUT: {:?}",
+        glued.issues
+    );
+    let single_upper = parse_audit_chains_tolerant("MNIFEMLRIDEG");
+    assert_eq!(single_upper.chains.len(), 1);
+
+    // 3. PIR `;` comment lines stripped cleanly in FASTA mode
+    let pir = parse_audit_chains_tolerant(
+        "; PIR comment line\n>chainA\nMNIFEMLRIDEG\n; inline PIR note\nLRLKIYKDTEGY\n",
+    );
+    assert_eq!(pir.chains.len(), 1);
+    assert_eq!(pir.chains[0].residues.len(), 24);
+    assert!(
+        pir.issues.is_empty(),
+        "PIR `;` comments must not emit warnings: {:?}",
+        pir.issues
+    );
+
+    // 4. Monomer vs Multimer `AUDIT_INPUT_TRUNCATED_WARN` remediation cardinality
+    let giant_mono = "A".repeat(MAX_AUDIT_RESIDUES + 100);
+    let p_mono = parse_audit_chains_tolerant(&giant_mono);
+    let mono_warn = p_mono
+        .issues
+        .iter()
+        .find(|i| i.code == AuditIssueCode::AuditInputTruncatedWarn)
+        .expect("monomer truncation warn");
+    let mono_rem = mono_warn.remediation.as_deref().unwrap_or("");
+    assert!(
+        !mono_rem.contains("hetero-oligomeric"),
+        "monomer truncation must not advise splitting hetero-oligomeric assemblies: {mono_rem}"
+    );
+}

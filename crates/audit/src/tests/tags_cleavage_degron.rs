@@ -151,6 +151,7 @@ fn make_monomer_audit_input<'a>(
         bundle_opt: None,
         query,
         cluster_pin: crate::ClusterPin::None,
+        explicit_pin_mismatch: None,
         seeded_unique_member_sid: None,
         spine,
         is_multi_copy_expressed_class: false,

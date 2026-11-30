@@ -672,7 +672,7 @@ fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<
     let out_file = tmp.path().join("explicit_summary_spill.json");
     let wt1 = seq0.as_bytes()[0] as char;
     let alt1 = if wt1 == 'A' { 'V' } else { 'A' };
-    let muts_128: Vec<String> = (0..128).map(|i| format!("V{i:03}:{wt1}1{alt1}")).collect();
+    let muts_128: Vec<String> = (0..128).map(|i| format!("V{i:03}={wt1}1{alt1}")).collect();
 
     let raw_sum = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_owned(),
@@ -740,7 +740,7 @@ fn test_pass2_mcp_audit_handle_lru_eviction_and_remote_sink_isolation() -> anyho
     let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
     let wt1 = seq0.as_bytes()[0] as char;
     let alt1 = if wt1 == 'A' { 'V' } else { 'A' };
-    let muts_64: Vec<String> = (0..64).map(|i| format!("V{i:02}:{wt1}1{alt1}")).collect();
+    let muts_64: Vec<String> = (0..64).map(|i| format!("V{i:02}={wt1}1{alt1}")).collect();
 
     let first = server.call_tool(
         "pvault_evaluate_construct",

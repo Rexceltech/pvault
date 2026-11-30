@@ -770,11 +770,12 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         };
         if let Some(cid) = explicit_cid {
             let ctx = HomologSearchContext::new(self, query, &params);
-            if let Some(meta) = self.index_view().cluster_meta(cid)
-                && let Some(hit) = ctx.build_explicit_cluster_hit(cid.get() as usize, &meta)
-            {
-                return vec![hit];
-            }
+            return self
+                .index_view()
+                .cluster_meta(cid)
+                .and_then(|meta| ctx.build_explicit_cluster_hit(cid.get() as usize, &meta))
+                .into_iter()
+                .collect();
         }
         let default_bounds = homolog_centroid_len_bounds(query.len());
         let mut hits = dp_refine::run_audit_window_search(

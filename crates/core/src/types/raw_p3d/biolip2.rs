@@ -34,6 +34,114 @@ pub enum CofactorClass {
 const _: () = assert!(core::mem::size_of::<CofactorClass>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<CofactorClass>>() == 1);
 
+/// Closed 1-byte chemical-component role taxonomy for wwPDB CCD codes (`INV-AUDIT-ADT-TRUST-8`).
+///
+/// Unifies `is_non_biological_hetatm()`, `from_hetatm_comp_id()`, and `classify_cofactor()` across
+/// `.p3d` ingest, `WHERE` queries, accession lookup, and Construct Audit while keeping
+/// [`CofactorCode::is_crystallographic_solvent_or_buffer`] strictly bit-identical to the 463-code
+/// `BioLiP2` artifact table.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CcdChemicalRole {
+    ArtifactOrSolvent = 1,
+    PolymerTerminalCap = 2,
+    StandardOrDPolymerMonomer = 3,
+    ModifiedPolymerResiduePtm = 4,
+    BiologicalCofactor = 5,
+    ExogenousLigand = 6,
+}
+
+const _: () = assert!(core::mem::size_of::<CcdChemicalRole>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CcdChemicalRole>>() == 1);
+
+impl CcdChemicalRole {
+    /// Returns `true` for non-biological HETATM chemical components excluded from biological
+    /// cofactor/ligand indices and Construct Audit reporting (`INV-AUDIT-ADT-TRUST-8`).
+    #[inline]
+    #[must_use]
+    pub const fn is_excluded_hetatm(self) -> bool {
+        matches!(
+            self,
+            Self::ArtifactOrSolvent
+                | Self::PolymerTerminalCap
+                | Self::StandardOrDPolymerMonomer
+                | Self::ModifiedPolymerResiduePtm
+        )
+    }
+}
+
+/// Sorted `.rodata` table of the 20 standard free L-amino acids and 19 canonical D-amino acid
+/// monomers (`DAL..MED`) excluded from exogenous small-molecule ligands (`INV-AUDIT-ADT-TRUST-8`).
+///
+/// Strictly ascending ASCII order and disjoint from [`BIOLIP2_ARTIFACT_CODES`] and
+/// [`ENDOGENOUS_SUBSTRATE_CCD_CODES`].
+pub const STANDARD_AND_D_AA_CCD_CODES: [CofactorCode; 39] = [
+    CofactorCode::from_ascii_const(b"ALA"),
+    CofactorCode::from_ascii_const(b"ARG"),
+    CofactorCode::from_ascii_const(b"ASN"),
+    CofactorCode::from_ascii_const(b"ASP"),
+    CofactorCode::from_ascii_const(b"CYS"),
+    CofactorCode::from_ascii_const(b"DAL"),
+    CofactorCode::from_ascii_const(b"DAR"),
+    CofactorCode::from_ascii_const(b"DAS"),
+    CofactorCode::from_ascii_const(b"DCY"),
+    CofactorCode::from_ascii_const(b"DGL"),
+    CofactorCode::from_ascii_const(b"DGN"),
+    CofactorCode::from_ascii_const(b"DHI"),
+    CofactorCode::from_ascii_const(b"DIL"),
+    CofactorCode::from_ascii_const(b"DLE"),
+    CofactorCode::from_ascii_const(b"DLY"),
+    CofactorCode::from_ascii_const(b"DPN"),
+    CofactorCode::from_ascii_const(b"DPR"),
+    CofactorCode::from_ascii_const(b"DSG"),
+    CofactorCode::from_ascii_const(b"DSN"),
+    CofactorCode::from_ascii_const(b"DTH"),
+    CofactorCode::from_ascii_const(b"DTR"),
+    CofactorCode::from_ascii_const(b"DTY"),
+    CofactorCode::from_ascii_const(b"DVA"),
+    CofactorCode::from_ascii_const(b"GLN"),
+    CofactorCode::from_ascii_const(b"GLU"),
+    CofactorCode::from_ascii_const(b"GLY"),
+    CofactorCode::from_ascii_const(b"HIS"),
+    CofactorCode::from_ascii_const(b"ILE"),
+    CofactorCode::from_ascii_const(b"LEU"),
+    CofactorCode::from_ascii_const(b"LYS"),
+    CofactorCode::from_ascii_const(b"MED"),
+    CofactorCode::from_ascii_const(b"MET"),
+    CofactorCode::from_ascii_const(b"PHE"),
+    CofactorCode::from_ascii_const(b"PRO"),
+    CofactorCode::from_ascii_const(b"SER"),
+    CofactorCode::from_ascii_const(b"THR"),
+    CofactorCode::from_ascii_const(b"TRP"),
+    CofactorCode::from_ascii_const(b"TYR"),
+    CofactorCode::from_ascii_const(b"VAL"),
+];
+
+/// Sorted `.rodata` table of canonical covalent polymer post-translational modifications and
+/// autocatalytic chromophores (`CRO` GFP chromophore, `M3L` trimethyllysine, `SME` Met-sulfoxide,
+/// `SEP`/`TPO`/`PTR` phospho-residues, `KCX` carbamylated Lys, etc.; `INV-AUDIT-ADT-TRUST-8`).
+///
+/// Strictly ascending ASCII order and disjoint from [`BIOLIP2_ARTIFACT_CODES`] (`MSE` is already
+/// classified under [`BIOLIP2_ARTIFACT_CODES`]) and [`ENDOGENOUS_SUBSTRATE_CCD_CODES`].
+pub const COVALENT_PTM_CCD_CODES: [CofactorCode; 16] = [
+    CofactorCode::from_ascii_const(b"ALY"),
+    CofactorCode::from_ascii_const(b"CME"),
+    CofactorCode::from_ascii_const(b"CRO"),
+    CofactorCode::from_ascii_const(b"CSD"),
+    CofactorCode::from_ascii_const(b"CSO"),
+    CofactorCode::from_ascii_const(b"HYP"),
+    CofactorCode::from_ascii_const(b"KCX"),
+    CofactorCode::from_ascii_const(b"M3L"),
+    CofactorCode::from_ascii_const(b"MLY"),
+    CofactorCode::from_ascii_const(b"MLZ"),
+    CofactorCode::from_ascii_const(b"OCS"),
+    CofactorCode::from_ascii_const(b"PCA"),
+    CofactorCode::from_ascii_const(b"PTR"),
+    CofactorCode::from_ascii_const(b"SEP"),
+    CofactorCode::from_ascii_const(b"SME"),
+    CofactorCode::from_ascii_const(b"TPO"),
+];
+
 impl CofactorClass {
     #[inline]
     #[must_use]

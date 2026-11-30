@@ -73,6 +73,9 @@ fn main() -> anyhow::Result<()> {
             vault = parent_path;
         }
     }
+    let default_vault_alias = default_vault_alias.or_else(|| {
+        pvault_audit::VaultLabel::from_path(&vault).map(pvault_audit::VaultLabel::into_string)
+    });
     let storage = LocalMmapStorage::open(&vault)?;
     let reader = VaultReader::open(storage)?;
     let mut server = McpServer::new(reader);

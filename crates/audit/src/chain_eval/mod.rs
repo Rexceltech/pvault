@@ -297,6 +297,7 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) bundle_opt: Option<&'a SynthesizedMsaBundle>,
     pub(super) query: &'a ConstructAuditQuery<'a>,
     pub(super) cluster_pin: crate::ClusterPin,
+    pub(super) explicit_pin_mismatch: Option<&'a crate::search_seed::ExplicitClusterPinMismatch>,
     pub(super) seeded_unique_member_sid: Option<SeqId>,
     pub(super) spine: &'a PrecomputedChainSpine,
     pub(super) is_multi_copy_expressed_class: bool,
@@ -579,6 +580,7 @@ pub(crate) struct BatchDmsResidues<'a> {
     pub(crate) parent_folded_core_cargo_span: Option<(usize, usize)>,
     pub(crate) site_track: Option<&'a PerResidue3dSiteTrack>,
     pub(crate) invalid_entry_indices: &'a [usize],
+    pub(crate) explicit_pin_mismatch: Option<&'a crate::search_seed::ExplicitClusterPinMismatch>,
 }
 
 /// Post-3D reconciliation pass (`INV-COF-SSOT-REDOX-3`): strips any `@free_dithiol_cx2c` liability
@@ -1767,6 +1769,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &buf_state.cleavage_profile,
                 (raw_membrane_n_term_topology, &loop_sidedness_posteriors),
             );
+        let taxonomic_kingdom = self.resolve_chain_taxonomic_kingdom(input, &stage1);
         assemble_stage4_chain_output(
             input,
             stage1,
@@ -1785,7 +1788,46 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 backup_orthologs,
                 ortholog_ctx,
                 ig_class,
+                taxonomic_kingdom,
             },
+        )
+    }
+
+    fn resolve_chain_taxonomic_kingdom(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        stage1: &ChainBiologyStage1<'_>,
+    ) -> biology::TaxonomicKingdom {
+        let meta = self.reader().metadata();
+        let top_hit_ok = input
+            .cluster_hits
+            .first()
+            .is_some_and(|h| h.pct_id_to_query >= 50);
+        let matched_tax_id = input
+            .exact_member_anchor
+            .and_then(|a| {
+                meta.species_tax_id_for_seq(a.seq_id)
+                    .or_else(|| meta.seq_tax_id(a.seq_id))
+            })
+            .or_else(|| {
+                top_hit_ok
+                    .then_some(stage1.annotations.matched_seq_id)
+                    .flatten()
+                    .and_then(SeqId::new)
+                    .and_then(|sid| {
+                        meta.species_tax_id_for_seq(sid)
+                            .or_else(|| meta.seq_tax_id(sid))
+                    })
+            });
+        let acc_hint = stage1
+            .annotations
+            .matched_accession
+            .as_deref()
+            .or(Some(input.expressed_chain.header.as_str()));
+        biology::TaxonomicKingdom::resolve(
+            matched_tax_id,
+            meta.taxonomy().map(std::sync::Arc::as_ref),
+            acc_hint,
         )
     }
 }
@@ -1803,6 +1845,7 @@ struct Stage4ResolvedBundle {
     backup_orthologs: Vec<OrthologBackupDto>,
     ortholog_ctx: OrthologComplexContext,
     ig_class: IgBiologyClass,
+    taxonomic_kingdom: biology::TaxonomicKingdom,
 }
 
 fn finalize_stage4_biology_and_cofactor_gates(
@@ -1873,6 +1916,7 @@ fn evaluate_stage4_organelle_targeting(
     biology: ChainBiologyClass,
     cleavage_profile: &CleavageMatureProfileDto,
     domains: &[ConstructDomainSpanDto],
+    taxonomic_kingdom: biology::TaxonomicKingdom,
 ) -> organelle::OrganelleTargetingOutcome {
     organelle::evaluate_corroborated_organelle_targeting(&organelle::OrganelleEvalInput {
         chain_kind: input.chain_kind,
@@ -1886,7 +1930,7 @@ fn evaluate_stage4_organelle_targeting(
         spine_projection: input.spine.core.projection.as_ref(),
         afdb_disorder_track: input.spine.core.afdb_disorder_track.as_ref(),
         domains,
-        compartment_hints: &stage1.annotations.compartment_hints,
+        taxonomic_kingdom,
     })
 }
 
@@ -1998,6 +2042,7 @@ fn assemble_stage4_chain_output(
         biology,
         &bundle.buf_state.cleavage_profile,
         &domains,
+        bundle.taxonomic_kingdom,
     );
     let (dto, summary, diagnostics) = assemble_and_finalize_chain_viability(
         ChainViabilityBuildParts {
@@ -3053,6 +3098,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if query.batch_construct_seqs.is_none() && query.dms_span.is_none() {
             return Ok(BatchAndDmsEvalOutcome::default());
         }
+        if let Some(mismatch) = residues.explicit_pin_mismatch {
+            return Ok(build_explicit_pin_mismatch_batch_dms_outcome(
+                mismatch,
+                primary_chain,
+                query,
+            ));
+        }
         validate_optional_batch_and_dms_inputs(residues, hoisted, primary_chain, query)?;
 
         let dms_top_k = query
@@ -3158,6 +3210,45 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             dms_window,
             diag_outcomes,
         })
+    }
+}
+
+fn build_explicit_pin_mismatch_batch_dms_outcome(
+    mismatch: &crate::search_seed::ExplicitClusterPinMismatch,
+    primary_chain: Option<&ChainViabilityDto>,
+    query: &ConstructAuditQuery<'_>,
+) -> BatchAndDmsEvalOutcome {
+    let chain_id = primary_chain.map(|c| c.chain_id);
+    let fam_clause = mismatch
+        .family_name
+        .as_deref()
+        .map_or_else(String::new, |f| format!(" ('{f}')"));
+    let mut diag_outcomes = Vec::new();
+    if query.batch_construct_seqs.is_some() {
+        diag_outcomes.push(BatchDmsDiagOutcome::BatchRankingSkipped {
+            chain_id,
+            reason: format!(
+                "Explicitly pinned cluster #{}{fam_clause} has no significant homology to the submitted construct/parent ({} aligned column(s), {}% aligned identity); batch construct ranking skipped rather than scoring against an unrelated cluster MSA.",
+                mismatch.cluster_id.get(),
+                mismatch.aligned_cols,
+                mismatch.aligned_pct_id,
+            ),
+        });
+    }
+    if query.dms_span.is_some() {
+        diag_outcomes.push(BatchDmsDiagOutcome::DmsSkipped {
+            chain_id,
+            reason: format!(
+                "Explicitly pinned cluster #{}{fam_clause} has no significant homology to the submitted construct/parent ({} aligned column(s), {}% aligned identity); windowed DMS scan skipped rather than scoring against an unrelated cluster MSA.",
+                mismatch.cluster_id.get(),
+                mismatch.aligned_cols,
+                mismatch.aligned_pct_id,
+            ),
+        });
+    }
+    BatchAndDmsEvalOutcome {
+        diag_outcomes,
+        ..BatchAndDmsEvalOutcome::default()
     }
 }
 

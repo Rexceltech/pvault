@@ -357,7 +357,7 @@
             "type": "string"
           },
           "mutations": {
-            "description": "1..=128 mutation specs e.g. 'V01:S100R', 'A42V:K89E', 'del54-56'.",
+            "description": "1..=128 mutation specs e.g. 'V01=S100R', 'A42V:K89E', 'del54-56'.",
             "items": {
               "type": "string"
             },

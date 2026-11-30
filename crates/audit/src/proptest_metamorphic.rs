@@ -744,11 +744,11 @@ proptest! {
         let del_end1 = mut_pos1 + del_len - 1;
         let ins_str = "A".repeat(ins_len);
         let muts_vec = vec![
-            format!("sub_in:{mut_token}"),
-            format!("sub_out:G{overhang_pos1}P"),
-            format!("ins_out:ins{overhang_pos1}GGG"),
-            format!("del_in:del{mut_pos1}-{del_end1}"),
-            format!("ins_in:ins{mut_pos1}{ins_str}"),
+            format!("sub_in={mut_token}"),
+            format!("sub_out=G{overhang_pos1}P"),
+            format!("ins_out=ins{overhang_pos1}GGG"),
+            format!("del_in=del{mut_pos1}-{del_end1}"),
+            format!("ins_in=ins{mut_pos1}{ins_str}"),
         ];
         let mut q_muts = ConstructAuditQuery::new("");
         q_muts.parent = Some(&parent_seq);
@@ -864,7 +864,7 @@ proptest! {
         prop_assert!(f.service.audit_construct(&accession_in_seq).is_err());
 
         // 2. Combined Batch + DMS in single pass with exact DMS column accounting
-        let combo_muts = vec!["v1:K3P".to_owned()];
+        let combo_muts = vec!["v1=K3P".to_owned()];
         let mut q_combo = ConstructAuditQuery::new("");
         q_combo.parent = Some(&parent_seq);
         q_combo.mutations = Some(&combo_muts);

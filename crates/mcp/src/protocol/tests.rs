@@ -202,7 +202,7 @@ fn test_evaluate_construct_params_accepts_parent_mutations_and_polymorphic_targe
     let eval_with_parent: EvaluateConstructParams = serde_json::from_value(json!({
         "sequence": "MKVLWAALLV",
         "parent": "P01116",
-        "mutations": ["V01:K2R"],
+        "mutations": ["V01=K2R"],
         "cluster": 42,
         "translate_dna": true
     }))

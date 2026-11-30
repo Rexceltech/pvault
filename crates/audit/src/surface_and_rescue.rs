@@ -3600,9 +3600,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         finalize_domain_accumulators(inp.spine, is_single_spine, &mut acc);
         let surface_audit = std::mem::take(&mut acc.surf_acc)
             .finalize_with_single_meta(single_meta.as_ref().map(|(arc, cov)| (arc.as_ref(), *cov)));
+        let rescue_eligibility = crate::rescue::RescueEligibility::resolve(
+            inp.include_rescue,
+            inp.intent,
+            inp.topology_class,
+            inp.active_crop,
+        );
         let (pross_outcome, serp_outcome, rescue_meta) = evaluate_unified_domains_rescue_tracks(
             &UnifiedRescueCtx {
-                include_rescue: inp.include_rescue,
+                rescue_eligibility,
                 intent: inp.intent,
                 vault_name: inp.vault_name,
                 rescue_caps: inp.rescue_caps,

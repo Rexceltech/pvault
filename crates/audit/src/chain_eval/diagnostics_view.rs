@@ -1886,7 +1886,13 @@ fn resolve_raw_crop_and_variants(
             aligned_query_cols: stage2.aligned_query_cols.as_deref(),
             quaternary_interface_mask: iface_mask_ref,
             cofactor_pocket_mask: pocket_mask_ref,
-            include_mutagenic_rescue: query.include_rescue,
+            include_mutagenic_rescue: crate::rescue::RescueEligibility::resolve(
+                query.include_rescue,
+                query.intent,
+                parts.biology.topology,
+                raw_crop,
+            )
+            .is_eligible(),
             raw_non_titratable_cys_masked: model.raw_non_titratable_cys_masked,
             cropped_non_titratable_cys_masked: model.cropped_non_titratable_cys_masked,
             authoritative_baseline_verdict,

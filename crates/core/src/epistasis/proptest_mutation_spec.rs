@@ -156,7 +156,7 @@ proptest! {
             _ => "+",
         };
         let tokens: Vec<String> = edits.iter().map(format_edit_token).collect();
-        let canonical_spec = format!("VAR_A:{}", tokens.join(sep));
+        let canonical_spec = format!("VAR_A={}", tokens.join(sep));
 
         // Deterministic permutation of tokens (Fisher-Yates using perm_seed)
         let mut shuffled_tokens = tokens.clone();
@@ -166,7 +166,7 @@ proptest! {
             let j = ((ps >> 32) as usize) % (i + 1);
             shuffled_tokens.swap(i, j);
         }
-        let permuted_spec = format!("VAR_B:{}", shuffled_tokens.join(sep));
+        let permuted_spec = format!("VAR_B={}", shuffled_tokens.join(sep));
 
         let parsed_a = parse_mutation_spec(&canonical_spec, 0).expect("parse canonical");
         let parsed_b = parse_mutation_spec(&permuted_spec, 1).expect("parse permuted");

@@ -14,10 +14,7 @@ use crate::protocol::{
     EvaluateConstructParams, MaterializeMsaParams, McpHeaderFormat, MsaSynthesisRequest,
     deserialize_mcp_params,
 };
-use pvault_audit::{
-    ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt,
-    parse_audit_chains_tolerant_with_dna,
-};
+use pvault_audit::{ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt};
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
     CentroidColSpan0, ClusterId, Percentage, PercentageRange, QueryColSpan0, Residue,
@@ -441,17 +438,17 @@ impl<S: VaultStorage> McpServer<S> {
             .sequence
             .as_deref()
             .map_or("", pvault_core::epistasis::trim_bom_and_whitespace);
-        {
-            let mut stage0_probe = ConstructAuditQuery::new(raw_seq_preview);
-            stage0_probe.parent = parent_opt;
-            stage0_probe.mutations = validated_mutations;
-            stage0_probe.batch_construct_seqs = validated_batch_seqs;
-            pvault_audit::validate_audit_request_stage0(&stage0_probe)?;
-        }
-        let fasta_or_seq = params.resolve_sequence_with_dna(dna_input_mode, transl_table)?;
+        validate_mcp_stage0_request(
+            raw_seq_preview,
+            parent_opt,
+            validated_mutations,
+            validated_batch_seqs,
+        )?;
+        let (fasta_or_seq, parsed_chains_opt) =
+            params.resolve_sequence_with_dna(dna_input_mode, transl_table)?;
         let include_epistasis = params.resolve_include_epistasis(fasta_or_seq);
         let (chain_count, translated_seq_hint) =
-            parse_chain_count_and_dna_hint(fasta_or_seq, dna_input_mode, transl_table);
+            extract_parsed_chain_hint(parsed_chains_opt.as_ref());
         let has_batch = validated_batch_seqs.is_some() || validated_mutations.is_some();
         let has_dms = params.scan_mutagenesis_span.is_some();
 
@@ -467,38 +464,45 @@ impl<S: VaultStorage> McpServer<S> {
         let dms_top_k = (explicit_output_path.is_some() && has_dms)
             .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
 
-        let report = target.svc.audit_construct_with_cluster_pin(
-            &ConstructAuditQuery {
-                fasta_or_seq,
-                vault_name: Some(target.vault_name.as_str()),
-                cluster_selector: target
-                    .cluster_pin
-                    .user_explicit_id()
-                    .map(ClusterSelector::ById),
-                parent: parent_opt,
-                candidate_seqs: None,
-                intent,
-                host,
-                pairing_strategy: ParalogPairingStrategy::BestIdentity,
-                pass_mode: HomologSearchPassMode::TwoPassAdaptive,
-                max_active_cols: pvault_audit::ConstructAuditDefaults::MAX_ACTIVE_COLS,
-                top_k: pvault_core::epistasis::DEFAULT_DMS_TOP_K,
-                dms_top_k,
-                include_epistasis,
-                include_rescue: params.include_rescue,
-                detail: pvault_audit::AuditDetailLevel::Standard,
-                include_curves: false,
-                batch_construct_seqs: validated_batch_seqs,
-                mutations: validated_mutations,
-                dms_span: params
-                    .scan_mutagenesis_span
-                    .map(pvault_core::types::MutagenesisSpanInput::span),
-                dna_input_mode,
-                emit_dna: pvault_audit::DnaEmitMode::from_bool(params.emit_dna),
-                avoid_enzymes: None,
-            },
-            target.cluster_pin,
-        )?;
+        let audit_query = ConstructAuditQuery {
+            fasta_or_seq,
+            vault_name: Some(target.vault_name.as_str()),
+            cluster_selector: target
+                .cluster_pin
+                .user_explicit_id()
+                .map(ClusterSelector::ById),
+            parent: parent_opt,
+            candidate_seqs: None,
+            intent,
+            host,
+            pairing_strategy: ParalogPairingStrategy::BestIdentity,
+            pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+            max_active_cols: pvault_audit::ConstructAuditDefaults::MAX_ACTIVE_COLS,
+            top_k: pvault_core::epistasis::DEFAULT_DMS_TOP_K,
+            dms_top_k,
+            include_epistasis,
+            include_rescue: params.include_rescue,
+            detail: pvault_audit::AuditDetailLevel::Standard,
+            include_curves: false,
+            batch_construct_seqs: validated_batch_seqs,
+            mutations: validated_mutations,
+            dms_span: params
+                .scan_mutagenesis_span
+                .map(pvault_core::types::MutagenesisSpanInput::span),
+            dna_input_mode,
+            emit_dna: pvault_audit::DnaEmitMode::from_bool(params.emit_dna),
+            avoid_enzymes: None,
+        };
+        let report = match parsed_chains_opt {
+            Some(parsed) => target.svc.audit_construct_with_parsed_chains(
+                &audit_query,
+                target.cluster_pin,
+                parsed,
+            )?,
+            None => target
+                .svc
+                .audit_construct_with_cluster_pin(&audit_query, target.cluster_pin)?,
+        };
 
         let resolved_cid = infer_mcp_cluster_id(target.cluster_pin.cluster_id(), &report);
         self.finalize_evaluate_construct_delivery(
@@ -970,26 +974,6 @@ fn extract_clean_first_batch_seq(batch: Option<&[String]>) -> anyhow::Result<Opt
     Ok(None)
 }
 
-fn parse_chain_count_and_dna_hint(
-    fasta_or_seq: &str,
-    dna_input_mode: pvault_core::dna::DnaInputMode,
-    transl_table: pvault_core::dna::DnaTranslTable,
-) -> (usize, Option<String>) {
-    if fasta_or_seq.is_empty() {
-        return (0, None);
-    }
-    let parsed = parse_audit_chains_tolerant_with_dna(fasta_or_seq, dna_input_mode, transl_table);
-    let hint = (!parsed.dna_translations.is_empty())
-        .then(|| {
-            parsed
-                .chains
-                .first()
-                .map(|c| c.residues.iter().map(|r| r.to_char()).collect::<String>())
-        })
-        .flatten();
-    (parsed.chains.len(), hint)
-}
-
 fn extract_parent_seq_hint(raw_parent: &str) -> Option<String> {
     if raw_parent.starts_with('>') {
         let mut seq = String::new();
@@ -1020,6 +1004,35 @@ fn extract_parent_seq_hint(raw_parent: &str) -> Option<String> {
         return Some(first.to_ascii_uppercase());
     }
     None
+}
+
+fn validate_mcp_stage0_request(
+    raw_seq_preview: &str,
+    parent_opt: Option<&str>,
+    validated_mutations: Option<&[String]>,
+    validated_batch_seqs: Option<&[String]>,
+) -> anyhow::Result<()> {
+    let mut stage0_probe = ConstructAuditQuery::new(raw_seq_preview);
+    stage0_probe.parent = parent_opt;
+    stage0_probe.mutations = validated_mutations;
+    stage0_probe.batch_construct_seqs = validated_batch_seqs;
+    pvault_audit::validate_audit_request_stage0(&stage0_probe)
+}
+
+fn extract_parsed_chain_hint(
+    parsed_chains: Option<&pvault_audit::TolerantParsedChains>,
+) -> (usize, Option<String>) {
+    parsed_chains.map_or((0, None), |parsed| {
+        let hint = (!parsed.dna_translations.is_empty())
+            .then(|| {
+                parsed
+                    .chains
+                    .first()
+                    .map(|c| c.residues.iter().map(|r| r.to_char()).collect::<String>())
+            })
+            .flatten();
+        (parsed.chains.len(), hint)
+    })
 }
 
 fn infer_mcp_cluster_id(
@@ -1083,7 +1096,8 @@ mod pass1_batch_tests {
                     pvault_core::dna::DnaInputMode::Off,
                     pvault_core::dna::DnaTranslTable::Standard1,
                 )
-                .expect("BOM-only treated as omitted"),
+                .expect("BOM-only treated as omitted")
+                .0,
             ""
         );
 

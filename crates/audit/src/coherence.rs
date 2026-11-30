@@ -12,7 +12,7 @@ use crate::dto::{
 use crate::multimer::{ChainConflictCompartment, classify_chain_conflict_compartment};
 use pvault_core::biophysics::{
     BufferZoneVerdict, ConstructCompartmentIntent, ConstructPreFlightStatus,
-    DisorderSpanProvenance, TopologySpanKind, classify_buffer_zone_ph74,
+    classify_buffer_zone_ph74,
 };
 use pvault_core::epistasis::{
     BatchRankingMode, BatchVariantStatus, FitnessScope, MutationalEffectClass,
@@ -23,7 +23,6 @@ use std::collections::HashSet;
 use CoherenceViolationKind as K;
 
 const VERIFIED_COCOMPLEX_MIN_PCT_ID: u8 = 80;
-const CROP_DOMAIN_BISECTION_MIN_EXCISED_AA: u16 = 20;
 const TREVINO_GUARD_MEAN_SAP_THRESHOLD: f32 = 0.65;
 
 /// Closed 1-byte classifier of end-to-end coherence invariants (`size_of == 1`, `Option == 1`).
@@ -253,6 +252,7 @@ fn check_strip_signal_exceeds_cleavage_pos(report: &ConstructAuditReportDto, out
 }
 
 /// Rule 10: `crop_applied == true` must not bisect an intact domain by `>= 20 aa`.
+/// Delegates to the single-authority `pvault-core` predicate (`INV-AUDIT-ADT-TRUST-1`).
 fn check_crop_bisects_intact_domain(report: &ConstructAuditReportDto, out: &mut Out) {
     for ch in &report.chains {
         if ch.identical_to_chain_id.is_some() {
@@ -264,44 +264,18 @@ fn check_crop_bisects_intact_domain(report: &ConstructAuditReportDto, out: &mut 
         let Some(rec) = crop.recommended_span else {
             continue;
         };
-        let (sp, rs, re) = (sp_pos(ch), rec.start_1based(), rec.end_1based());
+        let sp_end = sp_pos(ch).map_or(0, ConstructPos1::get);
         for dom in &ch.domains {
-            let (ds, de) = (dom.span.start_1based(), dom.span.end_1based());
             let whole = dom.source == ConstructDomainSource::PfamPdom
-                && ds == 1
-                && usize::from(de) >= ch.seq_len;
-            let mut es = if whole || (ds == 1 && sp.is_some_and(|p| p.get() < rs)) {
-                sp.map_or(ds, |p| p.get().saturating_add(1))
-            } else {
-                ds
-            };
-            let mut ee = de;
-            for t in &crop.topology_spans {
-                let (s, e) = (t.span.start_1based(), t.span.end_1based());
-                if t.kind == TopologySpanKind::TransmembraneHelix {
-                    if s > re && s <= ee {
-                        ee = s.saturating_sub(1);
-                    }
-                    if e < rs && e >= es {
-                        es = e.saturating_add(1);
-                    }
-                } else if t.kind == TopologySpanKind::LowComplexityIdr
-                    && t.provenance == Some(DisorderSpanProvenance::Confirmed3d)
-                {
-                    if s <= es && e >= es {
-                        es = es.max(e.saturating_add(1).min(rs));
-                    }
-                    if e >= ee && s <= ee {
-                        ee = ee.min(s.saturating_sub(1).max(re));
-                    }
-                }
-            }
-            if es <= ee
-                && re >= es
-                && rs <= ee
-                && (rs.saturating_sub(es) >= CROP_DOMAIN_BISECTION_MIN_EXCISED_AA
-                    || ee.saturating_sub(re) >= CROP_DOMAIN_BISECTION_MIN_EXCISED_AA)
-            {
+                && dom.span.start_1based() == 1
+                && usize::from(dom.span.end_1based()) >= ch.seq_len;
+            if pvault_core::biophysics::domain_span_bisected_by_crop_with_topology(
+                rec,
+                dom.span,
+                whole,
+                sp_end,
+                &crop.topology_spans,
+            ) {
                 out.c(
                     K::CropBisectsIntactDomain,
                     ch.chain_id,

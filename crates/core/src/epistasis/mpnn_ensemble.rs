@@ -2640,6 +2640,183 @@ fn mpnn_outlier_cand(
     }
 }
 
+#[derive(Copy, Clone)]
+struct MpnnBatchParentFrame<'a> {
+    cargo_ref: &'a [Residue],
+    cargo_ref_to_atom: &'a [Option<usize>],
+    cargo_folded_core_span: Option<(usize, usize)>,
+    cassette_spec: Option<super::batch_frame::ParentCassetteSpec<'a>>,
+    cargo_pos_offset0: usize,
+}
+
+fn resolve_mpnn_batch_parent_frame<'a>(
+    ref_residues: &'a [Residue],
+    ref_to_mpnn_atom: &'a [Option<usize>],
+    opts: Mpnn3dOnlyOptions<'a>,
+) -> MpnnBatchParentFrame<'a> {
+    if let Some(exp) = opts.expressed_parent_residues
+        && exp.len() > ref_residues.len()
+        && let Some(offset0) = exp
+            .windows(ref_residues.len())
+            .position(|w| w == ref_residues)
+    {
+        return MpnnBatchParentFrame {
+            cargo_ref: ref_residues,
+            cargo_ref_to_atom: ref_to_mpnn_atom,
+            cargo_folded_core_span: opts.parent_folded_core_span,
+            cassette_spec: Some(super::batch_frame::ParentCassetteSpec {
+                raw: exp,
+                cargo: ref_residues,
+                cargo_offset0: offset0,
+                stripped_n: offset0 > 0,
+                stripped_c: offset0 + ref_residues.len() < exp.len(),
+            }),
+            cargo_pos_offset0: offset0,
+        };
+    }
+
+    let p_strip =
+        super::strip_non_homologous_terminal_cassette_detailed(ref_residues, ref_residues);
+    let p_end = p_strip.offset0.saturating_add(p_strip.slice.len());
+    if (p_strip.stripped_n_cassette || p_strip.stripped_c_cassette)
+        && let Some(cargo_ref_to_atom) = ref_to_mpnn_atom.get(p_strip.offset0..p_end)
+    {
+        let cargo_folded_core_span = opts.parent_folded_core_span.and_then(|(s, e)| {
+            let ns = s.saturating_sub(p_strip.offset0);
+            let ne = e.checked_sub(p_strip.offset0)?;
+            let max_idx = p_strip.slice.len().checked_sub(1)?;
+            let ne = ne.min(max_idx);
+            (ns <= ne).then_some((ns, ne))
+        });
+        return MpnnBatchParentFrame {
+            cargo_ref: p_strip.slice,
+            cargo_ref_to_atom,
+            cargo_folded_core_span,
+            cassette_spec: Some(super::batch_frame::ParentCassetteSpec {
+                raw: ref_residues,
+                cargo: p_strip.slice,
+                cargo_offset0: p_strip.offset0,
+                stripped_n: p_strip.stripped_n_cassette,
+                stripped_c: p_strip.stripped_c_cassette,
+            }),
+            cargo_pos_offset0: p_strip.offset0,
+        };
+    }
+
+    MpnnBatchParentFrame {
+        cargo_ref: ref_residues,
+        cargo_ref_to_atom: ref_to_mpnn_atom,
+        cargo_folded_core_span: opts.parent_folded_core_span,
+        cassette_spec: None,
+        cargo_pos_offset0: 0,
+    }
+}
+
+fn merge_mpnn_cassette_diff(
+    scored: &mut Mpnn3dCandidateScore,
+    cassette_diff: super::batch_frame::CassetteDiffSummary,
+    cargo_pos_offset0: usize,
+) {
+    if cargo_pos_offset0 > 0 {
+        for pos in &mut scored.unscored_positions {
+            let shifted = usize::from(pos.get()).saturating_add(cargo_pos_offset0);
+            if let Some(rebased) = u16::try_from(shifted).ok().and_then(ConstructPos1::new) {
+                *pos = rebased;
+            }
+        }
+    }
+    if !cassette_diff.unscored_positions.is_empty() {
+        scored
+            .unscored_positions
+            .extend(cassette_diff.unscored_positions);
+        scored.unscored_positions.sort_unstable();
+        scored.unscored_positions.dedup();
+    }
+    if !cassette_diff.events.is_empty() {
+        scored.events.extend(cassette_diff.events);
+    }
+}
+
+fn partition_mpnn_cand_cargo<'a>(
+    raw_residues: &'a [Residue],
+    parent_frame: MpnnBatchParentFrame<'_>,
+) -> (&'a [Residue], bool, super::batch_frame::CassetteDiffSummary) {
+    let stripped = super::strip_non_homologous_terminal_cassette_detailed(
+        raw_residues,
+        parent_frame.cargo_ref,
+    );
+    if let Some(parent_spec) = parent_frame.cassette_spec {
+        let p = super::batch_frame::partition_cand_relative_to_parent_cassettes(
+            raw_residues,
+            stripped.slice,
+            stripped.offset0,
+            stripped.stripped_n_cassette,
+            stripped.stripped_c_cassette,
+            parent_spec,
+        );
+        (p.cargo, p.stripped_n, p.cassette_diff)
+    } else {
+        (
+            stripped.slice,
+            stripped.stripped_n_cassette,
+            super::batch_frame::CassetteDiffSummary::default(),
+        )
+    }
+}
+
+fn build_raw_mpnn_scored_cand(
+    construct_idx: u16,
+    construct_label: String,
+    mutated_sites: u16,
+    raw_mono_da: Option<f64>,
+    pct_id_to_ref: f32,
+    scored: Mpnn3dCandidateScore,
+) -> RawMpnnBatchCand {
+    let raw_bits = mpnn_nats_to_bits(scored.raw_mpnn_nats) + scored.indel_bits;
+    if (mutated_sites > 0 && scored.scored_sites == 0) || !raw_bits.is_finite() {
+        let status = if scored.unscored_positions.is_empty() {
+            BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier)
+        } else {
+            BatchVariantStatus::UnscoredOutsideCoverage
+        };
+        return RawMpnnBatchCand {
+            construct_idx,
+            construct_label,
+            status,
+            mutated_sites,
+            raw_bits: None,
+            raw_mpnn_nats: None,
+            raw_mono_da,
+            pct_id_to_ref,
+            unscored_positions: scored.unscored_positions,
+            events: Vec::new(),
+            top_defect: None,
+        };
+    }
+    let raw_mpnn_nats = (scored.mpnn_nats_finite
+        && scored.raw_mpnn_nats.is_finite()
+        && (mutated_sites == 0 || scored.scored_sites > 0))
+        .then_some(scored.raw_mpnn_nats);
+    let top_defect = if mutated_sites > 0 && scored.top_defect.as_deref() == Some("WT") {
+        None
+    } else {
+        scored.top_defect
+    };
+    RawMpnnBatchCand {
+        construct_idx,
+        construct_label,
+        status: BatchVariantStatus::Scored,
+        mutated_sites,
+        raw_bits: Some(raw_bits),
+        raw_mpnn_nats,
+        raw_mono_da,
+        pct_id_to_ref,
+        unscored_positions: scored.unscored_positions,
+        events: scored.events,
+        top_defect,
+    }
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -2648,11 +2825,12 @@ fn mpnn_outlier_cand(
 fn score_single_mpnn_batch_entry(
     idx: usize,
     raw_entry: &str,
-    ref_residues: &[Residue],
+    parent_frame: MpnnBatchParentFrame<'_>,
     base_ctx: Mpnn3dScoringContext<'_>,
     invalid_entry_indices: &[usize],
 ) -> anyhow::Result<RawMpnnBatchCand> {
-    let (label, residues) = parse_labeled_construct_sequence_tolerant(raw_entry, idx)?;
+    let ref_residues = parent_frame.cargo_ref;
+    let (label, raw_residues) = parse_labeled_construct_sequence_tolerant(raw_entry, idx)?;
     if invalid_entry_indices.binary_search(&idx).is_ok() {
         return Ok(mpnn_outlier_cand(
             idx as u16,
@@ -2662,7 +2840,7 @@ fn score_single_mpnn_batch_entry(
             0.0,
         ));
     }
-    if residues.is_empty() {
+    if raw_residues.is_empty() {
         return Ok(mpnn_outlier_cand(
             idx as u16,
             label,
@@ -2671,7 +2849,7 @@ fn score_single_mpnn_batch_entry(
             0.0,
         ));
     }
-    if crate::biophysics::evaluate_nucleotide_like_sequence(&residues).is_some() {
+    if crate::biophysics::evaluate_nucleotide_like_sequence(&raw_residues).is_some() {
         return Ok(mpnn_outlier_cand(
             idx as u16,
             label,
@@ -2680,10 +2858,10 @@ fn score_single_mpnn_batch_entry(
             0.0,
         ));
     }
-    let raw_mono_da = crate::biophysics::ElementalFormula::from_residues(&residues)
+    let raw_mono_da = crate::biophysics::ElementalFormula::from_residues(&raw_residues)
         .map(crate::biophysics::ElementalFormula::monoisotopic_mass_da);
-    let stripped = super::strip_non_homologous_terminal_cassette_detailed(&residues, ref_residues);
-    let residues = stripped.slice;
+    let (residues, eff_stripped_n, cassette_diff) =
+        partition_mpnn_cand_cargo(&raw_residues, parent_frame);
     let pair_id = compute_pairwise_indel_consistent_identity(residues, ref_residues);
     let pct_id = pair_id.pct_id();
     let cov_pct = f32::from(pair_id.aligned_positions) * 100.0
@@ -2699,51 +2877,25 @@ fn score_single_mpnn_batch_entry(
     }
     let proj = FrameProjection::<Construct, Construct>::build(residues, ref_residues);
     let entry_ctx = Mpnn3dScoringContext {
-        exempt_initiator_met: stripped.stripped_n_cassette
+        exempt_initiator_met: eff_stripped_n
             && ref_residues.first() == Some(&Residue::M)
             && (residues.first() != Some(&Residue::M) || ref_residues.get(1) == Some(&Residue::M)),
         ..base_ctx
     };
-    let scored = score_aligned_candidate_mpnn_3d_only(residues, ref_residues, &proj, entry_ctx);
-    let mutated_sites = scored.mutated_sites.max(pair_id.total_mutated_positions);
-    let raw_bits = mpnn_nats_to_bits(scored.raw_mpnn_nats) + scored.indel_bits;
-    if (mutated_sites > 0 && scored.scored_sites == 0) || !raw_bits.is_finite() {
-        let status = if scored.unscored_positions.is_empty() {
-            BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier)
-        } else {
-            BatchVariantStatus::UnscoredOutsideCoverage
-        };
-        return Ok(RawMpnnBatchCand {
-            construct_idx: idx as u16,
-            construct_label: label,
-            status,
-            mutated_sites,
-            raw_bits: None,
-            raw_mpnn_nats: None,
-            raw_mono_da,
-            pct_id_to_ref: pct_id,
-            unscored_positions: scored.unscored_positions,
-            events: Vec::new(),
-            top_defect: None,
-        });
-    }
-    let raw_mpnn_nats = (scored.mpnn_nats_finite
-        && scored.raw_mpnn_nats.is_finite()
-        && (mutated_sites == 0 || scored.scored_sites > 0))
-        .then_some(scored.raw_mpnn_nats);
-    Ok(RawMpnnBatchCand {
-        construct_idx: idx as u16,
-        construct_label: label,
-        status: BatchVariantStatus::Scored,
+    let mut scored = score_aligned_candidate_mpnn_3d_only(residues, ref_residues, &proj, entry_ctx);
+    let mutated_sites = scored
+        .mutated_sites
+        .max(pair_id.total_mutated_positions)
+        .saturating_add(cassette_diff.mutated_sites);
+    merge_mpnn_cassette_diff(&mut scored, cassette_diff, parent_frame.cargo_pos_offset0);
+    Ok(build_raw_mpnn_scored_cand(
+        idx as u16,
+        label,
         mutated_sites,
-        raw_bits: Some(raw_bits),
-        raw_mpnn_nats,
         raw_mono_da,
-        pct_id_to_ref: pct_id,
-        unscored_positions: scored.unscored_positions,
-        events: scored.events,
-        top_defect: scored.top_defect,
-    })
+        pct_id,
+        scored,
+    ))
 }
 
 pub fn evaluate_mpnn_3d_only_batch(
@@ -2950,22 +3102,23 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
         );
     }
 
+    let parent_frame = resolve_mpnn_batch_parent_frame(ref_residues, ref_to_mpnn_atom, opts);
     let base_ctx = Mpnn3dScoringContext {
-        ref_to_mpnn_atom,
-        modeled_r_bounds: modeled_envelope_bounds(ref_to_mpnn_atom),
+        ref_to_mpnn_atom: parent_frame.cargo_ref_to_atom,
+        modeled_r_bounds: modeled_envelope_bounds(parent_frame.cargo_ref_to_atom),
         mpnn_ddg_nats,
         buried_core_atom_mask: opts.buried_core_atom_mask,
         indel_3d_sites: opts.indel_3d_sites,
         atom_reliability: opts.atom_reliability,
         exempt_initiator_met: false,
-        parent_folded_core_span: opts.parent_folded_core_span,
+        parent_folded_core_span: parent_frame.cargo_folded_core_span,
     };
     let mut raw_cands = Vec::with_capacity(construct_seqs.len());
     for (idx, raw_entry) in construct_seqs.iter().enumerate() {
         raw_cands.push(score_single_mpnn_batch_entry(
             idx,
             raw_entry,
-            ref_residues,
+            parent_frame,
             base_ctx,
             opts.invalid_entry_indices,
         )?);

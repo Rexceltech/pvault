@@ -498,7 +498,11 @@ pub(crate) fn cmd_serve_mcp(
         .filter(|name| {
             VaultService::<LocalMmapStorage>::parse_pfam_tier_vault_alias(name).is_some()
         })
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| {
+            pvault_audit::VaultLabel::from_path(&args.vault)
+                .map(pvault_audit::VaultLabel::into_string)
+        });
     let service = open_vault_service_with_mpnn(&args.vault, explicit_p3d, explicit_mpnn_dir)?;
     let mut server = McpServer::with_shared(Arc::clone(service.reader()))
         .with_domain_vaults(service.domain_vaults().iter().cloned());

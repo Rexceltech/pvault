@@ -422,7 +422,6 @@ fn test_large_vault_short_and_homopolymer_queries_abstain_while_narrowed_bitmap_
             )
             .is_empty()
     );
-
     // 2. Narrowed candidate_seqs (`<= SYNCMER_SHORTLIST_GATE`) still recalls exact matches.
     let mut narrowed = RoaringBitmap::new();
     narrowed.insert(0);
@@ -1715,6 +1714,55 @@ fn orphan_a2_zero_false_positives_on_synthetic_orphans() -> anyhow::Result<()> {
                 ))
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_explicit_cid_pin_fails_closed_without_unpinned_fallback() -> anyhow::Result<()> {
+    use super::VaultSearchExt;
+    use pvault_core::search::HomologSearchPassMode;
+    use pvault_core::types::{ClusterId, Residue};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let query: Vec<Residue> = b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEHHHHHH"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let tiny: Vec<Residue> = b"ACDE"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let tmp = tempfile::tempdir()?;
+    let vault_path = build_large_gate_test_vault(tmp.path(), &tiny, &query)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    // Unpinned search finds the exact cluster #1.
+    let unpinned = reader.search_audit_homologous_clusters(
+        &query,
+        None,
+        HomologSearchPassMode::TwoPassAdaptive,
+        None,
+    );
+    assert!(
+        unpinned.iter().any(|h| h.cluster_id.get() == 1),
+        "unpinned search must discover exact cluster #1"
+    );
+
+    // Explicit pin to out-of-range or unrelated cluster MUST fail closed without falling
+    // through to unpinned vault discovery (`INV-AUDIT-ADT-TRUST-3`).
+    for bad_cid in [2u32, 9999u32] {
+        let hits = reader.search_audit_homologous_clusters(
+            &query,
+            Some(ClusterId::new(bad_cid).expect("valid cluster id")),
+            HomologSearchPassMode::TwoPassAdaptive,
+            None,
+        );
+        assert!(
+            hits.iter().all(|h| h.cluster_id.get() == bad_cid),
+            "explicit_cid={bad_cid} must never fall back to another cluster (got {hits:?})"
+        );
     }
     Ok(())
 }

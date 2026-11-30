@@ -5669,7 +5669,13 @@ fn w2b_inv6_ortholog_rescue_policy_gate_and_candidate_hygiene() {
             complexity: crate::chain_eval::SequenceComplexityClass::Normal,
         };
         assert_eq!(
-            chain_warrants_ortholog_rescue(&passing, pol, bio, None),
+            chain_warrants_ortholog_rescue(
+                &passing,
+                pol,
+                bio,
+                crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
+                None,
+            ),
             exp
         );
     }

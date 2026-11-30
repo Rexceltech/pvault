@@ -29,7 +29,7 @@ use pvault_core::types::{
     ClusterId, ConstructSpan1, DeltaOp, ReferenceAccessionTier, Residue, SeqHash64, SeqId,
 };
 use pvault_query::colabfold::{ParsedFastaChain, lookup_header_accession_seq_id};
-use pvault_query::reader::{CentroidProfile, VaultLookupExt, VaultSearchExt};
+use pvault_query::reader::{CentroidProfile, TransitiveClusterHit, VaultLookupExt, VaultSearchExt};
 use pvault_query::service::colabfold::ChainClusterHitCsr;
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::CrossTableJoinKey;
@@ -99,6 +99,99 @@ impl ClusterPin {
             self
         } else {
             Self::None
+        }
+    }
+}
+
+/// Verified mismatch metadata emitted when a user-explicit `--cluster-id`/`--family` pin
+/// (`ClusterPin::UserExplicit`) fails the Karlin–Altschul homology admission gate against a
+/// non-empty construct sequence (`INV-AUDIT-ADT-TRUST-3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExplicitClusterPinMismatch {
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) family_name: Option<String>,
+    pub(crate) aligned_cols: u16,
+    pub(crate) aligned_pct_id: u8,
+}
+
+/// Closed Stage-1 typestate classifying the resolved cluster relationship for a chain
+/// (`INV-AUDIT-ADT-TRUST-3`), separating true orphans, verified homologous matches, and
+/// unrelated user-explicit cluster pins.
+#[derive(Clone, Debug)]
+pub(crate) enum ResolvedClusterMatch {
+    Orphan,
+    Homologous,
+    UnrelatedExplicitPin(ExplicitClusterPinMismatch),
+}
+
+/// Closed Karlin–Altschul homology admission gate for [`ClusterPin::UserExplicit`] against a
+/// non-empty construct sequence (`INV-AUDIT-ADT-TRUST-3`).
+///
+/// Rejects (`false`) iff:
+/// - `hit` is `None` or `hit.cluster_id != cid`, OR
+/// - `aligned_cols < 15` UNLESS it is a genuine high-identity short-peptide cluster match
+///   (`aligned_cols >= 8 && aligned_pct_id >= 60 && cov_target >= 70`), OR
+/// - `aligned_cols < 30 && aligned_pct_id < 25`, OR
+/// - `aligned_pct_id < 20 && (bit_score < 30.0 || e_value > 1e-3)`.
+///
+/// Preserves genuine twilight-zone remote homologs (`15–19%` ID with strong Karlin–Altschul
+/// `bit_score >= 30.0` and `E <= 1e-3`) and short-peptide clusters (`8–14 aa` covering `>= 70%`
+/// of the centroid at `>= 60%` identity) while fail-closing on unrelated family pins.
+#[inline]
+#[must_use]
+pub(crate) fn explicit_pin_passes_homology_gate(
+    cid: ClusterId,
+    hit: Option<&TransitiveClusterHit>,
+) -> bool {
+    let Some(h) = hit else {
+        return false;
+    };
+    if h.cluster_id != cid {
+        return false;
+    }
+    let aligned_cols = h.matches_1d.saturating_add(h.mismatches_1d);
+    let aligned_pct_id = h.pct_id_aligned;
+    if aligned_cols < 15 {
+        return aligned_cols >= 8 && aligned_pct_id >= 60 && h.cov_target >= 70;
+    }
+    if aligned_cols < 30 && aligned_pct_id < 25 {
+        return false;
+    }
+    if aligned_pct_id < 20 && (!h.bit_score.is_finite() || h.bit_score < 30.0 || h.e_value > 1e-3) {
+        return false;
+    }
+    true
+}
+
+impl ResolvedClusterMatch {
+    /// Classifies a chain's Stage-1 search result under `cluster_pin` and `raw_is_empty`.
+    #[must_use]
+    pub(crate) fn classify(
+        cluster_pin: ClusterPin,
+        raw_is_empty: bool,
+        top_hit: Option<&TransitiveClusterHit>,
+        pinned_family_name: Option<String>,
+    ) -> Self {
+        if let ClusterPin::UserExplicit(cid) = cluster_pin
+            && !raw_is_empty
+            && !explicit_pin_passes_homology_gate(cid, top_hit)
+        {
+            let aligned_cols = top_hit
+                .filter(|h| h.cluster_id == cid)
+                .map_or(0, |h| h.matches_1d.saturating_add(h.mismatches_1d));
+            let aligned_pct_id = top_hit
+                .filter(|h| h.cluster_id == cid)
+                .map_or(0, |h| h.pct_id_aligned);
+            return Self::UnrelatedExplicitPin(ExplicitClusterPinMismatch {
+                cluster_id: cid,
+                family_name: pinned_family_name,
+                aligned_cols,
+                aligned_pct_id,
+            });
+        }
+        match top_hit {
+            Some(_) => Self::Homologous,
+            None => Self::Orphan,
         }
     }
 }

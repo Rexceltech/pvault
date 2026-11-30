@@ -1418,6 +1418,7 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
     append_chain_tm_diagnostics(
         chain,
         policy,
+        slice.stoichiometry,
         biology,
         crop_decision,
         bayesian_evidence.strongest_tm_helix.as_ref(),
@@ -1493,9 +1494,28 @@ fn with_opt_tm_posterior(
     }
 }
 
+/// Shared single-authority constructor for `Warning: NO_TM_IN_MEMBRANE_INTENT`, called inline for
+/// monomers and deferred post-Stage-3 in `diagnostics::multimer` for multimers (`INV-AUDIT-ADT-TRUST-7`).
+#[must_use]
+pub(super) fn build_no_tm_in_membrane_intent_issue(chain_id: u32) -> AuditIssueDto {
+    AuditIssueDto::for_chain(
+        chain_id,
+        AuditIssueSeverity::Warning,
+        ConstructDiagnosticCategory::TopologyAndIntent,
+        None,
+        AuditIssueCode::NoTmInMembraneIntent,
+        "0 α-helical transmembrane helices (Hessa ΔG_app) and no outer-membrane β-barrel signature detected under Membrane intent; sequence has a soluble globular hydropathy profile.".to_owned(),
+    )
+    .with_remediation("Switch compartment intent to Cytosolic or Secreted (or verify non-canonical membrane association experimentally).")
+    .with_typed_action(DiagnosticAction::SwitchIntent(
+        ConstructCompartmentIntent::Cytosolic,
+    ))
+}
+
 fn append_chain_tm_diagnostics(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
+    stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
     biology: ChainBiologyClass,
     crop_decision: &CropDecision,
     tm_posterior: Option<&pvault_core::biophysics::TmHelixPosterior>,
@@ -1585,7 +1605,7 @@ fn append_chain_tm_diagnostics(
         (ConstructCompartmentIntent::Membrane, tm) if tm >= 1 => {
             out.emit_pass_chain(chain.chain_id, AuditPassCode::TmTopologyConfirmed);
         }
-        (_, 0) => append_zero_tm_intent_diagnostics(chain, intent, biology, out),
+        (_, 0) => append_zero_tm_intent_diagnostics(chain, intent, stoichiometry, biology, out),
         _ => {}
     }
 }
@@ -1593,6 +1613,7 @@ fn append_chain_tm_diagnostics(
 fn append_zero_tm_intent_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
     biology: ChainBiologyClass,
     out: &mut DiagnosticSink,
 ) {
@@ -1638,27 +1659,24 @@ fn append_zero_tm_intent_diagnostics(
         return;
     }
     match intent {
-        ConstructCompartmentIntent::Membrane => out.emit_issue(
-            AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Warning,
-                cat,
-                None,
-                AuditIssueCode::NoTmInMembraneIntent,
-                "0 α-helical transmembrane helices (Hessa ΔG_app) and no outer-membrane β-barrel signature detected under Membrane intent; sequence has a soluble globular hydropathy profile.".to_owned(),
-            )
-            .with_remediation("Switch compartment intent to Cytosolic or Secreted (or verify non-canonical membrane association experimentally).")
-            .with_typed_action(DiagnosticAction::SwitchIntent(
-                ConstructCompartmentIntent::Cytosolic,
-            )),
-        ),
+        ConstructCompartmentIntent::Membrane => {
+            // Multimers defer 0-TM Membrane-intent checks to `finalize_complex_level_evaluation`
+            // so soluble accessory subunits bridged by a verified PDB co-complex to a TM-positive
+            // partner (e.g., `HLA-A` + `B2M`) suppress `NO_TM_IN_MEMBRANE_INTENT` permutation-invariantly.
+            if !stoichiometry.is_multimer() {
+                out.emit_issue(build_no_tm_in_membrane_intent_issue(chain.chain_id));
+            }
+        }
         ConstructCompartmentIntent::Cytosolic
             if !biology.signal_peptide.is_active() && biology.complexity.is_normal() =>
         {
             out.emit_pass_chain(chain.chain_id, AuditPassCode::CytosolicSolubleTopologyPass);
         }
         ConstructCompartmentIntent::Secreted => {
-            out.emit_pass_chain(chain.chain_id, AuditPassCode::SecretedEctodomainTopologyPass);
+            out.emit_pass_chain(
+                chain.chain_id,
+                AuditPassCode::SecretedEctodomainTopologyPass,
+            );
         }
         ConstructCompartmentIntent::Cytosolic => {}
     }

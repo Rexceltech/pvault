@@ -833,29 +833,37 @@ impl EvaluateConstructParams {
         }
     }
 
-    /// Validates and returns the effective `sequence` input (`""` when omitted), respecting
-    /// `dna_input_mode` and `transl_table` in the pre-residue stage (`INV-DNA-PRE-RESIDUE-STAGE-3`).
+    /// Validates and parses `sequence` ONCE with pre-residue DNA support (`INV-DNA-PRE-RESIDUE-STAGE-3`,
+    /// `INV-AUDIT-ADT-TRUST-4`), returning `("", None)` when omitted or `(trimmed_raw, Some(parsed))`
+    /// when valid. Surfaces the exact Stage-0 validation error and remediation when parsing yields
+    /// zero chains instead of swallowing it into a generic fallback message.
     pub fn resolve_sequence_with_dna(
         &self,
         dna_mode: pvault_core::dna::DnaInputMode,
         transl_table: pvault_core::dna::DnaTranslTable,
-    ) -> anyhow::Result<&str> {
+    ) -> anyhow::Result<(&str, Option<pvault_audit::TolerantParsedChains>)> {
         let Some(raw) = self
             .sequence
             .as_deref()
             .map(pvault_core::epistasis::trim_bom_and_whitespace)
             .filter(|s| !s.is_empty())
         else {
-            return Ok("");
+            return Ok(("", None));
         };
         let parsed =
             pvault_audit::parse_audit_chains_tolerant_with_dna(raw, dna_mode, transl_table);
         if parsed.chains.is_empty() {
+            if let Some(issue) = parsed.issues.first() {
+                if let Some(rem) = issue.remediation.as_deref() {
+                    anyhow::bail!("{} Remediation: {rem}", issue.message);
+                }
+                anyhow::bail!("{}", issue.message);
+            }
             anyhow::bail!(
                 "sequence must contain at least one canonical amino acid or valid coding DNA ORF"
             );
         }
-        Ok(raw)
+        Ok((raw, Some(parsed)))
     }
 
     /// Validates `construct_seqs` (`1..=128` non-empty entries, mutually exclusive with `mutations`).
@@ -1152,6 +1160,6 @@ fn schema_mutations(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
         "items": { "type": "string" },
         "minItems": 1,
         "maxItems": 128,
-        "description": "1..=128 mutation specs e.g. 'V01:S100R', 'A42V:K89E', 'del54-56'."
+        "description": "1..=128 mutation specs e.g. 'V01=S100R', 'A42V:K89E', 'del54-56'."
     })
 }

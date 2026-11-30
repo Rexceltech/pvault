@@ -1171,6 +1171,73 @@ fn append_evaluated_clade_diagnostics(
     }
 }
 
+fn append_unrelated_explicit_pin_diagnostics(
+    chain_id: u32,
+    mismatch: &crate::search_seed::ExplicitClusterPinMismatch,
+    out: &mut DiagnosticSink,
+) {
+    let fam_clause = mismatch
+        .family_name
+        .as_deref()
+        .map_or_else(String::new, |f| format!(" ('{f}')"));
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain_id,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            None,
+            AuditIssueCode::ClusterHomologyMismatch,
+            format!(
+                "Explicitly pinned cluster #{}{fam_clause} has no significant sequence homology to the submitted construct ({} aligned column(s), {}% aligned identity); cluster-scoped conservation and epistasis were abstained.",
+                mismatch.cluster_id.get(),
+                mismatch.aligned_cols,
+                mismatch.aligned_pct_id,
+            ),
+        )
+        .with_remediation(
+            "Omit cluster_id/family to let pvault discover the construct's true homologous cluster automatically, or verify that the pinned cluster belongs to this protein family.",
+        ),
+    );
+    out.emit_skipped_chain(
+        chain_id,
+        AuditSkippedCode::CladeConservationSkipped,
+        format!(
+            "Explicitly pinned cluster #{}{fam_clause} has no significant homology to the submitted construct ({} aligned column(s), {}% aligned identity); clade column conservation check skipped.",
+            mismatch.cluster_id.get(),
+            mismatch.aligned_cols,
+            mismatch.aligned_pct_id,
+        ),
+    );
+}
+
+fn append_no_cluster_and_novel_fold_diagnostics(
+    slice: &AuditedSlice<'_>,
+    out: &mut DiagnosticSink,
+) {
+    let chain = slice.chain;
+    append_no_cluster_diagnostic(chain, slice.chain_kind, out);
+    if slice.chain_kind != EvaluatedChainKind::ShortPeptide1d
+        && matches!(slice.surface_cys_eval, SurfaceCysEval::Skipped)
+    {
+        let rem = if is_deep_homolog_vault(slice.vault_name) {
+            "Predict a 3D structure (e.g., AlphaFold/ESMFold) before wet-lab synthesis."
+        } else {
+            "Predict a 3D structure (e.g., AlphaFold/ESMFold) or re-audit against a deeper homologous vault before wet-lab synthesis."
+        };
+        out.emit_issue(
+            AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Info,
+                ConstructDiagnosticCategory::StructuralNovelty,
+                None,
+                AuditIssueCode::OrphanUnverifiedNovelFold,
+                "Orphan / de novo construct matched neither a 3D structural template nor a homologous evolutionary cluster in the active vault; 3D foldability, cysteine disulfide pairing, and clade conservation are unverified (1D biophysical checks only).".to_owned(),
+            )
+            .with_remediation(rem),
+        );
+    }
+}
+
 pub(super) fn append_chain_evolutionary_diagnostics(
     slice: &AuditedSlice<'_>,
     out: &mut DiagnosticSink,
@@ -1206,6 +1273,9 @@ pub(super) fn append_chain_evolutionary_diagnostics(
                     CladeEvalOutcome::MIN_ALIGNED_IDENTITY_PCT
                 ),
             );
+        }
+        CladeEvalOutcome::UnrelatedExplicitPin(mismatch) => {
+            append_unrelated_explicit_pin_diagnostics(chain.chain_id, mismatch, out);
         }
         CladeEvalOutcome::ShallowClade {
             cluster_homologs,
@@ -1243,27 +1313,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             );
         }
         CladeEvalOutcome::NoCluster => {
-            append_no_cluster_diagnostic(chain, slice.chain_kind, out);
-            if slice.chain_kind != EvaluatedChainKind::ShortPeptide1d
-                && matches!(slice.surface_cys_eval, SurfaceCysEval::Skipped)
-            {
-                let rem = if is_deep_homolog_vault(slice.vault_name) {
-                    "Predict a 3D structure (e.g., AlphaFold/ESMFold) before wet-lab synthesis."
-                } else {
-                    "Predict a 3D structure (e.g., AlphaFold/ESMFold) or re-audit against a deeper homologous vault before wet-lab synthesis."
-                };
-                out.emit_issue(
-                    AuditIssueDto::for_chain(
-                        chain.chain_id,
-                        AuditIssueSeverity::Info,
-                        ConstructDiagnosticCategory::StructuralNovelty,
-                        None,
-                        AuditIssueCode::OrphanUnverifiedNovelFold,
-                        "Orphan / de novo construct matched neither a 3D structural template nor a homologous evolutionary cluster in the active vault; 3D foldability, cysteine disulfide pairing, and clade conservation are unverified (1D biophysical checks only).".to_owned(),
-                    )
-                    .with_remediation(rem),
-                );
-            }
+            append_no_cluster_and_novel_fold_diagnostics(slice, out);
         }
     }
     if matches!(
@@ -1835,6 +1885,9 @@ pub(crate) fn format_pross_skip_message(
         RescueTrackOutcome::Skipped(ProssRescueAbstention::OuterMembraneBetaBarrel) => Some(format!(
             "3D PROSS surface solubilization skipped: outer-membrane β-barrel detected — lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization (Goldenzweig et al., 2016){serp_suffix}."
         )),
+        RescueTrackOutcome::Skipped(ProssRescueAbstention::FatalTmTopologyConflict) => Some(
+            "3D PROSS/SERp surface solubilization skipped: integral transmembrane helices are retained under Cytosolic intent (soluble surface-solubilizing mutations cannot solubilize an integral membrane fold; switch intent to Membrane or crop to an autonomous 0-TM soluble domain).".to_owned(),
+        ),
         RescueTrackOutcome::Skipped(ProssRescueAbstention::MembraneIntent) => Some(format!(
             "3D PROSS surface solubilization skipped under Membrane expression intent (Goldenzweig et al., 2016 PROSS targets soluble aqueous globular surfaces rather than detergent/lipid-embedded membrane proteins){serp_suffix}."
         )),
@@ -1874,7 +1927,9 @@ fn format_serp_skip_message(
             "3D SERp crystallization patch screening skipped: orphan construct has no homologous cluster (Neff = 1.0 < {CLADE_MIN_NEFF:.1}; Goldschmidt et al., 2007 requires evolutionary conservation alongside surface entropy{retry_clause})."
         )),
         RescueTrackOutcome::NotRequested
-        | RescueTrackOutcome::Skipped(SerpRescueAbstention::NoLinked3d)
+        | RescueTrackOutcome::Skipped(
+            SerpRescueAbstention::NoLinked3d | SerpRescueAbstention::FatalTmTopologyConflict,
+        )
         | RescueTrackOutcome::NoneNeeded
         | RescueTrackOutcome::Proposed(_) => None,
     }
@@ -1920,17 +1975,27 @@ fn append_rescue_track_diagnostics(slice: &AuditedSlice<'_>, out: &mut Diagnosti
 }
 
 /// Single-source-of-truth policy gate for emitting `SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE`
-/// (`INV-6`, `INV-AUDIT-STAGE-SSOT-4`): excludes antibody Ig-V chains and OMP β-barrels uniformly,
-/// and emits the rescue issue ONLY when the construct exhibits an active solubility or TM defect
-/// (`Protein-Sol < 0.35`, non-Membrane `GRAVY >= 0.10`, or non-Membrane α-helical TM segments);
-/// `chains[].backup_orthologs` remains quietly populated as metadata on healthy chains.
+/// (`INV-6`, `INV-AUDIT-STAGE-SSOT-4`, `INV-AUDIT-ADT-TRUST-7`): excludes antibody Ig-V chains,
+/// OMP β-barrels, 100%-disordered IDPs (`AllDisordered3d`), and uncroppable integral multi-pass
+/// membrane proteins (`Cytosolic` + `MultiPassTm`) uniformly; emits the rescue issue ONLY when
+/// `include_rescue` is active on an eligible fold or the construct exhibits an active solubility
+/// or croppable single-pass TM defect.
 pub(crate) fn chain_warrants_ortholog_rescue(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
     biology: ChainBiologyClass,
+    structural_regime: crate::chain_eval::Structural3dRegime,
     mature_post_sp_gravy: Option<f32>,
 ) -> bool {
-    if biology.ig_class.is_antibody_ig_v() || biology.topology.is_outer_membrane_beta_barrel() {
+    if biology.ig_class.is_antibody_ig_v()
+        || biology.topology.is_outer_membrane_beta_barrel()
+        || matches!(
+            structural_regime,
+            crate::chain_eval::Structural3dRegime::AllDisordered3d
+        )
+        || (policy.intent == ConstructCompartmentIntent::Cytosolic
+            && biology.topology.is_multi_pass_tm())
+    {
         return false;
     }
     if policy.include_rescue {
@@ -1973,6 +2038,7 @@ fn append_backup_ortholog_diagnostic(slice: &AuditedSlice<'_>, out: &mut Diagnos
         chain,
         slice.policy,
         biology,
+        slice.structural_regime,
         slice.one_d_ctx.mature_post_sp_gravy,
     ) {
         return;

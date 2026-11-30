@@ -171,6 +171,16 @@ pub trait VaultAuditExt<S: VaultStorage> {
         initial_pin: ClusterPin,
     ) -> anyhow::Result<ConstructAuditReportDto>;
 
+    /// Executes the unified fast pre-flight Construct Audit reusing an already-parsed
+    /// [`TolerantParsedChains`] from Stage 0 (`INV-AUDIT-ADT-TRUST-4`), avoiding duplicate
+    /// FASTA/DNA parsing across MCP and REST adapters.
+    fn audit_construct_with_parsed_chains(
+        &self,
+        query: &ConstructAuditQuery<'_>,
+        initial_pin: ClusterPin,
+        parsed: TolerantParsedChains,
+    ) -> anyhow::Result<ConstructAuditReportDto>;
+
     /// Evaluates the unified wet-lab construct rescue & expression advisor report (`E16` PROSS/SolubleMPNN
     /// surface solubilization, `E18` `SERp` crystallization patch advisor, and `E19` multi-branch
     /// N-Degron & `MAP` half-life audit).
@@ -257,6 +267,15 @@ impl<S: VaultStorage> VaultAuditExt<S> for VaultService<S> {
         initial_pin: ClusterPin,
     ) -> anyhow::Result<ConstructAuditReportDto> {
         AuditSvc(self).audit_construct_with_cluster_pin(query, initial_pin)
+    }
+
+    fn audit_construct_with_parsed_chains(
+        &self,
+        query: &ConstructAuditQuery<'_>,
+        initial_pin: ClusterPin,
+        parsed: TolerantParsedChains,
+    ) -> anyhow::Result<ConstructAuditReportDto> {
+        AuditSvc(self).audit_construct_with_cluster_pin_and_parsed(query, initial_pin, Some(parsed))
     }
 
     fn evaluate_construct_rescue_report(
@@ -405,6 +424,7 @@ pub(crate) struct AuditCoreRequest<'a> {
     pub(crate) precomputed_paired: Option<&'a MultimerPairingWithTaxa>,
     pub(crate) query: &'a ConstructAuditQuery<'a>,
     pub(crate) cluster_pin: ClusterPin,
+    pub(crate) explicit_pin_mismatch: Option<&'a search_seed::ExplicitClusterPinMismatch>,
     pub(crate) seeded_unique_member_sid: Option<SeqId>,
     pub(crate) seeded_from_parent: bool,
     pub(crate) input_findings: &'a [InputValidationFinding],
@@ -676,11 +696,59 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         query: &ConstructAuditQuery<'_>,
         initial_pin: ClusterPin,
     ) -> anyhow::Result<ConstructAuditReportDto> {
+        self.audit_construct_with_cluster_pin_and_parsed(query, initial_pin, None)
+    }
+
+    fn apply_explicit_cluster_pin_homology_gate(
+        self,
+        prepared: &[PreparedChainState],
+        raw_is_empty: bool,
+        cluster_pin: ClusterPin,
+        search_outcome: &mut search_seed::ChainAuditSearchOutcome,
+    ) -> (ClusterPin, Option<search_seed::ExplicitClusterPinMismatch>) {
+        if prepared.len() == 1
+            && prepared[0].is_full_protein()
+            && let ClusterPin::UserExplicit(cid) = cluster_pin
+        {
+            let pinned_family = self
+                .reader()
+                .family_for_cluster(cid)
+                .map(|(_, name)| name.into_owned())
+                .filter(|n| !n.is_empty());
+            if let search_seed::ResolvedClusterMatch::UnrelatedExplicitPin(mismatch) =
+                search_seed::ResolvedClusterMatch::classify(
+                    cluster_pin,
+                    raw_is_empty,
+                    search_outcome.clusters.hits_for_chain(0).first(),
+                    pinned_family,
+                )
+            {
+                let mut empty_csr = ChainClusterHitCsr::with_chain_capacity(1);
+                empty_csr.push_chain_hits(Vec::new());
+                search_outcome.clusters = empty_csr;
+                if let Some(slot) = search_outcome.exact_member_anchors.first_mut() {
+                    *slot = None;
+                }
+                return (ClusterPin::None, Some(mismatch));
+            }
+        }
+        (cluster_pin, None)
+    }
+
+    pub(crate) fn audit_construct_with_cluster_pin_and_parsed(
+        self,
+        query: &ConstructAuditQuery<'_>,
+        initial_pin: ClusterPin,
+        pre_parsed: Option<TolerantParsedChains>,
+    ) -> anyhow::Result<ConstructAuditReportDto> {
         validate_audit_request_stage0(query)?;
         let sanitized_vault = query.vault_name.and_then(VaultLabel::sanitize);
         let raw_parents = self.resolve_explicit_parent_chains(query)?;
         let raw_is_empty = trim_bom_and_whitespace(query.fasta_or_seq).is_empty();
-        let mut parsed = Self::validate_dna_and_parse_chains(query)?;
+        let mut parsed = match pre_parsed {
+            Some(existing) => existing,
+            None => Self::validate_dna_and_parse_chains(query)?,
+        };
         let mut cluster_pin =
             self.resolve_initial_cluster_pin(query.cluster_selector, initial_pin)?;
 
@@ -733,7 +801,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let cargo_chains: Vec<ParsedFastaChain> =
             prepared.iter().map(|p| p.cargo_chain().clone()).collect();
 
-        let search_outcome = self.search_audit_chain_clusters_prepared(
+        let mut search_outcome = self.search_audit_chain_clusters_prepared(
             &prepared,
             &cargo_chains,
             cluster_pin,
@@ -741,6 +809,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             effective_query.pass_mode,
             effective_query.candidate_seqs,
         )?;
+        let (effective_cluster_pin, explicit_pin_mismatch) = self
+            .apply_explicit_cluster_pin_homology_gate(
+                &prepared,
+                raw_is_empty,
+                cluster_pin,
+                &mut search_outcome,
+            );
         let per_chain_hits =
             self.collect_audit_p3d_novelty_hits(&prepared, &cargo_chains, &search_outcome.clusters);
         let paired_with_taxa = self.compute_audit_multimer_pairing(
@@ -760,7 +835,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             paired_msa: None,
             precomputed_paired: paired_with_taxa.as_ref(),
             query: &effective_query,
-            cluster_pin,
+            cluster_pin: effective_cluster_pin,
+            explicit_pin_mismatch: explicit_pin_mismatch.as_ref(),
             seeded_unique_member_sid,
             seeded_from_parent,
             input_findings: &parsed.findings,
@@ -1085,6 +1161,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             precomputed_paired: None,
             query: &default_q,
             cluster_pin: ClusterPin::None,
+            explicit_pin_mismatch: None,
             seeded_unique_member_sid: None,
             seeded_from_parent: false,
             input_findings: &[],
@@ -1580,7 +1657,26 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) cofactors: Vec<dto::CofactorAnnotationDto>,
 }
 
+/// Typed Stage 4–5 view separating canonical evaluated chains from identical duplicate copies,
+/// retiring ad-hoc `identical_to_chain_id.is_some()` skips across `coherence.rs` and `diagnostics/`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum EvaluatedChainRef<'a, T> {
+    Unique(&'a T),
+    IdenticalCopy,
+}
+
 impl ChainEvaluatedSummary {
+    /// Classifies this summary into [`EvaluatedChainRef::Unique`] or
+    /// [`EvaluatedChainRef::IdenticalCopy`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_evaluated_ref(&self) -> EvaluatedChainRef<'_, Self> {
+        match self.identical_to_chain_id {
+            Some(_) => EvaluatedChainRef::IdenticalCopy,
+            None => EvaluatedChainRef::Unique(self),
+        }
+    }
+
     pub(crate) fn for_copy(&self, chain_id: u32, rep_chain_id: u32) -> Self {
         Self {
             chain_id,
@@ -1721,6 +1817,15 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             out.raw_sink,
             out.pre_dedup_post_crop_sink,
         );
+        diagnostics::multimer::emit_complex_membrane_intent_diagnostics(
+            valid_summaries,
+            ctx.valid_subset.stoichiometry,
+            &novelty_eval.shared_pdb_assemblies,
+            out.cropped_chain_ids,
+            policy,
+            out.raw_sink,
+            out.pre_dedup_post_crop_sink,
+        );
         // INV-PR3-RW9-INLINE-COLYSIS-PH-6, INV-PR3-RW19-POST-CROP-DELTA-10 & INV-AUDIT-WRITEONLY-SINK-1:
         // Deduplicate per-chain pre-dedup post_crop diagnostics strictly AFTER deferred multimer
         // buffer + complex co-lysis pH diagnostics have been emitted into both sinks, and strictly
@@ -1857,6 +1962,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 parent_folded_core_cargo_span,
                 site_track: batch_site_track.as_ref(),
                 invalid_entry_indices: input.invalid_entry_indices,
+                explicit_pin_mismatch: input.explicit_pin_mismatch,
             },
             cargo_cofactor_pocket_mask,
             primary_hoisted,
@@ -2127,6 +2233,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             bundle_opt: input.primary_bundles.get(rep_idx),
             query: input.query,
             cluster_pin: input.cluster_pin.for_chain(rep_idx, is_monomer),
+            explicit_pin_mismatch: (rep_idx == 0 && is_monomer)
+                .then_some(input.explicit_pin_mismatch)
+                .flatten(),
             seeded_unique_member_sid: (rep_idx == 0 && is_monomer)
                 .then_some(input.seeded_unique_member_sid)
                 .flatten(),

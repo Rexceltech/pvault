@@ -1393,6 +1393,12 @@ impl<S: VaultStorage> VaultCatalog<S> {
                 return Some((stem.to_owned(), tiered.with_vault_name(stem)));
             }
         }
+        if self.named_vaults.is_empty()
+            && !stem.is_empty()
+            && stem == Self::canonical_vault_stem(&self.default_vault_name)
+        {
+            return Some((stem.to_owned(), self.default_service.clone()));
+        }
         None
     }
 

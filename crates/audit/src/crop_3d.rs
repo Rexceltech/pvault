@@ -30,9 +30,9 @@ use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent, CoreAnchorKind,
     DisorderSpanProvenance, IDR_UNION_GAP_BRIDGE_RESIDUES, MembraneNTermTopology,
     NDegronStabilityTier, ProtectedCoreAnchor, RemovedFunctionalMotifDto, SolubleCoreCropDto,
-    TopologySpanDto, TopologySpanKind, best_hessa_window_dg_kcal_overlapping,
-    classify_ecoli_exposed_n_terminus, classify_eukaryotic_exposed_n_terminus,
-    evaluate_membrane_n_term_topology_evidence, span_bisects_intact_domain_anchor,
+    TopologySpanDto, TopologySpanKind, anchors_bisected_by_crop_with_topology,
+    best_hessa_window_dg_kcal_overlapping, classify_ecoli_exposed_n_terminus,
+    classify_eukaryotic_exposed_n_terminus, evaluate_membrane_n_term_topology_evidence,
 };
 use pvault_core::types::{
     CentroidCol0, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue, SecondaryStructure,
@@ -1576,12 +1576,12 @@ fn enforce_post_crop_domain_and_3d_completeness_guard(
     let sp_end = crop
         .signal_peptide_cleavage_pos
         .map_or(0, ConstructPos1::get);
-    let bisects_anchor = span_bisects_intact_domain_anchor(
-        rec_span.start_1based(),
-        rec_span.end_1based(),
+    let bisects_anchor = anchors_bisected_by_crop_with_topology(
+        rec_span,
         anchors,
         seq_len_u16,
         sp_end,
+        &crop.topology_spans,
     );
     let induces_3d_truncation = if bisects_anchor {
         false

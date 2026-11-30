@@ -25,7 +25,9 @@
 //!    emits `OrganelleTargetingOutcome::Skipped(OrganelleTargetingAbstention::NoExperimental3dReference)`
 //!    and NEVER fires from raw 1D sequence heuristics alone.
 
-use super::biology::{ChainBiologyClass, ChainTopologyClass};
+use super::biology::{
+    ChainBiologyClass, ChainTopologyClass, CompartmentHintFlags, TaxonomicKingdom,
+};
 use super::frames::CargoToExpressedFrame;
 use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
 use crate::projection::AtomConstructProjection;
@@ -230,7 +232,7 @@ pub(crate) struct OrganelleEvalInput<'a> {
     pub(crate) spine_projection: Option<&'a AtomConstructProjection>,
     pub(crate) afdb_disorder_track: Option<&'a AfdbDisorderTrack>,
     pub(crate) domains: &'a [ConstructDomainSpanDto],
-    pub(crate) compartment_hints: &'a [String],
+    pub(crate) taxonomic_kingdom: TaxonomicKingdom,
 }
 
 /// Extracted gap-exact experimental PDB boundary candidate in expressed-chain 0-based coordinates.
@@ -577,46 +579,24 @@ fn is_overhang_covered_by_folded_domain(
     false
 }
 
-fn is_prokaryotic_compartment_or_topology(
+#[inline]
+const fn is_prokaryotic_context(
     topology: ChainTopologyClass,
-    compartment_hints: &[String],
+    compartment_flags: CompartmentHintFlags,
+    kingdom: TaxonomicKingdom,
 ) -> bool {
-    if topology.is_outer_membrane_beta_barrel() {
-        return true;
-    }
-    compartment_hints.iter().any(|h| {
-        let lower = h.trim().to_ascii_lowercase();
-        lower.contains("periplasm")
-            || lower.contains("outer_membrane")
-            || lower.contains("cell_outer_membrane")
-            || lower.contains("bacterial")
-            || lower.contains("archaeal")
-            || lower.contains("prokaryot")
-    })
-}
-
-fn is_explicitly_metazoan_or_fungal_hint(compartment_hints: &[String]) -> bool {
-    compartment_hints.iter().any(|h| {
-        let lower = h.trim().to_ascii_lowercase();
-        lower.contains("mitochondr")
-            || lower.contains("lysosom")
-            || lower.contains("synap")
-            || lower.contains("metazo")
-    })
-}
-
-fn is_explicitly_plastid_hint(compartment_hints: &[String]) -> bool {
-    compartment_hints.iter().any(|h| {
-        let lower = h.trim().to_ascii_lowercase();
-        lower.contains("chloroplast") || lower.contains("plastid") || lower.contains("thylakoid")
-    })
+    kingdom.is_prokaryotic()
+        || topology.is_outer_membrane_beta_barrel()
+        || compartment_flags.is_prokaryotic_compartment()
 }
 
 /// Classifies an N-terminal experimental-3D-corroborated overhang slice (`residues[n_start0..net_n_end0]`)
-/// into MTS or CTP using canonical peer-reviewed biochemical criteria (`INV-4`).
+/// into MTS or CTP using canonical peer-reviewed biochemical criteria gated by typed
+/// [`CompartmentHintFlags`] and [`TaxonomicKingdom`] (`INV-4`, `INV-AUDIT-ADT-TRUST-2`).
 fn classify_n_terminal_transit_peptide(
     tail: &[Residue],
-    compartment_hints: &[String],
+    compartment_flags: CompartmentHintFlags,
+    kingdom: TaxonomicKingdom,
 ) -> Option<OrganelleTargetingKind> {
     let len = tail.len();
     if !(MTS_MIN_OVERHANG_AA..=CTP_MAX_OVERHANG_AA).contains(&len) {
@@ -647,10 +627,13 @@ fn classify_n_terminal_transit_peptide(
     let is_st_rich = st_cnt.saturating_mul(5) >= len; // (S + T) / L >= 0.20
     let ctp_len_ok = (CTP_MIN_OVERHANG_AA..=CTP_MAX_OVERHANG_AA).contains(&len);
     let mts_len_ok = (MTS_MIN_OVERHANG_AA..=MTS_MAX_OVERHANG_AA).contains(&len);
+    let ctp_biologically_allowed = !kingdom.forbids_chloroplast()
+        && (compartment_flags.has_chloroplast()
+            || !compartment_flags.has_non_plastid_compartment());
 
     // 1. Chloroplast Transit Peptide (CTP): Ser/Thr-rich (>= 20%), basic, acidic-depleted,
-    //    excluding explicitly mitochondrial/metazoan compartment annotations.
-    if ctp_len_ok && is_st_rich && !is_explicitly_metazoan_or_fungal_hint(compartment_hints) {
+    //    strictly gated out on non-plastid compartments and non-plant kingdoms.
+    if ctp_len_ok && is_st_rich && ctp_biologically_allowed {
         return Some(OrganelleTargetingKind::ChloroplastTransitPeptide);
     }
 
@@ -659,8 +642,10 @@ fn classify_n_terminal_transit_peptide(
     let arg_or_basic_ok = r_cnt >= 2 || basic_cnt.saturating_mul(10) >= len;
     if mts_len_ok
         && arg_or_basic_ok
-        && !is_explicitly_plastid_hint(compartment_hints)
-        && (!is_st_rich || is_explicitly_metazoan_or_fungal_hint(compartment_hints))
+        && !compartment_flags.has_chloroplast()
+        && (!is_st_rich
+            || compartment_flags.has_metazoan_or_mitochondrial_hint()
+            || !ctp_biologically_allowed)
         && max_eisenberg_1984_hydrophobic_moment(tail) >= MTS_MIN_HYDROPHOBIC_MOMENT
     {
         return Some(OrganelleTargetingKind::MitochondrialTargetingSequence);
@@ -803,7 +788,8 @@ fn try_detect_n_terminal_transit_peptide(
     }
     let kind = classify_n_terminal_transit_peptide(
         &inp.expressed_residues[n_eval_start0..net_n_end0],
-        inp.compartment_hints,
+        inp.biology.compartment_flags,
+        inp.taxonomic_kingdom,
     )?;
     if ctp_only && kind != OrganelleTargetingKind::ChloroplastTransitPeptide {
         return None;
@@ -844,7 +830,11 @@ pub(crate) fn evaluate_corroborated_organelle_targeting(
         );
     }
 
-    if is_prokaryotic_compartment_or_topology(inp.biology.topology, inp.compartment_hints) {
+    if is_prokaryotic_context(
+        inp.biology.topology,
+        inp.biology.compartment_flags,
+        inp.taxonomic_kingdom,
+    ) {
         return OrganelleTargetingOutcome::NoneDetected;
     }
 
@@ -905,7 +895,11 @@ mod tests {
             "SOD2 MTS Eisenberg (1984) normalized mu_H must be ~0.4617, got {mu_h:.4}"
         );
         assert_eq!(
-            classify_n_terminal_transit_peptide(&sod2_mts, &[]),
+            classify_n_terminal_transit_peptide(
+                &sod2_mts,
+                CompartmentHintFlags::NONE,
+                TaxonomicKingdom::Metazoa,
+            ),
             Some(OrganelleTargetingKind::MitochondrialTargetingSequence)
         );
     }
@@ -915,9 +909,36 @@ mod tests {
         // Spinach FER1 (P00221) 50-aa chloroplast transit peptide (Ser/Thr-rich, basic, acidic-depleted)
         let fer1_ctp = parse_res("MAATTALSTMVSTTSAFTSGAKATLPSSSLKSSGFVPRRVAITAAYKVTL");
         assert_eq!(
-            classify_n_terminal_transit_peptide(&fer1_ctp, &[]),
+            classify_n_terminal_transit_peptide(
+                &fer1_ctp,
+                CompartmentHintFlags::NONE,
+                TaxonomicKingdom::Viridiplantae,
+            ),
             Some(OrganelleTargetingKind::ChloroplastTransitPeptide)
         );
+        // Unknown kingdom + empty flags still classifies FER1 CTP, whereas Metazoa / Secreted
+        // strictly vetoes CTP (`INV-AUDIT-ADT-TRUST-2`, e.g., Bovine Pro-BPTI P00974).
+        assert_eq!(
+            classify_n_terminal_transit_peptide(
+                &fer1_ctp,
+                CompartmentHintFlags::NONE,
+                TaxonomicKingdom::Unknown,
+            ),
+            Some(OrganelleTargetingKind::ChloroplastTransitPeptide)
+        );
+        assert_ne!(
+            classify_n_terminal_transit_peptide(
+                &fer1_ctp,
+                CompartmentHintFlags::from_hint_strings(&["Secreted".to_owned()]),
+                TaxonomicKingdom::Metazoa,
+            ),
+            Some(OrganelleTargetingKind::ChloroplastTransitPeptide)
+        );
+        assert!(is_prokaryotic_context(
+            ChainTopologyClass::Globular,
+            CompartmentHintFlags::NONE,
+            TaxonomicKingdom::Bacteria,
+        ));
 
         // Human CD59 (P13987) mature C-terminus (...NEQLEN, omega = N102) + 26-aa GPI propeptide
         let cd59_full = parse_res(concat!(

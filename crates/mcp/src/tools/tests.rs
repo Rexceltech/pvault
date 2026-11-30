@@ -1623,7 +1623,12 @@ fn test_mcp_evaluate_construct_omitted_vault_single_pass_default_routing_and_esc
             &json!({ "sequence": "   \\n\\t  " }),
         )
         .expect_err("escaped whitespace must fail closed");
-    assert!(escaped_err.to_string().contains("canonical amino acid"));
+    assert!(
+        escaped_err
+            .to_string()
+            .contains("No amino acid sequence provided"),
+        "expected exact Stage-0 empty-input message, got: {escaped_err}"
+    );
 
     // 7. Single-vault inline MCP GROUP BY cluster exceeding MAX_SORT_WINDOW fails closed before
     //    evaluating WHERE or minting a handle.
@@ -2006,7 +2011,7 @@ fn pr3_mcp_evaluate_construct_parent_and_empty_seq_dms_routing() -> anyhow::Resu
         "pvault_evaluate_construct",
         &json!({
             "parent": "TRYP_BOVIN",
-            "mutations": [format!("V01:{wt3}3{alt3}")],
+            "mutations": [format!("V01={wt3}3{alt3}")],
         }),
     )?;
     assert_eq!(
@@ -2149,7 +2154,7 @@ proptest::proptest! {
                 let pos1 = (i % (wt.len().min(20))) + 1;
                 let from = wt[pos1 - 1] as char;
                 let to = if from == 'A' { 'V' } else { 'A' };
-                muts.push(format!("v{i:03}:{from}{pos1}{to}"));
+                muts.push(format!("v{i:03}={from}{pos1}{to}"));
             }
             serde_json::json!({
                 "parent": "TRYP_BOVIN",
@@ -2224,7 +2229,7 @@ fn regression_mcp_q60_dna_inline_compaction_max_chains_and_tools_list_budget() -
         let pos1 = (i % wt.len().min(20)) + 1;
         let from = wt[pos1 - 1] as char;
         let to = if from == 'G' { 'P' } else { 'G' };
-        muts_128.push(format!("m{i:03}:{from}{pos1}{to}"));
+        muts_128.push(format!("m{i:03}={from}{pos1}{to}"));
     }
     let batch128_res = mcp.call_tool(
         "pvault_evaluate_construct",
@@ -2254,5 +2259,37 @@ fn regression_mcp_q60_dna_inline_compaction_max_chains_and_tools_list_budget() -
         http_bytes < 7_000,
         "HTTP tools/list {http_bytes} B >= 7,000 B"
     );
+
+    // 5. Stage-0 error message propagation on MCP (INV-AUDIT-ADT-TRUST-4): never swallow into generic fallback
+    for (bad_args, expect_substr) in [
+        (
+            serde_json::json!({ "sequence": "Met-Asn-Ile-Phe-Glu-Met-Leu-Arg" }),
+            "3-letter",
+        ),
+        (
+            serde_json::json!({ "sequence": "ENSP00000269305" }),
+            "accession",
+        ),
+        (
+            serde_json::json!({ "sequence": fix.seq_str, "translate_dna": true }),
+            "DNA",
+        ),
+    ] {
+        let err = mcp
+            .call_tool("pvault_evaluate_construct", &bad_args)
+            .expect_err("invalid input must fail closed");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains(
+                "sequence must contain at least one canonical amino acid or valid coding DNA ORF"
+            ),
+            "MCP must propagate exact Stage-0 message instead of generic fallback: {msg}"
+        );
+        assert!(
+            msg.to_ascii_lowercase()
+                .contains(&expect_substr.to_ascii_lowercase()),
+            "expected '{expect_substr}' in Stage-0 error message, got: {msg}"
+        );
+    }
     Ok(())
 }

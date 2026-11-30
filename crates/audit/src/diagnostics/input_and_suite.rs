@@ -24,6 +24,28 @@ use pvault_core::types::ConstructSpan1;
 pub(crate) const EXPLICIT_PARENT_MISMATCH_REMEDIATION: &str = "Verify that the explicit parent matches the submitted construct's protein family (aligned indel-consistent identity must be >= 90.0% for engineered variant ΔE scoring), or omit parent for unanchored auditing.";
 const EXPLICIT_DMS_UNALIGNED_REMEDIATION: &str = "Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).";
 
+/// Closed cardinality ADT for Stage-0 ceiling truncation remediation (`INV-AUDIT-ADT-TRUST-7`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ComplexCardinality {
+    Monomer,
+    Multimer { total_chains: usize },
+}
+
+impl ComplexCardinality {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn truncation_remediation(self) -> &'static str {
+        match self {
+            Self::Monomer => {
+                "Trim or split the sequence into domain-sized constructs of <= 16,384 aa."
+            }
+            Self::Multimer { .. } => {
+                "Split giant hetero-oligomeric assemblies into sub-complexes of <= 16 chains and <= 16,384 aa."
+            }
+        }
+    }
+}
+
 /// Closed Stage-0 FASTA / raw-AA / pre-residue DNA ingress finding emitted strictly via
 /// `crate::diagnostics::input_and_suite` (`INV-AUDIT-WRITEONLY-SINK-1`).
 #[derive(Clone, Debug, PartialEq)]
@@ -605,17 +627,24 @@ fn format_protein_len_header_and_cap_issue(finding: &InputValidationFinding) -> 
         .with_remediation(format!(
             "Assign distinct FASTA headers (e.g. '>{header}_1' and '>{header}_2') to non-identical chains in multi-chain submissions."
         )),
-        InputValidationFinding::AuditInputTruncated { raw_chain_count } => AuditIssueDto::for_complex(
-            AuditIssueSeverity::Warning,
-            cat,
-            AuditIssueCode::AuditInputTruncatedWarn,
-            format!(
-                "Audit input exceeded ceiling ({raw_chain_count} chain(s) submitted; capped at {MAX_AUDIT_CHAINS} chains and {MAX_AUDIT_RESIDUES} total aa)."
-            ),
-        )
-        .with_remediation(
-            "Split giant hetero-oligomeric assemblies into sub-complexes of <= 16 chains and <= 16,384 aa.",
-        ),
+        InputValidationFinding::AuditInputTruncated { raw_chain_count } => {
+            let cardinality = if *raw_chain_count <= 1 {
+                ComplexCardinality::Monomer
+            } else {
+                ComplexCardinality::Multimer {
+                    total_chains: *raw_chain_count,
+                }
+            };
+            AuditIssueDto::for_complex(
+                AuditIssueSeverity::Warning,
+                cat,
+                AuditIssueCode::AuditInputTruncatedWarn,
+                format!(
+                    "Audit input exceeded ceiling ({raw_chain_count} chain(s) submitted; capped at {MAX_AUDIT_CHAINS} chains and {MAX_AUDIT_RESIDUES} total aa)."
+                ),
+            )
+            .with_remediation(cardinality.truncation_remediation())
+        }
         _ => unreachable!("handled by format_input_validation_issue"),
     }
 }

@@ -61,10 +61,67 @@ pub enum ProssRescueAbstention {
     /// Outer-membrane $\beta$-barrel (OMP) carrying lipid-facing transmembrane $\beta$-strands
     /// incompatible with Goldenzweig et al. (2016) soluble cytosolic PROSS surface solubilization.
     OuterMembraneBetaBarrel,
+    /// Integral transmembrane helices retained under Cytosolic intent (`MultiPassTm` or uncropped
+    /// TM-retaining `SinglePassTm`); soluble PROSS/SERp/Cys-scrubbing abstained (`INV-AUDIT-ADT-TRUST-7`).
+    FatalTmTopologyConflict,
     /// Integral membrane intent (`P1-2`): shared `ChainEligibility` abstention across PROSS & `SERp`.
     MembraneIntent,
     /// Non-globular / extended fold authority (`P1-2`): shared `ChainEligibility` abstention across PROSS & `SERp`.
     NonGlobularFold,
+}
+
+/// Closed 1-byte post-crop-aware mutagenic rescue eligibility ADT governing `PROSS`, `SERp`, and
+/// `cys_scrubbed` synthesis (`size_of == 1`, `Option == 1`, `INV-AUDIT-ADT-TRUST-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RescueEligibility {
+    Eligible = 1,
+    AbstainedNotRequested = 2,
+    AbstainedFatalTopologyConflict = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<RescueEligibility>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<RescueEligibility>>() == 1);
+
+impl RescueEligibility {
+    /// Resolves post-crop mutagenic rescue eligibility from `(include_rescue, intent, topology,
+    /// active_crop)`:
+    /// - Under `Cytosolic` intent, vetoes `OuterMembraneBetaBarrel`, `MultiPassTm`, and any
+    ///   `SinglePassTm` whose crop still retains a transmembrane helix.
+    /// - Preserves eligibility when a `SinglePassTm` chain crops cleanly to a 0-TM soluble core.
+    #[inline]
+    #[must_use]
+    pub(crate) fn resolve(
+        include_rescue: bool,
+        intent: ConstructCompartmentIntent,
+        topology: ChainTopologyClass,
+        active_crop: &SolubleCoreCropDto,
+    ) -> Self {
+        if !include_rescue {
+            return Self::AbstainedNotRequested;
+        }
+        if intent == ConstructCompartmentIntent::Cytosolic {
+            let fatal_tm_conflict = match topology {
+                ChainTopologyClass::OuterMembraneBetaBarrel | ChainTopologyClass::MultiPassTm => {
+                    true
+                }
+                ChainTopologyClass::SinglePassTm => {
+                    !active_crop.crop_applied || active_crop.contains_transmembrane_helix()
+                }
+                ChainTopologyClass::Globular => false,
+            };
+            if fatal_tm_conflict {
+                return Self::AbstainedFatalTopologyConflict;
+            }
+        }
+        Self::Eligible
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_eligible(self) -> bool {
+        matches!(self, Self::Eligible)
+    }
 }
 
 /// Shared single-source-of-truth globular rescue eligibility gate governing BOTH `PROSS` and
@@ -100,6 +157,7 @@ impl GlobularRescueEligibility {
 pub(crate) enum SerpRescueAbstention {
     NonGlobularFold,
     MembraneIntent,
+    FatalTmTopologyConflict,
     NoLinked3d,
     ColloidalChargeBlocked,
     ShallowClade { clade_neff: f32, sampled_rows: u16 },
@@ -767,7 +825,7 @@ fn update_max_shallow_depth(max_neff: &mut f32, max_rows: &mut u16, neff: f32, s
 /// Unified `1..=N` rescue context shared across `audit_construct` (`N = 1` & `N >= 2`),
 /// `evaluate_cluster_3d_surface_and_rescue`, and unit tests (`INV-W3-UNIFIED-N1-NGE2-5`).
 pub(crate) struct UnifiedRescueCtx<'a> {
-    pub(crate) include_rescue: bool,
+    pub(crate) rescue_eligibility: RescueEligibility,
     pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) vault_name: Option<&'a str>,
     pub(crate) rescue_caps: (usize, usize),
@@ -1138,6 +1196,34 @@ fn check_unified_pross_abstention(
     None
 }
 
+fn abstained_fatal_topology_tracks(
+    topology_class: ChainTopologyClass,
+) -> (
+    RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
+    RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    Option<RescueReportMeta>,
+) {
+    let (pross_abs, note) = if topology_class.is_outer_membrane_beta_barrel() {
+        (
+            ProssRescueAbstention::OuterMembraneBetaBarrel,
+            "Outer-membrane beta-barrel topology under Cytosolic intent; soluble PROSS/SERp surface solubilization abstained.",
+        )
+    } else {
+        (
+            ProssRescueAbstention::FatalTmTopologyConflict,
+            "Integral transmembrane helices retained under Cytosolic intent; soluble PROSS/SERp surface solubilization abstained.",
+        )
+    };
+    (
+        RescueTrackOutcome::Skipped(pross_abs),
+        RescueTrackOutcome::Skipped(SerpRescueAbstention::FatalTmTopologyConflict),
+        Some(RescueReportMeta {
+            rescue_note: Some(note.to_owned()),
+            pross_rescue_source: None,
+        }),
+    )
+}
+
 /// Canonical single-source-of-truth `1..=N` 3D `PROSS`/`SolubleMPNN` and `SERp` rescue evaluator
 /// (`INV-W3-UNIFIED-N1-NGE2-5`, `INV-S3A-VHH-FR2-2`, `INV-D2-PROSS-COLLOIDAL-GUARD-6`).
 pub(crate) fn evaluate_unified_domains_rescue_tracks(
@@ -1148,12 +1234,18 @@ pub(crate) fn evaluate_unified_domains_rescue_tracks(
     RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     Option<RescueReportMeta>,
 ) {
-    if !ctx.include_rescue {
-        return (
-            RescueTrackOutcome::NotRequested,
-            RescueTrackOutcome::NotRequested,
-            None,
-        );
+    match ctx.rescue_eligibility {
+        RescueEligibility::AbstainedNotRequested => {
+            return (
+                RescueTrackOutcome::NotRequested,
+                RescueTrackOutcome::NotRequested,
+                None,
+            );
+        }
+        RescueEligibility::AbstainedFatalTopologyConflict => {
+            return abstained_fatal_topology_tracks(ctx.topology_class);
+        }
+        RescueEligibility::Eligible => {}
     }
     let mut acc = UnifiedDomainRescueAccumulator::default();
     for (dom, evo) in ctx.evaluated_domains {
@@ -1384,7 +1476,7 @@ fn evaluate_single_domain_rescue_for_test(
     let evaluated = [(domain, evo_view)];
     let (pross_out, serp_out, meta) = evaluate_unified_domains_rescue_tracks(
         &UnifiedRescueCtx {
-            include_rescue: true,
+            rescue_eligibility: RescueEligibility::Eligible,
             intent: ctx_3d.intent,
             vault_name: ctx_3d.active_vault_name,
             rescue_caps: caps,

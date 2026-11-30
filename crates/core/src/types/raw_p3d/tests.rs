@@ -887,6 +887,75 @@ fn test_biolip2_463_artifact_table_invariants() {
 }
 
 #[test]
+fn test_ccd_chemical_role_excludes_standard_d_aa_and_ptms_orthogonally() {
+    // Sortedness and disjointness of the new static .rodata tables
+    assert!(
+        STANDARD_AND_D_AA_CCD_CODES.windows(2).all(|w| w[0] < w[1]),
+        "STANDARD_AND_D_AA_CCD_CODES must be strictly sorted ASCII"
+    );
+    assert!(
+        COVALENT_PTM_CCD_CODES.windows(2).all(|w| w[0] < w[1]),
+        "COVALENT_PTM_CCD_CODES must be strictly sorted ASCII"
+    );
+    for code in STANDARD_AND_D_AA_CCD_CODES {
+        assert!(
+            !code.is_crystallographic_solvent_or_buffer(),
+            "STANDARD_AND_D_AA_CCD_CODES ({code}) must stay orthogonal to BioLiP2 463 artifact table"
+        );
+        assert_eq!(
+            code.chemical_role(),
+            CcdChemicalRole::StandardOrDPolymerMonomer
+        );
+        assert!(code.is_non_biological_hetatm());
+        assert_eq!(code.classify_cofactor(), None);
+        assert_eq!(CofactorCode::from_hetatm_comp_id(code.as_str()), None);
+    }
+    for code in COVALENT_PTM_CCD_CODES {
+        assert!(
+            !code.is_crystallographic_solvent_or_buffer(),
+            "COVALENT_PTM_CCD_CODES ({code}) must stay orthogonal to BioLiP2 463 artifact table"
+        );
+        assert_eq!(
+            code.chemical_role(),
+            CcdChemicalRole::ModifiedPolymerResiduePtm
+        );
+        assert!(code.is_non_biological_hetatm());
+        assert_eq!(code.classify_cofactor(), None);
+        assert_eq!(CofactorCode::from_hetatm_comp_id(code.as_str()), None);
+    }
+    // Specific stress-test regressions (racemic 5JBY D-amino acids, free THR/PRO, GFP CRO, CaM M3L, T4L SME)
+    for excluded in [
+        "DAL", "DAR", "DAS", "DHI", "DLY", "DSN", "DTH", "DTY", "THR", "PRO", "CRO", "M3L", "SME",
+        "KCX", "SEP",
+    ] {
+        let code = CofactorCode::from_ascii_trimmed(excluded).expect("valid");
+        assert!(
+            code.is_non_biological_hetatm(),
+            "{excluded} must be excluded"
+        );
+        assert_eq!(
+            code.classify_cofactor(),
+            None,
+            "{excluded} must classify None"
+        );
+        assert_eq!(CofactorCode::from_hetatm_comp_id(excluded), None);
+    }
+    // Biological ligands including AZI, 2ME, VDO, HEM, ZN, MG remain preserved
+    for bio in ["AZI", "2ME", "VDO", "HEM", "ZN", "MG", "ATP", "FAD", "NAD"] {
+        let code = CofactorCode::from_ascii_trimmed(bio).expect("valid");
+        assert!(
+            !code.is_non_biological_hetatm(),
+            "{bio} must remain biological"
+        );
+        assert!(
+            code.classify_cofactor().is_some(),
+            "{bio} must classify Some"
+        );
+        assert_eq!(CofactorCode::from_hetatm_comp_id(bio), Some(code));
+    }
+}
+
+#[test]
 fn test_cofactor_class_four_way_totality_and_hints() {
     let cases = [
         ("ZN", CofactorClass::ProstheticMetalOrRedox),

@@ -152,6 +152,28 @@ fn is_pfam_id_token(tok: &str) -> bool {
 }
 
 #[inline]
+fn is_ensembl_id_token(tok: &str) -> bool {
+    let base = match tok.split_once('.') {
+        Some((lhs, ver)) => {
+            if ver.is_empty() || !ver.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            lhs
+        }
+        None => tok,
+    };
+    let b = base.as_bytes();
+    if !(15..=21).contains(&b.len()) || !b[..3].eq_ignore_ascii_case(b"ENS") {
+        return false;
+    }
+    let digits_start = b.len() - 11;
+    let kind_byte = b[digits_start - 1].to_ascii_uppercase();
+    matches!(kind_byte, b'G' | b'T' | b'P')
+        && b[3..digits_start - 1].iter().all(u8::is_ascii_alphabetic)
+        && b[digits_start..].iter().all(u8::is_ascii_digit)
+}
+
+#[inline]
 fn is_uniparc_id_token(tok: &str) -> bool {
     let b = tok.as_bytes();
     b.len() >= 10
@@ -252,6 +274,7 @@ fn is_pasted_accession_input(trimmed: &str) -> bool {
     pvault_storage::pdom::is_canonical_uniprot_accession(bare)
         || is_pdb_id_token(bare)
         || is_pfam_id_token(bare)
+        || is_ensembl_id_token(bare)
         || is_underscore_identifier_token(bare)
 }
 
@@ -734,14 +757,42 @@ fn is_three_letter_terminal_cap_or_stop(tok: &str) -> bool {
         || tok.eq_ignore_ascii_case("TER")
 }
 
+fn is_glued_titlecase_three_letter_aa(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 12 || !bytes.len().is_multiple_of(3) {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut matched = 0usize;
+    for chunk in bytes.as_chunks::<3>().0 {
+        if !(chunk[0].is_ascii_uppercase()
+            && chunk[1].is_ascii_lowercase()
+            && chunk[2].is_ascii_lowercase())
+        {
+            return false;
+        }
+        total += 1;
+        if let Ok(tok) = core::str::from_utf8(chunk)
+            && is_canonical_three_letter_aa_token(tok)
+        {
+            matched += 1;
+        }
+    }
+    total >= 4 && matched.saturating_mul(5) >= total.saturating_mul(4)
+}
+
 /// Deterministic fail-closed recognizer for 3-letter IUPAC amino-acid notation (`SYN-2`,
-/// `INV-W1B-2`), e.g. `"Met-Ser-His-His-Trp-Gly"` or `"Ala, Arg, Asn, Asp"`.
+/// `INV-W1B-2`), e.g. `"Met-Ser-His-His-Trp-Gly"`, `"Ala, Arg, Asn, Asp"`, or glued `TitleCase`
+/// `"MetAsnIlePheGluMetLeuArg"`.
 ///
-/// Requires `>= 4` canonical 3-letter amino-acid tokens separated by `-`, `,`, or whitespace,
-/// with every non-empty token having byte length `<= 4` and at least `80%` of non-cap tokens
-/// matching canonical 3-letter codes, preventing false positives on gapped 1-letter alignments
-/// (`"ACDEF---GHIKL"`) or wrapped 1-letter FASTA blocks.
+/// Requires `>= 4` canonical 3-letter amino-acid tokens separated by `-`, `,`, or whitespace (or
+/// strict `TitleCase` 3-byte chunks when glued with no delimiters), with at least `80%` of non-cap
+/// tokens matching canonical 3-letter codes, preventing false positives on gapped 1-letter
+/// alignments (`"ACDEF---GHIKL"`) or wrapped 1-letter FASTA blocks.
 fn is_three_letter_amino_acid_input(trimmed: &str) -> bool {
+    if is_glued_titlecase_three_letter_aa(trimmed) {
+        return true;
+    }
     let mut three_letter_count = 0usize;
     let mut non_cap_count = 0usize;
     for raw_tok in trimmed.split(|c: char| c == '-' || c == ',' || c.is_whitespace()) {
@@ -787,7 +838,7 @@ fn strip_leading_and_inline_comment_lines(normalized: &str) -> String {
     let mut out = String::with_capacity(normalized.len());
     for line in normalized.lines() {
         let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(line);
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
         if !out.is_empty() {
@@ -1201,7 +1252,7 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
         let mut cur_seq = String::new();
         for line in trimmed.lines() {
             let line = pvault_core::epistasis::trim_bom_and_whitespace(line);
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
             if let Some(hdr) = line.strip_prefix('>') {

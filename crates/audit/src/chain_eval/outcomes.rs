@@ -1005,6 +1005,9 @@ pub(crate) enum CladeEvalOutcome {
         aligned_cols: usize,
         aligned_pct_id: f32,
     },
+    /// User-explicit `--cluster-id`/`--family` pin failed the Karlin–Altschul homology admission
+    /// gate against the submitted construct (`INV-AUDIT-ADT-TRUST-3`).
+    UnrelatedExplicitPin(crate::search_seed::ExplicitClusterPinMismatch),
     ShallowClade {
         cluster_homologs: usize,
         aligned_homologs: usize,
@@ -1083,11 +1086,14 @@ impl CladeEvalOutcome {
     #[inline]
     #[must_use]
     pub(crate) fn neff(&self) -> Option<f32> {
-        match *self {
+        match self {
             Self::Audited { neff, .. } | Self::ShallowClade { neff, .. } => {
-                Some(Self::sanitize_aligned_neff(neff))
+                Some(Self::sanitize_aligned_neff(*neff))
             }
-            Self::NoCluster | Self::EmptyWhereFilter | Self::UnalignedMismatch { .. } => None,
+            Self::NoCluster
+            | Self::EmptyWhereFilter
+            | Self::UnalignedMismatch { .. }
+            | Self::UnrelatedExplicitPin(_) => None,
         }
     }
 
@@ -1192,9 +1198,10 @@ impl CladeEvalOutcome {
                 aligned_pct_id: *aligned_pct_id,
                 reason: *reason,
             },
-            Self::NoCluster | Self::EmptyWhereFilter | Self::UnalignedMismatch { .. } => {
-                FitnessEvalOutcome::NotApplicable
-            }
+            Self::NoCluster
+            | Self::EmptyWhereFilter
+            | Self::UnalignedMismatch { .. }
+            | Self::UnrelatedExplicitPin(_) => FitnessEvalOutcome::NotApplicable,
         }
     }
 
@@ -1242,7 +1249,10 @@ impl CladeEvalOutcome {
             } => {
                 *cluster_homologs = (*cluster_homologs).max(vault_homolog_count);
             }
-            Self::NoCluster | Self::EmptyWhereFilter | Self::UnalignedMismatch { .. } => {}
+            Self::NoCluster
+            | Self::EmptyWhereFilter
+            | Self::UnalignedMismatch { .. }
+            | Self::UnrelatedExplicitPin(_) => {}
         }
     }
 
@@ -1253,6 +1263,7 @@ impl CladeEvalOutcome {
             Self::NoCluster
             | Self::EmptyWhereFilter
             | Self::UnalignedMismatch { .. }
+            | Self::UnrelatedExplicitPin(_)
             | Self::ShallowClade { .. } => &[],
         }
     }
@@ -1271,6 +1282,7 @@ impl CladeEvalOutcome {
             Self::NoCluster
             | Self::EmptyWhereFilter
             | Self::UnalignedMismatch { .. }
+            | Self::UnrelatedExplicitPin(_)
             | Self::ShallowClade { .. } => None,
         }
     }

@@ -259,6 +259,13 @@ impl DiagnosticSink {
         &self.emissions
     }
 
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.emissions.len()
+    }
+
     /// Consuming merge of another write-only [`DiagnosticSink`] preserving monotonic status.
     pub(crate) fn extend_from_sink(&mut self, other: Self) {
         self.preflight_status =
@@ -290,6 +297,18 @@ impl DiagnosticSink {
 
     #[inline]
     pub(in crate::diagnostics) fn emit_issue(&mut self, issue: AuditIssueDto) {
+        let is_duplicate = self.emissions.iter().any(|existing| {
+            existing.as_issue().is_some_and(|prev| {
+                prev.chain_id == issue.chain_id
+                    && prev.code == issue.code
+                    && prev.span == issue.span
+                    && (issue.code == super::codes::AuditIssueCode::UnauditedUnalignedSegment
+                        || (issue.span.is_some() && prev.message == issue.message))
+            })
+        });
+        if is_duplicate {
+            return;
+        }
         self.preflight_status = merge_preflight_status(
             self.preflight_status,
             severity_to_preflight_status(issue.severity),

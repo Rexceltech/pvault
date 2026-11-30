@@ -15,8 +15,9 @@ mod biolip2;
 mod pfam_cofactors;
 pub use self::biolip2::{
     BIOLIP2_ARTIFACT_CODES, BIOLIP2_BIOLOGICAL_RESCUE_CODES, COVALENT_GLYCAN_CCD_CODES,
-    CofactorClass, ENDOGENOUS_SUBSTRATE_CCD_CODES, POLYMER_TERMINAL_CAP_CCD_CODES,
-    WATER_AND_UNKNOWN_CCD_CODES, classify_cofactor_hint,
+    COVALENT_PTM_CCD_CODES, CcdChemicalRole, CofactorClass, ENDOGENOUS_SUBSTRATE_CCD_CODES,
+    POLYMER_TERMINAL_CAP_CCD_CODES, STANDARD_AND_D_AA_CCD_CODES, WATER_AND_UNKNOWN_CCD_CODES,
+    classify_cofactor_hint,
 };
 pub use self::pfam_cofactors::{
     CofactorEvidenceClass, PFAM_CYTOCHROME_C_FAMILIES, PFAM_OBLIGATE_COFACTOR_FAMILIES,
@@ -646,13 +647,88 @@ impl CofactorCode {
         POLYMER_TERMINAL_CAP_CCD_CODES.binary_search(self).is_ok()
     }
 
+    /// Returns `true` if this component code is a standard free L-amino acid or canonical D-amino
+    /// acid monomer (`INV-AUDIT-ADT-TRUST-8`).
+    #[inline]
+    #[must_use]
+    pub fn is_standard_or_d_amino_acid(&self) -> bool {
+        STANDARD_AND_D_AA_CCD_CODES.binary_search(self).is_ok()
+    }
+
+    /// Returns `true` if this component code is a canonical covalent polymer PTM or autocatalytic
+    /// chromophore (`CRO`, `M3L`, `SME`, `SEP`, `TPO`, `PTR`, `KCX`, etc.; `INV-AUDIT-ADT-TRUST-8`).
+    #[inline]
+    #[must_use]
+    pub fn is_covalent_polymer_ptm(&self) -> bool {
+        COVALENT_PTM_CCD_CODES.binary_search(self).is_ok()
+    }
+
+    /// Classifies this component code into its closed 1-byte [`CcdChemicalRole`]
+    /// (`INV-AUDIT-ADT-TRUST-8`), serving as the single source of truth for
+    /// [`Self::is_non_biological_hetatm`], [`Self::from_hetatm_comp_id`], and
+    /// [`Self::classify_cofactor`].
+    #[inline]
+    #[must_use]
+    pub fn chemical_role(&self) -> CcdChemicalRole {
+        if self.is_crystallographic_solvent_or_buffer() {
+            CcdChemicalRole::ArtifactOrSolvent
+        } else if self.is_polymer_terminal_cap() {
+            CcdChemicalRole::PolymerTerminalCap
+        } else if self.is_standard_or_d_amino_acid() {
+            CcdChemicalRole::StandardOrDPolymerMonomer
+        } else if self.is_covalent_polymer_ptm() {
+            CcdChemicalRole::ModifiedPolymerResiduePtm
+        } else if self.is_biological_cofactor_or_substrate() {
+            CcdChemicalRole::BiologicalCofactor
+        } else {
+            CcdChemicalRole::ExogenousLigand
+        }
+    }
+
+    #[inline]
+    fn is_biological_cofactor_or_substrate(self) -> bool {
+        self.is_polynuclear_fe_s_cluster()
+            || self.is_porphyrin_heme()
+            || self.is_structural_transition_metal()
+            || self.is_catalytic_alkaline_earth_cation()
+            || matches!(
+                self.as_str(),
+                "BCL"
+                    | "CLA"
+                    | "B12"
+                    | "CNC"
+                    | "COB"
+                    | "FAD"
+                    | "FMN"
+                    | "PLP"
+                    | "PMP"
+                    | "BTN"
+                    | "TPP"
+                    | "TDP"
+                    | "PQQ"
+                    | "MGD"
+                    | "MCD"
+                    | "MCN"
+                    | "F42"
+                    | "H4B"
+                    | "THB"
+                    | "PNS"
+                    | "GDP"
+                    | "GTP"
+                    | "GNP"
+                    | "GSP"
+                    | "GCP"
+            )
+            || ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(&self).is_ok()
+    }
+
     /// Returns `true` if this component code is excluded from biological cofactors/ligands at
-    /// ingest and runtime (`is_crystallographic_solvent_or_buffer() || is_polymer_terminal_cap()`,
-    /// `INV-W1B-COFACTOR-MOTIF-7`).
+    /// ingest and runtime (`self.chemical_role().is_excluded_hetatm()`,
+    /// `INV-W1B-COFACTOR-MOTIF-7`, `INV-AUDIT-ADT-TRUST-8`).
     #[inline]
     #[must_use]
     pub fn is_non_biological_hetatm(&self) -> bool {
-        self.is_crystallographic_solvent_or_buffer() || self.is_polymer_terminal_cap()
+        self.chemical_role().is_excluded_hetatm()
     }
 
     /// Returns the trimmed UTF-8 string view of the cofactor code.

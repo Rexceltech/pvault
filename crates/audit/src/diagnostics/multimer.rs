@@ -612,3 +612,73 @@ pub(crate) fn emit_pdb_novelty_and_assembly_diagnostics(
         sink,
     );
 }
+
+/// Minimum 1D sequence identity (`80%`) on both subunits required for a shared PDB assembly to
+/// qualify as a verified membrane co-complex bridging a soluble accessory partner to a TM-positive
+/// subunit (`INV-AUDIT-ADT-TRUST-7`).
+const VERIFIED_MEMBRANE_COCOMPLEX_MIN_PCT_ID: u8 = 80;
+
+/// Emits deferred multimer `NO_TM_IN_MEMBRANE_INTENT` warnings post-Stage-3 and strictly BEFORE
+/// `dedup_all_reconciled_post_crop_diagnostics` (`INV-AUDIT-ADT-TRUST-7`), purely suppressing the
+/// warning on a 0-TM soluble chain when a verified PDB co-complex (`pct_id_1d >= 80%` on both
+/// subunits) bridges it to at least one TM-positive partner in the same request (e.g., `HLA-A` +
+/// `B2M`), guaranteeing 100% chain-order permutation invariance and strict `post_crop` parity.
+pub(crate) fn emit_complex_membrane_intent_diagnostics(
+    summaries: &[crate::ChainEvaluatedSummary],
+    stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
+    shared_pdb_assemblies: &[SharedPdbAssemblyDto],
+    cropped_chain_ids: &[u32],
+    policy: super::AuditPolicyContext,
+    raw_sink: &mut DiagnosticSink,
+    pre_dedup_post_crop_sink: &mut DiagnosticSink,
+) {
+    if policy.intent != pvault_core::biophysics::ConstructCompartmentIntent::Membrane
+        || !stoichiometry.is_multimer()
+    {
+        return;
+    }
+    let is_tm_positive = |cid: u32| -> bool {
+        summaries
+            .iter()
+            .find(|s| s.chain_id == cid)
+            .is_some_and(|s| s.biology.topology != crate::chain_eval::ChainTopologyClass::Globular)
+    };
+    for raw_summary in summaries {
+        let crate::EvaluatedChainRef::Unique(summary) = raw_summary.as_evaluated_ref() else {
+            continue;
+        };
+        if summary.biology.topology != crate::chain_eval::ChainTopologyClass::Globular {
+            continue;
+        }
+        let bridged_to_tm_partner = shared_pdb_assemblies.iter().any(|asm| {
+            let mut has_self = false;
+            let mut has_tm_partner = false;
+            for m in &asm.subunit_mappings {
+                if m.pct_id_1d < VERIFIED_MEMBRANE_COCOMPLEX_MIN_PCT_ID {
+                    continue;
+                }
+                let canonical_cid = summaries
+                    .iter()
+                    .find(|s| s.chain_id == m.query_chain_id)
+                    .map_or(m.query_chain_id, |s| {
+                        s.identical_to_chain_id.unwrap_or(s.chain_id)
+                    });
+                if canonical_cid == summary.chain_id {
+                    has_self = true;
+                } else if is_tm_positive(canonical_cid) {
+                    has_tm_partner = true;
+                }
+            }
+            has_self && has_tm_partner
+        });
+        if bridged_to_tm_partner {
+            continue;
+        }
+        let issue =
+            super::one_d_and_topology::build_no_tm_in_membrane_intent_issue(summary.chain_id);
+        if cropped_chain_ids.contains(&summary.chain_id) {
+            pre_dedup_post_crop_sink.emit_issue(issue.clone());
+        }
+        raw_sink.emit_issue(issue);
+    }
+}
