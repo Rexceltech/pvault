@@ -238,6 +238,9 @@ pub struct DnaOptimizationResultDto {
     /// Exact total number of glass-box codon edits/hazards (preserved even when `edits[]` is spilled).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub edits_total_count: u32,
+    /// Compact category summary populated when verbose `edits[]` is cleared inline to retain `optimized_dna` (`INV-5.1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edits: Vec<DnaEditSpanDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1848,6 +1851,7 @@ pub fn optimize_coding_dna(
         before_qc,
         after_qc,
         edits_total_count,
+        edits_summary: None,
         edits,
         forward_primer,
         reverse_primer,

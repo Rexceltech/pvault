@@ -16,7 +16,7 @@
 
 use super::chain_eval::holo_propagate::VettedCofactorContactsBuf;
 use super::chain_eval::outcomes::{
-    CropAbstentionReason, CropDecision, CropReason, DomainCompleteness,
+    CropAbstentionKind, CropAbstentionReason, CropDecision, CropReason, DomainCompleteness,
 };
 use super::chain_eval::{ChainTopologyClass, PrecomputedChainSpine};
 use super::domak_3d::{Domak3dInput, evaluate_domain_completeness_domak_3d};
@@ -44,7 +44,7 @@ use std::borrow::Cow;
 const MIN_TRIM_PER_TERMINUS_AA: u16 = 15;
 const MIN_FOLDED_CORE_AA: usize = 30;
 const MIN_CLAMPED_PREDICTED_SP_LEN: u16 = 15;
-const MIN_MULTIPASS_SOLUBLE_FRAGMENT_FOLDED_AA: usize = 40;
+const MIN_MULTIPASS_SOLUBLE_FRAGMENT_FOLDED_AA: usize = 60;
 const MAX_MULTIPASS_SOLUBLE_FRAGMENT_HYDRO_19: f32 = 1.6;
 const NOMINAL_LOOP_CUSHION_AA: u16 = 6;
 const MIN_LOOP_CUSHION_AA: u16 = 4;
@@ -53,6 +53,33 @@ const MICRO_SNAP_RADIUS_AA: u16 = 3;
 const MAX_UNMODELED_OVERHANG_AA: usize = 10;
 const TERMINAL_IDR_BOUNDARY_MARGIN_AA: u16 = 10;
 const MIN_MSA_ANCHOR_NEFF: f32 = 30.0;
+
+/// Packed 1-byte per-residue 3D structural/disorder bitflags consolidating the 6 parallel
+/// `Vec<bool>` masks previously allocated in [`PreparedCrop3dSurface`] (`INV-AUDIT-STAGE-SSOT-6`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct Residue3dFlags(u8);
+
+const _: () = assert!(core::mem::size_of::<Residue3dFlags>() == 1);
+
+impl Residue3dFlags {
+    const DISORDER_MODELED: u8 = 1 << 0;
+    const ANY_TRACK_MODELED: u8 = 1 << 1;
+    const MOBILE_3D: u8 = 1 << 2;
+    const FOLDED_3D: u8 = 1 << 3;
+    const STRUCTURED_3D: u8 = 1 << 4;
+    const CONFIRMED_DISORDER: u8 = 1 << 5;
+    const COFACTOR_POCKET: u8 = 1 << 6;
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+}
 
 #[inline]
 fn has_native_sp_at_pos1(crop: &SolubleCoreCropDto, span: ConstructSpan1) -> bool {
@@ -114,12 +141,12 @@ fn longest_terminal_idr_span(
 pub(crate) fn resolve_intent_crop_decision(
     crop: &SolubleCoreCropDto,
     intent: ConstructCompartmentIntent,
-    abstention_reason: Option<&str>,
+    abstention: Option<(CropAbstentionKind, &str)>,
     active_bio_window: Option<ConstructSpan1>,
 ) -> CropDecision {
-    if let Some(reason) = abstention_reason {
+    if let Some((kind, reason)) = abstention {
         let terminal_span = longest_terminal_idr_span(crop, active_bio_window);
-        return CropDecision::abstained(CropAbstentionReason::new(reason, terminal_span));
+        return CropDecision::abstained(CropAbstentionReason::new(kind, reason, terminal_span));
     }
     match CropDecision::from_crop_dto(crop, None) {
         CropDecision::Recommended { span, reason, .. } => {
@@ -169,26 +196,6 @@ pub(crate) fn crop_decision_variant_span(decision: &CropDecision) -> Option<Cons
             ..
         } => None,
     }
-}
-
-/// Single-source-of-truth predicate identifying unpartitionable multi-pass transmembrane chains
-/// audited under `Cytosolic` intent (`INV-W2A-MULTIPASS-HINT-HYGIENE-5`).
-///
-/// Shared across `diagnostics_view.rs` (setting `ChainViabilityDto::protein_sol_score = None`),
-/// `diagnostics/one_d_and_topology.rs` (`CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED` &
-/// `TM_IN_CYTOSOLIC` `switch_intent -> membrane`), and `diagnostics/surface_and_evolution.rs`.
-#[inline]
-#[must_use]
-pub(crate) fn is_unpartitionable_multipass_tm_in_cytosolic(
-    intent: ConstructCompartmentIntent,
-    tm_helices: u8,
-    crop: &SolubleCoreCropDto,
-    crop_decision: &CropDecision,
-) -> bool {
-    intent == ConstructCompartmentIntent::Cytosolic
-        && tm_helices >= 2
-        && (crop_decision_variant_span(crop_decision).is_none()
-            || crop.contains_transmembrane_helix())
 }
 
 #[inline]
@@ -246,10 +253,10 @@ pub(crate) fn evaluate_predicted_sp_clamp(
     let raw_end = raw_cleavage_pos.get();
     let mut max_sp_end = u16::MAX;
     for dom in pdom_spans {
-        if dom.span[0] == 1 && dom.span[1] >= seq_len {
+        if dom.span.start_1based() == 1 && dom.span.end_1based() >= seq_len {
             continue;
         }
-        max_sp_end = max_sp_end.min(dom.span[0].saturating_sub(1));
+        max_sp_end = max_sp_end.min(dom.span.start_1based().saturating_sub(1));
     }
     for anchor in anchors {
         if anchor.kind == CoreAnchorKind::DisulfideBridge {
@@ -438,7 +445,7 @@ fn reset_rejected_soluble_core_crop(
 /// Output of 4-layer 3D/MSA soluble-core cropping and Two-Branch 3D disorder authority.
 pub(super) struct FourLayerCropOutcome {
     pub(super) crop: SolubleCoreCropDto,
-    pub(super) abstention_reason: Option<Cow<'static, str>>,
+    pub(super) abstention: Option<(CropAbstentionKind, Cow<'static, str>)>,
     pub(super) fold_authority: Option<GlobularFoldAuthority>,
 }
 
@@ -566,18 +573,27 @@ impl TerminusCropRejection {
         }
     }
 
-    fn into_abstention_reason(self) -> Cow<'static, str> {
+    fn into_abstention(self) -> (CropAbstentionKind, Cow<'static, str>) {
         match self {
-            Self::MsaConservedMotifAnchor { span } => Cow::Owned(format!(
-                "Candidate 1D terminal IDR contains an evolutionarily conserved MSA anchor (aa {}..={}); auto-cropping abstained to preserve putative functional motif.",
-                span.start_1based(),
-                span.end_1based(),
-            )),
-            Self::Moderate3dConfidenceOverhang => Cow::Borrowed(
-                "Candidate 1D terminal IDR retains moderate 3D structural confidence (< 70% mobile overhang residues); auto-cropping abstained.",
+            Self::MsaConservedMotifAnchor { span } => (
+                CropAbstentionKind::MsaConservedMotifAnchor,
+                Cow::Owned(format!(
+                    "Candidate 1D terminal IDR contains an evolutionarily conserved MSA anchor (aa {}..={}); auto-cropping abstained to preserve putative functional motif.",
+                    span.start_1based(),
+                    span.end_1based(),
+                )),
             ),
-            Self::CoreAnchorWithinMinTrim => Cow::Borrowed(
-                "3D structural core anchors extend within < 15 aa of the construct terminus (after loop cushion); auto-cropping abstained.",
+            Self::Moderate3dConfidenceOverhang => (
+                CropAbstentionKind::Moderate3dConfidenceOverhang,
+                Cow::Borrowed(
+                    "Candidate 1D terminal IDR retains moderate 3D structural confidence (< 70% mobile overhang residues); auto-cropping abstained.",
+                ),
+            ),
+            Self::CoreAnchorWithinMinTrim => (
+                CropAbstentionKind::CoreAnchorWithinMinTrim,
+                Cow::Borrowed(
+                    "3D structural core anchors extend within < 15 aa of the construct terminus (after loop cushion); auto-cropping abstained.",
+                ),
             ),
         }
     }
@@ -865,18 +881,14 @@ fn resolve_spine_disorder_track<'a>(
 
 /// Lockstep construct-frame 3D crop surface built once from either a single-template
 /// [`DisorderTemplateTrack`] (`N = 1`) or `N >= 2` Stage-3.1 composite [`AdmittedDomainTemplate`]
-/// domains (`RW-6`, `INV-W3-RW6-STAGE3-ORDER-4`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
+/// domains (`RW-6`, `INV-W3-RW6-STAGE3-ORDER-4`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`,
+/// `INV-AUDIT-STAGE-SSOT-6`), packed into a single contiguous `Vec<Residue3dFlags>` (`1 B/res`).
 struct PreparedCrop3dSurface {
     has_any_annotated_track: bool,
     fold_authority: GlobularFoldAuthority,
-    disorder_modeled_mask: Vec<bool>,
-    is_3d_mobile_mask: Vec<bool>,
-    folded_3d_mask: Vec<bool>,
-    is_3d_structured: Vec<bool>,
-    confirmed_mask: Vec<bool>,
-    /// Populated ONLY on composite (`N >= 2`) chains from Stage-3.1 per-domain `WindowHoloVetting`
-    /// so superseded `spine.cofactor_pocket_mask` never leaks into Layer 2.
-    composite_cofactor_pocket_mask: Option<Vec<bool>>,
+    flags: Vec<Residue3dFlags>,
+    /// `true` on composite (`N >= 2`) chains where `Residue3dFlags::COFACTOR_POCKET` comes from
+    /// Stage-3.1 per-domain `WindowHoloVetting` and supersedes `spine.cofactor_pocket_mask`.
     is_composite: bool,
 }
 
@@ -899,26 +911,25 @@ fn disorder_track_for_admitted_domain<'a>(
     }
 }
 
-fn populate_single_track_modeled_and_mobile(
+fn populate_single_track_flags(
     track: DisorderTemplateTrack<'_>,
     disorder_ctx: &Prepared3dDisorderContext,
     seq_len: usize,
-) -> (bool, Vec<bool>, Vec<bool>, Vec<bool>) {
+) -> (bool, Vec<Residue3dFlags>) {
     let p3d_ctx = track.disorder_p3d;
     let proj = track.disorder_proj;
     let atoms_len = p3d_ctx.atoms0.len();
     let quality = p3d_ctx.quality_track();
     let annotated = !matches!(quality, PerResidue3dQuality::Unannotated);
-    let mut modeled = vec![false; seq_len];
-    let mut mobile = vec![false; seq_len];
+    let mut flags = vec![Residue3dFlags::default(); seq_len];
     if annotated {
-        for q0 in 0..seq_len {
+        for (q0, slot) in flags.iter_mut().enumerate() {
             if let Some(a_idx) = proj.construct_to_atom_usize(q0)
                 && a_idx < atoms_len
             {
-                modeled[q0] = true;
+                slot.set(Residue3dFlags::DISORDER_MODELED);
                 if quality.is_mobile_or_disordered_at(disorder_ctx.exp_z.as_deref(), a_idx) {
-                    mobile[q0] = true;
+                    slot.set(Residue3dFlags::MOBILE_3D);
                 }
             }
         }
@@ -938,7 +949,12 @@ fn populate_single_track_modeled_and_mobile(
             &mut folded_3d_bool,
         );
     }
-    (annotated, modeled, mobile, folded_3d_bool.into_vec())
+    for (slot, &is_folded) in flags.iter_mut().zip(folded_3d_bool.as_bool_slice()) {
+        if is_folded {
+            slot.set(Residue3dFlags::FOLDED_3D);
+        }
+    }
+    (annotated, flags)
 }
 
 fn prepare_single_track_crop_surface(
@@ -948,8 +964,8 @@ fn prepare_single_track_crop_surface(
 ) -> PreparedCrop3dSurface {
     let seq_len = input.construct_slice.residues().len();
     let disorder_ctx = Prepared3dDisorderContext::build_reconciled(track);
-    let (has_any_annotated_track, disorder_modeled_mask, is_3d_mobile_mask, folded_3d_mask) =
-        populate_single_track_modeled_and_mobile(track, &disorder_ctx, seq_len);
+    let (has_any_annotated_track, mut flags) =
+        populate_single_track_flags(track, &disorder_ctx, seq_len);
     let is_3d_structured = build_3d_structured_mask_with_ctx(
         seq_len,
         track,
@@ -975,15 +991,22 @@ fn prepare_single_track_crop_surface(
         is_3d_structured: &is_3d_structured,
         domain_context: None,
     });
+    for ((slot, &st), &cf) in flags
+        .iter_mut()
+        .zip(is_3d_structured.iter())
+        .zip(confirmed_mask.iter())
+    {
+        if st {
+            slot.set(Residue3dFlags::STRUCTURED_3D);
+        }
+        if cf {
+            slot.set(Residue3dFlags::CONFIRMED_DISORDER);
+        }
+    }
     PreparedCrop3dSurface {
         has_any_annotated_track,
         fold_authority: disorder_ctx.fold_authority,
-        disorder_modeled_mask,
-        is_3d_mobile_mask,
-        folded_3d_mask,
-        is_3d_structured,
-        confirmed_mask,
-        composite_cofactor_pocket_mask: None,
+        flags,
         is_composite: false,
     }
 }
@@ -991,11 +1014,7 @@ fn prepare_single_track_crop_surface(
 struct Composite3dMaskAccumulator {
     has_any_annotated_track: bool,
     any_globular_compact: bool,
-    disorder_modeled_mask: Vec<bool>,
-    any_track_modeled_mask: Vec<bool>,
-    is_3d_mobile_mask: Vec<bool>,
-    folded_3d_mask: Vec<bool>,
-    is_3d_structured: Vec<bool>,
+    flags: Vec<Residue3dFlags>,
     per_dom_ctxs: Vec<Prepared3dDisorderContext>,
 }
 
@@ -1006,11 +1025,7 @@ fn accumulate_composite_domain_3d_masks(
     let mut acc = Composite3dMaskAccumulator {
         has_any_annotated_track: false,
         any_globular_compact: false,
-        disorder_modeled_mask: vec![false; seq_len],
-        any_track_modeled_mask: vec![false; seq_len],
-        is_3d_mobile_mask: vec![false; seq_len],
-        folded_3d_mask: vec![false; seq_len],
-        is_3d_structured: vec![false; seq_len],
+        flags: vec![Residue3dFlags::default(); seq_len],
         per_dom_ctxs: Vec::with_capacity(admitted_domains.len()),
     };
     for dom in admitted_domains {
@@ -1019,26 +1034,24 @@ fn accumulate_composite_domain_3d_masks(
         let dom_ctx = Prepared3dDisorderContext::build_reconciled(dom_track);
         acc.any_globular_compact |=
             dom_ctx.fold_authority == GlobularFoldAuthority::GlobularCompact;
-        let (dom_annotated, dom_modeled, dom_mobile, dom_folded) =
-            populate_single_track_modeled_and_mobile(dom_track, &dom_ctx, dom_len);
+        let (dom_annotated, dom_flags) = populate_single_track_flags(dom_track, &dom_ctx, dom_len);
         acc.has_any_annotated_track |= dom_annotated;
-        dom.residue_map
-            .scatter_local_mask_to_construct(&dom_modeled, &mut acc.disorder_modeled_mask);
-        dom.residue_map
-            .scatter_local_mask_to_construct(&dom_mobile, &mut acc.is_3d_mobile_mask);
-        dom.residue_map
-            .scatter_local_mask_to_construct(&dom_folded, &mut acc.folded_3d_mask);
-        for local_q0 in 0..dom_len {
-            if dom_track.is_construct_pos_modeled(local_q0)
-                && let Some(q0) = dom.residue_map.local_to_construct0(local_q0)
-                && let Some(slot) = acc.any_track_modeled_mask.get_mut(q0)
-            {
-                *slot = true;
+        let dom_struct = build_3d_structured_mask_with_ctx(dom_len, dom_track, &dom_ctx, &[], None);
+        for (local_q0, flag) in dom_flags.iter().enumerate().take(dom_len) {
+            let Some(q0) = dom.residue_map.local_to_construct0(local_q0) else {
+                continue;
+            };
+            let Some(dst) = acc.flags.get_mut(q0) else {
+                continue;
+            };
+            dst.set(flag.0);
+            if dom_track.is_construct_pos_modeled(local_q0) {
+                dst.set(Residue3dFlags::ANY_TRACK_MODELED);
+            }
+            if dom_struct.get(local_q0).copied().unwrap_or(false) {
+                dst.set(Residue3dFlags::STRUCTURED_3D);
             }
         }
-        let dom_struct = build_3d_structured_mask_with_ctx(dom_len, dom_track, &dom_ctx, &[], None);
-        dom.residue_map
-            .scatter_local_mask_to_construct(&dom_struct, &mut acc.is_3d_structured);
         acc.per_dom_ctxs.push(dom_ctx);
     }
     acc
@@ -1087,18 +1100,21 @@ fn prepare_composite_3d_crop_surface(
     crop: &mut SolubleCoreCropDto,
 ) -> PreparedCrop3dSurface {
     let seq_len = input.construct_slice.residues().len();
-    let mut composite_cofactor_pocket_mask = vec![false; seq_len];
+    let mut acc = accumulate_composite_domain_3d_masks(input.admitted_domains, seq_len);
     let mut composite_vetted_contacts = VettedCofactorContactsBuf::empty();
     for dom in input.admitted_domains {
         if let Some(holo) = dom.holo.as_ref() {
-            dom.residue_map.scatter_local_mask_to_construct(
-                &holo.local_cofactor_pocket_mask,
-                &mut composite_cofactor_pocket_mask,
-            );
+            for (local_q0, &in_pocket) in holo.local_cofactor_pocket_mask.iter().enumerate() {
+                if in_pocket
+                    && let Some(q0) = dom.residue_map.local_to_construct0(local_q0)
+                    && let Some(slot) = acc.flags.get_mut(q0)
+                {
+                    slot.set(Residue3dFlags::COFACTOR_POCKET);
+                }
+            }
             composite_vetted_contacts.merge_from(&holo.construct_vetted_contacts);
         }
     }
-    let mut acc = accumulate_composite_domain_3d_masks(input.admitted_domains, seq_len);
 
     // Union Stage-3.1 per-domain vetted cofactor contacts + multimer interchain contacts in
     // construct frame (strictly excluding superseded `spine.core.anchors` and
@@ -1108,15 +1124,9 @@ fn prepare_composite_3d_crop_surface(
         if q_idx < seq_len {
             let lo = q_idx.saturating_sub(2);
             let hi = (q_idx + 3).min(seq_len);
-            for (k, slot) in acc
-                .is_3d_structured
-                .iter_mut()
-                .enumerate()
-                .take(hi)
-                .skip(lo)
-            {
-                if acc.any_track_modeled_mask[k] {
-                    *slot = true;
+            for slot in &mut acc.flags[lo..hi] {
+                if slot.has(Residue3dFlags::ANY_TRACK_MODELED) {
+                    slot.set(Residue3dFlags::STRUCTURED_3D);
                 }
             }
         }
@@ -1129,18 +1139,23 @@ fn prepare_composite_3d_crop_surface(
         .enumerate()
         .take(seq_len)
     {
-        if in_ic && acc.any_track_modeled_mask[q_idx] {
-            acc.is_3d_structured[q_idx] = true;
+        if in_ic && acc.flags[q_idx].has(Residue3dFlags::ANY_TRACK_MODELED) {
+            acc.flags[q_idx].set(Residue3dFlags::STRUCTURED_3D);
         }
     }
 
-    if acc.is_3d_structured.iter().any(|&b| b)
+    let is_3d_structured: Vec<bool> = acc
+        .flags
+        .iter()
+        .map(|f| f.has(Residue3dFlags::STRUCTURED_3D))
+        .collect();
+    if is_3d_structured.iter().any(|&b| b)
         && crop
             .topology_spans
             .iter()
             .any(|s| s.kind == TopologySpanKind::LowComplexityIdr)
     {
-        retain_unrefuted_idr_subspans(&mut crop.topology_spans, &acc.is_3d_structured, seq_len);
+        retain_unrefuted_idr_subspans(&mut crop.topology_spans, &is_3d_structured, seq_len);
     }
 
     let construct_excluded = build_3d_disorder_anchor_exclude_mask(
@@ -1155,9 +1170,14 @@ fn prepare_composite_3d_crop_surface(
         &acc.per_dom_ctxs,
         crop,
         &construct_excluded,
-        &acc.is_3d_structured,
+        &is_3d_structured,
         seq_len,
     );
+    for (slot, &cf) in acc.flags.iter_mut().zip(confirmed_mask.iter()) {
+        if cf {
+            slot.set(Residue3dFlags::CONFIRMED_DISORDER);
+        }
+    }
 
     PreparedCrop3dSurface {
         has_any_annotated_track: acc.has_any_annotated_track,
@@ -1166,21 +1186,15 @@ fn prepare_composite_3d_crop_surface(
         } else {
             GlobularFoldAuthority::NonGlobularExtended
         },
-        disorder_modeled_mask: acc.disorder_modeled_mask,
-        is_3d_mobile_mask: acc.is_3d_mobile_mask,
-        folded_3d_mask: acc.folded_3d_mask,
-        is_3d_structured: acc.is_3d_structured,
-        confirmed_mask,
-        composite_cofactor_pocket_mask: Some(composite_cofactor_pocket_mask),
+        flags: acc.flags,
         is_composite: true,
     }
 }
 
-fn is_multipass_residual_fragment_soluble_core_with_masks(
+fn is_multipass_residual_fragment_soluble_core(
     construct_slice: PolypeptideSlice<'_>,
     crop: &SolubleCoreCropDto,
-    annotated_modeled_mask: Option<&[bool]>,
-    is_3d_structured: Option<&[bool]>,
+    prepared: Option<&PreparedCrop3dSurface>,
 ) -> bool {
     let Some(rec_span) = crop.recommended_span else {
         return false;
@@ -1215,14 +1229,18 @@ fn is_multipass_residual_fragment_soluble_core_with_masks(
     if non_idr_count < MIN_MULTIPASS_SOLUBLE_FRAGMENT_FOLDED_AA {
         return false;
     }
-    if let (Some(modeled_mask), Some(struct_mask)) = (annotated_modeled_mask, is_3d_structured) {
-        let mapped_annotated = modeled_mask
-            .get(s0..e0)
-            .map_or(0, |sl| sl.iter().filter(|&&b| b).count());
+    if let Some(prep) = prepared.filter(|p| p.has_any_annotated_track)
+        && let Some(slice) = prep.flags.get(s0..e0)
+    {
+        let mapped_annotated = slice
+            .iter()
+            .filter(|f| f.has(Residue3dFlags::DISORDER_MODELED))
+            .count();
         if mapped_annotated.saturating_mul(2) >= frag_len {
-            let structured_3d = struct_mask
-                .get(s0..e0)
-                .map_or(0, |sl| sl.iter().filter(|&&b| b).count());
+            let structured_3d = slice
+                .iter()
+                .filter(|f| f.has(Residue3dFlags::STRUCTURED_3D))
+                .count();
             if structured_3d < MIN_MULTIPASS_SOLUBLE_FRAGMENT_FOLDED_AA {
                 return false;
             }
@@ -1235,9 +1253,12 @@ fn evaluate_4layer_crop_core_decision(
     input: &FourLayerCropInput<'_>,
     prepared: Option<&PreparedCrop3dSurface>,
     crop: &mut SolubleCoreCropDto,
-) -> Option<Cow<'static, str>> {
+) -> Option<(CropAbstentionKind, Cow<'static, str>)> {
     if let Some(pre_reason) = input.pre_abstention_reason {
-        return Some(Cow::Borrowed(pre_reason.as_message()));
+        return Some((
+            CropAbstentionKind::Type1LacksIntracellularCore,
+            Cow::Borrowed(pre_reason.as_message()),
+        ));
     }
     let full_poly = input.construct_slice;
     if (input.intent != ConstructCompartmentIntent::Membrane && crop.contains_transmembrane_helix())
@@ -1245,21 +1266,18 @@ fn evaluate_4layer_crop_core_decision(
     {
         return None;
     }
-    let confirmed_mask = prepared.map(|p| p.confirmed_mask.as_slice());
-    let win = resolve_bio_target_window(
-        full_poly,
-        input.cargo_cleavage_profile,
-        crop,
-        confirmed_mask,
-    )?;
+    let surface_flags = prepared.map(|p| p.flags.as_slice());
+    let win =
+        resolve_bio_target_window(full_poly, input.cargo_cleavage_profile, crop, surface_flags)?;
     if let Some(prep) = prepared {
         evaluate_4layer_3d_crop_with_surface(input, crop, prep, &win)
     } else {
-        (!has_effective_crop(crop, input.intent) && win.has_1d_terminal_idr()).then_some(
+        (!has_effective_crop(crop, input.intent) && win.has_1d_terminal_idr()).then_some((
+            CropAbstentionKind::NoLinked3d,
             Cow::Borrowed(
                 "No linked .p3d 3D structure resolved; terminal IDR auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
             ),
-        )
+        ))
     }
 }
 
@@ -1280,7 +1298,6 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     } else {
         single_track_opt.map(|track| prepare_single_track_crop_surface(input, track, &mut crop))
     };
-    let confirmed_mask = prepared.as_ref().map(|p| p.confirmed_mask.as_slice());
     let fold_authority = prepared.as_ref().map(|p| p.fold_authority);
     crop.populate_removed_functional_motifs(full_poly);
 
@@ -1289,8 +1306,8 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     if input.topology_class.is_outer_membrane_beta_barrel()
         && input.intent != ConstructCompartmentIntent::Membrane
     {
-        if let Some(cm) = confirmed_mask {
-            let _ = apply_confirmed_3d_idr_spans(&mut crop, cm);
+        if let Some(prep) = prepared.as_ref() {
+            let _ = apply_confirmed_3d_idr_spans_from_flags(&mut crop, &prep.flags);
         }
         reset_rejected_soluble_core_crop(
             &mut crop,
@@ -1299,25 +1316,31 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         );
         return FourLayerCropOutcome {
             crop,
-            abstention_reason: Some(Cow::Borrowed(
-                "Outer-membrane β-barrel topology detected (Wimley 2003); soluble-core cropping abstained because the transmembrane β-barrel requires detergent/liposome refolding or Membrane intent.",
+            abstention: Some((
+                CropAbstentionKind::MultiPassMembraneUnpartitionable,
+                Cow::Borrowed(
+                    "Outer-membrane β-barrel topology detected (Wimley 2003); soluble-core cropping abstained because the transmembrane β-barrel requires detergent/liposome refolding or Membrane intent.",
+                ),
             )),
             fold_authority,
         };
     }
 
-    let mut abstention_reason =
-        evaluate_4layer_crop_core_decision(input, prepared.as_ref(), &mut crop);
-    if let Some(cm) = confirmed_mask {
-        let _ = apply_confirmed_3d_idr_spans(&mut crop, cm);
+    let mut abstention = evaluate_4layer_crop_core_decision(input, prepared.as_ref(), &mut crop);
+    if let Some(prep) = prepared.as_ref() {
+        let _ = apply_confirmed_3d_idr_spans_from_flags(&mut crop, &prep.flags);
     }
 
-    enforce_multipass_cytosolic_fragment_guard(
+    // INV-AUDIT-STAGE-SSOT-2: Multi-pass transmembrane proteins under ANY non-Membrane intent
+    // (Cytosolic OR Secreted) must abstain from soluble-core cropping unless a verified >= 60 aa
+    // soluble globular domain (e.g., ABC transporter NBD) survives without TM helices.
+    evaluate_multipass_non_membrane_crop_guard(
         input.intent,
+        input.topology_class,
         full_poly,
         prepared.as_ref(),
         &mut crop,
-        &mut abstention_reason,
+        &mut abstention,
     );
     if crop.crop_applied && !has_effective_crop(&crop, input.intent) {
         reset_sp_only_non_crop_for_secretory_intent(&mut crop, seq_len_u16);
@@ -1335,14 +1358,14 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     };
     enforce_post_crop_domain_and_3d_completeness_guard(
         &mut crop,
-        &mut abstention_reason,
+        &mut abstention,
         guard_anchors,
         single_track_opt,
         composite_domains,
         residues.len(),
         seq_len_u16,
     );
-    enforce_post_crop_all_idr_abstention_guard(&mut crop, &mut abstention_reason, seq_len_u16);
+    enforce_post_crop_all_idr_abstention_guard(&mut crop, &mut abstention, seq_len_u16);
     filter_compartment_implausible_removed_motifs(
         &mut crop,
         input.intent,
@@ -1352,47 +1375,43 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
 
     FourLayerCropOutcome {
         crop,
-        abstention_reason,
+        abstention,
         fold_authority,
     }
 }
 
-/// Enforces `INV-W1B-MULTIPASS-FRAG-3` post-4-layer residual fragment solubility gating for
-/// multi-pass TM proteins (`tm_helices >= 2`) under `Cytosolic` intent.
-fn enforce_multipass_cytosolic_fragment_guard(
+/// Enforces `INV-AUDIT-STAGE-SSOT-2` topology-first multi-pass TM cropping abstention across ALL
+/// non-`Membrane` intents (`Cytosolic` and `Secreted`), retiring `enforce_multipass_cytosolic_fragment_guard`
+/// and `is_unpartitionable_multipass_tm_in_cytosolic`.
+fn evaluate_multipass_non_membrane_crop_guard(
     intent: ConstructCompartmentIntent,
+    topology_class: ChainTopologyClass,
     full_poly: PolypeptideSlice<'_>,
     prepared: Option<&PreparedCrop3dSurface>,
     crop: &mut SolubleCoreCropDto,
-    abstention_reason: &mut Option<Cow<'static, str>>,
+    abstention: &mut Option<(CropAbstentionKind, Cow<'static, str>)>,
 ) {
+    if intent == ConstructCompartmentIntent::Membrane || !topology_class.is_multi_pass_tm() {
+        return;
+    }
     let seq_len_u16 = u16::try_from(full_poly.len()).unwrap_or(u16::MAX);
-    let tm_span_count = crop
-        .topology_spans
-        .iter()
-        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-        .count();
-    let annotated_modeled = prepared
-        .filter(|p| p.has_any_annotated_track)
-        .map(|p| p.disorder_modeled_mask.as_slice());
-    let is_3d_structured = prepared.map(|p| p.is_3d_structured.as_slice());
-    if intent == ConstructCompartmentIntent::Cytosolic
-        && tm_span_count >= 2
-        && crop.crop_applied
-        && !is_multipass_residual_fragment_soluble_core_with_masks(
-            full_poly,
-            crop,
-            annotated_modeled,
-            is_3d_structured,
-        )
-    {
-        reset_rejected_soluble_core_crop(
-            crop,
-            seq_len_u16,
-            "Multi-pass transmembrane residual fragment is not a soluble globular core (requires GRAVY < 0.0, max 19-aa hydropathy < 1.6, and >= 40 aa folded); use Membrane/Detergent intent",
-        );
-        *abstention_reason = Some(Cow::Borrowed(
-            "Multi-pass transmembrane residual fragment failed soluble-core hydropathy/folding criteria (GRAVY < 0.0, max 19-aa hydropathy < 1.6, >= 40 aa folded); soluble-core cropping abstained — switch to Membrane intent.",
+    let retains_tm = crop.contains_transmembrane_helix();
+    let valid_soluble_fragment = crop.crop_applied
+        && !retains_tm
+        && is_multipass_residual_fragment_soluble_core(full_poly, crop, prepared);
+    if !valid_soluble_fragment {
+        if crop.crop_applied {
+            reset_rejected_soluble_core_crop(
+                crop,
+                seq_len_u16,
+                "Multi-pass transmembrane architecture lacks an independent >= 60 aa soluble globular domain; use Membrane/Detergent intent",
+            );
+        }
+        *abstention = Some((
+            CropAbstentionKind::MultiPassMembraneUnpartitionable,
+            Cow::Borrowed(
+                "Multi-pass transmembrane protein residual fragment lacks a verified >= 60 aa soluble globular domain; soluble-core cropping abstained — switch to Membrane intent.",
+            ),
         ));
     }
 }
@@ -1541,7 +1560,7 @@ fn crop_induces_domak_3d_domain_truncation(
 /// $C_\alpha$ contact completeness guard (`INV-CROP-DOMAIN-GUARD-1`).
 fn enforce_post_crop_domain_and_3d_completeness_guard(
     crop: &mut SolubleCoreCropDto,
-    abstention_reason: &mut Option<Cow<'static, str>>,
+    abstention: &mut Option<(CropAbstentionKind, Cow<'static, str>)>,
     anchors: &[ProtectedCoreAnchor],
     track_opt: Option<DisorderTemplateTrack<'_>>,
     composite_domains: &[AdmittedDomainTemplate<'_>],
@@ -1588,8 +1607,11 @@ fn enforce_post_crop_domain_and_3d_completeness_guard(
             seq_len_u16,
             "Candidate soluble-core crop would bisect an intact globular domain (>= 20 aa or 3D DOMAK core contacts); auto-cropping abstained",
         );
-        *abstention_reason = Some(Cow::Borrowed(
-            "Candidate soluble-core crop would bisect an intact globular domain (>= 20 aa or 3D intra-domain Cα contacts); soluble-core cropping abstained to preserve domain fold integrity.",
+        *abstention = Some((
+            CropAbstentionKind::BisectsIntactDomain,
+            Cow::Borrowed(
+                "Candidate soluble-core crop would bisect an intact globular domain (>= 20 aa or 3D intra-domain Cα contacts); soluble-core cropping abstained to preserve domain fold integrity.",
+            ),
         ));
     }
 }
@@ -1598,7 +1620,7 @@ fn enforce_post_crop_domain_and_3d_completeness_guard(
 /// `coherence.rs` Rule 11 `CropLeavesAllIdr`).
 fn enforce_post_crop_all_idr_abstention_guard(
     crop: &mut SolubleCoreCropDto,
-    abstention_reason: &mut Option<Cow<'static, str>>,
+    abstention: &mut Option<(CropAbstentionKind, Cow<'static, str>)>,
     seq_len_u16: u16,
 ) {
     if !crop.crop_applied {
@@ -1624,8 +1646,11 @@ fn enforce_post_crop_all_idr_abstention_guard(
             seq_len_u16,
             "Candidate cropped span remains 100% intrinsically disordered with zero surviving globular core; soluble-core cropping abstained",
         );
-        *abstention_reason = Some(Cow::Borrowed(
-            "Candidate cropped span remains 100% intrinsically disordered with zero surviving globular folded core; soluble-core cropping abstained.",
+        *abstention = Some((
+            CropAbstentionKind::AllIdr,
+            Cow::Borrowed(
+                "Candidate cropped span remains 100% intrinsically disordered with zero surviving globular folded core; soluble-core cropping abstained.",
+            ),
         ));
     }
 }
@@ -1707,13 +1732,16 @@ fn evaluate_4layer_3d_crop_with_surface(
     crop: &mut SolubleCoreCropDto,
     surface: &PreparedCrop3dSurface,
     win: &BioTargetWindow,
-) -> Option<Cow<'static, str>> {
+) -> Option<(CropAbstentionKind, Cow<'static, str>)> {
     let full_poly = input.construct_slice;
     let residues = full_poly.residues();
     let effective_crop = has_effective_crop(crop, input.intent);
     if !surface.has_any_annotated_track {
-        return (!effective_crop && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
-            "Linked .p3d structure lacks per-residue pLDDT/B-factor mobility annotations; terminal IDR auto-cropping abstained.",
+        return (!effective_crop && win.has_1d_terminal_idr()).then_some((
+            CropAbstentionKind::NoLinked3d,
+            Cow::Borrowed(
+                "Linked .p3d structure lacks per-residue pLDDT/B-factor mobility annotations; terminal IDR auto-cropping abstained.",
+            ),
         ));
     }
 
@@ -1729,8 +1757,11 @@ fn evaluate_4layer_3d_crop_with_surface(
     )
     .is_none()
     {
-        return (!effective_crop && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
-            "3D model lacks a >= 30 aa structured folded core; terminal IDR auto-cropping abstained.",
+        return (!effective_crop && win.has_1d_terminal_idr()).then_some((
+            CropAbstentionKind::LacksFoldedCore30,
+            Cow::Borrowed(
+                "3D model lacks a >= 30 aa structured folded core; terminal IDR auto-cropping abstained.",
+            ),
         ));
     }
     let Some((first_anchor0, last_anchor0)) = find_anchored_core_bounds_with_mask(
@@ -1739,39 +1770,29 @@ fn evaluate_4layer_3d_crop_with_surface(
         win.bio_s0,
         win.bio_e0,
     ) else {
-        return (!effective_crop && win.has_1d_terminal_idr()).then_some(Cow::Borrowed(
-            "3D model lacks a >= 30 aa structured folded core; terminal IDR auto-cropping abstained.",
+        return (!effective_crop && win.has_1d_terminal_idr()).then_some((
+            CropAbstentionKind::LacksFoldedCore30,
+            Cow::Borrowed(
+                "3D model lacks a >= 30 aa structured folded core; terminal IDR auto-cropping abstained.",
+            ),
         ));
     };
 
-    let (unmodeled_n, unmodeled_c) = detect_unmodeled_candidate_overhangs(
-        &surface.disorder_modeled_mask,
-        win,
-        first_anchor0,
-        last_anchor0,
-    );
+    let (unmodeled_n, unmodeled_c) =
+        detect_unmodeled_candidate_overhangs(&surface.flags, win, first_anchor0, last_anchor0);
     if unmodeled_n || unmodeled_c {
         let has_matching_terminal_idr =
             (unmodeled_n && win.has_1d_nterm_idr) || (unmodeled_c && win.has_1d_cterm_idr);
-        return (!effective_crop && has_matching_terminal_idr).then_some(Cow::Borrowed(
-            "Candidate terminal overhang contains >= 10 unmodeled residues in the 3D template; auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
+        return (!effective_crop && has_matching_terminal_idr).then_some((
+            CropAbstentionKind::PartialCrystalUnmodeledOverhang,
+            Cow::Borrowed(
+                "Candidate terminal overhang contains >= 10 unmodeled residues in the 3D template; auto-cropping abstained to avoid excising unmodeled folded accessory domains.",
+            ),
         ));
     }
 
-    let n_trim = select_nterm_3d_crop_pos(
-        residues,
-        &surface.disorder_modeled_mask,
-        &surface.is_3d_mobile_mask,
-        win,
-        first_anchor0,
-    );
-    let c_trim = select_cterm_3d_crop_pos(
-        residues,
-        &surface.disorder_modeled_mask,
-        &surface.is_3d_mobile_mask,
-        win,
-        last_anchor0,
-    );
+    let n_trim = select_nterm_3d_crop_pos(residues, &surface.flags, win, first_anchor0);
+    let c_trim = select_cterm_3d_crop_pos(residues, &surface.flags, win, last_anchor0);
 
     if n_trim.is_none() && c_trim.is_none() {
         return (!effective_crop && win.has_1d_terminal_idr())
@@ -1804,7 +1825,7 @@ fn resolve_bio_target_window(
     construct_slice: PolypeptideSlice<'_>,
     cleavage: &CleavageMatureProfileDto,
     crop: &SolubleCoreCropDto,
-    confirmed_mask: Option<&[bool]>,
+    surface_flags: Option<&[Residue3dFlags]>,
 ) -> Option<BioTargetWindow> {
     let residues = construct_slice.residues();
     let seq_len_u16 = residues.len() as u16;
@@ -1834,7 +1855,7 @@ fn resolve_bio_target_window(
         return None;
     }
     let (has_1d_nterm_idr, has_1d_cterm_idr) =
-        detect_terminal_idr_candidates(&crop.topology_spans, confirmed_mask, bio_span);
+        detect_terminal_idr_candidates(&crop.topology_spans, surface_flags, bio_span);
     Some(BioTargetWindow {
         bio_span,
         bio_s0,
@@ -1846,7 +1867,7 @@ fn resolve_bio_target_window(
 
 fn detect_terminal_idr_candidates(
     spans: &[TopologySpanDto],
-    confirmed_mask: Option<&[bool]>,
+    surface_flags: Option<&[Residue3dFlags]>,
     bio_span: ConstructSpan1,
 ) -> (bool, bool) {
     let bio_s = bio_span.start_1based();
@@ -1869,18 +1890,18 @@ fn detect_terminal_idr_candidates(
             has_c = true;
         }
     }
-    if let Some(mask) = confirmed_mask {
-        let s0 = usize::from(bio_s - 1).min(mask.len());
-        let e0 = usize::from(bio_e).min(mask.len());
+    if let Some(flags) = surface_flags {
+        let s0 = usize::from(bio_s - 1).min(flags.len());
+        let e0 = usize::from(bio_e).min(flags.len());
         let min_term = usize::from(MIN_TRIM_PER_TERMINUS_AA);
         let mut q = s0;
         while q < e0 {
-            if !mask[q] {
+            if !flags[q].has(Residue3dFlags::CONFIRMED_DISORDER) {
                 q += 1;
                 continue;
             }
             let run_s0 = q;
-            while q < e0 && mask[q] {
+            while q < e0 && flags[q].has(Residue3dFlags::CONFIRMED_DISORDER) {
                 q += 1;
             }
             if q - run_s0 >= min_term {
@@ -1906,8 +1927,8 @@ fn build_4layer_anchor_masks(
 ) -> AnchorMasks {
     let seq_len = input.construct_slice.len();
     let mut layer_bits = vec![0u8; seq_len];
-    for (dst, &is_folded) in layer_bits.iter_mut().zip(surface.folded_3d_mask.iter()) {
-        if is_folded {
+    for (dst, &f) in layer_bits.iter_mut().zip(surface.flags.iter()) {
+        if f.has(Residue3dFlags::FOLDED_3D) {
             *dst |= ANCHOR_FOLDED_3D;
         }
     }
@@ -2121,7 +2142,7 @@ fn resolve_no_trim_abstention_reason(
     masks: &AnchorMasks,
     first_anchor0: usize,
     last_anchor0: usize,
-) -> Cow<'static, str> {
+) -> (CropAbstentionKind, Cow<'static, str>) {
     let bounds_3d = find_anchored_core_bounds_with_mask(
         &masks.layer_bits,
         ANCHOR_NON_MSA_MASK,
@@ -2154,7 +2175,7 @@ fn resolve_no_trim_abstention_reason(
             }
         }
     };
-    chosen.into_abstention_reason()
+    chosen.into_abstention()
 }
 
 fn mark_globular_structured_atom_runs(
@@ -2205,16 +2226,30 @@ fn mark_cofactor_topology_and_interface_anchors(
             }
         }
     }
-    let pocket_slice = surface
-        .composite_cofactor_pocket_mask
-        .as_deref()
-        .unwrap_or_else(|| input.spine.cofactor_pocket_mask.as_bool_slice());
-    for (q_idx, &in_pocket) in pocket_slice.iter().enumerate() {
-        if in_pocket && q_idx < seq_len {
-            let lo = q_idx.saturating_sub(2);
-            let hi = (q_idx + 3).min(seq_len);
-            for slot in &mut layer_bits[lo..hi] {
-                *slot |= ANCHOR_COFACTOR_POCKET;
+    if surface.is_composite {
+        for (q_idx, f) in surface.flags.iter().enumerate() {
+            if f.has(Residue3dFlags::COFACTOR_POCKET) && q_idx < seq_len {
+                let lo = q_idx.saturating_sub(2);
+                let hi = (q_idx + 3).min(seq_len);
+                for slot in &mut layer_bits[lo..hi] {
+                    *slot |= ANCHOR_COFACTOR_POCKET;
+                }
+            }
+        }
+    } else {
+        for (q_idx, &in_pocket) in input
+            .spine
+            .cofactor_pocket_mask
+            .as_bool_slice()
+            .iter()
+            .enumerate()
+        {
+            if in_pocket && q_idx < seq_len {
+                let lo = q_idx.saturating_sub(2);
+                let hi = (q_idx + 3).min(seq_len);
+                for slot in &mut layer_bits[lo..hi] {
+                    *slot |= ANCHOR_COFACTOR_POCKET;
+                }
             }
         }
     }
@@ -2329,41 +2364,39 @@ fn find_anchored_core_bounds_with_mask(
 }
 
 fn detect_unmodeled_candidate_overhangs(
-    disorder_modeled_mask: &[bool],
+    flags: &[Residue3dFlags],
     win: &BioTargetWindow,
     first_anchor0: usize,
     last_anchor0: usize,
 ) -> (bool, bool) {
     let min_trim = usize::from(MIN_TRIM_PER_TERMINUS_AA);
     let unmodeled_n = first_anchor0.saturating_sub(win.bio_s0) >= min_trim
-        && disorder_modeled_mask
-            .get(win.bio_s0..first_anchor0)
-            .is_some_and(|sl| sl.iter().filter(|&&m| !m).count() >= MAX_UNMODELED_OVERHANG_AA);
+        && flags.get(win.bio_s0..first_anchor0).is_some_and(|sl| {
+            sl.iter()
+                .filter(|f| !f.has(Residue3dFlags::DISORDER_MODELED))
+                .count()
+                >= MAX_UNMODELED_OVERHANG_AA
+        });
     let unmodeled_c = win.bio_e0.saturating_sub(last_anchor0 + 1) >= min_trim
-        && disorder_modeled_mask
-            .get((last_anchor0 + 1)..win.bio_e0)
-            .is_some_and(|sl| sl.iter().filter(|&&m| !m).count() >= MAX_UNMODELED_OVERHANG_AA);
+        && flags.get((last_anchor0 + 1)..win.bio_e0).is_some_and(|sl| {
+            sl.iter()
+                .filter(|f| !f.has(Residue3dFlags::DISORDER_MODELED))
+                .count()
+                >= MAX_UNMODELED_OVERHANG_AA
+        });
     (unmodeled_n, unmodeled_c)
 }
 
-fn is_overhang_predominantly_mobile(
-    disorder_modeled_mask: &[bool],
-    is_3d_mobile_mask: &[bool],
-    s0: usize,
-    e0: usize,
-) -> bool {
+fn is_overhang_predominantly_mobile(flags: &[Residue3dFlags], s0: usize, e0: usize) -> bool {
     if e0 <= s0 {
         return false;
     }
     let mut modeled = 0usize;
     let mut mobile = 0usize;
-    for q in s0..e0
-        .min(disorder_modeled_mask.len())
-        .min(is_3d_mobile_mask.len())
-    {
-        if disorder_modeled_mask[q] {
+    for f in &flags[s0..e0.min(flags.len())] {
+        if f.has(Residue3dFlags::DISORDER_MODELED) {
             modeled += 1;
-            if is_3d_mobile_mask[q] {
+            if f.has(Residue3dFlags::MOBILE_3D) {
                 mobile += 1;
             }
         }
@@ -2377,8 +2410,7 @@ fn is_overhang_predominantly_mobile(
 )]
 fn select_nterm_3d_crop_pos(
     residues: &[Residue],
-    disorder_modeled_mask: &[bool],
-    is_3d_mobile_mask: &[bool],
+    flags: &[Residue3dFlags],
     win: &BioTargetWindow,
     first_anchor0: usize,
 ) -> Option<u16> {
@@ -2393,12 +2425,7 @@ fn select_nterm_3d_crop_pos(
     }
     let nominal = first_anchor_1b.saturating_sub(NOMINAL_LOOP_CUSHION_AA);
     let overhang_check_e0 = usize::from(nominal.max(min_cand) - 1);
-    if !is_overhang_predominantly_mobile(
-        disorder_modeled_mask,
-        is_3d_mobile_mask,
-        win.bio_s0,
-        overhang_check_e0,
-    ) {
+    if !is_overhang_predominantly_mobile(flags, win.bio_s0, overhang_check_e0) {
         return None;
     }
 
@@ -2421,8 +2448,7 @@ fn select_nterm_3d_crop_pos(
 )]
 fn select_cterm_3d_crop_pos(
     residues: &[Residue],
-    disorder_modeled_mask: &[bool],
-    is_3d_mobile_mask: &[bool],
+    flags: &[Residue3dFlags],
     win: &BioTargetWindow,
     last_anchor0: usize,
 ) -> Option<u16> {
@@ -2437,12 +2463,7 @@ fn select_cterm_3d_crop_pos(
     }
     let nominal = last_anchor_1b.saturating_add(NOMINAL_LOOP_CUSHION_AA);
     let overhang_check_s0 = usize::from(nominal.min(max_cand)).min(win.bio_e0);
-    if !is_overhang_predominantly_mobile(
-        disorder_modeled_mask,
-        is_3d_mobile_mask,
-        overhang_check_s0,
-        win.bio_e0,
-    ) {
+    if !is_overhang_predominantly_mobile(flags, overhang_check_s0, win.bio_e0) {
         return None;
     }
 
@@ -3142,6 +3163,17 @@ fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec
         bridge_confirmed_3d_micro_gaps(&mut confirmed_mask, excluded, is_3d_structured);
     }
     confirmed_mask
+}
+
+fn apply_confirmed_3d_idr_spans_from_flags(
+    crop: &mut SolubleCoreCropDto,
+    flags: &[Residue3dFlags],
+) -> Vec<ConstructSpan1> {
+    let confirmed_mask: Vec<bool> = flags
+        .iter()
+        .map(|f| f.has(Residue3dFlags::CONFIRMED_DISORDER))
+        .collect();
+    apply_confirmed_3d_idr_spans(crop, &confirmed_mask)
 }
 
 fn apply_confirmed_3d_idr_spans(

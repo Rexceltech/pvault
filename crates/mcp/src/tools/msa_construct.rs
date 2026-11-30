@@ -3,9 +3,10 @@
 use super::construct_wire::{
     AuditSpillPointers, AuditWireDecision, ConstructAuditWirePayload, MAX_MCP_DNA_INLINE_BYTES,
     MAX_MCP_EVIDENCE_INLINE_BYTES, McpAuditInlineResponse, build_executive_summary_under_budget,
-    compact_dna_report_for_inline_budget, evaluate_inline_or_spill, maybe_register_audit_handle,
-    report_has_evidence_terms, serialize_normalized_audit_json,
-    strip_evidence_terms_for_inline_budget, write_atomic_audit_report_file,
+    compact_dna_edits_for_inline_budget, compact_dna_report_for_inline_budget,
+    evaluate_inline_or_spill, maybe_register_audit_handle, report_has_evidence_terms,
+    serialize_normalized_audit_json, strip_evidence_terms_for_inline_budget,
+    write_atomic_audit_report_file,
 };
 use crate::McpServer;
 use crate::compaction::{MAX_MCP_CONSTRUCT_AUDIT_BYTES, wrap_lossless_tool_call_response};
@@ -431,6 +432,22 @@ impl<S: VaultStorage> McpServer<S> {
         let transl_table = pvault_core::dna::DnaTranslTable::from_effective_host(effective_host);
         let validated_batch_seqs = params.validate_construct_seqs()?;
         let validated_mutations = params.validate_mutations()?;
+        let parent_opt = params
+            .parent
+            .as_deref()
+            .map(pvault_core::epistasis::trim_bom_and_whitespace)
+            .filter(|s| !s.is_empty());
+        let raw_seq_preview = params
+            .sequence
+            .as_deref()
+            .map_or("", pvault_core::epistasis::trim_bom_and_whitespace);
+        {
+            let mut stage0_probe = ConstructAuditQuery::new(raw_seq_preview);
+            stage0_probe.parent = parent_opt;
+            stage0_probe.mutations = validated_mutations;
+            stage0_probe.batch_construct_seqs = validated_batch_seqs;
+            pvault_audit::validate_audit_request_stage0(&stage0_probe)?;
+        }
         let fasta_or_seq = params.resolve_sequence_with_dna(dna_input_mode, transl_table)?;
         let include_epistasis = params.resolve_include_epistasis(fasta_or_seq);
         let (chain_count, translated_seq_hint) =
@@ -449,11 +466,6 @@ impl<S: VaultStorage> McpServer<S> {
 
         let dms_top_k = (explicit_output_path.is_some() && has_dms)
             .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
-        let parent_opt = params
-            .parent
-            .as_deref()
-            .map(pvault_core::epistasis::trim_bom_and_whitespace)
-            .filter(|s| !s.is_empty());
 
         let report = target.svc.audit_construct_with_cluster_pin(
             &ConstructAuditQuery {
@@ -849,12 +861,25 @@ fn try_stage1_and_stage2_inline_compaction(
         }
     }
 
-    // Stage-2 (`INV-DNA-MCP-BUDGET-5`): when DNA is present and the report still exceeds
-    // `16,383 B`, compact bulky DNA strings/edits ON TOP OF `compacted`.
+    // Stage-2a (`INV-DNA-MCP-BUDGET-5`, `INV-5.1`): summarize bulky `edits[]` into `edits_summary`
+    // FIRST so short high-edit sequences (e.g. Q*60, 183 bp) keep `optimized_dna` inline under 16 KiB.
+    // Stage-2b: spill `optimized_dna` + `original_cds_dna` only if Stage-2a still exceeds budget.
     if has_dna {
         let dna_uri = spill
             .report_handle
             .map(|h| format!("pvault://audit/@{h}/dna"));
+        if compact_dna_edits_for_inline_budget(&mut compacted.report, dna_uri.clone()) > 0 {
+            let (edits_val, _) = serialize_normalized_audit_json(&compacted)?;
+            if wrap_lossless_tool_call_response(
+                req_id.clone(),
+                edits_val.clone(),
+                MAX_MCP_DNA_INLINE_BYTES,
+            )?
+            .is_some()
+            {
+                return Ok(Some(ConstructAuditWirePayload::InlineDnaBounded(edits_val)));
+            }
+        }
         compact_dna_report_for_inline_budget(&mut compacted.report, dna_uri);
         let (compact_val, _) = serialize_normalized_audit_json(&compacted)?;
         if wrap_lossless_tool_call_response(
@@ -1037,7 +1062,7 @@ mod pass1_batch_tests {
         msg_pad: usize,
         with_evidence: bool,
     ) -> pvault_audit::AuditIssueDto {
-        use pvault_audit::{AuditDiagnosticCode, AuditIssueDto, AuditIssueSeverity};
+        use pvault_audit::{AuditIssueCode, AuditIssueDto, AuditIssueSeverity};
         use pvault_core::biophysics::{
             CalibratedDiagnosticEvidence, ConstructDiagnosticCategory, DiagnosticEvidenceTermDto,
         };
@@ -1047,7 +1072,7 @@ mod pass1_batch_tests {
             AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::TopologyAndIntent,
             None,
-            AuditDiagnosticCode::TmInCytosolic,
+            AuditIssueCode::TmInCytosolic,
             format!("TM helix #{idx} detected: {}", "m".repeat(msg_pad)),
         );
         if with_evidence {

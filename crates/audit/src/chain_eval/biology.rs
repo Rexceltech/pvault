@@ -6,8 +6,166 @@
 //! once upstream in `chain_eval/` so cropping, cleavage, ortholog rescue, and pure `diagnostics/`
 //! rendering share one consistent biological ground truth.
 
-use pvault_core::biophysics::{SignalPeptideOverride, SignalPeptideProvenance};
+use pvault_core::biophysics::{
+    ProteinSolEvalOutcome, SignalPeptideOverride, SignalPeptideProvenance,
+};
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
+
+/// Closed 1-byte bitflags encoding canonical subcellular compartment hints parsed once in Stage 1
+/// (`INV-AUDIT-STAGE-SSOT-2`, `INV-AUDIT-STAGE-SSOT-6`), eliminating downstream string scanning
+/// and `Vec<String>` cloning across Stages 1–5.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct CompartmentHintFlags(u8);
+
+const _: () = assert!(core::mem::size_of::<CompartmentHintFlags>() == 1);
+
+impl CompartmentHintFlags {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const CYTOPLASM: u8 = 1 << 0;
+    pub(crate) const NUCLEUS: u8 = 1 << 1;
+    pub(crate) const SECRETED: u8 = 1 << 2;
+    pub(crate) const CELL_MEMBRANE: u8 = 1 << 3;
+    pub(crate) const OUTER_MEMBRANE: u8 = 1 << 4;
+    pub(crate) const MITOCHONDRIA: u8 = 1 << 5;
+    pub(crate) const CHLOROPLAST: u8 = 1 << 6;
+    pub(crate) const ER_GOLGI: u8 = 1 << 7;
+
+    /// Parses canonical vault / `UniProt` compartment hint strings once into a 1-byte bitmask.
+    #[must_use]
+    pub(crate) fn from_hint_strings(hints: &[String]) -> Self {
+        let mut bits = 0u8;
+        for raw in hints {
+            let lower = raw.trim().to_ascii_lowercase();
+            let s = lower.as_str();
+            if s.contains("outer_membrane")
+                || s.contains("outer membrane")
+                || s == "cell_outer_membrane"
+            {
+                bits |= Self::OUTER_MEMBRANE;
+            }
+            if s.contains("cytoplasm") || s.contains("cytosol") {
+                bits |= Self::CYTOPLASM;
+            }
+            if s.contains("nucleus") || s.contains("nuclear") {
+                bits |= Self::NUCLEUS;
+            }
+            if s.contains("secreted")
+                || s.contains("extracellular")
+                || s.contains("periplasm")
+                || s.contains("lumen")
+            {
+                bits |= Self::SECRETED;
+            }
+            if s.contains("cell_membrane")
+                || s.contains("plasma_membrane")
+                || s.contains("membrane")
+            {
+                bits |= Self::CELL_MEMBRANE;
+            }
+            if s.contains("mitochondri") {
+                bits |= Self::MITOCHONDRIA;
+            }
+            if s.contains("chloroplast") || s.contains("plastid") {
+                bits |= Self::CHLOROPLAST;
+            }
+            if s.contains("endoplasmic_reticulum")
+                || s.contains("golgi")
+                || s == "er"
+                || s == "er_golgi"
+            {
+                bits |= Self::ER_GOLGI;
+            }
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn contains(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_outer_membrane(self) -> bool {
+        self.contains(Self::OUTER_MEMBRANE)
+    }
+}
+
+/// Closed Stage-1 sequence complexity classification (`INV-AUDIT-STAGE-SSOT-2`,
+/// `INV-AUDIT-STAGE-SSOT-4`), replacing downstream `LowComplexityEntropyEvidence::resolve`.
+///
+/// Stores exact Wootton–Federhen (1993) 20-AA Shannon entropy in milli-bits (`< 500` = `< 0.50 bits`)
+/// or `None` when classified via the provable Cys-homopolymer grouping bound (`H_max <= 0.4988 < 0.50`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SequenceComplexityClass {
+    #[default]
+    Normal,
+    LowComplexity {
+        /// Exact Wootton–Federhen Shannon entropy in milli-bits (`None` = proven Cys-homopolymer bound).
+        shannon_entropy_milli_bits: Option<u16>,
+    },
+}
+
+const _: () = assert!(core::mem::size_of::<SequenceComplexityClass>() <= 6);
+
+impl SequenceComplexityClass {
+    /// Resolves Stage-1 complexity once from `Protein-Sol` outcome, exact mature Shannon entropy,
+    /// and sequence length / cysteine count.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped entropy in [0.0, 0.50) * 1000 fits strictly in 0..=499 (u16)"
+    )]
+    pub(crate) fn classify(
+        seq_len: usize,
+        cys_count: u16,
+        protein_sol_outcome: Option<ProteinSolEvalOutcome>,
+        shannon_entropy_bits: Option<f32>,
+    ) -> Self {
+        let to_milli = |h: f32| -> u16 { (h.clamp(0.0, 0.50) * 1000.0).round() as u16 };
+        if let Some(ProteinSolEvalOutcome::SkippedLowComplexity {
+            shannon_entropy_bits: h,
+        }) = protein_sol_outcome
+        {
+            return Self::LowComplexity {
+                shannon_entropy_milli_bits: h.is_finite().then(|| to_milli(h)),
+            };
+        }
+        if let Some(h) = shannon_entropy_bits.filter(|&h| h.is_finite() && h < 0.50) {
+            return Self::LowComplexity {
+                shannon_entropy_milli_bits: Some(to_milli(h)),
+            };
+        }
+        let cys = usize::from(cys_count);
+        if seq_len >= 10
+            && (cys.saturating_mul(20) >= seq_len.saturating_mul(19)
+                || seq_len.saturating_sub(cys) <= 1)
+        {
+            Self::LowComplexity {
+                shannon_entropy_milli_bits: None,
+            }
+        } else {
+            Self::Normal
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_normal(self) -> bool {
+        matches!(self, Self::Normal)
+    }
+}
+
+/// Stage-1 tract-level homopolymer / aggregation hazards (`Copy`, `INV-AUDIT-STAGE-SSOT-2`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct TractHazards {
+    /// Full-length expressed 1-based span of the longest contiguous poly-glutamine tract (`>= 36 aa`).
+    pub(crate) poly_gln_span: Option<ConstructSpan1>,
+    /// Full-length expressed 1-based span of an extreme contiguous aromatic homopolymer / `[FWY]` tract.
+    pub(crate) aromatic_run_span: Option<ConstructSpan1>,
+}
 
 /// Maximum cargo residue length (`< 120 aa`) below which an outer-membrane compartment hint
 /// lacking an explicit β-barrel Pfam domain (`PF01389`/`CL0193`) is guarded against short
@@ -29,7 +187,7 @@ pub(crate) struct ChainTopologyClassifyInput<'a> {
     pub(crate) coiled_coils: u8,
     pub(crate) residues: &'a [Residue],
     pub(crate) has_omp_beta_barrel_pdom: bool,
-    pub(crate) compartment_hints: &'a [String],
+    pub(crate) compartment_flags: CompartmentHintFlags,
 }
 
 /// Returns `true` iff `residues` contains a canonical bacterial Signal Peptidase II (`LspA`)
@@ -67,21 +225,10 @@ const _: () = assert!(core::mem::size_of::<ChainTopologyClass>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<ChainTopologyClass>>() == 1);
 
 impl ChainTopologyClass {
-    /// Returns `true` when `compartment_hints` contains an outer-membrane hint
-    /// (`INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn has_outer_membrane_hint(compartment_hints: &[String]) -> bool {
-        compartment_hints.iter().any(|h| {
-            h.eq_ignore_ascii_case("outer_membrane")
-                || h.eq_ignore_ascii_case("cell_outer_membrane")
-        })
-    }
-
     /// Classifies chain topology once from cargo-frame Hessa α-helical TM count, coiled-coil
     /// count, cargo sequence, pre-DOMAK `.pdom` outer-membrane β-barrel Pfam classification, and
-    /// curated compartment hints (`INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`,
-    /// `INV-OMP-LIPOPROTEIN-EXCLUSION-3`).
+    /// Stage-1 [`CompartmentHintFlags`] (`INV-D2-OUTER-MEMBRANE-BETA-BARREL-10`,
+    /// `INV-OMP-LIPOPROTEIN-EXCLUSION-3`, `INV-AUDIT-STAGE-SSOT-2`).
     #[must_use]
     pub(crate) fn classify(input: &ChainTopologyClassifyInput<'_>) -> Self {
         let is_short_om_lipoprotein = !input.has_omp_beta_barrel_pdom
@@ -90,8 +237,7 @@ impl ChainTopologyClass {
             && (input.coiled_coils > 0 || has_sp2_lipobox_in_n_term_window(input.residues));
         if input.tm_helices == 0
             && (input.has_omp_beta_barrel_pdom
-                || (!is_short_om_lipoprotein
-                    && Self::has_outer_membrane_hint(input.compartment_hints)))
+                || (!is_short_om_lipoprotein && input.compartment_flags.has_outer_membrane()))
         {
             Self::OuterMembraneBetaBarrel
         } else if input.tm_helices == 1 {
@@ -107,6 +253,12 @@ impl ChainTopologyClass {
     #[must_use]
     pub(crate) const fn is_outer_membrane_beta_barrel(self) -> bool {
         matches!(self, Self::OuterMembraneBetaBarrel)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_multi_pass_tm(self) -> bool {
+        matches!(self, Self::MultiPassTm)
     }
 }
 
@@ -344,6 +496,8 @@ pub(crate) struct ChainBiologyClass {
     pub(crate) topology: ChainTopologyClass,
     pub(crate) signal_peptide: ResolvedSignalPeptide,
     pub(crate) ig_class: IgBiologyClass,
+    pub(crate) complexity: SequenceComplexityClass,
+    pub(crate) compartment_flags: CompartmentHintFlags,
 }
 
 impl ChainBiologyClass {
@@ -353,6 +507,7 @@ impl ChainBiologyClass {
         self,
         cropped_tm_helices: u8,
         crop_span: ConstructSpan1,
+        cropped_complexity: SequenceComplexityClass,
     ) -> Self {
         let topology = if self.topology.is_outer_membrane_beta_barrel() && cropped_tm_helices == 0 {
             ChainTopologyClass::OuterMembraneBetaBarrel
@@ -374,6 +529,8 @@ impl ChainBiologyClass {
             topology,
             signal_peptide: self.signal_peptide.for_cropped_span(crop_span),
             ig_class,
+            complexity: cropped_complexity,
+            compartment_flags: self.compartment_flags,
         }
     }
 }

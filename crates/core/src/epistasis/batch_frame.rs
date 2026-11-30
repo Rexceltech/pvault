@@ -1,0 +1,596 @@
+//! Construct-frame parent-anchored variant diffing, 3D-only overhang calibration, and bounded
+//! `RM-171` `site` / `top_defect` synthesis (`INV-AUDIT-STAGE-SSOT-3`, `INV-BATCH-3AXIS-SITE-CTX-1`).
+
+use super::canonical_aa_index;
+use super::evaluator::HoistedClusterEpistasisTable;
+use super::mpnn_ensemble::BatchMpnnContext;
+use super::site_context::ConstructMutationEvent;
+use crate::types::{Construct, ConstructPos1, FrameProjection, Residue};
+
+/// Parent construct reference frame used for `ParentAnchored` batch diffing and 3D-only overhang
+/// scoring (`INV-AUDIT-STAGE-SSOT-3`).
+pub(super) struct ParentConstructFrame<'a> {
+    pub(super) raw: &'a [Residue],
+    pub(super) stripped: &'a [Residue],
+    pub(super) strip_offset0: usize,
+    pub(super) stripped_n: bool,
+    pub(super) stripped_c: bool,
+    /// Mapping from `0..raw.len()` -> `Option<centroid_col0>`.
+    pub(super) pos_to_col: Vec<Option<usize>>,
+}
+
+impl<'a> ParentConstructFrame<'a> {
+    /// Builds a [`ParentConstructFrame`] from a raw parent slice, its cassette-stripped slice,
+    /// and the `parent_stripped <-> centroid` alignment pairs.
+    #[must_use]
+    pub(super) fn from_pairs(
+        raw: &'a [Residue],
+        stripped: &'a [Residue],
+        strip_offset0: usize,
+        stripped_n: bool,
+        stripped_c: bool,
+        stripped_to_centroid_pairs: &[(u16, u16)],
+        c_len: usize,
+    ) -> Self {
+        let mut pos_to_col = vec![None; raw.len()];
+        for &(p_s0, c0) in stripped_to_centroid_pairs {
+            let r_idx = strip_offset0.saturating_add(usize::from(p_s0));
+            let col = usize::from(c0);
+            if r_idx < pos_to_col.len() && col < c_len {
+                pos_to_col[r_idx] = Some(col);
+            }
+        }
+        Self {
+            raw,
+            stripped,
+            strip_offset0,
+            stripped_n,
+            stripped_c,
+            pos_to_col,
+        }
+    }
+}
+
+/// Candidate slices preserved for `ParentAnchored` construct-frame diffing.
+#[derive(Copy, Clone)]
+pub(super) struct CandFrameSlices<'a> {
+    pub(super) raw: &'a [Residue],
+    pub(super) stripped: &'a [Residue],
+    pub(super) stripped_offset0: usize,
+    pub(super) stripped_n: bool,
+    pub(super) stripped_c: bool,
+    pub(super) scan_indel_penalty: Option<f32>,
+    pub(super) rel_msa_indep_delta: f32,
+}
+
+/// Exact construct-frame mutation breakdown returned by [`analyze_parent_anchored_construct_diff`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct ConstructDiffOutcome {
+    pub(super) mutated_sites: u16,
+    pub(super) s_msa_count: u16,
+    pub(super) s_3d_count: u16,
+    pub(super) overhang_composite_bits: f32,
+    pub(super) overhang_mpnn_nats: f32,
+    pub(super) mpnn_overhang_poisoned: bool,
+    pub(super) unscored_positions: Vec<ConstructPos1>,
+    pub(super) events: Vec<ConstructMutationEvent>,
+    pub(super) top_defect: Option<String>,
+}
+
+#[derive(Default)]
+struct DiffAccumulator {
+    mutated_sites: u16,
+    s_msa_count: u16,
+    s_3d_count: u16,
+    overhang_composite_bits: f32,
+    overhang_mpnn_nats: f32,
+    mpnn_overhang_poisoned: bool,
+    unscored_positions: Vec<ConstructPos1>,
+    events: Vec<ConstructMutationEvent>,
+    worst_defect: Option<(f32, String)>,
+}
+
+#[derive(Copy, Clone)]
+struct SubDiffSite {
+    r_idx: usize,
+    q_pos1_disp: usize,
+    ref_aa: Residue,
+    cand_aa: Residue,
+}
+
+#[derive(Copy, Clone)]
+struct InsDiffSite {
+    left_r: usize,
+    right_r: usize,
+    q_after1: u16,
+    inserted_len: usize,
+}
+
+impl DiffAccumulator {
+    fn update_defect(&mut self, score: f32, label: String) {
+        if !score.is_finite() {
+            return;
+        }
+        if self
+            .worst_defect
+            .as_ref()
+            .is_none_or(|(cur, _)| score < *cur)
+        {
+            self.worst_defect = Some((score, label));
+        }
+    }
+
+    fn record_substitution(
+        &mut self,
+        table: &HoistedClusterEpistasisTable,
+        frame: &ParentConstructFrame<'_>,
+        site: SubDiffSite,
+        mpnn_context: Option<BatchMpnnContext<'_>>,
+    ) {
+        let SubDiffSite {
+            r_idx,
+            q_pos1_disp,
+            ref_aa,
+            cand_aa,
+        } = site;
+        self.mutated_sites = self.mutated_sites.saturating_add(1);
+        let pos1_opt = u16::try_from(r_idx + 1).ok().and_then(ConstructPos1::new);
+        if let Some(pos1) = pos1_opt {
+            self.events.push(ConstructMutationEvent::Sub { pos1 });
+        }
+        let col_opt = frame
+            .pos_to_col
+            .get(r_idx)
+            .copied()
+            .flatten()
+            .filter(|&c| c < table.dms_delta_e.len());
+
+        if let Some(col_idx) = col_opt {
+            self.s_msa_count = self.s_msa_count.saturating_add(1);
+            let (ci, ce) = table.site_delta_e_parts(col_idx, cand_aa);
+            let (pi, pe) = table.site_delta_e_parts(col_idx, ref_aa);
+            let delta = (ci - pi) + (ce - pe);
+            self.update_defect(
+                delta,
+                format!(
+                    "{}{}{} ({delta:+.2})",
+                    ref_aa.to_char(),
+                    q_pos1_disp,
+                    cand_aa.to_char()
+                ),
+            );
+            if let Some(mpnn) = mpnn_context
+                && let Some(alt_idx) = canonical_aa_index(cand_aa)
+                && let Some(atom_idx) = mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
+                && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
+                && row[alt_idx].is_finite()
+            {
+                self.s_3d_count = self.s_3d_count.saturating_add(1);
+            }
+            return;
+        }
+
+        // Outside MSA envelope: attempt single-SSOT 3D-only overhang calibration.
+        let mut scored_3d = false;
+        if let Some(mpnn) = mpnn_context
+            && canonical_aa_index(ref_aa).is_some()
+            && let Some(alt_idx) = canonical_aa_index(cand_aa)
+            && let Some(atom_idx) = mpnn
+                .ref_to_mpnn_atom
+                .and_then(|map| map.get(r_idx).copied().flatten())
+            && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
+        {
+            let ddg = row[alt_idx];
+            if ddg.is_finite() {
+                let site_rel = mpnn
+                    .atom_reliability
+                    .and_then(|rel| rel.get(atom_idx).copied());
+                if let Some(overhang_bits) = mpnn.scale.combine_3d_only_overhang_site(ddg, site_rel)
+                {
+                    scored_3d = true;
+                    self.s_3d_count = self.s_3d_count.saturating_add(1);
+                    self.overhang_composite_bits += overhang_bits;
+                    self.overhang_mpnn_nats += ddg;
+                    self.update_defect(
+                        overhang_bits,
+                        format!(
+                            "{}{}{} (3D:{ddg:+.2} nats)",
+                            ref_aa.to_char(),
+                            q_pos1_disp,
+                            cand_aa.to_char()
+                        ),
+                    );
+                }
+            } else {
+                self.mpnn_overhang_poisoned = true;
+            }
+        }
+        if !scored_3d && let Some(pos1) = pos1_opt {
+            self.unscored_positions.push(pos1);
+        }
+    }
+
+    fn record_deletion_span(
+        &mut self,
+        frame: &ParentConstructFrame<'_>,
+        r_span: core::ops::Range<usize>,
+        flank_q1: (Option<u16>, Option<u16>),
+        has_indel_3d: bool,
+        penalty_hint: Option<f32>,
+    ) {
+        let (start_r, end_r_exclusive) = (r_span.start, r_span.end);
+        if end_r_exclusive <= start_r {
+            return;
+        }
+        let del_len = u16::try_from(end_r_exclusive - start_r).unwrap_or(u16::MAX);
+        self.mutated_sites = self.mutated_sites.saturating_add(del_len);
+        let start1 = u16::try_from(start_r + 1).unwrap_or(u16::MAX);
+        let end1 = u16::try_from(end_r_exclusive).unwrap_or(u16::MAX);
+        self.events
+            .push(ConstructMutationEvent::DelSpan { start1, end1 });
+
+        let any_msa = (start_r..end_r_exclusive)
+            .any(|r| frame.pos_to_col.get(r).copied().flatten().is_some());
+        if any_msa || has_indel_3d {
+            self.s_msa_count = self.s_msa_count.saturating_add(del_len);
+            let penalty = penalty_hint.unwrap_or(-f32::from(del_len));
+            let label = match flank_q1 {
+                (Some(after), Some(before)) => {
+                    format!("DEL {after}^{before} (-{del_len}aa, {penalty:+.2})")
+                }
+                (None, Some(before)) => format!("DEL ^{before} (-{del_len}aa, {penalty:+.2})"),
+                (Some(after), None) => format!("DEL {after}^ (-{del_len}aa, {penalty:+.2})"),
+                (None, None) => format!("DEL {start1}..{end1} (-{del_len}aa, {penalty:+.2})"),
+            };
+            self.update_defect(penalty, label);
+        } else {
+            for r in start_r..end_r_exclusive {
+                if let Some(pos1) = u16::try_from(r + 1).ok().and_then(ConstructPos1::new) {
+                    self.unscored_positions.push(pos1);
+                }
+            }
+        }
+    }
+
+    fn record_insertion_span(
+        &mut self,
+        frame: &ParentConstructFrame<'_>,
+        site: InsDiffSite,
+        has_indel_3d: bool,
+        penalty_hint: Option<f32>,
+    ) {
+        let InsDiffSite {
+            left_r,
+            right_r,
+            q_after1,
+            inserted_len,
+        } = site;
+        if inserted_len == 0 {
+            return;
+        }
+        let ins_u16 = u16::try_from(inserted_len).unwrap_or(u16::MAX);
+        self.mutated_sites = self.mutated_sites.saturating_add(ins_u16);
+        let after_pos1 = u16::try_from(left_r + 1).unwrap_or(u16::MAX);
+        self.events.push(ConstructMutationEvent::InsJunction {
+            after_pos1,
+            inserted_len: ins_u16,
+        });
+        let left_msa = frame.pos_to_col.get(left_r).copied().flatten().is_some();
+        let right_msa = frame.pos_to_col.get(right_r).copied().flatten().is_some();
+        if left_msa || right_msa || has_indel_3d {
+            self.s_msa_count = self.s_msa_count.saturating_add(ins_u16);
+            let penalty = penalty_hint.unwrap_or(-f32::from(ins_u16));
+            self.update_defect(penalty, format!("INS {q_after1}+{ins_u16} ({penalty:+.2})"));
+        } else if let Some(pos1) = ConstructPos1::new(after_pos1.max(1)) {
+            self.unscored_positions.push(pos1);
+        }
+    }
+
+    fn into_outcome(mut self) -> ConstructDiffOutcome {
+        self.unscored_positions.sort_unstable();
+        self.unscored_positions.dedup();
+        let top_defect = match self.worst_defect {
+            Some((_, desc)) => Some(desc),
+            None => (self.mutated_sites == 0).then(|| "WT".to_owned()),
+        };
+        ConstructDiffOutcome {
+            mutated_sites: self.mutated_sites,
+            s_msa_count: self.s_msa_count,
+            s_3d_count: self.s_3d_count,
+            overhang_composite_bits: self.overhang_composite_bits,
+            overhang_mpnn_nats: self.overhang_mpnn_nats,
+            mpnn_overhang_poisoned: self.mpnn_overhang_poisoned,
+            unscored_positions: self.unscored_positions,
+            events: self.events,
+            top_defect,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct DiffSlicePair<'a> {
+    cand_slice: &'a [Residue],
+    parent_slice: &'a [Residue],
+    r_offset: usize,
+    q_offset: usize,
+}
+
+#[derive(Copy, Clone)]
+struct AlignedExtrema {
+    first_r: Option<usize>,
+    last_r: Option<usize>,
+    first_q: Option<usize>,
+    last_q: Option<usize>,
+}
+
+fn resolve_diff_slice_pair<'a>(
+    cand: CandFrameSlices<'a>,
+    frame: &'a ParentConstructFrame<'a>,
+) -> Option<DiffSlicePair<'a>> {
+    let exempt_initiator_met =
+        cand.stripped_n && !frame.stripped_n && frame.stripped.first() == Some(&Residue::M);
+    if cand.stripped == frame.stripped
+        || (exempt_initiator_met
+            && frame.stripped.len() > 1
+            && cand.stripped == &frame.stripped[1..])
+    {
+        return None;
+    }
+
+    let use_stripped = cand.stripped_n != frame.stripped_n || cand.stripped_c != frame.stripped_c;
+    let pair = if use_stripped {
+        if exempt_initiator_met
+            && frame.stripped.len() > 1
+            && cand.stripped.len() + 1 == frame.stripped.len()
+        {
+            DiffSlicePair {
+                cand_slice: cand.stripped,
+                parent_slice: &frame.stripped[1..],
+                r_offset: frame.strip_offset0 + 1,
+                q_offset: cand.stripped_offset0,
+            }
+        } else {
+            DiffSlicePair {
+                cand_slice: cand.stripped,
+                parent_slice: frame.stripped,
+                r_offset: frame.strip_offset0,
+                q_offset: cand.stripped_offset0,
+            }
+        }
+    } else {
+        DiffSlicePair {
+            cand_slice: cand.raw,
+            parent_slice: frame.raw,
+            r_offset: 0,
+            q_offset: 0,
+        }
+    };
+    Some(pair)
+}
+
+fn record_projected_interior_diffs(
+    acc: &mut DiffAccumulator,
+    table: &HoistedClusterEpistasisTable,
+    frame: &ParentConstructFrame<'_>,
+    slices: DiffSlicePair<'_>,
+    mpnn_context: Option<BatchMpnnContext<'_>>,
+    has_indel_3d: bool,
+    rel_indel_hint: Option<f32>,
+) -> AlignedExtrema {
+    let proj =
+        FrameProjection::<Construct, Construct>::build(slices.cand_slice, slices.parent_slice);
+    let mut prev: Option<(usize, usize)> = None;
+    let mut extrema = AlignedExtrema {
+        first_r: None,
+        last_r: None,
+        first_q: None,
+        last_q: None,
+    };
+
+    for (local_r, &ref_aa) in slices.parent_slice.iter().enumerate() {
+        let Some(q_pos0) = proj.project_back_raw_0based(local_r) else {
+            continue;
+        };
+        let q_idx = q_pos0.as_usize();
+        let Some(&cand_aa) = slices.cand_slice.get(q_idx) else {
+            continue;
+        };
+        extrema.first_r.get_or_insert(local_r);
+        extrema.last_r = Some(local_r);
+        extrema.first_q.get_or_insert(q_idx);
+        extrema.last_q = Some(q_idx);
+
+        if let Some((prev_q, prev_r)) = prev {
+            if local_r > prev_r + 1 {
+                let after1 = u16::try_from(slices.q_offset + prev_q + 1).ok();
+                let before1 = u16::try_from(slices.q_offset + q_idx + 1).ok();
+                acc.record_deletion_span(
+                    frame,
+                    (slices.r_offset + prev_r + 1)..(slices.r_offset + local_r),
+                    (after1, before1),
+                    has_indel_3d,
+                    rel_indel_hint,
+                );
+            }
+            if q_idx > prev_q + 1 {
+                let q_after1 = u16::try_from(slices.q_offset + prev_q + 1).unwrap_or(u16::MAX);
+                acc.record_insertion_span(
+                    frame,
+                    InsDiffSite {
+                        left_r: slices.r_offset + prev_r,
+                        right_r: slices.r_offset + local_r,
+                        q_after1,
+                        inserted_len: q_idx - (prev_q + 1),
+                    },
+                    has_indel_3d,
+                    rel_indel_hint,
+                );
+            }
+        }
+        prev = Some((q_idx, local_r));
+        if cand_aa != ref_aa {
+            acc.record_substitution(
+                table,
+                frame,
+                SubDiffSite {
+                    r_idx: slices.r_offset + local_r,
+                    q_pos1_disp: slices.q_offset + q_idx + 1,
+                    ref_aa,
+                    cand_aa,
+                },
+                mpnn_context,
+            );
+        }
+    }
+    extrema
+}
+
+fn record_terminal_indel_diffs(
+    acc: &mut DiffAccumulator,
+    frame: &ParentConstructFrame<'_>,
+    slices: DiffSlicePair<'_>,
+    extrema: AlignedExtrema,
+    has_indel_3d: bool,
+    rel_indel_hint: Option<f32>,
+) {
+    if let Some(f_r) = extrema.first_r
+        && f_r > 0
+    {
+        let before1 = extrema
+            .first_q
+            .and_then(|fq| u16::try_from(slices.q_offset + fq + 1).ok());
+        acc.record_deletion_span(
+            frame,
+            slices.r_offset..(slices.r_offset + f_r),
+            (None, before1),
+            has_indel_3d,
+            rel_indel_hint,
+        );
+    }
+    if let Some(l_r) = extrema.last_r
+        && l_r + 1 < slices.parent_slice.len()
+    {
+        let after1 = extrema
+            .last_q
+            .and_then(|lq| u16::try_from(slices.q_offset + lq + 1).ok());
+        acc.record_deletion_span(
+            frame,
+            (slices.r_offset + l_r + 1)..(slices.r_offset + slices.parent_slice.len()),
+            (after1, None),
+            has_indel_3d,
+            rel_indel_hint,
+        );
+    }
+    if let Some(f_q) = extrema.first_q
+        && f_q > 0
+    {
+        let anchor_r = slices.r_offset + extrema.first_r.unwrap_or(0);
+        let q_after1 = u16::try_from(slices.q_offset + 1).unwrap_or(1);
+        acc.record_insertion_span(
+            frame,
+            InsDiffSite {
+                left_r: anchor_r,
+                right_r: anchor_r,
+                q_after1,
+                inserted_len: f_q,
+            },
+            has_indel_3d,
+            rel_indel_hint,
+        );
+    }
+    if let Some(l_q) = extrema.last_q
+        && l_q + 1 < slices.cand_slice.len()
+    {
+        let anchor_r = slices.r_offset
+            + extrema
+                .last_r
+                .unwrap_or(slices.parent_slice.len().saturating_sub(1));
+        let q_after1 = u16::try_from(slices.q_offset + l_q + 1).unwrap_or(u16::MAX);
+        acc.record_insertion_span(
+            frame,
+            InsDiffSite {
+                left_r: anchor_r,
+                right_r: anchor_r,
+                q_after1,
+                inserted_len: slices.cand_slice.len() - (l_q + 1),
+            },
+            has_indel_3d,
+            rel_indel_hint,
+        );
+    }
+}
+
+/// Computes exact construct-frame differences, 3D-only overhang contributions, unscored position
+/// accounting, and construct-frame `top_defect` / `events` between a candidate and its
+/// `ParentAnchored` parent (`INV-AUDIT-STAGE-SSOT-3`).
+pub(super) fn analyze_parent_anchored_construct_diff(
+    table: &HoistedClusterEpistasisTable,
+    cand: CandFrameSlices<'_>,
+    frame: &ParentConstructFrame<'_>,
+    mpnn_context: Option<BatchMpnnContext<'_>>,
+    has_indel_3d: bool,
+) -> ConstructDiffOutcome {
+    let Some(slices) = resolve_diff_slice_pair(cand, frame) else {
+        return ConstructDiffOutcome {
+            top_defect: Some("WT".to_owned()),
+            ..ConstructDiffOutcome::default()
+        };
+    };
+
+    let rel_indel_hint = (cand.rel_msa_indep_delta.is_finite() && cand.rel_msa_indep_delta < -1e-4)
+        .then_some(cand.rel_msa_indep_delta)
+        .or(cand.scan_indel_penalty);
+
+    let mut acc = DiffAccumulator::default();
+    let equal_len_few_subs = slices.cand_slice.len() == slices.parent_slice.len()
+        && slices
+            .parent_slice
+            .iter()
+            .zip(slices.cand_slice.iter())
+            .filter(|(a, b)| a != b)
+            .take(3)
+            .count()
+            <= 2;
+    if equal_len_few_subs {
+        for (i, (&ref_aa, &cand_aa)) in slices
+            .parent_slice
+            .iter()
+            .zip(slices.cand_slice.iter())
+            .enumerate()
+        {
+            if cand_aa != ref_aa {
+                acc.record_substitution(
+                    table,
+                    frame,
+                    SubDiffSite {
+                        r_idx: slices.r_offset + i,
+                        q_pos1_disp: slices.q_offset + i + 1,
+                        ref_aa,
+                        cand_aa,
+                    },
+                    mpnn_context,
+                );
+            }
+        }
+        return acc.into_outcome();
+    }
+
+    let extrema = record_projected_interior_diffs(
+        &mut acc,
+        table,
+        frame,
+        slices,
+        mpnn_context,
+        has_indel_3d,
+        rel_indel_hint,
+    );
+    record_terminal_indel_diffs(
+        &mut acc,
+        frame,
+        slices,
+        extrema,
+        has_indel_3d,
+        rel_indel_hint,
+    );
+    acc.into_outcome()
+}

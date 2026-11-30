@@ -974,11 +974,14 @@ impl CargoToExpressedFrame {
         crop.crop_applied = crop.trimmed_n_term_residues > 0 || crop.trimmed_c_term_residues > 0;
     }
 
-    pub(super) fn rebase_crop_abstention_reason(self, reason: &mut Option<Cow<'static, str>>) {
+    pub(super) fn rebase_crop_abstention_reason(
+        self,
+        reason: &mut Option<(super::outcomes::CropAbstentionKind, Cow<'static, str>)>,
+    ) {
         if self.offset0 == 0 {
             return;
         }
-        if let Some(cow) = reason.as_mut()
+        if let Some((_, cow)) = reason.as_mut()
             && let Some(shifted) = shift_text_aa_coords(cow.as_ref(), self.offset0)
         {
             *cow = Cow::Owned(shifted);

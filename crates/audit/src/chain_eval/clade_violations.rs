@@ -617,12 +617,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     ConstructDefect::Substituted { query_pos, actual } => (
                         ConstructDefectKind::Substituted,
                         active_map.local_to_construct1(query_pos.as_usize()),
-                        Some(char::from(actual.to_ascii_upper()).to_string()),
+                        Some(actual),
                     ),
                 };
                 ConstructColumnViolationDto {
                     centroid_col_1based: v.centroid_col.to_1based(),
-                    conserved_residue: char::from(v.conserved_residue.to_ascii_upper()).to_string(),
+                    conserved_residue: v.conserved_residue,
                     shannon_entropy_bits: v.shannon_entropy_bits,
                     clade_occupancy: v.clade_occupancy,
                     in_cofactor_contact: args.contact_positions.contains(&v.centroid_col),

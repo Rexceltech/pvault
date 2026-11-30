@@ -24,7 +24,7 @@
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
-    AuditDiagnosticCode, AuditIssueSeverity, CofactorProvenance, ConstructAuditQuery,
+    AuditIssueCode, AuditIssueSeverity, CofactorProvenance, ConstructAuditQuery,
     ConstructAuditReportDto, ConstructNoveltyStatus, VaultAuditExt, check_report_coherence,
 };
 use pvault_core::biophysics::{
@@ -725,7 +725,7 @@ fn canary_req3_homopolymer_guard_all_intents_and_his_tag_negative_controls() {
             let homo_hits: Vec<_> = rep
                 .issues
                 .iter()
-                .filter(|d| d.code == AuditDiagnosticCode::LowComplexityHomopolymer)
+                .filter(|d| d.code == AuditIssueCode::LowComplexityHomopolymer)
                 .collect();
             assert_eq!(
                 homo_hits.len(),
@@ -761,7 +761,7 @@ fn canary_req3_homopolymer_guard_all_intents_and_his_tag_negative_controls() {
         assert!(
             !rep.issues
                 .iter()
-                .any(|d| d.code == AuditDiagnosticCode::LowComplexityHomopolymer),
+                .any(|d| d.code == AuditIssueCode::LowComplexityHomopolymer),
             "{name}: benign tag/linker must NOT emit LOW_COMPLEXITY_HOMOPOLYMER"
         );
     }
@@ -790,7 +790,7 @@ fn canary_req3_duplicate_chain_header_non_identical_warns_and_homodimer_silent()
     let dup = conflict_rep
         .issues
         .iter()
-        .find(|d| d.code == AuditDiagnosticCode::DuplicateChainHeader)
+        .find(|d| d.code == AuditIssueCode::DuplicateChainHeader)
         .expect("must emit DUPLICATE_CHAIN_HEADER");
     assert_eq!(dup.severity, AuditIssueSeverity::Warning);
 
@@ -804,7 +804,7 @@ fn canary_req3_duplicate_chain_header_non_identical_warns_and_homodimer_silent()
         !homo_rep
             .issues
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::DuplicateChainHeader),
+            .any(|d| d.code == AuditIssueCode::DuplicateChainHeader),
         "Identical homodimer copies sharing a header must NOT emit DUPLICATE_CHAIN_HEADER"
     );
 }
@@ -877,7 +877,7 @@ fn canary_req3_pmhc_9mer_admission_order_invariance_and_truthful_novelty_prose()
         assert!(
             !rep.issues
                 .iter()
-                .any(|d| d.code == AuditDiagnosticCode::TooShortPeptide),
+                .any(|d| d.code == AuditIssueCode::TooShortPeptide),
             "{label}: 9-aa MHC-I peptide must NOT emit TooShortPeptide"
         );
         assert_eq!(
@@ -903,7 +903,7 @@ fn canary_req3_pmhc_9mer_admission_order_invariance_and_truthful_novelty_prose()
         mono_pep
             .issues
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::TooShortPeptide)
+            .any(|d| d.code == AuditIssueCode::TooShortPeptide)
     );
     let dna_partner = format!(">Pep\nGILGFVFTL\n>DNA\n{}\n", "ATGGCTAGC".repeat(12));
     let pep_dna = svc
@@ -914,7 +914,7 @@ fn canary_req3_pmhc_9mer_admission_order_invariance_and_truthful_novelty_prose()
         pep_dna
             .issues
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::TooShortPeptide)
+            .any(|d| d.code == AuditIssueCode::TooShortPeptide)
     );
 
     // 3. [DNA, HLA, B2M] preserves AlreadySolved (`INV-AUDIT-SHORT-CIRCUIT-5`) with truthful "2/3 submitted chains".
@@ -930,7 +930,7 @@ fn canary_req3_pmhc_9mer_admission_order_invariance_and_truthful_novelty_prose()
     let solved_diag = rep_sc
         .issues
         .iter()
-        .find(|d| d.code == AuditDiagnosticCode::PdbAlreadySolved)
+        .find(|d| d.code == AuditIssueCode::PdbAlreadySolved)
         .expect("must emit PdbAlreadySolved");
     assert!(
         solved_diag.message.contains("2/3 submitted chains")
@@ -1115,7 +1115,7 @@ fn canary_req4_finding2_lowres_disulfide_p53_conjunction_and_cytosolic_gate() {
         !rep_div
             .issues
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::PutativeConservedDisulfideLowres),
+            .any(|d| d.code == AuditIssueCode::PutativeConservedDisulfideLowres),
         "p53 Ca=6.0/Cb=7.1 MUST NOT emit PUTATIVE_CONSERVED_DISULFIDE_LOWRES"
     );
     assert_eq!(
@@ -1142,7 +1142,7 @@ fn canary_req4_finding2_lowres_disulfide_p53_conjunction_and_cytosolic_gate() {
         !rep_cyto
             .issues
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::PutativeConservedDisulfideLowres),
+            .any(|d| d.code == AuditIssueCode::PutativeConservedDisulfideLowres),
         "Cytosolic non-Ig pair must not emit PUTATIVE_CONSERVED_DISULFIDE_LOWRES"
     );
 
@@ -1160,7 +1160,7 @@ fn canary_req4_finding2_lowres_disulfide_p53_conjunction_and_cytosolic_gate() {
         rep_sec
             .issues
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::PutativeConservedDisulfideLowres),
+            .any(|d| d.code == AuditIssueCode::PutativeConservedDisulfideLowres),
         "True secreted low-res disulfide (Ca=7.0, Cb=5.0) must still be detected"
     );
 }

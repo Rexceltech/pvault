@@ -117,7 +117,7 @@ fn syn1_comments_escaped_whitespace_and_colon_parsing() {
         assert_eq!(parsed.issues.len(), 1, "raw={raw:?}");
         assert!(has_issue_sev(
             &parsed.issues,
-            AuditDiagnosticCode::EmptySequence,
+            AuditIssueCode::EmptySequence,
             AuditIssueSeverity::Error
         ));
     }
@@ -151,13 +151,13 @@ fn syn1_comments_escaped_whitespace_and_colon_parsing() {
         gapped_af
             .issues
             .iter()
-            .any(|i| i.code == AuditDiagnosticCode::AlignmentGapsStripped)
+            .any(|i| i.code == AuditIssueCode::AlignmentGapsStripped)
     );
     assert!(
         !gapped_af
             .issues
             .iter()
-            .any(|i| i.code == AuditDiagnosticCode::InvalidSequenceInput)
+            .any(|i| i.code == AuditIssueCode::InvalidSequenceInput)
     );
 
     // Colon inside FASTA body warns without double-counting; raw colon splits 2 chains
@@ -166,17 +166,20 @@ fn syn1_comments_escaped_whitespace_and_colon_parsing() {
         (mixed.chains.len(), mixed.chains[0].residues.len()),
         (1, 40)
     );
-    assert!(mixed.issues.iter().any(
-        |d| d.code == AuditDiagnosticCode::FastaColonSeparatorIgnored
-            && d.severity == AuditIssueSeverity::Warning
-            && d.category == ConstructDiagnosticCategory::InputValidation
-            && d.message.contains("raw non-FASTA mode")
-    ));
+    assert!(
+        mixed
+            .issues
+            .iter()
+            .any(|d| d.code == AuditIssueCode::FastaColonSeparatorIgnored
+                && d.severity == AuditIssueSeverity::Warning
+                && d.category == ConstructDiagnosticCategory::InputValidation
+                && d.message.contains("raw non-FASTA mode"))
+    );
     assert!(
         !mixed
             .issues
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::NonIupacCharactersStripped)
+            .any(|d| d.code == AuditIssueCode::NonIupacCharactersStripped)
     );
     let raw_pair = parse_audit_chains_tolerant("MKTAYIAKQR:QISFVKSHFS");
     assert_eq!(raw_pair.chains.len(), 2);
@@ -206,13 +209,13 @@ fn syn1_accessions_prose_punctuation_and_valid_short_controls() {
         let err = p
             .issues
             .iter()
-            .find(|i| i.code == AuditDiagnosticCode::InvalidSequenceInput)
+            .find(|i| i.code == AuditIssueCode::InvalidSequenceInput)
             .expect(acc);
         assert_eq!(err.severity, AuditIssueSeverity::Error);
         assert!(
             err.remediation
                 .as_deref()
-                .is_some_and(|r| r.contains("pvault_lookup_accession"))
+                .is_some_and(|r| r.contains("accession lookup") && r.contains("`parent`"))
         );
     }
 
@@ -239,7 +242,7 @@ fn syn1_accessions_prose_punctuation_and_valid_short_controls() {
         assert!(
             p.issues
                 .iter()
-                .any(|i| i.code == AuditDiagnosticCode::InvalidSequenceInput)
+                .any(|i| i.code == AuditIssueCode::InvalidSequenceInput)
         );
     }
     for bad in [
@@ -296,7 +299,7 @@ fn syn2_three_letter_iupac_fail_closed_and_gapped_1letter_preserved() {
         let err = parsed
             .issues
             .iter()
-            .find(|i| i.code == AuditDiagnosticCode::InvalidSequenceInput)
+            .find(|i| i.code == AuditIssueCode::InvalidSequenceInput)
             .expect(raw);
         assert_eq!(err.severity, AuditIssueSeverity::Error);
         assert!(err.message.contains("3-letter"));
@@ -307,8 +310,7 @@ fn syn2_three_letter_iupac_fail_closed_and_gapped_1letter_preserved() {
         );
         assert!(!parsed.issues.iter().any(|i| matches!(
             i.code,
-            AuditDiagnosticCode::PyrrolysineUagRecodingRisk
-                | AuditDiagnosticCode::SelenocysteineUgaStopRisk
+            AuditIssueCode::PyrrolysineUagRecodingRisk | AuditIssueCode::SelenocysteineUgaStopRisk
         )));
     }
     for (raw, expected_len) in [
@@ -327,7 +329,7 @@ fn syn2_three_letter_iupac_fail_closed_and_gapped_1letter_preserved() {
         assert!(
             !p.issues
                 .iter()
-                .any(|i| i.code == AuditDiagnosticCode::InvalidSequenceInput)
+                .any(|i| i.code == AuditIssueCode::InvalidSequenceInput)
         );
     }
 }
@@ -342,14 +344,14 @@ fn syn2_pyrrolysine_uag_recoding_warning() {
         !parsed_o
             .issues
             .iter()
-            .any(|i| i.code == AuditDiagnosticCode::AmbiguousResidueDetected)
+            .any(|i| i.code == AuditIssueCode::AmbiguousResidueDetected)
     );
 
     let parsed_ox = parse_audit_chains_tolerant("MKTAYIAKQRXISFVOKSHFSRQLEERLGLIEVQAPILSRV");
     let ambig = parsed_ox
         .issues
         .iter()
-        .find(|i| i.code == AuditDiagnosticCode::AmbiguousResidueDetected)
+        .find(|i| i.code == AuditIssueCode::AmbiguousResidueDetected)
         .expect("X");
     assert!(ambig.message.contains("(X)") && !ambig.message.contains('O'));
 
@@ -359,7 +361,7 @@ fn syn2_pyrrolysine_uag_recoding_warning() {
         .emit();
     let pyl: Vec<_> = diags
         .iter()
-        .filter(|d| d.code == AuditDiagnosticCode::PyrrolysineUagRecodingRisk)
+        .filter(|d| d.code == AuditIssueCode::PyrrolysineUagRecodingRisk)
         .collect();
     assert_eq!(
         (pyl.len(), pyl[0].severity, pyl[0].span),
@@ -372,7 +374,7 @@ fn syn2_pyrrolysine_uag_recoding_warning() {
             .as_deref()
             .is_some_and(|r| r.contains("pylT") && r.contains("pylS"))
     );
-    assert_no_code(&diags, AuditDiagnosticCode::AmbiguousResidueDetected, "pyl");
+    assert_no_code(&diags, AuditIssueCode::AmbiguousResidueDetected, "pyl");
 }
 
 #[test]
@@ -388,7 +390,7 @@ fn syn2_stops_ambiguous_unicode_and_empty_record_labels() {
     let stop = parsed
         .issues
         .iter()
-        .find(|d| d.code == AuditDiagnosticCode::InternalStopCodon)
+        .find(|d| d.code == AuditIssueCode::InternalStopCodon)
         .expect("stop");
     assert_eq!(
         (stop.severity, stop.span),
@@ -397,7 +399,7 @@ fn syn2_stops_ambiguous_unicode_and_empty_record_labels() {
     let amb = parsed
         .issues
         .iter()
-        .find(|d| d.code == AuditDiagnosticCode::AmbiguousResidueDetected)
+        .find(|d| d.code == AuditIssueCode::AmbiguousResidueDetected)
         .expect("amb");
     assert_eq!(
         (amb.severity, amb.span),
@@ -406,21 +408,21 @@ fn syn2_stops_ambiguous_unicode_and_empty_record_labels() {
     assert!(amb.message.contains("(X/B/Z)"));
     assert!(has_issue_sev(
         &parsed.issues,
-        AuditDiagnosticCode::AlignmentGapsStripped,
+        AuditIssueCode::AlignmentGapsStripped,
         AuditIssueSeverity::Info
     ));
     assert!(
         !parse_audit_chains_tolerant(">q2\nMKLAVW*")
             .issues
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::InternalStopCodon)
+            .any(|d| d.code == AuditIssueCode::InternalStopCodon)
     );
     let all_empty = parse_audit_chains_tolerant(">empty\n***---...");
     assert!(
         all_empty.chains.is_empty()
             && has_issue_sev(
                 &all_empty.issues,
-                AuditDiagnosticCode::EmptySequence,
+                AuditIssueCode::EmptySequence,
                 AuditIssueSeverity::Error
             )
     );
@@ -430,7 +432,7 @@ fn syn2_stops_ambiguous_unicode_and_empty_record_labels() {
     let stripped = uni
         .issues
         .iter()
-        .find(|d| d.code == AuditDiagnosticCode::NonIupacCharactersStripped)
+        .find(|d| d.code == AuditIssueCode::NonIupacCharactersStripped)
         .expect("stripped");
     assert!(
         stripped
@@ -449,7 +451,7 @@ fn syn2_stops_ambiguous_unicode_and_empty_record_labels() {
     let emp = mixed
         .issues
         .iter()
-        .find(|d| d.code == AuditDiagnosticCode::EmptySequence)
+        .find(|d| d.code == AuditIssueCode::EmptySequence)
         .expect("emp");
     assert_eq!(emp.chain_id, None);
     assert_eq!(
@@ -509,12 +511,14 @@ VTTFSYGVQC FSRYPDHMKQ HDFFKSAMPE GYVQERTIFF KDDGNYKTRA EVKFEGDTLV 120";
         );
     }
     let p101 = parse_audit_chains_tolerant(gb_101);
-    assert!(p101.issues.iter().any(
-        |i| i.code == AuditDiagnosticCode::NonIupacCharactersStripped
-            && i.severity == AuditIssueSeverity::Info
-            && i.message.contains("from chain 'query_1'")
-            && !i.message.contains("from chain '101'")
-    ));
+    assert!(
+        p101.issues
+            .iter()
+            .any(|i| i.code == AuditIssueCode::NonIupacCharactersStripped
+                && i.severity == AuditIssueSeverity::Info
+                && i.message.contains("from chain 'query_1'")
+                && !i.message.contains("from chain '101'"))
+    );
 
     let empty_fa = parse_audit_chains_tolerant(">\nMKTAYIAKQR\n>\nQISFVKSHFS");
     assert_eq!(
@@ -554,7 +558,7 @@ fn multiline_fastas_corrupted_controls_and_header_annotations() {
         assert!(
             !p.issues
                 .iter()
-                .any(|i| i.code == AuditDiagnosticCode::InvalidSequenceInput)
+                .any(|i| i.code == AuditIssueCode::InvalidSequenceInput)
         );
     }
     for bad in [
@@ -567,7 +571,7 @@ fn multiline_fastas_corrupted_controls_and_header_annotations() {
         assert!(
             has_issue_sev(
                 &p.issues,
-                AuditDiagnosticCode::NonIupacCharactersStripped,
+                AuditIssueCode::NonIupacCharactersStripped,
                 AuditIssueSeverity::Warning
             ),
             "{bad}"
@@ -672,7 +676,7 @@ fn defaults_vault_label_and_explicit_invalid_input_no_centroid_sub() {
         assert!(rep.chains.is_empty());
         assert_has_code(
             &rep.all_diagnostics(),
-            AuditDiagnosticCode::EmptySequence,
+            AuditIssueCode::EmptySequence,
             invalid_raw,
         );
 
@@ -699,7 +703,7 @@ fn nucleotide_detector_matrix() {
     let has_nt = |fa: &str| {
         has_issue_sev(
             &parse_audit_chains_tolerant(fa).issues,
-            AuditDiagnosticCode::NucleotideLikeSequence,
+            AuditIssueCode::NucleotideLikeSequence,
             AuditIssueSeverity::Error,
         )
     };
@@ -780,7 +784,7 @@ fn three_layer_x_unk_guard_and_mixed_multimer() {
     assert_eq!(x_rep.status, ConstructPreFlightStatus::Error);
     assert_has_code(
         &x_rep.all_diagnostics(),
-        AuditDiagnosticCode::AmbiguousResidueSequence,
+        AuditIssueCode::AmbiguousResidueSequence,
         "30x X",
     );
     let x_ch = &x_rep.chains[0];
@@ -801,20 +805,20 @@ fn three_layer_x_unk_guard_and_mixed_multimer() {
     let p_err = parse_audit_chains_tolerant(&format!(">len15\n{}X", "A".repeat(14)));
     assert!(has_issue_sev(
         &p_err.issues,
-        AuditDiagnosticCode::AmbiguousResidueSequence,
+        AuditIssueCode::AmbiguousResidueSequence,
         AuditIssueSeverity::Error
     ));
     let p_warn = parse_audit_chains_tolerant(&format!(">len16\n{}X", "A".repeat(15)));
     assert!(has_issue_sev(
         &p_warn.issues,
-        AuditDiagnosticCode::AmbiguousResidueDetected,
+        AuditIssueCode::AmbiguousResidueDetected,
         AuditIssueSeverity::Warning
     ));
     assert!(
         !p_warn
             .issues
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::AmbiguousResidueSequence)
+            .any(|d| d.code == AuditIssueCode::AmbiguousResidueSequence)
     );
 
     assert!(
@@ -919,12 +923,12 @@ fn nucleotide_short_circuit_monomer_and_multimer() {
     );
     assert_no_code(
         &plus_one.all_diagnostics(),
-        AuditDiagnosticCode::MultimerZeroPairedSpecies,
+        AuditIssueCode::MultimerZeroPairedSpecies,
         "dna+1",
     );
     assert_no_code(
         &plus_one.all_diagnostics(),
-        AuditDiagnosticCode::ComplexBufferPhPass,
+        AuditPassCode::ComplexBufferPhPass,
         "dna+1",
     );
 
@@ -935,7 +939,7 @@ fn nucleotide_short_circuit_monomer_and_multimer() {
         .expect("dna+homo");
     assert_has_code(
         &plus_homo.all_diagnostics(),
-        AuditDiagnosticCode::HomomerCoevolutionSkipped,
+        AuditSkippedCode::HomomerCoevolutionSkipped,
         "dna+homo",
     );
 
@@ -992,7 +996,14 @@ fn nucleotide_short_circuit_stage5_chain_id_preservation() {
     let para = nov_p
         .paralog_competition_diagnostics
         .iter()
-        .find(|d| d.code == AuditDiagnosticCode::ParalogousSubunitCompetition)
+        .find_map(|d| match d {
+            crate::dto::CheckEmission::Issue(i)
+                if i.code == AuditIssueCode::ParalogousSubunitCompetition =>
+            {
+                Some(i)
+            }
+            _ => None,
+        })
         .expect("paralog");
     assert!(
         para.message.contains("Chain #2 ('protA')")
@@ -1070,7 +1081,7 @@ fn short_peptide_skips_homology_on_large_vault() {
     );
     assert_eq!(mix.chains[1].cluster_id, Some(0));
     assert!(mix.all_diagnostics().iter().any(|d| d.chain_id == Some(1)
-        && d.code == AuditDiagnosticCode::ShortPeptideHomologySkipped
+        && d.code == AuditSkippedCode::ShortPeptideHomologySkipped
         && d.severity == ConstructDiagnosticSeverity::Skipped));
 
     let mut singleton_bm = RoaringBitmap::new();
@@ -1081,7 +1092,7 @@ fn short_peptide_skips_homology_on_large_vault() {
     assert_eq!(seeded.chains[0].cluster_id, Some(1));
     assert_no_code(
         &seeded.all_diagnostics(),
-        AuditDiagnosticCode::ShortPeptideHomologySkipped,
+        AuditSkippedCode::ShortPeptideHomologySkipped,
         "singleton",
     );
 }
@@ -1096,17 +1107,17 @@ fn ultra_short_peptide_precedence_pure_linker_and_uncropped_anchors() {
         .expect("7aa");
     assert_has_code(
         &rep_short.all_diagnostics(),
-        AuditDiagnosticCode::TooShortPeptide,
+        AuditIssueCode::TooShortPeptide,
         "7aa",
     );
     assert_no_code(
         &rep_short.all_diagnostics(),
-        AuditDiagnosticCode::TmInCytosolic,
+        AuditIssueCode::TmInCytosolic,
         "7aa",
     );
     assert_no_code(
         &rep_short.all_diagnostics(),
-        AuditDiagnosticCode::BufferSolubilityPh74Pass,
+        AuditPassCode::BufferSolubilityPh74Pass,
         "7aa",
     );
 
@@ -1115,12 +1126,12 @@ fn ultra_short_peptide_precedence_pure_linker_and_uncropped_anchors() {
         .expect("amb7");
     assert_has_code(
         &rep_amb.all_diagnostics(),
-        AuditDiagnosticCode::AmbiguousResidueSequence,
+        AuditIssueCode::AmbiguousResidueSequence,
         "amb7",
     );
     assert_no_code(
         &rep_amb.all_diagnostics(),
-        AuditDiagnosticCode::TooShortPeptide,
+        AuditIssueCode::TooShortPeptide,
         "amb7",
     );
 
@@ -1132,12 +1143,12 @@ fn ultra_short_peptide_precedence_pure_linker_and_uncropped_anchors() {
         .expect("linker");
     assert_has_code(
         &rep_link.all_diagnostics(),
-        AuditDiagnosticCode::InterDomainLinkerSkipped,
+        AuditSkippedCode::InterDomainLinkerSkipped,
         "pure linker",
     );
     assert_no_code(
         &rep_link.all_diagnostics(),
-        AuditDiagnosticCode::InterDomainLinkerLiability,
+        AuditIssueCode::InterDomainLinkerLiability,
         "pure linker",
     );
 
@@ -1177,13 +1188,13 @@ fn syn3_batch_stage0_validation_and_unanchored_divergent_anchor() {
     let rep = svc.audit_construct(&q_cold).expect("cold batch");
     assert!(has_issue_sev(
         &rep.issues,
-        AuditDiagnosticCode::EmptySequence,
+        AuditIssueCode::EmptySequence,
         AuditIssueSeverity::Warning
     ));
     assert_eq!(
         rep.issues
             .iter()
-            .filter(|i| i.code == AuditDiagnosticCode::InvalidSequenceInput
+            .filter(|i| i.code == AuditIssueCode::InvalidSequenceInput
                 && i.severity == AuditIssueSeverity::Warning)
             .count(),
         3
@@ -1191,21 +1202,28 @@ fn syn3_batch_stage0_validation_and_unanchored_divergent_anchor() {
     assert!(
         !rep.issues
             .iter()
-            .any(|i| i.code == AuditDiagnosticCode::BatchHeterogeneousFamiliesWarn)
+            .any(|i| i.code == AuditIssueCode::BatchHeterogeneousFamiliesWarn)
     );
     let lb = rep.batch_leaderboard.as_ref().expect("leaderboard");
     assert_eq!(lb.len(), 6);
-    assert!(!lb[0].is_unaligned_outlier && !lb[1].is_unaligned_outlier);
+    assert!(
+        lb[0].status == pvault_core::epistasis::BatchVariantStatus::Scored
+            && lb[1].status == pvault_core::epistasis::BatchVariantStatus::Scored
+    );
     for bad_lbl in ["prose", "acc", "three"] {
         let row = lb
             .iter()
             .find(|e| e.construct_label == bad_lbl)
             .expect(bad_lbl);
         assert!(
-            row.is_unaligned_outlier
-                && row.top_defect == "INVALID_SEQUENCE_INPUT"
+            matches!(
+                row.status,
+                pvault_core::epistasis::BatchVariantStatus::Outlier(
+                    pvault_core::epistasis::BatchOutlierKind::InvalidSequenceInput
+                )
+            ) && row.top_defect.is_none()
                 && row.mutated_sites == 0
-                && row.composite_score.abs() < 1e-6
+                && row.composite_score.is_none()
                 && row.rank >= 3
         );
     }
@@ -1213,7 +1231,14 @@ fn syn3_batch_stage0_validation_and_unanchored_divergent_anchor() {
         .iter()
         .find(|e| e.construct_label == "empty_one")
         .expect("empty");
-    assert!(emp.is_unaligned_outlier && emp.top_defect == "EMPTY_SEQUENCE");
+    assert!(
+        matches!(
+            emp.status,
+            pvault_core::epistasis::BatchVariantStatus::Outlier(
+                pvault_core::epistasis::BatchOutlierKind::EmptySequence
+            )
+        ) && emp.top_defect.is_none()
+    );
     assert_coherent(&rep, "syn3 cold batch");
 
     // Unanchored rank-1 divergent ortholog shows ANCHOR
@@ -1230,22 +1255,25 @@ fn syn3_batch_stage0_validation_and_unanchored_divergent_anchor() {
         (
             r1.construct_label.as_str(),
             r1.rank,
-            r1.ranking_mode,
-            r1.top_defect.as_str()
+            rep_h
+                .batch_leaderboard_meta
+                .as_ref()
+                .map(|m| m.ranking_mode),
+            r1.top_defect.as_deref()
         ),
         (
             "kras_g12d",
             1,
-            BatchRankingMode::DivergentOrtholog,
-            "ANCHOR"
+            Some(BatchRankingMode::DivergentOrtholog),
+            Some("ANCHOR")
         )
     );
-    assert!(r1.composite_score.abs() <= 1e-6);
+    assert!(r1.composite_score.is_some_and(|v| v.abs() <= 1e-6));
     assert!(
         rep_h
             .issues
             .iter()
-            .any(|i| i.code == AuditDiagnosticCode::BatchHeterogeneousFamiliesWarn)
+            .any(|i| i.code == AuditIssueCode::BatchHeterogeneousFamiliesWarn)
     );
     assert_coherent(&rep_h, "syn3 hetero");
 }
@@ -1266,7 +1294,7 @@ fn syn6_explicit_parent_mismatch_and_divergent_escalation() {
     assert_eq!(rep_unrel.status, ConstructPreFlightStatus::Warning);
     assert!(has_issue_sev(
         &rep_unrel.issues,
-        AuditDiagnosticCode::EpistasisFitnessSkipped,
+        AuditIssueCode::ParentHomologyMismatch,
         AuditIssueSeverity::Warning
     ));
     assert_coherent(&rep_unrel, "syn6 unrel");
@@ -1280,7 +1308,7 @@ fn syn6_explicit_parent_mismatch_and_divergent_escalation() {
         rep_hom
             .issues
             .iter()
-            .filter(|i| i.code == AuditDiagnosticCode::EpistasisFitnessSkipped
+            .filter(|i| i.code == AuditIssueCode::ParentHomologyMismatch
                 && i.severity == AuditIssueSeverity::Warning)
             .count(),
         1
@@ -1297,7 +1325,7 @@ fn syn6_explicit_parent_mismatch_and_divergent_escalation() {
     q_div.include_epistasis = true;
     assert!(has_issue_sev(
         &svc_deep.audit_construct(&q_div).expect("div deep").issues,
-        AuditDiagnosticCode::EpistasisFitnessSkipped,
+        AuditIssueCode::ParentHomologyMismatch,
         AuditIssueSeverity::Warning
     ));
 
@@ -1306,7 +1334,7 @@ fn syn6_explicit_parent_mismatch_and_divergent_escalation() {
         .build();
     assert!(has_issue_sev(
         &svc_solo.audit_construct(&q_div).expect("div solo").issues,
-        AuditDiagnosticCode::EpistasisFitnessSkipped,
+        AuditIssueCode::ParentHomologyMismatch,
         AuditIssueSeverity::Warning
     ));
 
@@ -1320,7 +1348,7 @@ fn syn6_explicit_parent_mismatch_and_divergent_escalation() {
             .expect("hom solo")
             .issues
             .iter()
-            .any(|i| i.code == AuditDiagnosticCode::EpistasisFitnessSkipped)
+            .any(|i| i.code == AuditIssueCode::ParentHomologyMismatch)
     );
 
     let orph_fa = format!(">ORPHAN\n{CANONICAL_EGFP}\n");
@@ -1328,7 +1356,7 @@ fn syn6_explicit_parent_mismatch_and_divergent_escalation() {
     q_orph.parent = Some(&hom_parent);
     assert!(has_issue_sev(
         &svc_deep.audit_construct(&q_orph).expect("orphan").issues,
-        AuditDiagnosticCode::EpistasisFitnessSkipped,
+        AuditIssueCode::ParentHomologyMismatch,
         AuditIssueSeverity::Warning
     ));
 
@@ -1342,14 +1370,14 @@ fn syn6_explicit_parent_mismatch_and_divergent_escalation() {
         !rep_un
             .issues
             .iter()
-            .any(|i| i.code == AuditDiagnosticCode::EpistasisFitnessSkipped)
+            .any(|i| i.code == AuditIssueCode::ParentHomologyMismatch)
     );
     assert!(
         rep_un
             .checks
             .skipped
             .iter()
-            .any(|s| s.code == AuditDiagnosticCode::EpistasisFitnessSkipped)
+            .any(|s| s.code == AuditSkippedCode::EpistasisFitnessSkipped)
     );
 }
 
@@ -1365,7 +1393,7 @@ fn syn6_tag_dms_window_and_short_motif_overlap() {
     assert_eq!(rep_tag.status, ConstructPreFlightStatus::Warning);
     assert!(has_issue_sev(
         &rep_tag.issues,
-        AuditDiagnosticCode::DmsWindowUnaligned,
+        AuditIssueCode::DmsWindowUnaligned,
         AuditIssueSeverity::Warning
     ));
     assert_coherent(&rep_tag, "syn6 tag dms");
@@ -1378,7 +1406,7 @@ fn syn6_tag_dms_window_and_short_motif_overlap() {
             .expect("core dms")
             .issues
             .iter()
-            .any(|i| i.code == AuditDiagnosticCode::DmsWindowUnaligned)
+            .any(|i| i.code == AuditIssueCode::DmsWindowUnaligned)
     );
 
     let shared_motif = "WKHDPYFTNMGQRLV";
@@ -1392,7 +1420,7 @@ fn syn6_tag_dms_window_and_short_motif_overlap() {
         .issues
         .iter()
         .find(|i| {
-            i.code == AuditDiagnosticCode::EpistasisFitnessSkipped
+            i.code == AuditIssueCode::ParentHomologyMismatch
                 && i.severity == AuditIssueSeverity::Warning
         })
         .expect("warn");
@@ -1411,8 +1439,7 @@ fn dna_io_orf_translation_codon_opt_and_edge_cases() {
         .audit_construct(&ConstructAuditQuery::new(UBIQ_DNA_BAD_MOTIFS))
         .expect("default");
     assert!(
-        def_rep.has_issue_code(AuditDiagnosticCode::NucleotideLikeSequence)
-            && def_rep.dna.is_none()
+        def_rep.has_issue_code(AuditIssueCode::NucleotideLikeSequence) && def_rep.dna.is_none()
     );
 
     // 2. LongestOrf translates cleanly, removes BsaI/rare codons, emits primers & edits
@@ -1421,7 +1448,7 @@ fn dna_io_orf_translation_codon_opt_and_edge_cases() {
         .with_dna_input_mode(DnaInputMode::LongestOrf)
         .with_emit_dna(true);
     let rep_dna = svc_poly.audit_construct(&q_dna).expect("longest_orf");
-    assert!(!rep_dna.has_issue_code(AuditDiagnosticCode::NucleotideLikeSequence));
+    assert!(!rep_dna.has_issue_code(AuditIssueCode::NucleotideLikeSequence));
     assert_eq!((rep_dna.chains.len(), rep_dna.chains[0].seq_len), (1, 30));
     let dna_sec = rep_dna.dna.as_ref().expect("dna");
     let tr = dna_sec.chains[0].translation.as_ref().expect("translation");
@@ -1502,7 +1529,7 @@ fn dna_io_large_cds_rna_frame1_and_fail_closed_controls() {
         p_prot
             .issues
             .iter()
-            .any(|i| i.code == AuditDiagnosticCode::InvalidSequenceInput && i.chain_id.is_none())
+            .any(|i| i.code == AuditIssueCode::InvalidSequenceInput && i.chain_id.is_none())
     );
 
     let bad_enz = vec!["NotARealEnzyme99".to_owned()];

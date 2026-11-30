@@ -25,8 +25,7 @@
 )]
 
 use pvault_audit::{
-    AuditDiagnosticCode, AuditIssueSeverity, ConstructAuditQuery, VaultAuditExt,
-    check_report_coherence,
+    AuditIssueCode, AuditIssueSeverity, ConstructAuditQuery, VaultAuditExt, check_report_coherence,
 };
 use pvault_core::biophysics::{ConstructPreFlightStatus, ExpressionHost};
 use pvault_core::dna::{
@@ -122,7 +121,7 @@ fn canary_pet_plasmid_canonical_forward_orf_beats_longer_antisense_ttg_shadow() 
     assert!(tr.frame > 0, "Expected forward frame, got {}", tr.frame);
     assert!(!tr.alt_start_used);
     assert_eq!(tr.internal_stop_count, 0);
-    assert!(!report.has_issue_code(AuditDiagnosticCode::InternalStopCodon));
+    assert!(!report.has_issue_code(AuditIssueCode::InternalStopCodon));
 }
 
 #[test]
@@ -149,7 +148,7 @@ fn canary_r8_04_upstream_and_late_premature_internal_stop_emit_warning() {
     let stop_issue = report_shift
         .issues
         .iter()
-        .find(|i| i.code == AuditDiagnosticCode::InternalStopCodon)
+        .find(|i| i.code == AuditIssueCode::InternalStopCodon)
         .expect("R8_04 must emit INTERNAL_STOP_CODON warning instead of silently shifting");
     assert_eq!(stop_issue.severity, AuditIssueSeverity::Warning);
     assert_ne!(report_shift.status, ConstructPreFlightStatus::Pass);
@@ -178,7 +177,7 @@ fn canary_r8_04_upstream_and_late_premature_internal_stop_emit_warning() {
         report_late
             .issues
             .iter()
-            .any(|i| i.code == AuditDiagnosticCode::InternalStopCodon
+            .any(|i| i.code == AuditIssueCode::InternalStopCodon
                 && i.severity == AuditIssueSeverity::Warning),
         "Late premature stop before native TAA must emit INTERNAL_STOP_CODON warning"
     );
@@ -202,7 +201,7 @@ fn canary_fail_closed_dna_intake_protein_letters_low_entropy_and_multichain_isol
         );
         assert_eq!(report.status, ConstructPreFlightStatus::Error);
         assert!(report.issues.iter().any(|i| {
-            i.code == AuditDiagnosticCode::InvalidSequenceInput
+            i.code == AuditIssueCode::InvalidSequenceInput
                 && i.severity == AuditIssueSeverity::Error
                 && i.chain_id.is_none()
         }));
@@ -225,7 +224,7 @@ fn canary_fail_closed_dna_intake_protein_letters_low_entropy_and_multichain_isol
                 "Explicit {mode:?} must reject {label} with 0 chains"
             );
             assert!(
-                report.has_issue_code(AuditDiagnosticCode::InvalidSequenceInput),
+                report.has_issue_code(AuditIssueCode::InvalidSequenceInput),
                 "Explicit {mode:?} must emit INVALID_SEQUENCE_INPUT for {label}"
             );
         }
@@ -239,7 +238,7 @@ fn canary_fail_closed_dna_intake_protein_letters_low_entropy_and_multichain_isol
         .expect("default mode CGC*60");
     assert!(check_report_coherence(&report_off).is_empty());
     assert!(
-        report_off.has_issue_code(AuditDiagnosticCode::NucleotideLikeSequence),
+        report_off.has_issue_code(AuditIssueCode::NucleotideLikeSequence),
         "Default protein mode must reject CGC*60 as NUCLEOTIDE_LIKE_SEQUENCE"
     );
     assert!(
@@ -265,15 +264,17 @@ fn canary_fail_closed_dna_intake_protein_letters_low_entropy_and_multichain_isol
     assert_eq!(report_multi.chains[0].chain_id, 1);
     assert_eq!(report_multi.chains[0].header, "Good_Dna_Seg2");
     assert!(
-        report_multi.issues.iter().any(|i| {
-            i.code == AuditDiagnosticCode::InvalidSequenceInput && i.chain_id.is_none()
-        }),
+        report_multi
+            .issues
+            .iter()
+            .any(|i| { i.code == AuditIssueCode::InvalidSequenceInput && i.chain_id.is_none() }),
         "Rejected segment #1 must emit complex-scoped INVALID_SEQUENCE_INPUT (chain_id: None)"
     );
     assert!(
-        !report_multi.issues.iter().any(|i| {
-            i.code == AuditDiagnosticCode::InvalidSequenceInput && i.chain_id == Some(1)
-        }),
+        !report_multi
+            .issues
+            .iter()
+            .any(|i| { i.code == AuditIssueCode::InvalidSequenceInput && i.chain_id == Some(1) }),
         "Rejected segment #1 must NOT collide with accepted Chain #1"
     );
 }
@@ -311,7 +312,7 @@ fn canary_dna_synthesis_hazard_surfaces_in_issues_and_homomer_status() {
     let hazard_issue = report
         .issues
         .iter()
-        .find(|i| i.code == AuditDiagnosticCode::DnaSynthesisHazardUnresolved)
+        .find(|i| i.code == AuditIssueCode::DnaSynthesisHazardUnresolved)
         .expect("DNA_SYNTHESIS_HAZARD_UNRESOLVED must surface in report.issues");
     assert_eq!(hazard_issue.severity, AuditIssueSeverity::Warning);
     assert!(hazard_issue.affects_chain(1));

@@ -36,28 +36,27 @@ pub use chain_eval::outcomes::{
     CropDecision, CropReason, DisulfideClass, DisulfideRedoxContext, TagCassetteOutcome,
     classify_disulfide_pair, classify_disulfide_pair_with_context,
 };
-pub use coherence::{
-    CoherenceViolation, CoherenceViolationKind, check_report_coherence,
-    check_report_coherence_for_pin,
-};
-pub use diagnostics::AuditDiagnosticCode;
+pub use coherence::{CoherenceViolation, CoherenceViolationKind, check_report_coherence};
+pub use diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 pub use dna::{ChainDnaReportDto, ConstructDnaReportDto};
 pub use domak_3d::{Domak3dInput, segment_domains_domak_3d};
 pub use dto::{
     AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext,
-    AuditTargetKind, ChainPassedChecksDto, ChainSurfaceAuditDto, ChainViabilityDto,
-    CofactorAnnotationDto, CofactorProvenance, ComplexViabilityReportDto, ConstructAuditDefaults,
-    ConstructAuditQuery, ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
-    ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
-    ConstructTemplateMutationDto, DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, DnaEmitMode,
-    DomainAttributionDto, EpistasisResolutionInput, OrthologBackupDto, PdbSubunitMappingDto,
-    PostCropDeltaDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
-    SynthesizedConstructVariantDto, VariantMutationDto, VaultLabel, opt_structure_source_wire,
+    AuditTargetKind, ChainPassedChecksDto, ChainResolvedCodesDto, ChainSurfaceAuditDto,
+    ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance, ComplexViabilityReportDto,
+    ConstructAuditDefaults, ConstructAuditQuery, ConstructAuditReportDto,
+    ConstructColumnViolationDto, ConstructDefectKind, ConstructDomainSource,
+    ConstructDomainSpanDto, ConstructNoveltyStatus, ConstructTemplateMutationDto,
+    DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, DnaEmitMode, DomainAttributionDto,
+    EpistasisResolutionInput, OrthologBackupDto, PdbSubunitMappingDto, PostCropDeltaDto,
+    ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
+    SynthesizedConstructVariantDto, SynthesizedVariantKind, VariantMutationDto, VaultLabel,
+    opt_structure_source_wire,
 };
 pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, MAX_DNA_INPUT_BP_PER_CHAIN,
-    MAX_DNA_INPUT_TOTAL_BP, TolerantParsedChains, parse_audit_chains_tolerant,
-    parse_audit_chains_tolerant_with_dna,
+    MAX_DNA_INPUT_TOTAL_BP, TolerantParsedChains, is_accession_like_sequence_token,
+    parse_audit_chains_tolerant, parse_audit_chains_tolerant_with_dna,
 };
 pub use multimer::is_o2_labile_fes_hint;
 pub use pvault_core::types::CofactorClass;
@@ -92,31 +91,27 @@ use diagnostics::{
     append_novelty_diagnostics, collapse_uniform_opt_out_skipped_diagnostics,
     dedup_post_crop_against_raw,
 };
-use dto::{ConstructDiagnosticItemDto, ResolvedParentChain, ResolvedParentSource};
+use dto::{CheckEmission, ResolvedParentChain, ResolvedParentSource};
 use fasta_input::{
     AuditInputSyntax, MIN_PROTEIN_AUDIT_PEPTIDE_LEN, RawInputRejectionKind,
     classify_invalid_sequence_input, finalize_normalized_report,
-    invalid_sequence_input_reason_and_remediation, partition_raw_diagnostics,
+    invalid_sequence_input_reason_and_remediation, partition_check_emissions,
 };
 use multimer::MultimerPairingContext;
 use pvault_core::biophysics::{
-    BuiltInFusionTagHit, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, ExtremeCTagPolicy, MIN_MATURE_CORE_LEN, SignalPeptideOverride,
-    detect_builtin_fusion_tag, scan_terminal_engineering_cassettes_with_policy,
+    BuiltInFusionTagHit, ConstructDiagnosticCategory, ConstructPreFlightStatus, ExtremeCTagPolicy,
+    MIN_MATURE_CORE_LEN, SignalPeptideOverride, detect_builtin_fusion_tag,
+    scan_terminal_engineering_cassettes_with_policy,
 };
 use pvault_core::epistasis::{
-    BatchDeletionPolicy, BatchRankingMode, ConstructBatchRankEntry, HMM_PRIOR_II, HMM_PRIOR_IM,
-    HMM_PRIOR_MI, HMM_TRANS_DIRICHLET_BETA, MIN_BATCH_PARENT_CLADE_BRIDGE_PCT,
-    MIN_BATCH_PARENT_IDENTITY_PCT, NON_GAP_BITMASK_SLOT, SAMPLED_ROW_BITMASK_WORDS,
-    SampledRowBitmask, compute_pairwise_indel_consistent_identity,
-    parse_labeled_construct_sequence_tolerant, score_batch_deletion_run_with_policy,
-    strip_non_homologous_terminal_cassette_detailed, trim_bom_and_whitespace,
-    unescape_literal_whitespace,
+    BatchOutlierKind, BatchVariantStatus, MIN_BATCH_PARENT_IDENTITY_PCT,
+    compute_pairwise_indel_consistent_identity, parse_labeled_construct_sequence_tolerant,
+    trim_bom_and_whitespace, unescape_literal_whitespace,
 };
 use pvault_core::search::HomologSearchPassMode;
 #[cfg(test)]
 use pvault_core::types::ConstructSpan1;
-use pvault_core::types::{ClusterId, ConstructPos1, Residue, SeqId, TaxId};
+use pvault_core::types::{ClusterId, Residue, SeqId, TaxId};
 use pvault_query::StructureVaultSearchExt;
 use pvault_query::colabfold::{
     ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, MultimerChainTaxInput,
@@ -403,6 +398,7 @@ pub(crate) struct AuditCoreRequest<'a> {
     pub(crate) seeded_unique_member_sid: Option<SeqId>,
     pub(crate) seeded_from_parent: bool,
     pub(crate) extra_input_issues: &'a [AuditIssueDto],
+    pub(crate) invalid_entry_indices: &'a [usize],
 }
 
 fn validate_parent_chain_length(label: &str, len: usize) -> anyhow::Result<()> {
@@ -662,11 +658,46 @@ fn classify_batch_entry_stage0(
     classify_invalid_sequence_input(&body, syntax).map(|rejection| (label, rejection))
 }
 
+/// Stage-0 fail-closed request conflict & pasted-accession validator (`INV-AUDIT-STAGE-SSOT-1`).
+///
+/// Rejects conflicting target/suite combinations (`mutations` + `construct_seqs`, `sequence` +
+/// `parent` + `mutations`) and pasted database accessions in `fasta_or_seq` uniformly across CLI,
+/// REST, MCP, and Python SDK before any vault search runs.
+pub fn validate_audit_request_stage0(query: &ConstructAuditQuery<'_>) -> anyhow::Result<()> {
+    let raw_trimmed = trim_bom_and_whitespace(query.fasta_or_seq);
+    let has_seq = !raw_trimmed.is_empty();
+    let has_parent = query
+        .parent
+        .map(trim_bom_and_whitespace)
+        .is_some_and(|s| !s.is_empty());
+    let has_mutations = query.mutations.is_some();
+    let has_batch = query.batch_construct_seqs.is_some();
+    if has_mutations && has_batch {
+        anyhow::bail!("Specify either mutations or construct_seqs, not both");
+    }
+    if has_mutations && has_seq && has_parent {
+        anyhow::bail!(
+            "Conflicting audit inputs: cannot combine sequence, parent, and mutations simultaneously; pass mutations with either parent OR sequence (not both)"
+        );
+    }
+    if has_seq && !raw_trimmed.starts_with('>') {
+        for seg in raw_trimmed.split(':') {
+            let tok = seg.trim();
+            if is_accession_like_sequence_token(tok) {
+                let preview: String = tok.chars().take(48).collect();
+                anyhow::bail!(
+                    "Input '{preview}' looks like a database accession rather than an amino-acid sequence; resolve the sequence first (or pass an accession via parent) and supply a valid amino-acid or FASTA sequence"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 struct BatchValidationResult {
     sampled_candidates: Vec<ParsedBatchCandidate>,
     entry_issues: Vec<AuditIssueDto>,
     invalid_entry_indices: Vec<usize>,
-    sanitized_batch_seqs: Option<Vec<String>>,
 }
 
 fn validate_batch_and_dms_request(
@@ -675,7 +706,6 @@ fn validate_batch_and_dms_request(
     let mut sampled_candidates: Vec<ParsedBatchCandidate> = Vec::new();
     let mut entry_issues: Vec<AuditIssueDto> = Vec::new();
     let mut invalid_entry_indices: Vec<usize> = Vec::new();
-    let mut sanitized_batch_seqs: Option<Vec<String>> = None;
     if let Some(seqs) = query.batch_construct_seqs {
         if seqs.is_empty() {
             anyhow::bail!("construct_seqs cannot be empty");
@@ -695,7 +725,7 @@ fn validate_batch_and_dms_request(
                     AuditIssueDto::for_complex(
                         AuditIssueSeverity::Warning,
                         ConstructDiagnosticCategory::InputValidation,
-                        AuditDiagnosticCode::InvalidSequenceInput,
+                        AuditIssueCode::InvalidSequenceInput,
                         format!(
                             "Batch entry '{label}' (index {idx}) {reason} and was ranked as an INVALID_SEQUENCE_INPUT outlier.",
                         ),
@@ -703,16 +733,7 @@ fn validate_batch_and_dms_request(
                     .with_remediation(remediation),
                 );
                 invalid_entry_indices.push(idx);
-                let sanitized = sanitized_batch_seqs.get_or_insert_with(|| {
-                    let mut buf = Vec::with_capacity(seqs.len());
-                    buf.extend(seqs[..idx].iter().cloned());
-                    buf
-                });
-                sanitized.push(format!("{}:", label.replace(':', "_")));
                 continue;
-            }
-            if let Some(ref mut sanitized) = sanitized_batch_seqs {
-                sanitized.push(raw.clone());
             }
             let (label, res) = parse_labeled_construct_sequence_tolerant(raw.as_ref(), idx)?;
             if res.is_empty() {
@@ -720,7 +741,7 @@ fn validate_batch_and_dms_request(
                     AuditIssueDto::for_complex(
                         AuditIssueSeverity::Warning,
                         ConstructDiagnosticCategory::InputValidation,
-                        AuditDiagnosticCode::EmptySequence,
+                        AuditIssueCode::EmptySequence,
                         format!(
                             "Batch entry '{label}' (index {idx}) contains 0 valid amino-acid residues and was ranked as an EMPTY_SEQUENCE outlier.",
                         ),
@@ -761,7 +782,6 @@ fn validate_batch_and_dms_request(
         sampled_candidates,
         entry_issues,
         invalid_entry_indices,
-        sanitized_batch_seqs,
     })
 }
 
@@ -772,9 +792,9 @@ fn assert_stage5_report_coherence(
     boundary: &str,
 ) {
     debug_assert!(
-        coherence::check_report_coherence_for_pin(report, cluster_pin).is_empty(),
+        coherence::check_report_coherence(report).is_empty(),
         "INV-SEAM-COHERENCE-HOOK-1: Stage-5 coherence violation at {boundary} (pin={cluster_pin:?}): {:?}",
-        coherence::check_report_coherence_for_pin(report, cluster_pin)
+        coherence::check_report_coherence(report)
     );
 }
 
@@ -937,14 +957,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         sanitized_vault: Option<&'q str>,
         cluster_pin: ClusterPin,
         candidate_seqs: Option<&'q RoaringBitmap>,
-        sanitized_batch_seqs: Option<&'q [String]>,
     ) -> ConstructAuditQuery<'q> {
         let mut effective = query.clone();
         effective.vault_name = sanitized_vault;
         effective.candidate_seqs = candidate_seqs;
-        if let Some(sanitized) = sanitized_batch_seqs {
-            effective.batch_construct_seqs = Some(sanitized);
-        }
         if effective.cluster_selector.is_none()
             && let Some(cid) = cluster_pin.user_explicit_id()
         {
@@ -976,9 +992,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let has_short_circuit = parsed.issues.iter().any(|diag| {
                 matches!(
                     diag.code,
-                    AuditDiagnosticCode::NucleotideLikeSequence
-                        | AuditDiagnosticCode::AmbiguousResidueSequence
-                        | AuditDiagnosticCode::TooShortPeptide
+                    AuditIssueCode::NucleotideLikeSequence
+                        | AuditIssueCode::AmbiguousResidueSequence
+                        | AuditIssueCode::TooShortPeptide
                 )
             });
             anyhow::ensure!(
@@ -1024,6 +1040,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         query: &ConstructAuditQuery<'_>,
         initial_pin: ClusterPin,
     ) -> anyhow::Result<ConstructAuditReportDto> {
+        validate_audit_request_stage0(query)?;
         let sanitized_vault = query.vault_name.and_then(VaultLabel::sanitize);
         let raw_parents = self.resolve_explicit_parent_chains(query)?;
         let raw_is_empty = trim_bom_and_whitespace(query.fasta_or_seq).is_empty();
@@ -1042,7 +1059,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             sampled_candidates: sampled_batch_candidates,
             entry_issues: batch_entry_issues,
             invalid_entry_indices,
-            sanitized_batch_seqs,
         } = validate_batch_and_dms_request(&pre_query)?;
         let mut seeded_unique_member_sid: Option<SeqId> = None;
         let mut seeded_from_parent = false;
@@ -1074,7 +1090,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             sanitized_vault.as_deref(),
             cluster_pin,
             seeded_unique_member_sid.map_or(pre_query.candidate_seqs, |_| self.0.universe_mask()),
-            sanitized_batch_seqs.as_deref(),
         );
         let chain_modes = self.classify_audit_chain_modes(
             &parsed,
@@ -1123,13 +1138,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             seeded_unique_member_sid,
             seeded_from_parent,
             extra_input_issues: &parsed.issues,
+            invalid_entry_indices: &invalid_entry_indices,
         })?;
         finalize_audit_report_post_core(
             &mut report,
             &effective_query,
             &prepared,
             &parsed.dna_translations,
-            &invalid_entry_indices,
             cluster_pin,
         )?;
         Ok(report)
@@ -1145,13 +1160,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut modes = vec![ChainAuditExecutionMode::FullProtein; parsed.chains.len()];
         for diag in &parsed.issues {
             let short_circuit_mode = match diag.code {
-                AuditDiagnosticCode::AmbiguousResidueSequence => {
+                AuditIssueCode::AmbiguousResidueSequence => {
                     Some(ChainAuditExecutionMode::AmbiguousSequenceShortCircuit)
                 }
-                AuditDiagnosticCode::NucleotideLikeSequence => {
+                AuditIssueCode::NucleotideLikeSequence => {
                     Some(ChainAuditExecutionMode::NucleotideLikeShortCircuit)
                 }
-                AuditDiagnosticCode::TooShortPeptide => {
+                AuditIssueCode::TooShortPeptide => {
                     Some(ChainAuditExecutionMode::TooShortPeptideShortCircuit)
                 }
                 _ => None,
@@ -1463,6 +1478,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             seeded_unique_member_sid: None,
             seeded_from_parent: false,
             extra_input_issues: &[],
+            invalid_entry_indices: &[],
         })
         .unwrap_or_default()
     }
@@ -1967,7 +1983,6 @@ impl ValidProteinSubsetSummary {
 #[derive(Clone, Debug)]
 pub(crate) struct ChainEvaluatedSummary {
     pub(crate) chain_id: u32,
-    pub(crate) header: String,
     pub(crate) identical_to_chain_id: Option<u32>,
     pub(crate) biology: chain_eval::ChainBiologyClass,
     pub(crate) cleavage_mechanism: pvault_core::biophysics::CleavageMechanism,
@@ -1982,10 +1997,9 @@ pub(crate) struct ChainEvaluatedSummary {
 }
 
 impl ChainEvaluatedSummary {
-    pub(crate) fn for_copy(&self, chain_id: u32, header: String, rep_chain_id: u32) -> Self {
+    pub(crate) fn for_copy(&self, chain_id: u32, rep_chain_id: u32) -> Self {
         Self {
             chain_id,
-            header,
             identical_to_chain_id: Some(rep_chain_id),
             biology: self.biology,
             cleavage_mechanism: self.cleavage_mechanism,
@@ -2000,14 +2014,9 @@ impl ChainEvaluatedSummary {
         }
     }
 
-    pub(crate) fn short_circuit(
-        chain_id: u32,
-        header: String,
-        identical_to_chain_id: Option<u32>,
-    ) -> Self {
+    pub(crate) fn short_circuit(chain_id: u32, identical_to_chain_id: Option<u32>) -> Self {
         Self {
             chain_id,
-            header,
             identical_to_chain_id,
             biology: chain_eval::ChainBiologyClass::default(),
             cleavage_mechanism: pvault_core::biophysics::CleavageMechanism::None,
@@ -2032,16 +2041,16 @@ struct ComplexEvalInputs<'a> {
 }
 
 struct ReportDiagnosticOutputs<'a> {
-    diagnostics: &'a mut Vec<ConstructDiagnosticItemDto>,
-    pre_dedup_post_crop_diagnostics: &'a mut Vec<ConstructDiagnosticItemDto>,
+    diagnostics: &'a mut Vec<CheckEmission>,
+    pre_dedup_post_crop_diagnostics: &'a mut Vec<CheckEmission>,
     cropped_chain_ids: &'a mut Vec<u32>,
 }
 
 struct ComplexEvalOutcome {
     pairing_eval: multimer::ComplexPairingEvaluation,
     cofactors: Vec<dto::CofactorAnnotationDto>,
-    post_crop_diagnostics: Vec<ConstructDiagnosticItemDto>,
-    post_crop_resolved_codes: Vec<dto::ChainPassedChecksDto>,
+    post_crop_diagnostics: Vec<CheckEmission>,
+    post_crop_resolved_codes: Vec<ChainResolvedCodesDto>,
 }
 
 /// P0-3b: Downgrades monomer `AlreadySolved` -> `HomologComplexKnown` whenever DOMAK 3D detected a
@@ -2051,13 +2060,14 @@ fn downgrade_truncated_monomer_novelty(
     stoichiometry: ComplexStoichiometryKind,
     valid_summaries: &[ChainEvaluatedSummary],
     novelty_eval: &mut multimer::PdbNoveltyEvaluation,
-    diagnostics: &[ConstructDiagnosticItemDto],
+    diagnostics: &[CheckEmission],
 ) {
     if stoichiometry != ComplexStoichiometryKind::Monomer
         || novelty_eval.novelty_status != ConstructNoveltyStatus::AlreadySolved
-        || !diagnostics
-            .iter()
-            .any(|d| d.code == AuditDiagnosticCode::TruncatedGlobularDomain)
+        || !diagnostics.iter().any(|d| {
+            d.as_issue()
+                .is_some_and(|i| i.code == AuditIssueCode::TruncatedGlobularDomain)
+        })
     {
         return;
     }
@@ -2164,10 +2174,14 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             .append(&mut novelty_eval.paralog_competition_diagnostics);
         out.diagnostics
             .append(&mut novelty_eval.monomer_assembly_diagnostics);
+        let allow_novel_target_pass = valid_summaries
+            .iter()
+            .all(|s| s.biology.complexity.is_normal());
         append_novelty_diagnostics(
             novelty_eval.novelty_status,
             &novelty_eval.novelty_note,
             &novelty_eval.shared_pdb_assemblies,
+            allow_novel_target_pass,
             out.diagnostics,
         );
         ComplexEvalOutcome {
@@ -2218,12 +2232,40 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             }
             None => (None, None),
         };
+        let batch_site_track = primary_mpnn_handoff.as_deref().and_then(|handoff| {
+            let track = &handoff.site_track;
+            if track.entries.is_empty() {
+                return None;
+            }
+            let batch_ref = explicit_primary_cargo?;
+            let p = primary_prepared?;
+            if batch_ref == p.expressed_chain.residues.as_slice()
+                && track.entries.len() == batch_ref.len()
+            {
+                return Some(track.clone());
+            }
+            if batch_ref == p.cargo_chain.residues.as_slice() {
+                let eval_offset0 = p.builtin_fusion.map_or(0usize, |hit| {
+                    usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))
+                });
+                let s0 = eval_offset0.saturating_add(usize::from(p.cargo_offset_in_eval));
+                let e0 = s0.saturating_add(batch_ref.len());
+                if e0 <= track.entries.len() {
+                    return Some(pvault_core::epistasis::PerResidue3dSiteTrack {
+                        entries: track.entries[s0..e0].to_vec(),
+                    });
+                }
+            }
+            None
+        });
         let is_uniref_or_metagenomic = self.is_uniref_or_metagenomic_vault(input.query.vault_name);
         let mut outcome = Self::evaluate_optional_batch_and_dms_with_cofactor_locks(
             BatchDmsResidues {
                 batch_ref: explicit_primary_cargo,
                 dms_frame,
                 parent_folded_core_cargo_span,
+                site_track: batch_site_track.as_ref(),
+                invalid_entry_indices: input.invalid_entry_indices,
             },
             cargo_cofactor_pocket_mask,
             primary_hoisted,
@@ -2235,56 +2277,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 handoff: primary_mpnn_handoff,
             },
         )?;
-        if let Some(ref mut entries) = outcome.batch_leaderboard {
-            if let (Some(h_table), Some(seqs)) = (
-                primary_hoisted.filter(|h| h.sampled_rows >= 2),
-                input.query.batch_construct_seqs,
-            ) {
-                let parent_folded_core_cols = explicit_primary_cargo
-                    .zip(parent_folded_core_cargo_span)
-                    .and_then(|(parent, span)| {
-                        chain_eval::project_cargo_span_to_centroid_cols(
-                            parent,
-                            &h_table.centroid_residues,
-                            span,
-                        )
-                    });
-                reanchor_parent_anchored_top_defects(
-                    h_table,
-                    explicit_primary_cargo,
-                    parent_folded_core_cols,
-                    seqs,
-                    entries,
-                );
-            }
-            normalize_unanchored_self_anchored_divergent_top_defect(has_explicit_primary, entries);
-            // INV-BATCH-OUTLIER-WARN-3: emit `BATCH_HETEROGENEOUS_FAMILIES_WARN` whenever >= 1
-            // non-empty unaligned protein or nucleotide-like outlier is present (`EMPTY_SEQUENCE`
-            // and `INVALID_SEQUENCE_INPUT` already emit their dedicated `InputValidation` warnings).
-            let outlier_count = entries
-                .iter()
-                .filter(|e| {
-                    e.is_unaligned_outlier
-                        && e.top_defect != "EMPTY_SEQUENCE"
-                        && e.top_defect != "INVALID_SEQUENCE_INPUT"
-                })
-                .count();
-            if outlier_count >= 1 {
-                outcome.skipped_diagnostics.push(
-                    ConstructDiagnosticItemDto::for_complex(
-                        ConstructDiagnosticSeverity::Warning,
-                        ConstructDiagnosticCategory::EvolutionaryEpistasis,
-                        AuditDiagnosticCode::BatchHeterogeneousFamiliesWarn,
-                        format!(
-                            "Batch ranking (`construct_seqs`) flagged {outlier_count}/{} entries as unaligned outliers; `construct_seqs` ranks single-family variant panels against the seeded cluster rather than heterogeneous multi-family protein panels.",
-                            entries.len()
-                        ),
-                    )
-                    .with_remediation(
-                        "Evaluate unrelated protein families via separate `audit_construct` calls or restrict `construct_seqs` to variants of a single homologous family.",
-                    ),
-                );
-            }
+        if let Some(ref entries) = outcome.batch_leaderboard {
+            append_batch_heterogeneous_families_warning(entries, &mut outcome.skipped_diagnostics);
         }
         Ok(outcome)
     }
@@ -2476,16 +2470,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             copy.identical_to_chain_id = Some(rep_chain_id);
             summary_slots[m] = Some(ChainEvaluatedSummary::short_circuit(
                 copy.chain_id,
-                copy.header.clone(),
                 Some(rep_chain_id),
             ));
             chain_slots[m] = Some(copy);
         }
-        summary_slots[rep_idx] = Some(ChainEvaluatedSummary::short_circuit(
-            rep_chain_id,
-            rep_dto.header.clone(),
-            None,
-        ));
+        summary_slots[rep_idx] = Some(ChainEvaluatedSummary::short_circuit(rep_chain_id, None));
         chain_slots[rep_idx] = Some(rep_dto);
     }
 }
@@ -2497,6 +2486,42 @@ pub(crate) struct AuditChainsEvalOutputs<'a, 'd> {
     pub(crate) diag_out: &'a mut ReportDiagnosticOutputs<'d>,
     pub(crate) primary_hoisted: &'a mut Option<HoistedClusterEpistasisTable>,
     pub(crate) primary_mpnn_handoff: &'a mut Option<chain_eval::mpnn::PrimaryChainMpnnHandoff>,
+}
+
+fn append_batch_heterogeneous_families_warning(
+    entries: &[pvault_core::epistasis::ConstructBatchRankEntry],
+    diagnostics: &mut Vec<CheckEmission>,
+) {
+    // INV-BATCH-OUTLIER-WARN-3: emit `BATCH_HETEROGENEOUS_FAMILIES_WARN` whenever >= 1
+    // non-empty unaligned protein or nucleotide-like outlier is present (`EMPTY_SEQUENCE`
+    // and `INVALID_SEQUENCE_INPUT` already emit their dedicated `InputValidation` warnings).
+    let outlier_count = entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.status,
+                BatchVariantStatus::Outlier(
+                    BatchOutlierKind::UnalignedOutlier | BatchOutlierKind::NucleotideLike
+                )
+            )
+        })
+        .count();
+    if outlier_count >= 1 {
+        diagnostics.push(CheckEmission::Issue(
+            AuditIssueDto::for_complex(
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                AuditIssueCode::BatchHeterogeneousFamiliesWarn,
+                format!(
+                    "Batch ranking (`construct_seqs`) flagged {outlier_count}/{} entries as unaligned outliers; `construct_seqs` ranks single-family variant panels against the seeded cluster rather than heterogeneous multi-family protein panels.",
+                    entries.len()
+                ),
+            )
+            .with_remediation(
+                "Evaluate unrelated protein families via separate construct audits or restrict `construct_seqs` to variants of a single homologous family.",
+            ),
+        ));
+    }
 }
 
 fn drain_evaluated_chain_slots(
@@ -2517,11 +2542,7 @@ fn drain_evaluated_chain_slots(
             )
         });
         let summary = sum_slot.unwrap_or_else(|| {
-            ChainEvaluatedSummary::short_circuit(
-                dto.chain_id,
-                dto.header.clone(),
-                dto.identical_to_chain_id,
-            )
+            ChainEvaluatedSummary::short_circuit(dto.chain_id, dto.identical_to_chain_id)
         });
         chains.push(dto);
         chain_summaries.push(summary);
@@ -2567,6 +2588,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 expressed_cofactor_pocket_mask,
                 mpnn_cache,
                 primary_3d,
+                site_track,
             } = self.evaluate_single_chain_audit(&SingleChainAuditInput {
                 idx: rep_idx,
                 execution_mode: rep_prep.execution_mode,
@@ -2599,6 +2621,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     mpnn_cache,
                     primary_3d,
                     cargo_residues: rep_prep.cargo_chain.residues.clone(),
+                    site_track,
                 });
                 primary_cofactor_pocket_mask = expressed_cofactor_pocket_mask;
             }
@@ -2738,528 +2761,6 @@ fn project_copy_chain_dto(
     copy
 }
 
-#[derive(Clone)]
-struct BatchSeqProjection {
-    at_col: Vec<Option<Residue>>,
-    pos_at_col: Vec<Option<ConstructPos1>>,
-    insertions: Vec<(usize, usize, u16, Option<ConstructPos1>)>,
-    insertions_by_span: std::collections::BTreeMap<(usize, usize), u16>,
-    aligned_positions: u16,
-    exact_matches: u16,
-    cassette_offset: usize,
-    stripped_n_cassette: bool,
-}
-
-impl BatchSeqProjection {
-    #[inline]
-    fn aligned_pct_id(&self) -> f32 {
-        if self.aligned_positions == 0 {
-            0.0
-        } else {
-            f32::from(self.exact_matches) * 100.0 / f32::from(self.aligned_positions)
-        }
-    }
-
-    #[inline]
-    fn aligned_envelope(&self) -> Option<(usize, usize)> {
-        let first = self.at_col.iter().position(Option::is_some)?;
-        let last = self.at_col.iter().rposition(Option::is_some)?;
-        Some((first, last))
-    }
-
-    /// Normalizes a single missing initiator `Met1` column after canonical N-terminal synthetic
-    /// tag/protease cassette peeling (`RW-3`), matching `evaluator.rs` in lockstep.
-    fn normalize_stripped_initiator_met(
-        &mut self,
-        initiator_col: usize,
-        ref_initiator_aa: Option<Residue>,
-    ) {
-        if self.stripped_n_cassette
-            && ref_initiator_aa == Some(Residue::M)
-            && self.at_col.get(initiator_col).is_some_and(Option::is_none)
-            && self
-                .at_col
-                .get(initiator_col.saturating_add(1))
-                .is_some_and(Option::is_some)
-        {
-            self.at_col[initiator_col] = Some(Residue::M);
-            self.pos_at_col[initiator_col] =
-                batch_construct_pos1_from_offset(self.cassette_offset, 0);
-        }
-    }
-}
-
-#[inline]
-fn batch_construct_pos1_from_offset(offset0: usize, q_idx: usize) -> Option<ConstructPos1> {
-    offset0
-        .checked_add(q_idx)
-        .and_then(|p0| p0.checked_add(1))
-        .and_then(|p1| u16::try_from(p1).ok())
-        .and_then(ConstructPos1::new)
-}
-
-fn build_batch_seq_projection_from_pairs(
-    centroid: &[Residue],
-    scored_slice: &[Residue],
-    cassette_offset: usize,
-    stripped_n_cassette: bool,
-    pairs: &[(u16, u16)],
-) -> BatchSeqProjection {
-    let c_len = centroid.len();
-    let mut at_col = vec![None; c_len];
-    let mut pos_at_col = vec![None; c_len];
-    let mut insertions = Vec::new();
-    let mut insertions_by_span = std::collections::BTreeMap::new();
-    let mut aligned_positions = 0u16;
-    let mut exact_matches = 0u16;
-    let mut prev_aligned: Option<(usize, usize)> = None;
-
-    for &(q_u16, c_u16) in pairs {
-        let q_idx = usize::from(q_u16);
-        let c_idx = usize::from(c_u16);
-        if c_idx >= c_len {
-            continue;
-        }
-        let Some(&aa) = scored_slice.get(q_idx) else {
-            continue;
-        };
-        at_col[c_idx] = Some(aa);
-        pos_at_col[c_idx] = batch_construct_pos1_from_offset(cassette_offset, q_idx);
-        aligned_positions = aligned_positions.saturating_add(1);
-        if aa == centroid[c_idx] {
-            exact_matches = exact_matches.saturating_add(1);
-        }
-        if let Some((prev_q, prev_c)) = prev_aligned {
-            let gap_q = q_idx.saturating_sub(prev_q + 1);
-            if gap_q > 0 {
-                let ins_len = u16::try_from(gap_q).unwrap_or(u16::MAX);
-                let after_pos = batch_construct_pos1_from_offset(cassette_offset, prev_q);
-                insertions.push((prev_c, c_idx, ins_len, after_pos));
-                insertions_by_span.insert((prev_c, c_idx), ins_len);
-            }
-        }
-        prev_aligned = Some((q_idx, c_idx));
-    }
-    BatchSeqProjection {
-        at_col,
-        pos_at_col,
-        insertions,
-        insertions_by_span,
-        aligned_positions,
-        exact_matches,
-        cassette_offset,
-        stripped_n_cassette,
-    }
-}
-
-fn project_batch_seq_onto_centroid(
-    h_table: &HoistedClusterEpistasisTable,
-    raw_residues: &[Residue],
-) -> BatchSeqProjection {
-    let centroid = &h_table.centroid_residues;
-    let stripped = strip_non_homologous_terminal_cassette_detailed(raw_residues, centroid);
-    let Some(parent_proj) =
-        pvault_core::epistasis::ParentCentroidProjection::build(stripped.slice, centroid)
-    else {
-        return BatchSeqProjection {
-            at_col: vec![None; centroid.len()],
-            pos_at_col: vec![None; centroid.len()],
-            insertions: Vec::new(),
-            insertions_by_span: std::collections::BTreeMap::new(),
-            aligned_positions: 0,
-            exact_matches: 0,
-            cassette_offset: stripped.offset0,
-            stripped_n_cassette: stripped.stripped_n_cassette,
-        };
-    };
-    build_batch_seq_projection_from_pairs(
-        centroid,
-        stripped.slice,
-        stripped.offset0,
-        stripped.stripped_n_cassette,
-        parent_proj.parent_pairs(),
-    )
-}
-
-fn project_batch_cand_via_parent_onto_centroid(
-    h_table: &HoistedClusterEpistasisTable,
-    raw_residues: &[Residue],
-    parent_map: &pvault_core::epistasis::ParentCentroidProjection,
-    min_aligned_cols: u16,
-    scratch: &mut ParentReanchorScratch,
-) -> BatchSeqProjection {
-    let centroid = &h_table.centroid_residues;
-    let stripped = strip_non_homologous_terminal_cassette_detailed(raw_residues, centroid);
-    match pvault_core::epistasis::project_candidate_via_parent_to_centroid_pairs_into(
-        pvault_core::epistasis::ParentMediatedProjectionRequest {
-            cand_slice: stripped.slice,
-            parent: parent_map,
-            mode: pvault_core::epistasis::ParentMediatedProjectionMode::StrictParentAnchored,
-            min_aligned_cols,
-        },
-        &mut scratch.aligner,
-        &mut scratch.cand_parent_pairs,
-        &mut scratch.out_pairs,
-    ) {
-        pvault_core::epistasis::ParentMediatedProjectionOutcome::ProjectedOneToOneToCentroid => {
-            build_batch_seq_projection_from_pairs(
-                centroid,
-                stripped.slice,
-                stripped.offset0,
-                stripped.stripped_n_cassette,
-                parent_map.parent_pairs(),
-            )
-        }
-        pvault_core::epistasis::ParentMediatedProjectionOutcome::ProjectedIntoPairs => {
-            build_batch_seq_projection_from_pairs(
-                centroid,
-                stripped.slice,
-                stripped.offset0,
-                stripped.stripped_n_cassette,
-                &scratch.out_pairs,
-            )
-        }
-        pvault_core::epistasis::ParentMediatedProjectionOutcome::FallbackToDirectCentroid => {
-            project_batch_seq_onto_centroid(h_table, raw_residues)
-        }
-    }
-}
-
-struct ParentReanchorScratch {
-    aligner: pvault_core::search::AlignerScratch,
-    cand_parent_pairs: Vec<(u16, u16)>,
-    out_pairs: Vec<(u16, u16)>,
-}
-
-impl ParentReanchorScratch {
-    fn new() -> Self {
-        Self {
-            aligner: pvault_core::search::AlignerScratch::new(),
-            cand_parent_pairs: Vec::new(),
-            out_pairs: Vec::new(),
-        }
-    }
-}
-
-#[inline]
-fn batch_valid_rows_mask(sampled_rows: u16) -> SampledRowBitmask {
-    let mut words = [0u64; SAMPLED_ROW_BITMASK_WORDS];
-    let n = usize::from(sampled_rows).min(SAMPLED_ROW_BITMASK_WORDS * 64);
-    let full_words = n >> 6;
-    let rem_bits = n & 63;
-    for slot in words.iter_mut().take(full_words) {
-        *slot = u64::MAX;
-    }
-    if full_words < SAMPLED_ROW_BITMASK_WORDS && rem_bits > 0 {
-        words[full_words] = (1u64 << rem_bits) - 1;
-    }
-    SampledRowBitmask(words)
-}
-
-#[inline]
-fn batch_mask_and(a: SampledRowBitmask, b: SampledRowBitmask) -> SampledRowBitmask {
-    let mut out = [0u64; SAMPLED_ROW_BITMASK_WORDS];
-    for ((dst, &lhs), &rhs) in out.iter_mut().zip(a.0.iter()).zip(b.0.iter()) {
-        *dst = lhs & rhs;
-    }
-    SampledRowBitmask(out)
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Masked row counts <= 1024 fit losslessly in f32 mantissa"
-)]
-fn score_parent_relative_insertion_full(
-    h_table: &HoistedClusterEpistasisTable,
-    left_col: usize,
-    right_col: usize,
-    inserted_len: u16,
-) -> f32 {
-    let profiles = h_table.column_indel_profiles();
-    if inserted_len == 0 || left_col >= right_col || right_col >= profiles.len() {
-        return 0.0;
-    }
-    let sampled_rows = h_table.sampled_rows;
-    let f_cont = if right_col == left_col + 1 {
-        profiles[right_col].junction_co_occ
-    } else if sampled_rows > 0 {
-        let valid_mask = batch_valid_rows_mask(sampled_rows);
-        let masks = h_table.column_residue_masks();
-        let left_m = masks
-            .get(left_col)
-            .map_or_else(SampledRowBitmask::default, |m| {
-                batch_mask_and(m[NON_GAP_BITMASK_SLOT], valid_mask)
-            });
-        let right_m = masks
-            .get(right_col)
-            .map_or_else(SampledRowBitmask::default, |m| {
-                batch_mask_and(m[NON_GAP_BITMASK_SLOT], valid_mask)
-            });
-        (left_m.and_popcnt(right_m) as f32) / f32::from(sampled_rows)
-    } else {
-        1.0
-    };
-    let f_gap = (1.0 - f_cont).clamp(0.0, 1.0);
-    let n_eff = if sampled_rows == 0
-        || !h_table.effective_neff.is_finite()
-        || h_table.effective_neff <= 0.0
-    {
-        0.0
-    } else {
-        h_table.effective_neff.min(f32::from(sampled_rows))
-    };
-    let denom = n_eff + HMM_TRANS_DIRICHLET_BETA;
-    let a_mi = (n_eff * f_gap + HMM_TRANS_DIRICHLET_BETA * HMM_PRIOR_MI) / denom;
-    let a_mm_ins = (1.0 - a_mi).max(1e-12);
-    let open_bits = (a_mi.max(1e-12) / a_mm_ins).log2().min(0.0);
-    let close_bits = HMM_PRIOR_IM.log2();
-    let extend_bits = f32::from(inserted_len - 1) * HMM_PRIOR_II.log2();
-    let left_p = profiles[left_col];
-    let right_p = profiles[right_col];
-    let mean_occ = f32::midpoint(left_p.match_occupancy, right_p.match_occupancy);
-    let mean_info = f32::midpoint(left_p.match_info_bits, right_p.match_info_bits);
-    (open_bits + close_bits + extend_bits - mean_occ * mean_info).min(close_bits)
-}
-
-fn format_parent_relative_deletion(
-    start_col: usize,
-    end_col: usize,
-    cand_pos_at_col: &[Option<ConstructPos1>],
-    penalty_bits: f32,
-) -> (u16, String) {
-    let start_col_1based = u16::try_from(start_col.saturating_add(1)).unwrap_or(u16::MAX);
-    let end_col_1based = u16::try_from(end_col.saturating_add(1)).unwrap_or(u16::MAX);
-    let del_len = end_col_1based
-        .saturating_sub(start_col_1based)
-        .saturating_add(1);
-    let construct_after_pos = cand_pos_at_col[..start_col]
-        .iter()
-        .rev()
-        .flatten()
-        .copied()
-        .next();
-    let construct_before_pos = cand_pos_at_col
-        .get(end_col + 1..)
-        .into_iter()
-        .flat_map(|slice| slice.iter().flatten().copied())
-        .next();
-    let anchor_pos = construct_after_pos
-        .or(construct_before_pos)
-        .map_or(start_col_1based, ConstructPos1::get);
-    let formatted = match (construct_after_pos, construct_before_pos) {
-        (Some(after), Some(before)) => {
-            format!(
-                "DEL {}^{} (-{del_len}aa, {penalty_bits:+.2})",
-                after.get(),
-                before.get()
-            )
-        }
-        (None, Some(before)) => {
-            format!(
-                "DEL N-term<{} (-{del_len}aa, {penalty_bits:+.2})",
-                before.get()
-            )
-        }
-        (Some(after), None) => {
-            format!(
-                "DEL C-term>{} (-{del_len}aa, {penalty_bits:+.2})",
-                after.get()
-            )
-        }
-        (None, None) => {
-            if start_col_1based == end_col_1based {
-                format!("DEL {start_col_1based} ({penalty_bits:+.2})")
-            } else {
-                format!("DEL {start_col_1based}..{end_col_1based} ({penalty_bits:+.2})")
-            }
-        }
-    };
-    (anchor_pos, formatted)
-}
-
-fn find_worst_parent_relative_indel(
-    h_table: &HoistedClusterEpistasisTable,
-    parent: &BatchSeqProjection,
-    cand: &BatchSeqProjection,
-    parent_env: (usize, usize),
-    deletion_policy: BatchDeletionPolicy,
-) -> Option<(f32, usize, u16, String)> {
-    let profiles = h_table.column_indel_profiles();
-    let c_len = parent
-        .at_col
-        .len()
-        .min(cand.at_col.len())
-        .min(profiles.len());
-    let mut best: Option<(f32, usize, u16, String)> = None;
-    let mut consider = |penalty: f32, col: usize, pos: u16, label: String| {
-        let better = best.as_ref().is_none_or(|b| {
-            penalty
-                .total_cmp(&b.0)
-                .then_with(|| (col, pos).cmp(&(b.1, b.2)))
-                .is_lt()
-        });
-        if better {
-            best = Some((penalty, col, pos, label));
-        }
-    };
-
-    let mut col = 0usize;
-    while col < c_len {
-        if parent.at_col[col].is_some() && cand.at_col[col].is_none() {
-            let run_start = col;
-            while col + 1 < c_len
-                && parent.at_col[col + 1].is_some()
-                && cand.at_col[col + 1].is_none()
-            {
-                col += 1;
-            }
-            let penalty = score_batch_deletion_run_with_policy(
-                profiles,
-                run_start,
-                col,
-                parent_env,
-                deletion_policy,
-            );
-            let (anchor_pos, label) =
-                format_parent_relative_deletion(run_start, col, &cand.pos_at_col, penalty);
-            consider(penalty, run_start, anchor_pos, label);
-        }
-        col += 1;
-    }
-
-    for &(left_col, right_col, cand_ins_len, after_pos) in &cand.insertions {
-        let parent_ins_len = parent
-            .insertions_by_span
-            .get(&(left_col, right_col))
-            .copied()
-            .unwrap_or(0);
-        if cand_ins_len <= parent_ins_len {
-            continue;
-        }
-        let extra_len = cand_ins_len - parent_ins_len;
-        let penalty = if parent_ins_len == 0 {
-            score_parent_relative_insertion_full(h_table, left_col, right_col, cand_ins_len)
-        } else {
-            f32::from(extra_len) * HMM_PRIOR_II.log2()
-        };
-        let fallback_col1 = u16::try_from(left_col.saturating_add(1)).unwrap_or(u16::MAX);
-        let anchor = after_pos.map_or(fallback_col1, ConstructPos1::get);
-        let label = format!("INS {anchor}+{extra_len} ({penalty:+.2})");
-        consider(penalty, left_col, anchor, label);
-    }
-    best
-}
-
-fn compute_parent_relative_top_defect(
-    h_table: &HoistedClusterEpistasisTable,
-    parent: &BatchSeqProjection,
-    cand: &BatchSeqProjection,
-    parent_env: (usize, usize),
-    deletion_policy: BatchDeletionPolicy,
-) -> String {
-    let c_len = parent
-        .at_col
-        .len()
-        .min(cand.at_col.len())
-        .min(h_table.dms_delta_e.len());
-    let mut worst_sub: Option<(f32, usize, u16, Residue, Residue)> = None;
-    for col_idx in 0..c_len {
-        let (Some(p_aa), Some(c_aa)) = (parent.at_col[col_idx], cand.at_col[col_idx]) else {
-            continue;
-        };
-        if p_aa == c_aa {
-            continue;
-        }
-        let p_score = h_table.dms_delta_e[col_idx]
-            .get(p_aa.as_usize())
-            .copied()
-            .unwrap_or(0.0);
-        let c_score = h_table.dms_delta_e[col_idx]
-            .get(c_aa.as_usize())
-            .copied()
-            .unwrap_or(0.0);
-        let rel_delta = c_score - p_score;
-        let display_pos1 = cand.pos_at_col[col_idx].map_or_else(
-            || u16::try_from(col_idx.saturating_add(1)).unwrap_or(u16::MAX),
-            ConstructPos1::get,
-        );
-        if worst_sub.is_none_or(|w| {
-            rel_delta
-                .total_cmp(&w.0)
-                .then_with(|| (col_idx, display_pos1).cmp(&(w.1, w.2)))
-                .is_lt()
-        }) {
-            worst_sub = Some((rel_delta, col_idx, display_pos1, p_aa, c_aa));
-        }
-    }
-
-    let worst_indel =
-        find_worst_parent_relative_indel(h_table, parent, cand, parent_env, deletion_policy);
-    if let Some((indel_penalty, _, _, indel_label)) = worst_indel
-        && worst_sub.is_none_or(|(sub_delta, _, _, _, _)| indel_penalty < sub_delta)
-    {
-        return indel_label;
-    }
-    if let Some((rel_delta, _, pos1, p_aa, c_aa)) = worst_sub {
-        return format!(
-            "{}{pos1}{} ({rel_delta:+.2})",
-            p_aa.to_char(),
-            c_aa.to_char()
-        );
-    }
-    "WT".to_string()
-}
-
-fn resolve_authoritative_batch_parent(
-    h_table: &HoistedClusterEpistasisTable,
-    explicit_primary_cargo: Option<&[Residue]>,
-    batch_seqs: &[String],
-) -> Option<(
-    BatchSeqProjection,
-    pvault_core::epistasis::ParentCentroidProjection,
-    u16,
-)> {
-    let centroid = &h_table.centroid_residues;
-    let c_len = centroid.len();
-    if c_len == 0 {
-        return None;
-    }
-    let min_aligned_cols = u16::try_from((c_len / 4).clamp(1, 20)).unwrap_or(20);
-    let centroid_aa0 = centroid.first().copied();
-    if let Some(explicit_res) = explicit_primary_cargo {
-        let stripped = strip_non_homologous_terminal_cassette_detailed(explicit_res, centroid);
-        if let Some(parent_map) =
-            pvault_core::epistasis::ParentCentroidProjection::build(stripped.slice, centroid)
-        {
-            let mut proj = build_batch_seq_projection_from_pairs(
-                centroid,
-                stripped.slice,
-                stripped.offset0,
-                stripped.stripped_n_cassette,
-                parent_map.parent_pairs(),
-            );
-            proj.normalize_stripped_initiator_met(0, centroid_aa0);
-            if proj.aligned_positions >= min_aligned_cols
-                && proj.aligned_pct_id() >= MIN_BATCH_PARENT_CLADE_BRIDGE_PCT
-            {
-                return Some((proj, parent_map, min_aligned_cols));
-            }
-        }
-    }
-    let (raw_auto, parent_map) =
-        h_table.resolve_auto_batch_parent_with_raw(batch_seqs, min_aligned_cols)?;
-    let stripped = strip_non_homologous_terminal_cassette_detailed(&raw_auto, centroid);
-    let mut proj = build_batch_seq_projection_from_pairs(
-        centroid,
-        stripped.slice,
-        stripped.offset0,
-        stripped.stripped_n_cassette,
-        parent_map.parent_pairs(),
-    );
-    proj.normalize_stripped_initiator_met(0, centroid_aa0);
-    (proj.aligned_positions > 0).then_some((proj, parent_map, min_aligned_cols))
-}
-
 /// Constructs a tag-masked [`chain_eval::DmsConstructFrame`] in expressed 1-based coordinates by
 /// intersecting `prepared`'s stripped cargo span with `primary_chain.cleavage_profile.mature_span`
 /// whenever N- or C-terminal proteolytic/signal-peptide cleavage occurred (`INV-DMS-FRAME-PARITY-1`,
@@ -3324,90 +2825,22 @@ fn build_dms_construct_frame<'a>(
     )
 }
 
-/// Re-anchors `top_defect` on every non-outlier [`BatchRankingMode::ParentAnchored`] batch entry
-/// strictly relative to the single authoritative parent construct (`INV-W4C-BATCH-PARENT-DEFECT-2`),
-/// preventing constant centroid overhangs shared with WT from drowning out true point mutations.
-fn reanchor_parent_anchored_top_defects(
-    h_table: &HoistedClusterEpistasisTable,
-    explicit_primary_cargo: Option<&[Residue]>,
-    parent_folded_core_cols: Option<(usize, usize)>,
-    batch_seqs: &[String],
-    entries: &mut [ConstructBatchRankEntry],
-) {
-    if !entries
-        .iter()
-        .any(|e| !e.is_unaligned_outlier && e.ranking_mode == BatchRankingMode::ParentAnchored)
-    {
-        return;
-    }
-    let Some((parent, parent_map, min_aligned_cols)) =
-        resolve_authoritative_batch_parent(h_table, explicit_primary_cargo, batch_seqs)
-    else {
-        return;
-    };
-    let Some(parent_env) = parent.aligned_envelope() else {
-        return;
-    };
-    let initiator_col = parent_env.0;
-    let ref_initiator_aa = parent.at_col.get(initiator_col).copied().flatten();
-    let deletion_policy = BatchDeletionPolicy {
-        parent_folded_core_cols,
-    };
-    let mut scratch = ParentReanchorScratch::new();
-    for entry in entries {
-        if entry.is_unaligned_outlier
-            || entry.ranking_mode != BatchRankingMode::ParentAnchored
-            || entry.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
-        {
-            continue;
-        }
-        let idx = usize::from(entry.construct_idx);
-        let Some(raw_seq) = batch_seqs.get(idx) else {
-            continue;
-        };
-        let Ok((_, cand_res)) = parse_labeled_construct_sequence_tolerant(raw_seq, idx) else {
-            continue;
-        };
-        if cand_res.is_empty() {
-            continue;
-        }
-        let mut cand = project_batch_cand_via_parent_onto_centroid(
-            h_table,
-            &cand_res,
-            &parent_map,
-            min_aligned_cols,
-            &mut scratch,
-        );
-        cand.normalize_stripped_initiator_met(initiator_col, ref_initiator_aa);
-        entry.top_defect = compute_parent_relative_top_defect(
-            h_table,
-            &parent,
-            &cand,
-            parent_env,
-            deletion_policy,
-        );
-    }
-}
-
 /// Partitions reconciled pre-dedup post-crop diagnostics by `chain_id` and executes
 /// [`dedup_post_crop_against_raw`] per chain strictly AFTER complex-level co-lysis pH directives
 /// have reconciled both raw and cropped slices (`INV-PR3-RW9-INLINE-COLYSIS-PH-6`,
 /// `INV-PR3-RW19-POST-CROP-DELTA-10`).
 fn dedup_all_reconciled_post_crop_diagnostics(
-    reconciled_raw: &[ConstructDiagnosticItemDto],
-    pre_dedup_post_crop: Vec<ConstructDiagnosticItemDto>,
-) -> (
-    Vec<ConstructDiagnosticItemDto>,
-    Vec<dto::ChainPassedChecksDto>,
-) {
+    reconciled_raw: &[CheckEmission],
+    pre_dedup_post_crop: Vec<CheckEmission>,
+) -> (Vec<CheckEmission>, Vec<ChainResolvedCodesDto>) {
     if pre_dedup_post_crop.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let mut complex_rows = Vec::new();
-    let mut per_chain: std::collections::BTreeMap<u32, Vec<ConstructDiagnosticItemDto>> =
+    let mut per_chain: std::collections::BTreeMap<u32, Vec<CheckEmission>> =
         std::collections::BTreeMap::new();
     for diag in pre_dedup_post_crop {
-        if let Some(cid) = diag.chain_id {
+        if let Some(cid) = diag.chain_id() {
             per_chain.entry(cid).or_default().push(diag);
         } else {
             complex_rows.push(diag);
@@ -3416,15 +2849,15 @@ fn dedup_all_reconciled_post_crop_diagnostics(
     let mut out_diags = Vec::new();
     let mut resolved_codes = Vec::new();
     for (cid, full_pc) in per_chain {
-        let raw_for_chain: Vec<ConstructDiagnosticItemDto> = reconciled_raw
+        let raw_for_chain: Vec<CheckEmission> = reconciled_raw
             .iter()
-            .filter(|d| d.chain_id == Some(cid))
+            .filter(|d| d.chain_id() == Some(cid))
             .cloned()
             .collect();
         let res = dedup_post_crop_against_raw(&raw_for_chain, full_pc);
-        out_diags.extend(res.diagnostics);
+        out_diags.extend(res.emissions);
         if !res.resolved_codes.is_empty() {
-            resolved_codes.push(dto::ChainPassedChecksDto {
+            resolved_codes.push(ChainResolvedCodesDto {
                 chain_id: cid,
                 codes: res.resolved_codes,
             });
@@ -3440,13 +2873,13 @@ struct NormalizedReportAssembly {
     cofactors: Vec<CofactorAnnotationDto>,
     chains: Vec<ChainViabilityDto>,
     batch_dms: chain_eval::BatchAndDmsEvalOutcome,
-    diagnostics: Vec<ConstructDiagnosticItemDto>,
-    post_crop_diagnostics: Vec<ConstructDiagnosticItemDto>,
-    post_crop_resolved_codes: Vec<dto::ChainPassedChecksDto>,
+    diagnostics: Vec<CheckEmission>,
+    post_crop_diagnostics: Vec<CheckEmission>,
+    post_crop_resolved_codes: Vec<ChainResolvedCodesDto>,
     cropped_chain_ids: Vec<u32>,
 }
 
-const EXPLICIT_PARENT_MISMATCH_REMEDIATION: &str = "Verify that --parent matches the submitted construct's protein family (aligned indel-consistent identity must be >= 90.0% for engineered variant ΔE scoring), or omit --parent for unanchored auditing.";
+const EXPLICIT_PARENT_MISMATCH_REMEDIATION: &str = "Verify that the explicit parent matches the submitted construct's protein family (aligned indel-consistent identity must be >= 90.0% for engineered variant ΔE scoring), or omit parent for unanchored auditing.";
 
 const EXPLICIT_DMS_UNALIGNED_REMEDIATION: &str = "Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).";
 
@@ -3467,13 +2900,8 @@ fn finalize_audit_report_post_core(
     query: &ConstructAuditQuery<'_>,
     prepared: &[PreparedChain],
     dna_translations: &[ChainDnaTranslationRecord],
-    invalid_entry_indices: &[usize],
     cluster_pin: ClusterPin,
 ) -> anyhow::Result<()> {
-    relabel_invalid_batch_leaderboard_entries(
-        report.batch_leaderboard.as_deref_mut(),
-        invalid_entry_indices,
-    );
     dna::attach_construct_dna_report_and_hazards(report, query, prepared, dna_translations)?;
     assert_stage5_report_coherence(report, cluster_pin, "audit_construct_final");
     Ok(())
@@ -3508,66 +2936,35 @@ fn populate_evaluated_class_slots(
         if rep_was_cropped {
             targets.cropped_chain_ids.push(copy.chain_id);
         }
-        targets.summary_slots[m] =
-            Some(rep_summary.for_copy(copy.chain_id, copy.header.clone(), rep_chain_id));
+        targets.summary_slots[m] = Some(rep_summary.for_copy(copy.chain_id, rep_chain_id));
         targets.chain_slots[m] = Some(copy);
     }
     targets.summary_slots[rep_idx] = Some(rep_summary);
     targets.chain_slots[rep_idx] = Some(rep_dto);
 }
 
-fn relabel_invalid_batch_leaderboard_entries(
-    leaderboard: Option<&mut [ConstructBatchRankEntry]>,
-    invalid_entry_indices: &[usize],
-) {
-    if invalid_entry_indices.is_empty() {
-        return;
-    }
-    let Some(entries) = leaderboard else {
-        return;
-    };
-    for entry in entries {
-        if invalid_entry_indices
-            .binary_search(&usize::from(entry.construct_idx))
-            .is_ok()
-        {
-            "INVALID_SEQUENCE_INPUT".clone_into(&mut entry.top_defect);
-        }
-    }
-}
-
-fn normalize_unanchored_self_anchored_divergent_top_defect(
-    has_explicit_primary: bool,
-    entries: &mut [ConstructBatchRankEntry],
-) {
-    if has_explicit_primary {
-        return;
-    }
-    for entry in entries {
-        if entry.rank == 1
-            && !entry.is_unaligned_outlier
-            && entry.ranking_mode == BatchRankingMode::DivergentOrtholog
-            && entry.composite_score.abs() <= 1e-6
-            && entry.delta_log_odds.abs() <= 1e-6
-            && entry.epistatic_penalty.abs() <= 1e-6
-            && entry.top_defect != "WT"
-        {
-            "ANCHOR".clone_into(&mut entry.top_defect);
-        }
-    }
-}
-
-fn escalate_low_identity_parent_skip_slice(diags: &mut [ConstructDiagnosticItemDto]) -> bool {
+fn escalate_low_identity_parent_skip_slice(
+    rep_dto: &ChainViabilityDto,
+    diags: &mut [CheckEmission],
+) -> bool {
     let mut escalated = false;
     for diag in diags {
-        if diag.code == AuditDiagnosticCode::EpistasisFitnessSkipped
-            && diag.severity == ConstructDiagnosticSeverity::Skipped
-            && diag.message.contains("aligned identity to ")
+        if let CheckEmission::Skipped(skip) = diag
+            && skip.code == AuditSkippedCode::EpistasisFitnessSkipped
+            && skip.reason.contains("aligned identity to ")
         {
-            diag.severity = ConstructDiagnosticSeverity::Warning;
-            if diag.remediation.is_none() {
-                diag.remediation = Some(EXPLICIT_PARENT_MISMATCH_REMEDIATION.to_owned());
-            }
+            let msg = skip.reason.clone();
+            *diag = CheckEmission::Issue(
+                AuditIssueDto::for_chain(
+                    rep_dto.chain_id,
+                    AuditIssueSeverity::Warning,
+                    ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                    None,
+                    AuditIssueCode::ParentHomologyMismatch,
+                    msg,
+                )
+                .with_remediation(EXPLICIT_PARENT_MISMATCH_REMEDIATION),
+            );
             escalated = true;
         }
     }
@@ -3576,56 +2973,62 @@ fn escalate_low_identity_parent_skip_slice(diags: &mut [ConstructDiagnosticItemD
 
 fn upsert_fallback_explicit_parent_mismatch_warning(
     rep_dto: &ChainViabilityDto,
-    diags: &mut Vec<ConstructDiagnosticItemDto>,
+    diags: &mut Vec<CheckEmission>,
     msg: &str,
 ) {
+    let issue = CheckEmission::Issue(
+        AuditIssueDto::for_chain(
+            rep_dto.chain_id,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            None,
+            AuditIssueCode::ParentHomologyMismatch,
+            msg.to_owned(),
+        )
+        .with_remediation(EXPLICIT_PARENT_MISMATCH_REMEDIATION),
+    );
     if let Some(existing) = diags.iter_mut().find(|d| {
-        d.code == AuditDiagnosticCode::EpistasisFitnessSkipped
-            && d.chain_id == Some(rep_dto.chain_id)
-            && d.severity == ConstructDiagnosticSeverity::Skipped
+        matches!(
+            d,
+            CheckEmission::Skipped(s)
+                if s.code == AuditSkippedCode::EpistasisFitnessSkipped
+                    && s.chain_id == Some(rep_dto.chain_id)
+        )
     }) {
-        existing.severity = ConstructDiagnosticSeverity::Warning;
-        msg.clone_into(&mut existing.message);
-        existing.remediation = Some(EXPLICIT_PARENT_MISMATCH_REMEDIATION.to_owned());
+        *existing = issue;
     } else {
-        diags.push(
-            ConstructDiagnosticItemDto::for_chain(
-                rep_dto,
-                ConstructDiagnosticSeverity::Warning,
-                ConstructDiagnosticCategory::EvolutionaryEpistasis,
-                None,
-                AuditDiagnosticCode::EpistasisFitnessSkipped,
-                msg.to_owned(),
-            )
-            .with_remediation(EXPLICIT_PARENT_MISMATCH_REMEDIATION),
-        );
+        diags.push(issue);
     }
 }
 
-/// Escalates explicit `--parent` low-identity/unaligned abstentions to `Warning` strictly on
-/// canonical non-copy chain representatives (`rep_idx`) across both `raw` and `full_post_crop`
-/// diagnostics prior to Stage-4 `post_crop` deduplication (`SYN-6`, `INV-W1B-5`,
-/// `INV-AUDIT-HOMOMER-STUB-3`).
+/// Escalates explicit `parent` low-identity/unaligned abstentions to `Warning`
+/// (`AuditIssueCode::ParentHomologyMismatch`) strictly on canonical non-copy chain
+/// representatives (`rep_idx`) across both `raw` and `full_post_crop` diagnostics prior to
+/// Stage-4 `post_crop` deduplication (`SYN-6`, `INV-W1B-5`, `INV-AUDIT-HOMOMER-STUB-3`).
 fn escalate_explicit_parent_mismatch_on_rep_diags(
     rep_dto: &ChainViabilityDto,
     rep_prep: &PreparedChain,
     parent: &ResolvedParentChain,
-    raw_diags: &mut Vec<ConstructDiagnosticItemDto>,
-    post_crop_diags: &mut Vec<ConstructDiagnosticItemDto>,
+    raw_diags: &mut Vec<CheckEmission>,
+    post_crop_diags: &mut Vec<CheckEmission>,
 ) {
     if rep_dto.construct_fitness.is_some() {
         return;
     }
     let has_non_identity_abstention = raw_diags.iter().any(|d| {
-        d.code == AuditDiagnosticCode::ParentMutationsOutsideScoredDomain
-            || (d.code == AuditDiagnosticCode::EpistasisFitnessSkipped
-                && d.message.contains("aligned mature-cargo coverage to "))
+        matches!(
+            d,
+            CheckEmission::Skipped(s)
+                if s.code == AuditSkippedCode::ParentMutationsOutsideScoredDomainSkipped
+                    || (s.code == AuditSkippedCode::EpistasisFitnessSkipped
+                        && s.reason.contains("aligned mature-cargo coverage to "))
+        )
     });
     if has_non_identity_abstention {
         return;
     }
-    let escalated_raw = escalate_low_identity_parent_skip_slice(raw_diags);
-    let _ = escalate_low_identity_parent_skip_slice(post_crop_diags);
+    let escalated_raw = escalate_low_identity_parent_skip_slice(rep_dto, raw_diags);
+    let _ = escalate_low_identity_parent_skip_slice(rep_dto, post_crop_diags);
     if escalated_raw || !rep_prep.execution_mode.is_valid_protein() {
         return;
     }
@@ -3649,7 +3052,7 @@ fn escalate_explicit_parent_mismatch_on_rep_diags(
     };
     let msg = if has_adequate_cov {
         format!(
-            "Mutational ΔE fitness scoring abstained: aligned identity to {ref_desc} is {pct_id:.1}% (< 90.0% parent-reference threshold; explicit --parent does not share sufficient homology with the submitted construct)."
+            "Mutational ΔE fitness scoring abstained: aligned identity to {ref_desc} is {pct_id:.1}% (< 90.0% parent-reference threshold; explicit parent does not share sufficient homology with the submitted construct)."
         )
     } else {
         let cov_pct = if min_len == 0 {
@@ -3668,30 +3071,46 @@ fn escalate_explicit_parent_mismatch_on_rep_diags(
     }
 }
 
-/// Escalates explicit `--dms-window` 0-aligned-column (`DmsWindowUnaligned`, e.g. 100% inside a
-/// stripped terminal tag) abstentions from `Skipped` to `Warning` while keeping all-locked
-/// (`DmsSkipped`, `fitness_batch_canary`) and orphan (`dms_window == None`) skips as `Skipped`
+/// Escalates explicit DMS window 0-aligned-column (`DmsWindowUnalignedSkipped`, e.g. 100% inside a
+/// stripped terminal tag) abstentions to `Warning` (`AuditIssueCode::DmsWindowUnaligned`) while
+/// keeping all-locked (`DmsSkipped`) and orphan (`dms_window == None`) skips as `Skipped`
 /// (`SYN-6`, `INV-W1B-5`).
 fn escalate_explicit_dms_window_abstentions(
     query: &ConstructAuditQuery<'_>,
+    primary_chain: Option<&ChainViabilityDto>,
     dms_window: Option<&pvault_core::epistasis::WindowedDmsReport>,
-    skipped_diagnostics: &mut [ConstructDiagnosticItemDto],
+    skipped_diagnostics: &mut [CheckEmission],
 ) {
-    if query.dms_span.is_none() {
+    let Some(span) = query.dms_span else {
         return;
-    }
+    };
     let Some(dms) = dms_window else {
         return;
     };
     if dms.window_cols == 0 {
         for diag in skipped_diagnostics {
-            if diag.code == AuditDiagnosticCode::DmsWindowUnaligned
-                && diag.severity == ConstructDiagnosticSeverity::Skipped
+            if let CheckEmission::Skipped(skip) = diag
+                && skip.code == AuditSkippedCode::DmsWindowUnalignedSkipped
             {
-                diag.severity = ConstructDiagnosticSeverity::Warning;
-                if diag.remediation.is_none() {
-                    diag.remediation = Some(EXPLICIT_DMS_UNALIGNED_REMEDIATION.to_owned());
+                let msg = skip.reason.clone();
+                let issue = match primary_chain {
+                    Some(ch) => AuditIssueDto::for_chain(
+                        ch.chain_id,
+                        AuditIssueSeverity::Warning,
+                        ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                        Some(span),
+                        AuditIssueCode::DmsWindowUnaligned,
+                        msg,
+                    ),
+                    None => AuditIssueDto::for_complex(
+                        AuditIssueSeverity::Warning,
+                        ConstructDiagnosticCategory::EvolutionaryEpistasis,
+                        AuditIssueCode::DmsWindowUnaligned,
+                        msg,
+                    ),
                 }
+                .with_remediation(EXPLICIT_DMS_UNALIGNED_REMEDIATION);
+                *diag = CheckEmission::Issue(issue);
             }
         }
     }
@@ -3704,6 +3123,7 @@ fn finalize_diagnostics_and_assemble_report(
 ) -> ConstructAuditReportDto {
     escalate_explicit_dms_window_abstentions(
         input.query,
+        parts.chains.first(),
         batch_dms.dms_window.as_ref(),
         &mut batch_dms.skipped_diagnostics,
     );
@@ -3715,7 +3135,7 @@ fn finalize_diagnostics_and_assemble_report(
             .extra_input_issues
             .iter()
             .cloned()
-            .map(AuditIssueDto::into_raw_diagnostic),
+            .map(CheckEmission::Issue),
     );
     collapse_uniform_opt_out_skipped_diagnostics(
         &parts.chains,
@@ -3731,7 +3151,7 @@ fn assemble_and_finalize_audit_report(
     cluster_pin: ClusterPin,
     mut parts: NormalizedReportAssembly,
 ) -> ConstructAuditReportDto {
-    let (issues, checks) = partition_raw_diagnostics(parts.diagnostics);
+    let (issues, checks) = partition_check_emissions(parts.diagnostics);
     parts.cropped_chain_ids.sort_unstable();
     parts.cropped_chain_ids.dedup();
     let post_crop = if parts.cropped_chain_ids.is_empty()
@@ -3740,7 +3160,7 @@ fn assemble_and_finalize_audit_report(
     {
         None
     } else {
-        let (pc_issues, pc_checks) = partition_raw_diagnostics(parts.post_crop_diagnostics);
+        let (pc_issues, pc_checks) = partition_check_emissions(parts.post_crop_diagnostics);
         Some(PostCropDeltaDto {
             issues: pc_issues,
             resolved_codes: parts.post_crop_resolved_codes,
@@ -3773,6 +3193,7 @@ fn assemble_and_finalize_audit_report(
         checks,
         post_crop,
         chains: parts.chains,
+        batch_leaderboard_meta: parts.batch_dms.batch_leaderboard_meta,
         batch_leaderboard: parts.batch_dms.batch_leaderboard,
         dms_window: parts.batch_dms.dms_window,
         dna: None,

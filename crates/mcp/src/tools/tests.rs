@@ -1846,9 +1846,9 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
     assert!(
         large_payload["drilldown_uris"]
             .as_array()
-            .is_some_and(|arr| arr
-                .iter()
-                .any(|v| v.as_str().is_some_and(|u| u.ends_with("/leaderboard"))))
+            .is_some_and(|arr| arr.iter().any(|v| v
+                .as_str()
+                .is_some_and(|u| u.ends_with("/leaderboard?offset=0"))))
     );
     let report_handle = large_payload["report_handle"]
         .as_str()
@@ -2016,6 +2016,243 @@ fn pr3_mcp_evaluate_construct_parent_and_empty_seq_dms_routing() -> anyhow::Resu
     assert_eq!(
         mut_res["batch_leaderboard"][0]["construct_label"].as_str(),
         Some("V01")
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// RM-122 Wave 5: MCP Audit Wire Budget, Drilldown & Compaction Property Suite
+// ---------------------------------------------------------------------------
+
+struct McpAuditPropFixture {
+    _tmp: tempfile::TempDir,
+    reader: std::sync::Arc<
+        pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>,
+    >,
+    p3d: std::sync::Arc<
+        pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    >,
+    seq_str: String,
+}
+
+static MCP_AUDIT_PROP_FIXTURE: std::sync::OnceLock<McpAuditPropFixture> =
+    std::sync::OnceLock::new();
+
+fn mcp_audit_prop_fixture() -> &'static McpAuditPropFixture {
+    MCP_AUDIT_PROP_FIXTURE.get_or_init(|| {
+        let (tmp, reader, p3d, seq_str) =
+            build_rca_trypsin_fixture().expect("build trypsin fixture");
+        McpAuditPropFixture {
+            _tmp: tmp,
+            reader,
+            p3d,
+            seq_str,
+        }
+    })
+}
+
+fn verify_mcp_audit_response_and_drilldowns(
+    mcp: &mut crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
+    resp: &serde_json::Value,
+    expect_batch: bool,
+) -> Result<(), String> {
+    let raw_bytes = serde_json::to_string(resp)
+        .map_err(|e| format!("serialize resp: {e}"))?
+        .len();
+    let is_spilled = resp.get("result_handle").and_then(|v| v.as_str()).is_some();
+    if is_spilled {
+        if raw_bytes >= crate::MAX_MCP_RESPONSE_BYTES {
+            return Err(format!(
+                "spilled executive summary {raw_bytes} B >= {} B",
+                crate::MAX_MCP_RESPONSE_BYTES
+            ));
+        }
+        let uris = resp
+            .get("drilldown_uris")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "spilled summary missing drilldown_uris".to_owned())?;
+        for u in uris {
+            let raw_uri = u
+                .as_str()
+                .ok_or_else(|| "drilldown_uri not string".to_owned())?;
+            let concrete_uri = raw_uri.replace("{chain_id}", "1");
+            let read_raw = mcp
+                .handle_jsonrpc(crate::JsonRpcRequest {
+                    jsonrpc: "2.0".to_owned(),
+                    id: serde_json::json!("prop-drill"),
+                    method: "resources/read".to_owned(),
+                    params: serde_json::json!({ "uri": concrete_uri }),
+                })
+                .map_err(|e| format!("resources/read({concrete_uri}) failed: {e}"))?;
+            let read_rpc: serde_json::Value = serde_json::from_str(&read_raw)
+                .map_err(|e| format!("parse rpc({concrete_uri}): {e}"))?;
+            if let Some(err) = read_rpc.get("error") {
+                return Err(format!(
+                    "resources/read({concrete_uri}) returned error: {err}"
+                ));
+            }
+            let text = read_rpc["result"]["contents"][0]["text"]
+                .as_str()
+                .ok_or_else(|| format!("missing text content for {concrete_uri}"))?;
+            if concrete_uri.contains("/leaderboard") {
+                let parsed: serde_json::Value = serde_json::from_str(text)
+                    .map_err(|e| format!("parse /leaderboard JSON: {e}"))?;
+                if parsed.get("batch_leaderboard_meta").is_none() {
+                    return Err(format!(
+                        "/leaderboard resource missing hoisted batch_leaderboard_meta: {parsed}"
+                    ));
+                }
+                if let Some(rows) = parsed.get("rows").and_then(|v| v.as_array()) {
+                    for row in rows {
+                        if let Some(site) = row.get("site").and_then(|v| v.as_str())
+                            && site.len() > 128
+                        {
+                            return Err(format!("leaderboard site > 128 B: {site}"));
+                        }
+                    }
+                }
+            }
+        }
+        if expect_batch && resp.get("batch_leaderboard_meta").is_none() {
+            return Err("spilled batch summary missing hoisted batch_leaderboard_meta".to_owned());
+        }
+    } else if raw_bytes > crate::compaction::MAX_MCP_CONSTRUCT_AUDIT_BYTES {
+        return Err(format!(
+            "inline audit response {raw_bytes} B > {} B ceiling",
+            crate::compaction::MAX_MCP_CONSTRUCT_AUDIT_BYTES
+        ));
+    }
+    Ok(())
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+
+    /// RM-122 Wave 5: verifies strict MCP wire budgets, lossless/spilled transitions,
+    /// `drilldown_uris` resolution, `batch_leaderboard_meta` hoisting, and `site <= 128 B`.
+    #[test]
+    fn prop_mcp_audit_wire_budget_and_drilldowns(
+        mode_batch in proptest::prelude::any::<bool>(),
+        chain_count in 1usize..=6,
+        batch_len in 1usize..=48,
+        include_epistasis in proptest::prelude::any::<bool>(),
+        include_rescue in proptest::prelude::any::<bool>(),
+        emit_dna in proptest::prelude::any::<bool>(),
+    ) {
+        let fix = mcp_audit_prop_fixture();
+        let mut mcp = crate::McpServer::with_shared(std::sync::Arc::clone(&fix.reader))
+            .with_structure_vault(std::sync::Arc::clone(&fix.p3d));
+        let args = if mode_batch {
+            let wt = fix.seq_str.as_bytes();
+            let mut muts = Vec::with_capacity(batch_len);
+            for i in 0..batch_len {
+                let pos1 = (i % (wt.len().min(20))) + 1;
+                let from = wt[pos1 - 1] as char;
+                let to = if from == 'A' { 'V' } else { 'A' };
+                muts.push(format!("v{i:03}:{from}{pos1}{to}"));
+            }
+            serde_json::json!({
+                "parent": "TRYP_BOVIN",
+                "mutations": muts,
+                "include_epistasis": include_epistasis,
+                "include_rescue": include_rescue,
+                "emit_dna": emit_dna,
+            })
+        } else {
+            let fasta = (0..chain_count)
+                .map(|i| format!(">chain_{i}\n{}", fix.seq_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            serde_json::json!({
+                "sequence": fasta,
+                "include_epistasis": include_epistasis,
+                "include_rescue": include_rescue,
+                "emit_dna": emit_dna,
+            })
+        };
+        let resp = mcp
+            .call_tool("pvault_evaluate_construct", &args)
+            .expect("pvault_evaluate_construct succeeds");
+        if let Err(msg) = verify_mcp_audit_response_and_drilldowns(&mut mcp, &resp, mode_batch) {
+            proptest::prop_assert!(false, "{msg}");
+        }
+    }
+}
+
+#[test]
+fn regression_mcp_q60_dna_inline_compaction_max_chains_and_tools_list_budget() -> anyhow::Result<()>
+{
+    let fix = mcp_audit_prop_fixture();
+    let mut mcp = crate::McpServer::with_shared(std::sync::Arc::clone(&fix.reader))
+        .with_structure_vault(std::sync::Arc::clone(&fix.p3d));
+
+    // 1. Q*60 (183 bp, high edit count) with emit_dna=true keeps optimized_dna inline under 16 KiB
+    let q60 = "Q".repeat(60);
+    let q60_res = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &serde_json::json!({
+            "sequence": q60,
+            "emit_dna": true,
+        }),
+    )?;
+    let q60_bytes = serde_json::to_string(&q60_res)?.len();
+    assert!(
+        q60_bytes <= crate::compaction::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        "Q*60 DNA response exceeded 24 KiB: {q60_bytes} B"
+    );
+    let opt_dna = q60_res["dna"]["chains"][0]["optimization"]["optimized_dna"]
+        .as_str()
+        .expect("Q*60 183 bp optimized_dna must remain inline");
+    assert_eq!(opt_dna.len(), 183);
+
+    // 2. 20-chain input truncates safely at MAX_AUDIT_CHAINS=16 and respects MCP wire budget
+    let twenty_chains = (0..20)
+        .map(|i| format!(">c{i}\n{}", fix.seq_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let multi_res = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &serde_json::json!({ "sequence": twenty_chains }),
+    )?;
+    verify_mcp_audit_response_and_drilldowns(&mut mcp, &multi_res, false)
+        .map_err(anyhow::Error::msg)?;
+
+    // 3. 128-variant batch spills cleanly with valid /leaderboard drilldown & meta
+    let wt = fix.seq_str.as_bytes();
+    let mut muts_128 = Vec::with_capacity(128);
+    for i in 0..128usize {
+        let pos1 = (i % wt.len().min(20)) + 1;
+        let from = wt[pos1 - 1] as char;
+        let to = if from == 'G' { 'P' } else { 'G' };
+        muts_128.push(format!("m{i:03}:{from}{pos1}{to}"));
+    }
+    let batch128_res = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &serde_json::json!({
+            "parent": "TRYP_BOVIN",
+            "mutations": muts_128,
+            "include_epistasis": true,
+        }),
+    )?;
+    verify_mcp_audit_response_and_drilldowns(&mut mcp, &batch128_res, true)
+        .map_err(anyhow::Error::msg)?;
+
+    // 4. Verify stdio & HTTP tools/list budgets (< 7,500 B stdio, < 7,000 B HTTP)
+    let stdio_bytes = serde_json::to_string(&crate::protocol::list_tools_payload_for_transport(
+        crate::protocol::McpTransportKind::LocalStdio,
+    ))?
+    .len();
+    let http_bytes = serde_json::to_string(&crate::protocol::list_tools_payload_for_transport(
+        crate::protocol::McpTransportKind::RemoteHttp,
+    ))?
+    .len();
+    assert!(
+        stdio_bytes < 7_500,
+        "stdio tools/list {stdio_bytes} B >= 7,500 B"
+    );
+    assert!(
+        http_bytes < 7_000,
+        "HTTP tools/list {http_bytes} B >= 7,000 B"
     );
     Ok(())
 }

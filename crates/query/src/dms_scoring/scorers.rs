@@ -282,13 +282,13 @@ pub fn score_indel_sequences_with_evaluator(
                 }
             }
         } else if let Ok(ranked) = evaluator.evaluate_batch(chunk) {
-            for entry in ranked {
+            for entry in ranked.entries {
                 let local = usize::from(entry.construct_idx);
-                let val = f64::from(entry.composite_score);
-                if let Some(&dst_i) = orig.get(local)
-                    && val.is_finite()
+                if let Some(score) = entry.composite_score
+                    && score.is_finite()
+                    && let Some(&dst_i) = orig.get(local)
                 {
-                    out[dst_i] = val;
+                    out[dst_i] = f64::from(score);
                 }
             }
         }
@@ -332,6 +332,8 @@ pub fn score_indel_sequences_dual(
         mpnn_context: indel_3d.and_then(ResolvedIndel3dBundle::as_mpnn_context),
         indel_3d_context: indel_3d.map(ResolvedIndel3dBundle::as_indel_3d_context),
         parent_folded_core_cols: None,
+        site_track: None,
+        invalid_entry_indices: &[],
     });
     let joint_scores = score_indel_sequences_with_evaluator(&joint_eval, wt.len(), mut_seqs);
     let msa_only_scores = if indel_3d.is_some() {
@@ -341,6 +343,8 @@ pub fn score_indel_sequences_dual(
             mpnn_context: None,
             indel_3d_context: None,
             parent_folded_core_cols: None,
+            site_track: None,
+            invalid_entry_indices: &[],
         });
         score_indel_sequences_with_evaluator(&msa_eval, wt.len(), mut_seqs)
     } else {

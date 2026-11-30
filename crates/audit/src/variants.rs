@@ -5,7 +5,10 @@ use super::chain_eval::{CropDecision, IgBiologyClass};
 use super::crop_3d::{crop_decision_variant_span, resolve_intent_crop_decision};
 #[cfg(test)]
 use super::dto::ChainViabilityDto;
-use super::dto::{ChainSurfaceAuditDto, SynthesizedConstructVariantDto, VariantMutationDto};
+use super::dto::{
+    ChainSurfaceAuditDto, SynthesizedConstructVariantDto, SynthesizedVariantKind,
+    VariantMutationDto,
+};
 use super::surface_and_rescue::PutativeConservedDisulfidePair;
 use pvault_core::biophysics::{
     AaComposition, BiophysicsSummaryDto, BufferZoneVerdict, ConstructCompartmentIntent,
@@ -482,7 +485,7 @@ fn append_cropped_core_variant(
     panel.push(build_synthesized_variant_entry(VariantEntrySpec {
         header: ctx.header,
         wt_gravy,
-        variant_id: "wt_cropped_core",
+        variant_id: SynthesizedVariantKind::WtCroppedCore,
         label: if retains_membrane_tm {
             "Membrane Core Crop"
         } else {
@@ -556,7 +559,7 @@ fn append_cys_scrubbed_variant(
     let entry = build_synthesized_variant_entry(VariantEntrySpec {
         header: ctx.header,
         wt_gravy,
-        variant_id: "cys_scrubbed",
+        variant_id: SynthesizedVariantKind::CysScrubbed,
         label: "Free-Cys Scrubbed",
         rationale: format!(
             "Replaces {} hyper-exposed unconserved unpaired Cys (HSE-up <= 6, Cys freq < 50%, cap 4) with isosteric Ser while preserving conserved/interface/metal/disulfide Cys.{span_suffix}",
@@ -621,7 +624,7 @@ fn append_pross_and_serp_variants(
 fn build_gated_pross_variant(
     ctx: &ProssSerpVariantCtx<'_>,
     filtered_muts: &[pvault_3d::ProssRescueMutationDto],
-    variant_id: &'static str,
+    variant_id: SynthesizedVariantKind,
     label: &'static str,
     rationale: &str,
     skip_if_same_as: Option<&[VariantMutationDto]>,
@@ -691,7 +694,7 @@ fn append_pross_variants(
     let emitted_cons_muts = build_gated_pross_variant(
         ctx,
         &cons_filtered,
-        "pross_conservative",
+        SynthesizedVariantKind::ProssConservative,
         "PROSS Conservative (Top 3)",
         cons_rationale,
         None,
@@ -715,7 +718,7 @@ fn append_pross_variants(
         if let Some((entry, _)) = build_gated_pross_variant(
             ctx,
             &agg_filtered,
-            "pross_aggressive",
+            SynthesizedVariantKind::ProssAggressive,
             "PROSS Aggressive Solubilized",
             "Applies up to 8 evolutionarily tolerated surface solubilizing mutations combined with soluble core boundaries.",
             emitted_cons_muts.as_deref(),
@@ -851,7 +854,7 @@ fn append_serp_variant(
         let entry = build_synthesized_variant_entry(VariantEntrySpec {
             header: ctx.header,
             wt_gravy: ctx.wt_gravy,
-            variant_id: "serp_crystallography",
+            variant_id: SynthesizedVariantKind::SerpCrystallography,
             label: "SERp Crystallography Patch",
             rationale: format!(
                 "Reduces surface conformational entropy across loop {}..={} ({}) to promote crystal lattice contacts.",
@@ -928,7 +931,7 @@ fn apply_pross_mutations_in_span(
 struct VariantEntrySpec<'a> {
     header: &'a str,
     wt_gravy: f32,
-    variant_id: &'a str,
+    variant_id: SynthesizedVariantKind,
     label: &'a str,
     rationale: String,
     crop_span: ConstructSpan1,
@@ -990,7 +993,7 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
     let mature_span =
         (spec.mature_biophys_span != spec.crop_span).then_some(spec.mature_biophys_span);
     SynthesizedConstructVariantDto {
-        variant_id: spec.variant_id.to_owned(),
+        variant_id: spec.variant_id,
         label: spec.label.to_owned(),
         rationale: spec.rationale,
         crop_span: spec.crop_span,

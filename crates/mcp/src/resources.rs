@@ -1044,6 +1044,9 @@ fn read_audit_leaderboard_view(
             "has_more": has_more,
             "batch_leaderboard": slice,
         });
+        if let Some(meta) = doc.get("batch_leaderboard_meta") {
+            payload["batch_leaderboard_meta"] = meta.clone();
+        }
         if has_more {
             payload["next_offset"] = json!(end);
         }
@@ -2002,6 +2005,7 @@ mod tests {
                         twist_idt_ready: true,
                     },
                     edits_total_count: 0,
+                    edits_summary: None,
                     edits: Vec::new(),
                     forward_primer: Some(pvault_core::dna::CloningPrimerDto {
                         direction: pvault_core::dna::PrimerDirection::Forward,

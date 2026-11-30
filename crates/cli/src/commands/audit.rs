@@ -889,39 +889,55 @@ fn append_batch_and_dms_audit_text(
     use std::fmt::Write as _;
 
     if let Some(ref lb) = report.batch_leaderboard {
-        let mode_label = lb
-            .first()
-            .map_or("parent_anchored", |row| row.ranking_mode.as_str());
+        let mode_label = report
+            .batch_leaderboard_meta
+            .as_ref()
+            .map_or("parent_anchored", |meta| meta.ranking_mode.as_str());
+        let src_clause = report
+            .batch_leaderboard_meta
+            .as_ref()
+            .map_or_else(String::new, |meta| {
+                format!(", source={}", meta.fitness_source.as_str())
+            });
         let _ = writeln!(
             out,
-            "  Batch Construct Leaderboard ({} candidates, mode={mode_label}):",
+            "  Batch Construct Leaderboard ({} candidates, mode={mode_label}{src_clause}):",
             lb.len()
         );
         for row in lb.iter().take(top_k) {
-            let class_clause = if row.is_unaligned_outlier {
-                " [UNALIGNED_OUTLIER]".to_owned()
-            } else {
-                row.effect_class.map_or_else(String::new, |cls| {
-                    format!(" [{}]", mutational_effect_label(cls))
-                })
+            let class_clause = match row.status {
+                pvault_core::epistasis::BatchVariantStatus::Scored => {
+                    row.effect_class.map_or_else(String::new, |cls| {
+                        format!(" [{}]", mutational_effect_label(cls))
+                    })
+                }
+                pvault_core::epistasis::BatchVariantStatus::UnscoredOutsideCoverage => {
+                    " [UNSCORED_OUTSIDE_COVERAGE]".to_owned()
+                }
+                pvault_core::epistasis::BatchVariantStatus::Outlier(kind) => {
+                    format!(" [{}]", kind.as_str())
+                }
             };
+            let fmt_opt =
+                |v: Option<f32>| v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:+.3}"));
             let mpnn_clause = row
                 .mpnn_3d_delta_e
                 .map_or_else(String::new, |v| format!(", mpnn_3d={v:+.3}"));
-            let src_clause = row
-                .fitness_source
-                .map_or_else(String::new, |s| format!(", src={}", s.as_str()));
+            let site_clause = row
+                .site
+                .as_deref()
+                .map_or_else(String::new, |s| format!(", site={s}"));
+            let defect_disp = row.top_defect.as_deref().unwrap_or("-");
             let _ = writeln!(
                 out,
-                "    #{:<3} {:<24} score={:+.3}{class_clause} (indep={:+.3}, epistatic={:+.3}{mpnn_clause}{src_clause}, muts={}, ultra_viol={}, top_defect={})",
+                "    #{:<3} {:<24} score={}{class_clause} (msa={}, epistatic={}{mpnn_clause}, muts={}, ultra_viol={}, top_defect={defect_disp}{site_clause})",
                 row.rank,
                 row.construct_label,
-                row.composite_score,
-                row.delta_log_odds,
-                row.epistatic_penalty,
+                fmt_opt(row.composite_score),
+                fmt_opt(row.msa_delta_e),
+                fmt_opt(row.epistatic_penalty),
                 row.mutated_sites,
                 row.ultraconserved_violations,
-                row.top_defect,
             );
         }
     }
@@ -1296,18 +1312,37 @@ fn append_dms_window_text(
         }
         _ => String::new(),
     };
-    let mask_clause = dms
-        .locked_columns_hex
-        .as_deref()
-        .map_or_else(String::new, |hex| format!(" (mask={hex})"));
+    let locked_clause = if dms.locked_positions.is_empty() {
+        String::new()
+    } else {
+        let list = dms
+            .locked_positions
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(" (locked=[{list}])")
+    };
+    let unaligned_clause = if dms.unaligned_positions.is_empty() {
+        String::new()
+    } else {
+        let list = dms
+            .unaligned_positions
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(", unaligned=[{list}]")
+    };
     let src_suffix = dms
         .fitness_source
         .map_or_else(String::new, |s| format!(", source={}", s.as_str()));
     let _ = writeln!(
         out,
-        "  Windowed In-Silico DMS [{span_start}..={span_end}] (frame={frame}{cols_suffix}{src_suffix}): mutable_cols={}, locked_cols={}{mask_clause}",
+        "  Windowed In-Silico DMS [{span_start}..={span_end}] (frame={frame}{cols_suffix}{src_suffix}): mutable_cols={}, locked_cols={}{locked_clause}{unaligned_clause}",
         dms.mutable_columns_count, dms.locked_columns_count,
     );
+    let fmt_opt = |v: Option<f32>| v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:+.3}"));
     if !dms.top_single_mutants.is_empty() {
         let _ = writeln!(
             out,
@@ -1315,14 +1350,17 @@ fn append_dms_window_text(
             dms.top_single_mutants.len()
         );
         for m in dms.top_single_mutants.iter().take(top_k) {
+            let mpnn_clause = m
+                .mpnn_3d_delta_e
+                .map_or_else(String::new, |v| format!(", mpnn_3d={v:+.3}"));
             let _ = writeln!(
                 out,
-                "      #{:<2} {:<8} score={:+.3} (indep={:+.3}, epistatic={:+.3}, locked={})",
+                "      #{:<2} {:<8} score={:+.3} (msa={}, epistatic={}{mpnn_clause}, locked={})",
                 m.rank,
                 m.mutation_code,
                 m.composite_score,
-                m.delta_log_odds,
-                m.epistatic_penalty,
+                fmt_opt(m.msa_delta_e),
+                fmt_opt(m.epistatic_penalty),
                 m.ultraconserved,
             );
         }
@@ -1429,8 +1467,8 @@ fn append_construct_rescue_text(
 mod tests {
     use super::*;
     use pvault_audit::{
-        AuditChecksSummaryDto, AuditDiagnosticCode, AuditIssueDto, AuditIssueSeverity,
-        ChainSurfaceAuditDto, PostCropDeltaDto,
+        AuditChecksSummaryDto, AuditIssueCode, AuditIssueDto, AuditIssueSeverity, AuditPassCode,
+        ChainResolvedCodesDto, ChainSurfaceAuditDto, PostCropDeltaDto,
     };
     use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructPreFlightStatus};
     use pvault_core::types::StructureSource;
@@ -1477,7 +1515,7 @@ mod tests {
             AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::TopologyAndIntent,
             None,
-            AuditDiagnosticCode::TmInCytosolic,
+            AuditIssueCode::TmInCytosolic,
             "1 predicted transmembrane helix detected.".to_owned(),
         )
         .with_calibrated_evidence(pvault_core::biophysics::CalibratedDiagnosticEvidence {
@@ -1500,7 +1538,7 @@ mod tests {
             AuditIssueSeverity::Error,
             ConstructDiagnosticCategory::InputValidation,
             None,
-            AuditDiagnosticCode::InternalStopCodon,
+            AuditIssueCode::InternalStopCodon,
             "Internal stop codon '*' found.".to_owned(),
         );
         let report = ConstructAuditReportDto {
@@ -1550,7 +1588,7 @@ mod tests {
         let raw_issue = AuditIssueDto::for_complex(
             AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditDiagnosticCode::ComplexBufferPhConflict,
+            AuditIssueCode::ComplexBufferPhConflict,
             "Raw subunit crashes at pH 7.40.".to_owned(),
         );
         let mut report = ConstructAuditReportDto {
@@ -1560,13 +1598,13 @@ mod tests {
             post_crop: Some(PostCropDeltaDto {
                 issues: Vec::new(),
                 checks: AuditChecksSummaryDto {
-                    passed: vec![AuditDiagnosticCode::ComplexBufferPhPass],
+                    passed: vec![AuditPassCode::ComplexBufferPhPass],
                     chain_passed: Vec::new(),
                     skipped: Vec::new(),
                 },
-                resolved_codes: vec![pvault_audit::ChainPassedChecksDto {
+                resolved_codes: vec![ChainResolvedCodesDto {
                     chain_id: 1,
-                    codes: vec![AuditDiagnosticCode::EndogenousProteaseCleavageSite],
+                    codes: vec![AuditIssueCode::EndogenousProteaseCleavageSite],
                 }],
                 evaluated_chain_ids: vec![1, 2],
             }),
@@ -1699,25 +1737,25 @@ mod tests {
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
                     ConstructDiagnosticCategory::EvolutionaryEpistasis,
-                    AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
+                    AuditIssueCode::EvolutionaryFitnessDestabilizing,
                     "Severely destabilizing ΔE.".to_owned(),
                 ),
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
                     ConstructDiagnosticCategory::EvolutionaryEpistasis,
-                    AuditDiagnosticCode::TruncatedGlobularDomain,
+                    AuditIssueCode::TruncatedGlobularDomain,
                     "Missing core domain.".to_owned(),
                 ),
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
                     ConstructDiagnosticCategory::ChemicalLiability,
-                    AuditDiagnosticCode::PolyGlnAmyloidRisk,
+                    AuditIssueCode::PolyGlnAmyloidRisk,
                     "Poly-Q tract >= 36 Q.".to_owned(),
                 ),
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
                     ConstructDiagnosticCategory::EvolutionaryEpistasis,
-                    AuditDiagnosticCode::BatchHeterogeneousFamiliesWarn,
+                    AuditIssueCode::BatchHeterogeneousFamiliesWarn,
                     "Batch contains unrelated families.".to_owned(),
                 ),
             ],

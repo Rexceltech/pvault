@@ -744,6 +744,11 @@ pub(crate) struct ChainStructuralModel {
     /// `resolution_angstroms.is_some()` (used to gate `Geometry3d` structural metal suppression).
     pub(crate) has_full_cov_resolved_exp_pdb: bool,
     pub(crate) domain_completeness: DomainCompleteness,
+    /// Closed Stage-3 3D structural regime finalized once after Stage 3.3 (`INV-AUDIT-STAGE-SSOT-4`).
+    pub(crate) structural_regime: crate::chain_eval::Structural3dRegime,
+    /// Flat 1D per-residue 3D site context track (`1` entry per construct residue, zero nested
+    /// allocations) driving `RM-171` compact `site` annotation (`INV-AUDIT-STAGE-SSOT-3`).
+    pub(crate) site_track: pvault_core::epistasis::PerResidue3dSiteTrack,
     pub(crate) raw_non_titratable_cys_masked: u16,
     pub(crate) cropped_non_titratable_cys_masked: u16,
     pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
@@ -869,6 +874,7 @@ impl ChainStructuralModel {
         if offset0 == 0 {
             rebase_construct_frame_mask(&mut self.cofactor_pocket_mask, 0, max_len);
             rebase_construct_frame_mask(&mut self.resolved_3d_mask, 0, max_len);
+            rebase_site_track(&mut self.site_track, 0, max_len);
             return;
         }
         for dom in &mut self.domains {
@@ -941,7 +947,26 @@ impl ChainStructuralModel {
             });
         rebase_construct_frame_mask(&mut self.cofactor_pocket_mask, offset0, max_len);
         rebase_construct_frame_mask(&mut self.resolved_3d_mask, offset0, max_len);
+        rebase_site_track(&mut self.site_track, offset0, max_len);
     }
+}
+
+fn rebase_site_track(
+    track: &mut pvault_core::epistasis::PerResidue3dSiteTrack,
+    offset0: usize,
+    max_len: usize,
+) {
+    if track.entries.is_empty() || (offset0 == 0 && track.entries.len() == max_len) {
+        return;
+    }
+    let mut shifted = vec![pvault_core::epistasis::Residue3dSiteEntry::default(); max_len];
+    for (idx, entry) in track.entries.iter().copied().enumerate() {
+        let dst = idx.saturating_add(offset0);
+        if dst < max_len {
+            shifted[dst] = entry;
+        }
+    }
+    track.entries = shifted;
 }
 
 fn rebase_construct_frame_mask(mask: &mut FrameMask<Construct>, offset0: usize, max_len: usize) {

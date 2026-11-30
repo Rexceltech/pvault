@@ -1,14 +1,12 @@
 //! Tolerant Multi-Chain FASTA & Raw-Sequence Parser (`pvault_query::service::audit::fasta_input`).
 
-use super::diagnostics::AuditDiagnosticCode;
+use super::diagnostics::{AuditIssueCode, AuditPassCode};
 use super::dto::{
     AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity,
-    ChainPassedChecksDto, ChainViabilityDto, ConstructAuditReportDto, ConstructDiagnosticItemDto,
+    ChainPassedChecksDto, ChainViabilityDto, CheckEmission, ConstructAuditReportDto,
     ConstructNoveltyStatus, SkippedCheckDto,
 };
-use pvault_core::biophysics::{
-    ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
-};
+use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructPreFlightStatus};
 use pvault_core::types::Residue;
 use pvault_query::colabfold::{ParsedFastaChain, sanitize_glued_sv_suffix};
 use std::collections::BTreeMap;
@@ -168,6 +166,18 @@ fn is_underscore_identifier_token(tok: &str) -> bool {
         && rhs
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Returns `true` iff a raw non-FASTA input string looks like a database accession token
+/// (e.g., `"P42212"`, `"1BZ1_A"`, `"UniRef100_..."`, `"PF00069"`, `"sp|P00918|CAH2_HUMAN"`)
+/// rather than a protein/nucleotide sequence (`INV-AUDIT-STAGE-SSOT-1`).
+#[must_use]
+pub fn is_accession_like_sequence_token(raw: &str) -> bool {
+    let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(raw);
+    if trimmed.is_empty() || trimmed.starts_with('>') || trimmed.contains('\n') {
+        return false;
+    }
+    is_pasted_accession_input(trimmed)
 }
 
 fn is_pasted_accession_input(trimmed: &str) -> bool {
@@ -768,7 +778,7 @@ pub fn parse_audit_chains_tolerant_with_dna(
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Error,
                     ConstructDiagnosticCategory::InputValidation,
-                    AuditDiagnosticCode::EmptySequence,
+                    AuditIssueCode::EmptySequence,
                     "No amino acid sequence provided for construct audit.".to_owned(),
                 )
                 .with_remediation(
@@ -920,7 +930,7 @@ fn push_dna_fail_closed_issue(
         AuditIssueDto::for_complex(
             AuditIssueSeverity::Error,
             ConstructDiagnosticCategory::InputValidation,
-            AuditDiagnosticCode::InvalidSequenceInput,
+            AuditIssueCode::InvalidSequenceInput,
             format!(
                 "Explicit DNA input mode ('{mode_tok}') rejected input segment #{seg_num} ('{hdr}'): {reason}"
             ),
@@ -1102,7 +1112,7 @@ fn push_premature_stop_truncation_warning(
             AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::InputValidation,
             pos_span,
-            AuditDiagnosticCode::InternalStopCodon,
+            AuditIssueCode::InternalStopCodon,
             detail,
         )
         .with_remediation(
@@ -1154,7 +1164,7 @@ fn append_translated_dna_anomaly_diagnostics(
                 AuditIssueSeverity::Error,
                 ConstructDiagnosticCategory::InputValidation,
                 pos_span,
-                AuditDiagnosticCode::InternalStopCodon,
+                AuditIssueCode::InternalStopCodon,
                 format!(
                     "Detected {} internal stop codon ('*') in translated DNA chain '{hdr}' at residue position(s) {positions}; stripped '*' to continue evaluating downstream sequence.",
                     stats.internal_stop_count
@@ -1179,7 +1189,7 @@ fn append_translated_dna_anomaly_diagnostics(
                     1,
                     u16::try_from(residues_len).unwrap_or(u16::MAX),
                 ),
-                AuditDiagnosticCode::AmbiguousResidueSequence,
+                AuditIssueCode::AmbiguousResidueSequence,
                 format!(
                     "Translated DNA chain '{hdr}' contains excessive ambiguous codons ({}/{residues_len} X; {} canonical amino acid(s)) and cannot be reliably audited.",
                     stats.ambiguous_count, stats.canonical_20_count
@@ -1199,7 +1209,7 @@ fn append_translated_dna_anomaly_diagnostics(
                 AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 pos_span,
-                AuditDiagnosticCode::AmbiguousResidueDetected,
+                AuditIssueCode::AmbiguousResidueDetected,
                 format!(
                     "Detected {} ambiguous codon(s) translating to X in chain '{hdr}' (first at residue {}); resolve degenerate bases before cloning.",
                     stats.ambiguous_count,
@@ -1218,7 +1228,7 @@ fn append_translated_dna_anomaly_diagnostics(
                     1,
                     u16::try_from(residues_len).unwrap_or(u16::MAX),
                 ),
-                AuditDiagnosticCode::TooShortPeptide,
+                AuditIssueCode::TooShortPeptide,
                 format!(
                     "Translated DNA chain '{hdr}' is an ultra-short peptide ({residues_len} aa < {MIN_PROTEIN_AUDIT_PEPTIDE_LEN} aa minimum); globular folding, topology, hydropathy, isoelectric buffer, and homology audits skipped."
                 ),
@@ -1240,7 +1250,7 @@ fn append_truncation_diagnostics(
             AuditIssueDto::for_complex(
                 AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
-                AuditDiagnosticCode::AuditInputTruncatedWarn,
+                AuditIssueCode::AuditInputTruncatedWarn,
                 format!(
                     "Audit input exceeded ceiling ({raw_chain_count} chain(s) submitted; capped at {MAX_AUDIT_CHAINS} chains and {MAX_AUDIT_RESIDUES} total aa)."
                 ),
@@ -1447,7 +1457,7 @@ pub(crate) const MIN_MULTIMER_PEPTIDE_LIGAND_LEN: usize = 7;
 fn chain_has_issue_code(
     issues: &[AuditIssueDto],
     chain_id_1based: u32,
-    code: AuditDiagnosticCode,
+    code: AuditIssueCode,
 ) -> bool {
     issues
         .iter()
@@ -1467,8 +1477,8 @@ fn append_post_parse_multimer_and_short_peptide_diagnostics(
         && chains.iter().enumerate().any(|(idx, ch)| {
             let cid = u32::try_from(idx + 1).unwrap_or(1);
             ch.residues.len() >= MIN_PROTEIN_AUDIT_PEPTIDE_LEN
-                && !chain_has_issue_code(issues, cid, AuditDiagnosticCode::AmbiguousResidueSequence)
-                && !chain_has_issue_code(issues, cid, AuditDiagnosticCode::NucleotideLikeSequence)
+                && !chain_has_issue_code(issues, cid, AuditIssueCode::AmbiguousResidueSequence)
+                && !chain_has_issue_code(issues, cid, AuditIssueCode::NucleotideLikeSequence)
         });
     for (idx, ch) in chains.iter().enumerate() {
         let cid = u32::try_from(idx + 1).unwrap_or(1);
@@ -1483,8 +1493,8 @@ fn append_post_parse_multimer_and_short_peptide_diagnostics(
         }
         let is_dna_chain = dna_translations.iter().any(|r| r.chain_id == cid);
         if is_dna_chain
-            || chain_has_issue_code(issues, cid, AuditDiagnosticCode::TooShortPeptide)
-            || chain_has_issue_code(issues, cid, AuditDiagnosticCode::AmbiguousResidueSequence)
+            || chain_has_issue_code(issues, cid, AuditIssueCode::TooShortPeptide)
+            || chain_has_issue_code(issues, cid, AuditIssueCode::AmbiguousResidueSequence)
         {
             continue;
         }
@@ -1498,7 +1508,7 @@ fn append_post_parse_multimer_and_short_peptide_diagnostics(
                     1,
                     u16::try_from(len).unwrap_or(u16::MAX),
                 ),
-                AuditDiagnosticCode::TooShortPeptide,
+                AuditIssueCode::TooShortPeptide,
                 format!(
                     "Chain '{hdr}' is an ultra-short peptide ({len} aa < {MIN_PROTEIN_AUDIT_PEPTIDE_LEN} aa minimum); globular folding, topology, hydropathy, isoelectric buffer, and homology audits skipped."
                 ),
@@ -1526,7 +1536,7 @@ fn append_post_parse_multimer_and_short_peptide_diagnostics(
                         AuditIssueSeverity::Warning,
                         ConstructDiagnosticCategory::InputValidation,
                         None,
-                        AuditDiagnosticCode::DuplicateChainHeader,
+                        AuditIssueCode::DuplicateChainHeader,
                         format!(
                             "Duplicate FASTA header '{hdr_j}' on chain #{dup_cid} ({} aa) conflicts with non-identical chain #{first_cid} ({} aa).",
                             chains[j].residues.len(),
@@ -1572,7 +1582,7 @@ fn append_parsed_chain_sequence_anomalies(
                 AuditIssueSeverity::Error,
                 ConstructDiagnosticCategory::InputValidation,
                 pos_span,
-                AuditDiagnosticCode::InternalStopCodon,
+                AuditIssueCode::InternalStopCodon,
                 format!(
                     "Detected {} internal stop codon ('*') in chain '{hdr}' at residue position(s) {positions}; stripped '*' to continue evaluating downstream sequence.",
                     stats.internal_stop_count
@@ -1598,7 +1608,7 @@ fn append_parsed_chain_sequence_anomalies(
                     1,
                     u16::try_from(residues_len).unwrap_or(u16::MAX),
                 ),
-                AuditDiagnosticCode::AmbiguousResidueSequence,
+                AuditIssueCode::AmbiguousResidueSequence,
                 format!(
                     "Chain '{hdr}' contains excessive ambiguous IUPAC residues ({}/{residues_len} {letters}; {} canonical amino acid(s)) and cannot be reliably audited for homology or 3D structure.",
                     stats.ambiguous_count, stats.canonical_20_count
@@ -1619,7 +1629,7 @@ fn append_parsed_chain_sequence_anomalies(
                 AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 pos_span,
-                AuditDiagnosticCode::AmbiguousResidueDetected,
+                AuditIssueCode::AmbiguousResidueDetected,
                 format!(
                     "Detected {} ambiguous IUPAC residue(s) ({letters}) in chain '{hdr}' (first at position {}); preserved in-place for coordinate alignment, which reduces biophysical and homology accuracy.",
                     stats.ambiguous_count,
@@ -1651,14 +1661,14 @@ fn append_nucleotide_like_anomaly(
                     1,
                     u16::try_from(residues_len).unwrap_or(u16::MAX),
                 ),
-                AuditDiagnosticCode::NucleotideLikeSequence,
+                AuditIssueCode::NucleotideLikeSequence,
                 format!(
                     "Chain '{hdr}' appears to be an untranslated DNA/RNA sequence ({}/{residues_len} A/C/G/T/U/N bases, H = {:.2} bits, NT-vs-AA LLR = +{:.1} bits).",
                     ev.nt_count, ev.entropy_bits, ev.llr_bits
                 ),
             )
             .with_remediation(
-                "Translate the nucleotide coding sequence (CDS) into protein amino acids before auditing.",
+                "Enable translate_dna=true (or dna_input_mode='longest_orf' / 'frame1') to translate coding DNA automatically, or submit the translated protein amino-acid sequence.",
             ),
         );
     } else if is_pure_cpg_microsatellite_dna_repeat(residues) {
@@ -1671,13 +1681,13 @@ fn append_nucleotide_like_anomaly(
                     1,
                     u16::try_from(residues_len).unwrap_or(u16::MAX),
                 ),
-                AuditDiagnosticCode::NucleotideLikeSequence,
+                AuditIssueCode::NucleotideLikeSequence,
                 format!(
                     "Chain '{hdr}' is a pure 2-base C/G nucleotide repeat ({residues_len}/{residues_len} C/G characters; non-protein CpG/GC microsatellite) and cannot be audited as a Cys/Gly protein."
                 ),
             )
             .with_remediation(
-                "Supply a real protein amino-acid sequence or a coding DNA sequence (CDS) rather than a low-entropy C/G nucleotide repeat.",
+                "Supply a real protein amino-acid sequence or a coding DNA sequence (CDS) with translate_dna=true rather than a low-entropy C/G nucleotide repeat.",
             ),
         );
     }
@@ -1716,7 +1726,7 @@ fn append_parsed_chain_formatting_anomalies(
             AuditIssueSeverity::Info,
             ConstructDiagnosticCategory::InputValidation,
             None,
-            AuditDiagnosticCode::AlignmentGapsStripped,
+            AuditIssueCode::AlignmentGapsStripped,
             format!(
                 "Stripped {} alignment gap character(s) ('-'/'.') from chain '{hdr}' prior to construct evaluation.",
                 stats.gap_chars
@@ -1730,7 +1740,7 @@ fn append_parsed_chain_formatting_anomalies(
                 AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 None,
-                AuditDiagnosticCode::FastaColonSeparatorIgnored,
+                AuditIssueCode::FastaColonSeparatorIgnored,
                 format!(
                     "Ignored {} ':' character(s) inside FASTA chain '{hdr}'; ':' only splits chains in raw non-FASTA mode, so flanking residues were concatenated into one chain.",
                     stats.fasta_colon_chars
@@ -1748,7 +1758,7 @@ fn append_parsed_chain_formatting_anomalies(
                 AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
                 None,
-                AuditDiagnosticCode::NonIupacCharactersStripped,
+                AuditIssueCode::NonIupacCharactersStripped,
                 format!(
                     "Ignored {} non-canonical character(s) in chain '{hdr}'.",
                     stats.invalid_chars
@@ -1762,7 +1772,7 @@ fn append_parsed_chain_formatting_anomalies(
             AuditIssueSeverity::Info,
             ConstructDiagnosticCategory::InputValidation,
             None,
-            AuditDiagnosticCode::NonIupacCharactersStripped,
+            AuditIssueCode::NonIupacCharactersStripped,
             format!(
                 "Stripped {} GenBank/UniProt sequence-numbering token(s) from chain '{hdr}' prior to construct evaluation.",
                 stats.formatting_line_number_tokens
@@ -1777,11 +1787,11 @@ pub(crate) fn invalid_sequence_input_reason_and_remediation(
     match rejection {
         RawInputRejectionKind::PastedAccession => (
             "looks like a database accession identifier rather than an amino acid sequence",
-            "Resolve database accessions to their amino acid sequence first (e.g., via pvault_lookup_accession or UniProt/PDB fetch), then submit the FASTA or raw protein sequence.",
+            "Resolve database accessions to their amino acid sequence first (via accession lookup or UniProt/PDB fetch) and submit the FASTA or raw protein sequence, or supply the accession as `parent` alongside `mutations` or `scan_mutagenesis_span`.",
         ),
         RawInputRejectionKind::NonSequenceProse => (
             "appears to be non-sequence prose or invalid markup rather than an amino acid sequence",
-            "Submit one or more valid protein sequences in FASTA (>header\\nSEQUENCE) or raw amino acid format (resolve accessions via pvault_lookup_accession first).",
+            "Submit one or more valid protein sequences in FASTA (>header\\nSEQUENCE) or raw amino acid format (resolve database accessions to their amino acid sequence first).",
         ),
         RawInputRejectionKind::ThreeLetterAminoAcidCode => (
             "appears to use 3-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly) rather than 1-letter amino acid notation",
@@ -1809,7 +1819,7 @@ fn push_invalid_sequence_input_issue(
         AuditIssueDto::for_complex(
             AuditIssueSeverity::Error,
             ConstructDiagnosticCategory::InputValidation,
-            AuditDiagnosticCode::InvalidSequenceInput,
+            AuditIssueCode::InvalidSequenceInput,
             msg,
         )
         .with_remediation(remediation),
@@ -1954,7 +1964,7 @@ fn parse_single_audit_chain_record(
             AuditIssueDto::for_complex(
                 AuditIssueSeverity::Error,
                 ConstructDiagnosticCategory::InputValidation,
-                AuditDiagnosticCode::EmptySequence,
+                AuditIssueCode::EmptySequence,
                 empty_msg,
             )
             .with_remediation("Provide at least one valid amino acid residue."),
@@ -1990,6 +2000,7 @@ pub(super) fn finalize_empty_audit_report(
         checks: AuditChecksSummaryDto::default(),
         post_crop: None,
         chains: Vec::new(),
+        batch_leaderboard_meta: None,
         batch_leaderboard: None,
         dms_window: None,
         dna: None,
@@ -2075,59 +2086,25 @@ fn sort_issues_slice(issues: &mut [AuditIssueDto]) {
     });
 }
 
-/// Partitions internal raw diagnostics into fact-normalized `(issues, checks)` while preserving
-/// per-chain pass attribution and deterministic ordering (`INV-AUDIT-CHECKS-ISSUES-2`).
-pub(crate) fn partition_raw_diagnostics(
-    raw: Vec<ConstructDiagnosticItemDto>,
+/// Partitions internal Stage-4 [`CheckEmission`] records into fact-normalized `(issues, checks)`
+/// while preserving per-chain pass attribution and deterministic ordering
+/// (`INV-AUDIT-CHECKS-ISSUES-2`, `INV-AUDIT-STAGE-SSOT-4`).
+pub(crate) fn partition_check_emissions(
+    emissions: Vec<CheckEmission>,
 ) -> (Vec<AuditIssueDto>, AuditChecksSummaryDto) {
     let mut issues = Vec::new();
-    let mut complex_passed: Vec<AuditDiagnosticCode> = Vec::new();
-    let mut chain_passed_map: BTreeMap<u32, Vec<AuditDiagnosticCode>> = BTreeMap::new();
+    let mut complex_passed: Vec<AuditPassCode> = Vec::new();
+    let mut chain_passed_map: BTreeMap<u32, Vec<AuditPassCode>> = BTreeMap::new();
     let mut skipped: Vec<SkippedCheckDto> = Vec::new();
 
-    for diag in raw {
-        if let Some(sev) = AuditIssueSeverity::from_diagnostic_severity(diag.severity) {
-            issues.push(AuditIssueDto {
-                severity: sev,
-                category: diag.category,
-                chain_id: diag.chain_id,
-                chain_ids: diag.chain_ids,
-                span: diag.span,
-                code: diag.code,
-                message: diag.message,
-                remediation: diag.remediation,
-                action_kind: diag.action_kind,
-                action_payload: diag.action_payload,
-                posterior_probability: diag.posterior_probability,
-                evidence_terms: diag.evidence_terms,
-            });
-        } else {
-            match diag.severity {
-                ConstructDiagnosticSeverity::Pass => match diag.chain_id {
-                    Some(cid) => chain_passed_map.entry(cid).or_default().push(diag.code),
-                    None => complex_passed.push(diag.code),
-                },
-                ConstructDiagnosticSeverity::Skipped => {
-                    let msg = diag.message.trim();
-                    let reason = match diag
-                        .remediation
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        Some(rem) if !msg.contains(rem) => format!("{msg} {rem}"),
-                        _ => msg.to_owned(),
-                    };
-                    skipped.push(SkippedCheckDto {
-                        code: diag.code,
-                        chain_id: diag.chain_id,
-                        reason,
-                    });
-                }
-                ConstructDiagnosticSeverity::Info
-                | ConstructDiagnosticSeverity::Warning
-                | ConstructDiagnosticSeverity::Error => {}
-            }
+    for emission in emissions {
+        match emission {
+            CheckEmission::Issue(issue) => issues.push(issue),
+            CheckEmission::Pass(pass) => match pass.chain_id {
+                Some(cid) => chain_passed_map.entry(cid).or_default().push(pass.code),
+                None => complex_passed.push(pass.code),
+            },
+            CheckEmission::Skipped(skip) => skipped.push(skip),
         }
     }
 

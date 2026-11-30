@@ -42,7 +42,7 @@
 use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
-    AuditDiagnosticCode, AuditIssueSeverity, ConstructAuditQuery, VaultAuditExt,
+    AuditIssueCode, AuditIssueSeverity, AuditSkippedCode, ConstructAuditQuery, VaultAuditExt,
     check_report_coherence,
 };
 use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
@@ -224,7 +224,7 @@ fn canary_req1_gp67_secreted_cytosolic_and_exogenous_cah2_isolation() {
             .map(pvault_core::types::Pos1::get),
         Some(38)
     );
-    assert!(!gp67_sec.has_issue_code(AuditDiagnosticCode::MissingSignalPeptideInSecreted));
+    assert!(!gp67_sec.has_issue_code(AuditIssueCode::MissingSignalPeptideInSecreted));
     assert!(!gp67_sec.issues.iter().any(|i| {
         i.remediation.as_deref().is_some_and(|r| {
             r.to_ascii_lowercase().contains("subclone behind") && r.contains("gp67")
@@ -242,7 +242,7 @@ fn canary_req1_gp67_secreted_cytosolic_and_exogenous_cah2_isolation() {
     let sp_cyto_issue = gp67_cyto
         .issues
         .iter()
-        .find(|i| i.code == AuditDiagnosticCode::SignalPeptideInCytosolic)
+        .find(|i| i.code == AuditIssueCode::SignalPeptideInCytosolic)
         .expect("gp67 under Cytosolic must emit SIGNAL_PEPTIDE_IN_CYTOSOLIC");
     assert_eq!(sp_cyto_issue.severity, AuditIssueSeverity::Warning);
     assert_eq!(
@@ -266,7 +266,7 @@ fn canary_req1_gp67_secreted_cytosolic_and_exogenous_cah2_isolation() {
             .map(pvault_core::types::Pos1::get),
         Some(38)
     );
-    assert!(!rep_cah2.has_issue_code(AuditDiagnosticCode::MissingSignalPeptideInSecreted));
+    assert!(!rep_cah2.has_issue_code(AuditIssueCode::MissingSignalPeptideInSecreted));
 }
 
 #[test]
@@ -309,7 +309,7 @@ fn canary_req1_melittin_igk_pelb_ompa_post_leader_tags_and_mfa_prepro_nglyc_clea
                 .is_some_and(|s| s.contains("TEV")),
             "{name} must detect post-leader TEV cleavage"
         );
-        assert!(!rep.has_issue_code(AuditDiagnosticCode::SecretedNGlycosylation));
+        assert!(!rep.has_issue_code(AuditIssueCode::SecretedNGlycosylation));
     }
 
     for (name, leader, expected_end, host) in [
@@ -335,7 +335,7 @@ fn canary_req1_melittin_igk_pelb_ompa_post_leader_tags_and_mfa_prepro_nglyc_clea
             Some(expected_end),
             "{name} cleavage_end"
         );
-        assert!(!rep.has_issue_code(AuditDiagnosticCode::MissingSignalPeptideInSecreted));
+        assert!(!rep.has_issue_code(AuditIssueCode::MissingSignalPeptideInSecreted));
     }
 
     for (name, leader, expected_end) in [
@@ -364,7 +364,7 @@ fn canary_req1_melittin_igk_pelb_ompa_post_leader_tags_and_mfa_prepro_nglyc_clea
             .expect("mature_span");
         assert_eq!(mature_span.start_1based(), expected_end + 1);
         assert!(rep.chains[0].putative_nglyc_positions.is_empty());
-        assert!(!rep.has_issue_code(AuditDiagnosticCode::SecretedNGlycosylation));
+        assert!(!rep.has_issue_code(AuditIssueCode::SecretedNGlycosylation));
     }
 }
 
@@ -399,7 +399,7 @@ fn canary_req2_igg_fc_ch2_n297_info_and_fab_cooccurrence_warning() {
         let nglyc = rep
             .issues
             .iter()
-            .find(|i| i.code == AuditDiagnosticCode::SecretedNGlycosylation)
+            .find(|i| i.code == AuditIssueCode::SecretedNGlycosylation)
             .unwrap_or_else(|| panic!("{name} must emit SECRETED_N_GLYCOSYLATION"));
         assert_eq!(nglyc.severity, AuditIssueSeverity::Info);
         assert!(nglyc.message.contains("N297") && nglyc.message.contains("CH2"));
@@ -425,7 +425,7 @@ fn canary_req2_igg_fc_ch2_n297_info_and_fab_cooccurrence_warning() {
     let mab_nglyc = rep_mab
         .issues
         .iter()
-        .find(|i| i.code == AuditDiagnosticCode::SecretedNGlycosylation)
+        .find(|i| i.code == AuditIssueCode::SecretedNGlycosylation)
         .expect("mAb with Fab sequon must emit SECRETED_N_GLYCOSYLATION");
     assert_eq!(mab_nglyc.severity, AuditIssueSeverity::Warning);
     assert!(
@@ -453,7 +453,7 @@ fn canary_req2_non_fc_warning_and_ecoli_skip() {
     let non_fc_nglyc = rep_non_fc
         .issues
         .iter()
-        .find(|i| i.code == AuditDiagnosticCode::SecretedNGlycosylation)
+        .find(|i| i.code == AuditIssueCode::SecretedNGlycosylation)
         .expect("non-Fc sequon must emit SECRETED_N_GLYCOSYLATION");
     assert_eq!(non_fc_nglyc.severity, AuditIssueSeverity::Info);
 
@@ -465,13 +465,13 @@ fn canary_req2_non_fc_warning_and_ecoli_skip() {
         ))
         .expect("audit Fc EColi");
     assert_coherent(&rep_ecoli, "igg1_fc_ecoli");
-    assert!(!rep_ecoli.has_issue_code(AuditDiagnosticCode::SecretedNGlycosylation));
+    assert!(!rep_ecoli.has_issue_code(AuditIssueCode::SecretedNGlycosylation));
     assert!(
         rep_ecoli
             .checks
             .skipped
             .iter()
-            .any(|s| s.code == AuditDiagnosticCode::SecretedNglycSkipped)
+            .any(|s| s.code == AuditSkippedCode::SecretedNglycSkipped)
     );
 }
 
@@ -580,7 +580,7 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
     let mts_issue = rep_sod2
         .issues
         .iter()
-        .find(|i| i.code == AuditDiagnosticCode::OrganelleTargetingSignalDetected)
+        .find(|i| i.code == AuditIssueCode::OrganelleTargetingSignalDetected)
         .expect("SOD2 with mature experimental PDB must emit ORGANELLE_TARGETING_SIGNAL_DETECTED");
     assert_eq!(mts_issue.severity, AuditIssueSeverity::Warning);
     assert!(
@@ -604,7 +604,7 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
     let ctp_issue = rep_fer1
         .issues
         .iter()
-        .find(|i| i.code == AuditDiagnosticCode::OrganelleTargetingSignalDetected)
+        .find(|i| i.code == AuditIssueCode::OrganelleTargetingSignalDetected)
         .unwrap_or_else(|| {
             panic!(
                 "FER1 with mature experimental PDB must emit ORGANELLE_TARGETING_SIGNAL_DETECTED (has_sp={}, sp_pos={:?}, tpl={:?}, issues={:?}, skipped={:?})",
@@ -637,7 +637,7 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
     let gpi_issue = rep_cd59
         .issues
         .iter()
-        .find(|i| i.code == AuditDiagnosticCode::OrganelleTargetingSignalDetected)
+        .find(|i| i.code == AuditIssueCode::OrganelleTargetingSignalDetected)
         .expect("CD59 with mature experimental PDB must emit ORGANELLE_TARGETING_SIGNAL_DETECTED");
     assert_eq!(gpi_issue.severity, AuditIssueSeverity::Warning);
     assert!(gpi_issue.message.contains("GPI-anchor propeptide"));
@@ -682,14 +682,14 @@ fn canary_req3_apo_and_afdb_abstain_with_explicit_skipped_record() {
             .expect("audit apo/afdb");
         assert_coherent(&rep, label);
         assert!(
-            !rep.has_issue_code(AuditDiagnosticCode::OrganelleTargetingSignalDetected),
+            !rep.has_issue_code(AuditIssueCode::OrganelleTargetingSignalDetected),
             "[{label}] Must NEVER emit uncorroborated 1D ORGANELLE_TARGETING_SIGNAL_DETECTED"
         );
         assert!(
             rep.checks
                 .skipped
                 .iter()
-                .any(|s| s.code == AuditDiagnosticCode::OrganelleTargetingSignalDetected),
+                .any(|s| s.code == AuditSkippedCode::OrganelleTargetingCheckSkipped),
             "[{label}] Must emit explicit INV-SCI-EXTERNAL-ORACLE-1 SKIPPED abstention"
         );
     }

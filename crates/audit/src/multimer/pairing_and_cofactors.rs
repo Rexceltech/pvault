@@ -1,11 +1,12 @@
 //! Multimer Taxonomic/Operon Pairing, Compartment Co-Localization, & Complex Cofactor Aggregation.
 
 use super::{ComplexPairingEvaluation, MultimerPairingContext};
-use crate::diagnostics::AuditDiagnosticCode;
+use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 use crate::dto::{
-    ChainViabilityDto, CofactorAnnotationDto, ConstructDiagnosticItemDto, SharedPdbAssemblyDto,
+    AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, CheckEmission, CofactorAnnotationDto,
+    SharedPdbAssemblyDto,
 };
-use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructDiagnosticSeverity};
+use pvault_core::biophysics::ConstructDiagnosticCategory;
 use pvault_core::types::{ClusterId, SeqId, TaxId};
 use pvault_query::colabfold::{
     CladeProjectionCache, DEFAULT_MAX_CLUSTERS, MAX_DISCORDANT_OUTLIER_CLADE_SPECIES,
@@ -44,7 +45,7 @@ const P1_9_MINORITY_MEMBER_FRACTION_INV: u64 = 10;
 fn emit_homomer_coevolution_skipped(
     summaries: &[crate::ChainEvaluatedSummary],
     total_chain_count: usize,
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    diagnostics: &mut Vec<CheckEmission>,
 ) -> ComplexPairingEvaluation {
     let hints = summaries
         .first()
@@ -59,10 +60,8 @@ fn emit_homomer_coevolution_skipped(
             hints.join(", ")
         )
     };
-    diagnostics.push(ConstructDiagnosticItemDto::for_complex(
-        ConstructDiagnosticSeverity::Skipped,
-        ConstructDiagnosticCategory::MultimerCoEvolution,
-        AuditDiagnosticCode::HomomerCoevolutionSkipped,
+    diagnostics.push(CheckEmission::skipped_complex(
+        AuditSkippedCode::HomomerCoevolutionSkipped,
         format!(
             "All {total_chain_count} chains share an identical subunit sequence (homo-oligomer); cross-family taxonomic species pairing and operon co-evolution checks do not apply."
         ),
@@ -77,18 +76,14 @@ fn emit_homomer_coevolution_skipped(
 
 fn emit_monomer_pairing_skipped(
     summaries: &[crate::ChainEvaluatedSummary],
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    diagnostics: &mut Vec<CheckEmission>,
 ) -> ComplexPairingEvaluation {
     if let Some(first) = summaries.first() {
-        let mut item = ConstructDiagnosticItemDto::for_complex(
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::MultimerCoEvolution,
-            AuditDiagnosticCode::MultimerPairingSkipped,
-            "Single-chain monomer construct; inter-chain taxonomic species pairing, operon proximity, and compartment co-localization checks skipped.".to_owned(),
-        );
-        item.chain_id = Some(first.chain_id);
-        item.chain_header = Some(first.header.clone());
-        diagnostics.push(item);
+        diagnostics.push(CheckEmission::skipped_chain(
+            first.chain_id,
+            AuditSkippedCode::MultimerPairingSkipped,
+            "Single-chain monomer construct; inter-chain taxonomic species pairing, operon proximity, and compartment co-localization checks skipped.",
+        ));
     }
     ComplexPairingEvaluation {
         compartment_conflict: false,
@@ -355,7 +350,7 @@ fn emit_compartment_conflict_outcome(
     conflict: CompartmentConflictSummary,
     verified_pdb: Option<&str>,
     summary: MultimerPairingSummary,
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    diagnostics: &mut Vec<CheckEmission>,
 ) -> ComplexPairingEvaluation {
     let paired_species_count = summary.paired_species_count;
     let operon_pair_count = summary.operon_pair_count;
@@ -364,18 +359,18 @@ fn emit_compartment_conflict_outcome(
             "Compartment mismatch across chains (intracellular: {} vs. secreted/extracellular: {}), but experimental PDB co-complex '{}' (>= {VERIFIED_COCOMPLEX_MIN_PCT_ID}% subunit identity) proves physical complex formation.",
             conflict.intra_label, conflict.extra_label, pdb_id
         );
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Info,
+        diagnostics.push(CheckEmission::Issue(
+            AuditIssueDto::for_complex(
+                AuditIssueSeverity::Info,
                 ConstructDiagnosticCategory::MultimerCoEvolution,
-                AuditDiagnosticCode::MultimerCompartmentConflict,
+                AuditIssueCode::MultimerCompartmentConflict,
                 msg.clone(),
             )
             .with_chain_ids(conflict.chain_ids)
             .with_remediation(
                 "Experimental PDB co-complex confirms physical binding; strip the secretory signal peptide/leader from the extracellular subunit if co-expressing both chains in a single cytosolic compartment (or purify separately and reconstitute in vitro).",
             ),
-        );
+        ));
         ComplexPairingEvaluation {
             compartment_conflict: false,
             compartment_summary: msg,
@@ -387,18 +382,18 @@ fn emit_compartment_conflict_outcome(
             "Compartment mismatch across chains (intracellular: {} vs. secreted/extracellular: {}); verify biological co-localization.",
             conflict.intra_label, conflict.extra_label
         );
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Error,
+        diagnostics.push(CheckEmission::Issue(
+            AuditIssueDto::for_complex(
+                AuditIssueSeverity::Error,
                 ConstructDiagnosticCategory::MultimerCoEvolution,
-                AuditDiagnosticCode::MultimerCompartmentConflict,
+                AuditIssueCode::MultimerCompartmentConflict,
                 msg.clone(),
             )
             .with_chain_ids(conflict.chain_ids)
             .with_remediation(
                 "Verify that all chains co-localize in the same subcellular compartment or crop extracellular chains to interacting cytosolic domains.",
             ),
-        );
+        ));
         ComplexPairingEvaluation {
             compartment_conflict: true,
             compartment_summary: msg,
@@ -412,7 +407,7 @@ fn emit_multimer_pairing_and_compartment_outcome(
     summaries: &[crate::ChainEvaluatedSummary],
     summary: MultimerPairingSummary,
     ctx: MultimerPairingContext<'_>,
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    diagnostics: &mut Vec<CheckEmission>,
 ) -> ComplexPairingEvaluation {
     let paired_species_count = summary.paired_species_count;
     let operon_pair_count = summary.operon_pair_count;
@@ -445,7 +440,7 @@ fn emit_multimer_pairing_and_compartment_outcome(
                     |v| format!("taxonomic pairing index ({v})"),
                 );
             (
-                ConstructDiagnosticSeverity::Info,
+                AuditIssueSeverity::Info,
                 format!(
                     "0 shared species found in {vault_scope}, but experimental PDB co-complex '{pdb_id}' (>= {VERIFIED_COCOMPLEX_MIN_PCT_ID}% subunit identity across all unique subunits) confirms physical complex formation (typical for host-pathogen interfaces, cleaved proprotein chains, or cross-species co-complexes)."
                 ),
@@ -459,21 +454,21 @@ fn emit_multimer_pairing_and_compartment_outcome(
                 && usize::from(summary.max_subset_chains_paired) < ctx.unique_subunit_count;
             let (msg, remediation) = format_zero_paired_species_prose(summary, ctx);
             let severity = if has_partial_subset {
-                ConstructDiagnosticSeverity::Info
+                AuditIssueSeverity::Info
             } else {
-                ConstructDiagnosticSeverity::Warning
+                AuditIssueSeverity::Warning
             };
             (severity, msg, remediation)
         };
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_complex(
+        diagnostics.push(CheckEmission::Issue(
+            AuditIssueDto::for_complex(
                 severity,
                 ConstructDiagnosticCategory::MultimerCoEvolution,
-                AuditDiagnosticCode::MultimerZeroPairedSpecies,
+                AuditIssueCode::MultimerZeroPairedSpecies,
                 msg.clone(),
             )
             .with_remediation(remediation),
-        );
+        ));
         return ComplexPairingEvaluation {
             compartment_conflict: false,
             compartment_summary: msg,
@@ -491,11 +486,8 @@ fn emit_multimer_pairing_and_compartment_outcome(
             "{paired_species_count} species-paired ortholog rows ({operon_pair_count} operon-proximal pairs, rank delta <= 10)."
         )
     };
-    diagnostics.push(ConstructDiagnosticItemDto::for_complex(
-        ConstructDiagnosticSeverity::Pass,
-        ConstructDiagnosticCategory::MultimerCoEvolution,
-        AuditDiagnosticCode::MultimerSpeciesPairing,
-        msg.clone(),
+    diagnostics.push(CheckEmission::pass_complex(
+        AuditPassCode::MultimerSpeciesPairing,
     ));
     ComplexPairingEvaluation {
         compartment_conflict: false,
@@ -665,8 +657,10 @@ pub(crate) fn classify_chain_conflict_compartment_from_summary(
 pub(crate) fn classify_chain_conflict_compartment(
     chain: &ChainViabilityDto,
 ) -> ChainConflictCompartment {
-    let has_outer_membrane =
-        crate::chain_eval::ChainTopologyClass::has_outer_membrane_hint(&chain.compartment_hints);
+    let has_outer_membrane = crate::chain_eval::biology::CompartmentHintFlags::from_hint_strings(
+        &chain.compartment_hints,
+    )
+    .has_outer_membrane();
     classify_conflict_compartment_core(
         &chain.compartment_hints,
         chain.tm_helices > 0,
@@ -720,7 +714,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         paired_msa: Option<&SynthesizedPairedMsa>,
         precomputed_paired_counts: Option<MultimerPairingSummary>,
         ctx: MultimerPairingContext<'_>,
-        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+        diagnostics: &mut Vec<CheckEmission>,
     ) -> ComplexPairingEvaluation {
         if summaries.len() <= 1 {
             return emit_monomer_pairing_skipped(summaries, diagnostics);
@@ -779,7 +773,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(crate) fn emit_classified_cofactor_diagnostics_with_host(
         all_annotations: &[CofactorAnnotationDto],
         effective_host: pvault_core::biophysics::EffectiveExpressionHost,
-        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+        diagnostics: &mut Vec<CheckEmission>,
     ) {
         let buckets = partition_cofactor_buckets(all_annotations);
 
@@ -789,10 +783,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             } else {
                 "Supplement expression media with bioavailable iron/cysteine, maintain reducing/anaerobic purification conditions (1-5 mM TCEP/DTT, degassed buffers), and avoid oxidizing secretory compartments to protect O2-labile Fe-S clusters."
             };
-            let mut item = ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Warning,
+            let mut item = AuditIssueDto::for_complex(
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::ChemicalLiability,
-                AuditDiagnosticCode::FeSClusterO2LabileWarn,
+                AuditIssueCode::FeSClusterO2LabileWarn,
                 format!(
                     "O2-labile iron-sulfur / Radical SAM prosthetic cofactor(s) detected: {}.",
                     buckets.fes_labels.join(", ")
@@ -805,17 +799,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
                 );
             }
-            diagnostics.push(item);
+            diagnostics.push(CheckEmission::Issue(item));
         }
         if !buckets.prosthetic.is_empty() {
             let message = buckets.prosthetic.format_message(
                 "Structurally coordinated prosthetic metal / redox cofactor(s) verified",
                 "Prosthetic metal / redox cofactor candidate(s) detected (1D motif/Pfam, unverified in 3D)",
             );
-            let mut item = ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Info,
+            let mut item = AuditIssueDto::for_complex(
+                AuditIssueSeverity::Info,
                 ConstructDiagnosticCategory::ChemicalLiability,
-                AuditDiagnosticCode::CofactorSupplementationHint,
+                AuditIssueCode::CofactorSupplementationHint,
                 message,
             )
             .with_chain_ids(buckets.prosthetic.chain_ids.clone())
@@ -827,17 +821,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
                 );
             }
-            diagnostics.push(item);
+            diagnostics.push(CheckEmission::Issue(item));
         }
         if !buckets.folding.is_empty() {
             let message = buckets.folding.format_message(
                 "3D-verified folding-essential ligand(s) detected",
                 "Folding-essential ligand candidate(s) detected (1D motif/Pfam, unverified in 3D)",
             );
-            let mut item = ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Info,
+            let mut item = AuditIssueDto::for_complex(
+                AuditIssueSeverity::Info,
                 ConstructDiagnosticCategory::ChemicalLiability,
-                AuditDiagnosticCode::CofactorBufferStabilityHint,
+                AuditIssueCode::CofactorBufferStabilityHint,
                 message,
             )
             .with_chain_ids(buckets.folding.chain_ids.clone())
@@ -849,17 +843,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
                 );
             }
-            diagnostics.push(item);
+            diagnostics.push(CheckEmission::Issue(item));
         }
         if !buckets.substrate.is_empty() {
             let message = buckets.substrate.format_message(
                 "3D-observed reversible catalytic substrate / co-substrate(s)",
                 "Reversible catalytic substrate / co-substrate motif(s) (unverified in 3D)",
             );
-            let mut item = ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Info,
+            let mut item = AuditIssueDto::for_complex(
+                AuditIssueSeverity::Info,
                 ConstructDiagnosticCategory::ChemicalLiability,
-                AuditDiagnosticCode::CofactorSubstrateNote,
+                AuditIssueCode::CofactorSubstrateNote,
                 message,
             )
             .with_chain_ids(buckets.substrate.chain_ids.clone())
@@ -871,7 +865,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
                 );
             }
-            diagnostics.push(item);
+            diagnostics.push(CheckEmission::Issue(item));
         }
         if buckets.has_only_small_molecule_ligands() {
             emit_small_molecule_ligand_diagnostic(&buckets.small_molecule, diagnostics);
@@ -881,7 +875,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     #[cfg(test)]
     pub(crate) fn emit_classified_cofactor_diagnostics(
         all_annotations: &[CofactorAnnotationDto],
-        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+        diagnostics: &mut Vec<CheckEmission>,
     ) {
         Self::emit_classified_cofactor_diagnostics_with_host(
             all_annotations,
@@ -893,7 +887,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(crate) fn collect_complex_cofactors_with_host(
         summaries: &[crate::ChainEvaluatedSummary],
         effective_host: pvault_core::biophysics::EffectiveExpressionHost,
-        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+        diagnostics: &mut Vec<CheckEmission>,
     ) -> Vec<CofactorAnnotationDto> {
         let mut all_annotations: Vec<CofactorAnnotationDto> = Vec::new();
         for s in summaries {
@@ -911,11 +905,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
         }
         if all_annotations.is_empty() {
-            diagnostics.push(ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Skipped,
-                ConstructDiagnosticCategory::ChemicalLiability,
-                AuditDiagnosticCode::CofactorCheckSkipped,
-                "No BioLiP2-filtered 3D holo ligand or sequence/UniProt metal/cofactor motif detected; cofactor supplementation check skipped (apo-compatible unless an unmodeled ligand is required).".to_owned(),
+            diagnostics.push(CheckEmission::skipped_complex(
+                AuditSkippedCode::CofactorCheckSkipped,
+                "No BioLiP2-filtered 3D holo ligand or sequence/UniProt metal/cofactor motif detected; cofactor supplementation check skipped (apo-compatible unless an unmodeled ligand is required).",
             ));
             return all_annotations;
         }
@@ -930,7 +922,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     #[cfg(test)]
     pub(crate) fn collect_complex_cofactors(
         summaries: &[crate::ChainEvaluatedSummary],
-        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+        diagnostics: &mut Vec<CheckEmission>,
     ) -> Vec<CofactorAnnotationDto> {
         Self::collect_complex_cofactors_with_host(
             summaries,
@@ -1053,7 +1045,7 @@ impl ClassifiedCofactorBuckets<'_> {
 
 fn emit_small_molecule_ligand_diagnostic(
     small_molecule: &CofactorClassBucket<'_>,
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    diagnostics: &mut Vec<CheckEmission>,
 ) {
     let message = if !small_molecule.verified_labels.is_empty()
         && small_molecule.candidate_labels.is_empty()
@@ -1074,18 +1066,18 @@ fn emit_small_molecule_ligand_diagnostic(
             small_molecule.candidate_labels.join(", ")
         )
     };
-    diagnostics.push(
-        ConstructDiagnosticItemDto::for_complex(
-            ConstructDiagnosticSeverity::Info,
+    diagnostics.push(CheckEmission::Issue(
+        AuditIssueDto::for_complex(
+            AuditIssueSeverity::Info,
             ConstructDiagnosticCategory::ChemicalLiability,
-            AuditDiagnosticCode::CofactorSmallMoleculeLigandNote,
+            AuditIssueCode::CofactorSmallMoleculeLigandNote,
             message,
         )
         .with_chain_ids(small_molecule.chain_ids.clone())
         .with_remediation(
             "Reference only; non-cofactor small-molecule ligands, synthetic inhibitors, or sequence enzyme annotations do NOT require expression-media supplementation.",
         ),
-    );
+    ));
 }
 
 fn partition_cofactor_buckets(

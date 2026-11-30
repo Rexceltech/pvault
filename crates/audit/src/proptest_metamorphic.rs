@@ -2,9 +2,11 @@
 
 use super::*;
 use proptest::prelude::*;
-use pvault_core::biophysics::{BiophysicsSummaryDto, ConstructPreFlightStatus};
+use pvault_core::biophysics::{
+    BiophysicsSummaryDto, ConstructCompartmentIntent, ConstructPreFlightStatus, ExpressionHost,
+};
 use pvault_core::types::{Residue, TopologyMode};
-use pvault_query::reader::VaultReader;
+use pvault_query::reader::{ClusterSelector, VaultReader};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
@@ -326,20 +328,20 @@ proptest! {
     }
 }
 
-fn is_closed_loop_regression_code(code: AuditDiagnosticCode) -> bool {
+fn is_closed_loop_regression_code(code: AuditIssueCode) -> bool {
     matches!(
         code,
-        AuditDiagnosticCode::TruncatedGlobularDomain
-            | AuditDiagnosticCode::TerminalBoundaryCap
-            | AuditDiagnosticCode::UltraconservedViolation
-            | AuditDiagnosticCode::IsoelectricCrashPh74
+        AuditIssueCode::TruncatedGlobularDomain
+            | AuditIssueCode::TerminalBoundaryCap
+            | AuditIssueCode::UltraconservedViolation
+            | AuditIssueCode::IsoelectricCrashPh74
     )
 }
 
 fn collect_chain_baseline_warning_codes(
     report: &ConstructAuditReportDto,
     chain_id: u32,
-) -> std::collections::BTreeSet<AuditDiagnosticCode> {
+) -> std::collections::BTreeSet<AuditIssueCode> {
     let mut codes = std::collections::BTreeSet::new();
     for issue in &report.issues {
         if matches!(
@@ -452,4 +454,561 @@ fn test_closed_loop_wt_cropped_core_non_vacuous_idempotence() {
         checked >= 1,
         "expected >= 1 synthesized wt_cropped_core variant re-audited (non-vacuous check)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// RM-171 / Stage-Hardening Structured Archetype-Backed Property Suites
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug)]
+enum ProteinArchetype {
+    SolubleGlobular,
+    SecretedSpDisulfide,
+    MultiPass7TmWithPfamGap,
+    AllIdr,
+    SeveredCoreFragment,
+    Homopolymer,
+    TaggedBeforeSp,
+}
+
+const ALL_ARCHETYPES: [ProteinArchetype; 7] = [
+    ProteinArchetype::SolubleGlobular,
+    ProteinArchetype::SecretedSpDisulfide,
+    ProteinArchetype::MultiPass7TmWithPfamGap,
+    ProteinArchetype::AllIdr,
+    ProteinArchetype::SeveredCoreFragment,
+    ProteinArchetype::Homopolymer,
+    ProteinArchetype::TaggedBeforeSp,
+];
+
+const ALL_INTENTS: [ConstructCompartmentIntent; 3] = [
+    ConstructCompartmentIntent::Cytosolic,
+    ConstructCompartmentIntent::Secreted,
+    ConstructCompartmentIntent::Membrane,
+];
+
+const ALL_HOSTS: [ExpressionHost; 5] = [
+    ExpressionHost::Auto,
+    ExpressionHost::EColi,
+    ExpressionHost::Yeast,
+    ExpressionHost::Insect,
+    ExpressionHost::Mammalian,
+];
+
+fn archetype_sequence(arch: ProteinArchetype) -> String {
+    match arch {
+        ProteinArchetype::SolubleGlobular => WT_CORE_SEQ.to_owned(),
+        ProteinArchetype::SecretedSpDisulfide => {
+            // Classic hydrophobic SP + globular core with paired Cys residues
+            format!("MKWVTFISLLFLFSSAYSCAKTA{}CEQELG", &WT_CORE_SEQ[4..68])
+        }
+        ProteinArchetype::MultiPass7TmWithPfamGap => {
+            // 7 hydrophobic transmembrane helices separated by short polar loops
+            let tm = "LILVLLIVVLFLLAVVLIILVV";
+            let mut s = String::from("MNGTEGPNFYVPFSNKTGVVRSPFEAPQYYLAEPWQF");
+            for i in 0..7usize {
+                s.push_str(tm);
+                if i == 0 {
+                    s.push_str("GGGGSGK");
+                } else {
+                    s.push_str("KDRKTEQ");
+                }
+            }
+            s.push_str("CTVSKTETSQVAPA");
+            s
+        }
+        ProteinArchetype::AllIdr => {
+            // 100% charged/proline/serine intrinsically disordered sequence
+            "MDEKPQSEKPDEQSPKEDKQPSEKPDEQSPKEDKQPSEKPDEQSPKEDKQPSEKPDEQSPKEDKQPSEKPDEQSPKEDKQPSE"
+                .to_owned()
+        }
+        ProteinArchetype::SeveredCoreFragment => WT_CORE_SEQ[35..].to_owned(),
+        ProteinArchetype::Homopolymer => "Q".repeat(60),
+        ProteinArchetype::TaggedBeforeSp => {
+            format!("MHHHHHHSSGMKWVTFISLLFLFSSAYS{}", &WT_CORE_SEQ[4..])
+        }
+    }
+}
+
+fn check_archetype_report_invariants(
+    arch: ProteinArchetype,
+    intent: ConstructCompartmentIntent,
+    emit_dna: bool,
+    seq: &str,
+    rep: &ConstructAuditReportDto,
+) -> Result<(), String> {
+    let violations = check_report_coherence(rep);
+    if !violations.is_empty() {
+        return Err(format!(
+            "coherence violations for {arch:?}/{intent:?}: {violations:?}"
+        ));
+    }
+
+    let has_misordered_tag = rep
+        .issues
+        .iter()
+        .any(|i| i.code == AuditIssueCode::MisorderedTagBeforeSignalPeptide);
+    let has_retained_tag_pass = rep.checks.chain_passed.iter().any(|cp| {
+        cp.codes
+            .contains(&AuditPassCode::RetainedAffinityTagDetected)
+    });
+    if has_misordered_tag && has_retained_tag_pass {
+        return Err("RetainedAffinityTagDetected must be suppressed when MisorderedTagBeforeSignalPeptide fires".to_owned());
+    }
+
+    if matches!(arch, ProteinArchetype::Homopolymer) {
+        let has_vacuous_pass = rep.checks.chain_passed.iter().any(|cp| {
+            cp.codes
+                .contains(&AuditPassCode::CytosolicSolubleTopologyPass)
+                || cp.codes.contains(&AuditPassCode::PdbNovelTargetPass)
+        });
+        if has_vacuous_pass {
+            return Err(
+                "Homopolymer must not emit CytosolicSolubleTopologyPass or PdbNovelTargetPass"
+                    .to_owned(),
+            );
+        }
+    }
+
+    if matches!(arch, ProteinArchetype::MultiPass7TmWithPfamGap) {
+        if let Some(crop) = rep
+            .chains
+            .first()
+            .and_then(|ch| ch.soluble_core_crop.as_ref())
+        {
+            for issue in rep
+                .issues
+                .iter()
+                .filter(|i| i.code == AuditIssueCode::InterDomainLinkerLiability)
+            {
+                if let Some(span) = issue.span {
+                    for tm in crop.topology_spans.iter().filter(|s| {
+                        s.kind == pvault_core::biophysics::TopologySpanKind::TransmembraneHelix
+                    }) {
+                        if span.start_1based() <= tm.span.end_1based()
+                            && tm.span.start_1based() <= span.end_1based()
+                        {
+                            return Err(format!(
+                                "InterDomainLinkerLiability {span:?} overlapped TM helix {:?}",
+                                tm.span
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(
+            intent,
+            ConstructCompartmentIntent::Cytosolic | ConstructCompartmentIntent::Secreted
+        ) && rep
+            .issues
+            .iter()
+            .any(|i| i.code == AuditIssueCode::SolubleCoreCropAvailable)
+        {
+            return Err(format!(
+                "MultiPass7Tm must abstain from SolubleCoreCropAvailable under {intent:?}"
+            ));
+        }
+    }
+
+    if emit_dna
+        && let Some(opt) = rep
+            .dna
+            .as_ref()
+            .and_then(|dna| dna.chains.first())
+            .and_then(|c| c.optimization.as_ref())
+            .and_then(|o| o.optimized_dna.as_deref())
+    {
+        let translated = pvault_core::dna::translate_frame1(
+            opt.as_bytes(),
+            pvault_core::dna::DnaTranslTable::Standard1,
+        )
+        .ok_or_else(|| "DNA translate_frame1 returned None".to_owned())?;
+        let aa_str: String = translated.residues.iter().map(|r| r.to_char()).collect();
+        if aa_str != seq {
+            return Err(format!(
+                "emit_dna roundtrip mismatch: translated len={} vs seq len={}",
+                aa_str.len(),
+                seq.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Suite 1: 7 structured archetypes × 3 intents × 5 hosts × {rescue, epistasis, emit_dna}.
+    #[test]
+    fn prop_archetype_intent_host_invariants(
+        arch_idx in 0usize..ALL_ARCHETYPES.len(),
+        intent_idx in 0usize..ALL_INTENTS.len(),
+        host_idx in 0usize..ALL_HOSTS.len(),
+        include_rescue in any::<bool>(),
+        include_epistasis in any::<bool>(),
+        emit_dna in any::<bool>(),
+    ) {
+        let f = fixture();
+        let arch = ALL_ARCHETYPES[arch_idx];
+        let intent = ALL_INTENTS[intent_idx];
+        let host = ALL_HOSTS[host_idx];
+        let seq = archetype_sequence(arch);
+        let mut q = ConstructAuditQuery::new(&seq);
+        q.intent = intent;
+        q.host = host;
+        q.include_rescue = include_rescue;
+        q.include_epistasis = include_epistasis;
+        q.emit_dna = DnaEmitMode::from_bool(emit_dna);
+        let rep = f.service.audit_construct(&q).expect("archetype audit succeeds");
+        if let Err(msg) = check_archetype_report_invariants(arch, intent, emit_dna, &seq, &rep) {
+            prop_assert!(false, "{msg}");
+        }
+    }
+}
+
+static DIVERSE_FITNESS_FIXTURE: OnceLock<AuditOracleFixture> = OnceLock::new();
+
+fn diverse_fitness_fixture() -> &'static AuditOracleFixture {
+    DIVERSE_FITNESS_FIXTURE.get_or_init(|| {
+        let base = WT_CORE_SEQ.as_bytes();
+        let alt_aas = *b"VLISTNQKREDFYWHACM";
+        let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID DiverseFitFam\n#=GF AC PF09997.1\n");
+        // Emit WT + 23 diverse homologs (< 75% pairwise identity) so effective Neff >> 1.5
+        // while keeping interior test positions 15..=65 strongly conserved.
+        let _ = writeln!(sto, "DIV_WT/1-{} {WT_CORE_SEQ}", base.len());
+        for row in 1..24usize {
+            let mut s = base.to_vec();
+            for col in 0..base.len() {
+                if !(14..66).contains(&col) {
+                    s[col] = alt_aas[(row * 7 + col * 3) % alt_aas.len()];
+                }
+            }
+            let seq_str = String::from_utf8(s).expect("valid ascii aa");
+            let _ = writeln!(sto, "DIV_{row:02}/1-{} {seq_str}", base.len());
+        }
+        sto.push_str("//\n");
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("ingest diverse fitness stockholm");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join("diverse_fit.pvault");
+        writer.finish(&vault_path).expect("finish vault");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
+                .expect("open reader"),
+        );
+        AuditOracleFixture {
+            _tmp: tmp,
+            service: VaultService::new(reader),
+            wt_seq: WT_CORE_SEQ.to_owned(),
+        }
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// Suite 2: Single-construct vs parent+mutations vs construct_seqs vs Mode-2 batch parity,
+    /// covering interior MSA substitutions, totally uncovered overhang substitutions, internal
+    /// deletions, and internal insertions.
+    #[test]
+    fn prop_single_batch_mpnn_mutation_parity(
+        mut_pos1 in 15usize..=65,
+        del_len in 1usize..=4,
+        ins_len in 1usize..=3,
+    ) {
+        let f = diverse_fitness_fixture();
+        // Append a 6-aa unaligned tail beyond the 84-aa MSA centroid so pos 88 is strictly uncovered
+        // while keeping >= 93% centroid coverage for single-construct parent anchoring.
+        let parent_seq = format!("{}GGGGGG", f.wt_seq);
+        let wt_bytes = parent_seq.as_bytes();
+        let wt_aa = wt_bytes[mut_pos1 - 1];
+        let alt_aa = alt_residue_for(wt_aa);
+        let mut_token = format!("{}{mut_pos1}{}", wt_aa as char, alt_aa as char);
+
+        let mut single_mut_bytes = wt_bytes.to_vec();
+        single_mut_bytes[mut_pos1 - 1] = alt_aa;
+        let single_mut_seq = String::from_utf8(single_mut_bytes).expect("ascii");
+
+        // 1. Single-construct anchored evaluation
+        let mut q_single = ConstructAuditQuery::new(&single_mut_seq);
+        q_single.parent = Some(&parent_seq);
+        q_single.include_epistasis = true;
+        let rep_single = f.service.audit_construct(&q_single).expect("single anchored");
+        prop_assert!(check_report_coherence(&rep_single).is_empty());
+
+        // 2. Mode 1 via parent + mutations (interior sub + uncovered overhang sub + internal del + internal ins)
+        let overhang_pos1 = f.wt_seq.len() + 4;
+        let del_end1 = mut_pos1 + del_len - 1;
+        let ins_str = "A".repeat(ins_len);
+        let muts_vec = vec![
+            format!("sub_in:{mut_token}"),
+            format!("sub_out:G{overhang_pos1}P"),
+            format!("del_in:del{mut_pos1}-{del_end1}"),
+            format!("ins_in:ins{mut_pos1}{ins_str}"),
+        ];
+        let mut q_muts = ConstructAuditQuery::new("");
+        q_muts.parent = Some(&parent_seq);
+        q_muts.mutations = Some(&muts_vec);
+        q_muts.include_epistasis = true;
+        let rep_muts = f.service.audit_construct(&q_muts).expect("parent+mutations");
+        prop_assert!(check_report_coherence(&rep_muts).is_empty());
+        prop_assert!(rep_muts.batch_leaderboard_meta.is_some());
+        let lb_muts = rep_muts.batch_leaderboard.as_ref().expect("batch_leaderboard");
+
+        // 3. Mode 1 via parent + construct_seqs for exact parity on sub_in
+        let seqs_vec = vec![format!("sub_in:{single_mut_seq}")];
+        let mut q_seqs = ConstructAuditQuery::new("");
+        q_seqs.parent = Some(&parent_seq);
+        q_seqs.batch_construct_seqs = Some(&seqs_vec);
+        q_seqs.include_epistasis = true;
+        let rep_seqs = f.service.audit_construct(&q_seqs).expect("parent+construct_seqs");
+        prop_assert!(check_report_coherence(&rep_seqs).is_empty());
+        let lb_seqs = rep_seqs.batch_leaderboard.as_ref().expect("seqs leaderboard");
+
+        let row_sub_in = lb_muts.iter().find(|r| r.construct_label == "sub_in").expect("sub_in");
+        let row_sub_out = lb_muts.iter().find(|r| r.construct_label == "sub_out").expect("sub_out");
+        let row_del_in = lb_muts.iter().find(|r| r.construct_label == "del_in").expect("del_in");
+        let row_ins_in = lb_muts.iter().find(|r| r.construct_label == "ins_in").expect("ins_in");
+
+        // Non-synonymous changes never report mutated_sites == 0 or "WT"
+        for row in [row_sub_in, row_sub_out, row_del_in, row_ins_in] {
+            prop_assert!(row.mutated_sites >= 1, "row {} had mutated_sites=0", row.construct_label);
+            prop_assert_ne!(row.top_defect.as_deref(), Some("WT"));
+            if let Some(site) = &row.site {
+                prop_assert!(site.len() <= 128, "site exceeded 128 B: {site}");
+            }
+        }
+
+        // Single-construct vs mutations vs construct_seqs parity within 1e-4
+        let single_score = rep_single.chains[0]
+            .construct_fitness
+            .as_ref()
+            .expect("single construct_fitness")
+            .delta_e_total;
+        let muts_score = row_sub_in.composite_score.expect("sub_in scored");
+        let seqs_score = lb_seqs[0].composite_score.expect("seqs scored");
+        prop_assert!((single_score - muts_score).abs() < 1e-4, "single={single_score} vs muts={muts_score}");
+        prop_assert!((muts_score - seqs_score).abs() < 1e-4, "muts={muts_score} vs seqs={seqs_score}");
+
+        // Totally uncovered overhang mutation yields UnscoredOutsideCoverage with None score
+        prop_assert_eq!(row_sub_out.status, pvault_core::epistasis::BatchVariantStatus::UnscoredOutsideCoverage);
+        prop_assert!(row_sub_out.composite_score.is_none());
+        prop_assert!(row_sub_out.site.is_none());
+        prop_assert_eq!(
+            row_sub_out
+                .unscored_positions
+                .iter()
+                .map(|p| p.get())
+                .collect::<Vec<_>>(),
+            vec![u16::try_from(overhang_pos1).expect("u16")]
+        );
+
+        // Internal deletions never emit N-term/C-term clipping notation
+        if let Some(defect) = &row_del_in.top_defect {
+            prop_assert!(!defect.starts_with("DEL N-term<") && !defect.starts_with("DEL C-term>"), "bad del defect: {defect}");
+        }
+
+        // 4. Mode 2 unanchored divergent_ortholog must omit `site` on every row
+        let mode2_seqs = vec![format!("c1:{parent_seq}"), format!("c2:{single_mut_seq}")];
+        let mut q_mode2 = ConstructAuditQuery::new("");
+        q_mode2.batch_construct_seqs = Some(&mode2_seqs);
+        q_mode2.include_epistasis = true;
+        let rep_mode2 = f.service.audit_construct(&q_mode2).expect("mode2");
+        prop_assert!(check_report_coherence(&rep_mode2).is_empty());
+        for row in rep_mode2.batch_leaderboard.as_deref().unwrap_or(&[]) {
+            prop_assert!(row.site.is_none(), "Mode 2 must omit site: {:?}", row.site);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// Suite 3: Mode conflicts, combined Batch+DMS exact column accounting, and PVEP v7 round-trips.
+    #[test]
+    fn prop_mode_conflicts_routing_and_roundtrips(
+        win_start in 1usize..=72,
+        win_len in 4usize..=16,
+        frob_val in prop::option::of(0.01f32..5.0f32),
+    ) {
+        let f = fixture();
+        let parent_seq = format!("{}GGGGGGGG", f.wt_seq);
+        let win_end = (win_start + win_len - 1).min(parent_seq.len());
+
+        // 1. Conflicting modes must return Err
+        let one_mut = vec!["A2P".to_owned()];
+        let one_seq = vec![f.wt_seq.clone()];
+        let mut conflict_seq_parent_mut = ConstructAuditQuery::new(&f.wt_seq);
+        conflict_seq_parent_mut.parent = Some(&f.wt_seq);
+        conflict_seq_parent_mut.mutations = Some(&one_mut);
+        prop_assert!(f.service.audit_construct(&conflict_seq_parent_mut).is_err());
+
+        let mut conflict_mut_and_seqs = ConstructAuditQuery::new("");
+        conflict_mut_and_seqs.parent = Some(&f.wt_seq);
+        conflict_mut_and_seqs.mutations = Some(&one_mut);
+        conflict_mut_and_seqs.batch_construct_seqs = Some(&one_seq);
+        prop_assert!(f.service.audit_construct(&conflict_mut_and_seqs).is_err());
+
+        let accession_in_seq = ConstructAuditQuery::new("P42212");
+        prop_assert!(f.service.audit_construct(&accession_in_seq).is_err());
+
+        // 2. Combined Batch + DMS in single pass with exact DMS column accounting
+        let combo_muts = vec!["v1:K3P".to_owned()];
+        let mut q_combo = ConstructAuditQuery::new("");
+        q_combo.parent = Some(&parent_seq);
+        q_combo.mutations = Some(&combo_muts);
+        q_combo.dms_span = Some(
+            pvault_core::types::ConstructSpan1::from_raw_1based(
+                u16::try_from(win_start).expect("u16"),
+                u16::try_from(win_end).expect("u16"),
+            )
+            .expect("valid span"),
+        );
+        q_combo.include_epistasis = true;
+        let rep_combo = f.service.audit_construct(&q_combo).expect("combined batch+dms");
+        prop_assert!(check_report_coherence(&rep_combo).is_empty());
+        prop_assert!(rep_combo.batch_leaderboard_meta.is_some());
+        prop_assert!(rep_combo.batch_leaderboard.is_some());
+        if let Some(dms) = &rep_combo.dms_window {
+            prop_assert_eq!(
+                dms.mutable_columns_count + dms.locked_columns_count,
+                dms.window_cols
+            );
+            prop_assert_eq!(
+                usize::from(dms.window_cols) + dms.unaligned_positions.len(),
+                win_end - win_start + 1
+            );
+            prop_assert_eq!(
+                dms.locked_positions.len(),
+                usize::from(dms.locked_columns_count)
+            );
+            prop_assert!(dms.locked_positions.windows(2).all(|w| w[0] < w[1]));
+            prop_assert!(dms.unaligned_positions.windows(2).all(|w| w[0] < w[1]));
+        }
+
+        // 3. PVEP v7 round-trip preserves potts_frob_apc, enforces monotonic top_couplings with
+        // zero noise rows, and fails closed on legacy v6 or ±Inf coupling values.
+        let mut table = f
+            .service
+            .build_hoisted_epistasis_table(
+                ClusterSelector::ById(pvault_core::types::ClusterId::new(0).expect("cid 0")),
+                None,
+                16,
+                64,
+            )
+            .expect("build hoisted epistasis table");
+        table
+            .epistasis_report
+            .top_couplings
+            .push(pvault_core::epistasis::ColumnEpistasisCoupling {
+                col_i: pvault_core::epistasis::EpistasisColIndex::from_centroid_col0(
+                    pvault_core::types::CentroidCol0::new(0).expect("c0"),
+                ),
+                col_j: pvault_core::epistasis::EpistasisColIndex::from_centroid_col0(
+                    pvault_core::types::CentroidCol0::new(2).expect("c2"),
+                ),
+                raw_mi_bits: 0.42,
+                mi_apc_bits: 0.31,
+                distance_angstroms: Some(5.5),
+                potts_frob_apc: frob_val,
+            });
+        let mut bytes = pvault_core::epistasis::encode_epistasis_table_binary(&table);
+        let decoded = pvault_core::epistasis::decode_epistasis_table_binary(&bytes)
+            .expect("decode pvep v7");
+        let last = decoded
+            .epistasis_report
+            .top_couplings
+            .last()
+            .expect("coupling present");
+        match (frob_val, last.potts_frob_apc) {
+            (Some(a), Some(b)) => prop_assert!((a - b).abs() < 1e-6),
+            (None, None) => {}
+            other => prop_assert!(false, "potts_frob_apc mismatch: {other:?}"),
+        }
+        // Verify zero degenerate (raw_mi_bits < 1e-4 && mi_apc_bits == 0.0) noise rows in real hoisted report
+        let real_table = f
+            .service
+            .build_hoisted_epistasis_table(
+                ClusterSelector::ById(pvault_core::types::ClusterId::new(0).expect("cid 0")),
+                None,
+                16,
+                64,
+            )
+            .expect("real hoisted table");
+        for c in &real_table.epistasis_report.top_couplings {
+            prop_assert!(
+                !(c.raw_mi_bits < 1e-4 && c.mi_apc_bits == 0.0),
+                "degenerate zero-signal coupling leaked: {c:?}"
+            );
+        }
+        for pair in real_table.epistasis_report.top_couplings.windows(2) {
+            let k0 = pair[0].potts_frob_apc.unwrap_or(pair[0].mi_apc_bits);
+            let k1 = pair[1].potts_frob_apc.unwrap_or(pair[1].mi_apc_bits);
+            prop_assert!(k0 >= k1 - 1e-6, "non-monotonic top_couplings: {k0} < {k1}");
+        }
+        // Mutating wire version byte from 7 -> 6 must fail closed
+        bytes[4] = 6;
+        prop_assert!(pvault_core::epistasis::decode_epistasis_table_binary(&bytes).is_err());
+
+        // Injecting +Inf potts_frob_apc must fail closed on decode
+        if let Some(last_mut) = table.epistasis_report.top_couplings.last_mut() {
+            last_mut.potts_frob_apc = Some(f32::INFINITY);
+        }
+        let inf_bytes = pvault_core::epistasis::encode_epistasis_table_binary(&table);
+        prop_assert!(pvault_core::epistasis::decode_epistasis_table_binary(&inf_bytes).is_err());
+    }
+}
+
+#[test]
+fn regression_targeted_secreted_anchor_dna_hint_and_surface_neutrality() {
+    let f = fixture();
+    // 1. Untranslated DNA input mentions translate_dna=true and has zero CLI/MCP flag leaks
+    let dna_like = "ATGGCGAAAACCGCGTATATTGCGAAACAGCGCCAGATTAGCTTTGTGAAAAGCCATTTTAGCCGC";
+    let rep_dna = f
+        .service
+        .audit_construct(&ConstructAuditQuery::new(dna_like))
+        .expect("dna-like input audits");
+    let nuc_issue = rep_dna
+        .issues
+        .iter()
+        .find(|i| i.code == AuditIssueCode::NucleotideLikeSequence)
+        .expect("NUCLEOTIDE_LIKE_SEQUENCE emitted");
+    let rem = nuc_issue.remediation.as_deref().unwrap_or("");
+    assert!(
+        rem.contains("translate_dna=true"),
+        "expected translate_dna=true hint in remediation: {rem}"
+    );
+    for forbidden in [
+        "--parent",
+        "--cluster-id",
+        "--family",
+        "pvault_lookup_accession",
+        "audit_construct",
+    ] {
+        assert!(
+            !rem.contains(forbidden) && !nuc_issue.message.contains(forbidden),
+            "surface-specific token '{forbidden}' leaked into shared diagnostic"
+        );
+    }
+
+    // 2. Q*60 homopolymer emits LOW_COMPLEXITY_HOMOPOLYMER + POLY_GLN_AMYLOID_RISK with zero vacuous passes
+    let q60 = "Q".repeat(60);
+    let mut q_hom = ConstructAuditQuery::new(&q60);
+    q_hom.emit_dna = DnaEmitMode::from_bool(true);
+    let rep_hom = f.service.audit_construct(&q_hom).expect("q60 audit");
+    assert!(check_report_coherence(&rep_hom).is_empty());
+    assert!(
+        rep_hom
+            .issues
+            .iter()
+            .any(|i| i.code == AuditIssueCode::LowComplexityHomopolymer)
+    );
+    assert!(!rep_hom.checks.chain_passed.iter().any(|cp| {
+        cp.codes
+            .contains(&AuditPassCode::CytosolicSolubleTopologyPass)
+            || cp.codes.contains(&AuditPassCode::PdbNovelTargetPass)
+    }));
 }

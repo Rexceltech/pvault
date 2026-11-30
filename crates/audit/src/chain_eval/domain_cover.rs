@@ -127,8 +127,8 @@ impl<'a> ChainDomainArchitecture<'a> {
         &self,
     ) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.pre_domak_pdom.spans.iter().filter_map(|dom| {
-            let s0 = usize::from(dom.span[0].saturating_sub(1));
-            let e0 = usize::from(dom.span[1]);
+            let s0 = usize::from(dom.span.start_1based().saturating_sub(1));
+            let e0 = usize::from(dom.span.end_1based());
             (e0.saturating_sub(s0) >= MIN_DOMAIN_SCOPED_SPAN_AA).then_some((s0, e0))
         })
     }
@@ -4311,15 +4311,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if !anchor_in_cluster && !cross_cluster_wt {
             return None;
         }
+        let mature_subslice_of_full = !spec.mature_residues.is_empty()
+            && spec.mature_residues.len() <= spec.full_residues.len()
+            && (spec.mature_residues.len() == spec.full_residues.len()
+                || spec
+                    .full_residues
+                    .windows(spec.mature_residues.len())
+                    .any(|w| w == spec.mature_residues));
         let full_verbatim = anchor.match_frame == crate::ExactMemberMatchFrame::FullLengthVerbatim
-            && spec.mature_residues.len() == spec.full_residues.len();
+            && mature_subslice_of_full;
         let reader = self.reader();
         let mut anchor_cache = None;
         if full_verbatim
             || (reader
                 .decode_sequence_with_cluster_cache(anchor.seq_id, &mut anchor_cache, scratch)
                 .is_ok()
-                && scratch.as_slice() == spec.mature_residues)
+                && (scratch.as_slice() == spec.mature_residues
+                    || (mature_subslice_of_full && scratch.as_slice() == spec.full_residues)))
         {
             return Some(ClusterParentMatch::ExactMember {
                 accession: reader.metadata().get_accession(anchor.seq_id).ok(),
@@ -4349,7 +4357,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if mature_residues.is_empty() {
             return ClusterParentMatch::CentroidOnly { pct_id: 0.0 };
         }
-        if mature_residues == centroid {
+        let mature_subslice_of_full = !mature_residues.is_empty()
+            && mature_residues.len() <= spec.full_residues.len()
+            && (mature_residues.len() == spec.full_residues.len()
+                || spec
+                    .full_residues
+                    .windows(mature_residues.len())
+                    .any(|w| w == mature_residues));
+        if mature_residues == centroid
+            || (spec.full_residues == centroid && mature_subslice_of_full)
+        {
             return ClusterParentMatch::ExactMember {
                 accession: self.lookup_cluster_centroid_accession(cid),
             };

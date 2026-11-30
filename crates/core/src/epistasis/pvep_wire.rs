@@ -322,6 +322,7 @@ impl HoistedClusterEpistasisTable {
             out.extend_from_slice(&c.raw_mi_bits.to_le_bytes());
             out.extend_from_slice(&c.mi_apc_bits.to_le_bytes());
             out.extend_from_slice(&c.distance_angstroms.unwrap_or(f32::NAN).to_le_bytes());
+            out.extend_from_slice(&c.potts_frob_apc.unwrap_or(f32::NAN).to_le_bytes());
         }
         if let Some(lambda) = sections.potts_lambda {
             out.extend_from_slice(&lambda.to_le_bytes());
@@ -371,7 +372,7 @@ impl HoistedClusterEpistasisTable {
             contact_offsets,
         } = decode_pvep_f32_and_offsets(bytes, hdr.c_len, hdr.has_epistatic_dms, &mut cursor)?;
         let couplings_f32_start = cursor;
-        cursor += hdr.n_couplings * 12;
+        cursor += hdr.n_couplings * 16;
         let potts_pseudocount_lambda = decode_pvep_potts_lambda(bytes, &hdr, &mut cursor)?;
         let sparse_cols_start = cursor;
         cursor += hdr.nnz_masks * 2;
@@ -465,7 +466,7 @@ fn estimate_pvep_encoded_bytes(
         + epi_bytes
         + c_len * 4
         + (c_len + 1) * 4
-        + n_couplings * 12
+        + n_couplings * 16
         + potts_f32_bytes
         + sections.sparse_cols.len() * 2
         + sections.contact_neighbors.len() * 2
@@ -709,7 +710,7 @@ fn compute_pvep_expected_bytes(hdr: &ParsedPvepHeader) -> anyhow::Result<usize> 
         })
         .and_then(|v| {
             hdr.n_couplings
-                .checked_mul(12)
+                .checked_mul(16)
                 .and_then(|c| v.checked_add(c))
         })
         .and_then(|v| v.checked_add(potts_f32_bytes))
@@ -779,7 +780,7 @@ fn parse_pvep_header(bytes: &[u8]) -> anyhow::Result<ParsedPvepHeader> {
     let potts_regime = PottsSolverRegime::from_u8(bytes[48])
         .ok_or_else(|| anyhow::anyhow!("Invalid PVEP potts_regime discriminant {}", bytes[48]))?;
     if bytes[49..PVEP_HEADER_BYTES].iter().any(|&b| b != 0) {
-        anyhow::bail!("PVEP v6 reserved header bytes 49..56 must be zero");
+        anyhow::bail!("PVEP v7 reserved header bytes 49..56 must be zero");
     }
     let has_epistatic_dms = (flags & PVEP_FLAG_HAS_EPISTATIC_DMS) != 0;
     let has_potts_cols = (flags & PVEP_FLAG_HAS_POTTS_ACTIVE_COLS) != 0;
@@ -992,11 +993,21 @@ fn decode_pvep_couplings(
 ) -> anyhow::Result<Vec<ColumnEpistasisCoupling>> {
     let mut top_couplings = Vec::with_capacity(n_couplings);
     for k in 0..n_couplings {
-        let f_base = couplings_f32_start + k * 12;
+        let f_base = couplings_f32_start + k * 16;
         let c_base = couplings_cols_start + k * 4;
         let raw_mi_bits = read_f32_le(bytes, f_base);
         let mi_apc_bits = read_f32_le(bytes, f_base + 4);
         let dist = read_f32_le(bytes, f_base + 8);
+        let potts_raw = read_f32_le(bytes, f_base + 12);
+        if !raw_mi_bits.is_finite() || !mi_apc_bits.is_finite() {
+            anyhow::bail!("PVEP non-finite MI score at coupling {k}");
+        }
+        if dist.is_infinite() {
+            anyhow::bail!("PVEP non-finite (±Inf) distance_angstroms at coupling {k}");
+        }
+        if potts_raw.is_infinite() {
+            anyhow::bail!("PVEP non-finite (±Inf) potts_frob_apc at coupling {k}");
+        }
         let raw_i = read_u16_le(bytes, c_base);
         let raw_j = read_u16_le(bytes, c_base + 2);
         let col_i =
@@ -1012,7 +1023,8 @@ fn decode_pvep_couplings(
             col_j,
             raw_mi_bits,
             mi_apc_bits,
-            distance_angstroms: dist.is_finite().then_some(dist),
+            potts_frob_apc: (!potts_raw.is_nan()).then_some(potts_raw),
+            distance_angstroms: (!dist.is_nan()).then_some(dist),
         });
     }
     Ok(top_couplings)

@@ -1,7 +1,8 @@
 use super::super::diagnostics::{AuditedSlice, SliceKind, emit_slice_diagnostics};
 use super::super::surface_and_rescue::build_single_sequence_clade_and_hoisted;
 use super::super::*;
-use pvault_core::biophysics::ConstructCompartmentIntent;
+use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
+use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructDiagnosticSeverity};
 use pvault_core::types::{
     CanonicalSpan0, CentroidCol0, ClusterId, ConstructPos1, Residue, TopologyMode,
 };
@@ -87,7 +88,7 @@ pub(super) fn build_test_chain_diagnostics(
     include_rescue: bool,
     nglyc_spans: &[ConstructSpan1],
     quaternary_interface_mask: &[bool],
-) -> Vec<ConstructDiagnosticItemDto> {
+) -> Vec<TestDiagnosticItem> {
     build_test_chain_diagnostics_with_motifs(
         chain,
         intent,
@@ -101,6 +102,9 @@ pub(super) fn build_test_chain_diagnostics(
 pub(super) fn derive_test_biology_class(
     chain: &ChainViabilityDto,
 ) -> crate::chain_eval::ChainBiologyClass {
+    let compartment_flags = crate::chain_eval::biology::CompartmentHintFlags::from_hint_strings(
+        &chain.compartment_hints,
+    );
     crate::chain_eval::ChainBiologyClass {
         topology: crate::chain_eval::ChainTopologyClass::classify(
             &crate::chain_eval::biology::ChainTopologyClassifyInput {
@@ -108,7 +112,7 @@ pub(super) fn derive_test_biology_class(
                 coiled_coils: chain.coiled_coils,
                 residues: &[],
                 has_omp_beta_barrel_pdom: false,
-                compartment_hints: &chain.compartment_hints,
+                compartment_flags,
             },
         ),
         signal_peptide: crate::chain_eval::ResolvedSignalPeptide::from_raw_flags(
@@ -125,6 +129,8 @@ pub(super) fn derive_test_biology_class(
         } else {
             crate::chain_eval::IgBiologyClass::None
         },
+        compartment_flags,
+        complexity: crate::chain_eval::SequenceComplexityClass::Normal,
     }
 }
 
@@ -135,7 +141,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs(
     liability_motifs: &[super::super::chain_eval::StructuredLiabilityMotif],
     nglyc_spans: &[ConstructSpan1],
     quaternary_interface_mask: &[bool],
-) -> Vec<ConstructDiagnosticItemDto> {
+) -> Vec<TestDiagnosticItem> {
     build_test_chain_diagnostics_with_motifs_and_host(
         chain,
         intent,
@@ -161,6 +167,7 @@ fn derive_test_clade_and_fitness(
                 aligned_homologs: chain.homolog_count,
                 neff,
                 aligned_pct_id: 95.0,
+                aligned_cols: u16::try_from(chain.seq_len).unwrap_or(u16::MAX),
                 aligned_span: None,
                 unaudited_segments: Vec::new(),
                 violations: chain.violations.clone(),
@@ -201,7 +208,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
     liability_motifs: &[super::super::chain_eval::StructuredLiabilityMotif],
     nglyc_spans: &[ConstructSpan1],
     quaternary_interface_mask: &[bool],
-) -> Vec<ConstructDiagnosticItemDto> {
+) -> Vec<TestDiagnosticItem> {
     let (clade_outcome, fitness_outcome) = derive_test_clade_and_fitness(chain);
     let (pross_outcome, serp_outcome) = if !include_rescue {
         (
@@ -245,35 +252,51 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
         .iter()
         .map(|&span| crate::chain_eval::ClassifiedNglycSite::high_occupancy_lumenal(span))
         .collect();
-    emit_slice_diagnostics(&AuditedSlice {
-        chain,
-        slice_kind: SliceKind::FullConstruct,
-        vault_name: None,
-        execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
-        policy: crate::AuditPolicyContext::new(intent, host, include_rescue, false),
-        stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
-        ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
-        suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
-        biology: derive_test_biology_class(chain),
-        one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
-        post_sp_cys_count: chain.cys_count,
-        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
-        liability_motifs,
-        nglyc_sites: &nglyc_sites,
-        selenocysteine_positions: &[],
-        pyrrolysine_positions: &[],
-        quaternary_interface_mask: pvault_core::types::FrameMaskRef::new(quaternary_interface_mask),
-        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
-        organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
-        clade_outcome: &clade_outcome,
-        fitness_outcome: &fitness_outcome,
-        pross_outcome: &pross_outcome,
-        serp_outcome: &serp_outcome,
-        surface_cys_eval: &surface_cys_eval,
-        domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
-        linker_eval: &linker_eval,
-        crop_decision: &crop_decision,
-    })
+    flatten_check_emissions(
+        &emit_slice_diagnostics(&AuditedSlice {
+            chain,
+            slice_kind: SliceKind::FullConstruct,
+            vault_name: None,
+            execution_mode: crate::chain_eval::ChainAuditExecutionMode::FullProtein,
+            policy: crate::AuditPolicyContext::new(intent, host, include_rescue, false),
+            stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
+            ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
+            suite: crate::diagnostics::AuditSuiteRequest::default(),
+            has_explicit_parent: false,
+            structural_regime: crate::chain_eval::Structural3dRegime::resolve(
+                chain.surface_audit.is_some(),
+                chain
+                    .surface_audit
+                    .as_ref()
+                    .map_or(0, |s| s.folded_surface_residues_count),
+                crate::chain_eval::DomainCompleteness::NotApplicable,
+                None,
+            ),
+            biology: derive_test_biology_class(chain),
+            one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
+            post_sp_cys_count: chain.cys_count,
+            raw_membrane_n_term_topology:
+                pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+            liability_motifs,
+            nglyc_sites: &nglyc_sites,
+            selenocysteine_positions: &[],
+            pyrrolysine_positions: &[],
+            quaternary_interface_mask: pvault_core::types::FrameMaskRef::new(
+                quaternary_interface_mask,
+            ),
+            bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+            organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
+            clade_outcome: &clade_outcome,
+            fitness_outcome: &fitness_outcome,
+            pross_outcome: &pross_outcome,
+            serp_outcome: &serp_outcome,
+            surface_cys_eval: &surface_cys_eval,
+            domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
+            linker_eval: &linker_eval,
+            crop_decision: &crop_decision,
+        }),
+        std::slice::from_ref(chain),
+    )
 }
 
 /// Test-only helper constructing a [`ChainEvaluatedSummary`] from a synthetic [`ChainViabilityDto`]
@@ -303,7 +326,6 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         );
     crate::ChainEvaluatedSummary {
         chain_id: chain.chain_id,
-        header: chain.header.clone(),
         identical_to_chain_id: chain.identical_to_chain_id,
         biology,
         cleavage_mechanism,
@@ -915,6 +937,7 @@ pub(super) fn make_minimal_report(chains: Vec<ChainViabilityDto>) -> ConstructAu
         checks: AuditChecksSummaryDto::default(),
         post_crop: None,
         chains,
+        batch_leaderboard_meta: None,
         batch_leaderboard: None,
         dms_window: None,
         dna: None,
@@ -1279,22 +1302,25 @@ impl TestVaultBuilder {
     }
 }
 
-pub(super) fn has_code(diags: &[ConstructDiagnosticItemDto], code: AuditDiagnosticCode) -> bool {
+pub(super) fn has_code(diags: &[TestDiagnosticItem], code: impl Into<TestDiagCode>) -> bool {
+    let code = code.into();
     diags.iter().any(|d| d.code == code)
 }
 
 pub(super) fn find_code(
-    diags: &[ConstructDiagnosticItemDto],
-    code: AuditDiagnosticCode,
-) -> Option<&ConstructDiagnosticItemDto> {
+    diags: &[TestDiagnosticItem],
+    code: impl Into<TestDiagCode>,
+) -> Option<&TestDiagnosticItem> {
+    let code = code.into();
     diags.iter().find(|d| d.code == code)
 }
 
 pub(super) fn assert_has_code(
-    diags: &[ConstructDiagnosticItemDto],
-    code: AuditDiagnosticCode,
+    diags: &[TestDiagnosticItem],
+    code: impl Into<TestDiagCode>,
     ctx: &str,
 ) {
+    let code = code.into();
     assert!(
         has_code(diags, code),
         "{ctx}: expected diagnostic {} in {:?}",
@@ -1304,10 +1330,11 @@ pub(super) fn assert_has_code(
 }
 
 pub(super) fn assert_no_code(
-    diags: &[ConstructDiagnosticItemDto],
-    code: AuditDiagnosticCode,
+    diags: &[TestDiagnosticItem],
+    code: impl Into<TestDiagCode>,
     ctx: &str,
 ) {
+    let code = code.into();
     assert!(
         !has_code(diags, code),
         "{ctx}: unexpected diagnostic {} in {:?}",
@@ -1326,7 +1353,7 @@ pub(super) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
 
 pub(super) fn has_issue_sev(
     issues: &[AuditIssueDto],
-    code: AuditDiagnosticCode,
+    code: AuditIssueCode,
     sev: AuditIssueSeverity,
 ) -> bool {
     issues.iter().any(|i| i.code == code && i.severity == sev)
@@ -1419,7 +1446,7 @@ pub(super) fn default_stub_chain(header: &str, seq_len: usize) -> ChainViability
 pub(super) fn default_surface_audit() -> ChainSurfaceAuditDto {
     ChainSurfaceAuditDto {
         max_sap_8a: 0.0,
-        folded_surface_residues_count: 0,
+        folded_surface_residues_count: 60,
         disulfide_pairs: Vec::new(),
         disulfide_pairs_total_count: 0,
         interchain_disulfide_cysteines_count: 0,
@@ -1451,11 +1478,7 @@ pub(super) fn open_sto_p3d_vault_unwarmed(
     b.build()
 }
 
-pub(super) fn assert_has_issue(
-    rep: &ConstructAuditReportDto,
-    code: AuditDiagnosticCode,
-    ctx: &str,
-) {
+pub(super) fn assert_has_issue(rep: &ConstructAuditReportDto, code: AuditIssueCode, ctx: &str) {
     assert!(
         rep.issues.iter().any(|i| i.code == code),
         "{ctx}: expected issue {} in {:?}",
@@ -1467,7 +1490,7 @@ pub(super) fn assert_has_issue(
     );
 }
 
-pub(super) fn assert_no_issue(rep: &ConstructAuditReportDto, code: AuditDiagnosticCode, ctx: &str) {
+pub(super) fn assert_no_issue(rep: &ConstructAuditReportDto, code: AuditIssueCode, ctx: &str) {
     assert!(
         !rep.issues.iter().any(|i| i.code == code),
         "{ctx}: unexpected issue {} in {:?}",
@@ -1479,11 +1502,11 @@ pub(super) fn assert_no_issue(rep: &ConstructAuditReportDto, code: AuditDiagnost
     );
 }
 
-pub(super) fn has_code_str(diags: &[ConstructDiagnosticItemDto], code: &str) -> bool {
+pub(super) fn has_code_str(diags: &[TestDiagnosticItem], code: &str) -> bool {
     diags.iter().any(|d| d.code.as_str() == code)
 }
 
-pub(super) fn assert_has_code_str(diags: &[ConstructDiagnosticItemDto], code: &str, ctx: &str) {
+pub(super) fn assert_has_code_str(diags: &[TestDiagnosticItem], code: &str, ctx: &str) {
     assert!(
         has_code_str(diags, code),
         "{ctx}: expected diagnostic {code} in {:?}",
@@ -1491,7 +1514,7 @@ pub(super) fn assert_has_code_str(diags: &[ConstructDiagnosticItemDto], code: &s
     );
 }
 
-pub(super) fn assert_no_code_str(diags: &[ConstructDiagnosticItemDto], code: &str, ctx: &str) {
+pub(super) fn assert_no_code_str(diags: &[TestDiagnosticItem], code: &str, ctx: &str) {
     assert!(
         !has_code_str(diags, code),
         "{ctx}: unexpected diagnostic {code} in {:?}",
@@ -1617,19 +1640,21 @@ pub(super) fn default_motif_ctx(
 }
 
 pub(super) fn has_code_sev(
-    diags: &[ConstructDiagnosticItemDto],
-    code: AuditDiagnosticCode,
+    diags: &[TestDiagnosticItem],
+    code: impl Into<TestDiagCode>,
     sev: ConstructDiagnosticSeverity,
 ) -> bool {
+    let code = code.into();
     diags.iter().any(|d| d.code == code && d.severity == sev)
 }
 
 pub(super) fn assert_has_code_sev(
-    diags: &[ConstructDiagnosticItemDto],
-    code: AuditDiagnosticCode,
+    diags: &[TestDiagnosticItem],
+    code: impl Into<TestDiagCode>,
     sev: ConstructDiagnosticSeverity,
     ctx: &str,
 ) {
+    let code = code.into();
     assert!(
         has_code_sev(diags, code, sev),
         "{ctx}: expected ({}, {sev:?}) in {:?}",
@@ -1651,7 +1676,8 @@ pub(super) struct TestDiagFixtureSpec<'a> {
     pub(super) include_rescue: bool,
     pub(super) stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
     pub(super) ortholog_ctx: crate::diagnostics::OrthologComplexContext,
-    pub(super) suite_flags: crate::diagnostics::AuditSuiteRequestFlags,
+    pub(super) suite: crate::diagnostics::AuditSuiteRequest,
+    pub(super) has_explicit_parent: bool,
     pub(super) biology: Option<crate::chain_eval::ChainBiologyClass>,
     pub(super) one_d_ctx: crate::diagnostics::OneDDiagnosticsContext,
     pub(super) post_sp_cys_count: Option<u16>,
@@ -1695,7 +1721,8 @@ impl<'a> TestDiagFixtureSpec<'a> {
             include_rescue: false,
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
             ortholog_ctx: crate::diagnostics::OrthologComplexContext::MonomerOrHomomer,
-            suite_flags: crate::diagnostics::AuditSuiteRequestFlags::default(),
+            suite: crate::diagnostics::AuditSuiteRequest::default(),
+            has_explicit_parent: false,
             biology: None,
             one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
             post_sp_cys_count: None,
@@ -1770,8 +1797,8 @@ impl<'a> TestDiagFixtureSpec<'a> {
         self
     }
 
-    pub(super) fn suite_flags(mut self, flags: crate::diagnostics::AuditSuiteRequestFlags) -> Self {
-        self.suite_flags = flags;
+    pub(super) fn has_explicit_parent(mut self, yes: bool) -> Self {
+        self.has_explicit_parent = yes;
         self
     }
 
@@ -1858,7 +1885,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
         self
     }
 
-    pub(super) fn emit(self) -> Vec<ConstructDiagnosticItemDto> {
+    pub(super) fn emit_raw(self) -> Vec<crate::dto::CheckEmission> {
         let (def_clade, def_fit) = derive_test_clade_and_fitness(self.chain);
         let clade = self.clade_outcome.unwrap_or(def_clade);
         let fitness = self.fitness_outcome.unwrap_or(def_fit);
@@ -1920,7 +1947,17 @@ impl<'a> TestDiagFixtureSpec<'a> {
             ),
             stoichiometry: self.stoichiometry,
             ortholog_ctx: self.ortholog_ctx,
-            suite_flags: self.suite_flags,
+            suite: self.suite,
+            has_explicit_parent: self.has_explicit_parent,
+            structural_regime: crate::chain_eval::Structural3dRegime::resolve(
+                self.chain.surface_audit.is_some(),
+                self.chain
+                    .surface_audit
+                    .as_ref()
+                    .map_or(0, |s| s.folded_surface_residues_count),
+                self.domain_completeness,
+                None,
+            ),
             biology: self
                 .biology
                 .unwrap_or_else(|| derive_test_biology_class(self.chain)),
@@ -1945,5 +1982,11 @@ impl<'a> TestDiagFixtureSpec<'a> {
             linker_eval: &linker,
             crop_decision: &crop_dec,
         })
+    }
+
+    pub(super) fn emit(self) -> Vec<TestDiagnosticItem> {
+        let chain = self.chain;
+        let raw = self.emit_raw();
+        flatten_check_emissions(&raw, std::slice::from_ref(chain))
     }
 }

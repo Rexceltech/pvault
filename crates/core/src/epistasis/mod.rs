@@ -7,15 +7,15 @@
 //!   (`EpistasisGatingMode::ApcBackgroundCorrected`).
 //! - `INV-MUTATED-SITES-RANKED-512`: Evaluates up to `512` mutated positions per construct, ranking by
 //!   descending $|\Delta E_{\text{indep}}|$ when $> 512$.
-//! - `INV-WIRE-PVEP-SPARSE-1`: Naturally aligned descending-alignment binary wire format (`PVEP`, version `6`, `56 B` header).
+//! - `INV-WIRE-PVEP-SPARSE-1`: Naturally aligned descending-alignment binary wire format (`PVEP`, version `7`, `56 B` header).
 
 /// Binary wire magic for [`HoistedClusterEpistasisTable`] (`"PVEP"`, `INV-WIRE-PVEP-SPARSE-1`).
 pub const WIRE_MAGIC_EPISTASIS: [u8; 4] = *b"PVEP";
 
-/// Binary wire format version (`6`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
-pub const WIRE_VERSION_EPISTASIS: u8 = 6;
+/// Binary wire format version (`7`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
+pub const WIRE_VERSION_EPISTASIS: u8 = 7;
 
-/// Fixed byte length of the `PVEP` v6 binary wire header (`56 bytes`, naturally 8-byte aligned).
+/// Fixed byte length of the `PVEP` v7 binary wire header (`56 bytes`, naturally 8-byte aligned).
 pub const PVEP_HEADER_BYTES: usize = 56;
 
 /// Header flag bit (`0x01`) indicating presence of the `c_len * 20 * 4 B` `dms_delta_e_epistatic`
@@ -214,6 +214,7 @@ pub const MIN_BATCH_CLADE_HOMOLOGY_PCT: f32 = 30.0;
 /// required for an explicit parent or `aligned_centroid_envelope` to pass clade validity (`INV-W3A-3`).
 pub const MIN_BATCH_PARENT_CLADE_BRIDGE_PCT: f32 = 15.0;
 
+mod batch_frame;
 mod contacts_csr;
 mod evaluator;
 mod gemme;
@@ -225,6 +226,7 @@ pub mod mutation_spec;
 mod parsers;
 mod potts;
 mod pvep_wire;
+pub mod site_context;
 
 pub use self::contacts_csr::*;
 pub use self::evaluator::*;
@@ -268,6 +270,11 @@ pub use self::mutation_spec::{
 pub use self::parsers::*;
 pub use self::potts::*;
 pub use self::pvep_wire::*;
+pub use self::site_context::{
+    BatchEvalResult, BatchLeaderboardMeta, BatchOutlierKind, BatchVariantStatus,
+    ConstructMutationEvent, MAX_SITE_CTX_SITES, PerResidue3dSiteTrack, Residue3dSiteEntry,
+    ResidueBurialClass, ResidueDsspClass, Site1dFlags, SmallAsciiTag, format_bounded_site_context,
+};
 
 #[cfg(test)]
 mod tests;

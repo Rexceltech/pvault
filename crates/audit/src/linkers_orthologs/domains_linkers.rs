@@ -79,7 +79,7 @@ enum DomainRecordSource {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ResolvedDomainRecord {
-    canon_span_1based: [u16; 2],
+    canon_span_1based: ConstructSpan1,
     source: DomainRecordSource,
     seq_id: Option<SeqId>,
     family_name: Option<String>,
@@ -87,7 +87,7 @@ struct ResolvedDomainRecord {
 
 #[derive(Clone)]
 pub(crate) struct LabeledDomainSpan {
-    pub(crate) span: [u16; 2],
+    pub(crate) span: ConstructSpan1,
     pub(crate) family_name: Option<String>,
 }
 
@@ -219,8 +219,9 @@ fn map_pdom_loci_to_domain_records<S: VaultStorage>(
     loci.into_iter()
         .filter_map(|locus| {
             let cspan = locus.canon_span_1based?;
+            let span = ConstructSpan1::from_raw_1based(cspan.start_1based(), cspan.end_1based())?;
             Some(ResolvedDomainRecord {
-                canon_span_1based: [cspan.start_1based(), cspan.end_1based()],
+                canon_span_1based: span,
                 source,
                 seq_id: Some(locus.seq_id),
                 family_name: resolve_family_name_in_reader(reader, locus.family_id, locus.seq_id),
@@ -298,17 +299,20 @@ fn resolve_domain_records_in_reader<S: VaultStorage>(
         {
             continue;
         }
-        if let Some((s, e)) = dom.and_then(|d| d.domain_bounds_for_seq(seq_id)) {
+        if let Some((s, e)) = dom.and_then(|d| d.domain_bounds_for_seq(seq_id))
+            && let Some(span) = ConstructSpan1::from_raw_1based(s.get(), e.get())
+        {
             spans.push(ResolvedDomainRecord {
-                canon_span_1based: [s.get(), e.get()],
+                canon_span_1based: span,
                 source,
                 seq_id: Some(seq_id),
                 family_name: resolve_family_name_in_reader(reader, 0, seq_id),
             });
         } else if let Some(sp) = pvault_storage::metadata::index::parse_accession_residue_span(&acc)
+            && let Some(span) = ConstructSpan1::from_raw_1based(sp.start_1based(), sp.end_1based())
         {
             spans.push(ResolvedDomainRecord {
-                canon_span_1based: [sp.start_1based(), sp.end_1based()],
+                canon_span_1based: span,
                 source,
                 seq_id: Some(seq_id),
                 family_name: resolve_family_name_in_reader(reader, 0, seq_id),
@@ -385,7 +389,7 @@ fn project_member_domain_onto_construct_tail(
     member_seq: &[Residue],
     rem_construct: &[Residue],
     offset_0based: usize,
-) -> Option<[u16; 2]> {
+) -> Option<ConstructSpan1> {
     if member_seq.is_empty() || rem_construct.is_empty() {
         return None;
     }
@@ -419,7 +423,7 @@ fn project_member_domain_onto_construct_tail(
     }
     let s1 = u16::try_from(offset_0based.checked_add(s_rel)?.checked_add(1)?).ok()?;
     let e1 = u16::try_from(offset_0based.checked_add(e_rel)?.checked_add(1)?).ok()?;
-    (s1 <= e1).then_some([s1, e1])
+    ConstructSpan1::from_raw_1based(s1, e1)
 }
 
 /// Minimum internal unmapped construct jump (`45 aa`) that splits a projected canonical `.pdom`
@@ -441,8 +445,9 @@ fn project_canonical_domains_with_parent(
     let mut out: Vec<LabeledDomainSpan> = Vec::with_capacity(records.len());
     let mut prev_end_1b = 0u16;
     for rec in records {
-        let [cs, ce] = rec.canon_span_1based;
-        if cs == 0 || ce < cs || usize::from(ce) > parent_seq.len() {
+        let cs = rec.canon_span_1based.start_1based();
+        let ce = rec.canon_span_1based.end_1based();
+        if usize::from(ce) > parent_seq.len() {
             continue;
         }
         let canon_len = usize::from(ce - cs) + 1;
@@ -489,9 +494,12 @@ fn project_canonical_domains_with_parent(
             if is_split && width < PDOM_DISCONTINUOUS_MIN_SEG_LEN {
                 continue;
             }
-            if qs <= qe && qs > prev_end_1b {
+            if qs <= qe
+                && qs > prev_end_1b
+                && let Some(span) = ConstructSpan1::from_raw_1based(qs, qe)
+            {
                 out.push(LabeledDomainSpan {
-                    span: [qs, qe],
+                    span,
                     family_name: rec.family_name.clone(),
                 });
                 prev_end_1b = qe;
@@ -806,8 +814,8 @@ fn has_non_tag_downstream_cargo(
             .iter()
             .any(|h| usize::from(h.query_span.end_1based()) >= scissile_cut + MIN_CARGO_AA);
     let pdom_has_downstream_domain = pdom_spans.iter().any(|d| {
-        usize::from(d.span[0]) > tag_dom_end
-            && usize::from(d.span[1]) >= scissile_cut + 25
+        usize::from(d.span.start_1based()) > tag_dom_end
+            && usize::from(d.span.end_1based()) >= scissile_cut + 25
             && !d.family_name.as_deref().is_some_and(is_gst_c_pfam)
     });
     let extends_past_tag_cluster =
@@ -915,8 +923,8 @@ pub(crate) fn detect_deterministic_large_n_fusion_tag(
         let Some(fname) = dom.family_name.as_deref() else {
             continue;
         };
-        let dom_start = usize::from(dom.span[0]);
-        let mut tag_dom_end = usize::from(dom.span[1]);
+        let dom_start = usize::from(dom.span.start_1based());
+        let mut tag_dom_end = usize::from(dom.span.end_1based());
         let kind = if is_sumo_rad60_pfam(fname) && dom_start <= n_cassette_end + 30 {
             LargeFusionTagKind::SumoRad60
         } else if is_ubiquitin_fold_pfam(fname) && dom_start <= n_cassette_end + 30 {
@@ -926,10 +934,10 @@ pub(crate) fn detect_deterministic_large_n_fusion_tag(
         } else if is_gst_n_pfam(fname) && dom_start <= n_cassette_end + 25 {
             if let Some(gst_c) = ordered.iter().find(|other| {
                 other.family_name.as_deref().is_some_and(is_gst_c_pfam)
-                    && usize::from(other.span[0]) >= tag_dom_end
-                    && usize::from(other.span[0]) <= tag_dom_end + 60
+                    && usize::from(other.span.start_1based()) >= tag_dom_end
+                    && usize::from(other.span.start_1based()) <= tag_dom_end + 60
             }) {
-                tag_dom_end = usize::from(gst_c.span[1]);
+                tag_dom_end = usize::from(gst_c.span.end_1based());
             }
             LargeFusionTagKind::Gst
         } else {
@@ -957,7 +965,7 @@ pub(crate) fn detect_deterministic_large_n_fusion_tag(
                 domain_cover,
             )
             && let Some(tag_span) = ConstructSpan1::from_raw_1based(
-                dom.span[0],
+                dom.span.start_1based(),
                 u16::try_from(tag_dom_end).unwrap_or(u16::MAX),
             )
         {
@@ -1691,11 +1699,8 @@ fn extract_pre_domak_pdom_annotations(pdom_spans: &[LabeledDomainSpan]) -> PreDo
         let Some(fname) = item.family_name.as_deref() else {
             continue;
         };
-        if is_pdom_sea_family_name(fname)
-            && let Some(sp) =
-                pvault_core::types::ConstructSpan1::from_raw_1based(item.span[0], item.span[1])
-        {
-            sea_spans.push(sp);
+        if is_pdom_sea_family_name(fname) {
+            sea_spans.push(item.span);
         }
         if let Some(cf) = pvault_core::types::lookup_pfam_obligate_cofactor(fname)
             && !cofactors.iter().any(|ex| ex.accession == cf.accession)
@@ -1722,10 +1727,11 @@ pub(crate) fn normalize_non_overlapping_labeled_domains(
     let mut clamped: Vec<LabeledDomainSpan> = raw_spans
         .into_iter()
         .filter_map(|item| {
-            let cs = item.span[0].max(1).min(max_pos);
-            let ce = item.span[1].min(max_pos);
-            (cs <= ce).then_some(LabeledDomainSpan {
-                span: [cs, ce],
+            let cs = item.span.start_1based().min(max_pos);
+            let ce = item.span.end_1based().min(max_pos);
+            let span = ConstructSpan1::from_raw_1based(cs, ce)?;
+            Some(LabeledDomainSpan {
+                span,
                 family_name: item.family_name,
             })
         })
@@ -1734,21 +1740,37 @@ pub(crate) fn normalize_non_overlapping_labeled_domains(
     let mut out: Vec<LabeledDomainSpan> = Vec::with_capacity(clamped.len());
     for mut item in clamped {
         if let Some(prev) = out.last_mut()
-            && item.span[0] <= prev.span[1]
+            && item.span.start_1based() <= prev.span.end_1based()
         {
-            let overlap = prev.span[1].saturating_sub(item.span[0]).saturating_add(1);
+            let overlap = prev
+                .span
+                .end_1based()
+                .saturating_sub(item.span.start_1based())
+                .saturating_add(1);
             if overlap <= PDOM_BOUNDARY_TOUCH_MAX_OVERLAP_AA {
-                let prev_new_e = item.span[0].saturating_add(overlap / 2).saturating_sub(1);
+                let prev_new_e = item
+                    .span
+                    .start_1based()
+                    .saturating_add(overlap / 2)
+                    .saturating_sub(1);
                 let item_new_s = prev_new_e.saturating_add(1);
-                let prev_rem = prev_new_e.saturating_sub(prev.span[0]).saturating_add(1);
-                let item_rem = item.span[1].saturating_sub(item_new_s).saturating_add(1);
-                if prev_new_e >= prev.span[0]
-                    && item_new_s <= item.span[1]
-                    && prev_rem >= PDOM_BOUNDARY_TOUCH_MIN_REMAINING_AA
+                let prev_rem = prev_new_e
+                    .saturating_sub(prev.span.start_1based())
+                    .saturating_add(1);
+                let item_rem = item
+                    .span
+                    .end_1based()
+                    .saturating_sub(item_new_s)
+                    .saturating_add(1);
+                if prev_rem >= PDOM_BOUNDARY_TOUCH_MIN_REMAINING_AA
                     && item_rem >= PDOM_BOUNDARY_TOUCH_MIN_REMAINING_AA
+                    && let Some(prev_span) =
+                        ConstructSpan1::from_raw_1based(prev.span.start_1based(), prev_new_e)
+                    && let Some(item_span) =
+                        ConstructSpan1::from_raw_1based(item_new_s, item.span.end_1based())
                 {
-                    prev.span[1] = prev_new_e;
-                    item.span[0] = item_new_s;
+                    prev.span = prev_span;
+                    item.span = item_span;
                     out.push(item);
                     continue;
                 }
@@ -1770,9 +1792,7 @@ fn build_domain_span_dtos(
     spans
         .iter()
         .enumerate()
-        .filter_map(|(idx, item)| {
-            let span =
-                pvault_core::types::ConstructSpan1::from_raw_1based(item.span[0], item.span[1])?;
+        .map(|(idx, item)| {
             let label = match src {
                 ConstructDomainSource::PfamPdom => item
                     .family_name
@@ -1781,11 +1801,11 @@ fn build_domain_span_dtos(
                     .map_or_else(|| format!("Domain {}", idx + 1), str::to_owned),
                 ConstructDomainSource::Domak3d => format!("Domain {}", idx + 1),
             };
-            Some(ConstructDomainSpanDto {
-                span,
+            ConstructDomainSpanDto {
+                span: item.span,
                 source: src,
                 label,
-            })
+            }
         })
         .collect()
 }
@@ -2293,6 +2313,7 @@ pub(crate) fn evaluate_3d_anchored_inter_domain_linkers(
     projected_spans: &[ConstructSpan1],
     p3d_and_proj: Option<(&PrecomputedCluster3d, &AtomConstructProjection)>,
     intent: ConstructCompartmentIntent,
+    tm_spans: &[ConstructSpan1],
 ) -> Vec<InterDomainLinkerAuditDto> {
     let backbone = p3d_and_proj
         .filter(|_| projected_spans.len() >= 2)
@@ -2336,6 +2357,14 @@ pub(crate) fn evaluate_3d_anchored_inter_domain_linkers(
         });
     }
 
+    // INV-AUDIT-STAGE-SSOT-2: any inter-domain gap overlapping a Stage-1 transmembrane helix
+    // span is a transmembrane connector and MUST NEVER be classified as an inter-domain linker
+    // (eliminating hydrophobic_collapse_risk false positives on multi-pass TM proteins under any
+    // expression intent).
+    if !tm_spans.is_empty() {
+        linkers.retain(|lnk| !tm_spans.iter().any(|tm| lnk.span.overlaps(*tm)));
+    }
+
     let Some(ref b) = backbone else {
         return linkers;
     };
@@ -2351,6 +2380,9 @@ pub(crate) fn evaluate_3d_anchored_inter_domain_linkers(
         let Some(gap_span) = ConstructSpan1::from_raw_1based(gap_start_1, gap_end_1) else {
             continue;
         };
+        if tm_spans.iter().any(|tm| gap_span.overlaps(*tm)) {
+            continue;
+        }
         let gap_s0 = usize::from(gap_start_1 - 1);
         let gap_e0 = usize::from(gap_end_1);
         if gap_e0 > residues.len() {
@@ -2649,8 +2681,8 @@ fn pdom_spans_substantially_cover_segment(
     }
     let mut covered = 0usize;
     for d in pdom_spans {
-        let ds0 = usize::from(d.span[0].saturating_sub(1));
-        let de0 = usize::from(d.span[1]);
+        let ds0 = usize::from(d.span.start_1based().saturating_sub(1));
+        let de0 = usize::from(d.span.end_1based());
         let ov = de0.min(seg_e0).saturating_sub(ds0.max(seg_s0));
         covered = covered.saturating_add(ov);
     }
@@ -2679,12 +2711,9 @@ fn push_mapped_local_pdom_spans(
 ) -> bool {
     let mut added = false;
     for sp in win_spans {
-        let Some(local_sp) = ConstructSpan1::from_raw_1based(sp.span[0], sp.span[1]) else {
-            continue;
-        };
-        for proj_sp in residue_map.project_local_span_to_construct_segments(local_sp, seq_len) {
+        for proj_sp in residue_map.project_local_span_to_construct_segments(sp.span, seq_len) {
             out.push(LabeledDomainSpan {
-                span: [proj_sp.start_1based(), proj_sp.end_1based()],
+                span: proj_sp,
                 family_name: sp.family_name.clone(),
             });
             added = true;
@@ -2939,6 +2968,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         pre_domak: PreDomakPdomResult,
         target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
         is_composite_3d: bool,
+        tm_spans: &[ConstructSpan1],
     ) -> ChainDomainsAndLinkers {
         let PreDomakPdomResult {
             spans: pdom_spans,
@@ -2972,12 +3002,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let normalized =
             normalize_non_overlapping_labeled_domains(raw_labeled, chain.residues.len());
         let domains = build_domain_span_dtos(&normalized, domain_source);
-        let projected_spans: Vec<pvault_core::types::ConstructSpan1> = normalized
-            .iter()
-            .filter_map(|d| {
-                pvault_core::types::ConstructSpan1::from_raw_1based(d.span[0], d.span[1])
-            })
-            .collect();
+        let projected_spans: Vec<pvault_core::types::ConstructSpan1> =
+            normalized.iter().map(|d| d.span).collect();
 
         // Suppress superseded single-template 3D coordinates and template_mutations on composite
         // multi-domain chains (`Plan §1.3`).
@@ -2994,6 +3020,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &projected_spans,
             p3d_and_proj,
             ctx.intent,
+            tm_spans,
         );
         if let Some(core) = target_core_bounds {
             linkers.retain(|lnk| {
@@ -3223,11 +3250,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut checked = 0usize;
         let mut matched = 0usize;
         for rec in ordered {
-            let [cs, ce] = rec.canon_span_1based;
+            let cs = rec.canon_span_1based.start_1based();
+            let ce = rec.canon_span_1based.end_1based();
             let Some(sid) = rec.seq_id else {
                 continue;
             };
-            if cs == 0 || ce < cs || usize::from(ce) > parent_seq.len() {
+            if usize::from(ce) > parent_seq.len() {
                 continue;
             }
             let target_reader: &VaultReader<S> = match rec.source {
@@ -3314,7 +3342,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         let max_canon_end = ordered
             .iter()
-            .map(|r| usize::from(r.canon_span_1based[1]))
+            .map(|r| usize::from(r.canon_span_1based.end_1based()))
             .max()
             .unwrap_or(0);
         let parent_spans = if max_canon_end > 0 {
@@ -3450,16 +3478,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let Ok(member_seq) = target_reader.decode_sequence(sid) else {
                 continue;
             };
-            if let Some([s1, e1]) = project_member_domain_onto_construct_tail(
+            if let Some(span) = project_member_domain_onto_construct_tail(
                 &member_seq,
                 &construct_residues[search_offset..],
                 search_offset,
             ) {
+                let end1 = span.end_1based();
                 member_spans.push(LabeledDomainSpan {
-                    span: [s1, e1],
+                    span,
                     family_name: rec.family_name.clone(),
                 });
-                search_offset = usize::from(e1);
+                search_offset = usize::from(end1);
             }
         }
         member_spans

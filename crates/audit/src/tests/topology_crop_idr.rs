@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::fixtures::*;
+use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::biology::{ChainTopologyClassifyInput, has_sp2_lipobox_in_n_term_window};
 use crate::chain_eval::holo_propagate::{
     accept_propagated_holo_candidate, upsert_cofactor_annotation_canonical,
@@ -32,8 +33,8 @@ use crate::diagnostics::complex_buffer::{
 use crate::diagnostics::{OneDDiagnosticsContext, SliceKind, dedup_post_crop_against_raw};
 use crate::domak_3d::{Domak3dInput, segment_domains_domak_3d};
 use crate::dto::{
-    ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance,
-    ConstructDiagnosticItemDto, DiagnosticActionKind,
+    ChainSurfaceAuditDto, ChainViabilityDto, CheckEmission, CofactorAnnotationDto,
+    CofactorProvenance, DiagnosticActionKind,
 };
 use crate::linkers_orthologs::{
     CompartmentHintClass, LabeledDomainSpan, PdomFamilySummary, PreDomakPdomResult,
@@ -65,8 +66,8 @@ use pvault_core::biophysics::{
 use pvault_core::epistasis::{ConstructFitnessSummary, MutationalEffectClass};
 use pvault_core::types::{
     CentroidCol0, CentroidColSpan1, ClusterId, CofactorClass, CofactorCode, ConstructPos0,
-    ConstructSpan1, ModelAtomIdx0, PolymerGapRun, PolypeptideSlice, Pos1, Residue, SeqId,
-    SequenceDelta, SequenceTermini, StructureSource, lookup_pfam_obligate_cofactor,
+    ConstructPos1, ConstructSpan1, ModelAtomIdx0, PolymerGapRun, PolypeptideSlice, Pos1, Residue,
+    SeqId, SequenceDelta, SequenceTermini, StructureSource, lookup_pfam_obligate_cofactor,
 };
 use pvault_query::prosite::{
     CURATED_MOTIFS, MatchedCatalogMotifDto, MotifCatalogSource, MotifCategory, scan_sequence_motifs,
@@ -380,7 +381,7 @@ fn step1_cropped_inserts_pass_and_synthetic_tag_cassettes_do_not_pollute_liabili
         assert_eq!(rep.status, ConstructPreFlightStatus::Pass, "lead={lead}");
         assert_has_code_sev(
             &rep.all_diagnostics(),
-            AuditDiagnosticCode::MissingInitiatorMet,
+            AuditIssueCode::MissingInitiatorMet,
             ConstructDiagnosticSeverity::Info,
             lead,
         );
@@ -397,20 +398,16 @@ fn step1_cropped_inserts_pass_and_synthetic_tag_cassettes_do_not_pollute_liabili
     assert!(ch_ret.cp().target_core_span.is_some() && ch_ret.inter_domain_linkers.is_empty());
     assert_has_code(
         &rep_ret.all_diagnostics(),
-        AuditDiagnosticCode::RetainedAffinityTagDetected,
+        AuditPassCode::RetainedAffinityTagDetected,
         "retained",
     );
 
     let rep_pyro = audit_fasta(&svc, &format!(">his_tev_gln\nMHHHHHHSSGENLYFQQ{domain}"));
     let pyro_diags = rep_pyro.all_diagnostics();
-    assert_has_code(
-        &pyro_diags,
-        AuditDiagnosticCode::CleavableTagDetected,
-        "tev gln",
-    );
+    assert_has_code(&pyro_diags, AuditPassCode::CleavableTagDetected, "tev gln");
     assert_has_code_sev(
         &pyro_diags,
-        AuditDiagnosticCode::NeoNtermPyroglutamate,
+        AuditIssueCode::NeoNtermPyroglutamate,
         ConstructDiagnosticSeverity::Warning,
         "tev gln",
     );
@@ -425,7 +422,7 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
     let rep_cyto = audit_fasta(&svc, &masked_sp_seq);
     let cyto_diags = rep_cyto.all_diagnostics();
     let sp_diag =
-        find_code(&cyto_diags, AuditDiagnosticCode::SignalPeptideInCytosolic).expect("masked SP");
+        find_code(&cyto_diags, AuditIssueCode::SignalPeptideInCytosolic).expect("masked SP");
     assert_eq!(
         (sp_diag.severity, sp_diag.span),
         (ConstructDiagnosticSeverity::Warning, Some(cspan(18, 33)))
@@ -433,18 +430,15 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
 
     let rep_sec = audit_with_intent(&svc, &masked_sp_seq, ConstructCompartmentIntent::Secreted);
     let sec_diags = rep_sec.all_diagnostics();
-    let mis = find_code(
-        &sec_diags,
-        AuditDiagnosticCode::MisorderedTagBeforeSignalPeptide,
-    )
-    .expect("misordered");
+    let mis = find_code(&sec_diags, AuditIssueCode::MisorderedTagBeforeSignalPeptide)
+        .expect("misordered");
     assert_eq!(
         (mis.severity, mis.span),
         (ConstructDiagnosticSeverity::Warning, Some(cspan(1, 33)))
     );
     assert_no_code(
         &sec_diags,
-        AuditDiagnosticCode::SignalPeptideDetected,
+        AuditPassCode::SignalPeptideDetected,
         "misordered",
     );
 
@@ -471,12 +465,12 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
     let mem_diags = rep_mem.all_diagnostics();
     assert_no_code(
         &mem_diags,
-        AuditDiagnosticCode::SolubleCoreCropAvailable,
+        AuditIssueCode::SolubleCoreCropAvailable,
         "mem sp-only",
     );
     assert_has_code(
         &mem_diags,
-        AuditDiagnosticCode::TerminalBoundaryCapPass,
+        AuditPassCode::TerminalBoundaryCapPass,
         "mem multipass",
     );
 }
@@ -772,7 +766,7 @@ fn wave1_high10_and_low3_pairs_1based_and_secreted_sp_cys() {
     assert!(rep_sec.chains[0].has_signal_peptide && rep_sec.chains[0].cys_count == 3);
     assert_no_code(
         &rep_sec.all_diagnostics(),
-        AuditDiagnosticCode::OddCysteineCountSecreted,
+        AuditIssueCode::OddCysteineCountSecreted,
         "SP Cys excluded",
     );
 }
@@ -820,9 +814,11 @@ fn wave4a_multidomain_chimera_and_tandem_repeat_interval_isolation() {
         .find(|d| {
             matches!(
                 d.code,
-                AuditDiagnosticCode::UltraconservedViolation
-                    | AuditDiagnosticCode::ConservedColumnViolation
-                    | AuditDiagnosticCode::ConservedCladeDivergenceInfo
+                TestDiagCode::Issue(
+                    AuditIssueCode::UltraconservedViolation
+                        | AuditIssueCode::ConservedColumnViolation
+                        | AuditIssueCode::ConservedCladeDivergenceInfo
+                )
             )
         })
         .expect("DomB violation diagnostic");
@@ -858,7 +854,7 @@ fn wave4a_multidomain_chimera_and_tandem_repeat_interval_isolation() {
     assert!(ch_tr.construct_fitness.is_none());
     assert_has_code(
         &rep_tr.all_diagnostics(),
-        AuditDiagnosticCode::EpistasisFitnessSkipped,
+        AuditSkippedCode::EpistasisFitnessSkipped,
         "tandem repeat",
     );
 }
@@ -885,11 +881,10 @@ fn wave4a_mature_secreted_nglyc_and_cys_exclude_sp_and_cleaved_tags() {
     let diags = rep.all_diagnostics();
     assert_no_code(
         &diags,
-        AuditDiagnosticCode::OddCysteineCountSecreted,
+        AuditIssueCode::OddCysteineCountSecreted,
         "mature even Cys",
     );
-    let nglyc =
-        find_code(&diags, AuditDiagnosticCode::SecretedNGlycosylation).expect("mature sequon");
+    let nglyc = find_code(&diags, AuditIssueCode::SecretedNGlycosylation).expect("mature sequon");
     assert_eq!(nglyc.span, Some(cspan(55, 58)));
     assert!(
         nglyc.message.contains("1 N-linked glycosylation sequon"),
@@ -1021,10 +1016,10 @@ fn wave6_4layer_cropper_microsnap_and_two_slice_rollup() {
             > 0.2
     );
     assert!(!raw.iter().any(|d| d.chain_id == Some(1)
-        && d.code == AuditDiagnosticCode::MissingInitiatorMet
+        && d.code == AuditIssueCode::MissingInitiatorMet
         && d.span == Some(cspan(66, 66))));
     assert!(post.iter().any(|d| d.chain_id == Some(1)
-        && d.code == AuditDiagnosticCode::MissingInitiatorMet
+        && d.code == AuditIssueCode::MissingInitiatorMet
         && d.span == Some(cspan(66, 66))));
 
     let ch_kinb2 = &rep.chains[1];
@@ -1036,27 +1031,33 @@ fn wave6_4layer_cropper_microsnap_and_two_slice_rollup() {
             .iter()
             .any(|m| m.motif_id == "myristoylation_n_gly" && m.span == cspan(1, 7))
     );
-    assert!(!raw.iter().any(
-        |d| d.chain_id == Some(2) && d.code == AuditDiagnosticCode::CropExcisesFunctionalMotif
-    ));
-    assert!(post.iter().any(
-        |d| d.chain_id == Some(2) && d.code == AuditDiagnosticCode::CropExcisesFunctionalMotif
-    ));
+    assert!(
+        !raw.iter()
+            .any(|d| d.chain_id == Some(2) && d.code == AuditIssueCode::CropExcisesFunctionalMotif)
+    );
+    assert!(
+        post.iter()
+            .any(|d| d.chain_id == Some(2) && d.code == AuditIssueCode::CropExcisesFunctionalMotif)
+    );
 
     assert_eq!(rep.chains[2].crop().recommended_span, Some(cspan(1, 187)));
     assert!(
         !raw.iter()
-            .any(|d| d.chain_id == Some(3) && d.code == AuditDiagnosticCode::TerminalBoundaryCap)
+            .any(|d| d.chain_id == Some(3) && d.code == AuditIssueCode::TerminalBoundaryCap)
     );
-    assert!(raw.iter().any(
-        |d| d.chain_id == Some(3) && d.code == AuditDiagnosticCode::TerminalBoundaryCapSkipped
-    ));
+    assert!(
+        raw.iter().any(
+            |d| d.chain_id == Some(3) && d.code == AuditSkippedCode::TerminalBoundaryCapSkipped
+        )
+    );
     for cid in [1u32, 2, 3] {
         if raw.iter().any(|d| {
-            d.chain_id == Some(cid) && d.code == AuditDiagnosticCode::InterDomainLinkerSkipped
+            d.chain_id == Some(cid) && d.code == AuditSkippedCode::InterDomainLinkerSkipped
         }) {
-            assert!(!post.iter().any(|d| d.chain_id == Some(cid)
-                && d.code == AuditDiagnosticCode::InterDomainLinkerSkipped));
+            assert!(
+                !post.iter().any(|d| d.chain_id == Some(cid)
+                    && d.code == AuditSkippedCode::InterDomainLinkerSkipped)
+            );
         }
     }
     assert!(
@@ -1081,7 +1082,7 @@ fn wave6_partial_template_abstention_and_complex_ph_pass() {
     );
     assert_has_code_sev(
         &rep_partial.all_diagnostics(),
-        AuditDiagnosticCode::SolubleCoreCropSkipped,
+        AuditSkippedCode::SolubleCoreCropSkipped,
         ConstructDiagnosticSeverity::Skipped,
         "partial",
     );
@@ -1092,7 +1093,7 @@ fn wave6_partial_template_abstention_and_complex_ph_pass() {
     );
     assert_has_code_sev(
         &rep_safe.all_diagnostics(),
-        AuditDiagnosticCode::ComplexBufferPhPass,
+        AuditPassCode::ComplexBufferPhPass,
         ConstructDiagnosticSeverity::Pass,
         "safe dimer",
     );
@@ -1157,15 +1158,16 @@ fn make_idr_test_chain(
     ch
 }
 
-fn run_idr_diags(
+fn run_idr_diags_raw(
     ch: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
     abstention: Option<&str>,
     is_cropped: bool,
-) -> Vec<ConstructDiagnosticItemDto> {
+) -> Vec<CheckEmission> {
     let crop_decision = abstention.map_or_else(
         || resolve_intent_crop_decision(ch.crop(), intent, None, None),
         |reason| CropDecision::Abstained {
+            kind: crate::chain_eval::outcomes::CropAbstentionKind::MsaConservedMotifAnchor,
             reason: reason.to_owned(),
             span: ch.crop().recommended_span,
         },
@@ -1190,11 +1192,23 @@ fn run_idr_diags(
         .fitness(FitnessEvalOutcome::NotApplicable)
         .crop_decision(crop_decision)
         .slice_kind(slice_kind)
-        .emit()
+        .emit_raw()
 }
 
-fn idr_remediation(diags: &[ConstructDiagnosticItemDto]) -> String {
-    find_code(diags, AuditDiagnosticCode::LongDisorderedSegment)
+fn run_idr_diags(
+    ch: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    abstention: Option<&str>,
+    is_cropped: bool,
+) -> Vec<TestDiagnosticItem> {
+    flatten_check_emissions(
+        &run_idr_diags_raw(ch, intent, abstention, is_cropped),
+        std::slice::from_ref(ch),
+    )
+}
+
+fn idr_remediation(diags: &[TestDiagnosticItem]) -> String {
+    find_code(diags, AuditIssueCode::LongDisorderedSegment)
         .and_then(|d| d.remediation.clone())
         .unwrap_or_default()
 }
@@ -1248,63 +1262,69 @@ fn edge_case_2a_terminal_idr_prose_guard_uncropped() {
 #[test]
 fn edge_case_2a_terminal_idr_prose_guard_cropped_and_partially_trimmed() {
     // 1. Cropped chain with interior IDR (140..=195) deduplicated without marking resolved
-    let raw_int = run_idr_diags(
-        &make_idr_test_chain(300, (140, 195), true, (61, 260), None),
+    let raw_int_ch = make_idr_test_chain(300, (140, 195), true, (61, 260), None);
+    let raw_int_em = run_idr_diags_raw(
+        &raw_int_ch,
         ConstructCompartmentIntent::Cytosolic,
         None,
         false,
     );
+    let raw_int = flatten_check_emissions(&raw_int_em, std::slice::from_ref(&raw_int_ch));
     let mut slice_int_ch = make_idr_test_chain(200, (140, 195), false, (61, 260), None);
     zero_crop_trims(&mut slice_int_ch);
-    let slice_int = run_idr_diags(
+    let slice_int_em = run_idr_diags_raw(
         &slice_int_ch,
         ConstructCompartmentIntent::Cytosolic,
         None,
         true,
     );
+    let slice_int = flatten_check_emissions(&slice_int_em, std::slice::from_ref(&slice_int_ch));
     assert_has_code(
         &slice_int,
-        AuditDiagnosticCode::LongDisorderedSegment,
+        AuditIssueCode::LongDisorderedSegment,
         "pre-dedup interior",
     );
-    let post_int = dedup_post_crop_against_raw(&raw_int, slice_int);
+    let post_int = dedup_post_crop_against_raw(&raw_int_em, slice_int_em);
     assert_no_code(
-        &post_int.diagnostics,
-        AuditDiagnosticCode::LongDisorderedSegment,
+        &flatten_check_emissions(&post_int.emissions, std::slice::from_ref(&slice_int_ch)),
+        AuditIssueCode::LongDisorderedSegment,
         "post-dedup interior",
     );
     assert!(
         !post_int
             .resolved_codes
-            .contains(&AuditDiagnosticCode::LongDisorderedSegment)
+            .contains(&AuditIssueCode::LongDisorderedSegment)
     );
     assert!(idr_remediation(&raw_int).contains("Internal low-complexity/disordered linker"));
 
     // 2. One-sided cropped chain retaining opposite-terminus IDR
-    let raw_os = run_idr_diags(
-        &make_idr_test_chain(300, (4, 67), true, (1, 239), None),
+    let raw_os_ch = make_idr_test_chain(300, (4, 67), true, (1, 239), None);
+    let raw_os_em = run_idr_diags_raw(
+        &raw_os_ch,
         ConstructCompartmentIntent::Cytosolic,
         None,
         false,
     );
+    let raw_os = flatten_check_emissions(&raw_os_em, std::slice::from_ref(&raw_os_ch));
     let mut slice_os_ch = make_idr_test_chain(239, (4, 67), false, (1, 239), None);
     zero_crop_trims(&mut slice_os_ch);
-    let slice_os = run_idr_diags(
+    let slice_os_em = run_idr_diags_raw(
         &slice_os_ch,
         ConstructCompartmentIntent::Cytosolic,
         None,
         true,
     );
+    let slice_os = flatten_check_emissions(&slice_os_em, std::slice::from_ref(&slice_os_ch));
     assert_has_code(
         &slice_os,
-        AuditDiagnosticCode::LongDisorderedSegment,
+        AuditIssueCode::LongDisorderedSegment,
         "pre-dedup one-sided",
     );
-    let post_os = dedup_post_crop_against_raw(&raw_os, slice_os);
+    let post_os = dedup_post_crop_against_raw(&raw_os_em, slice_os_em);
     assert!(
         !post_os
             .resolved_codes
-            .contains(&AuditDiagnosticCode::LongDisorderedSegment)
+            .contains(&AuditIssueCode::LongDisorderedSegment)
     );
     let os_rem = idr_remediation(&raw_os);
     assert!(
@@ -1374,7 +1394,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
         cargo_cleavage_profile: &cargo_cleavage,
     });
     assert!(!out_msa.crop.crop_applied);
-    let msa_msg = out_msa.abstention_reason.expect("MSA abstention");
+    let (_, msa_msg) = out_msa.abstention.expect("MSA abstention");
     assert!(
         msa_msg.contains("aa 6..=10") && msa_msg.contains("conserved MSA anchor"),
         "{msa_msg}"
@@ -1394,7 +1414,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
         &spine_mod,
     );
     assert!(!out_mod.crop.crop_applied);
-    let mod_msg = out_mod.abstention_reason.expect("mod pLDDT abstention");
+    let (_, mod_msg) = out_mod.abstention.expect("mod pLDDT abstention");
     assert!(
         mod_msg.contains("moderate 3D structural confidence") && !mod_msg.contains("< 15 aa"),
         "{mod_msg}"
@@ -1417,8 +1437,9 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     assert!(!out_short.crop.crop_applied);
     assert!(
         out_short
-            .abstention_reason
+            .abstention
             .expect("min trim")
+            .1
             .contains("< 15 aa")
     );
 }
@@ -1471,22 +1492,25 @@ fn edge_case_1b_1c_surface_audit_raw_cys_alignment_and_cropped_complex_ph_sweep(
     let post = rep.all_post_crop_diagnostics();
     let raw_cys = raw
         .iter()
-        .find(|d| d.chain_id == Some(1) && d.code == AuditDiagnosticCode::ExposedFreeCysteine3d)
+        .find(|d| d.chain_id == Some(1) && d.code == AuditIssueCode::ExposedFreeCysteine3d)
         .expect("raw cys");
     let post_cys = post
         .iter()
-        .find(|d| d.chain_id == Some(1) && d.code == AuditDiagnosticCode::ExposedFreeCysteine3d)
+        .find(|d| d.chain_id == Some(1) && d.code == AuditIssueCode::ExposedFreeCysteine3d)
         .expect("post cys");
     assert!(raw_cys.message.starts_with("2 ") && post_cys.message.starts_with("1 "));
 
-    assert!(raw.iter().any(|d| d.chain_id.is_none() && d.code == AuditDiagnosticCode::ComplexBufferPhConflict));
+    assert!(
+        raw.iter()
+            .any(|d| d.chain_id.is_none() && d.code == AuditIssueCode::ComplexBufferPhConflict)
+    );
     assert!(
         !raw.iter()
-            .any(|d| d.chain_id.is_none() && d.code == AuditDiagnosticCode::ComplexBufferPhPass)
+            .any(|d| d.chain_id.is_none() && d.code == AuditPassCode::ComplexBufferPhPass)
     );
     assert!(
         post.iter()
-            .any(|d| d.chain_id.is_none() && d.code == AuditDiagnosticCode::ComplexBufferPhPass)
+            .any(|d| d.chain_id.is_none() && d.code == AuditPassCode::ComplexBufferPhPass)
     );
     assert_eq!(
         rep.warning_count,
@@ -1503,105 +1527,77 @@ fn edge_case_1b_1c_surface_audit_raw_cys_alignment_and_cropped_complex_ph_sweep(
 #[test]
 fn wave1c_dedup_post_crop_anchor_and_presence_only_pass_exemption() {
     let ch = make_idr_test_chain(150, (1, 30), true, (31, 150), None);
-    let mk = |sev, cat, span, code, msg: &str| {
-        ConstructDiagnosticItemDto::for_chain(&ch, sev, cat, span, code, msg.to_owned())
+    let mk_issue = |sev, cat, span, code, msg: &str| {
+        CheckEmission::Issue(AuditIssueDto::for_chain(
+            ch.chain_id,
+            sev,
+            cat,
+            span,
+            code,
+            msg.to_owned(),
+        ))
     };
+    let mk_pass = |code| CheckEmission::pass_chain(ch.chain_id, code);
+    let mk_skip = |code, msg: &str| CheckEmission::skipped_chain(ch.chain_id, code, msg);
 
     // 1. Non-Empty Resolution Anchor retains one canonical Pass row when raw warning resolved
     let raw_warn = vec![
-        mk(
-            ConstructDiagnosticSeverity::Warning,
+        mk_issue(
+            AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::CleavageAndTermini,
             Some(cspan(5, 10)),
-            AuditDiagnosticCode::EndogenousProteaseCleavageSite,
+            AuditIssueCode::EndogenousProteaseCleavageSite,
             "Tail Furin site",
         ),
-        mk(
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            None,
-            AuditDiagnosticCode::InterDomainLinkerSkipped,
+        mk_skip(
+            AuditSkippedCode::InterDomainLinkerSkipped,
             "Single-domain architecture [1..=150]",
         ),
-        mk(
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            Some(cspan(1, 150)),
-            AuditDiagnosticCode::BufferSolubilityPh74Pass,
-            "Safe at pH 7.40",
-        ),
+        mk_pass(AuditPassCode::BufferSolubilityPh74Pass),
     ];
     let full_post = vec![
-        mk(
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            None,
-            AuditDiagnosticCode::InterDomainLinkerSkipped,
+        mk_skip(
+            AuditSkippedCode::InterDomainLinkerSkipped,
             "Single-domain architecture [31..=150]",
         ),
-        mk(
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            Some(cspan(31, 150)),
-            AuditDiagnosticCode::BufferSolubilityPh74Pass,
-            "Safe at pH 7.40",
-        ),
+        mk_pass(AuditPassCode::BufferSolubilityPh74Pass),
     ];
     let anchored = dedup_post_crop_against_raw(&raw_warn, full_post);
-    assert_eq!(anchored.diagnostics.len(), 1);
+    assert_eq!(anchored.emissions.len(), 1);
+    let flat_anc = flatten_check_emissions(&anchored.emissions, std::slice::from_ref(&ch));
     assert_eq!(
+        (flat_anc[0].code, flat_anc[0].severity),
         (
-            anchored.diagnostics[0].code,
-            anchored.diagnostics[0].severity
-        ),
-        (
-            AuditDiagnosticCode::BufferSolubilityPh74Pass,
+            TestDiagCode::Pass(AuditPassCode::BufferSolubilityPh74Pass),
             ConstructDiagnosticSeverity::Pass
         )
     );
     assert_eq!(
         anchored.resolved_codes,
-        vec![AuditDiagnosticCode::EndogenousProteaseCleavageSite]
+        vec![AuditIssueCode::EndogenousProteaseCleavageSite]
     );
 
     // 2. Presence-only Pass code (SIGNAL_PEPTIDE_DETECTED) exempted from dedup; INTER_DOMAIN_LINKER_SKIPPED deduplicated
     let raw_sp = vec![
-        mk(
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::TopologyAndIntent,
-            Some(cspan(1, 20)),
-            AuditDiagnosticCode::SignalPeptideDetected,
-            "Signal peptide aa 1..=20",
-        ),
-        mk(
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            None,
-            AuditDiagnosticCode::InterDomainLinkerSkipped,
+        mk_pass(AuditPassCode::SignalPeptideDetected),
+        mk_skip(
+            AuditSkippedCode::InterDomainLinkerSkipped,
             "Single-domain architecture [1..=150]",
         ),
     ];
     let post_sp = vec![
-        mk(
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::TopologyAndIntent,
-            Some(cspan(1, 20)),
-            AuditDiagnosticCode::SignalPeptideDetected,
-            "Signal peptide aa 1..=20",
-        ),
-        mk(
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            None,
-            AuditDiagnosticCode::InterDomainLinkerSkipped,
+        mk_pass(AuditPassCode::SignalPeptideDetected),
+        mk_skip(
+            AuditSkippedCode::InterDomainLinkerSkipped,
             "Single-domain architecture [1..=120]",
         ),
     ];
     let deduped = dedup_post_crop_against_raw(&raw_sp, post_sp);
-    assert_eq!(deduped.diagnostics.len(), 1);
+    assert_eq!(deduped.emissions.len(), 1);
+    let flat_ded = flatten_check_emissions(&deduped.emissions, std::slice::from_ref(&ch));
     assert_eq!(
-        deduped.diagnostics[0].code,
-        AuditDiagnosticCode::SignalPeptideDetected
+        flat_ded[0].code,
+        TestDiagCode::Pass(AuditPassCode::SignalPeptideDetected)
     );
     assert!(deduped.resolved_codes.is_empty());
 }
@@ -1614,7 +1610,7 @@ fn wave1c_dedup_post_crop_anchor_and_presence_only_pass_exemption() {
 fn w1b_req1_predicted_sp_clamp_respects_pdom_and_disulfide_and_retracts_below_15() {
     let dom = |s, e, name: &str| {
         [LabeledDomainSpan {
-            span: [s, e],
+            span: cspan(s, e),
             family_name: Some(name.to_owned()),
         }]
     };
@@ -1715,15 +1711,11 @@ fn w1b_req1_omp_beta_barrel_cytosolic_warning_and_crop_block() {
         .emit();
     assert_has_code_sev(
         &diags,
-        AuditDiagnosticCode::OmpBetaBarrelInCytosolic,
+        AuditIssueCode::OmpBetaBarrelInCytosolic,
         ConstructDiagnosticSeverity::Warning,
         "OMP",
     );
-    assert_no_code(
-        &diags,
-        AuditDiagnosticCode::CytosolicSolubleTopologyPass,
-        "OMP",
-    );
+    assert_no_code(&diags, AuditPassCode::CytosolicSolubleTopologyPass, "OMP");
 
     let spine = make_test_spine(poly, None);
     let mut base_crop = compute_soluble_core_crop(poly);
@@ -1741,9 +1733,9 @@ fn w1b_req1_omp_beta_barrel_cytosolic_warning_and_crop_block() {
     );
     assert!(!out.crop.crop_applied);
     assert!(
-        out.abstention_reason
-            .as_deref()
-            .is_some_and(|r| r.to_ascii_lowercase().contains("outer-membrane β-barrel"))
+        out.abstention
+            .as_ref()
+            .is_some_and(|(_, r)| r.to_ascii_lowercase().contains("outer-membrane β-barrel"))
     );
 }
 
@@ -1775,9 +1767,9 @@ fn w1b_req1_multipass_tm_residual_fragment_gate_and_membrane_intent_hygiene() {
     );
     assert!(!out.crop.crop_applied);
     assert!(
-        out.abstention_reason
-            .as_deref()
-            .is_some_and(|r| r.contains("residual fragment") && r.contains("Membrane"))
+        out.abstention
+            .as_ref()
+            .is_some_and(|(_, r)| r.contains("residual fragment") && r.contains("Membrane"))
     );
 }
 
@@ -1810,13 +1802,15 @@ fn w1b_req1_membrane_intent_skips_globular_pass_and_n_out_myristoylation() {
         .emit();
     assert_no_code(
         &diags,
-        AuditDiagnosticCode::GlobularOrderAndHydropathyPass,
+        AuditPassCode::GlobularOrderAndHydropathyPass,
         "Membrane",
     );
-    assert!(!diags.iter().any(
-        |d| d.code == AuditDiagnosticCode::CropExcisesFunctionalMotif
-            && d.message.contains("myristoylation_n_gly")
-    ));
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.code == AuditIssueCode::CropExcisesFunctionalMotif
+                && d.message.contains("myristoylation_n_gly"))
+    );
 
     assert!(!is_removed_functional_motif_compartment_plausible(
         &myrist_motif,
@@ -1919,9 +1913,9 @@ fn w1b_req2_pross_abstention_serp_colloidal_and_none_needed_diags() {
         RescueTrackOutcome::Skipped(ProssRescueAbstention::AntibodyIgV),
         RescueTrackOutcome::Skipped(SerpRescueAbstention::ColloidalChargeBlocked),
     );
-    let p_ig = find_code(&diags_ig, AuditDiagnosticCode::ProssRescueSkipped).expect("PROSS skip");
+    let p_ig = find_code(&diags_ig, AuditSkippedCode::ProssRescueSkipped).expect("PROSS skip");
     assert!(p_ig.message.contains("somatic hypermutation") && p_ig.message.contains("CDR"));
-    let s_col = find_code(&diags_ig, AuditDiagnosticCode::SerpRescueSkipped).expect("SERp skip");
+    let s_col = find_code(&diags_ig, AuditSkippedCode::SerpRescueSkipped).expect("SERp skip");
     assert!(
         s_col
             .message
@@ -1936,7 +1930,7 @@ fn w1b_req2_pross_abstention_serp_colloidal_and_none_needed_diags() {
     );
     assert_has_code_sev(
         &diags_both,
-        AuditDiagnosticCode::ProssSerpRescueNoneNeeded,
+        AuditPassCode::ProssSerpRescueNoneNeeded,
         ConstructDiagnosticSeverity::Pass,
         "both none",
     );
@@ -1949,7 +1943,7 @@ fn w1b_req2_pross_abstention_serp_colloidal_and_none_needed_diags() {
     );
     assert_has_code_sev(
         &diags_pross_only,
-        AuditDiagnosticCode::ProssRescueNoneNeeded,
+        AuditIssueCode::ProssRescueNoneNeeded,
         ConstructDiagnosticSeverity::Info,
         "pross only",
     );
@@ -2116,12 +2110,13 @@ fn w1b_req3_canonical_cofactor_dedup_rule3_mofes_and_unverified_wording() {
         &[motif_heme],
         &mut cof_diags,
     );
-    assert_eq!(cof_diags.len(), 1);
+    let cof_flat = flatten_check_emissions(&cof_diags, &[]);
+    assert_eq!(cof_flat.len(), 1);
     assert!(
-        !cof_diags[0].message.contains("Structurally coordinated")
-            && !cof_diags[0].message.contains("3D verified")
+        !cof_flat[0].message.contains("Structurally coordinated")
+            && !cof_flat[0].message.contains("3D verified")
     );
-    assert!(cof_diags[0].message.contains("unverified in 3D"));
+    assert!(cof_flat[0].message.contains("unverified in 3D"));
 }
 
 #[test]
@@ -2201,37 +2196,34 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
     let diags_ubq = emit_buf(&ubq);
     assert_has_code_sev(
         &diags_ubq,
-        AuditDiagnosticCode::LowNetChargePh74,
+        AuditIssueCode::LowNetChargePh74,
         ConstructDiagnosticSeverity::Info,
         "ubq",
     );
-    assert_no_code(&diags_ubq, AuditDiagnosticCode::IsoelectricCrashPh74, "ubq");
+    assert_no_code(&diags_ubq, AuditIssueCode::IsoelectricCrashPh74, "ubq");
 
     ubq.protein_sol_score = Some(0.42);
     let diags_flz1 = emit_buf(&ubq);
     let flz_low =
-        find_code(&diags_flz1, AuditDiagnosticCode::LowNetChargePh74).expect("flz1 low charge");
+        find_code(&diags_flz1, AuditIssueCode::LowNetChargePh74).expect("flz1 low charge");
     assert_eq!(flz_low.severity, ConstructDiagnosticSeverity::Info);
     assert!(flz_low.remediation.is_some());
-    assert_no_code(
-        &diags_flz1,
-        AuditDiagnosticCode::IsoelectricCrashPh74,
-        "flz1",
-    );
+    assert_no_code(&diags_flz1, AuditIssueCode::IsoelectricCrashPh74, "flz1");
 
     let hb_subunits = [
         ComplexSubunitTitrationInput::from_mature_residues(0, &parse_res(HBA_SEQ), 0),
         ComplexSubunitTitrationInput::from_mature_residues(1, &parse_res(HBB_SEQ), 0),
     ];
-    let hb_diag = crate::diagnostics::complex_buffer::build_complex_colysis_ph_diagnostic(
+    let hb_diag_em = crate::diagnostics::complex_buffer::build_complex_colysis_ph_diagnostic(
         2,
         &hb_subunits,
         ComplexStoichiometryKind::Heteromer,
     );
+    let hb_diag = &flatten_check_emissions(std::slice::from_ref(&hb_diag_em), &[])[0];
     assert_eq!(
         (hb_diag.code, hb_diag.severity),
         (
-            AuditDiagnosticCode::ComplexBufferPhNarrowWindow,
+            TestDiagCode::Issue(AuditIssueCode::ComplexBufferPhNarrowWindow),
             ConstructDiagnosticSeverity::Info
         )
     );
@@ -2427,9 +2419,8 @@ fn wave2_pr5_solenoid_1_2_and_3_span_false_tms_all_classify_buried_and_prune_wit
                 cache.resolved_env(i),
                 TmSpan3dEnvironment::BuriedInHydrophilicGlobularShell
             );
-            let raw = [tm.span.start_1based(), tm.span.end_1based()];
             assert_eq!(
-                classify_tm_helix_3d_slab_evidence(i, &[raw], &cache),
+                classify_tm_helix_3d_slab_evidence(i, &[tm.span], &cache),
                 Tm3dSlabEvidence::Unmodeled
             );
         }
@@ -2668,14 +2659,16 @@ fn wave2_pr5_lpp_lipobox_and_coiled_coil_excluded_from_omp_beta_barrel_while_omp
         parse_res("MKATKLVLGAVILGSTLLAGCSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK");
     assert_eq!(lpp.len(), 78);
     assert!(has_sp2_lipobox_in_n_term_window(&lpp));
-    let om_hints = vec!["outer_membrane".to_owned()];
+    let om_flags = crate::chain_eval::biology::CompartmentHintFlags::from_hint_strings(&[
+        "outer_membrane".to_owned(),
+    ]);
     let classify_om = |cc: u8, res: &[Residue], pdom: bool| {
         ChainTopologyClass::classify(&ChainTopologyClassifyInput {
             tm_helices: 0,
             coiled_coils: cc,
             residues: res,
             has_omp_beta_barrel_pdom: pdom,
-            compartment_hints: &om_hints,
+            compartment_flags: om_flags,
         })
     };
 
@@ -2780,7 +2773,7 @@ fn wave2_pr5_mbp_tev_lpp_fusion_retains_cargo_frame_lipoprotein_exclusion() {
     let rep = audit_fasta(&svc, &format!(">MBP_TEV_LPP\n{mbp_tev}{lpp_seq}\n"));
     assert_no_issue(
         &rep,
-        AuditDiagnosticCode::OmpBetaBarrelInCytosolic,
+        AuditIssueCode::OmpBetaBarrelInCytosolic,
         "MBP-TEV-Lpp",
     );
 }
@@ -2848,7 +2841,7 @@ fn wave2_pr5_corpus_anti_overfitting_generalization_solenoids_1tm_multipass_and_
     ] {
         let rep = audit_sprot(name, acc, ConstructCompartmentIntent::Cytosolic);
         assert_eq!(rep.chains[0].tm_helices, 0, "{name}");
-        assert_no_issue(&rep, AuditDiagnosticCode::TmInCytosolic, name);
+        assert_no_issue(&rep, AuditIssueCode::TmInCytosolic, name);
     }
     for (name, acc) in [
         ("EGFR", "P00533"),
@@ -2870,13 +2863,13 @@ fn wave2_pr5_corpus_anti_overfitting_generalization_solenoids_1tm_multipass_and_
     }
     assert_no_issue(
         &audit_sprot("LPP", "P69776", ConstructCompartmentIntent::Cytosolic),
-        AuditDiagnosticCode::OmpBetaBarrelInCytosolic,
+        AuditIssueCode::OmpBetaBarrelInCytosolic,
         "Lpp",
     );
     for (name, acc) in [("OmpA", "P0A910"), ("OmpF", "P02931")] {
         assert_has_issue(
             &audit_sprot(name, acc, ConstructCompartmentIntent::Cytosolic),
-            AuditDiagnosticCode::OmpBetaBarrelInCytosolic,
+            AuditIssueCode::OmpBetaBarrelInCytosolic,
             name,
         );
     }
@@ -3434,13 +3427,13 @@ fn w2a_p1_7_multipass_cytosolic_hint_hygiene() {
     });
     let diags =
         build_test_chain_diagnostics(&dto, ConstructCompartmentIntent::Cytosolic, false, &[], &[]);
-    let tm_d = find_code(&diags, AuditDiagnosticCode::TmInCytosolic).expect("TM_IN_CYTOSOLIC");
+    let tm_d = find_code(&diags, AuditIssueCode::TmInCytosolic).expect("TM_IN_CYTOSOLIC");
     assert_eq!(
         (tm_d.action_kind, tm_d.action_payload.as_deref()),
         (Some(DiagnosticActionKind::SwitchIntent), Some("membrane"))
     );
-    let ss_d = find_code(&diags, AuditDiagnosticCode::DisulfideInCytosolic)
-        .expect("DISULFIDE_IN_CYTOSOLIC");
+    let ss_d =
+        find_code(&diags, AuditIssueCode::DisulfideInCytosolic).expect("DISULFIDE_IN_CYTOSOLIC");
     assert_eq!(
         (ss_d.action_kind, ss_d.action_payload.as_deref()),
         (Some(DiagnosticActionKind::SwitchIntent), Some("membrane"))
@@ -3448,7 +3441,7 @@ fn w2a_p1_7_multipass_cytosolic_hint_hygiene() {
     assert!(
         find_code(
             &diags,
-            AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped
+            AuditSkippedCode::CytosolicExpressionSolubilitySkipped
         )
         .expect("psol skip")
         .message
@@ -3556,7 +3549,7 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
     let diags = rep.all_diagnostics();
     assert_no_code(
         &diags,
-        AuditDiagnosticCode::SolubleCoreCropAvailable,
+        AuditIssueCode::SolubleCoreCropAvailable,
         "INS secreted",
     );
     assert!(
@@ -3567,7 +3560,7 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
     assert!(ch.gravy.unwrap_or(0.0) > 0.10);
     assert_no_code(
         &diags,
-        AuditDiagnosticCode::PositiveGravyHydrophobic,
+        AuditIssueCode::PositiveGravyHydrophobic,
         "INS mature GRAVY",
     );
 
@@ -3575,7 +3568,7 @@ fn wave4b_1_ins_human_secreted_retains_native_sp_and_uses_mature_post_sp_gravy()
     assert!(lysc_rep.chains[0].crop().crop_applied);
     assert_has_code(
         &lysc_rep.all_diagnostics(),
-        AuditDiagnosticCode::SolubleCoreCropAvailable,
+        AuditIssueCode::SolubleCoreCropAvailable,
         "LYSC cyto",
     );
     assert!(
@@ -3603,7 +3596,7 @@ fn wave4b_1_secreted_high_gravy_uses_secretory_remediation_never_cytosolic_sumo(
             ..OneDDiagnosticsContext::default()
         })
         .emit();
-    let rem = find_code(&diags, AuditDiagnosticCode::PositiveGravyHydrophobic)
+    let rem = find_code(&diags, AuditIssueCode::PositiveGravyHydrophobic)
         .expect("POSITIVE_GRAVY_HYDROPHOBIC")
         .remediation
         .as_deref()
@@ -3698,11 +3691,11 @@ fn wave4b_1_secreted_sp_plus_uncroppable_c_tail_emits_crop_skipped() {
         base_crop,
         &spine,
     );
-    assert!(!outcome.crop.crop_applied && outcome.abstention_reason.is_some());
+    assert!(!outcome.crop.crop_applied && outcome.abstention.is_some());
     match resolve_intent_crop_decision(
         &outcome.crop,
         ConstructCompartmentIntent::Secreted,
-        outcome.abstention_reason.as_deref(),
+        outcome.abstention.as_ref().map(|(k, r)| (*k, r.as_ref())),
         None,
     ) {
         CropDecision::Abstained { span, .. } => {
@@ -3740,11 +3733,14 @@ fn wave4b_1_internal_linker_idr_never_triggers_terminal_overhang_abstention() {
         int_crop.clone(),
         &spine,
     );
-    assert!(out.abstention_reason.is_none());
+    assert!(out.abstention.is_none());
     match resolve_intent_crop_decision(
         &int_crop,
         ConstructCompartmentIntent::Cytosolic,
-        Some("synthetic abstention"),
+        Some((
+            crate::chain_eval::outcomes::CropAbstentionKind::MsaConservedMotifAnchor,
+            "synthetic abstention",
+        )),
         Some(cspan(1, len_u16)),
     ) {
         CropDecision::Abstained { span, .. } => assert_eq!(span, None),
@@ -4092,7 +4088,7 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
     );
     assert_no_code(
         &rep_even.all_diagnostics(),
-        AuditDiagnosticCode::OddCysteineCountSecreted,
+        AuditIssueCode::OddCysteineCountSecreted,
         "4 ecto Cys",
     );
 
@@ -4104,7 +4100,7 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
     );
     assert_has_code(
         &rep_odd.all_diagnostics(),
-        AuditDiagnosticCode::OddCysteineCountSecreted,
+        AuditIssueCode::OddCysteineCountSecreted,
         "5 ecto Cys",
     );
 }
@@ -4128,15 +4124,19 @@ fn wave4b_4_homomer_buffer_remediation_and_hba_hbb_narrow_window_cross_ref() {
             summary_from_test_chain(&c)
         })
         .collect();
-    let mut d0 = ConstructDiagnosticItemDto::for_chain(
-        &flat_chain,
-        ConstructDiagnosticSeverity::Warning,
-        ConstructDiagnosticCategory::BufferAndIsoelectric,
-        None,
-        AuditDiagnosticCode::IsoelectricCrashPh74,
-        "Isoelectric precipitation risk".to_owned(),
+    let d0 = CheckEmission::Issue(
+        AuditIssueDto::for_chain(
+            flat_chain.chain_id,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            None,
+            AuditIssueCode::IsoelectricCrashPh74,
+            "Isoelectric precipitation risk".to_owned(),
+        )
+        .with_remediation(
+            "Avoid pH 7.4 lysis/purification; use the complex-wide safe co-lysis pH window (see COMPLEX_BUFFER_PH_CONFLICT).".to_owned(),
+        ),
     );
-    d0.remediation = Some("Avoid pH 7.4 lysis/purification; use the complex-wide safe co-lysis pH window (see COMPLEX_BUFFER_PH_CONFLICT).".to_owned());
     let (mut homomer_diags, mut post_diags) = (vec![d0], Vec::new());
     evaluate_complex_colysis_ph_diagnostics(
         &flat_summaries,
@@ -4144,7 +4144,8 @@ fn wave4b_4_homomer_buffer_remediation_and_hba_hbb_narrow_window_cross_ref() {
         &mut homomer_diags,
         &mut post_diags,
     );
-    let rem = find_code(&homomer_diags, AuditDiagnosticCode::ComplexBufferPhConflict)
+    let flat_homomer = flatten_check_emissions(&homomer_diags, &[]);
+    let rem = find_code(&flat_homomer, AuditIssueCode::ComplexBufferPhConflict)
         .expect("COMPLEX_BUFFER_PH_CONFLICT")
         .remediation
         .as_deref()
@@ -4165,12 +4166,12 @@ fn wave4b_4_homomer_buffer_remediation_and_hba_hbb_narrow_window_cross_ref() {
     let hb_diags = hb_rep.all_diagnostics();
     assert_has_code(
         &hb_diags,
-        AuditDiagnosticCode::ComplexBufferPhNarrowWindow,
+        AuditIssueCode::ComplexBufferPhNarrowWindow,
         "HBA+HBB",
     );
     for iso in hb_diags
         .iter()
-        .filter(|d| d.code == AuditDiagnosticCode::IsoelectricCrashPh74)
+        .filter(|d| d.code == AuditIssueCode::IsoelectricCrashPh74)
     {
         let r = iso.remediation.as_deref().unwrap_or("");
         assert!(!r.contains("see COMPLEX_BUFFER_PH_CONFLICT"));
@@ -4179,15 +4180,19 @@ fn wave4b_4_homomer_buffer_remediation_and_hba_hbb_narrow_window_cross_ref() {
         }
     }
 
-    let mut synth = ConstructDiagnosticItemDto::for_chain(
-        &default_stub_chain("HBB_HUMAN", 147),
-        ConstructDiagnosticSeverity::Warning,
-        ConstructDiagnosticCategory::BufferAndIsoelectric,
-        None,
-        AuditDiagnosticCode::IsoelectricCrashPh74,
-        "Isoelectric risk".to_owned(),
+    let synth = CheckEmission::Issue(
+        AuditIssueDto::for_chain(
+            default_stub_chain("HBB_HUMAN", 147).chain_id,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            None,
+            AuditIssueCode::IsoelectricCrashPh74,
+            "Isoelectric risk".to_owned(),
+        )
+        .with_remediation(
+            "Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_CONFLICT). Monomer note: Shift buffer pH.".to_owned(),
+        ),
     );
-    synth.remediation = Some("Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_CONFLICT). Monomer note: Shift buffer pH.".to_owned());
     let mut synth_diags = vec![synth];
     reconcile_chain_isoelectric_cross_refs(
         &mut synth_diags,
@@ -4198,7 +4203,8 @@ fn wave4b_4_homomer_buffer_remediation_and_hba_hbb_narrow_window_cross_ref() {
             recommended_buffer: "MES",
         },
     );
-    assert!(synth_diags[0].remediation.as_deref().is_some_and(|r| {
+    let flat_synth = flatten_check_emissions(&synth_diags, &[]);
+    assert!(flat_synth[0].remediation.as_deref().is_some_and(|r| {
         r.contains("COMPLEX_BUFFER_PH_NARROW_WINDOW")
             && r.contains("6.60")
             && !r.contains("COMPLEX_BUFFER_PH_CONFLICT")
@@ -4239,12 +4245,12 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
         assert!(ch.protein_sol_score.is_none(), "{name}");
         assert_no_code(
             &diags,
-            AuditDiagnosticCode::CytosolicExpressionSolubilityPass,
+            AuditPassCode::CytosolicExpressionSolubilityPass,
             name,
         );
         let skip = find_code(
             &diags,
-            AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped,
+            AuditSkippedCode::CytosolicExpressionSolubilitySkipped,
         )
         .expect("psol skip");
         assert!(
@@ -4253,12 +4259,12 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
         );
         if name == "C80" || name == "HIS_TEV_C80" {
             assert!(ch.cofactors.is_empty());
-            assert_no_code(&diags, AuditDiagnosticCode::FeSClusterO2LabileWarn, name);
+            assert_no_code(&diags, AuditIssueCode::FeSClusterO2LabileWarn, name);
         }
         if name == "Q200" {
             assert!(ch.cp().nt_pyroglutamate_risk);
-            assert_has_code(&diags, AuditDiagnosticCode::NeoNtermPyroglutamate, "Q200");
-            let pq = find_code(&diags, AuditDiagnosticCode::PolyGlnAmyloidRisk).expect("polyQ");
+            assert_has_code(&diags, AuditIssueCode::NeoNtermPyroglutamate, "Q200");
+            let pq = find_code(&diags, AuditIssueCode::PolyGlnAmyloidRisk).expect("polyQ");
             assert_eq!(
                 (pq.severity, pq.span),
                 (ConstructDiagnosticSeverity::Warning, Some(cspan(1, 200)))
@@ -4273,7 +4279,7 @@ fn wave4b_5_sumo_ulp1_retired_seg_gate_homopolymers_and_poly_gln_rebased_warning
     );
     let pq_diags = rep_tq.all_diagnostics();
     assert_eq!(
-        find_code(&pq_diags, AuditDiagnosticCode::PolyGlnAmyloidRisk)
+        find_code(&pq_diags, AuditIssueCode::PolyGlnAmyloidRisk)
             .expect("HIS_TEV_Q40")
             .span,
         Some(cspan(18, 57))
@@ -4316,8 +4322,8 @@ fn wave4b_r1_long_idr_secreted_crop_preserves_native_sp() {
         .linker(LinkerEvalOutcome::Unannotated)
         .crop_decision(crop_decision)
         .emit();
-    let idr_diag = find_code(&diags, AuditDiagnosticCode::LongDisorderedSegment)
-        .expect("LONG_DISORDERED_SEGMENT");
+    let idr_diag =
+        find_code(&diags, AuditIssueCode::LongDisorderedSegment).expect("LONG_DISORDERED_SEGMENT");
     assert_eq!(idr_diag.action_payload.as_deref(), Some("1:120"));
     assert!(
         idr_diag
@@ -4337,7 +4343,10 @@ fn wave4b_r1_tag_internal_idr_and_x40_canonical_length() {
     match resolve_intent_crop_decision(
         &tagged_crop,
         ConstructCompartmentIntent::Cytosolic,
-        Some("abstention"),
+        Some((
+            crate::chain_eval::outcomes::CropAbstentionKind::MsaConservedMotifAnchor,
+            "abstention",
+        )),
         Some(cspan(396, 550)),
     ) {
         CropDecision::Abstained { span, .. } => assert_eq!(span, None),
@@ -4349,7 +4358,7 @@ fn wave4b_r1_tag_internal_idr_and_x40_canonical_length() {
     let diags = rep.all_diagnostics();
     let skip = find_code(
         &diags,
-        AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped,
+        AuditSkippedCode::CytosolicExpressionSolubilitySkipped,
     )
     .expect("psol skip");
     assert!(skip.message.contains("(16 aa)") && !skip.message.contains("(21 aa)"));
@@ -4399,12 +4408,12 @@ fn d2_1_and_r1_soft_thiolate_cage_exempts_metals_and_rejects_non_metals() {
             vec![cpos(40), cpos(43), cpos(55), cpos(58)],
             None,
         )),
-        AuditDiagnosticCode::DisulfideInCytosolic,
+        AuditIssueCode::DisulfideInCytosolic,
         "Zn4 cage",
     );
     assert_has_code(
         &eval_cyto(&mk_chain(vec![], None)),
-        AuditDiagnosticCode::DisulfideInCytosolic,
+        AuditIssueCode::DisulfideInCytosolic,
         "plain disulfide",
     );
 
@@ -4414,7 +4423,7 @@ fn d2_1_and_r1_soft_thiolate_cage_exempts_metals_and_rejects_non_metals() {
     ] {
         assert_has_code(
             &eval_cyto(&mk_chain(vec![cpos(40), cpos(43)], Some((label, class)))),
-            AuditDiagnosticCode::DisulfideInCytosolic,
+            AuditIssueCode::DisulfideInCytosolic,
             label,
         );
     }
@@ -4424,7 +4433,7 @@ fn d2_1_and_r1_soft_thiolate_cage_exempts_metals_and_rejects_non_metals() {
                 vec![cpos(40), cpos(43)],
                 Some((label, CofactorClass::ProstheticMetalOrRedox)),
             )),
-            AuditDiagnosticCode::DisulfideInCytosolic,
+            AuditIssueCode::DisulfideInCytosolic,
             label,
         );
     }
@@ -4532,6 +4541,7 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
             aligned_homologs: 50,
             neff: 30.0,
             aligned_pct_id: 95.0,
+            aligned_cols: 30,
             violations: Vec::new(),
             aligned_span: None,
             unaudited_segments: Vec::new(),
@@ -4547,12 +4557,11 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
         .emit();
     assert_has_code_sev(
         &diags,
-        AuditDiagnosticCode::SerpRescueSkipped,
+        AuditSkippedCode::SerpRescueSkipped,
         ConstructDiagnosticSeverity::Skipped,
         "non-globular",
     );
-    let pross_skip =
-        find_code(&diags, AuditDiagnosticCode::ProssRescueSkipped).expect("pross skip");
+    let pross_skip = find_code(&diags, AuditSkippedCode::ProssRescueSkipped).expect("pross skip");
     assert!(
         pross_skip.severity == ConstructDiagnosticSeverity::Skipped
             && pross_skip.message.contains("isoelectric precipitation")
@@ -4645,7 +4654,7 @@ fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
     );
     assert_no_code(
         &diags,
-        AuditDiagnosticCode::SolubleOrthologRescueAvailable,
+        AuditIssueCode::SolubleOrthologRescueAvailable,
         "OMP no ortholog",
     );
 }
@@ -5053,7 +5062,11 @@ fn s3b_domak_long_coil_connector_and_multimer_0_disulfide_abstention() {
         construct_residues: None,
     });
     assert_eq!(doms.len(), 2);
-    assert!(doms[0][0] <= 5 && doms[0][1] < doms[1][0] && doms[1][1] >= 190);
+    assert!(
+        doms[0].start_1based() <= 5
+            && doms[0].end_1based() < doms[1].start_1based()
+            && doms[1].end_1based() >= 190
+    );
 
     let cov_unverified =
         InterchainDisulfideCoverage::resolve(ComplexStoichiometryKind::Heteromer, 4, false);

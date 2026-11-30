@@ -5,7 +5,7 @@
 
 use crate::chain_eval::ChainAuditExecutionMode;
 use crate::chain_eval::frames::PreparedChain;
-use crate::diagnostics::AuditDiagnosticCode;
+use crate::diagnostics::AuditIssueCode;
 use crate::dto::{
     AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditQuery,
     ConstructAuditReportDto,
@@ -205,14 +205,20 @@ pub(crate) fn collect_dna_synthesis_hazard_issues(
         let span = opt
             .edits
             .iter()
-            .find(|e| e.reason == DnaEditReason::UnresolvedHazard)
-            .and_then(|e| ConstructSpan1::from_raw_1based(e.codon_pos1, e.codon_pos1));
+            .filter(|e| e.reason == DnaEditReason::UnresolvedHazard)
+            .fold(None::<(u16, u16)>, |acc, e| {
+                Some(match acc {
+                    Some((lo, hi)) => (lo.min(e.codon_pos1), hi.max(e.codon_pos1)),
+                    None => (e.codon_pos1, e.codon_pos1),
+                })
+            })
+            .and_then(|(lo, hi)| ConstructSpan1::from_raw_1based(lo, hi));
         let mut issue = AuditIssueDto::for_chain(
             ch.chain_id,
             AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::InputValidation,
             span,
-            AuditDiagnosticCode::DnaSynthesisHazardUnresolved,
+            AuditIssueCode::DnaSynthesisHazardUnresolved,
             format!(
                 "Codon-optimized DNA for chain '{}' ({}) has unresolved synthesis hazards: {summary}.",
                 ch.header,

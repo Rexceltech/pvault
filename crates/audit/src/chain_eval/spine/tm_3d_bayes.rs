@@ -6,12 +6,7 @@ use pvault_core::biophysics::{
     SolubleCoreCropDto, SolubleCoreCropRequest, TmSpanOverride, TopologySpanKind,
     compute_soluble_core_crop_with_request,
 };
-use pvault_core::types::{PolypeptideSlice, Residue};
-
-#[inline]
-fn raw_span_overlaps(a: [u16; 2], b: [u16; 2]) -> bool {
-    a[0] <= b[1] && b[0] <= a[1]
-}
+use pvault_core::types::{ConstructSpan1, PolypeptideSlice, Residue};
 
 /// Returns `true` iff a polymer chain break (`PolymerGapRun::atom_idx`, the 0-based `ModelAtomIdx0`
 /// immediately following the break per `raw_p3d/mod.rs`) lies strictly between `prev` and `a_idx`.
@@ -34,10 +29,10 @@ fn span_transition_crosses_gap(
 
 fn collect_modeled_ca_atoms_in_span(
     track: crate::crop_3d::Tm3dTemplateTrack<'_>,
-    span: [u16; 2],
+    span: ConstructSpan1,
 ) -> (Vec<[f32; 3]>, usize, bool) {
-    let s0 = usize::from(span[0].saturating_sub(1));
-    let e0 = usize::from(span[1]);
+    let s0 = usize::from(span.start_1based().saturating_sub(1));
+    let e0 = usize::from(span.end_1based());
     let atoms0 = &track.p3d_ctx.atoms0;
     let gap_runs = &track.p3d_ctx.resolved_3d.ensemble.state0.gap_runs;
     let mut coords = Vec::new();
@@ -78,7 +73,7 @@ fn count_inter_helix_ca_contacts(a: &[[f32; 3]], b: &[[f32; 3]], cutoff_sq: f32)
 
 fn primary_tracks_span_as_beta_sheet_majority(
     primary: crate::crop_3d::Tm3dTemplateTrack<'_>,
-    span: [u16; 2],
+    span: ConstructSpan1,
     dssp_cache: &mut Option<Vec<pvault_core::types::SecondaryStructure>>,
 ) -> bool {
     let atoms0 = &primary.p3d_ctx.atoms0;
@@ -86,8 +81,8 @@ fn primary_tracks_span_as_beta_sheet_majority(
         let gap_runs = &primary.p3d_ctx.resolved_3d.ensemble.state0.gap_runs;
         pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps(atoms0, None, gap_runs).states
     });
-    let s0 = usize::from(span[0].saturating_sub(1));
-    let e0 = usize::from(span[1]);
+    let s0 = usize::from(span.start_1based().saturating_sub(1));
+    let e0 = usize::from(span.end_1based());
     let mut modeled = 0usize;
     let mut sheet = 0usize;
     for q0 in s0..e0 {
@@ -109,43 +104,35 @@ fn primary_tracks_span_as_beta_sheet_majority(
 /// contradiction while packing (`>= 3` Cα–Cα contacts `<= 12.0 Å`) against the primary TM bundle
 /// (rescuing cryo-EM kinked `NPxxY` TM7 on `7DHI_R`).
 fn merge_afdb_rescued_spans_into_primary(
-    initial_tms: &[[u16; 2]],
+    initial_tms: &[ConstructSpan1],
     primary_spans: &mut Vec<pvault_core::biophysics::TopologySpanDto>,
     afdb_spans: &[pvault_core::biophysics::TopologySpanDto],
     primary: crate::crop_3d::Tm3dTemplateTrack<'_>,
-    rescued_spans_out: &mut Vec<[u16; 2]>,
+    rescued_spans_out: &mut Vec<ConstructSpan1>,
 ) -> bool {
     let primary_tm_coords: Vec<Vec<[f32; 3]>> = primary_spans
         .iter()
-        .map(|s| {
-            collect_modeled_ca_atoms_in_span(primary, [s.span.start_1based(), s.span.end_1based()])
-                .0
-        })
+        .map(|s| collect_modeled_ca_atoms_in_span(primary, s.span).0)
         .collect();
     let mut dssp_cache = None;
     let mut added = false;
     for cand in afdb_spans {
-        let cand_raw = [cand.span.start_1based(), cand.span.end_1based()];
-        if initial_tms
-            .iter()
-            .any(|&init| raw_span_overlaps(cand_raw, init))
-            || primary_spans
-                .iter()
-                .any(|p| raw_span_overlaps(cand_raw, [p.span.start_1based(), p.span.end_1based()]))
+        if initial_tms.iter().any(|&init| cand.span.overlaps(init))
+            || primary_spans.iter().any(|p| cand.span.overlaps(p.span))
         {
             continue;
         }
         let (cand_coords, span_len, crosses_gap) =
-            collect_modeled_ca_atoms_in_span(primary, cand_raw);
+            collect_modeled_ca_atoms_in_span(primary, cand.span);
         let sparse_or_gapped = crosses_gap || cand_coords.len().saturating_mul(2) < span_len;
         let packs_against_bundle = !sparse_or_gapped
-            && !primary_tracks_span_as_beta_sheet_majority(primary, cand_raw, &mut dssp_cache)
+            && !primary_tracks_span_as_beta_sheet_majority(primary, cand.span, &mut dssp_cache)
             && primary_tm_coords
                 .iter()
                 .any(|other| count_inter_helix_ca_contacts(&cand_coords, other, 144.0) >= 3);
         if sparse_or_gapped || packs_against_bundle {
             primary_spans.push(*cand);
-            rescued_spans_out.push(cand_raw);
+            rescued_spans_out.push(cand.span);
             added = true;
         }
     }
@@ -162,7 +149,7 @@ fn corroborate_crop_tm_spans_with_spine_3d(
     has_signal_peptide: bool,
     spine: &PrecomputedChainSpine,
     crop: &mut SolubleCoreCropDto,
-) -> (bool, Vec<[u16; 2]>) {
+) -> (bool, Vec<ConstructSpan1>) {
     let primary = spine
         .pre_resolved_3d
         .as_deref()
@@ -177,11 +164,11 @@ fn corroborate_crop_tm_spans_with_spine_3d(
                 p3d_ctx: t.p3d.as_ref(),
                 proj: &t.projection,
             });
-    let initial_tms: Vec<[u16; 2]> = crop
+    let initial_tms: Vec<ConstructSpan1> = crop
         .topology_spans
         .iter()
         .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-        .map(|s| [s.span.start_1based(), s.span.end_1based()])
+        .map(|s| s.span)
         .collect();
     let mut outcome = crate::crop_3d::corroborate_tm_spans_with_3d(
         construct_slice.residues(),
@@ -190,11 +177,11 @@ fn corroborate_crop_tm_spans_with_spine_3d(
         primary,
         afdb_fallback,
     );
-    let mut rescued_spans: Vec<[u16; 2]> = outcome
+    let mut rescued_spans: Vec<ConstructSpan1> = outcome
         .tm_spans
         .iter()
-        .map(|s| [s.span.start_1based(), s.span.end_1based()])
-        .filter(|&raw| !initial_tms.iter().any(|&init| raw_span_overlaps(raw, init)))
+        .map(|s| s.span)
+        .filter(|&sp| !initial_tms.iter().any(|&init| sp.overlaps(init)))
         .collect();
     let mut merged_afdb = false;
     if let (Some(prim_track), Some(afdb_track)) = (primary, afdb_fallback)
@@ -521,10 +508,10 @@ fn collect_structured_track_atoms(
 fn collect_span_modeled_core_atoms(
     track: crate::crop_3d::Tm3dTemplateTrack<'_>,
     residues: &[Residue],
-    span: [u16; 2],
+    span: ConstructSpan1,
 ) -> (Vec<TmCoreAtom>, usize, bool) {
-    let s0 = usize::from(span[0].saturating_sub(1));
-    let e0 = usize::from(span[1]).min(residues.len());
+    let s0 = usize::from(span.start_1based().saturating_sub(1));
+    let e0 = usize::from(span.end_1based()).min(residues.len());
     let atoms0 = &track.p3d_ctx.atoms0;
     let gap_runs = &track.p3d_ctx.resolved_3d.ensemble.state0.gap_runs;
     let mut out = Vec::with_capacity(e0.saturating_sub(s0));
@@ -558,7 +545,7 @@ fn collect_span_modeled_core_atoms(
             has_sc_dir,
         });
     }
-    let span_len = usize::from(span[1]).saturating_sub(s0).max(1);
+    let span_len = usize::from(span.end_1based()).saturating_sub(s0).max(1);
     (out, span_len, crosses_gap)
 }
 
@@ -713,7 +700,7 @@ fn classify_core_lipid_belt_vs_globular_shell(
 
 fn evaluate_span_env_on_track(
     tm_idx: usize,
-    span_raw: [u16; 2],
+    span_raw: ConstructSpan1,
     modeled_atoms: &[TmCoreAtom],
     crosses_gap: bool,
     end_to_end_sq: f32,
@@ -729,8 +716,8 @@ fn evaluate_span_env_on_track(
     if modeled_atoms.len() < MIN_BURIAL_MODELED_ATOMS {
         return TmSpan3dEnvironment::Unmodeled;
     }
-    let tm_s0 = usize::from(span_raw[0].saturating_sub(1));
-    let tm_e0 = usize::from(span_raw[1]);
+    let tm_s0 = usize::from(span_raw.start_1based().saturating_sub(1));
+    let tm_e0 = usize::from(span_raw.end_1based());
     let total_structured = structured_atoms.len();
     let n_flank_structured = structured_atoms.partition_point(|a| usize::from(a.q0) < tm_s0);
     let c_flank_start = structured_atoms.partition_point(|a| usize::from(a.q0) < tm_e0);
@@ -762,9 +749,8 @@ fn build_tm_3d_track_env(
     let mut span_ca_coords: Vec<[f32; 3]> = Vec::with_capacity(tm_spans.len().saturating_mul(24));
     let mut span_summaries = Vec::with_capacity(tm_spans.len());
     for (tm_idx, span) in tm_spans.iter().enumerate() {
-        let raw = [span.span.start_1based(), span.span.end_1based()];
         let (modeled_atoms, span_len, crosses_gap) =
-            collect_span_modeled_core_atoms(track, residues, raw);
+            collect_span_modeled_core_atoms(track, residues, span.span);
         let ca_start = span_ca_coords.len();
         span_ca_coords.extend(modeled_atoms.iter().map(|a| a.ca));
         let ca_end = span_ca_coords.len();
@@ -776,7 +762,7 @@ fn build_tm_3d_track_env(
         let env = if modeled_meets_70pct {
             evaluate_span_env_on_track(
                 tm_idx,
-                raw,
+                span.span,
                 &modeled_atoms,
                 crosses_gap,
                 end_to_end_sq,
@@ -907,7 +893,7 @@ impl<'a> Tm3dChainEvalCache<'a> {
 
 pub(crate) fn classify_tm_helix_3d_slab_evidence(
     tm_idx: usize,
-    rescued_spans: &[[u16; 2]],
+    rescued_spans: &[ConstructSpan1],
     cache: &Tm3dChainEvalCache<'_>,
 ) -> pvault_core::biophysics::Tm3dSlabEvidence {
     use pvault_core::biophysics::Tm3dSlabEvidence;
@@ -922,8 +908,7 @@ pub(crate) fn classify_tm_helix_3d_slab_evidence(
     let Some(span_i) = cache.tm_spans.get(tm_idx) else {
         return Tm3dSlabEvidence::Unmodeled;
     };
-    let raw = [span_i.span.start_1based(), span_i.span.end_1based()];
-    if rescued_spans.iter().any(|&r| raw_span_overlaps(raw, r)) {
+    if rescued_spans.iter().any(|&r| span_i.span.overlaps(r)) {
         return Tm3dSlabEvidence::CorroboratedByBundleSlab;
     }
     if cache.tm_spans.len() < 2 {
@@ -941,8 +926,8 @@ pub(crate) fn classify_tm_helix_3d_slab_evidence(
 }
 
 fn pdom_span_is_modeled_globular_3d(
-    pdom_span: [u16; 2],
-    tm_span: [u16; 2],
+    pdom_span: ConstructSpan1,
+    tm_span: ConstructSpan1,
     spine: &PrecomputedChainSpine,
 ) -> bool {
     let primary = spine
@@ -958,10 +943,10 @@ fn pdom_span_is_modeled_globular_3d(
             p3d_ctx: t.p3d.as_ref(),
             proj: &t.projection,
         });
-    let s0 = usize::from(pdom_span[0].saturating_sub(1));
-    let e0 = usize::from(pdom_span[1]);
-    let tm_s0 = usize::from(tm_span[0].saturating_sub(1));
-    let tm_e0 = usize::from(tm_span[1]);
+    let s0 = usize::from(pdom_span.start_1based().saturating_sub(1));
+    let e0 = usize::from(pdom_span.end_1based());
+    let tm_s0 = usize::from(tm_span.start_1based().saturating_sub(1));
+    let tm_e0 = usize::from(tm_span.end_1based());
     let dom_len = e0.saturating_sub(s0).max(1);
     for track in [primary, afdb].into_iter().flatten() {
         let atoms0 = &track.p3d_ctx.atoms0;
@@ -1011,13 +996,16 @@ fn classify_tm_helix_domain_context(
     let Some(span_i) = cache.tm_spans.get(tm_idx) else {
         return TmHelixDomainContext::None;
     };
-    let tm_span = [span_i.span.start_1based(), span_i.span.end_1based()];
+    let tm_span = span_i.span;
     let is_buried_3d =
         cache.resolved_env(tm_idx) == TmSpan3dEnvironment::BuriedInHydrophilicGlobularShell;
     for dom in &pre_domak_pdom.spans {
-        let [p_s, p_e] = dom.span;
-        let p_len = p_e.saturating_sub(p_s).saturating_add(1);
-        if p_len < 120 || tm_span[0] < p_s.saturating_add(25) || tm_span[1].saturating_add(25) > p_e
+        let p_s = dom.span.start_1based();
+        let p_e = dom.span.end_1based();
+        let p_len = dom.span.len_u16();
+        if p_len < 120
+            || tm_span.start_1based() < p_s.saturating_add(25)
+            || tm_span.end_1based().saturating_add(25) > p_e
         {
             continue;
         }
@@ -1054,7 +1042,7 @@ fn filter_globular_false_tm_spans_bayesian(
     intent: ConstructCompartmentIntent,
     effective_sp_override: SignalPeptideOverride,
     pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
-    rescued_spans: &[[u16; 2]],
+    rescued_spans: &[ConstructSpan1],
     spine: &PrecomputedChainSpine,
     crop: &mut SolubleCoreCropDto,
 ) -> bool {
@@ -1210,7 +1198,7 @@ pub(in crate::chain_eval) struct ChainLoopSidednessInput<'a> {
     pub(in crate::chain_eval) cargo_slice: PolypeptideSlice<'a>,
     pub(in crate::chain_eval) expressed_slice: PolypeptideSlice<'a>,
     pub(in crate::chain_eval) topology_spans: &'a [pvault_core::biophysics::TopologySpanDto],
-    pub(in crate::chain_eval) rescued_tm_spans: &'a [[u16; 2]],
+    pub(in crate::chain_eval) rescued_tm_spans: &'a [ConstructSpan1],
     pub(in crate::chain_eval) resolved_sp: crate::chain_eval::biology::ResolvedSignalPeptide,
     pub(in crate::chain_eval) expressed_sp_override: SignalPeptideOverride,
     pub(in crate::chain_eval) cargo_sp_end0: usize,
@@ -1369,7 +1357,7 @@ pub(in crate::chain_eval) fn evaluate_chain_tm_loop_sidedness_posteriors(
 pub(in crate::chain_eval) fn evaluate_strongest_retained_tm_helix_posterior(
     residues: &[Residue],
     topology_spans: &[pvault_core::biophysics::TopologySpanDto],
-    rescued_tm_spans: &[[u16; 2]],
+    rescued_tm_spans: &[ConstructSpan1],
     pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
     spine: &PrecomputedChainSpine,
 ) -> Option<pvault_core::biophysics::TmHelixPosterior> {
@@ -1425,7 +1413,7 @@ pub(crate) fn apply_3d_tm_corroboration_and_globular_filter(
     spine: &PrecomputedChainSpine,
     crop: &mut SolubleCoreCropDto,
     bio: &mut BiophysicsSummaryDto,
-) -> Vec<[u16; 2]> {
+) -> Vec<ConstructSpan1> {
     let (corroborated_3d, rescued_spans) = corroborate_crop_tm_spans_with_spine_3d(
         construct_slice,
         intent,
@@ -1503,7 +1491,7 @@ mod commit6_bayesian_tm_tests {
     fn cyp3a4_marginal_internal_helix_inside_pf00067_pruned_while_n_anchor_and_gpcr_preserved() {
         let pdom_cyp = PreDomakPdomResult {
             spans: vec![LabeledDomainSpan {
-                span: [38, 493],
+                span: ConstructSpan1::from_raw_1based(38, 493).expect("span"),
                 family_name: Some("PF00067".to_owned()),
             }],
             sea_spans: Vec::new(),
@@ -1546,7 +1534,7 @@ mod commit6_bayesian_tm_tests {
         // Multi-pass 7TM GPCR Pfam (`PF00001` with >=2 strong TMs inside) MUST NOT be labeled globular
         let pdom_gpcr = PreDomakPdomResult {
             spans: vec![LabeledDomainSpan {
-                span: [35, 340],
+                span: ConstructSpan1::from_raw_1based(35, 340).expect("span"),
                 family_name: Some("PF00001".to_owned()),
             }],
             sea_spans: Vec::new(),
@@ -1616,7 +1604,7 @@ mod commit6_bayesian_tm_tests {
                 cargo_slice: PolypeptideSlice::full_length(&gpcr),
                 expressed_slice: PolypeptideSlice::full_length(&gpcr),
                 topology_spans: &gpcr_tms,
-                rescued_tm_spans: &[[307, 328]],
+                rescued_tm_spans: &[ConstructSpan1::from_raw_1based(307, 328).expect("span")],
                 resolved_sp: ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted),
                 expressed_sp_override: SignalPeptideOverride::Predicted,
                 cargo_sp_end0: 0,
@@ -1780,13 +1768,15 @@ mod commit6_bayesian_tm_tests {
         spine.pre_resolved_3d = Some(Arc::new(p3d));
         spine.core.projection = Some(proj);
 
+        let sp_dom = ConstructSpan1::from_raw_1based(10, 210).expect("span");
+        let sp_tm = ConstructSpan1::from_raw_1based(80, 100).expect("span");
         assert!(
-            !pdom_span_is_modeled_globular_3d([10, 210], [80, 100], &spine),
+            !pdom_span_is_modeled_globular_3d(sp_dom, sp_tm, &spine),
             "NaN Cα template must never count as modeled 3D globular context"
         );
         let pdom = PreDomakPdomResult {
             spans: vec![LabeledDomainSpan {
-                span: [10, 210],
+                span: sp_dom,
                 family_name: Some("PF99999".to_owned()),
             }],
             sea_spans: Vec::new(),

@@ -1188,16 +1188,13 @@ fn bench_epistasis_batch(c: &mut Criterion) {
     group.bench_function("batch_eval_128x735aa_aav2_indels_wt_eq_centroid", |b| {
         let opts = BatchEvalOptions {
             parent_policy: BatchParentPolicy::ForcedVariantParent(&parent_eq),
-            reference_envelope: None,
-            mpnn_context: None,
-            indel_3d_context: None,
-            parent_folded_core_cols: None,
+            ..BatchEvalOptions::default()
         };
         b.iter(|| {
             let ranked = table_eq
                 .evaluate_construct_batch_with_options(black_box(&batch_eq), opts)
                 .expect("batch eval");
-            black_box(ranked.len())
+            black_box(ranked.entries.len())
         });
     });
 
@@ -1205,16 +1202,13 @@ fn bench_epistasis_batch(c: &mut Criterion) {
     group.bench_function("batch_eval_128x735aa_aav2_indels_wt_ne_centroid", |b| {
         let opts = BatchEvalOptions {
             parent_policy: BatchParentPolicy::ForcedVariantParent(&parent_ne),
-            reference_envelope: None,
-            mpnn_context: None,
-            indel_3d_context: None,
-            parent_folded_core_cols: None,
+            ..BatchEvalOptions::default()
         };
         b.iter(|| {
             let ranked = table_ne
                 .evaluate_construct_batch_with_options(black_box(&batch_ne), opts)
                 .expect("batch eval");
-            black_box(ranked.len())
+            black_box(ranked.entries.len())
         });
     });
 

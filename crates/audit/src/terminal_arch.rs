@@ -14,14 +14,15 @@
 use crate::chain_eval::{
     ChainAuditExecutionMode, ChainTopologyClass, CropDecision, ResolvedSignalPeptide,
 };
-use crate::diagnostics::{AuditDiagnosticCode, SliceKind};
+use crate::diagnostics::{AuditIssueCode, AuditPassCode, SliceKind};
 use crate::dto::{
-    AuditPolicyContext, ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind,
+    AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainViabilityDto, CheckEmission,
+    DiagnosticAction,
 };
 use pvault_core::biophysics::{
     BlockedProteaseSiteDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    ConstructDiagnosticSeverity, DetectedTerminalTagDto, EffectiveExpressionHost,
-    SignalPeptideProvenance, TagTerminus, TerminalTagKind, TopologySpanKind,
+    DetectedTerminalTagDto, EffectiveExpressionHost, SignalPeptideProvenance, TagTerminus,
+    TerminalTagKind, TopologySpanKind,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
 
@@ -115,13 +116,26 @@ impl<'a> TerminalArchitecture<'a> {
         )
     }
 
+    /// Returns `true` iff this chain emits `MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE` under the active
+    /// expression intent, suppressing a contradictory `RETAINED_AFFINITY_TAG_DETECTED` pass
+    /// (`INV-AUDIT-STAGE-SSOT-4`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn suppresses_retained_tag_pass(&self) -> bool {
+        self.is_misordered_behind_tag()
+            && matches!(
+                self.policy.intent,
+                ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+            )
+    }
+
     /// Emits `BLOCKED_PROTEASE_CLEAVAGE_SITE` (`Warning`) for every un-superseded `P1' == Pro`
     /// or non-canonical HRV-3C `LEVLFQ|XP` (`P1' != Gly`, `P2' == Pro`) blocked terminal protease
     /// site (`P1-4`, `INV-HRV3C-NONCANONICAL-P1P2-BLOCK-5`).
     pub(crate) fn append_blocked_protease_diagnostics(
         &self,
         chain: &ChainViabilityDto,
-        out: &mut Vec<ConstructDiagnosticItemDto>,
+        out: &mut Vec<CheckEmission>,
     ) {
         if self.execution_mode.is_short_circuit() || self.blocked_protease_sites.is_empty() {
             return;
@@ -158,17 +172,17 @@ impl<'a> TerminalArchitecture<'a> {
                     ),
                 )
             };
-            out.push(
-                ConstructDiagnosticItemDto::for_chain(
-                    chain,
-                    ConstructDiagnosticSeverity::Warning,
+            out.push(CheckEmission::Issue(
+                AuditIssueDto::for_chain(
+                    chain.chain_id,
+                    AuditIssueSeverity::Warning,
                     ConstructDiagnosticCategory::CleavageAndTermini,
                     Some(site.motif_span),
-                    AuditDiagnosticCode::BlockedProteaseCleavageSite,
+                    AuditIssueCode::BlockedProteaseCleavageSite,
                     message,
                 )
                 .with_remediation(remediation),
-            );
+            ));
         }
     }
 
@@ -179,7 +193,7 @@ impl<'a> TerminalArchitecture<'a> {
         chain: &ChainViabilityDto,
         crop_decision: &CropDecision,
         sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
-        out: &mut Vec<ConstructDiagnosticItemDto>,
+        out: &mut Vec<CheckEmission>,
     ) {
         if self.execution_mode.is_short_circuit() {
             return;
@@ -229,7 +243,7 @@ impl<'a> TerminalArchitecture<'a> {
         chain: &ChainViabilityDto,
         crop_decision: &CropDecision,
         sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
-        out: &mut Vec<ConstructDiagnosticItemDto>,
+        out: &mut Vec<CheckEmission>,
     ) {
         if self.policy.intent != ConstructCompartmentIntent::Secreted
             || !self.execution_mode.is_valid_protein()
@@ -285,12 +299,12 @@ impl<'a> TerminalArchitecture<'a> {
                 "No N-terminal secretory signal peptide detected under Secreted intent; if expressing a mature secreted insert (e.g., scFv, nanobody, or ectodomain), ensure the expression vector supplies an exogenous secretory leader (e.g., {leader_examples})."
             )
         };
-        let mut item = ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Info,
+        let mut item = AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Info,
             ConstructDiagnosticCategory::TopologyAndIntent,
             None,
-            AuditDiagnosticCode::MissingSignalPeptideInSecreted,
+            AuditIssueCode::MissingSignalPeptideInSecreted,
             note,
         )
         .with_remediation(host_remediation);
@@ -299,7 +313,7 @@ impl<'a> TerminalArchitecture<'a> {
                 pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, true),
             );
         }
-        out.push(item);
+        out.push(CheckEmission::Issue(item));
     }
 }
 
@@ -374,7 +388,7 @@ fn emit_native_leading_sp_diagnostic(
     topology: ChainTopologyClass,
     sp_span: ConstructSpan1,
     sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let sp_end_u16 = sp_span.end_1based();
     let next_start = sp_end_u16.saturating_add(1);
@@ -382,38 +396,31 @@ fn emit_native_leading_sp_diagnostic(
     match intent {
         ConstructCompartmentIntent::Cytosolic => {
             let remediation = build_cytosolic_sp_remediation(chain, topology, next_start, end_pos);
-            let mut item = ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Warning,
+            let mut item = AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::TopologyAndIntent,
                 Some(sp_span),
-                AuditDiagnosticCode::SignalPeptideInCytosolic,
+                AuditIssueCode::SignalPeptideInCytosolic,
                 format!(
                     "Cleavable N-terminal signal peptide (1..{sp_end_u16}) retained under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
                 ),
             )
             .with_remediation(remediation)
-            .with_action(
-                DiagnosticActionKind::StripSignal,
-                format!("{next_start}:{end_pos}"),
+            .with_opt_typed_action(
+                ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal),
             );
             if let Some(post) = sp_posterior {
                 item = item.with_calibrated_evidence(
                     pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
                 );
             }
-            out.push(item);
+            out.push(CheckEmission::Issue(item));
         }
         ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
-            out.push(ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Pass,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                Some(sp_span),
-                AuditDiagnosticCode::SignalPeptideDetected,
-                format!(
-                    "Cleavable N-terminal secretory signal peptide verified (1..{sp_end_u16}); mature polypeptide begins at residue {next_start}."
-                ),
+            out.push(CheckEmission::pass_chain(
+                chain.chain_id,
+                AuditPassCode::SignalPeptideDetected,
             ));
         }
     }
@@ -426,46 +433,45 @@ fn emit_misordered_sp_diagnostic(
     leading_tag_span: ConstructSpan1,
     sp_span: ConstructSpan1,
     sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let sp_start = sp_span.start_1based();
     let sp_end_u16 = sp_span.end_1based();
     let tag_end = leading_tag_span.end_1based();
     let next_start = sp_end_u16.saturating_add(1);
     let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+    let strip_action =
+        ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal);
     match intent {
         ConstructCompartmentIntent::Cytosolic => {
             let remediation = build_cytosolic_sp_remediation(chain, topology, next_start, end_pos);
-            let mut item = ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Warning,
+            let mut item = AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::TopologyAndIntent,
                 Some(sp_span),
-                AuditDiagnosticCode::SignalPeptideInCytosolic,
+                AuditIssueCode::SignalPeptideInCytosolic,
                 format!(
                     "Cleavable secretory signal peptide ({sp_start}..{sp_end_u16}) retained behind N-terminal tag cassette (1..{tag_end}) under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
                 ),
             )
             .with_remediation(remediation)
-            .with_action(
-                DiagnosticActionKind::StripSignal,
-                format!("{next_start}:{end_pos}"),
-            );
+            .with_opt_typed_action(strip_action);
             if let Some(post) = sp_posterior {
                 item = item.with_calibrated_evidence(
                     pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
                 );
             }
-            out.push(item);
+            out.push(CheckEmission::Issue(item));
         }
         ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
             let leader_span = ConstructSpan1::from_raw_1based(1, sp_end_u16);
-            let mut item = ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Warning,
+            let mut item = AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::TopologyAndIntent,
                 leader_span,
-                AuditDiagnosticCode::MisorderedTagBeforeSignalPeptide,
+                AuditIssueCode::MisorderedTagBeforeSignalPeptide,
                 format!(
                     "N-terminal tag/fusion cassette (1..{tag_end}) precedes secretory signal peptide ({sp_start}..{sp_end_u16}); hydrophilic tags upstream of an ER/periplasmic leader impair SRP/Sec61 translocation or are cleaved off by Signal Peptidase I."
                 ),
@@ -473,16 +479,13 @@ fn emit_misordered_sp_diagnostic(
             .with_remediation(format!(
                 "Place the secretory signal peptide ({sp_start}..{sp_end_u16}) flush at residue 1 ahead of the affinity tag (SP-Tag-Target) or strip 1..={sp_end_u16} ({next_start}..={end_pos}) and supply an exogenous vector leader."
             ))
-            .with_action(
-                DiagnosticActionKind::StripSignal,
-                format!("{next_start}:{end_pos}"),
-            );
+            .with_opt_typed_action(strip_action);
             if let Some(post) = sp_posterior {
                 item = item.with_calibrated_evidence(
                     pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
                 );
             }
-            out.push(item);
+            out.push(CheckEmission::Issue(item));
         }
     }
 }

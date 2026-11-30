@@ -1,24 +1,23 @@
 //! 3D Surface/Cysteine/Electrostatic, Evolutionary Conservation, & PDB Novelty Diagnostic Builders
 //! (`pvault_query::service::audit::diagnostics::surface_and_evolution`).
 
-use super::{AuditDiagnosticCode, AuditedSlice, make_chain_pass_diagnostic};
+use super::{AuditIssueCode, AuditPassCode, AuditSkippedCode, AuditedSlice};
 use crate::chain_eval::{
     ChainAuditExecutionMode, ChainBiologyClass, CladeEvalOutcome, DeepCladeEvidence,
     DomainCompleteness, FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage,
     MonomericSecretedCysGuardReason, ProtectedMonomericSecretedCys, RescueTrackOutcome,
-    ShallowCladeReason, SurfaceCysEval, UnmodeledSecretedCysGuard,
+    ShallowCladeReason, Structural3dRegime, SurfaceCysEval, UnmodeledSecretedCysGuard,
 };
 use crate::dto::{
-    AuditPolicyContext, ChainSurfaceAuditDto, ChainViabilityDto, ConstructColumnViolationDto,
-    ConstructDefectKind, ConstructDiagnosticItemDto, ConstructNoveltyStatus, DiagnosticActionKind,
-    SharedPdbAssemblyDto,
+    AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainSurfaceAuditDto, ChainViabilityDto,
+    CheckEmission, ConstructColumnViolationDto, ConstructDefectKind, ConstructNoveltyStatus,
+    DiagnosticAction, SharedPdbAssemblyDto,
 };
 use crate::rescue::{MIN_PROSS_MSA_NEFF, ProssRescueAbstention, SerpRescueAbstention};
 use crate::surface_and_rescue::CLADE_MIN_NEFF;
 use crate::{DisulfideClass, classify_disulfide_pair};
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    EffectiveExpressionHost,
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, EffectiveExpressionHost,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1, StructureSource};
 use pvault_query::reader::ViolationSeverityTier;
@@ -26,7 +25,7 @@ use pvault_query::reader::ViolationSeverityTier;
 fn append_truncated_globular_domain_diagnostic(
     chain: &ChainViabilityDto,
     domain_completeness: DomainCompleteness,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     if let DomainCompleteness::TruncatedFold {
         broken_native_contacts,
@@ -34,13 +33,13 @@ fn append_truncated_globular_domain_diagnostic(
         aligned_domain_cov_pct,
     } = domain_completeness
     {
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Warning,
+        out.push(CheckEmission::Issue(
+            AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
                 None,
-                AuditDiagnosticCode::TruncatedGlobularDomain,
+                AuditIssueCode::TruncatedGlobularDomain,
                 format!(
                     "Construct truncates a contiguous 3D globular domain ({aligned_domain_cov_pct}% domain coverage, severing {broken_native_contacts}/{native_intra_contacts} native Cα <= 8.0 Å intra-domain core contacts; Siddiqui & Barton 1995 DOMAK SV < 50.0)."
                 ),
@@ -48,13 +47,13 @@ fn append_truncated_globular_domain_diagnostic(
             .with_remediation(
                 "Extend construct termini to encompass the full intact globular domain boundary rather than bisecting its hydrophobic core.",
             ),
-        );
+        ));
     }
 }
 
 pub(super) fn append_chain_surface_and_cys_diagnostics(
     slice: &AuditedSlice<'_>,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let chain = slice.chain;
     append_truncated_globular_domain_diagnostic(chain, slice.domain_completeness, out);
@@ -65,6 +64,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
                 slice.surface_cys_eval,
                 slice.policy,
                 slice.biology,
+                slice.structural_regime,
                 slice.post_sp_cys_count,
                 out,
             );
@@ -72,21 +72,15 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         }
         SurfaceCysEval::Skipped => {}
     }
-    out.push(ConstructDiagnosticItemDto::for_chain(
-        chain,
-        ConstructDiagnosticSeverity::Skipped,
-        ConstructDiagnosticCategory::SurfaceAndDisulfide,
-        None,
-        AuditDiagnosticCode::Surface3dSkipped,
-        "No linked .p3d 3D structure with sufficient coverage (>= 50% and >= 30 aa, or >= 90% coverage / >= 80% identity / >= 15 aa for experimental PDB templates) resolved for this chain; 3D cysteine redox and disulfide geometry checks skipped.".to_owned(),
+    out.push(CheckEmission::skipped_chain(
+        chain.chain_id,
+        AuditSkippedCode::Surface3dSkipped,
+        "No linked .p3d 3D structure with sufficient coverage (>= 50% and >= 30 aa, or >= 90% coverage / >= 80% identity / >= 15 aa for experimental PDB templates) resolved for this chain; 3D cysteine redox and disulfide geometry checks skipped.",
     ));
     append_1d_cysteine_fallback_diagnostics(slice, out);
 }
 
-fn append_1d_cysteine_fallback_diagnostics(
-    slice: &AuditedSlice<'_>,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
-) {
+fn append_1d_cysteine_fallback_diagnostics(slice: &AuditedSlice<'_>, out: &mut Vec<CheckEmission>) {
     let chain = slice.chain;
     let policy = slice.policy;
     let intent = policy.intent;
@@ -121,25 +115,25 @@ fn append_1d_cysteine_fallback_diagnostics(
                 rem.to_owned(),
             )
         };
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Info,
+        out.push(CheckEmission::Issue(
+            AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Info,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
                 None,
-                AuditDiagnosticCode::CysteineRedoxRisk,
+                AuditIssueCode::CysteineRedoxRisk,
                 message,
             )
             .with_remediation(remediation),
-        );
+        ));
     } else if post_sp_cys_count % 2 == 1 && intent == ConstructCompartmentIntent::Secreted {
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Warning,
+        out.push(CheckEmission::Issue(
+            AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
                 None,
-                AuditDiagnosticCode::OddCysteineCountSecreted,
+                AuditIssueCode::OddCysteineCountSecreted,
                 format!(
                     "Odd mature cysteine count ({post_sp_cys_count} Cys) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
                 ),
@@ -147,22 +141,11 @@ fn append_1d_cysteine_fallback_diagnostics(
             .with_remediation(
                 "Identify and mutate the unpaired free cysteine to Ser/Ala to prevent intermolecular dimerization.",
             ),
-        );
-    } else if super::LowComplexityEntropyEvidence::resolve(chain, slice.one_d_ctx).is_none() {
-        let effective_cys = if intent == ConstructCompartmentIntent::Secreted {
-            post_sp_cys_count
-        } else {
-            chain.cys_count
-        };
-        out.push(make_chain_pass_diagnostic(
-            chain,
-            ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            None,
-            AuditDiagnosticCode::Cysteine1dCountPass,
-            format!(
-                "1D cysteine count ({effective_cys} Cys) is compatible with {} expression intent.",
-                intent.as_str()
-            ),
+        ));
+    } else if slice.biology.complexity.is_normal() {
+        out.push(CheckEmission::pass_chain(
+            chain.chain_id,
+            AuditPassCode::Cysteine1dCountPass,
         ));
     }
 }
@@ -241,7 +224,7 @@ fn append_disulfide_in_cytosolic_diagnostic(
     surf: Option<&ChainSurfaceAuditDto>,
     flavoprotein_cxxxxc_pairs: &[[ConstructPos1; 2]],
     (structural_ss, interchain_ss_cys): (usize, usize),
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let all_pairs = surf.map_or(&[][..], |s| s.disulfide_pairs.as_slice());
     let structural_pairs: Vec<&pvault_3d::DisulfideCysPairDto> = all_pairs
@@ -299,7 +282,9 @@ fn append_disulfide_in_cytosolic_diagnostic(
             } else {
                 "Switch compartment intent to Membrane (oxidizing eukaryotic membrane expression in detergent/nanodisc) rather than reducing cytoplasm."
             },
-            Some((DiagnosticActionKind::SwitchIntent, "membrane")),
+            Some(DiagnosticAction::SwitchIntent(
+                ConstructCompartmentIntent::Membrane,
+            )),
         ),
         DisulfideCytosolicActionPolicy::SuppressActionMembraneOrOmp => (
             if is_ecoli {
@@ -323,93 +308,28 @@ fn append_disulfide_in_cytosolic_diagnostic(
             } else {
                 "Switch compartment intent to Secreted (oxidizing ER lumen with PDI/Ero1 disulfide catalysis) rather than reducing cytoplasm."
             },
-            Some((DiagnosticActionKind::SwitchIntent, "secreted")),
+            Some(DiagnosticAction::SwitchIntent(
+                ConstructCompartmentIntent::Secreted,
+            )),
         ),
     };
-    let mut item = ConstructDiagnosticItemDto::for_chain(
-        chain,
-        ConstructDiagnosticSeverity::Warning,
+    let item = AuditIssueDto::for_chain(
+        chain.chain_id,
+        AuditIssueSeverity::Warning,
         ConstructDiagnosticCategory::SurfaceAndDisulfide,
         span,
-        AuditDiagnosticCode::DisulfideInCytosolic,
+        AuditIssueCode::DisulfideInCytosolic,
         message,
     )
-    .with_remediation(remediation);
-    if let Some((kind, payload)) = action {
-        item = item.with_action(kind, payload);
-    }
-    out.push(item);
-}
-
-fn format_catalytic_redox_note(
-    surf: Option<&ChainSurfaceAuditDto>,
-    catalytic_cxxc_count: u16,
-    catalytic_flavoprotein_cxxxxc_count: u16,
-    flavoprotein_cxxxxc_pairs: &[[ConstructPos1; 2]],
-    policy: AuditPolicyContext,
-) -> String {
-    if policy.intent != ConstructCompartmentIntent::Cytosolic
-        || (catalytic_cxxc_count == 0 && catalytic_flavoprotein_cxxxxc_count == 0)
-    {
-        return String::new();
-    }
-    let oxidizing_target = if policy.effective_host.is_ecoli() {
-        "periplasm/SHuffle"
-    } else {
-        "oxidizing ER"
-    };
-    let mut note = String::new();
-    if catalytic_cxxc_count > 0 {
-        let pairs_preview = surf
-            .map(|s| {
-                s.disulfide_pairs
-                    .iter()
-                    .filter(|p| {
-                        classify_disulfide_pair(p.res_i_1based.get(), p.res_j_1based.get())
-                            == DisulfideClass::CatalyticVicinalCxxC
-                    })
-                    .map(|p| format!("Cys{}-Cys{}", p.res_i_1based, p.res_j_1based))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        let detail = if pairs_preview.is_empty() {
-            String::new()
-        } else {
-            format!(" [{pairs_preview}]")
-        };
-        let _ = std::fmt::Write::write_fmt(
-            &mut note,
-            format_args!(
-                "; {catalytic_cxxc_count} vicinal catalytic CxxC active-site redox dithiol(s){detail} exempt from cytosolic oxidizing-compartment warning (cycles reversibly in cytosolic redox enzymes without requiring {oxidizing_target})"
-            ),
-        );
-    }
-    if catalytic_flavoprotein_cxxxxc_count > 0 {
-        let pairs_preview = flavoprotein_cxxxxc_pairs
-            .iter()
-            .map(|&[i, j]| format!("Cys{i}-Cys{j}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let detail = if pairs_preview.is_empty() {
-            String::new()
-        } else {
-            format!(" [{pairs_preview}]")
-        };
-        let _ = std::fmt::Write::write_fmt(
-            &mut note,
-            format_args!(
-                "; {catalytic_flavoprotein_cxxxxc_count} flavoprotein oxidoreductase catalytic C-x(4)-C active-site redox dithiol(s){detail} exempt from cytosolic oxidizing-compartment warning (cycles reversibly via FAD/NAD(P) in reducing cytoplasm without requiring {oxidizing_target}; Pai & Schulz 1983 / Argyrou & Blanchard 2004)"
-            ),
-        );
-    }
-    note
+    .with_remediation(remediation)
+    .with_opt_typed_action(action);
+    out.push(CheckEmission::Issue(item));
 }
 
 fn append_multidomain_composite_projection_info(
     chain: &ChainViabilityDto,
     surf: Option<&ChainSurfaceAuditDto>,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let Some(surf) = surf.filter(|s| s.projected_domains.len() >= 2) else {
         return;
@@ -429,17 +349,17 @@ fn append_multidomain_composite_projection_info(
         })
         .collect::<Vec<_>>()
         .join("; ");
-    out.push(ConstructDiagnosticItemDto::for_chain(
-        chain,
-        ConstructDiagnosticSeverity::Info,
+    out.push(CheckEmission::Issue(AuditIssueDto::for_chain(
+        chain.chain_id,
+        AuditIssueSeverity::Info,
         ConstructDiagnosticCategory::SurfaceAndDisulfide,
         None,
-        AuditDiagnosticCode::MultidomainComposite3dProjection,
+        AuditIssueCode::MultidomainComposite3dProjection,
         format!(
             "Composite per-domain 3D projection evaluated {} independent domain templates ({summary}); cross-domain linker orientation and inter-domain 3D contacts are unmodeled.",
             surf.projected_domains.len()
         ),
-    ));
+    )));
 }
 
 #[derive(Copy, Clone)]
@@ -457,7 +377,7 @@ fn append_unmodeled_odd_cys_secreted_diagnostic(
     intent: ConstructCompartmentIntent,
     post_sp_cys_count: u16,
     unmodeled_guard: UnmodeledSecretedCysGuard,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) -> bool {
     if intent != ConstructCompartmentIntent::Secreted {
         return false;
@@ -481,31 +401,31 @@ fn append_unmodeled_odd_cys_secreted_diagnostic(
     }
     let (severity, message, remediation) = match unmodeled_guard {
         UnmodeledSecretedCysGuard::MonomericIgOrUnmodeledLoop => (
-            ConstructDiagnosticSeverity::Info,
+            AuditIssueSeverity::Info,
             format!(
                 "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled monomeric loop or Ig-constant/hinge region) under Secreted intent; quaternary partner pairing is not resolved on a monomeric template."
             ),
             "Verify interchain disulfide pairing or flexible-loop thiol status on a quaternary co-complex model (or non-reducing intact-mass LC-MS) before mutating any unmodeled cysteine.",
         ),
         UnmodeledSecretedCysGuard::None => (
-            ConstructDiagnosticSeverity::Warning,
+            AuditIssueSeverity::Warning,
             format!(
                 "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled region(s)) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
             ),
             "Identify and mutate the unpaired free cysteine to Ser/Ala to prevent intermolecular dimerization.",
         ),
     };
-    out.push(
-        ConstructDiagnosticItemDto::for_chain(
-            chain,
+    out.push(CheckEmission::Issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
             severity,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
             None,
-            AuditDiagnosticCode::OddCysteineCountSecreted,
+            AuditIssueCode::OddCysteineCountSecreted,
             message,
         )
         .with_remediation(remediation),
-    );
+    ));
     true
 }
 
@@ -545,7 +465,7 @@ fn format_protected_only_exposed_cys_copy(
     counts: SurfaceCysCounts,
     metal_clause: &str,
     intent: ConstructCompartmentIntent,
-) -> (ConstructDiagnosticSeverity, String, String) {
+) -> (AuditIssueSeverity, String, String) {
     let protected_preview = format_pos_list_preview(protected_positions);
     let truncated_overflow = counts
         .exposed_free_total
@@ -562,9 +482,9 @@ fn format_protected_only_exposed_cys_copy(
         .all(|p| p.reason == MonomericSecretedCysGuardReason::IgGCoreHingeSingleCopy);
     if all_single_copy_hinge {
         let sev = if intent == ConstructCompartmentIntent::Secreted {
-            ConstructDiagnosticSeverity::Warning
+            AuditIssueSeverity::Warning
         } else {
-            ConstructDiagnosticSeverity::Info
+            AuditIssueSeverity::Info
         };
         return (
             sev,
@@ -577,7 +497,7 @@ fn format_protected_only_exposed_cys_copy(
     }
     let reason_desc = describe_monomeric_cys_guard_reasons(protected);
     (
-        ConstructDiagnosticSeverity::Info,
+        AuditIssueSeverity::Info,
         format!(
             "{} solvent-exposed {reason_desc} cysteine(s) detected on a monomeric 3D template [{protected_preview}]{overflow_note} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys); interchain disulfide partners or flexible loop conformations are unmodeled on a single-chain template.",
             counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
@@ -594,7 +514,7 @@ fn format_mixed_exposed_cys_copy(
     preview_clause: &str,
     metal_clause: &str,
     intent: ConstructCompartmentIntent,
-) -> (ConstructDiagnosticSeverity, String, String) {
+) -> (AuditIssueSeverity, String, String) {
     let protected_preview = format_pos_list_preview(protected_positions);
     let non_protected_count = counts
         .exposed_free_total
@@ -606,9 +526,9 @@ fn format_mixed_exposed_cys_copy(
         .collect::<Vec<_>>()
         .join(", ");
     let sev = if intent == ConstructCompartmentIntent::Secreted {
-        ConstructDiagnosticSeverity::Warning
+        AuditIssueSeverity::Warning
     } else {
-        ConstructDiagnosticSeverity::Info
+        AuditIssueSeverity::Info
     };
     let all_single_copy_hinge = protected
         .iter()
@@ -668,7 +588,7 @@ fn append_exposed_free_cys_diagnostic(
     protected_monomeric_secreted_cys: &[ProtectedMonomericSecretedCys],
     counts: SurfaceCysCounts,
     intent: ConstructCompartmentIntent,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) -> bool {
     if counts.exposed_free_total == 0 {
         return false;
@@ -712,7 +632,7 @@ fn append_exposed_free_cys_diagnostic(
         )
     } else if intent == ConstructCompartmentIntent::Secreted {
         (
-            ConstructDiagnosticSeverity::Warning,
+            AuditIssueSeverity::Warning,
             format!(
                 "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
                 counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
@@ -721,7 +641,7 @@ fn append_exposed_free_cys_diagnostic(
         )
     } else {
         (
-            ConstructDiagnosticSeverity::Info,
+            AuditIssueSeverity::Info,
             format!(
                 "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
                 counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
@@ -730,37 +650,37 @@ fn append_exposed_free_cys_diagnostic(
                 .to_owned(),
         )
     };
-    out.push(
-        ConstructDiagnosticItemDto::for_chain(
-            chain,
+    out.push(CheckEmission::Issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
             severity,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
             span,
-            AuditDiagnosticCode::ExposedFreeCysteine3d,
+            AuditIssueCode::ExposedFreeCysteine3d,
             message,
         )
         .with_remediation(remediation),
-    );
+    ));
     true
 }
 
 fn append_putative_lowres_conserved_disulfide_diagnostics(
     chain: &ChainViabilityDto,
     putative_pairs: &[crate::surface_and_rescue::PutativeConservedDisulfidePair],
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) -> bool {
     if putative_pairs.is_empty() {
         return false;
     }
     for &pair in putative_pairs {
         let span = ConstructSpan1::try_new(pair.res_i_1based, pair.res_j_1based);
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Info,
+        out.push(CheckEmission::Issue(
+            AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Info,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
                 span,
-                AuditDiagnosticCode::PutativeConservedDisulfideLowres,
+                AuditIssueCode::PutativeConservedDisulfideLowres,
                 format!(
                     "Conserved Cys pair Cys{}-Cys{} sits at disulfide-compatible spacing (Cα–Cα = {:.1} Å, Cβ–Cβ = {:.1} Å) in a lower-resolution/homolog template; likely a native intrachain disulfide (not fabricated into covalent disulfide_pairs).",
                     pair.res_i_1based, pair.res_j_1based, pair.ca_dist_a, pair.cb_dist_a,
@@ -770,72 +690,47 @@ fn append_putative_lowres_conserved_disulfide_diagnostics(
                 "Conserved Cys pair (Cys{}-Cys{}) sits at disulfide-compatible spacing (Cα–Cα = {:.1} Å) in a lower-resolution/homolog template; likely a native intrachain disulfide — verify against a higher-resolution structure rather than mutating to Ser/Ala.",
                 pair.res_i_1based, pair.res_j_1based, pair.ca_dist_a,
             )),
-        );
+        ));
     }
     true
-}
-
-struct Surface3dPassMeta<'a> {
-    catalytic_cxxc_pairs_count: u16,
-    catalytic_flavoprotein_cxxxxc_pairs_count: u16,
-    flavoprotein_cxxxxc_pairs: &'a [[ConstructPos1; 2]],
-    suppressed_exposed_free_cys_count: u16,
-    interchain_disulfide_coverage: InterchainDisulfideCoverage,
 }
 
 fn append_surface_3d_pass_or_multimer_skipped(
     chain: &ChainViabilityDto,
     counts: SurfaceCysCounts,
-    meta: &Surface3dPassMeta<'_>,
-    policy: AuditPolicyContext,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    suppressed_exposed_free_cys_count: u16,
+    interchain_disulfide_coverage: InterchainDisulfideCoverage,
+    structural_regime: Structural3dRegime,
+    out: &mut Vec<CheckEmission>,
 ) {
     let metal_note = if counts.metal_coordinated_cys > 0 {
         format!(", {} metal-coordinated Cys", counts.metal_coordinated_cys)
     } else {
         String::new()
     };
-    let exposed_summary = if meta.suppressed_exposed_free_cys_count > 0 {
+    let exposed_summary = if suppressed_exposed_free_cys_count > 0 {
         format!(
-            "0 actionable exposed free Cys; {} membrane/intent-suppressed exposed free Cys",
-            meta.suppressed_exposed_free_cys_count
+            "0 actionable exposed free Cys; {suppressed_exposed_free_cys_count} membrane/intent-suppressed exposed free Cys"
         )
     } else {
         "0 exposed free Cys".to_owned()
     };
-    if meta.interchain_disulfide_coverage
-        == InterchainDisulfideCoverage::MultimerNoCoComplexTemplate
+    if interchain_disulfide_coverage == InterchainDisulfideCoverage::MultimerNoCoComplexTemplate
         && counts.disulfide_pairs_total == 0
         && counts.interchain_disulfide_cys == 0
     {
-        out.push(ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            None,
-            AuditDiagnosticCode::Surface3dSkipped,
+        out.push(CheckEmission::skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::Surface3dSkipped,
             format!(
                 "Inter-chain 3D disulfide check skipped: multimer partner chains lack a shared 3D co-complex template (intra-chain 3D check observed {exposed_summary}, 0 intra-chain disulfide pair(s){metal_note}, {} buried free Cys; inter-chain disulfides unverified).",
                 counts.buried_free
             ),
         ));
-    } else {
-        let catalytic_note = format_catalytic_redox_note(
-            chain.surface_audit.as_ref(),
-            meta.catalytic_cxxc_pairs_count,
-            meta.catalytic_flavoprotein_cxxxxc_pairs_count,
-            meta.flavoprotein_cxxxxc_pairs,
-            policy,
-        );
-        out.push(make_chain_pass_diagnostic(
-            chain,
-            ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            None,
-            AuditDiagnosticCode::Surface3dAndCysPass,
-            format!(
-                "3D cysteine redox and disulfide geometry check passed ({exposed_summary}, {} disulfide pair(s){metal_note}, {} buried free Cys{catalytic_note}).",
-                counts.disulfide_pairs_total, counts.buried_free
-            ),
+    } else if structural_regime.is_intact_folded_with_surface() {
+        out.push(CheckEmission::pass_chain(
+            chain.chain_id,
+            AuditPassCode::Surface3dAndCysPass,
         ));
     }
 }
@@ -845,8 +740,9 @@ fn append_chain_3d_surface_diagnostics(
     surface_cys_eval: &SurfaceCysEval,
     policy: AuditPolicyContext,
     biology: ChainBiologyClass,
+    structural_regime: Structural3dRegime,
     post_sp_cys_count: u16,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let intent = policy.intent;
     let SurfaceCysEval::Audited {
@@ -859,14 +755,13 @@ fn append_chain_3d_surface_diagnostics(
         unmodeled_secreted_cys_guard,
         disulfide_pairs_total_count,
         structural_disulfide_pairs_count,
-        catalytic_cxxc_pairs_count,
-        catalytic_flavoprotein_cxxxxc_pairs_count,
         flavoprotein_cxxxxc_pairs,
         interchain_disulfide_cys_count,
         metal_coordinated_cys_count,
         buried_free_cys_count,
         disulfide_in_cytosolic_actionable,
         interchain_disulfide_coverage,
+        ..
     } = surface_cys_eval
     else {
         return;
@@ -928,15 +823,9 @@ fn append_chain_3d_surface_diagnostics(
         append_surface_3d_pass_or_multimer_skipped(
             chain,
             actionable_counts,
-            &Surface3dPassMeta {
-                catalytic_cxxc_pairs_count: *catalytic_cxxc_pairs_count,
-                catalytic_flavoprotein_cxxxxc_pairs_count:
-                    *catalytic_flavoprotein_cxxxxc_pairs_count,
-                flavoprotein_cxxxxc_pairs,
-                suppressed_exposed_free_cys_count: *suppressed_exposed_free_cys_count,
-                interchain_disulfide_coverage: *interchain_disulfide_coverage,
-            },
-            policy,
+            *suppressed_exposed_free_cys_count,
+            *interchain_disulfide_coverage,
+            structural_regime,
             out,
         );
     }
@@ -955,16 +844,17 @@ pub(crate) fn format_top_violation_detail(
         .domain_attribution
         .as_ref()
         .map_or_else(String::new, |d| format!(", domain {}", d.label));
+    let cons_ch = top_v.conserved_residue.to_char();
     let lead = match top_v.defect_kind {
         ConstructDefectKind::Substituted => {
-            let q_tok = match (&top_v.actual_residue, top_v.query_pos_1based) {
-                (Some(aa), Some(pos)) => format!("Query {aa}{pos}"),
+            let q_tok = match (top_v.actual_residue, top_v.query_pos_1based) {
+                (Some(aa), Some(pos)) => format!("Query {}{pos}", aa.to_char()),
                 (_, Some(pos)) => format!("Query aa {pos}"),
                 _ => "Query".to_owned(),
             };
             format!(
-                "{q_tok} != consensus '{}' (MSA col {}, H = {:.2} bits{cofactor_tag}{domain_tag})",
-                top_v.conserved_residue, top_v.centroid_col_1based, top_v.shannon_entropy_bits
+                "{q_tok} != consensus '{cons_ch}' (MSA col {}, H = {:.2} bits{cofactor_tag}{domain_tag})",
+                top_v.centroid_col_1based, top_v.shannon_entropy_bits
             )
         }
         ConstructDefectKind::Deleted => {
@@ -973,8 +863,8 @@ pub(crate) fn format_top_violation_detail(
                 |pos| format!("near Query aa {pos}"),
             );
             format!(
-                "Deleted consensus '{}' {q_loc} (MSA col {}, H = {:.2} bits{cofactor_tag}{domain_tag})",
-                top_v.conserved_residue, top_v.centroid_col_1based, top_v.shannon_entropy_bits
+                "Deleted consensus '{cons_ch}' {q_loc} (MSA col {}, H = {:.2} bits{cofactor_tag}{domain_tag})",
+                top_v.centroid_col_1based, top_v.shannon_entropy_bits
             )
         }
     };
@@ -1047,7 +937,7 @@ fn append_clade_violations_diagnostic(
     chain: &ChainViabilityDto,
     violations: &[ConstructColumnViolationDto],
     explicit_parent_active: bool,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let Some(top_v) = violations
         .iter()
@@ -1071,12 +961,12 @@ fn append_clade_violations_diagnostic(
     let subject = format_clade_violation_subject(violations.len(), sub_count, del_count, min_tier);
     let (sev, code, rem) = match min_tier {
         ViolationSeverityTier::UltraconservedError => (
-            ConstructDiagnosticSeverity::Error,
-            AuditDiagnosticCode::UltraconservedViolation,
+            AuditIssueSeverity::Error,
+            AuditIssueCode::UltraconservedViolation,
             if explicit_parent_active {
                 "Restore wild-type clade consensus residue(s) at ultraconserved / active-site / cofactor-contact positions or repair internal conserved domain deletion."
             } else {
-                "Restore wild-type clade consensus residue(s) at ultraconserved / active-site / cofactor-contact positions or repair internal conserved domain deletion (pass --parent for full parent-anchored ΔE scoring)."
+                "Restore wild-type clade consensus residue(s) at ultraconserved / active-site / cofactor-contact positions or repair internal conserved domain deletion (supply an explicit reference parent for full parent-anchored ΔE scoring)."
             },
         ),
         ViolationSeverityTier::ConservativeWarning => {
@@ -1086,21 +976,21 @@ fn append_clade_violations_diagnostic(
                 "Inspect conservative or moderate-entropy clade substitutions/deletions against the reference parent if consensus stability is required."
             };
             (
-                ConstructDiagnosticSeverity::Warning,
-                AuditDiagnosticCode::ConservedColumnViolation,
+                AuditIssueSeverity::Warning,
+                AuditIssueCode::ConservedColumnViolation,
                 warning_rem,
             )
         }
         ViolationSeverityTier::CladeDivergenceInfo => (
-            ConstructDiagnosticSeverity::Info,
-            AuditDiagnosticCode::ConservedCladeDivergenceInfo,
-            "Natural ortholog divergence relative to auto-matched homolog cluster consensus; pass an explicit reference parent (--parent) or cluster (--cluster-id) if auditing engineered point mutants.",
+            AuditIssueSeverity::Info,
+            AuditIssueCode::ConservedCladeDivergenceInfo,
+            "Natural ortholog divergence relative to auto-matched homolog cluster consensus; supply an explicit reference parent or cluster pin if auditing engineered point mutants.",
         ),
     };
     let detail = format_top_violation_detail(top_v, violations.len());
-    out.push(
-        ConstructDiagnosticItemDto::for_chain(
-            chain,
+    out.push(CheckEmission::Issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
             sev,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
             span,
@@ -1108,7 +998,7 @@ fn append_clade_violations_diagnostic(
             format!("{subject} detected ({detail})."),
         )
         .with_remediation(rem),
-    );
+    ));
 }
 
 #[derive(Copy, Clone)]
@@ -1124,12 +1014,12 @@ fn append_shallow_clade_diagnostics(
     chain: &ChainViabilityDto,
     vault_name: Option<&str>,
     info: ShallowCladeDiagInfo,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
-    let retry_suffix = if is_uniref30_vault(vault_name) {
+    let retry_suffix = if is_deep_homolog_vault(vault_name) {
         ""
     } else {
-        " (retry against a deeper vault such as 'uniref30_2601')"
+        " (retry against a deeper homologous vault such as 'uniref30_2601')"
     };
     let msg = match info.reason {
         ShallowCladeReason::SingletonOrLowNeff => {
@@ -1156,12 +1046,9 @@ fn append_shallow_clade_diagnostics(
             )
         }
     };
-    out.push(ConstructDiagnosticItemDto::for_chain(
-        chain,
-        ConstructDiagnosticSeverity::Skipped,
-        ConstructDiagnosticCategory::EvolutionaryEpistasis,
-        None,
-        AuditDiagnosticCode::CladeConservationSkipped,
+    out.push(CheckEmission::skipped_chain(
+        chain.chain_id,
+        AuditSkippedCode::CladeConservationSkipped,
         msg,
     ));
 }
@@ -1169,16 +1056,12 @@ fn append_shallow_clade_diagnostics(
 fn append_no_cluster_diagnostic(
     chain: &ChainViabilityDto,
     execution_mode: ChainAuditExecutionMode,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
-    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
     if execution_mode == ChainAuditExecutionMode::ShortPeptide1dOnly && chain.homolog_count == 0 {
-        out.push(ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Skipped,
-            cat,
-            None,
-            AuditDiagnosticCode::ShortPeptideHomologySkipped,
+        out.push(CheckEmission::skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::ShortPeptideHomologySkipped,
             format!(
                 "Chain is shorter than the {}-aa syncmer seed threshold ({} aa) on a large unfiltered vault; homology, 3D template, and clade epistasis checks skipped (1D biophysics, cleavage, buffer, and N-degron audits preserved).",
                 pvault_core::search::SYNCMER_BYPASS_QUERY_LEN,
@@ -1186,24 +1069,26 @@ fn append_no_cluster_diagnostic(
             ),
         ));
     } else {
-        out.push(ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Skipped,
-            cat,
-            None,
-            AuditDiagnosticCode::CladeConservationSkipped,
-            "No homologous cluster matched in the active vault (Neff = 1.0); clade column conservation and co-evolutionary epistasis checks skipped.".to_owned(),
+        out.push(CheckEmission::skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::CladeConservationSkipped,
+            "No homologous cluster matched in the active vault (Neff = 1.0); clade column conservation and co-evolutionary epistasis checks skipped.",
         ));
     }
 }
 
+/// Positive-precondition identity and coverage thresholds for `CLADE_CONSERVATION_PASS`
+/// (`INV-AUDIT-STAGE-SSOT-4`).
+const CLADE_PASS_MIN_ALIGNED_PCT_ID: f32 = 30.0;
+const CLADE_PASS_MIN_CORE_COV_PCT: usize = 60;
+
 fn append_evaluated_clade_diagnostics(
     slice: &AuditedSlice<'_>,
-    audited_neff: f32,
+    aligned_cols: u16,
+    aligned_pct_id: f32,
     violations: &[ConstructColumnViolationDto],
-    aligned_span: Option<ConstructSpan1>,
     unaudited_segments: &[ConstructSpan1],
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let chain = slice.chain;
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
@@ -1219,45 +1104,44 @@ fn append_evaluated_clade_diagnostics(
         slice.domain_completeness,
         DomainCompleteness::TruncatedFold { .. }
     );
-    if violations.is_empty() && !fitness_destabilizing && !fold_truncated {
-        let delta_str = match fitness {
-            FitnessEvalOutcome::Scored {
-                summary,
-                verdict: FitnessVerdict::NeutralOrBeneficial,
-                ..
-            } if summary.delta_e_total.is_finite() && summary.delta_e_total >= -1.0 => {
-                let scope_note = format_fitness_scope_clause(summary);
-                format!(", ΔE = {:+.2}{scope_note}", summary.delta_e_total)
-            }
-            _ => String::new(),
-        };
-        let display_neff = chain
-            .neff
-            .filter(|n| n.is_finite() && *n >= 1.0)
-            .unwrap_or(audited_neff);
-        out.push(make_chain_pass_diagnostic(
-            chain,
-            cat,
-            aligned_span,
-            AuditDiagnosticCode::CladeConservationPass,
-            format!(
-                "0 conserved clade or cofactor-contact column violations across {} homologs (Neff = {display_neff:.1}{delta_str}).",
-                chain.homolog_count,
-            ),
+    let target_core_len = chain
+        .cleavage_profile
+        .as_ref()
+        .and_then(|cp| cp.target_core_span)
+        .map_or(chain.seq_len, |s| usize::from(s.len_u16()));
+    let meets_pass_coverage = target_core_len > 0
+        && usize::from(aligned_cols).saturating_mul(100)
+            >= target_core_len.saturating_mul(CLADE_PASS_MIN_CORE_COV_PCT);
+    let meets_pass_identity =
+        aligned_pct_id.is_finite() && aligned_pct_id >= CLADE_PASS_MIN_ALIGNED_PCT_ID;
+    if violations.is_empty()
+        && !fitness_destabilizing
+        && !fold_truncated
+        && meets_pass_identity
+        && meets_pass_coverage
+    {
+        out.push(CheckEmission::pass_chain(
+            chain.chain_id,
+            AuditPassCode::CladeConservationPass,
         ));
     } else if !violations.is_empty() {
-        let explicit_parent_active = slice.suite_flags.has_explicit_parent
-            || slice.fitness_outcome.is_explicit_parent_anchored();
+        let explicit_parent_active =
+            slice.has_explicit_parent || slice.fitness_outcome.is_explicit_parent_anchored();
         append_clade_violations_diagnostic(chain, violations, explicit_parent_active, out);
     }
+    let deeper_vault_clause = if is_deep_homolog_vault(slice.vault_name) {
+        "Submit this segment as an isolated construct if it represents a distinct globular domain."
+    } else {
+        "Audit this segment against a deeper homologous vault or submit it as an isolated construct if it represents a distinct globular domain."
+    };
     for &seg in unaudited_segments {
-        out.push(
-            ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Info,
+        out.push(CheckEmission::Issue(
+            AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Info,
                 cat,
                 Some(seg),
-                AuditDiagnosticCode::UnauditedUnalignedSegment,
+                AuditIssueCode::UnauditedUnalignedSegment,
                 format!(
                     "Unaligned non-tag segment aa {}..={} ({} aa) was not covered by any homologous clade alignment in the active vault and was not audited for evolutionary conservation.",
                     seg.start_1based(),
@@ -1265,32 +1149,30 @@ fn append_evaluated_clade_diagnostics(
                     seg.len_u16(),
                 ),
             )
-            .with_remediation(
-                "Audit this segment against a deeper vault (e.g., uniref30_2601) or submit it as an isolated construct if it represents a distinct globular domain.",
-            ),
-        );
+            .with_remediation(deeper_vault_clause),
+        ));
     }
 }
 
 pub(super) fn append_chain_evolutionary_diagnostics(
     slice: &AuditedSlice<'_>,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let chain = slice.chain;
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
     match slice.clade_outcome {
         CladeEvalOutcome::Audited {
-            neff,
+            aligned_cols,
+            aligned_pct_id,
             violations,
-            aligned_span,
             unaudited_segments,
             ..
         } => {
             append_evaluated_clade_diagnostics(
                 slice,
-                CladeEvalOutcome::sanitize_aligned_neff(*neff),
+                *aligned_cols,
+                *aligned_pct_id,
                 violations,
-                *aligned_span,
                 unaudited_segments,
                 out,
             );
@@ -1299,12 +1181,9 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             aligned_cols,
             aligned_pct_id,
         } => {
-            out.push(ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Skipped,
-                cat,
-                None,
-                AuditDiagnosticCode::CladeConservationSkipped,
+            out.push(CheckEmission::skipped_chain(
+                chain.chain_id,
+                AuditSkippedCode::CladeConservationSkipped,
                 format!(
                     "Construct did not align to target/forced cluster centroid ({aligned_cols} aligned columns, {aligned_pct_id:.1}% identity < {:.1}% threshold); clade column conservation check skipped.",
                     CladeEvalOutcome::MIN_ALIGNED_IDENTITY_PCT
@@ -1332,38 +1211,41 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             );
         }
         CladeEvalOutcome::EmptyWhereFilter => {
-            out.push(
-                ConstructDiagnosticItemDto::for_chain(
-                    chain,
-                    ConstructDiagnosticSeverity::Warning,
+            out.push(CheckEmission::Issue(
+                AuditIssueDto::for_chain(
+                    chain.chain_id,
+                    AuditIssueSeverity::Warning,
                     cat,
                     None,
-                    AuditDiagnosticCode::WhereFilterEmpty,
+                    AuditIssueCode::WhereFilterEmpty,
                     "Supplied WHERE / candidate_seqs filter matched 0 sequences in the active vault; homology search, clade conservation, and epistasis checks were evaluated against an empty candidate set (Neff = 1.0).".to_owned(),
                 )
                 .with_remediation(
                     "Broaden or remove the WHERE filter predicate so homologous sequences are included in clade conservation and epistasis evaluation.",
                 ),
-            );
+            ));
         }
         CladeEvalOutcome::NoCluster => {
             append_no_cluster_diagnostic(chain, slice.execution_mode, out);
             if slice.execution_mode != ChainAuditExecutionMode::ShortPeptide1dOnly
                 && matches!(slice.surface_cys_eval, SurfaceCysEval::Skipped)
             {
-                out.push(
-                    ConstructDiagnosticItemDto::for_chain(
-                        chain,
-                        ConstructDiagnosticSeverity::Info,
+                let rem = if is_deep_homolog_vault(slice.vault_name) {
+                    "Predict a 3D structure (e.g., AlphaFold/ESMFold) before wet-lab synthesis."
+                } else {
+                    "Predict a 3D structure (e.g., AlphaFold/ESMFold) or re-audit against a deeper homologous vault before wet-lab synthesis."
+                };
+                out.push(CheckEmission::Issue(
+                    AuditIssueDto::for_chain(
+                        chain.chain_id,
+                        AuditIssueSeverity::Info,
                         ConstructDiagnosticCategory::StructuralNovelty,
                         None,
-                        AuditDiagnosticCode::OrphanUnverifiedNovelFold,
+                        AuditIssueCode::OrphanUnverifiedNovelFold,
                         "Orphan / de novo construct matched neither a 3D structural template nor a homologous evolutionary cluster in the active vault; 3D foldability, cysteine disulfide pairing, and clade conservation are unverified (1D biophysical checks only).".to_owned(),
                     )
-                    .with_remediation(
-                        "Predict a 3D structure (e.g., AlphaFold/ESMFold) or re-audit against a deeper homologous vault (e.g., uniref30_2601 or colabfold_envdb_2023) before wet-lab synthesis.",
-                    ),
-                );
+                    .with_remediation(rem),
+                ));
             }
         }
     }
@@ -1374,7 +1256,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
     append_backup_ortholog_diagnostic(slice, out);
 }
 
-fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut Vec<ConstructDiagnosticItemDto>) {
+fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut Vec<CheckEmission>) {
     let chain = slice.chain;
     if matches!(slice.fitness_outcome, FitnessEvalOutcome::NotApplicable)
         && let CladeEvalOutcome::ShallowClade {
@@ -1396,8 +1278,9 @@ fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut Vec<ConstructD
             chain,
             slice.fitness_outcome,
             slice.clade_outcome.has_confirmed_active_site_defect(),
-            slice.suite_flags.has_batch_construct_seqs,
-            slice.suite_flags.has_dms_span,
+            slice.vault_name,
+            slice.suite.has_batch(),
+            slice.suite.has_dms(),
             out,
         );
         append_stability_function_tradeoff_diagnostic(
@@ -1459,7 +1342,7 @@ pub(crate) fn append_stability_function_tradeoff_diagnostic(
     chain: &ChainViabilityDto,
     fitness: &FitnessEvalOutcome,
     clade: &CladeEvalOutcome,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let FitnessEvalOutcome::Scored { summary, .. } = fitness else {
         return;
@@ -1483,13 +1366,13 @@ pub(crate) fn append_stability_function_tradeoff_diagnostic(
         .min_by(|a, b| cmp_violation_priority(a, b))
         .and_then(|v| v.query_pos_1based)
         .and_then(|pos| ConstructSpan1::try_new(pos, pos));
-    out.push(
-        ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Info,
+    out.push(CheckEmission::Issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Info,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
             top_span,
-            AuditDiagnosticCode::StabilityFunctionTradeoff,
+            AuditIssueCode::StabilityFunctionTradeoff,
             format!(
                 "3D apo-backbone stability (ProteinMPNN ΔΔG = {}) favors this substitution, but evolutionary conservation flags an active-site / conserved-column violation — likely a stability–function tradeoff (catalytic or binding knockout) rather than a beneficial design (Shoichet et al. 1995; Tokuriki & Tawfik 2009).",
                 signal.format_ddg()
@@ -1498,13 +1381,15 @@ pub(crate) fn append_stability_function_tradeoff_diagnostic(
         .with_remediation(
             "Verify catalytic or ligand-binding activity experimentally before retaining this substitution, or revert to the conserved wild-type residue.",
         ),
-    );
+    ));
 }
 
-/// Returns `true` when `vault_name` already targets `uniref30_2601` (ignoring whitespace,
-/// directory prefixes, case, and `.pvault` extension; `INV-W3B-VAULT-AWARE-HINT-4`).
+/// Returns `true` when `vault_name` already targets a deep homologous/metagenomic vault
+/// (e.g. `uniref30*`, `envdb*`, `mgnify*`, `bfd*`) so hints never suggest switching to the
+/// already-active vault or to unregistered dataset filenames (`INV-W3B-VAULT-AWARE-HINT-4`,
+/// `INV-AUDIT-STAGE-SSOT-4`).
 #[inline]
-fn is_uniref30_vault(vault_name: Option<&str>) -> bool {
+fn is_deep_homolog_vault(vault_name: Option<&str>) -> bool {
     let Some(raw) = vault_name.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
@@ -1512,8 +1397,12 @@ fn is_uniref30_vault(vault_name: Option<&str>) -> bool {
     let stem = base
         .strip_suffix(".pvault")
         .or_else(|| base.strip_suffix(".PVAULT"))
-        .unwrap_or(base);
-    stem.eq_ignore_ascii_case("uniref30_2601")
+        .unwrap_or(base)
+        .to_ascii_lowercase();
+    stem.contains("uniref")
+        || stem.contains("envdb")
+        || stem.contains("mgnify")
+        || stem.contains("bfd")
 }
 
 fn append_shallow_clade_fitness_skipped(
@@ -1521,7 +1410,7 @@ fn append_shallow_clade_fitness_skipped(
     neff: f32,
     aligned_pct_id: f32,
     reason: ShallowCladeReason,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let msg = match reason {
         ShallowCladeReason::SingletonOrLowNeff => format!(
@@ -1531,12 +1420,9 @@ fn append_shallow_clade_fitness_skipped(
             "Mutational ΔE fitness scoring abstained: low-identity twilight-zone clade match ({aligned_pct_id:.1}% identity < 90.0% parent-reference threshold, aligned Neff = {neff:.1} < {CLADE_MIN_NEFF:.1})."
         ),
     };
-    out.push(ConstructDiagnosticItemDto::for_chain(
-        chain,
-        ConstructDiagnosticSeverity::Skipped,
-        ConstructDiagnosticCategory::EvolutionaryEpistasis,
-        None,
-        AuditDiagnosticCode::EpistasisFitnessSkipped,
+    out.push(CheckEmission::skipped_chain(
+        chain.chain_id,
+        AuditSkippedCode::EpistasisFitnessSkipped,
         msg,
     ));
 }
@@ -1588,7 +1474,7 @@ fn append_destabilizing_fitness_warning(
     chain: &ChainViabilityDto,
     summary: &pvault_core::epistasis::ConstructFitnessSummary,
     reference: &crate::chain_eval::outcomes::ReferenceAnchor,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let ref_label = reference.format_score_reference_label();
     let is_mpnn_3d_only = summary.fitness_source
@@ -1628,27 +1514,28 @@ fn append_destabilizing_fitness_warning(
         )
     };
     let scope_clause = format_fitness_scope_clause(summary);
-    out.push(
-        ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Warning,
+    out.push(CheckEmission::Issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
             None,
-            AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
+            AuditIssueCode::EvolutionaryFitnessDestabilizing,
             format!(
                 "{anchor_prefix} {method_label} is destabilizing ({score_clause}{scope_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; {citation}).",
                 summary.mutated_positions, summary.reference_pct_id
             ),
         )
         .with_remediation(remediation),
-    );
+    ));
 }
 
 fn append_parent_mutations_outside_domain_diagnostic(
     chain: &ChainViabilityDto,
     unscored_positions: &[ConstructPos1],
     reference: &crate::chain_eval::outcomes::ReferenceAnchor,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    vault_name: Option<&str>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let ref_label = reference.format_score_reference_label();
     let preview = unscored_positions
@@ -1670,22 +1557,19 @@ fn append_parent_mutations_outside_domain_diagnostic(
     } else {
         "Mutational ΔE fitness scoring"
     };
-    out.push(
-        ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            None,
-            AuditDiagnosticCode::ParentMutationsOutsideScoredDomain,
-            format!(
-                "{scoring_subject} abstained: all {} mutation(s) relative to {ref_label} ({pos_clause}) lie strictly outside the scored alignment/template domain (0 scored in-domain mutations; zero ΔE is omitted rather than falsely reported as nearly neutral).",
-                unscored_positions.len()
-            ),
-        )
-        .with_remediation(
-            "Audit against a deeper sequence vault covering the mutated terminus/domain (e.g., uniref30_2601) or provide a full-length 3D structure template covering the mutated site(s).",
+    let upgrade_hint = if is_deep_homolog_vault(vault_name) {
+        "Provide a full-length 3D structure template covering the mutated site(s)."
+    } else {
+        "Audit against a deeper homologous vault covering the mutated terminus/domain or provide a full-length 3D structure template covering the mutated site(s)."
+    };
+    out.push(CheckEmission::skipped_chain(
+        chain.chain_id,
+        AuditSkippedCode::ParentMutationsOutsideScoredDomainSkipped,
+        format!(
+            "{scoring_subject} abstained: all {} mutation(s) relative to {ref_label} ({pos_clause}) lie strictly outside the scored alignment/template domain (0 scored in-domain mutations; zero ΔE is omitted rather than falsely reported as nearly neutral). {upgrade_hint}",
+            unscored_positions.len()
         ),
-    );
+    ));
 }
 
 #[derive(Copy, Clone)]
@@ -1700,7 +1584,7 @@ fn append_unanchored_ortholog_fitness_skipped(
     aligned_pct_id: f32,
     reference: &crate::chain_eval::outcomes::ReferenceAnchor,
     hints: UnanchoredSkipHints,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
     let ref_label = reference.format_score_reference_label();
     let relation = if aligned_pct_id >= 99.95 {
@@ -1708,14 +1592,14 @@ fn append_unanchored_ortholog_fitness_skipped(
     } else {
         format!("differs from auto-matched {ref_label} ({aligned_pct_id:.1}% identity)")
     };
-    let mut hint_opts: Vec<&'static str> = vec!["--parent", "--cluster-id", "--family"];
+    let mut hint_opts: Vec<&'static str> = vec!["parent", "cluster_id"];
     if !hints.has_batch_construct_seqs {
         hint_opts.push("construct_seqs");
     }
     if !hints.has_dms_span {
         hint_opts.push("scan_mutagenesis_span");
     }
-    let last = hint_opts.pop().unwrap_or("--family");
+    let last = hint_opts.pop().unwrap_or("cluster_id");
     let hint_list = format!("{}, or {last}", hint_opts.join(", "));
     let msg = if reference.is_structure_template() {
         format!(
@@ -1730,12 +1614,9 @@ fn append_unanchored_ortholog_fitness_skipped(
             "Mutational ΔE fitness scoring abstained: unanchored query {relation} without confirmed active-site or buried-core defect; raw ortholog-to-centroid ΔE is omitted unless an explicit reference parent or cluster is supplied (use {hint_list})."
         )
     };
-    out.push(ConstructDiagnosticItemDto::for_chain(
-        chain,
-        ConstructDiagnosticSeverity::Skipped,
-        ConstructDiagnosticCategory::EvolutionaryEpistasis,
-        None,
-        AuditDiagnosticCode::EpistasisFitnessSkipped,
+    out.push(CheckEmission::skipped_chain(
+        chain.chain_id,
+        AuditSkippedCode::EpistasisFitnessSkipped,
         msg,
     ));
 }
@@ -1744,11 +1625,11 @@ fn append_fitness_outcome_diagnostic(
     chain: &ChainViabilityDto,
     fitness: &FitnessEvalOutcome,
     has_confirmed_active_site_defect: bool,
+    vault_name: Option<&str>,
     has_batch_construct_seqs: bool,
     has_dms_span: bool,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
+    out: &mut Vec<CheckEmission>,
 ) {
-    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
     match fitness {
         FitnessEvalOutcome::Scored {
             summary,
@@ -1773,12 +1654,9 @@ fn append_fitness_outcome_diagnostic(
             reference,
         } => {
             let ref_label = reference.format_score_reference_label();
-            out.push(ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Skipped,
-                cat,
-                None,
-                AuditDiagnosticCode::EpistasisFitnessSkipped,
+            out.push(CheckEmission::skipped_chain(
+                chain.chain_id,
+                AuditSkippedCode::EpistasisFitnessSkipped,
                 format!(
                     "Mutational ΔE fitness scoring abstained: aligned identity to {ref_label} is {aligned_pct_id:.1}% (< 90.0% parent-reference threshold; natural ortholog divergence is not scored as engineered point mutations)."
                 ),
@@ -1789,12 +1667,9 @@ fn append_fitness_outcome_diagnostic(
             reference,
         } => {
             let ref_label = reference.format_coverage_centroid_label();
-            out.push(ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Skipped,
-                cat,
-                None,
-                AuditDiagnosticCode::EpistasisFitnessSkipped,
+            out.push(CheckEmission::skipped_chain(
+                chain.chain_id,
+                AuditSkippedCode::EpistasisFitnessSkipped,
                 format!(
                     "Mutational ΔE fitness scoring abstained: aligned mature-cargo coverage to {ref_label} is {aligned_cov_pct:.1}% (< 75.0% mature-cargo coverage threshold; partial-domain or chimera alignments are not scored as whole-construct ΔE)."
                 ),
@@ -1824,6 +1699,7 @@ fn append_fitness_outcome_diagnostic(
                 chain,
                 unscored_positions,
                 reference,
+                vault_name,
                 out,
             );
         }
@@ -1840,14 +1716,14 @@ pub(crate) fn format_pross_skip_message(
     } else {
         " (3D SERp patch screening preserved)"
     };
-    let retry_clause = if is_uniref30_vault(vault_name) {
+    let retry_clause = if is_deep_homolog_vault(vault_name) {
         ""
     } else {
-        "; retry against a deeper vault such as 'uniref30_2601'"
+        "; retry against a deeper homologous vault (e.g. 'uniref30_2601')"
     };
     match pross_outcome {
         RescueTrackOutcome::NotRequested => Some(
-            "Mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true / --include-rescue)."
+            "Mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true)."
                 .to_owned(),
         ),
         RescueTrackOutcome::Skipped(ProssRescueAbstention::NoLinked3d) => Some(
@@ -1886,10 +1762,10 @@ fn format_serp_skip_message(
     serp_outcome: &RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     vault_name: Option<&str>,
 ) -> Option<String> {
-    let retry_clause = if is_uniref30_vault(vault_name) {
+    let retry_clause = if is_deep_homolog_vault(vault_name) {
         ""
     } else {
-        "; retry against a deeper vault such as 'uniref30_2601'"
+        "; retry against a deeper homologous vault (e.g. 'uniref30_2601')"
     };
     match serp_outcome {
         RescueTrackOutcome::Skipped(SerpRescueAbstention::NonGlobularFold) => Some(
@@ -1917,10 +1793,7 @@ fn format_serp_skip_message(
     }
 }
 
-fn append_rescue_track_diagnostics(
-    slice: &AuditedSlice<'_>,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
-) {
+fn append_rescue_track_diagnostics(slice: &AuditedSlice<'_>, out: &mut Vec<CheckEmission>) {
     let chain = slice.chain;
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
     if let Some(message) = format_pross_skip_message(
@@ -1928,53 +1801,45 @@ fn append_rescue_track_diagnostics(
         slice.vault_name,
         slice.serp_outcome.is_skipped(),
     ) {
-        out.push(ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Skipped,
-            cat,
-            None,
-            AuditDiagnosticCode::ProssRescueSkipped,
+        out.push(CheckEmission::skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::ProssRescueSkipped,
             message,
         ));
     }
     if let Some(message) = format_serp_skip_message(slice.serp_outcome, slice.vault_name) {
-        out.push(ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Skipped,
-            cat,
-            None,
-            AuditDiagnosticCode::SerpRescueSkipped,
+        out.push(CheckEmission::skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::SerpRescueSkipped,
             message,
         ));
     }
     match (slice.pross_outcome, slice.serp_outcome) {
         (RescueTrackOutcome::NoneNeeded, RescueTrackOutcome::NoneNeeded) => {
-            out.push(make_chain_pass_diagnostic(
-                chain,
-                cat,
-                None,
-                AuditDiagnosticCode::ProssSerpRescueNoneNeeded,
-                "3D PROSS surface solubilization and SERp crystallization-entropy screening completed with 0 qualifying mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks).".to_owned(),
+            out.push(CheckEmission::pass_chain(
+                chain.chain_id,
+                AuditPassCode::ProssSerpRescueNoneNeeded,
             ));
         }
         (RescueTrackOutcome::NoneNeeded, _) => {
-            out.push(ConstructDiagnosticItemDto::for_chain(
-                chain,
-                ConstructDiagnosticSeverity::Info,
+            out.push(CheckEmission::Issue(AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Info,
                 cat,
                 None,
-                AuditDiagnosticCode::ProssRescueNoneNeeded,
+                AuditIssueCode::ProssRescueNoneNeeded,
                 "3D PROSS surface solubilization completed with 0 qualifying hydrophobic surface mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks).".to_owned(),
-            ));
+            )));
         }
         _ => {}
     }
 }
 
-/// Single-source-of-truth policy gate for emitting `SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE` (`INV-6`):
-/// excludes antibody Ig-V chains and OMP β-barrels uniformly, and emits rescue candidates ONLY when
-/// `--include-rescue` is explicitly requested OR the construct fails solubility (`Protein-Sol < 0.35`
-/// or non-Membrane `GRAVY >= 0.10`) or carries non-Membrane α-helical TM segments.
+/// Single-source-of-truth policy gate for emitting `SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE`
+/// (`INV-6`, `INV-AUDIT-STAGE-SSOT-4`): excludes antibody Ig-V chains and OMP β-barrels uniformly,
+/// and emits the rescue issue ONLY when the construct exhibits an active solubility or TM defect
+/// (`Protein-Sol < 0.35`, non-Membrane `GRAVY >= 0.10`, or non-Membrane α-helical TM segments);
+/// `chains[].backup_orthologs` remains quietly populated as metadata on healthy chains.
 pub(crate) fn chain_warrants_ortholog_rescue(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
@@ -2010,10 +1875,7 @@ pub(crate) fn chain_warrants_ortholog_rescue(
     false
 }
 
-fn append_backup_ortholog_diagnostic(
-    slice: &AuditedSlice<'_>,
-    out: &mut Vec<ConstructDiagnosticItemDto>,
-) {
+fn append_backup_ortholog_diagnostic(slice: &AuditedSlice<'_>, out: &mut Vec<CheckEmission>) {
     let chain = slice.chain;
     let biology = slice.biology;
     let ortholog_ctx = slice.ortholog_ctx;
@@ -2083,78 +1945,75 @@ fn append_backup_ortholog_diagnostic(
             ),
         ),
     };
-    out.push(
-        ConstructDiagnosticItemDto::for_chain(
-            chain,
-            ConstructDiagnosticSeverity::Info,
+    out.push(CheckEmission::Issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Info,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
             None,
-            AuditDiagnosticCode::SolubleOrthologRescueAvailable,
+            AuditIssueCode::SolubleOrthologRescueAvailable,
             message,
         )
         .with_remediation(remediation)
-        .with_action(
-            DiagnosticActionKind::SwapOrtholog,
-            top_orth.accession.clone(),
-        ),
-    );
+        .with_typed_action(DiagnosticAction::SwapOrtholog(top_orth.accession.clone())),
+    ));
 }
 
 pub(crate) fn append_novelty_diagnostics(
     novelty_status: ConstructNoveltyStatus,
     novelty_note: &str,
     shared_pdb_assemblies: &[SharedPdbAssemblyDto],
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    allow_novel_target_pass: bool,
+    diagnostics: &mut Vec<CheckEmission>,
 ) {
-    let top_pdb = shared_pdb_assemblies.first().map(|a| a.pdb_id.clone());
+    let top_pdb = shared_pdb_assemblies.first().map(|a| a.pdb_id.as_str());
     match novelty_status {
         ConstructNoveltyStatus::AlreadySolved => {
-            let rem = top_pdb.as_ref().map(|id| {
+            let rem = top_pdb.map(|id| {
                 format!("Inspect existing experimental PDB structure {id} before de novo folding.")
             });
-            let kind = top_pdb.as_ref().map(|_| DiagnosticActionKind::OpenPdb);
-            diagnostics.push(
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Info,
+            let action = top_pdb.and_then(DiagnosticAction::open_pdb_from_str);
+            diagnostics.push(CheckEmission::Issue(
+                AuditIssueDto::for_complex(
+                    AuditIssueSeverity::Info,
                     ConstructDiagnosticCategory::StructuralNovelty,
-                    AuditDiagnosticCode::PdbAlreadySolved,
+                    AuditIssueCode::PdbAlreadySolved,
                     novelty_note.to_owned(),
                 )
                 .with_opt_remediation(rem)
-                .with_opt_action(kind, top_pdb),
-            );
+                .with_opt_typed_action(action),
+            ));
         }
         ConstructNoveltyStatus::HomologComplexKnown => {
-            let rem = top_pdb.as_ref().map(|id| {
+            let rem = top_pdb.map(|id| {
                 format!(
                     "Use homologous experimental PDB template {id} to guide domain boundaries and interface geometry."
                 )
             });
-            let kind = top_pdb.as_ref().map(|_| DiagnosticActionKind::OpenPdb);
+            let action = top_pdb.and_then(DiagnosticAction::open_pdb_from_str);
             // RW-14 (`INV-S3A-RW14-POLISH-9`): display `min..max%` query coverage when multi-chain
             // homolog assembly subunits span different coverage fractions (e.g., `CDK2+CCNA2`).
             let message = format_homolog_complex_coverage_range_note(
                 novelty_note,
                 shared_pdb_assemblies.first(),
             );
-            diagnostics.push(
-                ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Info,
+            diagnostics.push(CheckEmission::Issue(
+                AuditIssueDto::for_complex(
+                    AuditIssueSeverity::Info,
                     ConstructDiagnosticCategory::StructuralNovelty,
-                    AuditDiagnosticCode::PdbHomologTemplateAvailable,
+                    AuditIssueCode::PdbHomologTemplateAvailable,
                     message,
                 )
                 .with_opt_remediation(rem)
-                .with_opt_action(kind, top_pdb),
-            );
+                .with_opt_typed_action(action),
+            ));
         }
         ConstructNoveltyStatus::NovelMonomer | ConstructNoveltyStatus::NovelComplex => {
-            diagnostics.push(ConstructDiagnosticItemDto::for_complex(
-                ConstructDiagnosticSeverity::Pass,
-                ConstructDiagnosticCategory::StructuralNovelty,
-                AuditDiagnosticCode::PdbNovelTargetPass,
-                novelty_note.to_owned(),
-            ));
+            if allow_novel_target_pass {
+                diagnostics.push(CheckEmission::pass_complex(
+                    AuditPassCode::PdbNovelTargetPass,
+                ));
+            }
         }
         ConstructNoveltyStatus::None => {}
     }
@@ -2193,28 +2052,23 @@ pub(crate) fn format_homolog_complex_coverage_range_note(
 /// Specification for a report-level uniform opt-out `Skipped` diagnostic eligible for
 /// multi-chain collapsing (`INV-W1C-7`).
 struct OptOutSkippedCollapseRule {
-    code: AuditDiagnosticCode,
+    code: AuditSkippedCode,
     enabled: bool,
-    category: ConstructDiagnosticCategory,
-    require_no_span: bool,
 }
 
 impl OptOutSkippedCollapseRule {
     #[inline]
-    fn matches_chain_row(&self, d: &ConstructDiagnosticItemDto, chain_id: u32) -> bool {
-        d.chain_id == Some(chain_id)
-            && d.severity == ConstructDiagnosticSeverity::Skipped
-            && d.code == self.code
-            && d.action_kind.is_none()
-            && (!self.require_no_span || d.span.is_none())
+    fn matches_chain_row(&self, d: &CheckEmission, chain_id: u32) -> bool {
+        d.as_skipped()
+            .is_some_and(|skip| skip.chain_id == Some(chain_id) && skip.code == self.code)
     }
 
     fn format_collapsed_message(&self, unique_chains: usize, policy: AuditPolicyContext) -> String {
         match self.code {
-            AuditDiagnosticCode::ProssRescueSkipped => format!(
-                "All {unique_chains} unique chains: mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true / --include-rescue)."
+            AuditSkippedCode::ProssRescueSkipped => format!(
+                "All {unique_chains} unique chains: mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true)."
             ),
-            AuditDiagnosticCode::SecretedNglycSkipped => {
+            AuditSkippedCode::SecretedNglycSkipped => {
                 if !policy.effective_host.has_eukaryotic_er_ost()
                     && policy.intent != ConstructCompartmentIntent::Cytosolic
                 {
@@ -2229,7 +2083,7 @@ impl OptOutSkippedCollapseRule {
                     )
                 }
             }
-            AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped => {
+            AuditSkippedCode::CytosolicExpressionSolubilitySkipped => {
                 if policy.intent == ConstructCompartmentIntent::Cytosolic
                     && !policy.effective_host.is_ecoli()
                 {
@@ -2254,16 +2108,10 @@ impl OptOutSkippedCollapseRule {
 /// On multi-chain reports (`>= 2` non-duplicate chains), collapses identical report-level opt-out
 /// `Skipped` diagnostics shared by ALL non-duplicate chains into one concise complex-scoped
 /// (`chain_id: None`) `Skipped` diagnostic (`INV-W1C-7`).
-///
-/// Zero-allocation fast exit on single-chain or single-representative homomer reports. Strictly
-/// gated by report-level opt-out flags so chain-specific abstentions (e.g., `PROSS_RESCUE_SKIPPED`
-/// when `include_rescue == true` due to `NoLinked3d` vs. `ShallowClade`, or
-/// `CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED` under `Cytosolic × EColi` due to `< 20 aa`) are never
-/// collapsed.
 pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
     chains: &[ChainViabilityDto],
     policy: AuditPolicyContext,
-    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    diagnostics: &mut Vec<CheckEmission>,
 ) {
     if chains
         .iter()
@@ -2282,30 +2130,21 @@ pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
     let n = non_dup_ids.len();
     let rules = [
         OptOutSkippedCollapseRule {
-            code: AuditDiagnosticCode::ProssRescueSkipped,
+            code: AuditSkippedCode::ProssRescueSkipped,
             enabled: !policy.include_rescue,
-            category: ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            require_no_span: true,
         },
         OptOutSkippedCollapseRule {
-            code: AuditDiagnosticCode::SecretedNglycSkipped,
+            code: AuditSkippedCode::SecretedNglycSkipped,
             enabled: policy.intent == ConstructCompartmentIntent::Cytosolic
                 || !policy.effective_host.has_eukaryotic_er_ost(),
-            category: ConstructDiagnosticCategory::ChemicalLiability,
-            require_no_span: true,
         },
         OptOutSkippedCollapseRule {
-            code: AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped,
+            code: AuditSkippedCode::CytosolicExpressionSolubilitySkipped,
             enabled: !policy.runs_ecoli_protein_sol(),
-            category: ConstructDiagnosticCategory::BufferAndIsoelectric,
-            require_no_span: true,
         },
         OptOutSkippedCollapseRule {
-            code: AuditDiagnosticCode::NDegronSkipped,
+            code: AuditSkippedCode::NDegronSkipped,
             enabled: policy.intent == ConstructCompartmentIntent::Secreted,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            // Real `N_DEGRON_SKIPPED` rows carry per-chain `nterm_span` (`Some(1..=2)`).
-            require_no_span: false,
         },
     ];
 
@@ -2320,12 +2159,10 @@ pub(crate) fn collapse_uniform_opt_out_skipped_diagnostics(
             continue;
         }
         diagnostics.retain(|d| {
-            !d.chain_id
+            !d.chain_id()
                 .is_some_and(|cid| non_dup_ids.contains(&cid) && rule.matches_chain_row(d, cid))
         });
-        diagnostics.push(ConstructDiagnosticItemDto::for_complex(
-            ConstructDiagnosticSeverity::Skipped,
-            rule.category,
+        diagnostics.push(CheckEmission::skipped_complex(
             rule.code,
             rule.format_collapsed_message(n, policy),
         ));

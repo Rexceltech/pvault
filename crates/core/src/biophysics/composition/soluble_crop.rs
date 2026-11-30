@@ -1119,6 +1119,14 @@ impl<'a> CoreCropWindowState<'a> {
         (ordered_len >= Self::MIN_PARTITIONED_ECTODOMAIN_LEN).then_some((bounds, rat, label))
     }
 
+    fn segment_has_disjoint_soluble_anchor(&self, seg: ResidueSpan1Based) -> bool {
+        self.domain_guard.explicit_anchors.iter().any(|a| {
+            a.start_pos >= seg.start_pos
+                && a.end_pos <= seg.end_pos
+                && a.end_pos.saturating_sub(a.start_pos).saturating_add(1) >= 60
+        })
+    }
+
     fn partition_around_internal_tm_spans(
         &mut self,
         fallback_bounds: ResidueSpan1Based,
@@ -1136,6 +1144,7 @@ impl<'a> CoreCropWindowState<'a> {
         if internal_tms.is_empty() {
             return false;
         }
+        let is_multipass = internal_tms.len() >= 2;
 
         let mut segments: Vec<ResidueSpan1Based> = Vec::new();
         let mut cursor = self.crop_bounds.start_pos;
@@ -1187,6 +1196,9 @@ impl<'a> CoreCropWindowState<'a> {
         let mut best_seg: Option<((u16, u16), ResidueSpan1Based, Vec<String>)> = None;
         let mut any_rejected_for_domain_bisection = false;
         for &seg in &segments {
+            if is_multipass && !self.segment_has_disjoint_soluble_anchor(seg) {
+                continue;
+            }
             if let Some((rank_key, bounds, rat)) = self.evaluate_partition_segment(seg) {
                 if best_seg
                     .as_ref()

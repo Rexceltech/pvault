@@ -536,7 +536,7 @@ pub(crate) fn classify_crop_tm_topology(crop: &SolubleCoreCropDto) -> ChainTopol
             coiled_coils: 0,
             residues: &[],
             has_omp_beta_barrel_pdom: false,
-            compartment_hints: &[],
+            compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
         },
     )
 }

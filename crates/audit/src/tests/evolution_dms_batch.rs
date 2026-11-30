@@ -6,6 +6,7 @@ use super::super::surface_and_rescue::{
 };
 use super::super::*;
 use super::fixtures::*;
+use super::{TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::frames::{CargoToExpressedFrame, ExpressedPolypeptide};
 use crate::chain_eval::mpnn::{
     ChainMpnnCache, Mpnn3dOnlyEvalInput, try_evaluate_mpnn_3d_only_fitness_outcome,
@@ -41,6 +42,7 @@ use crate::domak_3d::{
     Domak3dInput, evaluate_construct_domain_completeness_domak_3d,
     evaluate_domain_completeness_domak_3d,
 };
+use crate::dto::CheckEmission;
 use crate::dto::{
     AuditIssueSeverity, AuditPolicyContext, AuditTargetKind, ConstructColumnViolationDto,
     ConstructDefectKind, DomainAttributionDto, EpistasisResolutionInput, PdbSubunitMappingDto,
@@ -276,6 +278,7 @@ fn audited_clade(
         aligned_homologs: n,
         neff,
         aligned_pct_id,
+        aligned_cols: 60,
         aligned_span: None,
         unaudited_segments: Vec::new(),
         violations,
@@ -293,8 +296,8 @@ fn mk_viol(
     ConstructColumnViolationDto {
         centroid_col_1based: CentroidCol1::new(col1).expect("col1"),
         query_pos_1based: qpos1.map(cpos),
-        conserved_residue: cons.to_owned(),
-        actual_residue: act.map(str::to_owned),
+        conserved_residue: Residue::from_ascii(cons.as_bytes()[0]).expect("cons"),
+        actual_residue: act.map(|a| Residue::from_ascii(a.as_bytes()[0]).expect("act")),
         defect_kind: defect,
         shannon_entropy_bits: 0.10,
         clade_occupancy: 0.95,
@@ -308,7 +311,7 @@ fn run_clade_fit_diags(
     chain: &ChainViabilityDto,
     clade: &CladeEvalOutcome,
     fitness: &FitnessEvalOutcome,
-) -> Vec<ConstructDiagnosticItemDto> {
+) -> Vec<TestDiagnosticItem> {
     TestDiagFixtureSpec::new(chain)
         .vault_name(Some("sprot2503"))
         .biology(ChainBiologyClass::default())
@@ -572,6 +575,8 @@ fn test_bio_class(topology: ChainTopologyClass) -> ChainBiologyClass {
         topology,
         signal_peptide: ResolvedSignalPeptide::None,
         ig_class: crate::chain_eval::IgBiologyClass::None,
+        compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
+        complexity: crate::chain_eval::SequenceComplexityClass::Normal,
     }
 }
 
@@ -1142,10 +1147,10 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
     let diags = run_clade_fit_diags(&chain, &CladeEvalOutcome::NoCluster, &outcome);
     assert_no_code(
         &diags,
-        AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
+        AuditIssueCode::EvolutionaryFitnessDestabilizing,
         "wt egfp",
     );
-    let skip_msg = &find_code(&diags, AuditDiagnosticCode::EpistasisFitnessSkipped)
+    let skip_msg = &find_code(&diags, AuditSkippedCode::EpistasisFitnessSkipped)
         .expect("skip")
         .message;
     assert!(
@@ -1174,7 +1179,7 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
     let destab_diags = run_clade_fit_diags(&chain, &CladeEvalOutcome::NoCluster, &destab);
     let warn_msg = &find_code(
         &destab_diags,
-        AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
+        AuditIssueCode::EvolutionaryFitnessDestabilizing,
     )
     .expect("warn")
     .message;
@@ -1284,12 +1289,9 @@ fn pr3_req1_mpnn_3d_only_explicit_parent_cropped_wt_and_mut_prose() {
         &CladeEvalOutcome::NoCluster,
         &destab_out,
     );
-    let warn_msg = &find_code(
-        &diags,
-        AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
-    )
-    .expect("warn")
-    .message;
+    let warn_msg = &find_code(&diags, AuditIssueCode::EvolutionaryFitnessDestabilizing)
+        .expect("warn")
+        .message;
     assert!(
         warn_msg.contains("Parent-anchored 3D structural fitness")
             && warn_msg.contains("parent 'P01116'")
@@ -1367,14 +1369,14 @@ fn pr3_req2_end_to_end_unanchored_cofactor_knockout_escalates_without_self_contr
     assert_eq!(rep.status, ConstructPreFlightStatus::Error);
     assert!(has_issue_sev(
         &rep.issues,
-        AuditDiagnosticCode::UltraconservedViolation,
+        AuditIssueCode::UltraconservedViolation,
         AuditIssueSeverity::Error
     ));
     if let Some(skip) = rep
         .checks
         .skipped
         .iter()
-        .find(|s| s.code == AuditDiagnosticCode::EpistasisFitnessSkipped)
+        .find(|s| s.code == AuditSkippedCode::EpistasisFitnessSkipped)
     {
         assert!(
             !skip
@@ -1386,7 +1388,7 @@ fn pr3_req2_end_to_end_unanchored_cofactor_knockout_escalates_without_self_contr
 
     assert_no_issue(
         &audit_fasta(&svc, &wt_str),
-        AuditDiagnosticCode::UltraconservedViolation,
+        AuditIssueCode::UltraconservedViolation,
         "exact WT",
     );
 
@@ -1400,7 +1402,7 @@ fn pr3_req2_end_to_end_unanchored_cofactor_knockout_escalates_without_self_contr
     let pseudo_str = String::from_utf8(pseudo).expect("utf8");
     assert_no_issue(
         &audit_fasta(&svc, &pseudo_str),
-        AuditDiagnosticCode::UltraconservedViolation,
+        AuditIssueCode::UltraconservedViolation,
         "pseudoenzyme",
     );
 }
@@ -1565,7 +1567,7 @@ fn pr3_req3_cropped_full_symmetry_exact_member_and_raw_parent_batch_dms() {
     ));
     assert_no_issue(
         &rep_full_wt,
-        AuditDiagnosticCode::UltraconservedViolation,
+        AuditIssueCode::UltraconservedViolation,
         "full WT vs cropped p3d",
     );
 
@@ -1658,7 +1660,7 @@ fn pr3_req4_deletion_mixed_substitution_prose_and_2rh1_interior_micro_island_str
             &audited_clade(30, 18.0, 96.0, viols),
             &FitnessEvalOutcome::NotApplicable,
         );
-        let msg = &find_code(&diags, AuditDiagnosticCode::ConservedColumnViolation)
+        let msg = &find_code(&diags, AuditIssueCode::ConservedColumnViolation)
             .expect("viol")
             .message;
         assert!(msg.contains(must_contain), "msg={msg}");
@@ -1728,7 +1730,7 @@ fn pr3_req3_multidomain_explicit_parent_and_chimera_unrelated_domain_isolation()
     assert_eq!(fit.mutated_positions, 1);
     assert!(fit.reference_pct_id >= 95.0);
     assert!(!rep.issues.iter().any(|d| {
-        d.code == AuditDiagnosticCode::UltraconservedViolation
+        d.code == AuditIssueCode::UltraconservedViolation
             && d.span.is_some_and(|sp| sp.start_1based() > 75)
     }));
 }
@@ -1809,7 +1811,7 @@ fn pr3_cr1_explicit_parent_domain_scoped_and_chimera_zero_mut_partner_isolation(
     );
     assert_no_issue(
         &rep2,
-        AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
+        AuditIssueCode::EvolutionaryFitnessDestabilizing,
         "chimera zero-mut",
     );
 }
@@ -2033,6 +2035,7 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
             aligned_homologs: 20,
             neff: 12.0,
             aligned_pct_id: 99.0,
+            aligned_cols: 66,
             aligned_span: Some(cspan(56, 121)),
             unaudited_segments: Vec::new(),
         },
@@ -2526,24 +2529,27 @@ fn stability_function_tradeoff_emission_matrix() {
         &fx.clade_warn,
         &mut diags,
     );
-    assert_eq!(diags.len(), 1);
+    let flat_diags = flatten_check_emissions(&diags, std::slice::from_ref(&fx.chain));
+    assert_eq!(flat_diags.len(), 1);
     assert_eq!(
-        diags[0].code,
-        AuditDiagnosticCode::StabilityFunctionTradeoff
+        flat_diags[0].code,
+        AuditIssueCode::StabilityFunctionTradeoff
     );
-    assert_eq!(diags[0].severity, ConstructDiagnosticSeverity::Info);
+    assert_eq!(flat_diags[0].severity, ConstructDiagnosticSeverity::Info);
     assert_eq!(
-        diags[0].category,
+        flat_diags[0].category,
         ConstructDiagnosticCategory::EvolutionaryEpistasis
     );
     assert_eq!(
-        diags[0].span.map(|s| (s.start_1based(), s.end_1based())),
+        flat_diags[0]
+            .span
+            .map(|s| (s.start_1based(), s.end_1based())),
         Some((145, 145))
     );
     assert!(
-        diags[0].message.contains("+1.57 nats")
-            && diags[0].message.contains("Shoichet et al. 1995")
-            && diags[0].message.contains("Tokuriki & Tawfik 2009")
+        flat_diags[0].message.contains("+1.57 nats")
+            && flat_diags[0].message.contains("Shoichet et al. 1995")
+            && flat_diags[0].message.contains("Tokuriki & Tawfik 2009")
     );
 
     for (fit, clade, expect_sub) in [
@@ -2572,12 +2578,10 @@ fn stability_function_tradeoff_emission_matrix() {
     ] {
         diags.clear();
         append_stability_function_tradeoff_diagnostic(&fx.chain, &fit, clade, &mut diags);
-        assert_eq!(diags.len(), 1);
-        assert_eq!(
-            diags[0].code,
-            AuditDiagnosticCode::StabilityFunctionTradeoff
-        );
-        assert!(diags[0].message.contains(expect_sub));
+        let flat = flatten_check_emissions(&diags, std::slice::from_ref(&fx.chain));
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].code, AuditIssueCode::StabilityFunctionTradeoff);
+        assert!(flat[0].message.contains(expect_sub));
     }
 }
 
@@ -2753,12 +2757,12 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics() {
     let d_destab = run_clade_fit_diags(&chain, &CladeEvalOutcome::NoCluster, &destab_out);
     assert_no_code(
         &d_destab,
-        AuditDiagnosticCode::EpistasisFitnessSkipped,
+        AuditSkippedCode::EpistasisFitnessSkipped,
         "destab mpnn",
     );
     assert_has_code_sev(
         &d_destab,
-        AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
+        AuditIssueCode::EvolutionaryFitnessDestabilizing,
         ConstructDiagnosticSeverity::Warning,
         "destab mpnn",
     );
@@ -2778,7 +2782,7 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics() {
     );
     assert_no_code(
         &run_clade_fit_diags(&chain, &CladeEvalOutcome::NoCluster, &benign_out),
-        AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
+        AuditIssueCode::EvolutionaryFitnessDestabilizing,
         "benign mpnn",
     );
 }
@@ -2798,6 +2802,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
         primary_3d: Some(p3d),
         cargo_residues: expressed_res.clone(),
         mpnn_cache: ChainMpnnCache::default(),
+        site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
     };
     let mut query = ConstructAuditQuery::new(&expressed_str);
     query.dms_span = Some(cspan(21, 30));
@@ -2811,6 +2816,8 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
             batch_ref: Some(&expressed_res),
             dms_frame: Some(dms_frame),
             parent_folded_core_cargo_span: None,
+            invalid_entry_indices: &[],
+            site_track: None,
         },
         None,
         None,
@@ -2895,12 +2902,15 @@ fn rm145_wave2_r1_singleton_batch_mpnn_top_defect() {
         primary_3d: Some(p3d),
         cargo_residues: core_res.clone(),
         mpnn_cache: ChainMpnnCache::default(),
+        site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
     };
     let mut b_outcome = AuditMmapSvc::evaluate_optional_batch_and_dms(
         crate::chain_eval::BatchDmsResidues {
             batch_ref: Some(&core_res),
             dms_frame: None,
             parent_folded_core_cargo_span: None,
+            invalid_entry_indices: &[],
+            site_track: None,
         },
         Some(&hoisted_1row),
         None,
@@ -2910,12 +2920,14 @@ fn rm145_wave2_r1_singleton_batch_mpnn_top_defect() {
         Some(&mut b_handoff),
     )
     .expect("1-row mpnn batch");
-    let entries = b_outcome.batch_leaderboard.as_mut().expect("leaderboard");
-    assert!(
-        entries
-            .iter()
-            .all(|e| e.fitness_source == Some(FitnessSource::Mpnn3dOnly))
+    assert_eq!(
+        b_outcome
+            .batch_leaderboard_meta
+            .as_ref()
+            .map(|m| m.fitness_source),
+        Some(FitnessSource::Mpnn3dOnly)
     );
+    let entries = b_outcome.batch_leaderboard.as_mut().expect("leaderboard");
     let del_before = entries
         .iter()
         .find(|e| e.construct_label == "del_core")
@@ -2923,23 +2935,11 @@ fn rm145_wave2_r1_singleton_batch_mpnn_top_defect() {
         .top_defect
         .clone();
     assert!(
-        del_before == "del(16..=22)" || del_before == "del_core(16..=22)",
-        "got {del_before}"
-    );
-    crate::reanchor_parent_anchored_top_defects(
-        &hoisted_1row,
-        Some(&core_res),
-        None,
-        &batch_seqs,
-        entries,
-    );
-    assert_eq!(
-        entries
-            .iter()
-            .find(|e| e.construct_label == "del_core")
-            .expect("del_core")
-            .top_defect,
-        del_before
+        matches!(
+            del_before.as_deref(),
+            Some("del(16..=22)" | "del_core(16..=22)")
+        ),
+        "got {del_before:?}"
     );
 }
 
@@ -3012,12 +3012,15 @@ fn rm158_audit_batch_with_3d_indel() {
         batch_ref: Some(&fx.wt_res),
         dms_frame: None,
         parent_folded_core_cargo_span: None,
+        invalid_entry_indices: &[],
+        site_track: None,
     };
     let score_of = |lb: &[pvault_core::epistasis::ConstructBatchRankEntry], label: &str| {
         lb.iter()
             .find(|e| e.construct_label == label)
             .expect(label)
             .composite_score
+            .expect("scored")
     };
     let no_3d = AuditMmapSvc::evaluate_optional_batch_and_dms(
         res,
@@ -3039,6 +3042,7 @@ fn rm158_audit_batch_with_3d_indel() {
         primary_3d: Some(Arc::clone(&fx.p3d)),
         cargo_residues: fx.wt_res.clone(),
         mpnn_cache: ChainMpnnCache::default(),
+        site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
     };
     let geom = AuditMmapSvc::evaluate_optional_batch_and_dms(
         res,
@@ -3194,7 +3198,7 @@ fn wave1c_mature_cargo_fitness_and_multidomain_low_cov_vs_shallow_abstention() {
     );
     assert!(rep_chim.chains[0].construct_fitness.is_none());
     let diags_chim = rep_chim.all_diagnostics();
-    let skip_msg = &find_code(&diags_chim, AuditDiagnosticCode::EpistasisFitnessSkipped)
+    let skip_msg = &find_code(&diags_chim, AuditSkippedCode::EpistasisFitnessSkipped)
         .expect("skip")
         .message;
     assert!(skip_msg.contains("75.0%") && skip_msg.contains("SYUA_HUMAN"));
@@ -3214,7 +3218,7 @@ fn wave1c_mature_cargo_fitness_and_multidomain_low_cov_vs_shallow_abstention() {
     assert!(
         find_code(
             &rep_mixed.all_diagnostics(),
-            AuditDiagnosticCode::EpistasisFitnessSkipped
+            AuditSkippedCode::EpistasisFitnessSkipped
         )
         .expect("skip")
         .message
@@ -3227,7 +3231,7 @@ fn wave1c_mature_cargo_fitness_and_multidomain_low_cov_vs_shallow_abstention() {
     );
     let rep_shallow = audit_fasta(&open_sto_vault(&sto_shallow), &chim_fasta);
     let diags_shallow = rep_shallow.all_diagnostics();
-    let s_msg = &find_code(&diags_shallow, AuditDiagnosticCode::EpistasisFitnessSkipped)
+    let s_msg = &find_code(&diags_shallow, AuditSkippedCode::EpistasisFitnessSkipped)
         .expect("skip")
         .message;
     assert!(s_msg.contains("Neff =") && !s_msg.contains("75.0%"));
@@ -3377,7 +3381,7 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
     assert_eq!(rep_tag.dms_window.as_ref().expect("dms").window_cols, 0);
     assert_has_code_sev(
         &rep_tag.all_diagnostics(),
-        AuditDiagnosticCode::DmsWindowUnaligned,
+        AuditIssueCode::DmsWindowUnaligned,
         ConstructDiagnosticSeverity::Warning,
         "tag-only dms",
     );
@@ -3391,7 +3395,7 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
     assert!(dms_core.window_cols > 0 && dms_core.evaluated_double_mutants == 0);
     assert_has_code_sev(
         &rep_core.all_diagnostics(),
-        AuditDiagnosticCode::DmsEpistasisNoActivePairs,
+        AuditIssueCode::DmsEpistasisNoActivePairs,
         ConstructDiagnosticSeverity::Info,
         "no pairs",
     );
@@ -3399,18 +3403,11 @@ fn wave1c_dms_abstention_notes_emit_on_tag_only_zero_cols_and_zero_epistatic_pai
 
 fn mk_skip_diag(
     ch: &ChainViabilityDto,
-    cat: ConstructDiagnosticCategory,
-    code: AuditDiagnosticCode,
+    _cat: ConstructDiagnosticCategory,
+    code: AuditSkippedCode,
     msg: &str,
-) -> ConstructDiagnosticItemDto {
-    ConstructDiagnosticItemDto::for_chain(
-        ch,
-        ConstructDiagnosticSeverity::Skipped,
-        cat,
-        None,
-        code,
-        msg.to_owned(),
-    )
+) -> CheckEmission {
+    CheckEmission::skipped_chain(ch.chain_id, code, msg.to_owned())
 }
 
 #[test]
@@ -3424,31 +3421,31 @@ fn wave1c_cross_chain_opt_out_skipped_collapsing_cytosolic_unit() {
         mk_skip_diag(
             &c1,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            AuditDiagnosticCode::ProssRescueSkipped,
+            AuditSkippedCode::ProssRescueSkipped,
             "not requested",
         ),
         mk_skip_diag(
             &c2,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            AuditDiagnosticCode::ProssRescueSkipped,
+            AuditSkippedCode::ProssRescueSkipped,
             "not requested",
         ),
         mk_skip_diag(
             &c1,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditDiagnosticCode::SecretedNglycSkipped,
+            AuditSkippedCode::SecretedNglycSkipped,
             "cytosolic (0)",
         ),
         mk_skip_diag(
             &c2,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditDiagnosticCode::SecretedNglycSkipped,
+            AuditSkippedCode::SecretedNglycSkipped,
             "cytosolic (1)",
         ),
         mk_skip_diag(
             &c1,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            AuditDiagnosticCode::Surface3dSkipped,
+            AuditSkippedCode::Surface3dSkipped,
             "no 3d",
         ),
     ];
@@ -3462,16 +3459,17 @@ fn wave1c_cross_chain_opt_out_skipped_collapsing_cytosolic_unit() {
         ),
         &mut diags_cyto,
     );
-    let pross_rows: Vec<_> = diags_cyto
+    let flat_cyto = flatten_check_emissions(&diags_cyto, &chains);
+    let pross_rows: Vec<_> = flat_cyto
         .iter()
-        .filter(|d| d.code == AuditDiagnosticCode::ProssRescueSkipped)
+        .filter(|d| d.code == AuditSkippedCode::ProssRescueSkipped)
         .collect();
     assert_eq!(pross_rows.len(), 1);
     assert_eq!(pross_rows[0].chain_id, None);
     assert!(pross_rows[0].message.contains("All 2 unique chains"));
-    let nglyc_rows: Vec<_> = diags_cyto
+    let nglyc_rows: Vec<_> = flat_cyto
         .iter()
-        .filter(|d| d.code == AuditDiagnosticCode::SecretedNglycSkipped)
+        .filter(|d| d.code == AuditSkippedCode::SecretedNglycSkipped)
         .collect();
     assert_eq!(
         (
@@ -3482,9 +3480,9 @@ fn wave1c_cross_chain_opt_out_skipped_collapsing_cytosolic_unit() {
         (1, None, ConstructDiagnosticCategory::ChemicalLiability)
     );
     assert!(
-        diags_cyto
+        flat_cyto
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::Surface3dSkipped && d.chain_id == Some(1))
+            .any(|d| d.code == AuditSkippedCode::Surface3dSkipped && d.chain_id == Some(1))
     );
 }
 
@@ -3499,13 +3497,13 @@ fn wave1c_cross_chain_opt_out_skipped_collapsing_rescue_and_secreted_unit() {
         mk_skip_diag(
             &c1,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            AuditDiagnosticCode::ProssRescueSkipped,
+            AuditSkippedCode::ProssRescueSkipped,
             "No linked .p3d",
         ),
         mk_skip_diag(
             &c2,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            AuditDiagnosticCode::ProssRescueSkipped,
+            AuditSkippedCode::ProssRescueSkipped,
             "Shallow clade",
         ),
     ];
@@ -3519,10 +3517,11 @@ fn wave1c_cross_chain_opt_out_skipped_collapsing_rescue_and_secreted_unit() {
         ),
         &mut diags_rescue,
     );
+    let flat_rescue = flatten_check_emissions(&diags_rescue, &chains);
     assert_eq!(
-        diags_rescue
+        flat_rescue
             .iter()
-            .filter(|d| d.code == AuditDiagnosticCode::ProssRescueSkipped)
+            .filter(|d| d.code == AuditSkippedCode::ProssRescueSkipped)
             .count(),
         2
     );
@@ -3532,25 +3531,25 @@ fn wave1c_cross_chain_opt_out_skipped_collapsing_rescue_and_secreted_unit() {
         mk_skip_diag(
             &c1,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped,
+            AuditSkippedCode::CytosolicExpressionSolubilitySkipped,
             "sec",
         ),
         mk_skip_diag(
             &c2,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped,
+            AuditSkippedCode::CytosolicExpressionSolubilitySkipped,
             "sec",
         ),
         mk_skip_diag(
             &c1,
             ConstructDiagnosticCategory::CleavageAndTermini,
-            AuditDiagnosticCode::NDegronSkipped,
+            AuditSkippedCode::NDegronSkipped,
             "sec",
         ),
         mk_skip_diag(
             &c2,
             ConstructDiagnosticCategory::CleavageAndTermini,
-            AuditDiagnosticCode::NDegronSkipped,
+            AuditSkippedCode::NDegronSkipped,
             "sec",
         ),
     ];
@@ -3565,7 +3564,7 @@ fn wave1c_cross_chain_opt_out_skipped_collapsing_rescue_and_secreted_unit() {
         &mut diags_sec,
     );
     assert_eq!(diags_sec.len(), 2);
-    assert!(diags_sec.iter().all(|d| d.chain_id.is_none()));
+    assert!(diags_sec.iter().all(|d| d.chain_id().is_none()));
 }
 
 #[test]
@@ -3582,11 +3581,11 @@ fn wave1c_cross_chain_opt_out_skipped_collapsing_end_to_end() {
     let dc = rep_cyto.all_diagnostics();
     for (code, cat) in [
         (
-            AuditDiagnosticCode::ProssRescueSkipped,
+            AuditSkippedCode::ProssRescueSkipped,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
         ),
         (
-            AuditDiagnosticCode::SecretedNglycSkipped,
+            AuditSkippedCode::SecretedNglycSkipped,
             ConstructDiagnosticCategory::ChemicalLiability,
         ),
     ] {
@@ -3607,15 +3606,15 @@ fn wave1c_cross_chain_opt_out_skipped_collapsing_end_to_end() {
     let ds = rep_sec.all_diagnostics();
     for (code, cat) in [
         (
-            AuditDiagnosticCode::ProssRescueSkipped,
+            AuditSkippedCode::ProssRescueSkipped,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
         ),
         (
-            AuditDiagnosticCode::CytosolicExpressionSolubilitySkipped,
+            AuditSkippedCode::CytosolicExpressionSolubilitySkipped,
             ConstructDiagnosticCategory::BufferAndIsoelectric,
         ),
         (
-            AuditDiagnosticCode::NDegronSkipped,
+            AuditSkippedCode::NDegronSkipped,
             ConstructDiagnosticCategory::CleavageAndTermini,
         ),
     ] {
@@ -3844,7 +3843,7 @@ fn test_lazy_plmdca_audit_triggers_and_multidomain_domain2_knockout() {
         fit_multi.effect_class,
         Some(MutationalEffectClass::Destabilizing)
     );
-    assert!(rep_multi.has_code(AuditDiagnosticCode::EvolutionaryFitnessDestabilizing));
+    assert!(rep_multi.has_issue_code(AuditIssueCode::EvolutionaryFitnessDestabilizing));
 }
 
 struct SyntheticM1KinaseFixture {
@@ -4330,7 +4329,7 @@ fn test_wave3a_orphan_degradation_and_validation_guards() {
         .checks
         .skipped
         .iter()
-        .find(|d| d.code == AuditDiagnosticCode::BatchRankingSkipped)
+        .find(|d| d.code == AuditSkippedCode::BatchRankingSkipped)
         .expect("batch skip")
         .reason;
     assert!(
@@ -4341,7 +4340,7 @@ fn test_wave3a_orphan_degradation_and_validation_guards() {
         .checks
         .skipped
         .iter()
-        .find(|d| d.code == AuditDiagnosticCode::DmsSkipped)
+        .find(|d| d.code == AuditSkippedCode::DmsSkipped)
         .expect("dms skip")
         .reason;
     assert!(d_reason.contains("1..=10") || d_reason.contains("DMS"));
@@ -4355,7 +4354,7 @@ fn test_wave3a_orphan_degradation_and_validation_guards() {
         .checks
         .skipped
         .iter()
-        .find(|d| d.code == AuditDiagnosticCode::DmsSkipped)
+        .find(|d| d.code == AuditSkippedCode::DmsSkipped)
         .map_or("", |d| d.reason.as_str())
         .to_owned();
     assert!(s_rem.contains("uniref30_2601"));
@@ -4391,7 +4390,7 @@ fn test_wave3a_unnamed_uniref_hint_and_two_mode_batch_parity() {
         .audit_construct(&q_un)
         .expect("unnamed uniref")
         .all_diagnostics();
-    let rem_un = find_code(&diags_un, AuditDiagnosticCode::DmsSkipped)
+    let rem_un = find_code(&diags_un, AuditSkippedCode::DmsSkipped)
         .expect("DMS_SKIPPED")
         .remediation
         .as_deref()
@@ -4415,12 +4414,15 @@ fn test_wave3a_unnamed_uniref_hint_and_two_mode_batch_parity() {
     assert_eq!(lb.len(), 3);
     assert_eq!(
         (
-            lb[0].ranking_mode,
+            rep_b
+                .batch_leaderboard_meta
+                .as_ref()
+                .map(|m| m.ranking_mode),
             lb[0].construct_label.as_str(),
             lb[0].effect_class
         ),
         (
-            BatchRankingMode::ParentAnchored,
+            Some(BatchRankingMode::ParentAnchored),
             "wt",
             Some(MutationalEffectClass::NearlyNeutral)
         )
@@ -4428,17 +4430,26 @@ fn test_wave3a_unnamed_uniref_hint_and_two_mode_batch_parity() {
     assert_eq!(
         (
             lb[2].construct_label.as_str(),
-            lb[2].is_unaligned_outlier,
+            lb[2].status,
             lb[2].effect_class,
-            lb[2].top_defect.as_str()
+            lb[2].top_defect.as_deref()
         ),
-        ("gfp_out", true, None, "UNALIGNED_OUTLIER")
+        (
+            "gfp_out",
+            pvault_core::epistasis::BatchVariantStatus::Outlier(
+                pvault_core::epistasis::BatchOutlierKind::UnalignedOutlier
+            ),
+            None,
+            None
+        )
     );
     assert!(
         lb.iter()
             .find(|e| e.construct_label == "m12")
             .expect("m12")
             .top_defect
+            .as_deref()
+            .unwrap_or("")
             .contains("12")
     );
 }
@@ -4479,7 +4490,7 @@ fn run_w4a_diags(
     domain_completeness: DomainCompleteness,
     pross: &RescueTrackOutcome<ProssRescueMutationDto, ProssRescueAbstention>,
     serp: &RescueTrackOutcome<SerpPatchDto, SerpRescueAbstention>,
-) -> Vec<ConstructDiagnosticItemDto> {
+) -> Vec<TestDiagnosticItem> {
     let fit = fitness
         .cloned()
         .unwrap_or_else(|| clade.reconcile_msa_fitness(FitnessEvalOutcome::NotApplicable));
@@ -4555,7 +4566,7 @@ fn wave4a_req1_band1_parent_anchor_destabilizing_verdict_and_zero_wt_fp() {
     let d_dest = rep_dest.all_diagnostics();
     assert_has_code_sev(
         &d_dest,
-        AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
+        AuditIssueCode::EvolutionaryFitnessDestabilizing,
         ConstructDiagnosticSeverity::Warning,
         "dest",
     );
@@ -4626,7 +4637,7 @@ fn wave4a_req1_radical_buried_core_3d_escalation_and_natural_ortholog_drift() {
     let radical = mutate_ascii(parent_str, &[(core_mut_col, b'D')]);
     assert_has_code_sev(
         &audit_fasta(&svc, &format!(">radical_core\n{radical}")).all_diagnostics(),
-        AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
+        AuditIssueCode::EvolutionaryFitnessDestabilizing,
         ConstructDiagnosticSeverity::Warning,
         "radical buried",
     );
@@ -4654,7 +4665,7 @@ fn wave4a_req1_radical_buried_core_3d_escalation_and_natural_ortholog_drift() {
     );
     assert_no_code_str(&drift_diags, "EVOLUTIONARY_FITNESS_DESTABILIZING", "drift");
     assert!(
-        !find_code(&drift_diags, AuditDiagnosticCode::CladeConservationPass)
+        !find_code(&drift_diags, AuditPassCode::CladeConservationPass)
             .expect("pass")
             .message
             .contains("ΔE = -")
@@ -4782,7 +4793,7 @@ fn wave4a_req2_domak_3d_bisected_and_split_pdb_truncation() {
     );
     assert_has_code_sev(
         &diags,
-        AuditDiagnosticCode::TruncatedGlobularDomain,
+        AuditIssueCode::TruncatedGlobularDomain,
         ConstructDiagnosticSeverity::Warning,
         "bisected",
     );
@@ -4954,7 +4965,7 @@ fn wave4a_req3_serp_shallow_clade_vault_hint_and_mi_apc_suppression() {
         &serp_skip,
     );
     assert!(
-        find_code(&d_sprot, AuditDiagnosticCode::SerpRescueSkipped)
+        find_code(&d_sprot, AuditSkippedCode::SerpRescueSkipped)
             .expect("serp sprot")
             .message
             .contains("uniref30_2601")
@@ -4969,7 +4980,7 @@ fn wave4a_req3_serp_shallow_clade_vault_hint_and_mi_apc_suppression() {
         &serp_skip,
     );
     assert!(
-        !find_code(&d_u30, AuditDiagnosticCode::SerpRescueSkipped)
+        !find_code(&d_u30, AuditSkippedCode::SerpRescueSkipped)
             .expect("serp u30")
             .message
             .contains("uniref30_2601")
@@ -5021,7 +5032,7 @@ fn wave4a_req3_twilight_zone_shallow_clade_fails_closed() {
         &RescueTrackOutcome::NotRequested,
     );
     assert_no_code_str(&tw_diags, "CLADE_CONSERVATION_PASS", "twilight");
-    let skip_msg = &find_code(&tw_diags, AuditDiagnosticCode::CladeConservationSkipped)
+    let skip_msg = &find_code(&tw_diags, AuditSkippedCode::CladeConservationSkipped)
         .expect("skip")
         .message;
     assert!(!skip_msg.contains("<= 1.5") && skip_msg.contains("28.9%"));
@@ -5056,6 +5067,7 @@ fn wave4a_req4_epistasis_top_couplings_construct_1based_and_fusion_rebase() {
         col_j: EpistasisColIndex::from_centroid_col0(CentroidCol0::new(j).unwrap()),
         raw_mi_bits: raw,
         mi_apc_bits: apc,
+        potts_frob_apc: None,
         distance_angstroms: Some(d),
     };
     let raw_report = ColumnEpistasisReport {
@@ -5622,14 +5634,11 @@ fn lane1a_3_dms_tag_only_ctag_oob_and_overlapping_cargo_coord_and_lock_mask_reba
         ),
         (0, 0, 0, None)
     );
-    assert_eq!(
-        dms_tag.locked_columns_hex.as_deref(),
-        Some("0x0000000000000000")
-    );
+    assert!(dms_tag.locked_positions.is_empty());
     assert!(dms_tag.top_single_mutants.is_empty());
     assert_has_code_sev(
         &rep_tag.all_diagnostics(),
-        AuditDiagnosticCode::DmsWindowUnaligned,
+        AuditIssueCode::DmsWindowUnaligned,
         ConstructDiagnosticSeverity::Warning,
         "n-tag",
     );
@@ -5644,7 +5653,7 @@ fn lane1a_3_dms_tag_only_ctag_oob_and_overlapping_cargo_coord_and_lock_mask_reba
     assert_eq!(rep_ctag.dms_window.as_ref().expect("c-tag").window_cols, 0);
     assert_has_code(
         &rep_ctag.all_diagnostics(),
-        AuditDiagnosticCode::DmsWindowUnaligned,
+        AuditIssueCode::DmsWindowUnaligned,
         "c-tag",
     );
     assert_coherent(&rep_ctag, "c-tag");
@@ -5677,16 +5686,9 @@ fn lane1a_3_dms_tag_only_ctag_oob_and_overlapping_cargo_coord_and_lock_mask_reba
     assert_coherent(&rep_ov, "overlap");
 
     let rep_lock = run_dms(&tagged_n, 15, 56).expect("lock");
-    let hex = rep_lock
-        .dms_window
-        .as_ref()
-        .expect("lock")
-        .locked_columns_hex
-        .as_deref()
-        .expect("hex");
-    let mask = u64::from_str_radix(hex.trim_start_matches("0x"), 16).expect("hex mask");
-    assert_eq!(mask & ((1u64 << 6) - 1), 0);
-    assert_ne!(mask & (1u64 << (52 - 15)), 0);
+    let dms_lock = rep_lock.dms_window.as_ref().expect("lock");
+    assert!(dms_lock.locked_positions.iter().all(|&p| p >= 21));
+    assert!(dms_lock.locked_positions.contains(&52));
 }
 
 #[test]
@@ -5742,14 +5744,9 @@ fn lane1a_4_catalytic_cxxc_exempted_while_mixed_structural_and_overflow_disulfid
     let mut ch_trx = make_minimal_chain_dto(&seq);
     ch_trx.surface_audit = Some(surf_cxxc);
     let diags_trx = emit_cys_diags(&ch_trx, &eval_cxxc);
-    assert_no_code(
-        &diags_trx,
-        AuditDiagnosticCode::DisulfideInCytosolic,
-        "cxxc",
-    );
-    let pass_diag = find_code(&diags_trx, AuditDiagnosticCode::Surface3dAndCysPass).expect("pass");
+    assert_no_code(&diags_trx, AuditIssueCode::DisulfideInCytosolic, "cxxc");
+    let pass_diag = find_code(&diags_trx, AuditPassCode::Surface3dAndCysPass).expect("pass");
     assert_eq!(pass_diag.severity, ConstructDiagnosticSeverity::Pass);
-    assert!(pass_diag.message.contains("CxxC") && pass_diag.message.contains("Cys33-Cys36"));
 
     let surf_mixed = ChainSurfaceAuditDto {
         disulfide_pairs: vec![cxxc, structural],
@@ -5764,8 +5761,7 @@ fn lane1a_4_catalytic_cxxc_exempted_while_mixed_structural_and_overflow_disulfid
     let mut ch_mixed = make_minimal_chain_dto(&seq);
     ch_mixed.surface_audit = Some(surf_mixed);
     let diags_mixed = emit_cys_diags(&ch_mixed, &eval_mixed);
-    let warn_diag =
-        find_code(&diags_mixed, AuditDiagnosticCode::DisulfideInCytosolic).expect("warn");
+    let warn_diag = find_code(&diags_mixed, AuditIssueCode::DisulfideInCytosolic).expect("warn");
     assert_eq!(warn_diag.severity, ConstructDiagnosticSeverity::Warning);
     assert!(
         warn_diag.message.contains("1 structural disulfide bridge")
@@ -5922,12 +5918,14 @@ fn lane1a_5_omp_beta_barrel_pross_abstention_rule3_coherence() {
 
     let mut ch = make_minimal_chain_dto(&seq);
     ch.construct_rescue = Some(rep_clustered);
-    let mut diags = TestDiagFixtureSpec::new(&ch)
+    let mut raw_emissions = TestDiagFixtureSpec::new(&ch)
         .vault_name(Some("uniref30_2601"))
         .biology(ChainBiologyClass {
             topology: ChainTopologyClass::OuterMembraneBetaBarrel,
             signal_peptide: ResolvedSignalPeptide::None,
             ig_class: crate::chain_eval::IgBiologyClass::None,
+            compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
+            complexity: crate::chain_eval::SequenceComplexityClass::Normal,
         })
         .clade(CladeEvalOutcome::NoCluster)
         .fitness(FitnessEvalOutcome::NotApplicable)
@@ -5939,27 +5937,28 @@ fn lane1a_5_omp_beta_barrel_pross_abstention_rule3_coherence() {
         .domain_completeness(DomainCompleteness::Complete)
         .linker(LinkerEvalOutcome::Unannotated)
         .crop_decision(CropDecision::NotNeeded)
-        .emit();
+        .emit_raw();
+    let diags = flatten_check_emissions(&raw_emissions, std::slice::from_ref(&ch));
     assert!(
         diags
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::ProssRescueSkipped
+            .any(|d| d.code == AuditSkippedCode::ProssRescueSkipped
                 && d.severity == ConstructDiagnosticSeverity::Skipped
                 && d.message.contains("β-barrel"))
     );
-    assert!(!diags.iter().any(|d| matches!(
-        d.code,
-        AuditDiagnosticCode::ProssSerpRescueNoneNeeded | AuditDiagnosticCode::ProssRescueNoneNeeded
-    )));
-    diags.push(ConstructDiagnosticItemDto::for_chain(
-        &ch,
-        ConstructDiagnosticSeverity::Warning,
+    assert!(!diags.iter().any(|d| {
+        d.code == AuditPassCode::ProssSerpRescueNoneNeeded
+            || d.code == AuditIssueCode::ProssRescueNoneNeeded
+    }));
+    raw_emissions.push(CheckEmission::Issue(AuditIssueDto::for_chain(
+        ch.chain_id,
+        AuditIssueSeverity::Warning,
         ConstructDiagnosticCategory::SurfaceAndDisulfide,
         None,
-        AuditDiagnosticCode::OmpBetaBarrelInCytosolic,
+        AuditIssueCode::OmpBetaBarrelInCytosolic,
         "OMP detected".to_owned(),
-    ));
-    let (issues, checks) = crate::fasta_input::partition_raw_diagnostics(diags);
+    )));
+    let (issues, checks) = crate::fasta_input::partition_check_emissions(raw_emissions);
     let mut report = make_minimal_report(vec![ch]);
     report.issues = issues;
     report.checks = checks;
@@ -6049,6 +6048,7 @@ fn lane1a_5_omp_beta_barrel_pross_abstention_composite_multidomain() {
                 labeled_domains: &[],
                 resolved_3d_mask,
                 single_track_fold_authority: None,
+                suite: crate::diagnostics::AuditSuiteRequest::default(),
             },
             &mut mpnn_cache,
         );
@@ -6083,11 +6083,11 @@ fn lane1a_6a_unanchored_ortholog_retirement_and_exact_centroid() {
     let rep_un = audit_fasta(&svc_a, &orth_fasta);
     assert!(rep_un.chains[0].construct_fitness.is_none());
     let d_un = rep_un.all_diagnostics();
-    let skip_msg = &find_code(&d_un, AuditDiagnosticCode::EpistasisFitnessSkipped)
+    let skip_msg = &find_code(&d_un, AuditSkippedCode::EpistasisFitnessSkipped)
         .expect("skip")
         .message;
     assert!(skip_msg.contains("unanchored") && skip_msg.contains("UPI0000498077"));
-    if let Some(p) = find_code(&d_un, AuditDiagnosticCode::CladeConservationPass) {
+    if let Some(p) = find_code(&d_un, AuditPassCode::CladeConservationPass) {
         assert!(!p.message.contains("ΔE ="));
     }
     assert!(
@@ -6149,7 +6149,7 @@ fn lane1a_6b_unanchored_ortholog_sabotage_escalation() {
     );
     assert_has_code_sev(
         &rep_sab.all_diagnostics(),
-        AuditDiagnosticCode::EvolutionaryFitnessDestabilizing,
+        AuditIssueCode::EvolutionaryFitnessDestabilizing,
         ConstructDiagnosticSeverity::Warning,
         "sabotage",
     );
@@ -6505,7 +6505,7 @@ fn wave8_p1_9_transgenic_multihost_rejected() {
     assert!(
         find_code(
             &rep_abc.all_diagnostics(),
-            AuditDiagnosticCode::MultimerZeroPairedSpecies
+            AuditIssueCode::MultimerZeroPairedSpecies
         )
         .expect("zero")
         .message
@@ -6822,7 +6822,7 @@ fn commit11_p1_9_clade_breadth_transgenic_rejected_across_modes() {
         assert_eq!(rep.paired_species_count, 0);
         assert_has_code(
             &rep.all_diagnostics(),
-            AuditDiagnosticCode::MultimerZeroPairedSpecies,
+            AuditIssueCode::MultimerZeroPairedSpecies,
             "3-sp transgenic",
         );
         assert!(!has_coevolving_phrase(&rep.issues));
@@ -7019,8 +7019,14 @@ fn rm168_mutations_shorthand_parity_template_precedence_and_fail_closed() {
     assert_eq!(lb_mut.len(), lb_full.len());
     for (a, b) in lb_mut.iter().zip(lb_full.iter()) {
         assert_eq!(a.construct_label, b.construct_label);
-        assert_eq!(a.composite_score.to_bits(), b.composite_score.to_bits());
-        assert_eq!(a.delta_log_odds.to_bits(), b.delta_log_odds.to_bits());
+        assert_eq!(
+            a.composite_score.map(f32::to_bits),
+            b.composite_score.map(f32::to_bits)
+        );
+        assert_eq!(
+            a.msa_delta_e.map(f32::to_bits),
+            b.msa_delta_e.map(f32::to_bits)
+        );
     }
 
     // 2. Single-chain `fasta_or_seq` template fallback

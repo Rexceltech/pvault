@@ -790,7 +790,7 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 let ranked = hoisted
                     .evaluate_construct_batch(black_box(&batch_strings))
                     .expect("evaluate_construct_batch");
-                black_box(ranked[0].composite_score)
+                black_box(ranked.entries[0].composite_score)
             });
         });
 

@@ -682,6 +682,95 @@ pub fn mark_interchain_interface_contacts(
     any_marked
 }
 
+/// Computes exact per-residue minimum inter-chain backbone contact distance
+/// $\min(d_{C_\alpha}, d_{C_\beta}) \le \text{cutoff\_a}$ in rounded tenths of Å (`u16`) into
+/// `min_tenths_out` (`None` when $> \text{cutoff\_a}$), returning `true` iff any contact is found
+/// (`INV-AUDIT-STAGE-SSOT-3`, `RM-171`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Non-negative distance <= cutoff_a * 10 fits cleanly in u16"
+)]
+pub fn compute_interchain_interface_min_dist_tenths(
+    self_atoms: &[BackboneResidueAtoms],
+    partner_atoms: &[BackboneResidueAtoms],
+    cutoff_a: f32,
+    min_tenths_out: &mut [Option<u16>],
+) -> bool {
+    let n_self = self_atoms.len().min(min_tenths_out.len());
+    let n_partner = partner_atoms.len();
+    if n_self == 0 || n_partner == 0 || !cutoff_a.is_finite() || cutoff_a <= 0.0 {
+        return false;
+    }
+    let cutoff_sq = cutoff_a * cutoff_a;
+    let prune_sq = cutoff_sq.mul_add(1.0 + 1e-5, 1e-5);
+
+    let partner_cb: Vec<[f32; 3]> = partner_atoms.iter().map(resolve_interface_cb).collect();
+    let use_aabb = n_partner >= CA_BLOCK_MIN_CHAIN_LEN;
+    let ca_blocks = use_aabb.then(|| CaBlockAabb::from_points_with(partner_atoms, |a| a.ca));
+    let cb_blocks = use_aabb.then(|| CaBlockAabb::from_points_with(&partner_cb, |&p| p));
+
+    let mut any_hit = false;
+    for (i, self_atom) in self_atoms.iter().enumerate().take(n_self) {
+        let s_ca = self_atom.ca;
+        let s_cb = resolve_interface_cb(self_atom);
+        let s_ca_ok = is_finite_xyz(s_ca);
+        let s_cb_ok = is_finite_xyz(s_cb);
+        if !s_ca_ok && !s_cb_ok {
+            continue;
+        }
+        let mut best_sq = f32::INFINITY;
+        if let (Some(p_ca_blks), Some(p_cb_blks)) = (ca_blocks.as_deref(), cb_blocks.as_deref()) {
+            for (b_idx, (ca_blk, cb_blk)) in p_ca_blks.iter().zip(p_cb_blks).enumerate() {
+                let ca_may_hit = s_ca_ok && ca_blk.min_dist_sq_to_point(s_ca) <= prune_sq;
+                let cb_may_hit = s_cb_ok && cb_blk.min_dist_sq_to_point(s_cb) <= prune_sq;
+                if !ca_may_hit && !cb_may_hit {
+                    continue;
+                }
+                let j_lo = b_idx * CA_BLOCK_LEN;
+                let j_hi = (j_lo + CA_BLOCK_LEN).min(n_partner);
+                for j in j_lo..j_hi {
+                    if ca_may_hit {
+                        let d2 = dist_sq(s_ca, partner_atoms[j].ca);
+                        if d2 <= cutoff_sq && d2 < best_sq {
+                            best_sq = d2;
+                        }
+                    }
+                    if cb_may_hit {
+                        let d2 = dist_sq(s_cb, partner_cb[j]);
+                        if d2 <= cutoff_sq && d2 < best_sq {
+                            best_sq = d2;
+                        }
+                    }
+                }
+            }
+        } else {
+            for j in 0..n_partner {
+                if s_ca_ok {
+                    let d2 = dist_sq(s_ca, partner_atoms[j].ca);
+                    if d2 <= cutoff_sq && d2 < best_sq {
+                        best_sq = d2;
+                    }
+                }
+                if s_cb_ok {
+                    let d2 = dist_sq(s_cb, partner_cb[j]);
+                    if d2 <= cutoff_sq && d2 < best_sq {
+                        best_sq = d2;
+                    }
+                }
+            }
+        }
+        if best_sq <= cutoff_sq {
+            let tenths = (best_sq.sqrt() * 10.0)
+                .round()
+                .clamp(0.0, f32::from(u16::MAX)) as u16;
+            min_tenths_out[i] = Some(tenths);
+            any_hit = true;
+        }
+    }
+    any_hit
+}
+
 /// Overlays a per-atom `PV3DASM2` Biological Assembly 1 oligomeric interface boolean mask onto an existing
 /// [`SiteFusionReliability`] slice via idempotent lattice join (`with_oligomer_interface`),
 /// preserving any transmembrane $\alpha$-helix provenance (`INV-MPNN-SITE-GATE-MULTINOISE-1`).

@@ -17,7 +17,7 @@
 //! 5. True 1-aa/3-aa deletions & insertions, compensating 1-del + 1-ins same-length variants, and
 //!    short-domain `< 90%` conservative ortholog fallback parity.
 //! 6. Locked DMS window (`window_cols > 0`, `top_single_mutants.is_empty()`) emitting
-//!    `AuditDiagnosticCode::DmsSkipped` while satisfying `COH-DMS-LOCK-4`.
+//!    `AuditSkippedCode::DmsSkipped` while satisfying `COH-DMS-LOCK-4`.
 
 #![allow(
     clippy::allow_attributes,
@@ -33,7 +33,7 @@ use pvault_3d::mpnn::{
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
-    AuditDiagnosticCode, CoherenceViolationKind, ConstructAuditQuery, VaultAuditExt,
+    AuditSkippedCode, CoherenceViolationKind, ConstructAuditQuery, VaultAuditExt,
     check_report_coherence,
 };
 use pvault_core::epistasis::{
@@ -382,7 +382,7 @@ fn verify_hbb_e7v_regime_full_and_absent_3d(label: &str, msa_slice: &str, hbb_e7
             .checks
             .skipped
             .iter()
-            .any(|s| s.code == AuditDiagnosticCode::ParentMutationsOutsideScoredDomain),
+            .any(|s| s.code == AuditSkippedCode::ParentMutationsOutsideScoredDomainSkipped),
         "[{label}] must emit PARENT_MUTATIONS_OUTSIDE_SCORED_DOMAIN: {:?}",
         rep_no3d.checks.skipped
     );
@@ -423,7 +423,7 @@ fn verify_hbb_e7v_regime_partial_3d(label: &str, msa_slice: &str, hbb_e7v: &str)
             .checks
             .skipped
             .iter()
-            .any(|s| s.code == AuditDiagnosticCode::ParentMutationsOutsideScoredDomain),
+            .any(|s| s.code == AuditSkippedCode::ParentMutationsOutsideScoredDomainSkipped),
         "[{label}] partial 3D crystal missing pos 7 must preserve PARENT_MUTATIONS_OUTSIDE_SCORED_DOMAIN"
     );
     assert!(
@@ -609,7 +609,10 @@ fn canary_batch_wt_mpnn_delta_e_anchored_to_zero_and_rule36() {
         .iter()
         .find(|e| e.construct_label == "MUT50W")
         .expect("MUT50W entry");
-    assert_eq!(wt_entry.ranking_mode, BatchRankingMode::ParentAnchored);
+    assert_eq!(
+        rep.batch_leaderboard_meta.as_ref().map(|m| m.ranking_mode),
+        Some(BatchRankingMode::ParentAnchored)
+    );
     assert_eq!(wt_entry.mutated_sites, 0);
     let wt_mpnn = wt_entry
         .mpnn_3d_delta_e
@@ -680,19 +683,25 @@ fn canary_batch_wt_mpnn_direct_evaluator_and_orphan_3d_anchoring() {
                 mpnn_context: Some(BatchMpnnContext {
                     scale,
                     col_to_mpnn_atom: &col_to_atom,
+                    ref_to_mpnn_atom: None,
                     ddg_log_odds: &non_zero_ddg,
                     atom_reliability: None,
+                    model_label: Some("ProteinMPNN"),
                 }),
                 indel_3d_context: None,
                 parent_folded_core_cols: None,
+                site_track: None,
+                invalid_entry_indices: &[],
             },
         )
         .expect("direct batch");
     let wt_direct = entries_direct
+        .entries
         .iter()
         .find(|e| e.construct_label == "WT")
         .unwrap();
     let mut_direct = entries_direct
+        .entries
         .iter()
         .find(|e| e.construct_label == "MUT50W")
         .unwrap();
@@ -723,6 +732,7 @@ fn canary_batch_wt_mpnn_direct_evaluator_and_orphan_3d_anchoring() {
     )
     .expect("orphan mpnn batch");
     let orphan_wt = orphan_lb
+        .entries
         .iter()
         .find(|e| e.construct_label == "WT")
         .unwrap();
@@ -769,15 +779,20 @@ fn canary_batch_mpnn_non_finite_fails_closed_to_none() {
                 mpnn_context: Some(BatchMpnnContext {
                     scale,
                     col_to_mpnn_atom: &col_to_atom,
+                    ref_to_mpnn_atom: None,
                     ddg_log_odds: &nan_ddg,
                     atom_reliability: None,
+                    model_label: Some("ProteinMPNN"),
                 }),
                 indel_3d_context: None,
                 parent_folded_core_cols: None,
+                site_track: None,
+                invalid_entry_indices: &[],
             },
         )
         .expect("nan evaluator batch");
     let mut_nan = entries_nan
+        .entries
         .iter()
         .find(|e| e.construct_label == "MUT50W")
         .unwrap();
@@ -802,6 +817,7 @@ fn canary_batch_mpnn_non_finite_fails_closed_to_none() {
     )
     .expect("orphan nan mpnn batch");
     let orphan_nan_mut = orphan_nan_lb
+        .entries
         .iter()
         .find(|e| e.construct_label == "MUT50W")
         .unwrap();
@@ -864,10 +880,16 @@ fn canary_tp53_p72r_vs_r175h_end_to_end_and_auto_lockstep() {
     let p72r_e = lb.iter().find(|e| e.construct_label == "P72R").unwrap();
     let r175h_e = lb.iter().find(|e| e.construct_label == "R175H").unwrap();
     assert_eq!(wt_e.mutated_sites, 0);
-    assert_eq!(wt_e.top_defect, "WT");
+    assert_eq!(wt_e.top_defect.as_deref(), Some("WT"));
     assert_eq!(p72r_e.mutated_sites, 1);
-    assert!(!p72r_e.top_defect.starts_with("DEL"));
-    assert!(p72r_e.top_defect.contains("P72R"));
+    assert!(
+        !p72r_e
+            .top_defect
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("DEL")
+    );
+    assert!(p72r_e.top_defect.as_deref().unwrap_or("").contains("P72R"));
     assert!(p72r_e.composite_score > r175h_e.composite_score);
     assert!(check_report_coherence(&rep).is_empty());
 
@@ -896,10 +918,12 @@ fn canary_tp53_p72r_vs_r175h_end_to_end_and_auto_lockstep() {
         )
         .expect("forced batch");
     let p72r_f = lb_forced
+        .entries
         .iter()
         .find(|e| e.construct_label == "P72R")
         .unwrap();
     let r175h_f = lb_forced
+        .entries
         .iter()
         .find(|e| e.construct_label == "R175H")
         .unwrap();
@@ -910,10 +934,11 @@ fn canary_tp53_p72r_vs_r175h_end_to_end_and_auto_lockstep() {
         .evaluate_construct_batch_with_options(&panel, BatchEvalOptions::default())
         .expect("auto 3-seq batch");
     let p72r_a = lb_auto
+        .entries
         .iter()
         .find(|e| e.construct_label == "P72R")
         .unwrap();
-    assert_eq!(p72r_a.ranking_mode, BatchRankingMode::ParentAnchored);
+    assert_eq!(lb_auto.meta.ranking_mode, BatchRankingMode::ParentAnchored);
     assert_eq!(p72r_a.mutated_sites, 1);
 
     let mut panel_leading_empty = vec![">EMPTY\n".to_owned()];
@@ -922,10 +947,14 @@ fn canary_tp53_p72r_vs_r175h_end_to_end_and_auto_lockstep() {
         .evaluate_construct_batch_with_options(&panel_leading_empty, BatchEvalOptions::default())
         .expect("auto leading empty");
     let p72r_ae = lb_auto_empty
+        .entries
         .iter()
         .find(|e| e.construct_label == "P72R")
         .unwrap();
-    assert_eq!(p72r_ae.ranking_mode, BatchRankingMode::ParentAnchored);
+    assert_eq!(
+        lb_auto_empty.meta.ranking_mode,
+        BatchRankingMode::ParentAnchored
+    );
     assert_eq!(p72r_ae.mutated_sites, 1);
 }
 
@@ -985,13 +1014,48 @@ fn canary_parent_anchored_true_indels_and_path1_floor_parity() {
 
     assert_eq!(del1_e.mutated_sites, 1);
     assert_eq!(del3_e.mutated_sites, 3);
-    assert!(del1_e.top_defect.contains("DEL 120^121 (-1aa"));
-    assert!(del3_e.top_defect.contains("DEL 120^121 (-3aa"));
-    assert!(ins1_e.top_defect.contains("INS 120+1"));
-    assert!(ins3_e.top_defect.contains("INS 120+3"));
+    assert!(
+        del1_e
+            .top_defect
+            .as_deref()
+            .unwrap_or("")
+            .contains("DEL 120^121 (-1aa")
+    );
+    assert!(
+        del3_e
+            .top_defect
+            .as_deref()
+            .unwrap_or("")
+            .contains("DEL 120^121 (-3aa")
+    );
+    assert!(
+        ins1_e
+            .top_defect
+            .as_deref()
+            .unwrap_or("")
+            .contains("INS 120+1")
+    );
+    assert!(
+        ins3_e
+            .top_defect
+            .as_deref()
+            .unwrap_or("")
+            .contains("INS 120+3")
+    );
     assert!(del3_e.composite_score < del1_e.composite_score);
     assert!(ins3_e.composite_score < ins1_e.composite_score);
-    assert!(comp_e.top_defect.starts_with("DEL") || comp_e.top_defect.starts_with("INS"));
+    assert!(
+        comp_e
+            .top_defect
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("DEL")
+            || comp_e
+                .top_defect
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("INS")
+    );
     assert!(check_report_coherence(&rep_indel).is_empty());
 }
 
@@ -1045,7 +1109,7 @@ fn canary_parent_mediated_path1_floor_parity() {
 }
 
 // ============================================================================
-// 4. DMS Locked-Window Diagnostic (`S3_07`: `AuditDiagnosticCode::DmsSkipped`)
+// 4. DMS Locked-Window Diagnostic (`S3_07`: `AuditSkippedCode::DmsSkipped`)
 // ============================================================================
 
 #[test]
@@ -1070,9 +1134,9 @@ fn canary_dms_all_locked_window_emits_dms_skipped_and_passes_coherence() {
     );
     assert!(
         rep.checks.skipped.iter().any(|s| {
-            s.code == AuditDiagnosticCode::DmsSkipped && s.reason.contains("locked/ultraconserved")
+            s.code == AuditSkippedCode::DmsSkipped && s.reason.contains("locked/ultraconserved")
         }),
-        "All-locked DMS window must emit explanatory AuditDiagnosticCode::DmsSkipped in checks.skipped: {:?}",
+        "All-locked DMS window must emit explanatory AuditSkippedCode::DmsSkipped in checks.skipped: {:?}",
         rep.checks.skipped
     );
     assert!(

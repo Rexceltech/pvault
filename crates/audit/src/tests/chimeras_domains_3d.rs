@@ -48,6 +48,7 @@ use super::fixtures::{
     make_pdb_hit, mutate_ascii, nz16, open_sto_p3d_vault_unwarmed, open_sto_vault, parse_res,
     place_atom_with_cb, shift_atoms, synthesize_compact_globular_backbone, topo_span,
 };
+use super::{TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::frames::{
     is_low_complexity_sequence, is_unmodeled_or_low_complexity_p3d_chain_packed,
     shannon_sequence_entropy_bits,
@@ -64,7 +65,6 @@ use crate::chain_eval::{
 use crate::crop_3d::{
     FourLayerCropInput, GlobularFoldAuthority, resolve_4layer_3d_soluble_core_crop,
 };
-use crate::dto::ConstructDiagnosticItemDto;
 use crate::linkers_orthologs::{
     LabeledDomainSpan, detect_deterministic_large_n_fusion_tag,
     evaluate_3d_anchored_inter_domain_linkers, extract_canonical_uniprot_stem,
@@ -727,7 +727,7 @@ fn schematic_template_mutations_and_domain_bounds_gate() {
     );
 
     let norm = normalize_non_overlapping_labeled_domains(
-        vec![[25, 40], [0, 20], [15, 30], [50, 999]]
+        vec![cspan(25, 40), cspan(1, 20), cspan(15, 30), cspan(50, 999)]
             .into_iter()
             .map(|span| LabeledDomainSpan {
                 span,
@@ -738,7 +738,7 @@ fn schematic_template_mutations_and_domain_bounds_gate() {
     );
     assert_eq!(
         norm.into_iter().map(|d| d.span).collect::<Vec<_>>(),
-        vec![[1, 20], [25, 40], [50, 60]]
+        vec![cspan(1, 20), cspan(25, 40), cspan(50, 60)]
     );
 }
 
@@ -1036,11 +1036,11 @@ fn test_domain_topology_extraction_midpoint_and_pdom_clamping() {
     let norm = normalize_non_overlapping_labeled_domains(
         vec![
             LabeledDomainSpan {
-                span: [1, 238],
+                span: cspan(1, 238),
                 family_name: Some("PF01353".to_owned()),
             },
             LabeledDomainSpan {
-                span: [235, 402],
+                span: cspan(235, 402),
                 family_name: Some("PF00071".to_owned()),
             },
         ],
@@ -1054,7 +1054,7 @@ fn test_domain_topology_extraction_midpoint_and_pdom_clamping() {
         ),
         (Some("PF01353"), Some("PF00071"))
     );
-    assert!(norm[0].span[1] < norm[1].span[0]);
+    assert!(norm[0].span.end_1based() < norm[1].span.start_1based());
 }
 
 #[test]
@@ -1559,6 +1559,7 @@ fn run_core_audit(
             seeded_unique_member_sid: None,
             resolved_parents: &[],
             seeded_from_parent: false,
+            invalid_entry_indices: &[],
         })
         .expect("audit core")
 }
@@ -1642,7 +1643,7 @@ fn pr1_req1_multimer_already_solved_promotes_cocomplex_template_and_interchain_d
     assert_eq!(lc_surf.template_accession.as_deref(), Some("5DK3_L"));
     assert!(
         lc_surf.interchain_disulfide_cysteines_count >= 1
-            && !rep.has_issue_code(AuditDiagnosticCode::OddCysteineCountSecreted)
+            && !rep.has_issue_code(AuditIssueCode::OddCysteineCountSecreted)
     );
     assert_coherent(&rep, "reconciled_multimer");
 }
@@ -1712,7 +1713,7 @@ fn pr1_req1_monomer_already_solved_promotes_exact_template_and_preserves_pins() 
     );
     assert!(
         surf.disulfide_pairs_total_count >= 1
-            && rep.has_issue_code(AuditDiagnosticCode::DisulfideInCytosolic)
+            && rep.has_issue_code(AuditIssueCode::DisulfideInCytosolic)
     );
     assert_coherent(&rep, "reconciled_monomer");
 
@@ -1747,10 +1748,7 @@ fn pr1_req1_monomer_already_solved_promotes_exact_template_and_preserves_pins() 
             .and_then(|s| s.template_accession.as_deref()),
         Some("6Y0E_B")
     );
-    assert!(
-        check_report_coherence_for_pin(&rep_forced, ClusterPin::UserExplicit(forced_cid))
-            .is_empty()
-    );
+    assert!(check_report_coherence(&rep_forced).is_empty());
 
     let rep_suite = run_core_audit(
         &h.service,
@@ -2242,8 +2240,8 @@ fn w3_rw12_neff_floor_invariants() {
     let viol = ConstructColumnViolationDto {
         query_pos_1based: Some(cpos(10)),
         centroid_col_1based: CentroidCol1::new(10).expect("col1"),
-        conserved_residue: "H".to_owned(),
-        actual_residue: Some("A".to_owned()),
+        conserved_residue: Residue::H,
+        actual_residue: Some(Residue::A),
         defect_kind: ConstructDefectKind::Substituted,
         shannon_entropy_bits: 0.0,
         clade_occupancy: 1.0,
@@ -2345,6 +2343,7 @@ fn w3_unified_n1_partial_surface_abstains_and_preserves_cofactors() {
             labeled_domains: &[],
             resolved_3d_mask: FrameMask::falses(seq.len()),
             single_track_fold_authority: None,
+            suite: crate::diagnostics::AuditSuiteRequest::default(),
         },
         &mut mpnn_cache,
     );
@@ -2417,6 +2416,7 @@ fn w3_unified_n1_valid_surface_populates_template_without_projected_domains() {
             labeled_domains: &[],
             resolved_3d_mask: FrameMask::from_vec(vec![true; seq.len()]),
             single_track_fold_authority: None,
+            suite: crate::diagnostics::AuditSuiteRequest::default(),
         },
         &mut mpnn_cache,
     );
@@ -2525,7 +2525,7 @@ fn wave1b_diags(
     bio: ChainBiologyClass,
     post_sp_cys: u16,
     include_rescue: bool,
-) -> Vec<ConstructDiagnosticItemDto> {
+) -> Vec<TestDiagnosticItem> {
     TestDiagFixtureSpec::new(ch)
         .intent(intent)
         .biology(bio)
@@ -2847,6 +2847,7 @@ fn wave1b_req3_3d_dssp_linker_tightening_strained_relaxed_and_gggs() {
             &AtomConstructProjection::build(&p3d_str, &seq_2aa),
         )),
         ConstructCompartmentIntent::Secreted,
+        &[],
     );
     assert!(
         l_str.len() == 1
@@ -2868,6 +2869,7 @@ fn wave1b_req3_3d_dssp_linker_tightening_strained_relaxed_and_gggs() {
             &AtomConstructProjection::build(&p3d_rel, &seq_2aa),
         )),
         ConstructCompartmentIntent::Cytosolic,
+        &[],
     );
     assert!(
         l_rel.len() == 1
@@ -2892,6 +2894,7 @@ fn wave1b_req3_3d_dssp_linker_tightening_strained_relaxed_and_gggs() {
             &AtomConstructProjection::build(&p3d_4aa, &seq_4aa),
         )),
         ConstructCompartmentIntent::Cytosolic,
+        &[],
     );
     assert!(
         l_4aa.len() == 1
@@ -2927,6 +2930,7 @@ fn wave1b_req3_natural_connector_and_polymer_gap_delta_loop() {
             &AtomConstructProjection::build(&p3d_nat, &seq_nat),
         )),
         ConstructCompartmentIntent::Cytosolic,
+        &[],
     );
     assert!(
         l_nat.len() == 1
@@ -2955,6 +2959,7 @@ fn wave1b_req3_natural_connector_and_polymer_gap_delta_loop() {
         &spans_dl,
         Some((&p3d_dl, &proj_dl)),
         ConstructCompartmentIntent::Cytosolic,
+        &[],
     );
     assert!(
         l_dl.len() == 1
@@ -2972,7 +2977,8 @@ fn wave1b_req3_natural_connector_and_polymer_gap_delta_loop() {
             &seq_dloop,
             &spans_dl,
             Some((&p3d_dl, &proj_rev)),
-            ConstructCompartmentIntent::Cytosolic
+            ConstructCompartmentIntent::Cytosolic,
+            &[],
         )
         .iter()
         .all(|l| !l.is_geometrically_strained)
@@ -3004,7 +3010,8 @@ fn wave1b_req3_nan_anchors_and_solvent_exposed_eaaak_symmetry() {
             &seq_2aa,
             &[cspan(1, 18), cspan(33, 50)],
             Some((&p3d_nan, &proj_2aa)),
-            ConstructCompartmentIntent::Cytosolic
+            ConstructCompartmentIntent::Cytosolic,
+            &[],
         )
         .iter()
         .all(|l| !l.is_geometrically_strained)
@@ -3024,6 +3031,7 @@ fn wave1b_req3_nan_anchors_and_solvent_exposed_eaaak_symmetry() {
             &AtomConstructProjection::build(&p3d_eaaak, &seq_eaaak),
         )),
         ConstructCompartmentIntent::Cytosolic,
+        &[],
     );
     assert!(
         l_eaaak
@@ -3053,6 +3061,7 @@ fn wave1b_req3_nan_anchors_and_solvent_exposed_eaaak_symmetry() {
             &AtomConstructProjection::build(&p3d_asym, &seq_asym),
         )),
         ConstructCompartmentIntent::Cytosolic,
+        &[],
     );
     assert!(
         l_asym
@@ -3125,8 +3134,8 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
     );
     assert_eq!(eval_skip.novelty_status, ConstructNoveltyStatus::None);
     assert_has_code_sev(
-        &eval_skip.monomer_assembly_diagnostics,
-        AuditDiagnosticCode::PdbNoveltySkipped,
+        &flatten_check_emissions(&eval_skip.monomer_assembly_diagnostics, &[]),
+        AuditSkippedCode::PdbNoveltySkipped,
         ConstructDiagnosticSeverity::Skipped,
         "short_pep",
     );
@@ -3142,15 +3151,11 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
         );
         assert_has_code_sev(
             &diags,
-            AuditDiagnosticCode::TerminalBoundaryCapSkipped,
+            AuditSkippedCode::TerminalBoundaryCapSkipped,
             ConstructDiagnosticSeverity::Skipped,
             "short",
         );
-        assert_no_code(
-            &diags,
-            AuditDiagnosticCode::TerminalBoundaryCapPass,
-            "short",
-        );
+        assert_no_code(&diags, AuditPassCode::TerminalBoundaryCapPass, "short");
     }
     let ch6 = make_minimal_chain_dto(&parse_res("MGGGGG"));
     assert_no_code(
@@ -3161,7 +3166,7 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
             ch6.cys_count,
             false,
         ),
-        AuditDiagnosticCode::TerminalBoundaryCapSkipped,
+        AuditSkippedCode::TerminalBoundaryCapSkipped,
         "len6",
     );
 }
@@ -3282,7 +3287,7 @@ fn wave1b_req5_where_filter_empty_and_rescue_none_needed() -> anyhow::Result<()>
             ch_resc.cys_count,
             true,
         ),
-        AuditDiagnosticCode::ProssSerpRescueNoneNeeded,
+        AuditPassCode::ProssSerpRescueNoneNeeded,
         ConstructDiagnosticSeverity::Pass,
         "none_needed",
     );
@@ -3296,7 +3301,7 @@ fn wave1b_req5_unmodeled_cys_parity_and_interchain_disulfide_accounting() {
     let mut ch_cys = make_minimal_chain_dto(&base_seq);
     ch_cys.surface_audit = Some(ChainSurfaceAuditDto {
         disulfide_pairs_total_count: 2,
-        ..ChainSurfaceAuditDto::default()
+        ..super::fixtures::default_surface_audit()
     });
     let d_odd = wave1b_diags(
         &ch_cys,
@@ -3307,7 +3312,7 @@ fn wave1b_req5_unmodeled_cys_parity_and_interchain_disulfide_accounting() {
     );
     assert_has_code_sev(
         &d_odd,
-        AuditDiagnosticCode::OddCysteineCountSecreted,
+        AuditIssueCode::OddCysteineCountSecreted,
         ConstructDiagnosticSeverity::Warning,
         "odd5",
     );
@@ -3315,7 +3320,7 @@ fn wave1b_req5_unmodeled_cys_parity_and_interchain_disulfide_accounting() {
 
     ch_cys.surface_audit = Some(ChainSurfaceAuditDto {
         interchain_disulfide_cysteines_count: 1,
-        ..ChainSurfaceAuditDto::default()
+        ..super::fixtures::default_surface_audit()
     });
     let d_even = wave1b_diags(
         &ch_cys,
@@ -3336,7 +3341,7 @@ fn wave1b_req5_unmodeled_cys_parity_and_interchain_disulfide_accounting() {
     );
     assert_has_code_sev(
         &d_fodd,
-        AuditDiagnosticCode::OddCysteineCountSecreted,
+        AuditIssueCode::OddCysteineCountSecreted,
         ConstructDiagnosticSeverity::Warning,
         "fab_odd",
     );
@@ -3654,7 +3659,7 @@ fn wave2a_chimera_top32_saturation_pass2_discovers_domain_b_composite_3d_zn_and_
     );
     assert_has_code_sev(
         &rep.all_diagnostics(),
-        AuditDiagnosticCode::MultidomainComposite3dProjection,
+        AuditIssueCode::MultidomainComposite3dProjection,
         ConstructDiagnosticSeverity::Info,
         "composite",
     );
@@ -3762,6 +3767,7 @@ fn eval_composite_with_poisoned_spine(
             labeled_domains: &[],
             resolved_3d_mask,
             single_track_fold_authority: None,
+            suite: crate::diagnostics::AuditSuiteRequest::default(),
         },
         &mut mpnn_cache,
     )
@@ -4959,6 +4965,7 @@ fn run_core_audit_with_hits(
             seeded_unique_member_sid: None,
             resolved_parents: &[],
             seeded_from_parent: false,
+            invalid_entry_indices: &[],
         })
         .expect("core report")
 }
@@ -5135,10 +5142,22 @@ fn wave4c_req1_cold_modal_batch_parent_anchoring() {
         .find(|e| e.construct_label == "His6_TEV_Y67A")
         .expect("y67a");
     assert_eq!(
-        (wt_row.ranking_mode, wt_row.top_defect.as_str()),
-        (BatchRankingMode::ParentAnchored, "WT")
+        (
+            cold_rep
+                .batch_leaderboard_meta
+                .as_ref()
+                .map(|m| m.ranking_mode),
+            wt_row.top_defect.as_deref()
+        ),
+        (Some(BatchRankingMode::ParentAnchored), Some("WT"))
     );
-    assert!(y_row.top_defect.starts_with("Y87A ("));
+    assert!(
+        y_row
+            .top_defect
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("Y87A (")
+    );
 }
 
 #[test]
@@ -5175,7 +5194,8 @@ fn wave4c_req1_batch_overhang_del_ins_and_piecewise_insertion() {
             .find(|e| e.construct_label == lbl)
             .expect(lbl)
             .top_defect
-            .as_str()
+            .as_deref()
+            .unwrap_or("")
     };
     assert_eq!(def("WT"), "WT");
     assert!(
@@ -5203,8 +5223,9 @@ fn wave4c_req1_batch_overhang_del_ins_and_piecewise_insertion() {
             .iter()
             .find(|e| e.construct_label == "ParentIns2")
             .expect("p")
-            .top_defect,
-        "WT"
+            .top_defect
+            .as_deref(),
+        Some("WT")
     );
     assert!(
         ins_lb
@@ -5212,6 +5233,8 @@ fn wave4c_req1_batch_overhang_del_ins_and_piecewise_insertion() {
             .find(|e| e.construct_label == "CandIns4")
             .expect("c")
             .top_defect
+            .as_deref()
+            .unwrap_or("")
             .contains("+2 (-2.00)")
     );
 }
@@ -5947,12 +5970,12 @@ fn commit11_his_tev_and_sumo_tagged_wt_batch_zero_penalty_and_chains0_anchor() {
             let row = lb.iter().find(|e| e.construct_label == lbl).expect(lbl);
             assert_eq!(row.mutated_sites, 0, "{mode} {lbl}");
             assert!(
-                row.delta_log_odds.abs() < 1e-4,
-                "{mode} {lbl} dlo={}",
-                row.delta_log_odds
+                row.msa_delta_e.is_some_and(|v| v.abs() < 1e-4),
+                "{mode} {lbl} dlo={:?}",
+                row.msa_delta_e
             );
             if mode == "warm" {
-                assert_eq!(row.top_defect, "WT", "{lbl}");
+                assert_eq!(row.top_defect.as_deref(), Some("WT"), "{lbl}");
             }
         }
     }
@@ -6047,10 +6070,7 @@ fn commit11_dms_cofactor_pocket_lock_propagates_across_bare_and_tagged_frames() 
         ),
         (1, 1, 0)
     );
-    assert_eq!(
-        dms_holo.locked_columns_hex.as_deref(),
-        Some("0x0000000000000001")
-    );
+    assert_eq!(dms_holo.locked_positions, vec![50]);
     assert!(dms_holo.top_single_mutants.is_empty());
 
     // His6-TEV-tagged (+20 aa shift): pos 50 sits at expressed pos 70
@@ -6063,10 +6083,7 @@ fn commit11_dms_cofactor_pocket_lock_propagates_across_bare_and_tagged_frames() 
         (dms_tag.locked_columns_count, dms_tag.mutable_columns_count),
         (1, 0)
     );
-    assert_eq!(
-        dms_tag.locked_columns_hex.as_deref(),
-        Some("0x0000000000000001")
-    );
+    assert_eq!(dms_tag.locked_positions, vec![70]);
     assert!(dms_tag.top_single_mutants.is_empty());
 }
 
@@ -6186,7 +6203,7 @@ fn d3_5_deterministic_large_n_fusion_tag_detection_and_zero_native_fp() {
         "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITKDEAEKLFNQDVDAAVRGILRNAKLKPVY";
     let sumo_prefix = "MGSSHHHHHHSSGLVPRGSHMSDSEVNQEAKPEVKPEVKPETHINLKVSDGSSEIFFKIKKTTPLRRLMEAFAKRQGKEMDSLRFLYDGIRIQADQTPEDLDMEDNDIIEAHREQIGG";
     let lspan = |s: u16, e: u16, name: &str| LabeledDomainSpan {
-        span: [s, e],
+        span: cspan(s, e),
         family_name: Some(name.to_owned()),
     };
     let detect = |seq: &str, pdom: &[LabeledDomainSpan]| {

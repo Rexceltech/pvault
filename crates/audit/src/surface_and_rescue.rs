@@ -11,7 +11,7 @@ use crate::chain_eval::holo_propagate::{
 };
 use crate::chain_eval::{
     ChainTopologyClass, DomainCompleteness, PrecomputedChainSpine, RescueReportMeta,
-    RescueTrackOutcome,
+    RescueTrackOutcome, Structural3dRegime, SurfaceEvalBounds,
 };
 use crate::crop_3d::{GlobularFoldAuthority, classify_effective_3d_fold_authority};
 pub(crate) use crate::rescue::{ProssRescueAbstention, SerpRescueAbstention};
@@ -253,9 +253,9 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) owned_atom_seq: Option<Vec<Residue>>,
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
     pub(crate) motif_binuclear_ligand_mask: Vec<bool>,
-    pub(crate) refuted_3d_metal_spans: Vec<(&'static str, [u16; 2])>,
+    pub(crate) refuted_3d_metal_spans: Vec<(&'static str, ConstructSpan1)>,
     #[cfg(test)]
-    pub(crate) verified_3d_hx3h_spans: Vec<[u16; 2]>,
+    pub(crate) verified_3d_hx3h_spans: Vec<ConstructSpan1>,
     pub(crate) anchors: Vec<ProtectedCoreAnchor>,
     pub(crate) soluble_core_crop: SolubleCoreCropDto,
     pub(crate) tm_refutation: Tm3dRefutationOutcome,
@@ -264,9 +264,9 @@ pub(crate) struct PrecomputedChainSpineCore {
 struct SpineMetalDisulfidePrep {
     motif_metal_ligand_mask: Vec<bool>,
     motif_binuclear_ligand_mask: Vec<bool>,
-    refuted_3d_metal_spans: Vec<(&'static str, [u16; 2])>,
+    refuted_3d_metal_spans: Vec<(&'static str, ConstructSpan1)>,
     #[cfg(test)]
-    verified_3d_hx3h_spans: Vec<[u16; 2]>,
+    verified_3d_hx3h_spans: Vec<ConstructSpan1>,
     anchors: Vec<ProtectedCoreAnchor>,
 }
 
@@ -770,11 +770,12 @@ pub(super) fn collect_non_signal_tm_spans(
 }
 
 fn collect_mapped_span_atoms(
-    span_1based: [u16; 2],
+    span_1based: ConstructSpan1,
     atom_count: usize,
     proj: &AtomConstructProjection,
 ) -> Vec<usize> {
-    let [tm_s, tm_e] = span_1based;
+    let tm_s = span_1based.start_1based();
+    let tm_e = span_1based.end_1based();
     let span_len = usize::from(tm_e.saturating_sub(tm_s)) + 1;
     let mut mapped = Vec::with_capacity(span_len);
     for pos_1b in tm_s..=tm_e {
@@ -955,13 +956,7 @@ pub(crate) fn build_spine_crop_with_3d_tm_guard(
     let atoms = atoms_and_gaps.0;
     let mapped_spans: Vec<Vec<usize>> = tm_spans
         .iter()
-        .map(|s| {
-            collect_mapped_span_atoms(
-                [s.span.start_1based(), s.span.end_1based()],
-                atoms.len(),
-                proj,
-            )
-        })
+        .map(|s| collect_mapped_span_atoms(s.span, atoms.len(), proj))
         .collect();
     let mut atom_tm_owner = vec![NON_TM_ATOM_OWNER; atoms.len()];
     for (idx, mapped) in mapped_spans.iter().enumerate() {
@@ -1015,7 +1010,7 @@ struct Hx3hCorroborationOut<'a> {
     sg_disulfide_cys_mask: &'a [bool],
     motif_metal_ligand_mask: &'a mut [bool],
     #[cfg(test)]
-    verified_3d_hx3h_spans: &'a mut Vec<[u16; 2]>,
+    verified_3d_hx3h_spans: &'a mut Vec<ConstructSpan1>,
     anchors: &'a mut Vec<ProtectedCoreAnchor>,
 }
 
@@ -1089,7 +1084,9 @@ fn corroborate_3d_hx3h_metal_spans(
         }
         let e_1b = s_1b.saturating_add(4);
         #[cfg(test)]
-        out.verified_3d_hx3h_spans.push([s_1b, e_1b]);
+        if let Some(sp) = ConstructSpan1::from_raw_1based(s_1b, e_1b) {
+            out.verified_3d_hx3h_spans.push(sp);
+        }
         let make_anchor = |s: u16, e: u16| {
             if is_exp_non_metal {
                 ProtectedCoreAnchor::putative_pocket(s, e, seq_len_u16)
@@ -1112,7 +1109,7 @@ struct ApoMetalCorroborationOut<'a> {
     sg_disulfide_cys_mask: &'a [bool],
     motif_metal_ligand_mask: &'a mut [bool],
     motif_binuclear_ligand_mask: &'a mut [bool],
-    refuted_3d_metal_spans: &'a mut Vec<(&'static str, [u16; 2])>,
+    refuted_3d_metal_spans: &'a mut Vec<(&'static str, ConstructSpan1)>,
     anchors: &'a mut Vec<ProtectedCoreAnchor>,
 }
 
@@ -1428,11 +1425,13 @@ fn corroborate_3d_apo_metal_spans(
     out: &mut ApoMetalCorroborationOut<'_>,
 ) {
     for span in metal_spans {
+        let span1 = ConstructSpan1::from_raw_1based(span.start_pos, span.end_pos);
         match select_span_3d_metal_atoms(construct_residues, span, proj, atoms0) {
             MetalSpan3dSelection::Corroborated(chosen_atoms) => {
                 if any_atom_is_covalent_sg_disulfide(&chosen_atoms, out.sg_disulfide_cys_mask) {
-                    out.refuted_3d_metal_spans
-                        .push((span.motif_id, [span.start_pos, span.end_pos]));
+                    if let Some(sp) = span1 {
+                        out.refuted_3d_metal_spans.push((span.motif_id, sp));
+                    }
                     continue;
                 }
                 if refutation_only {
@@ -1454,13 +1453,15 @@ fn corroborate_3d_apo_metal_spans(
                 ));
             }
             MetalSpan3dSelection::Refuted => {
-                out.refuted_3d_metal_spans
-                    .push((span.motif_id, [span.start_pos, span.end_pos]));
+                if let Some(sp) = span1 {
+                    out.refuted_3d_metal_spans.push((span.motif_id, sp));
+                }
             }
             MetalSpan3dSelection::UnmodeledFallback(mapped_partial) => {
                 if any_atom_is_covalent_sg_disulfide(&mapped_partial, out.sg_disulfide_cys_mask) {
-                    out.refuted_3d_metal_spans
-                        .push((span.motif_id, [span.start_pos, span.end_pos]));
+                    if let Some(sp) = span1 {
+                        out.refuted_3d_metal_spans.push((span.motif_id, sp));
+                    }
                     continue;
                 }
                 if refutation_only {
@@ -1820,6 +1821,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 labeled_domains: &[],
                 resolved_3d_mask,
                 single_track_fold_authority: None,
+                suite: crate::diagnostics::AuditSuiteRequest::StandardOnly,
             },
             &mut mpnn_cache,
         );
@@ -1935,8 +1937,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             intent,
             cleavage_opts,
         );
-        let (full_topo_mask, full_dipole_mask) =
-            active_crop.build_compartment_surface_and_dipole_masks(seq_len, intent);
+        let tm_count = active_crop
+            .topology_spans
+            .iter()
+            .filter(|s| s.kind == pvault_core::biophysics::TopologySpanKind::TransmembraneHelix)
+            .count();
+        let topo_class = match tm_count {
+            0 => ChainTopologyClass::Globular,
+            1 => ChainTopologyClass::SinglePassTm,
+            _ => ChainTopologyClass::MultiPassTm,
+        };
+        let eval_bounds = SurfaceEvalBounds::from_has_signal_peptide(
+            active_crop.signal_peptide_cleavage_pos.is_some(),
+        );
+        let (full_topo_mask, full_dipole_mask) = build_surface_and_dipole_masks_for_bounds(
+            active_crop,
+            seq_len,
+            intent,
+            topo_class,
+            eval_bounds,
+        );
         let (full_sp_tm_mask, _) = active_crop.build_surface_and_dipole_exclusion_masks(seq_len);
         let p3d_arc = clone_p3d_for_test(p3d_ctx);
         let mut spine = PrecomputedChainSpine::empty_short_circuit(seq_len);
@@ -1980,10 +2000,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             surface_eligible: true,
             from_primary_spine: true,
         };
-        let mut acc = Domain3dEvalAccumulators {
-            cofactor_pocket_mask: vec![false; seq_len],
-            ..Domain3dEvalAccumulators::default()
-        };
+        let mut acc = Domain3dEvalAccumulators::for_spine(&spine, false, seq_len);
         let step = evaluate_single_admitted_domain(dom, &shared, &mut acc);
         let surface_audit = std::mem::take(&mut acc.surf_acc)
             .finalize_with_single_meta(step.single_meta.as_ref().map(|(a, c)| (a.as_ref(), *c)));
@@ -2059,16 +2076,12 @@ fn share_same_ig_v_or_c1_domain(
     pos_i: ConstructPos1,
     pos_j: ConstructPos1,
 ) -> bool {
-    let pi = pos_i.get();
-    let pj = pos_j.get();
     labeled_domains.iter().any(|dom| {
         dom.family_name
             .as_deref()
             .is_some_and(crate::linkers_orthologs::is_ig_v_or_c1_pfam_family_name)
-            && pi >= dom.span[0]
-            && pi <= dom.span[1]
-            && pj >= dom.span[0]
-            && pj <= dom.span[1]
+            && dom.span.contains(pos_i)
+            && dom.span.contains(pos_j)
     })
 }
 
@@ -2361,6 +2374,7 @@ pub(crate) struct UnifiedDomain3dEvalInput<'a> {
     pub(crate) labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     pub(crate) resolved_3d_mask: FrameMask<Construct>,
     pub(crate) single_track_fold_authority: Option<GlobularFoldAuthority>,
+    pub(crate) suite: crate::diagnostics::AuditSuiteRequest,
 }
 
 /// Unified Stage 3.3 output replacing separate single-template and `composite_3d.rs` paths.
@@ -2587,6 +2601,29 @@ struct Domain3dEvalAccumulators {
     disulfide_bonded_cys_1based: Vec<ConstructPos1>,
     redox_occupied_cys_1based: Vec<ConstructPos1>,
     putative_lowres_conserved_disulfides: Vec<PutativeConservedDisulfidePair>,
+}
+
+impl Domain3dEvalAccumulators {
+    fn for_spine(
+        spine: &PrecomputedChainSpine,
+        is_single_spine: bool,
+        construct_len: usize,
+    ) -> Self {
+        if is_single_spine {
+            Self {
+                verified_3d_cofactors: spine.verified_3d_cofactors.clone(),
+                verified_3d_cofactor_spans: spine.verified_3d_cofactor_spans.clone(),
+                vetted_cofactor_contacts: spine.vetted_cofactor_contacts.clone(),
+                cofactor_pocket_mask: spine.cofactor_pocket_mask.as_bool_slice().to_vec(),
+                ..Self::default()
+            }
+        } else {
+            Self {
+                cofactor_pocket_mask: vec![false; construct_len],
+                ..Self::default()
+            }
+        }
+    }
 }
 
 fn merge_domain_completeness(
@@ -3151,6 +3188,185 @@ fn finalize_domain_accumulators(
     dedup_putative_lowres_conserved_disulfides(&mut acc.putative_lowres_conserved_disulfides);
 }
 
+/// Shared single-authority raw 3D surface/dipole exclusion mask builder across BOTH
+/// `surface_and_rescue.rs` entry points (`INV-AUDIT-STAGE-SSOT-2`).
+///
+/// Multi-pass transmembrane proteins (`ChainTopologyClass::MultiPassTm`) NEVER mask out their
+/// transmembrane-flanked loops using a soluble-crop tail span, preserving native extracellular
+/// disulfides (e.g., Rhodopsin `Cys110-Cys187` under `Secreted`).
+fn build_surface_and_dipole_masks_for_bounds(
+    active_crop: &SolubleCoreCropDto,
+    seq_len: usize,
+    intent: ConstructCompartmentIntent,
+    topology_class: ChainTopologyClass,
+    bounds: SurfaceEvalBounds,
+) -> (Vec<bool>, Vec<bool>) {
+    let (mut surface_mask, mut dipole_mask) = if topology_class.is_multi_pass_tm() {
+        active_crop.build_surface_and_dipole_exclusion_masks(seq_len)
+    } else {
+        active_crop.build_compartment_surface_and_dipole_masks(seq_len, intent)
+    };
+    if bounds == SurfaceEvalBounds::MaturePostSp
+        && let Some(sp_end) = active_crop.signal_peptide_cleavage_pos
+    {
+        let end0 = usize::from(sp_end.get()).min(seq_len);
+        surface_mask[..end0].fill(true);
+        dipole_mask[..end0].fill(true);
+    }
+    (surface_mask, dipole_mask)
+}
+
+/// Applies Stage-1 topology spans (`TM`, `SP`, `idr`) and disulfide Cys flags onto a
+/// [`pvault_core::epistasis::PerResidue3dSiteTrack`] (`RM-171`, `INV-AUDIT-STAGE-SSOT-3`).
+fn apply_1d_topology_and_disulfide_flags(
+    track: &mut pvault_core::epistasis::PerResidue3dSiteTrack,
+    active_crop: &SolubleCoreCropDto,
+    disulfide_bonded_cys_1based: &[ConstructPos1],
+) {
+    use pvault_core::biophysics::TopologySpanKind;
+    use pvault_core::epistasis::Site1dFlags;
+
+    let seq_len = track.len();
+    for sp in &active_crop.topology_spans {
+        let bit = match sp.kind {
+            TopologySpanKind::TransmembraneHelix => Site1dFlags::TM,
+            TopologySpanKind::SignalPeptide => Site1dFlags::SP,
+            TopologySpanKind::LowComplexityIdr => Site1dFlags::IDR,
+            TopologySpanKind::CoiledCoil => continue,
+        };
+        let s0 = usize::from(sp.span.start_1based().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(sp.span.end_1based()).min(seq_len);
+        for slot in &mut track.entries[s0..e0] {
+            slot.flags.set(bit);
+        }
+    }
+    for &pos1 in disulfide_bonded_cys_1based {
+        let q0 = usize::from(pos1.get().saturating_sub(1));
+        if let Some(slot) = track.entries.get_mut(q0) {
+            slot.flags.set(Site1dFlags::DISULFIDE);
+        }
+    }
+}
+
+/// Builds the flat 1D per-residue 3D site track (`RM-171`, `INV-AUDIT-STAGE-SSOT-3`) in one
+/// linear pass over evaluated Stage-3 domains using `.p3d` v5 ground truth (`HSE-up`, Kabsch–Sander
+/// DSSP, vetted `PV3DCOF2` `cof:<CCD>`, `PV3DASM2` `iface:<partner>@<d:.1>A`, disulfides, and
+/// Stage-1 `TM`/`SP`/`idr`).
+fn build_per_residue_3d_site_track<S: VaultStorage>(
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
+    construct_len: usize,
+    active_crop: &SolubleCoreCropDto,
+    domains: &[ProjectedDomain3d],
+    verified_3d_cofactors: &[CofactorCode],
+    disulfide_bonded_cys_1based: &[ConstructPos1],
+    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+) -> pvault_core::epistasis::PerResidue3dSiteTrack {
+    use pvault_core::epistasis::{
+        PerResidue3dSiteTrack, ResidueBurialClass, ResidueDsspClass, SmallAsciiTag,
+    };
+    use pvault_core::types::LigandSiteRankKey;
+    use pvault_storage::p3d::EnsembleResolutionSource;
+
+    let mut track = PerResidue3dSiteTrack::empty(construct_len);
+    apply_1d_topology_and_disulfide_flags(&mut track, active_crop, disulfide_bonded_cys_1based);
+    if domains.is_empty() || construct_len == 0 {
+        return track;
+    }
+
+    let mut best_cof_rank: Vec<Option<(LigandSiteRankKey, SmallAsciiTag)>> =
+        vec![None; construct_len];
+
+    for dom in domains {
+        let atoms0 = &dom.template.atoms0;
+        let gap_runs = dom.template.resolved_3d.ensemble.state0.gap_runs.as_slice();
+        let dssp = pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps(
+            atoms0,
+            Some(dom.template.active_3d_residues()),
+            gap_runs,
+        );
+        let oligomer_ctx = mpnn_cache.resolve_or_cache_oligomer_context(dom.template.as_ref());
+        let iface_contacts = oligomer_ctx
+            .as_deref()
+            .and_then(|c| c.interface_contacts.as_deref());
+
+        for seg in dom.residue_map.segments() {
+            for offset in 0..seg.len {
+                let local_q = seg.local_start0 + offset;
+                let construct_q = seg.construct_start0 + offset;
+                if construct_q >= construct_len {
+                    break;
+                }
+                let Some(a_idx) = dom.projection.construct_to_atom_usize(local_q) else {
+                    continue;
+                };
+                let slot = &mut track.entries[construct_q];
+                if let Some(spot) = dom.per_res_hse.get(a_idx) {
+                    slot.burial = Some(ResidueBurialClass::from_hse_up(u16::from(spot.hse_up)));
+                }
+                if let Some(&ss) = dssp.states.get(a_idx) {
+                    slot.dssp = Some(ResidueDsspClass::from_secondary_structure(ss));
+                }
+                if let Some((partner, dist_tenths)) =
+                    iface_contacts.and_then(|c| c.get(a_idx)).copied().flatten()
+                {
+                    slot.update_interface_contact(partner, dist_tenths);
+                }
+            }
+        }
+
+        // Vetted PV3DCOF2 cofactor pocket membership (`cof:<CCD>`), tie-broken deterministically
+        // by `(LigandSiteRankKey desc, ccd_ascii asc)`.
+        if let Some(reader) = p3d_reader {
+            let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+                dom.template.resolved_3d.source;
+            for entry in reader.chain_ligand_entries_iter(chain_id) {
+                let is_vetted = verified_3d_cofactors.contains(&entry.code)
+                    || dom
+                        .verified_cofactor_spans
+                        .iter()
+                        .any(|vc| vc.code == entry.code);
+                if !is_vetted {
+                    continue;
+                }
+                let ccd_str = entry.code.as_str().trim();
+                let Some(tag) = SmallAsciiTag::from_ascii_str(ccd_str) else {
+                    continue;
+                };
+                let rank_key = LigandSiteRankKey::for_entry(
+                    entry.code,
+                    entry.chemistry,
+                    entry.contact_positions.len(),
+                    0,
+                );
+                for &atom_idx16 in entry.contact_positions {
+                    let a_idx = usize::from(atom_idx16);
+                    let Some(local_q) = dom.projection.atom_to_construct_usize(a_idx) else {
+                        continue;
+                    };
+                    let Some(construct_q) = dom.residue_map.local_to_construct0(local_q) else {
+                        continue;
+                    };
+                    if construct_q >= construct_len {
+                        continue;
+                    }
+                    let replace = match best_cof_rank[construct_q] {
+                        None => true,
+                        Some((cur_key, cur_tag)) => {
+                            rank_key > cur_key
+                                || (rank_key == cur_key && tag.as_str() < cur_tag.as_str())
+                        }
+                    };
+                    if replace {
+                        best_cof_rank[construct_q] = Some((rank_key, tag));
+                        track.entries[construct_q].cofactor_ccd = Some(tag);
+                    }
+                }
+            }
+        }
+    }
+    track
+}
+
 fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDomain3dOutcome {
     let seq_len = inp.construct_slice.len();
     let spine = inp.spine;
@@ -3210,6 +3426,13 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
         )
     };
 
+    let mut site_track = pvault_core::epistasis::PerResidue3dSiteTrack::empty(seq_len);
+    apply_1d_topology_and_disulfide_flags(
+        &mut site_track,
+        inp.active_crop,
+        &disulfide_bonded_cys_1based,
+    );
+
     UnifiedDomain3dOutcome {
         structural_model: ChainStructuralModel {
             primary_template: spine.pre_resolved_3d.clone(),
@@ -3226,6 +3449,8 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
             has_full_cov_exp_pdb,
             has_full_cov_resolved_exp_pdb,
             domain_completeness: DomainCompleteness::NotApplicable,
+            structural_regime: Structural3dRegime::UnmodeledNo3d,
+            site_track,
             raw_non_titratable_cys_masked: 0,
             cropped_non_titratable_cys_masked: 0,
             raw_tail_exposed_free_cysteines: Vec::new(),
@@ -3237,12 +3462,14 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
     }
 }
 
-fn assemble_unified_structural_model(
+fn assemble_unified_structural_model<S: VaultStorage>(
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     inp: &UnifiedDomain3dEvalInput<'_>,
     is_single_spine: bool,
     domains: Vec<ProjectedDomain3d>,
     surface_audit: ChainSurfaceAuditDto,
     acc: Domain3dEvalAccumulators,
+    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> ChainStructuralModel {
     let construct_len = inp.construct_slice.len();
     let primary_template = if is_single_spine {
@@ -3255,6 +3482,34 @@ fn assemble_unified_structural_model(
     };
     let (has_full_cov_exp_pdb, has_full_cov_resolved_exp_pdb) =
         ChainStructuralModel::compute_experimental_coverage_flags(&domains, construct_len);
+    let effective_fold_authority = if domains
+        .iter()
+        .any(|d| d.fold_authority == GlobularFoldAuthority::GlobularCompact)
+    {
+        Some(GlobularFoldAuthority::GlobularCompact)
+    } else {
+        inp.single_track_fold_authority
+            .or_else(|| domains.first().map(|d| d.fold_authority))
+    };
+    let structural_regime = Structural3dRegime::resolve(
+        true,
+        surface_audit.folded_surface_residues_count,
+        acc.domain_completeness,
+        effective_fold_authority,
+    );
+    let site_track = if inp.suite.has_batch() {
+        build_per_residue_3d_site_track(
+            p3d_reader,
+            construct_len,
+            inp.active_crop,
+            &domains,
+            &acc.verified_3d_cofactors,
+            &acc.disulfide_bonded_cys_1based,
+            mpnn_cache,
+        )
+    } else {
+        pvault_core::epistasis::PerResidue3dSiteTrack::default()
+    };
     ChainStructuralModel {
         primary_template,
         domains,
@@ -3270,6 +3525,8 @@ fn assemble_unified_structural_model(
         has_full_cov_exp_pdb,
         has_full_cov_resolved_exp_pdb,
         domain_completeness: acc.domain_completeness,
+        structural_regime,
+        site_track,
         raw_non_titratable_cys_masked: acc.raw_non_titratable_cys_masked,
         cropped_non_titratable_cys_masked: acc.cropped_non_titratable_cys_masked,
         raw_tail_exposed_free_cysteines: acc.raw_tail_exposed_free_cysteines,
@@ -3293,9 +3550,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let construct_residues = inp.construct_slice.residues();
         let construct_len = construct_residues.len();
         let is_single_spine = admitted.len() == 1 && admitted[0].from_primary_spine;
-        let (full_topo_mask, full_dipole_mask) = inp
-            .active_crop
-            .build_compartment_surface_and_dipole_masks(construct_len, inp.intent);
+        let eval_bounds = SurfaceEvalBounds::from_has_signal_peptide(inp.has_signal_peptide);
+        let (full_topo_mask, full_dipole_mask) = build_surface_and_dipole_masks_for_bounds(
+            inp.active_crop,
+            construct_len,
+            inp.intent,
+            inp.topology_class,
+            eval_bounds,
+        );
         let (full_sp_tm_mask, _) = inp
             .active_crop
             .build_surface_and_dipole_exclusion_masks(construct_len);
@@ -3321,20 +3583,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             single_track_fold_authority: inp.single_track_fold_authority,
         };
 
-        let mut acc = if is_single_spine {
-            Domain3dEvalAccumulators {
-                verified_3d_cofactors: inp.spine.verified_3d_cofactors.clone(),
-                verified_3d_cofactor_spans: inp.spine.verified_3d_cofactor_spans.clone(),
-                vetted_cofactor_contacts: inp.spine.vetted_cofactor_contacts.clone(),
-                cofactor_pocket_mask: inp.spine.cofactor_pocket_mask.as_bool_slice().to_vec(),
-                ..Domain3dEvalAccumulators::default()
-            }
-        } else {
-            Domain3dEvalAccumulators {
-                cofactor_pocket_mask: vec![false; construct_len],
-                ..Domain3dEvalAccumulators::default()
-            }
-        };
+        let mut acc =
+            Domain3dEvalAccumulators::for_spine(inp.spine, is_single_spine, construct_len);
 
         let mut evaluated_pairs: Vec<(ProjectedDomain3d, Option<DomainEvoView<'_>>)> =
             Vec::with_capacity(admitted.len());
@@ -3372,11 +3622,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let domains: Vec<ProjectedDomain3d> = evaluated_pairs.into_iter().map(|(d, _)| d).collect();
         UnifiedDomain3dOutcome {
             structural_model: assemble_unified_structural_model(
+                self.structure_vault().map(std::sync::Arc::as_ref),
                 inp,
                 is_single_spine,
                 domains,
                 surface_audit,
                 acc,
+                mpnn_cache,
             ),
             pross_outcome,
             serp_outcome,

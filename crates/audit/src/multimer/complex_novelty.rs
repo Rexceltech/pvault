@@ -5,16 +5,17 @@ use super::{PdbNoveltyEvaluation, passes_monomer_pdb_novelty_floor};
 use crate::chain_eval::frames::{
     is_low_complexity_sequence, is_unmodeled_or_low_complexity_p3d_chain_packed,
 };
-use crate::diagnostics::AuditDiagnosticCode;
+use crate::diagnostics::{AuditIssueCode, AuditSkippedCode};
 use crate::dto::{
-    ConstructDiagnosticItemDto, ConstructNoveltyStatus, PdbSubunitMappingDto, SharedPdbAssemblyDto,
+    AuditIssueDto, AuditIssueSeverity, CheckEmission, ConstructNoveltyStatus, PdbSubunitMappingDto,
+    SharedPdbAssemblyDto,
 };
 use crate::sibling_assembly::{
     EntityCandidateChains, ResolvedAssemblyChain, SiblingMatchContext,
     chains_belong_to_same_polymer_entity, select_physically_connected_assembly_chains,
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
-use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructDiagnosticSeverity};
+use pvault_core::biophysics::ConstructDiagnosticCategory;
 use pvault_core::types::{
     ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, MAX_ASSEMBLY1_OPS_PER_ENTRY, P3dChainId,
     RawAssemblyOp, RawChainAssemblyMeta, Residue, SeqHash64,
@@ -131,10 +132,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 shared_pdb_assemblies: Vec::new(),
                 resolved_assembly_chains: BTreeMap::new(),
                 paralog_competition_diagnostics: Vec::new(),
-                monomer_assembly_diagnostics: vec![ConstructDiagnosticItemDto::for_complex(
-                    ConstructDiagnosticSeverity::Skipped,
-                    ConstructDiagnosticCategory::StructuralNovelty,
-                    AuditDiagnosticCode::PdbNoveltySkipped,
+                monomer_assembly_diagnostics: vec![CheckEmission::skipped_complex(
+                    AuditSkippedCode::PdbNoveltySkipped,
                     note,
                 )],
             };
@@ -288,7 +287,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 
     fn classify_monomer_pdb_novelty(
-        parsed_chains: &[ParsedFastaChain],
         assemblies: Vec<SharedPdbAssemblyDto>,
         resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
         top_hit_cid: Option<P3dChainId>,
@@ -309,7 +307,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         if top.max_pct_id_1d >= 85 && top.max_cov_query >= 80 {
             let monomer_assembly_diagnostics = build_monomer_native_homooligomer_diagnostic(
-                parsed_chains,
                 top,
                 top_hit_cid,
                 p3d_opt,
@@ -417,7 +414,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
         }
         Self::classify_monomer_pdb_novelty(
-            parsed_chains,
             assemblies,
             resolved_assembly_chains,
             top_hit_cid,
@@ -539,12 +535,11 @@ fn resolve_orig_chain_id(orig_chain_ids: Option<&[u32]>, sub_idx: usize) -> u32 
 }
 
 fn build_monomer_native_homooligomer_diagnostic(
-    parsed_chains: &[ParsedFastaChain],
     top: &SharedPdbAssemblyDto,
     top_hit_cid: Option<P3dChainId>,
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     monomer_chain_id: u32,
-) -> Option<ConstructDiagnosticItemDto> {
+) -> Option<CheckEmission> {
     let (Some(p3d), Some(top_cid)) = (p3d_opt, top_hit_cid) else {
         return None;
     };
@@ -558,9 +553,6 @@ fn build_monomer_native_homooligomer_diagnostic(
         || top.pdb_id.clone(),
         |m| format!("{}_{}", top.pdb_id, m.pdb_chain),
     );
-    let header = parsed_chains
-        .first()
-        .map_or_else(|| format!("Chain {monomer_chain_id}"), |c| c.header.clone());
     let (message, remediation) = if total == copies {
         let noun = format_homomer_stoichiometry_noun(copies);
         (
@@ -581,16 +573,16 @@ fn build_monomer_native_homooligomer_diagnostic(
             ),
         )
     };
-    let mut diag = ConstructDiagnosticItemDto::for_complex(
-        ConstructDiagnosticSeverity::Info,
+    let diag = AuditIssueDto::for_chain(
+        monomer_chain_id,
+        AuditIssueSeverity::Info,
         ConstructDiagnosticCategory::StructuralNovelty,
-        AuditDiagnosticCode::PdbNativeHomooligomerInfo,
+        None,
+        AuditIssueCode::PdbNativeHomooligomerInfo,
         message,
     )
     .with_remediation(remediation);
-    diag.chain_id = Some(monomer_chain_id);
-    diag.chain_header = Some(header);
-    Some(diag)
+    Some(CheckEmission::Issue(diag))
 }
 
 #[derive(Clone, Debug)]
@@ -1295,7 +1287,7 @@ fn filter_homomer_crystal_packing_chains(
 struct BipartiteAssembliesOutcome {
     shared: Vec<SharedPdbAssemblyDto>,
     resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
-    paralog_competition_diagnostics: Vec<ConstructDiagnosticItemDto>,
+    paralog_competition_diagnostics: Vec<CheckEmission>,
 }
 
 struct RankedSharedAssembly {
@@ -1814,8 +1806,8 @@ fn build_paralog_competition_diagnostics(
     classes: &[QueryEquivalenceClass],
     witnesses: BTreeMap<(usize, usize), ParalogWitness>,
     orig_chain_ids: Option<&[u32]>,
-) -> Vec<ConstructDiagnosticItemDto> {
-    let mut rows: Vec<((u32, u32), ConstructDiagnosticItemDto)> = Vec::new();
+) -> Vec<CheckEmission> {
+    let mut rows: Vec<((u32, u32), CheckEmission)> = Vec::new();
     for ((u_a, u_b), wit) in witnesses {
         let Some(idx_a) = classes
             .get(u_a)
@@ -1866,18 +1858,20 @@ fn build_paralog_competition_diagnostics(
         }
         paralog_chain_ids.sort_unstable();
         paralog_chain_ids.dedup();
-        let diag = ConstructDiagnosticItemDto::for_complex(
-            ConstructDiagnosticSeverity::Warning,
-            ConstructDiagnosticCategory::StructuralNovelty,
-            AuditDiagnosticCode::ParalogousSubunitCompetition,
-            format!(
-                "Non-identical paralogous subunits Chain #{id_lo} ('{hdr_lo}') and Chain #{id_hi} ('{hdr_hi}') compete for the same PDB polymer entity {}_{} ({copy_noun}); subunits may represent mutually exclusive alternative isoforms rather than a simultaneous stoichiometric assembly.",
-                wit.pdb_id, wit.pdb_chain
+        let diag = CheckEmission::Issue(
+            AuditIssueDto::for_complex(
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::StructuralNovelty,
+                AuditIssueCode::ParalogousSubunitCompetition,
+                format!(
+                    "Non-identical paralogous subunits Chain #{id_lo} ('{hdr_lo}') and Chain #{id_hi} ('{hdr_hi}') compete for the same PDB polymer entity {}_{} ({copy_noun}); subunits may represent mutually exclusive alternative isoforms rather than a simultaneous stoichiometric assembly.",
+                    wit.pdb_id, wit.pdb_chain
+                ),
+            )
+            .with_chain_ids(paralog_chain_ids)
+            .with_remediation(
+                "Verify whether competing paralogs co-assemble simultaneously or partition them into separate isoform-specific sub-complex audits.",
             ),
-        )
-        .with_chain_ids(paralog_chain_ids)
-        .with_remediation(
-            "Verify whether competing paralogs co-assemble simultaneously or partition them into separate isoform-specific sub-complex audits.",
         );
         rows.push(((id_lo, id_hi), diag));
     }

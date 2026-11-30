@@ -55,20 +55,156 @@ pub enum CropReason {
 const _: () = assert!(core::mem::size_of::<CropReason>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<CropReason>>() == 1);
 
-/// Structured abstention reason payload when soluble-core cropping abstains (`INV-W3-1`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CropAbstentionReason {
-    Reason {
-        message: String,
-        span: Option<ConstructSpan1>,
+/// Closed 1-byte classification of every Stage-3 soluble-core crop abstention cause
+/// (`INV-AUDIT-STAGE-SSOT-2`, `INV-AUDIT-STAGE-SSOT-6`), replacing free-text `Cow<'static, str>`
+/// strings in internal Stage-3 → Stage-4 handoffs.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CropAbstentionKind {
+    NoLinked3d = 0,
+    LacksFoldedCore30 = 1,
+    MultiPassMembraneUnpartitionable = 2,
+    Type1LacksIntracellularCore = 3,
+    BisectsIntactDomain = 4,
+    AllIdr = 5,
+    LowComplexity = 6,
+    NonGlobularExtended = 7,
+    MsaConservedMotifAnchor = 8,
+    Moderate3dConfidenceOverhang = 9,
+    CoreAnchorWithinMinTrim = 10,
+    PartialCrystalUnmodeledOverhang = 11,
+}
+
+const _: () = assert!(core::mem::size_of::<CropAbstentionKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CropAbstentionKind>>() == 1);
+
+/// Closed Stage-3 3D structural regime finalized once after Stage 3.1/3.2 and consumed by Stage-4
+/// positive-precondition `Pass` gating (`INV-AUDIT-STAGE-SSOT-4`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Structural3dRegime {
+    #[default]
+    UnmodeledNo3d,
+    AllDisordered3d,
+    SeveredGlobularCore {
+        coverage_pct: u8,
+        broken_contacts: u16,
+        total_contacts: u16,
     },
+    IntactFolded3d {
+        folded_surface_residues: u16,
+        authority: crate::crop_3d::GlobularFoldAuthority,
+    },
+}
+
+impl Structural3dRegime {
+    /// Derives [`Self`] once from Stage-3 surface audit, DOMAK completeness, and fold authority.
+    #[must_use]
+    pub(crate) const fn resolve(
+        has_surface_audit: bool,
+        folded_surface_residues: u16,
+        domain_completeness: DomainCompleteness,
+        fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
+    ) -> Self {
+        if !has_surface_audit {
+            return Self::UnmodeledNo3d;
+        }
+        if let DomainCompleteness::TruncatedFold {
+            broken_native_contacts,
+            native_intra_contacts,
+            aligned_domain_cov_pct,
+        } = domain_completeness
+        {
+            return Self::SeveredGlobularCore {
+                coverage_pct: aligned_domain_cov_pct,
+                broken_contacts: broken_native_contacts,
+                total_contacts: native_intra_contacts,
+            };
+        }
+        let authority = match fold_authority {
+            Some(a) => a,
+            None => crate::crop_3d::GlobularFoldAuthority::GlobularCompact,
+        };
+        if folded_surface_residues == 0
+            || matches!(
+                authority,
+                crate::crop_3d::GlobularFoldAuthority::NonGlobularExtended
+            )
+        {
+            Self::AllDisordered3d
+        } else {
+            Self::IntactFolded3d {
+                folded_surface_residues,
+                authority,
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_intact_folded_with_surface(self) -> bool {
+        matches!(
+            self,
+            Self::IntactFolded3d {
+                folded_surface_residues: 1..,
+                ..
+            }
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_severed_globular_core(self) -> bool {
+        matches!(self, Self::SeveredGlobularCore { .. })
+    }
+}
+
+/// Closed 1-byte evaluation bounds selector for raw 3D surface/cysteine audits
+/// (`INV-AUDIT-STAGE-SSOT-2`), shared across BOTH `surface_and_rescue.rs` entry points so raw
+/// `surface_audit` NEVER evaluates an internal TM-sliced tail.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SurfaceEvalBounds {
+    /// Evaluate the full submitted construct span (`1..=seq_len`).
+    #[default]
+    FullSubmitted = 0,
+    /// Evaluate strictly the mature post-signal-peptide span (`(sp_end + 1)..=seq_len`) when a
+    /// cleaved native N-terminal secretory signal peptide is present.
+    MaturePostSp = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<SurfaceEvalBounds>() == 1);
+
+impl SurfaceEvalBounds {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_has_signal_peptide(has_signal_peptide: bool) -> Self {
+        if has_signal_peptide {
+            Self::MaturePostSp
+        } else {
+            Self::FullSubmitted
+        }
+    }
+}
+
+/// Structured abstention reason payload when soluble-core cropping abstains (`INV-W3-1`,
+/// `INV-AUDIT-STAGE-SSOT-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CropAbstentionReason {
+    pub(crate) kind: CropAbstentionKind,
+    pub(crate) message: String,
+    pub(crate) span: Option<ConstructSpan1>,
 }
 
 impl CropAbstentionReason {
     #[inline]
     #[must_use]
-    pub(crate) fn new(message: impl Into<String>, span: Option<ConstructSpan1>) -> Self {
-        Self::Reason {
+    pub(crate) fn new(
+        kind: CropAbstentionKind,
+        message: impl Into<String>,
+        span: Option<ConstructSpan1>,
+    ) -> Self {
+        Self {
+            kind,
             message: message.into(),
             span,
         }
@@ -76,20 +212,19 @@ impl CropAbstentionReason {
 
     #[inline]
     #[must_use]
-    pub(crate) fn into_parts(self) -> (String, Option<ConstructSpan1>) {
-        match self {
-            Self::Reason { message, span } => (message, span),
-        }
+    pub(crate) fn into_parts(self) -> (CropAbstentionKind, String, Option<ConstructSpan1>) {
+        (self.kind, self.message, self.span)
     }
 }
 
 /// Exhaustive soluble-core cropping outcome replacing flat `crop_applied: bool` + `Option<&str>`
-/// flags across `chain_eval/` and `diagnostics/` (`INV-W3-1`).
+/// flags across `chain_eval/` and `diagnostics/` (`INV-W3-1`, `INV-AUDIT-STAGE-SSOT-2`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CropDecision {
     #[default]
     NotNeeded,
     Abstained {
+        kind: CropAbstentionKind,
         reason: String,
         span: Option<ConstructSpan1>,
     },
@@ -106,20 +241,24 @@ impl CropDecision {
     #[inline]
     #[must_use]
     pub(crate) fn abstained(abstention: CropAbstentionReason) -> Self {
-        let (reason, span) = abstention.into_parts();
-        Self::Abstained { reason, span }
+        let (kind, reason, span) = abstention.into_parts();
+        Self::Abstained { kind, reason, span }
     }
 
-    /// Derives a closed [`Self`] from the evaluated [`SolubleCoreCropDto`] and optional abstention
-    /// prose. Fails closed to [`Self::NotNeeded`] when `crop.crop_applied` is set without a valid
-    /// `recommended_span`.
+    /// Derives a closed [`Self`] from the evaluated [`SolubleCoreCropDto`] and optional typed
+    /// abstention. Fails closed to [`Self::NotNeeded`] when `crop.crop_applied` is set without a
+    /// valid `recommended_span`.
     #[must_use]
     pub(crate) fn from_crop_dto(
         crop: &SolubleCoreCropDto,
-        abstention_reason: Option<&str>,
+        abstention: Option<(CropAbstentionKind, &str)>,
     ) -> Self {
-        if let Some(reason) = abstention_reason {
-            return Self::abstained(CropAbstentionReason::new(reason, crop.longest_idr_span()));
+        if let Some((kind, reason)) = abstention {
+            return Self::abstained(CropAbstentionReason::new(
+                kind,
+                reason,
+                crop.longest_idr_span(),
+            ));
         }
         if crop.crop_applied
             && let Some(span) = crop.recommended_span
@@ -142,6 +281,20 @@ impl CropDecision {
             Self::Abstained { reason, .. } => Some(reason.as_str()),
             Self::NotNeeded | Self::Recommended { .. } => None,
         }
+    }
+
+    /// Returns `true` iff cropping abstained because a multi-pass transmembrane protein is
+    /// unpartitionable under a non-`Membrane` expression intent (`INV-AUDIT-STAGE-SSOT-2`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_multipass_unpartitionable(&self) -> bool {
+        matches!(
+            self,
+            Self::Abstained {
+                kind: CropAbstentionKind::MultiPassMembraneUnpartitionable,
+                ..
+            }
+        )
     }
 }
 
@@ -828,6 +981,7 @@ pub(crate) enum CladeEvalOutcome {
     Audited {
         cluster_homologs: usize,
         aligned_homologs: usize,
+        aligned_cols: u16,
         neff: f32,
         aligned_pct_id: f32,
         /// Honest expressed/eval-frame 1-based span actually aligned to the clade MSA (`P0-4`).
@@ -957,6 +1111,7 @@ impl CladeEvalOutcome {
                 Self::Audited {
                     cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
                     aligned_homologs: stats.aligned_homologs,
+                    aligned_cols: u16::try_from(stats.aligned_cols).unwrap_or(u16::MAX),
                     neff: safe_neff,
                     aligned_pct_id: stats.aligned_pct_id,
                     aligned_span: None,
@@ -1099,6 +1254,7 @@ impl CladeEvalOutcome {
             Self::Audited {
                 cluster_homologs,
                 aligned_homologs,
+                aligned_cols,
                 neff,
                 aligned_pct_id,
                 aligned_span,
@@ -1119,6 +1275,11 @@ impl CladeEvalOutcome {
                     let e = sp.end_1based().min(ce);
                     ConstructSpan1::from_raw_1based(s, e)
                 });
+                let cropped_aligned_cols = match (aligned_span, cropped_aligned_span) {
+                    (Some(_), Some(c)) => (*aligned_cols).min(c.len_u16()),
+                    (Some(_), None) => 0,
+                    (None, _) => (*aligned_cols).min(span.len_u16()),
+                };
                 let cropped_unaudited: Vec<_> = unaudited_segments
                     .iter()
                     .filter_map(|&sp| {
@@ -1146,6 +1307,7 @@ impl CladeEvalOutcome {
                     Self::Audited {
                         cluster_homologs: *cluster_homologs,
                         aligned_homologs: *aligned_homologs,
+                        aligned_cols: cropped_aligned_cols,
                         neff: safe_neff,
                         aligned_pct_id: *aligned_pct_id,
                         aligned_span: cropped_aligned_span,
@@ -1387,12 +1549,10 @@ pub(crate) enum SurfaceCysEval {
         /// `disulfide_pairs` DTO counted conservatively as structural.
         structural_disulfide_pairs_count: u16,
         /// Redox-active vicinal catalytic `C-x-x-C` disulfide pairs (`|i - j| == 3`).
+        #[cfg(test)]
         catalytic_cxxc_pairs_count: u16,
-        /// Redox-active flavoprotein oxidoreductase catalytic `C-x(4)-C` disulfide pairs
-        /// (`|i - j| == 5`; Pai & Schulz 1983 / Argyrou & Blanchard 2004).
-        catalytic_flavoprotein_cxxxxc_pairs_count: u16,
         /// Exact 1-based coordinate pairs classified as [`DisulfideClass::CatalyticFlavoproteinCxxxxC`]
-        /// for single-authority diagnostic rendering.
+        /// for single-authority diagnostic rendering (count = `flavoprotein_cxxxxc_pairs.len()`).
         flavoprotein_cxxxxc_pairs: Vec<[ConstructPos1; 2]>,
         interchain_disulfide_cys_count: u16,
         metal_coordinated_cys_count: u16,
@@ -1694,8 +1854,8 @@ impl SurfaceCysEval {
         let has_flavin = has_flavin_prosthetic_cofactor(ctx.cofactors);
         let has_nad = has_nad_cofactor(ctx.cofactors);
         let mut structural_in_vec = 0u16;
+        #[cfg(test)]
         let mut catalytic_cxxc_pairs_count = 0u16;
-        let mut catalytic_flavoprotein_cxxxxc_pairs_count = 0u16;
         let mut flavoprotein_cxxxxc_pairs = Vec::new();
         for pair in &s.disulfide_pairs {
             let redox_ctx = resolve_pair_disulfide_redox_context(
@@ -1714,11 +1874,12 @@ impl SurfaceCysEval {
                     structural_in_vec = structural_in_vec.saturating_add(1);
                 }
                 DisulfideClass::CatalyticVicinalCxxC => {
-                    catalytic_cxxc_pairs_count = catalytic_cxxc_pairs_count.saturating_add(1);
+                    #[cfg(test)]
+                    {
+                        catalytic_cxxc_pairs_count = catalytic_cxxc_pairs_count.saturating_add(1);
+                    }
                 }
                 DisulfideClass::CatalyticFlavoproteinCxxxxC => {
-                    catalytic_flavoprotein_cxxxxc_pairs_count =
-                        catalytic_flavoprotein_cxxxxc_pairs_count.saturating_add(1);
                     flavoprotein_cxxxxc_pairs.push([pair.res_i_1based, pair.res_j_1based]);
                 }
             }
@@ -1746,8 +1907,8 @@ impl SurfaceCysEval {
             unmodeled_secreted_cys_guard: ctx.unmodeled_secreted_cys_guard,
             disulfide_pairs_total_count,
             structural_disulfide_pairs_count,
+            #[cfg(test)]
             catalytic_cxxc_pairs_count,
-            catalytic_flavoprotein_cxxxxc_pairs_count,
             flavoprotein_cxxxxc_pairs,
             interchain_disulfide_cys_count,
             metal_coordinated_cys_count: s.metal_coordinated_cysteines_count,

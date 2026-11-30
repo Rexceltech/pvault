@@ -191,13 +191,13 @@ pub(in crate::chain_eval) struct InitialCropTmResolution {
     pub(in crate::chain_eval) crop: SolubleCoreCropDto,
     pub(in crate::chain_eval) pre_abstention_reason:
         Option<crate::chain_eval::SolubleCropAbstentionReason>,
-    pub(in crate::chain_eval) rescued_tm_spans: Vec<[u16; 2]>,
+    pub(in crate::chain_eval) rescued_tm_spans: Vec<pvault_core::types::ConstructSpan1>,
 }
 
 struct HomologTmRefuteSpec<'a> {
     residues: &'a [Residue],
     tm_spans: &'a [pvault_core::biophysics::TopologySpanDto],
-    rescued_tm_spans: &'a [[u16; 2]],
+    rescued_tm_spans: &'a [pvault_core::types::ConstructSpan1],
     top_hit: &'a TransitiveClusterHit,
     compartment_hints: &'a [String],
     spine: &'a PrecomputedChainSpine,
@@ -327,7 +327,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn apply_homolog_tm_refutation_to_crop(
         self,
         spec: &InitialCropTmSpec<'_>,
-        rescued_tm_spans: &[[u16; 2]],
+        rescued_tm_spans: &[pvault_core::types::ConstructSpan1],
         crop: &mut SolubleCoreCropDto,
         bio: &mut BiophysicsSummaryDto,
     ) -> bool {

@@ -1,0 +1,634 @@
+//! `RM-171` Unified Batch Status, 3-Axis Metadata, and Bounded Per-Residue 3D Site Context
+//! (`INV-BATCH-3AXIS-SITE-CTX-1`, `INV-AUDIT-STAGE-SSOT-3`).
+
+use super::FitnessSource;
+use super::evaluator::BatchRankingMode;
+use crate::types::ConstructPos1;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt::Write as _;
+
+/// Maximum number of distinct mutated sites expanded inside a single `RM-171` `site` string
+/// before truncating with `;+<rem>` (`INV-AUDIT-STAGE-SSOT-3`).
+pub const MAX_SITE_CTX_SITES: usize = 4;
+
+/// Closed 4-variant outlier taxonomy shared across MSA-backed (`evaluator.rs`) and orphan 3D
+/// (`mpnn_ensemble.rs`) batch evaluators (`1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BatchOutlierKind {
+    /// Sequence failed minimum clade homology / alignment coverage thresholds.
+    UnalignedOutlier = 1,
+    /// Sequence looks like untranslated coding DNA/RNA rather than protein amino acids.
+    NucleotideLike = 2,
+    /// Candidate entry contained 0 amino-acid residues.
+    EmptySequence = 3,
+    /// Candidate entry contained invalid non-sequence text (e.g., JSON, URL, digits, garbage).
+    InvalidSequenceInput = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<BatchOutlierKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BatchOutlierKind>>() == 1);
+
+impl BatchOutlierKind {
+    /// Canonical lowercase `snake_case` wire token.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnalignedOutlier => "unaligned_outlier",
+            Self::NucleotideLike => "nucleotide_like",
+            Self::EmptySequence => "empty_sequence",
+            Self::InvalidSequenceInput => "invalid_sequence_input",
+        }
+    }
+
+    /// Returns `true` iff this outlier carries no valid amino-acid alignment (`NucleotideLike`,
+    /// `EmptySequence`, or `InvalidSequenceInput`).
+    #[inline]
+    #[must_use]
+    pub const fn is_degenerate_zero_score(self) -> bool {
+        matches!(
+            self,
+            Self::NucleotideLike | Self::EmptySequence | Self::InvalidSequenceInput
+        )
+    }
+}
+
+/// Closed status partition for every row in a batch leaderboard (`1 byte` via `BatchOutlierKind`
+/// niche; `INV-AUDIT-STAGE-SSOT-3`).
+///
+/// Serializes as a flat lowercase `snake_case` string (`"scored"`, `"unscored_outside_coverage"`,
+/// `"unaligned_outlier"`, `"nucleotide_like"`, `"empty_sequence"`, `"invalid_sequence_input"`)
+/// for minimal wire footprint and flat OpenAPI/TypeScript/Python enum unions.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BatchVariantStatus {
+    /// Variant has at least one scored position (or is WT `M == 0`); `composite_score` is `Some`.
+    #[default]
+    Scored,
+    /// Variant is homologous to the parent (`M > 0`), but every mutated position lies outside both
+    /// MSA alignment coverage and reliable 3D MPNN coverage (`|U| == M`); `composite_score` is `None`.
+    UnscoredOutsideCoverage,
+    /// Variant failed sequence/homology validation; `composite_score` is `None`.
+    Outlier(BatchOutlierKind),
+}
+
+const _: () = assert!(core::mem::size_of::<BatchVariantStatus>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BatchVariantStatus>>() == 1);
+
+impl BatchVariantStatus {
+    /// Canonical flat lowercase `snake_case` wire string.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scored => "scored",
+            Self::UnscoredOutsideCoverage => "unscored_outside_coverage",
+            Self::Outlier(kind) => kind.as_str(),
+        }
+    }
+
+    /// Parses a flat wire token into [`BatchVariantStatus`].
+    #[inline]
+    #[must_use]
+    pub fn from_str_token(s: &str) -> Option<Self> {
+        match s {
+            "scored" => Some(Self::Scored),
+            "unscored_outside_coverage" => Some(Self::UnscoredOutsideCoverage),
+            "unaligned_outlier" => Some(Self::Outlier(BatchOutlierKind::UnalignedOutlier)),
+            "nucleotide_like" => Some(Self::Outlier(BatchOutlierKind::NucleotideLike)),
+            "empty_sequence" => Some(Self::Outlier(BatchOutlierKind::EmptySequence)),
+            "invalid_sequence_input" => Some(Self::Outlier(BatchOutlierKind::InvalidSequenceInput)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` iff `self == Self::Scored` (used for `skip_serializing_if` on compact MCP rows).
+    #[inline]
+    #[must_use]
+    pub const fn is_scored(&self) -> bool {
+        matches!(self, Self::Scored)
+    }
+
+    /// Returns `true` iff `self` is any [`Self::Outlier`] variant.
+    #[inline]
+    #[must_use]
+    pub const fn is_outlier(self) -> bool {
+        matches!(self, Self::Outlier(_))
+    }
+
+    /// Returns the inner [`BatchOutlierKind`] when `self` is [`Self::Outlier`].
+    #[inline]
+    #[must_use]
+    pub const fn outlier_kind(self) -> Option<BatchOutlierKind> {
+        match self {
+            Self::Outlier(kind) => Some(kind),
+            Self::Scored | Self::UnscoredOutsideCoverage => None,
+        }
+    }
+
+    /// Strict leaderboard partition tier (`0` = `Scored`, `1` = `UnscoredOutsideCoverage`,
+    /// `2..=5` = `Outlier` sub-tiers).
+    #[inline]
+    #[must_use]
+    pub const fn sort_rank(self) -> u8 {
+        match self {
+            Self::Scored => 0,
+            Self::UnscoredOutsideCoverage => 1,
+            Self::Outlier(BatchOutlierKind::UnalignedOutlier) => 2,
+            Self::Outlier(BatchOutlierKind::NucleotideLike) => 3,
+            Self::Outlier(BatchOutlierKind::EmptySequence) => 4,
+            Self::Outlier(BatchOutlierKind::InvalidSequenceInput) => 5,
+        }
+    }
+}
+
+impl Serialize for BatchVariantStatus {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for BatchVariantStatus {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::from_str_token(&s).ok_or_else(|| {
+            serde::de::Error::unknown_variant(
+                &s,
+                &[
+                    "scored",
+                    "unscored_outside_coverage",
+                    "unaligned_outlier",
+                    "nucleotide_like",
+                    "empty_sequence",
+                    "invalid_sequence_input",
+                ],
+            )
+        })
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for BatchVariantStatus {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("BatchVariantStatus")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "enum": [
+                "scored",
+                "unscored_outside_coverage",
+                "unaligned_outlier",
+                "nucleotide_like",
+                "empty_sequence",
+                "invalid_sequence_input"
+            ]
+        })
+    }
+}
+
+/// Hoisted per-batch provenance header emitted once per leaderboard (`RM-171`, `INV-BATCH-3AXIS-SITE-CTX-1`),
+/// eliminating repeated per-row `ranking_mode` and `fitness_source` boilerplate across all 4 surfaces.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BatchLeaderboardMeta {
+    pub ranking_mode: BatchRankingMode,
+    pub fitness_source: FitnessSource,
+    /// Effective MSA depth ($N_{\text{eff}}$) backing MSA scoring (`None` under `Mpnn3dOnly`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neff: Option<f32>,
+    /// Active 3D inverse-folding weight identifier when MPNN is active (e.g. `"proteinmpnn_v48_020"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpnn_model: Option<String>,
+}
+
+/// Combined batch leaderboard output pairing hoisted [`BatchLeaderboardMeta`] with ranked entries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchEvalResult {
+    pub meta: BatchLeaderboardMeta,
+    pub entries: Vec<super::evaluator::ConstructBatchRankEntry>,
+}
+
+/// Hamelryck (2005) `HSE-up` residue burial class for `RM-171` site context (`1 byte`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResidueBurialClass {
+    /// Exposed surface residue (`HSE-up < 6`).
+    Surface = 1,
+    /// Boundary / semi-buried residue (`6 <= HSE-up <= 12`).
+    Boundary = 2,
+    /// Buried hydrophobic core residue (`HSE-up > 12`).
+    Core = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ResidueBurialClass>>() == 1);
+
+impl ResidueBurialClass {
+    /// Classifies a Hamelryck (2005) upper-half-sphere exposure neighbor count (`HSE-up`).
+    #[inline]
+    #[must_use]
+    pub const fn from_hse_up(hse_up: u16) -> Self {
+        if hse_up > 12 {
+            Self::Core
+        } else if hse_up >= 6 {
+            Self::Boundary
+        } else {
+            Self::Surface
+        }
+    }
+
+    /// Compact wire token (`"core"` | `"bnd"` | `"surf"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Boundary => "bnd",
+            Self::Surface => "surf",
+        }
+    }
+}
+
+/// Kabsch-Sander 3-state secondary structure class for `RM-171` site context (`1 byte`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ResidueDsspClass {
+    Helix = 1,
+    Strand = 2,
+    Coil = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ResidueDsspClass>>() == 1);
+
+impl ResidueDsspClass {
+    /// Converts a canonical [`crate::types::SecondaryStructure`] state into [`ResidueDsspClass`].
+    #[inline]
+    #[must_use]
+    pub const fn from_secondary_structure(ss: crate::types::SecondaryStructure) -> Self {
+        match ss {
+            crate::types::SecondaryStructure::Helix => Self::Helix,
+            crate::types::SecondaryStructure::Sheet => Self::Strand,
+            crate::types::SecondaryStructure::Loop | crate::types::SecondaryStructure::Turn => {
+                Self::Coil
+            }
+        }
+    }
+
+    /// Compact 1-letter wire token (`"H"` | `"E"` | `"C"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Helix => "H",
+            Self::Strand => "E",
+            Self::Coil => "C",
+        }
+    }
+}
+
+/// Stack-allocated `<= 8`-byte ASCII tag for CCD cofactor IDs (`"ZN"`, `"HEM"`, `"NAD"`) and
+/// oligomer partner chain labels (`"B"`, `"C2"`, `"sym"`, `"sym1"`). Zero heap allocations.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SmallAsciiTag {
+    bytes: [u8; 8],
+    len: u8,
+}
+
+impl SmallAsciiTag {
+    /// Builds a [`SmallAsciiTag`] from up to 8 visible ASCII bytes (truncated safely if longer).
+    #[must_use]
+    pub fn from_ascii_str(s: &str) -> Option<Self> {
+        let mut bytes = [0u8; 8];
+        let mut len = 0usize;
+        for b in s.bytes() {
+            if b.is_ascii_graphic() && b != b',' && b != b';' && b != b':' && b != b'@' {
+                if len < bytes.len() {
+                    bytes[len] = b;
+                    len += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if len == 0 {
+            return None;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "len <= 8 fits in u8")]
+        Some(Self {
+            bytes,
+            len: len as u8,
+        })
+    }
+
+    /// Returns the stored ASCII slice.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        let n = usize::from(self.len).min(self.bytes.len());
+        std::str::from_utf8(&self.bytes[..n]).unwrap_or("")
+    }
+}
+
+/// 1-byte bitflags capturing structural/1D site flags for `RM-171` compact context.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Site1dFlags(u8);
+
+impl Site1dFlags {
+    pub const EMPTY: Self = Self(0);
+    pub const DISULFIDE: Self = Self(1 << 0);
+    pub const TM: Self = Self(1 << 1);
+    pub const SP: Self = Self(1 << 2);
+    pub const IDR: Self = Self(1 << 3);
+
+    #[inline]
+    pub fn set(&mut self, bit: Self) {
+        self.0 |= bit.0;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Compact per-residue 3D/1D site annotation entry (`Copy`, zero heap allocations) stored flat in
+/// [`PerResidue3dSiteTrack`] (`INV-AUDIT-STAGE-SSOT-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Residue3dSiteEntry {
+    /// Hamelryck `HSE-up` burial class (`None` when residue has no 3D coordinates).
+    pub burial: Option<ResidueBurialClass>,
+    /// Kabsch-Sander 3-state secondary structure (`None` when residue has no 3D coordinates).
+    pub dssp: Option<ResidueDsspClass>,
+    /// Winning vetted `PV3DCOF2` (`<= 4.5 Å` heavy-atom) cofactor CCD code.
+    pub cofactor_ccd: Option<SmallAsciiTag>,
+    /// Winning `PV3DASM2` / multimer ASU (`min(d_Ca, d_Cb) <= 8.0 Å`) partner chain label.
+    pub interface_partner: Option<SmallAsciiTag>,
+    /// True per-residue minimum backbone distance $\min(d_{C_\alpha}, d_{C_\beta})$ in tenths of Å
+    /// (valid when `interface_partner.is_some()`).
+    pub interface_dist_tenths: u16,
+    /// Conditional site flags (`ss`, `TM`, `SP`, `idr`).
+    pub flags: Site1dFlags,
+}
+
+impl Residue3dSiteEntry {
+    /// Updates the winning interface contact using deterministic tie-breaking:
+    /// `(min_backbone_dist_tenths asc, partner_ascii asc)`.
+    #[inline]
+    pub fn update_interface_contact(&mut self, partner: SmallAsciiTag, dist_tenths: u16) {
+        let replace = match self.interface_partner {
+            None => true,
+            Some(cur) => {
+                (dist_tenths, partner.as_str()) < (self.interface_dist_tenths, cur.as_str())
+            }
+        };
+        if replace {
+            self.interface_partner = Some(partner);
+            self.interface_dist_tenths = dist_tenths;
+        }
+    }
+
+    /// Appends this residue's non-empty comma-separated context tokens into `out`.
+    /// Returns `true` if at least one token was written.
+    pub fn write_tokens(&self, out: &mut String) -> bool {
+        let start_len = out.len();
+        let push_sep = |buf: &mut String| {
+            if buf.len() > start_len {
+                buf.push(',');
+            }
+        };
+        if let Some(burial) = self.burial {
+            push_sep(out);
+            out.push_str(burial.as_str());
+        }
+        if let Some(dssp) = self.dssp {
+            push_sep(out);
+            out.push_str(dssp.as_str());
+        }
+        if let Some(ccd) = self.cofactor_ccd {
+            push_sep(out);
+            out.push_str("cof:");
+            out.push_str(ccd.as_str());
+        }
+        if let Some(partner) = self.interface_partner {
+            push_sep(out);
+            let whole = self.interface_dist_tenths / 10;
+            let frac = self.interface_dist_tenths % 10;
+            let _ = write!(out, "iface:{}@{whole}.{frac}A", partner.as_str());
+        }
+        if self.flags.contains(Site1dFlags::DISULFIDE) {
+            push_sep(out);
+            out.push_str("ss");
+        }
+        if self.flags.contains(Site1dFlags::TM) {
+            push_sep(out);
+            out.push_str("TM");
+        }
+        if self.flags.contains(Site1dFlags::SP) {
+            push_sep(out);
+            out.push_str("SP");
+        }
+        if self.flags.contains(Site1dFlags::IDR) {
+            push_sep(out);
+            out.push_str("idr");
+        }
+        out.len() > start_len
+    }
+}
+
+/// Flat 1D per-residue 3D/1D site track (`len == parent_residues.len()`) constructed once in
+/// Stage 3 from HSE/DSSP/`PV3DCOF2`/`PV3DASM2`/disulfide/Stage-1 topology arrays and passed
+/// read-only into Stage 2 batch ranking (`INV-AUDIT-STAGE-SSOT-3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PerResidue3dSiteTrack {
+    pub entries: Vec<Residue3dSiteEntry>,
+}
+
+impl PerResidue3dSiteTrack {
+    #[inline]
+    #[must_use]
+    pub fn empty(len: usize) -> Self {
+        Self {
+            entries: vec![Residue3dSiteEntry::default(); len],
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get_1based(&self, pos1: ConstructPos1) -> Option<&Residue3dSiteEntry> {
+        self.entries.get(pos1.to_0based().as_usize())
+    }
+
+    /// Summarizes a multi-residue deletion span `[start1..=end1]` into one representative
+    /// [`Residue3dSiteEntry`] keeping the highest burial (`Core > Boundary > Surface`), dominant
+    /// secondary structure at the deepest buried site, closest interface contact, highest-priority
+    /// cofactor contact, and union of site flags.
+    #[must_use]
+    pub fn summarize_span(&self, start1: u16, end1: u16) -> Option<Residue3dSiteEntry> {
+        let s0 = usize::from(start1.saturating_sub(1));
+        let e0 = usize::from(end1).min(self.entries.len());
+        if s0 >= e0 {
+            return None;
+        }
+        let mut agg = Residue3dSiteEntry::default();
+        for entry in &self.entries[s0..e0] {
+            if entry.burial > agg.burial {
+                agg.burial = entry.burial;
+                if entry.dssp.is_some() {
+                    agg.dssp = entry.dssp;
+                }
+            } else if agg.dssp.is_none() && entry.dssp.is_some() {
+                agg.dssp = entry.dssp;
+            }
+            if agg.cofactor_ccd.is_none() && entry.cofactor_ccd.is_some() {
+                agg.cofactor_ccd = entry.cofactor_ccd;
+            }
+            if let Some(partner) = entry.interface_partner {
+                let replace = match agg.interface_partner {
+                    None => true,
+                    Some(cur) => {
+                        (entry.interface_dist_tenths, partner.as_str())
+                            < (agg.interface_dist_tenths, cur.as_str())
+                    }
+                };
+                if replace {
+                    agg.interface_partner = Some(partner);
+                    agg.interface_dist_tenths = entry.interface_dist_tenths;
+                }
+            }
+            agg.flags = agg.flags.union(entry.flags);
+        }
+        Some(agg)
+    }
+}
+
+/// Construct-frame mutation event extracted by pairwise parent-vs-candidate projection for
+/// bounded `RM-171` `site` context synthesis.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ConstructMutationEvent {
+    Sub { pos1: ConstructPos1 },
+    DelSpan { start1: u16, end1: u16 },
+    InsJunction { after_pos1: u16, inserted_len: u16 },
+}
+
+impl ConstructMutationEvent {
+    #[inline]
+    #[must_use]
+    pub const fn sort_key(self) -> (u16, u8) {
+        match self {
+            Self::Sub { pos1 } => (pos1.get(), 0),
+            Self::DelSpan { start1, .. } => (start1, 1),
+            Self::InsJunction { after_pos1, .. } => (after_pos1, 2),
+        }
+    }
+}
+
+/// Formats bounded `RM-171` `site: Option<String>` from construct-frame mutation events and a
+/// [`PerResidue3dSiteTrack`] (`INV-AUDIT-STAGE-SSOT-3`):
+/// - Returns `None` when `events.is_empty()` or when zero events have any 3D/1D annotation.
+/// - Expands at most [`MAX_SITE_CTX_SITES`] (`4`) ascending events (`;`-separated), appending
+///   `;+<rem>` if more events exist.
+/// - Single substitution omits redundant position prefix (`"core,E,cof:ZN"`); multi-site or indel
+///   events include concise prefixes (`"94:core,E,cof:ZN;119:surf,C"`, `"del50-89:core,E"`,
+///   `"ins50+3:surf,C"`).
+#[must_use]
+pub fn format_bounded_site_context(
+    track: &PerResidue3dSiteTrack,
+    events: &[ConstructMutationEvent],
+) -> Option<String> {
+    if events.is_empty() || track.entries.is_empty() {
+        return None;
+    }
+    let mut ordered = events.to_vec();
+    ordered.sort_by_key(|e| e.sort_key());
+
+    let single_sub = ordered.len() == 1 && matches!(ordered[0], ConstructMutationEvent::Sub { .. });
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    let mut total_annotated = 0usize;
+    let mut token_buf = String::new();
+
+    for &ev in &ordered {
+        token_buf.clear();
+        let entry_opt = match ev {
+            ConstructMutationEvent::Sub { pos1 } => track.get_1based(pos1).copied(),
+            ConstructMutationEvent::DelSpan { start1, end1 } => track.summarize_span(start1, end1),
+            ConstructMutationEvent::InsJunction { after_pos1, .. } => {
+                let anchor = after_pos1.max(1);
+                ConstructPos1::new(anchor).and_then(|p| track.get_1based(p).copied())
+            }
+        };
+        let Some(entry) = entry_opt else {
+            continue;
+        };
+        if !entry.write_tokens(&mut token_buf) {
+            continue;
+        }
+        total_annotated += 1;
+        if emitted >= MAX_SITE_CTX_SITES {
+            continue;
+        }
+        if emitted > 0 {
+            out.push(';');
+        }
+        if single_sub {
+            out.push_str(&token_buf);
+        } else {
+            match ev {
+                ConstructMutationEvent::Sub { pos1 } => {
+                    let _ = write!(out, "{}:{token_buf}", pos1.get());
+                }
+                ConstructMutationEvent::DelSpan { start1, end1 } => {
+                    if start1 == end1 {
+                        let _ = write!(out, "del{start1}:{token_buf}");
+                    } else {
+                        let _ = write!(out, "del{start1}-{end1}:{token_buf}");
+                    }
+                }
+                ConstructMutationEvent::InsJunction {
+                    after_pos1,
+                    inserted_len,
+                } => {
+                    let _ = write!(out, "ins{after_pos1}+{inserted_len}:{token_buf}");
+                }
+            }
+        }
+        emitted += 1;
+    }
+
+    if emitted == 0 {
+        return None;
+    }
+    if total_annotated > emitted {
+        let _ = write!(out, ";+{}", total_annotated - emitted);
+    }
+    Some(out)
+}

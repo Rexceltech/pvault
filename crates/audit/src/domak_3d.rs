@@ -13,7 +13,7 @@ use pvault_3d::nerf::{BackboneResidueAtoms, dist_sq};
 use pvault_3d::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use pvault_3d::{PerResidue3dQuality, compute_experimental_bfactor_z_scores};
 use pvault_core::types::{
-    ConstructPos0, ConstructPos1, PolymerGapRun, Residue, SecondaryStructure,
+    ConstructPos0, ConstructPos1, ConstructSpan1, PolymerGapRun, Residue, SecondaryStructure,
     canonicalize_polymer_gap_runs, has_gap_run_at_slice,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
@@ -163,12 +163,12 @@ impl DomainMembership<'_> {
     }
 }
 
-/// Segments a construct into $\ge 2$ ordered 1-based domain spans (`[start_1based, end_1based]`)
+/// Segments a construct into $\ge 2$ ordered 1-based domain spans ([`ConstructSpan1`])
 /// via contiguous-plateau DOMAK $C_\alpha$ contact profiling (`Siddiqui & Barton, 1995`) with
 /// Kabsch–Sander DSSP secondary-structure element non-splitting.
 /// Returns `Vec::new()` (abstaining cleanly) whenever `< 2` domains qualify.
 #[must_use]
-pub fn segment_domains_domak_3d(input: &Domak3dInput<'_>) -> Vec<[u16; 2]> {
+pub fn segment_domains_domak_3d(input: &Domak3dInput<'_>) -> Vec<ConstructSpan1> {
     let mapped = collect_mapped_globular_atoms(input);
     let n = mapped.len();
     if n < MIN_DOMAK_MAPPED_ATOMS {
@@ -185,7 +185,7 @@ pub fn segment_domains_domak_3d(input: &Domak3dInput<'_>) -> Vec<[u16; 2]> {
     project_domak_cuts_to_construct_domains(&mapped, &coord_8a, &cuts, input.construct_len)
 }
 
-/// Segments a construct into $\ge 2$ ordered 1-based domain spans (`[start_1based, end_1based]`)
+/// Segments a construct into $\ge 2$ ordered 1-based domain spans ([`ConstructSpan1`])
 /// via contiguous-plateau DOMAK $C_\alpha$ contact profiling when `.pdom` annotations are absent.
 /// Returns `Vec::new()` (abstaining cleanly) whenever `< 2` domains qualify.
 #[must_use]
@@ -193,7 +193,7 @@ pub(super) fn segment_construct_domains_domak_3d(
     p3d_ctx: &PrecomputedCluster3d,
     proj: &AtomConstructProjection,
     construct_len: usize,
-) -> Vec<[u16; 2]> {
+) -> Vec<ConstructSpan1> {
     let active_res = p3d_ctx.active_3d_residues();
     let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
     segment_domains_domak_3d(&Domak3dInput {
@@ -1471,7 +1471,7 @@ fn project_domak_cuts_to_construct_domains(
     coord_8a: &[u16],
     cuts: &[usize],
     construct_len: usize,
-) -> Vec<[u16; 2]> {
+) -> Vec<ConstructSpan1> {
     let n = mapped.len();
     let Ok(max_c1) = u16::try_from(construct_len) else {
         return Vec::new();
@@ -1535,17 +1535,17 @@ fn project_domak_cuts_to_construct_domains(
 
     let first_c1 = mapped.first().map_or(1, |m| m.construct_pos1.get());
     let last_c1 = mapped.last().map_or(max_c1, |m| m.construct_pos1.get());
-    let mut domains: Vec<[u16; 2]> = Vec::with_capacity(valid_boundaries.len() + 1);
+    let mut domains: Vec<ConstructSpan1> = Vec::with_capacity(valid_boundaries.len() + 1);
     let mut cur_start = first_c1;
     for &(left_end, right_start) in &valid_boundaries {
-        if left_end < cur_start {
+        let Some(span) = ConstructSpan1::from_raw_1based(cur_start, left_end) else {
             return Vec::new();
-        }
-        domains.push([cur_start, left_end]);
+        };
+        domains.push(span);
         cur_start = right_start;
     }
-    if last_c1 >= cur_start {
-        domains.push([cur_start, last_c1]);
+    if let Some(span) = ConstructSpan1::from_raw_1based(cur_start, last_c1) {
+        domains.push(span);
     }
     if domains.len() < 2 {
         Vec::new()
@@ -1850,7 +1850,10 @@ mod tests {
         let coord_8a = vec![10u16; 200];
         let spans = project_domak_cuts_to_construct_domains(&mapped, &coord_8a, &part.cuts, 200);
         assert_eq!(spans.len(), 3, "2-cut must emit 3 ordered spans: {spans:?}");
-        assert!(spans[0][1] < spans[1][0] && spans[1][1] < spans[2][0]);
+        assert!(
+            spans[0].end_1based() < spans[1].start_1based()
+                && spans[1].end_1based() < spans[2].start_1based()
+        );
     }
 
     #[test]

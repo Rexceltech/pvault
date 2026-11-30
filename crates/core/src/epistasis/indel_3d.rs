@@ -2006,8 +2006,11 @@ mod tests {
                 },
             )
             .expect("lb_3d");
-        for (a, b) in lb_none.iter().zip(lb_3d.iter()) {
-            assert_eq!(a.composite_score.to_bits(), b.composite_score.to_bits());
+        for (a, b) in lb_none.entries.iter().zip(lb_3d.entries.iter()) {
+            assert_eq!(
+                a.composite_score.expect("a score").to_bits(),
+                b.composite_score.expect("b score").to_bits()
+            );
         }
 
         // 2. Exact 0.0 WT zero-point when parent != centroid AND parent has a gap relative to centroid.
@@ -2023,8 +2026,8 @@ mod tests {
         eval.evaluate_forced_parent_scores_into(std::slice::from_ref(&parent_str), &mut streamed)
             .expect("streamed");
         assert_eq!(streamed[0], 0.0);
-        let ranked = eval.evaluate_batch(&[parent_str]).expect("ranked");
-        assert_eq!(ranked[0].composite_score, 0.0);
+        let ranked = eval.evaluate_batch(&[parent_str]).expect("ranked").entries;
+        assert_eq!(ranked[0].composite_score, Some(0.0));
     }
 
     #[test]
@@ -2085,9 +2088,8 @@ mod tests {
             &ref_to_atom,
             &ddg,
             Mpnn3dOnlyOptions {
-                buried_core_atom_mask: None,
-                parent_folded_core_span: None,
                 indel_3d_sites: Some(&sites),
+                ..Mpnn3dOnlyOptions::default()
             },
             None,
         );

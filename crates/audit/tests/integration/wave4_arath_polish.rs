@@ -994,7 +994,7 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
     );
     assert!(
         !rep.checks
-            .has_code(pvault_audit::AuditDiagnosticCode::TerminalBoundaryCapPass),
+            .any_passed_has(pvault_audit::AuditPassCode::TerminalBoundaryCapPass),
         "TERMINAL_BOUNDARY_CAP_PASS must be suppressed on MatureRaw when crop_applied == true"
     );
     assert!(

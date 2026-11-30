@@ -284,7 +284,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) gap_runs: &'a [pvault_3d::PolymerGapRun],
     pub(crate) projection: Option<&'a AtomConstructProjection>,
     pub(crate) states_3di: Option<&'a [pvault_core::types::State3Di]>,
-    pub(crate) refuted_3d_metal_spans: &'a [(&'static str, [u16; 2])],
+    pub(crate) refuted_3d_metal_spans: &'a [(&'static str, ConstructSpan1)],
     pub(crate) metal_coordinated_residues: &'a [ConstructPos1],
     pub(crate) disulfide_bonded_residues: &'a [ConstructPos1],
     /// Sorted, deduplicated 1-based expressed-frame Cys positions proven covalently disulfide-bridged
@@ -1011,14 +1011,14 @@ fn is_span_strictly_reducing_cytosolic(
 
 #[inline]
 fn is_span_refuted_in_3d(
-    refuted_3d_metal_spans: &[(&'static str, [u16; 2])],
+    refuted_3d_metal_spans: &[(&'static str, ConstructSpan1)],
     motif_id: &str,
     start_pos: u16,
     end_pos: u16,
 ) -> bool {
-    refuted_3d_metal_spans
-        .iter()
-        .any(|&(rid, [rs, re])| rid == motif_id && rs <= start_pos && end_pos <= re)
+    refuted_3d_metal_spans.iter().any(|&(rid, sp)| {
+        rid == motif_id && sp.start_1based() <= start_pos && end_pos <= sp.end_1based()
+    })
 }
 
 /// Scans non-overlapping Lefranc et al. (2003) IMGT V-domain framework triad spans

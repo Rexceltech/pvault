@@ -1324,11 +1324,15 @@ fn select_top_apc_couplings_from_mi_matrix(
             );
             let mi_apc_bits = f32::from_bits(!((score_rank >> 32) as u32));
             let raw_mi_bits = f32::from_bits(!((score_rank & 0xFFFF_FFFF) as u32));
+            if raw_mi_bits < 1e-4 && mi_apc_bits == 0.0 {
+                return None;
+            }
             Some(ColumnEpistasisCoupling {
                 col_i,
                 col_j,
                 raw_mi_bits,
                 mi_apc_bits,
+                potts_frob_apc: None,
                 distance_angstroms: None,
             })
         })
@@ -1639,18 +1643,31 @@ mod tests {
             "clash_double:WCDEWGHIKLMNPQRSTVWY".to_string(),
             "indel_short:ACDEFGHIKLMNPQRSTVW".to_string(),
         ];
-        let leaderboard = hoisted.evaluate_construct_batch(&batch_inputs)?;
+        let leaderboard = hoisted.evaluate_construct_batch(&batch_inputs)?.entries;
         assert_eq!(leaderboard.len(), 4);
         assert_eq!(leaderboard[0].rank, 1);
         assert_eq!(leaderboard[0].construct_label, "synergistic_double");
-        assert!(leaderboard[0].composite_score > leaderboard[1].composite_score);
+        assert!(
+            leaderboard[0].composite_score.expect("s0")
+                > leaderboard[1].composite_score.expect("s1")
+        );
         assert_eq!(leaderboard[1].construct_label, "wt");
         assert_eq!(leaderboard[2].construct_label, "clash_double");
-        assert!(leaderboard[2].composite_score < -1.0);
-        assert!(leaderboard[2].top_defect.contains('-'));
+        assert!(leaderboard[2].composite_score.expect("s2") < -1.0);
+        assert!(
+            leaderboard[2]
+                .top_defect
+                .as_deref()
+                .is_some_and(|s| s.contains('-'))
+        );
         assert_eq!(leaderboard[3].construct_label, "indel_short");
-        assert!(leaderboard[3].composite_score < -1.0);
-        assert!(leaderboard[3].top_defect.contains('-'));
+        assert!(leaderboard[3].composite_score.expect("s3") < -1.0);
+        assert!(
+            leaderboard[3]
+                .top_defect
+                .as_deref()
+                .is_some_and(|s| s.starts_with("DEL "))
+        );
 
         let oversized: Vec<String> = (0..129)
             .map(|i| format!("c{i}:ACDEFGHIKLMNPQRSTVWY"))

@@ -3,18 +3,20 @@
 //! Audits a finalized [`ConstructAuditReportDto`] against 14 end-to-end biological, cross-chain,
 //! variant/crop, and wire-contract invariants without mutating state or performing I/O (`INV-W4-7`).
 
-use crate::diagnostics::{AuditDiagnosticCode, canonical_f32_bits};
+use crate::diagnostics::{AuditIssueCode, AuditPassCode, canonical_f32_bits};
 use crate::dto::{
     AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditReportDto,
-    ConstructDomainSource, DiagnosticActionKind, SharedPdbAssemblyDto,
-    SynthesizedConstructVariantDto,
+    ConstructDomainSource, DiagnosticAction, DiagnosticActionKind, SharedPdbAssemblyDto,
+    SynthesizedConstructVariantDto, SynthesizedVariantKind,
 };
 use crate::multimer::{ChainConflictCompartment, classify_chain_conflict_compartment};
 use pvault_core::biophysics::{
     BufferZoneVerdict, ConstructCompartmentIntent, ConstructPreFlightStatus,
     DisorderSpanProvenance, TopologySpanKind, classify_buffer_zone_ph74,
 };
-use pvault_core::epistasis::{BatchRankingMode, FitnessScope, MutationalEffectClass};
+use pvault_core::epistasis::{
+    BatchRankingMode, BatchVariantStatus, FitnessScope, MutationalEffectClass,
+};
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 use std::collections::HashSet;
 
@@ -98,15 +100,6 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     out.0
 }
 
-/// Pin-aware entry point retained for callers passing [`crate::ClusterPin`].
-#[must_use]
-pub fn check_report_coherence_for_pin(
-    report: &ConstructAuditReportDto,
-    _cluster_pin: crate::ClusterPin,
-) -> Vec<CoherenceViolation> {
-    check_report_coherence(report)
-}
-
 #[inline]
 fn has_ci(h: &str, n_lower: &str) -> bool {
     let (hb, nb) = (h.as_bytes(), n_lower.as_bytes());
@@ -177,7 +170,7 @@ fn check_compartment_conflict_with_verified_co_complex(
             .map(|c| report.resolve_chain(c.chain_id).unwrap_or(c)),
     );
     for d in &report.issues {
-        if d.code == AuditDiagnosticCode::MultimerCompartmentConflict
+        if d.code == AuditIssueCode::MultimerCompartmentConflict
             && d.severity == AuditIssueSeverity::Error
             && let Some(asm) = report
                 .shared_pdb_assemblies
@@ -201,7 +194,7 @@ fn check_synthesized_variant_induces_isoelectric_crash(
         let base = ch
             .recommended_variants
             .iter()
-            .find(|v| v.variant_id == "wt_cropped_core")
+            .find(|v| v.variant_id == SynthesizedVariantKind::WtCroppedCore)
             .map(|wt| classify_buffer_zone_ph74(wt.isoelectric_point, wt.net_charge_ph74))
             .or_else(|| {
                 ch.cropped_buffer_audit
@@ -212,13 +205,14 @@ fn check_synthesized_variant_induces_isoelectric_crash(
             continue;
         }
         for v in &ch.recommended_variants {
-            if v.variant_id != "wt_cropped_core"
+            if v.variant_id != SynthesizedVariantKind::WtCroppedCore
                 && classify_buffer_zone_ph74(v.isoelectric_point, v.net_charge_ph74)
                     == BufferZoneVerdict::IsoelectricCrash
             {
                 let msg = format!(
                     "Chain #{} '{}' induces IsoelectricCrash",
-                    ch.chain_id, v.variant_id
+                    ch.chain_id,
+                    v.variant_id.as_str()
                 );
                 out.c(
                     K::SynthesizedVariantInducesIsoelectricCrash,
@@ -235,25 +229,24 @@ fn check_strip_signal_exceeds_cleavage_pos(report: &ConstructAuditReportDto, out
     for d in &report.issues {
         if !matches!(
             d.code,
-            AuditDiagnosticCode::MisorderedTagBeforeSignalPeptide
-                | AuditDiagnosticCode::SignalPeptideInCytosolic
-        ) || d.action_kind != Some(DiagnosticActionKind::StripSignal)
-        {
+            AuditIssueCode::MisorderedTagBeforeSignalPeptide
+                | AuditIssueCode::SignalPeptideInCytosolic
+        ) {
             continue;
         }
-        if let Some((a, b)) = d
-            .action_payload
-            .as_deref()
-            .and_then(|p| p.trim().split_once(':'))
-            && let (Ok(s), Ok(e)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>())
-            && let Some(cid) = d.chain_id.filter(|_| s > 0 && s <= e)
+        if let Some(DiagnosticAction::StripSignal(span)) = d.parsed_action()
+            && let Some(cid) = d.chain_id
             && let Some(sp) = report.resolve_chain(cid).and_then(sp_pos)
-            && s > sp.get().saturating_add(1)
+            && span.start_1based() > sp.get().saturating_add(1)
         {
             out.c(
                 K::StripSignalExceedsCleavagePos,
                 cid,
-                format!("Chain #{cid} strip_signal '{s}:{e}' > SP+1"),
+                format!(
+                    "Chain #{cid} strip_signal '{}:{}' > SP+1",
+                    span.start_1based(),
+                    span.end_1based()
+                ),
             );
         }
     }
@@ -427,7 +420,7 @@ fn check_serp_variant_ignores_trevino_guard(report: &ConstructAuditReportDto, ou
         for v in ch
             .recommended_variants
             .iter()
-            .filter(|v| v.variant_id == "serp_crystallography")
+            .filter(|v| v.variant_id == SynthesizedVariantKind::SerpCrystallography)
         {
             let eff = v.mature_span.unwrap_or(v.crop_span);
             let mut active: Vec<_> = patches
@@ -489,7 +482,7 @@ fn check_crop_span_frame_accounting(report: &ConstructAuditReportDto, out: &mut 
         if let Some(wt) = ch
             .recommended_variants
             .iter()
-            .find(|v| v.variant_id == "wt_cropped_core")
+            .find(|v| v.variant_id == SynthesizedVariantKind::WtCroppedCore)
             && let Some(mat) = wt.mature_span
             && (mat.start_1based() < wt.crop_span.start_1based()
                 || mat.end_1based() > wt.crop_span.end_1based())
@@ -572,15 +565,13 @@ fn check_cys_scrubbed_mutates_protected_hinge_cys(report: &ConstructAuditReportD
         let Some(cys_var) = ch
             .recommended_variants
             .iter()
-            .find(|v| v.variant_id == "cys_scrubbed")
+            .find(|v| v.variant_id == SynthesizedVariantKind::CysScrubbed)
         else {
             continue;
         };
         let (mut protected, mut hinge_prot) = (Vec::new(), false);
         for i in &report.issues {
-            if i.chain_id != Some(ch.chain_id)
-                || i.code != AuditDiagnosticCode::ExposedFreeCysteine3d
-            {
+            if i.chain_id != Some(ch.chain_id) || i.code != AuditIssueCode::ExposedFreeCysteine3d {
                 continue;
             }
             let rem = i.remediation.as_deref().unwrap_or("");
@@ -649,17 +640,66 @@ fn check_fitness_unscored_and_batch_wt_zero(report: &ConstructAuditReportDto, ou
             );
         }
     }
+    if report.batch_leaderboard.is_some() != report.batch_leaderboard_meta.is_some() {
+        out.r(
+            K::ReportStatusCountMismatch,
+            "batch_leaderboard and batch_leaderboard_meta presence mismatch".to_owned(),
+        );
+    }
+    let is_parent_anchored = report
+        .batch_leaderboard_meta
+        .as_ref()
+        .is_some_and(|m| m.ranking_mode == BatchRankingMode::ParentAnchored);
     for e in report.batch_leaderboard.as_deref().unwrap_or(&[]) {
-        if !e.is_unaligned_outlier
-            && e.ranking_mode == BatchRankingMode::ParentAnchored
-            && e.mutated_sites == 0
-            && e.mpnn_3d_delta_e
-                .is_some_and(|val| !val.is_finite() || val.abs() > 1e-4)
-        {
-            out.r(
-                K::BatchWtMpnnNotZero,
-                format!("WT '{}' mpnn_3d_delta_e != 0", e.construct_label),
-            );
+        match e.status {
+            BatchVariantStatus::Scored => {
+                if !e.composite_score.is_some_and(f32::is_finite)
+                    || (e.mutated_sites > 0
+                        && e.unscored_positions.len() >= usize::from(e.mutated_sites))
+                {
+                    out.r(
+                        K::AllParentMutationsUnscoredZeroDeltaE,
+                        format!(
+                            "Scored row '{}' violates coverage/score contract",
+                            e.construct_label
+                        ),
+                    );
+                }
+                if is_parent_anchored
+                    && e.mutated_sites == 0
+                    && e.mpnn_3d_delta_e
+                        .is_some_and(|val| !val.is_finite() || val.abs() > 1e-4)
+                {
+                    out.r(
+                        K::BatchWtMpnnNotZero,
+                        format!("WT '{}' mpnn_3d_delta_e != 0", e.construct_label),
+                    );
+                }
+            }
+            BatchVariantStatus::UnscoredOutsideCoverage => {
+                if e.composite_score.is_some()
+                    || e.unscored_positions.len() != usize::from(e.mutated_sites)
+                {
+                    out.r(
+                        K::AllParentMutationsUnscoredZeroDeltaE,
+                        format!(
+                            "UnscoredOutsideCoverage row '{}' violates score/unscored contract",
+                            e.construct_label
+                        ),
+                    );
+                }
+            }
+            BatchVariantStatus::Outlier(_) => {
+                if e.composite_score.is_some() {
+                    out.r(
+                        K::AllParentMutationsUnscoredZeroDeltaE,
+                        format!(
+                            "Outlier row '{}' carries Some(composite_score)",
+                            e.construct_label
+                        ),
+                    );
+                }
+            }
         }
     }
 }
@@ -857,7 +897,7 @@ fn check_multimer_stoichiometry_and_buffer(report: &ConstructAuditReportDto, out
     if report.compartment_conflict
         && (report.chains.len() < 2
             || !report.issues.iter().any(|d| {
-                d.code == AuditDiagnosticCode::MultimerCompartmentConflict
+                d.code == AuditIssueCode::MultimerCompartmentConflict
                     && d.severity == AuditIssueSeverity::Error
             }))
     {
@@ -869,11 +909,11 @@ fn check_multimer_stoichiometry_and_buffer(report: &ConstructAuditReportDto, out
     if report
         .checks
         .passed
-        .contains(&AuditDiagnosticCode::ComplexBufferPhPass)
+        .contains(&AuditPassCode::ComplexBufferPhPass)
         && report
             .issues
             .iter()
-            .any(|d| d.code == AuditDiagnosticCode::ComplexBufferPhConflict)
+            .any(|d| d.code == AuditIssueCode::ComplexBufferPhConflict)
     {
         out.r(
             K::MultimerStoichiometryOrBufferInconsistent,

@@ -20,7 +20,7 @@ pub(crate) use templates::{
     is_solved_experimental_hit, multimer_hits_already_have_exact_shared_stem,
 };
 
-use super::dto::{ConstructDiagnosticItemDto, ConstructNoveltyStatus, SharedPdbAssemblyDto};
+use super::dto::{CheckEmission, ConstructNoveltyStatus, SharedPdbAssemblyDto};
 use super::sibling_assembly::ResolvedAssemblyChain;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use std::collections::BTreeMap;
@@ -76,8 +76,8 @@ pub(super) struct PdbNoveltyEvaluation {
     pub(super) novelty_note: String,
     pub(super) shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
     pub(super) resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
-    pub(super) paralog_competition_diagnostics: Vec<ConstructDiagnosticItemDto>,
-    pub(super) monomer_assembly_diagnostics: Vec<ConstructDiagnosticItemDto>,
+    pub(super) paralog_competition_diagnostics: Vec<CheckEmission>,
+    pub(super) monomer_assembly_diagnostics: Vec<CheckEmission>,
 }
 
 pub(super) struct ComplexPairingEvaluation {

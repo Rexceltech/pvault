@@ -101,8 +101,10 @@ impl ResolvedIndel3dBundle {
         Some(BatchMpnnContext {
             scale: *scale,
             col_to_mpnn_atom: &self.col_to_atom,
+            ref_to_mpnn_atom: None,
             ddg_log_odds,
             atom_reliability: Some(&self.atom_reliability),
+            model_label: Some("ProteinMPNN"),
         })
     }
 }

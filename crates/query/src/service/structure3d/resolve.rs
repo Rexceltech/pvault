@@ -2080,6 +2080,9 @@ pub const MPNN_PARTNER_INTERFACE_CROP_CUTOFF_A: f32 = 15.0;
 pub struct Pv3dAsm2OligomerContext {
     /// Per-target-atom `<= 8.0 Å` dual $C_\alpha$/$C_\beta$ inter-chain interface contact mask.
     pub interface_mask: Option<Vec<bool>>,
+    /// Per-target-atom closest `<= 8.0 Å` dual $C_\alpha$/$C_\beta$ inter-chain partner label and
+    /// distance in tenths of Å (`RM-171`, `INV-AUDIT-STAGE-SSOT-3`).
+    pub interface_contacts: Option<Vec<Option<(pvault_core::epistasis::SmallAsciiTag, u16)>>>,
     /// Interface-cropped (`<= 15.0 Å` $C_\alpha$) multi-chain partner backbones in the target
     /// chain's coordinate frame (`target_len + partner_len <= max_total_residues`).
     pub partner_context: Option<pvault_3d::mpnn::MpnnPartnerContext>,
@@ -2165,8 +2168,14 @@ struct CachedPartnerComplexChain {
     residues: Vec<Residue>,
     orig_poly_idx: Vec<i64>,
     membrane_labels: Option<Vec<pvault_3d::mpnn::MembraneResidueLabel>>,
+    auth_chain_tag: Option<pvault_core::epistasis::SmallAsciiTag>,
     center: [f32; 3],
     radius: f32,
+}
+
+fn extract_partner_chain_tag(accession: &str) -> Option<pvault_core::epistasis::SmallAsciiTag> {
+    let suffix = accession.rsplit_once('_').map_or(accession, |(_, s)| s);
+    pvault_core::epistasis::SmallAsciiTag::from_ascii_str(suffix)
 }
 
 fn load_cached_partner_complex_chain(
@@ -2187,11 +2196,13 @@ fn load_cached_partner_complex_chain(
     let (center, radius) = compute_atoms_bounding_sphere(&atoms)?;
     let orig_poly_idx = build_canonical_poly_indices(atoms.len(), &chain.ensemble.state0.gap_runs);
     let membrane_labels = build_partner_chain_membrane_labels(&chain.residues);
+    let auth_chain_tag = extract_partner_chain_tag(&chain.accession);
     Some(CachedPartnerComplexChain {
         atoms,
         residues: chain.residues,
         orig_poly_idx,
         membrane_labels,
+        auth_chain_tag,
         center,
         radius,
     })
@@ -2414,6 +2425,120 @@ fn prepare_assembly1_self_frame(
 ///   transformation ($T_{\text{rel}} = T_{\text{self}}^{-1} \circ T_{\text{partner}}$), contiguous
 ///   distinct partner `chain_ids >= 1`, exact `PolymerGapRun` injection across cropped segments,
 ///   and strict `target_len + partner_len <= max_total_residues` closest-residue budgeting.
+fn format_partner_interface_tag(
+    is_homomer: bool,
+    total_homomer_mates: usize,
+    sym_copy_count: &mut usize,
+    auth_chain_tag: Option<pvault_core::epistasis::SmallAsciiTag>,
+) -> Option<pvault_core::epistasis::SmallAsciiTag> {
+    if is_homomer {
+        *sym_copy_count += 1;
+        if total_homomer_mates <= 1 {
+            pvault_core::epistasis::SmallAsciiTag::from_ascii_str("sym")
+        } else {
+            pvault_core::epistasis::SmallAsciiTag::from_ascii_str(&format!("sym{sym_copy_count}"))
+        }
+    } else {
+        auth_chain_tag.or_else(|| pvault_core::epistasis::SmallAsciiTag::from_ascii_str("P"))
+    }
+}
+
+fn merge_partner_interface_contacts(
+    scratch_tenths: &[Option<u16>],
+    partner_tag: Option<pvault_core::epistasis::SmallAsciiTag>,
+    mask: &mut [bool],
+    best_contacts: &mut [Option<(pvault_core::epistasis::SmallAsciiTag, u16)>],
+) {
+    for (i, &opt_d) in scratch_tenths.iter().enumerate() {
+        let Some(d_tenths) = opt_d else {
+            continue;
+        };
+        mask[i] = true;
+        if let Some(tag) = partner_tag {
+            let replace = match best_contacts[i] {
+                None => true,
+                Some((cur_tag, cur_d)) => (d_tenths, tag.as_str()) < (cur_d, cur_tag.as_str()),
+            };
+            if replace {
+                best_contacts[i] = Some((tag, d_tenths));
+            }
+        }
+    }
+}
+
+fn transform_partner_atoms_if_in_range(
+    frame: &Assembly1SelfFrame,
+    op: &pvault_core::types::RawAssemblyOp,
+    cached: &CachedPartnerComplexChain,
+    max_cutoff: f32,
+) -> Option<([f32; 3], Vec<pvault_3d::nerf::BackboneResidueAtoms>)> {
+    let partner_center_world = op.transform_point(cached.center);
+    let max_sep = frame.self_radius + cached.radius + max_cutoff + 1e-2;
+    if xyz3_dist_sq(frame.self_center_world, partner_center_world) > max_sep * max_sep {
+        return None;
+    }
+    let rel_op = compose_relative_se3_op(&frame.self_op, op);
+    let rel_atoms = if is_exact_identity_assembly_op(&rel_op) {
+        cached.atoms.clone()
+    } else {
+        transform_backbone_atoms_by_op(&cached.atoms, &rel_op)
+    };
+    Some((partner_center_world, rel_atoms))
+}
+
+struct OligomerInterfaceAccum {
+    mask: Vec<bool>,
+    best_contacts: Vec<Option<(pvault_core::epistasis::SmallAsciiTag, u16)>>,
+    scratch_tenths: Vec<Option<u16>>,
+    any_contact: bool,
+    sym_copy_count: usize,
+    total_homomer_mates: usize,
+}
+
+impl OligomerInterfaceAccum {
+    fn new(self_len: usize, total_homomer_mates: usize) -> Self {
+        Self {
+            mask: vec![false; self_len],
+            best_contacts: vec![None; self_len],
+            scratch_tenths: vec![None; self_len],
+            any_contact: false,
+            sym_copy_count: 0,
+            total_homomer_mates,
+        }
+    }
+
+    fn record_partner_if_in_cutoff(
+        &mut self,
+        self_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+        rel_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+        is_homomer: bool,
+        auth_chain_tag: Option<pvault_core::epistasis::SmallAsciiTag>,
+        iface_cutoff: f32,
+    ) {
+        self.scratch_tenths.fill(None);
+        if pvault_3d::hse::compute_interchain_interface_min_dist_tenths(
+            self_atoms,
+            rel_atoms,
+            iface_cutoff,
+            &mut self.scratch_tenths,
+        ) {
+            self.any_contact = true;
+            let partner_tag = format_partner_interface_tag(
+                is_homomer,
+                self.total_homomer_mates,
+                &mut self.sym_copy_count,
+                auth_chain_tag,
+            );
+            merge_partner_interface_contacts(
+                &self.scratch_tenths,
+                partner_tag,
+                &mut self.mask,
+                &mut self.best_contacts,
+            );
+        }
+    }
+}
+
 #[must_use]
 pub fn resolve_pv3dasm2_oligomer_context(
     p3d_reader: &pvault_storage::p3d::StructureVaultReader<
@@ -2435,8 +2560,13 @@ pub fn resolve_pv3dasm2_oligomer_context(
         P3dChainId,
         Option<CachedPartnerComplexChain>,
     > = std::collections::HashMap::new();
-    let mut mask = vec![false; self_atoms.len()];
-    let mut any_contact = false;
+    let total_homomer_mates = frame
+        .dedup_ops
+        .iter()
+        .enumerate()
+        .filter(|&(i, op)| i != frame.self_idx && op.source_chain_id == chain_id.get())
+        .count();
+    let mut iface = OligomerInterfaceAccum::new(self_atoms.len(), total_homomer_mates);
     let mut retained_ops: Vec<RetainedPartnerOpData> = Vec::new();
     let mut candidates: Vec<PartnerCropCandidate> = Vec::new();
 
@@ -2464,30 +2594,23 @@ pub fn resolve_pv3dasm2_oligomer_context(
             continue;
         };
 
-        let partner_center_world = op.transform_point(cached.center);
-        let max_sep = frame.self_radius + cached.radius + crop_cutoff.max(iface_cutoff) + 1e-2;
-        if xyz3_dist_sq(frame.self_center_world, partner_center_world) > max_sep * max_sep {
+        let Some((partner_center_world, rel_atoms)) =
+            transform_partner_atoms_if_in_range(&frame, &op, cached, crop_cutoff.max(iface_cutoff))
+        else {
             continue;
-        }
-
-        let rel_op = compose_relative_se3_op(&frame.self_op, &op);
-        let rel_atoms = if is_exact_identity_assembly_op(&rel_op) {
-            cached.atoms.clone()
-        } else {
-            transform_backbone_atoms_by_op(&cached.atoms, &rel_op)
         };
 
         let iface_max_sep = frame.self_radius + cached.radius + iface_cutoff + 1e-2;
         if xyz3_dist_sq(frame.self_center_world, partner_center_world)
             <= iface_max_sep * iface_max_sep
-            && pvault_3d::hse::mark_interchain_interface_contacts(
+        {
+            iface.record_partner_if_in_cutoff(
                 self_atoms,
                 &rel_atoms,
+                partner_cid == chain_id,
+                cached.auth_chain_tag,
                 iface_cutoff,
-                &mut mask,
-            )
-        {
-            any_contact = true;
+            );
         }
 
         if partner_budget > 0 {
@@ -2508,11 +2631,13 @@ pub fn resolve_pv3dasm2_oligomer_context(
         }
     }
 
-    let interface_mask = any_contact.then_some(mask);
+    let interface_mask = iface.any_contact.then_some(iface.mask);
+    let interface_contacts = iface.any_contact.then_some(iface.best_contacts);
     let partner_context =
         finalize_partner_crop_context(&retained_ops, &partner_cache, candidates, partner_budget);
     (interface_mask.is_some() || partner_context.is_some()).then_some(Pv3dAsm2OligomerContext {
         interface_mask,
+        interface_contacts,
         partner_context,
     })
 }

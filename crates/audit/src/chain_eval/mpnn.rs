@@ -781,7 +781,7 @@ impl ChainMpnnCache {
     /// Resolves and caches the fused `PV3DASM2` Biological Assembly 1 oligomer context
     /// (`8.0 Å` interface mask + `15.0 Å` MPNN partner backbone context) for `p3d` when a
     /// `.p3d` reader is attached (`O(1)` zero-allocation fast-exit on monomers or `None` reader).
-    fn resolve_or_cache_oligomer_context(
+    pub(crate) fn resolve_or_cache_oligomer_context(
         &mut self,
         p3d: &PrecomputedCluster3d,
     ) -> Option<Arc<Pv3dAsm2OligomerContext>> {
@@ -1403,6 +1403,7 @@ pub(crate) struct PrimaryChainMpnnHandoff {
     pub(crate) mpnn_cache: ChainMpnnCache,
     pub(crate) primary_3d: Option<Arc<PrecomputedCluster3d>>,
     pub(crate) cargo_residues: Vec<Residue>,
+    pub(crate) site_track: pvault_core::epistasis::PerResidue3dSiteTrack,
 }
 
 /// Overlays `ref_residues` onto `p3d.active_3d_residues()` via `FrameProjection<Construct, ModelAtom>`,
@@ -1936,6 +1937,14 @@ fn score_explicit_parent_mpnn_slice(
             buried_core_atom_mask: Some(&buried_core_mask),
             parent_folded_core_span: None,
             indel_3d_sites: Some(&indel_3d_sites),
+            atom_reliability: Some(&atom_reliability),
+            model_label: Some(if atom_membrane_labels.is_some() {
+                "MembraneMPNN"
+            } else {
+                "ProteinMPNN"
+            }),
+            invalid_entry_indices: &[],
+            site_track: None,
         },
         Some(parent_label.to_owned()),
     );
@@ -2081,6 +2090,14 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
             buried_core_atom_mask: Some(&buried_core_mask),
             parent_folded_core_span: None,
             indel_3d_sites: Some(&indel_3d_sites),
+            atom_reliability: Some(&atom_reliability),
+            model_label: Some(if atom_membrane_labels.is_some() {
+                "MembraneMPNN"
+            } else {
+                "ProteinMPNN"
+            }),
+            invalid_entry_indices: &[],
+            site_track: None,
         },
         template_acc.clone(),
     );
@@ -2249,9 +2266,11 @@ pub(crate) fn prepare_indel_3d_bundle(
 pub(crate) struct PreparedBatchMpnnBundle {
     pub(crate) scale: MpnnEnsembleScale,
     pub(crate) col_to_mpnn_atom: Vec<Option<usize>>,
+    pub(crate) ref_to_mpnn_atom: Vec<Option<usize>>,
     pub(crate) ddg_out: Arc<MpnnTiedDdgOutput>,
     pub(crate) atom_reliability: Vec<SiteFusionReliability>,
     pub(crate) indel_3d_sites: Vec<Indel3dAtomSite>,
+    pub(crate) mpnn_model: &'static str,
 }
 
 impl PreparedBatchMpnnBundle {
@@ -2260,8 +2279,10 @@ impl PreparedBatchMpnnBundle {
         pvault_core::epistasis::BatchMpnnContext {
             scale: self.scale,
             col_to_mpnn_atom: &self.col_to_mpnn_atom,
+            ref_to_mpnn_atom: Some(&self.ref_to_mpnn_atom),
             ddg_log_odds: &self.ddg_out.ddg_log_odds,
             atom_reliability: Some(&self.atom_reliability),
+            model_label: Some(self.mpnn_model),
         }
     }
 
@@ -2290,6 +2311,7 @@ pub(crate) fn prepare_batch_mpnn_bundle(
     let (overlaid_q, ref_to_atom) = overlay_reference_onto_p3d_template(p3d, ref_residues)?;
     let atom_membrane_labels =
         build_atom_membrane_labels(ref_residues, &ref_to_atom, p3d.atoms0.len());
+    let has_membrane_prior = atom_membrane_labels.is_some();
     let eval = cache.eval_protein_mpnn(
         Some(mpnn_models),
         p3d,
@@ -2324,12 +2346,19 @@ pub(crate) fn prepare_batch_mpnn_bundle(
             col_to_mpnn_atom[col_idx] = Some(atom_idx);
         }
     }
+    let mpnn_model = if has_membrane_prior {
+        "MembraneMPNN"
+    } else {
+        "ProteinMPNN"
+    };
     Some(PreparedBatchMpnnBundle {
         scale,
         col_to_mpnn_atom,
+        ref_to_mpnn_atom: ref_to_atom,
         ddg_out,
         atom_reliability,
         indel_3d_sites,
+        mpnn_model,
     })
 }
 

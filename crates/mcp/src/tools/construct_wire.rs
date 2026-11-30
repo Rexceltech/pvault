@@ -16,10 +16,13 @@ use crate::compaction::{
 };
 use crate::handle_store::{AuditHandlePolicy, AuditReportHandleId};
 use pvault_audit::{
-    AuditDetailLevel, AuditDiagnosticCode, AuditIssueSeverity, ConstructAuditReportDto,
+    AuditDetailLevel, AuditIssueCode, AuditIssueSeverity, ConstructAuditReportDto,
     ConstructNoveltyStatus,
 };
 use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
+use pvault_core::dna::DnaEditReason;
+use pvault_core::epistasis::{BatchLeaderboardMeta, BatchVariantStatus, MutationalEffectClass};
+use pvault_core::types::ConstructPos1;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -84,7 +87,7 @@ pub(crate) struct AuditChainSummaryDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) primary_template: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) top_issue_codes: Vec<AuditDiagnosticCode>,
+    pub(crate) top_issue_codes: Vec<AuditIssueCode>,
 }
 
 /// Lossless inline MCP response flattening the single-source canonical [`ConstructAuditReportDto`].
@@ -113,20 +116,41 @@ const fn is_zero_u16(v: &u16) -> bool {
     *v == 0
 }
 
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T signature"
+)]
+const fn is_scored_status(status: &BatchVariantStatus) -> bool {
+    matches!(status, BatchVariantStatus::Scored)
+}
+
 /// Compact inline leaderboard row emitted inside [`McpAuditExecutiveSummaryResponse`] when a
-/// large batch audit spills past `24,576 B` (`INV-MCP-BATCH-LEADERBOARD-DELIVERY-4`).
+/// large batch audit spills past `24,576 B` (`INV-MCP-BATCH-LEADERBOARD-DELIVERY-4`, `RM-171`).
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct CompactBatchRankRowDto {
     pub(crate) rank: u16,
     pub(crate) label: String,
-    pub(crate) score: f32,
-    pub(crate) delta_e: f32,
+    #[serde(skip_serializing_if = "is_scored_status")]
+    pub(crate) status: BatchVariantStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) score: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) msa_delta_e: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) epistatic_penalty: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mpnn_3d_delta_e: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) effect: Option<pvault_core::epistasis::MutationalEffectClass>,
+    pub(crate) effect: Option<MutationalEffectClass>,
     #[serde(skip_serializing_if = "is_zero_u16")]
     pub(crate) violations: u16,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unscored_positions: Vec<ConstructPos1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) top_defect: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) site: Option<String>,
 }
 
 /// Optional drill-down resource availability flags for [`build_audit_drilldown_uris`].
@@ -153,10 +177,12 @@ pub(crate) struct McpAuditExecutiveSummaryResponse {
     pub(crate) chain_count: usize,
     pub(crate) summary_counts: AuditSummaryCountsDto,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) top_issue_codes: Vec<AuditDiagnosticCode>,
+    pub(crate) top_issue_codes: Vec<AuditIssueCode>,
     pub(crate) chains: Vec<AuditChainSummaryDto>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) omitted_chains_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) batch_leaderboard_meta: Option<BatchLeaderboardMeta>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) batch_leaderboard: Vec<CompactBatchRankRowDto>,
     #[serde(skip_serializing_if = "is_zero_usize")]
@@ -188,11 +214,11 @@ pub(crate) fn build_audit_drilldown_uris(
 ) -> Vec<String> {
     let mut uris = vec![
         format!("pvault://audit/@{handle}/chain/{{chain_id}}"),
-        format!("pvault://audit/@{handle}/issues"),
-        format!("pvault://audit/@{handle}/variants"),
+        format!("pvault://audit/@{handle}/issues?offset=0"),
+        format!("pvault://audit/@{handle}/variants?offset=0"),
     ];
     if sections.has_leaderboard {
-        uris.push(format!("pvault://audit/@{handle}/leaderboard"));
+        uris.push(format!("pvault://audit/@{handle}/leaderboard?offset=0"));
     }
     if sections.has_post_crop {
         uris.push(format!("pvault://audit/@{handle}/post_crop"));
@@ -200,7 +226,7 @@ pub(crate) fn build_audit_drilldown_uris(
     if sections.has_dna {
         uris.push(format!("pvault://audit/@{handle}/dna"));
     }
-    uris.push(format!("pvault://audit/@{handle}/raw"));
+    uris.push(format!("pvault://audit/@{handle}/raw?offset=0"));
     uris
 }
 
@@ -218,7 +244,7 @@ fn collect_top_issue_codes(
     report: &ConstructAuditReportDto,
     chain_id: Option<u32>,
     limit: usize,
-) -> Vec<AuditDiagnosticCode> {
+) -> Vec<AuditIssueCode> {
     let mut codes = Vec::new();
     for sev_filter in [
         AuditIssueSeverity::Error,
@@ -297,11 +323,16 @@ fn build_compact_leaderboard_rows(
                 &entry.construct_label,
                 MAX_SUMMARY_LEADERBOARD_LABEL_CHARS,
             ),
+            status: entry.status,
             score: entry.composite_score,
-            delta_e: entry.delta_log_odds,
+            msa_delta_e: entry.msa_delta_e,
+            epistatic_penalty: entry.epistatic_penalty,
             mpnn_3d_delta_e: entry.mpnn_3d_delta_e,
             effect: entry.effect_class,
             violations: entry.ultraconserved_violations,
+            unscored_positions: entry.unscored_positions.clone(),
+            top_defect: entry.top_defect.clone(),
+            site: entry.site.clone(),
         })
         .collect();
     (rows, omitted)
@@ -352,6 +383,7 @@ pub(crate) fn build_executive_summary_under_budget(
         top_issue_codes: collect_top_issue_codes(report, None, MAX_REPORT_TOP_ISSUE_CODES),
         chains: build_chain_summaries(report),
         omitted_chains_count: 0,
+        batch_leaderboard_meta: report.batch_leaderboard_meta.clone(),
         batch_leaderboard,
         omitted_leaderboard_count,
         report_handle: spill.report_handle,
@@ -540,13 +572,72 @@ pub(crate) fn strip_evidence_terms_for_inline_budget(
     removed
 }
 
-/// Compacts a DNA-bearing [`ConstructAuditReportDto`] in-place into a schema-valid summary keeping
-/// QC metrics, primers, `length_bp`, and `edits_total_count` inline while clearing bulky raw DNA
-/// strings and `edits[]` after lossless persistence (`INV-DNA-MCP-BUDGET-5`).
+fn format_dna_edits_summary(edits: &[pvault_core::dna::DnaEditSpanDto]) -> Option<String> {
+    const LABELS: [(DnaEditReason, &str); 7] = [
+        (DnaEditReason::RareCodon, "rare_codon"),
+        (DnaEditReason::RestrictionSite, "restriction_site"),
+        (DnaEditReason::CrypticRbsOrSplice, "cryptic_rbs_or_splice"),
+        (DnaEditReason::SynthesisHazard, "synthesis_hazard"),
+        (DnaEditReason::RescueMutation, "rescue_mutation"),
+        (DnaEditReason::CodonUsageUpgrade, "codon_usage_upgrade"),
+        (DnaEditReason::UnresolvedHazard, "unresolved_hazard"),
+    ];
+    if edits.is_empty() {
+        return None;
+    }
+    let mut counts = [0usize; 7];
+    for edit in edits {
+        for (slot, (reason, _)) in LABELS.iter().enumerate() {
+            if edit.reason == *reason {
+                counts[slot] = counts[slot].saturating_add(1);
+                break;
+            }
+        }
+    }
+    let parts: Vec<String> = LABELS
+        .iter()
+        .enumerate()
+        .filter(|&(slot, _)| counts[slot] > 0)
+        .map(|(slot, (_, lbl))| format!("{lbl}:{}", counts[slot]))
+        .collect();
+    Some(format!("{} edits ({})", edits.len(), parts.join(", ")))
+}
+
+/// Stage-2a DNA inline compaction (`INV-DNA-MCP-BUDGET-5`, `INV-5.1`): replaces verbose `edits[]`
+/// with a compact category `edits_summary` FIRST while preserving `optimized_dna` inline.
+/// Returns the number of edits compacted (`0` if `edits[]` was already empty).
+pub(crate) fn compact_dna_edits_for_inline_budget(
+    report: &mut ConstructAuditReportDto,
+    dna_resource_uri: Option<String>,
+) -> usize {
+    let Some(ref mut dna_sec) = report.dna else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for ch in &mut dna_sec.chains {
+        if let Some(ref mut opt) = ch.optimization
+            && !opt.edits.is_empty()
+        {
+            removed = removed.saturating_add(opt.edits.len());
+            if opt.edits_summary.is_none() {
+                opt.edits_summary = format_dna_edits_summary(&opt.edits);
+            }
+            opt.edits.clear();
+        }
+    }
+    if removed > 0 && dna_sec.dna_resource_uri.is_none() {
+        dna_sec.dna_resource_uri = dna_resource_uri;
+    }
+    removed
+}
+
+/// Stage-2b DNA compaction (`INV-DNA-MCP-BUDGET-5`): spills bulky raw DNA strings alongside
+/// verbose `edits[]` after lossless persistence when Stage-2a edit summarization alone does not fit.
 pub(crate) fn compact_dna_report_for_inline_budget(
     report: &mut ConstructAuditReportDto,
     dna_resource_uri: Option<String>,
 ) {
+    let _ = compact_dna_edits_for_inline_budget(report, dna_resource_uri.clone());
     let Some(ref mut dna_sec) = report.dna else {
         return;
     };
@@ -682,7 +773,7 @@ mod tests {
                 AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::BufferAndIsoelectric,
                 None,
-                AuditDiagnosticCode::IsoelectricCrashPh74,
+                AuditIssueCode::IsoelectricCrashPh74,
                 format!(
                     "Chain #{cid} pH 7.4 crash {}",
                     "a".repeat(message_pad_bytes)
@@ -710,6 +801,7 @@ mod tests {
             checks: pvault_audit::AuditChecksSummaryDto::default(),
             post_crop: None,
             chains,
+            batch_leaderboard_meta: None,
             batch_leaderboard: None,
             dms_window: None,
             dna: None,
@@ -838,7 +930,7 @@ mod tests {
                     AuditIssueSeverity::Warning,
                     ConstructDiagnosticCategory::TopologyAndIntent,
                     None,
-                    AuditDiagnosticCode::TmInCytosolic,
+                    AuditIssueCode::TmInCytosolic,
                     format!("Predicted TM helix #{idx} detected in cytosolic intent."),
                 )
                 .with_calibrated_evidence(CalibratedDiagnosticEvidence {

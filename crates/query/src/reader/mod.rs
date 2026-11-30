@@ -63,6 +63,11 @@ pub use lookup::{
     VaultLookupExt, evaluate_column_constraint, project_delta_columns,
 };
 pub use motif_and_facet_search::{ClusterFacetFilter, PrositeMemberHit, PrositeScanMode};
+pub use pvault_core::epistasis::{
+    BatchEvalResult, BatchLeaderboardMeta, BatchOutlierKind, BatchVariantStatus,
+    PerResidue3dSiteTrack, Residue3dSiteEntry, ResidueBurialClass, ResidueDsspClass, Site1dFlags,
+    SmallAsciiTag,
+};
 pub use pvault_storage::reader::{
     AlignedA3mRow, CentroidProfile, ClusterFilterOutcome, ClusterMetaBounds,
     ClusterPass1ScanConfig, ClusterSelector, MemberSimilarityBounds, RangeAClusterScanStrategy,
