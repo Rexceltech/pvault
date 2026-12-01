@@ -409,6 +409,7 @@ fn has_possible_beta_barrel_strands(
             } else if i + 1 < n
                 && valid_mask[i]
                 && valid_mask[i + 1]
+                && dssp[i] != SecondaryStructure::Helix
                 && dssp[i + 1] == SecondaryStructure::Sheet
                 && cont_prev[i]
                 && cont_prev[i + 1]

@@ -519,3 +519,54 @@ fn handles_nan_and_extreme_1e12_coords_without_oom_on_both_branches() {
     assert!(nan_res.slab_energy.is_finite());
     assert!(nan_res.z_center_a.is_finite());
 }
+
+#[test]
+fn beta_prefilter_does_not_bridge_single_helix_between_strands() {
+    // 7-stranded barrel where every strand is separated from the next by a single continuous
+    // 1-aa Helix residue: `has_possible_beta_barrel_strands` must keep all 7 strands distinct
+    // (1:1 parity with `beta_barrel::extract_sheet_strands`) rather than merging them into 1.
+    let mut seq = Vec::new();
+    let mut atoms = Vec::new();
+    let mut ss = Vec::new();
+    let n_strands = 7u8;
+    let strand_len = 8u8;
+    for s in 0..n_strands {
+        let angle = f32::from(s) * (std::f32::consts::TAU / f32::from(n_strands));
+        let dir = if s % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+        let r = 8.0_f32;
+        let cx = r * angle.cos();
+        let cy = r * angle.sin();
+        for k in 0..strand_len {
+            let z = dir * (-11.5 + f32::from(k) * 3.3);
+            let ca = [cx, cy, z];
+            seq.push(if k % 2 == 0 { Residue::L } else { Residue::Q });
+            atoms.push(BackboneResidueAtoms {
+                n: [ca[0], ca[1], ca[2] - 0.8 * dir],
+                ca,
+                c: [ca[0], ca[1], ca[2] + 0.8 * dir],
+                o: [ca[0] + 0.5, ca[1], ca[2] + 0.8 * dir],
+                cb: [ca[0] + angle.cos(), ca[1] + angle.sin(), ca[2]],
+            });
+            ss.push(SecondaryStructure::Sheet);
+        }
+        if s + 1 < n_strands {
+            // Place a peptide-continuous 1-aa Helix bridge between adjacent strands.
+            let last_c = atoms.last().expect("prev atom").c;
+            seq.push(Residue::G);
+            atoms.push(BackboneResidueAtoms {
+                n: [last_c[0] + 0.5, last_c[1], last_c[2]],
+                ca: [last_c[0] + 1.0, last_c[1], last_c[2]],
+                c: [last_c[0] + 1.5, last_c[1], last_c[2]],
+                o: [last_c[0] + 1.5, last_c[1] + 0.5, last_c[2]],
+                cb: [last_c[0] + 1.0, last_c[1] + 1.0, last_c[2]],
+            });
+            ss.push(SecondaryStructure::Helix);
+        }
+    }
+    let valid_mask = vec![true; atoms.len()];
+    let cont_prev = vec![true; atoms.len()];
+    assert!(
+        has_possible_beta_barrel_strands(&atoms, &valid_mask, &ss, &cont_prev),
+        "1-aa Helix separator must not merge adjacent Sheet strands in Cauchy-Schwarz prefilter"
+    );
+}

@@ -3903,6 +3903,15 @@ fn rescue_slab_multipass_tm_spans(
         if dg_kcal > TM_3D_RESCUE_MAX_HESSA_DG_KCAL {
             continue;
         }
+        if candidates
+            .iter()
+            .any(|c: &TopologySpanDto| c.span.overlaps(best_span))
+        {
+            continue;
+        }
+        let bs0 = usize::from(best_span.start_1based().saturating_sub(1)).min(seq_len);
+        let be0 = usize::from(best_span.end_1based()).min(seq_len);
+        occupied[bs0..be0].fill(true);
         let stability_kcal = ((-dg_kcal) * 100.0).round() / 100.0;
         candidates.push(TopologySpanDto {
             kind: TopologySpanKind::TransmembraneHelix,
