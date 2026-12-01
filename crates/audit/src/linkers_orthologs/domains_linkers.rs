@@ -4581,7 +4581,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         spec: &VaultAnnotationLookupSpec<'_>,
         hit: &TransitiveClusterHit,
-    ) -> SeqId {
+    ) -> Option<SeqId> {
         let index_view = self.reader().index_view();
         let meta = self.reader().metadata();
         let sid_allowed = |sid: SeqId| spec.filtered_seqs.is_none_or(|bm| bm.contains(sid.get()));
@@ -4615,7 +4615,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 let meta = index_view.cluster_meta(hit.cluster_id)?;
                 bm.range(meta.seq_id_range()).next().and_then(SeqId::new)
             })
-            .unwrap_or(hit.centroid_seq_id)
     }
 
     pub(crate) fn resolve_chain_vault_annotations(
@@ -4656,20 +4655,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         });
 
         if let Some(hit) = top_hit_accepted {
-            let member_sid = self.resolve_annotation_member_sid(spec, hit);
-            matched_seq_id = Some(member_sid.get());
             cluster_id = Some(hit.cluster_id.get());
             family_name = self
                 .reader()
                 .family_for_cluster(hit.cluster_id)
                 .map(|(_, name)| name.into_owned());
-            populate_member_vault_annotations(
-                meta,
-                member_sid,
-                &mut matched_accession,
-                &mut compartment_hints,
-                cofactor_hints,
-            );
+            if let Some(member_sid) = self.resolve_annotation_member_sid(spec, hit) {
+                matched_seq_id = Some(member_sid.get());
+                populate_member_vault_annotations(
+                    meta,
+                    member_sid,
+                    &mut matched_accession,
+                    &mut compartment_hints,
+                    cofactor_hints,
+                );
+            }
             if compartment_hints.is_empty()
                 && hit.pct_id_to_query >= 40
                 && let Some((consensus, _agreement_pct, _annotated_count)) =

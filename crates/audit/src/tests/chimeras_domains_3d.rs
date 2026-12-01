@@ -6845,3 +6845,124 @@ fn w3b_multidomain_negative_controls_chimera_short_centroid_and_tandem_repeat() 
         rep_tan.chains[0].domains.len()
     );
 }
+
+fn build_w3b_tenant_iso_vault() -> (TestVaultHandle, String) {
+    const SAFE_AA: &[u8] = b"ADEFGIKLMNPQRTVWY";
+    let centroid = synth_domain_seq(0xCE17_0001, 140, SAFE_AA);
+    let near_member = mutate_positions(&centroid, &[15, 70, 110], 'W');
+    let other_dom = synth_domain_seq(0x074E_0002, 140, SAFE_AA);
+
+    let mut sto = String::new();
+    let _ = writeln!(
+        sto,
+        "# STOCKHOLM 1.0\n#=GF ID TenantIso_Clust\n#=GF AC PF93201.1"
+    );
+    let _ = writeln!(sto, "UniRef100_UPI00293E6258 {centroid}");
+    let _ = writeln!(sto, "UniRef100_P93201 {near_member}");
+    // 40 diverse background homologs (~25% mutated on rotating columns so `centroid` is the exact
+    // 75%-majority columnwise consensus and unique medoid while `Neff >> 1.5`).
+    for i in 1..=40usize {
+        let mut s: Vec<u8> = centroid.as_bytes().to_vec();
+        for (pos, aa) in s.iter_mut().enumerate() {
+            if (pos + i) % 4 == 0 && pos != 15 && pos != 70 && pos != 110 {
+                let idx = (i * 5 + pos * 3) % SAFE_AA.len();
+                let alt = SAFE_AA[idx];
+                *aa = if alt == *aa {
+                    SAFE_AA[(idx + 1) % SAFE_AA.len()]
+                } else {
+                    alt
+                };
+            }
+        }
+        let seq_s = String::from_utf8(s).expect("utf8");
+        let _ = writeln!(sto, "UniRef100_A0A93201{i:02} {seq_s}");
+    }
+    sto.push_str("//\n");
+    let _ = writeln!(
+        sto,
+        "# STOCKHOLM 1.0\n#=GF ID OtherTenant_Clust\n#=GF AC PF93202.1"
+    );
+    let _ = writeln!(sto, "UniRef100_P93202 {other_dom}");
+    sto.push_str("//\n");
+
+    (open_sto_p3d_vault_unwarmed(&sto, Vec::new()), centroid)
+}
+
+#[test]
+fn w3b_tenant_filter_excluding_centroid_blocks_preemption_and_accession_leak() {
+    let (h, centroid) = build_w3b_tenant_iso_vault();
+    let view = h.service.reader().index_view();
+    let meta = h.service.reader().metadata();
+    let total_seqs = u32::try_from(view.header().num_seqs).expect("u32");
+    let cid0 = ClusterId::new(0).expect("cluster 0");
+    let centroid_sid = view.cluster_meta(cid0).expect("cluster 0").first_seq_id;
+    let centroid_acc = meta
+        .get_accession(SeqId::new(centroid_sid).expect("sid"))
+        .expect("centroid acc");
+    let find_sid = |prefix: &str| {
+        (0..total_seqs)
+            .find(|&sid| {
+                SeqId::new(sid)
+                    .is_some_and(|id| meta.get_accession(id).is_ok_and(|a| a.starts_with(prefix)))
+            })
+            .expect("expected accession in synthetic vault")
+    };
+    let p93201_sid = find_sid("UniRef100_P93201");
+    let other_sid = find_sid("UniRef100_P93202");
+    assert_eq!(centroid_acc, "UniRef100_UPI00293E6258");
+    assert_ne!(p93201_sid, centroid_sid);
+
+    let fasta = format!(">query\n{centroid}\n");
+    let run = |bm: &RoaringBitmap, pin: Option<ClusterId>| {
+        let mut q = ConstructAuditQuery::new(&fasta);
+        q.include_epistasis = true;
+        q.candidate_seqs = Some(bm);
+        q.cluster_selector = pin.map(pvault_query::reader::ClusterSelector::ById);
+        h.service.audit_construct(&q).expect("audit ok")
+    };
+
+    // Case A: Centroid excluded, near (>=90%) member P93201 + distant members allowed.
+    let mut bm_with_near = RoaringBitmap::new();
+    for sid in view.cluster_meta(cid0).expect("c0").seq_id_range() {
+        if sid != centroid_sid {
+            bm_with_near.insert(sid);
+        }
+    }
+    let rep_a = run(&bm_with_near, Some(cid0));
+    assert_coherent(&rep_a, "W3B excluded centroid with allowed near member");
+    assert_ne!(
+        rep_a.chains[0].matched_accession.as_deref(),
+        Some(centroid_acc.as_str())
+    );
+    let fit_a = rep_a.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("allowed P93201 must anchor fitness");
+    assert_eq!(
+        fit_a.reference_accession.as_deref(),
+        Some("UniRef100_P93201")
+    );
+
+    // Case B: Centroid AND P93201 excluded; only distant (<85%) members allowed.
+    let mut bm_distant_only = bm_with_near;
+    bm_distant_only.remove(p93201_sid);
+    let rep_b = run(&bm_distant_only, Some(cid0));
+    assert_coherent(&rep_b, "W3B excluded centroid distant-only");
+    assert_ne!(
+        rep_b.chains[0].matched_accession.as_deref(),
+        Some(centroid_acc.as_str())
+    );
+    assert!(
+        rep_b.chains[0].construct_fitness.is_none(),
+        "excluded centroid must never supply a >=90% ΔE baseline when no allowed member qualifies"
+    );
+
+    // Case C: Explicit cluster 0 pin + disjoint non-empty bitmap (only cluster 1 member allowed).
+    let mut bm_disjoint = RoaringBitmap::new();
+    bm_disjoint.insert(other_sid);
+    let rep_c = run(&bm_disjoint, Some(cid0));
+    assert_coherent(&rep_c, "W3B explicit pin + disjoint tenant bitmap");
+    assert!(rep_c.chains[0].matched_seq_id.is_none());
+    assert!(rep_c.chains[0].matched_accession.is_none());
+    assert!(rep_c.chains[0].construct_fitness.is_none());
+}

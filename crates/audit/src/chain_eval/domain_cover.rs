@@ -3796,6 +3796,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         state: &MultiDomainEvalState,
         arch: &ChainDomainArchitecture<'_>,
         clade_outcome: &CladeEvalOutcome,
+        filtered_seqs: Option<&roaring::RoaringBitmap>,
         annotations: &mut crate::linkers_orthologs::ChainVaultAnnotations,
     ) {
         if !state.any_evaluated
@@ -3824,13 +3825,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .filter(|name| !name.is_empty());
         }
         if annotations.matched_accession.is_none() {
-            annotations.matched_accession = self.lookup_cluster_centroid_accession(primary_cid);
+            annotations.matched_accession =
+                self.lookup_allowed_cluster_centroid_accession(primary_cid, filtered_seqs);
         }
         if annotations.matched_seq_id.is_none() {
             annotations.matched_seq_id = self
                 .reader()
                 .cluster_meta(primary_cid)
-                .map(|meta| meta.first_seq_id);
+                .map(|meta| meta.first_seq_id)
+                .filter(|&sid| filtered_seqs.is_none_or(|bm| bm.contains(sid)));
         }
     }
 
@@ -3877,10 +3880,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 mature_bounds,
                 &state.fitness_contributing_windows,
             );
-        let primary_centroid_acc = arch
-            .domain_cover()
-            .first()
-            .and_then(|hit| self.lookup_cluster_centroid_accession(hit.cluster_id));
+        let primary_centroid_acc = arch.domain_cover().first().and_then(|hit| {
+            self.lookup_allowed_cluster_centroid_accession(hit.cluster_id, query.candidate_seqs)
+        });
         let fitness_guard = Self::build_multidomain_fitness_guard(ctx, &state);
         let raw_fitness_outcome = build_multidomain_fitness_outcome(MultiDomainFitnessInput {
             any_evaluated: state.any_evaluated,
@@ -3929,6 +3931,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &state,
             arch,
             &clade_outcome,
+            query.candidate_seqs,
             &mut stage1_meta.annotations,
         );
         finalize_multidomain_stage2(
@@ -4153,7 +4156,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 
     fn lookup_cluster_centroid_accession(self, cluster_id: ClusterId) -> Option<String> {
+        self.lookup_allowed_cluster_centroid_accession(cluster_id, None)
+    }
+
+    fn lookup_allowed_cluster_centroid_accession(
+        self,
+        cluster_id: ClusterId,
+        filtered_seqs: Option<&roaring::RoaringBitmap>,
+    ) -> Option<String> {
         let meta = self.reader().cluster_meta(cluster_id)?;
+        if filtered_seqs.is_some_and(|bm| !bm.contains(meta.first_seq_id)) {
+            return None;
+        }
         let centroid_sid = pvault_core::types::SeqId::new(meta.first_seq_id)?;
         self.reader().metadata().get_accession(centroid_sid).ok()
     }
@@ -4588,7 +4602,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         spec: &ClusterParentMatchSpec<'_>,
         seq_range: std::ops::Range<u32>,
-        centroid_pair: PairwiseIndelIdentity,
+        centroid_pair: Option<PairwiseIndelIdentity>,
         scratch: &mut Vec<Residue>,
     ) -> ClusterParentMatch {
         let reader = self.reader();
@@ -4596,7 +4610,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let meta = reader.metadata();
         let mature_residues = spec.mature_residues;
         let mature_len = mature_residues.len();
-        let centroid_pct = centroid_pair.pct_id();
         let max_len_diff = (mature_len / 20).max(6);
         let mut cluster_cache = None;
         let mut acc_buf = String::with_capacity(32);
@@ -4662,10 +4675,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
         }
         if let Some((best_pct, best_indels, uncovered, _, best_sid, best_seq)) = best_fuzzy
-            && (centroid_pct < MIN_PARENT_FITNESS_IDENTITY_PCT
-                || best_pct > centroid_pct + 0.05
-                || (best_indels < centroid_pair.internal_indel_positions
-                    && best_pct >= centroid_pct - 0.05))
+            && centroid_pair.is_none_or(|cp| {
+                let centroid_pct = cp.pct_id();
+                centroid_pct < MIN_PARENT_FITNESS_IDENTITY_PCT
+                    || best_pct > centroid_pct + 0.05
+                    || (best_indels < cp.internal_indel_positions
+                        && best_pct >= centroid_pct - 0.05)
+            })
         {
             ClusterParentMatch::HighIdentityMember {
                 seq_id: best_sid,
@@ -4676,7 +4692,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
         } else {
             ClusterParentMatch::CentroidOnly {
-                pct_id: centroid_pct,
+                pct_id: centroid_pair.map_or(0.0, PairwiseIndelIdentity::pct_id),
             }
         }
     }
@@ -4753,6 +4769,51 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
+    fn resolve_band1_or_band2_parent_match(
+        self,
+        spec: &ClusterParentMatchSpec<'_>,
+        seq_range: std::ops::Range<u32>,
+        centroid_pair: Option<PairwiseIndelIdentity>,
+        band1: ExactLengthBandScan,
+        scratch: &mut Vec<Residue>,
+    ) -> ClusterParentMatch {
+        if let ExactLengthBandScan::BestHighIdentity(Some((best_ex, best_sid, best_seq))) = band1 {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "construct mature length <= 16,384 fits losslessly in f32 mantissa"
+            )]
+            let best_pct = (best_ex as f32) * 100.0 / (spec.mature_residues.len() as f32);
+            let beats_centroid = centroid_pair.is_none_or(|cp| {
+                let centroid_pct = cp.pct_id();
+                centroid_pct < MIN_PARENT_FITNESS_IDENTITY_PCT
+                    || best_pct > centroid_pct + 0.05
+                    || (cp.internal_indel_positions > 0 && best_pct >= centroid_pct - 0.05)
+            });
+            if beats_centroid {
+                return ClusterParentMatch::HighIdentityMember {
+                    seq_id: best_sid,
+                    accession: self.reader().metadata().get_accession(best_sid).ok(),
+                    residues: best_seq,
+                    pct_id: best_pct,
+                    uncovered_mature_residues: 0,
+                };
+            }
+            return ClusterParentMatch::CentroidOnly {
+                pct_id: centroid_pair.map_or(0.0, PairwiseIndelIdentity::pct_id),
+            };
+        }
+
+        if let Some(cp) = centroid_pair
+            && cp.pct_id() >= MIN_PARENT_FITNESS_IDENTITY_PCT
+            && cp.internal_indel_positions == 0
+        {
+            return ClusterParentMatch::CentroidOnly {
+                pct_id: cp.pct_id(),
+            };
+        }
+        self.scan_fuzzy_length_parent_band(spec, seq_range, centroid_pair, scratch)
+    }
+
     pub(super) fn resolve_cluster_parent_match(
         self,
         spec: &ClusterParentMatchSpec<'_>,
@@ -4820,41 +4881,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
         }
 
-        let eval_centroid_res =
-            Self::eval_mature_against_centroid(mature_residues, centroid, starts_at_expressed_pos0);
-        let centroid_pair = compute_pairwise_indel_consistent_identity(eval_centroid_res, centroid);
-        let centroid_pct = centroid_pair.pct_id();
-        if let ExactLengthBandScan::BestHighIdentity(Some((best_ex, best_sid, best_seq))) = band1 {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "construct mature length <= 16,384 fits losslessly in f32 mantissa"
-            )]
-            let best_pct = (best_ex as f32) * 100.0 / (mature_residues.len() as f32);
-            if centroid_pct < MIN_PARENT_FITNESS_IDENTITY_PCT
-                || best_pct > centroid_pct + 0.05
-                || (centroid_pair.internal_indel_positions > 0 && best_pct >= centroid_pct - 0.05)
-            {
-                return ClusterParentMatch::HighIdentityMember {
-                    seq_id: best_sid,
-                    accession: reader.metadata().get_accession(best_sid).ok(),
-                    residues: best_seq,
-                    pct_id: best_pct,
-                    uncovered_mature_residues: 0,
-                };
-            }
-            return ClusterParentMatch::CentroidOnly {
-                pct_id: centroid_pct,
-            };
-        }
-
-        if centroid_pct >= MIN_PARENT_FITNESS_IDENTITY_PCT
-            && centroid_pair.internal_indel_positions == 0
-        {
-            return ClusterParentMatch::CentroidOnly {
-                pct_id: centroid_pct,
-            };
-        }
-        self.scan_fuzzy_length_parent_band(spec, seq_range, centroid_pair, &mut scratch)
+        // Only evaluate the cluster centroid as a competing baseline when `filtered_seqs` admits
+        // it (`INV-W3B-STARVATION-FREE-BAND1-4`); an excluded centroid must never preempt allowed
+        // Band-1/Band-2 members or supply a `>= 90%` ΔE baseline.
+        let centroid_pair = centroid_allowed.then(|| {
+            let eval_centroid_res = Self::eval_mature_against_centroid(
+                mature_residues,
+                centroid,
+                starts_at_expressed_pos0,
+            );
+            compute_pairwise_indel_consistent_identity(eval_centroid_res, centroid)
+        });
+        self.resolve_band1_or_band2_parent_match(
+            spec,
+            seq_range,
+            centroid_pair,
+            band1,
+            &mut scratch,
+        )
     }
 
     fn resolve_primary_cluster_parent_match(
@@ -4943,11 +4987,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         parent_match: Option<&ClusterParentMatch>,
     ) -> Option<SeqId> {
         let view = self.reader().index_view();
+        let allowed = |sid: SeqId| {
+            input
+                .query
+                .candidate_seqs
+                .is_none_or(|bm| bm.contains(sid.get()))
+        };
         parent_match
             .and_then(ClusterParentMatch::pinned_seq_id_in_cluster)
+            .filter(|&sid| allowed(sid))
             .or_else(|| {
                 input.exact_member_anchor.and_then(|a| {
-                    (view.cluster_id_for_seq(a.seq_id) == Some(cid)).then_some(a.seq_id)
+                    (allowed(a.seq_id) && view.cluster_id_for_seq(a.seq_id) == Some(cid))
+                        .then_some(a.seq_id)
                 })
             })
             .or_else(|| {
@@ -4955,7 +5007,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .annotations
                     .matched_seq_id
                     .and_then(SeqId::new)
-                    .filter(|&sid| view.cluster_id_for_seq(sid) == Some(cid))
+                    .filter(|&sid| allowed(sid) && view.cluster_id_for_seq(sid) == Some(cid))
             })
     }
 
@@ -5077,7 +5129,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 hoisted: &hoisted,
                 parent_match: &parent_match,
                 aligned_query_cols: aligned_query_cols.as_deref(),
-                centroid_acc: self.lookup_cluster_centroid_accession(cid),
+                centroid_acc: self
+                    .lookup_allowed_cluster_centroid_accession(cid, input.query.candidate_seqs),
                 unanchored_guard,
                 is_empty_where,
                 mpnn_models,
