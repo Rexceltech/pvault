@@ -540,9 +540,11 @@ fn detect_single_domain_interior_dssp_sse_deletion(
     best
 }
 
-fn partition_template_globular_atoms(dom_atoms: &[TemplateGlobularAtom]) -> DomakPartition {
+fn partition_template_globular_atoms_with_contacts(
+    dom_atoms: &[TemplateGlobularAtom],
+) -> (DomakPartition, Vec<(usize, usize)>) {
     if dom_atoms.len() < MIN_DOMAK_MAPPED_ATOMS {
-        return DomakPartition::single(dom_atoms.len());
+        return (DomakPartition::single(dom_atoms.len()), Vec::new());
     }
     let mapped: Vec<MappedGlobularAtom> = dom_atoms
         .iter()
@@ -550,11 +552,16 @@ fn partition_template_globular_atoms(dom_atoms: &[TemplateGlobularAtom]) -> Doma
         .map(TemplateGlobularAtom::to_mapped)
         .collect();
     let (_, contact_pairs) = compute_domak_contact_pairs_and_coord(&mapped);
-    if contact_pairs.is_empty() {
+    let partition = if contact_pairs.is_empty() {
         DomakPartition::single(dom_atoms.len())
     } else {
         select_recursive_domak_domains(&mapped, &contact_pairs)
-    }
+    };
+    (partition, contact_pairs)
+}
+
+fn partition_template_globular_atoms(dom_atoms: &[TemplateGlobularAtom]) -> DomakPartition {
+    partition_template_globular_atoms_with_contacts(dom_atoms).0
 }
 
 /// Evaluates whether a single DOMAK-partitioned domain exhibits monotonic coverage truncation
@@ -788,6 +795,31 @@ fn prescan_crop_globular_drop(
 /// single-domain truncation criterion under `cropped_atom_to_construct` AND strictly loses
 /// retained globular atoms on that same domain relative to `baseline_atom_to_construct`.
 #[must_use]
+fn count_severed_intra_domain_contacts(
+    partition: &DomakPartition,
+    contact_pairs: &[(usize, usize)],
+    base_retained_flags: &[bool],
+    crop_retained_flags: &[bool],
+) -> Vec<u32> {
+    let dom_count = usize::from(partition.domain_count);
+    let mut broken_contacts = vec![0u32; dom_count];
+    for &(i, j) in contact_pairs {
+        let di = usize::from(partition.domain_of[i]);
+        let dj = usize::from(partition.domain_of[j]);
+        if di != dj || di >= dom_count {
+            continue;
+        }
+        let i_kept = crop_retained_flags[i];
+        let j_kept = crop_retained_flags[j];
+        let i_excised = base_retained_flags[i] && !i_kept;
+        let j_excised = base_retained_flags[j] && !j_kept;
+        if (i_kept && j_excised) || (j_kept && i_excised) {
+            broken_contacts[di] = broken_contacts[di].saturating_add(1);
+        }
+    }
+    broken_contacts
+}
+
 pub(crate) fn template_crop_induces_domain_truncation(
     base_input: &Domak3dInput<'_>,
     cropped_atom_to_construct: &[Option<ConstructPos0>],
@@ -857,7 +889,7 @@ pub(crate) fn template_crop_induces_domain_truncation(
         crop_retained_flags.push(crop_c0.is_some());
     }
 
-    let partition = partition_template_globular_atoms(&dom_atoms);
+    let (partition, contact_pairs) = partition_template_globular_atoms_with_contacts(&dom_atoms);
     let dom_count = usize::from(partition.domain_count);
     let mut dom_len = vec![0usize; dom_count];
     let mut ret_base = vec![0usize; dom_count];
@@ -875,8 +907,16 @@ pub(crate) fn template_crop_induces_domain_truncation(
             ret_crop[d] += 1;
         }
     }
+    let broken_contacts = count_severed_intra_domain_contacts(
+        &partition,
+        &contact_pairs,
+        &base_retained_flags,
+        &crop_retained_flags,
+    );
     (0..dom_count).any(|d| {
-        ret_crop[d] < ret_base[d] && domain_counts_are_truncated_fallback(dom_len[d], ret_crop[d])
+        ret_crop[d] < ret_base[d]
+            && broken_contacts[d] >= MIN_DOMAK_DISCONT_STITCH_CONTACTS
+            && domain_counts_are_truncated_fallback(dom_len[d], ret_crop[d])
     })
 }
 
@@ -2101,5 +2141,37 @@ mod tests {
             }),
             "Excising A2 from discontinuous host domain A = A1 U A2 must trigger TruncatedTemplateFallback"
         );
+    }
+
+    #[test]
+    fn test_count_severed_intra_domain_contacts_distinguishes_tm_separation_from_fold_bisection() {
+        // Single unsplit DOMAK partition (120 residues): 0..60 and 60..120 have dense internal
+        // contacts but zero cross-cut contacts (Type-I TM receptor ectodomain vs. IC domain).
+        let part = DomakPartition::single(120);
+        let mut contacts = Vec::new();
+        for i in 0..50usize {
+            contacts.push((i, i + 6));
+            contacts.push((60 + i, 66 + i));
+        }
+        let base_ret = vec![true; 120];
+        let mut crop_ret = vec![false; 120];
+        crop_ret[..60].fill(true);
+
+        let severed_clean =
+            count_severed_intra_domain_contacts(&part, &contacts, &base_ret, &crop_ret);
+        assert_eq!(
+            severed_clean,
+            vec![0],
+            "Excising a non-contacting region across a TM helix must sever 0 3D contacts"
+        );
+
+        // Adding >= MIN_DOMAK_DISCONT_STITCH_CONTACTS cross-cut core contacts models a true fold bisection.
+        for k in 0..24usize {
+            contacts.push((30 + k, 60 + k));
+        }
+        let severed_bisect =
+            count_severed_intra_domain_contacts(&part, &contacts, &base_ret, &crop_ret);
+        assert_eq!(severed_bisect, vec![24]);
+        assert!(severed_bisect[0] >= MIN_DOMAK_DISCONT_STITCH_CONTACTS);
     }
 }
