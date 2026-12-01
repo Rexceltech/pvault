@@ -357,6 +357,16 @@ enum TerminusAnchorKind {
     SyntheticInitiatorMetOffset = 2,
 }
 
+impl TerminusAnchorKind {
+    #[inline]
+    const fn residue_offset(self) -> usize {
+        match self {
+            Self::DirectBoundary => 0,
+            Self::SyntheticInitiatorMetOffset => 1,
+        }
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<TerminusAnchorKind>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TerminusAnchorKind>>() == 1);
 
@@ -1198,26 +1208,32 @@ impl<'a> DsspChainBoundaryCtx<'a> {
     fn resolve_slice_single_terminus_snaps(
         &self,
         dssp: &DsspAssignment,
-        n_elem: Option<(usize, SecondaryStructure)>,
+        n_elem: Option<(usize, SecondaryStructure, TerminusAnchorKind)>,
         c_elem: Option<(usize, SecondaryStructure)>,
         cargo_bounds: (Option<usize>, Option<usize>),
         local_bounds: (u16, u16, usize),
     ) -> (Option<u16>, Option<u16>) {
         let (local_eval_s1, local_eval_e1, core_len) = local_bounds;
         match (n_elem, c_elem, cargo_bounds.0, cargo_bounds.1) {
-            (Some((ref_n0, _)), None, Some(cn0), Some(cc0)) if cn0 <= cc0 => (
-                self.find_single_terminus_inward_snap(
-                    dssp,
-                    SingleTerminusSnapCandidate::NTerminus {
-                        core_n_cargo0: cn0,
-                        core_c_cargo0: cc0,
-                        ref_n0,
-                        local_eval_s1,
-                        core_len,
-                    },
-                ),
-                None,
-            ),
+            (Some((ref_n0, _, anchor_kind)), None, Some(cn0), Some(cc0)) if cn0 <= cc0 => {
+                let met_offset = anchor_kind.residue_offset();
+                let snap_anchor_s1 =
+                    local_eval_s1.saturating_add(u16::try_from(met_offset).unwrap_or(0));
+                let snap_core_len = core_len.saturating_sub(met_offset);
+                (
+                    self.find_single_terminus_inward_snap(
+                        dssp,
+                        SingleTerminusSnapCandidate::NTerminus {
+                            core_n_cargo0: cn0,
+                            core_c_cargo0: cc0,
+                            ref_n0,
+                            local_eval_s1: snap_anchor_s1,
+                            core_len: snap_core_len,
+                        },
+                    ),
+                    None,
+                )
+            }
             (None, Some((ref_c0, _)), Some(cn0), Some(cc0)) if cn0 <= cc0 => (
                 None,
                 self.find_single_terminus_inward_snap(
@@ -1333,7 +1349,7 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             .filter(|&(n0, c0)| n0 <= c0)
             .and_then(|(n0, c0)| self.mapped_core_atom_extrema(n0, c0));
 
-        let n_cut = anchors.n_cand.and_then(|(ref_n0, _anchor_kind)| {
+        let n_cut = anchors.n_cand.and_then(|(ref_n0, anchor_kind)| {
             if self.is_mid_element_n_eligible(ref_n0)
                 && let (Some(prev), Some(curr)) = (
                     dssp.states.get(ref_n0 - 1).copied(),
@@ -1341,11 +1357,18 @@ impl<'a> DsspChainBoundaryCtx<'a> {
                 )
                 && let Some(el) = same_structured_dssp_element(prev, curr)
             {
-                return Some((ref_n0, el, TerminalDsspCutKind::MidElementCut));
+                return Some((ref_n0, el, TerminalDsspCutKind::MidElementCut, anchor_kind));
             }
             let bounds = core_atom_bounds?;
             self.detect_excised_packed_terminal_sse(dssp, false, ref_n0, bounds)
-                .map(|el| (ref_n0, el, TerminalDsspCutKind::ExcisedPackedTerminalSse))
+                .map(|el| {
+                    (
+                        ref_n0,
+                        el,
+                        TerminalDsspCutKind::ExcisedPackedTerminalSse,
+                        anchor_kind,
+                    )
+                })
         });
         let c_cut = anchors.c_cand.and_then(|ref_c0| {
             if self.is_mid_element_c_eligible(ref_c0)
@@ -1370,8 +1393,8 @@ impl<'a> DsspChainBoundaryCtx<'a> {
         // Only single-terminus `MidElementCut` defects are eligible for inward loop snapping;
         // `ExcisedPackedTerminalSse` has already lost an entire packed element and always recommends
         // outward extension (`inward_loop_snap_1based: None`, `INV-3`).
-        let n_mid = n_cut.and_then(|(a, el, kind)| {
-            (kind == TerminalDsspCutKind::MidElementCut).then_some((a, el))
+        let n_mid = n_cut.and_then(|(a, el, kind, anchor_kind)| {
+            (kind == TerminalDsspCutKind::MidElementCut).then_some((a, el, anchor_kind))
         });
         let c_mid = c_cut.and_then(|(a, el, kind)| {
             (kind == TerminalDsspCutKind::MidElementCut).then_some((a, el))
@@ -1388,7 +1411,7 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             )
         };
         DsspTerminalCutEvidence {
-            n_cut: n_cut.map(|(_, element, _)| DsspTerminusCut {
+            n_cut: n_cut.map(|(_, element, _, _)| DsspTerminusCut {
                 element,
                 construct_pos_1based: local_eval_s1,
                 inward_loop_snap_1based: n_snap,
@@ -3759,6 +3782,136 @@ mod p1_5_excised_sse_and_chaperone_tests {
                 n_exc..(n_exc + n_core),
             ),
             "genuinely excised half-domain (N_AB > N_AA) must trigger ExcisedPackedTerminalSse"
+        );
+    }
+
+    fn eval_n_mid_element_snap_case(
+        with_synthetic_met: bool,
+        core_len: usize,
+        delta_to_loop: usize,
+    ) -> DsspTerminalCutEvidence {
+        let ref_n0 = 4usize;
+        let met_off = usize::from(with_synthetic_met);
+        let mapped_len = core_len - met_off;
+        let total = ref_n0 + mapped_len;
+        let res = vec![Residue::A; total];
+        let atoms: Vec<BackboneResidueAtoms> = (0..total)
+            .map(|i| {
+                let x = (i as f32) * 3.8;
+                make_atom(
+                    [x - 1.3, 0.0, 0.0],
+                    [x, 0.0, 0.0],
+                    [x + 1.3, 0.0, 0.0],
+                    [x + 1.3, 1.2, 0.0],
+                )
+            })
+            .collect();
+        let p3d = make_synthetic_p3d(res.clone(), atoms, Vec::new());
+        let mut cargo = Vec::with_capacity(core_len);
+        if with_synthetic_met {
+            cargo.push(Residue::M);
+        }
+        cargo.extend_from_slice(&res[ref_n0..total]);
+        let mut a2c: Vec<Option<Pos0<Construct>>> = vec![None; total];
+        let mut c2a: Vec<Option<Pos0<ModelAtom>>> = vec![None; core_len];
+        for j in 0..mapped_len {
+            let q = j + met_off;
+            let a = ref_n0 + j;
+            a2c[a] = Pos0::new(u16::try_from(q).expect("u16"));
+            c2a[q] = Pos0::new(u16::try_from(a).expect("u16"));
+        }
+        let proj = crate::projection::AtomConstructProjection {
+            atom_to_construct: a2c,
+            construct_to_atom: c2a,
+            is_identity: false,
+        };
+        let mut states = vec![SecondaryStructure::Loop; total];
+        for s in &mut states[0..(ref_n0 + delta_to_loop)] {
+            *s = SecondaryStructure::Helix;
+        }
+        let cleavage = CleavageMatureProfileDto::default();
+        let mut ctx = DsspChainBoundaryCtx {
+            p3d: &p3d,
+            proj: &proj,
+            afdb_ref: None,
+            vault_ref: None,
+            cargo_residues: &cargo,
+            cargo_offset0: 0,
+            is_exact_member: false,
+            is_high_identity_template: true,
+            raw_core_s0: 0,
+            raw_core_e0: cargo.len(),
+            canon_gaps: Cow::Borrowed(&[]),
+            quality: p3d.quality_track(),
+            exp_z: None,
+            dssp_cache: Some(make_dssp(states)),
+        };
+        let spec = DsspSliceBoundarySpec {
+            raw_slice: PolypeptideSlice::full_length(&cargo),
+            slice_offset0: 0,
+            slice_len: cargo.len(),
+            slice_cleavage: &cleavage,
+        };
+        ctx.evaluate_slice_cuts(&spec)
+    }
+
+    #[test]
+    fn inv3_synthetic_met_mid_element_snap_accounts_for_met_offset_and_min_core_len() {
+        let ev_d1 = eval_n_mid_element_snap_case(true, MIN_MATURE_CORE_LEN + 10, 1);
+        let n_d1 = ev_d1.n_cut.expect("MidElementCut must fire for delta=1");
+        assert_eq!(n_d1.construct_pos_1based, 1);
+        assert_eq!(
+            n_d1.inward_loop_snap_1based,
+            Some(3),
+            "SyntheticInitiatorMetOffset delta=1 must snap to 1 + 1 + 1 = 3 (first Loop residue)"
+        );
+
+        let ev_d2 = eval_n_mid_element_snap_case(true, MIN_MATURE_CORE_LEN + 10, 2);
+        let n_d2 = ev_d2.n_cut.expect("MidElementCut must fire for delta=2");
+        assert_eq!(
+            n_d2.inward_loop_snap_1based,
+            Some(4),
+            "SyntheticInitiatorMetOffset delta=2 must snap to 1 + 1 + 2 = 4"
+        );
+
+        let ev_too_short = eval_n_mid_element_snap_case(true, MIN_MATURE_CORE_LEN + 1, 1);
+        assert_eq!(
+            ev_too_short
+                .n_cut
+                .expect("cut fires")
+                .inward_loop_snap_1based,
+            None,
+            "snapping Met + 1 severed SSE residue from MIN_MATURE_CORE_LEN + 1 violates MIN_MATURE_CORE_LEN"
+        );
+
+        let ev_exact_min = eval_n_mid_element_snap_case(true, MIN_MATURE_CORE_LEN + 2, 1);
+        assert_eq!(
+            ev_exact_min
+                .n_cut
+                .expect("cut fires")
+                .inward_loop_snap_1based,
+            Some(3),
+            "exact MIN_MATURE_CORE_LEN remaining after Met + 1 snap must succeed"
+        );
+
+        let ev_direct_ok = eval_n_mid_element_snap_case(false, MIN_MATURE_CORE_LEN + 1, 1);
+        assert_eq!(
+            ev_direct_ok
+                .n_cut
+                .expect("cut fires")
+                .inward_loop_snap_1based,
+            Some(2),
+            "DirectBoundary delta=1 snaps to 1 + 0 + 1 = 2"
+        );
+
+        let ev_direct_short = eval_n_mid_element_snap_case(false, MIN_MATURE_CORE_LEN, 1);
+        assert_eq!(
+            ev_direct_short
+                .n_cut
+                .expect("cut fires")
+                .inward_loop_snap_1based,
+            None,
+            "DirectBoundary delta=1 from MIN_MATURE_CORE_LEN must not snap below MIN_MATURE_CORE_LEN"
         );
     }
 }
