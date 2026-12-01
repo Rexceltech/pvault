@@ -14,9 +14,10 @@
 //! 3. `>= 30 aa` of cassette-free non-tag biological cargo remaining after cleavage.
 
 use super::cassette::{
-    BlockedProteaseCandidate, ProteaseCutHit, TagTerminus, TerminalTagKind,
-    match_blocked_protease_at, match_fusion_protease_at, resolve_construct_sp_cleavage_end,
-    scan_terminal_engineering_cassettes, scan_terminal_tag_only_bounds,
+    BlockedProteaseCandidate, ProteaseCutHit, ProteaseMatch, ProteaseScanScope, TagTerminus,
+    TerminalTagKind, match_fusion_protease_at, match_protease_site_at,
+    resolve_construct_sp_cleavage_end, scan_terminal_engineering_cassettes,
+    scan_terminal_tag_only_bounds,
 };
 use super::composition::SignalPeptideOverride;
 use super::developability::{LargeFusionCleavageStatus, LargeFusionTagHit};
@@ -1170,7 +1171,8 @@ fn find_blocked_n_junction_protease(
         .saturating_add(MAX_FUSION_LINKER_GAP)
         .min(residues.len());
     for pos in tag_end_0based..scan_end {
-        if let Some(blk) = match_blocked_protease_at(residues, pos, true)
+        if let Some(blk) = match_protease_site_at(residues, pos, ProteaseScanScope::FusionJunction)
+            .and_then(ProteaseMatch::blocked)
             && blk.motif_end <= residues.len()
         {
             return Some(blk);
@@ -1211,7 +1213,7 @@ fn find_blocked_n_junction_match(
     let blk = find_blocked_n_junction_protease(residues, tag_end_0based)?;
     let motif_span = blk.motif_span()?;
     Some(BlockedJunctionMatch {
-        protease_label: blk.label,
+        protease_label: blk.label(),
         scissile_cut: blk.motif_start + blk.core_len,
         motif_recognition_end: blk.motif_end,
         motif_span,

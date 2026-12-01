@@ -19,11 +19,61 @@ use crate::dto::{
 };
 use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, DetectedTerminalTagDto,
-    DisorderSpanProvenance, EffectiveExpressionHost, LinkerClass, MembraneNTermTopology,
-    NglycOccupancyTier, TagTerminus, TerminalTagKind, TopologySpanKind,
+    CleavageMechanism, ConstructCompartmentIntent, ConstructDiagnosticCategory,
+    DetectedTerminalTagDto, DisorderSpanProvenance, EffectiveExpressionHost,
+    EngineeredProteaseKind, ExpressionHost, ExpressionLeaderKind, LinkerClass,
+    MembraneNTermTopology, NglycOccupancyTier, TagTerminus, TerminalTagKind, TopologySpanKind,
 };
-use pvault_core::types::{ConstructPos1, ConstructSpan1};
+use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
+
+/// Closed classification of host-expression compatibility for a construct chain (`P1-1`;
+/// designed as the single seam for Wave 3 `AUDIT-KI-02` eukaryotic-biologic-in-prokaryotic-host checks).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HostCompatibilityOutcome {
+    /// Construct leader/biology is compatible with the requested expression host (or `host == Auto`).
+    Compatible,
+    /// A detected canonical recombinant secretion leader targets a different host than the
+    /// explicit `requested_host` under `Secreted` or `Membrane` intent.
+    CanonicalLeaderHostMismatch {
+        leader_kind: ExpressionLeaderKind,
+        expected_host: ExpressionHost,
+        requested_host: ExpressionHost,
+    },
+}
+
+const _: () = assert!(core::mem::size_of::<HostCompatibilityOutcome>() <= 4);
+
+impl HostCompatibilityOutcome {
+    /// Evaluates canonical secretion leader compatibility strictly against explicit `policy.host`
+    /// under `Secreted` or `Membrane` intent (`host == Auto` and `Cytosolic` stay `Compatible`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn evaluate(
+        canonical_leader: Option<ExpressionLeaderKind>,
+        policy: AuditPolicyContext,
+    ) -> Self {
+        if matches!(policy.intent, ConstructCompartmentIntent::Cytosolic)
+            || matches!(policy.host, ExpressionHost::Auto)
+        {
+            return Self::Compatible;
+        }
+        match canonical_leader {
+            Some(leader_kind) => {
+                let expected_host = leader_kind.expected_host();
+                if expected_host as u8 == policy.host as u8 {
+                    Self::Compatible
+                } else {
+                    Self::CanonicalLeaderHostMismatch {
+                        leader_kind,
+                        expected_host,
+                        requested_host: policy.host,
+                    }
+                }
+            }
+            None => Self::Compatible,
+        }
+    }
+}
 
 /// Emits an explicit `SELENOCYSTEINE_UGA_STOP_RISK` warning whenever a construct chain encodes
 /// one or more selenocysteine (`U`) residues, which require UGA stop-codon recoding (`SECIS`
@@ -132,8 +182,9 @@ fn append_blocked_protease_diagnostics(
         let e1 = site.motif_span.end_1based();
         let p1_pos = e1.saturating_add(1);
         let p1_ch = site.p1_prime.to_char();
-        let (message, remediation) = if site.p1_prime == pvault_core::types::Residue::P {
-            (
+        let protease_kind = EngineeredProteaseKind::from_protease_label(&site.label);
+        let (message, remediation) = match (protease_kind, site.p1_prime) {
+            (_, Residue::P) => (
                 format!(
                     "{term_label} {} recognition site ({s1}..={e1}) is sterically blocked by '{p1_ch}' at P1' (position {p1_pos}); tag will not cleave cleanly and remains covalently attached.",
                     site.label,
@@ -142,19 +193,39 @@ fn append_blocked_protease_diagnostics(
                     "Avoid Pro at P1' (position {p1_pos}) immediately downstream of {} by inserting a Gly or Ser spacer (e.g., G/S/GS) between the cleavage motif and the target insert.",
                     site.label,
                 ),
-            )
-        } else {
-            let p2_pos = e1.saturating_add(2);
-            (
+            ),
+            (EngineeredProteaseKind::FactorXa, Residue::R) => (
                 format!(
-                    "{term_label} {} recognition site ({s1}..={e1}) carries non-canonical '{p1_ch}P' at P1'/P2' (positions {p1_pos}..={p2_pos}, missing mandatory P1' Gly before Pro; Cordingley et al., 1990); PreScission/HRV-3C cleavage is severely impaired and tag remains covalently attached.",
+                    "{term_label} {} recognition site ({s1}..={e1}) is blocked by '{p1_ch}' at P1' (position {p1_pos}; MEROPS S01.216); Factor Xa does not cleave efficiently before Arg/Pro and the tag remains covalently attached.",
                     site.label,
                 ),
-                "Restore canonical P1' Gly (LEVLFQ|GP) at position ".to_owned()
-                    + &format!(
-                        "{p1_pos} or switch to a TEV protease site (ENLYFQ|G or ENLYFQ|S) for efficient cleavage."
+                format!(
+                    "Avoid Pro or Arg at P1' (position {p1_pos}) immediately downstream of {} by inserting a Gly or Ser spacer (e.g., G/S/GS) between the cleavage motif and the target insert (or switch to TEV/HRV-3C).",
+                    site.label,
+                ),
+            ),
+            (EngineeredProteaseKind::Hrv3c, _) => {
+                let p2_pos = e1.saturating_add(2);
+                (
+                    format!(
+                        "{term_label} {} recognition site ({s1}..={e1}) carries non-canonical '{p1_ch}P' at P1'/P2' (positions {p1_pos}..={p2_pos}, missing mandatory P1' Gly before Pro; Cordingley et al., 1990); PreScission/HRV-3C cleavage is severely impaired and tag remains covalently attached.",
+                        site.label,
                     ),
-            )
+                    format!(
+                        "Restore canonical P1' Gly (LEVLFQ|GP) at position {p1_pos} or switch to a TEV protease site (ENLYFQ|G or ENLYFQ|S) for efficient cleavage."
+                    ),
+                )
+            }
+            (_, _) => (
+                format!(
+                    "{term_label} {} recognition site ({s1}..={e1}) is blocked by '{p1_ch}' at P1' (position {p1_pos}); tag will not cleave cleanly and remains covalently attached.",
+                    site.label,
+                ),
+                format!(
+                    "Insert a Gly or Ser spacer (e.g., G/S/GS) after {} at position {p1_pos} to restore clean enzymatic cleavage.",
+                    site.label,
+                ),
+            ),
         };
         out.emit_issue(
             AuditIssueDto::for_chain(
@@ -180,9 +251,15 @@ pub(super) fn append_chain_cleavage_tag_diagnostics(
         return;
     };
     let (m_start, _m_end) = span_bounds_or_zero(cp.mature_span);
+    let endogenous_n_only = cp.n_cleavage_mechanism == CleavageMechanism::EndogenousSignalPeptidase
+        && cp.c_protease_site.is_none();
     match TagCassetteOutcome::from_cleavage_profile(cp) {
-        TagCassetteOutcome::CleavableSyntheticTag { .. } => {
-            if !term_arch.is_misordered_behind_tag() {
+        TagCassetteOutcome::CleavableSyntheticTag { synthetic_tags, .. } => {
+            if endogenous_n_only {
+                if !synthetic_tags.is_empty() && !term_arch.suppresses_retained_tag_pass() {
+                    out.emit_pass_chain(chain.chain_id, AuditPassCode::RetainedAffinityTagDetected);
+                }
+            } else if !term_arch.is_misordered_behind_tag() {
                 out.emit_pass_chain(chain.chain_id, AuditPassCode::CleavableTagDetected);
             }
         }
@@ -237,12 +314,16 @@ fn append_neo_nterm_pyroglutamate_diagnostic(
         .mature_span
         .and_then(|s| ConstructSpan1::try_new(s.start(), s.start()));
     let (severity, msg, rem) = match cp.n_cleavage_mechanism {
-        pvault_core::biophysics::CleavageMechanism::EndogenousSignalPeptidase => {
+        CleavageMechanism::EndogenousSignalPeptidase => {
+            let sp_mech = cp.canonical_leader.map_or(
+                "Signal peptidase I",
+                ExpressionLeaderKind::cleavage_mechanism_label,
+            );
             if cp.neo_n_terminus == 'Q' {
                 (
                     AuditIssueSeverity::Warning,
                     format!(
-                        "Signal peptidase I cleavage exposes native N-terminal Gln (residue {m_start}), which spontaneously cyclizes to pyroglutamate (-17 Da mass shift and N-terminal charge loss)."
+                        "{sp_mech} cleavage exposes native N-terminal Gln (residue {m_start}), which spontaneously cyclizes to pyroglutamate (-17 Da mass shift and N-terminal charge loss)."
                     ),
                     "Monitor N-terminal pyroglutamate occupancy by intact-mass LC-MS (often near-quantitative and accepted for secreted biologics/mAbs) or mutate P1' Gln to Glu/Asp if an unmodified N-terminus is required.",
                 )
@@ -250,7 +331,7 @@ fn append_neo_nterm_pyroglutamate_diagnostic(
                 (
                     AuditIssueSeverity::Info,
                     format!(
-                        "Signal peptidase I cleavage exposes native N-terminal Glu (residue {m_start}); slow partial cyclization to pyroglutamate (~1-5%, -18 Da) is standard on clinical antibodies and secreted proteins."
+                        "{sp_mech} cleavage exposes native N-terminal Glu (residue {m_start}); slow partial cyclization to pyroglutamate (~1-5%, -18 Da) is standard on clinical antibodies and secreted proteins."
                     ),
                     "No sequence engineering required for standard secreted/mAb expression; monitor low-level pyro-Glu heterogeneity during analytical release (LC-MS / IEX) if critical.",
                 )
@@ -1158,10 +1239,54 @@ fn build_cytosolic_sp_remediation(
     }
 }
 
+fn emit_host_compatibility_diagnostic(
+    chain: &ChainViabilityDto,
+    sp_span: ConstructSpan1,
+    outcome: HostCompatibilityOutcome,
+    out: &mut DiagnosticSink,
+) -> bool {
+    match outcome {
+        HostCompatibilityOutcome::Compatible => false,
+        HostCompatibilityOutcome::CanonicalLeaderHostMismatch {
+            leader_kind,
+            expected_host,
+            requested_host,
+        } => {
+            let s1 = sp_span.start_1based();
+            let e1 = sp_span.end_1based();
+            let leader_label = leader_kind.display_label();
+            let expected_label = expected_host.display_label();
+            let requested_label = requested_host.display_label();
+            let mech_note = if leader_kind == ExpressionLeaderKind::YeastMfAlphaPrepro {
+                " (requires yeast trans-Golgi Kex2/Ste13 pro-peptide processing)"
+            } else {
+                ""
+            };
+            let recommended = ExpressionLeaderKind::recommended_leaders_for_host(requested_host);
+            out.emit_issue(
+                AuditIssueDto::for_chain(
+                    chain.chain_id,
+                    AuditIssueSeverity::Warning,
+                    ConstructDiagnosticCategory::TopologyAndIntent,
+                    Some(sp_span),
+                    AuditIssueCode::HostExpressionIncompatibility,
+                    format!(
+                        "Canonical {leader_label} secretion leader ({s1}..={e1}) targets {expected_label} expression{mech_note} and is incompatible with requested {requested_label} host."
+                    ),
+                )
+                .with_remediation(format!(
+                    "Replace the {leader_label} leader ({s1}..={e1}) with a {requested_label}-compatible secretion leader (e.g., {recommended}), or switch expression host to '{expected_host_wire}'.",
+                    expected_host_wire = expected_host.as_str(),
+                )),
+            );
+            true
+        }
+    }
+}
+
 fn emit_native_leading_sp_diagnostic(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    topology: ChainTopologyClass,
+    term_arch: &TerminalArchitecture<'_>,
     crop_decision: &CropDecision,
     sp_span: ConstructSpan1,
     sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
@@ -1170,10 +1295,15 @@ fn emit_native_leading_sp_diagnostic(
     let sp_end_u16 = sp_span.end_1based();
     let next_start = sp_end_u16.saturating_add(1);
     let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
-    match intent {
+    match term_arch.policy.intent {
         ConstructCompartmentIntent::Cytosolic => {
-            let remediation =
-                build_cytosolic_sp_remediation(chain, topology, crop_decision, next_start, end_pos);
+            let remediation = build_cytosolic_sp_remediation(
+                chain,
+                term_arch.topology,
+                crop_decision,
+                next_start,
+                end_pos,
+            );
             let mut item = AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
@@ -1196,7 +1326,15 @@ fn emit_native_leading_sp_diagnostic(
             out.emit_issue(item);
         }
         ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
-            out.emit_pass_chain(chain.chain_id, AuditPassCode::SignalPeptideDetected);
+            let canonical_leader = chain
+                .cleavage_profile
+                .as_ref()
+                .and_then(|cp| cp.canonical_leader);
+            let host_outcome =
+                HostCompatibilityOutcome::evaluate(canonical_leader, term_arch.policy);
+            if !emit_host_compatibility_diagnostic(chain, sp_span, host_outcome, out) {
+                out.emit_pass_chain(chain.chain_id, AuditPassCode::SignalPeptideDetected);
+            }
         }
     }
 }
@@ -1267,6 +1405,13 @@ fn emit_misordered_sp_diagnostic(
                 );
             }
             out.emit_issue(item);
+            let canonical_leader = chain
+                .cleavage_profile
+                .as_ref()
+                .and_then(|cp| cp.canonical_leader);
+            let host_outcome =
+                HostCompatibilityOutcome::evaluate(canonical_leader, term_arch.policy);
+            let _ = emit_host_compatibility_diagnostic(chain, sp_span, host_outcome, out);
         }
     }
 }
@@ -1356,8 +1501,7 @@ pub(crate) fn append_signal_peptide_diagnostics(
         SignalPeptideOrderStatus::NativeLeading { span } => {
             emit_native_leading_sp_diagnostic(
                 chain,
-                term_arch.policy.intent,
-                term_arch.topology,
+                term_arch,
                 crop_decision,
                 span,
                 sp_posterior,

@@ -3632,3 +3632,297 @@ fn tag_cassette_outcome_filters_signal_peptides_and_classifies_all_states() {
         }
     );
 }
+
+#[test]
+fn factor_xa_p1_prime_arg_and_pro_block_cleanly_and_disambiguate_from_hrv3c_rp() {
+    let gfp = egfp_core();
+    let svc = TestVaultBuilder::new()
+        .single_seq_cluster("GFP_Fam", "GFP", gfp)
+        .build();
+
+    // N-term IEGR|P, IDGR|P, IEGR|R, IDGR|R must all block (not cleave) with accurate prose
+    for (tag, motif, p1, expected_substr) in [
+        (
+            "FXA_IEGR_P",
+            "IEGR",
+            Residue::P,
+            "sterically blocked by 'P'",
+        ),
+        (
+            "FXA_IDGR_P",
+            "IDGR",
+            Residue::P,
+            "sterically blocked by 'P'",
+        ),
+        ("FXA_IEGR_R", "IEGR", Residue::R, "MEROPS S01.216"),
+        ("FXA_IDGR_R", "IDGR", Residue::R, "MEROPS S01.216"),
+    ] {
+        let p1_ch = p1.to_char();
+        let rep = audit_fasta(&svc, &format!(">{tag}\nMHHHHHHGGS{motif}{p1_ch}{gfp}\n"));
+        let cp = rep.chains[0].cp();
+        assert!(!cp.has_any_protease_site(), "{tag} must not cleave");
+        assert_eq!(cp.blocked_protease_sites.len(), 1, "{tag} blocked site");
+        assert_eq!(cp.blocked_protease_sites[0].p1_prime, p1, "{tag} p1'");
+        assert_eq!(
+            cp.blocked_protease_sites[0].label, "Factor Xa (IEGR↓X)",
+            "{tag} label"
+        );
+        let diags = rep.all_diagnostics();
+        let diag = find_code(&diags, AuditIssueCode::BlockedProteaseCleavageSite)
+            .unwrap_or_else(|| panic!("{tag} must emit BLOCKED_PROTEASE_CLEAVAGE_SITE"));
+        assert_eq!(diag.severity, ConstructDiagnosticSeverity::Warning);
+        assert!(
+            diag.message.contains(expected_substr),
+            "{tag}: unexpected message '{}'",
+            diag.message
+        );
+        assert!(
+            !diag.message.contains("Cordingley"),
+            "{tag}: must not emit HRV-3C prose: '{}'",
+            diag.message
+        );
+    }
+
+    // Factor Xa with non-blocking P1' (IEGR|A and IDGR|G) cleaves cleanly
+    for (tag, motif, p1_ch) in [("FXA_IEGR_A", "IEGR", 'A'), ("FXA_IDGR_G", "IDGR", 'G')] {
+        let rep = audit_fasta(&svc, &format!(">{tag}\nMHHHHHHGGS{motif}{p1_ch}{gfp}\n"));
+        let cp = rep.chains[0].cp();
+        assert_eq!(
+            cp.n_protease_site.as_deref(),
+            Some("Factor Xa (IEGR↓X)"),
+            "{tag} must cleave"
+        );
+        assert!(cp.blocked_protease_sites.is_empty(), "{tag} not blocked");
+    }
+
+    // C-term IEGR|R followed by His6 also blocks
+    let rep_c = audit_fasta(&svc, &format!(">C_FXA_R\n{gfp}GGSIEGRRHHHHHH\n"));
+    let cp_c = rep_c.chains[0].cp();
+    assert!(!cp_c.has_any_protease_site());
+    assert_eq!(cp_c.blocked_protease_sites.len(), 1);
+    assert_eq!(cp_c.blocked_protease_sites[0].p1_prime, Residue::R);
+    assert_eq!(cp_c.blocked_protease_sites[0].terminus, TagTerminus::CTerm);
+
+    // HRV-3C LEVLFQ|RP (p1_prime == R, p2_prime == P) must still emit Cordingley HRV-3C prose
+    let rep_hrv_rp = audit_fasta(&svc, &format!(">HRV_RP\nMHHHHHHGGSLEVLFQRP{gfp}\n"));
+    let hrv_diags = rep_hrv_rp.all_diagnostics();
+    let hrv_diag = find_code(&hrv_diags, AuditIssueCode::BlockedProteaseCleavageSite)
+        .expect("HRV-3C LEVLFQ|RP must block");
+    assert!(
+        hrv_diag.message.contains("Cordingley") && hrv_diag.message.contains("'RP'"),
+        "unexpected HRV-3C RP message: {}",
+        hrv_diag.message
+    );
+}
+
+const CANONICAL_LEADER_MATRIX_CARGO: &str = concat!(
+    "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
+    "AEVKLKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILNNGHAF"
+);
+
+const CANONICAL_LEADER_MATRIX: [(
+    &str,
+    &str,
+    pvault_core::biophysics::ExpressionLeaderKind,
+    u16,
+); 7] = [
+    (
+        "pelB",
+        "MKYLLPTAAAGLLLLAAQPAMA",
+        pvault_core::biophysics::ExpressionLeaderKind::PelB,
+        22,
+    ),
+    (
+        "OmpA",
+        "MKKTAIAIAVALAGFATVAQA",
+        pvault_core::biophysics::ExpressionLeaderKind::OmpA,
+        21,
+    ),
+    (
+        "IgK",
+        "METDTLLLWVLLLWVPGSTG",
+        pvault_core::biophysics::ExpressionLeaderKind::IgK,
+        20,
+    ),
+    (
+        "gp67",
+        "MLLVNQSHQGFNKEHTSKMVSAIVLYVLLAAAAHSAFA",
+        pvault_core::biophysics::ExpressionLeaderKind::Gp67,
+        38,
+    ),
+    (
+        "melittin",
+        "MKFLVNVALVFMVVYISYIYA",
+        pvault_core::biophysics::ExpressionLeaderKind::HoneybeeMelittin,
+        21,
+    ),
+    (
+        "MFa_Kex2_85",
+        "MRFPSIFTAVLFAASSALAAPVNTTTEDETAQIPAEAVIGYSDLEGDFDVAVLPFSNSTNNGLLFINTTIASIAAKEEGVSLEKR",
+        pvault_core::biophysics::ExpressionLeaderKind::YeastMfAlphaPrepro,
+        85,
+    ),
+    (
+        "MFa_Kex2_Ste13_89",
+        "MRFPSIFTAVLFAASSALAAPVNTTTEDETAQIPAEAVIGYSDLEGDFDVAVLPFSNSTNNGLLFINTTIASIAAKEEGVSLEKREAEA",
+        pvault_core::biophysics::ExpressionLeaderKind::YeastMfAlphaPrepro,
+        89,
+    ),
+];
+
+#[test]
+fn exhaustive_6_canonical_leaders_by_5_hosts_by_3_intents_matrix() {
+    const HOSTS: [ExpressionHost; 5] = [
+        ExpressionHost::Auto,
+        ExpressionHost::EColi,
+        ExpressionHost::Mammalian,
+        ExpressionHost::Insect,
+        ExpressionHost::Yeast,
+    ];
+    const INTENTS: [ConstructCompartmentIntent; 3] = [
+        ConstructCompartmentIntent::Cytosolic,
+        ConstructCompartmentIntent::Secreted,
+        ConstructCompartmentIntent::Membrane,
+    ];
+
+    let svc = TestVaultBuilder::new()
+        .single_seq_cluster("Clean_Fam", "CLN", CANONICAL_LEADER_MATRIX_CARGO)
+        .build();
+
+    for (name, leader_seq, expected_kind, expected_end) in CANONICAL_LEADER_MATRIX {
+        let fasta = format!(">{name}_cargo\n{leader_seq}{CANONICAL_LEADER_MATRIX_CARGO}\n");
+        for host in HOSTS {
+            for intent in INTENTS {
+                let mut q = ConstructAuditQuery::new(&fasta);
+                q.intent = intent;
+                q.host = host;
+                let rep = svc
+                    .audit_construct(&q)
+                    .expect("audit leader x host x intent");
+                let cp = rep.chains[0].cp();
+                assert_eq!(
+                    cp.canonical_leader,
+                    Some(expected_kind),
+                    "{name} ({host:?}, {intent:?}) canonical_leader"
+                );
+                let diags = rep.all_diagnostics();
+                let expect_host_warn = intent != ConstructCompartmentIntent::Cytosolic
+                    && host != ExpressionHost::Auto
+                    && host != expected_kind.expected_host();
+
+                if expect_host_warn {
+                    let diag = find_code(&diags, AuditIssueCode::HostExpressionIncompatibility)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{name} under ({host:?}, {intent:?}) must emit HOST_EXPRESSION_INCOMPATIBILITY"
+                            )
+                        });
+                    assert_eq!(diag.severity, ConstructDiagnosticSeverity::Warning);
+                    assert_eq!(
+                        diag.category,
+                        ConstructDiagnosticCategory::TopologyAndIntent
+                    );
+                    assert_eq!(diag.span, Some(cspan(1, expected_end)));
+                    assert_no_code(
+                        &diags,
+                        AuditPassCode::SignalPeptideDetected,
+                        &format!("{name}/{host:?}/{intent:?}"),
+                    );
+                } else {
+                    assert_no_code(
+                        &diags,
+                        AuditIssueCode::HostExpressionIncompatibility,
+                        &format!("{name}/{host:?}/{intent:?}"),
+                    );
+                    if intent == ConstructCompartmentIntent::Cytosolic {
+                        assert_has_code(
+                            &diags,
+                            AuditIssueCode::SignalPeptideInCytosolic,
+                            &format!("{name}/{host:?}/cytosolic"),
+                        );
+                    } else {
+                        assert_has_code(
+                            &diags,
+                            AuditPassCode::SignalPeptideDetected,
+                            &format!("{name}/{host:?}/{intent:?}"),
+                        );
+                    }
+                }
+
+                // Yeast MFα prepro must report Kex2/Ste13 (never Signal peptidase I) and
+                // must never falsely emit CleavableTagDetected on a tagless construct (INV-3)
+                if intent != ConstructCompartmentIntent::Cytosolic {
+                    assert_eq!(
+                        cp.n_protease_site.as_deref(),
+                        Some(expected_kind.cleavage_mechanism_label()),
+                        "{name} ({host:?}, {intent:?}) cleavage mechanism label"
+                    );
+                    assert_no_code(
+                        &diags,
+                        AuditPassCode::CleavableTagDetected,
+                        &format!("{name}/{host:?}/{intent:?} tagless"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn misordered_and_native_mf_alpha_host_compatibility_and_kex2_label() {
+    const CLEAN_CARGO: &str = concat!(
+        "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
+        "AEVKLKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILNNGHAF"
+    );
+    const MFA: &str =
+        "MRFPSIFTAVLFAASSALAAPVNTTTEDETAQIPAEAVIGYSDLEGDFDVAVLPFSNSTNNGLLFINTTIASIAAKEEGVSLEKREAEA";
+
+    let svc = TestVaultBuilder::new()
+        .single_seq_cluster("Clean_Fam", "CLN", CLEAN_CARGO)
+        .build();
+
+    // Misordered His6-MFα under e_coli + Secreted emits BOTH misordered SP and host incompatibility
+    let misordered_fasta = format!(">HIS6_MFA\nMGSSHHHHHHSSG{MFA}{CLEAN_CARGO}\n");
+    let mut q_mis = ConstructAuditQuery::new(&misordered_fasta);
+    q_mis.intent = ConstructCompartmentIntent::Secreted;
+    q_mis.host = ExpressionHost::EColi;
+    let rep_mis = svc.audit_construct(&q_mis).expect("misordered MFα");
+    let mis_diags = rep_mis.all_diagnostics();
+    assert_has_code(
+        &mis_diags,
+        AuditIssueCode::MisorderedTagBeforeSignalPeptide,
+        "misordered_mfa",
+    );
+    assert_has_code(
+        &mis_diags,
+        AuditIssueCode::HostExpressionIncompatibility,
+        "misordered_mfa_host",
+    );
+
+    // Native S. cerevisiae MFα1 (WHWLQLKPGQPMY): Compatible in Yeast/Auto, incompatible in EColi
+    let native_mfa1 = format!("{MFA}WHWLQLKPGQPMYKR{CLEAN_CARGO}");
+    for (host, expect_warn) in [
+        (ExpressionHost::Yeast, false),
+        (ExpressionHost::Auto, false),
+        (ExpressionHost::EColi, true),
+    ] {
+        let fasta = format!(">NATIVE_MFA1\n{native_mfa1}\n");
+        let mut q = ConstructAuditQuery::new(&fasta);
+        q.intent = ConstructCompartmentIntent::Secreted;
+        q.host = host;
+        let rep = svc.audit_construct(&q).expect("native MFα1");
+        assert_eq!(
+            rep.chains[0].cp().n_protease_site.as_deref(),
+            Some("Kex2 / Ste13 (trans-Golgi)")
+        );
+        assert_eq!(
+            find_code(
+                &rep.all_diagnostics(),
+                AuditIssueCode::HostExpressionIncompatibility
+            )
+            .is_some(),
+            expect_warn,
+            "native MFα1 under {host:?}"
+        );
+    }
+}

@@ -2,9 +2,9 @@
 //! and Terminal Cap Boundary Evaluators (`pvault_core::biophysics::developability`).
 
 use super::{
-    AaComposition, BlockedProteaseSiteDto, DetectedTerminalTagDto, ExtremeCTagPolicy,
-    LocalizedSignalPeptide, NDegronAuditDto, TagTerminus, TerminalTagKind, evaluate_n_degron_audit,
-    localize_tag_aware_signal_peptide,
+    AaComposition, BlockedProteaseSiteDto, DetectedTerminalTagDto, ExpressionLeaderKind,
+    ExtremeCTagPolicy, LocalizedSignalPeptide, NDegronAuditDto, TagTerminus, TerminalTagKind,
+    evaluate_n_degron_audit, localize_tag_aware_signal_peptide,
 };
 use crate::types::{ConstructPos1, ConstructSpan1};
 use serde::{Deserialize, Serialize};
@@ -457,7 +457,8 @@ pub struct CleavageMatureProfileDto {
     pub detected_tags: Vec<DetectedTerminalTagDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
-    /// Active N-terminal cleavage protease label (e.g., `"TEV (ENLYFQ↓X)"`, `"Signal peptidase I"`).
+    /// Active N-terminal cleavage protease label (e.g., `"TEV (ENLYFQ↓X)"`, `"Signal peptidase I"`,
+    /// `"Kex2 / Ste13 (trans-Golgi)"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n_protease_site: Option<String>,
     /// Active C-terminal cleavage protease label without ad-hoc `"C-term "` prefix
@@ -467,6 +468,12 @@ pub struct CleavageMatureProfileDto {
     /// Closed authoritative N-terminal cleavage mechanism (`RW-1`, `RW-8`).
     #[serde(default, skip_serializing_if = "CleavageMechanism::is_none")]
     pub n_cleavage_mechanism: CleavageMechanism,
+    /// Detected canonical recombinant expression secretion leader (`gp67`, melittin, `IgK`,
+    /// `pelB`, `OmpA`, or yeast `MFα` prepro), if present (`None` for native/HMM SPs or
+    /// leaderless constructs, `P1-1`). Internal Stage-1-to-Stage-4 Rust metadata (omitted from
+    /// wire JSON to keep `/api/v1/openapi.json` strictly under its `< 96 KiB` budget).
+    #[serde(skip)]
+    pub canonical_leader: Option<ExpressionLeaderKind>,
     /// Site-specific N-terminal protease detected on a bare tag-only expression cassette whose
     /// downstream sequence is `< MIN_MATURE_CORE_LEN` (`12 aa`, `P1-9`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -539,6 +546,7 @@ impl CleavageMatureProfileDto {
             && self.blocked_protease_sites.is_empty()
             && !self.has_any_protease_site()
             && self.n_cleavage_mechanism.is_none()
+            && self.canonical_leader.is_none()
             && self.bare_cassette_protease_site.is_none()
             && self.cleavage_pos.is_none()
             && self.c_cleavage_pos.is_none()
@@ -897,6 +905,7 @@ struct ResolvedCleavageBounds {
     n_protease_site: Option<String>,
     c_protease_site: Option<String>,
     n_cleavage_mechanism: CleavageMechanism,
+    canonical_leader: Option<ExpressionLeaderKind>,
     bare_cassette_protease_site: Option<String>,
     cleavage_pos_1based: Option<u16>,
     c_cleavage_pos_1based: Option<u16>,
@@ -1078,17 +1087,17 @@ fn apply_large_n_fusion_to_bounds(
     clippy::cast_possible_truncation,
     reason = "seq_len is clamped to <= u16::MAX so all cleavage indices fit u16"
 )]
-fn resolve_cleavage_and_core_bounds(
-    seq_len: usize,
-    cassette: super::cassette::TerminalCassetteScan,
-    secreted_localized_sp: LocalizedSignalPeptide,
-    large_n_fusion_tag: Option<LargeFusionTagHit>,
-) -> ResolvedCleavageBounds {
-    let mut detected_tags = cassette.detected_tags;
-    let native_secreted_sp = insert_localized_sp_tag(&mut detected_tags, secreted_localized_sp);
-
+fn initial_n_term_cleavage_state(
+    n_protease: super::cassette::ProteaseSiteStatus,
+    native_secreted_sp: Option<u16>,
+    canonical_leader: Option<ExpressionLeaderKind>,
+) -> NTermCleavageState {
+    let sp_mechanism_label = canonical_leader.map_or(
+        "Signal peptidase I",
+        ExpressionLeaderKind::cleavage_mechanism_label,
+    );
     let (mature_start, cleavage_pos_1based, n_prot_label, n_cleavage_mechanism) =
-        match (cassette.n_protease.cleavable(), native_secreted_sp) {
+        match (n_protease.cleavable(), native_secreted_sp) {
             (Some(np), sp_opt) if sp_opt.is_none_or(|sp| np.scissile_cut >= usize::from(sp)) => (
                 np.scissile_cut,
                 Some(np.scissile_cut as u16),
@@ -1101,19 +1110,36 @@ fn resolve_cleavage_and_core_bounds(
             (_, Some(sp_end)) => (
                 usize::from(sp_end),
                 Some(sp_end),
-                Some("Signal peptidase I"),
+                Some(sp_mechanism_label),
                 CleavageMechanism::EndogenousSignalPeptidase,
             ),
             _ => (0usize, None, None, CleavageMechanism::None),
         };
-    let mut n_state = NTermCleavageState {
+    NTermCleavageState {
         mature_start,
         cleavage_pos_1based,
         n_prot_label,
         n_cleavage_mechanism,
         large_n_core_end: 0,
         blocked_large_n_fusion: None,
-    };
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "seq_len is clamped to <= u16::MAX so all cleavage indices fit u16"
+)]
+fn resolve_cleavage_and_core_bounds(
+    seq_len: usize,
+    cassette: super::cassette::TerminalCassetteScan,
+    secreted_localized_sp: LocalizedSignalPeptide,
+    large_n_fusion_tag: Option<LargeFusionTagHit>,
+) -> ResolvedCleavageBounds {
+    let mut detected_tags = cassette.detected_tags;
+    let native_secreted_sp = insert_localized_sp_tag(&mut detected_tags, secreted_localized_sp);
+    let canonical_leader = cassette.canonical_leader;
+    let mut n_state =
+        initial_n_term_cleavage_state(cassette.n_protease, native_secreted_sp, canonical_leader);
     apply_large_n_fusion_to_bounds(
         seq_len,
         large_n_fusion_tag,
@@ -1175,6 +1201,7 @@ fn resolve_cleavage_and_core_bounds(
         n_protease_site,
         c_protease_site,
         n_cleavage_mechanism: n_state.n_cleavage_mechanism,
+        canonical_leader,
         bare_cassette_protease_site,
         cleavage_pos_1based: n_state.cleavage_pos_1based,
         c_cleavage_pos_1based,
@@ -1257,6 +1284,7 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
         n_protease_site: bounds.n_protease_site,
         c_protease_site: bounds.c_protease_site,
         n_cleavage_mechanism: bounds.n_cleavage_mechanism,
+        canonical_leader: bounds.canonical_leader,
         bare_cassette_protease_site: bounds.bare_cassette_protease_site,
         cleavage_pos: bounds.cleavage_pos_1based.and_then(ConstructPos1::new),
         c_cleavage_pos: bounds.c_cleavage_pos_1based.and_then(ConstructPos1::new),

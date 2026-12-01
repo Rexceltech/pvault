@@ -91,7 +91,7 @@ pub fn list_resources_payload() -> Value {
                 "uri": "pvault://catalog/motifs/curated",
                 "name": "Curated Named Motifs (@<motif>)",
                 "mimeType": "application/json",
-                "description": "90 curated biological, catalytic, cofactor, liability, cleavage, trafficking, SLiM, and 3Di motifs (@walker_a, @n_glycosylation, @zinc_finger_c2h2, @tev_protease). Read 'pvault://catalog/motifs/curated/<category>' for patterns."
+                "description": "89 curated biological, catalytic, cofactor, liability, cleavage, trafficking, SLiM, and 3Di motifs (@walker_a, @n_glycosylation, @zinc_finger_c2h2, @tev_protease). Read 'pvault://catalog/motifs/curated/<category>' for patterns."
             },
             {
                 "uri": "pvault://catalog/motifs/prosite/1",
@@ -166,7 +166,7 @@ pub fn list_resource_templates_payload() -> Value {
                 "uriTemplate": "pvault://catalog/motifs/lookup/{query}",
                 "name": "Search or Resolve Named Motif / PROSITE Handle",
                 "mimeType": "application/json",
-                "description": "Search all 1,394 curated + ExPASy PROSITE motifs by @handle, PSxxxxx accession, or substring keyword."
+                "description": "Search all 1,393 curated + ExPASy PROSITE motifs by @handle, PSxxxxx accession, or substring keyword."
             },
             {
                 "uriTemplate": "pvault://schema/where-dsl/{tier}",
@@ -1416,6 +1416,14 @@ fn read_where_dsl_overview() -> Value {
     })
 }
 
+/// Shared single-source-of-truth scientific caveat snippets consumed by BOTH
+/// `pvault://schema/where-dsl/tier3a` and `pvault://guides/scientific-accuracy` so headline
+/// oracle metrics and predictor caveats never drift across MCP resources.
+const CAVEAT_SIGNAL_PEPTIDE: &str = "1D Sec/SPI SignalP-HMM (MCC=0.879, 4.4% TM1 FPR, 3.4% mTP FPR; excludes Sec/SPII Lipo & Tat). Query DSL retains ingested Swiss-Prot annotations on sprot2503; Construct Audit runs de novo 1D HMM uniformly across all vaults.";
+const CAVEAT_COILED_COILS: &str = "MARCOIL-64 + Paircoil2/Multicoil2 MRF-HMM (blind-718 prec=91.1%, rec=35.8%, MCC=0.377, negative FPR=4.4%). Because true coils are ~2-5% of proteomes, use =0 for globular exclusion, and >=2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for discovery.";
+const CAVEAT_LONGEST_IDR: &str = "Pure SEG-20 low-complexity tract length (CAID2 binary F1=0.094) — flags polar/charged repeats, misses ~90% of high-complexity IDRs. Use min_plddt on AFDB structures or pvault_evaluate_construct (AFDB 3D F1=0.764 / 1D TOP-IDP25+SEG-20 AUC=0.823) for full disorder.";
+const CAVEAT_TM_HELICES: &str = "SP-gated Hessa (2007) alpha-TM only (MCC=0.827). Misses outer-membrane beta-barrel OMPs (1.4%).";
+
 fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
     let Some(tier) = WhereDslTier::parse(tier_str) else {
         anyhow::bail!(
@@ -1473,8 +1481,10 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "pi", "scale": "0.0..14.0", "desc": "Isoelectric point (avoid 6.5..7.5 for cytosolic solubility)", "example": "pi IN 5.0..6.5" },
                 { "name": "charge", "scale": "f32", "desc": "Net charge at pH 7.4", "example": "charge <= -2.0" },
                 { "name": "gravy", "scale": "-4.5..4.5", "desc": "Kyte-Doolittle hydropathy (< 0 hydrophilic)", "example": "gravy < -0.2" },
-                { "name": "max_hydro_19 / tm_helices", "scale": "-4.5..4.5 / u8", "desc": "Independent peak 19-aa Kyte-Doolittle GRAVY and SP-gated Hessa (2007) ΔG_app mature α-helical Sec61 TM count (excludes outer-membrane β-barrel OMPs)", "example": "tm_helices = 0 AND max_hydro_19 < 1.2" },
-                { "name": "has_signal_peptide / coiled_coils / longest_idr", "scale": "bool / u8 / u16", "desc": "Two-tier N-term signal peptide (curated Swiss-Prot FT SIGNAL on sprot2503; von Heijne 1986 PSSM elsewhere, ~9% TM1 FPR), dual-window Lupas (1996) MTIDK 28/21-aa coiled-coils (use = 0 for globular exclusion; prefer >= 2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for whole-vault discovery due to ~6-10% single-segment FPR vs ~2-5% proteome prevalence), and SEG-20 low-complexity tract length (flags low-entropy repeats only, not high-complexity polar/charged IDRs; use min_plddt or pvault_evaluate_construct for full disorder)", "example": "has_signal_peptide = false AND coiled_coils = 0 AND longest_idr <= 30" },
+                { "name": "max_hydro_19 / tm_helices", "scale": "-4.5..4.5 / u8", "desc": format!("Peak 19-aa Kyte-Doolittle GRAVY and {CAVEAT_TM_HELICES}"), "example": "tm_helices = 0 AND max_hydro_19 < 1.2" },
+                { "name": "has_signal_peptide", "scale": "bool", "desc": CAVEAT_SIGNAL_PEPTIDE, "example": "has_signal_peptide = false AND tm_helices = 0" },
+                { "name": "coiled_coils", "scale": "u8", "desc": CAVEAT_COILED_COILS, "example": "coiled_coils = 0" },
+                { "name": "longest_idr", "scale": "u16", "desc": CAVEAT_LONGEST_IDR, "example": "longest_idr <= 30" },
                 { "name": "cys / cys_pct", "scale": "u32 / 0..100", "desc": "Cysteine count or percentage", "example": "cys = 0" },
                 { "name": "trp_tyr / a280", "scale": "u32 / f32", "desc": "Trp+Tyr count and specific UV280 extinction", "example": "trp_tyr >= 2 AND a280 >= 0.8" },
                 { "name": "aromatic_pct / aliphatic_index", "scale": "0..100 / 0..200", "desc": "Aromatic % and Ikai thermostability index", "example": "aliphatic_index >= 85.0" },
@@ -1668,29 +1678,29 @@ fn read_workflows_guide() -> Value {
 fn read_scientific_accuracy_guide() -> Value {
     json!({
         "exactness_tiers": {
-            "tier1_exact": "Deterministic sequence physics (MW incl. U=150.04 Da, Pace A280, GRAVY, Cys-masked 1D Bjellqvist pI/charge with model pKa), Kabsch-Sander H-bond DSSP (Q3=99.3%), BioLiP2 holo-ligand filter (0.06% artifact rate).",
-            "tier2_3d_template": "Geometric solvers on matched WT .p3d template (disulfides F1=0.896, Cys/His metal F1=0.788, M-CSA top1=83.2%, AFDB disorder F1=0.763 / AUC=0.939). No mutant sidechain repacking or refolding.",
+            "tier1_exact": "Deterministic sequence physics (MW incl. U=150.04 Da, Pace A280, GRAVY, Cys-masked 1D Bjellqvist pI/charge with model pKa), Kabsch-Sander H-bond DSSP (Q3=99.3%), BioLiP2 holo-ligand filter (0.07% artifact rate).",
+            "tier2_3d_template": "Geometric solvers on matched WT .p3d template (disulfides F1=0.897, Cys/His metal F1=0.804, M-CSA top1=83.2%, AFDB disorder F1=0.764 / AUC=0.939). No mutant sidechain repacking or refolding.",
             "tier3_cpu_prescreen": "Millisecond zero-GPU sequence/MSA/3Di pre-screens with calibrated FPR guards and explicit accuracy ceilings.",
             "explicit_skipped": "severity='skipped' means missing template, inapplicable compartment, or insufficient Neff — never a pass or warning."
         },
         "dsl_field_caveats": {
-            "coiled_coils": "MARCOIL-64 + Paircoil2/Multicoil2 MRF-HMM (blind-718 prec=91.1%, rec=35.8%, MCC=0.377, negative FPR=4.4%). Because true coils are ~2-5% of proteomes, use =0 for globular exclusion, and >=2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for discovery.",
-            "longest_idr": "Pure SEG-20 low-complexity tract length (CAID2 binary F1=0.094) — flags polar/charged repeats, misses ~90% of high-complexity IDRs. Use min_plddt on AFDB structures or pvault_evaluate_construct (AFDB 3D F1=0.763 / 1D TOP-IDP25+SEG-20 AUC=0.824) for full disorder.",
-            "tm_helices": "SP-gated Hessa (2007) alpha-TM only (MCC=0.824). Misses outer-membrane beta-barrel OMPs (1.4%).",
-            "has_signal_peptide": "Curated Swiss-Prot FT SIGNAL on sprot2503; von Heijne Sec/SPI PSSM elsewhere (MCC=0.841, ~9.7% N-term TM1 FPR — pair with tm_helices=0 on unreviewed vaults). Excludes Sec/SPII Lipo & Tat.",
+            "coiled_coils": CAVEAT_COILED_COILS,
+            "longest_idr": CAVEAT_LONGEST_IDR,
+            "tm_helices": CAVEAT_TM_HELICES,
+            "has_signal_peptide": CAVEAT_SIGNAL_PEPTIDE,
             "precision_mode": "Default PRECISION QUANTIZED evaluates 9 float columns on 8-bit SoA bins; opt into PRECISION EXACT for exact f32 boundary refinement."
         },
         "construct_audit_caveats": {
-            "cofactors_3d_vs_apo": "3D-backed BioLiP2 holo-ligands: 91.0% prec, 95.3% rec, F1=0.931, 9.4% FPR. Apo/no-3D Pfam-EB + curated PROSITE: 93.9% prec, 71.9% rec, F1=0.814, 4.7% FPR — apo absence never rules out binding.",
+            "cofactors_3d_vs_apo": "3D-backed BioLiP2 holo-ligands: 90.9% prec, 93.8% rec, F1=0.923, 9.4% FPR. Apo/no-3D Pfam-EB + curated PROSITE: 95.8% prec, 71.9% rec, F1=0.821, 3.1% FPR — apo absence never rules out binding.",
             "sap_8a": "Exposure-weighted Black & Mould surface hydrophobic triage (PROSS/SERp ranking; rho=0.316 vs Jain 2017 mAb HIC). Not a standalone mAb HIC/viscosity/developability classifier.",
-            "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.505, 3.9% oversplit FPR); low 22.6% recall on discontinuous/inserted domains.",
+            "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.492, 5.0% oversplit FPR); 30.8% recall on discontinuous/inserted domains.",
             "evolution_and_indels": "Demand-gated CPU GEMME + Durbin HMM ensembled with ProteinMPNN 3D tied_ddg (fitness_source: msa_only | mpnn_3d_only | msa_plus_mpnn_3d; <=2,048 aa), closed-form mfDCA direct contacts, & SolubleMPNN PROSS rescue (pross_rescue_source). Abstains on missing 3D+MSA.",
             "n_degron": "Warning strictly on cleaved cytosolic neo-N-termini; intact Met1 is Info-only (Timms GPS rho=0.284, AUROC=0.682, MCC=0.216; 0% secreted FPR).",
-            "state3di_v2": "CATH-S40 structural-search ROC1: Superfamily=0.730, Family=1.000, distant Fold=0.094."
+            "state3di_v2": "Held-out CATH-S40 structural-search ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118."
         },
         "interpretation_rules": {
             "severity": "Info never taints PASS (0 Errors + 0 Warnings = PASS). SKIPPED signals an absent/inapplicable modality.",
-            "intentionally_omitted": "No automated warnings for continuum 3D electrostatics, 3D micro-environment pKa shifts, sequence-only NG/DG/Met-Trp degradation (opt-in @motifs only), or bare KR/RR proteolysis (Furin consensus only under Secreted intent)."
+            "intentionally_omitted": "No automated warnings for continuum 3D electrostatics, 3D micro-environment pKa shifts, sequence-only NG/DG/Met-Trp degradation (opt-in @motifs only), or bare KR/RR proteolysis (Furin consensus only on secretory synthetic linkers)."
         }
     })
 }
@@ -2058,6 +2068,110 @@ mod tests {
             assert_eq!(
                 parsed["dna"]["chains"][0]["optimization"]["forward_primer"]["tm_c"],
                 json!(60.2)
+            );
+        }
+    }
+
+    #[test]
+    fn test_mcp_scientific_accuracy_and_where_dsl_drift_guard_and_size_bounds() {
+        use pvault_query::prosite::{CURATED_MOTIFS, PROSITE_MOTIFS};
+
+        const RETIRED_STRINGS: &[&str] = &[
+            "Lupas",
+            "von Heijne 1986 PSSM",
+            "von Heijne Sec/SPI PSSM",
+            "Curated Swiss-Prot FT SIGNAL",
+            "curated Swiss-Prot FT SIGNAL",
+            "Superfamily=0.730",
+            "Family=1.000",
+            "MCC=0.841",
+            "~9.7%",
+            "~9% TM1 FPR",
+            "90 curated",
+            "1,394",
+        ];
+
+        let payloads = [
+            ("resources/list", list_resources_payload()),
+            (
+                "resources/templates/list",
+                list_resource_templates_payload(),
+            ),
+            (
+                "pvault://schema/where-dsl",
+                read_resource_payload("pvault://schema/where-dsl").expect("where-dsl"),
+            ),
+            (
+                "pvault://schema/where-dsl/tier3a",
+                read_resource_payload("pvault://schema/where-dsl/tier3a")
+                    .expect("where-dsl/tier3a"),
+            ),
+            (
+                "pvault://guides/scientific-accuracy",
+                read_resource_payload("pvault://guides/scientific-accuracy")
+                    .expect("scientific-accuracy"),
+            ),
+        ];
+
+        for (name, payload) in &payloads {
+            let encoded = serde_json::to_string(&JsonRpcResponse {
+                jsonrpc: "2.0".to_owned(),
+                id: json!(1),
+                result: Some(payload.clone()),
+                error: None,
+            })
+            .expect("encode MCP resource");
+            assert!(
+                encoded.len() < MAX_MCP_CATALOG_RESOURCE_BYTES,
+                "{name} exceeded INV-MCP-CATALOG-RESOURCES < 4,096 B ceiling: {} B",
+                encoded.len()
+            );
+            for retired in RETIRED_STRINGS {
+                assert!(
+                    !encoded.contains(retired),
+                    "{name} contains retired string '{retired}'"
+                );
+            }
+        }
+
+        // Verify exact live catalog counts in discovery descriptions
+        let curated_count = CURATED_MOTIFS.len();
+        let total_count = curated_count + PROSITE_MOTIFS.len();
+        let list_json = serde_json::to_string(&payloads[0].1).expect("list json");
+        assert!(
+            list_json.contains(&format!("{curated_count} curated")),
+            "resources/list must advertise exact {curated_count} curated motifs"
+        );
+        let tmpl_json = serde_json::to_string(&payloads[1].1).expect("templates json");
+        let total_with_comma = format!("{},{:03}", total_count / 1000, total_count % 1000);
+        assert!(
+            tmpl_json.contains(&total_with_comma),
+            "resources/templates/list must advertise exact {total_with_comma} total motifs"
+        );
+
+        // Verify synchronized shared caveats and 22-oracle headline numbers
+        let acc_json = serde_json::to_string(&payloads[4].1).expect("accuracy json");
+        for required in [
+            "Superfamily=0.554",
+            "Family=0.978",
+            "distant Fold=0.118",
+            "MCC=0.879",
+            "4.4% TM1 FPR",
+            "3.4% mTP FPR",
+            "Construct Audit runs de novo 1D HMM",
+            "sprot2503",
+            "MARCOIL-64",
+            "90.9% prec, 93.8% rec, F1=0.923",
+            "95.8% prec, 71.9% rec, F1=0.821, 3.1% FPR",
+            "MCC=0.492, 5.0% oversplit FPR",
+            "30.8% recall",
+            "metal F1=0.804",
+            "disulfides F1=0.897",
+            "MCC=0.827",
+        ] {
+            assert!(
+                acc_json.contains(required),
+                "pvault://guides/scientific-accuracy missing expected metric/caveat '{required}'"
             );
         }
     }
