@@ -220,6 +220,14 @@ impl OrganelleTargetingOutcome {
 }
 
 /// Cohesive input descriptor for [`evaluate_corroborated_organelle_targeting`].
+///
+/// **Coordinate Frame Contract (`INV-4`, `AUDIT-KI-06`)**:
+/// - `structural_model.domains[*].residue_map` is already in **expressed-construct coordinates**
+///   (`0..expressed_residues.len()`) because Stage-4 executes `frame.rebase_stage2_and_stage3`
+///   prior to organelle targeting evaluation.
+/// - Immutable spine tracks (`spine_projection`, `afdb_disorder_track`, and
+///   `secondary_experimental_ref`) remain in **cargo (`eval_chain`) coordinates** and are shifted
+///   by `frame.cargo_offset0()` when translating to/from expressed coordinates.
 pub(crate) struct OrganelleEvalInput<'a> {
     pub(crate) chain_kind: super::EvaluatedChainKind,
     pub(crate) expressed_residues: &'a [Residue],
@@ -465,8 +473,9 @@ fn collect_qualifying_experimental_boundaries(
         for dom in &inp.structural_model.domains {
             let pairs = (0..dom.residue_map.domain_len()).filter_map(|local_q0| {
                 let atom_idx = dom.projection.construct_to_atom_usize(local_q0)?;
-                let cargo_q0 = dom.residue_map.local_to_construct0(local_q0)?;
-                let exp_q0 = cargo_q0.checked_add(offset0)?;
+                // `structural_model.domains[*].residue_map` is already in expressed coordinates
+                // after `frame.rebase_stage2_and_stage3`.
+                let exp_q0 = dom.residue_map.local_to_construct0(local_q0)?;
                 Some((exp_q0, atom_idx))
             });
             if let Some(summary) = summarize_experimental_template_mapping(
@@ -592,16 +601,14 @@ fn count_high_plddt_positions_in_model(
     if !inp.structural_model.domains.is_empty() {
         let mut high_plddt = 0usize;
         for q_exp in overhang_s0..overhang_e0 {
-            let Some(q_cargo) = q_exp.checked_sub(offset0) else {
-                continue;
-            };
             let covered = inp.structural_model.domains.iter().any(|dom| {
                 let PerResidue3dQuality::PredictedPlddt(plddt_slice) = dom.template.quality_track()
                 else {
                     return false;
                 };
+                // `dom.residue_map` is already rebased into expressed coordinates by Stage 4.
                 dom.residue_map
-                    .construct0_to_local(q_cargo)
+                    .construct0_to_local(q_exp)
                     .and_then(|local_q0| dom.projection.construct_to_atom_usize(local_q0))
                     .and_then(|atom_idx| plddt_slice.get(atom_idx).copied())
                     .and_then(decode_predicted_plddt_q)
@@ -1362,7 +1369,7 @@ mod tests {
             "AF-NDOM-F1",
             vec![90u8; n_dom_res.len()],
         ));
-        let model_folded = ChainStructuralModel {
+        let mut model_folded = ChainStructuralModel {
             primary_template: Some(std::sync::Arc::clone(&c_afdb)),
             domains: vec![
                 make_test_projected_domain(&cargo, n_afdb, 0, mts_len),
@@ -1375,6 +1382,7 @@ mod tests {
             ],
             ..ChainStructuralModel::default()
         };
+        model_folded.rebase_construct_positions(frame.cargo_offset0(), expressed.len());
         assert_eq!(
             eval_with(&model_folded, Some(&sec_ref)),
             OrganelleTargetingOutcome::NoneDetected
@@ -1386,7 +1394,7 @@ mod tests {
             "AF-NDOM-DIS",
             vec![40u8; n_dom_res.len()],
         ));
-        let model_dis = ChainStructuralModel {
+        let mut model_dis = ChainStructuralModel {
             primary_template: Some(std::sync::Arc::clone(&c_afdb)),
             domains: vec![
                 make_test_projected_domain(&cargo, n_afdb_dis, 0, mts_len),
@@ -1394,6 +1402,7 @@ mod tests {
             ],
             ..ChainStructuralModel::default()
         };
+        model_dis.rebase_construct_positions(frame.cargo_offset0(), expressed.len());
         assert!(matches!(
             eval_with(&model_dis, Some(&sec_ref)),
             OrganelleTargetingOutcome::Detected {
@@ -1403,7 +1412,7 @@ mod tests {
             } if overhang_span.start_1based() == 21 && overhang_span.end_1based() == 44
         ));
 
-        let model_exp = ChainStructuralModel {
+        let mut model_exp = ChainStructuralModel {
             primary_template: Some(std::sync::Arc::clone(&sec_pdb_p3d)),
             domains: vec![make_test_projected_domain(
                 &cargo,
@@ -1413,6 +1422,7 @@ mod tests {
             )],
             ..ChainStructuralModel::default()
         };
+        model_exp.rebase_construct_positions(frame.cargo_offset0(), expressed.len());
         assert!(matches!(
             eval_with(&model_exp, None),
             OrganelleTargetingOutcome::Detected {

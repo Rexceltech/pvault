@@ -247,21 +247,25 @@ pub(super) fn filter_non_poly_unknown_holo_hits<'a>(
     Cow::Owned(filtered)
 }
 
-struct VerifiedPrecomputedProjection {
-    rank_key: TemplateRankKey,
+struct ProjectedPromotionEval {
+    rank_key: Option<TemplateRankKey>,
     projection: AtomConstructProjection,
     aligned_pairs: usize,
     pct_id_1d: u8,
 }
 
-/// Single-pass construct-to-template Gotoh projection that enforces the construct homology floor
-/// (`>= 50%` coverage, `>= 40%` 1D identity) and computes the exact [`TemplateRankKey`] without
-/// executing a duplicate alignment (`INV-3D-TEMPLATE-TIER-RANK-1`).
-fn evaluate_verified_precomputed_projection(
+/// Single-pass construct-to-template Gotoh projection returning the projection and identity/coverage
+/// stats alongside `rank_key: Some(...)` iff the primary construct homology floor (`>= 50%`
+/// coverage, `>= 40%` 1D identity) is met (`INV-3D-TEMPLATE-TIER-RANK-1`, `AUDIT-KI-06`).
+///
+/// Retaining the projection when `rank_key` is `None` lets `promote_best_experimental_candidate`
+/// cache qualifying sub-50%-coverage mature PDB templates (`>= 80%` ID, `>= 40` aligned pairs)
+/// without duplicate decoding or blacklisting them in `decoded_exp_cids`.
+fn project_precomputed_for_promotion(
     p3d_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
     sp_cleavage_pos: usize,
-) -> Option<VerifiedPrecomputedProjection> {
+) -> Option<ProjectedPromotionEval> {
     if is_unmodeled_or_low_complexity_p3d_template(p3d_ctx) {
         return None;
     }
@@ -271,21 +275,22 @@ fn evaluate_verified_precomputed_projection(
         construct_residues,
         sp_cleavage_pos,
     );
-    if !cov.meets_construct_homology(construct_residues.len()) {
-        return None;
-    }
-    let is_exp = p3d_ctx
-        .resolved_3d
-        .structure_source
-        .is_some_and(StructureSource::is_experimental);
-    let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, p3d_ctx.atoms0.len());
-    let rank_key = TemplateRankKey::from_precomputed_3d(
-        p3d_ctx,
-        cov.pct_id_1d,
-        cov.effective_cov_pct(is_exp),
-        cov_target_pct,
-    );
-    Some(VerifiedPrecomputedProjection {
+    let rank_key = cov
+        .meets_construct_homology(construct_residues.len())
+        .then(|| {
+            let is_exp = p3d_ctx
+                .resolved_3d
+                .structure_source
+                .is_some_and(StructureSource::is_experimental);
+            let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, p3d_ctx.atoms0.len());
+            TemplateRankKey::from_precomputed_3d(
+                p3d_ctx,
+                cov.pct_id_1d,
+                cov.effective_cov_pct(is_exp),
+                cov_target_pct,
+            )
+        });
+    Some(ProjectedPromotionEval {
         rank_key,
         projection: proj,
         aligned_pairs: cov.aligned_pairs,
@@ -298,8 +303,8 @@ fn evaluate_verified_precomputed_rank_key(
     construct_residues: &[Residue],
     sp_cleavage_pos: usize,
 ) -> Option<TemplateRankKey> {
-    evaluate_verified_precomputed_projection(p3d_ctx, construct_residues, sp_cleavage_pos)
-        .map(|v| v.rank_key)
+    project_precomputed_for_promotion(p3d_ctx, construct_residues, sp_cleavage_pos)
+        .and_then(|v| v.rank_key)
 }
 
 /// Mature-coverage-first total-order rank key for secondary experimental PDB corroboration
@@ -861,12 +866,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let Some(loaded) = self.load_p3d_chain_as_precomputed(cand.cid) else {
                 continue;
             };
-            let Some(verified) =
-                evaluate_verified_precomputed_projection(&loaded, residues, sp_cleavage_pos)
+            let Some(eval) = project_precomputed_for_promotion(&loaded, residues, sp_cleavage_pos)
             else {
                 continue;
             };
-            if state.best_key.is_none_or(|bk| verified.rank_key < bk) {
+            if let Some(rank_key) = eval.rank_key
+                && state.best_key.is_none_or(|bk| rank_key < bk)
+            {
                 if state.cached_predicted.is_none()
                     && state.best_primary.as_ref().is_some_and(|prev| {
                         !prev
@@ -878,22 +884,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     state.cached_predicted = state.best_primary.take();
                 }
                 state.best_primary = Some(loaded);
-                state.best_key = Some(verified.rank_key);
+                state.best_key = Some(rank_key);
             } else if loaded
                 .resolved_3d
                 .structure_source
                 .is_some_and(StructureSource::is_experimental)
-                && verified.pct_id_1d >= MIN_EXP_3D_CORROB_PCT_ID
-                && verified.aligned_pairs >= MIN_EXP_3D_CORROB_ALIGNED_PAIRS
+                && eval.pct_id_1d >= MIN_EXP_3D_CORROB_PCT_ID
+                && eval.aligned_pairs >= MIN_EXP_3D_CORROB_ALIGNED_PAIRS
                 && let Some(ref view) = p3d_view
             {
                 let res_key = SecondaryExpRankKey::canonical_res_centi_a(view, cand.cid);
-                let sec_key = SecondaryExpRankKey::new(
-                    verified.aligned_pairs,
-                    verified.pct_id_1d,
-                    res_key,
-                    cand.cid,
-                );
+                let sec_key =
+                    SecondaryExpRankKey::new(eval.aligned_pairs, eval.pct_id_1d, res_key, cand.cid);
                 if state
                     .cached_secondary_exp
                     .as_ref()
@@ -903,7 +905,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         sec_key,
                         SecondaryExperimentalRef {
                             p3d: std::sync::Arc::new(loaded),
-                            projection: verified.projection,
+                            projection: eval.projection,
                         },
                     ));
                 }
