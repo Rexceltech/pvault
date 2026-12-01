@@ -4118,19 +4118,18 @@ fn wave0_clade_unaligned_mismatch_and_cropped_low_diversity() {
         "unaligned",
     );
 
-    // 2. Cropped low-diversity preserves reconciled cluster_homologs & forces fitness abstention
-    let mut low_div = CladeEvalOutcome::from_alignment(
+    // 2. Cropped low-diversity preserves cluster_homologs & forces fitness abstention
+    let low_div = CladeEvalOutcome::from_alignment(
         CladeAlignmentStats {
             aligned_cols: 40,
             aligned_pct_id: 97.5,
-            cluster_homologs: 3,
+            cluster_homologs: 23,
             aligned_homologs: 3,
             aligned_neff: 1.0,
         },
         vec![fake_viol],
     );
     let rec_fit = low_div.reconcile_msa_fitness(FitnessEvalOutcome::NotApplicable);
-    low_div.reconcile_vault_homolog_count(23);
     assert!(matches!(
         low_div,
         CladeEvalOutcome::Audited {
@@ -4155,14 +4154,14 @@ fn wave0_clade_unaligned_mismatch_and_cropped_low_diversity() {
 
 #[test]
 fn wave0_shallow_homolog_reconciliation_and_low_coverage_fitness() {
-    // 3. Shallow homolog reconciliation + AbstainedLowCoverage rendering
+    // 3. Shallow homolog reporting + AbstainedLowCoverage rendering
     let seq = parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
     let ch_clean = make_minimal_chain_dto(&seq);
-    let mut shallow = CladeEvalOutcome::from_alignment(
+    let shallow = CladeEvalOutcome::from_alignment(
         CladeAlignmentStats {
             aligned_cols: 21,
             aligned_pct_id: 100.0,
-            cluster_homologs: 1,
+            cluster_homologs: 23,
             aligned_homologs: 1,
             aligned_neff: 1.0,
         },
@@ -4173,7 +4172,6 @@ fn wave0_shallow_homolog_reconciliation_and_low_coverage_fitness() {
         aligned_pct_id: 100.0,
         reason: crate::chain_eval::ShallowCladeReason::SingletonOrLowNeff,
     });
-    shallow.reconcile_vault_homolog_count(23);
     let d_sh = TestDiagFixtureSpec::new(&ch_clean)
         .vault_name(Some("uniref30_2601"))
         .post_sp_cys(0)
@@ -6664,4 +6662,751 @@ fn p2_3b_multimer_compartment_conflict_preserves_clean_cytosolic_chain_status() 
         );
     }
     assert_coherent(&rep, "p2-3b 15 cyto + 1 secreted compartment conflict");
+}
+
+#[test]
+fn wave3c_part1_homolog_count_neff_parity_excludes_supplemental_cluster_hits() {
+    use std::fmt::Write as _;
+
+    // INV-W3C-HOMOLOG-NEFF-PARITY-1: `chain.homolog_count` derives strictly from the evaluated
+    // primary clade/MSA set that produced `chain.neff`, never summing supplemental `cluster_hits`,
+    // while `paired_species_count` still reads `cluster_hits` untouched.
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEK";
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID PrimaryFamA\n");
+    for idx in 0..3u32 {
+        let mut s = seq_a.as_bytes().to_vec();
+        if idx > 0 {
+            s[idx as usize] = if s[idx as usize] == b'A' { b'G' } else { b'A' };
+        }
+        let s_str = std::str::from_utf8(&s).expect("ascii");
+        let _ = writeln!(
+            sto,
+            "#=GS PA_{idx} DE TaxID={}\nPA_{idx} {s_str}",
+            562 + idx
+        );
+    }
+    sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID SuppFamA\n");
+    for idx in 0..12u32 {
+        let mut s = seq_a.as_bytes().to_vec();
+        s[5 + (idx as usize % 20)] = b'V';
+        s[30 + (idx as usize % 20)] = b'L';
+        let s_str = std::str::from_utf8(&s).expect("ascii");
+        let _ = writeln!(
+            sto,
+            "#=GS SA_{idx} DE TaxID={}\nSA_{idx} {s_str}",
+            700 + idx
+        );
+    }
+    sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID PartnerFamB\n");
+    for idx in 0..3u32 {
+        let mut s = seq_b.as_bytes().to_vec();
+        if idx > 0 {
+            s[idx as usize] = if s[idx as usize] == b'A' { b'G' } else { b'A' };
+        }
+        let s_str = std::str::from_utf8(&s).expect("ascii");
+        let _ = writeln!(
+            sto,
+            "#=GS PB_{idx} DE TaxID={}\nPB_{idx} {s_str}",
+            562 + idx
+        );
+    }
+    sto.push_str("//\n");
+
+    let h = open_sto_vault(&sto);
+    // Direct helper check: primary clade has 3 seqs (NOT 3 + 12 = 15)
+    let (cnt_clade, neff_clade) = crate::AuditSvc(&h.service).compute_chain_homolog_count_and_neff(
+        None,
+        Some(ClusterId::ZERO),
+        Some(2.4),
+        Some(3),
+        None,
+    );
+    assert_eq!((cnt_clade, neff_clade), (3, 2.4));
+
+    // Fallback when primary_clade_total_seqs is None -> reads cluster_meta(primary_cid) only
+    let (cnt_meta, _) = crate::AuditSvc(&h.service).compute_chain_homolog_count_and_neff(
+        None,
+        Some(ClusterId::ZERO),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(cnt_meta, 3);
+
+    // End-to-end 2-chain audit: chain 1 must NOT sum SuppFamA (12 seqs) into homolog_count,
+    // while paired_species_count across TaxID 562..564 stays intact.
+    let rep = audit_fasta(&h.service, &format!(">ChainA\n{seq_a}\n>ChainB\n{seq_b}\n"));
+    assert_eq!(rep.chains[0].homolog_count, 3);
+    assert!(rep.paired_species_count >= 1);
+    assert_coherent(&rep, "wave3c part1 homolog neff parity");
+}
+
+fn wave3c_sample_4_chains() -> [ParsedFastaChain; 4] {
+    let mk_pc = |id, h: &str, s: &str| ParsedFastaChain {
+        chain_id: id,
+        header: h.to_owned(),
+        raw_header: h.to_owned(),
+        residues: parse_res(s),
+        termini: SequenceTermini::BOTH_INTACT,
+    };
+    [
+        mk_pc(
+            0,
+            "C1",
+            "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK",
+        ),
+        mk_pc(
+            1,
+            "C2",
+            "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGST",
+        ),
+        mk_pc(
+            2,
+            "C3",
+            "VHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKV",
+        ),
+        mk_pc(
+            3,
+            "C4",
+            "VLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGK",
+        ),
+    ]
+}
+
+fn wave3c_pdb_hit(
+    cid: u32,
+    acc: &str,
+    pid: u8,
+    cov_q: u8,
+    cov_t: u8,
+    tm: f32,
+    res: Option<f32>,
+) -> P3dStructuralSearchHitDto {
+    P3dStructuralSearchHitDto {
+        chain_id: cid,
+        accession: acc.to_owned(),
+        secondary_accession: Some(acc.to_owned()),
+        resolution_angstroms: res,
+        pct_id_1d: pid,
+        pct_id_3di: pid,
+        cov_query: cov_q,
+        cov_target: cov_t,
+        tm_score: tm,
+        ..make_pdb_hit(cid, acc, 60)
+    }
+}
+
+#[test]
+fn wave3c_part2_assembly_ranking_resolution_bidir_and_subset_diverse_wire_cap() {
+    let chains = wave3c_sample_4_chains();
+    let mk_h = wave3c_pdb_hit;
+
+    // 1. NMR (resolution = None -> u16::MAX) loses to 1.50 A X-ray at equal ID/cov/TM
+    let mut csr_res = ChainStructuralHitCsr::with_chain_capacity(2);
+    csr_res.push_chain_hits(vec![
+        mk_h(1, "1NMR_A", 95, 95, 95, 0.90, None),
+        mk_h(3, "2XRY_A", 95, 95, 95, 0.90, Some(1.50)),
+    ]);
+    csr_res.push_chain_hits(vec![
+        mk_h(2, "1NMR_B", 95, 95, 95, 0.90, None),
+        mk_h(4, "2XRY_B", 95, 95, 95, 0.90, Some(1.50)),
+    ]);
+    let ev_res =
+        AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains[..2], &csr_res, None);
+    let res_ids: Vec<&str> = ev_res
+        .shared_pdb_assemblies
+        .iter()
+        .map(|a| a.pdb_id.as_str())
+        .collect();
+    assert_eq!(res_ids, vec!["2XRY", "1NMR"]);
+
+    // 2. Bidirectional cov_target >= 70 blocks fusion chimera 4WTV (cov_t=42) from exact-solved tier
+    let mut csr_bidir = ChainStructuralHitCsr::with_chain_capacity(2);
+    csr_bidir.push_chain_hits(vec![
+        mk_h(1, "4WTV_A", 99, 100, 42, 0.96, Some(1.60)),
+        mk_h(3, "3FI5_A", 95, 95, 100, 0.91, Some(2.10)),
+    ]);
+    csr_bidir.push_chain_hits(vec![
+        mk_h(2, "4WTV_B", 99, 100, 100, 0.96, Some(1.60)),
+        mk_h(4, "3FI5_B", 95, 95, 100, 0.91, Some(2.10)),
+    ]);
+    let ev_bidir =
+        AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains[..2], &csr_bidir, None);
+    assert_eq!(ev_bidir.shared_pdb_assemblies[0].pdb_id, "3FI5");
+
+    // 3. 1BZ1 (100% ID) beats 4YU3 (87% ID) without direct_asu_mapped_chains
+    let mut csr_hb = ChainStructuralHitCsr::with_chain_capacity(2);
+    csr_hb.push_chain_hits(vec![
+        mk_h(1, "4YU3_A", 87, 100, 100, 0.99, Some(1.50)),
+        mk_h(3, "1BZ1_A", 100, 100, 100, 0.98, Some(1.80)),
+    ]);
+    csr_hb.push_chain_hits(vec![
+        mk_h(2, "4YU3_B", 87, 100, 100, 0.99, Some(1.50)),
+        mk_h(4, "1BZ1_B", 100, 100, 100, 0.98, Some(1.80)),
+    ]);
+    let ev_hb =
+        AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains[..2], &csr_hb, None);
+    assert_eq!(ev_hb.shared_pdb_assemblies[0].pdb_id, "1BZ1");
+}
+
+#[test]
+fn wave3c_part2_subset_diverse_wire_cap_and_permutation_invariance() {
+    let chains = wave3c_sample_4_chains();
+    let mk_h = wave3c_pdb_hit;
+
+    // AMPK/SnRK1 scenario: 10 full-length {2, 4} complexes (7MYJ, 8BIK, ...) outrank {3, 4}
+    // fragment 5UFU (51% cov, TM=0.622, 3.45 A), yet internal list stays untruncated (> 8) AND
+    // subset-diverse wire top-8 preserves 5UFU alongside 7MYJ & 8BIK!
+    let mut c2_hits = vec![
+        mk_h(10, "7MYJ_A", 55, 88, 88, 0.635, Some(2.95)),
+        mk_h(12, "8BIK_A", 54, 86, 86, 0.629, Some(2.50)),
+    ];
+    let mut c4_hits = vec![
+        mk_h(11, "7MYJ_B", 55, 88, 88, 0.635, Some(2.95)),
+        mk_h(13, "8BIK_B", 54, 86, 86, 0.629, Some(2.50)),
+    ];
+    for k in 0..8u32 {
+        let stem = format!("4ZH{k}");
+        let res = Some(2.60 + f32::from(u8::try_from(k).expect("k")) * 0.05);
+        c2_hits.push(mk_h(
+            20 + 2 * k,
+            &format!("{stem}_A"),
+            53,
+            85,
+            85,
+            0.628,
+            res,
+        ));
+        c4_hits.push(mk_h(
+            21 + 2 * k,
+            &format!("{stem}_B"),
+            53,
+            85,
+            85,
+            0.628,
+            res,
+        ));
+    }
+    let c3_hits = vec![mk_h(50, "5UFU_A", 65, 51, 80, 0.622, Some(3.45))];
+    c4_hits.push(mk_h(51, "5UFU_B", 65, 51, 80, 0.622, Some(3.45)));
+
+    let mut csr_ampk = ChainStructuralHitCsr::with_chain_capacity(4);
+    csr_ampk.push_chain_hits(Vec::new());
+    csr_ampk.push_chain_hits(c2_hits.clone());
+    csr_ampk.push_chain_hits(c3_hits.clone());
+    csr_ampk.push_chain_hits(c4_hits.clone());
+    let ev_ampk =
+        AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains, &csr_ampk, None);
+    // Internal list is untruncated (11 assemblies)
+    assert_eq!(ev_ampk.shared_pdb_assemblies.len(), 11);
+    assert_eq!(ev_ampk.shared_pdb_assemblies[0].pdb_id, "7MYJ");
+    assert_eq!(ev_ampk.shared_pdb_assemblies[1].pdb_id, "8BIK");
+    assert_eq!(ev_ampk.shared_pdb_assemblies[10].pdb_id, "5UFU");
+
+    // Subset-diverse wire top-8 keeps 7MYJ at rank 0 AND retains 5UFU (subset {3, 4})!
+    let wire = crate::multimer::select_subset_diverse_wire_assemblies(
+        ev_ampk.shared_pdb_assemblies.clone(),
+        crate::multimer::MAX_WIRE_SHARED_PDB_ASSEMBLIES,
+    );
+    assert_eq!(wire.len(), 8);
+    assert_eq!(wire[0].pdb_id, "7MYJ");
+    assert_eq!(wire[1].pdb_id, "8BIK");
+    assert!(
+        wire.iter().any(|a| a.pdb_id == "5UFU"),
+        "subset-diverse wire top-8 must retain 5UFU for subset {{3, 4}}: {:?}",
+        wire.iter().map(|a| &a.pdb_id).collect::<Vec<_>>()
+    );
+
+    // Permutation invariance: reversing chain order preserves exact PDB ranking order
+    let rev_chains: Vec<ParsedFastaChain> = chains.iter().rev().cloned().collect();
+    let mut csr_rev = ChainStructuralHitCsr::with_chain_capacity(4);
+    csr_rev.push_chain_hits(c4_hits);
+    csr_rev.push_chain_hits(c3_hits);
+    csr_rev.push_chain_hits(c2_hits);
+    csr_rev.push_chain_hits(Vec::new());
+    let ev_rev =
+        AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&rev_chains, &csr_rev, None);
+    let ids_fwd: Vec<&str> = ev_ampk
+        .shared_pdb_assemblies
+        .iter()
+        .map(|a| a.pdb_id.as_str())
+        .collect();
+    let ids_rev: Vec<&str> = ev_rev
+        .shared_pdb_assemblies
+        .iter()
+        .map(|a| a.pdb_id.as_str())
+        .collect();
+    assert_eq!(ids_fwd, ids_rev);
+}
+
+#[test]
+fn wave3c_part2_interfaces_authority_order_and_rank_beyond_8_contact_masking() {
+    // 1. Authority-preserving order: exact >=80%-ID 95%-cov co-complex precedes <80%-ID 100%-cov homolog
+    let mk_asm = |pdb_id: &str, q1: u32, q2: u32, pid: u8, cov: u8| SharedPdbAssemblyDto {
+        pdb_id: pdb_id.to_owned(),
+        subunit_mappings: vec![
+            PdbSubunitMappingDto {
+                query_chain_id: q1,
+                pdb_chain: "A".to_owned(),
+                template_accession: format!("{pdb_id}_A"),
+                pct_id_1d: pid,
+                cov_query: cov,
+                tm_score: 0.90,
+            },
+            PdbSubunitMappingDto {
+                query_chain_id: q2,
+                pdb_chain: "B".to_owned(),
+                template_accession: format!("{pdb_id}_B"),
+                pct_id_1d: pid,
+                cov_query: cov,
+                tm_score: 0.90,
+            },
+        ],
+        max_pct_id_1d: pid,
+        max_cov_query: cov,
+        max_tm_score: 0.90,
+    };
+    let asms = vec![
+        mk_asm("1HOM", 1, 2, 35, 100),
+        mk_asm("2EXA", 1, 2, 100, 95),
+        mk_asm("3EXF", 1, 2, 100, 100),
+    ];
+    let ord = crate::chain_eval::order_shared_assemblies_for_interface_projection(&asms);
+    assert_eq!(
+        ord,
+        vec![2, 1, 0],
+        "3EXF (100% ID/100% cov) > 2EXA (100% ID/95% cov) > 1HOM (35% ID/100% cov)"
+    );
+
+    // 2. End-to-end 3-chain .p3d test: 9 assemblies cover {1, 2} (ranks 0..9) and 1 assembly at
+    // rank 9 (> 8) covers {2, 3} with physical 3D contacts -> interfaces.rs MUST see rank 9 and
+    // set `has_shared_3d_co_complex = true` on chain 3 (preventing inter-chain SURFACE_3D_SKIPPED
+    // under Secreted intent) while wire DTO still emits subset-diverse top-8 containing 9BC0!
+    let seq1 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let seq2 = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTI";
+    let seq3 = "VHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKVKAHGKKVLCAFS";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID F1\nP1 {seq1}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID F2\nP2 {seq2}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID F3\nP3 {seq3}\n//\n"
+    );
+    let mut specs = Vec::new();
+    for k in 0..9u8 {
+        let res = 1.50 + f32::from(k) * 0.05;
+        let pdb = format!("1AB{k}");
+        specs.push(
+            TestP3dChainSpec::new(&format!("{pdb}_A"), seq1)
+                .resolution(res)
+                .build(),
+        );
+        specs.push(
+            TestP3dChainSpec::new(&format!("{pdb}_B"), seq2)
+                .resolution(res)
+                .build(),
+        );
+    }
+    // Rank 9 assembly covering {2, 3} with lower resolution (3.50 A) so it sorts past rank 8
+    specs.push(
+        TestP3dChainSpec::new("9BC0_A", seq2)
+            .resolution(3.50)
+            .build(),
+    );
+    specs.push(
+        TestP3dChainSpec::new("9BC0_B", seq3)
+            .resolution(3.50)
+            .build(),
+    );
+    let h = open_sto_p3d_vault_unwarmed(&sto, specs);
+    let fasta = format!(">C1\n{seq1}\n>C2\n{seq2}\n>C3\n{seq3}\n");
+    let mut q = ConstructAuditQuery::new(&fasta);
+    q.intent = ConstructCompartmentIntent::Secreted;
+    let rep = h.service.audit_construct(&q).expect("audit");
+    assert_eq!(rep.shared_pdb_assemblies.len(), 8);
+    assert!(
+        rep.shared_pdb_assemblies.iter().any(|a| a.pdb_id == "9BC0"),
+        "subset-diverse wire top-8 must retain rank-9 9BC0 covering {{2, 3}}: {:?}",
+        rep.shared_pdb_assemblies
+            .iter()
+            .map(|a| &a.pdb_id)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !rep.checks.skipped.iter().any(|s| {
+            s.code == AuditSkippedCode::Surface3dSkipped
+                && s.chain_id == Some(3)
+                && s.reason
+                    .starts_with("Inter-chain 3D disulfide check skipped")
+        }),
+        "interfaces.rs must process rank-9 9BC0 beyond wire cap so chain 3 is co-complex evaluated: {:?}",
+        rep.checks.skipped
+    );
+    assert_coherent(&rep, "wave3c part2 rank > 8 interface + subset-diverse");
+}
+
+#[test]
+fn wave3c_part2_interfaces_hard_decode_ceiling_under_abundant_high_id_assemblies() {
+    // INV-W3C-SHARED-PDB-RANK-2: even with 24 high-identity (>=80%) shared PDB assemblies and an
+    // unmarked buried Cys, `mark_solved_assembly_interchain_3d_interfaces` strictly bounds all
+    // decode attempts (Pass A + Pass B disulfide_only + non-contacting) to <= 16 (and <= 2 primary
+    // + <= 4 disulfide_only = 6 for a single covered subset).
+    let seq1 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKCLPDAAFEVVHS";
+    let seq2 = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTI";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID F1\nP1 {seq1}\n//\n# STOCKHOLM 1.0\n#=GF ID F2\nP2 {seq2}\n//\n"
+    );
+    let mut specs = Vec::new();
+    let mut asms = Vec::new();
+    let mut resolved_chains = std::collections::BTreeMap::new();
+    let mk_map = |qid: u32, ch: &str, pdb: &str| PdbSubunitMappingDto {
+        query_chain_id: qid,
+        pdb_chain: ch.to_owned(),
+        template_accession: format!("{pdb}_{ch}"),
+        pct_id_1d: 100,
+        cov_query: 100,
+        tm_score: 0.99,
+    };
+    for k in 0..24u32 {
+        let pdb = format!("5A{k:02}");
+        for (idx, (ch, seq)) in [("A", seq1), ("B", seq2)].into_iter().enumerate() {
+            specs.push(
+                TestP3dChainSpec::new(&format!("{pdb}_{ch}"), seq)
+                    .resolution(1.6)
+                    .build(),
+            );
+            let cid = pvault_core::types::P3dChainId::new(2 * k + u32::try_from(idx).expect("idx"))
+                .expect("cid");
+            resolved_chains.insert(
+                (pdb.clone(), ch.to_owned()),
+                crate::sibling_assembly::ResolvedAssemblyChain::stored(cid),
+            );
+        }
+        asms.push(SharedPdbAssemblyDto {
+            pdb_id: pdb.clone(),
+            subunit_mappings: vec![mk_map(1, "A", &pdb), mk_map(2, "B", &pdb)],
+            max_pct_id_1d: 100,
+            max_cov_query: 100,
+            max_tm_score: 0.99,
+        });
+    }
+    let h = open_sto_p3d_vault_unwarmed(&sto, specs);
+    let mk_pc = |id: u16, name: &str, seq: &str| ParsedFastaChain {
+        chain_id: id,
+        header: name.to_owned(),
+        raw_header: name.to_owned(),
+        residues: parse_res(seq),
+        termini: SequenceTermini::BOTH_INTACT,
+    };
+    let (pc1, pc2) = (mk_pc(1, "C1", seq1), mk_pc(2, "C2", seq2));
+    let prepared = [
+        crate::chain_eval::PreparedChainState::from_raw_full(pc1.clone()),
+        crate::chain_eval::PreparedChainState::from_raw_full(pc2.clone()),
+    ];
+    let partition =
+        crate::sibling_assembly::SequenceEquivalencePartition::from_parsed_chains(&[pc1, pc2]);
+    let mut spines = [
+        crate::chain_eval::PrecomputedChainSpine::empty_short_circuit(seq1.len()),
+        crate::chain_eval::PrecomputedChainSpine::empty_short_circuit(seq2.len()),
+    ];
+    let mut p3d_cache = std::collections::BTreeMap::new();
+    let empty_hits = ChainStructuralHitCsr::with_chain_capacity(2);
+    let asm_input = crate::chain_eval::AssemblyInterfaceMaskInput {
+        prepared: &prepared,
+        novelty_status: ConstructNoveltyStatus::AlreadySolved,
+        shared_pdb_assemblies: &asms,
+        resolved_assembly_chains: &resolved_chains,
+        partition: &partition,
+        per_chain_hits: &empty_hits,
+        template_catalog: None,
+    };
+    let attempts = crate::AuditSvc(&h.service).mark_solved_assembly_interchain_3d_interfaces(
+        &asm_input,
+        &mut spines,
+        &mut p3d_cache,
+    );
+    assert!(
+        attempts <= 6 && p3d_cache.len() <= 12,
+        "single-subset decode attempts must stay <= 6 (2 primary + 4 disulfide_only), got attempts={attempts}, cache={}",
+        p3d_cache.len()
+    );
+    assert!(spines[0].has_shared_3d_co_complex && spines[1].has_shared_3d_co_complex);
+}
+
+#[test]
+fn wave3c_part3_hygiene_cofactor_clade_idr_cytosolic_and_organelle_rollup() {
+    // Item 1: Geometry3d cofactors NEVER print "1D motif/Pfam"; Motif1d retains it; mixed works
+    let mut sink_geo = DiagnosticSink::new();
+    let geo_only = vec![CofactorAnnotationDto::new(
+        "Zn2+ / structural metal",
+        CofactorClass::ProstheticMetalOrRedox,
+        CofactorProvenance::Geometry3d,
+        false,
+    )];
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+        &geo_only,
+        pvault_core::biophysics::EffectiveExpressionHost::EColi,
+        &mut sink_geo,
+    );
+    let d_geo = sink_geo.into_emissions();
+    let geo_msg = &d_geo
+        .iter()
+        .find_map(|e| {
+            e.as_issue()
+                .filter(|i| i.code == AuditIssueCode::CofactorSupplementationHint)
+        })
+        .expect("geo")
+        .message;
+    assert!(
+        geo_msg.contains("3D-geometry-inferred") && !geo_msg.contains("1D motif/Pfam"),
+        "got: {geo_msg}"
+    );
+
+    let mut sink_mix = DiagnosticSink::new();
+    let mix = vec![
+        CofactorAnnotationDto::new(
+            "HEM",
+            CofactorClass::ProstheticMetalOrRedox,
+            CofactorProvenance::PdbHolo,
+            true,
+        ),
+        CofactorAnnotationDto::new(
+            "Zn2+ / structural metal",
+            CofactorClass::ProstheticMetalOrRedox,
+            CofactorProvenance::Geometry3d,
+            false,
+        ),
+        CofactorAnnotationDto::new(
+            "Cu2+ motif",
+            CofactorClass::ProstheticMetalOrRedox,
+            CofactorProvenance::Motif1d,
+            false,
+        ),
+    ];
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+        &mix,
+        pvault_core::biophysics::EffectiveExpressionHost::EColi,
+        &mut sink_mix,
+    );
+    let d_mix = sink_mix.into_emissions();
+    let mix_msg = &d_mix
+        .iter()
+        .find_map(|e| {
+            e.as_issue()
+                .filter(|i| i.code == AuditIssueCode::CofactorSupplementationHint)
+        })
+        .expect("mix")
+        .message;
+    assert!(
+        mix_msg.contains("HEM")
+            && mix_msg.contains("3D-geometry-inferred apo candidate(s): Zn2+ / structural metal")
+            && mix_msg.contains("additional unverified 1D candidate(s): Cu2+ motif"),
+        "got: {mix_msg}"
+    );
+
+    // Item 2: FLZ13-like Audited clade (0 violations, < 60% target-core coverage or < 30% id)
+    // emits CLADE_CONSERVATION_SKIPPED (never silent neither-pass-nor-skip).
+}
+
+#[test]
+fn wave3c_part3_hygiene_clade_accounting_and_full_3d_idr_prose() {
+    let seq150 = parse_res(&"MKTAYIAKQRQISFVKSHFSRQLEERLGLI".repeat(5));
+    let ch150 = make_minimal_chain_dto(&seq150);
+    for (aligned_cols, aligned_pct_id, expected_substr) in
+        [(50u16, 72.0f32, "50/150 aa"), (120u16, 25.0f32, "25.0%")]
+    {
+        let diags = TestDiagFixtureSpec::new(&ch150)
+            .clade(CladeEvalOutcome::Audited {
+                cluster_homologs: 40,
+                aligned_homologs: 40,
+                aligned_cols,
+                neff: 12.0,
+                aligned_pct_id,
+                aligned_span: None,
+                unaudited_segments: Vec::new(),
+                violations: Vec::new(),
+            })
+            .emit();
+        assert_no_code(&diags, AuditPassCode::CladeConservationPass, "flz13");
+        let skip = find_code(&diags, AuditSkippedCode::CladeConservationSkipped).expect("skip");
+        assert!(
+            skip.message.contains(expected_substr),
+            "got: {}",
+            skip.message
+        );
+    }
+
+    // Item 3: Fallback1d LONG_DISORDERED_SEGMENT on 100%-covered 3D chain does NOT say
+    // "3D-unobserved" or "run AlphaFold", while unmodeled chain retains "3D-unobserved".
+    let seq80 = parse_res(&"A".repeat(80));
+    let mut crop80 = compute_soluble_core_crop(PolypeptideSlice::full_length(&seq80));
+    let mut idr = topo_span(TopologySpanKind::LowComplexityIdr, 1, 60, 1.5);
+    idr.provenance = Some(DisorderSpanProvenance::Fallback1d);
+    crop80.topology_spans = vec![idr];
+    let mut ch_afdb = make_minimal_chain_dto(&seq80);
+    ch_afdb.longest_idr = 60;
+    ch_afdb.soluble_core_crop = Some(crop80.clone());
+    ch_afdb.surface_audit = Some(ChainSurfaceAuditDto {
+        template_coverage_pct: Some(100),
+        template_source: Some(StructureSource::AlphaFold3),
+        ..ChainSurfaceAuditDto::default()
+    });
+    let d_afdb = TestDiagFixtureSpec::new(&ch_afdb).emit();
+    let msg_afdb = &find_code(&d_afdb, AuditIssueCode::LongDisorderedSegment)
+        .expect("idr afdb")
+        .message;
+    assert!(
+        msg_afdb.contains("Moderate-confidence") && !msg_afdb.contains("3D-unobserved"),
+        "got: {msg_afdb}"
+    );
+    ch_afdb.surface_audit = None;
+    let d_no3d = TestDiagFixtureSpec::new(&ch_afdb).emit();
+    let msg_no3d = &find_code(&d_no3d, AuditIssueCode::LongDisorderedSegment)
+        .expect("idr no3d")
+        .message;
+    assert!(msg_no3d.contains("3D-unobserved"), "got: {msg_no3d}");
+}
+
+#[test]
+fn wave3c_part3_hygiene_cytosolic_surface_and_organelle_rollup() {
+    let seq80 = parse_res(&"A".repeat(80));
+
+    // Item 4: Cytosolic intracellular multimer chain lacking co-complex emits SURFACE_3D_AND_CYS_PASS,
+    // while Secreted intent or Cytosolic chain with SECRETED/SP/Ig provenance still emits SURFACE_3D_SKIPPED.
+    let mut ch_surf = make_minimal_chain_dto(&seq80);
+    let clean_surf = ChainSurfaceAuditDto {
+        template_coverage_pct: Some(100),
+        folded_surface_residues_count: 60,
+        ..ChainSurfaceAuditDto::default()
+    };
+    ch_surf.surface_audit = Some(clean_surf.clone());
+    let eval_cyto = SurfaceCysEval::from_surface_audit_with_coverage(
+        Some(&clean_surf),
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+        crate::chain_eval::InterchainDisulfideCoverage::MultimerNoCoComplexTemplate,
+    );
+    let d_cyto_pass = TestDiagFixtureSpec::new(&ch_surf)
+        .intent(ConstructCompartmentIntent::Cytosolic)
+        .surface_cys(eval_cyto.clone())
+        .stoichiometry(ComplexStoichiometryKind::Heteromer)
+        .emit();
+    assert_has_code(
+        &d_cyto_pass,
+        AuditPassCode::Surface3dAndCysPass,
+        "cyto pass",
+    );
+    assert_no_code(
+        &d_cyto_pass,
+        AuditSkippedCode::Surface3dSkipped,
+        "cyto no skip",
+    );
+
+    let sec_origin_bio = ChainBiologyClass {
+        compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::from_hint_strings(&[
+            "Secreted".to_owned(),
+        ]),
+        ..ChainBiologyClass::default()
+    };
+    let d_cyto_sec_origin = TestDiagFixtureSpec::new(&ch_surf)
+        .intent(ConstructCompartmentIntent::Cytosolic)
+        .biology(sec_origin_bio)
+        .surface_cys(eval_cyto)
+        .stoichiometry(ComplexStoichiometryKind::Heteromer)
+        .emit();
+    assert_has_code(
+        &d_cyto_sec_origin,
+        AuditSkippedCode::Surface3dSkipped,
+        "cyto secreted-origin still skipped",
+    );
+
+    let eval_sec = SurfaceCysEval::from_surface_audit_with_coverage(
+        Some(&clean_surf),
+        ConstructCompartmentIntent::Secreted,
+        &[],
+        crate::chain_eval::InterchainDisulfideCoverage::MultimerNoCoComplexTemplate,
+    );
+    let d_sec_skip = TestDiagFixtureSpec::new(&ch_surf)
+        .intent(ConstructCompartmentIntent::Secreted)
+        .surface_cys(eval_sec)
+        .stoichiometry(ComplexStoichiometryKind::Heteromer)
+        .emit();
+    assert_has_code(
+        &d_sec_skip,
+        AuditSkippedCode::Surface3dSkipped,
+        "secreted skip",
+    );
+}
+
+#[test]
+fn wave3c_part3_hygiene_organelle_targeting_skipped_rollup() {
+    // Item 5: ORGANELLE_TARGETING_CHECK_SKIPPED collapses across uniform all-AFDB multi-chain
+    // complexes to 1 complex-scoped entry ("All 3 unique chains: ..."), while heterogeneous
+    // complexes keep per-chain entries.
+    let s1 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let s2 = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTI";
+    let s3 = "VHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKVKAHGKKVLGAFS";
+    let sto_org = format!(
+        "# STOCKHOLM 1.0\n#=GF ID O1\nP1 {s1}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID O2\nP2 {s2}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID O3\nP3 {s3}\n//\n"
+    );
+    let h_all_afdb = open_sto_p3d_vault_unwarmed(
+        &sto_org,
+        vec![
+            TestP3dChainSpec::afdb("AF-P1-F1", s1)
+                .secondary("P1")
+                .build(),
+            TestP3dChainSpec::afdb("AF-P2-F1", s2)
+                .secondary("P2")
+                .build(),
+            TestP3dChainSpec::afdb("AF-P3-F1", s3)
+                .secondary("P3")
+                .build(),
+        ],
+    );
+    let rep_all_afdb = audit_fasta(
+        &h_all_afdb.service,
+        &format!(">P1\n{s1}\n>P2\n{s2}\n>P3\n{s3}\n"),
+    );
+    let org_skips_all: Vec<_> = rep_all_afdb
+        .checks
+        .skipped
+        .iter()
+        .filter(|s| s.code == AuditSkippedCode::OrganelleTargetingCheckSkipped)
+        .collect();
+    assert_eq!(
+        org_skips_all.len(),
+        1,
+        "expected 1 rolled-up skip: {org_skips_all:?}"
+    );
+    assert_eq!(org_skips_all[0].chain_id, None);
+    assert!(org_skips_all[0].reason.starts_with("All 3 unique chains:"));
+    assert_coherent(&rep_all_afdb, "wave3c part3 organelle rollup uniform");
+
+    let h_mixed = open_sto_p3d_vault_unwarmed(
+        &sto_org,
+        vec![
+            TestP3dChainSpec::new("1EXP_A", s1)
+                .secondary("P1")
+                .resolution(1.6)
+                .build(),
+            TestP3dChainSpec::afdb("AF-P2-F1", s2)
+                .secondary("P2")
+                .build(),
+        ],
+    );
+    let rep_mixed = audit_fasta(&h_mixed.service, &format!(">P1\n{s1}\n>P2\n{s2}\n"));
+    let org_skips_mixed: Vec<_> = rep_mixed
+        .checks
+        .skipped
+        .iter()
+        .filter(|s| s.code == AuditSkippedCode::OrganelleTargetingCheckSkipped)
+        .collect();
+    assert_eq!(
+        org_skips_mixed.len(),
+        1,
+        "expected 1 per-chain skip: {org_skips_mixed:?}"
+    );
+    assert_eq!(org_skips_mixed[0].chain_id, Some(2));
+    assert_coherent(&rep_mixed, "wave3c part3 organelle rollup heterogeneous");
 }

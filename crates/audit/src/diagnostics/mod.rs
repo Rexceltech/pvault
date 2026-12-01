@@ -77,13 +77,16 @@ impl ComplexOptOutCollapseMask {
     const SECRETED_NGLYC: u8 = 0x02;
     const CYTOSOLIC_PROTEIN_SOL: u8 = 0x04;
     const N_DEGRON: u8 = 0x08;
+    const DEFER_ORGANELLE_SKIP: u8 = 0x10;
 
     pub(crate) const NONE: Self = Self(0);
 
     /// Resolves which report-level opt-out skips collapse to complex scope.
     ///
     /// Requires `>= 2` non-duplicate chains AND zero `ShortCircuited` chains (`ShortPeptide1d`
-    /// chains do emit all four opt-out skips, so they participate symmetrically).
+    /// chains do emit all four opt-out skips, so they participate symmetrically; uniform
+    /// `ORGANELLE_TARGETING_CHECK_SKIPPED` roll-up is evaluated lazily across unique summaries in
+    /// `emit_deferred_organelle_skipped_diagnostics`).
     #[inline]
     #[must_use]
     pub(crate) fn from_prepared_and_policy(
@@ -94,7 +97,7 @@ impl ComplexOptOutCollapseMask {
         if non_dup_count < 2 || prepared.iter().any(PreparedChainState::is_short_circuit) {
             return Self::NONE;
         }
-        let mut bits = 0u8;
+        let mut bits = Self::DEFER_ORGANELLE_SKIP;
         if !policy.include_rescue {
             bits |= Self::PROSS_RESCUE;
         }
@@ -134,6 +137,12 @@ impl ComplexOptOutCollapseMask {
     #[must_use]
     pub(crate) const fn collapses_n_degron(self) -> bool {
         (self.0 & Self::N_DEGRON) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn defers_organelle_skip(self) -> bool {
+        (self.0 & Self::DEFER_ORGANELLE_SKIP) != 0
     }
 }
 
@@ -317,7 +326,12 @@ pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink
     append_chain_nterm_and_cap_diagnostics(slice, &term_arch, &mut sink);
     append_chain_linker_diagnostics(slice.chain, slice.linker_eval, &mut sink);
     append_chain_signal_and_tm_diagnostics(slice, &term_arch, &mut sink);
-    append_chain_organelle_targeting_diagnostic(slice.chain, slice.organelle_audit, &mut sink);
+    append_chain_organelle_targeting_diagnostic(
+        slice.chain,
+        slice.organelle_audit,
+        slice.opt_out_collapse_mask,
+        &mut sink,
+    );
     append_chain_disorder_and_gravy_diagnostics(slice, &mut sink);
     append_chain_buffer_and_chemical_diagnostics(slice, &mut sink);
     append_chain_surface_and_cys_diagnostics(slice, &mut sink);

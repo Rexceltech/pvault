@@ -18,8 +18,8 @@ use pvault_core::types::{
     SubcellularLocation, canonicalize_polymer_gap_runs, polymer_sep_slice,
 };
 use pvault_query::colabfold::{
-    MAX_COLABFOLD_MSA_ROWS, ParsedFastaChain, SynthesizedMsaBundle,
-    extract_canonical_query_accession, lookup_header_accession_seq_id,
+    ParsedFastaChain, SynthesizedMsaBundle, extract_canonical_query_accession,
+    lookup_header_accession_seq_id,
 };
 use pvault_query::prosite::MatchedCatalogMotifDto;
 use pvault_query::reader::VaultConservationExt;
@@ -4683,13 +4683,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
+    /// Computes `(homolog_count, neff)` strictly over the single evaluated clade or synthesized
+    /// MSA sequence set that produced `neff` (`INV-W3C-HOMOLOG-NEFF-PARITY-1`), never summing
+    /// unrelated supplemental `cluster_hits` into `homolog_count`.
     #[expect(
         clippy::cast_precision_loss,
-        reason = "MSA cluster and row counts are bounded by 16_384, well within f32 exact mantissa"
+        reason = "homolog_count upper bound is clamped to (1 << 24) = 16_777_216, the exact IEEE-754 binary32 integer mantissa ceiling"
     )]
     pub(crate) fn compute_chain_homolog_count_and_neff(
         self,
-        cluster_hits: &[TransitiveClusterHit],
         bundle_opt: Option<&SynthesizedMsaBundle>,
         primary_cid: Option<ClusterId>,
         primary_clade_neff: Option<f32>,
@@ -4718,50 +4720,29 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .max(1.0);
             return (count, (best_neff * 10.0).round() / 10.0);
         }
-        if cluster_hits.is_empty() {
-            if let Some(cid) = primary_cid {
-                let count = self
-                    .reader()
-                    .cluster_meta(cid)
-                    .map_or(1, |m| m.member_count as usize)
-                    .max(primary_clade_total_seqs.unwrap_or(0))
-                    .min(MAX_COLABFOLD_MSA_ROWS as usize);
-                let neff = primary_clade_neff
-                    .or_else(|| {
-                        self.reader()
-                            .compute_filtered_column_profile(cid, candidate_seqs)
-                            .ok()
-                            .map(|c| c.neff)
-                    })
-                    .unwrap_or(1.0)
-                    .max(1.0);
-                return (count, (neff * 10.0).round() / 10.0);
-            }
+        let count = if let Some(total) = primary_clade_total_seqs {
+            total
+        } else if let Some(cid) = primary_cid {
+            self.reader()
+                .cluster_meta(cid)
+                .map_or(1, |m| m.member_count as usize)
+        } else {
             return (0, 1.0);
-        }
-        let mut unique_member_clusters = RoaringBitmap::new();
-        let total_members = cluster_hits
-            .iter()
-            .filter(|h| unique_member_clusters.insert(h.cluster_id.get()))
-            .map(|h| h.member_count as usize)
-            .sum::<usize>()
-            .max(primary_clade_total_seqs.unwrap_or(0))
-            .min(MAX_COLABFOLD_MSA_ROWS as usize);
-        if let Some(n) = primary_clade_neff.filter(|v| v.is_finite()) {
-            let raw = n.clamp(1.0, (total_members as f32).max(1.0));
-            return (total_members, (raw * 10.0).round() / 10.0);
-        }
-        let best_neff = primary_cid
-            .or_else(|| cluster_hits.first().map(|h| h.cluster_id))
-            .and_then(|cid| {
-                self.reader()
-                    .compute_filtered_column_profile(cid, candidate_seqs)
-                    .ok()
-                    .map(|c| c.neff)
+        };
+        let raw_neff = primary_clade_neff
+            .filter(|v| v.is_finite())
+            .or_else(|| {
+                primary_cid.and_then(|cid| {
+                    self.reader()
+                        .compute_filtered_column_profile(cid, candidate_seqs)
+                        .ok()
+                        .map(|c| c.neff)
+                })
             })
             .unwrap_or(1.0);
-        let raw = best_neff.clamp(1.0, (total_members as f32).max(1.0));
-        (total_members, (raw * 10.0).round() / 10.0)
+        let upper = (count.min(1 << 24) as f32).max(1.0);
+        let clamped = raw_neff.clamp(1.0, upper);
+        (count, (clamped * 10.0).round() / 10.0)
     }
 }
 

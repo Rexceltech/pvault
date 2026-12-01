@@ -106,6 +106,18 @@ impl CompartmentHintFlags {
 
     #[inline]
     #[must_use]
+    pub(crate) const fn has_oxidizing_or_secretory_hint(self) -> bool {
+        (self.0
+            & (Self::SECRETED
+                | Self::PERIPLASM
+                | Self::ER_GOLGI
+                | Self::LYSOSOME
+                | Self::OUTER_MEMBRANE))
+            != 0
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) const fn is_prokaryotic_compartment(self) -> bool {
         (self.0 & (Self::PERIPLASM | Self::OUTER_MEMBRANE | Self::PROKARYOTIC_EXPLICIT)) != 0
     }

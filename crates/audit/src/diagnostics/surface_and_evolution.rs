@@ -9,9 +9,9 @@ use super::{
 };
 use crate::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, DeepCladeEvidence, DomainCompleteness, EvaluatedChainKind,
-    FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage,
+    FitnessEvalOutcome, FitnessVerdict, IgBiologyClass, InterchainDisulfideCoverage,
     MonomericSecretedCysGuardReason, ProtectedMonomericSecretedCys, RescueTrackOutcome,
-    ShallowCladeReason, Structural3dRegime, SurfaceCysEval, UnmodeledSecretedCysGuard,
+    ShallowCladeReason, SurfaceCysEval, UnmodeledSecretedCysGuard,
 };
 use crate::dto::{
     AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainSurfaceAuditDto, ChainViabilityDto,
@@ -771,14 +771,33 @@ fn append_putative_lowres_conserved_disulfide_diagnostics(
     true
 }
 
+/// Returns `true` iff inter-chain structural disulfide verification is biochemically applicable
+/// for a cysteine-bearing multimer chain lacking a shared 3D co-complex template
+/// (`INV-W3C-HYGIENE-TOTALITY-3`).
+///
+/// Oxidizing expression intents (`Secreted` / `Membrane`) and chains carrying native secretory /
+/// immunoglobulin / oxidizing-compartment provenance require inter-chain disulfide verification;
+/// intracellular chains expressed under reducing `Cytosolic` intent do not form native structural
+/// inter-chain disulfides and pass once intra-chain 3D surface checks succeed.
+#[inline]
+const fn requires_interchain_disulfide_verification(
+    intent: ConstructCompartmentIntent,
+    biology: ChainBiologyClass,
+) -> bool {
+    !matches!(intent, ConstructCompartmentIntent::Cytosolic)
+        || biology.signal_peptide.cleavage_pos().is_some()
+        || !matches!(biology.ig_class, IgBiologyClass::None)
+        || biology.compartment_flags.has_oxidizing_or_secretory_hint()
+}
+
 fn append_surface_3d_pass_or_multimer_skipped(
-    chain: &ChainViabilityDto,
+    slice: &AuditedSlice<'_>,
     counts: SurfaceCysCounts,
     suppressed_exposed_free_cys_count: u16,
     interchain_disulfide_coverage: InterchainDisulfideCoverage,
-    structural_regime: Structural3dRegime,
     out: &mut DiagnosticSink,
 ) {
+    let chain = slice.chain;
     let metal_note = if counts.metal_coordinated_cys > 0 {
         format!(", {} metal-coordinated Cys", counts.metal_coordinated_cys)
     } else {
@@ -794,6 +813,7 @@ fn append_surface_3d_pass_or_multimer_skipped(
     if interchain_disulfide_coverage == InterchainDisulfideCoverage::MultimerNoCoComplexTemplate
         && counts.disulfide_pairs_total == 0
         && counts.interchain_disulfide_cys == 0
+        && requires_interchain_disulfide_verification(slice.policy.intent, slice.biology)
     {
         out.emit_skipped_chain(
             chain.chain_id,
@@ -803,7 +823,7 @@ fn append_surface_3d_pass_or_multimer_skipped(
                 counts.buried_free
             ),
         );
-    } else if structural_regime.is_intact_folded_with_surface() {
+    } else if slice.structural_regime.is_intact_folded_with_surface() {
         out.emit_pass_chain(chain.chain_id, AuditPassCode::Surface3dAndCysPass);
     }
 }
@@ -812,7 +832,6 @@ fn append_chain_3d_surface_diagnostics(slice: &AuditedSlice<'_>, out: &mut Diagn
     let chain = slice.chain;
     let policy = slice.policy;
     let biology = slice.biology;
-    let structural_regime = slice.structural_regime;
     let post_sp_cys_count = slice.post_sp_cys_count;
     let sp_cys_adjustment = slice.sp_cys_adjustment;
     let intent = policy.intent;
@@ -893,11 +912,10 @@ fn append_chain_3d_surface_diagnostics(slice: &AuditedSlice<'_>, out: &mut Diagn
     if !(cys_diag || putative_diag || *disulfide_in_cytosolic_actionable || unmodeled_odd_cys_warn)
     {
         append_surface_3d_pass_or_multimer_skipped(
-            chain,
+            slice,
             actionable_counts,
             *suppressed_exposed_free_cys_count,
             *interchain_disulfide_coverage,
-            structural_regime,
             out,
         );
     }
@@ -1194,6 +1212,32 @@ fn append_evaluated_clade_diagnostics(
         let explicit_parent_active =
             slice.has_explicit_parent || slice.fitness_outcome.is_explicit_parent_anchored();
         append_clade_violations_diagnostic(chain, violations, explicit_parent_active, out);
+    } else if !fitness_destabilizing && !fold_truncated {
+        // INV-W3C-HYGIENE-TOTALITY-3: total pass/issue/skip accounting for `Audited` clades that
+        // had zero violations within the aligned span yet fell below the positive-verification
+        // coverage (< 60%) or identity (< 30%) threshold (e.g., short conserved domain flanked by
+        // unaligned/disordered regions).
+        let cov_pct = usize::from(aligned_cols)
+            .saturating_mul(100)
+            .checked_div(target_core_len)
+            .unwrap_or(0);
+        let reason = match (meets_pass_coverage, meets_pass_identity) {
+            (false, false) => format!(
+                "Clade conservation pass withheld: aligned clade covers {aligned_cols}/{target_core_len} aa ({cov_pct}% < {CLADE_PASS_MIN_CORE_COV_PCT}% target-core threshold) at {aligned_pct_id:.1}% aligned identity (< {CLADE_PASS_MIN_ALIGNED_PCT_ID:.0}% threshold; 0 violations within aligned span)."
+            ),
+            (false, true) => format!(
+                "Clade conservation pass withheld: aligned clade covers only {aligned_cols}/{target_core_len} aa ({cov_pct}% < {CLADE_PASS_MIN_CORE_COV_PCT}% target-core threshold; 0 violations within aligned span)."
+            ),
+            (true, false) => format!(
+                "Clade conservation pass withheld: aligned clade identity {aligned_pct_id:.1}% is below the {CLADE_PASS_MIN_ALIGNED_PCT_ID:.0}% positive-verification threshold (0 violations within aligned span)."
+            ),
+            (true, true) => return,
+        };
+        out.emit_skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::CladeConservationSkipped,
+            reason,
+        );
     }
     let deeper_vault_clause = if is_deep_homolog_vault(slice.vault_name) {
         "Submit this segment as an isolated construct if it represents a distinct globular domain."

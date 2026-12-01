@@ -1124,6 +1124,27 @@ impl CladeEvalOutcome {
         }
     }
 
+    /// Single-authority evaluated clade sequence count (`INV-W3C-HOMOLOG-NEFF-PARITY-1`),
+    /// returning `Some(cluster_homologs)` for [`Self::Audited`] and [`Self::ShallowClade`] and
+    /// `None` otherwise so `ChainViabilityDto.homolog_count` matches the exact clade set that
+    /// produced `neff`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn cluster_homologs(&self) -> Option<usize> {
+        match self {
+            Self::Audited {
+                cluster_homologs, ..
+            }
+            | Self::ShallowClade {
+                cluster_homologs, ..
+            } => Some(*cluster_homologs),
+            Self::NoCluster
+            | Self::EmptyWhereFilter
+            | Self::UnalignedMismatch { .. }
+            | Self::UnrelatedExplicitPin(_) => None,
+        }
+    }
+
     /// Single-authority effective clade depth (`INV-W3-RW12-NEFF-2`), returning `Some(neff >= 1.0)`
     /// for [`Self::Audited`] and [`Self::ShallowClade`] and `None` otherwise.
     #[inline]
@@ -1276,27 +1297,6 @@ impl CladeEvalOutcome {
                     | pvault_query::reader::ViolationSeverityTier::ConservativeWarning
             )
         })
-    }
-
-    /// Reconciles `cluster_homologs` against the chain's vault-wide `homolog_count`
-    /// computed across matched clusters so `CLADE_CONSERVATION_SKIPPED` (including after a
-    /// `CroppedCore` downgrade from low-diversity `Audited` to `ShallowClade`) never
-    /// contradicts `ChainViabilityDto.homolog_count`.
-    pub(crate) fn reconcile_vault_homolog_count(&mut self, vault_homolog_count: usize) {
-        match self {
-            Self::ShallowClade {
-                cluster_homologs, ..
-            }
-            | Self::Audited {
-                cluster_homologs, ..
-            } => {
-                *cluster_homologs = (*cluster_homologs).max(vault_homolog_count);
-            }
-            Self::NoCluster
-            | Self::EmptyWhereFilter
-            | Self::UnalignedMismatch { .. }
-            | Self::UnrelatedExplicitPin(_) => {}
-        }
     }
 
     #[must_use]

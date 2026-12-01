@@ -331,6 +331,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         buffer_audit: chain.buffer_audit,
         cropped_buffer_audit: chain.cropped_buffer_audit,
         has_truncated_globular_domain: false,
+        organelle_skip: crate::chain_eval::organelle::OrganelleSkipFlags::NONE,
         compartment_hints: chain.compartment_hints.clone(),
         oxidizing_3d_disulfides: crate::multimer::count_oxidizing_3d_disulfides(
             chain.surface_audit.as_ref(),

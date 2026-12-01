@@ -137,6 +137,48 @@ impl ErRetentionMotifHit {
     }
 }
 
+/// Closed 1-byte bitflags recording whether a unique chain emitted
+/// `AuditSkippedCode::OrganelleTargetingCheckSkipped` on its raw and/or cropped slices, enabling
+/// write-only-sink-pure multi-chain roll-up (`INV-AUDIT-WRITEONLY-SINK-1`,
+/// `INV-W3C-HYGIENE-TOTALITY-3`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct OrganelleSkipFlags(u8);
+
+const _: () = assert!(core::mem::size_of::<OrganelleSkipFlags>() == 1);
+
+impl OrganelleSkipFlags {
+    const RAW: u8 = 0x01;
+    const CROPPED: u8 = 0x02;
+
+    pub(crate) const NONE: Self = Self(0);
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_slices(raw_skipped: bool, cropped_skipped: bool) -> Self {
+        let mut bits = 0u8;
+        if raw_skipped {
+            bits |= Self::RAW;
+        }
+        if cropped_skipped {
+            bits |= Self::CROPPED;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn raw_skipped(self) -> bool {
+        (self.0 & Self::RAW) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn cropped_skipped(self) -> bool {
+        (self.0 & Self::CROPPED) != 0
+    }
+}
+
 /// Orthogonal two-channel organelle targeting & ER-retention audit result (`NEW-08`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OrganelleTargetingAudit {
@@ -145,6 +187,18 @@ pub(crate) struct OrganelleTargetingAudit {
 }
 
 impl OrganelleTargetingAudit {
+    /// Returns `true` iff this slice emits `AuditSkippedCode::OrganelleTargetingCheckSkipped`
+    /// (`NoExperimental3dReference` and no `[KH]DEL` ER-retention warning).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn emits_no_experimental_ref_skip(&self) -> bool {
+        matches!(
+            self.pdb_n_overhang,
+            ExperimentalNTermOverhangOutcome::Skipped(
+                OrganelleTargetingAbstention::NoExperimental3dReference
+            )
+        ) && self.er_retention.is_none()
+    }
     /// Projects a raw-chain organelle audit onto a `CroppedCore` (`post_crop`) span:
     /// - Excised N-terminal overhangs resolve to `NoneDetected`.
     /// - C-terminal `[KH]DEL` is re-evaluated on the cropped slice's exact C-terminus so cropping

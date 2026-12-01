@@ -41,7 +41,6 @@ use crate::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };
 use crate::rescue::protect_camelid_vhh_fr2_hallmark_priors;
-use crate::sibling_assembly::ResolvedAssemblyChain;
 use crate::structural_model::ChainStructuralModel;
 use crate::surface_and_rescue::{
     MsaAtomConservationCtx, PutativeConservedDisulfidePair, PutativeLowResDisulfideInput,
@@ -7143,39 +7142,12 @@ fn holo_consensus_asymmetric_span_scoping_and_soa_prefilter_anti_starvation() {
 }
 
 #[test]
-fn resolved_assembly_chain_is_direct_asu_and_equal_id_4asu_beats_biomt() {
-    let cid = P3dChainId::new(1).expect("cid");
+fn equal_id_biomt_and_4asu_assemblies_rank_by_resolution_not_asu_count() {
+    // INV-W3C-SHARED-PDB-RANK-2: `direct_asu_mapped_chains` is retired; biological-assembly BIOMT
+    // tetramers compete strictly on coverage, TM-score, and crystallographic resolution (with
+    // missing/NMR resolution = 0.0 -> u16::MAX losing to finite X-ray resolution).
     let biomt_only = ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK;
     let kabsch_biomt = biomt_only | ASM_OP_ASU_IDENTICAL;
-    assert!(ResolvedAssemblyChain::stored(cid).is_direct_asu_chain());
-    assert!(
-        ResolvedAssemblyChain::virtual_mate(
-            cid,
-            make_biomt_op(1, "B", [0.0, 5.5, 0.0], kabsch_biomt)
-        )
-        .is_direct_asu_chain()
-    );
-    assert!(
-        !ResolvedAssemblyChain::virtual_mate(
-            cid,
-            make_biomt_op(1, "B#2", [0.0, 11.0, 0.0], kabsch_biomt)
-        )
-        .is_direct_asu_chain()
-    );
-    assert!(
-        !ResolvedAssemblyChain::virtual_mate(
-            cid,
-            make_biomt_op(1, "A#2", [0.0, 5.5, 0.0], biomt_only)
-        )
-        .is_direct_asu_chain()
-    );
-    assert!(
-        ResolvedAssemblyChain::virtual_mate(
-            cid,
-            make_biomt_op(1, "B", [0.0, 5.5, 0.0], ASM_OP_ASU_IDENTICAL)
-        )
-        .is_direct_asu_chain()
-    );
 
     let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
     let sto = format!("# STOCKHOLM 1.0\n#=GF ID TtrFam\nTTR_WT {seq_a}\n//\n");
@@ -7202,8 +7174,8 @@ fn resolved_assembly_chain_is_direct_asu_and_equal_id_4asu_beats_biomt() {
     ];
     let chains = vec![
         asm_exp_entry("1KAB_A", seq_a, 1.50, [0.0, 0.0, 0.0], meta, Some(0)),
-        asm_exp_entry("2TR3_A", seq_a, 1.50, [0.0, 0.0, 0.0], meta, Some(1)),
-        asm_exp_entry("3ASU_A", seq_a, 1.50, [0.0, 0.0, 0.0], meta, Some(2)),
+        asm_exp_entry("2TR3_A", seq_a, 2.40, [0.0, 0.0, 0.0], meta, Some(1)),
+        asm_exp_entry("3ASU_A", seq_a, 0.0, [0.0, 0.0, 0.0], meta, Some(2)),
     ];
     let h = build_service_with_entries(&sto, &entries, chains);
     let rep = audit_fasta(
@@ -7215,7 +7187,8 @@ fn resolved_assembly_chain_is_direct_asu_and_equal_id_4asu_beats_biomt() {
         .iter()
         .map(|a| a.pdb_id.as_str())
         .collect();
-    assert_eq!(ids, vec!["3ASU", "2TR3", "1KAB"]);
+    // 1KAB (1.50 A BIOMT) > 2TR3 (2.40 A) > 3ASU (0.0 A / NMR, despite 4 ASU chains)
+    assert_eq!(ids, vec!["1KAB", "2TR3", "3ASU"]);
 }
 
 #[test]

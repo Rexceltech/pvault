@@ -223,97 +223,173 @@ fn project_ordered_assembly_pair(
     }
 }
 
+/// Hard per-subset and global decode ceilings for `mark_solved_assembly_interchain_3d_interfaces`
+/// over the untruncated `shared_pdb_assemblies` list (`INV-W3C-SHARED-PDB-RANK-2`).
+const MAX_INTERFACE_APPLIED_PER_SUBSET: usize = 2;
+const MAX_PRIMARY_ATTEMPTS_PER_SUBSET: usize = 4;
+const MAX_DISULFIDE_ONLY_DECODES_PER_SUBSET: usize = 4;
+const MAX_TOTAL_INTERFACE_DECODE_ATTEMPTS: usize = 16;
+const HIGH_ID_INTERFACE_MIN_PCT: u8 = 80;
+
+#[derive(Copy, Clone, Default)]
+struct SubsetInterfaceDecodeCounts {
+    primary_applied: usize,
+    primary_attempts: usize,
+    disulfide_only_attempts: usize,
+}
+
+fn assembly_min_pct_id(asm: &SharedPdbAssemblyDto) -> u8 {
+    asm.subunit_mappings
+        .iter()
+        .map(|m| m.pct_id_1d)
+        .min()
+        .unwrap_or(0)
+}
+
+fn assembly_min_and_sum_cov(asm: &SharedPdbAssemblyDto) -> (u8, u32) {
+    let min_cov = asm
+        .subunit_mappings
+        .iter()
+        .map(|m| m.cov_query)
+        .min()
+        .unwrap_or(0);
+    let sum_cov: u32 = asm
+        .subunit_mappings
+        .iter()
+        .map(|m| u32::from(m.cov_query))
+        .sum();
+    (min_cov, sum_cov)
+}
+
+fn assembly_is_eligible_multichain(asm: &SharedPdbAssemblyDto) -> bool {
+    if asm.subunit_mappings.len() < 2 {
+        return false;
+    }
+    let first_pdb_chain = &asm.subunit_mappings[0].pdb_chain;
+    asm.subunit_mappings
+        .iter()
+        .any(|m| m.pdb_chain != *first_pdb_chain)
+}
+
+fn assembly_mapped_chains_have_unmarked_cys(
+    asm: &SharedPdbAssemblyDto,
+    prepared: &[PreparedChainState],
+    spines: &[PrecomputedChainSpine],
+) -> bool {
+    asm.subunit_mappings.iter().any(|m| {
+        let Some(q_idx) = m
+            .query_chain_id
+            .checked_sub(1)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return false;
+        };
+        let (Some(p), Some(sp)) = (prepared.get(q_idx), spines.get(q_idx)) else {
+            return false;
+        };
+        let ss_mask = sp.interchain_disulfide_mask.as_bool_slice();
+        p.eval_chain()
+            .residues
+            .iter()
+            .enumerate()
+            .any(|(i, &r)| r == Residue::C && !ss_mask.get(i).copied().unwrap_or(false))
+    })
+}
+
+/// Authority-preserving order over untruncated `shared_pdb_assemblies` (`INV-W3C-SHARED-PDB-RANK-2`):
+/// 1. `matched_chains` DESC
+/// 2. `min_id >= 80` DESC (exact/high-identity co-complexes strictly ahead of distant homologs)
+/// 3. Within `min_id >= 80`: `min_cov_query` DESC -> `sum_cov_query` DESC -> upstream rank ASC
+/// 4. Below `80%` ID: upstream `RankedSharedAssembly` rank ASC.
+pub(crate) fn order_shared_assemblies_for_interface_projection(
+    assemblies: &[SharedPdbAssemblyDto],
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..assemblies.len()).collect();
+    order.sort_by(|&ia, &ib| {
+        let a = &assemblies[ia];
+        let b = &assemblies[ib];
+        let high_a = assembly_min_pct_id(a) >= HIGH_ID_INTERFACE_MIN_PCT;
+        let high_b = assembly_min_pct_id(b) >= HIGH_ID_INTERFACE_MIN_PCT;
+        b.subunit_mappings
+            .len()
+            .cmp(&a.subunit_mappings.len())
+            .then_with(|| high_b.cmp(&high_a))
+            .then_with(|| {
+                if high_a && high_b {
+                    let (min_a, sum_a) = assembly_min_and_sum_cov(a);
+                    let (min_b, sum_b) = assembly_min_and_sum_cov(b);
+                    min_b
+                        .cmp(&min_a)
+                        .then_with(|| sum_b.cmp(&sum_a))
+                        .then_with(|| ia.cmp(&ib))
+                } else {
+                    ia.cmp(&ib)
+                }
+            })
+    });
+    order
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    pub(super) fn mark_solved_assembly_interchain_3d_interfaces(
+    pub(crate) fn mark_solved_assembly_interchain_3d_interfaces(
         self,
         asm_input: &AssemblyInterfaceMaskInput<'_>,
         spines: &mut [PrecomputedChainSpine],
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
-    ) {
+    ) -> usize {
         if asm_input.prepared.len() < 2 || asm_input.shared_pdb_assemblies.is_empty() {
-            return;
+            return 0;
         }
-        // Prioritize solved co-complex assemblies with the highest minimum subunit coverage so
-        // full-length crystal complexes (e.g., Fab complexes modeling terminal CH1–CL hinge Cys)
-        // are applied ahead of truncated complexes with disordered termini.
-        let mut order: Vec<usize> = (0..asm_input.shared_pdb_assemblies.len()).collect();
-        order.sort_by(|&ia, &ib| {
-            let a = &asm_input.shared_pdb_assemblies[ia];
-            let b = &asm_input.shared_pdb_assemblies[ib];
-            let min_cov_a = a
-                .subunit_mappings
-                .iter()
-                .map(|m| m.cov_query)
-                .min()
-                .unwrap_or(0);
-            let min_cov_b = b
-                .subunit_mappings
-                .iter()
-                .map(|m| m.cov_query)
-                .min()
-                .unwrap_or(0);
-            let sum_cov_a: u32 = a
-                .subunit_mappings
-                .iter()
-                .map(|m| u32::from(m.cov_query))
-                .sum();
-            let sum_cov_b: u32 = b
-                .subunit_mappings
-                .iter()
-                .map(|m| u32::from(m.cov_query))
-                .sum();
-            min_cov_b
-                .cmp(&min_cov_a)
-                .then_with(|| sum_cov_b.cmp(&sum_cov_a))
-                .then_with(|| b.max_pct_id_1d.cmp(&a.max_pct_id_1d))
-                .then_with(|| ia.cmp(&ib))
-        });
+        let order =
+            order_shared_assemblies_for_interface_projection(asm_input.shared_pdb_assemblies);
+        let mut subset_counts: BTreeMap<Vec<u32>, SubsetInterfaceDecodeCounts> = BTreeMap::new();
+        let mut deferred_disulfide_only: Vec<(usize, Vec<u32>)> = Vec::new();
+        let mut total_decode_attempts = 0usize;
 
-        let mut applied_assemblies = 0usize;
+        // Pass A: Primary inter-chain contact & disulfide projection across every covered query-chain
+        // subset before any subset's `disulfide_only` fallback can consume global decode budget.
         for idx in order {
+            if total_decode_attempts >= MAX_TOTAL_INTERFACE_DECODE_ATTEMPTS {
+                break;
+            }
             let asm = &asm_input.shared_pdb_assemblies[idx];
-            if asm.subunit_mappings.len() < 2 {
+            if !assembly_is_eligible_multichain(asm) {
                 continue;
             }
-            let first_pdb_chain = &asm.subunit_mappings[0].pdb_chain;
-            if !asm
-                .subunit_mappings
-                .iter()
-                .any(|m| m.pdb_chain != *first_pdb_chain)
+            let subset = crate::multimer::assembly_covered_chain_subset(asm);
+            let counts = subset_counts.entry(subset.clone()).or_default();
+            if counts.primary_applied < MAX_INTERFACE_APPLIED_PER_SUBSET
+                && counts.primary_attempts < MAX_PRIMARY_ATTEMPTS_PER_SUBSET
             {
-                continue;
-            }
-            if applied_assemblies < 2 {
-                let applied =
-                    self.apply_solved_assembly_interfaces(asm_input, asm, spines, p3d_cache, false);
-                if applied {
-                    applied_assemblies += 1;
+                counts.primary_attempts += 1;
+                total_decode_attempts += 1;
+                if self.apply_solved_assembly_interfaces(asm_input, asm, spines, p3d_cache, false) {
+                    counts.primary_applied += 1;
                 }
-            } else {
-                let min_id = asm
-                    .subunit_mappings
-                    .iter()
-                    .map(|m| m.pct_id_1d)
-                    .min()
-                    .unwrap_or(0);
-                let any_unmarked_cys =
-                    asm_input.prepared.iter().zip(spines.iter()).any(|(p, sp)| {
-                        p.eval_chain().residues.iter().enumerate().any(|(i, &r)| {
-                            r == Residue::C
-                                && !sp
-                                    .interchain_disulfide_mask
-                                    .as_bool_slice()
-                                    .get(i)
-                                    .copied()
-                                    .unwrap_or(false)
-                        })
-                    });
-                if min_id >= 80 && any_unmarked_cys {
-                    let _ = self
-                        .apply_solved_assembly_interfaces(asm_input, asm, spines, p3d_cache, true);
-                }
+            } else if assembly_min_pct_id(asm) >= HIGH_ID_INTERFACE_MIN_PCT {
+                deferred_disulfide_only.push((idx, subset));
             }
         }
+
+        // Pass B: Bounded high-identity (`>= 80%`) `disulfide_only` hinge-Cys fallback strictly on
+        // assemblies whose own mapped query chains still carry an unmarked Cys.
+        for (idx, subset) in deferred_disulfide_only {
+            if total_decode_attempts >= MAX_TOTAL_INTERFACE_DECODE_ATTEMPTS {
+                break;
+            }
+            let counts = subset_counts.entry(subset).or_default();
+            if counts.disulfide_only_attempts >= MAX_DISULFIDE_ONLY_DECODES_PER_SUBSET {
+                continue;
+            }
+            let asm = &asm_input.shared_pdb_assemblies[idx];
+            if !assembly_mapped_chains_have_unmarked_cys(asm, asm_input.prepared, spines) {
+                continue;
+            }
+            counts.disulfide_only_attempts += 1;
+            total_decode_attempts += 1;
+            let _ = self.apply_solved_assembly_interfaces(asm_input, asm, spines, p3d_cache, true);
+        }
+        total_decode_attempts
     }
 
     fn apply_solved_assembly_interfaces(

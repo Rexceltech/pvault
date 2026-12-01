@@ -9,6 +9,8 @@ mod tm_3d_bayes;
 pub(super) use self::crop_tm::InitialCropTmSpec;
 pub(crate) use self::interfaces::AssemblyInterfaceMaskInput;
 #[cfg(test)]
+pub(crate) use self::interfaces::order_shared_assemblies_for_interface_projection;
+#[cfg(test)]
 pub(crate) use self::templates::HeaderTemplatePin;
 pub(super) use self::tm_3d_bayes::{
     ChainLoopSidednessInput, evaluate_chain_tm_loop_sidedness_posteriors,
@@ -328,7 +330,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             spines,
             self.structure_vault().map(std::sync::Arc::as_ref),
         );
-        self.mark_solved_assembly_interchain_3d_interfaces(asm_input, spines, p3d_cache);
+        let _ = self.mark_solved_assembly_interchain_3d_interfaces(asm_input, spines, p3d_cache);
         propagate_homotypic_partial_template_masks(asm_input.prepared, asm_input.partition, spines);
 
         for (sp, prep) in spines.iter_mut().zip(asm_input.prepared) {

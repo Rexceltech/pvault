@@ -15,7 +15,7 @@ mod spine;
 #[cfg(test)]
 pub(crate) use self::spine::{
     Tm3dChainEvalCache, TmSpan3dEnvironment, apply_3d_tm_corroboration_and_globular_filter,
-    classify_tm_helix_3d_slab_evidence,
+    classify_tm_helix_3d_slab_evidence, order_shared_assemblies_for_interface_projection,
 };
 
 pub(crate) use self::biology::{
@@ -1168,14 +1168,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let centroid_residues = stage2
             .hoisted_tuple()
             .map(|(_, _, h)| h.centroid_residues.as_slice());
-        let primary_clade_total_seqs = stage2
-            .clade_profile()
-            .map(|p| p.total_cluster_seqs as usize);
+        let primary_clade_total_seqs = stage2.clade_outcome().cluster_homologs().or_else(|| {
+            stage2
+                .clade_profile()
+                .map(|p| p.total_cluster_seqs as usize)
+        });
         let (homolog_count, neff) = if stage2.is_unmatched_orphan() {
             (0, 1.0)
         } else {
             self.compute_chain_homolog_count_and_neff(
-                input.cluster_hits,
                 input.bundle_opt,
                 target_cid,
                 stage2.clade_outcome().neff(),
@@ -2088,9 +2089,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &stage3.soluble_core_crop,
             &mut buf_state.cleavage_profile,
         );
-        stage2
-            .clade_outcome_mut()
-            .reconcile_vault_homolog_count(buf_state.homolog_count);
         let hoisted = stage2.take_hoisted_tuple();
         let centroid_residues = hoisted
             .as_ref()

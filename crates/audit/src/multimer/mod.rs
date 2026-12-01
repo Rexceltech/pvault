@@ -5,7 +5,10 @@ mod complex_novelty;
 mod pairing_and_cofactors;
 mod templates;
 
-pub(crate) use complex_novelty::rank_monomer_pdb_novelty_hit_indices;
+pub(crate) use complex_novelty::{
+    MAX_WIRE_SHARED_PDB_ASSEMBLIES, assembly_covered_chain_subset,
+    rank_monomer_pdb_novelty_hit_indices, select_subset_diverse_wire_assemblies,
+};
 pub use pairing_and_cofactors::is_o2_labile_fes_hint;
 pub(crate) use pairing_and_cofactors::{
     ChainConflictCompartment, classify_chain_conflict_compartment, count_oxidizing_3d_disulfides,

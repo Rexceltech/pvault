@@ -2417,15 +2417,32 @@ fn append_long_disordered_segment_diagnostic(
                     )
                 },
             );
-            (
-                AuditIssueSeverity::Info,
-                format!(
-                    "1D fallback disorder prediction (TOP-IDP25 / SEG-20 over 3D-unobserved region {span_lbl} >= 50 aa); verify against AlphaFold/PDB 3D structure before truncating."
-                ),
-                "1D disorder predictors are INFO-only without 3D structural confirmation; run AlphaFold/ColabFold or inspect a full-length 3D template before manually cropping this region."
-                    .to_owned(),
-                None,
-            )
+            let has_full_3d_coverage = chain
+                .surface_audit
+                .as_ref()
+                .and_then(|sa| sa.template_coverage_pct)
+                .is_some_and(|cov| cov >= 90);
+            if has_full_3d_coverage {
+                (
+                    AuditIssueSeverity::Info,
+                    format!(
+                        "Moderate-confidence / mixed 3D region with 1D disorder signal ({span_lbl} >= 50 aa, below the >= 50 aa pure pLDDT < 50 3D-confirmed threshold); inspect per-residue 3D confidence before truncating."
+                    ),
+                    "Region is covered by a 3D template at moderate confidence (pLDDT 50-70 or fragmented < 50 aa pLDDT < 50 sub-runs); inspect local per-residue 3D confidence, secondary structure, and functional motifs before manually cropping."
+                        .to_owned(),
+                    None,
+                )
+            } else {
+                (
+                    AuditIssueSeverity::Info,
+                    format!(
+                        "1D fallback disorder prediction (TOP-IDP25 / SEG-20 over 3D-unobserved region {span_lbl} >= 50 aa); verify against AlphaFold/PDB 3D structure before truncating."
+                    ),
+                    "1D disorder predictors are INFO-only without 3D structural confirmation; run AlphaFold/ColabFold or inspect a full-length 3D template before manually cropping this region."
+                        .to_owned(),
+                    None,
+                )
+            }
         }
     };
     out.emit_issue(
@@ -3200,6 +3217,8 @@ fn append_cytosolic_protein_sol_diagnostics(
     }
 }
 
+pub(super) const ORGANELLE_NO_EXP_3D_SKIP_REASON: &str = "Mature-PDB N-terminal overhang check skipped: no experimental PDB 3D reference (>=80% id, >=40 aa).";
+
 /// Emits objective experimental mature-PDB N-terminal overhang findings and eukaryotic `Secreted`
 /// C-terminal `[KH]DEL` ER-retention motif warnings (`AuditIssueCode::OrganelleTargetingSignalDetected`),
 /// or an explicit `INV-SCI-EXTERNAL-ORACLE-1` `Skipped` abstention record
@@ -3209,6 +3228,7 @@ fn append_cytosolic_protein_sol_diagnostics(
 pub(super) fn append_chain_organelle_targeting_diagnostic(
     chain: &ChainViabilityDto,
     audit: &OrganelleTargetingAudit,
+    opt_out_collapse_mask: super::ComplexOptOutCollapseMask,
     out: &mut DiagnosticSink,
 ) {
     let cat = ConstructDiagnosticCategory::TopologyAndIntent;
@@ -3218,11 +3238,11 @@ pub(super) fn append_chain_organelle_targeting_diagnostic(
         ExperimentalNTermOverhangOutcome::Skipped(
             OrganelleTargetingAbstention::NoExperimental3dReference,
         ) => {
-            if audit.er_retention.is_none() {
+            if audit.er_retention.is_none() && !opt_out_collapse_mask.defers_organelle_skip() {
                 out.emit_skipped_chain(
                     chain.chain_id,
                     AuditSkippedCode::OrganelleTargetingCheckSkipped,
-                    "Mature-PDB N-terminal overhang check skipped: no experimental PDB 3D reference (>=80% id, >=40 aa).",
+                    ORGANELLE_NO_EXP_3D_SKIP_REASON,
                 );
             }
         }

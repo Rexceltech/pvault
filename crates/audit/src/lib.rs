@@ -1659,6 +1659,7 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) buffer_audit: Option<pvault_core::biophysics::IsoelectricBufferAuditDto>,
     pub(crate) cropped_buffer_audit: Option<pvault_core::biophysics::IsoelectricBufferAuditDto>,
     pub(crate) has_truncated_globular_domain: bool,
+    pub(crate) organelle_skip: chain_eval::organelle::OrganelleSkipFlags,
     pub(crate) compartment_hints: Vec<String>,
     pub(crate) oxidizing_3d_disulfides: Option<u16>,
     pub(crate) cofactors: Vec<dto::CofactorAnnotationDto>,
@@ -1695,6 +1696,7 @@ impl ChainEvaluatedSummary {
             buffer_audit: self.buffer_audit,
             cropped_buffer_audit: self.cropped_buffer_audit,
             has_truncated_globular_domain: self.has_truncated_globular_domain,
+            organelle_skip: self.organelle_skip,
             compartment_hints: self.compartment_hints.clone(),
             oxidizing_3d_disulfides: self.oxidizing_3d_disulfides,
             cofactors: self.cofactors.clone(),
@@ -1712,6 +1714,7 @@ impl ChainEvaluatedSummary {
             buffer_audit: None,
             cropped_buffer_audit: None,
             has_truncated_globular_domain: false,
+            organelle_skip: chain_eval::organelle::OrganelleSkipFlags::NONE,
             compartment_hints: Vec::new(),
             oxidizing_3d_disulfides: None,
             cofactors: Vec::new(),
@@ -1725,6 +1728,7 @@ struct ComplexEvalInputs<'a> {
     full_partition: &'a SequenceEquivalencePartition,
     effective_paired_counts: Option<MultimerPairingSummary>,
     chain_summaries: &'a [ChainEvaluatedSummary],
+    opt_out_collapse_mask: ComplexOptOutCollapseMask,
 }
 
 struct ReportDiagnosticOutputs<'a> {
@@ -1824,6 +1828,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &novelty_eval.shared_pdb_assemblies,
             out.cropped_chain_ids,
             policy,
+            out.raw_sink,
+            out.pre_dedup_post_crop_sink,
+        );
+        diagnostics::multimer::emit_deferred_organelle_skipped_diagnostics(
+            valid_summaries,
+            ctx.opt_out_collapse_mask,
             out.raw_sink,
             out.pre_dedup_post_crop_sink,
         );
@@ -2111,6 +2121,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 full_partition: cargo_classes,
                 effective_paired_counts,
                 chain_summaries: &chain_summaries,
+                opt_out_collapse_mask,
             },
             &mut novelty_eval,
             &mut diag_out,
@@ -2649,7 +2660,10 @@ fn assemble_and_finalize_audit_report(
         compartment_conflict: parts.pairing_eval.compartment_conflict,
         compartment_summary: parts.pairing_eval.compartment_summary,
         cofactors: parts.cofactors,
-        shared_pdb_assemblies: parts.novelty_eval.shared_pdb_assemblies,
+        shared_pdb_assemblies: multimer::select_subset_diverse_wire_assemblies(
+            parts.novelty_eval.shared_pdb_assemblies,
+            multimer::MAX_WIRE_SHARED_PDB_ASSEMBLIES,
+        ),
         issues,
         checks,
         post_crop,

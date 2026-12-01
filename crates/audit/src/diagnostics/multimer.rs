@@ -125,8 +125,9 @@ fn format_cofactor_prose_label(
 
 #[derive(Default)]
 struct CofactorClassBucket<'a> {
-    verified_labels: Vec<std::borrow::Cow<'a, str>>,
-    candidate_labels: Vec<&'a str>,
+    pdb_holo_labels: Vec<std::borrow::Cow<'a, str>>,
+    geometry_3d_labels: Vec<&'a str>,
+    motif_1d_labels: Vec<&'a str>,
     chain_ids: Vec<u32>,
     best_posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
     best_posterior_label: Option<&'a str>,
@@ -171,16 +172,22 @@ impl<'a> CofactorClassBucket<'a> {
     fn push(
         &mut self,
         label: &'a str,
-        verified_3d: bool,
+        provenance: crate::dto::CofactorProvenance,
         chain_ids: &[u32],
         posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
         occupancy: Option<crate::chain_eval::holo_propagate::PdbHoloOccupancy>,
     ) {
-        if verified_3d {
-            self.verified_labels
-                .push(format_cofactor_prose_label(label, occupancy));
-        } else {
-            self.candidate_labels.push(label);
+        match provenance {
+            crate::dto::CofactorProvenance::PdbHolo => {
+                self.pdb_holo_labels
+                    .push(format_cofactor_prose_label(label, occupancy));
+            }
+            crate::dto::CofactorProvenance::Geometry3d => {
+                self.geometry_3d_labels.push(label);
+            }
+            crate::dto::CofactorProvenance::Motif1d => {
+                self.motif_1d_labels.push(label);
+            }
         }
         extend_unique_sorted_chain_ids(&mut self.chain_ids, chain_ids);
         select_stronger_cofactor_posterior(
@@ -193,22 +200,44 @@ impl<'a> CofactorClassBucket<'a> {
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.verified_labels.is_empty() && self.candidate_labels.is_empty()
+        self.pdb_holo_labels.is_empty()
+            && self.geometry_3d_labels.is_empty()
+            && self.motif_1d_labels.is_empty()
     }
 
-    fn format_message(&self, verified_prefix: &str, candidate_prefix: &str) -> String {
-        match (
-            self.verified_labels.is_empty(),
-            self.candidate_labels.is_empty(),
-        ) {
-            (false, true) => format!("{verified_prefix}: {}.", self.verified_labels.join(", ")),
-            (true, false) => format!("{candidate_prefix}: {}.", self.candidate_labels.join(", ")),
-            (false, false) => format!(
-                "{verified_prefix}: {}; additional unverified 1D candidate(s): {}.",
-                self.verified_labels.join(", "),
-                self.candidate_labels.join(", ")
-            ),
-            (true, true) => String::new(),
+    fn format_message(
+        &self,
+        pdb_holo_prefix: &str,
+        geometry_3d_prefix: &str,
+        motif_1d_prefix: &str,
+    ) -> String {
+        let mut clauses: Vec<String> = Vec::with_capacity(3);
+        if !self.pdb_holo_labels.is_empty() {
+            clauses.push(format!(
+                "{pdb_holo_prefix}: {}",
+                self.pdb_holo_labels.join(", ")
+            ));
+        }
+        if !self.geometry_3d_labels.is_empty() {
+            let prefix = if clauses.is_empty() {
+                geometry_3d_prefix
+            } else {
+                "additional 3D-geometry-inferred apo candidate(s)"
+            };
+            clauses.push(format!("{prefix}: {}", self.geometry_3d_labels.join(", ")));
+        }
+        if !self.motif_1d_labels.is_empty() {
+            let prefix = if clauses.is_empty() {
+                motif_1d_prefix
+            } else {
+                "additional unverified 1D candidate(s)"
+            };
+            clauses.push(format!("{prefix}: {}", self.motif_1d_labels.join(", ")));
+        }
+        if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("{}.", clauses.join("; "))
         }
     }
 }
@@ -260,7 +289,7 @@ fn partition_cofactor_buckets(
                 } else {
                     b.prosthetic.push(
                         &ann.label,
-                        ann.verified_3d,
+                        ann.provenance,
                         &ann.chain_ids,
                         ann.bayesian_posterior,
                         ann.pdb_holo_occupancy,
@@ -270,7 +299,7 @@ fn partition_cofactor_buckets(
             CofactorClass::FoldingEssentialLigand => {
                 b.folding.push(
                     &ann.label,
-                    ann.verified_3d,
+                    ann.provenance,
                     &ann.chain_ids,
                     ann.bayesian_posterior,
                     ann.pdb_holo_occupancy,
@@ -279,7 +308,7 @@ fn partition_cofactor_buckets(
             CofactorClass::ReversibleCatalyticSubstrate => {
                 b.substrate.push(
                     &ann.label,
-                    ann.verified_3d,
+                    ann.provenance,
                     &ann.chain_ids,
                     ann.bayesian_posterior,
                     ann.pdb_holo_occupancy,
@@ -288,7 +317,7 @@ fn partition_cofactor_buckets(
             CofactorClass::SmallMoleculeLigandOrInhibitor => {
                 b.small_molecule.push(
                     &ann.label,
-                    ann.verified_3d,
+                    ann.provenance,
                     &ann.chain_ids,
                     None,
                     ann.pdb_holo_occupancy,
@@ -303,23 +332,38 @@ fn emit_small_molecule_ligand_diagnostic(
     small_molecule: &CofactorClassBucket<'_>,
     sink: &mut DiagnosticSink,
 ) {
-    let message = if !small_molecule.verified_labels.is_empty()
-        && small_molecule.candidate_labels.is_empty()
+    let message = if !small_molecule.pdb_holo_labels.is_empty()
+        && small_molecule.geometry_3d_labels.is_empty()
+        && small_molecule.motif_1d_labels.is_empty()
     {
         format!(
             "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {}. Pocket residues are protected from surface mutagenesis.",
-            small_molecule.verified_labels.join(", ")
+            small_molecule.pdb_holo_labels.join(", ")
         )
-    } else if small_molecule.verified_labels.is_empty() {
-        format!(
-            "Sequence/annotation small-molecule ligand or enzyme hint(s) without 3D holo verification: {}.",
-            small_molecule.candidate_labels.join(", ")
+    } else if small_molecule.pdb_holo_labels.is_empty() {
+        small_molecule.format_message(
+            "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket",
+            "3D-geometry-inferred small-molecule ligand candidate(s) without crystallographic holo verification",
+            "Sequence/annotation small-molecule ligand or enzyme hint(s) without 3D holo verification",
         )
     } else {
+        let mut extras = Vec::new();
+        if !small_molecule.geometry_3d_labels.is_empty() {
+            extras.push(format!(
+                "additional 3D-geometry-inferred apo candidate(s): {}",
+                small_molecule.geometry_3d_labels.join(", ")
+            ));
+        }
+        if !small_molecule.motif_1d_labels.is_empty() {
+            extras.push(format!(
+                "additional unverified 1D annotation hint(s): {}",
+                small_molecule.motif_1d_labels.join(", ")
+            ));
+        }
         format!(
-            "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {} (pocket residues protected from surface mutagenesis); additional unverified 1D annotation hint(s): {}.",
-            small_molecule.verified_labels.join(", "),
-            small_molecule.candidate_labels.join(", ")
+            "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {} (pocket residues protected from surface mutagenesis); {}.",
+            small_molecule.pdb_holo_labels.join(", "),
+            extras.join("; ")
         )
     };
     sink.emit_issue(
@@ -387,6 +431,7 @@ pub(crate) fn emit_classified_cofactor_diagnostics_with_host(
     if !buckets.prosthetic.is_empty() {
         let message = buckets.prosthetic.format_message(
             "Structurally coordinated prosthetic metal / redox cofactor(s) verified",
+            "3D-geometry-inferred prosthetic metal / redox cofactor candidate(s) (apo coordination geometry, no crystallographic holo ligand)",
             "Prosthetic metal / redox cofactor candidate(s) detected (1D motif/Pfam, unverified in 3D)",
         );
         let mut item = AuditIssueDto::for_complex(
@@ -409,6 +454,7 @@ pub(crate) fn emit_classified_cofactor_diagnostics_with_host(
     if !buckets.folding.is_empty() {
         let message = buckets.folding.format_message(
             "3D-verified folding-essential ligand(s) detected",
+            "3D-geometry-inferred folding-essential ligand candidate(s) (apo coordination geometry, no crystallographic holo ligand)",
             "Folding-essential ligand candidate(s) detected (1D motif/Pfam, unverified in 3D)",
         );
         let mut item = AuditIssueDto::for_complex(
@@ -431,6 +477,7 @@ pub(crate) fn emit_classified_cofactor_diagnostics_with_host(
     if !buckets.substrate.is_empty() {
         let message = buckets.substrate.format_message(
             "3D-observed reversible catalytic substrate / co-substrate(s)",
+            "3D-geometry-inferred reversible catalytic substrate / co-substrate candidate(s) (apo geometry, no crystallographic holo ligand)",
             "Reversible catalytic substrate / co-substrate motif(s) (unverified in 3D)",
         );
         let mut item = AuditIssueDto::for_complex(
@@ -712,5 +759,57 @@ pub(crate) fn emit_complex_membrane_intent_diagnostics(
             pre_dedup_post_crop_sink.emit_issue(issue.clone());
         }
         raw_sink.emit_issue(issue);
+    }
+}
+
+/// Emits deferred `ORGANELLE_TARGETING_CHECK_SKIPPED` records strictly BEFORE
+/// `dedup_all_reconciled_post_crop_diagnostics` (`INV-AUDIT-WRITEONLY-SINK-1`,
+/// `INV-W3C-HYGIENE-TOTALITY-3`).
+///
+/// When `opt_out_collapse_mask.defers_organelle_skip()` holds and every unique chain in the
+/// complex skipped under `NoExperimental3dReference` (e.g., an all-AFDB multi-chain complex),
+/// emits a single complex-scoped (`chain_id: None`) entry instead of `N` duplicate per-chain rows;
+/// otherwise emits exact per-chain skips into `raw_sink` and `pre_dedup_post_crop_sink`.
+pub(crate) fn emit_deferred_organelle_skipped_diagnostics(
+    summaries: &[crate::ChainEvaluatedSummary],
+    opt_out_collapse_mask: super::ComplexOptOutCollapseMask,
+    raw_sink: &mut DiagnosticSink,
+    pre_dedup_post_crop_sink: &mut DiagnosticSink,
+) {
+    if !opt_out_collapse_mask.defers_organelle_skip() {
+        return;
+    }
+    let unique: Vec<&crate::ChainEvaluatedSummary> = summaries
+        .iter()
+        .filter_map(|s| match s.as_evaluated_ref() {
+            crate::EvaluatedChainRef::Unique(u) => Some(u),
+            crate::EvaluatedChainRef::IdenticalCopy => None,
+        })
+        .collect();
+    if unique.len() >= 2 && unique.iter().all(|s| s.organelle_skip.raw_skipped()) {
+        raw_sink.emit_skipped_complex(
+            AuditSkippedCode::OrganelleTargetingCheckSkipped,
+            format!(
+                "All {} unique chains: mature-PDB N-terminal overhang check skipped (no experimental PDB 3D reference >=80% id, >=40 aa).",
+                unique.len()
+            ),
+        );
+        return;
+    }
+    for s in unique {
+        if s.organelle_skip.raw_skipped() {
+            raw_sink.emit_skipped_chain(
+                s.chain_id,
+                AuditSkippedCode::OrganelleTargetingCheckSkipped,
+                super::one_d_and_topology::ORGANELLE_NO_EXP_3D_SKIP_REASON,
+            );
+        }
+        if s.organelle_skip.cropped_skipped() {
+            pre_dedup_post_crop_sink.emit_skipped_chain(
+                s.chain_id,
+                AuditSkippedCode::OrganelleTargetingCheckSkipped,
+                super::one_d_and_topology::ORGANELLE_NO_EXP_3D_SKIP_REASON,
+            );
+        }
     }
 }

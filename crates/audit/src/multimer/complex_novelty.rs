@@ -434,13 +434,20 @@ pub(super) struct HitAlignmentSummary {
     pdb_chain: String,
     pub(super) pct_id_1d: u8,
     pub(super) cov_query: u8,
+    pub(super) cov_target: u8,
     pub(super) tm_score: f32,
+    pub(super) resolution_x100: u16,
     pub(super) target_span: pvault_core::types::ModelAtomSpan1,
 }
 
 impl HitAlignmentSummary {
-    fn rank_key(&self) -> (u8, u8, i32) {
-        (self.pct_id_1d, self.cov_query, tm_milli_i32(self.tm_score))
+    fn rank_key(&self) -> (u8, u8, u8, i32) {
+        (
+            self.pct_id_1d,
+            self.cov_query,
+            self.cov_target,
+            tm_milli_i32(self.tm_score),
+        )
     }
 
     fn is_strong_paralog_match(&self) -> bool {
@@ -478,7 +485,52 @@ impl HitAlignmentSummary {
 )]
 #[inline]
 pub(super) fn tm_milli_i32(tm_score: f32) -> i32 {
-    (tm_score.clamp(0.0, 1.0) * 1000.0).round() as i32
+    if tm_score.is_finite() {
+        (tm_score.clamp(0.0, 1.0) * 1000.0).round() as i32
+    } else {
+        0
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "finite clamped tm_score in 0.0..=1.0 scaled by 1_000_000.0 is non-negative and <= 1_000_000 (fits u32)"
+)]
+#[inline]
+fn tm_micro_u32(tm_score: f32) -> u32 {
+    if tm_score.is_finite() {
+        (tm_score.clamp(0.0, 1.0) * 1_000_000.0).round() as u32
+    } else {
+        0
+    }
+}
+
+/// Maps missing/NMR resolution (`0`) to `u16::MAX` so valid crystallographic resolutions
+/// (`1..=u16::MAX - 1`) always sort ahead of unannotated/NMR entries in ascending order
+/// (`INV-W3C-SHARED-PDB-RANK-2`).
+#[inline]
+pub(super) const fn effective_resolution_x100(raw_res_x100: u16) -> u16 {
+    if raw_res_x100 == 0 {
+        u16::MAX
+    } else {
+        raw_res_x100
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "finite positive resolution_angstroms scaled by 100.0 is clamped to 1.0..=65534.0 (fits u16)"
+)]
+#[inline]
+fn resolution_angstroms_to_x100(res_a: Option<f32>) -> u16 {
+    match res_a {
+        Some(r) if r.is_finite() && r > 0.0 => {
+            (r * 100.0).round().clamp(1.0, f32::from(u16::MAX - 1)) as u16
+        }
+        _ => 0,
+    }
 }
 
 fn resolve_authoritative_monomer_assembly1_meta(
@@ -1164,7 +1216,9 @@ fn ingest_hits_by_stem(
                 pdb_chain,
                 pct_id_1d: hit.pct_id_1d,
                 cov_query: hit.cov_query,
+                cov_target: hit.cov_target,
                 tm_score: hit.tm_score,
+                resolution_x100: resolution_angstroms_to_x100(hit.resolution_angstroms),
                 target_span: hit.target_span,
             };
             let mut cls_slot = ent.class_best.remove(&u);
@@ -1250,20 +1304,47 @@ struct BipartiteAssembliesOutcome {
     paralog_competitions: Vec<ParalogCompetitionFinding>,
 }
 
+/// Maximum number of shared multi-chain PDB assemblies emitted on wire DTOs (`INV-W3C-SHARED-PDB-RANK-2`).
+pub(crate) const MAX_WIRE_SHARED_PDB_ASSEMBLIES: usize = 8;
+
+/// Cohesive output of `materialize_stem_subunit_mappings` preserving exact bidirectional target
+/// coverage and fallback resolution without altering wire `PdbSubunitMappingDto`.
+struct MaterializedStemMappings {
+    mappings: Vec<PdbSubunitMappingDto>,
+    min_cov_target: u8,
+    fallback_resolution_x100: u16,
+}
+
 struct RankedSharedAssembly {
     dto: SharedPdbAssemblyDto,
     min_id: u8,
-    min_cov: u8,
-    direct_asu_mapped_chains: usize,
+    min_cov_query: u8,
+    min_cov_target: u8,
+    sum_tm_micro: u64,
+    sum_cov_query: u32,
+    effective_resolution_x100: u16,
 }
 
-fn record_resolved_mappings_and_count_direct_asu(
+impl RankedSharedAssembly {
+    /// Bidirectional exact-solved tier (`min_id >= 90 && min_cov_query >= 70 && min_cov_target >= 70`)
+    /// preventing crystallization fusion chimeras (`cov_target < 70%`) or severed domains from
+    /// entering the exact-solved tier (`INV-W3C-SHARED-PDB-RANK-2`).
+    #[inline]
+    const fn is_exact_solved(&self) -> bool {
+        self.min_id >= 90 && self.min_cov_query >= 70 && self.min_cov_target >= 70
+    }
+}
+
+fn record_resolved_mappings_and_resolution(
     pdb_id: &str,
     entities: &[StemPolymerEntity],
     mappings: &[PdbSubunitMappingDto],
+    p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    fallback_resolution_x100: u16,
     resolved_chains: &mut BTreeMap<(String, String), ResolvedAssemblyChain>,
-) -> usize {
-    let mut direct_asu_mapped_chains = 0usize;
+) -> u16 {
+    let view_opt = p3d_opt.map(StructureVaultReader::index_view);
+    let mut best_eff_res = u16::MAX;
     for mapping in mappings {
         let resolved_opt = entities.iter().find_map(|ent| {
             ent.pdb_chains
@@ -1272,33 +1353,62 @@ fn record_resolved_mappings_and_count_direct_asu(
         });
         if let Some(rc) = resolved_opt {
             resolved_chains.insert((pdb_id.to_owned(), mapping.pdb_chain.clone()), rc);
-            if rc.is_direct_asu_chain() {
-                direct_asu_mapped_chains += 1;
+            if let Some(view) = view_opt.as_ref() {
+                let soa = view.soa_3d();
+                let idx = rc.source_cid.get() as usize;
+                if idx < soa.num_chains() {
+                    let eff = effective_resolution_x100(soa.resolution_hundredths_at(idx));
+                    best_eff_res = best_eff_res.min(eff);
+                }
             }
-        } else {
-            direct_asu_mapped_chains += 1;
         }
     }
-    direct_asu_mapped_chains
+    if best_eff_res == u16::MAX {
+        effective_resolution_x100(fallback_resolution_x100)
+    } else {
+        best_eff_res
+    }
 }
 
 fn build_ranked_shared_assembly(
     pdb_id: String,
     entities: &[StemPolymerEntity],
-    mappings: Vec<PdbSubunitMappingDto>,
+    materialized: MaterializedStemMappings,
+    p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     resolved_chains: &mut BTreeMap<(String, String), ResolvedAssemblyChain>,
 ) -> RankedSharedAssembly {
-    let direct_asu_mapped_chains = record_resolved_mappings_and_count_direct_asu(
+    let MaterializedStemMappings {
+        mappings,
+        min_cov_target,
+        fallback_resolution_x100,
+    } = materialized;
+    let effective_resolution_x100 = record_resolved_mappings_and_resolution(
         &pdb_id,
         entities,
         &mappings,
+        p3d_opt,
+        fallback_resolution_x100,
         resolved_chains,
     );
     let min_id = mappings.iter().map(|m| m.pct_id_1d).min().unwrap_or(0);
-    let min_cov = mappings.iter().map(|m| m.cov_query).min().unwrap_or(0);
+    let min_cov_query = mappings.iter().map(|m| m.cov_query).min().unwrap_or(0);
     let max_pct_id_1d = mappings.iter().map(|m| m.pct_id_1d).max().unwrap_or(0);
     let max_cov_query = mappings.iter().map(|m| m.cov_query).max().unwrap_or(0);
-    let max_tm_score = mappings.iter().map(|m| m.tm_score).fold(0.0_f32, f32::max);
+    let max_tm_score = mappings
+        .iter()
+        .map(|m| {
+            if m.tm_score.is_finite() {
+                m.tm_score
+            } else {
+                0.0
+            }
+        })
+        .fold(0.0_f32, f32::max);
+    let sum_tm_micro: u64 = mappings
+        .iter()
+        .map(|m| u64::from(tm_micro_u32(m.tm_score)))
+        .sum();
+    let sum_cov_query: u32 = mappings.iter().map(|m| u32::from(m.cov_query)).sum();
     RankedSharedAssembly {
         dto: SharedPdbAssemblyDto {
             pdb_id,
@@ -1308,8 +1418,11 @@ fn build_ranked_shared_assembly(
             max_tm_score,
         },
         min_id,
-        min_cov,
-        direct_asu_mapped_chains,
+        min_cov_query,
+        min_cov_target,
+        sum_tm_micro,
+        sum_cov_query,
+        effective_resolution_x100,
     }
 }
 
@@ -1356,20 +1469,20 @@ fn collect_bipartite_shared_pdb_assemblies(
                 &mut atoms_cache,
             )
         });
-        let mappings = materialize_stem_subunit_mappings(
+        let materialized = materialize_stem_subunit_mappings(
             &classes,
             &entities,
             &assignment,
             allowed_opt.as_ref(),
             orig_chain_ids,
         );
-        let is_multichain = mappings.len() >= 2;
+        let is_multichain = materialized.mappings.len() >= 2;
         if is_multichain {
             record_coassembled_distinct_pairs(
                 &classes,
                 &entities,
                 &assignment,
-                &mappings,
+                &materialized.mappings,
                 orig_chain_ids,
                 &mut coassembled_distinct_pairs,
             );
@@ -1387,7 +1500,8 @@ fn collect_bipartite_shared_pdb_assemblies(
             ranked_shared.push(build_ranked_shared_assembly(
                 pdb_id,
                 &entities,
-                mappings,
+                materialized,
+                p3d_opt,
                 &mut resolved_chains,
             ));
         }
@@ -1395,9 +1509,7 @@ fn collect_bipartite_shared_pdb_assemblies(
 
     paralog_witnesses.retain(|pair, _| !coassembled_distinct_pairs.contains(pair));
 
-    let shared = sort_and_truncate_shared_assemblies(ranked_shared);
-    let kept_stems: BTreeSet<&str> = shared.iter().map(|a| a.pdb_id.as_str()).collect();
-    resolved_chains.retain(|(pdb_id, _), _| kept_stems.contains(pdb_id.as_str()));
+    let shared = sort_ranked_shared_assemblies(ranked_shared);
 
     let paralog_competitions = build_paralog_competition_findings(
         parsed_chains,
@@ -1412,7 +1524,10 @@ fn collect_bipartite_shared_pdb_assemblies(
     }
 }
 
-fn sort_and_truncate_shared_assemblies(
+/// Deterministically sorts all shared multi-chain PDB assemblies without truncating so internal
+/// Stage-5 consumers (`interfaces.rs`, pairing, membrane-bridging) see the complete ranked
+/// universe (`INV-W3C-SHARED-PDB-RANK-2`).
+fn sort_ranked_shared_assemblies(
     mut ranked: Vec<RankedSharedAssembly>,
 ) -> Vec<SharedPdbAssemblyDto> {
     ranked.sort_by(|a, b| {
@@ -1420,16 +1535,73 @@ fn sort_and_truncate_shared_assemblies(
             .subunit_mappings
             .len()
             .cmp(&a.dto.subunit_mappings.len())
+            .then_with(|| b.is_exact_solved().cmp(&a.is_exact_solved()))
+            .then_with(|| b.sum_tm_micro.cmp(&a.sum_tm_micro))
+            .then_with(|| b.sum_cov_query.cmp(&a.sum_cov_query))
+            .then_with(|| b.min_cov_query.cmp(&a.min_cov_query))
+            .then_with(|| {
+                a.effective_resolution_x100
+                    .cmp(&b.effective_resolution_x100)
+            })
             .then_with(|| b.min_id.cmp(&a.min_id))
-            .then_with(|| b.min_cov.cmp(&a.min_cov))
-            .then_with(|| b.direct_asu_mapped_chains.cmp(&a.direct_asu_mapped_chains))
             .then_with(|| b.dto.max_pct_id_1d.cmp(&a.dto.max_pct_id_1d))
-            .then_with(|| b.dto.max_cov_query.cmp(&a.dto.max_cov_query))
-            .then_with(|| b.dto.max_tm_score.total_cmp(&a.dto.max_tm_score))
             .then_with(|| a.dto.pdb_id.cmp(&b.dto.pdb_id))
     });
-    ranked.truncate(8);
     ranked.into_iter().map(|r| r.dto).collect()
+}
+
+/// Builds the canonical sorted, deduplicated query-chain subset key covered by a shared assembly.
+pub(crate) fn assembly_covered_chain_subset(asm: &SharedPdbAssemblyDto) -> Vec<u32> {
+    let mut subset: Vec<u32> = asm
+        .subunit_mappings
+        .iter()
+        .map(|m| m.query_chain_id)
+        .collect();
+    subset.sort_unstable();
+    subset.dedup();
+    subset
+}
+
+/// Selects up to `max_wire` assemblies for wire DTO emission via deterministic two-pass
+/// subset-diverse selection (`INV-W3C-SHARED-PDB-RANK-2`):
+/// 1. Pass 1 reserves the highest-ranked assembly for each distinct covered query-chain subset.
+/// 2. Pass 2 backfills remaining slots up to `max_wire` in global rank order.
+///
+/// The output preserves strict global rank order (guaranteeing `wire[0] == ranked[0]`).
+#[must_use]
+pub(crate) fn select_subset_diverse_wire_assemblies(
+    ranked: Vec<SharedPdbAssemblyDto>,
+    max_wire: usize,
+) -> Vec<SharedPdbAssemblyDto> {
+    if ranked.len() <= max_wire {
+        return ranked;
+    }
+    let mut selected = vec![false; ranked.len()];
+    let mut selected_count = 0usize;
+    let mut seen_subsets: BTreeSet<Vec<u32>> = BTreeSet::new();
+    for (idx, asm) in ranked.iter().enumerate() {
+        if selected_count >= max_wire {
+            break;
+        }
+        if seen_subsets.insert(assembly_covered_chain_subset(asm)) {
+            selected[idx] = true;
+            selected_count += 1;
+        }
+    }
+    for is_sel in &mut selected {
+        if selected_count >= max_wire {
+            break;
+        }
+        if !*is_sel {
+            *is_sel = true;
+            selected_count += 1;
+        }
+    }
+    ranked
+        .into_iter()
+        .zip(selected)
+        .filter_map(|(asm, keep)| keep.then_some(asm))
+        .collect()
 }
 
 fn compute_class_entity_weight(
@@ -1544,8 +1716,15 @@ fn materialize_stem_subunit_mappings(
     assignment: &[(usize, usize)],
     allowed_chains: Option<&BTreeMap<usize, BTreeSet<String>>>,
     orig_chain_ids: Option<&[u32]>,
-) -> Vec<PdbSubunitMappingDto> {
+) -> MaterializedStemMappings {
     let mut mappings = Vec::new();
+    let mut min_cov_target = u8::MAX;
+    let mut best_fallback_eff_res = u16::MAX;
+    let mut record_hit_metrics = |hit: &HitAlignmentSummary| {
+        min_cov_target = min_cov_target.min(hit.cov_target);
+        best_fallback_eff_res =
+            best_fallback_eff_res.min(effective_resolution_x100(hit.resolution_x100));
+    };
     for &(u, e) in assignment {
         let Some(cls) = classes.get(u) else {
             continue;
@@ -1581,6 +1760,7 @@ fn materialize_stem_subunit_mappings(
         {
             let q_idx = cls.chain_indices[0];
             let hit = ent.chain_best.get(&q_idx).unwrap_or(class_edge);
+            record_hit_metrics(hit);
             mappings.push(PdbSubunitMappingDto {
                 query_chain_id: resolve_orig_chain_id(orig_chain_ids, q_idx),
                 pdb_chain: class_edge.pdb_chain.clone(),
@@ -1594,6 +1774,7 @@ fn materialize_stem_subunit_mappings(
         for (&q_idx, (pdb_chain, rec)) in cls.chain_indices.iter().zip(filtered_chains).take(copies)
         {
             let hit = ent.chain_best.get(&q_idx).unwrap_or(class_edge);
+            record_hit_metrics(hit);
             mappings.push(PdbSubunitMappingDto {
                 query_chain_id: resolve_orig_chain_id(orig_chain_ids, q_idx),
                 pdb_chain: pdb_chain.clone(),
@@ -1605,7 +1786,19 @@ fn materialize_stem_subunit_mappings(
         }
     }
     mappings.sort_by_key(|m| m.query_chain_id);
-    mappings
+    MaterializedStemMappings {
+        min_cov_target: if mappings.is_empty() {
+            0
+        } else {
+            min_cov_target
+        },
+        fallback_resolution_x100: if best_fallback_eff_res == u16::MAX {
+            0
+        } else {
+            best_fallback_eff_res
+        },
+        mappings,
+    }
 }
 
 fn record_coassembled_distinct_pairs(
