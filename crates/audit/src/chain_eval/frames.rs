@@ -17,15 +17,14 @@ use crate::linkers_orthologs::ChainDomainsAndLinkers;
 use crate::surface_and_rescue::ResolvedDualTrackTemplates;
 use pvault_core::biophysics::{
     BuiltInFusionTagHit, CleavageMatureProfileDto, ExtremeCTagPolicy, FusionTagTerminus,
-    MIN_MATURE_CORE_LEN, ProteaseCutHit, SignalPeptideOverride, SignalPeptideProvenance,
-    SolubleCoreCropDto, TopologySpanDto, TopologySpanKind, detect_builtin_fusion_tag,
-    peel_chained_n_terminal_protease, resolve_signal_peptide_residues,
+    MIN_MATURE_CORE_LEN, ProteaseCutHit, SignalPeptideOverride, SolubleCoreCropDto,
+    TopologySpanDto, TopologySpanKind, detect_builtin_fusion_tag, peel_chained_n_terminal_protease,
     scan_terminal_engineering_cassettes_with_policy,
 };
 use pvault_core::types::{
     CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameMaskRef,
     FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SeqId, SequenceTermini,
-    SubcellularLocation, TOPOLOGY_TM_SENTINEL, unpack_topology_sp, unpack_topology_tm,
+    SubcellularLocation,
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::VaultLookupExt;
@@ -35,7 +34,7 @@ use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dPackedResidueTable, StructureVaultReader};
 use pvault_storage::reader::VaultReader;
 use std::borrow::Cow;
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::NonZeroU32;
 use std::ops::Range;
 
 /// Wootton & Federhen (1993) Shannon sequence entropy threshold (bits) below which a protein
@@ -470,9 +469,6 @@ pub(crate) struct ResolvedChainTemplateEntry {
     pub(crate) dual_track: ResolvedDualTrackTemplates,
     pub(crate) primary_exp_cid: Option<P3dChainId>,
     pub(crate) experimental_cids: Vec<P3dChainId>,
-    pub(crate) cargo_sp_override: SignalPeptideOverride,
-    pub(crate) eval_sp_override: SignalPeptideOverride,
-    pub(crate) eval_curated_stored_tm: Option<u8>,
 }
 
 /// Single-pass per-chain resolved 3D template catalog shared between `surface_audit` and
@@ -783,8 +779,7 @@ impl<'a> MatureCargoView<'a> {
 
     /// Returns the post-signal-peptide mature residue slice respecting single-authority
     /// [`ResolvedSignalPeptide`] (trimming strictly when `sp` is `Active` and overlaps the
-    /// N-terminus of `expressed_span`; leaving `self.residues()` untouched when `None`,
-    /// `ActiveUnlocalizedCurated`, or `SuppressedCytoplasmic`).
+    /// N-terminus of `expressed_span`; leaving `self.residues()` untouched when `Absent`).
     #[must_use]
     pub(crate) fn post_sp_residues(self, sp: ResolvedSignalPeptide) -> &'a [Residue] {
         let Some(sp_end) = sp.cleavage_pos() else {
@@ -920,7 +915,6 @@ impl<'a> TargetCoreView<'a> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExpressedSpContext {
     pub(super) has_signal_peptide: bool,
-    pub(super) provenance: Option<SignalPeptideProvenance>,
     pub(super) cleavage_pos: Option<ConstructPos1>,
     pub(super) topology_span: Option<TopologySpanDto>,
 }
@@ -1363,9 +1357,12 @@ fn shift_text_aa_coords(text: &str, offset0: u16) -> Option<String> {
     changed.then_some(out)
 }
 
-/// Opportunistic reviewed Swiss-Prot reference annotations resolved via exact-sequence lookup
-/// against `VaultService::reviewed_reference_vault()` (`INV-S1B-ZERO-COPY-MMAP-1`,
-/// `INV-S1B-COORD-REBASE-TOTALITY-3`, `INV-S1B-CURATED-PROVENANCE-HONESTY-4`).
+/// Read-only reviewed Swiss-Prot reference metadata resolved via exact-sequence lookup against
+/// `VaultService::reviewed_reference_vault()` (`INV-S1B-ZERO-COPY-MMAP-1`,
+/// `INV-S1B-COORD-REBASE-TOTALITY-3`, `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
+///
+/// Strictly informational: never overrides de novo 1D signal-peptide or transmembrane verdicts
+/// and never feeds `evaluate_chain_predicted_sp_clamp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReviewedReferenceHint {
     pub(crate) seq_id: SeqId,
@@ -1373,10 +1370,6 @@ pub(crate) struct ReviewedReferenceHint {
     pub(crate) matched_accession: String,
     pub(crate) match_frame: ExactMemberMatchFrame,
     pub(crate) cargo_offset0: u16,
-    pub(crate) cargo_sp_override: SignalPeptideOverride,
-    pub(crate) eval_sp_override: SignalPeptideOverride,
-    pub(crate) curated_sp_cleavage_pos: Option<ConstructPos1>,
-    pub(crate) curated_stored_tm: Option<u8>,
     pub(crate) compartment_hints: Vec<String>,
     pub(crate) domains: Vec<ConstructDomainSpanDto>,
 }
@@ -1471,77 +1464,6 @@ fn extract_reviewed_compartment_hints(
         }
     }
     hints
-}
-
-fn resolve_reviewed_curated_sp_and_tm<S: VaultStorage>(
-    ref_vault: &VaultReader<S>,
-    sid: SeqId,
-    matched_seq: &[Residue],
-    match_frame: ExactMemberMatchFrame,
-    cargo_offset0: u16,
-    query_len: usize,
-) -> (
-    SignalPeptideOverride,
-    SignalPeptideOverride,
-    Option<ConstructPos1>,
-    Option<u8>,
-) {
-    if !ref_vault.has_curated_signal_peptide() {
-        return (
-            SignalPeptideOverride::Predicted,
-            SignalPeptideOverride::Predicted,
-            None,
-            None,
-        );
-    }
-    let Some(soa) = ref_vault.index_view().soa_biophys() else {
-        return (
-            SignalPeptideOverride::Predicted,
-            SignalPeptideOverride::Predicted,
-            None,
-            None,
-        );
-    };
-    let raw = soa.raw_seq_biophys(sid.get() as usize);
-    let sp_flag = unpack_topology_sp(raw.topology_q);
-    let stored_tm = unpack_topology_tm(raw.topology_q);
-    let native_cleavage_end = if sp_flag {
-        let resolved = resolve_signal_peptide_residues(
-            PolypeptideSlice::full_length(matched_seq),
-            SignalPeptideOverride::curated_flag(true),
-        );
-        NonZeroU16::new(resolved.cleavage_end)
-            .filter(|pos| usize::from(pos.get()) <= matched_seq.len())
-    } else {
-        None
-    };
-    let cargo_sp_override = SignalPeptideOverride::Curated {
-        has_signal_peptide: sp_flag,
-        cleavage_end: native_cleavage_end,
-    };
-    let curated_sp_cleavage_pos = native_cleavage_end.and_then(|pos| {
-        let shifted = pos.get().checked_add(cargo_offset0)?;
-        (usize::from(shifted) <= query_len)
-            .then(|| ConstructPos1::new(shifted))
-            .flatten()
-    });
-    let (eval_sp_override, curated_stored_tm) = match match_frame {
-        ExactMemberMatchFrame::FullLengthVerbatim
-        | ExactMemberMatchFrame::CTermCassetteStripped => (
-            cargo_sp_override,
-            (stored_tm < TOPOLOGY_TM_SENTINEL).then_some(stored_tm),
-        ),
-        // INV-D1-EXACT-ANCHOR-4 / INV-S2A-2: when an N-terminal synthetic cassette shifts
-        // coordinates, always evaluate eval-frame residue 1 via SignalP-HMM (`Predicted`) so
-        // exogenous secretory leaders (e.g., IgK-His6-TEV-CAH2) are never curated-suppressed.
-        ExactMemberMatchFrame::NTermCassetteShifted => (SignalPeptideOverride::Predicted, None),
-    };
-    (
-        cargo_sp_override,
-        eval_sp_override,
-        curated_sp_cleavage_pos,
-        curated_stored_tm,
-    )
 }
 
 fn resolve_pdom_family_label<S: VaultStorage>(
@@ -1723,15 +1645,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .get_header(seq_id)
             .unwrap_or_else(|_| (format!("seq_{}", seq_id.get()), String::new()));
 
-        let (cargo_sp_override, eval_sp_override, curated_sp_cleavage_pos, curated_stored_tm) =
-            resolve_reviewed_curated_sp_and_tm(
-                ref_vault,
-                seq_id,
-                matched_seq,
-                match_frame,
-                cargo_offset0,
-                query_residues.len(),
-            );
         let compartment_hints = extract_reviewed_compartment_hints(ref_meta, seq_id, &desc);
 
         let stem = pvault_storage::pdom::extract_uniprot_protein_stem(&matched_accession);
@@ -1758,10 +1671,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             matched_accession,
             match_frame,
             cargo_offset0,
-            cargo_sp_override,
-            eval_sp_override,
-            curated_sp_cleavage_pos,
-            curated_stored_tm,
             compartment_hints,
             domains,
         })

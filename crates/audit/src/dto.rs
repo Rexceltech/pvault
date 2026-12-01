@@ -572,15 +572,6 @@ impl ChainViabilityDto {
             .expect("buffer_audit present on valid chain")
     }
 
-    /// Returns the terminal boundary-cap audit in unit tests (panics on rejected chains).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn cap(&self) -> &TerminalBoundaryCapAuditDto {
-        self.boundary_cap_audit
-            .as_ref()
-            .expect("boundary_cap_audit present on valid chain")
-    }
-
     /// Returns the soluble-core crop report in unit tests (panics on rejected chains).
     #[cfg(test)]
     #[must_use]
@@ -865,8 +856,6 @@ pub struct ChainViabilityDto {
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_signal_peptide: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal_peptide_provenance: Option<pvault_core::biophysics::SignalPeptideProvenance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_peptide_cleavage_pos: Option<ConstructPos1>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub tm_helices: u8,
@@ -964,7 +953,6 @@ impl ChainViabilityDto {
             neff: None,
             homolog_count: 0,
             has_signal_peptide: false,
-            signal_peptide_provenance: None,
             signal_peptide_cleavage_pos: None,
             tm_helices: 0,
             coiled_coils: 0,

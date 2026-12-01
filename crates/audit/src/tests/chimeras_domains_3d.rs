@@ -10,7 +10,7 @@ use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto};
 use pvault_core::biophysics::{
     CleavageEvalOptions, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, DisorderSpanProvenance, MembraneNTermTopology,
-    SignalPeptideOverride, SignalPeptideProvenance, TopologySpanKind, compute_soluble_core_crop,
+    SignalPeptideOverride, TopologySpanKind, compute_soluble_core_crop,
     evaluate_cleavage_and_mature_profile_with_options,
 };
 use pvault_core::epistasis::BatchRankingMode;
@@ -69,7 +69,7 @@ use crate::linkers_orthologs::{
     LabeledDomainSpan, detect_deterministic_large_n_fusion_tag,
     evaluate_3d_anchored_inter_domain_linkers, extract_canonical_uniprot_stem,
     has_imgt_v_domain_framework_triad, is_authoritative_ig_domain_chain, is_ig_pfam_family_name,
-    is_native_cytoplasmic_nterm_aligned, is_pure_cytoplasm_compartment_hint, is_uniparc_accession,
+    is_pure_cytoplasm_compartment_hint, is_uniparc_accession,
     normalize_non_overlapping_labeled_domains,
 };
 use crate::multimer::{classify_chain_conflict_compartment, passes_monomer_pdb_novelty_floor};
@@ -2720,6 +2720,157 @@ fn wave1b_req1_pdom_secondary_uniprot_centroid_fallback() -> anyhow::Result<()> 
 }
 
 #[test]
+fn phase3a_non_uniparc_primary_centroid_recovers_pdom_from_secondary_homolog_and_rejects_weak_hit()
+-> anyhow::Result<()> {
+    // INV-P3A-PDOM-HOMOLOG-PROJ-1: When the primary matched cluster centroid is NOT UniParc
+    // (e.g., PDB chain `1MBP_A` or an unmapped TrEMBL accession) and has no `.pdom` stem of its
+    // own, secondary qualifying homologous cluster hits (`e_value <= 1e-3`, `pct_id >= 35`,
+    // `cov_query >= 60`) recover and project `.pdom` spans onto construct coordinates.
+    let tmp = tempfile::tempdir()?;
+    let seq = parse_res(WAVE1B_SEQ_2DOM);
+    let len_u16 = u16::try_from(seq.len()).expect("len");
+    let dom_reader = build_wave1b_pdom_reader(tmp.path(), &seq)?;
+
+    let mut seq_homolog = seq.clone();
+    (seq_homolog[10], seq_homolog[11]) = (Residue::A, Residue::A);
+    let mut seq_weak = vec![Residue::A; seq.len()];
+    for (i, r) in seq_weak.iter_mut().enumerate() {
+        *r = match i % 5 {
+            0 => Residue::E,
+            1 => Residue::K,
+            2 => Residue::R,
+            3 => Residue::Q,
+            _ => Residue::D,
+        };
+    }
+
+    // 1. Non-UniParc primary centroid (`1MBP_A`) + qualifying secondary homolog (`UniRef100_P22222`)
+    let v_ok_path = tmp.path().join("non_upi_primary_ok.pvault");
+    let mut w_ok = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein);
+    w_ok.add_cluster(IngestCluster {
+        family_accession: "UR_PDB_01".to_owned(),
+        family_id_name: "PdbCentroidNoPdom".to_owned(),
+        col_entropy_bins: vec![EntropyBin::Low; seq.len()],
+        centroid: seq.clone(),
+        members: vec![IngestMember::centroid(
+            "1MBP_A".to_owned(),
+            "PDB chain without pdom stem".to_owned(),
+            None,
+            len_u16,
+        )],
+    })?;
+    w_ok.add_cluster(IngestCluster {
+        family_accession: "UR_SEC_02".to_owned(),
+        family_id_name: "SecHomologWithPdom".to_owned(),
+        col_entropy_bins: vec![EntropyBin::Low; seq_homolog.len()],
+        centroid: seq_homolog,
+        members: vec![IngestMember::centroid(
+            "UniRef100_P22222".to_owned(),
+            "Homolog with pdom".to_owned(),
+            None,
+            len_u16,
+        )],
+    })?;
+    w_ok.finish(&v_ok_path)?;
+    let svc_ok = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &v_ok_path,
+    )?)?))
+    .with_domain_vaults(vec![dom_reader.clone()]);
+    let rep_ok = svc_ok.audit_construct(&ConstructAuditQuery::new(&format!(
+        ">M_CLEAVED_QUERY\n{WAVE1B_SEQ_2DOM}"
+    )))?;
+    assert_eq!(
+        rep_ok.chains[0].domains.len(),
+        2,
+        "non-UniParc primary centroid must recover .pdom domains via qualifying secondary homolog"
+    );
+    assert!(
+        rep_ok.chains[0]
+            .domains
+            .iter()
+            .all(|d| d.source == ConstructDomainSource::PfamPdom)
+    );
+
+    // 2. Unrelated / de novo-like query must NOT receive false `.pdom` domains from secondary vault
+    let weak_str: String = seq_weak.iter().map(|r| r.to_char()).collect();
+    let rep_weak = svc_ok.audit_construct(&ConstructAuditQuery::new(&format!(
+        ">DENOVO_UNRELATED\n{weak_str}"
+    )))?;
+    assert!(
+        rep_weak.chains[0]
+            .domains
+            .iter()
+            .all(|d| d.source != ConstructDomainSource::PfamPdom),
+        "unrelated sequence must never receive false .pdom spans: {:?}",
+        rep_weak.chains[0].domains
+    );
+    Ok(())
+}
+
+#[test]
+fn phase3a_one_member_upi_fusion_flood_does_not_starve_canonical_pdom_recovery()
+-> anyhow::Result<()> {
+    // Twelve 1-member synthetic `UPI` fusion clusters ahead of a canonical UniProtKB homolog
+    // must NOT starve `MAX_SECONDARY_HOMOLOG_PDOM_HITS` (mirrors `M + MBP[26:]` on `uniref30_2601`).
+    let tmp = tempfile::tempdir()?;
+    let seq = parse_res(WAVE1B_SEQ_2DOM);
+    let len_u16 = u16::try_from(seq.len()).expect("len");
+    let dom_reader = build_wave1b_pdom_reader(tmp.path(), &seq)?;
+    let v_flood_path = tmp.path().join("upi_flood_pdom.pvault");
+    let mut w_flood = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein);
+    for i in 0..12u32 {
+        let mut s = seq.clone();
+        s[20 + (i as usize)] = if s[20 + (i as usize)] == Residue::A {
+            Residue::G
+        } else {
+            Residue::A
+        };
+        w_flood.add_cluster(IngestCluster {
+            family_accession: format!("UR_UPI_FLOOD_{i:02}"),
+            family_id_name: format!("UpiFusion_{i:02}"),
+            col_entropy_bins: vec![EntropyBin::Low; s.len()],
+            centroid: s,
+            members: vec![IngestMember::centroid(
+                format!("UniRef100_UPI000999{i:04}"),
+                "1-member PDB fusion".to_owned(),
+                None,
+                len_u16,
+            )],
+        })?;
+    }
+    let mut seq_homolog2 = seq.clone();
+    (seq_homolog2[10], seq_homolog2[11], seq_homolog2[12]) = (Residue::A, Residue::A, Residue::A);
+    w_flood.add_cluster(IngestCluster {
+        family_accession: "UR_CANON_12".to_owned(),
+        family_id_name: "CanonicalHomologWithPdom".to_owned(),
+        col_entropy_bins: vec![EntropyBin::Low; seq_homolog2.len()],
+        centroid: seq_homolog2,
+        members: vec![IngestMember::centroid(
+            "UniRef100_P22222".to_owned(),
+            "Canonical homolog with pdom".to_owned(),
+            None,
+            len_u16,
+        )],
+    })?;
+    w_flood.finish(&v_flood_path)?;
+    let svc_flood = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &v_flood_path,
+    )?)?))
+    .with_domain_vaults(vec![dom_reader]);
+    let rep_flood = svc_flood.audit_construct(&ConstructAuditQuery::new(&format!(
+        ">FLOOD_QUERY\n{WAVE1B_SEQ_2DOM}"
+    )))?;
+    assert_eq!(
+        rep_flood.chains[0].domains.len(),
+        2,
+        "1-member UPI fusion flood must not starve Pass-1 canonical UniProtKB .pdom recovery"
+    );
+    Ok(())
+}
+
+#[test]
 fn wave1b_req2_authoritative_ig_veto_predicates() {
     for tok in [
         "PF07686",
@@ -3201,30 +3352,19 @@ fn wave1b_req5_gpx1_cytoplasmic_sp_suppression_and_exogenous_warning() {
     let gpx1_native = parse_res(
         "MCAARLAAAAAAAQSVYAFSARPLAGGEPVSLGSLRGKVLLIENVASLUGTTVRDYTQMNELQRRLGPRGLVVLGFPCNQFGHQENAKNEEILNSLKYVR",
     );
-    let gpx1_exog = parse_res(
-        "MRSLLILVLCFLPLAALGMCAARLAAAAAAAQSVYAFSARPLAGGEPVSLGSLRGKVLLIENVASLUGTTVRDYTQMNELQRRLGPRGLVVLGFPCNQFGHQENAKNEEILNSLKYVR",
-    );
-    assert!(
-        is_native_cytoplasmic_nterm_aligned(&gpx1_native, &gpx1_native)
-            && !is_native_cytoplasmic_nterm_aligned(&gpx1_exog, &gpx1_native)
-    );
-
     let mut ch_gpx = make_minimal_chain_dto(&gpx1_native);
     (
         ch_gpx.has_signal_peptide,
-        ch_gpx.signal_peptide_provenance,
         ch_gpx.signal_peptide_cleavage_pos,
-    ) = (false, None, None);
+    ) = (false, None);
     ch_gpx.compartment_hints = vec!["Cytoplasm".to_owned()];
-    let mut bio_sup = derive_test_biology_class(&ch_gpx);
-    bio_sup.signal_peptide = ResolvedSignalPeptide::SuppressedCytoplasmic {
-        raw_cleavage_pos: cpos(20),
-    };
+    let mut bio_absent = derive_test_biology_class(&ch_gpx);
+    bio_absent.signal_peptide = ResolvedSignalPeptide::Absent;
     assert_no_code_str(
         &wave1b_diags(
             &ch_gpx,
             ConstructCompartmentIntent::Cytosolic,
-            bio_sup,
+            bio_absent,
             ch_gpx.cys_count,
             false,
         ),
@@ -3234,13 +3374,8 @@ fn wave1b_req5_gpx1_cytoplasmic_sp_suppression_and_exogenous_warning() {
 
     (
         ch_gpx.has_signal_peptide,
-        ch_gpx.signal_peptide_provenance,
         ch_gpx.signal_peptide_cleavage_pos,
-    ) = (
-        true,
-        Some(SignalPeptideProvenance::Predicted),
-        Some(cpos(20)),
-    );
+    ) = (true, Some(cpos(20)));
     assert_has_code_str(
         &wave1b_diags(
             &ch_gpx,
@@ -3251,18 +3386,6 @@ fn wave1b_req5_gpx1_cytoplasmic_sp_suppression_and_exogenous_warning() {
         ),
         "SIGNAL_PEPTIDE_IN_CYTOSOLIC",
         "exog",
-    );
-    ch_gpx.signal_peptide_provenance = Some(SignalPeptideProvenance::Curated);
-    assert_has_code_str(
-        &wave1b_diags(
-            &ch_gpx,
-            ConstructCompartmentIntent::Cytosolic,
-            derive_test_biology_class(&ch_gpx),
-            ch_gpx.cys_count,
-            false,
-        ),
-        "SIGNAL_PEPTIDE_IN_CYTOSOLIC",
-        "curated",
     );
 }
 
@@ -4400,7 +4523,6 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
             projection: afdb_proj,
         }),
         sp_override: SignalPeptideOverride::Predicted,
-        curated_stored_tm_helices: None,
         propagated_metal_cys_construct_indices: &[],
         vetted_cofactor_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(
         ),

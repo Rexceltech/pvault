@@ -21,7 +21,7 @@ use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, DetectedTerminalTagDto,
     DisorderSpanProvenance, EffectiveExpressionHost, LinkerClass, MembraneNTermTopology,
-    NglycOccupancyTier, SignalPeptideProvenance, TagTerminus, TerminalTagKind, TopologySpanKind,
+    NglycOccupancyTier, TagTerminus, TerminalTagKind, TopologySpanKind,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
 
@@ -1353,43 +1353,34 @@ pub(crate) fn append_signal_peptide_diagnostics(
     out: &mut DiagnosticSink,
 ) {
     match term_arch.signal_peptide {
-        SignalPeptideOrderStatus::NativeLeading { span, provenance } => {
-            let pred_post = (provenance == SignalPeptideProvenance::Predicted)
-                .then_some(sp_posterior)
-                .flatten();
+        SignalPeptideOrderStatus::NativeLeading { span } => {
             emit_native_leading_sp_diagnostic(
                 chain,
                 term_arch.policy.intent,
                 term_arch.topology,
                 crop_decision,
                 span,
-                pred_post,
+                sp_posterior,
                 out,
             );
         }
         SignalPeptideOrderStatus::MisorderedBehindTag {
             leading_tag_span,
             sp_span,
-            provenance,
         } => {
-            let pred_post = (provenance == SignalPeptideProvenance::Predicted)
-                .then_some(sp_posterior)
-                .flatten();
             emit_misordered_sp_diagnostic(
                 chain,
                 term_arch,
                 crop_decision,
                 leading_tag_span,
                 sp_span,
-                pred_post,
+                sp_posterior,
                 out,
             );
         }
         SignalPeptideOrderStatus::Absent => {
             maybe_emit_missing_sp_in_secreted(chain, term_arch, crop_decision, sp_posterior, out);
         }
-        SignalPeptideOrderStatus::UnlocalizedCurated
-        | SignalPeptideOrderStatus::SuppressedCytoplasmic { .. } => {}
     }
 }
 

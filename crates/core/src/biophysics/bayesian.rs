@@ -4,7 +4,7 @@
 //! and Chow (1970) / Berger (1985) cost-ratio decision tiers (`ConfidentNegative`,
 //! `AmbiguousAbstain`, `ConfidentPositive`):
 //! 1. [`fuse_n_term_sp_vs_tm1`]: 3-class softmax fusion of [`SignalPeptideHmmPosterior`] +
-//!    curated Swiss-Prot SP prior + damped Hessa TM1 $\Delta G_{\text{app}}$.
+//!    damped Hessa TM1 $\Delta G_{\text{app}}$ (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
 //! 2. [`fuse_single_tm_helix_posterior`], [`fuse_tm_helix_and_loop_sidedness`], and
 //!    [`fuse_tm_helix_and_loop_sidedness_into`]: per-helix Hessa $\Delta G_{\text{app}}$ +
 //!    globular Pfam/3D domain prior + 3D membrane-slab corroboration + exact `f64` log-domain
@@ -25,7 +25,6 @@ use super::bayesian_luts::{
     CALIB_TM_HELIX_1D_TEMP, COFACTOR_APO_MIN_LLR, COFACTOR_APO_SCALE, COFACTOR_BASE_PRIOR_PROB,
     COFACTOR_DONOR_SHELL_CANONICAL_LLR, COFACTOR_DONOR_SHELL_PARTIAL_LLR,
     COFACTOR_DONOR_SHELL_REJECTED_LLR, COFACTOR_HOLO_MAX_LLR, COFACTOR_HOLO_SCALE,
-    CURATED_SP_NEG_LLR, CURATED_SP_POS_LLR, CURATED_SP_POS_TM1_PENALTY_LLR,
     HESSA_TM1_DAMPING_LAMBDA, HESSA_TM1_LLR_CLAMP, LOOP0_SP_ESCAPE_EPS, NGLYC_3D_COIL_LLR,
     NGLYC_3D_CORE_LLR, NGLYC_3D_SS_FLANK_LLR, NGLYC_3D_SS_WITHIN_LLR, NGLYC_HSE_UP_LLR_32,
     NGLYC_NXS_PRIOR_LLR, NGLYC_NXT_PRIOR_LLR, NGLYC_SHAKIN_ESHLEMAN_X_LLR,
@@ -44,7 +43,6 @@ use super::developability::{
 };
 use super::signalp_hmm::SignalPeptideHmmPosterior;
 use crate::types::Residue;
-use core::num::NonZeroU16;
 use serde::{Deserialize, Serialize};
 
 /// Maximum stack capacity for [`EvidenceTrail`] (at most 6 active terms across all 4 fusions).
@@ -99,28 +97,27 @@ const _: () = assert!(core::mem::size_of::<Option<DecisionCostProfile>>() == 1);
 pub enum EvidenceTermKind {
     Prior = 1,
     SignalPHmm = 2,
-    CuratedSwissProtSp = 3,
-    HessaTm1DeltaG = 4,
-    HessaHelixDeltaG = 5,
-    GlobularDomainPrior = 6,
-    Membrane3dSlab = 7,
-    MultiPassCooperative = 8,
-    PositiveInsideRule = 9,
-    SignalPeptideAnchor = 10,
-    TailAnchoredPrior = 11,
-    ForwardTopologyMessage = 12,
-    BackwardTopologyMessage = 13,
-    NglycSequonPrior = 14,
-    NglycInhibitoryX = 15,
-    NglycCtermStt3aEscape = 16,
-    Nglyc3dHseUpBurial = 17,
-    Nglyc3dLocalFold = 18,
-    Nglyc3dDisulfideProximity = 19,
-    InvalidSequonMotif = 20,
-    PfamEmpiricalBayesPrior = 21,
-    ApoDonorShell3dGeometry = 22,
-    PdbHoloHomologEvidence = 23,
-    ExperimentalApoNegativeEvidence = 24,
+    HessaTm1DeltaG = 3,
+    HessaHelixDeltaG = 4,
+    GlobularDomainPrior = 5,
+    Membrane3dSlab = 6,
+    MultiPassCooperative = 7,
+    PositiveInsideRule = 8,
+    SignalPeptideAnchor = 9,
+    TailAnchoredPrior = 10,
+    ForwardTopologyMessage = 11,
+    BackwardTopologyMessage = 12,
+    NglycSequonPrior = 13,
+    NglycInhibitoryX = 14,
+    NglycCtermStt3aEscape = 15,
+    Nglyc3dHseUpBurial = 16,
+    Nglyc3dLocalFold = 17,
+    Nglyc3dDisulfideProximity = 18,
+    InvalidSequonMotif = 19,
+    PfamEmpiricalBayesPrior = 20,
+    ApoDonorShell3dGeometry = 21,
+    PdbHoloHomologEvidence = 22,
+    ExperimentalApoNegativeEvidence = 23,
 }
 
 const _: () = assert!(core::mem::size_of::<EvidenceTermKind>() == 1);
@@ -247,22 +244,10 @@ impl EvidenceTrail {
     }
 }
 
-/// Authoritative curated Swiss-Prot `FT SIGNAL` prior passed to [`fuse_n_term_sp_vs_tm1`].
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CuratedSpPrior {
-    #[default]
-    Unannotated,
-    CuratedPositive {
-        cleavage_end: Option<NonZeroU16>,
-    },
-    CuratedNegative,
-}
-
-/// Cohesive input struct for [`fuse_n_term_sp_vs_tm1`].
+/// Cohesive input struct for [`fuse_n_term_sp_vs_tm1`] (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct NTermSpVsTm1Input {
     pub hmm: SignalPeptideHmmPosterior,
-    pub curated_sp: CuratedSpPrior,
     pub hessa_tm1_dg_kcal: Option<f32>,
     pub cost_profile: DecisionCostProfile,
 }
@@ -591,8 +576,8 @@ fn sanitize_hmm_simplex_to_log_odds(hmm: &SignalPeptideHmmPosterior) -> (f64, f6
     ((sp_s / bg_s).ln(), (tm1_s / bg_s).ln(), false)
 }
 
-/// Fuses 3-state SignalP-HMM posteriors + optional curated Swiss-Prot SP prior + damped Hessa
-/// TM1 $\Delta G_{\text{app}}$ via exact 3-class softmax over BG-referenced log-odds.
+/// Fuses 3-state SignalP-HMM posteriors + damped Hessa TM1 $\Delta G_{\text{app}}$ via exact
+/// 3-class softmax over BG-referenced log-odds (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
 #[must_use]
 pub fn fuse_n_term_sp_vs_tm1(input: NTermSpVsTm1Input) -> NTermSpVsTm1Posterior {
     let (eta_sp_0, eta_tm1_0, hmm_non_finite) = sanitize_hmm_simplex_to_log_odds(&input.hmm);
@@ -602,30 +587,10 @@ pub fn fuse_n_term_sp_vs_tm1(input: NTermSpVsTm1Input) -> NTermSpVsTm1Posterior 
     sp_trail.push(EvidenceTermKind::SignalPHmm, eta_sp_0);
     tm1_trail.push(EvidenceTermKind::SignalPHmm, eta_tm1_0);
 
-    let mut eta_sp = eta_sp_0;
+    let eta_sp = eta_sp_0;
     let mut eta_tm1 = eta_tm1_0;
 
-    let mut map_cleavage_pos = input.hmm.map_cleavage_pos;
-    match input.curated_sp {
-        CuratedSpPrior::Unannotated => {}
-        CuratedSpPrior::CuratedPositive { cleavage_end } => {
-            sp_trail.push(EvidenceTermKind::CuratedSwissProtSp, CURATED_SP_POS_LLR);
-            tm1_trail.push(
-                EvidenceTermKind::CuratedSwissProtSp,
-                CURATED_SP_POS_TM1_PENALTY_LLR,
-            );
-            eta_sp += CURATED_SP_POS_LLR;
-            eta_tm1 += CURATED_SP_POS_TM1_PENALTY_LLR;
-            if let Some(ce) = cleavage_end {
-                map_cleavage_pos = Some(ce.get());
-            }
-        }
-        CuratedSpPrior::CuratedNegative => {
-            sp_trail.push(EvidenceTermKind::CuratedSwissProtSp, CURATED_SP_NEG_LLR);
-            eta_sp += CURATED_SP_NEG_LLR;
-            map_cleavage_pos = None;
-        }
-    }
+    let map_cleavage_pos = input.hmm.map_cleavage_pos;
 
     if let Some(dg_f32) = input.hessa_tm1_dg_kcal
         && dg_f32.is_finite()
@@ -1369,9 +1334,6 @@ const fn evidence_kind_wire_source_and_detail(
     match kind {
         EvidenceTermKind::Prior => ("prior", "Proteome baseline prior"),
         EvidenceTermKind::SignalPHmm => ("signalp_hmm", "SignalP-HMM N-terminal leader log-odds"),
-        EvidenceTermKind::CuratedSwissProtSp => {
-            ("curated_sp", "Curated Swiss-Prot FT SIGNAL prior")
-        }
         EvidenceTermKind::HessaTm1DeltaG => ("hessa_tm1_dg", "Hessa TM1 N-terminal anchor ΔG_app"),
         EvidenceTermKind::HessaHelixDeltaG => ("hessa_dg_app", "Hessa Sec61 insertion ΔG_app"),
         EvidenceTermKind::GlobularDomainPrior => {
@@ -1660,62 +1622,24 @@ mod tests {
     }
 
     #[test]
-    fn fuse_n_term_sp_vs_tm1_additivity_curated_dominance_monotonicity_and_nan_safety() {
-        // 1. Exact log-odds additivity & simplex sum == 1.0
+    fn fuse_n_term_sp_vs_tm1_additivity_monotonicity_and_nan_safety() {
+        // 1. Exact log-odds additivity & simplex sum == 1.0 (pure 1D physical evidence only)
         let post = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: hmm_with(0.75, 0.15, Some(22)),
-            curated_sp: CuratedSpPrior::Unannotated,
             hessa_tm1_dg_kcal: Some(-1.8),
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
         assert!((post.sp_evidence_terms.sum_log_odds() - post.sp_bg_log_odds).abs() <= 1e-5);
         assert!((post.tm1_evidence_terms.sum_log_odds() - post.tm1_bg_log_odds).abs() <= 1e-5);
         assert!((post.p_sp + post.p_tm1_anchor + post.p_cytosolic - 1.0).abs() <= 1e-5);
+        assert_eq!(post.sp_evidence_terms.len(), 1);
+        assert_eq!(post.map_cleavage_pos, Some(22));
 
-        // 2. Curated Swiss-Prot dominance over maximal HMM false negative, TM1 confusion, & FP
-        let cur_over_fn = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
-            hmm: hmm_with(0.0, 0.0, None),
-            curated_sp: CuratedSpPrior::CuratedPositive {
-                cleavage_end: NonZeroU16::new(24),
-            },
-            hessa_tm1_dg_kcal: None,
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-        });
-        assert_eq!(cur_over_fn.sp_tier, BayesianDecisionTier::ConfidentPositive);
-        assert!(cur_over_fn.p_sp >= 0.85);
-        assert_eq!(cur_over_fn.map_cleavage_pos, Some(24));
-
-        let cur_over_tm1 = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
-            hmm: hmm_with(0.0, 1.0, None),
-            curated_sp: CuratedSpPrior::CuratedPositive { cleavage_end: None },
-            hessa_tm1_dg_kcal: None,
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-        });
-        assert_eq!(
-            cur_over_tm1.sp_tier,
-            BayesianDecisionTier::ConfidentPositive
-        );
-        assert!(cur_over_tm1.p_sp >= 0.90);
-
-        let cur_neg_over_fp = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
-            hmm: hmm_with(1.0, 0.0, Some(20)),
-            curated_sp: CuratedSpPrior::CuratedNegative,
-            hessa_tm1_dg_kcal: None,
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-        });
-        assert_eq!(
-            cur_neg_over_fp.sp_tier,
-            BayesianDecisionTier::ConfidentNegative
-        );
-        assert!(cur_neg_over_fp.p_sp <= 0.20);
-        assert_eq!(cur_neg_over_fp.map_cleavage_pos, None);
-
-        // 3. Monotonicity in hessa_tm1_dg_kcal (more negative => higher p_tm1_anchor)
+        // 2. Monotonicity in hessa_tm1_dg_kcal (more negative => higher p_tm1_anchor)
         let mut prev_tm1 = 0.0_f32;
         for dg in [4.0_f32, 2.0, 0.0, -1.5, -3.0, -5.0] {
             let r = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
                 hmm: hmm_with(0.30, 0.30, Some(20)),
-                curated_sp: CuratedSpPrior::Unannotated,
                 hessa_tm1_dg_kcal: Some(dg),
                 cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
             });
@@ -1723,14 +1647,13 @@ mod tests {
             prev_tm1 = r.p_tm1_anchor;
         }
 
-        // 4. Non-finite HMM simplex & out-of-simplex fail-safe under BOTH cost profiles
+        // 3. Non-finite HMM simplex & out-of-simplex fail-safe under BOTH cost profiles
         for profile in [
             DecisionCostProfile::HighFpCostWarningOrCrop,
             DecisionCostProfile::LowCostInfoHint,
         ] {
             let nan_res = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
                 hmm: hmm_with(f32::NAN, f32::INFINITY, None),
-                curated_sp: CuratedSpPrior::Unannotated,
                 hessa_tm1_dg_kcal: Some(f32::NAN),
                 cost_profile: profile,
             });
@@ -1743,7 +1666,6 @@ mod tests {
 
         let oos = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: hmm_with(0.8, 0.8, None),
-            curated_sp: CuratedSpPrior::Unannotated,
             hessa_tm1_dg_kcal: None,
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
@@ -2336,7 +2258,6 @@ mod tests {
     fn five_family_projection_helpers_enforce_exposure_abstention_and_sign_orientation() {
         let sp_post = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: hmm_with(0.92, 0.03, Some(22)),
-            curated_sp: CuratedSpPrior::Unannotated,
             hessa_tm1_dg_kcal: None,
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
@@ -2346,7 +2267,6 @@ mod tests {
 
         let no_sp_post = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: hmm_with(0.02, 0.05, None),
-            curated_sp: CuratedSpPrior::Unannotated,
             hessa_tm1_dg_kcal: None,
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });

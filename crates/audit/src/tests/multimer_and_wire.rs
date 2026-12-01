@@ -57,13 +57,13 @@ use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto, SerpPatchDto};
 use pvault_core::biophysics::{
     ApoDonorShellGeometryGrade, CleavageMatureProfileDto, CleavageMechanism, CofactorBayesianInput,
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, CuratedSpPrior, DecisionCostProfile, DetectedTerminalTagDto,
-    DisorderSpanProvenance, EngineeredProteaseKind, ExperimentalApoEvidence, ExpressionHost,
-    InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, LargeFusionCleavageStatus, LinkerClass,
+    ConstructPreFlightStatus, DecisionCostProfile, DetectedTerminalTagDto, DisorderSpanProvenance,
+    EngineeredProteaseKind, ExperimentalApoEvidence, ExpressionHost, InterDomainLinkerAuditDto,
+    IsoelectricBufferAuditDto, LargeFusionCleavageStatus, LinkerClass,
     MAX_DIAGNOSTIC_EVIDENCE_TERMS, MembraneNTermTopology, NTermSpVsTm1Input,
     PdbHoloHomologEvidence, ProteinSolEvalOutcome, SignalPeptideHmmPosterior,
-    SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto, TagTerminus,
-    TerminalBoundaryCapAuditDto, TerminalTagKind, TopologySpanKind, compute_soluble_core_crop,
+    SignalPeptideOverride, SolubleCoreCropDto, TagTerminus, TerminalBoundaryCapAuditDto,
+    TerminalTagKind, TopologySpanKind, compute_soluble_core_crop,
     evaluate_cleavage_and_mature_profile,
     evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys, evaluate_isoelectric_buffer_audit,
     evaluate_terminal_boundary_caps, fuse_cofactor_posterior, fuse_n_term_sp_vs_tm1,
@@ -875,11 +875,11 @@ fn coherence_rule_40_post_crop_whole_code_and_anchor_fallback() {
 }
 
 #[test]
-fn w4_unlocalized_curated_sp_audited_slice_and_summary_copy() {
-    // 1. UnlocalizedCurated SP preserves native leading SP in TerminalArchitecture
+fn w4_native_sp_audited_slice_and_summary_copy() {
+    // 1. Native leading SP is preserved across full-construct & cropped-core TerminalArchitecture
     let mut sp_ch = minimal_chain(1);
     sp_ch.has_signal_peptide = true;
-    sp_ch.signal_peptide_provenance = Some(SignalPeptideProvenance::Curated);
+    sp_ch.signal_peptide_cleavage_pos = Some(cpos(20));
     let mk_arch = |sp, sk| {
         TerminalArchitecture::from_chain(
             &sp_ch,
@@ -891,14 +891,16 @@ fn w4_unlocalized_curated_sp_audited_slice_and_summary_copy() {
     };
     assert!(
         mk_arch(
-            ResolvedSignalPeptide::ActiveUnlocalizedCurated,
+            ResolvedSignalPeptide::Active {
+                cleavage_pos: cpos(20),
+            },
             SliceKind::FullConstruct
         )
         .preserves_native_leading_sp()
     );
     assert!(
         mk_arch(
-            ResolvedSignalPeptide::None,
+            ResolvedSignalPeptide::Absent,
             SliceKind::CroppedCore {
                 crop_span: cspan(25, 120),
                 raw_has_native_leading_sp: true
@@ -911,7 +913,6 @@ fn w4_unlocalized_curated_sp_audited_slice_and_summary_copy() {
     let mut raw_ch = minimal_chain(1);
     raw_ch.has_signal_peptide = true;
     raw_ch.signal_peptide_cleavage_pos = Some(cpos(20));
-    raw_ch.signal_peptide_provenance = Some(SignalPeptideProvenance::Predicted);
     let mut crop_ch = minimal_chain(1);
     crop_ch.seq_len = 100;
     let emit_s = |ch, sp, sk| {
@@ -939,13 +940,12 @@ fn w4_unlocalized_curated_sp_audited_slice_and_summary_copy() {
         &raw_ch,
         ResolvedSignalPeptide::Active {
             cleavage_pos: cpos(20),
-            provenance: SignalPeptideProvenance::Predicted,
         },
         SliceKind::FullConstruct,
     );
     let post_d = emit_s(
         &crop_ch,
-        ResolvedSignalPeptide::None,
+        ResolvedSignalPeptide::Absent,
         SliceKind::CroppedCore {
             crop_span: cspan(21, 120),
             raw_has_native_leading_sp: true,
@@ -2593,7 +2593,6 @@ fn rw15_cytosolic_omp_skips_protein_sol_and_reconciles_sp() {
         topology: ChainTopologyClass::OuterMembraneBetaBarrel,
         signal_peptide: ResolvedSignalPeptide::Active {
             cleavage_pos: cpos(21),
-            provenance: SignalPeptideProvenance::Predicted,
         },
         ig_class: IgBiologyClass::None,
         compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
@@ -3937,19 +3936,12 @@ fn wave0_mature_cargo_view_cleavage_and_post_sp_slicing() {
     let mat_u = MatureCargoView::from_cleavage_profile(untag_exp, &cp_u).expect("untagged");
     assert!(!mat_u.is_tag_shifted());
     assert_eq!(
-        mat_u.post_sp_residues(ResolvedSignalPeptide::None),
-        untag.as_slice()
-    );
-    assert_eq!(
-        mat_u.post_sp_residues(ResolvedSignalPeptide::SuppressedCytoplasmic {
-            raw_cleavage_pos: cpos(18)
-        }),
+        mat_u.post_sp_residues(ResolvedSignalPeptide::Absent),
         untag.as_slice()
     );
     assert_eq!(
         mat_u.post_sp_residues(ResolvedSignalPeptide::Active {
             cleavage_pos: cpos(18),
-            provenance: SignalPeptideProvenance::Predicted
         }),
         &untag[18..]
     );
@@ -3962,64 +3954,39 @@ fn wave0_mature_cargo_view_cleavage_and_post_sp_slicing() {
     );
     assert!(empty_v.is_none());
     assert_eq!(
-        crate::chain_eval::count_post_sp_mature_cysteines(
-            empty_v,
-            ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted)
-        ),
+        crate::chain_eval::count_post_sp_mature_cysteines(empty_v, ResolvedSignalPeptide::Absent),
         0
     );
 }
 
 #[test]
-fn wave0_sp_provenance_parity_and_suppressed_cytoplasmic_gpx1() -> anyhow::Result<()> {
-    // 2. SP provenance parity & upstream SuppressedCytoplasmic on uncurated GPX1 vault
+fn wave0_honest_1d_sp_without_cytoplasmic_suppression_gpx1() -> anyhow::Result<()> {
+    // 2. Honest de novo 1D HMM SP without silent cytoplasmic suppression on uncurated GPX1 vault
+    // (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`): GPX1's hydrophobic N-terminus is evaluated purely
+    // by 1D HMM physics + `.pdom`/3D clamps, never suppressed by `Cytoplasm` compartment hints.
     let gpx1_res = parse_res(GPX1_LIKE_SEQ);
-    assert!(
-        compute_soluble_core_crop(PolypeptideSlice::full_length(&gpx1_res))
-            .signal_peptide_cleavage_pos
-            .is_some()
-    );
+    let raw_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&gpx1_res));
+    let expected_sp = raw_crop.signal_peptide_cleavage_pos.is_some();
+    assert!(expected_sp);
     let svc = open_uncurated_gpx1_vault()?;
     let r_plain = svc.audit_construct(&ConstructAuditQuery::new(
         ">NON_SP\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK",
     ))?;
     assert!(!r_plain.chains[0].has_signal_peptide);
-    assert_eq!(
-        r_plain.chains[0].signal_peptide_provenance,
-        Some(SignalPeptideProvenance::Predicted)
-    );
 
     let r_gpx = svc.audit_construct(&ConstructAuditQuery::new(&format!(
         ">GPX1_HUMAN\n{GPX1_LIKE_SEQ}"
     )))?;
     let ch_gpx = &r_gpx.chains[0];
-    assert!(
-        !ch_gpx.has_signal_peptide
-            && ch_gpx.signal_peptide_provenance.is_none()
-            && ch_gpx.signal_peptide_cleavage_pos.is_none()
-    );
-    assert!(
-        ch_gpx
-            .soluble_core_crop
-            .as_ref()
-            .is_none_or(|c| c.signal_peptide_cleavage_pos.is_none()
-                && c.recommended_span.is_none_or(|sp| sp.start_1based() == 1))
-    );
-    assert_no_code_str(
-        &r_gpx.all_diagnostics(),
-        "SIGNAL_PEPTIDE_IN_CYTOSOLIC",
-        "gpx1",
+    assert_eq!(ch_gpx.has_signal_peptide, expected_sp);
+    assert_eq!(
+        ch_gpx.signal_peptide_cleavage_pos,
+        raw_crop.signal_peptide_cleavage_pos
     );
     assert_has_code_str(
         &r_gpx.all_diagnostics(),
-        "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS",
-        "gpx1",
-    );
-    assert!(
-        !ch_gpx
-            .recommended_variants
-            .iter()
-            .any(|v| v.variant_id == "soluble_core_crop")
+        "SIGNAL_PEPTIDE_IN_CYTOSOLIC",
+        "gpx1 honest 1d",
     );
 
     let r_exog = svc.audit_construct(&ConstructAuditQuery::new(&format!(
@@ -4035,27 +4002,11 @@ fn wave0_sp_provenance_parity_and_suppressed_cytoplasmic_gpx1() -> anyhow::Resul
         "exog sp",
     );
 
-    let cur_neg =
-        ResolvedSignalPeptide::from_raw_flags(false, None, Some(SignalPeptideProvenance::Curated));
-    assert_eq!(
-        (cur_neg, cur_neg.provenance()),
-        (
-            ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Curated),
-            Some(SignalPeptideProvenance::Curated)
-        )
-    );
     let crop_off = ResolvedSignalPeptide::Active {
         cleavage_pos: cpos(18),
-        provenance: SignalPeptideProvenance::Predicted,
     }
     .for_cropped_span(cspan(19, 100));
-    assert_eq!(
-        (crop_off, crop_off.provenance()),
-        (
-            ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted),
-            Some(SignalPeptideProvenance::Predicted)
-        )
-    );
+    assert_eq!(crop_off, ResolvedSignalPeptide::Absent);
     Ok(())
 }
 
@@ -4104,7 +4055,7 @@ fn wave0_topology_classification_and_ig_v_ortholog_veto() {
         .intent(ConstructCompartmentIntent::Secreted)
         .biology(ChainBiologyClass {
             topology: ChainTopologyClass::Globular,
-            signal_peptide: ResolvedSignalPeptide::None,
+            signal_peptide: ResolvedSignalPeptide::Absent,
             ig_class: IgBiologyClass::Vhh,
             compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
             complexity: SequenceComplexityClass::Normal,
@@ -4959,12 +4910,11 @@ fn wave3_glassbox_secreted_nglyc_and_curated_sp_abstention() {
             && (1..=MAX_DIAGNOSTIC_EVIDENCE_TERMS).contains(&ng_i.evidence_terms.len())
     );
 
-    // 4. Curated SP omits HMM posterior & evidence terms
+    // 4. Honest 1D SP always surfaces Bayesian HMM posterior & evidence terms
     let seq120 = parse_res(&"ACDEFGHIKLMNPQRSTVWY".repeat(6));
-    let mut cur_ch = make_minimal_chain_dto(&seq120);
-    cur_ch.has_signal_peptide = true;
-    cur_ch.signal_peptide_provenance = Some(SignalPeptideProvenance::Curated);
-    cur_ch.signal_peptide_cleavage_pos = Some(cpos(20));
+    let mut sp_ch = make_minimal_chain_dto(&seq120);
+    sp_ch.has_signal_peptide = true;
+    sp_ch.signal_peptide_cleavage_pos = Some(cpos(20));
     let sp_post = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
         hmm: SignalPeptideHmmPosterior {
             p_sp: 0.95,
@@ -4972,25 +4922,23 @@ fn wave3_glassbox_secreted_nglyc_and_curated_sp_abstention() {
             map_cleavage_pos: Some(20),
             cleavage_cdf_prefix: [0.0; 65],
         },
-        curated_sp: CuratedSpPrior::Unannotated,
         hessa_tm1_dg_kcal: None,
         cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
     });
-    let mut cur_spec = TestDiagFixtureSpec::new(&cur_ch)
+    let mut sp_spec = TestDiagFixtureSpec::new(&sp_ch)
         .intent(ConstructCompartmentIntent::Cytosolic)
         .biology(ChainBiologyClass {
             topology: ChainTopologyClass::Globular,
             signal_peptide: ResolvedSignalPeptide::Active {
-                provenance: SignalPeptideProvenance::Curated,
                 cleavage_pos: cpos(20),
             },
             ..ChainBiologyClass::default()
         });
-    cur_spec.bayesian_evidence.sp_vs_tm1 = Some(sp_post);
-    let cur_flat = cur_spec.emit();
-    let cur_sp =
-        find_code(&cur_flat, AuditIssueCode::SignalPeptideInCytosolic).expect("curated sp");
-    assert!(cur_sp.posterior_probability.is_none() && cur_sp.evidence_terms.is_empty());
+    sp_spec.bayesian_evidence.sp_vs_tm1 = Some(sp_post);
+    let sp_flat = sp_spec.emit();
+    let sp_diag =
+        find_code(&sp_flat, AuditIssueCode::SignalPeptideInCytosolic).expect("probabilistic sp");
+    assert!(sp_diag.posterior_probability.is_some() && !sp_diag.evidence_terms.is_empty());
 }
 
 #[test]
@@ -5122,15 +5070,7 @@ fn lane1b_req1_signal_peptide_tag_cassette_isolation() {
         "MSLGRLCRLLKPALLCGALAAPGLAGTMCASRDDWRCARSMHEFSAKDIDGHMVNLDKYRGFVCIVTNVASQCGKTEVNYTQLVDLHARYAECGLRILAFPCNQF",
     );
     let mut ch = make_minimal_chain_dto(&gpx4);
-    (
-        ch.has_signal_peptide,
-        ch.signal_peptide_cleavage_pos,
-        ch.signal_peptide_provenance,
-    ) = (
-        true,
-        Some(cpos(25)),
-        Some(SignalPeptideProvenance::Predicted),
-    );
+    (ch.has_signal_peptide, ch.signal_peptide_cleavage_pos) = (true, Some(cpos(25)));
     if let Some(crop) = ch.soluble_core_crop.as_mut() {
         crop.signal_peptide_cleavage_pos = ch.signal_peptide_cleavage_pos;
         for ts in &mut crop.topology_spans {

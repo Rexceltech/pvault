@@ -1207,20 +1207,10 @@ pub(in crate::chain_eval) struct ChainLoopSidednessInput<'a> {
 
 fn resolve_loop_bp_sp_posterior(input: &ChainLoopSidednessInput<'_>) -> f32 {
     use pvault_core::biophysics::{
-        CHOW_LOW_COST_INFO_POSITIVE_MIN, SignalPeptideProvenance,
-        resolve_signal_peptide_posterior_residues,
+        CHOW_LOW_COST_INFO_POSITIVE_MIN, resolve_signal_peptide_posterior_residues,
     };
 
     let has_sp = input.resolved_sp.is_active();
-    if input.resolved_sp.provenance() == Some(SignalPeptideProvenance::Curated) {
-        return if has_sp { 1.0_f32 } else { 0.0_f32 };
-    }
-    if matches!(
-        input.resolved_sp,
-        crate::chain_eval::biology::ResolvedSignalPeptide::SuppressedCytoplasmic { .. }
-    ) {
-        return 0.0_f32;
-    }
     let (_, _, post) = resolve_signal_peptide_posterior_residues(
         input.expressed_slice,
         input.expressed_sp_override,
@@ -1414,7 +1404,7 @@ pub(crate) fn apply_3d_tm_corroboration_and_globular_filter(
     crop: &mut SolubleCoreCropDto,
     bio: &mut BiophysicsSummaryDto,
 ) -> Vec<ConstructSpan1> {
-    let (corroborated_3d, rescued_spans) = corroborate_crop_tm_spans_with_spine_3d(
+    let (_, rescued_spans) = corroborate_crop_tm_spans_with_spine_3d(
         construct_slice,
         intent,
         effective_sp_override,
@@ -1422,7 +1412,7 @@ pub(crate) fn apply_3d_tm_corroboration_and_globular_filter(
         spine,
         crop,
     );
-    let pruned_globular = filter_globular_false_tm_spans_bayesian(
+    let _ = filter_globular_false_tm_spans_bayesian(
         construct_slice,
         intent,
         effective_sp_override,
@@ -1431,21 +1421,12 @@ pub(crate) fn apply_3d_tm_corroboration_and_globular_filter(
         spine,
         crop,
     );
-    if !corroborated_3d
-        && !pruned_globular
-        && let Some(stored_tm) = spine.core.curated_stored_tm_helices
-        && bio.has_signal_peptide
-        && crop.signal_peptide_cleavage_pos.is_none()
-    {
-        bio.tm_helices = stored_tm;
-    } else {
-        let tm_count = crop
-            .topology_spans
-            .iter()
-            .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-            .count();
-        bio.tm_helices = u8::try_from(tm_count).unwrap_or(u8::MAX);
-    }
+    let tm_count = crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .count();
+    bio.tm_helices = u8::try_from(tm_count).unwrap_or(u8::MAX);
     rescued_spans
 }
 
@@ -1575,7 +1556,7 @@ mod commit6_bayesian_tm_tests {
     #[test]
     fn loop_sidedness_bp_rescues_polar_tm7_and_avoids_suppressed_sp_lumenal_bias() {
         use crate::chain_eval::biology::ResolvedSignalPeptide;
-        use pvault_core::biophysics::{MembraneNTermTopology, SignalPeptideProvenance};
+        use pvault_core::biophysics::MembraneNTermTopology;
 
         // 7-TM GPCR with polar 3D-rescued TM7 (`peak_score = -4.01`, `dg = +4.01`): passing
         // `rescued_tm_spans = &[[307, 328]]` promotes TM7 to `CorroboratedByBundleSlab` so
@@ -1603,7 +1584,7 @@ mod commit6_bayesian_tm_tests {
                 expressed_slice: PolypeptideSlice::full_length(&gpcr),
                 topology_spans: &gpcr_tms,
                 rescued_tm_spans: &[ConstructSpan1::from_raw_1based(307, 328).expect("span")],
-                resolved_sp: ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted),
+                resolved_sp: ResolvedSignalPeptide::Absent,
                 expressed_sp_override: SignalPeptideOverride::Predicted,
                 cargo_sp_end0: 0,
                 spine: &empty_spine,
@@ -1620,25 +1601,23 @@ mod commit6_bayesian_tm_tests {
                 .map(|b| Residue::from_ascii(b).expect("res"))
                 .collect();
         let sp_spine = PrecomputedChainSpine::empty_short_circuit(igk_like.len());
-        let (suppressed_loops, suppressed_topo) =
+        let (retracted_loops, retracted_topo) =
             evaluate_chain_tm_loop_sidedness_posteriors(&ChainLoopSidednessInput {
                 cargo_slice: PolypeptideSlice::full_length(&igk_like),
                 expressed_slice: PolypeptideSlice::full_length(&igk_like),
                 topology_spans: &[],
                 rescued_tm_spans: &[],
-                resolved_sp: ResolvedSignalPeptide::SuppressedCytoplasmic {
-                    raw_cleavage_pos: pvault_core::types::ConstructPos1::new(21).expect("pos"),
-                },
-                expressed_sp_override: SignalPeptideOverride::Predicted,
+                resolved_sp: ResolvedSignalPeptide::Absent,
+                expressed_sp_override: SignalPeptideOverride::curated_flag(false),
                 cargo_sp_end0: 0,
                 spine: &sp_spine,
             });
-        assert_eq!(suppressed_topo, MembraneNTermTopology::Indeterminate);
-        assert_eq!(suppressed_loops.len(), 1);
+        assert_eq!(retracted_topo, MembraneNTermTopology::Indeterminate);
+        assert_eq!(retracted_loops.len(), 1);
         assert!(
-            suppressed_loops[0].p_lumenal < 0.01,
-            "SuppressedCytoplasmic SP must inject sp_posterior=0.0, got {}",
-            suppressed_loops[0].p_lumenal
+            retracted_loops[0].p_lumenal < 0.01,
+            "Retracted SP must inject sp_posterior=0.0, got {}",
+            retracted_loops[0].p_lumenal
         );
     }
 

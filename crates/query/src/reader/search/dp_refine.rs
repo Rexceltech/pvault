@@ -1345,9 +1345,18 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let candidates = if shortlist.len() <= 32 {
             shortlist
         } else {
+            const DEEP_CLUSTER_MIN_MEMBERS: u32 = 16;
+            const DEEP_CLUSTER_RESERVE_CAP: usize = 16;
+
             let arena = view.centroid_arena();
             let scorer = QueryKmerScorer::new(self.query);
             let mut sel = pvault_core::sort::TopKU64Selector::with_capacity(32);
+            // Reserve up to 16 deep-superfamily slots (`member_count >= 16`) so synthetic 1-member
+            // PDB fusion chimeras (e.g., 60+ `UPI*` MBP/GST/SUMO fusions) cannot crowd out the
+            // real biological superfamily cluster before Smith-Waterman & `.pdom` projection
+            // (`INV-P3A-PDOM-HOMOLOG-PROJ-1`).
+            let mut sel_deep =
+                pvault_core::sort::TopKU64Selector::with_capacity(DEEP_CLUSTER_RESERVE_CAP);
             for c_idx in shortlist {
                 if let Some(cid) = ClusterId::new(c_idx as u32)
                     && let Some(meta) = view.cluster_meta(cid)
@@ -1362,12 +1371,23 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                         let outcome =
                             scorer.evaluate_packed_centroid(slice, len, self.params.min_pct_id);
                         if outcome.is_candidate() {
-                            sel.push_raw_u64(outcome.score().pack_desc_u64(c_idx as u32));
+                            let packed = outcome.score().pack_desc_u64(c_idx as u32);
+                            sel.push_raw_u64(packed);
+                            if meta.member_count >= DEEP_CLUSTER_MIN_MEMBERS {
+                                sel_deep.push_raw_u64(packed);
+                            }
                         }
                     }
                 }
             }
-            sel.into_id_sorted_usize_vec()
+            let mut merged = sel.into_id_sorted_usize_vec();
+            let deep = sel_deep.into_id_sorted_usize_vec();
+            if !deep.is_empty() {
+                merged.extend(deep);
+                merged.sort_unstable();
+                merged.dedup();
+            }
+            merged
         };
         let mut hits: Vec<TransitiveClusterHit> = candidates
             .into_par_iter()

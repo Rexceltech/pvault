@@ -1002,15 +1002,10 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
     if let Some(ref em) = ch.exact_mass {
         append_exact_mass_profile_text(out, em);
     }
-    let sp_prov = ch.signal_peptide_provenance.map_or(
-        "predicted",
-        pvault_core::biophysics::SignalPeptideProvenance::as_str,
-    );
     let _ = writeln!(
         out,
-        "  Construct Topology: has_signal_peptide={} [{}] cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
+        "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
         ch.has_signal_peptide,
-        sp_prov,
         ch.signal_peptide_cleavage_pos
             .map(pvault_core::types::Pos1::get),
         ch.tm_helices,
@@ -1721,7 +1716,6 @@ mod tests {
             neff: Some(32.0),
             homolog_count: 64,
             has_signal_peptide: false,
-            signal_peptide_provenance: None,
             signal_peptide_cleavage_pos: None,
             tm_helices: 0,
             coiled_coils: 0,

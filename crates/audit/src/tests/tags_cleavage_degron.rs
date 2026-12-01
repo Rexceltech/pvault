@@ -29,9 +29,9 @@ use pvault_core::biophysics::{
     ConstructDiagnosticSeverity, ConstructPreFlightStatus, DetectedTerminalTagDto,
     DsspTerminalCutEvidence, DsspTerminusCut, EffectiveExpressionHost, ExpressionHost,
     FusionTagTerminus, MembraneNTermTopology, PredictedSpClampPolicy, ProteinSolEvalOutcome,
-    SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto, TagTerminus,
-    TerminalTagKind, TopologySpanKind, evaluate_cleavage_and_mature_profile_with_options,
-    evaluate_isoelectric_buffer_audit, evaluate_protein_sol_with_seg_gate,
+    SignalPeptideOverride, SolubleCoreCropDto, TagTerminus, TerminalTagKind, TopologySpanKind,
+    evaluate_cleavage_and_mature_profile_with_options, evaluate_isoelectric_buffer_audit,
+    evaluate_protein_sol_with_seg_gate,
     evaluate_target_core_boundary_caps_with_reference_and_sp_clamp,
     evaluate_target_core_boundary_caps_with_sp_and_clamp, scan_terminal_engineering_cassettes,
 };
@@ -569,24 +569,13 @@ fn test_reviewed_reference_hint_full_length_tagged_and_abstention() {
     let bridged = standalone.with_reviewed_reference_vault(sprot);
     let audit = crate::AuditSvc(&bridged);
 
-    // 1. Full-length centroid & non-centroid member
+    // 1. Full-length centroid & non-centroid member (read-only metadata only; zero SP/TM overrides)
     let full = audit
         .lookup_reviewed_reference_hint(&centroid_res, &centroid_res)
         .expect("centroid hint");
     assert_eq!(full.matched_accession, "sp|P01308|INS_HUMAN");
     assert_eq!(full.match_frame, ExactMemberMatchFrame::FullLengthVerbatim);
     assert_eq!(full.cargo_offset0, 0);
-    assert!(matches!(
-        full.cargo_sp_override,
-        SignalPeptideOverride::Curated {
-            has_signal_peptide: true,
-            cleavage_end: Some(_)
-        }
-    ));
-    assert_eq!(full.eval_sp_override, full.cargo_sp_override);
-    let native_sp = full.curated_sp_cleavage_pos.expect("curated SP").get();
-    assert!((15..=48).contains(&native_sp));
-    assert_eq!(full.curated_stored_tm, Some(1));
     assert!(
         full.compartment_hints
             .iter()
@@ -601,8 +590,6 @@ fn test_reviewed_reference_hint_full_length_tagged_and_abstention() {
         .lookup_reviewed_reference_hint(&member_res, &member_res)
         .expect("member hint");
     assert_eq!(member.matched_accession, "sp|P01309|INS_VAR");
-    assert_eq!(member.curated_stored_tm, Some(0));
-    assert!(member.curated_sp_cleavage_pos.is_some());
 
     // 2. N-tagged rebasing, C-tagged isoform bound, and unrelated abstention
     let mut n_tagged = parse_res("MGSSHHHHHHSSG");
@@ -616,12 +603,6 @@ fn test_reviewed_reference_hint_full_length_tagged_and_abstention() {
         ExactMemberMatchFrame::NTermCassetteShifted
     );
     assert_eq!(n_hint.cargo_offset0, tag_len);
-    assert_eq!(
-        n_hint.curated_sp_cleavage_pos.map(ConstructPos1::get),
-        Some(native_sp + tag_len)
-    );
-    assert_eq!(n_hint.eval_sp_override, SignalPeptideOverride::Predicted);
-    assert_eq!(n_hint.curated_stored_tm, None);
     assert_eq!(n_hint.domains.len(), 1);
     assert_eq!(n_hint.domains[0].span, cspan(25 + tag_len, 108 + tag_len));
 
@@ -635,7 +616,6 @@ fn test_reviewed_reference_hint_full_length_tagged_and_abstention() {
         ExactMemberMatchFrame::CTermCassetteStripped
     );
     assert_eq!(c_hint.cargo_offset0, 0);
-    assert_eq!(c_hint.curated_stored_tm, Some(1));
     assert_eq!(
         c_hint.domains.len(),
         1,
@@ -684,14 +664,10 @@ fn test_reviewed_reference_hint_shifted_non_sp_cargo_preserves_exogenous_leader(
         .lookup_reviewed_reference_hint(&igk_tagged, &unrelated)
         .expect("shifted non-SP cargo hint");
     assert_eq!(
-        hint.cargo_sp_override,
-        SignalPeptideOverride::curated_flag(false)
+        hint.match_frame,
+        ExactMemberMatchFrame::NTermCassetteShifted
     );
-    assert_eq!(
-        hint.eval_sp_override,
-        SignalPeptideOverride::Predicted,
-        "preserve exogenous leader"
-    );
+    assert_eq!(hint.matched_accession, "sp|P00918|CAH2_HUMAN");
 }
 
 // =============================================================================
@@ -3474,7 +3450,6 @@ fn canary_p1_1_gtp_requires_pocket_localized_gtpase_motif_not_spcas9_like_pocket
 fn term_arch_stub_chain(seq_len: usize) -> ChainViabilityDto {
     let mut ch = default_stub_chain("HIS_LYSC", seq_len);
     ch.has_signal_peptide = true;
-    ch.signal_peptide_provenance = Some(SignalPeptideProvenance::Predicted);
     ch.signal_peptide_cleavage_pos = Some(cpos(25));
     ch
 }
@@ -3513,13 +3488,11 @@ fn misordered_sp_clamps_unclamped_topology_span_to_cleavage_pos() {
     });
     let resolved_sp = ResolvedSignalPeptide::Active {
         cleavage_pos: cpos(25),
-        provenance: SignalPeptideProvenance::Predicted,
     };
     let secreted = AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted);
     let expected_misordered = SignalPeptideOrderStatus::MisorderedBehindTag {
         leading_tag_span: cspan(1, 7),
         sp_span: cspan(8, 25),
-        provenance: SignalPeptideProvenance::Predicted,
     };
 
     let arch = build_arch(&chain, secreted, resolved_sp);
@@ -3557,10 +3530,7 @@ fn misordered_sp_clamps_unclamped_topology_span_to_cleavage_pos() {
         .span = cspan(28, 35);
     assert_eq!(
         build_arch(&chain, secreted, resolved_sp).signal_peptide,
-        SignalPeptideOrderStatus::NativeLeading {
-            span: cspan(1, 25),
-            provenance: SignalPeptideProvenance::Predicted
-        }
+        SignalPeptideOrderStatus::NativeLeading { span: cspan(1, 25) }
     );
 }
 

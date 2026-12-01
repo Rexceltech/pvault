@@ -747,7 +747,6 @@ mod tests {
                 neff: Some(42.0),
                 homolog_count: 100,
                 has_signal_peptide: false,
-                signal_peptide_provenance: None,
                 signal_peptide_cleavage_pos: None,
                 tm_helices: 0,
                 coiled_coils: 0,

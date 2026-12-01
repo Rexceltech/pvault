@@ -1,14 +1,12 @@
 //! Single-Authority Biological Classification (`pvault_audit::chain_eval::biology`).
 //!
-//! Resolves transmembrane topology class (`ChainTopologyClass`), signal-peptide authority
-//! including upstream cytosolic false-positive suppression (`ResolvedSignalPeptide`, `INV-1B-5`,
-//! `INV-W0-2`), and authoritative immunoglobulin biology (`IgBiologyClass`, `INV-1B-2`, `RW-3`)
+//! Resolves transmembrane topology class (`ChainTopologyClass`), de novo 1D/3D-clamped
+//! signal-peptide authority (`ResolvedSignalPeptide`, `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`),
+//! and authoritative immunoglobulin biology (`IgBiologyClass`, `INV-1B-2`, `RW-3`)
 //! once upstream in `chain_eval/` so cropping, cleavage, ortholog rescue, and pure `diagnostics/`
 //! rendering share one consistent biological ground truth.
 
-use pvault_core::biophysics::{
-    ProteinSolEvalOutcome, SignalPeptideOverride, SignalPeptideProvenance,
-};
+use pvault_core::biophysics::ProteinSolEvalOutcome;
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 
 /// Closed 2-byte bitflags encoding canonical subcellular compartment hints parsed once in Stage 1
@@ -445,136 +443,55 @@ impl ChainTopologyClass {
     }
 }
 
-/// Single-authority signal-peptide classification resolved upstream before cropping and
-/// diagnostics (`INV-1B-5`, `INV-W0-2`).
+/// Single-authority 2-byte niche-optimized signal-peptide classification resolved strictly via
+/// de novo 1D `SignalP-HMM` + `Hessa TM1` and homology/3D-anchored clamping
+/// (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ResolvedSignalPeptide {
     #[default]
-    None,
-    /// Assessed negative signal peptide (`has_signal_peptide == false`, `provenance == Some(p)`):
-    /// preserves symmetric `"curated"` or `"predicted"` provenance on `ChainViabilityDto` across
-    /// all 4 surfaces (`INV-SP-VONHEIJNE86-CURATED-1`) while keeping `is_active() == false`.
-    Absent(SignalPeptideProvenance),
+    Absent,
     /// Localized signal peptide active on the expressed construct.
-    Active {
-        cleavage_pos: ConstructPos1,
-        provenance: SignalPeptideProvenance,
-    },
-    /// Curated positive signal peptide (`has_signal_peptide == true`) whose cleavage site could
-    /// not be localized.
-    ActiveUnlocalizedCurated,
-    /// Predicted N-terminal signal peptide suppressed upstream by `INV-1B-5` (native cytoplasmic
-    /// N-terminus aligned to a pure-cytoplasm homolog under `Cytosolic` intent, e.g. `GPX1`).
-    SuppressedCytoplasmic { raw_cleavage_pos: ConstructPos1 },
+    Active { cleavage_pos: ConstructPos1 },
 }
 
-const _: () = assert!(core::mem::size_of::<ResolvedSignalPeptide>() <= 4);
+const _: () = assert!(core::mem::size_of::<ResolvedSignalPeptide>() == 2);
 
 impl ResolvedSignalPeptide {
-    /// Builds [`Self`] from raw biophysical SP flags and provenance (without `INV-1B-5`
-    /// suppression; used for test helpers and non-suppressed paths).
+    /// Builds [`Self`] from a localized cleavage coordinate (`None` -> [`Self::Absent`]).
+    #[inline]
     #[must_use]
-    pub(crate) const fn from_raw_flags(
-        has_signal_peptide: bool,
-        cleavage_pos: Option<ConstructPos1>,
-        provenance: Option<SignalPeptideProvenance>,
-    ) -> Self {
-        match (has_signal_peptide, cleavage_pos, provenance) {
-            (_, Some(pos), prov) => Self::Active {
-                cleavage_pos: pos,
-                provenance: match prov {
-                    Some(p) => p,
-                    None => SignalPeptideProvenance::Predicted,
-                },
-            },
-            (true, None, Some(SignalPeptideProvenance::Curated)) => Self::ActiveUnlocalizedCurated,
-            (false, None, Some(prov)) => Self::Absent(prov),
-            _ => Self::None,
+    pub(crate) const fn from_cleavage_pos(cleavage_pos: Option<ConstructPos1>) -> Self {
+        match cleavage_pos {
+            Some(pos) => Self::Active { cleavage_pos: pos },
+            None => Self::Absent,
         }
     }
 
     #[inline]
     #[must_use]
     pub(crate) const fn is_active(self) -> bool {
-        matches!(self, Self::Active { .. } | Self::ActiveUnlocalizedCurated)
+        matches!(self, Self::Active { .. })
     }
 
     #[inline]
     #[must_use]
     pub(crate) const fn cleavage_pos(self) -> Option<ConstructPos1> {
         match self {
-            Self::Active { cleavage_pos, .. } => Some(cleavage_pos),
-            Self::None
-            | Self::Absent(_)
-            | Self::ActiveUnlocalizedCurated
-            | Self::SuppressedCytoplasmic { .. } => None,
+            Self::Active { cleavage_pos } => Some(cleavage_pos),
+            Self::Absent => None,
         }
     }
 
-    #[inline]
-    #[must_use]
-    pub(crate) const fn provenance(self) -> Option<SignalPeptideProvenance> {
-        match self {
-            Self::Active { provenance, .. } | Self::Absent(provenance) => Some(provenance),
-            Self::ActiveUnlocalizedCurated => Some(SignalPeptideProvenance::Curated),
-            Self::None | Self::SuppressedCytoplasmic { .. } => None,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_suppressed_cytoplasmic(self) -> bool {
-        matches!(self, Self::SuppressedCytoplasmic { .. })
-    }
-
-    /// Returns the authoritative [`SignalPeptideOverride`] to bind across `BiophysicsSummaryDto`,
-    /// cleavage options, and 3D-guarded initial crop construction (`INV-W0-2`).
-    #[inline]
-    #[must_use]
-    pub(crate) const fn effective_sp_override(
-        self,
-        raw_override: SignalPeptideOverride,
-    ) -> SignalPeptideOverride {
-        match self {
-            Self::SuppressedCytoplasmic { .. } => SignalPeptideOverride::curated_flag(false),
-            Self::None | Self::Absent(_) | Self::Active { .. } | Self::ActiveUnlocalizedCurated => {
-                raw_override
-            }
-        }
-    }
-
-    /// Projects signal-peptide state onto a cropped slice `[crop_span.start..=crop_span.end]`,
-    /// preserving provenance as [`Self::Absent`] when an active SP is cropped off.
+    /// Projects signal-peptide state onto a cropped slice `[crop_span.start..=crop_span.end]`.
     #[must_use]
     pub(crate) const fn for_cropped_span(self, crop_span: ConstructSpan1) -> Self {
         let cs = crop_span.start_1based();
         let ce = crop_span.end_1based();
         match self {
-            Self::Active {
-                cleavage_pos,
-                provenance,
-            } => {
-                if cs == 1 && cleavage_pos.get() <= ce {
-                    Self::Active {
-                        cleavage_pos,
-                        provenance,
-                    }
-                } else {
-                    Self::Absent(provenance)
-                }
+            Self::Active { cleavage_pos } if cs == 1 && cleavage_pos.get() <= ce => {
+                Self::Active { cleavage_pos }
             }
-            Self::ActiveUnlocalizedCurated => {
-                if cs == 1 {
-                    Self::ActiveUnlocalizedCurated
-                } else {
-                    Self::Absent(SignalPeptideProvenance::Curated)
-                }
-            }
-            Self::Absent(prov) => Self::Absent(prov),
-            Self::SuppressedCytoplasmic { raw_cleavage_pos } => {
-                Self::SuppressedCytoplasmic { raw_cleavage_pos }
-            }
-            Self::None => Self::None,
+            Self::Active { .. } | Self::Absent => Self::Absent,
         }
     }
 }

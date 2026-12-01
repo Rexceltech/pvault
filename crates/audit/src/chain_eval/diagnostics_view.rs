@@ -30,9 +30,8 @@ use pvault_core::biophysics::{
     CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructPreFlightStatus,
     DetectedTerminalTagDto, DsspTerminalCutEvidence, DsspTerminusCut, ExtremeCTagPolicy,
     FusionTagTerminus, IsoelectricBufferAuditDto, MIN_MATURE_CORE_LEN, MembraneNTermTopology,
-    ProteinSolEvalOutcome, SignalPeptideProvenance, SolubleCoreCropDto, TagTerminus,
-    TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
-    evaluate_cleavage_and_mature_profile_with_options,
+    ProteinSolEvalOutcome, SolubleCoreCropDto, TagTerminus, TerminalBoundaryCapAuditDto,
+    TopologySpanDto, TopologySpanKind, evaluate_cleavage_and_mature_profile_with_options,
     evaluate_isoelectric_buffer_audit_with_masked_cys, evaluate_n_degron_audit,
     evaluate_protein_sol_with_seg_gate,
     evaluate_target_core_boundary_caps_with_reference_and_sp_clamp, find_longest_poly_gln_tract,
@@ -1120,7 +1119,6 @@ fn build_initial_chain_viability_dto(
         neff: Some(parts.neff),
         homolog_count: parts.homolog_count,
         has_signal_peptide: parts.biology.signal_peptide.is_active(),
-        signal_peptide_provenance: parts.biology.signal_peptide.provenance(),
         signal_peptide_cleavage_pos: parts.biology.signal_peptide.cleavage_pos(),
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
@@ -2102,25 +2100,17 @@ impl<'a> LazySpCysCalibrator<'a> {
         if counts.high_sp_cys % 2 == 1 {
             return SpCleavedCysAdjustment::ExcludeOddSpCleaved;
         }
-        let is_probabilistic_sp = resolved_sp.provenance()
-            != Some(SignalPeptideProvenance::Curated)
-            && !resolved_sp.is_suppressed_cytoplasmic();
         if counts.high_sp_cys == 0 && counts.ambig_sp_cys % 2 == 1 {
-            let evidence = is_probabilistic_sp
-                .then_some(counts.best_ambig)
-                .flatten()
-                .map(|(pos1, p)| {
-                    pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(
-                        &cached.sp_post,
-                        p,
-                        pos1,
-                    )
-                });
+            let evidence = counts.best_ambig.map(|(pos1, p)| {
+                pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(
+                    &cached.sp_post,
+                    p,
+                    pos1,
+                )
+            });
             return SpCleavedCysAdjustment::SoftenedAmbiguousSpBand { evidence };
         }
-        if is_probabilistic_sp
-            && let Some((pos1, p_cleaved)) = counts.best_ambig.or(counts.best_low_pos)
-        {
+        if let Some((pos1, p_cleaved)) = counts.best_ambig.or(counts.best_low_pos) {
             return SpCleavedCysAdjustment::AttachEvidence(
                 pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(
                     &cached.sp_post,
@@ -2982,10 +2972,7 @@ fn build_cropped_chain_viability_view(
     let cropped_longest_idr = cropped_crop_dto.max_idr_span_len();
     let mut view = base.clone();
     view.seq_len = cropped_len;
-    let keep_unlocalized_curated_sp = cs == 1
-        && base.has_signal_peptide
-        && base.signal_peptide_provenance == Some(SignalPeptideProvenance::Curated);
-    view.has_signal_peptide = cropped_sp.is_some() || keep_unlocalized_curated_sp;
+    view.has_signal_peptide = cropped_sp.is_some();
     view.signal_peptide_cleavage_pos = cropped_sp;
     view.tm_helices = u8::try_from(tm_cnt).unwrap_or(u8::MAX);
     view.coiled_coils = cropped_bio.coiled_coils;

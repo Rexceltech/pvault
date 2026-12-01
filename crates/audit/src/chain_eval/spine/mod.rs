@@ -42,7 +42,6 @@ use crate::surface_and_rescue::{
 use pvault_core::biophysics::{SignalPeptideOverride, has_construct_signal_peptide};
 use pvault_core::types::{ClusterId, Construct, FrameMask, P3dChainId};
 use pvault_query::colabfold::ParsedFastaChain;
-use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::service::colabfold::ChainClusterHitCsr;
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
@@ -81,39 +80,21 @@ struct FreshChainSpineBuildSpec<'a> {
     cargo_chain: &'a ParsedFastaChain,
     header_agnostic: bool,
     cargo_offset_in_eval: u16,
-    cassette_strip_kind: CassetteStripKind,
     chain_kind: EvaluatedChainKind,
     cluster_pin: crate::ClusterPin,
     target_cid: Option<ClusterId>,
-    top_cluster_hit: Option<&'a TransitiveClusterHit>,
     exact_member_anchor: Option<ExactMemberAnchor>,
     structural_hits: &'a [P3dStructuralSearchHitDto],
     catalog_entry: Option<&'a ResolvedChainTemplateEntry>,
     solved_targets: &'a [SolvedTemplatePromotionTarget],
 }
 
-/// Cohesive cargo- and eval-frame template + signal-peptide resolution bundle returned by
-/// `AuditSvc::resolve_spine_templates_and_sp`.
+/// Cohesive template resolution bundle returned by `AuditSvc::resolve_spine_templates`.
+#[derive(Default)]
 struct ResolvedSpineTemplatesAndSp {
-    cargo_sp_override: SignalPeptideOverride,
-    eval_sp_override: SignalPeptideOverride,
-    eval_curated_stored_tm: Option<u8>,
     primary_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
     afdb_disorder_track: Option<AfdbDisorderTrack>,
     secondary_experimental_ref: Option<SecondaryExperimentalRef>,
-}
-
-impl Default for ResolvedSpineTemplatesAndSp {
-    fn default() -> Self {
-        Self {
-            cargo_sp_override: SignalPeptideOverride::Predicted,
-            eval_sp_override: SignalPeptideOverride::Predicted,
-            eval_curated_stored_tm: None,
-            primary_3d: None,
-            afdb_disorder_track: None,
-            secondary_experimental_ref: None,
-        }
-    }
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -127,21 +108,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         let mut resolved = if let Some(entry) = spec.catalog_entry {
             ResolvedSpineTemplatesAndSp {
-                cargo_sp_override: entry.cargo_sp_override,
-                eval_sp_override: entry.eval_sp_override,
-                eval_curated_stored_tm: entry.eval_curated_stored_tm,
                 primary_3d: entry.dual_track.primary_3d.clone(),
                 afdb_disorder_track: entry.dual_track.afdb_disorder_track.clone(),
                 secondary_experimental_ref: entry.dual_track.secondary_experimental_ref.clone(),
             }
         } else {
-            let sp_res = self.resolve_cargo_and_eval_curated_sp_context(
-                &spec.eval_chain.residues,
-                &spec.cargo_chain.residues,
-                spec.top_cluster_hit,
-                spec.exact_member_anchor,
-                spec.cassette_strip_kind,
-            );
             let dual =
                 self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
                     header: if spec.header_agnostic {
@@ -150,15 +121,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         &spec.cargo_chain.header
                     },
                     construct_slice: spec.cargo_chain.as_polypeptide_slice(),
-                    sp_override: sp_res.cargo_sp_override,
+                    sp_override: SignalPeptideOverride::Predicted,
                     target_cid: spec.target_cid,
                     exact_member_anchor: spec.exact_member_anchor,
                     structural_hits: spec.structural_hits,
                 });
             ResolvedSpineTemplatesAndSp {
-                cargo_sp_override: sp_res.cargo_sp_override,
-                eval_sp_override: sp_res.eval_sp_override,
-                eval_curated_stored_tm: sp_res.eval_curated_stored_tm,
                 primary_3d: dual.primary_3d,
                 afdb_disorder_track: dual.afdb_disorder_track,
                 secondary_experimental_ref: dual.secondary_experimental_ref,
@@ -176,8 +144,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_spine_holo_in_eval_frame(
         self,
         spec: &FreshChainSpineBuildSpec<'_>,
-        cargo_sp_override: SignalPeptideOverride,
-        eval_sp_override: SignalPeptideOverride,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
         afdb_p3d: Option<&PrecomputedCluster3d>,
     ) -> SpineHoloEvalResult {
@@ -191,17 +157,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.structure_vault().map(std::sync::Arc::as_ref),
             spec.structural_hits,
         );
-        // INV-CMM-3 + INV-W4C-CARGO-NORM-1 + INV-AUDIT-PARITY-3: derive Stage-1 secretory redox
-        // context using boolean `has_construct_signal_peptide` (honoring unlocalized curated SPs
-        // AND all 6 canonical recombinant leaders, including stripped leading secretory leaders on
-        // `eval_chain` when `cargo_offset0 > 0`, while keeping `His6-TEV-Cargo` cytosolic).
+        // INV-CMM-3 + INV-W4C-CARGO-NORM-1 + INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2: derive Stage-1
+        // secretory redox context strictly via de novo 1D SignalP-HMM + canonical recombinant
+        // leaders (`SignalPeptideOverride::Predicted`).
         let cargo_has_sp = has_construct_signal_peptide(
             spec.cargo_chain.as_polypeptide_slice(),
-            cargo_sp_override,
+            SignalPeptideOverride::Predicted,
         ) || (cargo_offset0 > 0
             && has_construct_signal_peptide(
                 spec.eval_chain.as_polypeptide_slice(),
-                eval_sp_override,
+                SignalPeptideOverride::Predicted,
             ));
         let redox_ctx =
             super::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(cargo_has_sp);
@@ -284,8 +249,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         });
         let holo = self.resolve_spine_holo_in_eval_frame(
             spec,
-            resolved.cargo_sp_override,
-            resolved.eval_sp_override,
             resolved.primary_3d.as_deref(),
             afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref()),
         );
@@ -299,8 +262,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             construct_slice: chain_slice,
             pre_resolved_3d: resolved.primary_3d.as_deref(),
             afdb_disorder_track,
-            sp_override: resolved.eval_sp_override,
-            curated_stored_tm_helices: resolved.eval_curated_stored_tm,
+            sp_override: SignalPeptideOverride::Predicted,
             propagated_metal_cys_construct_indices: &holo.propagated_metal_cys_construct_indices,
             vetted_cofactor_contacts: holo.vetted_cofactor_contacts.as_ref(),
             vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts.as_ref(),
@@ -453,11 +415,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         cargo_chain: &valid.cargo_chain,
                         header_agnostic: class.is_multi_copy(),
                         cargo_offset_in_eval: valid.cargo_offset_in_eval,
-                        cassette_strip_kind: valid.cassette_strip_kind,
                         chain_kind,
                         cluster_pin: chain_pin,
                         target_cid,
-                        top_cluster_hit: primary_clusters.hits_for_chain(idx).first(),
                         exact_member_anchor: exact_member_anchors.get(idx).copied().flatten(),
                         structural_hits: asm_input.per_chain_hits.hits_for_chain(idx),
                         catalog_entry,

@@ -540,7 +540,7 @@ fn fused_sp_cys_posterior_blocks_retracted_proline_and_tm1_refuted_leaders() {
     };
     let hmm_high = mk_hmm(0.95, 0.70);
     let fused_high = mk_fused(0.95);
-    let absent = ResolvedSignalPeptide::Absent(SignalPeptideProvenance::Predicted);
+    let absent = ResolvedSignalPeptide::Absent;
     assert_eq!(
         fused_sp_cys_cleavage_posterior(24, absent, core_sp(false, 0), &hmm_high, &fused_high),
         0.0
@@ -563,7 +563,6 @@ fn fused_sp_cys_posterior_blocks_retracted_proline_and_tm1_refuted_leaders() {
         24,
         ResolvedSignalPeptide::Active {
             cleavage_pos: cpos(20),
-            provenance: SignalPeptideProvenance::Predicted,
         },
         core_sp(true, 20),
         &hmm_high,
@@ -575,7 +574,7 @@ fn fused_sp_cys_posterior_blocks_retracted_proline_and_tm1_refuted_leaders() {
 fn test_bio_class(topology: ChainTopologyClass) -> ChainBiologyClass {
     ChainBiologyClass {
         topology,
-        signal_peptide: ResolvedSignalPeptide::None,
+        signal_peptide: ResolvedSignalPeptide::Absent,
         ig_class: crate::chain_eval::IgBiologyClass::None,
         compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
         complexity: crate::chain_eval::SequenceComplexityClass::Normal,
@@ -5909,7 +5908,7 @@ fn lane1a_5_omp_beta_barrel_pross_abstention_rule3_coherence() {
         .vault_name(Some("uniref30_2601"))
         .biology(ChainBiologyClass {
             topology: ChainTopologyClass::OuterMembraneBetaBarrel,
-            signal_peptide: ResolvedSignalPeptide::None,
+            signal_peptide: ResolvedSignalPeptide::Absent,
             ig_class: crate::chain_eval::IgBiologyClass::None,
             compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
             complexity: crate::chain_eval::SequenceComplexityClass::Normal,
@@ -7201,7 +7200,7 @@ fn audit_adt_trust_rescue_and_ortholog_eligibility() {
     );
     let glob_bio = ChainBiologyClass {
         topology: ChainTopologyClass::Globular,
-        signal_peptide: ResolvedSignalPeptide::None,
+        signal_peptide: ResolvedSignalPeptide::Absent,
         ig_class: crate::chain_eval::IgBiologyClass::None,
         compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
         complexity: crate::chain_eval::SequenceComplexityClass::Normal,

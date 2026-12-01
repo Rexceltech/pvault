@@ -222,6 +222,7 @@ pub(crate) fn extract_canonical_uniprot_stem(raw: &str) -> Option<&str> {
 }
 
 /// Returns `true` iff `raw` denotes a `UniParc` (`UPI...`) accession (`INV-1B-1`).
+#[cfg(test)]
 #[inline]
 pub(crate) fn is_uniparc_accession(raw: &str) -> bool {
     let cleaned = strip_uniref30_prefix(raw);
@@ -865,6 +866,21 @@ impl PdomFamilySummary {
     }
 }
 
+/// Provenance of pre-DOMAK `.pdom` spans separating homology-projected spans (which are invariant
+/// to mature-core single-point mutations and eligible to anchor `evaluate_chain_predicted_sp_clamp`)
+/// from exact-sequence-only `ReviewedReferenceHint` display fallbacks
+/// (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum PdomSpanOrigin {
+    #[default]
+    HomologyProjected = 1,
+    ReviewedExactReferenceFallback = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<PdomSpanOrigin>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PdomSpanOrigin>>() == 1);
+
 #[derive(Clone, Default)]
 pub(crate) struct PreDomakPdomResult {
     pub(crate) spans: Vec<LabeledDomainSpan>,
@@ -873,6 +889,7 @@ pub(crate) struct PreDomakPdomResult {
     pub(crate) family_summary: PdomFamilySummary,
     pub(crate) truncated_domain: Option<PdomDomainTruncation>,
     pub(crate) has_canonical_bounds: bool,
+    pub(crate) origin: PdomSpanOrigin,
 }
 
 impl PreDomakPdomResult {
@@ -1875,56 +1892,6 @@ pub(crate) fn is_pure_cytoplasm_compartment_hint(hints: &[String]) -> bool {
     CompartmentHintClass::classify(hints) == CompartmentHintClass::PureCytoplasmic
 }
 
-/// Verifies that query residues `1..=30` align natively (without an exogenous N-terminal leader
-/// shift) to the matched cytoplasmic homolog's N-terminus (`INV-1B-5`).
-#[must_use]
-pub(crate) fn is_native_cytoplasmic_nterm_aligned(
-    query_residues: &[Residue],
-    ref_residues: &[Residue],
-) -> bool {
-    const NTERM_CHECK_WINDOW: usize = 30;
-    const NTERM_MIN_CHECK_LEN: usize = 15;
-
-    let check_len = NTERM_CHECK_WINDOW
-        .min(query_residues.len())
-        .min(ref_residues.len());
-    if check_len < NTERM_MIN_CHECK_LEN {
-        return false;
-    }
-    let proj = FrameProjection::<Member, Construct>::build(ref_residues, query_residues);
-    let Some((first_q, first_r)) = (0..query_residues.len()).find_map(|q| {
-        proj.project_back_raw_0based(q)
-            .map(|r| (q, usize::from(r.get())))
-    }) else {
-        return false;
-    };
-    if first_q > 3 || first_r > 3 {
-        return false;
-    }
-    let mut mapped = 0usize;
-    let mut conserved = 0usize;
-    for (q_idx, &q_res) in query_residues.iter().take(check_len).enumerate() {
-        let Some(r0) = proj.project_back_raw_0based(q_idx) else {
-            continue;
-        };
-        let r_idx = usize::from(r0.get());
-        if r_idx >= check_len + 3 || q_idx.abs_diff(r_idx) > 5 {
-            continue;
-        }
-        let Some(&r_res) = ref_residues.get(r_idx) else {
-            continue;
-        };
-        mapped += 1;
-        let is_sec_equiv = matches!(q_res, Residue::U | Residue::X)
-            && matches!(r_res, Residue::C | Residue::U | Residue::X);
-        if q_res == r_res || is_sec_equiv || BLOSUM62_SCORES[r_res.as_usize()][q_res.as_usize()] > 0
-        {
-            conserved += 1;
-        }
-    }
-    mapped * 10 >= check_len * 7 && conserved * 2 >= mapped
-}
-
 struct PreDomakPdomAnnotations {
     sea_spans: Vec<pvault_core::types::ConstructSpan1>,
     cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
@@ -2832,29 +2799,51 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         stems
     }
+}
 
-    fn is_primary_centroid_uniparc(
+/// Maximum number of qualifying secondary `cluster_hits` scanned during generalized `.pdom`
+/// homolog alignment projection (`INV-P3A-PDOM-HOMOLOG-PROJ-1`).
+const MAX_SECONDARY_HOMOLOG_PDOM_HITS: usize = 8;
+/// Strict Karlin–Altschul E-value ceiling for secondary homolog `.pdom` projection.
+const SECONDARY_HOMOLOG_PDOM_MAX_E_VALUE: f64 = 1e-3;
+/// Rost (1999) safe homology identity floor (`>= 35%`) preventing de novo / twilight false domains.
+const SECONDARY_HOMOLOG_PDOM_MIN_PCT_ID: u8 = 35;
+/// Minimum full-construct query coverage (`>= 60%`) for full-chain secondary `.pdom` projection.
+const SECONDARY_HOMOLOG_PDOM_MIN_FULL_COV: u8 = 60;
+
+#[inline]
+fn is_qualifying_secondary_pdom_homolog(hit: &TransitiveClusterHit) -> bool {
+    hit.e_value.is_finite()
+        && hit.e_value <= SECONDARY_HOMOLOG_PDOM_MAX_E_VALUE
+        && hit.pct_id_aligned >= SECONDARY_HOMOLOG_PDOM_MIN_PCT_ID
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn resolve_secondary_homolog_hit_pdom(
         self,
-        ctx: DomainEvalChainContext<'_>,
-        matched_sid: Option<SeqId>,
-    ) -> bool {
-        if ctx.matched_accession.is_some_and(is_uniparc_accession) {
-            return true;
+        residues: &[Residue],
+        hit: &TransitiveClusterHit,
+        centroid_acc: &str,
+        spine: &PrecomputedChainSpine,
+        allow_truncation: bool,
+    ) -> PdomProjectionResult {
+        let mut hit_stems = Vec::with_capacity(6);
+        if let Some(canon) = extract_canonical_uniprot_stem(centroid_acc) {
+            push_unique_stem(&mut hit_stems, canon);
         }
-        let meta = self.reader().metadata();
-        if matched_sid
-            .and_then(|sid| meta.get_accession(sid).ok())
-            .is_some_and(|acc| is_uniparc_accession(&acc))
-        {
-            return true;
-        }
-        ctx.cluster_hits
-            .first()
-            .and_then(|h| meta.get_accession(h.centroid_seq_id).ok())
-            .is_some_and(|acc| is_uniparc_accession(&acc))
+        push_expanded_query_stems(&mut hit_stems, centroid_acc);
+        self.expand_stem_bridges_into(&mut hit_stems, 0);
+        self.resolve_pdom_with_sibling_fallback(
+            residues,
+            (None, Some(hit.centroid_seq_id)),
+            &hit_stems,
+            Some(hit.cluster_id),
+            spine,
+            allow_truncation,
+        )
     }
 
-    fn try_secondary_uniprot_centroids_pdom(
+    fn try_secondary_homolog_centroids_pdom(
         self,
         residues: &[Residue],
         cluster_hits: &[TransitiveClusterHit],
@@ -2863,31 +2852,46 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> PdomProjectionResult {
         let meta = self.reader().metadata();
         let mut merged = PdomProjectionResult::default();
-        for hit in cluster_hits.iter().skip(1).take(3) {
-            if hit.cov_query < 80 {
-                continue;
-            }
-            let Ok(acc) = meta.get_accession(hit.centroid_seq_id) else {
-                continue;
-            };
-            let Some(canon) = extract_canonical_uniprot_stem(&acc) else {
-                continue;
-            };
-            let mut hit_stems = Vec::with_capacity(4);
-            push_unique_stem(&mut hit_stems, canon);
-            push_expanded_query_stems(&mut hit_stems, &acc);
-            self.expand_stem_bridges_into(&mut hit_stems, 0);
-            let res = self.resolve_and_project_pdom_domains(
-                residues,
-                (None, Some(hit.centroid_seq_id)),
-                &hit_stems,
-                spine,
-                allow_truncation,
-            );
-            merged.merge_meta_from(&res);
-            if !res.spans.is_empty() {
-                merged.spans = res.spans;
-                return merged;
+        // 2-pass priority scan (`INV-P3A-PDOM-HOMOLOG-PROJ-1`):
+        // Pass 1 checks qualifying homologs with canonical UniProtKB centroids first so expression-tag
+        // PDB fusion chimeras (`1-member UniRef100_UPI*` clusters, e.g., 60+ MBP fusions) never starve
+        // the `MAX_SECONDARY_HOMOLOG_PDOM_HITS` budget. Pass 2 checks multi-member non-UniProtKB
+        // clusters (`member_count > 1`) whose siblings may carry `.pdom` stems.
+        for canonical_centroid_pass in [true, false] {
+            let mut checked = 0usize;
+            for hit in cluster_hits.iter().skip(1) {
+                if checked >= MAX_SECONDARY_HOMOLOG_PDOM_HITS {
+                    break;
+                }
+                if !is_qualifying_secondary_pdom_homolog(hit)
+                    || hit.cov_query < SECONDARY_HOMOLOG_PDOM_MIN_FULL_COV
+                {
+                    continue;
+                }
+                let Ok(acc) = meta.get_accession(hit.centroid_seq_id) else {
+                    continue;
+                };
+                let has_canonical_stem = extract_canonical_uniprot_stem(&acc).is_some();
+                if canonical_centroid_pass {
+                    if !has_canonical_stem {
+                        continue;
+                    }
+                } else if has_canonical_stem || hit.member_count <= 1 {
+                    continue;
+                }
+                checked += 1;
+                let res = self.resolve_secondary_homolog_hit_pdom(
+                    residues,
+                    hit,
+                    &acc,
+                    spine,
+                    allow_truncation,
+                );
+                merged.merge_meta_from(&res);
+                if !res.spans.is_empty() {
+                    merged.spans = res.spans;
+                    return merged;
+                }
             }
         }
         merged
@@ -2995,7 +2999,7 @@ fn push_mapped_local_pdom_spans(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    fn try_secondary_uniprot_centroids_pdom_for_map(
+    fn try_secondary_homolog_centroids_pdom_for_map(
         self,
         dom_residues: &[Residue],
         residue_map: &crate::structural_model::DomainResidueMap,
@@ -3008,45 +3012,46 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return Vec::new();
         }
         let meta = self.reader().metadata();
-        let mut checked = 0usize;
-        for hit in cluster_hits.iter().skip(1) {
-            if checked >= 6 {
-                break;
-            }
-            let hit_topo = crate::chain_eval::extract_effective_domain_topology(hit, seq_len);
-            let mut local_ov = 0usize;
-            for &hsp in hit_topo.segments() {
-                let hs0 = usize::from(hsp.start_1based().saturating_sub(1)).min(seq_len);
-                let he0 = usize::from(hsp.end_1based()).min(seq_len).max(hs0);
-                for seg in residue_map.segments() {
-                    local_ov += he0
-                        .min(seg.construct_end0())
-                        .saturating_sub(hs0.max(seg.construct_start0));
+        for canonical_centroid_pass in [true, false] {
+            let mut checked = 0usize;
+            for hit in cluster_hits.iter().skip(1) {
+                if checked >= MAX_SECONDARY_HOMOLOG_PDOM_HITS {
+                    break;
                 }
-            }
-            if local_ov.saturating_mul(10) < dom_len.saturating_mul(7) {
-                continue;
-            }
-            let Ok(acc) = meta.get_accession(hit.centroid_seq_id) else {
-                continue;
-            };
-            let Some(canon) = extract_canonical_uniprot_stem(&acc) else {
-                continue;
-            };
-            checked += 1;
-            let mut hit_stems = Vec::with_capacity(4);
-            push_unique_stem(&mut hit_stems, canon);
-            push_expanded_query_stems(&mut hit_stems, &acc);
-            self.expand_stem_bridges_into(&mut hit_stems, 0);
-            let res = self.resolve_and_project_pdom_domains(
-                dom_residues,
-                (None, Some(hit.centroid_seq_id)),
-                &hit_stems,
-                spine,
-                false,
-            );
-            if !res.spans.is_empty() {
-                return res.spans;
+                if !is_qualifying_secondary_pdom_homolog(hit) {
+                    continue;
+                }
+                let Ok(acc) = meta.get_accession(hit.centroid_seq_id) else {
+                    continue;
+                };
+                let has_canonical_stem = extract_canonical_uniprot_stem(&acc).is_some();
+                if canonical_centroid_pass {
+                    if !has_canonical_stem {
+                        continue;
+                    }
+                } else if has_canonical_stem || hit.member_count <= 1 {
+                    continue;
+                }
+                let hit_topo = crate::chain_eval::extract_effective_domain_topology(hit, seq_len);
+                let mut local_ov = 0usize;
+                for &hsp in hit_topo.segments() {
+                    let hs0 = usize::from(hsp.start_1based().saturating_sub(1)).min(seq_len);
+                    let he0 = usize::from(hsp.end_1based()).min(seq_len).max(hs0);
+                    for seg in residue_map.segments() {
+                        local_ov += he0
+                            .min(seg.construct_end0())
+                            .saturating_sub(hs0.max(seg.construct_start0));
+                    }
+                }
+                if local_ov.saturating_mul(10) < dom_len.saturating_mul(7) {
+                    continue;
+                }
+                checked += 1;
+                let res =
+                    self.resolve_secondary_homolog_hit_pdom(dom_residues, hit, &acc, spine, false);
+                if !res.spans.is_empty() {
+                    return res.spans;
+                }
             }
         }
         Vec::new()
@@ -3055,7 +3060,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Stage 1 (pre-crop / pre-cleavage): resolves pre-DOMAK `.pdom` Pfam domains across the
     /// primary match and (on multi-domain chimeras) across all `domain_cover` [`DomainResidueMap`]
     /// segments, projecting domain-local spans strictly via `DomainResidueMap`
-    /// (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
+    /// (`INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`,
+    /// `INV-P3A-PDOM-HOMOLOG-PROJ-1`).
     pub(crate) fn resolve_pre_domak_pdom_domains(
         self,
         chain: &ParsedFastaChain,
@@ -3098,8 +3104,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
             merged.merge_meta_from(&primary);
             merged.spans = primary.spans;
-            if merged.spans.is_empty() && self.is_primary_centroid_uniparc(ctx, matched_sid) {
-                let sec = self.try_secondary_uniprot_centroids_pdom(
+            if merged.spans.is_empty() {
+                let sec = self.try_secondary_homolog_centroids_pdom(
                     &chain.residues,
                     ctx.cluster_hits,
                     spine,
@@ -3118,6 +3124,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             family_summary: ann.family_summary,
             truncated_domain: merged.truncated_domain,
             has_canonical_bounds: merged.has_canonical_bounds,
+            origin: PdomSpanOrigin::HomologyProjected,
         }
     }
 
@@ -3179,8 +3186,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .any(|s| s.canonical_len_bounds.is_some());
             }
             let mut win_spans = win_res.spans;
-            if win_spans.is_empty() && centroid_acc.as_deref().is_some_and(is_uniparc_accession) {
-                win_spans = self.try_secondary_uniprot_centroids_pdom_for_map(
+            if win_spans.is_empty() {
+                win_spans = self.try_secondary_homolog_centroids_pdom_for_map(
                     &dom_residues,
                     residue_map,
                     ctx.cluster_hits,
@@ -3202,6 +3209,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     true,
                 );
                 merged_meta.merge_meta_from(&full_check);
+                if !full_check.has_canonical_bounds {
+                    let sec_full = self.try_secondary_homolog_centroids_pdom(
+                        &chain.residues,
+                        ctx.cluster_hits,
+                        spine,
+                        true,
+                    );
+                    merged_meta.merge_meta_from(&sec_full);
+                }
             }
             let _ = push_mapped_local_pdom_spans(win_spans, residue_map, seq_len, &mut pdom_spans);
         }
