@@ -1,4 +1,4 @@
-//! Multi-Chain `ResolvedTemplateCatalog` Construction, Curated SP Context, & Phase-C Reconciliation.
+//! Multi-Chain `ResolvedTemplateCatalog` Construction & Phase-C Reconciliation.
 
 use super::interfaces::AssemblyInterfaceMaskInput;
 use super::templates::{
@@ -6,12 +6,10 @@ use super::templates::{
     resolve_cassette_aware_sp_cleavage_pos, validate_afdb_disorder_candidate_arc,
 };
 use super::{FreshChainSpineBuildSpec, ResolvedSpineTemplatesAndSp};
-use crate::ExactAnchorClusterScope;
 use crate::ExactMemberAnchor;
-use crate::ExactMemberMatchFrame;
 use crate::chain_eval::frames::{
-    CassetteStripKind, PreparedChainState, ResolvedChainTemplateEntry, ResolvedTemplateCatalog,
-    TemplateCatalogBuildInput, ValidPreparedChain, clone_dual_track, is_low_complexity_sequence,
+    PreparedChainState, ResolvedChainTemplateEntry, ResolvedTemplateCatalog,
+    TemplateCatalogBuildInput, clone_dual_track, is_low_complexity_sequence,
     is_unmodeled_or_low_complexity_p3d_chain_packed, is_unmodeled_or_low_complexity_p3d_template,
 };
 use crate::dto::ConstructNoveltyStatus;
@@ -20,10 +18,8 @@ use crate::surface_and_rescue::DualTrackTemplateResolveSpec;
 use pvault_core::biophysics::SignalPeptideOverride;
 use pvault_core::types::{
     ClusterId, Construct, P3dChainId, RawChainAssemblyMeta, Residue, SeqHash64, StructureSource,
-    TOPOLOGY_TM_SENTINEL, unpack_topology_sp, unpack_topology_tm,
 };
 use pvault_query::colabfold::ParsedFastaChain;
-use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::service::VaultService;
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::structure3d::{TemplateCoverageTier, TemplateIdentityTier};
@@ -83,20 +79,10 @@ struct BestSolvedPromotionCandidate {
 /// different experimental PDB crystal (`INV-PR1-TEMPLATE-AUTHORITY-1`).
 const SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT: u8 = 10;
 
-/// Cargo-frame and eval-frame curated signal-peptide / TM overrides resolved for one chain
-/// (`INV-W4C-CARGO-NORM-1`, `INV-D1-EXACT-ANCHOR-4`).
-#[derive(Copy, Clone, Debug)]
-pub(super) struct ChainCuratedSpResolution {
-    pub(super) cargo_sp_override: SignalPeptideOverride,
-    pub(super) eval_sp_override: SignalPeptideOverride,
-    pub(super) eval_curated_stored_tm: Option<u8>,
-}
-
 /// Cohesive parameter bundle for [`AuditSvc::build_fresh_catalog_entry`].
 struct FreshCatalogEntrySpec<'a> {
     cargo_chain: &'a ParsedFastaChain,
     header_override: Option<&'a str>,
-    sp_res: ChainCuratedSpResolution,
     target_cid: Option<ClusterId>,
     exact_anchor: Option<ExactMemberAnchor>,
     structural_hits: &'a [P3dStructuralSearchHitDto],
@@ -111,106 +97,6 @@ struct CatalogExpChainRank {
     inv_span_len: core::cmp::Reverse<u16>,
     resolution_nulls_last: u16,
     chain_id: u32,
-}
-
-impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    /// Separately resolves the strictly cargo-invariant `cargo_sp_override` (used by Phase A 3D
-    /// template ranking on `cargo_chain`, independent of `cassette_strip_kind`) and the per-chain
-    /// eval-frame `(eval_sp_override, eval_curated_stored_tm)` honoring `cassette_strip_kind` and
-    /// `INV-D1-EXACT-ANCHOR-4` (`INV-W4C-CARGO-NORM-1`).
-    pub(super) fn resolve_cargo_and_eval_curated_sp_context(
-        self,
-        eval_residues: &[Residue],
-        cargo_residues: &[Residue],
-        top_hit: Option<&TransitiveClusterHit>,
-        exact_member_anchor: Option<ExactMemberAnchor>,
-        cassette_strip_kind: CassetteStripKind,
-    ) -> ChainCuratedSpResolution {
-        if !self.reader().has_curated_signal_peptide() {
-            if let Some(hint) = self.lookup_reviewed_reference_hint(eval_residues, cargo_residues) {
-                return ChainCuratedSpResolution {
-                    cargo_sp_override: hint.cargo_sp_override,
-                    eval_sp_override: hint.eval_sp_override,
-                    eval_curated_stored_tm: hint.curated_stored_tm,
-                };
-            }
-            return ChainCuratedSpResolution {
-                cargo_sp_override: SignalPeptideOverride::Predicted,
-                eval_sp_override: SignalPeptideOverride::Predicted,
-                eval_curated_stored_tm: None,
-            };
-        }
-        let anchor = exact_member_anchor.or_else(|| {
-            top_hit
-                .filter(|h| {
-                    h.pct_id_aligned == 100
-                        && h.cov_query == 100
-                        && usize::from(h.centroid_len) == cargo_residues.len()
-                })
-                .map(|h| h.centroid_seq_id)
-                .filter(|&sid| {
-                    self.reader()
-                        .decode_sequence(sid)
-                        .is_ok_and(|seq| seq == cargo_residues)
-                })
-                .map(|seq_id| ExactMemberAnchor {
-                    seq_id,
-                    match_frame: cassette_strip_kind
-                        .compose_exact_match_frame(ExactMemberMatchFrame::FullLengthVerbatim),
-                    scope: ExactAnchorClusterScope::InPrimaryCluster,
-                })
-        });
-        let Some(anchor) = anchor else {
-            return ChainCuratedSpResolution {
-                cargo_sp_override: SignalPeptideOverride::Predicted,
-                eval_sp_override: SignalPeptideOverride::Predicted,
-                eval_curated_stored_tm: None,
-            };
-        };
-        let view = self.reader().index_view();
-        let Some(soa) = view.soa_biophys() else {
-            return ChainCuratedSpResolution {
-                cargo_sp_override: SignalPeptideOverride::Predicted,
-                eval_sp_override: SignalPeptideOverride::Predicted,
-                eval_curated_stored_tm: None,
-            };
-        };
-        let raw = soa.raw_seq_biophys(anchor.seq_id.get() as usize);
-        let sp_flag = unpack_topology_sp(raw.topology_q);
-        let stored_tm = unpack_topology_tm(raw.topology_q);
-        // Cargo-frame SP override stays `Predicted` when an unstripped exogenous canonical vector
-        // leader (`gp67`/`melittin`/`IgK`/`pelB`/`OmpA`) was matched via `NTermCassetteShifted`
-        // while still present at `cargo_chain[0..cleavage_end]` (`cassette_strip_kind == None | CTermOnly`),
-        // preventing cytoplasmic cargo `FT SIGNAL = false` from suppressing Stage-5 `eff_cov` and
-        // Stage-1 secretory holo redox gating (`INV-2`).
-        let unstripped_n_leader_shift = anchor.match_frame
-            == ExactMemberMatchFrame::NTermCassetteShifted
-            && matches!(
-                cassette_strip_kind,
-                CassetteStripKind::None | CassetteStripKind::CTermOnly
-            );
-        let cargo_sp_override = if unstripped_n_leader_shift {
-            SignalPeptideOverride::Predicted
-        } else {
-            SignalPeptideOverride::curated_flag(sp_flag)
-        };
-        let (eval_sp_override, eval_curated_stored_tm) = match anchor.match_frame {
-            ExactMemberMatchFrame::FullLengthVerbatim
-            | ExactMemberMatchFrame::CTermCassetteStripped => (
-                SignalPeptideOverride::curated_flag(sp_flag),
-                (stored_tm < TOPOLOGY_TM_SENTINEL).then_some(stored_tm),
-            ),
-            // INV-D1-EXACT-ANCHOR-4 / INV-S2A-2: when an N-terminal synthetic cassette shifts
-            // coordinates, always evaluate eval-frame residue 1 via SignalP-HMM (`Predicted`) so
-            // exogenous secretory leaders (e.g., IgK-His6-TEV-CAH2) are never curated-suppressed.
-            ExactMemberMatchFrame::NTermCassetteShifted => (SignalPeptideOverride::Predicted, None),
-        };
-        ChainCuratedSpResolution {
-            cargo_sp_override,
-            eval_sp_override,
-            eval_curated_stored_tm,
-        }
-    }
 }
 
 #[inline]
@@ -481,7 +367,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
                 header: spec.header_override.unwrap_or(&spec.cargo_chain.header),
                 construct_slice: spec.cargo_chain.as_polypeptide_slice(),
-                sp_override: spec.sp_res.cargo_sp_override,
+                sp_override: SignalPeptideOverride::Predicted,
                 target_cid: spec.target_cid,
                 exact_member_anchor: spec.exact_anchor,
                 structural_hits: spec.structural_hits,
@@ -527,41 +413,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             dual_track,
             primary_exp_cid,
             experimental_cids,
-            cargo_sp_override: spec.sp_res.cargo_sp_override,
-            eval_sp_override: spec.sp_res.eval_sp_override,
-            eval_curated_stored_tm: spec.sp_res.eval_curated_stored_tm,
-        }
-    }
-
-    fn resolve_member_curated_sp_reusing_rep(
-        self,
-        input: &TemplateCatalogBuildInput<'_>,
-        rep_valid: &ValidPreparedChain,
-        rep_anchor: Option<ExactMemberAnchor>,
-        rep_sp_res: ChainCuratedSpResolution,
-        member_idx: usize,
-    ) -> ChainCuratedSpResolution {
-        let Some(m_valid) = input.prepared[member_idx].as_full_protein() else {
-            return rep_sp_res;
-        };
-        let m_anchor = input
-            .exact_member_anchors
-            .get(member_idx)
-            .copied()
-            .flatten();
-        if m_valid.cassette_strip_kind == rep_valid.cassette_strip_kind
-            && m_valid.eval_chain.residues == rep_valid.eval_chain.residues
-            && m_anchor == rep_anchor
-        {
-            rep_sp_res
-        } else {
-            self.resolve_cargo_and_eval_curated_sp_context(
-                &m_valid.eval_chain.residues,
-                &m_valid.cargo_chain.residues,
-                input.primary_clusters.hits_for_chain(member_idx).first(),
-                m_anchor,
-                m_valid.cassette_strip_kind,
-            )
         }
     }
 
@@ -667,17 +518,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .get(sub_rep_idx)
                     .copied()
                     .flatten();
-                let rep_sp_res = self.resolve_cargo_and_eval_curated_sp_context(
-                    &rep_valid.eval_chain.residues,
-                    &rep_valid.cargo_chain.residues,
-                    input.primary_clusters.hits_for_chain(sub_rep_idx).first(),
-                    rep_anchor,
-                    rep_valid.cassette_strip_kind,
-                );
                 let mut rep_entry = self.build_fresh_catalog_entry(&FreshCatalogEntrySpec {
                     cargo_chain: &rep_valid.cargo_chain,
                     header_override: is_multi_copy.then_some(""),
-                    sp_res: rep_sp_res,
                     target_cid,
                     exact_anchor: rep_anchor,
                     structural_hits: input.per_chain_hits.hits_for_chain(sub_rep_idx),
@@ -694,16 +537,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     );
                 }
                 for &m in sub_members.iter().skip(1) {
-                    let m_sp_res = self.resolve_member_curated_sp_reusing_rep(
-                        input, rep_valid, rep_anchor, rep_sp_res, m,
-                    );
                     entries[m] = Some(ResolvedChainTemplateEntry {
                         dual_track: clone_dual_track(&rep_entry.dual_track),
                         primary_exp_cid: rep_entry.primary_exp_cid,
                         experimental_cids: rep_entry.experimental_cids.clone(),
-                        cargo_sp_override: m_sp_res.cargo_sp_override,
-                        eval_sp_override: m_sp_res.eval_sp_override,
-                        eval_curated_stored_tm: m_sp_res.eval_curated_stored_tm,
                     });
                 }
                 entries[sub_rep_idx] = Some(rep_entry);
@@ -812,7 +649,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let cargo_residues = spec.cargo_chain.residues.as_slice();
         let sp_cleavage_pos = resolve_cassette_aware_sp_cleavage_pos(
             spec.cargo_chain.as_polypeptide_slice(),
-            resolved.cargo_sp_override,
+            SignalPeptideOverride::Predicted,
         );
         let Some(best) = self.select_best_solved_promotion_candidate(
             spec.solved_targets,

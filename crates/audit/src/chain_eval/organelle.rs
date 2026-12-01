@@ -612,12 +612,9 @@ fn evaluate_experimental_n_term_overhang(
     // presequences (e.g., Spinach FER1 -> 9GYR where mature start lies >= 15 aa past a weak
     // predicted SP cut with no canonical expression leader).
     let long_presequence_past_predicted_sp = match inp.biology.signal_peptide {
-        super::biology::ResolvedSignalPeptide::None
-        | super::biology::ResolvedSignalPeptide::Absent(_)
-        | super::biology::ResolvedSignalPeptide::SuppressedCytoplasmic { .. } => false,
+        super::biology::ResolvedSignalPeptide::Absent => false,
         super::biology::ResolvedSignalPeptide::Active {
             cleavage_pos: sp_pos,
-            provenance: pvault_core::biophysics::SignalPeptideProvenance::Predicted,
         } if pvault_core::biophysics::detect_canonical_expression_leader_with_core(
             inp.expressed_residues,
         )
@@ -627,8 +624,7 @@ fn evaluate_experimental_n_term_overhang(
         {
             true
         }
-        super::biology::ResolvedSignalPeptide::Active { .. }
-        | super::biology::ResolvedSignalPeptide::ActiveUnlocalizedCurated => {
+        super::biology::ResolvedSignalPeptide::Active { .. } => {
             return ExperimentalNTermOverhangOutcome::NoneDetected;
         }
     };
@@ -960,7 +956,7 @@ mod tests {
             effective_host: EffectiveExpressionHost::EColi,
             biology: ChainBiologyClass {
                 topology: ChainTopologyClass::Globular,
-                signal_peptide: super::super::biology::ResolvedSignalPeptide::None,
+                signal_peptide: super::super::biology::ResolvedSignalPeptide::Absent,
                 ig_class: super::super::biology::IgBiologyClass::None,
                 compartment_flags: CompartmentHintFlags::NONE,
                 complexity: super::super::biology::SequenceComplexityClass::Normal,

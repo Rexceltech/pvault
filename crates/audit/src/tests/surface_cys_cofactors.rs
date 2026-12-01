@@ -374,7 +374,6 @@ fn direct_primary_heme_and_mn_retain_metal_masking_and_inhibitor_stays_isolated(
             pre_resolved_3d: Some(p),
             afdb_disorder_track: None,
             sp_override: SignalPeptideOverride::Predicted,
-            curated_stored_tm_helices: None,
             propagated_metal_cys_construct_indices: &[],
             vetted_cofactor_contacts: holo.vetted_construct_contacts.as_ref(),
             vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts.as_ref(),
@@ -3373,89 +3372,190 @@ fn build_curated_sp_test_vault(
 }
 
 #[test]
-fn pr4_curated_swissprot_sp_override_keeps_chain_dto_crop_buffer_and_caps_consistent() {
-    use pvault_core::biophysics::SignalPeptideProvenance;
-
-    let seq_pos = format!("MEEDKTSPGQ{}", &KRAS_188[10..150]);
-    let res_pos = parse_res(&seq_pos);
+fn phase3b_curated_swissprot_sp_vault_does_not_override_1d_hmm_or_create_mutant_cliff() {
+    // INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2: curated Swiss-Prot SP flags must NEVER silently flip,
+    // boost (+9), or suppress (-9) de novo 1D HMM SP predictions on exact matches, and exact WT
+    // vs. mature-core 1-distant-mutant sequences must produce identical SP verdicts.
+    let seq_non_sp = format!("MEEDKTSPGQ{}", &KRAS_188[10..150]);
+    let res_non_sp = parse_res(&seq_non_sp);
     assert!(
-        !compute_soluble_core_crop(PolypeptideSlice::full_length(&res_pos))
+        !compute_soluble_core_crop(PolypeptideSlice::full_length(&res_non_sp))
             .topology_spans
             .iter()
             .any(|s| s.kind == TopologySpanKind::SignalPeptide)
     );
-    let seq_neg = format!("MKKLLVLALLLLVSAQAEDEQ{}", &KRAS_188[21..150]);
-    let res_neg = parse_res(&seq_neg);
-    assert!(
-        compute_soluble_core_crop(PolypeptideSlice::full_length(&res_neg))
-            .topology_spans
-            .iter()
-            .any(|s| s.kind == TopologySpanKind::SignalPeptide)
-    );
+    let seq_with_sp = format!("MKKLLVLALLLLVSAQAEDEQ{}", &KRAS_188[21..150]);
+    let res_with_sp = parse_res(&seq_with_sp);
+    let expected_sp_pos = compute_soluble_core_crop(PolypeptideSlice::full_length(&res_with_sp))
+        .signal_peptide_cleavage_pos
+        .expect("de novo 1D HMM detects SP");
 
     let tmp = tempfile::tempdir().expect("curated tmp");
     let reader = build_curated_sp_test_vault(
         tmp.path(),
         &[
-            ("P99901", "Curated SP pos", &res_pos, true),
-            ("P99902", "Curated SP neg", &res_neg, false),
+            // Deliberately invert curated flags relative to de novo 1D HMM
+            ("P99901", "Curated SP pos on non-SP", &res_non_sp, true),
+            ("P99902", "Curated SP neg on SP", &res_with_sp, false),
         ],
     );
     assert!(reader.has_curated_signal_peptide());
     let svc = VaultService::new(reader);
 
-    let rep_a = audit_fasta(&svc, &format!(">A\n{seq_pos}"));
+    // 1. Exact match with curated `has_sp=true` MUST NOT flip de novo SP-negative sequence to SP+
+    let rep_a = audit_fasta(&svc, &format!(">A\n{seq_non_sp}"));
     let ch_a = &rep_a.chains[0];
-    assert!(
-        ch_a.has_signal_peptide
-            && ch_a.signal_peptide_provenance == Some(SignalPeptideProvenance::Curated)
-    );
-    assert!(
-        ch_a.crop()
-            .topology_spans
-            .iter()
-            .any(|s| s.kind == TopologySpanKind::SignalPeptide)
-    );
-    assert_has_code(
+    assert!(!ch_a.has_signal_peptide);
+    assert_eq!(ch_a.signal_peptide_cleavage_pos, None);
+    assert_no_code(
         &rep_a.all_diagnostics(),
         AuditIssueCode::SignalPeptideInCytosolic,
-        "curated_pos",
+        "non_sp_exact",
     );
-    if ch_a.signal_peptide_cleavage_pos.is_some() {
-        assert!(
-            ch_a.cap().hydrophobic_overhang
-                && ch_a
-                    .cap()
-                    .boundary_note
-                    .as_deref()
-                    .is_some_and(|n| n.contains("signal peptide"))
-        );
-    }
 
-    let rep_b = audit_fasta(&svc, &format!(">B\n{seq_neg}"));
+    // 2. Exact match with curated `has_sp=false` MUST NOT suppress de novo SP-positive sequence
+    let rep_b = audit_fasta(&svc, &format!(">B\n{seq_with_sp}"));
     let ch_b = &rep_b.chains[0];
-    assert!(
-        !ch_b.has_signal_peptide
-            && ch_b.signal_peptide_provenance == Some(SignalPeptideProvenance::Curated)
-    );
-    assert_eq!(ch_b.signal_peptide_cleavage_pos, None);
-    assert!(
-        !ch_b.cap().hydrophobic_overhang
-            && ch_b
-                .cap()
-                .boundary_note
-                .as_deref()
-                .is_none_or(|n| !n.contains("signal peptide"))
-    );
-    assert!(!ch_b.soluble_core_crop.as_ref().is_some_and(|c| {
-        c.topology_spans
-            .iter()
-            .any(|s| s.kind == TopologySpanKind::SignalPeptide)
-    }));
-    assert_no_code(
+    assert!(ch_b.has_signal_peptide);
+    assert_eq!(ch_b.signal_peptide_cleavage_pos, Some(expected_sp_pos));
+    assert_has_code(
         &rep_b.all_diagnostics(),
         AuditIssueCode::SignalPeptideInCytosolic,
-        "curated_neg",
+        "sp_exact",
+    );
+
+    // 3. Mature-core 1-distant mutant (pos1 = 91, well past 70-aa N-term window) MUST match exact WT
+    let mut mut_non_sp = seq_non_sp.as_bytes().to_vec();
+    mut_non_sp[90] = if mut_non_sp[90] == b'V' { b'I' } else { b'V' };
+    let rep_a_mut = audit_fasta(
+        &svc,
+        &format!(
+            ">A_MUT\n{}",
+            std::str::from_utf8(&mut_non_sp).expect("utf8")
+        ),
+    );
+    assert_eq!(
+        rep_a_mut.chains[0].has_signal_peptide,
+        ch_a.has_signal_peptide
+    );
+    assert_eq!(
+        rep_a_mut.chains[0].signal_peptide_cleavage_pos,
+        ch_a.signal_peptide_cleavage_pos
+    );
+
+    let mut mut_with_sp = seq_with_sp.as_bytes().to_vec();
+    mut_with_sp[90] = if mut_with_sp[90] == b'V' { b'I' } else { b'V' };
+    let rep_b_mut = audit_fasta(
+        &svc,
+        &format!(
+            ">B_MUT\n{}",
+            std::str::from_utf8(&mut_with_sp).expect("utf8")
+        ),
+    );
+    assert_eq!(
+        rep_b_mut.chains[0].has_signal_peptide,
+        ch_b.has_signal_peptide
+    );
+    assert_eq!(
+        rep_b_mut.chains[0].signal_peptide_cleavage_pos,
+        ch_b.signal_peptide_cleavage_pos
+    );
+}
+
+#[test]
+fn phase3b_reviewed_reference_fallback_pdom_never_clamps_predicted_sp() {
+    // INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2: exact-sequence `reviewed_ref_hint.domains` fallback
+    // carries `PdomSpanOrigin::ReviewedExactReferenceFallback` and must NEVER feed
+    // `evaluate_chain_predicted_sp_clamp`, guaranteeing 0.0000 SP flip rate between exact WT and
+    // mature-core 1-distant mutants even when a reviewed-vault Pfam domain starts inside `1..=15`.
+    use crate::linkers_orthologs::{PdomSpanOrigin, PreDomakPdomResult};
+    use pvault_core::types::{EntropyBin, VaultEntityKind};
+    use pvault_storage::writer::{IngestCluster, IngestMember};
+
+    let seq_with_sp = format!("MKKLLVLALLLLVSAQAEDEQ{}", &KRAS_188[21..150]);
+    let res_with_sp = parse_res(&seq_with_sp);
+    let len_u16 = u16::try_from(res_with_sp.len()).expect("len");
+    let raw_sp = compute_soluble_core_crop(PolypeptideSlice::full_length(&res_with_sp))
+        .signal_peptide_cleavage_pos
+        .expect("de novo SP");
+
+    let tmp = tempfile::tempdir().expect("tmp");
+    // Unreviewed primary vault has NO `.pdom` match (accession `UR_NOVEL_1`)
+    let primary_path = tmp.path().join("primary_unrev.pvault");
+    let mut pw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein);
+    pw.add_cluster(IngestCluster {
+        family_accession: "UR_NOVEL".to_owned(),
+        family_id_name: "Novel".to_owned(),
+        col_entropy_bins: vec![EntropyBin::Low; res_with_sp.len()],
+        centroid: res_with_sp.clone(),
+        members: vec![IngestMember::centroid(
+            "UR_NOVEL_1".to_owned(),
+            "Unreviewed".to_owned(),
+            None,
+            len_u16,
+        )],
+    })
+    .expect("cluster");
+    pw.finish(&primary_path).expect("finish");
+
+    // Reviewed reference vault has exact match `P88888` WITH a domain vault entry `P88888/5-120`
+    // (which WOULD retract the SP if allowed to enter `evaluate_chain_predicted_sp_clamp`!)
+    let sprot_reader = build_curated_sp_test_vault(
+        tmp.path(),
+        &[("P88888", "Reviewed ref", &res_with_sp, false)],
+    );
+    let dom_path = tmp.path().join("pfam_ref.pvault");
+    let mut dw = VaultWriter::new(TopologyMode::Monolithic);
+    let dom_len = u16::try_from(120 - 5 + 1).expect("dom len");
+    dw.add_cluster(IngestCluster {
+        family_accession: "PF00001".to_owned(),
+        family_id_name: "EarlyDomain".to_owned(),
+        col_entropy_bins: vec![EntropyBin::Low; usize::from(dom_len)],
+        centroid: res_with_sp[4..120].to_vec(),
+        members: vec![IngestMember::centroid(
+            "P88888/5-120".to_owned(),
+            "EarlyDomain".to_owned(),
+            None,
+            dom_len,
+        )],
+    })
+    .expect("dom cluster");
+    dw.finish(&dom_path).expect("dom finish");
+    let dom_reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&dom_path).expect("mmap dom")).expect("open dom"),
+    );
+
+    assert_eq!(
+        PreDomakPdomResult::default().origin,
+        PdomSpanOrigin::HomologyProjected
+    );
+
+    let svc = VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&primary_path).expect("mmap")).expect("open"),
+    ))
+    .with_reviewed_reference_vault(sprot_reader)
+    .with_domain_vaults(vec![dom_reader]);
+
+    let rep_wt = audit_fasta(&svc, &format!(">WT\n{seq_with_sp}"));
+    let mut mut_bytes = seq_with_sp.as_bytes().to_vec();
+    mut_bytes[90] = if mut_bytes[90] == b'V' { b'I' } else { b'V' };
+    let rep_mut = audit_fasta(
+        &svc,
+        &format!(">MUT\n{}", std::str::from_utf8(&mut_bytes).expect("utf8")),
+    );
+    assert!(
+        rep_wt.chains[0].has_signal_peptide,
+        "ReviewedExactReferenceFallback .pdom span must not retract de novo SP on exact WT"
+    );
+    assert_eq!(rep_wt.chains[0].signal_peptide_cleavage_pos, Some(raw_sp));
+    assert_eq!(
+        rep_wt.chains[0].has_signal_peptide,
+        rep_mut.chains[0].has_signal_peptide
+    );
+    assert_eq!(
+        rep_wt.chains[0].signal_peptide_cleavage_pos,
+        rep_mut.chains[0].signal_peptide_cleavage_pos
     );
 }
 
@@ -3963,16 +4063,27 @@ fn cmm3_stage1_gsh_redox_buffer_guard_and_occupancy_fail_safe() {
 }
 
 #[test]
-fn cmm3_stage1_gsh_guard_cassette_invariance_and_unlocalized_curated_sp() {
-    let cargo_str = format!("MEEDKTSPGQ{}ECKA{}", &KRAS_188[10..40], &KRAS_188[44..100]);
+fn cmm3_stage1_gsh_guard_cassette_invariance_and_predicted_sp() {
+    // Uses a genuine de novo Sec/SPI leader so GSH secretory-redox filtering and N-tag
+    // cassette invariance are verified without curated SP overrides.
+    let cargo_str = format!(
+        "MKKLLVLALLLLVSAQAEDEQ{}ECKA{}",
+        &KRAS_188[21..40],
+        &KRAS_188[44..100]
+    );
     let cargo_res = parse_res(&cargo_str);
+    assert!(
+        compute_soluble_core_crop(PolypeptideSlice::full_length(&cargo_res))
+            .signal_peptide_cleavage_pos
+            .is_some()
+    );
     let cys0 = cargo_str.find("ECKA").expect("ECKA") + 1;
     let atoms = synthesize_compact_globular_backbone(&cargo_res);
 
     let tmp = tempfile::tempdir().expect("cmm3 e2e tmp");
     let reader = build_curated_sp_test_vault(
         tmp.path(),
-        &[("Q9TEST", "Secreted curated SP GSH", &cargo_res, true)],
+        &[("Q9TEST", "Secreted SP GSH", &cargo_res, true)],
     );
     let p3d_path = tmp.path().join("cmm3.p3d");
     let mut pw = StructureVaultWriter::new();
@@ -4233,7 +4344,7 @@ fn pr4_req1_ig_biology_class_negative_controls_tandem_vhh_bounds_and_cropped_sli
 
     let full_bio = ChainBiologyClass {
         topology: ChainTopologyClass::Globular,
-        signal_peptide: ResolvedSignalPeptide::None,
+        signal_peptide: ResolvedSignalPeptide::Absent,
         ig_class: IgBiologyClass::FullIgHeavy,
         compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
         complexity: crate::chain_eval::SequenceComplexityClass::Normal,
@@ -4314,7 +4425,7 @@ fn pr4_req1_full_ig_heavy_h1l1_hinge_stoichiometry_vs_genuine_free_cys_and_h2l2(
         chain.surface_audit = Some(surf.clone());
         let bio = ChainBiologyClass {
             topology: ChainTopologyClass::Globular,
-            signal_peptide: ResolvedSignalPeptide::None,
+            signal_peptide: ResolvedSignalPeptide::Absent,
             ig_class: IgBiologyClass::FullIgHeavy,
             compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
             complexity: crate::chain_eval::SequenceComplexityClass::Normal,
@@ -4708,7 +4819,7 @@ fn pr4_req4_pure_antibody_substrate_gate_ssot_and_chimera_negative_controls() {
     let drug_ann = mk_a("VDO", CofactorClass::SmallMoleculeLigandOrInhibitor, 50, 80);
     let ab_bio = ChainBiologyClass {
         topology: ChainTopologyClass::Globular,
-        signal_peptide: ResolvedSignalPeptide::None,
+        signal_peptide: ResolvedSignalPeptide::Absent,
         ig_class: IgBiologyClass::FullIgHeavy,
         compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
         complexity: crate::chain_eval::SequenceComplexityClass::Normal,
@@ -4767,7 +4878,7 @@ fn pr4_req4_pure_antibody_substrate_gate_ssot_and_chimera_negative_controls() {
     let mut model_rtk = ChainStructuralModel::default();
     let rtk_bio = ChainBiologyClass {
         topology: ChainTopologyClass::Globular,
-        signal_peptide: ResolvedSignalPeptide::None,
+        signal_peptide: ResolvedSignalPeptide::Absent,
         ig_class: IgBiologyClass::OtherIgDomain,
         compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
         complexity: crate::chain_eval::SequenceComplexityClass::Normal,
@@ -5448,7 +5559,7 @@ fn w2b_inv2_rw4_type1_cterm_tm_secreted_monotone_and_membrane_nonregression() {
             apply_secreted_type1_cterm_tm_orientation(
                 &Type1SecretedOrientationInput {
                     intent,
-                    resolved_sp: ResolvedSignalPeptide::None,
+                    resolved_sp: ResolvedSignalPeptide::Absent,
                     cargo_residues: &seq,
                     cargo_sp_end0: 0,
                     topology_spans: &spans,
@@ -5649,7 +5760,7 @@ fn w2b_inv6_ortholog_rescue_policy_gate_and_candidate_hygiene() {
         let pol = AuditPolicyContext::new(intent, ExpressionHost::Auto, rescue, false);
         let bio = ChainBiologyClass {
             topology: topo,
-            signal_peptide: ResolvedSignalPeptide::None,
+            signal_peptide: ResolvedSignalPeptide::Absent,
             ig_class: ig,
             compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
             complexity: crate::chain_eval::SequenceComplexityClass::Normal,

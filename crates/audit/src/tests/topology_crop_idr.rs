@@ -55,9 +55,8 @@ use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     ConstructPreFlightStatus, DisorderSpanProvenance, IsoelectricBufferAuditDto,
     MembraneNTermTopology, NglycOccupancyTier, ProtectedCoreAnchor, RemovedFunctionalMotifDto,
-    SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto, SolubleCoreCropRequest,
-    TerminalBoundaryCapAuditDto, Tm3dSlabEvidence, TmSpanOverride, TopologySpanDto,
-    TopologySpanKind, compute_soluble_core_crop,
+    SignalPeptideOverride, SolubleCoreCropDto, SolubleCoreCropRequest, TerminalBoundaryCapAuditDto,
+    Tm3dSlabEvidence, TmSpanOverride, TopologySpanDto, TopologySpanKind, compute_soluble_core_crop,
     compute_soluble_core_crop_with_anchors_sp_and_intent, compute_soluble_core_crop_with_request,
     evaluate_isoelectric_buffer_audit, is_within_tm_clearance_1based,
     predict_membrane_n_term_topology,
@@ -138,7 +137,6 @@ fn make_test_spine(
         pre_resolved_3d: pre_resolved_3d.as_deref(),
         afdb_disorder_track: None,
         sp_override: SignalPeptideOverride::Predicted,
-        curated_stored_tm_helices: None,
         propagated_metal_cys_construct_indices: &[],
         vetted_cofactor_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(
         ),
@@ -1127,7 +1125,6 @@ fn make_idr_test_chain(
     let mut ch = default_stub_chain("test_idr", seq_len);
     ch.neff = Some(0.0);
     ch.has_signal_peptide = sp_pos.is_some();
-    ch.signal_peptide_provenance = Some(SignalPeptideProvenance::Predicted);
     ch.signal_peptide_cleavage_pos = sp_pos.map(cpos);
     ch.longest_idr = idr_span.1 - idr_span.0 + 1;
     ch.max_hydro_19 = Some(0.1);

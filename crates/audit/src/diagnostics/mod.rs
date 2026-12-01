@@ -348,7 +348,6 @@ pub(super) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> Ch
         neff: None,
         homolog_count: 0,
         has_signal_peptide: false,
-        signal_peptide_provenance: None,
         signal_peptide_cleavage_pos: None,
         tm_helices: 0,
         coiled_coils: 0,

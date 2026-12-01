@@ -36,12 +36,6 @@ pub const HESSA_RT_KCAL_PER_MOL: f64 = 0.616;
 /// 1D SignalP-HMM log-odds to $|\eta^{(0)}| \le \ln(0.998 / 0.001) \approx 6.906$ nats.
 pub const HMM_SIMPLEX_RELIABILITY_FLOOR: f64 = 0.003;
 
-/// Curated Swiss-Prot `FT SIGNAL` positive log-odds boost (`+9.0` nats > `6.906 + 1.386`).
-pub(super) const CURATED_SP_POS_LLR: f64 = 9.0;
-/// Curated Swiss-Prot `FT SIGNAL` positive TM1-anchor exclusion penalty (`-9.0` nats).
-pub(super) const CURATED_SP_POS_TM1_PENALTY_LLR: f64 = -9.0;
-/// Curated Swiss-Prot negative SP log-odds penalty (`-9.0` nats).
-pub(super) const CURATED_SP_NEG_LLR: f64 = -9.0;
 /// Damped Hessa TM1 coupling factor preventing correlated double-counting over SignalP-HMM.
 pub(super) const HESSA_TM1_DAMPING_LAMBDA: f64 = 0.50;
 /// Maximum magnitude (`±6.0` nats) of damped Hessa TM1 $\Delta G_{\text{app}}$ evidence.

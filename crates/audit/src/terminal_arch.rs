@@ -10,28 +10,23 @@ use crate::chain_eval::{ChainTopologyClass, ResolvedSignalPeptide};
 use crate::diagnostics::SliceKind;
 use crate::dto::{AuditPolicyContext, ChainViabilityDto};
 use pvault_core::biophysics::{
-    BlockedProteaseSiteDto, ConstructCompartmentIntent, DetectedTerminalTagDto,
-    SignalPeptideProvenance, TerminalTagKind, TopologySpanKind,
+    BlockedProteaseSiteDto, ConstructCompartmentIntent, DetectedTerminalTagDto, TerminalTagKind,
+    TopologySpanKind,
 };
-use pvault_core::types::{ConstructPos1, ConstructSpan1};
+use pvault_core::types::ConstructSpan1;
 
 /// Closed classification of a chain's secretory signal peptide and its ordering relative to
-/// N-terminal engineering tags / built-in fusions (`INV-SEAM-4`).
+/// N-terminal engineering tags / built-in fusions (`INV-SEAM-4`,
+/// `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SignalPeptideOrderStatus {
     Absent,
     NativeLeading {
         span: ConstructSpan1,
-        provenance: SignalPeptideProvenance,
     },
     MisorderedBehindTag {
         leading_tag_span: ConstructSpan1,
         sp_span: ConstructSpan1,
-        provenance: SignalPeptideProvenance,
-    },
-    UnlocalizedCurated,
-    SuppressedCytoplasmic {
-        raw_cleavage_pos: ConstructPos1,
     },
 }
 
@@ -79,9 +74,8 @@ impl<'a> TerminalArchitecture<'a> {
     }
 
     /// Returns `true` iff this slice must preserve a native leading secretory signal peptide
-    /// (`P0-5`, `INV-SEAM-4`), honoring both localized [`SignalPeptideOrderStatus::NativeLeading`],
-    /// unlocalized curated [`SignalPeptideOrderStatus::UnlocalizedCurated`], and raw-parent native
-    /// SP provenance carried on [`SliceKind::CroppedCore`].
+    /// (`P0-5`, `INV-SEAM-4`), honoring both localized [`SignalPeptideOrderStatus::NativeLeading`]
+    /// and raw-parent native SP provenance carried on [`SliceKind::CroppedCore`].
     #[inline]
     #[must_use]
     pub(crate) const fn preserves_native_leading_sp(&self) -> bool {
@@ -89,7 +83,6 @@ impl<'a> TerminalArchitecture<'a> {
             || matches!(
                 self.signal_peptide,
                 SignalPeptideOrderStatus::NativeLeading { .. }
-                    | SignalPeptideOrderStatus::UnlocalizedCurated
             )
     }
 
@@ -122,19 +115,8 @@ fn resolve_signal_peptide_order_status(
     resolved_sp: ResolvedSignalPeptide,
 ) -> SignalPeptideOrderStatus {
     match resolved_sp {
-        ResolvedSignalPeptide::None | ResolvedSignalPeptide::Absent(_) => {
-            SignalPeptideOrderStatus::Absent
-        }
-        ResolvedSignalPeptide::ActiveUnlocalizedCurated => {
-            SignalPeptideOrderStatus::UnlocalizedCurated
-        }
-        ResolvedSignalPeptide::SuppressedCytoplasmic { raw_cleavage_pos } => {
-            SignalPeptideOrderStatus::SuppressedCytoplasmic { raw_cleavage_pos }
-        }
-        ResolvedSignalPeptide::Active {
-            cleavage_pos,
-            provenance,
-        } => {
+        ResolvedSignalPeptide::Absent => SignalPeptideOrderStatus::Absent,
+        ResolvedSignalPeptide::Active { cleavage_pos } => {
             // INV-S3A-SP-CLAMP-1 / Rule 9: prefer clamped `detected_tags` over raw
             // `crop.topology_spans` and unconditionally clamp the resolved end to `cleavage_pos`
             // so `strip_signal` `action_payload` never overshoots `cleavage_pos + 1` into mature domains.
@@ -170,13 +152,9 @@ fn resolve_signal_peptide_order_status(
                 SignalPeptideOrderStatus::MisorderedBehindTag {
                     leading_tag_span,
                     sp_span,
-                    provenance,
                 }
             } else {
-                SignalPeptideOrderStatus::NativeLeading {
-                    span: sp_span,
-                    provenance,
-                }
+                SignalPeptideOrderStatus::NativeLeading { span: sp_span }
             }
         }
     }

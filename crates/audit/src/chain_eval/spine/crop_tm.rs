@@ -257,7 +257,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 rescued_tm_spans,
             };
         }
-        // INV-W0-2: when upstream `SuppressedCytoplasmic` overrides `spine.core.sp_override`,
+        // INV-W0-2: when upstream `.pdom`/3D SP retraction overrides `spine.core.sp_override`,
         // rebuild with full 3D TM-guard and 3D structured-IDR subtraction parity.
         let (mut crop, base_tm_refutation) = if effective_sp_override == spine.core.sp_override {
             (

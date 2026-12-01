@@ -11,11 +11,11 @@ mod orthologs;
 
 pub(crate) use domains_linkers::{
     ChainDomainsAndLinkers, ChainVaultAnnotations, CompartmentHintClass, DomainEvalChainContext,
-    IgClassifyInput, LabeledDomainSpan, PdomFamilySummary, PreDomakPdomResult,
+    IgClassifyInput, LabeledDomainSpan, PdomFamilySummary, PdomSpanOrigin, PreDomakPdomResult,
     VaultAnnotationLookupSpec, classify_ig_biology_class,
     evaluate_3d_anchored_inter_domain_linkers, has_imgt_v_domain_framework_triad,
-    is_ig_v_or_c1_pfam_family_name, is_igg_core_hinge_cys, is_native_cytoplasmic_nterm_aligned,
-    is_pure_cytoplasm_compartment_hint, resolve_large_n_fusion_tag,
+    is_ig_v_or_c1_pfam_family_name, is_igg_core_hinge_cys, is_pure_cytoplasm_compartment_hint,
+    resolve_large_n_fusion_tag,
 };
 #[cfg(test)]
 pub(crate) use domains_linkers::{

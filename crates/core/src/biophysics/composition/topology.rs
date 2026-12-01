@@ -1043,13 +1043,9 @@ fn resolve_sp_decision_from_posteriors(
     full_seq_len: usize,
     sp_override: SignalPeptideOverride,
     hmm: &super::super::signalp_hmm::SignalPeptideHmmPosterior,
-    hessa_tm1_dg_kcal: Option<f32>,
     posterior: &super::super::bayesian::NTermSpVsTm1Posterior,
 ) -> ResolvedSignalPeptide {
-    use super::super::bayesian::{
-        BayesianDecisionTier, CHOW_CONFIDENT_NEGATIVE_MAX, CuratedSpPrior, DecisionCostProfile,
-        NTermSpVsTm1Input, fuse_n_term_sp_vs_tm1,
-    };
+    use super::super::bayesian::{BayesianDecisionTier, CHOW_CONFIDENT_NEGATIVE_MAX};
 
     let provenance = sp_override.provenance();
     match sp_override {
@@ -1096,19 +1092,13 @@ fn resolve_sp_decision_from_posteriors(
             has_signal_peptide: true,
             cleavage_end: None,
         } => {
-            // Accept HMM cleavage site strictly when the unannotated predicted HMM passes
+            // Accept HMM cleavage site strictly when the honest 1D physical posterior passes
             // thresholded detection and SPase-I proline exclusion; otherwise fall back to
             // conditional MLE (`composition/tests.rs` all-proline invariant).
-            let unannotated = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
-                hmm: *hmm,
-                curated_sp: CuratedSpPrior::Unannotated,
-                hessa_tm1_dg_kcal,
-                cost_profile: DecisionCostProfile::LowCostInfoHint,
-            });
             let (valid_mass, best_valid_c) =
                 select_spase1_valid_cleavage_in_window(prefix, full_seq_len, hmm);
-            let hmm_localized = (unannotated.sp_tier == BayesianDecisionTier::ConfidentPositive
-                && unannotated.p_cytosolic <= CHOW_CONFIDENT_NEGATIVE_MAX
+            let hmm_localized = (posterior.sp_tier == BayesianDecisionTier::ConfidentPositive
+                && posterior.p_cytosolic <= CHOW_CONFIDENT_NEGATIVE_MAX
                 && valid_mass >= 0.50)
                 .then_some(best_valid_c)
                 .flatten();
@@ -1137,9 +1127,7 @@ pub fn resolve_signal_peptide_posterior_from_codes(
     super::super::signalp_hmm::SignalPeptideHmmPosterior,
     super::super::bayesian::NTermSpVsTm1Posterior,
 ) {
-    use super::super::bayesian::{
-        CuratedSpPrior, DecisionCostProfile, NTermSpVsTm1Input, fuse_n_term_sp_vs_tm1,
-    };
+    use super::super::bayesian::{DecisionCostProfile, NTermSpVsTm1Input, fuse_n_term_sp_vs_tm1};
     use super::super::signalp_hmm::{SignalPeptideHmmPosterior, evaluate_signal_peptide_hmm_codes};
 
     let provenance = sp_override.provenance();
@@ -1152,7 +1140,6 @@ pub fn resolve_signal_peptide_posterior_from_codes(
     if !has_intact_n_term || full_seq_len < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
         let post = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: empty_hmm,
-            curated_sp: CuratedSpPrior::Unannotated,
             hessa_tm1_dg_kcal: None,
             cost_profile: DecisionCostProfile::LowCostInfoHint,
         });
@@ -1172,31 +1159,13 @@ pub fn resolve_signal_peptide_posterior_from_codes(
     let hmm = evaluate_signal_peptide_hmm_codes(prefix, SequenceTermini::BOTH_INTACT);
     let hessa_tm1_dg_kcal =
         extract_cleavage_straddling_hessa_tm1_dg_kcal(prefix, hmm.map_cleavage_pos);
-    let curated_sp = match sp_override {
-        SignalPeptideOverride::Predicted => CuratedSpPrior::Unannotated,
-        SignalPeptideOverride::Curated {
-            has_signal_peptide: false,
-            ..
-        } => CuratedSpPrior::CuratedNegative,
-        SignalPeptideOverride::Curated {
-            has_signal_peptide: true,
-            cleavage_end,
-        } => CuratedSpPrior::CuratedPositive { cleavage_end },
-    };
     let posterior = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
         hmm,
-        curated_sp,
         hessa_tm1_dg_kcal,
         cost_profile: DecisionCostProfile::LowCostInfoHint,
     });
-    let resolved = resolve_sp_decision_from_posteriors(
-        prefix,
-        full_seq_len,
-        sp_override,
-        &hmm,
-        hessa_tm1_dg_kcal,
-        &posterior,
-    );
+    let resolved =
+        resolve_sp_decision_from_posteriors(prefix, full_seq_len, sp_override, &hmm, &posterior);
     (resolved, hmm, posterior)
 }
 

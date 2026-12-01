@@ -230,7 +230,6 @@ pub(crate) struct SpineCoreBuildSpec<'a> {
     pub(crate) pre_resolved_3d: Option<&'a PrecomputedCluster3d>,
     pub(crate) afdb_disorder_track: Option<AfdbDisorderTrack>,
     pub(crate) sp_override: SignalPeptideOverride,
-    pub(crate) curated_stored_tm_helices: Option<u8>,
     pub(crate) propagated_metal_cys_construct_indices: &'a [usize],
     pub(crate) vetted_cofactor_contacts:
         crate::chain_eval::holo_propagate::VettedCofactorContacts<'a>,
@@ -260,7 +259,6 @@ const _: () = assert!(core::mem::size_of::<Option<Tm3dRefutationOutcome>>() == 1
 #[derive(Clone)]
 pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) sp_override: SignalPeptideOverride,
-    pub(crate) curated_stored_tm_helices: Option<u8>,
     pub(crate) projection: Option<AtomConstructProjection>,
     pub(crate) afdb_disorder_track: Option<AfdbDisorderTrack>,
     pub(crate) owned_atom_seq: Option<Vec<Residue>>,
@@ -479,7 +477,6 @@ impl PrecomputedChainSpineCore {
     pub(crate) fn empty_short_circuit() -> Self {
         Self {
             sp_override: SignalPeptideOverride::Predicted,
-            curated_stored_tm_helices: None,
             projection: None,
             afdb_disorder_track: None,
             owned_atom_seq: None,
@@ -504,7 +501,6 @@ impl PrecomputedChainSpineCore {
             construct_slice,
             pre_resolved_3d,
             SignalPeptideOverride::Predicted,
-            None,
         )
     }
 
@@ -513,7 +509,6 @@ impl PrecomputedChainSpineCore {
         metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
         seq_len_u16: u16,
         sp_override: SignalPeptideOverride,
-        curated_stored_tm_helices: Option<u8>,
     ) -> Self {
         let anchors: Vec<ProtectedCoreAnchor> = metal_spans
             .iter()
@@ -523,7 +518,6 @@ impl PrecomputedChainSpineCore {
             compute_soluble_core_crop_with_anchors_and_sp(construct_slice, &anchors, sp_override);
         Self {
             sp_override,
-            curated_stored_tm_helices,
             projection: None,
             afdb_disorder_track: None,
             owned_atom_seq: None,
@@ -542,22 +536,14 @@ impl PrecomputedChainSpineCore {
         construct_slice: PolypeptideSlice<'_>,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
         sp_override: SignalPeptideOverride,
-        curated_stored_tm_helices: Option<u8>,
     ) -> Self {
-        Self::build_with_sp_and_propagated_metal(
-            construct_slice,
-            pre_resolved_3d,
-            sp_override,
-            curated_stored_tm_helices,
-            &[],
-        )
+        Self::build_with_sp_and_propagated_metal(construct_slice, pre_resolved_3d, sp_override, &[])
     }
 
     pub(crate) fn build_with_sp_and_propagated_metal(
         construct_slice: PolypeptideSlice<'_>,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
         sp_override: SignalPeptideOverride,
-        curated_stored_tm_helices: Option<u8>,
         propagated_metal_cys_construct_indices: &[usize],
     ) -> Self {
         let direct_holo = pre_resolved_3d.map(|p3d_ctx| {
@@ -572,7 +558,6 @@ impl PrecomputedChainSpineCore {
             pre_resolved_3d,
             afdb_disorder_track: None,
             sp_override,
-            curated_stored_tm_helices,
             propagated_metal_cys_construct_indices,
             vetted_cofactor_contacts: direct_holo.as_ref().map_or(
                 crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(),
@@ -594,7 +579,6 @@ impl PrecomputedChainSpineCore {
             pre_resolved_3d,
             afdb_disorder_track,
             sp_override,
-            curated_stored_tm_helices,
             propagated_metal_cys_construct_indices,
             vetted_cofactor_contacts,
             vetted_primary_atom_contacts,
@@ -605,13 +589,7 @@ impl PrecomputedChainSpineCore {
         let metal_spans =
             pvault_core::prosite::extract_curated_structural_metal_clusters(construct_residues);
         let Some(p3d_ctx) = pre_resolved_3d else {
-            return Self::build_without_3d(
-                construct_slice,
-                &metal_spans,
-                seq_len_u16,
-                sp_override,
-                curated_stored_tm_helices,
-            );
+            return Self::build_without_3d(construct_slice, &metal_spans, seq_len_u16, sp_override);
         };
 
         let atoms0 = &p3d_ctx.atoms0;
@@ -673,7 +651,6 @@ impl PrecomputedChainSpineCore {
         );
         Self {
             sp_override,
-            curated_stored_tm_helices,
             projection: Some(proj),
             afdb_disorder_track,
             owned_atom_seq,
@@ -1706,7 +1683,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             pre_resolved_3d: Some(p3d_ctx),
             afdb_disorder_track,
             sp_override: SignalPeptideOverride::Predicted,
-            curated_stored_tm_helices: None,
             propagated_metal_cys_construct_indices: &holo.propagated_metal_cys_construct_indices,
             vetted_cofactor_contacts: holo.vetted_construct_contacts.as_ref(),
             vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts.as_ref(),

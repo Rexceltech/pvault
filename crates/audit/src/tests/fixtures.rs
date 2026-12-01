@@ -45,7 +45,6 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
         neff: Some(0.0),
         homolog_count: 0,
         has_signal_peptide: bio.has_signal_peptide,
-        signal_peptide_provenance: bio.signal_peptide_provenance,
         signal_peptide_cleavage_pos: soluble_core_crop.signal_peptide_cleavage_pos,
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
@@ -116,10 +115,11 @@ pub(super) fn derive_test_biology_class(
                 compartment_flags,
             },
         ),
-        signal_peptide: crate::chain_eval::ResolvedSignalPeptide::from_raw_flags(
-            chain.has_signal_peptide,
-            chain.signal_peptide_cleavage_pos,
-            chain.signal_peptide_provenance,
+        signal_peptide: crate::chain_eval::ResolvedSignalPeptide::from_cleavage_pos(
+            chain
+                .has_signal_peptide
+                .then_some(chain.signal_peptide_cleavage_pos)
+                .flatten(),
         ),
         ig_class: if chain
             .domains
@@ -1402,7 +1402,6 @@ pub(super) fn default_stub_chain(header: &str, seq_len: usize) -> ChainViability
         neff: None,
         homolog_count: 0,
         has_signal_peptide: false,
-        signal_peptide_provenance: None,
         signal_peptide_cleavage_pos: None,
         tm_helices: 0,
         coiled_coils: 0,
