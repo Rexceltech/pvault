@@ -1505,17 +1505,13 @@ impl ResolvedClusterAnchor {
                     clade_outcome,
                 }
             }
-            CladeEvalOutcome::NoCluster => {
+            CladeEvalOutcome::NoCluster | CladeEvalOutcome::EmptyWhereFilter => {
                 clear_cluster_identity_annotations(&mut annotations);
                 Self::UnmatchedOrphan {
                     annotations,
                     clade_outcome,
                 }
             }
-            CladeEvalOutcome::EmptyWhereFilter => Self::UnmatchedOrphan {
-                annotations,
-                clade_outcome,
-            },
             CladeEvalOutcome::UnalignedMismatch { .. } if !is_explicitly_anchored => {
                 clear_cluster_identity_annotations(&mut annotations);
                 annotations.compartment_hints.clear();

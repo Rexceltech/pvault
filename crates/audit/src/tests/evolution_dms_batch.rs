@@ -7503,3 +7503,108 @@ fn p0_3_rejected_partial_p3d_fragment_orphan_dms_fails_closed_across_full_and_su
         assert_coherent(&rep, &format!("partial p3d orphan {detail:?}"));
     }
 }
+
+#[test]
+fn resolved_cluster_anchor_empty_where_clears_cluster_identity_annotations() {
+    use crate::chain_eval::outcomes::{
+        CladeEvalOutcome, ResolvedClusterAnchor, ResolvedClusterAnchorSpec,
+    };
+    use crate::linkers_orthologs::ChainVaultAnnotations;
+
+    let dirty_ann = ChainVaultAnnotations {
+        matched_accession: Some("P00918".to_owned()),
+        matched_seq_id: Some(77),
+        cluster_id: Some(42),
+        family_name: Some("CAH2_FAMILY".to_owned()),
+        compartment_hints: vec!["cytosol".to_owned()],
+    };
+    let mut empty_where = ResolvedClusterAnchor::resolve(ResolvedClusterAnchorSpec {
+        annotations: dirty_ann,
+        raw_cofactor_hints: vec!["ZN".to_owned()],
+        clade_outcome: CladeEvalOutcome::EmptyWhereFilter,
+        clade_profile: None,
+        aligned_query_cols: None,
+        hoisted_tuple: None,
+        is_explicitly_anchored: true,
+    });
+    assert!(empty_where.is_unmatched_orphan() && !empty_where.is_matched_cluster());
+    assert!(matches!(
+        empty_where.clade_outcome(),
+        CladeEvalOutcome::EmptyWhereFilter
+    ));
+    assert!(empty_where.take_raw_cofactor_hints().is_empty());
+    let ann = empty_where.annotations();
+    assert!(
+        ann.cluster_id.is_none()
+            && ann.family_name.is_none()
+            && ann.matched_seq_id.is_none()
+            && ann.matched_accession.is_none(),
+        "EmptyWhereFilter UnmatchedOrphan must clear all cluster identity annotations (cluster_id={:?}, family_name={:?})",
+        ann.cluster_id,
+        ann.family_name
+    );
+}
+
+#[test]
+fn p2_2_orphan_with_admitted_p3d_template_without_mpnn_weights_warns_truthfully() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // De novo orphan construct (75 aa, E/L/K/G/S) with an admitted full-coverage `.p3d` crystal
+    // (`surface_audit = Some`) and NO `.pvmpnn` weights (`mpnn_models = None`), against an
+    // orthogonal non-ELK vault cluster so `cluster_id == None` deterministically.
+    let orphan_denovo =
+        "MGSEEELEKLLKKLEELLEKLLKKGSGGSEEELEKLLKKLEELLEKLLKKGSGGSEEELEKLLKKLEELLEKLLKK";
+    let p3d_full = TestP3dChainSpec::new("9ORPH_A", orphan_denovo)
+        .source(StructureSource::WwPdb)
+        .resolution(1.6)
+        .build();
+    let unrelated =
+        "MACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFH";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID UNREL_MPNN_NONE\n#=GF AC PF99916\nU01/1-{} {unrelated}\nU02/1-{} {unrelated}\n//\n",
+        unrelated.len(),
+        unrelated.len()
+    );
+    let svc = build_service_in_dir(tmp.path(), &sto, vec![p3d_full], true);
+
+    let mut q = ConstructAuditQuery::new(orphan_denovo);
+    q.dms_span = Some(cspan(10, 30));
+    let rep = svc
+        .audit_construct(&q)
+        .expect("orphan admitted p3d no mpnn");
+    assert!(rep.chains[0].cluster_id.is_none());
+    assert!(
+        rep.chains[0].surface_audit.is_some(),
+        "full-coverage .p3d template must be admitted into surface_audit"
+    );
+    assert!(rep.dms_window.is_none());
+    assert_eq!(rep.status, ConstructPreFlightStatus::Warning);
+    assert!(
+        !rep.issues
+            .iter()
+            .any(|i| i.code == AuditIssueCode::OrphanUnverifiedNovelFold),
+        "admitted .p3d template must not emit ORPHAN_UNVERIFIED_NOVEL_FOLD"
+    );
+    let dms_warn = rep
+        .issues
+        .iter()
+        .find(|i| {
+            i.code == AuditIssueCode::DmsWindowUnaligned
+                && i.severity == AuditIssueSeverity::Warning
+        })
+        .expect("Warning: DMS_WINDOW_UNALIGNED expected");
+    assert!(
+        !dms_warn
+            .message
+            .contains("no admitted 3D structure template is available"),
+        "diagnostic must not contradict admitted surface_audit: {}",
+        dms_warn.message
+    );
+    assert!(
+        dms_warn
+            .message
+            .contains("ProteinMPNN 3D scoring was unavailable"),
+        "diagnostic should explain MPNN 3D unavailability: {}",
+        dms_warn.message
+    );
+    assert_coherent(&rep, "orphan admitted p3d no mpnn");
+}

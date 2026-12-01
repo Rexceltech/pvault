@@ -728,6 +728,10 @@ pub(crate) enum DmsWindowUnalignedOrigin {
     /// Construct is an orphan / unaligned de novo sequence with neither a homologous multi-sequence
     /// cluster nor an admitted `.p3d` structural template in the active vault.
     OrphanNoHomologOrTemplate { reason: String, remediation: String },
+    /// Construct is an MSA orphan that resolved an admitted `.p3d` structural template
+    /// (`surface_audit.is_some()`), yet standalone `ProteinMPNN` 3D DMS scoring was unavailable
+    /// (missing `.pvmpnn` weights, template `> 2,048 aa`, or backbone overlay abstention).
+    OrphanMpnn3dUnavailable { reason: String, remediation: String },
 }
 
 /// Closed Stage-3/4 batch & windowed DMS suite diagnostic outcome replacing direct `CheckEmission`
@@ -820,6 +824,17 @@ fn emit_dms_window_unaligned_warning(
         } => (
             format!(
                 "Windowed in-silico DMS ({}..={}) mapped 0 aligned columns because {reason} and no admitted 3D structure template is available; 0 single/double mutants evaluated.",
+                span.start_1based(),
+                span.end_1based()
+            ),
+            remediation.clone(),
+        ),
+        DmsWindowUnalignedOrigin::OrphanMpnn3dUnavailable {
+            reason,
+            remediation,
+        } => (
+            format!(
+                "Windowed in-silico DMS ({}..={}) could not score any column because {reason} and ProteinMPNN 3D scoring was unavailable for the admitted 3D template (missing .pvmpnn weights, template > 2,048 aa, or backbone alignment abstention); 0 single/double mutants evaluated.",
                 span.start_1based(),
                 span.end_1based()
             ),

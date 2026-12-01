@@ -3032,12 +3032,17 @@ fn build_batch_dms_skipped_outcomes(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("active vault");
+    let is_empty_where = query
+        .candidate_seqs
+        .is_some_and(roaring::RoaringBitmap::is_empty);
     let reason = if let Some(cid) = primary_chain.and_then(|c| c.cluster_id) {
         let homologs = primary_chain.map_or(0, |c| c.homolog_count);
         let neff = primary_chain.and_then(|c| c.neff).unwrap_or(1.0);
         format!(
             "matched cluster {cid} in vault '{vault}' is a singleton/empty clade ({homologs} homolog(s), Neff = {neff:.1}, {sampled_rows} sampled row(s))"
         )
+    } else if is_empty_where {
+        format!("the WHERE filter matched 0 candidate sequences in vault '{vault}'")
     } else {
         format!(
             "no homologous multi-sequence cluster matched in vault '{vault}' (orphan/de novo sequence)"
@@ -3054,22 +3059,27 @@ fn build_batch_dms_skipped_outcomes(
             ),
         });
     }
-    let is_empty_where = query
-        .candidate_seqs
-        .is_some_and(roaring::RoaringBitmap::is_empty);
     if let Some(span) = query.dms_span {
         if primary_chain.and_then(|c| c.cluster_id).is_none() && !is_empty_where {
             // INV-P2-2-ORPHAN-DMS-NO-SILENT-PASS-1: an explicit `scan_mutagenesis_span` request
-            // on an orphan or Stage-2 demoted unaligned construct with neither MSA homologs nor
-            // an admitted 3D structure template must escalate to `Warning: DMS_WINDOW_UNALIGNED`
-            // rather than returning a silent `PASS`.
+            // on an orphan or Stage-2 demoted unaligned construct that cannot be scored by either
+            // MSA or ProteinMPNN 3D must escalate to `Warning: DMS_WINDOW_UNALIGNED` rather than
+            // returning a silent `PASS`, distinguishing missing 3D templates from unavailable MPNN.
+            let origin = if primary_chain.is_some_and(|c| c.surface_audit.is_some()) {
+                DmsWindowUnalignedOrigin::OrphanMpnn3dUnavailable {
+                    reason,
+                    remediation,
+                }
+            } else {
+                DmsWindowUnalignedOrigin::OrphanNoHomologOrTemplate {
+                    reason,
+                    remediation,
+                }
+            };
             outcomes.push(BatchDmsDiagOutcome::DmsWindowUnaligned {
                 chain_id,
                 span,
-                origin: DmsWindowUnalignedOrigin::OrphanNoHomologOrTemplate {
-                    reason,
-                    remediation,
-                },
+                origin,
             });
         } else {
             outcomes.push(BatchDmsDiagOutcome::DmsSkipped {
@@ -3445,7 +3455,11 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
     // and `OrphanUnverifiedNovelFold`), abstain from orphan `Mpnn3dOnly` scoring against that
     // rejected fragment so `dms_window`, `OrphanUnverifiedNovelFold`, and `DMS_WINDOW_UNALIGNED`
     // stay 100% mutually consistent.
-    if primary_chain.is_some_and(|ch| ch.cluster_id.is_none() && ch.surface_audit.is_none()) {
+    if query
+        .candidate_seqs
+        .is_some_and(roaring::RoaringBitmap::is_empty)
+        || primary_chain.is_some_and(|ch| ch.cluster_id.is_none() && ch.surface_audit.is_none())
+    {
         return Ok(None);
     }
     let (Some(models), Some(handoff)) = (mpnn_models, mpnn_handoff) else {
