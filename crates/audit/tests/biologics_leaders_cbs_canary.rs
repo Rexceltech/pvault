@@ -494,6 +494,7 @@ fn build_organelle_test_services(
          # STOCKHOLM 1.0\n\
          #=GF ID   FER1_SPIOL\n\
          #=GF DE   Ferredoxin-1, chloroplastic\n\
+         #=GS P00221 DE Ferredoxin-1, chloroplastic [SUBCELL=chloroplast]\n\
          P00221          {fer1_full}\n\
          //\n\
          # STOCKHOLM 1.0\n\
@@ -567,7 +568,6 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
     let (_, exp_svc, _) = build_organelle_test_services(dir.path());
     let sod2_full = format!("{SOD2_MTS}{SOD2_MATURE}");
     let fer1_full = format!("{FER1_CTP}{FER1_MATURE}");
-    let cd59_full = format!("{CD59_SP}{CD59_MATURE}{CD59_GPI_TAIL}");
 
     let rep_sod2 = exp_svc
         .audit_construct(&make_query(
@@ -576,20 +576,20 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
             ExpressionHost::EColi,
         ))
         .expect("audit SOD2 exp");
-    assert_coherent(&rep_sod2, "sod2_exp_mts");
-    let mts_issue = rep_sod2
+    assert_coherent(&rep_sod2, "sod2_exp_overhang");
+    let sod2_issue = rep_sod2
         .issues
         .iter()
         .find(|i| i.code == AuditIssueCode::OrganelleTargetingSignalDetected)
         .expect("SOD2 with mature experimental PDB must emit ORGANELLE_TARGETING_SIGNAL_DETECTED");
-    assert_eq!(mts_issue.severity, AuditIssueSeverity::Warning);
+    assert_eq!(sod2_issue.severity, AuditIssueSeverity::Info);
     assert!(
-        mts_issue
-            .message
-            .contains("mitochondrial targeting sequence (MTS)")
+        sod2_issue.message.contains("1LUV_A") && sod2_issue.message.contains("aa 1..=24"),
+        "expected objective PDB ID and range in: {}",
+        sod2_issue.message
     );
     assert_eq!(
-        mts_issue.span.map(|s| (s.start_1based(), s.end_1based())),
+        sod2_issue.span.map(|s| (s.start_1based(), s.end_1based())),
         Some((1, 24))
     );
 
@@ -600,8 +600,8 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
             ExpressionHost::EColi,
         ))
         .expect("audit FER1 exp");
-    assert_coherent(&rep_fer1, "fer1_exp_ctp");
-    let ctp_issue = rep_fer1
+    assert_coherent(&rep_fer1, "fer1_exp_overhang");
+    let fer1_issue = rep_fer1
         .issues
         .iter()
         .find(|i| i.code == AuditIssueCode::OrganelleTargetingSignalDetected)
@@ -615,32 +615,47 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
                 rep_fer1.checks.skipped,
             )
         });
-    assert_eq!(ctp_issue.severity, AuditIssueSeverity::Warning);
+    assert_eq!(fer1_issue.severity, AuditIssueSeverity::Warning);
     assert!(
-        ctp_issue
-            .message
-            .contains("chloroplast transit peptide (CTP)")
+        fer1_issue.message.contains("1A70_A") && fer1_issue.message.contains("aa 1..=48"),
+        "expected objective PDB ID and range in: {}",
+        fer1_issue.message
     );
     assert_eq!(
-        ctp_issue.span.map(|s| (s.start_1based(), s.end_1based())),
+        fer1_issue.span.map(|s| (s.start_1based(), s.end_1based())),
         Some((1, 48))
     );
 
-    let rep_cd59 = exp_svc
+    // Eukaryotic Secreted C-terminal KDEL ER-retention warning (`NEW-08`), silent under EColi.
+    let secreted_kdel = format!("{CD59_SP}{CD59_MATURE}KDEL");
+    let rep_kdel = exp_svc
         .audit_construct(&make_query(
-            &format!(">CD59_precursor\n{cd59_full}"),
+            &format!(">ER_RETAINED\n{secreted_kdel}"),
             ConstructCompartmentIntent::Secreted,
             ExpressionHost::Mammalian,
         ))
-        .expect("audit CD59 exp");
-    assert_coherent(&rep_cd59, "cd59_exp_gpi");
-    let gpi_issue = rep_cd59
+        .expect("audit KDEL");
+    assert_coherent(&rep_kdel, "secreted_kdel");
+    let kdel_issue = rep_kdel
         .issues
         .iter()
         .find(|i| i.code == AuditIssueCode::OrganelleTargetingSignalDetected)
-        .expect("CD59 with mature experimental PDB must emit ORGANELLE_TARGETING_SIGNAL_DETECTED");
-    assert_eq!(gpi_issue.severity, AuditIssueSeverity::Warning);
-    assert!(gpi_issue.message.contains("GPI-anchor propeptide"));
+        .expect("Eukaryotic Secreted KDEL must emit ORGANELLE_TARGETING_SIGNAL_DETECTED");
+    assert_eq!(kdel_issue.severity, AuditIssueSeverity::Warning);
+    assert!(kdel_issue.message.contains("KDEL"));
+    let rep_kdel_ecoli = exp_svc
+        .audit_construct(&make_query(
+            &format!(">ER_RETAINED\n{secreted_kdel}"),
+            ConstructCompartmentIntent::Secreted,
+            ExpressionHost::EColi,
+        ))
+        .expect("audit KDEL ecoli");
+    assert!(
+        !rep_kdel_ecoli.issues.iter().any(|i| i.code
+            == AuditIssueCode::OrganelleTargetingSignalDetected
+            && i.message.contains("KDEL")),
+        "E. coli Secreted intent must NOT emit eukaryotic KDEL ER-retention warning"
+    );
 }
 
 #[test]

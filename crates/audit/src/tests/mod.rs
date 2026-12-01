@@ -118,9 +118,7 @@ fn category_for_pass(code: AuditPassCode) -> ConstructDiagnosticCategory {
         | P::NTermHalfLifePass
         | P::RetainedAffinityTagDetected
         | P::TerminalBoundaryCapPass => ConstructDiagnosticCategory::CleavageAndTermini,
-        P::MultimerSpeciesPairing | P::PdbNovelTargetPass => {
-            ConstructDiagnosticCategory::MultimerCoEvolution
-        }
+        P::PdbNovelTargetPass => ConstructDiagnosticCategory::StructuralNovelty,
         _ => ConstructDiagnosticCategory::TopologyAndIntent,
     }
 }

@@ -1984,22 +1984,14 @@ fn wave5_colysis_ph_demotes_chain_isoelectric_crash_with_typed_cross_ref() {
         .filter(|d| d.code == AuditIssueCode::IsoelectricCrashPh74)
         .collect();
     assert!(!demoted.is_empty());
-    let complex_code = diags
-        .iter()
-        .find_map(|d| {
-            d.code
-                .as_str()
-                .starts_with("COMPLEX_BUFFER_PH_")
-                .then_some(d.code.as_str())
-        })
-        .expect("complex buffer diag");
     for d in demoted {
         assert_eq!(d.severity, Sev::Info);
-        assert!(d.remediation.as_deref().is_some_and(|r| {
-            r.contains("Superseded by complex co-lysis pH directive:")
-                && r.contains(&format!("see {complex_code}"))
-        }));
     }
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code.as_str().starts_with("COMPLEX_BUFFER_PH_"))
+    );
 }
 
 #[test]
@@ -2253,9 +2245,9 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
     let multi_flat = flatten_check_emissions(&multi_sink.into_emissions(), &rep.chains);
     assert_has_code_sev(
         &multi_flat,
-        AuditIssueCode::ComplexBufferPhConflict,
-        Sev::Warning,
-        "multi conflict",
+        AuditPassCode::ComplexBufferPhPass,
+        Sev::Pass,
+        "non-opposing neutral+acidic heteromer compatible",
     );
     assert_has_code_sev(
         &multi_flat,
@@ -5554,12 +5546,6 @@ fn w2b_inv5_ph74_buffer_demotion_symmetry_and_nan_fail_closed() {
         });
         let diags = w2b_diag_spec(&ch, Intent::Cytosolic)
             .stoichiometry(stoich)
-            .one_d_ctx(crate::diagnostics::OneDDiagnosticsContext {
-                complex_buffer_directive: stoich.is_multimer().then_some(
-                    crate::diagnostics::complex_buffer::ComplexBufferDirective::NoJointSafeWindow,
-                ),
-                ..crate::diagnostics::OneDDiagnosticsContext::default()
-            })
             .emit();
         find_code(&diags, AuditIssueCode::IsoelectricCrashPh74)
             .expect("crash")
@@ -5598,7 +5584,7 @@ fn w2b_inv5_ph74_buffer_demotion_symmetry_and_nan_fail_closed() {
             7.40,
             1.10,
             ComplexStoichiometryKind::Monomer,
-            Sev::Info,
+            Sev::Warning,
             true,
         ),
         (
@@ -6151,6 +6137,7 @@ fn wave2_pr4_req2_lowres_conserved_disulfide_detection_and_gates() {
     let ig_dom = vec![LabeledDomainSpan {
         span: cspan(1, 108),
         family_name: Some("PF07686 (V-set)".to_owned()),
+        canonical_len_bounds: None,
     }];
     (base_in.msa_conservation, base_in.labeled_domains) = (None, &ig_dom);
     assert_eq!(

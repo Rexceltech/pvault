@@ -53,35 +53,19 @@ const DOMAK_CORE_MIN_COORD_8A: u16 = 6;
 const MIN_LINKER_CONNECTOR_AA: u16 = 4;
 const MAX_LINKER_CONNECTOR_AA: u16 = 60;
 
-// Siddiqui & Barton (1995) DOMAK broken-core-contact domain-bisection thresholds (`INV-W4A-5`, `INV-W4A-6`).
+// Domain coverage & interior DSSP SSE-deletion bounds (no stacked DOMAK contact heuristics).
 const MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS: usize = 35;
 const MIN_COMPLETENESS_RETAINED_ATOMS: usize = 20;
 const MIN_COMPLETENESS_MISSING_ATOMS: usize = 15;
-const MIN_DOMAIN_RETAINED_ATOMS: usize = 15;
-const MAX_TRUNCATED_DOMAIN_COV_PCT: u8 = 85;
-const MIN_DOMAIN_NATIVE_INTRA_CONTACTS: u32 = 25;
-const MIN_BROKEN_NATIVE_CONTACTS: u32 = 15;
-const MIN_BROKEN_RETAINED_CONTACT_FRAC: f64 = 0.20;
-const MIN_BROKEN_INTRA_CONTACT_FRAC: f64 = 0.12;
-// Secondary-structure core-element severance gate (`P0-3b`): catches deep single-globule chops
-// (e.g., T4L 1..125 excising two C-terminal alpha-helices, SV = 3.94 << 50.0, 34 broken contacts)
-// strictly when SV < 15.0 (well inside a single autonomous domain) and >= 20 excised DSSP
-// Helix/Sheet residues span >= 2 contiguous SS elements (>= 4 aa each).
-const SS_CORE_SEVERANCE_MAX_SPLIT_SCORE: f64 = 15.0;
-const SS_CORE_SEVERANCE_MIN_BROKEN_CONTACTS: u32 = 20;
-const SS_CORE_SEVERANCE_MIN_BROKEN_RET_FRAC: f64 = 0.14;
-const SS_CORE_SEVERANCE_MIN_MISSING_SS_RESIDUES: usize = 20;
-const SS_CORE_SEVERANCE_MIN_ELEMENT_LEN: usize = 4;
-const SS_CORE_SEVERANCE_MIN_ELEMENTS: usize = 2;
-// Internal buried SS-core deletion gate (e.g. GFP 12-aa buried beta-strand deletion against an
-// experimental 3D template on a singleton MSA clade): strictly requires a contiguous excised
-// interior run (>= 8 aa) containing >= 6 DSSP Helix/Sheet residues (with >= 1 element >= 4 aa),
-// flanked by >= 15 retained globular atoms on BOTH sides inside the same DOMAK domain, severing
-// >= 18 native Cα <= 8 Å contacts at >= 1.5 contacts/aa.
+const FALLBACK_TRUNCATION_COVERAGE_PCT: usize = 75;
+// Internal buried DSSP secondary-structure deletion check (e.g., GFP 12-aa buried beta-strand
+// deletion against a high-identity >= 85% 3D template): contiguous gap-free excised interior run
+// (>= 8 aa net deletion) containing >= 6 DSSP Helix/Sheet residues (>= 1 element >= 4 aa),
+// flanked by >= 15 retained globular atoms on BOTH sides inside the same DOMAK domain.
 const INTERNAL_CORE_DEL_MIN_MISSING_ATOMS: usize = 8;
 const INTERNAL_CORE_DEL_MIN_SS_RESIDUES: usize = 6;
+const INTERNAL_CORE_DEL_MIN_ELEMENT_LEN: usize = 4;
 const INTERNAL_CORE_DEL_MIN_FLANK_RETAINED: usize = 15;
-const INTERNAL_CORE_DEL_MIN_BROKEN_CONTACTS: u32 = 18;
 const INTERNAL_CORE_DEL_MIN_TEMPLATE_ID_PCT: usize = 85;
 
 #[derive(Copy, Clone)]
@@ -427,98 +411,11 @@ fn collect_template_globular_atoms(input: &Domak3dInput<'_>) -> CollectedTemplat
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "aligned_domain_cov_pct is clamped to 0..=100; contact counts are clamped via u16::try_from"
-)]
-fn evaluate_single_template_domain_truncation(
-    dom_atoms: &[TemplateGlobularAtom],
-    membership: DomainMembership<'_>,
-    contact_pairs: &[(usize, usize)],
-    is_high_identity_template: bool,
-) -> Option<DomainCompleteness> {
-    let mut dom_indices: Vec<usize> = Vec::new();
-    let mut retained_n = 0usize;
-    for (idx, atom) in dom_atoms.iter().enumerate() {
-        if membership.contains(idx) {
-            dom_indices.push(idx);
-            if atom.is_retained() {
-                retained_n += 1;
-            }
-        }
-    }
-    let dom_len = dom_indices.len();
-    if dom_len < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS {
-        return None;
-    }
-    let missing_n = dom_len.saturating_sub(retained_n);
-    if retained_n < MIN_DOMAIN_RETAINED_ATOMS || missing_n < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS {
-        return None;
-    }
-    let cov_pct = ((retained_n.saturating_mul(100)) / dom_len.max(1)).min(100) as u8;
-
-    let mut intra_rr = 0u32;
-    let mut intra_mm = 0u32;
-    let mut broken_rm = 0u32;
-    for &(i, j) in contact_pairs {
-        if !membership.contains(i) || !membership.contains(j) {
-            continue;
-        }
-        match (dom_atoms[i].is_retained(), dom_atoms[j].is_retained()) {
-            (true, true) => intra_rr = intra_rr.saturating_add(1),
-            (false, false) => intra_mm = intra_mm.saturating_add(1),
-            _ => broken_rm = broken_rm.saturating_add(1),
-        }
-    }
-    let native_intra = intra_rr.saturating_add(intra_mm).saturating_add(broken_rm);
-    if native_intra < MIN_DOMAIN_NATIVE_INTRA_CONTACTS || broken_rm < MIN_BROKEN_NATIVE_CONTACTS {
-        return None;
-    }
-    let eff_rm = f64::from(broken_rm.max(1));
-    let split_value = (f64::from(intra_rr) * f64::from(intra_mm)) / (eff_rm * eff_rm);
-    if split_value >= DOMAK_MIN_SPLIT_SCORE {
-        return None;
-    }
-    if missing_n >= MIN_COMPLETENESS_MISSING_ATOMS && cov_pct <= MAX_TRUNCATED_DOMAIN_COV_PCT {
-        let retained_denom = f64::from(intra_rr.saturating_add(broken_rm).max(1));
-        let broken_ret_frac = f64::from(broken_rm) / retained_denom;
-        let broken_intra_frac = f64::from(broken_rm) / f64::from(native_intra.max(1));
-        let passes_primary_contact_gate = broken_ret_frac >= MIN_BROKEN_RETAINED_CONTACT_FRAC
-            && broken_intra_frac >= MIN_BROKEN_INTRA_CONTACT_FRAC;
-        let passes_ss_core_severance = split_value < SS_CORE_SEVERANCE_MAX_SPLIT_SCORE
-            && broken_rm >= SS_CORE_SEVERANCE_MIN_BROKEN_CONTACTS
-            && broken_ret_frac >= SS_CORE_SEVERANCE_MIN_BROKEN_RET_FRAC
-            && broken_intra_frac >= MIN_BROKEN_INTRA_CONTACT_FRAC
-            && excised_domain_severs_multiple_ss_elements(dom_atoms, &dom_indices);
-        if passes_primary_contact_gate || passes_ss_core_severance {
-            return Some(DomainCompleteness::TruncatedFold {
-                broken_native_contacts: u16::try_from(broken_rm).unwrap_or(u16::MAX),
-                native_intra_contacts: u16::try_from(native_intra).unwrap_or(u16::MAX),
-                aligned_domain_cov_pct: cov_pct,
-            });
-        }
-    }
-    if is_high_identity_template
-        && let Some(broken_run) = excised_domain_severs_internal_buried_ss_core(
-            dom_atoms,
-            &dom_indices,
-            membership,
-            contact_pairs,
-        )
-    {
-        return Some(DomainCompleteness::TruncatedFold {
-            broken_native_contacts: u16::try_from(broken_run).unwrap_or(u16::MAX),
-            native_intra_contacts: u16::try_from(native_intra).unwrap_or(u16::MAX),
-            aligned_domain_cov_pct: cov_pct,
-        });
-    }
-    None
-}
-
-fn internal_core_del_run_has_ss_support(
+/// Computes `(total_ss_residues, max_contiguous_ss_run)` across an excised interior run.
+fn interior_run_dssp_ss_counts(
     dom_atoms: &[TemplateGlobularAtom],
     run_indices: &[usize],
-) -> bool {
+) -> (usize, usize) {
     let mut total_ss = 0usize;
     let mut max_ss_run = 0usize;
     let mut cur_ss: Option<SecondaryStructure> = None;
@@ -541,45 +438,20 @@ fn internal_core_del_run_has_ss_support(
         }
         max_ss_run = max_ss_run.max(cur_len);
     }
-    total_ss >= INTERNAL_CORE_DEL_MIN_SS_RESIDUES && max_ss_run >= SS_CORE_SEVERANCE_MIN_ELEMENT_LEN
+    (total_ss, max_ss_run)
 }
 
-fn count_broken_run_contacts(
-    dom_atoms: &[TemplateGlobularAtom],
-    membership: DomainMembership<'_>,
-    run_global_lo: usize,
-    run_global_hi_incl: usize,
-    contact_pairs: &[(usize, usize)],
-) -> u32 {
-    let mut broken_run = 0u32;
-    for &(i, j) in contact_pairs {
-        if !membership.contains(i) || !membership.contains(j) {
-            continue;
-        }
-        let i_in_run = i >= run_global_lo && i <= run_global_hi_incl;
-        let j_in_run = j >= run_global_lo && j <= run_global_hi_incl;
-        if (i_in_run && dom_atoms[j].is_retained()) || (j_in_run && dom_atoms[i].is_retained()) {
-            broken_run = broken_run.saturating_add(1);
-        }
-    }
-    broken_run
-}
-
-/// Detects a strictly interior buried secondary-structure core deletion (e.g., an internal 12-aa
-/// β-strand excision in GFP on a singleton MSA clade) against a high-identity (`>= 85%`) template
-/// inside a single DOMAK domain (`SV < 50.0`): requires a contiguous, gap-free excised (`!is_retained`)
-/// run (`>= 8 aa`) with an actual net construct deletion (`t_span - q_span >= 8`), containing `>= 6`
-/// DSSP `Helix`/`Sheet` residues (with at least one `>= 4 aa` element), flanked inside the same
-/// domain by `>= 15` retained globular atoms on BOTH N- and C-sides, and severing `>= 18` native
-/// intra-domain $C_\alpha \le 8.0\text{ \AA}$ contacts (`>= 1.5` broken contacts per excised atom).
-fn excised_domain_severs_internal_buried_ss_core(
+/// Detects a strictly interior DSSP `Helix`/`Sheet` deletion inside a single DOMAK domain on a
+/// high-identity (`>= 85%`) 3D template: contiguous gap-free excised run (`>= 8 aa`) with an
+/// actual net construct deletion (`effective_t_span - q_span >= 8`), containing `>= 6` DSSP
+/// `Helix`/`Sheet` residues (`>= 1` element `>= 4 aa`), flanked inside the same domain by `>= 15`
+/// retained globular atoms on BOTH N- and C-sides.
+fn detect_single_domain_interior_dssp_sse_deletion(
     dom_atoms: &[TemplateGlobularAtom],
     dom_indices: &[usize],
-    membership: DomainMembership<'_>,
-    contact_pairs: &[(usize, usize)],
-) -> Option<u32> {
+) -> Option<(u16, u16)> {
     let dom_len = dom_indices.len();
-    let mut best_broken = 0u32;
+    let mut best: Option<(u16, u16)> = None;
     let mut idx = 0usize;
     while idx < dom_len {
         if dom_atoms[dom_indices[idx]].is_retained() {
@@ -629,12 +501,6 @@ fn excised_domain_severs_internal_buried_ss_core(
         .unwrap_or(usize::MAX);
         let flanking_gap_len = t_polymer_span.saturating_sub(t_atom_span);
         let q_span = q_next.as_usize() - q_prev.as_usize();
-        // Two-regime dimensionally homogeneous net-deletion bound:
-        // - Small flanking crystal gap (< 8 aa): polymer span detects genuine core deletions even
-        //   when the construct retains the flanking loop, while never false-positiving on a deleted
-        //   small gap next to a same-length divergent strand (t_polymer_span - q_span == G < 8).
-        // - Large flanking crystal gap (>= 8 aa): conservative atom-span bound prevents false
-        //   positives on deleted large crystal gaps while still catching joint gap + core excisions.
         let effective_t_span = if flanking_gap_len < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS {
             t_polymer_span
         } else {
@@ -653,99 +519,31 @@ fn excised_domain_severs_internal_buried_ss_core(
             .count();
         if ret_before < INTERNAL_CORE_DEL_MIN_FLANK_RETAINED
             || ret_after < INTERNAL_CORE_DEL_MIN_FLANK_RETAINED
-            || !internal_core_del_run_has_ss_support(dom_atoms, &dom_indices[run_lo..run_hi])
         {
             continue;
         }
-        let broken_run = count_broken_run_contacts(
-            dom_atoms,
-            membership,
-            dom_indices[run_lo],
-            dom_indices[run_hi - 1],
-            contact_pairs,
-        );
-        if broken_run >= INTERNAL_CORE_DEL_MIN_BROKEN_CONTACTS
-            && usize::try_from(broken_run)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(2)
-                >= run_len.saturating_mul(3)
+        let (total_ss, max_ss_run) =
+            interior_run_dssp_ss_counts(dom_atoms, &dom_indices[run_lo..run_hi]);
+        if total_ss < INTERNAL_CORE_DEL_MIN_SS_RESIDUES
+            || max_ss_run < INTERNAL_CORE_DEL_MIN_ELEMENT_LEN
         {
-            best_broken = best_broken.max(broken_run);
+            continue;
         }
-    }
-    (best_broken >= INTERNAL_CORE_DEL_MIN_BROKEN_CONTACTS).then_some(best_broken)
-}
-
-/// Returns `true` iff the excised (`!is_retained`) portion of a single DOMAK domain removes at least
-/// `SS_CORE_SEVERANCE_MIN_MISSING_SS_RESIDUES` (`20 aa`) of DSSP Helix/Sheet residues spanning at
-/// least `SS_CORE_SEVERANCE_MIN_ELEMENTS` (`2`) distinct contiguous secondary-structure elements
-/// (`>= 4 aa` each, `P0-3b`).
-fn excised_domain_severs_multiple_ss_elements(
-    dom_atoms: &[TemplateGlobularAtom],
-    dom_indices: &[usize],
-) -> bool {
-    let mut missing_ss_residues = 0usize;
-    let mut missing_ss_elements = 0usize;
-    let mut run_ss: Option<SecondaryStructure> = None;
-    let mut run_len = 0usize;
-    let mut prev_tpos1: Option<u16> = None;
-    for &idx in dom_indices {
-        let atom = dom_atoms[idx];
-        let contiguous_from_prev = !atom.preceded_by_gap
-            && prev_tpos1.is_some_and(|p| atom.template_pos1.get() == p.saturating_add(1));
-        let is_ss = matches!(
-            atom.ss,
-            SecondaryStructure::Helix | SecondaryStructure::Sheet
+        let cand = (
+            u16::try_from(total_ss).unwrap_or(u16::MAX),
+            u16::try_from(run_len).unwrap_or(u16::MAX),
         );
-        let cur_ss = (!atom.is_retained() && is_ss).then_some(atom.ss);
-        if cur_ss.is_some() {
-            missing_ss_residues += 1;
+        if best.is_none_or(|prev| cand > prev) {
+            best = Some(cand);
         }
-        match (run_ss, cur_ss) {
-            (Some(prev), Some(cur)) if prev == cur && contiguous_from_prev => {
-                run_len += 1;
-            }
-            (_, cur) => {
-                if run_len >= SS_CORE_SEVERANCE_MIN_ELEMENT_LEN {
-                    missing_ss_elements += 1;
-                }
-                run_ss = cur;
-                run_len = usize::from(cur.is_some());
-            }
-        }
-        prev_tpos1 = Some(atom.template_pos1.get());
     }
-    if run_len >= SS_CORE_SEVERANCE_MIN_ELEMENT_LEN {
-        missing_ss_elements += 1;
-    }
-    missing_ss_residues >= SS_CORE_SEVERANCE_MIN_MISSING_SS_RESIDUES
-        && missing_ss_elements >= SS_CORE_SEVERANCE_MIN_ELEMENTS
+    best
 }
 
-/// Evaluates 3D DOMAK intra-domain $C_\alpha \le 8.0\text{ \AA}$ contact completeness
-/// (`Siddiqui & Barton 1995`; `INV-W4A-5`, `INV-W4A-6`), distinguishing a true hydrophobic-core
-/// bisection (e.g., half-GFP or half-Ubiquitin) from an intact domain, an autonomous multi-domain
-/// crop (`SV >= 50.0`), or a disordered tail trim.
-#[must_use]
-pub(crate) fn evaluate_domain_completeness_domak_3d(
-    input: &Domak3dInput<'_>,
-) -> DomainCompleteness {
-    let CollectedTemplateGlobularAtoms {
-        atoms: dom_atoms,
-        retained_count,
-        missing_count,
-        is_high_identity_template,
-    } = collect_template_globular_atoms(input);
-    let total_glob = retained_count + missing_count;
-    if total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
-        || retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
-    {
-        return DomainCompleteness::NotApplicable;
+fn partition_template_globular_atoms(dom_atoms: &[TemplateGlobularAtom]) -> DomakPartition {
+    if dom_atoms.len() < MIN_DOMAK_MAPPED_ATOMS {
+        return DomakPartition::single(dom_atoms.len());
     }
-    if missing_count < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS || dom_atoms.is_empty() {
-        return DomainCompleteness::Complete;
-    }
-
     let mapped: Vec<MappedGlobularAtom> = dom_atoms
         .iter()
         .copied()
@@ -753,66 +551,105 @@ pub(crate) fn evaluate_domain_completeness_domak_3d(
         .collect();
     let (_, contact_pairs) = compute_domak_contact_pairs_and_coord(&mapped);
     if contact_pairs.is_empty() {
-        return DomainCompleteness::Complete;
-    }
-
-    // Segment the full template into autonomous (contiguous or 2-cut discontinuous) DOMAK domains
-    // before testing each domain's `(R_d, M_d)` bipartition so clean single-domain crops of
-    // multi-domain templates never false-positive while excising half of a discontinuous host
-    // domain still triggers `TruncatedFold` (`INV-W4A-6`).
-    let partition = if mapped.len() >= MIN_DOMAK_MAPPED_ATOMS {
-        select_recursive_domak_domains(&mapped, &contact_pairs)
-    } else {
         DomakPartition::single(dom_atoms.len())
-    };
+    } else {
+        select_recursive_domak_domains(&mapped, &contact_pairs)
+    }
+}
 
-    let mut worst: Option<DomainCompleteness> = None;
-    for dom_id in 0..partition.domain_count {
-        let membership = DomainMembership {
-            domain_of: &partition.domain_of,
-            dom_id,
-        };
-        if let Some(trunc) = evaluate_single_template_domain_truncation(
-            &dom_atoms,
-            membership,
-            &contact_pairs,
-            is_high_identity_template,
-        ) {
-            let replace = match (worst, trunc) {
-                (None, _) => true,
-                (
-                    Some(DomainCompleteness::TruncatedFold {
-                        broken_native_contacts: prev_b,
-                        aligned_domain_cov_pct: prev_cov,
-                        ..
-                    }),
-                    DomainCompleteness::TruncatedFold {
-                        broken_native_contacts: cur_b,
-                        aligned_domain_cov_pct: cur_cov,
-                        ..
-                    },
-                ) => cur_b > prev_b || (cur_b == prev_b && cur_cov < prev_cov),
-                _ => false,
-            };
-            if replace {
-                worst = Some(trunc);
+/// Evaluates whether a single DOMAK-partitioned domain exhibits monotonic coverage truncation
+/// (`dom_len >= 35 && retained >= 20 && missing >= 15 && retained * 100 < dom_len * 75`).
+#[inline]
+const fn domain_counts_are_truncated_fallback(dom_len: usize, retained: usize) -> bool {
+    let missing = dom_len.saturating_sub(retained);
+    dom_len >= MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
+        && retained >= MIN_COMPLETENESS_RETAINED_ATOMS
+        && missing >= MIN_COMPLETENESS_MISSING_ATOMS
+        && retained.saturating_mul(100) < dom_len.saturating_mul(FALLBACK_TRUNCATION_COVERAGE_PCT)
+}
+
+fn evaluate_single_domain_coverage_fallback(
+    dom_atoms: &[TemplateGlobularAtom],
+    membership: DomainMembership<'_>,
+) -> Option<DomainCompleteness> {
+    let mut dom_len = 0usize;
+    let mut retained_n = 0usize;
+    for (idx, atom) in dom_atoms.iter().enumerate() {
+        if membership.contains(idx) {
+            dom_len += 1;
+            if atom.is_retained() {
+                retained_n += 1;
             }
         }
     }
-    worst.unwrap_or(DomainCompleteness::Complete)
+    if !domain_counts_are_truncated_fallback(dom_len, retained_n) {
+        return None;
+    }
+    Some(DomainCompleteness::TruncatedTemplateFallback {
+        retained_aa: u16::try_from(retained_n).unwrap_or(u16::MAX),
+        domain_aa: u16::try_from(dom_len).unwrap_or(u16::MAX),
+    })
 }
 
-/// Evaluates [`DomainCompleteness`] on a resolved [`PrecomputedCluster3d`] template and its
-/// [`AtomConstructProjection`] (`INV-W4A-5`, `INV-W4A-6`).
+/// Evaluates interior DSSP secondary-structure-element deletions on a high-identity (`>= 85%`)
+/// 3D template inside a single DOMAK-partitioned domain (`Siddiqui & Barton 1995`, `SV >= 50.0`).
 #[must_use]
-pub(crate) fn evaluate_construct_domain_completeness_domak_3d(
+pub(crate) fn detect_interior_dssp_sse_deletion(
+    input: &Domak3dInput<'_>,
+) -> Option<DomainCompleteness> {
+    let CollectedTemplateGlobularAtoms {
+        atoms: dom_atoms,
+        retained_count,
+        missing_count,
+        is_high_identity_template,
+    } = collect_template_globular_atoms(input);
+    let total_glob = retained_count + missing_count;
+    if !is_high_identity_template
+        || total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
+        || retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
+        || missing_count < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS
+        || dom_atoms.is_empty()
+    {
+        return None;
+    }
+    let partition = partition_template_globular_atoms(&dom_atoms);
+    let mut best: Option<(u16, u16)> = None;
+    let mut dom_indices = Vec::with_capacity(dom_atoms.len());
+    for dom_id in 0..partition.domain_count {
+        dom_indices.clear();
+        for idx in 0..dom_atoms.len() {
+            if partition.domain_of[idx] == dom_id {
+                dom_indices.push(idx);
+            }
+        }
+        if dom_indices.len() < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS {
+            continue;
+        }
+        if let Some(cand) =
+            detect_single_domain_interior_dssp_sse_deletion(&dom_atoms, &dom_indices)
+            && best.is_none_or(|prev| cand > prev)
+        {
+            best = Some(cand);
+        }
+    }
+    best.map(
+        |(deleted_ss_aa, deleted_run_aa)| DomainCompleteness::InteriorSseDeletion {
+            deleted_ss_aa,
+            deleted_run_aa,
+        },
+    )
+}
+
+/// Evaluates [`detect_interior_dssp_sse_deletion`] on a resolved [`PrecomputedCluster3d`].
+#[must_use]
+pub(crate) fn detect_construct_interior_dssp_sse_deletion(
     p3d_ctx: &PrecomputedCluster3d,
     proj: &AtomConstructProjection,
     construct_residues: &[Residue],
-) -> DomainCompleteness {
+) -> Option<DomainCompleteness> {
     let active_res = p3d_ctx.active_3d_residues();
     let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
-    evaluate_domain_completeness_domak_3d(&Domak3dInput {
+    detect_interior_dssp_sse_deletion(&Domak3dInput {
         atoms: &p3d_ctx.atoms0,
         residues,
         quality: p3d_ctx.quality_track(),
@@ -820,6 +657,226 @@ pub(crate) fn evaluate_construct_domain_completeness_domak_3d(
         atom_to_construct: &proj.atom_to_construct,
         construct_len: construct_residues.len(),
         construct_residues: Some(construct_residues),
+    })
+}
+
+/// Strictly monotonic DOMAK-partitioned template coverage fallback (`< 75%` retained globular
+/// atoms on a single autonomous `SV >= 50.0` DOMAK domain, `>= 20` retained and `>= 15` missing),
+/// invoked strictly when Phase 0B `PVDOM23` canonical length bounds are absent.
+#[must_use]
+pub(crate) fn evaluate_template_domain_coverage_fallback(
+    input: &Domak3dInput<'_>,
+) -> DomainCompleteness {
+    let CollectedTemplateGlobularAtoms {
+        atoms: dom_atoms,
+        retained_count,
+        missing_count,
+        ..
+    } = collect_template_globular_atoms(input);
+    let total_glob = retained_count + missing_count;
+    if total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
+        || retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
+    {
+        return DomainCompleteness::NotApplicable;
+    }
+    if missing_count < MIN_COMPLETENESS_MISSING_ATOMS || dom_atoms.is_empty() {
+        return DomainCompleteness::Complete;
+    }
+    let partition = partition_template_globular_atoms(&dom_atoms);
+    let mut worst: Option<(u16, u16)> = None;
+    for dom_id in 0..partition.domain_count {
+        let membership = DomainMembership {
+            domain_of: &partition.domain_of,
+            dom_id,
+        };
+        if let Some(DomainCompleteness::TruncatedTemplateFallback {
+            retained_aa,
+            domain_aa,
+        }) = evaluate_single_domain_coverage_fallback(&dom_atoms, membership)
+        {
+            let replace = match worst {
+                None => true,
+                Some((prev_r, prev_d)) => {
+                    let lhs = u32::from(retained_aa) * u32::from(prev_d);
+                    let rhs = u32::from(prev_r) * u32::from(domain_aa);
+                    lhs < rhs
+                        || (lhs == rhs
+                            && (domain_aa > prev_d
+                                || (domain_aa == prev_d && retained_aa < prev_r)))
+                }
+            };
+            if replace {
+                worst = Some((retained_aa, domain_aa));
+            }
+        }
+    }
+    match worst {
+        Some((retained_aa, domain_aa)) => DomainCompleteness::TruncatedTemplateFallback {
+            retained_aa,
+            domain_aa,
+        },
+        None => DomainCompleteness::Complete,
+    }
+}
+
+/// Evaluates [`evaluate_template_domain_coverage_fallback`] on a resolved [`PrecomputedCluster3d`].
+#[must_use]
+pub(crate) fn evaluate_construct_template_domain_coverage_fallback(
+    p3d_ctx: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    construct_residues: &[Residue],
+) -> DomainCompleteness {
+    let active_res = p3d_ctx.active_3d_residues();
+    let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
+    evaluate_template_domain_coverage_fallback(&Domak3dInput {
+        atoms: &p3d_ctx.atoms0,
+        residues,
+        quality: p3d_ctx.quality_track(),
+        gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
+        atom_to_construct: &proj.atom_to_construct,
+        construct_len: construct_residues.len(),
+        construct_residues: Some(construct_residues),
+    })
+}
+
+fn prescan_crop_globular_drop(
+    base_input: &Domak3dInput<'_>,
+    cropped_atom_to_construct: &[Option<ConstructPos0>],
+    exp_z: Option<&[f32]>,
+) -> Option<usize> {
+    let mut total_glob = 0usize;
+    let mut crop_ret_total = 0usize;
+    let mut dropped_by_crop = 0usize;
+    for (a_idx, atom) in base_input.atoms.iter().enumerate() {
+        if !atom.ca.iter().all(|c| c.is_finite())
+            || !base_input.quality.is_globular_structured_at(exp_z, a_idx)
+        {
+            continue;
+        }
+        total_glob += 1;
+        let base_ret = base_input
+            .atom_to_construct
+            .get(a_idx)
+            .copied()
+            .flatten()
+            .is_some_and(|c0| c0.as_usize() < base_input.construct_len);
+        let crop_ret = cropped_atom_to_construct
+            .get(a_idx)
+            .copied()
+            .flatten()
+            .is_some_and(|c0| c0.as_usize() < base_input.construct_len);
+        if crop_ret {
+            crop_ret_total += 1;
+        } else if base_ret {
+            dropped_by_crop += 1;
+        }
+    }
+    if dropped_by_crop == 0
+        || total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
+        || crop_ret_total < MIN_COMPLETENESS_RETAINED_ATOMS
+        || total_glob.saturating_sub(crop_ret_total) < MIN_COMPLETENESS_MISSING_ATOMS
+    {
+        return None;
+    }
+    Some(total_glob)
+}
+
+/// Single-partition per-domain monotonic auto-crop guard (`INV-CROP-DOMAIN-GUARD-1`).
+///
+/// Computes the DOMAK (`SV >= 50.0`) partition **once** on the template's masked globular atoms,
+/// then returns `true` (veto crop) iff **any** autonomous domain `d` both meets the `< 75%`
+/// single-domain truncation criterion under `cropped_atom_to_construct` AND strictly loses
+/// retained globular atoms on that same domain relative to `baseline_atom_to_construct`.
+#[must_use]
+pub(crate) fn template_crop_induces_domain_truncation(
+    base_input: &Domak3dInput<'_>,
+    cropped_atom_to_construct: &[Option<ConstructPos0>],
+) -> bool {
+    let n_atoms = base_input.atoms.len();
+    if n_atoms < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS || base_input.construct_len == 0 {
+        return false;
+    }
+    let exp_z = match base_input.quality {
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            Some(compute_experimental_bfactor_z_scores(qs, n_atoms))
+        }
+        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+    };
+    let Some(total_glob) =
+        prescan_crop_globular_drop(base_input, cropped_atom_to_construct, exp_z.as_deref())
+    else {
+        return false;
+    };
+    let canon_gaps = canonicalize_polymer_gap_runs(base_input.gap_runs, n_atoms);
+    let gaps = canon_gaps.as_ref();
+    let dssp =
+        compute_dssp_secondary_structure_with_gaps(base_input.atoms, base_input.residues, gaps);
+    let mut dom_atoms = Vec::with_capacity(total_glob);
+    let mut base_retained_flags = Vec::with_capacity(total_glob);
+    let mut crop_retained_flags = Vec::with_capacity(total_glob);
+    let mut gap_cursor = 0usize;
+    let mut cum_gap = 0u32;
+    for (a_idx, atom) in base_input.atoms.iter().enumerate() {
+        let (polymer_pos1, preceded_by_gap) =
+            advance_polymer_pos1(gaps, &mut gap_cursor, &mut cum_gap, a_idx);
+        if !atom.ca.iter().all(|c| c.is_finite())
+            || !base_input
+                .quality
+                .is_globular_structured_at(exp_z.as_deref(), a_idx)
+        {
+            continue;
+        }
+        let Some(tpos1) = ConstructPos1::try_from_usize(a_idx + 1) else {
+            continue;
+        };
+        let base_c0 = base_input
+            .atom_to_construct
+            .get(a_idx)
+            .copied()
+            .flatten()
+            .filter(|c0| c0.as_usize() < base_input.construct_len);
+        let crop_c0 = cropped_atom_to_construct
+            .get(a_idx)
+            .copied()
+            .flatten()
+            .filter(|c0| c0.as_usize() < base_input.construct_len);
+        let ss = dssp
+            .states
+            .get(a_idx)
+            .copied()
+            .unwrap_or(SecondaryStructure::Loop);
+        dom_atoms.push(TemplateGlobularAtom {
+            ca: atom.ca,
+            template_pos1: tpos1,
+            polymer_pos1,
+            ss,
+            construct_pos0: crop_c0,
+            preceded_by_gap,
+        });
+        base_retained_flags.push(base_c0.is_some());
+        crop_retained_flags.push(crop_c0.is_some());
+    }
+
+    let partition = partition_template_globular_atoms(&dom_atoms);
+    let dom_count = usize::from(partition.domain_count);
+    let mut dom_len = vec![0usize; dom_count];
+    let mut ret_base = vec![0usize; dom_count];
+    let mut ret_crop = vec![0usize; dom_count];
+    for (idx, &dom_id) in partition.domain_of.iter().enumerate() {
+        let d = usize::from(dom_id);
+        if d >= dom_count {
+            continue;
+        }
+        dom_len[d] += 1;
+        if base_retained_flags[idx] {
+            ret_base[d] += 1;
+        }
+        if crop_retained_flags[idx] {
+            ret_crop[d] += 1;
+        }
+    }
+    (0..dom_count).any(|d| {
+        ret_crop[d] < ret_base[d] && domain_counts_are_truncated_fallback(dom_len[d], ret_crop[d])
     })
 }
 
@@ -1735,7 +1792,7 @@ mod tests {
     fn test_domak_gap_adjacent_internal_buried_ss_core_two_regime_bounds() {
         // Helper building a 60-atom domain with an interior 10-atom buried Sheet run (atoms 25..35)
         // flanked by 25 retained atoms on each side and 24 broken native contacts.
-        let build_case = |gap_at_run_lo: u32, q_span_across_run: usize| -> Option<u32> {
+        let build_case = |gap_at_run_lo: u32, q_span_across_run: usize| -> Option<(u16, u16)> {
             let mut dom_atoms = Vec::with_capacity(60);
             for i in 0..60usize {
                 let cum_gap = if i >= 25 { gap_at_run_lo } else { 0 };
@@ -1755,31 +1812,13 @@ mod tests {
                     preceded_by_gap: i == 25 && gap_at_run_lo > 0,
                 });
             }
-            let mut pairs = Vec::new();
-            // 24 contacts linking the excised 10-aa core run (25..35) to retained flanks
-            for k in 0..10usize {
-                pairs.push((10 + k, 25 + k));
-                pairs.push((25 + k, 40 + k));
-            }
-            for k in 0..4usize {
-                pairs.push((5 + k, 25 + k));
-            }
             let dom_indices: Vec<usize> = (0..60).collect();
-            let domain_of = vec![0u16; 60];
-            excised_domain_severs_internal_buried_ss_core(
-                &dom_atoms,
-                &dom_indices,
-                DomainMembership {
-                    domain_of: &domain_of,
-                    dom_id: 0,
-                },
-                &pairs,
-            )
+            detect_single_domain_interior_dssp_sse_deletion(&dom_atoms, &dom_indices)
         };
 
         // 1. Small flanking crystal gap (G = 4 < 8) retained in construct (q_span = G + 1 = 5),
         //    10-aa buried core strand deleted (t_polymer_span = 15 >= 5 + 8 = 13) -> DETECTED!
-        assert_eq!(build_case(4, 5), Some(24));
+        assert_eq!(build_case(4, 5), Some((10, 10)));
 
         // 2. Small flanking crystal gap (G = 4 < 8) deleted next to same-length divergent 10-aa
         //    strand (q_span = 11, t_polymer_span = 15 < 11 + 8 = 19) -> REJECTED (zero FP)!
@@ -1791,7 +1830,7 @@ mod tests {
 
         // 4. Large flanking crystal gap (G = 12 >= 8) with joint gap + 10-aa buried core excision
         //    (q_span = 1, conservative t_atom_span = 11 >= 1 + 8 = 9) -> DETECTED!
-        assert_eq!(build_case(12, 1), Some(24));
+        assert_eq!(build_case(12, 1), Some((10, 10)));
     }
 
     fn build_inserted_discontinuous_pairs() -> Vec<(usize, usize)> {
@@ -2031,36 +2070,36 @@ mod tests {
         // Case 1: Clean isolated expression of inserted domain B (60..140) -> Complete!
         let insert_only = mk_template_atoms(60..140);
         for dom_id in 0..part.domain_count {
-            let trunc = evaluate_single_template_domain_truncation(
+            let trunc = evaluate_single_domain_coverage_fallback(
                 &insert_only,
                 DomainMembership {
                     domain_of: &part.domain_of,
                     dom_id,
                 },
-                &pairs,
-                true,
             );
             assert!(
                 trunc.is_none(),
-                "Clean isolated expression of inserted domain B must not trigger TruncatedFold: {trunc:?}"
+                "Clean isolated expression of inserted domain B must not trigger truncation: {trunc:?}"
             );
         }
 
         // Case 2: Bisecting discontinuous host domain A by retaining A1 + B (0..140) and excising
-        // A2 (140..200) severs all 60 A1<->A2 core contacts -> TruncatedFold on host domain 0!
+        // A2 (140..200) retains only 60/120 (50% < 75%) of host domain 0 -> TruncatedTemplateFallback!
         let chopped_host = mk_template_atoms(0..140);
-        let trunc_host = evaluate_single_template_domain_truncation(
+        let trunc_host = evaluate_single_domain_coverage_fallback(
             &chopped_host,
             DomainMembership {
                 domain_of: &part.domain_of,
                 dom_id: 0,
             },
-            &pairs,
-            true,
         );
-        assert!(
-            matches!(trunc_host, Some(DomainCompleteness::TruncatedFold { .. })),
-            "Excising A2 from discontinuous host domain A = A1 U A2 must trigger TruncatedFold: {trunc_host:?}"
+        assert_eq!(
+            trunc_host,
+            Some(DomainCompleteness::TruncatedTemplateFallback {
+                retained_aa: 60,
+                domain_aa: 120,
+            }),
+            "Excising A2 from discontinuous host domain A = A1 U A2 must trigger TruncatedTemplateFallback"
         );
     }
 }

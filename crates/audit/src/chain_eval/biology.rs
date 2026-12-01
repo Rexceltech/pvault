@@ -108,39 +108,30 @@ impl CompartmentHintFlags {
 
     #[inline]
     #[must_use]
-    pub(crate) const fn has_chloroplast(self) -> bool {
-        self.contains(Self::CHLOROPLAST)
-    }
-
-    #[inline]
-    #[must_use]
     pub(crate) const fn is_prokaryotic_compartment(self) -> bool {
         (self.0 & (Self::PERIPLASM | Self::OUTER_MEMBRANE | Self::PROKARYOTIC_EXPLICIT)) != 0
     }
 
+    /// Returns `true` iff curated compartment hints indicate strictly cytosolic/nuclear
+    /// localization with zero organelle or secretory hints (guarding natural disordered
+    /// N-termini on cytosolic/nuclear proteins against false organelle presequence warnings).
     #[inline]
     #[must_use]
-    pub(crate) const fn has_non_plastid_compartment(self) -> bool {
-        const NON_PLASTID: u16 = CompartmentHintFlags::SECRETED
-            | CompartmentHintFlags::ER_GOLGI
-            | CompartmentHintFlags::MITOCHONDRIA
-            | CompartmentHintFlags::LYSOSOME
-            | CompartmentHintFlags::SYNAPTIC
-            | CompartmentHintFlags::METAZOAN_EXPLICIT
-            | CompartmentHintFlags::PERIPLASM
-            | CompartmentHintFlags::OUTER_MEMBRANE
-            | CompartmentHintFlags::PROKARYOTIC_EXPLICIT;
-        (self.0 & NON_PLASTID) != 0
+    pub(crate) const fn is_pure_cytosolic_or_nuclear(self) -> bool {
+        let cyto_nuc = Self::CYTOPLASM | Self::NUCLEUS;
+        let organelle_or_sec = Self::MITOCHONDRIA
+            | Self::CHLOROPLAST
+            | Self::SECRETED
+            | Self::ER_GOLGI
+            | Self::LYSOSOME;
+        (self.0 & cyto_nuc) != 0 && (self.0 & organelle_or_sec) == 0
     }
 
+    /// Returns `true` iff curated compartment hints explicitly cite mitochondria or chloroplast.
     #[inline]
     #[must_use]
-    pub(crate) const fn has_metazoan_or_mitochondrial_hint(self) -> bool {
-        const MASK: u16 = CompartmentHintFlags::MITOCHONDRIA
-            | CompartmentHintFlags::LYSOSOME
-            | CompartmentHintFlags::SYNAPTIC
-            | CompartmentHintFlags::METAZOAN_EXPLICIT;
-        (self.0 & MASK) != 0
+    pub(crate) const fn has_explicit_organelle_hint(self) -> bool {
+        (self.0 & (Self::MITOCHONDRIA | Self::CHLOROPLAST)) != 0
     }
 }
 
@@ -281,15 +272,6 @@ impl TaxonomicKingdom {
     #[must_use]
     pub(crate) const fn is_prokaryotic(self) -> bool {
         matches!(self, Self::Bacteria | Self::Archaea)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn forbids_chloroplast(self) -> bool {
-        matches!(
-            self,
-            Self::Metazoa | Self::Fungi | Self::Bacteria | Self::Archaea | Self::Virus
-        )
     }
 }
 

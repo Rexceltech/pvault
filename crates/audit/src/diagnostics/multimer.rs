@@ -98,15 +98,34 @@ pub(crate) fn emit_complex_pairing_diagnostic(
                 .with_remediation(remediation.clone()),
             );
         }
-        ComplexPairingDiagOutcome::PairedPass => {
-            sink.emit_pass_complex(AuditPassCode::MultimerSpeciesPairing);
-        }
+        // NEW-10: uncurated UniRef30 species-pairing PASS badge retired; raw `paired_species_count`
+        // telemetry remains intact on `ConstructAuditReportDto`.
+        ComplexPairingDiagOutcome::PairedPass => {}
+    }
+}
+
+/// Formats a cofactor label for diagnostic prose, appending verbatim `({k}/{N} PDB)` strictly when
+/// `1 <= k <= N && N >= 2` (`INV-4`). Never prints `0/N PDB`; leaves `CofactorAnnotationDto.label`
+/// as the pure CCD/motif token.
+fn format_cofactor_prose_label(
+    label: &str,
+    occ: Option<crate::chain_eval::holo_propagate::PdbHoloOccupancy>,
+) -> std::borrow::Cow<'_, str> {
+    if let Some(o) = occ
+        && o.is_displayable_ratio()
+    {
+        std::borrow::Cow::Owned(format!(
+            "{label} ({}/{} PDB)",
+            o.holo_entries, o.total_entries
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(label)
     }
 }
 
 #[derive(Default)]
 struct CofactorClassBucket<'a> {
-    verified_labels: Vec<&'a str>,
+    verified_labels: Vec<std::borrow::Cow<'a, str>>,
     candidate_labels: Vec<&'a str>,
     chain_ids: Vec<u32>,
     best_posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
@@ -155,9 +174,11 @@ impl<'a> CofactorClassBucket<'a> {
         verified_3d: bool,
         chain_ids: &[u32],
         posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+        occupancy: Option<crate::chain_eval::holo_propagate::PdbHoloOccupancy>,
     ) {
         if verified_3d {
-            self.verified_labels.push(label);
+            self.verified_labels
+                .push(format_cofactor_prose_label(label, occupancy));
         } else {
             self.candidate_labels.push(label);
         }
@@ -194,7 +215,7 @@ impl<'a> CofactorClassBucket<'a> {
 
 #[derive(Default)]
 struct ClassifiedCofactorBuckets<'a> {
-    fes_labels: Vec<&'a str>,
+    fes_labels: Vec<std::borrow::Cow<'a, str>>,
     fes_chain_ids: Vec<u32>,
     fes_posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
     fes_posterior_label: Option<&'a str>,
@@ -225,7 +246,10 @@ fn partition_cofactor_buckets(
         match ann.cofactor_class {
             CofactorClass::ProstheticMetalOrRedox => {
                 if is_o2_labile_fes_hint(&ann.label) {
-                    b.fes_labels.push(&ann.label);
+                    b.fes_labels.push(format_cofactor_prose_label(
+                        &ann.label,
+                        ann.pdb_holo_occupancy,
+                    ));
                     extend_unique_sorted_chain_ids(&mut b.fes_chain_ids, &ann.chain_ids);
                     select_stronger_cofactor_posterior(
                         &mut b.fes_posterior,
@@ -239,6 +263,7 @@ fn partition_cofactor_buckets(
                         ann.verified_3d,
                         &ann.chain_ids,
                         ann.bayesian_posterior,
+                        ann.pdb_holo_occupancy,
                     );
                 }
             }
@@ -248,6 +273,7 @@ fn partition_cofactor_buckets(
                     ann.verified_3d,
                     &ann.chain_ids,
                     ann.bayesian_posterior,
+                    ann.pdb_holo_occupancy,
                 );
             }
             CofactorClass::ReversibleCatalyticSubstrate => {
@@ -256,11 +282,17 @@ fn partition_cofactor_buckets(
                     ann.verified_3d,
                     &ann.chain_ids,
                     ann.bayesian_posterior,
+                    ann.pdb_holo_occupancy,
                 );
             }
             CofactorClass::SmallMoleculeLigandOrInhibitor => {
-                b.small_molecule
-                    .push(&ann.label, ann.verified_3d, &ann.chain_ids, None);
+                b.small_molecule.push(
+                    &ann.label,
+                    ann.verified_3d,
+                    &ann.chain_ids,
+                    None,
+                    ann.pdb_holo_occupancy,
+                );
             }
         }
     }

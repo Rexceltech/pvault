@@ -16,11 +16,7 @@ use super::frames::{
     is_unmodeled_or_low_complexity_p3d_template,
 };
 use crate::projection::AtomConstructProjection;
-use pvault_core::biophysics::{
-    ApoDonorShellGeometryGrade, BayesianDecisionTier, CofactorBayesianInput,
-    CofactorBayesianPosterior, DecisionCostProfile, ExperimentalApoEvidence,
-    PdbHoloHomologEvidence, fuse_cofactor_posterior,
-};
+use pvault_core::biophysics::{ApoDonorShellGeometryGrade, CofactorBayesianPosterior};
 use pvault_core::types::{
     CofactorClass, CofactorCode, ConstructSpan1, LIGAND_MIN_DIST_UNKNOWN, LigandContactEntry,
     P3dChainId, PfamObligateCofactor, RawLigandChemistryDesc, RawRefSeqSegment, Residue, SeqId,
@@ -42,10 +38,6 @@ const FES_HOMOLOG_MIN_PCT_ID: u8 = 50;
 const FES_HOMOLOG_MIN_COV_QUERY: u8 = 80;
 const COMPACT_METAL_SHELL_CB_MAX_SQ: f32 = 10.50 * 10.50;
 const ALKALINE_BURIAL_CA_RADIUS_SQ: f32 = 10.0 * 10.0;
-const BAYESIAN_HOLO_OCC_MIDPOINT: f64 = 0.0985;
-const BAYESIAN_APO_OCC_MIDPOINT: f64 = 1.0 - BAYESIAN_HOLO_OCC_MIDPOINT;
-const BAYESIAN_OCC_LOGISTIC_K: f64 = 3000.0;
-const BAYESIAN_OCC_LOGISTIC_CLAMP: f64 = 40.0;
 const CRYSTALLOGRAPHIC_BUFFER_SUGAR_CCD_CODES: [CofactorCode; 2] = [
     CofactorCode::from_ascii_const(b"FRU"),
     CofactorCode::from_ascii_const(b"TRE"),
@@ -55,11 +47,116 @@ const FES_3CYS_CODES: [CofactorCode; 2] = [
     CofactorCode::from_ascii_const(b"SF4"),
 ];
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// Verbatim experimental PDB holo occupancy `(k, N)` across mapped homologous experimental PDB
+/// entries (`INV-4`). Strictly 4 bytes (`Copy`, zero-allocation).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PdbHoloOccupancy {
+    pub(crate) holo_entries: u16,
+    pub(crate) total_entries: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<PdbHoloOccupancy>() == 4);
+
+impl PdbHoloOccupancy {
+    /// Returns `true` iff `1 <= k <= N` (well-formed non-zero occupancy observation).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_valid(self) -> bool {
+        self.holo_entries >= 1 && self.holo_entries <= self.total_entries
+    }
+
+    /// Strict display guard (`INV-4`): surfaces `"{label} ({k}/{N} PDB)"` in prose strictly when
+    /// `1 <= k <= N && N >= 2`, never printing `0/N PDB` or `1/1 PDB`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_displayable_ratio(self) -> bool {
+        self.holo_entries >= 1 && self.total_entries >= 2 && self.holo_entries <= self.total_entries
+    }
+
+    /// Overflow-free widened `u32` check for verbatim `k / N >= 10%` (admitting when `N < 10`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn meets_floor(self) -> bool {
+        consensus_occupancy_meets_floor(self.total_entries as usize, self.holo_entries as usize)
+    }
+
+    /// Strict commutative/associative exact-rational total order (`INV-4`):
+    /// valid (`1 <= k <= N`) beats invalid; among valid, higher exact rational `k / N` via
+    /// widened `u32` cross-multiplication (`k1 * N2` vs `k2 * N1`), tie-break larger `N`, then
+    /// larger `k`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_strictly_better_than(self, other: Self) -> bool {
+        match (self.is_valid(), other.is_valid()) {
+            (true, false) => true,
+            (false, _) => false,
+            (true, true) => {
+                let lhs = (self.holo_entries as u32) * (other.total_entries as u32);
+                let rhs = (other.holo_entries as u32) * (self.total_entries as u32);
+                lhs > rhs
+                    || (lhs == rhs
+                        && (self.total_entries > other.total_entries
+                            || (self.total_entries == other.total_entries
+                                && self.holo_entries > other.holo_entries)))
+            }
+        }
+    }
+}
+
+/// Permutation-invariant commutative/associative merge for [`PdbHoloOccupancy`] (`INV-4`).
+#[inline]
+#[must_use]
+pub(crate) const fn merge_pdb_holo_occupancy(
+    a: Option<PdbHoloOccupancy>,
+    b: Option<PdbHoloOccupancy>,
+) -> Option<PdbHoloOccupancy> {
+    match (a, b) {
+        (Some(oa), Some(ob)) => {
+            if ob.is_strictly_better_than(oa) {
+                Some(ob)
+            } else if oa.is_valid() {
+                Some(oa)
+            } else if ob.is_valid() {
+                Some(ob)
+            } else {
+                None
+            }
+        }
+        (Some(oa), None) => {
+            if oa.is_valid() {
+                Some(oa)
+            } else {
+                None
+            }
+        }
+        (None, Some(ob)) => {
+            if ob.is_valid() {
+                Some(ob)
+            } else {
+                None
+            }
+        }
+        (None, None) => None,
+    }
+}
+
+#[inline]
+const fn is_occupancy_strictly_better(
+    cand: Option<PdbHoloOccupancy>,
+    cur: Option<PdbHoloOccupancy>,
+) -> bool {
+    match (cand, cur) {
+        (Some(ob), Some(oa)) => ob.is_strictly_better_than(oa),
+        (Some(ob), None) => ob.is_valid(),
+        (None, _) => false,
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedHoloCofactor {
     pub(crate) code: CofactorCode,
     pub(crate) binding_span: Option<ConstructSpan1>,
-    pub(crate) bayesian_posterior: Option<CofactorBayesianPosterior>,
+    pub(crate) pdb_holo_occupancy: Option<PdbHoloOccupancy>,
 }
 
 #[inline]
@@ -100,14 +197,14 @@ const fn span_tiebreak_key(span: Option<ConstructSpan1>) -> (u8, u16, u16) {
 }
 
 fn merge_verified_entry_into(dst: &mut VerifiedHoloCofactor, cand: VerifiedHoloCofactor) {
-    let prefer = is_posterior_strictly_better(cand.bayesian_posterior, dst.bayesian_posterior)
-        || (dst.bayesian_posterior == cand.bayesian_posterior
+    let prefer = is_occupancy_strictly_better(cand.pdb_holo_occupancy, dst.pdb_holo_occupancy)
+        || (dst.pdb_holo_occupancy == cand.pdb_holo_occupancy
             && span_tiebreak_key(cand.binding_span) < span_tiebreak_key(dst.binding_span));
     if prefer {
         dst.binding_span = cand.binding_span;
     }
-    dst.bayesian_posterior =
-        merge_cofactor_bayesian_posterior(dst.bayesian_posterior, cand.bayesian_posterior);
+    dst.pdb_holo_occupancy =
+        merge_pdb_holo_occupancy(dst.pdb_holo_occupancy, cand.pdb_holo_occupancy);
 }
 
 pub(crate) fn upsert_verified_holo_cofactor_span(
@@ -1408,178 +1505,66 @@ pub(crate) struct PfamEbSpanPrior {
     cofactor: &'static PfamObligateCofactor,
 }
 
-#[inline]
-fn logistic_occ_weight(occ: f64, midpoint: f64) -> f64 {
-    let z = (BAYESIAN_OCC_LOGISTIC_K * (occ - midpoint))
-        .clamp(-BAYESIAN_OCC_LOGISTIC_CLAMP, BAYESIAN_OCC_LOGISTIC_CLAMP);
-    1.0 / (1.0 + (-z).exp())
-}
-
-fn lookup_pfam_eb_prior_for_code(
-    code: CofactorCode,
-    priors: &[PfamEbSpanPrior],
-    query_span: CanonicalDomainSpan,
-    has_canon_span: bool,
-) -> Option<f32> {
-    let target = canonical_group_from_ccd(code)?;
-    let max_pm = priors
-        .iter()
-        .filter(|e| {
-            e.canonical_span
-                .is_none_or(|sp| !has_canon_span || sp.overlaps(query_span))
-                && (canonical_cofactor_chemical_group(e.cofactor.label, e.cofactor.cofactor_class)
-                    == Some(target)
-                    || e.cofactor.label.split('/').any(|part| {
-                        let t = part.trim();
-                        !t.is_empty()
-                            && canonical_cofactor_chemical_group(t, e.cofactor.cofactor_class)
-                                == Some(target)
-                    }))
-        })
-        .map(|e| e.cofactor.posterior_permille)
-        .max()?;
-    Some((f32::from(max_pm) / 1000.0).clamp(0.0, 1.0))
-}
-
-struct BayesianHoloGate<'a> {
+struct HoloOccupancyGate<'a> {
     p3d_opt: Option<&'a StructureVaultReader>,
     query_span: CanonicalDomainSpan,
-    has_canonical_query_span: bool,
-    is_primary_apo_exp: bool,
-    pfam_eb_cofactors: &'a [PfamEbSpanPrior],
     consensus_cache: &'a mut AccessionHoloConsensusCache,
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "aligned and identical are bounded residue counts <= u16::MAX, exact in f32"
-)]
-fn projection_identity_pct(
-    proj: &AtomConstructProjection,
-    tpl: &[Residue],
-    construct: &[Residue],
-) -> f32 {
-    let (mut aligned, mut identical) = (0u32, 0u32);
-    for (a, &tr) in tpl.iter().enumerate() {
-        if let Some(q) = proj.atom_to_construct_usize(a)
-            && let Some(&qr) = construct.get(q)
-        {
-            aligned = aligned.saturating_add(1);
-            if qr == tr {
-                identical = identical.saturating_add(1);
-            }
-        }
-    }
-    if aligned == 0 {
-        0.0
-    } else {
-        (identical as f32) * 100.0 / (aligned as f32)
-    }
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    reason = "hit counts <= u16::MAX fit losslessly in f64; scaled identity lies in [0.0, 100.0]"
-)]
-fn evaluate_single_cofactor_bayesian_posterior(
-    donor_shell_geometry: ApoDonorShellGeometryGrade,
-    pfam_eb_prior: Option<f32>,
-    id_pct: f32,
-    holo_hits: u16,
-    total_entries: u16,
-    is_primary_apo_exp: bool,
-) -> (CofactorBayesianPosterior, u16, usize) {
-    let safe_id = if id_pct.is_finite() {
-        id_pct.clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let (h_cnt, a_cnt) = if total_entries == 0 {
-        (1u16, u16::from(is_primary_apo_exp))
-    } else {
-        (holo_hits.max(1), total_entries.saturating_sub(holo_hits))
-    };
-    let eff_total = usize::from(h_cnt).saturating_add(usize::from(a_cnt));
-    let (eff_h_id, eff_a_id) = if a_cnt == 0 {
-        (safe_id, 0.0_f32)
-    } else {
-        let tot_f = eff_total.max(1) as f64;
-        let w_h = logistic_occ_weight(f64::from(h_cnt) / tot_f, BAYESIAN_HOLO_OCC_MIDPOINT);
-        let w_a = logistic_occ_weight(f64::from(a_cnt) / tot_f, BAYESIAN_APO_OCC_MIDPOINT);
-        (
-            (f64::from(safe_id) * w_h.sqrt()) as f32,
-            (100.0 * w_a.sqrt()) as f32,
-        )
-    };
-    let post = fuse_cofactor_posterior(CofactorBayesianInput {
-        pfam_eb_prior,
-        donor_shell_geometry,
-        pdb_holo: PdbHoloHomologEvidence {
-            holo_hit_count: h_cnt,
-            max_seq_identity_pct: eff_h_id,
-        },
-        experimental_apo: ExperimentalApoEvidence {
-            apo_hit_count: a_cnt,
-            max_seq_identity_pct: eff_a_id,
-        },
-        cost_profile: DecisionCostProfile::LowCostInfoHint,
-    });
-    (post, h_cnt, eff_total)
-}
-
-fn apply_bayesian_and_cascade_eviction(
+/// Evaluates plain verbatim `k / N >= 10%` PDB holo occupancy (`INV-4`) with zero fake-Bayesian
+/// logistic calibration, retaining polynuclear Fe-S apo-crystal exemption, primary direct
+/// small-molecule ligand retention, and orphaned co-assisted cation cascade eviction.
+fn apply_occupancy_gate_and_cascade_eviction(
     sites: &[ResolvedLigandSite<'_>],
     accepted: &mut Vec<AcceptedSite>,
     validated_organic_indices: &[usize],
     env: &SiteEvalEnv<'_>,
-    gate: &mut BayesianHoloGate<'_>,
-) -> Vec<(CofactorCode, Option<CofactorBayesianPosterior>)> {
-    let mut best_grades: Vec<(CofactorCode, ApoDonorShellGeometryGrade)> = Vec::new();
+    gate: &mut HoloOccupancyGate<'_>,
+) -> Vec<(CofactorCode, Option<PdbHoloOccupancy>)> {
+    let mut unique_codes: Vec<CofactorCode> = Vec::new();
     for a in accepted.iter() {
-        if let Some(slot) = best_grades.iter_mut().find(|(c, _)| *c == a.code) {
-            if grade_rank(a.grade) > grade_rank(slot.1) {
-                slot.1 = a.grade;
-            }
-        } else {
-            best_grades.push((a.code, a.grade));
+        if !unique_codes.contains(&a.code) {
+            unique_codes.push(a.code);
         }
     }
-    let id_pct = projection_identity_pct(env.proj, env.template_residues, env.construct_residues);
-    let mut kept_posts: Vec<(CofactorCode, Option<CofactorBayesianPosterior>)> = Vec::new();
-    for &(code, grade) in &best_grades {
+    let mut kept_occ: Vec<(CofactorCode, Option<PdbHoloOccupancy>)> = Vec::new();
+    for code in unique_codes {
         if !env.is_propagated_template
             && code.classify_cofactor() == Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
         {
-            kept_posts.push((code, None));
+            kept_occ.push((code, None));
             continue;
         }
-        let prior = lookup_pfam_eb_prior_for_code(
-            code,
-            gate.pfam_eb_cofactors,
-            gate.query_span,
-            gate.has_canonical_query_span,
-        );
-        let (h_hits, raw_tot) = gate.p3d_opt.map_or((1u16, 1u16), |p3d| {
+        let (h_hits, raw_tot) = gate.p3d_opt.map_or((0u16, 0u16), |p3d| {
             gate.consensus_cache
                 .count_group_occupancy_for_span(p3d, gate.query_span, code)
         });
-        let (tot, apo_exp) = if code.is_polynuclear_fe_s_cluster() {
-            (h_hits, false)
+        if code.is_polynuclear_fe_s_cluster() {
+            let occ = (h_hits >= 1 && raw_tot >= h_hits).then_some(PdbHoloOccupancy {
+                holo_entries: h_hits,
+                total_entries: raw_tot,
+            });
+            kept_occ.push((code, occ));
+            continue;
+        }
+        let (k, n) = if !env.is_propagated_template && raw_tot > 0 {
+            let k = h_hits.max(1);
+            (k, raw_tot.max(k))
         } else {
-            (raw_tot, gate.is_primary_apo_exp)
+            (h_hits, raw_tot)
         };
-        let (post, h_cnt, eff_tot) =
-            evaluate_single_cofactor_bayesian_posterior(grade, prior, id_pct, h_hits, tot, apo_exp);
-        let direct_ok = !env.is_propagated_template
-            && consensus_occupancy_meets_floor(eff_tot, usize::from(h_cnt));
-        if post.tier != BayesianDecisionTier::ConfidentNegative || direct_ok {
-            kept_posts.push((code, Some(post)));
+        let raw_occ = PdbHoloOccupancy {
+            holo_entries: k,
+            total_entries: n,
+        };
+        if raw_occ.meets_floor() {
+            let occ = raw_occ.is_valid().then_some(raw_occ);
+            kept_occ.push((code, occ));
         }
     }
-    accepted.retain(|a| kept_posts.iter().any(|(c, _)| *c == a.code));
+    accepted.retain(|a| kept_occ.iter().any(|(c, _)| *c == a.code));
 
-    // INV-W2A-CRYSTAL-SALT-METAL-3: cascade Bayesian eviction to orphaned co-assisted cations.
+    // INV-W2A-CRYSTAL-SALT-METAL-3: cascade eviction to orphaned co-assisted cations.
     let surviving_organic_indices: Vec<usize> = validated_organic_indices
         .iter()
         .copied()
@@ -1600,8 +1585,8 @@ fn apply_bayesian_and_cascade_eviction(
                 )
             })
     });
-    kept_posts.retain(|(c, _)| accepted.iter().any(|a| a.code == *c));
-    kept_posts
+    kept_occ.retain(|(c, _)| accepted.iter().any(|a| a.code == *c));
+    kept_occ
 }
 
 fn validate_holo_chain_cofactors_filtered(
@@ -1610,7 +1595,7 @@ fn validate_holo_chain_cofactors_filtered(
     construct_residues: &[Residue],
     is_propagated_template: bool,
     filter: HoloValidationFilter<'_>,
-    bayesian_gate: Option<&mut BayesianHoloGate<'_>>,
+    occupancy_gate: Option<&mut HoloOccupancyGate<'_>>,
 ) -> ValidatedHoloCofactorResult {
     let mut out = ValidatedHoloCofactorResult {
         cofactor_pocket_mask: vec![false; construct_residues.len()],
@@ -1660,8 +1645,8 @@ fn validate_holo_chain_cofactors_filtered(
     if accepted.is_empty() {
         return out;
     }
-    let kept_posts = if let Some(gate) = bayesian_gate {
-        apply_bayesian_and_cascade_eviction(
+    let kept_occ = if let Some(gate) = occupancy_gate {
+        apply_occupancy_gate_and_cascade_eviction(
             &sites,
             &mut accepted,
             &validated_organic_indices,
@@ -1671,7 +1656,7 @@ fn validate_holo_chain_cofactors_filtered(
     } else {
         Vec::new()
     };
-    finalize_accepted_sites(holo_ctx, &sites, &accepted, &kept_posts, &env, &mut out);
+    finalize_accepted_sites(holo_ctx, &sites, &accepted, &kept_occ, &env, &mut out);
     out
 }
 
@@ -1729,7 +1714,7 @@ fn finalize_accepted_sites(
     holo_ctx: &PrecomputedCluster3d,
     sites: &[ResolvedLigandSite<'_>],
     accepted: &[AcceptedSite],
-    kept_posts: &[(CofactorCode, Option<CofactorBayesianPosterior>)],
+    kept_occ: &[(CofactorCode, Option<PdbHoloOccupancy>)],
     env: &SiteEvalEnv<'_>,
     out: &mut ValidatedHoloCofactorResult,
 ) {
@@ -1743,10 +1728,10 @@ fn finalize_accepted_sites(
         if !out.verified_cofactors.contains(&acc.code) {
             out.verified_cofactors.push(acc.code);
         }
-        let post = kept_posts
+        let occ = kept_occ
             .iter()
             .find(|(c, _)| *c == acc.code)
-            .and_then(|&(_, p)| p);
+            .and_then(|&(_, o)| o);
         let best_span = accepted
             .iter()
             .filter(|a| a.code == acc.code)
@@ -1765,7 +1750,7 @@ fn finalize_accepted_sites(
             VerifiedHoloCofactor {
                 code: acc.code,
                 binding_span: best_span,
-                bayesian_posterior: post,
+                pdb_holo_occupancy: occ,
             },
         );
         for &pos0 in sites[acc.site_idx].atoms.as_ref() {
@@ -2625,7 +2610,7 @@ fn accept_propagated_holo_candidate_with_consensus(
     construct_residues: &[Residue],
     is_primary_apo_exp: bool,
     filter: HoloValidationFilter<'_>,
-    mut bayesian_gate: Option<&mut BayesianHoloGate<'_>>,
+    mut occupancy_gate: Option<&mut HoloOccupancyGate<'_>>,
     seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
 ) -> Option<ValidatedHoloCofactorResult> {
     let prop = validate_holo_chain_cofactors_filtered(
@@ -2634,7 +2619,7 @@ fn accept_propagated_holo_candidate_with_consensus(
         construct_residues,
         true,
         filter,
-        bayesian_gate.as_deref_mut(),
+        occupancy_gate.as_deref_mut(),
     );
     if prop.verified_cofactors.is_empty() {
         return None;
@@ -2675,7 +2660,7 @@ fn accept_propagated_holo_candidate_with_consensus(
                 allowed_codes: Some(&replicated),
                 ..filter
             },
-            bayesian_gate,
+            occupancy_gate,
         );
         return (!filtered.verified_cofactors.is_empty()).then_some(filtered);
     }
@@ -2833,12 +2818,9 @@ fn evaluate_loaded_holo_candidate(
         env.pdom_ctx,
         consensus_cache,
     );
-    let mut gate = BayesianHoloGate {
+    let mut gate = HoloOccupancyGate {
         p3d_opt: Some(env.p3d),
         query_span: span.0,
-        has_canonical_query_span: span.1,
-        is_primary_apo_exp: env.is_primary_apo_exp,
-        pfam_eb_cofactors: &env.pdom_ctx.pfam_eb_cofactors,
         consensus_cache,
     };
     accept_propagated_holo_candidate_with_consensus(
@@ -2998,12 +2980,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             pdom_ctx,
             consensus_cache,
         );
-        let mut gate = BayesianHoloGate {
+        let mut gate = HoloOccupancyGate {
             p3d_opt,
             query_span: span.0,
-            has_canonical_query_span: span.1,
-            is_primary_apo_exp: false,
-            pfam_eb_cofactors: &pdom_ctx.pfam_eb_cofactors,
             consensus_cache,
         };
         validate_holo_chain_cofactors_filtered(
@@ -3425,6 +3404,7 @@ fn absorb_lower_provenance_group(
     min_prov: crate::dto::CofactorProvenance,
     dst_ids: &mut Vec<u32>,
     dst_post: &mut Option<CofactorBayesianPosterior>,
+    dst_occ: &mut Option<PdbHoloOccupancy>,
 ) {
     let mut ids = Vec::new();
     for e in cofactors.iter() {
@@ -3433,6 +3413,7 @@ fn absorb_lower_provenance_group(
         {
             ids.extend_from_slice(&e.chain_ids);
             *dst_post = merge_cofactor_bayesian_posterior(*dst_post, e.bayesian_posterior);
+            *dst_occ = merge_pdb_holo_occupancy(*dst_occ, e.pdb_holo_occupancy);
         }
     }
     merge_chain_ids_sorted(dst_ids, &ids);
@@ -3440,6 +3421,47 @@ fn absorb_lower_provenance_group(
         !(e.provenance < min_prov
             && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group))
     });
+}
+
+fn merge_into_existing_cofactor_annotation(
+    cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
+    idx: usize,
+    ann: &crate::dto::CofactorAnnotationDto,
+    group_opt: Option<CanonicalCofactorGroup>,
+) {
+    merge_chain_ids_sorted(&mut cofactors[idx].chain_ids, &ann.chain_ids);
+    cofactors[idx].bayesian_posterior = merge_cofactor_bayesian_posterior(
+        cofactors[idx].bayesian_posterior,
+        ann.bayesian_posterior,
+    );
+    cofactors[idx].pdb_holo_occupancy =
+        merge_pdb_holo_occupancy(cofactors[idx].pdb_holo_occupancy, ann.pdb_holo_occupancy);
+    if ann.provenance > cofactors[idx].provenance {
+        let up = ann.provenance;
+        cofactors[idx].provenance = up;
+        cofactors[idx].verified_3d = up.is_verified_3d();
+        if ann.binding_span.is_some() {
+            cofactors[idx].binding_span = ann.binding_span;
+        }
+        if let Some(group) = group_opt {
+            let (mut ids, mut post, mut occ) = (
+                Vec::new(),
+                cofactors[idx].bayesian_posterior,
+                cofactors[idx].pdb_holo_occupancy,
+            );
+            absorb_lower_provenance_group(cofactors, group, up, &mut ids, &mut post, &mut occ);
+            if let Some(e) = cofactors
+                .iter_mut()
+                .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
+            {
+                merge_chain_ids_sorted(&mut e.chain_ids, &ids);
+                e.bayesian_posterior = post;
+                e.pdb_holo_occupancy = occ;
+            }
+        }
+    } else if ann.provenance == cofactors[idx].provenance {
+        cofactors[idx].binding_span = merge_spans(cofactors[idx].binding_span, ann.binding_span);
+    }
 }
 
 pub(crate) fn upsert_cofactor_annotation_canonical(
@@ -3461,33 +3483,7 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
             }
     });
     if let Some(idx) = existing_idx {
-        merge_chain_ids_sorted(&mut cofactors[idx].chain_ids, &ann.chain_ids);
-        cofactors[idx].bayesian_posterior = merge_cofactor_bayesian_posterior(
-            cofactors[idx].bayesian_posterior,
-            ann.bayesian_posterior,
-        );
-        if ann.provenance > cofactors[idx].provenance {
-            let up = ann.provenance;
-            cofactors[idx].provenance = up;
-            cofactors[idx].verified_3d = up.is_verified_3d();
-            if ann.binding_span.is_some() {
-                cofactors[idx].binding_span = ann.binding_span;
-            }
-            if let Some(group) = group_opt {
-                let (mut ids, mut post) = (Vec::new(), cofactors[idx].bayesian_posterior);
-                absorb_lower_provenance_group(cofactors, group, up, &mut ids, &mut post);
-                if let Some(e) = cofactors
-                    .iter_mut()
-                    .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
-                {
-                    merge_chain_ids_sorted(&mut e.chain_ids, &ids);
-                    e.bayesian_posterior = post;
-                }
-            }
-        } else if ann.provenance == cofactors[idx].provenance {
-            cofactors[idx].binding_span =
-                merge_spans(cofactors[idx].binding_span, ann.binding_span);
-        }
+        merge_into_existing_cofactor_annotation(cofactors, idx, &ann, group_opt);
         return;
     }
     let Some(group) = group_opt else {
@@ -3502,6 +3498,8 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
             merge_chain_ids_sorted(&mut e.chain_ids, &ann.chain_ids);
             e.bayesian_posterior =
                 merge_cofactor_bayesian_posterior(e.bayesian_posterior, ann.bayesian_posterior);
+            e.pdb_holo_occupancy =
+                merge_pdb_holo_occupancy(e.pdb_holo_occupancy, ann.pdb_holo_occupancy);
             had_higher = true;
         }
     }
@@ -3514,6 +3512,7 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
         ann.provenance,
         &mut ann.chain_ids,
         &mut ann.bayesian_posterior,
+        &mut ann.pdb_holo_occupancy,
     );
     if ann.provenance != crate::dto::CofactorProvenance::PdbHolo
         && let Some(ex) = cofactors.iter_mut().find(|e| {
@@ -3522,15 +3521,18 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
         })
     {
         let post = merge_cofactor_bayesian_posterior(ex.bayesian_posterior, ann.bayesian_posterior);
+        let occ = merge_pdb_holo_occupancy(ex.pdb_holo_occupancy, ann.pdb_holo_occupancy);
         if (ann.label.len(), ann.label.as_str()) < (ex.label.len(), ex.label.as_str()) {
             merge_chain_ids_sorted(&mut ann.chain_ids, &ex.chain_ids);
             ann.binding_span = merge_spans(ann.binding_span, ex.binding_span);
             ann.bayesian_posterior = post;
+            ann.pdb_holo_occupancy = occ;
             *ex = ann;
         } else {
             merge_chain_ids_sorted(&mut ex.chain_ids, &ann.chain_ids);
             ex.binding_span = merge_spans(ex.binding_span, ann.binding_span);
             ex.bayesian_posterior = post;
+            ex.pdb_holo_occupancy = occ;
         }
         return;
     }
@@ -3545,7 +3547,7 @@ pub(crate) fn annotation_from_verified_3d_code(
     annotation_from_verified_3d_entry(VerifiedHoloCofactor {
         code,
         binding_span: None,
-        bayesian_posterior: None,
+        pdb_holo_occupancy: None,
     })
 }
 
@@ -3563,7 +3565,8 @@ pub(crate) fn annotation_from_verified_3d_entry(
         verified_3d: provenance.is_verified_3d(),
         binding_span: entry.binding_span,
         chain_ids: Vec::new(),
-        bayesian_posterior: entry.bayesian_posterior,
+        bayesian_posterior: None,
+        pdb_holo_occupancy: entry.pdb_holo_occupancy,
     })
 }
 
@@ -3581,5 +3584,6 @@ pub(crate) fn annotation_from_cofactor_hint(
         binding_span: None,
         chain_ids: Vec::new(),
         bayesian_posterior: None,
+        pdb_holo_occupancy: None,
     }
 }

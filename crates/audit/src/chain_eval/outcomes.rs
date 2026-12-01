@@ -85,11 +85,7 @@ pub(crate) enum Structural3dRegime {
     #[default]
     UnmodeledNo3d,
     AllDisordered3d,
-    SeveredGlobularCore {
-        coverage_pct: u8,
-        broken_contacts: u16,
-        total_contacts: u16,
-    },
+    SeveredGlobularCore,
     IntactFolded3d {
         folded_surface_residues: u16,
         authority: crate::crop_3d::GlobularFoldAuthority,
@@ -97,7 +93,11 @@ pub(crate) enum Structural3dRegime {
 }
 
 impl Structural3dRegime {
-    /// Derives [`Self`] once from Stage-3 surface audit, DOMAK completeness, and fold authority.
+    /// Derives [`Self`] once from Stage-3 surface audit, domain completeness, and fold authority.
+    ///
+    /// Checks `domain_completeness.is_truncated()` **strictly before** `!has_surface_audit` so
+    /// apo/no-3D `.pdom`-truncated constructs still resolve to [`Self::SeveredGlobularCore`]
+    /// rather than [`Self::UnmodeledNo3d`].
     #[must_use]
     pub(crate) const fn resolve(
         has_surface_audit: bool,
@@ -105,20 +105,11 @@ impl Structural3dRegime {
         domain_completeness: DomainCompleteness,
         fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
     ) -> Self {
+        if domain_completeness.is_truncated() {
+            return Self::SeveredGlobularCore;
+        }
         if !has_surface_audit {
             return Self::UnmodeledNo3d;
-        }
-        if let DomainCompleteness::TruncatedFold {
-            broken_native_contacts,
-            native_intra_contacts,
-            aligned_domain_cov_pct,
-        } = domain_completeness
-        {
-            return Self::SeveredGlobularCore {
-                coverage_pct: aligned_domain_cov_pct,
-                broken_contacts: broken_native_contacts,
-                total_contacts: native_intra_contacts,
-            };
         }
         let authority = match fold_authority {
             Some(a) => a,
@@ -154,7 +145,7 @@ impl Structural3dRegime {
     #[inline]
     #[must_use]
     pub(crate) const fn is_severed_globular_core(self) -> bool {
-        matches!(self, Self::SeveredGlobularCore { .. })
+        matches!(self, Self::SeveredGlobularCore)
     }
 }
 
@@ -408,20 +399,47 @@ pub(crate) enum ShallowCladeReason {
 const _: () = assert!(core::mem::size_of::<ShallowCladeReason>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<ShallowCladeReason>>() == 1);
 
-/// Closed outcome for 3D DOMAK native intra-domain contact completeness (`INV-W3-1`, `INV-W4A-6`).
+/// Closed 8-byte domain completeness ADT (`INV-W3-1`, `INV-2`).
+///
+/// Primary authority is Phase 0B `PVDOM23` canonical Pfam length bounds (`TruncatedPdom`),
+/// complemented by an interior DSSP secondary-structure deletion check (`InteriorSseDeletion`)
+/// and a strictly monotonic DOMAK-partitioned template coverage fallback (`TruncatedTemplateFallback`)
+/// strictly when `.pdom` canonical bounds are absent.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DomainCompleteness {
     Complete,
-    TruncatedFold {
-        broken_native_contacts: u16,
-        native_intra_contacts: u16,
-        aligned_domain_cov_pct: u8,
+    TruncatedPdom {
+        mapped_aa: u16,
+        family_p10_aa: u16,
+        family_p50_aa: u16,
+    },
+    InteriorSseDeletion {
+        deleted_ss_aa: u16,
+        deleted_run_aa: u16,
+    },
+    TruncatedTemplateFallback {
+        retained_aa: u16,
+        domain_aa: u16,
     },
     #[default]
     NotApplicable,
 }
 
 const _: () = assert!(core::mem::size_of::<DomainCompleteness>() <= 8);
+
+impl DomainCompleteness {
+    /// Returns `true` iff any truncation/deletion regime was detected.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_truncated(self) -> bool {
+        matches!(
+            self,
+            Self::TruncatedPdom { .. }
+                | Self::InteriorSseDeletion { .. }
+                | Self::TruncatedTemplateFallback { .. }
+        )
+    }
+}
 
 /// Proof token attesting that clade evolutionary depth meets the uniform floor
 /// (`neff.is_finite() && neff >= CLADE_MIN_NEFF (5.0) && sampled_rows >= 5`) required before

@@ -15,9 +15,8 @@ mod biolip2;
 mod pfam_cofactors;
 pub use self::biolip2::{
     BIOLIP2_ARTIFACT_CODES, BIOLIP2_BIOLOGICAL_RESCUE_CODES, COVALENT_GLYCAN_CCD_CODES,
-    COVALENT_PTM_CCD_CODES, CcdChemicalRole, CofactorClass, ENDOGENOUS_SUBSTRATE_CCD_CODES,
-    POLYMER_TERMINAL_CAP_CCD_CODES, STANDARD_AND_D_AA_CCD_CODES, WATER_AND_UNKNOWN_CCD_CODES,
-    classify_cofactor_hint,
+    CcdChemicalRole, CofactorClass, ENDOGENOUS_SUBSTRATE_CCD_CODES, POLYMER_TERMINAL_CAP_CCD_CODES,
+    STANDARD_AND_D_AA_CCD_CODES, WATER_AND_UNKNOWN_CCD_CODES, classify_cofactor_hint,
 };
 pub use self::pfam_cofactors::{
     CofactorEvidenceClass, PFAM_CYTOCHROME_C_FAMILIES, PFAM_OBLIGATE_COFACTOR_FAMILIES,
@@ -655,14 +654,6 @@ impl CofactorCode {
         STANDARD_AND_D_AA_CCD_CODES.binary_search(self).is_ok()
     }
 
-    /// Returns `true` if this component code is a canonical covalent polymer PTM or autocatalytic
-    /// chromophore (`CRO`, `M3L`, `SME`, `SEP`, `TPO`, `PTR`, `KCX`, etc.; `INV-AUDIT-ADT-TRUST-8`).
-    #[inline]
-    #[must_use]
-    pub fn is_covalent_polymer_ptm(&self) -> bool {
-        COVALENT_PTM_CCD_CODES.binary_search(self).is_ok()
-    }
-
     /// Classifies this component code into its closed 1-byte [`CcdChemicalRole`]
     /// (`INV-AUDIT-ADT-TRUST-8`), serving as the single source of truth for
     /// [`Self::is_non_biological_hetatm`], [`Self::from_hetatm_comp_id`], and
@@ -676,8 +667,6 @@ impl CofactorCode {
             CcdChemicalRole::PolymerTerminalCap
         } else if self.is_standard_or_d_amino_acid() {
             CcdChemicalRole::StandardOrDPolymerMonomer
-        } else if self.is_covalent_polymer_ptm() {
-            CcdChemicalRole::ModifiedPolymerResiduePtm
         } else if self.is_biological_cofactor_or_substrate() {
             CcdChemicalRole::BiologicalCofactor
         } else {

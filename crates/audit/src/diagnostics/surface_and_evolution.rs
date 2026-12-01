@@ -54,28 +54,53 @@ fn append_truncated_globular_domain_diagnostic(
     domain_completeness: DomainCompleteness,
     out: &mut DiagnosticSink,
 ) {
-    if let DomainCompleteness::TruncatedFold {
-        broken_native_contacts,
-        native_intra_contacts,
-        aligned_domain_cov_pct,
-    } = domain_completeness
-    {
-        out.emit_issue(
-            AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                None,
-                AuditIssueCode::TruncatedGlobularDomain,
+    let msg = match domain_completeness {
+        DomainCompleteness::TruncatedPdom {
+            mapped_aa,
+            family_p10_aa,
+            family_p50_aa,
+        } => {
+            let pct_p50 = (u32::from(mapped_aa) * 100) / u32::from(family_p50_aa.max(1));
+            if mapped_aa < family_p10_aa {
                 format!(
-                    "Construct truncates a contiguous 3D globular domain ({aligned_domain_cov_pct}% domain coverage, severing {broken_native_contacts}/{native_intra_contacts} native Cα <= 8.0 Å intra-domain core contacts; Siddiqui & Barton 1995 DOMAK SV < 50.0)."
-                ),
+                    "Construct truncates a canonical Pfam globular domain ({mapped_aa} aa retained; below canonical family p10 = {family_p10_aa} aa and {pct_p50}% of family median p50 = {family_p50_aa} aa)."
+                )
+            } else {
+                format!(
+                    "Construct truncates a canonical Pfam globular domain ({mapped_aa} aa retained; {pct_p50}% of canonical family median p50 = {family_p50_aa} aa, family p10 = {family_p10_aa} aa)."
+                )
+            }
+        }
+        DomainCompleteness::InteriorSseDeletion {
+            deleted_ss_aa,
+            deleted_run_aa,
+        } => format!(
+            "Construct deletes an interior 3D secondary-structure core element ({deleted_run_aa} aa excised containing {deleted_ss_aa} DSSP Helix/Sheet residues flanked by retained globular core on both sides)."
+        ),
+        DomainCompleteness::TruncatedTemplateFallback {
+            retained_aa,
+            domain_aa,
+        } => {
+            let cov_pct = (u32::from(retained_aa) * 100) / u32::from(domain_aa.max(1));
+            format!(
+                "Construct truncates a contiguous 3D globular domain ({retained_aa}/{domain_aa} globular residues retained, {cov_pct}% domain coverage < 75% on unannotated template)."
             )
-            .with_remediation(
-                "Extend construct termini to encompass the full intact globular domain boundary rather than bisecting its hydrophobic core.",
-            ),
-        );
-    }
+        }
+        DomainCompleteness::Complete | DomainCompleteness::NotApplicable => return,
+    };
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::SurfaceAndDisulfide,
+            None,
+            AuditIssueCode::TruncatedGlobularDomain,
+            msg,
+        )
+        .with_remediation(
+            "Extend construct termini (or restore excised core secondary-structure elements) to encompass the full intact globular domain boundary rather than bisecting its hydrophobic core.",
+        ),
+    );
 }
 
 pub(super) fn append_chain_surface_and_cys_diagnostics(
@@ -483,13 +508,35 @@ fn describe_monomeric_cys_guard_reasons(
     }
 }
 
+struct ExposedCysCopyCtx<'a> {
+    counts: SurfaceCysCounts,
+    preview_clause: &'a str,
+    metal_clause: &'a str,
+    template_scope: &'a str,
+    intent: ConstructCompartmentIntent,
+}
+
+fn single_template_cys_scope(chain: &ChainViabilityDto) -> String {
+    if let Some(surf) = chain.surface_audit.as_ref()
+        && surf.projected_domains.len() <= 1
+        && let Some(acc) = surf.template_accession.as_deref()
+    {
+        let trimmed = acc.trim();
+        if !trimmed.is_empty() {
+            return format!("in template {trimmed}");
+        }
+    }
+    "in 3D structure".to_owned()
+}
+
 fn format_protected_only_exposed_cys_copy(
     protected: &[ProtectedMonomericSecretedCys],
     protected_positions: &[ConstructPos1],
-    counts: SurfaceCysCounts,
-    metal_clause: &str,
-    intent: ConstructCompartmentIntent,
+    ctx: &ExposedCysCopyCtx<'_>,
 ) -> (AuditIssueSeverity, String, String) {
+    let counts = ctx.counts;
+    let metal_clause = ctx.metal_clause;
+    let template_scope = ctx.template_scope;
     let protected_preview = format_pos_list_preview(protected_positions);
     let truncated_overflow = counts
         .exposed_free_total
@@ -505,7 +552,7 @@ fn format_protected_only_exposed_cys_copy(
         .iter()
         .all(|p| p.reason == MonomericSecretedCysGuardReason::IgGCoreHingeSingleCopy);
     if all_single_copy_hinge {
-        let sev = if intent == ConstructCompartmentIntent::Secreted {
+        let sev = if ctx.intent == ConstructCompartmentIntent::Secreted {
             AuditIssueSeverity::Warning
         } else {
             AuditIssueSeverity::Info
@@ -513,7 +560,7 @@ fn format_protected_only_exposed_cys_copy(
         return (
             sev,
             format!(
-                "{} unpaired solvent-exposed IgG heavy-chain core-hinge C-x(2)-C cysteine(s) detected in single-copy stoichiometry [{protected_preview}]{overflow_note} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys); these cysteines normally form HC-HC inter-chain disulfides in the physiological H2L2 tetramer.",
+                "{} unpaired solvent-exposed IgG heavy-chain core-hinge C-x(2)-C cysteine(s) detected {template_scope} in single-copy stoichiometry [{protected_preview}]{overflow_note} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys); these cysteines normally form HC-HC inter-chain disulfides in the physiological H2L2 tetramer.",
                 counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
             ),
             "Submit full native IgG H2L2 stoichiometry (2x heavy chain + 2x light chain) to audit physiological HC-HC hinge disulfide pairing rather than mutating native hinge cysteines to Ser/Ala.".to_owned(),
@@ -523,7 +570,7 @@ fn format_protected_only_exposed_cys_copy(
     (
         AuditIssueSeverity::Info,
         format!(
-            "{} solvent-exposed {reason_desc} cysteine(s) detected on a monomeric 3D template [{protected_preview}]{overflow_note} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys); interchain disulfide partners or flexible loop conformations are unmodeled on a single-chain template.",
+            "{} solvent-exposed {reason_desc} cysteine(s) detected {template_scope} on a monomeric 3D template [{protected_preview}]{overflow_note} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys); interchain disulfide partners or flexible loop conformations are unmodeled on a single-chain template.",
             counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
         ),
         "Verify native interchain disulfide pairing (e.g., IgG hinge / CH1-CL quaternary complex) or flexible loop geometry via a multimeric structure model and non-reducing LC-MS; do not mutate protected monomeric Ig-constant, hinge, or low-pLDDT loop cysteines.".to_owned(),
@@ -534,11 +581,13 @@ fn format_mixed_exposed_cys_copy(
     protected: &[ProtectedMonomericSecretedCys],
     protected_positions: &[ConstructPos1],
     non_protected_visible: &[&pvault_3d::ExposedFreeCysDto],
-    counts: SurfaceCysCounts,
-    preview_clause: &str,
-    metal_clause: &str,
-    intent: ConstructCompartmentIntent,
+    ctx: &ExposedCysCopyCtx<'_>,
 ) -> (AuditIssueSeverity, String, String) {
+    let counts = ctx.counts;
+    let preview_clause = ctx.preview_clause;
+    let metal_clause = ctx.metal_clause;
+    let template_scope = ctx.template_scope;
+    let intent = ctx.intent;
     let protected_preview = format_pos_list_preview(protected_positions);
     let non_protected_count = counts
         .exposed_free_total
@@ -570,7 +619,7 @@ fn format_mixed_exposed_cys_copy(
         return (
             sev,
             format!(
-                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} native IgG core-hinge C-x(2)-C Cys [{protected_preview}] unpaired in single-copy stoichiometry plus {non_protected_count} non-hinge free Cys; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
+                "{} unpaired solvent-exposed free-thiol cysteine(s) detected {template_scope}{preview_clause} (HSE-up <= 12; {} native IgG core-hinge C-x(2)-C Cys [{protected_preview}] unpaired in single-copy stoichiometry plus {non_protected_count} non-hinge free Cys; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
                 counts.exposed_free_total,
                 protected_positions.len(),
                 counts.disulfide_pairs_total,
@@ -594,7 +643,7 @@ fn format_mixed_exposed_cys_copy(
     (
         sev,
         format!(
-            "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} protected monomeric {reason_desc} Cys [{protected_preview}] plus {non_protected_count} verified non-protected free Cys; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
+            "{} unpaired solvent-exposed free-thiol cysteine(s) detected {template_scope}{preview_clause} (HSE-up <= 12; {} protected monomeric {reason_desc} Cys [{protected_preview}] plus {non_protected_count} verified non-protected free Cys; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
             counts.exposed_free_total,
             protected_positions.len(),
             counts.disulfide_pairs_total,
@@ -626,6 +675,14 @@ fn append_exposed_free_cys_diagnostic(
     } else {
         String::new()
     };
+    let template_scope = single_template_cys_scope(chain);
+    let copy_ctx = ExposedCysCopyCtx {
+        counts,
+        preview_clause: &preview_clause,
+        metal_clause: &metal_clause,
+        template_scope: &template_scope,
+        intent,
+    };
     let protected_positions: Vec<ConstructPos1> = protected_monomeric_secreted_cys
         .iter()
         .map(|p| p.pos)
@@ -640,25 +697,20 @@ fn append_exposed_free_cys_diagnostic(
         format_protected_only_exposed_cys_copy(
             protected_monomeric_secreted_cys,
             &protected_positions,
-            counts,
-            &metal_clause,
-            intent,
+            &copy_ctx,
         )
     } else if !protected_monomeric_secreted_cys.is_empty() {
         format_mixed_exposed_cys_copy(
             protected_monomeric_secreted_cys,
             &protected_positions,
             &non_protected_visible,
-            counts,
-            &preview_clause,
-            &metal_clause,
-            intent,
+            &copy_ctx,
         )
     } else if intent == ConstructCompartmentIntent::Secreted {
         (
             AuditIssueSeverity::Warning,
             format!(
-                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
+                "{} unpaired solvent-exposed free-thiol cysteine(s) detected {template_scope}{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
                 counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
             ),
             "Mutate exposed unpaired free Cys to Ser/Ala to prevent intermolecular disulfide scrambling in the secretory pathway.".to_owned(),
@@ -667,7 +719,7 @@ fn append_exposed_free_cys_diagnostic(
         (
             AuditIssueSeverity::Info,
             format!(
-                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
+                "{} unpaired solvent-exposed free-thiol cysteine(s) detected {template_scope}{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
                 counts.exposed_free_total, counts.disulfide_pairs_total, counts.buried_free
             ),
             "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene during purification and storage."
@@ -1120,10 +1172,7 @@ fn append_evaluated_clade_diagnostics(
             ..
         }
     );
-    let fold_truncated = matches!(
-        slice.domain_completeness,
-        DomainCompleteness::TruncatedFold { .. }
-    );
+    let fold_truncated = slice.domain_completeness.is_truncated();
     let target_core_len = chain
         .cleavage_profile
         .as_ref()

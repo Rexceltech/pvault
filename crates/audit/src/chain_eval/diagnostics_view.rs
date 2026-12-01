@@ -10,11 +10,10 @@ use super::outcomes::{
     LinkerEvalOutcome, SurfaceCysEval, UnmodeledSecretedCysGuard, materialize_construct_rescue_dto,
 };
 use crate::ChainEvaluatedSummary;
-use crate::diagnostics::complex_buffer::CovalentHeteromerEvidence;
 use crate::diagnostics::{
-    AuditedSlice, ChainBufferEmitSlice, ChainTwoSliceDiagnostics, DiagnosticSink,
-    OneDDiagnosticsContext, SliceKind, SpCleavedCysAdjustment, emit_slice_diagnostics,
-    is_cytosolic_n_degron_skipped, resolve_active_idr_window,
+    AuditedSlice, ChainTwoSliceDiagnostics, DiagnosticSink, OneDDiagnosticsContext, SliceKind,
+    SpCleavedCysAdjustment, emit_slice_diagnostics, is_cytosolic_n_degron_skipped,
+    resolve_active_idr_window,
 };
 use crate::dto::{ChainSurfaceAuditDto, ChainViabilityDto};
 use crate::multimer::count_oxidizing_3d_disulfides;
@@ -269,7 +268,6 @@ fn build_one_d_diagnostics_context(
             poly_gln_span: poly_gln_amyloid_span,
             aromatic_run_span: aromatic_homopolymer_span,
         },
-        complex_buffer_directive: None,
     }
 }
 
@@ -1167,18 +1165,8 @@ fn build_initial_chain_viability_dto(
 }
 
 fn build_chain_evaluated_summary(parts: &ChainViabilityBuildParts<'_>) -> ChainEvaluatedSummary {
-    let chain = parts.input.expressed_chain;
     let chain_id = u32::try_from(parts.input.idx + 1).unwrap_or(1);
     let surf = parts.stage3.structural_model.surface_audit.as_ref();
-    let covalent_heteromer = CovalentHeteromerEvidence::from_stage_data(
-        chain.residues.len(),
-        parts.bio.cys_count,
-        &parts.domains,
-        parts.annotations.family_name.as_deref(),
-        parts.biology,
-        surf,
-        &parts.stage3.pross_outcome,
-    );
     let (primary_template_source, primary_template_accession) = surf.map_or((None, None), |s| {
         (s.template_source, s.template_accession.clone())
     });
@@ -1191,13 +1179,11 @@ fn build_chain_evaluated_summary(parts: &ChainViabilityBuildParts<'_>) -> ChainE
         primary_template_accession,
         buffer_audit: Some(parts.buffer_audit),
         cropped_buffer_audit: parts.cropped_buffer_audit,
-        raw_buffer_slice: ChainBufferEmitSlice::default(),
-        cropped_buffer_slice: None,
-        has_truncated_globular_domain: matches!(
-            parts.stage3.structural_model.domain_completeness,
-            super::DomainCompleteness::TruncatedFold { .. }
-        ),
-        covalent_heteromer,
+        has_truncated_globular_domain: parts
+            .stage3
+            .structural_model
+            .domain_completeness
+            .is_truncated(),
         compartment_hints: parts.annotations.compartment_hints.clone(),
         oxidizing_3d_disulfides: count_oxidizing_3d_disulfides(surf),
         cofactors: parts.cofactors.clone(),
@@ -1236,7 +1222,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         evaluate_cytosolic_protein_sol_for_mature_slice(mature_view, input.query.policy());
     // Materialize Stage 3->4 `ChainEvaluatedSummary` directly from frozen Stage 1/2/3 producer
     // state BEFORE moving fields into the wire `ChainViabilityDto` (`INV-W4-3`).
-    let mut summary = build_chain_evaluated_summary(&parts);
+    let summary = build_chain_evaluated_summary(&parts);
     let mut dto = build_initial_chain_viability_dto(
         &mut parts,
         boundary_cap_audit,
@@ -1244,7 +1230,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         liability_motif_strings,
         nglyc_sites,
     );
-    let (diags, cropped_buffer_slice) = attach_variants_and_finalize_diagnostics(
+    let diags = attach_variants_and_finalize_diagnostics(
         &mut dto,
         expressed_poly,
         &parts,
@@ -1253,12 +1239,6 @@ pub(super) fn assemble_and_finalize_chain_viability(
         nglyc_sites,
         raw_membrane_n_term_topology,
     );
-    summary.raw_buffer_slice = ChainBufferEmitSlice {
-        buffer_audit: dto.buffer_audit,
-        gravy: dto.gravy,
-        protein_sol_score: dto.protein_sol_score,
-    };
-    summary.cropped_buffer_slice = cropped_buffer_slice;
     (dto, summary, diags)
 }
 
@@ -2212,7 +2192,7 @@ fn emit_raw_slice_for_chain(
             pyrrolysine_positions: &raw_pyl,
             quaternary_interface_mask: inputs.iface_mask_ref,
             bayesian_evidence: inputs.parts.bayesian_evidence,
-            organelle_outcome: inputs.parts.organelle_outcome,
+            organelle_audit: &inputs.parts.organelle_audit,
             clade_outcome: &inputs.parts.stage2.clade_outcome,
             fitness_outcome: &inputs.parts.stage2.fitness_outcome,
             surface_cys_eval: inputs.raw_surface_cys_eval,
@@ -2230,7 +2210,7 @@ fn attach_variants_and_finalize_diagnostics(
     dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
     nglyc_sites: &[ClassifiedNglycSite],
     raw_membrane_n_term_topology: MembraneNTermTopology,
-) -> (ChainTwoSliceDiagnostics, Option<ChainBufferEmitSlice>) {
+) -> ChainTwoSliceDiagnostics {
     let model = &parts.stage3.structural_model;
     let cropped_core_surface = merge_raw_tail_cysteines_and_snapshot_core(
         &mut chain_dto.surface_audit,
@@ -2261,7 +2241,7 @@ fn attach_variants_and_finalize_diagnostics(
         pocket_mask_ref,
         &monomeric_protected_cys,
     ) else {
-        return (ChainTwoSliceDiagnostics::default(), None);
+        return ChainTwoSliceDiagnostics::default();
     };
     chain_dto.recommended_variants = resolved.recommended_variants;
     apply_raw_dto_protein_sol_and_ndegron_gates(
@@ -2292,32 +2272,28 @@ fn attach_variants_and_finalize_diagnostics(
         },
         &mut sp_calibrator,
     );
-    let (full_post_crop, cropped_buffer_slice, has_post_crop) =
-        match build_cropped_core_chain_diagnostics(
-            chain_dto,
-            cropped_core_surface.as_ref(),
-            parts,
-            &resolved.crop_decision,
-            CroppedCoreAuxInputs {
-                dssp_boundary_ctx,
-                nglyc_sites,
-                raw_membrane_n_term_topology,
-                raw_has_native_leading_sp: resolved.has_native_leading_sp,
-                sp_calibrator: &mut sp_calibrator,
-            },
-        ) {
-            Some((sink, buf_slice)) => (sink, Some(buf_slice), true),
-            None => (DiagnosticSink::new(), None, false),
-        };
-    chain_dto.status = raw_sink.preflight_status();
-    (
-        ChainTwoSliceDiagnostics {
-            raw: raw_sink,
-            full_post_crop,
-            has_post_crop,
+    let (full_post_crop, has_post_crop) = match build_cropped_core_chain_diagnostics(
+        chain_dto,
+        cropped_core_surface.as_ref(),
+        parts,
+        &resolved.crop_decision,
+        CroppedCoreAuxInputs {
+            dssp_boundary_ctx,
+            nglyc_sites,
+            raw_membrane_n_term_topology,
+            raw_has_native_leading_sp: resolved.has_native_leading_sp,
+            sp_calibrator: &mut sp_calibrator,
         },
-        cropped_buffer_slice,
-    )
+    ) {
+        Some(sink) => (sink, true),
+        None => (DiagnosticSink::new(), false),
+    };
+    chain_dto.status = raw_sink.preflight_status();
+    ChainTwoSliceDiagnostics {
+        raw: raw_sink,
+        full_post_crop,
+        has_post_crop,
+    }
 }
 
 fn collect_special_residue_positions(
@@ -2428,7 +2404,7 @@ struct SliceEmissionSpec<'a> {
     pyrrolysine_positions: &'a [ConstructPos1],
     quaternary_interface_mask: FrameMaskRef<'a, Construct>,
     bayesian_evidence: super::ChainBayesianEvidence,
-    organelle_outcome: super::OrganelleTargetingOutcome,
+    organelle_audit: &'a super::OrganelleTargetingAudit,
     clade_outcome: &'a super::outcomes::CladeEvalOutcome,
     fitness_outcome: &'a super::outcomes::FitnessEvalOutcome,
     surface_cys_eval: &'a SurfaceCysEval,
@@ -2474,7 +2450,7 @@ fn emit_slice_for_parts(
         pyrrolysine_positions: spec.pyrrolysine_positions,
         quaternary_interface_mask: spec.quaternary_interface_mask,
         bayesian_evidence: spec.bayesian_evidence,
-        organelle_outcome: spec.organelle_outcome,
+        organelle_audit: spec.organelle_audit,
         clade_outcome: spec.clade_outcome,
         fitness_outcome: spec.fitness_outcome,
         pross_outcome: &parts.stage3.pross_outcome,
@@ -2816,7 +2792,7 @@ fn build_cropped_core_chain_diagnostics(
     parts: &ChainViabilityBuildParts<'_>,
     crop_decision: &super::CropDecision,
     mut aux: CroppedCoreAuxInputs<'_, '_, '_>,
-) -> Option<(DiagnosticSink, ChainBufferEmitSlice)> {
+) -> Option<DiagnosticSink> {
     let prep = prepare_cropped_slice_data(
         chain_dto,
         cropped_core_surface,
@@ -2865,6 +2841,12 @@ fn build_cropped_core_chain_diagnostics(
         prep.rec_span,
         prep.cropped_view.tm_helices,
     );
+    let cropped_organelle = parts.organelle_audit.for_cropped_span(
+        expressed_poly.residues(),
+        prep.rec_span,
+        parts.input.query.intent,
+        parts.input.query.policy().effective_host,
+    );
     let spec = SliceEmissionSpec {
         chain: &prep.cropped_view,
         slice_kind: prep.slice_kind,
@@ -2880,19 +2862,14 @@ fn build_cropped_core_chain_diagnostics(
         pyrrolysine_positions: &prep.cropped_pyl,
         quaternary_interface_mask: FrameMaskRef::empty(),
         bayesian_evidence,
-        organelle_outcome: parts.organelle_outcome.for_cropped_span(prep.rec_span),
+        organelle_audit: &cropped_organelle,
         clade_outcome: &cropped_clade,
         fitness_outcome: &cropped_fitness,
         surface_cys_eval: &cropped_surface_cys,
         linker_eval: &cropped_linker,
         crop_decision: &prep.cropped_crop_decision,
     };
-    let buf_slice = ChainBufferEmitSlice {
-        buffer_audit: prep.cropped_view.buffer_audit,
-        gravy: prep.cropped_view.gravy,
-        protein_sol_score: prep.cropped_view.protein_sol_score,
-    };
-    Some((emit_slice_for_parts(parts, &spec), buf_slice))
+    Some(emit_slice_for_parts(parts, &spec))
 }
 
 fn rebase_cropped_cleavage_and_cap(

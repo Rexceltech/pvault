@@ -1493,10 +1493,9 @@ mod commit6_bayesian_tm_tests {
             spans: vec![LabeledDomainSpan {
                 span: ConstructSpan1::from_raw_1based(38, 493).expect("span"),
                 family_name: Some("PF00067".to_owned()),
+                canonical_len_bounds: None,
             }],
-            sea_spans: Vec::new(),
-            cofactors: Vec::new(),
-            family_summary: crate::linkers_orthologs::PdomFamilySummary::default(),
+            ..PreDomakPdomResult::default()
         };
         let cyp_tms = [mk_tm(7, 27, 2.11), mk_tm(219, 241, -0.48)];
         let empty_spine = PrecomputedChainSpine::empty_short_circuit(503);
@@ -1536,10 +1535,9 @@ mod commit6_bayesian_tm_tests {
             spans: vec![LabeledDomainSpan {
                 span: ConstructSpan1::from_raw_1based(35, 340).expect("span"),
                 family_name: Some("PF00001".to_owned()),
+                canonical_len_bounds: None,
             }],
-            sea_spans: Vec::new(),
-            cofactors: Vec::new(),
-            family_summary: crate::linkers_orthologs::PdomFamilySummary::default(),
+            ..PreDomakPdomResult::default()
         };
         let gpcr_tms = [
             mk_tm(39, 61, 1.80),
@@ -1778,10 +1776,9 @@ mod commit6_bayesian_tm_tests {
             spans: vec![LabeledDomainSpan {
                 span: sp_dom,
                 family_name: Some("PF99999".to_owned()),
+                canonical_len_bounds: None,
             }],
-            sea_spans: Vec::new(),
-            cofactors: Vec::new(),
-            family_summary: crate::linkers_orthologs::PdomFamilySummary::default(),
+            ..PreDomakPdomResult::default()
         };
         let tm = [mk_tm(80, 100, 1.0)];
         let cache = Tm3dChainEvalCache::build(&seq, &tm, &spine);

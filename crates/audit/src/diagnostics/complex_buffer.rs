@@ -1,129 +1,47 @@
-//! Complex Co-Lysis pH Buffer Diagnostics (`pvault_audit::diagnostics::complex_buffer`).
+//! Complex Cytosolic Opposing-pI Buffer Diagnostics (`pvault_audit::diagnostics::complex_buffer`).
 //!
-//! Extracted from `multimer_novelty.rs` to establish a clean, file-disjoint seam for complex
-//! stoichiometry-aware buffer remediation and cross-referenced [`AuditIssueCode`] /
-//! [`AuditPassCode`] emission.
+//! Evaluates pure Bjellqvist (1993) subunit `pI` compatibility strictly for
+//! `ConstructCompartmentIntent::Cytosolic` heteromers using exact integer centi-pH arithmetic
+//! (`INV-3`), retiring `IgFabCovalentTier`, unnormalized `|Z| < 1.50` / `>= 0.40 pH` conflict
+//! heuristics, split-lysis recipes, and all `Secreted` / `Membrane` / homomer buffer conflicts.
 
-use super::one_d_and_topology::emit_chain_ph74_buffer_diagnostic;
 use super::sink::{CheckEmission, CheckEmissionInner, DiagnosticSink};
 use super::{AuditIssueCode, AuditPassCode};
 use crate::ChainEvaluatedSummary;
-use crate::chain_eval::{ChainBiologyClass, ComplexStoichiometryKind, RescueTrackOutcome};
-use crate::dto::{AuditIssueDto, AuditIssueSeverity, ChainSurfaceAuditDto, ConstructDomainSpanDto};
-use crate::rescue::ProssRescueAbstention;
+use crate::chain_eval::ComplexStoichiometryKind;
+use crate::dto::{AuditIssueDto, AuditIssueSeverity};
 use pvault_core::biophysics::{
-    ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructCompartmentIntent,
-    ConstructDiagnosticCategory, EffectiveExpressionHost, ISOELECTRIC_CRASH_ABS_Z_FLOOR,
-    ISOELECTRIC_CRASH_PI_MARGIN, IsoelectricBufferAuditDto, MIN_NARROW_SAFE_PH_WINDOW_POINTS,
-    MIN_SAFE_PH_WINDOW_POINTS, PH_GRID_IDX_HEPES_74, PH_GRID_POINTS,
-    evaluate_complex_colysis_ph_window, evaluate_complex_narrow_colysis_ph_window,
-    interpolate_charge_curve_at_grid, ph_at_grid_index, recommend_goods_buffer_for_ph,
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, IsoelectricBufferAuditDto,
 };
-use std::num::NonZeroU8;
-
-/// Closed concrete co-lysis pH buffer directive carrying exact safe pH window parameters from
-/// [`evaluate_effective_species_colysis`] into [`reconcile_chain_isoelectric_cross_refs`] so
-/// multimer `ISOELECTRIC_CRASH_PH74` / `LOW_NET_CHARGE_PH74` remediation prose inlines concrete pH
-/// guidance without dangling `COMPLEX_BUFFER_PH_PASS` references (`INV-PR3-RW9-INLINE-COLYSIS-PH-6`).
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) enum ComplexBufferDirective {
-    AllSafeAtPh74,
-    JointSafeWindow {
-        ph_min: f32,
-        ph_max: f32,
-        optimal_ph: f32,
-        recommended_buffer: &'static str,
-    },
-    NarrowWindow {
-        ph_min: f32,
-        ph_max: f32,
-        optimal_ph: f32,
-        recommended_buffer: &'static str,
-    },
-    NoJointSafeWindow,
-}
-
-impl ComplexBufferDirective {
-    /// Returns the coarse 1-byte [`ComplexBufferOutcome`] discriminant for this directive.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn outcome(self) -> ComplexBufferOutcome {
-        match self {
-            Self::AllSafeAtPh74 => ComplexBufferOutcome::AllSafeAtPh74,
-            Self::JointSafeWindow { .. } => ComplexBufferOutcome::JointSafeWindow,
-            Self::NarrowWindow { .. } => ComplexBufferOutcome::NarrowWindow,
-            Self::NoJointSafeWindow => ComplexBufferOutcome::NoJointSafeWindow,
-        }
-    }
-
-    /// Canonical actionable [`AuditIssueCode`] emitted for this complex buffer directive (`None`
-    /// when `AllSafeAtPh74`, which emits [`AuditPassCode::ComplexBufferPhPass`]).
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn issue_code(self) -> Option<AuditIssueCode> {
-        match self {
-            Self::AllSafeAtPh74 => None,
-            Self::JointSafeWindow { .. } | Self::NoJointSafeWindow => {
-                Some(AuditIssueCode::ComplexBufferPhConflict)
-            }
-            Self::NarrowWindow { .. } => Some(AuditIssueCode::ComplexBufferPhNarrowWindow),
-        }
-    }
-
-    /// Formats the inline complex co-lysis pH supersede clause embedded inside multimer chain
-    /// `ISOELECTRIC_CRASH_PH74` / `LOW_NET_CHARGE_PH74` remediation prose (strictly zero `*_PASS`
-    /// code references, locked by `COH-NO-DANGLING-PASS-REF`).
-    #[must_use]
-    pub(crate) fn format_inline_supersede_clause(self) -> String {
-        match self {
-            Self::AllSafeAtPh74 => {
-                "Superseded by complex co-lysis pH evaluation: full assembly clears the pH 7.40 precipitation zone (compatible with HEPES pH 7.40 co-lysis; |7.40 - pI| > 0.50 and |Z| >= 1.50)."
-                    .to_owned()
-            }
-            Self::JointSafeWindow {
-                ph_min,
-                ph_max,
-                optimal_ph,
-                recommended_buffer,
-            } => format!(
-                "Superseded by complex co-lysis pH directive: co-lyse at pH {optimal_ph:.2} using {recommended_buffer} (joint safe window pH {ph_min:.2}..{ph_max:.2}; see COMPLEX_BUFFER_PH_CONFLICT)."
-            ),
-            Self::NarrowWindow {
-                ph_min,
-                ph_max,
-                optimal_ph,
-                recommended_buffer,
-            } => format!(
-                "Superseded by complex co-lysis pH directive: use narrow co-lysis window pH {optimal_ph:.2} ({recommended_buffer}, safe pH {ph_min:.2}..{ph_max:.2}; see COMPLEX_BUFFER_PH_NARROW_WINDOW)."
-            ),
-            Self::NoJointSafeWindow => {
-                "Superseded by complex co-lysis pH directive (no joint >= 0.40 pH safe window in pH 6.00..=8.50; see COMPLEX_BUFFER_PH_CONFLICT)."
-                    .to_owned()
-            }
-        }
-    }
-}
-
-/// Closed 1-byte classification of a multi-subunit complex's co-lysis pH buffer window
-/// (`INV-AUDIT-GOODS-SULFONATE-PH-SOLVER-1`, `INV-W3-1`).
-#[cfg(test)]
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ComplexBufferOutcome {
-    AllSafeAtPh74 = 0,
-    JointSafeWindow = 1,
-    NarrowWindow = 2,
-    NoJointSafeWindow = 3,
-}
-
-#[cfg(test)]
-const _: () = assert!(core::mem::size_of::<ComplexBufferOutcome>() == 1);
-#[cfg(test)]
-const _: () = assert!(core::mem::size_of::<Option<ComplexBufferOutcome>>() == 1);
 
 const MAX_INLINE_OFFENDING_CHAIN_IDS: usize = 8;
+/// Physiological co-lysis lower bound (`pH 6.00` in exact centi-pH units).
+pub(crate) const COLYSIS_PH_MIN_X100: i32 = 600;
+/// Physiological co-lysis upper bound (`pH 8.50` in exact centi-pH units).
+pub(crate) const COLYSIS_PH_MAX_X100: i32 = 850;
+/// Acidic opposing-pI threshold (`pI < 6.50` in exact centi-pH units).
+pub(crate) const OPPOSING_PI_ACIDIC_MAX_X100: i32 = 650;
+/// Basic opposing-pI threshold (`pI > 8.50` in exact centi-pH units).
+pub(crate) const OPPOSING_PI_BASIC_MIN_X100: i32 = 850;
+/// Bjellqvist isoelectric exclusion half-width (`±0.50 pH` in exact centi-pH units).
+pub(crate) const PI_EXCLUSION_HALF_WIDTH_X100: i32 = 50;
+
+/// Closed 1-byte classification of cytosolic heteromer subunit `pI` compatibility (`INV-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CytosolicHeteromerBufferOutcome {
+    /// Non-cytosolic intent (`Secreted` / `Membrane`), monomer, homomer, or `< 2` distinct finite subunits.
+    NotApplicable = 0,
+    /// Cytosolic heteromer clears opposing-pI and `[6.00, 8.50]` band-tiling checks.
+    Compatible = 1,
+    /// Cytosolic heteromer spans opposing acidic (`< 6.50`) and basic (`> 8.50`) subunit pIs.
+    ConflictOpposingPi = 2,
+    /// Cytosolic heteromer subunit `pI ± 0.50` bands tile all of `pH 6.00..=8.50` with zero positive-width window.
+    ConflictNoSharedWindow = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<CytosolicHeteromerBufferOutcome>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CytosolicHeteromerBufferOutcome>>() == 1);
 
 /// Formats offending 1-based chain IDs in deterministic ascending order (deduplicated and capped
 /// at `8` inline IDs with a `(+N more)` suffix) so complex-level diagnostics self-attribute even
@@ -153,855 +71,200 @@ pub(crate) fn format_offending_chain_ids(raw_ids: &[u32]) -> String {
     out
 }
 
-fn collect_crashed_subunit_ids(crashed_ph74_chains: &[usize]) -> Vec<u32> {
-    let mut ids: Vec<u32> = crashed_ph74_chains
-        .iter()
-        .filter_map(|&id| u32::try_from(id).ok().filter(|&v| v > 0))
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+/// Quantizes a valid finite non-empty subunit `active_pi` to exact integer centi-pH (`round(pI * 100)`)
+/// identically in Rust and TypeScript (`INV-3`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped physiological polypeptide pI in [0.00, 14.00] scaled by 100 fits exactly in i32 [0, 1400]"
+)]
+pub(crate) fn quantize_pi_centi_ph(audit: &IsoelectricBufferAuditDto) -> Option<i32> {
+    if audit.is_empty_slice() || !audit.active_pi.is_finite() {
+        return None;
+    }
+    let clamped = f64::from(audit.active_pi).clamp(0.0, 14.0);
+    Some((clamped * 100.0).round() as i32)
 }
 
-fn build_no_joint_safe_window_diagnostic(
-    chains_len: usize,
-    subunits: &[ComplexSubunitTitrationInput],
-    stoichiometry: ComplexStoichiometryKind,
-    policy: crate::dto::AuditPolicyContext,
-    crashed_ph74_chains: &[usize],
-    min_crashed_subunits: usize,
-) -> (ComplexBufferDirective, CheckEmission) {
-    let crashed_ids_u32 = collect_crashed_subunit_ids(crashed_ph74_chains);
-    let crashed_ids = format_offending_chain_ids(&crashed_ids_u32);
-    if min_crashed_subunits == 0
-        && let Some(narrow) = evaluate_complex_narrow_colysis_ph_window(subunits)
-    {
-        let directive = ComplexBufferDirective::NarrowWindow {
-            ph_min: narrow.ph_min,
-            ph_max: narrow.ph_max,
-            optimal_ph: narrow.optimal_ph,
-            recommended_buffer: narrow.recommended_buffer,
-        };
-        let id_clause = if crashed_ids.is_empty() {
-            String::new()
-        } else {
-            format!(" ({crashed_ids})")
-        };
-        let diag = CheckEmission::issue(
-            AuditIssueDto::for_complex(
-                AuditIssueSeverity::Info,
-                ConstructDiagnosticCategory::BufferAndIsoelectric,
-                AuditIssueCode::ComplexBufferPhNarrowWindow,
-                format!(
-                    "{}/{chains_len} complex subunit(s){id_clause} fall inside the pH 7.40 isoelectric precipitation zone, but a working narrow crash-free co-lysis window exists at pH {:.2}..{:.2} (optimal pH {:.2}, {}, min subunit |Z| = {:.2}; 0 simultaneous crashes).",
-                    crashed_ph74_chains.len(),
-                    narrow.ph_min,
-                    narrow.ph_max,
-                    narrow.optimal_ph,
-                    narrow.recommended_buffer,
-                    narrow.min_abs_charge,
-                ),
-            )
-            .with_chain_ids(crashed_ids_u32)
-            .with_remediation(format!(
-                "Co-lyse and purify complex at pH {:.2} using {} (narrow safe window pH {:.2}..{:.2}; maintain tight ±0.10 pH control) with >= 150-300 mM NaCl.",
-                narrow.optimal_ph, narrow.recommended_buffer, narrow.ph_min, narrow.ph_max,
-            )),
-        );
-        return (directive, diag);
+/// Returns `true` iff the closed integer union of `[pi_x100 - 50, pi_x100 + 50]` intervals
+/// covers the entire `[600, 850]` (`pH 6.00..=8.50`) range with zero positive-width gap (`INV-3`).
+#[must_use]
+pub(crate) fn pi_bands_cover_physiological_window(pis_x100: &[i32]) -> bool {
+    let mut bands: Vec<(i32, i32)> = pis_x100
+        .iter()
+        .filter_map(|&pi| {
+            let lo = (pi - PI_EXCLUSION_HALF_WIDTH_X100).max(COLYSIS_PH_MIN_X100);
+            let hi = (pi + PI_EXCLUSION_HALF_WIDTH_X100).min(COLYSIS_PH_MAX_X100);
+            (lo <= hi).then_some((lo, hi))
+        })
+        .collect();
+    if bands.is_empty() {
+        return false;
     }
-    let directive = ComplexBufferDirective::NoJointSafeWindow;
-    let crashed_suffix = if crashed_ids.is_empty() {
+    bands.sort_unstable();
+    let mut covered_hi = COLYSIS_PH_MIN_X100;
+    if bands[0].0 > COLYSIS_PH_MIN_X100 {
+        return false;
+    }
+    for (lo, hi) in bands {
+        if lo > covered_hi {
+            return false;
+        }
+        covered_hi = covered_hi.max(hi);
+        if covered_hi >= COLYSIS_PH_MAX_X100 {
+            return true;
+        }
+    }
+    covered_hi >= COLYSIS_PH_MAX_X100
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EvaluatedHeteromerBuffer {
+    pub(crate) outcome: CytosolicHeteromerBufferOutcome,
+    pub(crate) min_pi_x100: i32,
+    pub(crate) max_pi_x100: i32,
+}
+
+/// Evaluates [`CytosolicHeteromerBufferOutcome`] over distinct non-duplicate `(chain_id, buffer_audit)`
+/// pairs under exact centi-pH `INV-3` rules.
+#[must_use]
+pub(crate) fn evaluate_cytosolic_heteromer_buffer(
+    intent: ConstructCompartmentIntent,
+    stoichiometry: ComplexStoichiometryKind,
+    distinct_subunits: &[(u32, IsoelectricBufferAuditDto)],
+) -> (EvaluatedHeteromerBuffer, Vec<u32>) {
+    let na = EvaluatedHeteromerBuffer {
+        outcome: CytosolicHeteromerBufferOutcome::NotApplicable,
+        min_pi_x100: 0,
+        max_pi_x100: 0,
+    };
+    if intent != ConstructCompartmentIntent::Cytosolic
+        || stoichiometry != ComplexStoichiometryKind::Heteromer
+    {
+        return (na, Vec::new());
+    }
+    let mut pis: Vec<(u32, i32)> = Vec::with_capacity(distinct_subunits.len());
+    for &(cid, audit) in distinct_subunits {
+        if let Some(pi_x100) = quantize_pi_centi_ph(&audit) {
+            pis.push((cid, pi_x100));
+        }
+    }
+    if pis.len() < 2 {
+        return (na, Vec::new());
+    }
+    let mut min_pi = i32::MAX;
+    let mut max_pi = i32::MIN;
+    let mut pi_vals: Vec<i32> = Vec::with_capacity(pis.len());
+    for &(_, pi) in &pis {
+        min_pi = min_pi.min(pi);
+        max_pi = max_pi.max(pi);
+        pi_vals.push(pi);
+    }
+
+    if min_pi < OPPOSING_PI_ACIDIC_MAX_X100 && max_pi > OPPOSING_PI_BASIC_MIN_X100 {
+        let mut offending: Vec<u32> = pis
+            .iter()
+            .filter(|&&(_, pi)| {
+                !(OPPOSING_PI_ACIDIC_MAX_X100..=OPPOSING_PI_BASIC_MIN_X100).contains(&pi)
+            })
+            .map(|&(cid, _)| cid)
+            .collect();
+        offending.sort_unstable();
+        offending.dedup();
+        return (
+            EvaluatedHeteromerBuffer {
+                outcome: CytosolicHeteromerBufferOutcome::ConflictOpposingPi,
+                min_pi_x100: min_pi,
+                max_pi_x100: max_pi,
+            },
+            offending,
+        );
+    }
+
+    if pi_bands_cover_physiological_window(&pi_vals) {
+        let mut offending: Vec<u32> = pis.iter().map(|&(cid, _)| cid).collect();
+        offending.sort_unstable();
+        offending.dedup();
+        return (
+            EvaluatedHeteromerBuffer {
+                outcome: CytosolicHeteromerBufferOutcome::ConflictNoSharedWindow,
+                min_pi_x100: min_pi,
+                max_pi_x100: max_pi,
+            },
+            offending,
+        );
+    }
+
+    (
+        EvaluatedHeteromerBuffer {
+            outcome: CytosolicHeteromerBufferOutcome::Compatible,
+            min_pi_x100: min_pi,
+            max_pi_x100: max_pi,
+        },
+        Vec::new(),
+    )
+}
+
+fn build_cytosolic_heteromer_buffer_emission(
+    intent: ConstructCompartmentIntent,
+    stoichiometry: ComplexStoichiometryKind,
+    distinct_subunits: &[(u32, IsoelectricBufferAuditDto)],
+) -> Option<CheckEmission> {
+    let (eval, offending_ids) =
+        evaluate_cytosolic_heteromer_buffer(intent, stoichiometry, distinct_subunits);
+    let min_pi = f64::from(eval.min_pi_x100) / 100.0;
+    let max_pi = f64::from(eval.max_pi_x100) / 100.0;
+    let id_label = format_offending_chain_ids(&offending_ids);
+    let id_clause = if id_label.is_empty() {
         String::new()
     } else {
-        format!(": {crashed_ids}")
+        format!(" ({id_label})")
     };
-    let (message, remediation) = match stoichiometry {
-        ComplexStoichiometryKind::Homomer | ComplexStoichiometryKind::Monomer => {
-            let carrier_hint = match (policy.intent, policy.effective_host) {
-                (ConstructCompartmentIntent::Cytosolic, EffectiveExpressionHost::EColi) => {
-                    "or fuse a charged solubility tag (His6-SUMO / His6-MBP) to shift the monomer pI."
-                }
-                (ConstructCompartmentIntent::Secreted, EffectiveExpressionHost::EColi) => {
-                    "or fuse a periplasmic solubility carrier (e.g., MBP/DsbC periplasmic fusion or charged terminal tag) to shift the monomer pI."
-                }
-                (ConstructCompartmentIntent::Secreted, _) => {
-                    "or fuse a host-compatible charged secretory carrier (e.g., acidic/basic terminal tag or Fc/HSA carrier) to shift the monomer pI."
-                }
-                _ => {
-                    "or fuse a host-compatible charged solubility carrier (e.g., acidic/basic terminal tag) to shift the monomer pI."
-                }
-            };
-            (
-                format!(
-                    "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 ({}/{chains_len} identical homo-oligomer subunit(s) crash at pH 7.40{crashed_suffix}; min simultaneous crashes = {min_crashed_subunits}).",
-                    crashed_ph74_chains.len(),
-                ),
-                format!(
-                    "All homo-oligomer copies share identical titration curves with no >= 0.40 pH safe window in pH 6.00..=8.50; purify as a single species using high ionic strength (300-500 mM NaCl + 5-10% glycerol or 50-200 mM L-Arg/L-Glu osmolytes), shift buffer pH outside 6.0-8.5 if stability permits (e.g., acetate pH 5.0-5.5 or CHES/CAPS pH 9.0), {carrier_hint}"
-                ),
-            )
+    let neutral_remediation = "Screen lysis/purification buffer pH and ionic strength (e.g., 300-500 mM NaCl + 5-10% glycerol or stabilizing additives) to minimize electrostatic precipitation during co-purification.";
+    match eval.outcome {
+        CytosolicHeteromerBufferOutcome::NotApplicable => None,
+        CytosolicHeteromerBufferOutcome::Compatible => {
+            Some(CheckEmission::pass_complex(AuditPassCode::ComplexBufferPhPass))
         }
-        ComplexStoichiometryKind::Heteromer => (
-            format!(
-                "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 ({}/{chains_len} subunit(s) crash at pH 7.40{crashed_suffix}; min simultaneous crashes = {min_crashed_subunits}).",
-                crashed_ph74_chains.len(),
-            ),
-            "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
-                .to_owned(),
-        ),
-    };
-    let diag = CheckEmission::issue(
-        AuditIssueDto::for_complex(
-            AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditIssueCode::ComplexBufferPhConflict,
-            message,
-        )
-        .with_chain_ids(crashed_ids_u32)
-        .with_remediation(remediation),
-    );
-    (directive, diag)
-}
-
-/// Evaluates the joint co-lysis pH window for a multi-subunit complex and returns the structured
-/// check emission alongside its closed [`ComplexBufferDirective`].
-#[must_use]
-pub(crate) fn build_complex_colysis_ph_diagnostic_with_directive(
-    chains_len: usize,
-    subunits: &[ComplexSubunitTitrationInput],
-    stoichiometry: ComplexStoichiometryKind,
-    policy: crate::dto::AuditPolicyContext,
-) -> (ComplexBufferDirective, CheckEmission) {
-    match evaluate_complex_colysis_ph_window(subunits) {
-        ComplexPhWindowEvaluation::AllSafeAtPh74 => (
-            ComplexBufferDirective::AllSafeAtPh74,
-            CheckEmission::pass_complex(AuditPassCode::ComplexBufferPhPass),
-        ),
-        ComplexPhWindowEvaluation::JointSafeWindow {
-            ph_min,
-            ph_max,
-            optimal_ph,
-            recommended_buffer,
-            min_margin_ph: _,
-            min_abs_charge,
-            crashed_ph74_chains,
-        } => {
-            let directive = ComplexBufferDirective::JointSafeWindow {
-                ph_min,
-                ph_max,
-                optimal_ph,
-                recommended_buffer,
-            };
-            let crashed_ids_u32 = collect_crashed_subunit_ids(&crashed_ph74_chains);
-            let crashed_ids = format_offending_chain_ids(&crashed_ids_u32);
-            let id_clause = if crashed_ids.is_empty() {
-                String::new()
-            } else {
-                format!(" ({crashed_ids})")
-            };
-            let diag = CheckEmission::issue(
-                AuditIssueDto::for_complex(
-                    AuditIssueSeverity::Warning,
-                    ConstructDiagnosticCategory::BufferAndIsoelectric,
-                    AuditIssueCode::ComplexBufferPhConflict,
-                    format!(
-                        "{}/{chains_len} complex subunit(s){id_clause} fall inside the pH 7.40 isoelectric precipitation zone (|pH - pI| <= 0.50 or |Z| < 1.50); joint complex-safe co-lysis window identified at pH {ph_min:.2}..{ph_max:.2} (optimal pH {optimal_ph:.2}, {recommended_buffer}, min subunit |Z| = {min_abs_charge:.2}).",
-                        crashed_ph74_chains.len(),
-                    ),
-                )
-                .with_chain_ids(crashed_ids_u32)
-                .with_remediation(format!(
-                    "Co-lyse and purify complex at pH {optimal_ph:.2} using {recommended_buffer} (safe window pH {ph_min:.2}..{ph_max:.2}) with >= 150-300 mM NaCl."
-                )),
-            );
-            (directive, diag)
-        }
-        ComplexPhWindowEvaluation::NoJointSafeWindow {
-            crashed_ph74_chains,
-            min_crashed_subunits,
-        } => build_no_joint_safe_window_diagnostic(
-            chains_len,
-            subunits,
-            stoichiometry,
-            policy,
-            &crashed_ph74_chains,
-            min_crashed_subunits,
-        ),
-    }
-}
-
-/// Test helper returning the coarse 1-byte [`ComplexBufferOutcome`] alongside the check emission.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn build_complex_colysis_ph_diagnostic_with_outcome(
-    chains_len: usize,
-    subunits: &[ComplexSubunitTitrationInput],
-    stoichiometry: ComplexStoichiometryKind,
-) -> (ComplexBufferOutcome, CheckEmission) {
-    let policy = crate::dto::AuditPolicyContext::new(
-        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
-        pvault_core::biophysics::ExpressionHost::Auto,
-        false,
-        false,
-    );
-    let (dir, diag) = build_complex_colysis_ph_diagnostic_with_directive(
-        chains_len,
-        subunits,
-        stoichiometry,
-        policy,
-    );
-    (dir.outcome(), diag)
-}
-
-/// Convenience wrapper returning only the formatted [`CheckEmission`].
-#[must_use]
-#[cfg(test)]
-pub(crate) fn build_complex_colysis_ph_diagnostic(
-    chains_len: usize,
-    subunits: &[ComplexSubunitTitrationInput],
-    stoichiometry: ComplexStoichiometryKind,
-) -> CheckEmission {
-    let policy = crate::dto::AuditPolicyContext::new(
-        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
-        pvault_core::biophysics::ExpressionHost::Auto,
-        false,
-        false,
-    );
-    build_complex_colysis_ph_diagnostic_with_directive(chains_len, subunits, stoichiometry, policy)
-        .1
-}
-
-/// Effective titration species in complex co-lysis pH evaluation, mapping either an individual
-/// subunit or a covalently interchain-disulfide-linked heteromer assembly to all constituent
-/// 1-based `chain_id`s (`INV-S3A-COV-BUFFER-5`, `INV-W5A-SELF-ATTRIB-1`).
-struct EffectiveTitrationSpecies {
-    input: ComplexSubunitTitrationInput,
-    member_chain_ids: Vec<u32>,
-}
-
-#[inline]
-fn is_valid_non_zero_finite_curve(curve: &[f32; 17]) -> bool {
-    curve.iter().all(|z| z.is_finite()) && curve.iter().any(|&z| z.to_bits().trailing_zeros() < 31)
-}
-
-#[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "pH in [5.00, 10.00] and bounded polypeptide net charge fit finite IEEE-754 f32 with exact 2dp rounding"
-)]
-fn round_f64_to_f32_2dp(val: f64) -> f32 {
-    ((val as f32) * 100.0).round() / 100.0
-}
-
-/// Computes the monotonic zero-crossing isoelectric point (`pI`) of a summed covalent assembly
-/// 17-knot titration curve (`pH 5.50..=9.50`, step `0.25 pH`) in IEEE-754 `f64`, clamping strictly
-/// acidic curves (`Z(5.50) < 0`) to `5.00` and strictly basic curves (`Z(9.50) > 0`) to `10.00`
-/// so `[6.00, 8.50] ± 0.50` sweep margins never falsely trigger (`INV-S3A-COV-BUFFER-5`).
-fn compute_covalent_assembly_pi(curve: &[f64; 17]) -> f32 {
-    if curve[0] <= 0.0 {
-        return if curve[0] == 0.0 { 5.50 } else { 5.00 };
-    }
-    if curve[16] >= 0.0 {
-        return if curve[16] == 0.0 { 9.50 } else { 10.00 };
-    }
-    for k in 0..16 {
-        let z0 = curve[k];
-        let z1 = curve[k + 1];
-        if z0 >= 0.0 && z1 <= 0.0 {
-            let denom = z0 - z1;
-            let frac = if denom > 0.0 {
-                (z0 / denom).clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            let k_u8 = u8::try_from(k).unwrap_or(0);
-            let ph = 5.50_f64 + 0.25_f64 * (f64::from(k_u8) + frac);
-            return round_f64_to_f32_2dp(ph);
-        }
-    }
-    7.00
-}
-
-/// Sums the 17-knot Bjellqvist titration curves of a covalently interchain-disulfide-linked
-/// heteromer group in IEEE-754 `f64` with strict all-or-nothing pre-sum and post-sum validation
-/// (`INV-S3A-COV-BUFFER-5`).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "summed polypeptide net charge across <= 16 chains fits finite IEEE-754 f32 (verified post-sum with is_finite)"
-)]
-pub(crate) fn try_sum_covalent_group_audit(
-    audits: &[IsoelectricBufferAuditDto],
-) -> Option<IsoelectricBufferAuditDto> {
-    if audits.len() < 2 {
-        return None;
-    }
-    let mut sum_f64 = [0.0_f64; 17];
-    let mut masked_cys_total = 0u16;
-    for audit in audits {
-        let curve = audit.charge_curve_ph55_95.as_ref()?;
-        if !is_valid_non_zero_finite_curve(curve) {
-            return None;
-        }
-        masked_cys_total = masked_cys_total.saturating_add(audit.non_titratable_cys_masked);
-        for (dst, &z) in sum_f64.iter_mut().zip(curve.iter()) {
-            *dst += f64::from(z);
-        }
-    }
-    let mut sum_f32 = [0.0_f32; 17];
-    for (dst, &z) in sum_f32.iter_mut().zip(sum_f64.iter()) {
-        *dst = z as f32;
-    }
-    if !is_valid_non_zero_finite_curve(&sum_f32) {
-        return None;
-    }
-    let active_pi = compute_covalent_assembly_pi(&sum_f64);
-    let z74 = round_f64_to_f32_2dp(interpolate_charge_curve_at_grid(
-        &sum_f32,
-        PH_GRID_IDX_HEPES_74,
-    ));
-    let mut dto = IsoelectricBufferAuditDto {
-        in_precipitation_zone: false,
-        active_pi,
-        non_titratable_cys_masked: masked_cys_total,
-        net_charge_ph74: z74,
-        charge_mes_ph60: round_f64_to_f32_2dp(sum_f64[2]),
-        charge_epps_ph85: round_f64_to_f32_2dp(sum_f64[12]),
-        n_to_c_charge_dipole_1d: 0.0,
-        recommended_acidic_buffer: None,
-        recommended_acidic_charge: None,
-        recommended_basic_buffer: None,
-        recommended_basic_charge: None,
-        charge_curve_ph55_95: Some(sum_f32),
-    };
-    dto.refresh_precipitation_and_escape_buffers();
-    Some(dto)
-}
-
-/// Closed 1-byte immunoglobulin Fab covalent-assembly evidence tier (`INV-S3A-COV-BUFFER-5`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum IgFabCovalentTier {
-    #[default]
-    None = 0,
-    Explicit = 1,
-    Structural = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<IgFabCovalentTier>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<IgFabCovalentTier>>() == 1);
-
-/// Lossless 1-byte orthogonal covalent-heteromer evidence carried from Stage 3 into Stage 4 on
-/// [`ChainEvaluatedSummary`] (`INV-S3A-COV-BUFFER-5`, `INV-W4-3`, `INV-W4-4`).
-///
-/// Bit layout inside [`NonZeroU8`] (sentinel bit `0x80` always set so `0x00` is the `Option` niche):
-/// - bit `0`: `has_direct_interchain_disulfide` (`interchain_disulfide_cysteines_count > 0`)
-/// - bits `1..=2`: [`IgFabCovalentTier`] (`0 = None`, `1 = Explicit`, `2 = Structural`)
-/// - bit `3`: `has_unpaired_cys` (`cys_count > disulfide_pairs_total_count * 2`)
-#[repr(transparent)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CovalentHeteromerEvidence(NonZeroU8);
-
-const _: () = assert!(core::mem::size_of::<CovalentHeteromerEvidence>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<CovalentHeteromerEvidence>>() == 1);
-
-impl Default for CovalentHeteromerEvidence {
-    #[inline]
-    fn default() -> Self {
-        Self::NONE
-    }
-}
-
-impl CovalentHeteromerEvidence {
-    const SENTINEL_BIT: u8 = 0x80;
-    const DIRECT_SS_BIT: u8 = 0x01;
-    const IG_TIER_SHIFT: u8 = 1;
-    const IG_TIER_MASK: u8 = 0x03;
-    const UNPAIRED_CYS_BIT: u8 = 0x08;
-
-    pub(crate) const NONE: Self = Self(NonZeroU8::MIN.saturating_add(Self::SENTINEL_BIT - 1));
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn new(
-        has_direct_interchain_disulfide: bool,
-        ig_fab_tier: IgFabCovalentTier,
-        has_unpaired_cys: bool,
-    ) -> Self {
-        let mut bits = Self::SENTINEL_BIT;
-        if has_direct_interchain_disulfide {
-            bits |= Self::DIRECT_SS_BIT;
-        }
-        bits |= (ig_fab_tier as u8) << Self::IG_TIER_SHIFT;
-        if has_unpaired_cys {
-            bits |= Self::UNPAIRED_CYS_BIT;
-        }
-        // `SENTINEL_BIT` (`0x80`) guarantees `bits != 0`.
-        match NonZeroU8::new(bits) {
-            Some(nz) => Self(nz),
-            None => Self::NONE,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_direct_interchain_disulfide(self) -> bool {
-        (self.0.get() & Self::DIRECT_SS_BIT) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn ig_fab_tier(self) -> IgFabCovalentTier {
-        match (self.0.get() >> Self::IG_TIER_SHIFT) & Self::IG_TIER_MASK {
-            1 => IgFabCovalentTier::Explicit,
-            2 => IgFabCovalentTier::Structural,
-            _ => IgFabCovalentTier::None,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_unpaired_cys(self) -> bool {
-        (self.0.get() & Self::UNPAIRED_CYS_BIT) != 0
-    }
-
-    /// Computes orthogonal covalent-heteromer evidence directly from frozen Stage 1/3 data without
-    /// reading serialized wire DTOs or diagnostic prose (`INV-W4-3`, `INV-S3A-COV-BUFFER-5`).
-    #[must_use]
-    pub(crate) fn from_stage_data(
-        seq_len: usize,
-        cys_count: u16,
-        domains: &[ConstructDomainSpanDto],
-        family_name: Option<&str>,
-        biology: ChainBiologyClass,
-        surface_audit: Option<&ChainSurfaceAuditDto>,
-        pross_outcome: &RescueTrackOutcome<
-            pvault_3d::ProssRescueMutationDto,
-            ProssRescueAbstention,
-        >,
-    ) -> Self {
-        let Some(surf) = surface_audit else {
-            return Self::NONE;
-        };
-        let has_direct_ss = surf.interchain_disulfide_cysteines_count > 0;
-        let has_unpaired_cys = cys_count > surf.disulfide_pairs_total_count.saturating_mul(2);
-        let ig_fab_tier = if surf.protected_interface_residues_count
-            >= MIN_VERIFIED_FAB_INTERFACE_RESIDUES
-            && surf.disulfide_pairs_total_count >= 2
-        {
-            let has_explicit_ig = biology.ig_class.is_antibody_ig_v()
-                || domains.iter().any(|d| is_ig_domain_label(&d.label))
-                || family_name.is_some_and(is_ig_domain_label)
-                || matches!(
-                    pross_outcome,
-                    RescueTrackOutcome::Skipped(ProssRescueAbstention::AntibodyIgV)
-                );
-            if has_explicit_ig {
-                IgFabCovalentTier::Explicit
-            } else if has_canonical_two_domain_ig_fab_architecture(seq_len, domains, surf) {
-                IgFabCovalentTier::Structural
-            } else {
-                IgFabCovalentTier::None
-            }
-        } else {
-            IgFabCovalentTier::None
-        };
-        Self::new(has_direct_ss, ig_fab_tier, has_unpaired_cys)
-    }
-}
-
-#[inline]
-fn matches_ig_domain_token(tok: &str) -> bool {
-    let trimmed = tok.trim();
-    let base = trimmed.split('.').next().unwrap_or(trimmed);
-    base.eq_ignore_ascii_case("PF07686")
-        || base.eq_ignore_ascii_case("PF07654")
-        || base.eq_ignore_ascii_case("PF00047")
-        || trimmed.eq_ignore_ascii_case("V-set")
-        || trimmed.eq_ignore_ascii_case("C1-set")
-        || trimmed.eq_ignore_ascii_case("ig")
-}
-
-fn is_ig_domain_label(label: &str) -> bool {
-    let trimmed = label.trim();
-    if matches_ig_domain_token(trimmed) {
-        return true;
-    }
-    if let Some((_, inner)) = trimmed.split_once('(')
-        && let Some(tok) = inner.strip_suffix(')')
-    {
-        return matches_ig_domain_token(tok);
-    }
-    false
-}
-
-/// Minimum verified 3D quaternary heterodimer interface residues required to treat an
-/// immunoglobulin Fab (`VH-CH1` + `VL-CL`) pair as a physical obligate covalent heterodimer when
-/// flexible hinge disulfide atoms (`HC C220`/`LC C214`) are unmodeled in crystal coordinates.
-const MIN_VERIFIED_FAB_INTERFACE_RESIDUES: u16 = 40;
-
-fn has_canonical_two_domain_ig_fab_architecture(
-    seq_len: usize,
-    domains: &[ConstructDomainSpanDto],
-    surf: &ChainSurfaceAuditDto,
-) -> bool {
-    if !(195..=265).contains(&seq_len) || domains.len() != 2 {
-        return false;
-    }
-    let dom0 = domains[0].span;
-    let dom1 = domains[1].span;
-    if !(80..=145).contains(&dom0.len_u16()) || !(80..=145).contains(&dom1.len_u16()) {
-        return false;
-    }
-    let mut has_dom0_ss = false;
-    let mut has_dom1_ss = false;
-    for pair in &surf.disulfide_pairs {
-        let a = pair.res_i_1based;
-        let b = pair.res_j_1based;
-        let sep = b.get().saturating_sub(a.get());
-        if !(45..=80).contains(&sep) {
-            continue;
-        }
-        if dom0.contains(a) && dom0.contains(b) {
-            has_dom0_ss = true;
-        } else if dom1.contains(a) && dom1.contains(b) {
-            has_dom1_ss = true;
-        }
-    }
-    has_dom0_ss && has_dom1_ss
-}
-
-/// Identifies the subset of heteromer subunits that form a covalently interchain-disulfide-linked
-/// assembly (`INV-S3A-COV-BUFFER-5`) strictly from Stage 3 [`ChainEvaluatedSummary`] records:
-/// 1. Pass 1: Direct 3D interchain disulfide evidence (`has_direct_interchain_disulfide` on `>= 2` chains).
-/// 2. Pass 2 (fallback across ALL valid chains, including any singleton direct-SS chain): verified
-///    3D Ig Fab obligate covalent heterodimer (`IgFabCovalentTier::Explicit` on `>= 2` chains, or
-///    combined `Explicit + Structural` `>= 2` chains with at least one unpaired hinge/tail Cys).
-fn select_covalent_heteromer_chains<'a>(
-    valid_summaries: &[&'a ChainEvaluatedSummary],
-) -> Vec<&'a ChainEvaluatedSummary> {
-    let direct_ss: Vec<&'a ChainEvaluatedSummary> = valid_summaries
-        .iter()
-        .copied()
-        .filter(|s| s.covalent_heteromer.has_direct_interchain_disulfide())
-        .collect();
-    if direct_ss.len() >= 2 {
-        return direct_ss;
-    }
-
-    let mut ig_fab_explicit: Vec<&'a ChainEvaluatedSummary> = Vec::new();
-    let mut ig_fab_structural: Vec<&'a ChainEvaluatedSummary> = Vec::new();
-    for &summary in valid_summaries {
-        match summary.covalent_heteromer.ig_fab_tier() {
-            IgFabCovalentTier::Explicit => ig_fab_explicit.push(summary),
-            IgFabCovalentTier::Structural => ig_fab_structural.push(summary),
-            IgFabCovalentTier::None => {}
-        }
-    }
-    if ig_fab_explicit.len() >= 2 {
-        return ig_fab_explicit;
-    }
-    if !ig_fab_structural.is_empty() {
-        let mut combined = ig_fab_explicit;
-        combined.extend(ig_fab_structural);
-        let any_unpaired_hinge_cys = combined
-            .iter()
-            .any(|s| s.covalent_heteromer.has_unpaired_cys());
-        if combined.len() >= 2 && any_unpaired_hinge_cys {
-            return combined;
-        }
-    }
-    Vec::new()
-}
-
-fn build_effective_titration_species(
-    valid_summaries: &[&ChainEvaluatedSummary],
-    stoichiometry: ComplexStoichiometryKind,
-    use_cropped: bool,
-) -> (Vec<EffectiveTitrationSpecies>, bool) {
-    let resolve_buf = |s: &ChainEvaluatedSummary| -> Option<IsoelectricBufferAuditDto> {
-        if use_cropped {
-            s.cropped_buffer_audit.or(s.buffer_audit)
-        } else {
-            s.buffer_audit
-        }
-    };
-    let build_individual = || -> (Vec<EffectiveTitrationSpecies>, bool) {
-        let species = valid_summaries
-            .iter()
-            .filter_map(|s| {
-                let buf = resolve_buf(s)?;
-                let idx = usize::try_from(s.chain_id).unwrap_or(0);
-                Some(EffectiveTitrationSpecies {
-                    input: ComplexSubunitTitrationInput::from_buffer_audit(idx, buf),
-                    member_chain_ids: vec![s.chain_id],
-                })
-            })
-            .collect();
-        (species, false)
-    };
-    if stoichiometry != ComplexStoichiometryKind::Heteromer {
-        return build_individual();
-    }
-    let mut cov_chains = select_covalent_heteromer_chains(valid_summaries);
-    if cov_chains.len() < 2 {
-        return build_individual();
-    }
-    cov_chains.sort_unstable_by_key(|s| s.chain_id);
-    let mut cov_audits = Vec::with_capacity(cov_chains.len());
-    let mut cov_ids = Vec::with_capacity(cov_chains.len());
-    for s in &cov_chains {
-        let Some(buf) = resolve_buf(s) else {
-            return build_individual();
-        };
-        cov_audits.push(buf);
-        cov_ids.push(s.chain_id);
-    }
-    let Some(summed_audit) = try_sum_covalent_group_audit(&cov_audits) else {
-        return build_individual();
-    };
-    cov_ids.dedup();
-    let rep_id = cov_ids.first().copied().unwrap_or(1);
-    let mut species =
-        Vec::with_capacity(valid_summaries.len().saturating_sub(cov_chains.len()) + 1);
-    species.push(EffectiveTitrationSpecies {
-        input: ComplexSubunitTitrationInput::from_buffer_audit(
-            usize::try_from(rep_id).unwrap_or(0),
-            summed_audit,
-        ),
-        member_chain_ids: cov_ids.clone(),
-    });
-    for s in valid_summaries {
-        if cov_ids.binary_search(&s.chain_id).is_ok() {
-            continue;
-        }
-        if let Some(buf) = resolve_buf(s) {
-            species.push(EffectiveTitrationSpecies {
-                input: ComplexSubunitTitrationInput::from_buffer_audit(
-                    usize::try_from(s.chain_id).unwrap_or(0),
-                    buf,
-                ),
-                member_chain_ids: vec![s.chain_id],
-            });
-        }
-    }
-    (species, true)
-}
-
-fn expand_crashed_species_chain_ids(
-    species: &[EffectiveTitrationSpecies],
-    crashed_reps: &[usize],
-) -> Vec<u32> {
-    let mut ids = Vec::new();
-    for &rep in crashed_reps {
-        if let Some(sp) = species.iter().find(|s| s.input.chain_index == rep) {
-            ids.extend(sp.member_chain_ids.iter().copied().filter(|&id| id > 0));
-        } else if let Ok(id) = u32::try_from(rep)
-            && id > 0
-        {
-            ids.push(id);
-        }
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "PH_GRID_POINTS <= 51 fits losslessly in IEEE-754 f64"
-)]
-fn find_best_single_species_ph_run(
-    audit: &IsoelectricBufferAuditDto,
-    min_points: usize,
-) -> Option<(f32, f32, f32, &'static str, f32)> {
-    let mut safe = [false; PH_GRID_POINTS];
-    let mut charges = [0.0_f64; PH_GRID_POINTS];
-    for m in 0..PH_GRID_POINTS {
-        safe[m] = !audit.crashes_at_grid(m);
-        charges[m] = audit.active_charge_at_grid_f64(m).abs();
-    }
-    let mut best: Option<(usize, usize, f64)> = None;
-    let mut m = 0usize;
-    while m < PH_GRID_POINTS {
-        if !safe[m] {
-            m += 1;
-            continue;
-        }
-        let start = m;
-        while m + 1 < PH_GRID_POINTS && safe[m + 1] {
-            m += 1;
-        }
-        let end = m;
-        let width = end - start + 1;
-        if width >= min_points {
-            let mid_ph = f64::midpoint(ph_at_grid_index(start), ph_at_grid_index(end));
-            let peak_z = charges[start..=end].iter().copied().fold(0.0_f64, f64::max);
-            let rank = (width as f64) * 10.0 + peak_z - 0.5 * (mid_ph - 7.40).abs();
-            if best.is_none_or(|(_, _, prev)| rank > prev) {
-                best = Some((start, end, rank));
-            }
-        }
-        m += 1;
-    }
-    let (start, end, _) = best?;
-    let mut opt_m = usize::midpoint(start, end);
-    let mut best_safety = f64::NEG_INFINITY;
-    for (idx, &abs_z) in charges.iter().enumerate().take(end + 1).skip(start) {
-        let ph = ph_at_grid_index(idx);
-        let margin = (ph - f64::from(audit.active_pi)).abs();
-        let safety = (margin / ISOELECTRIC_CRASH_PI_MARGIN)
-            .min(abs_z / ISOELECTRIC_CRASH_ABS_Z_FLOOR)
-            - 0.08 * (ph - 7.40).abs();
-        if safety > best_safety {
-            best_safety = safety;
-            opt_m = idx;
-        }
-    }
-    let ph_min = round_f64_to_f32_2dp(ph_at_grid_index(start));
-    let ph_max = round_f64_to_f32_2dp(ph_at_grid_index(end));
-    let optimal_ph = round_f64_to_f32_2dp(ph_at_grid_index(opt_m));
-    let min_abs_charge = round_f64_to_f32_2dp(charges[opt_m]);
-    Some((
-        ph_min,
-        ph_max,
-        optimal_ph,
-        recommend_goods_buffer_for_ph(optimal_ph),
-        min_abs_charge,
-    ))
-}
-
-fn evaluate_single_covalent_assembly_ph_diagnostic(
-    covalent: &EffectiveTitrationSpecies,
-) -> (ComplexBufferDirective, CheckEmission) {
-    let audit = &covalent.input.buffer_audit;
-    if !audit.crashes_at_grid(PH_GRID_IDX_HEPES_74) {
-        return (
-            ComplexBufferDirective::AllSafeAtPh74,
-            CheckEmission::pass_complex(AuditPassCode::ComplexBufferPhPass),
-        );
-    }
-    let ids = covalent.member_chain_ids.clone();
-    let crashed_ids = format_offending_chain_ids(&ids);
-    if let Some((ph_min, ph_max, optimal_ph, buffer, min_abs_z)) =
-        find_best_single_species_ph_run(audit, MIN_SAFE_PH_WINDOW_POINTS)
-    {
-        let directive = ComplexBufferDirective::JointSafeWindow {
-            ph_min,
-            ph_max,
-            optimal_ph,
-            recommended_buffer: buffer,
-        };
-        let diag = CheckEmission::issue(
+        CytosolicHeteromerBufferOutcome::ConflictOpposingPi => Some(CheckEmission::issue(
             AuditIssueDto::for_complex(
                 AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::BufferAndIsoelectric,
                 AuditIssueCode::ComplexBufferPhConflict,
                 format!(
-                    "Covalently inter-chain disulfide-linked heteromer ({crashed_ids}; combined pI = {:.2}, Z(pH 7.40) = {:+.2}) falls inside the pH 7.40 isoelectric precipitation zone; safe co-lysis window identified at pH {ph_min:.2}..{ph_max:.2} (optimal pH {optimal_ph:.2}, {buffer}, assembly |Z| = {min_abs_z:.2}).",
-                    audit.active_pi, audit.net_charge_ph74,
+                    "Cytosolic heteromer spans opposing acidic and basic subunit isoelectric points (pI {min_pi:.2}..{max_pi:.2}{id_clause}; min pI < 6.50 and max pI > 8.50), carrying opposite net charges across physiological lysis pH 6.50..=8.50."
                 ),
             )
-            .with_chain_ids(ids)
-            .with_remediation(format!(
-                "Purify covalent heteromer at pH {optimal_ph:.2} using {buffer} (safe window pH {ph_min:.2}..{ph_max:.2}) with >= 150-300 mM NaCl."
-            )),
-        );
-        return (directive, diag);
-    }
-    if let Some((ph_min, ph_max, optimal_ph, buffer, min_abs_z)) =
-        find_best_single_species_ph_run(audit, MIN_NARROW_SAFE_PH_WINDOW_POINTS)
-    {
-        let directive = ComplexBufferDirective::NarrowWindow {
-            ph_min,
-            ph_max,
-            optimal_ph,
-            recommended_buffer: buffer,
-        };
-        let diag = CheckEmission::issue(
+            .with_chain_ids(offending_ids)
+            .with_remediation(neutral_remediation),
+        )),
+        CytosolicHeteromerBufferOutcome::ConflictNoSharedWindow => Some(CheckEmission::issue(
             AuditIssueDto::for_complex(
-                AuditIssueSeverity::Info,
+                AuditIssueSeverity::Warning,
                 ConstructDiagnosticCategory::BufferAndIsoelectric,
-                AuditIssueCode::ComplexBufferPhNarrowWindow,
+                AuditIssueCode::ComplexBufferPhConflict,
                 format!(
-                    "Covalently inter-chain disulfide-linked heteromer ({crashed_ids}; combined pI = {:.2}, Z(pH 7.40) = {:+.2}) falls inside the pH 7.40 isoelectric precipitation zone, but a working narrow crash-free window exists at pH {ph_min:.2}..{ph_max:.2} (optimal pH {optimal_ph:.2}, {buffer}, assembly |Z| = {min_abs_z:.2}).",
-                    audit.active_pi, audit.net_charge_ph74,
+                    "Cytosolic heteromer subunit isoelectric exclusion bands (|pH - pI| < 0.50; pI {min_pi:.2}..{max_pi:.2}{id_clause}) leave no shared safe window across pH 6.00..=8.50."
                 ),
             )
-            .with_chain_ids(ids)
-            .with_remediation(format!(
-                "Purify covalent heteromer at pH {optimal_ph:.2} using {buffer} (narrow safe window pH {ph_min:.2}..{ph_max:.2}; maintain tight ±0.10 pH control) with >= 150-300 mM NaCl."
-            )),
-        );
-        return (directive, diag);
+            .with_chain_ids(offending_ids)
+            .with_remediation(neutral_remediation),
+        )),
     }
-    let directive = ComplexBufferDirective::NoJointSafeWindow;
-    let diag = CheckEmission::issue(
-        AuditIssueDto::for_complex(
-            AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            AuditIssueCode::ComplexBufferPhConflict,
-            format!(
-                "No contiguous >= 0.40 pH safe window in pH 6.00..=8.50 for covalently inter-chain disulfide-linked heteromer ({crashed_ids}; combined pI = {:.2}, Z(pH 7.40) = {:+.2}).",
-                audit.active_pi, audit.net_charge_ph74,
-            ),
-        )
-        .with_chain_ids(ids)
-        .with_remediation(
-            "Use high ionic strength (300-500 mM NaCl + 5-10% glycerol or 50-200 mM L-Arg/L-Glu osmolytes), shift buffer pH outside 6.0-8.5 if stability permits (e.g., acetate pH 5.0-5.5 or CHES/CAPS pH 9.0), or fuse a charged solubility tag to shift the covalent assembly pI."
-                .to_owned(),
-        ),
-    );
-    (directive, diag)
 }
 
-fn evaluate_effective_species_colysis(
-    chains_len: usize,
-    species: &[EffectiveTitrationSpecies],
-    used_covalent_merge: bool,
-    stoichiometry: ComplexStoichiometryKind,
-    policy: crate::dto::AuditPolicyContext,
-) -> (ComplexBufferDirective, CheckEmission) {
-    if used_covalent_merge && species.len() == 1 {
-        return evaluate_single_covalent_assembly_ph_diagnostic(&species[0]);
-    }
-    let subunits: Vec<ComplexSubunitTitrationInput> = species.iter().map(|s| s.input).collect();
-    let (directive, mut diag) = build_complex_colysis_ph_diagnostic_with_directive(
-        chains_len,
-        &subunits,
-        stoichiometry,
-        policy,
-    );
-    if used_covalent_merge
-        && let CheckEmissionInner::Issue(ref mut issue) = diag.0
-        && !issue.chain_ids.is_empty()
-    {
-        let rep_usize: Vec<usize> = issue
-            .chain_ids
-            .iter()
-            .filter_map(|&id| usize::try_from(id).ok())
-            .collect();
-        let expanded = expand_crashed_species_chain_ids(species, &rep_usize);
-        if expanded != issue.chain_ids {
-            let old_label = format_offending_chain_ids(&issue.chain_ids);
-            let new_label = format_offending_chain_ids(&expanded);
-            let old_ratio = format!("{}/{chains_len}", issue.chain_ids.len());
-            let new_ratio = format!("{}/{chains_len}", expanded.len());
-            issue.message = issue
-                .message
-                .replacen(&old_ratio, &new_ratio, 1)
-                .replacen(&old_label, &new_label, 1);
-            issue.chain_ids = expanded;
+fn colysis_emissions_unchanged(
+    raw: Option<&CheckEmission>,
+    cropped: Option<&CheckEmission>,
+) -> bool {
+    match (raw.map(|e| &e.0), cropped.map(|e| &e.0)) {
+        (None, None) => true,
+        (Some(CheckEmissionInner::Pass(a)), Some(CheckEmissionInner::Pass(b))) => a == b,
+        (Some(CheckEmissionInner::Skipped(a)), Some(CheckEmissionInner::Skipped(b))) => {
+            a.code == b.code
         }
-    }
-    (directive, diag)
-}
-
-fn colysis_emissions_unchanged(raw: &CheckEmission, cropped: &CheckEmission) -> bool {
-    match (&raw.0, &cropped.0) {
-        (CheckEmissionInner::Pass(a), CheckEmissionInner::Pass(b)) => a == b,
-        (CheckEmissionInner::Skipped(a), CheckEmissionInner::Skipped(b)) => a.code == b.code,
-        (CheckEmissionInner::Issue(a), CheckEmissionInner::Issue(b)) => {
+        (Some(CheckEmissionInner::Issue(a)), Some(CheckEmissionInner::Issue(b))) => {
             a.code == b.code
                 && a.severity == b.severity
                 && a.message == b.message
@@ -1011,10 +274,27 @@ fn colysis_emissions_unchanged(raw: &CheckEmission, cropped: &CheckEmission) -> 
     }
 }
 
-/// Emits deferred multimer per-chain pH 7.40 buffer diagnostics (strictly on canonical
-/// non-duplicate summaries, inline with the resolved [`ComplexBufferDirective`]) alongside raw
-/// and post-crop complex co-lysis pH diagnostics into write-only [`DiagnosticSink`]s
-/// (`INV-S3A-COV-BUFFER-5`, `INV-PR3-RW9-INLINE-COLYSIS-PH-6`, `INV-AUDIT-WRITEONLY-SINK-1`).
+fn collect_distinct_subunit_buffers(
+    summaries: &[ChainEvaluatedSummary],
+    use_cropped: bool,
+) -> Vec<(u32, IsoelectricBufferAuditDto)> {
+    summaries
+        .iter()
+        .filter(|s| s.identical_to_chain_id.is_none())
+        .filter_map(|s| {
+            let audit = if use_cropped {
+                s.cropped_buffer_audit.or(s.buffer_audit)?
+            } else {
+                s.buffer_audit?
+            };
+            Some((s.chain_id, audit))
+        })
+        .collect()
+}
+
+/// Emits raw and post-crop complex buffer compatibility diagnostics strictly for
+/// `ConstructCompartmentIntent::Cytosolic` heteromers into write-only [`DiagnosticSink`]s
+/// (`INV-3`, `INV-AUDIT-WRITEONLY-SINK-1`).
 pub(crate) fn emit_multimer_buffer_and_colysis_diagnostics(
     summaries: &[ChainEvaluatedSummary],
     stoichiometry: ComplexStoichiometryKind,
@@ -1022,91 +302,36 @@ pub(crate) fn emit_multimer_buffer_and_colysis_diagnostics(
     raw_sink: &mut DiagnosticSink,
     post_crop_sink: &mut DiagnosticSink,
 ) {
-    if !stoichiometry.is_multimer() {
+    if policy.intent != ConstructCompartmentIntent::Cytosolic
+        || stoichiometry != ComplexStoichiometryKind::Heteromer
+    {
         return;
     }
-    let valid_summaries: Vec<&ChainEvaluatedSummary> = summaries
-        .iter()
-        .filter(|s| s.buffer_audit.is_some())
-        .collect();
-    if valid_summaries.len() < 2 {
-        for s in &valid_summaries {
-            if s.identical_to_chain_id.is_none() {
-                emit_chain_ph74_buffer_diagnostic(
-                    s.chain_id,
-                    s.raw_buffer_slice,
-                    stoichiometry,
-                    None,
-                    raw_sink,
-                );
-                if let Some(cropped_slice) = s.cropped_buffer_slice {
-                    emit_chain_ph74_buffer_diagnostic(
-                        s.chain_id,
-                        cropped_slice,
-                        stoichiometry,
-                        None,
-                        post_crop_sink,
-                    );
-                }
-            }
-        }
+    let raw_subunits = collect_distinct_subunit_buffers(summaries, false);
+    if raw_subunits.len() < 2 {
         return;
     }
-    let (raw_species, raw_covalent) =
-        build_effective_titration_species(&valid_summaries, stoichiometry, false);
-    let (raw_directive, raw_diag) = evaluate_effective_species_colysis(
-        valid_summaries.len(),
-        &raw_species,
-        raw_covalent,
-        stoichiometry,
-        policy,
-    );
-    for s in &valid_summaries {
-        if s.identical_to_chain_id.is_none() {
-            emit_chain_ph74_buffer_diagnostic(
-                s.chain_id,
-                s.raw_buffer_slice,
-                stoichiometry,
-                Some(raw_directive),
-                raw_sink,
-            );
-        }
-    }
+    let raw_diag =
+        build_cytosolic_heteromer_buffer_emission(policy.intent, stoichiometry, &raw_subunits);
 
-    let any_cropped = valid_summaries
+    let any_cropped = summaries
         .iter()
-        .any(|s| s.cropped_buffer_audit.is_some());
+        .any(|s| s.identical_to_chain_id.is_none() && s.cropped_buffer_audit.is_some());
     if !any_cropped {
-        raw_sink.emit(raw_diag);
+        if let Some(diag) = raw_diag {
+            raw_sink.emit(diag);
+        }
         return;
     }
 
-    let (cropped_species, cropped_covalent) =
-        build_effective_titration_species(&valid_summaries, stoichiometry, true);
-    let (cropped_directive, cropped_diag) = evaluate_effective_species_colysis(
-        valid_summaries.len(),
-        &cropped_species,
-        cropped_covalent,
-        stoichiometry,
-        policy,
-    );
-    for s in &valid_summaries {
-        if s.identical_to_chain_id.is_none()
-            && let Some(cropped_slice) = s.cropped_buffer_slice
-        {
-            emit_chain_ph74_buffer_diagnostic(
-                s.chain_id,
-                cropped_slice,
-                stoichiometry,
-                Some(cropped_directive),
-                post_crop_sink,
-            );
-        }
+    let cropped_subunits = collect_distinct_subunit_buffers(summaries, true);
+    let cropped_diag =
+        build_cytosolic_heteromer_buffer_emission(policy.intent, stoichiometry, &cropped_subunits);
+    let unchanged = colysis_emissions_unchanged(raw_diag.as_ref(), cropped_diag.as_ref());
+    if let Some(diag) = raw_diag {
+        raw_sink.emit(diag);
     }
-
-    let unchanged = colysis_emissions_unchanged(&raw_diag, &cropped_diag);
-    raw_sink.emit(raw_diag);
-    if !unchanged {
-        post_crop_sink.emit(cropped_diag);
+    if !unchanged && let Some(diag) = cropped_diag {
+        post_crop_sink.emit(diag);
     }
 }

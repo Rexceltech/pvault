@@ -289,11 +289,6 @@ fn wave3_arath_6chain_multimer_lca_pairing_parity_and_permutation_invariance() {
             .any(|d| d.code.as_str() == "MULTIMER_ZERO_PAIRED_SPECIES")
     );
     assert!(
-        rep_std
-            .checks
-            .any_passed_has(pvault_audit::AuditPassCode::MultimerSpeciesPairing)
-    );
-    assert!(
         !rep_std
             .issues
             .iter()

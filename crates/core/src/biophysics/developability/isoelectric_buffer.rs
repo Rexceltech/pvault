@@ -90,7 +90,7 @@ pub enum Ph74BufferRiskTier {
     /// Outside precipitation zone (`|7.40 - pI| > 0.50` and `|Z(7.40)| >= 1.50`).
     Safe = 0,
     /// Outside `|7.40 - pI| > 0.50` with `|Z(7.40)| < 1.50`, but demonstrably hydrophilic and
-    /// soluble (`protein_sol_score >= 0.55` and `gravy < -0.20`): emit `Info` (`LOW_NET_CHARGE_PH74`).
+    /// soluble (`protein_sol_score >= 0.55` and `gravy < -0.20`).
     LowChargeHydrophilicInfo = 1,
     /// Inside `|7.40 - pI| <= 0.50` (always `Warning`) or low net charge without high hydrophilic
     /// solubility: emit `Warning` (`ISOELECTRIC_CRASH_PH74`).

@@ -42,8 +42,8 @@ use crate::diagnostics::{
     emit_complex_opt_out_skipped_diagnostics, partition_check_emissions,
 };
 use crate::domak_3d::{
-    Domak3dInput, evaluate_construct_domain_completeness_domak_3d,
-    evaluate_domain_completeness_domak_3d,
+    Domak3dInput, detect_interior_dssp_sse_deletion,
+    evaluate_construct_template_domain_coverage_fallback,
 };
 use crate::dto::{
     AuditIssueSeverity, AuditPolicyContext, AuditTargetKind, ConstructColumnViolationDto,
@@ -2398,7 +2398,7 @@ fn pr5_internal_buried_ss_core_deletion_triggers_truncated_fold_while_intact_pas
     let plddts = vec![92u8; n];
     let quality = PerResidue3dQuality::PredictedPlddt(&plddts);
     let run = |map: &[Option<ConstructPos0>], q_res: &[Residue]| {
-        evaluate_domain_completeness_domak_3d(&Domak3dInput {
+        detect_interior_dssp_sse_deletion(&Domak3dInput {
             atoms: &atoms,
             residues: Some(&seq),
             quality,
@@ -2410,7 +2410,7 @@ fn pr5_internal_buried_ss_core_deletion_triggers_truncated_fold_while_intact_pas
     };
 
     let intact_map: Vec<_> = (0..n).map(ConstructPos0::try_from_usize).collect();
-    assert_eq!(run(&intact_map, &seq), DomainCompleteness::Complete);
+    assert_eq!(run(&intact_map, &seq), None);
 
     let (mut del_map, mut del_seq, mut q) =
         (Vec::with_capacity(n), Vec::with_capacity(n - 10), 0usize);
@@ -2425,7 +2425,7 @@ fn pr5_internal_buried_ss_core_deletion_triggers_truncated_fold_while_intact_pas
     }
     assert!(matches!(
         run(&del_map, &del_seq),
-        DomainCompleteness::TruncatedFold { .. }
+        Some(DomainCompleteness::InteriorSseDeletion { .. })
     ));
 
     let divergent_map: Vec<_> = (0..n)
@@ -2435,10 +2435,10 @@ fn pr5_internal_buried_ss_core_deletion_triggers_truncated_fold_while_intact_pas
                 .flatten()
         })
         .collect();
-    assert_eq!(run(&divergent_map, &seq), DomainCompleteness::Complete);
+    assert_eq!(run(&divergent_map, &seq), None);
 
     let low_id_seq = vec![Residue::L; del_seq.len()];
-    assert_eq!(run(&del_map, &low_id_seq), DomainCompleteness::Complete);
+    assert_eq!(run(&del_map, &low_id_seq), None);
 }
 
 struct TradeoffFixture {
@@ -4762,18 +4762,20 @@ fn wave4a_req2_domak_3d_bisected_and_split_pdb_truncation() {
         vec![92u8; 140],
     );
 
-    // 1. Bisected globular domain (1..70 of 140) -> TruncatedFold + warning + suppresses PASS
+    // 1. Bisected globular domain (1..70 of 140) -> TruncatedTemplateFallback + warning + suppresses PASS
     let half_seq = &full_seq[..70];
-    let half_comp = evaluate_construct_domain_completeness_domak_3d(
+    let half_comp = evaluate_construct_template_domain_coverage_fallback(
         &full_p3d,
         &AtomConstructProjection::build(&full_p3d, half_seq),
         half_seq,
     );
-    assert!(matches!(
+    assert_eq!(
         half_comp,
-        DomainCompleteness::TruncatedFold { broken_native_contacts, native_intra_contacts, aligned_domain_cov_pct }
-        if broken_native_contacts >= 15 && native_intra_contacts >= 25 && aligned_domain_cov_pct <= 85
-    ));
+        DomainCompleteness::TruncatedTemplateFallback {
+            retained_aa: 70,
+            domain_aa: 140,
+        }
+    );
     let mut ch_half = make_minimal_chain_dto(half_seq);
     (ch_half.homolog_count, ch_half.neff) = (40, Some(20.0));
     let diags = run_w4a_diags(
@@ -4793,7 +4795,7 @@ fn wave4a_req2_domak_3d_bisected_and_split_pdb_truncation() {
     );
     assert_no_code_str(&diags, "CLADE_CONSERVATION_PASS", "bisected");
 
-    // 2. Split-PDB fragment (1..70) + parallel full-length AFDB track -> still detects TruncatedFold
+    // 2. Split-PDB fragment (1..70) + parallel full-length AFDB track -> still detects truncation
     let mut split_pdb = synth_p3d(
         half_seq,
         full_atoms[..70].to_vec(),
@@ -4817,14 +4819,11 @@ fn wave4a_req2_domak_3d_bisected_and_split_pdb_truncation() {
         &spine_core,
         &[],
     );
-    assert!(matches!(
-        surf_split.domain_completeness,
-        DomainCompleteness::TruncatedFold { .. }
-    ));
+    assert!(surf_split.domain_completeness.is_truncated());
 
     // 3. Control A: intact single globular domain -> Complete
     assert_eq!(
-        evaluate_construct_domain_completeness_domak_3d(
+        evaluate_construct_template_domain_coverage_fallback(
             &full_p3d,
             &AtomConstructProjection::build(&full_p3d, &full_seq),
             &full_seq
@@ -4835,7 +4834,7 @@ fn wave4a_req2_domak_3d_bisected_and_split_pdb_truncation() {
 
 #[test]
 fn wave4a_req2_domak_3d_multidomain_and_disordered_tail_controls() {
-    // Control B: autonomous 2-domain template cropped to lobe 1 -> NOT TruncatedFold
+    // Control B: autonomous 2-domain template cropped to lobe 1 -> NOT truncated
     let two_dom_seq = parse_res(std::str::from_utf8(&diverse_bytes(210, 6)).unwrap());
     let mut two_dom_atoms = build_dense_globular_lobe(100, [0.0, 0.0, 0.0]);
     for k in 0..10u16 {
@@ -4853,17 +4852,14 @@ fn wave4a_req2_domak_3d_multidomain_and_disordered_tail_controls() {
         false,
         vec![92u8; 210],
     );
-    let lobe1_comp = evaluate_construct_domain_completeness_domak_3d(
+    let lobe1_comp = evaluate_construct_template_domain_coverage_fallback(
         &two_dom_p3d,
         &AtomConstructProjection::build(&two_dom_p3d, &two_dom_seq[..100]),
         &two_dom_seq[..100],
     );
-    assert!(!matches!(
-        lobe1_comp,
-        DomainCompleteness::TruncatedFold { .. }
-    ));
+    assert!(!lobe1_comp.is_truncated());
 
-    // Control C: globular core (pLDDT=92) + disordered tail (pLDDT=40) trimmed to core -> NOT TruncatedFold
+    // Control C: globular core (pLDDT=92) + disordered tail (pLDDT=40) trimmed to core -> NOT truncated
     let tail_seq = parse_res(std::str::from_utf8(&diverse_bytes(160, 7)).unwrap());
     let mut tail_atoms = build_dense_globular_lobe(120, [0.0, 0.0, 0.0]);
     for k in 0..40u16 {
@@ -4872,15 +4868,12 @@ fn wave4a_req2_domak_3d_multidomain_and_disordered_tail_controls() {
     let mut q_track = vec![92u8; 120];
     q_track.extend(std::iter::repeat_n(40u8, 40));
     let tail_p3d = synth_p3d(&tail_seq, tail_atoms, "AF-TAIL-F1", false, q_track);
-    let tail_comp = evaluate_construct_domain_completeness_domak_3d(
+    let tail_comp = evaluate_construct_template_domain_coverage_fallback(
         &tail_p3d,
         &AtomConstructProjection::build(&tail_p3d, &tail_seq[..120]),
         &tail_seq[..120],
     );
-    assert!(!matches!(
-        tail_comp,
-        DomainCompleteness::TruncatedFold { .. }
-    ));
+    assert!(!tail_comp.is_truncated());
 }
 
 #[test]
@@ -6040,6 +6033,7 @@ fn lane1a_5_omp_beta_barrel_pross_abstention_composite_multidomain() {
                 antibody_ig_v: false,
                 topology_class: ChainTopologyClass::OuterMembraneBetaBarrel,
                 labeled_domains: &[],
+                pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
                 resolved_3d_mask,
                 single_track_fold_authority: None,
                 suite: crate::diagnostics::AuditSuiteRequest::default(),

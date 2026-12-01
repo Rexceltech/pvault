@@ -1,18 +1,17 @@
 //! 1D Biophysical, Cleavage/Termini, Linker, Topology, & Buffer/Chemical Diagnostic Builders
 //! (`pvault_query::service::audit::diagnostics::one_d_and_topology`).
 
-use super::complex_buffer::ComplexBufferDirective;
 use super::sink::DiagnosticSink;
 use super::{
-    AuditIssueCode, AuditPassCode, AuditSkippedCode, AuditedSlice, ChainBufferEmitSlice,
-    ComplexOptOutCollapseMask, OneDDiagnosticsContext, SliceKind,
+    AuditIssueCode, AuditPassCode, AuditSkippedCode, AuditedSlice, ComplexOptOutCollapseMask,
+    OneDDiagnosticsContext, SliceKind,
 };
 use crate::TagCassetteOutcome;
 use crate::chain_eval::{
     ChainBiologyClass, ChainTopologyClass, ClassifiedNglycSite, ComplexStoichiometryKind,
-    CropDecision, LinkerEvalOutcome, NglycSiteRole, OrganelleTargetingAbstention,
-    OrganelleTargetingKind, OrganelleTargetingOutcome, SequenceComplexityClass, Structural3dRegime,
-    StructuredLiabilityMotif,
+    CropDecision, ExperimentalNTermOverhangOutcome, LinkerEvalOutcome, NglycSiteRole,
+    OrganelleTargetingAbstention, OrganelleTargetingAudit, SequenceComplexityClass,
+    Structural3dRegime, StructuredLiabilityMotif,
 };
 use crate::crop_3d::crop_decision_variant_span;
 use crate::dto::{
@@ -20,11 +19,9 @@ use crate::dto::{
 };
 use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
 use pvault_core::biophysics::{
-    BufferZoneVerdict, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING, DLVO_LOW_CHARGE_HYDROPHILIC_SOL_FLOOR,
-    DetectedTerminalTagDto, DisorderSpanProvenance, EffectiveExpressionHost, LinkerClass,
-    MembraneNTermTopology, NglycOccupancyTier, SignalPeptideProvenance, TagTerminus,
-    TerminalTagKind, TopologySpanKind,
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, DetectedTerminalTagDto,
+    DisorderSpanProvenance, EffectiveExpressionHost, LinkerClass, MembraneNTermTopology,
+    NglycOccupancyTier, SignalPeptideProvenance, TagTerminus, TerminalTagKind, TopologySpanKind,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
 
@@ -2318,190 +2315,82 @@ fn format_buffer_escape_remediation(
             )
         }
         (None, None) => {
-            "No standard non-chelating sulfonate buffer in pH 6.0..=8.5 achieves |pH - pI| > 0.50 and |Z| >= 1.50; use high ionic strength (300-500 mM NaCl + 5-10% glycerol) to screen aggregation."
+            "Use high ionic strength (300-500 mM NaCl + 5-10% glycerol) or screen buffer pH away from the isoelectric point to reduce aggregation."
                 .to_owned()
         }
     }
 }
 
-/// Reflection-symmetric extreme pH 7.40 isoelectric crash threshold (`INV-5`):
-/// `|pI - 7.40| <= 0.30` (with `+1e-5` tolerance so IEEE-754 `7.10_f32` and `7.70_f32` classify
-/// identically) AND `|Z(pH 7.40)| < 1.0`. Non-finite `(active_pi, net_charge_ph74)` fails closed.
+/// Reflection-symmetric extreme pH 7.40 isoelectric crash threshold: `|pI - 7.40| <= 0.30`
+/// (with `+1e-5` tolerance so `7.10_f32` and `7.70_f32` classify identically). Non-finite
+/// `active_pi` fails closed.
 #[inline]
-fn is_extreme_ph74_isoelectric_crash(
-    buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
-) -> bool {
-    if !buf.active_pi.is_finite() || !buf.net_charge_ph74.is_finite() {
-        return true;
-    }
-    (f64::from(buf.active_pi) - 7.40_f64).abs() <= 0.30_f64 + 1e-5
-        && f64::from(buf.net_charge_ph74.abs()) < 1.0_f64
+fn is_extreme_ph74_isoelectric_crash(active_pi: f32) -> bool {
+    !active_pi.is_finite() || (f64::from(active_pi) - 7.40_f64).abs() <= 0.30_f64 + 1e-5
 }
 
-fn format_ph74_buffer_remediation(
-    buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
-    stoichiometry: ComplexStoichiometryKind,
-    complex_directive: Option<ComplexBufferDirective>,
-) -> String {
-    let esc = format_buffer_escape_remediation(buf);
-    if stoichiometry.is_multimer() {
-        let directive = complex_directive.unwrap_or(ComplexBufferDirective::NoJointSafeWindow);
-        format!(
-            "{} Monomer note: {esc}",
-            directive.format_inline_supersede_clause()
-        )
-    } else {
-        esc
-    }
-}
-
-fn resolve_isoelectric_crash_severity_and_remediation(
-    buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
-    stoichiometry: ComplexStoichiometryKind,
-    complex_directive: Option<ComplexBufferDirective>,
-) -> (AuditIssueSeverity, String) {
-    let rem = format_ph74_buffer_remediation(buf, stoichiometry, complex_directive);
-    let sev = if !stoichiometry.is_multimer() && is_extreme_ph74_isoelectric_crash(buf) {
-        AuditIssueSeverity::Warning
-    } else {
-        AuditIssueSeverity::Info
-    };
-    (sev, rem)
-}
-
-/// Resolves the reflection-symmetric pH 7.40 [`BufferZoneVerdict`] for `buf`, reconciling
-/// `buf.in_precipitation_zone` (unrounded 17-knot interpolation) with `buf.buffer_zone_verdict()`
-/// (exact `f32` bit-symmetric `|7.40 - pI| <= 0.50` across `6.90_f32` and `7.90_f32`):
-/// - Non-finite `(active_pi, net_charge_ph74)` fails closed to `IsoelectricCrash`.
-/// - Degenerate empty/default slices (`is_empty_slice() && !in_precipitation_zone`) classify as `Safe`.
-/// - On non-empty curves or flagged audits, `BufferZoneVerdict::IsoelectricCrash` takes precedence
-///   (preserving `6.90_f32`/`7.90_f32` symmetry), while boundary-rounded `Safe` with
-///   `in_precipitation_zone == true` maps to `LowNetChargeOnly` (zero `PASS` contradiction).
+/// Returns `true` iff `active_pi` falls inside the physiological pH 7.40 Bjellqvist isoelectric
+/// proximity zone (`|7.40 - active_pi| <= 0.50`, symmetric across `6.90_f32` and `7.90_f32`,
+/// failing closed on non-finite values).
 #[inline]
-fn resolve_reconciled_ph74_verdict(
-    buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
-) -> BufferZoneVerdict {
-    if !buf.active_pi.is_finite() || !buf.net_charge_ph74.is_finite() {
-        return BufferZoneVerdict::IsoelectricCrash;
-    }
-    if !buf.in_precipitation_zone && buf.is_empty_slice() {
-        return BufferZoneVerdict::Safe;
-    }
-    match buf.buffer_zone_verdict() {
-        BufferZoneVerdict::IsoelectricCrash => BufferZoneVerdict::IsoelectricCrash,
-        BufferZoneVerdict::LowNetChargeOnly => BufferZoneVerdict::LowNetChargeOnly,
-        BufferZoneVerdict::Safe if buf.in_precipitation_zone => BufferZoneVerdict::LowNetChargeOnly,
-        BufferZoneVerdict::Safe => BufferZoneVerdict::Safe,
-    }
+fn is_in_ph74_isoelectric_zone(active_pi: f32) -> bool {
+    !active_pi.is_finite()
+        || f64::from((7.40_f32 - active_pi).abs())
+            <= pvault_core::biophysics::ISOELECTRIC_CRASH_PI_MARGIN
 }
 
-/// Formats the canonical near-pI crash reason for an already-classified
-/// [`BufferZoneVerdict::IsoelectricCrash`], deriving `near_pi` directly from the verdict so
-/// `active_pi == 7.90_f32` matches `6.90_f32` symmetrically.
-#[inline]
-fn format_isoelectric_crash_reason(z_ph74: f32) -> &'static str {
-    let low_z = !z_ph74.is_finite()
-        || f64::from(z_ph74.abs()) < pvault_core::biophysics::ISOELECTRIC_CRASH_ABS_Z_FLOOR;
-    if low_z {
-        "|7.40 - pI| <= 0.50 and |Z| < 1.50 risk aggregation during IMAC/lysis"
-    } else {
-        "|7.40 - pI| <= 0.50 proximity to isoelectric point risks aggregation during IMAC/lysis"
-    }
-}
-
-/// Emits chain-level pH 7.40 buffer/isoelectric diagnostic (`ISOELECTRIC_CRASH_PH74`,
-/// `LOW_NET_CHARGE_PH74`, or `BufferSolubilityPh74Pass`) once in a single write-only pass
-/// (`INV-PR3-RW9-INLINE-COLYSIS-PH-6`, `INV-AUDIT-WRITEONLY-SINK-1`).
-pub(super) fn emit_chain_ph74_buffer_diagnostic(
+/// Emits chain-level pH 7.40 Bjellqvist isoelectric diagnostic (`ISOELECTRIC_CRASH_PH74` or
+/// `BufferSolubilityPh74Pass`) strictly for `ConstructCompartmentIntent::Cytosolic` chains
+/// (zero buffer-conflict warnings on `Secreted` or `Membrane`; zero unnormalized `|Z| < 1.50`
+/// heuristics).
+fn emit_chain_ph74_buffer_diagnostic(
     chain_id: u32,
-    slice: ChainBufferEmitSlice,
+    intent: ConstructCompartmentIntent,
+    buf_opt: Option<&pvault_core::biophysics::IsoelectricBufferAuditDto>,
     stoichiometry: ComplexStoichiometryKind,
-    complex_buffer_directive: Option<ComplexBufferDirective>,
     out: &mut DiagnosticSink,
 ) {
-    let Some(ref buf) = slice.buffer_audit else {
+    if intent != ConstructCompartmentIntent::Cytosolic {
+        return;
+    }
+    let Some(buf) = buf_opt else {
         return;
     };
-    let cys_note = if buf.non_titratable_cys_masked > 0 {
-        format!(
-            " ({} non-titratable disulfide/metal Cys masked)",
-            buf.non_titratable_cys_masked
-        )
-    } else {
-        String::new()
-    };
-    match resolve_reconciled_ph74_verdict(buf) {
-        BufferZoneVerdict::IsoelectricCrash => {
-            let reason = format_isoelectric_crash_reason(buf.net_charge_ph74);
-            let (sev, rem) = resolve_isoelectric_crash_severity_and_remediation(
-                buf,
-                stoichiometry,
-                complex_buffer_directive,
-            );
-            out.emit_issue(
-                AuditIssueDto::for_chain(
-                    chain_id,
-                    sev,
-                    ConstructDiagnosticCategory::BufferAndIsoelectric,
-                    None,
-                    AuditIssueCode::IsoelectricCrashPh74,
-                    format!(
-                        "Isoelectric precipitation zone at pH 7.40: active pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.2} ({reason}).",
-                        buf.active_pi, buf.net_charge_ph74
-                    ),
-                )
-                .with_remediation(rem),
-            );
-        }
-        BufferZoneVerdict::LowNetChargeOnly => {
-            let chain_gravy = slice.gravy.unwrap_or(f32::NAN);
-            let hydrophilic_soluble = slice
-                .protein_sol_score
-                .is_some_and(|s| s.is_finite() && s >= DLVO_LOW_CHARGE_HYDROPHILIC_SOL_FLOOR)
-                && chain_gravy.is_finite()
-                && chain_gravy < DLVO_LOW_CHARGE_HYDROPHILIC_GRAVY_CEILING;
-            if hydrophilic_soluble {
-                out.emit_issue(
-                    AuditIssueDto::for_chain(
-                        chain_id,
-                        AuditIssueSeverity::Info,
-                        ConstructDiagnosticCategory::BufferAndIsoelectric,
-                        None,
-                        AuditIssueCode::LowNetChargePh74,
-                        format!(
-                            "Low net charge at pH 7.40 (Z = {:+.2}, |Z| < 1.50), but active pI = {:.2}{cys_note} clears pH 7.40 by > 0.50 and hydrophilic solubility is high (Protein-Sol = {:.2}, GRAVY = {:+.2}).",
-                            buf.net_charge_ph74,
-                            buf.active_pi,
-                            slice.protein_sol_score.unwrap_or(0.0),
-                            chain_gravy,
-                        ),
-                    )
-                    .with_remediation(
-                        "Maintain >= 150 mM NaCl in pH 7.40 lysis/SEC buffers (or shift pH away from pI if concentrating above 10 mg/mL).",
-                    ),
-                );
+    if buf.is_empty_slice() && buf.active_pi.is_finite() {
+        out.emit_pass_chain(chain_id, AuditPassCode::BufferSolubilityPh74Pass);
+        return;
+    }
+    if is_in_ph74_isoelectric_zone(buf.active_pi) {
+        let cys_note = if buf.non_titratable_cys_masked > 0 {
+            format!(
+                " ({} non-titratable disulfide/metal Cys masked)",
+                buf.non_titratable_cys_masked
+            )
+        } else {
+            String::new()
+        };
+        let sev =
+            if !stoichiometry.is_multimer() && is_extreme_ph74_isoelectric_crash(buf.active_pi) {
+                AuditIssueSeverity::Warning
             } else {
-                let rem =
-                    format_ph74_buffer_remediation(buf, stoichiometry, complex_buffer_directive);
-                out.emit_issue(
-                    AuditIssueDto::for_chain(
-                        chain_id,
-                        AuditIssueSeverity::Info,
-                        ConstructDiagnosticCategory::BufferAndIsoelectric,
-                        None,
-                        AuditIssueCode::LowNetChargePh74,
-                        format!(
-                            "Low net charge at pH 7.40: active pI = {:.2}{cys_note} clears pH 7.40 by > 0.50, but net charge Z(pH 7.40) = {:+.2} (|Z| < 1.50 low net electrostatic repulsion; select buffer pH or salt to avoid aggregation during IMAC/lysis).",
-                            buf.active_pi, buf.net_charge_ph74
-                        ),
-                    )
-                    .with_remediation(rem),
-                );
-            }
-        }
-        BufferZoneVerdict::Safe => {
-            out.emit_pass_chain(chain_id, AuditPassCode::BufferSolubilityPh74Pass);
-        }
+                AuditIssueSeverity::Info
+            };
+        out.emit_issue(
+            AuditIssueDto::for_chain(
+                chain_id,
+                sev,
+                ConstructDiagnosticCategory::BufferAndIsoelectric,
+                None,
+                AuditIssueCode::IsoelectricCrashPh74,
+                format!(
+                    "Isoelectric precipitation zone at pH 7.40: active pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.2} (|7.40 - pI| <= 0.50 proximity to isoelectric point risks aggregation during IMAC/lysis).",
+                    buf.active_pi, buf.net_charge_ph74
+                ),
+            )
+            .with_remediation(format_buffer_escape_remediation(buf)),
+        );
+    } else {
+        out.emit_pass_chain(chain_id, AuditPassCode::BufferSolubilityPh74Pass);
     }
 }
 
@@ -2564,22 +2453,13 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
     slice: &AuditedSlice<'_>,
     out: &mut DiagnosticSink,
 ) {
-    // Monomers (or direct slice tests supplying a pre-resolved ComplexBufferDirective) emit pH 7.40
-    // buffer diagnostics inline; multimers defer to Stage-4 `emit_multimer_buffer_and_colysis_diagnostics`
-    // so the resolved co-lysis pH directive is embedded in a single write-only pass.
-    if !slice.stoichiometry.is_multimer() || slice.one_d_ctx.complex_buffer_directive.is_some() {
-        emit_chain_ph74_buffer_diagnostic(
-            slice.chain.chain_id,
-            ChainBufferEmitSlice {
-                buffer_audit: slice.chain.buffer_audit,
-                gravy: slice.chain.gravy,
-                protein_sol_score: slice.chain.protein_sol_score,
-            },
-            slice.stoichiometry,
-            slice.one_d_ctx.complex_buffer_directive,
-            out,
-        );
-    }
+    emit_chain_ph74_buffer_diagnostic(
+        slice.chain.chain_id,
+        slice.policy.intent,
+        slice.chain.buffer_audit.as_ref(),
+        slice.stoichiometry,
+        out,
+    );
 
     if !slice
         .opt_out_collapse_mask
@@ -2823,98 +2703,94 @@ fn append_cytosolic_protein_sol_diagnostics(
     }
 }
 
-/// Emits either a strictly 3D-overhang-corroborated organelle targeting / GPI-anchor maturation
-/// advisory (`AuditIssueCode::OrganelleTargetingSignalDetected`) or an explicit
-/// `INV-SCI-EXTERNAL-ORACLE-1` `Skipped` abstention record
+/// Emits objective experimental mature-PDB N-terminal overhang findings and eukaryotic `Secreted`
+/// C-terminal `[KH]DEL` ER-retention motif warnings (`AuditIssueCode::OrganelleTargetingSignalDetected`),
+/// or an explicit `INV-SCI-EXTERNAL-ORACLE-1` `Skipped` abstention record
 /// (`AuditSkippedCode::OrganelleTargetingCheckSkipped`) when no qualifying experimental 3D
-/// mature-structure reference is present (`INV-4`, `INV-AUDIT-STAGE-SSOT-4`).
+/// mature-structure reference is present and no ER-retention motif was found (`INV-4`,
+/// `INV-AUDIT-STAGE-SSOT-4`).
 pub(super) fn append_chain_organelle_targeting_diagnostic(
     chain: &ChainViabilityDto,
-    policy: AuditPolicyContext,
-    outcome: OrganelleTargetingOutcome,
+    audit: &OrganelleTargetingAudit,
     out: &mut DiagnosticSink,
 ) {
     let cat = ConstructDiagnosticCategory::TopologyAndIntent;
-    match outcome {
-        OrganelleTargetingOutcome::NotApplicable | OrganelleTargetingOutcome::NoneDetected => {}
-        OrganelleTargetingOutcome::Skipped(
+    match &audit.pdb_n_overhang {
+        ExperimentalNTermOverhangOutcome::NotApplicable
+        | ExperimentalNTermOverhangOutcome::NoneDetected => {}
+        ExperimentalNTermOverhangOutcome::Skipped(
             OrganelleTargetingAbstention::NoExperimental3dReference,
         ) => {
-            out.emit_skipped_chain(
-                chain.chain_id,
-                AuditSkippedCode::OrganelleTargetingCheckSkipped,
-                "Organelle/GPI overhang check skipped: no experimental PDB 3D reference (>=80% id, >=40 aa).",
-            );
+            if audit.er_retention.is_none() {
+                out.emit_skipped_chain(
+                    chain.chain_id,
+                    AuditSkippedCode::OrganelleTargetingCheckSkipped,
+                    "Mature-PDB N-terminal overhang check skipped: no experimental PDB 3D reference (>=80% id, >=40 aa).",
+                );
+            }
         }
-        OrganelleTargetingOutcome::Detected {
-            kind,
+        ExperimentalNTermOverhangOutcome::Detected {
+            template_accession,
             overhang_span,
             mature_boundary_1based,
             template_pct_id,
+            has_organelle_hint,
         } => {
             let s = overhang_span.start_1based();
             let e = overhang_span.end_1based();
             let len = overhang_span.len_u16();
             let bound = mature_boundary_1based.get();
-            let (severity, msg, rem) = match kind {
-                OrganelleTargetingKind::MitochondrialTargetingSequence => (
-                    AuditIssueSeverity::Warning,
-                    format!(
-                        "3D-overhang-corroborated N-terminal {} detected at aa {s}..={e} ({len} aa upstream of mature experimental PDB start at residue {bound}, {template_pct_id}% identity); uncleaved amphipathic Arg-rich MTS peptides are not processed in recombinant expression and degrade yield/solubility.",
-                        kind.display_label()
-                    ),
-                    format!(
-                        "Truncate the N-terminal mitochondrial targeting sequence (aa {s}..={e}) and initiate expression at mature residue {bound} (prepend initiator Met for cytosolic expression) to match the processed mature 3D fold."
-                    ),
-                ),
-                OrganelleTargetingKind::ChloroplastTransitPeptide => (
-                    AuditIssueSeverity::Warning,
-                    format!(
-                        "3D-overhang-corroborated N-terminal {} detected at aa {s}..={e} ({len} aa upstream of mature experimental PDB start at residue {bound}, {template_pct_id}% identity); uncleaved Ser/Thr-rich basic CTP transit peptides are not processed in recombinant expression.",
-                        kind.display_label()
-                    ),
-                    format!(
-                        "Truncate the N-terminal chloroplast transit peptide (aa {s}..={e}) and initiate expression at mature residue {bound} (prepend initiator Met for cytosolic expression) to match the processed mature 3D fold."
-                    ),
-                ),
-                OrganelleTargetingKind::GpiAnchorPropeptide => {
-                    if policy.intent == ConstructCompartmentIntent::Membrane {
-                        (
-                            AuditIssueSeverity::Info,
-                            format!(
-                                "3D-overhang-corroborated {} detected at aa {s}..={e} ({len} aa downstream of mature experimental PDB C-terminus at residue {bound}, {template_pct_id}% identity); eukaryotic GPI transamidase cleaves at the ω-site and attaches a plasma-membrane lipid anchor.",
-                                kind.display_label()
-                            ),
-                            format!(
-                                "Retain the C-terminal GPI-anchor propeptide (aa {s}..={e}) if native eukaryotic plasma-membrane GPI tethering is intended; otherwise truncate at mature residue {bound} to produce a soluble ectodomain."
-                            ),
-                        )
-                    } else {
-                        (
-                            AuditIssueSeverity::Warning,
-                            format!(
-                                "3D-overhang-corroborated {} detected at aa {s}..={e} ({len} aa downstream of mature experimental PDB C-terminus at residue {bound}, {template_pct_id}% identity); retained C-terminal hydrophobic GPI propeptides tether secreted proteins to the membrane or drive aggregation in soluble expression.",
-                                kind.display_label()
-                            ),
-                            format!(
-                                "Truncate the C-terminal GPI-anchor propeptide (aa {s}..={e}) at mature residue {bound} to express a soluble mature ectodomain without hydrophobic membrane-anchor tethering."
-                            ),
-                        )
-                    }
-                }
+            let severity = if *has_organelle_hint {
+                AuditIssueSeverity::Warning
+            } else {
+                AuditIssueSeverity::Info
             };
+            let hint_note = if *has_organelle_hint {
+                " Curated organelle compartment annotations indicate a probable transit/targeting presequence that is not processed in recombinant expression."
+            } else {
+                " Verify whether this N-terminal extension is an uncleaved targeting presequence, propeptide, or native disordered region."
+            };
+            let msg = format!(
+                "Experimental mature PDB template {template_accession} ({template_pct_id}% identity) starts at residue {bound}, leaving an unmodeled N-terminal overhang at aa {s}..={e} ({len} aa).{hint_note}"
+            );
+            let rem = format!(
+                "If aa {s}..={e} is an uncleaved organelle transit peptide or propeptide, truncate it and initiate expression at mature residue {bound} (prepend initiator Met for cytosolic expression) to match experimental template {template_accession}."
+            );
             out.emit_issue(
                 AuditIssueDto::for_chain(
                     chain.chain_id,
                     severity,
                     cat,
-                    Some(overhang_span),
+                    Some(*overhang_span),
                     AuditIssueCode::OrganelleTargetingSignalDetected,
                     msg,
                 )
                 .with_remediation(rem),
             );
         }
+    }
+
+    if let Some(hit) = audit.er_retention {
+        let motif = hit.motif_str();
+        let s = hit.motif_span.start_1based();
+        let e = hit.motif_span.end_1based();
+        let msg = format!(
+            "C-terminal ER-retention motif {motif} detected at aa {s}..={e} under eukaryotic Secreted intent; KDEL/HDEL receptors retrieve tagged proteins from the Golgi back to the ER lumen, blocking extracellular secretion."
+        );
+        let rem = format!(
+            "Delete or mutate the C-terminal {motif} motif (aa {s}..={e}), or append a non-KDEL C-terminal affinity tag downstream of residue {e} to block ER retrieval and restore secretion."
+        );
+        out.emit_issue(
+            AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
+                cat,
+                Some(hit.motif_span),
+                AuditIssueCode::OrganelleTargetingSignalDetected,
+                msg,
+            )
+            .with_remediation(rem),
+        );
     }
 }
 

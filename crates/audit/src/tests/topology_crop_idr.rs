@@ -26,9 +26,7 @@ use crate::crop_3d::{
     is_removed_functional_motif_compartment_plausible, resolve_4layer_3d_soluble_core_crop,
     resolve_intent_crop_decision, score_nterm_cut_candidate,
 };
-use crate::diagnostics::complex_buffer::{
-    ComplexBufferDirective, emit_multimer_buffer_and_colysis_diagnostics,
-};
+use crate::diagnostics::complex_buffer::emit_multimer_buffer_and_colysis_diagnostics;
 use crate::diagnostics::{
     CheckEmission, DiagnosticSink, OneDDiagnosticsContext, SliceKind, dedup_post_crop_against_raw,
 };
@@ -38,9 +36,9 @@ use crate::dto::{
     DiagnosticActionKind,
 };
 use crate::linkers_orthologs::{
-    CompartmentHintClass, LabeledDomainSpan, PdomFamilySummary, PreDomakPdomResult,
-    TAX_ID_SYNTHETIC_CONSTRUCT, TAX_ID_UNIDENTIFIED, is_authoritative_ig_domain_chain_with_cues,
-    is_excluded_ortholog_tax_id, is_within_ortholog_mature_length_window,
+    CompartmentHintClass, LabeledDomainSpan, PreDomakPdomResult, TAX_ID_SYNTHETIC_CONSTRUCT,
+    TAX_ID_UNIDENTIFIED, is_authoritative_ig_domain_chain_with_cues, is_excluded_ortholog_tax_id,
+    is_within_ortholog_mature_length_window,
 };
 use crate::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
@@ -54,12 +52,12 @@ use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto, ProssRescueMutationDto, SerpPatchDto};
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageEvalOptions, CleavageMatureProfileDto,
-    ComplexSubunitTitrationInput, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    ConstructDiagnosticSeverity, ConstructPreFlightStatus, DisorderSpanProvenance,
-    IsoelectricBufferAuditDto, MembraneNTermTopology, NglycOccupancyTier, ProtectedCoreAnchor,
-    RemovedFunctionalMotifDto, SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto,
-    SolubleCoreCropRequest, TerminalBoundaryCapAuditDto, Tm3dSlabEvidence, TmSpanOverride,
-    TopologySpanDto, TopologySpanKind, compute_soluble_core_crop,
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
+    ConstructPreFlightStatus, DisorderSpanProvenance, IsoelectricBufferAuditDto,
+    MembraneNTermTopology, NglycOccupancyTier, ProtectedCoreAnchor, RemovedFunctionalMotifDto,
+    SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto, SolubleCoreCropRequest,
+    TerminalBoundaryCapAuditDto, Tm3dSlabEvidence, TmSpanOverride, TopologySpanDto,
+    TopologySpanKind, compute_soluble_core_crop,
     compute_soluble_core_crop_with_anchors_sp_and_intent, compute_soluble_core_crop_with_request,
     evaluate_isoelectric_buffer_audit, is_within_tm_clearance_1based,
     predict_membrane_n_term_topology,
@@ -1091,13 +1089,13 @@ fn wave6_partial_template_abstention_and_complex_ph_pass() {
 
     let rep_safe = audit_fasta(
         &svc,
-        ">A\nMEEEDDDKKKAEAAEAAEAAEAEE\n>B\nMEEEDDDKKKAEAAEAAEAAEAEE\n",
+        ">A\nMEEEDDDKKKAEAAEAAEAAEAEE\n>B\nMEEEDDDKKKAEAAEAAEAAEAED\n",
     );
     assert_has_code_sev(
         &rep_safe.all_diagnostics(),
         AuditPassCode::ComplexBufferPhPass,
         ConstructDiagnosticSeverity::Pass,
-        "safe dimer",
+        "safe heteromer",
     );
     assert!(rep_safe.all_post_crop_diagnostics().is_empty());
 }
@@ -1450,7 +1448,7 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
 fn edge_case_1b_1c_surface_audit_raw_cys_alignment_and_cropped_complex_ph_sweep() {
     let chain1_seq = concat!(
         "MKTAYIAEQRQISFVESHFSRELEERLGLCEVQAPILSRVGDGTQDNLSGAEKAVQVEVKALPDAQFEVVESLAEWERQT",
-        "GGGSKKGSKKGGSGGGSGGCSKGGGSKGGSKGGGSKGGGS"
+        "KKKRKKKRKKKRKKKRKKCRKKKRKKKRKKKRKKKRKKKR"
     );
     let chain2_seq =
         "MEEEDDDAAEAAEAAEAAEAAEEEDDDAAEAAEAAEAAEAAEEEDDDAAEAAEAAEAAEAAEEEDDDAAEAAEAAEAAEA";
@@ -1470,12 +1468,8 @@ fn edge_case_1b_1c_surface_audit_raw_cys_alignment_and_cropped_complex_ph_sweep(
     );
     assert_eq!(rep.chains.len(), 2);
     let ch1 = &rep.chains[0];
-    assert!(ch1.crop().crop_applied && ch1.buf().in_precipitation_zone);
-    assert!(
-        !ch1.cropped_buffer_audit
-            .expect("cropped buf")
-            .in_precipitation_zone
-    );
+    assert!(ch1.crop().crop_applied && ch1.buf().active_pi > 8.50);
+    assert!(ch1.cropped_buffer_audit.expect("cropped buf").active_pi < 6.50);
 
     let surf1 = ch1.surface_audit.as_ref().expect("ch1 surface_audit");
     assert_eq!(
@@ -1500,7 +1494,12 @@ fn edge_case_1b_1c_surface_audit_raw_cys_alignment_and_cropped_complex_ph_sweep(
         .iter()
         .find(|d| d.chain_id == Some(1) && d.code == AuditIssueCode::ExposedFreeCysteine3d)
         .expect("post cys");
-    assert!(raw_cys.message.starts_with("2 ") && post_cys.message.starts_with("1 "));
+    assert!(
+        raw_cys.message.starts_with("2 ")
+            && raw_cys.message.contains("in template CH1_TPL")
+            && post_cys.message.starts_with("1 ")
+            && post_cys.message.contains("in template CH1_TPL")
+    );
 
     assert!(
         raw.iter()
@@ -1614,6 +1613,7 @@ fn w1b_req1_predicted_sp_clamp_respects_pdom_and_disulfide_and_retracts_below_15
         [LabeledDomainSpan {
             span: cspan(s, e),
             family_name: Some(name.to_owned()),
+            canonical_len_bounds: None,
         }]
     };
     let domain_pf00062 = dom(19, 130, "PF00062");
@@ -2197,45 +2197,13 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
             .emit()
     };
     let diags_ubq = emit_buf(&ubq);
-    assert_has_code_sev(
-        &diags_ubq,
-        AuditIssueCode::LowNetChargePh74,
-        ConstructDiagnosticSeverity::Info,
-        "ubq",
-    );
+    assert_has_code_str(&diags_ubq, "BUFFER_SOLUBILITY_PH74_PASS", "ubq");
     assert_no_code(&diags_ubq, AuditIssueCode::IsoelectricCrashPh74, "ubq");
 
     ubq.protein_sol_score = Some(0.42);
     let diags_flz1 = emit_buf(&ubq);
-    let flz_low =
-        find_code(&diags_flz1, AuditIssueCode::LowNetChargePh74).expect("flz1 low charge");
-    assert_eq!(flz_low.severity, ConstructDiagnosticSeverity::Info);
-    assert!(flz_low.remediation.is_some());
+    assert_has_code_str(&diags_flz1, "BUFFER_SOLUBILITY_PH74_PASS", "flz1");
     assert_no_code(&diags_flz1, AuditIssueCode::IsoelectricCrashPh74, "flz1");
-
-    let hb_subunits = [
-        ComplexSubunitTitrationInput::from_mature_residues(0, &parse_res(HBA_SEQ), 0),
-        ComplexSubunitTitrationInput::from_mature_residues(1, &parse_res(HBB_SEQ), 0),
-    ];
-    let hb_diag_em = crate::diagnostics::complex_buffer::build_complex_colysis_ph_diagnostic(
-        2,
-        &hb_subunits,
-        ComplexStoichiometryKind::Heteromer,
-    );
-    let hb_diag = &flatten_check_emissions(std::slice::from_ref(&hb_diag_em), &[])[0];
-    assert_eq!(
-        (hb_diag.code, hb_diag.severity),
-        (
-            TestDiagCode::Issue(AuditIssueCode::ComplexBufferPhNarrowWindow),
-            ConstructDiagnosticSeverity::Info
-        )
-    );
-    assert!(
-        hb_diag
-            .message
-            .contains("working narrow crash-free co-lysis window")
-            && hb_diag.message.contains("MES")
-    );
 
     assert!(
         is_excluded_ortholog_tax_id(TAX_ID_SYNTHETIC_CONSTRUCT)
@@ -2434,12 +2402,7 @@ fn wave2_pr5_solenoid_1_2_and_3_span_false_tms_all_classify_buried_and_prune_wit
         };
         let mut bio = BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::full_length(&seq));
         bio.tm_helices = u8::try_from(num_tms).expect("u8");
-        let empty_pdom = PreDomakPdomResult {
-            spans: Vec::new(),
-            sea_spans: Vec::new(),
-            cofactors: Vec::new(),
-            family_summary: PdomFamilySummary::default(),
-        };
+        let empty_pdom = PreDomakPdomResult::default();
         let _ = apply_3d_tm_corroboration_and_globular_filter(
             PolypeptideSlice::full_length(&seq),
             ConstructCompartmentIntent::Cytosolic,
@@ -4109,8 +4072,8 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
 }
 
 #[test]
-fn wave4b_4_homomer_buffer_remediation_and_hba_hbb_narrow_window_cross_ref() {
-    // 1. 16x homomer COMPLEX_BUFFER_PH_CONFLICT never advises splitting sub-complexes
+fn wave4b_4_homomer_never_emits_complex_buffer_conflict_and_hba_hbb_compatible() {
+    // 1. 16x cytosolic homomer NEVER emits COMPLEX_BUFFER_PH_CONFLICT (`INV-3`).
     let mut flat_chain = make_minimal_chain_dto(&parse_res(UBQ_SEQ));
     let mut buf = evaluate_isoelectric_buffer_audit(&parse_res("MGGSSTTAALLGGSSTTAALL"));
     buf.active_pi = 7.35;
@@ -4136,70 +4099,28 @@ fn wave4b_4_homomer_buffer_remediation_and_hba_hbb_narrow_window_cross_ref() {
         &mut post_sink,
     );
     let flat_homomer = flatten_check_emissions(&homomer_sink.into_emissions(), &[]);
-    let rem = find_code(&flat_homomer, AuditIssueCode::ComplexBufferPhConflict)
-        .expect("COMPLEX_BUFFER_PH_CONFLICT")
-        .remediation
-        .as_deref()
-        .unwrap_or("");
-    assert!(!rem.contains("acidic and basic sub-complexes"));
     assert!(
-        rem.contains("identical")
-            || rem.contains("ionic strength")
-            || rem.contains("solubility tag")
+        flat_homomer.is_empty(),
+        "Homomers must not emit complex buffer conflict or pass: {flat_homomer:?}"
     );
 
-    // 2. HBA+HBB narrow window cross-reference emitted in one pass (no post-hoc rewrite)
+    // 2. HBA+HBB cytosolic heteromer shares a safe window -> COMPLEX_BUFFER_PH_PASS
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let hb_rep = audit_fasta(
         &svc,
         &format!(">HBA_HUMAN\n{HBA_SEQ}\n>HBB_HUMAN\n{HBB_SEQ}\n"),
     );
-    let hb_diags = hb_rep.all_diagnostics();
-    assert_has_code(
-        &hb_diags,
-        AuditIssueCode::ComplexBufferPhNarrowWindow,
-        "HBA+HBB",
+    assert!(
+        hb_rep
+            .checks
+            .any_passed_has(AuditPassCode::ComplexBufferPhPass)
     );
-    for iso in hb_diags
-        .iter()
-        .filter(|d| d.code == AuditIssueCode::IsoelectricCrashPh74)
-    {
-        let r = iso.remediation.as_deref().unwrap_or("");
-        assert!(!r.contains("see COMPLEX_BUFFER_PH_CONFLICT"));
-        if r.contains("COMPLEX_BUFFER_PH_") {
-            assert!(r.contains("COMPLEX_BUFFER_PH_NARROW_WINDOW"));
-        }
-    }
-
-    let mut synth_ch = make_minimal_chain_dto(&parse_res(HBB_SEQ));
-    synth_ch.buffer_audit = Some(IsoelectricBufferAuditDto {
-        in_precipitation_zone: true,
-        active_pi: 7.40,
-        net_charge_ph74: 0.10,
-        charge_curve_ph55_95: Some([0.10; 17]),
-        recommended_acidic_buffer: Some("MES pH 6.0"),
-        recommended_acidic_charge: Some(3.2),
-        ..IsoelectricBufferAuditDto::default()
-    });
-    let flat_synth = TestDiagFixtureSpec::new(&synth_ch)
-        .stoichiometry(ComplexStoichiometryKind::Heteromer)
-        .one_d_ctx(OneDDiagnosticsContext {
-            complex_buffer_directive: Some(ComplexBufferDirective::NarrowWindow {
-                ph_min: 6.50,
-                ph_max: 6.75,
-                optimal_ph: 6.60,
-                recommended_buffer: "MES",
-            }),
-            ..OneDDiagnosticsContext::default()
-        })
-        .emit();
-    let iso_synth =
-        find_code(&flat_synth, AuditIssueCode::IsoelectricCrashPh74).expect("inline narrow");
-    assert!(iso_synth.remediation.as_deref().is_some_and(|r| {
-        r.contains("COMPLEX_BUFFER_PH_NARROW_WINDOW")
-            && r.contains("6.60")
-            && !r.contains("COMPLEX_BUFFER_PH_CONFLICT")
-    }));
+    assert!(
+        !hb_rep
+            .issues
+            .iter()
+            .any(|d| d.code == AuditIssueCode::ComplexBufferPhConflict)
+    );
 }
 
 #[test]

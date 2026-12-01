@@ -288,7 +288,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
                 quaternary_interface_mask,
             ),
             bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
-            organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
+            organelle_audit: &crate::chain_eval::OrganelleTargetingAudit::default(),
             clade_outcome: &clade_outcome,
             fitness_outcome: &fitness_outcome,
             pross_outcome: &pross_outcome,
@@ -318,16 +318,6 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
             || (None, chain.primary_template.clone()),
             |s| (s.template_source, s.template_accession.clone()),
         );
-    let covalent_heteromer =
-        crate::diagnostics::complex_buffer::CovalentHeteromerEvidence::from_stage_data(
-            chain.seq_len,
-            chain.cys_count,
-            &chain.domains,
-            chain.family_name.as_deref(),
-            biology,
-            chain.surface_audit.as_ref(),
-            &crate::chain_eval::RescueTrackOutcome::NotRequested,
-        );
     crate::ChainEvaluatedSummary {
         chain_id: chain.chain_id,
         identical_to_chain_id: chain.identical_to_chain_id,
@@ -337,20 +327,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         primary_template_accession,
         buffer_audit: chain.buffer_audit,
         cropped_buffer_audit: chain.cropped_buffer_audit,
-        raw_buffer_slice: crate::diagnostics::ChainBufferEmitSlice {
-            buffer_audit: chain.buffer_audit,
-            gravy: chain.gravy,
-            protein_sol_score: chain.protein_sol_score,
-        },
-        cropped_buffer_slice: chain.cropped_buffer_audit.map(|buf| {
-            crate::diagnostics::ChainBufferEmitSlice {
-                buffer_audit: Some(buf),
-                gravy: chain.gravy,
-                protein_sol_score: chain.protein_sol_score,
-            }
-        }),
         has_truncated_globular_domain: false,
-        covalent_heteromer,
         compartment_hints: chain.compartment_hints.clone(),
         oxidizing_3d_disulfides: crate::multimer::count_oxidizing_3d_disulfides(
             chain.surface_audit.as_ref(),
@@ -1707,7 +1684,7 @@ pub(super) struct TestDiagFixtureSpec<'a> {
     pub(super) pyrrolysine_positions: &'a [ConstructPos1],
     pub(super) quaternary_interface_mask: &'a [bool],
     pub(super) bayesian_evidence: crate::chain_eval::ChainBayesianEvidence,
-    pub(super) organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome,
+    pub(super) organelle_audit: crate::chain_eval::OrganelleTargetingAudit,
     pub(super) clade_outcome: Option<crate::chain_eval::CladeEvalOutcome>,
     pub(super) fitness_outcome: Option<crate::chain_eval::FitnessEvalOutcome>,
     pub(super) pross_outcome: Option<
@@ -1754,7 +1731,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             pyrrolysine_positions: &[],
             quaternary_interface_mask: &[],
             bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
-            organelle_outcome: crate::chain_eval::OrganelleTargetingOutcome::NotApplicable,
+            organelle_audit: crate::chain_eval::OrganelleTargetingAudit::default(),
             clade_outcome: None,
             fitness_outcome: None,
             pross_outcome: None,
@@ -1814,11 +1791,6 @@ impl<'a> TestDiagFixtureSpec<'a> {
         stoich: crate::chain_eval::ComplexStoichiometryKind,
     ) -> Self {
         self.stoichiometry = stoich;
-        self
-    }
-
-    pub(super) fn ortholog_ctx(mut self, ctx: crate::diagnostics::OrthologComplexContext) -> Self {
-        self.ortholog_ctx = ctx;
         self
     }
 
@@ -2019,7 +1991,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
                 self.quaternary_interface_mask,
             ),
             bayesian_evidence: self.bayesian_evidence,
-            organelle_outcome: self.organelle_outcome,
+            organelle_audit: &self.organelle_audit,
             clade_outcome: &clade,
             fitness_outcome: &fitness,
             pross_outcome: &pross,

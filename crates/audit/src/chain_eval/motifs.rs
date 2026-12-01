@@ -1245,6 +1245,7 @@ fn append_bayesian_pdom_cofactors(
                 chain_ids: Vec::new(),
                 binding_span: None,
                 bayesian_posterior: Some(posterior),
+                pdb_holo_occupancy: None,
             },
         );
     }

@@ -830,7 +830,7 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
     );
     let svc = build_synthetic_service(dir.path(), &sto, vec![gfp_p3d]);
 
-    // 1. 12-copy flat-titration homomer -> COMPLEX_BUFFER_PH_CONFLICT with homomer-safe remediation
+    // 1. 12-copy flat-titration homomer MUST NOT emit COMPLEX_BUFFER_PH_CONFLICT (`INV-3`).
     let mut homomer_fasta = String::new();
     for i in 1..=12 {
         let _ = writeln!(homomer_fasta, ">ubq_{i}\n{UBQ_MONOMER_76}");
@@ -843,22 +843,12 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
         "12x homomer coherence violations: {:?}",
         check_report_coherence(&hom_rep)
     );
-    let conflict = hom_rep
-        .issues
-        .iter()
-        .find(|d| d.code.as_str() == "COMPLEX_BUFFER_PH_CONFLICT")
-        .expect("12x flat homomer must emit COMPLEX_BUFFER_PH_CONFLICT");
-    let rem = conflict.remediation.as_deref().unwrap_or("");
     assert!(
-        !rem.to_ascii_lowercase()
-            .contains("acidic and basic sub-complexes"),
-        "Homomer remediation must NEVER advise splitting acidic/basic sub-complexes: {rem}"
-    );
-    assert!(
-        rem.contains("identical")
-            || rem.contains("ionic strength")
-            || rem.contains("solubility tag"),
-        "Homomer remediation must offer single-species mitigation: {rem}"
+        !hom_rep
+            .issues
+            .iter()
+            .any(|d| d.code.as_str() == "COMPLEX_BUFFER_PH_CONFLICT"),
+        "12x homomer must NEVER emit COMPLEX_BUFFER_PH_CONFLICT"
     );
 
     // 2. 12-chain complex (11 cytosolic + 1 SP+ secreted chain) -> MULTIMER_COMPARTMENT_CONFLICT Error

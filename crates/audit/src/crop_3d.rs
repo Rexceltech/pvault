@@ -16,10 +16,10 @@
 
 use super::chain_eval::holo_propagate::VettedCofactorContactsBuf;
 use super::chain_eval::outcomes::{
-    CropAbstentionKind, CropAbstentionReason, CropDecision, CropReason, DomainCompleteness,
+    CropAbstentionKind, CropAbstentionReason, CropDecision, CropReason,
 };
 use super::chain_eval::{ChainTopologyClass, PrecomputedChainSpine};
-use super::domak_3d::{Domak3dInput, evaluate_domain_completeness_domak_3d};
+use super::domak_3d::{Domak3dInput, template_crop_induces_domain_truncation};
 use super::linkers_orthologs::LabeledDomainSpan;
 use super::projection::AtomConstructProjection;
 use super::structural_model::{AdmittedDomainTemplate, DomainResidueMap};
@@ -1490,38 +1490,18 @@ fn template_crop_induces_domak_truncation(
     let active_res = p3d_ctx.active_3d_residues();
     let residues = (active_res.len() == n_atoms).then_some(active_res);
     let masked_quality = PerResidue3dQuality::PredictedPlddt(&masked_plddt);
-    let cropped_comp = evaluate_domain_completeness_domak_3d(&Domak3dInput {
-        atoms: &p3d_ctx.atoms0,
-        residues,
-        quality: masked_quality,
-        gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-        atom_to_construct: &cropped_atom_to_construct,
-        construct_len: domak_construct_len,
-        construct_residues: None,
-    });
-    let DomainCompleteness::TruncatedFold {
-        broken_native_contacts: cropped_broken,
-        ..
-    } = cropped_comp
-    else {
-        return false;
-    };
-    let baseline_comp = evaluate_domain_completeness_domak_3d(&Domak3dInput {
-        atoms: &p3d_ctx.atoms0,
-        residues,
-        quality: masked_quality,
-        gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-        atom_to_construct: &proj.atom_to_construct,
-        construct_len: domak_construct_len,
-        construct_residues: None,
-    });
-    match baseline_comp {
-        DomainCompleteness::TruncatedFold {
-            broken_native_contacts: base_broken,
-            ..
-        } => cropped_broken > base_broken,
-        _ => true,
-    }
+    template_crop_induces_domain_truncation(
+        &Domak3dInput {
+            atoms: &p3d_ctx.atoms0,
+            residues,
+            quality: masked_quality,
+            gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
+            atom_to_construct: &proj.atom_to_construct,
+            construct_len: domak_construct_len,
+            construct_residues: None,
+        },
+        &cropped_atom_to_construct,
+    )
 }
 
 fn crop_induces_domak_3d_domain_truncation(

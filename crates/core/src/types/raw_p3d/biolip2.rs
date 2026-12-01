@@ -46,9 +46,8 @@ pub enum CcdChemicalRole {
     ArtifactOrSolvent = 1,
     PolymerTerminalCap = 2,
     StandardOrDPolymerMonomer = 3,
-    ModifiedPolymerResiduePtm = 4,
-    BiologicalCofactor = 5,
-    ExogenousLigand = 6,
+    BiologicalCofactor = 4,
+    ExogenousLigand = 5,
 }
 
 const _: () = assert!(core::mem::size_of::<CcdChemicalRole>() == 1);
@@ -62,10 +61,7 @@ impl CcdChemicalRole {
     pub const fn is_excluded_hetatm(self) -> bool {
         matches!(
             self,
-            Self::ArtifactOrSolvent
-                | Self::PolymerTerminalCap
-                | Self::StandardOrDPolymerMonomer
-                | Self::ModifiedPolymerResiduePtm
+            Self::ArtifactOrSolvent | Self::PolymerTerminalCap | Self::StandardOrDPolymerMonomer
         )
     }
 }
@@ -115,31 +111,6 @@ pub const STANDARD_AND_D_AA_CCD_CODES: [CofactorCode; 39] = [
     CofactorCode::from_ascii_const(b"TRP"),
     CofactorCode::from_ascii_const(b"TYR"),
     CofactorCode::from_ascii_const(b"VAL"),
-];
-
-/// Sorted `.rodata` table of canonical covalent polymer post-translational modifications and
-/// autocatalytic chromophores (`CRO` GFP chromophore, `M3L` trimethyllysine, `SME` Met-sulfoxide,
-/// `SEP`/`TPO`/`PTR` phospho-residues, `KCX` carbamylated Lys, etc.; `INV-AUDIT-ADT-TRUST-8`).
-///
-/// Strictly ascending ASCII order and disjoint from [`BIOLIP2_ARTIFACT_CODES`] (`MSE` is already
-/// classified under [`BIOLIP2_ARTIFACT_CODES`]) and [`ENDOGENOUS_SUBSTRATE_CCD_CODES`].
-pub const COVALENT_PTM_CCD_CODES: [CofactorCode; 16] = [
-    CofactorCode::from_ascii_const(b"ALY"),
-    CofactorCode::from_ascii_const(b"CME"),
-    CofactorCode::from_ascii_const(b"CRO"),
-    CofactorCode::from_ascii_const(b"CSD"),
-    CofactorCode::from_ascii_const(b"CSO"),
-    CofactorCode::from_ascii_const(b"HYP"),
-    CofactorCode::from_ascii_const(b"KCX"),
-    CofactorCode::from_ascii_const(b"M3L"),
-    CofactorCode::from_ascii_const(b"MLY"),
-    CofactorCode::from_ascii_const(b"MLZ"),
-    CofactorCode::from_ascii_const(b"OCS"),
-    CofactorCode::from_ascii_const(b"PCA"),
-    CofactorCode::from_ascii_const(b"PTR"),
-    CofactorCode::from_ascii_const(b"SEP"),
-    CofactorCode::from_ascii_const(b"SME"),
-    CofactorCode::from_ascii_const(b"TPO"),
 ];
 
 impl CofactorClass {

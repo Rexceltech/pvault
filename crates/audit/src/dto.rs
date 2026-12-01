@@ -411,15 +411,20 @@ pub struct CofactorAnnotationDto {
     /// [`ConstructAuditReportDto::cofactors`]; omitted (`0 B`) on per-chain [`ChainViabilityDto::cofactors`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chain_ids: Vec<u32>,
-    /// Internal glass-box Bayesian posterior carrier (`RM-128` Phase 2B; never serialized on wire).
+    /// Internal glass-box Bayesian posterior carrier for `.pdom` Pfam EB priors (never serialized on wire).
     #[serde(skip)]
     #[cfg_attr(feature = "schema", schemars(skip))]
     pub(crate) bayesian_posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+    /// Verbatim experimental PDB holo occupancy `(holo_entries, total_entries)` (`k / N`) across
+    /// mapped homologous experimental PDB entries (never serialized on wire; surfaced in prose).
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub(crate) pdb_holo_occupancy: Option<crate::chain_eval::holo_propagate::PdbHoloOccupancy>,
 }
 
 impl CofactorAnnotationDto {
     /// Constructs a [`CofactorAnnotationDto`] with empty `binding_span`, empty `chain_ids`, and
-    /// no internal Bayesian posterior carrier.
+    /// no internal posterior or occupancy carriers.
     #[must_use]
     pub fn new(
         label: impl Into<String>,
@@ -435,6 +440,7 @@ impl CofactorAnnotationDto {
             binding_span: None,
             chain_ids: Vec::new(),
             bayesian_posterior: None,
+            pdb_holo_occupancy: None,
         }
     }
 }

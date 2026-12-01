@@ -15,10 +15,8 @@ use crate::chain_eval::{
 };
 use crate::coherence::{CoherenceViolationKind, check_report_coherence};
 use crate::diagnostics::complex_buffer::{
-    ComplexBufferDirective, ComplexBufferOutcome, CovalentHeteromerEvidence, IgFabCovalentTier,
-    build_complex_colysis_ph_diagnostic, build_complex_colysis_ph_diagnostic_with_outcome,
-    emit_multimer_buffer_and_colysis_diagnostics, format_offending_chain_ids,
-    try_sum_covalent_group_audit,
+    CytosolicHeteromerBufferOutcome, emit_multimer_buffer_and_colysis_diagnostics,
+    evaluate_cytosolic_heteromer_buffer, format_offending_chain_ids,
 };
 use crate::diagnostics::{
     AuditIssueCode, AuditPassCode, AuditSkippedCode, CheckEmission, ComplexOptOutCollapseMask,
@@ -58,18 +56,18 @@ use pvault_3d::state3di::extract_3di_sequence;
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto, SerpPatchDto};
 use pvault_core::biophysics::{
     ApoDonorShellGeometryGrade, CleavageMatureProfileDto, CleavageMechanism, CofactorBayesianInput,
-    ComplexSubunitTitrationInput, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    ConstructDiagnosticSeverity, ConstructPreFlightStatus, CuratedSpPrior, DecisionCostProfile,
-    DetectedTerminalTagDto, DisorderSpanProvenance, EngineeredProteaseKind,
-    ExperimentalApoEvidence, ExpressionHost, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto,
-    LargeFusionCleavageStatus, LinkerClass, MAX_DIAGNOSTIC_EVIDENCE_TERMS, MembraneNTermTopology,
-    NTermSpVsTm1Input, PdbHoloHomologEvidence, ProteinSolEvalOutcome, SignalPeptideHmmPosterior,
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
+    ConstructPreFlightStatus, CuratedSpPrior, DecisionCostProfile, DetectedTerminalTagDto,
+    DisorderSpanProvenance, EngineeredProteaseKind, ExperimentalApoEvidence, ExpressionHost,
+    InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, LargeFusionCleavageStatus, LinkerClass,
+    MAX_DIAGNOSTIC_EVIDENCE_TERMS, MembraneNTermTopology, NTermSpVsTm1Input,
+    PdbHoloHomologEvidence, ProteinSolEvalOutcome, SignalPeptideHmmPosterior,
     SignalPeptideOverride, SignalPeptideProvenance, SolubleCoreCropDto, TagTerminus,
     TerminalBoundaryCapAuditDto, TerminalTagKind, TopologySpanKind, compute_soluble_core_crop,
     evaluate_cleavage_and_mature_profile,
     evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys, evaluate_isoelectric_buffer_audit,
-    evaluate_isoelectric_buffer_audit_with_masked_cys, evaluate_terminal_boundary_caps,
-    fuse_cofactor_posterior, fuse_n_term_sp_vs_tm1, protein_sol_scaled_solubility,
+    evaluate_terminal_boundary_caps, fuse_cofactor_posterior, fuse_n_term_sp_vs_tm1,
+    protein_sol_scaled_solubility,
 };
 use pvault_core::epistasis::{ConstructFitnessSummary, MutationalEffectClass};
 use pvault_core::search::HomologSearchPassMode;
@@ -269,33 +267,16 @@ fn mk_serp_patch(
     }
 }
 
-fn make_summary_with_seq(
-    chain_id: u32,
-    seq: &str,
-    masked_cys: u16,
-    cys_override: Option<u16>,
-    domains: &[ConstructDomainSpanDto],
-    biology: ChainBiologyClass,
-    surf: Option<&ChainSurfaceAuditDto>,
-) -> ChainEvaluatedSummary {
-    let residues = parse_res(seq);
-    let buf = evaluate_isoelectric_buffer_audit_with_masked_cys(&residues, masked_cys);
-    let cys_count = cys_override.unwrap_or_else(|| {
-        u16::try_from(residues.iter().filter(|&&r| r == Residue::C).count()).unwrap_or(0)
-    });
-    let cov = CovalentHeteromerEvidence::from_stage_data(
-        residues.len(),
-        cys_count,
-        domains,
-        None,
-        biology,
-        surf,
-        &RescueTrackOutcome::NotRequested,
-    );
+fn make_summary_with_pi(chain_id: u32, pi: f32) -> ChainEvaluatedSummary {
     let mut s = ChainEvaluatedSummary::short_circuit(chain_id, None);
-    s.biology = biology;
-    s.buffer_audit = Some(buf);
-    s.covalent_heteromer = cov;
+    s.buffer_audit = Some(IsoelectricBufferAuditDto {
+        in_precipitation_zone: (7.40 - pi).abs() <= 0.50,
+        active_pi: pi,
+        net_charge_ph74: if pi > 7.40 { 3.0 } else { -3.0 },
+        charge_mes_ph60: if pi > 6.00 { 5.0 } else { -2.0 },
+        charge_epps_ph85: if pi > 8.50 { 2.0 } else { -5.0 },
+        ..IsoelectricBufferAuditDto::default()
+    });
     s
 }
 
@@ -728,8 +709,8 @@ fn coherence_rules_37_38_and_39_wire_contracts() {
         AuditIssueSeverity::Warning,
         ConstructDiagnosticCategory::BufferAndIsoelectric,
         None,
-        AuditIssueCode::LowNetChargePh74,
-        "Low charge".to_owned(),
+        AuditIssueCode::IsoelectricCrashPh74,
+        "Isoelectric crash".to_owned(),
     ));
     assert!(
         check_report_coherence(&r37)
@@ -987,226 +968,63 @@ fn w4_unlocalized_curated_sp_audited_slice_and_summary_copy() {
     );
     let copy = summary.for_copy(2, 1);
     assert_eq!((copy.chain_id, copy.identical_to_chain_id), (2, Some(1)));
-    assert_eq!(
-        (&copy.compartment_hints, copy.covalent_heteromer),
-        (&summary.compartment_hints, summary.covalent_heteromer)
-    );
+    assert_eq!(&copy.compartment_hints, &summary.compartment_hints);
     let sc = ChainEvaluatedSummary::short_circuit(3, None);
-    assert_eq!(
-        (sc.chain_id, sc.cofactors.is_empty(), sc.covalent_heteromer),
-        (3, true, CovalentHeteromerEvidence::NONE)
-    );
+    assert_eq!((sc.chain_id, sc.cofactors.is_empty()), (3, true));
 }
 
 // =============================================================================
-// Covalent Multimer Summation, OMP N-Glyc, Low-Complexity Cap & Secondary Ligand
+// Cytosolic Opposing-pI Heteromer Buffer Policy (`INV-3`), OMP N-Glyc, Cap & Ligand
 // =============================================================================
 
 #[test]
-fn covalent_heterodimer_direct_ss_and_mixed_conflict_chain_ids() {
-    let direct_ss = ChainSurfaceAuditDto {
-        interchain_disulfide_cysteines_count: 1,
-        ..default_surface_audit()
-    };
+fn cytosolic_opposing_pi_heteromer_and_non_cytosolic_homomer_suppression() {
+    // 1. Cytosolic opposing-pI heteromer (5.50 vs 9.20) -> COMPLEX_BUFFER_PH_CONFLICT (Warning),
+    //    neutral salt/pH guidance (zero split-lysis recipes).
+    let d_opp = run_colysis(
+        &[make_summary_with_pi(1, 5.50), make_summary_with_pi(2, 9.20)],
+        ComplexStoichiometryKind::Heteromer,
+    );
+    let conf = find_code(&d_opp, AuditIssueCode::ComplexBufferPhConflict).expect("opposing");
+    assert_eq!(conf.severity, ConstructDiagnosticSeverity::Warning);
+    assert_eq!(conf.chain_ids, vec![1, 2]);
+    let rem = conf.remediation.as_deref().unwrap_or("");
+    assert!(rem.contains("300-500 mM NaCl") && !rem.contains("separately"));
 
-    // 1. Direct interchain-SS heterodimer sums charge and clears pH 7.4 conflict
-    let hc_seq = format!("{}C{}", "AKR".repeat(30), "AG".repeat(15));
-    let lc_seq = format!("{}C{}", "ADK".repeat(25), "AEK".repeat(25));
-    let hc = make_summary_with_seq(
-        1,
-        &hc_seq,
-        1,
-        None,
-        &[],
-        ChainBiologyClass::default(),
-        Some(&direct_ss),
+    // 2. Compatible cytosolic heteromer (6.70 vs 8.70) -> COMPLEX_BUFFER_PH_PASS
+    let d_ok = run_colysis(
+        &[make_summary_with_pi(1, 6.70), make_summary_with_pi(2, 8.70)],
+        ComplexStoichiometryKind::Heteromer,
     );
-    let lc = make_summary_with_seq(
-        2,
-        &lc_seq,
-        1,
-        None,
-        &[],
-        ChainBiologyClass::default(),
-        Some(&direct_ss),
-    );
-    assert!(lc.buffer_audit.expect("lc buf").in_precipitation_zone);
-    let d1 = run_colysis(&[hc, lc], ComplexStoichiometryKind::Heteromer);
-    assert_has_code(&d1, AuditPassCode::ComplexBufferPhPass, "direct-SS cov");
-    assert_no_code(
-        &d1,
-        AuditIssueCode::ComplexBufferPhConflict,
-        "direct-SS cov",
-    );
+    assert_has_code(&d_ok, AuditPassCode::ComplexBufferPhPass, "compatible");
+    assert_no_code(&d_ok, AuditIssueCode::ComplexBufferPhConflict, "compatible");
 
-    // 4. Mixed crashing covalent pair + third chain expands constituent chain_ids [1, 2]
-    let basic_seq = "AKR".repeat(35);
-    let d4 = run_colysis(
+    // 3. Three-subunit complete tiling [6.50, 7.50, 8.50] -> COMPLEX_BUFFER_PH_CONFLICT
+    let d_tile = run_colysis(
         &[
-            make_summary_with_seq(
-                1,
-                &lc_seq,
-                1,
-                None,
-                &[],
-                ChainBiologyClass::default(),
-                Some(&direct_ss),
-            ),
-            make_summary_with_seq(
-                2,
-                &lc_seq,
-                1,
-                None,
-                &[],
-                ChainBiologyClass::default(),
-                Some(&direct_ss),
-            ),
-            make_summary_with_seq(
-                3,
-                &basic_seq,
-                0,
-                None,
-                &[],
-                ChainBiologyClass::default(),
-                None,
-            ),
+            make_summary_with_pi(1, 6.50),
+            make_summary_with_pi(2, 7.50),
+            make_summary_with_pi(3, 8.50),
         ],
         ComplexStoichiometryKind::Heteromer,
     );
-    assert_eq!(
-        find_code(&d4, AuditIssueCode::ComplexBufferPhConflict)
-            .expect("conflict")
-            .chain_ids,
-        vec![1, 2]
-    );
-}
+    assert_has_code(&d_tile, AuditIssueCode::ComplexBufferPhConflict, "tiled");
 
-#[test]
-fn covalent_heterodimer_verified_3d_ig_fab_summation() {
-    // 2. Verified 3D Ig Fab without modeled hinge SS sums covalent assembly
-    let fab_hc = format!("{}{}", "AKR".repeat(35), "AGS".repeat(38));
-    let fab_lc = format!("{}C{}", "ADK".repeat(35), "AEK".repeat(36));
-    let fab_surf = ChainSurfaceAuditDto {
-        disulfide_pairs_total_count: 2,
-        disulfide_pairs: vec![
-            DisulfideCysPairDto {
-                res_i_1based: cpos(22),
-                res_j_1based: cpos(92),
-                cb_distance_a: 3.85,
-                ca_distance_a: 5.40,
-            },
-            DisulfideCysPairDto {
-                res_i_1based: cpos(140),
-                res_j_1based: cpos(200),
-                cb_distance_a: 3.85,
-                ca_distance_a: 5.40,
-            },
-        ],
-        protected_interface_residues_count: 75,
-        ..default_surface_audit()
-    };
-    let fab_doms = [
-        mk_domain(1, 112, ConstructDomainSource::Domak3d, "Domain 1"),
-        mk_domain(116, 214, ConstructDomainSource::Domak3d, "Domain 2"),
-    ];
-    let d2 = run_colysis(
-        &[
-            make_summary_with_seq(
-                1,
-                &fab_hc,
-                4,
-                Some(4),
-                &fab_doms,
-                ChainBiologyClass::default(),
-                Some(&fab_surf),
-            ),
-            make_summary_with_seq(
-                2,
-                &fab_lc,
-                4,
-                Some(5),
-                &fab_doms,
-                ChainBiologyClass::default(),
-                Some(&fab_surf),
-            ),
-        ],
-        ComplexStoichiometryKind::Heteromer,
-    );
-    assert_has_code(&d2, AuditPassCode::ComplexBufferPhPass, "3D Ig Fab");
-}
-
-#[test]
-fn covalent_heterodimer_singleton_ss_fallback_and_curve_fail_closed() {
-    // 3. Singleton direct-SS HC + Explicit Ig LC falls back losslessly even without rescue
-    let fab_hc = format!("{}{}", "AKR".repeat(35), "AGS".repeat(38));
-    let fab_lc = format!("{}C{}", "ADK".repeat(35), "AEK".repeat(36));
-    let hc_s3 = ChainSurfaceAuditDto {
-        interchain_disulfide_cysteines_count: 1,
-        disulfide_pairs_total_count: 2,
-        protected_interface_residues_count: 75,
-        ..default_surface_audit()
-    };
-    let lc_s3 = ChainSurfaceAuditDto {
-        disulfide_pairs_total_count: 2,
-        protected_interface_residues_count: 75,
-        ..default_surface_audit()
-    };
-    let hc3 = make_summary_with_seq(
-        1,
-        &fab_hc,
-        5,
-        Some(5),
-        &[],
-        ChainBiologyClass {
-            ig_class: IgBiologyClass::FabHeavy,
-            ..ChainBiologyClass::default()
-        },
-        Some(&hc_s3),
-    );
-    let lc3 = make_summary_with_seq(
-        2,
-        &fab_lc,
-        4,
-        Some(5),
-        &[],
-        ChainBiologyClass {
-            ig_class: IgBiologyClass::FabLight,
-            ..ChainBiologyClass::default()
-        },
-        Some(&lc_s3),
-    );
-    assert!(hc3.covalent_heteromer.has_direct_interchain_disulfide());
-    assert!(!lc3.covalent_heteromer.has_direct_interchain_disulfide());
-    assert_eq!(
-        (
-            hc3.covalent_heteromer.ig_fab_tier(),
-            lc3.covalent_heteromer.ig_fab_tier()
-        ),
-        (IgFabCovalentTier::Explicit, IgFabCovalentTier::Explicit)
-    );
-    assert_has_code(
-        &run_colysis(&[hc3, lc3], ComplexStoichiometryKind::Heteromer),
-        AuditPassCode::ComplexBufferPhPass,
-        "singleton direct-SS fallback",
-    );
-
-    // 5. Curve summation fails closed on exact zero-cancelled or NaN curves
-    let pos_a = IsoelectricBufferAuditDto {
-        charge_curve_ph55_95: Some([1.0; 17]),
-        ..IsoelectricBufferAuditDto::default()
-    };
-    let neg_b = IsoelectricBufferAuditDto {
-        charge_curve_ph55_95: Some([-1.0; 17]),
-        ..IsoelectricBufferAuditDto::default()
-    };
-    assert!(try_sum_covalent_group_audit(&[pos_a, neg_b]).is_none());
-    let mut nan_curve = [1.0; 17];
-    nan_curve[8] = f32::NAN;
-    let nan_a = IsoelectricBufferAuditDto {
-        charge_curve_ph55_95: Some(nan_curve),
-        ..IsoelectricBufferAuditDto::default()
-    };
-    assert!(try_sum_covalent_group_audit(&[pos_a, nan_a]).is_none());
+    // 4. Secreted & Membrane opposing-pI heteromers emit ZERO buffer conflict or pass (`NEW-07`)
+    for intent in [
+        ConstructCompartmentIntent::Secreted,
+        ConstructCompartmentIntent::Membrane,
+    ] {
+        let (mut raw_sink, mut post_sink) = (DiagnosticSink::new(), DiagnosticSink::new());
+        emit_multimer_buffer_and_colysis_diagnostics(
+            &[make_summary_with_pi(1, 5.20), make_summary_with_pi(2, 9.50)],
+            ComplexStoichiometryKind::Heteromer,
+            AuditPolicyContext::for_intent(intent),
+            &mut raw_sink,
+            &mut post_sink,
+        );
+        assert!(raw_sink.is_empty() && post_sink.is_empty());
+    }
 }
 
 #[test]
@@ -1615,10 +1433,6 @@ fn phase_a_alpha2_beta2_bridged_tetramer_pairing_and_cleaved_polyprotein_separat
         assert_eq!(cov.subunit_mappings.len(), 2);
     }
     assert_eq!((rep.paired_species_count, rep.operon_pair_count), (1, 1));
-    assert!(
-        rep.checks
-            .any_passed_has(AuditPassCode::MultimerSpeciesPairing)
-    );
 
     for mode in [
         ColabFoldSearchMode::UnpairedAndPaired,
@@ -2749,74 +2563,20 @@ fn rw9_rw19_inline_colysis_ph_reconciliation_and_covalent_safe_multimer() {
     });
     let raw_d = TestDiagFixtureSpec::new(&ch1)
         .stoichiometry(ComplexStoichiometryKind::Heteromer)
-        .one_d_ctx(OneDDiagnosticsContext {
-            complex_buffer_directive: Some(ComplexBufferDirective::JointSafeWindow {
-                ph_min: 6.00,
-                ph_max: 6.50,
-                optimal_ph: 6.25,
-                recommended_buffer: "MES",
-            }),
-            ..OneDDiagnosticsContext::default()
-        })
         .emit_raw();
     let post_d = TestDiagFixtureSpec::new(&ch1)
         .stoichiometry(ComplexStoichiometryKind::Heteromer)
-        .one_d_ctx(OneDDiagnosticsContext {
-            complex_buffer_directive: Some(ComplexBufferDirective::AllSafeAtPh74),
-            ..OneDDiagnosticsContext::default()
-        })
         .emit_raw();
     let post_flat = flatten_check_emissions(&post_d, std::slice::from_ref(&ch1));
     let post_iso = find_code(&post_flat, AuditIssueCode::IsoelectricCrashPh74).expect("post iso");
-    let post_rem = post_iso.remediation.as_deref().unwrap_or("");
-    assert!(post_rem.contains("pH 7.40") && !post_rem.contains("COMPLEX_BUFFER_PH_PASS"));
-    let ded = dedup_post_crop_against_raw(&raw_d, post_d);
-    let ded_flat = flatten_check_emissions(&ded.emissions, std::slice::from_ref(&ch1));
-    let ded_iso = find_code(&ded_flat, AuditIssueCode::IsoelectricCrashPh74).expect("ded iso");
+    assert_eq!(post_iso.severity, ConstructDiagnosticSeverity::Info);
     assert!(
-        ded_iso
+        post_iso
             .remediation
             .as_deref()
-            .is_some_and(|r| r.contains("HEPES pH 7.40"))
+            .is_some_and(|r| r.contains("MES pH 6.0"))
     );
-
-    let hc_s = parse_res(&format!("{}C{}", "AKR".repeat(30), "AG".repeat(15)));
-    let lc_s = parse_res(&format!("{}C{}", "ADK".repeat(25), "AEK".repeat(25)));
-    let direct_ss = Some(ChainSurfaceAuditDto {
-        interchain_disulfide_cysteines_count: 1,
-        ..default_surface_audit()
-    });
-    let (mut hc, mut lc) = (make_minimal_chain_dto(&hc_s), make_minimal_chain_dto(&lc_s));
-    (hc.chain_id, lc.chain_id) = (1, 2);
-    hc.buffer_audit = Some(evaluate_isoelectric_buffer_audit_with_masked_cys(&hc_s, 1));
-    lc.buffer_audit = Some(IsoelectricBufferAuditDto {
-        in_precipitation_zone: true,
-        active_pi: 7.40,
-        net_charge_ph74: 0.10,
-        charge_curve_ph55_95: Some([0.10; 17]),
-        recommended_acidic_buffer: Some("MES pH 6.0"),
-        recommended_acidic_charge: Some(3.2),
-        ..IsoelectricBufferAuditDto::default()
-    });
-    (hc.surface_audit, lc.surface_audit) = (direct_ss.clone(), direct_ss);
-    let mut c_sink = DiagnosticSink::new();
-    let mut pc_sink = DiagnosticSink::new();
-    emit_multimer_buffer_and_colysis_diagnostics(
-        &[summary_from_test_chain(&hc), summary_from_test_chain(&lc)],
-        ComplexStoichiometryKind::Heteromer,
-        AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),
-        &mut c_sink,
-        &mut pc_sink,
-    );
-    let c_flat = flatten_check_emissions(&c_sink.into_emissions(), &[hc, lc]);
-    assert!(
-        !find_code(&c_flat, AuditIssueCode::IsoelectricCrashPh74)
-            .expect("lc")
-            .remediation
-            .as_deref()
-            .unwrap_or("")
-            .contains("COMPLEX_BUFFER_PH_PASS")
-    );
+    let _ = dedup_post_crop_against_raw(&raw_d, post_d);
 }
 
 #[test]
@@ -3080,6 +2840,7 @@ fn pr2_sumo_ggp_blocked_and_downstream_tev_superseding() {
     let mk_lspan = |span, fam: &str| LabeledDomainSpan {
         span,
         family_name: Some(fam.to_owned()),
+        canonical_len_bounds: None,
     };
     let seq_blk = parse_res(&format!("MHHHHHHSSG{SMT3}P{CARGO}"));
     let hit_blk = detect_deterministic_large_n_fusion_tag(
@@ -4753,73 +4514,63 @@ fn wave3_complex_buffer_outcome_codes_and_titration() {
     // 3. ComplexBufferOutcome codes, HBA+HBB NarrowWindow, and Monomer early exit
     assert_eq!(
         (
-            core::mem::size_of::<ComplexBufferOutcome>(),
-            core::mem::size_of::<Option<ComplexBufferOutcome>>()
+            core::mem::size_of::<CytosolicHeteromerBufferOutcome>(),
+            core::mem::size_of::<Option<CytosolicHeteromerBufferOutcome>>()
         ),
         (1, 1)
     );
-    assert_eq!(ComplexBufferDirective::AllSafeAtPh74.issue_code(), None);
+    let mk_pi_pair = |cid: u32, pi: f32| {
+        (
+            cid,
+            make_summary_with_pi(cid, pi).buffer_audit.expect("buf"),
+        )
+    };
     assert_eq!(
-        ComplexBufferDirective::JointSafeWindow {
-            ph_min: 6.0,
-            ph_max: 6.5,
-            optimal_ph: 6.25,
-            recommended_buffer: "MES",
-        }
-        .issue_code(),
-        Some(AuditIssueCode::ComplexBufferPhConflict)
+        evaluate_cytosolic_heteromer_buffer(
+            ConstructCompartmentIntent::Cytosolic,
+            ComplexStoichiometryKind::Heteromer,
+            &[mk_pi_pair(1, 5.20), mk_pi_pair(2, 9.10)],
+        )
+        .0
+        .outcome,
+        CytosolicHeteromerBufferOutcome::ConflictOpposingPi
     );
     assert_eq!(
-        ComplexBufferDirective::NarrowWindow {
-            ph_min: 6.5,
-            ph_max: 6.75,
-            optimal_ph: 6.6,
-            recommended_buffer: "MES",
-        }
-        .issue_code(),
-        Some(AuditIssueCode::ComplexBufferPhNarrowWindow)
+        evaluate_cytosolic_heteromer_buffer(
+            ConstructCompartmentIntent::Cytosolic,
+            ComplexStoichiometryKind::Heteromer,
+            &[
+                mk_pi_pair(1, 6.50),
+                mk_pi_pair(2, 7.50),
+                mk_pi_pair(3, 8.50),
+            ],
+        )
+        .0
+        .outcome,
+        CytosolicHeteromerBufferOutcome::ConflictNoSharedWindow
     );
     assert_eq!(
-        ComplexBufferDirective::NoJointSafeWindow.issue_code(),
-        Some(AuditIssueCode::ComplexBufferPhConflict)
+        evaluate_cytosolic_heteromer_buffer(
+            ConstructCompartmentIntent::Cytosolic,
+            ComplexStoichiometryKind::Heteromer,
+            &[mk_pi_pair(1, 6.70), mk_pi_pair(2, 8.70)],
+        )
+        .0
+        .outcome,
+        CytosolicHeteromerBufferOutcome::Compatible
+    );
+    assert_eq!(
+        evaluate_cytosolic_heteromer_buffer(
+            ConstructCompartmentIntent::Cytosolic,
+            ComplexStoichiometryKind::Homomer,
+            &[mk_pi_pair(1, 5.20), mk_pi_pair(2, 9.10)],
+        )
+        .0
+        .outcome,
+        CytosolicHeteromerBufferOutcome::NotApplicable
     );
 
     let acidic = parse_res(&"D".repeat(40));
-    let (o_safe, d_safe) = build_complex_colysis_ph_diagnostic_with_outcome(
-        2,
-        &[
-            ComplexSubunitTitrationInput::from_mature_residues(1, &acidic, 0),
-            ComplexSubunitTitrationInput::from_mature_residues(2, &acidic, 0),
-        ],
-        ComplexStoichiometryKind::Homomer,
-    );
-    let f_safe = flatten_check_emissions(std::slice::from_ref(&d_safe), &[]);
-    assert_eq!(
-        (o_safe, f_safe[0].code),
-        (
-            ComplexBufferOutcome::AllSafeAtPh74,
-            TestDiagCode::Pass(AuditPassCode::ComplexBufferPhPass)
-        )
-    );
-
-    let (hba, hbb) = (parse_res(HBA_SEQ), parse_res(HBB_SEQ));
-    let (o_hb, d_hb) = build_complex_colysis_ph_diagnostic_with_outcome(
-        2,
-        &[
-            ComplexSubunitTitrationInput::from_mature_residues(1, &hba, 0),
-            ComplexSubunitTitrationInput::from_mature_residues(2, &hbb, 0),
-        ],
-        ComplexStoichiometryKind::Heteromer,
-    );
-    let f_hb = flatten_check_emissions(std::slice::from_ref(&d_hb), &[]);
-    assert_eq!(
-        (o_hb, f_hb[0].code),
-        (
-            ComplexBufferOutcome::NarrowWindow,
-            TestDiagCode::Issue(AuditIssueCode::ComplexBufferPhNarrowWindow)
-        )
-    );
-
     let (mut raw_sink, mut post_sink) = (DiagnosticSink::new(), DiagnosticSink::new());
     emit_multimer_buffer_and_colysis_diagnostics(
         &[summary_from_test_chain(&make_minimal_chain_dto(&acidic))],
@@ -5058,10 +4809,10 @@ fn wave3_fitness_verdict_domain_completeness_and_deep_clade_evidence() {
         DomainCompleteness::NotApplicable
     );
     assert_ne!(
-        DomainCompleteness::TruncatedFold {
-            broken_native_contacts: 24,
-            native_intra_contacts: 80,
-            aligned_domain_cov_pct: 62
+        DomainCompleteness::TruncatedPdom {
+            mapped_aa: 110,
+            family_p10_aa: 145,
+            family_p50_aa: 160,
         },
         DomainCompleteness::Complete
     );
@@ -5265,6 +5016,7 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
         binding_span: None,
         chain_ids: vec![1],
         bayesian_posterior: Some(post),
+        pdb_holo_occupancy: None,
     }];
     let mut cof_d = DiagnosticSink::new();
     let cof_agg = AuditSvc::<LocalMmapStorage>::collect_complex_cofactors_aggregated(&[
@@ -5292,6 +5044,7 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
         binding_span: None,
         chain_ids: vec![1],
         bayesian_posterior: None,
+        pdb_holo_occupancy: None,
     }];
     let mut lig_d = DiagnosticSink::new();
     let lig_agg = AuditSvc::<LocalMmapStorage>::collect_complex_cofactors_aggregated(&[
@@ -5880,101 +5633,63 @@ fn lane1b_req6a_no_tm_prose_and_low_charge_multimer_narrow_window() {
         &[],
         &[],
     );
-    let pb = find_code(&d_pep, AuditIssueCode::LowNetChargePh74).expect("low charge");
-    assert_eq!(pb.severity, ConstructDiagnosticSeverity::Info);
-    assert!(!pb.message.contains("Isoelectric precipitation zone"));
+    assert_has_code(&d_pep, AuditPassCode::BufferSolubilityPh74Pass, "pep");
     assert_no_code(&d_pep, AuditIssueCode::IsoelectricCrashPh74, "pep");
-
-    // Req 6c: Multimer non-hydrophilic LowNetChargeOnly reconciles NarrowWindow cross-ref
-    let d_multi = TestDiagFixtureSpec::new(&ch_pep)
-        .stoichiometry(ComplexStoichiometryKind::Heteromer)
-        .ortholog_ctx(crate::diagnostics::OrthologComplexContext::Heteromer {
-            top_in_paired_species: false,
-        })
-        .one_d_ctx(OneDDiagnosticsContext {
-            complex_buffer_directive: Some(ComplexBufferDirective::NarrowWindow {
-                ph_min: 6.50,
-                ph_max: 6.75,
-                optimal_ph: 6.60,
-                recommended_buffer: "MES",
-            }),
-            ..OneDDiagnosticsContext::default()
-        })
-        .post_sp_cys(0)
-        .clade(CladeEvalOutcome::NoCluster)
-        .pross(RescueTrackOutcome::NotRequested)
-        .serp(RescueTrackOutcome::NotRequested)
-        .surface_cys(SurfaceCysEval::from_surface_audit(
-            None,
-            ConstructCompartmentIntent::Cytosolic,
-            &[],
-        ))
-        .linker(LinkerEvalOutcome::Unannotated)
-        .crop_decision(CropDecision::NotNeeded)
-        .emit_raw();
-    let d_multi_flat = flatten_check_emissions(&d_multi, std::slice::from_ref(&ch_pep));
-    let ml = find_code(&d_multi_flat, AuditIssueCode::LowNetChargePh74).expect("multi low");
-    assert_eq!(
-        (ml.severity, ml.category),
-        (
-            ConstructDiagnosticSeverity::Info,
-            ConstructDiagnosticCategory::BufferAndIsoelectric
-        )
-    );
-    assert!(
-        ml.remediation
-            .as_deref()
-            .is_some_and(|r| r.contains("COMPLEX_BUFFER_PH_NARROW_WINDOW"))
-    );
 }
 
 #[test]
 fn lane1b_req6b_buffer_zone_verdict_boundaries() {
-    // Req 6b: BufferZoneVerdict boundaries (7.90 symmetric, empty pass, 2dp rounding edge, NaN fail-closed)
+    // Req 6b: Pure Bjellqvist pI proximity boundaries (7.90 symmetric, empty pass, NaN fail-closed, Secreted silent)
     let sol = parse_res("MDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
-    let run_buf = |buf: IsoelectricBufferAuditDto| {
+    let run_buf = |buf: IsoelectricBufferAuditDto, intent: ConstructCompartmentIntent| {
         let mut c = make_minimal_chain_dto(&sol);
         c.buffer_audit = Some(buf);
-        build_test_chain_diagnostics(&c, ConstructCompartmentIntent::Cytosolic, false, &[], &[])
+        build_test_chain_diagnostics(&c, intent, false, &[], &[])
     };
-    let d790 = run_buf(IsoelectricBufferAuditDto {
-        in_precipitation_zone: false,
-        active_pi: 7.90,
-        net_charge_ph74: 2.50,
-        charge_curve_ph55_95: Some([2.50; 17]),
-        ..IsoelectricBufferAuditDto::default()
-    });
+    let d790 = run_buf(
+        IsoelectricBufferAuditDto {
+            in_precipitation_zone: false,
+            active_pi: 7.90,
+            net_charge_ph74: 2.50,
+            charge_curve_ph55_95: Some([2.50; 17]),
+            ..IsoelectricBufferAuditDto::default()
+        },
+        ConstructCompartmentIntent::Cytosolic,
+    );
     let c790 = find_code(&d790, AuditIssueCode::IsoelectricCrashPh74).expect("7.90");
     assert_eq!(c790.severity, ConstructDiagnosticSeverity::Info);
     assert!(c790.message.contains("|7.40 - pI| <= 0.50"));
 
     assert_has_code(
-        &run_buf(evaluate_isoelectric_buffer_audit(&[])),
+        &run_buf(
+            evaluate_isoelectric_buffer_audit(&[]),
+            ConstructCompartmentIntent::Cytosolic,
+        ),
         AuditPassCode::BufferSolubilityPh74Pass,
         "empty buf",
     );
 
-    let d_rnd = run_buf(IsoelectricBufferAuditDto {
-        in_precipitation_zone: true,
-        active_pi: 6.50,
-        net_charge_ph74: -1.50,
-        charge_curve_ph55_95: Some([-1.496; 17]),
-        ..IsoelectricBufferAuditDto::default()
-    });
-    assert_has_code_sev(
-        &d_rnd,
-        AuditIssueCode::LowNetChargePh74,
-        ConstructDiagnosticSeverity::Info,
-        "round",
+    // Secreted intent emits ZERO pH 7.40 buffer warnings even when pI == 7.40 (`NEW-07`)
+    let d_sec = run_buf(
+        IsoelectricBufferAuditDto {
+            in_precipitation_zone: true,
+            active_pi: 7.40,
+            net_charge_ph74: 0.0,
+            ..IsoelectricBufferAuditDto::default()
+        },
+        ConstructCompartmentIntent::Secreted,
     );
-    assert_no_code(&d_rnd, AuditPassCode::BufferSolubilityPh74Pass, "round");
+    assert_no_code(&d_sec, AuditIssueCode::IsoelectricCrashPh74, "secreted");
 
-    let d_nan = run_buf(IsoelectricBufferAuditDto {
-        in_precipitation_zone: false,
-        active_pi: f32::NAN,
-        net_charge_ph74: 3.0,
-        ..IsoelectricBufferAuditDto::default()
-    });
+    let d_nan = run_buf(
+        IsoelectricBufferAuditDto {
+            in_precipitation_zone: false,
+            active_pi: f32::NAN,
+            net_charge_ph74: 3.0,
+            ..IsoelectricBufferAuditDto::default()
+        },
+        ConstructCompartmentIntent::Cytosolic,
+    );
     assert_has_code_sev(
         &d_nan,
         AuditIssueCode::IsoelectricCrashPh74,
@@ -6213,61 +5928,24 @@ fn wave5a_self_attributing_complex_diagnostics_embed_sorted_capped_chain_ids() {
         "chains #1, #2, #3, #4, #5, #6, #7, #8 (+4 more)"
     );
 
-    let neutral_buf =
-        evaluate_isoelectric_buffer_audit(&parse_res("MAAAAKAAADAAAHAAAKAAADAAAHAAAA"));
-    assert!(neutral_buf.in_precipitation_zone);
-    let twelve: Vec<_> = (1..=12usize)
-        .map(|cid| ComplexSubunitTitrationInput::from_buffer_audit(cid, neutral_buf))
+    let twelve: Vec<_> = (1..=12u32)
+        .map(|cid| make_summary_with_pi(cid, if cid % 2 == 1 { 5.30 } else { 9.30 }))
         .collect();
-    let d12_em =
-        build_complex_colysis_ph_diagnostic(12, &twelve, ComplexStoichiometryKind::Heteromer);
-    let d12 = &flatten_check_emissions(std::slice::from_ref(&d12_em), &[])[0];
-    assert_eq!(d12.code, AuditIssueCode::ComplexBufferPhConflict);
+    let d12 = run_colysis(&twelve, ComplexStoichiometryKind::Heteromer);
+    let d12_item = find_code(&d12, AuditIssueCode::ComplexBufferPhConflict).expect("12-chain");
     assert!(
-        d12.message
+        d12_item
+            .message
             .contains("chains #1, #2, #3, #4, #5, #6, #7, #8 (+4 more)")
     );
 
-    let mk_buf = |pi: f32, curve: [f32; 17]| IsoelectricBufferAuditDto {
-        in_precipitation_zone: (7.4 - pi).abs() <= 0.50 || curve[8].abs() < 1.5,
-        active_pi: pi,
-        net_charge_ph74: curve[8],
-        charge_mes_ph60: curve[2],
-        charge_epps_ph85: curve[12],
-        charge_curve_ph55_95: Some(curve),
-        ..IsoelectricBufferAuditDto::default()
-    };
-    let (mut ca, mut cb) = ([-4.0f32; 17], [4.0f32; 17]);
-    ca[0..=8].fill(0.5);
-    cb[11..=16].fill(0.5);
-    let d_nar_em = build_complex_colysis_ph_diagnostic(
-        2,
-        &[
-            ComplexSubunitTitrationInput::from_buffer_audit(2, mk_buf(7.20, ca)),
-            ComplexSubunitTitrationInput::from_buffer_audit(5, mk_buf(8.55, cb)),
-        ],
+    let d_opp = run_colysis(
+        &[make_summary_with_pi(2, 5.40), make_summary_with_pi(5, 9.10)],
         ComplexStoichiometryKind::Heteromer,
     );
-    let d_nar = &flatten_check_emissions(std::slice::from_ref(&d_nar_em), &[])[0];
-    assert_eq!(d_nar.code, AuditIssueCode::ComplexBufferPhNarrowWindow);
-    assert!(d_nar.message.contains("chain #2"));
-
-    let flat = mk_buf(7.40, [0.25f32; 17]);
-    let d_nw_em = build_complex_colysis_ph_diagnostic(
-        2,
-        &[
-            ComplexSubunitTitrationInput::from_buffer_audit(3, flat),
-            ComplexSubunitTitrationInput::from_buffer_audit(7, flat),
-        ],
-        ComplexStoichiometryKind::Heteromer,
-    );
-    let d_nw = &flatten_check_emissions(std::slice::from_ref(&d_nw_em), &[])[0];
-    assert_eq!(d_nw.code, AuditIssueCode::ComplexBufferPhConflict);
-    assert!(
-        d_nw.message
-            .starts_with("No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50")
-            && d_nw.message.contains("chains #3, #7")
-    );
+    let opp = find_code(&d_opp, AuditIssueCode::ComplexBufferPhConflict).expect("opposing");
+    assert_eq!(opp.chain_ids, vec![2, 5]);
+    assert!(opp.message.contains("chains #2, #5"));
 }
 
 fn open_deep_clade_w12_vault(col11_aa: u8) -> (TestVaultHandle, Vec<u8>) {
@@ -6652,4 +6330,207 @@ fn audit_adt_trust_complex_membrane_intent_permutation_invariance_and_post_crop_
     );
     assert_eq!(raw_cr.len(), 1);
     assert_eq!(pc_cr.len(), 1);
+}
+
+#[test]
+fn phase2_pdb_holo_occupancy_overflow_free_display_guard_and_commutative_merge() {
+    use crate::chain_eval::holo_propagate::{PdbHoloOccupancy, merge_pdb_holo_occupancy};
+
+    // Exact widened u32 boundary checks including deep PDB families (N > 655, no u16 overflow!)
+    assert!(
+        !PdbHoloOccupancy {
+            holo_entries: 9,
+            total_entries: 100
+        }
+        .meets_floor()
+    );
+    assert!(
+        PdbHoloOccupancy {
+            holo_entries: 10,
+            total_entries: 100
+        }
+        .meets_floor()
+    );
+    assert!(
+        PdbHoloOccupancy {
+            holo_entries: 1,
+            total_entries: 9
+        }
+        .meets_floor()
+    );
+    assert!(
+        PdbHoloOccupancy {
+            holo_entries: 850,
+            total_entries: 900
+        }
+        .meets_floor()
+    );
+    assert!(
+        !PdbHoloOccupancy {
+            holo_entries: 89,
+            total_entries: 900
+        }
+        .meets_floor()
+    );
+    assert!(
+        PdbHoloOccupancy {
+            holo_entries: 90,
+            total_entries: 900
+        }
+        .meets_floor()
+    );
+
+    // Strict display guard: never 0/N or 1/1; strictly 1 <= k <= N && N >= 2
+    assert!(
+        !PdbHoloOccupancy {
+            holo_entries: 0,
+            total_entries: 5
+        }
+        .is_displayable_ratio()
+    );
+    assert!(
+        !PdbHoloOccupancy {
+            holo_entries: 1,
+            total_entries: 1
+        }
+        .is_displayable_ratio()
+    );
+    assert!(
+        !PdbHoloOccupancy {
+            holo_entries: 6,
+            total_entries: 5
+        }
+        .is_displayable_ratio()
+    );
+    assert!(
+        PdbHoloOccupancy {
+            holo_entries: 12,
+            total_entries: 15
+        }
+        .is_displayable_ratio()
+    );
+
+    // Permutation-invariant commutative merge
+    let a = Some(PdbHoloOccupancy {
+        holo_entries: 12,
+        total_entries: 15,
+    }); // 80%
+    let b = Some(PdbHoloOccupancy {
+        holo_entries: 16,
+        total_entries: 20,
+    }); // 80%, larger N
+    let c = Some(PdbHoloOccupancy {
+        holo_entries: 5,
+        total_entries: 10,
+    }); // 50%
+    let zero = Some(PdbHoloOccupancy {
+        holo_entries: 0,
+        total_entries: 5,
+    });
+    assert_eq!(merge_pdb_holo_occupancy(a, b), b);
+    assert_eq!(merge_pdb_holo_occupancy(b, a), b);
+    assert_eq!(merge_pdb_holo_occupancy(a, c), a);
+    assert_eq!(merge_pdb_holo_occupancy(c, a), a);
+    assert_eq!(merge_pdb_holo_occupancy(zero, c), c);
+    assert_eq!(merge_pdb_holo_occupancy(c, zero), c);
+    assert_eq!(merge_pdb_holo_occupancy(zero, None), None);
+}
+
+#[test]
+fn phase2_pdb_holo_occupancy_prose_ratio_formatting() {
+    use crate::chain_eval::holo_propagate::PdbHoloOccupancy;
+
+    let a = Some(PdbHoloOccupancy {
+        holo_entries: 12,
+        total_entries: 15,
+    });
+    let zero = Some(PdbHoloOccupancy {
+        holo_entries: 0,
+        total_entries: 5,
+    });
+    // Prose rendering: 12/15 prints "(12/15 PDB)"; 0/5 omits ratio suffix cleanly
+    let mut zn_ok = CofactorAnnotationDto::new(
+        "ZN",
+        CofactorClass::ProstheticMetalOrRedox,
+        CofactorProvenance::PdbHolo,
+        true,
+    );
+    zn_ok.chain_ids = vec![1];
+    zn_ok.pdb_holo_occupancy = a;
+    let mut mg_zero = CofactorAnnotationDto::new(
+        "MG",
+        CofactorClass::FoldingEssentialLigand,
+        CofactorProvenance::PdbHolo,
+        true,
+    );
+    mg_zero.chain_ids = vec![1];
+    mg_zero.pdb_holo_occupancy = zero;
+    let mut sink = DiagnosticSink::new();
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+        &[zn_ok, mg_zero],
+        pvault_core::biophysics::EffectiveExpressionHost::EColi,
+        &mut sink,
+    );
+    let flat = flatten_check_emissions(&sink.into_emissions(), &[]);
+    let zn_msg = &find_code(&flat, AuditIssueCode::CofactorSupplementationHint)
+        .expect("zn")
+        .message;
+    assert!(zn_msg.contains("ZN (12/15 PDB)"), "got: {zn_msg}");
+    let mg_msg = &find_code(&flat, AuditIssueCode::CofactorBufferStabilityHint)
+        .expect("mg")
+        .message;
+    assert!(
+        mg_msg.contains("MG") && !mg_msg.contains("0/5"),
+        "got: {mg_msg}"
+    );
+}
+
+#[test]
+fn phase2_domain_completeness_merge_order_and_no_3d_severed_regime() {
+    use crate::chain_eval::Structural3dRegime;
+    use crate::surface_and_rescue::merge_domain_completeness;
+
+    let pdom_a = DomainCompleteness::TruncatedPdom {
+        mapped_aa: 100,
+        family_p10_aa: 140,
+        family_p50_aa: 160,
+    };
+    let pdom_b = DomainCompleteness::TruncatedPdom {
+        mapped_aa: 80,
+        family_p10_aa: 140,
+        family_p50_aa: 160,
+    };
+    let sse = DomainCompleteness::InteriorSseDeletion {
+        deleted_ss_aa: 10,
+        deleted_run_aa: 12,
+    };
+    let fb = DomainCompleteness::TruncatedTemplateFallback {
+        retained_aa: 70,
+        domain_aa: 140,
+    };
+
+    // Commutative variant hierarchy: TruncatedPdom > InteriorSseDeletion > Fallback > Complete > NA
+    for (hi, lo) in [
+        (pdom_b, pdom_a),
+        (pdom_a, sse),
+        (sse, fb),
+        (fb, DomainCompleteness::Complete),
+        (
+            DomainCompleteness::Complete,
+            DomainCompleteness::NotApplicable,
+        ),
+    ] {
+        assert_eq!(merge_domain_completeness(hi, lo), hi);
+        assert_eq!(merge_domain_completeness(lo, hi), hi);
+    }
+
+    // No-3D apo chain with TruncatedPdom resolves to SeveredGlobularCore (NEVER UnmodeledNo3d)
+    assert_eq!(
+        Structural3dRegime::resolve(false, 0, pdom_a, None),
+        Structural3dRegime::SeveredGlobularCore
+    );
+    assert_eq!(
+        Structural3dRegime::resolve(false, 0, DomainCompleteness::Complete, None),
+        Structural3dRegime::UnmodeledNo3d
+    );
 }

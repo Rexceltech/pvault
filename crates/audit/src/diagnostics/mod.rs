@@ -32,7 +32,7 @@ pub(crate) use surface_and_evolution::{
 use super::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, ClassifiedNglycSite, ComplexStoichiometryKind,
     CropDecision, DomainCompleteness, EvaluatedChainKind, FitnessEvalOutcome, LinkerEvalOutcome,
-    OrganelleTargetingOutcome, PreparedChainState, RescueTrackOutcome, Structural3dRegime,
+    OrganelleTargetingAudit, PreparedChainState, RescueTrackOutcome, Structural3dRegime,
     StructuredLiabilityMotif, SurfaceCysEval, TractHazards,
 };
 use super::dto::{
@@ -41,7 +41,6 @@ use super::dto::{
 };
 use super::rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use super::terminal_arch::TerminalArchitecture;
-use complex_buffer::ComplexBufferDirective;
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
     append_chain_disorder_and_gravy_diagnostics, append_chain_linker_diagnostics,
@@ -49,8 +48,7 @@ use one_d_and_topology::{
     append_chain_selenocysteine_diagnostic, append_chain_signal_and_tm_diagnostics,
 };
 use pvault_core::biophysics::{
-    CalibratedDiagnosticEvidence, ConstructCompartmentIntent, IsoelectricBufferAuditDto,
-    MembraneNTermTopology,
+    CalibratedDiagnosticEvidence, ConstructCompartmentIntent, MembraneNTermTopology,
 };
 use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1, FrameMaskRef};
 use sink::CheckEmissionInner;
@@ -158,17 +156,6 @@ pub(crate) enum SpCleavedCysAdjustment {
     AttachEvidence(CalibratedDiagnosticEvidence),
 }
 
-/// Compact Stage-3 per-slice buffer metrics carried on `ChainEvaluatedSummary` so multimer
-/// chain-level `ISOELECTRIC_CRASH_PH74` / `LOW_NET_CHARGE_PH74` / `BufferSolubilityPh74Pass`
-/// diagnostics emit ONCE in Stage 4 with the resolved [`ComplexBufferDirective`]
-/// (`INV-PR3-RW9-INLINE-COLYSIS-PH-6`, `INV-AUDIT-WRITEONLY-SINK-1`).
-#[derive(Copy, Clone, Debug, Default)]
-pub(crate) struct ChainBufferEmitSlice {
-    pub(crate) buffer_audit: Option<IsoelectricBufferAuditDto>,
-    pub(crate) gravy: Option<f32>,
-    pub(crate) protein_sol_score: Option<f32>,
-}
-
 /// Closed slice identity replacing raw `(is_cropped_slice: bool, raw_has_native_leading_sp: bool)`
 /// pairs across `diagnostics_view`, `diagnostics`, and `TerminalArchitecture` (`INV-W4-1`,
 /// `INV-SEAM-4`).
@@ -226,9 +213,6 @@ pub(crate) struct OneDDiagnosticsContext {
     pub(crate) protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
     /// Stage-1 homopolymer / aggregation tract hazards (`poly-Gln` and `[FWY]` runs).
     pub(crate) tract_hazards: TractHazards,
-    /// Optional pre-resolved [`ComplexBufferDirective`] for inline `ISOELECTRIC_CRASH_PH74`
-    /// co-lysis pH remediation (`INV-PR3-RW9-INLINE-COLYSIS-PH-6`).
-    pub(crate) complex_buffer_directive: Option<ComplexBufferDirective>,
 }
 
 /// Closed 1-byte classifier of optional suite extensions attached to an audit request
@@ -294,7 +278,7 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) pyrrolysine_positions: &'a [ConstructPos1],
     pub(crate) quaternary_interface_mask: FrameMaskRef<'a, Construct>,
     pub(crate) bayesian_evidence: crate::chain_eval::ChainBayesianEvidence,
-    pub(crate) organelle_outcome: OrganelleTargetingOutcome,
+    pub(crate) organelle_audit: &'a OrganelleTargetingAudit,
     pub(crate) clade_outcome: &'a CladeEvalOutcome,
     pub(crate) fitness_outcome: &'a FitnessEvalOutcome,
     pub(crate) pross_outcome:
@@ -330,12 +314,7 @@ pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink
     append_chain_nterm_and_cap_diagnostics(slice, &term_arch, &mut sink);
     append_chain_linker_diagnostics(slice.chain, slice.linker_eval, &mut sink);
     append_chain_signal_and_tm_diagnostics(slice, &term_arch, &mut sink);
-    append_chain_organelle_targeting_diagnostic(
-        slice.chain,
-        slice.policy,
-        slice.organelle_outcome,
-        &mut sink,
-    );
+    append_chain_organelle_targeting_diagnostic(slice.chain, slice.organelle_audit, &mut sink);
     append_chain_disorder_and_gravy_diagnostics(slice, &mut sink);
     append_chain_buffer_and_chemical_diagnostics(slice, &mut sink);
     append_chain_surface_and_cys_diagnostics(slice, &mut sink);

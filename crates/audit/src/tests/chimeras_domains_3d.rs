@@ -732,6 +732,7 @@ fn schematic_template_mutations_and_domain_bounds_gate() {
             .map(|span| LabeledDomainSpan {
                 span,
                 family_name: None,
+                canonical_len_bounds: None,
             })
             .collect(),
         60,
@@ -1038,10 +1039,12 @@ fn test_domain_topology_extraction_midpoint_and_pdom_clamping() {
             LabeledDomainSpan {
                 span: cspan(1, 238),
                 family_name: Some("PF01353".to_owned()),
+                canonical_len_bounds: None,
             },
             LabeledDomainSpan {
                 span: cspan(235, 402),
                 family_name: Some("PF00071".to_owned()),
+                canonical_len_bounds: None,
             },
         ],
         421,
@@ -2342,6 +2345,7 @@ fn w3_unified_n1_partial_surface_abstains_and_preserves_cofactors() {
             antibody_ig_v: false,
             topology_class: ChainTopologyClass::Globular,
             labeled_domains: &[],
+            pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask: FrameMask::falses(seq.len()),
             single_track_fold_authority: None,
             suite: crate::diagnostics::AuditSuiteRequest::default(),
@@ -2415,6 +2419,7 @@ fn w3_unified_n1_valid_surface_populates_template_without_projected_domains() {
             antibody_ig_v: false,
             topology_class: ChainTopologyClass::Globular,
             labeled_domains: &[],
+            pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask: FrameMask::from_vec(vec![true; seq.len()]),
             single_track_fold_authority: None,
             suite: crate::diagnostics::AuditSuiteRequest::default(),
@@ -3778,6 +3783,7 @@ fn eval_composite_with_poisoned_spine(
             antibody_ig_v: false,
             topology_class: ChainTopologyClass::Globular,
             labeled_domains: &[],
+            pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask,
             single_track_fold_authority: None,
             suite: crate::diagnostics::AuditSuiteRequest::default(),
@@ -6197,6 +6203,7 @@ fn d3_5_deterministic_large_n_fusion_tag_detection_and_zero_native_fp() {
     let lspan = |s: u16, e: u16, name: &str| LabeledDomainSpan {
         span: cspan(s, e),
         family_name: Some(name.to_owned()),
+        canonical_len_bounds: None,
     };
     let detect = |seq: &str, pdom: &[LabeledDomainSpan]| {
         let res = parse_res(seq);

@@ -887,15 +887,12 @@ fn test_biolip2_463_artifact_table_invariants() {
 }
 
 #[test]
-fn test_ccd_chemical_role_excludes_standard_d_aa_and_ptms_orthogonally() {
-    // Sortedness and disjointness of the new static .rodata tables
+fn test_ccd_chemical_role_excludes_standard_d_aa_orthogonally() {
+    // Sortedness and disjointness of the static .rodata table (polymer PTMs are excluded at mmCIF
+    // ingest time by RM-174 polymer-entity filtering, so no manual COVALENT_PTM_CCD_CODES blocklist).
     assert!(
         STANDARD_AND_D_AA_CCD_CODES.windows(2).all(|w| w[0] < w[1]),
         "STANDARD_AND_D_AA_CCD_CODES must be strictly sorted ASCII"
-    );
-    assert!(
-        COVALENT_PTM_CCD_CODES.windows(2).all(|w| w[0] < w[1]),
-        "COVALENT_PTM_CCD_CODES must be strictly sorted ASCII"
     );
     for code in STANDARD_AND_D_AA_CCD_CODES {
         assert!(
@@ -910,23 +907,9 @@ fn test_ccd_chemical_role_excludes_standard_d_aa_and_ptms_orthogonally() {
         assert_eq!(code.classify_cofactor(), None);
         assert_eq!(CofactorCode::from_hetatm_comp_id(code.as_str()), None);
     }
-    for code in COVALENT_PTM_CCD_CODES {
-        assert!(
-            !code.is_crystallographic_solvent_or_buffer(),
-            "COVALENT_PTM_CCD_CODES ({code}) must stay orthogonal to BioLiP2 463 artifact table"
-        );
-        assert_eq!(
-            code.chemical_role(),
-            CcdChemicalRole::ModifiedPolymerResiduePtm
-        );
-        assert!(code.is_non_biological_hetatm());
-        assert_eq!(code.classify_cofactor(), None);
-        assert_eq!(CofactorCode::from_hetatm_comp_id(code.as_str()), None);
-    }
-    // Specific stress-test regressions (racemic 5JBY D-amino acids, free THR/PRO, GFP CRO, CaM M3L, T4L SME)
+    // Specific stress-test regressions (racemic 5JBY D-amino acids, free THR/PRO)
     for excluded in [
-        "DAL", "DAR", "DAS", "DHI", "DLY", "DSN", "DTH", "DTY", "THR", "PRO", "CRO", "M3L", "SME",
-        "KCX", "SEP",
+        "DAL", "DAR", "DAS", "DHI", "DLY", "DSN", "DTH", "DTY", "THR", "PRO",
     ] {
         let code = CofactorCode::from_ascii_trimmed(excluded).expect("valid");
         assert!(

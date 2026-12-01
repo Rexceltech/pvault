@@ -1833,6 +1833,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ),
                 topology_class: classify_crop_tm_topology(&soluble_core_crop),
                 labeled_domains: &[],
+                pdom: PdomCompletenessContext::default(),
                 resolved_3d_mask,
                 single_track_fold_authority: None,
                 suite: crate::diagnostics::AuditSuiteRequest::StandardOnly,
@@ -1951,16 +1952,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             intent,
             cleavage_opts,
         );
-        let tm_count = active_crop
-            .topology_spans
-            .iter()
-            .filter(|s| s.kind == pvault_core::biophysics::TopologySpanKind::TransmembraneHelix)
-            .count();
-        let topo_class = match tm_count {
-            0 => ChainTopologyClass::Globular,
-            1 => ChainTopologyClass::SinglePassTm,
-            _ => ChainTopologyClass::MultiPassTm,
-        };
+        let topo_class = classify_crop_tm_topology(active_crop);
         let eval_bounds = SurfaceEvalBounds::from_has_signal_peptide(
             active_crop.signal_peptide_cleavage_pos.is_some(),
         );
@@ -1984,6 +1976,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             full_dipole_mask: &full_dipole_mask,
             full_sp_tm_mask: &full_sp_tm_mask,
             labeled_domains: &[],
+            pdom_bounds: PdomBoundsPresence::Absent,
+            is_composite_windows: false,
             bounds: resolve_chain_span_bounds_from_stage1(
                 construct_slice,
                 &cleavage,
@@ -2014,7 +2008,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             surface_eligible: true,
             from_primary_spine: true,
         };
-        let mut acc = Domain3dEvalAccumulators::for_spine(&spine, false, seq_len);
+        let mut acc = Domain3dEvalAccumulators::for_spine(
+            &spine,
+            false,
+            seq_len,
+            DomainCompleteness::NotApplicable,
+        );
         let step = evaluate_single_admitted_domain(dom, &shared, &mut acc);
         let surface_audit = std::mem::take(&mut acc.surf_acc)
             .finalize_with_single_meta(step.single_meta.as_ref().map(|(a, c)| (a.as_ref(), *c)));
@@ -2370,6 +2369,44 @@ fn build_no_3d_cluster_construct_audit(
 // Stage 3.3: Unified `0..=N` Surface, Holo, Cys & PROSS/SERp Rescue Evaluator
 // ============================================================================
 
+/// Closed 1-byte indicator of whether Phase 0B `PVDOM23` canonical Pfam length bounds
+/// overlapped the construct (`INV-2`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PdomBoundsPresence {
+    #[default]
+    Absent = 0,
+    CanonicalBounds = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<PdomBoundsPresence>() == 1);
+
+impl PdomBoundsPresence {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_bool(has_bounds: bool) -> Self {
+        if has_bounds {
+            Self::CanonicalBounds
+        } else {
+            Self::Absent
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_present(self) -> bool {
+        matches!(self, Self::CanonicalBounds)
+    }
+}
+
+/// Bundled Phase 0B `PVDOM23` domain completeness and canonical-bounds presence passed into
+/// Stage 3.3 (`INV-2`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PdomCompletenessContext {
+    pub(crate) completeness: DomainCompleteness,
+    pub(crate) bounds_presence: PdomBoundsPresence,
+}
+
 /// Input for Stage 3.3 unified `0..=N` surface/holo/cys/rescue evaluation
 /// (`INV-W3-UNIFIED-N1-NGE2-5`, `INV-W3-RW6-STAGE3-ORDER-4`, `INV-W3-CLEAVAGE-CROP-SSOT-6`).
 pub(crate) struct UnifiedDomain3dEvalInput<'a> {
@@ -2386,6 +2423,7 @@ pub(crate) struct UnifiedDomain3dEvalInput<'a> {
     pub(crate) antibody_ig_v: bool,
     pub(crate) topology_class: ChainTopologyClass,
     pub(crate) labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
+    pub(crate) pdom: PdomCompletenessContext,
     pub(crate) resolved_3d_mask: FrameMask<Construct>,
     pub(crate) single_track_fold_authority: Option<GlobularFoldAuthority>,
     pub(crate) suite: crate::diagnostics::AuditSuiteRequest,
@@ -2622,6 +2660,7 @@ impl Domain3dEvalAccumulators {
         spine: &PrecomputedChainSpine,
         is_single_spine: bool,
         construct_len: usize,
+        initial_domain_completeness: DomainCompleteness,
     ) -> Self {
         if is_single_spine {
             Self {
@@ -2629,48 +2668,104 @@ impl Domain3dEvalAccumulators {
                 verified_3d_cofactor_spans: spine.verified_3d_cofactor_spans.clone(),
                 vetted_cofactor_contacts: spine.vetted_cofactor_contacts.clone(),
                 cofactor_pocket_mask: spine.cofactor_pocket_mask.as_bool_slice().to_vec(),
+                domain_completeness: initial_domain_completeness,
                 ..Self::default()
             }
         } else {
             Self {
                 cofactor_pocket_mask: vec![false; construct_len],
+                domain_completeness: initial_domain_completeness,
                 ..Self::default()
             }
         }
     }
 }
 
-fn merge_domain_completeness(
+#[inline]
+const fn domain_completeness_rank(dc: DomainCompleteness) -> u8 {
+    match dc {
+        DomainCompleteness::NotApplicable => 0,
+        DomainCompleteness::Complete => 1,
+        DomainCompleteness::TruncatedTemplateFallback { .. } => 2,
+        DomainCompleteness::InteriorSseDeletion { .. } => 3,
+        DomainCompleteness::TruncatedPdom { .. } => 4,
+    }
+}
+
+/// Strict commutative and associative total-order merge for [`DomainCompleteness`] (`INV-2`):
+/// `TruncatedPdom (4) > InteriorSseDeletion (3) > TruncatedTemplateFallback (2) > Complete (1) > NotApplicable (0)`.
+pub(crate) fn merge_domain_completeness(
     cur: DomainCompleteness,
     incoming: DomainCompleteness,
 ) -> DomainCompleteness {
+    let r_cur = domain_completeness_rank(cur);
+    let r_inc = domain_completeness_rank(incoming);
+    if r_inc > r_cur {
+        return incoming;
+    }
+    if r_cur > r_inc {
+        return cur;
+    }
     match (cur, incoming) {
         (
-            DomainCompleteness::TruncatedFold {
-                broken_native_contacts: cb,
-                aligned_domain_cov_pct: cc,
-                ..
+            DomainCompleteness::TruncatedPdom {
+                mapped_aa: m1,
+                family_p10_aa: p10_1,
+                family_p50_aa: p50_1,
             },
-            DomainCompleteness::TruncatedFold {
-                broken_native_contacts: ib,
-                aligned_domain_cov_pct: ic,
-                ..
+            DomainCompleteness::TruncatedPdom {
+                mapped_aa: m2,
+                family_p10_aa: p10_2,
+                family_p50_aa: p50_2,
             },
         ) => {
-            if ib > cb || (ib == cb && ic < cc) {
+            let lhs = u32::from(m2) * u32::from(p50_1.max(1));
+            let rhs = u32::from(m1) * u32::from(p50_2.max(1));
+            if lhs < rhs
+                || (lhs == rhs
+                    && (p50_2 > p50_1
+                        || (p50_2 == p50_1 && (m2 < m1 || (m2 == m1 && p10_2 < p10_1)))))
+            {
                 incoming
             } else {
                 cur
             }
         }
-        (trunc @ DomainCompleteness::TruncatedFold { .. }, _)
-        | (_, trunc @ DomainCompleteness::TruncatedFold { .. }) => trunc,
-        (DomainCompleteness::Complete, _) | (_, DomainCompleteness::Complete) => {
-            DomainCompleteness::Complete
+        (
+            DomainCompleteness::InteriorSseDeletion {
+                deleted_ss_aa: s1,
+                deleted_run_aa: r1,
+            },
+            DomainCompleteness::InteriorSseDeletion {
+                deleted_ss_aa: s2,
+                deleted_run_aa: r2,
+            },
+        ) => {
+            if (s2, r2) > (s1, r1) {
+                incoming
+            } else {
+                cur
+            }
         }
-        (DomainCompleteness::NotApplicable, DomainCompleteness::NotApplicable) => {
-            DomainCompleteness::NotApplicable
+        (
+            DomainCompleteness::TruncatedTemplateFallback {
+                retained_aa: r1,
+                domain_aa: d1,
+            },
+            DomainCompleteness::TruncatedTemplateFallback {
+                retained_aa: r2,
+                domain_aa: d2,
+            },
+        ) => {
+            let lhs = u32::from(r2) * u32::from(d1.max(1));
+            let rhs = u32::from(r1) * u32::from(d2.max(1));
+            if lhs < rhs || (lhs == rhs && (d2 > d1 || (d2 == d1 && r2 < r1))) {
+                incoming
+            } else {
+                cur
+            }
         }
+        _ => cur,
     }
 }
 
@@ -2780,6 +2875,8 @@ struct UnifiedWindowEvalShared<'a> {
     full_dipole_mask: &'a [bool],
     full_sp_tm_mask: &'a [bool],
     labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
+    pdom_bounds: PdomBoundsPresence,
+    is_composite_windows: bool,
     bounds: ChainSpanBounds,
     intent: ConstructCompartmentIntent,
     has_signal_peptide: bool,
@@ -2964,23 +3061,74 @@ fn merge_stage31_window_holo_into_acc(
     }
 }
 
+/// Returns `true` iff `.pdom` spans carrying valid `PVDOM23` `canonical_len_bounds` cover `>= 50%`
+/// of `residue_map`'s construct residues (per-window composite fallback gating, `INV-2`).
+fn window_covered_by_bounded_pdom(
+    labeled_domains: &[crate::linkers_orthologs::LabeledDomainSpan],
+    residue_map: &DomainResidueMap,
+) -> bool {
+    let win_len = residue_map.domain_len();
+    if win_len == 0 {
+        return false;
+    }
+    let mut covered = 0usize;
+    for seg in residue_map.segments() {
+        let seg_s0 = seg.construct_start0;
+        let seg_e0 = seg.construct_end0();
+        let mut seg_cov = 0usize;
+        for d in labeled_domains {
+            if d.canonical_len_bounds.is_none() {
+                continue;
+            }
+            let ds0 = usize::from(d.span.start_1based().saturating_sub(1));
+            let de0 = usize::from(d.span.end_1based());
+            let ov = de0.min(seg_e0).saturating_sub(ds0.max(seg_s0));
+            seg_cov = seg_cov.saturating_add(ov);
+        }
+        covered = covered.saturating_add(seg_cov.min(seg_e0.saturating_sub(seg_s0)));
+    }
+    covered.saturating_mul(2) >= win_len
+}
+
 fn evaluate_window_domain_completeness(
     p3d: &PrecomputedCluster3d,
     afdb_track: Option<&AfdbDisorderTrack>,
     proj: &AtomConstructProjection,
     win_slice: &[Residue],
+    suppress_template_fallback: bool,
 ) -> DomainCompleteness {
+    // 1. Always evaluate high-identity interior DSSP SSE deletion (catches `rw65_gfp_b8del`
+    //    regardless of whether `.pdom` canonical bounds are present).
     let mut win_comp =
-        crate::domak_3d::evaluate_construct_domain_completeness_domak_3d(p3d, proj, win_slice);
-    if !matches!(win_comp, DomainCompleteness::TruncatedFold { .. })
+        crate::domak_3d::detect_construct_interior_dssp_sse_deletion(p3d, proj, win_slice)
+            .unwrap_or(DomainCompleteness::NotApplicable);
+    if !win_comp.is_truncated()
+        && let Some(afdb) = afdb_track
+        && let Some(afdb_sse) = crate::domak_3d::detect_construct_interior_dssp_sse_deletion(
+            afdb.p3d.as_ref(),
+            &afdb.projection,
+            win_slice,
+        )
+    {
+        win_comp = merge_domain_completeness(win_comp, afdb_sse);
+    }
+    if win_comp.is_truncated() || suppress_template_fallback {
+        return win_comp;
+    }
+    // 2. When no `.pdom` canonical bounds cover this window, run the strictly monotonic
+    //    DOMAK-partitioned `< 75%` template coverage fallback.
+    let fb =
+        crate::domak_3d::evaluate_construct_template_domain_coverage_fallback(p3d, proj, win_slice);
+    win_comp = merge_domain_completeness(win_comp, fb);
+    if !win_comp.is_truncated()
         && let Some(afdb) = afdb_track
     {
-        let afdb_comp = crate::domak_3d::evaluate_construct_domain_completeness_domak_3d(
+        let afdb_fb = crate::domak_3d::evaluate_construct_template_domain_coverage_fallback(
             afdb.p3d.as_ref(),
             &afdb.projection,
             win_slice,
         );
-        win_comp = merge_domain_completeness(win_comp, afdb_comp);
+        win_comp = merge_domain_completeness(win_comp, afdb_fb);
     }
     win_comp
 }
@@ -3085,11 +3233,17 @@ fn evaluate_single_admitted_domain<'evo>(
     let hse = run_domain_window_hse_sap(&dom, win_slice, shared, win_holo.as_ref());
     record_domain_cys_and_disulfides(&dom, win_slice, shared, &hse, acc);
 
+    let suppress_template_fallback = if shared.is_composite_windows {
+        window_covered_by_bounded_pdom(shared.labeled_domains, &dom.residue_map)
+    } else {
+        shared.pdom_bounds.is_present()
+    };
     let win_comp = evaluate_window_domain_completeness(
         p3d,
         dom.afdb_disorder_track.as_ref(),
         &dom.proj,
         win_slice,
+        suppress_template_fallback,
     );
     acc.domain_completeness = merge_domain_completeness(acc.domain_completeness, win_comp);
     let win_surf = dom.proj.project_surface_summary(hse.summary, win_slice);
@@ -3462,8 +3616,8 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
             putative_lowres_conserved_disulfides: Vec::new(),
             has_full_cov_exp_pdb,
             has_full_cov_resolved_exp_pdb,
-            domain_completeness: DomainCompleteness::NotApplicable,
-            structural_regime: Structural3dRegime::UnmodeledNo3d,
+            domain_completeness: inp.pdom.completeness,
+            structural_regime: Structural3dRegime::resolve(false, 0, inp.pdom.completeness, None),
             site_track,
             raw_non_titratable_cys_masked: 0,
             cropped_non_titratable_cys_masked: 0,
@@ -3575,6 +3729,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let (full_sp_tm_mask, _) = inp
             .active_crop
             .build_surface_and_dipole_exclusion_masks(construct_len);
+        let is_composite_windows = admitted.len() >= 2;
         let shared = UnifiedWindowEvalShared {
             construct_residues,
             spine: inp.spine,
@@ -3582,6 +3737,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             full_dipole_mask: &full_dipole_mask,
             full_sp_tm_mask: &full_sp_tm_mask,
             labeled_domains: inp.labeled_domains,
+            pdom_bounds: inp.pdom.bounds_presence,
+            is_composite_windows,
             bounds: resolve_chain_span_bounds_from_stage1(
                 inp.construct_slice,
                 inp.cargo_cleavage_profile,
@@ -3597,8 +3754,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             single_track_fold_authority: inp.single_track_fold_authority,
         };
 
-        let mut acc =
-            Domain3dEvalAccumulators::for_spine(inp.spine, is_single_spine, construct_len);
+        let mut acc = Domain3dEvalAccumulators::for_spine(
+            inp.spine,
+            is_single_spine,
+            construct_len,
+            inp.pdom.completeness,
+        );
 
         let mut evaluated_pairs: Vec<(ProjectedDomain3d, Option<DomainEvoView<'_>>)> =
             Vec::with_capacity(admitted.len());

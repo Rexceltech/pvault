@@ -66,7 +66,7 @@ pub(super) use self::motifs::{
     partition_chain_motifs_with_posteriors_and_extras, scan_sequence_motifs_with_projected_3di,
 };
 pub(crate) use self::organelle::{
-    OrganelleTargetingAbstention, OrganelleTargetingKind, OrganelleTargetingOutcome,
+    ExperimentalNTermOverhangOutcome, OrganelleTargetingAbstention, OrganelleTargetingAudit,
 };
 pub(crate) use self::outcomes::{
     ChainBayesianEvidence, CladeEvalOutcome, CropDecision, DeepCladeEvidence, DomainCompleteness,
@@ -396,7 +396,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) cleavage_opts: CleavageEvalOptions,
     pub(super) biology: ChainBiologyClass,
     pub(super) bayesian_evidence: ChainBayesianEvidence,
-    pub(super) organelle_outcome: OrganelleTargetingOutcome,
+    pub(super) organelle_audit: OrganelleTargetingAudit,
     pub(super) quaternary_interface_mask: Cow<'a, [bool]>,
     pub(super) cofactor_pocket_mask: Cow<'a, [bool]>,
 }
@@ -1951,11 +1951,12 @@ fn evaluate_stage4_organelle_targeting(
     cleavage_profile: &CleavageMatureProfileDto,
     domains: &[ConstructDomainSpanDto],
     taxonomic_kingdom: biology::TaxonomicKingdom,
-) -> organelle::OrganelleTargetingOutcome {
+) -> organelle::OrganelleTargetingAudit {
     organelle::evaluate_corroborated_organelle_targeting(&organelle::OrganelleEvalInput {
         chain_kind: input.chain_kind,
         expressed_residues: &input.expressed_chain.residues,
         intent: input.query.intent,
+        effective_host: input.query.policy().effective_host,
         biology,
         cleavage_profile,
         builtin_fusion: input.builtin_fusion,
@@ -2070,7 +2071,7 @@ fn assemble_stage4_chain_output(
         &domains,
         bundle.domains_and_linkers.inter_domain_linkers,
     );
-    let organelle_outcome = evaluate_stage4_organelle_targeting(
+    let organelle_audit = evaluate_stage4_organelle_targeting(
         input,
         &stage1,
         &stage3,
@@ -2110,7 +2111,7 @@ fn assemble_stage4_chain_output(
             cleavage_opts: stage1.expressed_cleavage_opts,
             biology,
             bayesian_evidence: bundle.bayesian_evidence,
-            organelle_outcome,
+            organelle_audit,
             quaternary_interface_mask: stage1
                 .frame
                 .expand_frame_mask(input.spine.quaternary_interface_mask.as_ref()),
@@ -2262,7 +2263,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             && let Some(hint) = reviewed_ref_hint
             && !hint.domains.is_empty()
         {
-            return build_pre_domak_pdom_from_reviewed_domains(&hint.domains);
+            let mut reviewed = build_pre_domak_pdom_from_reviewed_domains(&hint.domains);
+            reviewed.truncated_domain = pre_domak_pdom.truncated_domain;
+            reviewed.has_canonical_bounds = pre_domak_pdom.has_canonical_bounds;
+            return reviewed;
         }
         pre_domak_pdom
     }
@@ -2336,6 +2340,7 @@ fn build_pre_domak_pdom_from_reviewed_domains(
         spans.push(LabeledDomainSpan {
             span: dom.span,
             family_name: (!label.is_empty()).then(|| label.to_owned()),
+            canonical_len_bounds: None,
         });
         if label.is_empty() {
             continue;
@@ -2356,6 +2361,8 @@ fn build_pre_domak_pdom_from_reviewed_domains(
         sea_spans,
         cofactors,
         family_summary,
+        truncated_domain: None,
+        has_canonical_bounds: false,
     }
 }
 
@@ -2833,6 +2840,72 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         (domain_cover, annotations, raw_cofactor_hints)
     }
 
+    fn resolve_stage3_pdom_and_topology(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        stage1: &ChainBiologyStage1<'_>,
+        stage2: &ChainHomologyStage2,
+        admitted: &[crate::structural_model::AdmittedDomainTemplate<'_>],
+    ) -> (PreDomakPdomResult, ChainTopologyClass, IgBiologyClass) {
+        let chain_slice = input.chain.as_polypeptide_slice();
+        let mut final_pdom = stage1.domain_arch.pre_domak_pdom().clone();
+        let should_backfill_pdom =
+            crate::structural_model::AdmittedDomainTemplate::is_composite_admitted(admitted)
+                || (!admitted.is_empty() && final_pdom.spans.is_empty());
+        if should_backfill_pdom {
+            let tpl_refs: Vec<(
+                &PrecomputedCluster3d,
+                &crate::structural_model::DomainResidueMap,
+            )> = admitted
+                .iter()
+                .map(|d| (d.p3d.as_ref(), &d.residue_map))
+                .collect();
+            let _ = self.backfill_pre_domak_pdom_from_3d_templates(
+                chain_slice.residues(),
+                input.spine,
+                &tpl_refs,
+                &mut final_pdom,
+            );
+        }
+        // Unanchored de novo constructs whose primary clade alignment was rejected as an
+        // `UnalignedMismatch` and that have zero admitted 3D templates must not inherit spurious
+        // `.pdom` truncation calls from non-homologous background cluster centroids.
+        let is_unanchored_unaligned_denovo = !input.cluster_pin.is_pinned()
+            && input.exact_member_anchor.is_none()
+            && input.seeded_unique_member_sid.is_none()
+            && matches!(
+                stage2.clade_outcome,
+                CladeEvalOutcome::UnalignedMismatch { .. }
+            )
+            && admitted.is_empty();
+        if is_unanchored_unaligned_denovo {
+            final_pdom.truncated_domain = None;
+            final_pdom.has_canonical_bounds = false;
+        }
+        let topology_class = ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
+            tm_helices: stage1.bio.tm_helices,
+            coiled_coils: stage1.bio.coiled_coils,
+            residues: chain_slice.residues(),
+            has_omp_beta_barrel_pdom: final_pdom.family_summary.has_outer_membrane_beta_barrel(),
+            compartment_flags: biology::CompartmentHintFlags::from_hint_strings(
+                &stage1.annotations.compartment_hints,
+            ),
+        });
+        let ig_cues = [
+            (!input.is_multi_copy_expressed_class).then_some(input.chain.header.as_str()),
+            stage1.annotations.family_name.as_deref(),
+            stage1.annotations.matched_accession.as_deref(),
+        ];
+        let ig_class_stage3 = classify_ig_biology_class(&IgClassifyInput {
+            pdom_summary: final_pdom.family_summary,
+            domains: &[],
+            matched_motifs: &input.spine.matched_motifs,
+            residues: chain_slice.residues(),
+            annotation_cues: &ig_cues,
+        });
+        (final_pdom, topology_class, ig_class_stage3)
+    }
+
     /// **Stage 3**: Reordered 3.1 Admission + Per-Domain Holo + `.pdom` Backfill +
     /// `resolved_3d_mask` -> 3.2 4-Layer 3D Cropping -> 3.3 Unified `0..=N` Surface, Cys &
     /// PROSS/SERp Rescue (`RW-6`, `INV-W3-RW6-STAGE3-ORDER-4`, `INV-W3-UNIFIED-N1-NGE2-5`).
@@ -2853,48 +2926,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let admitted = self.admit_chain_3d_domains(chain_slice, query, spine, stage1, stage2);
         let resolved_3d_mask =
             ChainStructuralModel::compute_resolved_3d_mask(&admitted, chain_slice.len());
-
-        let mut final_pdom = stage1.domain_arch.pre_domak_pdom().clone();
-        let should_backfill_pdom =
-            crate::structural_model::AdmittedDomainTemplate::is_composite_admitted(&admitted)
-                || (!admitted.is_empty() && final_pdom.spans.is_empty());
-        if should_backfill_pdom {
-            let tpl_refs: Vec<(
-                &PrecomputedCluster3d,
-                &crate::structural_model::DomainResidueMap,
-            )> = admitted
-                .iter()
-                .map(|d| (d.p3d.as_ref(), &d.residue_map))
-                .collect();
-            let _ = self.backfill_pre_domak_pdom_from_3d_templates(
-                chain_slice.residues(),
-                spine,
-                &tpl_refs,
-                &mut final_pdom,
-            );
-        }
-
-        let topology_class = ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
-            tm_helices: stage1.bio.tm_helices,
-            coiled_coils: stage1.bio.coiled_coils,
-            residues: chain_slice.residues(),
-            has_omp_beta_barrel_pdom: final_pdom.family_summary.has_outer_membrane_beta_barrel(),
-            compartment_flags: biology::CompartmentHintFlags::from_hint_strings(
-                &stage1.annotations.compartment_hints,
-            ),
-        });
-        let ig_cues = [
-            (!input.is_multi_copy_expressed_class).then_some(input.chain.header.as_str()),
-            stage1.annotations.family_name.as_deref(),
-            stage1.annotations.matched_accession.as_deref(),
-        ];
-        let ig_class_stage3 = classify_ig_biology_class(&IgClassifyInput {
-            pdom_summary: final_pdom.family_summary,
-            domains: &[],
-            matched_motifs: &spine.matched_motifs,
-            residues: chain_slice.residues(),
-            annotation_cues: &ig_cues,
-        });
+        let (final_pdom, topology_class, ig_class_stage3) =
+            self.resolve_stage3_pdom_and_topology(input, stage1, stage2, &admitted);
 
         // Stage 3.2: 4-Layer 3D soluble-core cropping consuming authoritative `topology_class`,
         // `admitted_domains` (`0..=N`), and Stage 1's `cargo_cleavage_profile`.
@@ -2936,6 +2969,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 antibody_ig_v: ig_class_stage3.is_antibody_ig_v(),
                 topology_class,
                 labeled_domains: &final_pdom.spans,
+                pdom: super::surface_and_rescue::PdomCompletenessContext {
+                    completeness: final_pdom.domain_completeness(),
+                    bounds_presence: super::surface_and_rescue::PdomBoundsPresence::from_bool(
+                        final_pdom.has_canonical_bounds,
+                    ),
+                },
                 resolved_3d_mask,
                 single_track_fold_authority: fold_authority,
                 suite: super::diagnostics::AuditSuiteRequest::from_flags(
