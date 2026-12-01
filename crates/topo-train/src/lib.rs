@@ -454,87 +454,110 @@ fn merge_dedup_raw_candidates(
     (all_stems, raw_cands)
 }
 
+fn decode_raw_candidate(
+    raw: RawCandidateEntry,
+    sprot_map: &HashMap<String, (SeqId, u32)>,
+    u30_map: &HashMap<String, (SeqId, u32)>,
+    ctx: &ResolveQuarantineCtx<'_>,
+) -> DecodedOutcome {
+    let acc = raw.accession;
+    let sprot_hit = sprot_map.get(&acc).copied();
+    let u30_hit = u30_map.get(&acc).copied();
+    let u30_cid = u30_hit.map(|(_, cid)| cid);
+    let sprot_cid = sprot_hit.map(|(_, cid)| cid);
+    let Some(seq) = sprot_hit
+        .and_then(|(sid, _)| ctx.sprot_reader.decode_sequence(sid).ok())
+        .or_else(|| u30_hit.and_then(|(sid, _)| ctx.u30_reader.decode_sequence(sid).ok()))
+    else {
+        return DecodedOutcome::Skipped(DecodeSkip::UnmappedSeq, None);
+    };
+    let seq_hash64 = SeqHash64::compute(&seq).get();
+    let skip_reason = if let Some(expected_len) = raw.tsv_length
+        && seq.len() != usize::from(expected_len)
+    {
+        Some(DecodeSkip::LengthMismatch)
+    } else if seq.len() < usize::from(ctx.cfg.min_seq_len) {
+        Some(DecodeSkip::TooShort)
+    } else if seq.len() > usize::from(ctx.cfg.max_seq_len) {
+        Some(DecodeSkip::TooLong)
+    } else if !seq.iter().any(|r| r.as_usize() < 20) {
+        Some(DecodeSkip::NoCanonicalAa)
+    } else {
+        None
+    };
+    if let Some(reason) = skip_reason {
+        return DecodedOutcome::Skipped(
+            reason,
+            Some(TransitiveClosureRecord {
+                accession: acc,
+                seq_hash64,
+                u30_cid,
+                sprot_cid,
+            }),
+        );
+    }
+    let coarse_tax = resolve_coarse_taxonomy(ctx.tax_view, raw.tax_id);
+    DecodedOutcome::Ready(Box::new(ResolvedCandidate {
+        accession: acc,
+        entry_name: raw.entry_name,
+        tax_id: raw.tax_id,
+        coarse_tax,
+        seq,
+        seq_hash64,
+        u30_seq_id: u30_hit.map(|(sid, _)| sid),
+        u30_cid,
+        sprot_cid,
+        source: raw.source,
+    }))
+}
+
 fn resolve_and_quarantine_candidates(
     sorting_rows: Vec<SortingTmCandidate>,
     soluble_rows: Vec<SolubleCandidate>,
     ctx: &mut ResolveQuarantineCtx<'_>,
 ) -> (Vec<ResolvedCandidate>, QuarantineSummary) {
-    let u30_reader = ctx.u30_reader;
-    let sprot_reader = ctx.sprot_reader;
-    let tax_view = ctx.tax_view;
-    let cfg = ctx.cfg;
     let (all_stems, raw_cands) = merge_dedup_raw_candidates(sorting_rows, soluble_rows);
+    let sprot_map = batch_resolve_vault_clusters(ctx.sprot_reader, &all_stems);
+    let u30_map = batch_resolve_vault_clusters(ctx.u30_reader, &all_stems);
 
-    let sprot_map = batch_resolve_vault_clusters(sprot_reader, &all_stems);
-    let u30_map = batch_resolve_vault_clusters(u30_reader, &all_stems);
-
-    // Parallel sequence decoding from sprot2503 (fallback uniref30_2601) + SeqHash64 computation.
-    let decoded: Vec<Result<ResolvedCandidate, DecodeSkip>> = raw_cands
+    // Every decoded candidate computes `SeqHash64` BEFORE length/canonical filtering so even
+    // `LengthMismatch` / `TooShort` / `TooLong` / `NoCanonicalAa` rows still propagate transitive
+    // `<30%`-ID cluster quarantine (`INV-TOPO-ZERO-LEAKAGE-1`).
+    let decoded: Vec<DecodedOutcome> = raw_cands
         .into_par_iter()
-        .map(|raw| {
-            let acc = raw.accession;
-            let entry_name = raw.entry_name;
-            let tax_id = raw.tax_id;
-            let tsv_len = raw.tsv_length;
-            let source = raw.source;
-            let sprot_hit = sprot_map.get(&acc).copied();
-            let u30_hit = u30_map.get(&acc).copied();
-            let seq = sprot_hit
-                .and_then(|(sid, _)| sprot_reader.decode_sequence(sid).ok())
-                .or_else(|| u30_hit.and_then(|(sid, _)| u30_reader.decode_sequence(sid).ok()))
-                .ok_or(DecodeSkip::UnmappedSeq)?;
-            if let Some(expected_len) = tsv_len
-                && seq.len() != usize::from(expected_len)
-            {
-                return Err(DecodeSkip::LengthMismatch);
-            }
-            if seq.len() < usize::from(cfg.min_seq_len) {
-                return Err(DecodeSkip::TooShort);
-            }
-            if seq.len() > usize::from(cfg.max_seq_len) {
-                return Err(DecodeSkip::TooLong);
-            }
-            if !seq.iter().any(|r| r.as_usize() < 20) {
-                return Err(DecodeSkip::NoCanonicalAa);
-            }
-            let seq_hash64 = SeqHash64::compute(&seq).get();
-            let coarse_tax = resolve_coarse_taxonomy(tax_view, tax_id);
-            Ok(ResolvedCandidate {
-                accession: acc,
-                entry_name,
-                tax_id,
-                coarse_tax,
-                seq,
-                seq_hash64,
-                u30_seq_id: u30_hit.map(|(sid, _)| sid),
-                u30_cid: u30_hit.map(|(_, cid)| cid),
-                sprot_cid: sprot_hit.map(|(_, cid)| cid),
-                source,
-            })
-        })
+        .map(|raw| decode_raw_candidate(raw, &sprot_map, &u30_map, ctx))
         .collect();
 
     let mut pre_quarantine: Vec<ResolvedCandidate> = Vec::with_capacity(decoded.len());
     for item in decoded {
         match item {
-            Ok(c) => pre_quarantine.push(c),
-            Err(DecodeSkip::UnmappedSeq) => ctx.skipped.skipped_unmapped_seq += 1,
-            Err(DecodeSkip::LengthMismatch) => ctx.skipped.skipped_length_mismatch += 1,
-            Err(DecodeSkip::TooShort) => ctx.skipped.skipped_too_short += 1,
-            Err(DecodeSkip::TooLong) => ctx.skipped.skipped_too_long += 1,
-            Err(DecodeSkip::NoCanonicalAa) => ctx.skipped.skipped_no_canonical_aa += 1,
+            DecodedOutcome::Ready(c) => {
+                ctx.quarantine.propagate_transitive_candidate(
+                    &c.accession,
+                    c.seq_hash64,
+                    c.u30_cid,
+                    c.sprot_cid,
+                );
+                pre_quarantine.push(*c);
+            }
+            DecodedOutcome::Skipped(reason, closure) => {
+                if let Some(rec) = closure {
+                    ctx.quarantine.propagate_transitive_candidate(
+                        &rec.accession,
+                        rec.seq_hash64,
+                        rec.u30_cid,
+                        rec.sprot_cid,
+                    );
+                }
+                match reason {
+                    DecodeSkip::UnmappedSeq => ctx.skipped.skipped_unmapped_seq += 1,
+                    DecodeSkip::LengthMismatch => ctx.skipped.skipped_length_mismatch += 1,
+                    DecodeSkip::TooShort => ctx.skipped.skipped_too_short += 1,
+                    DecodeSkip::TooLong => ctx.skipped.skipped_too_long += 1,
+                    DecodeSkip::NoCanonicalAa => ctx.skipped.skipped_no_canonical_aa += 1,
+                }
+            }
         }
-    }
-
-    // Transitive cluster closure: propagate any candidate matching acc_stems or seq_hashes
-    // into u30_clusters and sprot_clusters BEFORE applying the final drop filter.
-    for cand in &pre_quarantine {
-        ctx.quarantine.propagate_transitive_candidate(
-            &cand.accession,
-            cand.seq_hash64,
-            cand.u30_cid,
-            cand.sprot_cid,
-        );
     }
 
     let mut q_summary = QuarantineSummary {
@@ -577,6 +600,18 @@ enum DecodeSkip {
     TooShort,
     TooLong,
     NoCanonicalAa,
+}
+
+struct TransitiveClosureRecord {
+    accession: String,
+    seq_hash64: u64,
+    u30_cid: Option<u32>,
+    sprot_cid: Option<u32>,
+}
+
+enum DecodedOutcome {
+    Ready(Box<ResolvedCandidate>),
+    Skipped(DecodeSkip, Option<TransitiveClosureRecord>),
 }
 
 fn resolve_coarse_taxonomy(tax_view: &TaxPvtaxView, tax_id: u32) -> CoarseTaxonomy {
@@ -746,9 +781,10 @@ fn resolve_verified_signal(
         });
     }
 
-    if coarse_tax.is_prokaryote()
-        && let Some(cleave_end) = sig.end_1based
-    {
+    // Prokaryotic lipoproteins (`Lipoprotein` keyword or `FT LIPID` cysteine) MUST NOT fall
+    // through to `Sec/SPI` when cleavage is uncertain (`1..?`) or `+1 Cys` is unverified.
+    if coarse_tax.is_prokaryote() && (row.has_lipoprotein_kw || !row.lipid_cys.is_empty()) {
+        let cleave_end = sig.end_1based?;
         let cys_pos_1based = cleave_end.saturating_add(1);
         let lipid_hit = row
             .lipid_cys
@@ -757,25 +793,26 @@ fn resolve_verified_signal(
         let is_cys_at_p1 = seq
             .get(usize::from(cleave_end))
             .is_some_and(|&r| r == Residue::C);
-        if is_cys_at_p1 && (lipid_hit.is_some() || row.has_lipoprotein_kw) {
-            let best_ev = lipid_hit.map_or(sig.evidence, |l| sig.evidence.min(l.evidence));
-            let tier = match best_ev {
-                FtEvidenceTier::Gold269 => Some(LabelSourceTier::Gold269),
-                FtEvidenceTier::NonRule => Some(LabelSourceTier::SilverNonRule),
-                FtEvidenceTier::RuleOnly => (lipid_hit.is_some()
-                    && matches_canonical_lipobox(seq, cleave_end))
-                .then_some(LabelSourceTier::SilverLipoboxMotif),
-            }?;
-            return Some(SortingResolution {
-                class: TopoProteinClass::SecSpii,
-                tier,
-                prefix: SortingPrefixSpec {
-                    state_bit: crf_state::SEC_SPII,
-                    exact_end_1based: Some(cleave_end),
-                },
-                presence_bit: presence_flags::HAS_SEC_SPII,
-            });
+        if !is_cys_at_p1 {
+            return None;
         }
+        let best_ev = lipid_hit.map_or(sig.evidence, |l| sig.evidence.min(l.evidence));
+        let tier = match best_ev {
+            FtEvidenceTier::Gold269 => Some(LabelSourceTier::Gold269),
+            FtEvidenceTier::NonRule => Some(LabelSourceTier::SilverNonRule),
+            FtEvidenceTier::RuleOnly => (lipid_hit.is_some()
+                && matches_canonical_lipobox(seq, cleave_end))
+            .then_some(LabelSourceTier::SilverLipoboxMotif),
+        }?;
+        return Some(SortingResolution {
+            class: TopoProteinClass::SecSpii,
+            tier,
+            prefix: SortingPrefixSpec {
+                state_bit: crf_state::SEC_SPII,
+                exact_end_1based: Some(cleave_end),
+            },
+            presence_bit: presence_flags::HAS_SEC_SPII,
+        });
     }
 
     let tier = match sig.evidence {
@@ -851,15 +888,11 @@ fn classify_sorting_tm_candidate(
         Err(reason) => return EvalOutcome::Skipped(reason, audit),
     };
     let has_rule_only_sorting = verified_sorting.is_none()
-        && (row
-            .signals
-            .iter()
-            .any(|s| !s.not_cleaved && s.evidence == FtEvidenceTier::RuleOnly)
-            || row.transits.iter().any(|t| {
-                !t.not_cleaved
-                    && matches!(t.kind, TransitKind::Mtp | TransitKind::Ctp)
-                    && t.evidence == FtEvidenceTier::RuleOnly
-            }));
+        && (row.signals.iter().any(|s| !s.not_cleaved)
+            || row
+                .transits
+                .iter()
+                .any(|t| !t.not_cleaved && matches!(t.kind, TransitKind::Mtp | TransitKind::Ctp)));
 
     // Symmetric Anti-TM-Poisoning: if ANY canonical `FT TRANSMEM` exists, NEVER fall back to pure soluble!
     if !row.transmems.is_empty() {

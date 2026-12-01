@@ -999,3 +999,113 @@ fn verify_python_numpy_zerocopy(manifest_path: &Path, shard_path: &Path) {
         );
     }
 }
+
+#[test]
+fn test_length_mismatch_oracle_still_propagates_transitive_cluster_quarantine() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fx = build_synthetic_e2e_fixture(dir.path());
+    // Drift Q9REN1's TSV Length so it triggers `DecodeSkip::LengthMismatch`: its exact
+    // `SeqHash64` MUST still propagate its shared `uniref30` cluster to quarantine `Q9SIB1`!
+    let drifted_sorting = fs::read_to_string(&fx.sorting_tsv)
+        .expect("read sorting")
+        .replace(
+            "Q9REN1\tQREN_HUMAN\t9606\tSIGNAL 1..16; /evidence=\"ECO:0000269\"\t\t\t\t\t\tSecreted\tSignal\t\t84\n",
+            "Q9REN1\tQREN_HUMAN\t9606\tSIGNAL 1..16; /evidence=\"ECO:0000269\"\t\t\t\t\t\tSecreted\tSignal\t\t89\n",
+        );
+    let sorting_drift_path = dir.path().join("sorting_drifted.tsv");
+    fs::write(&sorting_drift_path, drifted_sorting).expect("write drifted");
+
+    let out_dir = dir.path().join("out_drift");
+    let exclude_tsvs = [fx.exc_tsv];
+    let exclude_fastas = [fx.exc_fasta];
+    let mut cfg = TopoExtractConfig::with_defaults(TopoExtractPaths {
+        u30_vault: &fx.u30_path,
+        sprot_vault: &fx.sprot_path,
+        p3d_vault: &fx.p3d_path,
+        tax_pvtax: &fx.pvtax_path,
+        sorting_tm_tsv: &sorting_drift_path,
+        soluble_pe1_tsv: &fx.soluble_tsv,
+        exclude_tsvs: &exclude_tsvs,
+        exclude_fastas: &exclude_fastas,
+        out_dir: &out_dir,
+    });
+    cfg.msa_mode = MsaExtractMode::PrimaryCluster;
+
+    let manifest = run_topo_extract_pipeline(&cfg).expect("run drifted pipeline");
+    assert_eq!(manifest.skipped.skipped_length_mismatch, 1);
+    assert_eq!(
+        manifest.coverage.total_proteins, 3,
+        "Q9SIB1 must still be quarantined via Q9REN1's transitive cluster closure"
+    );
+    assert!(manifest.quarantine.post_build_verification.is_zero());
+}
+
+#[test]
+fn test_prokaryotic_lipoprotein_uncertain_cleavage_never_falls_through_to_sec_spi() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_synthetic_tax(dir.path());
+    let seq_lipo_uncertain = make_seq("MKLLLLLLLLLLLLLAAACQEDKRS", 80);
+    let seq_lipo_bad_p1 = make_seq("MKLLLLLLLLLLLLLAAAAQEDKRS", 80);
+    let seq_clean_sp = make_seq("MKLLLLLLLLLLLLLAAAQEDKRST", 80);
+
+    let (sprot_path, u30_path) = write_synthetic_vaults(
+        dir.path(),
+        &[
+            ("B00001", &seq_lipo_uncertain),
+            ("B00002", &seq_lipo_bad_p1),
+            ("B00003", &seq_clean_sp),
+        ],
+        &make_seq("MTTTTQQQQEEEERRRRDDDD", 84),
+        &make_seq("MTTTTQQQQEEEERRRRDDDD", 83),
+    );
+    let p3d_path = dir.path().join("empty.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir.path());
+    pw.add_chain(make_chain_input(
+        "B00003",
+        StructureSource::AfdbSwissProt,
+        0,
+        seq_clean_sp.clone(),
+        Some(vec![92u8; seq_clean_sp.len()]),
+    ))
+    .expect("add afdb");
+    pw.finish(&p3d_path).expect("finish p3d");
+
+    let sorting_tsv = dir.path().join("lipo_sorting.tsv");
+    fs::write(
+        &sorting_tsv,
+        "Entry\tEntry Name\tOrganism (ID)\tSignal peptide\tTransit peptide\tTransmembrane\tTopological domain\tIntramembrane\tLipidation\tSubcellular location [CC]\tKeywords\tPDB\tLength\n\
+         B00001\tLIPO1_ECOLI\t562\tSIGNAL 1..?; /evidence=\"ECO:0000305\"\t\t\t\t\tLIPID 19; /note=\"N-palmitoyl cysteine\"; /evidence=\"ECO:0000305\"\tCell outer membrane\tLipoprotein;Signal\t\t80\n\
+         B00002\tLIPO2_ECOLI\t562\tSIGNAL 1..18; /evidence=\"ECO:0000269\"\t\t\t\t\t\tCell outer membrane\tLipoprotein;Signal\t\t80\n\
+         B00003\tSPI_ECOLI\t562\tSIGNAL 1..18; /evidence=\"ECO:0000269\"\t\t\t\t\t\tPeriplasm\tSignal\t\t80\n",
+    )
+    .expect("write lipo_sorting");
+    let soluble_tsv = dir.path().join("empty_soluble.tsv");
+    fs::write(
+        &soluble_tsv,
+        "Entry\tEntry Name\tOrganism (ID)\tSubcellular location [CC]\tKeywords\tPDB\tLength\n",
+    )
+    .expect("write empty_soluble");
+
+    let out_dir = dir.path().join("out_lipo");
+    let mut cfg = TopoExtractConfig::with_defaults(TopoExtractPaths {
+        u30_vault: &u30_path,
+        sprot_vault: &sprot_path,
+        p3d_vault: &p3d_path,
+        tax_pvtax: &pvtax,
+        sorting_tm_tsv: &sorting_tsv,
+        soluble_pe1_tsv: &soluble_tsv,
+        exclude_tsvs: &[],
+        exclude_fastas: &[],
+        out_dir: &out_dir,
+    });
+    cfg.msa_mode = MsaExtractMode::PrimaryCluster;
+
+    let manifest = run_topo_extract_pipeline(&cfg).expect("run lipo pipeline");
+    assert_eq!(
+        manifest.coverage.total_proteins, 1,
+        "only genuine non-lipoprotein B00003 may enter Sec/SPI; B00001 and B00002 must fail closed"
+    );
+    let shard_bytes = fs::read(out_dir.join("shard_000.pvtshd")).expect("read shard");
+    let view = PvtshdShardView::parse_and_validate(&shard_bytes).expect("view");
+    assert_eq!(view.accession(0), Some("B00003"));
+}
