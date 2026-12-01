@@ -2255,6 +2255,10 @@ fn append_env_plans_into_builder<S: VaultStorage>(
     first_env_cid: &mut Option<ClusterId>,
 ) -> (usize, usize) {
     target.entity_kind = env_reader.entity_kind();
+    // `env_reader` has an independent `(ClusterId, SeqId)` namespace from the primary vault:
+    // clear `pinned_primary_member` so matching numeric IDs in an auxiliary env vault can never
+    // overwrite `target.pinned_parent_row` (`INV-W3B-MSA-PINNED-SEQID-5`).
+    target.pinned_primary_member = None;
     let tiers: Vec<ClusterOrthologTier> = env_plans.iter().map(|p| p.ortholog_tier).collect();
     let close_flags: Vec<bool> = env_plans.iter().map(|p| p.is_close_ortholog).collect();
     let eff_counts = resolve_plan_effective_member_counts(env_reader, env_plans, None);
@@ -4998,5 +5002,97 @@ mod tests {
         assert!(selected.contains(&compacted_pin));
         let unique: std::collections::HashSet<usize> = selected.iter().copied().collect();
         assert_eq!(unique.len(), MAX_EPISTASIS_SAMPLED_ROWS);
+    }
+
+    #[test]
+    fn env_vault_federation_preserves_primary_pinned_parent_row_on_numeric_id_collision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+        let primary_pin = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWW";
+        let env_collider = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVYY";
+
+        let primary_sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID PrimaryShallow\n#=GF AC PF94101.1\n\
+             P00 {base}\n\
+             P01 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWA\n\
+             P02 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWC\n\
+             P_PIN {primary_pin}\n\
+             P04 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWD\n//\n"
+        );
+        let env_sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID EnvCollide\n#=GF AC PF94201.1\n\
+             E00 {base}\n\
+             E01 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWE\n\
+             E02 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWF\n\
+             E_COL {env_collider}\n\
+             E04 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWG\n\
+             E05 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWH\n//\n"
+        );
+
+        let tmp = tempfile::tempdir()?;
+        let p_path = tmp.path().join("primary_pin.pvault");
+        let e_path = tmp.path().join("env_collide.pvault");
+        let mut pw = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(primary_sto.as_bytes()), |c| pw.add_cluster(c))?;
+        pw.finish(&p_path)?;
+        let mut ew = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(env_sto.as_bytes()), |c| ew.add_cluster(c))?;
+        ew.finish(&e_path)?;
+
+        let primary_reader = VaultReader::open(LocalMmapStorage::open(&p_path)?)?;
+        let env_reader = VaultReader::open(LocalMmapStorage::open(&e_path)?)?;
+        let primary_cid = ClusterId::ZERO;
+        let pin_sid = (0..u32::try_from(primary_reader.index_view().header().num_seqs)?)
+            .find_map(|raw| {
+                let sid = SeqId::new(raw)?;
+                (primary_reader.metadata().get_accession(sid).ok().as_deref() == Some("P_PIN"))
+                    .then_some(sid)
+            })
+            .expect("P_PIN seq_id");
+        assert!(
+            env_reader
+                .index_view()
+                .cluster_meta(primary_cid)
+                .expect("env cluster 0")
+                .seq_id_range()
+                .contains(&pin_sid.get()),
+            "env vault must overlap primary numeric (ClusterId(0), pin_sid)"
+        );
+
+        let anchor = residues_from_str(base);
+        let expected_pin_row: Vec<u8> = residues_from_str(primary_pin)
+            .iter()
+            .map(|r| r.as_u8())
+            .collect();
+        let params = PooledEpistasisParams {
+            primary_cluster_id: Some(primary_cid),
+            pinned_seq_id: Some(pin_sid),
+            ..PooledEpistasisParams::default()
+        };
+        let staged = stage_pooled_sequence_msa_with_env_vaults(
+            &primary_reader,
+            &[&env_reader],
+            &anchor,
+            &params,
+        )
+        .expect("staged pooled MSA");
+
+        assert!(
+            staged.pooled_cluster_count >= 2 && staged.builder.n_rows > 5,
+            "auxiliary env vault must actually federate rows into the shallow primary builder (clusters={}, rows={})",
+            staged.pooled_cluster_count,
+            staged.builder.n_rows
+        );
+        let pinned_row = staged
+            .builder
+            .pinned_parent_row
+            .expect("primary pinned_parent_row must remain set after env federation");
+        let l_cols = anchor.len();
+        assert_eq!(
+            &staged.builder.flat_msa[pinned_row * l_cols..(pinned_row + 1) * l_cols],
+            expected_pin_row.as_slice(),
+            "env vault with colliding (ClusterId, SeqId) must never overwrite primary pinned_parent_row"
+        );
+        Ok(())
     }
 }
