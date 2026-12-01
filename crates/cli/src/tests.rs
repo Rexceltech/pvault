@@ -247,7 +247,40 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
         );
     }
-    assert_eq!(count, 18, "Expected 18 canonical pvault CLI subcommands");
+    assert_eq!(count, 19, "Expected 19 canonical pvault CLI subcommands");
+
+    let topo_parsed = Cli::try_parse_from([
+        "pvault",
+        "extract-topo-train",
+        "--u30-vault",
+        "u30.pvault",
+        "--sprot-vault",
+        "sprot.pvault",
+        "--p3d",
+        "structures.p3d",
+        "--tax",
+        "tax.pvtax",
+        "--sorting-tm-tsv",
+        "sorting.tsv",
+        "--soluble-pe1-tsv",
+        "soluble.tsv",
+        "--exclude-tsv",
+        "holdout_a.tsv",
+        "--exclude-fasta",
+        "holdout_b.3line.fasta",
+        "--out-dir",
+        "out_shards",
+        "--bias-audit-report",
+        "audit.md",
+    ]);
+    match topo_parsed.map(|c| c.command) {
+        Ok(Commands::ExtractTopoTrain(args)) => {
+            assert_eq!(args.exclude_tsv.len(), 1);
+            assert_eq!(args.exclude_fasta.len(), 1);
+            assert!(args.bias_audit_report.is_some());
+        }
+        other => panic!("expected ExtractTopoTrain subcommand, got {other:?}"),
+    }
 
     for flag in ["--include-rescue", "--rescue"] {
         let parsed = Cli::try_parse_from([

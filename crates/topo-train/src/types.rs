@@ -1,0 +1,602 @@
+//! Closed domain ADTs, 13-state graph-disjoint CRF transition constants, and 64-byte-aligned
+//! `PVTSHD01` binary shard structs (`pvault_topo_train::types`).
+
+use serde::{Deserialize, Serialize};
+
+/// 8-byte magic header identifying a `PVTSHD01` binary topology training shard.
+pub const PVTSHD_MAGIC: [u8; 8] = *b"PVTSHD01";
+
+/// Current `PVTSHD01` binary shard format version.
+pub const PVTSHD_VERSION: u32 = 1;
+
+/// Mandatory cache-line section alignment (`64` bytes) for zero-copy `mmap` & `np.frombuffer`.
+pub const PVTSHD_SECTION_ALIGN: usize = 64;
+
+/// Fixed number of 64B-aligned sections inside every `PVTSHD01` shard.
+pub const PVTSHD_NUM_SECTIONS: usize = 8;
+
+/// Number of per-residue MSA profile channels (`20 AA freqs + gap_frac + norm_entropy`).
+pub const MSA_PROFILE_CHANNELS: usize = 22;
+
+/// Number of per-residue 3D structure feature channels
+/// (`dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col`).
+pub const STRUCT_3D_CHANNELS: usize = 6;
+
+/// N-terminal column window (`0..70`) over which MSA aggregation restricts strictly to homologs
+/// with `SoaBiophysView::has_intact_n_term == true` (`INV-TOPO-MSA-PARITY-1`).
+pub const N_TERM_INTACT_WINDOW_AA: usize = 70;
+
+/// Default minimum precursor sequence length admitted into training shards.
+pub const DEFAULT_MIN_SEQ_LEN: u16 = 20;
+
+/// Default maximum precursor sequence length admitted into training shards
+/// (matching `POOLED_EPISTASIS_MAX_QUERY_LEN`).
+pub const DEFAULT_MAX_SEQ_LEN: u16 = 4_096;
+
+/// Default maximum uncompressed byte budget per flushed `PVTSHD01` shard (`256 MiB`).
+pub const DEFAULT_MAX_SHARD_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Sentinel value stored in `RawTopoRecord::cluster_id` / `sprot_cluster_id` when unmapped.
+pub const UNMAPPED_CLUSTER_ID: u32 = u32::MAX;
+
+/// Sentinel value stored in `RawTopoRecord::afdb_mean_plddt` when AFDB 3D features are absent.
+pub const NO_AFDB_PLDDT_SENTINEL: u8 = 255;
+
+/// Unknown/non-canonical amino acid index stored in `aa_u8` (`0..20` = canonical `Residue`).
+pub const UNKNOWN_AA_U8: u8 = 20;
+
+/// Number of deterministic `<30%`-ID cluster-stratified cross-validation folds.
+pub const NUM_CV_FOLDS: usize = 5;
+
+/// Closed 1-byte primary sorting & membrane-topology class (`0..=7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TopoProteinClass {
+    Globular = 0,
+    SecSpi = 1,
+    SecSpii = 2,
+    Tat = 3,
+    Mtp = 4,
+    Ctp = 5,
+    AlphaTm = 6,
+    BetaOmp = 7,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoProteinClass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoProteinClass>>() == 1);
+
+impl TopoProteinClass {
+    /// Total number of primary sorting/topology classes.
+    pub const COUNT: usize = 8;
+
+    /// All classes in canonical discriminant order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Globular,
+        Self::SecSpi,
+        Self::SecSpii,
+        Self::Tat,
+        Self::Mtp,
+        Self::Ctp,
+        Self::AlphaTm,
+        Self::BetaOmp,
+    ];
+
+    /// Rarest-first stratification priority rank for 5-fold CV assignment (`0` = rarest).
+    #[inline]
+    #[must_use]
+    pub const fn cv_rarity_rank(self) -> u8 {
+        match self {
+            Self::Tat => 0,
+            Self::SecSpii => 1,
+            Self::BetaOmp => 2,
+            Self::Ctp => 3,
+            Self::Mtp => 4,
+            Self::SecSpi => 5,
+            Self::AlphaTm => 6,
+            Self::Globular => 7,
+        }
+    }
+
+    /// Canonical `snake_case` / display name recorded in `manifest.json`.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Globular => "Globular",
+            Self::SecSpi => "Sec/SPI",
+            Self::SecSpii => "Sec/SPII",
+            Self::Tat => "Tat",
+            Self::Mtp => "mTP",
+            Self::Ctp => "cTP",
+            Self::AlphaTm => "AlphaTM",
+            Self::BetaOmp => "BetaOMP",
+        }
+    }
+
+    /// Decodes a raw discriminant byte into [`Self`].
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::Globular),
+            1 => Some(Self::SecSpi),
+            2 => Some(Self::SecSpii),
+            3 => Some(Self::Tat),
+            4 => Some(Self::Mtp),
+            5 => Some(Self::Ctp),
+            6 => Some(Self::AlphaTm),
+            7 => Some(Self::BetaOmp),
+            _ => None,
+        }
+    }
+}
+
+/// Closed 1-byte provenance tier for supervision labels (`0..=4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum LabelSourceTier {
+    /// Strict Swiss-Prot `ECO:0000269` experimental annotation (incl. `PE=1` pure `Globular`).
+    Gold269 = 0,
+    /// Non-rule Swiss-Prot (`305`/`250`/`303`/`312`/`7744` or legacy reviewed; zero rule-only).
+    SilverNonRule = 1,
+    /// Deterministic `RM-177` 3D membrane-slab supervision over `CC0-1.0` `PDB100` / `CC-BY-4.0` `AFDB`.
+    SilverSlab3d = 2,
+    /// Prokaryotic `Sec/SPII` augmented via exact `+1 Cys` `[LVI][ASTVI][GAS]|C` lipobox verification.
+    SilverLipoboxMotif = 3,
+    /// Prokaryotic `Tat` augmented via Swiss-Prot `Tat-type signal` + conserved `RR` motif.
+    SilverTatSprot = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<LabelSourceTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<LabelSourceTier>>() == 1);
+
+impl LabelSourceTier {
+    /// Total number of label provenance tiers.
+    pub const COUNT: usize = 5;
+
+    /// All tiers in canonical discriminant order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Gold269,
+        Self::SilverNonRule,
+        Self::SilverSlab3d,
+        Self::SilverLipoboxMotif,
+        Self::SilverTatSprot,
+    ];
+
+    /// Canonical string name for `manifest.json`.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gold269 => "Gold269",
+            Self::SilverNonRule => "SilverNonRule",
+            Self::SilverSlab3d => "SilverSlab3d",
+            Self::SilverLipoboxMotif => "SilverLipoboxMotif",
+            Self::SilverTatSprot => "SilverTatSprot",
+        }
+    }
+
+    /// Decodes a raw discriminant byte into [`Self`].
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::Gold269),
+            1 => Some(Self::SilverNonRule),
+            2 => Some(Self::SilverSlab3d),
+            3 => Some(Self::SilverLipoboxMotif),
+            4 => Some(Self::SilverTatSprot),
+            _ => None,
+        }
+    }
+}
+
+/// Closed 1-byte coarse evolutionary superkingdom (`0..=3`), resolved via `tax.pvtax`.
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum CoarseTaxonomy {
+    #[default]
+    Unknown = 0,
+    Euk = 1,
+    Bac = 2,
+    Arc = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<CoarseTaxonomy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CoarseTaxonomy>>() == 1);
+
+impl CoarseTaxonomy {
+    /// NCBI Taxonomy superkingdom IDs.
+    pub const NCBI_BACTERIA: u32 = 2;
+    pub const NCBI_ARCHAEA: u32 = 2_157;
+    pub const NCBI_EUKARYOTA: u32 = 2_759;
+
+    /// Maps an NCBI superkingdom `TaxId` (`2`, `2157`, `2759`) to [`Self`].
+    #[inline]
+    #[must_use]
+    pub const fn from_superkingdom_id(sk: Option<u32>) -> Self {
+        match sk {
+            Some(Self::NCBI_EUKARYOTA) => Self::Euk,
+            Some(Self::NCBI_BACTERIA) => Self::Bac,
+            Some(Self::NCBI_ARCHAEA) => Self::Arc,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Returns `true` iff `self` is prokaryotic (`Bacteria` or `Archaea`).
+    #[inline]
+    #[must_use]
+    pub const fn is_prokaryote(self) -> bool {
+        matches!(self, Self::Bac | Self::Arc)
+    }
+
+    /// Canonical string label for `manifest.json`.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Euk => "Euk",
+            Self::Bac => "Bac",
+            Self::Arc => "Arc",
+        }
+    }
+}
+
+/// Closed 1-byte discriminator for which 3D modality supplied `RM-177` slab supervision.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SlabSourceKind {
+    #[default]
+    None = 0,
+    Pdb100 = 1,
+    Afdb = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<SlabSourceKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SlabSourceKind>>() == 1);
+
+/// Closed 1-byte discriminator for the canonical `<30%`-ID deduplication cluster key source.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClusterSourceKind {
+    #[default]
+    SingletonHash = 0,
+    UniRef30 = 1,
+    Sprot2503 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ClusterSourceKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ClusterSourceKind>>() == 1);
+
+/// Closed 1-byte policy governing MSA homolog extraction in `pvault-topo-train`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MsaExtractMode {
+    /// Decode the protein's primary `uniref30_2601.pvault` cluster directly (fastest; skips
+    /// secondary syncmer pooling on shallow/unmapped proteins).
+    PrimaryCluster = 0,
+    /// Exact production parity: use primary `uniref30_2601.pvault` cluster directly when
+    /// `primary_neff >= 100.0`, and fall back to `Pass1Only` syncmer homolog pooling
+    /// (excluding quarantined `UniRef30` clusters) when shallow or unmapped.
+    #[default]
+    PooledPass1 = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<MsaExtractMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MsaExtractMode>>() == 1);
+
+/// Per-protein biological feature & modality availability flags stored in `RawTopoRecord::presence_flags`.
+pub mod presence_flags {
+    pub const HAS_SEC_SPI: u16 = 1 << 0;
+    pub const HAS_SEC_SPII: u16 = 1 << 1;
+    pub const HAS_TAT: u16 = 1 << 2;
+    pub const HAS_MTP: u16 = 1 << 3;
+    pub const HAS_CTP: u16 = 1 << 4;
+    pub const HAS_ALPHA_TM: u16 = 1 << 5;
+    pub const HAS_BETA_OMP: u16 = 1 << 6;
+    pub const HAS_ORIENTED_TOPO_DOM: u16 = 1 << 7;
+    pub const HAS_EXACT_CLEAVAGE: u16 = 1 << 8;
+    pub const HAS_3D_FEATURES: u16 = 1 << 9;
+    pub const HAS_MSA_PROFILE: u16 = 1 << 10;
+    pub const HAS_PDB_SLAB_LABEL: u16 = 1 << 11;
+    pub const HAS_AFDB_SLAB_LABEL: u16 = 1 << 12;
+    pub const HAS_INTRAMEM: u16 = 1 << 13;
+
+    /// Ordered `(bit_index, name)` descriptors serialized into `manifest.json`.
+    pub const ALL_BITS: [(u8, &str); 14] = [
+        (0, "HAS_SEC_SPI"),
+        (1, "HAS_SEC_SPII"),
+        (2, "HAS_TAT"),
+        (3, "HAS_MTP"),
+        (4, "HAS_CTP"),
+        (5, "HAS_ALPHA_TM"),
+        (6, "HAS_BETA_OMP"),
+        (7, "HAS_ORIENTED_TOPO_DOM"),
+        (8, "HAS_EXACT_CLEAVAGE"),
+        (9, "HAS_3D_FEATURES"),
+        (10, "HAS_MSA_PROFILE"),
+        (11, "HAS_PDB_SLAB_LABEL"),
+        (12, "HAS_AFDB_SLAB_LABEL"),
+        (13, "HAS_INTRAMEM"),
+    ];
+}
+
+/// Per-column availability flag bits stored in Section 5 (`col_flags_u8`).
+pub mod col_flags {
+    /// Set iff `|E(c)| >= 2` positively weighted rows contribute to column `c` (`INV-TOPO-MSA-PARITY-1`).
+    pub const HAS_MSA_COL: u8 = 1 << 0;
+    /// Set iff full-length AFDB 3D features populate column `c` (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`).
+    pub const HAS_3D_COL: u8 = 1 << 1;
+}
+
+/// Canonical 13-state graph-disjoint Linear-Chain CRF state space & transition grammar
+/// (`INV-TOPO-CRF-SATISFIABLE-1`).
+///
+/// The $\alpha$-TM subgraph (`Inside`, `Outside`, `AlphaTmInToOut`, `AlphaTmOutToIn`) and the
+/// $\beta$-OMP subgraph (`OmpPeriplasm`, `OmpOutside`, `BetaOmpInToOut`, `BetaOmpOutToIn`) share
+/// **zero** directed edges, making chimeric $\alpha/\beta$ membrane paths mathematically
+/// impossible in both the partition function $Z(\mathbf{x})$ and Viterbi decoding.
+pub mod crf_state {
+    /// Total number of biological CRF states.
+    pub const NUM_STATES: usize = 13;
+
+    pub const INSIDE_IDX: usize = 0;
+    pub const OUTSIDE_IDX: usize = 1;
+    pub const OMP_PERIPLASM_IDX: usize = 2;
+    pub const OMP_OUTSIDE_IDX: usize = 3;
+    pub const SEC_SPI_IDX: usize = 4;
+    pub const SEC_SPII_IDX: usize = 5;
+    pub const TAT_IDX: usize = 6;
+    pub const MTP_IDX: usize = 7;
+    pub const CTP_IDX: usize = 8;
+    pub const ALPHA_TM_IN_TO_OUT_IDX: usize = 9;
+    pub const ALPHA_TM_OUT_TO_IN_IDX: usize = 10;
+    pub const BETA_OMP_IN_TO_OUT_IDX: usize = 11;
+    pub const BETA_OMP_OUT_TO_IN_IDX: usize = 12;
+
+    pub const INSIDE: u16 = 1 << INSIDE_IDX;
+    pub const OUTSIDE: u16 = 1 << OUTSIDE_IDX;
+    pub const OMP_PERIPLASM: u16 = 1 << OMP_PERIPLASM_IDX;
+    pub const OMP_OUTSIDE: u16 = 1 << OMP_OUTSIDE_IDX;
+    pub const SEC_SPI: u16 = 1 << SEC_SPI_IDX;
+    pub const SEC_SPII: u16 = 1 << SEC_SPII_IDX;
+    pub const TAT: u16 = 1 << TAT_IDX;
+    pub const MTP: u16 = 1 << MTP_IDX;
+    pub const CTP: u16 = 1 << CTP_IDX;
+    pub const ALPHA_TM_IN_TO_OUT: u16 = 1 << ALPHA_TM_IN_TO_OUT_IDX;
+    pub const ALPHA_TM_OUT_TO_IN: u16 = 1 << ALPHA_TM_OUT_TO_IN_IDX;
+    pub const BETA_OMP_IN_TO_OUT: u16 = 1 << BETA_OMP_IN_TO_OUT_IDX;
+    pub const BETA_OMP_OUT_TO_IN: u16 = 1 << BETA_OMP_OUT_TO_IN_IDX;
+
+    /// Union of all 13 valid state bits (`0x1FFF`); bits `13..=15` MUST be `0`.
+    pub const ALL_VALID_MASK: u16 = (1 << NUM_STATES) - 1;
+
+    /// Union of all $\alpha$-TM loop states (`Inside | Outside`).
+    pub const ALPHA_LOOP_MASK: u16 = INSIDE | OUTSIDE;
+    /// Union of both $\alpha$-TM traversal directions.
+    pub const ALPHA_TM_MASK: u16 = ALPHA_TM_IN_TO_OUT | ALPHA_TM_OUT_TO_IN;
+    /// Partial-label wildcard over the entire $\alpha$-TM subgraph.
+    pub const ALPHA_WILDCARD_MASK: u16 = ALPHA_LOOP_MASK | ALPHA_TM_MASK;
+
+    /// Union of all $\beta$-OMP loop states (`OmpPeriplasm | OmpOutside`).
+    pub const OMP_LOOP_MASK: u16 = OMP_PERIPLASM | OMP_OUTSIDE;
+    /// Union of both $\beta$-OMP traversal directions.
+    pub const BETA_OMP_MASK: u16 = BETA_OMP_IN_TO_OUT | BETA_OMP_OUT_TO_IN;
+    /// Partial-label wildcard over the entire $\beta$-OMP subgraph.
+    pub const OMP_WILDCARD_MASK: u16 = OMP_LOOP_MASK | BETA_OMP_MASK;
+
+    /// Legal start states at residue `t = 0` (all 13 states; sorting states are strictly N-term anchored).
+    pub const LEGAL_START_MASK: u16 = ALL_VALID_MASK;
+
+    /// Legal end states at residue `t = L - 1` (all 8 non-sorting states).
+    pub const LEGAL_END_MASK: u16 = ALPHA_WILDCARD_MASK | OMP_WILDCARD_MASK;
+
+    /// Ordered state names exported into `manifest.json`.
+    pub const STATE_NAMES: [&str; NUM_STATES] = [
+        "Inside",
+        "Outside",
+        "OmpPeriplasm",
+        "OmpOutside",
+        "SecSpi",
+        "SecSpii",
+        "Tat",
+        "Mtp",
+        "Ctp",
+        "AlphaTmInToOut",
+        "AlphaTmOutToIn",
+        "BetaOmpInToOut",
+        "BetaOmpOutToIn",
+    ];
+
+    /// Outgoing legal transition bitmask `NEXT_STATES[u]` for each state `u in 0..13`.
+    pub const NEXT_STATES: [u16; NUM_STATES] = [
+        // 0: Inside -> Inside | AlphaTmInToOut
+        INSIDE | ALPHA_TM_IN_TO_OUT,
+        // 1: Outside -> Outside | AlphaTmOutToIn
+        OUTSIDE | ALPHA_TM_OUT_TO_IN,
+        // 2: OmpPeriplasm -> OmpPeriplasm | BetaOmpInToOut
+        OMP_PERIPLASM | BETA_OMP_IN_TO_OUT,
+        // 3: OmpOutside -> OmpOutside | BetaOmpOutToIn
+        OMP_OUTSIDE | BETA_OMP_OUT_TO_IN,
+        // 4: SecSpi -> SecSpi | Outside | OmpPeriplasm | AlphaTmOutToIn | BetaOmpInToOut
+        SEC_SPI | OUTSIDE | OMP_PERIPLASM | ALPHA_TM_OUT_TO_IN | BETA_OMP_IN_TO_OUT,
+        // 5: SecSpii -> SecSpii | Outside
+        SEC_SPII | OUTSIDE,
+        // 6: Tat -> Tat | Outside
+        TAT | OUTSIDE,
+        // 7: Mtp -> Mtp | Inside | Outside | AlphaTmInToOut | AlphaTmOutToIn (bipartite IMS/matrix)
+        MTP | INSIDE | OUTSIDE | ALPHA_TM_IN_TO_OUT | ALPHA_TM_OUT_TO_IN,
+        // 8: Ctp -> Ctp | Inside | Outside | AlphaTmInToOut | AlphaTmOutToIn (bipartite thylakoid/stroma)
+        CTP | INSIDE | OUTSIDE | ALPHA_TM_IN_TO_OUT | ALPHA_TM_OUT_TO_IN,
+        // 9: AlphaTmInToOut -> AlphaTmInToOut | Outside
+        ALPHA_TM_IN_TO_OUT | OUTSIDE,
+        // 10: AlphaTmOutToIn -> AlphaTmOutToIn | Inside
+        ALPHA_TM_OUT_TO_IN | INSIDE,
+        // 11: BetaOmpInToOut -> BetaOmpInToOut | OmpOutside
+        BETA_OMP_IN_TO_OUT | OMP_OUTSIDE,
+        // 12: BetaOmpOutToIn -> BetaOmpOutToIn | OmpPeriplasm
+        BETA_OMP_OUT_TO_IN | OMP_PERIPLASM,
+    ];
+}
+
+/// 24-byte section descriptor inside [`RawTopoShardHeader`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawTopoShardSectionDesc {
+    /// 64-byte-aligned byte offset from start of shard file.
+    pub offset: u64,
+    /// Exact unpadded byte length of the section payload.
+    pub byte_len: u64,
+    /// CRC32C checksum over `bytes[offset .. offset + byte_len]`.
+    pub crc32c: u32,
+    /// Element byte width (`1`, `2`, `4`, or `64`).
+    pub elem_size: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RawTopoShardSectionDesc>() == 24);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardSectionDesc, offset) == 0);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardSectionDesc, byte_len) == 8);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardSectionDesc, crc32c) == 16);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardSectionDesc, elem_size) == 20);
+
+/// 256-byte (`4 × 64 B`) cache-line-aligned header at byte offset `0` of every `PVTSHD01` shard.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawTopoShardHeader {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub shard_index: u32,
+    pub num_records: u32,
+    pub flags: u32,
+    pub total_residues: u64,
+    pub msa_channels: u16,
+    pub struct3d_channels: u16,
+    pub num_sections: u32,
+    pub reserved: [u8; 20],
+    /// CRC32C computed over bytes `[0..60]` followed by `[64..256]`.
+    pub header_crc32c: u32,
+    pub sections: [RawTopoShardSectionDesc; PVTSHD_NUM_SECTIONS],
+}
+
+const _: () = assert!(core::mem::size_of::<RawTopoShardHeader>() == 256);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, magic) == 0);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, version) == 8);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, shard_index) == 12);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, num_records) == 16);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, flags) == 20);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, total_residues) == 24);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, msa_channels) == 32);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, struct3d_channels) == 34);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, num_sections) == 36);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, reserved) == 40);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, header_crc32c) == 60);
+const _: () = assert!(core::mem::offset_of!(RawTopoShardHeader, sections) == 64);
+
+impl RawTopoShardHeader {
+    /// Computes the canonical CRC32C over bytes `[0..60]` and `[64..256]` (excluding `header_crc32c`).
+    #[must_use]
+    pub fn compute_header_crc32c(&self) -> u32 {
+        let raw = bytemuck::bytes_of(self);
+        let crc = crc32c::crc32c(&raw[..60]);
+        crc32c::crc32c_append(crc, &raw[64..256])
+    }
+}
+
+/// 64-byte (`1 × 64 B` cache line) per-protein metadata record stored in `PVTSHD01` Section 0.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawTopoRecord {
+    /// Starting 0-based residue offset in Sections 3..=7.
+    pub res_offset: u64,
+    /// Canonical `pvault_core::types::SeqHash64` of the full unprocessed precursor sequence.
+    pub seq_hash64: u64,
+    /// `uniref30_2601` `ClusterId` (`u32::MAX` if unmapped).
+    pub cluster_id: u32,
+    /// `sprot2503` `ClusterId` (`u32::MAX` if unmapped).
+    pub sprot_cluster_id: u32,
+    /// NCBI `TaxId` (`0` if unknown).
+    pub tax_id: u32,
+    /// Total valid positive-weight rows in the protein's MSA matrix (`>= 1`).
+    pub msa_depth: u32,
+    /// Ekeberg (2013) `80%`-ID effective depth (`>= 1.0`, finite).
+    pub n_eff: f32,
+    /// Winning `RM-177` 3D slab energy (`kcal/mol`, `0.0` if no 3D slab applied, finite).
+    pub slab_energy: f32,
+    /// Precursor sequence length `L` (`min_seq_len..=max_seq_len`).
+    pub seq_len: u16,
+    /// Exact 1-based last residue of N-terminal SP/TP (`0` if absent or unknown `1..?`).
+    pub cleavage_pos: u16,
+    /// Bitmask of [`presence_flags`].
+    pub presence_flags: u16,
+    /// Number of labeled $\alpha$-TM helices or $\beta$-OMP strands.
+    pub tm_span_count: u16,
+    /// Discriminant of [`TopoProteinClass`].
+    pub primary_class: u8,
+    /// Discriminant of [`LabelSourceTier`].
+    pub label_tier: u8,
+    /// Discriminant of [`CoarseTaxonomy`].
+    pub coarse_tax: u8,
+    /// Deterministic 5-fold `<30%`-ID cluster-stratified CV fold (`0..5`).
+    pub cv_fold: u8,
+    /// Mean AFDB `pLDDT` (`0..=100`, or `255` when no full-length AFDB 3D features exist).
+    pub afdb_mean_plddt: u8,
+    /// Discriminant of [`SlabSourceKind`].
+    pub slab_source: u8,
+    /// Discriminant of [`ClusterSourceKind`].
+    pub cluster_source: u8,
+    /// Zeroed reserved padding.
+    pub reserved: [u8; 9],
+}
+
+const _: () = assert!(core::mem::size_of::<RawTopoRecord>() == 64);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, res_offset) == 0);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, seq_hash64) == 8);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, cluster_id) == 16);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, sprot_cluster_id) == 20);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, tax_id) == 24);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, msa_depth) == 28);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, n_eff) == 32);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, slab_energy) == 36);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, seq_len) == 40);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, cleavage_pos) == 42);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, presence_flags) == 44);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, tm_span_count) == 46);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, primary_class) == 48);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, label_tier) == 49);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, coarse_tax) == 50);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, cv_fold) == 51);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, afdb_mean_plddt) == 52);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, slab_source) == 53);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, cluster_source) == 54);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, reserved) == 55);
+
+/// Canonical cluster key used for `<30%`-ID cross-validation grouping (`INV-TOPO-CLUSTER-CV-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CanonicalClusterKey {
+    UniRef30(u32),
+    Sprot2503(u32),
+    Singleton(u64),
+}
+
+impl CanonicalClusterKey {
+    /// Returns the matching 1-byte [`ClusterSourceKind`] discriminant.
+    #[inline]
+    #[must_use]
+    pub const fn source_kind(self) -> ClusterSourceKind {
+        match self {
+            Self::UniRef30(_) => ClusterSourceKind::UniRef30,
+            Self::Sprot2503(_) => ClusterSourceKind::Sprot2503,
+            Self::Singleton(_) => ClusterSourceKind::SingletonHash,
+        }
+    }
+}
+
+/// Rounds `len` up to the next multiple of [`PVTSHD_SECTION_ALIGN`] (`64`).
+#[inline]
+#[must_use]
+pub const fn align_up_64(len: usize) -> usize {
+    (len + (PVTSHD_SECTION_ALIGN - 1)) & !(PVTSHD_SECTION_ALIGN - 1)
+}

@@ -6,7 +6,7 @@ Welcome to the `pvault` user and developer documentation. This directory provide
 
 1. [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md)
    - Preparing `.pvault` containers (`pvault ingest`) from Stockholm (`.sto`/`.sto.gz`), `.a3m`, `.a3m.tar.gz`, `FASTA + --clusters-tsv`, MMseqs2 `.ffdata`/`.ffindex`, and ColabFold 4-file TSV quartets.
-   - Preparing `.p3d` 3D Structure Vaults (`pvault ingest-3d`), zero-redecode vault merging (`pvault merge-3d`), taxonomy sidecars (`pvault ingest-taxonomy`), and `State3Di-v2` structural alphabet training (`pvault train-3di`).
+   - Preparing `.p3d` 3D Structure Vaults (`pvault ingest-3d`), zero-redecode vault merging (`pvault merge-3d`), taxonomy sidecars (`pvault ingest-taxonomy`), `State3Di-v2` structural alphabet training (`pvault train-3di`), and zero-leakage tri-modal topology training shard extraction (`pvault extract-topo-train`).
    - Embedding dataset provenance and license metadata (`CC0-1.0`, `CC-BY-4.0`, etc.).
 2. [**CLI Reference & Walkthrough (`cli-guide.md`)**](cli-guide.md)
    - Vault & cluster inspection (`inspect`) and unified pre-flight construct & DMS audit (`audit`).

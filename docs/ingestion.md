@@ -118,3 +118,24 @@ pvault train-3di \
   --min-plddt 80 \
   --json
 ```
+
+---
+
+## 5. Extracting Zero-Leakage Tri-Modal Topology Training Shards (`pvault extract-topo-train`)
+
+Extract 64-byte-aligned `PVTSHD01` binary training shards (`shard_*.pvtshd` + `manifest.json`) with 1D sequence, production-parity MSA column profiles (`has_intact_n_term` filtered on N-terminal columns `0..70`), full-length AFDB 3D features (strictly excluding cleaved experimental `PDB100` N-terminal masks), 13-state graph-disjoint partial-label CRF bitmasks, 5-fold `<30%`-ID cluster-stratified CV IDs, and repeatable 4-axis benchmark quarantine (`--exclude-tsv` / `--exclude-fasta`):
+
+```bash
+pvault extract-topo-train \
+  --u30-vault uniref30.pvault \
+  --sprot-vault sprot.pvault \
+  --p3d structures.p3d \
+  --tax tax.pvtax \
+  --sorting-tm-tsv sprot_sorting_tm.tsv \
+  --soluble-pe1-tsv sprot_soluble_pe1.tsv \
+  --exclude-tsv holdout_signal.tsv \
+  --exclude-fasta holdout_topology.3line.fasta \
+  --bias-audit-report slab_bias_audit.md \
+  --out-dir topo_shards/ \
+  --json
+```

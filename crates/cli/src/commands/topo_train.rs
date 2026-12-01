@@ -1,0 +1,91 @@
+//! CLI subcommand handler for `pvault extract-topo-train`.
+
+use crate::ExtractTopoTrainArgs;
+use pvault_topo_train::features_3d::SlabConfidenceGate;
+use pvault_topo_train::shard_io::TopoTrainManifest;
+use pvault_topo_train::{TopoExtractConfig, run_topo_extract_pipeline};
+
+pub(crate) fn cmd_extract_topo_train(args: &ExtractTopoTrainArgs) -> anyhow::Result<()> {
+    if args.min_seq_len == 0 || args.min_seq_len > args.max_seq_len {
+        anyhow::bail!(
+            "Invalid sequence length bounds: --min-seq-len ({}) must be in 1..=--max-seq-len ({})",
+            args.min_seq_len,
+            args.max_seq_len
+        );
+    }
+    if args.max_shard_mb == 0 {
+        anyhow::bail!("--max-shard-mb must be >= 1");
+    }
+
+    let cfg = TopoExtractConfig {
+        u30_vault: &args.u30_vault,
+        sprot_vault: &args.sprot_vault,
+        p3d_vault: &args.p3d,
+        tax_pvtax: &args.tax,
+        sorting_tm_tsv: &args.sorting_tm_tsv,
+        soluble_pe1_tsv: &args.soluble_pe1_tsv,
+        exclude_tsvs: &args.exclude_tsv,
+        exclude_fastas: &args.exclude_fasta,
+        out_dir: &args.out_dir,
+        bias_audit_report_path: args.bias_audit_report.as_deref(),
+        msa_mode: args.msa_mode.into(),
+        min_seq_len: args.min_seq_len,
+        max_seq_len: args.max_seq_len,
+        max_shard_bytes: args.max_shard_mb.saturating_mul(1024 * 1024),
+        slab_gate: SlabConfidenceGate {
+            min_alpha_slab_energy: args.min_alpha_slab_energy,
+            min_beta_slab_energy: args.min_beta_slab_energy,
+            min_afdb_slab_mean_plddt: args.min_afdb_slab_plddt,
+        },
+    };
+    let manifest = run_topo_extract_pipeline(&cfg)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&manifest)?);
+    } else {
+        print_topo_extract_summary(&manifest, args);
+    }
+    Ok(())
+}
+
+fn print_topo_extract_summary(manifest: &TopoTrainManifest, args: &ExtractTopoTrainArgs) {
+    println!("Extracted PVTSHD01 Topology Training Shards:");
+    println!("  Output Dir:          {}", args.out_dir.display());
+    println!("  Shards Written:      {}", manifest.shards.len());
+    println!(
+        "  Total Proteins:      {} ({} unique <30%-ID clusters, {} residues)",
+        manifest.coverage.total_proteins,
+        manifest.coverage.total_unique_clusters,
+        manifest.coverage.total_residues
+    );
+    println!(
+        "  Modality Coverage:   MSA={} | AFDB-3D={} | PDB-3D-Feats={} | AFDB-Nterm-Trunc={}",
+        manifest.coverage.with_msa_profile,
+        manifest.coverage.with_afdb_3d_features,
+        manifest.coverage.pdb_3d_feature_count,
+        manifest.coverage.afdb_nterm_truncated_count
+    );
+    println!(
+        "  Quarantine Verified: acc={} seq_hash={} u30_cluster={} sprot_cluster={} (dropped={})",
+        manifest.quarantine.post_build_verification.overlap_acc,
+        manifest.quarantine.post_build_verification.overlap_seq_hash,
+        manifest
+            .quarantine
+            .post_build_verification
+            .overlap_u30_cluster,
+        manifest
+            .quarantine
+            .post_build_verification
+            .overlap_sprot_cluster,
+        manifest.skipped.skipped_quarantined
+    );
+    println!(
+        "  Telemetry:           {:.2}s ({:.1} proteins/s, {:.2} MiB shards, peak RSS={:.1} MiB)",
+        manifest.telemetry.elapsed_secs,
+        manifest.telemetry.proteins_per_sec,
+        (manifest.telemetry.total_shard_bytes as f64) / (1024.0 * 1024.0),
+        manifest.telemetry.peak_rss_mib.unwrap_or(0.0)
+    );
+    if let Some(ref p) = args.bias_audit_report {
+        println!("  Bias Audit Report:   {}", p.display());
+    }
+}

@@ -5,6 +5,7 @@ members = [
     "crates/codec",
     "crates/3d",
     "crates/3d-train",
+    "crates/topo-train",
     "crates/storage",
     "crates/ingest",
     "crates/query",
@@ -30,6 +31,7 @@ pvault-core = { path = "crates/core" }
 pvault-codec = { path = "crates/codec" }
 pvault-3d = { path = "crates/3d" }
 pvault-3d-train = { path = "crates/3d-train" }
+pvault-topo-train = { path = "crates/topo-train" }
 pvault-storage = { path = "crates/storage" }
 pvault-ingest = { path = "crates/ingest" }
 pvault-query = { path = "crates/query" }

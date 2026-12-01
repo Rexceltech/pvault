@@ -1,6 +1,6 @@
 # CLI Reference & Walkthrough
 
-The `pvault` binary provides **17 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `refresh-pdom`, `export-pdb`, `inspect`, `audit`, `lookup`, `query`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, and `train-3di`) for building, inspecting, searching, slicing, and serving `.pvault` and `.p3d` containers.
+The `pvault` binary provides **19 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `refresh-pdom`, `export-pdb`, `inspect`, `audit`, `lookup`, `query`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, `train-3di`, `extract-topo-train`, and `score-dms`) for building, inspecting, searching, slicing, training, and serving `.pvault` and `.p3d` containers.
 
 ---
 
@@ -237,4 +237,4 @@ pvault score-dms \
   --out-dir scores_vault/
 ```
 
-For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, and `train-3di`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).
+For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, and `extract-topo-train`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).

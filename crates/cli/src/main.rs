@@ -5,9 +5,9 @@ mod commands_search;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
-    cmd_asr, cmd_audit, cmd_export_pdb, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
-    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query, cmd_refresh_pdom, cmd_score_dms,
-    cmd_train_3di,
+    cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_topo_train, cmd_ingest, cmd_ingest_3d,
+    cmd_ingest_taxonomy, cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query,
+    cmd_refresh_pdom, cmd_score_dms, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -1188,6 +1188,82 @@ pub(crate) struct ScoreDmsArgs {
     pub(crate) json: bool,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliTopoMsaMode {
+    #[value(name = "primary-cluster")]
+    PrimaryCluster,
+    #[default]
+    #[value(name = "pooled-pass1")]
+    PooledPass1,
+}
+
+impl From<CliTopoMsaMode> for pvault_topo_train::types::MsaExtractMode {
+    fn from(m: CliTopoMsaMode) -> Self {
+        match m {
+            CliTopoMsaMode::PrimaryCluster => Self::PrimaryCluster,
+            CliTopoMsaMode::PooledPass1 => Self::PooledPass1,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ExtractTopoTrainArgs {
+    /// Primary `<30%`-ID `UniRef30` `.pvault` path (for cluster grouping & MSA profile extraction)
+    #[arg(long)]
+    pub(crate) u30_vault: PathBuf,
+    /// Reviewed Swiss-Prot `.pvault` path (for exact precursor sequences & fallback clustering)
+    #[arg(long)]
+    pub(crate) sprot_vault: PathBuf,
+    /// Structural `.p3d` vault path (for full-length AFDB 3D features & `RM-177` 3D slab labels)
+    #[arg(long)]
+    pub(crate) p3d: PathBuf,
+    /// NCBI Taxonomy `.pvtax` side-table path (for `Euk`/`Bac`/`Arc` superkingdom resolution)
+    #[arg(long)]
+    pub(crate) tax: PathBuf,
+    /// Swiss-Prot sorting & transmembrane metadata TSV (`Entry`, `Signal peptide`, `Transmembrane`, etc.)
+    #[arg(long)]
+    pub(crate) sorting_tm_tsv: PathBuf,
+    /// Swiss-Prot `PE=1` soluble negatives TSV (`Entry`, `Subcellular location [CC]`, `Keywords`)
+    #[arg(long)]
+    pub(crate) soluble_pe1_tsv: PathBuf,
+    /// Repeatable `UniProt` TSV file(s) whose accessions, sequences, and `<30%`-ID clusters are strictly quarantined
+    #[arg(long)]
+    pub(crate) exclude_tsv: Vec<PathBuf>,
+    /// Repeatable FASTA / 3-line FASTA file(s) whose accessions, sequences, and `<30%`-ID clusters are strictly quarantined
+    #[arg(long)]
+    pub(crate) exclude_fasta: Vec<PathBuf>,
+    /// Output directory where 64B-aligned `PVTSHD01` binary shards (`shard_*.pvtshd`) and `manifest.json` are written atomically
+    #[arg(long)]
+    pub(crate) out_dir: PathBuf,
+    /// Optional Markdown output path for the quarantined 3-bias `RM-177` 3D membrane-slab sanity audit report
+    #[arg(long)]
+    pub(crate) bias_audit_report: Option<PathBuf>,
+    /// MSA extraction mode (`pooled-pass1` = primary cluster when Neff>=100 else `Pass1Only` syncmer pooling; `primary-cluster` = cluster-only)
+    #[arg(long, value_enum, default_value_t = CliTopoMsaMode::PooledPass1)]
+    pub(crate) msa_mode: CliTopoMsaMode,
+    /// Minimum precursor sequence length (`>= 1`, default `20`)
+    #[arg(long, default_value_t = 20)]
+    pub(crate) min_seq_len: u16,
+    /// Maximum precursor sequence length (`<= 4096`, default `4096`)
+    #[arg(long, default_value_t = 4_096)]
+    pub(crate) max_seq_len: u16,
+    /// Maximum uncompressed size in MiB per flushed `PVTSHD01` shard (default `256`)
+    #[arg(long, default_value_t = 256)]
+    pub(crate) max_shard_mb: u64,
+    /// Minimum `RM-177` slab energy (`kcal/mol`) to admit an `AlphaTM` `SilverSlab3d` label (default `12.0`)
+    #[arg(long, default_value_t = 12.0)]
+    pub(crate) min_alpha_slab_energy: f32,
+    /// Minimum `RM-177` slab energy (`kcal/mol`) to admit a `BetaOMP` `SilverSlab3d` label (default `18.0`)
+    #[arg(long, default_value_t = 18.0)]
+    pub(crate) min_beta_slab_energy: f32,
+    /// Minimum mean AFDB `pLDDT` (`0..=100`) to admit an `AFDB` `SilverSlab3d` label (default `70`)
+    #[arg(long, default_value_t = 70)]
+    pub(crate) min_afdb_slab_plddt: u8,
+    /// Emit structured JSON manifest summary to stdout
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
@@ -1233,6 +1309,9 @@ enum Commands {
     /// Train the 18-feature chiral 4D VQ-VAE `State3Di-v2` structural alphabet encoder and log-odds substitution matrix
     #[command(name = "train-3di", visible_alias = "train3di")]
     Train3di(Train3diArgs),
+    /// Extract zero-leakage, 64B-aligned `PVTSHD01` tri-modal (1D + MSA + full-length AFDB 3D) topology training shards and optional 3D membrane-slab bias audit
+    #[command(name = "extract-topo-train", visible_alias = "extract_topo_train")]
+    ExtractTopoTrain(ExtractTopoTrainArgs),
     /// Score `ProteinGym`-compatible DMS or clinical substitution/indel manifests in standalone (`.a2m`/`.pdb`) or live vault mode
     #[command(name = "score-dms", visible_alias = "score_dms")]
     ScoreDms(ScoreDmsArgs),
@@ -1280,6 +1359,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Colabfold(ref args) => cmd_colabfold(args, explicit_p3d),
         Commands::ServeMcp(ref args) => cmd_serve_mcp(args, explicit_p3d, explicit_mpnn_dir),
         Commands::Train3di(ref args) => cmd_train_3di(args),
+        Commands::ExtractTopoTrain(ref args) => cmd_extract_topo_train(args),
         Commands::ScoreDms(ref args) => cmd_score_dms(args, explicit_p3d, explicit_mpnn_dir),
     }
 }
