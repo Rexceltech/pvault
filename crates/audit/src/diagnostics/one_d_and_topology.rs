@@ -66,12 +66,25 @@ struct HostCompatibilityEmitSpans {
     first_nglyc_span: Option<ConstructSpan1>,
 }
 
+/// Preserved leading signal peptide provenance forwarded onto `SliceKind::CroppedCore` strictly
+/// when `CropDecision::Recommended { preserve_native_sp_in_variant: true, .. }` retains the raw
+/// `1..=sp_end` leader on `wt_cropped_core` (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PreservedLeadingSp {
+    pub(crate) span: ConstructSpan1,
+    pub(crate) canonical_leader: Option<ExpressionLeaderKind>,
+}
+
+const _: () = assert!(core::mem::size_of::<PreservedLeadingSp>() <= 6);
+const _: () = assert!(core::mem::size_of::<Option<PreservedLeadingSp>>() <= 6);
+
 /// Cohesive borrowed host-biology context passed into [`append_signal_peptide_diagnostics`].
 #[derive(Copy, Clone, Debug, Default)]
 pub(crate) struct HostBiologySpContext<'a> {
     pub(crate) authoritative_kingdom: TaxonomicKingdom,
     pub(crate) nglyc_sites: &'a [ClassifiedNglycSite],
     pub(crate) sp_posterior: Option<&'a pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    pub(crate) preserved_leading_sp: Option<PreservedLeadingSp>,
 }
 
 /// Closed classification of host-expression compatibility for a construct chain (`P1-1` &
@@ -1813,9 +1826,13 @@ pub(crate) fn append_signal_peptide_diagnostics(
             );
             let (mature_nglyc_count, first_nglyc_span) =
                 count_confident_mature_nglyc(host_ctx.nglyc_sites);
+            let preserved_sp_span = host_ctx.preserved_leading_sp.map(|p| p.span);
+            let preserved_canonical_leader = host_ctx
+                .preserved_leading_sp
+                .and_then(|p| p.canonical_leader);
             let host_outcome = HostCompatibilityOutcome::evaluate(HostCompatibilityEvalInput {
-                canonical_leader: None,
-                sp_span: None,
+                canonical_leader: preserved_canonical_leader,
+                sp_span: preserved_sp_span,
                 policy: term_arch.policy,
                 authoritative_kingdom: host_ctx.authoritative_kingdom,
                 mature_nglyc_count,
@@ -1823,7 +1840,7 @@ pub(crate) fn append_signal_peptide_diagnostics(
             let _ = emit_host_compatibility_diagnostic(
                 chain,
                 HostCompatibilityEmitSpans {
-                    sp_span: None,
+                    sp_span: preserved_sp_span,
                     first_nglyc_span,
                 },
                 host_outcome,
@@ -1853,6 +1870,7 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
             authoritative_kingdom: biology.authoritative_kingdom,
             nglyc_sites: slice.nglyc_sites,
             sp_posterior: bayesian_evidence.sp_vs_tm1.as_ref(),
+            preserved_leading_sp: slice.preserved_leading_sp,
         },
         out,
     );

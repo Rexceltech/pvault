@@ -23,7 +23,8 @@ pub(crate) use one_d_and_topology::{
     append_signal_peptide_diagnostics,
 };
 pub(crate) use one_d_and_topology::{
-    append_chain_pyrrolysine_diagnostic, is_cytosolic_n_degron_skipped, resolve_active_idr_window,
+    PreservedLeadingSp, append_chain_pyrrolysine_diagnostic, is_cytosolic_n_degron_skipped,
+    resolve_active_idr_window,
 };
 pub(crate) use sink::{CheckEmission, DiagnosticSink, partition_check_emissions};
 pub(crate) use surface_and_evolution::{
@@ -270,6 +271,7 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) suite: AuditSuiteRequest,
     pub(crate) has_explicit_parent: bool,
     pub(crate) biology: ChainBiologyClass,
+    pub(crate) preserved_leading_sp: Option<PreservedLeadingSp>,
     pub(crate) one_d_ctx: OneDDiagnosticsContext,
     pub(crate) post_sp_cys_count: u16,
     pub(crate) raw_membrane_n_term_topology: MembraneNTermTopology,

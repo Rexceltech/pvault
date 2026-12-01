@@ -2597,6 +2597,7 @@ fn emit_raw_slice_for_chain(
             chain: inputs.chain_dto,
             slice_kind: SliceKind::FullConstruct,
             biology: inputs.parts.biology,
+            preserved_leading_sp: None,
             mature_view: raw_mature_view,
             post_sp_cys_count: raw_post_sp_cys_count,
             sp_cys_adjustment: &raw_sp_cys_adjustment,
@@ -2809,6 +2810,7 @@ struct SliceEmissionSpec<'a> {
     chain: &'a ChainViabilityDto,
     slice_kind: SliceKind,
     biology: ChainBiologyClass,
+    preserved_leading_sp: Option<crate::diagnostics::PreservedLeadingSp>,
     mature_view: Option<MatureCargoView<'a>>,
     post_sp_cys_count: u16,
     sp_cys_adjustment: &'a SpCleavedCysAdjustment,
@@ -2857,6 +2859,7 @@ fn emit_slice_for_parts(
         ),
         has_explicit_parent: query.parent.is_some(),
         biology: spec.biology,
+        preserved_leading_sp: spec.preserved_leading_sp,
         one_d_ctx,
         post_sp_cys_count: spec.post_sp_cys_count,
         raw_membrane_n_term_topology: spec.raw_membrane_n_term_topology,
@@ -3204,6 +3207,35 @@ fn prepare_cropped_slice_data<'a>(
     })
 }
 
+fn resolve_preserved_leading_sp(
+    crop_decision: &super::CropDecision,
+    raw_has_native_leading_sp: bool,
+    signal_peptide: super::biology::ResolvedSignalPeptide,
+    chain_dto: &ChainViabilityDto,
+) -> Option<crate::diagnostics::PreservedLeadingSp> {
+    if !raw_has_native_leading_sp
+        || !matches!(
+            crop_decision,
+            super::CropDecision::Recommended {
+                preserve_native_sp_in_variant: true,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let sp_end = signal_peptide.cleavage_pos()?;
+    let span = ConstructSpan1::from_raw_1based(1, sp_end.get())?;
+    let canonical_leader = chain_dto
+        .cleavage_profile
+        .as_ref()
+        .and_then(|cp| cp.canonical_leader);
+    Some(crate::diagnostics::PreservedLeadingSp {
+        span,
+        canonical_leader,
+    })
+}
+
 fn build_cropped_core_chain_diagnostics(
     chain_dto: &ChainViabilityDto,
     cropped_core_surface: Option<&ChainSurfaceAuditDto>,
@@ -3265,10 +3297,17 @@ fn build_cropped_core_chain_diagnostics(
         parts.input.query.intent,
         parts.input.query.policy().effective_host,
     );
+    let preserved_leading_sp = resolve_preserved_leading_sp(
+        crop_decision,
+        aux.raw_has_native_leading_sp,
+        parts.biology.signal_peptide,
+        chain_dto,
+    );
     let spec = SliceEmissionSpec {
         chain: &prep.cropped_view,
         slice_kind: prep.slice_kind,
         biology: prep.cropped_biology,
+        preserved_leading_sp,
         mature_view: prep.cropped_mature_view,
         post_sp_cys_count: cropped_post_sp_cys_count,
         sp_cys_adjustment: &cropped_sp_cys_adjustment,

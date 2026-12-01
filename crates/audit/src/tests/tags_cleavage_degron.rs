@@ -4283,3 +4283,75 @@ fn audit_ki02_cluster_taxonomy_consensus_synthetic_centroid_vs_mixed_abstention(
         "50/50 mixed cluster consensus must abstain cleanly"
     );
 }
+
+#[test]
+fn audit_ki02_post_crop_preserves_retained_leading_sp_host_incompatibility() {
+    // Type-I single-pass C-terminal TM helix + basic cytosolic tail triggering a Secreted-intent
+    // pre-TM1 ectodomain crop that physically retains the leading SP (`preserve_native_sp_in_variant = true`).
+    const C_TERM_TM_TAIL: &str = "GGGGIIIILLLLVVVVLLLLIIIILLRRRRKKKKEEEEQQQQDDDDSSSS";
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_ki02_test_pvtax(tmp.path());
+    let sto_euk = ki02_euk_sto();
+    let svc_euk = build_ki02_vault_service(tmp.path(), "ki02_post_crop", &sto_euk, Some(pvtax));
+
+    let cases: [(&str, String); 3] = [
+        (
+            "native_sp_only_with_c_tm",
+            format!(">q\n{KI02_NATIVE_EUK_SP}{KI02_ZERO_SEQ_CARGO}{C_TERM_TM_TAIL}\n"),
+        ),
+        (
+            "native_sp_and_2seq_with_c_tm",
+            format!(">q\n{KI02_NATIVE_EUK_SP}{KI02_BASE_CARGO}{C_TERM_TM_TAIL}\n"),
+        ),
+        (
+            "igk_mismatch_with_c_tm",
+            format!(">q\n{KI02_IGK_LEADER}{KI02_ZERO_SEQ_CARGO}{C_TERM_TM_TAIL}\n"),
+        ),
+    ];
+
+    for (label, fasta) in &cases {
+        let rep = audit_with_host(
+            &svc_euk,
+            fasta,
+            ConstructCompartmentIntent::Secreted,
+            ExpressionHost::EColi,
+            AuditDetailLevel::Full,
+        );
+        assert_coherent(&rep, label);
+        assert_eq!(
+            count_host_incompat_issues(&rep),
+            1,
+            "{label}: raw slice must emit exactly 1 HOST_EXPRESSION_INCOMPATIBILITY"
+        );
+        assert!(
+            rep.chains[0]
+                .recommended_variants
+                .iter()
+                .any(|v| v.variant_id == "wt_cropped_core" && v.crop_span.start_1based() == 1),
+            "{label}: wt_cropped_core must physically retain the leading SP starting at residue 1"
+        );
+        let pc = rep.post_crop.as_ref().unwrap_or_else(|| {
+            panic!("{label}: C-terminal TM anchor must trigger post_crop delta")
+        });
+        let resolved_host_incompat = pc.resolved_codes.iter().any(|entry| {
+            entry
+                .codes
+                .contains(&AuditIssueCode::HostExpressionIncompatibility)
+        });
+        assert!(
+            !resolved_host_incompat,
+            "{label}: C-tail crop retains leading SP and must NOT falsely resolve HOST_EXPRESSION_INCOMPATIBILITY: {:?}",
+            pc.resolved_codes
+        );
+        let pc_host_issues: Vec<_> = pc
+            .issues
+            .iter()
+            .filter(|d| d.code == AuditIssueCode::HostExpressionIncompatibility)
+            .collect();
+        assert!(
+            pc_host_issues.is_empty(),
+            "{label}: unchanged HOST_EXPRESSION_INCOMPATIBILITY must deduplicate cleanly out of post_crop.issues, got {pc_host_issues:?}"
+        );
+    }
+}

@@ -278,6 +278,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
                 None,
             ),
             biology: derive_test_biology_class(chain),
+            preserved_leading_sp: None,
             one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
             post_sp_cys_count: chain.cys_count,
             raw_membrane_n_term_topology:
@@ -1981,6 +1982,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             biology: self
                 .biology
                 .unwrap_or_else(|| derive_test_biology_class(self.chain)),
+            preserved_leading_sp: None,
             one_d_ctx: self.one_d_ctx,
             post_sp_cys_count: self.post_sp_cys_count.unwrap_or(self.chain.cys_count),
             raw_membrane_n_term_topology: self.raw_membrane_n_term_topology,
