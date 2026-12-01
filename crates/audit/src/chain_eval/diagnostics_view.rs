@@ -328,6 +328,19 @@ fn find_extreme_aromatic_homopolymer_tract(residues: &[Residue]) -> Option<Const
 /// Minimum aligned residue pairs (`30`) and `>= 40%` 1D identity required before trusting a
 /// 3D template for Kabsch-Sander DSSP terminal boundary cut detection (`INV-W3B-DSSP-TERMINAL-CUT-1`).
 const MIN_DSSP_CUT_ALIGNED_PAIRS: usize = 30;
+/// High-identity template floor (`>= 85%`) required for `ExcisedPackedTerminalSse` detection (`INV-3`).
+const EXCISED_TERMINAL_SSE_MIN_TEMPLATE_ID_PCT: usize = 85;
+/// Maximum outward atom walk (`<= 30 aa`) and consecutive non-SSE loop gap (`<= 10 aa`) for
+/// `ExcisedPackedTerminalSse` (`INV-3`).
+const MAX_EXCISED_TERMINAL_SSE_WINDOW: usize = 30;
+const MAX_EXCISED_SSE_LOOP_GAP_AA: usize = 10;
+const EXCISED_TERMINAL_SSE_MIN_ELEMENT_LEN: usize = 4;
+const EXCISED_TERMINAL_SSE_MIN_SS_RESIDUES: usize = 6;
+/// Siddiqui & Barton (1995) minimum autonomous domain size (`40` globular atoms) for the
+/// partition-homogeneous `N_AB(E, B) > N_AA(E, E)` guard (`INV-3`).
+const MIN_AUTONOMOUS_FLANK_GLOBULE_ATOMS: usize = 40;
+/// Minimum genuinely aligned residues (`>= 15`) inside a chimeric `PV3DREF1` segment (`INV-3`).
+const CHIMERIC_REF_SEG_MIN_ALIGNED_AA: usize = 15;
 /// Post-snap DOMAK $N_{AB}(\text{ref\_snap})$ tertiary $C_\alpha$ contact count cap (`10`),
 /// squared distance cutoff (`8.0^2 = 64.0 Å²`), and gap-aware polymer separation (`>= 6`)
 /// (`INV-W3B-DSSP-NO-HALF-FOLD-SNAP-2`).
@@ -335,6 +348,28 @@ const SEVERED_FOLD_TERTIARY_CONTACT_CAP: usize = 10;
 const SEVERED_FOLD_CA_CUTOFF_SQ_A2: f32 = 8.0 * 8.0;
 const SEVERED_FOLD_MIN_POLYMER_SEP: usize = 6;
 const MAX_DSSP_INWARD_STUB_SNAP_AA: usize = 4;
+
+/// Closed 1-byte classification of N-terminal boundary anchor resolution (`INV-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum TerminusAnchorKind {
+    DirectBoundary = 1,
+    SyntheticInitiatorMetOffset = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TerminusAnchorKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TerminusAnchorKind>>() == 1);
+
+/// Closed 1-byte classification of 3D Kabsch–Sander DSSP terminal severance (`INV-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum TerminalDsspCutKind {
+    MidElementCut = 1,
+    ExcisedPackedTerminalSse = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TerminalDsspCutKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TerminalDsspCutKind>>() == 1);
 
 #[inline]
 fn is_finite_xyz(p: [f32; 3]) -> bool {
@@ -458,10 +493,104 @@ pub(crate) enum TemplateTerminusRelation {
 const _: () = assert!(core::mem::size_of::<TemplateTerminusRelation>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TemplateTerminusRelation>>() == 1);
 
-/// Classifies a chimeric `PV3DREF1` template boundary (`INV-P1-3-TERMINUS-RELATION`).
-/// Returns `None` on linear templates (`ref_segments.is_empty()`).
+/// Counts unordered non-local $C_\alpha$ contacts (`<= 8.0 Å`, `polymer_sep >= 6`) between atom
+/// indices `left_indices` and `core_range`, accelerated by [`CaBlockAabb`] (`INV-3`).
+fn count_unordered_contacts_to_core_range(
+    atoms: &[BackboneResidueAtoms],
+    canon_gaps: &[PolymerGapRun],
+    left_indices: &[usize],
+    core_range: core::ops::Range<usize>,
+) -> usize {
+    let core_lo = core_range.start.min(atoms.len());
+    let core_hi = core_range.end.min(atoms.len());
+    if left_indices.is_empty() || core_lo >= core_hi {
+        return 0;
+    }
+    let core_blocks = CaBlockAabb::from_points_with(&atoms[core_lo..core_hi], |a| a.ca);
+    let mut contacts = 0usize;
+    for &i in left_indices {
+        let Some(atom_i) = atoms.get(i) else {
+            continue;
+        };
+        if !is_finite_xyz(atom_i.ca) {
+            continue;
+        }
+        for (b_idx, block) in core_blocks.iter().enumerate() {
+            if block.min_dist_sq_to_point(atom_i.ca) >= SEVERED_FOLD_CA_CUTOFF_SQ_A2 {
+                continue;
+            }
+            let j_lo = core_lo + b_idx * CA_BLOCK_LEN;
+            let j_hi = (j_lo + CA_BLOCK_LEN).min(core_hi);
+            for (j, atom_j) in atoms.iter().enumerate().take(j_hi).skip(j_lo) {
+                if !is_finite_xyz(atom_j.ca) {
+                    continue;
+                }
+                if polymer_sep_slice(canon_gaps, i, j) >= SEVERED_FOLD_MIN_POLYMER_SEP
+                    && xyz_dist_sq(atom_i.ca, atom_j.ca) < SEVERED_FOLD_CA_CUTOFF_SQ_A2
+                {
+                    contacts += 1;
+                }
+            }
+        }
+    }
+    contacts
+}
+
+/// Counts canonical Siddiqui & Barton (1995) unordered internal non-local $C_\alpha$ pairs
+/// (`i < j` strictly inside `flank_indices`, `<= 8.0 Å`, `polymer_sep >= 6`) with `CaBlockAabb`
+/// pruning and immediate early exit as soon as `contacts >= stop_at` (`INV-3`).
+fn count_unordered_internal_contacts_capped(
+    atoms: &[BackboneResidueAtoms],
+    canon_gaps: &[PolymerGapRun],
+    flank_indices: &[usize],
+    stop_at: usize,
+) -> usize {
+    if stop_at == 0 || flank_indices.len() < 2 {
+        return 0;
+    }
+    let flank_blocks = CaBlockAabb::from_points_with(flank_indices, |&idx| atoms[idx].ca);
+    let mut contacts = 0usize;
+    for (pos_a, &idx_a) in flank_indices.iter().enumerate() {
+        let ca_a = atoms[idx_a].ca;
+        if !is_finite_xyz(ca_a) {
+            continue;
+        }
+        let start_block = (pos_a + 1) / CA_BLOCK_LEN;
+        for (b_idx, block) in flank_blocks.iter().enumerate().skip(start_block) {
+            if block.min_dist_sq_to_point(ca_a) >= SEVERED_FOLD_CA_CUTOFF_SQ_A2 {
+                continue;
+            }
+            let b_lo = (b_idx * CA_BLOCK_LEN).max(pos_a + 1);
+            let b_hi = ((b_idx + 1) * CA_BLOCK_LEN).min(flank_indices.len());
+            for &idx_b in &flank_indices[b_lo..b_hi] {
+                let ca_b = atoms[idx_b].ca;
+                if !is_finite_xyz(ca_b) {
+                    continue;
+                }
+                if polymer_sep_slice(canon_gaps, idx_a, idx_b) >= SEVERED_FOLD_MIN_POLYMER_SEP
+                    && xyz_dist_sq(ca_a, ca_b) < SEVERED_FOLD_CA_CUTOFF_SQ_A2
+                {
+                    contacts += 1;
+                    if contacts >= stop_at {
+                        return contacts;
+                    }
+                }
+            }
+        }
+    }
+    contacts
+}
+
+/// Classifies a chimeric `PV3DREF1` template boundary (`INV-P1-3-TERMINUS-RELATION`, `INV-3`),
+/// requiring BOTH shared `ref_accession` across `(term_atom, adj_atom)` AND genuine query alignment
+/// (`>= 15` mapped residues, `>= 40%` exact identity) inside that `ref_accession` so `1..=14 aa`
+/// terminal alignment spillover into a foreign fusion chaperone (`8G3S_A`, `3OSQ_A`, `5H7N_A`) is
+/// classified as `HeterologousFusionSegment`. Returns `None` on linear templates.
 fn classify_chimeric_terminus_relation(
     ref_segments: &[pvault_core::types::RawRefSeqSegment],
+    proj: &crate::projection::AtomConstructProjection,
+    active_res: &[Residue],
+    cargo_residues: &[Residue],
     term_atom: usize,
     adj_atom: usize,
 ) -> Option<TemplateTerminusRelation> {
@@ -480,7 +609,31 @@ fn classify_chimeric_terminus_relation(
     let Some(adj_seg) = find_seg(adj_atom) else {
         return Some(TemplateTerminusRelation::HeterologousFusionSegment);
     };
-    if adj_seg.ref_accession == term_seg.ref_accession {
+    if adj_seg.ref_accession != term_seg.ref_accession {
+        return Some(TemplateTerminusRelation::HeterologousFusionSegment);
+    }
+    let mut mapped_in_acc = 0usize;
+    let mut exact_in_acc = 0usize;
+    for seg in ref_segments {
+        if seg.ref_accession != term_seg.ref_accession {
+            continue;
+        }
+        let s = usize::from(seg.chain_atom_start).min(active_res.len());
+        let e = usize::from(seg.chain_atom_end).min(active_res.len());
+        for (a_idx, &a_res) in active_res.iter().enumerate().take(e).skip(s) {
+            if let Some(q0) = proj.atom_to_construct_usize(a_idx)
+                && let Some(&q_res) = cargo_residues.get(q0)
+            {
+                mapped_in_acc += 1;
+                if a_res == q_res {
+                    exact_in_acc += 1;
+                }
+            }
+        }
+    }
+    if mapped_in_acc >= CHIMERIC_REF_SEG_MIN_ALIGNED_AA
+        && exact_in_acc.saturating_mul(5) >= mapped_in_acc.saturating_mul(2)
+    {
         Some(TemplateTerminusRelation::IntraDomainTruncation)
     } else {
         Some(TemplateTerminusRelation::HeterologousFusionSegment)
@@ -535,9 +688,10 @@ pub(crate) struct DsspChainBoundaryCtx<'a> {
     proj: &'a crate::projection::AtomConstructProjection,
     afdb_ref: Option<&'a PrecomputedCluster3d>,
     vault_ref: Option<(&'a [Residue], pvault_core::types::SequenceTermini)>,
+    cargo_residues: &'a [Residue],
     cargo_offset0: usize,
-    cargo_len: usize,
     is_exact_member: bool,
+    is_high_identity_template: bool,
     raw_core_s0: usize,
     raw_core_e0: usize,
     canon_gaps: Cow<'a, [PolymerGapRun]>,
@@ -609,14 +763,19 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             .afdb_disorder_track
             .as_ref()
             .map(|t| t.p3d.as_ref());
+        let is_high_identity_template = cov.exact_matches.saturating_mul(100)
+            >= cov
+                .aligned_pairs
+                .saturating_mul(EXCISED_TERMINAL_SSE_MIN_TEMPLATE_ID_PCT);
         Some(Self {
             p3d,
             proj,
             afdb_ref,
             vault_ref,
+            cargo_residues,
             cargo_offset0,
-            cargo_len: cargo_residues.len(),
             is_exact_member: input.exact_member_anchor.is_some(),
+            is_high_identity_template,
             raw_core_s0: raw_core_bounds.0,
             raw_core_e0: raw_core_bounds.1,
             canon_gaps,
@@ -637,6 +796,9 @@ impl<'a> DsspChainBoundaryCtx<'a> {
         if let Some(TemplateTerminusRelation::HeterologousFusionSegment) =
             classify_chimeric_terminus_relation(
                 &self.p3d.resolved_3d.ref_segments,
+                self.proj,
+                self.p3d.active_3d_residues(),
+                self.cargo_residues,
                 term_atom,
                 adj_atom,
             )
@@ -687,27 +849,45 @@ impl<'a> DsspChainBoundaryCtx<'a> {
         TemplateTerminusRelation::IntraDomainTruncation
     }
 
-    fn candidate_n_cut_atom(&self, core_n_cargo0: usize) -> Option<usize> {
-        let ref_n0 = self.proj.construct_to_atom_usize(core_n_cargo0)?;
-        if ref_n0 == 0 || ref_n0 >= self.p3d.atoms0.len() {
+    /// Resolves the N-terminal aligned template anchor, tolerating a 1-residue synthetic initiator
+    /// `Met` offset when `cargo[core_n_cargo0] == M` is unaligned or mismatches the template (`INV-3`).
+    fn resolve_n_boundary_anchor(
+        &self,
+        core_n_cargo0: usize,
+    ) -> Option<(usize, usize, TerminusAnchorKind)> {
+        let active_res = self.p3d.active_3d_residues();
+        let atoms_len = self.p3d.atoms0.len();
+        let direct = self.proj.construct_to_atom_usize(core_n_cargo0);
+        let needs_met_offset = self.cargo_residues.get(core_n_cargo0) == Some(&Residue::M)
+            && direct.is_none_or(|a| active_res.get(a) != Some(&Residue::M));
+        if needs_met_offset
+            && let Some(next_c0) = core_n_cargo0.checked_add(1)
+            && let Some(ref_n0) = self.proj.construct_to_atom_usize(next_c0)
+            && ref_n0 > 0
+            && ref_n0 < atoms_len
+            && self.proj.construct_to_atom_usize(next_c0.checked_add(1)?) == Some(ref_n0 + 1)
+        {
+            return Some((
+                next_c0,
+                ref_n0,
+                TerminusAnchorKind::SyntheticInitiatorMetOffset,
+            ));
+        }
+        let ref_n0 = direct?;
+        if ref_n0 == 0 || ref_n0 >= atoms_len {
             return None;
         }
         let next_mapped = self
             .proj
             .construct_to_atom_usize(core_n_cargo0.checked_add(1)?)?;
-        if next_mapped != ref_n0 + 1 {
-            return None;
-        }
-        if !has_backbone_peptide_continuity(&self.p3d.atoms0, self.canon_gaps.as_ref(), ref_n0) {
-            return None;
-        }
-        let ez = self.exp_z.as_deref();
-        (self.quality.is_globular_structured_at(ez, ref_n0 - 1)
-            && self.quality.is_globular_structured_at(ez, ref_n0))
-        .then_some(ref_n0)
+        (next_mapped == ref_n0 + 1).then_some((
+            core_n_cargo0,
+            ref_n0,
+            TerminusAnchorKind::DirectBoundary,
+        ))
     }
 
-    fn candidate_c_cut_atom(&self, core_c_cargo0: usize) -> Option<usize> {
+    fn resolve_c_boundary_anchor(&self, core_c_cargo0: usize) -> Option<usize> {
         let ref_c0 = self.proj.construct_to_atom_usize(core_c_cargo0)?;
         if ref_c0 + 1 >= self.p3d.atoms0.len() {
             return None;
@@ -715,17 +895,193 @@ impl<'a> DsspChainBoundaryCtx<'a> {
         let prev_mapped = self
             .proj
             .construct_to_atom_usize(core_c_cargo0.checked_sub(1)?)?;
-        if prev_mapped + 1 != ref_c0 {
+        (prev_mapped + 1 == ref_c0).then_some(ref_c0)
+    }
+
+    fn is_mid_element_n_eligible(&self, ref_n0: usize) -> bool {
+        if !has_backbone_peptide_continuity(&self.p3d.atoms0, self.canon_gaps.as_ref(), ref_n0) {
+            return false;
+        }
+        let ez = self.exp_z.as_deref();
+        self.quality.is_globular_structured_at(ez, ref_n0 - 1)
+            && self.quality.is_globular_structured_at(ez, ref_n0)
+    }
+
+    fn is_mid_element_c_eligible(&self, ref_c0: usize) -> bool {
+        if !has_backbone_peptide_continuity(&self.p3d.atoms0, self.canon_gaps.as_ref(), ref_c0 + 1)
+        {
+            return false;
+        }
+        let ez = self.exp_z.as_deref();
+        self.quality.is_globular_structured_at(ez, ref_c0)
+            && self.quality.is_globular_structured_at(ez, ref_c0 + 1)
+    }
+
+    fn ref_accession_at_atom(&self, atom_idx: usize) -> Option<[u8; 16]> {
+        self.p3d
+            .resolved_3d
+            .ref_segments
+            .iter()
+            .find(|seg| {
+                atom_idx >= usize::from(seg.chain_atom_start)
+                    && atom_idx < usize::from(seg.chain_atom_end)
+            })
+            .map(|seg| seg.ref_accession)
+    }
+
+    /// Detects an excised packed terminal DSSP `Helix`/`Sheet` element outside `ref_bound` on a
+    /// high-identity template using decoupled loop-boundary continuity and the partition-homogeneous
+    /// Siddiqui–Barton autonomous-domain guard (`INV-3`, `INV-P1-5-TERMINAL-EXCISED-SSE`).
+    fn detect_excised_packed_terminal_sse(
+        &self,
+        dssp: &DsspAssignment,
+        is_c_term: bool,
+        ref_bound: usize,
+        core_atom_bounds: (usize, usize),
+    ) -> Option<SecondaryStructure> {
+        if !self.is_high_identity_template {
             return None;
         }
-        if !has_backbone_peptide_continuity(&self.p3d.atoms0, self.canon_gaps.as_ref(), ref_c0 + 1)
+        let atoms = &self.p3d.atoms0;
+        let gaps = self.canon_gaps.as_ref();
+        let ez = self.exp_z.as_deref();
+        let has_ref_segs = !self.p3d.resolved_3d.ref_segments.is_empty();
+        let anchor_acc = has_ref_segs
+            .then(|| self.ref_accession_at_atom(ref_bound))
+            .flatten();
+        if has_ref_segs && anchor_acc.is_none() {
+            return None;
+        }
+        let same_ref_seg = |atom_idx: usize| -> bool {
+            !has_ref_segs || self.ref_accession_at_atom(atom_idx) == anchor_acc
+        };
+
+        // Step 1: Outward <= 30-atom walk S collecting contiguous globular DSSP Helix/Sheet atoms.
+        let mut sse_atoms: Vec<usize> = Vec::with_capacity(MAX_EXCISED_TERMINAL_SSE_WINDOW);
+        let mut cur_run = 0usize;
+        let mut max_run = 0usize;
+        let mut consec_non_sse = 0usize;
+        let mut helix_cnt = 0usize;
+        let mut sheet_cnt = 0usize;
+        for step in 1..=MAX_EXCISED_TERMINAL_SSE_WINDOW {
+            let (atom_idx, right_peptide_idx) = if is_c_term {
+                let idx = ref_bound.checked_add(step)?;
+                if idx >= atoms.len() {
+                    break;
+                }
+                (idx, idx)
+            } else {
+                let Some(idx) = ref_bound.checked_sub(step) else {
+                    break;
+                };
+                (idx, idx + 1)
+            };
+            if !has_backbone_peptide_continuity(atoms, gaps, right_peptide_idx)
+                || !same_ref_seg(atom_idx)
+            {
+                break;
+            }
+            let ss = dssp
+                .states
+                .get(atom_idx)
+                .copied()
+                .unwrap_or(SecondaryStructure::Loop);
+            if self.quality.is_globular_structured_at(ez, atom_idx)
+                && matches!(ss, SecondaryStructure::Helix | SecondaryStructure::Sheet)
+            {
+                sse_atoms.push(atom_idx);
+                cur_run += 1;
+                max_run = max_run.max(cur_run);
+                consec_non_sse = 0;
+                if ss == SecondaryStructure::Helix {
+                    helix_cnt += 1;
+                } else {
+                    sheet_cnt += 1;
+                }
+            } else {
+                cur_run = 0;
+                consec_non_sse += 1;
+                if consec_non_sse > MAX_EXCISED_SSE_LOOP_GAP_AA {
+                    break;
+                }
+            }
+        }
+        if max_run < EXCISED_TERMINAL_SSE_MIN_ELEMENT_LEN
+            || sse_atoms.len() < EXCISED_TERMINAL_SSE_MIN_SS_RESIDUES
         {
             return None;
         }
+        let core_range = if is_c_term {
+            core_atom_bounds.0..(ref_bound + 1)
+        } else {
+            ref_bound..(core_atom_bounds.1 + 1)
+        };
+        let local_sse_ext_contacts =
+            count_unordered_contacts_to_core_range(atoms, gaps, &sse_atoms, core_range.clone());
+        if local_sse_ext_contacts < SEVERED_FOLD_TERTIARY_CONTACT_CAP {
+            return None;
+        }
+
+        if !self.excised_flank_passes_siddiqui_barton_guard(
+            is_c_term, ref_bound, anchor_acc, core_range,
+        ) {
+            return None;
+        }
+
+        Some(if sheet_cnt >= helix_cnt {
+            SecondaryStructure::Sheet
+        } else {
+            SecondaryStructure::Helix
+        })
+    }
+
+    /// Step 2 of `INV-P1-5-TERMINAL-EXCISED-SSE`: partition-homogeneous Siddiqui–Barton (1995)
+    /// autonomous-domain guard on the full same-`PV3DREF1`-segment excised flank `E`.
+    /// Short-circuits immediately (`true`) when `excised_globular_count(E) < 40`, and otherwise
+    /// requires `N_AB(E, B) > N_AA(E, E)` using canonical unordered internal pairs (`i < j`).
+    fn excised_flank_passes_siddiqui_barton_guard(
+        &self,
+        is_c_term: bool,
+        ref_bound: usize,
+        anchor_acc: Option<[u8; 16]>,
+        core_range: std::ops::Range<usize>,
+    ) -> bool {
+        let atoms = &self.p3d.atoms0;
+        let gaps = self.canon_gaps.as_ref();
         let ez = self.exp_z.as_deref();
-        (self.quality.is_globular_structured_at(ez, ref_c0)
-            && self.quality.is_globular_structured_at(ez, ref_c0 + 1))
-        .then_some(ref_c0)
+        let has_ref_segs = !self.p3d.resolved_3d.ref_segments.is_empty();
+        let same_ref_seg = |atom_idx: usize| -> bool {
+            !has_ref_segs || self.ref_accession_at_atom(atom_idx) == anchor_acc
+        };
+        let mut flank_glob: Vec<usize> = Vec::new();
+        if is_c_term {
+            for atom_idx in (ref_bound + 1)..atoms.len() {
+                if !same_ref_seg(atom_idx) {
+                    break;
+                }
+                if self.quality.is_globular_structured_at(ez, atom_idx) {
+                    flank_glob.push(atom_idx);
+                }
+            }
+        } else {
+            for atom_idx in (0..ref_bound).rev() {
+                if !same_ref_seg(atom_idx) {
+                    break;
+                }
+                if self.quality.is_globular_structured_at(ez, atom_idx) {
+                    flank_glob.push(atom_idx);
+                }
+            }
+            flank_glob.reverse();
+        }
+        if flank_glob.len() < MIN_AUTONOMOUS_FLANK_GLOBULE_ATOMS {
+            return true;
+        }
+        let flank_ext_contacts =
+            count_unordered_contacts_to_core_range(atoms, gaps, &flank_glob, core_range);
+        let flank_int_contacts =
+            count_unordered_internal_contacts_capped(atoms, gaps, &flank_glob, flank_ext_contacts);
+        flank_ext_contacts > flank_int_contacts
     }
 
     fn mapped_core_atom_extrema(
@@ -883,41 +1239,38 @@ impl<'a> DsspChainBoundaryCtx<'a> {
         &self,
         spec: &DsspSliceBoundarySpec<'_>,
         eval_core_bounds: (usize, usize),
-    ) -> (Option<usize>, Option<usize>, Option<usize>, Option<usize>) {
+    ) -> SliceCutAnchors {
         let (eval_core_s0, eval_core_e0) = eval_core_bounds;
         let bio_n_uncropped =
             spec.raw_slice.termini().has_intact_n_term() && eval_core_s0 <= self.raw_core_s0;
         let bio_c_uncropped =
             spec.raw_slice.termini().has_intact_c_term() && eval_core_e0 >= self.raw_core_e0;
-        let is_native_met1_initiator =
-            bio_n_uncropped && spec.raw_slice.residues().get(eval_core_s0) == Some(&Residue::M);
         let local_core_s0 = eval_core_s0.saturating_sub(spec.slice_offset0);
         let is_native_sp_junction = bio_n_uncropped
             && pvault_core::biophysics::is_native_secreted_sp_junction(
                 spec.slice_cleavage,
                 local_core_s0,
             );
-        let n_exempt = is_native_met1_initiator
-            || is_native_sp_junction
-            || (self.is_exact_member && bio_n_uncropped);
+        let n_exempt = is_native_sp_junction || (self.is_exact_member && bio_n_uncropped);
         let c_exempt = self.is_exact_member && bio_c_uncropped;
 
+        let cargo_len = self.cargo_residues.len();
         let core_n_cargo0 = eval_core_s0
             .checked_sub(self.cargo_offset0)
-            .filter(|&i| i < self.cargo_len);
+            .filter(|&i| i < cargo_len);
         let core_c_cargo0 = eval_core_e0
             .checked_sub(1)
             .and_then(|e| e.checked_sub(self.cargo_offset0))
-            .filter(|&i| i < self.cargo_len);
+            .filter(|&i| i < cargo_len);
         let eval_core_slice = spec
             .raw_slice
             .residues()
             .get(eval_core_s0..eval_core_e0)
             .unwrap_or(&[]);
-        let n_cand = (!n_exempt)
-            .then(|| core_n_cargo0.and_then(|n0| self.candidate_n_cut_atom(n0)))
+        let n_resolved = (!n_exempt)
+            .then(|| core_n_cargo0.and_then(|n0| self.resolve_n_boundary_anchor(n0)))
             .flatten()
-            .filter(|&ref_n0| {
+            .filter(|&(_, ref_n0, _)| {
                 self.classify_terminus_relation(
                     false,
                     bio_n_uncropped,
@@ -927,7 +1280,7 @@ impl<'a> DsspChainBoundaryCtx<'a> {
                 ) == TemplateTerminusRelation::IntraDomainTruncation
             });
         let c_cand = (!c_exempt)
-            .then(|| core_c_cargo0.and_then(|c0| self.candidate_c_cut_atom(c0)))
+            .then(|| core_c_cargo0.and_then(|c0| self.resolve_c_boundary_anchor(c0)))
             .flatten()
             .filter(|&ref_c0| {
                 self.classify_terminus_relation(
@@ -938,7 +1291,12 @@ impl<'a> DsspChainBoundaryCtx<'a> {
                     ref_c0 + 1,
                 ) == TemplateTerminusRelation::IntraDomainTruncation
             });
-        (core_n_cargo0, core_c_cargo0, n_cand, c_cand)
+        SliceCutAnchors {
+            core_n_cargo0: n_resolved.map(|(c0, _, _)| c0).or(core_n_cargo0),
+            core_c_cargo0,
+            n_cand: n_resolved.map(|(_, ref_n0, kind)| (ref_n0, kind)),
+            c_cand,
+        }
     }
 
     pub(crate) fn evaluate_slice_cuts(
@@ -953,9 +1311,8 @@ impl<'a> DsspChainBoundaryCtx<'a> {
         }
         let eval_core_s0 = spec.slice_offset0.saturating_add(local_core_s0);
         let eval_core_e0 = spec.slice_offset0.saturating_add(local_core_e0);
-        let (core_n_cargo0, core_c_cargo0, n_cand, c_cand) =
-            self.resolve_slice_cut_candidates(spec, (eval_core_s0, eval_core_e0));
-        if n_cand.is_none() && c_cand.is_none() {
+        let anchors = self.resolve_slice_cut_candidates(spec, (eval_core_s0, eval_core_e0));
+        if anchors.n_cand.is_none() && anchors.c_cand.is_none() {
             return DsspTerminalCutEvidence::default();
         }
 
@@ -970,36 +1327,73 @@ impl<'a> DsspChainBoundaryCtx<'a> {
         let Some(dssp) = self.dssp_cache.as_ref() else {
             return DsspTerminalCutEvidence::default();
         };
-        let n_elem = n_cand.and_then(|ref_n0| {
-            let prev = dssp.states.get(ref_n0 - 1).copied()?;
-            let curr = dssp.states.get(ref_n0).copied()?;
-            same_structured_dssp_element(prev, curr).map(|el| (ref_n0, el))
+        let core_atom_bounds = anchors
+            .core_n_cargo0
+            .zip(anchors.core_c_cargo0)
+            .filter(|&(n0, c0)| n0 <= c0)
+            .and_then(|(n0, c0)| self.mapped_core_atom_extrema(n0, c0));
+
+        let n_cut = anchors.n_cand.and_then(|(ref_n0, _anchor_kind)| {
+            if self.is_mid_element_n_eligible(ref_n0)
+                && let (Some(prev), Some(curr)) = (
+                    dssp.states.get(ref_n0 - 1).copied(),
+                    dssp.states.get(ref_n0).copied(),
+                )
+                && let Some(el) = same_structured_dssp_element(prev, curr)
+            {
+                return Some((ref_n0, el, TerminalDsspCutKind::MidElementCut));
+            }
+            let bounds = core_atom_bounds?;
+            self.detect_excised_packed_terminal_sse(dssp, false, ref_n0, bounds)
+                .map(|el| (ref_n0, el, TerminalDsspCutKind::ExcisedPackedTerminalSse))
         });
-        let c_elem = c_cand.and_then(|ref_c0| {
-            let curr = dssp.states.get(ref_c0).copied()?;
-            let next = dssp.states.get(ref_c0 + 1).copied()?;
-            same_structured_dssp_element(curr, next).map(|el| (ref_c0, el))
+        let c_cut = anchors.c_cand.and_then(|ref_c0| {
+            if self.is_mid_element_c_eligible(ref_c0)
+                && let (Some(curr), Some(next)) = (
+                    dssp.states.get(ref_c0).copied(),
+                    dssp.states.get(ref_c0 + 1).copied(),
+                )
+                && let Some(el) = same_structured_dssp_element(curr, next)
+            {
+                return Some((ref_c0, el, TerminalDsspCutKind::MidElementCut));
+            }
+            let bounds = core_atom_bounds?;
+            self.detect_excised_packed_terminal_sse(dssp, true, ref_c0, bounds)
+                .map(|el| (ref_c0, el, TerminalDsspCutKind::ExcisedPackedTerminalSse))
         });
-        if n_elem.is_none() && c_elem.is_none() {
+        if n_cut.is_none() && c_cut.is_none() {
             return DsspTerminalCutEvidence::default();
         }
 
         let local_eval_s1 = u16::try_from(local_core_s0.saturating_add(1)).unwrap_or(u16::MAX);
         let local_eval_e1 = u16::try_from(local_core_e0).unwrap_or(u16::MAX);
-        let (n_snap, c_snap) = self.resolve_slice_single_terminus_snaps(
-            dssp,
-            n_elem,
-            c_elem,
-            (core_n_cargo0, core_c_cargo0),
-            (local_eval_s1, local_eval_e1, core_len),
-        );
+        // Only single-terminus `MidElementCut` defects are eligible for inward loop snapping;
+        // `ExcisedPackedTerminalSse` has already lost an entire packed element and always recommends
+        // outward extension (`inward_loop_snap_1based: None`, `INV-3`).
+        let n_mid = n_cut.and_then(|(a, el, kind)| {
+            (kind == TerminalDsspCutKind::MidElementCut).then_some((a, el))
+        });
+        let c_mid = c_cut.and_then(|(a, el, kind)| {
+            (kind == TerminalDsspCutKind::MidElementCut).then_some((a, el))
+        });
+        let (n_snap, c_snap) = if n_cut.is_some() && c_cut.is_some() {
+            (None, None)
+        } else {
+            self.resolve_slice_single_terminus_snaps(
+                dssp,
+                n_mid,
+                c_mid,
+                (anchors.core_n_cargo0, anchors.core_c_cargo0),
+                (local_eval_s1, local_eval_e1, core_len),
+            )
+        };
         DsspTerminalCutEvidence {
-            n_cut: n_elem.map(|(_, element)| DsspTerminusCut {
+            n_cut: n_cut.map(|(_, element, _)| DsspTerminusCut {
                 element,
                 construct_pos_1based: local_eval_s1,
                 inward_loop_snap_1based: n_snap,
             }),
-            c_cut: c_elem.map(|(_, element)| DsspTerminusCut {
+            c_cut: c_cut.map(|(_, element, _)| DsspTerminusCut {
                 element,
                 construct_pos_1based: local_eval_e1,
                 inward_loop_snap_1based: c_snap,
@@ -1009,6 +1403,14 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             full_seq_len: u16::try_from(spec.slice_len).unwrap_or(u16::MAX),
         }
     }
+}
+
+#[derive(Copy, Clone)]
+struct SliceCutAnchors {
+    core_n_cargo0: Option<usize>,
+    core_c_cargo0: Option<usize>,
+    n_cand: Option<(usize, TerminusAnchorKind)>,
+    c_cand: Option<usize>,
 }
 
 fn build_dssp_ctx_and_upgrade_raw_boundary_caps<'a>(
@@ -1503,6 +1905,7 @@ fn apply_raw_dto_protein_sol_and_ndegron_gates(
     // lockstep DTO/diagnostic parity when skipping Protein-Sol on non-(Cytosolic × EColi) pairs,
     // cytosolic OMP β-barrels, or constructs with active α-helical TM spans.
     if !policy.runs_ecoli_protein_sol()
+        || !biology.complexity.is_normal()
         || biology.topology.is_outer_membrane_beta_barrel()
         || chain_dto.tm_helices >= 1
         || is_unpartitionable_multipass
@@ -2561,6 +2964,7 @@ fn resolve_cropped_crop_decision_and_apply_protein_sol_gate(
     let active_idr_window = resolve_active_idr_window(cropped_view, slice_kind);
     let Some(crop) = cropped_view.soluble_core_crop.as_ref() else {
         if !policy.runs_ecoli_protein_sol()
+            || !cropped_biology.complexity.is_normal()
             || cropped_biology.topology.is_outer_membrane_beta_barrel()
             || cropped_view.tm_helices >= 1
         {
@@ -2571,6 +2975,7 @@ fn resolve_cropped_crop_decision_and_apply_protein_sol_gate(
     let decision =
         crate::crop_3d::resolve_intent_crop_decision(crop, policy.intent, None, active_idr_window);
     if !policy.runs_ecoli_protein_sol()
+        || !cropped_biology.complexity.is_normal()
         || cropped_biology.topology.is_outer_membrane_beta_barrel()
         || cropped_view.tm_helices >= 1
         || decision.is_multipass_unpartitionable()
@@ -3018,4 +3423,342 @@ fn build_cropped_chain_viability_view(
             .is_none_or(|p| p.get() >= cs && p.get() <= ce)
     });
     view
+}
+
+#[cfg(test)]
+mod p1_5_excised_sse_and_chaperone_tests {
+    use super::*;
+    use pvault_3d::nerf::BackboneResidueAtoms;
+    use pvault_core::types::{Construct, ModelAtom, Pos0, RawRefSeqSegment, StructureSource};
+
+    fn make_synthetic_p3d(
+        residues: Vec<Residue>,
+        atoms0: Vec<BackboneResidueAtoms>,
+        ref_segments: Vec<RawRefSeqSegment>,
+    ) -> PrecomputedCluster3d {
+        let len = residues.len();
+        let len_u16 = u16::try_from(len).expect("u16");
+        let mut frame =
+            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms0, None)
+                .expect("valid frame");
+        frame.quality_q = vec![20u8; len];
+        let resolved = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+            source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+                chain_id: pvault_core::types::P3dChainId::new(0).expect("cid"),
+            },
+            structure_source: Some(StructureSource::WwPdb),
+            license: None,
+            chain_residues: residues.clone(),
+            ensemble: pvault_storage::p3d::StoredEnsemble3D {
+                state0: frame,
+                variant_deltas: Vec::new(),
+            },
+            states_3di: Some(pvault_3d::state3di::extract_3di_sequence(&atoms0)),
+            span: pvault_core::types::CanonicalSpan0::from_raw(0, len_u16),
+            full_chain_len: Some(len_u16),
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+            ref_segments,
+            seqres_n_lead: 0,
+            seqres_c_tail: 0,
+            mean_plddt: None,
+            mean_b_factor: Some(20.0),
+            resolution_angstroms: Some(1.5),
+            primary_accession: Some("2QLE_B".to_owned()),
+            secondary_accession: Some("P42212".to_owned()),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        };
+        PrecomputedCluster3d {
+            rep_residues: residues,
+            resolved_3d: resolved,
+            atoms0,
+        }
+    }
+
+    fn make_dssp(states: Vec<SecondaryStructure>) -> DsspAssignment {
+        DsspAssignment {
+            states,
+            helix_pct: 0.0,
+            sheet_pct: 0.0,
+            coil_pct: 0.0,
+        }
+    }
+
+    fn make_atom(n: [f32; 3], ca: [f32; 3], c: [f32; 3], o: [f32; 3]) -> BackboneResidueAtoms {
+        BackboneResidueAtoms {
+            n,
+            ca,
+            c,
+            o,
+            cb: [ca[0], ca[1], ca[2] + 1.5],
+        }
+    }
+
+    fn make_packed_hairpin_atoms(n_len: usize, core_len: usize) -> Vec<BackboneResidueAtoms> {
+        let total = n_len + core_len;
+        let mut atoms = Vec::with_capacity(total);
+        // Build two closely packed antiparallel chains (5.0 Å apart, 3.8 Å step along x)
+        // with a tight hairpin turn at the junction so N-part packs tightly against core.
+        for i in 0..n_len {
+            let x = (n_len - 1 - i) as f32 * 3.8;
+            atoms.push(make_atom(
+                [x + 1.3, 0.0, 0.0],
+                [x, 0.0, 0.0],
+                [x - 1.3, 0.0, 0.0],
+                [x - 1.3, 1.2, 0.0],
+            ));
+        }
+        for j in 0..core_len {
+            let x = (j as f32) * 3.8;
+            let y = 5.0;
+            atoms.push(make_atom(
+                [x - 1.3, y, 0.0],
+                [x, y, 0.0],
+                [x + 1.3, y, 0.0],
+                [x + 1.3, y + 1.2, 0.0],
+            ));
+        }
+        if n_len > 0 && core_len > 0 {
+            let b = n_len - 1;
+            atoms[b].c = [0.0, 2.0, 0.0];
+            atoms[n_len].n = [0.0, 3.3, 0.0];
+        }
+        atoms
+    }
+
+    fn make_two_autonomous_globules_atoms(
+        dom_a_len: usize,
+        dom_b_len: usize,
+    ) -> Vec<BackboneResidueAtoms> {
+        let mut atoms = Vec::with_capacity(dom_a_len + dom_b_len);
+        for i in 0..dom_a_len {
+            let x = ((i % 4) as f32) * 3.5;
+            let y = (((i / 4) % 4) as f32) * 3.5;
+            let z = ((i / 16) as f32) * 3.5;
+            atoms.push(make_atom(
+                [x - 0.6, y, z],
+                [x, y, z],
+                [x + 0.6, y, z],
+                [x + 0.6, y + 1.2, z],
+            ));
+        }
+        for j in 0..dom_b_len {
+            let x = 14.0 + ((j % 4) as f32) * 3.5;
+            let y = (((j / 4) % 4) as f32) * 3.5;
+            let z = ((j / 16) as f32) * 3.5;
+            atoms.push(make_atom(
+                [x - 0.6, y, z],
+                [x, y, z],
+                [x + 0.6, y, z],
+                [x + 0.6, y + 1.2, z],
+            ));
+        }
+        atoms
+    }
+
+    #[test]
+    fn inv3_chimeric_ref_segment_spillover_returns_heterologous_fusion() {
+        let mut acc_mbp = [0u8; 16];
+        acc_mbp[..6].copy_from_slice(b"P0AEX9");
+        let mut acc_mcl1 = [0u8; 16];
+        acc_mcl1[..6].copy_from_slice(b"Q07820");
+        let segs = vec![
+            RawRefSeqSegment {
+                chain_atom_start: 0,
+                chain_atom_end: 40,
+                ref_start_1based: 1,
+                ref_end_1based: 40,
+                ref_accession: acc_mbp,
+                flags: 0,
+                reserved: [0; 7],
+            },
+            RawRefSeqSegment {
+                chain_atom_start: 40,
+                chain_atom_end: 80,
+                ref_start_1based: 1,
+                ref_end_1based: 40,
+                ref_accession: acc_mcl1,
+                flags: 0,
+                reserved: [0; 7],
+            },
+        ];
+        // Construct matches MBP (0..40) plus 4-aa C-terminal spillover into MCL1 (40..44)
+        let active_res: Vec<Residue> = (0..80)
+            .map(|i| if i < 40 { Residue::A } else { Residue::L })
+            .collect();
+        let cargo_res: Vec<Residue> = (0..44)
+            .map(|i| if i < 40 { Residue::A } else { Residue::K })
+            .collect();
+        let mut a2c: Vec<Option<Pos0<Construct>>> = vec![None; 80];
+        let mut c2a: Vec<Option<Pos0<ModelAtom>>> = vec![None; 44];
+        for i in 0..44 {
+            a2c[i] = Pos0::new(u16::try_from(i).expect("u16"));
+            c2a[i] = Pos0::new(u16::try_from(i).expect("u16"));
+        }
+        let proj = crate::projection::AtomConstructProjection {
+            atom_to_construct: a2c,
+            construct_to_atom: c2a,
+            is_identity: false,
+        };
+        assert_eq!(
+            classify_chimeric_terminus_relation(&segs, &proj, &active_res, &cargo_res, 43, 44),
+            Some(TemplateTerminusRelation::HeterologousFusionSegment),
+            "4-aa fusion-chaperone spillover must NOT trigger IntraDomainTruncation"
+        );
+        assert_eq!(
+            classify_chimeric_terminus_relation(&segs, &proj, &active_res, &cargo_res, 30, 31),
+            Some(TemplateTerminusRelation::IntraDomainTruncation)
+        );
+    }
+
+    #[test]
+    fn inv3_excised_packed_terminal_sse_fires_on_gfp_n20_and_abstains_on_coil() {
+        let n_excised = 16usize;
+        let core_len = 40usize;
+        let total = n_excised + core_len;
+        let res = vec![Residue::V; total];
+        let atoms = make_packed_hairpin_atoms(n_excised, core_len);
+        let p3d = make_synthetic_p3d(res.clone(), atoms, Vec::new());
+        let mut a2c: Vec<Option<Pos0<Construct>>> = vec![None; total];
+        let mut c2a: Vec<Option<Pos0<ModelAtom>>> = vec![None; core_len + 1];
+        let mut cargo = vec![Residue::M];
+        cargo.extend_from_slice(&res[n_excised..]);
+        for j in 0..core_len {
+            a2c[n_excised + j] = Pos0::new(u16::try_from(j + 1).expect("u16"));
+            c2a[j + 1] = Pos0::new(u16::try_from(n_excised + j).expect("u16"));
+        }
+        let proj = crate::projection::AtomConstructProjection {
+            atom_to_construct: a2c,
+            construct_to_atom: c2a,
+            is_identity: false,
+        };
+        let mut states = vec![SecondaryStructure::Loop; total];
+        for s in &mut states[5..14] {
+            *s = SecondaryStructure::Sheet;
+        }
+        for s in &mut states[n_excised + 2..total - 2] {
+            *s = SecondaryStructure::Sheet;
+        }
+        let dssp = make_dssp(states);
+        let ctx = DsspChainBoundaryCtx {
+            p3d: &p3d,
+            proj: &proj,
+            afdb_ref: None,
+            vault_ref: None,
+            cargo_residues: &cargo,
+            cargo_offset0: 0,
+            is_exact_member: false,
+            is_high_identity_template: true,
+            raw_core_s0: 0,
+            raw_core_e0: cargo.len() - 1,
+            canon_gaps: Cow::Borrowed(&[]),
+            quality: p3d.quality_track(),
+            exp_z: None,
+            dssp_cache: None,
+        };
+        assert_eq!(
+            ctx.resolve_n_boundary_anchor(0),
+            Some((
+                1,
+                n_excised,
+                TerminusAnchorKind::SyntheticInitiatorMetOffset,
+            )),
+            "synthetic initiator Met must step to cargo[1] -> ref_n0=16"
+        );
+        assert_eq!(
+            ctx.detect_excised_packed_terminal_sse(
+                &dssp,
+                false,
+                n_excised,
+                (n_excised, total - 1),
+            ),
+            Some(SecondaryStructure::Sheet),
+            "excised packed β-strand with turn boundary must fire"
+        );
+        let dssp_coil = make_dssp(vec![SecondaryStructure::Loop; total]);
+        assert_eq!(
+            ctx.detect_excised_packed_terminal_sse(
+                &dssp_coil,
+                false,
+                n_excised,
+                (n_excised, total - 1),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn inv3_siddiqui_barton_guard_separates_autonomous_domain_from_excised_half_domain() {
+        let dom_a_len = 48usize;
+        let dom_b_len = 48usize;
+        let two_atoms = make_two_autonomous_globules_atoms(dom_a_len, dom_b_len);
+        let two_res = vec![Residue::A; dom_a_len + dom_b_len];
+        let two_p3d = make_synthetic_p3d(two_res.clone(), two_atoms, Vec::new());
+        let two_proj = crate::projection::AtomConstructProjection {
+            atom_to_construct: vec![None; dom_a_len + dom_b_len],
+            construct_to_atom: vec![None; dom_b_len],
+            is_identity: false,
+        };
+        let two_ctx = DsspChainBoundaryCtx {
+            p3d: &two_p3d,
+            proj: &two_proj,
+            afdb_ref: None,
+            vault_ref: None,
+            cargo_residues: &two_res[dom_a_len..],
+            cargo_offset0: 0,
+            is_exact_member: false,
+            is_high_identity_template: true,
+            raw_core_s0: 0,
+            raw_core_e0: dom_b_len - 1,
+            canon_gaps: Cow::Borrowed(&[]),
+            quality: two_p3d.quality_track(),
+            exp_z: None,
+            dssp_cache: None,
+        };
+        assert!(
+            !two_ctx.excised_flank_passes_siddiqui_barton_guard(
+                false,
+                dom_a_len,
+                None,
+                dom_a_len..(dom_a_len + dom_b_len),
+            ),
+            "autonomous excised domain (>= 40 aa, N_AA >= N_AB) must be protected by Siddiqui-Barton guard"
+        );
+
+        let n_exc = 44usize;
+        let n_core = 44usize;
+        let atoms = make_packed_hairpin_atoms(n_exc, n_core);
+        let res = vec![Residue::V; n_exc + n_core];
+        let p3d = make_synthetic_p3d(res.clone(), atoms, Vec::new());
+        let proj = crate::projection::AtomConstructProjection {
+            atom_to_construct: vec![None; n_exc + n_core],
+            construct_to_atom: vec![None; n_core],
+            is_identity: false,
+        };
+        let ctx = DsspChainBoundaryCtx {
+            p3d: &p3d,
+            proj: &proj,
+            afdb_ref: None,
+            vault_ref: None,
+            cargo_residues: &res[n_exc..],
+            cargo_offset0: 0,
+            is_exact_member: false,
+            is_high_identity_template: true,
+            raw_core_s0: 0,
+            raw_core_e0: n_core - 1,
+            canon_gaps: Cow::Borrowed(&[]),
+            quality: p3d.quality_track(),
+            exp_z: None,
+            dssp_cache: None,
+        };
+        assert!(
+            ctx.excised_flank_passes_siddiqui_barton_guard(
+                false,
+                n_exc,
+                None,
+                n_exc..(n_exc + n_core),
+            ),
+            "genuinely excised half-domain (N_AB > N_AA) must trigger ExcisedPackedTerminalSse"
+        );
+    }
 }

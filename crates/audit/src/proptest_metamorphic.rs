@@ -1295,3 +1295,208 @@ proptest! {
         }
     }
 }
+
+/// Dirty realistic fixture for Proptest #2b (`P0-2`, `INV-1`): UniRef30-like cluster whose centroid
+/// (`UniRef100_G8ZF31`) has 0 `.pdom` rows, first sibling (`A0A1234567`) has a partial-fragment
+/// `.pdom` row (`76 aa < p10 105`), and second sibling (`P69905`) has a full-length `.pdom` row
+/// (`132 aa >= p50 111`).
+static DIRTY_PDOM_SIBLING_FIXTURE: OnceLock<AuditOracleFixture> = OnceLock::new();
+
+fn dirty_pdom_sibling_fixture() -> &'static AuditOracleFixture {
+    DIRTY_PDOM_SIBLING_FIXTURE.get_or_init(|| {
+        const HBA_WT: &str = concat!(
+            "MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAHVDDMPN",
+            "ALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR"
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Primary cluster: centroid UniRef100_G8ZF31 (0 pdom rows), partial sibling A0A1234567,
+        // full-length sibling P69905.
+        let primary_sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID GlobinClust\n\
+             UniRef100_G8ZF31 {HBA_WT}\n\
+             UniRef100_A0A1234567 {HBA_WT}\n\
+             UniRef100_P69905 {HBA_WT}\n//\n"
+        );
+        let primary_path = tmp.path().join("primary_hba.pvault");
+        let mut pw = VaultWriter::new(TopologyMode::Monolithic).with_provenance(
+            pvault_core::types::DatasetProvenance::from_preset(
+                pvault_core::types::ProvenancePreset::UniRef30,
+                "2026_01",
+            ),
+        );
+        parse_stockholm_stream(Cursor::new(primary_sto.as_bytes()), |c| pw.add_cluster(c))
+            .expect("parse primary");
+        pw.finish(&primary_path).expect("finish primary");
+        let primary_reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&primary_path).expect("open primary"))
+                .expect("primary reader"),
+        );
+
+        // Companion Pfam .pdom vault: 10 full-length 132-aa Globin rows (setting p10=132, p50=132)
+        // plus partial-fragment sibling A0A1234567/27-102 (76 aa) and full P69905/6-137 (132 aa).
+        let mut pfam_sto = String::from("# STOCKHOLM 1.0\n#=GF ID Globin\n#=GF AC PF00042.27\n");
+        let full_slice = &HBA_WT[5..137];
+        let part_aligned = format!("{}{}{}", "-".repeat(21), &HBA_WT[26..102], "-".repeat(35));
+        let _ = writeln!(pfam_sto, "A0A1234567.1/27-102 {part_aligned}");
+        let _ = writeln!(pfam_sto, "P69905.2/6-137 {full_slice}");
+        for idx in 0..10usize {
+            let _ = writeln!(pfam_sto, "Q9GLB{idx}.1/6-137 {full_slice}");
+        }
+        pfam_sto.push_str("//\n");
+        let pfam_path = tmp.path().join("pfam_hba.pvault");
+        let mut dw = VaultWriter::new(TopologyMode::Monolithic)
+            .with_entity_kind(pvault_core::types::VaultEntityKind::DomainSlice)
+            .with_provenance(pvault_core::types::DatasetProvenance::from_preset(
+                pvault_core::types::ProvenancePreset::PfamA,
+                "37.0",
+            ));
+        parse_stockholm_stream(Cursor::new(pfam_sto.as_bytes()), |c| dw.add_cluster(c))
+            .expect("parse pfam");
+        dw.finish(&pfam_path).expect("finish pfam");
+        let pfam_reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&pfam_path).expect("open pfam"))
+                .expect("pfam reader"),
+        );
+        assert!(pfam_reader.domain_sidecar().is_some());
+
+        AuditOracleFixture {
+            _tmp: tmp,
+            service: VaultService::new(primary_reader).with_domain_vault(pfam_reader),
+            wt_seq: HBA_WT.to_owned(),
+        }
+    })
+}
+
+fn conservative_sub(ch: u8) -> u8 {
+    match ch {
+        b'V' => b'I',
+        b'I' | b'L' => b'V',
+        b'D' => b'E',
+        b'E' => b'D',
+        b'K' => b'R',
+        b'R' => b'K',
+        b'S' => b'T',
+        b'T' => b'S',
+        b'A' => b'G',
+        b'F' => b'Y',
+        b'Y' => b'F',
+        b'N' => b'Q',
+        b'Q' => b'N',
+        _ => b'A',
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// Proptest #2b (`P0-2`, `INV-1`): Dirty realistic fixture with 0-pdom centroid + partial
+    /// fragment sibling + full-length sibling proves `WT + 1 conservative point mutation` NEVER
+    /// flips `TRUNCATED_GLOBULAR_DOMAIN` `false -> true`.
+    #[test]
+    fn proptest_p0_2_dirty_pdom_sibling_conservative_point_mut_never_truncates(
+        mut_pos0 in 1usize..136,
+    ) {
+        let f = dirty_pdom_sibling_fixture();
+        let mut seq_bytes = f.wt_seq.as_bytes().to_vec();
+        seq_bytes[mut_pos0] = conservative_sub(seq_bytes[mut_pos0]);
+        let mut_seq = String::from_utf8(seq_bytes).expect("ascii");
+
+        let rep = f
+            .service
+            .audit_construct(&ConstructAuditQuery::new(&format!(">hba_mut\n{mut_seq}")))
+            .expect("audit hba mut");
+        let coh = check_report_coherence(&rep);
+        prop_assert!(coh.is_empty(), "coherence violations: {coh:?}");
+        prop_assert!(
+            !rep.issues
+                .iter()
+                .any(|i| i.code == AuditIssueCode::TruncatedGlobularDomain),
+            "WT + 1 conservative mut at pos0={mut_pos0} must NEVER flip TRUNCATED_GLOBULAR_DOMAIN: {:?}",
+            rep.issues
+        );
+        prop_assert!(
+            rep.chains[0]
+                .domains
+                .iter()
+                .any(|d| d.label.contains("PF00042") && d.span.len() >= 105),
+            "full-length PF00042 sibling must win over partial fragment: {:?}",
+            rep.chains[0].domains
+        );
+    }
+
+    /// Proptest #7 (`P2-1`, `INV-4`): Domainless 0-3D periodic synthetic tandem repeats (`(GGGGS)n`,
+    /// `(GS)n`, `(EAAAK)n`, and random `2..=6 aa` units) always emit `Warning: LOW_COMPLEXITY_HOMOPOLYMER`
+    /// with `protein_sol_score == None` and `0` coherence violations, while non-periodic globular
+    /// controls never false-positive.
+    #[test]
+    fn proptest_p2_1_domainless_periodic_repeats_warn_without_globular_fp(
+        mode in 0u8..4,
+        reps in 6usize..=16,
+        unit_len in 2usize..=6,
+        seed in 0u8..32,
+    ) {
+        let f = non_elk_fixture();
+        let unit: String = match mode {
+            0 => "GGGGS".to_owned(),
+            1 => "GS".to_owned(),
+            2 => "EAAAK".to_owned(),
+            _ => {
+                // Random 2..=6 aa repeat from distinct non-homopolymer alphabet (excluding C/Q/W/Y/F)
+                const ALPHA: &[u8] = b"GSAELKVT";
+                let mut u = String::with_capacity(unit_len);
+                for k in 0..unit_len {
+                    let ch = ALPHA[(usize::from(seed) + k * 3) % ALPHA.len()] as char;
+                    u.push(ch);
+                }
+                u
+            }
+        };
+        let min_reps = 24usize.div_ceil(unit.len()).max(reps);
+        let seq = format!("M{}", unit.repeat(min_reps));
+        let rep = f
+            .service
+            .audit_construct(&ConstructAuditQuery::new(&format!(">syn_rep\n{seq}")))
+            .expect("audit periodic repeat");
+        let coh = check_report_coherence(&rep);
+        prop_assert!(coh.is_empty(), "coherence violations: {coh:?}");
+        prop_assert_ne!(
+            rep.status,
+            ConstructPreFlightStatus::Pass,
+            "domainless periodic repeat '{}'x{} must not silently PASS",
+            unit,
+            min_reps
+        );
+        prop_assert!(
+            rep.issues.iter().any(|i| {
+                i.code == AuditIssueCode::LowComplexityHomopolymer
+                    && i.severity == AuditIssueSeverity::Warning
+            }),
+            "expected Warning LOW_COMPLEXITY_HOMOPOLYMER for '{unit}'x{min_reps}, got {:?}",
+            rep.issues
+        );
+        prop_assert!(
+            rep.chains[0].protein_sol_score.is_none(),
+            "domainless periodic repeat must abstain from Protein-Sol"
+        );
+        prop_assert!(
+            rep.checks
+                .skipped
+                .iter()
+                .any(|s| s.code == AuditSkippedCode::CytosolicExpressionSolubilitySkipped),
+            "expected CytosolicExpressionSolubilitySkipped for '{unit}'x{min_reps}"
+        );
+
+        // Non-periodic globular control must NEVER false-positive LOW_COMPLEXITY_HOMOPOLYMER
+        let glob_rep = fixture()
+            .service
+            .audit_construct(&ConstructAuditQuery::new(&format!(">wt\n{}", fixture().wt_seq)))
+            .expect("globular control");
+        prop_assert!(
+            !glob_rep
+                .issues
+                .iter()
+                .any(|i| i.code == AuditIssueCode::LowComplexityHomopolymer),
+            "globular control must never emit LOW_COMPLEXITY_HOMOPOLYMER"
+        );
+    }
+}

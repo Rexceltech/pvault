@@ -1929,7 +1929,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 cleavage_opts,
             ),
             intent,
-            has_signal_peptide: active_crop.signal_peptide_cleavage_pos.is_some(),
+            has_signal_peptide: has_sp,
             collect_raw_tail: active_crop.crop_applied
                 && intent != ConstructCompartmentIntent::Membrane
                 && !active_crop.has_any_transmembrane_span(),
@@ -1957,7 +1957,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             seq_len,
             DomainCompleteness::NotApplicable,
         );
-        let step = evaluate_single_admitted_domain(dom, &shared, &mut acc);
+        let no_reader: Option<
+            &pvault_storage::p3d::StructureVaultReader<pvault_storage::backend::LocalMmapStorage>,
+        > = None;
+        let step = evaluate_single_admitted_domain(no_reader, dom, &shared, &mut acc);
         let surface_audit = std::mem::take(&mut acc.surf_acc)
             .finalize_with_single_meta(step.single_meta.as_ref().map(|(a, c)| (a.as_ref(), *c)));
         Chain3dSurfaceAndContacts {
@@ -3159,7 +3162,105 @@ fn record_domain_cys_and_disulfides(
         ));
 }
 
-fn evaluate_single_admitted_domain<'evo>(
+/// Closed 1-byte verdict for the mature proteolytically processed experimental PDB exemption
+/// (`INV-2`, e.g., Human Insulin `1BEN_A` 21 aa / `1BEN_B` 30 aa vs. `PF00049` preproinsulin
+/// `p50 = 63 aa`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MaturePdbExemptionVerdict {
+    NotEligible = 1,
+    ExemptPrecursorPfam = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<MaturePdbExemptionVerdict>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MaturePdbExemptionVerdict>>() == 1);
+
+const MATURE_PDB_EXEMPT_MIN_ALIGNED_PAIRS: usize = 15;
+const MATURE_PDB_EXEMPT_MIN_PCT: usize = 95;
+
+fn is_unsliced_experimental_p3d_chain<S: VaultStorage>(
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
+    p3d: &PrecomputedCluster3d,
+) -> bool {
+    let atoms_len = p3d.atoms0.len();
+    if atoms_len == 0 {
+        return false;
+    }
+    if let Some(reader) = p3d_reader {
+        let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+            p3d.resolved_3d.source;
+        return reader
+            .index_view()
+            .chain_entry(chain_id)
+            .is_some_and(|e| usize::from(e.span_len) == atoms_len);
+    }
+    // Standalone test fallback without StructureVaultReader: verify `span.len` matches `atoms0.len()`
+    // (never rejecting `span.start > 0`, which is the SIFTS/UniProtKB precursor offset on mature chains).
+    p3d.resolved_3d
+        .span
+        .is_none_or(|sp| usize::from(sp.len_u16()) == atoms_len)
+}
+
+fn experimental_pdb_polymer_len(p3d: &PrecomputedCluster3d) -> usize {
+    let internal_gaps: usize = pvault_core::types::canonicalize_polymer_gap_runs(
+        &p3d.resolved_3d.ensemble.state0.gap_runs,
+        p3d.atoms0.len(),
+    )
+    .iter()
+    .map(|g| usize::from(g.missing_residues))
+    .sum();
+    p3d.atoms0
+        .len()
+        .saturating_add(internal_gaps)
+        .saturating_add(usize::from(p3d.resolved_3d.seqres_n_lead))
+        .saturating_add(usize::from(p3d.resolved_3d.seqres_c_tail))
+}
+
+/// Evaluates all 6 strict `INV-2` criteria for exempting precursor-Pfam `TruncatedPdom` on an
+/// intact, unsliced, mature proteolytically processed experimental PDB polymer chain.
+pub(crate) fn evaluate_mature_experimental_pdb_pdom_exemption<S: VaultStorage>(
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
+    p3d: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    win_slice: &[Residue],
+    current_completeness: DomainCompleteness,
+    window_completeness: DomainCompleteness,
+) -> MaturePdbExemptionVerdict {
+    let DomainCompleteness::TruncatedPdom { family_p50_aa, .. } = current_completeness else {
+        return MaturePdbExemptionVerdict::NotEligible;
+    };
+    if window_completeness.is_truncated()
+        || win_slice.is_empty()
+        || p3d.resolved_3d.structure_source != Some(StructureSource::WwPdb)
+        || !is_unsliced_experimental_p3d_chain(p3d_reader, p3d)
+    {
+        return MaturePdbExemptionVerdict::NotEligible;
+    }
+    let pdb_polymer_len = experimental_pdb_polymer_len(p3d);
+    if pdb_polymer_len == 0 || pdb_polymer_len >= usize::from(family_p50_aa) {
+        return MaturePdbExemptionVerdict::NotEligible;
+    }
+    let active_res = p3d.active_3d_residues();
+    if active_res.len() != p3d.atoms0.len() {
+        return MaturePdbExemptionVerdict::NotEligible;
+    }
+    let cov = proj.projected_identity_and_coverage(active_res, win_slice, 0);
+    let qualifies = cov.aligned_pairs >= MATURE_PDB_EXEMPT_MIN_ALIGNED_PAIRS
+        && cov.exact_matches.saturating_mul(100)
+            >= cov.aligned_pairs.saturating_mul(MATURE_PDB_EXEMPT_MIN_PCT)
+        && cov.aligned_pairs.saturating_mul(100)
+            >= win_slice.len().saturating_mul(MATURE_PDB_EXEMPT_MIN_PCT)
+        && cov.aligned_pairs.saturating_mul(100)
+            >= pdb_polymer_len.saturating_mul(MATURE_PDB_EXEMPT_MIN_PCT);
+    if qualifies {
+        MaturePdbExemptionVerdict::ExemptPrecursorPfam
+    } else {
+        MaturePdbExemptionVerdict::NotEligible
+    }
+}
+
+fn evaluate_single_admitted_domain<'evo, S: VaultStorage>(
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     mut dom: AdmittedDomainTemplate<'evo>,
     shared: &UnifiedWindowEvalShared<'_>,
     acc: &mut Domain3dEvalAccumulators,
@@ -3188,7 +3289,20 @@ fn evaluate_single_admitted_domain<'evo>(
         win_slice,
         suppress_template_fallback,
     );
-    acc.domain_completeness = merge_domain_completeness(acc.domain_completeness, win_comp);
+    if !shared.is_composite_windows
+        && evaluate_mature_experimental_pdb_pdom_exemption(
+            p3d_reader,
+            p3d,
+            &dom.proj,
+            win_slice,
+            acc.domain_completeness,
+            win_comp,
+        ) == MaturePdbExemptionVerdict::ExemptPrecursorPfam
+    {
+        acc.domain_completeness = DomainCompleteness::Complete;
+    } else {
+        acc.domain_completeness = merge_domain_completeness(acc.domain_completeness, win_comp);
+    }
     let win_surf = dom.proj.project_surface_summary(hse.summary, win_slice);
     let single_meta = dom
         .from_primary_spine
@@ -3645,6 +3759,39 @@ fn assemble_unified_structural_model<S: VaultStorage>(
     }
 }
 
+fn build_unified_window_eval_shared<'a>(
+    inp: &'a UnifiedDomain3dEvalInput<'a>,
+    construct_residues: &'a [Residue],
+    full_topo_mask: &'a [bool],
+    full_dipole_mask: &'a [bool],
+    full_sp_tm_mask: &'a [bool],
+    is_composite_windows: bool,
+) -> UnifiedWindowEvalShared<'a> {
+    UnifiedWindowEvalShared {
+        construct_residues,
+        spine: inp.spine,
+        full_topo_mask,
+        full_dipole_mask,
+        full_sp_tm_mask,
+        labeled_domains: inp.labeled_domains,
+        pdom_bounds: inp.pdom.bounds_presence,
+        is_composite_windows,
+        bounds: resolve_chain_span_bounds_from_stage1(
+            inp.construct_slice,
+            inp.cargo_cleavage_profile,
+            inp.active_crop,
+            inp.intent,
+            inp.cleavage_opts,
+        ),
+        intent: inp.intent,
+        has_signal_peptide: inp.has_signal_peptide,
+        collect_raw_tail: inp.active_crop.crop_applied
+            && inp.intent != ConstructCompartmentIntent::Membrane
+            && !inp.active_crop.has_any_transmembrane_span(),
+        single_track_fold_authority: inp.single_track_fold_authority,
+    }
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// **Stage 3.3**: Unified `0..=N` 3D surface, holo-cofactor, cysteine redox, and PROSS/SERp
     /// rescue evaluator replacing both single-template and `composite_3d.rs` pathways
@@ -3672,30 +3819,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let (full_sp_tm_mask, _) = inp
             .active_crop
             .build_surface_and_dipole_exclusion_masks(construct_len);
-        let is_composite_windows = admitted.len() >= 2;
-        let shared = UnifiedWindowEvalShared {
+        let shared = build_unified_window_eval_shared(
+            inp,
             construct_residues,
-            spine: inp.spine,
-            full_topo_mask: &full_topo_mask,
-            full_dipole_mask: &full_dipole_mask,
-            full_sp_tm_mask: &full_sp_tm_mask,
-            labeled_domains: inp.labeled_domains,
-            pdom_bounds: inp.pdom.bounds_presence,
-            is_composite_windows,
-            bounds: resolve_chain_span_bounds_from_stage1(
-                inp.construct_slice,
-                inp.cargo_cleavage_profile,
-                inp.active_crop,
-                inp.intent,
-                inp.cleavage_opts,
-            ),
-            intent: inp.intent,
-            has_signal_peptide: inp.has_signal_peptide,
-            collect_raw_tail: inp.active_crop.crop_applied
-                && inp.intent != ConstructCompartmentIntent::Membrane
-                && !inp.active_crop.has_any_transmembrane_span(),
-            single_track_fold_authority: inp.single_track_fold_authority,
-        };
+            &full_topo_mask,
+            &full_dipole_mask,
+            &full_sp_tm_mask,
+            admitted.len() >= 2,
+        );
 
         let mut acc = Domain3dEvalAccumulators::for_spine(
             inp.spine,
@@ -3708,7 +3839,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             Vec::with_capacity(admitted.len());
         let mut single_meta: Option<(Arc<PrecomputedCluster3d>, Option<u8>)> = None;
         for dom in admitted.into_iter().filter(|d| d.surface_eligible) {
-            let step = evaluate_single_admitted_domain(dom, &shared, &mut acc);
+            let step = evaluate_single_admitted_domain(
+                self.structure_vault().map(Arc::as_ref),
+                dom,
+                &shared,
+                &mut acc,
+            );
             if single_meta.is_none() {
                 single_meta = step.single_meta;
             }
@@ -3744,19 +3880,270 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             mpnn_cache,
         );
         let domains: Vec<ProjectedDomain3d> = evaluated_pairs.into_iter().map(|(d, _)| d).collect();
+        let structural_model = assemble_unified_structural_model(
+            self.structure_vault().map(Arc::as_ref),
+            inp,
+            is_single_spine,
+            domains,
+            surface_audit,
+            acc,
+            mpnn_cache,
+        );
         UnifiedDomain3dOutcome {
-            structural_model: assemble_unified_structural_model(
-                self.structure_vault().map(std::sync::Arc::as_ref),
-                inp,
-                is_single_spine,
-                domains,
-                surface_audit,
-                acc,
-                mpnn_cache,
-            ),
+            structural_model,
             pross_outcome,
             serp_outcome,
             rescue_meta,
         }
+    }
+}
+
+#[cfg(test)]
+mod p1_3_mature_pdb_exemption_tests {
+    use super::*;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_core::types::{
+        CanonicalSpan0, ExperimentalResolution, PolymerGapRun, StructureSource, TaxId,
+    };
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::sync::Arc;
+
+    fn parse_res(s: &str) -> Vec<Residue> {
+        s.bytes().filter_map(Residue::from_ascii).collect()
+    }
+
+    fn build_p3d_with_chain(
+        acc: &str,
+        seq: &str,
+        span_start: u16,
+        source: StructureSource,
+        gap_runs: Vec<PolymerGapRun>,
+        seqres_n_lead: u16,
+        seqres_c_tail: u16,
+    ) -> (
+        tempfile::TempDir,
+        Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+        PrecomputedCluster3d,
+    ) {
+        let res = parse_res(seq);
+        let pi = std::f32::consts::PI;
+        let angles = vec![(-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi); res.len()];
+        let atoms = synthesize_ideal_backbone(&res, &angles);
+        let mut frame =
+            AnchoredTorsionFrame::from_cartesian(&res, &atoms, None).expect("valid torsion frame");
+        frame.quality_q = vec![20; res.len()];
+        frame.gap_runs = gap_runs;
+        let len_u16 = u16::try_from(res.len()).expect("len u16");
+        let span = CanonicalSpan0::from_raw(span_start, len_u16).expect("span");
+        let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+        let mut w = StructureVaultWriter::new();
+        w.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: Some("P01308".to_owned()),
+            description: "Mature processed experimental chain".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: res.clone(),
+            span,
+            resolution: ExperimentalResolution::from_angstroms(1.4),
+            source,
+            col0_quality_q: 20,
+            col1_worst_quality_q: 20,
+            states_3di: states_3di.clone(),
+            state0_frame: frame.clone(),
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add chain");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mature.p3d");
+        w.finish(&path).expect("finish p3d");
+        let reader = Arc::new(
+            StructureVaultReader::open(LocalP3dMmapStorage::open(&path).expect("open mmap"))
+                .expect("open reader"),
+        );
+        let resolved = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+            source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+                chain_id: pvault_core::types::P3dChainId::new(0).expect("cid"),
+            },
+            structure_source: Some(source),
+            license: None,
+            chain_residues: res.clone(),
+            ensemble: pvault_storage::p3d::StoredEnsemble3D {
+                state0: frame,
+                variant_deltas: Vec::new(),
+            },
+            states_3di: Some(states_3di),
+            span: Some(span),
+            full_chain_len: Some(len_u16),
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+            ref_segments: Vec::new(),
+            seqres_n_lead,
+            seqres_c_tail,
+            mean_plddt: None,
+            mean_b_factor: Some(20.0),
+            resolution_angstroms: Some(1.4),
+            primary_accession: Some(acc.to_owned()),
+            secondary_accession: Some("P01308".to_owned()),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        };
+        let p3d = PrecomputedCluster3d {
+            rep_residues: res,
+            resolved_3d: resolved,
+            atoms0: atoms,
+        };
+        (dir, reader, p3d)
+    }
+
+    #[test]
+    fn mature_pdb_exempts_unsliced_1ben_a_and_b_with_nonzero_sifts_span_start() {
+        const INS_A: &str = "GIVEQCCTSICSLYQLENYCN";
+        const INS_B: &str = "FVNQHLCGSHLVEALYLVCGERGFFYTPKT";
+        let trunc_pdom = DomainCompleteness::TruncatedPdom {
+            mapped_aa: 20,
+            family_p10_aa: 30,
+            family_p50_aa: 63,
+        };
+        for (acc, seq, sifts_start) in [("1BEN_A", INS_A, 89u16), ("1BEN_B", INS_B, 24u16)] {
+            let (_dir, reader, p3d) = build_p3d_with_chain(
+                acc,
+                seq,
+                sifts_start,
+                StructureSource::WwPdb,
+                Vec::new(),
+                0,
+                0,
+            );
+            let q = parse_res(seq);
+            let proj = AtomConstructProjection::build(&p3d, &q);
+            assert_eq!(
+                evaluate_mature_experimental_pdb_pdom_exemption(
+                    Some(reader.as_ref()),
+                    &p3d,
+                    &proj,
+                    &q,
+                    trunc_pdom,
+                    DomainCompleteness::Complete,
+                ),
+                MaturePdbExemptionVerdict::ExemptPrecursorPfam,
+                "{acc} (span.start={sifts_start}) must exempt precursor-Pfam TruncatedPdom"
+            );
+        }
+    }
+
+    #[test]
+    fn mature_pdb_rejects_subsliced_window_afdb_low_id_interior_del_and_long_polymer() {
+        const INS_B: &str = "FVNQHLCGSHLVEALYLVCGERGFFYTPKT";
+        let trunc_pdom = DomainCompleteness::TruncatedPdom {
+            mapped_aa: 27,
+            family_p10_aa: 30,
+            family_p50_aa: 63,
+        };
+        let (_dir, reader, mut p3d) = build_p3d_with_chain(
+            "1BEN_B",
+            INS_B,
+            24,
+            StructureSource::WwPdb,
+            Vec::new(),
+            0,
+            0,
+        );
+        let q = parse_res(INS_B);
+        let proj = AtomConstructProjection::build(&p3d, &q);
+
+        // 1. Sub-sliced .p3d window (atoms0.len() < chain_entry.span_len) MUST reject
+        let sliced_q = &q[2..26];
+        let mut sliced_p3d = Arc::try_unwrap(clone_p3d_for_test(&p3d))
+            .ok()
+            .expect("unique test clone");
+        sliced_p3d.atoms0.truncate(24);
+        sliced_p3d.resolved_3d.chain_residues.truncate(24);
+        sliced_p3d.rep_residues.truncate(24);
+        let sliced_proj = AtomConstructProjection::build(&sliced_p3d, sliced_q);
+        assert_eq!(
+            evaluate_mature_experimental_pdb_pdom_exemption(
+                Some(reader.as_ref()),
+                &sliced_p3d,
+                &sliced_proj,
+                sliced_q,
+                trunc_pdom,
+                DomainCompleteness::Complete,
+            ),
+            MaturePdbExemptionVerdict::NotEligible,
+            "sub-sliced .p3d window must NEVER qualify for mature PDB exemption"
+        );
+
+        // 2. AFDB source MUST reject
+        let (_dir_af, reader_af, p3d_af) = build_p3d_with_chain(
+            "AF-P01308-F1",
+            INS_B,
+            24,
+            StructureSource::AfdbSwissProt,
+            Vec::new(),
+            0,
+            0,
+        );
+        let proj_af = AtomConstructProjection::build(&p3d_af, &q);
+        assert_eq!(
+            evaluate_mature_experimental_pdb_pdom_exemption(
+                Some(reader_af.as_ref()),
+                &p3d_af,
+                &proj_af,
+                &q,
+                trunc_pdom,
+                DomainCompleteness::Complete,
+            ),
+            MaturePdbExemptionVerdict::NotEligible
+        );
+
+        // 3. Window InteriorSseDeletion MUST reject
+        assert_eq!(
+            evaluate_mature_experimental_pdb_pdom_exemption(
+                Some(reader.as_ref()),
+                &p3d,
+                &proj,
+                &q,
+                trunc_pdom,
+                DomainCompleteness::InteriorSseDeletion {
+                    deleted_ss_aa: 8,
+                    deleted_run_aa: 8,
+                },
+            ),
+            MaturePdbExemptionVerdict::NotEligible
+        );
+
+        // 4. < 95% query identity (2 mismatches out of 30 = 93.3%) MUST reject
+        let mut q_mut = q.clone();
+        q_mut[5] = Residue::A;
+        q_mut[10] = Residue::A;
+        let proj_mut = AtomConstructProjection::build(&p3d, &q_mut);
+        assert_eq!(
+            evaluate_mature_experimental_pdb_pdom_exemption(
+                Some(reader.as_ref()),
+                &p3d,
+                &proj_mut,
+                &q_mut,
+                trunc_pdom,
+                DomainCompleteness::Complete,
+            ),
+            MaturePdbExemptionVerdict::NotEligible
+        );
+
+        // 5. Real truncation (`pdb_polymer_len >= family_p50_aa` via seqres tail) MUST reject
+        p3d.resolved_3d.seqres_c_tail = 40;
+        assert_eq!(
+            evaluate_mature_experimental_pdb_pdom_exemption(
+                Some(reader.as_ref()),
+                &p3d,
+                &proj,
+                &q,
+                trunc_pdom,
+                DomainCompleteness::Complete,
+            ),
+            MaturePdbExemptionVerdict::NotEligible
+        );
     }
 }

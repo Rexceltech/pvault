@@ -8,10 +8,10 @@ use super::{
 };
 use crate::TagCassetteOutcome;
 use crate::chain_eval::{
-    ChainBiologyClass, ChainTopologyClass, ClassifiedNglycSite, ComplexStoichiometryKind,
-    CropDecision, ExperimentalNTermOverhangOutcome, LinkerEvalOutcome, NglycSiteRole,
-    OrganelleTargetingAbstention, OrganelleTargetingAudit, SequenceComplexityClass,
-    Structural3dRegime, StructuredLiabilityMotif,
+    COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL, ChainBiologyClass, ChainTopologyClass,
+    ClassifiedNglycSite, ComplexStoichiometryKind, CropDecision, ExperimentalNTermOverhangOutcome,
+    LinkerEvalOutcome, NglycSiteRole, OrganelleTargetingAbstention, OrganelleTargetingAudit,
+    SequenceComplexityClass, Structural3dRegime, StructuredLiabilityMotif,
 };
 use crate::crop_3d::crop_decision_variant_span;
 use crate::dto::{
@@ -579,6 +579,39 @@ fn classify_hydrophobic_linker_origin(
     }
 }
 
+/// Closed 1-byte severity authority for protease-bearing inter-domain linkers (`AUDIT-KI-04`
+/// Part 1). Because `pvault-core` never stamps `protease_liability` onto
+/// `LinkerClass::NaturalInterdomain`, `COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL` stamped by
+/// Stage 4 (`chain_eval::mod`) is the sole authoritative signal that a non-G/S inter-domain
+/// junction joins distinct composite parent genes/templates.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+enum ProteaseLinkerOrigin {
+    NaturalSingleTemplate = 1,
+    EngineeredOrCompositeChimera = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ProteaseLinkerOrigin>() == 1);
+
+impl ProteaseLinkerOrigin {
+    #[inline]
+    fn classify(linker_class: LinkerClass, protease_liability: &str) -> Self {
+        match linker_class {
+            LinkerClass::NaturalInterdomain => {
+                if protease_liability == COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL {
+                    Self::EngineeredOrCompositeChimera
+                } else {
+                    Self::NaturalSingleTemplate
+                }
+            }
+            LinkerClass::FlexibleGs
+            | LinkerClass::RigidHelicalEaaak
+            | LinkerClass::RigidProlinePapap
+            | LinkerClass::HydrophobicCollapseRisk => Self::EngineeredOrCompositeChimera,
+        }
+    }
+}
+
 fn append_single_linker_diagnostic(
     chain: &ChainViabilityDto,
     lnk: &pvault_core::biophysics::InterDomainLinkerAuditDto,
@@ -606,18 +639,24 @@ fn append_single_linker_diagnostic(
             ),
         );
     } else if let Some(ref prot) = lnk.protease_liability {
-        let (sev, rem) = match lnk.linker_class {
-            LinkerClass::NaturalInterdomain => (
+        let (sev, rem) = match ProteaseLinkerOrigin::classify(lnk.linker_class, prot) {
+            ProteaseLinkerOrigin::NaturalSingleTemplate => (
                 AuditIssueSeverity::Info,
                 "Add protease inhibitors during lysis if limited proteolysis is observed at this natural inter-domain linker.",
             ),
-            LinkerClass::FlexibleGs
-            | LinkerClass::RigidHelicalEaaak
-            | LinkerClass::RigidProlinePapap
-            | LinkerClass::HydrophobicCollapseRisk => (
-                AuditIssueSeverity::Warning,
-                "Replace dibasic/protease-sensitive synthetic linker motif with a neutral (GGGGS)n or (EAAAK)n spacer.",
-            ),
+            ProteaseLinkerOrigin::EngineeredOrCompositeChimera => {
+                if lnk.linker_class == LinkerClass::NaturalInterdomain {
+                    (
+                        AuditIssueSeverity::Warning,
+                        "Replace the dibasic Furin-sensitive junction motif (R-x-[RK]-R-{P}) with a neutral (GGGGS)n or (EAAAK)n spacer, or mutate the P1 Arg before secreted expression.",
+                    )
+                } else {
+                    (
+                        AuditIssueSeverity::Warning,
+                        "Replace dibasic/protease-sensitive synthetic linker motif with a neutral (GGGGS)n or (EAAAK)n spacer.",
+                    )
+                }
+            }
         };
         out.emit_issue(
             AuditIssueDto::for_chain(
@@ -1076,19 +1115,53 @@ fn intent_safe_boundary_action_span(
     }
 }
 
+/// Disjoint presentation classification for `SequenceComplexityClass::LowComplexity`.
+///
+/// Partitions strictly at `shannon_entropy_milli_bits <= 500` vs `> 500` because
+/// `classify_sequence_complexity` (`biology.rs`) rounds `h in [0.4995, 0.5000)` to `Some(500)`,
+/// while Stage 4's domainless periodic tandem-repeat promotion (`P2-1`) strictly clamps its
+/// `milli_bits` payload to `>= 501`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum LowComplexityPresentation {
+    CysHomopolymerBound,
+    LowEntropyHomopolymer { bits: f32 },
+    DomainlessPeriodicTandemRepeat { bits: f32 },
+}
+
+impl LowComplexityPresentation {
+    #[inline]
+    fn from_complexity(complexity: SequenceComplexityClass) -> Option<Self> {
+        let SequenceComplexityClass::LowComplexity {
+            shannon_entropy_milli_bits,
+        } = complexity
+        else {
+            return None;
+        };
+        Some(match shannon_entropy_milli_bits {
+            None => Self::CysHomopolymerBound,
+            Some(milli) if milli <= 500 => Self::LowEntropyHomopolymer {
+                bits: f32::from(milli) / 1000.0,
+            },
+            Some(milli) => Self::DomainlessPeriodicTandemRepeat {
+                bits: f32::from(milli) / 1000.0,
+            },
+        })
+    }
+}
+
 fn format_low_complexity_boundary_cap_skip_reason(
-    shannon_entropy_milli_bits: Option<u16>,
+    presentation: LowComplexityPresentation,
 ) -> String {
     let floor = pvault_core::biophysics::SEG_APPLICABILITY_MIN_ENTROPY_BITS;
-    match shannon_entropy_milli_bits {
-        Some(milli) => {
-            let bits = f32::from(milli) / 1000.0;
-            format!(
-                "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits < {floor:.2} bits applicability floor); 1D terminal boundary cap check skipped."
-            )
-        }
-        None => format!(
+    match presentation {
+        LowComplexityPresentation::LowEntropyHomopolymer { bits } => format!(
+            "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits < {floor:.2} bits applicability floor); 1D terminal boundary cap check skipped."
+        ),
+        LowComplexityPresentation::CysHomopolymerBound => format!(
             "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy upper bound H < {floor:.2} bits from Cys homopolymer composition); 1D terminal boundary cap check skipped."
+        ),
+        LowComplexityPresentation::DomainlessPeriodicTandemRepeat { bits } => format!(
+            "Domainless periodic synthetic tandem-repeat composition (no resolved domains or 3D template; Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits); 1D terminal boundary cap check skipped."
         ),
     }
 }
@@ -1168,14 +1241,11 @@ pub(crate) fn append_chain_boundary_cap_diagnostic(
                 span.end_1based(),
             ),
         );
-    } else if let SequenceComplexityClass::LowComplexity {
-        shannon_entropy_milli_bits,
-    } = biology.complexity
-    {
+    } else if let Some(low_cx) = LowComplexityPresentation::from_complexity(biology.complexity) {
         out.emit_skipped_chain(
             chain.chain_id,
             AuditSkippedCode::TerminalBoundaryCapSkipped,
-            format_low_complexity_boundary_cap_skip_reason(shannon_entropy_milli_bits),
+            format_low_complexity_boundary_cap_skip_reason(low_cx),
         );
     } else if cap.has_cap_defect() {
         // INV-D1-CLI-CASSETTE-8: when auditing the auto-cropper's own recommended core slice,
@@ -2134,38 +2204,59 @@ fn append_low_complexity_homopolymer_diagnostic(
 ) -> bool {
     let floor = pvault_core::biophysics::SEG_APPLICABILITY_MIN_ENTROPY_BITS;
     let aromatic_span = one_d_ctx.tract_hazards.aromatic_run_span;
-    if let SequenceComplexityClass::LowComplexity {
-        shannon_entropy_milli_bits,
-    } = complexity
-    {
+    if let Some(low_cx) = LowComplexityPresentation::from_complexity(complexity) {
         let is_aromatic = aromatic_span.is_some() || is_high_aromatic_molar_absorptivity(chain);
-        let entropy_clause = match shannon_entropy_milli_bits {
-            Some(milli) => {
-                let bits = f32::from(milli) / 1000.0;
-                format!(
-                    "Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits < {floor:.2} bits"
-                )
+        let (msg, rem) = match low_cx {
+            LowComplexityPresentation::DomainlessPeriodicTandemRepeat { bits } => {
+                if is_aromatic {
+                    (
+                        format!(
+                            "Domainless periodic aromatic tandem-repeat sequence detected (no resolved Pfam/DOMAK domains or 3D structural template; Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits; GRAVY = {:+.2}): aromatic tandem repeats drive severe π-stacking aggregation and insolubility.",
+                            chain.gravy.unwrap_or(0.0)
+                        ),
+                        "Replace or interrupt the aromatic tandem-repeat tract before recombinant expression.",
+                    )
+                } else {
+                    (
+                        format!(
+                            "Domainless periodic synthetic tandem-repeat sequence detected (no resolved Pfam/DOMAK domains or 3D structural template; Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits; {} aa): low-complexity engineered linker or repeat tract without a folded globular domain.",
+                            chain.seq_len
+                        ),
+                        "Verify that this sequence is an intentional standalone synthetic linker/repeat tract or attach a folded globular target domain before expression.",
+                    )
+                }
             }
-            None => format!(
-                "Wootton–Federhen 20-AA Shannon entropy upper bound H < {floor:.2} bits from Cys-dominated homopolymer composition"
-            ),
-        };
-        let (msg, rem) = if is_aromatic {
-            (
-                format!(
-                    "Extreme low-complexity aromatic homopolymer detected ({entropy_clause}; GRAVY = {:+.2}): poly-Trp/Tyr/Phe repeats drive severe π-stacking aggregation and insolubility despite negative Kyte–Doolittle GRAVY.",
-                    chain.gravy.unwrap_or(0.0)
-                ),
-                "Replace or interrupt the extreme aromatic homopolymer tract before recombinant expression; Kyte–Doolittle GRAVY underestimates aromatic insolubility.",
-            )
-        } else {
-            (
-                format!(
-                    "Extreme low-complexity/homopolymer composition detected ({entropy_clause}; {} aa): non-globular repeat sequence with severe synthesis, misfolding, or precipitation risk.",
-                    chain.seq_len
-                ),
-                "Verify the input sequence is a genuine target polypeptide rather than a synthetic homopolymer or degenerate repeat tract before expression.",
-            )
+            LowComplexityPresentation::LowEntropyHomopolymer { .. }
+            | LowComplexityPresentation::CysHomopolymerBound => {
+                let entropy_clause = match low_cx {
+                    LowComplexityPresentation::LowEntropyHomopolymer { bits } => format!(
+                        "Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits < {floor:.2} bits"
+                    ),
+                    LowComplexityPresentation::CysHomopolymerBound => format!(
+                        "Wootton–Federhen 20-AA Shannon entropy upper bound H < {floor:.2} bits from Cys-dominated homopolymer composition"
+                    ),
+                    LowComplexityPresentation::DomainlessPeriodicTandemRepeat { .. } => {
+                        unreachable!()
+                    }
+                };
+                if is_aromatic {
+                    (
+                        format!(
+                            "Extreme low-complexity aromatic homopolymer detected ({entropy_clause}; GRAVY = {:+.2}): poly-Trp/Tyr/Phe repeats drive severe π-stacking aggregation and insolubility despite negative Kyte–Doolittle GRAVY.",
+                            chain.gravy.unwrap_or(0.0)
+                        ),
+                        "Replace or interrupt the extreme aromatic homopolymer tract before recombinant expression; Kyte–Doolittle GRAVY underestimates aromatic insolubility.",
+                    )
+                } else {
+                    (
+                        format!(
+                            "Extreme low-complexity/homopolymer composition detected ({entropy_clause}; {} aa): non-globular repeat sequence with severe synthesis, misfolding, or precipitation risk.",
+                            chain.seq_len
+                        ),
+                        "Verify the input sequence is a genuine target polypeptide rather than a synthetic homopolymer or degenerate repeat tract before expression.",
+                    )
+                }
+            }
         };
         out.emit_issue(
             AuditIssueDto::for_chain(
@@ -2603,7 +2694,7 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
         append_cytosolic_protein_sol_diagnostics(
             slice.chain,
             slice.policy,
-            slice.biology.topology,
+            slice.biology,
             slice.crop_decision,
             slice.one_d_ctx.protein_sol_outcome,
             out,
@@ -2670,7 +2761,7 @@ fn append_poly_gln_amyloid_diagnostic(
 fn cytosolic_protein_sol_skip_reason(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
-    topology: ChainTopologyClass,
+    biology: ChainBiologyClass,
     crop_decision: &CropDecision,
     protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
 ) -> Option<String> {
@@ -2679,6 +2770,7 @@ fn cytosolic_protein_sol_skip_reason(
     };
 
     let intent = policy.intent;
+    let topology = biology.topology;
     if intent != ConstructCompartmentIntent::Cytosolic {
         return Some(format!(
             "Expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol (Hebditch et al., 2017) solubility prediction skipped.",
@@ -2699,6 +2791,19 @@ fn cytosolic_protein_sol_skip_reason(
             "Outer-membrane β-barrel topology is outside the E. coli soluble cytoplasmic applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped."
                 .to_owned(),
         );
+    }
+    if let Some(low_cx) = LowComplexityPresentation::from_complexity(biology.complexity) {
+        return Some(match low_cx {
+            LowComplexityPresentation::DomainlessPeriodicTandemRepeat { bits } => format!(
+                "Domainless periodic synthetic tandem-repeat composition (no resolved domains or 3D template; Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits) is outside the E. coli soluble globular applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped."
+            ),
+            LowComplexityPresentation::LowEntropyHomopolymer { bits } => format!(
+                "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits < {SEG_APPLICABILITY_MIN_ENTROPY_BITS:.2} bits applicability floor); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
+            ),
+            LowComplexityPresentation::CysHomopolymerBound => format!(
+                "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy upper bound H < {SEG_APPLICABILITY_MIN_ENTROPY_BITS:.2} bits from Cys-dominated homopolymer composition); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
+            ),
+        });
     }
     match protein_sol_outcome {
         Some(ProteinSolEvalOutcome::SkippedLowComplexity {
@@ -2742,7 +2847,7 @@ fn cytosolic_protein_sol_skip_reason(
 fn append_cytosolic_protein_sol_diagnostics(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
-    topology: ChainTopologyClass,
+    biology: ChainBiologyClass,
     crop_decision: &CropDecision,
     protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
     out: &mut DiagnosticSink,
@@ -2753,7 +2858,7 @@ fn append_cytosolic_protein_sol_diagnostics(
     if let Some(skip_msg) = cytosolic_protein_sol_skip_reason(
         chain,
         policy,
-        topology,
+        biology,
         crop_decision,
         protein_sol_outcome,
     ) {
@@ -3308,6 +3413,79 @@ pub(crate) fn append_secreted_nglyc_diagnostics(
                     nglyc_sites.len()
                 ),
                 out,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave2_presentation_and_origin_tests {
+    use super::*;
+
+    #[test]
+    fn low_complexity_presentation_partitions_disjointly_at_500_milli_bits() {
+        assert_eq!(
+            LowComplexityPresentation::from_complexity(SequenceComplexityClass::Normal),
+            None
+        );
+        assert_eq!(
+            LowComplexityPresentation::from_complexity(SequenceComplexityClass::LowComplexity {
+                shannon_entropy_milli_bits: None,
+            }),
+            Some(LowComplexityPresentation::CysHomopolymerBound)
+        );
+        // `biology.rs` rounds H in [0.4995, 0.5000) to Some(500) -> MUST stay LowEntropyHomopolymer
+        assert_eq!(
+            LowComplexityPresentation::from_complexity(SequenceComplexityClass::LowComplexity {
+                shannon_entropy_milli_bits: Some(500),
+            }),
+            Some(LowComplexityPresentation::LowEntropyHomopolymer { bits: 0.5 })
+        );
+        // Stage 4 periodic tandem repeat clamps strictly to >= 501 -> DomainlessPeriodicTandemRepeat
+        assert_eq!(
+            LowComplexityPresentation::from_complexity(SequenceComplexityClass::LowComplexity {
+                shannon_entropy_milli_bits: Some(501),
+            }),
+            Some(LowComplexityPresentation::DomainlessPeriodicTandemRepeat { bits: 0.501 })
+        );
+        let skip_500 = format_low_complexity_boundary_cap_skip_reason(
+            LowComplexityPresentation::LowEntropyHomopolymer { bits: 0.50 },
+        );
+        assert!(skip_500.contains("homopolymer"));
+        let skip_501 = format_low_complexity_boundary_cap_skip_reason(
+            LowComplexityPresentation::DomainlessPeriodicTandemRepeat { bits: 0.72 },
+        );
+        assert!(skip_501.contains("periodic synthetic tandem-repeat"));
+    }
+
+    #[test]
+    fn protease_linker_origin_single_authority_separates_natural_from_composite_chimera() {
+        assert_eq!(
+            ProteaseLinkerOrigin::classify(
+                LinkerClass::NaturalInterdomain,
+                COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL,
+            ),
+            ProteaseLinkerOrigin::EngineeredOrCompositeChimera
+        );
+        assert_eq!(
+            ProteaseLinkerOrigin::classify(
+                LinkerClass::NaturalInterdomain,
+                "Furin/PCSK endoprotease cleavage site (R-x-[RK]-R-{P})",
+            ),
+            ProteaseLinkerOrigin::NaturalSingleTemplate
+        );
+        for cls in [
+            LinkerClass::FlexibleGs,
+            LinkerClass::RigidHelicalEaaak,
+            LinkerClass::RigidProlinePapap,
+            LinkerClass::HydrophobicCollapseRisk,
+        ] {
+            assert_eq!(
+                ProteaseLinkerOrigin::classify(
+                    cls,
+                    "Furin/PCSK endoprotease cleavage site (R-x-[RK]-R-{P})"
+                ),
+                ProteaseLinkerOrigin::EngineeredOrCompositeChimera
             );
         }
     }

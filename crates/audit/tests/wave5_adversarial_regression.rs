@@ -876,3 +876,238 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
         "11 cytosolic + 1 secreted chain must emit MULTIMER_COMPARTMENT_CONFLICT at Error severity"
     );
 }
+
+const HBA_WT_142: &str = concat!(
+    "MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAHVDDMPN",
+    "ALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR"
+);
+const INS_PRECURSOR_110: &str = concat!(
+    "MALWMRLLPLLALLALWGPDPAAAFVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQ",
+    "PLALEGSLQKRGIVEQCCTSICSLYQLENYCN"
+);
+const INS_B_30: &str = "FVNQHLCGSHLVEALYLVCGERGFFYTPKT";
+const INS_A_21: &str = "GIVEQCCTSICSLYQLENYCN";
+const T4L_WT_164: &str = concat!(
+    "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITKDEAEKLFNQDVDAAVRGI",
+    "LRNAKLKPVYDSLDAVRRAALINMVFQMGETGVAGFTNSLRMLQQKRWDEAAVNLAKSRWYNQTPNRAKRVITTFRTG",
+    "TWDAYKNL"
+);
+
+fn build_wave2_canary_service(dir: &Path) -> VaultService<LocalMmapStorage> {
+    use pvault_core::types::{DatasetProvenance, ProvenancePreset, VaultEntityKind};
+
+    let primary_sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID HbaClust\nUniRef100_G8ZF31 {HBA_WT_142}\nUniRef100_A0A1234567 {HBA_WT_142}\nUniRef100_P69905 {HBA_WT_142}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID InsClust\nP01308 {INS_PRECURSOR_110}\n//\n\
+         {}{}{}",
+        build_deep_stockholm_cluster("T4L_FAM", "P00720", T4L_WT_164, &[]),
+        build_deep_stockholm_cluster("UBQ_FAM", "P0CG48", UBQ_MONOMER_76, &[]),
+        build_deep_stockholm_cluster("GFP_W2_FAM", "P42212", CANONICAL_GFP, &[]),
+    );
+    let mut pfam_sto = String::from("# STOCKHOLM 1.0\n#=GF ID Globin\n#=GF AC PF00042.27\n");
+    let part_aligned = format!(
+        "{}{}{}",
+        "-".repeat(21),
+        &HBA_WT_142[26..102],
+        "-".repeat(35)
+    );
+    let _ = writeln!(pfam_sto, "A0A1234567.1/27-102 {part_aligned}");
+    let _ = writeln!(pfam_sto, "P69905.2/6-137 {}", &HBA_WT_142[5..137]);
+    for i in 0..8usize {
+        let _ = writeln!(pfam_sto, "Q9HBA{i}.1/6-137 {}", &HBA_WT_142[5..137]);
+    }
+    pfam_sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID Insulin\n#=GF AC PF00049.25\n");
+    for i in 0..8usize {
+        let _ = writeln!(
+            pfam_sto,
+            "Q9INS{i}.1/25-108 {}",
+            &INS_PRECURSOR_110[24..108]
+        );
+    }
+    let _ = writeln!(pfam_sto, "P01308.1/25-108 {}", &INS_PRECURSOR_110[24..108]);
+    pfam_sto.push_str("//\n");
+
+    let mut ins_b_p3d =
+        make_experimental_chain("1BEN_B", Some("P01308"), INS_B_30, [0.0; 3], vec![], vec![]);
+    ins_b_p3d.span = CanonicalSpan0::from_raw(24, u16::try_from(INS_B_30.len()).unwrap()).unwrap();
+    let mut ins_a_p3d = make_experimental_chain(
+        "1BEN_A",
+        Some("P01308"),
+        INS_A_21,
+        [12.0, 0.0, 0.0],
+        vec![],
+        vec![],
+    );
+    ins_a_p3d.span = CanonicalSpan0::from_raw(89, u16::try_from(INS_A_21.len()).unwrap()).unwrap();
+    let p3d_chains = vec![
+        make_experimental_chain(
+            "7K4M_C",
+            Some("P69905"),
+            HBA_WT_142,
+            [0.0; 3],
+            vec![],
+            vec![],
+        ),
+        ins_b_p3d,
+        ins_a_p3d,
+        make_experimental_chain(
+            "5JDT_A",
+            Some("P00720"),
+            T4L_WT_164,
+            [0.0; 3],
+            vec![],
+            vec![],
+        ),
+        make_experimental_chain(
+            "6Q00_A",
+            Some("P0CG48"),
+            UBQ_MONOMER_76,
+            [0.0; 3],
+            vec![],
+            vec![],
+        ),
+        make_experimental_chain(
+            "2QLE_B",
+            Some("P42212"),
+            CANONICAL_GFP,
+            [0.0; 3],
+            vec![],
+            vec![],
+        ),
+    ];
+
+    let pfam_path = dir.join("pfam_w2.pvault");
+    let mut dw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::DomainSlice)
+        .with_provenance(DatasetProvenance::from_preset(
+            ProvenancePreset::PfamA,
+            "37.0",
+        ));
+    parse_stockholm_stream(Cursor::new(pfam_sto.as_bytes()), |c| dw.add_cluster(c)).unwrap();
+    dw.finish(&pfam_path).unwrap();
+    let pfam_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path).unwrap()).unwrap());
+    build_synthetic_service(dir, &primary_sto, p3d_chains).with_domain_vault(pfam_reader)
+}
+
+#[test]
+fn wave2_real_protein_p0_2_hba_p1_3_insulin_and_p2_1_repeats() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = build_wave2_canary_service(dir.path());
+
+    // P0-2: HBA_V11I recovers full PF00042 [6..=137], 0 TRUNCATED_GLOBULAR_DOMAIN, AlreadySolved
+    let mut hba_v11i = HBA_WT_142.as_bytes().to_vec();
+    hba_v11i[10] = b'I';
+    let hba_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">hba_v11i\n{}",
+            String::from_utf8(hba_v11i).unwrap()
+        )))
+        .unwrap();
+    assert!(check_report_coherence(&hba_rep).is_empty());
+    assert!(
+        !hba_rep
+            .issues
+            .iter()
+            .any(|i| i.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN")
+    );
+    assert_eq!(
+        hba_rep.novelty_status,
+        ConstructNoveltyStatus::AlreadySolved
+    );
+
+    // P1-3: Mature two-chain Insulin (1BEN_B + 1BEN_A, Secreted) -> 0 TRUNCATED_GLOBULAR_DOMAIN
+    let ins_fasta = format!(">B\n{INS_B_30}\n>A\n{INS_A_21}\n");
+    let mut ins_q = ConstructAuditQuery::new(&ins_fasta);
+    ins_q.intent = ConstructCompartmentIntent::Secreted;
+    let ins_rep = svc.audit_construct(&ins_q).unwrap();
+    assert!(check_report_coherence(&ins_rep).is_empty());
+    assert!(
+        !ins_rep
+            .issues
+            .iter()
+            .any(|i| i.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN")
+    );
+    assert_eq!(
+        ins_rep.novelty_status,
+        ConstructNoveltyStatus::AlreadySolved
+    );
+
+    // P2-1: Domainless (GGGGS)20 and (EAAAK)20 emit Warning LOW_COMPLEXITY_HOMOPOLYMER & psol == None
+    for (lbl, rep_seq) in [
+        ("g4s20", format!("M{}", "GGGGS".repeat(20))),
+        ("eaaak20", format!("M{}", "EAAAK".repeat(20))),
+    ] {
+        let rep = svc
+            .audit_construct(&ConstructAuditQuery::new(&format!(">{lbl}\n{rep_seq}")))
+            .unwrap();
+        assert!(check_report_coherence(&rep).is_empty(), "{lbl}");
+        assert!(
+            rep.issues.iter().any(|i| {
+                i.code.as_str() == "LOW_COMPLEXITY_HOMOPOLYMER"
+                    && i.severity == pvault_audit::AuditIssueSeverity::Warning
+            }),
+            "{lbl} must warn LOW_COMPLEXITY_HOMOPOLYMER"
+        );
+        assert!(rep.chains[0].protein_sol_score.is_none());
+    }
+}
+
+#[test]
+fn wave2_real_protein_p1_5_gfp_nchop20_and_composite_furin() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = build_wave2_canary_service(dir.path());
+
+    // P1-5: M + GFP[20:] chops packed N-terminal secondary structure -> Warning TERMINAL_BOUNDARY_CAP
+    let gfp_n20 = format!(">gfp_n20\nM{}", &CANONICAL_GFP[20..]);
+    let gfp_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&gfp_n20))
+        .unwrap();
+    assert!(check_report_coherence(&gfp_rep).is_empty());
+    assert!(
+        gfp_rep.issues.iter().any(|i| {
+            i.code.as_str() == "TERMINAL_BOUNDARY_CAP"
+                && i.severity == pvault_audit::AuditIssueSeverity::Warning
+        }),
+        "GFP N-chop 20 must emit Warning TERMINAL_BOUNDARY_CAP: {:?}",
+        gfp_rep.issues
+    );
+
+    // AUDIT-KI-04 Part 1: T4L-KRRKRR-UBQ warns under Secreted, abstains under Cytosolic & KRRKRP
+    let furin_sec_fasta = format!(">chim\n{T4L_WT_164}KRRKRR{UBQ_MONOMER_76}");
+    let mut furin_sec_q = ConstructAuditQuery::new(&furin_sec_fasta);
+    furin_sec_q.intent = ConstructCompartmentIntent::Secreted;
+    let furin_sec = svc.audit_construct(&furin_sec_q).unwrap();
+    assert!(check_report_coherence(&furin_sec).is_empty());
+    assert!(
+        furin_sec.issues.iter().any(|i| {
+            i.code.as_str() == "INTER_DOMAIN_LINKER_LIABILITY"
+                && i.severity == pvault_audit::AuditIssueSeverity::Warning
+        }),
+        "T4L-KRRKRR-UBQ (Secreted) must emit Warning INTER_DOMAIN_LINKER_LIABILITY: {:?}",
+        furin_sec.issues
+    );
+    let furin_cyt = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">chim_cyt\n{T4L_WT_164}KRRKRR{UBQ_MONOMER_76}"
+        )))
+        .unwrap();
+    assert!(
+        !furin_cyt
+            .issues
+            .iter()
+            .any(|i| i.code.as_str() == "INTER_DOMAIN_LINKER_LIABILITY"),
+        "Cytosolic T4L-KRRKRR-UBQ must NOT warn INTER_DOMAIN_LINKER_LIABILITY"
+    );
+    let furin_pro_fasta = format!(">chim_pro\n{T4L_WT_164}KRRKRP{UBQ_MONOMER_76}");
+    let mut furin_pro_q = ConstructAuditQuery::new(&furin_pro_fasta);
+    furin_pro_q.intent = ConstructCompartmentIntent::Secreted;
+    let furin_pro = svc.audit_construct(&furin_pro_q).unwrap();
+    assert!(
+        !furin_pro
+            .issues
+            .iter()
+            .any(|i| i.code.as_str() == "INTER_DOMAIN_LINKER_LIABILITY"),
+        "P1'=Pro (KRRKRP) must NOT warn INTER_DOMAIN_LINKER_LIABILITY"
+    );
+}

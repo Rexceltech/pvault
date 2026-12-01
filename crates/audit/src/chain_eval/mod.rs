@@ -514,6 +514,362 @@ pub(crate) struct BatchDmsMpnnInput<'a> {
     pub(crate) handoff: Option<&'a mut mpnn::PrimaryChainMpnnHandoff>,
 }
 
+/// Shared SSOT boundary alignment-slip tolerance (`6 aa`) for composite distinct-gene inter-domain
+/// Furin seam resolution (`INV-5`, `AUDIT-KI-04` Part 1).
+pub(crate) const MAX_COMPOSITE_SEAM_SLIP_AA: u16 = 6;
+
+/// Single-authority Stage-4 protease liability label emitted exclusively by
+/// [`screen_composite_chimera_secreted_furin_linkers`] (`INV-5`).
+pub(crate) const COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL: &str =
+    "Composite-chimera Furin/PCSK endoprotease cleavage site (R-x-[RK]-R-{P})";
+
+/// Exact interval-union summary of a domainless periodic synthetic tandem repeat (`INV-4`, `P2-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeriodicTandemRepeatSpec {
+    pub(crate) period_aa: u8,
+    pub(crate) covered_aa: u16,
+    pub(crate) coverage_pct: u8,
+}
+
+/// Detects domainless periodic synthetic tandem repeats (`unit length 2..=8 aa`, `len >= 20 aa`,
+/// exact sorted interval-union coverage `>= 80%`) in $O(7 L)$ single-pass time and $O(1)$ stack
+/// space (`INV-4`, `P2-1`).
+#[must_use]
+pub(crate) fn detect_periodic_tandem_repeat(
+    residues: &[Residue],
+) -> Option<PeriodicTandemRepeatSpec> {
+    const MIN_REPEAT_SEQ_LEN: usize = 20;
+    const MIN_PERIOD: usize = 2;
+    const MAX_PERIOD: usize = 8;
+
+    let len = residues.len();
+    if len < MIN_REPEAT_SEQ_LEN {
+        return None;
+    }
+    for period in MIN_PERIOD..=MAX_PERIOD {
+        let limit = len.saturating_sub(period);
+        let mut covered = 0usize;
+        let mut last_end = 0usize;
+        let mut i = 0usize;
+        while i < limit {
+            if residues[i] != residues[i + period] {
+                i += 1;
+                continue;
+            }
+            let run_s = i;
+            while i < limit && residues[i] == residues[i + period] {
+                i += 1;
+            }
+            let run_len = i - run_s;
+            // Require >= 3 full tandem copies (seg_len = run_len + period >= 3 * period).
+            if run_len >= period.saturating_mul(2) {
+                let seg_s = run_s;
+                let seg_e = run_s
+                    .saturating_add(run_len)
+                    .saturating_add(period)
+                    .min(len);
+                covered = covered.saturating_add(seg_e.saturating_sub(seg_s.max(last_end)));
+                last_end = last_end.max(seg_e);
+            }
+        }
+        if covered.saturating_mul(5) >= len.saturating_mul(4) {
+            let pct = (covered.saturating_mul(100) / len).min(100);
+            return Some(PeriodicTandemRepeatSpec {
+                period_aa: u8::try_from(period).unwrap_or(8),
+                covered_aa: u16::try_from(covered).unwrap_or(u16::MAX),
+                coverage_pct: u8::try_from(pct).unwrap_or(100),
+            });
+        }
+    }
+    None
+}
+
+fn extract_canonical_uniprot_gene_stem(raw: &str) -> Option<String> {
+    use pvault_storage::p3d::{AccessionDomainQuery, AfdbModelSelector};
+    use pvault_storage::pdom::{extract_uniprot_protein_stem, is_canonical_uniprot_accession};
+
+    let cleaned = raw.trim().strip_prefix("UniRef30_").unwrap_or(raw.trim());
+    if let Some(af) = AfdbModelSelector::parse(cleaned)
+        && is_canonical_uniprot_accession(af.ac)
+    {
+        return Some(af.ac.to_ascii_uppercase());
+    }
+    let stem = extract_uniprot_protein_stem(cleaned);
+    if is_canonical_uniprot_accession(stem) {
+        return Some(stem.to_ascii_uppercase());
+    }
+    let pa = AccessionDomainQuery::parse(cleaned);
+    if is_canonical_uniprot_accession(pa.bare_accession) {
+        return Some(pa.bare_accession.to_ascii_uppercase());
+    }
+    None
+}
+
+fn resolve_composite_domain_parent_gene(
+    domains_3d: &[crate::structural_model::ProjectedDomain3d],
+    seg: &super::dto::ProjectedDomainTemplateDto,
+) -> Option<String> {
+    let dom = domains_3d.iter().find(|d| {
+        d.provenance_segments.iter().any(|p| {
+            p.query_span == seg.query_span && p.template_accession == seg.template_accession
+        })
+    })?;
+    let r3d = &dom.template.resolved_3d;
+    if !r3d.ref_segments.is_empty() {
+        let mut best_acc: Option<([u8; 16], usize)> = None;
+        for rs in &r3d.ref_segments {
+            let mut cnt = 0usize;
+            for a_idx in usize::from(rs.chain_atom_start)..usize::from(rs.chain_atom_end) {
+                if let Some(l0) = dom.projection.atom_to_construct_usize(a_idx)
+                    && let Some(c0) = dom.residue_map.local_to_construct0(l0)
+                {
+                    let c1 = u16::try_from(c0.saturating_add(1)).unwrap_or(u16::MAX);
+                    if c1 >= seg.query_span.start_1based() && c1 <= seg.query_span.end_1based() {
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 && best_acc.is_none_or(|(_, prev)| cnt > prev) {
+                best_acc = Some((rs.ref_accession, cnt));
+            }
+        }
+        if let Some((raw_acc, _)) = best_acc
+            && let Ok(s) = core::str::from_utf8(&raw_acc)
+            && let Some(stem) = extract_canonical_uniprot_gene_stem(s.trim_end_matches('\0'))
+        {
+            return Some(stem);
+        }
+    }
+    r3d.secondary_accession
+        .as_deref()
+        .and_then(extract_canonical_uniprot_gene_stem)
+        .or_else(|| {
+            r3d.primary_accession
+                .as_deref()
+                .and_then(extract_canonical_uniprot_gene_stem)
+        })
+        .or_else(|| extract_canonical_uniprot_gene_stem(&seg.template_accession))
+}
+
+fn is_exact_template_match_at_construct0(
+    domains_3d: &[crate::structural_model::ProjectedDomain3d],
+    seg: &super::dto::ProjectedDomainTemplateDto,
+    residues: &[Residue],
+    q0: usize,
+) -> bool {
+    let Some(&q_res) = residues.get(q0) else {
+        return false;
+    };
+    let Some(dom) = domains_3d.iter().find(|d| {
+        d.provenance_segments.iter().any(|p| {
+            p.query_span == seg.query_span && p.template_accession == seg.template_accession
+        })
+    }) else {
+        return true;
+    };
+    let Some(local0) = dom.residue_map.construct0_to_local(q0) else {
+        return false;
+    };
+    let Some(a_idx) = dom.projection.construct_to_atom_usize(local0) else {
+        return false;
+    };
+    dom.template.active_3d_residues().get(a_idx) == Some(&q_res)
+}
+
+fn resolve_composite_seam_junction_span(
+    residues: &[Residue],
+    domains_3d: &[crate::structural_model::ProjectedDomain3d],
+    prev: &super::dto::ProjectedDomainTemplateDto,
+    next: &super::dto::ProjectedDomainTemplateDto,
+) -> Option<ConstructSpan1> {
+    let max_slip = usize::from(MAX_COMPOSITE_SEAM_SLIP_AA);
+    let prev_s0 = usize::from(prev.query_span.start_1based().saturating_sub(1));
+    let prev_e0_incl = usize::from(prev.query_span.end_1based().saturating_sub(1));
+    let next_s0 = usize::from(next.query_span.start_1based().saturating_sub(1));
+    let next_e0_incl = usize::from(next.query_span.end_1based().saturating_sub(1));
+
+    // Anchor-based boundary slip trim on `prev` trailing edge (<= 6 aa, keeping >= 10 aa core).
+    let mut prev_trim = 0usize;
+    let prev_max_trim = max_slip.min(prev_e0_incl.saturating_sub(prev_s0 + 10));
+    for t in (1..=prev_max_trim).rev() {
+        let cand_q0 = prev_e0_incl + 1 - t;
+        if !is_exact_template_match_at_construct0(domains_3d, prev, residues, cand_q0) {
+            let anchored = cand_q0 >= 2
+                && is_exact_template_match_at_construct0(domains_3d, prev, residues, cand_q0 - 1)
+                && is_exact_template_match_at_construct0(domains_3d, prev, residues, cand_q0 - 2);
+            if anchored || prev_trim == 0 {
+                prev_trim = t;
+                if anchored {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Anchor-based boundary slip trim on `next` leading edge (<= 6 aa, keeping >= 10 aa core).
+    let mut next_trim = 0usize;
+    let next_max_trim = max_slip.min(next_e0_incl.saturating_sub(next_s0 + 10));
+    for t in (1..=next_max_trim).rev() {
+        let cand_q0 = next_s0 + t - 1;
+        if !is_exact_template_match_at_construct0(domains_3d, next, residues, cand_q0) {
+            let anchored = cand_q0 + 2 <= next_e0_incl
+                && is_exact_template_match_at_construct0(domains_3d, next, residues, cand_q0 + 1)
+                && is_exact_template_match_at_construct0(domains_3d, next, residues, cand_q0 + 2);
+            if anchored || next_trim == 0 {
+                next_trim = t;
+                if anchored {
+                    break;
+                }
+            }
+        }
+    }
+
+    let j_s0 = prev_e0_incl.saturating_sub(prev_trim).saturating_add(1);
+    let j_e0_excl = next_s0.saturating_add(next_trim);
+    if j_e0_excl <= j_s0 || j_e0_excl > residues.len() {
+        return None;
+    }
+    let width = j_e0_excl - j_s0;
+    if !(4..=60).contains(&width) {
+        return None;
+    }
+    let s1 = u16::try_from(j_s0.saturating_add(1)).ok()?;
+    let e1 = u16::try_from(j_e0_excl).ok()?;
+    ConstructSpan1::from_raw_1based(s1, e1)
+}
+
+/// Canonical Duckert et al. (2004) secreted Furin/PCSK cleavage site detector (`R-x-[RK]-R-{P}`
+/// with `P1' != Pro` evaluated in the full `residues` frame at `start_0 + i + 4`).
+pub(crate) fn detect_secreted_furin_liability(
+    residues: &[Residue],
+    start_0: usize,
+    end_0_excl: usize,
+    intent: ConstructCompartmentIntent,
+) -> Option<String> {
+    if intent != ConstructCompartmentIntent::Secreted {
+        return None;
+    }
+    let slice = residues.get(start_0..end_0_excl)?;
+    for i in 0..slice.len().saturating_sub(3) {
+        if slice[i] == Residue::R
+            && matches!(slice[i + 2], Residue::K | Residue::R)
+            && slice[i + 3] == Residue::R
+            && residues
+                .get(start_0 + i + 4)
+                .is_some_and(|&p1_prime| p1_prime != Residue::P)
+        {
+            return Some("Furin/PCSK endoprotease cleavage site (R-x-[RK]-R-{P})".to_owned());
+        }
+    }
+    None
+}
+
+/// Unconditionally screens inter-domain junctions between adjacent composite 3D `projected_domains`
+/// from distinct parent genes/templates for `R-x-[RK]-R-{P}` (`P1' != P`, Duckert et al. 2004)
+/// strictly under `ConstructCompartmentIntent::Secreted` (`INV-5`, `AUDIT-KI-04` Part 1).
+fn screen_composite_chimera_secreted_furin_linkers(
+    residues: &[Residue],
+    projected_domains: &[super::dto::ProjectedDomainTemplateDto],
+    domains_3d: &[crate::structural_model::ProjectedDomain3d],
+    intent: ConstructCompartmentIntent,
+    target_core_bounds: Option<ConstructSpan1>,
+    tm_spans: &[ConstructSpan1],
+    linkers: &mut Vec<pvault_core::biophysics::InterDomainLinkerAuditDto>,
+) {
+    if intent != ConstructCompartmentIntent::Secreted || projected_domains.len() < 2 {
+        return;
+    }
+    let mut sorted: Vec<&super::dto::ProjectedDomainTemplateDto> =
+        projected_domains.iter().collect();
+    sorted.sort_unstable_by_key(|d| (d.query_span.start_1based(), d.query_span.end_1based()));
+
+    let mut inserted = false;
+    for pair in sorted.windows(2) {
+        let prev = pair[0];
+        let next = pair[1];
+        if prev.query_span.start_1based() >= next.query_span.start_1based()
+            || prev.query_span.end_1based() >= next.query_span.end_1based()
+        {
+            continue;
+        }
+        let raw_overlap = prev
+            .query_span
+            .end_1based()
+            .saturating_add(1)
+            .saturating_sub(next.query_span.start_1based());
+        if raw_overlap > MAX_COMPOSITE_SEAM_SLIP_AA {
+            continue;
+        }
+        let prev_acc = prev.template_accession.trim();
+        let next_acc = next.template_accession.trim();
+        if prev_acc.is_empty()
+            || next_acc.is_empty()
+            || prev_acc.eq_ignore_ascii_case("unknown")
+            || next_acc.eq_ignore_ascii_case("unknown")
+            || prev_acc.eq_ignore_ascii_case(next_acc)
+        {
+            continue;
+        }
+        if let (Some(g1), Some(g2)) = (
+            resolve_composite_domain_parent_gene(domains_3d, prev),
+            resolve_composite_domain_parent_gene(domains_3d, next),
+        ) && g1.eq_ignore_ascii_case(&g2)
+        {
+            continue;
+        }
+        let Some(junction_span) =
+            resolve_composite_seam_junction_span(residues, domains_3d, prev, next)
+        else {
+            continue;
+        };
+        if tm_spans.iter().any(|tm| junction_span.overlaps(*tm)) {
+            continue;
+        }
+        if let Some(core) = target_core_bounds
+            && (junction_span.start_1based() < core.start_1based()
+                || junction_span.end_1based() > core.end_1based())
+        {
+            continue;
+        }
+        let j_s0 = usize::from(junction_span.start_1based() - 1);
+        let j_e0 = usize::from(junction_span.end_1based());
+        if detect_secreted_furin_liability(residues, j_s0, j_e0, intent).is_none() {
+            continue;
+        }
+        let seq_str: String = residues[j_s0..j_e0].iter().map(|r| r.to_char()).collect();
+        let label = COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL.to_owned();
+        if let Some(existing) = linkers.iter_mut().find(|l| l.span.overlaps(junction_span)) {
+            if existing.protease_liability.is_none() {
+                if existing.linker_class == pvault_core::biophysics::LinkerClass::NaturalInterdomain
+                {
+                    existing.span = junction_span;
+                    existing.sequence = seq_str;
+                }
+                existing.protease_liability = Some(label);
+            }
+        } else {
+            let comp = pvault_core::biophysics::AaComposition::from_residues(&residues[j_s0..j_e0]);
+            let linker_class = if j_e0 - j_s0 >= 8 && comp.gravy() > 0.50 {
+                pvault_core::biophysics::LinkerClass::HydrophobicCollapseRisk
+            } else {
+                pvault_core::biophysics::LinkerClass::NaturalInterdomain
+            };
+            linkers.push(pvault_core::biophysics::InterDomainLinkerAuditDto {
+                span: junction_span,
+                sequence: seq_str,
+                linker_class,
+                protease_liability: Some(label),
+                end_to_end_distance_a: None,
+                is_geometrically_strained: false,
+            });
+            inserted = true;
+        }
+    }
+    if inserted {
+        linkers.sort_unstable_by_key(|l| l.span);
+    }
+}
+
 fn populate_domains_and_linkers_from_composite_3d(
     cargo_residues: &[Residue],
     projected_domains: &[super::dto::ProjectedDomainTemplateDto],
@@ -1834,10 +2190,9 @@ fn finalize_stage4_biology_and_cofactor_gates(
     stage1: &ChainBiologyStage1<'_>,
     stage2: &mut ChainHomologyStage2,
     stage3: &mut ChainStructureStage3,
-    pdom_summary: super::linkers_orthologs::PdomFamilySummary,
-    ig_class: IgBiologyClass,
-    motifs: &mut motifs::PartitionedChainMotifs,
+    bundle: &mut Stage4ResolvedBundle,
 ) -> (ChainBiologyClass, bool) {
+    let pdom_summary = bundle.domains_and_linkers.pdom_summary;
     let has_omp_beta_barrel_3d = input.spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d;
     if (pdom_summary.has_outer_membrane_beta_barrel() || has_omp_beta_barrel_3d)
         && stage1.bio.tm_helices == 0
@@ -1861,12 +2216,32 @@ fn finalize_stage4_biology_and_cofactor_gates(
     )]
     let shannon_bits = (!input.chain.residues.is_empty())
         .then(|| frames::shannon_sequence_entropy_bits(&input.chain.residues) as f32);
-    let complexity = biology::SequenceComplexityClass::classify(
+    let mut complexity = biology::SequenceComplexityClass::classify(
         input.chain.residues.len(),
         cys_count,
         None,
         shannon_bits,
     );
+    // P2-1 (`INV-4`): extend LOW_COMPLEXITY_HOMOPOLYMER to domainless 0-3D periodic synthetic
+    // tandem repeats (`unit 2..=8 aa`, `>= 20 aa`, exact interval-union `>= 80%`), clamping
+    // milli-bits strictly to `>= 501` so it stays disjoint from `biology.rs` (`<= 500`).
+    if complexity.is_normal()
+        && bundle.domains_and_linkers.domains.is_empty()
+        && stage3.structural_model.surface_audit.is_none()
+        && detect_periodic_tandem_repeat(&input.chain.residues).is_some()
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped entropy in [0.501, 4.70] * 1000 fits strictly in 501..=4700 (u16)"
+        )]
+        let milli = shannon_bits.map_or(501u16, |h| {
+            ((h.clamp(0.501, 4.70) * 1000.0).round() as u16).max(501)
+        });
+        complexity = biology::SequenceComplexityClass::LowComplexity {
+            shannon_entropy_milli_bits: Some(milli),
+        };
+    }
     let biology = ChainBiologyClass {
         topology: ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
             tm_helices: stage1.bio.tm_helices,
@@ -1877,7 +2252,7 @@ fn finalize_stage4_biology_and_cofactor_gates(
             compartment_flags,
         }),
         signal_peptide: stage1.resolved_sp,
-        ig_class,
+        ig_class: bundle.ig_class,
         compartment_flags,
         complexity,
     };
@@ -1885,11 +2260,11 @@ fn finalize_stage4_biology_and_cofactor_gates(
         biology,
         stage1.bio.tm_helices,
         pdom_summary,
-        &mut motifs.cofactors,
+        &mut bundle.motifs.cofactors,
         &mut stage3.structural_model,
     );
     reconcile_3d_redox_free_dithiol_motifs(
-        &mut motifs.liability_motifs,
+        &mut bundle.motifs.liability_motifs,
         &stage3.structural_model.redox_occupied_cys_1based,
     );
     (biology, cleared_cofactor_pocket_mask)
@@ -1992,19 +2367,17 @@ fn assemble_stage4_chain_output(
     mut bundle: Stage4ResolvedBundle,
 ) -> SingleChainAuditOutput {
     finalize_explicit_parent_mismatch_outcome(input, &mut stage2.fitness_outcome);
-    let centroid_residues = bundle
-        .hoisted
-        .as_ref()
-        .map(|(_, _, h)| h.centroid_residues.as_slice());
     let (biology, cleared_cofactor_pocket_mask) = finalize_stage4_biology_and_cofactor_gates(
         input,
         stage1,
         &mut stage2,
         &mut stage3,
-        bundle.domains_and_linkers.pdom_summary,
-        bundle.ig_class,
-        &mut bundle.motifs,
+        &mut bundle,
     );
+    let centroid_residues = bundle
+        .hoisted
+        .as_ref()
+        .map(|(_, _, h)| h.centroid_residues.as_slice());
     let primary_3d = stage3.structural_model.primary_template();
     let site_track = std::mem::take(&mut stage3.structural_model.site_track);
     let (epistasis_gating_mode, epistasis) = project_chain_epistasis_for_frame(
@@ -2544,6 +2917,44 @@ fn is_znf_pfam_domain_label(label: &str) -> bool {
     matched
 }
 
+/// Applies Stage 4 composite-3D domain/linker fallback (`INV-W4A-9`) and unconditionally screens
+/// distinct-parent-gene composite inter-domain junctions for secreted Furin motifs (`AUDIT-KI-04`
+/// Part 1, `INV-5`).
+fn apply_composite_3d_domains_and_furin_screening(
+    cargo_residues: &[Residue],
+    stage3: &ChainStructureStage3,
+    intent: ConstructCompartmentIntent,
+    target_core_span: Option<ConstructSpan1>,
+    tm_spans: &[ConstructSpan1],
+    domains_and_linkers: &mut super::linkers_orthologs::ChainDomainsAndLinkers,
+) {
+    let Some(surf) = stage3.structural_model.surface_audit.as_ref() else {
+        return;
+    };
+    if surf.projected_domains.len() < 2 {
+        return;
+    }
+    if domains_and_linkers.domains.len() < 2 {
+        populate_domains_and_linkers_from_composite_3d(
+            cargo_residues,
+            &surf.projected_domains,
+            intent,
+            target_core_span,
+            tm_spans,
+            domains_and_linkers,
+        );
+    }
+    screen_composite_chimera_secreted_furin_linkers(
+        cargo_residues,
+        &surf.projected_domains,
+        &stage3.structural_model.domains,
+        intent,
+        target_core_span,
+        tm_spans,
+        &mut domains_and_linkers.inter_domain_linkers,
+    );
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn evaluate_chain_domains_and_motifs(
         input: &SingleChainAuditInput<'_>,
@@ -2577,23 +2988,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             stage3.structural_model.is_composite(),
             &tm_spans,
         );
-        // INV-W4A-9: When `.pdom` and single-template DOMAK yield `< 2` domains on a multi-domain
-        // chimera whose composite 3D projection resolved `>= 2` non-overlapping 3D-mapped domains,
-        // populate `domains[]` and re-evaluate cargo-frame `inter_domain_linkers` strictly prior
-        // to bifurcated fusion rebasing (passing `None` for single-template 3D coordinates).
-        if domains_and_linkers.domains.len() < 2
-            && let Some(surf) = stage3.structural_model.surface_audit.as_ref()
-            && surf.projected_domains.len() >= 2
-        {
-            populate_domains_and_linkers_from_composite_3d(
-                &input.chain.residues,
-                &surf.projected_domains,
-                input.query.intent,
-                cleavage_profile.target_core_span,
-                &tm_spans,
-                &mut domains_and_linkers,
-            );
-        }
+        apply_composite_3d_domains_and_furin_screening(
+            &input.chain.residues,
+            stage3,
+            input.query.intent,
+            cleavage_profile.target_core_span,
+            &tm_spans,
+            &mut domains_and_linkers,
+        );
         let header_cue =
             (!input.is_multi_copy_expressed_class).then_some(input.chain.header.as_str());
         let ig_cues = [
@@ -3986,4 +4388,243 @@ pub(crate) fn project_cargo_span_to_centroid_cols(
         }
     }
     first_col.zip(last_col)
+}
+
+#[cfg(test)]
+mod wave2_periodic_and_composite_furin_tests {
+    use super::*;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_core::biophysics::LinkerClass;
+    use pvault_core::types::{CanonicalSpan0, StructureSource};
+    use std::sync::Arc;
+
+    fn parse_res(s: &str) -> Vec<Residue> {
+        s.bytes().filter_map(Residue::from_ascii).collect()
+    }
+
+    fn make_projected_domain(
+        acc: &str,
+        secondary_acc: Option<&str>,
+        template_seq: &str,
+        construct_res: &[Residue],
+        s1: u16,
+        e1: u16,
+    ) -> (
+        crate::dto::ProjectedDomainTemplateDto,
+        crate::structural_model::ProjectedDomain3d,
+    ) {
+        let t_res = parse_res(template_seq);
+        let pi = std::f32::consts::PI;
+        let angles = vec![(-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi); t_res.len()];
+        let atoms = synthesize_ideal_backbone(&t_res, &angles);
+        let mut frame = AnchoredTorsionFrame::from_cartesian(&t_res, &atoms, None).expect("frame");
+        frame.quality_q = vec![20; t_res.len()];
+        let len_u16 = u16::try_from(t_res.len()).expect("u16");
+        let resolved = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+            source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+                chain_id: pvault_core::types::P3dChainId::new(0).expect("cid"),
+            },
+            structure_source: Some(StructureSource::WwPdb),
+            license: None,
+            chain_residues: t_res.clone(),
+            ensemble: pvault_storage::p3d::StoredEnsemble3D {
+                state0: frame,
+                variant_deltas: Vec::new(),
+            },
+            states_3di: Some(pvault_3d::state3di::extract_3di_sequence(&atoms)),
+            span: CanonicalSpan0::from_raw(0, len_u16),
+            full_chain_len: Some(len_u16),
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+            ref_segments: Vec::new(),
+            seqres_n_lead: 0,
+            seqres_c_tail: 0,
+            mean_plddt: None,
+            mean_b_factor: Some(20.0),
+            resolution_angstroms: Some(1.8),
+            primary_accession: Some(acc.to_owned()),
+            secondary_accession: secondary_acc.map(str::to_owned),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        };
+        let p3d = Arc::new(PrecomputedCluster3d {
+            rep_residues: t_res.clone(),
+            resolved_3d: resolved,
+            atoms0: atoms,
+        });
+        let s0 = usize::from(s1 - 1);
+        let e0 = usize::from(e1);
+        let rmap = crate::structural_model::DomainResidueMap::contiguous(s0, e0);
+        let local_slice = rmap.extract_residues(construct_res);
+        let proj = crate::projection::AtomConstructProjection::build(&p3d, &local_slice);
+        let span = ConstructSpan1::from_raw_1based(s1, e1).expect("span");
+        let dto = crate::dto::ProjectedDomainTemplateDto {
+            query_span: span,
+            template_accession: acc.to_owned(),
+            template_source: Some(StructureSource::WwPdb),
+            identity_pct: 99,
+            mapped_residues: u16::try_from(e0 - s0).unwrap_or(u16::MAX),
+        };
+        let topology = crate::structural_model::DomainTopologySpan::from_segments_0based(
+            &[(s0, e0)],
+            construct_res.len(),
+        )
+        .expect("topology");
+        let dom = crate::structural_model::ProjectedDomain3d {
+            topology,
+            residue_map: rmap,
+            template: p3d,
+            projection: proj,
+            vetted_cofactor_contacts: super::holo_propagate::VettedCofactorContactsBuf::default(),
+            verified_cofactor_spans: Vec::new(),
+            propagated_metal_cys_construct_indices: Vec::new(),
+            provenance_segments: vec![dto.clone()],
+            per_res_hse: Vec::new(),
+            atom_topo_mask: pvault_core::types::FrameMask::from_vec(vec![false; t_res.len()]),
+            fold_authority: crate::crop_3d::GlobularFoldAuthority::GlobularCompact,
+        };
+        (dto, dom)
+    }
+
+    #[test]
+    fn inv4_exact_interval_union_periodic_repeat_rejects_overlapping_double_count() {
+        // p = 5, len = 47: three overlapping 15-aa exact periodic runs sharing 4-aa tails:
+        // Run 1: [0..15) = "ABCDE"*3 (using valid AA "AGVLI"*3)
+        // Run 2: [11..26) = "VLIAG"*3 -> overlaps [11..15) = 4 aa!
+        // Wait: "AGVLIAGVLIAGVLI" (0..15) ends with "GVLI"; extend with "X" then 2 more runs:
+        // Exact construction:
+        //   0..15: "AGVLI" * 3  (15 aa, p=5)
+        //  11..26: starts at 11 ("GVLI" + "D"), so 15..26 = "D" + "GVLID"*2 -> [11..26) = "GVLID"*3 (15 aa)
+        //  22..37: starts at 22 ("VLID" + "K"), so 26..37 = "K" + "VLIDK"*2 -> [22..37) = "VLIDK"*3 (15 aa)
+        //  37..47: 10 non-periodic aa "WYFHNMQPTC"
+        // Naive sum = 15 + 15 + 15 = 45/47 (95.7% >= 80%), exact union = 37/47 (78.7% < 80%)!
+        let seq = format!(
+            "{}{}{}{}",
+            "AGVLI".repeat(3),
+            "DGVLIDGVLID",
+            "KVLIDKVLIDK",
+            "WYFHNMQPTC"
+        );
+        assert_eq!(seq.len(), 47);
+        let res = parse_res(&seq);
+        assert_eq!(
+            detect_periodic_tandem_repeat(&res),
+            None,
+            "overlapping periodic tails must use exact interval-union (37/47 = 78.7% < 80%)"
+        );
+
+        // Canonical synthetic linkers MUST detect with coverage_pct <= 100
+        for (name, s, expected_p) in [
+            ("GGGGS20", format!("M{}", "GGGGS".repeat(20)), 5u8),
+            ("EAAAK20", format!("M{}", "EAAAK".repeat(20)), 5u8),
+            ("GS40", format!("M{}", "GS".repeat(40)), 2u8),
+        ] {
+            let spec = detect_periodic_tandem_repeat(&parse_res(&s))
+                .unwrap_or_else(|| panic!("{name} must be detected"));
+            assert_eq!(spec.period_aa, expected_p, "{name} period");
+            assert!(spec.coverage_pct >= 80 && spec.coverage_pct <= 100);
+        }
+        // Short (< 20 aa) and non-periodic globular sequences MUST abstain
+        assert_eq!(
+            detect_periodic_tandem_repeat(&parse_res("GGGGSGGGGSGGGGS")),
+            None
+        );
+        let glob = parse_res(
+            "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
+        );
+        assert_eq!(detect_periodic_tandem_repeat(&glob), None);
+    }
+
+    #[test]
+    fn inv5_composite_chimera_furin_handles_5aa_slip_boundary_touch_same_gene_and_intent() {
+        let dom1 = "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITK";
+        let dom2 = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYN";
+        // Polyubiquitin-like template whose N-terminus ends in RLRGG (R exact-matches slipped R!)
+        let polyubq_tpl = format!("RLRGG{dom2}");
+        let seq = format!("{dom1}KRRKRR{dom2}");
+        let res = parse_res(&seq);
+        let d1_end = u16::try_from(dom1.len()).expect("u16");
+        // Simulate 5-aa boundary slip where next starts 5 aa inside KRRKRR (`RRKRR` -> `RLRGG` has R==R!)
+        let slipped_next_start = d1_end + 2;
+        let seq_end = u16::try_from(seq.len()).expect("u16");
+        let (dto1, p1) = make_projected_domain("5JDT_A", Some("P00720"), dom1, &res, 1, d1_end);
+        let (dto2, p2) = make_projected_domain(
+            "6Q00_A",
+            Some("P0CG48"),
+            &polyubq_tpl,
+            &res,
+            slipped_next_start,
+            seq_end,
+        );
+        let mut linkers = Vec::new();
+        screen_composite_chimera_secreted_furin_linkers(
+            &res,
+            &[dto1.clone(), dto2.clone()],
+            &[p1, p2],
+            ConstructCompartmentIntent::Secreted,
+            None,
+            &[],
+            &mut linkers,
+        );
+        assert_eq!(
+            linkers.len(),
+            1,
+            "5-aa R==R slip must trim to anchor and detect KRRKRR"
+        );
+        assert_eq!(linkers[0].sequence, "KRRKRR");
+        assert_eq!(linkers[0].linker_class, LinkerClass::NaturalInterdomain);
+        assert_eq!(
+            linkers[0].protease_liability.as_deref(),
+            Some(COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL)
+        );
+
+        // Same-gene multi-template natural protein (1N8Z_B + AF-P01857-F1 sharing P01857) MUST abstain
+        let (sg1, sp1) = make_projected_domain("1N8Z_B", Some("P01857"), dom1, &res, 1, d1_end);
+        let (sg2, sp2) = make_projected_domain(
+            "AF-P01857-F1",
+            Some("P01857"),
+            dom2,
+            &res,
+            d1_end + 7,
+            seq_end,
+        );
+        let mut same_gene_linkers = Vec::new();
+        screen_composite_chimera_secreted_furin_linkers(
+            &res,
+            &[sg1, sg2],
+            &[sp1, sp2],
+            ConstructCompartmentIntent::Secreted,
+            None,
+            &[],
+            &mut same_gene_linkers,
+        );
+        assert!(
+            same_gene_linkers.is_empty(),
+            "same-gene multi-template must abstain"
+        );
+
+        // Cytosolic intent and P1'=Pro (KRRKRP) MUST abstain
+        let seq_pro = format!("{dom1}KRRKRP{dom2}");
+        let res_pro = parse_res(&seq_pro);
+        let (p_dto1, p_p1) =
+            make_projected_domain("5JDT_A", Some("P00720"), dom1, &res_pro, 1, d1_end);
+        let (p_dto2, p_p2) = make_projected_domain(
+            "6Q00_A",
+            Some("P0CG48"),
+            dom2,
+            &res_pro,
+            d1_end + 7,
+            seq_end,
+        );
+        let mut pro_linkers = Vec::new();
+        screen_composite_chimera_secreted_furin_linkers(
+            &res_pro,
+            &[p_dto1, p_dto2],
+            &[p_p1, p_p2],
+            ConstructCompartmentIntent::Secreted,
+            None,
+            &[],
+            &mut pro_linkers,
+        );
+        assert!(pro_linkers.is_empty(), "P1'=Pro must block Furin cleavage");
+    }
 }
