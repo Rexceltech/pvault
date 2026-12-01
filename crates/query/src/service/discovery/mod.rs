@@ -140,7 +140,10 @@ pub fn resolve_aligned_ca_coords_from_p3d(
     {
         let params = HomologSearchParams {
             min_pct_id: 40,
-            centroid_len_bounds_override: Some(host_bounds),
+            centroid_len_policy: crate::reader::CentroidLengthPolicy::ExplicitBounds {
+                min_len: host_bounds.0,
+                max_len: host_bounds.1,
+            },
             ..HomologSearchParams::default()
         };
         hits = p3d
@@ -625,6 +628,10 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> anyhow::Result<SearchResultWithBitmap<HomologSearchDto>> {
         let params = HomologSearchParams {
             min_pct_id: min_pct_id.get(),
+            centroid_len_policy:
+                crate::reader::CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+                    crate::reader::ExcisedHostContainmentConfig::DISCOVERY_AND_AUDIT_DEFAULT,
+                ),
             ..HomologSearchParams::default()
         };
         self.search_homologs_with_params(query_seq, &params, filter, cluster_limit)
@@ -681,7 +688,7 @@ impl<S: VaultStorage> VaultService<S> {
             pass_mode: params.pass_mode,
             candidate_seqs: active_mask,
             external_seed_centroids: params.external_seed_centroids,
-            centroid_len_bounds_override: params.centroid_len_bounds_override,
+            centroid_len_policy: params.centroid_len_policy,
         };
         let hits = self
             .reader

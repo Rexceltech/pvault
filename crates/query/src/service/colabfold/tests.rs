@@ -982,6 +982,164 @@ fn passes_template_hit_gate_enforces_kabsch_tm_lddt_multidomain_peptide_and_unve
 }
 
 #[test]
+fn template_hit_gate_indel_invariant_q_len_est_and_monotonic_short_query_bounds() {
+    use super::templates::estimate_template_query_len;
+
+    // 1. Indel-invariant `q_len_est` on 65-aa `2M13_A` gapped collision (`aln_len=61`, `matches=10`,
+    //    `mismatches=38`, `cov_query=73` -> ungapped pairs = 48 -> `q_len_est = 66 < 80`).
+    let mut gapped_2m13 = make_cf_test_hit(1, "8IEJ_A", 1, 48, 1, 61);
+    gapped_2m13.span_len = 65;
+    gapped_2m13.aln_len = 61;
+    gapped_2m13.matches_1d = 10;
+    gapped_2m13.mismatches_1d = 38;
+    gapped_2m13.cov_query = 73;
+    gapped_2m13.cov_target = 73;
+    gapped_2m13.pct_id_1d = 21;
+    gapped_2m13.pct_id_3di = 36;
+    gapped_2m13.bit_score = 42.0;
+    gapped_2m13.e_value = 1e-5;
+    gapped_2m13.tm_score = 0.42;
+    gapped_2m13.lddt = Some(0.48);
+    gapped_2m13.superposed_rmsd_angstroms = Some(3.9);
+    assert_eq!(estimate_template_query_len(&gapped_2m13), 66);
+    assert!(
+        !passes_template_hit_gate(&gapped_2m13),
+        "Short 65-aa gapped 21%-ID false fold (TM=0.42) must be rejected once q_len_est is indel-invariant"
+    );
+
+    // 2. `2EHB_D` rank-10 regression (`pct_id_1d = 5% < 10%`, larger target `lddt = 0.52`, `TM = 0.34`).
+    let mut ehb_fp = make_cf_test_hit(2, "2LAF_A", 1, 90, 1, 90);
+    ehb_fp.span_len = 280;
+    ehb_fp.aln_len = 90;
+    ehb_fp.matches_1d = 5;
+    ehb_fp.mismatches_1d = 85;
+    ehb_fp.cov_query = 90;
+    ehb_fp.cov_target = 32;
+    ehb_fp.pct_id_1d = 5;
+    ehb_fp.pct_id_3di = 32;
+    ehb_fp.bit_score = 48.0;
+    ehb_fp.e_value = 1e-5;
+    ehb_fp.tm_score = 0.34;
+    ehb_fp.lddt = Some(0.52);
+    ehb_fp.superposed_rmsd_angstroms = Some(3.8);
+    assert!(
+        !passes_template_hit_gate(&ehb_fp),
+        "<10% 1D identity hit must require TM >= 0.50 unconditionally without larger-target lDDT bypass"
+    );
+
+    // 3. Monotonicity across verified-3D gate (`q_len_est` 79 -> 80 and `pct_id_1d` ascending)
+    //    for BOTH same-length and larger-target wwPDB chains.
+    for span_len in [65u16, 250u16] {
+        for &tm in &[0.30f32, 0.36, 0.44, 0.46, 0.51] {
+            for &lddt in &[0.40f32, 0.48, 0.52, 0.58] {
+                for &rmsd in &[3.2f32, 3.8, 4.3, 4.8, 5.5] {
+                    let eval_verified = |q_len: u16, pct_id: u8| {
+                        let mut h = make_cf_test_hit(3, "1TST_A", 1, q_len, 1, q_len);
+                        h.span_len = span_len;
+                        h.aln_len = u32::from(q_len);
+                        h.matches_1d = (q_len * u16::from(pct_id)) / 100;
+                        h.mismatches_1d = q_len.saturating_sub(h.matches_1d);
+                        h.cov_query = 100;
+                        h.cov_target = u8::try_from(
+                            (usize::from(q_len) * 100 / usize::from(span_len.max(1))).min(100),
+                        )
+                        .unwrap_or(100);
+                        h.pct_id_1d = pct_id;
+                        h.pct_id_3di = 35;
+                        h.bit_score = 60.0;
+                        h.e_value = 1e-6;
+                        h.tm_score = tm;
+                        h.lddt = Some(lddt);
+                        h.superposed_rmsd_angstroms = Some(rmsd);
+                        passes_template_hit_gate(&h)
+                    };
+                    let id_grid = [5u8, 9, 10, 15, 19, 20, 22, 24, 25, 30];
+                    for &pct_id in &id_grid {
+                        let admit_79 = eval_verified(79, pct_id);
+                        let admit_80 = eval_verified(80, pct_id);
+                        assert!(
+                            !admit_79 || admit_80,
+                            "verified gate must be monotone across q_len 79->80 (span={span_len}, id={pct_id}, tm={tm}, lddt={lddt}, rmsd={rmsd})"
+                        );
+                    }
+                    for q_len in [65u16, 79, 80, 120] {
+                        for pair in id_grid.windows(2) {
+                            let a_lo = eval_verified(q_len, pair[0]);
+                            let a_hi = eval_verified(q_len, pair[1]);
+                            assert!(
+                                !a_lo || a_hi,
+                                "verified gate must be monotone across pct_id {}->{} (q_len={q_len}, span={span_len}, tm={tm}, lddt={lddt}, rmsd={rmsd})",
+                                pair[0],
+                                pair[1]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Unverified-gate monotonicity (`admit(79) => admit(80)`) & fail-closed non-finite/negative E-values.
+}
+
+#[test]
+fn template_hit_gate_unverified_monotonicity_and_invalid_evalue_fail_closed() {
+    for &aln_len in &[39u32, 40, 47, 48, 50, 60] {
+        for &pct_id in &[8u8, 10, 14, 15, 24, 25] {
+            for &pct_3di in &[30u8, 35, 40] {
+                for &ev in &[1e-7f64, 1e-4, 1e-2] {
+                    let eval_unverified = |q_len: u16| {
+                        let mut h = make_cf_test_hit(4, "1UNV_A", 1, q_len, 1, q_len);
+                        let pairs = u16::try_from(aln_len).unwrap_or(q_len).min(q_len);
+                        h.span_len = q_len;
+                        h.aln_len = aln_len;
+                        h.matches_1d = (pairs * u16::from(pct_id)) / 100;
+                        h.mismatches_1d = pairs.saturating_sub(h.matches_1d);
+                        h.cov_query =
+                            u8::try_from((usize::from(pairs) * 100 / usize::from(q_len)).min(100))
+                                .unwrap_or(100);
+                        h.cov_target = h.cov_query;
+                        h.pct_id_1d = pct_id;
+                        h.pct_id_3di = pct_3di;
+                        h.bit_score = 60.0;
+                        h.e_value = ev;
+                        h.superposed_rmsd_angstroms = None;
+                        h.lddt = None;
+                        passes_template_hit_gate(&h)
+                    };
+                    let a79 = eval_unverified(79);
+                    let a80 = eval_unverified(80);
+                    assert!(
+                        !a79 || a80,
+                        "unverified gate must be monotone across q_len 79->80 (aln={aln_len}, id={pct_id}, 3di={pct_3di}, ev={ev})"
+                    );
+                }
+            }
+        }
+    }
+
+    for bad_ev in [f64::NEG_INFINITY, f64::NAN, -1.0] {
+        let mut h = make_cf_test_hit(5, "1BAD_A", 1, 70, 1, 70);
+        h.span_len = 70;
+        h.aln_len = 60;
+        h.matches_1d = 8;
+        h.mismatches_1d = 52;
+        h.cov_query = 85;
+        h.cov_target = 85;
+        h.pct_id_1d = 12;
+        h.pct_id_3di = 50;
+        h.bit_score = 60.0;
+        h.e_value = bad_ev;
+        h.superposed_rmsd_angstroms = None;
+        h.lddt = None;
+        assert!(
+            !passes_template_hit_gate(&h),
+            "unverified gate must fail closed on invalid e_value={bad_ev}"
+        );
+    }
+}
+
+#[test]
 fn projected_query_3di_seed_compacted_atoms_verify_kabsch_and_exclude_unmodeled_none() {
     use pvault_storage::p3d::writer::StructureVaultWriter;
 

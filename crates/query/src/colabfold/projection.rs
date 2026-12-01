@@ -17,9 +17,10 @@ use bytes::Bytes;
 use pvault_core::delta::transcode_to_a3m;
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
-    CompositionBiasMode, PssmAlignmentOptions, PssmSeedCentroid, QueryPssmProfile, ScoringMode,
-    SeqAlignmentOptions, align_pssm_to_scratch_target_with_score_floor, align_query_to_centroid,
-    align_query_to_centroid_with_seq_options, with_tls_aligner_scratch,
+    CompositionBiasMode, PssmAlignmentOptions, PssmLocalCentroidSpec, PssmSeedCentroid,
+    QueryPssmProfile, ScoringMode, SeqAlignmentOptions,
+    align_pssm_local_sw_scratch_target_centroid, align_query_local_sw_scratch_target,
+    with_tls_aligner_scratch,
 };
 use pvault_core::types::{
     ClusterId, ConstructSpan1, EmittedRowSpan, RawClusterMeta, Residue, SeqId, SequenceDelta,
@@ -33,7 +34,6 @@ pub(super) struct ClusterDecodeContext<'a> {
     pub(super) q_res: &'a [Residue],
     pub(super) query_ascii: &'a [u8],
     pub(super) query_pssm: Option<&'a QueryPssmProfile>,
-    pub(super) query_comp_bias: &'a [i8],
     pub(super) header_format: MsaHeaderFormat,
 }
 
@@ -1247,48 +1247,55 @@ where
     front_load_diverse_with_slot_fn(&slab, selected_indices, |pos, _row_idx| pos)
 }
 
-fn align_centroid_for_projection(
-    dctx: &ClusterDecodeContext<'_>,
+pub(crate) fn align_centroid_for_projection_slices(
+    q_res: &[Residue],
+    query_pssm: Option<&QueryPssmProfile>,
     profile: &crate::reader::CentroidProfile,
-) -> SequenceDelta {
-    let q_res = dctx.q_res;
+) -> Option<SequenceDelta> {
     with_tls_aligner_scratch(|scratch| {
         scratch.target_aa.clear();
         scratch.target_aa.extend_from_slice(&profile.residues);
-        if let Some(pssm) = dctx.query_pssm
-            && let Some(aln) = align_pssm_to_scratch_target_with_score_floor(
+        if let Some(pssm) = query_pssm
+            && let Some(aln) = align_pssm_local_sw_scratch_target_centroid(
                 q_res,
                 pssm,
-                PssmAlignmentOptions {
-                    min_pct_id: 0,
-                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
-                    scoring_mode: ScoringMode::StandardBlosum62,
-                    centroid_entropy_bins: Some(&profile.entropy_bins),
+                PssmLocalCentroidSpec {
+                    opts: PssmAlignmentOptions {
+                        min_pct_id: 0,
+                        comp_bias: CompositionBiasMode::Disabled,
+                        scoring_mode: ScoringMode::StandardBlosum62,
+                        centroid_entropy_bins: Some(&profile.entropy_bins),
+                    },
+                    min_score: 1,
+                    precomputed_comp_bias: None,
                 },
-                i32::MIN,
-                None,
                 scratch,
             )
         {
-            return aln.query_to_centroid;
+            return Some(aln.query_to_centroid);
         }
-        if let Some(aln) = align_query_to_centroid_with_seq_options(
+        align_query_local_sw_scratch_target(
             q_res,
-            &profile.residues,
             SeqAlignmentOptions {
                 min_pct_id: 0,
-                min_score: i32::MIN,
-                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                min_score: 1,
+                comp_bias: CompositionBiasMode::Disabled,
                 scoring_mode: ScoringMode::StandardBlosum62,
                 centroid_entropy_bins: Some(&profile.entropy_bins),
-                precomputed_comp_bias: Some(dctx.query_comp_bias),
+                precomputed_comp_bias: None,
             },
+            None,
             scratch,
-        ) {
-            return aln.query_to_centroid;
-        }
-        align_query_to_centroid(q_res, &profile.residues).query_to_centroid
+        )
+        .map(|aln| aln.query_to_centroid)
     })
+}
+
+fn align_centroid_for_projection(
+    dctx: &ClusterDecodeContext<'_>,
+    profile: &crate::reader::CentroidProfile,
+) -> Option<SequenceDelta> {
+    align_centroid_for_projection_slices(dctx.q_res, dctx.query_pssm, profile)
 }
 
 fn delta_query_span_1based(delta: &SequenceDelta) -> Option<(u16, u16)> {
@@ -1548,17 +1555,19 @@ pub(crate) fn realign_projected_member_if_beneficial<S: VaultStorage>(
         {
             return false;
         }
-        let Some(aln) = align_pssm_to_scratch_target_with_score_floor(
+        let Some(aln) = align_pssm_local_sw_scratch_target_centroid(
             spec.tctx.query,
             spec.pssm,
-            PssmAlignmentOptions {
-                min_pct_id: 0,
-                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
-                scoring_mode: ScoringMode::StandardBlosum62,
-                centroid_entropy_bins: None,
+            PssmLocalCentroidSpec {
+                opts: PssmAlignmentOptions {
+                    min_pct_id: 0,
+                    comp_bias: CompositionBiasMode::Disabled,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: None,
+                },
+                min_score: 1,
+                precomputed_comp_bias: None,
             },
-            i32::MIN,
-            None,
             scratch,
         ) else {
             return false;
@@ -1598,10 +1607,21 @@ pub(crate) fn realign_projected_member_if_beneficial<S: VaultStorage>(
             return false;
         }
 
-        let trans_score = spec.pssm.score_a3m_row_gotoh(&seq_buf[seq_start..]);
-        let direct_score = spec.pssm.score_a3m_row_gotoh(direct_scratch);
-        let improves = direct_score > trans_score
-            || (direct_score == trans_score
+        let trans_score = spec
+            .pssm
+            .score_a3m_row_gotoh_unbiased(&seq_buf[seq_start..]);
+        let direct_score = spec.pssm.score_a3m_row_gotoh_unbiased(direct_scratch);
+        // Guard against local SW trimming weakly-conserved homologous terminal strands (e.g.
+        // β1/β4 sheet edges or heterodimer interface helices) for marginal score gains, while
+        // still accepting genuine non-homologous flanking-domain clipping (`>= 2` half-bits/col,
+        // i.e. `>= 1.0 bit/col` gain per dropped query column).
+        let dropped_cols = trans_profile
+            .non_gap_cols
+            .saturating_sub(direct_profile.non_gap_cols);
+        let required_score = trans_score.saturating_add(i32::from(dropped_cols).saturating_mul(2));
+        let improves = direct_score > required_score
+            || (dropped_cols == 0
+                && direct_score == trans_score
                 && direct_profile.total_internal_indels() < trans_profile.total_internal_indels());
         if improves {
             seq_buf.truncate(seq_start);
@@ -1620,7 +1640,7 @@ fn select_refined_centroid_alignment(
     if plan.hit_pct_id >= 50 || plan.meta.member_count <= 1 || dctx.query_pssm.is_none() {
         return None;
     }
-    let cand = align_centroid_for_projection(dctx, profile);
+    let cand = align_centroid_for_projection(dctx, profile)?;
     let keep = if let Some((ds0, de0)) = plan.domain_span_0based
         && usize::from(de0.saturating_sub(ds0)) * 2 <= dctx.q_res.len()
     {

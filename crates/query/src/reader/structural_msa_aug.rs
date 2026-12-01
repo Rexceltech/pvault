@@ -440,7 +440,10 @@ pub fn resolve_p3d_query_3d_evidence<S: VaultStorage>(
     {
         let params = HomologSearchParams {
             min_pct_id: 40,
-            centroid_len_bounds_override: Some(host_bounds),
+            centroid_len_policy: crate::reader::CentroidLengthPolicy::ExplicitBounds {
+                min_len: host_bounds.0,
+                max_len: host_bounds.1,
+            },
             ..HomologSearchParams::default()
         };
         hits = p1d.search_homologous_clusters_with_params(anchor_residues, &params);

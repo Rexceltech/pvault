@@ -1,9 +1,9 @@
 //! Stage-3 Paired Row Projection, `expandaln` Realignment & Inter-Chain PMI Disambiguation (`pvault_query::colabfold::multimer::pmi_decode`).
 
 use super::super::{
-    ChainQuery, DirectPssmRealignSpec, PairedMsaSlab, clip_a3m_terminal_target_overhangs_in_place,
-    compute_projected_indel_profile, front_load_diverse_projected_indices,
-    realign_projected_member_if_beneficial,
+    ChainQuery, DirectPssmRealignSpec, PairedMsaSlab, align_centroid_for_projection_slices,
+    clip_a3m_terminal_target_overhangs_in_place, compute_projected_indel_profile,
+    front_load_diverse_projected_indices, realign_projected_member_if_beneficial,
 };
 use super::pairing::{
     AmbiguousSpeciesCsr, AmbiguousSpeciesMeta, ChainTaxCandidate, ChainTaxCsr, WinningParalogSet,
@@ -23,12 +23,13 @@ type CachedClusterMap = HashMap<(usize, ClusterId), (CentroidProfile, SequenceDe
 
 fn build_paired_cluster_cache<S: VaultStorage>(
     reader: &VaultReader<S>,
-    chains: &[ChainQuery<'_>],
-    per_chain_tax_csr: &[ChainTaxCsr],
-    winning: &WinningParalogSet,
-    ambiguous: &AmbiguousSpeciesCsr,
+    spec: &PairedStage3DecodeSpec<'_>,
 ) -> anyhow::Result<CachedClusterMap> {
     let view = reader.index_view();
+    let chains = spec.chains;
+    let per_chain_tax_csr = spec.per_chain_tax_csr;
+    let winning = spec.winning;
+    let ambiguous = spec.ambiguous;
     let mut unique_keys: Vec<(usize, ClusterId)> = Vec::new();
     let mut seen_keys: HashSet<(usize, ClusterId)> = HashSet::new();
 
@@ -62,9 +63,23 @@ fn build_paired_cluster_cache<S: VaultStorage>(
                 .cluster_meta(cluster_id)
                 .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
             let profile = reader.unpack_centroid_profile(cluster_id)?;
-            let q_to_c = per_chain_tax_csr
-                .get(chain_idx)
-                .and_then(|csr| csr.cluster_deltas.get(&cluster_id).cloned())
+            let chain_pssm = spec.chain_pssms.get(chain_idx).copied().flatten();
+            let q_to_c = chain_pssm
+                .and_then(|pssm| {
+                    align_centroid_for_projection_slices(
+                        chains[chain_idx].residues,
+                        Some(pssm),
+                        &profile,
+                    )
+                })
+                .or_else(|| {
+                    per_chain_tax_csr
+                        .get(chain_idx)
+                        .and_then(|csr| csr.cluster_deltas.get(&cluster_id).cloned())
+                })
+                .or_else(|| {
+                    align_centroid_for_projection_slices(chains[chain_idx].residues, None, &profile)
+                })
                 .unwrap_or_else(|| {
                     align_query_to_centroid(chains[chain_idx].residues, &profile.residues)
                         .query_to_centroid
@@ -263,8 +278,7 @@ pub(super) fn decode_winning_paired_rows<S: VaultStorage>(
         return Ok(PairedMsaSlab::with_num_chains(num_chains));
     }
     let view = reader.index_view();
-    let cluster_cache =
-        build_paired_cluster_cache(reader, chains, spec.per_chain_tax_csr, winning, ambiguous)?;
+    let cluster_cache = build_paired_cluster_cache(reader, spec)?;
     let proj_ctx = RowProjectionContext {
         reader,
         view: &view,
@@ -400,8 +414,9 @@ fn finalize_paired_slab_order_and_cap(slab: &mut PairedMsaSlab, total_q_len: usi
             .cmp(&a.mean_pct_id.get())
             .then_with(|| a.tax_id.cmp(&b.tax_id))
     });
-    order.truncate(cap);
-    let ordered = front_load_diverse_projected_indices(total_q_len, |idx| slab.row_seq(idx), order);
+    let mut ordered =
+        front_load_diverse_projected_indices(total_q_len, |idx| slab.row_seq(idx), order);
+    ordered.truncate(cap);
     let mut sorted_rows = Vec::with_capacity(ordered.len());
     let mut sorted_ids = Vec::with_capacity(ordered.len() * stride);
     let mut sorted_ends = Vec::with_capacity(ordered.len() * stride);

@@ -1064,11 +1064,23 @@ fn append_hits_to_plans(
     added
 }
 
+#[inline]
+const fn explicit_centroid_len_policy(
+    bounds: Option<(u16, u16)>,
+) -> crate::reader::CentroidLengthPolicy {
+    match bounds {
+        Some((min_len, max_len)) => {
+            crate::reader::CentroidLengthPolicy::ExplicitBounds { min_len, max_len }
+        }
+        None => crate::reader::CentroidLengthPolicy::StrictNativeBounds,
+    }
+}
+
 fn collect_pass1_pooled_plans<S: VaultStorage>(
     reader: &VaultReader<S>,
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
-    centroid_len_bounds_override: Option<(u16, u16)>,
+    explicit_bounds: Option<(u16, u16)>,
 ) -> (Vec<PooledClusterPlan>, Vec<u32>, Vec<TransitiveClusterHit>) {
     let search_params = HomologSearchParams {
         min_pct_id: params.min_centroid_pct_id,
@@ -1077,7 +1089,7 @@ fn collect_pass1_pooled_plans<S: VaultStorage>(
         comp_bias: CompositionBiasMode::LocalSlidingWindow20,
         pass_mode: HomologSearchPassMode::SinglePassFast,
         candidate_seqs: params.filtered_seqs,
-        centroid_len_bounds_override,
+        centroid_len_policy: explicit_centroid_len_policy(explicit_bounds),
         ..HomologSearchParams::default()
     };
     let hits = reader.search_homologous_clusters_with_params(anchor_residues, &search_params);
@@ -1133,7 +1145,7 @@ fn expand_plans_with_pssm_pass2<S: VaultStorage>(
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
     pass1_hits: &[TransitiveClusterHit],
-    centroid_len_bounds_override: Option<(u16, u16)>,
+    explicit_bounds: Option<(u16, u16)>,
     seen_cids: &mut Vec<u32>,
     plans: &mut Vec<PooledClusterPlan>,
 ) -> usize {
@@ -1155,7 +1167,7 @@ fn expand_plans_with_pssm_pass2<S: VaultStorage>(
         pass_mode,
         candidate_seqs: params.filtered_seqs,
         external_seed_centroids: &seeds,
-        centroid_len_bounds_override,
+        centroid_len_policy: explicit_centroid_len_policy(explicit_bounds),
         ..HomologSearchParams::default()
     };
     let pass2_hits = reader.search_homologous_clusters_with_params(anchor_residues, &pass2_params);
@@ -2330,7 +2342,7 @@ fn maybe_expand_excised_domain_hosts<S: VaultStorage>(
         comp_bias: CompositionBiasMode::LocalSlidingWindow20,
         pass_mode: HomologSearchPassMode::SinglePassFast,
         candidate_seqs: params.filtered_seqs,
-        centroid_len_bounds_override: Some(host_bounds),
+        centroid_len_policy: explicit_centroid_len_policy(Some(host_bounds)),
         ..HomologSearchParams::default()
     };
     let host_hits = reader.search_homologous_clusters_with_params(anchor_residues, &search_params);
@@ -2371,7 +2383,7 @@ fn maybe_expand_with_pssm_pass2<S: VaultStorage>(
     reader: &VaultReader<S>,
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
-    centroid_len_bounds_override: Option<(u16, u16)>,
+    explicit_bounds: Option<(u16, u16)>,
     state: &mut SequencePoolState,
 ) -> PoolingPassOutcome {
     let pass1_neff = state.ekeberg.neff;
@@ -2387,7 +2399,7 @@ fn maybe_expand_with_pssm_pass2<S: VaultStorage>(
         anchor_residues,
         params,
         &state.pass1_hits,
-        centroid_len_bounds_override,
+        explicit_bounds,
         &mut state.seen_cids,
         &mut state.plans,
     );

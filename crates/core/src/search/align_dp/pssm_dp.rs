@@ -1234,6 +1234,18 @@ impl QueryPssmProfile {
     ///   (`first_q_col <= q_prev < last_q_col`), adding `g_open(q_prev) + k * g_ext(q_prev)`.
     #[must_use]
     pub fn score_a3m_row_gotoh(&self, a3m_row: &[u8]) -> i32 {
+        self.score_a3m_row_gotoh_with_bias(a3m_row, CompositionBiasMode::LocalSlidingWindow20)
+    }
+
+    /// Evaluates the exact local core-span Gotoh objective without local composition bias, matching
+    /// unbiased Local Smith–Waterman projection realignment (`INV-COLABFOLD-LOCAL-SW-PROJECTION-2`).
+    #[must_use]
+    pub fn score_a3m_row_gotoh_unbiased(&self, a3m_row: &[u8]) -> i32 {
+        self.score_a3m_row_gotoh_with_bias(a3m_row, CompositionBiasMode::Disabled)
+    }
+
+    #[must_use]
+    fn score_a3m_row_gotoh_with_bias(&self, a3m_row: &[u8], comp_bias: CompositionBiasMode) -> i32 {
         let q_len = self.len();
         if q_len == 0 || a3m_row.is_empty() {
             return 0;
@@ -1256,7 +1268,12 @@ impl QueryPssmProfile {
                     && let Some(res) = Residue::from_ascii(b)
                 {
                     let sub = i32::from(self.rows[q][res.as_usize()]);
-                    let bias = i32::from(self.local_comp_bias.get(q).copied().unwrap_or(0));
+                    let bias = match comp_bias {
+                        CompositionBiasMode::LocalSlidingWindow20 => {
+                            i32::from(self.local_comp_bias.get(q).copied().unwrap_or(0))
+                        }
+                        CompositionBiasMode::Disabled => 0,
+                    };
                     total_score = total_score.saturating_add(sub + bias);
                 }
                 idx += 1;

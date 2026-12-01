@@ -49,7 +49,10 @@ fn build_homolog_search_params(params: &SearchHomologsParams) -> QueryHomologSea
         pass_mode: HomologSearchPassMode::TwoPassAdaptive,
         candidate_seqs: None,
         external_seed_centroids: &[],
-        centroid_len_bounds_override: None,
+        centroid_len_policy:
+            pvault_query::reader::CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+                pvault_query::reader::ExcisedHostContainmentConfig::DISCOVERY_AND_AUDIT_DEFAULT,
+            ),
     }
 }
 

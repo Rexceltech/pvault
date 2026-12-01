@@ -301,7 +301,10 @@ pub fn search_best_pfam_fallback_cluster(
     let host_bounds = excised_domain_host_bounds(wt.len())?;
     let params = HomologSearchParams {
         min_pct_id: POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID,
-        centroid_len_bounds_override: Some(host_bounds),
+        centroid_len_policy: crate::reader::CentroidLengthPolicy::ExplicitBounds {
+            min_len: host_bounds.0,
+            max_len: host_bounds.1,
+        },
         ..HomologSearchParams::default()
     };
     pfam.search_homologous_clusters_with_params(wt, &params)
@@ -773,7 +776,10 @@ pub fn resolve_p3d_backbone_with_excised_slicing(
     let host_bounds = excised_domain_host_bounds(wt.len())?;
     let search_params = HomologSearchParams {
         min_pct_id: 40,
-        centroid_len_bounds_override: Some(host_bounds),
+        centroid_len_policy: crate::reader::CentroidLengthPolicy::ExplicitBounds {
+            min_len: host_bounds.0,
+            max_len: host_bounds.1,
+        },
         ..HomologSearchParams::default()
     };
     let mut hits = p3d

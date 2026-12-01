@@ -593,6 +593,29 @@ fn merge_mode2_direct_and_pssm_hits(
     by_chain.into_values().map(|(h, _)| h).collect()
 }
 
+/// Short-query threshold (`< 80 aa`) below which Rost (1999) twilight identity curves and
+/// Xu & Zhang (2010) short-chain random-pair TM-score tails tighten template fold admission
+/// (`INV-TEMPLATE-SHORT-ORPHAN-TM-GATE-3`).
+const SHORT_TEMPLATE_QUERY_LEN: u64 = 80;
+
+/// Dimensionally homogeneous, indel-invariant query-length estimator derived from ungapped
+/// aligned residue pairs (`matches_1d + mismatches_1d`) and `cov_query = floor(100 * pairs / q_len)`
+/// (`INV-TEMPLATE-SHORT-ORPHAN-TM-GATE-3`).
+#[inline]
+#[must_use]
+pub(crate) fn estimate_template_query_len(h: &P3dStructuralSearchHitDto) -> u64 {
+    let aligned_pairs = u64::from(h.matches_1d)
+        .saturating_add(u64::from(h.mismatches_1d))
+        .min(u64::from(h.aln_len));
+    let numerator = if aligned_pairs > 0 {
+        aligned_pairs
+    } else {
+        u64::from(h.aln_len.max(1))
+    };
+    let cov_q = u64::from(h.cov_query.max(1));
+    numerator.saturating_mul(100).div_ceil(cov_q).max(numerator)
+}
+
 /// Length-normalized Karlin–Altschul (1990) pairwise bit-score significance floor for
 /// $E_{\text{pair}} = q_{\text{len,est}} \cdot t_{\text{len}} \cdot 2^{-B} \le 10^{-4}$
 /// (`log2(10^4) = 13.287712`, floored at `25.0` bits; `INV-P0-1-TEMPLATE-SIG`).
@@ -603,47 +626,91 @@ fn merge_mode2_direct_and_pssm_hits(
     reason = "Estimated query/target lengths are bounded by u32 and fit cleanly in f64 mantissa"
 )]
 pub fn min_template_hit_bit_score(h: &P3dStructuralSearchHitDto) -> f64 {
-    let aln_len = u64::from(h.aln_len.max(1));
-    let cov_q = u64::from(h.cov_query.max(1));
-    let q_len_est = aln_len.saturating_mul(100).div_ceil(cov_q).max(aln_len);
+    let q_len_est = estimate_template_query_len(h);
     let t_len = u64::from(h.span_len.max(1));
     let search_area = (q_len_est as f64) * (t_len as f64);
     (search_area.log2() + 13.287_712_379_549_45_f64).max(25.0)
 }
 
 #[inline]
+fn passes_verified_template_3d_fold_gate(
+    h: &P3dStructuralSearchHitDto,
+    rmsd: f32,
+    q_len_est: u64,
+    is_larger_multidomain_target: bool,
+) -> bool {
+    if !rmsd.is_finite() || !h.tm_score.is_finite() {
+        return false;
+    }
+    if h.pct_id_1d < 10 {
+        return h.tm_score >= 0.50;
+    }
+    if h.pct_id_1d < 20 {
+        if q_len_est < SHORT_TEMPLATE_QUERY_LEN {
+            return h.tm_score >= 0.50;
+        }
+        return h.tm_score >= 0.45
+            || (is_larger_multidomain_target
+                && h.lddt.is_some_and(|l| l.is_finite() && l >= 0.50)
+                && rmsd <= 4.5);
+    }
+    let aln_span_denom = f32::from(
+        u16::try_from(h.aln_len)
+            .unwrap_or(u16::MAX)
+            .min(h.span_len)
+            .max(1),
+    );
+    let tm_aligned_span = h.tm_score * (f32::from(h.span_len) / aln_span_denom);
+    if q_len_est < SHORT_TEMPLATE_QUERY_LEN && h.pct_id_1d < 25 {
+        return h.tm_score >= 0.45
+            || (is_larger_multidomain_target
+                && h.lddt.is_some_and(|l| l.is_finite() && l >= 0.55)
+                && rmsd <= 3.5
+                && tm_aligned_span >= 0.50);
+    }
+    if h.tm_score >= 0.35 {
+        return true;
+    }
+    let larger_target_rescue = is_larger_multidomain_target
+        && h.lddt.is_some_and(|l| l.is_finite() && l >= 0.45)
+        && rmsd <= 5.0;
+    let multidomain_rigid_rescue = h.aln_len >= 30 && rmsd <= 4.0 && tm_aligned_span >= 0.45;
+    let short_high_id_rescue = (h.pct_id_1d >= 40 && h.aln_len >= 20)
+        || (h.aln_len >= 15 && h.cov_query >= 90 && h.pct_id_1d >= 80);
+    larger_target_rescue || multidomain_rigid_rescue || short_high_id_rescue
+}
+
+#[inline]
 fn passes_template_3d_fold_gate(
     h: &P3dStructuralSearchHitDto,
+    q_len_est: u64,
     is_larger_multidomain_target: bool,
 ) -> bool {
     if let Some(rmsd) = h.superposed_rmsd_angstroms {
-        if h.pct_id_1d < 20 {
-            return h.tm_score >= 0.45
-                || (is_larger_multidomain_target
-                    && h.lddt.is_some_and(|l| l >= 0.50)
-                    && rmsd <= 4.5);
-        }
-        if h.tm_score >= 0.35 {
-            return true;
-        }
-        let larger_target_rescue =
-            is_larger_multidomain_target && h.lddt.is_some_and(|l| l >= 0.45) && rmsd <= 5.0;
-        let aln_span_denom = f32::from(
-            u16::try_from(h.aln_len)
-                .unwrap_or(u16::MAX)
-                .min(h.span_len)
-                .max(1),
+        return passes_verified_template_3d_fold_gate(
+            h,
+            rmsd,
+            q_len_est,
+            is_larger_multidomain_target,
         );
-        let tm_aligned_span = h.tm_score * (f32::from(h.span_len) / aln_span_denom);
-        let multidomain_rigid_rescue = h.aln_len >= 30 && rmsd <= 4.0 && tm_aligned_span >= 0.45;
-        let short_high_id_rescue = (h.pct_id_1d >= 40 && h.aln_len >= 20)
-            || (h.aln_len >= 15 && h.cov_query >= 90 && h.pct_id_1d >= 80);
-        return larger_target_rescue || multidomain_rigid_rescue || short_high_id_rescue;
     }
-    // Unverified hits (`superposed_rmsd_angstroms.is_none()`) must never bypass `< 15%` 1D identity
-    // through `meets_global_cov` or `meets_local_domain` without strong `3Di` fold support.
-    h.pct_id_1d >= 15
-        || (h.e_value <= 1e-3 && h.pct_id_3di >= 35 && h.cov_query >= 50 && h.aln_len >= 40)
+    // Unverified hits (`superposed_rmsd_angstroms.is_none()`) enforce monotonic length-aware
+    // Rost (1999) 1D/3Di fold-purity gates and reject non-finite/negative E-values fail-closed
+    // (`INV-TEMPLATE-SHORT-ORPHAN-TM-GATE-3`).
+    let valid_ev = |cap: f64| h.e_value.is_finite() && h.e_value >= 0.0 && h.e_value <= cap;
+    let strong_3di_unverified =
+        valid_ev(1e-6) && h.pct_id_3di >= 40 && h.cov_query >= 60 && h.aln_len >= 50;
+    if q_len_est < SHORT_TEMPLATE_QUERY_LEN {
+        h.pct_id_1d >= 25 || (h.pct_id_1d >= 10 && strong_3di_unverified)
+    } else {
+        h.pct_id_1d >= 15
+            || (h.pct_id_1d >= 10
+                && valid_ev(1e-3)
+                && h.pct_id_3di >= 35
+                && h.cov_query >= 50
+                && h.aln_len >= 40)
+            || strong_3di_unverified
+    }
 }
 
 #[inline]
@@ -656,11 +723,9 @@ pub fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
     if f64::from(h.bit_score) < min_bits {
         return false;
     }
-    let aln_len = u64::from(h.aln_len.max(1));
-    let cov_q = u64::from(h.cov_query.max(1));
-    let q_len_est = aln_len.saturating_mul(100).div_ceil(cov_q).max(aln_len);
+    let q_len_est = estimate_template_query_len(h);
     let is_larger_multidomain_target = u64::from(h.span_len) > q_len_est;
-    if !passes_template_3d_fold_gate(h, is_larger_multidomain_target) {
+    if !passes_template_3d_fold_gate(h, q_len_est, is_larger_multidomain_target) {
         return false;
     }
     let meets_global_cov = h.cov_query >= 20

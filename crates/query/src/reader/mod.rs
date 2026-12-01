@@ -75,8 +75,9 @@ pub use pvault_storage::reader::{
     TerminiScanFilter, TerminusBound, TransitiveQueryContext, VaultReader,
 };
 pub use search::{
-    HomologSearchParams, PackedClusterVote, SeedCentroidEntry, Stage0ClusterCandidate,
-    TransitiveClusterHit, VaultSearchExt,
+    CentroidLengthPolicy, EXCISED_HOST_MAX_E_VALUE, ExcisedHostContainmentConfig,
+    ExcisedHostVaultScope, HomologSearchParams, PackedClusterVote, SeedCentroidEntry,
+    Stage0ClusterCandidate, TransitiveClusterHit, VaultSearchExt,
 };
 pub use search_3di::{
     P3dSearchFilterCtx, Structural3DiSearchParams, StructureVaultSearchExt,

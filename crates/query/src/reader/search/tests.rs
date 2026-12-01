@@ -743,6 +743,7 @@ fn test_sparse_pass2_native_member_seeds_respect_tenant_filter_and_preserve_inse
         PssmEnrichmentScope::BitmapFilter(None),
         16,
         15,
+        u16::MAX,
     );
     assert_eq!(
         seeds.count(),
@@ -765,6 +766,7 @@ fn test_sparse_pass2_native_member_seeds_respect_tenant_filter_and_preserve_inse
         PssmEnrichmentScope::BitmapFilter(Some(&centroid_only_bm)),
         16,
         15,
+        u16::MAX,
     );
     assert_eq!(
         filtered.count(),
@@ -1764,5 +1766,423 @@ fn test_explicit_cid_pin_fails_closed_without_unpinned_fallback() -> anyhow::Res
             "explicit_cid={bad_cid} must never fall back to another cluster (got {hits:?})"
         );
     }
+    Ok(())
+}
+
+fn make_excised_host_cluster_sto(
+    ac: &str,
+    acc: &str,
+    seq: &[pvault_core::types::Residue],
+    extra_members: &[(&str, Vec<pvault_core::types::Residue>)],
+) -> String {
+    use std::fmt::Write as _;
+    let seq_str: String = seq.iter().map(|r| r.to_ascii_upper() as char).collect();
+    let mut sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID {ac}\n#=GF AC {ac}.1\n{acc}/1-{} {seq_str}\n",
+        seq.len()
+    );
+    for (m_acc, m_seq) in extra_members {
+        let m_str: String = m_seq.iter().map(|r| r.to_ascii_upper() as char).collect();
+        let _ = writeln!(sto, "{m_acc}/1-{} {m_str}", m_seq.len());
+    }
+    sto.push_str("//\n");
+    sto
+}
+
+fn build_excised_host_fixture(
+    dir: &std::path::Path,
+) -> anyhow::Result<(
+    Vec<pvault_core::types::Residue>,
+    Vec<pvault_core::types::Residue>,
+    std::path::PathBuf,
+)> {
+    use pvault_core::types::{Residue, TopologyMode};
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let query = make_random_decoy_seq(0x1111_2222_3333_4444, 75);
+    let flank_n = make_random_decoy_seq(0xAAAA_0001_0002_0003, 200);
+    let flank_c = make_random_decoy_seq(0xBBBB_0004_0005_0006, 225);
+
+    let mut host1 = Vec::with_capacity(500);
+    host1.extend_from_slice(&flank_n);
+    host1.extend_from_slice(&query);
+    host1.extend_from_slice(&flank_c);
+
+    let alt_n = make_random_decoy_seq(0xCCCC_1001_1002_1003, 200);
+    let alt_c = make_random_decoy_seq(0xDDDD_2004_2005_2006, 225);
+    let mut homolog_dom = query.clone();
+    for (idx, r) in homolog_dom.iter_mut().enumerate() {
+        if idx % 2 == 1 {
+            let next = (r.as_u8() + 1) % 20;
+            *r = Residue::from_u8(next).expect("canonical residue");
+        }
+    }
+    let mut host2 = Vec::with_capacity(500);
+    host2.extend_from_slice(&alt_n);
+    host2.extend_from_slice(&homolog_dom);
+    host2.extend_from_slice(&alt_c);
+
+    let unrelated_core = make_random_decoy_seq(0xEEEE_9999_8888_7777, 75);
+    let mut flank_decoy = Vec::with_capacity(500);
+    flank_decoy.extend_from_slice(&flank_n);
+    flank_decoy.extend_from_slice(&unrelated_core);
+    flank_decoy.extend_from_slice(&flank_c);
+
+    let sponge = make_random_decoy_seq(0x5555_6666_7777_8888, 1_000);
+    let sto = [
+        make_excised_host_cluster_sto("PF_H1", "HOST1", &host1, &[]),
+        make_excised_host_cluster_sto("PF_H2", "HOST2", &host2, &[]),
+        make_excised_host_cluster_sto("PF_DF", "FLANK_DECOY", &flank_decoy, &[]),
+        make_excised_host_cluster_sto("PF_SP", "SPONGE1K", &sponge, &[]),
+    ]
+    .concat();
+    let vault_path = dir.join("excised_hosts.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    Ok((query, flank_n, vault_path))
+}
+
+#[test]
+fn excised_host_containment_rescues_multidomain_host_slices_seed_syncmers_and_rejects_sponge()
+-> anyhow::Result<()> {
+    use super::prefilter::aligned_target_slice_for_syncmers;
+    use super::{
+        CentroidLengthPolicy, ExcisedHostContainmentConfig, HomologSearchParams, VaultSearchExt,
+    };
+    use pvault_core::search::{
+        CompositionBiasMode, HomologSearchPassMode, extract_open_syncmers_residues,
+    };
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let tmp = tempfile::tempdir()?;
+    let (query, flank_n, vault_path) = build_excised_host_fixture(tmp.path())?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    // StrictNativeBounds caps at 2*75 = 150 aa, so 500-aa hosts are excluded when explicit bounds apply.
+    let strict_explicit = HomologSearchParams {
+        min_pct_id: 20,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::TwoPassForced,
+        centroid_len_policy: CentroidLengthPolicy::ExplicitBounds {
+            min_len: 30,
+            max_len: 150,
+        },
+        ..HomologSearchParams::default()
+    };
+    assert!(
+        reader
+            .search_homologous_clusters_with_params(&query, &strict_explicit)
+            .is_empty(),
+        "Native [30..150] bounds must miss 500-aa multi-domain hosts"
+    );
+
+    // AdaptiveExcisedHostContainment rescues HOST1 (Pass-1b) & HOST2 (Pass-2), rejecting decoys.
+    let adaptive_params = HomologSearchParams {
+        min_pct_id: 20,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::TwoPassForced,
+        centroid_len_policy: CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+            ExcisedHostContainmentConfig::COLABFOLD_DEFAULT,
+        ),
+        ..HomologSearchParams::default()
+    };
+    let hits = reader.search_homologous_clusters_with_params(&query, &adaptive_params);
+    let hit_accs: Vec<String> = hits
+        .iter()
+        .map(|h| {
+            reader
+                .metadata()
+                .get_accession(h.centroid_seq_id)
+                .expect("acc")
+        })
+        .collect();
+    let has_prefix = |p: &str| hit_accs.iter().any(|a| a.starts_with(p));
+    assert!(
+        has_prefix("HOST1"),
+        "Pass-1b must rescue HOST1 (got {hit_accs:?})"
+    );
+    assert!(
+        has_prefix("HOST2"),
+        "Pass-2 must discover divergent HOST2 (got {hit_accs:?})"
+    );
+    assert!(
+        !has_prefix("FLANK_DECOY"),
+        "Flanking-domain decoy must be rejected (got {hit_accs:?})"
+    );
+    assert!(
+        !has_prefix("SPONGE1K"),
+        "Random 1,000-aa sponge decoy must be rejected (got {hit_accs:?})"
+    );
+
+    let h1_hit = hits
+        .iter()
+        .find(|h| {
+            reader
+                .metadata()
+                .get_accession(h.centroid_seq_id)
+                .is_ok_and(|a| a.starts_with("HOST1"))
+        })
+        .expect("HOST1 hit");
+    let seeds = reader.extract_seed_centroids(&query, std::slice::from_ref(h1_hit), 1);
+    let sliced = aligned_target_slice_for_syncmers(&seeds[0], 150);
+    assert_eq!(
+        sliced.len(),
+        91,
+        "75-aa aligned domain + ±8 aa margin must slice 500-aa host to 91 aa"
+    );
+    let mut sliced_buckets = Vec::new();
+    let mut distal_flank_buckets = Vec::new();
+    extract_open_syncmers_residues(sliced, &mut sliced_buckets);
+    extract_open_syncmers_residues(&flank_n[..150], &mut distal_flank_buckets);
+    assert!(
+        sliced_buckets
+            .iter()
+            .all(|b| !distal_flank_buckets.contains(b)),
+        "Aligned-span seed slice must not emit syncmers from distal N-terminal flanking domain"
+    );
+    Ok(())
+}
+
+#[test]
+fn excised_host_containment_enforces_pass2_evalue_and_simd_floor_on_widened_hosts()
+-> anyhow::Result<()> {
+    use super::prefilter::TwilightAcceptancePolicy;
+    use super::{
+        CentroidLengthPolicy, EXCISED_HOST_MAX_E_VALUE, ExcisedHostContainmentConfig,
+        HomologSearchContext, HomologSearchParams,
+    };
+    use pvault_core::search::{
+        CompositionBiasMode, HomologSearchPassMode, KarlinAltschulStats,
+        min_raw_score_for_e_value_with_num_seqs,
+    };
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let query = make_random_decoy_seq(0x4242_1337_0001_0002, 65);
+    let sto = make_excised_host_cluster_sto("PF_Q", "Q0", &query, &[]);
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("ev_gate.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    let params = HomologSearchParams {
+        min_pct_id: 20,
+        max_e_value: None,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::TwoPassForced,
+        centroid_len_policy: CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+            ExcisedHostContainmentConfig::COLABFOLD_DEFAULT,
+        ),
+        ..HomologSearchParams::default()
+    };
+    let mut ctx = HomologSearchContext::new(&reader, &query, &params);
+    // Simulate production UniRef30 DB scale (20M centroids, 7B residues) to verify SIMD score floor.
+    ctx.db_num_seqs = 20_000_000;
+    ctx.db_total_residues = 7_000_000_000;
+    ctx.set_host_containment_window(
+        ctx.native_max_centroid_len.saturating_add(1),
+        ExcisedHostContainmentConfig::COLABFOLD_DEFAULT.max_host_len,
+        ExcisedHostContainmentConfig::COLABFOLD_DEFAULT,
+    );
+
+    let expected_floor = min_raw_score_for_e_value_with_num_seqs(
+        ctx.full_query_len_u16,
+        1_000,
+        ctx.db_total_residues,
+        ctx.db_num_seqs,
+        EXCISED_HOST_MAX_E_VALUE,
+    )
+    .max(1);
+    let min_len_scaled_score = i32::from(ctx.full_query_len_u16 / 3).max(28);
+    assert!(
+        expected_floor > min_len_scaled_score,
+        "sanity check: ev_floor(1e-2)={expected_floor} must exceed min_len_scaled_score={min_len_scaled_score}"
+    );
+    assert_eq!(
+        ctx.min_pass2_score_for_len(1_000, TwilightAcceptancePolicy::PssmShortlistFloor),
+        expected_floor,
+        "min_pass2_score_for_len must enforce ev_floor(1e-2) without min_len_scaled_score clamping on widened hosts"
+    );
+    assert_eq!(
+        ctx.min_pass1_score_for_len(1_000),
+        expected_floor,
+        "min_pass1_score_for_len must enforce ev_floor(1e-2) on widened hosts"
+    );
+
+    // High-coverage, >= 0.45 bits/col candidate on 1,000-aa host with E = 0.05 > 1e-2 MUST be rejected.
+    let bad_ev_ka = KarlinAltschulStats {
+        raw_score: 70,
+        bit_score: 35.0,
+        e_value: 0.05,
+    };
+    assert!(
+        !ctx.passes_host_containment_gate(1_000, 70, 50, bad_ev_ka),
+        "Widened 1,000-aa host with E=0.05 > 1e-2 must be rejected even when max_e_value is None"
+    );
+    let good_ev_ka = KarlinAltschulStats {
+        raw_score: 70,
+        bit_score: 35.0,
+        e_value: 1e-3,
+    };
+    assert!(
+        ctx.passes_host_containment_gate(1_000, 70, 50, good_ev_ka),
+        "Widened 1,000-aa host meeting cov>=50, bits/col>=0.45, E<=1e-2 must be admitted"
+    );
+    assert!(
+        !ctx.passes_host_containment_gate(1_000, 70, 0, good_ev_ka),
+        "Zero aligned columns must fail closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn excised_host_containment_zero_overhead_guards_on_domain_slice_and_long_queries()
+-> anyhow::Result<()> {
+    use super::{
+        CentroidLengthPolicy, ExcisedHostContainmentConfig, HomologSearchContext,
+        HomologSearchParams, VaultSearchExt,
+    };
+    use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode};
+    use pvault_core::types::{TopologyMode, VaultEntityKind};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let query = make_random_decoy_seq(0x9001_9002_9003_9004, 75);
+    let mut host = make_random_decoy_seq(0x8001_8002_8003_8004, 200);
+    host.extend_from_slice(&query);
+    host.extend_from_slice(&make_random_decoy_seq(0x7001_7002_7003_7004, 225));
+
+    let sto_dom = make_excised_host_cluster_sto("PF_D1", "DOM_HOST", &host, &[]);
+    let tmp = tempfile::tempdir()?;
+    let dom_path = tmp.path().join("domain_slice.pvault");
+    let mut dom_writer =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
+    parse_stockholm_stream(Cursor::new(sto_dom.as_bytes()), |c| {
+        dom_writer.add_cluster(c)
+    })?;
+    dom_writer.finish(&dom_path)?;
+    let dom_reader = VaultReader::open(LocalMmapStorage::open(&dom_path)?)?;
+    let adaptive = HomologSearchParams {
+        min_pct_id: 20,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::SinglePassFast,
+        centroid_len_policy: CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+            ExcisedHostContainmentConfig::COLABFOLD_DEFAULT,
+        ),
+        ..HomologSearchParams::default()
+    };
+    assert!(
+        HomologSearchContext::new(&dom_reader, &query, &adaptive)
+            .eligible_host_containment_config(&[])
+            .is_none(),
+        "DomainSlice vault must be ineligible under FullLengthProteinOnly"
+    );
+    assert!(
+        dom_reader
+            .search_homologous_clusters_with_params(&query, &adaptive)
+            .is_empty(),
+        "DomainSlice vault must not trigger Pass-1b host expansion"
+    );
+
+    let long_q = make_random_decoy_seq(0x1234_5678_9ABC_DEF0, 180);
+    let full_path = tmp.path().join("full_guards.pvault");
+    let mut full_writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_dom.as_bytes()), |c| {
+        full_writer.add_cluster(c)
+    })?;
+    full_writer.finish(&full_path)?;
+    let full_reader = VaultReader::open(LocalMmapStorage::open(&full_path)?)?;
+    assert!(
+        HomologSearchContext::new(&full_reader, &long_q, &adaptive)
+            .eligible_host_containment_config(&[])
+            .is_none()
+    );
+    let sub_ctx = HomologSearchContext::new_with_bounds_and_full_len(
+        &full_reader,
+        &query[..60],
+        &adaptive,
+        (24, 120),
+        75,
+    );
+    assert!(sub_ctx.eligible_host_containment_config(&[]).is_none());
+    Ok(())
+}
+
+#[test]
+fn excised_host_containment_small_vault_disjointness_and_audit_singleton_rescue()
+-> anyhow::Result<()> {
+    use super::VaultSearchExt;
+    use pvault_core::search::HomologSearchPassMode;
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let query = make_random_decoy_seq(0x9001_9002_9003_9004, 75);
+    let mut host = make_random_decoy_seq(0x8001_8002_8003_8004, 200);
+    host.extend_from_slice(&query);
+    host.extend_from_slice(&make_random_decoy_seq(0x7001_7002_7003_7004, 225));
+
+    let sto_full = [
+        make_excised_host_cluster_sto("PF_FRAG", "NAT_SINGLETON", &query, &[]),
+        make_excised_host_cluster_sto("PF_PARENT", "HOST_PARENT", &host, &[]),
+    ]
+    .concat();
+    let tmp = tempfile::tempdir()?;
+    let full_path = tmp.path().join("audit_rescue.pvault");
+    let mut full_writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_full.as_bytes()), |c| {
+        full_writer.add_cluster(c)
+    })?;
+    full_writer.finish(&full_path)?;
+    let full_reader = VaultReader::open(LocalMmapStorage::open(&full_path)?)?;
+
+    let audit_hits = full_reader.search_audit_homologous_clusters(
+        &query,
+        None,
+        HomologSearchPassMode::SinglePassFast,
+        None,
+    );
+    let mut cids: Vec<u32> = audit_hits.iter().map(|h| h.cluster_id.get()).collect();
+    let raw_len = cids.len();
+    cids.sort_unstable();
+    cids.dedup();
+    assert_eq!(
+        cids.len(),
+        raw_len,
+        "Pass-1 + Pass-1b must yield 0 duplicate cluster IDs"
+    );
+    let hit_accs: Vec<String> = audit_hits
+        .iter()
+        .map(|h| {
+            full_reader
+                .metadata()
+                .get_accession(h.centroid_seq_id)
+                .expect("acc")
+        })
+        .collect();
+    assert!(
+        hit_accs[0].starts_with("NAT_SINGLETON"),
+        "Bidirectional native-length parent must remain ranked first under AuditBidirectional (got {hit_accs:?})"
+    );
+    assert!(
+        hit_accs.iter().any(|a| a.starts_with("HOST_PARENT")),
+        "Audit search must not starve Pass-1b host rescue on a singleton native fragment (got {hit_accs:?})"
+    );
     Ok(())
 }

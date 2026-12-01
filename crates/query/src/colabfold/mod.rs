@@ -30,7 +30,6 @@ use crate::reader::{
 };
 use pvault_core::search::{
     CompositionBiasMode, HomologSearchPassMode, QueryPssmProfile, ScoringMode,
-    compute_local_composition_bias,
 };
 use pvault_core::types::{Percentage, Residue, SeqId, TaxId};
 use pvault_storage::backend::VaultStorage;
@@ -56,7 +55,7 @@ pub use multimer::{
 };
 pub use projection::filter_and_stratify_projected_rows;
 pub(crate) use projection::{
-    DirectPssmRealignSpec, build_cluster_expansion_pssm,
+    DirectPssmRealignSpec, align_centroid_for_projection_slices, build_cluster_expansion_pssm,
     clip_a3m_terminal_target_overhangs_in_place, compute_projected_indel_profile,
     front_load_diverse_projected_indices, realign_projected_member_if_beneficial,
 };
@@ -727,6 +726,16 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             );
         }
         let max_clusters_usize = usize::from(query.max_clusters.get());
+        let host_containment_cfg = match query.pass_mode {
+            HomologSearchPassMode::SinglePassFast => {
+                crate::reader::ExcisedHostContainmentConfig::DISCOVERY_AND_AUDIT_DEFAULT
+            }
+            HomologSearchPassMode::TwoPassAdaptive
+            | HomologSearchPassMode::TwoPassForced
+            | HomologSearchPassMode::ThreePassIterative => {
+                crate::reader::ExcisedHostContainmentConfig::COLABFOLD_DEFAULT
+            }
+        };
         let mut matched_clusters = self.search_homologous_clusters_with_params(
             q_res,
             &HomologSearchParams {
@@ -738,7 +747,10 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
                 pass_mode: query.pass_mode,
                 candidate_seqs: None,
                 external_seed_centroids: query.external_seed_centroids,
-                centroid_len_bounds_override: None,
+                centroid_len_policy:
+                    crate::reader::CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+                        host_containment_cfg,
+                    ),
             },
         );
         matched_clusters.truncate(max_clusters_usize);
@@ -784,13 +796,10 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             &query.filter,
         )
         .map(std::sync::Arc::new);
-        let mut query_comp_bias = Vec::new();
-        compute_local_composition_bias(q_res, &mut query_comp_bias);
         let dctx = projection::ClusterDecodeContext {
             q_res,
             query_ascii: &query_ascii,
             query_pssm: query_pssm.as_deref(),
-            query_comp_bias: &query_comp_bias,
             header_format: query.header_format,
         };
         let (scored_spans, cluster_bufs, total_candidate_seqs) =

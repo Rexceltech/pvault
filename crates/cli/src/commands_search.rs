@@ -273,7 +273,10 @@ fn run_search_sequence(
         },
         candidate_seqs: None,
         external_seed_centroids: &[],
-        centroid_len_bounds_override: None,
+        centroid_len_policy:
+            pvault_query::reader::CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+                pvault_query::reader::ExcisedHostContainmentConfig::DISCOVERY_AND_AUDIT_DEFAULT,
+            ),
     };
     let dto = group.search_homologs(
         query_seq,

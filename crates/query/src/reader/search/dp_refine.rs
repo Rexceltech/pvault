@@ -1,14 +1,15 @@
 //! DP Alignment, Tandem-Repeat Probing, Hit Finalization & Multi-Domain Search (`pvault_query::reader::search::dp_refine`).
 
 use super::prefilter::{
-    OrphanCentroidRange, OrphanRangeScanSpec, ProfilePassShortlistSpec, ProfilePassTier,
-    TwilightAcceptancePolicy,
+    EXCISED_HOST_SEED_WINDOW_MARGIN, OrphanCentroidRange, OrphanRangeScanSpec,
+    ProfilePassShortlistSpec, ProfilePassTier, TwilightAcceptancePolicy,
+    aligned_target_window_from_delta,
 };
 use super::{
-    ClusterFacetFilter, HomologSearchContext, HomologSearchParams, MAX_PASS1_PROFILE_SEEDS,
-    MAX_PASS2_SYNCMER_SEEDS, MAX_REPEATS_PER_CLUSTER, MAX_UNCOVERED_DOMAIN_SPANS,
-    MIN_UNCOVERED_DOMAIN_LEN, MULTIDOMAIN_UNIT_MAX_E_VALUE, ORPHAN_FALLBACK_MAX_MIN_PCT_ID,
-    ORPHAN_FALLBACK_MIN_DIAG_SCORE, ORPHAN_FALLBACK_MIN_QUERY_LEN,
+    CentroidLengthPolicy, ClusterFacetFilter, ExcisedHostContainmentConfig, HomologSearchContext,
+    HomologSearchParams, MAX_PASS1_PROFILE_SEEDS, MAX_PASS2_SYNCMER_SEEDS, MAX_REPEATS_PER_CLUSTER,
+    MAX_UNCOVERED_DOMAIN_SPANS, MIN_UNCOVERED_DOMAIN_LEN, MULTIDOMAIN_UNIT_MAX_E_VALUE,
+    ORPHAN_FALLBACK_MAX_MIN_PCT_ID, ORPHAN_FALLBACK_MIN_DIAG_SCORE, ORPHAN_FALLBACK_MIN_QUERY_LEN,
     ORPHAN_FALLBACK_RANGE_A_HIT_CEILING, ORPHAN_FALLBACK_RANGE_B_HIT_CEILING,
     PASS2_DEEP_TWILIGHT_MAX_E_VALUE, PASS2_SHORT_QUERY_MAX_E_VALUE, PASS2_TWILIGHT_MAX_E_VALUE,
     PASS2_TWILIGHT_MIN_COV, PASS2_TWILIGHT_MIN_PCT_ID, PASS2_TWILIGHT_MIN_QUERY_COV,
@@ -419,11 +420,61 @@ struct NativeMemberSeedDecodeParams<'a> {
     quota: usize,
     max_total_seeds: usize,
     min_seq_len: usize,
+    native_max_centroid_len: u16,
+}
+
+#[derive(Copy, Clone)]
+enum MemberSeedWindow {
+    FullSequence,
+    AlignedHostCols { start: usize, end: usize },
+    ClampedPrefix(usize),
+}
+
+fn decode_member_seed_into_scratch(
+    dctx: &DeltaDecodeContext<'_>,
+    rec: &[u8],
+    window: MemberSeedWindow,
+    col_scratch: &mut Vec<u8>,
+    seq_scratch: &mut Vec<Residue>,
+) -> bool {
+    seq_scratch.clear();
+    match window {
+        MemberSeedWindow::FullSequence => {
+            decode_record_to_sequence_with_lut_into(dctx, rec, seq_scratch).is_ok()
+        }
+        MemberSeedWindow::ClampedPrefix(cap) => {
+            if decode_record_to_sequence_with_lut_into(dctx, rec, seq_scratch).is_err() {
+                return false;
+            }
+            seq_scratch.truncate(cap);
+            true
+        }
+        MemberSeedWindow::AlignedHostCols { start, end } => {
+            col_scratch.resize(end, PSSM_PROJECTED_GAP_BYTE);
+            if decode_record_to_centroid_columns_prefix_with_lut_into(
+                dctx,
+                rec,
+                &mut col_scratch[..end],
+                end.saturating_sub(1),
+            )
+            .is_err()
+            {
+                return false;
+            }
+            for &b in &col_scratch[start..end] {
+                if let Some(res) = Residue::from_u8(b) {
+                    seq_scratch.push(res);
+                }
+            }
+            true
+        }
+    }
 }
 
 fn decode_cluster_native_member_seeds<S: VaultStorage>(
     reader: &VaultReader<S>,
     params: NativeMemberSeedDecodeParams<'_>,
+    col_scratch: &mut Vec<u8>,
     seq_scratch: &mut Vec<Residue>,
     out: &mut ExtraNativeMemberSeeds,
 ) {
@@ -458,6 +509,19 @@ fn decode_cluster_native_member_seeds<S: VaultStorage>(
     let Ok(profile) = reader.unpack_centroid_profile(lc.cluster_id) else {
         return;
     };
+    let seed_window = if lc.centroid_len > params.native_max_centroid_len {
+        if let Some((start, end)) = aligned_target_window_from_delta(
+            lc.query_to_centroid,
+            profile.residues.len(),
+            EXCISED_HOST_SEED_WINDOW_MARGIN,
+        ) {
+            MemberSeedWindow::AlignedHostCols { start, end }
+        } else {
+            MemberSeedWindow::ClampedPrefix(usize::from(params.native_max_centroid_len))
+        }
+    } else {
+        MemberSeedWindow::FullSequence
+    };
     let tables = &view.header().global_rans_cdfs;
     let luts = reader.decode_luts();
     let mut added = 0usize;
@@ -488,8 +552,7 @@ fn decode_cluster_native_member_seeds<S: VaultStorage>(
             col_entropy_bins: &profile.entropy_bins,
             pct_id_to_centroid: entry.pct_id_to_centroid,
         };
-        seq_scratch.clear();
-        if decode_record_to_sequence_with_lut_into(&dctx, rec, seq_scratch).is_ok()
+        if decode_member_seed_into_scratch(&dctx, rec, seed_window, col_scratch, seq_scratch)
             && seq_scratch.len() >= params.min_seq_len
         {
             if out.offsets.is_empty() {
@@ -512,6 +575,7 @@ pub(super) fn collect_sparse_pass2_native_member_seeds<S: VaultStorage>(
     scope: PssmEnrichmentScope<'_>,
     max_extra_seeds: usize,
     min_seq_len: usize,
+    native_max_centroid_len: u16,
 ) -> ExtraNativeMemberSeeds {
     let mut out = ExtraNativeMemberSeeds::default();
     if max_extra_seeds == 0 || !local_clusters.iter().any(|c| c.member_count > 1) {
@@ -523,6 +587,7 @@ pub(super) fn collect_sparse_pass2_native_member_seeds<S: VaultStorage>(
         .count()
         .min(ULTRA_SHALLOW_PASS2_STAGE0_CLUSTER_GATE);
     let per_cluster_cap = max_extra_seeds.div_ceil(multi_count.max(1)).clamp(2, 6);
+    let mut col_scratch = Vec::new();
     let mut seq_scratch = Vec::new();
     let mut expanded_clusters = 0usize;
 
@@ -545,7 +610,9 @@ pub(super) fn collect_sparse_pass2_native_member_seeds<S: VaultStorage>(
                 quota,
                 max_total_seeds: max_extra_seeds,
                 min_seq_len,
+                native_max_centroid_len,
             },
+            &mut col_scratch,
             &mut seq_scratch,
             &mut out,
         );
@@ -679,6 +746,7 @@ struct OrphanSweepCtx<'a> {
 }
 
 struct Pass2EvGateInput {
+    centroid_len: u16,
     ka_e_value: f64,
     scaled_score: i32,
     effective_pct: u8,
@@ -770,7 +838,8 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let is_sub_unit_regime = usize::from(meta.centroid_len) * 2 <= self.full_query_len
             || self.query.len() < self.full_query_len
             || local_offset_0based > 0;
-        let aligned_cols = if is_sub_unit_regime {
+        let is_widened_host = self.is_widened_host_centroid(meta.centroid_len);
+        let aligned_cols = if is_sub_unit_regime || is_widened_host {
             aln.aligned_cols()
         } else {
             0
@@ -803,6 +872,9 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             self.db_total_residues,
             self.db_num_seqs,
         );
+        if !self.passes_host_containment_gate(meta.centroid_len, full_cov_query, aligned_cols, ka) {
+            return None;
+        }
         if let Some(max_ev) = self.params.max_e_value {
             if ka.e_value > max_ev.get() {
                 return None;
@@ -847,6 +919,17 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
 
     #[inline]
     fn passes_pass2_e_value_gate(&self, input: &Pass2EvGateInput) -> bool {
+        if self.is_widened_host_centroid(input.centroid_len) {
+            let host_cap = self.effective_host_max_ev();
+            let required_ev = if input.passes_global_cov {
+                host_cap
+            } else {
+                host_cap.min(MULTIDOMAIN_UNIT_MAX_E_VALUE)
+            };
+            return input.ka_e_value.is_finite()
+                && input.ka_e_value >= 0.0
+                && input.ka_e_value <= required_ev;
+        }
         if matches!(input.policy, TwilightAcceptancePolicy::OrphanCentroidSweep) {
             let effective_ev_cap = self.orphan_effective_ev_cap();
             let required_ev = if input.passes_global_cov {
@@ -896,7 +979,8 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let is_sub_unit_regime = usize::from(meta.centroid_len) * 2 <= self.full_query_len
             || self.query.len() < self.full_query_len
             || local_offset_0based > 0;
-        let aligned_cols = if is_sub_unit_regime {
+        let is_widened_host = self.is_widened_host_centroid(meta.centroid_len);
+        let aligned_cols = if is_sub_unit_regime || is_widened_host {
             aln.aligned_cols()
         } else {
             0
@@ -943,7 +1027,11 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             self.db_total_residues,
             self.db_num_seqs,
         );
+        if !self.passes_host_containment_gate(meta.centroid_len, full_cov_query, aligned_cols, ka) {
+            return None;
+        }
         if !self.passes_pass2_e_value_gate(&Pass2EvGateInput {
+            centroid_len: meta.centroid_len,
             ka_e_value: ka.e_value,
             scaled_score,
             effective_pct,
@@ -1151,6 +1239,12 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 if let Some(cid) = ClusterId::new(c_idx as u32)
                     && let Some(meta) = view.cluster_meta(cid)
                 {
+                    if self.enforce_len_bounds_on_small_vault
+                        && (meta.centroid_len < self.min_centroid_len
+                            || meta.centroid_len > self.max_centroid_len)
+                    {
+                        return acc;
+                    }
                     with_tls_aligner_scratch(|scratch| {
                         self.push_pass1_candidate_hits(c_idx, &meta, scratch, &mut acc);
                     });
@@ -1283,6 +1377,12 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 if let Some(cid) = ClusterId::new(c_idx as u32)
                     && let Some(meta) = view.cluster_meta(cid)
                 {
+                    if self.enforce_len_bounds_on_small_vault
+                        && (meta.centroid_len < self.min_centroid_len
+                            || meta.centroid_len > self.max_centroid_len)
+                    {
+                        return acc;
+                    }
                     if let Some(filter_bm) = candidate_seqs
                         && filter_bm.range_cardinality(meta.seq_id_range()) == 0
                     {
@@ -1298,6 +1398,59 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 a.extend(b);
                 a
             })
+    }
+
+    /// Returns `Some(cfg)` iff this primary full-query search context is eligible to execute
+    /// disjoint Pass-1b excised-domain multi-domain host containment on `hits`
+    /// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+    pub(super) fn eligible_host_containment_config(
+        &self,
+        hits: &[TransitiveClusterHit],
+    ) -> Option<ExcisedHostContainmentConfig> {
+        let CentroidLengthPolicy::AdaptiveExcisedHostContainment(cfg) =
+            self.params.centroid_len_policy
+        else {
+            return None;
+        };
+        if self.query.len() != self.full_query_len
+            || !cfg.is_eligible_for_query(self.query.len(), self.reader.entity_kind())
+            || self.native_max_centroid_len >= cfg.max_host_len
+            || !cfg.hits_are_sparse(hits)
+        {
+            return None;
+        }
+        Some(cfg)
+    }
+
+    /// Executes disjoint Pass-1b host containment strictly over `(native_max + 1)..=cfg.max_host_len`,
+    /// merges deduplicated host hits into `hits`, updates `seen_clusters`, and leaves
+    /// `(host_min..=cfg.max_host_len)` + `active_host_containment = Some(cfg)` active so any
+    /// immediately following host Pass-2b/3b stage remains disjoint from native-length centroids
+    /// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+    pub(super) fn run_disjoint_host_containment_pass1b(
+        &mut self,
+        cfg: ExcisedHostContainmentConfig,
+        hits: &mut Vec<TransitiveClusterHit>,
+        seen_clusters: &mut RoaringBitmap,
+    ) -> usize {
+        for hit in hits.iter() {
+            seen_clusters.insert(hit.cluster_id.get());
+        }
+        let host_min = self.native_max_centroid_len.saturating_add(1);
+        self.set_host_containment_window(host_min, cfg.max_host_len, cfg);
+        let pass1b_hits = self.run_pass1();
+        let mut added = 0usize;
+        for hit in pass1b_hits {
+            if !seen_clusters.contains(hit.cluster_id.get()) {
+                hits.push(hit);
+                added += 1;
+            }
+        }
+        let start_new = hits.len().saturating_sub(added);
+        for hit in &hits[start_new..] {
+            seen_clusters.insert(hit.cluster_id.get());
+        }
+        added
     }
 
     pub(super) fn build_explicit_cluster_hit(
@@ -1641,6 +1794,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             PssmEnrichmentScope::BitmapFilter(self.params.candidate_seqs),
             max_extra_native,
             15.min(self.query.len()).max(1),
+            self.native_max_centroid_len,
         );
         let pssm = QueryPssmProfile::from_seed_centroids(self.query, &seed_refs);
         let shortlist_spec = ProfilePassShortlistSpec {
@@ -2139,6 +2293,43 @@ fn extract_uncovered_domain_segments(
     segments
 }
 
+fn run_adaptive_host_containment_stage<S: VaultStorage>(
+    ctx: &mut HomologSearchContext<'_, S>,
+    cfg: ExcisedHostContainmentConfig,
+    hits: &mut Vec<TransitiveClusterHit>,
+    seen_clusters: &mut RoaringBitmap,
+    seed_cache: &mut std::collections::HashMap<ClusterId, SeedCentroidEntry>,
+    initialized_tracking: &mut bool,
+) {
+    let native_min = ctx.min_centroid_len;
+    let native_max = ctx.native_max_centroid_len;
+    let pre_host_hits_len = hits.len();
+    let pass1b_added = ctx.run_disjoint_host_containment_pass1b(cfg, hits, seen_clusters);
+    *initialized_tracking = true;
+    if pass1b_added > 0 {
+        sort_homolog_hits(hits);
+    }
+    // Run disjoint host Pass 2b / 3b strictly over `(native_max + 1)..=cfg.max_host_len` so
+    // `200..4,096 aa` proteins never evict native-length clusters from Stage-0/1 TopK shortlists.
+    if ctx.should_run_pass2(hits) {
+        seed_cache.reserve(MAX_PASS1_PROFILE_SEEDS * 2);
+        let host_pass1_len = hits.len();
+        let host_pass2_added = ctx.run_profile_pass(hits, seen_clusters, 0, seed_cache);
+        if ctx.should_run_pass3(hits, host_pass2_added) {
+            let _ = ctx.run_profile_pass(hits, seen_clusters, host_pass1_len, seed_cache);
+        }
+        // If native Pass 1 had zero seeds, also let rescued host seeds sweep the native length
+        // band `native_min..=native_max` once to recover distant single-domain twilight homologs.
+        if pre_host_hits_len == 0 && !hits.is_empty() {
+            ctx.min_centroid_len = native_min;
+            ctx.max_centroid_len = native_max;
+            let _ = ctx.run_profile_pass(hits, seen_clusters, 0, seed_cache);
+        }
+    }
+    ctx.min_centroid_len = native_min;
+    ctx.max_centroid_len = cfg.max_host_len;
+}
+
 pub(super) fn run_window_homolog_search_with_stats<S: VaultStorage>(
     reader: &VaultReader<S>,
     window_query: &[Residue],
@@ -2147,7 +2338,7 @@ pub(super) fn run_window_homolog_search_with_stats<S: VaultStorage>(
     full_query_len: usize,
     orphan_policy: OrphanFallbackPolicy,
 ) -> (Vec<TransitiveClusterHit>, OrphanScanStats) {
-    let ctx = HomologSearchContext::new_with_bounds_and_full_len(
+    let mut ctx = HomologSearchContext::new_with_bounds_and_full_len(
         reader,
         window_query,
         params,
@@ -2156,21 +2347,35 @@ pub(super) fn run_window_homolog_search_with_stats<S: VaultStorage>(
     );
     let mut hits = ctx.run_pass1();
     sort_homolog_hits(&mut hits);
-    let run_pass2 = ctx.should_run_pass2(&hits);
     let mut seen_clusters = RoaringBitmap::new();
     let mut seed_cache = std::collections::HashMap::new();
     let mut initialized_tracking = false;
-    if run_pass2 {
+    // Phase A: complete native-length Pass 2 / Pass 3 strictly inside `native_min..=native_max`
+    // before evaluating adaptive excised-domain host containment, protecting deep native families
+    // (e.g., 1APS 98 aa) from Stage-0/1 TopK eviction by `200..4,096 aa` multi-domain proteins.
+    if ctx.should_run_pass2(&hits) {
         for hit in &hits {
             seen_clusters.insert(hit.cluster_id.get());
         }
-        seed_cache.reserve(MAX_PASS1_PROFILE_SEEDS * 2);
         initialized_tracking = true;
+        seed_cache.reserve(MAX_PASS1_PROFILE_SEEDS * 2);
         let pass1_len = hits.len();
         let pass2_added = ctx.run_profile_pass(&mut hits, &mut seen_clusters, 0, &mut seed_cache);
         if ctx.should_run_pass3(&hits, pass2_added) {
             let _ = ctx.run_profile_pass(&mut hits, &mut seen_clusters, pass1_len, &mut seed_cache);
         }
+    }
+    // Phase B: if post-native search is still sparse on an eligible excised domain, run disjoint
+    // multi-domain host containment strictly over `(native_max + 1)..=cfg.max_host_len`.
+    if let Some(cfg) = ctx.eligible_host_containment_config(&hits) {
+        run_adaptive_host_containment_stage(
+            &mut ctx,
+            cfg,
+            &mut hits,
+            &mut seen_clusters,
+            &mut seed_cache,
+            &mut initialized_tracking,
+        );
     }
     let orphan_stats = if ctx.should_run_orphan_centroid_scan(&hits, orphan_policy) {
         if !initialized_tracking {
@@ -2205,6 +2410,39 @@ pub(super) fn run_window_homolog_search<S: VaultStorage>(
     .0
 }
 
+#[inline]
+const fn is_strong_bidirectional_native_hit(hit: &TransitiveClusterHit) -> bool {
+    hit.pct_id_aligned >= 50 && hit.cov_query >= 70 && hit.cov_target >= 50
+}
+
+fn merge_audit_pass1_with_host_containment<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    ctx: &mut HomologSearchContext<'_, S>,
+    hits: &mut Vec<TransitiveClusterHit>,
+) {
+    let has_strong_native_multimember = hits
+        .iter()
+        .any(|h| h.member_count >= 2 && is_strong_bidirectional_native_hit(h));
+    if has_strong_native_multimember {
+        sort_audit_homolog_hits_for_reader(reader, hits);
+        return;
+    }
+    let Some(cfg) = ctx.eligible_host_containment_config(hits) else {
+        sort_audit_homolog_hits_for_reader(reader, hits);
+        return;
+    };
+    let native_count = hits.len();
+    let has_strong_native_anchor = hits.iter().any(is_strong_bidirectional_native_hit);
+    let mut seen = RoaringBitmap::new();
+    let added = ctx.run_disjoint_host_containment_pass1b(cfg, hits, &mut seen);
+    if added > 0 && has_strong_native_anchor {
+        sort_audit_homolog_hits_for_reader(reader, &mut hits[..native_count]);
+        sort_audit_homolog_hits_for_reader(reader, &mut hits[native_count..]);
+    } else {
+        sort_audit_homolog_hits_for_reader(reader, hits);
+    }
+}
+
 pub(super) fn run_audit_window_search<S: VaultStorage>(
     reader: &VaultReader<S>,
     window_query: &[Residue],
@@ -2217,7 +2455,7 @@ pub(super) fn run_audit_window_search<S: VaultStorage>(
         params.pass_mode,
         HomologSearchPassMode::TwoPassForced | HomologSearchPassMode::ThreePassIterative
     ) {
-        let ctx = HomologSearchContext::new_with_bounds_and_full_len(
+        let mut ctx = HomologSearchContext::new_with_bounds_and_full_len(
             reader,
             window_query,
             params,
@@ -2225,11 +2463,11 @@ pub(super) fn run_audit_window_search<S: VaultStorage>(
             full_query_len,
         );
         if let Some(mut fast_hits) = ctx.try_fast_audit_pass1() {
-            sort_audit_homolog_hits_for_reader(reader, &mut fast_hits);
+            merge_audit_pass1_with_host_containment(reader, &mut ctx, &mut fast_hits);
             return fast_hits;
         }
         let mut pass1_hits = ctx.run_pass1();
-        sort_audit_homolog_hits_for_reader(reader, &mut pass1_hits);
+        merge_audit_pass1_with_host_containment(reader, &mut ctx, &mut pass1_hits);
         if !pass1_hits.is_empty() || params.external_seed_centroids.is_empty() {
             return pass1_hits;
         }

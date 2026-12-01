@@ -20,13 +20,14 @@ use crate::prosite::PrositePattern;
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
-    LocalSwPass1Profile, ScoringMode, StripedLocalSwPssmI16, compute_local_composition_bias,
-    homolog_centroid_len_bounds, min_raw_score_for_e_value_with_num_seqs,
+    KarlinAltschulStats, LocalSwPass1Profile, ScoringMode, StripedLocalSwPssmI16,
+    compute_local_composition_bias, homolog_centroid_len_bounds,
+    min_raw_score_for_e_value_with_num_seqs,
 };
 use pvault_core::simd::{MAX_I16_SCORE_ONLY_DP_LEN, StripedLocalSwProfileI32};
 use pvault_core::types::{
     CentroidColSpan1, ClusterId, ConstructSpan1, EntropyBin, RawClusterMeta, Residue, SeqId,
-    SequenceDelta, Span1,
+    SequenceDelta, Span1, VaultEntityKind,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::reader::VaultReader;
@@ -245,6 +246,117 @@ pub struct SeedCentroidEntry {
     pub member_count: u32,
 }
 
+/// Maximum Karlin-Altschul E-value (`1e-2`) permitted for any widened multi-domain host hit
+/// (`centroid_len > native_max_centroid_len`) across Pass 1b, Pass 2, Pass 3, and A2
+/// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+pub const EXCISED_HOST_MAX_E_VALUE: f64 = 1e-2;
+
+/// Vault entity-kind scope eligible for adaptive excised-domain multi-domain host containment
+/// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ExcisedHostVaultScope {
+    /// Restricts adaptive host expansion strictly to [`VaultEntityKind::FullLengthProtein`] vaults
+    /// (`uniref30`, `sprot`, `colabfold_envdb`), keeping `pfam_a` (`DomainSlice`) at `0 ns` overhead.
+    FullLengthProteinOnly,
+    /// Permits adaptive host expansion across both `FullLengthProtein` and `DomainSlice` vaults.
+    AnyVaultEntityKind,
+}
+
+const _: () = assert!(core::mem::size_of::<ExcisedHostVaultScope>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ExcisedHostVaultScope>>() == 1);
+
+impl ExcisedHostVaultScope {
+    #[inline]
+    #[must_use]
+    pub const fn allows(self, kind: VaultEntityKind) -> bool {
+        match self {
+            Self::FullLengthProteinOnly => matches!(kind, VaultEntityKind::FullLengthProtein),
+            Self::AnyVaultEntityKind => true,
+        }
+    }
+}
+
+/// Configuration for adaptive excised-domain multi-domain host containment inside
+/// `pvault-query::reader::search` (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ExcisedHostContainmentConfig {
+    /// Vault entity kinds eligible for Pass-1b host expansion.
+    pub vault_scope: ExcisedHostVaultScope,
+    /// Maximum query length eligible for excised-domain host containment.
+    pub max_query_len: u16,
+    /// Upper centroid length ceiling for multi-domain hosts (`<= 4_096`).
+    pub max_host_len: u16,
+    /// Native Pass-1 cluster count below which disjoint Pass-1b host expansion triggers.
+    pub trigger_min_clusters: u16,
+    /// Native Pass-1 summed `member_count` below which disjoint Pass-1b host expansion triggers.
+    pub trigger_min_members: u32,
+    /// Minimum query coverage (`%`) required on widened host hits (`centroid_len > native_max`).
+    pub min_host_query_cov: u8,
+    /// Minimum Karlin-Altschul bit density in hundredths of bits per aligned column (`45` = `0.45`).
+    pub min_host_bits_per_col_centi: u8,
+}
+
+impl ExcisedHostContainmentConfig {
+    /// Canonical preset for `ColabFold` unpaired MSA & multimer pairing (`uniref30`, `envdb`).
+    pub const COLABFOLD_DEFAULT: Self = Self {
+        vault_scope: ExcisedHostVaultScope::FullLengthProteinOnly,
+        max_query_len: 160,
+        max_host_len: 4_096,
+        trigger_min_clusters: 64,
+        trigger_min_members: 4_000,
+        min_host_query_cov: 50,
+        min_host_bits_per_col_centi: 45,
+    };
+
+    /// Canonical preset for 4-surface homolog discovery (CLI, MCP, REST/Web, SDK) & Construct Audit.
+    pub const DISCOVERY_AND_AUDIT_DEFAULT: Self = Self {
+        vault_scope: ExcisedHostVaultScope::FullLengthProteinOnly,
+        max_query_len: 160,
+        max_host_len: 4_096,
+        trigger_min_clusters: 16,
+        trigger_min_members: 256,
+        min_host_query_cov: 50,
+        min_host_bits_per_col_centi: 45,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn is_eligible_for_query(
+        self,
+        query_len: usize,
+        entity_kind: VaultEntityKind,
+    ) -> bool {
+        query_len > 0
+            && query_len <= (self.max_query_len as usize)
+            && self.vault_scope.allows(entity_kind)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn hits_are_sparse(self, hits: &[TransitiveClusterHit]) -> bool {
+        if hits.len() < usize::from(self.trigger_min_clusters) {
+            return true;
+        }
+        let total_members: usize = hits
+            .iter()
+            .fold(0usize, |acc, h| acc.saturating_add(h.member_count as usize));
+        total_members < (self.trigger_min_members as usize)
+    }
+}
+
+/// Closed policy controlling Stage-0/1 centroid length bounds and adaptive excised-domain host
+/// containment (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CentroidLengthPolicy {
+    /// Enforces exact `homolog_centroid_len_bounds(query_len)` (`[40%..200%]`), zero host expansion.
+    StrictNativeBounds,
+    /// Runs native `2 * L` Pass 1 first (`0 ns` overhead when sufficient), widening disjointly to
+    /// `(native_max + 1)..=max_host_len` before Pass 2 when sparse on eligible excised queries.
+    AdaptiveExcisedHostContainment(ExcisedHostContainmentConfig),
+    /// Explicit `(min_len, max_len)` bounds (post-filter-gated callers & tests).
+    ExplicitBounds { min_len: u16, max_len: u16 },
+}
+
 /// Parameters controlling statistical & entropy-weighted homology search.
 #[derive(Clone, Debug)]
 pub struct HomologSearchParams<'a> {
@@ -256,25 +368,26 @@ pub struct HomologSearchParams<'a> {
     pub pass_mode: HomologSearchPassMode,
     pub candidate_seqs: Option<&'a RoaringBitmap>,
     pub external_seed_centroids: &'a [SeedCentroidEntry],
-    /// Optional `(min_centroid_len, max_centroid_len)` override replacing default
-    /// [`homolog_centroid_len_bounds`] (`None` preserves exact `2 * query_len` bounds;
-    /// used for excised-domain containment search into multi-domain hosts,
-    /// `INV-POOL-EXCISED-DOMAIN-CONTAINMENT-1`).
-    pub centroid_len_bounds_override: Option<(u16, u16)>,
+    /// Centroid length bounds and adaptive excised-domain multi-domain host containment policy
+    /// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+    pub centroid_len_policy: CentroidLengthPolicy,
 }
 
 impl HomologSearchParams<'_> {
-    /// Returns sanitized `(min_centroid_len, max_centroid_len)` bounds for `query_len`,
-    /// honoring `centroid_len_bounds_override` when set.
+    /// Returns sanitized initial `(min_centroid_len, max_centroid_len)` bounds for `query_len`.
     #[inline]
     #[must_use]
     pub const fn resolved_centroid_len_bounds(&self, query_len: usize) -> (u16, u16) {
-        if let Some((min_len, max_len)) = self.centroid_len_bounds_override {
-            let lo = if min_len < 1 { 1 } else { min_len };
-            let hi = if max_len < lo { lo } else { max_len };
-            (lo, hi)
-        } else {
-            homolog_centroid_len_bounds(query_len)
+        match self.centroid_len_policy {
+            CentroidLengthPolicy::ExplicitBounds { min_len, max_len } => {
+                let lo = if min_len < 1 { 1 } else { min_len };
+                let hi = if max_len < lo { lo } else { max_len };
+                (lo, hi)
+            }
+            CentroidLengthPolicy::StrictNativeBounds
+            | CentroidLengthPolicy::AdaptiveExcisedHostContainment(_) => {
+                homolog_centroid_len_bounds(query_len)
+            }
         }
     }
 }
@@ -290,7 +403,7 @@ impl Default for HomologSearchParams<'_> {
             pass_mode: HomologSearchPassMode::SinglePassFast,
             candidate_seqs: None,
             external_seed_centroids: &[],
-            centroid_len_bounds_override: None,
+            centroid_len_policy: CentroidLengthPolicy::StrictNativeBounds,
         }
     }
 }
@@ -398,6 +511,9 @@ pub(super) struct HomologSearchContext<'a, S: VaultStorage> {
     pub(super) params: &'a HomologSearchParams<'a>,
     pub(super) min_centroid_len: u16,
     pub(super) max_centroid_len: u16,
+    pub(super) native_max_centroid_len: u16,
+    pub(super) active_host_containment: Option<ExcisedHostContainmentConfig>,
+    pub(super) enforce_len_bounds_on_small_vault: bool,
     pub(super) db_total_residues: u64,
     pub(super) db_num_seqs: u64,
     pub(super) query_comp_bias: Vec<i8>,
@@ -449,12 +565,78 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             params,
             min_centroid_len,
             max_centroid_len,
+            native_max_centroid_len: max_centroid_len,
+            active_host_containment: None,
+            enforce_len_bounds_on_small_vault: !matches!(
+                params.centroid_len_policy,
+                CentroidLengthPolicy::StrictNativeBounds
+            ),
             db_total_residues,
             db_num_seqs,
             query_comp_bias,
             query_striped_local_sw_i16: OnceLock::new(),
             query_striped_local_sw_i32: OnceLock::new(),
         }
+    }
+
+    /// Activates adaptive excised-domain host containment over `[min_len..=max_len]` while
+    /// retaining `native_max_centroid_len` as the boundary above which the host containment
+    /// quality and E-value gates apply (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+    #[inline]
+    pub(super) fn set_host_containment_window(
+        &mut self,
+        min_len: u16,
+        max_len: u16,
+        cfg: ExcisedHostContainmentConfig,
+    ) {
+        self.min_centroid_len = min_len;
+        self.max_centroid_len = max_len;
+        self.active_host_containment = Some(cfg);
+    }
+
+    #[inline]
+    pub(super) const fn is_widened_host_centroid(&self, centroid_len: u16) -> bool {
+        self.active_host_containment.is_some() && centroid_len > self.native_max_centroid_len
+    }
+
+    #[inline]
+    pub(super) fn effective_host_max_ev(&self) -> f64 {
+        self.params
+            .max_e_value
+            .map_or(EXCISED_HOST_MAX_E_VALUE, |u| {
+                u.get().min(EXCISED_HOST_MAX_E_VALUE)
+            })
+    }
+
+    /// Enforces the uniform host-containment quality & E-value gate on any widened host hit
+    /// (`centroid_len > native_max_centroid_len`) across Pass 1b, Pass 2, Pass 3, and A2
+    /// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+    #[inline]
+    pub(super) fn passes_host_containment_gate(
+        &self,
+        centroid_len: u16,
+        full_cov_query: u8,
+        aligned_query_cols: usize,
+        ka: KarlinAltschulStats,
+    ) -> bool {
+        let Some(cfg) = self.active_host_containment else {
+            return true;
+        };
+        if centroid_len <= self.native_max_centroid_len {
+            return true;
+        }
+        if aligned_query_cols == 0 {
+            return false;
+        }
+        let cols_u32 = u32::try_from(aligned_query_cols).unwrap_or(u32::MAX);
+        let bit_score = f64::from(ka.bit_score);
+        let req_bits_x100 = f64::from(cfg.min_host_bits_per_col_centi) * f64::from(cols_u32);
+        full_cov_query >= cfg.min_host_query_cov
+            && bit_score.is_finite()
+            && (bit_score * 100.0) >= req_bits_x100
+            && ka.e_value.is_finite()
+            && ka.e_value >= 0.0
+            && ka.e_value <= self.effective_host_max_ev()
     }
 
     /// Returns a lazily hoisted Pass-1 Local Smith–Waterman striped profile (`16`-lane `i16` for
@@ -502,6 +684,16 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
 
     #[inline]
     pub(super) fn min_pass1_score_for_len(&self, centroid_len: u16) -> i32 {
+        if self.is_widened_host_centroid(centroid_len) {
+            return min_raw_score_for_e_value_with_num_seqs(
+                self.full_query_len_u16,
+                centroid_len,
+                self.db_total_residues,
+                self.db_num_seqs,
+                self.effective_host_max_ev(),
+            )
+            .max(1);
+        }
         if let Some(max_ev) = self.params.max_e_value {
             let ev_floor = min_raw_score_for_e_value_with_num_seqs(
                 self.full_query_len_u16,
@@ -551,6 +743,16 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         centroid_len: u16,
         policy: prefilter::TwilightAcceptancePolicy,
     ) -> i32 {
+        if self.is_widened_host_centroid(centroid_len) {
+            return min_raw_score_for_e_value_with_num_seqs(
+                self.full_query_len_u16,
+                centroid_len,
+                self.db_total_residues,
+                self.db_num_seqs,
+                self.effective_host_max_ev(),
+            )
+            .max(1);
+        }
         if matches!(
             policy,
             prefilter::TwilightAcceptancePolicy::OrphanCentroidSweep
@@ -705,7 +907,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                 pass_mode: HomologSearchPassMode::SinglePassFast,
                 candidate_seqs,
                 external_seed_centroids: &[],
-                centroid_len_bounds_override: None,
+                centroid_len_policy: CentroidLengthPolicy::StrictNativeBounds,
             },
         )
     }
@@ -725,10 +927,10 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             query.len(),
             dp_refine::OrphanFallbackPolicy::Enabled,
         );
-        let sub_params = HomologSearchParams {
-            external_seed_centroids: &[],
-            ..*params
-        };
+        let enforce_sub_bounds = !matches!(
+            params.centroid_len_policy,
+            CentroidLengthPolicy::StrictNativeBounds
+        );
         dp_refine::finalize_multidomain_homolog_hits(
             Some(self),
             query,
@@ -737,6 +939,18 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             dp_refine::HitRankingOrder::Standard,
             &mut hits,
             |sub_q, bounds| {
+                let sub_params = HomologSearchParams {
+                    external_seed_centroids: &[],
+                    centroid_len_policy: if enforce_sub_bounds {
+                        CentroidLengthPolicy::ExplicitBounds {
+                            min_len: bounds.0,
+                            max_len: bounds.1,
+                        }
+                    } else {
+                        CentroidLengthPolicy::StrictNativeBounds
+                    },
+                    ..*params
+                };
                 dp_refine::run_window_homolog_search(
                     self,
                     sub_q,
@@ -766,7 +980,9 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             pass_mode,
             candidate_seqs,
             external_seed_centroids: &[],
-            centroid_len_bounds_override: None,
+            centroid_len_policy: CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+                ExcisedHostContainmentConfig::DISCOVERY_AND_AUDIT_DEFAULT,
+            ),
         };
         if let Some(cid) = explicit_cid {
             let ctx = HomologSearchContext::new(self, query, &params);
@@ -794,10 +1010,17 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             dp_refine::HitRankingOrder::AuditBidirectional,
             &mut hits,
             |sub_q, bounds| {
+                let sub_params = HomologSearchParams {
+                    centroid_len_policy: CentroidLengthPolicy::ExplicitBounds {
+                        min_len: bounds.0,
+                        max_len: bounds.1,
+                    },
+                    ..params
+                };
                 dp_refine::run_audit_window_search(
                     self,
                     sub_q,
-                    &params,
+                    &sub_params,
                     bounds,
                     query.len(),
                     dp_refine::OrphanFallbackPolicy::Disabled,

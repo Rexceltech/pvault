@@ -15,7 +15,7 @@ use pvault_core::search::{
     homolog_centroid_len_bounds,
 };
 use pvault_core::simd::prefetch_read_l1;
-use pvault_core::types::{ClusterId, RawClusterMeta};
+use pvault_core::types::{ClusterId, DeltaOp, RawClusterMeta, Residue, SequenceDelta};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::syncmer_index::{
     SYNCMER_SHORTLIST_GATE, SyncmerBatchQuerySpec, query_syncmer_shortlist_batch,
@@ -376,6 +376,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 .tier
                 .is_pass3_frontier()
                 .then_some(shortlist_spec.frontier_seed_positions),
+            self.native_max_centroid_len,
         );
         let syncmer_indices: Vec<usize> = if shortlist_spec.tier.is_pass3_frontier() {
             select_strided_indices(
@@ -445,6 +446,12 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             let Some(cid) = ClusterId::new(c_idx as u32) else {
                 continue;
             };
+            if self.enforce_len_bounds_on_small_vault
+                && let Some(len) = view.cluster_centroid_len(cid)
+                && (len < self.min_centroid_len || len > self.max_centroid_len)
+            {
+                continue;
+            }
             if let Some(filter_bm) = candidate_seqs
                 && filter_bm.range_cardinality(view.cluster_seq_id_range(cid)) == 0
             {
@@ -1051,6 +1058,82 @@ fn assemble_pass2_syncmer_specs<'a>(
     (specs, weights)
 }
 
+/// Local boundary padding (`±8 aa`) applied when slicing widened multi-domain host seeds to their
+/// aligned homologous target span for Pass-2/3 Stage-0 syncmer extraction
+/// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+pub(super) const EXCISED_HOST_SEED_WINDOW_MARGIN: usize = 8;
+
+/// Computes the padded 0-based `[start, end)` target coordinate window in a host centroid aligned
+/// by `delta`, clamped to `0..target_len`. Returns `None` when `delta` has no aligned target
+/// match/substitution columns.
+pub(super) fn aligned_target_window_from_delta(
+    delta: &SequenceDelta,
+    target_len: usize,
+    margin: usize,
+) -> Option<(usize, usize)> {
+    let mut c_pos = 0usize;
+    let mut first_c: Option<usize> = None;
+    let mut last_c_end = 0usize;
+    for op in &delta.ops {
+        match op {
+            DeltaOp::Match { len } => {
+                let n = usize::from(len.get());
+                if n > 0 {
+                    if first_c.is_none() {
+                        first_c = Some(c_pos);
+                    }
+                    c_pos = c_pos.saturating_add(n);
+                    last_c_end = c_pos;
+                }
+            }
+            DeltaOp::Substitute { ranks } => {
+                let n = ranks.len();
+                if n > 0 {
+                    if first_c.is_none() {
+                        first_c = Some(c_pos);
+                    }
+                    c_pos = c_pos.saturating_add(n);
+                    last_c_end = c_pos;
+                }
+            }
+            DeltaOp::Delete { .. } => {}
+            DeltaOp::Insert { residues } => {
+                c_pos = c_pos.saturating_add(residues.len());
+            }
+        }
+    }
+    let start_raw = first_c?;
+    let start = start_raw.saturating_sub(margin).min(target_len);
+    let end = last_c_end.saturating_add(margin).min(target_len);
+    (end > start).then_some((start, end))
+}
+
+/// Returns the residue slice used for Pass-2/3 Stage-0 syncmer extraction.
+///
+/// Native-length seeds (`seed.residues.len() <= native_max_len`) return `&seed.residues`
+/// unchanged; widened multi-domain host seeds (`seed.residues.len() > native_max_len`) slice
+/// strictly to the aligned homologous target window (`±8 aa` margin, clamped to
+/// `0..seed.residues.len()`), falling back to a clamped prefix `0..native_max_len` on degenerate
+/// empty deltas (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+pub(super) fn aligned_target_slice_for_syncmers(
+    seed: &SeedCentroidEntry,
+    native_max_len: u16,
+) -> &[Residue] {
+    let cap = usize::from(native_max_len);
+    if seed.residues.len() <= cap {
+        return &seed.residues;
+    }
+    if let Some((start, end)) = aligned_target_window_from_delta(
+        &seed.query_to_centroid,
+        seed.residues.len(),
+        EXCISED_HOST_SEED_WINDOW_MARGIN,
+    ) {
+        &seed.residues[start..end]
+    } else {
+        &seed.residues[..seed.residues.len().min(cap)]
+    }
+}
+
 struct Pass2BucketCsrs {
     seed_offsets: Vec<usize>,
     seed_data: Vec<SyncmerBucketId>,
@@ -1063,6 +1146,7 @@ struct Pass2BucketCsrs {
 fn extract_pass2_seed_and_cohort_bucket_csrs(
     seed_centroids: &[SeedCentroidEntry],
     frontier_indices: Option<&[usize]>,
+    native_max_centroid_len: u16,
 ) -> Pass2BucketCsrs {
     let mut seed_offsets: Vec<usize> = Vec::with_capacity(seed_centroids.len() + 1);
     let mut seed_data: Vec<SyncmerBucketId> = Vec::with_capacity(seed_centroids.len() * 64);
@@ -1070,7 +1154,8 @@ fn extract_pass2_seed_and_cohort_bucket_csrs(
     seed_offsets.push(0);
     for (idx, seed) in seed_centroids.iter().enumerate() {
         if frontier_indices.is_none_or(|f| f.binary_search(&idx).is_ok()) {
-            extract_open_syncmers_residues(&seed.residues, &mut tmp_buckets);
+            let syncmer_slice = aligned_target_slice_for_syncmers(seed, native_max_centroid_len);
+            extract_open_syncmers_residues(syncmer_slice, &mut tmp_buckets);
             seed_data.extend_from_slice(&tmp_buckets);
         }
         seed_offsets.push(seed_data.len());

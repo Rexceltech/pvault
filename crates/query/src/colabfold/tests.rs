@@ -690,3 +690,95 @@ fn test_build_cluster_expansion_pssm_shallow_member_enrichment_and_facet_filter(
     );
     Ok(())
 }
+
+#[test]
+fn local_sw_projection_and_expandaln_clip_multidomain_flanks_without_bleed() -> anyhow::Result<()> {
+    use super::{MultiClusterMsaQuery, VaultColabFoldExt};
+    use pvault_core::types::{Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    // 75-aa query: first 20 aa are N-terminal domain A, last 55 aa are conserved domain B.
+    let q_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAK";
+    let q_bytes = q_str.as_bytes();
+    assert_eq!(q_bytes.len(), 75);
+    let q_res: Vec<Residue> = q_bytes
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("valid aa"))
+        .collect();
+
+    // 450-aa multi-domain host carrying an unrelated 200-aa N-terminal domain, the conserved 55-aa
+    // C-terminal domain (`q_str[20..]`) with ~75% identity, and an unrelated 195-aa C-terminal flank.
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let make_flank = |seed: u64, len: usize| -> String {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                alphabet[((s >> 33) as usize) % alphabet.len()] as char
+            })
+            .collect()
+    };
+    let n_flank = make_flank(0xCAFE_BABE_0001, 200);
+    let c_flank = make_flank(0xDEAD_BEEF_0002, 195);
+    let mut cent_dom_b: Vec<u8> = q_bytes[20..].to_vec();
+    for (idx, b) in cent_dom_b.iter_mut().enumerate() {
+        if idx % 4 == 2 {
+            *b = alphabet[(idx * 7 + 3) % alphabet.len()];
+        }
+    }
+    let cent_dom_b_str = std::str::from_utf8(&cent_dom_b)?;
+    let centroid_host = format!("{n_flank}{cent_dom_b_str}{c_flank}");
+
+    // Member carries an internal 1-aa deletion inside domain B so `expandaln` realignment triggers.
+    let mut mem_dom_b = cent_dom_b.clone();
+    mem_dom_b[25] = b'-';
+    let mem_dom_b_str = std::str::from_utf8(&mem_dom_b)?;
+    let member_host = format!("{n_flank}{mem_dom_b_str}{c_flank}");
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID HostLocalSw\n#=GF AC PF92001.1\nHOST_CENT/1-450 {centroid_host}\nHOST_MEM1/1-449 {member_host}\n//\n"
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("local_sw_proj.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    let msa = reader.synthesize_query_msa(&MultiClusterMsaQuery::new("101", &q_res))?;
+
+    assert!(
+        msa.member_slab.len() >= 2,
+        "Adaptive excised host containment + local-SW projection must emit centroid & member (got {} rows)",
+        msa.member_slab.len()
+    );
+    for (_span, _hdr, seq_bytes) in msa.member_slab.iter_rows() {
+        let seq = std::str::from_utf8(seq_bytes)?;
+        // Terminal overhang invariant: first and last bytes cannot be lowercase insertions.
+        assert!(
+            !seq.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                && !seq.as_bytes().last().is_some_and(u8::is_ascii_lowercase),
+            "Local-SW projected row must have 0 terminal lowercase overhangs: {seq}"
+        );
+        // Extract match/gap columns (uppercase or '-') and verify unhomologous N-term cols 0..15
+        // are clipped to '-' query gaps rather than semi-globally forcing flanking residues in.
+        let match_cols: Vec<u8> = seq
+            .bytes()
+            .filter(|&b| b == b'-' || b.is_ascii_uppercase())
+            .collect();
+        assert_eq!(match_cols.len(), 75);
+        let n_term_gaps = match_cols[..15]
+            .iter()
+            .fold(0usize, |acc, &b| acc + usize::from(b == b'-'));
+        assert!(
+            n_term_gaps >= 12,
+            "Local-SW projection must emit leading '-' gaps over unhomologous N-term cols 0..15 instead of jamming flanking domain (gaps={n_term_gaps}/15, row={seq})"
+        );
+    }
+    Ok(())
+}
