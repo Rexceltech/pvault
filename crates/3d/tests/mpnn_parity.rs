@@ -935,8 +935,21 @@ fn real_mit_proteinmpnn_homodimer_interface_burial_shift() {
     let weights = aligned.as_view().expect("valid ProteinMpnn PVMPNN01");
     let mut scratch = MpnnScratch::new();
 
-    let seq = [Residue::L; 24];
-    let (h0, h1) = build_packed_homodimer_helices(&seq, 7.5);
+    // Realistic soluble amphipathic coiled-coil heptad repeat (ELKALEK) at canonical 10.5 Å
+    // inter-helix axis spacing (min Cα-Cα ≈ 6.35 Å, min Cβ-Cβ ≈ 4.73 Å): avoids both the
+    // steric collision at 7.5 Å (min Cβ-Cβ ≈ 2.57 Å) and the poly-Leu transmembrane-helix
+    // monomer bias where an isolated [Leu; 24] helix already saturates hydrophobic log-probs.
+    let heptad: [Residue; 7] = [
+        Residue::E,
+        Residue::L,
+        Residue::K,
+        Residue::A,
+        Residue::L,
+        Residue::E,
+        Residue::K,
+    ];
+    let seq: [Residue; 24] = core::array::from_fn(|i| heptad[i % heptad.len()]);
+    let (h0, h1) = build_packed_homodimer_helices(&seq, 10.5);
 
     let mono_in = MpnnSequenceInput::new(MpnnBackboneInput::single_chain(&h0), &seq);
     let mono_out = score_single_mutants_tied_ddg(&weights, &mono_in, &mut scratch).expect("mono");
@@ -970,7 +983,7 @@ fn real_mit_proteinmpnn_homodimer_interface_burial_shift() {
                 dx * dx + dy * dy + dz * dz
             })
             .fold(f32::INFINITY, f32::min);
-        if min_d2 < 6.5 * 6.5 {
+        if min_d2 < 8.0 * 8.0 {
             iface_positions.push(i);
         }
     }
