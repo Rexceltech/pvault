@@ -41,12 +41,15 @@ pub enum AccessPatternHint {
 enum SequentialTarget {
     Centroids,
     CentroidEntropy,
-    MemberDeltas,
     AccBucketArena { rel_start: usize, rel_end: usize },
 }
 
 /// Zero-allocation RAII guard that promotes a `VaultStorage` sub-span to `MADV_SEQUENTIAL`
 /// on construction and deterministically restores `MADV_RANDOM` on `Drop` (`INV-MADVISE-RAII-DROP-2`).
+///
+/// For compact (`<= 512 MiB`) sequence/3Di arenas (`INV-MADVISE-COMPACT-ARENA-NORMAL`),
+/// `LocalMmapStorage` and `LocalP3dMmapStorage` treat `Centroids` / `CentroidEntropy` transitions
+/// as zero-syscall no-ops so those arenas stay permanently on `MADV_NORMAL` + `MADV_HUGEPAGE`.
 #[must_use = "if unused, the sequential madvise hint is immediately restored to MADV_RANDOM"]
 pub struct ScopedSequentialGuard<'a> {
     storage: &'a dyn VaultStorage,
@@ -55,7 +58,7 @@ pub struct ScopedSequentialGuard<'a> {
 
 impl<'a> ScopedSequentialGuard<'a> {
     /// Promotes Section 3 `centroid_aa_arena` (or `.p3d` `State3DiArena::state3di_data`) to `MADV_SEQUENTIAL`
-    /// and restores `MADV_RANDOM` on drop.
+    /// and restores `MADV_RANDOM` on drop when the arena exceeds `512 MiB` (no-op for compact arenas).
     #[inline]
     pub fn centroids(storage: &'a dyn VaultStorage) -> Self {
         storage.advise_centroids_access(AccessPatternHint::Sequential);
@@ -65,23 +68,14 @@ impl<'a> ScopedSequentialGuard<'a> {
         }
     }
 
-    /// Promotes Section 3 `centroid_entropy_arena` to `MADV_SEQUENTIAL` and restores `MADV_RANDOM` on drop.
+    /// Promotes Section 3 `centroid_entropy_arena` to `MADV_SEQUENTIAL` and restores `MADV_RANDOM`
+    /// on drop when the arena exceeds `512 MiB` (no-op for compact arenas).
     #[inline]
     pub fn centroid_entropy(storage: &'a dyn VaultStorage) -> Self {
         storage.advise_centroid_entropy_access(AccessPatternHint::Sequential);
         Self {
             storage,
             target: SequentialTarget::CentroidEntropy,
-        }
-    }
-
-    /// Promotes Section 2 `member_deltas` to `MADV_SEQUENTIAL` and restores `MADV_RANDOM` on drop.
-    #[inline]
-    pub fn member_deltas(storage: &'a dyn VaultStorage) -> Self {
-        storage.advise_member_deltas_access(AccessPatternHint::Sequential);
-        Self {
-            storage,
-            target: SequentialTarget::MemberDeltas,
         }
     }
 
@@ -111,10 +105,6 @@ impl Drop for ScopedSequentialGuard<'_> {
             SequentialTarget::CentroidEntropy => {
                 self.storage
                     .advise_centroid_entropy_access(AccessPatternHint::RestoreRandom);
-            }
-            SequentialTarget::MemberDeltas => {
-                self.storage
-                    .advise_member_deltas_access(AccessPatternHint::RestoreRandom);
             }
             SequentialTarget::AccBucketArena { rel_start, rel_end } => {
                 self.storage.advise_acc_bucket_arena_access(
@@ -182,10 +172,6 @@ pub trait VaultStorage: Send + Sync {
     /// Advises the OS kernel that Section 3 `centroid_entropy_arena` will be scanned sequentially
     /// (`AccessPatternHint::Sequential`) or restored to random access (`AccessPatternHint::RestoreRandom`).
     fn advise_centroid_entropy_access(&self, _hint: AccessPatternHint) {}
-
-    /// Advises the OS kernel that Section 2 `member_deltas` will be scanned sequentially
-    /// (`AccessPatternHint::Sequential`) or restored to random access (`AccessPatternHint::RestoreRandom`).
-    fn advise_member_deltas_access(&self, _hint: AccessPatternHint) {}
 
     /// Issues a sorted, page-coalesced asynchronous `MADV_WILLNEED` prefetch burst across
     /// cold `.pvpack` payload extents (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
@@ -509,6 +495,25 @@ impl MmapSliceOwner {
         let _ = (mmap, offset, len);
     }
 
+    /// Advises `[abs_start..abs_end)` as permanent `MADV_NORMAL` + `MADV_HUGEPAGE` when its length
+    /// satisfies [`should_use_compact_normal_hugepage`] (`<= 512 MiB`), or applies page-safe
+    /// interior `MADV_RANDOM` (`INV-MADVISE-PAGE-SAFE-1`) when it exceeds `512 MiB`
+    /// (`INV-MADVISE-COMPACT-ARENA-NORMAL`).
+    #[inline]
+    pub(crate) fn advise_compact_or_random_span(mmap: &Mmap, abs_start: usize, abs_end: usize) {
+        let span_len = abs_end.saturating_sub(abs_start);
+        if should_use_compact_normal_hugepage(span_len) {
+            Self::advise_hugepage_span(mmap, abs_start, span_len);
+        } else {
+            Self::advise_access_pattern_interior_page_safe(
+                mmap,
+                abs_start,
+                abs_end,
+                AccessPatternHint::RestoreRandom,
+            );
+        }
+    }
+
     /// Advises the Linux kernel to demote `[offset..offset + len)` to the inactive LRU list
     /// via `MADV_COLD` without evicting pages unless memory pressure arises.
     #[inline]
@@ -595,6 +600,22 @@ pub struct LocalMmapStorage {
 /// storm inside bounded Kubernetes cgroups (`INV-MADVISE-STARTUP-BUDGET-3`).
 pub(crate) const MAX_STARTUP_WILLNEED_BYTES: usize = 512 * 1024 * 1024;
 
+/// Maximum sequence/3Di arena byte span (`512 MiB`) kept permanently on `MADV_NORMAL` +
+/// `MADV_HUGEPAGE` (`INV-MADVISE-COMPACT-ARENA-NORMAL`). Compact arenas (`<= 512 MiB`, e.g.,
+/// `structures.p3d.p1d`, `structures.p3d`, `sprot2503`, `pfam_a`) retain Linux 128 KiB sequential
+/// readahead and avoid Linux 6.x MGLRU eviction without per-query `mm->mmap_lock` syscalls;
+/// arenas strictly larger than `512 MiB` (e.g., `uniref30` `centroid_aa_arena`) retain page-safe
+/// interior `MADV_RANDOM`.
+pub(crate) const COMPACT_NORMAL_ARENA_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+/// Returns `true` when an arena sub-span of `span_len` bytes should stay permanently on
+/// `MADV_NORMAL` + `MADV_HUGEPAGE` instead of `MADV_RANDOM` (`INV-MADVISE-COMPACT-ARENA-NORMAL`).
+#[inline]
+#[must_use]
+pub(crate) const fn should_use_compact_normal_hugepage(span_len: usize) -> bool {
+    span_len <= COMPACT_NORMAL_ARENA_MAX_BYTES
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "64-bit .pvault section offsets map directly into 64-bit virtual address space"
@@ -644,37 +665,29 @@ impl LocalMmapStorage {
         let cluster_len = cluster_desc.byte_len as usize;
         MmapSliceOwner::advise_hugepage_span(mmap, cluster_off, cluster_len);
 
-        // 2. Section 2 (SeqDir): partition into hot scan/sort columns (`seq_lens` +
-        // `member_pct_id + member_cov` -> MADV_HUGEPAGE) and random-access delta resolution
-        // tables (`member_delta_lens` + `checkpoints` -> page-safe interior MADV_RANDOM).
-        let seq_dir_off = header.descriptor(SectionKind::SeqDir).offset as usize;
+        // 2. Section 2 (SeqDir): keep the entire page-aligned section (`seq_lens`,
+        // `member_delta_lens`, `member_similarity_cols`, `checkpoints`, and any trailing
+        // `0xFFFF` escape table) permanently on `MADV_NORMAL` + `MADV_HUGEPAGE` with zero
+        // `MADV_RANDOM` sub-spans (`INV-MADVISE-COMPACT-ARENA-NORMAL`, mirroring
+        // `INV-MADVISE-MGLRU-SOA-NORMAL` for Section 6). Startup `MADV_WILLNEED` remains
+        // scoped strictly to `seq_spans.seq_lens` (`INV-MADVISE-STARTUP-BUDGET-3`).
+        let seq_dir_desc = header.descriptor(SectionKind::SeqDir);
+        let seq_dir_off = seq_dir_desc.offset as usize;
+        let seq_dir_len = seq_dir_desc.byte_len as usize;
+        MmapSliceOwner::advise_hugepage_span(mmap, seq_dir_off, seq_dir_len);
         let seq_spans = view.seq_dir_relative_spans();
-        for hp_span in [&seq_spans.seq_lens, &seq_spans.member_similarity_cols] {
-            MmapSliceOwner::advise_hugepage_span(
-                mmap,
-                seq_dir_off.saturating_add(hp_span.start),
-                hp_span.len(),
-            );
-        }
-        for rnd_span in [&seq_spans.member_delta_lens, &seq_spans.checkpoints] {
-            MmapSliceOwner::advise_access_pattern_interior_page_safe(
-                mmap,
-                seq_dir_off.saturating_add(rnd_span.start),
-                seq_dir_off.saturating_add(rnd_span.end),
-                AccessPatternHint::RestoreRandom,
-            );
-        }
 
-        // 3. Section 3 (CentroidArena): partition into `centroid_aa_arena` (MADV_RANDOM),
-        // `checkpoints` (MADV_HUGEPAGE), and `centroid_entropy_arena` (MADV_RANDOM).
+        // 3. Section 3 (CentroidArena): keep compact (`<= 512 MiB`) `centroid_aa_arena` and
+        // `centroid_entropy_arena` permanently on `MADV_NORMAL` + `MADV_HUGEPAGE`, retaining
+        // page-safe interior `MADV_RANDOM` strictly for `> 512 MiB` arenas
+        // (`INV-MADVISE-COMPACT-ARENA-NORMAL`), while keeping `checkpoints` on `MADV_HUGEPAGE`.
         let centroid_off = header.descriptor(SectionKind::CentroidArena).offset as usize;
         let (aa_span, ckpt_span, entropy_span) = view.centroid_arena_relative_spans();
-        for rnd_span in [aa_span, entropy_span] {
-            MmapSliceOwner::advise_access_pattern_interior_page_safe(
+        for arena_span in [aa_span, entropy_span] {
+            MmapSliceOwner::advise_compact_or_random_span(
                 mmap,
-                centroid_off.saturating_add(rnd_span.start),
-                centroid_off.saturating_add(rnd_span.end),
-                AccessPatternHint::RestoreRandom,
+                centroid_off.saturating_add(arena_span.start),
+                centroid_off.saturating_add(arena_span.end),
             );
         }
         MmapSliceOwner::advise_hugepage_span(
@@ -1054,6 +1067,9 @@ impl VaultStorage for LocalMmapStorage {
         let desc = view.header().descriptor(SectionKind::CentroidArena);
         let centroid_off = desc.offset as usize;
         let (aa_span, _, _) = view.centroid_arena_relative_spans();
+        if should_use_compact_normal_hugepage(aa_span.len()) {
+            return;
+        }
         MmapSliceOwner::advise_access_pattern_interior_page_safe(
             &self.index_mmap,
             centroid_off.saturating_add(aa_span.start),
@@ -1068,28 +1084,15 @@ impl VaultStorage for LocalMmapStorage {
         let desc = view.header().descriptor(SectionKind::CentroidArena);
         let centroid_off = desc.offset as usize;
         let (_, _, entropy_span) = view.centroid_arena_relative_spans();
+        if should_use_compact_normal_hugepage(entropy_span.len()) {
+            return;
+        }
         MmapSliceOwner::advise_access_pattern_interior_page_safe(
             &self.index_mmap,
             centroid_off.saturating_add(entropy_span.start),
             centroid_off.saturating_add(entropy_span.end),
             hint,
         );
-    }
-
-    #[inline]
-    fn advise_member_deltas_access(&self, hint: AccessPatternHint) {
-        let view = PinnedIndexView::from_validated(self.index_bytes());
-        let desc = view.header().descriptor(SectionKind::SeqDir);
-        let seq_dir_off = desc.offset as usize;
-        let seq_spans = view.seq_dir_relative_spans();
-        for rnd_span in [&seq_spans.member_delta_lens, &seq_spans.checkpoints] {
-            MmapSliceOwner::advise_access_pattern_interior_page_safe(
-                &self.index_mmap,
-                seq_dir_off.saturating_add(rnd_span.start),
-                seq_dir_off.saturating_add(rnd_span.end),
-                hint,
-            );
-        }
     }
 
     #[inline]
@@ -1519,13 +1522,20 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(("centroid_entropy", hint, 0));
         }
+    }
 
-        fn advise_member_deltas_access(&self, hint: AccessPatternHint) {
-            self.events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(("member_deltas", hint, 0));
-        }
+    #[test]
+    fn test_should_use_compact_normal_hugepage_boundaries() {
+        assert!(should_use_compact_normal_hugepage(0));
+        assert!(should_use_compact_normal_hugepage(4096));
+        assert!(should_use_compact_normal_hugepage(230 * 1024 * 1024));
+        assert!(should_use_compact_normal_hugepage(
+            COMPACT_NORMAL_ARENA_MAX_BYTES
+        ));
+        assert!(!should_use_compact_normal_hugepage(
+            COMPACT_NORMAL_ARENA_MAX_BYTES + 1
+        ));
+        assert!(!should_use_compact_normal_hugepage(usize::MAX));
     }
 
     #[test]
@@ -1552,7 +1562,6 @@ mod tests {
         {
             let _g1 = ScopedSequentialGuard::centroids(&storage);
             let _g2 = ScopedSequentialGuard::centroid_entropy(&storage);
-            let _g3 = ScopedSequentialGuard::member_deltas(&storage);
         }
         let events = storage.take_events();
         assert_eq!(
@@ -1560,8 +1569,6 @@ mod tests {
             vec![
                 ("centroids", AccessPatternHint::Sequential, 0),
                 ("centroid_entropy", AccessPatternHint::Sequential, 0),
-                ("member_deltas", AccessPatternHint::Sequential, 0),
-                ("member_deltas", AccessPatternHint::RestoreRandom, 0),
                 ("centroid_entropy", AccessPatternHint::RestoreRandom, 0),
                 ("centroids", AccessPatternHint::RestoreRandom, 0),
             ]
@@ -1718,8 +1725,6 @@ mod tests {
         storage.advise_centroids_access(AccessPatternHint::RestoreRandom);
         storage.advise_centroid_entropy_access(AccessPatternHint::Sequential);
         storage.advise_centroid_entropy_access(AccessPatternHint::RestoreRandom);
-        storage.advise_member_deltas_access(AccessPatternHint::Sequential);
-        storage.advise_member_deltas_access(AccessPatternHint::RestoreRandom);
 
         // Verify AlignedIndexBytes::slice_bytes projects a zero-copy Bytes view with identical pointer address.
         let aligned = AlignedIndexBytes::from_slice(storage.index_bytes());
@@ -1728,6 +1733,313 @@ mod tests {
         let expected_ptr = aligned.as_slice()[meta_desc.offset as usize..].as_ptr();
         assert_eq!(projected.as_ptr(), expected_ptr);
         assert_eq!(projected.len(), meta_desc.byte_len as usize);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_smaps_vm_flags_for_range(
+        addr_start: usize,
+        addr_end: usize,
+    ) -> anyhow::Result<std::collections::BTreeSet<String>> {
+        assert!(addr_start < addr_end, "smaps query range must be non-empty");
+        let smaps = std::fs::read_to_string("/proc/self/smaps")?;
+        let mut flags = std::collections::BTreeSet::new();
+        let mut in_matching_vma = false;
+        let mut matched_vmas = 0usize;
+
+        for line in smaps.lines() {
+            if let Some(first_tok) = line.split_whitespace().next()
+                && !first_tok.ends_with(':')
+                && let Some((start_hex, end_hex)) = first_tok.split_once('-')
+                && let (Ok(vma_start), Ok(vma_end)) = (
+                    usize::from_str_radix(start_hex, 16),
+                    usize::from_str_radix(end_hex, 16),
+                )
+            {
+                in_matching_vma = vma_start < addr_end && vma_end > addr_start;
+                if in_matching_vma {
+                    matched_vmas += 1;
+                }
+                continue;
+            }
+            if in_matching_vma && let Some(rest) = line.strip_prefix("VmFlags:") {
+                for tok in rest.split_whitespace() {
+                    flags.insert(tok.to_owned());
+                }
+            }
+        }
+        anyhow::ensure!(
+            matched_vmas > 0,
+            "no /proc/self/smaps VMA overlapped 0x{addr_start:x}..0x{addr_end:x}"
+        );
+        Ok(flags)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_multi_page_test_pvault(vault_path: &Path) -> anyhow::Result<()> {
+        use crate::writer::{IngestCluster, IngestMember, VaultWriter};
+        use pvault_core::types::{EntropyBin, Residue, SequenceDelta, TaxId, TopologyMode};
+
+        let unit: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let centroid: Vec<Residue> = unit.iter().copied().cycle().take(200).collect();
+        let entropy_bins = vec![EntropyBin::Conserved; centroid.len()];
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        for c in 0u32..250 {
+            let mut members = Vec::with_capacity(21);
+            members.push(IngestMember::centroid(
+                format!("C{c:04}_HUMAN/1-200"),
+                "Homo sapiens".to_owned(),
+                TaxId::new(9606),
+                200,
+            ));
+            for m in 0u32..20 {
+                members.push(IngestMember::aligned_member(
+                    format!("C{c:04}_M{m:02}_MOUSE/1-200"),
+                    "Mus musculus".to_owned(),
+                    TaxId::new(10090),
+                    200,
+                    95,
+                    100,
+                    SequenceDelta {
+                        start_pos: 0,
+                        ops: Vec::new(),
+                    },
+                ));
+            }
+            writer.add_cluster(IngestCluster {
+                family_accession: format!("PF{c:05}"),
+                family_id_name: format!("TestFam{c}"),
+                col_entropy_bins: entropy_bins.clone(),
+                centroid: centroid.clone(),
+                members,
+            })?;
+        }
+        writer.finish(vault_path)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_multi_page_test_p3d(dir: &Path) -> anyhow::Result<std::path::PathBuf> {
+        use crate::p3d::{P3dChainInput, StructureVaultWriter};
+        use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+        use pvault_3d::state3di::extract_3di_sequence;
+        use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId};
+
+        let p3d_path = dir.join("compact_smaps_test.p3d");
+        let unit: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let residues: Vec<Residue> = unit.iter().copied().cycle().take(160).collect();
+        let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let state0_frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+        let span = CanonicalSpan0::from_raw(0, 160)
+            .ok_or_else(|| anyhow::anyhow!("invalid synthetic 160-residue span"))?;
+
+        let mut writer = StructureVaultWriter::new().with_spool_dir(dir);
+        for i in 0u32..120 {
+            writer.add_chain(P3dChainInput {
+                accession: format!("P{i:05}"),
+                secondary_accession: None,
+                description: format!("Compact P3D smaps test chain {i}"),
+                tax_id: TaxId::new(9606),
+                span,
+                resolution: None,
+                source: StructureSource::AfdbSwissProt,
+                col0_quality_q: 92,
+                col1_worst_quality_q: 88,
+                residues: residues.clone(),
+                states_3di: states_3di.clone(),
+                state0_frame: state0_frame.clone(),
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            })?;
+        }
+        writer.finish(&p3d_path)?;
+        Ok(p3d_path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_span_has_no_random_or_seq_flags(
+        base_addr: usize,
+        abs_start: usize,
+        abs_end: usize,
+        label: &str,
+    ) -> anyhow::Result<()> {
+        let (page_start, page_len) = MmapSliceOwner::page_safe_interior_range(abs_start, abs_end)
+            .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{label} span {abs_start}..{abs_end} must cover >= 1 interior 4 KiB page"
+            )
+        })?;
+        let flags = parse_smaps_vm_flags_for_range(
+            base_addr + page_start,
+            base_addr + page_start + page_len,
+        )?;
+        assert!(
+            !flags.contains("rr"),
+            "{label} must not have VM_RAND_READ (rr), got VmFlags={flags:?}"
+        );
+        assert!(
+            !flags.contains("sr"),
+            "{label} must not have VM_SEQ_READ (sr), got VmFlags={flags:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "synthetic test vault section byte offsets and lengths fit in usize"
+    )]
+    fn test_linux_smaps_compact_vault_and_p3d_stay_normal_after_guards() -> anyhow::Result<()> {
+        use crate::p3d::LocalP3dMmapStorage;
+        use crate::p3d::format::P3dPinnedIndexView;
+        use pvault_core::types::P3dSectionKind;
+
+        let dir = tempfile::tempdir()?;
+        let vault_path = dir.path().join("compact_smaps_test.pvault");
+        build_multi_page_test_pvault(&vault_path)?;
+
+        let storage = LocalMmapStorage::open(&vault_path)?;
+        {
+            let _g1 = ScopedSequentialGuard::centroids(&storage);
+            let _g2 = ScopedSequentialGuard::centroid_entropy(&storage);
+        }
+
+        let base_addr = storage.index_bytes().as_ptr() as usize;
+        let view = PinnedIndexView::from_validated(storage.index_bytes());
+        let header = view.header();
+
+        let seq_desc = header.descriptor(SectionKind::SeqDir);
+        let seq_off = seq_desc.offset as usize;
+        let seq_len = seq_desc.byte_len as usize;
+        let seq_spans = view.seq_dir_relative_spans();
+        assert_span_has_no_random_or_seq_flags(base_addr, seq_off, seq_off + seq_len, "SeqDir")?;
+        assert_span_has_no_random_or_seq_flags(
+            base_addr,
+            seq_off + seq_spans.member_delta_lens.start,
+            seq_off + seq_spans.member_delta_lens.end,
+            "SeqDir::member_delta_lens",
+        )?;
+
+        let centroid_off = header.descriptor(SectionKind::CentroidArena).offset as usize;
+        let (aa_span, _, entropy_span) = view.centroid_arena_relative_spans();
+        assert_span_has_no_random_or_seq_flags(
+            base_addr,
+            centroid_off + aa_span.start,
+            centroid_off + aa_span.end,
+            "CentroidArena::aa_span",
+        )?;
+        assert_span_has_no_random_or_seq_flags(
+            base_addr,
+            centroid_off + entropy_span.start,
+            centroid_off + entropy_span.end,
+            "CentroidArena::entropy_span",
+        )?;
+
+        let pack_bytes = storage
+            .external_page_pack_bytes()
+            .ok_or_else(|| anyhow::anyhow!("missing .pvpack bytes"))?;
+        let pack_start = pack_bytes.as_ptr() as usize;
+        let pack_flags = parse_smaps_vm_flags_for_range(pack_start, pack_start + pack_bytes.len())?;
+        assert!(
+            pack_flags.contains("rr"),
+            ".pvpack must retain VM_RAND_READ (rr), got VmFlags={pack_flags:?}"
+        );
+
+        let p3d_path = build_multi_page_test_p3d(dir.path())?;
+        let p3d_storage = LocalP3dMmapStorage::open(&p3d_path)?;
+        {
+            let _g = ScopedSequentialGuard::centroids(&p3d_storage);
+        }
+
+        let p3d_base = p3d_storage.index_bytes().as_ptr() as usize;
+        let p3d_view = P3dPinnedIndexView::from_validated(p3d_storage.index_bytes());
+        let state_off = p3d_view
+            .header()
+            .descriptor(P3dSectionKind::State3DiArena)
+            .offset as usize;
+        let (_, data_span) = p3d_view.state3di_arena_relative_spans();
+        assert_span_has_no_random_or_seq_flags(
+            p3d_base,
+            state_off + data_span.start,
+            state_off + data_span.end,
+            "State3DiArena::data_span",
+        )?;
+
+        let p3d_pack = p3d_storage
+            .external_page_pack_bytes()
+            .ok_or_else(|| anyhow::anyhow!("missing .p3d.pack bytes"))?;
+        let p3d_pack_start = p3d_pack.as_ptr() as usize;
+        let p3d_pack_flags =
+            parse_smaps_vm_flags_for_range(p3d_pack_start, p3d_pack_start + p3d_pack.len())?;
+        assert!(
+            p3d_pack_flags.contains("rr"),
+            ".p3d.pack must retain VM_RAND_READ (rr), got VmFlags={p3d_pack_flags:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_smaps_compact_vs_large_512mib_threshold() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let compact_path = dir.path().join("sparse_512mib.bin");
+        let compact_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&compact_path)?;
+        compact_file.set_len(COMPACT_NORMAL_ARENA_MAX_BYTES as u64)?;
+        #[expect(
+            unsafe_code,
+            reason = "Mmap::map over immutable sparse tempfile for /proc/self/smaps threshold verification"
+        )]
+        // SAFETY: `compact_file` is an exclusive temp file never mutated or truncated after `set_len`.
+        let compact_mmap = unsafe { Mmap::map(&compact_file)? };
+        MmapSliceOwner::advise_compact_or_random_span(&compact_mmap, 0, compact_mmap.len());
+        let compact_base = compact_mmap.as_ptr() as usize;
+        let compact_flags =
+            parse_smaps_vm_flags_for_range(compact_base, compact_base + compact_mmap.len())?;
+        assert!(
+            !compact_flags.contains("rr"),
+            "exact 512 MiB span must stay MADV_NORMAL (no rr), got VmFlags={compact_flags:?}"
+        );
+
+        let large_path = dir.path().join("sparse_512mib_plus_page.bin");
+        let large_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&large_path)?;
+        large_file
+            .set_len((COMPACT_NORMAL_ARENA_MAX_BYTES + MmapSliceOwner::PAGE_ALIGN_BYTES) as u64)?;
+        #[expect(
+            unsafe_code,
+            reason = "Mmap::map over immutable sparse tempfile for /proc/self/smaps threshold verification"
+        )]
+        // SAFETY: `large_file` is an exclusive temp file never mutated or truncated after `set_len`.
+        let large_mmap = unsafe { Mmap::map(&large_file)? };
+        MmapSliceOwner::advise_compact_or_random_span(&large_mmap, 0, large_mmap.len());
+        let large_base = large_mmap.as_ptr() as usize;
+        let large_flags = parse_smaps_vm_flags_for_range(
+            large_base + MmapSliceOwner::PAGE_ALIGN_BYTES,
+            large_base + large_mmap.len() - MmapSliceOwner::PAGE_ALIGN_BYTES,
+        )?;
+        assert!(
+            large_flags.contains("rr"),
+            "> 512 MiB span interior must carry VM_RAND_READ (rr), got VmFlags={large_flags:?}"
+        );
         Ok(())
     }
 }

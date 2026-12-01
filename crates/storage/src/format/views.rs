@@ -503,17 +503,20 @@ pub fn gallop_cluster_seq_offset(seq_offsets: &[u32], raw_id: u32) -> usize {
     lo + starts[lo + 1..hi].partition_point(|&first_seq_id| first_seq_id <= raw_id)
 }
 
-/// Relative byte spans inside Section 2 (`SeqDir`) for `madvise` partitioning
-/// (`INV-SEQ-DIR-PLANAR-MEMBERS` & `INV-MADVISE-SUBSPAN-LAYOUT-2`).
+/// Relative byte spans inside Section 2 (`SeqDir`) (`INV-SEQ-DIR-PLANAR-MEMBERS`,
+/// `INV-MADVISE-SUBSPAN-LAYOUT-2`, & `INV-MADVISE-COMPACT-ARENA-NORMAL`).
+///
+/// The entire Section 2 is kept permanently on `MADV_NORMAL` + `MADV_HUGEPAGE`, while
+/// `seq_lens` receives budget-bounded startup `MADV_WILLNEED` (`INV-MADVISE-STARTUP-BUDGET-3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeqDirRelativeSpans {
-    /// Hot `seq_lens: [u16; num_seqs]` column (`MADV_HUGEPAGE` + startup `MADV_WILLNEED`).
+    /// Hot `seq_lens: [u16; num_seqs]` column (startup `MADV_WILLNEED` within budget).
     pub seq_lens: core::ops::Range<usize>,
-    /// Random-access `member_delta_lens: [u16; M]` table (page-safe interior `MADV_RANDOM`).
+    /// Planar `member_delta_lens: [u16; M]` table (permanent `MADV_NORMAL` + `MADV_HUGEPAGE`).
     pub member_delta_lens: core::ops::Range<usize>,
-    /// Hot contiguous `member_pct_id: [u8; M]` + `member_cov: [u8; M]` planar scan/sort columns (`MADV_HUGEPAGE`).
+    /// Hot contiguous `member_pct_id: [u8; M]` + `member_cov: [u8; M]` planar scan/sort columns.
     pub member_similarity_cols: core::ops::Range<usize>,
-    /// Random-access 16-member stride `checkpoints: [ClusterDeltaOffset; ceil(M / 16)]` table (page-safe interior `MADV_RANDOM`).
+    /// 32-member stride `checkpoints: [ClusterDeltaOffset; ceil(M / 32)]` table (permanent `MADV_NORMAL` + `MADV_HUGEPAGE`).
     pub checkpoints: core::ops::Range<usize>,
 }
 

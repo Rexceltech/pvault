@@ -1105,7 +1105,7 @@ impl<S: VaultStorage> VaultReader<S> {
         let num_seqs = seq_lens.len() as u64;
         let multi_end = view.header().multi_member_seq_end;
         match ScanUniverse::from_optional(base, num_seqs, multi_end) {
-            ScanUniverse::FullVault => self.filter_cluster_and_seq_full_vault(
+            ScanUniverse::FullVault => Self::filter_cluster_and_seq_full_vault(
                 &view,
                 singleton_policy,
                 &cluster_pred,
@@ -1126,7 +1126,6 @@ impl<S: VaultStorage> VaultReader<S> {
     }
 
     fn filter_cluster_and_seq_full_vault<FC, FS>(
-        &self,
         view: &PinnedIndexView<'_>,
         singleton_policy: SingletonScanPolicy,
         cluster_pred: &FC,
@@ -1136,7 +1135,6 @@ impl<S: VaultStorage> VaultReader<S> {
         FC: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
         FS: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
     {
-        let _deltas_guard = self.scoped_sequential_member_deltas();
         let clusters = view.clusters();
         let seq_lens = view.seq_dir().seq_lens();
         let num_seqs = seq_lens.len() as u64;
@@ -1305,8 +1303,6 @@ impl<S: VaultStorage> VaultReader<S> {
         FS: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
     {
         let cfg = ctx.cfg;
-        let _deltas_guard = (!cfg.only_centroids() && cfg.needs_member_deltas())
-            .then(|| self.scoped_sequential_member_deltas());
         let clusters = ctx.view.clusters();
         let superblocks = if cfg.cluster_bounds.is_selective_for_range_a() {
             self.cluster_superblocks(clusters)

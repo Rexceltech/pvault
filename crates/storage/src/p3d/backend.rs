@@ -1,7 +1,10 @@
 //! Memory-Mapped Storage Backend for `.p3d` Structural Vaults (`pvault_storage::p3d::backend`).
 
 use super::format::{P3D_MAGIC, P3dPinnedIndexView, RAW_P3D_FOOTER_CRC_BYTES, RawP3dFooter};
-use crate::backend::{AccessPatternHint, MAX_STARTUP_WILLNEED_BYTES, MmapSliceOwner, VaultStorage};
+use crate::backend::{
+    AccessPatternHint, MAX_STARTUP_WILLNEED_BYTES, MmapSliceOwner, VaultStorage,
+    should_use_compact_normal_hugepage,
+};
 use crate::format::{
     BiophysSchemaPolicy, IntegrityPolicy, p3d_pack_companion_path,
     validate_pvpack_envelope_with_policy,
@@ -147,11 +150,10 @@ impl LocalP3dMmapStorage {
             state_off.saturating_add(ckpt_span.start),
             ckpt_span.len(),
         );
-        MmapSliceOwner::advise_access_pattern_interior_page_safe(
+        MmapSliceOwner::advise_compact_or_random_span(
             mmap,
             state_off.saturating_add(data_span.start),
             state_off.saturating_add(data_span.end),
-            AccessPatternHint::RestoreRandom,
         );
 
         let mut budget_rem = MAX_STARTUP_WILLNEED_BYTES;
@@ -287,6 +289,9 @@ impl VaultStorage for LocalP3dMmapStorage {
         let desc = view.header().descriptor(P3dSectionKind::State3DiArena);
         let state_off = desc.offset as usize;
         let (_, data_span) = view.state3di_arena_relative_spans();
+        if should_use_compact_normal_hugepage(data_span.len()) {
+            return;
+        }
         MmapSliceOwner::advise_access_pattern_interior_page_safe(
             &self.mmap,
             state_off.saturating_add(data_span.start),

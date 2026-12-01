@@ -601,8 +601,6 @@ impl<S: VaultStorage> VaultService<S> {
                 .filter_map(Stage1JoinCandidate::into_direct_entry)
                 .collect();
         }
-        let _seq_guard = (candidates.len() > 16_384)
-            .then(|| pvault_storage::ScopedSequentialGuard::member_deltas(self.reader.storage()));
         let p3d_table = p3d.packed_residue_table();
         let soa_3d = p3d.index_view().soa_3d();
         let ctx = Stage2AnchorContext {

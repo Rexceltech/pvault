@@ -303,24 +303,19 @@ impl<S: VaultStorage> VaultReader<S> {
     }
 
     /// Acquires an RAII guard that promotes Section 3 `centroid_aa_arena` to `MADV_SEQUENTIAL`
-    /// and restores `MADV_RANDOM` on drop (`INV-MADVISE-RAII-DROP-2`).
+    /// and restores `MADV_RANDOM` on drop when the arena exceeds `512 MiB` (no-op for compact arenas,
+    /// `INV-MADVISE-RAII-DROP-2`, `INV-MADVISE-COMPACT-ARENA-NORMAL`).
     #[inline]
     pub fn scoped_sequential_centroids(&self) -> ScopedSequentialGuard<'_> {
         ScopedSequentialGuard::centroids(&self.storage)
     }
 
     /// Acquires an RAII guard that promotes Section 3 `centroid_entropy_arena` to `MADV_SEQUENTIAL`
-    /// and restores `MADV_RANDOM` on drop (`INV-MADVISE-RAII-DROP-2`).
+    /// and restores `MADV_RANDOM` on drop when the arena exceeds `512 MiB` (no-op for compact arenas,
+    /// `INV-MADVISE-RAII-DROP-2`, `INV-MADVISE-COMPACT-ARENA-NORMAL`).
     #[inline]
     pub fn scoped_sequential_centroid_entropy(&self) -> ScopedSequentialGuard<'_> {
         ScopedSequentialGuard::centroid_entropy(&self.storage)
-    }
-
-    /// Acquires an RAII guard that promotes Section 2 `member_deltas` to `MADV_SEQUENTIAL`
-    /// and restores `MADV_RANDOM` on drop (`INV-MADVISE-RAII-DROP-2`).
-    #[inline]
-    pub fn scoped_sequential_member_deltas(&self) -> ScopedSequentialGuard<'_> {
-        ScopedSequentialGuard::member_deltas(&self.storage)
     }
 
     #[inline]
