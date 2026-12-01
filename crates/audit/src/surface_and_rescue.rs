@@ -1897,13 +1897,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             spine_core.membrane_slabs_3d.has_omp_beta_barrel_3d,
         );
         let has_sp = active_crop.signal_peptide_cleavage_pos.is_some();
-        let eval_bounds = SurfaceEvalBounds::from_has_signal_peptide(has_sp);
         let (full_topo_mask, full_dipole_mask) = build_surface_and_dipole_masks_for_bounds(
             active_crop,
             seq_len,
             intent,
             topo_class,
-            eval_bounds,
+            SurfaceEvalBounds::from_has_signal_peptide(has_sp),
         );
         let (full_sp_tm_mask, _) = active_crop.build_surface_and_dipole_exclusion_masks(seq_len);
         let p3d_arc = clone_p3d_for_test(p3d_ctx);
