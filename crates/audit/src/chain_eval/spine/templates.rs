@@ -4,9 +4,11 @@ use crate::chain_eval::frames::{
     is_low_complexity_sequence, is_unmodeled_or_low_complexity_p3d_chain_packed,
     is_unmodeled_or_low_complexity_p3d_template,
 };
+use crate::chain_eval::organelle::{MIN_EXP_3D_CORROB_ALIGNED_PAIRS, MIN_EXP_3D_CORROB_PCT_ID};
 use crate::projection::AtomConstructProjection;
 use crate::surface_and_rescue::{
     AfdbDisorderTrack, DualTrackTemplateResolveSpec, ResolvedDualTrackTemplates,
+    SecondaryExperimentalRef,
 };
 use pvault_3d::PerResidue3dQuality;
 use pvault_core::biophysics::{
@@ -29,6 +31,7 @@ use std::borrow::Cow;
 
 const MAX_EXP_PROMOTION_CANDIDATES: usize = 8;
 const MAX_AFDB_DISORDER_CANDIDATE_LOADS: usize = 2;
+const MAX_SECONDARY_EXP_CANDIDATE_LOADS: usize = 4;
 
 /// Closed 3-state FASTA header 3D template pinning classification (`INV-3D-TEMPLATE-TIER-RANK-1`,
 /// `INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-PR1-COHERENCE-FIREWALL-5`).
@@ -244,14 +247,21 @@ pub(super) fn filter_non_poly_unknown_holo_hits<'a>(
     Cow::Owned(filtered)
 }
 
+struct VerifiedPrecomputedProjection {
+    rank_key: TemplateRankKey,
+    projection: AtomConstructProjection,
+    aligned_pairs: usize,
+    pct_id_1d: u8,
+}
+
 /// Single-pass construct-to-template Gotoh projection that enforces the construct homology floor
 /// (`>= 50%` coverage, `>= 40%` 1D identity) and computes the exact [`TemplateRankKey`] without
 /// executing a duplicate alignment (`INV-3D-TEMPLATE-TIER-RANK-1`).
-fn evaluate_verified_precomputed_rank_key(
+fn evaluate_verified_precomputed_projection(
     p3d_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
     sp_cleavage_pos: usize,
-) -> Option<TemplateRankKey> {
+) -> Option<VerifiedPrecomputedProjection> {
     if is_unmodeled_or_low_complexity_p3d_template(p3d_ctx) {
         return None;
     }
@@ -269,12 +279,113 @@ fn evaluate_verified_precomputed_rank_key(
         .structure_source
         .is_some_and(StructureSource::is_experimental);
     let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, p3d_ctx.atoms0.len());
-    Some(TemplateRankKey::from_precomputed_3d(
+    let rank_key = TemplateRankKey::from_precomputed_3d(
         p3d_ctx,
         cov.pct_id_1d,
         cov.effective_cov_pct(is_exp),
         cov_target_pct,
-    ))
+    );
+    Some(VerifiedPrecomputedProjection {
+        rank_key,
+        projection: proj,
+        aligned_pairs: cov.aligned_pairs,
+        pct_id_1d: cov.pct_id_1d,
+    })
+}
+
+fn evaluate_verified_precomputed_rank_key(
+    p3d_ctx: &PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    sp_cleavage_pos: usize,
+) -> Option<TemplateRankKey> {
+    evaluate_verified_precomputed_projection(p3d_ctx, construct_residues, sp_cleavage_pos)
+        .map(|v| v.rank_key)
+}
+
+/// Mature-coverage-first total-order rank key for secondary experimental PDB corroboration
+/// (`AUDIT-KI-06`). Higher key strictly wins:
+/// `(aligned_pairs desc, pct_id_1d desc, res_centi_a_key asc, chain_id asc)` where unannotated/NMR
+/// resolution `0` canonicalizes to `u16::MAX`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SecondaryExpRankKey {
+    aligned_pairs: usize,
+    pct_id_1d: u8,
+    rev_res_centi_a: core::cmp::Reverse<u16>,
+    rev_cid: core::cmp::Reverse<u32>,
+}
+
+impl SecondaryExpRankKey {
+    #[inline]
+    fn canonical_res_centi_a(
+        p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
+        cid: P3dChainId,
+    ) -> u16 {
+        let raw = p3d_view
+            .soa_3d()
+            .resolution_hundredths_at(cid.get() as usize);
+        if raw == 0 { u16::MAX } else { raw }
+    }
+
+    #[inline]
+    fn new(aligned_pairs: usize, pct_id_1d: u8, res_centi_a_key: u16, cid: P3dChainId) -> Self {
+        Self {
+            aligned_pairs,
+            pct_id_1d,
+            rev_res_centi_a: core::cmp::Reverse(res_centi_a_key),
+            rev_cid: core::cmp::Reverse(cid.get()),
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct SecondaryExpCandidate {
+    cid: P3dChainId,
+    est_key: SecondaryExpRankKey,
+    ub_key: SecondaryExpRankKey,
+}
+
+fn push_secondary_exp_candidate(
+    dst: &mut Vec<SecondaryExpCandidate>,
+    p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
+    cid: P3dChainId,
+    est_aligned: usize,
+    est_pct_id: u8,
+    construct_len: usize,
+) {
+    let c_idx = cid.get() as usize;
+    if !p3d_view
+        .soa_3d()
+        .source(c_idx)
+        .is_some_and(StructureSource::is_experimental)
+    {
+        return;
+    }
+    let span_len = p3d_view
+        .chains()
+        .get(c_idx)
+        .map_or(0usize, |e| usize::from(e.span_len));
+    let ub_aligned = span_len.min(construct_len);
+    if ub_aligned < MIN_EXP_3D_CORROB_ALIGNED_PAIRS {
+        return;
+    }
+    let res_key = SecondaryExpRankKey::canonical_res_centi_a(p3d_view, cid);
+    let est_key = SecondaryExpRankKey::new(est_aligned.min(ub_aligned), est_pct_id, res_key, cid);
+    let ub_key = SecondaryExpRankKey::new(ub_aligned, 100, res_key, cid);
+    dst.push(SecondaryExpCandidate {
+        cid,
+        est_key,
+        ub_key,
+    });
+}
+
+fn dedup_secondary_candidates(cands: &mut Vec<SecondaryExpCandidate>) {
+    cands.sort_unstable_by(|a, b| {
+        a.cid
+            .get()
+            .cmp(&b.cid.get())
+            .then_with(|| b.est_key.cmp(&a.est_key))
+    });
+    cands.dedup_by_key(|c| c.cid);
 }
 
 pub(super) fn validate_afdb_disorder_candidate_arc(
@@ -513,6 +624,14 @@ struct ExpPromotionState {
     best_primary: Option<PrecomputedCluster3d>,
     best_key: Option<TemplateRankKey>,
     cached_predicted: Option<PrecomputedCluster3d>,
+    cached_secondary_exp: Option<(SecondaryExpRankKey, SecondaryExperimentalRef)>,
+    decoded_exp_cids: Vec<P3dChainId>,
+}
+
+struct SecondaryExpHandoff {
+    cached_secondary_exp: Option<(SecondaryExpRankKey, SecondaryExperimentalRef)>,
+    decoded_exp_cids: Vec<P3dChainId>,
+    sp_cleavage_pos: usize,
 }
 
 fn push_ranked_exp_cid(
@@ -724,6 +843,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         sp_cleavage_pos: usize,
         state: &mut ExpPromotionState,
     ) {
+        let p3d_view = self.structure_vault().map(|p| p.index_view());
         for cand in candidates.into_iter().take(MAX_EXP_PROMOTION_CANDIDATES) {
             if state.best_key.is_some_and(|bk| cand.lb_key >= bk) {
                 if sorted_by_lb_key {
@@ -737,15 +857,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             {
                 continue;
             }
+            state.decoded_exp_cids.push(cand.cid);
             let Some(loaded) = self.load_p3d_chain_as_precomputed(cand.cid) else {
                 continue;
             };
-            let Some(exact_key) =
-                evaluate_verified_precomputed_rank_key(&loaded, residues, sp_cleavage_pos)
+            let Some(verified) =
+                evaluate_verified_precomputed_projection(&loaded, residues, sp_cleavage_pos)
             else {
                 continue;
             };
-            if state.best_key.is_none_or(|bk| exact_key < bk) {
+            if state.best_key.is_none_or(|bk| verified.rank_key < bk) {
                 if state.cached_predicted.is_none()
                     && state.best_primary.as_ref().is_some_and(|prev| {
                         !prev
@@ -757,11 +878,268 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     state.cached_predicted = state.best_primary.take();
                 }
                 state.best_primary = Some(loaded);
-                state.best_key = Some(exact_key);
+                state.best_key = Some(verified.rank_key);
+            } else if loaded
+                .resolved_3d
+                .structure_source
+                .is_some_and(StructureSource::is_experimental)
+                && verified.pct_id_1d >= MIN_EXP_3D_CORROB_PCT_ID
+                && verified.aligned_pairs >= MIN_EXP_3D_CORROB_ALIGNED_PAIRS
+                && let Some(ref view) = p3d_view
+            {
+                let res_key = SecondaryExpRankKey::canonical_res_centi_a(view, cand.cid);
+                let sec_key = SecondaryExpRankKey::new(
+                    verified.aligned_pairs,
+                    verified.pct_id_1d,
+                    res_key,
+                    cand.cid,
+                );
+                if state
+                    .cached_secondary_exp
+                    .as_ref()
+                    .is_none_or(|(bk, _)| sec_key > *bk)
+                {
+                    state.cached_secondary_exp = Some((
+                        sec_key,
+                        SecondaryExperimentalRef {
+                            p3d: std::sync::Arc::new(loaded),
+                            projection: verified.projection,
+                        },
+                    ));
+                }
             }
         }
     }
 
+    fn collect_secondary_exp_candidates(
+        self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        spec: &DualTrackTemplateResolveSpec<'_>,
+        primary_non_exp: &PrecomputedCluster3d,
+        sp_cleavage_pos: usize,
+    ) -> (Vec<SecondaryExpCandidate>, Vec<SecondaryExpCandidate>) {
+        let residues = spec.construct_slice.residues();
+        let construct_len = residues.len();
+        let p3d_view = p3d.index_view();
+        let chains = p3d_view.chains();
+        let mut certified = Vec::new();
+        let mut unverified = Vec::new();
+
+        for_each_seq_hash_p3d_candidate(
+            p3d,
+            residues,
+            SeqHashProbePolicy::RawAndSpMature {
+                sp_cleavage_override: (sp_cleavage_pos > 0).then_some(sp_cleavage_pos),
+            },
+            |cid| {
+                let span_len = chains
+                    .get(cid.get() as usize)
+                    .map_or(0usize, |c| usize::from(c.span_len));
+                push_secondary_exp_candidate(
+                    &mut certified,
+                    &p3d_view,
+                    cid,
+                    span_len,
+                    100,
+                    construct_len,
+                );
+            },
+        );
+        if let Some(join_idx) = self.p3d_join_bitmaps() {
+            let mut entries = Vec::new();
+            let sids = [
+                spec.exact_member_anchor.map(|a| a.seq_id),
+                spec.target_cid
+                    .and_then(|cid| self.first_3d_seq_in_cluster(cid)),
+            ];
+            for sid in sids.into_iter().flatten() {
+                entries.clear();
+                join_idx.collect_entries_for_seq(sid, &mut entries);
+                for e in &entries {
+                    let est_id = if e.flags.is_near_exact_mutant() {
+                        95
+                    } else {
+                        100
+                    };
+                    push_secondary_exp_candidate(
+                        &mut certified,
+                        &p3d_view,
+                        e.chain_id,
+                        usize::from(e.chain_atom_len),
+                        est_id,
+                        construct_len,
+                    );
+                }
+            }
+        }
+        for hit in spec.structural_hits {
+            if hit.pct_id_1d < MIN_EXP_3D_CORROB_PCT_ID
+                || (hit.aln_len as usize) < MIN_EXP_3D_CORROB_ALIGNED_PAIRS
+            {
+                continue;
+            }
+            if let Some(cid) = P3dChainId::new(hit.chain_id) {
+                push_secondary_exp_candidate(
+                    &mut certified,
+                    &p3d_view,
+                    cid,
+                    hit.aln_len as usize,
+                    hit.pct_id_1d,
+                    construct_len,
+                );
+            }
+        }
+
+        dedup_secondary_candidates(&mut certified);
+
+        let mut probes = Vec::new();
+        push_accession_probes_for_template(primary_non_exp, &mut probes);
+        for probe in probes {
+            for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                if certified
+                    .binary_search_by_key(&cid.get(), |c| c.cid.get())
+                    .is_err()
+                {
+                    let span_len = chains
+                        .get(cid.get() as usize)
+                        .map_or(0usize, |c| usize::from(c.span_len));
+                    push_secondary_exp_candidate(
+                        &mut unverified,
+                        &p3d_view,
+                        cid,
+                        span_len,
+                        100,
+                        construct_len,
+                    );
+                }
+            }
+        }
+
+        dedup_secondary_candidates(&mut unverified);
+        certified.sort_unstable_by_key(|a| std::cmp::Reverse(a.est_key));
+        unverified.sort_unstable_by_key(|a| std::cmp::Reverse(a.ub_key));
+        (certified, unverified)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SecondaryCandidateOrder {
+    ByEstimatedKey,
+    ByUpperBound,
+}
+
+struct SecondaryExpEvalState {
+    decoded_exp_cids: Vec<P3dChainId>,
+    remaining_loads: usize,
+    best: Option<(SecondaryExpRankKey, SecondaryExperimentalRef)>,
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn evaluate_secondary_exp_candidates(
+        self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        candidates: &[SecondaryExpCandidate],
+        order: SecondaryCandidateOrder,
+        residues: &[Residue],
+        state: &mut SecondaryExpEvalState,
+    ) {
+        let p3d_view = p3d.index_view();
+        for cand in candidates {
+            if state.remaining_loads == 0 {
+                break;
+            }
+            if state.decoded_exp_cids.contains(&cand.cid) {
+                continue;
+            }
+            if state
+                .best
+                .as_ref()
+                .is_some_and(|(bk, _)| cand.ub_key <= *bk)
+            {
+                if order == SecondaryCandidateOrder::ByUpperBound {
+                    break;
+                }
+                continue;
+            }
+            if is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cand.cid) {
+                continue;
+            }
+            state.remaining_loads -= 1;
+            let Some(loaded) = self.load_p3d_chain_as_precomputed(cand.cid) else {
+                continue;
+            };
+            if is_unmodeled_or_low_complexity_p3d_template(&loaded)
+                || !loaded
+                    .resolved_3d
+                    .structure_source
+                    .is_some_and(StructureSource::is_experimental)
+            {
+                continue;
+            }
+            let proj = AtomConstructProjection::build(&loaded, residues);
+            let cov =
+                proj.projected_identity_and_coverage(loaded.active_3d_residues(), residues, 0);
+            if cov.pct_id_1d < MIN_EXP_3D_CORROB_PCT_ID
+                || cov.aligned_pairs < MIN_EXP_3D_CORROB_ALIGNED_PAIRS
+            {
+                continue;
+            }
+            let res_key = SecondaryExpRankKey::canonical_res_centi_a(&p3d_view, cand.cid);
+            let exact_key =
+                SecondaryExpRankKey::new(cov.aligned_pairs, cov.pct_id_1d, res_key, cand.cid);
+            if state.best.as_ref().is_none_or(|(bk, _)| exact_key > *bk) {
+                state.best = Some((
+                    exact_key,
+                    SecondaryExperimentalRef {
+                        p3d: std::sync::Arc::new(loaded),
+                        projection: proj,
+                    },
+                ));
+            }
+        }
+    }
+
+    fn resolve_secondary_experimental_ref(
+        self,
+        spec: &DualTrackTemplateResolveSpec<'_>,
+        primary_non_exp: &PrecomputedCluster3d,
+        handoff: SecondaryExpHandoff,
+    ) -> Option<SecondaryExperimentalRef> {
+        let p3d = self.structure_vault()?;
+        let residues = spec.construct_slice.residues();
+        if residues.len() < MIN_EXP_3D_CORROB_ALIGNED_PAIRS {
+            return None;
+        }
+        let (certified, unverified) = self.collect_secondary_exp_candidates(
+            p3d,
+            spec,
+            primary_non_exp,
+            handoff.sp_cleavage_pos,
+        );
+        let mut state = SecondaryExpEvalState {
+            decoded_exp_cids: handoff.decoded_exp_cids,
+            remaining_loads: MAX_SECONDARY_EXP_CANDIDATE_LOADS,
+            best: handoff.cached_secondary_exp,
+        };
+        self.evaluate_secondary_exp_candidates(
+            p3d,
+            &certified,
+            SecondaryCandidateOrder::ByEstimatedKey,
+            residues,
+            &mut state,
+        );
+        self.evaluate_secondary_exp_candidates(
+            p3d,
+            &unverified,
+            SecondaryCandidateOrder::ByUpperBound,
+            residues,
+            &mut state,
+        );
+        state.best.map(|(_, sec_ref)| sec_ref)
+    }
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_parallel_afdb_disorder_track(
         self,
         spec: &DualTrackTemplateResolveSpec<'_>,
@@ -845,20 +1223,70 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spec: &DualTrackTemplateResolveSpec<'_>,
         primary: PrecomputedCluster3d,
         cached_predicted: Option<PrecomputedCluster3d>,
+        sec_handoff: SecondaryExpHandoff,
     ) -> ResolvedDualTrackTemplates {
-        let afdb_disorder_track = if primary
+        let is_exp = primary
             .resolved_3d
             .structure_source
-            .is_some_and(StructureSource::is_experimental)
-        {
-            self.resolve_parallel_afdb_disorder_track(spec, &primary, cached_predicted)
+            .is_some_and(StructureSource::is_experimental);
+        let (afdb_disorder_track, secondary_experimental_ref) = if is_exp {
+            (
+                self.resolve_parallel_afdb_disorder_track(spec, &primary, cached_predicted),
+                None,
+            )
         } else {
-            None
+            (
+                None,
+                self.resolve_secondary_experimental_ref(spec, &primary, sec_handoff),
+            )
         };
         ResolvedDualTrackTemplates {
             primary_3d: Some(std::sync::Arc::new(primary)),
             afdb_disorder_track,
+            secondary_experimental_ref,
         }
+    }
+
+    fn run_unpinned_exp_promotion(
+        self,
+        spec: &DualTrackTemplateResolveSpec<'_>,
+        stage5_evaluated: bool,
+        sp_cleavage_pos: usize,
+        promo_state: &mut ExpPromotionState,
+    ) {
+        let Some(p3d) = self.structure_vault() else {
+            return;
+        };
+        let residues = spec.construct_slice.residues();
+        let extra_hits = if stage5_evaluated {
+            &[][..]
+        } else {
+            spec.structural_hits
+        };
+        let PartitionedExpCandidates {
+            certified: certified_exp,
+            unverified: unverified_exp,
+        } = self.collect_unpinned_exp_candidates(
+            p3d,
+            spec,
+            promo_state.best_primary.as_ref(),
+            extra_hits,
+            sp_cleavage_pos,
+        );
+        self.promote_best_experimental_candidate(
+            certified_exp,
+            false,
+            residues,
+            sp_cleavage_pos,
+            promo_state,
+        );
+        self.promote_best_experimental_candidate(
+            unverified_exp,
+            true,
+            residues,
+            sp_cleavage_pos,
+            promo_state,
+        );
     }
 
     /// Resolves the primary (experimental-preferred) 3D template and optional parallel AFDB
@@ -873,6 +1301,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return ResolvedDualTrackTemplates {
                 primary_3d: None,
                 afdb_disorder_track: None,
+                secondary_experimental_ref: None,
             };
         }
         let sp_cleavage_pos =
@@ -885,10 +1314,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             && !is_unmodeled_or_low_complexity_p3d_template(&pinned)
             && VaultService::<S>::precomputed_3d_matches_construct_homology(&pinned, residues)
         {
-            return self.finish_dual_track_resolution(spec, pinned, None);
+            return self.finish_dual_track_resolution(
+                spec,
+                pinned,
+                None,
+                SecondaryExpHandoff {
+                    cached_secondary_exp: None,
+                    decoded_exp_cids: Vec::new(),
+                    sp_cleavage_pos,
+                },
+            );
         }
 
-        let (mut best_primary, best_key, stage5_evaluated) = if let Some(initial) = self
+        let (best_primary, best_key, stage5_evaluated) = if let Some(initial) = self
             .resolve_chain_precomputed_3d(spec.header, residues, spec.target_cid)
             .filter(|loaded| !is_unmodeled_or_low_complexity_p3d_template(loaded))
         {
@@ -903,53 +1341,31 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         } else {
             (None, None, true)
         };
-        let mut cached_predicted: Option<PrecomputedCluster3d> = None;
+        let mut promo_state = ExpPromotionState {
+            best_primary,
+            best_key,
+            cached_predicted: None,
+            cached_secondary_exp: None,
+            decoded_exp_cids: Vec::new(),
+        };
+        self.run_unpinned_exp_promotion(spec, stage5_evaluated, sp_cleavage_pos, &mut promo_state);
 
-        if let Some(p3d) = self.structure_vault() {
-            let extra_hits = if stage5_evaluated {
-                &[][..]
-            } else {
-                spec.structural_hits
-            };
-            let PartitionedExpCandidates {
-                certified: certified_exp,
-                unverified: unverified_exp,
-            } = self.collect_unpinned_exp_candidates(
-                p3d,
-                spec,
-                best_primary.as_ref(),
-                extra_hits,
-                sp_cleavage_pos,
-            );
-            let mut promo_state = ExpPromotionState {
-                best_primary,
-                best_key,
-                cached_predicted,
-            };
-            self.promote_best_experimental_candidate(
-                certified_exp,
-                false,
-                residues,
-                sp_cleavage_pos,
-                &mut promo_state,
-            );
-            self.promote_best_experimental_candidate(
-                unverified_exp,
-                true,
-                residues,
-                sp_cleavage_pos,
-                &mut promo_state,
-            );
-            best_primary = promo_state.best_primary;
-            cached_predicted = promo_state.cached_predicted;
-        }
-
-        let Some(primary) = best_primary else {
+        let Some(primary) = promo_state.best_primary else {
             return ResolvedDualTrackTemplates {
                 primary_3d: None,
                 afdb_disorder_track: None,
+                secondary_experimental_ref: None,
             };
         };
-        self.finish_dual_track_resolution(spec, primary, cached_predicted)
+        self.finish_dual_track_resolution(
+            spec,
+            primary,
+            promo_state.cached_predicted,
+            SecondaryExpHandoff {
+                cached_secondary_exp: promo_state.cached_secondary_exp,
+                decoded_exp_cids: promo_state.decoded_exp_cids,
+                sp_cleavage_pos,
+            },
+        )
     }
 }

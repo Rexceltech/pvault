@@ -36,7 +36,8 @@ use super::motifs::scan_sequence_motifs_with_projected_3di;
 use super::{EvaluatedChainKind, PrecomputedChainSpine};
 use crate::ExactMemberAnchor;
 use crate::surface_and_rescue::{
-    AfdbDisorderTrack, DualTrackTemplateResolveSpec, PrecomputedChainSpineCore, SpineCoreBuildSpec,
+    AfdbDisorderTrack, DualTrackTemplateResolveSpec, PrecomputedChainSpineCore,
+    SecondaryExperimentalRef, SpineCoreBuildSpec,
 };
 use pvault_core::biophysics::{SignalPeptideOverride, has_construct_signal_peptide};
 use pvault_core::types::{ClusterId, Construct, FrameMask, P3dChainId};
@@ -99,6 +100,7 @@ struct ResolvedSpineTemplatesAndSp {
     eval_curated_stored_tm: Option<u8>,
     primary_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
     afdb_disorder_track: Option<AfdbDisorderTrack>,
+    secondary_experimental_ref: Option<SecondaryExperimentalRef>,
 }
 
 impl Default for ResolvedSpineTemplatesAndSp {
@@ -109,6 +111,7 @@ impl Default for ResolvedSpineTemplatesAndSp {
             eval_curated_stored_tm: None,
             primary_3d: None,
             afdb_disorder_track: None,
+            secondary_experimental_ref: None,
         }
     }
 }
@@ -129,6 +132,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 eval_curated_stored_tm: entry.eval_curated_stored_tm,
                 primary_3d: entry.dual_track.primary_3d.clone(),
                 afdb_disorder_track: entry.dual_track.afdb_disorder_track.clone(),
+                secondary_experimental_ref: entry.dual_track.secondary_experimental_ref.clone(),
             }
         } else {
             let sp_res = self.resolve_cargo_and_eval_curated_sp_context(
@@ -157,6 +161,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 eval_curated_stored_tm: sp_res.eval_curated_stored_tm,
                 primary_3d: dual.primary_3d,
                 afdb_disorder_track: dual.afdb_disorder_track,
+                secondary_experimental_ref: dual.secondary_experimental_ref,
             }
         };
         if let Some(arc) = resolved.primary_3d.as_ref() {
@@ -269,6 +274,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             track
         });
+        let secondary_experimental_ref = resolved.secondary_experimental_ref.map(|mut sec_ref| {
+            if needs_rebase {
+                sec_ref.projection = sec_ref
+                    .projection
+                    .rebase_into_eval_frame(cargo_offset0, eval_len);
+            }
+            sec_ref
+        });
         let holo = self.resolve_spine_holo_in_eval_frame(
             spec,
             resolved.cargo_sp_override,
@@ -301,6 +314,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         PrecomputedChainSpine {
             matched_motifs,
             pre_resolved_3d: resolved.primary_3d,
+            secondary_experimental_ref,
             core,
             quaternary_interface_mask: FrameMask::falses(eval_len),
             interchain_3d_mask: FrameMask::falses(0),
@@ -323,6 +337,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         PrecomputedChainSpine {
             matched_motifs: rep.matched_motifs.clone(),
             pre_resolved_3d: rep.pre_resolved_3d.clone(),
+            secondary_experimental_ref: rep.secondary_experimental_ref.clone(),
             core: rep.core.clone(),
             quaternary_interface_mask: FrameMask::falses(eval_len),
             interchain_3d_mask: FrameMask::falses(0),

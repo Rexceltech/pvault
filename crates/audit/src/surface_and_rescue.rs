@@ -192,6 +192,17 @@ pub(crate) struct AfdbDisorderTrack {
     pub(crate) projection: AtomConstructProjection,
 }
 
+/// Parallel qualifying experimental mature-3D PDB reference (`>= 80%` 1D identity, `>= 40` aligned
+/// pairs) populated strictly when `primary_3d` is non-experimental (e.g., full-length AFDB
+/// outranking a mature-only PDB crystal on precursor constructs with organelle transit peptides)
+/// so Stage-3/4 organelle overhang corroboration has the exact experimental mature boundary
+/// (`AUDIT-KI-06`).
+#[derive(Clone)]
+pub(crate) struct SecondaryExperimentalRef {
+    pub(crate) p3d: std::sync::Arc<PrecomputedCluster3d>,
+    pub(crate) projection: AtomConstructProjection,
+}
+
 /// Cohesive parameter descriptor for dual-track primary + parallel AFDB disorder template
 /// resolution shared between `audit_construct` and `evaluate_cluster_3d_surface_and_rescue`
 /// (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-3D-DUAL-TRACK-DISORDER-2`, `INV-AUDIT-PARITY-3`).
@@ -205,10 +216,12 @@ pub(crate) struct DualTrackTemplateResolveSpec<'a> {
 }
 
 /// Dual-track 3D resolution output separating the primary experimental-preferred structural
-/// template from the optional parallel AFDB pLDDT disorder authority track.
+/// template from the optional parallel AFDB pLDDT disorder track (when primary is experimental)
+/// or secondary mature experimental PDB reference (when primary is non-experimental, `AUDIT-KI-06`).
 pub(crate) struct ResolvedDualTrackTemplates {
     pub(crate) primary_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
     pub(crate) afdb_disorder_track: Option<AfdbDisorderTrack>,
+    pub(crate) secondary_experimental_ref: Option<SecondaryExperimentalRef>,
 }
 
 /// Cohesive parameter bundle for [`PrecomputedChainSpineCore::build_with_spec`].
@@ -1737,6 +1750,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let spine = PrecomputedChainSpine {
             matched_motifs: Vec::new(),
             pre_resolved_3d: Some(p3d_ctx_arc),
+            secondary_experimental_ref: None,
             core: spine_core,
             quaternary_interface_mask: FrameMask::from_vec(cc_mask),
             interchain_3d_mask: FrameMask::falses(seq_len),

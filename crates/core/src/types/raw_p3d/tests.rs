@@ -956,6 +956,61 @@ fn test_ccd_chemical_role_excludes_standard_d_aa_and_ptms_orthogonally() {
 }
 
 #[test]
+fn test_ligand_site_rank_key_total_order_metal_gt_bio_organic_gt_exogenous() {
+    let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+    let hem = CofactorCode::from_ascii_trimmed("HEM").expect("HEM");
+    let b22 = CofactorCode::from_ascii_trimmed("B22").expect("B22");
+    let fes = CofactorCode::from_ascii_trimmed("FES").expect("FES");
+    let pin = CofactorCode::from_ascii_trimmed("PIN").expect("PIN");
+
+    let sparse_metal = RawLigandChemistryDesc {
+        donor_atom_count: 3,
+        cys_donors: 0,
+        his_asp_glu_donors: 3,
+        min_dist_tenth_a: 21,
+        flags: LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+        reserved: 0,
+    };
+    let dense_organic = RawLigandChemistryDesc {
+        donor_atom_count: 14,
+        cys_donors: 0,
+        his_asp_glu_donors: 4,
+        min_dist_tenth_a: 28,
+        flags: 0,
+        reserved: 0,
+    };
+
+    let zn_key = LigandSiteRankKey::for_entry(zn, sparse_metal, 3, 0);
+    let hem_key = LigandSiteRankKey::for_entry(hem, dense_organic, 20, 0);
+    let b22_key = LigandSiteRankKey::for_entry(b22, dense_organic, 30, 0);
+    assert!(
+        zn_key > hem_key && hem_key > b22_key && zn_key > b22_key,
+        "Strict chemical precedence must hold regardless of contact count: ZN > HEM > B22 (got zn={zn_key:?}, hem={hem_key:?}, b22={b22_key:?})"
+    );
+
+    let fes_key = LigandSiteRankKey::for_entry(fes, sparse_metal, 4, 0);
+    let pin_key = LigandSiteRankKey::for_entry(pin, dense_organic, 18, 0);
+    assert!(
+        fes_key > pin_key,
+        "Fe-S metallocluster must strictly outrank exogenous ligand: FES > PIN"
+    );
+
+    // Intra-code multi-instance election still preserves higher-valence & lower-instance-key tie-break.
+    let unverified_zn = LigandSiteRankKey::for_entry(zn, RawLigandChemistryDesc::UNKNOWN, 10, 0);
+    let verified_zn_late = LigandSiteRankKey::for_entry(zn, sparse_metal, 3, 9);
+    let verified_zn_early = LigandSiteRankKey::for_entry(zn, sparse_metal, 3, 1);
+    assert!(verified_zn_early > verified_zn_late && verified_zn_late > unverified_zn);
+
+    // Intra-chain exogenous pocket still beats inter-chain bridge crystal contact.
+    let bridge_b22 = RawLigandChemistryDesc {
+        flags: LIGAND_FLAG_INTERCHAIN_BRIDGE,
+        ..dense_organic
+    };
+    let b22_bridge_key = LigandSiteRankKey::for_entry(b22, bridge_b22, 40, 0);
+    assert!(b22_key > b22_bridge_key);
+}
+
+#[test]
 fn test_cofactor_class_four_way_totality_and_hints() {
     let cases = [
         ("ZN", CofactorClass::ProstheticMetalOrRedox),

@@ -7185,6 +7185,16 @@ fn audit_adt_trust_rescue_and_ortholog_eligibility() {
         crate::rescue::RescueEligibility::Eligible,
         "SinglePassTm cropped to 0-TM soluble core must remain rescue-eligible"
     );
+    assert_eq!(
+        crate::rescue::RescueEligibility::resolve(
+            true,
+            ConstructCompartmentIntent::Membrane,
+            ChainTopologyClass::MultiPassTm,
+            &empty_crop,
+        ),
+        crate::rescue::RescueEligibility::AbstainedMembraneIntent,
+        "AUDIT-KI-01: Membrane intent must abstain mutagenic rescue"
+    );
 
     // 3. Ortholog rescue vetoes AllDisordered3d (100% IDP) & Cytosolic MultiPassTm
     let mut idp_chain = crate::diagnostics::test_stub_chain(1, "SNCA", 140);
@@ -7291,4 +7301,52 @@ fn audit_adt_trust_parent_seeded_unrelated_pin_and_tagged_sequence_batch() {
     assert_eq!(by("hybrid").mutated_sites, 2);
     assert_eq!(by("hybrid").unscored_positions, vec![cpos(5)]);
     assert_coherent(&rep_tag, "tagged sequence + mutations");
+}
+
+#[test]
+fn new02_explicit_parent_preserves_parent_anchored_mode_with_large_deletion() {
+    let svc = TestVaultBuilder::new()
+        .deep_cluster("GFP_FAM", "P42212", CANONICAL_EGFP, &[64, 65, 66])
+        .build();
+    // Large engineered 50-aa deletion (`~79%` pairwise identity to 238-aa WT GFP, well below 90%).
+    let del50 = format!("{}{}", &CANONICAL_EGFP[..80], &CANONICAL_EGFP[130..]);
+    let batch = vec![format!("WT:{CANONICAL_EGFP}"), format!("del50:{del50}")];
+
+    let mut q = ConstructAuditQuery::new("");
+    q.parent = Some(CANONICAL_EGFP);
+    q.batch_construct_seqs = Some(&batch);
+    let rep = svc
+        .audit_construct(&q)
+        .expect("explicit parent + [WT, del50] batch audit");
+    assert_eq!(
+        rep.batch_leaderboard_meta.as_ref().map(|m| m.ranking_mode),
+        Some(BatchRankingMode::ParentAnchored),
+        "NEW-02: explicit parent must keep batch in ParentAnchored despite 79%-id del50"
+    );
+    let lb = rep.batch_leaderboard.as_deref().expect("leaderboard");
+    let wt_row = lb
+        .iter()
+        .find(|e| e.construct_label == "WT")
+        .expect("WT row");
+    assert_eq!(wt_row.mutated_sites, 0);
+    assert_eq!(wt_row.top_defect.as_deref(), Some("WT"));
+    assert_eq!(wt_row.delta_mass_da, Some(0.0));
+    assert_coherent(&rep, "new02 explicit parent del50");
+
+    // Without explicit `parent`, contextual primary + divergent <90% ortholog still downgrades cleanly.
+    let gfp_fa = format!(">GFP_WT\n{CANONICAL_EGFP}\n");
+    let mut q_ctx = ConstructAuditQuery::new(&gfp_fa);
+    q_ctx.batch_construct_seqs = Some(&batch);
+    let rep_ctx = svc
+        .audit_construct(&q_ctx)
+        .expect("contextual primary + del50 batch audit");
+    assert_eq!(
+        rep_ctx
+            .batch_leaderboard_meta
+            .as_ref()
+            .map(|m| m.ranking_mode),
+        Some(BatchRankingMode::DivergentOrtholog),
+        "Contextual primary without explicit parent must still downgrade <90%-id batches"
+    );
+    assert_coherent(&rep_ctx, "new02 contextual downgrade");
 }

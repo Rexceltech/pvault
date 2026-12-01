@@ -7508,3 +7508,90 @@ fn classify_disulfide_pair_vicinal_vs_structural_and_symmetry() {
         assert_eq!(classify_disulfide_pair(j, i), DisulfideClass::Structural);
     }
 }
+
+#[test]
+fn audit_ki01_membrane_intent_retires_cys_scrubbed_while_preserving_wt_cropped_core() {
+    let mut seq = vec![Residue::A; 40];
+    seq[15] = Residue::C;
+    seq[22] = Residue::C;
+    let surf = ChainSurfaceAuditDto {
+        exposed_free_cysteines: vec![
+            ExposedFreeCysDto {
+                residue_1based: cpos(16),
+                hse_up: 1,
+                coord_8a: 1,
+            },
+            ExposedFreeCysDto {
+                residue_1based: cpos(23),
+                hse_up: 2,
+                coord_8a: 1,
+            },
+        ],
+        ..default_surface_audit()
+    };
+    let (clade, aligned_cols) = make_unconserved_cys_clade(&seq);
+    let mut crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&seq));
+    crop.crop_applied = true;
+    crop.recommended_span = ConstructSpan1::from_raw_1based(5, 35);
+    let decision = crate::chain_eval::CropDecision::Recommended {
+        span: ConstructSpan1::from_raw_1based(5, 35).expect("span"),
+        reason: crate::chain_eval::CropReason::DisorderedOverhang,
+        preserve_native_sp_in_variant: false,
+        emit_variant: true,
+    };
+
+    // Even when a direct caller passes `include_mutagenic_rescue = true` under `Membrane` intent,
+    // `cys_scrubbed` is strictly suppressed while `wt_cropped_core` is preserved.
+    let mem_panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
+        header: "BETA2AR_MEM",
+        raw_residues: &seq,
+        raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        intent: Intent::Membrane,
+        soluble_core_crop: &crop,
+        crop_decision: &decision,
+        surface_audit: Some(&surf),
+        construct_rescue: None,
+        clade_profile: Some(&clade),
+        aligned_query_cols: Some(&aligned_cols),
+        quaternary_interface_mask: FrameMaskRef::empty(),
+        cofactor_pocket_mask: FrameMaskRef::empty(),
+        include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
+    });
+    assert!(
+        mem_panel.iter().any(|v| v.variant_id == "wt_cropped_core"),
+        "wt_cropped_core must remain preserved under Membrane intent"
+    );
+    assert!(
+        !mem_panel.iter().any(|v| v.variant_id == "cys_scrubbed"),
+        "AUDIT-KI-01: Membrane intent must emit zero cys_scrubbed mutations"
+    );
+
+    // Control: the identical fixture under Cytosolic intent still synthesizes `cys_scrubbed`.
+    let cyto_panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
+        header: "CYTO_CTRL",
+        raw_residues: &seq,
+        raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        intent: Intent::Cytosolic,
+        soluble_core_crop: &crop,
+        crop_decision: &decision,
+        surface_audit: Some(&surf),
+        construct_rescue: None,
+        clade_profile: Some(&clade),
+        aligned_query_cols: Some(&aligned_cols),
+        quaternary_interface_mask: FrameMaskRef::empty(),
+        cofactor_pocket_mask: FrameMaskRef::empty(),
+        include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
+    });
+    assert!(
+        cyto_panel.iter().any(|v| v.variant_id == "cys_scrubbed"),
+        "Cytosolic control must still emit cys_scrubbed"
+    );
+}

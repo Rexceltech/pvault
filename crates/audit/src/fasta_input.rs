@@ -118,6 +118,33 @@ pub(crate) enum RawInputRejectionKind {
 }
 
 const _: () = assert!(core::mem::size_of::<RawInputRejectionKind>() == 1);
+
+/// Closed 1-byte alphabet discriminator governing Stage-0 prose recognition and invalid-input
+/// diagnostics (`NEW-05`): prevents wrapped lowercase RNA/DNA (`u`, `n`, whitespace/newlines) under
+/// `dna_input_mode != Off` from tripping protein `Residue::U >= 20` prose rejection.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RawInputAlphabet {
+    #[default]
+    Protein = 0,
+    Nucleotide = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<RawInputAlphabet>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<RawInputAlphabet>>() == 1);
+
+impl RawInputAlphabet {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_dna_mode(mode: pvault_core::dna::DnaInputMode) -> Self {
+        match mode {
+            pvault_core::dna::DnaInputMode::Off => Self::Protein,
+            pvault_core::dna::DnaInputMode::LongestOrf | pvault_core::dna::DnaInputMode::Frame1 => {
+                Self::Nucleotide
+            }
+        }
+    }
+}
 const _: () = assert!(core::mem::size_of::<Option<RawInputRejectionKind>>() == 1);
 
 #[inline]
@@ -522,10 +549,33 @@ fn token_has_mixed_case(tok: &str) -> bool {
 }
 
 #[inline]
-fn token_is_canonical_20_or_gap(tok: &str) -> bool {
+fn is_canonical_alphabet_byte(b: u8, alphabet: RawInputAlphabet) -> bool {
+    match alphabet {
+        RawInputAlphabet::Protein => Residue::from_ascii(b).is_some_and(|r| r.as_u8() < 20),
+        RawInputAlphabet::Nucleotide => {
+            matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'U')
+        }
+    }
+}
+
+#[inline]
+fn is_non_prose_lowercase_byte(b: u8, alphabet: RawInputAlphabet) -> bool {
+    match alphabet {
+        RawInputAlphabet::Protein => Residue::from_ascii(b).is_some_and(|r| r.as_u8() < 20),
+        RawInputAlphabet::Nucleotide => {
+            matches!(
+                b.to_ascii_uppercase(),
+                b'A' | b'C' | b'G' | b'T' | b'U' | b'N'
+            )
+        }
+    }
+}
+
+#[inline]
+fn token_is_canonical_alphabet_or_gap(tok: &str, alphabet: RawInputAlphabet) -> bool {
     tok.bytes().all(|b| {
         matches!(b, b'-' | b'.' | b'*')
-            || (b.is_ascii_alphabetic() && Residue::from_ascii(b).is_some_and(|r| r.as_u8() < 20))
+            || (b.is_ascii_alphabetic() && is_non_prose_lowercase_byte(b, alphabet))
     })
 }
 
@@ -534,7 +584,7 @@ fn token_is_canonical_20_or_gap(tok: &str) -> bool {
 /// step-10 ruler lines), preventing lowercase 5-aa/10-aa blocks from triggering English prose
 /// rejection while still rejecting English phrases (Titlecase, unnumbered non-10-aa word pairs,
 /// and non-canonical 2-word inputs).
-fn is_clean_uniform_sequence_block_layout(trimmed: &str) -> bool {
+fn is_clean_uniform_sequence_block_layout(trimmed: &str, alphabet: RawInputAlphabet) -> bool {
     let lines: Vec<ParsedNumberedLine<'_>> =
         trimmed.lines().filter_map(classify_numbered_line).collect();
     let seq_lines: Vec<&ParsedNumberedLine<'_>> = lines
@@ -574,7 +624,7 @@ fn is_clean_uniform_sequence_block_layout(trimmed: &str) -> bool {
     let has_numbering = has_any_lead || has_any_trail || has_ruler;
     let mut expected_width: Option<usize> = None;
     let mut total_body_tokens = 0usize;
-    let mut all_canonical_20 = true;
+    let mut all_canonical = true;
     for (idx, ln) in seq_lines.iter().enumerate() {
         let ParsedNumberedLine::Sequence {
             body_tokens,
@@ -594,7 +644,9 @@ fn is_clean_uniform_sequence_block_layout(trimmed: &str) -> bool {
             return false;
         }
         total_body_tokens = total_body_tokens.saturating_add(body_tokens.len());
-        all_canonical_20 &= body_tokens.iter().all(|t| token_is_canonical_20_or_gap(t));
+        all_canonical &= body_tokens
+            .iter()
+            .all(|t| token_is_canonical_alphabet_or_gap(t, alphabet));
         let is_last_line = idx + 1 == seq_lines.len();
         if body_tokens.len() >= 2 {
             let w = body_tokens[0].len();
@@ -619,22 +671,26 @@ fn is_clean_uniform_sequence_block_layout(trimmed: &str) -> bool {
     }
     if !has_numbering {
         return expected_width == Some(10)
-            && (seq_lines.len() >= 2 || total_body_tokens >= 3 || all_canonical_20);
+            && (seq_lines.len() >= 2 || total_body_tokens >= 3 || all_canonical);
     }
     if expected_width.is_some_and(|w| w < 10) && seq_lines.len() < 2 && total_body_tokens < 3 {
         return false;
     }
-    if seq_lines.len() == 1 && total_body_tokens <= 2 && !all_canonical_20 {
+    if seq_lines.len() == 1 && total_body_tokens <= 2 && !all_canonical {
         return false;
     }
     true
 }
 
-fn is_non_sequence_prose(trimmed: &str, syntax: Option<AuditInputSyntax>) -> bool {
+fn is_non_sequence_prose(
+    trimmed: &str,
+    syntax: Option<AuditInputSyntax>,
+    alphabet: RawInputAlphabet,
+) -> bool {
     let mut non_ws = 0usize;
     let mut punct_chars = 0usize;
     let mut non_iupac_non_digit = 0usize;
-    let mut canonical_20 = 0usize;
+    let mut canonical_count = 0usize;
     for ch in trimmed.chars() {
         if ch.is_ascii_whitespace() {
             continue;
@@ -645,15 +701,19 @@ fn is_non_sequence_prose(trimmed: &str, syntax: Option<AuditInputSyntax>) -> boo
             continue;
         }
         let b = ch as u8;
-        if matches!(b, b'-' | b'.' | b'*' | b':') {
+        if matches!(b, b'-' | b'.' | b'*' | b':') || b.is_ascii_digit() {
             continue;
         }
-        if b.is_ascii_digit() {
-            continue;
-        }
-        if let Some(res) = Residue::from_ascii(b) {
-            if res.as_u8() < 20 {
-                canonical_20 += 1;
+        let is_valid_bio = match alphabet {
+            RawInputAlphabet::Protein => Residue::from_ascii(b).is_some(),
+            RawInputAlphabet::Nucleotide => {
+                pvault_core::dna::is_iupac_nucleotide_byte(b.to_ascii_uppercase())
+                    || Residue::from_ascii(b).is_some()
+            }
+        };
+        if is_valid_bio {
+            if is_canonical_alphabet_byte(b, alphabet) {
+                canonical_count += 1;
             }
         } else {
             non_iupac_non_digit += 1;
@@ -665,10 +725,10 @@ fn is_non_sequence_prose(trimmed: &str, syntax: Option<AuditInputSyntax>) -> boo
     if non_ws >= 4 && punct_chars.saturating_mul(5) >= non_ws {
         return true;
     }
-    if non_ws >= 4 && non_iupac_non_digit > canonical_20 {
+    if non_ws >= 4 && non_iupac_non_digit > canonical_count {
         return true;
     }
-    if canonical_20 == 0 && non_iupac_non_digit > 0 {
+    if canonical_count == 0 && non_iupac_non_digit > 0 {
         return true;
     }
     // Line-aware FASTA wrap guard (`INV-7`): single-token-per-line wrapped FASTA records
@@ -682,10 +742,13 @@ fn is_non_sequence_prose(trimmed: &str, syntax: Option<AuditInputSyntax>) -> boo
         return false;
     }
     // Valid uniform >= 5-aa / 10-aa GenBank or UniProt numbered blocks are sequences, not prose.
-    if is_clean_uniform_sequence_block_layout(trimmed) {
+    if is_clean_uniform_sequence_block_layout(trimmed, alphabet) {
         return false;
     }
-    // Multi-word lowercase English prose vs. clean fixed-width lowercase GenBank/UniProt sequence blocks.
+    has_multi_word_lowercase_prose_signature(trimmed, alphabet)
+}
+
+fn has_multi_word_lowercase_prose_signature(trimmed: &str, alphabet: RawInputAlphabet) -> bool {
     let mut alpha_words = 0usize;
     let mut has_lowercase = false;
     let mut has_titlecase = false;
@@ -714,9 +777,10 @@ fn is_non_sequence_prose(trimmed: &str, syntax: Option<AuditInputSyntax>) -> boo
             {
                 has_titlecase = true;
             }
-            if bytes.iter().any(|&b| {
-                b.is_ascii_alphabetic() && Residue::from_ascii(b).is_none_or(|r| r.as_u8() >= 20)
-            }) {
+            if bytes
+                .iter()
+                .any(|&b| b.is_ascii_alphabetic() && !is_non_prose_lowercase_byte(b, alphabet))
+            {
                 has_non_canon_lower_word = true;
             }
         }
@@ -817,6 +881,7 @@ fn is_three_letter_amino_acid_input(trimmed: &str) -> bool {
 pub(crate) fn classify_invalid_sequence_input(
     raw_seq: &str,
     syntax: Option<AuditInputSyntax>,
+    alphabet: RawInputAlphabet,
 ) -> Option<RawInputRejectionKind> {
     let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(raw_seq);
     if trimmed.is_empty() {
@@ -828,7 +893,7 @@ pub(crate) fn classify_invalid_sequence_input(
     if is_three_letter_amino_acid_input(trimmed) {
         return Some(RawInputRejectionKind::ThreeLetterAminoAcidCode);
     }
-    if is_non_sequence_prose(trimmed, syntax) {
+    if is_non_sequence_prose(trimmed, syntax, alphabet) {
         return Some(RawInputRejectionKind::NonSequenceProse);
     }
     None
@@ -882,7 +947,8 @@ pub fn parse_audit_chains_tolerant_with_dna(
         );
     }
 
-    let raw_records = extract_raw_audit_records(trimmed);
+    let alphabet = RawInputAlphabet::from_dna_mode(dna_mode);
+    let raw_records = extract_raw_audit_records(trimmed, alphabet);
     let raw_chain_count = raw_records.len();
     let mut chains: Vec<ParsedFastaChain> = Vec::new();
     let mut findings: Vec<InputValidationFinding> = Vec::new();
@@ -1027,8 +1093,18 @@ fn validate_and_clean_explicit_dna(
     remaining_dna_bp: usize,
     findings: &mut Vec<InputValidationFinding>,
 ) -> Option<Vec<u8>> {
-    if let Some(rejection) = classify_invalid_sequence_input(&record.raw_seq, Some(record.syntax)) {
-        push_invalid_sequence_input_finding(raw_record_idx, &record.raw_seq, rejection, findings);
+    if let Some(rejection) = classify_invalid_sequence_input(
+        &record.raw_seq,
+        Some(record.syntax),
+        RawInputAlphabet::Nucleotide,
+    ) {
+        push_invalid_sequence_input_finding(
+            raw_record_idx,
+            &record.raw_seq,
+            rejection,
+            RawInputAlphabet::Nucleotide,
+            findings,
+        );
         return None;
     }
     if remaining_dna_bp < 3 {
@@ -1244,7 +1320,10 @@ fn default_chain_header(idx0: usize) -> String {
     format!("query_{}", idx0 + 1)
 }
 
-fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
+fn extract_raw_audit_records(
+    trimmed: &str,
+    alphabet: RawInputAlphabet,
+) -> Vec<RawAuditChainRecord> {
     let mut raw_records: Vec<RawAuditChainRecord> = Vec::new();
     let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(trimmed);
     if trimmed.starts_with('>') {
@@ -1293,7 +1372,7 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
                 raw_seq: cur_seq,
             });
         }
-    } else if classify_invalid_sequence_input(trimmed, None).is_some()
+    } else if classify_invalid_sequence_input(trimmed, None, alphabet).is_some()
         || !trimmed.bytes().any(|b| b.is_ascii_alphabetic())
     {
         // SYN-6: Reject whole-input prose/accessions or all-punctuation/non-alphabetic strings
@@ -1644,19 +1723,32 @@ fn append_parsed_chain_formatting_anomalies(
 
 pub(crate) fn invalid_sequence_input_reason_and_remediation(
     rejection: RawInputRejectionKind,
+    alphabet: RawInputAlphabet,
 ) -> (&'static str, &'static str) {
-    match rejection {
-        RawInputRejectionKind::PastedAccession => (
+    match (rejection, alphabet) {
+        (RawInputRejectionKind::PastedAccession, RawInputAlphabet::Protein) => (
             "looks like a database accession identifier rather than an amino acid sequence",
             "Resolve database accessions to their amino acid sequence first (via accession lookup or UniProt/PDB fetch) and submit the FASTA or raw protein sequence, or supply the accession as `parent` alongside `mutations` or `scan_mutagenesis_span`.",
         ),
-        RawInputRejectionKind::NonSequenceProse => (
+        (RawInputRejectionKind::PastedAccession, RawInputAlphabet::Nucleotide) => (
+            "looks like a database accession identifier rather than a DNA/RNA nucleotide sequence",
+            "Resolve database accessions to their DNA/RNA coding sequence (or set dna_input_mode='off' and submit the protein amino acid sequence, or supply the accession as `parent` alongside `mutations` or `scan_mutagenesis_span`).",
+        ),
+        (RawInputRejectionKind::NonSequenceProse, RawInputAlphabet::Protein) => (
             "appears to be non-sequence prose or invalid markup rather than an amino acid sequence",
             "Submit one or more valid protein sequences in FASTA (>header\\nSEQUENCE) or raw amino acid format (resolve database accessions to their amino acid sequence first).",
         ),
-        RawInputRejectionKind::ThreeLetterAminoAcidCode => (
+        (RawInputRejectionKind::NonSequenceProse, RawInputAlphabet::Nucleotide) => (
+            "appears to be non-sequence prose or invalid markup rather than a DNA/RNA nucleotide sequence",
+            "Submit one or more valid IUPAC DNA/RNA nucleotide sequences in FASTA (>header\\nSEQUENCE) or raw A/C/G/T/U format when dna_input_mode is enabled (or set dna_input_mode='off' for protein sequences).",
+        ),
+        (RawInputRejectionKind::ThreeLetterAminoAcidCode, RawInputAlphabet::Protein) => (
             "appears to use 3-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly) rather than 1-letter amino acid notation",
             "Convert 3-letter amino acid codes to canonical 1-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly -> MSHG) before submitting for construct audit.",
+        ),
+        (RawInputRejectionKind::ThreeLetterAminoAcidCode, RawInputAlphabet::Nucleotide) => (
+            "appears to use 3-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly) rather than a DNA/RNA nucleotide sequence",
+            "Submit a valid IUPAC DNA/RNA coding sequence (A/C/G/T/U) when dna_input_mode is enabled, or convert 3-letter amino acid codes to 1-letter IUPAC amino acids with dna_input_mode='off'.",
         ),
     }
 }
@@ -1665,6 +1757,7 @@ fn push_invalid_sequence_input_finding(
     raw_record_idx: usize,
     raw_seq: &str,
     rejection: RawInputRejectionKind,
+    alphabet: RawInputAlphabet,
     findings: &mut Vec<InputValidationFinding>,
 ) {
     let preview: String = pvault_core::epistasis::trim_bom_and_whitespace(raw_seq)
@@ -1675,6 +1768,7 @@ fn push_invalid_sequence_input_finding(
         raw_record_idx,
         preview,
         rejection,
+        alphabet,
     });
 }
 
@@ -1737,8 +1831,16 @@ fn parse_single_audit_chain_record(
 ) -> Option<Vec<Residue>> {
     let hdr = record.header.as_str();
     let raw_seq = record.raw_seq.as_str();
-    if let Some(rejection) = classify_invalid_sequence_input(raw_seq, Some(record.syntax)) {
-        push_invalid_sequence_input_finding(raw_record_idx, raw_seq, rejection, findings);
+    if let Some(rejection) =
+        classify_invalid_sequence_input(raw_seq, Some(record.syntax), RawInputAlphabet::Protein)
+    {
+        push_invalid_sequence_input_finding(
+            raw_record_idx,
+            raw_seq,
+            rejection,
+            RawInputAlphabet::Protein,
+            findings,
+        );
         return None;
     }
     let mut residues = Vec::with_capacity(raw_seq.len());

@@ -11,7 +11,7 @@ use crate::chain_eval::ShortCircuitReason;
 use crate::dto::{AuditIssueDto, AuditIssueSeverity};
 use crate::fasta_input::{
     AuditInputSyntax, MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, MIN_PROTEIN_AUDIT_PEPTIDE_LEN,
-    RawInputRejectionKind, invalid_sequence_input_reason_and_remediation,
+    RawInputAlphabet, RawInputRejectionKind, invalid_sequence_input_reason_and_remediation,
 };
 use crate::stage0::BatchValidationFinding;
 use pvault_core::biophysics::{ConstructDiagnosticCategory, NucleotideLikelihoodEvidence};
@@ -60,6 +60,7 @@ pub(crate) enum InputValidationFinding {
         raw_record_idx: usize,
         preview: String,
         rejection: RawInputRejectionKind,
+        alphabet: RawInputAlphabet,
     },
     ExplicitDnaRejected {
         raw_record_idx: usize,
@@ -233,8 +234,10 @@ fn format_input_validation_issue(finding: &InputValidationFinding) -> AuditIssue
             raw_record_idx,
             preview,
             rejection,
+            alphabet,
         } => {
-            let (reason, remediation) = invalid_sequence_input_reason_and_remediation(*rejection);
+            let (reason, remediation) =
+                invalid_sequence_input_reason_and_remediation(*rejection, *alphabet);
             AuditIssueDto::for_complex(
                 AuditIssueSeverity::Error,
                 cat,
@@ -680,8 +683,10 @@ pub(crate) fn emit_batch_validation_findings(
                 idx,
                 rejection,
             } => {
-                let (reason, remediation) =
-                    invalid_sequence_input_reason_and_remediation(*rejection);
+                let (reason, remediation) = invalid_sequence_input_reason_and_remediation(
+                    *rejection,
+                    RawInputAlphabet::Protein,
+                );
                 sink.emit_issue(
                     AuditIssueDto::for_complex(
                         AuditIssueSeverity::Warning,

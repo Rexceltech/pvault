@@ -885,6 +885,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if !should_promote {
             return;
         }
+        // Promoted template is experimental; clear any secondary experimental ref (`AUDIT-KI-06`).
+        resolved.secondary_experimental_ref = None;
         if let Some(prev) = resolved.primary_3d.replace(best.arc)
             && resolved.afdb_disorder_track.is_none()
             && !prev

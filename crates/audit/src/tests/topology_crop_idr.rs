@@ -151,6 +151,7 @@ fn make_test_spine(
     PrecomputedChainSpine {
         matched_motifs: Vec::new(),
         pre_resolved_3d,
+        secondary_experimental_ref: None,
         core,
         quaternary_interface_mask: pvault_core::types::FrameMask::falses(len),
         interchain_3d_mask: pvault_core::types::FrameMask::falses(len),

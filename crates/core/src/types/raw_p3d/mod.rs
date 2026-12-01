@@ -1075,11 +1075,38 @@ impl P3dLigandContactInput {
 }
 
 /// Closed chemical-class-dispatched total-order rank key for multi-instance ligand site election
-/// (`INV-COF2-PERMUTATION-INVARIANCE-4`). Higher key strictly wins.
+/// and per-residue `cof:<CCD>` tie-breaking (`INV-COF2-PERMUTATION-INVARIANCE-4`, `NEW-01`).
+///
+/// Variants are declared in strictly ascending priority order so derived [`Ord`] enforces
+/// `ExogenousLigand < BiologicalOrganicOrPorphyrin < MetalOrCluster` unconditionally (higher key
+/// strictly wins): catalytic prosthetic metals (`ZN`, `FES`) outrank biological organic/porphyrin
+/// cofactors (`HEM`, `FAD`, `NAD`), which outrank exogenous synthetic ligands/inhibitors (`B22`,
+/// `PIN`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LigandSiteRankKey {
-    /// Non-porphyrin metal & Fe-S cluster (`<= 2.8 Å` coordination shell): 3-tier partition
-    /// (`coord_valence_verified` -> qualifying `Q(i)` -> unverified surface/bridge).
+    /// Exogenous small-molecule ligands, synthetic inhibitors, and drug leads (`<= 4.0 Å` pocket
+    /// shell): buried intra-chain pockets outrank peripheral inter-chain crystal contacts.
+    ExogenousLigand {
+        intra_chain: bool,
+        contact_count: u16,
+        donor_atom_count: u8,
+        rev_min_dist: core::cmp::Reverse<u8>,
+        rev_instance_key: core::cmp::Reverse<u64>,
+    },
+    /// Biological porphyrins (`HEM`/`HEC`), flavins/nucleotides/organic cofactors, and endogenous
+    /// catalytic substrates (`CcdChemicalRole::BiologicalCofactor`, `<= 4.0 Å` pocket shell):
+    /// strictly outranks exogenous ligands and ranks buried intra-chain pockets ahead of
+    /// peripheral inter-chain contacts.
+    BiologicalOrganicOrPorphyrin {
+        intra_chain: bool,
+        contact_count: u16,
+        donor_atom_count: u8,
+        rev_min_dist: core::cmp::Reverse<u8>,
+        rev_instance_key: core::cmp::Reverse<u64>,
+    },
+    /// Non-porphyrin metal & Fe-S cluster (`<= 2.8 Å` coordination shell): highest biological
+    /// precedence tier with 3-tier valence partition (`coord_valence_verified` -> qualifying `Q(i)`
+    /// -> unverified surface/bridge).
     MetalOrCluster {
         coord_valence_verified: bool,
         qualifying_metal: bool,
@@ -1087,15 +1114,6 @@ pub enum LigandSiteRankKey {
         donor_atom_count: u8,
         intra_chain: bool,
         contact_count: u16,
-        rev_min_dist: core::cmp::Reverse<u8>,
-        rev_instance_key: core::cmp::Reverse<u64>,
-    },
-    /// Porphyrins (`HEM`/`HEC`) & organic cofactors/ligands (`<= 4.0 Å` pocket shell): buried
-    /// intra-chain pockets strictly outrank peripheral inter-chain crystal contacts.
-    OrganicOrPorphyrin {
-        intra_chain: bool,
-        contact_count: u16,
-        donor_atom_count: u8,
         rev_min_dist: core::cmp::Reverse<u8>,
         rev_instance_key: core::cmp::Reverse<u64>,
     },
@@ -1125,8 +1143,16 @@ impl LigandSiteRankKey {
                 rev_min_dist: core::cmp::Reverse(chemistry.min_dist_tenth_a),
                 rev_instance_key: core::cmp::Reverse(instance_key),
             }
+        } else if code.chemical_role() == CcdChemicalRole::BiologicalCofactor {
+            Self::BiologicalOrganicOrPorphyrin {
+                intra_chain: !chemistry.is_interchain_bridge(),
+                contact_count: count_u16,
+                donor_atom_count: chemistry.donor_atom_count,
+                rev_min_dist: core::cmp::Reverse(chemistry.min_dist_tenth_a),
+                rev_instance_key: core::cmp::Reverse(instance_key),
+            }
         } else {
-            Self::OrganicOrPorphyrin {
+            Self::ExogenousLigand {
                 intra_chain: !chemistry.is_interchain_bridge(),
                 contact_count: count_u16,
                 donor_atom_count: chemistry.donor_atom_count,
