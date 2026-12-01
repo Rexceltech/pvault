@@ -470,89 +470,82 @@ fn test_wave5_severity_tier_tm_charged_guard_metalloclusters_and_complex_ph() {
 
 #[test]
 fn test_wave5_complex_colysis_ph_window() {
-    // Complex-wide co-lysis pH sweep: Case A (joint MES acidic window via His protonation)
-    // & Case B (opposing subunits crashing across the entire [5.5, 9.0] pH range)
-    let sub_crash74 = ComplexSubunitTitrationInput::from_mature_residues(
-        0,
-        &parse_seq("MKKKKDDDDHHHHHHHGGSSTTAALL"),
-        0,
-    );
-    let sub_basic = ComplexSubunitTitrationInput::from_mature_residues(
+    // Complex-wide co-lysis band evaluation: crashing neutral subunit + basic subunit
+    // opens a deterministic acidic Good's alkanesulfonate shift window.
+    let sub_crash74 = ComplexSubunitPiInput::from_buffer_audit(
         1,
-        &parse_seq("MKKKKRRRRGGSSTTAALLDD"),
-        0,
+        evaluate_isoelectric_buffer_audit(&parse_seq("MKKKKDDDDHHHHHHHGGSSTTAALL")),
     );
-    match evaluate_complex_colysis_ph_window(&[sub_crash74, sub_basic]) {
-        ComplexPhWindowEvaluation::JointSafeWindow {
-            optimal_ph,
-            crashed_ph74_chains,
+    let sub_basic = ComplexSubunitPiInput::from_buffer_audit(
+        2,
+        evaluate_isoelectric_buffer_audit(&parse_seq("MKKKKRRRRGGSSTTAALLDD")),
+    );
+    match evaluate_complex_colysis_bands(&[sub_crash74, sub_basic]) {
+        ComplexColysisBandEvaluation::ShiftRequiredJointSafeWindow {
+            window,
+            crashed_ph74_chain_ids,
             ..
         } => {
             assert!(
-                (5.5..=6.6).contains(&optimal_ph),
-                "expected acidic MES safe window where His protonates, got {optimal_ph}"
+                (600..=850).contains(&window.optimal_ph_x100) && window.min_margin_x100 > 50,
+                "expected valid Good's safe shift window, got {window:?}"
             );
-            assert_eq!(crashed_ph74_chains, vec![0]);
+            assert!(window.ph_max_x100 - window.ph_min_x100 >= MIN_COMPLEX_SAFE_WINDOW_WIDTH_X100);
+            assert!(matches!(
+                window.recommended_buffer,
+                "MES" | "MOPS" | "HEPES" | "EPPS"
+            ));
+            assert_eq!(crashed_ph74_chain_ids, vec![1]);
         }
-        other => panic!("expected JointSafeWindow, got {other:?}"),
+        other => panic!("expected ShiftRequiredJointSafeWindow, got {other:?}"),
     }
-    let sub_neutral_low_z = ComplexSubunitTitrationInput::from_mature_residues(
-        0,
-        &parse_seq("MGGSSTTAALLGGSSTTAALL"),
-        0,
+    // Neutral low-charge peptide whose pI is well outside [6.90, 7.90] no longer triggers
+    // the retired unnormalized |Z| < 1.50 heuristic.
+    let sub_neutral_low_z = ComplexSubunitPiInput::from_buffer_audit(
+        1,
+        evaluate_isoelectric_buffer_audit(&parse_seq("MGGSSTTAALLGGSSTTAALL")),
     );
-    match evaluate_complex_colysis_ph_window(&[sub_neutral_low_z, sub_basic]) {
-        ComplexPhWindowEvaluation::NoJointSafeWindow {
-            min_crashed_subunits,
-            ..
-        } => assert!(
-            min_crashed_subunits >= 1,
-            "Neutral low-charge subunit must yield abstaining NoJointSafeWindow"
-        ),
-        other => panic!("expected NoJointSafeWindow, got {other:?}"),
-    }
+    assert_eq!(
+        sub_neutral_low_z.buffer_audit.in_precipitation_zone,
+        is_in_ph74_isoelectric_zone(sub_neutral_low_z.buffer_audit.active_pi)
+    );
 }
 
 #[test]
 fn test_wave5_complex_colysis_ph74_exclusion_and_deadband_pair() {
-    // Case C: Subunit with pI = 7.30 (crashes at pH 7.4) paired with a high-pI basic subunit
-    // opens a safe basic EPPS window and never contains pH 7.4 or overlaps pI = 7.30.
+    // Case C: Subunit with pI = 7.30 (crashes at pH 7.40) paired with a high-pI basic subunit
+    // opens a safe shift window outside [6.80, 7.80] and never contains pH 7.40.
     let mut audit_crash74 =
         evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHHHKKKKKKKKDDDDDDDDDDGGSSTT"));
     audit_crash74.active_pi = 7.30;
     audit_crash74.refresh_precipitation_and_escape_buffers();
-    let sub_crash74 = ComplexSubunitTitrationInput::from_buffer_audit(0, audit_crash74);
+    let sub_crash74 = ComplexSubunitPiInput::from_buffer_audit(1, audit_crash74);
 
     let mut audit_basic =
         evaluate_isoelectric_buffer_audit(&parse_seq("MKKKKKKKKKKKKRRRRRRRRRRDDDDGGSSTT"));
     audit_basic.active_pi = 9.05;
     audit_basic.refresh_precipitation_and_escape_buffers();
-    let sub_basic = ComplexSubunitTitrationInput::from_buffer_audit(1, audit_basic);
+    let sub_basic = ComplexSubunitPiInput::from_buffer_audit(2, audit_basic);
 
-    assert!(sub_crash74.crashes_at_ph74());
-    match evaluate_complex_colysis_ph_window(&[sub_crash74, sub_basic]) {
-        ComplexPhWindowEvaluation::JointSafeWindow {
-            ph_min,
-            ph_max,
-            optimal_ph,
-            recommended_buffer,
-            ..
-        } => {
+    assert!(sub_crash74.buffer_audit.crashes_1d_at_ph74());
+    match evaluate_complex_colysis_bands(&[sub_crash74, sub_basic]) {
+        ComplexColysisBandEvaluation::ShiftRequiredJointSafeWindow { window, .. } => {
             assert!(
-                !(ph_min <= 7.4 && 7.4 <= ph_max) && (optimal_ph - 7.4).abs() > 0.05,
-                "JointSafeWindow [{ph_min}, {ph_max}] (opt {optimal_ph}) must never contain pH 7.4"
+                !(window.ph_min_x100 <= 740 && 740 <= window.ph_max_x100),
+                "Shift window {window:?} must never contain pH 7.40"
             );
             assert!(
-                (optimal_ph - 7.30).abs() > 0.50,
-                "optimal_ph {optimal_ph} must clear pi=7.30 by > 0.50"
+                (window.optimal_ph_x100 - 730).abs() > ISOELECTRIC_PROXIMITY_HALF_WIDTH_X100,
+                "optimal_ph {} must clear pi=7.30 by > 0.50",
+                window.optimal_ph_x100
             );
-            assert!(matches!(recommended_buffer, "MES" | "MOPS" | "EPPS"));
+            assert!(matches!(window.recommended_buffer, "MES" | "MOPS" | "EPPS"));
         }
-        other => panic!("expected JointSafeWindow outside 7.30/7.40, got {other:?}"),
+        other => panic!("expected ShiftRequiredJointSafeWindow outside 7.30/7.40, got {other:?}"),
     }
 
-    // Case D: Deadband boundary pair (pI = 6.95 and pI = 7.85, |pI - 7.4| = 0.45 <= 0.50)
-    // opens a >= 0.40 pH safe acidic MES window in 6.00..=6.40 and never includes [6.45, 8.35].
+    // Case D: Deadband boundary pair (pI = 6.95 and pI = 7.85, |pI - 7.40| = 0.45 <= 0.50)
+    // opens a safe acidic MES window in 6.00..=6.44 (width 44 >= 20) and never includes [6.45, 8.35].
     let mut audit_695 =
         evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHKKKKKKKKDDDDDDDDDDDDEEEE"));
     audit_695.active_pi = 6.95;
@@ -561,24 +554,19 @@ fn test_wave5_complex_colysis_ph74_exclusion_and_deadband_pair() {
         evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHKKKKKKKKKKKKDDDDDDDDEEEE"));
     audit_785.active_pi = 7.85;
     audit_785.refresh_precipitation_and_escape_buffers();
-    let sub_695 = ComplexSubunitTitrationInput::from_buffer_audit(0, audit_695);
-    let sub_785 = ComplexSubunitTitrationInput::from_buffer_audit(1, audit_785);
-    assert!(sub_695.crashes_at_ph74() && sub_785.crashes_at_ph74());
-    match evaluate_complex_colysis_ph_window(&[sub_695, sub_785]) {
-        ComplexPhWindowEvaluation::JointSafeWindow {
-            ph_min,
-            ph_max,
-            optimal_ph,
-            recommended_buffer,
-            ..
-        } => {
-            assert!(
-                ph_max < 6.45 && (ph_max - ph_min) >= 0.399,
-                "Deadband pair (6.95, 7.85) safe window [{ph_min}, {ph_max}] (opt {optimal_ph}) must stay < 6.45 with >= 0.40 pH width"
-            );
-            assert_eq!(recommended_buffer, "MES");
+    let sub_695 = ComplexSubunitPiInput::from_buffer_audit(1, audit_695);
+    let sub_785 = ComplexSubunitPiInput::from_buffer_audit(2, audit_785);
+    assert!(sub_695.buffer_audit.crashes_1d_at_ph74() && sub_785.buffer_audit.crashes_1d_at_ph74());
+    match evaluate_complex_colysis_bands(&[sub_695, sub_785]) {
+        ComplexColysisBandEvaluation::ShiftRequiredJointSafeWindow { window, .. } => {
+            assert_eq!(window.ph_min_x100, 600);
+            assert_eq!(window.ph_max_x100, 644);
+            assert_eq!(window.optimal_ph_x100, 622);
+            assert_eq!(window.recommended_buffer, "MES");
         }
-        other => panic!("expected JointSafeWindow outside [6.45, 8.35], got {other:?}"),
+        other => {
+            panic!("expected ShiftRequiredJointSafeWindow outside [6.45, 8.35], got {other:?}")
+        }
     }
 }
 
@@ -587,23 +575,27 @@ fn test_wave5_no_joint_safe_window_excludes_ph74_and_matches_buffer_dto_parity()
     let base_audit = evaluate_isoelectric_buffer_audit(&parse_seq(
         "MHHHHHHHHHHHHHHHHHHHHHHHHKKKKKKKKDDDDDDDDGGSSTT",
     ));
-    let dense_subunits: Vec<ComplexSubunitTitrationInput> = [5.60f32, 6.20, 6.80, 7.40, 8.00, 8.60]
+    let dense_subunits: Vec<ComplexSubunitPiInput> = [5.60f32, 6.20, 6.80, 7.40, 8.00, 8.60]
         .into_iter()
         .enumerate()
         .map(|(chain_index, pi_1d)| {
             let mut aud = base_audit;
             aud.active_pi = pi_1d;
             aud.refresh_precipitation_and_escape_buffers();
-            ComplexSubunitTitrationInput::from_buffer_audit(chain_index, aud)
+            ComplexSubunitPiInput::from_buffer_audit(
+                u32::try_from(chain_index + 1).expect("chain id"),
+                aud,
+            )
         })
         .collect();
-    match evaluate_complex_colysis_ph_window(&dense_subunits) {
-        ComplexPhWindowEvaluation::NoJointSafeWindow {
-            min_crashed_subunits,
+    assert!(matches!(
+        evaluate_complex_colysis_bands(&dense_subunits),
+        ComplexColysisBandEvaluation::NoJointSafeWindow {
+            widest_gap_x100: 0,
+            has_non_finite_pi: false,
             ..
-        } => assert!(min_crashed_subunits >= 1),
-        other => panic!("expected NoJointSafeWindow, got {other:?}"),
-    }
+        }
+    ));
 }
 
 #[test]
@@ -1574,89 +1566,93 @@ fn wave1b_predicted_sp_clamp_and_terminal_caps_rebasing() {
 }
 
 #[test]
-fn wave1b_dlvo_conservative_buffer_risk_tiers_and_narrow_colysis_window() {
-    // 1. Ubiquitin-like: outside |7.40 - pI| > 0.50, |Z| < 1.50, hydrophilic + high Protein-Sol -> Info
-    let ubq_like = IsoelectricBufferAuditDto {
-        in_precipitation_zone: true,
-        active_pi: 6.56,
-        net_charge_ph74: -0.95,
-        ..IsoelectricBufferAuditDto::default()
-    };
-    assert_eq!(
-        ubq_like.classify_ph74_buffer_risk(Some(0.66), -0.49),
-        Ph74BufferRiskTier::LowChargeHydrophilicInfo
-    );
-    // Low Protein-Sol (FLZ1-like) stays Warning
-    assert_eq!(
-        ubq_like.classify_ph74_buffer_risk(Some(0.45), -0.49),
-        Ph74BufferRiskTier::IsoelectricCrashWarning
-    );
-    // Non-hydrophilic GRAVY >= -0.20 stays Warning
-    assert_eq!(
-        ubq_like.classify_ph74_buffer_risk(Some(0.75), -0.15),
-        Ph74BufferRiskTier::IsoelectricCrashWarning
-    );
-    // Missing or NaN Protein-Sol fails closed to Warning
-    assert_eq!(
-        ubq_like.classify_ph74_buffer_risk(None, -0.50),
-        Ph74BufferRiskTier::IsoelectricCrashWarning
-    );
-    assert_eq!(
-        ubq_like.classify_ph74_buffer_risk(Some(f32::NAN), -0.50),
-        Ph74BufferRiskTier::IsoelectricCrashWarning
-    );
-    // Inside |7.40 - pI| <= 0.50 ALWAYS stays Warning even with high Protein-Sol & very negative GRAVY
-    let near_pi = IsoelectricBufferAuditDto {
-        active_pi: 7.10,
-        net_charge_ph74: -0.50,
-        ..ubq_like
-    };
-    assert_eq!(
-        near_pi.classify_ph74_buffer_risk(Some(0.90), -1.00),
-        Ph74BufferRiskTier::IsoelectricCrashWarning
-    );
-    // Non-finite active_pi fails closed to Warning
-    let nan_pi = IsoelectricBufferAuditDto {
-        active_pi: f32::NAN,
-        ..ubq_like
-    };
-    assert_eq!(
-        nan_pi.classify_ph74_buffer_risk(Some(0.90), -1.00),
-        Ph74BufferRiskTier::IsoelectricCrashWarning
-    );
-
-    // 2. Hemoglobin-like narrow co-lysis window (HBA pI ~ 8.72, HBB pI ~ 6.75 -> safe 6.00..=6.25/6.30)
+fn wave3b_canonical_buffer_ssot_hba_hbb_and_cah2_consistency() {
+    // 1. HBA + HBB cytosolic heteromer: neither subunit is in [6.90, 7.90] -> AllSafeAtPh74.
     let hba = parse_seq(
         "VLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR",
     );
     let hbb = parse_seq(
         "VHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKVKAHGKKVLGAFSDGLAHLDNLKGTFATLSELHCDKLHVDPENFRLLGNVLVCVLAHHFGKEFTPPVQAAYQKVVAGVANALAHKYH",
     );
+    let hba_buf = evaluate_isoelectric_buffer_audit(&hba);
+    let hbb_buf = evaluate_isoelectric_buffer_audit(&hbb);
+    assert!(!hba_buf.in_precipitation_zone);
+    assert!(!hbb_buf.in_precipitation_zone);
     let subunits = [
-        ComplexSubunitTitrationInput::from_mature_residues(0, &hba, 0),
-        ComplexSubunitTitrationInput::from_mature_residues(1, &hbb, 0),
+        ComplexSubunitPiInput::from_buffer_audit(1, hba_buf),
+        ComplexSubunitPiInput::from_buffer_audit(2, hbb_buf),
     ];
-    let eval = evaluate_complex_colysis_ph_window(&subunits);
-    assert!(
-        matches!(
-            eval,
-            ComplexPhWindowEvaluation::NoJointSafeWindow {
-                min_crashed_subunits: 0,
-                ..
+    assert!(matches!(
+        evaluate_complex_colysis_bands(&subunits),
+        ComplexColysisBandEvaluation::AllSafeAtPh74 {
+            subunit_count: 2,
+            ..
+        }
+    ));
+
+    // 2. Human CAH2 (pI = 6.87, Z(7.40) = -1.49): outside [6.90, 7.90] -> Safe.
+    let cah2 = parse_seq(
+        "MSHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILNNGHAFNVEFDDSQDKAVLKGGPLDGTYRLIQFHFHWGSLDGQGSEHTVDKKKYAAELHLVHWNTKYGDFGKAVQQPDGLAVLGIFLKVGSAKPGLQKVVDVLDSIKTKGKSADFTNFDPRGLLPESLDYWTYPGSLTTPPLLECVTWIVLKEPISVSSEQVLKFRKLNFNGEGEPEELMVDNWRPAQPLKNRQIKASFK",
+    );
+    let cah2_buf = evaluate_isoelectric_buffer_audit(&cah2);
+    assert!(!cah2_buf.in_precipitation_zone);
+    assert!(!cah2_buf.crashes_1d_at_ph74());
+    assert_eq!(cah2_buf.buffer_zone_verdict(), BufferZoneVerdict::Safe);
+}
+
+proptest::proptest! {
+    #[test]
+    fn proptest_complex_colysis_bands_permutation_invariant_and_non_contradictory(
+        pis_x100 in proptest::collection::vec(400i32..=1100i32, 2..=8)
+    ) {
+        let mut fwd: Vec<ComplexSubunitPiInput> = pis_x100
+            .iter()
+            .enumerate()
+            .map(|(idx, &pi_x100)| {
+                let mut dto = IsoelectricBufferAuditDto {
+                    active_pi: (pi_x100 as f32) / 100.0,
+                    net_charge_ph74: -1.0,
+                    charge_mes_ph60: 2.0,
+                    charge_epps_ph85: -4.0,
+                    charge_curve_ph55_95: Some([1.0; 17]),
+                    ..IsoelectricBufferAuditDto::default()
+                };
+                dto.refresh_precipitation_and_escape_buffers();
+                ComplexSubunitPiInput::from_buffer_audit(
+                    u32::try_from(idx + 1).expect("chain id"),
+                    dto,
+                )
+            })
+            .collect();
+        let res_fwd = evaluate_complex_colysis_bands(&fwd);
+        fwd.reverse();
+        let res_rev = evaluate_complex_colysis_bands(&fwd);
+        proptest::prop_assert_eq!(&res_fwd, &res_rev);
+
+        let any_ph74_crash = pis_x100
+            .iter()
+            .any(|&p| (PH74_X100 - p).abs() <= ISOELECTRIC_PROXIMITY_HALF_WIDTH_X100);
+        match res_fwd {
+            ComplexColysisBandEvaluation::AllSafeAtPh74 { .. } => {
+                proptest::prop_assert!(!any_ph74_crash);
             }
-        ),
-        "Hemoglobin alpha+beta must have 0 crashed subunits at best pH without a >=0.40 pH wide window: {eval:?}"
-    );
-    let narrow = evaluate_complex_narrow_colysis_ph_window(&subunits)
-        .expect("Hemoglobin alpha+beta must surface a narrow safe co-lysis window");
-    assert!(
-        narrow.ph_min >= 6.00 && narrow.ph_max <= 6.50,
-        "Unexpected Hemoglobin narrow window bounds: {narrow:?}"
-    );
-    assert!(
-        (narrow.ph_max - narrow.ph_min) >= 0.19,
-        "Narrow window must span >= 0.20 pH: {narrow:?}"
-    );
+            ComplexColysisBandEvaluation::ShiftRequiredJointSafeWindow { window, crashed_ph74_chain_ids, .. } => {
+                proptest::prop_assert!(any_ph74_crash && !crashed_ph74_chain_ids.is_empty());
+                proptest::prop_assert!(window.ph_max_x100 - window.ph_min_x100 >= MIN_COMPLEX_SAFE_WINDOW_WIDTH_X100);
+                proptest::prop_assert!(window.min_margin_x100 > ISOELECTRIC_PROXIMITY_HALF_WIDTH_X100);
+                for &p in &pis_x100 {
+                    proptest::prop_assert!((window.optimal_ph_x100 - p).abs() > ISOELECTRIC_PROXIMITY_HALF_WIDTH_X100);
+                }
+            }
+            ComplexColysisBandEvaluation::NoJointSafeWindow { widest_gap_x100, crashed_ph74_chain_ids, .. } => {
+                proptest::prop_assert!(any_ph74_crash && !crashed_ph74_chain_ids.is_empty());
+                proptest::prop_assert!(widest_gap_x100 < MIN_COMPLEX_SAFE_WINDOW_WIDTH_X100);
+            }
+            ComplexColysisBandEvaluation::NotApplicable => {
+                proptest::prop_assert!(false, "2..=8 non-empty subunits must be applicable");
+            }
+        }
+    }
 }
 
 #[test]

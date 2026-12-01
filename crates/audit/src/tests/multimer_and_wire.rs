@@ -15,8 +15,7 @@ use crate::chain_eval::{
 };
 use crate::coherence::{CoherenceViolationKind, check_report_coherence};
 use crate::diagnostics::complex_buffer::{
-    CytosolicHeteromerBufferOutcome, emit_multimer_buffer_and_colysis_diagnostics,
-    evaluate_cytosolic_heteromer_buffer, format_offending_chain_ids,
+    emit_multimer_buffer_and_colysis_diagnostics, format_offending_chain_ids,
 };
 use crate::diagnostics::{
     AuditIssueCode, AuditPassCode, AuditSkippedCode, CheckEmission, ComplexOptOutCollapseMask,
@@ -159,12 +158,51 @@ fn sync_counts(rep: &mut ConstructAuditReportDto) {
     crate::fasta_input::recompute_normalized_report_counts_and_sort(rep);
 }
 
+fn seed_cytosolic_buffer_passes(rep: &mut ConstructAuditReportDto) {
+    if rep.intent != ConstructCompartmentIntent::Cytosolic {
+        return;
+    }
+    let chains_meta: Vec<(u32, bool)> = rep
+        .chains
+        .iter()
+        .filter(|ch| ch.identical_to_chain_id.is_none())
+        .filter_map(|ch| {
+            let buf = ch.buffer_audit.as_ref()?;
+            (!buf.is_empty_slice()).then_some((ch.chain_id, buf.in_precipitation_zone))
+        })
+        .collect();
+    for (cid, crashes) in chains_meta {
+        let has_crash = rep
+            .issues
+            .iter()
+            .any(|i| i.chain_id == Some(cid) && i.code == AuditIssueCode::IsoelectricCrashPh74);
+        let has_pass = rep.checks.chain_passed.iter().any(|e| {
+            e.chain_id == cid && e.codes.contains(&AuditPassCode::BufferSolubilityPh74Pass)
+        });
+        if !crashes && !has_crash && !has_pass {
+            push_chain_pass(rep, cid, AuditPassCode::BufferSolubilityPh74Pass);
+        } else if crashes && !has_crash && !has_pass {
+            rep.issues.push(AuditIssueDto::for_chain(
+                cid,
+                AuditIssueSeverity::Warning,
+                ConstructDiagnosticCategory::BufferAndIsoelectric,
+                None,
+                AuditIssueCode::IsoelectricCrashPh74,
+                "Test pH 7.40 precipitation crash.".to_owned(),
+            ));
+        }
+    }
+    sync_counts(rep);
+}
+
 fn single_chain_report(chain: ChainViabilityDto) -> ConstructAuditReportDto {
-    ConstructAuditReportDto {
+    let mut rep = ConstructAuditReportDto {
         intent: ConstructCompartmentIntent::Cytosolic,
         chains: vec![chain],
         ..ConstructAuditReportDto::default()
-    }
+    };
+    seed_cytosolic_buffer_passes(&mut rep);
+    rep
 }
 
 fn push_chain_pass(rep: &mut ConstructAuditReportDto, chain_id: u32, code: AuditPassCode) {
@@ -377,7 +415,7 @@ fn coherence_empty_clean_rule2_and_rule5() {
         )],
         ..ConstructAuditReportDto::default()
     };
-    sync_counts(&mut rep_pos);
+    seed_cytosolic_buffer_passes(&mut rep_pos);
     let v_pos = check_report_coherence(&rep_pos);
     assert_eq!(v_pos.len(), 1);
     assert_eq!(
@@ -399,6 +437,7 @@ fn coherence_empty_clean_rule2_and_rule5() {
         )],
         ..ConstructAuditReportDto::default()
     };
+    seed_cytosolic_buffer_passes(&mut rep_partial);
     sync_counts(&mut rep_partial);
     assert_coherent(&rep_partial, "rule2 same-compartment sub-assembly");
 
@@ -707,10 +746,10 @@ fn coherence_rules_37_38_and_39_wire_contracts() {
     r37.issues.push(AuditIssueDto::for_chain(
         1,
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::BufferAndIsoelectric,
+        ConstructDiagnosticCategory::CleavageAndTermini,
         None,
-        AuditIssueCode::IsoelectricCrashPh74,
-        "Isoelectric crash".to_owned(),
+        AuditIssueCode::BlockedProteaseCleavageSite,
+        "Blocked protease cleavage site".to_owned(),
     ));
     assert!(
         check_report_coherence(&r37)
@@ -829,7 +868,7 @@ fn coherence_rule_40_post_crop_whole_code_and_anchor_fallback() {
         checks: AuditChecksSummaryDto {
             chain_passed: vec![ChainPassedChecksDto {
                 chain_id: 1,
-                codes: vec![AuditPassCode::BufferSolubilityPh74Pass],
+                codes: vec![AuditPassCode::Cysteine1dCountPass],
             }],
             ..AuditChecksSummaryDto::default()
         },
@@ -871,6 +910,165 @@ fn coherence_rule_40_post_crop_whole_code_and_anchor_fallback() {
         check_report_coherence(&r40)
             .iter()
             .any(|v| v.kind == CoherenceViolationKind::PostCropParityViolation)
+    );
+}
+
+#[test]
+fn coherence_rules_42_and_43_buffer_ssot_and_complex_pass_parity() {
+    // 1. Rule 42 raw contradiction: CAH2-like tampered state (`in_precipitation_zone = true`,
+    //    `active_pi = 6.87`, `BUFFER_SOLUBILITY_PH74_PASS`) MUST be caught by Rule 42.
+    let mut cah2_ch = minimal_chain(1);
+    cah2_ch.buffer_audit = Some(IsoelectricBufferAuditDto {
+        active_pi: 6.87,
+        net_charge_ph74: -1.49,
+        in_precipitation_zone: false,
+        ..IsoelectricBufferAuditDto::default()
+    });
+    let mut rep = single_chain_report(cah2_ch);
+    assert_coherent(&rep, "coherent CAH2 raw");
+
+    rep.chains[0]
+        .buffer_audit
+        .as_mut()
+        .expect("buf")
+        .in_precipitation_zone = true;
+    assert!(
+        check_report_coherence(&rep)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::BufferAuditDiagnosticParity),
+        "tampered in_precipitation_zone=true alongside BUFFER_SOLUBILITY_PH74_PASS must trigger Rule 42"
+    );
+
+    // 2. Rule 42 post_crop parity: cropped core shifts pI into crash zone [6.90, 7.90]
+    //    without emitting post_crop IsoelectricCrashPh74 -> Rule 42 fails; emitting it passes.
+    rep.chains[0]
+        .buffer_audit
+        .as_mut()
+        .expect("buf")
+        .in_precipitation_zone = false;
+    rep.chains[0].cropped_buffer_audit = Some(IsoelectricBufferAuditDto {
+        active_pi: 7.40,
+        net_charge_ph74: 0.0,
+        in_precipitation_zone: true,
+        ..IsoelectricBufferAuditDto::default()
+    });
+    rep.post_crop = Some(PostCropDeltaDto {
+        evaluated_chain_ids: vec![1],
+        ..PostCropDeltaDto::default()
+    });
+    sync_counts(&mut rep);
+    assert!(
+        check_report_coherence(&rep)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::BufferAuditDiagnosticParity),
+        "post_crop crash without post_crop ISOELECTRIC_CRASH_PH74 must trigger Rule 42"
+    );
+
+    rep.post_crop
+        .as_mut()
+        .expect("pc")
+        .issues
+        .push(AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            None,
+            AuditIssueCode::IsoelectricCrashPh74,
+            "Cropped core crashes at pH 7.40.".to_owned(),
+        ));
+    sync_counts(&mut rep);
+    assert!(
+        !check_report_coherence(&rep)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::BufferAuditDiagnosticParity),
+        "coherent post_crop crash must clear Rule 42"
+    );
+}
+
+#[test]
+fn coherence_rule_43_complex_buffer_pass_contradicts_ph74_crash() {
+    // 1. Raw & post_crop: COMPLEX_BUFFER_PH_PASS MUST NOT co-exist with any cytosolic
+    //    subunit crashing at pH 7.40 (reproducing raw ARATH 0.04 pH sliver failure).
+    let mut ch1 = minimal_chain(1);
+    ch1.buffer_audit = Some(IsoelectricBufferAuditDto {
+        active_pi: 6.96,
+        net_charge_ph74: -2.0,
+        in_precipitation_zone: true,
+        ..IsoelectricBufferAuditDto::default()
+    });
+    let mut ch2 = minimal_chain(2);
+    ch2.buffer_audit = Some(IsoelectricBufferAuditDto {
+        active_pi: 8.36,
+        net_charge_ph74: 4.0,
+        in_precipitation_zone: false,
+        ..IsoelectricBufferAuditDto::default()
+    });
+    let mut het = ConstructAuditReportDto {
+        intent: ConstructCompartmentIntent::Cytosolic,
+        chains: vec![ch1, ch2],
+        issues: vec![AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Info,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            None,
+            AuditIssueCode::IsoelectricCrashPh74,
+            "TPS11 crashes at pH 7.40.".to_owned(),
+        )],
+        checks: AuditChecksSummaryDto {
+            passed: vec![AuditPassCode::ComplexBufferPhPass],
+            chain_passed: vec![ChainPassedChecksDto {
+                chain_id: 2,
+                codes: vec![AuditPassCode::BufferSolubilityPh74Pass],
+            }],
+            ..AuditChecksSummaryDto::default()
+        },
+        ..ConstructAuditReportDto::default()
+    };
+    sync_counts(&mut het);
+    assert!(
+        check_report_coherence(&het)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::ComplexBufferPassContradictsPh74Crash),
+        "raw COMPLEX_BUFFER_PH_PASS alongside crashing subunit must trigger Rule 43"
+    );
+
+    // 4. Rule 43 post_crop carried-forward raw COMPLEX_BUFFER_PH_PASS when cropped subunit
+    //    newly crashes at pH 7.40 and post_crop did NOT emit COMPLEX_BUFFER_PH_CONFLICT.
+    het.chains[0].buffer_audit.as_mut().expect("buf").active_pi = 5.50;
+    het.chains[0]
+        .buffer_audit
+        .as_mut()
+        .expect("buf")
+        .in_precipitation_zone = false;
+    het.chains[0].cropped_buffer_audit = Some(IsoelectricBufferAuditDto {
+        active_pi: 7.40,
+        net_charge_ph74: 0.0,
+        in_precipitation_zone: true,
+        ..IsoelectricBufferAuditDto::default()
+    });
+    het.issues.clear();
+    het.checks.chain_passed.push(ChainPassedChecksDto {
+        chain_id: 1,
+        codes: vec![AuditPassCode::BufferSolubilityPh74Pass],
+    });
+    het.post_crop = Some(PostCropDeltaDto {
+        evaluated_chain_ids: vec![1],
+        issues: vec![AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Info,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            None,
+            AuditIssueCode::IsoelectricCrashPh74,
+            "Cropped subunit crashes at pH 7.40.".to_owned(),
+        )],
+        ..PostCropDeltaDto::default()
+    });
+    sync_counts(&mut het);
+    assert!(
+        check_report_coherence(&het)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::ComplexBufferPassContradictsPh74Crash),
+        "carried-forward COMPLEX_BUFFER_PH_PASS contradicting cropped crash must trigger Rule 43"
     );
 }
 
@@ -975,18 +1173,23 @@ fn w4_native_sp_audited_slice_and_summary_copy() {
 // =============================================================================
 
 #[test]
-fn cytosolic_opposing_pi_heteromer_and_non_cytosolic_homomer_suppression() {
-    // 1. Cytosolic opposing-pI heteromer (5.50 vs 9.20) -> COMPLEX_BUFFER_PH_CONFLICT (Warning),
-    //    neutral salt/pH guidance (zero split-lysis recipes).
-    let d_opp = run_colysis(
+fn cytosolic_heteromer_colysis_bands_and_non_cytosolic_homomer_suppression() {
+    // 1. Cytosolic heteromer with both subunits well outside [6.90, 7.90] (5.50 vs 9.20,
+    //    retired 6.50/8.50 opposing-pI shortcut) -> COMPLEX_BUFFER_PH_PASS at physiological pH 7.40.
+    let d_wide = run_colysis(
         &[make_summary_with_pi(1, 5.50), make_summary_with_pi(2, 9.20)],
         ComplexStoichiometryKind::Heteromer,
     );
-    let conf = find_code(&d_opp, AuditIssueCode::ComplexBufferPhConflict).expect("opposing");
-    assert_eq!(conf.severity, ConstructDiagnosticSeverity::Warning);
-    assert_eq!(conf.chain_ids, vec![1, 2]);
-    let rem = conf.remediation.as_deref().unwrap_or("");
-    assert!(rem.contains("300-500 mM NaCl") && !rem.contains("separately"));
+    assert_has_code(
+        &d_wide,
+        AuditPassCode::ComplexBufferPhPass,
+        "wide safe at 7.40",
+    );
+    assert_no_code(
+        &d_wide,
+        AuditIssueCode::ComplexBufferPhConflict,
+        "wide safe at 7.40",
+    );
 
     // 2. Compatible cytosolic heteromer (6.70 vs 8.70) -> COMPLEX_BUFFER_PH_PASS
     let d_ok = run_colysis(
@@ -996,7 +1199,24 @@ fn cytosolic_opposing_pi_heteromer_and_non_cytosolic_homomer_suppression() {
     assert_has_code(&d_ok, AuditPassCode::ComplexBufferPhPass, "compatible");
     assert_no_code(&d_ok, AuditIssueCode::ComplexBufferPhConflict, "compatible");
 
-    // 3. Three-subunit complete tiling [6.50, 7.50, 8.50] -> COMPLEX_BUFFER_PH_CONFLICT
+    // 3. One subunit crashes at pH 7.40 (7.40 vs 5.20), usable >= 0.20 pH shared shift window
+    //    exists ([7.91, 8.50]) -> Info: COMPLEX_BUFFER_PH_CONFLICT (NEVER COMPLEX_BUFFER_PH_PASS).
+    let d_shift = run_colysis(
+        &[make_summary_with_pi(1, 7.40), make_summary_with_pi(2, 5.20)],
+        ComplexStoichiometryKind::Heteromer,
+    );
+    let shift = find_code(&d_shift, AuditIssueCode::ComplexBufferPhConflict).expect("shift info");
+    assert_eq!(shift.severity, ConstructDiagnosticSeverity::Info);
+    assert_eq!(shift.chain_ids, vec![1]);
+    assert!(shift.message.contains("|pH - pI| <= 0.50"));
+    assert_no_code(
+        &d_shift,
+        AuditPassCode::ComplexBufferPhPass,
+        "shift must not pass",
+    );
+
+    // 4. Three-subunit complete tiling [6.50, 7.50, 8.50] -> Warning: COMPLEX_BUFFER_PH_CONFLICT
+    //    with neutral salt/pH guidance (zero split-lysis recipes).
     let d_tile = run_colysis(
         &[
             make_summary_with_pi(1, 6.50),
@@ -1005,16 +1225,54 @@ fn cytosolic_opposing_pi_heteromer_and_non_cytosolic_homomer_suppression() {
         ],
         ComplexStoichiometryKind::Heteromer,
     );
-    assert_has_code(&d_tile, AuditIssueCode::ComplexBufferPhConflict, "tiled");
+    let conf = find_code(&d_tile, AuditIssueCode::ComplexBufferPhConflict).expect("tiled");
+    assert_eq!(conf.severity, ConstructDiagnosticSeverity::Warning);
+    assert_eq!(conf.chain_ids, vec![1, 2, 3]);
+    assert!(conf.message.contains("|pH - pI| <= 0.50"));
+    let rem = conf.remediation.as_deref().unwrap_or("");
+    assert!(rem.contains("300-500 mM NaCl") && !rem.contains("separately"));
+    assert_no_code(
+        &d_tile,
+        AuditPassCode::ComplexBufferPhPass,
+        "tiled must not pass",
+    );
 
-    // 4. Secreted & Membrane opposing-pI heteromers emit ZERO buffer conflict or pass (`NEW-07`)
+    // 5. 6-chain Arabidopsis trehalose-sensor complex (0.04 pH sliver [7.47..=7.50] < 0.20 pH):
+    //    MUST emit Warning: COMPLEX_BUFFER_PH_CONFLICT and NEVER COMPLEX_BUFFER_PH_PASS!
+    for flz13_pi in [8.36_f32, 8.12_f32] {
+        let d_arath = run_colysis(
+            &[
+                make_summary_with_pi(1, 6.96),     // TPS11
+                make_summary_with_pi(2, 5.17),     // KINB2
+                make_summary_with_pi(3, 5.89),     // KINB3
+                make_summary_with_pi(4, 8.01),     // KIN10
+                make_summary_with_pi(5, 6.53),     // FLZ1
+                make_summary_with_pi(6, flz13_pi), // FLZ13
+            ],
+            ComplexStoichiometryKind::Heteromer,
+        );
+        let arath_conf =
+            find_code(&d_arath, AuditIssueCode::ComplexBufferPhConflict).expect("arath conflict");
+        assert_eq!(arath_conf.severity, ConstructDiagnosticSeverity::Warning);
+        assert_no_code(
+            &d_arath,
+            AuditPassCode::ComplexBufferPhPass,
+            "arath sliver must not pass",
+        );
+    }
+
+    // 6. Secreted & Membrane heteromers emit ZERO buffer conflict or pass (`NEW-07`)
     for intent in [
         ConstructCompartmentIntent::Secreted,
         ConstructCompartmentIntent::Membrane,
     ] {
         let (mut raw_sink, mut post_sink) = (DiagnosticSink::new(), DiagnosticSink::new());
         emit_multimer_buffer_and_colysis_diagnostics(
-            &[make_summary_with_pi(1, 5.20), make_summary_with_pi(2, 9.50)],
+            &[
+                make_summary_with_pi(1, 6.50),
+                make_summary_with_pi(2, 7.50),
+                make_summary_with_pi(3, 8.50),
+            ],
             ComplexStoichiometryKind::Heteromer,
             AuditPolicyContext::for_intent(intent),
             &mut raw_sink,
@@ -4456,63 +4714,42 @@ fn wave3_seam_adt_sizes_and_diagnostic_code_deltas() {
 
 #[test]
 fn wave3_complex_buffer_outcome_codes_and_titration() {
-    // 3. ComplexBufferOutcome codes, HBA+HBB NarrowWindow, and Monomer early exit
-    assert_eq!(
-        (
-            core::mem::size_of::<CytosolicHeteromerBufferOutcome>(),
-            core::mem::size_of::<Option<CytosolicHeteromerBufferOutcome>>()
-        ),
-        (1, 1)
-    );
-    let mk_pi_pair = |cid: u32, pi: f32| {
-        (
+    use pvault_core::biophysics::{
+        ComplexColysisBandEvaluation, ComplexSubunitPiInput, evaluate_complex_colysis_bands,
+    };
+
+    let mk_pi_sub = |cid: u32, pi: f32| {
+        ComplexSubunitPiInput::from_buffer_audit(
             cid,
             make_summary_with_pi(cid, pi).buffer_audit.expect("buf"),
         )
     };
+    assert!(matches!(
+        evaluate_complex_colysis_bands(&[mk_pi_sub(1, 5.20), mk_pi_sub(2, 9.10)]),
+        ComplexColysisBandEvaluation::AllSafeAtPh74 { .. }
+    ));
+    assert!(matches!(
+        evaluate_complex_colysis_bands(&[
+            mk_pi_sub(1, 6.50),
+            mk_pi_sub(2, 7.50),
+            mk_pi_sub(3, 8.50),
+        ]),
+        ComplexColysisBandEvaluation::NoJointSafeWindow {
+            widest_gap_x100: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        evaluate_complex_colysis_bands(&[mk_pi_sub(1, 7.40), mk_pi_sub(2, 5.20)]),
+        ComplexColysisBandEvaluation::ShiftRequiredJointSafeWindow { .. }
+    ));
+    assert!(matches!(
+        evaluate_complex_colysis_bands(&[mk_pi_sub(1, 6.70), mk_pi_sub(2, 8.70)]),
+        ComplexColysisBandEvaluation::AllSafeAtPh74 { .. }
+    ));
     assert_eq!(
-        evaluate_cytosolic_heteromer_buffer(
-            ConstructCompartmentIntent::Cytosolic,
-            ComplexStoichiometryKind::Heteromer,
-            &[mk_pi_pair(1, 5.20), mk_pi_pair(2, 9.10)],
-        )
-        .0
-        .outcome,
-        CytosolicHeteromerBufferOutcome::ConflictOpposingPi
-    );
-    assert_eq!(
-        evaluate_cytosolic_heteromer_buffer(
-            ConstructCompartmentIntent::Cytosolic,
-            ComplexStoichiometryKind::Heteromer,
-            &[
-                mk_pi_pair(1, 6.50),
-                mk_pi_pair(2, 7.50),
-                mk_pi_pair(3, 8.50),
-            ],
-        )
-        .0
-        .outcome,
-        CytosolicHeteromerBufferOutcome::ConflictNoSharedWindow
-    );
-    assert_eq!(
-        evaluate_cytosolic_heteromer_buffer(
-            ConstructCompartmentIntent::Cytosolic,
-            ComplexStoichiometryKind::Heteromer,
-            &[mk_pi_pair(1, 6.70), mk_pi_pair(2, 8.70)],
-        )
-        .0
-        .outcome,
-        CytosolicHeteromerBufferOutcome::Compatible
-    );
-    assert_eq!(
-        evaluate_cytosolic_heteromer_buffer(
-            ConstructCompartmentIntent::Cytosolic,
-            ComplexStoichiometryKind::Homomer,
-            &[mk_pi_pair(1, 5.20), mk_pi_pair(2, 9.10)],
-        )
-        .0
-        .outcome,
-        CytosolicHeteromerBufferOutcome::NotApplicable
+        evaluate_complex_colysis_bands(&[mk_pi_sub(1, 5.20)]),
+        ComplexColysisBandEvaluation::NotApplicable
     );
 
     let acidic = parse_res(&"D".repeat(40));
@@ -5053,7 +5290,7 @@ fn wrap_report(
         compartment_conflict,
         ..ConstructAuditReportDto::default()
     };
-    sync_counts(&mut report);
+    seed_cytosolic_buffer_passes(&mut report);
     report
 }
 
@@ -5863,7 +6100,14 @@ fn wave5a_self_attributing_complex_diagnostics_embed_sorted_capped_chain_ids() {
     );
 
     let twelve: Vec<_> = (1..=12u32)
-        .map(|cid| make_summary_with_pi(cid, if cid % 2 == 1 { 5.30 } else { 9.30 }))
+        .map(|cid| {
+            let pi = match cid % 3 {
+                1 => 6.50,
+                2 => 7.50,
+                _ => 8.50,
+            };
+            make_summary_with_pi(cid, pi)
+        })
         .collect();
     let d12 = run_colysis(&twelve, ComplexStoichiometryKind::Heteromer);
     let d12_item = find_code(&d12, AuditIssueCode::ComplexBufferPhConflict).expect("12-chain");
@@ -5873,13 +6117,13 @@ fn wave5a_self_attributing_complex_diagnostics_embed_sorted_capped_chain_ids() {
             .contains("chains #1, #2, #3, #4, #5, #6, #7, #8 (+4 more)")
     );
 
-    let d_opp = run_colysis(
-        &[make_summary_with_pi(2, 5.40), make_summary_with_pi(5, 9.10)],
+    let d_shift = run_colysis(
+        &[make_summary_with_pi(2, 7.40), make_summary_with_pi(5, 7.35)],
         ComplexStoichiometryKind::Heteromer,
     );
-    let opp = find_code(&d_opp, AuditIssueCode::ComplexBufferPhConflict).expect("opposing");
-    assert_eq!(opp.chain_ids, vec![2, 5]);
-    assert!(opp.message.contains("chains #2, #5"));
+    let shift = find_code(&d_shift, AuditIssueCode::ComplexBufferPhConflict).expect("shift");
+    assert_eq!(shift.chain_ids, vec![2, 5]);
+    assert!(shift.message.contains("chains #2, #5"));
 }
 
 fn open_deep_clade_w12_vault(col11_aa: u8) -> (TestVaultHandle, Vec<u8>) {
@@ -6597,7 +6841,7 @@ fn coherence_rule41_orphan_cluster_dms_exclusivity_summary_negatives() {
             reason: "Inter-chain 3D disulfide check skipped: multimer partner chains lack a shared 3D co-complex template".to_owned(),
         },
     ];
-    sync_counts(&mut rep_sum_mm);
+    seed_cytosolic_buffer_passes(&mut rep_sum_mm);
     assert_coherent(&rep_sum_mm, "summary multimer interchain surface skip");
 
     // Negative 4: ClusterHomologyMismatch & WhereFilterEmpty suppress orphan info cleanly
@@ -6650,7 +6894,7 @@ fn p2_3b_multimer_compartment_conflict_preserves_clean_cytosolic_chain_status() 
         compartment_conflict: true,
         ..ConstructAuditReportDto::default()
     };
-    sync_counts(&mut rep);
+    seed_cytosolic_buffer_passes(&mut rep);
 
     assert_eq!(rep.status, ConstructPreFlightStatus::Error);
     assert_eq!(rep.error_count, 1);

@@ -81,6 +81,7 @@ pub fn project_chain_ca_coords_onto_anchor(
 #[derive(Copy, Clone)]
 pub struct HoistedEpistasisBuildOptions<'a> {
     pub filtered_seqs: Option<&'a RoaringBitmap>,
+    pub pinned_seq_id: Option<SeqId>,
     pub max_active_cols: usize,
     pub top_k: usize,
     pub precomputed_3d: Option<&'a PrecomputedCluster3d>,
@@ -93,6 +94,7 @@ impl Default for HoistedEpistasisBuildOptions<'_> {
     fn default() -> Self {
         Self {
             filtered_seqs: None,
+            pinned_seq_id: None,
             max_active_cols: 32,
             top_k: 16,
             precomputed_3d: None,
@@ -969,6 +971,7 @@ impl<S: VaultStorage> VaultService<S> {
             let pool_params = PooledEpistasisParams {
                 primary_cluster_id: Some(cluster_id),
                 filtered_seqs: scoped_filter.as_ref(),
+                pinned_seq_id: options.pinned_seq_id,
                 max_active_cols: options.max_active_cols,
                 top_k: candidate_top_k,
                 apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
@@ -1013,6 +1016,7 @@ impl<S: VaultStorage> VaultService<S> {
                         cluster_id,
                         clade_profile: &clade,
                         filtered_seqs: options.filtered_seqs,
+                        pinned_seq_id: options.pinned_seq_id,
                         epistasis_report: None,
                         max_active_cols: options.max_active_cols,
                         top_k: candidate_top_k,

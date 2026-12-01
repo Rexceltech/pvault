@@ -472,6 +472,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             mature_residues: win_slice,
             full_residues: win_slice,
             exact_member_anchor: None,
+            hinted_member_sid: None,
+            filtered_seqs: args.filtered_seqs,
             starts_at_expressed_pos0: starts_at_bio_nterm,
             is_user_explicit_pin: false,
         });

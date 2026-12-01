@@ -1443,9 +1443,12 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
 
 #[test]
 fn edge_case_1b_1c_surface_audit_raw_cys_alignment_and_cropped_complex_ph_sweep() {
+    // 80-aa acidic globular core (pI ~ 4.56 < 6.50) + 40-aa disordered tail carrying 8 K + 1 exposed Cys
+    // so raw pI lands at ~7.75 inside [6.90, 7.90] (crashes at pH 7.40 -> raw COMPLEX_BUFFER_PH_CONFLICT;
+    // post-crop clears to COMPLEX_BUFFER_PH_PASS).
     let chain1_seq = concat!(
         "MKTAYIAEQRQISFVESHFSRELEERLGLCEVQAPILSRVGDGTQDNLSGAEKAVQVEVKALPDAQFEVVESLAEWERQT",
-        "KKKRKKKRKKKRKKKRKKCRKKKRKKKRKKKRKKKRKKKR"
+        "GSSGSSKSSKSSGSSKSSKCGGSSKSSKSSGSSKSSKSSS"
     );
     let chain2_seq =
         "MEEEDDDAAEAAEAAEAAEAAEEEDDDAAEAAEAAEAAEAAEEEDDDAAEAAEAAEAAEAAEEEDDDAAEAAEAAEAAEA";
@@ -1465,7 +1468,7 @@ fn edge_case_1b_1c_surface_audit_raw_cys_alignment_and_cropped_complex_ph_sweep(
     );
     assert_eq!(rep.chains.len(), 2);
     let ch1 = &rep.chains[0];
-    assert!(ch1.crop().crop_applied && ch1.buf().active_pi > 8.50);
+    assert!(ch1.crop().crop_applied && ch1.buf().in_precipitation_zone);
     assert!(ch1.cropped_buffer_audit.expect("cropped buf").active_pi < 6.50);
 
     let surf1 = ch1.surface_audit.as_ref().expect("ch1 surface_audit");
@@ -1876,8 +1879,9 @@ fn w1b_req2_ig_v_detection_and_serp_colloidal_guard() {
         &[Some("VHH_nb")]
     ));
 
+    // 9 K vs 6 D/E + 2 C -> Safe baseline (pI = 9.06, Z = +2.22 > 1.5); K6A+K11A drops pI to 7.76 inside [6.90, 7.90]!
     let basic_seq = parse_res(
-        "MAAAAKAAAAKAAAAKAAAADAAAAEAAAAKAAAAKAAAAKAAAAEAAAADAAAAAAAAEAAAADAAAAKAAAAKAAAAKAAAA",
+        "MAAAAKAAAAKAAAAKAAAADAAAAEAAAAKAAAAKAAAAKAAAAEAAAADAAAAAAAAEAAAADAAAAKAAAAKAAAAKAAACC",
     );
     let wt_audit = evaluate_isoelectric_buffer_audit(&basic_seq);
     assert!(!wt_audit.in_precipitation_zone && wt_audit.net_charge_ph74 > 1.5);
@@ -4441,7 +4445,8 @@ fn d2_4_holo_propagate_rejects_covalent_glycans_and_glycan_rescued_ca() {
 
 #[test]
 fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter() {
-    let raw_30 = parse_res("KTAYIAKQRQLSFVCSHFSRQLEERLGLIE");
+    // 4 basic + 2 His vs 3 acidic -> Safe pI = 8.19; L11E drops pI to 6.93 inside [6.90, 7.90]; L11K -> 9.11 Safe!
+    let raw_30 = parse_res("KTAYIAKQRQLSFVCSHFSHQLEERLGLIE");
     assert!(
         filter_pross_proposals_colloidal_safe(&raw_30, 0, &[make_pross_mut(11, 'L', 'E', -0.9)], 4)
             .is_empty()

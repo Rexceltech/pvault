@@ -148,15 +148,20 @@ impl<'a> ChainDomainArchitecture<'a> {
     }
 }
 
-/// Result of prioritized exact-first bounded cluster parent lookup (`INV-W4A-2`).
+/// Result of prioritized exact-first bounded cluster parent lookup (`INV-W4A-2`,
+/// `INV-W3B-SINGLE-CLUSTER-MULTIDOMAIN-3`, `INV-W3B-STARVATION-FREE-BAND1-4`).
 pub(super) enum ClusterParentMatch {
     ExactMember {
+        seq_id: Option<SeqId>,
         accession: Option<String>,
+        in_cluster: bool,
     },
     HighIdentityMember {
+        seq_id: SeqId,
         accession: Option<String>,
         residues: Vec<Residue>,
         pct_id: f32,
+        uncovered_mature_residues: usize,
     },
     CentroidOnly {
         pct_id: f32,
@@ -164,7 +169,10 @@ pub(super) enum ClusterParentMatch {
 }
 
 enum ExactLengthBandScan {
-    ExactMatch { accession: Option<String> },
+    ExactMatch {
+        seq_id: SeqId,
+        accession: Option<String>,
+    },
     BestHighIdentity(Option<(usize, SeqId, Vec<Residue>)>),
 }
 
@@ -173,9 +181,116 @@ impl ClusterParentMatch {
     pub(super) const fn is_exact(&self) -> bool {
         matches!(self, Self::ExactMember { .. })
     }
+
+    /// Returns `Some(seq_id)` when this parent match resolved a concrete member residing inside
+    /// `primary_cid` suitable for deterministic MSA row pinning (`INV-W3B-MSA-PINNED-SEQID-5`).
+    #[inline]
+    pub(super) const fn pinned_seq_id_in_cluster(&self) -> Option<SeqId> {
+        match *self {
+            Self::ExactMember {
+                seq_id,
+                in_cluster: true,
+                ..
+            } => seq_id,
+            Self::HighIdentityMember { seq_id, .. } => Some(seq_id),
+            Self::ExactMember {
+                in_cluster: false, ..
+            }
+            | Self::CentroidOnly { .. } => None,
+        }
+    }
+
+    /// Returns `true` iff this match proves a full-length single-cluster parent inside
+    /// `primary_cid` whose centroid MSA frame covers `>= 75%` of `mature_len` (`INV-W3B-SINGLE-CLUSTER-MULTIDOMAIN-3`).
+    ///
+    /// Strictly rejects cross-cluster chimeras, synthetic tandem repeats, asymmetric short-centroid
+    /// clusters, and cross-cluster fragment-guarded exact anchors (`in_cluster == false`).
+    #[inline]
+    pub(super) const fn is_full_length_single_cluster_anchor(
+        &self,
+        centroid_len: usize,
+        mature_len: usize,
+    ) -> bool {
+        if mature_len == 0 || centroid_len.saturating_mul(4) < mature_len.saturating_mul(3) {
+            return false;
+        }
+        match *self {
+            Self::ExactMember {
+                in_cluster: true, ..
+            } => true,
+            Self::HighIdentityMember {
+                uncovered_mature_residues,
+                ..
+            } => uncovered_mature_residues < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN,
+            Self::ExactMember {
+                in_cluster: false, ..
+            }
+            | Self::CentroidOnly { .. } => false,
+        }
+    }
 }
 
-/// Cohesive input specification for [`AuditSvc::resolve_cluster_parent_match`] (`INV-W4A-2`).
+/// Deterministic, bounded `O(cap)` strided-thinning candidate pool for Band-1 exact-length scans
+/// (`INV-W3B-STARVATION-FREE-BAND1-4`). Holds `<= 2 * cap` `SeqId`s (`<= 512 B` at `cap = 64`),
+/// compacting in-place by retaining every second element and doubling its stride whenever full,
+/// eliminating raw disk-order bias across giant clusters without RNG or unbounded heap growth.
+struct BoundedStridedSeqPool {
+    cap: usize,
+    step: usize,
+    seen: usize,
+    items: Vec<SeqId>,
+}
+
+impl BoundedStridedSeqPool {
+    #[inline]
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            step: 1,
+            seen: 0,
+            items: Vec::with_capacity(cap.min(64)),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, sid: SeqId) {
+        let idx = self.seen;
+        self.seen = self.seen.saturating_add(1);
+        if !idx.is_multiple_of(self.step) {
+            return;
+        }
+        self.items.push(sid);
+        if self.items.len() >= self.cap.saturating_mul(2) {
+            let mut write = 0usize;
+            let len = self.items.len();
+            let mut read = 0usize;
+            while read < len {
+                self.items[write] = self.items[read];
+                write += 1;
+                read += 2;
+            }
+            self.items.truncate(write);
+            self.step = self.step.saturating_mul(2).max(1);
+        }
+    }
+
+    fn into_strided(mut self, max_items: usize) -> Vec<SeqId> {
+        let limit = max_items.min(self.cap);
+        if self.items.len() <= limit {
+            return self.items;
+        }
+        let n = self.items.len();
+        let mut out = Vec::with_capacity(limit);
+        for s in 0..limit {
+            out.push(self.items[(s * n) / limit]);
+        }
+        self.items.clear();
+        out
+    }
+}
+
+/// Cohesive input specification for [`AuditSvc::resolve_cluster_parent_match`]
+/// (`INV-W4A-2`, `INV-W3B-STARVATION-FREE-BAND1-4`).
 #[derive(Copy, Clone)]
 pub(super) struct ClusterParentMatchSpec<'a> {
     pub(super) cid: ClusterId,
@@ -183,6 +298,8 @@ pub(super) struct ClusterParentMatchSpec<'a> {
     pub(super) mature_residues: &'a [Residue],
     pub(super) full_residues: &'a [Residue],
     pub(super) exact_member_anchor: Option<crate::ExactMemberAnchor>,
+    pub(super) hinted_member_sid: Option<SeqId>,
+    pub(super) filtered_seqs: Option<&'a roaring::RoaringBitmap>,
     pub(super) starts_at_expressed_pos0: bool,
     pub(super) is_user_explicit_pin: bool,
 }
@@ -2631,6 +2748,7 @@ pub(super) struct MultidomainWindowEvalInput<'a> {
     pub(super) domain_attribution: Option<DomainAttributionDto>,
     pub(super) clade_profile: &'a CladeConservationProfile,
     pub(super) hoisted: &'a HoistedClusterEpistasisTable,
+    pub(super) filtered_seqs: Option<&'a roaring::RoaringBitmap>,
     pub(super) p3d_opt: Option<&'a PrecomputedCluster3d>,
     pub(super) vetted_contacts: super::holo_propagate::VettedCofactorContacts<'a>,
     pub(super) vetted_primary_atom_contacts: super::holo_propagate::VettedPrimaryAtomContacts<'a>,
@@ -2703,6 +2821,7 @@ fn resolve_non_exact_parent_fitness_ref<'a>(
             accession,
             residues,
             pct_id,
+            ..
         } => {
             let anchor = ReferenceAnchor::MatchedClusterMember {
                 member_acc: accession.clone(),
@@ -3119,7 +3238,7 @@ fn resolve_single_chain_fitness_outcome(
     let explicit_cluster = inp.unanchored_guard.anchoring.is_explicit();
 
     // Fast path for exact WT cluster members (`INV-W4A-2`, `INV-W4A-3`).
-    if let ClusterParentMatch::ExactMember { accession } = inp.parent_match {
+    if let ClusterParentMatch::ExactMember { accession, .. } = inp.parent_match {
         return resolve_exact_member_fitness_outcome(
             inp,
             accession.as_deref(),
@@ -3523,6 +3642,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 domain_attribution: ctx.stage1.domain_arch.attribution_for_segment(seg),
                 clade_profile: &entry.clade_profile,
                 hoisted: &entry.hoisted,
+                filtered_seqs: query.candidate_seqs,
                 p3d_opt,
                 vetted_contacts: input.spine.vetted_cofactor_contacts.as_ref(),
                 vetted_primary_atom_contacts: input.spine.vetted_primary_atom_contacts.as_ref(),
@@ -3581,6 +3701,7 @@ pub(crate) struct CachedDomainTableEntry {
     pub(crate) use_primary_3d: bool,
     pub(crate) potts_policy: PottsSolvePolicy,
     pub(crate) pass2_policy: EpistasisPoolPass2Policy,
+    pub(crate) pinned_seq_id: Option<SeqId>,
 }
 
 /// Cohesive request bundle for [`AuditSvc::ensure_domain_table_cached`].
@@ -3591,6 +3712,7 @@ pub(crate) struct DomainTableCacheRequest<'a> {
     pub(crate) use_primary_3d: bool,
     pub(crate) potts_policy: PottsSolvePolicy,
     pub(crate) pass2_policy: EpistasisPoolPass2Policy,
+    pub(crate) pinned_seq_id: Option<SeqId>,
 }
 
 struct PendingMultidomainWindow {
@@ -3820,6 +3942,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )
     }
 
+    fn resolve_primary_segment_pinned_seq_id(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        cluster_id: ClusterId,
+    ) -> Option<SeqId> {
+        let view = self.reader().index_view();
+        input
+            .exact_member_anchor
+            .and_then(|a| {
+                (view.cluster_id_for_seq(a.seq_id) == Some(cluster_id)).then_some(a.seq_id)
+            })
+            .or_else(|| {
+                input
+                    .seeded_unique_member_sid
+                    .filter(|&sid| view.cluster_id_for_seq(sid) == Some(cluster_id))
+            })
+    }
+
     fn evaluate_multidomain_phase_a_windows(
         self,
         ctx: &Stage2WindowCtx<'_>,
@@ -3867,6 +4007,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     potts_policy: initial_potts_solve_policy(query, seg.is_primary),
                     use_primary_3d: p3d_opt.is_some(),
                 });
+            let pinned_seq_id = seg
+                .is_primary
+                .then(|| self.resolve_primary_segment_pinned_seq_id(input, plan.cluster_id))
+                .flatten();
             let Some(cache_idx) = self.ensure_domain_table_cached(
                 table_cache,
                 &DomainTableCacheRequest {
@@ -3876,6 +4020,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     use_primary_3d: plan.use_primary_3d,
                     potts_policy: plan.potts_policy,
                     pass2_policy: plan.pass2_policy,
+                    pinned_seq_id,
                 },
             ) else {
                 if let Some(mb) = ctx.mature_bounds
@@ -3902,6 +4047,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         domain_attribution: ctx.stage1.domain_arch.attribution_for_segment(seg),
                         clade_profile: &entry.clade_profile,
                         hoisted: &entry.hoisted,
+                        filtered_seqs: query.candidate_seqs,
                         p3d_opt,
                         vetted_contacts: input.spine.vetted_cofactor_contacts.as_ref(),
                         vetted_primary_atom_contacts: input
@@ -3966,6 +4112,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         if stage1.domain_arch.segments().len() >= 2 && input.query.cluster_selector.is_none() {
             let mature_len = target_core.map_or(0, TargetCoreView::len);
+            // `INV-W3B-SINGLE-CLUSTER-MULTIDOMAIN-3`: natural multi-domain proteins whose full
+            // sequence matches an in-cluster parent inside a `>= 75%`-covering centroid cluster
+            // (e.g., `TPS11_ARATH` inside UniRef30 cluster `8,369,538`) route to single-cluster
+            // parent-anchored evaluation while cross-cluster chimeras & tandem repeats remain on
+            // multi-domain cover.
+            if let Some(primary_cid) = stage1.domain_arch.primary_cluster_id()
+                && let Some((parent_match, centroid_len)) =
+                    self.resolve_primary_cluster_parent_match(&ctx, &stage1_meta, primary_cid)
+                && parent_match.is_full_length_single_cluster_anchor(centroid_len, mature_len)
+            {
+                return self.evaluate_single_or_orphan_homology_stage2(
+                    &ctx,
+                    stage1_meta,
+                    Some(parent_match),
+                    mpnn_cache,
+                );
+            }
             let mut table_cache: Vec<CachedDomainTableEntry> =
                 Vec::with_capacity(stage1.domain_arch.segments().len());
             let mut state = MultiDomainEvalState::default();
@@ -3986,7 +4149,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 mpnn_cache,
             );
         }
-        self.evaluate_single_or_orphan_homology_stage2(&ctx, stage1_meta, mpnn_cache)
+        self.evaluate_single_or_orphan_homology_stage2(&ctx, stage1_meta, None, mpnn_cache)
     }
 
     fn lookup_cluster_centroid_accession(self, cluster_id: ClusterId) -> Option<String> {
@@ -4004,28 +4167,39 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let existing_pos = table_cache
             .iter()
             .position(|e| e.cluster_id == req.cluster_id);
-        let (target_pass2, target_potts, target_use_3d) = if let Some(pos) = existing_pos {
-            let entry = &table_cache[pos];
-            if entry.pass2_policy.satisfies(req.pass2_policy)
-                && entry.potts_policy.satisfies(req.potts_policy)
-                && (!req_use_primary_3d || entry.use_primary_3d)
-            {
-                return Some(pos);
-            }
-            (
-                entry.pass2_policy.join(req.pass2_policy),
-                entry.potts_policy.join(req.potts_policy),
-                entry.use_primary_3d || req_use_primary_3d,
-            )
-        } else {
-            (req.pass2_policy, req.potts_policy, req_use_primary_3d)
-        };
+        let (target_pass2, target_potts, target_use_3d, target_pin) =
+            if let Some(pos) = existing_pos {
+                let entry = &table_cache[pos];
+                let pin_satisfied =
+                    req.pinned_seq_id.is_none() || entry.pinned_seq_id == req.pinned_seq_id;
+                if entry.pass2_policy.satisfies(req.pass2_policy)
+                    && entry.potts_policy.satisfies(req.potts_policy)
+                    && (!req_use_primary_3d || entry.use_primary_3d)
+                    && pin_satisfied
+                {
+                    return Some(pos);
+                }
+                (
+                    entry.pass2_policy.join(req.pass2_policy),
+                    entry.potts_policy.join(req.potts_policy),
+                    entry.use_primary_3d || req_use_primary_3d,
+                    req.pinned_seq_id.or(entry.pinned_seq_id),
+                )
+            } else {
+                (
+                    req.pass2_policy,
+                    req.potts_policy,
+                    req_use_primary_3d,
+                    req.pinned_seq_id,
+                )
+            };
         let effective_p3d = target_use_3d.then_some(req.pre_resolved_3d).flatten();
         let (prof, h) = self
             .build_hoisted_epistasis_table_with_options(
                 req.cluster_id,
                 HoistedEpistasisBuildOptions {
                     filtered_seqs: req.query.candidate_seqs,
+                    pinned_seq_id: target_pin,
                     max_active_cols: req.query.max_active_cols.clamp(2, 64),
                     top_k: req.query.top_k.clamp(1, 32),
                     precomputed_3d: effective_p3d,
@@ -4041,6 +4215,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             use_primary_3d: effective_p3d.is_some(),
             potts_policy: target_potts,
             pass2_policy: target_pass2,
+            pinned_seq_id: target_pin,
         };
         if let Some(pos) = existing_pos {
             table_cache[pos] = new_entry;
@@ -4245,43 +4420,137 @@ fn build_single_chain_clade_outcome(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    fn scan_exact_length_parent_band(
+    /// Collects up to `MAX_EXACT_LEN_PARENT_PROBES` exact-length candidates across the ENTIRE
+    /// `seq_range.skip(1)` without raw-offset starvation, prioritizing all `ReviewedSwissProt`
+    /// members ahead of `UnreviewedTrEMBL` and `UniParcOrOther`, honoring `filtered_seqs` tenant
+    /// isolation and reusing a single `acc_buf` (`0` per-member heap allocations,
+    /// `INV-W3B-STARVATION-FREE-BAND1-4`).
+    fn collect_starvation_free_exact_len_candidates(
         self,
         seq_range: std::ops::Range<u32>,
-        mature_residues: &[Residue],
-        scratch: &mut Vec<Residue>,
-    ) -> ExactLengthBandScan {
+        mature_len: usize,
+        filtered_seqs: Option<&roaring::RoaringBitmap>,
+        skip_sid: Option<SeqId>,
+        max_probes: usize,
+    ) -> Vec<(ReferenceAccessionTier, SeqId)> {
+        if max_probes == 0 {
+            return Vec::new();
+        }
         let reader = self.reader();
         let view = reader.index_view();
         let meta = reader.metadata();
-        let mature_len = mature_residues.len();
-        // P0-7: Partition exact-length candidates by `ReferenceAccessionTier` before applying the
-        // `MAX_EXACT_LEN_PARENT_PROBES` decode cap so reviewed Swiss-Prot accessions (e.g.,
-        // `UniRef100_P00720`) are never starved behind 64 `UniParc` (`UPI*`) entries.
-        let mut exact_len_candidates: Vec<(ReferenceAccessionTier, SeqId)> = Vec::new();
+        let mut reviewed = BoundedStridedSeqPool::new(max_probes);
+        let mut unreviewed = BoundedStridedSeqPool::new(max_probes);
+        let mut uniparc = BoundedStridedSeqPool::new(max_probes);
+        let mut acc_buf = String::with_capacity(32);
+
         for raw_id in seq_range.skip(1) {
+            if filtered_seqs.is_some_and(|bm| !bm.contains(raw_id)) {
+                continue;
+            }
             let Some(sid) = SeqId::new(raw_id) else {
                 continue;
             };
+            if skip_sid == Some(sid) {
+                continue;
+            }
             if view
                 .seq_entry(sid)
                 .is_none_or(|e| usize::from(e.seq_len) != mature_len)
             {
                 continue;
             }
-            let tier = ReferenceAccessionTier::classify(meta.get_accession(sid).ok().as_deref());
-            exact_len_candidates.push((tier, sid));
-            if exact_len_candidates.len() >= MAX_EXACT_LEN_PARENT_PROBES * 8 {
-                break;
+            let acc_opt = meta
+                .get_accession_into(sid, &mut acc_buf)
+                .then_some(acc_buf.as_str());
+            match ReferenceAccessionTier::classify(acc_opt) {
+                ReferenceAccessionTier::ReviewedSwissProt => reviewed.push(sid),
+                ReferenceAccessionTier::TrEmbl => unreviewed.push(sid),
+                ReferenceAccessionTier::UniParcUpi => uniparc.push(sid),
             }
         }
-        exact_len_candidates.sort_unstable();
+
+        let mut out = Vec::with_capacity(max_probes);
+        for (tier, pool) in [
+            (ReferenceAccessionTier::ReviewedSwissProt, reviewed),
+            (ReferenceAccessionTier::TrEmbl, unreviewed),
+            (ReferenceAccessionTier::UniParcUpi, uniparc),
+        ] {
+            let rem = max_probes.saturating_sub(out.len());
+            if rem == 0 {
+                break;
+            }
+            for sid in pool.into_strided(rem) {
+                out.push((tier, sid));
+            }
+        }
+        out
+    }
+
+    fn scan_exact_length_parent_band(
+        self,
+        spec: &ClusterParentMatchSpec<'_>,
+        seq_range: std::ops::Range<u32>,
+        scratch: &mut Vec<Residue>,
+    ) -> ExactLengthBandScan {
+        let reader = self.reader();
+        let view = reader.index_view();
+        let meta = reader.metadata();
+        let mature_residues = spec.mature_residues;
+        let mature_len = mature_residues.len();
         let mut cluster_cache = None;
         let mut best: Option<(usize, ReferenceAccessionTier, SeqId, Vec<Residue>)> = None;
-        for (tier, sid) in exact_len_candidates
-            .into_iter()
-            .take(MAX_EXACT_LEN_PARENT_PROBES)
+        let mut decoded_hint: Option<SeqId> = None;
+        let mut acc_buf = String::with_capacity(32);
+
+        // Step 0: O(1) hinted member fast-path (header/seeded member inside cluster & filter).
+        if let Some(hint_sid) = spec.hinted_member_sid
+            && seq_range.contains(&hint_sid.get())
+            && hint_sid.get() != seq_range.start
+            && spec
+                .filtered_seqs
+                .is_none_or(|bm| bm.contains(hint_sid.get()))
+            && view
+                .seq_entry(hint_sid)
+                .is_some_and(|e| usize::from(e.seq_len) == mature_len)
         {
+            decoded_hint = Some(hint_sid);
+            if reader
+                .decode_sequence_with_cluster_cache(hint_sid, &mut cluster_cache, scratch)
+                .is_ok()
+                && scratch.len() == mature_len
+            {
+                if scratch.as_slice() == mature_residues {
+                    return ExactLengthBandScan::ExactMatch {
+                        seq_id: hint_sid,
+                        accession: meta.get_accession(hint_sid).ok(),
+                    };
+                }
+                let exact = mature_residues
+                    .iter()
+                    .zip(scratch.iter())
+                    .filter(|&(a, b)| a == b)
+                    .count();
+                if exact.saturating_mul(100) >= mature_len.saturating_mul(90) {
+                    let tier = ReferenceAccessionTier::classify(
+                        meta.get_accession_into(hint_sid, &mut acc_buf)
+                            .then_some(acc_buf.as_str()),
+                    );
+                    best = Some((exact, tier, hint_sid, scratch.clone()));
+                }
+            }
+        }
+
+        let remaining_budget =
+            MAX_EXACT_LEN_PARENT_PROBES.saturating_sub(usize::from(decoded_hint.is_some()));
+        let candidates = self.collect_starvation_free_exact_len_candidates(
+            seq_range,
+            mature_len,
+            spec.filtered_seqs,
+            decoded_hint,
+            remaining_budget,
+        );
+        for (tier, sid) in candidates {
             if reader
                 .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, scratch)
                 .is_err()
@@ -4291,6 +4560,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             if scratch.as_slice() == mature_residues {
                 return ExactLengthBandScan::ExactMatch {
+                    seq_id: sid,
                     accession: meta.get_accession(sid).ok(),
                 };
             }
@@ -4316,23 +4586,29 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     fn scan_fuzzy_length_parent_band(
         self,
+        spec: &ClusterParentMatchSpec<'_>,
         seq_range: std::ops::Range<u32>,
-        mature_residues: &[Residue],
         centroid_pair: PairwiseIndelIdentity,
         scratch: &mut Vec<Residue>,
     ) -> ClusterParentMatch {
         let reader = self.reader();
         let view = reader.index_view();
         let meta = reader.metadata();
+        let mature_residues = spec.mature_residues;
         let mature_len = mature_residues.len();
         let centroid_pct = centroid_pair.pct_id();
         let max_len_diff = (mature_len / 20).max(6);
         let mut cluster_cache = None;
-        let mut best_fuzzy: Option<(f32, u16, ReferenceAccessionTier, SeqId, Vec<Residue>)> = None;
+        let mut acc_buf = String::with_capacity(32);
+        let mut best_fuzzy: Option<(f32, u16, usize, ReferenceAccessionTier, SeqId, Vec<Residue>)> =
+            None;
         let mut checked = 0usize;
         for raw_id in seq_range.skip(1) {
             if checked >= MAX_FUZZY_LEN_PARENT_PROBES {
                 break;
+            }
+            if spec.filtered_seqs.is_some_and(|bm| !bm.contains(raw_id)) {
+                continue;
             }
             let Some(sid) = SeqId::new(raw_id) else {
                 continue;
@@ -4360,10 +4636,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             let pct = pair.pct_id();
             if pct >= MIN_PARENT_FITNESS_IDENTITY_PCT {
-                let tier =
-                    ReferenceAccessionTier::classify(meta.get_accession(sid).ok().as_deref());
+                let uncovered = mature_len.saturating_sub(usize::from(pair.aligned_positions));
+                let tier = ReferenceAccessionTier::classify(
+                    meta.get_accession_into(sid, &mut acc_buf)
+                        .then_some(acc_buf.as_str()),
+                );
                 if best_fuzzy.as_ref().is_none_or(
-                    |&(prev_pct, prev_indels, prev_tier, prev_sid, _)| {
+                    |&(prev_pct, prev_indels, _, prev_tier, prev_sid, _)| {
                         pct.total_cmp(&prev_pct)
                             .then_with(|| prev_indels.cmp(&pair.internal_indel_positions))
                             .then_with(|| prev_tier.cmp(&tier))
@@ -4374,6 +4653,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     best_fuzzy = Some((
                         pct,
                         pair.internal_indel_positions,
+                        uncovered,
                         tier,
                         sid,
                         scratch.clone(),
@@ -4381,16 +4661,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }
             }
         }
-        if let Some((best_pct, best_indels, _, best_sid, best_seq)) = best_fuzzy
+        if let Some((best_pct, best_indels, uncovered, _, best_sid, best_seq)) = best_fuzzy
             && (centroid_pct < MIN_PARENT_FITNESS_IDENTITY_PCT
                 || best_pct > centroid_pct + 0.05
                 || (best_indels < centroid_pair.internal_indel_positions
                     && best_pct >= centroid_pct - 0.05))
         {
             ClusterParentMatch::HighIdentityMember {
+                seq_id: best_sid,
                 accession: meta.get_accession(best_sid).ok(),
                 residues: best_seq,
                 pct_id: best_pct,
+                uncovered_mature_residues: uncovered,
             }
         } else {
             ClusterParentMatch::CentroidOnly {
@@ -4406,6 +4688,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         scratch: &mut Vec<Residue>,
     ) -> Option<ClusterParentMatch> {
         let anchor = spec.exact_member_anchor?;
+        if spec
+            .filtered_seqs
+            .is_some_and(|bm| !bm.contains(anchor.seq_id.get()))
+        {
+            return None;
+        }
         let anchor_in_cluster = seq_range.contains(&anchor.seq_id.get());
         let cross_cluster_wt = anchor.scope
             == crate::ExactAnchorClusterScope::CrossClusterFragmentGuarded
@@ -4432,19 +4720,39 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     || (mature_subslice_of_full && scratch.as_slice() == spec.full_residues)))
         {
             return Some(ClusterParentMatch::ExactMember {
+                seq_id: Some(anchor.seq_id),
                 accession: reader.metadata().get_accession(anchor.seq_id).ok(),
+                in_cluster: anchor_in_cluster,
             });
         }
         None
     }
 
-    /// Prioritized exact-first bounded cluster parent lookup (`INV-W4A-2`):
-    /// 1. $O(1)$ centroid exact check and pre-resolved `exact_member_anchor` check (`0` scans).
-    /// 2. Band 1: exact-length members (`member_len == mature_len`, cap `64` decodes) with immediate
-    ///    early exit on exact match while tracking highest `>= 90.0%`-id member.
-    /// 3. Band 2: fuzzy-length members (`1 <= |member_len - mature_len| <= max(6, L/20)`, cap `32`
+    /// Prioritized exact-first, tenant-isolated bounded cluster parent lookup (`INV-W4A-2`,
+    /// `INV-W3B-STARVATION-FREE-BAND1-4`):
+    /// 1. Instant empty-filter short-circuit (`0` decodes).
+    /// 2. $O(1)$ centroid exact check and pre-resolved `exact_member_anchor` check (honoring
+    ///    `filtered_seqs`).
+    /// 3. Band 1: header-hinted $O(1)$ fast-path + starvation-free exact-length scan across the
+    ///    entire `seq_range` prioritizing all `ReviewedSwissProt` members (`<= 64` decodes).
+    /// 4. Band 2: fuzzy-length members (`1 <= |member_len - mature_len| <= max(6, L/20)`, `<= 32`
     ///    decodes) ONLY when Band 1 found neither an exact nor `>= 90.0%`-id member AND the
     ///    centroid has `< 90.0%` indel-consistent identity or internal indels.
+    #[inline]
+    fn eval_mature_against_centroid<'a>(
+        mature_residues: &'a [Residue],
+        centroid: &[Residue],
+        starts_at_expressed_pos0: bool,
+    ) -> &'a [Residue] {
+        if detect_synthetic_initiator_m1_vs_ref(mature_residues, centroid, starts_at_expressed_pos0)
+            .is_exempt()
+        {
+            &mature_residues[1..]
+        } else {
+            mature_residues
+        }
+    }
+
     pub(super) fn resolve_cluster_parent_match(
         self,
         spec: &ClusterParentMatchSpec<'_>,
@@ -4456,38 +4764,44 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             starts_at_expressed_pos0,
             ..
         } = *spec;
-        if mature_residues.is_empty() {
+        if mature_residues.is_empty()
+            || spec
+                .filtered_seqs
+                .is_some_and(roaring::RoaringBitmap::is_empty)
+        {
             return ClusterParentMatch::CentroidOnly { pct_id: 0.0 };
         }
-        let mature_subslice_of_full = !mature_residues.is_empty()
-            && mature_residues.len() <= spec.full_residues.len()
+        let reader = self.reader();
+        let meta_opt = reader.index_view().cluster_meta(cid);
+        let centroid_allowed = meta_opt.is_none_or(|meta| {
+            spec.filtered_seqs
+                .is_none_or(|bm| bm.contains(meta.first_seq_id))
+        });
+        let mature_subslice_of_full = mature_residues.len() <= spec.full_residues.len()
             && (mature_residues.len() == spec.full_residues.len()
                 || spec
                     .full_residues
                     .windows(mature_residues.len())
                     .any(|w| w == mature_residues));
-        if mature_residues == centroid
-            || (spec.full_residues == centroid && mature_subslice_of_full)
+        if centroid_allowed
+            && (mature_residues == centroid
+                || (spec.full_residues == centroid && mature_subslice_of_full))
         {
             return ClusterParentMatch::ExactMember {
+                seq_id: meta_opt.and_then(|m| SeqId::new(m.first_seq_id)),
                 accession: self.lookup_cluster_centroid_accession(cid),
+                in_cluster: true,
             };
         }
-        let reader = self.reader();
-        let Some(meta) = reader.index_view().cluster_meta(cid) else {
-            let eval_res = if detect_synthetic_initiator_m1_vs_ref(
+        let Some(meta) = meta_opt else {
+            let eval_res = Self::eval_mature_against_centroid(
                 mature_residues,
                 centroid,
                 starts_at_expressed_pos0,
-            )
-            .is_exempt()
-            {
-                &mature_residues[1..]
-            } else {
-                mature_residues
+            );
+            return ClusterParentMatch::CentroidOnly {
+                pct_id: compute_pairwise_indel_consistent_identity(eval_res, centroid).pct_id(),
             };
-            let pct_id = compute_pairwise_indel_consistent_identity(eval_res, centroid).pct_id();
-            return ClusterParentMatch::CentroidOnly { pct_id };
         };
         let seq_range = meta.seq_id_range();
         let mut scratch = Vec::new();
@@ -4497,23 +4811,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         // Run Band-1 exact-length scan BEFORE pairwise centroid DP so exact WT members found in
         // Band 1 pay zero Smith-Waterman alignment overhead.
-        let band1 =
-            self.scan_exact_length_parent_band(seq_range.clone(), mature_residues, &mut scratch);
-        if let ExactLengthBandScan::ExactMatch { accession } = band1 {
-            return ClusterParentMatch::ExactMember { accession };
+        let band1 = self.scan_exact_length_parent_band(spec, seq_range.clone(), &mut scratch);
+        if let ExactLengthBandScan::ExactMatch { seq_id, accession } = band1 {
+            return ClusterParentMatch::ExactMember {
+                seq_id: Some(seq_id),
+                accession,
+                in_cluster: true,
+            };
         }
 
-        let eval_centroid_res = if detect_synthetic_initiator_m1_vs_ref(
-            mature_residues,
-            centroid,
-            starts_at_expressed_pos0,
-        )
-        .is_exempt()
-        {
-            &mature_residues[1..]
-        } else {
-            mature_residues
-        };
+        let eval_centroid_res =
+            Self::eval_mature_against_centroid(mature_residues, centroid, starts_at_expressed_pos0);
         let centroid_pair = compute_pairwise_indel_consistent_identity(eval_centroid_res, centroid);
         let centroid_pct = centroid_pair.pct_id();
         if let ExactLengthBandScan::BestHighIdentity(Some((best_ex, best_sid, best_seq))) = band1 {
@@ -4527,9 +4835,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 || (centroid_pair.internal_indel_positions > 0 && best_pct >= centroid_pct - 0.05)
             {
                 return ClusterParentMatch::HighIdentityMember {
+                    seq_id: best_sid,
                     accession: reader.metadata().get_accession(best_sid).ok(),
                     residues: best_seq,
                     pct_id: best_pct,
+                    uncovered_mature_residues: 0,
                 };
             }
             return ClusterParentMatch::CentroidOnly {
@@ -4544,64 +4854,109 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pct_id: centroid_pct,
             };
         }
-        self.scan_fuzzy_length_parent_band(seq_range, mature_residues, centroid_pair, &mut scratch)
+        self.scan_fuzzy_length_parent_band(spec, seq_range, centroid_pair, &mut scratch)
     }
 
-    fn resolve_single_chain_parent_and_violations(
+    fn resolve_primary_cluster_parent_match(
         self,
-        input: &SingleChainAuditInput<'_>,
+        ctx: &Stage2WindowCtx<'_>,
+        stage1_meta: &Stage1ClusterMetadata,
         cid: ClusterId,
-        target_core: Option<TargetCoreView<'_>>,
+    ) -> Option<(ClusterParentMatch, usize)> {
+        let input = ctx.input;
+        if input
+            .query
+            .candidate_seqs
+            .is_some_and(roaring::RoaringBitmap::is_empty)
+        {
+            return None;
+        }
+        let centroid = self.reader().unpack_centroid_profile(cid).ok()?;
+        let mature_slice = ctx
+            .target_core
+            .map_or(input.chain.residues.as_slice(), TargetCoreView::residues);
+        let mature_starts_at_pos0 = ctx.target_core.is_none_or(TargetCoreView::starts_at_origin);
+        let hinted_member_sid = input
+            .seeded_unique_member_sid
+            .or_else(|| stage1_meta.annotations.matched_seq_id.and_then(SeqId::new));
+        let parent_match = self.resolve_cluster_parent_match(&ClusterParentMatchSpec {
+            cid,
+            centroid: &centroid.residues,
+            mature_residues: mature_slice,
+            full_residues: &input.chain.residues,
+            exact_member_anchor: input.exact_member_anchor,
+            hinted_member_sid,
+            filtered_seqs: input.query.candidate_seqs,
+            starts_at_expressed_pos0: mature_starts_at_pos0,
+            is_user_explicit_pin: input.cluster_pin.is_user_explicit(),
+        });
+        Some((parent_match, centroid.residues.len()))
+    }
+
+    fn collect_single_chain_violations_for_parent(
+        self,
+        ctx: &Stage2WindowCtx<'_>,
+        cid: ClusterId,
         centroid_residues: &[Residue],
         clade_profile: &CladeConservationProfile,
-        explicit_cluster_selector: bool,
+        parent_match: &ClusterParentMatch,
     ) -> (
-        ClusterParentMatch,
         Vec<ConstructColumnViolationDto>,
         Option<Vec<Option<CentroidCol0>>>,
         bool,
     ) {
+        let input = ctx.input;
         let chain = input.chain;
-        let mature_slice = target_core.map_or(chain.residues.as_slice(), TargetCoreView::residues);
-        let mature_starts_at_pos0 = target_core.is_none_or(TargetCoreView::starts_at_origin);
-        let parent_match = self.resolve_cluster_parent_match(&ClusterParentMatchSpec {
-            cid,
-            centroid: centroid_residues,
-            mature_residues: mature_slice,
-            full_residues: &chain.residues,
-            exact_member_anchor: input.exact_member_anchor,
-            starts_at_expressed_pos0: mature_starts_at_pos0,
-            is_user_explicit_pin: input.cluster_pin.is_user_explicit(),
-        });
+        let mature_slice = ctx
+            .target_core
+            .map_or(chain.residues.as_slice(), TargetCoreView::residues);
         let is_exact_vault_member = parent_match.is_exact()
-            || (mature_slice.len() != chain.residues.len()
+            || (input.query.candidate_seqs.is_none()
+                && mature_slice.len() != chain.residues.len()
                 && self
                     .reader()
                     .is_exact_cluster_member(cid, centroid_residues, &chain.residues));
-        let eff_target_core = target_core.or_else(|| {
+        let eff_target_core = ctx.target_core.or_else(|| {
             TargetCoreView::full_expressed(ExpressedPolypeptide::from_parsed_chain(chain))
         });
-        let (violations, aligned_query_cols, has_unanchored_impossible_site) = eff_target_core
-            .map_or_else(
-                || (Vec::new(), None, false),
-                |tc| {
-                    Self::collect_clustered_single_chain_violations(
-                        input,
-                        tc,
-                        centroid_residues,
-                        clade_profile,
-                        &parent_match,
-                        is_exact_vault_member,
-                        explicit_cluster_selector,
-                    )
-                },
-            );
-        (
-            parent_match,
-            violations,
-            aligned_query_cols,
-            has_unanchored_impossible_site,
+        eff_target_core.map_or_else(
+            || (Vec::new(), None, false),
+            |tc| {
+                Self::collect_clustered_single_chain_violations(
+                    input,
+                    tc,
+                    centroid_residues,
+                    clade_profile,
+                    parent_match,
+                    is_exact_vault_member,
+                    ctx.has_explicit_reference_parent,
+                )
+            },
         )
+    }
+
+    fn resolve_single_cluster_pinned_seq_id(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        stage1_meta: &Stage1ClusterMetadata,
+        cid: ClusterId,
+        parent_match: Option<&ClusterParentMatch>,
+    ) -> Option<SeqId> {
+        let view = self.reader().index_view();
+        parent_match
+            .and_then(ClusterParentMatch::pinned_seq_id_in_cluster)
+            .or_else(|| {
+                input.exact_member_anchor.and_then(|a| {
+                    (view.cluster_id_for_seq(a.seq_id) == Some(cid)).then_some(a.seq_id)
+                })
+            })
+            .or_else(|| {
+                stage1_meta
+                    .annotations
+                    .matched_seq_id
+                    .and_then(SeqId::new)
+                    .filter(|&sid| view.cluster_id_for_seq(sid) == Some(cid))
+            })
     }
 
     fn build_no_cluster_stage2(
@@ -4651,6 +5006,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         ctx: &Stage2WindowCtx<'_>,
         stage1_meta: Stage1ClusterMetadata,
+        pre_resolved_parent: Option<ClusterParentMatch>,
         mpnn_cache: &mut super::mpnn::ChainMpnnCache,
     ) -> ChainHomologyStage2 {
         let input = ctx.input;
@@ -4663,10 +5019,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let potts_policy = initial_potts_solve_policy(query, true);
         let pass2_policy = initial_primary_pool_pass2_policy(query, input.explicit_parent);
         let loaded = ctx.stage1.domain_arch.primary_cluster_id().and_then(|cid| {
+            // Resolve parent BEFORE building the hoisted MSA table (`INV-W3B-MSA-PINNED-SEQID-5`)
+            // so blind-header mutants deterministically pin their resolved parent `SeqId` inside
+            // the 1,024-row `SampledRowBitmask`/Potts/GEMME slice without duplicate parent scans.
+            let parent_match = pre_resolved_parent.or_else(|| {
+                self.resolve_primary_cluster_parent_match(ctx, &stage1_meta, cid)
+                    .map(|(pm, _)| pm)
+            });
+            let pinned_seq_id = self.resolve_single_cluster_pinned_seq_id(
+                input,
+                &stage1_meta,
+                cid,
+                parent_match.as_ref(),
+            );
             self.build_hoisted_epistasis_table_with_options(
                 cid,
                 HoistedEpistasisBuildOptions {
                     filtered_seqs: query.candidate_seqs,
+                    pinned_seq_id,
                     max_active_cols: query.max_active_cols.clamp(2, 64),
                     top_k: query.top_k.clamp(1, 32),
                     precomputed_3d: pre_resolved_3d,
@@ -4675,9 +5045,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 },
             )
             .ok()
-            .map(|(clade_profile, hoisted)| (cid, clade_profile, hoisted))
+            .map(|(clade_profile, hoisted)| (cid, clade_profile, hoisted, parent_match))
         });
-        let Some((cid, clade_profile, hoisted)) = loaded else {
+        let Some((cid, clade_profile, hoisted, parent_opt)) = loaded else {
             return Self::build_no_cluster_stage2(
                 ctx,
                 stage1_meta,
@@ -4686,14 +5056,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 mpnn_cache,
             );
         };
-        let (parent_match, violations, aligned_query_cols, has_unanchored_impossible_site) = self
-            .resolve_single_chain_parent_and_violations(
-                input,
+        let parent_match = parent_opt.unwrap_or(ClusterParentMatch::CentroidOnly { pct_id: 0.0 });
+        let (violations, aligned_query_cols, has_unanchored_impossible_site) = self
+            .collect_single_chain_violations_for_parent(
+                ctx,
                 cid,
-                ctx.target_core,
                 &hoisted.centroid_residues,
                 &clade_profile,
-                ctx.has_explicit_reference_parent,
+                &parent_match,
             );
         let unanchored_guard = FitnessUnanchoredGuard::from_violations(
             ctx.has_explicit_reference_parent || input.explicit_parent.is_some(),

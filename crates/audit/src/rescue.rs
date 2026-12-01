@@ -430,14 +430,7 @@ fn evaluate_bjellqvist_ph74_state(
 ) -> (bool, f32, f32) {
     let (masked, _) = comp.without_titratable_cys(masked_cys);
     let pi = (masked.isoelectric_point() * 100.0).round() / 100.0;
-    let curve = masked.compute_charge_curve_ph55_95();
-    let z_hat = pvault_core::biophysics::interpolate_charge_curve_at_grid(
-        &curve,
-        pvault_core::biophysics::PH_GRID_IDX_HEPES_74,
-    );
-    let crashes = (7.40_f64 - f64::from(pi)).abs()
-        <= pvault_core::biophysics::ISOELECTRIC_CRASH_PI_MARGIN
-        || z_hat.abs() < pvault_core::biophysics::ISOELECTRIC_CRASH_ABS_Z_FLOOR;
+    let crashes = pvault_core::biophysics::is_in_ph74_isoelectric_zone(pi);
     let z74 = ((masked.net_charge_at_ph_f64(7.40) as f32) * 100.0).round() / 100.0;
     (crashes, pi, z74)
 }
@@ -511,7 +504,7 @@ impl ColloidalChargeGuard {
         }
         let cur_comp = pvault_core::biophysics::AaComposition::from_residues(frame.residues);
         let (wt_crashes, wt_pi, wt_z74) = evaluate_bjellqvist_ph74_state(cur_comp, masked_cys);
-        let wt_verdict = pvault_core::biophysics::classify_buffer_zone_ph74(wt_pi, wt_z74);
+        let wt_verdict = pvault_core::biophysics::classify_buffer_zone_ph74(wt_pi);
         Some(Self {
             cur_comp,
             slice_start_1based: frame.start_1based,
@@ -548,7 +541,7 @@ impl ColloidalChargeGuard {
         });
         let (cand_crashes, cand_pi, cand_z74) =
             evaluate_bjellqvist_ph74_state(next_comp, self.masked_cys);
-        let cand_verdict = pvault_core::biophysics::classify_buffer_zone_ph74(cand_pi, cand_z74);
+        let cand_verdict = pvault_core::biophysics::classify_buffer_zone_ph74(cand_pi);
         let crosses_into_crash = self.wt_verdict
             != pvault_core::biophysics::BufferZoneVerdict::IsoelectricCrash
             && cand_verdict == pvault_core::biophysics::BufferZoneVerdict::IsoelectricCrash;
@@ -1647,8 +1640,10 @@ mod serp_colloidal_order_tests {
         //   charge from -4 toward ~-1 right into the pH 7.4 pI crash zone -> colloidal-blocked!)
         // - 1 lower-scoring 2-residue neutral `QQA` patch (5th by Derewenda score, zero charge
         //   change -> colloidal-safe!).
-        // Also add 8 buried/spacer K residues so initial net charge is ~ -4 (12 E vs 8 K).
-        let seq_str = "AAKAAEEEAAKAAEEEAAKAAEEEAAKAAEEEAAKAAKAAKAAKAAQQA";
+        // Also add 9 buried/spacer K + 3 buried H residues so initial state is Safe (pI ~ 5.57)
+        // and neutralizing ANY single EEE patch lands at pI ~ 7.08 inside [6.90, 7.90]
+        // -> colloidal-blocked under canonical Bjellqvist SSOT!
+        let seq_str = "AAKAAEEEAAKAAEEEAAKAAEEEAAKAAEEEAAKAAKAAKAAKAAKAAHHHAAQQA";
         let construct_residues: Vec<Residue> = seq_str
             .bytes()
             .map(|b| Residue::from_ascii(b).expect("canonical residue"))
@@ -1670,8 +1665,8 @@ mod serp_colloidal_order_tests {
         let hse_sap_slice: Vec<pvault_3d::ResidueSpatialHotspot> = (0..n)
             .map(|i| pvault_3d::ResidueSpatialHotspot {
                 residue_idx: u16::try_from(i).expect("idx"),
-                hse_up: if construct_residues[i] == Residue::K {
-                    14 // buried spacer K so K is not picked as a SERp residue
+                hse_up: if matches!(construct_residues[i], Residue::K | Residue::H) {
+                    14 // buried spacer K/H so neither is picked as a SERp residue
                 } else {
                     3
                 },

@@ -1171,8 +1171,8 @@ fn canary_req4_finding2_lowres_disulfide_p53_conjunction_and_cytosolic_gate() {
 
 #[test]
 fn canary_req6_m1_isoelectric_buffer_strip_titration_curves_invariance() {
-    // 1. Populated crashing construct (`pI ~ 7.4`, `|z(7.4)| < 2.0`).
-    let crash_res = parse_res(&format!("M{}{}", "K".repeat(4), "D".repeat(4)));
+    // 1. Populated crashing construct (`pI = 7.70` inside `[6.90, 7.90]`).
+    let crash_res = parse_res(&format!("M{}{}CCC", "K".repeat(5), "D".repeat(4)));
     let mut crash_dto = evaluate_isoelectric_buffer_audit(&crash_res);
     let before_crash = crash_dto.crashes_1d_at_ph74();
     assert!(

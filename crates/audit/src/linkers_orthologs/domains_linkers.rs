@@ -4572,10 +4572,52 @@ pub(crate) struct VaultAnnotationLookupSpec<'a> {
     pub(crate) cluster_pin: crate::ClusterPin,
     pub(crate) seeded_unique_member_sid: Option<SeqId>,
     pub(crate) exact_member_anchor: Option<crate::ExactMemberAnchor>,
+    pub(crate) filtered_seqs: Option<&'a roaring::RoaringBitmap>,
     pub(crate) header_agnostic: bool,
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn resolve_annotation_member_sid(
+        self,
+        spec: &VaultAnnotationLookupSpec<'_>,
+        hit: &TransitiveClusterHit,
+    ) -> SeqId {
+        let index_view = self.reader().index_view();
+        let meta = self.reader().metadata();
+        let sid_allowed = |sid: SeqId| spec.filtered_seqs.is_none_or(|bm| bm.contains(sid.get()));
+        spec.seeded_unique_member_sid
+            .filter(|&sid| {
+                sid_allowed(sid) && index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id)
+            })
+            .or_else(|| {
+                spec.exact_member_anchor.and_then(|anchor| {
+                    let in_cluster =
+                        index_view.cluster_id_for_seq(anchor.seq_id) == Some(hit.cluster_id);
+                    let guarded_wt = anchor.scope
+                        == crate::ExactAnchorClusterScope::CrossClusterFragmentGuarded
+                        && !spec.cluster_pin.is_user_explicit();
+                    (sid_allowed(anchor.seq_id) && (in_cluster || guarded_wt))
+                        .then_some(anchor.seq_id)
+                })
+            })
+            .or_else(|| {
+                (!spec.header_agnostic)
+                    .then(|| lookup_header_accession_seq_id(meta, &spec.chain.header))
+                    .flatten()
+                    .filter(|&sid| {
+                        sid_allowed(sid)
+                            && index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id)
+                    })
+            })
+            .or_else(|| sid_allowed(hit.centroid_seq_id).then_some(hit.centroid_seq_id))
+            .or_else(|| {
+                let bm = spec.filtered_seqs?;
+                let meta = index_view.cluster_meta(hit.cluster_id)?;
+                bm.range(meta.seq_id_range()).next().and_then(SeqId::new)
+            })
+            .unwrap_or(hit.centroid_seq_id)
+    }
+
     pub(crate) fn resolve_chain_vault_annotations(
         self,
         spec: &VaultAnnotationLookupSpec<'_>,
@@ -4583,8 +4625,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> ChainVaultAnnotations {
         let chain = spec.chain;
         let top_hit = spec.top_hit;
-        let cluster_pin = spec.cluster_pin;
-        let forced_cid = cluster_pin.cluster_id();
+        let forced_cid = spec.cluster_pin.cluster_id();
         let seeded_unique_member_sid = spec.seeded_unique_member_sid;
         let exact_member_anchor = spec.exact_member_anchor;
         let header_agnostic = spec.header_agnostic;
@@ -4615,26 +4656,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         });
 
         if let Some(hit) = top_hit_accepted {
-            let index_view = self.reader().index_view();
-            let member_sid = seeded_unique_member_sid
-                .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
-                .or_else(|| {
-                    exact_member_anchor.and_then(|anchor| {
-                        let in_cluster =
-                            index_view.cluster_id_for_seq(anchor.seq_id) == Some(hit.cluster_id);
-                        let guarded_wt = anchor.scope
-                            == crate::ExactAnchorClusterScope::CrossClusterFragmentGuarded
-                            && !cluster_pin.is_user_explicit();
-                        (in_cluster || guarded_wt).then_some(anchor.seq_id)
-                    })
-                })
-                .or_else(|| {
-                    (!header_agnostic)
-                        .then(|| lookup_header_accession_seq_id(meta, &chain.header))
-                        .flatten()
-                        .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
-                })
-                .unwrap_or(hit.centroid_seq_id);
+            let member_sid = self.resolve_annotation_member_sid(spec, hit);
             matched_seq_id = Some(member_sid.get());
             cluster_id = Some(hit.cluster_id.get());
             family_name = self

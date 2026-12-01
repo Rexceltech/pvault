@@ -189,6 +189,7 @@ pub struct HoistedTableBuildSpec<'a> {
     pub cluster_id: ClusterId,
     pub clade_profile: &'a CladeConservationProfile,
     pub filtered_seqs: Option<&'a RoaringBitmap>,
+    pub pinned_seq_id: Option<SeqId>,
     pub epistasis_report: Option<ColumnEpistasisReport>,
     pub max_active_cols: usize,
     pub top_k: usize,
@@ -298,6 +299,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
                 cluster_id,
                 clade_profile,
                 filtered_seqs: None,
+                pinned_seq_id: None,
                 epistasis_report: None,
                 max_active_cols: 32,
                 top_k: 16,
@@ -320,6 +322,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             cluster_id,
             clade_profile,
             filtered_seqs,
+            pinned_seq_id: None,
             epistasis_report,
             max_active_cols: 32,
             top_k: 16,
@@ -339,6 +342,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             cluster_id,
             clade_profile,
             filtered_seqs,
+            pinned_seq_id: None,
             epistasis_report: None,
             max_active_cols,
             top_k,
@@ -415,10 +419,13 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
     let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; c_len];
     let mut pop = populate_sampled_column_bitmasks(
         reader,
-        spec.cluster_id,
-        &profile,
-        spec.filtered_seqs,
-        spec.clade_profile.neff,
+        &SampledClusterSliceSpec {
+            cluster_id: spec.cluster_id,
+            profile: &profile,
+            filtered_seqs: spec.filtered_seqs,
+            pinned_seq_id: spec.pinned_seq_id,
+            effective_neff: spec.clade_profile.neff,
+        },
         &mut col_residue_masks,
     );
 
@@ -451,9 +458,13 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
     let table = attach_cluster_gemme(
         table,
         reader,
-        spec.cluster_id,
-        &profile,
-        spec.filtered_seqs,
+        &SampledClusterSliceSpec {
+            cluster_id: spec.cluster_id,
+            profile: &profile,
+            filtered_seqs: spec.filtered_seqs,
+            pinned_seq_id: spec.pinned_seq_id,
+            effective_neff: spec.clade_profile.neff,
+        },
         &pop,
     );
     let table = if pop.flat_msa.is_empty() || spec.clade_profile.neff < MIN_EPISTASIS_PAIRWISE_NEFF
@@ -477,6 +488,16 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
     Ok(table)
 }
 
+/// Cohesive cluster slice descriptor for single-pass bitmask population and streaming GEMME.
+#[derive(Copy, Clone)]
+struct SampledClusterSliceSpec<'a> {
+    cluster_id: ClusterId,
+    profile: &'a pvault_storage::reader::CentroidProfile,
+    filtered_seqs: Option<&'a RoaringBitmap>,
+    pinned_seq_id: Option<SeqId>,
+    effective_neff: f32,
+}
+
 /// Cohesive output of single-pass bitmask + `T_JET` pool population in [`populate_sampled_column_bitmasks`].
 #[derive(Default)]
 struct SampledBitmaskPopulation {
@@ -491,19 +512,17 @@ struct SampledBitmaskPopulation {
 /// Attaches canonical GEMME to a single-cluster table, streaming up to [`MAX_GEMME_STREAMING_ROWS`]
 /// (`20,000`) diverse cluster members from zero-copy `mmap` `block_bytes` when eligible members
 /// exceed [`MAX_EPISTASIS_SAMPLED_ROWS`] (`1,024`) while keeping `SampledRowBitmask <= 1,024`
-/// (`INV-GEMME-STREAMING-20K-11`).
+/// (`INV-GEMME-STREAMING-20K-11`, `INV-W3B-MSA-PINNED-SEQID-5`).
 fn attach_cluster_gemme<S: VaultStorage>(
     table: HoistedClusterEpistasisTable,
     reader: &VaultReader<S>,
-    cluster_id: ClusterId,
-    profile: &pvault_storage::reader::CentroidProfile,
-    filtered_seqs: Option<&RoaringBitmap>,
+    slice: &SampledClusterSliceSpec<'_>,
     pop: &SampledBitmaskPopulation,
 ) -> HoistedClusterEpistasisTable {
     if pop.flat_msa.is_empty() {
         return table;
     }
-    let c_len = profile.residues.len();
+    let c_len = slice.profile.residues.len();
     if pop.total_eligible_members <= MAX_EPISTASIS_SAMPLED_ROWS {
         let self_policy = if pop.centroid_included {
             GemmeSelfCopyPolicy::SkipAtMostOneExactFullRow
@@ -511,7 +530,7 @@ fn attach_cluster_gemme<S: VaultStorage>(
             GemmeSelfCopyPolicy::AlreadyExcludedByCaller
         };
         let Some(mut stats) = prepare_gemme_streaming_stats(
-            &profile.residues,
+            &slice.profile.residues,
             &pop.flat_msa,
             pop.sampled_rows,
             table.effective_neff,
@@ -530,7 +549,7 @@ fn attach_cluster_gemme<S: VaultStorage>(
     }
 
     let Some(mut stats) = prepare_gemme_streaming_stats(
-        &profile.residues,
+        &slice.profile.residues,
         &pop.flat_msa,
         pop.sampled_rows,
         table.effective_neff,
@@ -541,9 +560,7 @@ fn attach_cluster_gemme<S: VaultStorage>(
     };
     stream_cluster_members_into_gemme_stats(
         reader,
-        cluster_id,
-        profile,
-        filtered_seqs,
+        slice,
         &pop.block_bytes,
         pop.total_eligible_members,
         &mut stats,
@@ -569,29 +586,43 @@ const fn bresenham_selects(idx: usize, total: usize, cap: usize) -> bool {
     cur > prev
 }
 
+/// Returns `Some(raw_id)` iff `pinned_seq_id` lies within `seq_range` and passes `filtered_seqs`
+/// tenant/`WHERE` isolation (`INV-W3B-MSA-PINNED-SEQID-5`).
+#[inline]
+pub(crate) fn eligible_pinned_seq_id(
+    seq_range: &core::ops::Range<u32>,
+    filtered_seqs: Option<&RoaringBitmap>,
+    pinned_seq_id: Option<SeqId>,
+) -> Option<u32> {
+    let raw = pinned_seq_id?.get();
+    (seq_range.contains(&raw) && filtered_seqs.is_none_or(|bm| bm.contains(raw))).then_some(raw)
+}
+
 /// Streams up to [`MAX_GEMME_STREAMING_ROWS`] (`20,000`) strided non-centroid members of
-/// `cluster_id` directly from `block_bytes` into `stats` using a single `c_len`-byte buffer.
+/// `slice.cluster_id` directly from `block_bytes` into `stats` using a single `c_len`-byte buffer,
+/// preserving an eligible `pinned_seq_id` even when `total_eligible > MAX_GEMME_STREAMING_ROWS`
+/// (`INV-W3B-MSA-PINNED-SEQID-5`).
 fn stream_cluster_members_into_gemme_stats<S: VaultStorage>(
     reader: &VaultReader<S>,
-    cluster_id: ClusterId,
-    profile: &pvault_storage::reader::CentroidProfile,
-    filtered_seqs: Option<&RoaringBitmap>,
+    slice: &SampledClusterSliceSpec<'_>,
     block_bytes: &[u8],
     total_eligible: usize,
     stats: &mut GemmeStreamingStats,
 ) {
     let view = reader.index_view();
-    let Some(meta) = view.cluster_meta(cluster_id) else {
+    let Some(meta) = view.cluster_meta(slice.cluster_id) else {
         return;
     };
     let seq_range = meta.seq_id_range();
+    let eligible_pin = eligible_pinned_seq_id(&seq_range, slice.filtered_seqs, slice.pinned_seq_id);
+    let mut pinned_pushed = false;
     let tables = &view.header().global_rans_cdfs;
     let luts = reader.decode_luts();
-    let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; profile.residues.len()];
+    let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; slice.profile.residues.len()];
 
     let mut decode_and_push = |raw_id: u32| {
-        let Some((entry, role)) =
-            SeqId::new(raw_id).and_then(|sid| view.resolve_cluster_member(cluster_id, &meta, sid))
+        let Some((entry, role)) = SeqId::new(raw_id)
+            .and_then(|sid| view.resolve_cluster_member(slice.cluster_id, &meta, sid))
         else {
             return;
         };
@@ -599,8 +630,8 @@ fn stream_cluster_members_into_gemme_stats<S: VaultStorage>(
             let ctx = DeltaDecodeContext {
                 tables,
                 luts,
-                centroid: &profile.residues,
-                col_entropy_bins: &profile.entropy_bins,
+                centroid: &slice.profile.residues,
+                col_entropy_bins: &slice.profile.entropy_bins,
                 pct_id_to_centroid: entry.pct_id_to_centroid,
             };
             if let Some(rec) = role.slice_from_block(block_bytes)
@@ -612,9 +643,12 @@ fn stream_cluster_members_into_gemme_stats<S: VaultStorage>(
         }
     };
 
-    if let Some(bm) = filtered_seqs {
+    if let Some(bm) = slice.filtered_seqs {
         for (idx, raw_id) in bm.range(seq_range).enumerate() {
             if bresenham_selects(idx, total_eligible, MAX_GEMME_STREAMING_ROWS) {
+                if eligible_pin == Some(raw_id) {
+                    pinned_pushed = true;
+                }
                 decode_and_push(raw_id);
             }
         }
@@ -624,17 +658,58 @@ fn stream_cluster_members_into_gemme_stats<S: VaultStorage>(
         for s in 0..stream_n {
             let off_u64 = ((s as u64).saturating_mul(member_count as u64)) / (stream_n as u64);
             let off = u32::try_from(off_u64).unwrap_or(0);
-            decode_and_push(seq_range.start.saturating_add(off));
+            let raw_id = seq_range.start.saturating_add(off);
+            if eligible_pin == Some(raw_id) {
+                pinned_pushed = true;
+            }
+            decode_and_push(raw_id);
         }
+    }
+    if let Some(pin_raw) = eligible_pin
+        && !pinned_pushed
+    {
+        decode_and_push(pin_raw);
     }
 }
 
+/// Inserts an eligible `pinned_seq_id` into strictly sorted `sampled_ids` (`len >= 2`) by
+/// replacing the nearest non-centroid slot (`1..sampled_ids.len()`) in $O(\log N)$ comparisons,
+/// preserving centroid slot `0`, strict ascending order, zero duplicates, and exact length
+/// (`INV-W3B-MSA-PINNED-SEQID-5`).
+#[inline]
+fn pin_seq_id_into_sorted_strided_sample(sampled_ids: &mut [u32], pin_raw: u32) {
+    let n = sampled_ids.len();
+    if n <= 1 {
+        return;
+    }
+    let Err(insert_pos) = sampled_ids.binary_search(&pin_raw) else {
+        return;
+    };
+    let replace_idx = if insert_pos <= 1 {
+        1
+    } else if insert_pos >= n {
+        n - 1
+    } else {
+        let dist_left = pin_raw.saturating_sub(sampled_ids[insert_pos - 1]);
+        let dist_right = sampled_ids[insert_pos].saturating_sub(pin_raw);
+        if dist_left <= dist_right {
+            insert_pos - 1
+        } else {
+            insert_pos
+        }
+    };
+    sampled_ids[replace_idx] = pin_raw;
+}
+
 /// Samples up to [`MAX_EPISTASIS_SAMPLED_ROWS`] (`1,024`) sequence IDs across `seq_range`
-/// using deterministic even striding, returning `(sampled_ids, total_eligible_members)`.
+/// using deterministic even striding with optional tenant-isolated `pinned_seq_id` preservation,
+/// returning `(sampled_ids, total_eligible_members)` (`INV-W3B-MSA-PINNED-SEQID-5`).
 fn sample_strided_cluster_seq_ids(
     seq_range: core::ops::Range<u32>,
     filtered_seqs: Option<&RoaringBitmap>,
+    pinned_seq_id: Option<SeqId>,
 ) -> (Vec<u32>, usize) {
+    let eligible_pin = eligible_pinned_seq_id(&seq_range, filtered_seqs, pinned_seq_id);
     if let Some(bm) = filtered_seqs {
         let all: Vec<u32> = bm.range(seq_range).collect();
         let member_count = all.len();
@@ -642,9 +717,12 @@ fn sample_strided_cluster_seq_ids(
             return (all, member_count);
         }
         let sample_n = MAX_EPISTASIS_SAMPLED_ROWS;
-        let ids = (0..sample_n)
+        let mut ids: Vec<u32> = (0..sample_n)
             .map(|s| all[(s * member_count) / sample_n])
             .collect();
+        if let Some(pin_raw) = eligible_pin {
+            pin_seq_id_into_sorted_strided_sample(&mut ids, pin_raw);
+        }
         (ids, member_count)
     } else {
         let member_count = seq_range.len();
@@ -652,12 +730,15 @@ fn sample_strided_cluster_seq_ids(
             return (seq_range.collect(), member_count);
         }
         let sample_n = MAX_EPISTASIS_SAMPLED_ROWS;
-        let ids = (0..sample_n)
+        let mut ids: Vec<u32> = (0..sample_n)
             .map(|s| {
                 let offset = u32::try_from((s * member_count) / sample_n).unwrap_or(0);
                 seq_range.start + offset
             })
             .collect();
+        if let Some(pin_raw) = eligible_pin {
+            pin_seq_id_into_sorted_strided_sample(&mut ids, pin_raw);
+        }
         (ids, member_count)
     }
 }
@@ -850,58 +931,57 @@ fn record_sampled_row_bytes(
     }
 }
 
+#[inline]
+fn should_capture_sampled_flat_msa(c_len: usize, effective_neff: f32, sampled_len: usize) -> bool {
+    c_len >= 2
+        && effective_neff.is_finite()
+        && (effective_neff >= MIN_GEMME_EFFECTIVE_NEFF
+            || sampled_len >= MIN_GEMME_UNIQUE_HOMOLOGS_OVERRIDE)
+        && sampled_len >= MIN_GEMME_SAMPLED_ROWS
+}
+
 fn populate_sampled_column_bitmasks<S: VaultStorage>(
     reader: &VaultReader<S>,
-    cluster_id: ClusterId,
-    profile: &pvault_storage::reader::CentroidProfile,
-    filtered_seqs: Option<&RoaringBitmap>,
-    effective_neff: f32,
+    slice: &SampledClusterSliceSpec<'_>,
     col_residue_masks: &mut [[SampledRowBitmask; 21]],
 ) -> SampledBitmaskPopulation {
+    let (cluster_id, profile) = (slice.cluster_id, slice.profile);
     let c_len = profile.residues.len();
-    let mut sampled_rows = 0usize;
-    if c_len == 0 {
-        return SampledBitmaskPopulation::default();
-    }
-    let Some(meta) = reader.cluster_meta(cluster_id) else {
-        return SampledBitmaskPopulation::default();
-    };
-    if meta.member_count <= 1 {
-        return SampledBitmaskPopulation::default();
-    }
-    let Some(extent) = meta.delta_extent() else {
+    let Some(meta) = (c_len > 0)
+        .then(|| reader.cluster_meta(cluster_id))
+        .flatten()
+        .filter(|m| m.member_count > 1)
+    else {
         return SampledBitmaskPopulation::default();
     };
-    let Ok(block_bytes) = reader.storage().fetch_extent(extent) else {
+    let Some(block_bytes) = meta
+        .delta_extent()
+        .and_then(|extent| reader.storage().fetch_extent(extent).ok())
+    else {
         return SampledBitmaskPopulation::default();
     };
 
     let view = reader.index_view();
-    let tables = &view.header().global_rans_cdfs;
-    let luts = reader.decode_luts();
+    let (tables, luts) = (&view.header().global_rans_cdfs, reader.decode_luts());
     let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; c_len];
     let mut col_ins_counts = vec![ColumnInsertionCounts::default(); c_len];
-    let mut pending_ins: Vec<(usize, u32)> = Vec::new();
-    let mut committed_ins: Vec<(usize, u32)> = Vec::new();
-    let (sampled_ids, total_eligible_members) =
-        sample_strided_cluster_seq_ids(meta.seq_id_range(), filtered_seqs);
-    let capture_flat_msa = c_len >= 2
-        && effective_neff.is_finite()
-        && (effective_neff >= MIN_GEMME_EFFECTIVE_NEFF
-            || sampled_ids.len() >= MIN_GEMME_UNIQUE_HOMOLOGS_OVERRIDE)
-        && sampled_ids.len() >= MIN_GEMME_SAMPLED_ROWS;
-    let mut flat_msa = if capture_flat_msa {
-        Vec::with_capacity(sampled_ids.len().min(MAX_EPISTASIS_SAMPLED_ROWS) * c_len)
+    let (mut pending_ins, mut committed_ins) = (Vec::new(), Vec::new());
+    let (sampled_ids, total_eligible_members) = sample_strided_cluster_seq_ids(
+        meta.seq_id_range(),
+        slice.filtered_seqs,
+        slice.pinned_seq_id,
+    );
+    let capture_flat_msa =
+        should_capture_sampled_flat_msa(c_len, slice.effective_neff, sampled_ids.len());
+    let mut flat_msa = Vec::with_capacity(if capture_flat_msa {
+        sampled_ids.len().min(MAX_EPISTASIS_SAMPLED_ROWS) * c_len
     } else {
-        Vec::new()
-    };
+        0
+    });
     let centroid_bytes = pvault_core::simd::residue_slice_as_u8(&profile.residues);
-    let mut centroid_included = false;
+    let (mut sampled_rows, mut centroid_included) = (0usize, false);
 
-    for raw_id in sampled_ids {
-        if sampled_rows >= MAX_EPISTASIS_SAMPLED_ROWS {
-            break;
-        }
+    for raw_id in sampled_ids.into_iter().take(MAX_EPISTASIS_SAMPLED_ROWS) {
         let Some((entry, role)) =
             SeqId::new(raw_id).and_then(|sid| view.resolve_cluster_member(cluster_id, &meta, sid))
         else {
@@ -1843,7 +1923,7 @@ mod tests {
             .cluster_meta(cid)
             .ok_or_else(|| anyhow::anyhow!("missing meta"))?;
         let profile = reader.unpack_centroid_profile(cid)?;
-        let (sampled_ids, _) = sample_strided_cluster_seq_ids(meta.seq_id_range(), filter);
+        let (sampled_ids, _) = sample_strided_cluster_seq_ids(meta.seq_id_range(), filter, None);
         let block_bytes = if meta.member_count > 1 {
             reader
                 .storage()
@@ -2094,6 +2174,7 @@ mod tests {
                 cluster_id: cid,
                 clade_profile: &deep_clade,
                 filtered_seqs: None,
+                pinned_seq_id: None,
                 epistasis_report: None,
                 max_active_cols: 32,
                 top_k: 16,
@@ -2119,5 +2200,53 @@ mod tests {
             "20k streaming must observe rare W ({epi_w}) strictly above unobserved P ({epi_p})"
         );
         Ok(())
+    }
+
+    #[test]
+    fn sample_strided_cluster_seq_ids_pins_deterministically_with_tenant_isolation() {
+        // Unfiltered 4,877-member cluster (modeled on TPS11 UniRef30 cluster 8,369,538)
+        let start = 267_737_046u32;
+        let range = start..(start + 4_877);
+        for offset in [0u32, 1, 2, 1_200, 2_411, 4_875, 4_876] {
+            let pin = SeqId::new(start + offset).expect("non-zero SeqId");
+            let (ids, total) = sample_strided_cluster_seq_ids(range.clone(), None, Some(pin));
+            assert_eq!(total, 4_877);
+            assert_eq!(ids.len(), MAX_EPISTASIS_SAMPLED_ROWS);
+            assert_eq!(ids[0], start, "centroid at slot 0 must never be evicted");
+            assert!(
+                ids.binary_search(&pin.get()).is_ok(),
+                "offset +{offset} must be deterministically pinned in 1,024-row slice"
+            );
+            assert!(
+                ids.windows(2).all(|w| w[0] < w[1]),
+                "sampled_ids must remain strictly ascending and deduplicated"
+            );
+        }
+
+        // Filtered RoaringBitmap: eligible pin is preserved; excluded/out-of-range pin is rejected.
+        let mut bm = RoaringBitmap::new();
+        for raw in (start..(start + 3_000)).step_by(2) {
+            bm.insert(raw);
+        }
+        let eligible = SeqId::new(start + 1_202).expect("eligible");
+        let (f_ids, f_total) =
+            sample_strided_cluster_seq_ids(range.clone(), Some(&bm), Some(eligible));
+        assert_eq!(f_total, 1_500);
+        assert_eq!(f_ids.len(), MAX_EPISTASIS_SAMPLED_ROWS);
+        assert_eq!(f_ids[0], start);
+        assert!(f_ids.binary_search(&eligible.get()).is_ok());
+        assert!(f_ids.windows(2).all(|w| w[0] < w[1]));
+
+        let excluded = SeqId::new(start + 1_201).expect("excluded odd id");
+        let (excl_ids, _) =
+            sample_strided_cluster_seq_ids(range.clone(), Some(&bm), Some(excluded));
+        assert!(
+            excl_ids.binary_search(&excluded.get()).is_err(),
+            "tenant/WHERE-excluded pinned_seq_id must never leak into sampled_ids"
+        );
+
+        let oob = SeqId::new(start + 9_999).expect("oob");
+        let (oob_ids, _) = sample_strided_cluster_seq_ids(range, None, Some(oob));
+        assert!(oob_ids.binary_search(&oob.get()).is_err());
     }
 }

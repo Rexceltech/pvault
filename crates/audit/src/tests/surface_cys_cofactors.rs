@@ -2241,11 +2241,18 @@ fn wave5_monomer_and_multimer_1d_ph74_crash_parity_and_retired_pi3d_code() {
         &mut post_sink,
     );
     let multi_flat = flatten_check_emissions(&multi_sink.into_emissions(), &rep.chains);
+    // Neutral+acidic heteromer where Chain #1 crashes at pH 7.40 MUST emit Info shift directive
+    // (`COMPLEX_BUFFER_PH_CONFLICT`), NEVER `COMPLEX_BUFFER_PH_PASS` alongside `ISOELECTRIC_CRASH_PH74`!
     assert_has_code_sev(
         &multi_flat,
+        AuditIssueCode::ComplexBufferPhConflict,
+        Sev::Info,
+        "neutral+acidic heteromer shift directive",
+    );
+    assert_no_code(
+        &multi_flat,
         AuditPassCode::ComplexBufferPhPass,
-        Sev::Pass,
-        "non-opposing neutral+acidic heteromer compatible",
+        "must not emit COMPLEX_BUFFER_PH_PASS when subunit crashes at pH 7.40",
     );
     assert_has_code_sev(
         &multi_flat,

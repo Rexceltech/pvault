@@ -6628,3 +6628,220 @@ fn audit_ki06_sub50_coverage_mature_pdb_decoded_in_primary_promotion_is_not_blac
         rep.issues
     );
 }
+
+fn build_w3b_large_tps11_test_vault() -> (TestVaultHandle, String) {
+    const SAFE_AA: &[u8] = b"ADEFGIKLMNPQRTVWY";
+    let centroid_seq = synth_domain_seq(0x5450_5331_3101, 240, SAFE_AA);
+    // TPS11 target (`UniRef100_Q9ZV48`) differs from centroid at 25% of positions in 4-aa patches
+    // (preserving 12-aa conserved motif blocks for blind-header syncmer seeding while staying at
+    // 75% < 90% centroid identity, and living at offset >= 1,200 rather than the centroid slot!).
+    let tps11_muts: Vec<usize> = (0..240).filter(|&i| (i % 16) < 4).collect();
+    let tps11_seq = mutate_positions(&centroid_seq, &tps11_muts, 'Y');
+
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID TPS_LARGE\n#=GF AC PF93011.1\n");
+    let _ = writeln!(sto, "UniRef100_UPI00293E6258/1-240 {centroid_seq}");
+    // 650 UniParc exact-length decoys around centroid_seq ahead of Q9ZV48 (> old 512 Band-1 cap!).
+    for i in 1..=650usize {
+        let mut pos = vec![(i * 3) % 240, (i * 7 + 1) % 240, (i * 11 + 2) % 240];
+        for p in (0..240).step_by(5) {
+            pos.push((p + (i % 5)) % 240);
+        }
+        let decoy = mutate_positions(&centroid_seq, &pos, 'V');
+        let _ = writeln!(sto, "UniRef100_UPI000001{i:04}/1-240 {decoy}");
+    }
+    // 550 TrEMBL decoys around centroid_seq before offset 1,201.
+    for i in 1..=550usize {
+        let pos: Vec<usize> = (0..240).step_by(6).map(|p| (p + (i % 6)) % 240).collect();
+        let decoy = mutate_positions(&centroid_seq, &pos, 'L');
+        let _ = writeln!(sto, "UniRef100_A0A000{i:04}/1-240 {decoy}");
+    }
+    // Offset +1,201: Reviewed Swiss-Prot target (`Q9ZV48`)!
+    let _ = writeln!(sto, "UniRef100_Q9ZV48 {tps11_seq}");
+    // 303 genuinely diverse homologs (~50-65% identity -> Neff >> 1.5) -> total 1,505 members
+    // (> 1,024 SampledRowBitmask stride).
+    for i in 1..=303usize {
+        let mut bytes = centroid_seq.as_bytes().to_vec();
+        let mut h = (i as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0xD1B5_4A32_D192_ED03);
+        for (idx, b) in bytes.iter_mut().enumerate() {
+            h ^= h >> 12;
+            h ^= h << 25;
+            h ^= h >> 27;
+            // Mutate ~45% of non-conserved positions so Neff_80 is high while pos 120 stays WT.
+            if idx != 120 && (h & 7) < 4 {
+                *b = SAFE_AA[(usize::try_from(h >> 8).unwrap_or(0) + idx) % SAFE_AA.len()];
+            }
+        }
+        let mem = String::from_utf8(bytes).expect("ascii");
+        let _ = writeln!(sto, "UniRef100_A0A009{i:04}/1-240 {mem}");
+    }
+    sto.push_str("//\n");
+    (open_sto_p3d_vault_unwarmed(&sto, Vec::new()), tps11_seq)
+}
+
+#[test]
+fn w3b_large_cluster_blind_header_band1_starvation_free_and_tenant_isolation() {
+    use pvault_core::types::SeqId;
+    use roaring::RoaringBitmap;
+
+    let (h, tps11_seq) = build_w3b_large_tps11_test_vault();
+    let run_epi = |fasta: &str, cands: Option<&RoaringBitmap>| {
+        let mut q = ConstructAuditQuery::new(fasta);
+        q.include_epistasis = true;
+        q.candidate_seqs = cands;
+        h.service.audit_construct(&q).expect("audit_construct")
+    };
+
+    // 1. Blind WT (`>q1`): Band-1 starvation-free scan + pinned_seq_id recovers Q9ZV48 + fitness.
+    let rep_wt = run_epi(&format!(">q1\n{tps11_seq}\n"), None);
+    assert_coherent(&rep_wt, "W3B blind WT Q9ZV48");
+    let ch_wt = &rep_wt.chains[0];
+    let fit_wt = ch_wt
+        .construct_fitness
+        .as_ref()
+        .expect("blind WT in 1,505-member cluster must produce construct_fitness");
+    assert_eq!(
+        fit_wt.reference_accession.as_deref(),
+        Some("UniRef100_Q9ZV48")
+    );
+    assert!(
+        fit_wt.reference_pct_id >= 99.9,
+        "expected ~100% WT identity, got {}",
+        fit_wt.reference_pct_id
+    );
+
+    // 2. Blind 1-aa mutant (`>q2`): recovers Q9ZV48 beyond offset 1,200 + evaluates mutation.
+    let mut mut_bytes = tps11_seq.as_bytes().to_vec();
+    mut_bytes[120] = if mut_bytes[120] == b'W' { b'G' } else { b'W' };
+    let tps11_1mut = String::from_utf8(mut_bytes).expect("ascii");
+    let rep_mut = run_epi(&format!(">q2\n{tps11_1mut}\n"), None);
+    assert_coherent(&rep_mut, "W3B blind 1-aa mutant Q9ZV48");
+    let fit_mut = rep_mut.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("blind 1-aa mutant in 1,505-member cluster must produce construct_fitness");
+    assert_eq!(
+        fit_mut.reference_accession.as_deref(),
+        Some("UniRef100_Q9ZV48")
+    );
+    assert!(
+        fit_mut.reference_pct_id > 99.0 && fit_mut.reference_pct_id < 100.0,
+        "expected ~99.6% 1-aa mutant identity, got {}",
+        fit_mut.reference_pct_id
+    );
+    assert!(
+        fit_mut.mutated_positions >= 1,
+        "1-aa mutant must evaluate >= 1 mutation against Q9ZV48"
+    );
+
+    // 3. Header-hinted fast-path (`>Q9ZV48`): matches same parent & fitness cleanly.
+    let rep_hint = run_epi(&format!(">Q9ZV48\n{tps11_seq}\n"), None);
+    assert_coherent(&rep_hint, "W3B header-hinted Q9ZV48");
+    assert_eq!(
+        rep_hint.chains[0]
+            .construct_fitness
+            .as_ref()
+            .and_then(|f| f.reference_accession.as_deref()),
+        Some("UniRef100_Q9ZV48")
+    );
+
+    // 4. Tenant/`WHERE` isolation: excluding Q9ZV48's SeqId (and passing empty bitmap) MUST NEVER
+    //    leak Q9ZV48 into reference_accession or matched_accession!
+    let total_seqs = u32::try_from(h.service.reader().index_view().header().num_seqs).expect("u32");
+    let q9zv48_sid = (0..total_seqs)
+        .find(|&sid| {
+            SeqId::new(sid).is_some_and(|id| {
+                h.service
+                    .reader()
+                    .metadata()
+                    .get_accession(id)
+                    .is_ok_and(|acc| acc.starts_with("UniRef100_Q9ZV48"))
+            })
+        })
+        .expect("Q9ZV48 seq_id in vault");
+    assert!(
+        q9zv48_sid >= 1_200,
+        "UniRef100_Q9ZV48 must live beyond offset 1,200 (not centroid 0), got {q9zv48_sid}"
+    );
+    let mut allowed = RoaringBitmap::new();
+    for sid in 0..total_seqs {
+        if sid != q9zv48_sid {
+            allowed.insert(sid);
+        }
+    }
+    let rep_excl = run_epi(&format!(">Q9ZV48\n{tps11_seq}\n"), Some(&allowed));
+    assert_coherent(&rep_excl, "W3B tenant exclusion");
+    assert_ne!(
+        rep_excl.chains[0].matched_accession.as_deref(),
+        Some("UniRef100_Q9ZV48")
+    );
+    assert_ne!(
+        rep_excl.chains[0]
+            .construct_fitness
+            .as_ref()
+            .and_then(|f| f.reference_accession.as_deref()),
+        Some("UniRef100_Q9ZV48")
+    );
+
+    let empty_bm = RoaringBitmap::new();
+    let rep_empty = run_epi(&format!(">Q9ZV48\n{tps11_seq}\n"), Some(&empty_bm));
+    assert_coherent(&rep_empty, "W3B empty tenant bitmap");
+    assert!(rep_empty.chains[0].matched_accession.is_none());
+    assert!(rep_empty.chains[0].construct_fitness.is_none());
+}
+
+#[test]
+fn w3b_multidomain_negative_controls_chimera_short_centroid_and_tandem_repeat() {
+    const SAFE_AA: &[u8] = b"ADEFGIKLMNPQRTVWY";
+    let dom_a = synth_domain_seq(0xD0A0_0001, 130, SAFE_AA);
+    let dom_b = synth_domain_seq(0xD0B0_0002, 120, SAFE_AA);
+    let linker = "GGGGSGGGGSGGGGS";
+
+    let mut sto = String::new();
+    let _ = writeln!(
+        sto,
+        "# STOCKHOLM 1.0\n#=GF ID DomA_Clust\n#=GF AC PF93101.1"
+    );
+    let _ = writeln!(sto, "P93101_HUMAN/1-130 {dom_a}");
+    for i in 1..=20usize {
+        let m = mutate_positions(&dom_a, &[i * 3 % 130, (i * 7 + 5) % 130], 'V');
+        let _ = writeln!(sto, "P93101_M{i:02}/1-130 {m}");
+    }
+    sto.push_str("//\n");
+
+    let _ = writeln!(
+        sto,
+        "# STOCKHOLM 1.0\n#=GF ID DomB_Clust\n#=GF AC PF93102.1"
+    );
+    let _ = writeln!(sto, "P93102_HUMAN/1-120 {dom_b}");
+    for i in 1..=20usize {
+        let m = mutate_positions(&dom_b, &[i * 5 % 120, (i * 11 + 3) % 120], 'L');
+        let _ = writeln!(sto, "P93102_M{i:02}/1-120 {m}");
+    }
+    sto.push_str("//\n");
+
+    let h = open_sto_p3d_vault_unwarmed(&sto, Vec::new());
+
+    // 1. Cross-cluster synthetic chimera (`DomA-(GGGGS)3-DomB`) MUST stay on multi-domain cover.
+    let chimera = format!("{dom_a}{linker}{dom_b}");
+    let rep_chim = audit_fasta(&h.service, &format!(">GFP_CAH2_CHIMERA\n{chimera}\n"));
+    assert_coherent(&rep_chim, "W3B cross-cluster chimera");
+    assert!(
+        rep_chim.chains[0].domains.len() >= 2,
+        "Cross-cluster chimera must stay on multi-domain cover (got {} domains)",
+        rep_chim.chains[0].domains.len()
+    );
+
+    // 2. Tandem repeat (`DomA_WT-(GGGGS)3-DomA_MUT`) targeting ONE single-domain cluster:
+    //    centroid_len = 130 < 75% * 275 -> MUST NOT collapse into single-cluster parent!
+    let dom_a_mut = mutate_positions(&dom_a, &[20, 60, 100], 'W');
+    let tandem = format!("{dom_a}{linker}{dom_a_mut}");
+    let rep_tan = audit_fasta(&h.service, &format!(">TANDEM_REPEAT\n{tandem}\n"));
+    assert_coherent(&rep_tan, "W3B tandem repeat");
+    assert!(
+        rep_tan.chains[0].domains.len() >= 2,
+        "Tandem repeat must stay on multi-domain cover (got {} domains)",
+        rep_tan.chains[0].domains.len()
+    );
+}

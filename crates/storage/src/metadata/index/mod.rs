@@ -1394,6 +1394,13 @@ impl MetadataIndex {
         self.resolve_accession_slot_into(bucket_idx, target_slot, out)
     }
 
+    /// Reconstructs the exact accession string for `seq_id` into caller-owned `out` (`out.clear()`
+    /// first) in $O(1)$ time without allocating a fresh `String` per lookup (`INV-P2-PROSE-DESC`).
+    #[inline]
+    pub fn get_accession_into(&self, seq_id: SeqId, out: &mut String) -> bool {
+        self.resolve_accession_into(seq_id, out)
+    }
+
     /// Reconstructs the exact accession string for `seq_id` in $O(1)$ time (`< 500 ns`) directly
     /// from `seq_to_acc_slot` and `acc_bucket_arena` without touching `HeaderPages` (`INV-P2-PROSE-DESC`).
     pub fn get_accession(&self, seq_id: SeqId) -> anyhow::Result<String> {

@@ -376,6 +376,7 @@ fn build_unpooled_skip_potts_table(
                 cluster_id: cid,
                 clade_profile: primary_clade,
                 filtered_seqs: None,
+                pinned_seq_id: None,
                 epistasis_report: None,
                 max_active_cols: 32,
                 top_k: 16,

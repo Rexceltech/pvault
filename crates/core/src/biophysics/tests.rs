@@ -1554,12 +1554,22 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
         assert!(flz13_curve[k + 1] <= flz13_curve[k]);
     }
 
-    // 3. Crash-checked sulfonate escape selection:
-    //    - Tiny peptide with |Z(8.5)| < 1.50 abstains (`None`) on basic escape
-    //    - Globular polypeptide with pI in [7.50, 7.90] & |Z(8.5)| >= 1.50 chooses crash-free EPPS pH 8.5 (not EPPS pH 8.0)
+    // 3. Crash-checked sulfonate escape selection (pure Bjellqvist |pH - pI| <= 0.50 SSOT):
+    //    - Tiny peptide with pI ~ 7.80 clears EPPS pH 8.5 (|8.50 - 7.80| = 0.70 > 0.50)
+    //    - Polypeptide with pI in [8.00, 8.50] abstains (`None`) on basic escape (|8.50 - pI| <= 0.50)
+    //    - Globular polypeptide with pI in [7.50, 7.90] chooses crash-free EPPS pH 8.5 (not EPPS pH 8.0)
     let pi_78_tiny = parse_seq("MKKKKKEEEECCCCTNGHILNPQSTVWA");
     let pi_78_tiny_buf = evaluate_isoelectric_buffer_audit(&pi_78_tiny);
-    assert_eq!(pi_78_tiny_buf.recommended_basic_buffer, None);
+    assert_eq!(pi_78_tiny_buf.recommended_basic_buffer, Some("EPPS pH 8.5"));
+
+    let pi_83_seq = parse_seq("MKKKKKKEEEECCCCTNGHILNPQSTVWA");
+    let pi_83_buf = evaluate_isoelectric_buffer_audit(&pi_83_seq);
+    assert!(
+        (8.00..=8.60).contains(&pi_83_buf.active_pi),
+        "expected pI in [8.00, 8.60], got {}",
+        pi_83_buf.active_pi
+    );
+    assert_eq!(pi_83_buf.recommended_basic_buffer, None);
 
     let pi_78_seq = parse_seq(
         "GKKKKKEEEECCCCTNGHILNPQSTVWAKKKKKEEEEECCCCTNGHILNPQSTVWAKKKKKEEEEECCCCTNGHHILNPQSTVWAA",

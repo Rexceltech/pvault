@@ -2821,28 +2821,10 @@ fn format_buffer_escape_remediation(
     }
 }
 
-/// Reflection-symmetric extreme pH 7.40 isoelectric crash threshold: `|pI - 7.40| <= 0.30`
-/// (with `+1e-5` tolerance so `7.10_f32` and `7.70_f32` classify identically). Non-finite
-/// `active_pi` fails closed.
-#[inline]
-fn is_extreme_ph74_isoelectric_crash(active_pi: f32) -> bool {
-    !active_pi.is_finite() || (f64::from(active_pi) - 7.40_f64).abs() <= 0.30_f64 + 1e-5
-}
-
-/// Returns `true` iff `active_pi` falls inside the physiological pH 7.40 Bjellqvist isoelectric
-/// proximity zone (`|7.40 - active_pi| <= 0.50`, symmetric across `6.90_f32` and `7.90_f32`,
-/// failing closed on non-finite values).
-#[inline]
-fn is_in_ph74_isoelectric_zone(active_pi: f32) -> bool {
-    !active_pi.is_finite()
-        || f64::from((7.40_f32 - active_pi).abs())
-            <= pvault_core::biophysics::ISOELECTRIC_CRASH_PI_MARGIN
-}
-
 /// Emits chain-level pH 7.40 Bjellqvist isoelectric diagnostic (`ISOELECTRIC_CRASH_PH74` or
-/// `BufferSolubilityPh74Pass`) strictly for `ConstructCompartmentIntent::Cytosolic` chains
-/// (zero buffer-conflict warnings on `Secreted` or `Membrane`; zero unnormalized `|Z| < 1.50`
-/// heuristics).
+/// `BufferSolubilityPh74Pass`) strictly for `ConstructCompartmentIntent::Cytosolic` chains using
+/// the canonical `pvault-core` centi-pH SSOT (`INV-W3B-BUFFER-SSOT-1`; zero buffer-conflict
+/// warnings on `Secreted` or `Membrane`; zero unnormalized `|Z| < 1.50` heuristics).
 fn emit_chain_ph74_buffer_diagnostic(
     chain_id: u32,
     intent: ConstructCompartmentIntent,
@@ -2856,11 +2838,11 @@ fn emit_chain_ph74_buffer_diagnostic(
     let Some(buf) = buf_opt else {
         return;
     };
-    if buf.is_empty_slice() && buf.active_pi.is_finite() {
+    if buf.is_empty_slice() {
         out.emit_pass_chain(chain_id, AuditPassCode::BufferSolubilityPh74Pass);
         return;
     }
-    if is_in_ph74_isoelectric_zone(buf.active_pi) {
+    if buf.crashes_1d_at_ph74() {
         let cys_note = if buf.non_titratable_cys_masked > 0 {
             format!(
                 " ({} non-titratable disulfide/metal Cys masked)",
@@ -2869,12 +2851,13 @@ fn emit_chain_ph74_buffer_diagnostic(
         } else {
             String::new()
         };
-        let sev =
-            if !stoichiometry.is_multimer() && is_extreme_ph74_isoelectric_crash(buf.active_pi) {
-                AuditIssueSeverity::Warning
-            } else {
-                AuditIssueSeverity::Info
-            };
+        let sev = if !stoichiometry.is_multimer()
+            && pvault_core::biophysics::is_extreme_ph74_isoelectric_crash(buf.active_pi)
+        {
+            AuditIssueSeverity::Warning
+        } else {
+            AuditIssueSeverity::Info
+        };
         out.emit_issue(
             AuditIssueDto::for_chain(
                 chain_id,

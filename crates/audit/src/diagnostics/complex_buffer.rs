@@ -1,9 +1,17 @@
-//! Complex Cytosolic Opposing-pI Buffer Diagnostics (`pvault_audit::diagnostics::complex_buffer`).
+//! Complex Cytosolic Co-Lysis Band-Exclusion Buffer Diagnostics
+//! (`pvault_audit::diagnostics::complex_buffer`).
 //!
-//! Evaluates pure Bjellqvist (1993) subunit `pI` compatibility strictly for
-//! `ConstructCompartmentIntent::Cytosolic` heteromers using exact integer centi-pH arithmetic
-//! (`INV-3`), retiring `IgFabCovalentTier`, unnormalized `|Z| < 1.50` / `>= 0.40 pH` conflict
-//! heuristics, split-lysis recipes, and all `Secreted` / `Membrane` / homomer buffer conflicts.
+//! Routes cytosolic heteromer buffer compatibility strictly through the canonical `pvault-core`
+//! exact centi-pH Bjellqvist band-exclusion SSOT (`evaluate_complex_colysis_bands`,
+//! `INV-W3B-BUFFER-SSOT-1`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`):
+//! - Retires the `6.50 / 8.50` opposing-pI shortcut and all unnormalized `|Z| < 1.50` heuristics.
+//! - Emits `COMPLEX_BUFFER_PH_PASS` iff zero distinct non-empty subunits crash at `pH 7.40`.
+//! - Emits `Info: COMPLEX_BUFFER_PH_CONFLICT` with a non-chelating Good's alkanesulfonate shift
+//!   directive when `>= 1` subunit crashes at `pH 7.40` and a usable (`>= 0.20 pH`) shared window
+//!   exists in `6.00..=8.50`.
+//! - Emits `Warning: COMPLEX_BUFFER_PH_CONFLICT` when `>= 1` subunit crashes at `pH 7.40` (or
+//!   carries a non-finite `active_pi`) and no `>= 0.20 pH` shared window exists across `6.00..=8.50`.
+//! - Emits nothing for `Secreted`, `Membrane`, monomers, or `Homomer`s.
 
 use super::sink::{CheckEmission, CheckEmissionInner, DiagnosticSink};
 use super::{AuditIssueCode, AuditPassCode};
@@ -11,37 +19,11 @@ use crate::ChainEvaluatedSummary;
 use crate::chain_eval::ComplexStoichiometryKind;
 use crate::dto::{AuditIssueDto, AuditIssueSeverity};
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, IsoelectricBufferAuditDto,
+    ComplexColysisBandEvaluation, ComplexSubunitPiInput, ConstructCompartmentIntent,
+    ConstructDiagnosticCategory, IsoelectricBufferAuditDto, evaluate_complex_colysis_bands,
 };
 
 const MAX_INLINE_OFFENDING_CHAIN_IDS: usize = 8;
-/// Physiological co-lysis lower bound (`pH 6.00` in exact centi-pH units).
-pub(crate) const COLYSIS_PH_MIN_X100: i32 = 600;
-/// Physiological co-lysis upper bound (`pH 8.50` in exact centi-pH units).
-pub(crate) const COLYSIS_PH_MAX_X100: i32 = 850;
-/// Acidic opposing-pI threshold (`pI < 6.50` in exact centi-pH units).
-pub(crate) const OPPOSING_PI_ACIDIC_MAX_X100: i32 = 650;
-/// Basic opposing-pI threshold (`pI > 8.50` in exact centi-pH units).
-pub(crate) const OPPOSING_PI_BASIC_MIN_X100: i32 = 850;
-/// Bjellqvist isoelectric exclusion half-width (`±0.50 pH` in exact centi-pH units).
-pub(crate) const PI_EXCLUSION_HALF_WIDTH_X100: i32 = 50;
-
-/// Closed 1-byte classification of cytosolic heteromer subunit `pI` compatibility (`INV-3`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum CytosolicHeteromerBufferOutcome {
-    /// Non-cytosolic intent (`Secreted` / `Membrane`), monomer, homomer, or `< 2` distinct finite subunits.
-    NotApplicable = 0,
-    /// Cytosolic heteromer clears opposing-pI and `[6.00, 8.50]` band-tiling checks.
-    Compatible = 1,
-    /// Cytosolic heteromer spans opposing acidic (`< 6.50`) and basic (`> 8.50`) subunit pIs.
-    ConflictOpposingPi = 2,
-    /// Cytosolic heteromer subunit `pI ± 0.50` bands tile all of `pH 6.00..=8.50` with zero positive-width window.
-    ConflictNoSharedWindow = 3,
-}
-
-const _: () = assert!(core::mem::size_of::<CytosolicHeteromerBufferOutcome>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<CytosolicHeteromerBufferOutcome>>() == 1);
 
 /// Formats offending 1-based chain IDs in deterministic ascending order (deduplicated and capped
 /// at `8` inline IDs with a `(+N more)` suffix) so complex-level diagnostics self-attribute even
@@ -71,186 +53,113 @@ pub(crate) fn format_offending_chain_ids(raw_ids: &[u32]) -> String {
     out
 }
 
-/// Quantizes a valid finite non-empty subunit `active_pi` to exact integer centi-pH (`round(pI * 100)`)
-/// identically in Rust and TypeScript (`INV-3`).
-#[inline]
-#[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "clamped physiological polypeptide pI in [0.00, 14.00] scaled by 100 fits exactly in i32 [0, 1400]"
-)]
-pub(crate) fn quantize_pi_centi_ph(audit: &IsoelectricBufferAuditDto) -> Option<i32> {
-    if audit.is_empty_slice() || !audit.active_pi.is_finite() {
-        return None;
-    }
-    let clamped = f64::from(audit.active_pi).clamp(0.0, 14.0);
-    Some((clamped * 100.0).round() as i32)
-}
-
-/// Returns `true` iff the closed integer union of `[pi_x100 - 50, pi_x100 + 50]` intervals
-/// covers the entire `[600, 850]` (`pH 6.00..=8.50`) range with zero positive-width gap (`INV-3`).
-#[must_use]
-pub(crate) fn pi_bands_cover_physiological_window(pis_x100: &[i32]) -> bool {
-    let mut bands: Vec<(i32, i32)> = pis_x100
-        .iter()
-        .filter_map(|&pi| {
-            let lo = (pi - PI_EXCLUSION_HALF_WIDTH_X100).max(COLYSIS_PH_MIN_X100);
-            let hi = (pi + PI_EXCLUSION_HALF_WIDTH_X100).min(COLYSIS_PH_MAX_X100);
-            (lo <= hi).then_some((lo, hi))
-        })
-        .collect();
-    if bands.is_empty() {
-        return false;
-    }
-    bands.sort_unstable();
-    let mut covered_hi = COLYSIS_PH_MIN_X100;
-    if bands[0].0 > COLYSIS_PH_MIN_X100 {
-        return false;
-    }
-    for (lo, hi) in bands {
-        if lo > covered_hi {
-            return false;
-        }
-        covered_hi = covered_hi.max(hi);
-        if covered_hi >= COLYSIS_PH_MAX_X100 {
-            return true;
-        }
-    }
-    covered_hi >= COLYSIS_PH_MAX_X100
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EvaluatedHeteromerBuffer {
-    pub(crate) outcome: CytosolicHeteromerBufferOutcome,
-    pub(crate) min_pi_x100: i32,
-    pub(crate) max_pi_x100: i32,
-}
-
-/// Evaluates [`CytosolicHeteromerBufferOutcome`] over distinct non-duplicate `(chain_id, buffer_audit)`
-/// pairs under exact centi-pH `INV-3` rules.
-#[must_use]
-pub(crate) fn evaluate_cytosolic_heteromer_buffer(
-    intent: ConstructCompartmentIntent,
-    stoichiometry: ComplexStoichiometryKind,
-    distinct_subunits: &[(u32, IsoelectricBufferAuditDto)],
-) -> (EvaluatedHeteromerBuffer, Vec<u32>) {
-    let na = EvaluatedHeteromerBuffer {
-        outcome: CytosolicHeteromerBufferOutcome::NotApplicable,
-        min_pi_x100: 0,
-        max_pi_x100: 0,
-    };
-    if intent != ConstructCompartmentIntent::Cytosolic
-        || stoichiometry != ComplexStoichiometryKind::Heteromer
-    {
-        return (na, Vec::new());
-    }
-    let mut pis: Vec<(u32, i32)> = Vec::with_capacity(distinct_subunits.len());
-    for &(cid, audit) in distinct_subunits {
-        if let Some(pi_x100) = quantize_pi_centi_ph(&audit) {
-            pis.push((cid, pi_x100));
-        }
-    }
-    if pis.len() < 2 {
-        return (na, Vec::new());
-    }
-    let mut min_pi = i32::MAX;
-    let mut max_pi = i32::MIN;
-    let mut pi_vals: Vec<i32> = Vec::with_capacity(pis.len());
-    for &(_, pi) in &pis {
-        min_pi = min_pi.min(pi);
-        max_pi = max_pi.max(pi);
-        pi_vals.push(pi);
-    }
-
-    if min_pi < OPPOSING_PI_ACIDIC_MAX_X100 && max_pi > OPPOSING_PI_BASIC_MIN_X100 {
-        let mut offending: Vec<u32> = pis
-            .iter()
-            .filter(|&&(_, pi)| {
-                !(OPPOSING_PI_ACIDIC_MAX_X100..=OPPOSING_PI_BASIC_MIN_X100).contains(&pi)
-            })
-            .map(|&(cid, _)| cid)
-            .collect();
-        offending.sort_unstable();
-        offending.dedup();
-        return (
-            EvaluatedHeteromerBuffer {
-                outcome: CytosolicHeteromerBufferOutcome::ConflictOpposingPi,
-                min_pi_x100: min_pi,
-                max_pi_x100: max_pi,
-            },
-            offending,
-        );
-    }
-
-    if pi_bands_cover_physiological_window(&pi_vals) {
-        let mut offending: Vec<u32> = pis.iter().map(|&(cid, _)| cid).collect();
-        offending.sort_unstable();
-        offending.dedup();
-        return (
-            EvaluatedHeteromerBuffer {
-                outcome: CytosolicHeteromerBufferOutcome::ConflictNoSharedWindow,
-                min_pi_x100: min_pi,
-                max_pi_x100: max_pi,
-            },
-            offending,
-        );
-    }
-
-    (
-        EvaluatedHeteromerBuffer {
-            outcome: CytosolicHeteromerBufferOutcome::Compatible,
-            min_pi_x100: min_pi,
-            max_pi_x100: max_pi,
-        },
-        Vec::new(),
-    )
+fn format_centi_ph(x100: i32) -> String {
+    format!("{:.2}", f64::from(x100) / 100.0)
 }
 
 fn build_cytosolic_heteromer_buffer_emission(
     intent: ConstructCompartmentIntent,
     stoichiometry: ComplexStoichiometryKind,
-    distinct_subunits: &[(u32, IsoelectricBufferAuditDto)],
+    distinct_subunits: &[ComplexSubunitPiInput],
 ) -> Option<CheckEmission> {
-    let (eval, offending_ids) =
-        evaluate_cytosolic_heteromer_buffer(intent, stoichiometry, distinct_subunits);
-    let min_pi = f64::from(eval.min_pi_x100) / 100.0;
-    let max_pi = f64::from(eval.max_pi_x100) / 100.0;
-    let id_label = format_offending_chain_ids(&offending_ids);
-    let id_clause = if id_label.is_empty() {
-        String::new()
-    } else {
-        format!(" ({id_label})")
-    };
+    if intent != ConstructCompartmentIntent::Cytosolic
+        || stoichiometry != ComplexStoichiometryKind::Heteromer
+    {
+        return None;
+    }
+    let eval = evaluate_complex_colysis_bands(distinct_subunits);
     let neutral_remediation = "Screen lysis/purification buffer pH and ionic strength (e.g., 300-500 mM NaCl + 5-10% glycerol or stabilizing additives) to minimize electrostatic precipitation during co-purification.";
-    match eval.outcome {
-        CytosolicHeteromerBufferOutcome::NotApplicable => None,
-        CytosolicHeteromerBufferOutcome::Compatible => {
-            Some(CheckEmission::pass_complex(AuditPassCode::ComplexBufferPhPass))
+    match eval {
+        ComplexColysisBandEvaluation::NotApplicable => None,
+        ComplexColysisBandEvaluation::AllSafeAtPh74 { .. } => Some(CheckEmission::pass_complex(
+            AuditPassCode::ComplexBufferPhPass,
+        )),
+        ComplexColysisBandEvaluation::ShiftRequiredJointSafeWindow {
+            window,
+            min_pi_x100,
+            max_pi_x100,
+            crashed_ph74_chain_ids,
+            ..
+        } => {
+            let id_label = format_offending_chain_ids(&crashed_ph74_chain_ids);
+            let id_clause = if id_label.is_empty() {
+                String::new()
+            } else {
+                format!(" ({id_label})")
+            };
+            let min_pi = format_centi_ph(min_pi_x100);
+            let max_pi = format_centi_ph(max_pi_x100);
+            let win_lo = format_centi_ph(window.ph_min_x100);
+            let win_hi = format_centi_ph(window.ph_max_x100);
+            let opt_ph = format_centi_ph(window.optimal_ph_x100);
+            let margin = format_centi_ph(window.min_margin_x100);
+            Some(CheckEmission::issue(
+                AuditIssueDto::for_complex(
+                    AuditIssueSeverity::Info,
+                    ConstructDiagnosticCategory::BufferAndIsoelectric,
+                    AuditIssueCode::ComplexBufferPhConflict,
+                    format!(
+                        "Standard pH 7.40 intersects the Bjellqvist isoelectric proximity zone (|pH - pI| <= 0.50) for cytosolic heteromer subunit(s){id_clause} (pI {min_pi}..{max_pi}); shared safe co-lysis window available at pH {win_lo}..={win_hi} (optimal {} pH {opt_ph}, min |pH - pI| = {margin}).",
+                        window.recommended_buffer
+                    ),
+                )
+                .with_chain_ids(crashed_ph74_chain_ids)
+                .with_remediation(format!(
+                    "Shift co-lysis/IMAC buffer away from pH 7.40 to non-chelating {} pH {opt_ph} (shared safe window pH {win_lo}..={win_hi}) with 300-500 mM NaCl + 5-10% glycerol.",
+                    window.recommended_buffer
+                )),
+            ))
         }
-        CytosolicHeteromerBufferOutcome::ConflictOpposingPi => Some(CheckEmission::issue(
-            AuditIssueDto::for_complex(
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::BufferAndIsoelectric,
-                AuditIssueCode::ComplexBufferPhConflict,
+        ComplexColysisBandEvaluation::NoJointSafeWindow {
+            widest_gap_x100,
+            min_pi_x100,
+            max_pi_x100,
+            crashed_ph74_chain_ids,
+            has_non_finite_pi,
+            ..
+        } => {
+            let offending_ids = if has_non_finite_pi {
+                crashed_ph74_chain_ids
+            } else {
+                let mut all_ids: Vec<u32> = distinct_subunits
+                    .iter()
+                    .filter(|s| !s.buffer_audit.is_empty_slice())
+                    .map(|s| s.chain_id)
+                    .filter(|&id| id >= 1)
+                    .collect();
+                all_ids.sort_unstable();
+                all_ids.dedup();
+                all_ids
+            };
+            let id_label = format_offending_chain_ids(&offending_ids);
+            let id_clause = if id_label.is_empty() {
+                String::new()
+            } else {
+                format!(" ({id_label})")
+            };
+            let message = if has_non_finite_pi {
                 format!(
-                    "Cytosolic heteromer spans opposing acidic and basic subunit isoelectric points (pI {min_pi:.2}..{max_pi:.2}{id_clause}; min pI < 6.50 and max pI > 8.50), carrying opposite net charges across physiological lysis pH 6.50..=8.50."
-                ),
-            )
-            .with_chain_ids(offending_ids)
-            .with_remediation(neutral_remediation),
-        )),
-        CytosolicHeteromerBufferOutcome::ConflictNoSharedWindow => Some(CheckEmission::issue(
-            AuditIssueDto::for_complex(
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::BufferAndIsoelectric,
-                AuditIssueCode::ComplexBufferPhConflict,
+                    "Cytosolic heteromer contains non-finite subunit isoelectric point data{id_clause}; unable to verify a shared safe co-lysis window across pH 6.00..=8.50 (|pH - pI| <= 0.50)."
+                )
+            } else {
+                let min_pi = min_pi_x100.map_or_else(|| "N/A".to_owned(), format_centi_ph);
+                let max_pi = max_pi_x100.map_or_else(|| "N/A".to_owned(), format_centi_ph);
+                let gap = format_centi_ph(widest_gap_x100);
                 format!(
-                    "Cytosolic heteromer subunit isoelectric exclusion bands (|pH - pI| < 0.50; pI {min_pi:.2}..{max_pi:.2}{id_clause}) leave no shared safe window across pH 6.00..=8.50."
-                ),
-            )
-            .with_chain_ids(offending_ids)
-            .with_remediation(neutral_remediation),
-        )),
+                    "Cytosolic heteromer subunit isoelectric exclusion bands (|pH - pI| <= 0.50; pI {min_pi}..{max_pi}{id_clause}) leave no usable >= 0.20 pH shared safe window across pH 6.00..=8.50 (widest gap {gap} pH)."
+                )
+            };
+            Some(CheckEmission::issue(
+                AuditIssueDto::for_complex(
+                    AuditIssueSeverity::Warning,
+                    ConstructDiagnosticCategory::BufferAndIsoelectric,
+                    AuditIssueCode::ComplexBufferPhConflict,
+                    message,
+                )
+                .with_chain_ids(offending_ids)
+                .with_remediation(neutral_remediation),
+            ))
+        }
     }
 }
 
@@ -277,24 +186,24 @@ fn colysis_emissions_unchanged(
 fn collect_distinct_subunit_buffers(
     summaries: &[ChainEvaluatedSummary],
     use_cropped: bool,
-) -> Vec<(u32, IsoelectricBufferAuditDto)> {
+) -> Vec<ComplexSubunitPiInput> {
     summaries
         .iter()
         .filter(|s| s.identical_to_chain_id.is_none())
         .filter_map(|s| {
-            let audit = if use_cropped {
+            let audit: IsoelectricBufferAuditDto = if use_cropped {
                 s.cropped_buffer_audit.or(s.buffer_audit)?
             } else {
                 s.buffer_audit?
             };
-            Some((s.chain_id, audit))
+            Some(ComplexSubunitPiInput::from_buffer_audit(s.chain_id, audit))
         })
         .collect()
 }
 
 /// Emits raw and post-crop complex buffer compatibility diagnostics strictly for
 /// `ConstructCompartmentIntent::Cytosolic` heteromers into write-only [`DiagnosticSink`]s
-/// (`INV-3`, `INV-AUDIT-WRITEONLY-SINK-1`).
+/// (`INV-W3B-COMPLEX-BUFFER-BANDS-2`, `INV-AUDIT-WRITEONLY-SINK-1`).
 pub(crate) fn emit_multimer_buffer_and_colysis_diagnostics(
     summaries: &[ChainEvaluatedSummary],
     stoichiometry: ComplexStoichiometryKind,

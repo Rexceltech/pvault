@@ -4305,6 +4305,7 @@ fn test_ensure_domain_table_cached_defensive_three_field_lattice_join() {
                     use_primary_3d: use_3d,
                     potts_policy: potts,
                     pass2_policy: pass2,
+                    pinned_seq_id: None,
                 },
             )
             .expect("cache");
@@ -5392,7 +5393,7 @@ fn make_ser_dominant_clade(
 fn lane1a_1_egfr_post_crop_colloidal_gate_and_coherence_rule5() {
     let sp_24 = "MRPSGTAGAALLALLAALCPASRA";
     let mature_80 = concat!(
-        "AAAIAAAVAAAAAMAAALAAEEEEEKKKKKEEEEAAAFAA",
+        "AAAIAAAVAAAAAMAAALAAEEEEEKKKKKKEEEHHHFAA",
         "GGSSVVLLAAGGSSVVLLAAGGSSVVLLAAGGSSVVLLAA",
     );
     let tm_and_tail = "IIVLLVLLVLLVLLVLLVLLIIEEEEEEEEEEEEEEEEEEEE";
@@ -5459,7 +5460,7 @@ fn lane1a_1_egfr_post_crop_colloidal_gate_and_coherence_rule5() {
     assert!(panel.iter().any(|v| v.variant_id == "wt_cropped_core"));
     for v in panel.iter().filter(|v| v.variant_id != "wt_cropped_core") {
         assert_ne!(
-            classify_buffer_zone_ph74(v.isoelectric_point, v.net_charge_ph74),
+            classify_buffer_zone_ph74(v.isoelectric_point),
             BufferZoneVerdict::IsoelectricCrash
         );
     }
@@ -5551,26 +5552,26 @@ fn lane1a_2_uncropped_baseline_split_brain_coherence() {
         ..IsoelectricBufferAuditDto::default()
     });
     chain.recommended_variants = panel;
-    assert_coherent(&make_minimal_report(vec![chain]), "Rule 5 split-brain");
+    let mut rep = make_minimal_report(vec![chain]);
+    rep.checks.chain_passed.push(ChainPassedChecksDto {
+        chain_id: 1,
+        codes: vec![AuditPassCode::BufferSolubilityPh74Pass],
+    });
+    crate::fasta_input::recompute_normalized_report_counts_and_sort(&mut rep);
+    assert_coherent(&rep, "Rule 5 split-brain");
 }
 
 #[test]
 fn lane1a_2_low_charge_strict_guard_and_cys_scrub_hard_drop() {
-    // LowNetChargeOnly strict guard + cys_scrubbed crash hard-drop
+    // Low-charge Safe baseline outside [6.90, 7.90] (retired |Z| < 1.50) + ColloidalChargeGuard
+    // crash-crossing guard + cys_scrubbed crash hard-drop
     let low_charge_seq = parse_res("HHHDGGGGGAAAAAVVVVVLLLLLIIIIIGGGGGSSSSSTTTTT");
     let lc_comp = AaComposition::from_residues(&low_charge_seq);
     let lc_pi = (lc_comp.isoelectric_point() * 100.0).round() / 100.0;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "small peptide charge fits f32"
-    )]
-    let lc_z = ((lc_comp.net_charge_at_ph_f64(7.40) as f32) * 100.0).round() / 100.0;
-    assert_eq!(
-        classify_buffer_zone_ph74(lc_pi, lc_z),
-        BufferZoneVerdict::LowNetChargeOnly
-    );
+    assert_eq!(classify_buffer_zone_ph74(lc_pi), BufferZoneVerdict::Safe);
     let mut guard = ColloidalChargeGuard::new(&low_charge_seq, 0).expect("guard");
-    assert!(!guard.try_accept_substitutions(&[(Residue::A, Residue::H)]));
+    // Adding K pushes pI into [6.90, 7.90] -> rejected; adding E moves pI away -> accepted.
+    assert!(!guard.try_accept_substitutions(&[(Residue::A, Residue::K)]));
     assert!(guard.try_accept_substitutions(&[(Residue::A, Residue::E)]));
 
     let cys_borderline =

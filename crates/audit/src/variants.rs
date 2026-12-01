@@ -189,8 +189,8 @@ fn classify_masked_slice_buffer_zone(
     residues: &[Residue],
     non_titratable_cys_masked: u16,
 ) -> BufferZoneVerdict {
-    let (pi, z74) = masked_pi_and_net_charge_ph74(residues, non_titratable_cys_masked);
-    classify_buffer_zone_ph74(pi, z74)
+    let (pi, _) = masked_pi_and_net_charge_ph74(residues, non_titratable_cys_masked);
+    classify_buffer_zone_ph74(pi)
 }
 
 /// Unified post-synthesis Rule 5 + mature-frame `BufferZoneVerdict::IsoelectricCrash` gate.
@@ -227,7 +227,7 @@ impl VariantColloidalGate {
     /// Rule 5 and Oracle #20 lockstep).
     fn accepts_mutagenic_variant(&self, entry: &SynthesizedConstructVariantDto) -> bool {
         !(self.enforce_mature_non_crash
-            && classify_buffer_zone_ph74(entry.isoelectric_point, entry.net_charge_ph74)
+            && classify_buffer_zone_ph74(entry.isoelectric_point)
                 == BufferZoneVerdict::IsoelectricCrash)
     }
 }

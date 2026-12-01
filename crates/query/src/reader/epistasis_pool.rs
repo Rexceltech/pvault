@@ -269,6 +269,10 @@ const _: () = assert!(core::mem::size_of::<Option<ExcisedHostSearchPolicy>>() ==
 pub struct PooledEpistasisParams<'a> {
     pub primary_cluster_id: Option<ClusterId>,
     pub filtered_seqs: Option<&'a RoaringBitmap>,
+    /// Optional primary-cluster member `SeqId` pinned deterministically across member selection,
+    /// multi-vault compaction, and `1,024`-row stratification when passing `filtered_seqs`
+    /// (`INV-W3B-MSA-PINNED-SEQID-5`).
+    pub pinned_seq_id: Option<SeqId>,
     pub max_clusters: usize,
     pub max_seqs_per_cluster: usize,
     pub min_centroid_pct_id: u8,
@@ -295,6 +299,7 @@ impl Default for PooledEpistasisParams<'_> {
         Self {
             primary_cluster_id: None,
             filtered_seqs: None,
+            pinned_seq_id: None,
             max_clusters: POOLED_EPISTASIS_MAX_CLUSTERS,
             max_seqs_per_cluster: POOLED_EPISTASIS_MAX_SEQS_PER_CLUSTER,
             min_centroid_pct_id: POOLED_EPISTASIS_MIN_CENTROID_PCT_ID,
@@ -306,6 +311,13 @@ impl Default for PooledEpistasisParams<'_> {
             pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
             excised_host_policy: ExcisedHostSearchPolicy::ExpandIfShallow,
         }
+    }
+}
+
+impl PooledEpistasisParams<'_> {
+    #[inline]
+    fn pinned_primary_member(&self) -> Option<(ClusterId, SeqId)> {
+        Some((self.primary_cluster_id?, self.pinned_seq_id?))
     }
 }
 
@@ -930,12 +942,25 @@ pub(crate) fn select_diverse_cluster_member_ids(
     filtered_seqs: Option<&RoaringBitmap>,
     cap: usize,
 ) -> Vec<u32> {
+    select_diverse_cluster_member_ids_with_pin(view, cluster_id, meta, filtered_seqs, None, cap)
+}
+
+fn select_diverse_cluster_member_ids_with_pin(
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    cluster_id: ClusterId,
+    meta: &pvault_core::types::RawClusterMeta,
+    filtered_seqs: Option<&RoaringBitmap>,
+    pinned_seq_id: Option<SeqId>,
+    cap: usize,
+) -> Vec<u32> {
     if cap == 0 {
         return Vec::new();
     }
     let seq_range = meta.seq_id_range();
+    let eligible_pin =
+        super::epistasis::eligible_pinned_seq_id(&seq_range, filtered_seqs, pinned_seq_id);
     let pool_cap = cap.max(512);
-    let candidates: Vec<u32> = if let Some(bm) = filtered_seqs {
+    let mut candidates: Vec<u32> = if let Some(bm) = filtered_seqs {
         let all: Vec<u32> = bm.range(seq_range).collect();
         if all.len() <= pool_cap {
             all
@@ -957,6 +982,14 @@ pub(crate) fn select_diverse_cluster_member_ids(
                 .collect()
         }
     };
+    if let Some(pin_raw) = eligible_pin
+        && !candidates.contains(&pin_raw)
+    {
+        if candidates.len() >= cap && candidates.len() >= 2 {
+            candidates.pop();
+        }
+        candidates.push(pin_raw);
+    }
     if candidates.len() <= cap {
         return candidates;
     }
@@ -964,15 +997,23 @@ pub(crate) fn select_diverse_cluster_member_ids(
     let seq_dir = view.seq_dir();
     let mut selected = Vec::with_capacity(cap);
     let mut non_centroids: Vec<(u8, u32)> = Vec::with_capacity(candidates.len());
+    let mut pinned_deferred: Option<u32> = None;
     for raw_id in candidates {
         if raw_id == meta.first_seq_id {
             selected.push(raw_id);
+        } else if eligible_pin == Some(raw_id) {
+            pinned_deferred = Some(raw_id);
         } else {
             let pct = SeqId::new(raw_id)
                 .and_then(|sid| seq_dir.member_delta_attrs(sid, cluster_id, meta.first_seq_id))
                 .map_or(100, |(_, pct_id, _)| pct_id);
             non_centroids.push((pct, raw_id));
         }
+    }
+    if let Some(pin_raw) = pinned_deferred
+        && selected.len() < cap
+    {
+        selected.push(pin_raw);
     }
     let rem = cap.saturating_sub(selected.len());
     if rem == 0 || non_centroids.is_empty() {
@@ -1252,6 +1293,9 @@ struct StratifyRowsInput<'a> {
     row_ins_events: &'a [(u16, u32)],
     reference_row: &'a [u8],
     has_pinned_row0: bool,
+    /// Optional non-centroid row index (`r < n_rows`, distinct from row `0` when `has_pinned_row0`)
+    /// preserved across compaction and `1,024`-row stratification (`INV-W3B-MSA-PINNED-SEQID-5`).
+    pinned_extra_row: Option<usize>,
     target_rows: usize,
 }
 
@@ -1259,7 +1303,8 @@ struct StratifyRowsInput<'a> {
 ///
 /// Sorts non-pinned candidate rows exclusively by intrinsic content
 /// `(quantized_p_dist_to_ref_u32, fnv1a_hash_u64, row_bytes_slice, row_ins_slice)` (zero dependence
-/// on input row index) and selects evenly strided representatives via `(s * m) / target_cands`.
+/// on input row index) and selects evenly strided representatives via `(s * m) / target_cands`,
+/// preserving row `0` (when `has_pinned_row0`) and `pinned_extra_row` within `<= target_rows`.
 fn select_stratified_row_indices(input: &StratifyRowsInput<'_>) -> Vec<usize> {
     if input.target_rows == 0 || input.n_rows == 0 {
         return Vec::new();
@@ -1268,10 +1313,17 @@ fn select_stratified_row_indices(input: &StratifyRowsInput<'_>) -> Vec<usize> {
         return (0..input.n_rows).collect();
     }
     let start_cand = usize::from(input.has_pinned_row0);
-    let target_cands = input.target_rows.saturating_sub(start_cand);
+    let extra_pin = input
+        .pinned_extra_row
+        .filter(|&r| r >= start_cand && r < input.n_rows && input.target_rows > start_cand);
+    let pinned_total = start_cand + usize::from(extra_pin.is_some());
+    let target_cands = input.target_rows.saturating_sub(pinned_total);
     let mut cands: Vec<(u32, u64, usize)> =
-        Vec::with_capacity(input.n_rows.saturating_sub(start_cand));
+        Vec::with_capacity(input.n_rows.saturating_sub(pinned_total));
     for r in start_cand..input.n_rows {
+        if extra_pin == Some(r) {
+            continue;
+        }
         let row_bytes = &input.flat_msa[r * input.l_cols..(r + 1) * input.l_cols];
         let row_ins = csr_ins_slice(input.row_ins_offsets, input.row_ins_events, r);
         let dist_q = quantized_p_dist_to_ref(row_bytes, input.reference_row);
@@ -1295,6 +1347,9 @@ fn select_stratified_row_indices(input: &StratifyRowsInput<'_>) -> Vec<usize> {
     let mut selected = Vec::with_capacity(input.target_rows);
     if input.has_pinned_row0 {
         selected.push(0);
+    }
+    if let Some(pin_r) = extra_pin {
+        selected.push(pin_r);
     }
     let m = cands.len();
     if target_cands > 0 && m > 0 {
@@ -1321,6 +1376,8 @@ struct FlatMsaBuilder {
     /// Flat 1D CSR per-row insertion events `(col_u16, total_len)` sorted ascending by `col_u16`.
     row_ins_events: Vec<(u16, u32)>,
     n_rows: usize,
+    pinned_primary_member: Option<(ClusterId, SeqId)>,
+    pinned_parent_row: Option<usize>,
 }
 
 impl FlatMsaBuilder {
@@ -1360,7 +1417,15 @@ impl FlatMsaBuilder {
             row_ins_offsets,
             row_ins_events: Vec::new(),
             n_rows: 0,
+            pinned_primary_member: None,
+            pinned_parent_row: None,
         }
+    }
+
+    #[inline]
+    fn with_pinned_primary_member(mut self, pin: Option<(ClusterId, SeqId)>) -> Self {
+        self.pinned_primary_member = pin;
+        self
     }
 
     #[inline]
@@ -1442,13 +1507,19 @@ impl FlatMsaBuilder {
             row_ins_events: &self.row_ins_events,
             reference_row,
             has_pinned_row0,
+            pinned_extra_row: self.pinned_parent_row,
             target_rows,
         });
+        let old_pin = self.pinned_parent_row;
+        let mut new_pin = None;
         let mut new_flat = Vec::with_capacity(selected.len() * self.l_cols);
         let mut new_offsets = Vec::with_capacity(selected.len() + 1);
         new_offsets.push(0u32);
         let mut new_events = Vec::with_capacity(self.row_ins_events.len());
-        for r in selected {
+        for (new_idx, r) in selected.into_iter().enumerate() {
+            if old_pin == Some(r) {
+                new_pin = Some(new_idx);
+            }
             new_flat.extend_from_slice(&self.flat_msa[r * self.l_cols..(r + 1) * self.l_cols]);
             new_events.extend_from_slice(csr_ins_slice(
                 &self.row_ins_offsets,
@@ -1461,6 +1532,7 @@ impl FlatMsaBuilder {
         self.flat_msa = new_flat;
         self.row_ins_offsets = new_offsets;
         self.row_ins_events = new_events;
+        self.pinned_parent_row = new_pin;
     }
 
     fn append_from_staged(&mut self, staged: &Self) {
@@ -1663,8 +1735,17 @@ impl FlatMsaBuilder {
         if c_len == 0 {
             return 0;
         }
-        let sampled_ids =
-            select_diverse_cluster_member_ids(&view, plan.cluster_id, &meta, filtered_seqs, quota);
+        let cluster_pin = self
+            .pinned_primary_member
+            .and_then(|(cid, sid)| (cid == plan.cluster_id).then_some(sid));
+        let sampled_ids = select_diverse_cluster_member_ids_with_pin(
+            &view,
+            plan.cluster_id,
+            &meta,
+            filtered_seqs,
+            cluster_pin,
+            quota,
+        );
         if sampled_ids.is_empty() {
             return 0;
         }
@@ -1704,9 +1785,14 @@ impl FlatMsaBuilder {
             if let Some(seq_id) = SeqId::new(raw_id)
                 && let Some((entry, role)) =
                     view.resolve_cluster_member(plan.cluster_id, &meta, seq_id)
-                && self.append_member_row(&ctx, entry, role, &mut scratch)
             {
-                added += 1;
+                let row_idx = self.n_rows;
+                if self.append_member_row(&ctx, entry, role, &mut scratch) {
+                    if cluster_pin == Some(seq_id) && row_idx > 0 {
+                        self.pinned_parent_row = Some(row_idx);
+                    }
+                    added += 1;
+                }
             }
         }
         added
@@ -1926,6 +2012,7 @@ fn finalize_pooled_profile_and_table(
             row_ins_events: &spec.builder.row_ins_events,
             reference_row: spec.stratify_ref,
             has_pinned_row0: spec.has_pinned_row0,
+            pinned_extra_row: spec.builder.pinned_parent_row,
             target_rows: MAX_EPISTASIS_SAMPLED_ROWS,
         });
         let mut packed = Vec::with_capacity(selected_rows.len() * l_cols);
@@ -2097,10 +2184,17 @@ fn materialize_pooled_msa<S: VaultStorage>(
     anchor_residues: &[Residue],
     plans: &[PooledClusterPlan],
     quota_policy: ClusterQuotaPolicy,
-    filtered_seqs: Option<&RoaringBitmap>,
+    params: &PooledEpistasisParams<'_>,
 ) -> (FlatMsaBuilder, usize) {
-    let builder = FlatMsaBuilder::new(anchor_residues.len(), quota_policy, reader.entity_kind());
-    materialize_pooled_msa_with_builder(builder, reader, anchor_residues, plans, filtered_seqs)
+    let builder = FlatMsaBuilder::new(anchor_residues.len(), quota_policy, reader.entity_kind())
+        .with_pinned_primary_member(params.pinned_primary_member());
+    materialize_pooled_msa_with_builder(
+        builder,
+        reader,
+        anchor_residues,
+        plans,
+        params.filtered_seqs,
+    )
 }
 
 fn materialize_pooled_msa_extended<S: VaultStorage>(
@@ -2108,11 +2202,18 @@ fn materialize_pooled_msa_extended<S: VaultStorage>(
     anchor_residues: &[Residue],
     plans: &[PooledClusterPlan],
     quota_policy: ClusterQuotaPolicy,
-    filtered_seqs: Option<&RoaringBitmap>,
+    params: &PooledEpistasisParams<'_>,
 ) -> (FlatMsaBuilder, usize) {
     let builder =
-        FlatMsaBuilder::new_extended(anchor_residues.len(), quota_policy, reader.entity_kind());
-    materialize_pooled_msa_with_builder(builder, reader, anchor_residues, plans, filtered_seqs)
+        FlatMsaBuilder::new_extended(anchor_residues.len(), quota_policy, reader.entity_kind())
+            .with_pinned_primary_member(params.pinned_primary_member());
+    materialize_pooled_msa_with_builder(
+        builder,
+        reader,
+        anchor_residues,
+        plans,
+        params.filtered_seqs,
+    )
 }
 
 /// Collects plans from a single auxiliary environmental vault with an independent `ClusterId`
@@ -2126,6 +2227,7 @@ fn collect_env_vault_plans<S: VaultStorage>(
     let env_params = PooledEpistasisParams {
         primary_cluster_id: None,
         filtered_seqs: None,
+        pinned_seq_id: None,
         max_clusters: params.max_clusters,
         max_seqs_per_cluster: params.max_seqs_per_cluster,
         min_centroid_pct_id: params.min_centroid_pct_id,
@@ -2362,13 +2464,8 @@ fn maybe_expand_excised_domain_hosts<S: VaultStorage>(
     );
     if added_clusters > 0 {
         let quota_policy = ClusterQuotaPolicy::from_params(params.max_seqs_per_cluster);
-        let (b_exp, c_exp) = materialize_pooled_msa(
-            reader,
-            anchor_residues,
-            &state.plans,
-            quota_policy,
-            params.filtered_seqs,
-        );
+        let (b_exp, c_exp) =
+            materialize_pooled_msa(reader, anchor_residues, &state.plans, quota_policy, params);
         state.builder = b_exp;
         state.pooled_cluster_count = c_exp;
         state.recompute_ekeberg(anchor_residues.len());
@@ -2409,13 +2506,8 @@ fn maybe_expand_with_pssm_pass2<S: VaultStorage>(
         return PoolingPassOutcome::SufficientAfterPass1 { pass1_neff };
     }
     let ext_quota = ClusterQuotaPolicy::extended_from_params(params.max_seqs_per_cluster);
-    let (b2, c2) = materialize_pooled_msa_extended(
-        reader,
-        anchor_residues,
-        &state.plans,
-        ext_quota,
-        params.filtered_seqs,
-    );
+    let (b2, c2) =
+        materialize_pooled_msa_extended(reader, anchor_residues, &state.plans, ext_quota, params);
     state.builder = b2;
     state.pooled_cluster_count = c2;
     state.recompute_ekeberg(anchor_residues.len());
@@ -2446,13 +2538,8 @@ fn maybe_topup_sparse_clade_orthologs<S: VaultStorage>(
     }
     let topup_quota =
         ClusterQuotaPolicy::sparse_clade_topup_from_params(params.max_seqs_per_cluster);
-    let (b_top, c_top) = materialize_pooled_msa_extended(
-        reader,
-        anchor_residues,
-        &state.plans,
-        topup_quota,
-        params.filtered_seqs,
-    );
+    let (b_top, c_top) =
+        materialize_pooled_msa_extended(reader, anchor_residues, &state.plans, topup_quota, params);
     if b_top.n_rows > state.builder.n_rows {
         state.builder = b_top;
         state.pooled_cluster_count = c_top;
@@ -2475,13 +2562,7 @@ fn init_pass1_sequence_pool_state<S: VaultStorage>(
             0usize,
         )
     } else {
-        materialize_pooled_msa(
-            reader,
-            anchor_residues,
-            &plans,
-            quota_policy,
-            params.filtered_seqs,
-        )
+        materialize_pooled_msa(reader, anchor_residues, &plans, quota_policy, params)
     };
     let mut state = SequencePoolState {
         seen_cids,
@@ -2986,6 +3067,8 @@ where
         row_ins_offsets: msa.row_ins_offsets,
         row_ins_events: msa.row_ins_events,
         n_rows: msa.n_rows,
+        pinned_primary_member: None,
+        pinned_parent_row: None,
     };
     let anchor_bytes = pvault_core::simd::residue_slice_as_u8(&msa.anchor_residues);
     if builder.n_rows > ext_max {
@@ -4859,5 +4942,61 @@ mod tests {
             streamed.hoisted.dms_delta_e_epistatic()
         );
         Ok(())
+    }
+
+    #[test]
+    fn flat_msa_builder_compaction_and_stratification_preserve_pinned_parent_row() {
+        let l_cols = 20usize;
+        let mut builder = FlatMsaBuilder::new_with_row_cap(
+            l_cols,
+            2_048,
+            ClusterQuotaPolicy::FixedPerCluster(2_048),
+            VaultEntityKind::FullLengthProtein,
+        );
+        let anchor = vec![0u8; l_cols];
+        builder.push_row_with_insertions(&anchor, &[]);
+        // Push 2,047 diverse rows; pin row 1,200 with a distinctive residue signature.
+        let pinned_sig: Vec<u8> = (0..l_cols)
+            .map(|c| u8::try_from((c + 11) % 20).expect("mod 20"))
+            .collect();
+        for r in 1..2_048usize {
+            let row: Vec<u8> = if r == 1_200 {
+                pinned_sig.clone()
+            } else {
+                (0..l_cols)
+                    .map(|c| u8::try_from((r + c * 3) % 20).expect("mod 20"))
+                    .collect()
+            };
+            builder.push_row_with_insertions(&row, &[]);
+        }
+        builder.pinned_parent_row = Some(1_200);
+        builder.compact_to_target_rows(&anchor, true, 1_536);
+        assert_eq!(builder.n_rows, 1_536);
+        let compacted_pin = builder
+            .pinned_parent_row
+            .expect("pinned parent row must survive compaction");
+        assert_eq!(
+            &builder.flat_msa[compacted_pin * l_cols..(compacted_pin + 1) * l_cols],
+            pinned_sig.as_slice()
+        );
+        assert_eq!(&builder.flat_msa[..l_cols], anchor.as_slice());
+
+        // Final 1,024-row stratification must preserve BOTH row 0 and compacted_pin.
+        let selected = select_stratified_row_indices(&StratifyRowsInput {
+            flat_msa: &builder.flat_msa,
+            l_cols,
+            n_rows: builder.n_rows,
+            row_ins_offsets: &builder.row_ins_offsets,
+            row_ins_events: &builder.row_ins_events,
+            reference_row: &anchor,
+            has_pinned_row0: true,
+            pinned_extra_row: builder.pinned_parent_row,
+            target_rows: MAX_EPISTASIS_SAMPLED_ROWS,
+        });
+        assert_eq!(selected.len(), MAX_EPISTASIS_SAMPLED_ROWS);
+        assert_eq!(selected[0], 0);
+        assert!(selected.contains(&compacted_pin));
+        let unique: std::collections::HashSet<usize> = selected.iter().copied().collect();
+        assert_eq!(unique.len(), MAX_EPISTASIS_SAMPLED_ROWS);
     }
 }

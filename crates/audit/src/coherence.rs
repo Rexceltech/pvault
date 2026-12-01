@@ -1,8 +1,9 @@
 //! Pure, Zero-I/O End-to-End Coherence Oracle (`pvault_audit::coherence`).
 //!
-//! Audits a finalized [`ConstructAuditReportDto`] against 15 end-to-end biological, cross-chain,
-//! variant/crop, orphan/DMS exclusivity, and wire-contract invariants without mutating state or
-//! performing I/O (`INV-W4-7`, `INV-COH-41-ORPHAN-CLUSTER-DMS-EXCLUSIVITY-1`).
+//! Audits a finalized [`ConstructAuditReportDto`] against 17 end-to-end biological, cross-chain,
+//! variant/crop, orphan/DMS exclusivity, buffer SSOT parity, and wire-contract invariants without
+//! mutating state or performing I/O (`INV-W4-7`, `INV-COH-41-ORPHAN-CLUSTER-DMS-EXCLUSIVITY-1`,
+//! `INV-W3B-BUFFER-SSOT-1`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`).
 
 use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode, canonical_f32_bits};
 use crate::dto::{
@@ -45,6 +46,8 @@ pub enum CoherenceViolationKind {
     MultimerStoichiometryOrBufferInconsistent = 39,
     PostCropParityViolation = 40,
     OrphanClusterDmsExclusivity = 41,
+    BufferAuditDiagnosticParity = 42,
+    ComplexBufferPassContradictsPh74Crash = 43,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -81,7 +84,7 @@ impl Out {
     }
 }
 
-/// Audits `report` against all 15 end-to-end coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 17 end-to-end coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     let mut out = Out::default();
@@ -99,6 +102,8 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_multimer_stoichiometry_and_buffer(report, &mut out);
     check_post_crop_parity(report, &mut out);
     check_orphan_cluster_and_dms_exclusivity(report, &mut out);
+    check_buffer_audit_diagnostic_parity(report, &mut out);
+    check_complex_buffer_pass_non_contradiction(report, &mut out);
     out.0
 }
 
@@ -197,7 +202,7 @@ fn check_synthesized_variant_induces_isoelectric_crash(
             .recommended_variants
             .iter()
             .find(|v| v.variant_id == SynthesizedVariantKind::WtCroppedCore)
-            .map(|wt| classify_buffer_zone_ph74(wt.isoelectric_point, wt.net_charge_ph74))
+            .map(|wt| classify_buffer_zone_ph74(wt.isoelectric_point))
             .or_else(|| {
                 ch.cropped_buffer_audit
                     .or(ch.buffer_audit)
@@ -208,7 +213,7 @@ fn check_synthesized_variant_induces_isoelectric_crash(
         }
         for v in &ch.recommended_variants {
             if v.variant_id != SynthesizedVariantKind::WtCroppedCore
-                && classify_buffer_zone_ph74(v.isoelectric_point, v.net_charge_ph74)
+                && classify_buffer_zone_ph74(v.isoelectric_point)
                     == BufferZoneVerdict::IsoelectricCrash
             {
                 let msg = format!(
@@ -1177,6 +1182,199 @@ fn check_orphan_cluster_and_dms_exclusivity(report: &ConstructAuditReportDto, ou
                 format!(
                     "Chain #{cid} lacks cluster & 3D template but omitted ORPHAN_UNVERIFIED_NOVEL_FOLD"
                 ),
+            );
+        }
+    }
+}
+
+#[inline]
+fn raw_chain_buffer_diag_flags(report: &ConstructAuditReportDto, cid: u32) -> (bool, bool) {
+    let has_crash = report
+        .issues
+        .iter()
+        .any(|d| d.chain_id == Some(cid) && d.code == AuditIssueCode::IsoelectricCrashPh74);
+    let has_pass =
+        report.checks.chain_passed.iter().any(|e| {
+            e.chain_id == cid && e.codes.contains(&AuditPassCode::BufferSolubilityPh74Pass)
+        });
+    (has_crash, has_pass)
+}
+
+#[inline]
+fn effective_post_crop_chain_buffer_flags(
+    report: &ConstructAuditReportDto,
+    pc: &crate::dto::PostCropDeltaDto,
+    cid: u32,
+) -> (bool, bool) {
+    let (raw_crash, raw_pass) = raw_chain_buffer_diag_flags(report, cid);
+    if !pc.evaluated_chain_ids.contains(&cid) {
+        return (raw_crash, raw_pass);
+    }
+    let post_crash = pc
+        .issues
+        .iter()
+        .any(|d| d.chain_id == Some(cid) && d.code == AuditIssueCode::IsoelectricCrashPh74);
+    let post_pass =
+        pc.checks.chain_passed.iter().any(|e| {
+            e.chain_id == cid && e.codes.contains(&AuditPassCode::BufferSolubilityPh74Pass)
+        });
+    let resolved_crash = pc
+        .resolved_codes
+        .iter()
+        .any(|e| e.chain_id == cid && e.codes.contains(&AuditIssueCode::IsoelectricCrashPh74));
+    let eff_crash = post_crash || (raw_crash && !resolved_crash && !post_pass);
+    let eff_pass = post_pass || (raw_pass && !post_crash);
+    (eff_crash, eff_pass)
+}
+
+fn check_single_slice_buffer_flag_parity(
+    cid: u32,
+    slice_label: &str,
+    buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
+    has_crash: bool,
+    has_pass: bool,
+    out: &mut Out,
+) {
+    if has_crash && has_pass {
+        out.c(
+            K::BufferAuditDiagnosticParity,
+            cid,
+            format!("Chain #{cid} {slice_label} emitted both ISOELECTRIC_CRASH_PH74 and BUFFER_SOLUBILITY_PH74_PASS"),
+        );
+        return;
+    }
+    if buf.in_precipitation_zone != has_crash || buf.in_precipitation_zone == has_pass {
+        out.c(
+            K::BufferAuditDiagnosticParity,
+            cid,
+            format!(
+                "Chain #{cid} {slice_label} in_precipitation_zone={} disagrees with crash={has_crash}/pass={has_pass}",
+                buf.in_precipitation_zone
+            ),
+        );
+    }
+}
+
+/// Rule 42 (`INV-W3B-BUFFER-SSOT-1`): `AuditDetailLevel::Summary`-safe 1:1 parity between
+/// `buffer_audit.in_precipitation_zone` (and `cropped_buffer_audit.in_precipitation_zone`),
+/// canonical `crashes_1d_at_ph74()`, and `Cytosolic` `ISOELECTRIC_CRASH_PH74` vs.
+/// `BUFFER_SOLUBILITY_PH74_PASS` across both raw and reconstructed effective `post_crop` slices.
+fn check_buffer_audit_diagnostic_parity(report: &ConstructAuditReportDto, out: &mut Out) {
+    let is_cytosolic = report.intent == ConstructCompartmentIntent::Cytosolic;
+    for ch in &report.chains {
+        if ch.identical_to_chain_id.is_some() {
+            continue;
+        }
+        let cid = ch.chain_id;
+        if let Some(buf) = ch.buffer_audit.as_ref() {
+            let expected = buf.crashes_1d_at_ph74();
+            if buf.in_precipitation_zone != expected {
+                out.c(
+                    K::BufferAuditDiagnosticParity,
+                    cid,
+                    format!(
+                        "Chain #{cid} raw in_precipitation_zone={} != crashes_1d_at_ph74()={expected}",
+                        buf.in_precipitation_zone
+                    ),
+                );
+            }
+            if is_cytosolic && !buf.is_empty_slice() {
+                let (has_crash, has_pass) = raw_chain_buffer_diag_flags(report, cid);
+                check_single_slice_buffer_flag_parity(cid, "raw", buf, has_crash, has_pass, out);
+            }
+        }
+        if let Some(cbuf) = ch.cropped_buffer_audit.as_ref() {
+            let expected = cbuf.crashes_1d_at_ph74();
+            if cbuf.in_precipitation_zone != expected {
+                out.c(
+                    K::BufferAuditDiagnosticParity,
+                    cid,
+                    format!(
+                        "Chain #{cid} cropped in_precipitation_zone={} != crashes_1d_at_ph74()={expected}",
+                        cbuf.in_precipitation_zone
+                    ),
+                );
+            }
+            if is_cytosolic
+                && !cbuf.is_empty_slice()
+                && let Some(pc) = report.post_crop.as_ref()
+                && pc.evaluated_chain_ids.contains(&cid)
+            {
+                let (eff_crash, eff_pass) = effective_post_crop_chain_buffer_flags(report, pc, cid);
+                check_single_slice_buffer_flag_parity(
+                    cid,
+                    "post_crop",
+                    cbuf,
+                    eff_crash,
+                    eff_pass,
+                    out,
+                );
+            }
+        }
+    }
+}
+
+/// Rule 43 (`INV-W3B-COMPLEX-BUFFER-BANDS-2`): `AuditDetailLevel::Summary`-safe invariant
+/// forbidding `COMPLEX_BUFFER_PH_PASS` from co-existing with any cytosolic non-duplicate subunit
+/// having `in_precipitation_zone == true` (or non-finite `active_pi`) or `ISOELECTRIC_CRASH_PH74`
+/// on either the raw or reconstructed effective `post_crop` slice.
+fn check_complex_buffer_pass_non_contradiction(report: &ConstructAuditReportDto, out: &mut Out) {
+    if report.intent != ConstructCompartmentIntent::Cytosolic {
+        return;
+    }
+    let raw_complex_pass = report
+        .checks
+        .passed
+        .contains(&AuditPassCode::ComplexBufferPhPass);
+    if raw_complex_pass {
+        for ch in &report.chains {
+            if ch.identical_to_chain_id.is_some() {
+                continue;
+            }
+            let cid = ch.chain_id;
+            let buf_crashes = ch.buffer_audit.as_ref().is_some_and(|b| {
+                !b.is_empty_slice() && (b.in_precipitation_zone || !b.active_pi.is_finite())
+            });
+            let (raw_crash, _) = raw_chain_buffer_diag_flags(report, cid);
+            if buf_crashes || raw_crash {
+                out.c(
+                    K::ComplexBufferPassContradictsPh74Crash,
+                    cid,
+                    format!("Chain #{cid} crashes at pH 7.40 while raw COMPLEX_BUFFER_PH_PASS is emitted"),
+                );
+            }
+        }
+    }
+    let Some(pc) = report.post_crop.as_ref() else {
+        return;
+    };
+    let post_complex_pass = pc
+        .checks
+        .passed
+        .contains(&AuditPassCode::ComplexBufferPhPass);
+    let post_complex_conflict = pc
+        .issues
+        .iter()
+        .any(|d| d.chain_id.is_none() && d.code == AuditIssueCode::ComplexBufferPhConflict);
+    let eff_complex_pass = post_complex_pass || (raw_complex_pass && !post_complex_conflict);
+    if !eff_complex_pass {
+        return;
+    }
+    for ch in &report.chains {
+        if ch.identical_to_chain_id.is_some() {
+            continue;
+        }
+        let cid = ch.chain_id;
+        let eff_buf = ch.cropped_buffer_audit.or(ch.buffer_audit);
+        let buf_crashes = eff_buf.as_ref().is_some_and(|b| {
+            !b.is_empty_slice() && (b.in_precipitation_zone || !b.active_pi.is_finite())
+        });
+        let (eff_crash, _) = effective_post_crop_chain_buffer_flags(report, pc, cid);
+        if buf_crashes || eff_crash {
+            out.c(
+                K::ComplexBufferPassContradictsPh74Crash,
+                cid,
+                format!("Chain #{cid} crashes at pH 7.40 while effective post_crop COMPLEX_BUFFER_PH_PASS holds"),
             );
         }
     }
