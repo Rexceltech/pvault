@@ -27,121 +27,6 @@ fn span_transition_crosses_gap(
     })
 }
 
-fn collect_modeled_ca_atoms_in_span(
-    track: crate::crop_3d::Tm3dTemplateTrack<'_>,
-    span: ConstructSpan1,
-) -> (Vec<[f32; 3]>, usize, bool) {
-    let s0 = usize::from(span.start_1based().saturating_sub(1));
-    let e0 = usize::from(span.end_1based());
-    let atoms0 = &track.p3d_ctx.atoms0;
-    let gap_runs = &track.p3d_ctx.resolved_3d.ensemble.state0.gap_runs;
-    let mut coords = Vec::new();
-    let mut prev_atom: Option<usize> = None;
-    let mut crosses_gap = false;
-    for q0 in s0..e0 {
-        if let Some(a_idx) = track.proj.construct_to_atom_usize(q0)
-            && let Some(atom) = atoms0.get(a_idx)
-            && atom.ca.iter().all(|c| c.is_finite())
-        {
-            if let Some(prev) = prev_atom
-                && span_transition_crosses_gap(prev, a_idx, gap_runs)
-            {
-                crosses_gap = true;
-            }
-            prev_atom = Some(a_idx);
-            coords.push(atom.ca);
-        }
-    }
-    let span_len = e0.saturating_sub(s0).max(1);
-    (coords, span_len, crosses_gap)
-}
-
-fn count_inter_helix_ca_contacts(a: &[[f32; 3]], b: &[[f32; 3]], cutoff_sq: f32) -> usize {
-    let mut contacts = 0usize;
-    for ca_i in a {
-        for ca_j in b {
-            let dx = ca_i[0] - ca_j[0];
-            let dy = ca_i[1] - ca_j[1];
-            let dz = ca_i[2] - ca_j[2];
-            if dx * dx + dy * dy + dz * dz <= cutoff_sq {
-                contacts += 1;
-            }
-        }
-    }
-    contacts
-}
-
-fn primary_tracks_span_as_beta_sheet_majority(
-    primary: crate::crop_3d::Tm3dTemplateTrack<'_>,
-    span: ConstructSpan1,
-    dssp_cache: &mut Option<Vec<pvault_core::types::SecondaryStructure>>,
-) -> bool {
-    let atoms0 = &primary.p3d_ctx.atoms0;
-    let states = dssp_cache.get_or_insert_with(|| {
-        let gap_runs = &primary.p3d_ctx.resolved_3d.ensemble.state0.gap_runs;
-        pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps(atoms0, None, gap_runs).states
-    });
-    let s0 = usize::from(span.start_1based().saturating_sub(1));
-    let e0 = usize::from(span.end_1based());
-    let mut modeled = 0usize;
-    let mut sheet = 0usize;
-    for q0 in s0..e0 {
-        if let Some(a_idx) = primary.proj.construct_to_atom_usize(q0)
-            && let Some(&ss) = states.get(a_idx)
-        {
-            modeled += 1;
-            if ss == pvault_core::types::SecondaryStructure::Sheet {
-                sheet += 1;
-            }
-        }
-    }
-    modeled > 0 && sheet.saturating_mul(2) >= modeled
-}
-
-/// Experimental-first dual-track AFDB rescue merger (`INV-W2A-TM-COOP-DSSP-3`): merges strictly
-/// newly rescued AFDB spans (disjoint from both `initial_tms` and `primary_spans`) when `primary`
-/// either leaves `< 50%` modeled / crosses a polymer gap, OR models `>= 50%` without β-sheet
-/// contradiction while packing (`>= 3` Cα–Cα contacts `<= 12.0 Å`) against the primary TM bundle
-/// (rescuing cryo-EM kinked `NPxxY` TM7 on `7DHI_R`).
-fn merge_afdb_rescued_spans_into_primary(
-    initial_tms: &[ConstructSpan1],
-    primary_spans: &mut Vec<pvault_core::biophysics::TopologySpanDto>,
-    afdb_spans: &[pvault_core::biophysics::TopologySpanDto],
-    primary: crate::crop_3d::Tm3dTemplateTrack<'_>,
-    rescued_spans_out: &mut Vec<ConstructSpan1>,
-) -> bool {
-    let primary_tm_coords: Vec<Vec<[f32; 3]>> = primary_spans
-        .iter()
-        .map(|s| collect_modeled_ca_atoms_in_span(primary, s.span).0)
-        .collect();
-    let mut dssp_cache = None;
-    let mut added = false;
-    for cand in afdb_spans {
-        if initial_tms.iter().any(|&init| cand.span.overlaps(init))
-            || primary_spans.iter().any(|p| cand.span.overlaps(p.span))
-        {
-            continue;
-        }
-        let (cand_coords, span_len, crosses_gap) =
-            collect_modeled_ca_atoms_in_span(primary, cand.span);
-        let sparse_or_gapped = crosses_gap || cand_coords.len().saturating_mul(2) < span_len;
-        let packs_against_bundle = !sparse_or_gapped
-            && !primary_tracks_span_as_beta_sheet_majority(primary, cand.span, &mut dssp_cache)
-            && primary_tm_coords
-                .iter()
-                .any(|other| count_inter_helix_ca_contacts(&cand_coords, other, 144.0) >= 3);
-        if sparse_or_gapped || packs_against_bundle {
-            primary_spans.push(*cand);
-            rescued_spans_out.push(cand.span);
-            added = true;
-        }
-    }
-    if added {
-        primary_spans.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
-    }
-    added
-}
-
 fn corroborate_crop_tm_spans_with_spine_3d(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
@@ -170,41 +55,21 @@ fn corroborate_crop_tm_spans_with_spine_3d(
         .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
         .map(|s| s.span)
         .collect();
-    let mut outcome = crate::crop_3d::corroborate_tm_spans_with_3d(
+    let outcome = crate::crop_3d::corroborate_tm_spans_with_cached_slabs(
         construct_slice.residues(),
         crop,
         has_signal_peptide,
+        &spine.core.membrane_slabs_3d,
         primary,
         afdb_fallback,
     );
-    let mut rescued_spans: Vec<ConstructSpan1> = outcome
+    let rescued_spans: Vec<ConstructSpan1> = outcome
         .tm_spans
         .iter()
         .map(|s| s.span)
         .filter(|&sp| !initial_tms.iter().any(|&init| sp.overlaps(init)))
         .collect();
-    let mut merged_afdb = false;
-    if let (Some(prim_track), Some(afdb_track)) = (primary, afdb_fallback)
-        && outcome.tm_spans.len() >= 2
-    {
-        let outcome_afdb = crate::crop_3d::corroborate_tm_spans_with_3d(
-            construct_slice.residues(),
-            crop,
-            has_signal_peptide,
-            Some(afdb_track),
-            None,
-        );
-        if outcome_afdb.rescued_multipass_count > 0 {
-            merged_afdb = merge_afdb_rescued_spans_into_primary(
-                &initial_tms,
-                &mut outcome.tm_spans,
-                &outcome_afdb.tm_spans,
-                prim_track,
-                &mut rescued_spans,
-            );
-        }
-    }
-    if !outcome.modified() && !merged_afdb {
+    if !outcome.modified() {
         return (false, rescued_spans);
     }
     *crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
@@ -226,31 +91,19 @@ fn corroborate_crop_tm_spans_with_spine_3d(
     (true, rescued_spans)
 }
 
-fn span_ca_end_to_end_vec_and_sq(coords: &[[f32; 3]]) -> Option<([f32; 3], f32)> {
-    let first = *coords.first()?;
-    let last = *coords.last()?;
-    let dx = last[0] - first[0];
-    let dy = last[1] - first[1];
-    let dz = last[2] - first[2];
-    Some(([dx, dy, dz], dx * dx + dy * dy + dz * dz))
+#[inline]
+fn span_ca_end_to_end_sq(coords: &[TmCoreAtom]) -> f32 {
+    let (Some(first), Some(last)) = (coords.first(), coords.last()) else {
+        return 0.0;
+    };
+    let dx = last.ca[0] - first.ca[0];
+    let dy = last.ca[1] - first.ca[1];
+    let dz = last.ca[2] - first.ca[2];
+    dx * dx + dy * dy + dz * dz
 }
 
-fn helix_axes_bilayer_aligned(v1: [f32; 3], sq1: f32, v2: [f32; 3], sq2: f32) -> bool {
-    const MIN_ABS_COS: f64 = 0.45;
-    if !sq1.is_finite() || !sq2.is_finite() || sq1 <= 0.0 || sq2 <= 0.0 {
-        return false;
-    }
-    let dot = f64::from(v1[0]) * f64::from(v2[0])
-        + f64::from(v1[1]) * f64::from(v2[1])
-        + f64::from(v1[2]) * f64::from(v2[2]);
-    dot.is_finite() && (dot * dot) >= (MIN_ABS_COS * MIN_ABS_COS) * f64::from(sq1) * f64::from(sq2)
-}
-
-/// White & Wimley (1999) / Hessa et al. (2007): hydrocarbon bilayer core (~30 Å); genuine spanning
-/// TM helices (including proline-kinked GPCR TM7 >= 22 Å) exceed `18.0 Å` end-to-end Cα span,
-/// whereas folded globular/surface hairpin loops (`< 16.0 Å`, e.g. CYP3A4 F-G loop `~11.9 Å`)
-/// physically cannot traverse the lipid bilayer.
-const MIN_BILAYER_SPAN_SQ: f32 = 18.0 * 18.0;
+/// Folded globular/surface hairpin loops (`< 16.0 Å`, e.g. CYP3A4 F-G loop `~11.9 Å`) physically
+/// cannot traverse the ~30 Å hydrocarbon bilayer core (`White & Wimley 1999`).
 const MAX_NON_SPANNING_LOOP_SQ: f32 = 16.0 * 16.0;
 const MIN_NON_SPANNING_LOOP_ATOMS: usize = 15;
 const JUXTAMEMBRANE_TIP_TRIM_AA: usize = 4;
@@ -345,30 +198,16 @@ struct TmCoreAtom {
     has_sc_dir: bool,
 }
 
-#[derive(Copy, Clone, Debug)]
-struct SpanTrackSummary {
-    ca_start: usize,
-    ca_end: usize,
-    modeled_meets_70pct: bool,
-    end_to_end_vec: [f32; 3],
-    end_to_end_sq: f32,
-    env: TmSpan3dEnvironment,
-}
-
-struct Tm3dTrackEnv {
-    span_ca_coords: Vec<[f32; 3]>,
-    span_summaries: Vec<SpanTrackSummary>,
-}
-
-/// Hoisted per-chain 3D TM slab & lipid-belt evaluation cache (`INV-TM-3D-BOUNDED-LOCAL-AABB-2`).
+/// Hoisted per-chain 3D TM slab & lipid-belt evaluation cache (`INV-TM-3D-BOUNDED-LOCAL-AABB-2`,
+/// `INV-AUDIT-3D-SLAB-SSOT-3`).
 ///
 /// Built once per chain before iterating `0..M` candidate TM spans across
 /// `filter_globular_false_tm_spans_bayesian`, `evaluate_chain_tm_loop_sidedness_posteriors`, and
 /// `refute_internal_tm_spans_by_homologs` (`0 B` / `0 ns` on 0-TM chains).
 pub(crate) struct Tm3dChainEvalCache<'a> {
     tm_spans: &'a [pvault_core::biophysics::TopologySpanDto],
-    primary_env: Option<Tm3dTrackEnv>,
-    afdb_env: Option<Tm3dTrackEnv>,
+    membrane_slabs: &'a crate::crop_3d::DualTrackMembraneSlabs3d,
+    primary_track: Option<crate::crop_3d::Tm3dTemplateTrack<'a>>,
     resolved_envs: Vec<TmSpan3dEnvironment>,
 }
 
@@ -740,25 +579,19 @@ fn evaluate_span_env_on_track(
     classify_core_lipid_belt_vs_globular_shell(tm_idx, core_atoms, structured_atoms)
 }
 
-fn build_tm_3d_track_env(
+fn evaluate_track_span_envs(
     track: crate::crop_3d::Tm3dTemplateTrack<'_>,
     residues: &[Residue],
     tm_spans: &[pvault_core::biophysics::TopologySpanDto],
-) -> Tm3dTrackEnv {
+) -> Vec<TmSpan3dEnvironment> {
     let structured_atoms = collect_structured_track_atoms(track, residues, tm_spans);
-    let mut span_ca_coords: Vec<[f32; 3]> = Vec::with_capacity(tm_spans.len().saturating_mul(24));
-    let mut span_summaries = Vec::with_capacity(tm_spans.len());
+    let mut envs = Vec::with_capacity(tm_spans.len());
     for (tm_idx, span) in tm_spans.iter().enumerate() {
         let (modeled_atoms, span_len, crosses_gap) =
             collect_span_modeled_core_atoms(track, residues, span.span);
-        let ca_start = span_ca_coords.len();
-        span_ca_coords.extend(modeled_atoms.iter().map(|a| a.ca));
-        let ca_end = span_ca_coords.len();
         let modeled_meets_70pct = modeled_atoms.len() >= 2
             && modeled_atoms.len().saturating_mul(10) >= span_len.saturating_mul(7);
-        let (end_to_end_vec, end_to_end_sq) =
-            span_ca_end_to_end_vec_and_sq(&span_ca_coords[ca_start..ca_end])
-                .unwrap_or(([0.0; 3], 0.0));
+        let end_to_end_sq = span_ca_end_to_end_sq(&modeled_atoms);
         let env = if modeled_meets_70pct {
             evaluate_span_env_on_track(
                 tm_idx,
@@ -772,19 +605,9 @@ fn build_tm_3d_track_env(
         } else {
             TmSpan3dEnvironment::Unmodeled
         };
-        span_summaries.push(SpanTrackSummary {
-            ca_start,
-            ca_end,
-            modeled_meets_70pct,
-            end_to_end_vec,
-            end_to_end_sq,
-            env,
-        });
+        envs.push(env);
     }
-    Tm3dTrackEnv {
-        span_ca_coords,
-        span_summaries,
-    }
+    envs
 }
 
 impl<'a> Tm3dChainEvalCache<'a> {
@@ -793,21 +616,21 @@ impl<'a> Tm3dChainEvalCache<'a> {
     pub(crate) fn build(
         residues: &[Residue],
         tm_spans: &'a [pvault_core::biophysics::TopologySpanDto],
-        spine: &PrecomputedChainSpine,
+        spine: &'a PrecomputedChainSpine,
     ) -> Self {
-        if tm_spans.is_empty() || residues.is_empty() {
-            return Self {
-                tm_spans,
-                primary_env: None,
-                afdb_env: None,
-                resolved_envs: vec![TmSpan3dEnvironment::Unmodeled; tm_spans.len()],
-            };
-        }
         let primary = spine
             .pre_resolved_3d
             .as_deref()
             .zip(spine.core.projection.as_ref())
             .map(|(p3d_ctx, proj)| crate::crop_3d::Tm3dTemplateTrack { p3d_ctx, proj });
+        if tm_spans.is_empty() || residues.is_empty() {
+            return Self {
+                tm_spans,
+                membrane_slabs: &spine.core.membrane_slabs_3d,
+                primary_track: primary,
+                resolved_envs: vec![TmSpan3dEnvironment::Unmodeled; tm_spans.len()],
+            };
+        }
         let afdb =
             spine
                 .core
@@ -817,16 +640,16 @@ impl<'a> Tm3dChainEvalCache<'a> {
                     p3d_ctx: t.p3d.as_ref(),
                     proj: &t.projection,
                 });
-        let primary_env = primary.map(|t| build_tm_3d_track_env(t, residues, tm_spans));
-        let afdb_env = afdb.map(|t| build_tm_3d_track_env(t, residues, tm_spans));
+        let primary_envs = primary.map(|t| evaluate_track_span_envs(t, residues, tm_spans));
+        let afdb_envs = afdb.map(|t| evaluate_track_span_envs(t, residues, tm_spans));
         let mut resolved_envs = Vec::with_capacity(tm_spans.len());
         for i in 0..tm_spans.len() {
-            let p_env = primary_env
+            let p_env = primary_envs
                 .as_ref()
-                .map_or(TmSpan3dEnvironment::Unmodeled, |e| e.span_summaries[i].env);
-            let a_env = afdb_env
+                .map_or(TmSpan3dEnvironment::Unmodeled, |e| e[i]);
+            let a_env = afdb_envs
                 .as_ref()
-                .map_or(TmSpan3dEnvironment::Unmodeled, |e| e.span_summaries[i].env);
+                .map_or(TmSpan3dEnvironment::Unmodeled, |e| e[i]);
             let resolved = if p_env.is_definitive() {
                 p_env
             } else if a_env.is_definitive() {
@@ -840,8 +663,8 @@ impl<'a> Tm3dChainEvalCache<'a> {
         }
         Self {
             tm_spans,
-            primary_env,
-            afdb_env,
+            membrane_slabs: &spine.core.membrane_slabs_3d,
+            primary_track: primary,
             resolved_envs,
         }
     }
@@ -852,42 +675,6 @@ impl<'a> Tm3dChainEvalCache<'a> {
             .get(tm_idx)
             .copied()
             .unwrap_or(TmSpan3dEnvironment::Unmodeled)
-    }
-
-    fn has_bilayer_bundle_partner_on_track(&self, env: &Tm3dTrackEnv, tm_idx: usize) -> bool {
-        let sum_i = env.span_summaries[tm_idx];
-        if !sum_i.modeled_meets_70pct
-            || !sum_i.end_to_end_sq.is_finite()
-            || sum_i.end_to_end_sq < MIN_BILAYER_SPAN_SQ
-        {
-            return false;
-        }
-        let coords_i = &env.span_ca_coords[sum_i.ca_start..sum_i.ca_end];
-        for (j, &sum_j) in env.span_summaries.iter().enumerate() {
-            if j == tm_idx || self.resolved_env(j).blocks_bundle_corroboration() {
-                continue;
-            }
-            if !sum_j.modeled_meets_70pct
-                || !sum_j.end_to_end_sq.is_finite()
-                || sum_j.end_to_end_sq < MIN_BILAYER_SPAN_SQ
-            {
-                continue;
-            }
-            if helix_axes_bilayer_aligned(
-                sum_i.end_to_end_vec,
-                sum_i.end_to_end_sq,
-                sum_j.end_to_end_vec,
-                sum_j.end_to_end_sq,
-            ) && count_inter_helix_ca_contacts(
-                coords_i,
-                &env.span_ca_coords[sum_j.ca_start..sum_j.ca_end],
-                196.0,
-            ) >= 3
-            {
-                return true;
-            }
-        }
-        false
     }
 }
 
@@ -902,25 +689,26 @@ pub(crate) fn classify_tm_helix_3d_slab_evidence(
     if env_i == TmSpan3dEnvironment::NonSpanningLoop {
         return Tm3dSlabEvidence::DisprovedSolubleNonSlab;
     }
-    if env_i.blocks_bundle_corroboration() {
-        return Tm3dSlabEvidence::Unmodeled;
-    }
     let Some(span_i) = cache.tm_spans.get(tm_idx) else {
         return Tm3dSlabEvidence::Unmodeled;
     };
+    if cache
+        .membrane_slabs
+        .span_contradicted_by_beta_barrel(span_i.span)
+    {
+        return Tm3dSlabEvidence::DisprovedSolubleNonSlab;
+    }
+    if env_i.blocks_bundle_corroboration() {
+        return Tm3dSlabEvidence::Unmodeled;
+    }
     if rescued_spans.iter().any(|&r| span_i.span.overlaps(r)) {
         return Tm3dSlabEvidence::CorroboratedByBundleSlab;
     }
-    if cache.tm_spans.len() < 2 {
-        return Tm3dSlabEvidence::Unmodeled;
-    }
-    for track_env in [cache.primary_env.as_ref(), cache.afdb_env.as_ref()]
-        .into_iter()
-        .flatten()
+    if cache
+        .membrane_slabs
+        .span_corroborated_by_alpha_slab(span_i.span, cache.primary_track)
     {
-        if cache.has_bilayer_bundle_partner_on_track(track_env, tm_idx) {
-            return Tm3dSlabEvidence::CorroboratedByBundleSlab;
-        }
+        return Tm3dSlabEvidence::CorroboratedByBundleSlab;
     }
     Tm3dSlabEvidence::Unmodeled
 }
@@ -1453,19 +1241,25 @@ mod commit6_bayesian_tm_tests {
 
     #[test]
     fn bilayer_span_geometry_distinguishes_tm_helix_from_surface_hairpin() {
-        // Straight 28.5 A TM helix along Z vs 11.5 A folded surface U-turn loop (CYP3A4 F-G loop)
-        let straight_tm = [[0.0_f32, 0.0, 0.0], [0.0, 0.0, 14.25], [0.0, 0.0, 28.5]];
-        let antiparallel_tm = [[8.0_f32, 0.0, 28.0], [8.0, 0.0, 14.0], [8.0, 0.0, 0.0]];
-        let surface_loop = [[0.0_f32, 0.0, 0.0], [6.0, 4.0, 8.0], [11.5, 0.0, 0.0]];
-
-        let (v1, sq1) = span_ca_end_to_end_vec_and_sq(&straight_tm).expect("v1");
-        let (v2, sq2) = span_ca_end_to_end_vec_and_sq(&antiparallel_tm).expect("v2");
-        let (_v3, sq3) = span_ca_end_to_end_vec_and_sq(&surface_loop).expect("v3");
-
-        assert!(sq1 >= 18.0 * 18.0);
-        assert!(sq2 >= 18.0 * 18.0);
-        assert!(sq3 < 16.0 * 16.0);
-        assert!(helix_axes_bilayer_aligned(v1, sq1, v2, sq2));
+        let mk_atom = |ca: [f32; 3]| TmCoreAtom {
+            q0: 0,
+            ca,
+            sc_dir: [0.0; 3],
+            kd_tenths: 0,
+            has_sc_dir: false,
+        };
+        let straight_tm = [
+            mk_atom([0.0, 0.0, 0.0]),
+            mk_atom([0.0, 0.0, 14.25]),
+            mk_atom([0.0, 0.0, 28.5]),
+        ];
+        let surface_loop = [
+            mk_atom([0.0, 0.0, 0.0]),
+            mk_atom([6.0, 4.0, 8.0]),
+            mk_atom([11.5, 0.0, 0.0]),
+        ];
+        assert!(span_ca_end_to_end_sq(&straight_tm) >= MAX_NON_SPANNING_LOOP_SQ);
+        assert!(span_ca_end_to_end_sq(&surface_loop) < MAX_NON_SPANNING_LOOP_SQ);
     }
 
     #[test]
@@ -1643,30 +1437,67 @@ mod commit6_bayesian_tm_tests {
     }
 
     #[test]
-    fn helix_axes_bilayer_aligned_rejects_f32_squaring_overflow_and_inf_norms() {
-        // Orthogonal-ish large finite vectors (`~2e10 A`, |cos theta| ~ 0.0995 << 0.45):
-        // sq1, sq2, and dot are all finite f32s, yet `dot * dot` overflows f32::MAX (~3.4e38).
-        // Evaluating in f64 MUST return false (never Inf >= Inf == true).
-        let v1 = [2.0e10_f32, 0.0, 0.0];
-        let v2 = [2.0e9_f32, 2.0e10_f32, 0.0];
-        let sq1 = v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2];
-        let sq2 = v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2];
-        assert!(sq1.is_finite() && sq2.is_finite());
-        assert!(
-            !helix_axes_bilayer_aligned(v1, sq1, v2, sq2),
-            "Large finite orthogonal vectors must not overflow f32 into false alignment"
+    fn cached_slab_ssot_corroborates_alpha_and_disproves_beta_barrel_collision() {
+        use crate::crop_3d::{
+            DualTrackMembraneSlabs3d, ProjectedMembraneSlab3d, ProjectedSlabSpan,
+        };
+        use pvault_3d::MembraneSlabClass;
+
+        let seq = vec![Residue::A; 160];
+        let tms = [mk_tm(20, 42, 1.8), mk_tm(90, 112, 1.5)];
+
+        let mut alpha_spine = PrecomputedChainSpine::empty_short_circuit(seq.len());
+        alpha_spine.core.membrane_slabs_3d = DualTrackMembraneSlabs3d {
+            primary: Some(ProjectedMembraneSlab3d {
+                class: MembraneSlabClass::AlphaTm,
+                spans: vec![ProjectedSlabSpan {
+                    span: ConstructSpan1::from_raw_1based(21, 41).expect("s"),
+                    tilt_deg: 12.0,
+                    has_internal_polymer_gap: false,
+                }],
+            }),
+            afdb: None,
+            has_omp_beta_barrel_3d: false,
+        };
+        let alpha_cache = Tm3dChainEvalCache::build(&seq, &tms, &alpha_spine);
+        assert_eq!(
+            classify_tm_helix_3d_slab_evidence(0, &[], &alpha_cache),
+            Tm3dSlabEvidence::CorroboratedByBundleSlab
+        );
+        assert_eq!(
+            classify_tm_helix_3d_slab_evidence(1, &[], &alpha_cache),
+            Tm3dSlabEvidence::Unmodeled
         );
 
-        // Parallel large finite vectors (`~2e10 A`, |cos theta| == 1.0) still align cleanly in f64.
-        let v3 = [2.0e10_f32, 0.0, 0.0];
-        assert!(helix_axes_bilayer_aligned(v1, sq1, v3, sq1));
-
-        // Infinite squared norms (`1e20 A` coordinates) fail closed cleanly.
-        let v_inf = [1.0e20_f32, 0.0, 0.0];
-        let sq_inf = v_inf[0] * v_inf[0];
-        assert!(!sq_inf.is_finite());
-        assert!(!helix_axes_bilayer_aligned(v_inf, sq_inf, v_inf, sq_inf));
-        assert!(!helix_axes_bilayer_aligned(v1, f32::NAN, v3, sq1));
+        let mut beta_spine = PrecomputedChainSpine::empty_short_circuit(seq.len());
+        beta_spine.core.membrane_slabs_3d = DualTrackMembraneSlabs3d {
+            primary: Some(ProjectedMembraneSlab3d {
+                class: MembraneSlabClass::BetaOmp,
+                spans: vec![
+                    ProjectedSlabSpan {
+                        span: ConstructSpan1::from_raw_1based(18, 30).expect("s1"),
+                        tilt_deg: 32.0,
+                        has_internal_polymer_gap: false,
+                    },
+                    ProjectedSlabSpan {
+                        span: ConstructSpan1::from_raw_1based(110, 125).expect("s2"),
+                        tilt_deg: 32.0,
+                        has_internal_polymer_gap: false,
+                    },
+                ],
+            }),
+            afdb: None,
+            has_omp_beta_barrel_3d: true,
+        };
+        let beta_cache = Tm3dChainEvalCache::build(&seq, &tms, &beta_spine);
+        assert_eq!(
+            classify_tm_helix_3d_slab_evidence(0, &[], &beta_cache),
+            Tm3dSlabEvidence::DisprovedSolubleNonSlab
+        );
+        assert_eq!(
+            classify_tm_helix_3d_slab_evidence(1, &[], &beta_cache),
+            Tm3dSlabEvidence::DisprovedSolubleNonSlab
+        );
     }
 
     #[test]

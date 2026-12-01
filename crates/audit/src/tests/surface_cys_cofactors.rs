@@ -4540,8 +4540,16 @@ fn pr4_req2_per_span_3d_burial_refutes_two_tm_soluble_core_and_protects_bundle_a
         usize::from(raw_tms[1].span.start_1based() - 1),
         usize::from(raw_tms[1].span.end_1based()),
     );
+    let empty_slabs = crate::crop_3d::DualTrackMembraneSlabs3d::default();
     let run = |atoms: &[BackboneResidueAtoms], sp: SignalPeptideOverride| {
-        let (crop, out) = build_spine_crop_with_3d_tm_guard(poly, &[], (atoms, &[]), &proj, sp);
+        let (crop, out) = build_spine_crop_with_3d_tm_guard(
+            poly,
+            &[],
+            (atoms, &[]),
+            &proj,
+            (&empty_slabs, None),
+            sp,
+        );
         (
             out,
             crop.topology_spans

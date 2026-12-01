@@ -16,8 +16,8 @@ use core::fmt;
 use pvault_core::types::Residue;
 
 pub use crate::mpnn::features::{
-    PreparedBackboneFeatures, build_atom_membrane_labels, dauparas_virtual_cb,
-    prepare_backbone_features,
+    PreparedBackboneFeatures, build_atom_membrane_labels, build_atom_membrane_labels_from_slab,
+    dauparas_virtual_cb, prepare_backbone_features,
 };
 pub use crate::mpnn::format::{
     AlignedWeightsBuf, DecLayerWeights, EncLayerWeights, LayerNormWeights, LinearWeights,

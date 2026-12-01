@@ -8,6 +8,7 @@ pub mod export;
 pub mod hse;
 pub mod indel_3d;
 pub mod math;
+pub mod membrane_slab;
 pub mod metrics;
 pub mod morph;
 pub mod mpnn;
@@ -78,6 +79,10 @@ pub use crate::indel_3d::{
     BaseIndel3dAtomGeom, Indel3dProfileInput, build_base_indel_3d_geom, build_indel_3d_atom_sites,
     compute_mpnn_site_info_unit, finalize_indel_3d_atom_sites,
 };
+pub use crate::membrane_slab::{
+    MEMBRANE_SLAB_INTERFACE_PAD_A, MembraneSlabClass, MembraneSlabInput, MembraneSlabResult,
+    MembraneSlabSpan, detect_membrane_slab,
+};
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,
     compute_ca_lddt, compute_kabsch_tm_score,
@@ -92,8 +97,8 @@ pub use crate::mpnn::{
     MpnnSequenceInput, MpnnTiedDdgOutput, MpnnToken, MpnnUnconditionalOutput,
     MpnnWeightedCheckpoint, MpnnWeightsProof, MpnnWeightsView, PVMPNN_ALIGN, PVMPNN_HEADER_BYTES,
     PVMPNN_MAGIC, PVMPNN_VERSION, PreparedBackboneFeatures, RawMpnnHeader,
-    build_atom_membrane_labels, combine_tied_ddg_outputs, encode_backbone,
-    encode_backbone_from_prepared, encode_backbone_with_scratch, forward_causal,
+    build_atom_membrane_labels, build_atom_membrane_labels_from_slab, combine_tied_ddg_outputs,
+    encode_backbone, encode_backbone_from_prepared, encode_backbone_with_scratch, forward_causal,
     forward_causal_from_encoded, prepare_backbone_features, score_sequence_causal_multi_order,
     score_sequence_causal_multi_order_from_encoded, score_single_mutants_tied_ddg,
     score_single_mutants_tied_ddg_ensemble, score_single_mutants_tied_ddg_from_encoded,

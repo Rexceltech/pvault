@@ -7,7 +7,8 @@
 //! 4. `ConstellationSpec` active-site distance bounds and match evaluations.
 
 use crate::constellation::{ConstellationSpec, MAX_CONSTELLATION_DIST_ANGSTROM};
-use crate::hse::compute_spatial_conservation_hse_and_sap;
+use crate::hse::{PerResidue3dQuality, compute_spatial_conservation_hse_and_sap};
+use crate::membrane_slab::{MembraneSlabClass, MembraneSlabInput, detect_membrane_slab};
 use crate::metrics::{LddtInclusionRadius, compute_ca_lddt, compute_kabsch_tm_score};
 use crate::nerf::{
     AnchoredTorsionFrame, BackboneResidueAtoms, compute_backbone_rmsd, dist,
@@ -413,5 +414,169 @@ proptest! {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prop_se3_invariance_membrane_slab_alpha_and_beta(
+        (rot, trans) in arb_so3_se3(),
+    ) {
+        use core::f32::consts::PI;
+        use pvault_core::types::SecondaryStructure;
+
+        // 1) Synthetic 4-helix α-TM bundle along Z
+        let tm_seq: Vec<Residue> = "WLLIVLAIVFGLVITAIAVLLY"
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("res"))
+            .collect();
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); tm_seq.len()];
+        let base_helix = synthesize_ideal_backbone(&tm_seq, &angles);
+        let h_first = base_helix[0].ca;
+        let h_last = base_helix[base_helix.len() - 1].ca;
+        let h_axis = [
+            f64::from(h_last[0] - h_first[0]),
+            f64::from(h_last[1] - h_first[1]),
+            f64::from(h_last[2] - h_first[2]),
+        ];
+        let h_norm = (h_axis[0] * h_axis[0] + h_axis[1] * h_axis[1] + h_axis[2] * h_axis[2]).sqrt();
+        let u = [h_axis[0] / h_norm, h_axis[1] / h_norm, h_axis[2] / h_norm];
+        let ref_ax = if u[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let c1 = [
+            u[1] * ref_ax[2] - u[2] * ref_ax[1],
+            u[2] * ref_ax[0] - u[0] * ref_ax[2],
+            u[0] * ref_ax[1] - u[1] * ref_ax[0],
+        ];
+        let c1n = (c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]).sqrt();
+        let u1 = [c1[0] / c1n, c1[1] / c1n, c1[2] / c1n];
+        let u2 = [
+            u[1] * u1[2] - u[2] * u1[1],
+            u[2] * u1[0] - u[0] * u1[2],
+            u[0] * u1[1] - u[1] * u1[0],
+        ];
+        let mut alpha_seq = Vec::new();
+        let mut alpha_atoms = Vec::new();
+        for h in 0..4usize {
+            #[expect(clippy::cast_precision_loss, reason = "h < 4 exact in f32")]
+            let ang = (h as f32) * (PI * 0.5);
+            let ox = 9.0 * ang.cos();
+            let oy = 9.0 * ang.sin();
+            let sign = if h % 2 == 0 { 1.0_f64 } else { -1.0_f64 };
+            let oz = if h % 2 == 0 { -16.0_f64 } else { 16.0_f64 };
+            let map_pt = |p: [f32; 3]| -> [f32; 3] {
+                let d = [
+                    f64::from(p[0] - h_first[0]),
+                    f64::from(p[1] - h_first[1]),
+                    f64::from(p[2] - h_first[2]),
+                ];
+                let a = d[0] * u[0] + d[1] * u[1] + d[2] * u[2];
+                let b = d[0] * u1[0] + d[1] * u1[1] + d[2] * u1[2];
+                let c = d[0] * u2[0] + d[1] * u2[1] + d[2] * u2[2];
+                #[expect(clippy::cast_possible_truncation, reason = "bounded synthetic coords")]
+                [
+                    (f64::from(ox) + b) as f32,
+                    (f64::from(oy) + c) as f32,
+                    (oz + sign * a) as f32,
+                ]
+            };
+            alpha_seq.extend_from_slice(&tm_seq);
+            for a in &base_helix {
+                alpha_atoms.push(BackboneResidueAtoms {
+                    n: map_pt(a.n),
+                    ca: map_pt(a.ca),
+                    c: map_pt(a.c),
+                    o: map_pt(a.o),
+                    cb: map_pt(a.cb),
+                });
+            }
+        }
+        let alpha_xform = transform_atoms(&alpha_atoms, &rot, trans);
+        let r_orig = detect_membrane_slab(&MembraneSlabInput::new(
+            &alpha_atoms,
+            &alpha_seq,
+            &[],
+            PerResidue3dQuality::Unannotated,
+        ));
+        let r_xform = detect_membrane_slab(&MembraneSlabInput::new(
+            &alpha_xform,
+            &alpha_seq,
+            &[],
+            PerResidue3dQuality::Unannotated,
+        ));
+        prop_assert_eq!(r_orig.class, MembraneSlabClass::AlphaTm);
+        prop_assert_eq!(r_xform.class, r_orig.class);
+        prop_assert_eq!(r_xform.spans.len(), r_orig.spans.len());
+        let rot_n = [
+            rot[0][0] * r_orig.normal[0] + rot[0][1] * r_orig.normal[1] + rot[0][2] * r_orig.normal[2],
+            rot[1][0] * r_orig.normal[0] + rot[1][1] * r_orig.normal[1] + rot[1][2] * r_orig.normal[2],
+            rot[2][0] * r_orig.normal[0] + rot[2][1] * r_orig.normal[1] + rot[2][2] * r_orig.normal[2],
+        ];
+        let align_cos = (rot_n[0] * r_xform.normal[0] + rot_n[1] * r_xform.normal[1] + rot_n[2] * r_xform.normal[2]).abs();
+        prop_assert!(
+            align_cos > 0.99,
+            "AlphaTm normal drifted under SE(3): cos={align_cos}"
+        );
+
+        // 2) Synthetic 8-stranded inside-out β-barrel OMP
+        let mut beta_seq = Vec::new();
+        let mut beta_atoms = Vec::new();
+        let mut beta_ss = Vec::new();
+        for s in 0..8usize {
+            #[expect(clippy::cast_precision_loss, reason = "s < 8 exact in f32")]
+            let theta = (s as f32) * (PI / 4.0);
+            let up = s % 2 == 0;
+            for k in 0..10usize {
+                #[expect(clippy::cast_precision_loss, reason = "k < 10 exact in f32")]
+                let frac = (k as f32) / 9.0;
+                let z = if up { -14.0 + frac * 28.0 } else { 14.0 - frac * 28.0 };
+                let phi = theta + (z / 28.0) * 0.35;
+                let x = 8.0 * phi.cos();
+                let y = 8.0 * phi.sin();
+                let outward = k % 2 == 0;
+                let r_sign = if outward { 1.0_f32 } else { -1.0_f32 };
+                let dz = if up { 1.2_f32 } else { -1.2_f32 };
+                beta_seq.push(if outward {
+                    if k == 0 || k == 9 { Residue::W } else { Residue::L }
+                } else {
+                    Residue::D
+                });
+                beta_atoms.push(BackboneResidueAtoms {
+                    n: [x, y, z - dz],
+                    ca: [x, y, z],
+                    c: [x, y, z + dz],
+                    o: [x + 0.8 * phi.sin(), y - 0.8 * phi.cos(), z + dz],
+                    cb: [x + r_sign * 1.5 * phi.cos(), y + r_sign * 1.5 * phi.sin(), z],
+                });
+                beta_ss.push(SecondaryStructure::Sheet);
+            }
+            beta_seq.push(Residue::G);
+            let zl = if up { 18.0_f32 } else { -18.0_f32 };
+            beta_atoms.push(BackboneResidueAtoms {
+                n: [8.0 * theta.cos(), 8.0 * theta.sin(), zl - 0.5],
+                ca: [8.0 * theta.cos(), 8.0 * theta.sin(), zl],
+                c: [8.0 * theta.cos(), 8.0 * theta.sin(), zl + 0.5],
+                o: [8.0 * theta.cos() + 1.0, 8.0 * theta.sin(), zl + 0.5],
+                cb: [8.0 * theta.cos(), 8.0 * theta.sin(), zl],
+            });
+            beta_ss.push(SecondaryStructure::Loop);
+        }
+        let beta_xform = transform_atoms(&beta_atoms, &rot, trans);
+        let mut b_in1 = MembraneSlabInput::new(&beta_atoms, &beta_seq, &[], PerResidue3dQuality::Unannotated);
+        b_in1.dssp_states = Some(&beta_ss);
+        let mut b_in2 = MembraneSlabInput::new(&beta_xform, &beta_seq, &[], PerResidue3dQuality::Unannotated);
+        b_in2.dssp_states = Some(&beta_ss);
+        let b_orig = detect_membrane_slab(&b_in1);
+        let b_xform = detect_membrane_slab(&b_in2);
+        prop_assert_eq!(b_orig.class, MembraneSlabClass::BetaOmp);
+        prop_assert_eq!(b_xform.class, b_orig.class);
+        prop_assert_eq!(b_xform.spans.len(), b_orig.spans.len());
+        let b_rot_n = [
+            rot[0][0] * b_orig.normal[0] + rot[0][1] * b_orig.normal[1] + rot[0][2] * b_orig.normal[2],
+            rot[1][0] * b_orig.normal[0] + rot[1][1] * b_orig.normal[1] + rot[1][2] * b_orig.normal[2],
+            rot[2][0] * b_orig.normal[0] + rot[2][1] * b_orig.normal[1] + rot[2][2] * b_orig.normal[2],
+        ];
+        let b_cos = (b_rot_n[0] * b_xform.normal[0] + b_rot_n[1] * b_xform.normal[1] + b_rot_n[2] * b_xform.normal[2]).abs();
+        prop_assert!(
+            b_cos > 0.99,
+            "BetaOmp normal drifted under SE(3): cos={b_cos}"
+        );
     }
 }

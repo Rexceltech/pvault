@@ -361,13 +361,15 @@ const SP2_LIPOBOX_WIN_START0: usize = 11;
 const SP2_LIPOBOX_WIN_END0_EXCL: usize = 35;
 
 /// Cohesive cargo-frame input descriptor for [`ChainTopologyClass::classify`]
-/// (`INV-OMP-LIPOPROTEIN-EXCLUSION-3`, `INV-W2A-THREE-PHASE-BIFURCATION-2`).
+/// (`INV-OMP-LIPOPROTEIN-EXCLUSION-3`, `INV-W2A-THREE-PHASE-BIFURCATION-2`,
+/// `INV-AUDIT-3D-SLAB-SSOT-3`).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ChainTopologyClassifyInput<'a> {
     pub(crate) tm_helices: u8,
     pub(crate) coiled_coils: u8,
     pub(crate) residues: &'a [Residue],
     pub(crate) has_omp_beta_barrel_pdom: bool,
+    pub(crate) has_omp_beta_barrel_3d: bool,
     pub(crate) compartment_flags: CompartmentHintFlags,
 }
 
@@ -412,12 +414,14 @@ impl ChainTopologyClass {
     /// `INV-OMP-LIPOPROTEIN-EXCLUSION-3`, `INV-AUDIT-STAGE-SSOT-2`).
     #[must_use]
     pub(crate) fn classify(input: &ChainTopologyClassifyInput<'_>) -> Self {
-        let is_short_om_lipoprotein = !input.has_omp_beta_barrel_pdom
+        let has_confirmed_omp_barrel =
+            input.has_omp_beta_barrel_pdom || input.has_omp_beta_barrel_3d;
+        let is_short_om_lipoprotein = !has_confirmed_omp_barrel
             && !input.residues.is_empty()
             && input.residues.len() < SHORT_OM_LIPOPROTEIN_MAX_LEN
             && (input.coiled_coils > 0 || has_sp2_lipobox_in_n_term_window(input.residues));
         if input.tm_helices == 0
-            && (input.has_omp_beta_barrel_pdom
+            && (has_confirmed_omp_barrel
                 || (!is_short_om_lipoprotein && input.compartment_flags.has_outer_membrane()))
         {
             Self::OuterMembraneBetaBarrel

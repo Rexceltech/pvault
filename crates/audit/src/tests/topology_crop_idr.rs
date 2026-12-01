@@ -2265,6 +2265,22 @@ fn spine_with_primary_and_afdb(
             projection: proj,
         });
     }
+    let prim_tm = spine
+        .pre_resolved_3d
+        .as_deref()
+        .zip(spine.core.projection.as_ref())
+        .map(|(p3d_ctx, proj)| (Tm3dTemplateTrack { p3d_ctx, proj }, None));
+    let afdb_tm = spine.core.afdb_disorder_track.as_ref().map(|t| {
+        (
+            Tm3dTemplateTrack {
+                p3d_ctx: t.p3d.as_ref(),
+                proj: &t.projection,
+            },
+            None,
+        )
+    });
+    spine.core.membrane_slabs_3d =
+        crate::crop_3d::DualTrackMembraneSlabs3d::build(prim_tm, afdb_tm);
     spine
 }
 
@@ -2468,8 +2484,10 @@ fn build_exposed_2tm_channel_fixture() -> (Vec<Residue>, Vec<BackboneResidueAtom
             );
         }
     }
-    place_helix(&mut atoms, 80, 21, 0.0, 0.0, 0.0, 1.5);
-    place_helix(&mut atoms, 130, 21, 9.0, 0.0, 30.0, -1.5);
+    let tm1_h = make_oriented_helix(21, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let tm2_h = make_oriented_helix(21, [9.0, 0.0, 30.0], [0.0, 0.0, -1.0]);
+    atoms[80..101].copy_from_slice(&tm1_h);
+    atoms[130..151].copy_from_slice(&tm2_h);
     (seq, atoms)
 }
 
@@ -2631,6 +2649,7 @@ fn wave2_pr5_lpp_lipobox_and_coiled_coil_excluded_from_omp_beta_barrel_while_omp
             coiled_coils: cc,
             residues: res,
             has_omp_beta_barrel_pdom: pdom,
+            has_omp_beta_barrel_3d: false,
             compartment_flags: om_flags,
         })
     };
@@ -5016,4 +5035,204 @@ fn s3b_domak_long_coil_connector_and_multimer_0_disulfide_abstention() {
         true,
     );
     assert_eq!(cpos(1).get(), 1);
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "synthetic 12-strand beta-barrel indices <= 250 fit losslessly in f32"
+)]
+fn build_synthetic_omp_beta_barrel_3d() -> (Vec<Residue>, Vec<BackboneResidueAtoms>, usize) {
+    let n_strands = 12usize;
+    let strand_len = 12usize;
+    let loop_len = 4usize;
+    let radius = 12.0_f32;
+    let mut seq = Vec::new();
+    let mut atoms = Vec::new();
+    let mut first_loop_mid_atom = 0usize;
+
+    for s in 0..n_strands {
+        let up = s % 2 == 0;
+        let phi0 = (s as f32) * core::f32::consts::TAU / (n_strands as f32);
+        let dphi = 0.045_f32;
+        for k in 0..strand_len {
+            let t = if up { k } else { strand_len - 1 - k };
+            let z = -16.5 + (t as f32) * 3.0;
+            let phi = phi0 + ((k as f32) - 5.5) * dphi;
+            let ca = [radius * phi.cos(), radius * phi.sin(), z];
+            let r_hat = [phi.cos(), phi.sin(), 0.0];
+            let outward = (k + s) % 2 == 0;
+            let sign = if outward { 1.0_f32 } else { -1.0_f32 };
+            let res = if outward {
+                if k == 0 || k + 1 == strand_len {
+                    Residue::W
+                } else {
+                    Residue::L
+                }
+            } else {
+                match (k + s) % 3 {
+                    0 => Residue::D,
+                    1 => Residue::E,
+                    _ => Residue::Q,
+                }
+            };
+            let dz_step = if up { 1.0_f32 } else { -1.0_f32 };
+            let tang = [-phi.sin(), phi.cos(), 0.0];
+            let hb_sign = if k % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+            let n_pos = [
+                ca[0] - 0.5 * tang[0] * hb_sign,
+                ca[1] - 0.5 * tang[1] * hb_sign,
+                ca[2] - 1.2 * dz_step,
+            ];
+            let c_pos = [
+                ca[0] + 0.5 * tang[0] * hb_sign,
+                ca[1] + 0.5 * tang[1] * hb_sign,
+                ca[2] + 1.2 * dz_step,
+            ];
+            let o_pos = [
+                c_pos[0] + 1.23 * tang[0] * hb_sign,
+                c_pos[1] + 1.23 * tang[1] * hb_sign,
+                c_pos[2],
+            ];
+            let cb = [
+                ca[0] + sign * 1.53 * r_hat[0],
+                ca[1] + sign * 1.53 * r_hat[1],
+                ca[2],
+            ];
+            seq.push(res);
+            atoms.push(BackboneResidueAtoms {
+                n: n_pos,
+                ca,
+                c: c_pos,
+                o: o_pos,
+                cb,
+            });
+        }
+        if s + 1 < n_strands {
+            let z_loop = if up { 20.5_f32 } else { -20.5_f32 };
+            let phi_next = ((s + 1) as f32) * core::f32::consts::TAU / (n_strands as f32);
+            for lk in 0..loop_len {
+                if s == 0 && lk == 2 {
+                    first_loop_mid_atom = atoms.len();
+                }
+                let frac = (lk as f32 + 1.0) / (loop_len as f32 + 1.0);
+                let phi = phi0 + frac * (phi_next - phi0);
+                let ca = [
+                    radius * phi.cos(),
+                    radius * phi.sin(),
+                    z_loop + (lk as f32) * 0.4,
+                ];
+                seq.push(Residue::G);
+                atoms.push(mk_atom_with_cb(ca, [phi.cos(), phi.sin(), 0.0]));
+            }
+        }
+    }
+    (seq, atoms, first_loop_mid_atom)
+}
+
+#[test]
+fn rm177_novel_3d_beta_omp_topology_parity_and_dual_track_loop_gap_tolerance() {
+    let (seq, atoms, loop_mid_atom) = build_synthetic_omp_beta_barrel_3d();
+    let len = seq.len();
+    let proj = identity_proj(len);
+
+    // 1. Full 3D β-barrel classifies OuterMembraneBetaBarrel with ZERO Pfam .pdom & ZERO hints,
+    //    and propagates identically through `classify_crop_tm_topology` (`INV-AUDIT-PARITY-3`).
+    let p3d_beta = build_synthetic_precomputed_3d(&seq, atoms.clone(), None);
+    let spine_core =
+        PrecomputedChainSpineCore::build(PolypeptideSlice::full_length(&seq), Some(&p3d_beta));
+    assert!(
+        spine_core.membrane_slabs_3d.has_omp_beta_barrel_3d,
+        "Synthetic 12-strand amphipathic beta-barrel must set has_omp_beta_barrel_3d"
+    );
+    let topo = ChainTopologyClass::classify(&ChainTopologyClassifyInput {
+        tm_helices: 0,
+        coiled_coils: 0,
+        residues: &seq,
+        has_omp_beta_barrel_pdom: false,
+        has_omp_beta_barrel_3d: spine_core.membrane_slabs_3d.has_omp_beta_barrel_3d,
+        compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
+    });
+    assert_eq!(topo, ChainTopologyClass::OuterMembraneBetaBarrel);
+    assert_eq!(
+        crate::rescue::classify_crop_tm_topology(
+            &spine_core.soluble_core_crop,
+            spine_core.membrane_slabs_3d.has_omp_beta_barrel_3d,
+        ),
+        ChainTopologyClass::OuterMembraneBetaBarrel,
+        "evaluate_cluster_3d_surface_and_rescue helper must preserve INV-AUDIT-PARITY-3 for 3D beta-OMPs"
+    );
+
+    // 2. Strand-aware loop-gap-tolerant dual-track precedence (`INV-AUDIT-3D-SLAB-SSOT-3`):
+    //    Case A: Partial experimental soluble fragment leaving >30% of AFDB β-barrel strands
+    //    unmodeled MUST admit AFDB BetaOmp fallback.
+    let partial_proj = AtomConstructProjection {
+        construct_to_atom: (0..len)
+            .map(|i| {
+                (i < len / 3)
+                    .then(|| pvault_core::types::ModelAtomIdx0::try_from_usize(i).expect("a"))
+            })
+            .collect(),
+        atom_to_construct: (0..len)
+            .map(|i| {
+                (i < len / 3)
+                    .then(|| pvault_core::types::ConstructPos0::try_from_usize(i).expect("q"))
+            })
+            .collect(),
+        is_identity: false,
+    };
+    let soluble_atoms = make_extended_strand(len, [0.0, 0.0, 0.0]);
+    let exp_partial = build_synthetic_precomputed_3d(&seq, soluble_atoms.clone(), None);
+    let dual_partial = crate::crop_3d::DualTrackMembraneSlabs3d::build(
+        Some((
+            Tm3dTemplateTrack {
+                p3d_ctx: &exp_partial,
+                proj: &partial_proj,
+            },
+            None,
+        )),
+        Some((
+            Tm3dTemplateTrack {
+                p3d_ctx: &p3d_beta,
+                proj: &proj,
+            },
+            None,
+        )),
+    );
+    assert!(
+        dual_partial.has_omp_beta_barrel_3d,
+        "Partial experimental crystal leaving AFDB beta-barrel unmodeled must admit AFDB BetaOmp"
+    );
+
+    //    Case B: Full-coverage experimental soluble crystal modeling >=70% of AFDB strand atoms
+    //    MUST retain experimental-first Soluble authority even with a PolymerGapRun in a surface loop.
+    let mut exp_full_with_loop_gap = build_synthetic_precomputed_3d(&seq, soluble_atoms, None);
+    exp_full_with_loop_gap
+        .resolved_3d
+        .ensemble
+        .state0
+        .gap_runs
+        .push(PolymerGapRun {
+            atom_idx: u16::try_from(loop_mid_atom).expect("loop atom fits u16"),
+            missing_residues: 3,
+        });
+    let dual_full = crate::crop_3d::DualTrackMembraneSlabs3d::build(
+        Some((
+            Tm3dTemplateTrack {
+                p3d_ctx: &exp_full_with_loop_gap,
+                proj: &proj,
+            },
+            None,
+        )),
+        Some((
+            Tm3dTemplateTrack {
+                p3d_ctx: &p3d_beta,
+                proj: &proj,
+            },
+            None,
+        )),
+    );
+    assert!(
+        !dual_full.has_omp_beta_barrel_3d,
+        "Full-coverage experimental Soluble crystal with a surface-loop PolymerGapRun must retain experimental-first authority"
+    );
 }

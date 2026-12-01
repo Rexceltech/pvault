@@ -270,6 +270,7 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) anchors: Vec<ProtectedCoreAnchor>,
     pub(crate) soluble_core_crop: SolubleCoreCropDto,
     pub(crate) tm_refutation: Tm3dRefutationOutcome,
+    pub(crate) membrane_slabs_3d: super::crop_3d::DualTrackMembraneSlabs3d,
 }
 
 struct SpineMetalDisulfidePrep {
@@ -490,6 +491,7 @@ impl PrecomputedChainSpineCore {
                 PolypeptideSlice::full_length(&[]),
             ),
             tm_refutation: Tm3dRefutationOutcome::None,
+            membrane_slabs_3d: super::crop_3d::DualTrackMembraneSlabs3d::default(),
         }
     }
 
@@ -529,6 +531,7 @@ impl PrecomputedChainSpineCore {
             anchors,
             soluble_core_crop,
             tm_refutation: Tm3dRefutationOutcome::None,
+            membrane_slabs_3d: super::crop_3d::DualTrackMembraneSlabs3d::default(),
         }
     }
 
@@ -621,27 +624,36 @@ impl PrecomputedChainSpineCore {
             disulfide_register_untrusted_mask: disulfide_register_untrusted.as_deref(),
         });
 
+        let primary_tm_track = super::crop_3d::Tm3dTemplateTrack {
+            p3d_ctx,
+            proj: &proj,
+        };
+        let afdb_tm_track =
+            afdb_disorder_track
+                .as_ref()
+                .map(|afdb| super::crop_3d::Tm3dTemplateTrack {
+                    p3d_ctx: afdb.p3d.as_ref(),
+                    proj: &afdb.projection,
+                });
+        let membrane_slabs_3d = super::crop_3d::DualTrackMembraneSlabs3d::build(
+            Some((primary_tm_track, Some(seq_for_audit))),
+            afdb_tm_track.map(|t| (t, None)),
+        );
+
         let (mut soluble_core_crop, tm_refutation) = build_spine_crop_with_3d_tm_guard(
             construct_slice,
             &anchors,
             (atoms0, gap_runs),
             &proj,
+            (&membrane_slabs_3d, Some(primary_tm_track)),
             sp_override,
         );
-        let disorder_track = if let Some(ref afdb) = afdb_disorder_track {
-            super::crop_3d::DisorderTemplateTrack {
-                disorder_p3d: afdb.p3d.as_ref(),
-                disorder_proj: &afdb.projection,
-                primary_for_reconcile: Some(super::crop_3d::PrimaryCofactorRef {
-                    p3d_ctx,
-                    proj: &proj,
-                }),
-                vetted_cofactor_contacts,
-            }
-        } else {
-            super::crop_3d::DisorderTemplateTrack::single_track(p3d_ctx, &proj)
-                .with_vetted_cofactors(vetted_cofactor_contacts)
-        };
+        let disorder_track = build_spine_disorder_track(
+            p3d_ctx,
+            &proj,
+            afdb_disorder_track.as_ref(),
+            vetted_cofactor_contacts,
+        );
         super::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             &mut soluble_core_crop,
             construct_residues.len(),
@@ -662,7 +674,27 @@ impl PrecomputedChainSpineCore {
             anchors,
             soluble_core_crop,
             tm_refutation,
+            membrane_slabs_3d,
         }
+    }
+}
+
+fn build_spine_disorder_track<'a>(
+    p3d_ctx: &'a PrecomputedCluster3d,
+    proj: &'a AtomConstructProjection,
+    afdb_disorder_track: Option<&'a AfdbDisorderTrack>,
+    vetted_cofactor_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts<'a>,
+) -> super::crop_3d::DisorderTemplateTrack<'a> {
+    if let Some(afdb) = afdb_disorder_track {
+        super::crop_3d::DisorderTemplateTrack {
+            disorder_p3d: afdb.p3d.as_ref(),
+            disorder_proj: &afdb.projection,
+            primary_for_reconcile: Some(super::crop_3d::PrimaryCofactorRef { p3d_ctx, proj }),
+            vetted_cofactor_contacts,
+        }
+    } else {
+        super::crop_3d::DisorderTemplateTrack::single_track(p3d_ctx, proj)
+            .with_vetted_cofactors(vetted_cofactor_contacts)
     }
 }
 
@@ -778,91 +810,13 @@ fn collect_mapped_span_atoms(
     mapped
 }
 
-fn span_end_to_end_vec_and_sq(
-    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
-    mapped_atoms: &[usize],
-) -> Option<([f32; 3], f32)> {
-    let first = atoms[*mapped_atoms.first()?].ca;
-    let last = atoms[*mapped_atoms.last()?].ca;
-    let dx = last[0] - first[0];
-    let dy = last[1] - first[1];
-    let dz = last[2] - first[2];
-    let sq = dx * dx + dy * dy + dz * dz;
-    sq.is_finite().then_some(([dx, dy, dz], sq))
-}
-
-fn has_3d_bilayer_bundle_partner(
-    tm_idx: usize,
-    mapped_spans: &[Vec<usize>],
-    tm_spans: &[pvault_core::biophysics::TopologySpanDto],
-    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
-) -> bool {
-    // White & Wimley (1999) / Hessa et al. (2007): genuine multi-pass TM bundles span >= 18.0 A,
-    // align along the bilayer normal (|cos| >= 0.45), and pack with >= 3 inter-helix Ca contacts
-    // within 14.0 A (196.0 A^2).
-    const MIN_BILAYER_SPAN_SQ: f32 = 18.0 * 18.0;
-    const MIN_ABS_COS_SQ: f32 = 0.45 * 0.45;
-    const INTER_HELIX_CUTOFF_SQ: f32 = 14.0 * 14.0;
-
-    if tm_spans.len() < 2 {
-        return false;
-    }
-    let span_i_len = usize::from(tm_spans[tm_idx].span.len_u16());
-    let atoms_i = &mapped_spans[tm_idx];
-    if atoms_i.len().saturating_mul(10) < span_i_len.saturating_mul(7) {
-        return false;
-    }
-    let Some((vec_i, sq_i)) = span_end_to_end_vec_and_sq(atoms, atoms_i) else {
-        return false;
-    };
-    if sq_i < MIN_BILAYER_SPAN_SQ {
-        return false;
-    }
-    for (j, other_span) in tm_spans.iter().enumerate() {
-        if j == tm_idx {
-            continue;
-        }
-        let span_j_len = usize::from(other_span.span.len_u16());
-        let atoms_j = &mapped_spans[j];
-        if atoms_j.len().saturating_mul(10) < span_j_len.saturating_mul(7) {
-            continue;
-        }
-        let Some((vec_j, sq_j)) = span_end_to_end_vec_and_sq(atoms, atoms_j) else {
-            continue;
-        };
-        if sq_j < MIN_BILAYER_SPAN_SQ {
-            continue;
-        }
-        let dot = vec_i[0] * vec_j[0] + vec_i[1] * vec_j[1] + vec_i[2] * vec_j[2];
-        if !dot.is_finite() || (dot * dot) < MIN_ABS_COS_SQ * sq_i * sq_j {
-            continue;
-        }
-        let mut contacts = 0usize;
-        for &a_i in atoms_i {
-            let ca_i = atoms[a_i].ca;
-            for &a_j in atoms_j {
-                let ca_j = atoms[a_j].ca;
-                let dx = ca_j[0] - ca_i[0];
-                let dy = ca_j[1] - ca_i[1];
-                let dz = ca_j[2] - ca_i[2];
-                if dx * dx + dy * dy + dz * dz <= INTER_HELIX_CUTOFF_SQ {
-                    contacts += 1;
-                    if contacts >= 3 {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Evaluates whether candidate TM span `tm_idx` is a buried soluble-core internal helix rather
-/// than a genuine transmembrane helix (`RW-6`):
+/// than a genuine transmembrane helix (`RW-6`, `INV-AUDIT-3D-SLAB-SSOT-3`):
+/// - Refutes spans contradicted by a confirmed 3D `BetaOmp` β-barrel.
+/// - Unconditionally protects spans corroborated by the single `pvault-3d::membrane_slab` SSOT
+///   (`AlphaTm` bilayer slab).
 /// - Requires internal position (`start > 35`, `end + 15 < seq_len`, `atoms.len() >= 40`),
 ///   borderline Hessa energy (`peak_score < 2.50`), and `>= 70%` 3D atom mapping.
-/// - Vetoes refutation whenever span `tm_idx` packs in a 3D bilayer-aligned bundle against
-///   another candidate TM span.
 /// - Counts 10.0 A Ca neighbors (`polymer_sep > 2`) across non-TM soluble atoms AND span
 ///   `tm_idx`'s own intra-helix atoms (`atom_tm_owner[a_j] == NON_TM_ATOM_OWNER || == tm_idx`),
 ///   strictly excluding OTHER TM spans so `tm == 1` preserves bit-identical `>= 14.0` calibration
@@ -878,15 +832,14 @@ fn has_3d_bilayer_bundle_partner(
 fn is_internal_tm_span_buried_in_globular_3d(
     seq_len: usize,
     tm_idx: usize,
-    tm_spans: &[pvault_core::biophysics::TopologySpanDto],
-    mapped_spans: &[Vec<usize>],
+    span: pvault_core::biophysics::TopologySpanDto,
+    mapped_atoms: &[usize],
     atom_tm_owner: &[u8],
     (atoms, gap_runs): (
         &[pvault_3d::nerf::BackboneResidueAtoms],
         &[pvault_3d::PolymerGapRun],
     ),
 ) -> bool {
-    let span = tm_spans[tm_idx];
     let tm_s = span.span.start_1based();
     let tm_e = span.span.end_1based();
     if span.peak_score >= 2.50
@@ -897,11 +850,7 @@ fn is_internal_tm_span_buried_in_globular_3d(
         return false;
     }
     let span_len = usize::from(tm_e.saturating_sub(tm_s)) + 1;
-    let mapped_atoms = &mapped_spans[tm_idx];
     if mapped_atoms.len().saturating_mul(10) < span_len.saturating_mul(7) {
-        return false;
-    }
-    if has_3d_bilayer_bundle_partner(tm_idx, mapped_spans, tm_spans, atoms) {
         return false;
     }
     let self_owner = tm_idx as u8;
@@ -935,8 +884,13 @@ pub(crate) fn build_spine_crop_with_3d_tm_guard(
         &[pvault_3d::PolymerGapRun],
     ),
     proj: &AtomConstructProjection,
+    slab_ctx: (
+        &super::crop_3d::DualTrackMembraneSlabs3d,
+        Option<super::crop_3d::Tm3dTemplateTrack<'_>>,
+    ),
     sp_override: SignalPeptideOverride,
 ) -> (SolubleCoreCropDto, Tm3dRefutationOutcome) {
+    let (membrane_slabs, primary_track) = slab_ctx;
     let construct_residues = construct_slice.residues();
     let crop = compute_soluble_core_crop_with_anchors_and_sp(construct_slice, anchors, sp_override);
     let tm_spans = collect_non_signal_tm_spans(&crop);
@@ -964,14 +918,21 @@ pub(crate) fn build_spine_crop_with_3d_tm_guard(
     let mut kept: Vec<pvault_core::biophysics::TopologySpanDto> =
         Vec::with_capacity(tm_spans.len());
     for (idx, &span) in tm_spans.iter().enumerate() {
-        if !is_internal_tm_span_buried_in_globular_3d(
-            construct_residues.len(),
-            idx,
-            &tm_spans,
-            &mapped_spans,
-            &atom_tm_owner,
-            atoms_and_gaps,
-        ) {
+        if membrane_slabs.span_contradicted_by_beta_barrel(span.span) {
+            continue;
+        }
+        let slab_corroborated =
+            membrane_slabs.span_corroborated_by_alpha_slab(span.span, primary_track);
+        if slab_corroborated
+            || !is_internal_tm_span_buried_in_globular_3d(
+                construct_residues.len(),
+                idx,
+                span,
+                &mapped_spans[idx],
+                &atom_tm_owner,
+                atoms_and_gaps,
+            )
+        {
             kept.push(span);
         }
     }
@@ -1807,7 +1768,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 antibody_ig_v: crate::linkers_orthologs::has_imgt_v_domain_framework_triad(
                     req.construct_residues,
                 ),
-                topology_class: classify_crop_tm_topology(&soluble_core_crop),
+                topology_class: classify_crop_tm_topology(
+                    &soluble_core_crop,
+                    spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d,
+                ),
                 labeled_domains: &[],
                 pdom: PdomCompletenessContext::default(),
                 resolved_3d_mask,
@@ -1928,7 +1892,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             intent,
             cleavage_opts,
         );
-        let topo_class = classify_crop_tm_topology(active_crop);
+        let topo_class = classify_crop_tm_topology(
+            active_crop,
+            spine_core.membrane_slabs_3d.has_omp_beta_barrel_3d,
+        );
         let eval_bounds = SurfaceEvalBounds::from_has_signal_peptide(
             active_crop.signal_peptide_cleavage_pos.is_some(),
         );

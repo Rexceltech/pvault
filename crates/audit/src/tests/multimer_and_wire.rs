@@ -4019,6 +4019,7 @@ fn wave0_topology_classification_and_ig_v_ortholog_veto() {
             coiled_coils: 0,
             residues: &[],
             has_omp_beta_barrel_pdom: omp,
+            has_omp_beta_barrel_3d: false,
             compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::from_hint_strings(
                 hints,
             ),

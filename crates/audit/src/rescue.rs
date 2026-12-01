@@ -586,7 +586,10 @@ impl ColloidalChargeGuard {
 }
 
 #[inline]
-pub(crate) fn classify_crop_tm_topology(crop: &SolubleCoreCropDto) -> ChainTopologyClass {
+pub(crate) fn classify_crop_tm_topology(
+    crop: &SolubleCoreCropDto,
+    has_omp_beta_barrel_3d: bool,
+) -> ChainTopologyClass {
     let tm_count = u8::try_from(
         crop.topology_spans
             .iter()
@@ -600,6 +603,7 @@ pub(crate) fn classify_crop_tm_topology(crop: &SolubleCoreCropDto) -> ChainTopol
             coiled_coils: 0,
             residues: &[],
             has_omp_beta_barrel_pdom: false,
+            has_omp_beta_barrel_3d,
             compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
         },
     )

@@ -528,6 +528,19 @@ pub fn build_atom_membrane_labels(
     any_buried_atom.then_some(atom_labels)
 }
 
+/// Constructs per-atom 3-class [`MembraneResidueLabel`]s (`0 = Soluble`, `1 = Interface`,
+/// `2 = Buried`) directly from a 3D [`crate::membrane_slab::MembraneSlabResult`]
+/// (`Buried` within `|z - z_center| <= half_thickness_a`, `Interface` within the `±4.0 Å`
+/// headgroup zone, `Soluble` outside; `None` on `Soluble` chains or zero buried atoms;
+/// `RM-165` / `RM-177` / `INV-3D-MEMBRANE-SLAB-1`).
+#[must_use]
+pub fn build_atom_membrane_labels_from_slab(
+    atoms: &[BackboneResidueAtoms],
+    slab: &crate::membrane_slab::MembraneSlabResult,
+) -> Option<Vec<MembraneResidueLabel>> {
+    slab.to_atom_membrane_labels(atoms)
+}
+
 #[inline]
 fn compute_pos_bucket(
     res_q: i64,

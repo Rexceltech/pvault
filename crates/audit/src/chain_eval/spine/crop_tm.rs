@@ -142,12 +142,14 @@ fn rebuild_spine_crop_for_effective_sp(
         spine.core.projection.as_ref(),
     ) {
         let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
+        let primary_track = crate::crop_3d::Tm3dTemplateTrack { p3d_ctx, proj };
         let (mut crop, tm_refutation) =
             crate::surface_and_rescue::build_spine_crop_with_3d_tm_guard(
                 construct_slice,
                 &spine.core.anchors,
                 (&p3d_ctx.atoms0, gap_runs),
                 proj,
+                (&spine.core.membrane_slabs_3d, Some(primary_track)),
                 effective_sp_override,
             );
         if let Some(track) = spine.disorder_track() {

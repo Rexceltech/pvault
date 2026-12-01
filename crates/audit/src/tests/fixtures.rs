@@ -112,6 +112,7 @@ pub(super) fn derive_test_biology_class(
                 coiled_coils: chain.coiled_coils,
                 residues: &[],
                 has_omp_beta_barrel_pdom: false,
+                has_omp_beta_barrel_3d: false,
                 compartment_flags,
             },
         ),

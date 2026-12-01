@@ -1838,7 +1838,10 @@ fn finalize_stage4_biology_and_cofactor_gates(
     ig_class: IgBiologyClass,
     motifs: &mut motifs::PartitionedChainMotifs,
 ) -> (ChainBiologyClass, bool) {
-    if pdom_summary.has_outer_membrane_beta_barrel() && stage1.bio.tm_helices == 0 {
+    let has_omp_beta_barrel_3d = input.spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d;
+    if (pdom_summary.has_outer_membrane_beta_barrel() || has_omp_beta_barrel_3d)
+        && stage1.bio.tm_helices == 0
+    {
         push_outer_membrane_hint_if_absent(&mut stage2.annotations_mut().compartment_hints);
     }
     let compartment_flags =
@@ -1870,6 +1873,7 @@ fn finalize_stage4_biology_and_cofactor_gates(
             coiled_coils: stage1.bio.coiled_coils,
             residues: &input.chain.residues,
             has_omp_beta_barrel_pdom: pdom_summary.has_outer_membrane_beta_barrel(),
+            has_omp_beta_barrel_3d,
             compartment_flags,
         }),
         signal_peptide: stage1.resolved_sp,
@@ -2685,6 +2689,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 coiled_coils: bio.coiled_coils,
                 residues: chain_slice.residues(),
                 has_omp_beta_barrel_pdom,
+                has_omp_beta_barrel_3d: input.spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d,
                 compartment_flags: biology::CompartmentHintFlags::from_hint_strings(
                     &annotations.compartment_hints,
                 ),
@@ -2819,6 +2824,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             coiled_coils: stage1.bio.coiled_coils,
             residues: chain_slice.residues(),
             has_omp_beta_barrel_pdom: final_pdom.family_summary.has_outer_membrane_beta_barrel(),
+            has_omp_beta_barrel_3d: input.spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d,
             compartment_flags: biology::CompartmentHintFlags::from_hint_strings(
                 &annotations.compartment_hints,
             ),

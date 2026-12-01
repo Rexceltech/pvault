@@ -15,6 +15,7 @@ use pvault_3d::hse::{
     PerResidue3dQuality, ResidueEvolutionaryPrior, compute_spatial_conservation_hse_and_sap,
     detect_serp_crystallization_patches, propose_pross_surface_rescue,
 };
+use pvault_3d::membrane_slab::{MembraneSlabInput, detect_membrane_slab};
 use pvault_3d::metrics::{LddtInclusionRadius, compute_ca_lddt_normalized};
 use pvault_3d::mpnn::format::canonical_tensor_lengths;
 use pvault_3d::mpnn::{
@@ -399,6 +400,19 @@ fn bench_p3d(c: &mut Criterion) {
                 PerResidue3dQuality::Unannotated,
             );
             black_box((pross.len(), serp.len()))
+        });
+    });
+
+    group.bench_function("membrane_slab_393aa", |b| {
+        let fx = fixture_393aa();
+        b.iter(|| {
+            let res = detect_membrane_slab(&MembraneSlabInput::new(
+                black_box(&fx.atoms),
+                black_box(&fx.seq),
+                &[],
+                PerResidue3dQuality::Unannotated,
+            ));
+            black_box((res.class, res.spans.len(), res.slab_energy))
         });
     });
 
