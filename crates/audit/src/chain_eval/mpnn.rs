@@ -1584,7 +1584,6 @@ pub(crate) struct Mpnn3dOnlyEvalInput<'a> {
     pub(crate) mature_start_offset0: usize,
     pub(crate) p3d: &'a PrecomputedCluster3d,
     pub(crate) mpnn_models: &'a MpnnModelSet,
-    pub(crate) explicit_cluster_selector: bool,
     pub(crate) explicit_parent: Option<&'a crate::dto::ResolvedParentChain>,
 }
 
@@ -2109,13 +2108,10 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
     {
         return None;
     }
-    // INV-PR3-ANCHOR-COMPILE-TIME-1: standalone 3D scoring without explicit `parent` ALWAYS emits
-    // `ReferenceAnchor::StructureTemplate` — making "cluster centroid" / "Hopf et al., 2017"
-    // unrepresentable at compile time.
-    let anchor = ReferenceAnchor::StructureTemplate {
-        template_acc,
-        explicit_cluster: inp.explicit_cluster_selector,
-    };
+    // INV-PR3-ANCHOR-COMPILE-TIME-1 & INV-P0-1-MPNN-TEMPLATE-AUTHORITY-1: standalone 3D scoring
+    // without explicit `parent` ALWAYS emits `ReferenceAnchor::StructureTemplate` (`Unanchored`),
+    // making "cluster centroid", "Hopf et al., 2017", and "Parent-anchored" unrepresentable.
+    let anchor = ReferenceAnchor::StructureTemplate { template_acc };
 
     res.summary.fitness_scope = Some(pvault_core::epistasis::FitnessScope::WholeCargo);
     // 1. Exact 100% identity to `.p3d` template (with zero terminal truncation penalty) -> NearlyNeutral zero-point.
@@ -2132,18 +2128,11 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
         ));
     }
 
-    // 2. Explicit `--cluster-id` / `--family` reference anchor -> full bit-calibrated classification.
-    if inp.explicit_cluster_selector {
-        return Some(FitnessEvalOutcome::scored_with_aligned_cols(
-            res.summary,
-            anchor,
-            res.aligned_positions,
-        ));
-    }
-
-    // 3. INV-PR3-WT-MPNN-ZERO-FPR-2: Unanchored non-exact `.p3d` template comparisons NEVER
-    // escalate into `EVOLUTIONARY_FITNESS_DESTABILIZING` (protecting intact WT proteins such as
-    // WT eGFP against engineered mutant crystals like `6L27_A`; `wt_destabilizing_fpr == 0.0000`).
+    // 2. INV-PR3-WT-MPNN-ZERO-FPR-2 & INV-P0-1-MPNN-TEMPLATE-AUTHORITY-1: Non-exact `.p3d`
+    // template comparisons without an explicit `parent` NEVER escalate into
+    // `EVOLUTIONARY_FITNESS_DESTABILIZING` (even when `--cluster-id`/`--family` is supplied),
+    // protecting intact WT proteins (e.g. eGFP vs. `6L27_A`, CAH2 vs. `4YWP_A`, SOD1 vs. `2WYZ_A`)
+    // against engineered mutant PDB crystals (`wt_destabilizing_fpr == 0.0000`).
     Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
         aligned_pct_id: res.summary.reference_pct_id,
         reference: anchor,

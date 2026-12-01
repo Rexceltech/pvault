@@ -1149,7 +1149,7 @@ fn build_initial_chain_viability_dto(
             _ => Vec::new(),
         },
         recommended_variants: Vec::new(),
-        violations: parts.stage2.clade_outcome.violations().to_vec(),
+        violations: parts.stage2.clade_outcome().violations().to_vec(),
         construct_fitness: parts.stage2.fitness_outcome.scored().cloned(),
         surface_audit: parts.stage3.structural_model.surface_audit.take(),
         construct_rescue: materialize_construct_rescue_dto(
@@ -1860,8 +1860,8 @@ fn resolve_raw_crop_and_variants(
             crop_decision: &crop_decision,
             surface_audit: chain_dto.surface_audit.as_ref(),
             construct_rescue: chain_dto.construct_rescue.as_ref(),
-            clade_profile: stage2.clade_profile.as_ref(),
-            aligned_query_cols: stage2.aligned_query_cols.as_deref(),
+            clade_profile: stage2.clade_profile(),
+            aligned_query_cols: stage2.aligned_query_cols(),
             quaternary_interface_mask: iface_mask_ref,
             cofactor_pocket_mask: pocket_mask_ref,
             include_mutagenic_rescue: crate::rescue::RescueEligibility::resolve(
@@ -2183,7 +2183,7 @@ fn emit_raw_slice_for_chain(
             quaternary_interface_mask: inputs.iface_mask_ref,
             bayesian_evidence: inputs.parts.bayesian_evidence,
             organelle_audit: &inputs.parts.organelle_audit,
-            clade_outcome: &inputs.parts.stage2.clade_outcome,
+            clade_outcome: inputs.parts.stage2.clade_outcome(),
             fitness_outcome: &inputs.parts.stage2.fitness_outcome,
             surface_cys_eval: inputs.raw_surface_cys_eval,
             linker_eval: &inputs.parts.linker_eval,
@@ -2791,7 +2791,7 @@ fn build_cropped_core_chain_diagnostics(
         &mut aux,
     )?;
     let expressed_poly = ExpressedPolypeptide::from_parsed_chain(parts.input.expressed_chain);
-    let cropped_clade = parts.stage2.clade_outcome.for_cropped_span(prep.rec_span);
+    let cropped_clade = parts.stage2.clade_outcome().for_cropped_span(prep.rec_span);
     let cropped_fitness = parts
         .stage2
         .fitness_outcome

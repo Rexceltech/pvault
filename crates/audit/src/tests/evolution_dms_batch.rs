@@ -331,7 +331,6 @@ fn eval_mpnn_3d(
     mature_residues: &[Residue],
     p3d: &PrecomputedCluster3d,
     mpnn_models: &MpnnModelSet,
-    explicit_cluster_selector: bool,
     explicit_parent: Option<&ResolvedParentChain>,
     cache: &mut ChainMpnnCache,
 ) -> Option<FitnessEvalOutcome> {
@@ -341,7 +340,6 @@ fn eval_mpnn_3d(
             mature_start_offset0: 0,
             p3d,
             mpnn_models,
-            explicit_cluster_selector,
             explicit_parent,
         },
         cache,
@@ -1138,15 +1136,21 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
     let p3d_6l27 = synth_helix_p3d(&crystal_6l27, "6L27_A", true);
     let mut cache = ChainMpnnCache::default();
 
-    let outcome =
-        eval_mpnn_3d(&wt_egfp, &p3d_6l27, &models, false, None, &mut cache).expect("wt outcome");
+    let outcome = eval_mpnn_3d(&wt_egfp, &p3d_6l27, &models, None, &mut cache).expect("wt outcome");
     assert!(matches!(
         outcome,
         FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
-            reference: ReferenceAnchor::StructureTemplate { template_acc: Some(ref acc), explicit_cluster: false },
+            reference: ReferenceAnchor::StructureTemplate { template_acc: Some(ref acc) },
             ..
         } if acc == "6L27_A"
     ));
+    assert_eq!(
+        ReferenceAnchor::StructureTemplate {
+            template_acc: Some("6L27_A".to_owned()),
+        }
+        .authority(),
+        crate::chain_eval::AnchorAuthority::Unanchored
+    );
     let chain = make_minimal_chain_dto(&wt_egfp);
     let diags = run_clade_fit_diags(&chain, &CladeEvalOutcome::NoCluster, &outcome);
     assert_no_code(
@@ -1161,6 +1165,7 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
         skip_msg.contains("3D template '6L27_A'")
             && !skip_msg.contains("cluster centroid")
             && !skip_msg.contains("Hopf et al., 2017")
+            && !skip_msg.contains("cluster_id")
     );
 
     let destab = FitnessEvalOutcome::scored_from_summary_with_anchor(
@@ -1177,7 +1182,6 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
         },
         ReferenceAnchor::StructureTemplate {
             template_acc: Some("6L27_A".to_owned()),
-            explicit_cluster: true,
         },
     );
     let destab_diags = run_clade_fit_diags(&chain, &CladeEvalOutcome::NoCluster, &destab);
@@ -1188,8 +1192,10 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
     .expect("warn")
     .message;
     assert!(
-        warn_msg.contains("3D template '6L27_A'")
+        warn_msg.contains("Template-referenced 3D structural fitness")
+            && warn_msg.contains("3D template '6L27_A'")
             && warn_msg.contains("Dauparas et al., 2022; ProteinMPNN")
+            && !warn_msg.contains("Parent-anchored")
             && !warn_msg.contains("cluster centroid")
             && !warn_msg.contains("Hopf et al., 2017")
     );
@@ -1242,7 +1248,6 @@ fn pr3_req1_mpnn_3d_only_explicit_parent_cropped_wt_and_mut_prose() {
         cropped_wt,
         &fx.p3d_9c3n,
         &fx.models,
-        false,
         Some(&fx.parent_obj),
         &mut cache,
     )
@@ -1269,7 +1274,6 @@ fn pr3_req1_mpnn_3d_only_explicit_parent_cropped_wt_and_mut_prose() {
         &cropped_mut,
         &fx.p3d_9c3n,
         &fx.models,
-        false,
         Some(&fx.parent_obj),
         &mut cache,
     )
@@ -1318,7 +1322,6 @@ fn pr3_req1_mpnn_3d_only_cropped_insertion_and_unmodeled_fail_closed() {
         &inserted,
         &fx.p3d_9c3n,
         &fx.models,
-        false,
         Some(&fx.parent_obj),
         &mut cache,
     )
@@ -1338,7 +1341,6 @@ fn pr3_req1_mpnn_3d_only_cropped_insertion_and_unmodeled_fail_closed() {
             &tail_only_mut,
             &fx.p3d_9c3n,
             &fx.models,
-            false,
             Some(&fx.parent_obj),
             &mut cache
         )
@@ -1775,7 +1777,6 @@ fn pr3_cr1_explicit_parent_domain_scoped_and_chimera_zero_mut_partner_isolation(
         &parse_res(&query_seq),
         &p3d_d1,
         &models,
-        false,
         Some(&parent_obj),
         &mut cache,
     )
@@ -2033,16 +2034,32 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
         221,
     );
     let mut stage2 = crate::chain_eval::ChainHomologyStage2 {
-        clade_outcome: CladeEvalOutcome::Audited {
-            violations: Vec::new(),
-            cluster_homologs: 20,
-            aligned_homologs: 20,
-            neff: 12.0,
-            aligned_pct_id: 99.0,
-            aligned_cols: 66,
-            aligned_span: Some(cspan(56, 121)),
-            unaudited_segments: Vec::new(),
-        },
+        anchor: crate::chain_eval::ResolvedClusterAnchor::resolve(
+            crate::chain_eval::ResolvedClusterAnchorSpec {
+                annotations: crate::linkers_orthologs::ChainVaultAnnotations {
+                    matched_accession: None,
+                    matched_seq_id: None,
+                    cluster_id: None,
+                    family_name: None,
+                    compartment_hints: Vec::new(),
+                },
+                raw_cofactor_hints: Vec::new(),
+                clade_outcome: CladeEvalOutcome::Audited {
+                    violations: Vec::new(),
+                    cluster_homologs: 20,
+                    aligned_homologs: 20,
+                    neff: 12.0,
+                    aligned_pct_id: 99.0,
+                    aligned_cols: 66,
+                    aligned_span: Some(cspan(56, 121)),
+                    unaudited_segments: Vec::new(),
+                },
+                clade_profile: None,
+                aligned_query_cols: None,
+                hoisted_tuple: None,
+                is_explicitly_anchored: true,
+            },
+        ),
         fitness_outcome: FitnessEvalOutcome::scored_with_aligned_cols(
             ConstructFitnessSummary {
                 fitness_scope: Some(FitnessScope::DomainScoped {
@@ -2055,7 +2072,7 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
             ReferenceAnchor::ExplicitClusterCentroid { centroid_acc: None },
             66,
         ),
-        ..Default::default()
+        domain_evo_cache: Vec::new(),
     };
     let mut stage3 = crate::chain_eval::ChainStructureStage3::default();
     frame.rebase_stage2_and_stage3(&mut stage2, &mut stage3);
@@ -2492,7 +2509,6 @@ fn make_tradeoff_fit(
     let reference = if source == FitnessSource::Mpnn3dOnly {
         ReferenceAnchor::StructureTemplate {
             template_acc: Some("6LU7_A".to_owned()),
-            explicit_cluster: false,
         }
     } else {
         ReferenceAnchor::ExplicitParent {
@@ -2715,7 +2731,7 @@ fn rm145_wave2_adt_sizes_demand_gating_and_max_residues_guard() {
     let seq = parse_res(seq_str);
     let p3d = synth_helix_p3d(&seq, "1TINY_A", false);
     let mut cache = ChainMpnnCache::default();
-    let wt_sum = eval_mpnn_3d(&seq, &p3d, &models, false, None, &mut cache)
+    let wt_sum = eval_mpnn_3d(&seq, &p3d, &models, None, &mut cache)
         .expect("wt")
         .scored()
         .expect("sum")
@@ -2733,7 +2749,7 @@ fn rm145_wave2_adt_sizes_demand_gating_and_max_residues_guard() {
     let huge_seq = vec![Residue::A; MAX_MPNN_RESIDUES + 1];
     let mut huge_p3d = synth_helix_p3d(&seq, "1HUGE_A", false);
     huge_p3d.atoms0 = vec![huge_p3d.atoms0[0]; MAX_MPNN_RESIDUES + 1];
-    assert!(eval_mpnn_3d(&huge_seq, &huge_p3d, &models, false, None, &mut cache).is_none());
+    assert!(eval_mpnn_3d(&huge_seq, &huge_p3d, &models, None, &mut cache).is_none());
 }
 
 #[test]
@@ -2743,7 +2759,6 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics() {
     let chain = make_minimal_chain_dto(&seq);
     let anchor = ReferenceAnchor::StructureTemplate {
         template_acc: Some("1ABC_A".to_owned()),
-        explicit_cluster: false,
     };
     let destab_out = FitnessEvalOutcome::scored_from_summary_with_anchor(
         ConstructFitnessSummary {
@@ -2853,18 +2868,38 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
         );
     }
 
-    // 2. Explicit-anchor terminal truncation scores Destabilizing
+    // 2. Explicit-parent terminal truncation scores Destabilizing; without explicit parent,
+    // non-exact `.p3d` template comparison abstains (`INV-P0-1-MPNN-TEMPLATE-AUTHORITY-1`).
     let long_res = parse_res(
         "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALE",
     );
     let long_p3d = synth_helix_p3d(&long_res, "1LONG_A", false);
+    let long_parent = ResolvedParentChain {
+        label: "1LONG_A".to_owned(),
+        source: ResolvedParentSource::RawSequence {
+            label: "1LONG_A".to_owned(),
+        },
+        residues: long_res.clone(),
+    };
     let mut cache = ChainMpnnCache::default();
+    assert!(matches!(
+        eval_mpnn_3d(
+            &long_res[..long_res.len() - 18],
+            &long_p3d,
+            &models,
+            None,
+            &mut cache,
+        ),
+        Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
+            reference: ReferenceAnchor::StructureTemplate { .. },
+            ..
+        })
+    ));
     let trunc_sum = eval_mpnn_3d(
         &long_res[..long_res.len() - 18],
         &long_p3d,
         &models,
-        true,
-        None,
+        Some(&long_parent),
         &mut cache,
     )
     .expect("trunc")
@@ -3907,7 +3942,6 @@ fn test_synthetic_m1_subcloned_wt_and_mpnn_zero_point() {
         &subcloned_wt_res,
         &p3d_pre,
         &fx.mpnn,
-        false,
         Some(&resolved_parent),
         &mut mpnn_cache,
     )
@@ -4306,7 +4340,8 @@ fn test_wave3a_orphan_degradation_and_validation_guards() {
         "orphan_m1:MAWERTYIPASDFGHKLCVNMQWERTYIPASDFGHKLCVNMQWERTYIPASDFGHKLCVNM".to_owned(),
     ];
 
-    // 1. uniref30_2601 orphan degrades gracefully without self-retry suggestion
+    // 1. uniref30_2601 orphan degrades batch gracefully and escalates explicit dms_span to
+    // Warning: DMS_WINDOW_UNALIGNED without self-retry suggestion (`INV-P2-2-ORPHAN-DMS-NO-SILENT-PASS-1`).
     let mut q_u = ConstructAuditQuery::new(orphan_seq).with_vault_name("uniref30_2601");
     q_u.batch_construct_seqs = Some(&batch);
     q_u.dms_span = Some(cspan(1, 10));
@@ -4315,9 +4350,9 @@ fn test_wave3a_orphan_degradation_and_validation_guards() {
         (rep_u.chains.len(), rep_u.chains[0].seq_len),
         (1, orphan_seq.len())
     );
-    assert!(
-        rep_u.batch_leaderboard.is_none() && rep_u.dms_window.is_none() && rep_u.skipped_count >= 2
-    );
+    assert!(rep_u.batch_leaderboard.is_none() && rep_u.dms_window.is_none());
+    assert_eq!(rep_u.status, ConstructPreFlightStatus::Warning);
+    assert_coherent(&rep_u, "orphan uniref dms");
     let b_reason = &rep_u
         .checks
         .skipped
@@ -4329,27 +4364,32 @@ fn test_wave3a_orphan_degradation_and_validation_guards() {
         !b_reason.contains("retry against a deeper vault")
             && b_reason.contains("No deeper homologs exist in 'uniref30_2601'")
     );
-    let d_reason = &rep_u
-        .checks
-        .skipped
+    let d_warn = rep_u
+        .issues
         .iter()
-        .find(|d| d.code == AuditSkippedCode::DmsSkipped)
-        .expect("dms skip")
-        .reason;
-    assert!(d_reason.contains("1..=10") || d_reason.contains("DMS"));
+        .find(|d| d.code == AuditIssueCode::DmsWindowUnaligned)
+        .expect("orphan dms warning");
+    assert_eq!(d_warn.severity, AuditIssueSeverity::Warning);
+    assert!(d_warn.message.contains("1..=10") && d_warn.message.contains("orphan/de novo"));
+    assert!(
+        d_warn
+            .remediation
+            .as_deref()
+            .is_some_and(|r| r.contains("No deeper homologs exist in 'uniref30_2601'"))
+    );
 
-    // 2. sprot2503 recommends uniref30_2601
+    // 2. sprot2503 recommends uniref30_2601 on Warning: DMS_WINDOW_UNALIGNED
     let mut q_s = ConstructAuditQuery::new(orphan_seq).with_vault_name("sprot2503");
     q_s.dms_span = Some(cspan(1, 10));
-    let s_rem = svc
-        .audit_construct(&q_s)
-        .expect("sprot")
-        .checks
-        .skipped
+    let rep_s = svc.audit_construct(&q_s).expect("sprot");
+    assert_eq!(rep_s.status, ConstructPreFlightStatus::Warning);
+    assert_coherent(&rep_s, "orphan sprot dms");
+    let s_rem = rep_s
+        .issues
         .iter()
-        .find(|d| d.code == AuditSkippedCode::DmsSkipped)
-        .map_or("", |d| d.reason.as_str())
-        .to_owned();
+        .find(|d| d.code == AuditIssueCode::DmsWindowUnaligned)
+        .and_then(|d| d.remediation.as_deref())
+        .unwrap_or("");
     assert!(s_rem.contains("uniref30_2601"));
 
     // 3. Explicit validation errors still fail closed on orphan
@@ -7342,4 +7382,124 @@ fn new02_explicit_parent_preserves_parent_anchored_mode_with_large_deletion() {
         "Contextual primary without explicit parent must still downgrade <90%-id batches"
     );
     assert_coherent(&rep_ctx, "new02 contextual downgrade");
+}
+
+#[test]
+fn p0_3_and_p2_2_denovo_unanchored_unaligned_demotes_to_orphan_and_warns_dms() {
+    use crate::chain_eval::{ResolvedClusterAnchor, ResolvedClusterAnchorSpec};
+    use crate::linkers_orthologs::ChainVaultAnnotations;
+
+    // 1. Direct ADT proof: unanchored UnalignedMismatch demotes in Stage 2 to UnmatchedOrphan,
+    //    wiping cluster identity, compartment_hints, raw_cofactor_hints, and hoisted_tuple.
+    let dirty_ann = ChainVaultAnnotations {
+        cluster_id: Some(99),
+        family_name: Some("SPURIOUS_COILED_COIL".to_owned()),
+        matched_seq_id: Some(777),
+        matched_accession: Some("UniRef100_BAD".to_owned()),
+        compartment_hints: vec!["secreted".to_owned()],
+    };
+    let fx = build_partial_domain_rescue_fixture();
+    let mut demoted = ResolvedClusterAnchor::resolve(ResolvedClusterAnchorSpec {
+        annotations: dirty_ann,
+        raw_cofactor_hints: vec!["ZN".to_owned()],
+        clade_outcome: CladeEvalOutcome::UnalignedMismatch {
+            aligned_cols: 1,
+            aligned_pct_id: 3.0,
+        },
+        clade_profile: Some(fx.full_clade.clone()),
+        aligned_query_cols: Some(vec![None; 20]),
+        hoisted_tuple: Some((
+            EpistasisGatingMode::ApcBackgroundCorrected,
+            fx.full_hoisted.epistasis_report.clone(),
+            fx.full_hoisted.clone(),
+        )),
+        is_explicitly_anchored: false,
+    });
+    assert!(demoted.is_unmatched_orphan() && !demoted.is_matched_cluster());
+    assert!(matches!(
+        demoted.clade_outcome(),
+        CladeEvalOutcome::NoCluster
+    ));
+    assert!(demoted.hoisted_tuple().is_none() && demoted.clade_profile().is_none());
+    assert!(demoted.aligned_query_cols().is_none());
+    assert!(demoted.take_raw_cofactor_hints().is_empty());
+    let ann = demoted.annotations();
+    assert!(
+        ann.cluster_id.is_none()
+            && ann.family_name.is_none()
+            && ann.matched_seq_id.is_none()
+            && ann.matched_accession.is_none()
+            && ann.compartment_hints.is_empty()
+    );
+
+    // 2. End-to-end de novo 3-helix bundle + scan_mutagenesis_span against a vault: never
+    //    fabricates DMS, emits ORPHAN_UNVERIFIED_NOVEL_FOLD + Warning: DMS_WINDOW_UNALIGNED.
+    let denovo_3h = "MGSEEELEKLLKKLEELLEKLLKKGSGGSEEELEKLLKKLEELLEKLLKKGSGGSEEELEKLLKKLEELLEKLLKK";
+    let (_tmp, svc, _wt_seqs) = build_polymorphic_audit_test_service();
+    let mut q = ConstructAuditQuery::new(denovo_3h).with_vault_name("uniref30_2601");
+    q.dms_span = Some(cspan(1, 28));
+    let rep = svc.audit_construct(&q).expect("denovo_3h dms audit");
+    assert_eq!(rep.status, ConstructPreFlightStatus::Warning);
+    assert!(rep.dms_window.is_none());
+    assert_eq!(rep.chains[0].cluster_id, None);
+    assert_eq!(rep.chains[0].homolog_count, 0);
+    assert!(rep.chains[0].epistasis_gating_mode.is_none());
+    assert!(rep.chains[0].backup_orthologs.is_empty());
+    assert_has_code_sev(
+        &rep.all_diagnostics(),
+        AuditIssueCode::OrphanUnverifiedNovelFold,
+        ConstructDiagnosticSeverity::Info,
+        "denovo_3h orphan novel fold",
+    );
+    assert_has_code_sev(
+        &rep.all_diagnostics(),
+        AuditIssueCode::DmsWindowUnaligned,
+        ConstructDiagnosticSeverity::Warning,
+        "denovo_3h dms unaligned warning",
+    );
+    assert_coherent(&rep, "denovo_3h orphan dms");
+}
+
+#[test]
+fn p0_3_rejected_partial_p3d_fragment_orphan_dms_fails_closed_across_full_and_summary() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let models = write_tiny_mpnn_model(tmp.path());
+    // Long orphan construct (180 aa) with only a 32-aa partial `.p3d` fragment (~18% coverage < 50%),
+    // which fails Stage 3 `has_sufficient_surface_3d_coverage` (`surface_audit == None`).
+    let orphan_180 = diverse_seq(180, 913);
+    let p3d_frag = TestP3dChainSpec::new("9FRG_A", &orphan_180[20..52])
+        .source(StructureSource::AfdbSwissProt)
+        .build();
+    let unrelated = diverse_seq(90, 914);
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID UNREL_FAM\n#=GF AC PF99914\nU01/1-{} {unrelated}\nU02/1-{} {unrelated}\n//\n",
+        unrelated.len(),
+        unrelated.len()
+    );
+    let svc = build_service_in_dir(tmp.path(), &sto, vec![p3d_frag], true)
+        .with_mpnn_models(Arc::clone(&models));
+
+    for detail in [AuditDetailLevel::Full, AuditDetailLevel::Summary] {
+        let mut q = ConstructAuditQuery::new(&orphan_180).with_detail(detail);
+        q.dms_span = Some(cspan(21, 45));
+        let rep = svc.audit_construct(&q).expect("partial p3d orphan audit");
+        assert!(
+            rep.dms_window.is_none(),
+            "rejected partial .p3d fragment must not emit dms_window at {detail:?}"
+        );
+        assert_eq!(rep.status, ConstructPreFlightStatus::Warning);
+        assert_has_code_sev(
+            &rep.all_diagnostics(),
+            AuditIssueCode::OrphanUnverifiedNovelFold,
+            ConstructDiagnosticSeverity::Info,
+            "partial fragment orphan info",
+        );
+        assert_has_code_sev(
+            &rep.all_diagnostics(),
+            AuditIssueCode::DmsWindowUnaligned,
+            ConstructDiagnosticSeverity::Warning,
+            "partial fragment orphan dms warning",
+        );
+        assert_coherent(&rep, &format!("partial p3d orphan {detail:?}"));
+    }
 }

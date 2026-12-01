@@ -1595,15 +1595,15 @@ fn append_destabilizing_fitness_warning(
     reference: &crate::chain_eval::outcomes::ReferenceAnchor,
     out: &mut DiagnosticSink,
 ) {
+    use crate::chain_eval::outcomes::AnchorAuthority;
     let ref_label = reference.format_score_reference_label();
     let is_mpnn_3d_only = summary.fitness_source
         == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
         || reference.is_structure_template();
     let (anchor_prefix, method_label, citation, remediation) = if is_mpnn_3d_only {
-        let prefix = if reference.is_parent_anchored() {
-            "Parent-anchored"
-        } else {
-            "Template-referenced"
+        let prefix = match reference.authority() {
+            AnchorAuthority::ExplicitParent => "Parent-anchored",
+            AnchorAuthority::ExplicitCluster | AnchorAuthority::Unanchored => "Template-referenced",
         };
         (
             prefix,
@@ -1612,10 +1612,9 @@ fn append_destabilizing_fitness_warning(
             "Revert strongly negative 3D structural substitutions at buried core or active-site positions (inspect violations[] or run windowed in-silico DMS to identify stabilizing reversions).",
         )
     } else {
-        let prefix = if reference.is_parent_anchored() {
-            "Parent-anchored"
-        } else {
-            "Clade-referenced"
+        let prefix = match reference.authority() {
+            AnchorAuthority::ExplicitParent | AnchorAuthority::ExplicitCluster => "Parent-anchored",
+            AnchorAuthority::Unanchored => "Clade-referenced",
         };
         (
             prefix,
@@ -1711,15 +1710,23 @@ fn append_unanchored_ortholog_fitness_skipped(
     } else {
         format!("differs from auto-matched {ref_label} ({aligned_pct_id:.1}% identity)")
     };
-    let mut hint_opts: Vec<&'static str> = vec!["parent", "cluster_id"];
+    let mut hint_opts: Vec<&'static str> = if reference.is_structure_template() {
+        vec!["parent"]
+    } else {
+        vec!["parent", "cluster_id"]
+    };
     if !hints.has_batch_construct_seqs {
         hint_opts.push("construct_seqs");
     }
     if !hints.has_dms_span {
         hint_opts.push("scan_mutagenesis_span");
     }
-    let last = hint_opts.pop().unwrap_or("cluster_id");
-    let hint_list = format!("{}, or {last}", hint_opts.join(", "));
+    let hint_list = if hint_opts.len() <= 1 {
+        hint_opts.first().copied().unwrap_or("parent").to_owned()
+    } else {
+        let last = hint_opts.pop().unwrap_or("parent");
+        format!("{}, or {last}", hint_opts.join(", "))
+    };
     let msg = if reference.is_structure_template() {
         format!(
             "3D structural ΔE fitness scoring (Dauparas et al., 2022; ProteinMPNN) abstained: unanchored query {relation}; template differences are not scored as engineered mutations unless an explicit reference parent is supplied (use {hint_list})."

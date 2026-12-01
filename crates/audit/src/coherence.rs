@@ -1,9 +1,10 @@
 //! Pure, Zero-I/O End-to-End Coherence Oracle (`pvault_audit::coherence`).
 //!
-//! Audits a finalized [`ConstructAuditReportDto`] against 14 end-to-end biological, cross-chain,
-//! variant/crop, and wire-contract invariants without mutating state or performing I/O (`INV-W4-7`).
+//! Audits a finalized [`ConstructAuditReportDto`] against 15 end-to-end biological, cross-chain,
+//! variant/crop, orphan/DMS exclusivity, and wire-contract invariants without mutating state or
+//! performing I/O (`INV-W4-7`, `INV-COH-41-ORPHAN-CLUSTER-DMS-EXCLUSIVITY-1`).
 
-use crate::diagnostics::{AuditIssueCode, AuditPassCode, canonical_f32_bits};
+use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode, canonical_f32_bits};
 use crate::dto::{
     AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditReportDto,
     ConstructDomainSource, DiagnosticAction, DiagnosticActionKind, SharedPdbAssemblyDto,
@@ -15,7 +16,7 @@ use pvault_core::biophysics::{
     classify_buffer_zone_ph74,
 };
 use pvault_core::epistasis::{
-    BatchRankingMode, BatchVariantStatus, FitnessScope, MutationalEffectClass,
+    BatchRankingMode, BatchVariantStatus, FitnessScope, FitnessSource, MutationalEffectClass,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 use std::collections::HashSet;
@@ -43,6 +44,7 @@ pub enum CoherenceViolationKind {
     InvalidCoordinateSpan = 38,
     MultimerStoichiometryOrBufferInconsistent = 39,
     PostCropParityViolation = 40,
+    OrphanClusterDmsExclusivity = 41,
 }
 
 const _: () = assert!(core::mem::size_of::<CoherenceViolationKind>() == 1);
@@ -79,7 +81,7 @@ impl Out {
     }
 }
 
-/// Audits `report` against all 14 end-to-end coherence invariants in a pure, zero-I/O pass.
+/// Audits `report` against all 15 end-to-end coherence invariants in a pure, zero-I/O pass.
 #[must_use]
 pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<CoherenceViolation> {
     let mut out = Out::default();
@@ -96,6 +98,7 @@ pub fn check_report_coherence(report: &ConstructAuditReportDto) -> Vec<Coherence
     check_valid_coordinate_spans(report, &mut out);
     check_multimer_stoichiometry_and_buffer(report, &mut out);
     check_post_crop_parity(report, &mut out);
+    check_orphan_cluster_and_dms_exclusivity(report, &mut out);
     out.0
 }
 
@@ -1053,6 +1056,127 @@ fn check_post_crop_parity(report: &ConstructAuditReportDto, out: &mut Out) {
                 K::PostCropParityViolation,
                 cid,
                 format!("Chain #{cid} post_crop duplicates {}", code.as_str()),
+            );
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum OrphanSurfaceSkipKind {
+    None,
+    InterchainOnly,
+    NoLinked3d,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum OrphanCladeSkipKind {
+    None,
+    CladeSkipped,
+    ShortPeptide,
+}
+
+fn scan_orphan_skip_kinds(
+    report: &ConstructAuditReportDto,
+    cid: u32,
+) -> (OrphanSurfaceSkipKind, OrphanCladeSkipKind) {
+    let mut surface = OrphanSurfaceSkipKind::None;
+    let mut clade = OrphanCladeSkipKind::None;
+    for skip in &report.checks.skipped {
+        if skip.chain_id != Some(cid) {
+            continue;
+        }
+        match skip.code {
+            AuditSkippedCode::Surface3dSkipped => {
+                if skip
+                    .reason
+                    .starts_with("Inter-chain 3D disulfide check skipped")
+                {
+                    if surface == OrphanSurfaceSkipKind::None {
+                        surface = OrphanSurfaceSkipKind::InterchainOnly;
+                    }
+                } else {
+                    surface = OrphanSurfaceSkipKind::NoLinked3d;
+                }
+            }
+            AuditSkippedCode::ShortPeptideHomologySkipped => {
+                clade = OrphanCladeSkipKind::ShortPeptide;
+            }
+            AuditSkippedCode::CladeConservationSkipped if clade == OrphanCladeSkipKind::None => {
+                clade = OrphanCladeSkipKind::CladeSkipped;
+            }
+            _ => {}
+        }
+    }
+    (surface, clade)
+}
+
+/// Rule 41 (`INV-COH-41-ORPHAN-CLUSTER-DMS-EXCLUSIVITY-1`): `AuditDetailLevel::Summary`-safe
+/// orphan/cluster/DMS/epistasis exclusivity and `ORPHAN_UNVERIFIED_NOVEL_FOLD` completeness.
+fn check_orphan_cluster_and_dms_exclusivity(report: &ConstructAuditReportDto, out: &mut Out) {
+    let single_chain = report.chains.len() == 1;
+    for ch in &report.chains {
+        if ch.identical_to_chain_id.is_some() || ch.cluster_id.is_some() {
+            continue;
+        }
+        let cid = ch.chain_id;
+        if ch.epistasis_gating_mode.is_some() || ch.epistasis.is_some() {
+            out.c(
+                K::OrphanClusterDmsExclusivity,
+                cid,
+                format!("Chain #{cid} has cluster_id=None but leaked epistasis/gating_mode"),
+            );
+        }
+        let is_dms_owner = single_chain || cid == 1;
+        if is_dms_owner
+            && let Some(dms) = report.dms_window.as_ref()
+            && dms.fitness_source != Some(FitnessSource::Mpnn3dOnly)
+        {
+            out.c(
+                K::OrphanClusterDmsExclusivity,
+                cid,
+                format!("Chain #{cid} has cluster_id=None but emitted non-Mpnn3dOnly dms_window"),
+            );
+        }
+
+        let has_surface_pass =
+            report.checks.chain_passed.iter().any(|cp| {
+                cp.chain_id == cid && cp.codes.contains(&AuditPassCode::Surface3dAndCysPass)
+            });
+        let (surface_skip, clade_skip) = scan_orphan_skip_kinds(report, cid);
+        let genuinely_lacks_3d = ch.surface_audit.is_none()
+            && ch.primary_template.is_none()
+            && !has_surface_pass
+            && surface_skip != OrphanSurfaceSkipKind::InterchainOnly;
+        if !genuinely_lacks_3d {
+            continue;
+        }
+        if is_dms_owner && report.dms_window.is_some() {
+            out.c(
+                K::OrphanClusterDmsExclusivity,
+                cid,
+                format!("Chain #{cid} lacks both cluster and 3D template but emitted dms_window"),
+            );
+        }
+        let has_pin_mismatch_or_empty_where = report.issues.iter().any(|i| {
+            i.chain_id == Some(cid)
+                && matches!(
+                    i.code,
+                    AuditIssueCode::ClusterHomologyMismatch | AuditIssueCode::WhereFilterEmpty
+                )
+        });
+        if clade_skip == OrphanCladeSkipKind::CladeSkipped
+            && surface_skip == OrphanSurfaceSkipKind::NoLinked3d
+            && !has_pin_mismatch_or_empty_where
+            && !report.issues.iter().any(|i| {
+                i.chain_id == Some(cid) && i.code == AuditIssueCode::OrphanUnverifiedNovelFold
+            })
+        {
+            out.c(
+                K::OrphanClusterDmsExclusivity,
+                cid,
+                format!(
+                    "Chain #{cid} lacks cluster & 3D template but omitted ORPHAN_UNVERIFIED_NOVEL_FOLD"
+                ),
             );
         }
     }

@@ -1195,7 +1195,7 @@ impl CargoToExpressedFrame {
                 ref mut unaudited_segments,
                 ref mut violations,
                 ..
-            } = stage2.clade_outcome
+            } = *stage2.clade_outcome_mut()
             {
                 *aligned_span = aligned_span.map(|sp| self.shift_span(sp));
                 for seg in unaudited_segments {
@@ -1225,8 +1225,8 @@ impl CargoToExpressedFrame {
         stage3
             .structural_model
             .rebase_construct_positions(usize::from(self.offset0), self.expressed_len);
-        if let Some(cols) = stage2.aligned_query_cols.take() {
-            stage2.aligned_query_cols = Some(self.expand_aligned_cols(cols));
+        if let Some(cols) = stage2.take_aligned_query_cols() {
+            stage2.set_aligned_query_cols(Some(self.expand_aligned_cols(cols)));
         }
     }
 

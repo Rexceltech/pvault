@@ -1970,11 +1970,23 @@ const fn max_preflight_status(
     }
 }
 
+/// Returns `true` for complex-level cross-chain incompatibility diagnostics (`chain_id == None`)
+/// that must escalate `report.status` without poisoning individual clean chains' `chain.status`
+/// (`INV-P2-3B-COMPLEX-COMPARTMENT-CHAIN-SCOPE-1`).
+#[inline]
+const fn is_complex_scoped_non_chain_status_issue(issue: &AuditIssueDto) -> bool {
+    issue.chain_id.is_none()
+        && matches!(
+            issue.code,
+            crate::diagnostics::AuditIssueCode::MultimerCompartmentConflict
+        )
+}
+
 fn chain_own_raw_status(issues: &[AuditIssueDto], chain_id: u32) -> ConstructPreFlightStatus {
     let mut c_err = 0usize;
     let mut c_warn = 0usize;
     for d in issues {
-        if d.affects_chain(chain_id) {
+        if d.affects_chain(chain_id) && !is_complex_scoped_non_chain_status_issue(d) {
             match d.severity {
                 AuditIssueSeverity::Error => c_err += 1,
                 AuditIssueSeverity::Warning => c_warn += 1,

@@ -16,6 +16,7 @@ use crate::dto::{
     ChainSurfaceAuditDto, CofactorAnnotationDto, ConstructColumnViolationDto,
     ConstructDomainSpanDto,
 };
+use crate::linkers_orthologs::ChainVaultAnnotations;
 use crate::multimer::is_o2_labile_fes_hint;
 use crate::rescue::MIN_PROSS_MSA_NEFF;
 use crate::surface_and_rescue::CLADE_MIN_NEFF;
@@ -25,7 +26,8 @@ use pvault_core::biophysics::{
     TopologySpanKind,
 };
 use pvault_core::epistasis::ConstructFitnessSummary;
-use pvault_core::types::{CofactorClass, ConstructPos1, ConstructSpan1, Residue};
+use pvault_core::types::{CentroidCol0, CofactorClass, ConstructPos1, ConstructSpan1, Residue};
+use pvault_query::reader::CladeConservationProfile;
 use pvault_query::service::ConstructRescueReportDto;
 
 /// Stack-`Copy` per-chain Bayesian glass-box posterior evidence carrier threaded from
@@ -534,13 +536,34 @@ impl SolubleCropAbstentionReason {
     }
 }
 
+/// Closed 1-byte authority level of a [`ReferenceAnchor`] (`INV-P0-1-MPNN-TEMPLATE-AUTHORITY-1`).
+///
+/// Strictly separates user-supplied explicit wild-type `parent` anchors from explicit cluster pins
+/// and unanchored clade/template references so a `.p3d` [`ReferenceAnchor::StructureTemplate`]
+/// can never carry `ExplicitParent` authority or format as `"Parent-anchored"` at compile time.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AnchorAuthority {
+    /// User explicitly supplied `--parent` / `parent`.
+    ExplicitParent = 1,
+    /// User explicitly supplied `--cluster-id` / `--family`, backed by an MSA cluster reference.
+    ExplicitCluster = 2,
+    /// Auto-matched clade centroid/member or `.p3d` structural template without an explicit parent.
+    Unanchored = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<AnchorAuthority>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<AnchorAuthority>>() == 1);
+
 /// Closed provenance of the evolutionary or structural reference sequence used for mutational `ΔE`
 /// fitness scoring and coverage/identity abstention diagnostics (`INV-P0-2-FITNESS-LOCKSTEP-SORT`,
-/// `INV-P2-1-ANCHOR-TRUTHFULNESS`, `INV-PR3-ANCHOR-COMPILE-TIME-1`).
+/// `INV-P2-1-ANCHOR-TRUTHFULNESS`, `INV-PR3-ANCHOR-COMPILE-TIME-1`,
+/// `INV-P0-1-MPNN-TEMPLATE-AUTHORITY-1`).
 ///
 /// Strictly separates user-supplied explicit WT parents, exact vault members, cluster centroids,
 /// matched cluster members, and `.p3d` structural templates so `Mpnn3dOnly` can never print
-/// `"cluster centroid"` or cite `"Hopf et al., 2017"` at compile time.
+/// `"cluster centroid"`, cite `"Hopf et al., 2017"`, or format a `.p3d` template as
+/// `"Parent-anchored"` at compile time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReferenceAnchor {
     /// User-supplied wild-type `parent` (vault accession, `.p3d` chain accession, or raw/FASTA seq).
@@ -562,28 +585,31 @@ pub(crate) enum ReferenceAnchor {
         explicit_cluster: bool,
     },
     /// `.p3d` 3D structural template backing `Mpnn3dOnly` when no explicit `parent` was supplied.
-    StructureTemplate {
-        template_acc: Option<String>,
-        explicit_cluster: bool,
-    },
+    StructureTemplate { template_acc: Option<String> },
 }
 
 impl ReferenceAnchor {
     #[inline]
     #[must_use]
-    pub(crate) const fn is_parent_anchored(&self) -> bool {
+    pub(crate) const fn authority(&self) -> AnchorAuthority {
         match self {
-            Self::ExplicitParent { .. } | Self::ExplicitClusterCentroid { .. } => true,
-            Self::AutoClusterCentroid { .. } => false,
+            Self::ExplicitParent { .. } => AnchorAuthority::ExplicitParent,
+            Self::ExplicitClusterCentroid { .. } => AnchorAuthority::ExplicitCluster,
+            Self::AutoClusterCentroid { .. } | Self::StructureTemplate { .. } => {
+                AnchorAuthority::Unanchored
+            }
             Self::ExactVaultMember {
                 explicit_cluster, ..
             }
             | Self::MatchedClusterMember {
                 explicit_cluster, ..
+            } => {
+                if *explicit_cluster {
+                    AnchorAuthority::ExplicitCluster
+                } else {
+                    AnchorAuthority::Unanchored
+                }
             }
-            | Self::StructureTemplate {
-                explicit_cluster, ..
-            } => *explicit_cluster,
         }
     }
 
@@ -804,7 +830,6 @@ impl FitnessEvalOutcome {
             if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly) {
                 ReferenceAnchor::StructureTemplate {
                     template_acc: summary.reference_accession.clone(),
-                    explicit_cluster: true,
                 }
             } else {
                 ReferenceAnchor::ExplicitClusterCentroid {
@@ -1381,6 +1406,259 @@ impl CladeEvalOutcome {
                 }
             }
             other => other.clone(),
+        }
+    }
+}
+
+/// Boxed payload carried strictly by [`ResolvedClusterAnchor::MatchedCluster`] so the closed
+/// Stage-2 handoff enum stays compact with zero `large_enum_variant` bloat.
+pub(crate) struct MatchedClusterAnchorState {
+    pub(crate) annotations: ChainVaultAnnotations,
+    pub(crate) raw_cofactor_hints: Vec<String>,
+    pub(crate) clade_outcome: CladeEvalOutcome,
+    pub(crate) clade_profile: Option<CladeConservationProfile>,
+    pub(crate) aligned_query_cols: Option<Vec<Option<CentroidCol0>>>,
+    pub(crate) hoisted_tuple: Option<super::HoistedEpistasisTuple>,
+}
+
+/// Cohesive construction inputs for [`ResolvedClusterAnchor::resolve`] (`INV-P0-3-STAGE2-ANCHOR-SSOT-1`).
+pub(crate) struct ResolvedClusterAnchorSpec {
+    pub(crate) annotations: ChainVaultAnnotations,
+    pub(crate) raw_cofactor_hints: Vec<String>,
+    pub(crate) clade_outcome: CladeEvalOutcome,
+    pub(crate) clade_profile: Option<CladeConservationProfile>,
+    pub(crate) aligned_query_cols: Option<Vec<Option<CentroidCol0>>>,
+    pub(crate) hoisted_tuple: Option<super::HoistedEpistasisTuple>,
+    pub(crate) is_explicitly_anchored: bool,
+}
+
+/// Closed Stage-2 cluster-anchor SSOT handed off to Stages 3 and 4 (`INV-P0-3-STAGE2-ANCHOR-SSOT-1`).
+///
+/// Replaces decoupled Stage-1 `annotations`/`raw_cofactor_hints` + Stage-2 `hoisted_tuple` +
+/// Stage-4 retroactive `clear_unanchored_unaligned_annotations`. Demotes unanchored
+/// `UnalignedMismatch` to [`Self::UnmatchedOrphan`] inside Stage 2, making leaked `cluster_id`,
+/// `hoisted_tuple`, fabricated orphan DMS, cluster-derived `cofactors[]`, `backup_orthologs[]`,
+/// and missing `ORPHAN_UNVERIFIED_NOVEL_FOLD` unrepresentable at compile time.
+pub(crate) enum ResolvedClusterAnchor {
+    /// Unmatched orphan construct (no homologous cluster, empty `WHERE`, or unanchored
+    /// `UnalignedMismatch` demoted in Stage 2). Carries zero `hoisted_tuple`, `clade_profile`,
+    /// `aligned_query_cols`, or cluster-derived `raw_cofactor_hints`.
+    UnmatchedOrphan {
+        annotations: ChainVaultAnnotations,
+        clade_outcome: CladeEvalOutcome,
+    },
+    /// Explicitly pinned cluster failed the Stage-0 homology gate (`CLUSTER_HOMOLOGY_MISMATCH`).
+    UnrelatedExplicitPin {
+        annotations: ChainVaultAnnotations,
+        clade_outcome: CladeEvalOutcome,
+    },
+    /// Valid aligned cluster match or explicitly anchored cluster.
+    MatchedCluster(Box<MatchedClusterAnchorState>),
+}
+
+fn empty_vault_annotations() -> ChainVaultAnnotations {
+    ChainVaultAnnotations {
+        matched_accession: None,
+        matched_seq_id: None,
+        cluster_id: None,
+        family_name: None,
+        compartment_hints: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+impl Default for ResolvedClusterAnchor {
+    fn default() -> Self {
+        Self::UnmatchedOrphan {
+            annotations: empty_vault_annotations(),
+            clade_outcome: CladeEvalOutcome::NoCluster,
+        }
+    }
+}
+
+fn clear_cluster_identity_annotations(annotations: &mut ChainVaultAnnotations) {
+    annotations.cluster_id = None;
+    annotations.family_name = None;
+    annotations.matched_seq_id = None;
+    annotations.matched_accession = None;
+}
+
+impl ResolvedClusterAnchor {
+    /// Resolves Stage-1 cluster metadata and Stage-2 clade evaluation into a single authoritative
+    /// [`Self`] handoff (`INV-P0-3-STAGE2-ANCHOR-SSOT-1`).
+    #[must_use]
+    pub(crate) fn resolve(spec: ResolvedClusterAnchorSpec) -> Self {
+        let ResolvedClusterAnchorSpec {
+            mut annotations,
+            raw_cofactor_hints,
+            clade_outcome,
+            clade_profile,
+            aligned_query_cols,
+            hoisted_tuple,
+            is_explicitly_anchored,
+        } = spec;
+        match clade_outcome {
+            CladeEvalOutcome::UnrelatedExplicitPin(_) => {
+                clear_cluster_identity_annotations(&mut annotations);
+                Self::UnrelatedExplicitPin {
+                    annotations,
+                    clade_outcome,
+                }
+            }
+            CladeEvalOutcome::NoCluster => {
+                clear_cluster_identity_annotations(&mut annotations);
+                Self::UnmatchedOrphan {
+                    annotations,
+                    clade_outcome,
+                }
+            }
+            CladeEvalOutcome::EmptyWhereFilter => Self::UnmatchedOrphan {
+                annotations,
+                clade_outcome,
+            },
+            CladeEvalOutcome::UnalignedMismatch { .. } if !is_explicitly_anchored => {
+                clear_cluster_identity_annotations(&mut annotations);
+                annotations.compartment_hints.clear();
+                Self::UnmatchedOrphan {
+                    annotations,
+                    clade_outcome: CladeEvalOutcome::NoCluster,
+                }
+            }
+            CladeEvalOutcome::UnalignedMismatch { .. } => {
+                Self::MatchedCluster(Box::new(MatchedClusterAnchorState {
+                    annotations,
+                    raw_cofactor_hints,
+                    clade_outcome,
+                    clade_profile: None,
+                    aligned_query_cols: None,
+                    hoisted_tuple: None,
+                }))
+            }
+            other => Self::MatchedCluster(Box::new(MatchedClusterAnchorState {
+                annotations,
+                raw_cofactor_hints,
+                clade_outcome: other,
+                clade_profile,
+                aligned_query_cols,
+                hoisted_tuple,
+            })),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_unmatched_orphan(&self) -> bool {
+        matches!(self, Self::UnmatchedOrphan { .. })
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_matched_cluster(&self) -> bool {
+        matches!(self, Self::MatchedCluster(_))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn annotations(&self) -> &ChainVaultAnnotations {
+        match self {
+            Self::UnmatchedOrphan { annotations, .. }
+            | Self::UnrelatedExplicitPin { annotations, .. } => annotations,
+            Self::MatchedCluster(state) => &state.annotations,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn annotations_mut(&mut self) -> &mut ChainVaultAnnotations {
+        match self {
+            Self::UnmatchedOrphan { annotations, .. }
+            | Self::UnrelatedExplicitPin { annotations, .. } => annotations,
+            Self::MatchedCluster(state) => &mut state.annotations,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn take_annotations(&mut self) -> ChainVaultAnnotations {
+        std::mem::replace(self.annotations_mut(), empty_vault_annotations())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn take_raw_cofactor_hints(&mut self) -> Vec<String> {
+        match self {
+            Self::UnmatchedOrphan { .. } | Self::UnrelatedExplicitPin { .. } => Vec::new(),
+            Self::MatchedCluster(state) => std::mem::take(&mut state.raw_cofactor_hints),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn clade_outcome(&self) -> &CladeEvalOutcome {
+        match self {
+            Self::UnmatchedOrphan { clade_outcome, .. }
+            | Self::UnrelatedExplicitPin { clade_outcome, .. } => clade_outcome,
+            Self::MatchedCluster(state) => &state.clade_outcome,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn clade_outcome_mut(&mut self) -> &mut CladeEvalOutcome {
+        match self {
+            Self::UnmatchedOrphan { clade_outcome, .. }
+            | Self::UnrelatedExplicitPin { clade_outcome, .. } => clade_outcome,
+            Self::MatchedCluster(state) => &mut state.clade_outcome,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn clade_profile(&self) -> Option<&CladeConservationProfile> {
+        match self {
+            Self::MatchedCluster(state) => state.clade_profile.as_ref(),
+            Self::UnmatchedOrphan { .. } | Self::UnrelatedExplicitPin { .. } => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn aligned_query_cols(&self) -> Option<&[Option<CentroidCol0>]> {
+        match self {
+            Self::MatchedCluster(state) => state.aligned_query_cols.as_deref(),
+            Self::UnmatchedOrphan { .. } | Self::UnrelatedExplicitPin { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_aligned_query_cols(&mut self) -> Option<Vec<Option<CentroidCol0>>> {
+        match self {
+            Self::MatchedCluster(state) => state.aligned_query_cols.take(),
+            Self::UnmatchedOrphan { .. } | Self::UnrelatedExplicitPin { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_aligned_query_cols(&mut self, cols: Option<Vec<Option<CentroidCol0>>>) {
+        if let Self::MatchedCluster(state) = self {
+            state.aligned_query_cols = cols;
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn hoisted_tuple(&self) -> Option<&super::HoistedEpistasisTuple> {
+        match self {
+            Self::MatchedCluster(state) => state.hoisted_tuple.as_ref(),
+            Self::UnmatchedOrphan { .. } | Self::UnrelatedExplicitPin { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_hoisted_tuple(&mut self) -> Option<super::HoistedEpistasisTuple> {
+        match self {
+            Self::MatchedCluster(state) => state.hoisted_tuple.take(),
+            Self::UnmatchedOrphan { .. } | Self::UnrelatedExplicitPin { .. } => None,
         }
     }
 }

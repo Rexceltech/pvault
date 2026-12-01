@@ -1707,7 +1707,13 @@ fn test_mcp_wave3a_multi_vault_orphan_graceful_degradation() -> anyhow::Result<(
         .as_array()
         .expect("checks.skipped array");
     assert!(skipped.iter().any(|d| d["code"] == "BATCH_RANKING_SKIPPED"));
-    assert!(skipped.iter().any(|d| d["code"] == "DMS_SKIPPED"));
+    let issues = multi_orphan["issues"].as_array().expect("issues array");
+    assert!(
+        issues
+            .iter()
+            .any(|d| d["code"] == "DMS_WINDOW_UNALIGNED" && d["severity"] == "warning"),
+        "explicit scan_mutagenesis_span on orphan must escalate to Warning: DMS_WINDOW_UNALIGNED: {issues:?}"
+    );
     let frame = crate::compaction::wrap_lossless_tool_call_response(
         json!("w3a-orphan"),
         multi_orphan,

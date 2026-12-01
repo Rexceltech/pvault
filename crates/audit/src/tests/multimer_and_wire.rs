@@ -6474,3 +6474,198 @@ fn phase2_domain_completeness_merge_order_and_no_3d_severed_regime() {
         Structural3dRegime::UnmodeledNo3d
     );
 }
+
+fn mk_rule41_dms_report(
+    source: pvault_core::epistasis::FitnessSource,
+) -> pvault_core::epistasis::WindowedDmsReport {
+    pvault_core::epistasis::WindowedDmsReport {
+        target: pvault_core::epistasis::DmsWindowTarget::Construct { span: cspan(1, 10) },
+        centroid_span: None,
+        window_cols: 10,
+        locked_columns_count: 0,
+        mutable_columns_count: 10,
+        evaluated_single_mutants: 190,
+        evaluated_double_mutants: 0,
+        locked_positions: Vec::new(),
+        unaligned_positions: Vec::new(),
+        top_single_mutants: Vec::new(),
+        top_double_mutants: Vec::new(),
+        fitness_source: Some(source),
+    }
+}
+
+fn mk_rule41_orphan_skipped_report() -> ConstructAuditReportDto {
+    use crate::dto::SkippedCheckDto;
+
+    let mut rep = single_chain_report(minimal_chain(1));
+    rep.checks.skipped = vec![
+        SkippedCheckDto {
+            chain_id: Some(1),
+            code: AuditSkippedCode::CladeConservationSkipped,
+            reason: "No homologous cluster matched".to_owned(),
+        },
+        SkippedCheckDto {
+            chain_id: Some(1),
+            code: AuditSkippedCode::Surface3dSkipped,
+            reason: "No linked .p3d 3D structure resolved".to_owned(),
+        },
+    ];
+    sync_counts(&mut rep);
+    rep
+}
+
+#[test]
+fn coherence_rule41_orphan_cluster_dms_exclusivity_positives() {
+    use pvault_core::epistasis::{EpistasisGatingMode, FitnessSource};
+
+    // Positive 1: leaked epistasis_gating_mode on cluster_id=None
+    let mut ch_leak = minimal_chain(1);
+    ch_leak.epistasis_gating_mode = Some(EpistasisGatingMode::ApcBackgroundCorrected);
+    let rep_leak = single_chain_report(ch_leak);
+    assert!(
+        check_report_coherence(&rep_leak)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::OrphanClusterDmsExclusivity)
+    );
+
+    // Positive 2: fabricated MSA dms_window on cluster_id=None
+    let mut rep_msa_dms = single_chain_report(minimal_chain(1));
+    rep_msa_dms.dms_window = Some(mk_rule41_dms_report(FitnessSource::MsaOnly));
+    assert!(
+        check_report_coherence(&rep_msa_dms)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::OrphanClusterDmsExclusivity)
+    );
+
+    // Positive 3: Mpnn3dOnly dms_window when genuinely lacking both cluster and 3D template
+    let mut rep_3d_no_tpl = single_chain_report(minimal_chain(1));
+    rep_3d_no_tpl.dms_window = Some(mk_rule41_dms_report(FitnessSource::Mpnn3dOnly));
+    assert!(
+        check_report_coherence(&rep_3d_no_tpl)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::OrphanClusterDmsExclusivity)
+    );
+
+    // Positive 4: genuine orphan (CladeConservationSkipped + non-interchain Surface3dSkipped)
+    // missing ORPHAN_UNVERIFIED_NOVEL_FOLD
+    let rep_missing_info = mk_rule41_orphan_skipped_report();
+    assert!(
+        check_report_coherence(&rep_missing_info)
+            .iter()
+            .any(|v| v.kind == CoherenceViolationKind::OrphanClusterDmsExclusivity)
+    );
+}
+
+#[test]
+fn coherence_rule41_orphan_cluster_dms_exclusivity_summary_negatives() {
+    use crate::dto::SkippedCheckDto;
+    use pvault_core::epistasis::FitnessSource;
+
+    let rep_missing_info = mk_rule41_orphan_skipped_report();
+
+    // Negative 1: clean orphan with ORPHAN_UNVERIFIED_NOVEL_FOLD passes
+    let mut rep_clean_orphan = rep_missing_info.clone();
+    rep_clean_orphan.issues.push(AuditIssueDto::for_chain(
+        1,
+        AuditIssueSeverity::Info,
+        ConstructDiagnosticCategory::StructuralNovelty,
+        None,
+        AuditIssueCode::OrphanUnverifiedNovelFold,
+        "Orphan / de novo construct".to_owned(),
+    ));
+    sync_counts(&mut rep_clean_orphan);
+    assert_coherent(&rep_clean_orphan, "clean orphan");
+
+    // Negative 2: Summary projection of orphan + .p3d Mpnn3dOnly DMS (`surface_audit = None`,
+    // `primary_template = Some("6L27_A")`) passes
+    let mut ch_sum_3d = minimal_chain(1);
+    ch_sum_3d.primary_template = Some("6L27_A".to_owned());
+    let mut rep_sum_3d = single_chain_report(ch_sum_3d);
+    rep_sum_3d.dms_window = Some(mk_rule41_dms_report(FitnessSource::Mpnn3dOnly));
+    sync_counts(&mut rep_sum_3d);
+    assert_coherent(&rep_sum_3d, "summary orphan p3d mpnn3donly dms");
+
+    // Negative 3: Summary projection of multimer with MSA-orphan 3D-audited chain emitting
+    // inter-chain-only `MultimerNoCoComplexTemplate` `Surface3dSkipped` passes without orphan info
+    let mut rep_sum_mm = ConstructAuditReportDto {
+        chains: vec![minimal_chain(1), minimal_chain(2)],
+        ..ConstructAuditReportDto::default()
+    };
+    rep_sum_mm.checks.skipped = vec![
+        SkippedCheckDto {
+            chain_id: Some(1),
+            code: AuditSkippedCode::CladeConservationSkipped,
+            reason: "No homologous cluster matched".to_owned(),
+        },
+        SkippedCheckDto {
+            chain_id: Some(1),
+            code: AuditSkippedCode::Surface3dSkipped,
+            reason: "Inter-chain 3D disulfide check skipped: multimer partner chains lack a shared 3D co-complex template".to_owned(),
+        },
+    ];
+    sync_counts(&mut rep_sum_mm);
+    assert_coherent(&rep_sum_mm, "summary multimer interchain surface skip");
+
+    // Negative 4: ClusterHomologyMismatch & WhereFilterEmpty suppress orphan info cleanly
+    for code in [
+        AuditIssueCode::ClusterHomologyMismatch,
+        AuditIssueCode::WhereFilterEmpty,
+    ] {
+        let mut rep_ex = rep_missing_info.clone();
+        rep_ex.issues.push(AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            None,
+            code,
+            "Explicit pin / empty filter".to_owned(),
+        ));
+        sync_counts(&mut rep_ex);
+        assert_coherent(&rep_ex, code.as_str());
+    }
+}
+
+#[test]
+fn p2_3b_multimer_compartment_conflict_preserves_clean_cytosolic_chain_status() {
+    // 15 clean cytosolic chains + 1 secreted chain -> complex report.status == Error and
+    // MULTIMER_COMPARTMENT_CONFLICT (Error), while every clean cytosolic chain keeps Pass.
+    let mut chains = Vec::with_capacity(16);
+    for cid in 1..=15u32 {
+        let mut c = minimal_chain(cid);
+        c.compartment_hints = vec!["Cytoplasm".to_owned()];
+        if cid >= 2 {
+            c.identical_to_chain_id = Some(1);
+        }
+        chains.push(c);
+    }
+    let mut sec = minimal_chain(16);
+    sec.compartment_hints = vec!["Secreted".to_owned()];
+    chains.push(sec);
+
+    let conflict = AuditIssueDto::for_complex(
+        AuditIssueSeverity::Error,
+        ConstructDiagnosticCategory::MultimerCoEvolution,
+        AuditIssueCode::MultimerCompartmentConflict,
+        "Subcellular compartment conflict across chains".to_owned(),
+    )
+    .with_chain_ids((1..=16u32).collect());
+
+    let mut rep = ConstructAuditReportDto {
+        chains,
+        issues: vec![conflict],
+        compartment_conflict: true,
+        ..ConstructAuditReportDto::default()
+    };
+    sync_counts(&mut rep);
+
+    assert_eq!(rep.status, ConstructPreFlightStatus::Error);
+    assert_eq!(rep.error_count, 1);
+    for cid in 1..=15usize {
+        assert_eq!(
+            rep.chains[cid - 1].status,
+            ConstructPreFlightStatus::Pass,
+            "clean cytosolic chain #{cid} must not be marked Error by complex-level MULTIMER_COMPARTMENT_CONFLICT"
+        );
+    }
+    assert_coherent(&rep, "p2-3b 15 cyto + 1 secreted compartment conflict");
+}

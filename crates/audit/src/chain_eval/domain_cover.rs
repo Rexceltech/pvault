@@ -8,9 +8,11 @@ use super::clade_violations::{
 use super::frames::{ExpressedPolypeptide, TargetCoreView};
 use super::outcomes::{
     CladeAlignmentStats, CladeEvalOutcome, DeepCladeEvidence, FitnessEvalOutcome, ReferenceAnchor,
-    ShallowCladeReason,
+    ResolvedClusterAnchor, ResolvedClusterAnchorSpec, ShallowCladeReason,
 };
-use super::{ChainBiologyStage1, ChainHomologyStage2, SingleChainAuditInput};
+use super::{
+    ChainBiologyStage1, ChainHomologyStage2, SingleChainAuditInput, Stage1ClusterMetadata,
+};
 use crate::dto::{
     ConstructAuditQuery, ConstructColumnViolationDto, DomainAttributionDto, ResolvedParentChain,
 };
@@ -2523,45 +2525,52 @@ pub(crate) struct CachedDomainEvoEntry {
     pub(crate) aligned_win_cols: Option<Vec<Option<CentroidCol0>>>,
 }
 
+#[inline]
+fn is_explicitly_anchored_input(input: &SingleChainAuditInput<'_>) -> bool {
+    input.cluster_pin.is_pinned()
+        || input.exact_member_anchor.is_some()
+        || input.seeded_unique_member_sid.is_some()
+}
+
 fn finalize_multidomain_stage2(
+    input: &SingleChainAuditInput<'_>,
+    stage1_meta: Stage1ClusterMetadata,
     any_evaluated: bool,
     clade_outcome: CladeEvalOutcome,
     fitness_outcome: FitnessEvalOutcome,
     primary_bundle: Option<PrimaryDomainEvoBundle>,
     domain_evo_cache: Vec<CachedDomainEvoEntry>,
 ) -> ChainHomologyStage2 {
-    if !any_evaluated {
-        return ChainHomologyStage2 {
-            clade_outcome,
-            fitness_outcome,
-            clade_profile: None,
-            aligned_query_cols: None,
-            domain_evo_cache: Vec::new(),
-            hoisted_tuple: None,
-        };
-    }
-    if let Some(primary) = primary_bundle {
-        ChainHomologyStage2 {
-            clade_outcome,
-            fitness_outcome,
-            clade_profile: Some(primary.clade_profile),
-            aligned_query_cols: primary.aligned_query_cols,
-            domain_evo_cache,
-            hoisted_tuple: Some((
+    let (clade_profile, aligned_query_cols, hoisted_tuple) = match (any_evaluated, primary_bundle) {
+        (true, Some(primary)) => (
+            Some(primary.clade_profile),
+            primary.aligned_query_cols,
+            Some((
                 primary.gating_mode,
                 primary.epistasis_report,
                 primary.hoisted,
             )),
-        }
+        ),
+        _ => (None, None, None),
+    };
+    let anchor = ResolvedClusterAnchor::resolve(ResolvedClusterAnchorSpec {
+        annotations: stage1_meta.annotations,
+        raw_cofactor_hints: stage1_meta.raw_cofactor_hints,
+        clade_outcome,
+        clade_profile,
+        aligned_query_cols,
+        hoisted_tuple,
+        is_explicitly_anchored: is_explicitly_anchored_input(input),
+    });
+    let domain_evo_cache = if any_evaluated && anchor.is_matched_cluster() {
+        domain_evo_cache
     } else {
-        ChainHomologyStage2 {
-            clade_outcome,
-            fitness_outcome,
-            clade_profile: None,
-            aligned_query_cols: None,
-            domain_evo_cache,
-            hoisted_tuple: None,
-        }
+        Vec::new()
+    };
+    ChainHomologyStage2 {
+        anchor,
+        fitness_outcome,
+        domain_evo_cache,
     }
 }
 
@@ -3660,9 +3669,53 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
+    fn maybe_backfill_multidomain_primary_annotations(
+        self,
+        state: &MultiDomainEvalState,
+        arch: &ChainDomainArchitecture<'_>,
+        clade_outcome: &CladeEvalOutcome,
+        annotations: &mut crate::linkers_orthologs::ChainVaultAnnotations,
+    ) {
+        if !state.any_evaluated
+            || annotations.cluster_id.is_some()
+            || !matches!(
+                clade_outcome,
+                CladeEvalOutcome::Audited { .. } | CladeEvalOutcome::ShallowClade { .. }
+            )
+        {
+            return;
+        }
+        let Some(primary_cid) = state
+            .domain_evo_cache
+            .first()
+            .map(|e| e.cluster_id)
+            .or_else(|| arch.domain_cover().first().map(|h| h.cluster_id))
+        else {
+            return;
+        };
+        annotations.cluster_id = Some(primary_cid.get());
+        if annotations.family_name.is_none() {
+            annotations.family_name = self
+                .reader()
+                .family_for_cluster(primary_cid)
+                .map(|(_, name)| name.into_owned())
+                .filter(|name| !name.is_empty());
+        }
+        if annotations.matched_accession.is_none() {
+            annotations.matched_accession = self.lookup_cluster_centroid_accession(primary_cid);
+        }
+        if annotations.matched_seq_id.is_none() {
+            annotations.matched_seq_id = self
+                .reader()
+                .cluster_meta(primary_cid)
+                .map(|meta| meta.first_seq_id);
+        }
+    }
+
     fn finalize_multidomain_state_outcome(
         self,
         ctx: &Stage2WindowCtx<'_>,
+        mut stage1_meta: Stage1ClusterMetadata,
         mature_len: usize,
         mut state: MultiDomainEvalState,
         mpnn_cache: &mut super::mpnn::ChainMpnnCache,
@@ -3746,12 +3799,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 target_core,
                 p3d_opt: input.spine.pre_resolved_3d.as_deref(),
                 mpnn_models: self.mpnn_models(),
-                explicit_cluster_selector: query.cluster_selector.is_some(),
                 explicit_parent: input.explicit_parent,
             },
             mpnn_cache,
         );
+        self.maybe_backfill_multidomain_primary_annotations(
+            &state,
+            arch,
+            &clade_outcome,
+            &mut stage1_meta.annotations,
+        );
         finalize_multidomain_stage2(
+            input,
+            stage1_meta,
             state.any_evaluated,
             clade_outcome,
             fitness_outcome,
@@ -3877,16 +3937,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         input: &SingleChainAuditInput<'_>,
         stage1: &ChainBiologyStage1<'_>,
+        stage1_meta: Stage1ClusterMetadata,
         mpnn_cache: &mut super::mpnn::ChainMpnnCache,
     ) -> ChainHomologyStage2 {
         if let Some(mismatch) = input.explicit_pin_mismatch {
             return ChainHomologyStage2 {
-                clade_outcome: CladeEvalOutcome::UnrelatedExplicitPin(mismatch.clone()),
+                anchor: ResolvedClusterAnchor::resolve(ResolvedClusterAnchorSpec {
+                    annotations: stage1_meta.annotations,
+                    raw_cofactor_hints: stage1_meta.raw_cofactor_hints,
+                    clade_outcome: CladeEvalOutcome::UnrelatedExplicitPin(mismatch.clone()),
+                    clade_profile: None,
+                    aligned_query_cols: None,
+                    hoisted_tuple: None,
+                    is_explicitly_anchored: is_explicitly_anchored_input(input),
+                }),
                 fitness_outcome: FitnessEvalOutcome::NotApplicable,
-                clade_profile: None,
-                aligned_query_cols: None,
                 domain_evo_cache: Vec::new(),
-                hoisted_tuple: None,
             };
         }
         let target_core = target_core_view_from_stage1(input.chain, stage1);
@@ -3912,9 +3978,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &mut state,
                 mpnn_cache,
             );
-            return self.finalize_multidomain_state_outcome(&ctx, mature_len, state, mpnn_cache);
+            return self.finalize_multidomain_state_outcome(
+                &ctx,
+                stage1_meta,
+                mature_len,
+                state,
+                mpnn_cache,
+            );
         }
-        self.evaluate_single_or_orphan_homology_stage2(&ctx, mpnn_cache)
+        self.evaluate_single_or_orphan_homology_stage2(&ctx, stage1_meta, mpnn_cache)
     }
 
     fn lookup_cluster_centroid_accession(self, cluster_id: ClusterId) -> Option<String> {
@@ -3985,7 +4057,6 @@ struct Mpnn3dFallbackArgs<'a> {
     target_core: Option<TargetCoreView<'a>>,
     p3d_opt: Option<&'a PrecomputedCluster3d>,
     mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
-    explicit_cluster_selector: bool,
     explicit_parent: Option<&'a ResolvedParentChain>,
 }
 
@@ -4008,7 +4079,6 @@ fn maybe_eval_mpnn_3d_only(
             mature_start_offset0,
             p3d,
             mpnn_models: models,
-            explicit_cluster_selector: args.explicit_cluster_selector,
             explicit_parent: args.explicit_parent,
         },
         mpnn_cache,
@@ -4166,7 +4236,6 @@ fn build_single_chain_clade_outcome(
             target_core: ctx.target_core,
             p3d_opt,
             mpnn_models: resolved.mpnn_models,
-            explicit_cluster_selector: ctx.has_explicit_reference_parent,
             explicit_parent: input.explicit_parent,
         },
         mpnn_cache,
@@ -4537,6 +4606,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     fn build_no_cluster_stage2(
         ctx: &Stage2WindowCtx<'_>,
+        stage1_meta: Stage1ClusterMetadata,
         is_empty_where: bool,
         mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
         mpnn_cache: &mut super::mpnn::ChainMpnnCache,
@@ -4551,30 +4621,36 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     target_core: ctx.target_core,
                     p3d_opt: input.spine.pre_resolved_3d.as_deref(),
                     mpnn_models,
-                    explicit_cluster_selector: ctx.has_explicit_reference_parent,
                     explicit_parent: input.explicit_parent,
                 },
                 mpnn_cache,
             )
             .unwrap_or(FitnessEvalOutcome::NotApplicable)
         };
+        let clade_outcome = if is_empty_where {
+            CladeEvalOutcome::EmptyWhereFilter
+        } else {
+            CladeEvalOutcome::NoCluster
+        };
         ChainHomologyStage2 {
-            clade_outcome: if is_empty_where {
-                CladeEvalOutcome::EmptyWhereFilter
-            } else {
-                CladeEvalOutcome::NoCluster
-            },
+            anchor: ResolvedClusterAnchor::resolve(ResolvedClusterAnchorSpec {
+                annotations: stage1_meta.annotations,
+                raw_cofactor_hints: stage1_meta.raw_cofactor_hints,
+                clade_outcome,
+                clade_profile: None,
+                aligned_query_cols: None,
+                hoisted_tuple: None,
+                is_explicitly_anchored: is_explicitly_anchored_input(input),
+            }),
             fitness_outcome,
-            clade_profile: None,
-            aligned_query_cols: None,
             domain_evo_cache: Vec::new(),
-            hoisted_tuple: None,
         }
     }
 
     fn evaluate_single_or_orphan_homology_stage2(
         self,
         ctx: &Stage2WindowCtx<'_>,
+        stage1_meta: Stage1ClusterMetadata,
         mpnn_cache: &mut super::mpnn::ChainMpnnCache,
     ) -> ChainHomologyStage2 {
         let input = ctx.input;
@@ -4602,7 +4678,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .map(|(clade_profile, hoisted)| (cid, clade_profile, hoisted))
         });
         let Some((cid, clade_profile, hoisted)) = loaded else {
-            return Self::build_no_cluster_stage2(ctx, is_empty_where, mpnn_models, mpnn_cache);
+            return Self::build_no_cluster_stage2(
+                ctx,
+                stage1_meta,
+                is_empty_where,
+                mpnn_models,
+                mpnn_cache,
+            );
         };
         let (parent_match, violations, aligned_query_cols, has_unanchored_impossible_site) = self
             .resolve_single_chain_parent_and_violations(
@@ -4640,12 +4722,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             aligned_query_cols.as_deref(),
         );
         ChainHomologyStage2 {
-            clade_outcome,
+            anchor: ResolvedClusterAnchor::resolve(ResolvedClusterAnchorSpec {
+                annotations: stage1_meta.annotations,
+                raw_cofactor_hints: stage1_meta.raw_cofactor_hints,
+                clade_outcome,
+                clade_profile: Some(clade_profile),
+                aligned_query_cols,
+                hoisted_tuple: Some((gating, ep_rep, hoisted)),
+                is_explicitly_anchored: is_explicitly_anchored_input(input),
+            }),
             fitness_outcome,
-            clade_profile: Some(clade_profile),
-            aligned_query_cols,
             domain_evo_cache: Vec::new(),
-            hoisted_tuple: Some((gating, ep_rep, hoisted)),
         }
     }
 }

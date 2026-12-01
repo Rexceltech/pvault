@@ -1020,3 +1020,278 @@ fn regression_targeted_secreted_anchor_dna_hint_and_surface_neutrality() {
             || cp.codes.contains(&AuditPassCode::PdbNovelTargetPass)
     }));
 }
+
+fn write_dirty_crystal_p3d(
+    dir: &std::path::Path,
+    wt_bytes: &[u8],
+    n_crystal_muts: usize,
+    seed: u8,
+) -> Arc<pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>> {
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+
+    let mut crystal_bytes = wt_bytes.to_vec();
+    for m in 0..n_crystal_muts {
+        let pos = 8 + ((m * 9 + usize::from(seed) * 3) % (wt_bytes.len() - 16));
+        crystal_bytes[pos] = alt_residue_for(crystal_bytes[pos]);
+    }
+    let crystal_res: Vec<Residue> = crystal_bytes
+        .iter()
+        .copied()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let pi = std::f32::consts::PI;
+    let angles = vec![(-57.0_f32.to_radians(), -47.0_f32.to_radians(), pi); crystal_res.len()];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&crystal_res, &angles);
+    let mut frame =
+        pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&crystal_res, &atoms, None)
+            .expect("valid crystal frame");
+    frame.quality_q = vec![92; crystal_res.len()];
+    let len_u16 = u16::try_from(crystal_res.len()).expect("len u16");
+    let mut p3d_w = StructureVaultWriter::new();
+    p3d_w
+        .add_chain(P3dChainInput {
+            accession: "4YWP_A".to_owned(),
+            secondary_accession: Some("4YWP_A".to_owned()),
+            description: "Engineered mutant crystal".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: crystal_res,
+            span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
+            resolution: ExperimentalResolution::from_angstroms(1.5),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 92,
+            col1_worst_quality_q: 92,
+            states_3di: pvault_3d::state3di::extract_3di_sequence(&atoms),
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add crystal chain");
+    let p3d_path = dir.join("dirty_crystal.p3d");
+    p3d_w.finish(&p3d_path).expect("finish p3d");
+    Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d mmap"))
+            .expect("open p3d"),
+    )
+}
+
+fn load_tiny_test_mpnn_models(dir: &std::path::Path) -> Arc<pvault_query::service::MpnnModelSet> {
+    let mpnn_dir = dir.join("mpnn");
+    std::fs::create_dir_all(&mpnn_dir).expect("mkdir mpnn");
+    let cfg = pvault_3d::mpnn::MpnnConfig {
+        hidden_dim: 16,
+        num_enc_layers: 1,
+        num_dec_layers: 1,
+        k_neighbors: 4,
+        num_rbf: 2,
+        max_rel_pos: 4,
+        pos_emb_dim: 16,
+        vocab_size: pvault_3d::mpnn::MPNN_VOCAB_SIZE,
+    };
+    let lens = pvault_3d::mpnn::format::canonical_tensor_lengths(cfg);
+    let owned: Vec<Vec<f32>> = lens.iter().map(|&n| vec![0.01_f32; n]).collect();
+    let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+    let buf = pvault_3d::mpnn::serialize_mpnn_weights(
+        cfg,
+        pvault_3d::mpnn::MpnnModelKind::ProteinMpnn,
+        &refs,
+        "MIT License (test)",
+    )
+    .expect("serialize pvmpnn");
+    std::fs::write(
+        mpnn_dir.join(pvault_query::service::PROTEIN_MPNN_WEIGHTS_FILENAME),
+        buf.as_bytes(),
+    )
+    .expect("write mpnn weights");
+    Arc::new(
+        pvault_query::service::MpnnModelSet::discover_from_dir_strict(&mpnn_dir)
+            .expect("load mpnn"),
+    )
+}
+
+fn build_dirty_crystal_fixture(
+    n_crystal_muts: usize,
+    seed: u8,
+) -> (tempfile::TempDir, VaultService<LocalMmapStorage>, String) {
+    let wt_bytes = WT_CORE_SEQ.as_bytes();
+    let alt_aas = *b"DEKRNQSTVLIYFW";
+    // Build a homologous centroid at ~80% identity (< 90% parent-fitness threshold) to WT_CORE_SEQ.
+    let mut cent = wt_bytes.to_vec();
+    for k in 0..17usize {
+        let pos = (k * 5 + usize::from(seed)) % wt_bytes.len();
+        let mut alt = alt_aas[(k + usize::from(seed)) % alt_aas.len()];
+        if alt == cent[pos] {
+            alt = if cent[pos] == b'A' { b'G' } else { b'A' };
+        }
+        cent[pos] = alt;
+    }
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID DirtyCrystalFam\n#=GF AC PF09997.1\n");
+    for row in 0..16usize {
+        let mut s = cent.clone();
+        for col in 0..8usize {
+            let p = (row * 7 + col * 9) % wt_bytes.len();
+            s[p] = alt_aas[(row + col) % alt_aas.len()];
+        }
+        let seq_str = String::from_utf8(s).expect("ascii");
+        let _ = writeln!(sto, "ORTH_{row:02}/1-{} {seq_str}", wt_bytes.len());
+    }
+    sto.push_str("//\n");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("ingest dirty crystal stockholm");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("dirty_crystal.pvault");
+    writer.finish(&vault_path).expect("finish vault");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
+            .expect("open reader"),
+    );
+
+    let p3d = write_dirty_crystal_p3d(tmp.path(), wt_bytes, n_crystal_muts, seed);
+    let models = load_tiny_test_mpnn_models(tmp.path());
+    let svc = VaultService::new(reader)
+        .with_structure_vault(p3d)
+        .with_mpnn_models(models);
+    svc.prewarm_p3d_join_index();
+    (tmp, svc, WT_CORE_SEQ.to_owned())
+}
+
+/// Orthogonal non-ELK globular cluster fixture (zero `E`/`L`/`K`/`S`/`G`) so synthetic `DENOVO_3H`
+/// heptad coiled-coils never share local SW motif hits when testing unrelated explicit cluster pins.
+static NON_ELK_FIXTURE: OnceLock<AuditOracleFixture> = OnceLock::new();
+
+fn non_elk_fixture() -> &'static AuditOracleFixture {
+    NON_ELK_FIXTURE.get_or_init(|| {
+        const NON_ELK_CORE: &str =
+            "MACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFH";
+        let base = NON_ELK_CORE.as_bytes();
+        let alt_aas = *b"ACDFHIMNPQRTVWY";
+        let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID NonElkFam\n#=GF AC PF09996.1\n");
+        for row in 0..16usize {
+            let mut s = base.to_vec();
+            for col in 1..12usize {
+                if (row + col) % 3 == 1 {
+                    s[col] = alt_aas[(row + col) % alt_aas.len()];
+                }
+            }
+            let seq_str = String::from_utf8(s).expect("valid ascii aa");
+            let _ = writeln!(sto, "NONELK_{row:02}/1-{} {seq_str}", base.len());
+        }
+        sto.push_str("//\n");
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("ingest non-elk stockholm");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join("non_elk.pvault");
+        writer.finish(&vault_path).expect("finish vault");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
+                .expect("open reader"),
+        );
+        AuditOracleFixture {
+            _tmp: tmp,
+            service: VaultService::new(reader),
+            wt_seq: NON_ELK_CORE.to_owned(),
+        }
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    #[test]
+    fn proptest_p0_1_dirty_crystal_explicit_cluster_wt_never_destabilizing(
+        n_crystal_muts in 1usize..=7,
+        seed in 0u8..8,
+    ) {
+        let (_tmp, svc, wt_seq) = build_dirty_crystal_fixture(n_crystal_muts, seed);
+        let mut q = ConstructAuditQuery::new(&wt_seq);
+        q.cluster_selector = Some(ClusterSelector::ById(pvault_core::types::ClusterId::ZERO));
+        q.include_epistasis = true;
+        let rep = svc.audit_construct(&q).expect("dirty crystal explicit cluster audit");
+        let coh = check_report_coherence(&rep);
+        prop_assert!(coh.is_empty(), "coherence violations: {coh:?}");
+        prop_assert!(
+            !rep.issues
+                .iter()
+                .any(|i| i.code == AuditIssueCode::EvolutionaryFitnessDestabilizing),
+            "WT with explicit cluster + mutant .p3d crystal must NEVER emit EVOLUTIONARY_FITNESS_DESTABILIZING: {:?}",
+            rep.issues
+        );
+        prop_assert!(
+            !rep.issues
+                .iter()
+                .any(|i| i.message.contains("Parent-anchored")),
+            "WT without explicit parent must NEVER format as Parent-anchored: {:?}",
+            rep.issues
+        );
+    }
+
+    #[test]
+    fn proptest_p0_3_and_p2_2_orphan_coiled_coil_dms_never_fabricates(
+        repeat_count in 3usize..=5,
+        span_start in 1u16..=20,
+        span_len in 5u16..=20,
+        explicit_pin in any::<bool>(),
+    ) {
+        let f = non_elk_fixture();
+        // Synthetic de novo coiled-coil heptad bundle (DENOVO_3H family) unrelated to fixture cluster.
+        let mut seq = String::from("MGS");
+        for _ in 0..repeat_count {
+            seq.push_str("EEELEKLLKKLEELLEKLLKKGSG");
+        }
+        let seq_u16 = u16::try_from(seq.len()).expect("fits u16");
+        let end = (span_start + span_len - 1).min(seq_u16);
+        let mut q = ConstructAuditQuery::new(&seq);
+        q.dms_span = pvault_core::types::ConstructSpan1::from_raw_1based(span_start, end);
+        if explicit_pin {
+            q.cluster_selector = Some(ClusterSelector::ById(pvault_core::types::ClusterId::ZERO));
+        }
+        let rep = f.service.audit_construct(&q).expect("orphan coiled-coil dms audit");
+        let coh = check_report_coherence(&rep);
+        prop_assert!(coh.is_empty(), "coherence violations: {coh:?}");
+        prop_assert!(rep.dms_window.is_none(), "orphan/unaligned construct must never fabricate dms_window");
+        prop_assert!(rep.chains[0].epistasis_gating_mode.is_none());
+        prop_assert_ne!(
+            rep.status,
+            ConstructPreFlightStatus::Pass,
+            "explicit dms_span on unscorable orphan/pinned-mismatch must never return silent PASS"
+        );
+        if explicit_pin {
+            prop_assert!(
+                rep.issues
+                    .iter()
+                    .any(|i| i.code == AuditIssueCode::ClusterHomologyMismatch
+                        && i.severity == AuditIssueSeverity::Warning)
+            );
+            prop_assert!(
+                !rep.issues
+                    .iter()
+                    .any(|i| i.code == AuditIssueCode::OrphanUnverifiedNovelFold)
+            );
+            prop_assert!(
+                rep.checks
+                    .skipped
+                    .iter()
+                    .any(|s| s.code == AuditSkippedCode::DmsSkipped)
+            );
+        } else {
+            prop_assert!(
+                rep.issues
+                    .iter()
+                    .any(|i| i.code == AuditIssueCode::OrphanUnverifiedNovelFold)
+            );
+            prop_assert!(
+                rep.issues
+                    .iter()
+                    .any(|i| i.code == AuditIssueCode::DmsWindowUnaligned
+                        && i.severity == AuditIssueSeverity::Warning)
+            );
+        }
+    }
+}

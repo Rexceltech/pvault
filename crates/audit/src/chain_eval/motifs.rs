@@ -596,7 +596,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         &ExtraCofactorMergeCtx {
             surface_audit: active_surface,
             has_signal_peptide: bio.has_signal_peptide,
-            clade_neff: stage2.clade_outcome.neff(),
+            clade_neff: stage2.clade_outcome().neff(),
             has_full_cov_resolved_exp_pdb: model.has_full_cov_resolved_exp_pdb,
         },
     );

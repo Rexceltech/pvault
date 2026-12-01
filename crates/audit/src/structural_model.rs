@@ -645,12 +645,12 @@ impl<'evo> DomainEvoView<'evo> {
     #[inline]
     #[must_use]
     pub(crate) fn from_primary_stage2(stage2: &'evo ChainHomologyStage2) -> Option<Self> {
-        let clade_profile = stage2.clade_profile.as_ref()?;
-        let (_, _, hoisted) = stage2.hoisted_tuple.as_ref()?;
+        let clade_profile = stage2.clade_profile()?;
+        let (_, _, hoisted) = stage2.hoisted_tuple()?;
         Some(Self {
             clade_profile,
             hoisted,
-            aligned_cols: stage2.aligned_query_cols.as_deref(),
+            aligned_cols: stage2.aligned_query_cols(),
         })
     }
 }

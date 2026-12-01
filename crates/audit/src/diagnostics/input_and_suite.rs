@@ -718,6 +718,18 @@ pub(crate) fn emit_batch_validation_findings(
     }
 }
 
+/// Closed origin classification for [`BatchDmsDiagOutcome::DmsWindowUnaligned`]
+/// (`INV-P2-2-ORPHAN-DMS-NO-SILENT-PASS-1`).
+#[derive(Clone, Debug)]
+pub(crate) enum DmsWindowUnalignedOrigin {
+    /// Requested span mapped 0 aligned columns against a matched cluster or `.p3d` template
+    /// (e.g. inside an unaligned terminal tag, signal peptide, or insertion).
+    SpanOutsideAlignedCore,
+    /// Construct is an orphan / unaligned de novo sequence with neither a homologous multi-sequence
+    /// cluster nor an admitted `.p3d` structural template in the active vault.
+    OrphanNoHomologOrTemplate { reason: String, remediation: String },
+}
+
 /// Closed Stage-3/4 batch & windowed DMS suite diagnostic outcome replacing direct `CheckEmission`
 /// construction in `chain_eval/mod.rs` and post-hoc DMS escalation in `lib.rs`
 /// (`INV-AUDIT-WRITEONLY-SINK-1`).
@@ -734,6 +746,7 @@ pub(crate) enum BatchDmsDiagOutcome {
     DmsWindowUnaligned {
         chain_id: Option<u32>,
         span: ConstructSpan1,
+        origin: DmsWindowUnalignedOrigin,
     },
     DmsWindowAllLockedOrUnscoreable {
         chain_id: Option<u32>,
@@ -759,7 +772,11 @@ impl BatchDmsDiagOutcome {
         dms: &WindowedDmsReport,
     ) -> Option<Self> {
         if dms.window_cols == 0 {
-            Some(Self::DmsWindowUnaligned { chain_id, span })
+            Some(Self::DmsWindowUnaligned {
+                chain_id,
+                span,
+                origin: DmsWindowUnalignedOrigin::SpanOutsideAlignedCore,
+            })
         } else if dms.top_single_mutants.is_empty() {
             Some(Self::DmsWindowAllLockedOrUnscoreable {
                 chain_id,
@@ -779,6 +796,54 @@ impl BatchDmsDiagOutcome {
             None
         }
     }
+}
+
+fn emit_dms_window_unaligned_warning(
+    chain_id: Option<u32>,
+    span: ConstructSpan1,
+    origin: &DmsWindowUnalignedOrigin,
+    sink: &mut DiagnosticSink,
+) {
+    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
+    let (msg, remediation) = match origin {
+        DmsWindowUnalignedOrigin::SpanOutsideAlignedCore => (
+            format!(
+                "Windowed in-silico DMS ({}..={}) mapped 0 aligned centroid columns (requested span lies inside an unaligned terminal tag, signal peptide, or insertion); 0 single/double mutants evaluated. Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).",
+                span.start_1based(),
+                span.end_1based()
+            ),
+            EXPLICIT_DMS_UNALIGNED_REMEDIATION.to_owned(),
+        ),
+        DmsWindowUnalignedOrigin::OrphanNoHomologOrTemplate {
+            reason,
+            remediation,
+        } => (
+            format!(
+                "Windowed in-silico DMS ({}..={}) mapped 0 aligned columns because {reason} and no admitted 3D structure template is available; 0 single/double mutants evaluated.",
+                span.start_1based(),
+                span.end_1based()
+            ),
+            remediation.clone(),
+        ),
+    };
+    let issue = match chain_id {
+        Some(cid) => AuditIssueDto::for_chain(
+            cid,
+            AuditIssueSeverity::Warning,
+            cat,
+            Some(span),
+            AuditIssueCode::DmsWindowUnaligned,
+            msg,
+        ),
+        None => AuditIssueDto::for_complex(
+            AuditIssueSeverity::Warning,
+            cat,
+            AuditIssueCode::DmsWindowUnaligned,
+            msg,
+        ),
+    }
+    .with_remediation(remediation);
+    sink.emit_issue(issue);
 }
 
 /// Emits Stage-3/4 batch and windowed DMS suite outcomes directly into `sink`.
@@ -803,31 +868,11 @@ pub(crate) fn emit_batch_dms_diag_outcomes(
                 Some(cid) => sink.emit_skipped_chain(cid, AuditSkippedCode::DmsSkipped, reason),
                 None => sink.emit_skipped_complex(AuditSkippedCode::DmsSkipped, reason),
             },
-            BatchDmsDiagOutcome::DmsWindowUnaligned { chain_id, span } => {
-                let msg = format!(
-                    "Windowed in-silico DMS ({}..={}) mapped 0 aligned centroid columns (requested span lies inside an unaligned terminal tag, signal peptide, or insertion); 0 single/double mutants evaluated. Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).",
-                    span.start_1based(),
-                    span.end_1based()
-                );
-                let issue = match *chain_id {
-                    Some(cid) => AuditIssueDto::for_chain(
-                        cid,
-                        AuditIssueSeverity::Warning,
-                        cat,
-                        Some(*span),
-                        AuditIssueCode::DmsWindowUnaligned,
-                        msg,
-                    ),
-                    None => AuditIssueDto::for_complex(
-                        AuditIssueSeverity::Warning,
-                        cat,
-                        AuditIssueCode::DmsWindowUnaligned,
-                        msg,
-                    ),
-                }
-                .with_remediation(EXPLICIT_DMS_UNALIGNED_REMEDIATION);
-                sink.emit_issue(issue);
-            }
+            BatchDmsDiagOutcome::DmsWindowUnaligned {
+                chain_id,
+                span,
+                origin,
+            } => emit_dms_window_unaligned_warning(*chain_id, *span, origin, sink),
             BatchDmsDiagOutcome::DmsWindowAllLockedOrUnscoreable {
                 chain_id,
                 span,
