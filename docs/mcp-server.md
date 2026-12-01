@@ -4,20 +4,7 @@
 
 ---
 
-## 1. Key Design Principles for AI Agents
-
-- **Lean Opinionated 8-Tool Surface (`42` HTTP / `48` stdio params, `< 7,000 B` HTTP / `< 7,500 B` stdio `tools/list`)**: The entire `tools/list` schema is compiled directly from typed Rust `*Params` structs with `#[serde(deny_unknown_fields)]` and transport-scoped schema projection (`output_path` is advertised on `stdio` and omitted/rejected on remote HTTP `/mcp`), minimizing system-prompt token overhead across agent turns. Power-user knobs (e.g. `explain`, custom `algorithm`/`asr_model`, `col_start`/`col_count`, `avoid_enzymes`, `frame1` DNA translation, PDB export) live on `pvault` CLI and REST `/api/v1/*` rather than bloating the LLM tool surface.
-- **Session-Level Scientific Guardrails (`initialize.instructions` & `pvault://guides/scientific-accuracy`)**: The `initialize` handshake returns a compact `instructions` block directing agents to read `pvault://guides/scientific-accuracy` before interpreting biophysical pre-screens or Construct Audit verdicts, while encoding key base-rate and scope guardrails (`coiled_coils`, `longest_idr`, `SKIPPED`/`Info`) inline with zero per-call response bloat.
-- **Hard `< 16,384 B` Response Ceiling (`INV-5.1`)**: Every `tools/call` JSON-RPC response from `pvault-mcp` is strictly bounded under `16,384` bytes (`16 KiB`) (with a lossless `24 KiB` inline cutoff on `pvault_evaluate_construct`) so large MSAs, multi-subunit construct audits, or millions of sequence hits never overflow an LLM's context window.
-- **Narrow Inline Defaults vs. Wide File Exports (`SELECT` & `output_path`)**:
-  - **Inline previews**: `pvault_lookup_accession` returns full untruncated sequences inline by default alongside `O(1)` biophysics and PROSITE motifs (falling back from exact accession to UniProt stem automatically). `pvault_query` returns narrow core projections (~100 B/row, zero `.pvpack` `HeaderPage` decompression) by default when `SELECT` is omitted, and honors explicit `SELECT <cols>` (e.g. `SELECT accession, description, gravy, sequence`) plus opt-in `histograms: true` (default `false`). `pvault_search_homologs` locks `dedup_by_protein=true`, calibrated Karlin-Altschul/3Di E-values, and concise protein descriptions.
-  - **Wide file exports (`output_path`, `stdio` only)**: On local `stdio`, passing `output_path` (`*.tsv`, `*.jsonl`, or `*.fasta`) to `pvault_lookup_accession`, `pvault_query`, or `pvault_search_homologs` executes a summary-free single-pass export of up to `5,000` records directly to disk. Over remote Streamable HTTP MCP, `output_path` is omitted from `tools/list` and rejected prior to dispatch; artifact tools (`pvault_materialize_msa`, `pvault_evaluate_construct`, `pvault_inspect_cluster`) automatically mint `/result/download/{ticket_id}` URLs when needed.
-- **Stateful Handle Chaining (`RoaringBitmap`)**: Filtering, search, and phylogenetic subclade slicing store their full `SeqId` result sets in an in-memory LRU handle store and return a compact `handle_id` (e.g., `@h_0001`). Downstream tools accept `@h_0001` in `where` or `target` (`pvault_materialize_msa`) to narrow searches or materialize `.a3m` files without passing sequence lists through the LLM prompt.
-- **Multi-Vault Routing & Streamable HTTP Sessions**: Attach multiple named `--vault-entry <name>=<path>` and `--p3d-entry <name>=<path>` archives to a single MCP server process. Over HTTP (`POST /mcp` or `POST /api/v1/mcp`), pass the `Mcp-Session-Id` header returned by `initialize` to isolate per-agent handle state (clients that omit `Mcp-Session-Id` route deterministically to a shared stateless fallback session).
-
----
-
-## 2. Client Configuration (Claude Desktop / Cursor / Gemini CLI)
+## 1. Client Configuration (Claude Desktop / Cursor / Gemini CLI)
 
 ### Local `stdio` Transport
 Add the following entry to your `mcpServers` configuration:
@@ -46,7 +33,7 @@ Point any Streamable HTTP MCP client at `/mcp` (or `/api/v1/mcp`):
 {
   "mcpServers": {
     "pvault": {
-      "url": "https://pvault.example.com/mcp"
+      "url": "https://pvault.rexceltech.com/mcp"
     }
   }
 }
@@ -54,7 +41,7 @@ Point any Streamable HTTP MCP client at `/mcp` (or `/api/v1/mcp`):
 
 ---
 
-## 3. Exposed MCP Tools (8 Consolidated Tools)
+## 2. Exposed MCP Tools (8 Consolidated Tools)
 
 | Tool Name | Purpose |
 | :--- | :--- |
@@ -69,7 +56,7 @@ Point any Streamable HTTP MCP client at `/mcp` (or `/api/v1/mcp`):
 
 ---
 
-## 4. Exposed MCP Resources (`resources/list`, `resources/templates/list` & `resources/read`)
+## 3. Exposed MCP Resources (`resources/list`, `resources/templates/list` & `resources/read`)
 
 To keep the 8-tool `tools/list` schema compact (`< 16 KiB`), `pvault-mcp` exposes its embedded **Named Motif Catalog (`@<motif>`)**, **Scientific Query Playbook (`@preset:<id>`)**, **4-Tier `WHERE` DSL Schema**, **PROSITE / Foldseek `3Di` Alphabet**, **Sort/Projection Guide**, and **Multi-Tool Agent Playbooks** via standard MCP `resources/list`, `resources/templates/list`, and `resources/read` calls (with each static/paged catalog page strictly bounded `< 4,096 B` under `INV-MCP-CATALOG-RESOURCES`):
 
@@ -103,6 +90,19 @@ To keep the 8-tool `tools/list` schema compact (`< 16 KiB`), `pvault-mcp` expose
 | `pvault://audit/{handle}/post_crop` | Read counterfactual post-crop delta (`issues`, `checks`, `evaluated_chain_ids`) and per-chain crop/buffer summaries (`<= 24 KiB`) from cached audit `{handle}`. |
 | `pvault://audit/{handle}/dna` | Read byte-chunk paginated codon-optimized DNA, glass-box edits, or `.fna`/`.gb`/`.csv` exports (`?chain_id=N&format=json\|fna\|gb\|csv&section=summary\|seq\|edits&offset=B&limit=N`, `<= 24 KiB`) from cached audit `{handle}` (`RM-143` / `INV-DNA-CODON-OPT-1`). |
 | `pvault://audit/{handle}/raw` | Read UTF-8 char-boundary paginated raw JSON slices (`?offset=B&limit=N`, `<= 24 KiB`) from cached audit `{handle}`. |
+
+---
+
+## 4. Key Design Principles for AI Agents
+
+- **Lean Opinionated 8-Tool Surface (`42` HTTP / `48` stdio params, `< 7,000 B` HTTP / `< 7,500 B` stdio `tools/list`)**: The entire `tools/list` schema is compiled directly from typed Rust `*Params` structs with `#[serde(deny_unknown_fields)]` and transport-scoped schema projection (`output_path` is advertised on `stdio` and omitted/rejected on remote HTTP `/mcp`), minimizing system-prompt token overhead across agent turns. Power-user knobs (e.g. `explain`, custom `algorithm`/`asr_model`, `col_start`/`col_count`, `avoid_enzymes`, `frame1` DNA translation, PDB export) live on `pvault` CLI and REST `/api/v1/*` rather than bloating the LLM tool surface.
+- **Session-Level Scientific Guardrails (`initialize.instructions` & `pvault://guides/scientific-accuracy`)**: The `initialize` handshake returns a compact `instructions` block directing agents to read `pvault://guides/scientific-accuracy` before interpreting biophysical pre-screens or Construct Audit verdicts, while encoding key base-rate and scope guardrails (`coiled_coils`, `longest_idr`, `SKIPPED`/`Info`) inline with zero per-call response bloat.
+- **Hard `< 16,384 B` Response Ceiling (`INV-5.1`)**: Every `tools/call` JSON-RPC response from `pvault-mcp` is strictly bounded under `16,384` bytes (`16 KiB`) (with a lossless `24 KiB` inline cutoff on `pvault_evaluate_construct`) so large MSAs, multi-subunit construct audits, or millions of sequence hits never overflow an LLM's context window.
+- **Narrow Inline Defaults vs. Wide File Exports (`SELECT` & `output_path`)**:
+  - **Inline previews**: `pvault_lookup_accession` returns full untruncated sequences inline by default alongside `O(1)` biophysics and PROSITE motifs (falling back from exact accession to UniProt stem automatically). `pvault_query` returns narrow core projections (~100 B/row, zero `.pvpack` `HeaderPage` decompression) by default when `SELECT` is omitted, and honors explicit `SELECT <cols>` (e.g. `SELECT accession, description, gravy, sequence`) plus opt-in `histograms: true` (default `false`). `pvault_search_homologs` locks `dedup_by_protein=true`, calibrated Karlin-Altschul/3Di E-values, and concise protein descriptions.
+  - **Wide file exports (`output_path`, `stdio` only)**: On local `stdio`, passing `output_path` (`*.tsv`, `*.jsonl`, or `*.fasta`) to `pvault_lookup_accession`, `pvault_query`, or `pvault_search_homologs` executes a summary-free single-pass export of up to `5,000` records directly to disk. Over remote Streamable HTTP MCP, `output_path` is omitted from `tools/list` and rejected prior to dispatch; artifact tools (`pvault_materialize_msa`, `pvault_evaluate_construct`, `pvault_inspect_cluster`) automatically mint `/result/download/{ticket_id}` URLs when needed.
+- **Stateful Handle Chaining (`RoaringBitmap`)**: Filtering, search, and phylogenetic subclade slicing store their full `SeqId` result sets in an in-memory LRU handle store and return a compact `handle_id` (e.g., `@h_0001`). Downstream tools accept `@h_0001` in `where` or `target` (`pvault_materialize_msa`) to narrow searches or materialize `.a3m` files without passing sequence lists through the LLM prompt.
+- **Multi-Vault Routing & Streamable HTTP Sessions**: Attach multiple named `--vault-entry <name>=<path>` and `--p3d-entry <name>=<path>` archives to a single MCP server process. Over HTTP (`POST /mcp` or `POST /api/v1/mcp`), pass the `Mcp-Session-Id` header returned by `initialize` to isolate per-agent handle state (clients that omit `Mcp-Session-Id` route deterministically to a shared stateless fallback session).
 
 ---
 
