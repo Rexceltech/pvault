@@ -1587,32 +1587,13 @@ fn build_initial_chain_viability_dto(
     }
 }
 
-fn build_chain_evaluated_summary(
-    parts: &ChainViabilityBuildParts<'_>,
-    expressed_residues: &[Residue],
-) -> ChainEvaluatedSummary {
+fn build_chain_evaluated_summary(parts: &ChainViabilityBuildParts<'_>) -> ChainEvaluatedSummary {
     let chain_id = u32::try_from(parts.input.idx + 1).unwrap_or(1);
     let surf = parts.stage3.structural_model.surface_audit.as_ref();
     let (primary_template_source, primary_template_accession) = surf.map_or((None, None), |s| {
         (s.template_source, s.template_accession.clone())
     });
     let raw_organelle_skipped = parts.organelle_audit.emits_no_experimental_ref_skip();
-    let cropped_organelle_skipped = if parts.stage3.crop_abstention_reason.is_none()
-        && parts.stage3.soluble_core_crop.crop_applied
-        && let Some(span) = parts.stage3.soluble_core_crop.recommended_span
-    {
-        parts
-            .organelle_audit
-            .for_cropped_span(
-                expressed_residues,
-                span,
-                parts.input.query.intent,
-                parts.input.query.policy().effective_host,
-            )
-            .emits_no_experimental_ref_skip()
-    } else {
-        false
-    };
     ChainEvaluatedSummary {
         chain_id,
         identical_to_chain_id: None,
@@ -1629,7 +1610,7 @@ fn build_chain_evaluated_summary(
             .is_truncated(),
         organelle_skip: super::organelle::OrganelleSkipFlags::from_slices(
             raw_organelle_skipped,
-            cropped_organelle_skipped,
+            false,
         ),
         compartment_hints: parts.annotations.compartment_hints.clone(),
         oxidizing_3d_disulfides: count_oxidizing_3d_disulfides(surf),
@@ -1669,7 +1650,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         evaluate_cytosolic_protein_sol_for_mature_slice(mature_view, input.query.policy());
     // Materialize Stage 3->4 `ChainEvaluatedSummary` directly from frozen Stage 1/2/3 producer
     // state BEFORE moving fields into the wire `ChainViabilityDto` (`INV-W4-3`).
-    let summary = build_chain_evaluated_summary(&parts, expressed_poly.residues());
+    let mut summary = build_chain_evaluated_summary(&parts);
     let mut dto = build_initial_chain_viability_dto(
         &mut parts,
         boundary_cap_audit,
@@ -1677,7 +1658,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         liability_motif_strings,
         nglyc_sites,
     );
-    let diags = attach_variants_and_finalize_diagnostics(
+    let (diags, cropped_organelle_skipped) = attach_variants_and_finalize_diagnostics(
         &mut dto,
         expressed_poly,
         &parts,
@@ -1685,6 +1666,10 @@ pub(super) fn assemble_and_finalize_chain_viability(
         dssp_boundary_ctx.as_mut(),
         nglyc_sites,
         raw_membrane_n_term_topology,
+    );
+    summary.organelle_skip = super::organelle::OrganelleSkipFlags::from_slices(
+        summary.organelle_skip.raw_skipped(),
+        cropped_organelle_skipped,
     );
     (dto, summary, diags)
 }
@@ -2651,7 +2636,7 @@ fn attach_variants_and_finalize_diagnostics(
     dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
     nglyc_sites: &[ClassifiedNglycSite],
     raw_membrane_n_term_topology: MembraneNTermTopology,
-) -> ChainTwoSliceDiagnostics {
+) -> (ChainTwoSliceDiagnostics, bool) {
     let model = &parts.stage3.structural_model;
     let cropped_core_surface = merge_raw_tail_cysteines_and_snapshot_core(
         &mut chain_dto.surface_audit,
@@ -2682,7 +2667,7 @@ fn attach_variants_and_finalize_diagnostics(
         pocket_mask_ref,
         &monomeric_protected_cys,
     ) else {
-        return ChainTwoSliceDiagnostics::default();
+        return (ChainTwoSliceDiagnostics::default(), false);
     };
     chain_dto.recommended_variants = resolved.recommended_variants;
     apply_raw_dto_protein_sol_and_ndegron_gates(
@@ -2713,28 +2698,32 @@ fn attach_variants_and_finalize_diagnostics(
         },
         &mut sp_calibrator,
     );
-    let (full_post_crop, has_post_crop) = match build_cropped_core_chain_diagnostics(
-        chain_dto,
-        cropped_core_surface.as_ref(),
-        parts,
-        &resolved.crop_decision,
-        CroppedCoreAuxInputs {
-            dssp_boundary_ctx,
-            nglyc_sites,
-            raw_membrane_n_term_topology,
-            raw_has_native_leading_sp: resolved.has_native_leading_sp,
-            sp_calibrator: &mut sp_calibrator,
-        },
-    ) {
-        Some(sink) => (sink, true),
-        None => (DiagnosticSink::new(), false),
-    };
+    let (full_post_crop, has_post_crop, cropped_organelle_skipped) =
+        match build_cropped_core_chain_diagnostics(
+            chain_dto,
+            cropped_core_surface.as_ref(),
+            parts,
+            &resolved.crop_decision,
+            CroppedCoreAuxInputs {
+                dssp_boundary_ctx,
+                nglyc_sites,
+                raw_membrane_n_term_topology,
+                raw_has_native_leading_sp: resolved.has_native_leading_sp,
+                sp_calibrator: &mut sp_calibrator,
+            },
+        ) {
+            Some((sink, cropped_org_skip)) => (sink, true, cropped_org_skip),
+            None => (DiagnosticSink::new(), false, false),
+        };
     chain_dto.status = raw_sink.preflight_status();
-    ChainTwoSliceDiagnostics {
-        raw: raw_sink,
-        full_post_crop,
-        has_post_crop,
-    }
+    (
+        ChainTwoSliceDiagnostics {
+            raw: raw_sink,
+            full_post_crop,
+            has_post_crop,
+        },
+        cropped_organelle_skipped,
+    )
 }
 
 fn collect_special_residue_positions(
@@ -3266,7 +3255,7 @@ fn build_cropped_core_chain_diagnostics(
     parts: &ChainViabilityBuildParts<'_>,
     crop_decision: &super::CropDecision,
     mut aux: CroppedCoreAuxInputs<'_, '_, '_>,
-) -> Option<DiagnosticSink> {
+) -> Option<(DiagnosticSink, bool)> {
     let prep = prepare_cropped_slice_data(
         chain_dto,
         cropped_core_surface,
@@ -3350,7 +3339,10 @@ fn build_cropped_core_chain_diagnostics(
         linker_eval: &cropped_linker,
         crop_decision: &prep.cropped_crop_decision,
     };
-    Some(emit_slice_for_parts(parts, &spec))
+    Some((
+        emit_slice_for_parts(parts, &spec),
+        cropped_organelle.emits_no_experimental_ref_skip(),
+    ))
 }
 
 fn rebase_cropped_cleavage_and_cap(

@@ -773,6 +773,7 @@ pub(crate) fn emit_complex_membrane_intent_diagnostics(
 pub(crate) fn emit_deferred_organelle_skipped_diagnostics(
     summaries: &[crate::ChainEvaluatedSummary],
     opt_out_collapse_mask: super::ComplexOptOutCollapseMask,
+    cropped_chain_ids: &[u32],
     raw_sink: &mut DiagnosticSink,
     pre_dedup_post_crop_sink: &mut DiagnosticSink,
 ) {
@@ -804,7 +805,7 @@ pub(crate) fn emit_deferred_organelle_skipped_diagnostics(
                 super::one_d_and_topology::ORGANELLE_NO_EXP_3D_SKIP_REASON,
             );
         }
-        if s.organelle_skip.cropped_skipped() {
+        if s.organelle_skip.cropped_skipped() && cropped_chain_ids.contains(&s.chain_id) {
             pre_dedup_post_crop_sink.emit_skipped_chain(
                 s.chain_id,
                 AuditSkippedCode::OrganelleTargetingCheckSkipped,

@@ -7410,3 +7410,94 @@ fn wave3c_part3_hygiene_organelle_targeting_skipped_rollup() {
     assert_eq!(org_skips_mixed[0].chain_id, Some(2));
     assert_coherent(&rep_mixed, "wave3c part3 organelle rollup heterogeneous");
 }
+
+#[test]
+fn wave3c_part3_organelle_skip_never_fabricates_post_crop_on_uncropped_secreted_sp_chain() {
+    // Regression for R1 Axis 3: in a heterogeneous Secreted multimer where Chain 1 has an
+    // experimental PDB (`raw_skipped=false`) and Chain 2 is AFDB-only (`raw_skipped=true`) with a
+    // native residue-1 SignalPeptideOnly (`crop_applied=true`, `CropDecision::NotNeeded`,
+    // `has_post_crop=false`) plus at least one raw diagnostic issue, deferred organelle-skip
+    // emission must NEVER write Chain 2 into `pre_dedup_post_crop_sink` or fabricate phantom
+    // `post_crop.resolved_codes`.
+    let s1 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let s2 = "MRSLLILVLCFLPLAALGKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRW";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID O1\nP1 {s1}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID O2\nP2 {s2}\n//\n"
+    );
+    let h = open_sto_p3d_vault_unwarmed(
+        &sto,
+        vec![
+            TestP3dChainSpec::new("1EXP_A", s1)
+                .secondary("P1")
+                .resolution(1.6)
+                .build(),
+            TestP3dChainSpec::afdb("AF-P2-F1", s2)
+                .secondary("P2")
+                .build(),
+        ],
+    );
+    let rep = audit_with_intent(
+        &h.service,
+        &format!(">P1\n{s1}\n>P2\n{s2}\n"),
+        ConstructCompartmentIntent::Secreted,
+    );
+    assert!(
+        rep.chains[1]
+            .soluble_core_crop
+            .as_ref()
+            .is_some_and(|c| c.signal_peptide_cleavage_pos.is_some() && !c.crop_applied),
+        "Chain 2 must exercise native SP kept under Secreted intent (CropDecision::NotNeeded): {:?}",
+        rep.chains[1].soluble_core_crop
+    );
+    assert!(
+        rep.issues.iter().any(|i| i.chain_id == Some(2)),
+        "Chain 2 must emit >=1 raw issue so any phantom post_crop sink entry would fabricate resolved_codes: {:?}",
+        rep.issues
+    );
+    assert!(
+        rep.post_crop.is_none(),
+        "uncropped native-SP Secreted chain must NOT fabricate post_crop or resolved_codes: {:?}",
+        rep.post_crop
+    );
+    let org_skips: Vec<_> = rep
+        .checks
+        .skipped
+        .iter()
+        .filter(|s| s.code == AuditSkippedCode::OrganelleTargetingCheckSkipped)
+        .collect();
+    assert_eq!(
+        org_skips.len(),
+        1,
+        "expected 1 per-chain skip: {org_skips:?}"
+    );
+    assert_eq!(org_skips[0].chain_id, Some(2));
+    assert_coherent(&rep, "wave3c part3 secreted sp uncropped organelle skip");
+
+    // Defense-in-depth: even if `cropped_skipped` is set on a summary whose chain_id is absent
+    // from `cropped_chain_ids`, `emit_deferred_organelle_skipped_diagnostics` must not write to
+    // `pre_dedup_post_crop_sink`.
+    let s1_sum = crate::ChainEvaluatedSummary::short_circuit(1, None);
+    let mut s2_sum = crate::ChainEvaluatedSummary::short_circuit(2, None);
+    s2_sum.organelle_skip =
+        crate::chain_eval::organelle::OrganelleSkipFlags::from_slices(true, true);
+    let (mut raw_sink, mut pc_sink) = (DiagnosticSink::new(), DiagnosticSink::new());
+    let defer_mask = crate::diagnostics::ComplexOptOutCollapseMask::from_prepared_and_policy(
+        &[],
+        2,
+        AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted),
+    );
+    crate::diagnostics::multimer::emit_deferred_organelle_skipped_diagnostics(
+        &[s1_sum, s2_sum],
+        defer_mask,
+        &[],
+        &mut raw_sink,
+        &mut pc_sink,
+    );
+    assert_eq!(
+        pc_sink.len(),
+        0,
+        "uncropped chain must not leak into pre_dedup_post_crop_sink"
+    );
+    assert_eq!(raw_sink.len(), 1);
+}

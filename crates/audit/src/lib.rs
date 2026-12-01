@@ -1834,6 +1834,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         diagnostics::multimer::emit_deferred_organelle_skipped_diagnostics(
             valid_summaries,
             ctx.opt_out_collapse_mask,
+            out.cropped_chain_ids,
             out.raw_sink,
             out.pre_dedup_post_crop_sink,
         );
