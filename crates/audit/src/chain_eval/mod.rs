@@ -3596,16 +3596,17 @@ fn evaluate_windowed_dms_mpnn_3d_only_in_frame(
             ctx.cargo_cofactor_pocket_mask,
         );
     };
+    let mpnn_src = Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
     let Some(cargo_span) = frame.cargo_span_expressed else {
-        return Ok(empty_unaligned_dms_report(requested_span));
+        return Ok(empty_unaligned_dms_report(requested_span, mpnn_src));
     };
     if frame.cargo_residues.is_empty() {
-        return Ok(empty_unaligned_dms_report(requested_span));
+        return Ok(empty_unaligned_dms_report(requested_span, mpnn_src));
     }
     let inter_start = requested_span.start_1based().max(cargo_span.start_1based());
     let inter_end = requested_span.end_1based().min(cargo_span.end_1based());
     if inter_start > inter_end {
-        return Ok(empty_unaligned_dms_report(requested_span));
+        return Ok(empty_unaligned_dms_report(requested_span, mpnn_src));
     }
     let cargo_shift = cargo_span.start_1based().saturating_sub(1);
     let local_start = inter_start.saturating_sub(cargo_shift);
@@ -3647,7 +3648,10 @@ fn evaluate_windowed_dms_mpnn_3d_only_in_frame(
     ))
 }
 
-fn empty_unaligned_dms_report(requested_span: ConstructSpan1) -> WindowedDmsReport {
+fn empty_unaligned_dms_report(
+    requested_span: ConstructSpan1,
+    fitness_source: Option<pvault_core::epistasis::FitnessSource>,
+) -> WindowedDmsReport {
     WindowedDmsReport {
         target: pvault_core::epistasis::DmsWindowTarget::Construct {
             span: requested_span,
@@ -3661,7 +3665,7 @@ fn empty_unaligned_dms_report(requested_span: ConstructSpan1) -> WindowedDmsRepo
         locked_positions: Vec::new(),
         unaligned_positions: (requested_span.start_1based()..=requested_span.end_1based())
             .collect(),
-        fitness_source: None,
+        fitness_source,
         top_single_mutants: Vec::new(),
         top_double_mutants: Vec::new(),
     }
@@ -3769,15 +3773,15 @@ fn evaluate_windowed_dms_in_frame(
         );
     };
     let Some(cargo_span) = frame.cargo_span_expressed else {
-        return Ok(empty_unaligned_dms_report(requested_span));
+        return Ok(empty_unaligned_dms_report(requested_span, None));
     };
     if frame.cargo_residues.is_empty() {
-        return Ok(empty_unaligned_dms_report(requested_span));
+        return Ok(empty_unaligned_dms_report(requested_span, None));
     }
     let inter_start = requested_span.start_1based().max(cargo_span.start_1based());
     let inter_end = requested_span.end_1based().min(cargo_span.end_1based());
     if inter_start > inter_end {
-        return Ok(empty_unaligned_dms_report(requested_span));
+        return Ok(empty_unaligned_dms_report(requested_span, None));
     }
     let cargo_shift = cargo_span.start_1based().saturating_sub(1);
     let local_start = inter_start.saturating_sub(cargo_shift);

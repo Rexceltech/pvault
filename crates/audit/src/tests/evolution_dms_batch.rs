@@ -7608,3 +7608,55 @@ fn p2_2_orphan_with_admitted_p3d_template_without_mpnn_weights_warns_truthfully(
     );
     assert_coherent(&rep, "orphan admitted p3d no mpnn");
 }
+
+#[test]
+fn p2_2_tagged_orphan_mpnn_3d_dms_inside_tag_preserves_source_and_coherence() {
+    use pvault_core::epistasis::FitnessSource;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let models = write_tiny_mpnn_model(tmp.path());
+    // His6-TEV tagged de novo orphan with an admitted full-coverage `.p3d` template and `.pvmpnn`
+    // weights; requesting `dms_span = 1..=6` strictly inside the N-terminal tag must preserve
+    // `fitness_source = Some(Mpnn3dOnly)` on the 0-col unaligned DMS report and pass coherence Rule 41.
+    let cargo_denovo =
+        "MGSEEELEKLLKKLEELLEKLLKKGSGGSEEELEKLLKKLEELLEKLLKKGSGGSEEELEKLLKKLEELLEKLLKK";
+    let tagged_denovo = format!("MGSSHHHHHHSSGENLYFQG{cargo_denovo}");
+    let p3d_full = TestP3dChainSpec::new("9TAGO_A", cargo_denovo)
+        .source(StructureSource::WwPdb)
+        .resolution(1.6)
+        .build();
+    let unrelated =
+        "MACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFHNPQRTVWYACDFH";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID UNREL_TAG_MPNN\n#=GF AC PF99917\nU01/1-{} {unrelated}\nU02/1-{} {unrelated}\n//\n",
+        unrelated.len(),
+        unrelated.len()
+    );
+    let svc = build_service_in_dir(tmp.path(), &sto, vec![p3d_full], true)
+        .with_mpnn_models(Arc::clone(&models));
+
+    for detail in [AuditDetailLevel::Full, AuditDetailLevel::Summary] {
+        let mut q = ConstructAuditQuery::new(&tagged_denovo).with_detail(detail);
+        q.dms_span = Some(cspan(1, 6));
+        let rep = svc
+            .audit_construct(&q)
+            .expect("tagged orphan mpnn3d dms inside tag");
+        assert!(rep.chains[0].cluster_id.is_none());
+        let dms = rep
+            .dms_window
+            .as_ref()
+            .expect("unaligned Mpnn3dOnly dms_window");
+        assert_eq!(dms.window_cols, 0);
+        assert_eq!(dms.fitness_source, Some(FitnessSource::Mpnn3dOnly));
+        assert_has_code_sev(
+            &rep.all_diagnostics(),
+            AuditIssueCode::DmsWindowUnaligned,
+            ConstructDiagnosticSeverity::Warning,
+            "tagged orphan mpnn3d dms inside tag",
+        );
+        assert_coherent(
+            &rep,
+            &format!("tagged orphan mpnn3d dms inside tag {detail:?}"),
+        );
+    }
+}
