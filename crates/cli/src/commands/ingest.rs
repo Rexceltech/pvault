@@ -317,9 +317,11 @@ pub(crate) fn cmd_refresh_pdom(args: &RefreshPdomArgs) -> anyhow::Result<()> {
         let val = serde_json::json!({
             "vault_path": vault_path,
             "output_path": stats.output_path,
+            "format": "PVDOM23",
             "num_seqs": stats.num_seqs,
             "num_proteins": stats.num_proteins,
             "num_loci": stats.num_loci,
+            "num_families": stats.num_families,
             "bytes_written": stats.bytes_written,
             "elapsed_secs": elapsed.as_secs_f64(),
             "peak_rss_mib": peak_rss,
@@ -327,13 +329,14 @@ pub(crate) fn cmd_refresh_pdom(args: &RefreshPdomArgs) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
         println!(
-            "Upgraded companion .pdom sidecar (PVDOM22) for {} -> {} ({:.2} MiB)\n  Sequences: {} | Canonical Proteins: {} | Domain Loci: {}\n  Total Time: {:.2?} (Peak RSS: {:.1} MiB)",
+            "Upgraded companion .pdom sidecar (PVDOM23) for {} -> {} ({:.2} MiB)\n  Sequences: {} | Canonical Proteins: {} | Domain Loci: {} | Families: {}\n  Total Time: {:.2?} (Peak RSS: {:.1} MiB)",
             vault_path.display(),
             stats.output_path.display(),
             (stats.bytes_written as f64) / (1024.0 * 1024.0),
             stats.num_seqs,
             stats.num_proteins,
             stats.num_loci,
+            stats.num_families,
             elapsed,
             peak_rss,
         );

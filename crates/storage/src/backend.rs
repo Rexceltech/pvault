@@ -606,8 +606,8 @@ impl LocalMmapStorage {
     }
 
     /// Opens a Monolithic `.pvault` and its companion `.pvpack` using `mmap` without attaching
-    /// any companion `.pdom` sidecar (used by `upgrade_pdom_sidecar_atomic` when refreshing a
-    /// `PVDOM22` `.pdom` sidecar).
+    /// any companion `.pdom` sidecar (used by `upgrade_pdom_sidecar_atomic` when upgrading or
+    /// refreshing a `PVDOM23` `.pdom` sidecar).
     pub fn open_without_dom_sidecar(path: &Path) -> anyhow::Result<Self> {
         Self::open_with_biophys_policy(path, BiophysSchemaPolicy::Strict, false)
     }

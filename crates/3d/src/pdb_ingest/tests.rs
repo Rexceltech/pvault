@@ -3026,3 +3026,178 @@ END
     assert!(hec.chemistry.is_covalent_link());
     assert!(!hec.chemistry.is_coord_valence_verified());
 }
+
+#[test]
+fn test_mmcif_polymer_ptm_exclusion_via_entity_poly_and_chem_comp() {
+    // Verifies Requirement 0A:
+    // - Polymer PTMs: CR2 (GFP chromophore, polymer entity 1 + L-PEPTIDE LINKING),
+    //   DHA (dehydroalanine, PEPTIDE LINKING even with missing entity_id),
+    //   M3L (polymer entity 1 + valid label_seq_id even without _chem_comp row),
+    //   and polymer SEP (known backbone-mapped -> enters polymer chain as Residue::S, NOT hetatm_atoms)
+    //   are all excluded from ligand_contacts.
+    // - Genuine NON-POLYMER ligands/cofactors: ZN, HEM, HEC, ATP, B22 are all retained.
+    let cif = br"data_1PTM
+_entry.id 1PTM
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+_entity_poly.pdbx_strand_id
+1 'polypeptide(L)' A
+loop_
+_chem_comp.id
+_chem_comp.type
+HIS 'L-peptide linking'
+CYS 'L-peptide linking'
+CR2 'L-PEPTIDE LINKING'
+DHA 'peptide linking'
+SEP 'L-peptide linking'
+ZN  NON-POLYMER
+HEM NON-POLYMER
+HEC NON-POLYMER
+ATP NON-POLYMER
+B22 NON-POLYMER
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . HIS A 1 1 ? 5.0 0.0 0.0 15.0 A 1
+ATOM 2 C CA . HIS A 1 1 ? 6.0 0.0 0.0 15.0 A 1
+ATOM 3 C C . HIS A 1 1 ? 6.5 1.4 0.0 15.0 A 1
+ATOM 4 N NE2 . HIS A 1 1 ? 2.0 0.0 0.0 15.0 A 1
+ATOM 5 N N . HIS A 1 2 ? 0.0 5.0 0.0 15.0 A 1
+ATOM 6 C CA . HIS A 1 2 ? 0.0 6.0 0.0 15.0 A 1
+ATOM 7 C C . HIS A 1 2 ? 1.4 6.5 0.0 15.0 A 1
+ATOM 8 N NE2 . HIS A 1 2 ? 0.0 2.0 0.0 15.0 A 1
+ATOM 9 N N . CYS A 1 3 ? 0.0 0.0 5.0 15.0 A 1
+ATOM 10 C CA . CYS A 1 3 ? 0.0 0.0 6.0 15.0 A 1
+ATOM 11 C C . CYS A 1 3 ? 1.4 0.0 6.5 15.0 A 1
+ATOM 12 S SG . CYS A 1 3 ? 0.0 0.0 2.1 15.0 A 1
+HETATM 13 N N . SEP A 1 4 ? 20.0 0.0 0.0 15.0 A 1
+HETATM 14 C CA . SEP A 1 4 ? 21.0 0.0 0.0 15.0 A 1
+HETATM 15 C C . SEP A 1 4 ? 21.5 1.4 0.0 15.0 A 1
+HETATM 16 O OG . SEP A 1 4 ? 20.0 2.0 0.0 15.0 A 1
+HETATM 17 C C1 . CR2 A 1 5 ? 2.0 0.0 0.0 15.0 A 1
+HETATM 18 N N2 . CR2 A 1 5 ? 2.5 0.5 0.0 15.0 A 1
+HETATM 19 C CA . DHA A . . ? 2.0 0.5 0.0 15.0 A 1
+HETATM 20 C CB . DHA A . . ? 2.5 1.0 0.0 15.0 A 1
+HETATM 21 N NZ . M3L A 1 6 ? 2.0 0.0 0.5 15.0 A 1
+HETATM 22 C CM1 . M3L A 1 6 ? 2.5 0.0 1.0 15.0 A 1
+HETATM 23 ZN ZN . ZN B 2 . ? 0.0 0.0 0.0 12.0 A 1
+HETATM 24 FE FE . HEM C 3 . ? 2.2 0.2 0.2 14.0 A 1
+HETATM 25 C CAB . HEC D 4 . ? 0.0 0.0 3.8 14.0 A 1
+HETATM 26 P PA . ATP E 5 . ? 20.0 3.0 0.0 16.0 A 1
+HETATM 27 C C1 . B22 F 6 . ? 20.5 3.2 0.0 16.0 A 1
+";
+    let chains = parse_mmcif_bytes(cif, Some("1ptm.cif")).expect("parse 1PTM");
+    assert_eq!(chains.len(), 1);
+    let ch = &chains[0];
+
+    // SEP entered the polymer chain as Residue::S (4 polymer residues total: HIS, HIS, CYS, SEP->S).
+    assert_eq!(
+        ch.models[0].residues,
+        vec![Residue::H, Residue::H, Residue::C, Residue::S]
+    );
+
+    let codes: Vec<&str> = ch.ligand_contacts.iter().map(|l| l.code.as_str()).collect();
+    for forbidden in ["CR2", "DHA", "M3L", "SEP"] {
+        assert!(
+            !codes.contains(&forbidden),
+            "polymer-linked PTM {forbidden} must be excluded from ligand_contacts; got {codes:?}"
+        );
+    }
+    for required in ["ZN", "HEM", "HEC", "ATP", "B22"] {
+        assert!(
+            codes.contains(&required),
+            "genuine non-polymer ligand/cofactor {required} must be retained; got {codes:?}"
+        );
+    }
+}
+
+#[test]
+fn test_mmcif_polymer_ptm_exclusion_scalar_entity_poly_late_col_and_trailing_chem_comp() {
+    // Verifies:
+    // - Scalar (non-loop) `_entity_poly.entity_id 1`
+    // - `_atom_site.label_entity_id` placed AFTER `pdbx_PDB_model_num` (late column order)
+    // - Trailing `_chem_comp` loop appearing AFTER `_atom_site` (compaction pass)
+    // - `PEPTIDE-LIKE` non-polymer inhibitor (B22) is NOT excluded while `DNA linking` / `RNA linking` /
+    //   `D-peptide linking` and polymer-entity PTMs (`CR2`) ARE excluded.
+    let cif = br"data_1LAT
+_entry.id 1LAT
+_entity_poly.entity_id 1
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+_atom_site.label_entity_id
+ATOM 1 N N . HIS A 1 ? 5.0 0.0 0.0 15.0 A 1 1
+ATOM 2 C CA . HIS A 1 ? 6.0 0.0 0.0 15.0 A 1 1
+ATOM 3 C C . HIS A 1 ? 6.5 1.4 0.0 15.0 A 1 1
+ATOM 4 N NE2 . HIS A 1 ? 2.0 0.0 0.0 15.0 A 1 1
+ATOM 5 N N . HIS A 2 ? 0.0 5.0 0.0 15.0 A 1 1
+ATOM 6 C CA . HIS A 2 ? 0.0 6.0 0.0 15.0 A 1 1
+ATOM 7 C C . HIS A 2 ? 1.4 6.5 0.0 15.0 A 1 1
+ATOM 8 N NE2 . HIS A 2 ? 0.0 2.0 0.0 15.0 A 1 1
+ATOM 9 N N . CYS A 3 ? 0.0 0.0 5.0 15.0 A 1 1
+ATOM 10 C CA . CYS A 3 ? 0.0 0.0 6.0 15.0 A 1 1
+ATOM 11 C C . CYS A 3 ? 1.4 0.0 6.5 15.0 A 1 1
+ATOM 12 S SG . CYS A 3 ? 0.0 0.0 2.1 15.0 A 1 1
+HETATM 13 C C1 . CR2 A 4 ? 2.5 0.0 0.0 15.0 A 1 1
+HETATM 14 C C1 . XDP B . ? 2.5 0.5 0.0 15.0 A 1 2
+HETATM 15 P P . PSU C . ? 2.5 1.0 0.0 15.0 A 1 3
+HETATM 16 C C1 . B22 D . ? 2.8 0.0 0.0 15.0 A 1 4
+HETATM 17 P PA . ATP E . ? 3.0 0.0 0.0 15.0 A 1 5
+loop_
+_chem_comp.id
+_chem_comp.type
+XDP 'D-peptide linking'
+PSU 'RNA linking'
+B22 'PEPTIDE-LIKE'
+ATP NON-POLYMER
+";
+    let chains = parse_mmcif_bytes(cif, Some("1lat.cif")).expect("parse 1LAT");
+    assert_eq!(chains.len(), 1);
+    let codes: Vec<&str> = chains[0]
+        .ligand_contacts
+        .iter()
+        .map(|l| l.code.as_str())
+        .collect();
+    assert!(
+        !codes.contains(&"CR2"),
+        "CR2 excluded via scalar entity_poly + late label_entity_id"
+    );
+    assert!(
+        !codes.contains(&"XDP"),
+        "XDP excluded via trailing _chem_comp D-peptide linking"
+    );
+    assert!(
+        !codes.contains(&"PSU"),
+        "PSU excluded via trailing _chem_comp RNA linking"
+    );
+    assert!(codes.contains(&"B22"), "PEPTIDE-LIKE B22 must be retained");
+    assert!(codes.contains(&"ATP"), "NON-POLYMER ATP must be retained");
+}

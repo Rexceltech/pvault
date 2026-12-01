@@ -28,7 +28,7 @@ pub struct BiologicalExtremesCorpus {
     pub legacy_reader: Arc<VaultReader<LocalMmapStorage>>,
 }
 
-/// Asymmetric 2-vault fixture where `pfam_reader` carries a `PVDOM22` `.pdom` sidecar and
+/// Asymmetric 2-vault fixture where `pfam_reader` carries a `PVDOM23` `.pdom` sidecar and
 /// `unannotated_reader` has `domain_sidecar().is_none() && metadata().family_count() == 0`.
 pub struct FederatedPdomPairFixture {
     pub pfam_reader: Arc<VaultReader<LocalMmapStorage>>,
@@ -623,7 +623,7 @@ fn verify_core_extremes(dtos: &[BiophysicsSummaryDto], max_idr_seen: u16) -> any
 }
 
 /// Builds a 2-vault federated test pair where Vault 1 (`pfam_reader`) carries a populated
-/// `PVDOM22` `.pdom` sidecar and Vault 2 (`unannotated_reader`) has zero families
+/// `PVDOM23` `.pdom` sidecar and Vault 2 (`unannotated_reader`) has zero families
 /// (`domain_sidecar().is_none() && metadata().family_count() == 0`) so `INV-FED-ARCH-PARTIAL-7`
 /// Kleene 3-valued logic is guaranteed active.
 pub fn build_federated_pdom_pair(dir: &Path) -> anyhow::Result<FederatedPdomPairFixture> {
@@ -685,7 +685,7 @@ pub fn build_federated_pdom_pair(dir: &Path) -> anyhow::Result<FederatedPdomPair
     let pfam_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?);
     let unannotated_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&unann_path)?)?);
     if pfam_reader.domain_sidecar().is_none() {
-        anyhow::bail!("pfam_reader must carry a PVDOM22 .pdom sidecar");
+        anyhow::bail!("pfam_reader must carry a PVDOM23 .pdom sidecar");
     }
     if unannotated_reader.domain_sidecar().is_some()
         || unannotated_reader.metadata().family_count() != 0

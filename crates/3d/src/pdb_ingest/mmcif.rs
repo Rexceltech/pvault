@@ -172,12 +172,12 @@ impl MmcifAtomSiteColumns {
         cols.max_col_base = cols
             .max_col_xyz_b
             .max(cols.asym_id.unwrap_or(0))
-            .max(cols.model_num.unwrap_or(0));
+            .max(cols.model_num.unwrap_or(0))
+            .max(cols.label_entity_id.unwrap_or(0));
         cols.max_col_with_sifts = cols
             .max_col_base
             .max(cols.sifts_acc.unwrap_or(0))
-            .max(cols.label_asym_id.unwrap_or(0))
-            .max(cols.label_entity_id.unwrap_or(0));
+            .max(cols.label_asym_id.unwrap_or(0));
         cols.is_valid().then_some(cols)
     }
 }
@@ -555,11 +555,82 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
     }
 }
 
+#[derive(Copy, Clone)]
+struct MmcifHetatmProvenance<'a> {
+    comp_tok: &'a [u8],
+    entity_id_tok: Option<&'a [u8]>,
+    has_valid_label_seq_id: bool,
+}
+
 #[inline]
-fn try_push_mmcif_non_polymer_hetatm(
-    cols: &MmcifAtomSiteColumns,
-    tokens: &[&[u8]],
+fn is_excluded_polymer_ptm_hetatm(
+    meta: &ExtractedStructureMeta,
+    comp_tok: &[u8],
+    entity_id_tok: Option<&[u8]>,
+    has_valid_label_seq_id: bool,
+) -> bool {
+    let on_polymer_entity =
+        has_valid_label_seq_id && entity_id_tok.is_some_and(|ent| meta.is_polymer_entity_id(ent));
+    on_polymer_entity || meta.is_polymer_linking_ccd_code(trim_ascii_fast(comp_tok))
+}
+
+fn compact_excluded_polymer_ptm_hetatms(
+    meta: &ExtractedStructureMeta,
     hetatm_atoms: &mut Vec<HetatmHeavyAtom>,
+    provenance: &[MmcifHetatmProvenance<'_>],
+) {
+    if hetatm_atoms.is_empty()
+        || (meta.polymer_entity_ids.is_empty() && meta.polymer_linking_ccd_codes.is_empty())
+    {
+        return;
+    }
+    let mut write_idx = 0usize;
+    for read_idx in 0..hetatm_atoms.len() {
+        let prov = provenance[read_idx];
+        if !is_excluded_polymer_ptm_hetatm(
+            meta,
+            prov.comp_tok,
+            prov.entity_id_tok,
+            prov.has_valid_label_seq_id,
+        ) {
+            if write_idx != read_idx {
+                hetatm_atoms[write_idx] = hetatm_atoms[read_idx];
+            }
+            write_idx += 1;
+        }
+    }
+    hetatm_atoms.truncate(write_idx);
+}
+
+struct MmcifAtomRowSink<'a> {
+    row_tokens: [&'a [u8]; MAX_MMCIF_COLS],
+    cursor: ActiveMmcifResidueCursor<'a>,
+    meta: ExtractedStructureMeta,
+    builders: Vec<ChainModelBuilder>,
+    hetatm_atoms: Vec<HetatmHeavyAtom>,
+    hetatm_provenance: Vec<MmcifHetatmProvenance<'a>>,
+}
+
+impl Default for MmcifAtomRowSink<'_> {
+    fn default() -> Self {
+        Self {
+            row_tokens: [&[]; MAX_MMCIF_COLS],
+            cursor: ActiveMmcifResidueCursor::default(),
+            meta: ExtractedStructureMeta::default(),
+            builders: Vec::new(),
+            hetatm_atoms: Vec::new(),
+            hetatm_provenance: Vec::new(),
+        }
+    }
+}
+
+#[inline]
+fn try_push_mmcif_non_polymer_hetatm<'a>(
+    cols: &MmcifAtomSiteColumns,
+    tokens: &[&'a [u8]],
+    meta: &ExtractedStructureMeta,
+    hetatm_atoms: &mut Vec<HetatmHeavyAtom>,
+    hetatm_provenance: &mut Vec<MmcifHetatmProvenance<'a>>,
 ) -> bool {
     let Some(comp_tok) = MmcifAtomSiteColumns::tok(cols.comp_id, tokens) else {
         return true;
@@ -567,14 +638,20 @@ fn try_push_mmcif_non_polymer_hetatm(
     if trim_ascii_fast(comp_tok) == b"HOH" {
         return true;
     }
+    let has_valid_label_seq_id = cols.label_seq_id.is_some_and(|c| {
+        MmcifAtomSiteColumns::tok(Some(c), tokens)
+            .and_then(clean_mmcif_val_bytes)
+            .is_some()
+    });
     let is_polymer_hetatm = parse_three_letter_residue_bytes(comp_tok).is_some()
-        && cols.label_seq_id.is_none_or(|c| {
-            MmcifAtomSiteColumns::tok(Some(c), tokens)
-                .and_then(clean_mmcif_val_bytes)
-                .is_some()
-        });
+        && (cols.label_seq_id.is_none() || has_valid_label_seq_id);
     if is_polymer_hetatm {
         return false;
+    }
+    let entity_id_tok =
+        MmcifAtomSiteColumns::tok(cols.label_entity_id, tokens).and_then(clean_mmcif_val_bytes);
+    if is_excluded_polymer_ptm_hetatm(meta, comp_tok, entity_id_tok, has_valid_label_seq_id) {
+        return true;
     }
     let model_tok = MmcifAtomSiteColumns::tok(cols.model_num, tokens).unwrap_or(b"1");
     let model_num = parse_u16_fast_bytes(model_tok).unwrap_or(1);
@@ -611,6 +688,11 @@ fn try_push_mmcif_non_polymer_hetatm(
                 xyz: [x, y, z],
                 donor_kind,
                 instance_key,
+            });
+            hetatm_provenance.push(MmcifHetatmProvenance {
+                comp_tok,
+                entity_id_tok,
+                has_valid_label_seq_id,
             });
         }
     }
@@ -715,18 +797,57 @@ fn capture_chain_atom_metadata(
 }
 
 #[inline]
+fn record_mmcif_atom_coords(
+    cols: &MmcifAtomSiteColumns,
+    tokens: &[&[u8]],
+    atom_kind: MmcifAtomKind,
+    hdr: ResidueAtomHeader,
+    builder: &mut ChainModelBuilder,
+) {
+    let (Some(x), Some(y), Some(z)) = (
+        MmcifAtomSiteColumns::tok(cols.cartn_x, tokens).and_then(parse_f32_fast_bytes),
+        MmcifAtomSiteColumns::tok(cols.cartn_y, tokens).and_then(parse_f32_fast_bytes),
+        MmcifAtomSiteColumns::tok(cols.cartn_z, tokens).and_then(parse_f32_fast_bytes),
+    ) else {
+        return;
+    };
+    match atom_kind {
+        MmcifAtomKind::Backbone(slot) => {
+            let b_iso = if builder.needs_b_factor(hdr, slot) {
+                MmcifAtomSiteColumns::tok(cols.b_iso, tokens)
+                    .and_then(parse_f32_fast_bytes)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            builder.push_atom(hdr, slot, [x, y, z], b_iso);
+        }
+        MmcifAtomKind::Sidechain {
+            chi_slot,
+            coordinating,
+            is_sulfur,
+        } => {
+            if let Some(c_slot) = chi_slot {
+                builder.push_chi_atom(hdr, c_slot, [x, y, z]);
+            }
+            if coordinating && builder.model_num == 1 {
+                builder.push_sidechain_atom_with_sulfur(hdr, [x, y, z], is_sulfur);
+            }
+        }
+        MmcifAtomKind::HetatmLigand => {}
+    }
+}
+
+#[inline]
 fn push_mmcif_atom_row<'a>(
     cols: &MmcifAtomSiteColumns,
     line_bytes: &'a [u8],
-    row_tokens: &mut [&'a [u8]; MAX_MMCIF_COLS],
-    cursor: &mut ActiveMmcifResidueCursor<'a>,
-    meta: &mut ExtractedStructureMeta,
-    builders: &mut Vec<ChainModelBuilder>,
-    hetatm_atoms: &mut Vec<HetatmHeavyAtom>,
+    sink: &mut MmcifAtomRowSink<'a>,
 ) {
-    let cur_b = cursor
+    let cur_b = sink
+        .cursor
         .valid
-        .then(|| builders.get(cursor.builder_idx))
+        .then(|| sink.builders.get(sink.cursor.builder_idx))
         .flatten();
     let need_sifts = cols.sifts_acc.is_some() && cur_b.is_none_or(|b| b.sifts_accession.is_empty());
     let need_label_meta = (cols.label_asym_id.is_some()
@@ -736,12 +857,12 @@ fn push_mmcif_atom_row<'a>(
         line_bytes,
         cols,
         need_sifts || need_label_meta,
-        cursor,
-        row_tokens,
+        &sink.cursor,
+        &mut sink.row_tokens,
     ) else {
         return;
     };
-    let tokens = &row_tokens[..num_tokens];
+    let tokens = &sink.row_tokens[..num_tokens];
 
     let is_hetatm = if cols.group_pdb.is_some() {
         match MmcifAtomSiteColumns::tok(cols.group_pdb, tokens) {
@@ -756,7 +877,15 @@ fn push_mmcif_atom_row<'a>(
     let alt_loc =
         MmcifAtomSiteColumns::tok(cols.alt_id, tokens).map_or(b' ', normalize_alt_loc_byte);
 
-    if is_hetatm && try_push_mmcif_non_polymer_hetatm(cols, tokens, hetatm_atoms) {
+    if is_hetatm
+        && try_push_mmcif_non_polymer_hetatm(
+            cols,
+            tokens,
+            &sink.meta,
+            &mut sink.hetatm_atoms,
+            &mut sink.hetatm_provenance,
+        )
+    {
         return;
     }
 
@@ -784,50 +913,17 @@ fn push_mmcif_atom_row<'a>(
             alt_loc,
             occ_q,
         },
-        cursor,
-        builders,
+        &mut sink.cursor,
+        &mut sink.builders,
     ) else {
         return;
     };
 
-    let (Some(x), Some(y), Some(z)) = (
-        MmcifAtomSiteColumns::tok(cols.cartn_x, tokens).and_then(parse_f32_fast_bytes),
-        MmcifAtomSiteColumns::tok(cols.cartn_y, tokens).and_then(parse_f32_fast_bytes),
-        MmcifAtomSiteColumns::tok(cols.cartn_z, tokens).and_then(parse_f32_fast_bytes),
-    ) else {
-        return;
-    };
-
-    let builder = &mut builders[builder_idx];
+    let builder = &mut sink.builders[builder_idx];
     if !same_res_continuation || need_sifts || need_label_meta {
-        capture_chain_atom_metadata(cols, tokens, need_sifts, builder, meta);
+        capture_chain_atom_metadata(cols, tokens, need_sifts, builder, &mut sink.meta);
     }
-
-    match atom_kind {
-        MmcifAtomKind::Backbone(slot) => {
-            let b_iso = if builder.needs_b_factor(hdr, slot) {
-                MmcifAtomSiteColumns::tok(cols.b_iso, tokens)
-                    .and_then(parse_f32_fast_bytes)
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            builder.push_atom(hdr, slot, [x, y, z], b_iso);
-        }
-        MmcifAtomKind::Sidechain {
-            chi_slot,
-            coordinating,
-            is_sulfur,
-        } => {
-            if let Some(c_slot) = chi_slot {
-                builder.push_chi_atom(hdr, c_slot, [x, y, z]);
-            }
-            if coordinating && builder.model_num == 1 {
-                builder.push_sidechain_atom_with_sulfur(hdr, [x, y, z], is_sulfur);
-            }
-        }
-        MmcifAtomKind::HetatmLigand => {}
-    }
+    record_mmcif_atom_coords(cols, tokens, atom_kind, hdr, builder);
 }
 
 #[inline]
@@ -1071,6 +1167,9 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
                 .ok()
                 .and_then(ExperimentalResolution::from_angstroms);
         }
+        "_entity_poly.entity_id" => {
+            meta.record_polymer_entity_id(val);
+        }
         "_entity_poly.pdbx_seq_one_letter_code_can" => {
             let n = count_mmcif_entity_poly_residues(val);
             if n > 0 {
@@ -1082,6 +1181,14 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
             if n > 0 {
                 meta.full_chain_len = n;
             }
+        }
+        "_chem_comp.id" => {
+            val.clone_into(&mut meta.pending_scalar_chem_comp.id);
+            meta.flush_pending_scalar_chem_comp();
+        }
+        "_chem_comp.type" => {
+            val.clone_into(&mut meta.pending_scalar_chem_comp.comp_type);
+            meta.flush_pending_scalar_chem_comp();
         }
         _ => apply_mmcif_assembly_kv(key, val, meta),
     }
@@ -1141,6 +1248,7 @@ enum MmcifMetadataTableKind {
     StructAssemblyGen = 7,
     MaQaMetric = 8,
     MaQaMetricGlobal = 9,
+    ChemComp = 10,
 }
 
 impl MmcifMetadataTableKind {
@@ -1166,6 +1274,8 @@ impl MmcifMetadataTableKind {
             Some(Self::MaQaMetric)
         } else if col_tag.starts_with("_ma_qa_metric_global.") {
             Some(Self::MaQaMetricGlobal)
+        } else if col_tag.starts_with("_chem_comp.") {
+            Some(Self::ChemComp)
         } else {
             None
         }
@@ -1486,7 +1596,8 @@ impl MmcifStandardMetaTable {
                 | (MmcifMetadataTableKind::EntitySrcGen, "_entity_src_gen.entity_id")
                 | (MmcifMetadataTableKind::StructRef, "_struct_ref.id")
                 | (MmcifMetadataTableKind::MaQaMetric, "_ma_qa_metric.id")
-                | (MmcifMetadataTableKind::MaQaMetricGlobal, "_ma_qa_metric_global.metric_id") => {
+                | (MmcifMetadataTableKind::MaQaMetricGlobal, "_ma_qa_metric_global.metric_id")
+                | (MmcifMetadataTableKind::ChemComp, "_chem_comp.id") => {
                     table.col_a = Some(idx);
                 }
                 (MmcifMetadataTableKind::Entity, "_entity.pdbx_description")
@@ -1498,7 +1609,8 @@ impl MmcifStandardMetaTable {
                 )
                 | (MmcifMetadataTableKind::StructRef, "_struct_ref.entity_id")
                 | (MmcifMetadataTableKind::MaQaMetric, "_ma_qa_metric.name")
-                | (MmcifMetadataTableKind::MaQaMetricGlobal, "_ma_qa_metric_global.model_id") => {
+                | (MmcifMetadataTableKind::MaQaMetricGlobal, "_ma_qa_metric_global.model_id")
+                | (MmcifMetadataTableKind::ChemComp, "_chem_comp.type") => {
                     table.col_b = Some(idx);
                 }
                 (
@@ -1554,9 +1666,18 @@ impl MmcifStandardMetaTable {
             MmcifMetadataTableKind::MaQaMetricGlobal => {
                 self.apply_ma_qa_metric_global_row(row, meta);
             }
+            MmcifMetadataTableKind::ChemComp => self.apply_chem_comp_row(row, meta),
             MmcifMetadataTableKind::StructRefSeq
             | MmcifMetadataTableKind::StructOperList
             | MmcifMetadataTableKind::StructAssemblyGen => {}
+        }
+    }
+
+    fn apply_chem_comp_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        if let (Some(id), Some(comp_type)) =
+            (Self::cell(self.col_a, row), Self::cell(self.col_b, row))
+        {
+            meta.record_chem_comp(id, comp_type);
         }
     }
 
@@ -1606,6 +1727,7 @@ impl MmcifStandardMetaTable {
         let Some(eid) = Self::cell(self.col_a, row) else {
             return;
         };
+        meta.record_polymer_entity_id(eid);
         let strands_opt = Self::cell(self.col_b, row);
         let seq_len = Self::cell(self.col_c, row)
             .map(count_mmcif_entity_poly_residues)
@@ -2021,12 +2143,8 @@ pub fn parse_mmcif_bytes(
     raw_bytes: &[u8],
     file_name_hint: Option<&str>,
 ) -> anyhow::Result<Vec<ParsedStructureChain>> {
-    let mut meta = ExtractedStructureMeta::default();
-    let mut builders: Vec<ChainModelBuilder> = Vec::new();
-    let mut hetatm_atoms: Vec<HetatmHeavyAtom> = Vec::new();
+    let mut sink = MmcifAtomRowSink::default();
     let mut kv_tokens: Vec<&str> = Vec::with_capacity(8);
-    let mut row_tokens: [&[u8]; MAX_MMCIF_COLS] = [&[]; MAX_MMCIF_COLS];
-    let mut cursor = ActiveMmcifResidueCursor::default();
     let mut current_loop_headers: Vec<&str> = Vec::with_capacity(32);
     let mut meta_accum = MmcifMetaRowAccumulator::default();
     let mut outside_semi = OutsideSemicolonKv::default();
@@ -2044,12 +2162,12 @@ pub fn parse_mmcif_bytes(
         if let MmcifLoopState::MetaRows(ref table) = loop_state
             && (meta_accum.in_semicolon || b0 == b';')
         {
-            meta_accum.feed_line(raw_line, bytes, table, &mut kv_tokens, &mut meta)?;
+            meta_accum.feed_line(raw_line, bytes, table, &mut kv_tokens, &mut sink.meta)?;
             continue;
         }
 
         if matches!(loop_state, MmcifLoopState::Outside)
-            && outside_semi.try_consume_line(raw_line, bytes, &mut kv_tokens, &mut meta)
+            && outside_semi.try_consume_line(raw_line, bytes, &mut kv_tokens, &mut sink.meta)
         {
             continue;
         }
@@ -2060,7 +2178,7 @@ pub fn parse_mmcif_bytes(
                 current_loop_headers.clear();
                 meta_accum.clear();
                 outside_semi.clear();
-                cursor.valid = false;
+                sink.cursor.valid = false;
             }
             continue;
         }
@@ -2070,7 +2188,7 @@ pub fn parse_mmcif_bytes(
             current_loop_headers.clear();
             meta_accum.clear();
             outside_semi.clear();
-            cursor.valid = false;
+            sink.cursor.valid = false;
             continue;
         }
 
@@ -2081,23 +2199,15 @@ pub fn parse_mmcif_bytes(
         match loop_state {
             MmcifLoopState::AtomSiteRows(ref cols) => {
                 if b0 != b'_' && !bytes.starts_with(b"data_") {
-                    push_mmcif_atom_row(
-                        cols,
-                        bytes,
-                        &mut row_tokens,
-                        &mut cursor,
-                        &mut meta,
-                        &mut builders,
-                        &mut hetatm_atoms,
-                    );
+                    push_mmcif_atom_row(cols, bytes, &mut sink);
                     continue;
                 }
                 loop_state = MmcifLoopState::Outside;
-                cursor.valid = false;
+                sink.cursor.valid = false;
             }
             MmcifLoopState::MetaRows(ref table) => {
                 if b0 != b'_' && !bytes.starts_with(b"data_") {
-                    meta_accum.feed_line(raw_line, bytes, table, &mut kv_tokens, &mut meta)?;
+                    meta_accum.feed_line(raw_line, bytes, table, &mut kv_tokens, &mut sink.meta)?;
                     continue;
                 }
                 meta_accum.clear();
@@ -2116,20 +2226,25 @@ pub fn parse_mmcif_bytes(
             | MmcifLoopState::NonAtomHeaders => {}
         }
 
-        apply_outside_loop_line(bytes, b0, &mut kv_tokens, &mut outside_semi, &mut meta)?;
+        apply_outside_loop_line(bytes, b0, &mut kv_tokens, &mut outside_semi, &mut sink.meta)?;
     }
 
-    if builders.is_empty() {
+    if sink.builders.is_empty() {
         let _ = std::str::from_utf8(raw_bytes)
             .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
     }
 
-    meta.finalize_extracted_metadata();
+    sink.meta.finalize_extracted_metadata();
+    compact_excluded_polymer_ptm_hetatms(
+        &sink.meta,
+        &mut sink.hetatm_atoms,
+        &sink.hetatm_provenance,
+    );
 
     Ok(group_builders_into_chains(
-        builders,
-        &meta,
+        sink.builders,
+        &sink.meta,
         file_name_hint,
-        &hetatm_atoms,
+        &sink.hetatm_atoms,
     ))
 }

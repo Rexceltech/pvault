@@ -281,6 +281,7 @@ fn inspect_vault_overview(
     let view = service.reader().index_view();
     let (biophys_fp_hex, biophys_fp_status) =
         format_biophys_algo_fingerprint(view.soa_biophys().as_ref());
+    let dom_opt = service.reader().domain_sidecar();
     if args.json {
         let mut val = serde_json::to_value(&overview)?;
         val["biophys_algo_fingerprint"] = serde_json::to_value(&biophys_fp_hex)?;
@@ -290,6 +291,14 @@ fn inspect_vault_overview(
             "superblock_count": sb_count,
             "bucket_count": bucket_count,
         });
+        if let Some(dom) = dom_opt {
+            val["dom_sidecar"] = serde_json::json!({
+                "format": "PVDOM23",
+                "num_proteins": dom.num_proteins(),
+                "num_loci": dom.num_loci(),
+                "num_families": dom.num_families(),
+            });
+        }
         println!("{}", serde_json::to_string_pretty(&val)?);
         return Ok(());
     }
@@ -323,6 +332,14 @@ fn inspect_vault_overview(
         );
     }
     print!("{}", format_provenance_block_text(&overview.provenance));
+    if let Some(dom) = dom_opt {
+        println!(
+            "  Companion Domain Sidecar (.pdom, PVDOM23): proteins={}, loci={}, families={}",
+            dom.num_proteins(),
+            dom.num_loci(),
+            dom.num_families(),
+        );
+    }
     if let Some(ref tax_prov) = overview.companion_taxonomy_provenance {
         println!(
             "  Companion Taxonomy (tax.pvtax): {} (release {}, {} [{}])",

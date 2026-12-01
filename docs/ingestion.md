@@ -80,7 +80,7 @@ pvault merge-3d \
 ```
 
 ### Zero-Copy Domain Sidecar Upgrade (`pvault refresh-pdom`)
-Upgrade or rebuild a companion `<vault>.pdom` (`PVDOM22` normalized `DomainLocusId` CSR) directly from `Section 4` of an existing `.pvault` without re-ingesting `.pvault` or `.pvpack` payloads:
+Upgrade or rebuild a companion `<vault>.pdom` (`PVDOM23` normalized `DomainLocusId` CSR + `[p10, p50]` family length bounds) directly from `Section 4` of an existing `.pvault` without re-ingesting `.pvault` or `.pvpack` payloads:
 
 ```bash
 pvault refresh-pdom pfam_a.pvault \

@@ -55,6 +55,10 @@ fn test_domain_sidecar_random_access_relative_spans_with_and_without_protein_csr
         usize::try_from(dir.seq_to_protein_id_offset).expect("fits")
     );
     assert_eq!(span1.end, raw.len());
+    assert_eq!(view_with_csr.num_families(), 3);
+    assert_eq!(view_with_csr.family_canonical_len_bounds(0), None);
+    assert_eq!(view_with_csr.family_canonical_len_bounds(1), Some((36, 36)));
+    assert_eq!(view_with_csr.family_canonical_len_bounds(2), Some((71, 71)));
 
     // Clear PDOM_FLAG_PROTEIN_CSR in directory and recompute CRCs to test legacy/no-CSR path.
     let mut dir_no_csr: RawDomSidecarDirectory = *bytemuck::from_bytes(&raw[64..192]);
@@ -78,6 +82,8 @@ fn test_domain_sidecar_random_access_relative_spans_with_and_without_protein_csr
     assert_eq!(no_csr_span0, span0);
     assert_eq!(no_csr_span1, 0..0);
     assert!(no_csr_span1.is_empty());
+    assert_eq!(view_no_csr.family_canonical_len_bounds(1), Some((36, 36)));
+    assert_eq!(view_no_csr.family_canonical_len_bounds(2), Some((71, 71)));
 }
 
 #[test]

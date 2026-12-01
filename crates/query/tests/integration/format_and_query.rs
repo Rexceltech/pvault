@@ -740,7 +740,7 @@ fn test_phase2_unified_pfam_multitier_ingest_and_dom_sidecar() {
     assert_eq!(shared_reader.metadata().header_page_dir_count(), 0);
     let dom = shared_reader
         .domain_sidecar()
-        .expect("Expected PVDOM22 .pdom sidecar");
+        .expect("Expected PVDOM23 .pdom sidecar");
     assert_eq!(dom.domain_bounds().len(), 5);
     assert_eq!(dom.family_ids().len(), 5);
     assert_eq!(

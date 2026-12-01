@@ -620,7 +620,7 @@ pub enum SidecarKind {
     MsaTopology = 1,
     /// `msa.pack`: Coalesced rANS member delta streams (`PVMSAPK2`).
     MsaDeltaPack = 2,
-    /// `dom.pdom`: Domain boundaries, Pfam family IDs, normalized loci, and tier bitmaps (`PVDOM22\0`).
+    /// `dom.pdom`: Domain boundaries, Pfam family IDs, normalized loci, `[p10, p50]` family length bounds, and tier bitmaps (`PVDOM23\0`).
     DomainTable = 3,
     /// `desc.pdesc`: Prose-only block-Zstd descriptions (`PVDESC20`).
     ProseDescriptions = 4,
@@ -682,7 +682,7 @@ impl SidecarKind {
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SidecarHeader {
-    /// 8-byte sidecar magic (`PVMSA20\0`, `PVMSAPK2`, `PVDOM22\0`, `PVDESC20`, `PVP3DJN1`).
+    /// 8-byte sidecar magic (`PVMSA20\0`, `PVMSAPK2`, `PVDOM23\0`, `PVDESC20`, `PVP3DJN1`).
     pub sidecar_magic: [u8; 8],
     /// Numeric `SidecarKind` (`1..=5`).
     pub sidecar_kind: u16,
@@ -1100,8 +1100,8 @@ pub const fn expected_biophys_overflow_byte_len(
 /// retained strictly for fail-closed singleton `.p3d.p1d` inspection under `IgnoreMismatchForMerge`.
 pub const PVSOA20_LEGACY_MAGIC: [u8; 8] = *b"PVSOA20\0";
 
-/// 8-byte magic identifier for the Normalized Locus Domain/Tier Sidecar (`"PVDOM22\0"`, `INV-PDOM-LOCUS-COALESCE-1`).
-pub const PVDOM_SIDECAR_MAGIC: [u8; 8] = *b"PVDOM22\0";
+/// 8-byte magic identifier for the Normalized Locus Domain/Tier Sidecar (`"PVDOM23\0"`, `INV-PDOM-LOCUS-COALESCE-1`).
+pub const PVDOM_SIDECAR_MAGIC: [u8; 8] = *b"PVDOM23\0";
 
 /// Number of `1 B/seq` planar columns in `SoaBiophysView` (`16`).
 pub const BIOPHYS_SOA_COLUMN_COUNT: usize = BiophysicsColumnId::COUNT;
@@ -1205,7 +1205,7 @@ pub struct RawSoaBiophysHeader {
 const _: () = assert!(core::mem::size_of::<RawSoaBiophysHeader>() == 320);
 const _: () = assert!(core::mem::align_of::<RawSoaBiophysHeader>() == 64);
 
-/// Pfam Seed / Full tier bitmask flags stored in `dom.pdom` (`PVDOM22`, `INV-P2-PFAM-TIERS`).
+/// Pfam Seed / Full tier bitmask flags stored in `dom.pdom` (`PVDOM23`, `INV-P2-PFAM-TIERS`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PfamTier {
@@ -1260,7 +1260,7 @@ const _: () = assert!(core::mem::size_of::<Option<PfamTier>>() == 1);
 /// normalized protein-to-locus-to-sequence CSR arrays are present (`INV-PDOM-LOCUS-COALESCE-1`).
 pub const PDOM_FLAG_PROTEIN_CSR: u32 = 1 << 0;
 
-/// Strongly-typed 0-based canonical domain locus ordinal inside `.pdom` (`PVDOM22`,
+/// Strongly-typed 0-based canonical domain locus ordinal inside `.pdom` (`PVDOM23`,
 /// `INV-PDOM-LOCUS-COALESCE-1`), decoupling deduplicated biological domain instances on a parent
 /// protein from `1..=2` multi-tier alignment rows (`Seed`, `Full`).
 #[repr(transparent)]
@@ -1307,7 +1307,7 @@ impl DomainLocusId {
 }
 
 /// 16-byte (`4` records per `64 B` cache line) precomputed canonical domain locus record inside
-/// `.pdom` (`PVDOM22`, `INV-PDOM-LOCUS-COALESCE-1`, `INV-INGEST-OVER-STARTUP`).
+/// `.pdom` (`PVDOM23`, `INV-PDOM-LOCUS-COALESCE-1`, `INV-INGEST-OVER-STARTUP`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawCanonicalDomainLocus {
@@ -1338,7 +1338,7 @@ impl RawCanonicalDomainLocus {
     }
 }
 
-/// 128-byte (`2 CPU cache lines`) internal directory header inside `dom.pdom` (`PVDOM22`)
+/// 128-byte (`2 CPU cache lines`) internal directory header inside `dom.pdom` (`PVDOM23`)
 /// immediately following [`SidecarHeader`].
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1360,7 +1360,12 @@ pub struct RawDomSidecarDirectory {
     pub loci_offset: u64,
     pub locus_seq_offsets_offset: u64,
     pub locus_seq_ids_offset: u64,
-    pub reserved: [u64; 2],
+    /// 64-byte-aligned byte offset to `family_len_p10_p50: [[u16; 2]; num_families]` (`PVDOM23`).
+    pub family_len_p10_p50_offset: u64,
+    /// Dense family count (`0..num_families`) indexing `family_len_p10_p50`.
+    pub num_families: u32,
+    /// Reserved zero padding (`0`).
+    pub reserved: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<RawDomSidecarDirectory>() == 128);
@@ -1697,7 +1702,7 @@ mod tests {
         assert_eq!(PfamTier::from_str_ignore_ascii_case("rp35"), None);
         assert_eq!(PfamTier::from_str_ignore_ascii_case("pfam_a_rp15"), None);
         assert_eq!(PfamTier::from_str_ignore_ascii_case("pfam_a_rp35"), None);
-        assert_eq!(PVDOM_SIDECAR_MAGIC, *b"PVDOM22\0");
+        assert_eq!(PVDOM_SIDECAR_MAGIC, *b"PVDOM23\0");
         assert_eq!(
             SidecarKind::DomainTable.expected_magic(),
             PVDOM_SIDECAR_MAGIC

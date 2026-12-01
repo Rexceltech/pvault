@@ -1,6 +1,6 @@
-//! Zero-copy `.pdom` (`PVDOM22`) domain architecture sidecar parser, normalized `DomainLocusId`
-//! connected-component builder, flat-arena protein stem interner, and streaming atomic writer
-//! (`pvault_storage::pdom`).
+//! Zero-copy `.pdom` (`PVDOM23`) domain architecture sidecar parser, normalized `DomainLocusId`
+//! connected-component builder, per-family `[p10, p50]` domain length table, flat-arena protein
+//! stem interner, and streaming atomic writer (`pvault_storage::pdom`).
 
 use crate::backend::{LocalMmapStorage, VaultStorage};
 use crate::format::{
@@ -432,9 +432,10 @@ impl ParsedPdomLocusCsr<'_> {
     }
 }
 
-/// Zero-copy view over a `PVDOM22` `.pdom` domain/tier sidecar (`SidecarHeader` +
+/// Zero-copy view over a `PVDOM23` `.pdom` domain/tier sidecar (`SidecarHeader` +
 /// `RawDomSidecarDirectory` + `domain_bounds` + `family_ids` + `tier_masks` + precomputed
-/// `Seed`/`Full` tier `RoaringBitmap`s + normalized `ProteinId -> DomainLocusId -> SeqId` CSR).
+/// `Seed`/`Full` tier `RoaringBitmap`s + normalized `ProteinId -> DomainLocusId -> SeqId` CSR +
+/// canonical `family_len_p10_p50` table).
 #[derive(Copy, Clone, Debug)]
 pub struct DomainSidecarView<'a> {
     header: &'a SidecarHeader,
@@ -450,15 +451,24 @@ pub struct DomainSidecarView<'a> {
     loci: &'a [RawCanonicalDomainLocus],
     locus_seq_offsets: &'a [u32],
     locus_seq_ids: &'a [u32],
+    family_len_p10_p50: &'a [[u16; 2]],
 }
 
 impl<'a> DomainSidecarView<'a> {
-    /// Parses and validates a `PVDOM22` `.pdom` buffer against the parent `RawHeader`.
+    /// Parses and validates a `PVDOM23` `.pdom` buffer against the parent `RawHeader`.
     pub fn parse_and_validate(
         raw: &'a [u8],
         parent_header: &RawHeader,
         policy: IntegrityPolicy,
     ) -> anyhow::Result<Self> {
+        if let Some(magic) = raw.get(..8)
+            && magic != PVDOM_SIDECAR_MAGIC
+        {
+            let got = String::from_utf8_lossy(magic);
+            anyhow::bail!(
+                "Domain sidecar (.pdom) magic mismatch: expected PVDOM23, got {got:?} ({magic:?}) — rebuild with `pvault refresh-pdom <vault.pvault>` or re-ingest with `pvault ingest`"
+            );
+        }
         let (header, _payload) = validate_sidecar_header(
             raw,
             PVDOM_SIDECAR_MAGIC,
@@ -471,9 +481,9 @@ impl<'a> DomainSidecarView<'a> {
         }
         let dir: &'a RawDomSidecarDirectory = bytemuck::try_from_bytes(&raw[64..192])
             .map_err(|e| anyhow::anyhow!("Unaligned RawDomSidecarDirectory: {e}"))?;
-        if dir.reserved != [0, 0] {
+        if dir.reserved != 0 {
             anyhow::bail!(
-                "Domain sidecar RawDomSidecarDirectory reserved bytes must be zero (got {:?})",
+                "Domain sidecar RawDomSidecarDirectory reserved field must be zero (got {})",
                 dir.reserved
             );
         }
@@ -510,6 +520,21 @@ impl<'a> DomainSidecarView<'a> {
             .get(full_off..full_off.saturating_add(dir.full_bitmap_len as usize))
             .ok_or_else(|| anyhow::anyhow!("Domain sidecar full_bitmap out of bounds"))?;
         let csr = parse_pdom_locus_csr(raw, dir, len, policy)?;
+        let family_len_p10_p50: &'a [[u16; 2]] = cast_aligned_pod_slice(
+            raw,
+            dir.family_len_p10_p50_offset,
+            dir.num_families as usize,
+            "family_len_p10_p50",
+        )?;
+        if (policy.should_verify_all() || len <= 65_536)
+            && !family_len_p10_p50
+                .iter()
+                .all(|&[p10, p50]| (p10 == 0 && p50 == 0) || (p10 >= 1 && p10 <= p50))
+        {
+            anyhow::bail!(
+                "Domain sidecar family_len_p10_p50 contains invalid quantile bounds (expected [0, 0] or 1 <= p10 <= p50)"
+            );
+        }
         Ok(Self {
             header,
             dir,
@@ -524,6 +549,7 @@ impl<'a> DomainSidecarView<'a> {
             loci: csr.loci,
             locus_seq_offsets: csr.locus_seq_offsets,
             locus_seq_ids: csr.locus_seq_ids,
+            family_len_p10_p50,
         })
     }
 
@@ -576,6 +602,30 @@ impl<'a> DomainSidecarView<'a> {
     #[must_use]
     pub const fn num_loci(&self) -> u32 {
         self.dir.num_loci
+    }
+
+    /// Returns the dense family table cardinality (`0..num_families`) for `family_len_p10_p50`.
+    #[inline]
+    #[must_use]
+    pub const fn num_families(&self) -> u32 {
+        self.dir.num_families
+    }
+
+    /// Returns the zero-copy `[[p10, p50]; num_families]` canonical Pfam domain length table.
+    #[inline]
+    #[must_use]
+    pub const fn family_len_p10_p50(&self) -> &'a [[u16; 2]] {
+        self.family_len_p10_p50
+    }
+
+    /// Returns the precomputed canonical `(p10, p50)` domain residue length bounds for `family_id`
+    /// in $O(1)$ directly from the `mmap`'d `.pdom` slice, or `None` if `family_id` is out of
+    /// range or has zero valid domain spans.
+    #[inline]
+    #[must_use]
+    pub fn family_canonical_len_bounds(&self, family_id: u32) -> Option<(u16, u16)> {
+        let &[p10, p50] = self.family_len_p10_p50.get(family_id as usize)?;
+        (p10 > 0 && p10 <= p50).then_some((p10, p50))
     }
 
     /// Returns the zero-copy slice of all [`RawCanonicalDomainLocus`] records (`[RawCanonicalDomainLocus; num_loci]`).
@@ -847,7 +897,7 @@ fn spans_share_locus(a: [u16; 2], b: [u16; 2]) -> bool {
     2 * overlap >= min_len
 }
 
-/// Cohesive borrowed per-sequence column inputs for building a `PVDOM22` `.pdom` sidecar.
+/// Cohesive borrowed per-sequence column inputs for building a `PVDOM23` `.pdom` sidecar.
 #[derive(Copy, Clone, Debug)]
 pub struct PdomSidecarColumns<'a> {
     pub domain_bounds: &'a [[u16; 2]],
@@ -855,6 +905,85 @@ pub struct PdomSidecarColumns<'a> {
     pub tier_masks: &'a [u8],
     pub seq_to_protein_id: &'a [u32],
     pub num_proteins: u32,
+}
+
+/// Hard cardinality ceiling for dense `family_len_p10_p50` tables (~64 MiB max) preventing
+/// pathological allocation on corrupted sparse `family_id` values near `u32::MAX - 1`.
+const MAX_PDOM_FAMILIES: usize = 16_777_216;
+
+/// Computes exact per-family `[p10, p50]` domain residue length quantiles (`end - start + 1` for
+/// valid 1-based inclusive spans `1 <= start <= end`) using a flat 1D CSR (`fam_offsets` +
+/// `lengths: Vec<u16>`, zero jagged `Vec<Vec<u16>>`) and linear-time `select_nth_unstable`.
+///
+/// Families with zero valid domain spans receive `[0, 0]`.
+fn compute_family_len_p10_p50(
+    family_ids: &[u32],
+    domain_bounds: &[[u16; 2]],
+) -> anyhow::Result<Vec<[u16; 2]>> {
+    debug_assert_eq!(family_ids.len(), domain_bounds.len());
+    let Some(max_fid) = family_ids
+        .iter()
+        .copied()
+        .filter(|&fid| FamilyId::new(fid).is_some())
+        .max()
+    else {
+        return Ok(Vec::new());
+    };
+    let num_families_u32 = max_fid.checked_add(1).ok_or_else(|| {
+        anyhow::anyhow!("Domain sidecar family_id {max_fid} overflows dense num_families")
+    })?;
+    let num_families = usize::try_from(num_families_u32)?;
+    if num_families > MAX_PDOM_FAMILIES {
+        anyhow::bail!(
+            "Domain sidecar num_families ({num_families}) exceeds maximum dense bound ({MAX_PDOM_FAMILIES})"
+        );
+    }
+
+    let mut fam_offsets = vec![0u32; num_families + 1];
+    for (&fid, &[s, e]) in family_ids.iter().zip(domain_bounds.iter()) {
+        if FamilyId::new(fid).is_some() && s >= 1 && s <= e {
+            fam_offsets[fid as usize + 1] += 1;
+        }
+    }
+    for i in 0..num_families {
+        fam_offsets[i + 1] += fam_offsets[i];
+    }
+    let total_valid = fam_offsets[num_families] as usize;
+    if total_valid == 0 {
+        return Ok(vec![[0u16; 2]; num_families]);
+    }
+
+    let mut write_heads = fam_offsets[..num_families].to_vec();
+    let mut lengths = vec![0u16; total_valid];
+    for (&fid, &[s, e]) in family_ids.iter().zip(domain_bounds.iter()) {
+        if FamilyId::new(fid).is_some() && s >= 1 && s <= e {
+            let pos = write_heads[fid as usize] as usize;
+            lengths[pos] = (e - s) + 1;
+            write_heads[fid as usize] += 1;
+        }
+    }
+    drop(write_heads);
+
+    let mut out = vec![[0u16; 2]; num_families];
+    for (fid, slot) in out.iter_mut().enumerate() {
+        let start = fam_offsets[fid] as usize;
+        let end = fam_offsets[fid + 1] as usize;
+        let slice = &mut lengths[start..end];
+        let k = slice.len();
+        if k == 0 {
+            continue;
+        }
+        let p50_idx = usize::try_from(((k - 1) as u64 * 50) / 100)?;
+        let p10_idx = usize::try_from(((k - 1) as u64 * 10) / 100)?;
+        let (_, &mut p50, _) = slice.select_nth_unstable(p50_idx);
+        let p10 = if p10_idx == p50_idx {
+            p50
+        } else {
+            *slice[..p50_idx].select_nth_unstable(p10_idx).1
+        };
+        *slot = [p10, p50];
+    }
+    Ok(out)
 }
 
 struct BuiltLocusCsr {
@@ -1178,24 +1307,29 @@ struct PdomLayout {
     total_end: usize,
 }
 
-fn compute_pdom_layout(
-    n: usize,
+#[derive(Copy, Clone)]
+struct PdomLayoutSizes {
+    num_seqs: usize,
     num_proteins: u32,
+    num_families: usize,
     seed_len: usize,
     full_len: usize,
-    csr: &BuiltLocusCsr,
-) -> anyhow::Result<PdomLayout> {
+}
+
+fn compute_pdom_layout(sizes: PdomLayoutSizes, csr: &BuiltLocusCsr) -> anyhow::Result<PdomLayout> {
+    let n = sizes.num_seqs;
     let num_seqs = u32::try_from(n)?;
     let num_loci = u32::try_from(csr.loci.len())?;
-    let seed_bitmap_len = u32::try_from(seed_len)?;
-    let full_bitmap_len = u32::try_from(full_len)?;
+    let num_families = u32::try_from(sizes.num_families)?;
+    let seed_bitmap_len = u32::try_from(sizes.seed_len)?;
+    let full_bitmap_len = u32::try_from(sizes.full_len)?;
 
     let bounds_off = 192usize;
     let fam_off = align_up(bounds_off + n * 4, CACHE_LINE_ALIGN);
     let mask_off = align_up(fam_off + n * 4, CACHE_LINE_ALIGN);
     let seed_off = align_up(mask_off + n, CACHE_LINE_ALIGN);
-    let full_off = align_up(seed_off + seed_len, 8);
-    let seq_to_prot_off = align_up(full_off + full_len, CACHE_LINE_ALIGN);
+    let full_off = align_up(seed_off + sizes.seed_len, 8);
+    let seq_to_prot_off = align_up(full_off + sizes.full_len, CACHE_LINE_ALIGN);
     let seq_to_locus_off = align_up(seq_to_prot_off + n * 4, CACHE_LINE_ALIGN);
     let prot_locus_offsets_off = align_up(seq_to_locus_off + n * 4, CACHE_LINE_ALIGN);
     let loci_off = align_up(
@@ -1210,8 +1344,12 @@ fn compute_pdom_layout(
         locus_seq_offsets_off + csr.locus_seq_offsets.len() * 4,
         CACHE_LINE_ALIGN,
     );
-    let total_end = align_up(
+    let family_len_p10_p50_off = align_up(
         locus_seq_ids_off + csr.locus_seq_ids.len() * 4,
+        CACHE_LINE_ALIGN,
+    );
+    let total_end = align_up(
+        family_len_p10_p50_off + sizes.num_families * 4,
         CACHE_LINE_ALIGN,
     );
 
@@ -1226,7 +1364,7 @@ fn compute_pdom_layout(
             full_bitmap_offset: full_off as u64,
             seed_bitmap_len,
             full_bitmap_len,
-            num_proteins,
+            num_proteins: sizes.num_proteins,
             num_loci,
             seq_to_protein_id_offset: seq_to_prot_off as u64,
             seq_to_locus_id_offset: seq_to_locus_off as u64,
@@ -1234,7 +1372,9 @@ fn compute_pdom_layout(
             loci_offset: loci_off as u64,
             locus_seq_offsets_offset: locus_seq_offsets_off as u64,
             locus_seq_ids_offset: locus_seq_ids_off as u64,
-            reserved: [0; 2],
+            family_len_p10_p50_offset: family_len_p10_p50_off as u64,
+            num_families,
+            reserved: 0,
         },
         total_end,
     })
@@ -1246,7 +1386,7 @@ fn build_pdom_sidecar_header(parent_header: &RawHeader, payload_crc32c: u32) -> 
     let mut hdr = SidecarHeader {
         sidecar_magic: PVDOM_SIDECAR_MAGIC,
         sidecar_kind: SidecarKind::DomainTable as u16,
-        section_count: 11,
+        section_count: 12,
         parent_p1d_crc32c: parent_header.descriptor(SectionKind::Header).crc32c,
         parent_dataset_uuid: parent_header.dataset_uuid,
         expected_num_seqs,
@@ -1269,13 +1409,19 @@ fn write_dom_sidecar_to_writer<W: Write + Seek>(
     debug_assert_eq!(cols.seq_to_protein_id.len(), cols.tier_masks.len());
     let n = cols.tier_masks.len();
 
+    // Compute and drop temporary flat-CSR length buffers BEFORE `build_normalized_locus_csr`
+    // so peak RSS of `.pdom` emission stays unchanged (`INV-PFAM39-RAM-BUDGET-2`).
+    let family_len_p10_p50 = compute_family_len_p10_p50(cols.family_ids, cols.domain_bounds)?;
     let (seed_bytes, full_bytes) = serialize_tier_bitmaps(cols.tier_masks);
     let csr = build_normalized_locus_csr(cols);
     let layout = compute_pdom_layout(
-        n,
-        cols.num_proteins,
-        seed_bytes.len(),
-        full_bytes.len(),
+        PdomLayoutSizes {
+            num_seqs: n,
+            num_proteins: cols.num_proteins,
+            num_families: family_len_p10_p50.len(),
+            seed_len: seed_bytes.len(),
+            full_len: full_bytes.len(),
+        },
         &csr,
     )?;
     let dir = layout.dir;
@@ -1288,7 +1434,7 @@ fn write_dom_sidecar_to_writer<W: Write + Seek>(
         clippy::cast_possible_truncation,
         reason = "64-bit .pdom offsets fit in 64-bit host usize"
     )]
-    let sections: [(usize, &[u8]); 11] = [
+    let sections: [(usize, &[u8]); 12] = [
         (
             dir.domain_bounds_offset as usize,
             bytemuck::cast_slice(cols.domain_bounds),
@@ -1321,6 +1467,10 @@ fn write_dom_sidecar_to_writer<W: Write + Seek>(
             dir.locus_seq_ids_offset as usize,
             bytemuck::cast_slice(&csr.locus_seq_ids),
         ),
+        (
+            dir.family_len_p10_p50_offset as usize,
+            bytemuck::cast_slice(&family_len_p10_p50),
+        ),
     ];
 
     for (offset, bytes) in sections {
@@ -1338,7 +1488,7 @@ fn write_dom_sidecar_to_writer<W: Write + Seek>(
     Ok((dir, layout.total_end))
 }
 
-/// Streams a `PVDOM22` `.pdom` domain/tier sidecar directly to `target_pdom` atomically via
+/// Streams a `PVDOM23` `.pdom` domain/tier sidecar directly to `target_pdom` atomically via
 /// `<target_pdom>.tmp.<pid>.<nonce>`, `BufWriter<File>`, incremental CRC32C, `File::sync_all()`,
 /// `std::fs::rename`, and `sync_parent_dir` — eliminating full-file heap copies (`INV-PFAM39-RAM-BUDGET-2`,
 /// `INV-PVAULT-DEPLOY-3`).
@@ -1364,12 +1514,13 @@ pub fn write_dom_sidecar_atomic_streaming(
         num_seqs: dir.num_seqs,
         num_proteins: dir.num_proteins,
         num_loci: dir.num_loci,
+        num_families: dir.num_families,
         bytes_written,
         output_path: target_pdom.to_path_buf(),
     })
 }
 
-/// Serializes a `PVDOM22` `.pdom` domain/tier sidecar into an in-memory `Vec<u8>` using the
+/// Serializes a `PVDOM23` `.pdom` domain/tier sidecar into an in-memory `Vec<u8>` using the
 /// canonical streaming layout writer (`INV-PDOM-LOCUS-COALESCE-1`).
 #[must_use]
 pub fn build_dom_sidecar_bytes_with_proteins(
@@ -1414,14 +1565,76 @@ pub struct PdomUpgradeStats {
     pub num_seqs: u32,
     pub num_proteins: u32,
     pub num_loci: u32,
+    pub num_families: u32,
     pub bytes_written: usize,
     pub output_path: PathBuf,
 }
 
-/// Rebuilds a companion `<vault>.pdom` (`PVDOM22`) in-place or to an explicit `output_pdom` path
-/// using zero-copy Section 4 accession streaming (`LocalMmapStorage` + `PinnedIndexView` +
-/// `MetadataIndex`), [`CompactStemInterner`], and streaming atomic I/O
-/// (`INV-PFAM39-RAM-BUDGET-2`).
+/// Legacy `PVDOM22` magic accepted strictly inside the offline [`upgrade_pdom_sidecar_atomic`]
+/// upgrader (`pvault refresh-pdom`) to extract unchanged base columns (`domain_bounds`,
+/// `family_ids`, `tier_masks`) when upgrading an on-disk `PVDOM22` sidecar to `PVDOM23` without
+/// re-ingesting `.pvault` / `.pvpack`. Never accepted by runtime [`DomainSidecarView`].
+const PVDOM22_UPGRADE_SOURCE_MAGIC: [u8; 8] = *b"PVDOM22\0";
+
+struct ExtractedPdomBaseColumns<'a> {
+    domain_bounds: &'a [[u16; 2]],
+    family_ids: &'a [u32],
+    tier_masks: &'a [u8],
+}
+
+fn extract_pdom_base_columns_for_upgrade<'a>(
+    raw: &'a [u8],
+    parent_header: &RawHeader,
+) -> anyhow::Result<ExtractedPdomBaseColumns<'a>> {
+    if raw.len() < 192 {
+        anyhow::bail!(
+            "Existing .pdom sidecar too small ({} < 192 bytes)",
+            raw.len()
+        );
+    }
+    let expected_magic = if raw.get(..8) == Some(PVDOM22_UPGRADE_SOURCE_MAGIC.as_slice()) {
+        PVDOM22_UPGRADE_SOURCE_MAGIC
+    } else {
+        PVDOM_SIDECAR_MAGIC
+    };
+    validate_sidecar_header(
+        raw,
+        expected_magic,
+        SidecarKind::DomainTable,
+        parent_header,
+        IntegrityPolicy::VerifyAllCrc32c,
+    )?;
+    // Offsets `64..96` (`num_seqs`, `flags`, `domain_bounds_offset`, `family_id_offset`,
+    // `tier_mask_offset`) are bit-for-bit identical across `PVDOM22` and `PVDOM23`.
+    let num_seqs = u32::from_le_bytes([raw[64], raw[65], raw[66], raw[67]]) as usize;
+    let expected_seqs = usize::try_from(parent_header.num_seqs)?;
+    if num_seqs != expected_seqs {
+        anyhow::bail!("Existing .pdom num_seqs ({num_seqs}) != parent num_seqs ({expected_seqs})");
+    }
+    let bounds_off = u64::from_le_bytes([
+        raw[72], raw[73], raw[74], raw[75], raw[76], raw[77], raw[78], raw[79],
+    ]);
+    let fam_off = u64::from_le_bytes([
+        raw[80], raw[81], raw[82], raw[83], raw[84], raw[85], raw[86], raw[87],
+    ]);
+    let mask_off = u64::from_le_bytes([
+        raw[88], raw[89], raw[90], raw[91], raw[92], raw[93], raw[94], raw[95],
+    ]);
+    let domain_bounds: &'a [[u16; 2]] =
+        cast_aligned_pod_slice(raw, bounds_off, num_seqs, "domain_bounds")?;
+    let family_ids: &'a [u32] = cast_aligned_pod_slice(raw, fam_off, num_seqs, "family_ids")?;
+    let tier_masks: &'a [u8] = cast_aligned_pod_slice(raw, mask_off, num_seqs, "tier_masks")?;
+    Ok(ExtractedPdomBaseColumns {
+        domain_bounds,
+        family_ids,
+        tier_masks,
+    })
+}
+
+/// Rebuilds or upgrades a companion `<vault>.pdom` (`PVDOM22` -> `PVDOM23` or `PVDOM23` refresh)
+/// in-place or to an explicit `output_pdom` path using zero-copy Section 4 accession streaming
+/// (`LocalMmapStorage` + `PinnedIndexView` + `MetadataIndex`), [`CompactStemInterner`], flat-CSR
+/// `[p10, p50]` quantile synthesis, and streaming atomic I/O (`INV-PFAM39-RAM-BUDGET-2`).
 pub fn upgrade_pdom_sidecar_atomic(
     vault_path: &Path,
     uniprot_ref: Option<&UniProtReferenceTable>,
@@ -1448,13 +1661,9 @@ pub fn upgrade_pdom_sidecar_atomic(
     )]
     // SAFETY: `source_pdom` is opened read-only and replaced via `fs::rename` from a distinct `.tmp.<pid>.<nonce>` inode.
     let dom_mmap = unsafe { Mmap::map(&dom_file)? };
-    let existing = DomainSidecarView::parse_and_validate(
-        &dom_mmap,
-        parent_header,
-        IntegrityPolicy::VerifyAllCrc32c,
-    )?;
+    let existing = extract_pdom_base_columns_for_upgrade(&dom_mmap, parent_header)?;
 
-    let num_seqs_usize = existing.tier_masks().len();
+    let num_seqs_usize = existing.tier_masks.len();
     let meta = MetadataIndex::from_owned_bytes(storage.metadata_arena_bytes())?;
     let mut seq_to_protein_id = vec![u32::MAX; num_seqs_usize];
     let mut stem_interner = CompactStemInterner::with_capacity(num_seqs_usize / 3);
@@ -1481,9 +1690,9 @@ pub fn upgrade_pdom_sidecar_atomic(
     drop(stem_interner);
 
     let cols = PdomSidecarColumns {
-        domain_bounds: existing.domain_bounds(),
-        family_ids: existing.family_ids(),
-        tier_masks: existing.tier_masks(),
+        domain_bounds: existing.domain_bounds,
+        family_ids: existing.family_ids,
+        tier_masks: existing.tier_masks,
         seq_to_protein_id: &seq_to_protein_id,
         num_proteins,
     };
@@ -1582,15 +1791,15 @@ mod tests {
     }
 
     #[test]
-    fn test_pvdom22_connected_components_singleton_zero_bounds_and_mask_resolution() {
+    fn test_pvdom23_connected_components_singleton_zero_bounds_and_mask_resolution() {
         let mut parent_header = RawHeader::zeroed();
         parent_header.magic = PVAULT_MAGIC;
         parent_header.num_seqs = 6;
         parent_header.dataset_uuid = [0x11; 16];
         parent_header.descriptor_mut(SectionKind::Header).crc32c = 0xCAFE_BABE;
 
-        // Seq 0..=2 use `FamilyId(0)` (`PF00001`): Seed 57..=167, Full 57..=168, Full 110..=168 -> 1 coalesced locus!
-        // Seq 3: [0, 0] un-ranged singleton; Seq 4: second distinct repeat 300..=400; Seq 5: un-familied (`u32::MAX`) singleton at 57..=167!
+        // Seq 0..=2 use `FamilyId(0)` (`PF00001`): Seed 57..=167 (111), Full 57..=168 (112), Full 110..=168 (59) -> 1 coalesced locus!
+        // Seq 3: [0, 0] un-ranged singleton; Seq 4: second distinct repeat 300..=400 (101); Seq 5: un-familied (`u32::MAX`) singleton at 57..=167!
         let bounds = [
             [57u16, 167],
             [57, 168],
@@ -1619,9 +1828,14 @@ mod tests {
             &parent_header,
             IntegrityPolicy::VerifyAllCrc32c,
         )
-        .expect("PVDOM22 valid");
-        assert_eq!(view.header().section_count, 11);
-        assert_eq!(view.directory().reserved, [0, 0]);
+        .expect("PVDOM23 valid");
+        assert_eq!(view.header().section_count, 12);
+        assert_eq!(view.directory().reserved, 0);
+        assert_eq!(view.num_families(), 1);
+        // Family 0 valid lengths sorted: [59, 101, 111, 112] (k = 4 -> p10_idx = 0 -> 59, p50_idx = 1 -> 101)
+        assert_eq!(view.family_canonical_len_bounds(0), Some((59, 101)));
+        assert_eq!(view.family_canonical_len_bounds(1), None);
+        assert_eq!(view.family_canonical_len_bounds(u32::MAX), None);
         assert_eq!(view.num_loci(), 4);
         let loci = view.protein_loci(0);
         assert_eq!(loci.len(), 4);
@@ -1660,7 +1874,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pvdom22_streaming_parity_and_fail_closed_validation() {
+    fn test_pvdom23_streaming_parity_and_fail_closed_validation() {
         let mut parent_header = RawHeader::zeroed();
         parent_header.magic = PVAULT_MAGIC;
         parent_header.num_seqs = 3;
@@ -1692,24 +1906,28 @@ mod tests {
             .expect("streaming write");
         let on_disk = fs::read(&streamed_path).expect("read streamed");
         assert_eq!(stats.bytes_written, raw_vec.len());
+        assert_eq!(stats.num_families, 2);
         assert_eq!(on_disk, raw_vec);
 
-        // Verify fail-closed rejection of legacy PVDOM21 magic and non-zero reserved bytes.
+        // Verify fail-closed rejection of legacy PVDOM22 magic with actionable refresh-pdom hint.
         let mut stale_magic = raw_vec.clone();
-        stale_magic[..8].copy_from_slice(b"PVDOM21\0");
+        stale_magic[..8].copy_from_slice(b"PVDOM22\0");
         let aligned_stale = copy_to_aligned(&stale_magic);
+        let stale_err = DomainSidecarView::parse_and_validate(
+            &bytemuck::cast_slice::<AlignedCacheLine, u8>(&aligned_stale)[..stale_magic.len()],
+            &parent_header,
+            IntegrityPolicy::HeaderOnlyFastOpen,
+        )
+        .expect_err("PVDOM22 must fail closed");
+        let stale_msg = format!("{stale_err:#}");
         assert!(
-            DomainSidecarView::parse_and_validate(
-                &bytemuck::cast_slice::<AlignedCacheLine, u8>(&aligned_stale)[..stale_magic.len()],
-                &parent_header,
-                IntegrityPolicy::HeaderOnlyFastOpen,
-            )
-            .is_err()
+            stale_msg.contains("PVDOM23") && stale_msg.contains("refresh-pdom"),
+            "PVDOM22 rejection must mention PVDOM23 and refresh-pdom; got: {stale_msg}"
         );
 
         let mut bad_res = raw_vec;
         let mut dir_mut: RawDomSidecarDirectory = bytemuck::pod_read_unaligned(&bad_res[64..192]);
-        dir_mut.reserved = [1, 0];
+        dir_mut.reserved = 1;
         bad_res[64..192].copy_from_slice(bytemuck::bytes_of(&dir_mut));
         let mut hdr_mut: SidecarHeader = bytemuck::pod_read_unaligned(&bad_res[..64]);
         hdr_mut.payload_crc32c = crc32c::crc32c(&bad_res[64..]);
@@ -1726,9 +1944,131 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_pvdom23_family_len_p10_p50_quantiles_alignment_crc_and_invariants() {
+        // Construct skewed/variable-length families plus sparse/empty/extreme-length edge cases:
+        // - Family 0: 11 skewed lengths (scrambled): [40, 45, 50, 120, 130, 140, 145, 150, 155, 160, 400]
+        //   k=11 -> p10_idx = (10*10)/100 = 1 -> 45; p50_idx = (10*50)/100 = 5 -> 140
+        // - Family 1: sparse gap (0 sequences) -> [0, 0] -> None
+        // - Family 2: [0, 0] un-ranged sequence only -> [0, 0] -> None
+        // - Family 3: singleton [1, u16::MAX] (len = 65535) -> (65535, 65535)
+        // - Family 4: 2 sequences of lengths [80, 220] -> k=2 -> p10_idx=0, p50_idx=0 -> (80, 80)
+        // - Family 5: 10 sequences of lengths 10,20,...,100 (reversed) -> k=10 -> p10_idx=0 (10), p50_idx=4 (50)
+        let mut bounds: Vec<[u16; 2]> = Vec::new();
+        let mut fams: Vec<u32> = Vec::new();
+        let mut masks: Vec<u8> = Vec::new();
+        let mut pids: Vec<u32> = Vec::new();
+
+        for (i, &len) in [400u16, 140, 40, 155, 120, 45, 160, 50, 145, 130, 150]
+            .iter()
+            .enumerate()
+        {
+            let start = 10u16 + u16::try_from(i).expect("small");
+            bounds.push([start, start + len - 1]);
+            fams.push(0);
+            masks.push(PfamTier::Full as u8);
+            pids.push(u32::try_from(i).expect("small"));
+        }
+        // Family 2 un-ranged [0, 0]
+        bounds.push([0, 0]);
+        fams.push(2);
+        masks.push(PfamTier::Seed as u8);
+        pids.push(11);
+        // Family 3 extreme span [1, u16::MAX]
+        bounds.push([1, u16::MAX]);
+        fams.push(3);
+        masks.push(PfamTier::Seed as u8);
+        pids.push(12);
+        // Family 4 (k = 2)
+        for (k, &len) in [220u16, 80].iter().enumerate() {
+            bounds.push([5, 5 + len - 1]);
+            fams.push(4);
+            masks.push(PfamTier::Full as u8);
+            pids.push(13 + u32::try_from(k).expect("small"));
+        }
+        // Family 5 (k = 10, reversed 100..=10 step 10)
+        for step in (1u16..=10).rev() {
+            let len = step * 10;
+            bounds.push([1, len]);
+            fams.push(5);
+            masks.push(PfamTier::Full as u8);
+            pids.push(15 + u32::from(step));
+        }
+
+        let mut parent_header = RawHeader::zeroed();
+        parent_header.magic = PVAULT_MAGIC;
+        parent_header.num_seqs = bounds.len() as u64;
+        parent_header.dataset_uuid = [0x33; 16];
+        parent_header.descriptor_mut(SectionKind::Header).crc32c = 0x1234_5678;
+
+        let raw_vec = build_dom_sidecar_bytes_with_proteins(
+            &parent_header,
+            &bounds,
+            &fams,
+            &masks,
+            &pids,
+            30,
+        );
+        let aligned = copy_to_aligned(&raw_vec);
+        let raw = &bytemuck::cast_slice::<AlignedCacheLine, u8>(&aligned)[..raw_vec.len()];
+        let view = DomainSidecarView::parse_and_validate(
+            raw,
+            &parent_header,
+            IntegrityPolicy::VerifyAllCrc32c,
+        )
+        .expect("valid PVDOM23");
+
+        let dir = view.directory();
+        assert_eq!(dir.family_len_p10_p50_offset % 64, 0, "64-byte alignment");
+        assert_eq!(view.num_families(), 6);
+        assert_eq!(view.family_canonical_len_bounds(0), Some((45, 140)));
+        assert_eq!(view.family_canonical_len_bounds(1), None);
+        assert_eq!(view.family_canonical_len_bounds(2), None);
+        assert_eq!(
+            view.family_canonical_len_bounds(3),
+            Some((u16::MAX, u16::MAX))
+        );
+        assert_eq!(view.family_canonical_len_bounds(4), Some((80, 80)));
+        assert_eq!(view.family_canonical_len_bounds(5), Some((10, 50)));
+        assert_eq!(view.family_canonical_len_bounds(6), None);
+
+        // Corrupting a byte inside `family_len_p10_p50` must fail CRC32C validation.
+        let fam_tbl_off = usize::try_from(dir.family_len_p10_p50_offset).expect("fits");
+        let mut bad_crc = raw_vec.clone();
+        bad_crc[fam_tbl_off] ^= 0xFF;
+        let aligned_bad_crc = copy_to_aligned(&bad_crc);
+        assert!(
+            DomainSidecarView::parse_and_validate(
+                &bytemuck::cast_slice::<AlignedCacheLine, u8>(&aligned_bad_crc)[..bad_crc.len()],
+                &parent_header,
+                IntegrityPolicy::VerifyAllCrc32c,
+            )
+            .is_err(),
+            "corrupted family_len_p10_p50 must fail CRC32C"
+        );
+
+        // Inverted quantile bounds (p10 > p50) with recomputed CRCs must still fail closed.
+        let mut inverted = raw_vec;
+        inverted[fam_tbl_off..fam_tbl_off + 4].copy_from_slice(bytemuck::bytes_of(&[200u16, 100]));
+        let mut hdr_mut: SidecarHeader = bytemuck::pod_read_unaligned(&inverted[..64]);
+        hdr_mut.payload_crc32c = crc32c::crc32c(&inverted[64..]);
+        hdr_mut.header_crc32c = compute_sidecar_header_crc32c(&hdr_mut);
+        inverted[..64].copy_from_slice(bytemuck::bytes_of(&hdr_mut));
+        let aligned_inv = copy_to_aligned(&inverted);
+        assert!(
+            DomainSidecarView::parse_and_validate(
+                &bytemuck::cast_slice::<AlignedCacheLine, u8>(&aligned_inv)[..inverted.len()],
+                &parent_header,
+                IntegrityPolicy::VerifyAllCrc32c,
+            )
+            .is_err(),
+            "inverted p10 > p50 must fail closed"
+        );
+    }
+
     proptest! {
         #[test]
-        fn prop_pvdom22_locus_coalescing_is_permutation_invariant(
+        fn prop_pvdom23_locus_coalescing_and_p10_p50_are_permutation_invariant(
             intervals in prop::collection::vec((1u16..=300u16, 10u16..=80u16, 0u8..2u8), 1..16)
         ) {
             let n = intervals.len();
@@ -1754,7 +2094,7 @@ mod tests {
                 IntegrityPolicy::VerifyAllCrc32c,
             ).expect("fwd valid");
 
-            // Reverse order of input sequences and verify identical locus count & canonical spans.
+            // Reverse order of input sequences and verify identical locus count, canonical spans, and [p10, p50].
             let rev_bounds: Vec<[u16; 2]> = bounds.iter().copied().rev().collect();
             let rev_masks: Vec<u8> = masks.iter().copied().rev().collect();
             let raw_rev = build_dom_sidecar_bytes_with_proteins(
@@ -1768,6 +2108,12 @@ mod tests {
             ).expect("rev valid");
 
             prop_assert_eq!(view_fwd.num_loci(), view_rev.num_loci());
+            prop_assert_eq!(
+                view_fwd.family_canonical_len_bounds(7),
+                view_rev.family_canonical_len_bounds(7)
+            );
+            let (p10, p50) = view_fwd.family_canonical_len_bounds(7).expect("non-empty family 7");
+            prop_assert!(1 <= p10 && p10 <= p50);
             for (lf, lr) in view_fwd.protein_loci(0).iter().zip(view_rev.protein_loci(0)) {
                 prop_assert_eq!(lf.combined_tier_mask, lr.combined_tier_mask);
             }
@@ -1775,7 +2121,7 @@ mod tests {
     }
 
     #[test]
-    fn test_upgrade_pdom_sidecar_atomic_refreshes_pvdom22_and_unifies_trembl_stems()
+    fn test_upgrade_pdom_sidecar_atomic_upgrades_pvdom22_to_pvdom23_and_unifies_trembl_stems()
     -> anyhow::Result<()> {
         use crate::writer::{IngestCluster, IngestMember, VaultWriter};
         use pvault_core::types::{EntropyBin, Residue, SequenceDelta, VaultEntityKind};
@@ -1801,7 +2147,19 @@ mod tests {
                     20,
                 ),
                 IngestMember::aligned_member(
-                    "A0A023GPK8.1/12-32".to_owned(),
+                    "A0A023GPK8.1/12-41".to_owned(),
+                    String::new(),
+                    None,
+                    20,
+                    100,
+                    100,
+                    SequenceDelta {
+                        start_pos: 0,
+                        ops: Vec::new(),
+                    },
+                ),
+                IngestMember::aligned_member(
+                    "P00533_HUMAN/10-59".to_owned(),
                     String::new(),
                     None,
                     20,
@@ -1814,25 +2172,57 @@ mod tests {
                 ),
             ],
         };
-        writer.add_cluster_with_tiers(cluster, &[PfamTier::Seed as u8, PfamTier::Full as u8])?;
+        writer.add_cluster_with_tiers(
+            cluster,
+            &[
+                PfamTier::Seed as u8,
+                PfamTier::Full as u8,
+                PfamTier::Full as u8,
+            ],
+        )?;
         writer.finish(&vault_path)?;
 
+        // Downgrade on-disk .pdom header to legacy PVDOM22 (clearing bytes 176..192 to reserved=[0,0])
+        // to prove runtime open fails closed while `upgrade_pdom_sidecar_atomic` upgrades cleanly to PVDOM23.
+        let pdom_path = dom_sidecar_companion_path(&vault_path);
+        let mut legacy = fs::read(&pdom_path)?;
+        legacy[176..192].fill(0);
+        let mut hdr: SidecarHeader = bytemuck::pod_read_unaligned(&legacy[..64]);
+        hdr.sidecar_magic = PVDOM22_UPGRADE_SOURCE_MAGIC;
+        hdr.section_count = 11;
+        hdr.payload_crc32c = crc32c::crc32c(&legacy[64..]);
+        hdr.header_crc32c = compute_sidecar_header_crc32c(&hdr);
+        legacy[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+        fs::write(&pdom_path, &legacy)?;
+
+        let open_err = LocalMmapStorage::open(&vault_path)
+            .err()
+            .expect("PVDOM22 must fail closed on open");
+        assert!(
+            format!("{open_err:#}").contains("refresh-pdom"),
+            "open failure on PVDOM22 must include actionable refresh-pdom hint"
+        );
+
         let stats = upgrade_pdom_sidecar_atomic(&vault_path, None, None)?;
-        assert_eq!(stats.num_seqs, 2);
-        assert_eq!(stats.num_proteins, 1);
-        assert_eq!(stats.num_loci, 1);
+        assert_eq!(stats.num_seqs, 3);
+        assert_eq!(stats.num_proteins, 2);
+        assert_eq!(stats.num_loci, 2);
+        assert_eq!(stats.num_families, 1);
 
         let reopened = LocalMmapStorage::open(&vault_path)?;
         let parent_hdr = PinnedIndexView::from_validated(reopened.index_bytes()).header();
         let dom = DomainSidecarView::parse_and_validate(
             reopened
                 .dom_sidecar_bytes()
-                .expect("refreshed PVDOM22 attached"),
+                .expect("upgraded PVDOM23 attached"),
             parent_hdr,
             IntegrityPolicy::VerifyAllCrc32c,
         )?;
-        assert_eq!(dom.num_proteins(), 1);
-        assert_eq!(dom.num_loci(), 1);
+        assert_eq!(dom.num_proteins(), 2);
+        assert_eq!(dom.num_loci(), 2);
+        assert_eq!(dom.num_families(), 1);
+        // Domain lengths for family 0: [20 (12..=31), 30 (12..=41), 50 (10..=59)] -> k=3 -> p10_idx=0 (20), p50_idx=1 (30).
+        assert_eq!(dom.family_canonical_len_bounds(0), Some((20, 30)));
         assert_eq!(
             dom.protein_loci(0)[0].combined_tier_mask,
             (PfamTier::Seed as u8) | (PfamTier::Full as u8)

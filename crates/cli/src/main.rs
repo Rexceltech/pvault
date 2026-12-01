@@ -1192,7 +1192,7 @@ pub(crate) struct ScoreDmsArgs {
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
     Ingest(IngestArgs),
-    /// Atomically upgrade or rebuild a companion `<vault>.pdom` (`PVDOM22`) normalized domain-locus CSR sidecar without re-ingesting `.pvault`/`.pvpack`
+    /// Atomically upgrade or rebuild a companion `<vault>.pdom` (`PVDOM23`) normalized domain-locus CSR & `[p10, p50]` family length sidecar without re-ingesting `.pvault`/`.pvpack`
     #[command(name = "refresh-pdom", visible_alias = "refresh_pdom")]
     RefreshPdom(RefreshPdomArgs),
     /// Ingest NCBI Taxonomy (`nodes.dmp` + `names.dmp` or `MMseqs2` binary `*_taxonomy`) into a zero-copy `tax.pvtax` side-table

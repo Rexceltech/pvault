@@ -351,6 +351,32 @@ pub(super) struct PendingScalarStructRefSeq {
 }
 
 #[derive(Default)]
+pub(super) struct PendingScalarChemComp {
+    pub(super) id: String,
+    pub(super) comp_type: String,
+}
+
+#[inline]
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Returns `true` iff a wwPDB `_chem_comp.type` value designates a polymer-linking monomer
+/// (`PEPTIDE LINKING`, `DNA LINKING`, or `RNA LINKING`, ASCII case-insensitive).
+#[inline]
+#[must_use]
+pub(super) fn is_polymer_linking_chem_comp_type(comp_type: &str) -> bool {
+    let bytes = comp_type.as_bytes();
+    contains_ascii_ignore_case(bytes, b"PEPTIDE LINKING")
+        || contains_ascii_ignore_case(bytes, b"DNA LINKING")
+        || contains_ascii_ignore_case(bytes, b"RNA LINKING")
+}
+
+#[derive(Default)]
 pub(super) struct ExtractedStructureMeta {
     pub(super) entry_id: String,
     pub(super) db_name: String,
@@ -367,6 +393,8 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) ref_align: ChainRefAlignment,
     pub(super) full_chain_len: u32,
     pub(super) entities: Vec<PerEntityExtractedMeta>,
+    pub(super) polymer_entity_ids: Vec<String>,
+    pub(super) polymer_linking_ccd_codes: Vec<String>,
     pub(super) struct_refs: Vec<StructRefExtractedMeta>,
     pub(super) chains: Vec<PerChainExtractedMeta>,
     pub(super) ma_qa_metrics: Vec<MaQaMetricDef>,
@@ -381,6 +409,7 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) pending_scalar_struct_ref_seq: PendingScalarStructRefSeq,
     pub(super) pending_scalar_ma_qa_metric: PendingScalarMaQaMetric,
     pub(super) pending_scalar_ma_qa_global: PendingScalarMaQaMetricGlobal,
+    pub(super) pending_scalar_chem_comp: PendingScalarChemComp,
 }
 
 #[inline]
@@ -702,6 +731,7 @@ impl ExtractedStructureMeta {
                 self.gene_name = src.gene_name;
             }
         }
+        self.flush_pending_scalar_chem_comp();
         self.finalize_scalar_struct_refs();
         self.finalize_ma_qa_global_plddt();
         self.finalize_chain_ref_mappings();
@@ -819,6 +849,54 @@ impl ExtractedStructureMeta {
         });
         let last = self.entities.len() - 1;
         &mut self.entities[last]
+    }
+
+    pub(super) fn record_polymer_entity_id(&mut self, entity_id: &str) {
+        if !entity_id.is_empty() && !self.polymer_entity_ids.iter().any(|e| e == entity_id) {
+            self.polymer_entity_ids.push(entity_id.to_owned());
+        }
+    }
+
+    pub(super) fn record_chem_comp(&mut self, comp_id: &str, comp_type: &str) {
+        if !comp_id.is_empty()
+            && is_polymer_linking_chem_comp_type(comp_type)
+            && !self
+                .polymer_linking_ccd_codes
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(comp_id))
+        {
+            self.polymer_linking_ccd_codes
+                .push(comp_id.to_ascii_uppercase());
+        }
+    }
+
+    pub(super) fn flush_pending_scalar_chem_comp(&mut self) {
+        if !self.pending_scalar_chem_comp.id.is_empty()
+            && !self.pending_scalar_chem_comp.comp_type.is_empty()
+        {
+            let pending = core::mem::take(&mut self.pending_scalar_chem_comp);
+            self.record_chem_comp(&pending.id, &pending.comp_type);
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn is_polymer_entity_id(&self, entity_id: &[u8]) -> bool {
+        !entity_id.is_empty()
+            && self
+                .polymer_entity_ids
+                .iter()
+                .any(|e| e.as_bytes() == entity_id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn is_polymer_linking_ccd_code(&self, comp_id: &[u8]) -> bool {
+        !comp_id.is_empty()
+            && self
+                .polymer_linking_ccd_codes
+                .iter()
+                .any(|c| c.as_bytes().eq_ignore_ascii_case(comp_id))
     }
 
     pub(super) fn upsert_struct_ref_mut(&mut self, ref_id: &str) -> &mut StructRefExtractedMeta {
