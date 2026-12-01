@@ -572,10 +572,7 @@ fn fused_sp_cys_posterior_blocks_retracted_proline_and_tm1_refuted_leaders() {
 fn test_bio_class(topology: ChainTopologyClass) -> ChainBiologyClass {
     ChainBiologyClass {
         topology,
-        signal_peptide: ResolvedSignalPeptide::Absent,
-        ig_class: crate::chain_eval::IgBiologyClass::None,
-        compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
-        complexity: crate::chain_eval::SequenceComplexityClass::Normal,
+        ..ChainBiologyClass::default()
     }
 }
 
@@ -5948,10 +5945,7 @@ fn lane1a_5_omp_beta_barrel_pross_abstention_rule3_coherence() {
         .vault_name(Some("uniref30_2601"))
         .biology(ChainBiologyClass {
             topology: ChainTopologyClass::OuterMembraneBetaBarrel,
-            signal_peptide: ResolvedSignalPeptide::Absent,
-            ig_class: crate::chain_eval::IgBiologyClass::None,
-            compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
-            complexity: crate::chain_eval::SequenceComplexityClass::Normal,
+            ..ChainBiologyClass::default()
         })
         .clade(CladeEvalOutcome::NoCluster)
         .fitness(FitnessEvalOutcome::NotApplicable)
@@ -7238,13 +7232,7 @@ fn audit_adt_trust_rescue_and_ortholog_eligibility() {
         true,
         false,
     );
-    let glob_bio = ChainBiologyClass {
-        topology: ChainTopologyClass::Globular,
-        signal_peptide: ResolvedSignalPeptide::Absent,
-        ig_class: crate::chain_eval::IgBiologyClass::None,
-        compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
-        complexity: crate::chain_eval::SequenceComplexityClass::Normal,
-    };
+    let glob_bio = ChainBiologyClass::default();
     assert!(
         !chain_warrants_ortholog_rescue(
             &idp_chain,

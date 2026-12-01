@@ -857,6 +857,16 @@ impl MetadataIndex {
         self
     }
 
+    /// Detaches any companion [`crate::taxonomy::TaxPvtaxView`] side-table from this index,
+    /// resetting cached superkingdom LUTs (`INV-SCI-EXTERNAL-ORACLE-1(c)` abstention testing).
+    #[inline]
+    pub fn clear_taxonomy(&mut self) {
+        self.data.taxonomy = None;
+        self.superkingdom_rank_lut = OnceLock::new();
+        self.superkingdom_bitmaps = OnceLock::new();
+        self.superkingdom_cardinalities = OnceLock::new();
+    }
+
     /// Returns the attached companion [`crate::taxonomy::TaxPvtaxView`], if present.
     #[inline]
     #[must_use]

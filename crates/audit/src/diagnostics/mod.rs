@@ -18,8 +18,9 @@ pub(crate) mod surface_and_evolution;
 pub use codes::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 #[cfg(test)]
 pub(crate) use one_d_and_topology::{
-    append_chain_boundary_cap_diagnostic, append_secondary_small_molecule_ligand_note,
-    append_secreted_nglyc_diagnostics, append_signal_peptide_diagnostics,
+    HostBiologySpContext, append_chain_boundary_cap_diagnostic,
+    append_secondary_small_molecule_ligand_note, append_secreted_nglyc_diagnostics,
+    append_signal_peptide_diagnostics,
 };
 pub(crate) use one_d_and_topology::{
     append_chain_pyrrolysine_diagnostic, is_cytosolic_n_degron_skipped, resolve_active_idr_window,

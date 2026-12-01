@@ -4343,11 +4343,8 @@ fn pr4_req1_ig_biology_class_negative_controls_tandem_vhh_bounds_and_cropped_sli
     );
 
     let full_bio = ChainBiologyClass {
-        topology: ChainTopologyClass::Globular,
-        signal_peptide: ResolvedSignalPeptide::Absent,
         ig_class: IgBiologyClass::FullIgHeavy,
-        compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
-        complexity: crate::chain_eval::SequenceComplexityClass::Normal,
+        ..ChainBiologyClass::default()
     };
     let norm = crate::chain_eval::SequenceComplexityClass::Normal;
     assert_eq!(
@@ -4424,11 +4421,8 @@ fn pr4_req1_full_ig_heavy_h1l1_hinge_stoichiometry_vs_genuine_free_cys_and_h2l2(
         };
         chain.surface_audit = Some(surf.clone());
         let bio = ChainBiologyClass {
-            topology: ChainTopologyClass::Globular,
-            signal_peptide: ResolvedSignalPeptide::Absent,
             ig_class: IgBiologyClass::FullIgHeavy,
-            compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
-            complexity: crate::chain_eval::SequenceComplexityClass::Normal,
+            ..ChainBiologyClass::default()
         };
         let sc = SurfaceCysEval::from_surface_audit_with_context(
             Some(&surf),
@@ -4826,11 +4820,8 @@ fn pr4_req4_pure_antibody_substrate_gate_ssot_and_chimera_negative_controls() {
     let atp_ann = mk_a("ATP", CofactorClass::ReversibleCatalyticSubstrate, 10, 40);
     let drug_ann = mk_a("VDO", CofactorClass::SmallMoleculeLigandOrInhibitor, 50, 80);
     let ab_bio = ChainBiologyClass {
-        topology: ChainTopologyClass::Globular,
-        signal_peptide: ResolvedSignalPeptide::Absent,
         ig_class: IgBiologyClass::FullIgHeavy,
-        compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
-        complexity: crate::chain_eval::SequenceComplexityClass::Normal,
+        ..ChainBiologyClass::default()
     };
     let pure_ig = PdomFamilySummary::from_ig_counts(true, false, 1, 3);
 
@@ -4885,11 +4876,8 @@ fn pr4_req4_pure_antibody_substrate_gate_ssot_and_chimera_negative_controls() {
     let mut cofs_rtk = vec![atp_ann];
     let mut model_rtk = ChainStructuralModel::default();
     let rtk_bio = ChainBiologyClass {
-        topology: ChainTopologyClass::Globular,
-        signal_peptide: ResolvedSignalPeptide::Absent,
         ig_class: IgBiologyClass::OtherIgDomain,
-        compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
-        complexity: crate::chain_eval::SequenceComplexityClass::Normal,
+        ..ChainBiologyClass::default()
     };
     let mut chim_sum = PdomFamilySummary::default();
     chim_sum.record_family_name("PF07686");
@@ -5768,10 +5756,8 @@ fn w2b_inv6_ortholog_rescue_policy_gate_and_candidate_hygiene() {
         let pol = AuditPolicyContext::new(intent, ExpressionHost::Auto, rescue, false);
         let bio = ChainBiologyClass {
             topology: topo,
-            signal_peptide: ResolvedSignalPeptide::Absent,
             ig_class: ig,
-            compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
-            complexity: crate::chain_eval::SequenceComplexityClass::Normal,
+            ..ChainBiologyClass::default()
         };
         assert_eq!(
             chain_warrants_ortholog_rescue(

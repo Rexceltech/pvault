@@ -11,7 +11,7 @@ use crate::chain_eval::{
     COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL, ChainBiologyClass, ChainTopologyClass,
     ClassifiedNglycSite, ComplexStoichiometryKind, CropDecision, ExperimentalNTermOverhangOutcome,
     LinkerEvalOutcome, NglycSiteRole, OrganelleTargetingAbstention, OrganelleTargetingAudit,
-    SequenceComplexityClass, Structural3dRegime, StructuredLiabilityMotif,
+    SequenceComplexityClass, Structural3dRegime, StructuredLiabilityMotif, TaxonomicKingdom,
 };
 use crate::crop_3d::crop_decision_variant_span;
 use crate::dto::{
@@ -19,18 +19,67 @@ use crate::dto::{
 };
 use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
 use pvault_core::biophysics::{
-    CleavageMechanism, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    DetectedTerminalTagDto, DisorderSpanProvenance, EffectiveExpressionHost,
-    EngineeredProteaseKind, ExpressionHost, ExpressionLeaderKind, LinkerClass,
-    MembraneNTermTopology, NglycOccupancyTier, TagTerminus, TerminalTagKind, TopologySpanKind,
+    BayesianDecisionTier, CleavageMechanism, ConstructCompartmentIntent,
+    ConstructDiagnosticCategory, DetectedTerminalTagDto, DisorderSpanProvenance,
+    EffectiveExpressionHost, EngineeredProteaseKind, ExpressionHost, ExpressionLeaderKind,
+    LinkerClass, MembraneNTermTopology, NglycOccupancyTier, TagTerminus, TerminalTagKind,
+    TopologySpanKind,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 
-/// Closed classification of host-expression compatibility for a construct chain (`P1-1`;
-/// designed as the single seam for Wave 3 `AUDIT-KI-02` eukaryotic-biologic-in-prokaryotic-host checks).
+/// Minimum number of mature `N-{P}-[ST]-{P}` glycosylation sequons identifying an obligate
+/// eukaryotic glycoprotein incompatible with *E. coli* `Secreted` expression
+/// (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`; Baneyx & Mujacic 2004; Rosano & Ceccarelli 2014).
+pub(crate) const EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS: u8 = 2;
+
+/// Closed 1-byte mechanism classifier for [`HostCompatibilityOutcome::EukaryoticSecretedBiologicInProkaryoticHost`]
+/// (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EukaryoticInProkaryoticReason {
+    /// Construct carries a native non-bacterial eukaryotic signal peptide (`0..=1` mature sequons).
+    NativeSignalPeptideOnly = 1,
+    /// Mature polypeptide carries `>= 2` confident-lumenal `N-{P}-[ST]-{P}` sequons without a
+    /// native eukaryotic SP (e.g., mature `EPO[28:]` or `pelB`-tagged eukaryotic glycoprotein).
+    ObligateNGlycosylationOnly = 2,
+    /// Construct carries BOTH a native non-bacterial eukaryotic SP and `>= 2` mature sequons.
+    NativeSignalPeptideAndObligateNGlycosylation = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<EukaryoticInProkaryoticReason>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<EukaryoticInProkaryoticReason>>() == 1);
+
+/// Cohesive stack-`Copy` inputs to [`HostCompatibilityOutcome::evaluate`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostCompatibilityEvalInput {
+    pub(crate) canonical_leader: Option<ExpressionLeaderKind>,
+    pub(crate) sp_span: Option<ConstructSpan1>,
+    pub(crate) policy: AuditPolicyContext,
+    pub(crate) authoritative_kingdom: TaxonomicKingdom,
+    pub(crate) mature_nglyc_count: u8,
+}
+
+/// Cohesive stack-`Copy` spans used to anchor `HOST_EXPRESSION_INCOMPATIBILITY` diagnostics.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct HostCompatibilityEmitSpans {
+    sp_span: Option<ConstructSpan1>,
+    first_nglyc_span: Option<ConstructSpan1>,
+}
+
+/// Cohesive borrowed host-biology context passed into [`append_signal_peptide_diagnostics`].
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct HostBiologySpContext<'a> {
+    pub(crate) authoritative_kingdom: TaxonomicKingdom,
+    pub(crate) nglyc_sites: &'a [ClassifiedNglycSite],
+    pub(crate) sp_posterior: Option<&'a pvault_core::biophysics::NTermSpVsTm1Posterior>,
+}
+
+/// Closed classification of host-expression compatibility for a construct chain (`P1-1` &
+/// `AUDIT-KI-02`, `INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum HostCompatibilityOutcome {
-    /// Construct leader/biology is compatible with the requested expression host (or `host == Auto`).
+    /// Construct leader/biology is compatible with the requested expression host (or `host == Auto`,
+    /// or authoritative taxonomy is absent/non-eukaryotic).
     Compatible,
     /// A detected canonical recombinant secretion leader targets a different host than the
     /// explicit `requested_host` under `Secreted` or `Membrane` intent.
@@ -39,40 +88,103 @@ pub(crate) enum HostCompatibilityOutcome {
         expected_host: ExpressionHost,
         requested_host: ExpressionHost,
     },
+    /// Authoritatively eukaryotic secreted biologic requested under explicit `ExpressionHost::EColi`
+    /// and `ConstructCompartmentIntent::Secreted` with a native non-bacterial SP and/or `>= 2`
+    /// mature `N-{P}-[ST]-{P}` glycosylation sequons (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+    EukaryoticSecretedBiologicInProkaryoticHost {
+        kingdom: TaxonomicKingdom,
+        reason: EukaryoticInProkaryoticReason,
+        mature_nglyc_count: u8,
+    },
 }
 
 const _: () = assert!(core::mem::size_of::<HostCompatibilityOutcome>() <= 4);
 
 impl HostCompatibilityOutcome {
-    /// Evaluates canonical secretion leader compatibility strictly against explicit `policy.host`
-    /// under `Secreted` or `Membrane` intent (`host == Auto` and `Cytosolic` stay `Compatible`).
+    /// Evaluates canonical secretion leader compatibility (Wave 1B, takes precedence) and
+    /// cross-kingdom eukaryotic-in-*E. coli* compatibility (Wave 3A `AUDIT-KI-02`, strictly under
+    /// `host == EColi && intent == Secreted && authoritative_kingdom.is_eukaryotic()`).
     #[inline]
     #[must_use]
-    pub(crate) const fn evaluate(
-        canonical_leader: Option<ExpressionLeaderKind>,
-        policy: AuditPolicyContext,
-    ) -> Self {
-        if matches!(policy.intent, ConstructCompartmentIntent::Cytosolic)
-            || matches!(policy.host, ExpressionHost::Auto)
+    pub(crate) const fn evaluate(input: HostCompatibilityEvalInput) -> Self {
+        if matches!(input.policy.intent, ConstructCompartmentIntent::Cytosolic)
+            || matches!(input.policy.host, ExpressionHost::Auto)
         {
             return Self::Compatible;
         }
-        match canonical_leader {
-            Some(leader_kind) => {
-                let expected_host = leader_kind.expected_host();
-                if expected_host as u8 == policy.host as u8 {
-                    Self::Compatible
-                } else {
-                    Self::CanonicalLeaderHostMismatch {
-                        leader_kind,
-                        expected_host,
-                        requested_host: policy.host,
-                    }
-                }
+        if let Some(leader_kind) = input.canonical_leader {
+            let expected_host = leader_kind.expected_host();
+            if expected_host as u8 != input.policy.host as u8 {
+                return Self::CanonicalLeaderHostMismatch {
+                    leader_kind,
+                    expected_host,
+                    requested_host: input.policy.host,
+                };
             }
-            None => Self::Compatible,
+        }
+        if matches!(input.policy.host, ExpressionHost::EColi)
+            && matches!(input.policy.intent, ConstructCompartmentIntent::Secreted)
+            && input.authoritative_kingdom.is_eukaryotic()
+        {
+            let has_native_euk_sp = input.sp_span.is_some() && input.canonical_leader.is_none();
+            let has_obligate_nglyc =
+                input.mature_nglyc_count >= EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS;
+            let reason = match (has_native_euk_sp, has_obligate_nglyc) {
+                (true, true) => Some(
+                    EukaryoticInProkaryoticReason::NativeSignalPeptideAndObligateNGlycosylation,
+                ),
+                (true, false) => Some(EukaryoticInProkaryoticReason::NativeSignalPeptideOnly),
+                (false, true) => Some(EukaryoticInProkaryoticReason::ObligateNGlycosylationOnly),
+                (false, false) => None,
+            };
+            if let Some(reason) = reason {
+                return Self::EukaryoticSecretedBiologicInProkaryoticHost {
+                    kingdom: input.authoritative_kingdom,
+                    reason,
+                    mature_nglyc_count: input.mature_nglyc_count,
+                };
+            }
+        }
+        Self::Compatible
+    }
+
+    /// Returns `true` iff this outcome invalidates the detected signal peptide itself (suppressing
+    /// `AuditPassCode::SignalPeptideDetected`). `ObligateNGlycosylationOnly` preserves a valid
+    /// bacterial `pelB`/`OmpA` leader pass while emitting `HOST_EXPRESSION_INCOMPATIBILITY` on the
+    /// mature glycosylation sequons.
+    #[inline]
+    #[must_use]
+    const fn suppresses_signal_peptide_pass(self) -> bool {
+        matches!(
+            self,
+            Self::CanonicalLeaderHostMismatch { .. }
+                | Self::EukaryoticSecretedBiologicInProkaryoticHost {
+                    reason: EukaryoticInProkaryoticReason::NativeSignalPeptideOnly
+                        | EukaryoticInProkaryoticReason::NativeSignalPeptideAndObligateNGlycosylation,
+                    ..
+                }
+        )
+    }
+}
+
+/// Counts confident-lumenal mature `N-{P}-[ST]-{P}` sequons (saturating at `u8::MAX`) and captures
+/// the first sequon span for diagnostic anchoring (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+#[inline]
+#[must_use]
+fn count_confident_mature_nglyc(
+    nglyc_sites: &[ClassifiedNglycSite],
+) -> (u8, Option<ConstructSpan1>) {
+    let mut count = 0u8;
+    let mut first_span: Option<ConstructSpan1> = None;
+    for site in nglyc_sites {
+        if site.loop_sidedness_tier == BayesianDecisionTier::ConfidentPositive {
+            if first_span.is_none() {
+                first_span = Some(site.span);
+            }
+            count = count.saturating_add(1);
         }
     }
+    (count, first_span)
 }
 
 /// Emits an explicit `SELENOCYSTEINE_UGA_STOP_RISK` warning whenever a construct chain encodes
@@ -1309,9 +1421,59 @@ fn build_cytosolic_sp_remediation(
     }
 }
 
+fn format_eukaryotic_in_prokaryotic_diagnostic(
+    kingdom: TaxonomicKingdom,
+    reason: EukaryoticInProkaryoticReason,
+    mature_nglyc_count: u8,
+    spans: HostCompatibilityEmitSpans,
+) -> (Option<ConstructSpan1>, String, String) {
+    let clade = kingdom.display_label();
+    match reason {
+        EukaryoticInProkaryoticReason::NativeSignalPeptideOnly => {
+            let sp_desc = spans.sp_span.map_or_else(
+                || "N-terminal".to_owned(),
+                |sp| format!("({}..={})", sp.start_1based(), sp.end_1based()),
+            );
+            (
+                spans.sp_span,
+                format!(
+                    "Native {clade} signal peptide {sp_desc} is incompatible with E. coli Sec/Tat periplasmic translocation under Secreted intent (von Heijne 1985, 1990; Rosano & Ceccarelli 2014)."
+                ),
+                format!(
+                    "Replace the native eukaryotic signal peptide {sp_desc} with a prokaryotic periplasmic leader (pelB or OmpA) for E. coli periplasmic export, or switch expression host to 'mammalian' (CHO/HEK293) or 'yeast' (P. pastoris/S. cerevisiae)."
+                ),
+            )
+        }
+        EukaryoticInProkaryoticReason::ObligateNGlycosylationOnly => (
+            spans.first_nglyc_span,
+            format!(
+                "Secreted {clade} polypeptide carries {mature_nglyc_count} mature N-{{P}}-[ST]-{{P}} glycosylation sequons under E. coli host; E. coli lacks eukaryotic ER oligosaccharyltransferase (OST) and Golgi glycan maturation, risking misfolding, aggregation, or loss of bioactivity (Baneyx & Mujacic 2004; Rosano & Ceccarelli 2014; Khow & Suntrarachun 2012)."
+            ),
+            format!(
+                "Switch expression host to 'mammalian' (CHO/HEK293) for native complex N-glycosylation or 'yeast' (P. pastoris/S. cerevisiae) if high-mannose glycans are acceptable; adding a prokaryotic pelB/OmpA leader does NOT supply eukaryotic OST N-glycosylation for the {mature_nglyc_count} mature sequon(s)."
+            ),
+        ),
+        EukaryoticInProkaryoticReason::NativeSignalPeptideAndObligateNGlycosylation => {
+            let sp_desc = spans.sp_span.map_or_else(
+                || "N-terminal".to_owned(),
+                |sp| format!("({}..={})", sp.start_1based(), sp.end_1based()),
+            );
+            (
+                spans.sp_span.or(spans.first_nglyc_span),
+                format!(
+                    "Secreted {clade} glycoprotein carries both a native eukaryotic signal peptide {sp_desc} and {mature_nglyc_count} mature N-{{P}}-[ST]-{{P}} glycosylation sequons under E. coli host; E. coli lacks compatible eukaryotic ER Sec61 translocation and eukaryotic ER OST N-glycosylation machinery (von Heijne 1985, 1990; Baneyx & Mujacic 2004; Rosano & Ceccarelli 2014)."
+                ),
+                format!(
+                    "Switch expression host to 'mammalian' (CHO/HEK293) or 'yeast' (P. pastoris/S. cerevisiae); swapping to a bacterial pelB/OmpA leader alone will NOT supply eukaryotic OST N-glycosylation for the {mature_nglyc_count} mature sequon(s)."
+                ),
+            )
+        }
+    }
+}
+
 fn emit_host_compatibility_diagnostic(
     chain: &ChainViabilityDto,
-    sp_span: ConstructSpan1,
+    spans: HostCompatibilityEmitSpans,
     outcome: HostCompatibilityOutcome,
     out: &mut DiagnosticSink,
 ) -> bool {
@@ -1322,6 +1484,9 @@ fn emit_host_compatibility_diagnostic(
             expected_host,
             requested_host,
         } => {
+            let Some(sp_span) = spans.sp_span else {
+                return false;
+            };
             let s1 = sp_span.start_1based();
             let e1 = sp_span.end_1based();
             let leader_label = leader_kind.display_label();
@@ -1351,6 +1516,30 @@ fn emit_host_compatibility_diagnostic(
             );
             true
         }
+        HostCompatibilityOutcome::EukaryoticSecretedBiologicInProkaryoticHost {
+            kingdom,
+            reason,
+            mature_nglyc_count,
+        } => {
+            let (anchor_span, message, remediation) = format_eukaryotic_in_prokaryotic_diagnostic(
+                kingdom,
+                reason,
+                mature_nglyc_count,
+                spans,
+            );
+            out.emit_issue(
+                AuditIssueDto::for_chain(
+                    chain.chain_id,
+                    AuditIssueSeverity::Warning,
+                    ConstructDiagnosticCategory::TopologyAndIntent,
+                    anchor_span,
+                    AuditIssueCode::HostExpressionIncompatibility,
+                    message,
+                )
+                .with_remediation(remediation),
+            );
+            outcome.suppresses_signal_peptide_pass()
+        }
     }
 }
 
@@ -1359,7 +1548,7 @@ fn emit_native_leading_sp_diagnostic(
     term_arch: &TerminalArchitecture<'_>,
     crop_decision: &CropDecision,
     sp_span: ConstructSpan1,
-    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    host_ctx: HostBiologySpContext<'_>,
     out: &mut DiagnosticSink,
 ) {
     let sp_end_u16 = sp_span.end_1based();
@@ -1388,7 +1577,7 @@ fn emit_native_leading_sp_diagnostic(
             .with_opt_typed_action(
                 ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal),
             );
-            if let Some(post) = sp_posterior {
+            if let Some(post) = host_ctx.sp_posterior {
                 item = item.with_calibrated_evidence(
                     pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
                 );
@@ -1400,9 +1589,24 @@ fn emit_native_leading_sp_diagnostic(
                 .cleavage_profile
                 .as_ref()
                 .and_then(|cp| cp.canonical_leader);
-            let host_outcome =
-                HostCompatibilityOutcome::evaluate(canonical_leader, term_arch.policy);
-            if !emit_host_compatibility_diagnostic(chain, sp_span, host_outcome, out) {
+            let (mature_nglyc_count, first_nglyc_span) =
+                count_confident_mature_nglyc(host_ctx.nglyc_sites);
+            let host_outcome = HostCompatibilityOutcome::evaluate(HostCompatibilityEvalInput {
+                canonical_leader,
+                sp_span: Some(sp_span),
+                policy: term_arch.policy,
+                authoritative_kingdom: host_ctx.authoritative_kingdom,
+                mature_nglyc_count,
+            });
+            if !emit_host_compatibility_diagnostic(
+                chain,
+                HostCompatibilityEmitSpans {
+                    sp_span: Some(sp_span),
+                    first_nglyc_span,
+                },
+                host_outcome,
+                out,
+            ) {
                 out.emit_pass_chain(chain.chain_id, AuditPassCode::SignalPeptideDetected);
             }
         }
@@ -1413,11 +1617,11 @@ fn emit_misordered_sp_diagnostic(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
     crop_decision: &CropDecision,
-    leading_tag_span: ConstructSpan1,
-    sp_span: ConstructSpan1,
-    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    sp_spans: (ConstructSpan1, ConstructSpan1),
+    host_ctx: HostBiologySpContext<'_>,
     out: &mut DiagnosticSink,
 ) {
+    let (leading_tag_span, sp_span) = sp_spans;
     let sp_start = sp_span.start_1based();
     let sp_end_u16 = sp_span.end_1based();
     let tag_end = leading_tag_span.end_1based();
@@ -1446,7 +1650,7 @@ fn emit_misordered_sp_diagnostic(
             )
             .with_remediation(remediation)
             .with_opt_typed_action(strip_action);
-            if let Some(post) = sp_posterior {
+            if let Some(post) = host_ctx.sp_posterior {
                 item = item.with_calibrated_evidence(
                     pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
                 );
@@ -1469,7 +1673,7 @@ fn emit_misordered_sp_diagnostic(
                 "Place the secretory signal peptide ({sp_start}..{sp_end_u16}) flush at residue 1 ahead of the affinity tag (SP-Tag-Target) or strip 1..={sp_end_u16} ({next_start}..={end_pos}) and supply an exogenous vector leader."
             ))
             .with_opt_typed_action(strip_action);
-            if let Some(post) = sp_posterior {
+            if let Some(post) = host_ctx.sp_posterior {
                 item = item.with_calibrated_evidence(
                     pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
                 );
@@ -1479,9 +1683,24 @@ fn emit_misordered_sp_diagnostic(
                 .cleavage_profile
                 .as_ref()
                 .and_then(|cp| cp.canonical_leader);
-            let host_outcome =
-                HostCompatibilityOutcome::evaluate(canonical_leader, term_arch.policy);
-            let _ = emit_host_compatibility_diagnostic(chain, sp_span, host_outcome, out);
+            let (mature_nglyc_count, first_nglyc_span) =
+                count_confident_mature_nglyc(host_ctx.nglyc_sites);
+            let host_outcome = HostCompatibilityOutcome::evaluate(HostCompatibilityEvalInput {
+                canonical_leader,
+                sp_span: Some(sp_span),
+                policy: term_arch.policy,
+                authoritative_kingdom: host_ctx.authoritative_kingdom,
+                mature_nglyc_count,
+            });
+            let _ = emit_host_compatibility_diagnostic(
+                chain,
+                HostCompatibilityEmitSpans {
+                    sp_span: Some(sp_span),
+                    first_nglyc_span,
+                },
+                host_outcome,
+                out,
+            );
         }
     }
 }
@@ -1564,19 +1783,12 @@ pub(crate) fn append_signal_peptide_diagnostics(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
     crop_decision: &CropDecision,
-    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    host_ctx: HostBiologySpContext<'_>,
     out: &mut DiagnosticSink,
 ) {
     match term_arch.signal_peptide {
         SignalPeptideOrderStatus::NativeLeading { span } => {
-            emit_native_leading_sp_diagnostic(
-                chain,
-                term_arch,
-                crop_decision,
-                span,
-                sp_posterior,
-                out,
-            );
+            emit_native_leading_sp_diagnostic(chain, term_arch, crop_decision, span, host_ctx, out);
         }
         SignalPeptideOrderStatus::MisorderedBehindTag {
             leading_tag_span,
@@ -1586,14 +1798,37 @@ pub(crate) fn append_signal_peptide_diagnostics(
                 chain,
                 term_arch,
                 crop_decision,
-                leading_tag_span,
-                sp_span,
-                sp_posterior,
+                (leading_tag_span, sp_span),
+                host_ctx,
                 out,
             );
         }
         SignalPeptideOrderStatus::Absent => {
-            maybe_emit_missing_sp_in_secreted(chain, term_arch, crop_decision, sp_posterior, out);
+            maybe_emit_missing_sp_in_secreted(
+                chain,
+                term_arch,
+                crop_decision,
+                host_ctx.sp_posterior,
+                out,
+            );
+            let (mature_nglyc_count, first_nglyc_span) =
+                count_confident_mature_nglyc(host_ctx.nglyc_sites);
+            let host_outcome = HostCompatibilityOutcome::evaluate(HostCompatibilityEvalInput {
+                canonical_leader: None,
+                sp_span: None,
+                policy: term_arch.policy,
+                authoritative_kingdom: host_ctx.authoritative_kingdom,
+                mature_nglyc_count,
+            });
+            let _ = emit_host_compatibility_diagnostic(
+                chain,
+                HostCompatibilityEmitSpans {
+                    sp_span: None,
+                    first_nglyc_span,
+                },
+                host_outcome,
+                out,
+            );
         }
     }
 }
@@ -1614,7 +1849,11 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
         chain,
         term_arch,
         crop_decision,
-        bayesian_evidence.sp_vs_tm1.as_ref(),
+        HostBiologySpContext {
+            authoritative_kingdom: biology.authoritative_kingdom,
+            nglyc_sites: slice.nglyc_sites,
+            sp_posterior: bayesian_evidence.sp_vs_tm1.as_ref(),
+        },
         out,
     );
     append_chain_tm_diagnostics(
@@ -2711,7 +2950,7 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
         append_secreted_nglyc_diagnostics(
             slice.chain,
             slice.policy,
-            slice.biology.topology,
+            slice.biology,
             slice.raw_membrane_n_term_topology,
             slice.nglyc_sites,
             out,
@@ -3312,16 +3551,37 @@ fn push_secreted_nglyc_skipped(
     );
 }
 
+fn format_ecoli_secreted_nglyc_skip_message(
+    policy: AuditPolicyContext,
+    biology: ChainBiologyClass,
+    nglyc_sites: &[ClassifiedNglycSite],
+) -> String {
+    let (confident_mature_cnt, _) = count_confident_mature_nglyc(nglyc_sites);
+    let host_warn_note = if policy.host == ExpressionHost::EColi
+        && policy.intent == ConstructCompartmentIntent::Secreted
+        && biology.authoritative_kingdom.is_eukaryotic()
+        && confident_mature_cnt >= EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS
+    {
+        "; see HOST_EXPRESSION_INCOMPATIBILITY warning for eukaryotic glycoprotein host guidance"
+    } else {
+        ""
+    };
+    format!(
+        "Expression host is 'E. coli' under '{}' intent; eukaryotic ER/Golgi OST N-linked glycosylation sequon check skipped (E. coli lacks eukaryotic ER oligosaccharyltransferase; {} N-X-[S/T] motif(s) are not glycosylated in bacterial periplasm or membranes{host_warn_note}).",
+        policy.intent.as_str(),
+        nglyc_sites.len()
+    )
+}
+
 pub(crate) fn append_secreted_nglyc_diagnostics(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
-    topology: crate::chain_eval::ChainTopologyClass,
+    biology: ChainBiologyClass,
     raw_membrane_n_term_topology: MembraneNTermTopology,
     nglyc_sites: &[ClassifiedNglycSite],
     out: &mut DiagnosticSink,
 ) {
-    use pvault_core::biophysics::BayesianDecisionTier;
-
+    let topology = biology.topology;
     let intent = policy.intent;
     let is_secreted_or_membrane = matches!(
         intent,
@@ -3330,11 +3590,7 @@ pub(crate) fn append_secreted_nglyc_diagnostics(
     if !policy.effective_host.has_eukaryotic_er_ost() && is_secreted_or_membrane {
         push_secreted_nglyc_skipped(
             chain,
-            format!(
-                "Expression host is 'E. coli' under '{}' intent; eukaryotic ER/Golgi OST N-linked glycosylation sequon check skipped (E. coli lacks eukaryotic ER oligosaccharyltransferase; {} N-X-[S/T] motif(s) are not glycosylated in bacterial periplasm or membranes).",
-                intent.as_str(),
-                nglyc_sites.len()
-            ),
+            format_ecoli_secreted_nglyc_skip_message(policy, biology, nglyc_sites),
             out,
         );
         return;

@@ -960,6 +960,7 @@ mod tests {
                 ig_class: super::super::biology::IgBiologyClass::None,
                 compartment_flags: CompartmentHintFlags::NONE,
                 complexity: super::super::biology::SequenceComplexityClass::Normal,
+                authoritative_kingdom: TaxonomicKingdom::Unknown,
             },
             cleavage_profile,
             builtin_fusion: None,

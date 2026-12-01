@@ -20,7 +20,7 @@ pub(crate) use self::spine::{
 
 pub(crate) use self::biology::{
     ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass, IgBiologyClass,
-    ResolvedSignalPeptide, SequenceComplexityClass, TractHazards,
+    ResolvedSignalPeptide, SequenceComplexityClass, TaxonomicKingdom, TractHazards,
 };
 #[cfg(test)]
 pub(crate) use self::clade_violations::{
@@ -2107,6 +2107,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 (raw_membrane_n_term_topology, &loop_sidedness_posteriors),
             );
         let taxonomic_kingdom = self.resolve_chain_taxonomic_kingdom(input, stage2.annotations());
+        let authoritative_kingdom =
+            self.resolve_authoritative_pvtax_kingdom(input, stage2.annotations());
         assemble_stage4_chain_output(
             input,
             &stage1,
@@ -2126,6 +2128,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 ortholog_ctx,
                 ig_class,
                 taxonomic_kingdom,
+                authoritative_kingdom,
             },
         )
     }
@@ -2167,6 +2170,54 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             acc_hint,
         )
     }
+
+    /// Resolves authoritative evolutionary kingdom strictly from the primary vault's attached
+    /// `tax.pvtax` side-table (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`, `INV-SCI-EXTERNAL-ORACLE-1(c)`).
+    ///
+    /// Returns [`biology::TaxonomicKingdom::Unknown`] immediately whenever `tax.pvtax` is absent,
+    /// the chain is unanchored (`pct_id_to_query < 50` and no `exact_member_anchor`), or neither
+    /// the matched sequence `TaxId` nor bounded (`<= 64`-member) cluster consensus resolves a
+    /// non-synthetic clade. Never consults FASTA headers, Swiss-Prot mnemonics, or static ID tables.
+    fn resolve_authoritative_pvtax_kingdom(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        annotations: &ChainVaultAnnotations,
+    ) -> biology::TaxonomicKingdom {
+        let meta = self.reader().metadata();
+        let Some(pvtax) = meta.taxonomy().map(std::sync::Arc::as_ref) else {
+            return biology::TaxonomicKingdom::Unknown;
+        };
+        let top_hit_ok = input
+            .cluster_hits
+            .first()
+            .is_some_and(|h| h.pct_id_to_query >= 50);
+
+        let resolve_seq_kingdom = |sid: SeqId| -> Option<biology::TaxonomicKingdom> {
+            let tid = meta
+                .species_tax_id_for_seq(sid)
+                .or_else(|| meta.seq_tax_id(sid))?;
+            biology::TaxonomicKingdom::from_pvtax_authoritative(tid, pvtax)
+        };
+
+        if let Some(anchor) = input.exact_member_anchor
+            && let Some(k) = resolve_seq_kingdom(anchor.seq_id)
+        {
+            return k;
+        }
+        if !top_hit_ok {
+            return biology::TaxonomicKingdom::Unknown;
+        }
+        if let Some(sid) = annotations.matched_seq_id.and_then(SeqId::new)
+            && let Some(k) = resolve_seq_kingdom(sid)
+        {
+            return k;
+        }
+        if let Some(cid) = annotations.cluster_id.and_then(ClusterId::new) {
+            let range = self.reader().index_view().cluster_seq_id_range(cid);
+            return biology::TaxonomicKingdom::from_pvtax_cluster_consensus(meta, pvtax, range);
+        }
+        biology::TaxonomicKingdom::Unknown
+    }
 }
 
 struct Stage4ResolvedBundle {
@@ -2183,6 +2234,7 @@ struct Stage4ResolvedBundle {
     ortholog_ctx: OrthologComplexContext,
     ig_class: IgBiologyClass,
     taxonomic_kingdom: biology::TaxonomicKingdom,
+    authoritative_kingdom: biology::TaxonomicKingdom,
 }
 
 fn finalize_stage4_biology_and_cofactor_gates(
@@ -2255,6 +2307,7 @@ fn finalize_stage4_biology_and_cofactor_gates(
         ig_class: bundle.ig_class,
         compartment_flags,
         complexity,
+        authoritative_kingdom: bundle.authoritative_kingdom,
     };
     let cleared_cofactor_pocket_mask = apply_pure_antibody_substrate_gate(
         biology,

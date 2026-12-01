@@ -3502,7 +3502,7 @@ fn misordered_sp_clamps_unclamped_topology_span_to_cleavage_pos() {
         &chain,
         &arch,
         &CropDecision::NotNeeded,
-        None,
+        crate::diagnostics::HostBiologySpContext::default(),
         &mut diags,
     );
     let flat_diags = flatten_check_emissions(&diags.into_emissions(), std::slice::from_ref(&chain));
@@ -3925,4 +3925,361 @@ fn misordered_and_native_mf_alpha_host_compatibility_and_kex2_label() {
             "native MFα1 under {host:?}"
         );
     }
+}
+
+fn build_ki02_test_pvtax(dir: &std::path::Path) -> Arc<pvault_storage::taxonomy::TaxPvtaxView> {
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
+    use std::fmt::Write as _;
+
+    const NODES: &[(u32, u32, &str, &str)] = &[
+        (1, 1, "no rank", "root"),
+        (131_567, 1, "no rank", "cellular organisms"),
+        (2, 131_567, "superkingdom", "Bacteria"),
+        (562, 2, "species", "Escherichia coli"),
+        (2157, 131_567, "superkingdom", "Archaea"),
+        (2190, 2157, "species", "Methanocaldococcus jannaschii"),
+        (2759, 131_567, "superkingdom", "Eukaryota"),
+        (33208, 2759, "kingdom", "Metazoa"),
+        (9606, 33208, "species", "Homo sapiens"),
+        (4751, 2759, "kingdom", "Fungi"),
+        (4932, 4751, "species", "Saccharomyces cerevisiae"),
+        (10239, 1, "superkingdom", "Viruses"),
+        (2_697_049, 10239, "species", "SARS-CoV-2"),
+        (28384, 1, "no rank", "other sequences"),
+        (32630, 28384, "species", "synthetic construct"),
+    ];
+    let (mut nodes, mut names) = (String::new(), String::new());
+    for &(tid, parent, rank, name) in NODES {
+        let _ = writeln!(nodes, "{tid}\t|\t{parent}\t|\t{rank}\t|");
+        let _ = writeln!(names, "{tid}\t|\t{name}\t|\t\t|\tscientific name\t|");
+    }
+    let taxdump = dir.join("ki02_taxdump");
+    std::fs::create_dir_all(&taxdump).expect("mkdir taxdump");
+    std::fs::write(taxdump.join("nodes.dmp"), nodes).expect("nodes.dmp");
+    std::fs::write(taxdump.join("names.dmp"), names).expect("names.dmp");
+    let tax_path = dir.join("tax.pvtax");
+    TaxPvtaxBuilder::build_to_file(
+        &TaxonomyInputSource::detect(&taxdump).expect("detect"),
+        &tax_path,
+        "2026_12",
+    )
+    .expect("build pvtax");
+    Arc::new(
+        TaxPvtaxView::open(
+            &tax_path,
+            pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
+        )
+        .expect("open pvtax"),
+    )
+}
+
+fn build_ki02_vault_service(
+    dir: &std::path::Path,
+    name: &str,
+    sto: &str,
+    pvtax: Option<Arc<pvault_storage::taxonomy::TaxPvtaxView>>,
+) -> VaultService<LocalMmapStorage> {
+    let vault_path = dir.join(format!("{name}.pvault"));
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(pvault_core::types::VaultEntityKind::FullLengthProtein);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut c| {
+        for m in &mut c.members {
+            m.termini = SequenceTermini::BOTH_INTACT;
+        }
+        writer.add_cluster(c)
+    })
+    .expect("parse ki02 sto");
+    writer.finish(&vault_path).expect("finish ki02 vault");
+    let mut reader =
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("open reader");
+    if let Some(tax) = pvtax {
+        reader.set_taxonomy(tax);
+    } else {
+        reader = reader.without_taxonomy();
+    }
+    VaultService::new(Arc::new(reader))
+}
+
+fn count_host_incompat_issues(rep: &ConstructAuditReportDto) -> usize {
+    rep.issues
+        .iter()
+        .filter(|d| {
+            d.code == AuditIssueCode::HostExpressionIncompatibility
+                && d.severity == AuditIssueSeverity::Warning
+        })
+        .count()
+}
+
+const KI02_BASE_CARGO: &str = concat!(
+    "APPRLICDSRVLERYLLEAKEAEDVTTGCAAEHCSLDENITVPDTKVNFYAWKRMEVGQQAVEVWQGLALLSEAVLRGQA",
+    "LLVNSSQPWEPLQLHVDKAVSGLRSLTTLLRALGAQKEAISPPDAASAAPLRTITADTFRKLFRVYSNFLRGKLKLYTGE"
+);
+const KI02_ZERO_SEQ_CARGO: &str = concat!(
+    "APPRLICDSRVLERYLLEAKEAEDVTTGCAAEHCSLDEQITVPDTKVNFYAWKRMEVGQQAVEVWQGLALLSEAVLRGQA",
+    "LLVQSSQPWEPLQLHVDKAVSGLRSLTTLLRALGAQKEAISPPDAASAAPLRTITADTFRKLFRVYSNFLRGKLKLYTGE"
+);
+const KI02_ONE_SEQ_CARGO: &str = concat!(
+    "APPRLICDSRVLERYLLEAKEAEDVTTGCAAEHCSLDENITVPDTKVNFYAWKRMEVGQQAVEVWQGLALLSEAVLRGQA",
+    "LLVQSSQPWEPLQLHVDKAVSGLRSLTTLLRALGAQKEAISPPDAASAAPLRTITADTFRKLFRVYSNFLRGKLKLYTGE"
+);
+const KI02_NATIVE_EUK_SP: &str = "MALWMRLLPLLALLALWGPDPAAA";
+const KI02_PELB_LEADER: &str = "MKYLLPTAAAGLLLLAAQPAMA";
+const KI02_OMPA_LEADER: &str = "MKKTAIAIAVALAGFATVAQA";
+const KI02_IGK_LEADER: &str = "METDTLLLWVLLLWVPGSTG";
+
+fn ki02_euk_sto() -> String {
+    format!(
+        "# STOCKHOLM 1.0\n#=GF ID EUK_GLY\n#=GS EUK_1 DE Glycoprotein TaxID=9606\nEUK_1 {KI02_NATIVE_EUK_SP}{KI02_BASE_CARGO}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID EUK_SP0\n#=GS EUK_2 DE Secreted hormone TaxID=9606\nEUK_2 {KI02_NATIVE_EUK_SP}{KI02_ZERO_SEQ_CARGO}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID EUK_ONE\n#=GS EUK_3 DE Mature domain TaxID=9606\nEUK_3 M{KI02_ONE_SEQ_CARGO}\n//\n"
+    )
+}
+
+#[test]
+fn audit_ki02_cross_kingdom_positives_and_precedence() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_ki02_test_pvtax(tmp.path());
+    let svc_euk =
+        build_ki02_vault_service(tmp.path(), "ki02_euk_pos", &ki02_euk_sto(), Some(pvtax));
+
+    let pos_cases: [(&str, String, bool, &str); 5] = [
+        (
+            "native_sp_and_2seq",
+            format!(">q\n{KI02_NATIVE_EUK_SP}{KI02_BASE_CARGO}\n"),
+            false,
+            "CHO/HEK293",
+        ),
+        (
+            "mature_only_2seq",
+            format!(">q\nM{KI02_BASE_CARGO}\n"),
+            false,
+            "pelB/OmpA",
+        ),
+        (
+            "pelb_plus_2seq",
+            format!(">q\n{KI02_PELB_LEADER}{KI02_BASE_CARGO}\n"),
+            true,
+            "pelB/OmpA",
+        ),
+        (
+            "igk_plus_2seq_precedence",
+            format!(">q\n{KI02_IGK_LEADER}{KI02_BASE_CARGO}\n"),
+            false,
+            "mammalian",
+        ),
+        (
+            "native_sp_only_0seq",
+            format!(">q\n{KI02_NATIVE_EUK_SP}{KI02_ZERO_SEQ_CARGO}\n"),
+            false,
+            "pelB or OmpA",
+        ),
+    ];
+    for (label, fasta, expect_sp_pass, rem_token) in &pos_cases {
+        let rep = audit_with_host(
+            &svc_euk,
+            fasta,
+            ConstructCompartmentIntent::Secreted,
+            ExpressionHost::EColi,
+            AuditDetailLevel::Full,
+        );
+        assert_coherent(&rep, label);
+        assert_eq!(
+            count_host_incompat_issues(&rep),
+            1,
+            "{label}: expected exactly 1 HOST_EXPRESSION_INCOMPATIBILITY, got {:?}",
+            rep.issues
+        );
+        let issue = rep
+            .issues
+            .iter()
+            .find(|d| d.code == AuditIssueCode::HostExpressionIncompatibility)
+            .expect("host incompatibility issue");
+        assert_eq!(
+            issue.category,
+            ConstructDiagnosticCategory::TopologyAndIntent
+        );
+        assert!(
+            issue
+                .remediation
+                .as_deref()
+                .is_some_and(|r| r.contains(rem_token)),
+            "{label}: expected remediation containing {rem_token:?}, got {:?}",
+            issue.remediation
+        );
+        let diags = rep.all_diagnostics();
+        assert_eq!(
+            has_code(&diags, AuditPassCode::SignalPeptideDetected),
+            *expect_sp_pass,
+            "{label}: SignalPeptideDetected pass mismatch"
+        );
+    }
+}
+
+#[test]
+fn audit_ki02_cross_kingdom_exemptions_and_pvtax_abstention() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_ki02_test_pvtax(tmp.path());
+    let sto_euk = ki02_euk_sto();
+    let svc_euk = build_ki02_vault_service(
+        tmp.path(),
+        "ki02_euk_ex",
+        &sto_euk,
+        Some(Arc::clone(&pvtax)),
+    );
+    let no_tax_dir = tmp.path().join("no_pvtax");
+    std::fs::create_dir_all(&no_tax_dir).expect("mkdir no_pvtax");
+    let svc_no_pvtax = build_ki02_vault_service(&no_tax_dir, "ki02_euk_notax", &sto_euk, None);
+    assert!(svc_no_pvtax.reader().metadata().taxonomy().is_none());
+
+    let euk_full = format!("{KI02_NATIVE_EUK_SP}{KI02_BASE_CARGO}");
+    for (host, intent) in [
+        (ExpressionHost::Auto, ConstructCompartmentIntent::Secreted),
+        (
+            ExpressionHost::Mammalian,
+            ConstructCompartmentIntent::Secreted,
+        ),
+        (ExpressionHost::Yeast, ConstructCompartmentIntent::Secreted),
+        (ExpressionHost::Insect, ConstructCompartmentIntent::Secreted),
+        (ExpressionHost::EColi, ConstructCompartmentIntent::Cytosolic),
+        (ExpressionHost::EColi, ConstructCompartmentIntent::Membrane),
+    ] {
+        let rep = audit_with_host(
+            &svc_euk,
+            &format!(">q\n{euk_full}\n"),
+            intent,
+            host,
+            AuditDetailLevel::Full,
+        );
+        assert_coherent(&rep, &format!("{host:?}/{intent:?}"));
+        assert_eq!(count_host_incompat_issues(&rep), 0);
+    }
+
+    for (label, seq) in [
+        (
+            "pelb_1seq",
+            format!("{KI02_PELB_LEADER}{KI02_ONE_SEQ_CARGO}"),
+        ),
+        (
+            "ompa_0seq",
+            format!("{KI02_OMPA_LEADER}{KI02_ZERO_SEQ_CARGO}"),
+        ),
+        ("bare_mature_1seq", format!("M{KI02_ONE_SEQ_CARGO}")),
+    ] {
+        let rep = audit_with_host(
+            &svc_euk,
+            &format!(">q\n{seq}\n"),
+            ConstructCompartmentIntent::Secreted,
+            ExpressionHost::EColi,
+            AuditDetailLevel::Full,
+        );
+        assert_coherent(&rep, label);
+        assert_eq!(count_host_incompat_issues(&rep), 0, "{label} exempt");
+    }
+
+    for (label, sto_name, tid) in [
+        ("bacteria", "bact", 562u32),
+        ("archaea", "arch", 2190u32),
+        ("virus", "vir", 2_697_049u32),
+    ] {
+        let single_sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID FAM_{label}\n#=GS SEQ_1 DE Non-euk TaxID={tid}\nSEQ_1 {euk_full}\n//\n"
+        );
+        let svc_ne =
+            build_ki02_vault_service(tmp.path(), sto_name, &single_sto, Some(Arc::clone(&pvtax)));
+        let rep = audit_with_host(
+            &svc_ne,
+            &format!(">q\n{euk_full}\n"),
+            ConstructCompartmentIntent::Secreted,
+            ExpressionHost::EColi,
+            AuditDetailLevel::Full,
+        );
+        assert_coherent(&rep, label);
+        assert_eq!(count_host_incompat_issues(&rep), 0, "{label} exempt");
+    }
+
+    let rep_notax = audit_with_host(
+        &svc_no_pvtax,
+        &format!(">EPO_HUMAN\n{euk_full}\n"),
+        ConstructCompartmentIntent::Secreted,
+        ExpressionHost::EColi,
+        AuditDetailLevel::Full,
+    );
+    assert_coherent(&rep_notax, "no_pvtax_abstention");
+    assert_eq!(
+        count_host_incompat_issues(&rep_notax),
+        0,
+        "missing tax.pvtax MUST abstain (INV-SCI-EXTERNAL-ORACLE-1(c))"
+    );
+}
+
+#[test]
+fn audit_ki02_cluster_taxonomy_consensus_synthetic_centroid_vs_mixed_abstention() {
+    const BASE_CARGO: &str = concat!(
+        "APPRLICDSRVLERYLLEAKEAEDVTTGCAAEHCSLDENITVPDTKVNFYAWKRMEVGQQAVEVWQGLALLSEAVLRGQA",
+        "LLVNSSQPWEPLQLHVDKAVSGLRSLTTLLRALGAQKEAISPPDAASAAPLRTITADTFRKLFRVYSNFLRGKLKLYTGE"
+    );
+    // Mutant query (2 substitutions so exact_member_anchor is None, anchoring to cluster centroid)
+    let mut query_bytes = format!("M{BASE_CARGO}").into_bytes();
+    query_bytes[10] = b'A';
+    query_bytes[20] = b'A';
+    let query_seq = String::from_utf8(query_bytes).expect("ascii");
+    let centroid = format!("M{BASE_CARGO}");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_ki02_test_pvtax(tmp.path());
+
+    // Consensus eukaryotic cluster: synthetic centroid (32630) + 4 human (9606) members => 100% Eukaryota
+    let sto_euk_cons = format!(
+        "# STOCKHOLM 1.0\n#=GF ID SYN_EUK\n\
+         #=GS C0 DE Synthetic Fc TaxID=32630\n\
+         #=GS M1 DE Human1 TaxID=9606\n\
+         #=GS M2 DE Human2 TaxID=9606\n\
+         #=GS M3 DE Human3 TaxID=9606\n\
+         #=GS M4 DE Human4 TaxID=9606\n\
+         C0 {centroid}\nM1 {centroid}\nM2 {centroid}\nM3 {centroid}\nM4 {centroid}\n//\n"
+    );
+    let svc_euk_cons = build_ki02_vault_service(
+        tmp.path(),
+        "syn_euk_cons",
+        &sto_euk_cons,
+        Some(Arc::clone(&pvtax)),
+    );
+    let rep_euk = audit_with_host(
+        &svc_euk_cons,
+        &format!(">q\n{query_seq}\n"),
+        ConstructCompartmentIntent::Secreted,
+        ExpressionHost::EColi,
+        AuditDetailLevel::Full,
+    );
+    assert_coherent(&rep_euk, "synthetic_centroid_euk_consensus");
+    assert_eq!(
+        count_host_incompat_issues(&rep_euk),
+        1,
+        "synthetic centroid with 100% eukaryotic cluster consensus must fire HOST_EXPRESSION_INCOMPATIBILITY"
+    );
+
+    // Mixed 50/50 cluster: synthetic centroid (32630) + 2 human (9606) + 2 E. coli (562) => Unknown (abstain)
+    let sto_mixed = format!(
+        "# STOCKHOLM 1.0\n#=GF ID SYN_MIX\n\
+         #=GS C0 DE Synthetic TaxID=32630\n\
+         #=GS M1 DE Human1 TaxID=9606\n\
+         #=GS M2 DE Human2 TaxID=9606\n\
+         #=GS M3 DE Ecoli1 TaxID=562\n\
+         #=GS M4 DE Ecoli2 TaxID=562\n\
+         C0 {centroid}\nM1 {centroid}\nM2 {centroid}\nM3 {centroid}\nM4 {centroid}\n//\n"
+    );
+    let svc_mixed = build_ki02_vault_service(tmp.path(), "syn_mixed", &sto_mixed, Some(pvtax));
+    let rep_mix = audit_with_host(
+        &svc_mixed,
+        &format!(">q\n{query_seq}\n"),
+        ConstructCompartmentIntent::Secreted,
+        ExpressionHost::EColi,
+        AuditDetailLevel::Full,
+    );
+    assert_coherent(&rep_mix, "synthetic_centroid_mixed_abstention");
+    assert_eq!(
+        count_host_incompat_issues(&rep_mix),
+        0,
+        "50/50 mixed cluster consensus must abstain cleanly"
+    );
 }

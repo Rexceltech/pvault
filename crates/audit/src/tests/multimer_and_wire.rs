@@ -919,11 +919,8 @@ fn w4_native_sp_audited_slice_and_summary_copy() {
         TestDiagFixtureSpec::new(ch)
             .vault_name(Some("sprot2503"))
             .biology(ChainBiologyClass {
-                topology: ChainTopologyClass::Globular,
                 signal_peptide: sp,
-                ig_class: IgBiologyClass::None,
-                compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
-                complexity: SequenceComplexityClass::Normal,
+                ..ChainBiologyClass::default()
             })
             .post_sp_cys(0)
             .clade(CladeEvalOutcome::NoCluster)
@@ -1039,7 +1036,10 @@ fn omp_nglyc_exemption_and_secondary_small_molecule_ligand_note() {
         append_secreted_nglyc_diagnostics(
             &omp,
             AuditPolicyContext::new(intent, ExpressionHost::Auto, false, false),
-            ChainTopologyClass::OuterMembraneBetaBarrel,
+            ChainBiologyClass {
+                topology: ChainTopologyClass::OuterMembraneBetaBarrel,
+                ..ChainBiologyClass::default()
+            },
             MembraneNTermTopology::Indeterminate,
             &[],
             &mut out,
@@ -2594,9 +2594,7 @@ fn rw15_cytosolic_omp_skips_protein_sol_and_reconciles_sp() {
         signal_peptide: ResolvedSignalPeptide::Active {
             cleavage_pos: cpos(21),
         },
-        ig_class: IgBiologyClass::None,
-        compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
-        complexity: SequenceComplexityClass::Normal,
+        ..ChainBiologyClass::default()
     };
     let omp_diags = TestDiagFixtureSpec::new(&omp_ch)
         .biology(omp_bio)
@@ -4055,11 +4053,8 @@ fn wave0_topology_classification_and_ig_v_ortholog_veto() {
     let ig_d = TestDiagFixtureSpec::new(&ig_ch)
         .intent(ConstructCompartmentIntent::Secreted)
         .biology(ChainBiologyClass {
-            topology: ChainTopologyClass::Globular,
-            signal_peptide: ResolvedSignalPeptide::Absent,
             ig_class: IgBiologyClass::Vhh,
-            compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::NONE,
-            complexity: SequenceComplexityClass::Normal,
+            ..ChainBiologyClass::default()
         })
         .post_sp_cys(2)
         .clade(CladeEvalOutcome::NoCluster)

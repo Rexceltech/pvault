@@ -271,6 +271,141 @@ impl TaxonomicKingdom {
     pub(crate) const fn is_prokaryotic(self) -> bool {
         matches!(self, Self::Bacteria | Self::Archaea)
     }
+
+    /// Returns `true` strictly for authoritative eukaryotic clades (NCBI `TaxId 2759`:
+    /// `Metazoa`, `Fungi`, `Viridiplantae`, `OtherEukaryota`), excluding `Unknown`, `Bacteria`,
+    /// `Archaea`, and `Virus` (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_eukaryotic(self) -> bool {
+        matches!(
+            self,
+            Self::Metazoa | Self::Fungi | Self::Viridiplantae | Self::OtherEukaryota
+        )
+    }
+
+    /// Concise lowercase evolutionary clade label for cross-kingdom host diagnostics.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn display_label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown-origin",
+            Self::Bacteria => "bacterial",
+            Self::Archaea => "archaeal",
+            Self::Metazoa => "metazoan (eukaryotic)",
+            Self::Fungi => "fungal (eukaryotic)",
+            Self::Viridiplantae => "plant (eukaryotic)",
+            Self::OtherEukaryota => "eukaryotic",
+            Self::Virus => "viral",
+        }
+    }
+
+    /// Resolves a single `TaxId` strictly through an attached `tax.pvtax` side-table after
+    /// excluding NCBI synthetic/vector/unidentified taxa (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`,
+    /// `INV-SCI-EXTERNAL-ORACLE-1(c)`).
+    ///
+    /// Never falls back to static model-organism ID tables, Swiss-Prot mnemonics, or untrusted
+    /// FASTA headers; returns `None` when `tax_id` is synthetic/unclassified in `pvtax`.
+    #[must_use]
+    pub(crate) fn from_pvtax_authoritative(
+        tid: pvault_core::types::TaxId,
+        pvtax: &pvault_storage::taxonomy::TaxPvtaxView,
+    ) -> Option<Self> {
+        if pvault_query::colabfold::is_synthetic_or_vector_tax_id(Some(pvtax), tid) {
+            return None;
+        }
+        Self::from_pvtax(tid, pvtax)
+    }
+
+    /// Resolves cluster-level superkingdom consensus strictly through `tax.pvtax` over at most
+    /// `64` evenly strided cluster members using a stack-allocated `[u32; 8]` histogram (zero heap
+    /// allocation, `INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+    ///
+    /// Requires `>= 80%` superkingdom majority among non-synthetic classified members (`>= 3`
+    /// classified members, or `100%` unanimous eukaryotic consensus on tiny clusters `<= 4` members
+    /// with zero non-eukaryotic conflict); abstains (`Self::Unknown`) on mixed or empty clusters.
+    #[must_use]
+    pub(crate) fn from_pvtax_cluster_consensus(
+        meta: &pvault_storage::metadata::MetadataIndex,
+        pvtax: &pvault_storage::taxonomy::TaxPvtaxView,
+        cluster_range: core::ops::Range<u32>,
+    ) -> Self {
+        const MAX_CONSENSUS_SAMPLES: usize = 64;
+
+        let total_len = cluster_range.len();
+        if total_len == 0 {
+            return Self::Unknown;
+        }
+        let step = total_len.div_ceil(MAX_CONSENSUS_SAMPLES).max(1);
+        let mut counts = [0u32; 8];
+        let mut classified: u32 = 0;
+
+        let mut offset = 0usize;
+        while offset < total_len {
+            let Ok(off_u32) = u32::try_from(offset) else {
+                break;
+            };
+            let raw_sid = cluster_range.start.saturating_add(off_u32);
+            if let Some(sid) = pvault_core::types::SeqId::new(raw_sid)
+                && let Some(tid) = meta
+                    .species_tax_id_for_seq(sid)
+                    .or_else(|| meta.seq_tax_id(sid))
+                && let Some(k) = Self::from_pvtax_authoritative(tid, pvtax)
+            {
+                counts[usize::from(k as u8)] += 1;
+                classified += 1;
+            }
+            offset = offset.saturating_add(step);
+        }
+
+        if classified == 0 {
+            return Self::Unknown;
+        }
+
+        let euk_count = counts[Self::Metazoa as usize]
+            + counts[Self::Fungi as usize]
+            + counts[Self::Viridiplantae as usize]
+            + counts[Self::OtherEukaryota as usize];
+        let bact_count = counts[Self::Bacteria as usize];
+        let arch_count = counts[Self::Archaea as usize];
+        let virus_count = counts[Self::Virus as usize];
+
+        let small_unanimous = total_len <= 4 && classified >= 1;
+        let meets_majority = |c: u32| -> bool {
+            (classified >= 3 && u64::from(c) * 100 >= u64::from(classified) * 80)
+                || (small_unanimous && c == classified)
+        };
+
+        if meets_majority(euk_count) {
+            // Deterministic modal eukaryotic sub-kingdom (ties break by variant order:
+            // Metazoa -> Fungi -> Viridiplantae -> OtherEukaryota).
+            let mut best = Self::OtherEukaryota;
+            let mut best_cnt = 0u32;
+            for cand in [
+                Self::Metazoa,
+                Self::Fungi,
+                Self::Viridiplantae,
+                Self::OtherEukaryota,
+            ] {
+                let c = counts[usize::from(cand as u8)];
+                if c > best_cnt {
+                    best_cnt = c;
+                    best = cand;
+                }
+            }
+            return best;
+        }
+        if meets_majority(bact_count) {
+            return Self::Bacteria;
+        }
+        if meets_majority(arch_count) {
+            return Self::Archaea;
+        }
+        if meets_majority(virus_count) {
+            return Self::Virus;
+        }
+        Self::Unknown
+    }
 }
 
 /// Closed Stage-1 sequence complexity classification (`INV-AUDIT-STAGE-SSOT-2`,
@@ -602,6 +737,10 @@ pub(crate) struct ChainBiologyClass {
     pub(crate) ig_class: IgBiologyClass,
     pub(crate) complexity: SequenceComplexityClass,
     pub(crate) compartment_flags: CompartmentHintFlags,
+    /// Strictly `.pvtax`-backed authoritative evolutionary kingdom (`TaxonomicKingdom::Unknown`
+    /// whenever `tax.pvtax` is absent or taxonomy is unanchored/ambiguous,
+    /// `INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+    pub(crate) authoritative_kingdom: TaxonomicKingdom,
 }
 
 impl ChainBiologyClass {
@@ -635,6 +774,7 @@ impl ChainBiologyClass {
             ig_class,
             complexity: cropped_complexity,
             compartment_flags: self.compartment_flags,
+            authoritative_kingdom: self.authoritative_kingdom,
         }
     }
 }

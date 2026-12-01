@@ -1696,6 +1696,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.492, 5.0% oversplit FPR); 30.8% recall on discontinuous/inserted domains.",
             "evolution_and_indels": "Demand-gated CPU GEMME + Durbin HMM ensembled with ProteinMPNN 3D tied_ddg (fitness_source: msa_only | mpnn_3d_only | msa_plus_mpnn_3d; <=2,048 aa), closed-form mfDCA direct contacts, & SolubleMPNN PROSS rescue (pross_rescue_source). Abstains on missing 3D+MSA.",
             "n_degron": "Warning strictly on cleaved cytosolic neo-N-termini; intact Met1 is Info-only (Timms GPS rho=0.284, AUROC=0.682, MCC=0.216; 0% secreted FPR).",
+            "host_compatibility": "HOST_EXPRESSION_INCOMPATIBILITY warns on explicit host mismatch for canonical leaders (Secreted/Membrane) and eukaryotic biologics with >=2 mature N-glyc sequons or native non-bacterial SP under e_coli+Secreted (requires tax.pvtax; silent on host=auto or missing taxonomy).",
             "state3di_v2": "Held-out CATH-S40 structural-search ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118."
         },
         "interpretation_rules": {

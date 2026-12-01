@@ -337,6 +337,14 @@ impl<S: VaultStorage> VaultReader<S> {
         self
     }
 
+    /// Builder-style detachment of any auto-discovered [`crate::taxonomy::TaxPvtaxView`] side-table.
+    #[inline]
+    #[must_use]
+    pub fn without_taxonomy(mut self) -> Self {
+        self.metadata.clear_taxonomy();
+        self
+    }
+
     #[inline]
     pub const fn decode_luts(&self) -> &StaticDecodeLutTables {
         &self.decode_luts

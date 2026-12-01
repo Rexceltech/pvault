@@ -1367,6 +1367,117 @@ fn dirty_pdom_sibling_fixture() -> &'static AuditOracleFixture {
     })
 }
 
+struct Ki02ProptestFixture {
+    _tmp: tempfile::TempDir,
+    svc_with_pvtax: [VaultService<LocalMmapStorage>; 5],
+    svc_without_pvtax: [VaultService<LocalMmapStorage>; 5],
+}
+
+static KI02_FIXTURE: OnceLock<Ki02ProptestFixture> = OnceLock::new();
+
+const KI02_PROP_CORE: &str = concat!(
+    "APPRLICDSRVLERYLLEAKEAEDVTTGCAAEHCSLDEQITVPDTKVNFYAWKRMEVGQQAVEVWQGLALLSEAVLRGQA",
+    "LLVQSSQPWEPLQLHVDKAVSGLRSLTTLLRALGAQKEAISPPDAASAAPLRTITADTFRKLFRVYSNFLRGKLKLYTGE"
+);
+const KI02_NATIVE_SP: &str = "MALWMRLLPLLALLALWGPDPAAA";
+const KI02_PELB: &str = "MKYLLPTAAAGLLLLAAQPAMA";
+const KI02_OMPA: &str = "MKKTAIAIAVALAGFATVAQA";
+const KI02_IGK: &str = "METDTLLLWVLLLWVPGSTG";
+
+fn ki02_fixture() -> &'static Ki02ProptestFixture {
+    KI02_FIXTURE.get_or_init(|| {
+        use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let taxdump = tmp.path().join("taxdump");
+        std::fs::create_dir_all(&taxdump).expect("mkdir taxdump");
+        let nodes = "\
+1\t|\t1\t|\tno rank\t|\n\
+131567\t|\t1\t|\tno rank\t|\n\
+2\t|\t131567\t|\tsuperkingdom\t|\n\
+562\t|\t2\t|\tspecies\t|\n\
+2759\t|\t131567\t|\tsuperkingdom\t|\n\
+33208\t|\t2759\t|\tkingdom\t|\n\
+9606\t|\t33208\t|\tspecies\t|\n\
+4751\t|\t2759\t|\tkingdom\t|\n\
+4932\t|\t4751\t|\tspecies\t|\n\
+10239\t|\t1\t|\tsuperkingdom\t|\n\
+2697049\t|\t10239\t|\tspecies\t|\n";
+        let names = "\
+1\t|\troot\t|\t\t|\tscientific name\t|\n\
+131567\t|\tcellular organisms\t|\t\t|\tscientific name\t|\n\
+2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
+2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+33208\t|\tMetazoa\t|\t\t|\tscientific name\t|\n\
+9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n\
+4751\t|\tFungi\t|\t\t|\tscientific name\t|\n\
+4932\t|\tSaccharomyces cerevisiae\t|\t\t|\tscientific name\t|\n\
+10239\t|\tViruses\t|\t\t|\tscientific name\t|\n\
+2697049\t|\tSARS-CoV-2\t|\t\t|\tscientific name\t|\n";
+        std::fs::write(taxdump.join("nodes.dmp"), nodes).expect("nodes.dmp");
+        std::fs::write(taxdump.join("names.dmp"), names).expect("names.dmp");
+        let pvtax_path = tmp.path().join("tax.pvtax");
+        TaxPvtaxBuilder::build_to_file(
+            &TaxonomyInputSource::detect(&taxdump).expect("detect"),
+            &pvtax_path,
+            "2026_12",
+        )
+        .expect("pvtax");
+        let pvtax = Arc::new(
+            TaxPvtaxView::open(
+                &pvtax_path,
+                pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
+            )
+            .expect("open pvtax"),
+        );
+
+        let no_tax_dir = tmp.path().join("no_pvtax");
+        std::fs::create_dir_all(&no_tax_dir).expect("mkdir no_pvtax");
+
+        // 5 taxonomic slots: Metazoa(9606), Fungi(4932), Bacteria(562), Virus(2697049), Unknown(0)
+        let tax_ids: [u32; 5] = [9606, 4932, 562, 2_697_049, 0];
+        let build_slot = |idx: usize, with_tax: bool| -> VaultService<LocalMmapStorage> {
+            let tid = tax_ids[idx];
+            let tax_tag = if tid > 0 {
+                format!(" TaxID={tid}")
+            } else {
+                String::new()
+            };
+            let sto = format!(
+                "# STOCKHOLM 1.0\n#=GF ID KI02_{idx}\n#=GS REF_{idx} DE Ref{tax_tag}\nREF_{idx} M{KI02_PROP_CORE}\n//\n"
+            );
+            let base_dir = if with_tax { tmp.path() } else { &no_tax_dir };
+            let path = base_dir.join(format!("ki02_{idx}.pvault"));
+            let mut w = VaultWriter::new(TopologyMode::Monolithic)
+                .with_entity_kind(pvault_core::types::VaultEntityKind::FullLengthProtein);
+            parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut c| {
+                for m in &mut c.members {
+                    m.termini = pvault_core::types::SequenceTermini::BOTH_INTACT;
+                }
+                w.add_cluster(c)
+            })
+            .expect("parse");
+            w.finish(&path).expect("finish");
+            let mut reader =
+                VaultReader::open(LocalMmapStorage::open(&path).expect("mmap")).expect("open");
+            if with_tax {
+                reader.set_taxonomy(Arc::clone(&pvtax));
+            } else {
+                reader = reader.without_taxonomy();
+                assert!(reader.metadata().taxonomy().is_none());
+            }
+            VaultService::new(Arc::new(reader))
+        };
+
+        Ki02ProptestFixture {
+            svc_with_pvtax: std::array::from_fn(|i| build_slot(i, true)),
+            svc_without_pvtax: std::array::from_fn(|i| build_slot(i, false)),
+            _tmp: tmp,
+        }
+    })
+}
+
 fn conservative_sub(ch: u8) -> u8 {
     match ch {
         b'V' => b'I',
@@ -1497,6 +1608,125 @@ proptest! {
                 .iter()
                 .any(|i| i.code == AuditIssueCode::LowComplexityHomopolymer),
             "globular control must never emit LOW_COMPLEXITY_HOMOPOLYMER"
+        );
+    }
+}
+
+fn ki02_core_with_sequons(sequon_count: u8) -> String {
+    let mut bytes = KI02_PROP_CORE.as_bytes().to_vec();
+    // Inject 0..=3 well-separated N-{P}-[ST]-{P} sequons at safe interior coordinates
+    if sequon_count >= 1 {
+        bytes[38] = b'N';
+        bytes[39] = b'I';
+        bytes[40] = b'T';
+        bytes[41] = b'V';
+    }
+    if sequon_count >= 2 {
+        bytes[83] = b'N';
+        bytes[84] = b'S';
+        bytes[85] = b'T';
+        bytes[86] = b'Q';
+    }
+    if sequon_count >= 3 {
+        bytes[120] = b'N';
+        bytes[121] = b'A';
+        bytes[122] = b'T';
+        bytes[123] = b'A';
+    }
+    String::from_utf8(bytes).expect("ascii")
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn proptest_audit_ki02_cross_kingdom_host_biology_invariants(
+        taxon_idx in 0usize..5,
+        with_pvtax in any::<bool>(),
+        sequon_count in 0u8..=3,
+        leader_idx in 0u8..=4,
+        host_idx in 0usize..5,
+        intent_idx in 0usize..3,
+    ) {
+        const HOSTS: [ExpressionHost; 5] = [
+            ExpressionHost::Auto,
+            ExpressionHost::EColi,
+            ExpressionHost::Mammalian,
+            ExpressionHost::Insect,
+            ExpressionHost::Yeast,
+        ];
+        const INTENTS: [ConstructCompartmentIntent; 3] = [
+            ConstructCompartmentIntent::Cytosolic,
+            ConstructCompartmentIntent::Secreted,
+            ConstructCompartmentIntent::Membrane,
+        ];
+
+        let f = ki02_fixture();
+        let svc = if with_pvtax {
+            &f.svc_with_pvtax[taxon_idx]
+        } else {
+            &f.svc_without_pvtax[taxon_idx]
+        };
+        let host = HOSTS[host_idx];
+        let intent = INTENTS[intent_idx];
+        let core = ki02_core_with_sequons(sequon_count);
+        let seq = match leader_idx {
+            0 => format!("M{core}"),
+            1 => format!("{KI02_PELB}{core}"),
+            2 => format!("{KI02_OMPA}{core}"),
+            3 => format!("{KI02_NATIVE_SP}{core}"),
+            _ => format!("{KI02_IGK}{core}"),
+        };
+        let fasta = format!(">query\n{seq}\n");
+        let mut q = ConstructAuditQuery::new(&fasta);
+        q.host = host;
+        q.intent = intent;
+        let rep = svc.audit_construct(&q).expect("ki02 audit");
+        let coh = check_report_coherence(&rep);
+        prop_assert!(coh.is_empty(), "coherence violations: {coh:?}");
+
+        let incompat_count = rep
+            .issues
+            .iter()
+            .filter(|i| {
+                i.code == AuditIssueCode::HostExpressionIncompatibility
+                    && i.severity == AuditIssueSeverity::Warning
+            })
+            .count();
+        // Single-diagnostic totality: never emit duplicate HOST_EXPRESSION_INCOMPATIBILITY
+        prop_assert!(
+            incompat_count <= 1,
+            "duplicate HOST_EXPRESSION_INCOMPATIBILITY ({incompat_count})"
+        );
+        // host == Auto and intent == Cytosolic MUST remain completely silent
+        if host == ExpressionHost::Auto || intent == ConstructCompartmentIntent::Cytosolic {
+            prop_assert_eq!(incompat_count, 0);
+        }
+
+        // Exact expected firing across both Wave 1B canonical leaders and Wave 3A AUDIT-KI-02
+        let canonical_mismatch = intent != ConstructCompartmentIntent::Cytosolic
+            && host != ExpressionHost::Auto
+            && match leader_idx {
+                1 | 2 => host != ExpressionHost::EColi,
+                4 => host != ExpressionHost::Mammalian,
+                _ => false,
+            };
+        let is_authoritative_euk = with_pvtax && matches!(taxon_idx, 0 | 1);
+        let ki02_trigger = host == ExpressionHost::EColi
+            && intent == ConstructCompartmentIntent::Secreted
+            && is_authoritative_euk
+            && (leader_idx == 3 || sequon_count >= 2);
+        let expect_warn = canonical_mismatch || ki02_trigger;
+        prop_assert_eq!(
+            incompat_count == 1,
+            expect_warn,
+            "taxon_idx={} with_pvtax={} sequons={} leader={} host={:?} intent={:?}",
+            taxon_idx,
+            with_pvtax,
+            sequon_count,
+            leader_idx,
+            host,
+            intent
         );
     }
 }
