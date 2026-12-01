@@ -1683,3 +1683,92 @@ fn audit_adt_trust_ingress_ensembl_glued_three_letter_pir_comments_and_monomer_t
         "monomer truncation must not advise splitting hetero-oligomeric assemblies: {mono_rem}"
     );
 }
+
+#[test]
+fn new05_nucleotide_aware_ingress_handles_wrapped_lowercase_rna_dna_and_rejects_prose() {
+    // 1. Raw wrapped & indented lowercase RNA (`a/c/g/u/n` with newlines/spaces) translates cleanly
+    //    under both `LongestOrf` and `Frame1` instead of failing protein prose detection on `u`.
+    let wrapped_rna = "augucuaaaggcgaagaacuguuuacuggcgugguuccgauucugguu\n  gaacuggauggcgauguuaacggccacaaauuuucuguuagcggc\n  gaaggcgaaggcgaugcuaccuauggcaaacugacccugaaauaa";
+    for mode in [DnaInputMode::LongestOrf, DnaInputMode::Frame1] {
+        let parsed =
+            parse_audit_chains_tolerant_with_dna(wrapped_rna, mode, DnaTranslTable::Standard1);
+        assert_eq!(
+            parsed.chains.len(),
+            1,
+            "wrapped lowercase RNA must translate under {mode:?}: {:?}",
+            parsed.issues
+        );
+        assert_eq!(parsed.dna_translations.len(), 1);
+        assert_eq!(parsed.chains[0].residues[0], Residue::M);
+        assert_eq!(parsed.chains[0].residues.len(), 45);
+        assert!(
+            !parsed
+                .issues
+                .iter()
+                .any(|i| i.code == AuditIssueCode::InvalidSequenceInput),
+            "wrapped lowercase RNA must not emit INVALID_SEQUENCE_INPUT: {:?}",
+            parsed.issues
+        );
+    }
+
+    // Wrapped lowercase RNA containing `n` + numbered GenBank 10-bp blocks also passes cleanly.
+    let wrapped_rna_n = "augucuaaaggcgaagaacuguuuacuggcgugguuccgauucugguu\n  gaacuggauggcgauguuaacggcnnncccaaauuuucuguuagcggcuaa";
+    let parsed_n = parse_audit_chains_tolerant_with_dna(
+        wrapped_rna_n,
+        DnaInputMode::LongestOrf,
+        DnaTranslTable::Standard1,
+    );
+    assert_eq!(
+        parsed_n.chains.len(),
+        1,
+        "wrapped lowercase RNA with `n` must translate cleanly: {:?}",
+        parsed_n.issues
+    );
+
+    // 2. Raw wrapped & indented lowercase DNA translates cleanly under `LongestOrf`.
+    let wrapped_dna = "atgtctaaaggcgaagaactgtttactggcgtggttccgattctggtt\n  gaactggatggcgatgttaacggccacaaattttctgttagcggc\n  gaaggcgaaggcgatgctacctatggcaaactgaccctgaaataa";
+    let parsed_dna = parse_audit_chains_tolerant_with_dna(
+        wrapped_dna,
+        DnaInputMode::LongestOrf,
+        DnaTranslTable::Standard1,
+    );
+    assert_eq!(
+        parsed_dna.chains.len(),
+        1,
+        "wrapped lowercase DNA must translate cleanly: {:?}",
+        parsed_dna.issues
+    );
+    assert_eq!(parsed_dna.chains[0].residues.len(), 45);
+
+    // 3. Real English prose under `LongestOrf` is still rejected fail-closed with
+    //    nucleotide-accurate error wording (never "amino acid sequence").
+    for prose in [
+        "Please audit this RNA construct for E. coli expression.",
+        "this is not a valid rna sequence at all",
+    ] {
+        let parsed_prose = parse_audit_chains_tolerant_with_dna(
+            prose,
+            DnaInputMode::LongestOrf,
+            DnaTranslTable::Standard1,
+        );
+        assert!(
+            parsed_prose.chains.is_empty(),
+            "prose must be rejected under LongestOrf: {prose}"
+        );
+        let issue = parsed_prose
+            .issues
+            .iter()
+            .find(|i| i.code == AuditIssueCode::InvalidSequenceInput)
+            .expect("INVALID_SEQUENCE_INPUT on prose");
+        assert!(
+            issue.message.contains("DNA/RNA nucleotide sequence"),
+            "expected nucleotide-accurate error wording, got: {}",
+            issue.message
+        );
+        assert!(
+            !issue.message.contains("amino acid sequence"),
+            "nucleotide prose error must not say 'amino acid sequence': {}",
+            issue.message
+        );
+    }
+}

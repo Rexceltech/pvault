@@ -32,7 +32,7 @@ use super::frames::CargoToExpressedFrame;
 use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::ChainStructuralModel;
-use crate::surface_and_rescue::AfdbDisorderTrack;
+use crate::surface_and_rescue::{AfdbDisorderTrack, SecondaryExperimentalRef};
 use pvault_3d::PerResidue3dQuality;
 use pvault_core::biophysics::{
     BuiltInFusionTagHit, CleavageMatureProfileDto, ConstructCompartmentIntent, ExtremeCTagPolicy,
@@ -45,10 +45,10 @@ use pvault_core::types::{
 use pvault_query::service::discovery::PrecomputedCluster3d;
 
 /// Minimum experimental PDB projected 1D sequence identity (`80%`) required to corroborate
-/// proteolytic N-/C-overhang excision (`INV-4`).
-const MIN_EXP_3D_CORROB_PCT_ID: u8 = 80;
+/// proteolytic N-/C-overhang excision (`INV-4`, `AUDIT-KI-06`).
+pub(crate) const MIN_EXP_3D_CORROB_PCT_ID: u8 = 80;
 /// Minimum experimental PDB aligned residue pairs (`40 aa`) required for overhang corroboration.
-const MIN_EXP_3D_CORROB_ALIGNED_PAIRS: usize = 40;
+pub(crate) const MIN_EXP_3D_CORROB_ALIGNED_PAIRS: usize = 40;
 /// Minimum surviving overhang length (`15 aa`) after cropping to retain a pre-crop detection.
 const MIN_SURVIVING_CROPPED_OVERHANG_AA: u16 = 15;
 
@@ -220,6 +220,14 @@ impl OrganelleTargetingOutcome {
 }
 
 /// Cohesive input descriptor for [`evaluate_corroborated_organelle_targeting`].
+///
+/// **Coordinate Frame Contract (`INV-4`, `AUDIT-KI-06`)**:
+/// - `structural_model.domains[*].residue_map` is already in **expressed-construct coordinates**
+///   (`0..expressed_residues.len()`) because Stage-4 executes `frame.rebase_stage2_and_stage3`
+///   prior to organelle targeting evaluation.
+/// - Immutable spine tracks (`spine_projection`, `afdb_disorder_track`, and
+///   `secondary_experimental_ref`) remain in **cargo (`eval_chain`) coordinates** and are shifted
+///   by `frame.cargo_offset0()` when translating to/from expressed coordinates.
 pub(crate) struct OrganelleEvalInput<'a> {
     pub(crate) chain_kind: super::EvaluatedChainKind,
     pub(crate) expressed_residues: &'a [Residue],
@@ -231,6 +239,7 @@ pub(crate) struct OrganelleEvalInput<'a> {
     pub(crate) structural_model: &'a ChainStructuralModel,
     pub(crate) spine_projection: Option<&'a AtomConstructProjection>,
     pub(crate) afdb_disorder_track: Option<&'a AfdbDisorderTrack>,
+    pub(crate) secondary_experimental_ref: Option<&'a SecondaryExperimentalRef>,
     pub(crate) domains: &'a [ConstructDomainSpanDto],
     pub(crate) taxonomic_kingdom: TaxonomicKingdom,
 }
@@ -459,10 +468,13 @@ fn collect_qualifying_experimental_boundaries(
     c_end0: usize,
 ) -> Vec<ExpDomainBoundarySummary> {
     let mut out = Vec::new();
+    let offset0 = inp.frame.cargo_offset0();
     if !inp.structural_model.domains.is_empty() {
         for dom in &inp.structural_model.domains {
             let pairs = (0..dom.residue_map.domain_len()).filter_map(|local_q0| {
                 let atom_idx = dom.projection.construct_to_atom_usize(local_q0)?;
+                // `structural_model.domains[*].residue_map` is already in expressed coordinates
+                // after `frame.rebase_stage2_and_stage3`.
                 let exp_q0 = dom.residue_map.local_to_construct0(local_q0)?;
                 Some((exp_q0, atom_idx))
             });
@@ -475,14 +487,10 @@ fn collect_qualifying_experimental_boundaries(
                 out.push(summary);
             }
         }
-        return out;
-    }
-
-    if let (Some(tpl), Some(proj)) = (
+    } else if let (Some(tpl), Some(proj)) = (
         inp.structural_model.primary_template.as_deref(),
         inp.spine_projection,
     ) {
-        let offset0 = inp.frame.cargo_offset0();
         let pairs = (0..proj.construct_to_atom.len()).filter_map(|cargo_q0| {
             let atom_idx = proj.construct_to_atom_usize(cargo_q0)?;
             let exp_q0 = cargo_q0.checked_add(offset0)?;
@@ -491,6 +499,27 @@ fn collect_qualifying_experimental_boundaries(
         if let Some(summary) =
             summarize_experimental_template_mapping(tpl, inp.expressed_residues, c_end0, pairs)
         {
+            out.push(summary);
+        }
+    }
+
+    // AUDIT-KI-06: When primary 3D resolution selected a non-experimental template (e.g. AFDB)
+    // and Stage-2 resolved a qualifying secondary mature experimental PDB (>= 80% id, >= 40 aa),
+    // evaluate overhang corroboration against that experimental reference instead of skipping.
+    if out.is_empty()
+        && let Some(sec_ref) = inp.secondary_experimental_ref
+    {
+        let pairs = (0..sec_ref.projection.construct_to_atom.len()).filter_map(|cargo_q0| {
+            let atom_idx = sec_ref.projection.construct_to_atom_usize(cargo_q0)?;
+            let exp_q0 = cargo_q0.checked_add(offset0)?;
+            Some((exp_q0, atom_idx))
+        });
+        if let Some(summary) = summarize_experimental_template_mapping(
+            sec_ref.p3d.as_ref(),
+            inp.expressed_residues,
+            c_end0,
+            pairs,
+        ) {
             out.push(summary);
         }
     }
@@ -523,12 +552,93 @@ fn select_c_most_boundary(
     })
 }
 
+fn count_high_plddt_positions_in_single_track(
+    p3d: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    overhang_s0: usize,
+    overhang_e0: usize,
+    offset0: usize,
+) -> usize {
+    let PerResidue3dQuality::PredictedPlddt(plddt_slice) = p3d.quality_track() else {
+        return 0;
+    };
+    let mut high_plddt = 0usize;
+    for q_exp in overhang_s0..overhang_e0 {
+        if let Some(q_cargo) = q_exp.checked_sub(offset0)
+            && let Some(atom_idx) = proj.construct_to_atom_usize(q_cargo)
+            && plddt_slice
+                .get(atom_idx)
+                .copied()
+                .and_then(decode_predicted_plddt_q)
+                .is_some_and(|p| p >= 70)
+        {
+            high_plddt += 1;
+        }
+    }
+    high_plddt
+}
+
+fn count_high_plddt_positions_in_model(
+    overhang_s0: usize,
+    overhang_e0: usize,
+    inp: &OrganelleEvalInput<'_>,
+) -> usize {
+    let offset0 = inp.frame.cargo_offset0();
+    if let Some(track) = inp.afdb_disorder_track {
+        return count_high_plddt_positions_in_single_track(
+            track.p3d.as_ref(),
+            &track.projection,
+            overhang_s0,
+            overhang_e0,
+            offset0,
+        );
+    }
+    // AUDIT-KI-06: When primary is AFDB (no separate parallel `afdb_disorder_track`), inspect
+    // each admitted domain's own matched `(dom.template, dom.projection, dom.residue_map)` so
+    // folded N-terminal domains on multi-domain AFDB chains veto false transit peptides without
+    // cross-template atom-index mismatch. Fall back to `(primary_template, spine_projection)`
+    // strictly when `domains` is empty (`primary_template == spine.pre_resolved_3d`).
+    if !inp.structural_model.domains.is_empty() {
+        let mut high_plddt = 0usize;
+        for q_exp in overhang_s0..overhang_e0 {
+            let covered = inp.structural_model.domains.iter().any(|dom| {
+                let PerResidue3dQuality::PredictedPlddt(plddt_slice) = dom.template.quality_track()
+                else {
+                    return false;
+                };
+                // `dom.residue_map` is already rebased into expressed coordinates by Stage 4.
+                dom.residue_map
+                    .construct0_to_local(q_exp)
+                    .and_then(|local_q0| dom.projection.construct_to_atom_usize(local_q0))
+                    .and_then(|atom_idx| plddt_slice.get(atom_idx).copied())
+                    .and_then(decode_predicted_plddt_q)
+                    .is_some_and(|p| p >= 70)
+            });
+            if covered {
+                high_plddt += 1;
+            }
+        }
+        return high_plddt;
+    }
+    if let (Some(tpl), Some(proj)) = (
+        inp.structural_model.primary_template.as_deref(),
+        inp.spine_projection,
+    ) {
+        return count_high_plddt_positions_in_single_track(
+            tpl,
+            proj,
+            overhang_s0,
+            overhang_e0,
+            offset0,
+        );
+    }
+    0
+}
+
 fn is_overhang_covered_by_folded_domain(
     overhang_s0: usize,
     overhang_e0: usize,
-    domains: &[ConstructDomainSpanDto],
-    afdb_track: Option<&AfdbDisorderTrack>,
-    frame: CargoToExpressedFrame,
+    inp: &OrganelleEvalInput<'_>,
 ) -> bool {
     let overhang_len = overhang_e0.saturating_sub(overhang_s0);
     if overhang_len == 0 {
@@ -540,7 +650,7 @@ fn is_overhang_covered_by_folded_domain(
         let Ok(pos1) = u16::try_from(q0.saturating_add(1)) else {
             break;
         };
-        let in_pdom = domains.iter().any(|d| {
+        let in_pdom = inp.domains.iter().any(|d| {
             d.source == ConstructDomainSource::PfamPdom
                 && pos1 >= d.span.start_1based()
                 && pos1 <= d.span.end_1based()
@@ -555,28 +665,8 @@ fn is_overhang_covered_by_folded_domain(
 
     // 2. High-confidence AFDB folded-domain veto (>= 50% of overhang residues with decoded pLDDT >= 70;
     //    `UNANNOTATED_PLDDT_SENTINEL = 255` decodes to `None` and NEVER vetoes).
-    if let Some(track) = afdb_track
-        && let PerResidue3dQuality::PredictedPlddt(plddt_slice) = track.p3d.quality_track()
-    {
-        let offset0 = frame.cargo_offset0();
-        let mut high_plddt = 0usize;
-        for q_exp in overhang_s0..overhang_e0 {
-            if let Some(q_cargo) = q_exp.checked_sub(offset0)
-                && let Some(atom_idx) = track.projection.construct_to_atom_usize(q_cargo)
-                && plddt_slice
-                    .get(atom_idx)
-                    .copied()
-                    .and_then(decode_predicted_plddt_q)
-                    .is_some_and(|p| p >= 70)
-            {
-                high_plddt += 1;
-            }
-        }
-        if high_plddt.saturating_mul(2) >= overhang_len {
-            return true;
-        }
-    }
-    false
+    let high_plddt = count_high_plddt_positions_in_model(overhang_s0, overhang_e0, inp);
+    high_plddt.saturating_mul(2) >= overhang_len
 }
 
 #[inline]
@@ -776,13 +866,7 @@ fn try_detect_n_terminal_transit_peptide(
         n_start0
     };
     if net_n_end0 <= n_eval_start0
-        || is_overhang_covered_by_folded_domain(
-            n_eval_start0,
-            net_n_end0,
-            inp.domains,
-            inp.afdb_disorder_track,
-            inp.frame,
-        )
+        || is_overhang_covered_by_folded_domain(n_eval_start0, net_n_end0, inp)
     {
         return None;
     }
@@ -852,13 +936,7 @@ pub(crate) fn evaluate_corroborated_organelle_targeting(
     if gpi_compartment_eligible && let Some(c_dom) = select_c_most_boundary(&summaries) {
         let mature_c_end0 = c_dom.mature_c_end0;
         if c_end0 > mature_c_end0
-            && !is_overhang_covered_by_folded_domain(
-                mature_c_end0,
-                c_end0,
-                inp.domains,
-                inp.afdb_disorder_track,
-                inp.frame,
-            )
+            && !is_overhang_covered_by_folded_domain(mature_c_end0, c_end0, inp)
             && matches_gpi_propeptide_biochemistry(inp.expressed_residues, mature_c_end0, c_end0)
             && let Ok(s1) = u16::try_from(mature_c_end0.saturating_add(1))
             && let Ok(e1) = u16::try_from(c_end0)
@@ -1064,11 +1142,16 @@ mod tests {
         );
     }
 
-    fn make_synthetic_afdb_track(res: &[Residue], quality_q: Vec<u8>) -> AfdbDisorderTrack {
+    fn make_synthetic_p3d(
+        res: &[Residue],
+        source: StructureSource,
+        acc: &str,
+        quality_q: Vec<u8>,
+    ) -> PrecomputedCluster3d {
         let n = res.len();
         #[expect(
             clippy::cast_precision_loss,
-            reason = "test synthetic chain length <= 100 fits losslessly in f32"
+            reason = "test synthetic chain length <= 500 fits losslessly in f32"
         )]
         let atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
             .map(|i| {
@@ -1085,13 +1168,13 @@ mod tests {
         let mut state0 = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(res, &atoms0, None)
             .expect("valid synthetic frame");
         state0.quality_q = quality_q;
-        let p3d = PrecomputedCluster3d {
+        PrecomputedCluster3d {
             rep_residues: res.to_vec(),
             resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D {
                 source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
                     chain_id: pvault_core::types::P3dChainId::new(0).expect("valid P3dChainId"),
                 },
-                structure_source: Some(StructureSource::AfdbSwissProt),
+                structure_source: Some(source),
                 license: None,
                 chain_residues: res.to_vec(),
                 ensemble: pvault_storage::p3d::StoredEnsemble3D {
@@ -1108,17 +1191,52 @@ mod tests {
                 mean_plddt: None,
                 mean_b_factor: None,
                 resolution_angstroms: None,
-                primary_accession: Some("AF-TEST-F1".to_owned()),
+                primary_accession: Some(acc.to_owned()),
                 secondary_accession: None,
                 bound_cofactors: Vec::new(),
                 cofactor_contact_positions: Vec::new(),
             },
             atoms0,
-        };
+        }
+    }
+
+    fn make_synthetic_afdb_track(res: &[Residue], quality_q: Vec<u8>) -> AfdbDisorderTrack {
+        let p3d = make_synthetic_p3d(res, StructureSource::AfdbSwissProt, "AF-TEST-F1", quality_q);
         let proj = AtomConstructProjection::build(&p3d, res);
         AfdbDisorderTrack {
             p3d: std::sync::Arc::new(p3d),
             projection: proj,
+        }
+    }
+
+    fn make_test_eval_input<'a>(
+        expressed_residues: &'a [Residue],
+        cleavage_profile: &'a CleavageMatureProfileDto,
+        frame: CargoToExpressedFrame,
+        structural_model: &'a ChainStructuralModel,
+        afdb_disorder_track: Option<&'a AfdbDisorderTrack>,
+        secondary_experimental_ref: Option<&'a SecondaryExperimentalRef>,
+    ) -> OrganelleEvalInput<'a> {
+        OrganelleEvalInput {
+            chain_kind: super::super::EvaluatedChainKind::FullProtein,
+            expressed_residues,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            biology: ChainBiologyClass {
+                topology: ChainTopologyClass::Globular,
+                signal_peptide: super::super::biology::ResolvedSignalPeptide::None,
+                ig_class: super::super::biology::IgBiologyClass::None,
+                compartment_flags: CompartmentHintFlags::NONE,
+                complexity: super::super::biology::SequenceComplexityClass::Normal,
+            },
+            cleavage_profile,
+            builtin_fusion: None,
+            frame,
+            structural_model,
+            spine_projection: None,
+            afdb_disorder_track,
+            secondary_experimental_ref,
+            domains: &[],
+            taxonomic_kingdom: TaxonomicKingdom::Metazoa,
         }
     }
 
@@ -1128,20 +1246,190 @@ mod tests {
         let res = parse_res(seq_str);
         let n = res.len();
         let frame = CargoToExpressedFrame::from_fusion(None, n);
+        let cleavage = CleavageMatureProfileDto::default();
+        let empty_model = ChainStructuralModel::default();
 
         let sentinel_track = make_synthetic_afdb_track(
             &res,
             vec![pvault_core::types::UNANNOTATED_PLDDT_SENTINEL; n],
         );
+        let inp_sentinel = make_test_eval_input(
+            &res,
+            &cleavage,
+            frame,
+            &empty_model,
+            Some(&sentinel_track),
+            None,
+        );
         assert!(
-            !is_overhang_covered_by_folded_domain(0, 24, &[], Some(&sentinel_track), frame),
+            !is_overhang_covered_by_folded_domain(0, 24, &inp_sentinel),
             "UNANNOTATED_PLDDT_SENTINEL (255) must decode to None and never veto valid MTS overhang"
         );
 
         let folded_track = make_synthetic_afdb_track(&res, vec![85u8; n]);
+        let inp_folded = make_test_eval_input(
+            &res,
+            &cleavage,
+            frame,
+            &empty_model,
+            Some(&folded_track),
+            None,
+        );
         assert!(
-            is_overhang_covered_by_folded_domain(0, 24, &[], Some(&folded_track), frame),
+            is_overhang_covered_by_folded_domain(0, 24, &inp_folded),
             "valid AFDB pLDDT 85 (>= 70) across overhang must trigger folded-domain veto"
         );
+    }
+
+    fn make_test_projected_domain(
+        cargo: &[Residue],
+        tpl: std::sync::Arc<PrecomputedCluster3d>,
+        s0: usize,
+        e0: usize,
+    ) -> crate::structural_model::ProjectedDomain3d {
+        let proj = AtomConstructProjection::build(&tpl, &cargo[s0..e0]);
+        let atom_len = tpl.atoms0.len();
+        crate::structural_model::ProjectedDomain3d {
+            topology: crate::structural_model::DomainTopologySpan::Contiguous(
+                ConstructSpan1::from_raw_1based(
+                    u16::try_from(s0 + 1).expect("u16"),
+                    u16::try_from(e0).expect("u16"),
+                )
+                .expect("span"),
+            ),
+            residue_map: crate::structural_model::DomainResidueMap::contiguous(s0, e0),
+            template: tpl,
+            projection: proj,
+            vetted_cofactor_contacts:
+                crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
+            verified_cofactor_spans: Vec::new(),
+            propagated_metal_cys_construct_indices: Vec::new(),
+            provenance_segments: Vec::new(),
+            per_res_hse: Vec::new(),
+            atom_topo_mask: pvault_core::types::FrameMask::falses(atom_len),
+            fold_authority: crate::crop_3d::GlobularFoldAuthority::GlobularCompact,
+        }
+    }
+
+    fn make_test_sumo_fusion(fusion_len: usize, expressed_len: usize) -> BuiltInFusionTagHit {
+        BuiltInFusionTagHit {
+            kind: pvault_core::biophysics::BuiltInFusionTagKind::Sumo,
+            tag_label: "SUMO",
+            protease_label: "Ulp1",
+            terminus: FusionTagTerminus::NTerm,
+            tag_span_1based: ConstructSpan1::from_raw_1based(1, 20).expect("tag span"),
+            scissile_cut_0based: fusion_len,
+            motif_recognition_end_0based: fusion_len,
+            cargo_span_1based: ConstructSpan1::from_raw_1based(
+                u16::try_from(fusion_len + 1).expect("u16"),
+                u16::try_from(expressed_len).expect("u16"),
+            )
+            .expect("cargo span"),
+            identity_pct: 100,
+        }
+    }
+
+    #[test]
+    fn audit_ki06_multidomain_afdb_and_nterm_fusion_rebase_preserve_folded_veto_and_boundaries() {
+        let fusion_prefix = "MGSSHHHHHHSSGLVPRGSH";
+        let mts_tail = "MLSRAVCGTSRQLAPVLGYLGSRQ";
+        let mature_core = "KHSLPDLPYDYGALEPHINAQIMQLHHSKHHAAYVNNLNVTEEKYQEALAKGDVTAQIALQPALK";
+        let expressed = parse_res(&format!("{fusion_prefix}{mts_tail}{mature_core}"));
+        let cargo = parse_res(&format!("{mts_tail}{mature_core}"));
+        let (mts_len, cargo_len) = (mts_tail.len(), cargo.len());
+        let fusion_hit = make_test_sumo_fusion(fusion_prefix.len(), expressed.len());
+        let frame = CargoToExpressedFrame::from_fusion(Some(fusion_hit), expressed.len());
+        let cleavage = CleavageMatureProfileDto::default();
+        let (n_dom_res, c_dom_res) = (&cargo[..mts_len], &cargo[mts_len..]);
+        let c_afdb = std::sync::Arc::new(make_synthetic_p3d(
+            c_dom_res,
+            StructureSource::AfdbSwissProt,
+            "AF-CDOM-F1",
+            vec![90u8; c_dom_res.len()],
+        ));
+        let sec_pdb_p3d = std::sync::Arc::new(make_synthetic_p3d(
+            c_dom_res,
+            StructureSource::WwPdb,
+            "9GYR_A",
+            vec![20u8; c_dom_res.len()],
+        ));
+        let sec_ref = SecondaryExperimentalRef {
+            projection: AtomConstructProjection::build(&sec_pdb_p3d, &cargo),
+            p3d: std::sync::Arc::clone(&sec_pdb_p3d),
+        };
+        let eval_with = |model: &ChainStructuralModel, sec: Option<&SecondaryExperimentalRef>| {
+            let mut inp = make_test_eval_input(&expressed, &cleavage, frame, model, None, sec);
+            inp.builtin_fusion = Some(fusion_hit);
+            evaluate_corroborated_organelle_targeting(&inp)
+        };
+
+        let n_afdb = std::sync::Arc::new(make_synthetic_p3d(
+            n_dom_res,
+            StructureSource::AfdbSwissProt,
+            "AF-NDOM-F1",
+            vec![90u8; n_dom_res.len()],
+        ));
+        let mut model_folded = ChainStructuralModel {
+            primary_template: Some(std::sync::Arc::clone(&c_afdb)),
+            domains: vec![
+                make_test_projected_domain(&cargo, n_afdb, 0, mts_len),
+                make_test_projected_domain(
+                    &cargo,
+                    std::sync::Arc::clone(&c_afdb),
+                    mts_len,
+                    cargo_len,
+                ),
+            ],
+            ..ChainStructuralModel::default()
+        };
+        model_folded.rebase_construct_positions(frame.cargo_offset0(), expressed.len());
+        assert_eq!(
+            eval_with(&model_folded, Some(&sec_ref)),
+            OrganelleTargetingOutcome::NoneDetected
+        );
+
+        let n_afdb_dis = std::sync::Arc::new(make_synthetic_p3d(
+            n_dom_res,
+            StructureSource::AfdbSwissProt,
+            "AF-NDOM-DIS",
+            vec![40u8; n_dom_res.len()],
+        ));
+        let mut model_dis = ChainStructuralModel {
+            primary_template: Some(std::sync::Arc::clone(&c_afdb)),
+            domains: vec![
+                make_test_projected_domain(&cargo, n_afdb_dis, 0, mts_len),
+                make_test_projected_domain(&cargo, c_afdb, mts_len, cargo_len),
+            ],
+            ..ChainStructuralModel::default()
+        };
+        model_dis.rebase_construct_positions(frame.cargo_offset0(), expressed.len());
+        assert!(matches!(
+            eval_with(&model_dis, Some(&sec_ref)),
+            OrganelleTargetingOutcome::Detected {
+                kind: OrganelleTargetingKind::MitochondrialTargetingSequence,
+                overhang_span,
+                ..
+            } if overhang_span.start_1based() == 21 && overhang_span.end_1based() == 44
+        ));
+
+        let mut model_exp = ChainStructuralModel {
+            primary_template: Some(std::sync::Arc::clone(&sec_pdb_p3d)),
+            domains: vec![make_test_projected_domain(
+                &cargo,
+                sec_pdb_p3d,
+                mts_len,
+                cargo_len,
+            )],
+            ..ChainStructuralModel::default()
+        };
+        model_exp.rebase_construct_positions(frame.cargo_offset0(), expressed.len());
+        assert!(matches!(
+            eval_with(&model_exp, None),
+            OrganelleTargetingOutcome::Detected {
+                kind: OrganelleTargetingKind::MitochondrialTargetingSequence,
+                overhang_span,
+                ..
+            } if overhang_span.start_1based() == 21 && overhang_span.end_1based() == 44
+        ));
     }
 }

@@ -209,6 +209,8 @@ pub(crate) use frames::{EvaluatedChainKind, PreparedChainState, ShortCircuitReas
 pub(crate) struct PrecomputedChainSpine {
     pub(super) matched_motifs: Vec<pvault_query::prosite::MatchedCatalogMotifDto>,
     pub(super) pre_resolved_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
+    pub(super) secondary_experimental_ref:
+        Option<crate::surface_and_rescue::SecondaryExperimentalRef>,
     pub(super) core: PrecomputedChainSpineCore,
     pub(super) quaternary_interface_mask: FrameMask<Construct>,
     pub(super) interchain_3d_mask: FrameMask<Construct>,
@@ -228,6 +230,7 @@ impl PrecomputedChainSpine {
         Self {
             matched_motifs: Vec::new(),
             pre_resolved_3d: None,
+            secondary_experimental_ref: None,
             core: PrecomputedChainSpineCore::empty_short_circuit(),
             quaternary_interface_mask: FrameMask::falses(seq_len),
             interchain_3d_mask: FrameMask::falses(0),
@@ -567,6 +570,37 @@ pub(crate) struct DmsConstructFrame<'a> {
     pub(crate) expressed_len: usize,
     pub(crate) cargo_residues: &'a [Residue],
     pub(crate) cargo_span_expressed: Option<ConstructSpan1>,
+}
+
+/// Closed 1-byte provenance of the batch reference sequence (`NEW-02`): distinguishes an explicit
+/// caller-supplied `parent` (or `mutations` relative to an explicit template) from a contextual
+/// primary sequence so engineered deletion variants (`< 90%` pairwise identity) stay anchored in
+/// `BatchRankingMode::ParentAnchored` via `ForcedVariantParent`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BatchParentAnchorOrigin {
+    #[default]
+    ContextualPrimary = 0,
+    ExplicitParent = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<BatchParentAnchorOrigin>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BatchParentAnchorOrigin>>() == 1);
+
+impl BatchParentAnchorOrigin {
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_query(query: &ConstructAuditQuery<'_>) -> Self {
+        let has_explicit_parent = query
+            .parent
+            .map(pvault_core::epistasis::trim_bom_and_whitespace)
+            .is_some_and(|s| !s.is_empty());
+        if has_explicit_parent || query.mutations.is_some() {
+            Self::ExplicitParent
+        } else {
+            Self::ContextualPrimary
+        }
+    }
 }
 
 /// Borrowed reference sequences for optional batch ranking (cargo frame) and windowed DMS
@@ -1929,6 +1963,7 @@ fn evaluate_stage4_organelle_targeting(
         structural_model: &stage3.structural_model,
         spine_projection: input.spine.core.projection.as_ref(),
         afdb_disorder_track: input.spine.core.afdb_disorder_track.as_ref(),
+        secondary_experimental_ref: input.spine.secondary_experimental_ref.as_ref(),
         domains,
         taxonomic_kingdom,
     })
@@ -3154,15 +3189,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .map(mpnn::PreparedIndel3dBundle::as_context)
             });
 
-        // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7 & INV-W3A-3 & RW-3 & INV-INDEL-3D-PHYSICS-1 & RM-171:
-        // when ranking batch candidates alongside a contextual primary construct, pass
-        // `BatchParentPolicy::ContextualParent`, its clade-validated `aligned_centroid_envelope`,
-        // 3D indel physics context, its rebased folded-core centroid column span, `site_track`,
-        // and Stage-0 `invalid_entry_indices`.
+        // INV-D2-GLOCAL-HMM-AND-CORE-DEL-7 & INV-W3A-3 & RW-3 & INV-INDEL-3D-PHYSICS-1 & RM-171
+        // & NEW-02: pass `ForcedVariantParent` whenever the caller explicitly supplied `parent`
+        // (or `mutations`), keeping large engineered deletions in `BatchRankingMode::ParentAnchored`,
+        // while retaining `ContextualParent` for unanchored primary+batch panels so divergent
+        // ortholog batches still downgrade cleanly to `DivergentOrtholog`.
+        let anchor_origin = BatchParentAnchorOrigin::from_query(query);
         let (batch_leaderboard_meta, batch_leaderboard) = match query.batch_construct_seqs {
             Some(seqs) if !seqs.is_empty() => {
-                let batch_opts =
-                    build_batch_eval_options(h_table, residues, mpnn_ctx, indel_3d_ctx);
+                let batch_opts = build_batch_eval_options(
+                    h_table,
+                    residues,
+                    anchor_origin,
+                    mpnn_ctx,
+                    indel_3d_ctx,
+                );
                 let BatchEvalResult { meta, entries } =
                     h_table.evaluate_construct_batch_with_options(seqs, batch_opts)?;
                 (Some(meta), Some(entries))
@@ -3173,37 +3214,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // the tag-masked mature cargo slice against the centroid while accepting and reporting
         // coordinates in the submitted expressed-construct frame (`1..=L_exp`), recording
         // `BatchDmsDiagOutcome::DmsWindowUnaligned` when the requested span lies inside a tag.
-        let mut diag_outcomes = Vec::new();
-        let dms_window = match query.dms_span {
-            Some(span) => {
-                let dms_primary_3d = mpnn
-                    .handoff
-                    .as_deref()
-                    .and_then(|h| h.primary_3d.as_deref());
-                let dms = evaluate_windowed_dms_in_frame(
-                    h_table,
-                    residues.dms_frame,
-                    cargo_cofactor_pocket_mask,
-                    span,
-                    dms_top_k,
-                    DmsMpnnAlignment {
-                        batch_ref: residues.batch_ref,
-                        primary_3d: dms_primary_3d,
-                        mpnn_ctx,
-                    },
-                )?;
-                if let Some(outcome) = BatchDmsDiagOutcome::from_dms_report(
-                    primary_chain.map(|c| c.chain_id),
-                    span,
-                    query.include_epistasis,
-                    &dms,
-                ) {
-                    diag_outcomes.push(outcome);
-                }
-                Some(dms)
-            }
-            None => None,
+        let dms_align = DmsMpnnAlignment {
+            batch_ref: residues.batch_ref,
+            primary_3d: mpnn
+                .handoff
+                .as_deref()
+                .and_then(|h| h.primary_3d.as_deref()),
+            mpnn_ctx,
         };
+        let (dms_window, diag_outcomes) = evaluate_optional_hoisted_dms(
+            h_table,
+            residues.dms_frame,
+            cargo_cofactor_pocket_mask,
+            primary_chain,
+            query,
+            dms_top_k,
+            dms_align,
+        )?;
         Ok(BatchAndDmsEvalOutcome {
             batch_leaderboard_meta,
             batch_leaderboard,
@@ -3211,6 +3238,41 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             diag_outcomes,
         })
     }
+}
+
+fn evaluate_optional_hoisted_dms(
+    h_table: &HoistedClusterEpistasisTable,
+    dms_frame: Option<DmsConstructFrame<'_>>,
+    cargo_cofactor_pocket_mask: Option<&[bool]>,
+    primary_chain: Option<&ChainViabilityDto>,
+    query: &ConstructAuditQuery<'_>,
+    dms_top_k: usize,
+    dms_align: DmsMpnnAlignment<'_>,
+) -> anyhow::Result<(
+    Option<pvault_core::epistasis::WindowedDmsReport>,
+    Vec<BatchDmsDiagOutcome>,
+)> {
+    let Some(span) = query.dms_span else {
+        return Ok((None, Vec::new()));
+    };
+    let dms = evaluate_windowed_dms_in_frame(
+        h_table,
+        dms_frame,
+        cargo_cofactor_pocket_mask,
+        span,
+        dms_top_k,
+        dms_align,
+    )?;
+    let mut diag_outcomes = Vec::new();
+    if let Some(outcome) = BatchDmsDiagOutcome::from_dms_report(
+        primary_chain.map(|c| c.chain_id),
+        span,
+        query.include_epistasis,
+        &dms,
+    ) {
+        diag_outcomes.push(outcome);
+    }
+    Ok((Some(dms), diag_outcomes))
 }
 
 fn build_explicit_pin_mismatch_batch_dms_outcome(
@@ -3297,22 +3359,33 @@ fn prepare_batch_mpnn_and_indel_3d_bundles(
 fn build_batch_eval_options<'a>(
     h_table: &HoistedClusterEpistasisTable,
     residues: BatchDmsResidues<'a>,
+    anchor_origin: BatchParentAnchorOrigin,
     mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'a>>,
     indel_3d_ctx: Option<pvault_core::epistasis::Indel3dContext<'a>>,
 ) -> BatchEvalOptions<'a> {
     match residues.batch_ref.filter(|r| !r.is_empty()) {
-        Some(parent) => BatchEvalOptions {
-            parent_policy: BatchParentPolicy::ContextualParent(parent),
-            reference_envelope: h_table.aligned_centroid_envelope(parent),
-            mpnn_context: mpnn_ctx,
-            indel_3d_context: indel_3d_ctx,
-            parent_folded_core_cols: residues.parent_folded_core_cargo_span.and_then(|span| {
-                project_cargo_span_to_centroid_cols(parent, &h_table.centroid_residues, span)
-            }),
-            site_track: residues.site_track,
-            expressed_parent_residues: residues.expressed_batch_ref,
-            invalid_entry_indices: residues.invalid_entry_indices,
-        },
+        Some(parent) => {
+            let parent_policy = match anchor_origin {
+                BatchParentAnchorOrigin::ExplicitParent => {
+                    BatchParentPolicy::ForcedVariantParent(parent)
+                }
+                BatchParentAnchorOrigin::ContextualPrimary => {
+                    BatchParentPolicy::ContextualParent(parent)
+                }
+            };
+            BatchEvalOptions {
+                parent_policy,
+                reference_envelope: h_table.aligned_centroid_envelope(parent),
+                mpnn_context: mpnn_ctx,
+                indel_3d_context: indel_3d_ctx,
+                parent_folded_core_cols: residues.parent_folded_core_cargo_span.and_then(|span| {
+                    project_cargo_span_to_centroid_cols(parent, &h_table.centroid_residues, span)
+                }),
+                site_track: residues.site_track,
+                expressed_parent_residues: residues.expressed_batch_ref,
+                invalid_entry_indices: residues.invalid_entry_indices,
+            }
+        }
         None => BatchEvalOptions {
             mpnn_context: mpnn_ctx,
             indel_3d_context: indel_3d_ctx,

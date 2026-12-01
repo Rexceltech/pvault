@@ -1960,11 +1960,21 @@ impl<'de> Deserialize<'de> for MutagenesisSpanInput {
         })? {
             RawInput::Object { start, end } | RawInput::Pair([start, end]) => (start, end),
         };
+        if start == 0 || end == 0 {
+            return Err(serde::de::Error::custom(format!(
+                "Invalid scan_mutagenesis_span: coordinates must be >= 1 (got start={start}, end={end})"
+            )));
+        }
+        if start > end {
+            return Err(serde::de::Error::custom(format!(
+                "Invalid scan_mutagenesis_span: start ({start}) must be <= end ({end})"
+            )));
+        }
         ConstructSpan1::from_raw_1based(start, end)
             .map(Self)
             .ok_or_else(|| {
                 serde::de::Error::custom(format!(
-                    "scan_mutagenesis_span requires 1 <= start <= end <= 65535 (got {start}..={end})"
+                    "Invalid scan_mutagenesis_span: start ({start}) must be <= end ({end})"
                 ))
             })
     }
@@ -2084,6 +2094,46 @@ mod tests {
             .bytes()
             .map(|b| Residue::from_ascii(b).expect("valid residue ASCII"))
             .collect()
+    }
+
+    #[test]
+    fn mutagenesis_span_input_deser_errors_distinguish_inverted_zero_and_shape() {
+        let valid_pair: MutagenesisSpanInput =
+            serde_json::from_str("[10, 25]").expect("valid pair span");
+        assert_eq!(valid_pair.span().start_1based(), 10);
+        assert_eq!(valid_pair.span().end_1based(), 25);
+
+        let valid_obj: MutagenesisSpanInput =
+            serde_json::from_str(r#"{"start": 10, "end": 25}"#).expect("valid obj span");
+        assert_eq!(valid_obj, valid_pair);
+
+        for raw in ["[120, 90]", r#"{"start": 120, "end": 90}"#] {
+            let err = serde_json::from_str::<MutagenesisSpanInput>(raw)
+                .expect_err("inverted span must fail")
+                .to_string();
+            assert_eq!(
+                err,
+                "Invalid scan_mutagenesis_span: start (120) must be <= end (90)"
+            );
+        }
+
+        for raw in ["[0, 8]", r#"{"start": 0, "end": 8}"#, "[5, 0]"] {
+            let err = serde_json::from_str::<MutagenesisSpanInput>(raw)
+                .expect_err("zero coordinate must fail")
+                .to_string();
+            assert!(
+                err.contains("coordinates must be >= 1"),
+                "expected 1-based coordinate error, got: {err}"
+            );
+        }
+
+        let shape_err = serde_json::from_str::<MutagenesisSpanInput>(r#""1..8""#)
+            .expect_err("string shape must fail")
+            .to_string();
+        assert!(
+            shape_err.contains("scan_mutagenesis_span must be"),
+            "expected shape error, got: {shape_err}"
+        );
     }
 
     #[test]

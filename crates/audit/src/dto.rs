@@ -1615,8 +1615,8 @@ pub struct ConstructAuditQuery<'a> {
     pub detail: AuditDetailLevel,
     pub include_curves: bool,
     pub batch_construct_seqs: Option<&'a [String]>,
-    /// Optional parent-relative mutation shorthand specs (`1..=128`, e.g. `"V01:S100R"`,
-    /// `"V02:A42V:K89E"`, `"V03:del54-56"`), mutually exclusive with `batch_construct_seqs`
+    /// Optional parent-relative mutation shorthand specs (`1..=128`, e.g. `"V01=S100R"`,
+    /// `"V02=A42V:K89E"`, `"V03=del54-56"`), mutually exclusive with `batch_construct_seqs`
     /// (`INV-MUTATION-SPEC-SSOT-3`).
     pub mutations: Option<&'a [String]>,
     pub dms_span: Option<ConstructSpan1>,

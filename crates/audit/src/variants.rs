@@ -516,6 +516,12 @@ fn append_cys_scrubbed_variant(
     protected_cys: VariantProtectedCys<'_>,
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
+    // AUDIT-KI-01: Never emit automated free-Cys scrubbing mutations under Membrane intent
+    // (matching `GlobularRescueEligibility::MembraneIntent` and protecting native extracellular
+    // disulfides on reduced/mutant integral membrane templates).
+    if ctx.intent == ConstructCompartmentIntent::Membrane {
+        return;
+    }
     let base = colloidal_gate.base;
     let Some(surf) = ctx.surface_audit else {
         return;

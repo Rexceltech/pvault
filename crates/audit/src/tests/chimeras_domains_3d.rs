@@ -6289,3 +6289,213 @@ fn d3_6_exact_probe_variants_distinguish_verbatim_cterm_and_nterm_frames() {
             .any(|(f, _)| *f == ExactMemberMatchFrame::NTermCassetteShifted)
     );
 }
+
+#[test]
+fn audit_ki06_afdb_primary_hands_off_secondary_mature_pdb_and_prefers_mature_coverage() {
+    const CTP_52: &str = "MAATTTTMMGMATTFVPKPQAPPMMAALPSNTGRSLFGLKTGSRGGRMTMAA";
+    const MATURE_95: &str = "YKVTLVTPTGNVEFQCPDDVYILDAAEEEGIDLPYSCRAGSCSSCAGKLKTGSLNQDDQSFLDDDQIDEGWVLTCAAYPVSDVTIETHKEEELTA";
+    let precursor = format!("{CTP_52}{MATURE_95}");
+    let mut mature_99id = MATURE_95.as_bytes().to_vec();
+    mature_99id[10] = b'A';
+    let mature_99id_str = String::from_utf8(mature_99id).expect("ascii");
+    let mut afdb_q = vec![35u8; CTP_52.len()];
+    afdb_q.extend(vec![92u8; MATURE_95.len()]);
+    let sto = make_deep_cluster_sto("FER1_FAM", "P00221", &precursor, &[]);
+    let chimera_seq = format!("{}M{}", "G".repeat(40), &FAB_H_115[..100]);
+
+    let h = open_sto_p3d_vault_unwarmed(
+        &sto,
+        vec![
+            TestP3dChainSpec::afdb("AF-P00221-F1", &precursor)
+                .secondary("P00221")
+                .quality(92)
+                .quality_vec(afdb_q)
+                .build(),
+            exp_p3d("9CH1_A", "P00221", &chimera_seq, 1.4, 0.0),
+            exp_p3d("9CH2_A", "P00221", &chimera_seq, 1.5, 0.0),
+            exp_p3d("9CH3_A", "P00221", &chimera_seq, 1.6, 0.0),
+            exp_p3d("9CH4_A", "P00221", &chimera_seq, 1.7, 0.0),
+            exp_p3d("9FRG_A", "P00221", &MATURE_95[50..95], 1.2, 0.0),
+            exp_p3d("9GYR_A", "9GYR_A", &mature_99id_str, 1.8, 0.0),
+        ],
+    );
+    let p3d = h.service.structure_vault().expect("p3d");
+    let mut hits = ChainStructuralHitCsr::with_chain_capacity(1);
+    hits.push_chain_hits(vec![
+        mk_hit(
+            p3d.resolve_primary_chain_id_for_selector("9FRG_A")
+                .expect("9FRG_A")
+                .get(),
+            "9FRG_A",
+            100,
+            30,
+            45,
+            0.70,
+        ),
+        mk_hit(
+            p3d.resolve_primary_chain_id_for_selector("9GYR_A")
+                .expect("9GYR_A")
+                .get(),
+            "9GYR_A",
+            99,
+            64,
+            95,
+            0.88,
+        ),
+    ]);
+    let prec_res = parse_res(&precursor);
+    let dual = crate::AuditSvc(&h.service).resolve_primary_and_disorder_3d_templates(
+        &crate::surface_and_rescue::DualTrackTemplateResolveSpec {
+            header: "AF-P00221-F1",
+            construct_slice: PolypeptideSlice::full_length(&prec_res),
+            sp_override: SignalPeptideOverride::curated_flag(false),
+            target_cid: Some(ClusterId::ZERO),
+            exact_member_anchor: None,
+            structural_hits: hits.hits_for_chain(0),
+        },
+    );
+    assert_eq!(
+        dual.primary_3d
+            .as_deref()
+            .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
+        Some("AF-P00221-F1")
+    );
+    assert_eq!(
+        dual.secondary_experimental_ref.as_ref().and_then(|s| s
+            .p3d
+            .resolved_3d
+            .primary_accession
+            .as_deref()),
+        Some("9GYR_A")
+    );
+    let rep = run_core_audit_with_hits(&h.service, &format!(">AF-P00221-F1\n{precursor}\n"), &hits);
+    assert!(
+        !rep.checks
+            .skipped
+            .iter()
+            .any(|s| s.code == AuditSkippedCode::OrganelleTargetingCheckSkipped)
+    );
+    assert!(
+        rep.issues
+            .iter()
+            .any(|i| i.code == AuditIssueCode::OrganelleTargetingSignalDetected)
+    );
+}
+
+#[test]
+fn audit_ki06_afdb_primary_sub40_secondary_pdb_still_emits_organelle_skipped() {
+    const CTP_52: &str = "MAATTTTMMGMATTFVPKPQAPPMMAALPSNTGRSLFGLKTGSRGGRMTMAA";
+    const MATURE_95: &str = "YKVTLVTPTGNVEFQCPDDVYILDAAEEEGIDLPYSCRAGSCSSCAGKLKTGSLNQDDQSFLDDDQIDEGWVLTCAAYPVSDVTIETHKEEELTA";
+    let precursor = format!("{CTP_52}{MATURE_95}");
+    let mut afdb_q = vec![35u8; CTP_52.len()];
+    afdb_q.extend(vec![92u8; MATURE_95.len()]);
+    let sto = make_deep_cluster_sto("FER1_FAM", "P00221", &precursor, &[]);
+    let h_short = open_sto_p3d_vault_unwarmed(
+        &sto,
+        vec![
+            TestP3dChainSpec::afdb("AF-P00221-F1", &precursor)
+                .secondary("P00221")
+                .quality(92)
+                .quality_vec(afdb_q)
+                .build(),
+            exp_p3d("9SHT_A", "P00221", &MATURE_95[..35], 1.5, 0.0),
+        ],
+    );
+    let empty_hits = ChainStructuralHitCsr::with_chain_capacity(1);
+    let rep_short = run_core_audit_with_hits(
+        &h_short.service,
+        &format!(">AF-P00221-F1\n{precursor}\n"),
+        &empty_hits,
+    );
+    assert!(
+        rep_short
+            .checks
+            .skipped
+            .iter()
+            .any(|s| s.code == AuditSkippedCode::OrganelleTargetingCheckSkipped)
+    );
+}
+
+#[test]
+fn audit_ki06_sub50_coverage_mature_pdb_decoded_in_primary_promotion_is_not_blacklisted() {
+    // 160-aa precursor: 85-aa CTP + 75-aa mature core.
+    // AFDB primary has 92% identity (<98% tier) across all 160 aa.
+    // Experimental PDB (`9SUB_A`) has 82-aa span (75-aa mature core matching at 100% ID + 7-aa
+    // mismatched C-terminal expression tag -> `span_len = 82 >= 50%` so `lb_key < bk` causes
+    // primary promotion to decode it, then `aligned_pairs = 75 < 80` = 46.8% < 50% fails
+    // `meets_construct_homology`). Primary promotion must cache it instead of blacklisting it!
+    const CTP_85: &str =
+        "MAATTTTMMGMATTFVPKPQAPPMMAALPSNTGRSLFGLKTGSRGGRMTMAASSTTTSSAAAPPPSSSTTTAAARRSSSTTTAAA";
+    const MATURE_75: &str =
+        "YKVTLVTPTGNVEFQCPDDVYILDAAEEEGIDLPYSCRAGSCSSCAGKLKTGSLNQDDQSFLDDDQIDEGWVLTC";
+    let precursor = format!("{CTP_85}{MATURE_75}");
+    // Slightly divergent full-length AFDB (92% id) so unpinned `9SUB_A` (optimistic 100% id,
+    // span_len = 82 -> lb_eff_cov = 51%) enters `promote_best_experimental_candidate` and gets
+    // decoded before failing `< 50%` actual query coverage!
+    let mut afdb_bytes = precursor.as_bytes().to_vec();
+    for i in (5..precursor.len()).step_by(12) {
+        afdb_bytes[i] = if afdb_bytes[i] == b'A' { b'G' } else { b'A' };
+    }
+    let afdb_seq = String::from_utf8(afdb_bytes).expect("ascii");
+    let pdb_seq = format!("{MATURE_75}WWWWWWW");
+    let mut afdb_q = vec![35u8; CTP_85.len()];
+    afdb_q.extend(vec![92u8; MATURE_75.len()]);
+
+    let sto = make_deep_cluster_sto("FER1_LONG_CTP", "P00222", &precursor, &[]);
+    let h = open_sto_p3d_vault_unwarmed(
+        &sto,
+        vec![
+            TestP3dChainSpec::afdb("AF-P00222-F1", &afdb_seq)
+                .secondary("P00222")
+                .quality(92)
+                .quality_vec(afdb_q)
+                .build(),
+            exp_p3d("9SUB_A", "P00222", &pdb_seq, 1.6, 0.0),
+        ],
+    );
+    let prec_res = parse_res(&precursor);
+    let dual = crate::AuditSvc(&h.service).resolve_primary_and_disorder_3d_templates(
+        &crate::surface_and_rescue::DualTrackTemplateResolveSpec {
+            header: "P00222",
+            construct_slice: PolypeptideSlice::full_length(&prec_res),
+            sp_override: SignalPeptideOverride::curated_flag(false),
+            target_cid: Some(ClusterId::ZERO),
+            exact_member_anchor: None,
+            structural_hits: &[],
+        },
+    );
+    assert_eq!(
+        dual.primary_3d
+            .as_deref()
+            .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
+        Some("AF-P00222-F1"),
+        "Primary must stay AFDB when experimental PDB fails 50% query coverage"
+    );
+    assert_eq!(
+        dual.secondary_experimental_ref.as_ref().and_then(|s| s
+            .p3d
+            .resolved_3d
+            .primary_accession
+            .as_deref()),
+        Some("9SUB_A"),
+        "Sub-50%-coverage mature PDB decoded during primary promotion must be cached, not blacklisted"
+    );
+
+    let empty_hits = ChainStructuralHitCsr::with_chain_capacity(1);
+    let rep = run_core_audit_with_hits(&h.service, &format!(">P00222\n{precursor}\n"), &empty_hits);
+    assert!(
+        !rep.checks
+            .skipped
+            .iter()
+            .any(|s| s.code == AuditSkippedCode::OrganelleTargetingCheckSkipped),
+        "Cached sub-50%-coverage mature PDB must prevent ORGANELLE_TARGETING_CHECK_SKIPPED: {:?}",
+        rep.checks.skipped
+    );
+    assert!(
+        rep.issues
+            .iter()
+            .any(|i| i.code == AuditIssueCode::OrganelleTargetingSignalDetected),
+        "Cached sub-50%-coverage mature PDB must corroborate 85-aa CTP detection: {:?}",
+        rep.issues
+    );
+}

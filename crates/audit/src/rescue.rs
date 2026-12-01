@@ -71,13 +71,14 @@ pub enum ProssRescueAbstention {
 }
 
 /// Closed 1-byte post-crop-aware mutagenic rescue eligibility ADT governing `PROSS`, `SERp`, and
-/// `cys_scrubbed` synthesis (`size_of == 1`, `Option == 1`, `INV-AUDIT-ADT-TRUST-7`).
+/// `cys_scrubbed` synthesis (`size_of == 1`, `Option == 1`, `INV-AUDIT-ADT-TRUST-7`, `AUDIT-KI-01`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RescueEligibility {
     Eligible = 1,
     AbstainedNotRequested = 2,
     AbstainedFatalTopologyConflict = 3,
+    AbstainedMembraneIntent = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<RescueEligibility>() == 1);
@@ -86,6 +87,8 @@ const _: () = assert!(core::mem::size_of::<Option<RescueEligibility>>() == 1);
 impl RescueEligibility {
     /// Resolves post-crop mutagenic rescue eligibility from `(include_rescue, intent, topology,
     /// active_crop)`:
+    /// - Under `Membrane` intent, abstains across `PROSS`, `SERp`, and `cys_scrubbed` to protect
+    ///   lipid-facing transmembrane helices and native extracellular disulfides (`AUDIT-KI-01`).
     /// - Under `Cytosolic` intent, vetoes `OuterMembraneBetaBarrel`, `MultiPassTm`, and any
     ///   `SinglePassTm` whose crop still retains a transmembrane helix.
     /// - Preserves eligibility when a `SinglePassTm` chain crops cleanly to a 0-TM soluble core.
@@ -99,6 +102,9 @@ impl RescueEligibility {
     ) -> Self {
         if !include_rescue {
             return Self::AbstainedNotRequested;
+        }
+        if intent == ConstructCompartmentIntent::Membrane {
+            return Self::AbstainedMembraneIntent;
         }
         if intent == ConstructCompartmentIntent::Cytosolic {
             let fatal_tm_conflict = match topology {
@@ -1119,6 +1125,74 @@ fn merge_unified_serp_patches(
     (chosen, None)
 }
 
+fn finalize_unified_pross_proposals(
+    mut all_ranked_pross: Vec<TaggedProssCandidate>,
+    serp_abstention: Option<SerpRescueAbstention>,
+    ctx: &UnifiedRescueCtx<'_>,
+) -> (
+    Vec<pvault_3d::ProssRescueMutationDto>,
+    Option<pvault_3d::ProssRescueSource>,
+    Option<ProssRescueAbstention>,
+    Option<String>,
+) {
+    all_ranked_pross.sort_by(|a, b| {
+        a.dto
+            .predicted_delta_sap_8a
+            .total_cmp(&b.dto.predicted_delta_sap_8a)
+            .then_with(|| {
+                b.dto
+                    .combined_favorability_bits()
+                    .total_cmp(&a.dto.combined_favorability_bits())
+            })
+            .then_with(|| a.dto.position_1based.cmp(&b.dto.position_1based))
+    });
+    let mut deduped_tagged: Vec<TaggedProssCandidate> = Vec::with_capacity(all_ranked_pross.len());
+    for cand in all_ranked_pross {
+        if !deduped_tagged
+            .iter()
+            .any(|d| d.dto.position_1based == cand.dto.position_1based)
+        {
+            deduped_tagged.push(cand);
+        }
+    }
+    let deduped: Vec<pvault_3d::ProssRescueMutationDto> =
+        deduped_tagged.iter().map(|t| t.dto).collect();
+    if deduped.is_empty() {
+        return (
+            Vec::new(),
+            None,
+            None,
+            Some(
+                "3D PROSS surface solubilization completed with 0 qualifying hydrophobic surface mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks)."
+                    .to_owned(),
+            ),
+        );
+    }
+    let filtered = filter_pross_proposals_colloidal_safe(
+        ctx.construct_residues,
+        ctx.raw_non_titratable_cys_masked,
+        &deduped,
+        ctx.rescue_caps.0,
+    );
+    if filtered.is_empty() {
+        return (
+            Vec::new(),
+            None,
+            Some(ProssRescueAbstention::ColloidalChargeBlocked),
+            Some(format!(
+                "All {} ranked PROSS candidate mutation(s) moved the construct deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone; PROSS rescue skipped to preserve colloidal stability.",
+                deduped.len()
+            )),
+        );
+    }
+    let source = resolve_unified_pross_source(&filtered, &deduped_tagged);
+    let note = (serp_abstention == Some(SerpRescueAbstention::ColloidalChargeBlocked)).then(|| {
+        "All candidate 3D SERp crystallization patches moved the construct into the Bjellqvist pH 7.40 isoelectric precipitation zone; SERp skipped to preserve colloidal stability."
+            .to_owned()
+    });
+    (filtered, source, None, note)
+}
+
 fn check_unified_pross_abstention(
     acc: &UnifiedDomainRescueAccumulator,
     serp_abstention: Option<SerpRescueAbstention>,
@@ -1224,6 +1298,34 @@ fn abstained_fatal_topology_tracks(
     )
 }
 
+fn abstained_membrane_intent_tracks(
+    topology_class: ChainTopologyClass,
+) -> (
+    RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
+    RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
+    Option<RescueReportMeta>,
+) {
+    let (pross_abs, note) = if topology_class.is_outer_membrane_beta_barrel() {
+        (
+            ProssRescueAbstention::OuterMembraneBetaBarrel,
+            "Outer-membrane β-barrel detected (Goldenzweig et al., 2016): lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization.",
+        )
+    } else {
+        (
+            ProssRescueAbstention::MembraneIntent,
+            "Membrane compartment intent active: 3D PROSS soluble-surface solubilization, SERp crystallization patch screening, and automated free-Cys scrubbing skipped to preserve lipid-facing transmembrane helices and native extracellular disulfides.",
+        )
+    };
+    (
+        RescueTrackOutcome::Skipped(pross_abs),
+        RescueTrackOutcome::Skipped(SerpRescueAbstention::MembraneIntent),
+        Some(RescueReportMeta {
+            rescue_note: Some(note.to_owned()),
+            pross_rescue_source: None,
+        }),
+    )
+}
+
 /// Canonical single-source-of-truth `1..=N` 3D `PROSS`/`SolubleMPNN` and `SERp` rescue evaluator
 /// (`INV-W3-UNIFIED-N1-NGE2-5`, `INV-S3A-VHH-FR2-2`, `INV-D2-PROSS-COLLOIDAL-GUARD-6`).
 pub(crate) fn evaluate_unified_domains_rescue_tracks(
@@ -1245,6 +1347,9 @@ pub(crate) fn evaluate_unified_domains_rescue_tracks(
         RescueEligibility::AbstainedFatalTopologyConflict => {
             return abstained_fatal_topology_tracks(ctx.topology_class);
         }
+        RescueEligibility::AbstainedMembraneIntent => {
+            return abstained_membrane_intent_tracks(ctx.topology_class);
+        }
         RescueEligibility::Eligible => {}
     }
     let mut acc = UnifiedDomainRescueAccumulator::default();
@@ -1259,73 +1364,12 @@ pub(crate) fn evaluate_unified_domains_rescue_tracks(
         ctx.raw_non_titratable_cys_masked,
         ctx.rescue_caps.1,
     );
-    let (pross_mutations, pross_source, pross_abstention, rescue_note) = if let Some((abs, note)) =
-        check_unified_pross_abstention(&acc, serp_abstention, ctx)
-    {
-        (Vec::new(), None, Some(abs), Some(note))
-    } else {
-        acc.all_ranked_pross.sort_by(|a, b| {
-            a.dto
-                .predicted_delta_sap_8a
-                .total_cmp(&b.dto.predicted_delta_sap_8a)
-                .then_with(|| {
-                    b.dto
-                        .combined_favorability_bits()
-                        .total_cmp(&a.dto.combined_favorability_bits())
-                })
-                .then_with(|| a.dto.position_1based.cmp(&b.dto.position_1based))
-        });
-        let mut deduped_tagged: Vec<TaggedProssCandidate> =
-            Vec::with_capacity(acc.all_ranked_pross.len());
-        for cand in acc.all_ranked_pross {
-            if !deduped_tagged
-                .iter()
-                .any(|d| d.dto.position_1based == cand.dto.position_1based)
-            {
-                deduped_tagged.push(cand);
-            }
-        }
-        let deduped: Vec<pvault_3d::ProssRescueMutationDto> =
-            deduped_tagged.iter().map(|t| t.dto).collect();
-        if deduped.is_empty() {
-            (
-                    Vec::new(),
-                    None,
-                    None,
-                    Some(
-                        "3D PROSS surface solubilization completed with 0 qualifying hydrophobic surface mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks)."
-                            .to_owned(),
-                    ),
-                )
+    let (pross_mutations, pross_source, pross_abstention, rescue_note) =
+        if let Some((abs, note)) = check_unified_pross_abstention(&acc, serp_abstention, ctx) {
+            (Vec::new(), None, Some(abs), Some(note))
         } else {
-            let filtered = filter_pross_proposals_colloidal_safe(
-                ctx.construct_residues,
-                ctx.raw_non_titratable_cys_masked,
-                &deduped,
-                ctx.rescue_caps.0,
-            );
-            if filtered.is_empty() {
-                (
-                    Vec::new(),
-                    None,
-                    Some(ProssRescueAbstention::ColloidalChargeBlocked),
-                    Some(format!(
-                        "All {} ranked PROSS candidate mutation(s) moved the construct deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone; PROSS rescue skipped to preserve colloidal stability.",
-                        deduped.len()
-                    )),
-                )
-            } else {
-                let source = resolve_unified_pross_source(&filtered, &deduped_tagged);
-                let note =
-                        (serp_abstention == Some(SerpRescueAbstention::ColloidalChargeBlocked))
-                            .then(|| {
-                                "All candidate 3D SERp crystallization patches moved the construct into the Bjellqvist pH 7.40 isoelectric precipitation zone; SERp skipped to preserve colloidal stability."
-                                    .to_owned()
-                            });
-                (filtered, source, None, note)
-            }
-        }
-    };
+            finalize_unified_pross_proposals(acc.all_ranked_pross, serp_abstention, ctx)
+        };
     (
         RescueTrackOutcome::from_optional_abstention(pross_mutations, pross_abstention),
         RescueTrackOutcome::from_optional_abstention(serp_patches, serp_abstention),

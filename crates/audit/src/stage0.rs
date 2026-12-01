@@ -8,7 +8,8 @@ use crate::chain_eval::frames::PreparedChainState;
 use crate::dto::ConstructAuditQuery;
 use crate::fasta_input::{
     AuditInputSyntax, MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, MIN_PROTEIN_AUDIT_PEPTIDE_LEN,
-    RawInputRejectionKind, classify_invalid_sequence_input, is_accession_like_sequence_token,
+    RawInputAlphabet, RawInputRejectionKind, classify_invalid_sequence_input,
+    is_accession_like_sequence_token,
 };
 use crate::sibling_assembly::SubunitEquivalencePartition;
 use crate::{
@@ -287,7 +288,8 @@ fn classify_batch_entry_stage0(
     default_idx: usize,
 ) -> Option<(String, RawInputRejectionKind)> {
     let (label, body, syntax) = split_batch_entry_label_and_body(raw, default_idx);
-    classify_invalid_sequence_input(&body, syntax).map(|rejection| (label, rejection))
+    classify_invalid_sequence_input(&body, syntax, RawInputAlphabet::Protein)
+        .map(|rejection| (label, rejection))
 }
 
 /// Stage-0 fail-closed request conflict & pasted-accession validator (`INV-AUDIT-STAGE-SSOT-1`).
