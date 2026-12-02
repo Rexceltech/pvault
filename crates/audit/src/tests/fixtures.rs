@@ -342,7 +342,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
     }
 }
 
-pub(super) fn build_synthetic_precomputed_3d(
+pub(crate) fn build_synthetic_precomputed_3d(
     chain_residues: &[Residue],
     atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
     span: Option<CanonicalSpan0>,

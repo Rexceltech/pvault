@@ -1145,6 +1145,7 @@ mod tests {
             propagated_metal_cys_construct_indices: Vec::new(),
             provenance_segments: Vec::new(),
             per_res_hse: Vec::new(),
+            max_sap_8a: 0.0,
             atom_topo_mask: pvault_core::types::FrameMask::falses(atom_len),
             fold_authority: crate::crop_3d::GlobularFoldAuthority::GlobularCompact,
         }

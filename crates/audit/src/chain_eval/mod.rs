@@ -4582,6 +4582,7 @@ mod wave2_periodic_and_composite_furin_tests {
             propagated_metal_cys_construct_indices: Vec::new(),
             provenance_segments: vec![dto.clone()],
             per_res_hse: Vec::new(),
+            max_sap_8a: 0.0,
             atom_topo_mask: pvault_core::types::FrameMask::from_vec(vec![false; t_res.len()]),
             fold_authority: crate::crop_3d::GlobularFoldAuthority::GlobularCompact,
         };

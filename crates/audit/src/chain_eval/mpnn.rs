@@ -1541,42 +1541,42 @@ fn compute_cofactor_blind_atom_mask(p3d: &PrecomputedCluster3d) -> Vec<bool> {
     if len == 0 {
         return vec![false; n];
     }
-    let mut metal_codes = Vec::new();
-    let mut metal_contacts = Vec::new();
-    if p3d
+    let has_metal_holo = p3d
         .resolved_3d
         .bound_cofactors
         .iter()
-        .any(pvault_core::types::CofactorCode::is_coordinating_metal_or_cluster)
-    {
-        for &code in &p3d.resolved_3d.bound_cofactors {
-            if code.is_coordinating_metal_or_cluster() && !metal_codes.contains(&code) {
-                metal_codes.push(code);
-            }
-        }
-        metal_contacts.extend_from_slice(&p3d.resolved_3d.cofactor_contact_positions);
-    }
-    metal_contacts.sort_unstable();
-    metal_contacts.dedup();
+        .any(pvault_core::types::CofactorCode::is_coordinating_metal_or_cluster);
     let has_cys_or_his = seq[..len]
         .iter()
         .filter(|&&r| matches!(r, Residue::C | Residue::H))
         .count()
         >= 2;
-    if metal_codes.is_empty() && !has_cys_or_his {
+    if !has_metal_holo && !has_cys_or_his {
         return vec![false; n];
     }
-    let holo_masks = (!metal_codes.is_empty()).then(|| {
+    // Pass the FULL `bound_cofactors` slice alongside `cofactor_contact_positions` so
+    // `build_holo_cofactor_metal_masks` retains exact `has_organic_ligand` /
+    // `requires_mixed_shell_gate` semantics (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
+    let holo_masks = has_metal_holo.then(|| {
         pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
             atoms: &p3d.atoms0,
             template_residues: &seq[..len],
             construct_atom_residues: None,
             unmapped_atom_exclude_mask: None,
             polymer_gap_runs: &p3d.resolved_3d.ensemble.state0.gap_runs,
-            bound_cofactors: &metal_codes,
-            raw_cofactor_contacts_0based: &metal_contacts,
+            bound_cofactors: &p3d.resolved_3d.bound_cofactors,
+            raw_cofactor_contacts_0based: &p3d.resolved_3d.cofactor_contact_positions,
         })
     });
+    let is_experimental = p3d
+        .resolved_3d
+        .structure_source
+        .is_some_and(pvault_core::types::StructureSource::is_experimental);
+    let apo_metal_trilateration_mode =
+        pvault_3d::hse::ApoMetalTrilaterationMode::from_experimental_and_cofactors(
+            is_experimental,
+            &p3d.resolved_3d.bound_cofactors,
+        );
     let (per_res, summary) =
         pvault_3d::compute_spatial_conservation_hse_sap_with_input(&pvault_3d::HseSapInput {
             residues: Some(&seq[..len]),
@@ -1589,6 +1589,7 @@ fn compute_cofactor_blind_atom_mask(p3d: &PrecomputedCluster3d) -> Vec<bool> {
             motif_binuclear_ligand_mask: holo_masks
                 .as_ref()
                 .map(|m| m.motif_binuclear_ligand_mask.as_slice()),
+            apo_metal_trilateration_mode,
             ..pvault_3d::HseSapInput::new(&p3d.atoms0)
         });
     let mut mask = vec![false; n];
@@ -3454,6 +3455,114 @@ mod tests {
             complex_only_cache
                 .find_isolated_crop_plan(mono_slice, &[])
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn tier1_cofactor_blind_atom_mask_respects_mixed_cofactor_shell_gate_and_experimental_holo_mode()
+     {
+        use pvault_core::types::{CofactorCode, Residue, StructureSource};
+
+        let make_atom = |x: f32, y: f32, z: f32| pvault_3d::nerf::BackboneResidueAtoms {
+            n: [x - 1.2, y, z],
+            ca: [x, y, z],
+            c: [x + 1.2, y, z],
+            o: [x + 1.2, y + 1.2, z],
+            cb: [x, y - 1.4, z],
+        };
+        let make_p3d = |atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+                        seq: &[Residue],
+                        bound_cofactors: &[CofactorCode],
+                        contacts: &[u16],
+                        source: StructureSource| {
+            let mut ctx = crate::tests::fixtures::build_synthetic_precomputed_3d(seq, atoms0, None);
+            ctx.resolved_3d.structure_source = Some(source);
+            ctx.resolved_3d.bound_cofactors = bound_cofactors.to_vec();
+            ctx.resolved_3d.cofactor_contact_positions = contacts.to_vec();
+            ctx
+        };
+
+        // Case A: Mixed `NAD + ZN` experimental holo template (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
+        // Atoms 0..4 form a compact 4-ligand tetrahedral ZN shell (C, C, H, H within ~4.5 A),
+        // while atoms 8 and 9 are a distant NAD organic pocket (`H` and `D` 40 A away).
+        let atoms_a = vec![
+            make_atom(0.0, 0.0, 0.0),  // 0: C (ZN shell)
+            make_atom(3.8, 0.0, 0.0),  // 1: C (ZN shell)
+            make_atom(1.9, 3.3, 0.0),  // 2: H (ZN shell)
+            make_atom(1.9, 1.1, 3.1),  // 3: H (ZN shell)
+            make_atom(15.0, 0.0, 0.0), // 4: A
+            make_atom(18.5, 0.0, 0.0), // 5: A
+            make_atom(22.0, 0.0, 0.0), // 6: A
+            make_atom(25.5, 0.0, 0.0), // 7: A
+            make_atom(40.0, 0.0, 0.0), // 8: H (distant NAD pocket contact)
+            make_atom(44.0, 0.0, 0.0), // 9: D (distant NAD pocket contact)
+        ];
+        let seq_a = [
+            Residue::C,
+            Residue::C,
+            Residue::H,
+            Residue::H,
+            Residue::A,
+            Residue::A,
+            Residue::A,
+            Residue::A,
+            Residue::H,
+            Residue::D,
+        ];
+        let p3d_mixed = make_p3d(
+            atoms_a,
+            &seq_a,
+            &[
+                CofactorCode::from_ascii_trimmed("ZN").expect("ZN"),
+                CofactorCode::from_ascii_trimmed("NAD").expect("NAD"),
+            ],
+            &[0, 1, 2, 3, 8, 9],
+            StructureSource::WwPdb,
+        );
+        let mask_mixed = compute_cofactor_blind_atom_mask(&p3d_mixed);
+        assert!(
+            mask_mixed[0] && mask_mixed[1] && mask_mixed[2] && mask_mixed[3],
+            "Compact ZN shell atoms 0..4 must be marked cofactor-blind: {mask_mixed:?}"
+        );
+        assert!(
+            !mask_mixed[8] && !mask_mixed[9],
+            "Distant NAD organic-pocket contacts (atoms 8, 9) must NOT be falsely marked as metal ligands: {mask_mixed:?}"
+        );
+
+        // Case B: Experimental `HEM` holo PDB with a speculative 3-ligand non-heme apo clique
+        // (`H, H, D` at 30 A away from HEM) MUST disable speculative apo trilateration
+        // (`INV-S3B-COFACTOR-STEREOCHEM-2`).
+        let atoms_b = vec![
+            make_atom(0.0, 0.0, 0.0),  // 0: A
+            make_atom(3.8, 0.0, 0.0),  // 1: C (HEM axial ligand)
+            make_atom(12.0, 0.0, 0.0), // 2: A
+            make_atom(30.0, 0.0, 0.0), // 3: H (speculative apo clique)
+            make_atom(33.5, 0.0, 0.0), // 4: H (speculative apo clique)
+            make_atom(31.7, 3.0, 0.0), // 5: D (speculative apo clique)
+        ];
+        let seq_b = [
+            Residue::A,
+            Residue::C,
+            Residue::A,
+            Residue::H,
+            Residue::H,
+            Residue::D,
+        ];
+        let p3d_hem = make_p3d(
+            atoms_b,
+            &seq_b,
+            &[CofactorCode::from_ascii_trimmed("HEM").expect("HEM")],
+            &[1],
+            StructureSource::WwPdb,
+        );
+        let mask_hem = compute_cofactor_blind_atom_mask(&p3d_hem);
+        assert!(
+            mask_hem[1],
+            "HEM axial Cys1 must remain marked cofactor-blind: {mask_hem:?}"
+        );
+        assert!(
+            !mask_hem[3] && !mask_hem[4] && !mask_hem[5],
+            "Experimental HEM holo crystal must NOT run speculative apo trilateration on atoms 3..=5: {mask_hem:?}"
         );
     }
 }

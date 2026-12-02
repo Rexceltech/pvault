@@ -574,6 +574,10 @@ pub(crate) struct ProjectedDomain3d {
     pub(crate) propagated_metal_cys_construct_indices: Vec<usize>,
     pub(crate) provenance_segments: Vec<ProjectedDomainTemplateDto>,
     pub(crate) per_res_hse: Vec<pvault_3d::ResidueSpatialHotspot>,
+    /// Canonical `INV-SAP-MAX-PATCH-PARITY-1` maximum exposed hydrophobic patch `SAP-8Å`
+    /// computed via `update_max_sap_center` (excluding buried `hse_up > 12`, quaternary-interface,
+    /// topology-excluded, unmapped, and non-patch-center residues).
+    pub(crate) max_sap_8a: f32,
     pub(crate) atom_topo_mask: FrameMask<ModelAtom>,
     pub(crate) fold_authority: GlobularFoldAuthority,
 }

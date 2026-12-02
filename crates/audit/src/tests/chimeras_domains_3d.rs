@@ -1288,6 +1288,7 @@ fn make_projected_dom_fixture(
             identity_pct: 95,
         }],
         per_res_hse: Vec::new(),
+        max_sap_8a: 0.0,
         atom_topo_mask: FrameMask::<ModelAtom>::from_vec(vec![false; 20]),
         fold_authority: GlobularFoldAuthority::GlobularCompact,
     }

@@ -3302,6 +3302,7 @@ fn evaluate_single_admitted_domain<'evo, S: VaultStorage>(
         acc.domain_completeness = merge_domain_completeness(acc.domain_completeness, win_comp);
     }
     let win_surf = dom.proj.project_surface_summary(hse.summary, win_slice);
+    let max_sap_8a = win_surf.max_sap_8a;
     let single_meta = dom
         .from_primary_spine
         .then(|| (Arc::clone(&dom.p3d), win_surf.template_coverage_pct));
@@ -3340,6 +3341,7 @@ fn evaluate_single_admitted_domain<'evo, S: VaultStorage>(
         propagated_metal_cys_construct_indices,
         provenance_segments: dom.provenance_segments,
         per_res_hse: hse.per_res,
+        max_sap_8a,
         atom_topo_mask: hse.atom_topo_mask,
         fold_authority,
     };

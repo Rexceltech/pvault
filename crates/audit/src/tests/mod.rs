@@ -2,7 +2,7 @@
 
 mod chimeras_domains_3d;
 mod evolution_dms_batch;
-mod fixtures;
+pub(crate) mod fixtures;
 mod ingress_and_dna;
 mod multimer_and_wire;
 mod surface_cys_cofactors;

@@ -887,10 +887,8 @@ fn accumulate_domain_pross_candidates(
         None
     };
 
-    for spot in &dom.per_res_hse {
-        if spot.sap_8a.is_finite() && spot.sap_8a > acc.max_domain_sap_8a {
-            acc.max_domain_sap_8a = spot.sap_8a;
-        }
+    if dom.max_sap_8a.is_finite() && dom.max_sap_8a > acc.max_domain_sap_8a {
+        acc.max_domain_sap_8a = dom.max_sap_8a;
     }
     if deep_pross {
         acc.any_pross_qualified = true;
@@ -1557,6 +1555,10 @@ fn evaluate_single_domain_rescue_for_test(
         propagated_metal_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),
         per_res_hse: surf.per_res_hse,
+        max_sap_8a: fallback_surf
+            .as_ref()
+            .and_then(|fb| fb.surface_audit.as_ref())
+            .map_or(0.0, |s| s.max_sap_8a),
         atom_topo_mask: surf.atom_topo,
         fold_authority: ctx_3d
             .fold_authority
@@ -1824,5 +1826,103 @@ mod serp_colloidal_order_tests {
         assert_eq!(next, expected_comp);
         assert_eq!(next.n_term(), Some(Residue::P));
         assert_eq!(next.c_term(), Some(Residue::E));
+    }
+
+    #[test]
+    fn tier1_clean_surface_with_buried_raw_sap_returns_none_needed_not_all_gated_out() {
+        // Regression for INV-SAP-MAX-PATCH-PARITY-1 / INV-T1-4:
+        // When a domain's canonical `max_sap_8a < 0.85` (e.g. 0.42) and `sap_qualifying_sites == 0`,
+        // an `hse_up == 13` buried atom in `dom.per_res_hse` carrying raw `sap_8a = 1.85` must NOT
+        // pollute `acc.max_domain_sap_8a` or trigger a self-contradictory `AllCandidatesGatedOut`.
+        let wt: Vec<Residue> = b"MKKKDDDDAAAALKKKDDDD"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).unwrap())
+            .collect();
+        let atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..wt.len())
+            .map(|i| {
+                let x = (i as f32) * 3.8;
+                pvault_3d::nerf::BackboneResidueAtoms {
+                    n: [x - 1.2, 0.0, 0.0],
+                    ca: [x, 0.0, 0.0],
+                    c: [x + 1.2, 0.0, 0.0],
+                    o: [x + 1.2, 1.2, 0.0],
+                    cb: [x, -1.4, 0.0],
+                }
+            })
+            .collect();
+        let p3d = std::sync::Arc::new(crate::tests::fixtures::build_synthetic_precomputed_3d(
+            &wt, atoms, None,
+        ));
+        let (mut per_res_hse, _) = pvault_3d::compute_spatial_conservation_hse_sap_with_input(
+            &pvault_3d::HseSapInput::new(&p3d.atoms0),
+        );
+        // Simulate a buried (`hse_up == 13`) residue whose unfiltered raw `sap_8a` exceeds 0.85.
+        per_res_hse[5].hse_up = 13;
+        per_res_hse[5].sap_8a = 1.85;
+        let dom = ProjectedDomain3d {
+            topology: crate::structural_model::DomainTopologySpan::Contiguous(
+                pvault_core::types::ConstructSpan1::from_raw_1based(
+                    1,
+                    u16::try_from(wt.len()).expect("len"),
+                )
+                .expect("span"),
+            ),
+            residue_map: crate::structural_model::DomainResidueMap::identity(wt.len()),
+            template: p3d,
+            projection: crate::projection::AtomConstructProjection::identity(wt.len()),
+            vetted_cofactor_contacts:
+                crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
+            verified_cofactor_spans: Vec::new(),
+            propagated_metal_cys_construct_indices: Vec::new(),
+            provenance_segments: Vec::new(),
+            per_res_hse,
+            max_sap_8a: 0.42, // canonical `win_surf.max_sap_8a` (< 0.85)
+            atom_topo_mask: pvault_core::types::FrameMask::falses(wt.len()),
+            fold_authority: GlobularFoldAuthority::GlobularCompact,
+        };
+        let evaluated = [(dom, None)];
+        let ctx = UnifiedRescueCtx {
+            rescue_eligibility: RescueEligibility::Eligible,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            vault_name: Some("sprot2503"),
+            rescue_caps: (5, 4),
+            antibody_ig_v: false,
+            topology_class: ChainTopologyClass::Globular,
+            construct_residues: &wt,
+            evaluated_domains: &evaluated,
+            quaternary_interface_mask: FrameMaskRef::new(&[]),
+            merged_cofactor_pocket_mask: FrameMaskRef::new(&[]),
+            full_topo_mask: FrameMaskRef::new(&[]),
+            merged_metal_positions: &[],
+            raw_non_titratable_cys_masked: 0,
+            mpnn_models: None,
+        };
+        let mut acc = UnifiedDomainRescueAccumulator::default();
+        let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+        accumulate_domain_pross_candidates(
+            &evaluated[0].0,
+            &ctx,
+            vec![pvault_3d::ResidueEvolutionaryPrior::default(); wt.len()],
+            (true, true, 80.0, 80),
+            &mut acc,
+            &mut mpnn_cache,
+        );
+        assert!(
+            acc.max_domain_sap_8a < pvault_3d::SAP_8A_PATCH_THRESHOLD,
+            "Buried raw per_res_hse.sap_8a=1.85 must NOT pollute acc.max_domain_sap_8a (got {})",
+            acc.max_domain_sap_8a
+        );
+        let (props, _src, abstention, _note) = finalize_unified_pross_proposals(
+            acc.all_ranked_pross,
+            acc.pross_gate_rejections,
+            acc.max_domain_sap_8a,
+            None,
+            &ctx,
+        );
+        assert!(props.is_empty());
+        assert!(
+            abstention.is_none(),
+            "Clean surface with canonical max_sap_8a=0.42 and 0 qualifying sites must yield NoneNeeded (abstention=None), got {abstention:?}"
+        );
     }
 }
