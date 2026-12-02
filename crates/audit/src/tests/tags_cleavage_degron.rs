@@ -819,14 +819,13 @@ fn pass1_p1_2_pross_and_serp_share_membrane_and_non_globular_abstention() {
 fn pass1_p1_5_cofactor_binding_span_disjoint_pockets_and_complex_clear() {
     let mut per_chain = Vec::new();
     let mg_kinase = CofactorAnnotationDto {
-        label: "MG".to_owned(),
-        cofactor_class: CofactorClass::FoldingEssentialLigand,
-        provenance: CofactorProvenance::PdbHolo,
-        verified_3d: true,
         binding_span: Some(cspan(720, 855)),
-        chain_ids: Vec::new(),
-        bayesian_posterior: None,
-        pdb_holo_occupancy: None,
+        ..CofactorAnnotationDto::new(
+            "MG",
+            CofactorClass::FoldingEssentialLigand,
+            CofactorProvenance::PdbHolo,
+            true,
+        )
     };
     let mg_ecto = CofactorAnnotationDto {
         binding_span: Some(cspan(120, 180)),
@@ -928,9 +927,17 @@ fn pass1_p1_9_bare_pet28a_tag_and_short_super_hydrophobic_peptide() {
         AuditPassCode::TerminalBoundaryCapPass,
         "hydro14",
     );
-    assert!(hydro_rep.all_diagnostics().iter().any(|d| {
-        d.message
-            .contains("strongly hydrophobic / aggregation-prone")
+    assert!(hydro_rep.chains[0].gravy.unwrap_or(0.0) >= 1.0);
+    assert_no_code(
+        &hydro_rep.all_diagnostics(),
+        AuditIssueCode::PositiveGravyHydrophobic,
+        "hydro14 < 50 aa",
+    );
+    let hydro_long_rep = audit_fasta(&svc, &format!(">hydro56\n{}", "MKKLLVVAAIIFFW".repeat(4)));
+    assert!(hydro_long_rep.all_diagnostics().iter().any(|d| {
+        d.code == AuditIssueCode::PositiveGravyHydrophobic
+            && d.message
+                .contains("strongly hydrophobic / aggregation-prone")
     }));
 
     let junk_rep = audit_fasta(&svc, ">junk40\nACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
@@ -1116,11 +1123,12 @@ fn rm144_cytosolic_eukaryotic_hosts_skip_protein_sol_and_forbid_ecoli_remediatio
         );
         assert_eq!(report.chains[0].protein_sol_score, None);
         if let Some(ref post_crop) = report.post_crop {
-            assert!(!post_crop.issues.iter().any(|d| matches!(
-                d.code,
-                AuditIssueCode::CytosolicExpressionSolubilityLow
-                    | AuditIssueCode::CytosolicExpressionSolubilityModerate
-            )));
+            assert!(
+                !post_crop
+                    .issues
+                    .iter()
+                    .any(|d| d.code == AuditIssueCode::CytosolicExpressionSolubilityLow)
+            );
         }
         let all = report.all_diagnostics();
         assert_has_code_sev(
@@ -1131,7 +1139,6 @@ fn rm144_cytosolic_eukaryotic_hosts_skip_protein_sol_and_forbid_ecoli_remediatio
         );
         for code in [
             TestDiagCode::Issue(AuditIssueCode::CytosolicExpressionSolubilityLow),
-            TestDiagCode::Issue(AuditIssueCode::CytosolicExpressionSolubilityModerate),
             TestDiagCode::Pass(AuditPassCode::CytosolicExpressionSolubilityPass),
         ] {
             assert_no_code(&all, code, "euk cyto");
@@ -1256,9 +1263,10 @@ fn rm144_secreted_and_membrane_host_guidance_across_ecoli_yeast_and_insect() {
 #[test]
 fn rm144_standard_wire_ndegron_homomer_buffer_cofactor_and_polyq_hygiene() {
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
-    let pro_fasta = ">pro_only\nPDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLSGAEKNITAA";
-
-    // 1. Standard detail N-degron wire compaction: EColi compacts Pro -> P:stable; Mammalian keeps DTO
+    // 1. Standard detail N-degron wire compaction on a cleaved neo-N-terminus (HRV-3C -> GP...):
+    //    EColi compacts stable Gly -> G:stable; Mammalian keeps mature_n_degron DTO for P2'=Pro.
+    let pro_fasta =
+        ">hrv_gp\nMGSSHHHHHHSSGLEVLFQGPDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLSGAEKNITAA";
     let rep_ec = audit_with_host(
         &svc,
         pro_fasta,
@@ -1270,7 +1278,7 @@ fn rm144_standard_wire_ndegron_homomer_buffer_cofactor_and_polyq_hygiene() {
         .cleavage_profile
         .as_ref()
         .expect("cp e_coli");
-    assert_eq!(cp_ec.n_degron_summary.as_deref(), Some("P:stable"));
+    assert_eq!(cp_ec.n_degron_summary.as_deref(), Some("G:stable"));
     assert!(cp_ec.mature_n_degron.is_none());
     assert_coherent(&rep_ec, "std e_coli");
 

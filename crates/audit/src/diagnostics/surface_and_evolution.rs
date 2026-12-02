@@ -828,27 +828,56 @@ fn append_surface_3d_pass_or_multimer_skipped(
     }
 }
 
+/// Single-authority 3D `SAP-8Å` hydrophobic surface evaluator (`INV-T1-5`,
+/// `INV-AUDIT-GRAVY-UNMODELED-LONG-6`, `INV-AUDIT-ORTHOLOG-RESCUE-GATE-7`): separates
+/// `Abstained` (Membrane intent, OMP β-barrel, TM helices, non-globular/severed fold, absent 3D,
+/// or non-finite `max_sap_8a`) from `Pass` (`< 1.65`) and `Warning` (`>= 1.65`).
+#[inline]
+#[must_use]
+pub(super) fn evaluate_hydrophobic_surface_3d_outcome(
+    chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
+    biology: ChainBiologyClass,
+    structural_regime: crate::chain_eval::Structural3dRegime,
+) -> super::HydrophobicSurface3dOutcome {
+    if policy.intent == ConstructCompartmentIntent::Membrane
+        || biology.topology.is_outer_membrane_beta_barrel()
+        || biology.topology.is_multi_pass_tm()
+        || chain.tm_helices > 0
+        || !structural_regime.is_intact_folded_with_surface()
+    {
+        return super::HydrophobicSurface3dOutcome::Abstained;
+    }
+    let Some(surf) = chain.surface_audit.as_ref() else {
+        return super::HydrophobicSurface3dOutcome::Abstained;
+    };
+    if !surf.max_sap_8a.is_finite() {
+        return super::HydrophobicSurface3dOutcome::Abstained;
+    }
+    if surf.max_sap_8a >= pvault_3d::EXTREME_SAP_8A_WARNING_THRESHOLD {
+        super::HydrophobicSurface3dOutcome::Warning
+    } else {
+        super::HydrophobicSurface3dOutcome::Pass
+    }
+}
+
 fn append_extreme_hydrophobic_patch_3d_diagnostic(
     slice: &AuditedSlice<'_>,
     out: &mut DiagnosticSink,
 ) -> bool {
     let chain = slice.chain;
-    let biology = slice.biology;
-    if slice.policy.intent == ConstructCompartmentIntent::Membrane
-        || biology.topology.is_outer_membrane_beta_barrel()
-        || biology.topology.is_multi_pass_tm()
-        || chain.tm_helices > 0
-        || !slice.structural_regime.is_intact_folded_with_surface()
+    if evaluate_hydrophobic_surface_3d_outcome(
+        chain,
+        slice.policy,
+        slice.biology,
+        slice.structural_regime,
+    ) != super::HydrophobicSurface3dOutcome::Warning
     {
         return false;
     }
     let Some(surf) = chain.surface_audit.as_ref() else {
         return false;
     };
-    if !surf.max_sap_8a.is_finite() || surf.max_sap_8a < pvault_3d::EXTREME_SAP_8A_WARNING_THRESHOLD
-    {
-        return false;
-    }
     let remediation = match slice.pross_outcome {
         RescueTrackOutcome::Proposed(props) if !props.is_empty() => format!(
             "Review the {} proposed 3D PROSS / SolubleMPNN surface-solubilizing mutation(s) to break up the exposed hydrophobic aggregation patch.",
@@ -2061,7 +2090,10 @@ pub(crate) fn format_pross_skip_message(
                 gate_rejections.sap_qualifying_sites
             ))
         }
-        RescueTrackOutcome::NoneNeeded | RescueTrackOutcome::Proposed(_) => None,
+        RescueTrackOutcome::NoneNeeded => Some(format!(
+            "3D PROSS surface solubilization returned 0 mutations: solvent-exposed surface is already hydrophilic (no qualifying hydrophobic surface patches requiring rescue){serp_suffix}."
+        )),
+        RescueTrackOutcome::Proposed(_) => None,
     }
 }
 
@@ -2104,7 +2136,6 @@ fn format_serp_skip_message(
 
 fn append_rescue_track_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
     let chain = slice.chain;
-    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
     let collapse_pross_opt_out = matches!(slice.pross_outcome, RescueTrackOutcome::NotRequested)
         && slice.opt_out_collapse_mask.collapses_pross_rescue();
     if !collapse_pross_opt_out
@@ -2123,36 +2154,21 @@ fn append_rescue_track_diagnostics(slice: &AuditedSlice<'_>, out: &mut Diagnosti
     if let Some(message) = format_serp_skip_message(slice.serp_outcome, slice.vault_name) {
         out.emit_skipped_chain(chain.chain_id, AuditSkippedCode::SerpRescueSkipped, message);
     }
-    match (slice.pross_outcome, slice.serp_outcome) {
-        (RescueTrackOutcome::NoneNeeded, RescueTrackOutcome::NoneNeeded) => {
-            out.emit_pass_chain(chain.chain_id, AuditPassCode::ProssSerpRescueNoneNeeded);
-        }
-        (RescueTrackOutcome::NoneNeeded, _) => {
-            out.emit_issue(AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Info,
-                cat,
-                None,
-                AuditIssueCode::ProssRescueNoneNeeded,
-                "3D PROSS surface solubilization completed with 0 qualifying hydrophobic surface mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks).".to_owned(),
-            ));
-        }
-        _ => {}
-    }
 }
 
 /// Single-source-of-truth policy gate for emitting `SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE`
-/// (`INV-6`, `INV-AUDIT-STAGE-SSOT-4`, `INV-AUDIT-ADT-TRUST-7`): excludes antibody Ig-V chains,
-/// OMP β-barrels, 100%-disordered IDPs (`AllDisordered3d`), and uncroppable integral multi-pass
-/// membrane proteins (`Cytosolic` + `MultiPassTm`) uniformly; emits the rescue issue ONLY when
-/// `include_rescue` is active on an eligible fold or the construct exhibits an active solubility
-/// or croppable single-pass TM defect.
+/// (`INV-6`, `INV-AUDIT-STAGE-SSOT-4`, `INV-AUDIT-ADT-TRUST-7`, `INV-AUDIT-ORTHOLOG-RESCUE-GATE-7`):
+/// excludes antibody Ig-V chains, OMP β-barrels, 100%-disordered IDPs (`AllDisordered3d`), and
+/// uncroppable integral multi-pass membrane proteins (`Cytosolic` + `MultiPassTm`) uniformly;
+/// emits the rescue issue ONLY when `include_rescue` is active on an eligible fold or the
+/// construct exhibits an active solubility, croppable single-pass TM, 3D extreme hydrophobic
+/// patch (`HYDROPHOBIC_SURFACE_PATCH_3D`), or eligible unmodeled GRAVY defect.
 pub(crate) fn chain_warrants_ortholog_rescue(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
     biology: ChainBiologyClass,
     structural_regime: crate::chain_eval::Structural3dRegime,
-    mature_post_sp_gravy: Option<f32>,
+    one_d_ctx: super::OneDDiagnosticsContext,
 ) -> bool {
     if biology.ig_class.is_antibody_ig_v()
         || biology.topology.is_outer_membrane_beta_barrel()
@@ -2172,23 +2188,21 @@ pub(crate) fn chain_warrants_ortholog_rescue(
     if intent != ConstructCompartmentIntent::Membrane && chain.tm_helices > 0 {
         return true;
     }
-    if chain
-        .protein_sol_score
-        .is_some_and(|s| s.is_finite() && s < pvault_core::biophysics::PROTEIN_SOL_LOW_THRESHOLD)
+    if intent == ConstructCompartmentIntent::Cytosolic
+        && policy.effective_host.is_ecoli()
+        && chain.protein_sol_score.is_some_and(|s| {
+            s.is_finite() && s < pvault_core::biophysics::PROTEIN_SOL_LOW_THRESHOLD
+        })
     {
         return true;
     }
-    if intent != ConstructCompartmentIntent::Membrane {
-        let eval_gravy = if intent == ConstructCompartmentIntent::Secreted {
-            mature_post_sp_gravy.or(chain.gravy)
-        } else {
-            chain.gravy
-        };
-        if eval_gravy.is_some_and(|g| g.is_finite() && g >= 0.10) {
-            return true;
-        }
+    if evaluate_hydrophobic_surface_3d_outcome(chain, policy, biology, structural_regime)
+        == super::HydrophobicSurface3dOutcome::Warning
+    {
+        return true;
     }
-    false
+    super::one_d_and_topology::is_positive_gravy_hydrophobic_active(chain, policy, one_d_ctx)
+        .is_some()
 }
 
 fn append_backup_ortholog_diagnostic(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
@@ -2206,7 +2220,7 @@ fn append_backup_ortholog_diagnostic(slice: &AuditedSlice<'_>, out: &mut Diagnos
         slice.policy,
         biology,
         slice.structural_regime,
-        slice.one_d_ctx.mature_post_sp_gravy,
+        slice.one_d_ctx,
     ) {
         return;
     }

@@ -388,14 +388,11 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
             .is_none(),
         "duplicate construct_rescue.n_degron_audit must be omitted on wire"
     );
-    assert_eq!(
-        exported_val["chains"][0]["cleavage_profile"]["mature_n_degron"]["first_residue"].as_str(),
-        Some("M")
-    );
-    assert_eq!(
-        exported_val["chains"][0]["cleavage_profile"]["mature_n_degron"]["penultimate_residue"]
-            .as_str(),
-        Some("W")
+    assert!(
+        exported_val["chains"][0]["cleavage_profile"]
+            .get("mature_n_degron")
+            .is_none(),
+        "uncleaved native N-terminus must omit mature_n_degron (`INV-AUDIT-NDEGRON-CLEAVED-ONLY-5`)"
     );
     assert!(
         exported_val["chains"][0]["epistasis"]["top_couplings"]
@@ -657,10 +654,18 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
         "Default MCP wire must omit bulk charge_curve_ph55_95 unless include_curves=true"
     );
     assert!(
-        inline_6["issues"]
-            .as_array()
-            .expect("issues")
-            .iter()
+        inline_6
+            .get("issues")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .chain(
+                inline_json
+                    .get("issues")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+            )
             .all(|d| !d["message"].as_str().unwrap_or("").ends_with("...")),
         "Untouched inline response must never truncate issue messages"
     );

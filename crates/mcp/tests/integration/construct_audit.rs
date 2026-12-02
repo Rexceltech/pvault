@@ -535,7 +535,7 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
     assert_eq!(unanchored_val["cluster_id"].as_u64(), Some(0));
 
     // 1b. Unanchored diverged natural homolog / pseudoenzyme (~78% aligned-span ID, >5 subs,
-    //     carrying D14->E): 3-part WT guard blocks escalation (`error_count == 0`, `info_count >= 2`).
+    //     carrying D14->E): 3-part WT guard blocks escalation (`error_count == 0`, `info_count >= 1`).
     let mut diverged_bytes = seq0.into_bytes();
     diverged_bytes[13] = b'E';
     for pos in [20, 23, 26, 29, 32, 35, 38, 41, 44, 47, 50, 53] {
@@ -552,7 +552,15 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
         &json!({ "sequence": diverged_fasta }),
     )?;
     assert_eq!(diverged_val["error_count"].as_u64(), Some(0));
-    assert!(diverged_val["info_count"].as_u64().unwrap_or(0) >= 2);
+    assert!(diverged_val["info_count"].as_u64().unwrap_or(0) >= 1);
+    assert!(
+        diverged_val["issues"]
+            .as_array()
+            .expect("diverged issues")
+            .iter()
+            .any(|d| d["code"].as_str() == Some("CONSERVED_CLADE_DIVERGENCE_INFO")),
+        "diverged homolog must still emit CONSERVED_CLADE_DIVERGENCE_INFO"
+    );
     assert_eq!(diverged_val["cluster_id"].as_u64(), Some(0));
 
     // 2. 16-chain heterocomplex stays strictly below 16,384 B (`INV-5.1`) over JSON-RPC.

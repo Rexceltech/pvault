@@ -18,8 +18,7 @@ pub(crate) mod surface_and_evolution;
 pub use codes::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 #[cfg(test)]
 pub(crate) use one_d_and_topology::{
-    HostBiologySpContext, append_chain_boundary_cap_diagnostic,
-    append_secondary_small_molecule_ligand_note, append_secreted_nglyc_diagnostics,
+    HostBiologySpContext, append_chain_boundary_cap_diagnostic, append_secreted_nglyc_diagnostics,
     append_signal_peptide_diagnostics,
 };
 pub(crate) use one_d_and_topology::{
@@ -211,6 +210,23 @@ impl SliceKind {
     }
 }
 
+/// Closed 1-byte outcome ADT separating 3D `SAP-8Å` abstention from folded globular soluble
+/// pass vs. extreme-patch warning (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`,
+/// `INV-AUDIT-ORTHOLOG-RESCUE-GATE-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HydrophobicSurface3dOutcome {
+    /// Non-globular/membrane/severed/unmodeled fold or non-finite `max_sap_8a`: abstain.
+    Abstained = 0,
+    /// Applicable folded globular soluble 3D surface with finite `max_sap_8a < 1.65`.
+    Pass = 1,
+    /// Applicable folded globular soluble 3D surface with finite `max_sap_8a >= 1.65`.
+    Warning = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<HydrophobicSurface3dOutcome>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<HydrophobicSurface3dOutcome>>() == 1);
+
 /// Cohesive stack-`Copy` 1D biophysical & complex-buffer context passed from `chain_eval` into
 /// `diagnostics::one_d_and_topology` (`INV-W4B-CROP-INTENT-1`, `INV-W4B-HOMOMER-BUFFER-4`,
 /// `INV-W4B-SEG-GATE-5`, `INV-AUDIT-STAGE-SSOT-2`).
@@ -219,6 +235,9 @@ pub(crate) struct OneDDiagnosticsContext {
     /// Post-SP mature sequence GRAVY evaluated strictly for `Secreted` intent so cleaved
     /// hydrophobic signal peptides never trigger false `POSITIVE_GRAVY_HYDROPHOBIC`.
     pub(crate) mature_post_sp_gravy: Option<f32>,
+    /// Post-SP mature sequence length (aa) evaluated on the exact same slice as
+    /// `mature_post_sp_gravy` under `Secreted` intent (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`).
+    pub(crate) mature_post_sp_len: Option<u16>,
     /// Closed applicability-domain outcome from Hebditch et al. (2017) `Protein-Sol` +
     /// Wootton–Federhen (1993) SEG entropy gate (`INV-W4B-SEG-GATE-5`).
     pub(crate) protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
@@ -635,9 +654,9 @@ mod tier1_post_crop_scope_tests {
     use pvault_core::biophysics::ConstructDiagnosticCategory;
 
     #[test]
-    fn tier1_post_crop_scope_blocks_raw_only_unclassified_ligand_note_from_resolved_codes() {
+    fn tier1_post_crop_scope_blocks_raw_only_cofactor_hint_from_resolved_codes() {
         assert_eq!(
-            AuditIssueCode::CofactorSmallMoleculeLigandNote.post_crop_scope(),
+            AuditIssueCode::CofactorSupplementationHint.post_crop_scope(),
             PostCropEvalScope::RawOnlyInvariant
         );
         assert_eq!(
@@ -654,8 +673,8 @@ mod tier1_post_crop_scope_tests {
             AuditIssueSeverity::Info,
             ConstructDiagnosticCategory::ChemicalLiability,
             None,
-            AuditIssueCode::CofactorSmallMoleculeLigandNote,
-            "unclassified bound 3D ligand".to_owned(),
+            AuditIssueCode::CofactorSupplementationHint,
+            "verified 3D prosthetic cofactor".to_owned(),
         ));
         raw_sink.emit_issue(AuditIssueDto::for_chain(
             1,
@@ -676,7 +695,7 @@ mod tier1_post_crop_scope_tests {
         assert!(
             !delta
                 .resolved_codes
-                .contains(&AuditIssueCode::CofactorSmallMoleculeLigandNote),
+                .contains(&AuditIssueCode::CofactorSupplementationHint),
             "RawOnlyInvariant code must NEVER leak into post_crop.resolved_codes: {:?}",
             delta.resolved_codes
         );

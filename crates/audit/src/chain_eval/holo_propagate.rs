@@ -3388,13 +3388,18 @@ fn merge_spans(a: Option<ConstructSpan1>, b: Option<ConstructSpan1>) -> Option<C
     }
 }
 
+struct AbsorbedCofactorMeta<'a> {
+    chain_ids: &'a mut Vec<u32>,
+    bayesian_posterior: &'a mut Option<CofactorBayesianPosterior>,
+    pdb_holo_occupancy: &'a mut Option<PdbHoloOccupancy>,
+    fe_s_ligation_support: &'a mut crate::dto::FeSLigationSupport,
+}
+
 fn absorb_lower_provenance_group(
     cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
     group: CanonicalCofactorGroup,
     min_prov: crate::dto::CofactorProvenance,
-    dst_ids: &mut Vec<u32>,
-    dst_post: &mut Option<CofactorBayesianPosterior>,
-    dst_occ: &mut Option<PdbHoloOccupancy>,
+    dst: &mut AbsorbedCofactorMeta<'_>,
 ) {
     let mut ids = Vec::new();
     for e in cofactors.iter() {
@@ -3402,11 +3407,16 @@ fn absorb_lower_provenance_group(
             && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
         {
             ids.extend_from_slice(&e.chain_ids);
-            *dst_post = merge_cofactor_bayesian_posterior(*dst_post, e.bayesian_posterior);
-            *dst_occ = merge_pdb_holo_occupancy(*dst_occ, e.pdb_holo_occupancy);
+            *dst.bayesian_posterior =
+                merge_cofactor_bayesian_posterior(*dst.bayesian_posterior, e.bayesian_posterior);
+            *dst.pdb_holo_occupancy =
+                merge_pdb_holo_occupancy(*dst.pdb_holo_occupancy, e.pdb_holo_occupancy);
+            *dst.fe_s_ligation_support = dst
+                .fe_s_ligation_support
+                .merge_stronger(e.fe_s_ligation_support);
         }
     }
-    merge_chain_ids_sorted(dst_ids, &ids);
+    merge_chain_ids_sorted(dst.chain_ids, &ids);
     cofactors.retain(|e| {
         !(e.provenance < min_prov
             && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group))
@@ -3426,6 +3436,9 @@ fn merge_into_existing_cofactor_annotation(
     );
     cofactors[idx].pdb_holo_occupancy =
         merge_pdb_holo_occupancy(cofactors[idx].pdb_holo_occupancy, ann.pdb_holo_occupancy);
+    cofactors[idx].fe_s_ligation_support = cofactors[idx]
+        .fe_s_ligation_support
+        .merge_stronger(ann.fe_s_ligation_support);
     if ann.provenance > cofactors[idx].provenance {
         let up = ann.provenance;
         cofactors[idx].provenance = up;
@@ -3434,12 +3447,17 @@ fn merge_into_existing_cofactor_annotation(
             cofactors[idx].binding_span = ann.binding_span;
         }
         if let Some(group) = group_opt {
-            let (mut ids, mut post, mut occ) = (
-                Vec::new(),
-                cofactors[idx].bayesian_posterior,
-                cofactors[idx].pdb_holo_occupancy,
-            );
-            absorb_lower_provenance_group(cofactors, group, up, &mut ids, &mut post, &mut occ);
+            let mut ids = Vec::new();
+            let mut post = cofactors[idx].bayesian_posterior;
+            let mut occ = cofactors[idx].pdb_holo_occupancy;
+            let mut fes_sup = cofactors[idx].fe_s_ligation_support;
+            let mut meta = AbsorbedCofactorMeta {
+                chain_ids: &mut ids,
+                bayesian_posterior: &mut post,
+                pdb_holo_occupancy: &mut occ,
+                fe_s_ligation_support: &mut fes_sup,
+            };
+            absorb_lower_provenance_group(cofactors, group, up, &mut meta);
             if let Some(e) = cofactors
                 .iter_mut()
                 .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
@@ -3447,6 +3465,7 @@ fn merge_into_existing_cofactor_annotation(
                 merge_chain_ids_sorted(&mut e.chain_ids, &ids);
                 e.bayesian_posterior = post;
                 e.pdb_holo_occupancy = occ;
+                e.fe_s_ligation_support = fes_sup;
             }
         }
     } else if ann.provenance == cofactors[idx].provenance {
@@ -3490,20 +3509,22 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
                 merge_cofactor_bayesian_posterior(e.bayesian_posterior, ann.bayesian_posterior);
             e.pdb_holo_occupancy =
                 merge_pdb_holo_occupancy(e.pdb_holo_occupancy, ann.pdb_holo_occupancy);
+            e.fe_s_ligation_support = e
+                .fe_s_ligation_support
+                .merge_stronger(ann.fe_s_ligation_support);
             had_higher = true;
         }
     }
     if had_higher {
         return;
     }
-    absorb_lower_provenance_group(
-        cofactors,
-        group,
-        ann.provenance,
-        &mut ann.chain_ids,
-        &mut ann.bayesian_posterior,
-        &mut ann.pdb_holo_occupancy,
-    );
+    let mut meta = AbsorbedCofactorMeta {
+        chain_ids: &mut ann.chain_ids,
+        bayesian_posterior: &mut ann.bayesian_posterior,
+        pdb_holo_occupancy: &mut ann.pdb_holo_occupancy,
+        fe_s_ligation_support: &mut ann.fe_s_ligation_support,
+    };
+    absorb_lower_provenance_group(cofactors, group, ann.provenance, &mut meta);
     if ann.provenance != crate::dto::CofactorProvenance::PdbHolo
         && let Some(ex) = cofactors.iter_mut().find(|e| {
             e.provenance == ann.provenance
@@ -3512,17 +3533,22 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
     {
         let post = merge_cofactor_bayesian_posterior(ex.bayesian_posterior, ann.bayesian_posterior);
         let occ = merge_pdb_holo_occupancy(ex.pdb_holo_occupancy, ann.pdb_holo_occupancy);
+        let fes_sup = ex
+            .fe_s_ligation_support
+            .merge_stronger(ann.fe_s_ligation_support);
         if (ann.label.len(), ann.label.as_str()) < (ex.label.len(), ex.label.as_str()) {
             merge_chain_ids_sorted(&mut ann.chain_ids, &ex.chain_ids);
             ann.binding_span = merge_spans(ann.binding_span, ex.binding_span);
             ann.bayesian_posterior = post;
             ann.pdb_holo_occupancy = occ;
+            ann.fe_s_ligation_support = fes_sup;
             *ex = ann;
         } else {
             merge_chain_ids_sorted(&mut ex.chain_ids, &ann.chain_ids);
             ex.binding_span = merge_spans(ex.binding_span, ann.binding_span);
             ex.bayesian_posterior = post;
             ex.pdb_holo_occupancy = occ;
+            ex.fe_s_ligation_support = fes_sup;
         }
         return;
     }
@@ -3557,6 +3583,7 @@ pub(crate) fn annotation_from_verified_3d_entry(
         chain_ids: Vec::new(),
         bayesian_posterior: None,
         pdb_holo_occupancy: entry.pdb_holo_occupancy,
+        fe_s_ligation_support: crate::dto::FeSLigationSupport::VerifiedOrMotifSupported,
     })
 }
 
@@ -3575,6 +3602,7 @@ pub(crate) fn annotation_from_cofactor_hint(
         chain_ids: Vec::new(),
         bayesian_posterior: None,
         pdb_holo_occupancy: None,
+        fe_s_ligation_support: crate::dto::FeSLigationSupport::VerifiedOrMotifSupported,
     }
 }
 

@@ -1931,12 +1931,10 @@ fn w1b_req2_pross_abstention_serp_colloidal_and_none_needed_diags() {
         RescueTrackOutcome::NoneNeeded,
         RescueTrackOutcome::NoneNeeded,
     );
-    assert_has_code_sev(
-        &diags_both,
-        AuditPassCode::ProssSerpRescueNoneNeeded,
-        ConstructDiagnosticSeverity::Pass,
-        "both none",
-    );
+    let skip_both =
+        find_code(&diags_both, AuditSkippedCode::ProssRescueSkipped).expect("both none skip");
+    assert_eq!(skip_both.severity, ConstructDiagnosticSeverity::Skipped);
+    assert!(skip_both.message.contains("already hydrophilic"));
 
     let diags_pross_only = emit_rescue(
         ConstructCompartmentIntent::Cytosolic,
@@ -1944,12 +1942,10 @@ fn w1b_req2_pross_abstention_serp_colloidal_and_none_needed_diags() {
         RescueTrackOutcome::NoneNeeded,
         RescueTrackOutcome::Skipped(SerpRescueAbstention::ColloidalChargeBlocked),
     );
-    assert_has_code_sev(
-        &diags_pross_only,
-        AuditIssueCode::ProssRescueNoneNeeded,
-        ConstructDiagnosticSeverity::Info,
-        "pross only",
-    );
+    let skip_pross = find_code(&diags_pross_only, AuditSkippedCode::ProssRescueSkipped)
+        .expect("pross only skip");
+    assert_eq!(skip_pross.severity, ConstructDiagnosticSeverity::Skipped);
+    assert!(skip_pross.message.contains("already hydrophilic"));
 }
 
 #[test]
@@ -5240,4 +5236,402 @@ fn rm177_novel_3d_beta_omp_topology_parity_and_dual_track_loop_gap_tolerance() {
         !dual_full.has_omp_beta_barrel_3d,
         "Full-coverage experimental Soluble crystal with a surface-loop PolymerGapRun must retain experimental-first authority"
     );
+}
+
+#[test]
+fn audit_ki09_tora_refutes_bare_pf00384_while_preserving_narg_and_fdng() {
+    use pvault_core::types::{CofactorCode, lookup_pfam_obligate_cofactor};
+
+    let pf00384 = lookup_pfam_obligate_cofactor("PF00384").expect("PF00384");
+    let tora_seq = parse_res(
+        "MNNNDLFQASRRRFLAQLGGLTVAGMLGPSLLTPRRATAAQAATDAVISKEGILTGSHWGCAVISKEGILTGSHWGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC",
+    );
+    let holo_moly = [
+        CofactorCode::from_ascii_const(b"6MO"),
+        CofactorCode::from_ascii_const(b"PGD"),
+    ];
+    let emit_cofs = |cofs: &[CofactorAnnotationDto]| {
+        let mut sink = DiagnosticSink::new();
+        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+            cofs,
+            pvault_core::biophysics::EffectiveExpressionHost::EColi,
+            &mut sink,
+        );
+        flatten_check_emissions(&sink.into_emissions(), &[])
+    };
+
+    // 1. TorA with 100%-ID experimental 9H4T (6MO + PGD, zero Fe-S): PF00384 Fe-S prior refuted.
+    let ctx_tora_3d = ContextualMotifContext {
+        verified_3d_cofactors: &holo_moly,
+        has_full_cov_exp_pdb: true,
+        pdom_cofactors: &[pf00384],
+        ..default_motif_ctx(
+            PolypeptideSlice::full_length(&tora_seq),
+            ConstructCompartmentIntent::Cytosolic,
+        )
+    };
+    let out_tora_3d = partition_chain_motifs(&[], &ctx_tora_3d);
+    assert!(
+        out_tora_3d.cofactors.is_empty(),
+        "6MO+PGD Molybdopterin must NOT verify PF00384 4Fe-4S on Fe-S-free TorA: {:?}",
+        out_tora_3d.cofactors
+    );
+
+    // 2. TorA in apo mode (no .p3d): bare PF00384 prior stays Motif1d Info hint, NEVER Warning.
+    let ctx_tora_apo = ContextualMotifContext {
+        pdom_cofactors: &[pf00384],
+        ..default_motif_ctx(
+            PolypeptideSlice::full_length(&tora_seq),
+            ConstructCompartmentIntent::Cytosolic,
+        )
+    };
+    let out_tora_apo = partition_chain_motifs(&[], &ctx_tora_apo);
+    assert_eq!(out_tora_apo.cofactors.len(), 1);
+    let apo_diags = emit_cofs(&out_tora_apo.cofactors);
+    assert_no_code(
+        &apo_diags,
+        AuditIssueCode::FeSClusterO2LabileWarn,
+        "tora apo",
+    );
+    assert_has_code_sev(
+        &apo_diags,
+        AuditIssueCode::CofactorSupplementationHint,
+        ConstructDiagnosticSeverity::Info,
+        "tora apo info",
+    );
+
+    // 3. Aerobically stripped NarG (PS00551 H-x3-C-x3-C) & FdnG (C-x2-C-x3-C) STILL warn!
+    for (label, seq_str) in [
+        (
+            "narg_hx3cx3c",
+            "MKTAYIAKQRQISFVHGVNCTGSCQLEERLGLIEVQAPILSRVGDGTQDNLS",
+        ),
+        (
+            "fdng_cx2cx3c",
+            "MKTAYIAKQRQISFVCTYCSVGCQLEERLGLIEVQAPILSRVGDGTQDNLS",
+        ),
+    ] {
+        let seq = parse_res(seq_str);
+        let ctx = ContextualMotifContext {
+            has_full_cov_exp_pdb: true,
+            pdom_cofactors: &[pf00384],
+            ..default_motif_ctx(
+                PolypeptideSlice::full_length(&seq),
+                ConstructCompartmentIntent::Cytosolic,
+            )
+        };
+        let out = partition_chain_motifs(&[], &ctx);
+        assert_has_code_sev(
+            &emit_cofs(&out.cofactors),
+            AuditIssueCode::FeSClusterO2LabileWarn,
+            ConstructDiagnosticSeverity::Warning,
+            label,
+        );
+    }
+
+    // 4. Aerobically stripped fe4s4_ferredoxin catalog motif without .pdom STILL warns.
+}
+
+#[test]
+fn audit_ki09_stripped_catalog_fes_and_commutative_merge_lattice() {
+    use pvault_core::types::{CofactorClass, lookup_pfam_obligate_cofactor};
+
+    let emit_cofs = |cofs: &[CofactorAnnotationDto]| {
+        let mut sink = DiagnosticSink::new();
+        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
+            cofs,
+            pvault_core::biophysics::EffectiveExpressionHost::EColi,
+            &mut sink,
+        );
+        flatten_check_emissions(&sink.into_emissions(), &[])
+    };
+
+    // 1. Aerobically stripped fe4s4_ferredoxin catalog motif without .pdom STILL warns.
+    let fer_seq = parse_res("MKTAYIAKCIACGACVAACQLEERLGLIEVQAPILSRVGDGTQDNLSGAE");
+    let fer_motif = make_cofactor_motif(
+        "fe4s4_ferredoxin",
+        "4Fe-4S Ferredoxin Cluster Signature",
+        "C-x(2)-C-x(2)-C-x(3)-C",
+        MotifCatalogSource::Curated,
+        "PS00198",
+        cspan(9, 19),
+    );
+    let ctx_fer = ContextualMotifContext {
+        has_full_cov_exp_pdb: true,
+        ..default_motif_ctx(
+            PolypeptideSlice::full_length(&fer_seq),
+            ConstructCompartmentIntent::Cytosolic,
+        )
+    };
+    let out_fer = partition_chain_motifs(&[fer_motif], &ctx_fer);
+    assert_has_code_sev(
+        &emit_cofs(&out_fer.cofactors),
+        AuditIssueCode::FeSClusterO2LabileWarn,
+        ConstructDiagnosticSeverity::Warning,
+        "stripped fer catalog",
+    );
+
+    // 2. Multimer upsert merge lattice is commutative: VerifiedOrMotifSupported wins both ways.
+    let pf00384 = lookup_pfam_obligate_cofactor("PF00384").expect("PF00384");
+    let tora_seq = parse_res(
+        "MNNNDLFQASRRRFLAQLGGLTVAGMLGPSLLTPRRATAAQAATDAVISKEGILTGSHWGCAVISKEGILTGSHWGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC",
+    );
+    let ctx_tora_apo = ContextualMotifContext {
+        pdom_cofactors: &[pf00384],
+        ..default_motif_ctx(
+            PolypeptideSlice::full_length(&tora_seq),
+            ConstructCompartmentIntent::Cytosolic,
+        )
+    };
+    let bare = partition_chain_motifs(&[], &ctx_tora_apo).cofactors[0].clone();
+    let verified = CofactorAnnotationDto::new(
+        "4Fe-4S cluster",
+        CofactorClass::ProstheticMetalOrRedox,
+        CofactorProvenance::Motif1d,
+        false,
+    );
+    for pair in [[bare.clone(), verified.clone()], [verified, bare]] {
+        let mut merged = Vec::new();
+        for item in pair {
+            crate::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical(
+                &mut merged,
+                item,
+            );
+        }
+        assert_has_code_sev(
+            &emit_cofs(&merged),
+            AuditIssueCode::FeSClusterO2LabileWarn,
+            ConstructDiagnosticSeverity::Warning,
+            "commutative fes merge",
+        );
+    }
+}
+
+#[test]
+fn audit_retirements_psol_binary_ndegron_cleaved_only_and_pross_skip() {
+    let seq60 = parse_res("MCAARLAAAAAAAQSVYAFSARPLAGGEPVSLGSLRGKVLLIENVASLUGTTVRDYTQMN");
+
+    // 1. Protein-Sol binary boundary at 0.35 (0.34 -> LOW, 0.35/0.408 -> PASS, NaN -> abstain).
+    for (score, exp_low, exp_pass) in [
+        (0.34_f32, true, false),
+        (0.35_f32, false, true),
+        (0.408_f32, false, true),
+        (f32::NAN, false, false),
+    ] {
+        let mut ch = make_minimal_chain_dto(&seq60);
+        ch.protein_sol_score = Some(score);
+        let diags = TestDiagFixtureSpec::new(&ch)
+            .clade(CladeEvalOutcome::NoCluster)
+            .surface_cys(SurfaceCysEval::Skipped)
+            .linker(LinkerEvalOutcome::Unannotated)
+            .crop_decision(CropDecision::NotNeeded)
+            .emit();
+        assert_eq!(
+            find_code(&diags, AuditIssueCode::CytosolicExpressionSolubilityLow).is_some(),
+            exp_low,
+            "score={score}"
+        );
+        assert_eq!(
+            find_code(&diags, AuditPassCode::CytosolicExpressionSolubilityPass).is_some(),
+            exp_pass,
+            "score={score}"
+        );
+    }
+
+    // 2. Uncleaved intact cytosolic GPX1-like N-terminus emits N_DEGRON_SKIPPED and zero risk,
+    //    and clears mature_n_degron / n_degron_summary in full end-to-end audit.
+    let (_tmp, svc, _) = build_polymorphic_audit_test_service();
+    let gpx1_rep = audit_fasta(
+        &svc,
+        ">GPX1_INTACT\nMCAARLAAAAAAAQSVYAFSARPLAGGEPVSLGSLRGKVLLIENVASLCGTTVRDYTQMN",
+    );
+    let gpx1_cp = gpx1_rep.chains[0]
+        .cleavage_profile
+        .as_ref()
+        .expect("cleavage_profile");
+    assert!(gpx1_cp.mature_n_degron.is_none() && gpx1_cp.n_degron_summary.is_none());
+    let gpx1_diags = gpx1_rep.all_diagnostics();
+    assert_no_code(&gpx1_diags, AuditIssueCode::NDegronHalfLifeRisk, "gpx1");
+    assert_has_code_sev(
+        &gpx1_diags,
+        AuditSkippedCode::NDegronSkipped,
+        ConstructDiagnosticSeverity::Skipped,
+        "gpx1 skip",
+    );
+}
+
+#[test]
+fn audit_retirements_gravy_unmodeled_long_sap3d_outcome_and_ortholog_gating() {
+    let orth = OrthologBackupDto {
+        seq_id: 2,
+        accession: "ORTH_01".to_owned(),
+        taxon_label: "Bos taurus".to_owned(),
+        seq_len: 260,
+        pct_id_to_centroid: 90,
+        pct_id_to_query: Some(88),
+        tm_helices: 0,
+        gravy: -0.5,
+        cys_count: 1,
+        aliphatic_index: 75.0,
+        sequence: None,
+    };
+
+    // 1. Short < 50 aa hydrophobic peptide (Insulin B-like 30 aa): zero GRAVY issue & zero Pass.
+    let ins_b = parse_res("FVNQHLCGSHLVEALYLVCGERGFFYTPKT");
+    let mut ch_short = make_minimal_chain_dto(&ins_b);
+    ch_short.gravy = Some(0.35);
+    ch_short.backup_orthologs = vec![orth.clone()];
+    let d_short = TestDiagFixtureSpec::new(&ch_short)
+        .clade(CladeEvalOutcome::NoCluster)
+        .surface_cys(SurfaceCysEval::Skipped)
+        .linker(LinkerEvalOutcome::Unannotated)
+        .crop_decision(CropDecision::NotNeeded)
+        .emit();
+    assert_no_code(&d_short, AuditIssueCode::PositiveGravyHydrophobic, "ins_b");
+    assert_no_code(
+        &d_short,
+        AuditPassCode::GlobularOrderAndHydropathyPass,
+        "ins_b pass",
+    );
+    assert_no_code(
+        &d_short,
+        AuditIssueCode::SolubleOrthologRescueAvailable,
+        "ins_b orth",
+    );
+
+    // 2. >= 50 aa 3D-covered benign SAP (0.90) with positive GRAVY: zero GRAVY issue, zero
+    //    unprompted ortholog nag, emits GLOBULAR_ORDER_AND_HYDROPATHY_PASS.
+    let seq60 = parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
+    let mut ch_3d_ok = make_minimal_chain_dto(&seq60);
+    ch_3d_ok.gravy = Some(0.45);
+    ch_3d_ok.protein_sol_score = Some(0.408);
+    ch_3d_ok.surface_audit = Some(ChainSurfaceAuditDto {
+        max_sap_8a: 0.90,
+        folded_surface_residues_count: 55,
+        ..default_surface_audit()
+    });
+    ch_3d_ok.backup_orthologs = vec![orth.clone()];
+    let d_3d_ok = TestDiagFixtureSpec::new(&ch_3d_ok)
+        .clade(CladeEvalOutcome::NoCluster)
+        .linker(LinkerEvalOutcome::Unannotated)
+        .crop_decision(CropDecision::NotNeeded)
+        .emit();
+    assert_no_code(&d_3d_ok, AuditIssueCode::PositiveGravyHydrophobic, "3d ok");
+    assert_no_code(
+        &d_3d_ok,
+        AuditIssueCode::SolubleOrthologRescueAvailable,
+        "3d ok orth",
+    );
+    assert_has_code_sev(
+        &d_3d_ok,
+        AuditPassCode::GlobularOrderAndHydropathyPass,
+        ConstructDiagnosticSeverity::Pass,
+        "3d ok pass",
+    );
+
+    // 3. >= 50 aa 3D-covered extreme SAP (1.80 >= 1.65): triggers HYDROPHOBIC_SURFACE_PATCH_3D
+    //    and SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE, and suppresses GLOBULAR_ORDER_AND_HYDROPATHY_PASS.
+    let mut ch_3d_sap = ch_3d_ok.clone();
+    ch_3d_sap.surface_audit.as_mut().expect("surf").max_sap_8a = 1.80;
+    let d_3d_sap = TestDiagFixtureSpec::new(&ch_3d_sap)
+        .clade(CladeEvalOutcome::NoCluster)
+        .linker(LinkerEvalOutcome::Unannotated)
+        .crop_decision(CropDecision::NotNeeded)
+        .emit();
+    assert_has_code_sev(
+        &d_3d_sap,
+        AuditIssueCode::HydrophobicSurfacePatch3d,
+        ConstructDiagnosticSeverity::Warning,
+        "3d sap warn",
+    );
+    assert_has_code_sev(
+        &d_3d_sap,
+        AuditIssueCode::SolubleOrthologRescueAvailable,
+        ConstructDiagnosticSeverity::Info,
+        "3d sap orth",
+    );
+    assert_no_code(
+        &d_3d_sap,
+        AuditPassCode::GlobularOrderAndHydropathyPass,
+        "3d sap no pass",
+    );
+}
+
+#[test]
+fn audit_retirements_hydropathy_pass_abstention_safety() {
+    // Abstention safety: NaN/Inf max_sap_8a, NaN/None GRAVY, AllDisordered3d,
+    // SeveredGlobularCore, tm_helices > 0, and OMP beta-barrel NEVER emit false Pass.
+    let seq60 = parse_res(&"AILVFMG".repeat(9));
+    let mut ch_3d_ok = make_minimal_chain_dto(&seq60);
+    ch_3d_ok.gravy = Some(0.45);
+    ch_3d_ok.surface_audit = Some(ChainSurfaceAuditDto {
+        max_sap_8a: 0.90,
+        folded_surface_residues_count: 55,
+        ..default_surface_audit()
+    });
+    let mut ch_nan_sap = ch_3d_ok.clone();
+    ch_nan_sap.surface_audit.as_mut().expect("surf").max_sap_8a = f32::NAN;
+    let mut ch_nan_gravy = make_minimal_chain_dto(&seq60);
+    ch_nan_gravy.gravy = Some(f32::NAN);
+    let mut ch_tm = ch_3d_ok.clone();
+    ch_tm.tm_helices = 1;
+    let intact_3d = crate::chain_eval::Structural3dRegime::resolve(
+        true,
+        55,
+        crate::chain_eval::DomainCompleteness::Complete,
+        None,
+    );
+    for (label, ch_case, bio, regime) in [
+        (
+            "nan_sap",
+            ch_nan_sap,
+            ChainBiologyClass::default(),
+            intact_3d,
+        ),
+        (
+            "nan_gravy",
+            ch_nan_gravy,
+            ChainBiologyClass::default(),
+            crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
+        ),
+        (
+            "all_disordered",
+            ch_3d_ok.clone(),
+            ChainBiologyClass::default(),
+            crate::chain_eval::Structural3dRegime::AllDisordered3d,
+        ),
+        (
+            "severed_core",
+            ch_3d_ok.clone(),
+            ChainBiologyClass::default(),
+            crate::chain_eval::Structural3dRegime::SeveredGlobularCore,
+        ),
+        (
+            "tm_cyto",
+            ch_tm,
+            ChainBiologyClass {
+                topology: ChainTopologyClass::SinglePassTm,
+                ..ChainBiologyClass::default()
+            },
+            intact_3d,
+        ),
+        (
+            "omp_cyto",
+            ch_3d_ok,
+            ChainBiologyClass {
+                topology: ChainTopologyClass::OuterMembraneBetaBarrel,
+                ..ChainBiologyClass::default()
+            },
+            intact_3d,
+        ),
+    ] {
+        let diags = TestDiagFixtureSpec::new(&ch_case)
+            .biology(bio)
+            .structural_regime(regime)
+            .clade(CladeEvalOutcome::NoCluster)
+            .linker(LinkerEvalOutcome::Unannotated)
+            .crop_decision(CropDecision::NotNeeded)
+            .emit();
+        assert_no_code(&diags, AuditPassCode::GlobularOrderAndHydropathyPass, label);
+    }
 }

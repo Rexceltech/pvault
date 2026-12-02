@@ -858,7 +858,7 @@ const fn is_eukaryotic_bare_met_destabilized(
 ) -> bool {
     if matches!(
         first_res,
-        'R' | 'K' | 'L' | 'F' | 'W' | 'Y' | 'I' | 'C' | 'P'
+        'R' | 'K' | 'L' | 'F' | 'W' | 'Y' | 'I' | 'C' | 'P' | 'G'
     ) {
         return true;
     }
@@ -1054,15 +1054,13 @@ fn format_n_degron_half_life_clause(
     }
 }
 
-fn classify_n_degron_risk_severity_and_message(
+fn classify_cleaved_n_degron_risk_severity_and_message(
     nd: &pvault_core::biophysics::NDegronAuditDto,
     host: EffectiveExpressionHost,
-    has_cleavage_site: bool,
-    missing_met: bool,
 ) -> (AuditIssueSeverity, String) {
     let is_primary_or_secondary = nd.is_primary_or_secondary_for_host(host);
     let hl_clause = format_n_degron_half_life_clause(nd, host);
-    if has_cleavage_site && is_primary_or_secondary {
+    if is_primary_or_secondary {
         let pathway_label = if host.is_ecoli() {
             "bacterial ClpS/Aat N-end rule proteolysis"
         } else if host.is_eukaryotic() {
@@ -1077,31 +1075,11 @@ fn classify_n_degron_risk_severity_and_message(
                 nd.first_residue, nd.penultimate_residue,
             ),
         )
-    } else if has_cleavage_site {
+    } else {
         (
             AuditIssueSeverity::Info,
             format!(
                 "Engineered post-cleavage neo-N-terminus ('{}{}') exposes a tertiary/proline N-degron signature ({hl_clause}); Warnings are reserved for primary/secondary Varshavsky Arg/N-end rule destabilizing residues.",
-                nd.first_residue, nd.penultimate_residue,
-            ),
-        )
-    } else if missing_met {
-        (
-            AuditIssueSeverity::Info,
-            nd.format_uninitiated_risk_message_for_host(host),
-        )
-    } else {
-        let cond_label = if host.is_ecoli() {
-            "bacterial ClpS/Aat"
-        } else if host.is_eukaryotic() {
-            "eukaryotic"
-        } else {
-            "eukaryotic/post-cleavage"
-        };
-        (
-            AuditIssueSeverity::Info,
-            format!(
-                "Intact native Met1 N-terminus ('{}{}') carries a conditional {cond_label} N-degron signature ({hl_clause}); Warnings are reserved for engineered post-cleavage neo-N-termini.",
                 nd.first_residue, nd.penultimate_residue,
             ),
         )
@@ -1171,26 +1149,25 @@ fn append_chain_n_degron_diagnostic(
         out.emit_skipped_chain(chain.chain_id, AuditSkippedCode::NDegronSkipped, msg);
         return;
     }
+    // INV-AUDIT-NDEGRON-CLEAVED-ONLY-5: Bachmair/Varshavsky Arg/N-end rule screening applies
+    // strictly to cleaved neo-N-termini (detected N-terminal protease, tag, or SP cleavage);
+    // intact native N-termini are governed by host MetAP and N-terminal acetylation.
+    if cp.cleavage_pos.is_none() {
+        out.emit_skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::NDegronSkipped,
+            "Cytosolic Arg/N-end rule screening skipped: no N-terminal protease or signal-peptide cleavage detected (Bachmair/Varshavsky N-degron rules apply strictly to cleaved neo-N-termini; intact native N-termini are governed by host Met-aminopeptidase and N-terminal acetylation).".to_owned(),
+        );
+        return;
+    }
     let Some(nd) = cp.mature_n_degron.as_ref() else {
         return;
     };
 
     if nd.is_direct_destabilizing_for_host(host) {
-        let (sev, msg) = classify_n_degron_risk_severity_and_message(
-            nd,
-            host,
-            cp.cleavage_pos.is_some(),
-            missing_met,
-        );
+        let (sev, msg) = classify_cleaved_n_degron_risk_severity_and_message(nd, host);
         let remediation =
-            if cp.cleavage_pos.is_some() {
-                Some(nd.format_cleaved_neo_nterm_remediation_for_host(
-                    cp.n_protease_site.as_deref(),
-                    host,
-                ))
-            } else {
-                nd.format_non_cleaved_remediation_for_host(host)
-            };
+            nd.format_cleaved_neo_nterm_remediation_for_host(cp.n_protease_site.as_deref(), host);
         out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
@@ -1200,7 +1177,7 @@ fn append_chain_n_degron_diagnostic(
                 AuditIssueCode::NDegronHalfLifeRisk,
                 msg,
             )
-            .with_opt_remediation(remediation),
+            .with_remediation(remediation),
         );
     } else if !missing_met && !cp.nt_pyroglutamate_risk {
         out.emit_pass_chain(chain.chain_id, AuditPassCode::NTermHalfLifePass);
@@ -2569,24 +2546,76 @@ fn append_low_complexity_homopolymer_diagnostic(
     false
 }
 
-fn append_chain_gravy_diagnostic(
+/// Minimum mature polypeptide length (`>= 50 aa`) required to emit 1D Kyte–Doolittle
+/// `POSITIVE_GRAVY_HYDROPHOBIC` or `GLOBULAR_ORDER_AND_HYDROPATHY_PASS`
+/// (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`).
+const MIN_GRAVY_DIAGNOSTIC_MATURE_LEN: usize = 50;
+
+#[inline]
+fn effective_gravy_mature_len(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    one_d_ctx: OneDDiagnosticsContext,
+) -> usize {
+    if intent == ConstructCompartmentIntent::Secreted
+        && let Some(post_sp_len) = one_d_ctx.mature_post_sp_len
+    {
+        usize::from(post_sp_len)
+    } else {
+        chain
+            .cleavage_profile
+            .as_ref()
+            .map_or(chain.seq_len, |cp| usize::from(cp.mature_len))
+    }
+}
+
+#[inline]
+fn effective_eval_gravy(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    one_d_ctx: OneDDiagnosticsContext,
+) -> Option<f32> {
+    if intent == ConstructCompartmentIntent::Secreted {
+        one_d_ctx.mature_post_sp_gravy.or(chain.gravy)
+    } else {
+        chain.gravy
+    }
+}
+
+/// Single-authority predicate governing BOTH `POSITIVE_GRAVY_HYDROPHOBIC` emission and the 1D
+/// GRAVY trigger in `chain_warrants_ortholog_rescue` (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`):
+/// active strictly on non-Membrane chains with `effective_mature_len >= 50`, NO 3D structural
+/// surface coverage (`surface_audit.is_none()`), and finite `eval_gravy >= +0.10`.
+#[inline]
+#[must_use]
+pub(super) fn is_positive_gravy_hydrophobic_active(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
     one_d_ctx: OneDDiagnosticsContext,
+) -> Option<f32> {
+    if policy.intent == ConstructCompartmentIntent::Membrane
+        || chain.surface_audit.is_some()
+        || effective_gravy_mature_len(chain, policy.intent, one_d_ctx)
+            < MIN_GRAVY_DIAGNOSTIC_MATURE_LEN
+    {
+        return None;
+    }
+    effective_eval_gravy(chain, policy.intent, one_d_ctx).filter(|g| g.is_finite() && *g >= 0.10)
+}
+
+fn append_chain_gravy_diagnostic(
+    slice: &AuditedSlice<'_>,
     is_low_complexity_homopolymer: bool,
     out: &mut DiagnosticSink,
 ) {
+    let chain = slice.chain;
+    let policy = slice.policy;
     let intent = policy.intent;
+    let one_d_ctx = slice.one_d_ctx;
     if intent == ConstructCompartmentIntent::Membrane {
         return;
     }
-    let chain_gravy = chain.gravy.unwrap_or(0.0);
-    let eval_gravy = if intent == ConstructCompartmentIntent::Secreted {
-        one_d_ctx.mature_post_sp_gravy.unwrap_or(chain_gravy)
-    } else {
-        chain_gravy
-    };
-    if eval_gravy >= 0.10 {
+    if let Some(eval_gravy) = is_positive_gravy_hydrophobic_active(chain, policy, one_d_ctx) {
         let hydro_tier = if eval_gravy >= 1.0 {
             "strongly hydrophobic / aggregation-prone"
         } else {
@@ -2637,7 +2666,33 @@ fn append_chain_gravy_diagnostic(
             )
             .with_remediation(rem),
         );
-    } else if chain.longest_idr < 50 && !is_low_complexity_homopolymer {
+        return;
+    }
+    if effective_gravy_mature_len(chain, intent, one_d_ctx) < MIN_GRAVY_DIAGNOSTIC_MATURE_LEN
+        || chain.longest_idr >= 50
+        || is_low_complexity_homopolymer
+    {
+        return;
+    }
+    let hydropathy_pass = if chain.surface_audit.is_some() {
+        super::surface_and_evolution::evaluate_hydrophobic_surface_3d_outcome(
+            chain,
+            policy,
+            slice.biology,
+            slice.structural_regime,
+        ) == super::HydrophobicSurface3dOutcome::Pass
+    } else {
+        chain.tm_helices == 0
+            && !slice.biology.topology.is_multi_pass_tm()
+            && !slice.biology.topology.is_outer_membrane_beta_barrel()
+            && !matches!(
+                slice.structural_regime,
+                crate::chain_eval::Structural3dRegime::SeveredGlobularCore
+            )
+            && effective_eval_gravy(chain, intent, one_d_ctx)
+                .is_some_and(|g| g.is_finite() && g < 0.10)
+    };
+    if hydropathy_pass {
         out.emit_pass_chain(
             chain.chain_id,
             AuditPassCode::GlobularOrderAndHydropathyPass,
@@ -2788,7 +2843,7 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
         one_d_ctx,
         out,
     );
-    append_chain_gravy_diagnostic(chain, policy, one_d_ctx, is_low_complexity_homopolymer, out);
+    append_chain_gravy_diagnostic(slice, is_low_complexity_homopolymer, out);
     if !slice.slice_kind.is_cropped() {
         append_soluble_core_crop_available_diagnostic(chain, intent, crop_decision, out);
     }
@@ -2877,61 +2932,6 @@ fn emit_chain_ph74_buffer_diagnostic(
     }
 }
 
-/// Emits a secondary `Info` `COFACTOR_SMALL_MOLECULE_LIGAND_NOTE` when a non-cropped chain binds
-/// BOTH `>= 1` primary cofactor (`ProstheticMetalOrRedox | FoldingEssentialLigand |
-/// ReversibleCatalyticSubstrate`) AND `>= 1` 3D-verified `SmallMoleculeLigandOrInhibitor`
-/// (the exact complement of `diagnostics::multimer::has_only_small_molecule_ligands`,
-/// `INV-S3A-RW14-POLISH-9`).
-pub(crate) fn append_secondary_small_molecule_ligand_note(
-    chain: &ChainViabilityDto,
-    slice_kind: SliceKind,
-    out: &mut DiagnosticSink,
-) {
-    use pvault_core::types::CofactorClass;
-
-    if slice_kind.is_cropped() || chain.cofactors.is_empty() {
-        return;
-    }
-    let has_primary = chain
-        .cofactors
-        .iter()
-        .any(|c| c.cofactor_class != CofactorClass::SmallMoleculeLigandOrInhibitor);
-    if !has_primary {
-        return;
-    }
-    let mut verified_ligands: Vec<&str> = Vec::new();
-    let mut first_span: Option<ConstructSpan1> = None;
-    for cof in &chain.cofactors {
-        if cof.cofactor_class == CofactorClass::SmallMoleculeLigandOrInhibitor && cof.verified_3d {
-            if first_span.is_none() {
-                first_span = cof.binding_span;
-            }
-            if !verified_ligands.contains(&cof.label.as_str()) {
-                verified_ligands.push(cof.label.as_str());
-            }
-        }
-    }
-    if verified_ligands.is_empty() {
-        return;
-    }
-    out.emit_issue(
-        AuditIssueDto::for_chain(
-            chain.chain_id,
-            AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::ChemicalLiability,
-            first_span,
-            AuditIssueCode::CofactorSmallMoleculeLigandNote,
-            format!(
-                "Unclassified 3D-observed bound ligand(s) observed in PDB alongside primary cofactor(s): {}. Pocket residues are protected from surface mutagenesis.",
-                verified_ligands.join(", ")
-            ),
-        )
-        .with_remediation(
-            "Verify whether unclassified bound PDB ligand(s) represent an exogenous inhibitor, substrate, covalent lipid, or specialized cofactor before deciding on expression-media supplementation.",
-        ),
-    );
-}
-
 pub(super) fn append_chain_buffer_and_chemical_diagnostics(
     slice: &AuditedSlice<'_>,
     out: &mut DiagnosticSink,
@@ -2963,7 +2963,6 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
         slice.one_d_ctx.tract_hazards.poly_gln_span,
         out,
     );
-    append_secondary_small_molecule_ligand_note(slice.chain, slice.slice_kind, out);
     if !slice.opt_out_collapse_mask.collapses_secreted_nglyc() {
         append_secreted_nglyc_diagnostics(
             slice.chain,
@@ -3126,7 +3125,7 @@ fn append_cytosolic_protein_sol_diagnostics(
         );
         return;
     }
-    let Some(score) = chain.protein_sol_score else {
+    let Some(score) = chain.protein_sol_score.filter(|s| s.is_finite()) else {
         return;
     };
 
@@ -3170,29 +3169,10 @@ fn append_cytosolic_protein_sol_diagnostics(
             )
             .with_remediation(rem),
         );
-    } else if score < PROTEIN_SOL_POP_AVG_SCALED {
-        let rem = if let Some(enhancer) = attached_enhancer {
-            format!(
-                "Solubility-enhancing fusion partner ({enhancer}) is already attached; standard 18 °C expression is viable—monitor for post-cleavage precipitation after protease removes {enhancer}."
-            )
-        } else {
-            "Standard E. coli expression is viable; consider 18 °C induction or a cleavable His6-SUMO tag if inclusion bodies occur."
-                .to_owned()
-        };
-        out.emit_issue(
-            AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Info,
-                cat,
-                mature_span,
-                AuditIssueCode::CytosolicExpressionSolubilityModerate,
-                format!(
-                    "Moderate predicted E. coli cytosolic solubility: Protein-Sol scaled score = {score:.3} ({PROTEIN_SOL_LOW_THRESHOLD:.2}..<{PROTEIN_SOL_POP_AVG_SCALED:.2}; E. coli population average = {PROTEIN_SOL_POP_AVG_SCALED:.2})."
-                ),
-            )
-            .with_remediation(rem),
-        );
     } else {
+        // INV-AUDIT-RETIRE-PSOL-MODERATE-4: binary partition at `PROTEIN_SOL_LOW_THRESHOLD` (0.35);
+        // `0.35..0.45` falls inside 1D regression noise and passes cleanly while keeping numeric
+        // `chain.protein_sol_score` populated on the DTO.
         out.emit_pass_chain(
             chain.chain_id,
             AuditPassCode::CytosolicExpressionSolubilityPass,

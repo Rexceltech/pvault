@@ -1680,6 +1680,7 @@ pub(super) struct TestDiagFixtureSpec<'a> {
     pub(super) suite: crate::diagnostics::AuditSuiteRequest,
     pub(super) has_explicit_parent: bool,
     pub(super) biology: Option<crate::chain_eval::ChainBiologyClass>,
+    pub(super) structural_regime: Option<crate::chain_eval::Structural3dRegime>,
     pub(super) one_d_ctx: crate::diagnostics::OneDDiagnosticsContext,
     pub(super) post_sp_cys_count: Option<u16>,
     pub(super) raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology,
@@ -1726,6 +1727,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             suite: crate::diagnostics::AuditSuiteRequest::default(),
             has_explicit_parent: false,
             biology: None,
+            structural_regime: None,
             one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
             post_sp_cys_count: None,
             raw_membrane_n_term_topology:
@@ -1806,6 +1808,14 @@ impl<'a> TestDiagFixtureSpec<'a> {
 
     pub(super) fn biology(mut self, bio: crate::chain_eval::ChainBiologyClass) -> Self {
         self.biology = Some(bio);
+        self
+    }
+
+    pub(super) fn structural_regime(
+        mut self,
+        regime: crate::chain_eval::Structural3dRegime,
+    ) -> Self {
+        self.structural_regime = Some(regime);
         self
     }
 
@@ -1973,15 +1983,17 @@ impl<'a> TestDiagFixtureSpec<'a> {
             ortholog_ctx: self.ortholog_ctx,
             suite: self.suite,
             has_explicit_parent: self.has_explicit_parent,
-            structural_regime: crate::chain_eval::Structural3dRegime::resolve(
-                self.chain.surface_audit.is_some(),
-                self.chain
-                    .surface_audit
-                    .as_ref()
-                    .map_or(0, |s| s.folded_surface_residues_count),
-                self.domain_completeness,
-                None,
-            ),
+            structural_regime: self.structural_regime.unwrap_or_else(|| {
+                crate::chain_eval::Structural3dRegime::resolve(
+                    self.chain.surface_audit.is_some(),
+                    self.chain
+                        .surface_audit
+                        .as_ref()
+                        .map_or(0, |s| s.folded_surface_residues_count),
+                    self.domain_completeness,
+                    None,
+                )
+            }),
             biology: self
                 .biology
                 .unwrap_or_else(|| derive_test_biology_class(self.chain)),

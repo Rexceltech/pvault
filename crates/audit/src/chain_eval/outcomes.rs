@@ -17,7 +17,6 @@ use crate::dto::{
     ConstructDomainSpanDto,
 };
 use crate::linkers_orthologs::ChainVaultAnnotations;
-use crate::multimer::is_o2_labile_fes_hint;
 use crate::rescue::MIN_PROSS_MSA_NEFF;
 use crate::surface_and_rescue::CLADE_MIN_NEFF;
 use pvault_core::biophysics::{
@@ -2229,7 +2228,7 @@ impl SurfaceCysEval {
         let has_fes = ctx
             .cofactors
             .iter()
-            .any(|cf| is_o2_labile_fes_hint(&cf.label));
+            .any(crate::dto::CofactorAnnotationDto::is_actionable_o2_labile_fes);
         let disulfide_in_cytosolic_actionable = (structural_disulfide_pairs_count > 0
             || interchain_disulfide_cys_count > 0)
             && ctx.intent == ConstructCompartmentIntent::Cytosolic

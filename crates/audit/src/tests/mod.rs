@@ -104,9 +104,7 @@ pub(crate) struct TestDiagnosticItem {
 fn category_for_pass(code: AuditPassCode) -> ConstructDiagnosticCategory {
     use AuditPassCode as P;
     match code {
-        P::CladeConservationPass | P::ProssSerpRescueNoneNeeded => {
-            ConstructDiagnosticCategory::EvolutionaryEpistasis
-        }
+        P::CladeConservationPass => ConstructDiagnosticCategory::EvolutionaryEpistasis,
         P::SecretedNglycPass => ConstructDiagnosticCategory::ChemicalLiability,
         P::Cysteine1dCountPass | P::Surface3dAndCysPass => {
             ConstructDiagnosticCategory::SurfaceAndDisulfide

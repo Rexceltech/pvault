@@ -9,7 +9,7 @@ use crate::dto::{
 };
 use crate::multimer::{
     ComplexPairingDiagOutcome, ComplexPairingEvaluation, MonomerAssemblyOutcome,
-    ParalogCompetitionFinding, PdbNoveltyEvaluation, is_o2_labile_fes_hint,
+    ParalogCompetitionFinding, PdbNoveltyEvaluation,
 };
 use pvault_core::biophysics::{ConstructDiagnosticCategory, EffectiveExpressionHost};
 
@@ -251,18 +251,6 @@ struct ClassifiedCofactorBuckets<'a> {
     prosthetic: CofactorClassBucket<'a>,
     folding: CofactorClassBucket<'a>,
     substrate: CofactorClassBucket<'a>,
-    small_molecule: CofactorClassBucket<'a>,
-}
-
-impl ClassifiedCofactorBuckets<'_> {
-    #[inline]
-    fn has_only_small_molecule_ligands(&self) -> bool {
-        self.fes_labels.is_empty()
-            && self.prosthetic.is_empty()
-            && self.folding.is_empty()
-            && self.substrate.is_empty()
-            && !self.small_molecule.is_empty()
-    }
 }
 
 fn partition_cofactor_buckets(
@@ -274,7 +262,7 @@ fn partition_cofactor_buckets(
     for ann in all_annotations {
         match ann.cofactor_class {
             CofactorClass::ProstheticMetalOrRedox => {
-                if is_o2_labile_fes_hint(&ann.label) {
+                if ann.is_actionable_o2_labile_fes() {
                     b.fes_labels.push(format_cofactor_prose_label(
                         &ann.label,
                         ann.pdb_holo_occupancy,
@@ -314,70 +302,13 @@ fn partition_cofactor_buckets(
                     ann.pdb_holo_occupancy,
                 );
             }
-            CofactorClass::SmallMoleculeLigandOrInhibitor => {
-                b.small_molecule.push(
-                    &ann.label,
-                    ann.provenance,
-                    &ann.chain_ids,
-                    None,
-                    ann.pdb_holo_occupancy,
-                );
-            }
+            // INV-AUDIT-RETIRE-LIGAND-NOTE-2: unclassified small-molecule ligands remain in
+            // `chain.cofactors[]` / `report.cofactors[]` with full 3D pocket protection without
+            // emitting a noisy issue row.
+            CofactorClass::SmallMoleculeLigandOrInhibitor => {}
         }
     }
     b
-}
-
-fn emit_small_molecule_ligand_diagnostic(
-    small_molecule: &CofactorClassBucket<'_>,
-    sink: &mut DiagnosticSink,
-) {
-    let message = if !small_molecule.pdb_holo_labels.is_empty()
-        && small_molecule.geometry_3d_labels.is_empty()
-        && small_molecule.motif_1d_labels.is_empty()
-    {
-        format!(
-            "Unclassified 3D-observed bound ligand(s) in PDB template pocket: {}. Pocket residues are protected from surface mutagenesis.",
-            small_molecule.pdb_holo_labels.join(", ")
-        )
-    } else if small_molecule.pdb_holo_labels.is_empty() {
-        small_molecule.format_message(
-            "Unclassified 3D-observed bound ligand(s) in PDB template pocket",
-            "3D-geometry-inferred ligand candidate(s) without crystallographic holo verification",
-            "Sequence/annotation ligand or enzyme hint(s) without 3D holo verification",
-        )
-    } else {
-        let mut extras = Vec::new();
-        if !small_molecule.geometry_3d_labels.is_empty() {
-            extras.push(format!(
-                "additional 3D-geometry-inferred apo candidate(s): {}",
-                small_molecule.geometry_3d_labels.join(", ")
-            ));
-        }
-        if !small_molecule.motif_1d_labels.is_empty() {
-            extras.push(format!(
-                "additional unverified 1D annotation hint(s): {}",
-                small_molecule.motif_1d_labels.join(", ")
-            ));
-        }
-        format!(
-            "Unclassified 3D-observed bound ligand(s) in PDB template pocket: {} (pocket residues protected from surface mutagenesis); {}.",
-            small_molecule.pdb_holo_labels.join(", "),
-            extras.join("; ")
-        )
-    };
-    sink.emit_issue(
-        AuditIssueDto::for_complex(
-            AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::ChemicalLiability,
-            AuditIssueCode::CofactorSmallMoleculeLigandNote,
-            message,
-        )
-        .with_chain_ids(small_molecule.chain_ids.clone())
-        .with_remediation(
-            "Verify whether unclassified bound PDB ligand(s) represent an exogenous inhibitor, substrate, covalent lipid, or specialized cofactor before deciding on expression-media supplementation.",
-        ),
-    );
 }
 
 /// Emits complex cofactor supplementation / buffer-stability / substrate / Fe-S / skipped
@@ -496,9 +427,6 @@ pub(crate) fn emit_classified_cofactor_diagnostics_with_host(
             );
         }
         sink.emit_issue(item);
-    }
-    if buckets.has_only_small_molecule_ligands() {
-        emit_small_molecule_ligand_diagnostic(&buckets.small_molecule, sink);
     }
 }
 

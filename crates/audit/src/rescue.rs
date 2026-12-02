@@ -70,7 +70,7 @@ pub enum ProssRescueAbstention {
     NonGlobularFold,
     /// Exposed `SAP-8Å` hydrophobic patch sites existed (`sap_qualifying_sites > 0` or `max_sap_8a >= 0.85`),
     /// yet every candidate was gated out by conservation, protection, backbone, redox, or MPNN vetoes;
-    /// retires misleading `PROSS_RESCUE_NONE_NEEDED` (`INV-T1-2`).
+    /// reports per-gate rejection counts via `PROSS_RESCUE_SKIPPED` (`INV-T1-4`, `INV-AUDIT-RETIRE-PROSS-NONE-NEEDED-3`).
     AllCandidatesGatedOut {
         gate_rejections: pvault_3d::ProssGateRejectionCounts,
         max_sap_8a: f32,

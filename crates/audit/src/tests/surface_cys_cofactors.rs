@@ -3766,26 +3766,24 @@ fn req3_small_molecule_ligand_routing_motif1d_provenance_and_pocket_mask() {
     );
     let sub = find_code(&otsa_d, AuditIssueCode::CofactorSubstrateNote).expect("UDP note");
     assert!(sub.message.contains("UDP") && !sub.message.contains("VDO"));
-    assert_no_code(
-        &otsa_d,
-        AuditIssueCode::CofactorSmallMoleculeLigandNote,
-        "otsa",
-    );
 
-    let (_, inh_d) = collect(&[vec![mk(
+    // INV-AUDIT-RETIRE-LIGAND-NOTE-2: unclassified small-molecule ligands stay in `cofactors[]`
+    // (preserving 3D pocket protection) without emitting an issue or false COFACTOR_CHECK_SKIPPED.
+    let (inh_cofs, inh_d) = collect(&[vec![mk(
         "STI",
         Cls::SmallMoleculeLigandOrInhibitor,
         Prov::PdbHolo,
         true,
     )]]);
-    assert_has_code_sev(
-        &inh_d,
-        AuditIssueCode::CofactorSmallMoleculeLigandNote,
-        Sev::Info,
-        "sti",
+    assert!(
+        inh_cofs
+            .iter()
+            .any(|c| c.label == "STI" && c.cofactor_class == Cls::SmallMoleculeLigandOrInhibitor)
     );
-    assert_no_code(&inh_d, AuditIssueCode::CofactorSubstrateNote, "sti");
-    assert_no_code(&inh_d, AuditIssueCode::CofactorSupplementationHint, "sti");
+    assert!(
+        inh_d.is_empty(),
+        "Small-molecule-only ligand must emit zero issues and zero false skipped: {inh_d:?}"
+    );
 
     let (_, leak_d) = collect(&[
         vec![mk(
@@ -3808,20 +3806,14 @@ fn req3_small_molecule_ligand_routing_motif1d_provenance_and_pocket_mask() {
             .contains("candidate(s) detected")
     );
 
-    let (_, ec_d) = collect(&[vec![mk(
+    let (ec_cofs, ec_d) = collect(&[vec![mk(
         "EC 2.7.11.1",
         Cls::SmallMoleculeLigandOrInhibitor,
         Prov::Motif1d,
         false,
     )]]);
-    let ec_note =
-        find_code(&ec_d, AuditIssueCode::CofactorSmallMoleculeLigandNote).expect("ec note");
-    assert_eq!(ec_note.severity, Sev::Info);
-    assert!(
-        !ec_note.message.contains("3D-observed")
-            && !ec_note.message.contains("Pocket residues are protected")
-            && ec_note.message.contains("without 3D holo verification")
-    );
+    assert_eq!(ec_cofs.len(), 1);
+    assert!(ec_d.is_empty());
 }
 
 #[test]
@@ -5771,7 +5763,7 @@ fn w2b_inv6_ortholog_rescue_policy_gate_and_candidate_hygiene() {
                 pol,
                 bio,
                 crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
-                None,
+                crate::diagnostics::OneDDiagnosticsContext::default(),
             ),
             exp
         );

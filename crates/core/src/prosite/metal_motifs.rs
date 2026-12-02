@@ -123,6 +123,105 @@ pub fn detect_dense_cys_thiolate_cages(residues: &[Residue]) -> Vec<DenseCysThio
         .collect()
 }
 
+#[inline]
+fn spacer_has_non_cys(residues: &[Residue], start: usize, end: usize) -> bool {
+    residues
+        .get(start..end)
+        .is_some_and(|w| w.iter().any(|&r| r != Residue::C))
+}
+
+#[inline]
+fn matches_three_ligand_fes_core(
+    residues: &[Residue],
+    i: usize,
+    first_his_allowed: bool,
+    gap1: usize,
+    gap2: usize,
+) -> bool {
+    let c2 = i + gap1 + 1;
+    let c3 = c2 + gap2 + 1;
+    let Some(&first) = residues.get(i) else {
+        return false;
+    };
+    let first_ok = first == Residue::C || (first_his_allowed && first == Residue::H);
+    first_ok
+        && residues.get(c2) == Some(&Residue::C)
+        && residues.get(c3) == Some(&Residue::C)
+        && spacer_has_non_cys(residues, i + 1, c2)
+        && spacer_has_non_cys(residues, c2 + 1, c3)
+}
+
+#[inline]
+fn matches_rieske_2fe2s_at(residues: &[Residue], i: usize) -> bool {
+    if residues.get(i) != Some(&Residue::C)
+        || residues.get(i + 1) == Some(&Residue::C)
+        || residues.get(i + 2) != Some(&Residue::H)
+    {
+        return false;
+    }
+    for mid_gap in 15usize..=17 {
+        let c2 = i + 3 + mid_gap;
+        let h2 = c2 + 3;
+        if residues.get(c2) == Some(&Residue::C)
+            && residues.get(h2) == Some(&Residue::H)
+            && spacer_has_non_cys(residues, i + 3, c2)
+            && spacer_has_non_cys(residues, c2 + 1, h2)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Single-pass, zero-allocation $O(L)$ detector for canonical iron-sulfur cluster Cys/His
+/// coordination signatures (`AUDIT-KI-09`, `INV-KI09-FES-LIGATION-GATE-1`; Beinert, Holm &
+/// Münck 1997 *Science* 277:653; Meyer 2008 *JBIC* 13:157; PROSITE `PS00197`/`PS00198`/
+/// `PS00551`/`PS00764`/`PS00814`; `PF04055`; `PF04879`):
+/// 1. `C-x(2)-C-x(2)-C` (bacterial cubane `[4Fe-4S]`/`[3Fe-4S]` ferredoxin core, `PS00198`)
+/// 2. `[CH]-x(2,3)-C-x(3)-C` (molybdopterin oxidoreductase `PS00551`, `FdnG`/`FdhF`/`NapA`/`NarG`)
+/// 3. `C-x(3)-C-x(2)-C` (Radical SAM `[4Fe-4S]` `PF04055`)
+/// 4. `C-x(4)-C-x(2)-C` (plant `[2Fe-2S]` ferredoxin `PS00197` & `NifQ` `[Mo-3Fe-4S]`)
+/// 5. `C-x(5)-C-x(2)-C` (adrenodoxin/vertebrate `[2Fe-2S]` `PS00814` `ADX`)
+/// 6. `C-x(6)-C-x(2)-C-x(5)-C` (Endonuclease III / `MutY` / Nth `[4Fe-4S]` `PS00764`)
+/// 7. `C-x-H-x(15,17)-C-x(2)-H` (Rieske `[2Fe-2S]` 2Cys-2His cluster)
+///
+/// Every interior spacer window MUST contain at least one non-`Cys` residue, deterministically
+/// rejecting poly-Cys homopolymers (`C*80`) while preserving native Fe-S motifs with an
+/// incidental `Cys` inside a spacer (e.g., `SDHB_ECOLI`, `UCRI_HUMAN`).
+#[must_use]
+pub fn has_canonical_fe_s_ligation_motif(residues: &[Residue]) -> bool {
+    if residues.len() < 7 {
+        return false;
+    }
+    for (i, &res) in residues.iter().enumerate() {
+        if res == Residue::H {
+            if matches_three_ligand_fes_core(residues, i, true, 2, 3)
+                || matches_three_ligand_fes_core(residues, i, true, 3, 3)
+            {
+                return true;
+            }
+            continue;
+        }
+        if res != Residue::C {
+            continue;
+        }
+        if matches_three_ligand_fes_core(residues, i, false, 2, 2)
+            || matches_three_ligand_fes_core(residues, i, false, 2, 3)
+            || matches_three_ligand_fes_core(residues, i, false, 3, 3)
+            || matches_three_ligand_fes_core(residues, i, false, 3, 2)
+            || matches_three_ligand_fes_core(residues, i, false, 4, 2)
+            || matches_three_ligand_fes_core(residues, i, false, 5, 2)
+            || (matches_three_ligand_fes_core(residues, i, false, 6, 2)
+                && residues.get(i + 16) == Some(&Residue::C)
+                && spacer_has_non_cys(residues, i + 11, i + 16))
+            || matches_rieske_2fe2s_at(residues, i)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +281,45 @@ mod tests {
         // Single isolated CXXC thioredoxin motif (2 Cys, 1 knuckle): must NOT trigger.
         let trx = parse("MVKQIESKTAFQEALDAAGDKLVVVDFSATWCGPCKMIKPFFHSLSEKYSNVIFLEVDVDDCQDVASECEV");
         assert!(detect_dense_cys_thiolate_cages(&trx).is_empty());
+    }
+
+    #[test]
+    fn canonical_fe_s_ligation_motif_covers_all_seven_families_and_rejects_tora_and_polycys() {
+        for (label, seq) in [
+            ("bacterial_4fe4s_cx2cx2c", "MKTAYCIACGACVAAAPIL"),
+            ("fdng_ps00551_cx2cx3c", "MKTAYCTYCSVGCAAAPIL"),
+            ("narg_ps00551_hx3cx3c", "MKTAYHGVNCTGSCAAAPIL"),
+            ("radical_sam_cx3cx2c", "MKTAYCNLRCDYCAAAPIL"),
+            ("plant_2fe2s_cx4cx2c", "MKTAYSCAGACSTCAGAPIL"),
+            ("adrenodoxin_ps00814_cx5cx2c", "MKTAYCEGTLACSTCHPIL"),
+            ("endoiii_ps00764_cx6cx2cx5c", "MKTAYCVLVRGCKACAPQGLCPIL"),
+            ("rieske_2fe2s", "MKTAYCTHLGCVVPIGAGDFGGWFCPCHGSQ"),
+            ("sdhb_internal_cys_spacer", "MKTAYCIECGACVACP"),
+        ] {
+            assert!(
+                has_canonical_fe_s_ligation_motif(&parse(seq)),
+                "Expected canonical Fe-S motif match for {label} ({seq})"
+            );
+        }
+
+        let poly_cys_80 = "C".repeat(80);
+        for (label, seq) in [
+            ("empty", ""),
+            ("short_6aa", "CAACAA"),
+            ("poly_cys_80", poly_cys_80.as_str()),
+            (
+                "isolated_trx_cxxc",
+                "MVKQIESKTAFQEALDAAGDKLVVVDFSATWCGPCKMIKPFFHSLSEKY",
+            ),
+            (
+                "tora_spaced_cys",
+                "MNNNDLFQASRRRFLAQLGGLTVAGMLGPSLLTPRRATAAQAATDAVISKEGILTGSHWGCAATDAVISKEGILTGSHWGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC",
+            ),
+        ] {
+            assert!(
+                !has_canonical_fe_s_ligation_motif(&parse(seq)),
+                "Must NOT match canonical Fe-S motif for {label}"
+            );
+        }
     }
 }

@@ -238,7 +238,7 @@ pub struct ProssRescueOptions<'a> {
 /// Mutually-exclusive per-gate site accounting for 3D `PROSS` surface solubilization rescue
 /// (`INV-T1-2`). Every exposed `SAP-8Å`-qualifying site (`sap_qualifying_sites`) is accounted for
 /// either as an accepted proposal or under its exact rejecting gate so downstream diagnostics
-/// never misreport gated hydrophobic patches as `PROSS_RESCUE_NONE_NEEDED`.
+/// never misreport gated hydrophobic patches as already-hydrophilic surfaces.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProssGateRejectionCounts {
     /// Exposed sites (`hse_up <= 12`) satisfying the `SAP-8Å` hydrophobic patch criterion.

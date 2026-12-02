@@ -1191,8 +1191,33 @@ pub(crate) fn partition_chain_motifs(
     partition_chain_motifs_with_posteriors(matched_motifs, ctx, &[])
 }
 
+/// Single-authority 3D holo cofactor corroboration check (`INV-KI09-FES-LIGATION-GATE-1`):
+/// when `candidate_group` is `Some(group)`, requires an exact `CanonicalCofactorGroup` match
+/// (preventing cross-group `ProstheticMetalOrRedox` collisions such as `6MO`/`PGD` verifying
+/// `PF00384`'s `4Fe-4S cluster`); falls back to `CofactorClass` strictly when `candidate_group`
+/// is `None`.
+fn has_matching_verified_3d_cofactor(
+    verified_3d_cofactors: &[CofactorCode],
+    candidate_label: &str,
+    candidate_class: pvault_core::types::CofactorClass,
+) -> bool {
+    let cand_group =
+        super::holo_propagate::canonical_cofactor_chemical_group(candidate_label, candidate_class);
+    verified_3d_cofactors.iter().any(|c| {
+        let c_class = c.classify_cofactor();
+        if let Some(group) = cand_group {
+            let c_group = c_class.and_then(|cl| {
+                super::holo_propagate::canonical_cofactor_chemical_group(c.as_str(), cl)
+            });
+            c_group == Some(group)
+        } else {
+            c_class == Some(candidate_class)
+        }
+    })
+}
+
 fn append_bayesian_pdom_cofactors(
-    ctx: &ContextualMotifContext<'_>,
+    env: &CatalogMotifCollectEnv<'_>,
     cofactors: &mut Vec<CofactorAnnotationDto>,
 ) {
     use pvault_core::biophysics::{
@@ -1201,19 +1226,42 @@ fn append_bayesian_pdom_cofactors(
         fuse_cofactor_posterior,
     };
 
+    let ctx = env.ctx;
+    let mut cached_fe_s_ligation: Option<bool> = None;
+
     for pfam_cf in ctx.pdom_cofactors {
         let pfam_group = super::holo_propagate::canonical_cofactor_chemical_group(
             pfam_cf.label,
             pfam_cf.cofactor_class,
         );
-        let has_matching_holo = ctx.verified_3d_cofactors.iter().any(|c| {
-            let c_class = c.classify_cofactor();
-            let c_group = c_class.and_then(|cl| {
-                super::holo_propagate::canonical_cofactor_chemical_group(c.as_str(), cl)
+        let has_matching_holo = has_matching_verified_3d_cofactor(
+            ctx.verified_3d_cofactors,
+            pfam_cf.label,
+            pfam_cf.cofactor_class,
+        );
+        let mut fe_s_ligation_support = crate::dto::FeSLigationSupport::VerifiedOrMotifSupported;
+        if pfam_group == Some(pvault_core::types::CanonicalCofactorGroup::IronSulfur)
+            && !has_matching_holo
+        {
+            let has_fe_s_ligation = *cached_fe_s_ligation.get_or_insert_with(|| {
+                !env.seg_low_complexity_cargo
+                    && (!env.fe_s_motif_spans.is_empty()
+                        || pvault_core::prosite::has_canonical_fe_s_ligation_motif(
+                            resolve_seg_cargo_slice(ctx),
+                        ))
             });
-            (pfam_group.is_some() && pfam_group == c_group)
-                || c_class == Some(pfam_cf.cofactor_class)
-        });
+            if !has_fe_s_ligation {
+                // INV-KI09-FES-LIGATION-GATE-1: a full-coverage experimental PDB lacking both 3D
+                // Fe-S and any canonical Fe-S Cys/His ligation motif decisively refutes a bare
+                // superfamily prior (`TorA` `P33225` / PDB `9H4T`). Without a full-coverage exp
+                // PDB, retain the unverified 1D candidate tagged `BareFamilyPriorUnverified` so
+                // apo recall stays intact without escalating to `FE_S_CLUSTER_O2_LABILE_WARN`.
+                if ctx.has_full_cov_exp_pdb {
+                    continue;
+                }
+                fe_s_ligation_support = crate::dto::FeSLigationSupport::BareFamilyPriorUnverified;
+            }
+        }
         let apo_ev = if ctx.has_full_cov_exp_pdb && !has_matching_holo {
             ExperimentalApoEvidence {
                 apo_hit_count: 1,
@@ -1246,6 +1294,7 @@ fn append_bayesian_pdom_cofactors(
                 binding_span: None,
                 bayesian_posterior: Some(posterior),
                 pdb_holo_occupancy: None,
+                fe_s_ligation_support,
             },
         );
     }
@@ -1365,7 +1414,7 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_extras(
 
     // INV-D2-PFAM-PDOM-COFACTOR-2: fuse curated obligate prosthetic-cofactor Pfam `.pdom` EB
     // priors with optional experimental-apo negative evidence via `fuse_cofactor_posterior`.
-    append_bayesian_pdom_cofactors(ctx, &mut cofactors);
+    append_bayesian_pdom_cofactors(&env, &mut cofactors);
 
     let sorted_tm_spans = if ctx.has_signal_peptide {
         sorted_tm_spans_from_topology(ctx.topology_spans)
@@ -1631,12 +1680,19 @@ fn collect_cofactor_catalog_motif(
         }
     }
     let ann = annotation_from_cofactor_hint(&m.name, provenance);
+    // INV-KI09-FES-LIGATION-GATE-1: exempt unrefuted canonical Fe-S catalog motifs
+    // (`fe4s4_ferredoxin`, `fe2s2_ferredoxin`, `rieske_2fe2s`, already gated on
+    // `!seg_low_complexity_cargo`, `!is_span_refuted_in_3d`, and cytosolic oxidizing guard)
+    // from the apo-PDB drop so aerobically stripped true Fe-S enzymes still warn without `.pdom`;
+    // for all other Motif1d catalog hits, apply group-exact 3D holo corroboration matching.
     if provenance == CofactorProvenance::Motif1d
         && ctx.has_full_cov_exp_pdb
-        && !ctx
-            .verified_3d_cofactors
-            .iter()
-            .any(|c| c.classify_cofactor() == Some(ann.cofactor_class))
+        && !is_fe_s_ferredoxin_motif_id(m.id.as_str())
+        && !has_matching_verified_3d_cofactor(
+            ctx.verified_3d_cofactors,
+            &ann.label,
+            ann.cofactor_class,
+        )
     {
         return;
     }

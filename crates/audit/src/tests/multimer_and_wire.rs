@@ -20,8 +20,8 @@ use crate::diagnostics::complex_buffer::{
 use crate::diagnostics::{
     AuditIssueCode, AuditPassCode, AuditSkippedCode, CheckEmission, ComplexOptOutCollapseMask,
     DiagnosticSink, OneDDiagnosticsContext, SliceKind, append_chain_boundary_cap_diagnostic,
-    append_secondary_small_molecule_ligand_note, append_secreted_nglyc_diagnostics,
-    dedup_post_crop_against_raw, partition_check_emissions, test_stub_chain,
+    append_secreted_nglyc_diagnostics, dedup_post_crop_against_raw, partition_check_emissions,
+    test_stub_chain,
 };
 use crate::dto::{
     AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext,
@@ -1319,41 +1319,6 @@ fn omp_nglyc_exemption_and_secondary_small_molecule_ligand_note() {
                 && flat_out[0].message.contains("β-barrel")
         );
     }
-
-    // 3. Secondary small-molecule ligand note emits only alongside primary cofactor
-    let mut enz = test_stub_chain(1, "Enz", 300);
-    enz.cofactors = vec![
-        CofactorAnnotationDto::new(
-            "Zn2+".to_owned(),
-            CofactorClass::ProstheticMetalOrRedox,
-            CofactorProvenance::PdbHolo,
-            true,
-        ),
-        CofactorAnnotationDto::new(
-            "STI".to_owned(),
-            CofactorClass::SmallMoleculeLigandOrInhibitor,
-            CofactorProvenance::PdbHolo,
-            true,
-        ),
-    ];
-    let mut out_lig = DiagnosticSink::new();
-    append_secondary_small_molecule_ligand_note(&enz, SliceKind::FullConstruct, &mut out_lig);
-    let flat_lig = flatten_check_emissions(&out_lig.into_emissions(), std::slice::from_ref(&enz));
-    assert_eq!(
-        (flat_lig.len(), flat_lig[0].code, flat_lig[0].severity),
-        (
-            1,
-            TestDiagCode::Issue(AuditIssueCode::CofactorSmallMoleculeLigandNote),
-            ConstructDiagnosticSeverity::Info
-        )
-    );
-    assert!(flat_lig[0].message.contains("STI"));
-
-    let mut no_pri = test_stub_chain(2, "Kinase", 300);
-    no_pri.cofactors = vec![enz.cofactors[1].clone()];
-    let mut out_none = DiagnosticSink::new();
-    append_secondary_small_molecule_ligand_note(&no_pri, SliceKind::FullConstruct, &mut out_none);
-    assert!(out_none.into_emissions().is_empty());
 }
 
 #[test]
@@ -2887,10 +2852,7 @@ fn rw15_cytosolic_omp_skips_protein_sol_and_reconciles_sp() {
     assert!(!omp_diags.iter().any(|d| matches!(
         d.code,
         TestDiagCode::Pass(AuditPassCode::CytosolicExpressionSolubilityPass)
-            | TestDiagCode::Issue(
-                AuditIssueCode::CytosolicExpressionSolubilityModerate
-                    | AuditIssueCode::CytosolicExpressionSolubilityLow
-            )
+            | TestDiagCode::Issue(AuditIssueCode::CytosolicExpressionSolubilityLow)
     )));
 }
 
@@ -4580,8 +4542,8 @@ fn wave0_membrane_suppressed_cys_and_filtered_linker_rendering() {
     );
     assert_has_code_sev(
         &d_mem,
-        AuditPassCode::ProssSerpRescueNoneNeeded,
-        ConstructDiagnosticSeverity::Pass,
+        AuditSkippedCode::ProssRescueSkipped,
+        ConstructDiagnosticSeverity::Skipped,
         "rescue none needed",
     );
 }
@@ -5193,14 +5155,14 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
     });
     let mut cof_ch = make_minimal_chain_dto(&seq120);
     cof_ch.cofactors = vec![CofactorAnnotationDto {
-        label: "Zn2+".to_owned(),
-        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        provenance: CofactorProvenance::PdbHolo,
-        verified_3d: true,
-        binding_span: None,
         chain_ids: vec![1],
         bayesian_posterior: Some(post),
-        pdb_holo_occupancy: None,
+        ..CofactorAnnotationDto::new(
+            "Zn2+",
+            CofactorClass::ProstheticMetalOrRedox,
+            CofactorProvenance::PdbHolo,
+            true,
+        )
     }];
     let mut cof_d = DiagnosticSink::new();
     let cof_agg = AuditSvc::<LocalMmapStorage>::collect_complex_cofactors_aggregated(&[
@@ -5221,27 +5183,29 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
 
     let mut lig_ch = make_minimal_chain_dto(&seq120);
     lig_ch.cofactors = vec![CofactorAnnotationDto {
-        label: "STI".to_owned(),
-        cofactor_class: CofactorClass::SmallMoleculeLigandOrInhibitor,
-        provenance: CofactorProvenance::PdbHolo,
-        verified_3d: true,
-        binding_span: None,
         chain_ids: vec![1],
-        bayesian_posterior: None,
-        pdb_holo_occupancy: None,
+        ..CofactorAnnotationDto::new(
+            "STI",
+            CofactorClass::SmallMoleculeLigandOrInhibitor,
+            CofactorProvenance::PdbHolo,
+            true,
+        )
     }];
     let mut lig_d = DiagnosticSink::new();
     let lig_agg = AuditSvc::<LocalMmapStorage>::collect_complex_cofactors_aggregated(&[
         summary_from_test_chain(&lig_ch),
     ]);
+    assert_eq!(lig_agg.len(), 1);
     crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
         &lig_agg,
         pvault_core::biophysics::EffectiveExpressionHost::EColi,
         &mut lig_d,
     );
     let lig_flat = flatten_check_emissions(&lig_d.into_emissions(), std::slice::from_ref(&lig_ch));
-    let ld = find_code(&lig_flat, AuditIssueCode::CofactorSmallMoleculeLigandNote).expect("lig");
-    assert!(ld.posterior_probability.is_none() && ld.evidence_terms.is_empty());
+    assert!(
+        lig_flat.is_empty(),
+        "Unclassified small-molecule ligand must remain in cofactors[] with zero issues: {lig_flat:?}"
+    );
 }
 
 fn wrap_report(
@@ -5571,15 +5535,17 @@ fn lane1b_req3_non_hydrophobic_linker_pass_classes() {
 
 #[test]
 fn lane1b_req4_mammalian_ndegron_prose_p50_and_cpro() {
-    // Req 4a: Single-source N-degron prose under Mammalian vs EColi abstention (P50 & cleaved Pro)
+    // Req 4a: Uncleaved intact/bare P50 emits N_DEGRON_SKIPPED (0 N_DEGRON_HALF_LIFE_RISK);
+    // cleaved Pro neo-N-terminus retains exact Mammalian remediation prose & EColi abstention.
     let mut ch_p50 = make_minimal_chain_dto(&parse_res(&"P".repeat(50)));
     ch_p50.protein_sol_score = None;
     let d_p50 = eval_cytosolic_host_diags(&ch_p50, ExpressionHost::Mammalian);
-    let nd_p50 = find_code(&d_p50, AuditIssueCode::NDegronHalfLifeRisk).expect("p50");
-    assert!(
-        nd_p50.message.contains("ENLYFQ|SA")
-            && nd_p50.message.contains("Met-Ala-Ala")
-            && !nd_p50.message.contains("use TEV/HRV-3C")
+    assert_no_code(&d_p50, AuditIssueCode::NDegronHalfLifeRisk, "uncleaved p50");
+    assert_has_code_sev(
+        &d_p50,
+        AuditSkippedCode::NDegronSkipped,
+        ConstructDiagnosticSeverity::Skipped,
+        "uncleaved p50 skip",
     );
     assert_coherent(
         &wrap_report(

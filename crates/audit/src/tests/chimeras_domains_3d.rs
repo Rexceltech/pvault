@@ -3429,8 +3429,8 @@ fn wave1b_req5_where_filter_empty_and_rescue_none_needed() -> anyhow::Result<()>
             ch_resc.cys_count,
             true,
         ),
-        AuditPassCode::ProssSerpRescueNoneNeeded,
-        ConstructDiagnosticSeverity::Pass,
+        AuditSkippedCode::ProssRescueSkipped,
+        ConstructDiagnosticSeverity::Skipped,
         "none_needed",
     );
     Ok(())

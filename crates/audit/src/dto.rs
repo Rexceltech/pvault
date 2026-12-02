@@ -394,6 +394,39 @@ impl CofactorProvenance {
     }
 }
 
+/// Closed 1-byte internal evidence tag distinguishing verified/motif-supported iron-sulfur
+/// annotations from bare `.pdom` Pfam superfamily priors (`AUDIT-KI-09`,
+/// `INV-KI09-FES-LIGATION-GATE-1`). Never serialized on wire.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum FeSLigationSupport {
+    /// Verified 3D holo/geometry Fe-S, explicit 1D Fe-S ligation motif hit, Pfam EB Fe-S prior
+    /// corroborated by `has_canonical_fe_s_ligation_motif`, or any non-Fe-S cofactor.
+    #[default]
+    VerifiedOrMotifSupported = 0,
+    /// Bare Pfam superfamily Fe-S prior lacking both verified 3D Fe-S and any canonical Fe-S
+    /// Cys/His ligation motif: MUST NOT escalate to `FE_S_CLUSTER_O2_LABILE_WARN`.
+    BareFamilyPriorUnverified = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<FeSLigationSupport>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<FeSLigationSupport>>() == 1);
+
+impl FeSLigationSupport {
+    /// Commutative, associative, idempotent merge lattice where verified/motif support strictly
+    /// dominates bare unverified family priors.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn merge_stronger(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::BareFamilyPriorUnverified, Self::BareFamilyPriorUnverified) => {
+                Self::BareFamilyPriorUnverified
+            }
+            _ => Self::VerifiedOrMotifSupported,
+        }
+    }
+}
+
 /// Structured biological cofactor annotation synced across all 4 surfaces (CLI, MCP, Python SDK, REST/Web).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -420,6 +453,10 @@ pub struct CofactorAnnotationDto {
     #[serde(skip)]
     #[cfg_attr(feature = "schema", schemars(skip))]
     pub(crate) pdb_holo_occupancy: Option<crate::chain_eval::holo_propagate::PdbHoloOccupancy>,
+    /// Internal 1-byte Fe-S ligation support carrier (`AUDIT-KI-09`; never serialized on wire).
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub(crate) fe_s_ligation_support: FeSLigationSupport,
 }
 
 impl CofactorAnnotationDto {
@@ -441,7 +478,18 @@ impl CofactorAnnotationDto {
             chain_ids: Vec::new(),
             bayesian_posterior: None,
             pdb_holo_occupancy: None,
+            fe_s_ligation_support: FeSLigationSupport::VerifiedOrMotifSupported,
         }
+    }
+
+    /// Single-authority predicate governing `Warning: FE_S_CLUSTER_O2_LABILE_WARN` emission and
+    /// cytosolic Fe-S disulfide suppression (`AUDIT-KI-09`, `INV-KI09-FES-LIGATION-GATE-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_actionable_o2_labile_fes(&self) -> bool {
+        crate::multimer::is_o2_labile_fes_hint(&self.label)
+            && (self.provenance != CofactorProvenance::Motif1d
+                || self.fe_s_ligation_support == FeSLigationSupport::VerifiedOrMotifSupported)
     }
 }
 

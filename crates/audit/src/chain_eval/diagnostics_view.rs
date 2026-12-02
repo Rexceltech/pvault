@@ -245,16 +245,23 @@ fn build_one_d_diagnostics_context(
     intent: ConstructCompartmentIntent,
     protein_sol_outcome: Option<ProteinSolEvalOutcome>,
 ) -> OneDDiagnosticsContext {
-    let mature_post_sp_gravy = if intent == ConstructCompartmentIntent::Secreted {
-        mature_view.and_then(|view| {
-            let post_sp = view.post_sp_residues(signal_peptide);
-            (!post_sp.is_empty()).then(|| {
-                BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::cropped(post_sp)).gravy
+    let (mature_post_sp_gravy, mature_post_sp_len) =
+        if intent == ConstructCompartmentIntent::Secreted {
+            mature_view.map_or((None, None), |view| {
+                let post_sp = view.post_sp_residues(signal_peptide);
+                if post_sp.is_empty() {
+                    (None, None)
+                } else {
+                    let gravy =
+                        BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::cropped(post_sp))
+                            .gravy;
+                    let len = u16::try_from(post_sp.len()).unwrap_or(u16::MAX);
+                    (Some(gravy), Some(len))
+                }
             })
-        })
-    } else {
-        None
-    };
+        } else {
+            (None, None)
+        };
     let poly_gln_amyloid_span = mature_view.and_then(|view| {
         let local_span = find_longest_poly_gln_tract(view.residues())?;
         let offset = view.expressed_span().start_1based().saturating_sub(1);
@@ -267,6 +274,7 @@ fn build_one_d_diagnostics_context(
     });
     OneDDiagnosticsContext {
         mature_post_sp_gravy,
+        mature_post_sp_len,
         protein_sol_outcome,
         tract_hazards: TractHazards {
             poly_gln_span: poly_gln_amyloid_span,
@@ -1951,10 +1959,12 @@ fn apply_raw_dto_protein_sol_and_ndegron_gates(
     {
         chain_dto.protein_sol_score = None;
     }
-    // INV-PR3-RW16-NDEGRON-CLEAR-8: clear cytosolic N-degron DTO payloads on sequestered
-    // Secreted / Membrane N_out / SP-bearing chains so scary cytosolic advice never leaks.
-    if is_cytosolic_n_degron_skipped(policy.intent, biology, raw_membrane_n_term_topology)
-        && let Some(ref mut cp) = chain_dto.cleavage_profile
+    // INV-PR3-RW16-NDEGRON-CLEAR-8 & INV-AUDIT-NDEGRON-CLEAVED-ONLY-5: clear cytosolic N-degron
+    // DTO payloads on sequestered Secreted / Membrane N_out / SP-bearing chains AND on uncleaved
+    // intact native N-termini (`cp.cleavage_pos.is_none()`) in lockstep with `N_DEGRON_SKIPPED`.
+    if let Some(ref mut cp) = chain_dto.cleavage_profile
+        && (is_cytosolic_n_degron_skipped(policy.intent, biology, raw_membrane_n_term_topology)
+            || cp.cleavage_pos.is_none())
     {
         cp.mature_n_degron = None;
         cp.n_degron_summary = None;
@@ -3081,8 +3091,12 @@ fn prepare_cropped_view_and_gates(
         cropped_biology,
         slice_kind,
     );
-    if is_cytosolic_n_degron_skipped(policy.intent, cropped_biology, raw_membrane_n_term_topology)
-        && let Some(ref mut cp) = cropped_view.cleavage_profile
+    if let Some(ref mut cp) = cropped_view.cleavage_profile
+        && (is_cytosolic_n_degron_skipped(
+            policy.intent,
+            cropped_biology,
+            raw_membrane_n_term_topology,
+        ) || cp.cleavage_pos.is_none())
     {
         cp.mature_n_degron = None;
         cp.n_degron_summary = None;

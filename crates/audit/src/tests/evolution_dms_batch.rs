@@ -640,7 +640,7 @@ fn omp_ortholog_gate_and_complex_cov_range() {
         cyto_policy,
         sol_bio,
         crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
-        None,
+        crate::diagnostics::OneDDiagnosticsContext::default(),
     ));
 
     let mut healthy_omp = crate::diagnostics::test_stub_chain(2, "OmpF", 362);
@@ -654,7 +654,7 @@ fn omp_ortholog_gate_and_complex_cov_range() {
         mem_policy,
         omp_bio,
         crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
-        None,
+        crate::diagnostics::OneDDiagnosticsContext::default(),
     ));
 
     healthy_sol.protein_sol_score = Some(0.30);
@@ -663,7 +663,7 @@ fn omp_ortholog_gate_and_complex_cov_range() {
         cyto_policy,
         sol_bio,
         crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
-        None,
+        crate::diagnostics::OneDDiagnosticsContext::default(),
     ));
 
     let asm = SharedPdbAssemblyDto {
@@ -5967,10 +5967,13 @@ fn lane1a_5_omp_beta_barrel_pross_abstention_rule3_coherence() {
                 && d.severity == ConstructDiagnosticSeverity::Skipped
                 && d.message.contains("β-barrel"))
     );
-    assert!(!diags.iter().any(|d| {
-        d.code == AuditPassCode::ProssSerpRescueNoneNeeded
-            || d.code == AuditIssueCode::ProssRescueNoneNeeded
-    }));
+    assert_eq!(
+        diags
+            .iter()
+            .filter(|d| d.code == AuditSkippedCode::ProssRescueSkipped)
+            .count(),
+        1
+    );
     raw_emissions.push(CheckEmission::from_issue(AuditIssueDto::for_chain(
         ch.chain_id,
         AuditIssueSeverity::Warning,
@@ -7240,7 +7243,7 @@ fn audit_adt_trust_rescue_and_ortholog_eligibility() {
             rescue_cyto,
             glob_bio,
             crate::chain_eval::Structural3dRegime::AllDisordered3d,
-            None,
+            crate::diagnostics::OneDDiagnosticsContext::default(),
         ),
         "100% IDP (AllDisordered3d) must veto SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"
     );
@@ -7254,7 +7257,7 @@ fn audit_adt_trust_rescue_and_ortholog_eligibility() {
             rescue_cyto,
             mp_bio,
             crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
-            None,
+            crate::diagnostics::OneDDiagnosticsContext::default(),
         ),
         "Cytosolic MultiPassTm must veto SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"
     );

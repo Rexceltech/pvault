@@ -132,82 +132,79 @@ pub enum AuditIssueCode {
     BlockedProteaseCleavageSite = 6,
     ClusterHomologyMismatch = 7,
     CofactorBufferStabilityHint = 8,
-    CofactorSmallMoleculeLigandNote = 9,
-    CofactorSubstrateNote = 10,
-    CofactorSupplementationHint = 11,
-    ComplexBufferPhConflict = 12,
-    ConservedCladeDivergenceInfo = 13,
-    ConservedColumnViolation = 14,
-    CropDisruptsOligomerInterface = 15,
-    CropExcisesFunctionalMotif = 16,
-    CysteineRedoxRisk = 17,
-    CytosolicExpressionSolubilityLow = 18,
-    CytosolicExpressionSolubilityModerate = 19,
-    DisulfideInCytosolic = 20,
-    DmsEpistasisNoActivePairs = 21,
-    DmsWindowUnaligned = 22,
-    DnaSynthesisHazardUnresolved = 23,
-    DuplicateChainHeader = 24,
-    EmptySequence = 25,
-    EndogenousProteaseCleavageSite = 26,
-    EvolutionaryFitnessDestabilizing = 27,
-    ExposedFreeCysteine3d = 28,
-    FastaColonSeparatorIgnored = 29,
-    FeSClusterO2LabileWarn = 30,
-    HostExpressionIncompatibility = 31,
-    HydrophobicSurfacePatch3d = 32,
-    InternalStopCodon = 33,
-    InterDomainLinkerLiability = 34,
-    InvalidSequenceInput = 35,
-    IsoelectricCrashPh74 = 36,
-    LongDisorderedSegment = 37,
-    LowComplexityHomopolymer = 38,
-    MisorderedTagBeforeSignalPeptide = 39,
-    MissingInitiatorMet = 40,
-    MissingSignalPeptideInSecreted = 41,
-    MultidomainComposite3dProjection = 42,
-    MultimerCompartmentConflict = 43,
-    MultimerZeroPairedSpecies = 44,
-    NeoNtermPyroglutamate = 45,
-    NonIupacCharactersStripped = 46,
-    NoTmInMembraneIntent = 47,
-    NucleotideLikeSequence = 48,
-    NDegronHalfLifeRisk = 49,
-    OddCysteineCountSecreted = 50,
-    OmpBetaBarrelInCytosolic = 51,
-    OmpBetaBarrelInSecreted = 52,
-    OrganelleTargetingSignalDetected = 53,
-    OrphanUnverifiedNovelFold = 54,
-    ParalogousSubunitCompetition = 55,
-    ParentHomologyMismatch = 56,
-    PdbAlreadySolved = 57,
-    PdbHomologTemplateAvailable = 58,
-    PdbNativeHomooligomerInfo = 59,
-    PolyGlnAmyloidRisk = 60,
-    PositiveGravyHydrophobic = 61,
-    ProssRescueNoneNeeded = 62,
-    PutativeConservedDisulfideLowres = 63,
-    PyrrolysineUagRecodingRisk = 64,
-    SecretedNGlycosylation = 65,
-    SelenocysteineUgaStopRisk = 66,
-    SignalPeptideInCytosolic = 67,
-    SolubleCoreCropAvailable = 68,
-    SolubleOrthologRescueAvailable = 69,
-    StabilityFunctionTradeoff = 70,
-    TerminalBoundaryCap = 71,
-    TmAnchorInSecreted = 72,
-    TmInCytosolic = 73,
-    TooShortPeptide = 74,
-    TruncatedGlobularDomain = 75,
-    UltraconservedViolation = 76,
-    UnauditedUnalignedSegment = 77,
-    WhereFilterEmpty = 78,
+    CofactorSubstrateNote = 9,
+    CofactorSupplementationHint = 10,
+    ComplexBufferPhConflict = 11,
+    ConservedCladeDivergenceInfo = 12,
+    ConservedColumnViolation = 13,
+    CropDisruptsOligomerInterface = 14,
+    CropExcisesFunctionalMotif = 15,
+    CysteineRedoxRisk = 16,
+    CytosolicExpressionSolubilityLow = 17,
+    DisulfideInCytosolic = 18,
+    DmsEpistasisNoActivePairs = 19,
+    DmsWindowUnaligned = 20,
+    DnaSynthesisHazardUnresolved = 21,
+    DuplicateChainHeader = 22,
+    EmptySequence = 23,
+    EndogenousProteaseCleavageSite = 24,
+    EvolutionaryFitnessDestabilizing = 25,
+    ExposedFreeCysteine3d = 26,
+    FastaColonSeparatorIgnored = 27,
+    FeSClusterO2LabileWarn = 28,
+    HostExpressionIncompatibility = 29,
+    HydrophobicSurfacePatch3d = 30,
+    InternalStopCodon = 31,
+    InterDomainLinkerLiability = 32,
+    InvalidSequenceInput = 33,
+    IsoelectricCrashPh74 = 34,
+    LongDisorderedSegment = 35,
+    LowComplexityHomopolymer = 36,
+    MisorderedTagBeforeSignalPeptide = 37,
+    MissingInitiatorMet = 38,
+    MissingSignalPeptideInSecreted = 39,
+    MultidomainComposite3dProjection = 40,
+    MultimerCompartmentConflict = 41,
+    MultimerZeroPairedSpecies = 42,
+    NeoNtermPyroglutamate = 43,
+    NonIupacCharactersStripped = 44,
+    NoTmInMembraneIntent = 45,
+    NucleotideLikeSequence = 46,
+    NDegronHalfLifeRisk = 47,
+    OddCysteineCountSecreted = 48,
+    OmpBetaBarrelInCytosolic = 49,
+    OmpBetaBarrelInSecreted = 50,
+    OrganelleTargetingSignalDetected = 51,
+    OrphanUnverifiedNovelFold = 52,
+    ParalogousSubunitCompetition = 53,
+    ParentHomologyMismatch = 54,
+    PdbAlreadySolved = 55,
+    PdbHomologTemplateAvailable = 56,
+    PdbNativeHomooligomerInfo = 57,
+    PolyGlnAmyloidRisk = 58,
+    PositiveGravyHydrophobic = 59,
+    PutativeConservedDisulfideLowres = 60,
+    PyrrolysineUagRecodingRisk = 61,
+    SecretedNGlycosylation = 62,
+    SelenocysteineUgaStopRisk = 63,
+    SignalPeptideInCytosolic = 64,
+    SolubleCoreCropAvailable = 65,
+    SolubleOrthologRescueAvailable = 66,
+    StabilityFunctionTradeoff = 67,
+    TerminalBoundaryCap = 68,
+    TmAnchorInSecreted = 69,
+    TmInCytosolic = 70,
+    TooShortPeptide = 71,
+    TruncatedGlobularDomain = 72,
+    UltraconservedViolation = 73,
+    UnauditedUnalignedSegment = 74,
+    WhereFilterEmpty = 75,
 }
 
 impl AuditIssueCode {
     /// Complete ordered table of every [`AuditIssueCode`] variant aligned 1-to-1 with its
     /// `#[repr(u8)]` discriminant and [`Self::WIRE_NAMES`].
-    pub const ALL: [Self; 79] = [
+    pub const ALL: [Self; 76] = [
         Self::AlignmentGapsStripped,
         Self::AmbiguousResidueDetected,
         Self::AmbiguousResidueSequence,
@@ -217,7 +214,6 @@ impl AuditIssueCode {
         Self::BlockedProteaseCleavageSite,
         Self::ClusterHomologyMismatch,
         Self::CofactorBufferStabilityHint,
-        Self::CofactorSmallMoleculeLigandNote,
         Self::CofactorSubstrateNote,
         Self::CofactorSupplementationHint,
         Self::ComplexBufferPhConflict,
@@ -227,7 +223,6 @@ impl AuditIssueCode {
         Self::CropExcisesFunctionalMotif,
         Self::CysteineRedoxRisk,
         Self::CytosolicExpressionSolubilityLow,
-        Self::CytosolicExpressionSolubilityModerate,
         Self::DisulfideInCytosolic,
         Self::DmsEpistasisNoActivePairs,
         Self::DmsWindowUnaligned,
@@ -270,7 +265,6 @@ impl AuditIssueCode {
         Self::PdbNativeHomooligomerInfo,
         Self::PolyGlnAmyloidRisk,
         Self::PositiveGravyHydrophobic,
-        Self::ProssRescueNoneNeeded,
         Self::PutativeConservedDisulfideLowres,
         Self::PyrrolysineUagRecodingRisk,
         Self::SecretedNGlycosylation,
@@ -290,7 +284,7 @@ impl AuditIssueCode {
     ];
 
     /// Strictly sorted canonical wire JSON `code` strings indexed by `AuditIssueCode as usize`.
-    pub const WIRE_NAMES: [&'static str; 79] = [
+    pub const WIRE_NAMES: [&'static str; 76] = [
         "ALIGNMENT_GAPS_STRIPPED",
         "AMBIGUOUS_RESIDUE_DETECTED",
         "AMBIGUOUS_RESIDUE_SEQUENCE",
@@ -300,7 +294,6 @@ impl AuditIssueCode {
         "BLOCKED_PROTEASE_CLEAVAGE_SITE",
         "CLUSTER_HOMOLOGY_MISMATCH",
         "COFACTOR_BUFFER_STABILITY_HINT",
-        "COFACTOR_SMALL_MOLECULE_LIGAND_NOTE",
         "COFACTOR_SUBSTRATE_NOTE",
         "COFACTOR_SUPPLEMENTATION_HINT",
         "COMPLEX_BUFFER_PH_CONFLICT",
@@ -310,7 +303,6 @@ impl AuditIssueCode {
         "CROP_EXCISES_FUNCTIONAL_MOTIF",
         "CYSTEINE_REDOX_RISK",
         "CYTOSOLIC_EXPRESSION_SOLUBILITY_LOW",
-        "CYTOSOLIC_EXPRESSION_SOLUBILITY_MODERATE",
         "DISULFIDE_IN_CYTOSOLIC",
         "DMS_EPISTASIS_NO_ACTIVE_PAIRS",
         "DMS_WINDOW_UNALIGNED",
@@ -353,7 +345,6 @@ impl AuditIssueCode {
         "PDB_NATIVE_HOMOOLIGOMER_INFO",
         "POLY_GLN_AMYLOID_RISK",
         "POSITIVE_GRAVY_HYDROPHOBIC",
-        "PROSS_RESCUE_NONE_NEEDED",
         "PUTATIVE_CONSERVED_DISULFIDE_LOWRES",
         "PYRROLYSINE_UAG_RECODING_RISK",
         "SECRETED_N_GLYCOSYLATION",
@@ -387,7 +378,6 @@ impl AuditIssueCode {
             | Self::ConservedColumnViolation
             | Self::CysteineRedoxRisk
             | Self::CytosolicExpressionSolubilityLow
-            | Self::CytosolicExpressionSolubilityModerate
             | Self::DisulfideInCytosolic
             | Self::EndogenousProteaseCleavageSite
             | Self::EvolutionaryFitnessDestabilizing
@@ -413,7 +403,6 @@ impl AuditIssueCode {
             | Self::ParentHomologyMismatch
             | Self::PolyGlnAmyloidRisk
             | Self::PositiveGravyHydrophobic
-            | Self::ProssRescueNoneNeeded
             | Self::PutativeConservedDisulfideLowres
             | Self::PyrrolysineUagRecodingRisk
             | Self::SecretedNGlycosylation
@@ -433,7 +422,6 @@ impl AuditIssueCode {
             | Self::AuditInputTruncatedWarn
             | Self::BatchHeterogeneousFamiliesWarn
             | Self::CofactorBufferStabilityHint
-            | Self::CofactorSmallMoleculeLigandNote
             | Self::CofactorSubstrateNote
             | Self::CofactorSupplementationHint
             | Self::CropDisruptsOligomerInterface
@@ -486,20 +474,19 @@ pub enum AuditPassCode {
     NTermHalfLifePass = 9,
     OmpBetaBarrelTopologyConfirmed = 10,
     PdbNovelTargetPass = 11,
-    ProssSerpRescueNoneNeeded = 12,
-    RetainedAffinityTagDetected = 13,
-    SecretedEctodomainTopologyPass = 14,
-    SecretedNglycPass = 15,
-    SignalPeptideDetected = 16,
-    Surface3dAndCysPass = 17,
-    TerminalBoundaryCapPass = 18,
-    TmTopologyConfirmed = 19,
+    RetainedAffinityTagDetected = 12,
+    SecretedEctodomainTopologyPass = 13,
+    SecretedNglycPass = 14,
+    SignalPeptideDetected = 15,
+    Surface3dAndCysPass = 16,
+    TerminalBoundaryCapPass = 17,
+    TmTopologyConfirmed = 18,
 }
 
 impl AuditPassCode {
     /// Complete ordered table of every [`AuditPassCode`] variant aligned 1-to-1 with its
     /// `#[repr(u8)]` discriminant and [`Self::WIRE_NAMES`].
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 19] = [
         Self::BufferSolubilityPh74Pass,
         Self::CladeConservationPass,
         Self::CleavableTagDetected,
@@ -512,7 +499,6 @@ impl AuditPassCode {
         Self::NTermHalfLifePass,
         Self::OmpBetaBarrelTopologyConfirmed,
         Self::PdbNovelTargetPass,
-        Self::ProssSerpRescueNoneNeeded,
         Self::RetainedAffinityTagDetected,
         Self::SecretedEctodomainTopologyPass,
         Self::SecretedNglycPass,
@@ -523,7 +509,7 @@ impl AuditPassCode {
     ];
 
     /// Strictly sorted canonical wire JSON `code` strings indexed by `AuditPassCode as usize`.
-    pub const WIRE_NAMES: [&'static str; 20] = [
+    pub const WIRE_NAMES: [&'static str; 19] = [
         "BUFFER_SOLUBILITY_PH74_PASS",
         "CLADE_CONSERVATION_PASS",
         "CLEAVABLE_TAG_DETECTED",
@@ -536,7 +522,6 @@ impl AuditPassCode {
         "N_TERM_HALF_LIFE_PASS",
         "OMP_BETA_BARREL_TOPOLOGY_CONFIRMED",
         "PDB_NOVEL_TARGET_PASS",
-        "PROSS_SERP_RESCUE_NONE_NEEDED",
         "RETAINED_AFFINITY_TAG_DETECTED",
         "SECRETED_ECTODOMAIN_TOPOLOGY_PASS",
         "SECRETED_NGLYC_PASS",
