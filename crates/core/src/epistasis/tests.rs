@@ -5636,13 +5636,24 @@ fn crit06_gemme_preserves_positive_tail_consensus_reversion_rank_resolution() {
         } else if r < 28 {
             row[0] = Residue::V.as_u8();
             row[1] = Residue::A.as_u8();
+            // Clade-conserved divergence on cols 8..10 gives mid homologs strictly larger
+            // trace-weighted evolutionary distance D_evol than close homologs without relying
+            // on floor leakage into hypervariable columns.
+            row[8] = Residue::I.as_u8();
+            row[9] = Residue::L.as_u8();
             for (c, slot) in row.iter_mut().enumerate().take(8).skip(2) {
                 *slot = u8::try_from((c + r) % 6).expect("fits u8");
             }
         } else {
             row[0] = Residue::L.as_u8();
             row[1] = Residue::V.as_u8();
-            for (c, slot) in row.iter_mut().enumerate().take(14).skip(2) {
+            row[8] = Residue::F.as_u8();
+            row[9] = Residue::Y.as_u8();
+            row[10] = Residue::D.as_u8();
+            row[11] = Residue::E.as_u8();
+            row[12] = Residue::K.as_u8();
+            row[13] = Residue::R.as_u8();
+            for (c, slot) in row.iter_mut().enumerate().take(8).skip(2) {
                 *slot = u8::try_from((c * 3 + r) % 8).expect("fits u8");
             }
         }

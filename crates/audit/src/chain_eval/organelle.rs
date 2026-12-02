@@ -1,4 +1,4 @@
-//! Objective Experimental Mature-PDB N-Terminal Overhang & Eukaryotic `[KH]DEL` ER-Retention
+//! Objective Experimental Mature-PDB N-Terminal Overhang & Eukaryotic KDELR ER-Retention
 //! Engine (`pvault_audit::chain_eval::organelle`).
 //!
 //! Replaces unvalidated amino-acid composition MTS/CTP/GPI classifiers (`NEW-08`) with two
@@ -13,10 +13,13 @@
 //!    compartment hints — surfaces the exact PDB template ID and N-terminal residue range.
 //!    When no qualifying experimental mature-3D reference exists, emits an explicit
 //!    `INV-SCI-EXTERNAL-ORACLE-1` `SKIPPED` abstention (`NoExperimental3dReference`).
-//! 2. **C-Terminal `[KH]DEL` ER-Retention Motif (`PROSITE PS00014`; Munro & Pelham 1987)**:
+//! 2. **C-Terminal Mammalian KDELR ER-Retention Signals (Munro & Pelham 1987; Raykhel et al. 2007)**:
 //!    Independently of 3D template availability, warns whenever a eukaryotic `Secreted` construct
 //!    (`!effective_host.is_ecoli()`: `Mammalian | Insect | Yeast | Unspecified/Auto`) terminates
-//!    with C-terminal `KDEL` or `HDEL` (never firing under `EColi` or `Cytosolic`/`Membrane`).
+//!    with one of the 7 experimentally validated mammalian KDELR ligands (`KDEL`, `HDEL`, `RDEL`,
+//!    `KEEL`, `QDEL`, `ADEL`, `SDEL`; intentionally narrower than unconstrained `PROSITE PS00014`
+//!    to avoid false positives on rare non-ER C-termini such as `SNEL`/`AQEL`, and never firing
+//!    under `EColi` or `Cytosolic`/`Membrane`).
 
 use super::biology::{
     ChainBiologyClass, ChainTopologyClass, CompartmentHintFlags, TaxonomicKingdom,
@@ -121,19 +124,54 @@ impl ExperimentalNTermOverhangOutcome {
     }
 }
 
-/// Objective canonical C-terminal `[KH]DEL` endoplasmic-reticulum luminal retention signal hit
-/// (`PROSITE PS00014`, Munro & Pelham 1987).
+/// Closed 1-byte niche enum covering the 7 experimentally validated mammalian KDELR
+/// endoplasmic-reticulum luminal retention signals (Munro & Pelham 1987; Raykhel et al. 2007,
+/// *J. Cell Biol.* 179(6):1193–1204). Intentionally narrower than unconstrained `PROSITE PS00014`
+/// (`[KRHQSA]-[DENQ]-E-L>`) to avoid false positives on rare non-ER C-termini (`SNEL`, `AQEL`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ErRetentionSignalKind {
+    Kdel = 1,
+    Hdel = 2,
+    Rdel = 3,
+    Keel = 4,
+    Qdel = 5,
+    Adel = 6,
+    Sdel = 7,
+}
+
+const _: () = assert!(core::mem::size_of::<ErRetentionSignalKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ErRetentionSignalKind>>() == 1);
+
+impl ErRetentionSignalKind {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Kdel => "KDEL",
+            Self::Hdel => "HDEL",
+            Self::Rdel => "RDEL",
+            Self::Keel => "KEEL",
+            Self::Qdel => "QDEL",
+            Self::Adel => "ADEL",
+            Self::Sdel => "SDEL",
+        }
+    }
+}
+
+/// Objective canonical C-terminal KDELR endoplasmic-reticulum luminal retention signal hit
+/// (Munro & Pelham 1987; Raykhel et al. 2007).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ErRetentionMotifHit {
     pub(crate) motif_span: ConstructSpan1,
-    pub(crate) is_hdel: bool,
+    pub(crate) kind: ErRetentionSignalKind,
 }
 
 impl ErRetentionMotifHit {
     #[inline]
     #[must_use]
-    pub(crate) const fn motif_str(self) -> &'static str {
-        if self.is_hdel { "HDEL" } else { "KDEL" }
+    pub(crate) const fn label(self) -> &'static str {
+        self.kind.label()
     }
 }
 
@@ -188,7 +226,7 @@ pub(crate) struct OrganelleTargetingAudit {
 
 impl OrganelleTargetingAudit {
     /// Returns `true` iff this slice emits `AuditSkippedCode::OrganelleTargetingCheckSkipped`
-    /// (`NoExperimental3dReference` and no `[KH]DEL` ER-retention warning).
+    /// (`NoExperimental3dReference` and no KDELR ER-retention warning).
     #[inline]
     #[must_use]
     pub(crate) const fn emits_no_experimental_ref_skip(&self) -> bool {
@@ -201,9 +239,9 @@ impl OrganelleTargetingAudit {
     }
     /// Projects a raw-chain organelle audit onto a `CroppedCore` (`post_crop`) span:
     /// - Excised N-terminal overhangs resolve to `NoneDetected`.
-    /// - C-terminal `[KH]DEL` is re-evaluated on the cropped slice's exact C-terminus so cropping
-    ///   off `KDEL`/`HDEL` resolves the warning (and exposing a new C-terminal `KDEL`/`HDEL`
-    ///   triggers it).
+    /// - C-terminal KDELR ER-retention signals are re-evaluated on the cropped slice's exact
+    ///   C-terminus so cropping off a retention tetrapeptide resolves the warning (and exposing a
+    ///   new C-terminal KDELR ligand triggers it).
     #[must_use]
     pub(crate) fn for_cropped_span(
         &self,
@@ -268,8 +306,9 @@ struct ExpDomainBoundarySummary {
     template_accession: String,
 }
 
-/// Detects canonical C-terminal `[KH]DEL` endoplasmic-reticulum luminal retention signal
-/// (`PROSITE PS00014`, Munro & Pelham 1987) strictly under eukaryotic `Secreted` intent
+/// Detects one of the 7 experimentally validated mammalian C-terminal KDELR ER-retention signals
+/// (`KDEL`, `HDEL`, `RDEL`, `KEEL`, `QDEL`, `ADEL`, `SDEL`; Munro & Pelham 1987; Raykhel et al.
+/// 2007) strictly under eukaryotic `Secreted` intent
 /// (`intent == Secreted && !effective_host.is_ecoli()`).
 #[must_use]
 pub(crate) fn detect_c_terminal_er_retention_motif(
@@ -286,18 +325,20 @@ pub(crate) fn detect_c_terminal_er_retention_motif(
         return None;
     }
     let tail = &slice_residues[(len - 4)..];
-    let is_hdel = match tail {
-        [Residue::K, Residue::D, Residue::E, Residue::L] => false,
-        [Residue::H, Residue::D, Residue::E, Residue::L] => true,
+    let kind = match tail {
+        [Residue::K, Residue::D, Residue::E, Residue::L] => ErRetentionSignalKind::Kdel,
+        [Residue::H, Residue::D, Residue::E, Residue::L] => ErRetentionSignalKind::Hdel,
+        [Residue::R, Residue::D, Residue::E, Residue::L] => ErRetentionSignalKind::Rdel,
+        [Residue::K, Residue::E, Residue::E, Residue::L] => ErRetentionSignalKind::Keel,
+        [Residue::Q, Residue::D, Residue::E, Residue::L] => ErRetentionSignalKind::Qdel,
+        [Residue::A, Residue::D, Residue::E, Residue::L] => ErRetentionSignalKind::Adel,
+        [Residue::S, Residue::D, Residue::E, Residue::L] => ErRetentionSignalKind::Sdel,
         _ => return None,
     };
     let s1 = u16::try_from(slice_start0.checked_add(len - 4)?.checked_add(1)?).ok()?;
     let e1 = u16::try_from(slice_start0.checked_add(len)?).ok()?;
     let motif_span = ConstructSpan1::from_raw_1based(s1, e1)?;
-    Some(ErRetentionMotifHit {
-        motif_span,
-        is_hdel,
-    })
+    Some(ErRetentionMotifHit { motif_span, kind })
 }
 
 /// Computes exact `(pre_internal_gaps, post_internal_gaps)` from canonicalized template `gap_runs`
@@ -722,7 +763,8 @@ fn evaluate_experimental_n_term_overhang(
 
 /// Evaluates objective experimental mature-PDB N-terminal overhang reporting (with explicit
 /// `INV-SCI-EXTERNAL-ORACLE-1` `SKIPPED` abstention when no experimental PDB reference exists)
-/// and eukaryotic `Secreted` C-terminal `[KH]DEL` ER-retention signal detection (`NEW-08`).
+/// and eukaryotic `Secreted` C-terminal Raykhel (2007) KDELR ER-retention signal detection
+/// (`NEW-08`).
 #[must_use]
 pub(crate) fn evaluate_corroborated_organelle_targeting(
     inp: &OrganelleEvalInput<'_>,
@@ -752,10 +794,18 @@ mod tests {
     }
 
     #[test]
-    fn kdel_and_hdel_fire_strictly_under_eukaryotic_secreted_intent_at_exact_c_terminus() {
+    fn raykhel_kdelr_signals_fire_strictly_under_eukaryotic_secreted_intent_at_exact_c_terminus() {
         let base = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ";
+        let validated = [
+            ("KDEL", ErRetentionSignalKind::Kdel),
+            ("HDEL", ErRetentionSignalKind::Hdel),
+            ("RDEL", ErRetentionSignalKind::Rdel),
+            ("KEEL", ErRetentionSignalKind::Keel),
+            ("QDEL", ErRetentionSignalKind::Qdel),
+            ("ADEL", ErRetentionSignalKind::Adel),
+            ("SDEL", ErRetentionSignalKind::Sdel),
+        ];
         let with_kdel = parse_res(&format!("{base}KDEL"));
-        let with_hdel = parse_res(&format!("{base}HDEL"));
         let non_terminal = parse_res(&format!("{base}KDELG"));
         let plain = parse_res(base);
 
@@ -765,32 +815,39 @@ mod tests {
             EffectiveExpressionHost::Yeast,
             EffectiveExpressionHost::Unspecified,
         ] {
-            let hit_k = detect_c_terminal_er_retention_motif(
-                &with_kdel,
-                0,
-                ConstructCompartmentIntent::Secreted,
-                host,
-            )
-            .expect("KDEL under eukaryotic Secreted must trigger");
-            assert!(!hit_k.is_hdel);
-            assert_eq!(hit_k.motif_str(), "KDEL");
-            assert_eq!(
-                (
-                    hit_k.motif_span.start_1based(),
-                    hit_k.motif_span.end_1based()
-                ),
-                (34, 37)
-            );
+            for (tetrapeptide, expected_kind) in validated {
+                let seq = parse_res(&format!("{base}{tetrapeptide}"));
+                let hit = detect_c_terminal_er_retention_motif(
+                    &seq,
+                    0,
+                    ConstructCompartmentIntent::Secreted,
+                    host,
+                )
+                .unwrap_or_else(|| {
+                    panic!("{tetrapeptide} under eukaryotic Secreted ({host:?}) must trigger")
+                });
+                assert_eq!(hit.kind, expected_kind);
+                assert_eq!(hit.label(), tetrapeptide);
+                assert_eq!(
+                    (hit.motif_span.start_1based(), hit.motif_span.end_1based()),
+                    (34, 37)
+                );
+            }
+        }
 
-            let hit_h = detect_c_terminal_er_retention_motif(
-                &with_hdel,
-                0,
-                ConstructCompartmentIntent::Secreted,
-                host,
-            )
-            .expect("HDEL under eukaryotic Secreted must trigger");
-            assert!(hit_h.is_hdel);
-            assert_eq!(hit_h.motif_str(), "HDEL");
+        // Reject unvalidated PS00014 tails (SNEL, AQEL) and non-KDELR KDEA even under Mammalian Secreted.
+        for rejected in ["SNEL", "AQEL", "KDEA"] {
+            let seq = parse_res(&format!("{base}{rejected}"));
+            assert_eq!(
+                detect_c_terminal_er_retention_motif(
+                    &seq,
+                    0,
+                    ConstructCompartmentIntent::Secreted,
+                    EffectiveExpressionHost::Mammalian,
+                ),
+                None,
+                "{rejected} must NOT trigger Raykhel (2007) KDELR warning"
+            );
         }
 
         // Never fires under E. coli, Cytosolic, Membrane, non-terminal KDELG, or absent motif.
@@ -875,7 +932,7 @@ mod tests {
             },
             er_retention: Some(ErRetentionMotifHit {
                 motif_span: ConstructSpan1::from_raw_1based(56, 59).expect("kdel"),
-                is_hdel: false,
+                kind: ErRetentionSignalKind::Kdel,
             }),
         };
         // Cropping both N-overhang and C-terminal KDEL resolves both.

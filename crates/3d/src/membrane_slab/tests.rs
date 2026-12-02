@@ -570,3 +570,187 @@ fn beta_prefilter_does_not_bridge_single_helix_between_strands() {
         "1-aa Helix separator must not merge adjacent Sheet strands in Cauchy-Schwarz prefilter"
     );
 }
+
+#[test]
+fn slab_prefix_sum_exact_z_reflection_symmetry_on_inner_belt_boundary() {
+    use super::scoring::{ProjectedSample, SlabSweepScratch, sweep_1d_slab_window};
+
+    // Place a symmetric core around z = 0 plus a single strong aromatic W/Y/F weight directly
+    // on the inner boundary bin `c - h + band` (z = -11.0 for c = 0, h = 14, band = 3) vs. its
+    // exact mirror `c + h - band` (z = +11.0). Also verify boundary `c == h - band` (bin 0)
+    // and `h < band` (`h = 2, band = 3`).
+    let build_samples = |aro_z: f64| -> Vec<ProjectedSample> {
+        vec![
+            ProjectedSample {
+                z: -20.0,
+                core_e: 0.0,
+                aro_e: 0.0,
+            },
+            ProjectedSample {
+                z: 0.0,
+                core_e: 10.0,
+                aro_e: 0.0,
+            },
+            ProjectedSample {
+                z: aro_z,
+                core_e: 0.0,
+                aro_e: 5.0,
+            },
+            ProjectedSample {
+                z: 20.0,
+                core_e: 0.0,
+                aro_e: 0.0,
+            },
+        ]
+    };
+
+    for (half_thick, aro_offset, expected_score) in [
+        (14usize, 11.0_f64, 15.0_f32),
+        (2usize, 4.0_f64, 15.0_f32),
+        (2usize, 1.0_f64, 20.0_f32),
+    ] {
+        let mut scratch_lo = SlabSweepScratch {
+            samples: build_samples(-aro_offset),
+            ..SlabSweepScratch::default()
+        };
+        let win_lo = sweep_1d_slab_window(&mut scratch_lo, &[half_thick], 1.0);
+
+        let mut scratch_hi = SlabSweepScratch {
+            samples: build_samples(aro_offset),
+            ..SlabSweepScratch::default()
+        };
+        let win_hi = sweep_1d_slab_window(&mut scratch_hi, &[half_thick], 1.0);
+
+        assert!(
+            (win_lo.score - expected_score).abs() < 1e-5,
+            "lower belt boundary z=-{aro_offset} (h={half_thick}) must score {expected_score}, got {}",
+            win_lo.score
+        );
+        assert!(
+            (win_lo.score - win_hi.score).abs() < 1e-5,
+            "z <-> -z reflection broke symmetry for h={half_thick}, z=+/-{aro_offset}: lo={} vs hi={}",
+            win_lo.score,
+            win_hi.score
+        );
+    }
+
+    // Boundary edge case `c == h - band` where ONLY bin 0 lies in the lower belt (`z_origin = -11.0`,
+    // `c = 11`, `h = 14`, `band = 3` -> lower belt inclusive bin 0 only).
+    let mut scratch_bin0 = SlabSweepScratch {
+        samples: vec![
+            ProjectedSample {
+                z: -11.0,
+                core_e: 0.0,
+                aro_e: 4.0,
+            },
+            ProjectedSample {
+                z: 0.0,
+                core_e: 10.0,
+                aro_e: 0.0,
+            },
+            ProjectedSample {
+                z: 11.0,
+                core_e: 0.0,
+                aro_e: 0.0,
+            },
+        ],
+        ..SlabSweepScratch::default()
+    };
+    let win_bin0 = sweep_1d_slab_window(&mut scratch_bin0, &[14], 1.0);
+    assert!(
+        (win_bin0.score - 14.0).abs() < 1e-5,
+        "bin 0 at c == h - band must be included in lower belt (expected 14.0, got {})",
+        win_bin0.score
+    );
+}
+
+#[test]
+fn slab_prefix_sum_matches_exact_two_pointer_sweep() {
+    use super::scoring::{
+        ProjectedSample, SlabSweepScratch, sweep_1d_slab_exact_two_pointer, sweep_1d_slab_window,
+    };
+
+    // Integer-centered residues spanning [-22, +22] with asymmetric aromatic weights on both
+    // inner (`-11`, `+11`) and outer (`-17`, `+17`) belt boundaries across `h in 11..=17`.
+    let base_samples = vec![
+        ProjectedSample {
+            z: -22.0,
+            core_e: -1.0,
+            aro_e: 0.0,
+        },
+        ProjectedSample {
+            z: -17.0,
+            core_e: 0.0,
+            aro_e: 1.5,
+        },
+        ProjectedSample {
+            z: -11.0,
+            core_e: 0.5,
+            aro_e: 2.25,
+        },
+        ProjectedSample {
+            z: -6.0,
+            core_e: 3.0,
+            aro_e: 0.0,
+        },
+        ProjectedSample {
+            z: 0.0,
+            core_e: 4.0,
+            aro_e: 0.0,
+        },
+        ProjectedSample {
+            z: 7.0,
+            core_e: 2.5,
+            aro_e: 0.0,
+        },
+        ProjectedSample {
+            z: 11.0,
+            core_e: 0.5,
+            aro_e: 1.75,
+        },
+        ProjectedSample {
+            z: 17.0,
+            core_e: 0.0,
+            aro_e: 1.25,
+        },
+        ProjectedSample {
+            z: 22.0,
+            core_e: -1.0,
+            aro_e: 0.0,
+        },
+    ];
+    let half_thicknesses = [11usize, 12, 13, 14, 15, 16, 17];
+
+    for reflect in [false, true] {
+        let samples: Vec<ProjectedSample> = base_samples
+            .iter()
+            .map(|s| ProjectedSample {
+                z: if reflect { -s.z } else { s.z },
+                core_e: s.core_e,
+                aro_e: s.aro_e,
+            })
+            .collect();
+
+        let mut scratch = SlabSweepScratch {
+            samples: samples.clone(),
+            ..SlabSweepScratch::default()
+        };
+        let win_prefix = sweep_1d_slab_window(&mut scratch, &half_thicknesses, 1.0);
+
+        let mut exact_samples = samples;
+        let win_exact = sweep_1d_slab_exact_two_pointer(&mut exact_samples, &half_thicknesses);
+
+        assert!(
+            (win_prefix.score - win_exact.score).abs() < 1e-5,
+            "prefix-sum ({}) and two-pointer ({}) diverged (reflect={reflect})",
+            win_prefix.score,
+            win_exact.score
+        );
+        assert!(
+            (win_prefix.half_thickness_a - win_exact.half_thickness_a).abs() < 1e-6,
+            "prefix-sum h ({}) and two-pointer h ({}) diverged (reflect={reflect})",
+            win_prefix.half_thickness_a,
+            win_exact.half_thickness_a
+        );
+    }
+}

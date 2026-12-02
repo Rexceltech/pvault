@@ -309,8 +309,8 @@ fn scan_prefix_sums(
             let core = core_pref[hi] - core_pref[lo];
 
             let lo_belt_a = c.saturating_sub(h + band);
-            let lo_belt_b = c.saturating_sub(h.saturating_sub(band)).min(n_bins);
-            let hi_belt_a = (c + h.saturating_sub(band)).min(n_bins);
+            let lo_belt_b = (c + band + 1).saturating_sub(h).min(n_bins);
+            let hi_belt_a = (c + h).saturating_sub(band).min(n_bins);
             let hi_belt_b = (c + h + band + 1).min(n_bins);
             let aro = (aro_pref[lo_belt_b] - aro_pref[lo_belt_a])
                 + (aro_pref[hi_belt_b] - aro_pref[hi_belt_a]);
@@ -338,7 +338,7 @@ fn scan_prefix_sums(
     clippy::cast_precision_loss,
     reason = "half-thickness <= 17 fits exactly in f32/f64"
 )]
-fn sweep_1d_slab_exact_two_pointer(
+pub(super) fn sweep_1d_slab_exact_two_pointer(
     samples: &mut [ProjectedSample],
     half_thicknesses_bins: &[usize],
 ) -> SlabWindow1d {
@@ -398,7 +398,10 @@ fn sweep_1d_slab_exact_two_pointer(
             }
 
             let score = core_sum + lb_sum + hb_sum;
-            if score > best.score + 1e-6 {
+            let better = score > best.score + 1e-6
+                || ((score - best.score).abs() <= 1e-6
+                    && (h_f32 - 14.0).abs() < (best.half_thickness_a - 14.0).abs());
+            if better {
                 best = SlabWindow1d {
                     z_center_rel: zc,
                     half_thickness_a: h_f32,

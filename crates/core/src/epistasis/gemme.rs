@@ -246,7 +246,6 @@ struct PreparedGemmeMsa {
 struct HeightGroup {
     start: u8,
     end: u8,
-    height: f32,
 }
 
 /// Compact L1-resident (`< 6 KiB`) deterministic UPGMA tree (`<= 33` leaves, `<= 65` nodes).
@@ -274,8 +273,11 @@ const CONS_UNOBSERVED: u8 = 254;
 const GEMME_EQ8_TRACE_FLOOR: f32 = 1.0 / (MAX_SUBTREE_LEAVES as f32);
 
 impl GemmeStreamingStats {
-    /// Constructs a [`Self`] from precomputed `q_norm` and `t_jet`, initializing query self-counts
-    /// once on active columns (`q_norm[c] < 20 && col_non_gap_occ[c] > 0.0 && t_jet[c] > 0.0`).
+    /// Constructs a [`Self`] from precomputed `q_norm` and `t_jet`, tracking all covered finite
+    /// query columns (`q_norm[c] < 20 && col_non_gap_occ[c] > 0.0 && t_jet[c].is_finite()`) in
+    /// `active_cols` while weighting `t_jet_sq[c]` and `sum_active_t_jet_sq` strictly by raw
+    /// clamped `t_jet[c].clamp(0.0, 1.0)^2` (so hypervariable `t_jet == 0.0` sites carry `0.0`
+    /// weight in `D_evol` and all-hypervariable alignments abstain cleanly as `None`).
     #[expect(
         clippy::cast_possible_truncation,
         reason = "c_len <= u16::MAX is enforced upfront before casting column indices to u16"
@@ -301,8 +303,8 @@ impl GemmeStreamingStats {
         for c in 0..c_len {
             let t = t_jet[c];
             if q_norm[c] < FLAT_MSA_GAP_BYTE && col_non_gap_occ[c] > 0.0 && t.is_finite() {
-                let t_eff = t.clamp(0.0, 1.0).max(GEMME_EQ8_TRACE_FLOOR);
-                let t2 = t_eff * t_eff;
+                let t_raw = t.clamp(0.0, 1.0);
+                let t2 = t_raw * t_raw;
                 t_jet_sq[c] = t2;
                 active_cols.push(c as u16);
                 sum_active_t_jet_sq += f64::from(t2);
@@ -364,7 +366,7 @@ impl GemmeStreamingStats {
         &self.t_jet
     }
 
-    /// Returns the number of active columns (`q_c < 20 && occ_c > 0 && T_JET(c) > 0`).
+    /// Returns the number of covered active columns (`q_c < 20 && occ_c > 0 && T_JET(c).is_finite()`).
     #[inline]
     #[must_use]
     pub fn active_col_count(&self) -> usize {
@@ -460,9 +462,8 @@ impl GemmeStreamingStats {
     /// Laine et al. (2019) Eqs. 2–8 [`GemmeEpistasisResult`] on base-2 bit scale.
     #[must_use]
     #[expect(
-        clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
-        reason = "max_col_ng <= 20001 and LW-I-7 counts <= 20001 fit losslessly in f32 mantissa; sum_active_t_jet_sq fits in f32"
+        reason = "log2_max_ng in [1, 32], pe_ind in [-32, +32], and sum_active_t_jet_sq <= u16::MAX fit losslessly/finitely in f32"
     )]
     pub fn finish(self) -> Option<GemmeEpistasisResult> {
         let max_col_ng = self
@@ -474,7 +475,7 @@ impl GemmeStreamingStats {
         if max_col_ng < 2 {
             return None;
         }
-        let log2_max_ng = (max_col_ng as f32).log2();
+        let log2_max_ng = f64::from(max_col_ng).log2() as f32;
         let has_epi = self.n_qualifying_rows >= MIN_GEMME_GLOBAL_COV_ROWS;
         let d_ceil = (self.sum_active_t_jet_sq as f32).max(1e-6);
         let tau = GEMME_SECOND_MIN_OUTLIER_GAP * d_ceil;
@@ -522,14 +523,16 @@ impl GemmeStreamingStats {
         for &c_u16 in &self.active_cols {
             let c = usize::from(c_u16);
             let q_aa = usize::from(self.q_norm[c]);
-            let t_c = self.t_jet[c].max(GEMME_EQ8_TRACE_FLOOR);
-            let wt_lw7_cnt = self.lw7_counts[c][usize::from(LW7_CLASS_LUT[q_aa])].max(1) as f32;
+            let t_c = self.t_jet[c].clamp(0.0, 1.0).max(GEMME_EQ8_TRACE_FLOOR);
+            let wt_lw7_laplace =
+                f64::from(self.lw7_counts[c][usize::from(LW7_CLASS_LUT[q_aa])]) + 1.0;
             for a in 0..20 {
                 if a == q_aa {
                     continue;
                 }
-                let mut_lw7_cnt = self.lw7_counts[c][usize::from(LW7_CLASS_LUT[a])].max(1) as f32;
-                let pe_ind = (mut_lw7_cnt / wt_lw7_cnt).log2();
+                let mut_lw7_laplace =
+                    f64::from(self.lw7_counts[c][usize::from(LW7_CLASS_LUT[a])]) + 1.0;
+                let pe_ind = (mut_lw7_laplace / wt_lw7_laplace).log2() as f32;
                 let pe_epi = if has_epi {
                     let d_eff = eff_dist[c][a];
                     if d_eff.is_finite() {
@@ -1292,7 +1295,6 @@ fn finalize_upgma_height_groups(
         height_groups[n_groups] = HeightGroup {
             start: idx as u8,
             end: end as u8,
-            height: base_h,
         };
         n_groups += 1;
         idx = end;
@@ -1313,22 +1315,24 @@ fn finalize_upgma_height_groups(
     }
 }
 
-/// Evaluates top-down branchless `u128` Engelen (2009) all-subtree continuous
-/// `merge_height / root_height` trace for a single column given its bottom-up
-/// `internal_conserved_mask`.
+/// Evaluates top-down branchless `u128` Engelen (2009) / Laine (2019) Eq. 1 active-partition-count
+/// trace `1 - (k - 1) / (m - 1) = (m - k) / (m - 1)` for a single column given its bottom-up
+/// `internal_conserved_mask`, where `k = active_mask.count_ones()` (`2 <= k <= m - 1`) is the
+/// active cluster count at the first conserved internal cut and `m = tree.m` (`<= 33`) is leaf
+/// cardinality.
 #[inline]
 fn evaluate_tree_column_trace(tree: &CompactUpgmaTree, internal_conserved_mask: u128) -> f32 {
     let root_bit = 1u128 << tree.root;
-    let root_h = tree.root_height;
     if (internal_conserved_mask & root_bit) != 0 {
         return 1.0;
     }
-    if internal_conserved_mask == 0 || root_h <= 1e-6 {
+    if internal_conserved_mask == 0 || tree.m < 2 || tree.n_groups < 2 || tree.root_height <= 1e-6 {
         return 0.0;
     }
+    let m_minus_1 = u8::try_from(tree.m - 1).unwrap_or(u8::MAX);
+    let denom = f32::from(m_minus_1);
     let mut active_mask = root_bit;
-    let mut best_h = 0.0f32;
-    for (g, group) in tree.height_groups[..tree.n_groups].iter().enumerate() {
+    for group in &tree.height_groups[..tree.n_groups.saturating_sub(1)] {
         let s = usize::from(group.start);
         let e = usize::from(group.end);
         for &u_u8 in &tree.internal_desc[s..e] {
@@ -1338,19 +1342,18 @@ fn evaluate_tree_column_trace(tree: &CompactUpgmaTree, internal_conserved_mask: 
         }
         let conserved_active = active_mask & internal_conserved_mask;
         if conserved_active.count_ones() >= 2 || (conserved_active & tree.majority_node_mask) != 0 {
-            best_h = if g + 1 < tree.n_groups {
-                tree.height_groups[g + 1].height
-            } else {
-                0.0
-            };
-            break;
+            let m_u32 = u32::try_from(tree.m).unwrap_or(u32::MAX);
+            let remaining = m_u32.saturating_sub(active_mask.count_ones());
+            let num = f32::from(u8::try_from(remaining).unwrap_or(0));
+            return (num / denom).clamp(0.0, 1.0);
         }
     }
-    (best_h / root_h).clamp(0.0, 1.0)
+    0.0
 }
 
-/// Evaluates bottom-up gap-breaks-consensus and top-down branchless `u128` Engelen (2009)
-/// all-subtree continuous `merge_height / root_height` trace across all covered query columns.
+/// Evaluates bottom-up gap-breaks-consensus and top-down branchless `u128` Engelen (2009) /
+/// Laine (2019) Eq. 1 active-partition-count trace `(m - k) / (m - 1)` across all covered query
+/// columns.
 ///
 /// Under [`GemmeDistanceScope::FullQuery`], every gap breaks consensus (`CONS_MIXED = 255`).
 /// Under [`GemmeDistanceScope::AlignedDomainColumns`], internal gaps inside a homolog's aligned
@@ -2096,5 +2099,203 @@ mod tests {
                 "streaming must match direct flat-MSA bit-identically on uncovered overhang MSA ({scope:?})"
             );
         }
+    }
+
+    #[test]
+    fn tjet_sister_subfamily_monotonicity_and_zero_intra_height_non_collapse() {
+        // Build two 8-leaf trees directly via `finalize_upgma_height_groups`:
+        // 1. `tight_tree`: two identical 4-leaf sister subfamilies (all intra-subfamily merges
+        //    at height 0.0, root merge at height 0.5 -> n_groups == 2).
+        // 2. `noisy_tree`: two 4-leaf sister subfamilies with distinct positive intra-subfamily
+        //    merge heights (0.35, 0.25, 0.15, 0.10, 0.08, 0.05 -> n_groups == 7).
+        // Both must score identical `(m - 2) / (m - 1) = 6 / 7` on a root-split sister clade
+        // column, strictly below root-conserved `1.0` and strictly above deeper splits & `0.0`.
+        let m = 8usize;
+        let n_nodes = 15usize;
+        let mut left = [0u8; MAX_SUBTREE_NODES];
+        let mut right = [0u8; MAX_SUBTREE_NODES];
+        let mut cluster_size = [1u32; MAX_SUBTREE_NODES];
+        // Pair merges: 8=(0,1), 9=(2,3), 10=(4,5), 11=(6,7)
+        // Subfamily merges: 12=(8,9), 13=(10,11); Root: 14=(12,13)
+        let merges = [
+            (8usize, 0u8, 1u8, 2u32),
+            (9, 2, 3, 2),
+            (10, 4, 5, 2),
+            (11, 6, 7, 2),
+            (12, 8, 9, 4),
+            (13, 10, 11, 4),
+            (14, 12, 13, 8),
+        ];
+        for (u, l, r, sz) in merges {
+            left[u] = l;
+            right[u] = r;
+            cluster_size[u] = sz;
+        }
+        let mut tight_h = [0.0f32; MAX_SUBTREE_NODES];
+        tight_h[14] = 0.50;
+        let tight_tree =
+            finalize_upgma_height_groups(m, n_nodes, left, right, &cluster_size, &tight_h);
+        assert_eq!(tight_tree.n_groups, 2);
+
+        let mut noisy_h = [0.0f32; MAX_SUBTREE_NODES];
+        noisy_h[8] = 0.05;
+        noisy_h[9] = 0.08;
+        noisy_h[10] = 0.10;
+        noisy_h[11] = 0.15;
+        noisy_h[12] = 0.25;
+        noisy_h[13] = 0.35;
+        noisy_h[14] = 0.50;
+        let noisy_tree =
+            finalize_upgma_height_groups(m, n_nodes, left, right, &cluster_size, &noisy_h);
+        assert_eq!(noisy_tree.n_groups, 7);
+
+        let root_mask = 1u128 << 14;
+        let sister_mask = (1u128 << 12) | (1u128 << 13);
+        let deeper_mask = (1u128 << 10) | (1u128 << 11) | (1u128 << 12);
+        let deepest_mask = (1u128 << 8) | (1u128 << 9);
+
+        let t_root = evaluate_tree_column_trace(&tight_tree, root_mask);
+        let t_sister_tight = evaluate_tree_column_trace(&tight_tree, sister_mask);
+        let t_sister_noisy = evaluate_tree_column_trace(&noisy_tree, sister_mask);
+        let t_deeper = evaluate_tree_column_trace(&noisy_tree, deeper_mask);
+        let t_deepest = evaluate_tree_column_trace(&noisy_tree, deepest_mask);
+        let t_none = evaluate_tree_column_trace(&noisy_tree, 0);
+
+        let expected_sister = 6.0_f32 / 7.0_f32;
+        assert_eq!(t_root.to_bits(), 1.0_f32.to_bits());
+        assert!(
+            (t_sister_tight - expected_sister).abs() < 1e-6,
+            "identical sister subfamilies must score (m-2)/(m-1)={expected_sister}, got {t_sister_tight}"
+        );
+        assert_eq!(
+            t_sister_tight.to_bits(),
+            t_sister_noisy.to_bits(),
+            "tight identical sister subfamilies ({t_sister_tight}) must match noisy sister subfamilies ({t_sister_noisy})"
+        );
+        assert!(
+            t_root > t_sister_noisy
+                && t_sister_noisy > t_deeper
+                && t_deeper > t_deepest
+                && t_deepest > t_none
+                && t_none == 0.0,
+            "strict monotonicity broken: root={t_root}, sister={t_sister_noisy}, deeper={t_deeper}, deepest={t_deepest}, none={t_none}"
+        );
+    }
+
+    #[test]
+    fn gemme_all_hypervariable_alignment_abstains_cleanly() {
+        let q_norm = vec![0u8; 8];
+        let col_occ = vec![1.0f32; 8];
+        let zero_t_jet = vec![0.0f32; 8];
+        for scope in [
+            GemmeDistanceScope::AlignedDomainColumns,
+            GemmeDistanceScope::FullQuery,
+        ] {
+            assert!(
+                GemmeStreamingStats::from_t_jet(
+                    q_norm.clone(),
+                    &col_occ,
+                    zero_t_jet.clone(),
+                    scope,
+                    GemmeSelfCopyPolicy::AlreadyExcludedByCaller,
+                )
+                .is_none(),
+                "all-hypervariable (t_jet == 0) alignment must abstain cleanly ({scope:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn gemme_hypervariable_column_zero_d_evol_weight_with_eq8_floor_preserved() {
+        // 6 columns: cols 0..4 conserved (t_jet = 1.0), col 5 hypervariable (t_jet = 0.0).
+        // Mutating residues strictly inside col 5 across all homologs must leave D_evol and
+        // therefore `dms_delta_e_epistatic` on cols 0..4 bit-identical, while col 5 itself still
+        // emits ordered finite Eq. 8 scores scaled by `GEMME_EQ8_TRACE_FLOOR`.
+        let q_norm = vec![0u8, 1, 2, 3, 4, 0];
+        let col_occ = vec![1.0f32; 6];
+        let t_jet = vec![1.0f32, 1.0, 1.0, 1.0, 1.0, 0.0];
+
+        let run_with_col5 = |col5_vals: &[u8]| -> GemmeEpistasisResult {
+            let mut stats = GemmeStreamingStats::from_t_jet(
+                q_norm.clone(),
+                &col_occ,
+                t_jet.clone(),
+                GemmeDistanceScope::FullQuery,
+                GemmeSelfCopyPolicy::AlreadyExcludedByCaller,
+            )
+            .expect("stats");
+            for (i, &c5) in col5_vals.iter().enumerate() {
+                let mut row = q_norm.clone();
+                // Introduce controlled mutations in cols 0..4 so D_evol > 0 and varies across rows.
+                row[i % 4] = (row[i % 4] + 1 + u8::try_from(i % 3).expect("fits")) % 20;
+                if i >= 4 {
+                    row[4] = (row[4] + 2) % 20;
+                }
+                row[5] = c5;
+                stats.push_row(&row);
+            }
+            stats.finish().expect("finish")
+        };
+
+        // Case A: col 5 always matches WT (0). Case B: col 5 has heavy mismatches (8=K, 12=P, ...).
+        let res_match = run_with_col5(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        let res_var = run_with_col5(&[8, 8, 8, 8, 12, 12, 5, 5]);
+
+        for c in 0..5 {
+            assert_eq!(
+                res_match.dms_delta_e_epistatic[c], res_var.dms_delta_e_epistatic[c],
+                "hypervariable col 5 must contribute 0.0 weight to D_evol on conserved col {c}"
+            );
+        }
+        // On col 5 in `res_var`: class RK (K=8, count=4) > class P (P=12, count=2) > unobserved F=4 (count=0).
+        let e_k = res_var.dms_delta_e_indep[5][8];
+        let e_p = res_var.dms_delta_e_indep[5][12];
+        let e_f = res_var.dms_delta_e_indep[5][4];
+        assert!(
+            e_k.is_finite() && e_p.is_finite() && e_f.is_finite() && e_k > e_p && e_p > e_f,
+            "hypervariable col 5 must retain ordered Eq. 8 scores via GEMME_EQ8_TRACE_FLOOR: K={e_k}, P={e_p}, F={e_f}"
+        );
+    }
+
+    #[test]
+    fn gemme_pe_ind_laplace_smoothing_exact_one_bit_zero_vs_singleton() {
+        // 4 columns with t_jet = 1.0, query = [A, A, A, A] (LW7 class 2 = CAST).
+        // Feed 6 rows: on col 0, 5 rows are A (WT class count = 1 + 5 = 6), 1 row is G (singleton
+        // LW7 class 3 = G, count = 1), and 0 rows are P (unobserved LW7 class 4 = P, count = 0).
+        let q_norm = vec![0u8; 4];
+        let col_occ = vec![1.0f32; 4];
+        let t_jet = vec![1.0f32; 4];
+        let mut stats = GemmeStreamingStats::from_t_jet(
+            q_norm.clone(),
+            &col_occ,
+            t_jet,
+            GemmeDistanceScope::FullQuery,
+            GemmeSelfCopyPolicy::AlreadyExcludedByCaller,
+        )
+        .expect("stats");
+        for i in 0..6usize {
+            let mut row = q_norm.clone();
+            if i == 0 {
+                row[0] = Residue::G.as_u8();
+            }
+            row[1] = Residue::L.as_u8();
+            stats.push_row(&row);
+        }
+        let res = stats.finish().expect("finish");
+        let e_singleton = res.dms_delta_e_indep[0][Residue::G.as_usize()];
+        let e_unobserved = res.dms_delta_e_indep[0][Residue::P.as_usize()];
+        let e_same_class = res.dms_delta_e_indep[0][Residue::S.as_usize()];
+        // Canonical Eq. 5 Laplace +1: PE_Ind(1) - PE_Ind(0) = log2((1+1)/(6+1)) - log2((0+1)/(6+1)) = 1.0 bit.
+        // Multiplied by w_indep (0.40) * t_c (1.0) => exact 0.40-bit separation!
+        let expected_sep = GEMME_EQ8_INDEP_WEIGHT * 1.0_f32;
+        assert!(
+            ((e_singleton - e_unobserved) - expected_sep).abs() < 1e-6,
+            "PE_Ind(1) - PE_Ind(0) must be exact 1.0 bit ({expected_sep} weighted), got singleton={e_singleton}, unobserved={e_unobserved}"
+        );
+        assert_eq!(
+            e_same_class.to_bits(),
+            0.0_f32.to_bits(),
+            "same-LW7-class substitution S (CAST == A) must score exact 0.0, got {e_same_class}"
+        );
     }
 }

@@ -3271,14 +3271,14 @@ pub(super) fn append_chain_organelle_targeting_diagnostic(
     }
 
     if let Some(hit) = audit.er_retention {
-        let motif = hit.motif_str();
+        let motif = hit.label();
         let s = hit.motif_span.start_1based();
         let e = hit.motif_span.end_1based();
         let msg = format!(
-            "C-terminal ER-retention motif {motif} detected at aa {s}..={e} under eukaryotic Secreted intent; KDEL/HDEL receptors retrieve tagged proteins from the Golgi back to the ER lumen, blocking extracellular secretion."
+            "C-terminal ER-retention signal {motif} (Munro & Pelham 1987; Raykhel et al. 2007) detected at aa {s}..={e} under eukaryotic Secreted intent; KDELR receptors retrieve tagged proteins from the Golgi back to the ER lumen, blocking extracellular secretion."
         );
         let rem = format!(
-            "Delete or mutate the C-terminal {motif} motif (aa {s}..={e}), or append a non-KDEL C-terminal affinity tag downstream of residue {e} to block ER retrieval and restore secretion."
+            "Delete or mutate the C-terminal {motif} signal (aa {s}..={e}), or append a non-KDELR C-terminal affinity tag downstream of residue {e} to block ER retrieval and restore secretion."
         );
         out.emit_issue(
             AuditIssueDto::for_chain(
