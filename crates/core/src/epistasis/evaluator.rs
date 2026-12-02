@@ -6654,10 +6654,11 @@ fn build_parent_anchored_entry(
             (!status.is_outlier()).then_some(delta_mass_da).flatten(),
         );
     };
+    let is_mpnn_3d_only = diff.s_msa_count == 0 && diff.s_3d_count > 0;
     let effect_class = Some(MutationalEffectClass::from_delta_e_and_mpnn(
         composite_score,
         mpnn_3d_delta_e,
-        false,
+        is_mpnn_3d_only,
     ));
     let site = if diff.mutated_sites > 0 {
         ctx.site_track.and_then(|track| {

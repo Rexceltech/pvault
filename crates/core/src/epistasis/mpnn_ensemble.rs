@@ -2189,10 +2189,11 @@ pub fn apply_msa_plus_mpnn_to_construct_fitness(
     out.delta_e_total = out.delta_e_indep + out.delta_e_epistatic;
     out.mpnn_3d_delta_e = Some(acc.raw_mpnn_nats);
     if out.effect_class.is_some() {
+        let is_mpnn_3d_only = out.fitness_source == Some(FitnessSource::Mpnn3dOnly);
         out.effect_class = Some(MutationalEffectClass::from_delta_e_and_mpnn(
             out.delta_e_total,
             out.mpnn_3d_delta_e,
-            false,
+            is_mpnn_3d_only,
         ));
     }
     out

@@ -7525,3 +7525,112 @@ fn audit_ki14_serde_wire_strings_match_as_str() {
         assert_eq!(decoded, variant);
     }
 }
+
+#[test]
+fn audit_ki14_pure_3d_overhang_mutation_classifies_destabilizing_3d_across_single_and_batch() {
+    let fx = build_a3_parity_fixture(10);
+    let mut parent = fx.centroid.clone();
+    parent.extend([Residue::L, Residue::I]);
+    let mut query = parent.clone();
+    query[10] = Residue::D; // Mutate strictly in 3D overhang outside 10-col MSA domain.
+
+    let mut mpnn = fx.mpnn.clone();
+    let mut overhang_row = [0.0f32; 20];
+    overhang_row[Residue::D.as_usize()] = -0.8; // >= -1.0 raw nats, but alpha * -0.8 < -1.0 bits.
+    mpnn.extend([overhang_row, [0.0f32; 20]]);
+
+    let mut rel = fx.rel.clone();
+    rel.extend([
+        SiteFusionReliability::NEUTRAL,
+        SiteFusionReliability::NEUTRAL,
+    ]);
+    let mut ref_to_col: Vec<Option<usize>> = (0..10).map(Some).collect();
+    ref_to_col.extend([None, None]);
+    let ref_to_mpnn_atom: Vec<Option<usize>> = (0..12).map(Some).collect();
+    let mut scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &fx.table,
+        ref_residues: &parent,
+        ref_to_col: &ref_to_col,
+        ref_to_mpnn_atom: &ref_to_mpnn_atom,
+        mpnn_ddg_nats: &mpnn,
+        atom_reliability: Some(&rel),
+    })
+    .expect("valid scale");
+    scale.alpha = 2.5;
+
+    // 1. Single-construct path (`apply_msa_plus_mpnn_to_construct_fitness`)
+    let msa_wt = ConstructFitnessSummary {
+        mutated_positions: 0,
+        delta_e_indep: 0.0,
+        delta_e_epistatic: 0.0,
+        delta_e_total: 0.0,
+        effect_class: Some(MutationalEffectClass::NearlyNeutral),
+        reference_accession: None,
+        reference_pct_id: 100.0,
+        mpnn_3d_delta_e: None,
+        fitness_source: Some(FitnessSource::MsaOnly),
+        fitness_scope: None,
+        unscored_out_of_domain_positions: Vec::new(),
+    };
+    let single = apply_msa_plus_mpnn_to_construct_fitness(&MsaMpnnConstructInput {
+        table: &fx.table,
+        scale,
+        msa_summary: &msa_wt,
+        query_residues: &query,
+        ref_residues: &parent,
+        ref_to_col: &ref_to_col,
+        ref_to_mpnn_atom: &ref_to_mpnn_atom,
+        mpnn_ddg_nats: &mpnn,
+        atom_reliability: Some(&rel),
+        site_safety: EpistasisSiteSafetyContext::default(),
+    });
+    assert_eq!(single.fitness_source, Some(FitnessSource::Mpnn3dOnly));
+    assert!(single.delta_e_total < -1.0);
+    assert!(
+        single
+            .mpnn_3d_delta_e
+            .is_some_and(|m| (-1.0..0.0).contains(&m))
+    );
+    assert_eq!(
+        single.effect_class,
+        Some(MutationalEffectClass::Destabilizing3d)
+    );
+
+    // 2. Parent-anchored batch leaderboard path (`evaluate_construct_batch_with_options`)
+    let col_to_mpnn_atom: Vec<Option<usize>> = (0..10).map(Some).collect();
+    let batch_ctx = BatchMpnnContext {
+        scale,
+        col_to_mpnn_atom: &col_to_mpnn_atom,
+        ref_to_mpnn_atom: Some(&ref_to_mpnn_atom),
+        ddg_log_odds: &mpnn,
+        atom_reliability: Some(&rel),
+        model_label: Some("ProteinMPNN"),
+        site_safety: EpistasisSiteSafetyContext::default(),
+    };
+    let constructs: Vec<String> = vec![
+        parent.iter().map(|r| r.to_char()).collect(),
+        query.iter().map(|r| r.to_char()).collect(),
+    ];
+    let batch = fx
+        .table
+        .evaluate_construct_batch_with_options(
+            &constructs,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&parent),
+                mpnn_context: Some(batch_ctx),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("batch");
+    let entry = batch
+        .entries
+        .iter()
+        .find(|e| e.construct_idx == 1)
+        .expect("L11D");
+    assert_eq!((entry.msa_delta_e, entry.epistatic_penalty), (None, None));
+    assert!(entry.composite_score.is_some_and(|s| s < -1.0));
+    assert_eq!(
+        entry.effect_class,
+        Some(MutationalEffectClass::Destabilizing3d)
+    );
+}
