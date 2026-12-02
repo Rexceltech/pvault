@@ -24,8 +24,8 @@ use pvault_query::service::colabfold::{
     hit_raw_accession_source, normalize_colabfold_template_id, split_colabfold_template_and_chain,
 };
 use pvault_query::service::structure3d::{
-    AssemblyPartnerSpeciesClass, MonomerAssemblyPreference,
-    chain_has_cross_species_assembly1_partner,
+    AssemblyPartnerSpeciesClass, MonomerAssemblyPreference, StructuralAccuracyTier,
+    TemplateCoverageTier, TemplateIdentityTier, chain_has_cross_species_assembly1_partner,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
@@ -36,18 +36,20 @@ use std::collections::{BTreeMap, BTreeSet};
 struct MonomerNoveltyRank {
     is_exact_solved: bool,
     is_solved: bool,
-    is_high_res: bool,
+    identity_tier: TemplateIdentityTier,
+    coverage_tier: TemplateCoverageTier,
+    accuracy_tier: StructuralAccuracyTier,
     partner_species_class: AssemblyPartnerSpeciesClass,
     orig_idx: usize,
 }
 
-/// Ranks eligible experimental monomer hits preferring exact (`>= 95%` ID, `>= 80%` cov)
-/// high-resolution (`<= 2.50 Å`) structures over lower-resolution (`> 2.50 Å`) exact duplicates
-/// and (under [`MonomerAssemblyPreference::PreferSameSpeciesOrMonomer`]) clean monomeric,
-/// homomeric, or same-species crystals ahead of cross-species heterologous complexes,
-/// while preserving upstream identity/coverage order among equivalent hits so Stage-5 novelty
-/// and Phase A/C 3D surface evaluation lock onto the same crystallographic authority
-/// (`INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+/// Ranks eligible experimental monomer hits in strict lockstep with Phase-A `TemplateRankKey`
+/// and Phase-B `MonomerNoveltyHitRankKey`, ordering by `(is_exact_solved, is_solved,
+/// identity_tier, coverage_tier, accuracy_tier, partner_species_class, orig_idx)` so
+/// [`MonomerAssemblyPreference::PreferSameSpeciesOrMonomer`] places clean monomeric, homomeric,
+/// or same-species crystals ahead of cross-species heterologous complexes strictly within the
+/// same `(identity_tier, coverage_tier, accuracy_tier)` equivalence class (`INV-PR1-TEMPLATE-AUTHORITY-1`,
+/// `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
 pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
     hits: &[P3dStructuralSearchHitDto],
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
@@ -73,10 +75,17 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
         }
         let is_exact_solved = hit.pct_id_1d >= 95 && hit.cov_query >= 80;
         let is_solved = hit.pct_id_1d >= 70 && hit.cov_query >= 80;
-        let is_high_res = is_exact_solved
-            && soa_opt
-                .and_then(|soa| cid_opt.and_then(|c| soa.resolution(c.get() as usize)))
-                .is_some_and(|r| r.hundredths() <= 250);
+        let accuracy_tier = match (soa_opt, cid_opt) {
+            (Some(soa), Some(cid)) => {
+                let idx = cid.get() as usize;
+                let is_exp = soa
+                    .source(idx)
+                    .is_some_and(pvault_core::types::StructureSource::is_experimental);
+                let res_hundredths = soa.resolution_hundredths_at(idx);
+                StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_hundredths).0
+            }
+            _ => StructuralAccuracyTier::OtherExperimental,
+        };
         let is_cross_species = monomer_pref
             == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
             && p3d_opt.is_some_and(|p3d| {
@@ -91,7 +100,9 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
         ranked.push(MonomerNoveltyRank {
             is_exact_solved,
             is_solved,
-            is_high_res,
+            identity_tier: TemplateIdentityTier::from_pct_id(hit.pct_id_1d),
+            coverage_tier: TemplateCoverageTier::from_pct(hit.cov_query),
+            accuracy_tier,
             partner_species_class,
             orig_idx,
         });
@@ -100,7 +111,9 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
         b.is_exact_solved
             .cmp(&a.is_exact_solved)
             .then_with(|| b.is_solved.cmp(&a.is_solved))
-            .then_with(|| b.is_high_res.cmp(&a.is_high_res))
+            .then_with(|| a.identity_tier.cmp(&b.identity_tier))
+            .then_with(|| a.coverage_tier.cmp(&b.coverage_tier))
+            .then_with(|| a.accuracy_tier.cmp(&b.accuracy_tier))
             .then_with(|| a.partner_species_class.cmp(&b.partner_species_class))
             .then_with(|| a.orig_idx.cmp(&b.orig_idx))
     });

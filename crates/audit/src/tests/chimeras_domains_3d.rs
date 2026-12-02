@@ -7052,6 +7052,7 @@ fn build_ki11a_lockstep_vault(
         ("9Q0C_A", 562u32, 178u16, 2u16, Some(eid_cross)),
         ("9Q0C_B", 1901, 178, 2, Some(eid_cross)),
         ("1XPB_A", 562, 190, 1, None),
+        ("3LOW_A", 562, 350, 1, None),
     ] {
         let mut prep = StructureVaultWriter::prepare_chain_input_with_license(
             P3dChainInput {
@@ -7197,5 +7198,120 @@ fn ki11a_monomer_phase_a_stage5_phase_c_lockstep_prefers_monomer_over_cross_spec
             .and_then(|s| s.template_accession.as_deref()),
         Some("1XPB_A"),
         "Phase-C primary 3D must stay locked on clean monomer 1XPB_A (no overwrite to 9Q0C_A)"
+    );
+}
+
+#[test]
+fn ki11a_stage5_monomer_novelty_rank_preserves_identity_coverage_and_resolution_tiers() {
+    const TEM1_LIKE: &str = concat!(
+        "HPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRVD",
+        "AGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGP"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_seq, p3d_reader, h) = build_ki11a_lockstep_vault(tmp.path(), TEM1_LIKE);
+    let svc = &h.service;
+    let pref =
+        pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer;
+
+    // 1. Identity-tier dominance: 90% ID / 95% cov / 1.80 A cross-species beats 75% ID / 95% cov monomer
+    //    AND preserves `AlreadySolved` classification in Stage-5 novelty.
+    let id_hits = vec![
+        stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (75, 95), (1, 114), 120),
+        stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (90, 95), (1, 114), 120),
+    ];
+    assert_eq!(
+        crate::multimer::rank_monomer_pdb_novelty_hit_indices(
+            &id_hits,
+            Some(p3d_reader.as_ref()),
+            None,
+            pref,
+            false,
+        ),
+        vec![1, 0],
+        "90% ID cross-species crystal must outrank 75% ID monomer"
+    );
+    let mut id_csr = ChainStructuralHitCsr::with_chain_capacity(1);
+    id_csr.push_chain_hits(id_hits);
+    let id_rep = run_core_audit_with_hits(svc, &format!(">TEM1\n{TEM1_LIKE}\n"), &id_csr);
+    assert_eq!(
+        id_rep.novelty_status,
+        ConstructNoveltyStatus::AlreadySolved,
+        "90% ID / 95% cov cross-species crystal must preserve AlreadySolved (never downgrade to HomologComplexKnown)"
+    );
+    assert_eq!(
+        id_rep
+            .shared_pdb_assemblies
+            .first()
+            .map(|a| a.pdb_id.as_str()),
+        Some("9Q0C")
+    );
+
+    // 2. Resolution-tier dominance: 90% ID / 95% cov / 1.78 A cross-species beats 90% ID / 95% cov / 3.50 A monomer.
+    let res_hits = vec![
+        stage5_hit(svc, "3LOW_A", "wwpdb", Some(3.50), (90, 95), (1, 114), 120),
+        stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (90, 95), (1, 114), 120),
+    ];
+    assert_eq!(
+        crate::multimer::rank_monomer_pdb_novelty_hit_indices(
+            &res_hits,
+            Some(p3d_reader.as_ref()),
+            None,
+            pref,
+            false,
+        ),
+        vec![1, 0],
+        "High-res 1.78 A cross-species crystal must outrank low-res 3.50 A monomer"
+    );
+
+    // 3. Coverage-tier dominance: FoldedCoreComplete (>= 70% cov) cross-species crystal beats
+    //    SubstantialDomain (50..70% cov) monomer at equal identity and resolution tier.
+    let cov_hits = vec![
+        stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (98, 60), (1, 72), 120),
+        stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (98, 75), (1, 90), 120),
+    ];
+    assert_eq!(
+        crate::multimer::rank_monomer_pdb_novelty_hit_indices(
+            &cov_hits,
+            Some(p3d_reader.as_ref()),
+            None,
+            pref,
+            false,
+        ),
+        vec![1, 0],
+        "FoldedCoreComplete (>= 70% cov) cross-species crystal must outrank SubstantialDomain (60% cov) monomer"
+    );
+
+    // 4. Non-solved tier dominance: 95% ID / 75% cov cross-species beats 42% ID / 40% cov monomer.
+    let nonsolved_hits = vec![
+        stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (42, 40), (1, 48), 120),
+        stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (95, 75), (1, 90), 120),
+    ];
+    assert_eq!(
+        crate::multimer::rank_monomer_pdb_novelty_hit_indices(
+            &nonsolved_hits,
+            Some(p3d_reader.as_ref()),
+            None,
+            pref,
+            false,
+        ),
+        vec![1, 0],
+        "Higher identity_tier cross-species non-solved hit must outrank lower identity_tier monomer"
+    );
+
+    // 5. Equal-tier preference: 99% ID / 98% cov / 1.90 A clean monomer beats 99% ID / 98% cov / 1.78 A cross-species.
+    let eq_hits = vec![
+        stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (99, 98), (1, 118), 120),
+        stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (99, 98), (1, 118), 120),
+    ];
+    assert_eq!(
+        crate::multimer::rank_monomer_pdb_novelty_hit_indices(
+            &eq_hits,
+            Some(p3d_reader.as_ref()),
+            None,
+            pref,
+            false,
+        ),
+        vec![1, 0],
+        "Equal-tier clean monomer must still beat cross-species crystal"
     );
 }
