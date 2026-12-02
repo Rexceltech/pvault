@@ -337,14 +337,14 @@ fn emit_small_molecule_ligand_diagnostic(
         && small_molecule.motif_1d_labels.is_empty()
     {
         format!(
-            "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {}. Pocket residues are protected from surface mutagenesis.",
+            "Unclassified 3D-observed bound ligand(s) in PDB template pocket: {}. Pocket residues are protected from surface mutagenesis.",
             small_molecule.pdb_holo_labels.join(", ")
         )
     } else if small_molecule.pdb_holo_labels.is_empty() {
         small_molecule.format_message(
-            "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket",
-            "3D-geometry-inferred small-molecule ligand candidate(s) without crystallographic holo verification",
-            "Sequence/annotation small-molecule ligand or enzyme hint(s) without 3D holo verification",
+            "Unclassified 3D-observed bound ligand(s) in PDB template pocket",
+            "3D-geometry-inferred ligand candidate(s) without crystallographic holo verification",
+            "Sequence/annotation ligand or enzyme hint(s) without 3D holo verification",
         )
     } else {
         let mut extras = Vec::new();
@@ -361,7 +361,7 @@ fn emit_small_molecule_ligand_diagnostic(
             ));
         }
         format!(
-            "3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound in template pocket: {} (pocket residues protected from surface mutagenesis); {}.",
+            "Unclassified 3D-observed bound ligand(s) in PDB template pocket: {} (pocket residues protected from surface mutagenesis); {}.",
             small_molecule.pdb_holo_labels.join(", "),
             extras.join("; ")
         )
@@ -375,7 +375,7 @@ fn emit_small_molecule_ligand_diagnostic(
         )
         .with_chain_ids(small_molecule.chain_ids.clone())
         .with_remediation(
-            "Reference only; non-cofactor small-molecule ligands, synthetic inhibitors, or sequence enzyme annotations do NOT require expression-media supplementation.",
+            "Verify whether unclassified bound PDB ligand(s) represent an exogenous inhibitor, substrate, covalent lipid, or specialized cofactor before deciding on expression-media supplementation.",
         ),
     );
 }

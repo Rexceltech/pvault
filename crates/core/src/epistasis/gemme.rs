@@ -21,7 +21,7 @@
 //! - `INV-GEMME-CANONICAL-EQ2-8-9`: Laine (2019) Eqs. 2–8 exact base-2 bit formulation with
 //!   trace-squared evolutionary distance `D_evol = sum T_JET^2 * I[s_c != q_c]`, length-homogeneous PR 4B
 //!   monotone right-censored `d_eff` ($\tau = 0.05 \cdot S_{\text{total}}, \alpha = 0.50$),
-//!   20-AA `PE_Epi`, 7-class `LW-I-7` `PE_Ind`, and Eq. 8 linear `0.40 / 0.60` combination.
+//!   20-AA `PE_Epi`, exact 20-AA Laplace-smoothed `PE_Ind`, and Eq. 8 linear `0.40 / 0.60` combination.
 //! - `INV-GEMME-VIRAL-ACTIVATION-10`: Decoupled activation `effective_neff >= 4.0 || n_unique >= 16`.
 //! - `INV-GEMME-STREAMING-20K-11`: Bounded `O(20 * L)` single-pass [`GemmeStreamingStats`]
 //!   accumulator scaling up to `20,000` rows with explicit [`GemmeSelfCopyPolicy`].
@@ -186,11 +186,11 @@ pub struct GemmeEpistasisResult {
 }
 
 /// Bounded `O(20 * L)` single-pass streaming accumulator for canonical Laine et al. (2019) Eqs. 2–8
-/// `PE_Ind` (`LW-I-7`) and `PE_Epi` (20-AA $D_{\text{evol}}$) up to [`MAX_GEMME_STREAMING_ROWS`]
-/// (`20,000`) rows (`INV-GEMME-STREAMING-20K-11`).
+/// `PE_Ind` (exact 20-AA Laplace-smoothed log-odds, `INV-T1-7`) and `PE_Epi` (20-AA $D_{\text{evol}}$)
+/// up to [`MAX_GEMME_STREAMING_ROWS`] (`20,000`) rows (`INV-GEMME-STREAMING-20K-11`).
 ///
-/// Exact memory footprint: `203 B/col` (`~61 KiB` at `L = 300`, `~203 KiB` at `L = 1,024`,
-/// `~812 KiB` worst-case at `L = 4,096`) with zero `N × L` matrix storage and exact `f32` precision.
+/// Exact memory footprint: `255 B/col` (`~76 KiB` at `L = 300`, `~255 KiB` at `L = 1,024`,
+/// `~1.02 MiB` worst-case at `L = 4,096`) with zero `N × L` matrix storage and exact `f32` precision.
 #[derive(Clone, Debug)]
 pub struct GemmeStreamingStats {
     c_len: usize,
@@ -205,7 +205,7 @@ pub struct GemmeStreamingStats {
     self_copy_policy: GemmeSelfCopyPolicy,
     skipped_one_self: bool,
     n_qualifying_rows: usize,
-    lw7_counts: Vec<[u32; LW7_CLASS_COUNT]>,
+    aa20_counts: Vec<[u32; 20]>,
     col_non_gap: Vec<u32>,
     min_dist_1: Vec<[f32; 20]>,
     min_dist_2: Vec<[f32; 20]>,
@@ -265,6 +265,14 @@ struct CompactUpgmaTree {
 /// Sentinel denoting a column outside a partial-domain homolog's aligned span under
 /// [`GemmeDistanceScope::AlignedDomainColumns`] (unobserved flanking domain, not an internal gap).
 const CONS_UNOBSERVED: u8 = 254;
+
+/// Hierarchical Empirical-Bayes weight for exact 20-AA log-odds blended into canonical
+/// Laine et al. (2019) Eq. 5 `LW-I-7` reduced-alphabet `PE_Ind` (`INV-T1-7`):
+/// `PE_Ind = (1 - λ) * log2((n_7(a)+1)/(n_7(q)+1)) + λ * log2((n_20(a)+1)/(n_20(q)+1))`.
+/// Preserves Laine (2019) `LW-I-7` physicochemical variance regularization on sparse and
+/// multi-mutant assays while guaranteeing strictly non-zero evolutionary penalties for
+/// unobserved intra-`CAST` substitutions (`S->A`, `C->S`) at conserved active/disulfide sites.
+const GEMME_PE_IND_AA20_WEIGHT: f32 = 0.125;
 
 /// Minimum trace weight floor applied strictly in Eq. 8 when multiplying `PE_Ind` / `PE_Epi`
 /// on covered hypervariable columns (`occ > 0`, `t_jet == 0`), matching Engelen (2009) leaf-level
@@ -326,14 +334,14 @@ impl GemmeStreamingStats {
             GemmeDistanceScope::FullQuery => n_active.div_ceil(4).max(1),
         };
 
-        let mut lw7_counts = vec![[0u32; LW7_CLASS_COUNT]; c_len];
+        let mut aa20_counts = vec![[0u32; 20]; c_len];
         let mut col_non_gap = vec![0u32; c_len];
         let mut min_dist_1 = vec![[f32::INFINITY; 20]; c_len];
         let mut min_dist_2 = vec![[f32::INFINITY; 20]; c_len];
         for &c_u16 in &active_cols {
             let c = usize::from(c_u16);
             let q_aa = usize::from(q_norm[c]);
-            lw7_counts[c][usize::from(LW7_CLASS_LUT[q_aa])] = 1;
+            aa20_counts[c][q_aa] = 1;
             col_non_gap[c] = 1;
             min_dist_1[c][q_aa] = 0.0;
             min_dist_2[c][q_aa] = 0.0;
@@ -352,7 +360,7 @@ impl GemmeStreamingStats {
             self_copy_policy,
             skipped_one_self: false,
             n_qualifying_rows: 0,
-            lw7_counts,
+            aa20_counts,
             col_non_gap,
             min_dist_1,
             min_dist_2,
@@ -417,8 +425,8 @@ impl GemmeStreamingStats {
             let c = usize::from(c_u16);
             let b = normalize_aa_byte(raw_row[c]);
             if b < FLAT_MSA_GAP_BYTE {
-                let cls = usize::from(LW7_CLASS_LUT[usize::from(b)]);
-                self.lw7_counts[c][cls] = self.lw7_counts[c][cls].saturating_add(1);
+                let aa_idx = usize::from(b);
+                self.aa20_counts[c][aa_idx] = self.aa20_counts[c][aa_idx].saturating_add(1);
                 self.col_non_gap[c] = self.col_non_gap[c].saturating_add(1);
             }
         }
@@ -524,15 +532,23 @@ impl GemmeStreamingStats {
             let c = usize::from(c_u16);
             let q_aa = usize::from(self.q_norm[c]);
             let t_c = self.t_jet[c].clamp(0.0, 1.0).max(GEMME_EQ8_TRACE_FLOOR);
-            let wt_lw7_laplace =
-                f64::from(self.lw7_counts[c][usize::from(LW7_CLASS_LUT[q_aa])]) + 1.0;
+            let mut lw7_counts = [0u32; LW7_CLASS_COUNT];
+            for (aa_idx, &cnt) in self.aa20_counts[c].iter().enumerate() {
+                let cls = usize::from(LW7_CLASS_LUT[aa_idx]);
+                lw7_counts[cls] = lw7_counts[cls].saturating_add(cnt);
+            }
+            let wt_lw7_laplace = f64::from(lw7_counts[usize::from(LW7_CLASS_LUT[q_aa])]) + 1.0;
+            let wt_aa20_laplace = f64::from(self.aa20_counts[c][q_aa]) + 1.0;
             for a in 0..20 {
                 if a == q_aa {
                     continue;
                 }
-                let mut_lw7_laplace =
-                    f64::from(self.lw7_counts[c][usize::from(LW7_CLASS_LUT[a])]) + 1.0;
-                let pe_ind = (mut_lw7_laplace / wt_lw7_laplace).log2() as f32;
+                let mut_lw7_laplace = f64::from(lw7_counts[usize::from(LW7_CLASS_LUT[a])]) + 1.0;
+                let mut_aa20_laplace = f64::from(self.aa20_counts[c][a]) + 1.0;
+                let pe_ind_lw7 = (mut_lw7_laplace / wt_lw7_laplace).log2() as f32;
+                let pe_ind_aa20 = (mut_aa20_laplace / wt_aa20_laplace).log2() as f32;
+                let pe_ind = (1.0 - GEMME_PE_IND_AA20_WEIGHT) * pe_ind_lw7
+                    + GEMME_PE_IND_AA20_WEIGHT * pe_ind_aa20;
                 let pe_epi = if has_epi {
                     let d_eff = eff_dist[c][a];
                     if d_eff.is_finite() {
@@ -2284,18 +2300,27 @@ mod tests {
         let res = stats.finish().expect("finish");
         let e_singleton = res.dms_delta_e_indep[0][Residue::G.as_usize()];
         let e_unobserved = res.dms_delta_e_indep[0][Residue::P.as_usize()];
-        let e_same_class = res.dms_delta_e_indep[0][Residue::S.as_usize()];
-        // Canonical Eq. 5 Laplace +1: PE_Ind(1) - PE_Ind(0) = log2((1+1)/(6+1)) - log2((0+1)/(6+1)) = 1.0 bit.
+        let e_intra_cast = res.dms_delta_e_indep[0][Residue::S.as_usize()];
+        // Hierarchical Eq. 5 Laplace +1 (`0.75 * LW-I-7 + 0.25 * 20-AA`, `INV-T1-7`):
+        // Because `G` and `P` are both distinct from WT `A` in both `LW-I-7` and `20-AA`,
+        // PE_Ind(1) - PE_Ind(0) = log2((1+1)/(6+1)) - log2((0+1)/(6+1)) = 1.0 bit identically!
         // Multiplied by w_indep (0.40) * t_c (1.0) => exact 0.40-bit separation!
         let expected_sep = GEMME_EQ8_INDEP_WEIGHT * 1.0_f32;
         assert!(
             ((e_singleton - e_unobserved) - expected_sep).abs() < 1e-6,
             "PE_Ind(1) - PE_Ind(0) must be exact 1.0 bit ({expected_sep} weighted), got singleton={e_singleton}, unobserved={e_unobserved}"
         );
-        assert_eq!(
-            e_same_class.to_bits(),
-            0.0_f32.to_bits(),
-            "same-LW7-class substitution S (CAST == A) must score exact 0.0, got {e_same_class}"
+        // Unobserved intra-CAST substitution A -> S at an invariant A column must carry a
+        // strictly negative 20-AA penalty (`0.25 * e_unobserved`, no LW-I-7 zero-collapsing)
+        // while staying milder than a cross-class non-conservative substitution `A -> P`.
+        let expected_intra_cast = GEMME_PE_IND_AA20_WEIGHT * e_unobserved;
+        assert!(
+            (e_intra_cast - expected_intra_cast).abs() < 1e-5,
+            "unobserved intra-CAST substitution S at invariant A col must equal {expected_intra_cast}, got {e_intra_cast}"
+        );
+        assert!(
+            e_intra_cast < -0.10 && e_intra_cast > e_unobserved,
+            "unobserved S must be strictly negative and milder than cross-class P: s={e_intra_cast}, p={e_unobserved}"
         );
     }
 }

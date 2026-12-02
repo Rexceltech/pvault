@@ -198,6 +198,11 @@ fn apply_builtin_c_term_fusion_to_cleavage_profile(
     cp.mature_pi = round_2dp(mature_titratable.isoelectric_point());
     cp.mature_charge_ph74 = round_2dp(mature_titratable.net_charge_at_ph_f64(7.40) as f32);
     cp.mature_a280_molar = compute_molar_extinction_280(&mature_comp, intent);
+    cp.mature_a280_molar_reduced =
+        pvault_core::biophysics::compute_optional_reduced_molar_extinction_280(
+            &mature_comp,
+            intent,
+        );
     cp.neo_n_terminus = mature_slice.first().map_or('-', |r| r.to_char());
     cp.nt_pyroglutamate_risk = (cp.cleavage_pos.is_some()
         && matches!(cp.neo_n_terminus, 'Q' | 'E'))
@@ -1597,6 +1602,8 @@ fn build_chain_evaluated_summary(parts: &ChainViabilityBuildParts<'_>) -> ChainE
     ChainEvaluatedSummary {
         chain_id,
         identical_to_chain_id: None,
+        seq_len: parts.input.expressed_chain.residues.len(),
+        has_homologous_cluster: parts.annotations.cluster_id.is_some(),
         biology: parts.biology,
         cleavage_mechanism: parts.cleavage_profile.n_cleavage_mechanism,
         primary_template_source,

@@ -3422,6 +3422,7 @@ fn test_mpnn_ensemble_scale_notin_equivalence_wt_zero_and_indel_preservation() {
         ref_to_mpnn_atom: &mapping,
         mpnn_ddg_nats: &mpnn,
         atom_reliability: None,
+        site_safety: EpistasisSiteSafetyContext::default(),
     });
     assert_eq!(wt_ens.delta_e_total, 0.0);
     assert_eq!(wt_ens.mpnn_3d_delta_e, Some(0.0));
@@ -3599,6 +3600,7 @@ fn rm145_wave2_r1_partial_3d_batch_preserves_unmodeled_pairwise_residual() {
         scale,
         atom_reliability: None,
         model_label: None,
+        site_safety: EpistasisSiteSafetyContext::default(),
     };
 
     let alt_ne = |r: Residue| {
@@ -3785,6 +3787,7 @@ fn rw3_batch_kras_panel_msa_and_msa_plus_mpnn_invariants() {
             },
             atom_reliability: None,
             model_label: None,
+            site_safety: EpistasisSiteSafetyContext::default(),
         });
         let lb = table
             .evaluate_construct_batch_with_options(
@@ -4393,6 +4396,7 @@ fn rm153_cross_surface_single_mutation_parity() {
         ref_to_mpnn_atom: &mapping,
         mpnn_ddg_nats: &mpnn,
         atom_reliability: Some(&rel),
+        site_safety: EpistasisSiteSafetyContext::default(),
     });
     let batch_ctx = BatchMpnnContext {
         scale,
@@ -4401,6 +4405,7 @@ fn rm153_cross_surface_single_mutation_parity() {
         ddg_log_odds: &mpnn,
         atom_reliability: Some(&rel),
         model_label: None,
+        site_safety: EpistasisSiteSafetyContext::default(),
     };
     let at_col: Vec<Option<Residue>> = query.iter().copied().map(Some).collect();
     let (b_ind, b_epi, _) = table.adjust_batch_scores_with_mpnn(
@@ -5001,6 +5006,7 @@ fn a3_c0_continuity_at_ddg_zero_msa_zero_and_pairwise_residual() {
             ref_to_mpnn_atom: &mapping,
             mpnn_ddg_nats: &mpnn,
             atom_reliability: Some(&rel),
+            site_safety: EpistasisSiteSafetyContext::default(),
         })
     };
     table.dms_delta_e_epistatic = vec![[0.0; 20]; n];
@@ -5169,6 +5175,7 @@ fn a3_cross_surface_four_way_parity_wt_eq_centroid() {
         ddg_log_odds: &fx.mpnn,
         atom_reliability: Some(&fx.rel),
         model_label: None,
+        site_safety: EpistasisSiteSafetyContext::default(),
     };
 
     // WT == centroid parity on BOTH ddg > 0 (pos0=6) and ddg < 0 (pos0=7).
@@ -5211,6 +5218,7 @@ fn a3_cross_surface_four_way_parity_wt_eq_centroid() {
             ref_to_mpnn_atom: &fx.mapping,
             mpnn_ddg_nats: &fx.mpnn,
             atom_reliability: Some(&fx.rel),
+            site_safety: EpistasisSiteSafetyContext::default(),
         });
         assert_eq!(
             fit_ens.delta_e_total,
@@ -5275,6 +5283,7 @@ fn a3_cross_surface_parent_anchored_parity_wt_ne_centroid() {
         ddg_log_odds: &mpnn_parent,
         atom_reliability: Some(&fx.rel),
         model_label: None,
+        site_safety: EpistasisSiteSafetyContext::default(),
     };
     let mut reversion_cand = parent_wt.clone();
     reversion_cand[8] = fx.centroid[8];
@@ -5429,6 +5438,7 @@ fn a3_dms_coupled_double_opposite_sign_matches_single_sum() {
         ddg_log_odds: &mpnn,
         atom_reliability: Some(&rel),
         model_label: None,
+        site_safety: EpistasisSiteSafetyContext::default(),
     };
 
     let rep = coupled_table
@@ -5970,6 +5980,7 @@ fn rm171_r1_auto_anchored_batch_drops_mismatched_ref_to_mpnn_atom_frame() -> any
         scale: build_a3_test_scale(64.0, 0.9, 1.0),
         atom_reliability: Some(&rel),
         model_label: Some("protein_mpnn_test"),
+        site_safety: EpistasisSiteSafetyContext::default(),
     };
     let anchor_seq = format!("GGGGGG{full_centroid}");
     let mut overhang_mut = anchor_seq.clone().into_bytes();
@@ -6801,4 +6812,175 @@ fn parent_anchored_alt_tag_replacing_met1_preserves_tag_peel_symmetry() {
         assert_eq!(row.top_defect.as_deref(), Some("WT"), "{dir}");
         assert!(row.unscored_positions.is_empty(), "{dir}");
     }
+}
+
+#[test]
+fn tier1_gemme_20aa_pe_ind_penalizes_ultraconserved_intra_cast_substitutions() {
+    // Regression for High #8 (TEM-1 S68A / C75S): 100%-conserved S or C columns must emit
+    // strictly negative independent `msa_delta_e` (`PE_Ind`) for intra-CAST substitutions
+    // (`S->A`, `C->S`), never `0.0`.
+    let centroid = parse_test_aa("MKTAYISKCQISFVKSHFSRQLEERLGLIEVQ");
+    let c_len = centroid.len();
+    let mut flat = Vec::with_capacity(24 * c_len);
+    for row_idx in 0..24usize {
+        for (c, &aa) in centroid.iter().enumerate() {
+            // Keep col 6 (S) and col 8 (C) 100% conserved; diversify other columns so GEMME activates.
+            let r = if c == 6 || c == 8 {
+                aa
+            } else if (row_idx + c) % 4 == 0 {
+                Residue::ALL[(aa.as_usize() + 1 + (row_idx % 5)) % 20]
+            } else {
+                aa
+            };
+            flat.push(r.as_u8());
+        }
+    }
+    let gemme = compute_gemme_epistasis_from_flat_msa_with_scope(
+        &centroid,
+        &flat,
+        24,
+        24.0,
+        GemmeDistanceScope::FullQuery,
+    )
+    .expect("GEMME activates");
+    let s_to_a_indep = gemme.dms_delta_e_indep[6][Residue::A.as_usize()];
+    let c_to_s_indep = gemme.dms_delta_e_indep[8][Residue::S.as_usize()];
+    assert!(
+        s_to_a_indep < -0.15,
+        "100%-conserved S->A must yield strictly negative hierarchical 20-AA PE_Ind, got {s_to_a_indep}"
+    );
+    assert!(
+        c_to_s_indep < -0.15,
+        "100%-conserved C->S must yield strictly negative hierarchical 20-AA PE_Ind, got {c_to_s_indep}"
+    );
+}
+
+#[test]
+fn tier1_cofactor_blind_apo_mpnn_veto_c0_continuous_and_monotone() {
+    let fx = build_a3_parity_fixture(12);
+    // C^0 continuity and monotonicity across ddg in [-0.5, +0.5] on cofactor-blind atom.
+    let base = fx
+        .scale
+        .site_fusion_baseline_with_safety(Some(fx.rel[6]), 0.85, true);
+    assert!(base.cofactor_blind_veto);
+    assert_eq!(base.msa_eff, 1.0);
+    let msa_i = -2.5_f32;
+    let msa_e = -0.8_f32;
+    let mut prev = f32::NEG_INFINITY;
+    for ddg in [-0.5_f32, -1e-4, 0.0, 1e-4, 0.5, 2.0] {
+        let t = fx
+            .scale
+            .asymmetric_terms_from_baseline(base, msa_i, msa_e, ddg);
+        let fused = t.msa_eff_indep * msa_i
+            + t.msa_eff_epi * msa_e
+            + t.w_eff * (fx.scale.alpha * t.ddg_eff);
+        assert!(
+            fused >= prev - 1e-6,
+            "Monotonicity violated at ddg={ddg}: {fused} < {prev}"
+        );
+        if ddg >= 0.0 {
+            assert_eq!(t.ddg_eff, 0.0, "Positive apo-MPNN credit must be clamped");
+            assert!(
+                (fused - (msa_i + msa_e)).abs() < 1e-5,
+                "Positive apo-MPNN at masked metal/disulfide site must equal pure MSA score"
+            );
+        }
+        prev = fused;
+    }
+    let f_neg = {
+        let t = fx
+            .scale
+            .asymmetric_terms_from_baseline(base, msa_i, msa_e, -1e-4);
+        t.msa_eff_indep * msa_i + t.msa_eff_epi * msa_e + t.w_eff * (fx.scale.alpha * t.ddg_eff)
+    };
+    let f_zero = {
+        let t = fx
+            .scale
+            .asymmetric_terms_from_baseline(base, msa_i, msa_e, 0.0);
+        t.msa_eff_indep * msa_i + t.msa_eff_epi * msa_e + t.w_eff * (fx.scale.alpha * t.ddg_eff)
+    };
+    assert!(
+        (f_zero - f_neg).abs() < 1e-3,
+        "Cofactor-blind veto must be C^0-continuous at ddg=0: f(-1e-4)={f_neg}, f(0)={f_zero}"
+    );
+}
+
+#[test]
+fn tier1_oxidizing_dms_redox_cys_warning_and_metal_site_token() {
+    let fx = build_a3_parity_fixture(12);
+    let mut blind_mask = vec![false; 12];
+    blind_mask[6] = true;
+    let safety = EpistasisSiteSafetyContext {
+        cofactor_blind_mpnn_atom_mask: Some(&blind_mask),
+        redox_regime: CompartmentRedoxRegime::OxidizingDisulfide,
+    };
+
+    // OxidizingDisulfide DMS flags unpaired `-> Cys` across MsaOnly and Mpnn3dOnly
+    // while keeping raw mpnn_3d_delta_e transparent and clamping positive apo-MPNN boost on pos 7 (idx 6).
+    let dms_msa = fx
+        .table
+        .scan_windowed_dms_with_safety(
+            Some(&fx.centroid),
+            7,
+            7,
+            20,
+            WindowedDmsScanOptions {
+                redox_regime: CompartmentRedoxRegime::OxidizingDisulfide,
+                ..WindowedDmsScanOptions::default()
+            },
+        )
+        .expect("msa-only oxidizing dms");
+    assert!(dms_msa.oxidizing_redox_cys_note.is_some());
+    assert!(
+        dms_msa
+            .top_single_mutants
+            .iter()
+            .any(|e| e.mut_aa == 'C' && e.redox_cys_warning)
+    );
+    assert!(
+        dms_msa
+            .top_single_mutants
+            .iter()
+            .filter(|e| e.mut_aa != 'C')
+            .all(|e| !e.redox_cys_warning)
+    );
+
+    let dms_3d = scan_windowed_dms_mpnn_3d_only_with_safety(
+        &fx.centroid,
+        &fx.mapping,
+        &fx.mpnn,
+        (7, 7, 20),
+        None,
+        safety,
+    )
+    .expect("mpnn3d oxidizing + cofactor-blind dms");
+    let w_3d = dms_3d
+        .top_single_mutants
+        .iter()
+        .find(|e| e.mut_aa == 'W')
+        .expect("W entry");
+    assert_eq!(
+        w_3d.composite_score, 0.0,
+        "Positive apo-MPNN clamped in 3d-only"
+    );
+    assert!(
+        w_3d.mpnn_3d_delta_e.is_some_and(|v| v > 1.0),
+        "Raw mpnn_3d_delta_e telemetry stays transparent"
+    );
+    assert!(dms_3d.oxidizing_redox_cys_note.is_some());
+
+    // 3. Site1dFlags::METAL_LIGAND renders "metal" token in site context string.
+    let mut track = PerResidue3dSiteTrack::empty(4);
+    track.entries[2].flags = Site1dFlags::EMPTY.union(Site1dFlags::METAL_LIGAND);
+    let site_str = format_bounded_site_context(
+        &track,
+        &[ConstructMutationEvent::Sub {
+            pos1: ConstructPos1::new(3).expect("pos3"),
+        }],
+    )
+    .expect("site string");
+    assert!(
+        site_str.contains("metal"),
+        "Expected 'metal' token in site context, got {site_str:?}"
+    );
 }

@@ -5,9 +5,9 @@
 
 use super::indel_3d::{Indel3dAtomSite, Indel3dContext, IndelSsClass};
 use super::mpnn_ensemble::{
-    BatchMpnnContext, Mpnn3dOnlyOptions, MpnnEnsembleScale, MsaFusionContext, OptionalUnitQ8,
-    SiteFusionReliability, evaluate_mpnn_3d_only_batch_with_3d_options,
-    evaluate_mpnn_3d_only_construct_with_options,
+    BatchMpnnContext, EpistasisSiteSafetyContext, Mpnn3dOnlyOptions, MpnnEnsembleScale,
+    MsaFusionContext, OptionalUnitQ8, SiteFusionReliability,
+    evaluate_mpnn_3d_only_batch_with_3d_options, evaluate_mpnn_3d_only_construct_with_options,
 };
 use super::site_context::{
     BatchVariantStatus, ConstructMutationEvent, MAX_SITE_CTX_BYTES, MAX_SITE_CTX_SITES,
@@ -538,6 +538,7 @@ fn check_msa_case(case: MsaCase) -> Result<(), TestCaseError> {
         },
         atom_reliability: None,
         model_label: Some("proptest_mpnn"),
+        site_safety: EpistasisSiteSafetyContext::default(),
     });
     let site_track = make_dense_site_track(parent_res.len());
 

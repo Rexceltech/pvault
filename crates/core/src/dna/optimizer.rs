@@ -201,6 +201,9 @@ pub struct DnaQcMetricsDto {
     pub five_prime_hairpin_stem_bp: u8,
     /// `true` iff all Twist/IDT synthesis & host regulatory constraints are satisfied cleanly.
     pub twist_idt_ready: bool,
+    /// Canonical list of restriction enzyme names / ACGT motifs screened for `restriction_hits`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screened_enzymes: Vec<String>,
 }
 
 /// Structured glass-box annotation for a single steered/mutated/hazardous codon position.
@@ -900,6 +903,8 @@ pub fn evaluate_dna_qc(
         && min_window_gc_pct >= 25.0
         && max_window_gc_pct <= 65.0;
 
+    let screened_enzymes: Vec<String> = enzymes.iter().map(|spec| spec.name.clone()).collect();
+
     DnaQcMetricsDto {
         cai: (cai * 1000.0).round() / 1000.0,
         gc_pct: (gc_pct * 10.0).round() / 10.0,
@@ -912,6 +917,7 @@ pub fn evaluate_dna_qc(
         direct_repeat_hits,
         five_prime_hairpin_stem_bp,
         twist_idt_ready,
+        screened_enzymes,
     }
 }
 

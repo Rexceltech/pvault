@@ -422,14 +422,42 @@ pub fn evaluate_signal_peptide_hmm_codes(
     eval_hmm_prefix_codes(&codes[..lim])
 }
 
+const POLY_ALA_SP_GUARD_MIN_RUN: u8 = 6;
+/// Maximum bulky hydrophobic residue count (`{F, I, L, M, V, W}`) inside `codes[1..cleave_pos1]`
+/// below which a `>= 6`-Ala run is rejected as a non-SRP low-complexity poly-Ala tract (`0 / 2,604`
+/// false negatives on `DeepTMHMM` Sec/SPI positives; blocks GPX1 cleavage candidates through pos 28;
+/// `INV-T1-9`).
+const POLY_ALA_SP_GUARD_MAX_BULKY_HYDROPHOBIC: u8 = 4;
+/// Bitmask over 5-bit `Residue` codes for bulky hydrophobic aliphatic/aromatic sidechains
+/// (`{F, I, L, M, V, W}`) required in genuine Sec/SPI h-regions (von Heijne, 1985; `INV-T1-9`).
+const POLY_ALA_BULKY_HYDROPHOBIC_MASK: u32 = (1u32 << crate::types::Residue::F.as_u8())
+    | (1u32 << crate::types::Residue::I.as_u8())
+    | (1u32 << crate::types::Residue::L.as_u8())
+    | (1u32 << crate::types::Residue::M.as_u8())
+    | (1u32 << crate::types::Residue::V.as_u8())
+    | (1u32 << crate::types::Residue::W.as_u8());
+
 fn eval_hmm_prefix_codes(codes: &[u8]) -> SignalPeptideHmmPosterior {
     let lim = codes.len();
     let mut sp = SpBranchState::new();
     let mut tm1 = Tm1BranchState::new();
     let mut site_mass = [0.0_f64; SIGNALP_HMM_MAX_CLEAVAGE_POS + 1];
+    let mut cur_ala_run: u8 = 0;
+    let mut max_ala_run: u8 = 0;
+    let mut bulky_hydrophobic_count: u8 = 0;
 
     for t in 1..lim {
         let cd = usize::from(codes[t] & 0x1F);
+        if cd == usize::from(crate::types::Residue::A.as_u8()) {
+            cur_ala_run = cur_ala_run.saturating_add(1);
+            max_ala_run = max_ala_run.max(cur_ala_run);
+        } else {
+            cur_ala_run = 0;
+        }
+        if ((POLY_ALA_BULKY_HYDROPHOBIC_MASK >> cd) & 1) != 0 {
+            bulky_hydrophobic_count = bulky_hydrophobic_count.saturating_add(1);
+        }
+
         let c_m1 = sp.step(t, cd);
         tm1.step(t, cd);
 
@@ -437,6 +465,12 @@ fn eval_hmm_prefix_codes(codes: &[u8]) -> SignalPeptideHmmPosterior {
         if (SIGNALP_HMM_MIN_CLEAVAGE_POS..=SIGNALP_HMM_MAX_CLEAVAGE_POS).contains(&cleave_pos1)
             && t + 2 < lim
         {
+            if max_ala_run >= POLY_ALA_SP_GUARD_MIN_RUN
+                && bulky_hydrophobic_count <= POLY_ALA_SP_GUARD_MAX_BULKY_HYDROPHOBIC
+            {
+                site_mass[cleave_pos1] = 0.0;
+                continue;
+            }
             let p1 = usize::from(codes[t + 1] & 0x1F);
             let p2 = usize::from(codes[t + 2] & 0x1F);
             let mut mass = c_m1
@@ -930,6 +964,38 @@ mod tests {
         assert!(
             serde_json::from_str::<SignalPeptideHmmPosterior>(&short_cdf).is_err(),
             "short cleavage_cdf_prefix tuple must fail deserialization"
+        );
+    }
+
+    #[test]
+    fn gpx1_poly_ala_guard_suppresses_cytosolic_fp_without_hurting_true_sp() {
+        // Human GPX1 (P07203): cytosolic selenoprotein with N-terminal poly-Ala tract (`A7`)
+        // and only 1 bulky hydrophobic residue (`L6`) before cleavage candidate 15 (`INV-T1-6`).
+        let gpx1 = "MCAARLAAAAAAAQSVYAFSARPLAGGEPVSLGSLRGKVLLIENVASLUGTTVRDYTQMNELQRRLGPRGLVVLGFPCNQFGHQENAKNEEILNSLKYVRPGGGFEPNFMLFEKCEVNGAGAHPLFAFLREALPAPSDDATALMTDPKLITWSPVCRNDVAWNFEKFLVGPDGVPLRRYSRRFQTIDIEPDIEALLSQGPSCA";
+        let gpx1_res: Vec<Residue> = gpx1.bytes().filter_map(Residue::from_ascii).collect();
+        let post_gpx1 = evaluate_signal_peptide_hmm(PolypeptideSlice::full_length(&gpx1_res));
+        assert!(
+            post_gpx1.p_sp < 0.15,
+            "GPX1 N-terminal poly-Ala leader must not trigger Sec/SPI FP, got p_sp={}",
+            post_gpx1.p_sp
+        );
+        // Initiator-Met invariance: stripping M1 must still guard the poly-Ala leader identically.
+        let post_gpx1_no_m1 =
+            evaluate_signal_peptide_hmm(PolypeptideSlice::full_length(&gpx1_res[1..]));
+        assert!(
+            post_gpx1_no_m1.p_sp < 0.15,
+            "GPX1 without initiator Met1 must still suppress poly-Ala FP, got p_sp={}",
+            post_gpx1_no_m1.p_sp
+        );
+
+        // True Sec/SPI signal peptide (TEM-1 beta-lactamase, P62593): rich bulky hydrophobic h-core.
+        let tem1 = "MSIQHFRVALIPFFAAFCLPVFAHPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRVDAGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGPKELTAFLHNMGDHVTRLDRWEPELNEAIPNDERDTTMPAAMATTLRKLLTGELLTLASRQQLIDWMEADKVAGPLLRSALPAGWFIADKSGAGERGSRGIIAALGPDGKPSRIVVIYTTGSQATMDERNRQIAEIGASLIKHW";
+        let tem1_res: Vec<Residue> = tem1.bytes().filter_map(Residue::from_ascii).collect();
+        let post_tem1 = evaluate_signal_peptide_hmm(PolypeptideSlice::full_length(&tem1_res));
+        assert!(
+            post_tem1.p_sp >= 0.85,
+            "Canonical TEM-1 Sec/SPI signal peptide must remain high-confidence, got p_sp={}",
+            post_tem1.p_sp
         );
     }
 }

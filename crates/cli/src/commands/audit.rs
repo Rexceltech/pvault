@@ -131,16 +131,22 @@ pub(super) fn build_cli_audit_report_and_json(
         None => None,
     };
     let explicit_cid = resolve_cli_audit_explicit_cluster(args, &service)?;
+    let parent_opt = args
+        .parent
+        .as_deref()
+        .map(pvault_core::epistasis::trim_bom_and_whitespace)
+        .filter(|s| !s.is_empty());
     // SYN-5: Fail fast only when NO target argument was supplied; explicit empty/whitespace
     // `--construct-seq ""` or `--fasta <empty>` flows into `audit_construct` to emit canonical
     // structured JSON (`status: "error"`, `EMPTY_SEQUENCE`).
     anyhow::ensure!(
         explicit_cid.is_some()
             || raw_fasta_or_seq.is_some()
+            || parent_opt.is_some()
             || batch_seqs.is_some()
             || mutations.is_some()
             || dms_span.is_some(),
-        "Provide --cluster-id, --family, --construct-seq, --fasta, --batch-fasta, or --mutations"
+        "Provide --cluster-id, --family, --construct-seq, --fasta, --parent, --batch-fasta, --mutations, or --dms-window"
     );
     let effective_fasta = raw_fasta_or_seq.as_deref().unwrap_or("");
 
@@ -156,11 +162,6 @@ pub(super) fn build_cli_audit_report_and_json(
         batch_seqs.is_some() || mutations.is_some() || dms_span.is_some(),
         explicit_cid.is_some(),
     );
-    let parent_opt = args
-        .parent
-        .as_deref()
-        .map(pvault_core::epistasis::trim_bom_and_whitespace)
-        .filter(|s| !s.is_empty());
     let include_epistasis = pvault_audit::ConstructAuditDefaults::resolve_include_epistasis(
         pvault_audit::EpistasisResolutionInput {
             explicit_include_epistasis: args.include_epistasis,

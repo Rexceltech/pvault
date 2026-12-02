@@ -2336,3 +2336,37 @@ fn pr2_rw8_cleavage_mechanism_sp1_blocked_tev_and_crop_rebase() {
         })
     );
 }
+
+#[test]
+fn cleavage_mature_profile_emits_reduced_a280_only_when_oxidized_differs() {
+    // Secreted mature cargo with >= 2 Cys -> oxidized A280 includes +125 * (n_cys/2),
+    // so mature_a280_molar_reduced is Some(reduced) < mature_a280_molar.
+    let cys_rich = parse_seq("MAWYGCKLMDCPQRSTVWY");
+    let comp_cys = AaComposition::from_residues(&cys_rich);
+    let red = compute_molar_extinction_280(&comp_cys, ConstructCompartmentIntent::Cytosolic);
+    let ox = compute_molar_extinction_280(&comp_cys, ConstructCompartmentIntent::Secreted);
+    let red_sec = compute_optional_reduced_molar_extinction_280(
+        &comp_cys,
+        ConstructCompartmentIntent::Secreted,
+    );
+    assert_eq!(red_sec, Some(red));
+    assert!(ox > red);
+    // Cytosolic intent already reports reduced A280 in mature_a280_molar -> None.
+    assert_eq!(
+        compute_optional_reduced_molar_extinction_280(
+            &comp_cys,
+            ConstructCompartmentIntent::Cytosolic
+        ),
+        None
+    );
+    // Single-Cys secreted cargo has identical oxidized and reduced A280 -> None.
+    let one_cys = parse_seq("MAWYGCKLMDPQRSTVWY");
+    let comp_one = AaComposition::from_residues(&one_cys);
+    assert_eq!(
+        compute_optional_reduced_molar_extinction_280(
+            &comp_one,
+            ConstructCompartmentIntent::Secreted
+        ),
+        None
+    );
+}

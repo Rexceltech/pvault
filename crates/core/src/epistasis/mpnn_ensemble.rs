@@ -1146,22 +1146,78 @@ pub(super) fn compute_pairwise_residual_adjust(
     -mean_mapped_w * mapped_pair_frac * pairwise_residual
 }
 
-/// Stack-`Copy` per-column baseline coefficients hoisted once per cluster column (`16 B`,
-/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`).
+/// Closed 1-byte compartment disulfide redox regime (`size_of == 1`, `Option == 1`, `INV-T1-8`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CompartmentRedoxRegime {
+    /// Reducing cytosolic / intracellular environment; unpaired `-> Cys` substitutions do not carry
+    /// an oxidizing disulfide-scrambling warning.
+    #[default]
+    ReducingCytosol = 1,
+    /// Oxidizing secretory / periplasmic or verified 3D disulfide-bonded fold; introducing a new
+    /// unpaired `Cys` (`wt_aa != C && mut_aa == C`) sets `redox_cys_warning = true` on DMS entries
+    /// without altering raw biophysical scores.
+    OxidizingDisulfide = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<CompartmentRedoxRegime>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CompartmentRedoxRegime>>() == 1);
+
+impl CompartmentRedoxRegime {
+    #[inline]
+    #[must_use]
+    pub const fn flags_unpaired_cys(self, wt_aa: Residue, mut_aa: Residue) -> bool {
+        matches!(self, Self::OxidizingDisulfide)
+            && !matches!(wt_aa, Residue::C)
+            && matches!(mut_aa, Residue::C)
+    }
+}
+
+/// Cohesive borrowed site-safety context threaded across `audit -> epistasis` (`INV-T1-8`):
+/// - `cofactor_blind_mpnn_atom_mask`: `true` on every verified 3D metal-coordinating residue or
+///   verified 3D disulfide-bridged cysteine atom, activating the globally $C^0$-continuous,
+///   monotonically non-decreasing cofactor-blind apo-`ProteinMPNN` veto (`msa_eff = 1.0`,
+///   clash-only `ddg.min(0.0)`).
+/// - `redox_regime`: flags unpaired `-> Cys` substitutions under oxidizing/disulfide folds in DMS.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct EpistasisSiteSafetyContext<'a> {
+    pub cofactor_blind_mpnn_atom_mask: Option<&'a [bool]>,
+    pub redox_regime: CompartmentRedoxRegime,
+}
+
+impl EpistasisSiteSafetyContext<'_> {
+    #[inline]
+    #[must_use]
+    pub fn is_cofactor_blind_atom(self, atom_idx: usize) -> bool {
+        self.cofactor_blind_mpnn_atom_mask
+            .and_then(|mask| mask.get(atom_idx).copied())
+            .unwrap_or(false)
+    }
+}
+
+/// Canonical advisory prose emitted on `WindowedDmsReport::oxidizing_redox_cys_note` when at least
+/// one reported DMS single or double mutant introduces an unpaired `Cys` under
+/// [`CompartmentRedoxRegime::OxidizingDisulfide`].
+pub const OXIDIZING_DMS_REDOX_CYS_NOTE: &str = "One or more top-ranked DMS substitutions introduce an unpaired Cysteine (-> Cys) in an oxidizing/disulfide-bonded compartment (`redox_cys_warning = true`), risking non-native disulfide scrambling and aggregation; raw physics scores are preserved unpenalized.";
+
+/// Stack-`Copy` per-column baseline coefficients hoisted once per cluster column (`20 B`,
+/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`, `INV-T1-8`).
 ///
 /// Captures the symmetric `RSALOR + ESCOTT` fusion weights (`msa_eff`, `w_mpnn`), `RSALOR`
-/// solvent-accessibility retention (`rsalor_rho`), and depth-weighted effective site conservation
-/// (`c_eff`) so batch and windowed DMS loops evaluate `A3` asymmetric positive-`ddg` fusion with
-/// zero per-variant `exp()` or `burial_fraction()` recomputation.
+/// solvent-accessibility retention (`rsalor_rho`), depth-weighted effective site conservation
+/// (`c_eff`), and optional cofactor-blind apo-MPNN veto flag so batch and windowed DMS loops
+/// evaluate `A3` asymmetric positive-`ddg` fusion with zero per-variant `exp()` or
+/// `burial_fraction()` recomputation.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SiteFusionBaseline {
     pub msa_eff: f32,
     pub w_mpnn: f32,
     pub rsalor_rho: f32,
     pub c_eff: f32,
+    pub cofactor_blind_veto: bool,
 }
 
-const _: () = assert!(core::mem::size_of::<SiteFusionBaseline>() == 16);
+const _: () = assert!(core::mem::size_of::<SiteFusionBaseline>() == 20);
 
 /// Stack-`Copy` per-substitution `A3` asymmetric stability–function fusion terms (`20 B`,
 /// `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`; Shoichet et al. 1995; Tokuriki & Tawfik 2009).
@@ -1450,7 +1506,24 @@ impl MpnnEnsembleScale {
         site: Option<SiteFusionReliability>,
         col_conservation: f32,
     ) -> SiteFusionBaseline {
-        if let Some(s) = site {
+        self.site_fusion_baseline_with_safety(site, col_conservation, false)
+    }
+
+    /// Evaluates [`SiteFusionBaseline`] with explicit cofactor-blind apo-MPNN veto gating
+    /// (`INV-T1-8`): when `cofactor_blind_veto == true` (verified 3D metal-coordinating or
+    /// disulfide-bridged site), pins `msa_eff = 1.0` and `rsalor_rho = 1.0` unconditionally
+    /// across all `ddg` so evolutionary conservation is never diluted while steric-clash-only
+    /// MPNN damping (`ddg <= 0.0`) remains globally $C^0$-continuous and monotonically
+    /// non-decreasing at `ddg = 0`.
+    #[inline]
+    #[must_use]
+    pub fn site_fusion_baseline_with_safety(
+        self,
+        site: Option<SiteFusionReliability>,
+        col_conservation: f32,
+        cofactor_blind_veto: bool,
+    ) -> SiteFusionBaseline {
+        let mut base = if let Some(s) = site {
             let w_mpnn =
                 adaptive_mpnn_weight_with_conservation(self.msa_context, s, col_conservation);
             let rsalor_rho = s.rsalor_msa_scale(self.msa_context, col_conservation);
@@ -1460,6 +1533,7 @@ impl MpnnEnsembleScale {
                 w_mpnn,
                 rsalor_rho,
                 c_eff,
+                cofactor_blind_veto: false,
             }
         } else {
             let w_mpnn = adaptive_mpnn_weight(self.msa_context, SiteFusionReliability::NEUTRAL);
@@ -1470,8 +1544,15 @@ impl MpnnEnsembleScale {
                 w_mpnn,
                 rsalor_rho: 1.0,
                 c_eff,
+                cofactor_blind_veto: false,
             }
+        };
+        if cofactor_blind_veto {
+            base.msa_eff = 1.0;
+            base.rsalor_rho = 1.0;
+            base.cofactor_blind_veto = true;
         }
+        base
     }
 
     /// Evaluates the effective `(msa_eff, w_mpnn)` fusion coefficients for `site` and normalized
@@ -1514,6 +1595,24 @@ impl MpnnEnsembleScale {
         msa_epi: f32,
         ddg: f32,
     ) -> AsymmetricFusionTerms {
+        if base.cofactor_blind_veto {
+            if !ddg.is_finite() || ddg <= 0.0 {
+                return AsymmetricFusionTerms {
+                    msa_eff_indep: 1.0,
+                    msa_eff_epi: 1.0,
+                    msa_eff_rebal: 1.0,
+                    w_eff: base.w_mpnn,
+                    ddg_eff: ddg,
+                };
+            }
+            return AsymmetricFusionTerms {
+                msa_eff_indep: 1.0,
+                msa_eff_epi: 1.0,
+                msa_eff_rebal: 1.0,
+                w_eff: 0.0,
+                ddg_eff: 0.0,
+            };
+        }
         if !ddg.is_finite() || ddg <= 0.0 {
             return AsymmetricFusionTerms {
                 msa_eff_indep: base.msa_eff,
@@ -1612,6 +1711,19 @@ impl MpnnEnsembleScale {
         ddg_nats: f32,
         site: Option<SiteFusionReliability>,
     ) -> Option<f32> {
+        self.combine_3d_only_overhang_site_with_safety(ddg_nats, site, false)
+    }
+
+    /// Canonical SSOT 3D-only overhang site scorer with explicit cofactor-blind apo-MPNN positive-
+    /// credit clamp (`ddg_nats.min(0.0)` when `cofactor_blind_veto == true`, `INV-T1-8`).
+    #[inline]
+    #[must_use]
+    pub fn combine_3d_only_overhang_site_with_safety(
+        self,
+        ddg_nats: f32,
+        site: Option<SiteFusionReliability>,
+        cofactor_blind_veto: bool,
+    ) -> Option<f32> {
         if !ddg_nats.is_finite() {
             return None;
         }
@@ -1622,7 +1734,12 @@ impl MpnnEnsembleScale {
         if !w.is_finite() || w <= 0.0 {
             return None;
         }
-        let contrib = w * self.alpha * ddg_nats;
+        let eff_ddg = if cofactor_blind_veto {
+            ddg_nats.min(0.0)
+        } else {
+            ddg_nats
+        };
+        let contrib = w * self.alpha * eff_ddg;
         contrib.is_finite().then_some(contrib)
     }
 
@@ -1766,10 +1883,12 @@ pub struct BatchMpnnContext<'a> {
     pub atom_reliability: Option<&'a [SiteFusionReliability]>,
     /// Optional provenance label for `BatchLeaderboardMeta::mpnn_model`.
     pub model_label: Option<&'a str>,
+    /// Site safety context (verified 3D metal/disulfide apo-MPNN veto mask + compartment redox regime).
+    pub site_safety: EpistasisSiteSafetyContext<'a>,
 }
 
 /// Cohesive borrowed inputs for [`apply_msa_plus_mpnn_to_construct_fitness`]
-/// (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
+/// (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-T1-8`).
 #[derive(Copy, Clone, Debug)]
 pub struct MsaMpnnConstructInput<'a> {
     pub table: &'a HoistedClusterEpistasisTable,
@@ -1781,6 +1900,7 @@ pub struct MsaMpnnConstructInput<'a> {
     pub ref_to_mpnn_atom: &'a [Option<usize>],
     pub mpnn_ddg_nats: &'a [[f32; 20]],
     pub atom_reliability: Option<&'a [SiteFusionReliability]>,
+    pub site_safety: EpistasisSiteSafetyContext<'a>,
 }
 
 #[derive(Default)]
@@ -1822,7 +1942,12 @@ impl MsaMpnnSiteAccum {
                 let site_rel = inp
                     .atom_reliability
                     .and_then(|rel| rel.get(atom_idx).copied());
-                if let Some(contrib) = inp.scale.combine_3d_only_overhang_site(ddg, site_rel) {
+                let cofactor_blind = inp.site_safety.is_cofactor_blind_atom(atom_idx);
+                if let Some(contrib) = inp.scale.combine_3d_only_overhang_site_with_safety(
+                    ddg,
+                    site_rel,
+                    cofactor_blind,
+                ) {
                     self.indep_adjust += contrib;
                     self.raw_mpnn_nats += ddg;
                     if let Ok(pos1) = u16::try_from(q_pos0.as_usize().saturating_add(1)) {
@@ -1847,7 +1972,10 @@ impl MsaMpnnSiteAccum {
                 .atom_reliability
                 .and_then(|rel| rel.get(atom_idx).copied());
             let col_cons = inp.table.column_conservation(col_idx);
-            let base = inp.scale.site_fusion_baseline(site_rel, col_cons);
+            let cofactor_blind = inp.site_safety.is_cofactor_blind_atom(atom_idx);
+            let base =
+                inp.scale
+                    .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind);
             let terms = inp
                 .scale
                 .asymmetric_terms_from_baseline(base, site_indep, site_epi, ddg);
@@ -1956,6 +2084,7 @@ pub struct Mpnn3dOnlyOptions<'a> {
     pub expressed_parent_residues: Option<&'a [Residue]>,
     pub model_label: Option<&'a str>,
     pub invalid_entry_indices: &'a [usize],
+    pub site_safety: EpistasisSiteSafetyContext<'a>,
 }
 
 /// Evaluates `query_residues` directly against `ref_residues` using pure Dutton (2024)
@@ -2048,12 +2177,13 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
             buried_core_atom_mask: opts.buried_core_atom_mask,
             indel_3d_sites: opts.indel_3d_sites,
             atom_reliability: opts.atom_reliability,
+            site_safety: opts.site_safety,
             exempt_initiator_met: false,
             parent_folded_core_span: opts.parent_folded_core_span,
             pos_offset0: 0,
         },
     );
-    let delta_e_indep = mpnn_nats_to_bits(scored.raw_mpnn_nats) + scored.indel_bits;
+    let delta_e_indep = mpnn_nats_to_bits(scored.scored_mpnn_nats) + scored.indel_bits;
     let delta_e_total = delta_e_indep;
     Mpnn3dSingleConstructResult {
         summary: ConstructFitnessSummary {
@@ -2095,6 +2225,7 @@ struct Mpnn3dScoringContext<'a> {
     buried_core_atom_mask: Option<&'a [bool]>,
     indel_3d_sites: Option<&'a [Indel3dAtomSite]>,
     atom_reliability: Option<&'a [SiteFusionReliability]>,
+    site_safety: EpistasisSiteSafetyContext<'a>,
     exempt_initiator_met: bool,
     parent_folded_core_span: Option<(usize, usize)>,
     /// 0-based N-terminal offset of `ref_residues` inside the expressed parent construct
@@ -2114,6 +2245,7 @@ impl Mpnn3dScoringContext<'_> {
 
 struct Mpnn3dCandidateScore {
     raw_mpnn_nats: f32,
+    scored_mpnn_nats: f32,
     mpnn_nats_finite: bool,
     indel_bits: f32,
     scored_sites: u16,
@@ -2315,6 +2447,7 @@ fn score_mpnn_internal_gap(
 #[derive(Default)]
 struct Mpnn3dSubAccum {
     raw_mpnn_nats: f32,
+    scored_mpnn_nats: f32,
     mpnn_nats_finite: bool,
     worst_buried_core_site_bits: Option<f32>,
     worst_sub: Option<(f32, String)>,
@@ -2364,7 +2497,13 @@ impl Mpnn3dSubAccum {
                         site_scored = true;
                         self.scored_sites = self.scored_sites.saturating_add(1);
                         self.raw_mpnn_nats += ddg;
-                        let bits = mpnn_nats_to_bits(ddg);
+                        let eff_ddg = if ctx.site_safety.is_cofactor_blind_atom(atom_idx) {
+                            ddg.min(0.0)
+                        } else {
+                            ddg
+                        };
+                        self.scored_mpnn_nats += eff_ddg;
+                        let bits = mpnn_nats_to_bits(eff_ddg);
                         if ctx
                             .buried_core_atom_mask
                             .and_then(|m| m.get(atom_idx).copied())
@@ -2582,6 +2721,7 @@ fn score_aligned_candidate_mpnn_3d_only(
 
     Mpnn3dCandidateScore {
         raw_mpnn_nats: acc.raw_mpnn_nats,
+        scored_mpnn_nats: acc.scored_mpnn_nats,
         mpnn_nats_finite: acc.mpnn_nats_finite,
         indel_bits,
         scored_sites: acc.scored_sites,
@@ -2797,7 +2937,7 @@ fn build_raw_mpnn_scored_cand(
     pct_id_to_ref: f32,
     scored: Mpnn3dCandidateScore,
 ) -> RawMpnnBatchCand {
-    let raw_bits = mpnn_nats_to_bits(scored.raw_mpnn_nats) + scored.indel_bits;
+    let raw_bits = mpnn_nats_to_bits(scored.scored_mpnn_nats) + scored.indel_bits;
     if (mutated_sites > 0 && scored.scored_sites == 0) || !raw_bits.is_finite() {
         let status = if scored.unscored_positions.is_empty() {
             BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier)
@@ -3147,6 +3287,7 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
         buried_core_atom_mask: opts.buried_core_atom_mask,
         indel_3d_sites: opts.indel_3d_sites,
         atom_reliability: opts.atom_reliability,
+        site_safety: opts.site_safety,
         exempt_initiator_met: false,
         parent_folded_core_span: parent_frame.cargo_folded_core_span,
         pos_offset0: parent_frame.cargo_pos_offset0,
@@ -3263,10 +3404,6 @@ fn validate_mpnn_dms_span(
 /// Evaluates an orphan / shallow-MSA windowed in-silico DMS scan (`W <= 64`) directly from
 /// Dutton (2024) `ProteinMPNN` 3D single-mutant log-odds while honoring optional verified 3D
 /// cofactor/pocket column locks (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-DMS-COFACTOR-LOCK-1`).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Window columns <= 64 and evaluated singles <= 1216 fit in u16/u32"
-)]
 pub fn scan_windowed_dms_mpnn_3d_only_with_extra_locks(
     base_residues: &[Residue],
     base_to_mpnn_atom: &[Option<usize>],
@@ -3275,6 +3412,72 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_extra_locks(
     span_end_1idx: u16,
     top_k: usize,
     extra_locked_construct_mask: Option<&[bool]>,
+) -> anyhow::Result<WindowedDmsReport> {
+    scan_windowed_dms_mpnn_3d_only_with_safety(
+        base_residues,
+        base_to_mpnn_atom,
+        mpnn_ddg_nats,
+        (span_start_1idx, span_end_1idx, top_k),
+        extra_locked_construct_mask,
+        EpistasisSiteSafetyContext::default(),
+    )
+}
+
+fn push_mpnn_3d_only_dms_site_singles(
+    pos1: ConstructPos1,
+    ref_aa: Residue,
+    row: &[f32; 20],
+    cofactor_blind: bool,
+    redox_regime: CompartmentRedoxRegime,
+    singles: &mut Vec<DmsSingleMutantEntry>,
+) {
+    let Some(ref_ddg) = mpnn_row_ref_baseline(row, ref_aa).into_finite() else {
+        return;
+    };
+    let ref_char = ref_aa.to_char();
+    let pos1_raw = pos1.get();
+    for &cand_aa in &Residue::ALL[..20] {
+        if cand_aa == ref_aa {
+            continue;
+        }
+        let Some(ddg) =
+            mpnn_relative_ddg_from_baseline(row, ref_ddg, cand_aa.as_usize()).into_finite()
+        else {
+            continue;
+        };
+        let eff_ddg = if cofactor_blind { ddg.min(0.0) } else { ddg };
+        let mut_char = cand_aa.to_char();
+        singles.push(DmsSingleMutantEntry {
+            rank: 0,
+            centroid_col: None,
+            construct_pos: Some(pos1),
+            wt_aa: ref_char,
+            mut_aa: mut_char,
+            mutation_code: format!("{ref_char}{pos1_raw}{mut_char}"),
+            composite_score: mpnn_nats_to_bits(eff_ddg),
+            msa_delta_e: None,
+            epistatic_penalty: None,
+            mpnn_3d_delta_e: Some(ddg),
+            ultraconserved: false,
+            redox_cys_warning: redox_regime.flags_unpaired_cys(ref_aa, cand_aa),
+        });
+    }
+}
+
+/// Evaluates an orphan / shallow-MSA windowed in-silico DMS scan (`W <= 64`) with explicit
+/// [`EpistasisSiteSafetyContext`] (cofactor-blind metal/disulfide positive-credit clamp +
+/// oxidizing `-> Cys` flagging, `INV-T1-8`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Window columns <= 64 and evaluated singles <= 1216 fit in u16/u32"
+)]
+pub fn scan_windowed_dms_mpnn_3d_only_with_safety(
+    base_residues: &[Residue],
+    base_to_mpnn_atom: &[Option<usize>],
+    mpnn_ddg_nats: &[[f32; 20]],
+    (span_start_1idx, span_end_1idx, top_k): (u16, u16, usize),
+    extra_locked_construct_mask: Option<&[bool]>,
+    site_safety: EpistasisSiteSafetyContext<'_>,
 ) -> anyhow::Result<WindowedDmsReport> {
     let (span, span_width) =
         validate_mpnn_dms_span(base_residues.len(), span_start_1idx, span_end_1idx)?;
@@ -3318,35 +3521,15 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_extra_locks(
             locked_positions.push(pos1_raw);
             continue;
         }
-        let ref_char = ref_aa.to_char();
-        let Some(ref_ddg) = mpnn_row_ref_baseline(row, ref_aa).into_finite() else {
-            continue;
-        };
-        for &cand_aa in &Residue::ALL[..20] {
-            if cand_aa == ref_aa {
-                continue;
-            }
-            let Some(ddg) =
-                mpnn_relative_ddg_from_baseline(row, ref_ddg, cand_aa.as_usize()).into_finite()
-            else {
-                continue;
-            };
-            let score_bits = mpnn_nats_to_bits(ddg);
-            let mut_char = cand_aa.to_char();
-            singles.push(DmsSingleMutantEntry {
-                rank: 0,
-                centroid_col: None,
-                construct_pos: Some(pos1),
-                wt_aa: ref_char,
-                mut_aa: mut_char,
-                mutation_code: format!("{ref_char}{pos1_raw}{mut_char}"),
-                composite_score: score_bits,
-                msa_delta_e: None,
-                epistatic_penalty: None,
-                mpnn_3d_delta_e: Some(ddg),
-                ultraconserved: false,
-            });
-        }
+        let cofactor_blind = site_safety.is_cofactor_blind_atom(atom_idx);
+        push_mpnn_3d_only_dms_site_singles(
+            pos1,
+            ref_aa,
+            row,
+            cofactor_blind,
+            site_safety.redox_regime,
+            &mut singles,
+        );
     }
 
     let evaluated_single_mutants = singles.len() as u32;
@@ -3361,6 +3544,10 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_extra_locks(
         item.rank = (idx + 1) as u16;
     }
 
+    let oxidizing_redox_cys_note = singles
+        .iter()
+        .any(|s| s.redox_cys_warning)
+        .then(|| OXIDIZING_DMS_REDOX_CYS_NOTE.to_owned());
     let locked_count = locked_positions.len() as u16;
     Ok(WindowedDmsReport {
         target: DmsWindowTarget::Construct { span },
@@ -3375,6 +3562,7 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_extra_locks(
         top_single_mutants: singles,
         top_double_mutants: Vec::new(),
         fitness_source: Some(FitnessSource::Mpnn3dOnly),
+        oxidizing_redox_cys_note,
     })
 }
 

@@ -17,6 +17,7 @@ use super::frames::{
 };
 use crate::projection::AtomConstructProjection;
 use pvault_core::biophysics::{ApoDonorShellGeometryGrade, CofactorBayesianPosterior};
+pub(crate) use pvault_core::types::CanonicalCofactorGroup;
 use pvault_core::types::{
     CofactorClass, CofactorCode, ConstructSpan1, LIGAND_MIN_DIST_UNKNOWN, LigandContactEntry,
     P3dChainId, PfamObligateCofactor, RawLigandChemistryDesc, RawRefSeqSegment, Residue, SeqId,
@@ -517,9 +518,15 @@ fn is_excluded_glycan_or_buffer_sugar(code: CofactorCode) -> bool {
 }
 
 #[inline]
+fn is_colocalized_molybdopterin_mo_center(code: CofactorCode) -> bool {
+    code.as_str() == "6MO"
+}
+
+#[inline]
 fn is_organic_non_heme_cofactor(code: CofactorCode) -> bool {
     code.classify_cofactor().is_some()
         && !is_excluded_glycan_or_buffer_sugar(code)
+        && !is_colocalized_molybdopterin_mo_center(code)
         && pvault_3d::MetalClass::from_code(code).is_none()
         && !code.is_porphyrin_heme()
 }
@@ -1160,6 +1167,7 @@ fn sites_spatially_colocalized(
     })
 }
 
+#[derive(Debug)]
 struct AcceptedSite {
     site_idx: usize,
     code: CofactorCode,
@@ -1350,12 +1358,58 @@ fn evaluate_metal_and_heme_sites(
     }
 }
 
+fn evaluate_colocalized_molybdopterin_mo_sites(
+    sites: &[ResolvedLigandSite<'_>],
+    validated_organic_indices: &[usize],
+    env: &SiteEvalEnv<'_>,
+    accepted: &mut Vec<AcceptedSite>,
+) {
+    for (idx, site) in sites.iter().enumerate() {
+        if !is_colocalized_molybdopterin_mo_center(site.code) || site.atoms.is_empty() {
+            continue;
+        }
+        let colocalized_with_pterin = validated_organic_indices.iter().any(|&o_idx| {
+            sites[o_idx].code.canonical_group() == Some(CanonicalCofactorGroup::Molybdopterin)
+                && sites_spatially_colocalized(env.atoms0, &site.atoms, &sites[o_idx].atoms)
+        });
+        if !colocalized_with_pterin {
+            continue;
+        }
+        let st = compute_site_stats(&site.atoms, env, false);
+        // Bis-MGD / Moco enzymes such as TorA (9H4T) coordinate Mo(VI) via four pterin dithiolene
+        // sulfurs plus a single protein ligand (e.g. Ser192); require spatial co-localization with
+        // a validated pterin plus >= 1 conserved mapped protein contact (`INV-T1-3`).
+        if st.mapped_count >= 1
+            && st.passes_coverage()
+            && st.exact_query_matches.saturating_mul(10) >= st.mapped_count.saturating_mul(7)
+        {
+            accepted.push(AcceptedSite {
+                site_idx: idx,
+                code: site.code,
+                binding_span: st.binding_span,
+                grade: ApoDonorShellGeometryGrade::Unavailable,
+                is_prosthetic_metal: true,
+                is_direct_fes_3cys: false,
+                co_assisted_only: true,
+                exact_matches: st.exact_query_matches,
+                mapped_count: st.mapped_count,
+            });
+        }
+    }
+}
+
 fn evaluate_resolved_sites(
     sites: &[ResolvedLigandSite<'_>],
     env: &SiteEvalEnv<'_>,
 ) -> (Vec<AcceptedSite>, Vec<usize>) {
     let mut accepted = Vec::new();
     let validated_organic_indices = evaluate_organic_sites(sites, env, &mut accepted);
+    evaluate_colocalized_molybdopterin_mo_sites(
+        sites,
+        &validated_organic_indices,
+        env,
+        &mut accepted,
+    );
     evaluate_metal_and_heme_sites(sites, &validated_organic_indices, env, &mut accepted);
     (accepted, validated_organic_indices)
 }
@@ -2018,7 +2072,7 @@ impl ConsensusCofactorKey {
         if code.is_porphyrin_heme() {
             return Some(Self::Group(CanonicalCofactorGroup::Heme));
         }
-        let g = canonical_group_from_ccd(code);
+        let g = code.canonical_group();
         if matches!(
             g,
             Some(
@@ -2297,7 +2351,7 @@ impl AccessionHoloConsensusCache {
                         }
                         ConsensusEntryPredicate::ExactOrGroup { code, group } => {
                             let code_match = group.map_or(entry.code == code, |g| {
-                                canonical_group_from_ccd(entry.code) == Some(g)
+                                entry.code.canonical_group() == Some(g)
                             });
                             code_match && p3d_entry_qualifies_metal_valence(entry, &soa, c_idx)
                         }
@@ -2398,7 +2452,7 @@ impl AccessionHoloConsensusCache {
             query_span,
             ConsensusEntryPredicate::ExactOrGroup {
                 code,
-                group: canonical_group_from_ccd(code),
+                group: code.canonical_group(),
             },
             None,
         );
@@ -3223,70 +3277,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 // Canonical Chemical-Species Grouping & Permutation-Invariant Cofactor Upsert
 // =============================================================================
 
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum CanonicalCofactorGroup {
-    Heme = 1,
-    Zinc = 2,
-    Iron = 3,
-    Copper = 4,
-    Magnesium = 5,
-    Manganese = 6,
-    Calcium = 7,
-    Cobalt = 8,
-    IronSulfur = 9,
-    Flavin = 10,
-    Plp = 11,
-    Thiamine = 12,
-    Biotin = 13,
-    Cobalamin = 14,
-    GuanineNucleotide = 15,
-    AdenineNucleotide = 16,
-    Nad = 17,
-    Sam = 18,
-    Coa = 19,
-    Molybdopterin = 20,
-    Pqq = 21,
-    Tetrahydrobiopterin = 22,
-    Phosphopantetheine = 23,
-    Nickel = 24,
-}
-const _: () = assert!(core::mem::size_of::<Option<CanonicalCofactorGroup>>() == 1);
-
-fn canonical_group_from_ccd(code: CofactorCode) -> Option<CanonicalCofactorGroup> {
-    use CanonicalCofactorGroup as G;
-    if code.is_porphyrin_heme() {
-        return Some(G::Heme);
-    }
-    if code.is_polynuclear_fe_s_cluster() {
-        return Some(G::IronSulfur);
-    }
-    match code.as_str() {
-        "ZN" => Some(G::Zinc),
-        "FE" | "FE2" => Some(G::Iron),
-        "CU" | "CU1" | "CU3" => Some(G::Copper),
-        "MG" => Some(G::Magnesium),
-        "MN" | "MN3" => Some(G::Manganese),
-        "CA" => Some(G::Calcium),
-        "CO" | "CO3" => Some(G::Cobalt),
-        "FAD" | "FMN" => Some(G::Flavin),
-        "PLP" | "PMP" => Some(G::Plp),
-        "TPP" | "TDP" => Some(G::Thiamine),
-        "BTN" => Some(G::Biotin),
-        "B12" | "CNC" | "COB" => Some(G::Cobalamin),
-        "GDP" | "GTP" | "GNP" | "GSP" | "GCP" => Some(G::GuanineNucleotide),
-        "ATP" | "ADP" | "AMP" | "ANP" | "ACP" | "AGS" | "APC" => Some(G::AdenineNucleotide),
-        "NAD" | "NAI" | "NAP" | "NDP" => Some(G::Nad),
-        "SAM" | "SAH" => Some(G::Sam),
-        "COA" | "ACO" => Some(G::Coa),
-        "MGD" | "MCD" | "MCN" => Some(G::Molybdopterin),
-        "PQQ" => Some(G::Pqq),
-        "H4B" | "THB" => Some(G::Tetrahydrobiopterin),
-        "PNS" => Some(G::Phosphopantetheine),
-        _ => None,
-    }
-}
-
 const COFACTOR_TEXT_GROUP_RULES: &[(&[&str], CanonicalCofactorGroup)] = &[
     (
         &[
@@ -3350,7 +3340,7 @@ pub(crate) fn canonical_cofactor_chemical_group(
 ) -> Option<CanonicalCofactorGroup> {
     use CanonicalCofactorGroup as G;
     let trimmed = label.trim();
-    if let Some(g) = CofactorCode::from_ascii_trimmed(trimmed).and_then(canonical_group_from_ccd) {
+    if let Some(g) = CofactorCode::from_ascii_trimmed(trimmed).and_then(|c| c.canonical_group()) {
         return Some(g);
     }
     if class == CofactorClass::SmallMoleculeLigandOrInhibitor {
@@ -3585,5 +3575,121 @@ pub(crate) fn annotation_from_cofactor_hint(
         chain_ids: Vec::new(),
         bayesian_posterior: None,
         pdb_holo_occupancy: None,
+    }
+}
+
+#[cfg(test)]
+mod tier1_molybdopterin_tests {
+    use super::*;
+    use pvault_core::types::{CanonicalCofactorGroup, CofactorCode, Construct, Residue};
+
+    fn make_atom(x: f32, y: f32, z: f32) -> pvault_3d::nerf::BackboneResidueAtoms {
+        pvault_3d::nerf::BackboneResidueAtoms {
+            n: [x - 1.2, y, z],
+            ca: [x, y, z],
+            c: [x + 1.2, y, z],
+            o: [x + 1.2, y + 1.2, z],
+            cb: [x, y - 1.4, z],
+        }
+    }
+
+    #[test]
+    fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected() {
+        let code_6mo = CofactorCode::from_ascii_trimmed("6MO").expect("6MO");
+        let code_pgd = CofactorCode::from_ascii_trimmed("PGD").expect("PGD");
+        assert_eq!(
+            code_6mo.canonical_group(),
+            Some(CanonicalCofactorGroup::Molybdopterin)
+        );
+        assert_eq!(
+            code_pgd.canonical_group(),
+            Some(CanonicalCofactorGroup::Molybdopterin)
+        );
+        assert!(is_colocalized_molybdopterin_mo_center(code_6mo));
+        assert!(is_organic_non_heme_cofactor(code_pgd));
+        assert!(!is_organic_non_heme_cofactor(code_6mo));
+
+        // 12-residue synthetic pocket: Ser5 coordinates 6MO, atoms 0..8 coordinate PGD (spatially
+        // co-localized within 4.5 A), and atom 11 is far away (60 A) for a standalone 6MO check.
+        let mut atoms0 = Vec::new();
+        for i in 0..11 {
+            atoms0.push(make_atom((i as f32) * 1.5, 0.0, 0.0));
+        }
+        atoms0.push(make_atom(60.0, 0.0, 0.0));
+        let seq = vec![
+            Residue::A,
+            Residue::G,
+            Residue::V,
+            Residue::L,
+            Residue::I,
+            Residue::S, // Ser5 coordinating 6MO
+            Residue::T,
+            Residue::N,
+            Residue::D,
+            Residue::K,
+            Residue::R,
+            Residue::S, // distant Ser11
+        ];
+        let proj = AtomConstructProjection::<Construct>::identity(seq.len());
+        let template_sg_disulfide_mask = vec![false; seq.len()];
+        let env = SiteEvalEnv {
+            atoms0: &atoms0,
+            template_residues: &seq,
+            template_sg_disulfide_mask: &template_sg_disulfide_mask,
+            construct_residues: &seq,
+            proj: &proj,
+            is_propagated_template: false,
+            gsh_guard: GshRedoxGuard::default(),
+        };
+
+        let make_pgd_site = || ResolvedLigandSite {
+            code: code_pgd,
+            chemistry: RawLigandChemistryDesc::default(),
+            atoms: Cow::Owned(vec![0, 1, 2, 3, 4, 5, 6, 7]),
+            originally_empty_contacts: false,
+        };
+        let colocalized_6mo = ResolvedLigandSite {
+            code: code_6mo,
+            chemistry: RawLigandChemistryDesc::default(),
+            atoms: Cow::Owned(vec![5]),
+            originally_empty_contacts: false,
+        };
+        let sites_coloc = vec![make_pgd_site(), colocalized_6mo];
+        let (accepted_coloc, organic_coloc) = evaluate_resolved_sites(&sites_coloc, &env);
+        assert_eq!(organic_coloc, vec![0]);
+        assert!(
+            accepted_coloc.iter().any(|a| a.code == code_pgd),
+            "PGD pterin site must validate: {accepted_coloc:?}"
+        );
+        assert!(
+            accepted_coloc
+                .iter()
+                .any(|a| a.code == code_6mo && a.co_assisted_only),
+            "Co-localized 1-ligand Ser192-style 6MO must validate alongside PGD: {accepted_coloc:?}"
+        );
+
+        // Standalone distant 6MO without a spatially co-localized pterin MUST NOT validate.
+        let distant_6mo = ResolvedLigandSite {
+            code: code_6mo,
+            chemistry: RawLigandChemistryDesc::default(),
+            atoms: Cow::Owned(vec![11]),
+            originally_empty_contacts: false,
+        };
+        let (accepted_distant, _) = evaluate_resolved_sites(&[make_pgd_site(), distant_6mo], &env);
+        assert!(
+            !accepted_distant.iter().any(|a| a.code == code_6mo),
+            "Non-colocalized 6MO must be rejected: {accepted_distant:?}"
+        );
+        let standalone_6mo = ResolvedLigandSite {
+            code: code_6mo,
+            chemistry: RawLigandChemistryDesc::default(),
+            atoms: Cow::Owned(vec![5]),
+            originally_empty_contacts: false,
+        };
+        let (accepted_alone, _) = evaluate_resolved_sites(&[standalone_6mo], &env);
+        assert!(
+            accepted_alone.is_empty(),
+            "Standalone 6MO without pterin cofactor must be rejected: {accepted_alone:?}"
+        );
     }
 }

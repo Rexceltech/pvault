@@ -2922,12 +2922,12 @@ pub(crate) fn append_secondary_small_molecule_ligand_note(
             first_span,
             AuditIssueCode::CofactorSmallMoleculeLigandNote,
             format!(
-                "Secondary 3D-observed non-cofactor small-molecule ligand / inhibitor(s) bound alongside primary cofactor(s): {}. Pocket residues are protected from surface mutagenesis.",
+                "Unclassified 3D-observed bound ligand(s) observed in PDB alongside primary cofactor(s): {}. Pocket residues are protected from surface mutagenesis.",
                 verified_ligands.join(", ")
             ),
         )
         .with_remediation(
-            "Reference only; non-cofactor small-molecule ligands and synthetic inhibitors bound alongside primary cofactors do NOT require expression-media supplementation.",
+            "Verify whether unclassified bound PDB ligand(s) represent an exogenous inhibitor, substrate, covalent lipid, or specialized cofactor before deciding on expression-media supplementation.",
         ),
     );
 }

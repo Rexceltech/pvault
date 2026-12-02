@@ -744,7 +744,9 @@ pub struct EvaluateConstructParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "WT parent (accession, FASTA, or AA; template for mutations).")
+        schemars(
+            description = "WT parent (accession, FASTA, or AA; direct WT audit or mutations/DMS template)."
+        )
     )]
     pub parent: Option<String>,
     #[serde(default)]
@@ -1118,7 +1120,7 @@ fn schema_compartment_intent(_gen: &mut schemars::SchemaGenerator) -> schemars::
     schemars::json_schema!({
         "type": "string",
         "enum": ["cytosolic", "secreted", "membrane"],
-        "description": "Compartment intent."
+        "description": "Compartment intent (default: cytosolic)."
     })
 }
 
@@ -1127,7 +1129,7 @@ fn schema_expression_host(_gen: &mut schemars::SchemaGenerator) -> schemars::Sch
     schemars::json_schema!({
         "type": "string",
         "enum": ["auto", "e_coli", "mammalian", "insect", "yeast"],
-        "description": "Expression host."
+        "description": "Expression host (default: auto)."
     })
 }
 

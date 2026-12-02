@@ -3674,6 +3674,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // the tag-masked mature cargo slice against the centroid while accepting and reporting
         // coordinates in the submitted expressed-construct frame (`1..=L_exp`), recording
         // `BatchDmsDiagOutcome::DmsWindowUnaligned` when the requested span lies inside a tag.
+        let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
         let dms_align = DmsMpnnAlignment {
             batch_ref: residues.batch_ref,
             primary_3d: mpnn
@@ -3681,6 +3682,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .as_deref()
                 .and_then(|h| h.primary_3d.as_deref()),
             mpnn_ctx,
+            redox_regime,
         };
         let (dms_window, diag_outcomes) = evaluate_optional_hoisted_dms(
             h_table,
@@ -3863,10 +3865,11 @@ fn eval_orphan_mpnn_batch_leaderboard(
     ref_residues: &[Residue],
     ref_to_atom: &[Option<usize>],
     ddg_log_odds: &[[f32; 20]],
-    (buried_mask, indel_3d_sites, atom_reliability, mpnn_model): (
+    (buried_mask, indel_3d_sites, atom_reliability, cofactor_blind_mask, mpnn_model): (
         &[bool],
         &[pvault_core::epistasis::Indel3dAtomSite],
         &[pvault_core::epistasis::SiteFusionReliability],
+        &[bool],
         &'static str,
     ),
 ) -> anyhow::Result<(
@@ -3895,6 +3898,11 @@ fn eval_orphan_mpnn_batch_leaderboard(
             site_track: residues.site_track,
             expressed_parent_residues: residues.expressed_batch_ref,
             invalid_entry_indices: residues.invalid_entry_indices,
+            site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext {
+                cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
+                    .then_some(cofactor_blind_mask),
+                redox_regime: pvault_core::epistasis::CompartmentRedoxRegime::ReducingCytosol,
+            },
         },
     )?;
     res.meta.mpnn_model = Some(mpnn_model.to_owned());
@@ -3968,6 +3976,7 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
         &atom_reliability,
         Some(&ddg_out.ddg_log_odds),
     );
+    let cofactor_blind_mask = handoff.mpnn_cache.cofactor_blind_atom_mask(p3d);
     let mpnn_model = if atom_membrane_labels.is_some() {
         "MembraneMPNN"
     } else {
@@ -3979,8 +3988,15 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
         ref_residues,
         &ref_to_atom,
         &ddg_out.ddg_log_odds,
-        (&buried_mask, &indel_3d_sites, &atom_reliability, mpnn_model),
+        (
+            &buried_mask,
+            &indel_3d_sites,
+            &atom_reliability,
+            &cofactor_blind_mask,
+            mpnn_model,
+        ),
     )?;
+    let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
     let (dms_window, diag_outcomes) = eval_orphan_mpnn_dms_window(
         query.dms_span,
         residues.dms_frame,
@@ -3990,6 +4006,11 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
             ref_to_atom: &ref_to_atom,
             ddg_log_odds: &ddg_out.ddg_log_odds,
             cargo_cofactor_pocket_mask,
+            site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext {
+                cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
+                    .then_some(&cofactor_blind_mask),
+                redox_regime,
+            },
         },
         primary_chain,
         dms_top_k,
@@ -4032,12 +4053,30 @@ fn eval_orphan_mpnn_dms_window(
     Ok((dms_window, diag_outcomes))
 }
 
+#[inline]
+fn resolve_dms_redox_regime(
+    intent: ConstructCompartmentIntent,
+    primary_chain: Option<&ChainViabilityDto>,
+) -> pvault_core::epistasis::CompartmentRedoxRegime {
+    let has_verified_3d_disulfide = primary_chain.is_some_and(|ch| {
+        ch.surface_audit.as_ref().is_some_and(|s| {
+            s.disulfide_pairs_total_count > 0 || s.interchain_disulfide_cysteines_count > 0
+        })
+    });
+    if intent == ConstructCompartmentIntent::Secreted || has_verified_3d_disulfide {
+        pvault_core::epistasis::CompartmentRedoxRegime::OxidizingDisulfide
+    } else {
+        pvault_core::epistasis::CompartmentRedoxRegime::ReducingCytosol
+    }
+}
+
 struct Mpnn3dDmsEvalContext<'a> {
     p3d: &'a pvault_query::service::discovery::PrecomputedCluster3d,
     ref_residues: &'a [Residue],
     ref_to_atom: &'a [Option<usize>],
     ddg_log_odds: &'a [[f32; 20]],
     cargo_cofactor_pocket_mask: Option<&'a [bool]>,
+    site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext<'a>,
 }
 
 fn evaluate_windowed_dms_mpnn_3d_only_in_frame(
@@ -4047,14 +4086,17 @@ fn evaluate_windowed_dms_mpnn_3d_only_in_frame(
     dms_top_k: usize,
 ) -> anyhow::Result<WindowedDmsReport> {
     let Some(frame) = dms_frame.filter(|f| f.expressed_len > 0) else {
-        return pvault_core::epistasis::scan_windowed_dms_mpnn_3d_only_with_extra_locks(
+        return pvault_core::epistasis::scan_windowed_dms_mpnn_3d_only_with_safety(
             ctx.ref_residues,
             ctx.ref_to_atom,
             ctx.ddg_log_odds,
-            requested_span.start_1based(),
-            requested_span.end_1based(),
-            dms_top_k,
+            (
+                requested_span.start_1based(),
+                requested_span.end_1based(),
+                dms_top_k,
+            ),
             ctx.cargo_cofactor_pocket_mask,
+            ctx.site_safety,
         );
     };
     let mpnn_src = Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
@@ -4092,14 +4134,13 @@ fn evaluate_windowed_dms_mpnn_3d_only_in_frame(
             )
         };
     let active_to_atom = owned_frame_to_atom.as_deref().unwrap_or(ctx.ref_to_atom);
-    let local_dms = pvault_core::epistasis::scan_windowed_dms_mpnn_3d_only_with_extra_locks(
+    let local_dms = pvault_core::epistasis::scan_windowed_dms_mpnn_3d_only_with_safety(
         frame.cargo_residues,
         active_to_atom,
         ctx.ddg_log_odds,
-        local_start,
-        local_end,
-        dms_top_k,
+        (local_start, local_end, dms_top_k),
         ctx.cargo_cofactor_pocket_mask,
+        ctx.site_safety,
     )?;
     Ok(rebase_dms_report_to_expressed_frame(
         local_dms,
@@ -4129,6 +4170,7 @@ fn empty_unaligned_dms_report(
         fitness_source,
         top_single_mutants: Vec::new(),
         top_double_mutants: Vec::new(),
+        oxidizing_redox_cys_note: None,
     }
 }
 
@@ -4214,6 +4256,7 @@ struct DmsMpnnAlignment<'a> {
     batch_ref: Option<&'a [Residue]>,
     primary_3d: Option<&'a PrecomputedCluster3d>,
     mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'a>>,
+    redox_regime: pvault_core::epistasis::CompartmentRedoxRegime,
 }
 
 fn evaluate_windowed_dms_in_frame(
@@ -4225,12 +4268,16 @@ fn evaluate_windowed_dms_in_frame(
     mpnn: DmsMpnnAlignment<'_>,
 ) -> anyhow::Result<WindowedDmsReport> {
     let Some(frame) = dms_frame.filter(|f| f.expressed_len > 0) else {
-        return h_table.scan_windowed_dms_with_mpnn(
+        return h_table.scan_windowed_dms_with_safety(
             None,
             requested_span.start_1based(),
             requested_span.end_1based(),
             dms_top_k,
-            mpnn.mpnn_ctx,
+            pvault_core::epistasis::WindowedDmsScanOptions {
+                extra_locked_construct_mask: None,
+                mpnn_context: mpnn.mpnn_ctx,
+                redox_regime: mpnn.redox_regime,
+            },
         );
     };
     let Some(cargo_span) = frame.cargo_span_expressed else {
@@ -4272,13 +4319,16 @@ fn evaluate_windowed_dms_in_frame(
         }
         ctx
     });
-    let local_dms = h_table.scan_windowed_dms_with_options(
+    let local_dms = h_table.scan_windowed_dms_with_safety(
         Some(frame.cargo_residues),
         local_start,
         local_end,
         dms_top_k,
-        cargo_cofactor_pocket_mask,
-        aligned_mpnn_ctx,
+        pvault_core::epistasis::WindowedDmsScanOptions {
+            extra_locked_construct_mask: cargo_cofactor_pocket_mask,
+            mpnn_context: aligned_mpnn_ctx,
+            redox_regime: mpnn.redox_regime,
+        },
     )?;
     Ok(rebase_dms_report_to_expressed_frame(
         local_dms,

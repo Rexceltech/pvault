@@ -105,6 +105,7 @@ impl ResolvedIndel3dBundle {
             ddg_log_odds,
             atom_reliability: Some(&self.atom_reliability),
             model_label: Some("ProteinMPNN"),
+            site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext::default(),
         })
     }
 }

@@ -1161,3 +1161,105 @@ fn test_disulfide_register_untrusted_mask_prevents_partner_stealing_apo_metal_an
     );
     assert_eq!(sum_ic.interchain_disulfide_cysteines_count, 1);
 }
+
+#[test]
+fn quantized_chi1_sg_overshoot_recovers_convergent_disulfide_and_vetoes_free_thiol() {
+    use super::{DisulfideEvidenceKind, IndexedCys, evaluate_disulfide_pair_candidate};
+
+    // Reproduce 1N8Z_B Cys22–Cys96 convergent geometry: CA=6.46 Å, CB=3.62 Å (convergent).
+    let mut atoms: Vec<BackboneResidueAtoms> = (0..24)
+        .map(|idx| {
+            let x = idx as f32 * 3.8;
+            BackboneResidueAtoms {
+                n: [x - 1.2, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.2, 0.0, 0.0],
+                o: [x + 1.2, 1.2, 0.0],
+                cb: [x, 1.5, 0.0],
+            }
+        })
+        .collect();
+    atoms[2] = BackboneResidueAtoms {
+        n: [-1.2, 0.0, 0.0],
+        ca: [0.0, 0.0, 0.0],
+        c: [0.0, -1.2, 0.0],
+        o: [0.0, -2.0, 0.5],
+        cb: [1.42, 0.0, 0.0],
+    };
+    atoms[18] = BackboneResidueAtoms {
+        n: [7.66, 0.0, 0.0],
+        ca: [6.46, 0.0, 0.0],
+        c: [6.46, -1.2, 0.0],
+        o: [6.46, -2.0, 0.5],
+        cb: [5.04, 0.0, 0.0],
+    };
+
+    // 1. Exact SG-SG = 2.04 Å -> SgHeavyAtomVerified
+    let exact = evaluate_disulfide_pair_candidate(
+        &atoms,
+        &[],
+        IndexedCys {
+            atom_idx: 2,
+            sg: Some([2.21, 0.0, 0.0]),
+        },
+        IndexedCys {
+            atom_idx: 18,
+            sg: Some([4.25, 0.0, 0.0]),
+        },
+    )
+    .expect("exact SG disulfide");
+    assert_eq!(exact.evidence, DisulfideEvidenceKind::SgHeavyAtomVerified);
+
+    // 2. Quantized chi1 overshoot SG-SG = 2.5835 Å (within (2.55, 2.95] Å) -> CbConvergentQuantizedSgFallback
+    let quantized = evaluate_disulfide_pair_candidate(
+        &atoms,
+        &[],
+        IndexedCys {
+            atom_idx: 2,
+            sg: Some([1.94, 0.0, 0.0]),
+        },
+        IndexedCys {
+            atom_idx: 18,
+            sg: Some([4.5235, 0.0, 0.0]),
+        },
+    )
+    .expect("quantized chi1 convergent fallback");
+    assert_eq!(
+        quantized.evidence,
+        DisulfideEvidenceKind::CbConvergentQuantizedSgFallback
+    );
+
+    // 3. Non-bonded free-thiol rotamer SG-SG = 3.20 Å (> 2.95 Å) -> rejected!
+    let free_thiol = evaluate_disulfide_pair_candidate(
+        &atoms,
+        &[],
+        IndexedCys {
+            atom_idx: 2,
+            sg: Some([1.63, 0.0, 0.0]),
+        },
+        IndexedCys {
+            atom_idx: 18,
+            sg: Some([4.83, 0.0, 0.0]),
+        },
+    );
+    assert!(
+        free_thiol.is_none(),
+        "SG-SG = 3.20 Å free thiol must remain rejected"
+    );
+
+    // 4. Backbone-only (no SG) -> CbConvergentNoSg
+    let no_sg = evaluate_disulfide_pair_candidate(
+        &atoms,
+        &[],
+        IndexedCys {
+            atom_idx: 2,
+            sg: None,
+        },
+        IndexedCys {
+            atom_idx: 18,
+            sg: None,
+        },
+    )
+    .expect("backbone-only convergent disulfide");
+    assert_eq!(no_sg.evidence, DisulfideEvidenceKind::CbConvergentNoSg);
+}

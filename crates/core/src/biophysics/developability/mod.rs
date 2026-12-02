@@ -487,15 +487,28 @@ pub struct CleavageMatureProfileDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_core_span: Option<ConstructSpan1>,
     pub expressed_len: u16,
+    /// Reduced (all-free-thiol) average molecular weight (Da) of the expressed polypeptide.
     pub expressed_mw_da: f32,
     pub expressed_pi: f32,
     pub expressed_charge_ph74: f32,
+    /// Molar extinction coefficient at 280 nm (M^-1 cm^-1): reduced under `Cytosolic` intent,
+    /// oxidized (all Cys paired as cystines) under `Secreted`/`Membrane` intent.
     pub expressed_a280_molar: u32,
     pub mature_len: u16,
+    /// Reduced (all-free-thiol) average molecular weight (Da) of the mature polypeptide
+    /// (subtract `2.016 Da` per intramolecular disulfide bond for oxidized intact MS).
     pub mature_mw_da: f32,
     pub mature_pi: f32,
     pub mature_charge_ph74: f32,
+    /// Molar extinction coefficient at 280 nm (M^-1 cm^-1) for the mature polypeptide in the
+    /// active compartment redox state (reduced under `Cytosolic`; oxidized cystine-adjusted under
+    /// `Secreted`/`Membrane`).
     pub mature_a280_molar: u32,
+    /// Reduced (all-free-thiol) molar extinction coefficient at 280 nm (M^-1 cm^-1) for the mature
+    /// polypeptide, populated whenever it differs from oxidized `mature_a280_molar` (`intent !=
+    /// Cytosolic` with `>= 2` mature Cys; `None` when identical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mature_a280_molar_reduced: Option<u32>,
     pub neo_n_terminus: char,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub nt_pyroglutamate_risk: bool,
@@ -607,6 +620,19 @@ fn compute_molar_extinction_280(comp: &AaComposition, intent: ConstructCompartme
     } else {
         comp.extinction_coeff_280_oxidized()
     }
+}
+
+/// Returns `Some(reduced_a280)` iff `intent != Cytosolic` and oxidized `A280` differs from reduced
+/// `A280` (i.e., `>= 2` Cys in `comp`), keeping wire JSON zero-overhead when reduced == oxidized.
+#[inline]
+#[must_use]
+pub fn compute_optional_reduced_molar_extinction_280(
+    comp: &AaComposition,
+    intent: ConstructCompartmentIntent,
+) -> Option<u32> {
+    let active = compute_molar_extinction_280(comp, intent);
+    let reduced = comp.extinction_coeff_280_reduced();
+    (active != reduced).then_some(reduced)
 }
 
 #[inline]
@@ -1306,6 +1332,10 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
         mature_pi: round_2dp(mature_titratable.isoelectric_point()),
         mature_charge_ph74: round_2dp(mature_titratable.net_charge_at_ph_f64(7.40) as f32),
         mature_a280_molar: compute_molar_extinction_280(&mature_comp, intent),
+        mature_a280_molar_reduced: compute_optional_reduced_molar_extinction_280(
+            &mature_comp,
+            intent,
+        ),
         neo_n_terminus: neo_n,
         nt_pyroglutamate_risk,
         mature_n_degron: Some(evaluate_n_degron_audit(mature_slice)),

@@ -2014,6 +2014,7 @@ mod tests {
                         direct_repeat_hits: 0,
                         five_prime_hairpin_stem_bp: 3,
                         twist_idt_ready: true,
+                        screened_enzymes: Vec::new(),
                     },
                     edits_total_count: 0,
                     edits_summary: None,

@@ -828,6 +828,53 @@ fn append_surface_3d_pass_or_multimer_skipped(
     }
 }
 
+fn append_extreme_hydrophobic_patch_3d_diagnostic(
+    slice: &AuditedSlice<'_>,
+    out: &mut DiagnosticSink,
+) -> bool {
+    let chain = slice.chain;
+    let biology = slice.biology;
+    if slice.policy.intent == ConstructCompartmentIntent::Membrane
+        || biology.topology.is_outer_membrane_beta_barrel()
+        || biology.topology.is_multi_pass_tm()
+        || chain.tm_helices > 0
+        || !slice.structural_regime.is_intact_folded_with_surface()
+    {
+        return false;
+    }
+    let Some(surf) = chain.surface_audit.as_ref() else {
+        return false;
+    };
+    if !surf.max_sap_8a.is_finite() || surf.max_sap_8a < pvault_3d::EXTREME_SAP_8A_WARNING_THRESHOLD
+    {
+        return false;
+    }
+    let remediation = match slice.pross_outcome {
+        RescueTrackOutcome::Proposed(props) if !props.is_empty() => format!(
+            "Review the {} proposed 3D PROSS / SolubleMPNN surface-solubilizing mutation(s) to break up the exposed hydrophobic aggregation patch.",
+            props.len()
+        ),
+        _ => "Re-run with include_rescue=true to generate 3D PROSS / SolubleMPNN surface-solubilizing mutations targeting exposed hydrophobic patch residues (Chennamsetty et al., 2009)."
+            .to_owned(),
+    };
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::SurfaceAndDisulfide,
+            None,
+            AuditIssueCode::HydrophobicSurfacePatch3d,
+            format!(
+                "Extreme 3D solvent-exposed hydrophobic surface patch detected on soluble globular fold (max SAP-8Å = {:.2} >= {:.2}; Chennamsetty et al., 2009 / Lauer et al., 2012 aggregation risk).",
+                surf.max_sap_8a,
+                pvault_3d::EXTREME_SAP_8A_WARNING_THRESHOLD,
+            ),
+        )
+        .with_remediation(remediation),
+    );
+    true
+}
+
 fn append_chain_3d_surface_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
     let chain = slice.chain;
     let policy = slice.policy;
@@ -908,8 +955,13 @@ fn append_chain_3d_surface_diagnostics(slice: &AuditedSlice<'_>, out: &mut Diagn
         sp_cys_adjustment,
         out,
     );
+    let extreme_sap_warn = append_extreme_hydrophobic_patch_3d_diagnostic(slice, out);
     append_multidomain_composite_projection_info(chain, chain.surface_audit.as_ref(), out);
-    if !(cys_diag || putative_diag || *disulfide_in_cytosolic_actionable || unmodeled_odd_cys_warn)
+    if !(cys_diag
+        || putative_diag
+        || *disulfide_in_cytosolic_actionable
+        || unmodeled_odd_cys_warn
+        || extreme_sap_warn)
     {
         append_surface_3d_pass_or_multimer_skipped(
             slice,
@@ -1994,6 +2046,21 @@ pub(crate) fn format_pross_skip_message(
         RescueTrackOutcome::Skipped(ProssRescueAbstention::NonGlobularFold) => Some(format!(
             "3D PROSS surface solubilization skipped: 3D fold authority classified this chain as non-globular / intrinsically disordered (Goldenzweig et al., 2016 requires a compact folded globular domain){serp_suffix}."
         )),
+        RescueTrackOutcome::Skipped(ProssRescueAbstention::AllCandidatesGatedOut {
+            gate_rejections,
+            max_sap_8a,
+        }) => {
+            let breakdown = gate_rejections.format_non_zero_breakdown();
+            let detail = if breakdown.is_empty() {
+                "all exposed hydrophobic patch candidates were gated out".to_owned()
+            } else {
+                format!("per-gate rejections: {breakdown}")
+            };
+            Some(format!(
+                "3D PROSS surface solubilization returned 0 surviving mutations despite {} qualifying hydrophobic surface site(s) (max SAP-8Å = {max_sap_8a:.2}; {detail}){serp_suffix}.",
+                gate_rejections.sap_qualifying_sites
+            ))
+        }
         RescueTrackOutcome::NoneNeeded | RescueTrackOutcome::Proposed(_) => None,
     }
 }

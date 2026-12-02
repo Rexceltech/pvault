@@ -4218,12 +4218,18 @@ fn wave0_mature_cargo_view_cleavage_and_post_sp_slicing() {
 #[test]
 fn wave0_honest_1d_sp_without_cytoplasmic_suppression_gpx1() -> anyhow::Result<()> {
     // 2. Honest de novo 1D HMM SP without silent cytoplasmic suppression on uncurated GPX1 vault
-    // (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`): GPX1's hydrophobic N-terminus is evaluated purely
-    // by 1D HMM physics + `.pdom`/3D clamps, never suppressed by `Cytoplasm` compartment hints.
+    // (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`):
+    // - Bare `GPX1_LIKE_SEQ` has a pure-sequence poly-Ala low-complexity N-terminus (`AAAAAAA`)
+    //   rejected purely by the 1D SignalP HMM poly-Ala guard (zero Swiss-Prot compartment override).
+    // - A real exogenous hydrophobic SP prepended onto the exact same cytoplasm-annotated GPX1
+    //   vault (`SP_GPX1`) MUST still fire `SIGNAL_PEPTIDE_IN_CYTOSOLIC`, proving `Cytoplasm`
+    //   compartment hints never silently suppress a genuine 1D SP.
     let gpx1_res = parse_res(GPX1_LIKE_SEQ);
     let raw_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&gpx1_res));
-    let expected_sp = raw_crop.signal_peptide_cleavage_pos.is_some();
-    assert!(expected_sp);
+    assert!(
+        raw_crop.signal_peptide_cleavage_pos.is_none(),
+        "Pure-sequence poly-Ala low-complexity N-terminus in GPX1 must not trigger 1D SP: {raw_crop:?}"
+    );
     let svc = open_uncurated_gpx1_vault()?;
     let r_plain = svc.audit_construct(&ConstructAuditQuery::new(
         ">NON_SP\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK",
@@ -4234,15 +4240,14 @@ fn wave0_honest_1d_sp_without_cytoplasmic_suppression_gpx1() -> anyhow::Result<(
         ">GPX1_HUMAN\n{GPX1_LIKE_SEQ}"
     )))?;
     let ch_gpx = &r_gpx.chains[0];
-    assert_eq!(ch_gpx.has_signal_peptide, expected_sp);
-    assert_eq!(
-        ch_gpx.signal_peptide_cleavage_pos,
-        raw_crop.signal_peptide_cleavage_pos
-    );
-    assert_has_code_str(
-        &r_gpx.all_diagnostics(),
-        "SIGNAL_PEPTIDE_IN_CYTOSOLIC",
-        "gpx1 honest 1d",
+    assert!(!ch_gpx.has_signal_peptide);
+    assert!(ch_gpx.signal_peptide_cleavage_pos.is_none());
+    assert!(
+        !r_gpx
+            .all_diagnostics()
+            .iter()
+            .any(|d| d.code == AuditIssueCode::SignalPeptideInCytosolic),
+        "GPX1 pure-sequence poly-Ala guard must prevent SIGNAL_PEPTIDE_IN_CYTOSOLIC"
     );
 
     let r_exog = svc.audit_construct(&ConstructAuditQuery::new(&format!(
@@ -6729,6 +6734,7 @@ fn mk_rule41_dms_report(
         top_single_mutants: Vec::new(),
         top_double_mutants: Vec::new(),
         fitness_source: Some(source),
+        oxidizing_redox_cys_note: None,
     }
 }
 
@@ -7744,4 +7750,86 @@ fn wave3c_part3_organelle_skip_never_fabricates_post_crop_on_uncropped_secreted_
         "uncropped chain must not leak into pre_dedup_post_crop_sink"
     );
     assert_eq!(raw_sink.len(), 1);
+}
+
+#[test]
+fn tier1_pross_all_gated_out_honesty() {
+    use pvault_3d::hse::ProssGateRejectionCounts;
+
+    // ProssRescueAbstention::AllCandidatesGatedOut formats an honest non-reassuring skip reason.
+    let outcome = RescueTrackOutcome::Skipped(
+        crate::rescue::ProssRescueAbstention::AllCandidatesGatedOut {
+            gate_rejections: ProssGateRejectionCounts {
+                sap_qualifying_sites: 8,
+                msa_conserved_or_low_occ: 5,
+                mpnn_vetoed: 3,
+                ..Default::default()
+            },
+            max_sap_8a: 2.047,
+        },
+    );
+    let skip_msg = crate::diagnostics::surface_and_evolution::format_pross_skip_message(
+        &outcome,
+        Some("sprot2503"),
+        true,
+    )
+    .expect("skip message");
+    assert!(
+        skip_msg.contains("8 qualifying hydrophobic surface site(s)")
+            && skip_msg.contains("2.05")
+            && skip_msg.contains("msa_conserved_or_low_occ=5")
+            && skip_msg.contains("mpnn_vetoed=3"),
+        "Unexpected AllCandidatesGatedOut skip message: {skip_msg}"
+    );
+}
+
+#[test]
+fn tier1_pdb_novel_target_pass_retired_on_short_fragments_and_unaligned_orphans() {
+    let svc = open_tiny_glassbox_vault();
+
+    // 1. Short synthetic peptide (< 50 aa) MUST NOT receive PDB_NOVEL_TARGET_PASS.
+    let rep_short = svc
+        .audit_construct(&ConstructAuditQuery::new(
+            ">SHORT_FRAG\nMKKLLVVAAFFIIWWYYGGSS",
+        ))
+        .expect("short audit");
+    assert!(
+        !rep_short
+            .checks
+            .passed
+            .contains(&AuditPassCode::PdbNovelTargetPass),
+        "Short fragment <50 aa must not receive PDB_NOVEL_TARGET_PASS: {:?}",
+        rep_short.checks.passed
+    );
+
+    // 2. Unaligned >=50 aa orphan sequence (no homolog cluster, no template) MUST NOT receive
+    //    PDB_NOVEL_TARGET_PASS.
+    let rep_orphan = svc
+        .audit_construct(&ConstructAuditQuery::new(
+            ">ORPHAN_80AA\nMKQLEDKVEELLSKNYHLENEVARLKKLVGERMKQLEDKVEELLSKNYHLENEVARLKKLVGERMKQLEDKVEELLSKNY",
+        ))
+        .expect("orphan audit");
+    assert!(
+        !rep_orphan
+            .checks
+            .passed
+            .contains(&AuditPassCode::PdbNovelTargetPass),
+        "Unaligned orphan without homolog/template must not receive PDB_NOVEL_TARGET_PASS: {:?}",
+        rep_orphan.checks.passed
+    );
+}
+
+#[test]
+fn tier1_direct_wt_parent_audit_without_mutations_or_dms_window() {
+    let svc = open_tiny_glassbox_vault();
+    let mut query = ConstructAuditQuery::new("");
+    query.parent = Some("P99999.1");
+    let rep = svc
+        .audit_construct(&query)
+        .expect("direct WT parent audit must succeed without mutations or dms_window");
+    assert_eq!(rep.chains.len(), 1);
+    assert_eq!(rep.chains[0].seq_len, 30);
+    assert!(rep.batch_leaderboard.is_none());
+    assert!(rep.dms_window.is_none());
+    assert_coherent(&rep, "tier1 direct wt parent audit");
 }

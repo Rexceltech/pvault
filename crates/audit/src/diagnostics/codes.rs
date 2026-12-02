@@ -101,6 +101,23 @@ macro_rules! impl_closed_code_enum {
     };
 }
 
+/// Closed 1-byte evaluation-scope tag declaring whether an [`AuditIssueCode`] is re-evaluated on
+/// `SliceKind::CroppedCore` (and therefore eligible to appear in `post_crop.resolved_codes` when
+/// absent after cropping) or is a raw/input/complex-only invariant that must NEVER be falsely
+/// marked resolved by post-crop deduplication (`INV-T1-10`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PostCropEvalScope {
+    /// Re-evaluated on `SliceKind::CroppedCore`: absence post-crop proves the crop resolved the issue.
+    ReEvaluatedOnCrop = 1,
+    /// Emitted only on raw/input/complex/novelty/suite phases (not re-evaluated on `CroppedCore`):
+    /// absence on `CroppedCore` must NEVER fabricate a `post_crop.resolved_codes` entry.
+    RawOnlyInvariant = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<PostCropEvalScope>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PostCropEvalScope>>() == 1);
+
 /// Closed 1-byte registry of actionable `Error` / `Warning` / `Info` issue codes emitted in
 /// [`crate::dto::ConstructAuditReportDto::issues`] and [`crate::dto::PostCropDeltaDto::resolved_codes`].
 #[repr(u8)]
@@ -138,58 +155,59 @@ pub enum AuditIssueCode {
     FastaColonSeparatorIgnored = 29,
     FeSClusterO2LabileWarn = 30,
     HostExpressionIncompatibility = 31,
-    InternalStopCodon = 32,
-    InterDomainLinkerLiability = 33,
-    InvalidSequenceInput = 34,
-    IsoelectricCrashPh74 = 35,
-    LongDisorderedSegment = 36,
-    LowComplexityHomopolymer = 37,
-    MisorderedTagBeforeSignalPeptide = 38,
-    MissingInitiatorMet = 39,
-    MissingSignalPeptideInSecreted = 40,
-    MultidomainComposite3dProjection = 41,
-    MultimerCompartmentConflict = 42,
-    MultimerZeroPairedSpecies = 43,
-    NeoNtermPyroglutamate = 44,
-    NonIupacCharactersStripped = 45,
-    NoTmInMembraneIntent = 46,
-    NucleotideLikeSequence = 47,
-    NDegronHalfLifeRisk = 48,
-    OddCysteineCountSecreted = 49,
-    OmpBetaBarrelInCytosolic = 50,
-    OmpBetaBarrelInSecreted = 51,
-    OrganelleTargetingSignalDetected = 52,
-    OrphanUnverifiedNovelFold = 53,
-    ParalogousSubunitCompetition = 54,
-    ParentHomologyMismatch = 55,
-    PdbAlreadySolved = 56,
-    PdbHomologTemplateAvailable = 57,
-    PdbNativeHomooligomerInfo = 58,
-    PolyGlnAmyloidRisk = 59,
-    PositiveGravyHydrophobic = 60,
-    ProssRescueNoneNeeded = 61,
-    PutativeConservedDisulfideLowres = 62,
-    PyrrolysineUagRecodingRisk = 63,
-    SecretedNGlycosylation = 64,
-    SelenocysteineUgaStopRisk = 65,
-    SignalPeptideInCytosolic = 66,
-    SolubleCoreCropAvailable = 67,
-    SolubleOrthologRescueAvailable = 68,
-    StabilityFunctionTradeoff = 69,
-    TerminalBoundaryCap = 70,
-    TmAnchorInSecreted = 71,
-    TmInCytosolic = 72,
-    TooShortPeptide = 73,
-    TruncatedGlobularDomain = 74,
-    UltraconservedViolation = 75,
-    UnauditedUnalignedSegment = 76,
-    WhereFilterEmpty = 77,
+    HydrophobicSurfacePatch3d = 32,
+    InternalStopCodon = 33,
+    InterDomainLinkerLiability = 34,
+    InvalidSequenceInput = 35,
+    IsoelectricCrashPh74 = 36,
+    LongDisorderedSegment = 37,
+    LowComplexityHomopolymer = 38,
+    MisorderedTagBeforeSignalPeptide = 39,
+    MissingInitiatorMet = 40,
+    MissingSignalPeptideInSecreted = 41,
+    MultidomainComposite3dProjection = 42,
+    MultimerCompartmentConflict = 43,
+    MultimerZeroPairedSpecies = 44,
+    NeoNtermPyroglutamate = 45,
+    NonIupacCharactersStripped = 46,
+    NoTmInMembraneIntent = 47,
+    NucleotideLikeSequence = 48,
+    NDegronHalfLifeRisk = 49,
+    OddCysteineCountSecreted = 50,
+    OmpBetaBarrelInCytosolic = 51,
+    OmpBetaBarrelInSecreted = 52,
+    OrganelleTargetingSignalDetected = 53,
+    OrphanUnverifiedNovelFold = 54,
+    ParalogousSubunitCompetition = 55,
+    ParentHomologyMismatch = 56,
+    PdbAlreadySolved = 57,
+    PdbHomologTemplateAvailable = 58,
+    PdbNativeHomooligomerInfo = 59,
+    PolyGlnAmyloidRisk = 60,
+    PositiveGravyHydrophobic = 61,
+    ProssRescueNoneNeeded = 62,
+    PutativeConservedDisulfideLowres = 63,
+    PyrrolysineUagRecodingRisk = 64,
+    SecretedNGlycosylation = 65,
+    SelenocysteineUgaStopRisk = 66,
+    SignalPeptideInCytosolic = 67,
+    SolubleCoreCropAvailable = 68,
+    SolubleOrthologRescueAvailable = 69,
+    StabilityFunctionTradeoff = 70,
+    TerminalBoundaryCap = 71,
+    TmAnchorInSecreted = 72,
+    TmInCytosolic = 73,
+    TooShortPeptide = 74,
+    TruncatedGlobularDomain = 75,
+    UltraconservedViolation = 76,
+    UnauditedUnalignedSegment = 77,
+    WhereFilterEmpty = 78,
 }
 
 impl AuditIssueCode {
     /// Complete ordered table of every [`AuditIssueCode`] variant aligned 1-to-1 with its
     /// `#[repr(u8)]` discriminant and [`Self::WIRE_NAMES`].
-    pub const ALL: [Self; 78] = [
+    pub const ALL: [Self; 79] = [
         Self::AlignmentGapsStripped,
         Self::AmbiguousResidueDetected,
         Self::AmbiguousResidueSequence,
@@ -222,6 +240,7 @@ impl AuditIssueCode {
         Self::FastaColonSeparatorIgnored,
         Self::FeSClusterO2LabileWarn,
         Self::HostExpressionIncompatibility,
+        Self::HydrophobicSurfacePatch3d,
         Self::InternalStopCodon,
         Self::InterDomainLinkerLiability,
         Self::InvalidSequenceInput,
@@ -271,7 +290,7 @@ impl AuditIssueCode {
     ];
 
     /// Strictly sorted canonical wire JSON `code` strings indexed by `AuditIssueCode as usize`.
-    pub const WIRE_NAMES: [&'static str; 78] = [
+    pub const WIRE_NAMES: [&'static str; 79] = [
         "ALIGNMENT_GAPS_STRIPPED",
         "AMBIGUOUS_RESIDUE_DETECTED",
         "AMBIGUOUS_RESIDUE_SEQUENCE",
@@ -304,6 +323,7 @@ impl AuditIssueCode {
         "FASTA_COLON_SEPARATOR_IGNORED",
         "FE_S_CLUSTER_O2_LABILE_WARN",
         "HOST_EXPRESSION_INCOMPATIBILITY",
+        "HYDROPHOBIC_SURFACE_PATCH_3D",
         "INTERNAL_STOP_CODON",
         "INTER_DOMAIN_LINKER_LIABILITY",
         "INVALID_SEQUENCE_INPUT",
@@ -351,6 +371,95 @@ impl AuditIssueCode {
         "UNAUDITED_UNALIGNED_SEGMENT",
         "WHERE_FILTER_EMPTY",
     ];
+
+    /// Exhaustive compile-time classification (no `_` wildcard) declaring whether this code is
+    /// re-evaluated on `SliceKind::CroppedCore` (`PostCropEvalScope::ReEvaluatedOnCrop`) or is a
+    /// raw/input/complex-only invariant (`PostCropEvalScope::RawOnlyInvariant`, `INV-T1-10`).
+    #[inline]
+    #[must_use]
+    pub const fn post_crop_scope(self) -> PostCropEvalScope {
+        match self {
+            Self::BareAffinityTagCassette
+            | Self::BlockedProteaseCleavageSite
+            | Self::ClusterHomologyMismatch
+            | Self::ComplexBufferPhConflict
+            | Self::ConservedCladeDivergenceInfo
+            | Self::ConservedColumnViolation
+            | Self::CysteineRedoxRisk
+            | Self::CytosolicExpressionSolubilityLow
+            | Self::CytosolicExpressionSolubilityModerate
+            | Self::DisulfideInCytosolic
+            | Self::EndogenousProteaseCleavageSite
+            | Self::EvolutionaryFitnessDestabilizing
+            | Self::ExposedFreeCysteine3d
+            | Self::HostExpressionIncompatibility
+            | Self::HydrophobicSurfacePatch3d
+            | Self::InterDomainLinkerLiability
+            | Self::IsoelectricCrashPh74
+            | Self::LongDisorderedSegment
+            | Self::LowComplexityHomopolymer
+            | Self::MisorderedTagBeforeSignalPeptide
+            | Self::MissingInitiatorMet
+            | Self::MissingSignalPeptideInSecreted
+            | Self::MultidomainComposite3dProjection
+            | Self::NeoNtermPyroglutamate
+            | Self::NoTmInMembraneIntent
+            | Self::NDegronHalfLifeRisk
+            | Self::OddCysteineCountSecreted
+            | Self::OmpBetaBarrelInCytosolic
+            | Self::OmpBetaBarrelInSecreted
+            | Self::OrganelleTargetingSignalDetected
+            | Self::OrphanUnverifiedNovelFold
+            | Self::ParentHomologyMismatch
+            | Self::PolyGlnAmyloidRisk
+            | Self::PositiveGravyHydrophobic
+            | Self::ProssRescueNoneNeeded
+            | Self::PutativeConservedDisulfideLowres
+            | Self::PyrrolysineUagRecodingRisk
+            | Self::SecretedNGlycosylation
+            | Self::SelenocysteineUgaStopRisk
+            | Self::SignalPeptideInCytosolic
+            | Self::SolubleOrthologRescueAvailable
+            | Self::StabilityFunctionTradeoff
+            | Self::TmAnchorInSecreted
+            | Self::TmInCytosolic
+            | Self::TooShortPeptide
+            | Self::TruncatedGlobularDomain
+            | Self::UltraconservedViolation
+            | Self::UnauditedUnalignedSegment => PostCropEvalScope::ReEvaluatedOnCrop,
+            Self::AlignmentGapsStripped
+            | Self::AmbiguousResidueDetected
+            | Self::AmbiguousResidueSequence
+            | Self::AuditInputTruncatedWarn
+            | Self::BatchHeterogeneousFamiliesWarn
+            | Self::CofactorBufferStabilityHint
+            | Self::CofactorSmallMoleculeLigandNote
+            | Self::CofactorSubstrateNote
+            | Self::CofactorSupplementationHint
+            | Self::CropDisruptsOligomerInterface
+            | Self::CropExcisesFunctionalMotif
+            | Self::DmsEpistasisNoActivePairs
+            | Self::DmsWindowUnaligned
+            | Self::DnaSynthesisHazardUnresolved
+            | Self::DuplicateChainHeader
+            | Self::EmptySequence
+            | Self::FastaColonSeparatorIgnored
+            | Self::FeSClusterO2LabileWarn
+            | Self::InternalStopCodon
+            | Self::InvalidSequenceInput
+            | Self::MultimerCompartmentConflict
+            | Self::MultimerZeroPairedSpecies
+            | Self::NonIupacCharactersStripped
+            | Self::NucleotideLikeSequence
+            | Self::ParalogousSubunitCompetition
+            | Self::PdbAlreadySolved
+            | Self::PdbHomologTemplateAvailable
+            | Self::PdbNativeHomooligomerInfo
+            | Self::SolubleCoreCropAvailable
+            | Self::TerminalBoundaryCap
+            | Self::WhereFilterEmpty => PostCropEvalScope::RawOnlyInvariant,
+        }
+    }
 }
 
 impl_closed_code_enum!(

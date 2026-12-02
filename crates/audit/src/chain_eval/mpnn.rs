@@ -28,12 +28,12 @@ use pvault_3d::{
     compute_experimental_bfactor_z_scores, compute_spatial_conservation_and_hse,
 };
 use pvault_core::epistasis::{
-    ConstructFitnessSummary, FitnessSource, HoistedClusterEpistasisTable, Indel3dAtomSite,
-    Indel3dContext, Mpnn3dOnlyOptions, MpnnComplexConditioningMode, MpnnConditioningProvenance,
-    MpnnEnsembleScale, MpnnMembranePriorMode, MpnnScaleInput, MsaFusionContext,
-    MsaMpnnConstructInput, MutationalEffectClass, SiteFusionReliability,
-    apply_msa_plus_mpnn_to_construct_fitness, build_tm_helix_mask,
-    evaluate_mpnn_3d_only_construct_with_options, project_seq_mask_to_atoms,
+    CompartmentRedoxRegime, ConstructFitnessSummary, EpistasisSiteSafetyContext, FitnessSource,
+    HoistedClusterEpistasisTable, Indel3dAtomSite, Indel3dContext, Mpnn3dOnlyOptions,
+    MpnnComplexConditioningMode, MpnnConditioningProvenance, MpnnEnsembleScale,
+    MpnnMembranePriorMode, MpnnScaleInput, MsaFusionContext, MsaMpnnConstructInput,
+    MutationalEffectClass, SiteFusionReliability, apply_msa_plus_mpnn_to_construct_fitness,
+    build_tm_helix_mask, evaluate_mpnn_3d_only_construct_with_options, project_seq_mask_to_atoms,
     project_table_patch_conservation_to_atoms,
 };
 use pvault_core::types::{
@@ -730,6 +730,8 @@ pub(crate) struct ChainMpnnCache {
     base_atom_reliability: Vec<SiteFusionReliability>,
     base_indel_geom_key: Option<IndelGeomCacheKey>,
     base_indel_3d_geom: Vec<BaseIndel3dAtomGeom>,
+    cofactor_blind_key: Option<AtomReliabilityCacheKey>,
+    cofactor_blind_atom_mask: Vec<bool>,
 }
 
 impl ChainMpnnCache {
@@ -776,6 +778,20 @@ impl ChainMpnnCache {
     ) -> Vec<Indel3dAtomSite> {
         let base_geom = self.base_indel_3d_geom(p3d).to_vec();
         finalize_indel_3d_atom_sites(&base_geom, reliability, mpnn_ddg_nats)
+    }
+
+    /// Returns a cached 0-based `p3d` atom mask of verified 3D metal-coordinating ligands and
+    /// 3D disulfide-bridged cysteines where cofactor-blind apo-`ProteinMPNN` positive $\Delta\Delta G$
+    /// credit must be suppressed (`INV-T1-7`).
+    pub(crate) fn cofactor_blind_atom_mask(&mut self, p3d: &PrecomputedCluster3d) -> Vec<bool> {
+        let key = AtomReliabilityCacheKey::from_p3d(p3d, false);
+        if self.cofactor_blind_key != Some(key)
+            || self.cofactor_blind_atom_mask.len() != p3d.atoms0.len()
+        {
+            self.cofactor_blind_key = Some(key);
+            self.cofactor_blind_atom_mask = compute_cofactor_blind_atom_mask(p3d);
+        }
+        self.cofactor_blind_atom_mask.clone()
     }
 
     /// Resolves and caches the fused `PV3DASM2` Biological Assembly 1 oligomer context
@@ -1518,6 +1534,97 @@ pub(crate) struct MsaPlusMpnnSingleInput<'a> {
     pub(crate) mpnn_models: &'a MpnnModelSet,
 }
 
+fn compute_cofactor_blind_atom_mask(p3d: &PrecomputedCluster3d) -> Vec<bool> {
+    let n = p3d.atoms0.len();
+    let seq = p3d.active_3d_residues();
+    let len = n.min(seq.len());
+    if len == 0 {
+        return vec![false; n];
+    }
+    let mut metal_codes = Vec::new();
+    let mut metal_contacts = Vec::new();
+    if p3d
+        .resolved_3d
+        .bound_cofactors
+        .iter()
+        .any(pvault_core::types::CofactorCode::is_coordinating_metal_or_cluster)
+    {
+        for &code in &p3d.resolved_3d.bound_cofactors {
+            if code.is_coordinating_metal_or_cluster() && !metal_codes.contains(&code) {
+                metal_codes.push(code);
+            }
+        }
+        metal_contacts.extend_from_slice(&p3d.resolved_3d.cofactor_contact_positions);
+    }
+    metal_contacts.sort_unstable();
+    metal_contacts.dedup();
+    let has_cys_or_his = seq[..len]
+        .iter()
+        .filter(|&&r| matches!(r, Residue::C | Residue::H))
+        .count()
+        >= 2;
+    if metal_codes.is_empty() && !has_cys_or_his {
+        return vec![false; n];
+    }
+    let holo_masks = (!metal_codes.is_empty()).then(|| {
+        pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
+            atoms: &p3d.atoms0,
+            template_residues: &seq[..len],
+            construct_atom_residues: None,
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: &p3d.resolved_3d.ensemble.state0.gap_runs,
+            bound_cofactors: &metal_codes,
+            raw_cofactor_contacts_0based: &metal_contacts,
+        })
+    });
+    let (per_res, summary) =
+        pvault_3d::compute_spatial_conservation_hse_sap_with_input(&pvault_3d::HseSapInput {
+            residues: Some(&seq[..len]),
+            native_residues: Some(&seq[..len]),
+            chi_frame: Some(&p3d.resolved_3d.ensemble.state0),
+            polymer_gap_runs: &p3d.resolved_3d.ensemble.state0.gap_runs,
+            motif_metal_ligand_mask: holo_masks
+                .as_ref()
+                .map(|m| m.motif_metal_ligand_mask.as_slice()),
+            motif_binuclear_ligand_mask: holo_masks
+                .as_ref()
+                .map(|m| m.motif_binuclear_ligand_mask.as_slice()),
+            ..pvault_3d::HseSapInput::new(&p3d.atoms0)
+        });
+    let mut mask = vec![false; n];
+    if let Some(hm) = holo_masks.as_ref() {
+        for (slot, &flag) in mask.iter_mut().zip(hm.motif_metal_ligand_mask.iter()) {
+            if flag {
+                *slot = true;
+            }
+        }
+        for &atom_idx in &hm.verified_atom_indices {
+            if let Some(slot) = mask.get_mut(atom_idx) {
+                *slot = true;
+            }
+        }
+    }
+    for pos1 in summary.metal_coordinated_residues {
+        let idx = pos1.to_0based().as_usize();
+        if let Some(slot) = mask.get_mut(idx) {
+            *slot = true;
+        }
+    }
+    for (idx, spot) in per_res.iter().enumerate() {
+        if matches!(
+            spot.cys_redox_state,
+            Some(
+                pvault_3d::CysRedoxState::DisulfideBridged
+                    | pvault_3d::CysRedoxState::MetalCoordinated
+            )
+        ) && let Some(slot) = mask.get_mut(idx)
+        {
+            *slot = true;
+        }
+    }
+    mask
+}
+
 /// Evaluates Mode 1 (`MsaPlusMpnn3d`) scale-equalized single-construct fitness conditioned on
 /// `P_overlaid` (`ref_residues`), returning `None` cleanly if `p3d` exceeds `MAX_MPNN_RESIDUES`,
 /// coverage `< 50%`, or ensemble scale abstains.
@@ -1547,6 +1654,7 @@ pub(crate) fn try_apply_msa_plus_mpnn_single_fitness(
         Some((inp.table, &ref_to_col)),
         eval.provenance,
     );
+    let cofactor_blind_mask = cache.cofactor_blind_atom_mask(inp.p3d);
     let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
         table: inp.table,
         ref_residues: inp.ref_residues,
@@ -1566,6 +1674,11 @@ pub(crate) fn try_apply_msa_plus_mpnn_single_fitness(
             ref_to_mpnn_atom: &ref_to_atom,
             mpnn_ddg_nats: &ddg_out.ddg_log_odds,
             atom_reliability: Some(&atom_reliability),
+            site_safety: EpistasisSiteSafetyContext {
+                cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
+                    .then_some(&cofactor_blind_mask),
+                redox_regime: CompartmentRedoxRegime::ReducingCytosol,
+            },
         },
     ))
 }
@@ -1927,6 +2040,7 @@ fn score_explicit_parent_mpnn_slice(
     );
     let indel_3d_sites =
         cache.finalize_indel_3d_sites(inp.p3d, &atom_reliability, Some(&eval.ddg.ddg_log_odds));
+    let cofactor_blind_mask = cache.cofactor_blind_atom_mask(inp.p3d);
     let res = evaluate_mpnn_3d_only_construct_with_options(
         slice.mature_sub,
         slice.parent_sub,
@@ -1945,6 +2059,11 @@ fn score_explicit_parent_mpnn_slice(
             invalid_entry_indices: &[],
             site_track: None,
             expressed_parent_residues: None,
+            site_safety: EpistasisSiteSafetyContext {
+                cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
+                    .then_some(&cofactor_blind_mask),
+                redox_regime: CompartmentRedoxRegime::ReducingCytosol,
+            },
         },
         Some(parent_label.to_owned()),
     );
@@ -2080,6 +2199,7 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
     );
     let indel_3d_sites =
         cache.finalize_indel_3d_sites(inp.p3d, &atom_reliability, Some(&ddg_out.ddg_log_odds));
+    let cofactor_blind_mask = cache.cofactor_blind_atom_mask(inp.p3d);
     let template_acc = inp.p3d.resolved_3d.primary_accession.clone();
     let mut res = evaluate_mpnn_3d_only_construct_with_options(
         inp.mature_residues,
@@ -2099,6 +2219,11 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
             invalid_entry_indices: &[],
             site_track: None,
             expressed_parent_residues: None,
+            site_safety: EpistasisSiteSafetyContext {
+                cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
+                    .then_some(&cofactor_blind_mask),
+                redox_regime: CompartmentRedoxRegime::ReducingCytosol,
+            },
         },
         template_acc.clone(),
     );
@@ -2261,6 +2386,7 @@ pub(crate) struct PreparedBatchMpnnBundle {
     pub(crate) ddg_out: Arc<MpnnTiedDdgOutput>,
     pub(crate) atom_reliability: Vec<SiteFusionReliability>,
     pub(crate) indel_3d_sites: Vec<Indel3dAtomSite>,
+    pub(crate) cofactor_blind_atom_mask: Vec<bool>,
     pub(crate) mpnn_model: &'static str,
 }
 
@@ -2274,6 +2400,11 @@ impl PreparedBatchMpnnBundle {
             ddg_log_odds: &self.ddg_out.ddg_log_odds,
             atom_reliability: Some(&self.atom_reliability),
             model_label: Some(self.mpnn_model),
+            site_safety: EpistasisSiteSafetyContext {
+                cofactor_blind_mpnn_atom_mask: (!self.cofactor_blind_atom_mask.is_empty())
+                    .then_some(&self.cofactor_blind_atom_mask),
+                redox_regime: CompartmentRedoxRegime::ReducingCytosol,
+            },
         }
     }
 
@@ -2328,6 +2459,7 @@ pub(crate) fn prepare_batch_mpnn_bundle(
     })?;
     let indel_3d_sites =
         cache.finalize_indel_3d_sites(p3d, &atom_reliability, Some(&ddg_out.ddg_log_odds));
+    let cofactor_blind_atom_mask = cache.cofactor_blind_atom_mask(p3d);
     let mut col_to_mpnn_atom = vec![None; table.centroid_residues.len()];
     for (r_idx, &opt_col) in ref_to_col.iter().enumerate() {
         if let (Some(col_idx), Some(atom_idx)) = (opt_col, ref_to_atom[r_idx])
@@ -2349,6 +2481,7 @@ pub(crate) fn prepare_batch_mpnn_bundle(
         ddg_out,
         atom_reliability,
         indel_3d_sites,
+        cofactor_blind_atom_mask,
         mpnn_model,
     })
 }

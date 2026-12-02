@@ -221,8 +221,10 @@ impl DiffAccumulator {
                     let site_rel = mpnn
                         .atom_reliability
                         .and_then(|rel| rel.get(atom_idx).copied());
-                    if let Some(overhang_bits) =
-                        mpnn.scale.combine_3d_only_overhang_site(ddg, site_rel)
+                    let cofactor_blind = mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
+                    if let Some(overhang_bits) = mpnn
+                        .scale
+                        .combine_3d_only_overhang_site_with_safety(ddg, site_rel, cofactor_blind)
                     {
                         scored_3d = true;
                         self.s_3d_count = self.s_3d_count.saturating_add(1);

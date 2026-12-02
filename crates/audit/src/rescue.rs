@@ -68,6 +68,13 @@ pub enum ProssRescueAbstention {
     MembraneIntent,
     /// Non-globular / extended fold authority (`P1-2`): shared `ChainEligibility` abstention across PROSS & `SERp`.
     NonGlobularFold,
+    /// Exposed `SAP-8Å` hydrophobic patch sites existed (`sap_qualifying_sites > 0` or `max_sap_8a >= 0.85`),
+    /// yet every candidate was gated out by conservation, protection, backbone, redox, or MPNN vetoes;
+    /// retires misleading `PROSS_RESCUE_NONE_NEEDED` (`INV-T1-2`).
+    AllCandidatesGatedOut {
+        gate_rejections: pvault_3d::ProssGateRejectionCounts,
+        max_sap_8a: f32,
+    },
 }
 
 /// Closed 1-byte post-crop-aware mutagenic rescue eligibility ADT governing `PROSS`, `SERp`, and
@@ -806,6 +813,8 @@ struct UnifiedSerpDepthSummary {
 struct UnifiedDomainRescueAccumulator {
     all_scored_serp: Vec<(f32, pvault_3d::SerpPatchDto)>,
     all_ranked_pross: Vec<TaggedProssCandidate>,
+    pross_gate_rejections: pvault_3d::ProssGateRejectionCounts,
+    max_domain_sap_8a: f32,
     serp_depth: UnifiedSerpDepthSummary,
     any_pross_qualified: bool,
     max_shallow_pross_neff: f32,
@@ -878,6 +887,11 @@ fn accumulate_domain_pross_candidates(
         None
     };
 
+    for spot in &dom.per_res_hse {
+        if spot.sap_8a.is_finite() && spot.sap_8a > acc.max_domain_sap_8a {
+            acc.max_domain_sap_8a = spot.sap_8a;
+        }
+    }
     if deep_pross {
         acc.any_pross_qualified = true;
         let (guidance, source) = match mpnn_out.as_deref() {
@@ -889,41 +903,50 @@ fn accumulate_domain_pross_candidates(
             ),
             None => (None, pvault_3d::ProssRescueSource::MsaOnly),
         };
+        let outcome = pvault_3d::propose_pross_surface_rescue_ranked_with_options(
+            &dom.per_res_hse,
+            &effective_priors,
+            pvault_3d::ProssRescueOptions {
+                backbone_filter,
+                quality_track,
+                mpnn_guidance: guidance,
+            },
+        );
+        acc.pross_gate_rejections
+            .saturating_add_assign(outcome.gate_rejections);
         acc.all_ranked_pross.extend(
-            pvault_3d::propose_pross_surface_rescue_ranked_with_options(
-                &dom.per_res_hse,
-                &effective_priors,
-                pvault_3d::ProssRescueOptions {
-                    backbone_filter,
-                    quality_track,
-                    mpnn_guidance: guidance,
-                },
-            )
-            .into_iter()
-            .map(|dto| TaggedProssCandidate { dto, source }),
+            outcome
+                .proposals
+                .into_iter()
+                .map(|dto| TaggedProssCandidate { dto, source }),
         );
     } else if let Some(out) = mpnn_out.as_deref() {
         acc.any_pross_qualified = true;
         let eff_neff = if has_real_clade { clade_neff } else { 1.0 };
-        acc.all_ranked_pross.extend(
-            pvault_3d::propose_pross_surface_rescue_ranked_with_options(
-                &dom.per_res_hse,
-                &effective_priors,
-                pvault_3d::ProssRescueOptions {
-                    backbone_filter,
-                    quality_track,
-                    mpnn_guidance: Some(pvault_3d::ProssMpnnGuidance::Mpnn3dOnly {
-                        ddg_log_odds: &out.ddg_log_odds,
-                        clade_neff: eff_neff,
-                    }),
-                },
-            )
-            .into_iter()
-            .map(|dto| TaggedProssCandidate {
-                dto,
-                source: pvault_3d::ProssRescueSource::SolubleMpnn3dOnly,
-            }),
+        let outcome = pvault_3d::propose_pross_surface_rescue_ranked_with_options(
+            &dom.per_res_hse,
+            &effective_priors,
+            pvault_3d::ProssRescueOptions {
+                backbone_filter,
+                quality_track,
+                mpnn_guidance: Some(pvault_3d::ProssMpnnGuidance::Mpnn3dOnly {
+                    ddg_log_odds: &out.ddg_log_odds,
+                    clade_neff: eff_neff,
+                }),
+            },
         );
+        acc.pross_gate_rejections
+            .saturating_add_assign(outcome.gate_rejections);
+        acc.all_ranked_pross
+            .extend(
+                outcome
+                    .proposals
+                    .into_iter()
+                    .map(|dto| TaggedProssCandidate {
+                        dto,
+                        source: pvault_3d::ProssRescueSource::SolubleMpnn3dOnly,
+                    }),
+            );
     } else if has_real_clade {
         update_max_shallow_depth(
             &mut acc.max_shallow_pross_neff,
@@ -1124,6 +1147,8 @@ fn merge_unified_serp_patches(
 
 fn finalize_unified_pross_proposals(
     mut all_ranked_pross: Vec<TaggedProssCandidate>,
+    gate_rejections: pvault_3d::ProssGateRejectionCounts,
+    max_domain_sap_8a: f32,
     serp_abstention: Option<SerpRescueAbstention>,
     ctx: &UnifiedRescueCtx<'_>,
 ) -> (
@@ -1155,14 +1180,36 @@ fn finalize_unified_pross_proposals(
     let deduped: Vec<pvault_3d::ProssRescueMutationDto> =
         deduped_tagged.iter().map(|t| t.dto).collect();
     if deduped.is_empty() {
+        let surface_is_clean = gate_rejections.sap_qualifying_sites == 0
+            && max_domain_sap_8a < pvault_3d::SAP_8A_PATCH_THRESHOLD;
+        if surface_is_clean {
+            return (
+                Vec::new(),
+                None,
+                None,
+                Some(
+                    "3D PROSS surface solubilization completed with 0 qualifying hydrophobic surface patches (solvent-exposed surface is already hydrophilic)."
+                        .to_owned(),
+                ),
+            );
+        }
+        let breakdown = gate_rejections.format_non_zero_breakdown();
+        let detail = if breakdown.is_empty() {
+            "all exposed hydrophobic patch candidates were gated out".to_owned()
+        } else {
+            format!("per-gate rejections: {breakdown}")
+        };
         return (
             Vec::new(),
             None,
-            None,
-            Some(
-                "3D PROSS surface solubilization completed with 0 qualifying hydrophobic surface mutations (solvent-exposed surface is already hydrophilic, evolutionarily conserved, or protected by interface/cofactor masks)."
-                    .to_owned(),
-            ),
+            Some(ProssRescueAbstention::AllCandidatesGatedOut {
+                gate_rejections,
+                max_sap_8a: max_domain_sap_8a,
+            }),
+            Some(format!(
+                "3D PROSS surface solubilization found {} qualifying hydrophobic site(s) (max SAP-8Å = {max_domain_sap_8a:.2}), but 0 mutations survived evolutionary/structural/protection gates ({detail}).",
+                gate_rejections.sap_qualifying_sites
+            )),
         );
     }
     let filtered = filter_pross_proposals_colloidal_safe(
@@ -1365,7 +1412,13 @@ pub(crate) fn evaluate_unified_domains_rescue_tracks(
         if let Some((abs, note)) = check_unified_pross_abstention(&acc, serp_abstention, ctx) {
             (Vec::new(), None, Some(abs), Some(note))
         } else {
-            finalize_unified_pross_proposals(acc.all_ranked_pross, serp_abstention, ctx)
+            finalize_unified_pross_proposals(
+                acc.all_ranked_pross,
+                acc.pross_gate_rejections,
+                acc.max_domain_sap_8a,
+                serp_abstention,
+                ctx,
+            )
         };
     (
         RescueTrackOutcome::from_optional_abstention(pross_mutations, pross_abstention),

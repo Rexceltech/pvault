@@ -546,7 +546,10 @@ pub(crate) fn dedup_post_crop_against_raw(
             .iter()
             .filter_map(|d| d.as_issue().filter(|i| i.code == code))
             .collect();
-        if !raw_rows.is_empty() && post_rows.is_empty() {
+        if !raw_rows.is_empty()
+            && post_rows.is_empty()
+            && code.post_crop_scope() == codes::PostCropEvalScope::ReEvaluatedOnCrop
+        {
             resolved_codes.push(code);
         } else if !raw_rows.is_empty() && issue_multisets_equal(&raw_rows, &post_rows) {
             unchanged_issue_codes.push(code);
@@ -622,4 +625,60 @@ pub(crate) fn dedup_all_reconciled_post_crop_diagnostics(
     }
     out_diags.extend(complex_rows);
     (out_diags, resolved_codes)
+}
+
+#[cfg(test)]
+mod tier1_post_crop_scope_tests {
+    use super::codes::PostCropEvalScope;
+    use super::*;
+    use crate::dto::{AuditIssueDto, AuditIssueSeverity};
+    use pvault_core::biophysics::ConstructDiagnosticCategory;
+
+    #[test]
+    fn tier1_post_crop_scope_blocks_raw_only_unclassified_ligand_note_from_resolved_codes() {
+        assert_eq!(
+            AuditIssueCode::CofactorSmallMoleculeLigandNote.post_crop_scope(),
+            PostCropEvalScope::RawOnlyInvariant
+        );
+        assert_eq!(
+            AuditIssueCode::HydrophobicSurfacePatch3d.post_crop_scope(),
+            PostCropEvalScope::ReEvaluatedOnCrop
+        );
+        assert_eq!(
+            AuditIssueCode::SignalPeptideInCytosolic.post_crop_scope(),
+            PostCropEvalScope::ReEvaluatedOnCrop
+        );
+        let mut raw_sink = DiagnosticSink::new();
+        raw_sink.emit_issue(AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Info,
+            ConstructDiagnosticCategory::ChemicalLiability,
+            None,
+            AuditIssueCode::CofactorSmallMoleculeLigandNote,
+            "unclassified bound 3D ligand".to_owned(),
+        ));
+        raw_sink.emit_issue(AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::TopologyAndIntent,
+            None,
+            AuditIssueCode::SignalPeptideInCytosolic,
+            "native SP".to_owned(),
+        ));
+        let mut post_sink = DiagnosticSink::new();
+        post_sink.emit_pass_chain(1, AuditPassCode::Surface3dAndCysPass);
+        let delta = dedup_post_crop_against_raw(raw_sink.as_slice(), post_sink.into_emissions());
+        assert!(
+            delta
+                .resolved_codes
+                .contains(&AuditIssueCode::SignalPeptideInCytosolic)
+        );
+        assert!(
+            !delta
+                .resolved_codes
+                .contains(&AuditIssueCode::CofactorSmallMoleculeLigandNote),
+            "RawOnlyInvariant code must NEVER leak into post_crop.resolved_codes: {:?}",
+            delta.resolved_codes
+        );
+    }
 }

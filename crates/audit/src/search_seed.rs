@@ -917,10 +917,23 @@ fn seed_empty_chains_from_parent(
         *seeded_from_parent = true;
         return Ok(true);
     }
+    // Direct WT audit via `parent` alone (single accession or multi-chain FASTA) without requiring
+    // redundant `fasta`, `mutations`, or `dms_window` (`INV-T1-B8`).
     if !cluster_pin.is_pinned() && !has_candidate_seqs {
-        anyhow::bail!(
-            "parent requires a construct sequence/FASTA, construct_seqs batch, scan_mutagenesis_span, or cluster_id/family target"
-        );
+        let seeded: Vec<ParsedFastaChain> = raw_parents
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| ParsedFastaChain {
+                chain_id: u16::try_from(idx).unwrap_or(u16::MAX),
+                header: p.label.clone(),
+                raw_header: p.label.clone(),
+                residues: p.residues.clone(),
+                termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+            })
+            .collect();
+        parsed.replace_with_seeded_chains(seeded);
+        *seeded_from_parent = true;
+        return Ok(true);
     }
     Ok(false)
 }

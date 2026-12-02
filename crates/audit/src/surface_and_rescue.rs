@@ -3439,12 +3439,14 @@ fn build_surface_and_dipole_masks_for_bounds(
     (surface_mask, dipole_mask)
 }
 
-/// Applies Stage-1 topology spans (`TM`, `SP`, `idr`) and disulfide Cys flags onto a
-/// [`pvault_core::epistasis::PerResidue3dSiteTrack`] (`RM-171`, `INV-AUDIT-STAGE-SSOT-3`).
+/// Applies Stage-1 topology spans (`TM`, `SP`, `idr`), disulfide Cys, and verified 3D metal-ligand
+/// flags onto a [`pvault_core::epistasis::PerResidue3dSiteTrack`] (`RM-171`, `INV-AUDIT-STAGE-SSOT-3`,
+/// `INV-T1-7`).
 fn apply_1d_topology_and_disulfide_flags(
     track: &mut pvault_core::epistasis::PerResidue3dSiteTrack,
     active_crop: &SolubleCoreCropDto,
     disulfide_bonded_cys_1based: &[ConstructPos1],
+    metal_coordinated_residues_1based: &[ConstructPos1],
 ) {
     use pvault_core::biophysics::TopologySpanKind;
     use pvault_core::epistasis::Site1dFlags;
@@ -3469,29 +3471,47 @@ fn apply_1d_topology_and_disulfide_flags(
             slot.flags.set(Site1dFlags::DISULFIDE);
         }
     }
+    for &pos1 in metal_coordinated_residues_1based {
+        let q0 = usize::from(pos1.get().saturating_sub(1));
+        if let Some(slot) = track.entries.get_mut(q0) {
+            slot.flags.set(Site1dFlags::METAL_LIGAND);
+        }
+    }
 }
 
-/// Builds the flat 1D per-residue 3D site track (`RM-171`, `INV-AUDIT-STAGE-SSOT-3`) in one
-/// linear pass over evaluated Stage-3 domains using `.p3d` v5 ground truth (`HSE-up`, Kabsch–Sander
-/// DSSP, vetted `PV3DCOF2` `cof:<CCD>`, `PV3DASM2` `iface:<partner>@<d:.1>A`, disulfides, and
-/// Stage-1 `TM`/`SP`/`idr`).
+/// Builds the flat 1D per-residue 3D site track (`RM-171`, `INV-AUDIT-STAGE-SSOT-3`, `INV-T1-7`)
+/// in one linear pass over evaluated Stage-3 domains using `.p3d` v5 ground truth (`HSE-up`,
+/// Kabsch–Sander DSSP, vetted `PV3DCOF2` `cof:<CCD>`, `PV3DASM2` `iface:<partner>@<d:.1>A`,
+/// disulfides, verified metal ligands, and Stage-1 `TM`/`SP`/`idr`).
+struct SiteTrackInputs<'a> {
+    construct_len: usize,
+    active_crop: &'a SolubleCoreCropDto,
+    domains: &'a [ProjectedDomain3d],
+    verified_3d_cofactors: &'a [CofactorCode],
+    disulfide_bonded_cys_1based: &'a [ConstructPos1],
+    metal_coordinated_residues_1based: &'a [ConstructPos1],
+}
+
 fn build_per_residue_3d_site_track<S: VaultStorage>(
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
-    construct_len: usize,
-    active_crop: &SolubleCoreCropDto,
-    domains: &[ProjectedDomain3d],
-    verified_3d_cofactors: &[CofactorCode],
-    disulfide_bonded_cys_1based: &[ConstructPos1],
+    inp: &SiteTrackInputs<'_>,
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> pvault_core::epistasis::PerResidue3dSiteTrack {
     use pvault_core::epistasis::{
         PerResidue3dSiteTrack, ResidueBurialClass, ResidueDsspClass, SmallAsciiTag,
     };
     use pvault_core::types::LigandSiteRankKey;
-    use pvault_storage::p3d::EnsembleResolutionSource;
 
+    let construct_len = inp.construct_len;
+    let domains = inp.domains;
+    let verified_3d_cofactors = inp.verified_3d_cofactors;
     let mut track = PerResidue3dSiteTrack::empty(construct_len);
-    apply_1d_topology_and_disulfide_flags(&mut track, active_crop, disulfide_bonded_cys_1based);
+    apply_1d_topology_and_disulfide_flags(
+        &mut track,
+        inp.active_crop,
+        inp.disulfide_bonded_cys_1based,
+        inp.metal_coordinated_residues_1based,
+    );
     if domains.is_empty() || construct_len == 0 {
         return track;
     }
@@ -3537,57 +3557,77 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
             }
         }
 
-        // Vetted PV3DCOF2 cofactor pocket membership (`cof:<CCD>`), tie-broken deterministically
-        // by `(LigandSiteRankKey desc, ccd_ascii asc)`.
         if let Some(reader) = p3d_reader {
-            let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-                dom.template.resolved_3d.source;
-            for entry in reader.chain_ligand_entries_iter(chain_id) {
-                let is_vetted = verified_3d_cofactors.contains(&entry.code)
-                    || dom
-                        .verified_cofactor_spans
-                        .iter()
-                        .any(|vc| vc.code == entry.code);
-                if !is_vetted {
-                    continue;
-                }
-                let ccd_str = entry.code.as_str().trim();
-                let Some(tag) = SmallAsciiTag::from_ascii_str(ccd_str) else {
-                    continue;
-                };
-                let rank_key = LigandSiteRankKey::for_entry(
-                    entry.code,
-                    entry.chemistry,
-                    entry.contact_positions.len(),
-                    0,
-                );
-                for &atom_idx16 in entry.contact_positions {
-                    let a_idx = usize::from(atom_idx16);
-                    let Some(local_q) = dom.projection.atom_to_construct_usize(a_idx) else {
-                        continue;
-                    };
-                    let Some(construct_q) = dom.residue_map.local_to_construct0(local_q) else {
-                        continue;
-                    };
-                    if construct_q >= construct_len {
-                        continue;
-                    }
-                    let replace = match best_cof_rank[construct_q] {
-                        None => true,
-                        Some((cur_key, cur_tag)) => {
-                            rank_key > cur_key
-                                || (rank_key == cur_key && tag.as_str() < cur_tag.as_str())
-                        }
-                    };
-                    if replace {
-                        best_cof_rank[construct_q] = Some((rank_key, tag));
-                        track.entries[construct_q].cofactor_ccd = Some(tag);
-                    }
-                }
-            }
+            apply_vetted_cofactor_pocket_tags(
+                reader,
+                dom,
+                verified_3d_cofactors,
+                &mut best_cof_rank,
+                &mut track,
+            );
         }
     }
     track
+}
+
+fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
+    reader: &pvault_storage::p3d::StructureVaultReader<S>,
+    dom: &ProjectedDomain3d,
+    verified_3d_cofactors: &[pvault_core::types::CofactorCode],
+    best_cof_rank: &mut [Option<(
+        pvault_core::types::LigandSiteRankKey,
+        pvault_core::epistasis::SmallAsciiTag,
+    )>],
+    track: &mut pvault_core::epistasis::PerResidue3dSiteTrack,
+) {
+    use pvault_core::epistasis::SmallAsciiTag;
+    use pvault_core::types::LigandSiteRankKey;
+    use pvault_storage::p3d::EnsembleResolutionSource;
+
+    let construct_len = track.entries.len();
+    let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+        dom.template.resolved_3d.source;
+    for entry in reader.chain_ligand_entries_iter(chain_id) {
+        let is_vetted = verified_3d_cofactors.contains(&entry.code)
+            || dom
+                .verified_cofactor_spans
+                .iter()
+                .any(|vc| vc.code == entry.code);
+        if !is_vetted {
+            continue;
+        }
+        let Some(tag) = SmallAsciiTag::from_ascii_str(entry.code.as_str().trim()) else {
+            continue;
+        };
+        let rank_key = LigandSiteRankKey::for_entry(
+            entry.code,
+            entry.chemistry,
+            entry.contact_positions.len(),
+            0,
+        );
+        for &atom_idx16 in entry.contact_positions {
+            let a_idx = usize::from(atom_idx16);
+            let Some(local_q) = dom.projection.atom_to_construct_usize(a_idx) else {
+                continue;
+            };
+            let Some(construct_q) = dom.residue_map.local_to_construct0(local_q) else {
+                continue;
+            };
+            if construct_q >= construct_len {
+                continue;
+            }
+            let replace = match best_cof_rank[construct_q] {
+                None => true,
+                Some((cur_key, cur_tag)) => {
+                    rank_key > cur_key || (rank_key == cur_key && tag.as_str() < cur_tag.as_str())
+                }
+            };
+            if replace {
+                best_cof_rank[construct_q] = Some((rank_key, tag));
+                track.entries[construct_q].cofactor_ccd = Some(tag);
+            }
+        }
+    }
 }
 
 fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDomain3dOutcome {
@@ -3654,6 +3694,7 @@ fn build_no_surface_3d_outcome(inp: &UnifiedDomain3dEvalInput<'_>) -> UnifiedDom
         &mut site_track,
         inp.active_crop,
         &disulfide_bonded_cys_1based,
+        &[],
     );
 
     UnifiedDomain3dOutcome {
@@ -3723,11 +3764,14 @@ fn assemble_unified_structural_model<S: VaultStorage>(
     let site_track = if inp.suite.has_batch() {
         build_per_residue_3d_site_track(
             p3d_reader,
-            construct_len,
-            inp.active_crop,
-            &domains,
-            &acc.verified_3d_cofactors,
-            &acc.disulfide_bonded_cys_1based,
+            &SiteTrackInputs {
+                construct_len,
+                active_crop: inp.active_crop,
+                domains: &domains,
+                verified_3d_cofactors: &acc.verified_3d_cofactors,
+                disulfide_bonded_cys_1based: &acc.disulfide_bonded_cys_1based,
+                metal_coordinated_residues_1based: &surface_audit.metal_coordinated_residues,
+            },
             mpnn_cache,
         )
     } else {

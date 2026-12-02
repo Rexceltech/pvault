@@ -324,6 +324,8 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
     crate::ChainEvaluatedSummary {
         chain_id: chain.chain_id,
         identical_to_chain_id: chain.identical_to_chain_id,
+        seq_len: chain.seq_len,
+        has_homologous_cluster: chain.cluster_id.is_some(),
         biology,
         cleavage_mechanism,
         primary_template_source,

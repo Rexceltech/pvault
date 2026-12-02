@@ -15,6 +15,11 @@ use crate::nerf::{BackboneResidueAtoms, dot, sub};
 use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
 
+/// Calibrated extreme `SAP-8Å` hydrophobic patch warning threshold (`1.65`, Chennamsetty et al. 2009 /
+/// Lauer et al. 2012) for folded globular soluble chains (`0%` false-positive rate across wild-type
+/// soluble proteins, catching engineered surface hydrophobic patches such as `CA2_8W` at `2.047`; `INV-T1-2`).
+pub const EXTREME_SAP_8A_WARNING_THRESHOLD: f32 = 1.65;
+
 /// Maximum bilateral contiguous stem walk (`<= 10` peptide-bonded residues in each direction,
 /// covering canonical $\beta$-hairpins and antibody CDR-H3 loops up to ~19 residues) verifying
 /// that a protruding loop/hairpin/CDR tip (`5 <= coord_10a < 10`) is anchored on BOTH N- and

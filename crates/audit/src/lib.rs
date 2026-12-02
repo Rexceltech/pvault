@@ -1652,6 +1652,8 @@ impl ValidProteinSubsetSummary {
 pub(crate) struct ChainEvaluatedSummary {
     pub(crate) chain_id: u32,
     pub(crate) identical_to_chain_id: Option<u32>,
+    pub(crate) seq_len: usize,
+    pub(crate) has_homologous_cluster: bool,
     pub(crate) biology: chain_eval::ChainBiologyClass,
     pub(crate) cleavage_mechanism: pvault_core::biophysics::CleavageMechanism,
     pub(crate) primary_template_source: Option<pvault_core::types::StructureSource>,
@@ -1689,6 +1691,8 @@ impl ChainEvaluatedSummary {
         Self {
             chain_id,
             identical_to_chain_id: Some(rep_chain_id),
+            seq_len: self.seq_len,
+            has_homologous_cluster: self.has_homologous_cluster,
             biology: self.biology,
             cleavage_mechanism: self.cleavage_mechanism,
             primary_template_source: self.primary_template_source,
@@ -1707,6 +1711,8 @@ impl ChainEvaluatedSummary {
         Self {
             chain_id,
             identical_to_chain_id,
+            seq_len: 0,
+            has_homologous_cluster: false,
             biology: chain_eval::ChainBiologyClass::default(),
             cleavage_mechanism: pvault_core::biophysics::CleavageMechanism::None,
             primary_template_source: None,
@@ -1876,9 +1882,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             valid_summaries,
             novelty_eval,
         );
-        let allow_novel_target_pass = valid_summaries
-            .iter()
-            .all(|s| s.biology.complexity.is_normal());
+        let allow_novel_target_pass = !valid_summaries.is_empty()
+            && valid_summaries.iter().all(|s| {
+                s.biology.complexity.is_normal()
+                    && s.seq_len >= 50
+                    && (s.has_homologous_cluster || s.primary_template_source.is_some())
+            });
         diagnostics::multimer::emit_pdb_novelty_and_assembly_diagnostics(
             novelty_eval,
             allow_novel_target_pass,

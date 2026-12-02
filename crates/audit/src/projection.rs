@@ -827,6 +827,13 @@ pub(crate) struct AtomEvolutionaryPriorInput<'a> {
 /// Columns with `eff_depth < MIN_PROSS_MSA_NEFF (20.0)` or non-canonical `wt_residue` (`>= 20`)
 /// populate `aa_log2_odds = [f32::NEG_INFINITY; 20]` so PROSS abstains cleanly while `SERp`
 /// retains exact MSA Shannon-entropy conservation via `has_msa_coverage`.
+/// Relative epistatic clash veto threshold (bits) for PROSS surface candidate selection
+/// (`rel_epistasis = epistasis_row[aa] - epistasis_row[wt] < -0.25`; `INV-T1-3`).
+/// Rebasing against `epistasis_row[wt]` preserves exact wild-type clash rejection while letting
+/// engineered hydrophobic surface mutations (e.g. `CA2_8W`) recover back toward the wild-type
+/// evolutionary consensus (`rel_epistasis > 0`).
+const PROSS_EPISTASIS_VETO_BITS: f32 = -0.25;
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -851,6 +858,7 @@ fn compute_column_aa_priors(
     if !wt_delta.is_finite() {
         return (aa_log2_odds, aa_freq_pct);
     }
+    let wt_epi = epistasis_row[wt_idx];
     for (aa_idx, (&raw_delta, &pct)) in col_stat
         .dms_delta_e
         .iter()
@@ -865,7 +873,8 @@ fn compute_column_aa_priors(
             continue;
         }
         let mut rebased = raw_delta - wt_delta;
-        if rebased >= 0.0 && pct >= 5 && epistasis_row[aa_idx] < -0.25 {
+        let rel_epistasis = epistasis_row[aa_idx] - wt_epi;
+        if rebased >= 0.0 && pct >= 5 && rel_epistasis < PROSS_EPISTASIS_VETO_BITS {
             rebased = -1.0;
         }
         aa_log2_odds[aa_idx] = rebased;
@@ -994,7 +1003,7 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
     for (atom_idx, &wt_3d_res) in active_3d_residues.iter().enumerate() {
         let prior = if let Some((c_col, q_idx)) = col_lookup.resolve(atom_idx)
             && let Some(&wt_residue) = construct_residues.get(q_idx)
-            && (!has_explicit_chain_seq || wt_residue == wt_3d_res)
+            && (input.projection.is_some() || !has_explicit_chain_seq || wt_residue == wt_3d_res)
             && let Some(full_q_idx) = input
                 .residue_map
                 .map_or(Some(q_idx), |rm| rm.local_to_construct0(q_idx))

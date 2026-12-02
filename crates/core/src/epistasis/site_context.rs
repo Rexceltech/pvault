@@ -343,6 +343,7 @@ impl Site1dFlags {
     pub const TM: Self = Self(1 << 1);
     pub const SP: Self = Self(1 << 2);
     pub const IDR: Self = Self(1 << 3);
+    pub const METAL_LIGAND: Self = Self(1 << 4);
 
     #[inline]
     pub fn set(&mut self, bit: Self) {
@@ -435,6 +436,10 @@ impl Residue3dSiteEntry {
         if self.flags.contains(Site1dFlags::DISULFIDE) {
             push_sep(out);
             out.push_str("ss");
+        }
+        if self.flags.contains(Site1dFlags::METAL_LIGAND) {
+            push_sep(out);
+            out.push_str("metal");
         }
         if self.flags.contains(Site1dFlags::TM) {
             push_sep(out);

@@ -19,9 +19,9 @@ use super::indel_hmm::{
     normalize_column_insertion_counts, score_deletion_run,
 };
 use super::mpnn_ensemble::{
-    BatchMpnnContext, MpnnRelativeDdg, MsaFusionContext, SiteFusionBaseline, SiteFusionReliability,
-    adaptive_mpnn_weight, mpnn_relative_ddg, mpnn_relative_ddg_from_baseline,
-    mpnn_row_ref_baseline,
+    BatchMpnnContext, CompartmentRedoxRegime, MpnnRelativeDdg, MsaFusionContext,
+    OXIDIZING_DMS_REDOX_CYS_NOTE, SiteFusionBaseline, SiteFusionReliability, adaptive_mpnn_weight,
+    mpnn_relative_ddg, mpnn_relative_ddg_from_baseline, mpnn_row_ref_baseline,
 };
 use super::msa_mi::{
     SampledRowBitmask, column_pair_damped_mi_bits_prehoisted,
@@ -455,6 +455,10 @@ pub struct DmsSingleMutantEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mpnn_3d_delta_e: Option<f32>,
     pub ultraconserved: bool,
+    /// `true` iff this substitution introduces an unpaired `Cys` (`wt_aa != 'C' && mut_aa == 'C'`)
+    /// inside an oxidizing / disulfide-bonded compartment (`INV-T1-8`).
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub redox_cys_warning: bool,
 }
 
 /// Ranked epistatically coupled double-mutant entry in a windowed in-silico DMS scan (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
@@ -481,6 +485,10 @@ pub struct DmsDoubleMutantEntry {
     pub delta_log_odds: f32,
     pub epistatic_synergy: f32,
     pub mutual_info_apc_bits: f32,
+    /// `true` iff either mutation introduces an unpaired `Cys` inside an oxidizing / disulfide-
+    /// bonded compartment (`INV-T1-8`).
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub redox_cys_warning: bool,
 }
 
 /// Windowed in-silico saturation mutagenesis report (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
@@ -510,6 +518,10 @@ pub struct WindowedDmsReport {
     /// Scoring modality provenance (`msa_only` | `mpnn_3d_only` | `msa_plus_mpnn_3d`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitness_source: Option<FitnessSource>,
+    /// Concise redox advisory emitted strictly when at least one reported DMS single or double
+    /// mutant carries `redox_cys_warning == true` under an oxidizing/disulfide compartment (`INV-T1-8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oxidizing_redox_cys_note: Option<String>,
 }
 
 impl WindowedDmsReport {
@@ -1211,6 +1223,7 @@ struct CoupledPairSweepB<'a> {
     base_epi_b: f32,
     mpnn_col_b: Option<DmsMpnnColumn<'a>>,
     n_ij: u32,
+    redox_regime: CompartmentRedoxRegime,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -3474,7 +3487,9 @@ impl HoistedClusterEpistasisTable {
                         .atom_reliability
                         .and_then(|rel| rel.get(atom_idx).copied());
                     let col_cons = self.column_conservation(col_idx);
-                    mpnn.scale.site_fusion_baseline(site_rel, col_cons)
+                    let cofactor_blind = mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
+                    mpnn.scale
+                        .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind)
                 });
             out.push(coeffs);
         }
@@ -3667,6 +3682,30 @@ impl HoistedClusterEpistasisTable {
         })
     }
 
+    #[inline]
+    fn resolve_batch_site_fusion_baseline(
+        &self,
+        inp: &BatchMpnnAdjustInput<'_>,
+        col_idx: usize,
+        atom_idx: usize,
+    ) -> SiteFusionBaseline {
+        if let Some(b) = inp
+            .hoisted_coeffs
+            .and_then(|slice| slice.get(col_idx).copied().flatten())
+        {
+            return b;
+        }
+        let site_rel = inp
+            .mpnn
+            .atom_reliability
+            .and_then(|rel| rel.get(atom_idx).copied());
+        let col_cons = self.column_conservation(col_idx);
+        let cofactor_blind = inp.mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
+        inp.mpnn
+            .scale
+            .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind)
+    }
+
     fn adjust_batch_scores_with_mpnn_hoisted(
         &self,
         inp: BatchMpnnAdjustInput<'_>,
@@ -3720,19 +3759,7 @@ impl HoistedClusterEpistasisTable {
                 if !is_canonical_sub && !is_ref_sub && ddg == 0.0 {
                     continue;
                 }
-                let base = if let Some(b) = inp
-                    .hoisted_coeffs
-                    .and_then(|slice| slice.get(col_idx).copied().flatten())
-                {
-                    b
-                } else {
-                    let site_rel = inp
-                        .mpnn
-                        .atom_reliability
-                        .and_then(|rel| rel.get(atom_idx).copied());
-                    let col_cons = self.column_conservation(col_idx);
-                    inp.mpnn.scale.site_fusion_baseline(site_rel, col_cons)
-                };
+                let base = self.resolve_batch_site_fusion_baseline(&inp, col_idx, atom_idx);
                 let terms = inp
                     .mpnn
                     .scale
@@ -3992,14 +4019,21 @@ impl HoistedClusterEpistasisTable {
             None,
         )
     }
+}
 
+/// Cohesive optional inputs for [`HoistedClusterEpistasisTable::scan_windowed_dms_with_safety`]
+/// (`INV-DMS-COFACTOR-LOCK-1`, `INV-T1-8`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct WindowedDmsScanOptions<'a> {
+    pub extra_locked_construct_mask: Option<&'a [bool]>,
+    pub mpnn_context: Option<BatchMpnnContext<'a>>,
+    pub redox_regime: CompartmentRedoxRegime,
+}
+
+impl HoistedClusterEpistasisTable {
     /// Performs a windowed in-silico DMS scan combining optional construct-frame cofactor/pocket
     /// locks (`INV-DMS-COFACTOR-LOCK-1`) and optional scale-equalized `ProteinMPNN` 3D ensembling
     /// (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-AUDIT-STAGE-SSOT-5`).
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Evaluated window column count <= 64 and top_k <= 1216 fit in u16"
-    )]
     pub fn scan_windowed_dms_with_options(
         &self,
         base_residues: Option<&[Residue]>,
@@ -4009,6 +4043,39 @@ impl HoistedClusterEpistasisTable {
         extra_locked_construct_mask: Option<&[bool]>,
         mpnn_context: Option<BatchMpnnContext<'_>>,
     ) -> anyhow::Result<WindowedDmsReport> {
+        let redox_regime = mpnn_context.map_or(CompartmentRedoxRegime::ReducingCytosol, |m| {
+            m.site_safety.redox_regime
+        });
+        self.scan_windowed_dms_with_safety(
+            base_residues,
+            span_start_1idx,
+            span_end_1idx,
+            top_k,
+            WindowedDmsScanOptions {
+                extra_locked_construct_mask,
+                mpnn_context,
+                redox_regime,
+            },
+        )
+    }
+
+    /// Performs a windowed in-silico DMS scan with explicit [`WindowedDmsScanOptions`] (including
+    /// [`CompartmentRedoxRegime`] across both `MsaOnly` and `MsaPlusMpnn3d` modalities, `INV-T1-8`).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Evaluated window column count <= 64 and top_k <= 1216 fit in u16"
+    )]
+    pub fn scan_windowed_dms_with_safety(
+        &self,
+        base_residues: Option<&[Residue]>,
+        span_start_1idx: u16,
+        span_end_1idx: u16,
+        top_k: usize,
+        opts: WindowedDmsScanOptions<'_>,
+    ) -> anyhow::Result<WindowedDmsReport> {
+        let extra_locked_construct_mask = opts.extra_locked_construct_mask;
+        let mpnn_context = opts.mpnn_context;
+        let redox_regime = opts.redox_regime;
         let ctx = self.prepare_dms_window_context(
             base_residues,
             span_start_1idx,
@@ -4029,7 +4096,7 @@ impl HoistedClusterEpistasisTable {
         let mutable_count = window_cols.saturating_sub(locked_count);
 
         let (mut single_mutants, evaluated_single_mutants) =
-            self.sweep_window_single_mutants(&ctx, extra_locked_construct_mask, mpnn_context);
+            self.sweep_window_single_mutants(&ctx, opts);
         single_mutants.sort_by(|a, b| {
             b.composite_score
                 .total_cmp(&a.composite_score)
@@ -4043,7 +4110,7 @@ impl HoistedClusterEpistasisTable {
         }
 
         let (mut double_mutants, evaluated_double_mutants) =
-            self.sweep_window_double_mutants(&ctx, extra_locked_construct_mask, mpnn_context);
+            self.sweep_window_double_mutants(&ctx, opts);
         double_mutants.sort_by(|a, b| {
             b.composite_score
                 .total_cmp(&a.composite_score)
@@ -4059,6 +4126,12 @@ impl HoistedClusterEpistasisTable {
         for (idx, item) in double_mutants.iter_mut().enumerate() {
             item.rank = (idx + 1) as u16;
         }
+
+        let has_redox_cys = redox_regime == CompartmentRedoxRegime::OxidizingDisulfide
+            && (single_mutants.iter().any(|s| s.redox_cys_warning)
+                || double_mutants.iter().any(|d| d.redox_cys_warning));
+        let oxidizing_redox_cys_note =
+            has_redox_cys.then(|| OXIDIZING_DMS_REDOX_CYS_NOTE.to_owned());
 
         Ok(WindowedDmsReport {
             target: ctx.target,
@@ -4077,6 +4150,7 @@ impl HoistedClusterEpistasisTable {
             } else {
                 FitnessSource::MsaOnly
             }),
+            oxidizing_redox_cys_note,
         })
     }
 
@@ -5088,12 +5162,14 @@ impl HoistedClusterEpistasisTable {
     fn sweep_window_single_mutants(
         &self,
         ctx: &PreparedDmsWindowContext,
-        extra_locked_construct_mask: Option<&[bool]>,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
+        opts: WindowedDmsScanOptions<'_>,
     ) -> (Vec<DmsSingleMutantEntry>, u32) {
         if ctx.targets.is_empty() {
             return (Vec::new(), 0);
         }
+        let extra_locked_construct_mask = opts.extra_locked_construct_mask;
+        let mpnn_context = opts.mpnn_context;
+        let redox_regime = opts.redox_regime;
 
         let mut singles = Vec::with_capacity(ctx.targets.len() * 19);
         for target in &ctx.targets {
@@ -5158,13 +5234,21 @@ impl HoistedClusterEpistasisTable {
                         epistatic_penalty: Some(raw_epi),
                         mpnn_3d_delta_e,
                         ultraconserved: false,
+                        redox_cys_warning: redox_regime.flags_unpaired_cys(ref_aa, cand_aa),
                     });
                 }
             } else if let Some(atom_idx) = target.mpnn_atom_override
                 && let Some(mpnn) = mpnn_context
                 && let Some(pos1) = target.construct_pos
             {
-                Self::sweep_dms_overhang_target_singles(ref_aa, pos1, atom_idx, mpnn, &mut singles);
+                Self::sweep_dms_overhang_target_singles(
+                    ref_aa,
+                    pos1,
+                    atom_idx,
+                    mpnn,
+                    redox_regime,
+                    &mut singles,
+                );
             }
         }
         let evaluated = singles.len() as u32;
@@ -5176,6 +5260,7 @@ impl HoistedClusterEpistasisTable {
         pos1: ConstructPos1,
         atom_idx: usize,
         mpnn: BatchMpnnContext<'_>,
+        redox_regime: CompartmentRedoxRegime,
         singles: &mut Vec<DmsSingleMutantEntry>,
     ) {
         let Some(row) = mpnn.ddg_log_odds.get(atom_idx) else {
@@ -5187,6 +5272,7 @@ impl HoistedClusterEpistasisTable {
         let site_rel = mpnn
             .atom_reliability
             .and_then(|rel| rel.get(atom_idx).copied());
+        let cofactor_blind = mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
         let ref_char = ref_aa.to_char();
         let display_pos = pos1.get();
         for &cand_aa in &Residue::ALL[..20] {
@@ -5198,7 +5284,9 @@ impl HoistedClusterEpistasisTable {
             else {
                 continue;
             };
-            let Some(composite_score) = mpnn.scale.combine_3d_only_overhang_site(ddg, site_rel)
+            let Some(composite_score) =
+                mpnn.scale
+                    .combine_3d_only_overhang_site_with_safety(ddg, site_rel, cofactor_blind)
             else {
                 continue;
             };
@@ -5215,6 +5303,7 @@ impl HoistedClusterEpistasisTable {
                 epistatic_penalty: None,
                 mpnn_3d_delta_e: Some(ddg),
                 ultraconserved: false,
+                redox_cys_warning: redox_regime.flags_unpaired_cys(ref_aa, cand_aa),
             });
         }
     }
@@ -5226,9 +5315,11 @@ impl HoistedClusterEpistasisTable {
     fn sweep_window_double_mutants(
         &self,
         ctx: &PreparedDmsWindowContext,
-        extra_locked_construct_mask: Option<&[bool]>,
-        mpnn_context: Option<BatchMpnnContext<'_>>,
+        opts: WindowedDmsScanOptions<'_>,
     ) -> (Vec<DmsDoubleMutantEntry>, u32) {
+        let extra_locked_construct_mask = opts.extra_locked_construct_mask;
+        let mpnn_context = opts.mpnn_context;
+        let redox_regime = opts.redox_regime;
         if self.sampled_rows == 0
             || ctx.targets.is_empty()
             || !self.effective_neff.is_finite()
@@ -5277,9 +5368,13 @@ impl HoistedClusterEpistasisTable {
                 ref_b,
                 mi_apc_bits,
             };
-            evaluated_double_mutants = evaluated_double_mutants.saturating_add(
-                self.sweep_coupled_pair_double_mutants(pair, mpnn_context, &mut doubles),
-            );
+            evaluated_double_mutants =
+                evaluated_double_mutants.saturating_add(self.sweep_coupled_pair_double_mutants(
+                    pair,
+                    mpnn_context,
+                    redox_regime,
+                    &mut doubles,
+                ));
         }
 
         (doubles, evaluated_double_mutants)
@@ -5320,7 +5415,10 @@ impl HoistedClusterEpistasisTable {
         let row = m.ddg_log_odds.get(atom)?;
         let site_rel = m.atom_reliability.and_then(|rel| rel.get(atom).copied());
         let col_cons = self.column_conservation(col_idx);
-        let baseline = m.scale.site_fusion_baseline(site_rel, col_cons);
+        let cofactor_blind = m.site_safety.is_cofactor_blind_atom(atom);
+        let baseline = m
+            .scale
+            .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind);
         Some(DmsMpnnColumn {
             scale: m.scale,
             row,
@@ -5380,6 +5478,7 @@ impl HoistedClusterEpistasisTable {
                 mut_b,
                 delta_a + delta_b,
                 epistatic_synergy,
+                b_ctx.redox_regime,
             ));
         }
         evaluated
@@ -5389,6 +5488,7 @@ impl HoistedClusterEpistasisTable {
         &self,
         pair: DmsCoupledPairSpec,
         mpnn_context: Option<BatchMpnnContext<'_>>,
+        redox_regime: CompartmentRedoxRegime,
         doubles: &mut Vec<DmsDoubleMutantEntry>,
     ) -> u32 {
         let (ref_a_idx, ref_b_idx) = (pair.ref_a.as_usize(), pair.ref_b.as_usize());
@@ -5440,6 +5540,7 @@ impl HoistedClusterEpistasisTable {
             base_epi_b,
             mpnn_col_b,
             n_ij,
+            redox_regime,
         };
         let mut evaluated = 0u32;
 
@@ -6656,6 +6757,7 @@ fn build_dms_double_mutant_entry(
     mut_b: Residue,
     delta_log_odds: f32,
     epistatic_synergy: f32,
+    redox_regime: CompartmentRedoxRegime,
 ) -> DmsDoubleMutantEntry {
     let disp_a = pair
         .pos_a_construct
@@ -6667,6 +6769,8 @@ fn build_dms_double_mutant_entry(
     let wt_j = pair.ref_b.to_char();
     let mut_i = mut_a.to_char();
     let mut_j = mut_b.to_char();
+    let redox_cys_warning = redox_regime.flags_unpaired_cys(pair.ref_a, mut_a)
+        || redox_regime.flags_unpaired_cys(pair.ref_b, mut_b);
     DmsDoubleMutantEntry {
         rank: 0,
         centroid_col_i: pair.col_a_1idx,
@@ -6682,6 +6786,7 @@ fn build_dms_double_mutant_entry(
         delta_log_odds,
         epistatic_synergy,
         mutual_info_apc_bits: pair.mi_apc_bits,
+        redox_cys_warning,
     }
 }
 

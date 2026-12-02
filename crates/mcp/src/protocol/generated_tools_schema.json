@@ -301,7 +301,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Audit constructs, score 1..=128 mutations/variants (MSA+MPNN ΔE), scan DMS, or synthesize rescue/DNA.",
+      "description": "Audit WT/mutant constructs (sequence/parent/cluster), score 1..=128 mutations (batch_leaderboard), scan DMS (dms_window), or synthesize rescue/DNA.",
       "inputSchema": {
         "properties": {
           "cluster": {
@@ -329,7 +329,7 @@
             "type": "boolean"
           },
           "host": {
-            "description": "Expression host.",
+            "description": "Expression host (default: auto).",
             "enum": [
               "auto",
               "e_coli",
@@ -348,7 +348,7 @@
             "type": "boolean"
           },
           "intent": {
-            "description": "Compartment intent.",
+            "description": "Compartment intent (default: cytosolic).",
             "enum": [
               "cytosolic",
               "secreted",
@@ -370,7 +370,7 @@
             "type": "string"
           },
           "parent": {
-            "description": "WT parent (accession, FASTA, or AA; template for mutations).",
+            "description": "WT parent (accession, FASTA, or AA; direct WT audit or mutations/DMS template).",
             "type": "string"
           },
           "scan_mutagenesis_span": {

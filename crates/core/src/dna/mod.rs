@@ -1592,4 +1592,29 @@ mod tests {
             MIN_PRIMER_LEN
         );
     }
+
+    #[test]
+    fn dna_qc_metrics_explicitly_reports_screened_enzymes() {
+        let wt: Vec<Residue> = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let cfg = DnaOptimizeConfig {
+            host: DnaCodonHost::EColiK12,
+            avoid_enzymes: default_restriction_sites(),
+            ..DnaOptimizeConfig::default()
+        };
+        let res = optimize_coding_dna(&DnaOptimizeInput {
+            protein_residues: &wt,
+            original_cds_dna: None,
+            wt_protein_residues: Some(&wt),
+            config: cfg,
+        })
+        .expect("optimize_coding_dna");
+        let expected: Vec<String> = DEFAULT_AVOID_ENZYMES
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        assert_eq!(res.after_qc.screened_enzymes, expected);
+    }
 }

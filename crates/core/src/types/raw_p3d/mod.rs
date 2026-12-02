@@ -578,6 +578,43 @@ pub const MAX_COFACTORS_PER_CHAIN: usize = 64;
 )]
 pub struct CofactorCode(pub [u8; 8]);
 
+/// Closed 1-byte canonical biological cofactor chemical group SSOT (`size_of::<Option<_>>() == 1`,
+/// `INV-T1-6`).
+///
+/// Unifies CCD chemical-component grouping across `pvault-core` and `pvault-audit` so 1D motif/Pfam
+/// cofactor predictions merge cleanly with 3D PDB holo ligands without split-brain CCD tables.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CanonicalCofactorGroup {
+    IronSulfur = 1,
+    Heme = 2,
+    Zinc = 3,
+    Iron = 4,
+    Copper = 5,
+    Magnesium = 6,
+    Manganese = 7,
+    Calcium = 8,
+    Cobalt = 9,
+    Flavin = 10,
+    Plp = 11,
+    Thiamine = 12,
+    Biotin = 13,
+    Cobalamin = 14,
+    GuanineNucleotide = 15,
+    AdenineNucleotide = 16,
+    Nad = 17,
+    Sam = 18,
+    Coa = 19,
+    Molybdopterin = 20,
+    Pqq = 21,
+    Tetrahydrobiopterin = 22,
+    Phosphopantetheine = 23,
+    Nickel = 24,
+}
+
+const _: () = assert!(core::mem::size_of::<CanonicalCofactorGroup>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CanonicalCofactorGroup>>() == 1);
+
 impl CofactorCode {
     /// Const-time constructor from a `1..=8`-byte uppercase ASCII chemical component literal.
     #[inline]
@@ -698,6 +735,10 @@ impl CofactorCode {
                     | "MGD"
                     | "MCD"
                     | "MCN"
+                    | "PGD"
+                    | "6MO"
+                    | "MSS"
+                    | "MD1"
                     | "F42"
                     | "H4B"
                     | "THB"
@@ -709,6 +750,46 @@ impl CofactorCode {
                     | "GCP"
             )
             || ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(&self).is_ok()
+    }
+
+    /// Maps a wwPDB CCD [`CofactorCode`] to its canonical [`CanonicalCofactorGroup`] SSOT
+    /// (`INV-T1-6`).
+    #[inline]
+    #[must_use]
+    pub fn canonical_group(&self) -> Option<CanonicalCofactorGroup> {
+        use CanonicalCofactorGroup as G;
+        if self.is_porphyrin_heme() {
+            return Some(G::Heme);
+        }
+        if self.is_polynuclear_fe_s_cluster() {
+            return Some(G::IronSulfur);
+        }
+        match self.as_str() {
+            "ZN" => Some(G::Zinc),
+            "FE" | "FE2" => Some(G::Iron),
+            "CU" | "CU1" | "CU3" => Some(G::Copper),
+            "MG" => Some(G::Magnesium),
+            "MN" | "MN3" => Some(G::Manganese),
+            "CA" => Some(G::Calcium),
+            "CO" | "CO3" => Some(G::Cobalt),
+            "FAD" | "FMN" => Some(G::Flavin),
+            "PLP" | "PMP" => Some(G::Plp),
+            "TPP" | "TDP" => Some(G::Thiamine),
+            "BTN" => Some(G::Biotin),
+            "B12" | "CNC" | "COB" => Some(G::Cobalamin),
+            "GDP" | "GTP" | "GNP" | "GSP" | "GCP" => Some(G::GuanineNucleotide),
+            "ATP" | "ADP" | "AMP" | "ANP" | "ACP" | "AGS" | "APC" => Some(G::AdenineNucleotide),
+            "NAD" | "NAI" | "NAP" | "NDP" => Some(G::Nad),
+            "SAM" | "SAH" => Some(G::Sam),
+            "COA" | "ACO" => Some(G::Coa),
+            "MGD" | "MCD" | "MCN" | "PGD" | "6MO" | "MO" | "MOO" | "MSS" | "MD1" | "MTE"
+            | "MOS" => Some(G::Molybdopterin),
+            "PQQ" => Some(G::Pqq),
+            "H4B" | "THB" => Some(G::Tetrahydrobiopterin),
+            "PNS" => Some(G::Phosphopantetheine),
+            "NI" | "NI3" | "F43" => Some(G::Nickel),
+            _ => None,
+        }
     }
 
     /// Returns `true` if this component code is excluded from biological cofactors/ligands at
@@ -758,6 +839,10 @@ impl CofactorCode {
                     | "MGD"
                     | "MCD"
                     | "MCN"
+                    | "PGD"
+                    | "6MO"
+                    | "MSS"
+                    | "MD1"
                     | "F42"
                     | "H4B"
                     | "THB"

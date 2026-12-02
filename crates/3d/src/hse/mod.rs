@@ -43,6 +43,7 @@ pub use self::contacts::{
 };
 pub use self::coord_mode::HseCoordinateMode;
 pub use self::cys_metal::{
+    DISULFIDE_SG_CONVERGENT_FALLBACK_MAX_A, DisulfideCandidateGeom, DisulfideEvidenceKind,
     detect_3d_metal_and_disulfide_anchor_spans, detect_3d_metal_and_disulfide_anchor_spans_masked,
     detect_3d_metal_and_disulfide_anchor_spans_with_gaps,
     detect_3d_metal_and_disulfide_anchor_spans_with_input, detect_covalent_sg_disulfide_cys_mask,
@@ -83,9 +84,10 @@ pub use self::interchain_disulfide::{
 pub use self::rescue::{
     PROSS_MPNN_MODE_A_MIN_DDG_NATS, PROSS_MPNN_MODE_B_MIN_DDG_NATS,
     PROSS_MPNN_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS, PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF,
-    PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC, ProssBackboneFilter, ProssMpnnGuidance,
-    ProssRescueOptions, is_positive_phi_glycine, propose_pross_surface_rescue,
-    propose_pross_surface_rescue_ranked, propose_pross_surface_rescue_ranked_with_filter,
+    PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC, ProssBackboneFilter, ProssGateRejectionCounts,
+    ProssMpnnGuidance, ProssRescueOptions, ProssRescueOutcome, is_positive_phi_glycine,
+    propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
+    propose_pross_surface_rescue_ranked_with_filter,
     propose_pross_surface_rescue_ranked_with_options, propose_pross_surface_rescue_with_filter,
 };
 pub use self::rescue_serp::{
@@ -93,8 +95,8 @@ pub use self::rescue_serp::{
     detect_serp_crystallization_patches_with_gaps,
 };
 pub use self::sap_electrostatics::{
-    SapGlobularStatus, SurfaceSapProfile, compute_surface_sap_profile,
-    mark_interchain_3d_interface_pair,
+    EXTREME_SAP_8A_WARNING_THRESHOLD, SapGlobularStatus, SurfaceSapProfile,
+    compute_surface_sap_profile, mark_interchain_3d_interface_pair,
 };
 pub use self::workbench_profile::{
     WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,

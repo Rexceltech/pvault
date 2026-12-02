@@ -762,6 +762,14 @@ impl<S: VaultStorage> McpServer<S> {
         &self,
         spec: &EvaluateTargetSpec<'_>,
     ) -> anyhow::Result<ResolvedEvaluateTarget<S>> {
+        enum EvaluateConstructTarget<'a> {
+            ExplicitCluster(u32),
+            ExplicitFamily(&'a str),
+            Multichain,
+            SequenceHint(&'a str),
+            ParentOnly(&'a str),
+        }
+
         let params = spec.params;
         let clean_batch_seed = extract_clean_first_batch_seq(params.construct_seqs.as_deref())?;
         let seq_hint = spec
@@ -769,54 +777,54 @@ impl<S: VaultStorage> McpServer<S> {
             .as_deref()
             .or_else(|| (!spec.fasta_or_seq.is_empty()).then_some(spec.fasta_or_seq))
             .or(clean_batch_seed.as_deref());
-
-        match spec.selector {
-            AuditRequestSelector::ClusterId(cid) => {
-                return self.resolve_explicit_selector_target(
-                    params,
-                    Some(cid.get()),
-                    None,
-                    seq_hint,
-                );
-            }
-            AuditRequestSelector::FamilyName(fam) => {
-                return self.resolve_explicit_selector_target(
-                    params,
-                    None,
-                    Some(fam.as_str()),
-                    seq_hint,
-                );
-            }
-            AuditRequestSelector::Auto => {}
-        }
-
-        if spec.chain_count >= 2 {
-            let (vault_name, svc) =
-                self.resolve_smart_primary_vault(params.vault.as_deref(), None, None)?;
-            return Ok(ResolvedEvaluateTarget {
-                vault_name,
-                svc,
-                cluster_pin: pvault_audit::ClusterPin::None,
-            });
-        }
-
-        if let Some(hint) = seq_hint {
-            return self.resolve_seq_hint_evaluate_target(spec, hint);
-        }
-
-        if let Some(raw_parent) = params
+        let parent_trimmed = params
             .parent
             .as_deref()
             .map(pvault_core::epistasis::trim_bom_and_whitespace)
-            .filter(|s| !s.is_empty())
-            && spec.has_suite_req
-        {
-            return self.resolve_parent_evaluate_target(spec, raw_parent);
-        }
+            .filter(|s| !s.is_empty());
 
-        anyhow::bail!(
-            "Must provide sequence, cluster, construct_seqs, or parent with mutations/scan_mutagenesis_span"
-        )
+        let target = match spec.selector {
+            AuditRequestSelector::ClusterId(cid) => {
+                EvaluateConstructTarget::ExplicitCluster(cid.get())
+            }
+            AuditRequestSelector::FamilyName(fam) => {
+                EvaluateConstructTarget::ExplicitFamily(fam.as_str())
+            }
+            AuditRequestSelector::Auto if spec.chain_count >= 2 => {
+                EvaluateConstructTarget::Multichain
+            }
+            AuditRequestSelector::Auto => match (seq_hint, parent_trimmed) {
+                (Some(hint), _) => EvaluateConstructTarget::SequenceHint(hint),
+                (None, Some(raw_parent)) => EvaluateConstructTarget::ParentOnly(raw_parent),
+                (None, None) => anyhow::bail!(
+                    "Must provide sequence, cluster, construct_seqs, or parent (standalone WT audit or with mutations/scan_mutagenesis_span)"
+                ),
+            },
+        };
+
+        match target {
+            EvaluateConstructTarget::ExplicitCluster(cid) => {
+                self.resolve_explicit_selector_target(params, Some(cid), None, seq_hint)
+            }
+            EvaluateConstructTarget::ExplicitFamily(fam) => {
+                self.resolve_explicit_selector_target(params, None, Some(fam), seq_hint)
+            }
+            EvaluateConstructTarget::Multichain => {
+                let (vault_name, svc) =
+                    self.resolve_smart_primary_vault(params.vault.as_deref(), None, None)?;
+                Ok(ResolvedEvaluateTarget {
+                    vault_name,
+                    svc,
+                    cluster_pin: pvault_audit::ClusterPin::None,
+                })
+            }
+            EvaluateConstructTarget::SequenceHint(hint) => {
+                self.resolve_seq_hint_evaluate_target(spec, hint)
+            }
+            EvaluateConstructTarget::ParentOnly(raw_parent) => {
+                self.resolve_parent_evaluate_target(spec, raw_parent)
+            }
+        }
     }
 }
 

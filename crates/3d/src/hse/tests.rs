@@ -1650,7 +1650,7 @@ fn test_pross_dual_mode_soluble_mpnn_mode_a_clash_veto() {
     let mut ddg = vec![[-1.0_f32; 20]; 1];
     ddg[0][Residue::E.as_usize()] = -0.40;
     ddg[0][Residue::K.as_usize()] = 0.90;
-    let mode_a = propose_pross_surface_rescue_ranked_with_options(
+    let mode_a_out = propose_pross_surface_rescue_ranked_with_options(
         &spots,
         &[p0],
         ProssRescueOptions {
@@ -1659,6 +1659,8 @@ fn test_pross_dual_mode_soluble_mpnn_mode_a_clash_veto() {
             mpnn_guidance: Some(ProssMpnnGuidance::MsaPlusMpnn { ddg_log_odds: &ddg }),
         },
     );
+    let mode_a = mode_a_out.proposals;
+    assert_eq!(mode_a_out.gate_rejections.sap_qualifying_sites, 1);
     assert_eq!(mode_a.len(), 1);
     assert_eq!(mode_a[0].target_aa, 'K');
     assert_eq!(mode_a[0].pssm_log2_odds, Some(1.0));
@@ -1709,7 +1711,7 @@ fn test_pross_dual_mode_soluble_mpnn_mode_b_guards() {
     ddg[2][Residue::E.as_usize()] = 1.20; // vetoed by partial MSA entropy 0.30 <= 0.50 at Neff = 12
     ddg[3][Residue::E.as_usize()] = 1.20; // vetoed by HSE = 14 > 12
     let plddt = [85u8, 65, 90, 90];
-    let mode_b = propose_pross_surface_rescue_ranked_with_options(
+    let mode_b_out = propose_pross_surface_rescue_ranked_with_options(
         &spots,
         &orphan_priors,
         ProssRescueOptions {
@@ -1721,6 +1723,11 @@ fn test_pross_dual_mode_soluble_mpnn_mode_b_guards() {
             }),
         },
     );
+    assert_eq!(mode_b_out.gate_rejections.buried_hse, 1);
+    assert_eq!(mode_b_out.gate_rejections.sap_qualifying_sites, 3);
+    assert_eq!(mode_b_out.gate_rejections.mpnn_vetoed, 1);
+    assert_eq!(mode_b_out.gate_rejections.msa_conserved_or_low_occ, 1);
+    let mode_b = mode_b_out.proposals;
     assert_eq!(mode_b.len(), 1);
     assert_eq!(mode_b[0].position_1based.get(), 10);
     assert_eq!(mode_b[0].target_aa, 'E');
@@ -2166,7 +2173,8 @@ fn test_pross_structural_proline_exclusion_and_mode_b_shallow_veto() {
                 clade_neff: 3.0,
             }),
         },
-    );
+    )
+    .proposals;
     assert_eq!(res_shallow.len(), 1);
     assert_eq!(res_shallow[0].position_1based.get(), 12);
 }
@@ -2222,7 +2230,8 @@ fn test_pross_mode_b_moderate_conservation_compat() {
                 clade_neff: 10.0,
             }),
         },
-    );
+    )
+    .proposals;
     assert_eq!(res_mod.len(), 2);
     assert!(
         res_mod.iter().all(|m| m.target_aa == 'Q'),

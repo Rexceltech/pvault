@@ -1447,3 +1447,36 @@ fn pv3dref1_corruption_fail_closed_matrix() {
     );
     assert!(RefSeqSubArenaView::from_sub_slice(bytemuck::cast_slice(&b), 4).is_none());
 }
+
+#[test]
+fn canonical_cofactor_group_ssot_recognizes_molybdopterin_6mo_pgd_without_breaking_biolip2() {
+    assert_eq!(core::mem::size_of::<CanonicalCofactorGroup>(), 1);
+    assert_eq!(core::mem::size_of::<Option<CanonicalCofactorGroup>>(), 1);
+    for ccd in ["PGD", "6MO", "MGD", "MCD", "MCN", "MSS", "MD1", "MO"] {
+        let code = CofactorCode::from_ascii_trimmed(ccd).expect("valid ccd");
+        assert_eq!(
+            code.canonical_group(),
+            Some(CanonicalCofactorGroup::Molybdopterin),
+            "{ccd} must map to CanonicalCofactorGroup::Molybdopterin"
+        );
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::ProstheticMetalOrRedox),
+            "{ccd} must classify as prosthetic redox cofactor"
+        );
+    }
+    // Critical INV-COF2-CHEM-SHELL-5 / TorA Ser192 guardrail: 6MO must NOT enter
+    // is_non_porphyrin_metal_or_cluster() / is_structural_transition_metal().
+    let six_mo = CofactorCode::from_ascii_trimmed("6MO").expect("6MO");
+    assert!(!six_mo.is_structural_transition_metal());
+    assert!(!six_mo.is_non_porphyrin_metal_or_cluster());
+    assert!(!six_mo.is_coordinating_metal_or_cluster());
+    // BioLiP2 crystallization artifact invariance: MOS, MTE, MYR, PAM, PLM remain artifacts.
+    for art in ["MOS", "MTE", "MYR", "PAM", "PLM"] {
+        let code = CofactorCode::from_ascii_trimmed(art).expect("valid art");
+        assert!(
+            code.is_crystallographic_solvent_or_buffer(),
+            "{art} must remain a BioLiP2 artifact"
+        );
+    }
+}

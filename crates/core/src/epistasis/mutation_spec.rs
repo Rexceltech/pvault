@@ -166,6 +166,11 @@ pub enum MutationSpecError {
         left: u16,
         right: u16,
     },
+    DuplicateLabel {
+        idx: usize,
+        first_idx: usize,
+        label: String,
+    },
 }
 
 impl fmt::Display for MutationSpecError {
@@ -229,6 +234,14 @@ impl fmt::Display for MutationSpecError {
                 f,
                 "mutations[{idx}] insertion coordinates {left}_{right} must be adjacent (expected {left}_{})",
                 left.saturating_add(1)
+            ),
+            Self::DuplicateLabel {
+                idx,
+                first_idx,
+                label,
+            } => write!(
+                f,
+                "mutations[{idx}] duplicates variant label '{label}' already used at mutations[{first_idx}]; assign distinct labels (e.g. 'V1=...' and 'V2=...')"
             ),
         }
     }
@@ -799,8 +812,18 @@ pub fn materialize_mutation_specs(
     }
 
     let mut materialized = Vec::with_capacity(specs.len());
+    let mut seen_labels: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(specs.len());
     for (idx, raw) in specs.iter().enumerate() {
         let parsed = parse_mutation_spec(raw, idx)?;
+        if let Some(&first_idx) = seen_labels.get(&parsed.label) {
+            return Err(MutationSpecError::DuplicateLabel {
+                idx,
+                first_idx,
+                label: parsed.label,
+            });
+        }
+        seen_labels.insert(parsed.label.clone(), idx);
         let mutated = apply_mutation_edits(&parsed.edits, wt, idx)?;
         let mut record = String::with_capacity(parsed.label.len() + mutated.len() + 2);
         record.push('>');
@@ -839,7 +862,7 @@ mod tests {
             "5_6insGS".to_owned(),
             "E5_F6insGS".to_owned(),
             "ins0M".to_owned(),
-            "0_1insM".to_owned(),
+            "ins0M_alias=0_1insM".to_owned(),
             "WT_ctrl=A2A".to_owned(),
             // Edit-like label names are 100% unambiguous under `=` (`INV-AUDIT-ADT-TRUST-6`)
             "del1=A2V".to_owned(),
@@ -857,7 +880,7 @@ mod tests {
         assert_eq!(out[7], ">ins5GS\nMACDEGSFGHIK");
         assert_eq!(out[8], ">E5_F6insGS\nMACDEGSFGHIK");
         assert_eq!(out[9], ">ins0M\nMMACDEFGHIK");
-        assert_eq!(out[10], ">ins0M\nMMACDEFGHIK");
+        assert_eq!(out[10], ">ins0M_alias\nMMACDEFGHIK");
         assert_eq!(out[11], ">WT_ctrl\nMACDEFGHIK");
         assert_eq!(out[12], ">del1\nMVCDEFGHIK");
         assert_eq!(out[13], ">ins1\nMACDEFGHIR");
@@ -1049,7 +1072,7 @@ mod tests {
         let del_suffix_specs = vec![
             "ins5KDEL".to_owned(),
             "V01=ins5KDEL".to_owned(),
-            "5_6insKDEL".to_owned(),
+            "V02=5_6insKDEL".to_owned(),
             "E5_F6insKDEL".to_owned(),
             "ins5DEL".to_owned(),
             "ins5INSDEL".to_owned(),
@@ -1059,7 +1082,7 @@ mod tests {
             .expect("DEL-suffixed insertions must parse and apply cleanly");
         assert_eq!(out[0], ">ins5KDEL\nMACDEKDELFGHIK");
         assert_eq!(out[1], ">V01\nMACDEKDELFGHIK");
-        assert_eq!(out[2], ">ins5KDEL\nMACDEKDELFGHIK");
+        assert_eq!(out[2], ">V02\nMACDEKDELFGHIK");
         assert_eq!(out[3], ">E5_F6insKDEL\nMACDEKDELFGHIK");
         assert_eq!(out[4], ">ins5DEL\nMACDEDELFGHIK");
         assert_eq!(out[5], ">ins5INSDEL\nMACDEINSDELFGHIK");
@@ -1096,6 +1119,29 @@ mod tests {
         assert!(matches!(
             parse_mutation_spec("0del:K10R", 0),
             Err(MutationSpecError::MalformedToken { .. })
+        ));
+    }
+
+    #[test]
+    fn mutation_spec_rejects_duplicate_explicit_and_implicit_labels() {
+        let wt = to_res("MACDEFGHIK");
+        let dup_explicit = vec!["v1=A2V".to_owned(), "v1=K10R".to_owned()];
+        assert!(matches!(
+            materialize_mutation_specs(&dup_explicit, &wt),
+            Err(MutationSpecError::DuplicateLabel {
+                idx: 1,
+                first_idx: 0,
+                ref label,
+            }) if label == "v1"
+        ));
+        let dup_implicit = vec!["ins0M".to_owned(), "0_1insM".to_owned()];
+        assert!(matches!(
+            materialize_mutation_specs(&dup_implicit, &wt),
+            Err(MutationSpecError::DuplicateLabel {
+                idx: 1,
+                first_idx: 0,
+                ref label,
+            }) if label == "ins0M"
         ));
     }
 }

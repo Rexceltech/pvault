@@ -91,6 +91,18 @@ impl TolerantParsedChains {
         self.chains.push(chain);
         self.chain_ingress.push(ChainIngressClass::ValidProtein);
     }
+
+    /// Replaces empty/invalid parsed state with one or more auto-seeded WT chains from `parent`
+    /// (`INV-T1-B8`), clearing prior Stage-0 findings and keeping `chain_ingress` synchronized.
+    pub(crate) fn replace_with_seeded_chains(&mut self, chains: Vec<ParsedFastaChain>) {
+        self.issues.clear();
+        self.findings.clear();
+        self.chain_ingress.resize(
+            self.chains.len() + chains.len(),
+            ChainIngressClass::ValidProtein,
+        );
+        self.chains.extend(chains);
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

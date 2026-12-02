@@ -13,8 +13,9 @@
 //!    `monoisotopic_mass_delta_da` exactly.
 
 use super::mpnn_ensemble::{
-    BatchMpnnContext, Mpnn3dOnlyOptions, MpnnEnsembleScale, MsaFusionContext,
-    evaluate_mpnn_3d_only_batch_with_3d_options, scan_windowed_dms_mpnn_3d_only_with_extra_locks,
+    BatchMpnnContext, EpistasisSiteSafetyContext, Mpnn3dOnlyOptions, MpnnEnsembleScale,
+    MsaFusionContext, evaluate_mpnn_3d_only_batch_with_3d_options,
+    scan_windowed_dms_mpnn_3d_only_with_extra_locks,
 };
 use super::{
     ApcMiInitMode, BatchEvalOptions, BatchParentPolicy, ColumnEpistasisCoupling,
@@ -326,6 +327,7 @@ proptest! {
             ddg_log_odds: &ddg,
             atom_reliability: None,
             model_label: Some("ProteinMPNN"),
+            site_safety: EpistasisSiteSafetyContext::default(),
         });
 
         let report = table
@@ -422,6 +424,9 @@ proptest! {
         // Ensure at least 12 mapped positions so batch 3D identity/coverage anchors cleanly
         let mapped_cnt = base_to_atom.iter().filter(|x| x.is_some()).count();
         prop_assume!(mapped_cnt >= 12);
+        let base_strip =
+            crate::epistasis::strip_non_homologous_terminal_cassette_detailed(&base, &base);
+        prop_assume!(!base_strip.stripped_n_cassette && !base_strip.stripped_c_cassette);
 
         let extra_locks: Vec<bool> = (0..seq_len)
             .map(|i| ((lock_mask >> (i % 64)) & 1) == 1 && (i % 3 == 0))
@@ -552,6 +557,7 @@ fn regression_windowed_dms_and_batch_subtract_nonzero_ref_mpnn_baseline() {
         ddg_log_odds: &ddg,
         atom_reliability: None,
         model_label: Some("ProteinMPNN"),
+        site_safety: EpistasisSiteSafetyContext::default(),
     };
     let dms_msa_mpnn = table
         .scan_windowed_dms_with_options(Some(&base), 1, 4, 128, None, Some(mpnn_ctx))
@@ -660,6 +666,7 @@ fn regression_windowed_dms_fails_closed_on_nan_ref_mpnn_baseline() {
                 ddg_log_odds: &ddg,
                 atom_reliability: None,
                 model_label: Some("ProteinMPNN"),
+                site_safety: EpistasisSiteSafetyContext::default(),
             }),
         )
         .expect("nan fallback dms");
@@ -707,6 +714,7 @@ fn regression_windowed_dms_non_canonical_ref_aa_does_not_panic_with_mpnn() {
                 ddg_log_odds: &ddg,
                 atom_reliability: None,
                 model_label: Some("ProteinMPNN"),
+                site_safety: EpistasisSiteSafetyContext::default(),
             }),
         )
         .expect("non-canonical ref_aa DMS must not panic");
