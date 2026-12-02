@@ -67,6 +67,7 @@ STRUCT_3D_CHANNELS_V2 = 10  # V1 + slab_z_abs_norm, slab_z_signed_norm, slab_alp
 STRUCT_3D_CHANNELS = STRUCT_3D_CHANNELS_V1
 COARSE_TAX_CHANNELS = 4  # Unknown, Euk, Bac, Arc
 POS_ENC_CHANNELS = 5  # saturating N/C-term length-invariant encodings
+BIOPHYS_1D_CHANNELS = 18  # deterministic, pure-Rust-portable 1D biophysical channels
 FEATURE_DIM_V1 = (
     NUM_AA_TOKENS
     + MSA_PROFILE_CHANNELS
@@ -83,6 +84,8 @@ FEATURE_DIM_V2 = (
     + COARSE_TAX_CHANNELS
     + POS_ENC_CHANNELS
 )  # 63
+FEATURE_DIM_V1_BIOPHYS = FEATURE_DIM_V1 + BIOPHYS_1D_CHANNELS  # 77
+FEATURE_DIM_V2_BIOPHYS = FEATURE_DIM_V2 + BIOPHYS_1D_CHANNELS  # 81
 FEATURE_DIM = FEATURE_DIM_V1
 
 PVTSHD_SUPPORTED_FORMATS: dict[tuple[bytes, int], int] = {
@@ -90,7 +93,7 @@ PVTSHD_SUPPORTED_FORMATS: dict[tuple[bytes, int], int] = {
     (PVTSHD_V2_MAGIC, PVTSHD_V2_VERSION): STRUCT_3D_CHANNELS_V2,
 }
 
-# Feature channel slice boundaries (V1 = 59-dim, V2 = 63-dim)
+# Feature channel slice boundaries (V1 = 59-dim, V2 = 63-dim; optional 18-ch 1D biophysics at tail)
 SLICE_AA = slice(0, 21)
 SLICE_MSA = slice(21, 43)
 IDX_HAS_MSA = 43
@@ -100,8 +103,54 @@ SLICE_TAX = slice(50, 54)
 SLICE_POS = slice(54, 59)
 
 SLICE_3D_V2 = slice(44, 54)
+SLICE_3D_SLAB_V2 = slice(50, 54)  # ch6..9: slab_z_abs, slab_z_signed, slab_alpha_conf, slab_beta_conf
+SLICE_3D_SLAB_CONF_V2 = slice(52, 54)  # ch8..9: slab_alpha_conf, slab_beta_conf
 SLICE_TAX_V2 = slice(54, 58)
 SLICE_POS_V2 = slice(58, 63)
+
+
+@dataclass(frozen=True)
+class FeatureConfig:
+    """Closed feature-layout configuration preserving 100% backwards compatibility with v1 59-dim."""
+
+    use_slab_channels: bool = True
+    use_biophys_1d: bool = False
+
+    def resolve_for_shard_channels(
+        self, shard_struct3d_channels: int
+    ) -> tuple[int, int, slice, slice, slice, slice | None]:
+        """Returns (feature_dim, effective_s3d_ch, slice_3d, slice_tax, slice_pos, slice_biophys)."""
+        if shard_struct3d_channels not in (STRUCT_3D_CHANNELS_V1, STRUCT_3D_CHANNELS_V2):
+            raise ValueError(
+                f"Unsupported shard struct3d_channels {shard_struct3d_channels} "
+                f"(expected {STRUCT_3D_CHANNELS_V1} or {STRUCT_3D_CHANNELS_V2})"
+            )
+        effective_s3d = (
+            STRUCT_3D_CHANNELS_V2
+            if (shard_struct3d_channels == STRUCT_3D_CHANNELS_V2 and self.use_slab_channels)
+            else STRUCT_3D_CHANNELS_V1
+        )
+        base_dim, slice_3d, slice_tax, slice_pos = feature_layout_for_struct3d_channels(effective_s3d)
+        if self.use_biophys_1d:
+            slice_biophys: slice | None = slice(base_dim, base_dim + BIOPHYS_1D_CHANNELS)
+            return base_dim + BIOPHYS_1D_CHANNELS, effective_s3d, slice_3d, slice_tax, slice_pos, slice_biophys
+        return base_dim, effective_s3d, slice_3d, slice_tax, slice_pos, None
+
+    def to_dict(self) -> dict[str, bool]:
+        return {
+            "use_slab_channels": self.use_slab_channels,
+            "use_biophys_1d": self.use_biophys_1d,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, object]) -> FeatureConfig:
+        return cls(
+            use_slab_channels=bool(raw.get("use_slab_channels", True)),
+            use_biophys_1d=bool(raw.get("use_biophys_1d", False)),
+        )
+
+
+DEFAULT_FEATURE_CONFIG = FeatureConfig()
 
 
 def feature_layout_for_struct3d_channels(
@@ -332,12 +381,13 @@ class ModalityRegime(Enum):
 
 
 class ArchKind(Enum):
-    """Closed 4-candidate architecture taxonomy for Stage 1 bake-off."""
+    """Closed candidate architecture taxonomy (Stage 1 v1 + v2 Tier B-lite)."""
 
     A1 = "A1"
     A2 = "A2"
     B = "B"
     A2_LARGE = "A2-Large"
+    A1_V2 = "A1-V2"
 
 
 def _require_positive_finite(name: str, value: float) -> None:

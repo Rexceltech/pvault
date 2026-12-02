@@ -163,8 +163,12 @@ def evaluate_predictions(
     chimeric_paths = 0
     zero_tm_loop_anomalies = 0
 
-    # Cleavage-site accumulators per sorting class
+    # Cleavage-site accumulators per sorting class (All exact-cleavage + Gold269-only subset)
     cleave_stats: dict[TopoProteinClass, dict[str, int]] = {
+        cls: {"true_pos": 0, "pred_pos": 0, "tp_exact": 0, "tp_tol2": 0}
+        for cls in SORTING_CLASS_TO_STATE_AND_FLAG
+    }
+    cleave_gold269_stats: dict[TopoProteinClass, dict[str, int]] = {
         cls: {"true_pos": 0, "pred_pos": 0, "tp_exact": 0, "tp_tol2": 0}
         for cls in SORTING_CLASS_TO_STATE_AND_FLAG
     }
@@ -211,24 +215,35 @@ def evaluate_predictions(
         pred_sort_state, pred_cleave = extract_predicted_cleavage(path)
         mask0 = int(masks[0])
         has_exact_cleave = (ref.presence_flags & int(PresenceFlags.HAS_EXACT_CLEAVAGE)) != 0
+        has_gold269_cleave = (ref.presence_flags & int(PresenceFlags.HAS_GOLD269_CLEAVAGE)) != 0
 
         for sort_cls, (state_enum, pres_flag) in SORTING_CLASS_TO_STATE_AND_FLAG.items():
             state_bit = 1 << int(state_enum)
             is_gt_pos = ((ref.presence_flags & int(pres_flag)) != 0) and has_exact_cleave and ref.cleavage_pos > 0
+            is_gt_gold269 = is_gt_pos and has_gold269_cleave
             is_known_neg = (mask0 & state_bit) == 0
-            if not (is_gt_pos or is_known_neg):
-                # Explicitly marginalized N-terminus or unknown cleavage (1..?): exclude from denominator.
-                continue
-            st = cleave_stats[sort_cls]
-            if is_gt_pos:
-                st["true_pos"] += 1
-            if pred_sort_state is state_enum:
-                st["pred_pos"] += 1
+            if is_gt_pos or is_known_neg:
+                st = cleave_stats[sort_cls]
                 if is_gt_pos:
-                    if pred_cleave == ref.cleavage_pos:
-                        st["tp_exact"] += 1
-                    if abs(pred_cleave - ref.cleavage_pos) <= 2:
-                        st["tp_tol2"] += 1
+                    st["true_pos"] += 1
+                if pred_sort_state is state_enum:
+                    st["pred_pos"] += 1
+                    if is_gt_pos:
+                        if pred_cleave == ref.cleavage_pos:
+                            st["tp_exact"] += 1
+                        if abs(pred_cleave - ref.cleavage_pos) <= 2:
+                            st["tp_tol2"] += 1
+            if is_gt_gold269 or is_known_neg:
+                st_g = cleave_gold269_stats[sort_cls]
+                if is_gt_gold269:
+                    st_g["true_pos"] += 1
+                if pred_sort_state is state_enum:
+                    st_g["pred_pos"] += 1
+                    if is_gt_gold269:
+                        if pred_cleave == ref.cleavage_pos:
+                            st_g["tp_exact"] += 1
+                        if abs(pred_cleave - ref.cleavage_pos) <= 2:
+                            st_g["tp_tol2"] += 1
 
         # Segment F1 for AlphaTM & BetaOMP (excluding predicted spans strictly inside unobserved wildcards)
         path_arr = np.asarray(path, dtype=np.int32)
@@ -286,21 +301,26 @@ def evaluate_predictions(
             present_mccs.append(mcc)
     macro_mcc = float(np.mean(present_mccs)) if present_mccs else 0.0
 
-    # Cleavage summaries
-    cleavage_out: dict[str, dict[str, float | int]] = {}
-    for sort_cls, st in cleave_stats.items():
-        p_ex, r_ex, f1_ex = compute_f1(st["tp_exact"], st["pred_pos"], st["true_pos"])
-        p_t2, r_t2, f1_t2 = compute_f1(st["tp_tol2"], st["pred_pos"], st["true_pos"])
-        cleavage_out[sort_cls.display_name] = {
-            "true_pos": st["true_pos"],
-            "pred_pos": st["pred_pos"],
-            "exact_precision": p_ex,
-            "exact_recall": r_ex,
-            "exact_f1": f1_ex,
-            "tol2_precision": p_t2,
-            "tol2_recall": r_t2,
-            "tol2_f1": f1_t2,
-        }
+    # Cleavage summaries (All exact-cleavage + Gold269-only experimental subset)
+    def _summarize_cleave(stats_map: dict[TopoProteinClass, dict[str, int]]) -> dict[str, dict[str, float | int]]:
+        out: dict[str, dict[str, float | int]] = {}
+        for sort_cls, st in stats_map.items():
+            p_ex, r_ex, f1_ex = compute_f1(st["tp_exact"], st["pred_pos"], st["true_pos"])
+            p_t2, r_t2, f1_t2 = compute_f1(st["tp_tol2"], st["pred_pos"], st["true_pos"])
+            out[sort_cls.display_name] = {
+                "true_pos": st["true_pos"],
+                "pred_pos": st["pred_pos"],
+                "exact_precision": p_ex,
+                "exact_recall": r_ex,
+                "exact_f1": f1_ex,
+                "tol2_precision": p_t2,
+                "tol2_recall": r_t2,
+                "tol2_f1": f1_t2,
+            }
+        return out
+
+    cleavage_out = _summarize_cleave(cleave_stats)
+    cleavage_gold269_out = _summarize_cleave(cleave_gold269_stats)
 
     # Segment summaries
     segment_out: dict[str, dict[str, float | int]] = {}
@@ -328,6 +348,7 @@ def evaluate_predictions(
         "per_class_mcc": per_class_mcc,
         "per_class_support": per_class_support,
         "cleavage": cleavage_out,
+        "cleavage_gold269": cleavage_gold269_out,
         "segments": segment_out,
         "oriented_topo_dom": {
             "n_proteins": len(topo_dom_protein_accs),

@@ -24,7 +24,9 @@ from .constants import (
     ArchKind,
     ClassLossWeights,
     DEFAULT_CLASS_WEIGHTS,
+    DEFAULT_FEATURE_CONFIG,
     DEFAULT_TIER_WEIGHTS,
+    FeatureConfig,
     LabelSourceTier,
     ModalityRegime,
     TierLossWeights,
@@ -41,7 +43,13 @@ from .dataset import (
     make_eval_batches,
 )
 from .metrics import EvaluatedSample, evaluate_predictions
-from .models import TopoCrfModel, build_model, count_parameters
+from .models import (
+    TopoCrfModel,
+    build_model,
+    compute_gold_cleavage_aux_loss,
+    compute_model_flops_and_budget,
+    count_parameters,
+)
 from .quantize import estimate_weight_footprint
 
 
@@ -115,6 +123,9 @@ class TrainConfig:
     seed: int = 42
     threads: int = 6
     use_bf16: bool = True
+    feature_config: FeatureConfig = DEFAULT_FEATURE_CONFIG
+    aux_cleavage_weight: float = 0.0
+    dilations: tuple[int, ...] | None = None
     sampler: SamplerConfig = SamplerConfig()
     modality_dropout: ModalityDropoutConfig = ModalityDropoutConfig()
     tier_weights: TierLossWeights = DEFAULT_TIER_WEIGHTS
@@ -142,6 +153,13 @@ class TrainConfig:
             raise ValueError(f"dropout must be finite and in [0.0, 1.0), got {self.dropout!r}")
         if self.threads < 1:
             raise ValueError(f"threads must be >= 1, got {self.threads}")
+        if not math.isfinite(self.aux_cleavage_weight) or self.aux_cleavage_weight < 0.0:
+            raise ValueError(
+                f"aux_cleavage_weight must be finite and >= 0.0, got {self.aux_cleavage_weight!r}"
+            )
+        if self.dilations is not None:
+            if len(self.dilations) == 0 or any(int(d) < 1 for d in self.dilations):
+                raise ValueError(f"dilations must be non-empty positive ints, got {self.dilations!r}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -160,6 +178,9 @@ class TrainConfig:
             "seed": self.seed,
             "threads": self.threads,
             "use_bf16": self.use_bf16,
+            "feature_config": self.feature_config.to_dict(),
+            "aux_cleavage_weight": self.aux_cleavage_weight,
+            "dilations": list(self.dilations) if self.dilations is not None else None,
             "sampler": asdict(self.sampler),
             "modality_dropout": asdict(self.modality_dropout),
             "tier_weights": asdict(self.tier_weights),
@@ -255,6 +276,7 @@ def run_quick_val_regimes(
     val_batches: list[list[ProteinIndexRef]],
     *,
     use_bf16: bool,
+    feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
 ) -> dict[str, dict[str, Any]]:
     """Evaluates Fold-0 validation batches across all 4 regimes for checkpoint selection."""
     model.eval()
@@ -262,7 +284,9 @@ def run_quick_val_regimes(
     for regime in ModalityRegime:
         samples: list[EvaluatedSample] = []
         for batch_refs in val_batches:
-            batch = collate_protein_batch(corpus, batch_refs, regime=regime)
+            batch = collate_protein_batch(
+                corpus, batch_refs, regime=regime, feature_cfg=feature_cfg
+            )
             with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=use_bf16):
                 emissions = model.emit(batch.features, batch.lengths)
             paths = model.crf.viterbi_decode(emissions, batch.lengths)
@@ -289,7 +313,7 @@ def train_candidate(
     verify_sha256: bool = True,
     recompute_transitive_folds: bool = True,
 ) -> dict[str, Any]:
-    """Trains a single Stage-1 architecture on quarantined Fold-0 CV with early stopping."""
+    """Trains a v1 or v2 candidate architecture on quarantined CV folds with early stopping."""
     torch.set_num_threads(cfg.threads)
     seed_everything(cfg.seed)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -302,9 +326,19 @@ def train_candidate(
         )
         # Training-split-only runtime filter: NEVER filter val_refs.
         train_refs, train_filter_stats = filter_train_refs(raw_train_refs, cfg.train_filter)
-        model = build_model(cfg.arch, corpus.grammar, dropout=cfg.dropout)
+        in_channels = cfg.feature_config.resolve_for_shard_channels(corpus.struct3d_channels)[0]
+        use_aux_head = cfg.aux_cleavage_weight > 0.0
+        model = build_model(
+            cfg.arch,
+            corpus.grammar,
+            in_channels=in_channels,
+            dropout=cfg.dropout,
+            dilations=cfg.dilations,
+            use_aux_cleavage_head=use_aux_head,
+        )
         ema = ModelEma(model, decay=cfg.ema_decay) if cfg.ema_decay > 0.0 else None
         footprint = estimate_weight_footprint(model)
+        compute_budget = compute_model_flops_and_budget(model, seq_len=400)
         sampler = ClusterBalancedEpochSampler(train_refs, config=cfg.sampler, seed=cfg.seed)
         val_batches = make_eval_batches(val_refs, max_tokens_per_batch=16384, max_batch_size=32)
 
@@ -330,6 +364,7 @@ def train_candidate(
             batch_rng = np.random.default_rng(cfg.seed + 7919 * (epoch + 1))
 
             loss_sum = 0.0
+            aux_loss_sum = 0.0
             n_batches = 0
             total_tokens = 0
             grad_norm_max = 0.0
@@ -346,13 +381,29 @@ def train_candidate(
                     class_weights_cfg=cfg.class_weights,
                     dropout_cfg=cfg.modality_dropout,
                     rng=batch_rng,
+                    feature_cfg=cfg.feature_config,
                 )
                 optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16):
-                    emissions = model.emit(batch.features, batch.lengths)
-                loss = model.crf.weighted_loss(
+                    if use_aux_head:
+                        emissions, aux_logits = model.emit_with_aux(batch.features, batch.lengths)
+                    else:
+                        emissions = model.emit(batch.features, batch.lengths)
+                        aux_logits = None
+                crf_loss = model.crf.weighted_loss(
                     emissions, batch.label_masks, batch.lengths, batch.tier_weights
                 )
+                if use_aux_head and aux_logits is not None:
+                    aux_loss = compute_gold_cleavage_aux_loss(
+                        aux_logits,
+                        batch.gold_cleavage_targets,
+                        batch.lengths,
+                        batch.tier_weights,
+                    )
+                    loss = crf_loss + cfg.aux_cleavage_weight * aux_loss
+                    aux_loss_sum += float(aux_loss.item())
+                else:
+                    loss = crf_loss
                 if not bool(torch.isfinite(loss).item()):
                     raise RuntimeError(
                         f"Non-finite training loss ({loss.item()}) at epoch={epoch} step={global_step}"
@@ -377,7 +428,13 @@ def train_candidate(
             t0_val = time.perf_counter()
             eval_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
             with eval_ctx:
-                val_regimes = run_quick_val_regimes(model, corpus, val_batches, use_bf16=cfg.use_bf16)
+                val_regimes = run_quick_val_regimes(
+                    model,
+                    corpus,
+                    val_batches,
+                    use_bf16=cfg.use_bf16,
+                    feature_cfg=cfg.feature_config,
+                )
                 val_secs = time.perf_counter() - t0_val
                 mean_macro_mcc = float(np.mean([v["macro_mcc"] for v in val_regimes.values()]))
                 peak_rss = read_peak_rss_mib()
@@ -391,12 +448,17 @@ def train_candidate(
                         ckpt_path,
                         {
                             "arch": cfg.arch.value,
+                            "in_channels": in_channels,
+                            "feature_config": cfg.feature_config.to_dict(),
+                            "dilations": list(model.dilations) if model.dilations else None,
+                            "use_aux_cleavage_head": use_aux_head,
                             "dropout": cfg.dropout,
                             "grammar": corpus.grammar.to_manifest_dict(),
                             "model_state_dict": model.state_dict(),
                             "best_epoch": best_epoch,
                             "best_val_mean_macro_mcc": best_score,
                             "num_params": count_parameters(model),
+                            "compute_budget": compute_budget.to_dict(),
                             "ema_decay": cfg.ema_decay,
                             "ema_steps": ema.num_updates if ema is not None else 0,
                             "config": cfg.to_dict(),
@@ -408,6 +470,7 @@ def train_candidate(
             ep_record = {
                 "epoch": epoch + 1,
                 "train_loss": loss_sum / max(1, n_batches),
+                "train_aux_cleave_loss": aux_loss_sum / max(1, n_batches),
                 "n_batches": n_batches,
                 "train_tokens": total_tokens,
                 "lr_end": float(optimizer.param_groups[0]["lr"]),
@@ -437,6 +500,10 @@ def train_candidate(
             # Persist rolling log atomically after each epoch.
             summary = {
                 "arch": cfg.arch.value,
+                "in_channels": in_channels,
+                "feature_config": cfg.feature_config.to_dict(),
+                "dilations": list(model.dilations) if model.dilations else None,
+                "use_aux_cleavage_head": use_aux_head,
                 "val_fold": cfg.val_fold,
                 "train_proteins": len(train_refs),
                 "raw_train_proteins": len(raw_train_refs),
@@ -446,6 +513,7 @@ def train_candidate(
                 "ema_steps": ema.num_updates if ema is not None else 0,
                 "config": cfg.to_dict(),
                 "footprint": footprint.to_dict(),
+                "compute_budget": compute_budget.to_dict(),
                 "class_quotas": sampler.class_quotas,
                 "best_epoch": best_epoch,
                 "best_val_mean_macro_mcc": best_score,
@@ -497,6 +565,45 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.0,
         help="Dedicated class-independent N-terminal 3D prefix masking probability on active-3D chains",
     )
+    parser.add_argument(
+        "--p-drop-slab",
+        type=float,
+        default=0.0,
+        help="Independent slab-channel (ch6..9) dropout probability on active-3D PVTSHD02 chains",
+    )
+    parser.add_argument(
+        "--silver-slab-mask-slab-conf-prob",
+        type=float,
+        default=0.0,
+        help="Probability of masking ch8..9 slab confidence on SilverSlab3d rows when slab is active",
+    )
+    parser.add_argument(
+        "--silver-slab-mask-slab-conf",
+        action="store_true",
+        help="Shorthand for --silver-slab-mask-slab-conf-prob 1.0",
+    )
+    parser.add_argument(
+        "--use-biophys-1d",
+        action="store_true",
+        help="Append 18 deterministic pure-Rust-portable 1D biophysical feature channels",
+    )
+    parser.add_argument(
+        "--disable-slab-channels",
+        action="store_true",
+        help="Slice PVTSHD02 3D features down to v1 6 channels (59-dim data-only control)",
+    )
+    parser.add_argument(
+        "--aux-cleavage-weight",
+        type=float,
+        default=0.0,
+        help="Training-only Gold269-exact cleavage boundary auxiliary CE loss weight (0 disables)",
+    )
+    parser.add_argument(
+        "--dilations",
+        type=str,
+        default=None,
+        help="Optional comma-separated Conv1D dilation schedule override (e.g. 1,2,4,8,16,48)",
+    )
     parser.add_argument("--silver-slab-weight", type=float, default=0.35, help="Loss weight for SilverSlab3d tier")
     parser.add_argument(
         "--min-alpha-slab-energy",
@@ -530,6 +637,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Class loss weight multiplier for Tat",
     )
     parser.add_argument(
+        "--mtp-boost",
+        type=float,
+        default=1.0,
+        help="Sampling quota multiplier for mTP in ClusterBalancedEpochSampler",
+    )
+    parser.add_argument(
+        "--mtp-weight",
+        type=float,
+        default=1.0,
+        help="Class loss weight multiplier for mTP",
+    )
+    parser.add_argument(
         "--exclude-silver-lipobox",
         action="store_true",
         help="Exclude SilverLipoboxMotif records from training split only (val fold unchanged)",
@@ -559,6 +678,15 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
     if args.exclude_silver_tat:
         excluded.add(LabelSourceTier.SILVER_TAT_SPROT)
 
+    silver_mask_prob = float(args.silver_slab_mask_slab_conf_prob)
+    if args.silver_slab_mask_slab_conf and silver_mask_prob == 0.0:
+        silver_mask_prob = 1.0
+
+    dilations_override: tuple[int, ...] | None = None
+    if args.dilations is not None:
+        parts = [p.strip() for p in str(args.dilations).split(",") if p.strip()]
+        dilations_override = tuple(int(p) for p in parts)
+
     return TrainConfig(
         arch=ArchKind(args.arch),
         val_fold=args.val_fold,
@@ -572,22 +700,32 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
         seed=args.seed,
         threads=args.threads,
         use_bf16=not args.no_bf16,
+        feature_config=FeatureConfig(
+            use_slab_channels=not args.disable_slab_channels,
+            use_biophys_1d=bool(args.use_biophys_1d),
+        ),
+        aux_cleavage_weight=float(args.aux_cleavage_weight),
+        dilations=dilations_override,
         sampler=SamplerConfig(
             epoch_samples=args.epoch_samples,
             beta_omp_quota_boost=args.beta_omp_boost,
             tat_quota_boost=args.tat_boost,
+            mtp_quota_boost=args.mtp_boost,
         ),
         modality_dropout=ModalityDropoutConfig(
             p_drop_msa=args.p_drop_msa,
             p_drop_3d=args.p_drop_3d,
             p_span_mask_3d=args.p_span_mask_3d,
             p_nterm_mask_3d=args.p_nterm_mask_3d,
+            p_drop_slab=args.p_drop_slab,
+            silver_slab_mask_slab_conf_prob=silver_mask_prob,
         ),
         tier_weights=TierLossWeights(silver_slab_3d=args.silver_slab_weight),
         class_weights=ClassLossWeights(
             globular=args.globular_weight,
             beta_omp=args.beta_omp_weight,
             tat=args.tat_weight,
+            mtp=args.mtp_weight,
         ),
         train_filter=TrainFilterConfig(
             min_alpha_slab_energy=args.min_alpha_slab_energy,

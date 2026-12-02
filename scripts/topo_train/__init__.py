@@ -7,12 +7,18 @@ from typing import Any
 
 from .constants import (
     ArchKind,
+    BIOPHYS_1D_CHANNELS,
     ClusterSourceKind,
     CoarseTaxonomy,
     ColFlags,
     CrfState,
+    DEFAULT_FEATURE_CONFIG,
     DEFAULT_TIER_WEIGHTS,
     FEATURE_DIM,
+    FEATURE_DIM_V1_BIOPHYS,
+    FEATURE_DIM_V2,
+    FEATURE_DIM_V2_BIOPHYS,
+    FeatureConfig,
     LabelSourceTier,
     ModalityRegime,
     PresenceFlags,
@@ -25,11 +31,13 @@ from .constants import (
 )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "compute_biophys_1d_features": (".biophys_1d", "compute_biophys_1d_features"),
     "CrfGrammar": (".crf", "CrfGrammar"),
     "PartialLabelCrf": (".crf", "PartialLabelCrf"),
     "crf_marginals_from_potentials": (".crf", "crf_marginals_from_potentials"),
     "crf_viterbi_from_potentials": (".crf", "crf_viterbi_from_potentials"),
     "build_model": (".models", "build_model"),
+    "compute_model_flops_and_budget": (".models", "compute_model_flops_and_budget"),
     "count_parameters": (".models", "count_parameters"),
     "EnsembleInferenceOutput": (".export_pvtopo", "EnsembleInferenceOutput"),
     "MmapPvtopoModel": (".export_pvtopo", "MmapPvtopoModel"),

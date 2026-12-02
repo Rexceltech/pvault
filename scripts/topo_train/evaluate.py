@@ -14,8 +14,14 @@ import torch
 
 from .constants import (
     ArchKind,
+    DEFAULT_FEATURE_CONFIG,
     FEATURE_DIM,
+    FEATURE_DIM_V1_BIOPHYS,
+    FEATURE_DIM_V2,
+    FEATURE_DIM_V2_BIOPHYS,
+    FeatureConfig,
     ModalityRegime,
+    STRUCT_3D_CHANNELS_V2,
     TopoProteinClass,
 )
 from .crf import CrfGrammar
@@ -26,18 +32,45 @@ from .dataset import (
     make_eval_batches,
 )
 from .metrics import EvaluatedSample, evaluate_predictions, evaluate_stratified
-from .models import TopoCrfModel, build_model
+from .models import TopoCrfModel, build_model, compute_model_flops_and_budget
 from .quantize import clone_with_int8_weight_preview, estimate_weight_footprint
 from .train import atomic_write_json
 
 
+def infer_feature_config_from_checkpoint(raw_ckpt: dict[str, Any]) -> FeatureConfig:
+    """Extracts persisted FeatureConfig from v2 checkpoints or infers exact v1 layout."""
+    if "feature_config" in raw_ckpt and isinstance(raw_ckpt["feature_config"], dict):
+        return FeatureConfig.from_dict(raw_ckpt["feature_config"])
+    in_ch = int(raw_ckpt.get("in_channels", FEATURE_DIM))
+    if in_ch == FEATURE_DIM:
+        return FeatureConfig(use_slab_channels=False, use_biophys_1d=False)
+    if in_ch == FEATURE_DIM_V2:
+        return FeatureConfig(use_slab_channels=True, use_biophys_1d=False)
+    if in_ch == FEATURE_DIM_V1_BIOPHYS:
+        return FeatureConfig(use_slab_channels=False, use_biophys_1d=True)
+    if in_ch == FEATURE_DIM_V2_BIOPHYS:
+        return FeatureConfig(use_slab_channels=True, use_biophys_1d=True)
+    return DEFAULT_FEATURE_CONFIG
+
+
 def load_checkpoint(ckpt_path: Path) -> tuple[TopoCrfModel, dict[str, Any]]:
-    """Loads a trained TopoCrfModel checkpoint on CPU in eval mode."""
+    """Loads a trained v1 or v2 TopoCrfModel checkpoint on CPU in eval mode."""
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     arch = ArchKind(str(raw["arch"]))
     grammar = CrfGrammar.from_manifest_dict(raw["grammar"])
     dropout = float(raw.get("dropout", 0.1))
-    model = build_model(arch, grammar, dropout=dropout)
+    in_channels = int(raw.get("in_channels", FEATURE_DIM))
+    raw_dilations = raw.get("dilations")
+    dilations = tuple(int(d) for d in raw_dilations) if raw_dilations else None
+    use_aux_head = bool(raw.get("use_aux_cleavage_head", False))
+    model = build_model(
+        arch,
+        grammar,
+        in_channels=in_channels,
+        dropout=dropout,
+        dilations=dilations,
+        use_aux_cleavage_head=use_aux_head,
+    )
     model.load_state_dict(raw["model_state_dict"])
     model.eval()
     return model, raw
@@ -50,6 +83,8 @@ def _decode_refs(
     refs: list[ProteinIndexRef],
     *,
     regime: ModalityRegime,
+    feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
+    mask_slab_channels: bool = False,
     adversarial_mask_nterm_3d_aa: int = 0,
     max_tokens_per_batch: int = 16384,
 ) -> list[EvaluatedSample]:
@@ -62,6 +97,8 @@ def _decode_refs(
             batch_refs,
             regime=regime,
             adversarial_mask_nterm_3d_aa=adversarial_mask_nterm_3d_aa,
+            feature_cfg=feature_cfg,
+            mask_slab_channels=mask_slab_channels,
         )
         emissions = model.emit(batch.features, batch.lengths)
         paths = model.crf.viterbi_decode(emissions, batch.lengths)
@@ -103,12 +140,22 @@ def evaluate_checkpoint_full(
     verify_sha256: bool = True,
     recompute_transitive_folds: bool = True,
 ) -> dict[str, Any]:
-    """Runs full Fold-0 evaluation across all 4 regimes, adversarial guard, and int8 preview."""
+    """Runs full Fold-0 evaluation across all 4 regimes, no-slab diagnostic, adversarial guard, and int8."""
     torch.set_num_threads(threads)
     model, raw_ckpt = load_checkpoint(ckpt_path)
+    feature_cfg = infer_feature_config_from_checkpoint(raw_ckpt)
     footprint = estimate_weight_footprint(model)
+    compute_budget = compute_model_flops_and_budget(model, seq_len=400)
 
     with TopoShardCorpus(shards_dir, verify_sha256=verify_sha256) as corpus:
+        resolved_dim, effective_s3d, *_ = feature_cfg.resolve_for_shard_channels(
+            corpus.struct3d_channels
+        )
+        if resolved_dim != model.in_channels:
+            raise ValueError(
+                f"Checkpoint in_channels ({model.in_channels}) mismatches resolved FeatureConfig "
+                f"dimension ({resolved_dim}) for shard struct3d_channels={corpus.struct3d_channels}"
+            )
         _, val_refs = corpus.split_train_val(
             val_fold=val_fold,
             recompute_transitive_folds=recompute_transitive_folds,
@@ -117,8 +164,23 @@ def evaluate_checkpoint_full(
 
         fp32_regimes: dict[str, dict[str, Any]] = {}
         for regime in ModalityRegime:
-            samples = _decode_refs(model, corpus, val_refs, regime=regime)
+            samples = _decode_refs(
+                model, corpus, val_refs, regime=regime, feature_cfg=feature_cfg
+            )
             fp32_regimes[regime.value] = evaluate_stratified(samples, corpus.grammar)
+
+        # Anti-circularity diagnostic: evaluate 1D+MSA+3D with slab ch6..9 zeroed strictly when effective_s3d == 10.
+        diagnostic_no_slab_ch: dict[str, Any] | None = None
+        if effective_s3d == STRUCT_3D_CHANNELS_V2:
+            no_slab_samples = _decode_refs(
+                model,
+                corpus,
+                val_refs,
+                regime=ModalityRegime.SEQ_1D_MSA_3D,
+                feature_cfg=feature_cfg,
+                mask_slab_channels=True,
+            )
+            diagnostic_no_slab_ch = evaluate_stratified(no_slab_samples, corpus.grammar)
 
         # Adversarial missing-N-term-3D cytosolic FPR guard (0..min(30, L) masked on Fold-0 Globular)
         adv_guard: dict[str, dict[str, float | bool]] = {}
@@ -129,6 +191,7 @@ def evaluate_checkpoint_full(
                 corpus,
                 glob_val_refs,
                 regime=regime,
+                feature_cfg=feature_cfg,
                 adversarial_mask_nterm_3d_aa=30,
             )
             masked_metrics = evaluate_predictions(masked_samples, corpus.grammar)
@@ -149,7 +212,9 @@ def evaluate_checkpoint_full(
             q_regimes: dict[str, dict[str, Any]] = {}
             deltas: dict[str, dict[str, float]] = {}
             for regime in ModalityRegime:
-                q_samples = _decode_refs(q_model, corpus, val_refs, regime=regime)
+                q_samples = _decode_refs(
+                    q_model, corpus, val_refs, regime=regime, feature_cfg=feature_cfg
+                )
                 q_strat = evaluate_stratified(q_samples, corpus.grammar)
                 q_regimes[regime.value] = q_strat
                 f_all = fp32_regimes[regime.value]["all"]
@@ -182,11 +247,15 @@ def evaluate_checkpoint_full(
         )
         return {
             "arch": model.arch.value,
+            "in_channels": model.in_channels,
+            "feature_config": feature_cfg.to_dict(),
+            "dilations": list(model.dilations) if model.dilations else None,
             "checkpoint": str(ckpt_path),
             "best_epoch": int(raw_ckpt.get("best_epoch", -1)),
             "val_fold": val_fold,
             "val_proteins": len(val_refs),
             "footprint": footprint.to_dict(),
+            "compute_budget": compute_budget.to_dict(),
             "mean_macro_mcc_all": mean_all,
             "mean_macro_mcc_curated": mean_curated,
             "mean_macro_mcc_gold_and_non_rule": mean_gold_and_non_rule,
@@ -195,6 +264,7 @@ def evaluate_checkpoint_full(
             "monotonicity_gold_and_non_rule": _check_monotonicity(fp32_regimes, "gold_and_non_rule"),
             "adversarial_nterm30_3d_guard": adv_guard,
             "fp32_regimes": fp32_regimes,
+            "diagnostic_no_slab_ch": diagnostic_no_slab_ch,
             "int8_preview": int8_out,
         }
 
@@ -245,7 +315,7 @@ def benchmark_single_chain_latency(
     for threads in thread_counts:
         torch.set_num_threads(threads)
         for seq_len in seq_lens:
-            feats = torch.from_numpy(rng.random((1, seq_len, FEATURE_DIM), dtype=np.float32))
+            feats = torch.from_numpy(rng.random((1, seq_len, model.in_channels), dtype=np.float32))
             lengths = torch.tensor([seq_len], dtype=torch.int64)
             reps = repeats_short if seq_len <= 1000 else repeats_long
 
@@ -302,8 +372,10 @@ def main() -> None:
         rows = benchmark_single_chain_latency(model)
         payload = {
             "arch": model.arch.value,
+            "in_channels": model.in_channels,
             "checkpoint": str(args.checkpoint),
             "footprint": estimate_weight_footprint(model).to_dict(),
+            "compute_budget": compute_model_flops_and_budget(model, seq_len=400).to_dict(),
             "latency": rows,
         }
         atomic_write_json(args.out_json, payload)

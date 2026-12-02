@@ -17,6 +17,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from .biophys_1d import compute_biophys_1d_features
 from .constants import (
     ALL_VALID_CRF_MASK,
     ClassLossWeights,
@@ -24,7 +25,9 @@ from .constants import (
     CoarseTaxonomy,
     ColFlags,
     DEFAULT_CLASS_WEIGHTS,
+    DEFAULT_FEATURE_CONFIG,
     DEFAULT_TIER_WEIGHTS,
+    FeatureConfig,
     IDX_HAS_MSA,
     LabelSourceTier,
     MSA_PROFILE_CHANNELS,
@@ -37,9 +40,13 @@ from .constants import (
     PVTSHD_SECTION_DESC_BYTES,
     PVTSHD_SUPPORTED_FORMATS,
     PVTSHD_V1_VERSION,
+    PresenceFlags,
     RAW_TOPO_RECORD_DTYPE,
+    SLICE_3D_SLAB_CONF_V2,
+    SLICE_3D_SLAB_V2,
     SLICE_MSA,
     STRUCT_3D_CHANNELS_V1,
+    STRUCT_3D_CHANNELS_V2,
     SlabSourceKind,
     TierLossWeights,
     TopoProteinClass,
@@ -68,13 +75,15 @@ def _require_pos_float(name: str, value: float) -> None:
 
 @dataclass(frozen=True)
 class ModalityDropoutConfig:
-    """Structured training-time modality dropout + contiguous 3D span masking."""
+    """Structured training-time modality dropout, contiguous 3D span masking & slab dropout."""
 
     p_drop_msa: float = 0.50
     p_drop_3d: float = 0.50
     p_span_mask_3d: float = 0.30
     p_nterm_mask_3d: float = 0.0
     p_drop_tax: float = 0.10
+    p_drop_slab: float = 0.0
+    silver_slab_mask_slab_conf_prob: float = 0.0
     nterm_span_min: int = 10
     nterm_span_max: int = 60
     internal_span_min: int = 10
@@ -86,6 +95,8 @@ class ModalityDropoutConfig:
         _require_prob("p_span_mask_3d", self.p_span_mask_3d)
         _require_prob("p_nterm_mask_3d", self.p_nterm_mask_3d)
         _require_prob("p_drop_tax", self.p_drop_tax)
+        _require_prob("p_drop_slab", self.p_drop_slab)
+        _require_prob("silver_slab_mask_slab_conf_prob", self.silver_slab_mask_slab_conf_prob)
         if self.nterm_span_min < 1 or self.nterm_span_min > self.nterm_span_max:
             raise ValueError(
                 f"Invalid nterm_span range [{self.nterm_span_min}, {self.nterm_span_max}]"
@@ -105,6 +116,7 @@ class SamplerConfig:
     alpha_tm_curated_cluster_boost: float = 3.0
     beta_omp_quota_boost: float = 1.0
     tat_quota_boost: float = 1.0
+    mtp_quota_boost: float = 1.0
     max_tokens_per_batch: int = 12288
     max_batch_size: int = 32
     length_jitter_aa: int = 32
@@ -117,6 +129,7 @@ class SamplerConfig:
         _require_pos_float("alpha_tm_curated_cluster_boost", self.alpha_tm_curated_cluster_boost)
         _require_pos_float("beta_omp_quota_boost", self.beta_omp_quota_boost)
         _require_pos_float("tat_quota_boost", self.tat_quota_boost)
+        _require_pos_float("mtp_quota_boost", self.mtp_quota_boost)
         if self.max_tokens_per_batch < 1 or self.max_batch_size < 1:
             raise ValueError("max_tokens_per_batch and max_batch_size must be >= 1")
         if self.length_jitter_aa < 0:
@@ -882,13 +895,16 @@ def build_protein_feature_array(
     dropout_cfg: ModalityDropoutConfig | None = None,
     rng: np.random.Generator | None = None,
     adversarial_mask_nterm_3d_aa: int = 0,
+    feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
+    mask_slab_channels: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Constructs [L, 59] (PVTSHD01) or [L, 63] (PVTSHD02) float32 features and [L] uint16 CRF masks."""
+    """Constructs [L, 59|63|77|81] float32 features and [L] uint16 CRF masks."""
     aa_u8, label_mask_u16, col_flags_u8, msa_f32, s3d_f32 = corpus.slice_protein_views(ref)
     seq_len = ref.seq_len
-    feat_dim, slice_3d, slice_tax, slice_pos = feature_layout_for_struct3d_channels(
-        corpus.struct3d_channels
+    feat_dim, effective_s3d, slice_3d, slice_tax, slice_pos, slice_biophys = (
+        feature_cfg.resolve_for_shard_channels(corpus.struct3d_channels)
     )
+    has_slab_layout = effective_s3d == STRUCT_3D_CHANNELS_V2
     feats = np.zeros((seq_len, feat_dim), dtype=np.float32)
 
     # 1. 21-ch AA one-hot
@@ -902,6 +918,8 @@ def build_protein_feature_array(
         drop_tax = False
         nterm_mask_3d = False
         span_mask_3d = False
+        drop_slab = False
+        mask_silver_slab_conf = False
     elif dropout_cfg is not None and rng is not None:
         use_msa = bool(rng.random() >= dropout_cfg.p_drop_msa)
         use_3d = bool(rng.random() >= dropout_cfg.p_drop_3d)
@@ -916,12 +934,29 @@ def build_protein_feature_array(
             and dropout_cfg.p_span_mask_3d > 0.0
             and bool(rng.random() < dropout_cfg.p_span_mask_3d)
         )
+        # Strictly gated on resolved effective_s3d == 10 (never aliases SLICE_TAX when effective_s3d == 6).
+        drop_slab = (
+            has_slab_layout
+            and use_3d
+            and dropout_cfg.p_drop_slab > 0.0
+            and bool(rng.random() < dropout_cfg.p_drop_slab)
+        )
+        mask_silver_slab_conf = (
+            has_slab_layout
+            and use_3d
+            and (not drop_slab)
+            and ref.label_tier == int(LabelSourceTier.SILVER_SLAB_3D)
+            and dropout_cfg.silver_slab_mask_slab_conf_prob > 0.0
+            and bool(rng.random() < dropout_cfg.silver_slab_mask_slab_conf_prob)
+        )
     else:
         use_msa = True
         use_3d = True
         drop_tax = False
         nterm_mask_3d = False
         span_mask_3d = False
+        drop_slab = False
+        mask_silver_slab_conf = False
 
     # 2. 22-ch MSA + 1-ch has_msa_col
     if use_msa:
@@ -929,10 +964,10 @@ def build_protein_feature_array(
         feats[:, SLICE_MSA] = msa_f32 * has_msa[:, None]
         feats[:, IDX_HAS_MSA] = has_msa
 
-    # 3. 6-ch (PVTSHD01) or 10-ch (PVTSHD02) 3D (channel 5 is has_3d_col)
+    # 3. 6-ch (v1 / slab-disabled) or 10-ch (v2 slab-enabled) 3D (channel 5 is has_3d_col)
     if use_3d:
         has_3d = ((col_flags_u8 & int(ColFlags.HAS_3D_COL)) != 0).astype(np.float32)
-        feats[:, slice_3d] = s3d_f32 * has_3d[:, None]
+        feats[:, slice_3d] = s3d_f32[:, :effective_s3d] * has_3d[:, None]
         if nterm_mask_3d and dropout_cfg is not None and rng is not None:
             apply_nterm_3d_prefix_mask(feats[:, slice_3d], rng, dropout_cfg)
         if span_mask_3d and dropout_cfg is not None and rng is not None:
@@ -945,6 +980,12 @@ def build_protein_feature_array(
         if adversarial_mask_nterm_3d_aa > 0:
             k = min(adversarial_mask_nterm_3d_aa, seq_len)
             feats[:k, slice_3d] = 0.0
+        # Anti-circularity slab dropout / diagnostic eval masking strictly when effective_s3d == 10.
+        if has_slab_layout:
+            if drop_slab or mask_slab_channels:
+                feats[:, SLICE_3D_SLAB_V2] = 0.0
+            elif mask_silver_slab_conf:
+                feats[:, SLICE_3D_SLAB_CONF_V2] = 0.0
 
     # 4. 4-ch coarse taxonomy one-hot
     tax_code = int(CoarseTaxonomy.UNKNOWN) if drop_tax else ref.coarse_tax
@@ -952,6 +993,10 @@ def build_protein_feature_array(
 
     # 5. 5-ch length-invariant N/C-terminal positional encodings
     feats[:, slice_pos] = compute_length_invariant_pos_features(seq_len)
+
+    # 6. Optional 18-ch deterministic pure-Rust-portable 1D biophysical channels at tail
+    if slice_biophys is not None:
+        feats[:, slice_biophys] = compute_biophys_1d_features(aa_u8)
     return feats, label_mask_u16
 
 
@@ -959,11 +1004,12 @@ def build_protein_feature_array(
 class PaddedBatch:
     """Contiguous padded batch ready for model forward + fp32 partial-label CRF."""
 
-    features: Tensor  # [B, T_max, 59 | 63] float32
+    features: Tensor  # [B, T_max, 59 | 63 | 77 | 81] float32
     label_masks: Tensor  # [B, T_max] int32
     lengths: Tensor  # [B] int64
     tier_weights: Tensor  # [B] float32
     refs: tuple[ProteinIndexRef, ...]
+    gold_cleavage_targets: Tensor  # [B] int64 (-1 if not HAS_GOLD269_CLEAVAGE; else cleavage_pos - 1)
 
 
 def collate_protein_batch(
@@ -976,19 +1022,24 @@ def collate_protein_batch(
     dropout_cfg: ModalityDropoutConfig | None = None,
     rng: np.random.Generator | None = None,
     adversarial_mask_nterm_3d_aa: int = 0,
+    feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
+    mask_slab_channels: bool = False,
 ) -> PaddedBatch:
     """Materializes a padded batch tensor directly from zero-copy shard views."""
     if not refs:
         raise ValueError("Cannot collate an empty batch")
     batch_size = len(refs)
     t_max = max(r.seq_len for r in refs)
-    feat_buf = np.zeros((batch_size, t_max, corpus.feature_dim), dtype=np.float32)
+    feat_dim = feature_cfg.resolve_for_shard_channels(corpus.struct3d_channels)[0]
+    feat_buf = np.zeros((batch_size, t_max, feat_dim), dtype=np.float32)
     mask_buf = np.ones((batch_size, t_max), dtype=np.int32)  # safe dummy pad mask (Inside=1)
     lengths_buf = np.empty(batch_size, dtype=np.int64)
+    gold_cleave_buf = np.full(batch_size, -1, dtype=np.int64)
     tier_lut = tier_weights_cfg.as_array()
     class_lut = class_weights_cfg.as_array()
     weights_buf = np.empty(batch_size, dtype=np.float32)
 
+    gold_flag = int(PresenceFlags.HAS_GOLD269_CLEAVAGE)
     for b, ref in enumerate(refs):
         feats, lmask = build_protein_feature_array(
             corpus,
@@ -997,12 +1048,16 @@ def collate_protein_batch(
             dropout_cfg=dropout_cfg,
             rng=rng,
             adversarial_mask_nterm_3d_aa=adversarial_mask_nterm_3d_aa,
+            feature_cfg=feature_cfg,
+            mask_slab_channels=mask_slab_channels,
         )
         seq_len = ref.seq_len
         feat_buf[b, :seq_len, :] = feats
         mask_buf[b, :seq_len] = lmask.astype(np.int32, copy=False)
         lengths_buf[b] = seq_len
         weights_buf[b] = tier_lut[ref.label_tier] * class_lut[ref.primary_class]
+        if (ref.presence_flags & gold_flag) != 0 and 1 <= ref.cleavage_pos <= seq_len:
+            gold_cleave_buf[b] = ref.cleavage_pos - 1
 
     return PaddedBatch(
         features=torch.from_numpy(feat_buf),
@@ -1010,6 +1065,7 @@ def collate_protein_batch(
         lengths=torch.from_numpy(lengths_buf),
         tier_weights=torch.from_numpy(weights_buf),
         refs=tuple(refs),
+        gold_cleavage_targets=torch.from_numpy(gold_cleave_buf),
     )
 
 
@@ -1049,6 +1105,8 @@ class ClusterBalancedEpochSampler:
                 cls_weight *= config.beta_omp_quota_boost
             elif cls_id == int(TopoProteinClass.TAT):
                 cls_weight *= config.tat_quota_boost
+            elif cls_id == int(TopoProteinClass.MTP):
+                cls_weight *= config.mtp_quota_boost
             raw_weights[cls_id] = cls_weight
 
             # Within AlphaTM, boost Swiss-Prot curated (Gold269/SilverNonRule) clusters for TOPO_DOM supervision.
