@@ -66,9 +66,9 @@ impl MeasurementTier {
 /// Resolves the benchmark dataset directory without touching or opening any files.
 /// Checks:
 /// 1. `PVAULT_DATA_DIR` environment variable
-/// 2. `<workspace_root>/data`
-/// 3. `<superproject_root>/data`
-/// 4. Sibling `<projects_dir>/rexceltech_db/data` (for isolated git worktrees)
+/// 2. `<cwd>/data` or `<cwd>/../data`
+/// 3. `<workspace_root>/data`
+/// 4. `<superproject_root>/data`
 pub(crate) fn workspace_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("PVAULT_DATA_DIR") {
         return PathBuf::from(dir);
@@ -107,12 +107,6 @@ pub(crate) fn workspace_data_dir() -> PathBuf {
             || parent_data.join("pfam_a_seed.pvault").exists()
         {
             return parent_data;
-        }
-        if let Some(projects_dir) = parent.parent() {
-            let main_repo_data = projects_dir.join("rexceltech_db").join("data");
-            if main_repo_data.exists() {
-                return main_repo_data;
-            }
         }
     }
     local_data

@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "32-bit rANS entropy codec with O(1) 12-bit decode LUTs and BLOSUM62/column-entropy conditioned CDF tables for .pvault streams."
 publish.workspace = true
 
 [lints]

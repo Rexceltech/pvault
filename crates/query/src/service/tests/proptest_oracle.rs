@@ -1285,25 +1285,25 @@ fn run_large_dsl_stress_shard(shard_idx: u32) {
 }
 
 #[test]
-#[ignore = "time-budgeted large-fixture DSL stress test (run via ./scripts/run-test.sh --stress-dsl)"]
+#[ignore = "time-budgeted large-fixture DSL stress test (run via cargo test -p pvault-query -- --ignored)"]
 fn proptest_oracle_large_stress_shard_0() {
     run_large_dsl_stress_shard(0);
 }
 
 #[test]
-#[ignore = "time-budgeted large-fixture DSL stress test (run via ./scripts/run-test.sh --stress-dsl)"]
+#[ignore = "time-budgeted large-fixture DSL stress test (run via cargo test -p pvault-query -- --ignored)"]
 fn proptest_oracle_large_stress_shard_1() {
     run_large_dsl_stress_shard(1);
 }
 
 #[test]
-#[ignore = "time-budgeted large-fixture DSL stress test (run via ./scripts/run-test.sh --stress-dsl)"]
+#[ignore = "time-budgeted large-fixture DSL stress test (run via cargo test -p pvault-query -- --ignored)"]
 fn proptest_oracle_large_stress_shard_2() {
     run_large_dsl_stress_shard(2);
 }
 
 #[test]
-#[ignore = "time-budgeted large-fixture DSL stress test (run via ./scripts/run-test.sh --stress-dsl)"]
+#[ignore = "time-budgeted large-fixture DSL stress test (run via cargo test -p pvault-query -- --ignored)"]
 fn proptest_oracle_large_stress_shard_3() {
     run_large_dsl_stress_shard(3);
 }

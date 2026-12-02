@@ -2,7 +2,7 @@
 
 ## 1. Software License (`AGPL-3.0-or-later`)
 
-Copyright (C) 2026 Graham Heffern (`<gheffern@gmail.com>`).
+Copyright (C) 2026 Graham Heffern (`<graham.heffern@rexceltech.com>`).
 
 `pvault` is free software: you can redistribute it and/or modify it under the terms of the **GNU Affero General Public License** as published by the Free Software Foundation, either **version 3 of the License**, or (at your option) any later version (`SPDX-License-Identifier: AGPL-3.0-or-later`).
 
@@ -13,9 +13,9 @@ See [`LICENSE`](LICENSE) for the full text of the GNU Affero General Public Lice
 ## 2. Third-Party Rust Crate Dependencies
 
 All third-party Rust dependencies linked into `pvault` are licensed under FSF-certified `AGPLv3`-compatible permissive licenses:
-- `MIT OR Apache-2.0` (`serde`, `rayon`, `clap`, `bytemuck`, `roaring`, `memmap2`, `rustix`, `proptest`, `criterion`, `anyhow`, `nonmax`, `tempfile`, `simdutf8`, `parking_lot`, `smallvec`)
+- `MIT OR Apache-2.0` (`serde`, `serde_json`, `rayon`, `clap`, `bytemuck`, `roaring`, `memmap2`, `rustix`, `proptest`, `criterion`, `anyhow`, `nonmax`, `tempfile`, `simdutf8`, `parking_lot`, `smallvec`, `getrandom`)
 - `Unlicense OR MIT` (`memchr`)
-- `MIT` (`bytes`, `lz4_flex`, `zstd`)
+- `MIT` (`bytes`, `lz4_flex`, `zstd`, `tokio`, `schemars`)
 - `Apache-2.0` (`object_store`)
 - `BSD-2-Clause` / `BSD-3-Clause` (`tikv-jemallocator`, `crc32c`)
 - `Zlib` (`flate2` / `zlib-rs`)
@@ -48,6 +48,7 @@ All third-party Rust dependencies linked into `pvault` are licensed under FSF-ce
 6. **NCBI Taxonomy & RefSeq (`NIH` / `NLM` / `NCBI`) — Public Domain (`17 U.S.C. § 105` / `CC0 1.0`):**
    - Schoch, C. L. et al. *NCBI Taxonomy: a comprehensive update on curation, resources and tools.* Database (2020).
 7. **PROSITE (`SIB Swiss Institute of Bioinformatics`) — `CC-BY 4.0`:**
+   - Embedded 1,304-pattern `ExPASy` `prosite.dat` `TYPE=PATTERN` motif catalog in `crates/core/src/prosite/catalog_data.rs`.
    - Sigrist, C. J. A. et al. *New and continuing developments at PROSITE.* Nucleic Acids Research (2013).
    - License: [Creative Commons Attribution 4.0 International (`CC-BY 4.0`)](https://creativecommons.org/licenses/by/4.0/).
 8. **BioLiP2 / `kad-ecoli/mmCIF2BioLiP` Non-Biological Artifact Ligand Filter (`BSD-2-Clause`):**
@@ -55,3 +56,8 @@ All third-party Rust dependencies linked into `pvault` are licensed under FSF-ce
    - Copyright (c) 2022–2024, Chengxin Zhang & Yang Zhang Lab (`kad-ecoli/mmCIF2BioLiP`), licensed under the **BSD 2-Clause License** (`SPDX-License-Identifier: BSD-2-Clause`).
    - Zhang, C., Zhang, X., Freddolino, P. L. & Zhang, Y. *BioLiP2: an updated structure database for biologically relevant ligand–protein interactions.* Nucleic Acids Research 52(D1), D404–D412 (2024).
    - Source: <https://github.com/kad-ecoli/mmCIF2BioLiP> (`BSD-2-Clause`: redistribution and use in source and binary forms, with or without modification, are permitted provided that the above copyright notice, this list of conditions, and the standard BSD 2-Clause disclaimer are retained).
+9. **Empirical Bayes Obligate Cofactor & Outer-Membrane β-Barrel Table (`UniProtKB/Swiss-Prot` `CC-BY 4.0` × `Pfam-A` `CC0 1.0`):**
+   - Embedded static lookup table in `crates/core/src/types/raw_p3d/pfam_cofactors.rs`, derived reproducibly from reviewed `UniProtKB/Swiss-Prot` (`CC-BY 4.0`) and `Pfam-A` (`CC0 1.0`).
+10. **ProteinMPNN Architecture & Parity Test Fixture (`MIT`):**
+   - `crates/3d/src/mpnn` implements a pure-Rust inference engine compatible with ProteinMPNN checkpoints (`dauparas/ProteinMPNN`, MIT License), and `crates/3d/tests/fixtures/mpnn_golden_logits.bin` stores deterministic reference parity test vectors.
+   - Dauparas, J. et al. *Robust deep learning-based protein sequence design using ProteinMPNN.* Science 378(6615), 49–56 (2022).

@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-leakage tri-modal (1D + MSA + full-length AFDB 3D) PVTSHD01 topology training shard extractor and 3D membrane-slab bias auditor."
 publish.workspace = true
 
 [lints]

@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Deterministic synthetic sequence corpus and 3D structure generators for pvault unit and integration tests."
 publish.workspace = true
 
 [lints]

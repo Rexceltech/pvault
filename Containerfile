@@ -33,6 +33,8 @@ FROM gcr.io/distroless/cc-debian13:nonroot AS oss
 ARG PVAULT_BUILD_SHA=unknown
 ARG PVAULT_BUILD_BRANCH=unknown
 LABEL org.opencontainers.image.title="pvault" \
+      org.opencontainers.image.description="Zero-copy referential compression, indexing, and 3D structural homology engine for protein sequence clusters (.pvault) and conformational ensembles (.p3d)." \
+      org.opencontainers.image.source="https://github.com/Rexceltech/pvault" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later" \
       org.opencontainers.image.revision="${PVAULT_BUILD_SHA}" \
       io.rexceltech.pvault.branch="${PVAULT_BUILD_BRANCH}" \

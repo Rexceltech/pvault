@@ -22,6 +22,7 @@ use pvault_storage::runtime::{init_rayon_pool, verify_host_cpu_features};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+#[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -610,10 +611,10 @@ pub(crate) struct InspectArgs {
     /// Evaluate zero-shot epistatic mutational fitness (`Delta E`) for a candidate construct sequence
     #[arg(long)]
     pub(crate) construct_seq: Option<String>,
-    /// Evaluate a batch of up to 128 candidate constructs from a FASTA file against the hoisted epistasis table (`RM-43`)
+    /// Evaluate a batch of up to 128 candidate constructs from a FASTA file against the hoisted epistasis table
     #[arg(long)]
     pub(crate) batch_fasta: Option<PathBuf>,
-    /// Perform windowed in-silico saturation mutagenesis (`START..END`, 1-based inclusive: construct residues when `--construct-seq` is given, else centroid columns; width <= 64, `RM-43`)
+    /// Perform windowed in-silico saturation mutagenesis (`START..END`, 1-based inclusive: construct residues when `--construct-seq` is given, else centroid columns; width <= 64)
     #[arg(long)]
     pub(crate) dms_window: Option<String>,
     /// Emit structured JSON instead of formatted text for vault overview
@@ -682,7 +683,7 @@ pub(crate) struct AuditArgs {
     /// Taxonomic paralog pairing strategy for multi-chain constructs (`greedy` [alias: `best`] or `operon`)
     #[arg(long, value_enum, ignore_case = true, default_value_t = CliPairingStrategy::Greedy)]
     pub(crate) pairing: CliPairingStrategy,
-    /// Optional FASTA file of up to 128 candidate constructs for hoisted leaderboard ranking (`RM-43`)
+    /// Optional FASTA file of up to 128 candidate constructs for hoisted leaderboard ranking
     #[arg(long, conflicts_with_all = ["mutations", "mutations_file"])]
     pub(crate) batch_fasta: Option<PathBuf>,
     /// Optional parent-relative mutation specs (`1..=128`, e.g. `V01=S100R,V02=A42V:K89E,V03=del54-56`; mutually exclusive with `--batch-fasta`)
@@ -691,7 +692,7 @@ pub(crate) struct AuditArgs {
     /// Optional newline-delimited file of parent-relative mutation specs (`1..=128`, `#` comments ignored; mutually exclusive with `--batch-fasta`)
     #[arg(long, conflicts_with = "batch_fasta")]
     pub(crate) mutations_file: Option<PathBuf>,
-    /// Optional 1-based inclusive span `START..END` (construct residues when `--construct-seq`/`--fasta` is given, else centroid columns; width <= 64) for windowed saturation mutagenesis (`RM-43`)
+    /// Optional 1-based inclusive span `START..END` (construct residues when `--construct-seq`/`--fasta` is given, else centroid columns; width <= 64) for windowed saturation mutagenesis
     #[arg(long)]
     pub(crate) dms_window: Option<String>,
     /// Baseline 1D APC-MI active-column budget (`2..=64`, default `48`); deep-MSA (`Neff >= 64`) Potts direct-coupling expands `active_columns` up to `256` across both `apc_background_corrected` and `contact3d_gated` modes (with `contact3d_gated` filtering reported pairs to 3D Cα–Cα <= 12.0 Å contacts)
@@ -1211,7 +1212,7 @@ pub(crate) enum CliTopoShardFormat {
     /// Legacy `PVTSHD01` binary shard (`version = 1`, `6` 3D feature channels)
     #[value(name = "v1")]
     V1,
-    /// Current `PVTSHD02` binary shard (`version = 2`, `10` 3D feature channels with `RM-177` slab geometry)
+    /// Current `PVTSHD02` binary shard (`version = 2`, `10` 3D feature channels with 3D membrane-slab geometry)
     #[default]
     #[value(name = "v2")]
     V2,
@@ -1234,7 +1235,7 @@ pub(crate) struct ExtractTopoTrainArgs {
     /// Reviewed Swiss-Prot `.pvault` path (for exact precursor sequences & fallback clustering)
     #[arg(long)]
     pub(crate) sprot_vault: PathBuf,
-    /// Structural `.p3d` vault path (for full-length AFDB 3D features & `RM-177` 3D slab labels)
+    /// Structural `.p3d` vault path (for full-length AFDB 3D features & 3D membrane-slab labels)
     #[arg(long)]
     pub(crate) p3d: PathBuf,
     /// NCBI Taxonomy `.pvtax` side-table path (for `Euk`/`Bac`/`Arc` superkingdom resolution)
@@ -1258,7 +1259,7 @@ pub(crate) struct ExtractTopoTrainArgs {
     /// Output directory where 64B-aligned `PVTSHD02` (or `PVTSHD01`) binary shards (`shard_*.pvtshd`) and `manifest.json` are written atomically
     #[arg(long)]
     pub(crate) out_dir: PathBuf,
-    /// Optional Markdown output path for the quarantined 3-bias `RM-177` 3D membrane-slab sanity audit report
+    /// Optional Markdown output path for the quarantined 3-bias 3D membrane-slab sanity audit report
     #[arg(long)]
     pub(crate) bias_audit_report: Option<PathBuf>,
     /// MSA extraction mode (`pooled-pass1` = primary cluster when Neff>=100 else `Pass1Only` syncmer pooling; `primary-cluster` = cluster-only)
@@ -1279,10 +1280,10 @@ pub(crate) struct ExtractTopoTrainArgs {
     /// Maximum uncompressed size in MiB per flushed `PVTSHD` shard (default `256`)
     #[arg(long, default_value_t = 256)]
     pub(crate) max_shard_mb: u64,
-    /// Minimum `RM-177` slab energy (`kcal/mol`) to admit an `AlphaTM` `SilverSlab3d` label (default `12.0`)
+    /// Minimum 3D membrane-slab energy (`kcal/mol`) to admit an `AlphaTM` `SilverSlab3d` label (default `12.0`)
     #[arg(long, default_value_t = 12.0)]
     pub(crate) min_alpha_slab_energy: f32,
-    /// Minimum `RM-177` slab energy (`kcal/mol`) to admit a `BetaOMP` `SilverSlab3d` label (default `18.0`)
+    /// Minimum 3D membrane-slab energy (`kcal/mol`) to admit a `BetaOMP` `SilverSlab3d` label (default `18.0`)
     #[arg(long, default_value_t = 18.0)]
     pub(crate) min_beta_slab_energy: f32,
     /// Minimum mean AFDB `pLDDT` (`0..=100`) to admit an `AFDB` `SilverSlab3d` label (default `70`)
@@ -1315,7 +1316,7 @@ enum Commands {
     /// Inspect a `.pvault` database or a specific cluster / Pfam family (with optional epistasis & construct fitness)
     #[command(visible_alias = "info")]
     Inspect(InspectArgs),
-    /// Unified pre-flight construct & wet-lab developability audit (`RM-105`), hoisted batch leaderboard (`--batch-fasta`), and windowed in-silico DMS (`--dms-window`)
+    /// Unified pre-flight construct & wet-lab developability audit, hoisted batch leaderboard (`--batch-fasta`), and windowed in-silico DMS (`--dms-window`)
     Audit(AuditArgs),
     /// Sub-millisecond sequence, stem, exact sequence hash, or 1D domain architecture retrieval
     Lookup(LookupArgs),

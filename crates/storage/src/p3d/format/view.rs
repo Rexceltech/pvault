@@ -132,7 +132,7 @@ impl<'a> P3dPinnedIndexView<'a> {
                     anyhow::anyhow!(
                         "Unsupported legacy .p3d Section 4 cofactor sub-arena magic \"PV3DCOF1\" \
                          (expected \"PV3DCOF2\" per-ligand chemistry format; rebuild .p3d via \
-                         `pvault ingest-3d` / `./scripts/run-reingest.sh --raw-p3d p3d`)"
+                         `pvault ingest-3d`)"
                     )
                 } else {
                     anyhow::anyhow!(
@@ -205,7 +205,7 @@ impl<'a> P3dPinnedIndexView<'a> {
 
         if header.magic != P3D_MAGIC || header.version != P3D_VERSION {
             anyhow::bail!(
-                "Invalid or outdated .p3d magic/version: magic={:?}, version={} (expected {:?} v{P3D_VERSION}; rebuild .p3d via `pvault ingest-3d` / `./scripts/run-reingest.sh --raw-p3d p3d`)",
+                "Invalid or outdated .p3d magic/version: magic={:?}, version={} (expected {:?} v{P3D_VERSION}; rebuild .p3d via `pvault ingest-3d`)",
                 header.magic,
                 header.version,
                 P3D_MAGIC

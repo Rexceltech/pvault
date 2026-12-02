@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pre-flight multi-chain protein construct & wet-lab developability audit engine, 3D surface/cofactor/quaternary checks, DMS scanning, and rescue panels."
 publish.workspace = true
 
 [lints]

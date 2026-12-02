@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Closed-loop NeRF v2 3D backbone kinematics, State3Di-v2 structural alphabet, Kabsch/Horn alignment, DSSP, HSE/SAP, and ProteinMPNN scoring for .p3d vaults."
 publish.workspace = true
 
 [lints]

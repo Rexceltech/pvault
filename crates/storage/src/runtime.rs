@@ -40,9 +40,13 @@ impl HostCpuIsaPolicy {
     /// Returns the compile-time target ISA verification policy coupled to the active target CPU flags.
     #[must_use]
     pub const fn current_target() -> Self {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
             Self::X86_64V3
+        }
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            Self::Unchecked
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "sve2"))]
         {
@@ -432,5 +436,27 @@ mod tests {
             )
             .is_ok()
         );
+
+        // `Unchecked` permits any host CPU (used on non-AVX2 custom x86-64 builds and non-Linux).
+        assert!(
+            verify_cpuinfo_text(
+                HostCpuIsaPolicy::Unchecked,
+                missing_bmi2,
+                "/proc/cpuinfo",
+                "pvault"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_current_target_policy_couples_x86_avx2_compile_feature() {
+        let policy = HostCpuIsaPolicy::current_target();
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        assert_eq!(policy, HostCpuIsaPolicy::X86_64V3);
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        assert_eq!(policy, HostCpuIsaPolicy::Unchecked);
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = policy;
     }
 }

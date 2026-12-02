@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-copy 64-byte-aligned .pvault, .pvpack, .p3d, .pdom, and .pvtax binary container formats, mmap readers, writers, and indices."
 publish.workspace = true
 
 [lints]

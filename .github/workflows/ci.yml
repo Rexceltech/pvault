@@ -19,7 +19,11 @@ jobs:
           components: rustfmt, clippy
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Run Clippy
+      - name: Run Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run Workspace Tests
+      - name: Run Clippy (pvault-mcp schema)
+        run: cargo clippy -p pvault-mcp --features schema --all-targets -- -D warnings
+      - name: Run Workspace Tests (unit, integration & doc)
         run: cargo test --workspace
+      - name: Run MCP Schema Parity Tests
+        run: cargo test -p pvault-mcp --features schema

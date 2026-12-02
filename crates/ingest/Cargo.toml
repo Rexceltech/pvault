@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Streaming ingestion pipelines for Stockholm, A3M, MMseqs2 ffindex, FASTA+TSV, ColabFold quartets, NCBI taxonomy, and PDB/mmCIF/AlphaFold archives."
 publish.workspace = true
 
 [lints]

@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "JSON-RPC 2.0 Model Context Protocol (MCP) server exposing 8 bounded (<16 KiB) scientific tools and discovery resources over pvault containers."
 publish.workspace = true
 
 [lints]

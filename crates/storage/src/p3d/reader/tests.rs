@@ -1075,7 +1075,7 @@ fn test_pv3dcof2_legacy_v1_fail_closed_actionable_error() {
     };
     let msg = err.to_string();
     assert!(
-        msg.contains("PV3DCOF1") && msg.contains("PV3DCOF2") && msg.contains("--raw-p3d"),
-        "Expected actionable PV3DCOF2 / --raw-p3d error, got: {msg}"
+        msg.contains("PV3DCOF1") && msg.contains("PV3DCOF2") && msg.contains("pvault ingest-3d"),
+        "Expected actionable PV3DCOF2 / pvault ingest-3d error, got: {msg}"
     );
 }

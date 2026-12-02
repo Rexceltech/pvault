@@ -22,10 +22,10 @@ Clean-room OSS (`AGPL-3.0-or-later`) PyTorch training, exact 13-state partial-la
 
 ```bash
 # Run unit test suite (requires numpy + torch)
-PYTHONPATH=pvault/scripts python3 -m unittest discover -s pvault/scripts/topo_train/tests -v
+PYTHONPATH=scripts python3 -m unittest discover -s scripts/topo_train/tests -v
 
 # Train a candidate architecture on Fold 0
-PYTHONPATH=pvault/scripts python3 -m topo_train.train \
+PYTHONPATH=scripts python3 -m topo_train.train \
   --shards-dir path/to/topo_shards \
   --out-dir path/to/runs/A2 \
   --arch A2 \
@@ -35,27 +35,27 @@ PYTHONPATH=pvault/scripts python3 -m topo_train.train \
   --threads 6
 
 # Full 4-regime Fold-0 evaluation + adversarial N-term-3D guard + int8 weight preview
-PYTHONPATH=pvault/scripts python3 -m topo_train.evaluate \
+PYTHONPATH=scripts python3 -m topo_train.evaluate \
   --checkpoint path/to/runs/A2/best.pt \
   --shards-dir path/to/topo_shards \
   --out-json path/to/runs/A2/eval_fold0.json \
   --val-fold 0
 
 # Decomposed single-chain CPU latency benchmark (L=400 & L=4,000, 1T & 6T)
-PYTHONPATH=pvault/scripts python3 -m topo_train.evaluate \
+PYTHONPATH=scripts python3 -m topo_train.evaluate \
   --checkpoint path/to/runs/A2/best.pt \
   --bench-latency-only \
   --out-json path/to/runs/A2/latency.json
 
 # Pooled 5-fold OOF evaluation + per-regime Gibbs temperature calibration
-PYTHONPATH=pvault/scripts python3 -m topo_train.ensemble \
+PYTHONPATH=scripts python3 -m topo_train.ensemble \
   --checkpoints path/to/stage3/fold_{0,1,2,3,4}/best.pt \
   --shards-dir path/to/topo_shards \
   --out-json path/to/stage3/oof_5fold_eval.json \
   --threads 6
 
 # Export 64B-aligned PVTOPO01 (5-fold + fold-0) & verify pure-NumPy golden parity (< 1e-4)
-PYTHONPATH=pvault/scripts python3 -m topo_train.export_pvtopo \
+PYTHONPATH=scripts python3 -m topo_train.export_pvtopo \
   --checkpoints path/to/stage3/fold_{0,1,2,3,4}/best.pt \
   --oof-json path/to/stage3/oof_5fold_eval.json \
   --shards-dir path/to/topo_shards \

@@ -581,7 +581,7 @@ pub fn render_bias_audit_markdown(report: &BiasAuditReport) -> String {
     let mut md = String::with_capacity(4_096);
     let _ = writeln!(
         md,
-        "# `RM-177` 3D Membrane-Slab 3-Bias Sanity Audit (Step 2.1 — Quarantined `no O1 + O2`)\n"
+        "# 3D Membrane-Slab 3-Bias Sanity Audit (Quarantined `no O1 + O2`)\n"
     );
     let _ = writeln!(
         md,

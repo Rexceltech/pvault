@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+title: "pvault: Zero-Copy Referential Proteome & 3D Structure Engine"
+message: "If you use pvault in your research or software, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: Heffern
+    given-names: Graham
+    email: graham.heffern@rexceltech.com
+    affiliation: RexCelTech
+repository-code: "https://github.com/Rexceltech/pvault"
+url: "https://github.com/Rexceltech/pvault"
+license: AGPL-3.0-or-later
+version: "0.1.0"
+keywords:
+  - bioinformatics
+  - proteomics
+  - structural-biology
+  - protein-compression
+  - homology-search
+  - model-context-protocol
