@@ -1,0 +1,367 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Zero-copy PVTSHD01 shard loader, integrity, CV disjointness, and dropout tests."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+import numpy as np
+
+from topo_train.constants import (
+    ClusterSourceKind,
+    CoarseTaxonomy,
+    ColFlags,
+    CrfState,
+    IDX_HAS_MSA,
+    LabelSourceTier,
+    MSA_PROFILE_CHANNELS,
+    ModalityRegime,
+    PVTSHD_HEADER_BYTES,
+    PVTSHD_MAGIC,
+    PVTSHD_NUM_SECTIONS,
+    PVTSHD_RECORD_BYTES,
+    PVTSHD_SECTION_ALIGN,
+    PVTSHD_VERSION,
+    PresenceFlags,
+    RAW_TOPO_RECORD_DTYPE,
+    SLICE_3D,
+    SLICE_MSA,
+    STRUCT_3D_CHANNELS,
+    SlabSourceKind,
+    TopoProteinClass,
+)
+from topo_train.crf import CrfGrammar
+from topo_train.dataset import (
+    ClusterBalancedEpochSampler,
+    ModalityDropoutConfig,
+    SamplerConfig,
+    TopoShardCorpus,
+    build_protein_feature_array,
+    crc32c,
+    open_pvtshd_shard,
+)
+
+_HEADER_PREFIX_STRUCT = struct.Struct("<8sIIIIQHHI20sI")
+_SECTION_DESC_STRUCT = struct.Struct("<QQII")
+
+
+def _align64(n: int) -> int:
+    return (n + (PVTSHD_SECTION_ALIGN - 1)) & ~(PVTSHD_SECTION_ALIGN - 1)
+
+
+def _write_synthetic_shard_dir(
+    out_dir: Path,
+    records_spec: list[dict[str, object]],
+) -> tuple[Path, Path]:
+    """Writes a byte-exact PVTSHD01 shard_000.pvtshd and manifest.json."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    num_rec = len(records_spec)
+    records = np.zeros(num_rec, dtype=RAW_TOPO_RECORD_DTYPE)
+    acc_offsets = [0]
+    acc_bytes = bytearray()
+    aa_parts: list[np.ndarray] = []
+    mask_parts: list[np.ndarray] = []
+    flag_parts: list[np.ndarray] = []
+    msa_parts: list[np.ndarray] = []
+    s3d_parts: list[np.ndarray] = []
+
+    res_cursor = 0
+    for idx, spec in enumerate(records_spec):
+        seq_len = int(spec["seq_len"])  # type: ignore[arg-type]
+        acc = str(spec["acc"]).encode("utf-8")
+        acc_bytes.extend(acc)
+        acc_offsets.append(len(acc_bytes))
+
+        rec = records[idx]
+        rec["res_offset"] = res_cursor
+        rec["seq_hash64"] = int(spec["seq_hash64"])  # type: ignore[arg-type]
+        rec["cluster_id"] = int(spec["cluster_id"])  # type: ignore[arg-type]
+        rec["sprot_cluster_id"] = 0xFFFFFFFF
+        rec["tax_id"] = 9606
+        rec["msa_depth"] = 10
+        rec["n_eff"] = float(spec.get("n_eff", 5.0))  # type: ignore[arg-type]
+        rec["slab_energy"] = 0.0
+        rec["seq_len"] = seq_len
+        rec["cleavage_pos"] = int(spec.get("cleavage_pos", 0))  # type: ignore[arg-type]
+        rec["presence_flags"] = int(spec.get("presence_flags", 0))  # type: ignore[arg-type]
+        rec["tm_span_count"] = int(spec.get("tm_span_count", 0))  # type: ignore[arg-type]
+        rec["primary_class"] = int(spec["primary_class"])  # type: ignore[arg-type]
+        rec["label_tier"] = int(spec.get("label_tier", LabelSourceTier.GOLD_269))  # type: ignore[arg-type]
+        rec["coarse_tax"] = int(spec.get("coarse_tax", CoarseTaxonomy.EUK))  # type: ignore[arg-type]
+        rec["cv_fold"] = int(spec["cv_fold"])  # type: ignore[arg-type]
+        rec["afdb_mean_plddt"] = 90
+        rec["slab_source"] = int(SlabSourceKind.NONE)
+        rec["cluster_source"] = int(ClusterSourceKind.UNIREF30)
+
+        aa_parts.append(np.full(seq_len, idx % 20, dtype=np.uint8))
+        mask_arr = spec.get("label_masks")
+        if mask_arr is None:
+            mask_parts.append(np.full(seq_len, 1 << int(CrfState.INSIDE), dtype="<u2"))
+        else:
+            mask_parts.append(np.asarray(mask_arr, dtype="<u2"))
+        flag_parts.append(
+            np.full(seq_len, int(ColFlags.HAS_MSA_COL | ColFlags.HAS_3D_COL), dtype=np.uint8)
+        )
+        msa = np.full((seq_len, MSA_PROFILE_CHANNELS), 0.05, dtype="<f4")
+        msa[:, 20] = 0.1
+        msa[:, 21] = 0.5
+        msa_parts.append(msa)
+        s3d = np.zeros((seq_len, STRUCT_3D_CHANNELS), dtype="<f4")
+        s3d[:, 0] = 1.0
+        s3d[:, 3] = 0.5
+        s3d[:, 4] = 0.9
+        s3d[:, 5] = 1.0
+        s3d_parts.append(s3d)
+        res_cursor += seq_len
+
+    payloads = [
+        (records.tobytes(), 64),
+        (np.asarray(acc_offsets, dtype="<u4").tobytes(), 4),
+        (bytes(acc_bytes), 1),
+        (np.concatenate(aa_parts).tobytes() if aa_parts else b"", 1),
+        (np.concatenate(mask_parts).tobytes() if mask_parts else b"", 2),
+        (np.concatenate(flag_parts).tobytes() if flag_parts else b"", 1),
+        (np.concatenate(msa_parts, axis=0).tobytes() if msa_parts else b"", 4),
+        (np.concatenate(s3d_parts, axis=0).tobytes() if s3d_parts else b"", 4),
+    ]
+
+    cursor = PVTSHD_HEADER_BYTES
+    sec_descs = bytearray()
+    offsets: list[int] = []
+    for raw_bytes, elem_size in payloads:
+        cursor = _align64(cursor)
+        offsets.append(cursor)
+        sec_descs.extend(_SECTION_DESC_STRUCT.pack(cursor, len(raw_bytes), crc32c(raw_bytes), elem_size))
+        cursor += _align64(len(raw_bytes))
+
+    hdr_prefix_no_crc = _HEADER_PREFIX_STRUCT.pack(
+        PVTSHD_MAGIC,
+        PVTSHD_VERSION,
+        0,
+        num_rec,
+        0,
+        res_cursor,
+        MSA_PROFILE_CHANNELS,
+        STRUCT_3D_CHANNELS,
+        PVTSHD_NUM_SECTIONS,
+        b"\x00" * 20,
+        0,
+    )
+    hdr_crc = crc32c(sec_descs, init=crc32c(hdr_prefix_no_crc[:60]))
+    hdr_prefix = _HEADER_PREFIX_STRUCT.pack(
+        PVTSHD_MAGIC,
+        PVTSHD_VERSION,
+        0,
+        num_rec,
+        0,
+        res_cursor,
+        MSA_PROFILE_CHANNELS,
+        STRUCT_3D_CHANNELS,
+        PVTSHD_NUM_SECTIONS,
+        b"\x00" * 20,
+        hdr_crc,
+    )
+
+    buf = bytearray(hdr_prefix + sec_descs)
+    for (raw_bytes, _), off in zip(payloads, offsets):
+        if off > len(buf):
+            buf.extend(b"\x00" * (off - len(buf)))
+        buf.extend(raw_bytes)
+        padded = _align64(len(buf))
+        if padded > len(buf):
+            buf.extend(b"\x00" * (padded - len(buf)))
+
+    shard_path = out_dir / "shard_000.pvtshd"
+    shard_path.write_bytes(buf)
+    sha_hex = hashlib.sha256(buf).hexdigest()
+
+    manifest = {
+        "format_magic": "PVTSHD01",
+        "format_version": 1,
+        "record_byte_size": PVTSHD_RECORD_BYTES,
+        "header_byte_size": PVTSHD_HEADER_BYTES,
+        "msa_channels": MSA_PROFILE_CHANNELS,
+        "struct3d_channels": STRUCT_3D_CHANNELS,
+        "crf_grammar": CrfGrammar.canonical().to_manifest_dict(),
+        "shards": [
+            {
+                "filename": "shard_000.pvtshd",
+                "shard_index": 0,
+                "num_records": num_rec,
+                "total_residues": res_cursor,
+                "byte_len": len(buf),
+                "sha256_hex": sha_hex,
+                "header_crc32c": hdr_crc,
+            }
+        ],
+    }
+    manifest_path = out_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return shard_path, manifest_path
+
+
+class TestTopoShardDataset(unittest.TestCase):
+    def _sample_specs(self) -> list[dict[str, object]]:
+        return [
+            {
+                "acc": "P00001",
+                "seq_len": 40,
+                "seq_hash64": 1001,
+                "cluster_id": 10,
+                "primary_class": TopoProteinClass.GLOBULAR,
+                "cv_fold": 0,
+            },
+            {
+                "acc": "P00002",
+                "seq_len": 50,
+                "seq_hash64": 1002,
+                "cluster_id": 11,
+                "primary_class": TopoProteinClass.GLOBULAR,
+                "cv_fold": 1,
+            },
+            {
+                "acc": "P00003",
+                "seq_len": 60,
+                "seq_hash64": 1003,
+                "cluster_id": 12,
+                "primary_class": TopoProteinClass.SEC_SPI,
+                "cv_fold": 2,
+                "cleavage_pos": 20,
+                "presence_flags": int(PresenceFlags.HAS_SEC_SPI | PresenceFlags.HAS_EXACT_CLEAVAGE),
+            },
+            {
+                "acc": "P00004",
+                "seq_len": 80,
+                "seq_hash64": 1004,
+                "cluster_id": 13,
+                "primary_class": TopoProteinClass.ALPHA_TM,
+                "label_tier": LabelSourceTier.SILVER_SLAB_3D,
+                "cv_fold": 3,
+            },
+        ]
+
+    def test_zero_copy_roundtrip_and_disjoint_split(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            _write_synthetic_shard_dir(d, self._sample_specs())
+            with TopoShardCorpus(d, verify_sha256=True, verify_section_crc32c=True) as corpus:
+                shard = corpus.shards[0]
+                self.assertFalse(shard.records.flags.owndata)
+                self.assertFalse(shard.msa_profile_f32.flags.owndata)
+                self.assertFalse(shard.struct_3d_f32.flags.owndata)
+                self.assertEqual(shard.accession(0), "P00001")
+                self.assertEqual(shard.accession(3), "P00004")
+
+                train_refs, val_refs = corpus.split_train_val(val_fold=0)
+                self.assertEqual(len(val_refs), 1)
+                self.assertEqual(len(train_refs), 3)
+
+                # Modality regimes zeroing parity
+                f_1d, _ = build_protein_feature_array(corpus, val_refs[0], regime=ModalityRegime.SEQ_1D_ONLY)
+                self.assertEqual(float(np.abs(f_1d[:, SLICE_MSA]).max()), 0.0)
+                self.assertEqual(float(np.abs(f_1d[:, IDX_HAS_MSA]).max()), 0.0)
+                self.assertEqual(float(np.abs(f_1d[:, SLICE_3D]).max()), 0.0)
+
+                f_all, _ = build_protein_feature_array(corpus, val_refs[0], regime=ModalityRegime.SEQ_1D_MSA_3D)
+                self.assertEqual(float(f_all[:, IDX_HAS_MSA].min()), 1.0)
+                self.assertEqual(float(f_all[:, SLICE_3D][:, 5].min()), 1.0)
+
+                # Adversarial missing-N-term-3D guard zeros 0..30 only
+                f_adv, _ = build_protein_feature_array(
+                    corpus, val_refs[0], regime=ModalityRegime.SEQ_1D_3D, adversarial_mask_nterm_3d_aa=30
+                )
+                self.assertEqual(float(np.abs(f_adv[:30, SLICE_3D]).max()), 0.0)
+                self.assertEqual(float(f_adv[30:, SLICE_3D][:, 5].min()), 1.0)
+
+                # Contiguous 3D span masking zeros a non-empty strict sub-span when p_span_mask_3d=1.0
+                rng = np.random.default_rng(1)
+                drop_cfg = ModalityDropoutConfig(p_drop_msa=0.0, p_drop_3d=0.0, p_span_mask_3d=1.0, p_drop_tax=0.0)
+                f_span, _ = build_protein_feature_array(corpus, val_refs[0], dropout_cfg=drop_cfg, rng=rng)
+                has3d_col = f_span[:, SLICE_3D][:, 5]
+                self.assertGreater(int(np.sum(has3d_col == 0.0)), 0)
+                self.assertGreater(int(np.sum(has3d_col == 1.0)), 0)
+                # Release temporary mmap-backed label_mask view before closing corpus
+                del _
+
+                # Sampler determinism & token budget
+                sampler = ClusterBalancedEpochSampler(
+                    train_refs, config=SamplerConfig(epoch_samples=16, max_tokens_per_batch=150, max_batch_size=4), seed=42
+                )
+                b1 = sampler.sample_epoch_batches(0)
+                b2 = sampler.sample_epoch_batches(0)
+                self.assertEqual([[r.rec_idx for r in b] for b in b1], [[r.rec_idx for r in b] for b in b2])
+                self.assertEqual(sum(len(b) for b in b1), 16)
+                for b in b1:
+                    self.assertLessEqual(len(b), 4)
+                    if len(b) > 1:
+                        self.assertLessEqual(len(b) * max(r.seq_len for r in b), 150)
+
+    def test_cv_leakage_detected_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            specs = self._sample_specs()
+            specs[1]["cluster_id"] = specs[0]["cluster_id"]  # leak same cluster into fold 0 and fold 1
+            _write_synthetic_shard_dir(d, specs)
+            with TopoShardCorpus(d) as corpus:
+                with self.assertRaisesRegex(ValueError, "CV leakage"):
+                    corpus.split_train_val(val_fold=0, recompute_transitive_folds=False)
+                # Transitive closure merges identical clusters/hashes cleanly with zero overlap
+                train_refs, val_refs = corpus.split_train_val(val_fold=0, recompute_transitive_folds=True)
+                self.assertEqual(len(train_refs) + len(val_refs), len(specs))
+                self.assertEqual(
+                    {r.seq_hash64 for r in train_refs} & {r.seq_hash64 for r in val_refs},
+                    set(),
+                )
+
+    def test_corrupted_shards_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            shard_path, _ = _write_synthetic_shard_dir(d, self._sample_specs())
+            raw = bytearray(shard_path.read_bytes())
+
+            # 1. Flip a byte inside Section 0 (records) payload -> section CRC fails
+            bad1 = d / "bad_sha.pvtshd"
+            mut = bytearray(raw)
+            mut[256] ^= 0xFF
+            bad1.write_bytes(mut)
+            with self.assertRaisesRegex(ValueError, "CRC32C mismatch"):
+                open_pvtshd_shard(bad1, verify_section_crc32c=True)
+
+            # 2. Truncated header
+            bad2 = d / "trunc.pvtshd"
+            bad2.write_bytes(raw[:100])
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                open_pvtshd_shard(bad2)
+
+            # 3. Corrupted record with seq_len == 0 (rebuild header CRC so relational validator catches it)
+            specs_zero = self._sample_specs()
+            specs_zero[0]["seq_len"] = 0
+            d_zero = d / "zero_len"
+            sp_zero, _ = _write_synthetic_shard_dir(d_zero, specs_zero)
+            with self.assertRaisesRegex(ValueError, "seq_len == 0"):
+                open_pvtshd_shard(sp_zero)
+
+            # 4. Out-of-range primary_class discriminant
+            specs_cls = self._sample_specs()
+            specs_cls[0]["primary_class"] = 9
+            d_cls = d / "bad_cls"
+            sp_cls, _ = _write_synthetic_shard_dir(d_cls, specs_cls)
+            with self.assertRaisesRegex(ValueError, "primary_class"):
+                open_pvtshd_shard(sp_cls)
+
+            # 5. Invalid label_mask_u16 == 0
+            specs_mask = self._sample_specs()
+            specs_mask[0]["label_masks"] = np.zeros(40, dtype="<u2")
+            d_mask = d / "bad_mask"
+            sp_mask, _ = _write_synthetic_shard_dir(d_mask, specs_mask)
+            with self.assertRaisesRegex(ValueError, "label_mask_u16"):
+                open_pvtshd_shard(sp_mask)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,274 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Closed domain ADTs and byte-exact PVTSHD01 binary layout constants."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum, IntEnum, IntFlag
+
+import numpy as np
+
+PVTSHD_MAGIC = b"PVTSHD01"
+PVTSHD_VERSION = 1
+PVTSHD_HEADER_BYTES = 256
+PVTSHD_RECORD_BYTES = 64
+PVTSHD_SECTION_ALIGN = 64
+PVTSHD_NUM_SECTIONS = 8
+PVTSHD_SECTION_DESC_BYTES = 24
+
+NUM_AA_TOKENS = 21  # 0..19 canonical amino acids, 20 = unknown/non-canonical
+UNKNOWN_AA_U8 = 20
+MSA_PROFILE_CHANNELS = 22  # 20 AA freqs + Ekeberg gap_frac + norm_entropy
+HAS_MSA_CHANNELS = 1
+STRUCT_3D_CHANNELS = 6  # dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col
+COARSE_TAX_CHANNELS = 4  # Unknown, Euk, Bac, Arc
+POS_ENC_CHANNELS = 5  # saturating N/C-term length-invariant encodings
+FEATURE_DIM = (
+    NUM_AA_TOKENS
+    + MSA_PROFILE_CHANNELS
+    + HAS_MSA_CHANNELS
+    + STRUCT_3D_CHANNELS
+    + COARSE_TAX_CHANNELS
+    + POS_ENC_CHANNELS
+)  # 59
+
+# Feature channel slice boundaries
+SLICE_AA = slice(0, 21)
+SLICE_MSA = slice(21, 43)
+IDX_HAS_MSA = 43
+SLICE_3D = slice(44, 50)
+IDX_HAS_3D = 49
+SLICE_TAX = slice(50, 54)
+SLICE_POS = slice(54, 59)
+
+UNMAPPED_CLUSTER_ID = 0xFFFFFFFF
+NO_AFDB_PLDDT_SENTINEL = 255
+NUM_CV_FOLDS = 5
+NUM_CRF_STATES = 13
+ALL_VALID_CRF_MASK = (1 << NUM_CRF_STATES) - 1  # 0x1FFF
+
+
+class TopoProteinClass(IntEnum):
+    """Closed 8-class sorting & membrane topology taxonomy matching RawTopoRecord.primary_class."""
+
+    GLOBULAR = 0
+    SEC_SPI = 1
+    SEC_SPII = 2
+    TAT = 3
+    MTP = 4
+    CTP = 5
+    ALPHA_TM = 6
+    BETA_OMP = 7
+
+    @property
+    def display_name(self) -> str:
+        return _CLASS_DISPLAY_NAMES[self]
+
+
+_CLASS_DISPLAY_NAMES: dict[TopoProteinClass, str] = {
+    TopoProteinClass.GLOBULAR: "Globular",
+    TopoProteinClass.SEC_SPI: "Sec/SPI",
+    TopoProteinClass.SEC_SPII: "Sec/SPII",
+    TopoProteinClass.TAT: "Tat",
+    TopoProteinClass.MTP: "mTP",
+    TopoProteinClass.CTP: "cTP",
+    TopoProteinClass.ALPHA_TM: "AlphaTM",
+    TopoProteinClass.BETA_OMP: "BetaOMP",
+}
+
+
+class LabelSourceTier(IntEnum):
+    """Closed 5-tier supervision provenance matching RawTopoRecord.label_tier."""
+
+    GOLD_269 = 0
+    SILVER_NON_RULE = 1
+    SILVER_SLAB_3D = 2
+    SILVER_LIPOBOX_MOTIF = 3
+    SILVER_TAT_SPROT = 4
+
+    @property
+    def display_name(self) -> str:
+        return _TIER_DISPLAY_NAMES[self]
+
+
+_TIER_DISPLAY_NAMES: dict[LabelSourceTier, str] = {
+    LabelSourceTier.GOLD_269: "Gold269",
+    LabelSourceTier.SILVER_NON_RULE: "SilverNonRule",
+    LabelSourceTier.SILVER_SLAB_3D: "SilverSlab3d",
+    LabelSourceTier.SILVER_LIPOBOX_MOTIF: "SilverLipoboxMotif",
+    LabelSourceTier.SILVER_TAT_SPROT: "SilverTatSprot",
+}
+
+
+class CoarseTaxonomy(IntEnum):
+    """Closed 4-value coarse superkingdom matching RawTopoRecord.coarse_tax."""
+
+    UNKNOWN = 0
+    EUK = 1
+    BAC = 2
+    ARC = 3
+
+
+class SlabSourceKind(IntEnum):
+    """Closed 3-value 3D slab supervision provenance matching RawTopoRecord.slab_source."""
+
+    NONE = 0
+    PDB100 = 1
+    AFDB = 2
+
+
+class ClusterSourceKind(IntEnum):
+    """Closed 3-value canonical <30%-ID cluster key source matching RawTopoRecord.cluster_source."""
+
+    SINGLETON_HASH = 0
+    UNIREF30 = 1
+    SPROT2503 = 2
+
+
+class PresenceFlags(IntFlag):
+    """Per-protein biological feature & modality flags matching RawTopoRecord.presence_flags."""
+
+    HAS_SEC_SPI = 1 << 0
+    HAS_SEC_SPII = 1 << 1
+    HAS_TAT = 1 << 2
+    HAS_MTP = 1 << 3
+    HAS_CTP = 1 << 4
+    HAS_ALPHA_TM = 1 << 5
+    HAS_BETA_OMP = 1 << 6
+    HAS_ORIENTED_TOPO_DOM = 1 << 7
+    HAS_EXACT_CLEAVAGE = 1 << 8
+    HAS_3D_FEATURES = 1 << 9
+    HAS_MSA_PROFILE = 1 << 10
+    HAS_PDB_SLAB_LABEL = 1 << 11
+    HAS_AFDB_SLAB_LABEL = 1 << 12
+    HAS_INTRAMEM = 1 << 13
+
+
+class ColFlags(IntFlag):
+    """Per-residue availability bits stored in Section 5 (col_flags_u8)."""
+
+    HAS_MSA_COL = 1 << 0
+    HAS_3D_COL = 1 << 1
+
+
+class CrfState(IntEnum):
+    """Canonical 13-state graph-disjoint linear-chain CRF state space."""
+
+    INSIDE = 0
+    OUTSIDE = 1
+    OMP_PERIPLASM = 2
+    OMP_OUTSIDE = 3
+    SEC_SPI = 4
+    SEC_SPII = 5
+    TAT = 6
+    MTP = 7
+    CTP = 8
+    ALPHA_TM_IN_TO_OUT = 9
+    ALPHA_TM_OUT_TO_IN = 10
+    BETA_OMP_IN_TO_OUT = 11
+    BETA_OMP_OUT_TO_IN = 12
+
+
+ALPHA_LOOP_MASK = (1 << CrfState.INSIDE) | (1 << CrfState.OUTSIDE)
+ALPHA_TM_MASK = (1 << CrfState.ALPHA_TM_IN_TO_OUT) | (1 << CrfState.ALPHA_TM_OUT_TO_IN)
+OMP_LOOP_MASK = (1 << CrfState.OMP_PERIPLASM) | (1 << CrfState.OMP_OUTSIDE)
+BETA_OMP_MASK = (1 << CrfState.BETA_OMP_IN_TO_OUT) | (1 << CrfState.BETA_OMP_OUT_TO_IN)
+
+SORTING_STATE_TO_CLASS: dict[CrfState, TopoProteinClass] = {
+    CrfState.SEC_SPI: TopoProteinClass.SEC_SPI,
+    CrfState.SEC_SPII: TopoProteinClass.SEC_SPII,
+    CrfState.TAT: TopoProteinClass.TAT,
+    CrfState.MTP: TopoProteinClass.MTP,
+    CrfState.CTP: TopoProteinClass.CTP,
+}
+
+SORTING_CLASS_TO_STATE_AND_FLAG: dict[TopoProteinClass, tuple[CrfState, PresenceFlags]] = {
+    TopoProteinClass.SEC_SPI: (CrfState.SEC_SPI, PresenceFlags.HAS_SEC_SPI),
+    TopoProteinClass.SEC_SPII: (CrfState.SEC_SPII, PresenceFlags.HAS_SEC_SPII),
+    TopoProteinClass.TAT: (CrfState.TAT, PresenceFlags.HAS_TAT),
+    TopoProteinClass.MTP: (CrfState.MTP, PresenceFlags.HAS_MTP),
+    TopoProteinClass.CTP: (CrfState.CTP, PresenceFlags.HAS_CTP),
+}
+
+
+class ModalityRegime(Enum):
+    """Closed 4-regime inference modality specification."""
+
+    SEQ_1D_ONLY = "1D-only"
+    SEQ_1D_MSA = "1D+MSA"
+    SEQ_1D_3D = "1D+3D"
+    SEQ_1D_MSA_3D = "1D+MSA+3D"
+
+    @property
+    def use_msa(self) -> bool:
+        return self in (ModalityRegime.SEQ_1D_MSA, ModalityRegime.SEQ_1D_MSA_3D)
+
+    @property
+    def use_3d(self) -> bool:
+        return self in (ModalityRegime.SEQ_1D_3D, ModalityRegime.SEQ_1D_MSA_3D)
+
+
+class ArchKind(Enum):
+    """Closed 4-candidate architecture taxonomy for Stage 1 bake-off."""
+
+    A1 = "A1"
+    A2 = "A2"
+    B = "B"
+    A2_LARGE = "A2-Large"
+
+
+@dataclass(frozen=True)
+class TierLossWeights:
+    """Fixed per-protein loss multipliers indexed by LabelSourceTier."""
+
+    gold_269: float = 1.0
+    silver_non_rule: float = 0.7
+    silver_slab_3d: float = 0.35
+    silver_lipobox_motif: float = 0.7
+    silver_tat_sprot: float = 0.7
+
+    def as_array(self) -> np.ndarray:
+        return np.array(
+            [
+                self.gold_269,
+                self.silver_non_rule,
+                self.silver_slab_3d,
+                self.silver_lipobox_motif,
+                self.silver_tat_sprot,
+            ],
+            dtype=np.float32,
+        )
+
+
+DEFAULT_TIER_WEIGHTS = TierLossWeights()
+
+
+# Byte-exact 64-byte little-endian NumPy structured dtype matching #[repr(C)] RawTopoRecord
+RAW_TOPO_RECORD_DTYPE = np.dtype(
+    [
+        ("res_offset", "<u8"),
+        ("seq_hash64", "<u8"),
+        ("cluster_id", "<u4"),
+        ("sprot_cluster_id", "<u4"),
+        ("tax_id", "<u4"),
+        ("msa_depth", "<u4"),
+        ("n_eff", "<f4"),
+        ("slab_energy", "<f4"),
+        ("seq_len", "<u2"),
+        ("cleavage_pos", "<u2"),
+        ("presence_flags", "<u2"),
+        ("tm_span_count", "<u2"),
+        ("primary_class", "u1"),
+        ("label_tier", "u1"),
+        ("coarse_tax", "u1"),
+        ("cv_fold", "u1"),
+        ("afdb_mean_plddt", "u1"),
+        ("slab_source", "u1"),
+        ("cluster_source", "u1"),
+        ("reserved", "u1", (9,)),
+    ],
+    align=False,
+)
+assert RAW_TOPO_RECORD_DTYPE.itemsize == PVTSHD_RECORD_BYTES, (
+    f"RAW_TOPO_RECORD_DTYPE must be {PVTSHD_RECORD_BYTES} bytes, got {RAW_TOPO_RECORD_DTYPE.itemsize}"
+)

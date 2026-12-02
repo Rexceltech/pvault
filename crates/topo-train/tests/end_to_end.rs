@@ -408,14 +408,35 @@ fn test_cluster_stratified_cv_determinism_and_no_cluster_splits() {
         } else {
             LabelSourceTier::SilverNonRule
         };
-        for _ in 0..3 {
+        for m in 0..3u64 {
             items.push(FoldCandidateKey {
                 cluster_key: CanonicalClusterKey::UniRef30(cid),
+                u30_cid: Some(cid),
+                sprot_cid: Some(cid + 10_000),
+                seq_hash64: u64::from(cid) * 10 + m,
                 primary_class: cls,
                 label_tier: tier,
             });
         }
     }
+    // Add transitive cross-key duplicates: identical seq_hash64 with different cluster_key (Sprot2503 vs UniRef30)
+    // and shared sprot_cid across two distinct UniRef30 clusters.
+    items.push(FoldCandidateKey {
+        cluster_key: CanonicalClusterKey::Sprot2503(99_001),
+        u30_cid: None,
+        sprot_cid: Some(99_001),
+        seq_hash64: 0, // identical sequence to cid=0 member 0
+        primary_class: TopoProteinClass::Tat,
+        label_tier: LabelSourceTier::Gold269,
+    });
+    items.push(FoldCandidateKey {
+        cluster_key: CanonicalClusterKey::UniRef30(500),
+        u30_cid: Some(500),
+        sprot_cid: Some(10_001), // shares sprot_cid with cid=1
+        seq_hash64: 999_999,
+        primary_class: TopoProteinClass::AlphaTm,
+        label_tier: LabelSourceTier::SilverNonRule,
+    });
     let folds_fwd = assign_cluster_stratified_folds(&items);
     let mut rev_items = items.clone();
     rev_items.reverse();
@@ -424,6 +445,18 @@ fn test_cluster_stratified_cv_determinism_and_no_cluster_splits() {
     assert_eq!(
         folds_fwd, folds_rev,
         "CV fold assignment must be permutation-invariant"
+    );
+    // Verify transitive closure merged both identical seq_hash64 and shared sprot_cid into identical folds.
+    let len = items.len();
+    assert_eq!(
+        folds_fwd[0],
+        folds_fwd[len - 2],
+        "identical seq_hash64 across UniRef30 and Sprot2503 must share one CV fold"
+    );
+    assert_eq!(
+        folds_fwd[3],
+        folds_fwd[len - 1],
+        "shared sprot_cid across distinct UniRef30 clusters must share one CV fold"
     );
 
     let mut cluster_fold: HashMap<CanonicalClusterKey, u8> = HashMap::new();

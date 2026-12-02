@@ -273,6 +273,9 @@ pub fn run_topo_extract_pipeline(cfg: &TopoExtractConfig<'_>) -> Result<TopoTrai
         .iter()
         .map(|p| FoldCandidateKey {
             cluster_key: p.cluster_key,
+            u30_cid: p.u30_cid,
+            sprot_cid: p.sprot_cid,
+            seq_hash64: p.seq_hash64,
             primary_class: p.primary_class,
             label_tier: p.label_tier,
         })
