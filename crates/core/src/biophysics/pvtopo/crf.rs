@@ -286,6 +286,12 @@ pub fn crf_forward_backward(
     if seq_len == 0 {
         return Err(PvTopoError::EmptySequence);
     }
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return Err(PvTopoError::InvalidTemperature {
+            regime_idx: 0,
+            value: temperature,
+        });
+    }
 
     let scaled = ScaledPotentials::from_potentials(potentials, temperature);
     let log_z = crf_forward_pass(emissions, &scaled, grammar, scratch)?;

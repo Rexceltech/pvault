@@ -245,6 +245,21 @@ fn crf_viterbi_and_forward_backward_match_brute_force_oracle() {
             }
         }
     }
+
+    let sample_emit = [[0.0_f32; S]; 2];
+    let mut crf_scratch = CrfScratch::default();
+    for bad_t in [
+        0.0_f32,
+        -1.0_f32,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        assert!(matches!(
+            crf_forward_backward(&sample_emit, potentials, &grammar, bad_t, &mut crf_scratch),
+            Err(PvTopoError::InvalidTemperature { regime_idx: 0, .. })
+        ));
+    }
 }
 
 #[test]
