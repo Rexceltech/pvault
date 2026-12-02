@@ -535,12 +535,7 @@ fn epistasis_frame_label(frame: pvault_core::epistasis::EpistasisCoordinateFrame
 }
 
 fn mutational_effect_label(class: pvault_core::epistasis::MutationalEffectClass) -> &'static str {
-    use pvault_core::epistasis::MutationalEffectClass;
-    match class {
-        MutationalEffectClass::Destabilizing => "destabilizing",
-        MutationalEffectClass::NearlyNeutral => "nearly_neutral",
-        MutationalEffectClass::Beneficial => "beneficial",
-    }
+    class.as_str()
 }
 
 fn map_outcome_label(outcome: pvault_query::service::MapExcisionOutcome) -> &'static str {

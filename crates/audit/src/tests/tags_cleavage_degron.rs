@@ -769,7 +769,7 @@ fn pass1_p1_1_affects_chain_rolls_complex_diagnostics_into_chain_status() {
 #[test]
 fn pass1_p1_2_pross_and_serp_share_membrane_and_non_globular_abstention() {
     let mut chain = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
-    chain.status = ConstructPreFlightStatus::Pass;
+    chain.status = ConstructPreFlightStatus::NoIssuesFound;
 
     for (pross_abs, serp_abs, needle) in [
         (
@@ -3174,7 +3174,7 @@ fn canary_p0_2_and_p1_2_fitness_lockstep_and_wt_conservative_demotion() {
             .construct_fitness
             .as_ref()
             .and_then(|f| f.effect_class),
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::EvolutionarilyIntolerant)
     );
     let anch_diags = rep_anchored.all_diagnostics();
     let fit_diag = find_code(
@@ -3303,7 +3303,7 @@ fn canary_p0_2_and_p2_1_entropy_sort_and_reference_anchor_prose() {
             mutated_positions: 1,
             delta_e_indep: -4.2,
             delta_e_total: -4.2,
-            effect_class: Some(MutationalEffectClass::Destabilizing),
+            effect_class: Some(MutationalEffectClass::EvolutionarilyIntolerant),
             reference_accession: Some("CAH2_00".to_owned()),
             reference_pct_id: 98.0,
             ..ConstructFitnessSummary::default()

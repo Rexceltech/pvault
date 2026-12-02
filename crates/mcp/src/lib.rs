@@ -18,8 +18,8 @@ pub mod resources;
 pub mod tools;
 
 pub use compaction::{
-    MAX_MCP_AUDIT_SUMMARY_BYTES, MAX_MCP_CONSTRUCT_AUDIT_BYTES, MAX_MCP_RESPONSE_BYTES,
-    MAX_MCP_TOOLS_LIST_BYTES, ToolEnvelopeMode,
+    MAX_MCP_AUDIT_RESOURCE_BYTES, MAX_MCP_AUDIT_SUMMARY_BYTES, MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+    MAX_MCP_RESPONSE_BYTES, MAX_MCP_TOOLS_LIST_BYTES, ToolEnvelopeMode,
 };
 pub use handle_store::{
     AuditHandlePolicy, AuditReportHandleId, AuditReportStore, HandleStoreStats,
@@ -69,7 +69,7 @@ pub enum ArtifactTransport {
 /// Compact session-level MCP `initialize.instructions` guidance injected once into client agents.
 /// Directs agents to read `pvault://guides/scientific-accuracy` and encodes the highest-impact
 /// interpretation guardrails inline so clients that skip resource reads still avoid common traps.
-pub const MCP_INITIALIZE_INSTRUCTIONS: &str = "Required reading before interpreting biophysical filters or Construct Audit verdicts: read resource 'pvault://guides/scientific-accuracy' (and 'pvault://schema/where-dsl' for query syntax). Key guardrails: (1) coiled_coils=0 is a high-NPV globular exclusion filter, whereas bare unsorted coiled_coils>=1 across whole vaults has ~6-10% single-segment FPR vs ~2-5% prevalence (use >=2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for discovery); (2) DSL longest_idr is pure SEG-20 low-complexity only (use min_plddt or pvault_evaluate_construct for full disorder); (3) severity='skipped' means missing/inapplicable modality and severity='info' never fails PASS.";
+pub const MCP_INITIALIZE_INSTRUCTIONS: &str = "Required reading before interpreting biophysical filters or Construct Audit verdicts: read resource 'pvault://guides/scientific-accuracy' (and 'pvault://schema/where-dsl' for query syntax). Key guardrails: (1) coiled_coils=0 is a high-NPV globular exclusion filter, whereas bare unsorted coiled_coils>=1 across whole vaults has ~6-10% single-segment FPR vs ~2-5% prevalence (use >=2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for discovery); (2) DSL longest_idr is pure SEG-20 low-complexity only (use min_plddt or pvault_evaluate_construct for full disorder); (3) status='no_issues_found' requires homology/3D verification (zero-homology orphans report 'unverified'), severity='skipped' means missing/inapplicable modality, and severity='info' never escalates status.";
 
 /// Stateful MCP Server wrapping an `Arc<VaultReader<S>>` (`VaultService<S>`), shared [`pvault_query::service::VaultCatalog`],
 /// and bounded `ResultSetStore`.
@@ -717,16 +717,20 @@ impl<S: VaultStorage> McpServer<S> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         if resources::is_audit_resource_uri(uri) {
-            if self.audit_handle_policy != AuditHandlePolicy::Enabled {
+            if !self.audit_handle_policy.permits_handles() {
                 return Self::jsonrpc_err(
                     id,
                     -32602,
-                    "Audit report drill-down handles (@a_xxxx) require a stateful MCP session (provide Mcp-Session-Id on HTTP MCP or use download_url)",
+                    "Audit report drill-down handle is unavailable for this session; re-run pvault_evaluate_construct or use download_url",
                 );
             }
-            return match resources::read_audit_resource_payload(&mut self.audit_handles, uri) {
+            return match resources::read_audit_resource_payload_with_policy(
+                &mut self.audit_handles,
+                self.audit_handle_policy,
+                uri,
+            ) {
                 Ok(payload) => {
-                    Self::jsonrpc_ok_inclusive(id, payload, MAX_MCP_CONSTRUCT_AUDIT_BYTES)
+                    Self::jsonrpc_ok_inclusive(id, payload, MAX_MCP_AUDIT_RESOURCE_BYTES)
                 }
                 Err(e) => Self::jsonrpc_err(id, -32602, e.to_string()),
             };

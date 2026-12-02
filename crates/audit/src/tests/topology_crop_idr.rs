@@ -376,7 +376,11 @@ fn step1_cropped_inserts_pass_and_synthetic_tag_cassettes_do_not_pollute_liabili
 
     for lead in ["G", "K"] {
         let rep = audit_fasta(&svc, &format!(">cropped_{lead}\n{lead}{domain}"));
-        assert_eq!(rep.status, ConstructPreFlightStatus::Pass, "lead={lead}");
+        assert_eq!(
+            rep.status,
+            ConstructPreFlightStatus::Unverified,
+            "lead={lead}"
+        );
         assert_has_code_sev(
             &rep.all_diagnostics(),
             AuditIssueCode::MissingInitiatorMet,
@@ -897,7 +901,7 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
         mutated_positions: 1,
         delta_e_indep: -1.3,
         delta_e_total: -1.3,
-        effect_class: Some(MutationalEffectClass::Destabilizing),
+        effect_class: Some(MutationalEffectClass::EvolutionarilyIntolerant),
         ..ConstructFitnessSummary::default()
     };
     let benef = ConstructFitnessSummary {
@@ -917,7 +921,7 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
     };
     assert_eq!(
         eval_pair(&destab, &benef),
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::EvolutionarilyIntolerant)
     );
     assert_eq!(eval_pair(&destab, &benef), eval_pair(&benef, &destab));
     assert_eq!(

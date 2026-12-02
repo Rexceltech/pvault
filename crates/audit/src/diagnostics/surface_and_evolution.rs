@@ -146,9 +146,9 @@ fn append_1d_cysteine_fallback_diagnostics(slice: &AuditedSlice<'_>, out: &mut D
         } else {
             let labels: Vec<&str> = chain.cofactors.iter().map(|c| c.label.as_str()).collect();
             let rem = if policy.effective_host.is_ecoli() {
-                "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene with appropriate metal/cofactor supplementation; do NOT express in oxidizing SHuffle/Origami strains or Secreted pathway."
+                "Intracellular metal/free-thiol cysteines risk mis-oxidation in oxidizing hosts (SHuffle/Origami) or secretory pathways; maintain 1-5 mM TCEP/DTT with appropriate metal/cofactor supplementation if preserving the native reducing state."
             } else {
-                "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene with appropriate metal/cofactor supplementation; do NOT reroute this intracellular metalloprotein to the oxidizing Secreted pathway."
+                "Intracellular metal/free-thiol cysteines risk mis-oxidation in oxidizing secretory pathways; maintain 1-5 mM TCEP/DTT with appropriate metal/cofactor supplementation if preserving the native reducing state."
             };
             (
                 format!(
@@ -182,7 +182,7 @@ fn append_1d_cysteine_fallback_diagnostics(slice: &AuditedSlice<'_>, out: &mut D
             ),
         )
         .with_remediation(
-            "Identify and mutate the unpaired free cysteine to Ser/Ala to prevent intermolecular dimerization.",
+            "Odd cysteine count in an oxidizing compartment risks intermolecular disulfide scrambling/dimerization. Verify whether the unpaired Cys is intentional (e.g., interchain partner or site-specific conjugation handle); otherwise consider mutating exposed free Cys to Ser/Ala.",
         );
         if let Some(adjusted) =
             apply_sp_cys_adjustment_to_odd_issue(base_issue, slice.sp_cys_adjustment)
@@ -324,9 +324,9 @@ fn append_disulfide_in_cytosolic_diagnostic(
     let (remediation, action) = match DisulfideCytosolicActionPolicy::classify(chain, biology) {
         DisulfideCytosolicActionPolicy::SwitchToMembrane => (
             if is_ecoli {
-                "Switch compartment intent to Membrane (oxidizing membrane expression in detergent/nanodisc) rather than reducing E. coli cytoplasm."
+                "Consider switching compartment intent to Membrane (oxidizing membrane expression in detergent/nanodisc) if preserving native disulfides rather than expressing in reducing E. coli cytoplasm."
             } else {
-                "Switch compartment intent to Membrane (oxidizing eukaryotic membrane expression in detergent/nanodisc) rather than reducing cytoplasm."
+                "Consider switching compartment intent to Membrane (oxidizing eukaryotic membrane expression in detergent/nanodisc) if preserving native disulfides rather than expressing in reducing cytoplasm."
             },
             Some(DiagnosticAction::SwitchIntent(
                 ConstructCompartmentIntent::Membrane,
@@ -334,25 +334,25 @@ fn append_disulfide_in_cytosolic_diagnostic(
         ),
         DisulfideCytosolicActionPolicy::SuppressActionMembraneOrOmp => (
             if is_ecoli {
-                "Express in an oxidizing cytoplasm strain (SHuffle T7 / Origami trxB-/gor- or CyDisCo) or switch compartment intent to Membrane (detergent/liposome refolding or native membrane expression)."
+                "Consider an oxidizing cytoplasm strain (SHuffle T7 / Origami trxB-/gor- or CyDisCo) or switching compartment intent to Membrane (detergent/liposome refolding or native membrane expression)."
             } else {
-                "Switch compartment intent to Membrane (native eukaryotic ER/membrane translocation with detergent/nanodisc solubilization) rather than reducing cytoplasm."
+                "Consider switching compartment intent to Membrane (native eukaryotic ER/membrane translocation with detergent/nanodisc solubilization) if native disulfide oxidation is required."
             },
             None,
         ),
         DisulfideCytosolicActionPolicy::SuppressActionCytosolicAuthority => (
             if is_ecoli {
-                "Express in an oxidizing cytoplasm strain (SHuffle T7 / Origami trxB-/gor- or CyDisCo co-expression) to form native cytosolic disulfides without mistargeting this intracellular enzyme to the secretory pathway."
+                "Consider an oxidizing cytoplasm strain (SHuffle T7 / Origami trxB-/gor- or CyDisCo co-expression) to form native cytosolic disulfides without mistargeting this intracellular enzyme to the secretory pathway."
             } else {
-                "Co-express a cytosolic sulfhydryl oxidase / isomerase system (e.g., CyDisCo) or oxidize purified protein in vitro using a controlled GSH/GSSG redox buffer without mistargeting this intracellular enzyme to the secretory pathway."
+                "Consider co-expressing a cytosolic sulfhydryl oxidase / isomerase system (e.g., CyDisCo) or oxidizing purified protein in vitro using a controlled GSH/GSSG redox buffer without mistargeting this intracellular enzyme to the secretory pathway."
             },
             None,
         ),
         DisulfideCytosolicActionPolicy::SwitchToSecreted => (
             if is_ecoli {
-                "Express in an oxidizing cytoplasm strain (SHuffle / Origami trxB-/gor-) or switch compartment intent to Secreted."
+                "Consider an oxidizing cytoplasm strain (SHuffle / Origami trxB-/gor- or CyDisCo) or periplasmic/Secreted expression if native disulfides are required."
             } else {
-                "Switch compartment intent to Secreted (oxidizing ER lumen with PDI/Ero1 disulfide catalysis) rather than reducing cytoplasm."
+                "Consider switching compartment intent to Secreted (oxidizing ER lumen with PDI/Ero1 disulfide catalysis) if native disulfide oxidation is required."
             },
             Some(DiagnosticAction::SwitchIntent(
                 ConstructCompartmentIntent::Secreted,
@@ -1757,6 +1757,12 @@ fn append_destabilizing_fitness_warning(
         )
     };
     let scope_clause = format_fitness_scope_clause(summary);
+    let effect_phrase = match summary.effect_class {
+        Some(pvault_core::epistasis::MutationalEffectClass::Destabilizing3d) => {
+            "is fold-destabilizing in 3D"
+        }
+        _ => "is evolutionarily intolerant",
+    };
     out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
@@ -1765,7 +1771,7 @@ fn append_destabilizing_fitness_warning(
             None,
             AuditIssueCode::EvolutionaryFitnessDestabilizing,
             format!(
-                "{anchor_prefix} {method_label} is destabilizing ({score_clause}{scope_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; {citation}).",
+                "{anchor_prefix} {method_label} {effect_phrase} ({score_clause}{scope_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; {citation}).",
                 summary.mutated_positions, summary.reference_pct_id
             ),
         )

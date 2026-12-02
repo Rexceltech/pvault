@@ -161,9 +161,22 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
         "pvault_evaluate_construct",
         &json!({ "cluster": 0, "sequence": kinb2_del }),
     )?;
-    let viols = del_val["chains"][0]["violations"]
-        .as_array()
-        .expect("violations array");
+    let viols_val = if let Some(handle) = del_val["report_handle"].as_str() {
+        let (_, ch_rpc) = read_mcp_resource_json(
+            &mut server,
+            166,
+            &format!("pvault://audit/@{handle}/chain/1"),
+        )?;
+        let ch_doc: Value = serde_json::from_str(
+            ch_rpc["result"]["contents"][0]["text"]
+                .as_str()
+                .expect("chain 1 text"),
+        )?;
+        ch_doc["chain"]["violations"].clone()
+    } else {
+        del_val["chains"][0]["violations"].clone()
+    };
+    let viols = viols_val.as_array().expect("violations array");
     assert!(!viols.is_empty());
     assert!(viols.iter().any(|v| {
         v["defect_kind"].as_str() == Some("deleted")
@@ -362,6 +375,25 @@ fn synthesize_compact_core_with_extended_tails_mcp(
     synthesize_ideal_backbone(residues, &angles)
 }
 
+fn read_chain1_inline_or_spilled(
+    server: &mut McpServer<LocalMmapStorage>,
+    payload: &Value,
+    req_id: u64,
+) -> anyhow::Result<Value> {
+    if let Some(handle) = payload["report_handle"].as_str() {
+        let (_, ch_rpc) =
+            read_mcp_resource_json(server, req_id, &format!("pvault://audit/@{handle}/chain/1"))?;
+        let ch_doc: Value = serde_json::from_str(
+            ch_rpc["result"]["contents"][0]["text"]
+                .as_str()
+                .expect("chain 1 text"),
+        )?;
+        Ok(ch_doc["chain"].clone())
+    } else {
+        Ok(payload["chains"][0].clone())
+    }
+}
+
 #[test]
 fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyhow::Result<()> {
     use pvault_3d::nerf::AnchoredTorsionFrame;
@@ -418,31 +450,32 @@ fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyho
             "output_path": flz1_3d_out.to_string_lossy(),
         }),
     )?;
+    assert!(
+        serde_json::to_vec(&flz1_3d_mcp)?.len() <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        "MCP evaluate_construct payload must stay <= 8,192 B"
+    );
+    let flz1_3d_chain0 = read_chain1_inline_or_spilled(&mut server_3d, &flz1_3d_mcp, 421)?;
     assert_eq!(
-        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["crop_applied"].as_bool(),
+        flz1_3d_chain0["soluble_core_crop"]["crop_applied"].as_bool(),
         Some(true)
     );
     assert_eq!(
-        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["start"].as_u64(),
+        flz1_3d_chain0["soluble_core_crop"]["recommended_span"]["start"].as_u64(),
         Some(66),
         "micro-snap steps N-terminus from Tyr68 to Ser66 to avoid aromatic N-degron"
     );
     assert_eq!(
-        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["end"].as_u64(),
+        flz1_3d_chain0["soluble_core_crop"]["recommended_span"]["end"].as_u64(),
         Some(135),
         "micro-snap steps C-terminus from Glu134 (penultimate Ile133) to Arg135 to avoid hydrophobic C-plug"
     );
-    assert!(flz1_3d_mcp["chains"][0]["cropped_buffer_audit"]["charge_epps_ph85"].is_number());
+    assert!(flz1_3d_chain0["cropped_buffer_audit"]["charge_epps_ph85"].is_number());
     assert!(
-        flz1_3d_mcp["chains"][0]["protein_sol_score"].is_number(),
+        flz1_3d_chain0["protein_sol_score"].is_number(),
         "Cytosolic >= 20 aa construct must expose Protein-Sol score on MCP wire"
     );
     assert!(
-        serde_json::to_vec(&flz1_3d_mcp)?.len() <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
-        "MCP evaluate_construct payload must stay <= 24,576 B"
-    );
-    assert!(
-        flz1_3d_mcp["chains"][0]["cropped_buffer_audit"]
+        flz1_3d_chain0["cropped_buffer_audit"]
             .get("charge_curve_ph55_95")
             .is_none(),
         "Default MCP wire omits charge_curve_ph55_95 unless include_curves=true"
@@ -633,7 +666,7 @@ fn assert_audit_drilldown_resources(
         format!("pvault://audit/@{handle}/raw?offset=0&limit=512"),
     ] {
         let (n_bytes, parsed) = read_mcp_resource_json(server, 602, &uri)?;
-        assert!(n_bytes <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
+        assert!(n_bytes <= pvault_mcp::MAX_MCP_AUDIT_RESOURCE_BYTES);
         assert!(
             parsed.get("error").is_none(),
             "resource {uri} failed: {parsed}"
@@ -699,7 +732,7 @@ fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<
             }
         }),
     })?;
-    assert!(raw_sum.len() < pvault_mcp::MAX_MCP_AUDIT_SUMMARY_BYTES);
+    assert!(raw_sum.len() <= pvault_mcp::MAX_MCP_AUDIT_SUMMARY_BYTES);
     let sc = unwrap_rpc_payload(&raw_sum)?;
     assert_eq!(
         sc["summary_reason"].as_str(),
@@ -884,7 +917,7 @@ fn test_pass2_mcp_16_chain_oversized_summary_strictly_under_8k_wire_envelope() -
         }),
     })?;
     assert!(
-        raw_frame.len() < pvault_mcp::MAX_MCP_AUDIT_SUMMARY_BYTES,
+        raw_frame.len() <= pvault_mcp::MAX_MCP_AUDIT_SUMMARY_BYTES,
         "16-chain Executive Summary JSON-RPC frame breached < 8,192 B: {} B",
         raw_frame.len()
     );

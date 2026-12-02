@@ -385,7 +385,7 @@ fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
     sab_q.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
     sab_q.include_epistasis = true;
     let sab_rep = svc.audit_construct(&sab_q).expect("sabotage audit");
-    assert_ne!(sab_rep.status, ConstructPreFlightStatus::Pass);
+    assert_ne!(sab_rep.status, ConstructPreFlightStatus::NoIssuesFound);
     assert!(
         sab_rep.issues.iter().any(|d| {
             d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"
@@ -486,7 +486,7 @@ fn wave5_crosslane_domak_bisection_vs_intact_globular_domain() {
         .expect("bisected audit");
     assert_ne!(
         half_rep.status,
-        ConstructPreFlightStatus::Pass,
+        ConstructPreFlightStatus::NoIssuesFound,
         "half_rep issues: {:?}, surface: {:?}",
         half_rep
             .issues

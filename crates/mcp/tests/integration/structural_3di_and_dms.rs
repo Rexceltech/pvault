@@ -698,6 +698,29 @@ fn build_wave_a2_mcp_seed_server(
     Ok(McpServer::with_shared(primary_reader).with_domain_vault(dom_reader))
 }
 
+fn read_chain1_from_payload(
+    server: &mut McpServer<LocalMmapStorage>,
+    sc: &Value,
+) -> anyhow::Result<Value> {
+    if let Some(handle) = sc["report_handle"].as_str() {
+        let ch_raw = server.handle_jsonrpc(JsonRpcRequest {
+            jsonrpc: "2.0".to_owned(),
+            id: json!(100),
+            method: "resources/read".to_owned(),
+            params: json!({ "uri": format!("pvault://audit/@{handle}/chain/1") }),
+        })?;
+        let ch_rpc: Value = serde_json::from_str(&ch_raw)?;
+        let ch_doc: Value = serde_json::from_str(
+            ch_rpc["result"]["contents"][0]["text"]
+                .as_str()
+                .expect("chain 1 text"),
+        )?;
+        Ok(ch_doc["chain"].clone())
+    } else {
+        Ok(sc["chains"][0].clone())
+    }
+}
+
 #[test]
 fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isolation()
 -> anyhow::Result<()> {
@@ -738,7 +761,8 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
     })?;
     assert!(eval_raw.len() <= pvault_mcp::MAX_MCP_CONSTRUCT_AUDIT_BYTES);
     let sc = server.call_tool("pvault_evaluate_construct", &eval_args)?;
-    let chain0 = &sc["chains"][0];
+    let chain0_owned = read_chain1_from_payload(&mut server, &sc)?;
+    let chain0 = &chain0_owned;
 
     // 1. Exact member annotations (`MEM1/1-40`, `SeqId == 1`, `Mitochondrion`, `EC 2.7.11.1`, `Mg2+`)
     assert_eq!(chain0["matched_seq_id"], 1);

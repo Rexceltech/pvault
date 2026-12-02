@@ -1961,27 +1961,6 @@ pub(super) fn finalize_empty_audit_report(
     rep
 }
 
-#[inline]
-const fn status_severity_rank(status: ConstructPreFlightStatus) -> u8 {
-    match status {
-        ConstructPreFlightStatus::Pass => 0,
-        ConstructPreFlightStatus::Warning => 1,
-        ConstructPreFlightStatus::Error => 2,
-    }
-}
-
-#[inline]
-const fn max_preflight_status(
-    a: ConstructPreFlightStatus,
-    b: ConstructPreFlightStatus,
-) -> ConstructPreFlightStatus {
-    if status_severity_rank(a) >= status_severity_rank(b) {
-        a
-    } else {
-        b
-    }
-}
-
 /// Returns `true` for complex-level cross-chain incompatibility diagnostics (`chain_id == None`)
 /// that must escalate `report.status` without poisoning individual clean chains' `chain.status`
 /// (`INV-P2-3B-COMPLEX-COMPARTMENT-CHAIN-SCOPE-1`).
@@ -1994,7 +1973,7 @@ const fn is_complex_scoped_non_chain_status_issue(issue: &AuditIssueDto) -> bool
         )
 }
 
-fn chain_own_raw_status(issues: &[AuditIssueDto], chain_id: u32) -> ConstructPreFlightStatus {
+fn chain_own_issue_counts(issues: &[AuditIssueDto], chain_id: u32) -> (usize, usize) {
     let mut c_err = 0usize;
     let mut c_warn = 0usize;
     for d in issues {
@@ -2006,14 +1985,14 @@ fn chain_own_raw_status(issues: &[AuditIssueDto], chain_id: u32) -> ConstructPre
             }
         }
     }
-    ConstructPreFlightStatus::from_counts(c_err, c_warn)
+    (c_err, c_warn)
 }
 
-fn chain_inherited_raw_status(
+fn chain_inherited_issue_counts(
     issues: &[AuditIssueDto],
     chain_id: u32,
     rep_id: u32,
-) -> ConstructPreFlightStatus {
+) -> (usize, usize) {
     let mut superseded_mask = 0u16;
     for d in issues {
         if d.chain_id == Some(chain_id)
@@ -2036,7 +2015,7 @@ fn chain_inherited_raw_status(
             }
         }
     }
-    ConstructPreFlightStatus::from_counts(rep_err, rep_warn)
+    (rep_err, rep_warn)
 }
 
 pub(crate) fn sort_issues_slice(issues: &mut [AuditIssueDto]) {
@@ -2108,17 +2087,37 @@ pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut Construct
     report.pass_count = report.checks.pass_count();
     report.skipped_count = report.checks.skipped.len();
 
-    for chain in &mut report.chains {
-        let own_status = chain_own_raw_status(&report.issues, chain.chain_id);
-        chain.status = match chain.identical_to_chain_id {
-            Some(rep_id) => {
-                let inherited = chain_inherited_raw_status(&report.issues, chain.chain_id, rep_id);
-                max_preflight_status(inherited, own_status)
-            }
-            None => own_status,
-        };
+    let verified_flags: Vec<bool> = report
+        .chains
+        .iter()
+        .map(|ch| {
+            report
+                .resolve_chain(ch.chain_id)
+                .unwrap_or(ch)
+                .has_verification_coverage()
+        })
+        .collect();
+    for (chain, is_verified) in report.chains.iter_mut().zip(verified_flags) {
+        let (own_err, own_warn) = chain_own_issue_counts(&report.issues, chain.chain_id);
+        let (rep_err, rep_warn) = chain.identical_to_chain_id.map_or((0, 0), |rep_id| {
+            chain_inherited_issue_counts(&report.issues, chain.chain_id, rep_id)
+        });
+        chain.status = ConstructPreFlightStatus::from_counts_and_verification(
+            own_err.saturating_add(rep_err),
+            own_warn.saturating_add(rep_warn),
+            is_verified,
+        );
     }
-    report.status = ConstructPreFlightStatus::from_counts(report.error_count, report.warning_count);
+    let all_chains_verified = !report.chains.is_empty()
+        && report
+            .chains
+            .iter()
+            .all(|c| c.status != ConstructPreFlightStatus::Unverified);
+    report.status = ConstructPreFlightStatus::from_counts_and_verification(
+        report.error_count,
+        report.warning_count,
+        all_chains_verified,
+    );
 }
 
 fn project_chain_for_detail(
@@ -2179,7 +2178,8 @@ fn project_chain_for_detail(
             chain.primary_template = chain
                 .surface_audit
                 .as_ref()
-                .and_then(|s| s.template_accession.clone());
+                .and_then(|s| s.template_accession.clone())
+                .or_else(|| chain.primary_template.take());
             chain.backup_orthologs.clear();
             chain.cleavage_profile = None;
             chain.exact_mass = None;

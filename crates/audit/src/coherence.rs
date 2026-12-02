@@ -688,7 +688,8 @@ fn check_fitness_unscored_and_batch_wt_zero(report: &ConstructAuditReportDto, ou
     }
 }
 
-/// Rule 37: Wire-contract parity of `report.status` and header counts against `issues`/`checks`.
+/// Rule 37: Wire-contract parity of `report.status` and header counts against `issues`/`checks`
+/// (`INV-KI13-HONEST-4STATE-STATUS-1`).
 fn check_report_status_and_counts(report: &ConstructAuditReportDto, out: &mut Out) {
     let (mut err, mut warn, mut info) = (0usize, 0usize, 0usize);
     for i in &report.issues {
@@ -698,7 +699,18 @@ fn check_report_status_and_counts(report: &ConstructAuditReportDto, out: &mut Ou
             AuditIssueSeverity::Info => info += 1,
         }
     }
-    let exp_status = ConstructPreFlightStatus::from_counts(err, warn);
+    let chain_is_verified = |ch: &ChainViabilityDto| -> bool {
+        let resolved = report.resolve_chain(ch.chain_id).unwrap_or(ch);
+        resolved.has_verification_coverage()
+            || report.checks.chain_passed.iter().any(|cp| {
+                (cp.chain_id == ch.chain_id || cp.chain_id == resolved.chain_id)
+                    && cp.codes.contains(&AuditPassCode::Surface3dAndCysPass)
+            })
+    };
+    let all_chains_verified =
+        !report.chains.is_empty() && report.chains.iter().all(chain_is_verified);
+    let exp_status =
+        ConstructPreFlightStatus::from_counts_and_verification(err, warn, all_chains_verified);
     let (exp_pass, exp_skip) = (report.checks.pass_count(), report.checks.skipped.len());
     if (
         report.error_count,
@@ -714,6 +726,25 @@ fn check_report_status_and_counts(report: &ConstructAuditReportDto, out: &mut Ou
             report.status, report.error_count, report.warning_count, report.info_count
         );
         out.r(K::ReportStatusCountMismatch, msg);
+    }
+    if err == 0 && warn == 0 {
+        for ch in &report.chains {
+            let exp_ch = if chain_is_verified(ch) {
+                ConstructPreFlightStatus::NoIssuesFound
+            } else {
+                ConstructPreFlightStatus::Unverified
+            };
+            if ch.status != exp_ch {
+                out.c(
+                    K::ReportStatusCountMismatch,
+                    ch.chain_id,
+                    format!(
+                        "Chain #{} status drift: {:?} != expected {exp_ch:?}",
+                        ch.chain_id, ch.status
+                    ),
+                );
+            }
+        }
     }
 }
 

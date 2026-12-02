@@ -47,7 +47,11 @@ impl ConstructDiagnosticSeverity {
     }
 }
 
-/// Closed 3-tier overall pre-flight status for a construct audit (`Option<ConstructPreFlightStatus>` is 1 byte).
+/// Closed 4-tier overall pre-flight status for a construct audit (`Option<ConstructPreFlightStatus>` is 1 byte,
+/// `AUDIT-KI-13`, `INV-KI13-HONEST-4STATE-STATUS-1`).
+///
+/// Strict precedence order: `Error > Warning > Unverified > NoIssuesFound`.
+/// Defaults to `Unverified` so empty/0-chain reports fail closed rather than claiming verification.
 #[repr(u8)]
 #[derive(
     Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -55,27 +59,38 @@ impl ConstructDiagnosticSeverity {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ConstructPreFlightStatus {
-    /// Zero errors and zero warnings (`"pass"`).
+    /// Zero errors, zero warnings, backed by verified homology or 3D template coverage (`"no_issues_found"`).
+    NoIssuesFound = 1,
+    /// Zero errors, zero warnings, lacking both homology and 3D template coverage (`"unverified"`).
     #[default]
-    Pass = 1,
+    Unverified = 2,
     /// At least one warning and zero errors (`"warning"`).
-    Warning = 2,
+    Warning = 3,
     /// At least one error (`"error"`).
-    Error = 3,
+    Error = 4,
 }
 
+const _: () = assert!(core::mem::size_of::<ConstructPreFlightStatus>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<ConstructPreFlightStatus>>() == 1);
 
 impl ConstructPreFlightStatus {
+    /// Computes the 4-state pre-flight status from error/warning counts and whether homology or
+    /// 3D template coverage verified the chain/report (`INV-KI13-HONEST-4STATE-STATUS-1`).
     #[inline]
     #[must_use]
-    pub const fn from_counts(error_count: usize, warning_count: usize) -> Self {
+    pub const fn from_counts_and_verification(
+        error_count: usize,
+        warning_count: usize,
+        is_verified: bool,
+    ) -> Self {
         if error_count > 0 {
             Self::Error
         } else if warning_count > 0 {
             Self::Warning
+        } else if is_verified {
+            Self::NoIssuesFound
         } else {
-            Self::Pass
+            Self::Unverified
         }
     }
 
@@ -83,7 +98,8 @@ impl ConstructPreFlightStatus {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Pass => "pass",
+            Self::NoIssuesFound => "no_issues_found",
+            Self::Unverified => "unverified",
             Self::Warning => "warning",
             Self::Error => "error",
         }

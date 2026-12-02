@@ -2189,7 +2189,11 @@ pub fn apply_msa_plus_mpnn_to_construct_fitness(
     out.delta_e_total = out.delta_e_indep + out.delta_e_epistatic;
     out.mpnn_3d_delta_e = Some(acc.raw_mpnn_nats);
     if out.effect_class.is_some() {
-        out.effect_class = Some(MutationalEffectClass::from_delta_e(out.delta_e_total));
+        out.effect_class = Some(MutationalEffectClass::from_delta_e_and_mpnn(
+            out.delta_e_total,
+            out.mpnn_3d_delta_e,
+            false,
+        ));
     }
     out
 }
@@ -2325,8 +2329,11 @@ pub fn evaluate_mpnn_3d_only_construct_with_options(
             delta_e_indep,
             delta_e_epistatic: 0.0,
             delta_e_total,
-            effect_class: (pair_id.alignment_denominator() > 0)
-                .then(|| MutationalEffectClass::from_delta_e(delta_e_total)),
+            effect_class: (pair_id.alignment_denominator() > 0).then(|| {
+                let mpnn_opt = (scored.mpnn_nats_finite && scored.raw_mpnn_nats.is_finite())
+                    .then_some(scored.raw_mpnn_nats);
+                MutationalEffectClass::from_delta_e_and_mpnn(delta_e_total, mpnn_opt, true)
+            }),
             reference_accession,
             reference_pct_id,
             mpnn_3d_delta_e: (scored.mpnn_nats_finite && scored.raw_mpnn_nats.is_finite())
@@ -3331,13 +3338,14 @@ fn finalize_mpnn_batch_entry(
         };
     }
     let is_scored = status == BatchVariantStatus::Scored;
-    let effect_class = if is_scored && anchor.ranking_mode == BatchRankingMode::ParentAnchored {
-        composite_score.map(MutationalEffectClass::from_delta_e)
+    let mpnn_3d_delta_e = if is_scored {
+        anchor_mpnn_nats(c.raw_mpnn_nats, anchor.mpnn_nats_anchor)
     } else {
         None
     };
-    let mpnn_3d_delta_e = if is_scored {
-        anchor_mpnn_nats(c.raw_mpnn_nats, anchor.mpnn_nats_anchor)
+    let effect_class = if is_scored && anchor.ranking_mode == BatchRankingMode::ParentAnchored {
+        composite_score
+            .map(|score| MutationalEffectClass::from_delta_e_and_mpnn(score, mpnn_3d_delta_e, true))
     } else {
         None
     };

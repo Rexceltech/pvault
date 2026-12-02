@@ -1,30 +1,37 @@
-//! Lossless 2-Mode MCP Construct Audit Wire & Executive Summary (`pvault_mcp::tools::construct_wire`).
+//! Lossless 2-Mode Compact MCP Construct Audit Wire & Executive Summary (`pvault_mcp::tools::construct_wire`).
 //!
-//! Architecture & Invariants (`INV-AUDIT-WIRE-NORM-1`, `INV-MCP-AUDIT-24K-LOSSLESS-4`):
-//! - Permanently retires all 10 parallel `Mcp*Wire` shadow structs and the 7-stage lossy compactor
-//!   (`INV-MCP-DIAG-COMPACTION-ROUNDROBIN-1`).
-//! - When the canonical `ConstructAuditReportDto` fits `<= MAX_MCP_CONSTRUCT_AUDIT_BYTES` (`24,576 B`)
-//!   (and `detail != "summary"`), returns it **100% untouched** with zero silent field stripping.
-//! - When `> 24,576 B` or `detail == "summary"`, spills the full untouched JSON losslessly to disk
+//! Architecture & Invariants (`INV-AUDIT-WIRE-NORM-1`, `INV-MCP-AUDIT-8K-COMPACT-3`,
+//! `INV-MCP-STATELESS-CAPABILITY-HANDLE-4`):
+//! - Serializes `canonical_raw` strictly from the **untrimmed** canonical `ConstructAuditReportDto`
+//!   so REST/Web/CLI, spilled `report_path`/`download_url`, and `@a_*` drill-downs remain 100% lossless.
+//! - Trims unrequested `epistasis`, repetitive `checks.chain_passed`, and bulky batch/DMS parent
+//!   sub-objects on a separate MCP inline-projection buffer before enforcing the `<= 8,192 B`
+//!   (`MAX_MCP_CONSTRUCT_AUDIT_BYTES`) inline cutoff.
+//! - When `> 8,192 B` or `detail == "summary"`, spills the full untouched JSON losslessly to disk
 //!   (`report_path` on `stdio`) or the remote artifact store (`download_url` on HTTP MCP), registers
-//!   a session-scoped `@a_xxxx` handle when `AuditHandlePolicy::Enabled`, and returns a strict
-//!   `< MAX_MCP_AUDIT_SUMMARY_BYTES` (`< 8,192 B`) [`McpAuditExecutiveSummaryResponse`] inline.
+//!   a session/capability `@a_*` handle according to [`AuditHandlePolicy`], and returns a strict
+//!   `<= 6,144 B` (`MAX_MCP_AUDIT_SUMMARY_BYTES`) [`McpAuditExecutiveSummaryResponse`] with a
+//!   populated-only `drill_down` map inline.
 
 use crate::compaction::{
-    MAX_MCP_AUDIT_SUMMARY_BYTES, MAX_MCP_CONSTRUCT_AUDIT_BYTES, MAX_MCP_RESPONSE_BYTES,
-    normalize_mcp_json_floats, wrap_lossless_tool_call_response,
+    MAX_MCP_AUDIT_SUMMARY_BYTES, MAX_MCP_CONSTRUCT_AUDIT_BYTES, normalize_mcp_json_floats,
+    wrap_lossless_tool_call_response,
 };
 use crate::handle_store::{AuditHandlePolicy, AuditReportHandleId};
+#[cfg(test)]
+use pvault_audit::AuditDetailLevel;
 use pvault_audit::{
-    AuditDetailLevel, AuditIssueCode, AuditIssueSeverity, ConstructAuditReportDto,
-    ConstructNoveltyStatus,
+    AuditIssueCode, AuditIssueSeverity, ConstructAuditReportDto, ConstructNoveltyStatus,
 };
 use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
 use pvault_core::dna::DnaEditReason;
-use pvault_core::epistasis::{BatchLeaderboardMeta, BatchVariantStatus, MutationalEffectClass};
+use pvault_core::epistasis::{
+    BatchLeaderboardMeta, BatchVariantStatus, MutationalEffectClass, WindowedDmsReport,
+};
 use pvault_core::types::ConstructPos1;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -153,16 +160,9 @@ pub(crate) struct CompactBatchRankRowDto {
     pub(crate) site: Option<String>,
 }
 
-/// Optional drill-down resource availability flags for [`build_audit_drilldown_uris`].
-#[derive(Copy, Clone, Debug, Default)]
-pub(crate) struct AuditDrilldownSections {
-    pub(crate) has_post_crop: bool,
-    pub(crate) has_dna: bool,
-    pub(crate) has_leaderboard: bool,
-}
-
-/// Compact `< 8,192 B` Executive Summary emitted when a construct audit exceeds `24,576 B` or
-/// `detail == "summary"`, accompanied by lossless spill pointers and optional `@a_xxxx` drill-down.
+/// Compact `<= 6,144 B` Executive Summary emitted when a construct audit exceeds `8,192 B` or
+/// `detail == "summary"`, accompanied by lossless spill pointers and a populated-only `drill_down`
+/// map (`AUDIT-KI-12`, `INV-MCP-AUDIT-8K-COMPACT-3`).
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct McpAuditExecutiveSummaryResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,14 +188,18 @@ pub(crate) struct McpAuditExecutiveSummaryResponse {
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) omitted_leaderboard_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dms_window: Option<WindowedDmsReport>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) omitted_dms_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_handle: Option<AuditReportHandleId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) download_url: Option<String>,
     pub(crate) report_bytes: usize,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) drilldown_uris: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) drill_down: BTreeMap<String, String>,
 }
 
 /// Bounded spill artifacts attached to an executive summary response.
@@ -206,28 +210,136 @@ pub(crate) struct AuditSpillPointers {
     pub(crate) report_bytes: usize,
 }
 
-/// Builds deterministic `pvault://audit/@a_xxxx/*` drill-down URIs for `handle`.
+/// Default MCP inline wire-trim specification operating exclusively on the cloned MCP inline
+/// projection buffer (`INV-MCP-AUDIT-8K-COMPACT-3`, zero mutation of `canonical_raw`).
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct McpAuditInlineTrimConfig {
+    pub(crate) explicit_include_epistasis: bool,
+    pub(crate) compact_batch_or_dms_parent: bool,
+}
+
+/// Applies the default MCP inline wire trim to a cloned [`ConstructAuditReportDto`]:
+/// 1. Omits repetitive `checks.chain_passed` (keeping `checks.skipped` always-on & `pass_count` intact).
+/// 2. Omits `chains[].epistasis` unless `cfg.explicit_include_epistasis == true`.
+/// 3. On batch/DMS calls (`cfg.compact_batch_or_dms_parent`), compacts bulky parent chain
+///    sub-objects (`surface_audit`, `buffer_audit`, `cleavage_profile`, `domains`, `cofactors`,
+///    `violations`, `post_crop`, etc.) while keeping core parent summary scalars and `primary_template`.
+///
+/// Returns `true` iff step 3 actually stripped at least one non-empty parent detail section.
+pub(crate) fn apply_default_mcp_inline_trim(
+    report: &mut ConstructAuditReportDto,
+    cfg: McpAuditInlineTrimConfig,
+) -> bool {
+    report.checks.chain_passed.clear();
+    if let Some(ref mut pc) = report.post_crop {
+        pc.checks.chain_passed.clear();
+    }
+    if !cfg.explicit_include_epistasis {
+        for ch in &mut report.chains {
+            ch.epistasis = None;
+        }
+    }
+    if !cfg.compact_batch_or_dms_parent {
+        return false;
+    }
+    let mut stripped_parent = report.post_crop.take().is_some();
+    for ch in &mut report.chains {
+        if let Some(surf) = ch.surface_audit.take() {
+            if ch.primary_template.is_none() {
+                ch.primary_template = surf.template_accession;
+            }
+            stripped_parent = true;
+        }
+        stripped_parent |= ch.buffer_audit.take().is_some()
+            | ch.cropped_buffer_audit.take().is_some()
+            | ch.cleavage_profile.take().is_some()
+            | ch.boundary_cap_audit.take().is_some()
+            | ch.soluble_core_crop.take().is_some()
+            | ch.exact_mass.take().is_some()
+            | ch.construct_rescue.take().is_some();
+        stripped_parent |= !ch.domains.is_empty()
+            | !ch.template_mutations.is_empty()
+            | !ch.putative_nglyc_positions.is_empty()
+            | !ch.inter_domain_linkers.is_empty()
+            | !ch.liability_motifs.is_empty()
+            | !ch.compartment_hints.is_empty()
+            | !ch.cofactors.is_empty()
+            | !ch.backup_orthologs.is_empty()
+            | !ch.violations.is_empty();
+        ch.domains.clear();
+        ch.template_mutations.clear();
+        ch.putative_nglyc_positions.clear();
+        ch.inter_domain_linkers.clear();
+        ch.liability_motifs.clear();
+        ch.compartment_hints.clear();
+        ch.cofactors.clear();
+        ch.backup_orthologs.clear();
+        ch.violations.clear();
+    }
+    stripped_parent
+}
+
+/// Builds a deterministic populated-only `drill_down` map of `pvault://audit/@<handle>/*` URIs
+/// strictly for sections actually present in `report` (`AUDIT-KI-12`, `INV-MCP-AUDIT-8K-COMPACT-3`).
 #[must_use]
-pub(crate) fn build_audit_drilldown_uris(
+pub(crate) fn build_audit_drilldown_map(
     handle: AuditReportHandleId,
-    sections: AuditDrilldownSections,
-) -> Vec<String> {
-    let mut uris = vec![
-        format!("pvault://audit/@{handle}/chain/{{chain_id}}"),
-        format!("pvault://audit/@{handle}/issues?offset=0"),
-        format!("pvault://audit/@{handle}/variants?offset=0"),
-    ];
-    if sections.has_leaderboard {
-        uris.push(format!("pvault://audit/@{handle}/leaderboard?offset=0"));
+    report: &ConstructAuditReportDto,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if report.chains.len() <= 4 {
+        for ch in &report.chains {
+            map.insert(
+                format!("chain/{}", ch.chain_id),
+                format!("pvault://audit/@{handle}/chain/{}", ch.chain_id),
+            );
+        }
+    } else {
+        map.insert(
+            "chain/{chain_id}".to_owned(),
+            format!("pvault://audit/@{handle}/chain/{{chain_id}}"),
+        );
     }
-    if sections.has_post_crop {
-        uris.push(format!("pvault://audit/@{handle}/post_crop"));
+    if !report.issues.is_empty() || !report.checks.is_empty() {
+        map.insert(
+            "issues".to_owned(),
+            format!("pvault://audit/@{handle}/issues?offset=0"),
+        );
     }
-    if sections.has_dna {
-        uris.push(format!("pvault://audit/@{handle}/dna"));
+    if report
+        .chains
+        .iter()
+        .any(|c| !c.recommended_variants.is_empty())
+    {
+        map.insert(
+            "variants".to_owned(),
+            format!("pvault://audit/@{handle}/variants?offset=0"),
+        );
     }
-    uris.push(format!("pvault://audit/@{handle}/raw?offset=0"));
-    uris
+    if report
+        .batch_leaderboard
+        .as_ref()
+        .is_some_and(|v| !v.is_empty())
+    {
+        map.insert(
+            "leaderboard".to_owned(),
+            format!("pvault://audit/@{handle}/leaderboard?offset=0"),
+        );
+    }
+    if report.post_crop.is_some() {
+        map.insert(
+            "post_crop".to_owned(),
+            format!("pvault://audit/@{handle}/post_crop"),
+        );
+    }
+    if report.dna.is_some() {
+        map.insert("dna".to_owned(), format!("pvault://audit/@{handle}/dna"));
+    }
+    map.insert(
+        "raw".to_owned(),
+        format!("pvault://audit/@{handle}/raw?offset=0"),
+    );
+    map
 }
 
 fn truncate_header_utf8(raw: &str, max_chars: usize) -> String {
@@ -338,8 +450,33 @@ fn build_compact_leaderboard_rows(
     (rows, omitted)
 }
 
-/// Constructs an [`McpAuditExecutiveSummaryResponse`] guaranteed to serialize strictly under
-/// `MAX_MCP_AUDIT_SUMMARY_BYTES` (`< 8,192 B`) inside its JSON-RPC tool envelope.
+fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryResponse) -> bool {
+    if let Some(ref mut dms) = summary.dms_window {
+        if dms.top_double_mutants.pop().is_some() {
+            summary.omitted_dms_count = summary.omitted_dms_count.saturating_add(1);
+            return true;
+        }
+        if dms.top_single_mutants.pop().is_some() {
+            summary.omitted_dms_count = summary.omitted_dms_count.saturating_add(1);
+            return true;
+        }
+        summary.dms_window = None;
+        return true;
+    }
+    if summary.batch_leaderboard.pop().is_some() {
+        summary.omitted_leaderboard_count = summary.omitted_leaderboard_count.saturating_add(1);
+        return true;
+    }
+    if summary.chains.pop().is_some() {
+        summary.omitted_chains_count = summary.omitted_chains_count.saturating_add(1);
+        return true;
+    }
+    summary.top_issue_codes.pop().is_some()
+}
+
+/// Constructs an [`McpAuditExecutiveSummaryResponse`] guaranteed to serialize strictly
+/// `<= MAX_MCP_AUDIT_SUMMARY_BYTES` (`<= 6,144 B`) inside its JSON-RPC tool envelope, preserving
+/// top `batch_leaderboard` / `dms_window` rows, top issues, and populated-only `drill_down` URIs.
 pub(crate) fn build_executive_summary_under_budget(
     report: &ConstructAuditReportDto,
     cluster_id: Option<u32>,
@@ -348,21 +485,9 @@ pub(crate) fn build_executive_summary_under_budget(
     req_id: &Value,
 ) -> anyhow::Result<Value> {
     let (batch_leaderboard, omitted_leaderboard_count) = build_compact_leaderboard_rows(report);
-    let drilldown_uris = spill
+    let drill_down = spill
         .report_handle
-        .map(|h| {
-            build_audit_drilldown_uris(
-                h,
-                AuditDrilldownSections {
-                    has_post_crop: report.post_crop.is_some(),
-                    has_dna: report.dna.is_some(),
-                    has_leaderboard: report
-                        .batch_leaderboard
-                        .as_ref()
-                        .is_some_and(|v| !v.is_empty()),
-                },
-            )
-        })
+        .map(|h| build_audit_drilldown_map(h, report))
         .unwrap_or_default();
     let mut summary = McpAuditExecutiveSummaryResponse {
         vault: report.vault.clone(),
@@ -386,11 +511,13 @@ pub(crate) fn build_executive_summary_under_budget(
         batch_leaderboard_meta: report.batch_leaderboard_meta.clone(),
         batch_leaderboard,
         omitted_leaderboard_count,
+        dms_window: report.dms_window.clone(),
+        omitted_dms_count: 0,
         report_handle: spill.report_handle,
         report_path: spill.report_path,
         download_url: spill.download_url,
         report_bytes: spill.report_bytes,
-        drilldown_uris,
+        drill_down,
     };
 
     loop {
@@ -399,27 +526,15 @@ pub(crate) fn build_executive_summary_under_budget(
         if wrap_lossless_tool_call_response(
             req_id.clone(),
             val.clone(),
-            MAX_MCP_AUDIT_SUMMARY_BYTES.saturating_sub(1),
+            MAX_MCP_AUDIT_SUMMARY_BYTES,
         )?
         .is_some()
         {
             return Ok(val);
         }
-        if !summary.batch_leaderboard.is_empty() {
-            summary.batch_leaderboard.pop();
-            summary.omitted_leaderboard_count = summary.omitted_leaderboard_count.saturating_add(1);
-            continue;
+        if !trim_one_executive_summary_entry(&mut summary) {
+            return Ok(val);
         }
-        if !summary.chains.is_empty() {
-            summary.chains.pop();
-            summary.omitted_chains_count = summary.omitted_chains_count.saturating_add(1);
-            continue;
-        }
-        if !summary.top_issue_codes.is_empty() {
-            summary.top_issue_codes.pop();
-            continue;
-        }
-        return Ok(val);
     }
 }
 
@@ -488,31 +603,30 @@ pub(crate) fn write_atomic_audit_report_file(
     Ok(target_path.display().to_string())
 }
 
-/// Outcome of the 2-mode `<= 24,576 B` lossless framing decision for `pvault_evaluate_construct`.
+/// Outcome of the 2-mode `<= 8,192 B` framing decision for `pvault_evaluate_construct`.
+#[cfg(test)]
 pub(crate) enum AuditWireDecision {
-    /// Serialized response fits `<= 24,576 B` untouched; return verbatim.
+    /// Serialized response fits `<= 8,192 B`; return verbatim.
     InlineUntouched(Value),
-    /// Payload exceeded `24,576 B` or `detail == "summary"`; spill full JSON and emit `< 8,192 B` summary.
+    /// Payload exceeded `8,192 B` or `detail == "summary"`; spill full JSON and emit `<= 6,144 B` summary.
     NeedsSpillAndSummary {
         reason: AuditSummaryReason,
         raw_json: Arc<str>,
     },
 }
 
-/// Strict `< 16,384 B` (`INV-5.1`) inclusive ceiling for DNA-bearing inline audit frames.
-pub(crate) const MAX_MCP_DNA_INLINE_BYTES: usize = MAX_MCP_RESPONSE_BYTES.saturating_sub(1);
+/// Strict `<= 8,192 B` (`INV-MCP-AUDIT-8K-COMPACT-3`, `INV-5.1`) inclusive ceiling for DNA-bearing
+/// inline audit frames.
+pub(crate) const MAX_MCP_DNA_INLINE_BYTES: usize = MAX_MCP_CONSTRUCT_AUDIT_BYTES;
 
-/// Strict `< 16,384 B` (`INV-5.1`) inclusive ceiling for Bayesian glass-box evidence-bearing inline
-/// audit frames (`RM-128` Phase 2B).
-pub(crate) const MAX_MCP_EVIDENCE_INLINE_BYTES: usize = MAX_MCP_RESPONSE_BYTES.saturating_sub(1);
+/// Strict `<= 8,192 B` (`INV-MCP-AUDIT-8K-COMPACT-3`, `INV-5.1`) inclusive ceiling for Bayesian
+/// glass-box evidence-bearing inline audit frames.
+pub(crate) const MAX_MCP_EVIDENCE_INLINE_BYTES: usize = MAX_MCP_CONSTRUCT_AUDIT_BYTES;
 
 /// Typed `pvault_evaluate_construct` wire payload so `McpServer::handle_tools_call` enforces the
-/// strict `< 8,192 B` (`MAX_MCP_AUDIT_SUMMARY_BYTES - 1`) envelope budget on Executive Summaries,
-/// strict `< 16,384 B` (`MAX_MCP_DNA_INLINE_BYTES` / `MAX_MCP_EVIDENCE_INLINE_BYTES`) on DNA- or
-/// Bayesian evidence-bearing inline reports (preventing `DualContentAndStructured` re-inflation
-/// past `16,384 B`, `INV-DNA-MCP-BUDGET-5`, `INV-5.1`), and `<= 24,576 B`
-/// (`MAX_MCP_CONSTRUCT_AUDIT_BYTES`) on untouched non-DNA/non-evidence inline reports
-/// (`INV-MCP-AUDIT-24K-LOSSLESS-4`).
+/// strict `<= 6,144 B` (`MAX_MCP_AUDIT_SUMMARY_BYTES`) envelope budget on Executive Summaries and
+/// `<= 8,192 B` (`MAX_MCP_CONSTRUCT_AUDIT_BYTES`) on inline reports (`INV-MCP-AUDIT-8K-COMPACT-3`,
+/// `INV-5.1`).
 pub(crate) enum ConstructAuditWirePayload {
     Inline(Value),
     InlineDnaBounded(Value),
@@ -527,7 +641,7 @@ impl ConstructAuditWirePayload {
             Self::Inline(_) => MAX_MCP_CONSTRUCT_AUDIT_BYTES,
             Self::InlineDnaBounded(_) => MAX_MCP_DNA_INLINE_BYTES,
             Self::InlineEvidenceTrimmed(_) => MAX_MCP_EVIDENCE_INLINE_BYTES,
-            Self::ExecutiveSummary(_) => MAX_MCP_AUDIT_SUMMARY_BYTES.saturating_sub(1),
+            Self::ExecutiveSummary(_) => MAX_MCP_AUDIT_SUMMARY_BYTES,
         }
     }
 
@@ -670,6 +784,7 @@ pub(crate) fn compact_dna_report_for_inline_budget(
 /// Decides whether `inline_resp` can be returned untouched under its active envelope ceiling
 /// (`<= 16,383 B` when `report.dna.is_some()` or `report_has_evidence_terms(&report)`, `<= 24,576 B`
 /// otherwise) or must spill (`INV-MCP-AUDIT-24K-LOSSLESS-4`, `INV-DNA-MCP-BUDGET-5`, `INV-5.1`).
+#[cfg(test)]
 pub(crate) fn evaluate_inline_or_spill(
     inline_resp: &McpAuditInlineResponse,
     requested_detail: AuditDetailLevel,
@@ -699,7 +814,8 @@ pub(crate) fn evaluate_inline_or_spill(
     })
 }
 
-/// Registers `raw_json` in `audit_handles` strictly when `policy == AuditHandlePolicy::Enabled`.
+/// Registers `raw_json` in `audit_handles` according to `policy` (`Sequential` under `Enabled`,
+/// 64-bit CSPRNG `RandomCapability` under `RandomCapability`, `None` under `Disabled`).
 pub(crate) fn maybe_register_audit_handle(
     policy: AuditHandlePolicy,
     store: &mut crate::handle_store::AuditReportStore,
@@ -707,10 +823,8 @@ pub(crate) fn maybe_register_audit_handle(
     cluster_id: Option<u32>,
     raw_json: Arc<str>,
 ) -> Option<AuditReportHandleId> {
-    if policy != AuditHandlePolicy::Enabled {
-        return None;
-    }
-    store.insert(
+    store.insert_with_policy(
+        policy,
         report.vault.clone(),
         cluster_id,
         report.chains.len(),
@@ -895,14 +1009,24 @@ mod tests {
         let wrapped = wrap_lossless_tool_call_response(
             json!(2),
             summary_val.clone(),
-            MAX_MCP_AUDIT_SUMMARY_BYTES - 1,
+            MAX_MCP_AUDIT_SUMMARY_BYTES,
         )
         .expect("wrap")
-        .expect("summary must fit strictly < 8 KiB");
-        assert!(wrapped.len() < MAX_MCP_AUDIT_SUMMARY_BYTES);
+        .expect("summary must fit <= 6 KiB");
+        assert!(wrapped.len() <= MAX_MCP_AUDIT_SUMMARY_BYTES);
         assert_eq!(summary_val["chain_count"], json!(16));
         assert_eq!(summary_val["report_handle"], json!(handle.to_string()));
         assert_eq!(summary_val["report_bytes"], json!(raw_json.len()));
+        let drill_map = summary_val["drill_down"]
+            .as_object()
+            .expect("populated-only drill_down map");
+        assert!(drill_map.contains_key("chain/{chain_id}"));
+        assert!(drill_map.contains_key("issues"));
+        assert!(drill_map.contains_key("raw"));
+        assert!(!drill_map.contains_key("dna"));
+        assert!(!drill_map.contains_key("leaderboard"));
+        assert!(!drill_map.contains_key("post_crop"));
+        assert!(!drill_map.contains_key("variants"));
     }
 
     #[test]
@@ -959,7 +1083,7 @@ mod tests {
     #[test]
     fn stage1_evidence_compaction_strips_evidence_terms_first_preserving_posterior_under_16k_and_drilldown()
      {
-        let rep = make_evidence_bloated_report(24);
+        let rep = make_evidence_bloated_report(12);
         assert!(report_has_evidence_terms(&rep));
 
         let inline = McpAuditInlineResponse {
@@ -975,7 +1099,7 @@ mod tests {
         let (reason, raw_json) = match decision {
             AuditWireDecision::NeedsSpillAndSummary { reason, raw_json } => (reason, raw_json),
             AuditWireDecision::InlineUntouched(_) => {
-                panic!("evidence-bloated report must trigger Stage-1 spill past 16,383 B");
+                panic!("evidence-bloated report must trigger Stage-1 spill past 8,192 B");
             }
         };
         assert_eq!(reason, AuditSummaryReason::PayloadExceededBudget);
@@ -997,7 +1121,7 @@ mod tests {
         compacted.report_path = Some("/tmp/example/audit-stage1.json".to_owned());
         compacted.report_bytes = Some(raw_json.len());
         let stripped = strip_evidence_terms_for_inline_budget(&mut compacted.report);
-        assert_eq!(stripped, 96);
+        assert_eq!(stripped, 48);
         assert!(!report_has_evidence_terms(&compacted.report));
 
         let (stage1_val, _) =
@@ -1008,17 +1132,17 @@ mod tests {
             MAX_MCP_EVIDENCE_INLINE_BYTES,
         )
         .expect("wrap")
-        .expect("Stage-1 evidence-trimmed payload must fit strictly < 16,384 B");
+        .expect("Stage-1 evidence-trimmed payload must fit <= 8,192 B");
         assert!(
-            wrapped.len() < MAX_MCP_RESPONSE_BYTES,
-            "Stage-1 MCP frame {} B must remain < {} B (INV-5.1)",
+            wrapped.len() <= MAX_MCP_EVIDENCE_INLINE_BYTES,
+            "Stage-1 MCP frame {} B must remain <= {} B",
             wrapped.len(),
-            MAX_MCP_RESPONSE_BYTES
+            MAX_MCP_EVIDENCE_INLINE_BYTES
         );
 
-        // All 24 issues and calibrated posterior_probability remain 100% intact inline!
+        // All 12 issues and calibrated posterior_probability remain 100% intact inline!
         let inline_issues = stage1_val["issues"].as_array().expect("inline issues");
-        assert_eq!(inline_issues.len(), 24);
+        assert_eq!(inline_issues.len(), 12);
         for iss in inline_issues {
             assert_eq!(iss["posterior_probability"], json!(0.94));
             assert!(

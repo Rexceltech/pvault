@@ -401,15 +401,12 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
         "MCP locked top_k=16 must remain decoupled from full DMS export"
     );
 
-    let rpc_frame = wrap_lossless_tool_call_response(
-        uuid_id,
-        payload,
-        crate::MAX_MCP_AUDIT_SUMMARY_BYTES.saturating_sub(1),
-    )?
-    .expect("Executive Summary must fit strictly under MAX_MCP_AUDIT_SUMMARY_BYTES");
+    let rpc_frame =
+        wrap_lossless_tool_call_response(uuid_id, payload, crate::MAX_MCP_AUDIT_SUMMARY_BYTES)?
+            .expect("Executive Summary must fit <= MAX_MCP_AUDIT_SUMMARY_BYTES");
     assert!(
-        rpc_frame.len() < crate::MAX_MCP_AUDIT_SUMMARY_BYTES,
-        "Executive Summary frame ({} B) must stay < {} B",
+        rpc_frame.len() <= crate::MAX_MCP_AUDIT_SUMMARY_BYTES,
+        "Executive Summary frame ({} B) must stay <= {} B",
         rpc_frame.len(),
         crate::MAX_MCP_AUDIT_SUMMARY_BYTES
     );
@@ -429,6 +426,81 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
         Some("payload_exceeded_budget")
     );
     assert_eq!(inner_json["chain_count"].as_u64(), Some(1));
+    Ok(())
+}
+
+fn read_mcp_resource_json_doc<S: pvault_storage::backend::VaultStorage>(
+    mcp: &mut crate::McpServer<S>,
+    uri: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let rpc: serde_json::Value =
+        serde_json::from_str(&mcp.handle_jsonrpc(crate::JsonRpcRequest {
+            jsonrpc: "2.0".to_owned(),
+            id: serde_json::json!(9001),
+            method: "resources/read".to_owned(),
+            params: serde_json::json!({ "uri": uri }),
+        })?)?;
+    Ok(serde_json::from_str(
+        rpc["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("resource text"),
+    )?)
+}
+
+fn assert_wave2_tm_span_and_crop<S: pvault_storage::backend::VaultStorage>(
+    mcp: &mut crate::McpServer<S>,
+    payload: &serde_json::Value,
+    intent: &str,
+) -> anyhow::Result<()> {
+    let expected_tm_code = if intent == "cytosolic" {
+        "TM_IN_CYTOSOLIC"
+    } else {
+        "TM_ANCHOR_IN_SECRETED"
+    };
+    let (issues_val, crop_obj, skipped_val) = if let Some(handle) =
+        payload["report_handle"].as_str()
+    {
+        let iss = read_mcp_resource_json_doc(mcp, &format!("pvault://audit/@{handle}/issues"))?;
+        let ch1 = read_mcp_resource_json_doc(mcp, &format!("pvault://audit/@{handle}/chain/1"))?;
+        (
+            iss["issues"].clone(),
+            ch1["chain"]["soluble_core_crop"].clone(),
+            ch1["skipped_checks"].clone(),
+        )
+    } else {
+        (
+            payload["issues"].clone(),
+            payload["chains"][0]["soluble_core_crop"].clone(),
+            payload["checks"]["skipped"].clone(),
+        )
+    };
+    let issues = issues_val.as_array().expect("issues array");
+    let tm_diag = issues
+        .iter()
+        .find(|d| d["code"].as_str() == Some(expected_tm_code))
+        .expect("expected canonical TM diagnostic code");
+    let (s0, s1) = (
+        tm_diag["span"]["start"].as_u64().expect("start"),
+        tm_diag["span"]["end"].as_u64().expect("end"),
+    );
+    assert!(s0 >= 130 && s1 <= 170 && s0 <= s1, "bad TM span: {tm_diag}");
+    if intent == "secreted" {
+        let crop_end = crop_obj["recommended_span"]["end"].as_u64().expect("end");
+        assert!(s0 > crop_end, "TM span [{s0}, {s1}] must follow {crop_end}");
+        assert_eq!(
+            tm_diag["action_payload"].as_str(),
+            Some(format!("1:{crop_end}").as_str())
+        );
+    } else {
+        assert!(!crop_obj["crop_applied"].as_bool().unwrap_or(false));
+        assert!(
+            skipped_val
+                .as_array()
+                .expect("checks.skipped")
+                .iter()
+                .any(|d| d["code"].as_str() == Some("SOLUBLE_CORE_CROP_SKIPPED"))
+        );
+    }
     Ok(())
 }
 
@@ -471,39 +543,7 @@ fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> an
             "include_rescue": true,
         }))?;
         if intent == "cytosolic" || intent == "secreted" {
-            let expected_tm_code = if intent == "cytosolic" {
-                "TM_IN_CYTOSOLIC"
-            } else {
-                "TM_ANCHOR_IN_SECRETED"
-            };
-            let issues = payload["issues"].as_array().expect("issues array");
-            let tm_diag = issues
-                .iter()
-                .find(|d| d["code"].as_str() == Some(expected_tm_code))
-                .expect("expected canonical TM diagnostic code");
-            let (s0, s1) = (
-                tm_diag["span"]["start"].as_u64().expect("start"),
-                tm_diag["span"]["end"].as_u64().expect("end"),
-            );
-            assert!(s0 >= 130 && s1 <= 170 && s0 <= s1, "bad TM span: {tm_diag}");
-            let crop_obj = &payload["chains"][0]["soluble_core_crop"];
-            if intent == "secreted" {
-                let crop_end = crop_obj["recommended_span"]["end"].as_u64().expect("end");
-                assert!(s0 > crop_end, "TM span [{s0}, {s1}] must follow {crop_end}");
-                assert_eq!(
-                    tm_diag["action_payload"].as_str(),
-                    Some(format!("1:{crop_end}").as_str())
-                );
-            } else {
-                assert!(!crop_obj["crop_applied"].as_bool().unwrap_or(false));
-                assert!(
-                    payload["checks"]["skipped"]
-                        .as_array()
-                        .expect("checks.skipped")
-                        .iter()
-                        .any(|d| d["code"].as_str() == Some("SOLUBLE_CORE_CROP_SKIPPED"))
-                );
-            }
+            assert_wave2_tm_span_and_crop(&mut mcp, &payload, intent)?;
         }
         if intent == "secreted" || intent == "membrane" {
             let out_path = tmp.path().join(format!("wave2_{intent}.json"));
@@ -630,9 +670,16 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
         inline_json["chains"][3]["identical_to_chain_id"].as_u64(),
         Some(2)
     );
-    assert!(inline_json["chains"][0]["buffer_audit"]["charge_epps_ph85"].is_number());
     let full_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&multimer_out)?)?;
     assert_eq!(full_disk["chains"].as_array().map(Vec::len), Some(8));
+    assert!(full_disk["chains"][0]["buffer_audit"]["charge_epps_ph85"].is_number());
+    if let Some(handle) = inline_json["report_handle"].as_str() {
+        let ch1_doc =
+            read_mcp_resource_json_doc(&mut mcp, &format!("pvault://audit/@{handle}/chain/1"))?;
+        assert!(ch1_doc["chain"]["buffer_audit"]["charge_epps_ph85"].is_number());
+    } else {
+        assert!(inline_json["chains"][0]["buffer_audit"]["charge_epps_ph85"].is_number());
+    }
 
     // Default 6-chain homomer pre-flight retains all 6 chains with homomer stub compression
     // and omits bulk charge_curve_ph55_95 unless include_curves=true.
@@ -1853,18 +1900,16 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
         large_payload["download_url"].as_str(),
         Some("https://pvault.example.com/result/download/ticket_0")
     );
-    assert!(large_payload["report_bytes"].as_u64().unwrap_or(0) > 24_576);
+    assert!(large_payload["report_bytes"].as_u64().unwrap_or(0) > 8_192);
     assert!(
         large_payload["batch_leaderboard"]
             .as_array()
             .is_some_and(|r| !r.is_empty() && r.len() <= 64)
     );
     assert!(
-        large_payload["drilldown_uris"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|v| v
-                .as_str()
-                .is_some_and(|u| u.ends_with("/leaderboard?offset=0"))))
+        large_payload["drill_down"]["leaderboard"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/leaderboard?offset=0"))
     );
     let report_handle = large_payload["report_handle"]
         .as_str()
@@ -1873,10 +1918,10 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
     let large_frame = crate::compaction::wrap_lossless_tool_call_response(
         json!("large-1"),
         large_payload,
-        crate::MAX_MCP_AUDIT_SUMMARY_BYTES.saturating_sub(1),
+        crate::MAX_MCP_AUDIT_SUMMARY_BYTES,
     )?
-    .expect("Executive Summary fits < 8 KiB");
-    assert!(large_frame.len() < crate::MAX_MCP_AUDIT_SUMMARY_BYTES);
+    .expect("Executive Summary fits <= 6 KiB");
+    assert!(large_frame.len() <= crate::MAX_MCP_AUDIT_SUMMARY_BYTES);
 
     verify_audit_leaderboard_resource_page(&mut mcp, &report_handle, 64, 32)?;
     let full_json: serde_json::Value =
@@ -2075,22 +2120,22 @@ fn verify_mcp_audit_response_and_drilldowns(
     let raw_bytes = serde_json::to_string(resp)
         .map_err(|e| format!("serialize resp: {e}"))?
         .len();
-    let is_spilled = resp.get("result_handle").and_then(|v| v.as_str()).is_some();
+    let is_spilled = resp.get("summary_reason").is_some();
     if is_spilled {
-        if raw_bytes >= crate::MAX_MCP_RESPONSE_BYTES {
+        if raw_bytes > crate::MAX_MCP_AUDIT_SUMMARY_BYTES {
             return Err(format!(
-                "spilled executive summary {raw_bytes} B >= {} B",
-                crate::MAX_MCP_RESPONSE_BYTES
+                "spilled executive summary {raw_bytes} B > {} B",
+                crate::MAX_MCP_AUDIT_SUMMARY_BYTES
             ));
         }
-        let uris = resp
-            .get("drilldown_uris")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| "spilled summary missing drilldown_uris".to_owned())?;
-        for u in uris {
+        let drill_map = resp
+            .get("drill_down")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "spilled summary missing drill_down map".to_owned())?;
+        for u in drill_map.values() {
             let raw_uri = u
                 .as_str()
-                .ok_or_else(|| "drilldown_uri not string".to_owned())?;
+                .ok_or_else(|| "drill_down value not string".to_owned())?;
             let concrete_uri = raw_uri.replace("{chain_id}", "1");
             let read_raw = mcp
                 .handle_jsonrpc(crate::JsonRpcRequest {
@@ -2118,7 +2163,7 @@ fn verify_mcp_audit_response_and_drilldowns(
                         "/leaderboard resource missing hoisted batch_leaderboard_meta: {parsed}"
                     ));
                 }
-                if let Some(rows) = parsed.get("rows").and_then(|v| v.as_array()) {
+                if let Some(rows) = parsed.get("batch_leaderboard").and_then(|v| v.as_array()) {
                     for row in rows {
                         if let Some(site) = row.get("site").and_then(|v| v.as_str())
                             && site.len() > 128
@@ -2202,7 +2247,8 @@ fn regression_mcp_q60_dna_inline_compaction_max_chains_and_tools_list_budget() -
     let mut mcp = crate::McpServer::with_shared(std::sync::Arc::clone(&fix.reader))
         .with_structure_vault(std::sync::Arc::clone(&fix.p3d));
 
-    // 1. Q*60 (183 bp, high edit count) with emit_dna=true keeps optimized_dna inline under 16 KiB
+    // 1. Q*60 (183 bp, high edit count) with emit_dna=true fits <= 8 KiB inline or spills to
+    //    <= 6 KiB Executive Summary with full 183 bp DNA accessible via @a_xxxx/dna drill-down.
     let q60 = "Q".repeat(60);
     let q60_res = mcp.call_tool(
         "pvault_evaluate_construct",
@@ -2214,11 +2260,23 @@ fn regression_mcp_q60_dna_inline_compaction_max_chains_and_tools_list_budget() -
     let q60_bytes = serde_json::to_string(&q60_res)?.len();
     assert!(
         q60_bytes <= crate::compaction::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
-        "Q*60 DNA response exceeded 24 KiB: {q60_bytes} B"
+        "Q*60 DNA response exceeded 8 KiB: {q60_bytes} B"
     );
-    let opt_dna = q60_res["dna"]["chains"][0]["optimization"]["optimized_dna"]
-        .as_str()
-        .expect("Q*60 183 bp optimized_dna must remain inline");
+    let opt_dna = if let Some(inline_dna) =
+        q60_res["dna"]["chains"][0]["optimization"]["optimized_dna"].as_str()
+    {
+        inline_dna.to_owned()
+    } else {
+        let handle = q60_res["report_handle"]
+            .as_str()
+            .expect("spilled Q*60 must carry report_handle");
+        let dna_doc =
+            read_mcp_resource_json_doc(&mut mcp, &format!("pvault://audit/@{handle}/dna"))?;
+        dna_doc["dna"]["chains"][0]["optimization"]["optimized_dna"]
+            .as_str()
+            .expect("Q*60 183 bp optimized_dna must be present in /dna drill-down")
+            .to_owned()
+    };
     assert_eq!(opt_dna.len(), 183);
 
     // 2. 20-chain input truncates safely at MAX_AUDIT_CHAINS=16 and respects MCP wire budget
@@ -2252,8 +2310,16 @@ fn regression_mcp_q60_dna_inline_compaction_max_chains_and_tools_list_budget() -
     )?;
     verify_mcp_audit_response_and_drilldowns(&mut mcp, &batch128_res, true)
         .map_err(anyhow::Error::msg)?;
+    Ok(())
+}
 
-    // 4. Verify stdio & HTTP tools/list budgets (< 7,500 B stdio, < 7,000 B HTTP)
+#[test]
+fn regression_mcp_tools_list_budget_and_stage0_error_propagation() -> anyhow::Result<()> {
+    let fix = mcp_audit_prop_fixture();
+    let mut mcp = crate::McpServer::with_shared(std::sync::Arc::clone(&fix.reader))
+        .with_structure_vault(std::sync::Arc::clone(&fix.p3d));
+
+    // 1. Verify stdio & HTTP tools/list budgets (< 7,500 B stdio, < 7,000 B HTTP)
     let stdio_bytes = serde_json::to_string(&crate::protocol::list_tools_payload_for_transport(
         crate::protocol::McpTransportKind::LocalStdio,
     ))?
@@ -2302,5 +2368,189 @@ fn regression_mcp_q60_dna_inline_compaction_max_chains_and_tools_list_budget() -
             "expected '{expect_substr}' in Stage-0 error message, got: {msg}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn audit_ki12_handle_id_bijective_parsing_and_random_capability_policy() -> anyhow::Result<()> {
+    use crate::handle_store::{AuditHandlePolicy, AuditReportHandleId, AuditReportStore};
+    use pvault_core::types::{ByteBudget, ItemCountCeiling};
+    use std::sync::Arc;
+
+    // 1. Sequential vs 16-hex RandomCapability strict bijective partition (zero ambiguity).
+    let seq = AuditReportHandleId::new(1).expect("seq 1");
+    assert_eq!(seq.to_string(), "a_0001");
+    assert_eq!("a_0001".parse::<AuditReportHandleId>()?, seq);
+    assert_eq!("@a_0001".parse::<AuditReportHandleId>()?, seq);
+    assert!(!seq.is_random_capability());
+
+    let cap = AuditReportHandleId::new_random_from_u64(0x0000_0000_0000_0001).expect("cap 1");
+    assert_eq!(cap.to_string(), "a_0000000000000001");
+    assert_eq!("a_0000000000000001".parse::<AuditReportHandleId>()?, cap);
+    assert_eq!("@a_0000000000000001".parse::<AuditReportHandleId>()?, cap);
+    assert!(cap.is_random_capability());
+    assert_ne!(seq, cap);
+
+    let minted = AuditReportHandleId::mint_random().expect("mint random");
+    let minted_s = minted.to_string();
+    assert!(minted_s.starts_with("a_") && minted_s.len() == 18);
+    assert_eq!(minted_s.parse::<AuditReportHandleId>()?, minted);
+
+    assert!("a_0000".parse::<AuditReportHandleId>().is_err());
+    assert!("a_0000000000000000".parse::<AuditReportHandleId>().is_err());
+    assert!(
+        "a_1234567890abcdef0"
+            .parse::<AuditReportHandleId>()
+            .is_err()
+    );
+    assert!("a_zzzz".parse::<AuditReportHandleId>().is_err());
+
+    // 2. RandomCapability policy rejects Sequential probes fail-closed and enforces pre-eviction
+    //    max_bytes check so oversized entries never evict live handles.
+    let mut store =
+        AuditReportStore::with_limits(ItemCountCeiling::new_const(4), ByteBudget::new_const(512));
+    let h_seq = store
+        .insert_with_policy(
+            AuditHandlePolicy::Enabled,
+            Some("v".to_owned()),
+            None,
+            1,
+            "no_issues_found".to_owned(),
+            Arc::from(r#"{"k":1}"#),
+        )
+        .expect("seq insert");
+    let h_cap = store
+        .insert_with_policy(
+            AuditHandlePolicy::RandomCapability,
+            Some("v".to_owned()),
+            None,
+            1,
+            "no_issues_found".to_owned(),
+            Arc::from(r#"{"k":2}"#),
+        )
+        .expect("cap insert");
+    assert!(h_cap.is_random_capability());
+    assert!(
+        store
+            .get_with_policy(AuditHandlePolicy::RandomCapability, h_cap)
+            .is_some()
+    );
+    assert!(
+        store
+            .get_with_policy(AuditHandlePolicy::RandomCapability, h_seq)
+            .is_none(),
+        "RandomCapability policy must reject Sequential handle probes fail-closed"
+    );
+    assert!(
+        store
+            .get_with_policy(AuditHandlePolicy::Disabled, h_cap)
+            .is_none(),
+        "Disabled policy must reject all reads"
+    );
+
+    // Oversized entry (> 512 B) must return None WITHOUT evicting h_seq or h_cap!
+    let huge = "x".repeat(600);
+    assert!(
+        store
+            .insert_with_policy(
+                AuditHandlePolicy::RandomCapability,
+                Some("v".to_owned()),
+                None,
+                1,
+                "no_issues_found".to_owned(),
+                Arc::from(huge),
+            )
+            .is_none()
+    );
+    assert_eq!(store.len(), 2);
+    assert!(
+        store
+            .get_with_policy(AuditHandlePolicy::Enabled, h_seq)
+            .is_some()
+    );
+    assert!(
+        store
+            .get_with_policy(AuditHandlePolicy::RandomCapability, h_cap)
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_ki12_default_mcp_inline_trim_omits_chain_passed_and_unrequested_epistasis_preserving_raw()
+-> anyhow::Result<()> {
+    let fix = mcp_audit_prop_fixture();
+    let mut mcp = crate::McpServer::with_shared(std::sync::Arc::clone(&fix.reader))
+        .with_structure_vault(std::sync::Arc::clone(&fix.p3d))
+        .with_audit_handle_policy(crate::AuditHandlePolicy::RandomCapability);
+
+    // 1. Default single-protein call (include_epistasis omitted): omits chains[].epistasis and
+    //    checks.chain_passed inline while fitting <= 8,192 B and keeping checks.skipped intact.
+    let single_val = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &serde_json::json!({ "sequence": fix.seq_str }),
+    )?;
+    let single_bytes = serde_json::to_string(&single_val)?.len();
+    assert!(
+        single_bytes <= crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        "Default single-protein MCP payload ({single_bytes} B) exceeded 8 KiB"
+    );
+    assert!(
+        single_val["chains"][0].get("epistasis").is_none(),
+        "Unrequested chains[].epistasis must be omitted on default MCP call"
+    );
+    assert!(
+        single_val.pointer("/checks/chain_passed").is_none(),
+        "Repetitive checks.chain_passed must be omitted on default MCP inline call"
+    );
+
+    // 2. Compact 5-variant batch call: fits <= 8,192 B with compact parent chain inline AND
+    //    mints a working RandomCapability @a_<16-hex> handle whose /chain/1 retains full parent!
+    let mut muts_5 = Vec::with_capacity(5);
+    for (i, &wt_b) in fix.seq_str.as_bytes().iter().enumerate().take(5) {
+        let pos1 = i + 1;
+        let from = char::from(wt_b);
+        let to = if from == 'A' { 'V' } else { 'A' };
+        muts_5.push(format!("V{:02}={from}{pos1}{to}", i + 1));
+    }
+    let batch_val = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &serde_json::json!({
+            "parent": "TRYP_BOVIN",
+            "mutations": muts_5,
+        }),
+    )?;
+    let batch_bytes = serde_json::to_string(&batch_val)?.len();
+    assert!(
+        batch_bytes <= crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        "5-variant batch MCP payload ({batch_bytes} B) exceeded 8 KiB"
+    );
+    assert!(
+        batch_val["chains"][0].get("epistasis").is_none(),
+        "Unrequested batch chains[].epistasis must be omitted inline"
+    );
+    let handle = batch_val["report_handle"]
+        .as_str()
+        .expect("compacted batch inline must expose @a_<16-hex> recovery handle");
+    assert!(handle.starts_with("a_") && handle.len() == 18);
+
+    // Drill-down on the minted @a_<16-hex> handle recovers the full untrimmed parent chain!
+    let drill_raw = mcp.handle_jsonrpc(crate::JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: serde_json::json!(99),
+        method: "resources/read".to_owned(),
+        params: serde_json::json!({ "uri": format!("pvault://audit/@{handle}/chain/1") }),
+    })?;
+    let drill_rpc: serde_json::Value = serde_json::from_str(&drill_raw)?;
+    assert!(drill_rpc.get("error").is_none(), "drill error: {drill_rpc}");
+    let chain_doc: serde_json::Value = serde_json::from_str(
+        drill_rpc["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("chain text"),
+    )?;
+    assert!(
+        chain_doc["chain"].get("buffer_audit").is_some(),
+        "Spilled /chain/1 must preserve full untrimmed parent buffer_audit"
+    );
     Ok(())
 }

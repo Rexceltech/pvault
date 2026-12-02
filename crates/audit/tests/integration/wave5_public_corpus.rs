@@ -252,7 +252,7 @@ fn wave5_public_corpus_optional_production_vault_regression() {
     let rep_otsa = svc
         .audit_construct(&ConstructAuditQuery::new(ECOLI_OTSA_FASTA))
         .expect("prod OtsA");
-    assert_eq!(rep_otsa.status, ConstructPreFlightStatus::Pass);
+    assert_eq!(rep_otsa.status, ConstructPreFlightStatus::NoIssuesFound);
     assert_eq!(rep_otsa.error_count, 0);
     assert_eq!(rep_otsa.warning_count, 0);
 

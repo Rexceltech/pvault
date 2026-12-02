@@ -1384,7 +1384,7 @@ fn build_cytosolic_sp_remediation(
     // rather than contradicting with "Secreted".
     if topology.is_outer_membrane_beta_barrel() {
         return format!(
-            "Switch compartment intent to Membrane for native outer-membrane β-barrel translocation (or strip signal peptide 1..={} to {next_start}..={end_pos} for inclusion-body refolding in detergent/liposomes).",
+            "If native outer-membrane β-barrel translocation is intended, consider switching compartment intent to Membrane (or stripping signal peptide 1..={} to {next_start}..={end_pos} for inclusion-body refolding in detergent/liposomes).",
             next_start.saturating_sub(1),
         );
     }
@@ -1396,17 +1396,17 @@ fn build_cytosolic_sp_remediation(
             .is_some_and(|crop| !crop.contains_transmembrane_helix())
     {
         format!(
-            "Strip signal peptide (crop to {next_start}..={end_pos}; downstream transmembrane anchor(s) also require soluble core crop {}..={}) or switch compartment intent to Secreted.",
+            "If cytosolic retention is intended, consider stripping the signal peptide (crop to {next_start}..={end_pos}; downstream transmembrane anchor(s) also suggest soluble core crop {}..={}), or switch compartment intent to Secreted.",
             rec.start_1based(),
             rec.end_1based(),
         )
     } else if chain.tm_helices > 0 {
         format!(
-            "Switch compartment intent to Membrane for native membrane translocation (or strip signal peptide to {next_start}..={end_pos} alongside transmembrane removal if a soluble ectodomain exists)."
+            "Consider switching compartment intent to Membrane for native membrane translocation (or stripping the signal peptide to {next_start}..={end_pos} alongside transmembrane removal if a soluble ectodomain is intended)."
         )
     } else {
         format!(
-            "Strip signal peptide (crop to {next_start}..={end_pos}) or switch compartment intent to Secreted."
+            "If cytosolic retention is intended, consider stripping the signal peptide (crop to {next_start}..={end_pos}); otherwise switch compartment intent to Secreted."
         )
     }
 }
@@ -1430,7 +1430,7 @@ fn format_eukaryotic_in_prokaryotic_diagnostic(
                     "Native {clade} signal peptide {sp_desc} is incompatible with E. coli Sec/Tat periplasmic translocation under Secreted intent (von Heijne 1985, 1990; Rosano & Ceccarelli 2014)."
                 ),
                 format!(
-                    "Replace the native eukaryotic signal peptide {sp_desc} with a prokaryotic periplasmic leader (pelB or OmpA) for E. coli periplasmic export, or switch expression host to 'mammalian' (CHO/HEK293) or 'yeast' (P. pastoris/S. cerevisiae)."
+                    "Consider replacing the native eukaryotic signal peptide {sp_desc} with a prokaryotic periplasmic leader (pelB or OmpA) for E. coli periplasmic export, or switching expression host to 'mammalian' (CHO/HEK293) or 'yeast' (P. pastoris/S. cerevisiae)."
                 ),
             )
         }
@@ -1440,7 +1440,7 @@ fn format_eukaryotic_in_prokaryotic_diagnostic(
                 "Secreted {clade} polypeptide carries {mature_nglyc_count} mature N-{{P}}-[ST]-{{P}} glycosylation sequons under E. coli host; E. coli lacks eukaryotic ER oligosaccharyltransferase (OST) and Golgi glycan maturation, risking misfolding, aggregation, or loss of bioactivity (Baneyx & Mujacic 2004; Rosano & Ceccarelli 2014; Khow & Suntrarachun 2012)."
             ),
             format!(
-                "Switch expression host to 'mammalian' (CHO/HEK293) for native complex N-glycosylation or 'yeast' (P. pastoris/S. cerevisiae) if high-mannose glycans are acceptable; adding a prokaryotic pelB/OmpA leader does NOT supply eukaryotic OST N-glycosylation for the {mature_nglyc_count} mature sequon(s)."
+                "Consider switching expression host to 'mammalian' (CHO/HEK293) for native complex N-glycosylation or 'yeast' (P. pastoris/S. cerevisiae) if high-mannose glycans are acceptable; note that adding a prokaryotic pelB/OmpA leader alone does not supply eukaryotic OST N-glycosylation for the {mature_nglyc_count} mature sequon(s)."
             ),
         ),
         EukaryoticInProkaryoticReason::NativeSignalPeptideAndObligateNGlycosylation => {
@@ -1454,7 +1454,7 @@ fn format_eukaryotic_in_prokaryotic_diagnostic(
                     "Secreted {clade} glycoprotein carries both a native eukaryotic signal peptide {sp_desc} and {mature_nglyc_count} mature N-{{P}}-[ST]-{{P}} glycosylation sequons under E. coli host; E. coli lacks compatible eukaryotic ER Sec61 translocation and eukaryotic ER OST N-glycosylation machinery (von Heijne 1985, 1990; Baneyx & Mujacic 2004; Rosano & Ceccarelli 2014)."
                 ),
                 format!(
-                    "Switch expression host to 'mammalian' (CHO/HEK293) or 'yeast' (P. pastoris/S. cerevisiae); swapping to a bacterial pelB/OmpA leader alone will NOT supply eukaryotic OST N-glycosylation for the {mature_nglyc_count} mature sequon(s)."
+                    "Consider switching expression host to 'mammalian' (CHO/HEK293) or 'yeast' (P. pastoris/S. cerevisiae); note that swapping to a bacterial pelB/OmpA leader alone will not supply eukaryotic OST N-glycosylation for the {mature_nglyc_count} mature sequon(s)."
                 ),
             )
         }
@@ -1500,7 +1500,7 @@ fn emit_host_compatibility_diagnostic(
                     ),
                 )
                 .with_remediation(format!(
-                    "Replace the {leader_label} leader ({s1}..={e1}) with a {requested_label}-compatible secretion leader (e.g., {recommended}), or switch expression host to '{expected_host_wire}'.",
+                    "Consider replacing the {leader_label} leader ({s1}..={e1}) with a {requested_label}-compatible secretion leader (e.g., {recommended}), or switching expression host to '{expected_host_wire}'.",
                     expected_host_wire = expected_host.as_str(),
                 )),
             );
@@ -1984,13 +1984,13 @@ fn append_chain_tm_diagnostics(
             let (rem, action) = if let Some(act) = crop_action {
                 (
                     format!(
-                        "Crop to soluble ectodomain/cytosolic core ({act_s}..={act_e}) or switch compartment intent to Membrane."
+                        "If soluble cytosolic expression is intended, consider cropping to the soluble ectodomain/cytosolic core ({act_s}..={act_e}); otherwise switch compartment intent to Membrane."
                     ),
                     Some(act),
                 )
             } else {
                 (
-                    "Switch compartment intent to Membrane (detergent/nanodisc) or swap to a soluble backup ortholog."
+                    "Consider switching compartment intent to Membrane (detergent/nanodisc) or evaluating a soluble backup ortholog."
                         .to_owned(),
                     Some(DiagnosticAction::SwitchIntent(
                         ConstructCompartmentIntent::Membrane,
@@ -2861,16 +2861,16 @@ fn format_buffer_escape_remediation(
     match (ac, ba) {
         (Some((ac_buf, ac_z)), Some((ba_buf, ba_z))) => {
             format!(
-                "Shift buffer pH away from pI: {ac_buf} (Z = {ac_z:+.1}) or {ba_buf} (Z = {ba_z:+.1}) with >= 150 mM NaCl."
+                "Consider shifting buffer pH away from pI: {ac_buf} (Z = {ac_z:+.1}) or {ba_buf} (Z = {ba_z:+.1}) with >= 150 mM NaCl."
             )
         }
         (Some((esc_buf, esc_z)), None) | (None, Some((esc_buf, esc_z))) => {
             format!(
-                "Shift buffer pH away from pI using {esc_buf} (Z = {esc_z:+.1}) with >= 150 mM NaCl."
+                "Consider shifting buffer pH away from pI using {esc_buf} (Z = {esc_z:+.1}) with >= 150 mM NaCl."
             )
         }
         (None, None) => {
-            "Use high ionic strength (300-500 mM NaCl + 5-10% glycerol) or screen buffer pH away from the isoelectric point to reduce aggregation."
+            "Consider higher ionic strength (300-500 mM NaCl + 5-10% glycerol) or screening buffer pH away from the isoelectric point to reduce aggregation."
                 .to_owned()
         }
     }

@@ -395,7 +395,7 @@ pub(super) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> Ch
         net_charge_ph74: None,
         protein_sol_score: None,
         primary_template: None,
-        status: pvault_core::biophysics::ConstructPreFlightStatus::Pass,
+        status: pvault_core::biophysics::ConstructPreFlightStatus::Unverified,
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),

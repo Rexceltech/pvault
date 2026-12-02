@@ -29,50 +29,136 @@ pub const MAX_ACTIVE_AUDIT_HANDLES: usize = 16;
 pub const MAX_TOTAL_AUDIT_HANDLE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Closed 1-byte session policy gating whether `pvault_evaluate_construct` may register and
-/// resolve `@a_xxxx` drill-down handles (`INV-MCP-AUDIT-HANDLE-ISOLATION-5`).
+/// resolve `@a_*` drill-down handles (`INV-MCP-AUDIT-HANDLE-ISOLATION-5`,
+/// `INV-MCP-STATELESS-CAPABILITY-HANDLE-4`).
 ///
-/// - `Enabled`: permitted on local `stdio` and explicit stateful HTTP (`McpSessionKey::Stateful`).
-/// - `Disabled`: forbidden on HTTP `Ephemeral` and `StatelessDefault` sessions (including
-///   headerless `where="@h_xxxx"` calls) so `@a_xxxx` handles never leak across tenants/sessions.
+/// - `Enabled`: sequential `@a_0001` handles (local `stdio` and explicit stateful HTTP sessions).
+/// - `RandomCapability`: 64-bit CSPRNG `@a_<16-hex>` capability handles stored in the caller's
+///   tenant-scoped `StatelessDefault` HTTP session (rejecting sequential handle probes fail-closed).
+/// - `Disabled`: forbidden (e.g., unknown/ghost explicit session lookup failing closed with `-32602`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AuditHandlePolicy {
     #[default]
     Enabled = 1,
-    Disabled = 2,
+    RandomCapability = 2,
+    Disabled = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<AuditHandlePolicy>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<AuditHandlePolicy>>() == 1);
 
-/// Niche-optimized, stack-allocated identifier for a cached Construct Audit report handle
-/// (serialized on the wire as `"a_0001"` and referenced in URIs as `@a_0001` or `a_0001`).
-#[repr(transparent)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AuditReportHandleId(pub NonZeroU64);
+impl AuditHandlePolicy {
+    /// Returns `true` iff this policy permits registering and resolving audit drill-down handles.
+    #[inline]
+    #[must_use]
+    pub const fn permits_handles(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
 
-const _: () = assert!(core::mem::size_of::<Option<AuditReportHandleId>>() == 8);
+    /// Returns a fixed-width dummy handle matching the serialized wire width of this policy for
+    /// leak-free pre-insert MCP budget probing (`INV-MCP-AUDIT-8K-COMPACT-3`), or `None` when
+    /// `Disabled`.
+    #[inline]
+    #[must_use]
+    pub const fn placeholder_handle(self) -> Option<AuditReportHandleId> {
+        match self {
+            Self::Enabled => Some(AuditReportHandleId::Sequential(
+                match NonZeroU64::new(99_999_999) {
+                    Some(nz) => nz,
+                    None => NonZeroU64::MIN,
+                },
+            )),
+            Self::RandomCapability => Some(AuditReportHandleId::RandomCapability(NonZeroU64::MIN)),
+            Self::Disabled => None,
+        }
+    }
+
+    /// Returns `true` iff `id` is permitted to be resolved under `self`.
+    #[inline]
+    #[must_use]
+    pub const fn allows_read(self, id: AuditReportHandleId) -> bool {
+        match self {
+            Self::Enabled => true,
+            Self::RandomCapability => matches!(id, AuditReportHandleId::RandomCapability(_)),
+            Self::Disabled => false,
+        }
+    }
+}
+
+/// Stack-allocated identifier for a cached Construct Audit report handle supporting both
+/// sequential session handles (`"a_0001"`, 1..=15 decimal digits) and 64-bit CSPRNG capability
+/// handles (`"a_<16-hex>"`, strictly 16 lowercase hex digits) (`AUDIT-KI-12`,
+/// `INV-MCP-STATELESS-CAPABILITY-HANDLE-4`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AuditReportHandleId {
+    /// Sequential session-local handle (`a_0001`).
+    Sequential(NonZeroU64),
+    /// Cryptographically random 64-bit capability handle (`a_<16-hex>`).
+    RandomCapability(NonZeroU64),
+}
+
+const _: () = assert!(core::mem::size_of::<AuditReportHandleId>() == 16);
+const _: () = assert!(core::mem::size_of::<Option<AuditReportHandleId>>() == 16);
 
 impl AuditReportHandleId {
+    /// Constructs a sequential handle (`a_0001`).
     #[inline]
     #[must_use]
     pub const fn new(raw: u64) -> Option<Self> {
         match NonZeroU64::new(raw) {
-            Some(nz) => Some(Self(nz)),
+            Some(nz) => Some(Self::Sequential(nz)),
             None => None,
         }
+    }
+
+    /// Constructs a 64-bit capability handle from an explicit non-zero `u64` (`a_<16-hex>`).
+    #[inline]
+    #[must_use]
+    pub const fn new_random_from_u64(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(nz) => Some(Self::RandomCapability(nz)),
+            None => None,
+        }
+    }
+
+    /// Mints a cryptographically random 64-bit capability handle via `getrandom::fill`, retrying
+    /// up to 8 times if zero is drawn (fails closed to `None` on CSPRNG error).
+    #[must_use]
+    pub fn mint_random() -> Option<Self> {
+        let mut buf = [0u8; 8];
+        for _ in 0..8 {
+            if getrandom::fill(&mut buf).is_err() {
+                return None;
+            }
+            if let Some(nz) = NonZeroU64::new(u64::from_le_bytes(buf)) {
+                return Some(Self::RandomCapability(nz));
+            }
+        }
+        None
     }
 
     #[inline]
     #[must_use]
     pub const fn get(self) -> u64 {
-        self.0.get()
+        match self {
+            Self::Sequential(nz) | Self::RandomCapability(nz) => nz.get(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_random_capability(self) -> bool {
+        matches!(self, Self::RandomCapability(_))
     }
 }
 
 impl fmt::Display for AuditReportHandleId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a_{:04}", self.0.get())
+        match self {
+            Self::Sequential(nz) => write!(f, "a_{:04}", nz.get()),
+            Self::RandomCapability(nz) => write!(f, "a_{:016x}", nz.get()),
+        }
     }
 }
 
@@ -82,13 +168,23 @@ impl FromStr for AuditReportHandleId {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
         let without_at = trimmed.strip_prefix('@').unwrap_or(trimmed);
-        let digits = without_at
+        let body = without_at
             .strip_prefix("a_")
             .ok_or_else(|| anyhow::anyhow!("Invalid AuditReportHandleId format: {s}"))?;
-        let raw: u64 = digits
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid AuditReportHandleId number: {s}"))?;
-        Self::new(raw).ok_or_else(|| anyhow::anyhow!("AuditReportHandleId cannot be zero: {s}"))
+        if body.len() == 16 && body.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let raw = u64::from_str_radix(body, 16)
+                .map_err(|_| anyhow::anyhow!("Invalid hex AuditReportHandleId: {s}"))?;
+            return Self::new_random_from_u64(raw)
+                .ok_or_else(|| anyhow::anyhow!("AuditReportHandleId cannot be zero: {s}"));
+        }
+        if !body.is_empty() && body.len() < 16 && body.bytes().all(|b| b.is_ascii_digit()) {
+            let raw: u64 = body
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid AuditReportHandleId number: {s}"))?;
+            return Self::new(raw)
+                .ok_or_else(|| anyhow::anyhow!("AuditReportHandleId cannot be zero: {s}"));
+        }
+        anyhow::bail!("Invalid AuditReportHandleId format (expected a_0001 or a_<16-hex>): {s}")
     }
 }
 
@@ -197,8 +293,8 @@ impl AuditReportStore {
         }
     }
 
-    /// Inserts a serialized Construct Audit report under a new `@a_xxxx` handle, evicting least
-    /// recently used handles to stay within `(max_handles, max_bytes)`.
+    /// Inserts a serialized Construct Audit report under a new sequential `@a_xxxx` handle,
+    /// evicting least recently used handles to stay within `(max_handles, max_bytes)`.
     ///
     /// Returns `None` gracefully (without evicting existing handles) if the single entry itself
     /// exceeds `max_bytes`.
@@ -210,7 +306,60 @@ impl AuditReportStore {
         status: String,
         raw_json: Arc<str>,
     ) -> Option<AuditReportHandleId> {
-        let handle_id = AuditReportHandleId(self.next_seq);
+        self.insert_with_policy(
+            AuditHandlePolicy::Enabled,
+            vault,
+            cluster_id,
+            chain_count,
+            status,
+            raw_json,
+        )
+    }
+
+    /// Inserts a serialized Construct Audit report according to `policy` (`Sequential` under
+    /// `Enabled`, 64-bit CSPRNG `RandomCapability` under `RandomCapability`, `None` under
+    /// `Disabled`), enforcing `entry_bytes <= max_bytes` strictly BEFORE CSPRNG minting or LRU
+    /// eviction (`INV-MCP-STATELESS-CAPABILITY-HANDLE-4`).
+    pub fn insert_with_policy(
+        &mut self,
+        policy: AuditHandlePolicy,
+        vault: Option<String>,
+        cluster_id: Option<u32>,
+        chain_count: usize,
+        status: String,
+        raw_json: Arc<str>,
+    ) -> Option<AuditReportHandleId> {
+        if !policy.permits_handles() {
+            return None;
+        }
+        let entry_bytes = 128u64
+            .saturating_add(raw_json.len() as u64)
+            .saturating_add(vault.as_deref().map_or(0, str::len) as u64)
+            .saturating_add(status.len() as u64);
+        if entry_bytes > self.max_bytes.as_u64() {
+            return None;
+        }
+
+        let handle_id = match policy {
+            AuditHandlePolicy::Enabled => {
+                let id = AuditReportHandleId::Sequential(self.next_seq);
+                self.next_seq = self.next_seq.saturating_add(1);
+                id
+            }
+            AuditHandlePolicy::RandomCapability => {
+                let mut minted = None;
+                for _ in 0..8 {
+                    let cand = AuditReportHandleId::mint_random()?;
+                    if !self.entries.contains_key(&cand) {
+                        minted = Some(cand);
+                        break;
+                    }
+                }
+                minted?
+            }
+            AuditHandlePolicy::Disabled => return None,
+        };
+
         let entry = StoredAuditReport {
             handle_id,
             vault,
@@ -219,11 +368,6 @@ impl AuditReportStore {
             status,
             raw_json,
         };
-        let entry_bytes = entry.estimated_bytes();
-        if entry_bytes > self.max_bytes.as_u64() {
-            return None;
-        }
-        self.next_seq = self.next_seq.saturating_add(1);
 
         while !self.entries.is_empty()
             && (self.entries.len() >= self.max_handles.get()
@@ -246,7 +390,18 @@ impl AuditReportStore {
     /// Looks up `id` and promotes it to most-recently-used.
     #[must_use]
     pub fn get(&mut self, id: AuditReportHandleId) -> Option<&StoredAuditReport> {
-        if !self.entries.contains_key(&id) {
+        self.get_with_policy(AuditHandlePolicy::Enabled, id)
+    }
+
+    /// Looks up `id` enforcing `policy.allows_read(id)` (rejecting sequential probes on
+    /// `RandomCapability` sessions fail-closed) and promotes hit entries to MRU.
+    #[must_use]
+    pub fn get_with_policy(
+        &mut self,
+        policy: AuditHandlePolicy,
+        id: AuditReportHandleId,
+    ) -> Option<&StoredAuditReport> {
+        if !policy.allows_read(id) || !self.entries.contains_key(&id) {
             return None;
         }
         if let Some(pos) = self.lru_order.iter().position(|&k| k == id) {

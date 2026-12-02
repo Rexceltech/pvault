@@ -1259,8 +1259,8 @@ proptest! {
         prop_assert!(rep.chains[0].epistasis_gating_mode.is_none());
         prop_assert_ne!(
             rep.status,
-            ConstructPreFlightStatus::Pass,
-            "explicit dms_span on unscorable orphan/pinned-mismatch must never return silent PASS"
+            ConstructPreFlightStatus::NoIssuesFound,
+            "explicit dms_span on unscorable orphan/pinned-mismatch must never return NoIssuesFound"
         );
         if explicit_pin {
             prop_assert!(
@@ -1572,8 +1572,8 @@ proptest! {
         prop_assert!(coh.is_empty(), "coherence violations: {coh:?}");
         prop_assert_ne!(
             rep.status,
-            ConstructPreFlightStatus::Pass,
-            "domainless periodic repeat '{}'x{} must not silently PASS",
+            ConstructPreFlightStatus::NoIssuesFound,
+            "domainless periodic repeat '{}'x{} must not return NoIssuesFound",
             unit,
             min_reps
         );

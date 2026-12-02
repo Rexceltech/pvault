@@ -419,7 +419,7 @@ pub(crate) fn emit_classified_cofactor_diagnostics_with_host(
         )
         .with_chain_ids(buckets.substrate.chain_ids.clone())
         .with_remediation(
-            "Assay and co-crystallization reference only; reversible catalytic substrates do NOT require expression-media supplementation.",
+            "Reversible catalytic substrate observed in PDB (pocket protected from mutagenesis); typically omitted from expression media unless intentionally added as a folding/stabilization chaperone.",
         );
         if let Some(post) = buckets.substrate.best_posterior {
             item = item.with_calibrated_evidence(

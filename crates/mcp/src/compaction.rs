@@ -11,13 +11,17 @@ use serde_json::{Map, Value, json};
 /// Hard upper bound on runtime MCP JSON-RPC responses for all standard tools (`< 16,384 B`, `INV-5.1`).
 pub const MAX_MCP_RESPONSE_BYTES: usize = 16_384;
 
-/// Inclusive lossless inline cutoff for `pvault_evaluate_construct` and `pvault://audit/*`
-/// `resources/read` (`<= 24,576 B` / 24 KiB, `INV-MCP-AUDIT-24K-LOSSLESS-4`).
-pub const MAX_MCP_CONSTRUCT_AUDIT_BYTES: usize = 24_576;
+/// Inclusive inline cutoff for `pvault_evaluate_construct` (`<= 8,192 B` / 8 KiB,
+/// `AUDIT-KI-12`, `INV-MCP-AUDIT-8K-COMPACT-3`).
+pub const MAX_MCP_CONSTRUCT_AUDIT_BYTES: usize = 8_192;
 
-/// Strict upper bound on `McpAuditExecutiveSummaryResponse` emitted when a construct audit spills
-/// or `detail == "summary"` (`< 8,192 B` / 8 KiB, `INV-MCP-AUDIT-24K-LOSSLESS-4`).
-pub const MAX_MCP_AUDIT_SUMMARY_BYTES: usize = 8_192;
+/// Inclusive upper bound on `McpAuditExecutiveSummaryResponse` emitted when a construct audit
+/// spills or `detail == "summary"` (`<= 6,144 B` / 6 KiB, `INV-MCP-AUDIT-8K-COMPACT-3`).
+pub const MAX_MCP_AUDIT_SUMMARY_BYTES: usize = 6_144;
+
+/// Inclusive upper bound on paginated `pvault://audit/@*/*` `resources/read` drill-down frames
+/// (`<= 16,383 B`, strictly `< MAX_MCP_RESPONSE_BYTES`, `INV-5.1`).
+pub const MAX_MCP_AUDIT_RESOURCE_BYTES: usize = MAX_MCP_RESPONSE_BYTES - 1;
 
 /// Static schema discovery ceiling for `tools/list` (`16 KiB`, `INV-MCP-SURFACE-8`) so all 8 tools
 /// carry explicit JSON Schema parameter types and self-contained usage descriptions.

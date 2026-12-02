@@ -984,6 +984,17 @@ pub struct ChainViabilityDto {
 }
 
 impl ChainViabilityDto {
+    /// Returns `true` iff this chain is backed by real homology (`matched_accession`) or 3D
+    /// template coverage (`surface_audit` or `Summary`-preserved `primary_template`)
+    /// (`AUDIT-KI-13`, `INV-KI13-HONEST-4STATE-STATUS-1`).
+    #[inline]
+    #[must_use]
+    pub const fn has_verification_coverage(&self) -> bool {
+        self.matched_accession.is_some()
+            || self.surface_audit.is_some()
+            || self.primary_template.is_some()
+    }
+
     /// Projects a sequence-identical homomer copy (`identical_to_chain_id.is_some()`) into a
     /// compact wire stub carrying strictly `{ chain_id, identical_to_chain_id, header, seq_len,
     /// status }` (`INV-AUDIT-HOMOMER-STUB-3`).

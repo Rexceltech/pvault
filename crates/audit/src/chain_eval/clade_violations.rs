@@ -314,7 +314,12 @@ pub(super) fn apply_clade_violation_cap_to_fitness_outcome(
     };
     match FitnessViolationSeverityCap::from_violations(violations) {
         FitnessViolationSeverityCap::UltraconservedError => {
-            summary.effect_class = Some(MutationalEffectClass::Destabilizing);
+            let is_mpnn_only =
+                summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
+            summary.effect_class = Some(MutationalEffectClass::deleterious_for_mpnn(
+                summary.mpnn_3d_delta_e,
+                is_mpnn_only,
+            ));
             *verdict = crate::chain_eval::FitnessVerdict::DeleteriousWarning;
         }
         FitnessViolationSeverityCap::ConservedWarning

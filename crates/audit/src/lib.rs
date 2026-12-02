@@ -2656,7 +2656,7 @@ fn assemble_and_finalize_audit_report(
             .vault_name
             .and_then(VaultLabel::sanitize)
             .map(VaultLabel::into_string),
-        status: ConstructPreFlightStatus::Pass,
+        status: ConstructPreFlightStatus::Unverified,
         error_count: 0,
         warning_count: 0,
         info_count: 0,

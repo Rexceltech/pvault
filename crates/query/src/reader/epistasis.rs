@@ -1621,7 +1621,7 @@ mod tests {
         );
         assert_eq!(
             fitness.effect_class,
-            Some(MutationalEffectClass::Destabilizing)
+            Some(MutationalEffectClass::EvolutionarilyIntolerant)
         );
         Ok(())
     }

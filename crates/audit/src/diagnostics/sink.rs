@@ -168,16 +168,10 @@ const fn merge_preflight_status(
     cur: ConstructPreFlightStatus,
     next: ConstructPreFlightStatus,
 ) -> ConstructPreFlightStatus {
-    match (cur, next) {
-        (ConstructPreFlightStatus::Error, _) | (_, ConstructPreFlightStatus::Error) => {
-            ConstructPreFlightStatus::Error
-        }
-        (ConstructPreFlightStatus::Warning, _) | (_, ConstructPreFlightStatus::Warning) => {
-            ConstructPreFlightStatus::Warning
-        }
-        (ConstructPreFlightStatus::Pass, ConstructPreFlightStatus::Pass) => {
-            ConstructPreFlightStatus::Pass
-        }
+    if (cur as u8) >= (next as u8) {
+        cur
+    } else {
+        next
     }
 }
 
@@ -186,7 +180,7 @@ const fn severity_to_preflight_status(sev: AuditIssueSeverity) -> ConstructPreFl
     match sev {
         AuditIssueSeverity::Error => ConstructPreFlightStatus::Error,
         AuditIssueSeverity::Warning => ConstructPreFlightStatus::Warning,
-        AuditIssueSeverity::Info => ConstructPreFlightStatus::Pass,
+        AuditIssueSeverity::Info => ConstructPreFlightStatus::NoIssuesFound,
     }
 }
 
@@ -195,11 +189,18 @@ const fn severity_to_preflight_status(sev: AuditIssueSeverity) -> ConstructPreFl
 ///
 /// Exposes zero `iter_mut`, `retain`, `as_mut_slice`, or index mutation methods; consumed once at
 /// Stage-5 wire projection via [`Self::into_emissions`].
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DiagnosticSink {
     emissions: Vec<CheckEmission>,
     preflight_status: ConstructPreFlightStatus,
     has_crop_core_action: bool,
+}
+
+impl Default for DiagnosticSink {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DiagnosticSink {
@@ -208,7 +209,7 @@ impl DiagnosticSink {
     pub(crate) const fn new() -> Self {
         Self {
             emissions: Vec::new(),
-            preflight_status: ConstructPreFlightStatus::Pass,
+            preflight_status: ConstructPreFlightStatus::NoIssuesFound,
             has_crop_core_action: false,
         }
     }

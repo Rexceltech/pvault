@@ -27,6 +27,7 @@ pvault-storage.workspace = true
 pvault-query.workspace = true
 pvault-audit.workspace = true
 roaring.workspace = true
+getrandom.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

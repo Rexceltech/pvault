@@ -1568,7 +1568,7 @@ fn build_initial_chain_viability_dto(
         net_charge_ph74: Some(parts.cleavage_profile.expressed_charge_ph74),
         protein_sol_score,
         primary_template: None,
-        status: ConstructPreFlightStatus::Pass,
+        status: ConstructPreFlightStatus::Unverified,
         liability_motifs: liability_motif_strings,
         compartment_hints: std::mem::take(&mut parts.annotations.compartment_hints),
         cofactors: std::mem::take(&mut parts.cofactors),

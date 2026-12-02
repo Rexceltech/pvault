@@ -2,8 +2,10 @@
 //! (`resources/templates/list`), and Bounded Resource Resolution (`resources/read`, `< 4,096 B`,
 //! `INV-5.1` & `INV-MCP-CATALOG-RESOURCES`).
 
-use crate::compaction::MAX_MCP_CONSTRUCT_AUDIT_BYTES;
-use crate::handle_store::{AuditReportHandleId, AuditReportStore, StoredAuditReport};
+use crate::compaction::MAX_MCP_AUDIT_RESOURCE_BYTES;
+use crate::handle_store::{
+    AuditHandlePolicy, AuditReportHandleId, AuditReportStore, StoredAuditReport,
+};
 use serde_json::{Map, Value, json};
 
 /// Execution cost tiers of the 67-field `WHERE` DSL (`INV-DSL-CANONICAL-FIELDS-1`, `Option<WhereDslTier>` is 1 byte).
@@ -229,7 +231,7 @@ pub fn is_audit_resource_uri(raw_uri: &str) -> bool {
 }
 
 const AUDIT_RESOURCE_ENVELOPE_RESERVE_BYTES: usize = 512;
-const DEFAULT_AUDIT_RAW_SLICE_LIMIT: usize = 16_384;
+const DEFAULT_AUDIT_RAW_SLICE_LIMIT: usize = 12_288;
 const DEFAULT_AUDIT_PAGE_LIMIT: usize = 50;
 
 fn parse_query_usize(query: &str, key: &str) -> anyhow::Result<Option<usize>> {
@@ -289,7 +291,7 @@ fn fits_audit_resource_budget(uri: &str, payload_json: &Value) -> anyhow::Result
     let encoded_len = serde_json::to_string(&wrapped)?.len();
     Ok(
         encoded_len.saturating_add(AUDIT_RESOURCE_ENVELOPE_RESERVE_BYTES)
-            <= MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+            <= MAX_MCP_AUDIT_RESOURCE_BYTES,
     )
 }
 
@@ -464,14 +466,14 @@ fn read_audit_chain_view(
     let compact_pointer = json!({
         "handle": stored.handle_id.to_string(),
         "chain_id": chain_id,
-        "truncated_reason": "Single full-detail chain exceeded 24 KiB; use paginated sub-views.",
+        "truncated_reason": "Single full-detail chain exceeded 16 KiB; use paginated sub-views.",
         "header": resolved_chain.get("header").cloned().unwrap_or(Value::Null),
         "status": resolved_chain.get("status").cloned().unwrap_or(Value::Null),
         "issue_count": issues.len(),
         "drilldown_uris": [
             format!("pvault://audit/@{}/issues?chain_id={chain_id}", stored.handle_id),
             format!("pvault://audit/@{}/variants?chain_id={chain_id}", stored.handle_id),
-            format!("pvault://audit/@{}/raw?offset=0&limit=16384", stored.handle_id),
+            format!("pvault://audit/@{}/raw?offset=0&limit=12288", stored.handle_id),
         ]
     });
     wrap_audit_resource_contents(uri, &compact_pointer)
@@ -1061,6 +1063,14 @@ pub fn read_audit_resource_payload(
     store: &mut AuditReportStore,
     raw_uri: &str,
 ) -> anyhow::Result<Value> {
+    read_audit_resource_payload_with_policy(store, AuditHandlePolicy::Enabled, raw_uri)
+}
+
+pub fn read_audit_resource_payload_with_policy(
+    store: &mut AuditReportStore,
+    policy: AuditHandlePolicy,
+    raw_uri: &str,
+) -> anyhow::Result<Value> {
     let uri = raw_uri.trim();
     let Some(rest) = uri.strip_prefix("pvault://audit/") else {
         anyhow::bail!("Invalid audit resource URI '{uri}' (expected prefix 'pvault://audit/')");
@@ -1073,10 +1083,10 @@ pub fn read_audit_resource_payload(
     };
     let handle_id: AuditReportHandleId = raw_handle.parse().map_err(|_| {
         anyhow::anyhow!(
-            "Invalid audit report handle '{raw_handle}' in URI '{uri}' (expected @a_xxxx)"
+            "Invalid audit report handle '{raw_handle}' in URI '{uri}' (expected @a_xxxx or @a_<16-hex>)"
         )
     })?;
-    let stored = store.get(handle_id).cloned().ok_or_else(|| {
+    let stored = store.get_with_policy(policy, handle_id).cloned().ok_or_else(|| {
         anyhow::anyhow!(
             "Unknown or evicted audit report handle '@{handle_id}'; re-run pvault_evaluate_construct or use report_path/download_url"
         )
@@ -1658,7 +1668,7 @@ fn read_workflows_guide() -> Value {
                 "steps": [
                     "Step 1: Call pvault_lookup_accession(query='<uniprot_id>') -> obtain cluster_id and full wild-type sequence.",
                     "Step 2: Call pvault_inspect_cluster(target=<cid>) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
-                    "Step 3 (Batch Mutations): Call pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01=S100R','V02=A42V:K89E','V03=del54-56']) -> scores 1..=128 variants in 1 call via MSA+MPNN ΔE (drill down >24KiB via pvault://audit/@a_xxxx/leaderboard).",
+                    "Step 3 (Batch Mutations): Call pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01=S100R','V02=A42V:K89E','V03=del54-56']) -> scores 1..=128 variants in 1 call via MSA+MPNN ΔE (drill down >8KiB via drill_down['leaderboard']).",
                     "Step 4 (Windowed DMS): Call pvault_evaluate_construct(cluster=<cid>, sequence='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}, include_epistasis=true) -> audit ΔE fitness penalties and rank rescue mutations."
                 ]
             },
@@ -1700,7 +1710,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "state3di_v2": "Held-out CATH-S40 structural-search ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118."
         },
         "interpretation_rules": {
-            "severity": "Info never taints PASS (0 Errors + 0 Warnings = PASS). SKIPPED signals an absent/inapplicable modality.",
+            "status_and_effect": "status: no_issues_found (0 err/warn + homology/3D verified) | unverified (0 err/warn, 0 homology/3D) | warning | error. Info never escalates status; SKIPPED means absent modality. effect_class: destabilizing_3d (3D MPNN<-1) vs evolutionarily_intolerant (MSA-only/functional) | nearly_neutral | beneficial.",
             "intentionally_omitted": "No automated warnings for continuum 3D electrostatics, 3D micro-environment pKa shifts, sequence-only NG/DG/Met-Trp degradation (opt-in @motifs only), or bare KR/RR proteolysis (Furin consensus only on secretory synthetic linkers)."
         }
     })

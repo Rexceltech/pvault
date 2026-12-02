@@ -735,8 +735,8 @@ fn canary_req3_homopolymer_guard_all_intents_and_his_tag_negative_controls() {
             assert_eq!(homo_hits[0].severity, AuditIssueSeverity::Warning);
             assert_ne!(
                 rep.status,
-                ConstructPreFlightStatus::Pass,
-                "{name} ({intent:?}): extreme homopolymer must NOT pass"
+                ConstructPreFlightStatus::NoIssuesFound,
+                "{name} ({intent:?}): extreme homopolymer must not return NoIssuesFound"
             );
             assert!(
                 !rep.checks

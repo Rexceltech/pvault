@@ -354,8 +354,8 @@ pub(crate) enum FitnessVerdict {
     /// Negative `delta_e_total < -1.0` without verified parent-anchored destructive evidence
     /// (natural ortholog conservative drift; lockstep `effect_class == None`, 0 warnings).
     DeleteriousInfo = 1,
-    /// Destabilizing mutational fitness under verified parent anchoring or ultraconserved/buried-core
-    /// defect (`effect_class == Some(MutationalEffectClass::Destabilizing)`); emits
+    /// Deleterious mutational fitness under verified parent anchoring or ultraconserved/buried-core
+    /// defect (`effect_class.is_some_and(MutationalEffectClass::is_deleterious)`); emits
     /// `EVOLUTIONARY_FITNESS_DESTABILIZING` (`Warning`).
     DeleteriousWarning = 2,
 }
@@ -372,8 +372,9 @@ impl FitnessVerdict {
         if !summary.delta_e_total.is_finite() {
             return Self::NeutralOrBeneficial;
         }
-        if summary.effect_class
-            == Some(pvault_core::epistasis::MutationalEffectClass::Destabilizing)
+        if summary
+            .effect_class
+            .is_some_and(pvault_core::epistasis::MutationalEffectClass::is_deleterious)
         {
             Self::DeleteriousWarning
         } else if summary.delta_e_total < -1.0 {

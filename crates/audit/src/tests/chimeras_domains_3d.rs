@@ -1237,6 +1237,8 @@ fn test_coherence_rule38_projected_domains_and_enum_niche() {
         ],
         ..ChainSurfaceAuditDto::default()
     });
+    rep.status = ConstructPreFlightStatus::NoIssuesFound;
+    rep.chains[0].status = ConstructPreFlightStatus::NoIssuesFound;
     assert_coherent(&rep, "valid_composite");
     rep.chains[0]
         .surface_audit
@@ -1419,6 +1421,8 @@ fn test_structural_model_composite_rebase_and_coherence() {
     );
     let mut rep2 = minimal_chain_report(expressed_len);
     rep2.chains[0].surface_audit = Some(surf);
+    rep2.status = ConstructPreFlightStatus::NoIssuesFound;
+    rep2.chains[0].status = ConstructPreFlightStatus::NoIssuesFound;
     assert_coherent(&rep2, "rebased_composite");
 }
 

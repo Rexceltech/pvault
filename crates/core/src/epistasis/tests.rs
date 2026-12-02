@@ -941,7 +941,7 @@ fn test_durbin_hmm_deletions_affine_dampening_and_truncations() {
         );
         assert_eq!(
             fit_t.effect_class,
-            Some(MutationalEffectClass::Destabilizing)
+            Some(MutationalEffectClass::EvolutionarilyIntolerant)
         );
     }
 
@@ -950,7 +950,7 @@ fn test_durbin_hmm_deletions_affine_dampening_and_truncations() {
     assert!(fit_unaligned.delta_e_indep < -50.0);
     assert_eq!(
         fit_unaligned.effect_class,
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::EvolutionarilyIntolerant)
     );
 
     let batch = vec![
@@ -1656,7 +1656,7 @@ fn test_wave3a_two_mode_batch_ranking_auto_and_outliers() {
     );
     assert_eq!(
         lb_m1.entries[2].effect_class,
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::EvolutionarilyIntolerant)
     );
     assert_eq!(
         lb_m1.entries[3].status,
@@ -3557,7 +3557,7 @@ fn rm145_wave2_r1_mpnn_3d_only_terminal_truncation_and_partial_3d_batch_pairwise
     );
     assert_eq!(
         trunc_res.summary.effect_class,
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::Destabilizing3d)
     );
 }
 
@@ -3834,13 +3834,15 @@ fn rw3_batch_kras_panel_msa_and_msa_plus_mpnn_invariants() {
         for worse in ["g12d", "s17n", "k16a", "core_cut_1_60", "untagged_del_met1"] {
             assert!(idr_score > by(worse).composite_score.expect(worse));
         }
-        assert_eq!(
-            by("untagged_del_met1").effect_class,
-            Some(MutationalEffectClass::Destabilizing)
+        assert!(
+            by("untagged_del_met1")
+                .effect_class
+                .is_some_and(MutationalEffectClass::is_deleterious)
         );
-        assert_eq!(
-            by("core_cut_1_60").effect_class,
-            Some(MutationalEffectClass::Destabilizing)
+        assert!(
+            by("core_cut_1_60")
+                .effect_class
+                .is_some_and(MutationalEffectClass::is_deleterious)
         );
     }
 }
@@ -3928,11 +3930,79 @@ fn rw3_batch_kras_divergent_ortholog_fallback_and_mpnn3d_only_parity() {
     assert!(mpnn_idr > -0.45 && mpnn_idr < 0.0);
     assert_eq!(
         by_m("core_cut_1_60").effect_class,
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::Destabilizing3d)
     );
     assert_eq!(
         by_m("untagged_del_met1").effect_class,
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::Destabilizing3d)
+    );
+}
+
+#[test]
+fn audit_ki14_4state_mutational_effect_class_matrix() {
+    // 1. MsaOnly (no 3D confirmation) -> evolutionarily_intolerant (never destabilizing_3d).
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(-3.2, None, false),
+        MutationalEffectClass::EvolutionarilyIntolerant
+    );
+    // 2. Conserved DNA-contact / functional site (e.g. p53 R248Q): strong negative MSA ΔE,
+    //    neutral/mild 3D MPNN (>= -1.0) -> evolutionarily_intolerant.
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(-3.197, Some(-0.2), false),
+        MutationalEffectClass::EvolutionarilyIntolerant
+    );
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(-2.0, Some(-1.0), false),
+        MutationalEffectClass::EvolutionarilyIntolerant
+    );
+    // 3. Buried core unfolding (e.g. p53 R175H / C176F): negative ΔE AND mpnn_3d < -1.0 -> destabilizing_3d.
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(-4.116, Some(-2.4), false),
+        MutationalEffectClass::Destabilizing3d
+    );
+    // 4. Pure Mpnn3dOnly mode -> destabilizing_3d even when raw mpnn_3d_delta_e is None (3D indel).
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(-1.5, None, true),
+        MutationalEffectClass::Destabilizing3d
+    );
+    // 5. Boundary & NaN fail-closed checks.
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(-1.0, Some(-3.0), false),
+        MutationalEffectClass::NearlyNeutral
+    );
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(0.5, Some(0.0), false),
+        MutationalEffectClass::NearlyNeutral
+    );
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(0.51, None, false),
+        MutationalEffectClass::Beneficial
+    );
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(f32::NAN, Some(-5.0), false),
+        MutationalEffectClass::NearlyNeutral
+    );
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(-2.5, Some(f32::NAN), false),
+        MutationalEffectClass::EvolutionarilyIntolerant
+    );
+    // 6. Ordering (.min() preserves worst deleterious class), wire strings, and is_deleterious().
+    assert!(
+        MutationalEffectClass::Destabilizing3d < MutationalEffectClass::EvolutionarilyIntolerant
+    );
+    assert!(MutationalEffectClass::EvolutionarilyIntolerant < MutationalEffectClass::NearlyNeutral);
+    assert!(MutationalEffectClass::NearlyNeutral < MutationalEffectClass::Beneficial);
+    assert!(MutationalEffectClass::Destabilizing3d.is_deleterious());
+    assert!(MutationalEffectClass::EvolutionarilyIntolerant.is_deleterious());
+    assert!(!MutationalEffectClass::NearlyNeutral.is_deleterious());
+    assert!(!MutationalEffectClass::Beneficial.is_deleterious());
+    assert_eq!(
+        MutationalEffectClass::Destabilizing3d.as_str(),
+        "destabilizing_3d"
+    );
+    assert_eq!(
+        MutationalEffectClass::EvolutionarilyIntolerant.as_str(),
+        "evolutionarily_intolerant"
     );
 }
 
@@ -7434,4 +7504,24 @@ fn ki08_five_way_ssot_parity_with_unmodeled_idr_and_wt_ne_centroid() {
         }
     }
     assert_ki08_coupled_double_plddt_attenuation(&table, &fx.centroid, batch_ctx);
+}
+
+#[test]
+fn audit_ki14_serde_wire_strings_match_as_str() {
+    for (variant, expected) in [
+        (MutationalEffectClass::Destabilizing3d, "destabilizing_3d"),
+        (
+            MutationalEffectClass::EvolutionarilyIntolerant,
+            "evolutionarily_intolerant",
+        ),
+        (MutationalEffectClass::NearlyNeutral, "nearly_neutral"),
+        (MutationalEffectClass::Beneficial, "beneficial"),
+    ] {
+        assert_eq!(variant.as_str(), expected);
+        let serialized = serde_json::to_string(&variant).expect("serialize");
+        assert_eq!(serialized, format!("\"{expected}\""));
+        let decoded: MutationalEffectClass =
+            serde_json::from_str(&serialized).expect("deserialize");
+        assert_eq!(decoded, variant);
+    }
 }

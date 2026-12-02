@@ -55,7 +55,7 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
         aliphatic_index: Some(bio.aliphatic_index),
         net_charge_ph74: Some(cleavage_profile.expressed_charge_ph74),
         protein_sol_score: None,
-        status: ConstructPreFlightStatus::Pass,
+        status: ConstructPreFlightStatus::Unverified,
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),
@@ -915,10 +915,25 @@ pub(super) fn empty_crop_dto() -> pvault_core::biophysics::SolubleCoreCropDto {
     }
 }
 
-pub(super) fn make_minimal_report(chains: Vec<ChainViabilityDto>) -> ConstructAuditReportDto {
+pub(super) fn make_minimal_report(mut chains: Vec<ChainViabilityDto>) -> ConstructAuditReportDto {
+    let mut all_verified = !chains.is_empty();
+    for chain in &mut chains {
+        if chain.has_verification_coverage() {
+            if chain.status == ConstructPreFlightStatus::Unverified {
+                chain.status = ConstructPreFlightStatus::NoIssuesFound;
+            }
+        } else {
+            all_verified = false;
+        }
+    }
+    let status = if all_verified {
+        ConstructPreFlightStatus::NoIssuesFound
+    } else {
+        ConstructPreFlightStatus::Unverified
+    };
     ConstructAuditReportDto {
         vault: None,
-        status: ConstructPreFlightStatus::Pass,
+        status,
         error_count: 0,
         warning_count: 0,
         info_count: 0,
@@ -1418,7 +1433,7 @@ pub(super) fn default_stub_chain(header: &str, seq_len: usize) -> ChainViability
         aliphatic_index: None,
         net_charge_ph74: None,
         protein_sol_score: None,
-        status: ConstructPreFlightStatus::Pass,
+        status: ConstructPreFlightStatus::Unverified,
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),

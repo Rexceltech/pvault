@@ -1,12 +1,13 @@
 //! Monomer/Multimer MSA Materialization and Unified Canonical Construct Audit MCP Tools.
 
 use super::construct_wire::{
-    AuditSpillPointers, AuditWireDecision, ConstructAuditWirePayload, MAX_MCP_DNA_INLINE_BYTES,
-    MAX_MCP_EVIDENCE_INLINE_BYTES, McpAuditInlineResponse, build_executive_summary_under_budget,
+    AuditSpillPointers, AuditSummaryReason, ConstructAuditWirePayload, MAX_MCP_DNA_INLINE_BYTES,
+    MAX_MCP_EVIDENCE_INLINE_BYTES, McpAuditInlineResponse, McpAuditInlineTrimConfig,
+    apply_default_mcp_inline_trim, build_executive_summary_under_budget,
     compact_dna_edits_for_inline_budget, compact_dna_report_for_inline_budget,
-    evaluate_inline_or_spill, maybe_register_audit_handle, report_has_evidence_terms,
-    serialize_normalized_audit_json, strip_evidence_terms_for_inline_budget,
-    strip_exact_mass_for_inline_budget, write_atomic_audit_report_file,
+    maybe_register_audit_handle, report_has_evidence_terms, serialize_normalized_audit_json,
+    strip_evidence_terms_for_inline_budget, strip_exact_mass_for_inline_budget,
+    write_atomic_audit_report_file,
 };
 use crate::McpServer;
 use crate::compaction::{MAX_MCP_CONSTRUCT_AUDIT_BYTES, wrap_lossless_tool_call_response};
@@ -70,6 +71,15 @@ struct ResolvedEvaluateTarget<S: VaultStorage> {
     vault_name: String,
     svc: VaultService<S>,
     cluster_pin: pvault_audit::ClusterPin,
+}
+
+#[derive(Copy, Clone)]
+struct AuditDeliverySpec<'a> {
+    resolved_cid: Option<u32>,
+    explicit_output_path: Option<&'a str>,
+    requested_detail: pvault_audit::AuditDetailLevel,
+    trim_cfg: McpAuditInlineTrimConfig,
+    req_id: &'a Value,
 }
 
 const MAX_INLINE_A3M_PREVIEW_BYTES: usize = 4_096;
@@ -463,7 +473,6 @@ impl<S: VaultStorage> McpServer<S> {
 
         let dms_top_k = (explicit_output_path.is_some() && has_dms)
             .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
-
         let audit_query = ConstructAuditQuery {
             fasta_or_seq,
             vault_name: Some(target.vault_name.as_str()),
@@ -493,115 +502,206 @@ impl<S: VaultStorage> McpServer<S> {
             emit_dna: pvault_audit::DnaEmitMode::from_bool(params.emit_dna),
             avoid_enzymes: None,
         };
-        let report = match parsed_chains_opt {
-            Some(parsed) => target.svc.audit_construct_with_parsed_chains(
-                &audit_query,
-                target.cluster_pin,
-                parsed,
-            )?,
-            None => target
-                .svc
-                .audit_construct_with_cluster_pin(&audit_query, target.cluster_pin)?,
-        };
-
+        let report = run_resolved_construct_audit(&target, &audit_query, parsed_chains_opt)?;
         let resolved_cid = infer_mcp_cluster_id(target.cluster_pin.cluster_id(), &report);
         self.finalize_evaluate_construct_delivery(
             report,
-            resolved_cid,
-            explicit_output_path,
-            pvault_audit::AuditDetailLevel::Standard,
-            req_id,
+            AuditDeliverySpec {
+                resolved_cid,
+                explicit_output_path,
+                requested_detail: pvault_audit::AuditDetailLevel::Standard,
+                trim_cfg: McpAuditInlineTrimConfig {
+                    explicit_include_epistasis: params.include_epistasis == Some(true),
+                    compact_batch_or_dms_parent: has_batch || has_dms,
+                },
+                req_id,
+            },
         )
+    }
+
+    fn classify_inline_wire_payload(
+        val: Value,
+        has_dna: bool,
+        has_evidence_terms: bool,
+    ) -> ConstructAuditWirePayload {
+        if has_dna {
+            ConstructAuditWirePayload::InlineDnaBounded(val)
+        } else if has_evidence_terms {
+            ConstructAuditWirePayload::InlineEvidenceTrimmed(val)
+        } else {
+            ConstructAuditWirePayload::Inline(val)
+        }
+    }
+
+    /// Probes the `<= 8,192 B` MCP inline budget on the trimmed inline buffer without mutating
+    /// `AuditReportStore` unless the placeholder probe fits (`INV-MCP-AUDIT-8K-COMPACT-3`).
+    fn try_deliver_trimmed_inline(
+        &mut self,
+        canonical_report: &ConstructAuditReportDto,
+        canonical_raw: &std::sync::Arc<str>,
+        mcp_inline_resp: &mut McpAuditInlineResponse,
+        stripped_parent_details: bool,
+        spec: &AuditDeliverySpec<'_>,
+    ) -> anyhow::Result<Option<ConstructAuditWirePayload>> {
+        if spec.requested_detail == pvault_audit::AuditDetailLevel::Summary {
+            return Ok(None);
+        }
+        let has_dna = mcp_inline_resp.report.dna.is_some();
+        let has_evidence = report_has_evidence_terms(&mcp_inline_resp.report);
+        if !stripped_parent_details {
+            let (inline_val, _) = serialize_normalized_audit_json(mcp_inline_resp)?;
+            if wrap_lossless_tool_call_response(
+                spec.req_id.clone(),
+                inline_val.clone(),
+                MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+            )?
+            .is_some()
+            {
+                return Ok(Some(Self::classify_inline_wire_payload(
+                    inline_val,
+                    has_dna,
+                    has_evidence,
+                )));
+            }
+            return Ok(None);
+        }
+
+        // Batch/DMS parent sub-objects were stripped: NEVER emit without a lossless recovery
+        // handle, and NEVER insert into AuditReportStore unless the handle placeholder fits <= 8 KiB.
+        let Some(placeholder) = self.audit_handle_policy.placeholder_handle() else {
+            return Ok(None);
+        };
+        mcp_inline_resp.report_handle = Some(placeholder);
+        let (probe_val, _) = serialize_normalized_audit_json(mcp_inline_resp)?;
+        let fits_with_handle = wrap_lossless_tool_call_response(
+            spec.req_id.clone(),
+            probe_val,
+            MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        )?
+        .is_some();
+        if !fits_with_handle {
+            mcp_inline_resp.report_handle = None;
+            return Ok(None);
+        }
+        let Some(real_handle) = maybe_register_audit_handle(
+            self.audit_handle_policy,
+            &mut self.audit_handles,
+            canonical_report,
+            spec.resolved_cid,
+            std::sync::Arc::clone(canonical_raw),
+        ) else {
+            mcp_inline_resp.report_handle = None;
+            return Ok(None);
+        };
+        mcp_inline_resp.report_handle = Some(real_handle);
+        let (final_val, _) = serialize_normalized_audit_json(mcp_inline_resp)?;
+        if wrap_lossless_tool_call_response(
+            spec.req_id.clone(),
+            final_val.clone(),
+            MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        )?
+        .is_some()
+        {
+            return Ok(Some(Self::classify_inline_wire_payload(
+                final_val,
+                has_dna,
+                has_evidence,
+            )));
+        }
+        mcp_inline_resp.report_handle = None;
+        Ok(None)
     }
 
     fn finalize_evaluate_construct_delivery(
         &mut self,
         report: pvault_audit::ConstructAuditReportDto,
-        resolved_cid: Option<u32>,
-        explicit_output_path: Option<&str>,
-        requested_detail: pvault_audit::AuditDetailLevel,
-        req_id: &Value,
+        spec: AuditDeliverySpec<'_>,
     ) -> anyhow::Result<ConstructAuditWirePayload> {
-        let has_dna = report.dna.is_some();
-        let has_evidence_terms = report_has_evidence_terms(&report);
-        let mut inline_resp = McpAuditInlineResponse {
-            cluster_id: resolved_cid,
+        // Two-Buffer Lossless Invariant (`INV-MCP-AUDIT-8K-COMPACT-3`):
+        // Buffer 1 (`canonical_resp` -> `canonical_raw`) is 100% untrimmed for explicit output_path,
+        // spill artifacts, and `@a_*` drill-down views.
+        let mut canonical_resp = McpAuditInlineResponse {
+            cluster_id: spec.resolved_cid,
             report_handle: None,
             report_path: None,
             download_url: None,
             report_bytes: None,
             report,
         };
+        let (_, canonical_json_str) = serialize_normalized_audit_json(&canonical_resp)?;
+        let report_bytes = canonical_json_str.len();
+        let canonical_raw: std::sync::Arc<str> = std::sync::Arc::from(canonical_json_str);
 
-        // On local `stdio`, always write explicit `output_path` atomically even if inline fits <= 24 KiB.
+        // On local `stdio`, always write explicit `output_path` atomically with full canonical JSON.
         let mut pre_written_path: Option<String> = None;
-        let mut pre_written_json: Option<std::sync::Arc<str>> = None;
-        if let Some(out_path) = explicit_output_path {
-            let (_, raw_json) = serialize_normalized_audit_json(&inline_resp)?;
-            let written = write_atomic_audit_report_file(Some(out_path), raw_json.as_bytes())?;
-            let n_bytes = raw_json.len();
-            inline_resp.report_path = Some(written.clone());
-            inline_resp.report_bytes = Some(n_bytes);
+        if let Some(out_path) = spec.explicit_output_path {
+            let written = write_atomic_audit_report_file(Some(out_path), canonical_raw.as_bytes())?;
+            canonical_resp.report_path = Some(written.clone());
+            canonical_resp.report_bytes = Some(report_bytes);
             pre_written_path = Some(written);
-            pre_written_json = Some(std::sync::Arc::from(raw_json));
         }
 
-        match evaluate_inline_or_spill(&inline_resp, requested_detail, req_id)? {
-            AuditWireDecision::InlineUntouched(val) => {
-                if has_dna {
-                    Ok(ConstructAuditWirePayload::InlineDnaBounded(val))
-                } else if has_evidence_terms {
-                    Ok(ConstructAuditWirePayload::InlineEvidenceTrimmed(val))
-                } else {
-                    Ok(ConstructAuditWirePayload::Inline(val))
-                }
-            }
-            AuditWireDecision::NeedsSpillAndSummary { reason, raw_json } => {
-                let canonical_raw = pre_written_json.unwrap_or(raw_json);
-                let report_bytes = canonical_raw.len();
-                let (report_path, download_url) = if self.is_remote_http_transport() {
-                    let (_, url) =
-                        self.write_or_sink_artifact(None, canonical_raw.as_bytes().to_vec())?;
-                    (None, url)
-                } else if let Some(existing) = pre_written_path {
-                    (Some(existing), None)
-                } else {
-                    let written = write_atomic_audit_report_file(None, canonical_raw.as_bytes())?;
-                    (Some(written), None)
-                };
-                let report_handle = maybe_register_audit_handle(
-                    self.audit_handle_policy,
-                    &mut self.audit_handles,
-                    &inline_resp.report,
-                    resolved_cid,
-                    canonical_raw,
-                );
-                let spill = AuditSpillPointers {
-                    report_handle,
-                    report_path,
-                    download_url,
-                    report_bytes,
-                };
-                if requested_detail != pvault_audit::AuditDetailLevel::Summary
-                    && let Some(compacted_payload) = try_stage1_and_stage2_inline_compaction(
-                        &inline_resp,
-                        &spill,
-                        has_dna,
-                        req_id,
-                    )?
-                {
-                    return Ok(compacted_payload);
-                }
-                let summary_val = build_executive_summary_under_budget(
-                    &inline_resp.report,
-                    resolved_cid,
-                    reason,
-                    spill,
-                    req_id,
-                )?;
-                Ok(ConstructAuditWirePayload::ExecutiveSummary(summary_val))
-            }
+        // Buffer 2 (`mcp_inline_resp`) receives default MCP inline trimming without touching Buffer 1.
+        let mut mcp_inline_resp = canonical_resp.clone();
+        let stripped_parent_details =
+            apply_default_mcp_inline_trim(&mut mcp_inline_resp.report, spec.trim_cfg);
+        let has_dna = mcp_inline_resp.report.dna.is_some();
+
+        if let Some(inline_payload) = self.try_deliver_trimmed_inline(
+            &canonical_resp.report,
+            &canonical_raw,
+            &mut mcp_inline_resp,
+            stripped_parent_details,
+            &spec,
+        )? {
+            return Ok(inline_payload);
         }
+
+        let reason = if spec.requested_detail == pvault_audit::AuditDetailLevel::Summary {
+            AuditSummaryReason::RequestedSummary
+        } else {
+            AuditSummaryReason::PayloadExceededBudget
+        };
+        let (report_path, download_url) = if self.is_remote_http_transport() {
+            let (_, url) = self.write_or_sink_artifact(None, canonical_raw.as_bytes().to_vec())?;
+            (None, url)
+        } else if let Some(existing) = pre_written_path {
+            (Some(existing), None)
+        } else {
+            let written = write_atomic_audit_report_file(None, canonical_raw.as_bytes())?;
+            (Some(written), None)
+        };
+        let report_handle = maybe_register_audit_handle(
+            self.audit_handle_policy,
+            &mut self.audit_handles,
+            &canonical_resp.report,
+            spec.resolved_cid,
+            canonical_raw,
+        );
+        let spill = AuditSpillPointers {
+            report_handle,
+            report_path,
+            download_url,
+            report_bytes,
+        };
+        if spec.requested_detail != pvault_audit::AuditDetailLevel::Summary
+            && let Some(compacted_payload) = try_stage1_and_stage2_inline_compaction(
+                &mcp_inline_resp,
+                &spill,
+                has_dna,
+                spec.req_id,
+            )?
+        {
+            return Ok(compacted_payload);
+        }
+        let summary_val = build_executive_summary_under_budget(
+            &canonical_resp.report,
+            spec.resolved_cid,
+            reason,
+            spill,
+            spec.req_id,
+        )?;
+        Ok(ConstructAuditWirePayload::ExecutiveSummary(summary_val))
     }
 
     fn resolve_explicit_selector_target(
@@ -825,6 +925,23 @@ impl<S: VaultStorage> McpServer<S> {
                 self.resolve_parent_evaluate_target(spec, raw_parent)
             }
         }
+    }
+}
+
+fn run_resolved_construct_audit<S: VaultStorage>(
+    target: &ResolvedEvaluateTarget<S>,
+    audit_query: &ConstructAuditQuery<'_>,
+    parsed_chains_opt: Option<pvault_audit::TolerantParsedChains>,
+) -> anyhow::Result<ConstructAuditReportDto> {
+    match parsed_chains_opt {
+        Some(parsed) => {
+            target
+                .svc
+                .audit_construct_with_parsed_chains(audit_query, target.cluster_pin, parsed)
+        }
+        None => target
+            .svc
+            .audit_construct_with_cluster_pin(audit_query, target.cluster_pin),
     }
 }
 
@@ -1192,48 +1309,42 @@ mod pass1_batch_tests {
     }
 
     #[test]
-    fn stage1_non_dna_report_between_16k_and_24k_falls_back_to_lossless_inline() {
+    fn stage1_non_dna_report_fits_8k_inline_after_stripping_evidence_terms() {
         use super::{
-            AuditSpillPointers, ConstructAuditWirePayload, MAX_MCP_CONSTRUCT_AUDIT_BYTES,
-            MAX_MCP_EVIDENCE_INLINE_BYTES, try_stage1_and_stage2_inline_compaction,
+            AuditSpillPointers, ConstructAuditWirePayload, MAX_MCP_EVIDENCE_INLINE_BYTES,
+            try_stage1_and_stage2_inline_compaction,
         };
         use crate::compaction::wrap_lossless_tool_call_response;
         use crate::handle_store::AuditReportHandleId;
         use serde_json::json;
 
-        // 30 issues * ~600B message = ~18.5 KiB base payload (in `(16_383 B, 24_576 B]`)
-        // plus 2 evidence terms on each issue so untouched exceeds 24 KiB.
-        let issues: Vec<_> = (0..30)
-            .map(|idx| make_stage_test_issue(idx, 420, true))
+        // 12 issues with 2 evidence terms each (> 8 KiB untouched, <= 8 KiB once Stage-1 strips
+        // evidence_terms while preserving posterior_probability inline).
+        let issues: Vec<_> = (0..12)
+            .map(|idx| make_stage_test_issue(idx, 120, true))
             .collect();
         let inline = make_stage_test_inline(issues, None);
         let handle = AuditReportHandleId::new(1).expect("valid handle");
         let spill = AuditSpillPointers {
             report_handle: Some(handle),
-            report_path: Some("/tmp/example/audit-18k.json".to_owned()),
+            report_path: Some("/tmp/example/audit-8k.json".to_owned()),
             download_url: None,
-            report_bytes: 28_000,
+            report_bytes: 12_000,
         };
 
         let compacted = try_stage1_and_stage2_inline_compaction(&inline, &spill, false, &json!(11))
             .expect("compaction ok");
-        let Some(ConstructAuditWirePayload::Inline(val)) = compacted else {
-            panic!("expected lossless Inline fallback for non-DNA (16_383..=24_576 B] report");
+        let Some(ConstructAuditWirePayload::InlineEvidenceTrimmed(val)) = compacted else {
+            panic!("expected Stage-1 InlineEvidenceTrimmed under 8 KiB budget");
         };
 
-        assert!(
-            wrap_lossless_tool_call_response(json!(11), val.clone(), MAX_MCP_EVIDENCE_INLINE_BYTES)
-                .expect("wrap 16k")
-                .is_none(),
-            "base payload must exceed 16,383 B to prove the 24 KiB fallback path ran"
-        );
         let frame =
-            wrap_lossless_tool_call_response(json!(11), val.clone(), MAX_MCP_CONSTRUCT_AUDIT_BYTES)
-                .expect("wrap 24k")
-                .expect("non-DNA Stage-1 stripped report must fit <= 24,576 B");
-        assert!(frame.len() <= MAX_MCP_CONSTRUCT_AUDIT_BYTES);
+            wrap_lossless_tool_call_response(json!(11), val.clone(), MAX_MCP_EVIDENCE_INLINE_BYTES)
+                .expect("wrap 8k")
+                .expect("non-DNA Stage-1 stripped report must fit <= 8,192 B");
+        assert!(frame.len() <= MAX_MCP_EVIDENCE_INLINE_BYTES);
         let arr = val["issues"].as_array().expect("issues array");
-        assert_eq!(arr.len(), 30);
+        assert_eq!(arr.len(), 12);
         for iss in arr {
             assert_eq!(iss["posterior_probability"], json!(0.94));
             assert!(iss.get("evidence_terms").is_none());
@@ -1241,7 +1352,7 @@ mod pass1_batch_tests {
     }
 
     #[test]
-    fn stage1_chains_into_stage2_dna_compaction_preserving_posterior_under_16k() {
+    fn stage1_chains_into_stage2_dna_compaction_preserving_posterior_under_8k() {
         use super::{
             AuditSpillPointers, ConstructAuditWirePayload, MAX_MCP_DNA_INLINE_BYTES,
             try_stage1_and_stage2_inline_compaction,
@@ -1300,8 +1411,8 @@ mod pass1_batch_tests {
         };
         let frame =
             wrap_lossless_tool_call_response(json!(12), val.clone(), MAX_MCP_DNA_INLINE_BYTES)
-                .expect("wrap 16k")
-                .expect("Stage-1 + Stage-2 DNA report must fit <= 16,383 B");
+                .expect("wrap 8k")
+                .expect("Stage-1 + Stage-2 DNA report must fit <= 8,192 B");
         assert!(frame.len() <= MAX_MCP_DNA_INLINE_BYTES);
         assert_eq!(
             val["dna"]["dna_resource_uri"],
@@ -1333,7 +1444,7 @@ mod pass1_batch_tests {
         use crate::compaction::wrap_lossless_tool_call_response;
         use serde_json::json;
 
-        let issues: Vec<_> = (0..24)
+        let issues: Vec<_> = (0..12)
             .map(|idx| make_stage_test_issue(idx, 40, true))
             .collect();
         let inline = make_stage_test_inline(issues, None);
@@ -1342,7 +1453,7 @@ mod pass1_batch_tests {
             report_handle: None,
             report_path: Some("/tmp/example/audit-disabled-handle.json".to_owned()),
             download_url: None,
-            report_bytes: 20_000,
+            report_bytes: 12_000,
         };
 
         let compacted = try_stage1_and_stage2_inline_compaction(&inline, &spill, false, &json!(13))
@@ -1352,8 +1463,8 @@ mod pass1_batch_tests {
         };
         let frame =
             wrap_lossless_tool_call_response(json!(13), val.clone(), MAX_MCP_EVIDENCE_INLINE_BYTES)
-                .expect("wrap 16k")
-                .expect("Stage-1 disabled-handle report must fit <= 16,383 B");
+                .expect("wrap 8k")
+                .expect("Stage-1 disabled-handle report must fit <= 8,192 B");
         assert!(frame.len() <= MAX_MCP_EVIDENCE_INLINE_BYTES);
         assert!(val.get("report_handle").is_none());
         assert!(!frame.contains("pvault://audit/"));

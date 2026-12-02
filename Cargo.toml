@@ -53,6 +53,7 @@ lz4_flex = "0.14"
 zstd = "0.14"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 crc32c = "0.6"
+getrandom = "0.4"
 tempfile = "3.27"
 rustix = { version = "1.1", default-features = false, features = ["fs", "mm", "process"] }
 proptest = "1.5"

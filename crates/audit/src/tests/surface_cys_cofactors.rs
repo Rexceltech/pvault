@@ -1831,8 +1831,8 @@ fn wave5_info_tier_rollup_and_opt_in_rescue_default() {
     assert_eq!(
         (rep.status, rep.chains[0].status),
         (
-            ConstructPreFlightStatus::Pass,
-            ConstructPreFlightStatus::Pass
+            ConstructPreFlightStatus::NoIssuesFound,
+            ConstructPreFlightStatus::NoIssuesFound
         )
     );
     let diags = rep.all_diagnostics();
@@ -2810,7 +2810,7 @@ fn test_wave_a1_unanchored_delta_e_scoping_impossible_site_and_x_centroid_parity
             .as_ref()
             .expect("fit")
             .effect_class,
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::EvolutionarilyIntolerant)
     );
     assert!(
         rep_imp.chains[0]
@@ -2828,7 +2828,7 @@ fn test_wave_a1_unanchored_delta_e_scoping_impossible_site_and_x_centroid_parity
             .as_ref()
             .expect("fit_x")
             .effect_class,
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::EvolutionarilyIntolerant)
     );
 }
 

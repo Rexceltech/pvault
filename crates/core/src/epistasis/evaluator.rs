@@ -94,32 +94,82 @@ enum DeletionFrameScope {
     FixedReferenceEnvelope(usize, usize),
 }
 
-/// Zero-shot mutational effect classification (`1 byte`, non-zero niche).
+/// Closed 4-state zero-shot mutational effect classification (`1 byte`, non-zero niche,
+/// `AUDIT-KI-14`, `INV-KI14-4STATE-EFFECT-CLASS-2`).
+///
+/// Ordered from most severe to most favorable (`Destabilizing3d < EvolutionarilyIntolerant <
+/// NearlyNeutral < Beneficial`) so `.min()` preserves the worst deleterious classification.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MutationalEffectClass {
-    /// $\Delta E < -1.0$: evolutionary constraint violation / predicted destabilizing.
-    Destabilizing = 1,
+    /// $\Delta E < -1.0$ AND 3D `ProteinMPNN` confirms thermodynamic fold destabilization
+    /// (`mpnn_3d_delta_e < -1.0`, or pure `Mpnn3dOnly` mode with $\Delta E < -1.0$).
+    #[serde(rename = "destabilizing_3d")]
+    Destabilizing3d = 1,
+    /// $\Delta E < -1.0$ driven by evolutionary conservation / MSA constraint without confirmed 3D
+    /// fold unfolding (`MsaOnly`, or `mpnn_3d_delta_e >= -1.0` / `None`, e.g., catalytic/DNA-contact
+    /// residues, gain-of-function mutants, or unmodeled IDR sites).
+    EvolutionarilyIntolerant = 2,
     /// $-1.0 \le \Delta E \le +0.5$: tolerated / nearly neutral polymorphism.
-    NearlyNeutral = 2,
+    NearlyNeutral = 3,
     /// $\Delta E > +0.5$: reversion toward clade consensus / predicted beneficial.
-    Beneficial = 3,
+    Beneficial = 4,
 }
 
+const _: () = assert!(core::mem::size_of::<MutationalEffectClass>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<MutationalEffectClass>>() == 1);
 
 impl MutationalEffectClass {
+    /// Classifies a deleterious variant as [`Self::Destabilizing3d`] when 3D `ProteinMPNN`
+    /// confirms thermodynamic fold destabilization (`mpnn_3d_delta_e < -1.0` or pure `Mpnn3dOnly`),
+    /// otherwise [`Self::EvolutionarilyIntolerant`] (`INV-KI14-4STATE-EFFECT-CLASS-2`).
     #[inline]
     #[must_use]
-    pub fn from_delta_e(delta_e: f32) -> Self {
+    pub fn deleterious_for_mpnn(mpnn_3d_delta_e: Option<f32>, is_mpnn_3d_only: bool) -> Self {
+        if is_mpnn_3d_only || mpnn_3d_delta_e.is_some_and(|m| m < -1.0) {
+            Self::Destabilizing3d
+        } else {
+            Self::EvolutionarilyIntolerant
+        }
+    }
+
+    /// Classifies `delta_e` into the 4-state taxonomy using 3D `ProteinMPNN` confirmation context
+    /// (`INV-KI14-4STATE-EFFECT-CLASS-2`). Non-finite `delta_e` fails closed to [`Self::NearlyNeutral`];
+    /// non-finite `mpnn_3d_delta_e` fails closed to [`Self::EvolutionarilyIntolerant`].
+    #[inline]
+    #[must_use]
+    pub fn from_delta_e_and_mpnn(
+        delta_e: f32,
+        mpnn_3d_delta_e: Option<f32>,
+        is_mpnn_3d_only: bool,
+    ) -> Self {
         if delta_e < -1.0 {
-            Self::Destabilizing
+            Self::deleterious_for_mpnn(mpnn_3d_delta_e, is_mpnn_3d_only)
         } else if delta_e > 0.5 {
             Self::Beneficial
         } else {
             Self::NearlyNeutral
+        }
+    }
+
+    /// Returns `true` iff this class is deleterious (`Destabilizing3d` or `EvolutionarilyIntolerant`).
+    #[inline]
+    #[must_use]
+    pub const fn is_deleterious(self) -> bool {
+        matches!(self, Self::Destabilizing3d | Self::EvolutionarilyIntolerant)
+    }
+
+    /// Returns the canonical lowercase `snake_case` wire string.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Destabilizing3d => "destabilizing_3d",
+            Self::EvolutionarilyIntolerant => "evolutionarily_intolerant",
+            Self::NearlyNeutral => "nearly_neutral",
+            Self::Beneficial => "beneficial",
         }
     }
 }
@@ -3276,7 +3326,7 @@ impl HoistedClusterEpistasisTable {
             delta_e_epistatic,
             delta_e_total,
             effect_class: (pair_id.alignment_denominator() > 0)
-                .then(|| MutationalEffectClass::from_delta_e(delta_e_total)),
+                .then(|| MutationalEffectClass::from_delta_e_and_mpnn(delta_e_total, None, false)),
             reference_accession: None,
             reference_pct_id,
             mpnn_3d_delta_e: None,
@@ -3312,7 +3362,11 @@ impl HoistedClusterEpistasisTable {
             delta_e_indep: scan.delta_e_indep,
             delta_e_epistatic: scan.delta_e_epistatic,
             delta_e_total,
-            effect_class: Some(MutationalEffectClass::from_delta_e(delta_e_total)),
+            effect_class: Some(MutationalEffectClass::from_delta_e_and_mpnn(
+                delta_e_total,
+                None,
+                false,
+            )),
             reference_accession: None,
             reference_pct_id,
             mpnn_3d_delta_e: None,
@@ -6600,7 +6654,11 @@ fn build_parent_anchored_entry(
             (!status.is_outlier()).then_some(delta_mass_da).flatten(),
         );
     };
-    let effect_class = Some(MutationalEffectClass::from_delta_e(composite_score));
+    let effect_class = Some(MutationalEffectClass::from_delta_e_and_mpnn(
+        composite_score,
+        mpnn_3d_delta_e,
+        false,
+    ));
     let site = if diff.mutated_sites > 0 {
         ctx.site_track.and_then(|track| {
             format_bounded_site_context_aligned(
@@ -6699,8 +6757,9 @@ fn build_ranked_batch_entries(
                 };
             }
             let mpnn_3d_delta_e = subtract_finite_mpnn_nats(cand.mpnn_raw_nats, anc_mpnn);
-            let effect_class = (ctx.ranking_mode == BatchRankingMode::ParentAnchored)
-                .then(|| MutationalEffectClass::from_delta_e(comp));
+            let effect_class = (ctx.ranking_mode == BatchRankingMode::ParentAnchored).then(|| {
+                MutationalEffectClass::from_delta_e_and_mpnn(comp, mpnn_3d_delta_e, false)
+            });
             let top_defect = if ctx.ranking_mode == BatchRankingMode::DivergentOrtholog
                 && ctx.auto_anchor_cand_idx == Some(usize::from(cand.construct_idx))
             {

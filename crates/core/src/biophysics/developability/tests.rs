@@ -374,6 +374,38 @@ fn test_wave2_boundary_cap_retarget_unsnappable_and_membrane_sp_cleavage() {
 }
 
 #[test]
+fn audit_ki13_preflight_status_4state_lattice() {
+    assert_eq!(
+        ConstructPreFlightStatus::from_counts_and_verification(0, 0, true),
+        ConstructPreFlightStatus::NoIssuesFound
+    );
+    assert_eq!(
+        ConstructPreFlightStatus::from_counts_and_verification(0, 0, false),
+        ConstructPreFlightStatus::Unverified
+    );
+    assert_eq!(
+        ConstructPreFlightStatus::from_counts_and_verification(0, 1, false),
+        ConstructPreFlightStatus::Warning
+    );
+    assert_eq!(
+        ConstructPreFlightStatus::from_counts_and_verification(1, 0, false),
+        ConstructPreFlightStatus::Error
+    );
+    assert_eq!(
+        ConstructPreFlightStatus::default(),
+        ConstructPreFlightStatus::Unverified
+    );
+    assert!(ConstructPreFlightStatus::Error > ConstructPreFlightStatus::Warning);
+    assert!(ConstructPreFlightStatus::Warning > ConstructPreFlightStatus::Unverified);
+    assert!(ConstructPreFlightStatus::Unverified > ConstructPreFlightStatus::NoIssuesFound);
+    assert_eq!(
+        ConstructPreFlightStatus::NoIssuesFound.as_str(),
+        "no_issues_found"
+    );
+    assert_eq!(ConstructPreFlightStatus::Unverified.as_str(), "unverified");
+}
+
+#[test]
 fn test_wave5_severity_tier_tm_charged_guard_metalloclusters_and_complex_ph() {
     use crate::biophysics::{TopologySpanKind, compute_soluble_core_crop};
 
@@ -383,8 +415,8 @@ fn test_wave5_severity_tier_tm_charged_guard_metalloclusters_and_complex_ph() {
     assert!(ConstructDiagnosticSeverity::Pass > ConstructDiagnosticSeverity::Skipped);
     assert_eq!(ConstructDiagnosticSeverity::Info.as_str(), "info");
     assert_eq!(
-        ConstructPreFlightStatus::from_counts(0, 0),
-        ConstructPreFlightStatus::Pass
+        ConstructPreFlightStatus::from_counts_and_verification(0, 0, true),
+        ConstructPreFlightStatus::NoIssuesFound
     );
 
     // Uncropped Met1 full-length sequence ending in native hydrophobic dyad (-ALVV) passes cap check,

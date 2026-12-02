@@ -1248,6 +1248,7 @@ name = "pvault-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "getrandom",
  "proptest",
  "pvault-3d",
  "pvault-audit",

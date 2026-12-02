@@ -151,7 +151,7 @@ fn canary_r8_04_upstream_and_late_premature_internal_stop_emit_warning() {
         .find(|i| i.code == AuditIssueCode::InternalStopCodon)
         .expect("R8_04 must emit INTERNAL_STOP_CODON warning instead of silently shifting");
     assert_eq!(stop_issue.severity, AuditIssueSeverity::Warning);
-    assert_ne!(report_shift.status, ConstructPreFlightStatus::Pass);
+    assert_ne!(report_shift.status, ConstructPreFlightStatus::NoIssuesFound);
     assert_eq!(
         report_shift.dna.as_ref().expect("dna").chains[0]
             .translation
@@ -320,11 +320,14 @@ fn canary_dna_synthesis_hazard_surfaces_in_issues_and_homomer_status() {
         hazard_issue.affects_chain(2),
         "Homomer copy Chain #2 reusing Chain #1 DNA must be covered by chain_ids"
     );
-    assert_ne!(report.status, ConstructPreFlightStatus::Pass);
-    assert_ne!(report.chains[0].status, ConstructPreFlightStatus::Pass);
+    assert_ne!(report.status, ConstructPreFlightStatus::NoIssuesFound);
+    assert_ne!(
+        report.chains[0].status,
+        ConstructPreFlightStatus::NoIssuesFound
+    );
     assert_ne!(
         report.chains[1].status,
-        ConstructPreFlightStatus::Pass,
+        ConstructPreFlightStatus::NoIssuesFound,
         "Homomer copy Chain #2 status must reflect Warning when Chain #1 DNA has unresolved hazard"
     );
 }

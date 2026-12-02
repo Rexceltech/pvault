@@ -2041,8 +2041,8 @@ fn phase_a_homomer_class_memoization_mask_union_and_input_isolation() {
         report.chains.iter().map(|c| c.status).collect::<Vec<_>>(),
         vec![
             ConstructPreFlightStatus::Warning,
-            ConstructPreFlightStatus::Pass,
-            ConstructPreFlightStatus::Pass
+            ConstructPreFlightStatus::NoIssuesFound,
+            ConstructPreFlightStatus::NoIssuesFound
         ]
     );
     for cid in [2u32, 3u32] {
@@ -3377,15 +3377,19 @@ fn pass2_normalized_wire_conservation_homomer_stubs_and_detail_matrix() {
 #[test]
 fn preflight_status_skipped_diags_and_rm116_variant_panel() {
     assert_eq!(
-        ConstructPreFlightStatus::from_counts(0, 0),
-        ConstructPreFlightStatus::Pass
+        ConstructPreFlightStatus::from_counts_and_verification(0, 0, true),
+        ConstructPreFlightStatus::NoIssuesFound
     );
     assert_eq!(
-        ConstructPreFlightStatus::from_counts(0, 2),
+        ConstructPreFlightStatus::from_counts_and_verification(0, 0, false),
+        ConstructPreFlightStatus::Unverified
+    );
+    assert_eq!(
+        ConstructPreFlightStatus::from_counts_and_verification(0, 2, false),
         ConstructPreFlightStatus::Warning
     );
     assert_eq!(
-        ConstructPreFlightStatus::from_counts(1, 3),
+        ConstructPreFlightStatus::from_counts_and_verification(1, 3, false),
         ConstructPreFlightStatus::Error
     );
 
@@ -4948,7 +4952,16 @@ fn wave3_fitness_verdict_domain_completeness_and_deep_clade_evidence() {
     assert_eq!(
         FitnessVerdict::from_evaluated_summary(&ConstructFitnessSummary {
             delta_e_total: -3.5,
-            effect_class: Some(MutationalEffectClass::Destabilizing),
+            effect_class: Some(MutationalEffectClass::EvolutionarilyIntolerant),
+            ..ConstructFitnessSummary::default()
+        }),
+        FitnessVerdict::DeleteriousWarning
+    );
+    assert_eq!(
+        FitnessVerdict::from_evaluated_summary(&ConstructFitnessSummary {
+            delta_e_total: -3.5,
+            mpnn_3d_delta_e: Some(-2.5),
+            effect_class: Some(MutationalEffectClass::Destabilizing3d),
             ..ConstructFitnessSummary::default()
         }),
         FitnessVerdict::DeleteriousWarning
@@ -5703,7 +5716,7 @@ fn lane1b_req5_compartment_conflict_table() {
         conflict_ok,
         ExpressionHost::Auto,
     );
-    assert_eq!(r_ok.status, ConstructPreFlightStatus::Pass);
+    assert_eq!(r_ok.status, ConstructPreFlightStatus::Unverified);
     assert_coherent(&r_ok, "req5 verified");
 
     let low_asms = vec![mk_shared_pdb(
@@ -6873,7 +6886,7 @@ fn p2_3b_multimer_compartment_conflict_preserves_clean_cytosolic_chain_status() 
     for cid in 1..=15usize {
         assert_eq!(
             rep.chains[cid - 1].status,
-            ConstructPreFlightStatus::Pass,
+            ConstructPreFlightStatus::Unverified,
             "clean cytosolic chain #{cid} must not be marked Error by complex-level MULTIMER_COMPARTMENT_CONFLICT"
         );
     }
@@ -7798,4 +7811,170 @@ fn tier1_direct_wt_parent_audit_without_mutations_or_dms_window() {
     assert!(rep.batch_leaderboard.is_none());
     assert!(rep.dms_window.is_none());
     assert_coherent(&rep, "tier1 direct wt parent audit");
+}
+
+#[test]
+fn audit_ki13_honest_4state_preflight_status_unverified_verified_homomer_and_summary_idempotency() {
+    use crate::fasta_input::recompute_normalized_report_counts_and_sort;
+    use crate::project_report_for_detail;
+
+    // 1. 119-aa gibberish / unaligned orphan with 0 errors and 0 warnings MUST report Unverified.
+    let svc = open_tiny_glassbox_vault();
+    let gibberish_119 = concat!(
+        "MEQDKGTSNPREQDKGTSNPREQDKGTSNPREQDKGTSNPREQDKGTSNP",
+        "REQDKGTSNPREQDKGTSNPREQDKGTSNPREQDKGTSNPREQDKGTSNP",
+        "REQDKGTSNPREQDKGTSN"
+    );
+    assert_eq!(gibberish_119.len(), 119);
+    let rep_gib = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">GIBBERISH_119AA\n{gibberish_119}"
+        )))
+        .expect("gibberish audit");
+    assert_eq!((rep_gib.error_count, rep_gib.warning_count), (0, 0));
+    assert!(rep_gib.chains[0].matched_accession.is_none());
+    assert!(rep_gib.chains[0].surface_audit.is_none());
+    assert_eq!(
+        rep_gib.chains[0].status,
+        ConstructPreFlightStatus::Unverified
+    );
+    assert_eq!(rep_gib.status, ConstructPreFlightStatus::Unverified);
+    assert_coherent(&rep_gib, "ki13 119aa gibberish unverified");
+
+    // 2. Verified chain (homology OR 3D surface_audit) with 0 errors/warnings -> NoIssuesFound;
+    //    homomer stub inherits representative verification; Summary projection stays idempotent
+    //    and coherent under Rule 37.
+    let mut ch_3d_only = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
+    ch_3d_only.chain_id = 1;
+    ch_3d_only.matched_accession = None;
+    ch_3d_only.surface_audit = Some(crate::dto::ChainSurfaceAuditDto {
+        template_accession: Some("2LZM_A".to_owned()),
+        ..crate::dto::ChainSurfaceAuditDto::default()
+    });
+    let mut ch_homomer = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
+    ch_homomer.chain_id = 2;
+    ch_homomer.identical_to_chain_id = Some(1);
+    ch_homomer.matched_accession = None;
+    ch_homomer.surface_audit = None;
+
+    let mut rep_verified = ConstructAuditReportDto {
+        chains: vec![ch_3d_only, ch_homomer],
+        ..ConstructAuditReportDto::default()
+    };
+    recompute_normalized_report_counts_and_sort(&mut rep_verified);
+    assert_eq!(rep_verified.status, ConstructPreFlightStatus::NoIssuesFound);
+    assert_eq!(
+        rep_verified.chains[0].status,
+        ConstructPreFlightStatus::NoIssuesFound
+    );
+    assert_eq!(
+        rep_verified.chains[1].status,
+        ConstructPreFlightStatus::NoIssuesFound
+    );
+    project_report_for_detail(&mut rep_verified, AuditDetailLevel::Summary, false);
+    assert!(rep_verified.chains[0].surface_audit.is_none());
+    assert_eq!(
+        rep_verified.chains[0].primary_template.as_deref(),
+        Some("2LZM_A")
+    );
+    assert_coherent(&rep_verified, "ki13 summary projection 3d-only verified");
+    // Re-projecting Summary must remain idempotent and keep primary_template & NoIssuesFound.
+    project_report_for_detail(&mut rep_verified, AuditDetailLevel::Summary, false);
+    assert_eq!(
+        rep_verified.chains[0].primary_template.as_deref(),
+        Some("2LZM_A")
+    );
+    assert_coherent(&rep_verified, "ki13 summary re-projection idempotent");
+}
+
+#[test]
+fn audit_ki13_mixed_multimer_warning_override_and_empty_rollup() {
+    use crate::fasta_input::recompute_normalized_report_counts_and_sort;
+
+    // 3. Mixed verified + unverified complex with 0 errors/warnings rolls up to Unverified.
+    let mut ch_v = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
+    ch_v.chain_id = 1;
+    ch_v.matched_accession = Some("P00720".to_owned());
+    let mut ch_u = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
+    ch_u.chain_id = 2;
+    ch_u.matched_accession = None;
+    ch_u.surface_audit = None;
+    let mut rep_mixed = ConstructAuditReportDto {
+        chains: vec![ch_v, ch_u],
+        ..ConstructAuditReportDto::default()
+    };
+    seed_cytosolic_buffer_passes(&mut rep_mixed);
+    recompute_normalized_report_counts_and_sort(&mut rep_mixed);
+    assert_eq!(
+        rep_mixed.chains[0].status,
+        ConstructPreFlightStatus::NoIssuesFound
+    );
+    assert_eq!(
+        rep_mixed.chains[1].status,
+        ConstructPreFlightStatus::Unverified
+    );
+    assert_eq!(rep_mixed.status, ConstructPreFlightStatus::Unverified);
+    assert_coherent(&rep_mixed, "ki13 mixed verified+unverified rollup");
+
+    // 4. Warning overrides Unverified; Error overrides Warning.
+    rep_mixed.issues.push(AuditIssueDto::for_chain(
+        2,
+        AuditIssueSeverity::Warning,
+        ConstructDiagnosticCategory::TopologyAndIntent,
+        None,
+        AuditIssueCode::TooShortPeptide,
+        "short unverified fragment".to_owned(),
+    ));
+    recompute_normalized_report_counts_and_sort(&mut rep_mixed);
+    assert_eq!(
+        rep_mixed.chains[1].status,
+        ConstructPreFlightStatus::Warning
+    );
+    assert_eq!(rep_mixed.status, ConstructPreFlightStatus::Warning);
+    assert_coherent(&rep_mixed, "ki13 warning overrides unverified");
+
+    // 5. 0-chain report with 0 issues fails closed to Unverified.
+    let mut rep_empty = ConstructAuditReportDto::default();
+    recompute_normalized_report_counts_and_sort(&mut rep_empty);
+    assert_eq!(rep_empty.status, ConstructPreFlightStatus::Unverified);
+    assert_coherent(&rep_empty, "ki13 0-chain unverified");
+}
+
+#[test]
+fn diagnostics_tone_pass_zero_all_caps_imperatives() {
+    let diag_sources = [
+        (
+            "surface_and_evolution.rs",
+            include_str!("../diagnostics/surface_and_evolution.rs"),
+        ),
+        (
+            "one_d_and_topology.rs",
+            include_str!("../diagnostics/one_d_and_topology.rs"),
+        ),
+        ("multimer.rs", include_str!("../diagnostics/multimer.rs")),
+        (
+            "complex_buffer.rs",
+            include_str!("../diagnostics/complex_buffer.rs"),
+        ),
+        ("dna.rs", include_str!("../diagnostics/dna.rs")),
+        (
+            "input_and_suite.rs",
+            include_str!("../diagnostics/input_and_suite.rs"),
+        ),
+    ];
+    for (file, src) in diag_sources {
+        for (line_idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for forbidden in ["do NOT", "DO NOT", "does NOT", "will NOT"] {
+                assert!(
+                    !line.contains(forbidden),
+                    "Dogmatic ALL-CAPS imperative '{forbidden}' found in diagnostics/{file}:{}: {trimmed}",
+                    line_idx + 1
+                );
+            }
+        }
+    }
 }

@@ -2373,12 +2373,20 @@ impl MultiDomainFitnessAccumulator {
             win_fit.fitness_source,
         );
         if (win_fit.mutated_positions > 0
-            || win_fit.effect_class == Some(MutationalEffectClass::Destabilizing))
+            || win_fit
+                .effect_class
+                .is_some_and(MutationalEffectClass::is_deleterious))
             && let Some(ec) = win_fit.effect_class
         {
             self.worst_mutated_tier = Some(self.worst_mutated_tier.map_or(ec, |prev| prev.min(ec)));
         }
-        let global_tier = MutationalEffectClass::from_delta_e(self.summary.delta_e_total);
+        let is_mpnn_only =
+            self.summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
+        let global_tier = MutationalEffectClass::from_delta_e_and_mpnn(
+            self.summary.delta_e_total,
+            self.summary.mpnn_3d_delta_e,
+            is_mpnn_only,
+        );
         self.summary.effect_class = Some(
             self.worst_mutated_tier
                 .map_or(global_tier, |worst| global_tier.min(worst)),
@@ -2618,7 +2626,9 @@ pub(crate) fn build_multidomain_fitness_outcome(
     summary.unscored_out_of_domain_positions.clear();
     apply_fitness_effect_class_lockstep(&mut summary, inp.unanchored_guard, false);
     if !inp.unanchored_guard.anchoring.is_explicit()
-        && summary.effect_class != Some(MutationalEffectClass::Destabilizing)
+        && !summary
+            .effect_class
+            .is_some_and(MutationalEffectClass::is_deleterious)
     {
         FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
             aligned_pct_id: inp.aligned_pct_id,
@@ -2782,14 +2792,18 @@ fn apply_fitness_effect_class_lockstep(
     guard: FitnessUnanchoredGuard,
     has_radical_buried_core: bool,
 ) {
+    let is_mpnn_only =
+        fit.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
+    let deleterious =
+        MutationalEffectClass::deleterious_for_mpnn(fit.mpnn_3d_delta_e, is_mpnn_only);
     if guard.violation_cap == FitnessViolationSeverityCap::UltraconservedError
         || guard.has_unanchored_ultraconserved_deletion
         || guard.has_unanchored_impossible_site
     {
-        fit.effect_class = Some(MutationalEffectClass::Destabilizing);
+        fit.effect_class = Some(deleterious);
     } else if !guard.anchoring.is_explicit() {
         fit.effect_class = if fit.delta_e_total < -1.0 && has_radical_buried_core {
-            Some(MutationalEffectClass::Destabilizing)
+            Some(deleterious)
         } else {
             None
         };
@@ -3086,7 +3100,11 @@ fn evaluate_and_finalize_non_exact_single_fitness(
         ..inp.unanchored_guard
     };
     apply_fitness_effect_class_lockstep(&mut fit, effective_guard, has_radical_core);
-    if !explicit_cluster && fit.effect_class != Some(MutationalEffectClass::Destabilizing) {
+    if !explicit_cluster
+        && !fit
+            .effect_class
+            .is_some_and(MutationalEffectClass::is_deleterious)
+    {
         return FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
             aligned_pct_id: pref.effective_pct_id,
             reference: pref.anchor,

@@ -490,7 +490,7 @@ fn wave3b_ultraconserved_internal_deletion_promotes_effect_class_in_both_modes()
         let out = build_multidomain_fitness_outcome(mk_input(mode, true, 100, neutral_acc.clone()));
         assert_eq!(
             out.scored().and_then(|f| f.effect_class),
-            Some(MutationalEffectClass::Destabilizing)
+            Some(MutationalEffectClass::EvolutionarilyIntolerant)
         );
     }
     let zero_mature = build_multidomain_fitness_outcome(mk_input(
@@ -1170,7 +1170,7 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
             mutated_positions: 2,
             delta_e_indep: -5.4,
             delta_e_total: -5.4,
-            effect_class: Some(MutationalEffectClass::Destabilizing),
+            effect_class: Some(MutationalEffectClass::Destabilizing3d),
             reference_accession: Some("6L27_A".to_owned()),
             reference_pct_id: 97.8,
             mpnn_3d_delta_e: Some(-5.4),
@@ -1282,7 +1282,7 @@ fn pr3_req1_mpnn_3d_only_explicit_parent_cropped_wt_and_mut_prose() {
     assert_eq!(fake_destab.reference_accession.as_deref(), Some("P01116"));
     assert_eq!(fake_destab.fitness_source, Some(FitnessSource::Mpnn3dOnly));
     fake_destab.delta_e_total = -4.2;
-    fake_destab.effect_class = Some(MutationalEffectClass::Destabilizing);
+    fake_destab.effect_class = Some(MutationalEffectClass::Destabilizing3d);
     let destab_out = FitnessEvalOutcome::scored_from_summary_with_anchor(
         fake_destab,
         ReferenceAnchor::ExplicitParent {
@@ -1950,7 +1950,7 @@ fn rw12_secreted_precursor_scored_span_decoupled_from_sp_and_crop_non_inflating(
         ConstructFitnessSummary {
             mutated_positions: 1,
             delta_e_total: -2.5,
-            effect_class: Some(MutationalEffectClass::Destabilizing),
+            effect_class: Some(MutationalEffectClass::EvolutionarilyIntolerant),
             fitness_scope: Some(FitnessScope::DomainScoped {
                 scored_span: cspan(22, 86),
                 cargo_coverage_pct: 54.2,
@@ -2229,7 +2229,7 @@ fn rw20_multidomain_secondary_violation_stamps_domain_attribution_and_rule38_bou
         mutated_positions: 3,
         delta_e_indep: -2.4,
         delta_e_total: -2.4,
-        effect_class: Some(MutationalEffectClass::Destabilizing),
+        effect_class: Some(MutationalEffectClass::EvolutionarilyIntolerant),
         fitness_scope: Some(FitnessScope::DomainScoped {
             scored_span: cspan(94, 292),
             cargo_coverage_pct: 60.8,
@@ -2762,7 +2762,7 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics() {
             mutated_positions: 1,
             delta_e_indep: -4.5,
             delta_e_total: -4.5,
-            effect_class: Some(MutationalEffectClass::Destabilizing),
+            effect_class: Some(MutationalEffectClass::Destabilizing3d),
             reference_accession: Some("1ABC_A".to_owned()),
             reference_pct_id: 97.5,
             mpnn_3d_delta_e: Some(-3.12),
@@ -2906,7 +2906,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
     assert!(trunc_sum.delta_e_total < -1.0);
     assert_eq!(
         trunc_sum.effect_class,
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::Destabilizing3d)
     );
 }
 
@@ -3851,7 +3851,7 @@ fn test_lazy_plmdca_audit_triggers_and_multidomain_domain2_knockout() {
     let fit_ko = rep_ko.chains[0].construct_fitness.as_ref().expect("ko fit");
     assert_eq!(
         (fit_ko.mutated_positions, fit_ko.effect_class),
-        (1, Some(MutationalEffectClass::Destabilizing))
+        (1, Some(MutationalEffectClass::EvolutionarilyIntolerant))
     );
 
     let chimera = format!(
@@ -3866,7 +3866,7 @@ fn test_lazy_plmdca_audit_triggers_and_multidomain_domain2_knockout() {
     assert!(fit_multi.mutated_positions >= 1);
     assert_eq!(
         fit_multi.effect_class,
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::EvolutionarilyIntolerant)
     );
     assert!(rep_multi.has_issue_code(AuditIssueCode::EvolutionaryFitnessDestabilizing));
 }
@@ -4591,7 +4591,7 @@ fn wave4a_req1_band1_parent_anchor_destabilizing_verdict_and_zero_wt_fp() {
     let fit_dest = ch_dest.construct_fitness.as_ref().expect("dest fit");
     assert_eq!(
         (fit_dest.mutated_positions, fit_dest.effect_class),
-        (2, Some(MutationalEffectClass::Destabilizing))
+        (2, Some(MutationalEffectClass::EvolutionarilyIntolerant))
     );
     assert!(fit_dest.reference_pct_id >= 97.5 && fit_dest.delta_e_total < -1.0);
     let d_dest = rep_dest.all_diagnostics();
@@ -4602,7 +4602,7 @@ fn wave4a_req1_band1_parent_anchor_destabilizing_verdict_and_zero_wt_fp() {
         "dest",
     );
     assert_no_code_str(&d_dest, "CLADE_CONSERVATION_PASS", "dest");
-    assert_ne!(ch_dest.status, ConstructPreFlightStatus::Pass);
+    assert_ne!(ch_dest.status, ConstructPreFlightStatus::NoIssuesFound);
 }
 
 #[test]
@@ -6170,7 +6170,7 @@ fn lane1a_6b_unanchored_ortholog_sabotage_escalation() {
             .construct_fitness
             .as_ref()
             .and_then(|f| f.effect_class),
-        Some(MutationalEffectClass::Destabilizing)
+        Some(MutationalEffectClass::EvolutionarilyIntolerant)
     );
     assert_has_code_sev(
         &rep_sab.all_diagnostics(),
