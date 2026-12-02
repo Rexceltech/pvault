@@ -481,6 +481,25 @@ pub fn chain_has_cross_species_assembly1_partner(
     false
 }
 
+/// Canonical 6-tier structural authority equivalence class strictly preceding
+/// `assembly_partner_species_class` inside [`TemplateRankKey`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
+/// `INV-PR1-TEMPLATE-AUTHORITY-1`).
+///
+/// Shared as the single source of truth across Phase-A [`TemplateRankKey`], Phase-B
+/// `MonomerNoveltyHitRankKey`, Stage-5 `MonomerNoveltyRank`, and Phase-C
+/// `reconcile_solved_primary_template`, guaranteeing that standalone-vs-fusion (`P0-3a`),
+/// bidirectional completeness (`P1-4`), resolution accuracy, and physiological organic holo
+/// precedence are preserved identically ahead of cross-species partner deprioritization.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PreSpeciesAuthorityTier {
+    pub identity_tier: TemplateIdentityTier,
+    pub coverage_tier: TemplateCoverageTier,
+    pub target_completeness_tier: TargetCompletenessTier,
+    pub bidirectional_complete_tier: BidirectionalCompleteTier,
+    pub accuracy_tier: StructuralAccuracyTier,
+    pub not_physiological_organic_holo: bool,
+}
+
 /// Deterministic, dimensionally homogeneous lexicographic priority key for 3D structural template
 /// selection across `.p3d` join resolution, construct audits, and Stage-5 structural fallback
 /// (`INV-3D-TEMPLATE-TIER-RANK-1`, `P0-3a`, `P1-4`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
@@ -535,6 +554,21 @@ pub struct TemplateRankKey {
 }
 
 impl TemplateRankKey {
+    /// Extracts the canonical 6-tier pre-species structural authority tuple strictly preceding
+    /// `assembly_partner_species_class` (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+    #[inline]
+    #[must_use]
+    pub const fn pre_species_authority_tier(self) -> PreSpeciesAuthorityTier {
+        PreSpeciesAuthorityTier {
+            identity_tier: self.identity_tier,
+            coverage_tier: self.coverage_tier,
+            target_completeness_tier: self.target_completeness_tier,
+            bidirectional_complete_tier: self.bidirectional_complete_tier,
+            accuracy_tier: self.accuracy_tier,
+            not_physiological_organic_holo: self.not_physiological_organic_holo,
+        }
+    }
+
     /// Constructs a zero-copy `TemplateRankKey` directly from `P3dPinnedIndexView::soa_3d()` in $O(1)$.
     #[inline]
     #[must_use]

@@ -7003,14 +7003,73 @@ fn w3b_tenant_filter_excluding_centroid_blocks_preemption_and_accession_leak() {
     assert!(rep_c.chains[0].construct_fitness.is_none());
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Ki11aFixtureProfile {
+    ApoMonomerVsCrossSpecies,
+    StandaloneCrossSpeciesVsFusionMonomer,
+    HoloCrossSpeciesVsApoMonomer,
+}
+
+struct Ki11aChainSpec {
+    acc: &'static str,
+    tax: u32,
+    res_h: u16,
+    total_chains: u16,
+    eid: Option<u32>,
+    use_fusion: bool,
+    cofs: Vec<pvault_core::types::CofactorCode>,
+}
+
+fn ki11a_profile_chain_specs(profile: Ki11aFixtureProfile, eid_cross: u32) -> Vec<Ki11aChainSpec> {
+    use pvault_core::types::CofactorCode;
+    let spec = |acc, tax, res_h, total_chains, eid, use_fusion, cofs| Ki11aChainSpec {
+        acc,
+        tax,
+        res_h,
+        total_chains,
+        eid,
+        use_fusion,
+        cofs,
+    };
+    match profile {
+        Ki11aFixtureProfile::ApoMonomerVsCrossSpecies => vec![
+            spec("9Q0C_A", 562, 178, 2, Some(eid_cross), false, Vec::new()),
+            spec("9Q0C_B", 1901, 178, 2, Some(eid_cross), false, Vec::new()),
+            spec("1XPB_A", 562, 190, 1, None, false, Vec::new()),
+            spec("3LOW_A", 562, 350, 1, None, false, Vec::new()),
+        ],
+        Ki11aFixtureProfile::StandaloneCrossSpeciesVsFusionMonomer => vec![
+            spec("9Q0C_A", 562, 178, 2, Some(eid_cross), false, Vec::new()),
+            spec("9Q0C_B", 1901, 178, 2, Some(eid_cross), false, Vec::new()),
+            spec("4FUS_A", 562, 185, 1, None, true, Vec::new()),
+        ],
+        Ki11aFixtureProfile::HoloCrossSpeciesVsApoMonomer => vec![
+            spec(
+                "5HOL_A",
+                562,
+                185,
+                2,
+                Some(eid_cross),
+                false,
+                vec![CofactorCode::from_ascii_const(b"NAD")],
+            ),
+            spec("5HOL_B", 1901, 185, 2, Some(eid_cross), false, Vec::new()),
+            spec("1XPB_A", 562, 190, 1, None, false, Vec::new()),
+        ],
+    }
+}
+
 fn build_ki11a_lockstep_vault(
     dir: &std::path::Path,
     tem1_seq: &str,
+    profile: Ki11aFixtureProfile,
 ) -> (
     Vec<Residue>,
     Arc<pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>>,
     TestVaultHandle,
 ) {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
     use pvault_core::types::{
         ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
         CHAIN_ASM_FLAG_IN_ASSEMBLY1, ExperimentalResolution, RawAssemblyOp, RawChainAssemblyMeta,
@@ -7021,17 +7080,25 @@ fn build_ki11a_lockstep_vault(
     };
 
     let seq = parse_res(tem1_seq);
-    let torsions = vec![
+    let mk_frame = |s: &[Residue]| {
+        let torsions = vec![
+            (
+                -57.0_f32.to_radians(),
+                -47.0_f32.to_radians(),
+                core::f32::consts::PI,
+            );
+            s.len()
+        ];
+        let atoms = synthesize_ideal_backbone(s, &torsions);
         (
-            -57.0_f32.to_radians(),
-            -47.0_f32.to_radians(),
-            core::f32::consts::PI,
-        );
-        seq.len()
-    ];
-    let atoms = synthesize_ideal_backbone(&seq, &torsions);
-    let state0 = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None).expect("frame");
-    let states_3di = extract_3di_sequence(&atoms);
+            AnchoredTorsionFrame::from_cartesian(s, &atoms, None).expect("frame"),
+            extract_3di_sequence(&atoms),
+        )
+    };
+    let (state0, states_3di) = mk_frame(&seq);
+    let mut fusion_seq = seq.clone();
+    fusion_seq.extend(std::iter::repeat_n(Residue::A, 220));
+    let (fusion_state0, fusion_3di) = mk_frame(&fusion_seq);
 
     let p3d_path = dir.join("ki11a_lockstep.p3d");
     let mk_op = |source_chain_id: u32, tx: f32, label: &str| RawAssemblyOp {
@@ -7048,29 +7115,29 @@ fn build_ki11a_lockstep_vault(
         .register_assembly_entry(&[mk_op(0, 0.0, "A"), mk_op(1, 5.5, "B")])
         .expect("eid");
     let asm_flags = CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1;
-    for (acc, tax, res_h, total_chains, eid_opt) in [
-        ("9Q0C_A", 562u32, 178u16, 2u16, Some(eid_cross)),
-        ("9Q0C_B", 1901, 178, 2, Some(eid_cross)),
-        ("1XPB_A", 562, 190, 1, None),
-        ("3LOW_A", 562, 350, 1, None),
-    ] {
+    for s in ki11a_profile_chain_specs(profile, eid_cross) {
+        let (c_seq, c_state0, c_3di) = if s.use_fusion {
+            (&fusion_seq, &fusion_state0, &fusion_3di)
+        } else {
+            (&seq, &state0, &states_3di)
+        };
         let mut prep = StructureVaultWriter::prepare_chain_input_with_license(
             P3dChainInput {
-                accession: acc.to_owned(),
+                accession: s.acc.to_owned(),
                 secondary_accession: Some("P62593".to_owned()),
-                description: acc.to_owned(),
-                tax_id: TaxId::new(tax),
-                residues: seq.clone(),
-                span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len()).expect("len"))
+                description: s.acc.to_owned(),
+                tax_id: TaxId::new(s.tax),
+                residues: c_seq.clone(),
+                span: CanonicalSpan0::from_raw(0, u16::try_from(c_seq.len()).expect("len"))
                     .expect("span"),
-                resolution: ExperimentalResolution::from_hundredths(res_h),
+                resolution: ExperimentalResolution::from_hundredths(s.res_h),
                 source: StructureSource::WwPdb,
                 col0_quality_q: 36,
                 col1_worst_quality_q: 44,
-                states_3di: states_3di.clone(),
-                state0_frame: state0.clone(),
+                states_3di: c_3di.clone(),
+                state0_frame: c_state0.clone(),
                 variants: Vec::new(),
-                bound_cofactors: Vec::new(),
+                bound_cofactors: s.cofs,
                 cofactor_contact_positions: Vec::new(),
             },
             None,
@@ -7078,11 +7145,11 @@ fn build_ki11a_lockstep_vault(
         .expect("prep");
         prep.common.assembly_meta = RawChainAssemblyMeta {
             assembly1_homomer_copies: 1,
-            assembly1_total_chains: total_chains,
+            assembly1_total_chains: s.total_chains,
             flags: asm_flags,
             reserved: [0; 3],
         };
-        if let Some(eid) = eid_opt {
+        if let Some(eid) = s.eid {
             prep.common.assembly_entry_id = eid;
         }
         pw.add_prepared_chain(prep).expect("add");
@@ -7092,7 +7159,6 @@ fn build_ki11a_lockstep_vault(
         StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open"))
             .expect("p3d"),
     );
-
     let sto = make_deep_cluster_sto("TEM1_FAM", "P62593", tem1_seq, &[]);
     let mut h = crate::tests::fixtures::TestVaultBuilder::new()
         .stockholm(&sto)
@@ -7108,7 +7174,11 @@ fn ki11a_monomer_phase_a_stage5_phase_c_lockstep_prefers_monomer_over_cross_spec
         "AGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGP"
     );
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (seq, p3d_reader, h) = build_ki11a_lockstep_vault(tmp.path(), TEM1_LIKE);
+    let (seq, p3d_reader, h) = build_ki11a_lockstep_vault(
+        tmp.path(),
+        TEM1_LIKE,
+        Ki11aFixtureProfile::ApoMonomerVsCrossSpecies,
+    );
     let svc = &h.service;
 
     let hits = vec![
@@ -7201,6 +7271,19 @@ fn ki11a_monomer_phase_a_stage5_phase_c_lockstep_prefers_monomer_over_cross_spec
     );
 }
 
+fn rank_monomer_hits_prefer_clean(
+    hits: &[P3dStructuralSearchHitDto],
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+) -> Vec<usize> {
+    crate::multimer::rank_monomer_pdb_novelty_hit_indices(
+        hits,
+        Some(p3d),
+        None,
+        pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+        false,
+    )
+}
+
 #[test]
 fn ki11a_stage5_monomer_novelty_rank_preserves_identity_coverage_and_resolution_tiers() {
     const TEM1_LIKE: &str = concat!(
@@ -7208,36 +7291,26 @@ fn ki11a_stage5_monomer_novelty_rank_preserves_identity_coverage_and_resolution_
         "AGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGP"
     );
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (_seq, p3d_reader, h) = build_ki11a_lockstep_vault(tmp.path(), TEM1_LIKE);
+    let (_seq, p3d_reader, h) = build_ki11a_lockstep_vault(
+        tmp.path(),
+        TEM1_LIKE,
+        Ki11aFixtureProfile::ApoMonomerVsCrossSpecies,
+    );
     let svc = &h.service;
-    let pref =
-        pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer;
 
-    // 1. Identity-tier dominance: 90% ID / 95% cov / 1.80 A cross-species beats 75% ID / 95% cov monomer
-    //    AND preserves `AlreadySolved` classification in Stage-5 novelty.
+    // 1. Identity-tier dominance: 90% ID cross-species beats 75% ID monomer & preserves AlreadySolved.
     let id_hits = vec![
         stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (75, 95), (1, 114), 120),
         stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (90, 95), (1, 114), 120),
     ];
     assert_eq!(
-        crate::multimer::rank_monomer_pdb_novelty_hit_indices(
-            &id_hits,
-            Some(p3d_reader.as_ref()),
-            None,
-            pref,
-            false,
-        ),
-        vec![1, 0],
-        "90% ID cross-species crystal must outrank 75% ID monomer"
+        rank_monomer_hits_prefer_clean(&id_hits, &p3d_reader),
+        vec![1, 0]
     );
     let mut id_csr = ChainStructuralHitCsr::with_chain_capacity(1);
     id_csr.push_chain_hits(id_hits);
     let id_rep = run_core_audit_with_hits(svc, &format!(">TEM1\n{TEM1_LIKE}\n"), &id_csr);
-    assert_eq!(
-        id_rep.novelty_status,
-        ConstructNoveltyStatus::AlreadySolved,
-        "90% ID / 95% cov cross-species crystal must preserve AlreadySolved (never downgrade to HomologComplexKnown)"
-    );
+    assert_eq!(id_rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
     assert_eq!(
         id_rep
             .shared_pdb_assemblies
@@ -7246,72 +7319,121 @@ fn ki11a_stage5_monomer_novelty_rank_preserves_identity_coverage_and_resolution_
         Some("9Q0C")
     );
 
-    // 2. Resolution-tier dominance: 90% ID / 95% cov / 1.78 A cross-species beats 90% ID / 95% cov / 3.50 A monomer.
+    // 2. Resolution-tier dominance: 1.78 A cross-species beats 3.50 A monomer.
     let res_hits = vec![
         stage5_hit(svc, "3LOW_A", "wwpdb", Some(3.50), (90, 95), (1, 114), 120),
         stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (90, 95), (1, 114), 120),
     ];
     assert_eq!(
-        crate::multimer::rank_monomer_pdb_novelty_hit_indices(
-            &res_hits,
-            Some(p3d_reader.as_ref()),
-            None,
-            pref,
-            false,
-        ),
-        vec![1, 0],
-        "High-res 1.78 A cross-species crystal must outrank low-res 3.50 A monomer"
+        rank_monomer_hits_prefer_clean(&res_hits, &p3d_reader),
+        vec![1, 0]
     );
 
-    // 3. Coverage-tier dominance: FoldedCoreComplete (>= 70% cov) cross-species crystal beats
-    //    SubstantialDomain (50..70% cov) monomer at equal identity and resolution tier.
+    // 3. Coverage-tier dominance: FoldedCoreComplete (>= 70%) beats SubstantialDomain (60%).
     let cov_hits = vec![
         stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (98, 60), (1, 72), 120),
         stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (98, 75), (1, 90), 120),
     ];
     assert_eq!(
-        crate::multimer::rank_monomer_pdb_novelty_hit_indices(
-            &cov_hits,
-            Some(p3d_reader.as_ref()),
-            None,
-            pref,
-            false,
-        ),
-        vec![1, 0],
-        "FoldedCoreComplete (>= 70% cov) cross-species crystal must outrank SubstantialDomain (60% cov) monomer"
+        rank_monomer_hits_prefer_clean(&cov_hits, &p3d_reader),
+        vec![1, 0]
     );
 
-    // 4. Non-solved tier dominance: 95% ID / 75% cov cross-species beats 42% ID / 40% cov monomer.
+    // 4. Non-solved tier dominance: 95% ID cross-species beats 42% ID monomer.
     let nonsolved_hits = vec![
         stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (42, 40), (1, 48), 120),
         stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (95, 75), (1, 90), 120),
     ];
     assert_eq!(
-        crate::multimer::rank_monomer_pdb_novelty_hit_indices(
-            &nonsolved_hits,
-            Some(p3d_reader.as_ref()),
-            None,
-            pref,
-            false,
-        ),
-        vec![1, 0],
-        "Higher identity_tier cross-species non-solved hit must outrank lower identity_tier monomer"
+        rank_monomer_hits_prefer_clean(&nonsolved_hits, &p3d_reader),
+        vec![1, 0]
     );
 
-    // 5. Equal-tier preference: 99% ID / 98% cov / 1.90 A clean monomer beats 99% ID / 98% cov / 1.78 A cross-species.
+    // 5. Equal-tier preference: clean monomer still beats cross-species crystal.
     let eq_hits = vec![
         stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (99, 98), (1, 118), 120),
         stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (99, 98), (1, 118), 120),
     ];
     assert_eq!(
-        crate::multimer::rank_monomer_pdb_novelty_hit_indices(
-            &eq_hits,
-            Some(p3d_reader.as_ref()),
-            None,
-            pref,
-            false,
-        ),
-        vec![1, 0],
-        "Equal-tier clean monomer must still beat cross-species crystal"
+        rank_monomer_hits_prefer_clean(&eq_hits, &p3d_reader),
+        vec![1, 0]
+    );
+}
+
+#[test]
+fn ki11a_stage5_and_phase_c_preserve_standalone_over_fusion_monomer() {
+    const TEM1_LIKE: &str = concat!(
+        "HPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRVD",
+        "AGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGP"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_seq, p3d_reader, h) = build_ki11a_lockstep_vault(
+        tmp.path(),
+        TEM1_LIKE,
+        Ki11aFixtureProfile::StandaloneCrossSpeciesVsFusionMonomer,
+    );
+    let svc = &h.service;
+    let mut fusion_hit = stage5_hit(svc, "4FUS_A", "wwpdb", Some(1.85), (99, 98), (1, 118), 340);
+    fusion_hit.cov_target = 35;
+    let standalone_hit = stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (99, 98), (1, 118), 120);
+    let hits = vec![fusion_hit, standalone_hit];
+    assert_eq!(
+        rank_monomer_hits_prefer_clean(&hits, &p3d_reader),
+        vec![1, 0]
+    );
+
+    let mut csr = ChainStructuralHitCsr::with_chain_capacity(1);
+    csr.push_chain_hits(hits);
+    let rep = run_core_audit_with_hits(svc, &format!(">TEM1\n{TEM1_LIKE}\n"), &csr);
+    assert_eq!(
+        rep.shared_pdb_assemblies.first().map(|a| a.pdb_id.as_str()),
+        Some("9Q0C")
+    );
+    assert_eq!(
+        rep.chains[0]
+            .surface_audit
+            .as_ref()
+            .and_then(|s| s.template_accession.as_deref()),
+        Some("9Q0C_A"),
+        "Phase-C must not overwrite standalone 9Q0C_A with fusion-host monomer 4FUS_A"
+    );
+}
+
+#[test]
+fn ki11a_stage5_and_phase_c_preserve_physiological_holo_over_apo_monomer() {
+    const TEM1_LIKE: &str = concat!(
+        "HPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRVD",
+        "AGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGP"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_seq, p3d_reader, h) = build_ki11a_lockstep_vault(
+        tmp.path(),
+        TEM1_LIKE,
+        Ki11aFixtureProfile::HoloCrossSpeciesVsApoMonomer,
+    );
+    let svc = &h.service;
+    let hits = vec![
+        stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (99, 98), (1, 118), 120),
+        stage5_hit(svc, "5HOL_A", "wwpdb", Some(1.85), (99, 98), (1, 118), 120),
+    ];
+    assert_eq!(
+        rank_monomer_hits_prefer_clean(&hits, &p3d_reader),
+        vec![1, 0]
+    );
+
+    let mut csr = ChainStructuralHitCsr::with_chain_capacity(1);
+    csr.push_chain_hits(hits);
+    let rep = run_core_audit_with_hits(svc, &format!(">TEM1\n{TEM1_LIKE}\n"), &csr);
+    assert_eq!(
+        rep.shared_pdb_assemblies.first().map(|a| a.pdb_id.as_str()),
+        Some("5HOL")
+    );
+    assert_eq!(
+        rep.chains[0]
+            .surface_audit
+            .as_ref()
+            .and_then(|s| s.template_accession.as_deref()),
+        Some("5HOL_A"),
+        "Phase-C must keep physiological organic holo 5HOL_A over apo monomer 1XPB_A"
     );
 }

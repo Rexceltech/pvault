@@ -186,7 +186,7 @@ fn optimistic_exp_cov_pct(span_len: u16, construct_len: usize, sp_cleavage_pos: 
 }
 
 #[inline]
-fn exact_target_cov_pct(aligned_pairs: usize, template_atom_len: usize) -> u8 {
+pub(super) fn exact_target_cov_pct(aligned_pairs: usize, template_atom_len: usize) -> u8 {
     if template_atom_len == 0 {
         return 0;
     }

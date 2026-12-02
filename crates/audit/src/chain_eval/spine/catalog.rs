@@ -2,8 +2,9 @@
 
 use super::interfaces::AssemblyInterfaceMaskInput;
 use super::templates::{
-    HeaderTemplatePin, precomputed_chain_id, precomputed_template_matches_pdb_id,
-    resolve_cassette_aware_sp_cleavage_pos, validate_afdb_disorder_candidate_arc,
+    HeaderTemplatePin, exact_target_cov_pct, precomputed_chain_id,
+    precomputed_template_matches_pdb_id, resolve_cassette_aware_sp_cleavage_pos,
+    validate_afdb_disorder_candidate_arc,
 };
 use super::{FreshChainSpineBuildSpec, ResolvedSpineTemplatesAndSp};
 use crate::ExactMemberAnchor;
@@ -23,8 +24,7 @@ use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::service::VaultService;
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::structure3d::{
-    MonomerAssemblyPreference, StructuralAccuracyTier, TemplateCoverageTier, TemplateIdentityTier,
-    chain_has_cross_species_assembly1_partner,
+    MonomerAssemblyPreference, TemplateCoverageTier, TemplateIdentityTier, TemplateRankKey,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -74,6 +74,7 @@ struct BestSolvedPromotionCandidate {
     target: SolvedTemplatePromotionTarget,
     arc: std::sync::Arc<PrecomputedCluster3d>,
     eff_cov: u8,
+    cov_target_pct: u8,
     pct_id_1d: u8,
 }
 
@@ -611,6 +612,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             let eff_cov = cov.effective_cov_pct(true);
+            let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, arc.atoms0.len());
             let pct_id_1d = cov.pct_id_1d;
             let cand_key = (eff_cov, pct_id_1d, core::cmp::Reverse(target.source_cid));
             let dominates = best.as_ref().is_none_or(|b| {
@@ -626,6 +628,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     target,
                     arc,
                     eff_cov,
+                    cov_target_pct,
                     pct_id_1d,
                 });
             }
@@ -731,12 +734,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return solved_tier <= inc_tier;
         }
         let inc_eff_cov = inc_cov.effective_cov_pct(true);
+        let inc_cov_target_pct = exact_target_cov_pct(inc_cov.aligned_pairs, inc.atoms0.len());
         match best.target.origin {
             SolvedPromotionOrigin::SharedAssembly => {
                 if self.monomer_cross_species_blocks_shared_promotion(
                     monomer_pref,
                     inc,
-                    (inc_cov.pct_id_1d, inc_eff_cov),
+                    (inc_cov.pct_id_1d, inc_eff_cov, inc_cov_target_pct),
                     best,
                 ) {
                     false
@@ -760,43 +764,48 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 
     /// Guards single-chain monomer Phase-C reconciliation (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
-    /// `INV-PR1-TEMPLATE-AUTHORITY-1`): prevents a cross-species heterologous `SharedAssembly`
-    /// target from overwriting a clean monomeric, homomeric, or same-species Phase-A `primary_3d`
-    /// within the same `(identity_tier, coverage_tier, accuracy_tier)` equivalence class.
+    /// `INV-PR1-TEMPLATE-AUTHORITY-1`) using the canonical 6-tier
+    /// [`TemplateRankKey::pre_species_authority_tier`] + `assembly_partner_species_class` tuple:
+    /// prevents a `SharedAssembly` target from regressing Phase-A `primary_3d` on standalone-vs-fusion,
+    /// bidirectional completeness, resolution tier, or physiological organic holo priority, and
+    /// prevents a cross-species heterologous target from overwriting a clean monomeric, homomeric,
+    /// or same-species Phase-A `primary_3d` within the same 6-tier equivalence class.
     fn monomer_cross_species_blocks_shared_promotion(
         self,
         monomer_pref: MonomerAssemblyPreference,
         incumbent: &PrecomputedCluster3d,
-        (inc_pct_id_1d, inc_eff_cov): (u8, u8),
+        (inc_pct_id_1d, inc_eff_cov, inc_cov_target_pct): (u8, u8, u8),
         best: &BestSolvedPromotionCandidate,
     ) -> bool {
         if monomer_pref != MonomerAssemblyPreference::PreferSameSpeciesOrMonomer {
             return false;
         }
-        let Some(p3d) = self.structure_vault() else {
+        let Some(policy) = self.template_ranking_policy(monomer_pref) else {
             return false;
         };
-        let tax_view = self.active_taxonomy_view();
         let inc_cid = precomputed_chain_id(incumbent);
-        let inc_cross = chain_has_cross_species_assembly1_partner(p3d, inc_cid, tax_view);
-        let cand_cross =
-            chain_has_cross_species_assembly1_partner(p3d, best.target.source_cid, tax_view);
-        if inc_cross || !cand_cross {
-            return false;
-        }
-        let soa = p3d.index_view().soa_3d();
-        let inc_res = soa.resolution_hundredths_at(inc_cid.get() as usize);
-        let cand_res = soa.resolution_hundredths_at(best.target.source_cid.get() as usize);
-        let inc_tier = (
-            TemplateIdentityTier::from_pct_id(inc_pct_id_1d),
-            TemplateCoverageTier::from_pct(inc_eff_cov),
-            StructuralAccuracyTier::from_experimental_and_hundredths(true, inc_res).0,
+        let inc_key = TemplateRankKey::from_precomputed_3d(
+            incumbent,
+            inc_pct_id_1d,
+            inc_eff_cov,
+            inc_cov_target_pct,
+        )
+        .with_ranking_policy(inc_cid, policy);
+        let cand_key = TemplateRankKey::from_precomputed_3d(
+            &best.arc,
+            best.pct_id_1d,
+            best.eff_cov,
+            best.cov_target_pct,
+        )
+        .with_ranking_policy(best.target.source_cid, policy);
+        let inc_authority = (
+            inc_key.pre_species_authority_tier(),
+            inc_key.assembly_partner_species_class,
         );
-        let cand_tier = (
-            TemplateIdentityTier::from_pct_id(best.pct_id_1d),
-            TemplateCoverageTier::from_pct(best.eff_cov),
-            StructuralAccuracyTier::from_experimental_and_hundredths(true, cand_res).0,
+        let cand_authority = (
+            cand_key.pre_species_authority_tier(),
+            cand_key.assembly_partner_species_class,
         );
-        cand_tier >= inc_tier
+        cand_authority > inc_authority
     }
 }

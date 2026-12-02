@@ -26,8 +26,8 @@ use pvault_query::service::colabfold::{
     split_colabfold_template_and_chain,
 };
 use pvault_query::service::structure3d::{
-    StructuralAccuracyTier, TemplateCoverageTier, TemplateIdentityTier,
-    chain_has_cross_species_assembly1_partner,
+    AssemblyPartnerSpeciesClass, MonomerAssemblyPreference, PreSpeciesAuthorityTier,
+    TemplateRankKey, TemplateRankingPolicy,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
@@ -466,11 +466,8 @@ fn augment_class_pdb_maps_with_p1d_fallback(
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct MonomerNoveltyHitRankKey {
     solved_tier: core::cmp::Reverse<bool>,
-    standalone_target: core::cmp::Reverse<bool>,
-    identity_tier: TemplateIdentityTier,
-    coverage_tier: TemplateCoverageTier,
-    accuracy_tier: StructuralAccuracyTier,
-    has_cross_species_assembly_partner: bool,
+    pre_species_tier: PreSpeciesAuthorityTier,
+    partner_species_class: AssemblyPartnerSpeciesClass,
     pct_id_1d: core::cmp::Reverse<u8>,
     min_bidir_cov: core::cmp::Reverse<u8>,
     cov_query: core::cmp::Reverse<u8>,
@@ -484,28 +481,24 @@ pub(super) fn monomer_novelty_hit_rank_key(
     tax_opt: Option<&TaxPvtaxView>,
 ) -> MonomerNoveltyHitRankKey {
     let solved_tier = hit.pct_id_1d >= 85 && hit.cov_query >= 80;
-    let standalone_target = hit.cov_target >= 70;
     let min_bidir_cov = hit.cov_query.min(hit.cov_target);
     let cid_opt = P3dChainId::new(hit.chain_id);
-    let soa = p3d.index_view().soa_3d();
-    let is_exp = cid_opt
-        .and_then(|c| soa.source(c.get() as usize))
-        .map_or_else(
-            || StructureSource::is_experimental_label(&hit.source),
-            StructureSource::is_experimental,
-        );
-    let res_hundredths = cid_opt.map_or(0, |c| soa.resolution_hundredths_at(c.get() as usize));
-    let (accuracy_tier, _) =
-        StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_hundredths);
-    let has_cross_species_assembly_partner = is_exp
-        && cid_opt.is_some_and(|cid| chain_has_cross_species_assembly1_partner(p3d, cid, tax_opt));
+    let view = p3d.index_view();
+    let policy = TemplateRankingPolicy {
+        p3d_reader: p3d,
+        tax_reader: tax_opt,
+        monomer_pref: MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+    };
+    let base_rk =
+        TemplateRankKey::from_structural_hit(hit, Some(&view), hit.cov_query, hit.cov_target);
+    let rk = match cid_opt {
+        Some(cid) => base_rk.with_ranking_policy(cid, policy),
+        None => base_rk,
+    };
     MonomerNoveltyHitRankKey {
         solved_tier: core::cmp::Reverse(solved_tier),
-        standalone_target: core::cmp::Reverse(standalone_target),
-        identity_tier: TemplateIdentityTier::from_pct_id(hit.pct_id_1d),
-        coverage_tier: TemplateCoverageTier::from_pct(hit.cov_query),
-        accuracy_tier,
-        has_cross_species_assembly_partner,
+        pre_species_tier: rk.pre_species_authority_tier(),
+        partner_species_class: rk.assembly_partner_species_class,
         pct_id_1d: core::cmp::Reverse(hit.pct_id_1d),
         min_bidir_cov: core::cmp::Reverse(min_bidir_cov),
         cov_query: core::cmp::Reverse(hit.cov_query),
