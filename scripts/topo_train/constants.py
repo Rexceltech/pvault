@@ -17,6 +17,42 @@ PVTSHD_SECTION_ALIGN = 64
 PVTSHD_NUM_SECTIONS = 8
 PVTSHD_SECTION_DESC_BYTES = 24
 
+PVTOPO_MAGIC = b"PVTOPO01"
+PVTOPO_VERSION = 1
+PVTOPO_HEADER_BYTES = 256
+PVTOPO_ALIGN = 64
+PVTOPO_MAX_MEMBERS = 5
+PVTOPO_MAX_BLOCKS = 8
+PVTOPO_TEMP_MIN = 0.5
+PVTOPO_TEMP_MAX = 4.0
+PVTOPO_DEFAULT_LN_EPS = 1.0e-5
+
+
+def _build_crc32c_table() -> tuple[int, ...]:
+    poly = 0x82F63B78
+    table: list[int] = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ poly
+            else:
+                crc >>= 1
+        table.append(crc)
+    return tuple(table)
+
+
+_CRC32C_TABLE = _build_crc32c_table()
+
+
+def crc32c(data: bytes | bytearray | memoryview, init: int = 0) -> int:
+    """Computes Castagnoli CRC32C matching Rust crc32c::crc32c."""
+    crc = init ^ 0xFFFFFFFF
+    table = _CRC32C_TABLE
+    for byte in data:
+        crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
 NUM_AA_TOKENS = 21  # 0..19 canonical amino acids, 20 = unknown/non-canonical
 UNKNOWN_AA_U8 = 20
 MSA_PROFILE_CHANNELS = 22  # 20 AA freqs + Ekeberg gap_frac + norm_entropy
@@ -174,6 +210,52 @@ ALPHA_LOOP_MASK = (1 << CrfState.INSIDE) | (1 << CrfState.OUTSIDE)
 ALPHA_TM_MASK = (1 << CrfState.ALPHA_TM_IN_TO_OUT) | (1 << CrfState.ALPHA_TM_OUT_TO_IN)
 OMP_LOOP_MASK = (1 << CrfState.OMP_PERIPLASM) | (1 << CrfState.OMP_OUTSIDE)
 BETA_OMP_MASK = (1 << CrfState.BETA_OMP_IN_TO_OUT) | (1 << CrfState.BETA_OMP_OUT_TO_IN)
+
+
+class TopoSuperstate(IntEnum):
+    """Closed 9-superstate disjoint exhaustive partition of the 13 CRF states."""
+
+    ALPHA_LOOP = 0
+    OMP_LOOP = 1
+    SEC_SPI = 2
+    SEC_SPII = 3
+    TAT = 4
+    MTP = 5
+    CTP = 6
+    ALPHA_TM = 7
+    BETA_OMP = 8
+
+
+SUPERSTATE_STATE_MASKS: tuple[int, ...] = (
+    ALPHA_LOOP_MASK,
+    OMP_LOOP_MASK,
+    1 << int(CrfState.SEC_SPI),
+    1 << int(CrfState.SEC_SPII),
+    1 << int(CrfState.TAT),
+    1 << int(CrfState.MTP),
+    1 << int(CrfState.CTP),
+    ALPHA_TM_MASK,
+    BETA_OMP_MASK,
+)
+assert len(SUPERSTATE_STATE_MASKS) == len(TopoSuperstate)
+assert sum(SUPERSTATE_STATE_MASKS) == ALL_VALID_CRF_MASK
+assert (
+    SUPERSTATE_STATE_MASKS[0]
+    | SUPERSTATE_STATE_MASKS[1]
+    | SUPERSTATE_STATE_MASKS[2]
+    | SUPERSTATE_STATE_MASKS[3]
+    | SUPERSTATE_STATE_MASKS[4]
+    | SUPERSTATE_STATE_MASKS[5]
+    | SUPERSTATE_STATE_MASKS[6]
+    | SUPERSTATE_STATE_MASKS[7]
+    | SUPERSTATE_STATE_MASKS[8]
+) == ALL_VALID_CRF_MASK
+
+
+class PvtopoArchId(IntEnum):
+    """Closed neural architecture discriminant serialized in PVTOPO01 headers."""
+
+    A1 = 1
 
 SORTING_STATE_TO_CLASS: dict[CrfState, TopoProteinClass] = {
     CrfState.SEC_SPI: TopoProteinClass.SEC_SPI,

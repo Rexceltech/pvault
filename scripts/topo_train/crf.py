@@ -10,6 +10,7 @@ and legal-path Viterbi decodings.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
 import torch
@@ -332,6 +333,177 @@ def _viterbi_dp_script(
     return best_last, final_valid.any(dim=1), backpointers
 
 
+@torch.jit.script
+def _crf_marginals_dp_script(
+    emit_t: Tensor,
+    start_s: Tensor,
+    end_s: Tensor,
+    trans_s: Tensor,
+    lengths: Tensor,
+    start_allowed: Tensor,
+    end_allowed: Tensor,
+    trans_allowed: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Exact fp32 Forward-Backward marginal posteriors P(y_t = s | x) and log Z(x).
+
+    Uses masked per-position log-softmax over (alpha + beta) so every active residue row
+    sums to exact 1.0 even on L >= 4,000 chains while preserving exact log Z(x).
+    """
+    t_max = emit_t.shape[0]
+    batch_size = emit_t.shape[1]
+    num_states = emit_t.shape[2]
+
+    ones_t = torch.ones((t_max, batch_size, num_states), dtype=torch.bool, device=emit_t.device)
+    log_z, end_any, alpha, alpha_valid = _crf_forward_dp_script(
+        emit_t,
+        start_s,
+        end_s,
+        trans_s,
+        lengths,
+        ones_t,
+        start_allowed,
+        end_allowed,
+        trans_allowed,
+    )
+
+    post_t = torch.zeros((t_max, batch_size, num_states), dtype=torch.float32, device=emit_t.device)
+    zeros_bs = torch.zeros((batch_size, num_states), dtype=torch.float32, device=emit_t.device)
+    beta_next = zeros_bs
+    beta_next_v = torch.zeros((batch_size, num_states), dtype=torch.bool, device=emit_t.device)
+
+    trans_1ss = trans_s.unsqueeze(0)
+    trans_allowed_1ss = trans_allowed.unsqueeze(0)
+    end_1s = end_s.unsqueeze(0)
+    end_allowed_1s = end_allowed.unsqueeze(0)
+    last_idx = lengths - 1
+
+    for t in range(t_max - 1, -1, -1):
+        is_last = (last_idx == t).unsqueeze(1)
+        is_active = (t < lengths).unsqueeze(1)
+        end_b_here = torch.where(end_allowed_1s, end_1s, zeros_bs)
+
+        if t == t_max - 1:
+            beta_cur = torch.where(is_last, end_b_here, zeros_bs)
+            beta_cur_v = is_last & end_allowed_1s
+        else:
+            emit_plus_beta = emit_t[t + 1] + beta_next
+            cand_b = trans_1ss + emit_plus_beta.unsqueeze(1)
+            cand_bv = trans_allowed_1ss & beta_next_v.unsqueeze(1)
+            from_next_b, from_next_bv = _masked_lse_script(cand_b, cand_bv, 2)
+
+            beta_cur = torch.where(is_last, end_b_here, from_next_b)
+            beta_cur_v = torch.where(is_last, end_allowed_1s, from_next_bv)
+
+        st_v = is_active & alpha_valid[t] & beta_cur_v
+        joint_log = alpha[t] + beta_cur
+        # Subtract per-row max directly before exp() to avoid float32 cancellation when |alpha+beta| >> 1.
+        sentinel = torch.full_like(joint_log, -1.0e30)
+        safe_joint = torch.where(st_v, joint_log, sentinel)
+        row_max = safe_joint.max(dim=1, keepdim=True).values
+        shifted = torch.where(st_v, safe_joint - row_max, sentinel)
+        weights = torch.where(st_v, torch.exp(shifted), zeros_bs)
+        row_sum = weights.sum(dim=1, keepdim=True).clamp_min(1.0e-38)
+        row_any = st_v.any(dim=1, keepdim=True)
+        st_p = torch.where(st_v & row_any, weights / row_sum, zeros_bs)
+        post_t[t] = st_p
+
+        beta_next = beta_cur
+        beta_next_v = beta_cur_v
+
+    return post_t.transpose(0, 1).contiguous(), log_z, end_any
+
+
+def _require_positive_temperature(temperature: float) -> float:
+    t_val = float(temperature)
+    if not math.isfinite(t_val) or t_val <= 0.0:
+        raise ValueError(f"CRF temperature must be finite and > 0.0, got {temperature!r}")
+    return t_val
+
+
+@torch.no_grad()
+def crf_viterbi_from_potentials(
+    emissions: Tensor,
+    start_scores: Tensor,
+    end_scores: Tensor,
+    transitions: Tensor,
+    lengths: Tensor,
+    grammar: CrfGrammar,
+) -> list[list[int]]:
+    """Exact fp32 legal-path Viterbi decoding from explicit potential tensors."""
+    with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
+        emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
+        t_max = emit_t.shape[0]
+        if t_max == 0:
+            raise ValueError("CRF cannot Viterbi-decode 0-length sequences")
+        if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
+            raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
+        dev = emit_t.device
+        best_last, valid_end, backpointers = _viterbi_dp_script(
+            emit_t,
+            start_scores.to(device=dev, dtype=torch.float32),
+            end_scores.to(device=dev, dtype=torch.float32),
+            transitions.to(device=dev, dtype=torch.float32),
+            lengths,
+            grammar.start_allowed_bool().to(dev),
+            grammar.end_allowed_bool().to(dev),
+            grammar.trans_allowed_bool().to(dev),
+        )
+        if not bool(valid_end.all().item()):
+            raise ValueError("No legal end state reachable during Viterbi decode")
+        bp_cpu = backpointers.cpu().numpy()
+        last_list = best_last.cpu().tolist()
+        lengths_list = lengths.cpu().tolist()
+
+        paths: list[list[int]] = []
+        for b, seq_len_raw in enumerate(lengths_list):
+            seq_len = int(seq_len_raw)
+            curr = int(last_list[b])
+            rev_path = [curr]
+            for t in range(seq_len - 1, 0, -1):
+                curr = int(bp_cpu[t, b, curr])
+                rev_path.append(curr)
+            rev_path.reverse()
+            paths.append(rev_path)
+        return paths
+
+
+@torch.no_grad()
+def crf_marginals_from_potentials(
+    emissions: Tensor,
+    start_scores: Tensor,
+    end_scores: Tensor,
+    transitions: Tensor,
+    lengths: Tensor,
+    grammar: CrfGrammar,
+    *,
+    temperature: float = 1.0,
+) -> tuple[Tensor, Tensor]:
+    """Exact fp32 Forward-Backward marginals [B, T, S] and log Z(x) [B] at Gibbs temperature T."""
+    t_val = _require_positive_temperature(temperature)
+    inv_t = 1.0 / t_val
+    with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
+        emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
+        t_max = emit_t.shape[0]
+        if t_max == 0:
+            raise ValueError("CRF cannot compute marginals on 0-length sequences")
+        if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
+            raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
+        dev = emit_t.device
+        post, log_z, end_any = _crf_marginals_dp_script(
+            emit_t * inv_t,
+            start_scores.to(device=dev, dtype=torch.float32) * inv_t,
+            end_scores.to(device=dev, dtype=torch.float32) * inv_t,
+            transitions.to(device=dev, dtype=torch.float32) * inv_t,
+            lengths,
+            grammar.start_allowed_bool().to(dev),
+            grammar.end_allowed_bool().to(dev),
+            grammar.trans_allowed_bool().to(dev),
+        )
+        if not bool(end_any.all().item()):
+            raise ValueError("No legal end state reachable during Forward-Backward marginals")
+        return post, log_z
+
+
 class _CrfLogPartitionFn(torch.autograd.Function):
     """Exact fp32 Forward-Backward autograd.Function for log Z(x) / log Z_allowed(x, M)."""
 
@@ -495,6 +667,92 @@ class PartialLabelCrf(nn.Module):
 
             log_z_both = self._run_partition(emit_both, lengths_both, allowed_both)
             return log_z_both[:batch_size] - log_z_both[batch_size:]
+
+    @torch.no_grad()
+    def per_sequence_nll_at_temperature(
+        self,
+        emissions: Tensor,
+        label_masks: Tensor,
+        lengths: Tensor,
+        *,
+        temperature: float = 1.0,
+    ) -> Tensor:
+        """Exact forward-only partial-label NLL = log Z_T(x) - log Z_{T,allowed}(x, M) in fp32.
+
+        Uniformly scales all CRF potentials (emissions, start, end, transitions) by 1 / T.
+        """
+        t_val = _require_positive_temperature(temperature)
+        inv_t = 1.0 / t_val
+        with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
+            emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
+            t_max, batch_size, num_states = emit_t.shape
+            if t_max == 0:
+                raise ValueError("CRF cannot evaluate 0-length sequences")
+            if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
+                raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
+
+            allowed_constrained_t = (
+                unpack_label_mask_u16(label_masks, num_states).transpose(0, 1).contiguous()
+            )
+            ones_t = torch.ones((t_max, batch_size, num_states), dtype=torch.bool, device=emit_t.device)
+            emit_scaled = emit_t * inv_t
+            emit_both = torch.cat([emit_scaled, emit_scaled], dim=1)
+            allowed_both = torch.cat([ones_t, allowed_constrained_t], dim=1)
+            lengths_both = torch.cat([lengths, lengths], dim=0)
+
+            log_z_both, end_any, _, _ = _crf_forward_dp_script(
+                emit_both,
+                self.start_scores.to(torch.float32) * inv_t,
+                self.end_scores.to(torch.float32) * inv_t,
+                self.transitions.to(torch.float32) * inv_t,
+                lengths_both,
+                allowed_both,
+                self.start_allowed,
+                self.end_allowed,
+                self.trans_allowed,
+            )
+            if not bool(end_any.all().item()):
+                bad = (~end_any).nonzero(as_tuple=False).flatten().tolist()
+                raise ValueError(
+                    f"Unsatisfiable CRF path/mask detected for batch indices {bad}; "
+                    "zero legal start-to-end paths exist"
+                )
+            return log_z_both[:batch_size] - log_z_both[batch_size:]
+
+    @torch.no_grad()
+    def marginal_posteriors(
+        self,
+        emissions: Tensor,
+        lengths: Tensor,
+        *,
+        temperature: float = 1.0,
+    ) -> tuple[Tensor, Tensor]:
+        """Exact fp32 Forward-Backward marginal posteriors [B, T, S] and log Z_T(x) [B].
+
+        Scales all CRF potentials uniformly by 1 / temperature so Viterbi argmax is invariant.
+        """
+        t_val = _require_positive_temperature(temperature)
+        inv_t = 1.0 / t_val
+        with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
+            emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
+            t_max = emit_t.shape[0]
+            if t_max == 0:
+                raise ValueError("CRF cannot compute marginals on 0-length sequences")
+            if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
+                raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
+            post, log_z, end_any = _crf_marginals_dp_script(
+                emit_t * inv_t,
+                self.start_scores.to(torch.float32) * inv_t,
+                self.end_scores.to(torch.float32) * inv_t,
+                self.transitions.to(torch.float32) * inv_t,
+                lengths,
+                self.start_allowed,
+                self.end_allowed,
+                self.trans_allowed,
+            )
+            if not bool(end_any.all().item()):
+                raise ValueError("No legal end state reachable during Forward-Backward marginals")
+            return post, log_z
 
     def weighted_loss(
         self,

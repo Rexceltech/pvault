@@ -52,6 +52,7 @@ from .constants import (
     TopoProteinClass,
     UNKNOWN_AA_U8,
     UNMAPPED_CLUSTER_ID,
+    crc32c,
 )
 from .crf import CrfGrammar
 
@@ -59,32 +60,6 @@ _HEADER_PREFIX_STRUCT = struct.Struct("<8sIIIIQHHI20sI")
 _SECTION_DESC_STRUCT = struct.Struct("<QQII")
 assert _HEADER_PREFIX_STRUCT.size == 64
 assert _SECTION_DESC_STRUCT.size == PVTSHD_SECTION_DESC_BYTES
-
-
-def _build_crc32c_table() -> list[int]:
-    poly = 0x82F63B78
-    table: list[int] = []
-    for i in range(256):
-        crc = i
-        for _ in range(8):
-            if crc & 1:
-                crc = (crc >> 1) ^ poly
-            else:
-                crc >>= 1
-        table.append(crc)
-    return table
-
-
-_CRC32C_TABLE = _build_crc32c_table()
-
-
-def crc32c(data: bytes | bytearray | memoryview, init: int = 0) -> int:
-    """Computes Castagnoli CRC32C matching Rust crc32c::crc32c."""
-    crc = init ^ 0xFFFFFFFF
-    table = _CRC32C_TABLE
-    for byte in data:
-        crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8)
-    return crc ^ 0xFFFFFFFF
 
 
 def _require_prob(name: str, value: float) -> None:

@@ -8,7 +8,9 @@ Clean-room OSS (`AGPL-3.0-or-later`) PyTorch training, exact 13-state partial-la
 - **59-Channel Length-Invariant Encoding**: `21` AA one-hot + `22` Ekeberg-weighted MSA profile + `1` `has_msa_col` + `6` full-length 3D channels (`DSSP H/E/C`, `HSE_up`, `pLDDT`, `has_3d_col`) + `4` coarse taxonomy + `5` saturating N/C-terminal positional encodings (zero learned absolute positional embeddings).
 - **Structured Modality Dropout & Anti-Shortcut Span Masking**: Configurable whole-protein MSA/3D dropout (`--p-drop-msa`, `--p-drop-3d`), independent class-independent N-terminal 3D prefix masking (`--p-nterm-mask-3d`, zeroing `0..U[10, 60]` across all 6 3D channels), C-term/internal 3D span masking (`--p-span-mask-3d`), and taxonomy dropout (`p = 0.10`).
 - **Training-Only Filtering, Class/Tier Weighting & EMA**: Optional `fp32` EMA shadow weights (`--ema-decay`), cosine-cooldown early-stop floor (`--min-epochs`), training-split-only `SilverSlab3d` energy threshold (`--min-alpha-slab-energy`) and minority-tier exclusions (`--exclude-silver-lipobox`, `--exclude-silver-tat`) leaving the Fold-0 validation denominator untouched, plus orthogonal tier/class loss multipliers (`--silver-slab-weight`, `--globular-weight`, `--beta-omp-weight`, `--tat-weight`) and rare-class sampling quota boosts (`--beta-omp-boost`, `--tat-boost`).
-- **Exact `fp32` 13-State Graph-Disjoint Partial-Label CRF (`crf.py`)**: Loads grammar directly from `manifest.json`, computes exact `log Z(x)` and `log Z_allowed(x, M)` with explicit boolean reachability tracking (zero `-inf`/`NaN` in autograd), and guarantees zero illegal or chimeric $\alpha/\beta$ Viterbi transitions.
+- **Exact `fp32` 13-State Graph-Disjoint Partial-Label CRF (`crf.py`)**: Loads grammar directly from `manifest.json`, computes exact `log Z(x)`, `log Z_allowed(x, M)`, and exact Forward-Backward marginal posteriors `P_T(y_t = s | x)` with explicit boolean reachability tracking (zero `-inf`/`NaN` in autograd), uniform `1/T` Gibbs temperature scaling (strictly preserving Viterbi argmax), and zero illegal or chimeric $\alpha/\beta$ Viterbi transitions.
+- **Pooled 5-Fold OOF Evaluation & Gibbs Temperature Calibration (`ensemble.py`)**: Evaluates each fold `f in 0..4` strictly on its held-out transitive-closure validation split across all 4 regimes and strata, computes per-fold variance (`mean ± std`) and pooled adversarial N-term-3D cytosolic guards, and fits per-regime temperatures `temperatures_f32[4] in [0.5, 4.0]` via exact residue-weighted corpus partial-label CRF MLE with pre/post 15-bin ECE and canonical Brier (1950) scores.
+- **Zero-Copy 64B-Aligned `PVTOPO01` Binary Weight Export & Pure-NumPy Verifier (`export_pvtopo.py`)**: Exports `1..=5` `A1` members into a 256-byte header + 64B-aligned pre-packed BLIS `[N/16, K, 16]` and tap-first `[K, C]` binary sidecar (`header_crc32c`, `payload_crc32c`, `payload_sha256`, zero-copy `MmapPvtopoModel`), verified `< 1e-4` against PyTorch via a standalone zero-PyTorch pure-NumPy inference engine and 8-case golden parity JSON.
 - **Four Candidate Architectures (`models.py`)**:
   - `A1` (~443k params): Multi-scale dilated depthwise-separable Conv1D (`k=7`, dilations `[1, 2, 4, 8, 16, 32]`, `C=128`, RF `383 aa`) + CRF.
   - `A2` (~469k params): `A1` backbone + length-invariant Global Max-Pool + N-term (`0..80 aa`) Mean/Max-Pool Squeeze-Excitation gates (`blocks 1, 3, 5`) + CRF.
@@ -43,4 +45,20 @@ PYTHONPATH=pvault/scripts python3 -m topo_train.evaluate \
   --checkpoint path/to/runs/A2/best.pt \
   --bench-latency-only \
   --out-json path/to/runs/A2/latency.json
+
+# Pooled 5-fold OOF evaluation + per-regime Gibbs temperature calibration
+PYTHONPATH=pvault/scripts python3 -m topo_train.ensemble \
+  --checkpoints path/to/stage3/fold_{0,1,2,3,4}/best.pt \
+  --shards-dir path/to/topo_shards \
+  --out-json path/to/stage3/oof_5fold_eval.json \
+  --threads 6
+
+# Export 64B-aligned PVTOPO01 (5-fold + fold-0) & verify pure-NumPy golden parity (< 1e-4)
+PYTHONPATH=pvault/scripts python3 -m topo_train.export_pvtopo \
+  --checkpoints path/to/stage3/fold_{0,1,2,3,4}/best.pt \
+  --oof-json path/to/stage3/oof_5fold_eval.json \
+  --shards-dir path/to/topo_shards \
+  --out-ensemble path/to/stage3/pvtopo01_a1_5fold.pvtopo \
+  --out-fold0 path/to/stage3/pvtopo01_a1_fold0.pvtopo \
+  --out-golden-json path/to/stage3/pvtopo01_golden_parity.json
 ```
