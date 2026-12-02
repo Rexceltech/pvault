@@ -7634,3 +7634,176 @@ fn audit_ki14_pure_3d_overhang_mutation_classifies_destabilizing_3d_across_singl
         Some(MutationalEffectClass::Destabilizing3d)
     );
 }
+
+struct Nit1Fixture {
+    wt: Vec<Residue>,
+    table: HoistedClusterEpistasisTable,
+    col_to_mpnn_atom: Vec<Option<usize>>,
+    mpnn: Vec<[f32; 20]>,
+    rel: Vec<SiteFusionReliability>,
+    scale: MpnnEnsembleScale,
+    alts: [Residue; 4],
+}
+
+fn build_nit1_idr_low_plddt_fixture() -> Nit1Fixture {
+    let fx = build_a3_parity_fixture(12);
+    let wt = fx.centroid.clone();
+    let mut table = fx.table.clone();
+    table.fitness_model = EpistaticFitnessModel::GemmeTraceAndMinDist;
+    for (c, &w) in table.centroid_residues.iter().enumerate() {
+        for a in 0..20 {
+            if a != w.as_usize() {
+                let indep = -0.5 - 0.12 * ((a % 5) as f32);
+                let epi = -1.4 - 0.10 * ((c % 4) as f32);
+                table.dms_delta_e_epistatic[c][a] = epi;
+                table.dms_delta_e[c][a] = indep + epi;
+            }
+        }
+    }
+    let pick = |w: Residue, a: Residue, b: Residue| if w == a { b } else { a };
+    // Use internal columns (2 = unmodeled IDR, 3 = mapped low-pLDDT, 5 & 6 = folded 3D core)
+    // so terminal alignment never clips a mutated N-terminal residue.
+    let alts = [
+        pick(wt[2], Residue::R, Residue::K),
+        pick(wt[3], Residue::D, Residue::E),
+        pick(wt[5], Residue::H, Residue::W),
+        pick(wt[6], Residue::E, Residue::Q),
+    ];
+    let col_to_mpnn_atom: Vec<Option<usize>> = (0..12)
+        .map(|c| match c.cmp(&2) {
+            core::cmp::Ordering::Equal => None,
+            core::cmp::Ordering::Less => Some(c),
+            core::cmp::Ordering::Greater => Some(c - 1),
+        })
+        .collect();
+    let ref_to_col: Vec<Option<usize>> = (0..12).map(Some).collect();
+    let mut mpnn = vec![[0.0_f32; 20]; 11];
+    mpnn[2][alts[1].as_usize()] = -0.30; // col 3 -> atom 2 (low pLDDT)
+    mpnn[4][alts[2].as_usize()] = -2.20; // col 5 -> atom 4 (folded core)
+    mpnn[5][alts[3].as_usize()] = -1.60; // col 6 -> atom 5 (folded core)
+    let mut rel = vec![SiteFusionReliability::NEUTRAL; 11];
+    // Mapped 3D atom at the pLDDT=0 zero-fold-confidence boundary (`epi_fold_conf == 0.0`,
+    // `msa_eff_epi() == 0.0`) exercises the mapped zero-gated `effective_msa_epi == 0.0` branch.
+    rel[2] = SiteFusionReliability::UNMODELED_DISORDERED;
+    let mut scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &table,
+        ref_residues: &wt,
+        ref_to_col: &ref_to_col,
+        ref_to_mpnn_atom: &col_to_mpnn_atom,
+        mpnn_ddg_nats: &mpnn,
+        atom_reliability: Some(&rel),
+    })
+    .expect("scale");
+    scale.alpha = 2.0;
+    Nit1Fixture {
+        wt,
+        table,
+        col_to_mpnn_atom,
+        mpnn,
+        rel,
+        scale,
+        alts,
+    }
+}
+
+#[test]
+fn nit1_batch_and_dms_idr_and_low_plddt_epistatic_zero_and_fused_top_defect_parity() {
+    let fx = build_nit1_idr_low_plddt_fixture();
+    let [alt0, alt1, alt2, alt3] = fx.alts;
+    let batch_ctx = BatchMpnnContext {
+        scale: fx.scale,
+        col_to_mpnn_atom: &fx.col_to_mpnn_atom,
+        ref_to_mpnn_atom: Some(&fx.col_to_mpnn_atom),
+        ddg_log_odds: &fx.mpnn,
+        atom_reliability: Some(&fx.rel),
+        model_label: Some("ProteinMPNN"),
+        site_safety: EpistasisSiteSafetyContext::default(),
+    };
+    let mutate = |subs: &[(usize, Residue)]| -> String {
+        let mut s = fx.wt.clone();
+        for &(i, r) in subs {
+            s[i] = r;
+        }
+        s.iter().map(|r| r.to_char()).collect()
+    };
+    let constructs = vec![
+        format!("wt:{}", mutate(&[])),
+        format!("idr_mut:{}", mutate(&[(2, alt0)])),
+        format!("low_plddt_mut:{}", mutate(&[(3, alt1)])),
+        format!("core_mut:{}", mutate(&[(5, alt2)])),
+        format!("core_double:{}", mutate(&[(5, alt2), (6, alt3)])),
+        format!("idr_plus_core:{}", mutate(&[(2, alt0), (5, alt2)])),
+    ];
+    let batch = fx
+        .table
+        .evaluate_construct_batch_with_options(
+            &constructs,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(&fx.wt),
+                mpnn_context: Some(batch_ctx),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("batch");
+    let by = |lbl: &str| {
+        batch
+            .entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .expect(lbl)
+    };
+    let parse_defect = |td: &str| -> f32 {
+        td.split('(')
+            .nth(1)
+            .expect("paren")
+            .trim_end_matches(')')
+            .parse::<f32>()
+            .expect("f32")
+    };
+
+    let e_idr = by("idr_mut");
+    let idr_comp = e_idr.composite_score.expect("idr comp");
+    assert_eq!(e_idr.epistatic_penalty, Some(0.0));
+    assert!((parse_defect(e_idr.top_defect.as_deref().expect("td")) - idr_comp).abs() < 0.015);
+
+    let e_low = by("low_plddt_mut");
+    let low_comp = e_low.composite_score.expect("low comp");
+    assert_eq!(e_low.epistatic_penalty, Some(0.0));
+    assert!((parse_defect(e_low.top_defect.as_deref().expect("td")) - low_comp).abs() < 0.015);
+
+    let e_core = by("core_mut");
+    let core_comp = e_core.composite_score.expect("core comp");
+    assert!((parse_defect(e_core.top_defect.as_deref().expect("td")) - core_comp).abs() < 0.015);
+
+    assert!(
+        by("core_double")
+            .epistatic_penalty
+            .is_some_and(|e| e.abs() > 1e-4)
+    );
+    let expected_core_code = format!("{}6{}", fx.wt[5].to_char(), alt2.to_char());
+    assert!(
+        by("idr_plus_core")
+            .top_defect
+            .as_deref()
+            .is_some_and(|td| td.starts_with(&expected_core_code))
+    );
+
+    let dms = fx
+        .table
+        .scan_windowed_dms_with_options(Some(&fx.wt), 3, 7, 120, None, Some(batch_ctx))
+        .expect("dms");
+    let dms_idr = dms
+        .top_single_mutants
+        .iter()
+        .find(|e| e.mutation_code == format!("{}3{}", fx.wt[2].to_char(), alt0.to_char()))
+        .expect("dms idr");
+    assert_eq!(dms_idr.epistatic_penalty, Some(0.0));
+    assert!((dms_idr.composite_score - idr_comp).abs() < 1e-4);
+    let dms_low = dms
+        .top_single_mutants
+        .iter()
+        .find(|e| e.mutation_code == format!("{}4{}", fx.wt[3].to_char(), alt1.to_char()))
+        .expect("dms low");
+    assert_eq!(dms_low.epistatic_penalty, Some(0.0));
+    assert!((dms_low.composite_score - low_comp).abs() < 1e-4);
+}

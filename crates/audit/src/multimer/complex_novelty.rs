@@ -23,8 +23,13 @@ use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::service::colabfold::{
     hit_raw_accession_source, normalize_colabfold_template_id, split_colabfold_template_and_chain,
 };
+use pvault_query::service::structure3d::{
+    AssemblyPartnerSpeciesClass, MonomerAssemblyPreference,
+    chain_has_cross_species_assembly1_partner,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
+use pvault_storage::taxonomy::TaxPvtaxView;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -32,17 +37,22 @@ struct MonomerNoveltyRank {
     is_exact_solved: bool,
     is_solved: bool,
     is_high_res: bool,
+    partner_species_class: AssemblyPartnerSpeciesClass,
     orig_idx: usize,
 }
 
 /// Ranks eligible experimental monomer hits preferring exact (`>= 95%` ID, `>= 80%` cov)
 /// high-resolution (`<= 2.50 Å`) structures over lower-resolution (`> 2.50 Å`) exact duplicates
-/// while preserving upstream identity/coverage order among high-resolution (`<= 2.50 Å`) hits,
-/// so Stage-5 novelty and Phase C 3D surface evaluation lock onto the same crystallographic
-/// authority.
+/// and (under [`MonomerAssemblyPreference::PreferSameSpeciesOrMonomer`]) clean monomeric,
+/// homomeric, or same-species crystals ahead of cross-species heterologous complexes,
+/// while preserving upstream identity/coverage order among equivalent hits so Stage-5 novelty
+/// and Phase A/C 3D surface evaluation lock onto the same crystallographic authority
+/// (`INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
 pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
     hits: &[P3dStructuralSearchHitDto],
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    tax_opt: Option<&TaxPvtaxView>,
+    monomer_pref: MonomerAssemblyPreference,
     query_low_complexity: bool,
 ) -> Vec<usize> {
     if query_low_complexity {
@@ -54,8 +64,9 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
         if !passes_monomer_pdb_novelty_floor(hit) {
             continue;
         }
+        let cid_opt = P3dChainId::new(hit.chain_id);
         if let Some(p3d) = p3d_opt
-            && let Some(cid) = P3dChainId::new(hit.chain_id)
+            && let Some(cid) = cid_opt
             && is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid)
         {
             continue;
@@ -64,14 +75,24 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
         let is_solved = hit.pct_id_1d >= 70 && hit.cov_query >= 80;
         let is_high_res = is_exact_solved
             && soa_opt
-                .and_then(|soa| {
-                    P3dChainId::new(hit.chain_id).and_then(|c| soa.resolution(c.get() as usize))
-                })
+                .and_then(|soa| cid_opt.and_then(|c| soa.resolution(c.get() as usize)))
                 .is_some_and(|r| r.hundredths() <= 250);
+        let is_cross_species = monomer_pref
+            == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
+            && p3d_opt.is_some_and(|p3d| {
+                cid_opt
+                    .is_some_and(|cid| chain_has_cross_species_assembly1_partner(p3d, cid, tax_opt))
+            });
+        let partner_species_class = if is_cross_species {
+            AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer
+        } else {
+            AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer
+        };
         ranked.push(MonomerNoveltyRank {
             is_exact_solved,
             is_solved,
             is_high_res,
+            partner_species_class,
             orig_idx,
         });
     }
@@ -80,6 +101,7 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
             .cmp(&a.is_exact_solved)
             .then_with(|| b.is_solved.cmp(&a.is_solved))
             .then_with(|| b.is_high_res.cmp(&a.is_high_res))
+            .then_with(|| a.partner_species_class.cmp(&b.partner_species_class))
             .then_with(|| a.orig_idx.cmp(&b.orig_idx))
     });
     ranked.into_iter().map(|r| r.orig_idx).collect()
@@ -94,6 +116,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         parsed_chains: &[ParsedFastaChain],
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+        tax_opt: Option<&TaxPvtaxView>,
         prepared: &[PreparedChainState],
     ) -> PdbNoveltyEvaluation {
         let valid_indices: Vec<usize> = (0..parsed_chains.len())
@@ -135,7 +158,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
         }
         if valid_indices.len() == parsed_chains.len() {
-            return Self::evaluate_stage5_pdb_novelty(parsed_chains, per_chain_hits, p3d_opt);
+            let total_submitted_chains = parsed_chains.len().max(per_chain_hits.num_chains());
+            return Self::evaluate_stage5_pdb_novelty_with_chain_ids(
+                parsed_chains,
+                per_chain_hits,
+                p3d_opt,
+                tax_opt,
+                None,
+                total_submitted_chains,
+            );
         }
         let sub_chains: Vec<ParsedFastaChain> = valid_indices
             .iter()
@@ -156,21 +187,25 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &sub_chains,
             &sub_hits,
             p3d_opt,
+            tax_opt,
             Some(&orig_chain_ids),
             parsed_chains.len(),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn evaluate_stage5_pdb_novelty(
         parsed_chains: &[ParsedFastaChain],
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     ) -> PdbNoveltyEvaluation {
         let total_submitted_chains = parsed_chains.len().max(per_chain_hits.num_chains());
+        let tax_opt = p3d_opt.and_then(|p| p.metadata().taxonomy().map(std::sync::Arc::as_ref));
         Self::evaluate_stage5_pdb_novelty_with_chain_ids(
             parsed_chains,
             per_chain_hits,
             p3d_opt,
+            tax_opt,
             None,
             total_submitted_chains,
         )
@@ -180,6 +215,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         parsed_chains: &[ParsedFastaChain],
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+        tax_opt: Option<&TaxPvtaxView>,
         orig_chain_ids: Option<&[u32]>,
         total_submitted_chains: usize,
     ) -> PdbNoveltyEvaluation {
@@ -191,6 +227,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 parsed_chains,
                 per_chain_hits.hits_for_chain(0),
                 p3d_opt,
+                tax_opt,
                 monomer_chain_id,
                 submitted_total,
             );
@@ -353,6 +390,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         parsed_chains: &[ParsedFastaChain],
         hits: &[P3dStructuralSearchHitDto],
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+        tax_opt: Option<&TaxPvtaxView>,
         monomer_chain_id: u32,
         total_submitted_chains: usize,
     ) -> PdbNoveltyEvaluation {
@@ -363,7 +401,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain> =
             BTreeMap::new();
         let mut top_hit_cid: Option<P3dChainId> = None;
-        for orig_idx in rank_monomer_pdb_novelty_hit_indices(hits, p3d_opt, query_low_complexity) {
+        for orig_idx in rank_monomer_pdb_novelty_hit_indices(
+            hits,
+            p3d_opt,
+            tax_opt,
+            MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+            query_low_complexity,
+        ) {
             let hit = &hits[orig_idx];
             let (stem, pdb_chain) =
                 split_colabfold_template_and_chain(hit_raw_accession_source(hit), hit.chain_id);

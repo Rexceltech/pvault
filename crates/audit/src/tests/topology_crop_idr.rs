@@ -3,6 +3,7 @@
 use super::super::*;
 use super::fixtures::*;
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
+use crate::chain_eval::TaxonomicKingdom;
 use crate::chain_eval::biology::{ChainTopologyClassifyInput, has_sp2_lipobox_in_n_term_window};
 use crate::chain_eval::holo_propagate::{
     accept_propagated_holo_candidate, upsert_cofactor_annotation_canonical,
@@ -50,6 +51,7 @@ use crate::surface_and_rescue::{
 };
 use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto, ProssRescueMutationDto, SerpPatchDto};
+use pvault_core::biophysics::ExpressionHost;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageEvalOptions, CleavageMatureProfileDto,
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
@@ -192,6 +194,8 @@ fn run_4layer_crop(
     resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent,
+        requested_host: ExpressionHost::Auto,
+        taxonomic_kingdom: TaxonomicKingdom::Unknown,
         topology_class,
         raw_membrane_n_term_topology: raw_topo,
         has_signal_peptide,
@@ -1383,6 +1387,8 @@ fn edge_case_2a_crop_abstention_reasons_msa_motif_moderate_plddt_and_min_trim() 
     let out_msa = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent: ConstructCompartmentIntent::Cytosolic,
+        requested_host: ExpressionHost::Auto,
+        taxonomic_kingdom: TaxonomicKingdom::Unknown,
         topology_class: ChainTopologyClass::Globular,
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         has_signal_peptide: false,
@@ -1821,23 +1827,35 @@ fn w1b_req1_membrane_intent_skips_globular_pass_and_n_out_myristoylation() {
     assert!(!is_removed_functional_motif_compartment_plausible(
         &myrist_motif,
         &mem_chain.crop().topology_spans,
-        ConstructCompartmentIntent::Membrane,
-        MembraneNTermTopology::LumenalOrPeriplasmicOutside,
-        false
+        crate::crop_3d::RemovedMotifPlausibilityCtx {
+            intent: ConstructCompartmentIntent::Membrane,
+            raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            has_signal_peptide: false,
+            requested_host: ExpressionHost::Auto,
+            taxonomic_kingdom: TaxonomicKingdom::Unknown,
+        },
     ));
     assert!(is_removed_functional_motif_compartment_plausible(
         &myrist_motif,
         &mem_chain.crop().topology_spans,
-        ConstructCompartmentIntent::Membrane,
-        MembraneNTermTopology::CytosolicInside,
-        false
+        crate::crop_3d::RemovedMotifPlausibilityCtx {
+            intent: ConstructCompartmentIntent::Membrane,
+            raw_membrane_n_term_topology: MembraneNTermTopology::CytosolicInside,
+            has_signal_peptide: false,
+            requested_host: ExpressionHost::Auto,
+            taxonomic_kingdom: TaxonomicKingdom::Unknown,
+        },
     ));
     let mut motif_crop = mem_chain.crop().clone();
     filter_compartment_implausible_removed_motifs(
         &mut motif_crop,
-        ConstructCompartmentIntent::Membrane,
-        MembraneNTermTopology::LumenalOrPeriplasmicOutside,
-        false,
+        crate::crop_3d::RemovedMotifPlausibilityCtx {
+            intent: ConstructCompartmentIntent::Membrane,
+            raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            has_signal_peptide: false,
+            requested_host: ExpressionHost::Auto,
+            taxonomic_kingdom: TaxonomicKingdom::Unknown,
+        },
     );
     assert!(motif_crop.removed_functional_motifs.is_empty());
 }
@@ -2133,33 +2151,48 @@ fn w1b_req3_crm1_nes_compartment_gating() {
     let (nes_ecto, nes_ic) = (mk_nes(30, 42), mk_nes(80, 92));
     let tm_span = [mk_tm(45, 65, 2.2)];
 
+    let mk_ctx = |intent, raw_topo, has_sp| crate::crop_3d::RemovedMotifPlausibilityCtx {
+        intent,
+        raw_membrane_n_term_topology: raw_topo,
+        has_signal_peptide: has_sp,
+        requested_host: ExpressionHost::Auto,
+        taxonomic_kingdom: TaxonomicKingdom::Unknown,
+    };
     assert!(!is_removed_functional_motif_compartment_plausible(
         &nes_ecto,
         &[],
-        ConstructCompartmentIntent::Secreted,
-        MembraneNTermTopology::LumenalOrPeriplasmicOutside,
-        true
+        mk_ctx(
+            ConstructCompartmentIntent::Secreted,
+            MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            true,
+        ),
     ));
     assert!(!is_removed_functional_motif_compartment_plausible(
         &nes_ecto,
         &tm_span,
-        ConstructCompartmentIntent::Membrane,
-        MembraneNTermTopology::LumenalOrPeriplasmicOutside,
-        true
+        mk_ctx(
+            ConstructCompartmentIntent::Membrane,
+            MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            true,
+        ),
     ));
     assert!(is_removed_functional_motif_compartment_plausible(
         &nes_ic,
         &tm_span,
-        ConstructCompartmentIntent::Membrane,
-        MembraneNTermTopology::LumenalOrPeriplasmicOutside,
-        true
+        mk_ctx(
+            ConstructCompartmentIntent::Membrane,
+            MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            true,
+        ),
     ));
     assert!(is_removed_functional_motif_compartment_plausible(
         &nes_ecto,
         &[],
-        ConstructCompartmentIntent::Cytosolic,
-        MembraneNTermTopology::Indeterminate,
-        false
+        mk_ctx(
+            ConstructCompartmentIntent::Cytosolic,
+            MembraneNTermTopology::Indeterminate,
+            false,
+        ),
     ));
 
     let seq = parse_res(&"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV".repeat(3));
@@ -2168,9 +2201,11 @@ fn w1b_req3_crm1_nes_compartment_gating() {
     crop.removed_functional_motifs = vec![nes_ecto, nes_ic.clone()];
     filter_compartment_implausible_removed_motifs(
         &mut crop,
-        ConstructCompartmentIntent::Membrane,
-        MembraneNTermTopology::LumenalOrPeriplasmicOutside,
-        true,
+        mk_ctx(
+            ConstructCompartmentIntent::Membrane,
+            MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            true,
+        ),
     );
     assert_eq!(crop.removed_functional_motifs, vec![nes_ic]);
 }
@@ -5638,4 +5673,103 @@ fn audit_retirements_hydropathy_pass_abstention_safety() {
             .emit();
         assert_no_code(&diags, AuditPassCode::GlobularOrderAndHydropathyPass, label);
     }
+}
+
+#[test]
+fn nit3_prokaryotic_eukaryotic_nuclear_motif_suppression_and_dto_issue_lockstep() {
+    let mk_motif = |id: &str, name: &str| RemovedFunctionalMotifDto {
+        motif_id: id.to_owned(),
+        name: name.to_owned(),
+        span: cspan(12, 24),
+    };
+    let nes = mk_motif(
+        "nuclear_export_nes",
+        "CRM1 Leucine-Rich Nuclear Export (NES)",
+    );
+    let nls = mk_motif("nls_monopartite", "Classical Monopartite NLS");
+    let bi_nls = mk_motif("bipartite_nls", "Classical Bipartite NLS");
+    let myr = mk_motif("myristoylation_n_gly", "N-Myristoylation (N-terminal Gly)");
+
+    let mk_ctx = |host, kingdom| crate::crop_3d::RemovedMotifPlausibilityCtx {
+        intent: ConstructCompartmentIntent::Cytosolic,
+        raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+        has_signal_peptide: false,
+        requested_host: host,
+        taxonomic_kingdom: kingdom,
+    };
+
+    // Suppressed under explicit E. coli host OR prokaryotic taxonomy (Bacteria / Archaea).
+    for (host, kingdom) in [
+        (ExpressionHost::EColi, TaxonomicKingdom::Unknown),
+        (ExpressionHost::EColi, TaxonomicKingdom::Metazoa),
+        (ExpressionHost::Auto, TaxonomicKingdom::Bacteria),
+        (ExpressionHost::Auto, TaxonomicKingdom::Archaea),
+    ] {
+        let ctx = mk_ctx(host, kingdom);
+        for m in [&nes, &nls, &bi_nls] {
+            assert!(
+                !is_removed_functional_motif_compartment_plausible(m, &[], ctx),
+                "{} must be suppressed for ({host:?}, {kingdom:?})",
+                m.motif_id
+            );
+        }
+        // Non-nuclear motif keeps existing plausibility rules.
+        assert!(is_removed_functional_motif_compartment_plausible(
+            &myr,
+            &[],
+            ctx
+        ));
+    }
+
+    // Preserved for eukaryotic or unclassified synthetic proteins under Auto / Mammalian hosts.
+    for (host, kingdom) in [
+        (ExpressionHost::Auto, TaxonomicKingdom::Metazoa),
+        (ExpressionHost::Mammalian, TaxonomicKingdom::Unknown),
+        (ExpressionHost::Auto, TaxonomicKingdom::Unknown),
+    ] {
+        let ctx = mk_ctx(host, kingdom);
+        for m in [&nes, &nls, &bi_nls] {
+            assert!(
+                is_removed_functional_motif_compartment_plausible(m, &[], ctx),
+                "{} must be preserved for ({host:?}, {kingdom:?})",
+                m.motif_id
+            );
+        }
+    }
+
+    // DTO filter + Stage-4 diagnostic lockstep on bacterial TorA-like crop.
+    let seq = parse_res(&"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV".repeat(3));
+    let mut crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&seq));
+    crop.crop_applied = true;
+    crop.recommended_span = Some(cspan(35, 120));
+    crop.removed_functional_motifs = vec![nes.clone(), nls, bi_nls];
+    let mut dto_crop = crop.clone();
+    filter_compartment_implausible_removed_motifs(
+        &mut dto_crop,
+        mk_ctx(ExpressionHost::Auto, TaxonomicKingdom::Bacteria),
+    );
+    assert!(
+        dto_crop.removed_functional_motifs.is_empty(),
+        "bacterial crop must strip all eukaryotic nuclear motifs"
+    );
+
+    // Even if raw crop still carries CRM1 NES, Stage-4 emitter applies the exact same predicate.
+    let mut ch = minimal_chain_dto(120);
+    ch.soluble_core_crop = Some(crop);
+    let diags = TestDiagFixtureSpec::new(&ch)
+        .slice_kind(crate::diagnostics::SliceKind::CroppedCore {
+            crop_span: cspan(35, 120),
+            raw_has_native_leading_sp: false,
+        })
+        .biology(ChainBiologyClass {
+            taxonomic_kingdom: TaxonomicKingdom::Bacteria,
+            ..ChainBiologyClass::default()
+        })
+        .emit();
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.code == AuditIssueCode::CropExcisesFunctionalMotif),
+        "bacterial cropped core must emit zero CropExcisesFunctionalMotif for CRM1 NES/NLS: {diags:?}"
+    );
 }

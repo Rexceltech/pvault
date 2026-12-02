@@ -1859,3 +1859,298 @@ fn resolve_pv3dasm2_oligomer_context_crops_partners_enforces_budget_and_monomer_
     assert!(zero_budget.interface_mask.is_some());
     assert!(zero_budget.partner_context.is_none());
 }
+
+fn build_ki11a_test_pvtax(dir: &std::path::Path) -> pvault_storage::taxonomy::TaxPvtaxView {
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
+    use std::fmt::Write as _;
+
+    const NODES: &[(u32, u32, &str, &str)] = &[
+        (1, 1, "no rank", "root"),
+        (131_567, 1, "no rank", "cellular organisms"),
+        (2, 131_567, "superkingdom", "Bacteria"),
+        (562, 2, "species", "Escherichia coli"),
+        (83333, 562, "strain", "Escherichia coli K-12"),
+        (1901, 2, "species", "Streptomyces clavuligerus"),
+        (2759, 131_567, "superkingdom", "Eukaryota"),
+        (9606, 2759, "species", "Homo sapiens"),
+    ];
+    let (mut nodes, mut names) = (String::new(), String::new());
+    for &(tid, parent, rank, name) in NODES {
+        let _ = writeln!(nodes, "{tid}\t|\t{parent}\t|\t{rank}\t|");
+        let _ = writeln!(names, "{tid}\t|\t{name}\t|\t\t|\tscientific name\t|");
+    }
+    let taxdump = dir.join("ki11a_taxdump");
+    std::fs::create_dir_all(&taxdump).expect("mkdir");
+    std::fs::write(taxdump.join("nodes.dmp"), nodes).expect("nodes");
+    std::fs::write(taxdump.join("names.dmp"), names).expect("names");
+    let tax_path = dir.join("ki11a.pvtax");
+    TaxPvtaxBuilder::build_to_file(
+        &TaxonomyInputSource::detect(&taxdump).expect("detect"),
+        &tax_path,
+        "2026_12",
+    )
+    .expect("build pvtax");
+    TaxPvtaxView::open(
+        &tax_path,
+        pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
+    )
+    .expect("open pvtax")
+}
+
+fn build_ki11a_asm2_test_vault(
+    p3d_path: &std::path::Path,
+) -> (
+    Vec<pvault_core::types::Residue>,
+    pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+) {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, CanonicalSpan0,
+        ExperimentalResolution, RawChainAssemblyMeta, Residue, StructureSource, TaxId,
+    };
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+
+    let seq: Vec<Residue> = b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let torsions = vec![
+        (
+            -57.0_f32.to_radians(),
+            -47.0_f32.to_radians(),
+            core::f32::consts::PI,
+        );
+        seq.len()
+    ];
+    let atoms = synthesize_ideal_backbone(&seq, &torsions);
+    let state0 = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None).expect("frame");
+    let states_3di = extract_3di_sequence(&atoms);
+    let id_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let near_shift = [5.5, 0.0, 0.0];
+
+    let mut pw = StructureVaultWriter::new();
+    // cids: 0=9Q0C_A (562, 1.78A), 1=9Q0C_B (1901 BLIP), 2=1XPB_A (562 monomer, 1.90A),
+    //       3=2LOW_A (562 monomer, 3.20A), 4=1HMR_A (9606, 1.85A), 5=1HMR_B (9606),
+    //       6=1STR_A (562, 1.85A), 7=1STR_B (83333 strain of 562).
+    let eid_cross = pw
+        .register_assembly_entry(&[
+            mk_test_asm1_op(0, id_rot, [0.0; 3], "A"),
+            mk_test_asm1_op(1, id_rot, near_shift, "B"),
+        ])
+        .expect("eid_cross");
+    let eid_same = pw
+        .register_assembly_entry(&[
+            mk_test_asm1_op(4, id_rot, [0.0; 3], "A"),
+            mk_test_asm1_op(5, id_rot, near_shift, "B"),
+        ])
+        .expect("eid_same");
+    let eid_strain = pw
+        .register_assembly_entry(&[
+            mk_test_asm1_op(6, id_rot, [0.0; 3], "A"),
+            mk_test_asm1_op(7, id_rot, near_shift, "B"),
+        ])
+        .expect("eid_strain");
+
+    let asm_flags = CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1;
+    let specs: [(&str, u32, u16, u16, Option<u32>); 8] = [
+        ("9Q0C_A", 562, 178, 2, Some(eid_cross)),
+        ("9Q0C_B", 1901, 178, 2, Some(eid_cross)),
+        ("1XPB_A", 562, 190, 1, None),
+        ("2LOW_A", 562, 320, 1, None),
+        ("1HMR_A", 9606, 185, 2, Some(eid_same)),
+        ("1HMR_B", 9606, 185, 2, Some(eid_same)),
+        ("1STR_A", 562, 185, 2, Some(eid_strain)),
+        ("1STR_B", 83333, 185, 2, Some(eid_strain)),
+    ];
+    for (acc, tax, res_h, total_chains, eid_opt) in specs {
+        let mut prep = StructureVaultWriter::prepare_chain_input_with_license(
+            P3dChainInput {
+                accession: acc.to_owned(),
+                secondary_accession: None,
+                description: acc.to_owned(),
+                tax_id: TaxId::new(tax),
+                residues: seq.clone(),
+                span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len()).expect("len"))
+                    .expect("span"),
+                resolution: ExperimentalResolution::from_hundredths(res_h),
+                source: StructureSource::WwPdb,
+                col0_quality_q: 36,
+                col1_worst_quality_q: 44,
+                states_3di: states_3di.clone(),
+                state0_frame: state0.clone(),
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            },
+            None,
+        )
+        .expect("prep");
+        prep.common.assembly_meta = RawChainAssemblyMeta {
+            assembly1_homomer_copies: 1,
+            assembly1_total_chains: total_chains,
+            flags: asm_flags,
+            reserved: [0; 3],
+        };
+        if let Some(eid) = eid_opt {
+            prep.common.assembly_entry_id = eid;
+        }
+        pw.add_prepared_chain(prep).expect("add");
+    }
+    pw.finish(p3d_path).expect("finish");
+    let reader = StructureVaultReader::open(LocalP3dMmapStorage::open(p3d_path).expect("open"))
+        .expect("reader");
+    (seq, reader)
+}
+
+#[test]
+fn ki11a_monomer_template_rank_key_policy() {
+    use crate::service::structure3d::{
+        MonomerAssemblyPreference, TemplateRankKey, TemplateRankingPolicy,
+        chain_has_cross_species_assembly1_partner,
+    };
+    use pvault_core::types::P3dChainId;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tax = build_ki11a_test_pvtax(tmp.path());
+    let (_seq, reader) = build_ki11a_asm2_test_vault(&tmp.path().join("ki11a_rank.p3d"));
+    let cid_for = |acc: &str| -> P3dChainId {
+        let sid = reader.metadata().lookup_accession(acc).expect("acc");
+        P3dChainId::new(sid.get()).expect("cid")
+    };
+    let (cid_cross, cid_mono, cid_low, cid_same, cid_strain) = (
+        cid_for("9Q0C_A"),
+        cid_for("1XPB_A"),
+        cid_for("2LOW_A"),
+        cid_for("1HMR_A"),
+        cid_for("1STR_A"),
+    );
+
+    assert!(chain_has_cross_species_assembly1_partner(
+        &reader,
+        cid_cross,
+        Some(&tax)
+    ));
+    assert!(!chain_has_cross_species_assembly1_partner(
+        &reader,
+        cid_mono,
+        Some(&tax)
+    ));
+    assert!(!chain_has_cross_species_assembly1_partner(
+        &reader,
+        cid_same,
+        Some(&tax)
+    ));
+    assert!(!chain_has_cross_species_assembly1_partner(
+        &reader,
+        cid_strain,
+        Some(&tax)
+    ));
+    assert!(chain_has_cross_species_assembly1_partner(
+        &reader, cid_strain, None
+    ));
+
+    let view = reader.index_view();
+    let mono_pol = TemplateRankingPolicy::new(
+        &reader,
+        Some(&tax),
+        MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+    );
+    let neut_pol =
+        TemplateRankingPolicy::new(&reader, Some(&tax), MonomerAssemblyPreference::Neutral);
+    let key = |cid, pct_id, cov, pol| {
+        TemplateRankKey::from_p3d_chain_in_view(cid, &view, pct_id, cov, cov)
+            .with_ranking_policy(cid, pol)
+    };
+    assert!(key(cid_mono, 100, 100, mono_pol) < key(cid_cross, 100, 100, mono_pol));
+    assert!(key(cid_cross, 100, 100, neut_pol) < key(cid_mono, 100, 100, neut_pol));
+    assert!(key(cid_cross, 100, 100, mono_pol) < key(cid_low, 100, 100, mono_pol));
+    assert!(key(cid_same, 100, 100, mono_pol) < key(cid_cross, 100, 100, mono_pol));
+    assert!(key(cid_strain, 100, 100, mono_pol) < key(cid_cross, 100, 100, mono_pol));
+    for cid in [cid_cross, cid_mono, cid_low, cid_same, cid_strain] {
+        for pol in [mono_pol, neut_pol] {
+            assert!(key(cid, 100, 100, pol) <= key(cid, 96, 92, pol));
+        }
+    }
+}
+
+#[test]
+fn ki11a_monomer_exogenous_partner_filter() {
+    use crate::service::structure3d::{
+        AssemblyPartnerFilter, compute_pv3dasm2_oligomer_interface_mask_with_filter,
+        resolve_pv3dasm2_oligomer_context_with_filter,
+    };
+    use pvault_core::types::P3dChainId;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tax = build_ki11a_test_pvtax(tmp.path());
+    let (seq, reader) = build_ki11a_asm2_test_vault(&tmp.path().join("ki11a_filter.p3d"));
+    let cid_for = |acc: &str| -> P3dChainId {
+        let sid = reader.metadata().lookup_accession(acc).expect("acc");
+        P3dChainId::new(sid.get()).expect("cid")
+    };
+    let (cid_cross, cid_same, cid_strain) =
+        (cid_for("9Q0C_A"), cid_for("1HMR_A"), cid_for("1STR_A"));
+    let load_atoms = |cid: P3dChainId| {
+        reader
+            .load_chain(cid)
+            .expect("load")
+            .ensemble
+            .state0
+            .reconstruct_full(&seq)
+            .expect("recon")
+    };
+    let (atoms_cross, atoms_same, atoms_strain) = (
+        load_atoms(cid_cross),
+        load_atoms(cid_same),
+        load_atoms(cid_strain),
+    );
+
+    assert!(
+        resolve_pv3dasm2_oligomer_context_with_filter(
+            &reader,
+            cid_cross,
+            &atoms_cross,
+            2048,
+            AssemblyPartnerFilter::IncludeAllAssembly1Partners,
+            Some(&tax),
+        )
+        .is_some()
+    );
+    assert!(
+        resolve_pv3dasm2_oligomer_context_with_filter(
+            &reader,
+            cid_cross,
+            &atoms_cross,
+            2048,
+            AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+            Some(&tax),
+        )
+        .is_none()
+    );
+    assert!(
+        compute_pv3dasm2_oligomer_interface_mask_with_filter(
+            &reader,
+            cid_cross,
+            &atoms_cross,
+            AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+            Some(&tax),
+        )
+        .is_none()
+    );
+    for (cid, atoms) in [(cid_same, &atoms_same), (cid_strain, &atoms_strain)] {
+        assert!(
+            resolve_pv3dasm2_oligomer_context_with_filter(
+                &reader,
+                cid,
+                atoms,
+                2048,
+                AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+                Some(&tax),
+            )
+            .is_some()
+        );
+    }
+}

@@ -1003,6 +1003,8 @@ fn partial_trim_stop_reason_transparency_all_anchor_classes() {
         resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
             construct_slice: slice,
             intent: ConstructCompartmentIntent::Cytosolic,
+            requested_host: ExpressionHost::Auto,
+            taxonomic_kingdom: crate::chain_eval::TaxonomicKingdom::Unknown,
             topology_class: ChainTopologyClass::Globular,
             raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
             has_signal_peptide: false,
@@ -6048,6 +6050,7 @@ fn lane1a_5_omp_beta_barrel_pross_abstention_composite_multidomain() {
         &spine,
         &stage2,
         crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(false),
+        pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
     ) {
         let resolved_3d_mask =
             crate::structural_model::ChainStructuralModel::compute_resolved_3d_mask(

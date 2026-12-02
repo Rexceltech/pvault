@@ -25,8 +25,13 @@ use pvault_query::service::colabfold::{
     ChainClusterHitCsr, ChainStructuralHitCsr, hit_raw_accession_source, passes_template_hit_gate,
     split_colabfold_template_and_chain,
 };
+use pvault_query::service::structure3d::{
+    StructuralAccuracyTier, TemplateCoverageTier, TemplateIdentityTier,
+    chain_has_cross_species_assembly1_partner,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
+use pvault_storage::taxonomy::TaxPvtaxView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
@@ -139,6 +144,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ///   `cid`s, merges into `per_chain_hits`, and boosts shared quaternary hits.
     pub(crate) fn union_resolved_template_catalog_into_novelty_hits(
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        tax_opt: Option<&TaxPvtaxView>,
         prepared: &[crate::chain_eval::PreparedChainState],
         cargo_chains: &[ParsedFastaChain],
         catalog: &ResolvedTemplateCatalog,
@@ -156,6 +162,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if valid_indices.len() == 1 {
             return union_monomer_catalog_hits(
                 p3d,
+                tax_opt,
                 cargo_chains,
                 valid_indices[0],
                 catalog,
@@ -460,6 +467,10 @@ fn augment_class_pdb_maps_with_p1d_fallback(
 pub(super) struct MonomerNoveltyHitRankKey {
     solved_tier: core::cmp::Reverse<bool>,
     standalone_target: core::cmp::Reverse<bool>,
+    identity_tier: TemplateIdentityTier,
+    coverage_tier: TemplateCoverageTier,
+    accuracy_tier: StructuralAccuracyTier,
+    has_cross_species_assembly_partner: bool,
     pct_id_1d: core::cmp::Reverse<u8>,
     min_bidir_cov: core::cmp::Reverse<u8>,
     cov_query: core::cmp::Reverse<u8>,
@@ -469,13 +480,32 @@ pub(super) struct MonomerNoveltyHitRankKey {
 
 pub(super) fn monomer_novelty_hit_rank_key(
     hit: &P3dStructuralSearchHitDto,
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    tax_opt: Option<&TaxPvtaxView>,
 ) -> MonomerNoveltyHitRankKey {
     let solved_tier = hit.pct_id_1d >= 85 && hit.cov_query >= 80;
     let standalone_target = hit.cov_target >= 70;
     let min_bidir_cov = hit.cov_query.min(hit.cov_target);
+    let cid_opt = P3dChainId::new(hit.chain_id);
+    let soa = p3d.index_view().soa_3d();
+    let is_exp = cid_opt
+        .and_then(|c| soa.source(c.get() as usize))
+        .map_or_else(
+            || StructureSource::is_experimental_label(&hit.source),
+            StructureSource::is_experimental,
+        );
+    let res_hundredths = cid_opt.map_or(0, |c| soa.resolution_hundredths_at(c.get() as usize));
+    let (accuracy_tier, _) =
+        StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_hundredths);
+    let has_cross_species_assembly_partner = is_exp
+        && cid_opt.is_some_and(|cid| chain_has_cross_species_assembly1_partner(p3d, cid, tax_opt));
     MonomerNoveltyHitRankKey {
         solved_tier: core::cmp::Reverse(solved_tier),
         standalone_target: core::cmp::Reverse(standalone_target),
+        identity_tier: TemplateIdentityTier::from_pct_id(hit.pct_id_1d),
+        coverage_tier: TemplateCoverageTier::from_pct(hit.cov_query),
+        accuracy_tier,
+        has_cross_species_assembly_partner,
         pct_id_1d: core::cmp::Reverse(hit.pct_id_1d),
         min_bidir_cov: core::cmp::Reverse(min_bidir_cov),
         cov_query: core::cmp::Reverse(hit.cov_query),
@@ -510,6 +540,7 @@ pub(crate) fn is_solved_experimental_hit(
 
 fn union_monomer_catalog_hits(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    tax_opt: Option<&TaxPvtaxView>,
     cargo_chains: &[ParsedFastaChain],
     chain_idx: usize,
     catalog: &ResolvedTemplateCatalog,
@@ -589,7 +620,7 @@ fn union_monomer_catalog_hits(
                     merged.push(hit.clone());
                 }
             }
-            merged.sort_by_key(monomer_novelty_hit_rank_key);
+            merged.sort_by_key(|h| monomer_novelty_hit_rank_key(h, p3d, tax_opt));
         }
         rebuilt.push_chain_hits(merged);
     }

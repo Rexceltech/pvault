@@ -210,6 +210,46 @@ impl ProssFormalChargeSign {
     }
 }
 
+/// Optional Bjellqvist pH 7.40 colloidal charge-sign exclusion applied during per-site `PROSS`
+/// target selection (`INV-PROSS-COLLOIDAL-TARGET-FALLBACK-1`, `1 byte`, niche-optimized).
+///
+/// Evaluated strictly after `evo -> mpnn -> delta_sap <= -0.15` so qualifying hydrophobic sites
+/// fall back to their highest-scoring colloidally-safe target (`N/Q/S/T` or stabilizing opposite
+/// charge `K/R` / `D/E`) while preserving `INV-T1-2` mutually-exclusive per-gate accounting and
+/// cumulative post-hoc colloidal safety.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ProssColloidalChargeSignPolicy {
+    /// Construct is safely away from the pH 7.40 precipitation zone; all targets allowed.
+    #[default]
+    AllowAll = 0,
+    /// Exclude net-acidic targets (`D`, `E`) that push positive low-`|Z|` constructs toward `pI ≈ 7.40`.
+    ExcludeAcidic = 1,
+    /// Exclude net-basic targets (`K`, `R`) that push negative low-`|Z|` constructs toward `pI ≈ 7.40`.
+    ExcludeBasic = 2,
+    /// Exclude both acidic (`D`, `E`) and basic (`K`, `R`) targets, allowing only neutral polar `N/Q/S/T`.
+    ExcludeAllCharged = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<ProssColloidalChargeSignPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ProssColloidalChargeSignPolicy>>() == 1);
+
+impl ProssColloidalChargeSignPolicy {
+    #[inline]
+    #[must_use]
+    pub const fn allows_target(self, target_res: Residue) -> bool {
+        match self {
+            Self::AllowAll => true,
+            Self::ExcludeAcidic => !matches!(target_res, Residue::D | Residue::E),
+            Self::ExcludeBasic => !matches!(target_res, Residue::K | Residue::R),
+            Self::ExcludeAllCharged => !matches!(
+                target_res,
+                Residue::D | Residue::E | Residue::K | Residue::R
+            ),
+        }
+    }
+}
+
 /// Dual-mode `SolubleMPNN` / `ProteinMPNN` 3D structural guidance attached to
 /// [`ProssRescueOptions`] (`INV-MPNN-WAVE2-PROSS-DUAL-5`).
 #[derive(Copy, Clone, Debug)]
@@ -227,12 +267,13 @@ pub enum ProssMpnnGuidance<'a> {
 }
 
 /// Cohesive domain options for [`propose_pross_surface_rescue_ranked_with_options`]
-/// (`INV-LANE1-PROSS-SAP-4`, `INV-MPNN-WAVE2-PROSS-DUAL-5`).
+/// (`INV-LANE1-PROSS-SAP-4`, `INV-MPNN-WAVE2-PROSS-DUAL-5`, `INV-PROSS-COLLOIDAL-TARGET-FALLBACK-1`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ProssRescueOptions<'a> {
     pub backbone_filter: ProssBackboneFilter<'a>,
     pub quality_track: PerResidue3dQuality<'a>,
     pub mpnn_guidance: Option<ProssMpnnGuidance<'a>>,
+    pub colloidal_charge_policy: ProssColloidalChargeSignPolicy,
 }
 
 /// Mutually-exclusive per-gate site accounting for 3D `PROSS` surface solubilization rescue
@@ -259,6 +300,9 @@ pub struct ProssGateRejectionCounts {
     pub mpnn_vetoed: u16,
     /// `SAP`-qualifying sites where no solubilizing target cleared `delta_sap <= -0.15` (or non-canonical WT).
     pub insufficient_delta_sap: u16,
+    /// `SAP`-qualifying sites where every passing biophysical target was excluded by Bjellqvist
+    /// pH 7.40 colloidal charge-sign or cumulative isoelectric safety (`INV-PROSS-COLLOIDAL-TARGET-FALLBACK-1`).
+    pub colloidal_charge_blocked: u16,
     /// Ranked proposals suppressed by the `<= 4.0 Å` same-sign electrostatic clash filter.
     pub electrostatic_clash: u16,
 }
@@ -285,6 +329,9 @@ impl ProssGateRejectionCounts {
         self.insufficient_delta_sap = self
             .insufficient_delta_sap
             .saturating_add(other.insufficient_delta_sap);
+        self.colloidal_charge_blocked = self
+            .colloidal_charge_blocked
+            .saturating_add(other.colloidal_charge_blocked);
         self.electrostatic_clash = self
             .electrostatic_clash
             .saturating_add(other.electrostatic_clash);
@@ -293,7 +340,7 @@ impl ProssGateRejectionCounts {
     /// Formats a concise human- and agent-legible non-zero rejection breakdown string.
     #[must_use]
     pub fn format_non_zero_breakdown(&self) -> String {
-        let mut parts = Vec::with_capacity(7);
+        let mut parts = Vec::with_capacity(8);
         for (label, count) in [
             ("protected_site", self.protected_site),
             ("msa_conserved_or_low_occ", self.msa_conserved_or_low_occ),
@@ -304,6 +351,7 @@ impl ProssGateRejectionCounts {
             ),
             ("cys_redox_locked", self.cys_redox_locked),
             ("insufficient_delta_sap", self.insufficient_delta_sap),
+            ("colloidal_charge_blocked", self.colloidal_charge_blocked),
             ("electrostatic_clash", self.electrostatic_clash),
         ] {
             if count > 0 {
@@ -327,6 +375,7 @@ enum ProssSiteGateReject {
     MsaConservedOrLowOcc,
     MpnnVetoed,
     InsufficientDeltaSap,
+    ColloidalChargeBlocked,
 }
 
 #[derive(Copy, Clone)]
@@ -363,10 +412,12 @@ fn select_pross_mode_a_target(
     bm_wt: f32,
     exposure: f32,
     mpnn_row: Option<&[f32; 20]>,
+    colloidal_policy: ProssColloidalChargeSignPolicy,
 ) -> Result<ProssCandidateScore, ProssSiteGateReject> {
     let mut best: Option<ProssCandidateScore> = None;
     let mut any_evo_passed = false;
     let mut any_mpnn_passed = false;
+    let mut any_delta_sap_passed = false;
     for &target_res in &PROSS_SOLUBILIZING_TARGETS {
         if target_res == prior.wt_residue {
             continue;
@@ -394,6 +445,10 @@ fn select_pross_mode_a_target(
         if delta_sap > -0.15 {
             continue;
         }
+        any_delta_sap_passed = true;
+        if !colloidal_policy.allows_target(target_res) {
+            continue;
+        }
         let combined_bits = log2_odds + mpnn_ddg_nats.unwrap_or(0.0) / core::f32::consts::LN_2;
         let cand = ProssCandidateScore {
             target_res,
@@ -411,8 +466,10 @@ fn select_pross_mode_a_target(
         ProssSiteGateReject::MsaConservedOrLowOcc
     } else if !any_mpnn_passed {
         ProssSiteGateReject::MpnnVetoed
-    } else {
+    } else if !any_delta_sap_passed {
         ProssSiteGateReject::InsufficientDeltaSap
+    } else {
+        ProssSiteGateReject::ColloidalChargeBlocked
     })
 }
 
@@ -422,10 +479,12 @@ fn select_pross_mode_b_target(
     exposure: f32,
     mpnn_row: &[f32; 20],
     require_moderate_conservation_compat: bool,
+    colloidal_policy: ProssColloidalChargeSignPolicy,
 ) -> Result<ProssCandidateScore, ProssSiteGateReject> {
     let mut best: Option<ProssCandidateScore> = None;
     let mut any_evo_passed = false;
     let mut any_mpnn_passed = false;
+    let mut any_delta_sap_passed = false;
     for &target_res in &PROSS_SOLUBILIZING_TARGETS {
         if target_res == prior.wt_residue {
             continue;
@@ -457,6 +516,10 @@ fn select_pross_mode_b_target(
         if delta_sap > -0.15 {
             continue;
         }
+        any_delta_sap_passed = true;
+        if !colloidal_policy.allows_target(target_res) {
+            continue;
+        }
         let combined_bits = ddg / core::f32::consts::LN_2;
         let cand = ProssCandidateScore {
             target_res,
@@ -477,8 +540,10 @@ fn select_pross_mode_b_target(
         ProssSiteGateReject::MsaConservedOrLowOcc
     } else if !any_mpnn_passed {
         ProssSiteGateReject::MpnnVetoed
-    } else {
+    } else if !any_delta_sap_passed {
         ProssSiteGateReject::InsufficientDeltaSap
+    } else {
+        ProssSiteGateReject::ColloidalChargeBlocked
     })
 }
 
@@ -490,18 +555,25 @@ fn select_pross_site_target(
     options: &ProssRescueOptions<'_>,
     exp_z_scores: Option<&[f32]>,
 ) -> Result<ProssCandidateScore, ProssSiteGateReject> {
+    let colloidal_policy = options.colloidal_charge_policy;
     match options.mpnn_guidance {
         None => {
             if !prior.has_msa_coverage || !prior.occupancy.is_finite() || prior.occupancy < 0.75 {
                 return Err(ProssSiteGateReject::MsaConservedOrLowOcc);
             }
-            select_pross_mode_a_target(prior, bm_wt, exposure, None)
+            select_pross_mode_a_target(prior, bm_wt, exposure, None, colloidal_policy)
         }
         Some(ProssMpnnGuidance::MsaPlusMpnn { ddg_log_odds }) => {
             if !prior.has_msa_coverage || !prior.occupancy.is_finite() || prior.occupancy < 0.75 {
                 return Err(ProssSiteGateReject::MsaConservedOrLowOcc);
             }
-            select_pross_mode_a_target(prior, bm_wt, exposure, ddg_log_odds.get(atom_idx))
+            select_pross_mode_a_target(
+                prior,
+                bm_wt,
+                exposure,
+                ddg_log_odds.get(atom_idx),
+                colloidal_policy,
+            )
         }
         Some(ProssMpnnGuidance::Mpnn3dOnly {
             ddg_log_odds,
@@ -546,6 +618,7 @@ fn select_pross_site_target(
                 exposure,
                 mpnn_row,
                 require_moderate_conservation_compat,
+                colloidal_policy,
             )
         }
     }
@@ -674,6 +747,10 @@ fn evaluate_pross_site_with_gates(
             rejects.insufficient_delta_sap = rejects.insufficient_delta_sap.saturating_add(1);
             None
         }
+        Err(ProssSiteGateReject::ColloidalChargeBlocked) => {
+            rejects.colloidal_charge_blocked = rejects.colloidal_charge_blocked.saturating_add(1);
+            None
+        }
     }
 }
 
@@ -757,6 +834,7 @@ pub fn propose_pross_surface_rescue_ranked_with_filter(
             backbone_filter,
             quality_track: PerResidue3dQuality::Unannotated,
             mpnn_guidance: None,
+            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
         },
     )
     .proposals

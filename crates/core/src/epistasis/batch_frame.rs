@@ -180,9 +180,8 @@ impl DiffAccumulator {
 
         if let Some(col_idx) = col_opt {
             self.s_msa_count = self.s_msa_count.saturating_add(1);
-            let (ci, ce) = table.site_delta_e_parts(col_idx, cand_aa);
-            let (pi, pe) = table.site_delta_e_parts(col_idx, ref_aa);
-            let delta = (ci - pi) + (ce - pe);
+            let (delta, has_3d_site) =
+                table.fused_single_site_delta_e_for_defect(col_idx, ref_aa, cand_aa, mpnn_context);
             self.update_defect(
                 delta,
                 format!(
@@ -192,13 +191,7 @@ impl DiffAccumulator {
                     cand_aa.to_char()
                 ),
             );
-            if let Some(mpnn) = mpnn_context
-                && let Some(atom_idx) = mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
-                && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
-                && mpnn_relative_ddg(row, ref_aa, cand_aa)
-                    .into_finite()
-                    .is_some()
-            {
+            if has_3d_site {
                 self.s_3d_count = self.s_3d_count.saturating_add(1);
             }
             return;

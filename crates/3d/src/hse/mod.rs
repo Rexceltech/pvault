@@ -84,9 +84,9 @@ pub use self::interchain_disulfide::{
 pub use self::rescue::{
     PROSS_MPNN_MODE_A_MIN_DDG_NATS, PROSS_MPNN_MODE_B_MIN_DDG_NATS,
     PROSS_MPNN_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS, PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_NEFF,
-    PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC, ProssBackboneFilter, ProssGateRejectionCounts,
-    ProssMpnnGuidance, ProssRescueOptions, ProssRescueOutcome, is_positive_phi_glycine,
-    propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
+    PROSS_MPNN_MODE_B_PARTIAL_MSA_MIN_OCC, ProssBackboneFilter, ProssColloidalChargeSignPolicy,
+    ProssGateRejectionCounts, ProssMpnnGuidance, ProssRescueOptions, ProssRescueOutcome,
+    is_positive_phi_glycine, propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
     propose_pross_surface_rescue_ranked_with_filter,
     propose_pross_surface_rescue_ranked_with_options, propose_pross_surface_rescue_with_filter,
 };

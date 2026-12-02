@@ -410,6 +410,55 @@ impl<S: VaultStorage> core::ops::Deref for AuditSvc<'_, S> {
     }
 }
 
+impl<'a, S: VaultStorage> AuditSvc<'a, S> {
+    /// Returns a cloned `Arc<TaxPvtaxView>` from either the primary sequence vault or the attached
+    /// `.p3d` structure vault (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn active_taxonomy_arc(
+        self,
+    ) -> Option<std::sync::Arc<pvault_storage::taxonomy::TaxPvtaxView>> {
+        self.reader().metadata().taxonomy().cloned().or_else(|| {
+            self.structure_vault()
+                .and_then(|p3d| p3d.metadata().taxonomy().cloned())
+        })
+    }
+
+    /// Returns a borrowed `&TaxPvtaxView` from either the primary sequence vault or the attached
+    /// `.p3d` structure vault (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn active_taxonomy_view(self) -> Option<&'a pvault_storage::taxonomy::TaxPvtaxView> {
+        let svc = self.0;
+        svc.reader()
+            .metadata()
+            .taxonomy()
+            .map(std::sync::Arc::as_ref)
+            .or_else(|| {
+                svc.structure_vault()
+                    .and_then(|p3d| p3d.metadata().taxonomy().map(std::sync::Arc::as_ref))
+            })
+    }
+
+    /// Builds a [`pvault_query::service::structure3d::TemplateRankingPolicy`] when a `.p3d`
+    /// structure vault is attached (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn template_ranking_policy(
+        self,
+        monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
+    ) -> Option<pvault_query::service::structure3d::TemplateRankingPolicy<'a>> {
+        let p3d = self.0.structure_vault().map(std::sync::Arc::as_ref)?;
+        Some(
+            pvault_query::service::structure3d::TemplateRankingPolicy::new(
+                p3d,
+                self.active_taxonomy_view(),
+                monomer_pref,
+            ),
+        )
+    }
+}
+
 /// Cohesive input request for [`AuditSvc::build_construct_audit_report_core`] (`INV-SEAM-5`),
 /// replacing legacy parallel-slice `AuditCoreInput` / `NormalizedChainSet` views.
 #[derive(Copy, Clone)]
@@ -2027,10 +2076,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             .iter()
             .flatten()
             .any(|e| !e.experimental_cids.is_empty());
+        let active_tax = self.active_taxonomy_view();
         let effective_hits: std::borrow::Cow<'_, ChainStructuralHitCsr> = if has_catalog_exp
             && let Some(p3d) = self.structure_vault()
             && let Some(merged) = Self::union_resolved_template_catalog_into_novelty_hits(
                 p3d,
+                active_tax,
                 input.prepared,
                 cargo_chains,
                 &template_catalog,
@@ -2047,6 +2098,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             cargo_chains,
             effective_hits.as_ref(),
             self.structure_vault().map(std::sync::Arc::as_ref),
+            active_tax,
             input.prepared,
         );
         let chain_spines = self.precompute_chain_spines(

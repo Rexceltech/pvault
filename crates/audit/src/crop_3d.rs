@@ -18,7 +18,7 @@ use super::chain_eval::holo_propagate::VettedCofactorContactsBuf;
 use super::chain_eval::outcomes::{
     CropAbstentionKind, CropAbstentionReason, CropDecision, CropReason,
 };
-use super::chain_eval::{ChainTopologyClass, PrecomputedChainSpine};
+use super::chain_eval::{ChainTopologyClass, PrecomputedChainSpine, TaxonomicKingdom};
 use super::domak_3d::{Domak3dInput, template_crop_induces_domain_truncation};
 use super::linkers_orthologs::LabeledDomainSpan;
 use super::projection::AtomConstructProjection;
@@ -30,12 +30,13 @@ use pvault_3d::{
 };
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent, CoreAnchorKind,
-    DisorderSpanProvenance, IDR_UNION_GAP_BRIDGE_RESIDUES, MembraneNTermTopology,
+    DisorderSpanProvenance, ExpressionHost, IDR_UNION_GAP_BRIDGE_RESIDUES, MembraneNTermTopology,
     NDegronStabilityTier, ProtectedCoreAnchor, RemovedFunctionalMotifDto, SolubleCoreCropDto,
     TopologySpanDto, TopologySpanKind, anchors_bisected_by_crop_with_topology,
     best_hessa_window_dg_kcal_overlapping, classify_ecoli_exposed_n_terminus,
     classify_eukaryotic_exposed_n_terminus, evaluate_membrane_n_term_topology_evidence,
 };
+use pvault_core::prosite::ExcisedFunctionalMotifId;
 use pvault_core::types::{
     CentroidCol0, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue, SecondaryStructure,
     canonicalize_polymer_gap_runs,
@@ -353,28 +354,50 @@ pub(crate) fn apply_predicted_sp_clamp_to_crop(
     }
 }
 
-/// Returns `true` iff an excised terminal signaling motif is compartment-plausible under the
-/// chain's expression intent, signal peptide presence, and membrane topology (`Farazi 2001`,
-/// `von Heijne 1992`, `Xu et al. 2012`; `INV-W1B-MEMBRANE-HYGIENE-4`, `INV-W1B-COFACTOR-MOTIF-7`).
+/// Cohesive biological & compartment context for evaluating excised terminal functional motif
+/// plausibility (`INV-W1B-MEMBRANE-HYGIENE-4`, `INV-W1B-COFACTOR-MOTIF-7`,
+/// `INV-CROP-PROKARYOTIC-NUCLEAR-MOTIF-1`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct RemovedMotifPlausibilityCtx {
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) raw_membrane_n_term_topology: MembraneNTermTopology,
+    pub(crate) has_signal_peptide: bool,
+    pub(crate) requested_host: ExpressionHost,
+    pub(crate) taxonomic_kingdom: TaxonomicKingdom,
+}
+
+/// Returns `true` iff an excised terminal signaling motif is compartment- and kingdom-plausible
+/// under the chain's expression intent, requested host, taxonomy, signal peptide presence, and
+/// membrane topology (`Farazi 2001`, `von Heijne 1992`, `Xu et al. 2012`;
+/// `INV-W1B-MEMBRANE-HYGIENE-4`, `INV-W1B-COFACTOR-MOTIF-7`,
+/// `INV-CROP-PROKARYOTIC-NUCLEAR-MOTIF-1`).
 #[must_use]
 pub(crate) fn is_removed_functional_motif_compartment_plausible(
     motif: &RemovedFunctionalMotifDto,
     topology_spans: &[TopologySpanDto],
-    intent: ConstructCompartmentIntent,
-    raw_membrane_n_term_topology: MembraneNTermTopology,
-    has_signal_peptide: bool,
+    ctx: RemovedMotifPlausibilityCtx,
 ) -> bool {
-    let effective_sp = has_signal_peptide
+    // INV-CROP-PROKARYOTIC-NUCLEAR-MOTIF-1: prokaryotes lack a nuclear envelope, Ran-GTPase
+    // gradient, and CRM1/importin machinery; suppress eukaryotic nuclear signals (`NLS`/`NES`)
+    // whenever the user explicitly targets `EColi` or the protein's taxonomy is prokaryotic.
+    if (ctx.requested_host == ExpressionHost::EColi || ctx.taxonomic_kingdom.is_prokaryotic())
+        && ExcisedFunctionalMotifId::from_id_str(&motif.motif_id)
+            .is_some_and(ExcisedFunctionalMotifId::is_eukaryotic_nuclear)
+    {
+        return false;
+    }
+    let effective_sp = ctx.has_signal_peptide
         || topology_spans
             .iter()
             .any(|s| s.kind == TopologySpanKind::SignalPeptide);
     if motif.motif_id == "myristoylation_n_gly" {
-        return raw_membrane_n_term_topology != MembraneNTermTopology::LumenalOrPeriplasmicOutside
-            && intent != ConstructCompartmentIntent::Secreted
+        return ctx.raw_membrane_n_term_topology
+            != MembraneNTermTopology::LumenalOrPeriplasmicOutside
+            && ctx.intent != ConstructCompartmentIntent::Secreted
             && !effective_sp;
     }
     if motif.motif_id == "nuclear_export_nes" {
-        if intent == ConstructCompartmentIntent::Secreted {
+        if ctx.intent == ConstructCompartmentIntent::Secreted {
             return false;
         }
         let mut tm_ends: Vec<u16> = topology_spans
@@ -394,13 +417,13 @@ pub(crate) fn is_removed_functional_motif_compartment_plausible(
             return !seg_idx.is_multiple_of(2);
         }
         if !tm_ends.is_empty()
-            && raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate
+            && ctx.raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate
         {
             let seg_idx = tm_ends
                 .iter()
                 .filter(|&&tm_e| tm_e < motif.span.start_1based())
                 .count();
-            return match raw_membrane_n_term_topology {
+            return match ctx.raw_membrane_n_term_topology {
                 MembraneNTermTopology::LumenalOrPeriplasmicOutside => !seg_idx.is_multiple_of(2),
                 MembraneNTermTopology::CytosolicInside => seg_idx.is_multiple_of(2),
                 MembraneNTermTopology::Indeterminate => true,
@@ -410,24 +433,16 @@ pub(crate) fn is_removed_functional_motif_compartment_plausible(
     true
 }
 
-/// Filters compartment-implausible excised terminal motifs (`N_out` `myristoylation_n_gly`,
-/// secreted/extracellular `nuclear_export_nes`) out of `crop.removed_functional_motifs`.
+/// Filters compartment- and kingdom-implausible excised terminal motifs (`N_out`
+/// `myristoylation_n_gly`, secreted/extracellular `nuclear_export_nes`, and prokaryotic
+/// eukaryotic-nuclear `NLS`/`CRM1 NES`) out of `crop.removed_functional_motifs`.
 pub(crate) fn filter_compartment_implausible_removed_motifs(
     crop: &mut SolubleCoreCropDto,
-    intent: ConstructCompartmentIntent,
-    raw_membrane_n_term_topology: MembraneNTermTopology,
-    has_signal_peptide: bool,
+    ctx: RemovedMotifPlausibilityCtx,
 ) {
     let spans = &crop.topology_spans;
-    crop.removed_functional_motifs.retain(|m| {
-        is_removed_functional_motif_compartment_plausible(
-            m,
-            spans,
-            intent,
-            raw_membrane_n_term_topology,
-            has_signal_peptide,
-        )
-    });
+    crop.removed_functional_motifs
+        .retain(|m| is_removed_functional_motif_compartment_plausible(m, spans, ctx));
 }
 
 fn reset_rejected_soluble_core_crop(
@@ -454,6 +469,8 @@ pub(super) struct FourLayerCropOutcome {
 pub(super) struct FourLayerCropInput<'a> {
     pub(super) construct_slice: PolypeptideSlice<'a>,
     pub(super) intent: ConstructCompartmentIntent,
+    pub(super) requested_host: ExpressionHost,
+    pub(super) taxonomic_kingdom: TaxonomicKingdom,
     pub(super) topology_class: ChainTopologyClass,
     pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
     pub(super) has_signal_peptide: bool,
@@ -1370,9 +1387,13 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     enforce_post_crop_all_idr_abstention_guard(&mut crop, &mut abstention, seq_len_u16);
     filter_compartment_implausible_removed_motifs(
         &mut crop,
-        input.intent,
-        input.raw_membrane_n_term_topology,
-        input.has_signal_peptide,
+        RemovedMotifPlausibilityCtx {
+            intent: input.intent,
+            raw_membrane_n_term_topology: input.raw_membrane_n_term_topology,
+            has_signal_peptide: input.has_signal_peptide,
+            requested_host: input.requested_host,
+            taxonomic_kingdom: input.taxonomic_kingdom,
+        },
     );
 
     FourLayerCropOutcome {

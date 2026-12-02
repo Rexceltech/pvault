@@ -1234,6 +1234,7 @@ fn template_rank_key_for_domain(
     p3d: &PrecomputedCluster3d,
     proj: &AtomConstructProjection,
     win_slice: &[Residue],
+    policy: Option<pvault_query::service::structure3d::TemplateRankingPolicy<'_>>,
 ) -> pvault_query::service::structure3d::TemplateRankKey {
     let cov = proj.projected_identity_and_coverage(p3d.active_3d_residues(), win_slice, 0);
     let is_exp = p3d
@@ -1246,12 +1247,15 @@ fn template_rank_key_for_domain(
         u8::try_from((cov.aligned_pairs.saturating_mul(100) / p3d.atoms0.len()).min(100))
             .unwrap_or(100)
     };
+    let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+        p3d.resolved_3d.source;
     pvault_query::service::structure3d::TemplateRankKey::from_precomputed_3d(
         p3d,
         cov.pct_id_1d,
         cov.effective_cov_pct(is_exp),
         cov_target_pct,
     )
+    .with_optional_ranking_policy(chain_id, policy)
 }
 
 /// Stage B non-circular dominance check (reflexive + dimensionally homogeneous): when
@@ -1262,6 +1266,7 @@ fn composite_dominates_primary_40_to_84(
     spine: &PrecomputedChainSpine,
     construct_residues: &[Residue],
     admitted: &[AdmittedDomainTemplate<'_>],
+    policy: Option<pvault_query::service::structure3d::TemplateRankingPolicy<'_>>,
 ) -> bool {
     let (Some(primary_arc), Some(primary_proj)) = (
         spine.pre_resolved_3d.as_ref(),
@@ -1270,6 +1275,9 @@ fn composite_dominates_primary_40_to_84(
         return true;
     };
     let primary = primary_arc.as_ref();
+    let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+        chain_id: primary_cid,
+    } = primary.resolved_3d.source;
     let primary_total_mapped = (0..construct_residues.len())
         .filter(|&q0| primary_proj.construct_to_atom_usize(q0).is_some())
         .count();
@@ -1286,7 +1294,7 @@ fn composite_dominates_primary_40_to_84(
             continue;
         }
         let win_res = dom.residue_map.extract_residues(construct_residues);
-        let cand_key = template_rank_key_for_domain(&dom.p3d, &dom.proj, &win_res);
+        let cand_key = template_rank_key_for_domain(&dom.p3d, &dom.proj, &win_res, policy);
         let prim_cov = PrimaryDomainCoverage::compute(
             primary,
             primary_proj,
@@ -1298,7 +1306,8 @@ fn composite_dominates_primary_40_to_84(
             prim_cov.pct_id_1d(),
             prim_cov.effective_cov_pct(),
             primary_cov_target_pct,
-        );
+        )
+        .with_optional_ranking_policy(primary_cid, policy);
         match cand_key.cmp(&prim_key) {
             std::cmp::Ordering::Greater => return false,
             std::cmp::Ordering::Less => strictly_better = true,
@@ -1457,13 +1466,14 @@ fn select_better_window_match(
     cluster: Option<AdmittedWindowMatch>,
     p1d: Option<AdmittedWindowMatch>,
     win_slice: &[Residue],
+    policy: Option<pvault_query::service::structure3d::TemplateRankingPolicy<'_>>,
 ) -> Option<AdmittedWindowMatch> {
     match (cluster, p1d) {
         (None, rhs) => rhs,
         (lhs, None) => lhs,
         (Some(c), Some(mut p)) => {
-            if template_rank_key_for_domain(&p.0, &p.2, win_slice)
-                < template_rank_key_for_domain(&c.0, &c.2, win_slice)
+            if template_rank_key_for_domain(&p.0, &p.2, win_slice, policy)
+                < template_rank_key_for_domain(&c.0, &c.2, win_slice, policy)
             {
                 if p.1.is_none()
                     && p.0
@@ -1488,6 +1498,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         residue_map: &DomainResidueMap,
         target_cid: Option<ClusterId>,
         structural_hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
+        monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
     ) -> Option<AdmittedWindowMatch> {
         let resolved =
             self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
@@ -1497,6 +1508,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 target_cid,
                 exact_member_anchor: None,
                 structural_hits,
+                monomer_pref,
             });
         let arc_p3d = resolved.primary_3d?;
         let (proj, provenance_segments) =
@@ -1515,9 +1527,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         residue_map: &DomainResidueMap,
         cluster_id: ClusterId,
         spine: &PrecomputedChainSpine,
+        monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
     ) -> Option<AdmittedWindowMatch> {
-        let mut admitted_match =
-            self.resolve_window_dual_track_match(win_slice, residue_map, Some(cluster_id), &[]);
+        let mut admitted_match = self.resolve_window_dual_track_match(
+            win_slice,
+            residue_map,
+            Some(cluster_id),
+            &[],
+            monomer_pref,
+        );
         if needs_composite_p1d_fallback(admitted_match.as_ref())
             && self.structure_vault().is_some()
             && let Ok(p1d_hits) = self.search_3di_homologs(
@@ -1529,9 +1547,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )
             && !p1d_hits.is_empty()
         {
-            let p1d_match =
-                self.resolve_window_dual_track_match(win_slice, residue_map, None, &p1d_hits);
-            admitted_match = select_better_window_match(admitted_match, p1d_match, win_slice);
+            let p1d_match = self.resolve_window_dual_track_match(
+                win_slice,
+                residue_map,
+                None,
+                &p1d_hits,
+                monomer_pref,
+            );
+            let policy = self.template_ranking_policy(monomer_pref);
+            admitted_match =
+                select_better_window_match(admitted_match, p1d_match, win_slice, policy);
         }
         if admitted_match.is_none()
             && let Some(primary) = spine.pre_resolved_3d.as_ref()
@@ -1614,6 +1639,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spine: &PrecomputedChainSpine,
         stage2: &'evo ChainHomologyStage2,
         parent_redox_ctx: SecretoryRedoxContext,
+        monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
     ) -> Option<Vec<AdmittedDomainTemplate<'evo>>> {
         let construct_len = construct_residues.len();
         if primary_template_covers_all_domains_with_min_id(
@@ -1631,7 +1657,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             let win_res = seg.residue_map.extract_residues(construct_residues);
             let Some((p3d, afdb_disorder_track, proj, provenance_segments)) = self
-                .resolve_window_best_match(&win_res, &seg.residue_map, seg.hit.cluster_id, spine)
+                .resolve_window_best_match(
+                    &win_res,
+                    &seg.residue_map,
+                    seg.hit.cluster_id,
+                    spine,
+                    monomer_pref,
+                )
             else {
                 continue;
             };
@@ -1669,8 +1701,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             segments,
             usize::from(MIN_COMPOSITE_DOMAIN_IDENTITY_PCT),
         );
+        let policy = self.template_ranking_policy(monomer_pref);
         if primary_validly_covers_40
-            && !composite_dominates_primary_40_to_84(spine, construct_residues, &admitted)
+            && !composite_dominates_primary_40_to_84(spine, construct_residues, &admitted, policy)
         {
             return None;
         }
@@ -1701,6 +1734,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spine: &PrecomputedChainSpine,
         stage1: &ChainBiologyStage1<'_>,
         stage2: &'evo ChainHomologyStage2,
+        monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
     ) -> Vec<AdmittedDomainTemplate<'evo>> {
         let construct_residues = construct_slice.residues();
         let construct_len = construct_residues.len();
@@ -1717,6 +1751,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 spine,
                 stage2,
                 parent_redox_ctx,
+                monomer_pref,
             ) {
                 return composite;
             }

@@ -565,6 +565,58 @@ impl ColloidalChargeGuard {
         self.cur_comp = next_comp;
     }
 
+    /// Derives the Bjellqvist pH 7.40 charge-sign exclusion policy for per-site `PROSS` target
+    /// selection by probing virtual neutral-to-acidic (`+D`) and neutral-to-basic (`+K`) single
+    /// substitutions against [`Self::can_accept_positioned_substitutions`] (zero formula
+    /// duplication; `INV-PROSS-COLLOIDAL-TARGET-FALLBACK-1`).
+    #[must_use]
+    pub(crate) fn derive_pross_charge_sign_policy(
+        &self,
+    ) -> pvault_3d::ProssColloidalChargeSignPolicy {
+        const NEUTRAL_PROBES: [Residue; 13] = [
+            Residue::A,
+            Residue::G,
+            Residue::V,
+            Residue::L,
+            Residue::I,
+            Residue::W,
+            Residue::F,
+            Residue::M,
+            Residue::P,
+            Residue::S,
+            Residue::T,
+            Residue::N,
+            Residue::Q,
+        ];
+        let counts = self.cur_comp.canonical_counts();
+        let Some(probe_wt) = NEUTRAL_PROBES
+            .into_iter()
+            .find(|&r| counts.get(r.as_usize()).copied().unwrap_or(0) > 0)
+        else {
+            return pvault_3d::ProssColloidalChargeSignPolicy::AllowAll;
+        };
+        let acidic_ok = self
+            .can_accept_positioned_substitutions(&[PositionedSub {
+                pos_1based: None,
+                wt: probe_wt,
+                target: Residue::D,
+            }])
+            .is_some();
+        let basic_ok = self
+            .can_accept_positioned_substitutions(&[PositionedSub {
+                pos_1based: None,
+                wt: probe_wt,
+                target: Residue::K,
+            }])
+            .is_some();
+        match (acidic_ok, basic_ok) {
+            (true, true) => pvault_3d::ProssColloidalChargeSignPolicy::AllowAll,
+            (false, true) => pvault_3d::ProssColloidalChargeSignPolicy::ExcludeAcidic,
+            (true, false) => pvault_3d::ProssColloidalChargeSignPolicy::ExcludeBasic,
+            (false, false) => pvault_3d::ProssColloidalChargeSignPolicy::ExcludeAllCharged,
+        }
+    }
+
     /// Atomically evaluates and commits positionless `subs` on `cur_comp`.
     #[cfg(test)]
     pub(crate) fn try_accept_substitutions(&mut self, subs: &[(Residue, Residue)]) -> bool {
@@ -858,6 +910,7 @@ fn accumulate_domain_pross_candidates(
     ctx: &UnifiedRescueCtx<'_>,
     mut effective_priors: Vec<pvault_3d::ResidueEvolutionaryPrior>,
     (has_real_clade, deep_pross, clade_neff, sampled_rows): (bool, bool, f32, u16),
+    colloidal_charge_policy: pvault_3d::ProssColloidalChargeSignPolicy,
     acc: &mut UnifiedDomainRescueAccumulator,
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) {
@@ -908,6 +961,7 @@ fn accumulate_domain_pross_candidates(
                 backbone_filter,
                 quality_track,
                 mpnn_guidance: guidance,
+                colloidal_charge_policy,
             },
         );
         acc.pross_gate_rejections
@@ -931,6 +985,7 @@ fn accumulate_domain_pross_candidates(
                     ddg_log_odds: &out.ddg_log_odds,
                     clade_neff: eff_neff,
                 }),
+                colloidal_charge_policy,
             },
         );
         acc.pross_gate_rejections
@@ -959,6 +1014,7 @@ fn accumulate_domain_rescue_tracks(
     dom: &ProjectedDomain3d,
     evo_opt: Option<DomainEvoView<'_>>,
     ctx: &UnifiedRescueCtx<'_>,
+    colloidal_charge_policy: pvault_3d::ProssColloidalChargeSignPolicy,
     acc: &mut UnifiedDomainRescueAccumulator,
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) {
@@ -1050,6 +1106,7 @@ fn accumulate_domain_rescue_tracks(
                 clade_profile.neff,
                 hoisted.sampled_rows,
             ),
+            colloidal_charge_policy,
             acc,
             mpnn_cache,
         );
@@ -1145,7 +1202,7 @@ fn merge_unified_serp_patches(
 
 fn finalize_unified_pross_proposals(
     mut all_ranked_pross: Vec<TaggedProssCandidate>,
-    gate_rejections: pvault_3d::ProssGateRejectionCounts,
+    mut gate_rejections: pvault_3d::ProssGateRejectionCounts,
     max_domain_sap_8a: f32,
     serp_abstention: Option<SerpRescueAbstention>,
     ctx: &UnifiedRescueCtx<'_>,
@@ -1191,6 +1248,20 @@ fn finalize_unified_pross_proposals(
                 ),
             );
         }
+        // INV-PROSS-COLLOIDAL-TARGET-FALLBACK-1: preserve canonical `ColloidalChargeBlocked`
+        // abstention semantics when per-site colloidal charge-sign exclusion vetoed every
+        // otherwise-passing qualifying hydrophobic site.
+        if gate_rejections.colloidal_charge_blocked > 0 {
+            return (
+                Vec::new(),
+                None,
+                Some(ProssRescueAbstention::ColloidalChargeBlocked),
+                Some(format!(
+                    "All {} colloidally-blocked PROSS candidate site(s) moved the construct deeper into the Bjellqvist pH 7.40 isoelectric precipitation zone; PROSS rescue skipped to preserve colloidal stability.",
+                    gate_rejections.colloidal_charge_blocked
+                )),
+            );
+        }
         let breakdown = gate_rejections.format_non_zero_breakdown();
         let detail = if breakdown.is_empty() {
             "all exposed hydrophobic patch candidates were gated out".to_owned()
@@ -1227,12 +1298,47 @@ fn finalize_unified_pross_proposals(
             )),
         );
     }
+    if filtered.len() < ctx.rescue_caps.0 && filtered.len() < deduped.len() {
+        let post_hoc_blocked = u16::try_from(deduped.len() - filtered.len()).unwrap_or(u16::MAX);
+        gate_rejections.colloidal_charge_blocked = gate_rejections
+            .colloidal_charge_blocked
+            .saturating_add(post_hoc_blocked);
+    }
     let source = resolve_unified_pross_source(&filtered, &deduped_tagged);
-    let note = (serp_abstention == Some(SerpRescueAbstention::ColloidalChargeBlocked)).then(|| {
-        "All candidate 3D SERp crystallization patches moved the construct into the Bjellqvist pH 7.40 isoelectric precipitation zone; SERp skipped to preserve colloidal stability."
-            .to_owned()
-    });
+    let note = format_partial_pross_and_serp_rescue_note(
+        filtered.len(),
+        gate_rejections,
+        max_domain_sap_8a,
+        serp_abstention,
+    );
     (filtered, source, None, note)
+}
+
+fn format_partial_pross_and_serp_rescue_note(
+    selected_count: usize,
+    gate_rejections: pvault_3d::ProssGateRejectionCounts,
+    max_domain_sap_8a: f32,
+    serp_abstention: Option<SerpRescueAbstention>,
+) -> Option<String> {
+    let mut notes: Vec<String> = Vec::with_capacity(2);
+    if max_domain_sap_8a >= pvault_3d::SAP_8A_PATCH_THRESHOLD {
+        let breakdown = gate_rejections.format_non_zero_breakdown();
+        if !breakdown.is_empty() {
+            let total_qualifying = gate_rejections
+                .sap_qualifying_sites
+                .max(u16::try_from(selected_count).unwrap_or(u16::MAX));
+            notes.push(format!(
+                "3D PROSS surface solubilization selected {selected_count} of {total_qualifying} qualifying hydrophobic site(s) (max SAP-8Å = {max_domain_sap_8a:.2}); remaining gated-out sites: {breakdown}."
+            ));
+        }
+    }
+    if serp_abstention == Some(SerpRescueAbstention::ColloidalChargeBlocked) {
+        notes.push(
+            "All candidate 3D SERp crystallization patches moved the construct into the Bjellqvist pH 7.40 isoelectric precipitation zone; SERp skipped to preserve colloidal stability."
+                .to_owned(),
+        );
+    }
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 fn check_unified_pross_abstention(
@@ -1394,9 +1500,24 @@ pub(crate) fn evaluate_unified_domains_rescue_tracks(
         }
         RescueEligibility::Eligible => {}
     }
+    let colloidal_charge_policy = ColloidalChargeGuard::new_in_frame(
+        ColloidalSliceFrame::full(ctx.construct_residues),
+        ctx.raw_non_titratable_cys_masked,
+    )
+    .map_or(
+        pvault_3d::ProssColloidalChargeSignPolicy::AllowAll,
+        |guard| guard.derive_pross_charge_sign_policy(),
+    );
     let mut acc = UnifiedDomainRescueAccumulator::default();
     for (dom, evo) in ctx.evaluated_domains {
-        accumulate_domain_rescue_tracks(dom, *evo, ctx, &mut acc, mpnn_cache);
+        accumulate_domain_rescue_tracks(
+            dom,
+            *evo,
+            ctx,
+            colloidal_charge_policy,
+            &mut acc,
+            mpnn_cache,
+        );
     }
     let (serp_patches, serp_abstention) = merge_unified_serp_patches(
         std::mem::take(&mut acc.all_scored_serp),
@@ -1904,6 +2025,7 @@ mod serp_colloidal_order_tests {
             &ctx,
             vec![pvault_3d::ResidueEvolutionaryPrior::default(); wt.len()],
             (true, true, 80.0, 80),
+            pvault_3d::ProssColloidalChargeSignPolicy::AllowAll,
             &mut acc,
             &mut mpnn_cache,
         );
@@ -1923,6 +2045,130 @@ mod serp_colloidal_order_tests {
         assert!(
             abstention.is_none(),
             "Clean surface with canonical max_sap_8a=0.42 and 0 qualifying sites must yield NoneNeeded (abstention=None), got {abstention:?}"
+        );
+    }
+
+    #[test]
+    fn nit4_colloidal_charge_sign_policy_derivation() {
+        let parse =
+            |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+        let pos_near_pi = parse(&format!(
+            "{}{}{}{}",
+            "A".repeat(40),
+            "H".repeat(6),
+            "K".repeat(6),
+            "D".repeat(5)
+        ));
+        let neg_near_pi = parse(&format!(
+            "{}{}{}{}",
+            "A".repeat(40),
+            "H".repeat(6),
+            "K".repeat(5),
+            "D".repeat(6)
+        ));
+        let acidic_safe = parse(&format!("{}{}", "A".repeat(40), "D".repeat(12)));
+        assert_eq!(
+            ColloidalChargeGuard::new(&pos_near_pi, 0)
+                .expect("pos")
+                .derive_pross_charge_sign_policy(),
+            pvault_3d::ProssColloidalChargeSignPolicy::ExcludeAcidic
+        );
+        assert_eq!(
+            ColloidalChargeGuard::new(&neg_near_pi, 0)
+                .expect("neg")
+                .derive_pross_charge_sign_policy(),
+            pvault_3d::ProssColloidalChargeSignPolicy::ExcludeBasic
+        );
+        assert_eq!(
+            ColloidalChargeGuard::new(&acidic_safe, 0)
+                .expect("safe")
+                .derive_pross_charge_sign_policy(),
+            pvault_3d::ProssColloidalChargeSignPolicy::AllowAll
+        );
+    }
+
+    #[test]
+    fn nit4_colloidal_abstention_preservation_and_high_sap_telemetry() {
+        let acidic_safe: Vec<Residue> = format!("{}{}", "A".repeat(40), "D".repeat(12))
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let ctx = UnifiedRescueCtx {
+            rescue_eligibility: RescueEligibility::Eligible,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            vault_name: Some("uniref30_2601"),
+            rescue_caps: (8, 4),
+            antibody_ig_v: false,
+            topology_class: ChainTopologyClass::Globular,
+            construct_residues: &acidic_safe,
+            evaluated_domains: &[],
+            quaternary_interface_mask: FrameMaskRef::new(&[]),
+            merged_cofactor_pocket_mask: FrameMaskRef::new(&[]),
+            full_topo_mask: FrameMaskRef::new(&[]),
+            merged_metal_positions: &[],
+            raw_non_titratable_cys_masked: 0,
+            mpnn_models: None,
+        };
+
+        // 1. Empty deduped + colloidal_charge_blocked > 0 preserves ColloidalChargeBlocked.
+        let (props_blocked, _, abs_blocked, note_blocked) = finalize_unified_pross_proposals(
+            Vec::new(),
+            pvault_3d::ProssGateRejectionCounts {
+                sap_qualifying_sites: 3,
+                colloidal_charge_blocked: 2,
+                mpnn_vetoed: 1,
+                ..pvault_3d::ProssGateRejectionCounts::default()
+            },
+            1.45,
+            None,
+            &ctx,
+        );
+        assert!(props_blocked.is_empty());
+        assert_eq!(
+            abs_blocked,
+            Some(ProssRescueAbstention::ColloidalChargeBlocked)
+        );
+        assert!(
+            note_blocked
+                .as_deref()
+                .is_some_and(|n| n.contains("colloidally-blocked"))
+        );
+
+        // 2. High-SAP partial rescue emits concise rejected-site telemetry in rescue_note.
+        let survivor = TaggedProssCandidate {
+            dto: pvault_3d::ProssRescueMutationDto {
+                position_1based: ConstructPos1::new(5).expect("pos"),
+                wt_aa: 'A',
+                target_aa: 'N',
+                wt_sap_8a: 1.60,
+                predicted_delta_sap_8a: -0.55,
+                pssm_log2_odds: Some(1.2),
+                homolog_freq_pct: Some(15),
+                shannon_entropy_bits: Some(1.50),
+                mpnn_ddg_log_odds: Some(0.6),
+            },
+            source: pvault_3d::ProssRescueSource::MsaPlusSolubleMpnn,
+        };
+        let (props_partial, _, abs_partial, note_partial) = finalize_unified_pross_proposals(
+            vec![survivor],
+            pvault_3d::ProssGateRejectionCounts {
+                sap_qualifying_sites: 6,
+                mpnn_vetoed: 3,
+                colloidal_charge_blocked: 2,
+                ..pvault_3d::ProssGateRejectionCounts::default()
+            },
+            1.60,
+            None,
+            &ctx,
+        );
+        assert_eq!(props_partial.len(), 1);
+        assert!(abs_partial.is_none());
+        let note_str = note_partial.expect("high-SAP partial rescue telemetry note");
+        assert!(
+            note_str.contains("selected 1 of 6")
+                && note_str.contains("mpnn_vetoed=3")
+                && note_str.contains("colloidal_charge_blocked=2"),
+            "unexpected partial rescue note: {note_str}"
         );
     }
 }

@@ -33,7 +33,8 @@ pub use reader::{
     query_prosite_strict_anchor_clusters, query_syncmer_3di_expanded_shortlist,
     query_syncmer_shortlist, query_syncmer_shortlist_batch, query_syncmer_shortlist_for_spec,
     query_syncmer_shortlist_from_buckets, query_syncmer_shortlist_from_scored_buckets,
-    query_syncmer_shortlist_with_bounds, query_syncmer_shortlist_with_gate,
+    query_syncmer_shortlist_score_ranked_from_buckets, query_syncmer_shortlist_with_bounds,
+    query_syncmer_shortlist_with_gate,
 };
 #[cfg(test)]
 use reader::{

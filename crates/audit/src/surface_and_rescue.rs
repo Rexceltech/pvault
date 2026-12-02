@@ -213,6 +213,7 @@ pub(crate) struct DualTrackTemplateResolveSpec<'a> {
     pub(crate) target_cid: Option<ClusterId>,
     pub(crate) exact_member_anchor: Option<crate::ExactMemberAnchor>,
     pub(crate) structural_hits: &'a [pvault_storage::p3d::P3dStructuralSearchHitDto],
+    pub(crate) monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
 }
 
 /// Dual-track 3D resolution output separating the primary experimental-preferred structural
@@ -1722,6 +1723,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 target_cid: Some(req.cluster_id),
                 exact_member_anchor: None,
                 structural_hits: &[],
+                monomer_pref:
+                    pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
             });
         let Some(p3d_ctx_arc) = resolved_templates.primary_3d else {
             return build_no_3d_cluster_construct_audit(req, construct_slice);
@@ -1749,8 +1752,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             req.intent,
             cleavage_opts,
         );
-        let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::with_p3d_reader(
+        let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::with_p3d_and_policy(
             self.0.structure_vault().cloned(),
+            self.active_taxonomy_arc(),
+            pvault_query::service::structure3d::AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
         );
         let unified = self.evaluate_chain_domains_surface_and_rescue(
             admitted,

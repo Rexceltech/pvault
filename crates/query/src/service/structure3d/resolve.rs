@@ -327,9 +327,163 @@ fn classify_experimental_holo_priority(is_exp: bool, codes: &[CofactorCode]) -> 
     (!has_physiological_non_salt, !has_any_bio)
 }
 
+/// Explicit policy governing which `PV3DASM2` Biological Assembly 1 partner chains are admitted
+/// into oligomer interface contact flagging and multichain `ProteinMPNN` backbone conditioning
+/// (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AssemblyPartnerFilter {
+    /// Admit all valid Biological Assembly 1 partner chains (default for multimer audits,
+    /// direct geometry queries, and backwards-compatible callers).
+    #[default]
+    IncludeAllAssembly1Partners = 0,
+    /// On single-chain monomer audits, keep homomeric symmetry mates (`partner_cid == self_cid`)
+    /// and same-species native partners, while excluding heterologous cross-species partner chains
+    /// (different canonical species `TaxId`, e.g., exogenous inhibitor BLIP, camelid nanobody,
+    /// murine Fab) from `ProteinMPNN` conditioning and `iface:` contact flags.
+    ExcludeCrossSpeciesPartners = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<AssemblyPartnerFilter>>() == 1);
+
+/// 1-byte niche-optimized Biological Assembly 1 partner-species classification for
+/// [`TemplateRankKey`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AssemblyPartnerSpeciesClass {
+    /// Monomeric, homomeric, same-species heteromer, predicted, or neutral-policy template
+    /// (preferred; sorts before [`Self::CrossSpeciesHeteromer`]).
+    #[default]
+    SameSpeciesOrMonomer = 0,
+    /// Experimental Biological Assembly 1 contains a cross-species exogenous partner chain.
+    CrossSpeciesHeteromer = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<AssemblyPartnerSpeciesClass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<AssemblyPartnerSpeciesClass>>() == 1);
+
+/// Explicit template-ranking policy governing whether single-chain monomer audits prefer
+/// monomeric, homomeric, or same-species experimental assemblies over cross-species heterologous
+/// complexes within the same `(identity_tier, coverage_tier, accuracy_tier, holo)` tier
+/// (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MonomerAssemblyPreference {
+    /// Neutral ranking (multimer audits and generic `.p3d` lookup): cross-species flag stays `false`.
+    #[default]
+    Neutral = 0,
+    /// Single-chain monomer audit preference: experimental chains whose `PV3DASM2` Biological
+    /// Assembly 1 includes a cross-species partner chain (`has_cross_species_assembly_partner = true`)
+    /// sort after clean monomeric, homomeric, and same-species high-resolution crystals.
+    PreferSameSpeciesOrMonomer = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<MonomerAssemblyPreference>>() == 1);
+
+/// Cohesive read-only ranking context bundling the `.p3d` reader, optional taxonomy reader for
+/// strain-to-species normalization, and monomer assembly preference (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+#[derive(Copy, Clone)]
+pub struct TemplateRankingPolicy<'a> {
+    pub p3d_reader:
+        &'a pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    pub tax_reader: Option<&'a pvault_storage::taxonomy::TaxPvtaxView>,
+    pub monomer_pref: MonomerAssemblyPreference,
+}
+
+impl<'a> TemplateRankingPolicy<'a> {
+    /// Constructs a [`TemplateRankingPolicy`] from read-only vault/taxonomy views and preference.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        p3d_reader: &'a pvault_storage::p3d::StructureVaultReader<
+            pvault_storage::p3d::LocalP3dMmapStorage,
+        >,
+        tax_reader: Option<&'a pvault_storage::taxonomy::TaxPvtaxView>,
+        monomer_pref: MonomerAssemblyPreference,
+    ) -> Self {
+        Self {
+            p3d_reader,
+            tax_reader,
+            monomer_pref,
+        }
+    }
+}
+
+/// Returns `true` when two raw NCBI `TaxId`s belong to the same canonical species (normalizing
+/// strain/subspecies `TaxId`s via `tax_reader` when available), or when either side is unannotated
+/// (`0`, fail-safe so synthetic/unannotated chains are never dropped or demoted).
+#[inline]
+#[must_use]
+pub fn are_same_species_tax_ids(
+    self_tax: u32,
+    partner_tax: u32,
+    tax_reader: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+) -> bool {
+    if self_tax == 0 || partner_tax == 0 || self_tax == partner_tax {
+        return true;
+    }
+    tax_reader.is_some_and(|tax| {
+        tax.normalize_raw_to_species_or_self(self_tax)
+            == tax.normalize_raw_to_species_or_self(partner_tax)
+    })
+}
+
+/// Zero-copy, stack-only predicate returning `true` iff `chain_id` participates in a `PV3DASM2`
+/// Biological Assembly 1 heteromer containing at least one sibling chain from a different canonical
+/// species (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+///
+/// Guarantees:
+/// - $O(1)$ fast-exit (`false`) on monomers, unannotated chains, and pure homomers
+///   (`assembly1_homomer_copies >= assembly1_total_chains`).
+/// - Bounded `<= 128` op scan with zero heap allocation on heteromers.
+/// - Fail-safe `false` whenever `chain_id` or a partner lacks a non-zero `TaxId`.
+#[must_use]
+pub fn chain_has_cross_species_assembly1_partner(
+    p3d_reader: &pvault_storage::p3d::StructureVaultReader<
+        pvault_storage::p3d::LocalP3dMmapStorage,
+    >,
+    chain_id: P3dChainId,
+    tax_reader: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+) -> bool {
+    let Some(meta) = p3d_reader.chain_assembly_meta(chain_id) else {
+        return false;
+    };
+    if !meta.has_assembly1_meta()
+        || !meta.in_assembly1()
+        || meta.assembly1_total_chains <= 1
+        || meta.assembly1_homomer_copies >= meta.assembly1_total_chains
+    {
+        return false;
+    }
+    let meta_idx = p3d_reader.metadata();
+    let Some(self_tax) = SeqId::new(chain_id.get())
+        .and_then(|sid| meta_idx.seq_tax_id(sid))
+        .map(pvault_core::types::TaxId::get)
+        .filter(|&t| t != 0)
+    else {
+        return false;
+    };
+    for &op in p3d_reader.assembly_ops_for_chain(chain_id) {
+        if (op.flags & pvault_core::types::ASM_OP_BIOMT_ASSEMBLY1) == 0 || !op.is_valid_proper_se3()
+        {
+            continue;
+        }
+        if op.source_chain_id == chain_id.get() {
+            continue;
+        }
+        let partner_tax = SeqId::new(op.source_chain_id)
+            .and_then(|sid| meta_idx.seq_tax_id(sid))
+            .map_or(0, pvault_core::types::TaxId::get);
+        if !are_same_species_tax_ids(self_tax, partner_tax, tax_reader) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Deterministic, dimensionally homogeneous lexicographic priority key for 3D structural template
 /// selection across `.p3d` join resolution, construct audits, and Stage-5 structural fallback
-/// (`INV-3D-TEMPLATE-TIER-RANK-1`, `P0-3a`, `P1-4`).
+/// (`INV-3D-TEMPLATE-TIER-RANK-1`, `P0-3a`, `P1-4`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
 ///
 /// Lower keys compare better. `is_predicted` precedes `target_completeness_tier` and
 /// `bidirectional_complete_tier` so experimental structures (including multi-domain PDBs matching
@@ -351,6 +505,11 @@ pub struct TemplateRankKey {
     /// (heme, Fe-S, organic coenzymes/cosubstrates, or nucleotide-chelated catalytic cations);
     /// `true` (`1`) for apo crystals, inhibitor-only structures, bare monoatomic cations, or AFDB.
     pub not_physiological_organic_holo: bool,
+    /// `SameSpeciesOrMonomer` (`0`) for monomeric, homomeric, same-species, predicted, or
+    /// neutral-policy templates; `CrossSpeciesHeteromer` (`1`) on single-chain monomer audits when
+    /// Biological Assembly 1 contains a cross-species exogenous partner chain
+    /// (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+    pub assembly_partner_species_class: AssemblyPartnerSpeciesClass,
     /// Quantized Å resolution (`1..=250` in `HighResExperimental`; `> 250` or `u16::MAX` for
     /// NMR/unannotated in `OtherExperimental`; `u16::MAX` in `Predicted`).
     pub resolution_hundredths_key: u16,
@@ -423,6 +582,7 @@ impl TemplateRankKey {
             bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
             accuracy_tier,
             not_physiological_organic_holo,
+            assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
             resolution_hundredths_key,
             not_any_bio_holo,
             source_rank: src.priority_rank(),
@@ -531,6 +691,7 @@ impl TemplateRankKey {
             bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
             accuracy_tier,
             not_physiological_organic_holo: true,
+            assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
             resolution_hundredths_key,
             not_any_bio_holo: true,
             source_rank,
@@ -591,6 +752,7 @@ impl TemplateRankKey {
             bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
             accuracy_tier,
             not_physiological_organic_holo,
+            assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
             resolution_hundredths_key,
             not_any_bio_holo,
             source_rank: src.priority_rank(),
@@ -600,6 +762,42 @@ impl TemplateRankKey {
             secondary_quality_key,
             neg_tm_milli: u16::MAX,
             chain_id,
+        }
+    }
+
+    /// Applies an optional monomer cross-species assembly preference (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+    ///
+    /// Deterministic per-chain property: applying it identically to both branch-and-bound lower-bound
+    /// keys and exact keys preserves `lb_key <= exact_key`.
+    #[inline]
+    #[must_use]
+    pub fn with_ranking_policy(
+        mut self,
+        cid: P3dChainId,
+        policy: TemplateRankingPolicy<'_>,
+    ) -> Self {
+        if policy.monomer_pref == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
+            && !self.is_predicted
+            && chain_has_cross_species_assembly1_partner(policy.p3d_reader, cid, policy.tax_reader)
+        {
+            self.assembly_partner_species_class =
+                AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
+        }
+        self
+    }
+
+    /// Convenience sibling of [`Self::with_ranking_policy`] for call sites where the `.p3d` vault
+    /// reader may be absent.
+    #[inline]
+    #[must_use]
+    pub fn with_optional_ranking_policy(
+        self,
+        cid: P3dChainId,
+        policy: Option<TemplateRankingPolicy<'_>>,
+    ) -> Self {
+        match policy {
+            Some(p) => self.with_ranking_policy(cid, p),
+            None => self,
         }
     }
 }
@@ -1962,18 +2160,45 @@ fn load_cached_partner_chain(
     })
 }
 
+#[inline]
+fn chain_tax_id_raw(
+    p3d_reader: &pvault_storage::p3d::StructureVaultReader<
+        pvault_storage::p3d::LocalP3dMmapStorage,
+    >,
+    chain_id: P3dChainId,
+) -> u32 {
+    SeqId::new(chain_id.get())
+        .and_then(|sid| p3d_reader.metadata().seq_tax_id(sid))
+        .map_or(0, pvault_core::types::TaxId::get)
+}
+
+#[inline]
+fn should_skip_assembly_partner_chain(
+    p3d_reader: &pvault_storage::p3d::StructureVaultReader<
+        pvault_storage::p3d::LocalP3dMmapStorage,
+    >,
+    self_cid: P3dChainId,
+    self_tax: u32,
+    partner_cid: P3dChainId,
+    filter: AssemblyPartnerFilter,
+    tax_reader: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+) -> bool {
+    if filter == AssemblyPartnerFilter::IncludeAllAssembly1Partners
+        || partner_cid == self_cid
+        || self_tax == 0
+    {
+        return false;
+    }
+    let partner_tax = chain_tax_id_raw(p3d_reader, partner_cid);
+    !are_same_species_tax_ids(self_tax, partner_tax, tax_reader)
+}
+
 /// Computes the per-atom `PV3DASM2` Biological Assembly 1 oligomeric inter-chain interface contact
 /// mask (`<= 8.0 Å` $C_\alpha$/$C_\beta$) for `chain_id` (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
 ///
-/// Guarantees:
-/// - $O(1)$ zero-allocation fast-exit (`None`) for monomers (`assembly1_total_chains <= 1`) or
-///   chains lacking `PV3DASM2` metadata.
-/// - Fail-closed `None` if zero valid proper-$SE(3)$ `ASM_OP_BIOMT_ASSEMBLY1` self ops exist.
-/// - Permutation-invariant evaluation across **all** deduplicated Biological Assembly 1 partner ops up to
-///   `MAX_ASSEMBLY1_OPS_PER_ENTRY = 128` (zero prefix truncation), accelerated via 1-point
-///   whole-chain bounding-sphere rejection and dual `Ca`/`Cb` `CaBlockAabb` pruning.
-/// - Translation-invariant duplicate self-pose exclusion (`Se3Transform::is_near_duplicate`) and
-///   full-chain partner decode for cropped homomer sub-slices.
+/// Admits all Biological Assembly 1 partner chains (`AssemblyPartnerFilter::IncludeAllAssembly1Partners`).
+/// For single-chain monomer audits that exclude cross-species exogenous partners, use
+/// [`compute_pv3dasm2_oligomer_interface_mask_with_filter`].
 #[must_use]
 pub fn compute_pv3dasm2_oligomer_interface_mask(
     p3d_reader: &pvault_storage::p3d::StructureVaultReader<
@@ -1981,6 +2206,28 @@ pub fn compute_pv3dasm2_oligomer_interface_mask(
     >,
     chain_id: P3dChainId,
     self_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+) -> Option<Vec<bool>> {
+    compute_pv3dasm2_oligomer_interface_mask_with_filter(
+        p3d_reader,
+        chain_id,
+        self_atoms,
+        AssemblyPartnerFilter::IncludeAllAssembly1Partners,
+        None,
+    )
+}
+
+/// Filter-aware sibling of [`compute_pv3dasm2_oligomer_interface_mask`] supporting single-chain
+/// monomer exogenous-partner exclusion (`INV-MPNN-SITE-GATE-MULTINOISE-1`,
+/// `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+#[must_use]
+pub fn compute_pv3dasm2_oligomer_interface_mask_with_filter(
+    p3d_reader: &pvault_storage::p3d::StructureVaultReader<
+        pvault_storage::p3d::LocalP3dMmapStorage,
+    >,
+    chain_id: P3dChainId,
+    self_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    filter: AssemblyPartnerFilter,
+    tax_reader: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
 ) -> Option<Vec<bool>> {
     if self_atoms.is_empty() {
         return None;
@@ -2007,6 +2254,11 @@ pub fn compute_pv3dasm2_oligomer_interface_mask(
         .index_view()
         .chain_entry(chain_id)
         .is_some_and(|e| usize::from(e.span_len) == self_atoms.len());
+    let self_tax = if filter == AssemblyPartnerFilter::ExcludeCrossSpeciesPartners {
+        chain_tax_id_raw(p3d_reader, chain_id)
+    } else {
+        0
+    };
 
     let mut partner_cache: std::collections::HashMap<P3dChainId, Option<CachedPartnerChain>> =
         std::collections::HashMap::new();
@@ -2027,6 +2279,16 @@ pub fn compute_pv3dasm2_oligomer_interface_mask(
         let Some(partner_cid) = P3dChainId::new(op.source_chain_id) else {
             continue;
         };
+        if should_skip_assembly_partner_chain(
+            p3d_reader,
+            chain_id,
+            self_tax,
+            partner_cid,
+            filter,
+            tax_reader,
+        ) {
+            continue;
+        }
         let (partner_atoms_ref, partner_center, partner_radius) =
             if partner_cid == chain_id && self_is_full_chain {
                 (self_atoms, self_center_local, self_radius)
@@ -2539,6 +2801,11 @@ impl OligomerInterfaceAccum {
     }
 }
 
+/// Resolves `PV3DASM2` Biological Assembly 1 oligomer interface contacts and `ProteinMPNN`
+/// multichain backbone partner context for `chain_id`, admitting all Assembly 1 partners.
+///
+/// For single-chain monomer audits that exclude cross-species exogenous partners, use
+/// [`resolve_pv3dasm2_oligomer_context_with_filter`].
 #[must_use]
 pub fn resolve_pv3dasm2_oligomer_context(
     p3d_reader: &pvault_storage::p3d::StructureVaultReader<
@@ -2548,6 +2815,76 @@ pub fn resolve_pv3dasm2_oligomer_context(
     self_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
     max_total_residues: usize,
 ) -> Option<Pv3dAsm2OligomerContext> {
+    resolve_pv3dasm2_oligomer_context_with_filter(
+        p3d_reader,
+        chain_id,
+        self_atoms,
+        max_total_residues,
+        AssemblyPartnerFilter::IncludeAllAssembly1Partners,
+        None,
+    )
+}
+
+#[derive(Copy, Clone)]
+struct AssemblyPartnerFilterCtx<'a> {
+    p3d_reader:
+        &'a pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    self_cid: P3dChainId,
+    self_tax: u32,
+    filter: AssemblyPartnerFilter,
+    tax_reader: Option<&'a pvault_storage::taxonomy::TaxPvtaxView>,
+}
+
+impl<'a> AssemblyPartnerFilterCtx<'a> {
+    #[inline]
+    fn new(
+        p3d_reader: &'a pvault_storage::p3d::StructureVaultReader<
+            pvault_storage::p3d::LocalP3dMmapStorage,
+        >,
+        self_cid: P3dChainId,
+        filter: AssemblyPartnerFilter,
+        tax_reader: Option<&'a pvault_storage::taxonomy::TaxPvtaxView>,
+    ) -> Self {
+        let self_tax = if filter == AssemblyPartnerFilter::ExcludeCrossSpeciesPartners {
+            chain_tax_id_raw(p3d_reader, self_cid)
+        } else {
+            0
+        };
+        Self {
+            p3d_reader,
+            self_cid,
+            self_tax,
+            filter,
+            tax_reader,
+        }
+    }
+
+    #[inline]
+    fn skips(self, partner_cid: P3dChainId) -> bool {
+        should_skip_assembly_partner_chain(
+            self.p3d_reader,
+            self.self_cid,
+            self.self_tax,
+            partner_cid,
+            self.filter,
+            self.tax_reader,
+        )
+    }
+}
+
+/// Filter-aware sibling of [`resolve_pv3dasm2_oligomer_context`] supporting single-chain monomer
+/// exogenous-partner exclusion (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+#[must_use]
+pub fn resolve_pv3dasm2_oligomer_context_with_filter(
+    p3d_reader: &pvault_storage::p3d::StructureVaultReader<
+        pvault_storage::p3d::LocalP3dMmapStorage,
+    >,
+    chain_id: P3dChainId,
+    self_atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    max_total_residues: usize,
+    filter: AssemblyPartnerFilter,
+    tax_reader: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+) -> Option<Pv3dAsm2OligomerContext> {
     let frame = prepare_assembly1_self_frame(p3d_reader, chain_id, self_atoms)?;
     let iface_cutoff = pvault_3d::hse::OLIGOMER_INTERFACE_CONTACT_CUTOFF_A;
     let crop_cutoff = MPNN_PARTNER_INTERFACE_CROP_CUTOFF_A;
@@ -2555,6 +2892,7 @@ pub fn resolve_pv3dasm2_oligomer_context(
     let self_ca_blocks = (partner_budget > 0
         && self_atoms.len() >= pvault_3d::state3di::CA_BLOCK_MIN_CHAIN_LEN)
         .then(|| pvault_3d::state3di::CaBlockAabb::from_points_with(self_atoms, |a| a.ca));
+    let partner_filter = AssemblyPartnerFilterCtx::new(p3d_reader, chain_id, filter, tax_reader);
 
     let mut partner_cache: std::collections::HashMap<
         P3dChainId,
@@ -2571,29 +2909,29 @@ pub fn resolve_pv3dasm2_oligomer_context(
     let mut candidates: Vec<PartnerCropCandidate> = Vec::new();
 
     for (idx, &op) in frame.dedup_ops.iter().enumerate() {
-        if idx == frame.self_idx {
-            continue;
-        }
-        if op.source_chain_id == chain_id.get()
-            && is_near_duplicate_self_pose(
-                &frame.self_op,
-                &op,
-                frame.self_center_local,
-                frame.self_center_world,
-            )
+        if idx == frame.self_idx
+            || (op.source_chain_id == chain_id.get()
+                && is_near_duplicate_self_pose(
+                    &frame.self_op,
+                    &op,
+                    frame.self_center_local,
+                    frame.self_center_world,
+                ))
         {
             continue;
         }
-        let Some(partner_cid) = P3dChainId::new(op.source_chain_id) else {
+        let Some(partner_cid) =
+            P3dChainId::new(op.source_chain_id).filter(|&cid| !partner_filter.skips(cid))
+        else {
             continue;
         };
-        let cached_entry = partner_cache
+        let Some(cached) = partner_cache
             .entry(partner_cid)
-            .or_insert_with(|| load_cached_partner_complex_chain(p3d_reader, partner_cid));
-        let Some(cached) = cached_entry.as_ref() else {
+            .or_insert_with(|| load_cached_partner_complex_chain(p3d_reader, partner_cid))
+            .as_ref()
+        else {
             continue;
         };
-
         let Some((partner_center_world, rel_atoms)) =
             transform_partner_atoms_if_in_range(&frame, &op, cached, crop_cutoff.max(iface_cutoff))
         else {
@@ -2612,22 +2950,20 @@ pub fn resolve_pv3dasm2_oligomer_context(
                 iface_cutoff,
             );
         }
-
-        if partner_budget > 0 {
-            let op_slot = retained_ops.len();
-            if scan_partner_within_ca_cutoff(
+        if partner_budget > 0
+            && scan_partner_within_ca_cutoff(
                 self_atoms,
                 self_ca_blocks.as_deref(),
                 &rel_atoms,
-                op_slot,
+                retained_ops.len(),
                 crop_cutoff,
                 &mut candidates,
-            ) {
-                retained_ops.push(RetainedPartnerOpData {
-                    rel_atoms,
-                    partner_cid,
-                });
-            }
+            )
+        {
+            retained_ops.push(RetainedPartnerOpData {
+                rel_atoms,
+                partner_cid,
+            });
         }
     }
 

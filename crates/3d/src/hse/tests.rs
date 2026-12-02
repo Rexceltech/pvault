@@ -1657,6 +1657,7 @@ fn test_pross_dual_mode_soluble_mpnn_mode_a_clash_veto() {
             backbone_filter: ProssBackboneFilter::Unconstrained,
             quality_track: PerResidue3dQuality::Unannotated,
             mpnn_guidance: Some(ProssMpnnGuidance::MsaPlusMpnn { ddg_log_odds: &ddg }),
+            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
         },
     );
     let mode_a = mode_a_out.proposals;
@@ -1721,6 +1722,7 @@ fn test_pross_dual_mode_soluble_mpnn_mode_b_guards() {
                 ddg_log_odds: &ddg,
                 clade_neff: 12.0,
             }),
+            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
         },
     );
     assert_eq!(mode_b_out.gate_rejections.buried_hse, 1);
@@ -2172,6 +2174,7 @@ fn test_pross_structural_proline_exclusion_and_mode_b_shallow_veto() {
                 ddg_log_odds: &ddg_shallow,
                 clade_neff: 3.0,
             }),
+            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
         },
     )
     .proposals;
@@ -2229,6 +2232,7 @@ fn test_pross_mode_b_moderate_conservation_compat() {
                 ddg_log_odds: &ddg_mod,
                 clade_neff: 10.0,
             }),
+            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
         },
     )
     .proposals;
@@ -2347,4 +2351,80 @@ fn test_mark_interchain_interface_contacts_dual_aabb_cb_and_overlay() {
     );
     assert_eq!(rel[1].membrane, SiteMembraneContext::SOLUBLE);
     assert_eq!(rel[2].membrane, SiteMembraneContext::SOLUBLE);
+}
+
+#[test]
+fn test_pross_colloidal_charge_sign_policy_fallback_and_gate_ordering() {
+    // Site 0: both E (+2.0) and N (+1.2) pass evo + MPNN + delta_sap -> ExcludeAcidic falls back to N.
+    // Site 1: ONLY E (+2.0) passes evo + MPNN + delta_sap -> ExcludeAcidic increments colloidal_charge_blocked.
+    // Site 2: evo passes for E (+2.0) but MPNN vetoes all targets (-1.0) -> mpnn_vetoed (NOT colloidal_charge_blocked).
+    let spots = vec![
+        make_mpnn_test_spot(0, 4, 1.20),
+        make_mpnn_test_spot(1, 4, 1.20),
+        make_mpnn_test_spot(2, 4, 1.20),
+    ];
+    let mk_prior = |pos: usize, targets: &[(Residue, f32, u8)]| {
+        let mut p = ResidueEvolutionaryPrior {
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(pos),
+            wt_residue: Residue::W,
+            has_msa_coverage: true,
+            occupancy: 0.90,
+            shannon_entropy_bits: 1.80,
+            aa_log2_odds: [-2.0; 20],
+            aa_freq_pct: [0; 20],
+            ..ResidueEvolutionaryPrior::default()
+        };
+        for &(aa, lo, freq) in targets {
+            p.aa_log2_odds[aa.as_usize()] = lo;
+            p.aa_freq_pct[aa.as_usize()] = freq;
+        }
+        p
+    };
+    let priors = vec![
+        mk_prior(10, &[(Residue::E, 2.0, 30), (Residue::N, 1.2, 20)]),
+        mk_prior(11, &[(Residue::E, 2.0, 30)]),
+        mk_prior(12, &[(Residue::E, 2.0, 30)]),
+    ];
+    let mut ddg = vec![[-1.0_f32; 20]; 3];
+    ddg[0][Residue::E.as_usize()] = 1.50;
+    ddg[0][Residue::N.as_usize()] = 0.80;
+    ddg[1][Residue::E.as_usize()] = 1.50;
+    // Site 2: all targets fail MPNN (-1.0 < 0.0).
+
+    let allow_all = propose_pross_surface_rescue_ranked_with_options(
+        &spots,
+        &priors,
+        ProssRescueOptions {
+            backbone_filter: ProssBackboneFilter::Unconstrained,
+            quality_track: PerResidue3dQuality::Unannotated,
+            mpnn_guidance: Some(ProssMpnnGuidance::MsaPlusMpnn { ddg_log_odds: &ddg }),
+            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
+        },
+    );
+    assert_eq!(allow_all.proposals.len(), 2);
+    assert!(allow_all.proposals.iter().all(|m| m.target_aa == 'E'));
+    assert_eq!(allow_all.gate_rejections.colloidal_charge_blocked, 0);
+    assert_eq!(allow_all.gate_rejections.mpnn_vetoed, 1);
+
+    let excl_acidic = propose_pross_surface_rescue_ranked_with_options(
+        &spots,
+        &priors,
+        ProssRescueOptions {
+            backbone_filter: ProssBackboneFilter::Unconstrained,
+            quality_track: PerResidue3dQuality::Unannotated,
+            mpnn_guidance: Some(ProssMpnnGuidance::MsaPlusMpnn { ddg_log_odds: &ddg }),
+            colloidal_charge_policy: ProssColloidalChargeSignPolicy::ExcludeAcidic,
+        },
+    );
+    assert_eq!(excl_acidic.proposals.len(), 1);
+    assert_eq!(excl_acidic.proposals[0].position_1based.get(), 10);
+    assert_eq!(excl_acidic.proposals[0].target_aa, 'N');
+    assert_eq!(excl_acidic.gate_rejections.colloidal_charge_blocked, 1);
+    assert_eq!(excl_acidic.gate_rejections.mpnn_vetoed, 1);
+    assert!(
+        excl_acidic
+            .gate_rejections
+            .format_non_zero_breakdown()
+            .contains("colloidal_charge_blocked=1")
+    );
 }

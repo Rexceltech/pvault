@@ -42,11 +42,13 @@ use pvault_core::types::{
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::structure3d::{
-    Pv3dAsm2OligomerContext, compute_pv3dasm2_oligomer_interface_mask,
-    resolve_pv3dasm2_oligomer_context,
+    AssemblyPartnerFilter, Pv3dAsm2OligomerContext,
+    compute_pv3dasm2_oligomer_interface_mask_with_filter,
+    resolve_pv3dasm2_oligomer_context_with_filter,
 };
 use pvault_query::service::{MappedMpnnWeights, MpnnModelSet};
 use pvault_storage::p3d::{EnsembleResolutionSource, LocalP3dMmapStorage, StructureVaultReader};
+use pvault_storage::taxonomy::TaxPvtaxView;
 use std::sync::Arc;
 
 /// Minimum aligned identity (`90.0%`) required for single-construct `Mpnn3dOnly` scoring.
@@ -724,6 +726,8 @@ pub(crate) struct ChainMpnnCache {
     membrane: ModelBackboneCache,
     scratch: MpnnScratch,
     p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
+    tax_reader: Option<Arc<TaxPvtaxView>>,
+    partner_filter: AssemblyPartnerFilter,
     oligomer_ctx_key: Option<(BackboneIdentityKey, u64)>,
     oligomer_ctx: Option<Arc<Pv3dAsm2OligomerContext>>,
     base_rel_key: Option<AtomReliabilityCacheKey>,
@@ -735,14 +739,19 @@ pub(crate) struct ChainMpnnCache {
 }
 
 impl ChainMpnnCache {
-    /// Creates a fresh cache attached to an optional `.p3d` vault reader for `PV3DASM2`
-    /// Biological Assembly 1 oligomeric interface awareness (`INV-MPNN-SITE-GATE-MULTINOISE-1`).
+    /// Creates a fresh cache attached to an optional `.p3d` vault reader, optional `.pvtax`
+    /// taxonomy view, and explicit [`AssemblyPartnerFilter`] policy
+    /// (`INV-MPNN-SITE-GATE-MULTINOISE-1`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
     #[must_use]
-    pub(crate) fn with_p3d_reader(
+    pub(crate) fn with_p3d_and_policy(
         p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
+        tax_reader: Option<Arc<TaxPvtaxView>>,
+        partner_filter: AssemblyPartnerFilter,
     ) -> Self {
         Self {
             p3d_reader,
+            tax_reader,
+            partner_filter,
             ..Self::default()
         }
     }
@@ -812,9 +821,15 @@ impl ChainMpnnCache {
         if self.oligomer_ctx_key == Some(cache_key) {
             return self.oligomer_ctx.clone();
         }
-        let resolved =
-            resolve_pv3dasm2_oligomer_context(reader, chain_id, &p3d.atoms0, MAX_MPNN_RESIDUES)
-                .map(Arc::new);
+        let resolved = resolve_pv3dasm2_oligomer_context_with_filter(
+            reader,
+            chain_id,
+            &p3d.atoms0,
+            MAX_MPNN_RESIDUES,
+            self.partner_filter,
+            self.tax_reader.as_deref(),
+        )
+        .map(Arc::new);
         self.oligomer_ctx_key = Some(cache_key);
         self.oligomer_ctx.clone_from(&resolved);
         resolved
@@ -849,9 +864,13 @@ impl ChainMpnnCache {
             } else if let Some(reader) = self.p3d_reader.as_deref() {
                 let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
                     p3d.resolved_3d.source;
-                if let Some(iface_mask) =
-                    compute_pv3dasm2_oligomer_interface_mask(reader, chain_id, &p3d.atoms0)
-                {
+                if let Some(iface_mask) = compute_pv3dasm2_oligomer_interface_mask_with_filter(
+                    reader,
+                    chain_id,
+                    &p3d.atoms0,
+                    self.partner_filter,
+                    self.tax_reader.as_deref(),
+                ) {
                     overlay_oligomeric_interface_onto_reliability(&iface_mask, &mut track);
                 }
             }

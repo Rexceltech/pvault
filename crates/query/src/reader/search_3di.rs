@@ -30,7 +30,7 @@ use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::syncmer_index::{
     SYNCMER_SHORTLIST_GATE, State3DiSyncmerQuerySpec, SyncmerBatchQuerySpec, SyncmerClusterIndex,
     query_syncmer_3di_expanded_shortlist, query_syncmer_shortlist_for_spec,
-    query_syncmer_shortlist_from_buckets,
+    query_syncmer_shortlist_score_ranked_from_buckets,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -1583,14 +1583,13 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
             query_residues,
             &mut query_1d_buckets,
         );
-        let Some(shortlist) = query_syncmer_shortlist_from_buckets(
+        let gate = max_candidates.min(SYNCMER_SHORTLIST_GATE);
+        let Some(shortlist) = query_syncmer_shortlist_score_ranked_from_buckets(
             p1d_syncmer,
             &query_1d_buckets,
             query_residues.len(),
             &cluster_idx,
-            None,
-            None,
-            max_candidates.clamp(16, SYNCMER_SHORTLIST_GATE),
+            gate,
         ) else {
             return Vec::new();
         };

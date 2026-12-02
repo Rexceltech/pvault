@@ -2415,6 +2415,35 @@ impl ExcisedFunctionalMotifId {
         }
     }
 
+    /// Parses a wire `motif_id` string back into its canonical [`ExcisedFunctionalMotifId`].
+    #[inline]
+    #[must_use]
+    pub fn from_id_str(motif_id: &str) -> Option<Self> {
+        match motif_id {
+            "myristoylation_n_gly" => Some(Self::MyristoylationNGly),
+            "prenylation_caax" => Some(Self::PrenylationCaax),
+            "peroxisomal_pts1" => Some(Self::PeroxisomePts1),
+            "peroxisomal_pts2" => Some(Self::PeroxisomePts2),
+            "er_retention_kdel" => Some(Self::ErRetentionKdel),
+            "er_dilysine_kkxx" => Some(Self::ErDilysineKkxx),
+            "nls_monopartite" => Some(Self::NlsMonopartite),
+            "bipartite_nls" => Some(Self::BipartiteNls),
+            "nuclear_export_nes" => Some(Self::NesCrm1),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` iff this motif is a eukaryotic nuclear import/export signal (`NLS`/`CRM1 NES`)
+    /// that is biologically absent in prokaryotes (`INV-CROP-PROKARYOTIC-NUCLEAR-MOTIF-1`).
+    #[inline]
+    #[must_use]
+    pub const fn is_eukaryotic_nuclear(self) -> bool {
+        matches!(
+            self,
+            Self::NlsMonopartite | Self::BipartiteNls | Self::NesCrm1
+        )
+    }
+
     #[inline]
     #[must_use]
     pub const fn label(self) -> &'static str {

@@ -904,13 +904,20 @@ fn format_missing_initiator_met_remediation(
 
 fn emit_crop_excised_functional_motifs(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
+    policy: AuditPolicyContext,
     biology: ChainBiologyClass,
     raw_membrane_n_term_topology: MembraneNTermTopology,
     out: &mut DiagnosticSink,
 ) {
     let Some(crop) = chain.soluble_core_crop.as_ref() else {
         return;
+    };
+    let motif_ctx = crate::crop_3d::RemovedMotifPlausibilityCtx {
+        intent: policy.intent,
+        raw_membrane_n_term_topology,
+        has_signal_peptide: biology.signal_peptide.is_active(),
+        requested_host: policy.host,
+        taxonomic_kingdom: biology.effective_taxonomic_kingdom(),
     };
     let plausible_removed: Vec<&pvault_core::biophysics::RemovedFunctionalMotifDto> = crop
         .removed_functional_motifs
@@ -919,9 +926,7 @@ fn emit_crop_excised_functional_motifs(
             crate::crop_3d::is_removed_functional_motif_compartment_plausible(
                 m,
                 &crop.topology_spans,
-                intent,
-                raw_membrane_n_term_topology,
-                biology.signal_peptide.is_active(),
+                motif_ctx,
             )
         })
         .collect();
@@ -1024,7 +1029,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
     if term_arch.slice_kind.is_cropped() {
         emit_crop_excised_functional_motifs(
             chain,
-            intent,
+            policy,
             biology,
             raw_membrane_n_term_topology,
             out,

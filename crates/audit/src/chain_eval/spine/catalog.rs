@@ -22,7 +22,10 @@ use pvault_core::types::{
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::service::VaultService;
 use pvault_query::service::discovery::PrecomputedCluster3d;
-use pvault_query::service::structure3d::{TemplateCoverageTier, TemplateIdentityTier};
+use pvault_query::service::structure3d::{
+    MonomerAssemblyPreference, StructuralAccuracyTier, TemplateCoverageTier, TemplateIdentityTier,
+    chain_has_cross_species_assembly1_partner,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     CrossTableJoinKey, LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader,
@@ -87,6 +90,7 @@ struct FreshCatalogEntrySpec<'a> {
     exact_anchor: Option<ExactMemberAnchor>,
     structural_hits: &'a [P3dStructuralSearchHitDto],
     is_monomer: bool,
+    monomer_pref: MonomerAssemblyPreference,
     multimer_has_shared_exact: bool,
 }
 
@@ -164,6 +168,8 @@ pub(super) fn extract_solved_promotion_targets(
             let ranked = crate::multimer::rank_monomer_pdb_novelty_hit_indices(
                 hits,
                 p3d_opt,
+                None,
+                MonomerAssemblyPreference::Neutral,
                 query_low_complexity,
             );
             for orig_idx in ranked {
@@ -371,6 +377,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 target_cid: spec.target_cid,
                 exact_member_anchor: spec.exact_anchor,
                 structural_hits: spec.structural_hits,
+                monomer_pref: spec.monomer_pref,
             });
         let primary_exp_cid = dual_track
             .primary_3d
@@ -477,6 +484,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return ResolvedTemplateCatalog { entries };
         }
         let is_monomer = n == 1;
+        let monomer_pref = super::monomer_pref_for_prepared(input.prepared);
         let multimer_has_shared_exact = n > 1
             && crate::multimer::multimer_hits_already_have_exact_shared_stem(
                 p3d,
@@ -525,6 +533,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     exact_anchor: rep_anchor,
                     structural_hits: input.per_chain_hits.hits_for_chain(sub_rep_idx),
                     is_monomer,
+                    monomer_pref,
                     multimer_has_shared_exact,
                 });
                 if is_multi_copy {
@@ -666,60 +675,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         {
             return;
         }
-        let should_promote = match resolved.primary_3d.as_deref() {
-            None => true,
-            Some(inc)
-                if !inc
-                    .resolved_3d
-                    .structure_source
-                    .is_some_and(StructureSource::is_experimental) =>
-            {
-                let inc_proj = AtomConstructProjection::<Construct>::build(inc, cargo_residues);
-                let inc_cov = inc_proj.projected_identity_and_coverage(
-                    inc.active_3d_residues(),
-                    cargo_residues,
-                    sp_cleavage_pos,
-                );
-                let solved_tier = (
-                    TemplateIdentityTier::from_pct_id(best.pct_id_1d),
-                    TemplateCoverageTier::from_pct(best.eff_cov),
-                );
-                let inc_tier = (
-                    TemplateIdentityTier::from_pct_id(inc_cov.pct_id_1d),
-                    TemplateCoverageTier::from_pct(inc_cov.effective_cov_pct(false)),
-                );
-                solved_tier <= inc_tier
-            }
-            Some(inc) => {
-                let inc_proj = AtomConstructProjection::<Construct>::build(inc, cargo_residues);
-                let inc_cov = inc_proj.projected_identity_and_coverage(
-                    inc.active_3d_residues(),
-                    cargo_residues,
-                    sp_cleavage_pos,
-                );
-                let inc_eff_cov = inc_cov.effective_cov_pct(true);
-                match best.target.origin {
-                    SolvedPromotionOrigin::SharedAssembly => {
-                        if precomputed_template_matches_pdb_id(inc, best.target.pdb_id_str()) {
-                            best.eff_cov > inc_eff_cov
-                        } else {
-                            best.eff_cov
-                                .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
-                                >= inc_eff_cov
-                        }
-                    }
-                    SolvedPromotionOrigin::PerChainMonomerFallback => {
-                        let cov_ok = best
-                            .eff_cov
-                            .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
-                            >= inc_eff_cov;
-                        (best.pct_id_1d > inc_cov.pct_id_1d && cov_ok)
-                            || (best.pct_id_1d == inc_cov.pct_id_1d && best.eff_cov > inc_eff_cov)
-                    }
-                }
-            }
-        };
-        if !should_promote {
+        if !self.should_promote_solved_template(
+            spec.monomer_pref,
+            resolved.primary_3d.as_deref(),
+            cargo_residues,
+            sp_cleavage_pos,
+            &best,
+        ) {
             return;
         }
         // Promoted template is experimental; clear any secondary experimental ref (`AUDIT-KI-06`).
@@ -734,5 +696,107 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             resolved.afdb_disorder_track =
                 validate_afdb_disorder_candidate_arc(prev, cargo_residues);
         }
+    }
+
+    fn should_promote_solved_template(
+        self,
+        monomer_pref: MonomerAssemblyPreference,
+        incumbent: Option<&PrecomputedCluster3d>,
+        cargo_residues: &[Residue],
+        sp_cleavage_pos: usize,
+        best: &BestSolvedPromotionCandidate,
+    ) -> bool {
+        let Some(inc) = incumbent else {
+            return true;
+        };
+        let inc_proj = AtomConstructProjection::<Construct>::build(inc, cargo_residues);
+        let inc_cov = inc_proj.projected_identity_and_coverage(
+            inc.active_3d_residues(),
+            cargo_residues,
+            sp_cleavage_pos,
+        );
+        if !inc
+            .resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental)
+        {
+            let solved_tier = (
+                TemplateIdentityTier::from_pct_id(best.pct_id_1d),
+                TemplateCoverageTier::from_pct(best.eff_cov),
+            );
+            let inc_tier = (
+                TemplateIdentityTier::from_pct_id(inc_cov.pct_id_1d),
+                TemplateCoverageTier::from_pct(inc_cov.effective_cov_pct(false)),
+            );
+            return solved_tier <= inc_tier;
+        }
+        let inc_eff_cov = inc_cov.effective_cov_pct(true);
+        match best.target.origin {
+            SolvedPromotionOrigin::SharedAssembly => {
+                if self.monomer_cross_species_blocks_shared_promotion(
+                    monomer_pref,
+                    inc,
+                    (inc_cov.pct_id_1d, inc_eff_cov),
+                    best,
+                ) {
+                    false
+                } else if precomputed_template_matches_pdb_id(inc, best.target.pdb_id_str()) {
+                    best.eff_cov > inc_eff_cov
+                } else {
+                    best.eff_cov
+                        .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
+                        >= inc_eff_cov
+                }
+            }
+            SolvedPromotionOrigin::PerChainMonomerFallback => {
+                let cov_ok = best
+                    .eff_cov
+                    .saturating_add(SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT)
+                    >= inc_eff_cov;
+                (best.pct_id_1d > inc_cov.pct_id_1d && cov_ok)
+                    || (best.pct_id_1d == inc_cov.pct_id_1d && best.eff_cov > inc_eff_cov)
+            }
+        }
+    }
+
+    /// Guards single-chain monomer Phase-C reconciliation (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
+    /// `INV-PR1-TEMPLATE-AUTHORITY-1`): prevents a cross-species heterologous `SharedAssembly`
+    /// target from overwriting a clean monomeric, homomeric, or same-species Phase-A `primary_3d`
+    /// within the same `(identity_tier, coverage_tier, accuracy_tier)` equivalence class.
+    fn monomer_cross_species_blocks_shared_promotion(
+        self,
+        monomer_pref: MonomerAssemblyPreference,
+        incumbent: &PrecomputedCluster3d,
+        (inc_pct_id_1d, inc_eff_cov): (u8, u8),
+        best: &BestSolvedPromotionCandidate,
+    ) -> bool {
+        if monomer_pref != MonomerAssemblyPreference::PreferSameSpeciesOrMonomer {
+            return false;
+        }
+        let Some(p3d) = self.structure_vault() else {
+            return false;
+        };
+        let tax_view = self.active_taxonomy_view();
+        let inc_cid = precomputed_chain_id(incumbent);
+        let inc_cross = chain_has_cross_species_assembly1_partner(p3d, inc_cid, tax_view);
+        let cand_cross =
+            chain_has_cross_species_assembly1_partner(p3d, best.target.source_cid, tax_view);
+        if inc_cross || !cand_cross {
+            return false;
+        }
+        let soa = p3d.index_view().soa_3d();
+        let inc_res = soa.resolution_hundredths_at(inc_cid.get() as usize);
+        let cand_res = soa.resolution_hundredths_at(best.target.source_cid.get() as usize);
+        let inc_tier = (
+            TemplateIdentityTier::from_pct_id(inc_pct_id_1d),
+            TemplateCoverageTier::from_pct(inc_eff_cov),
+            StructuralAccuracyTier::from_experimental_and_hundredths(true, inc_res).0,
+        );
+        let cand_tier = (
+            TemplateIdentityTier::from_pct_id(best.pct_id_1d),
+            TemplateCoverageTier::from_pct(best.eff_cov),
+            StructuralAccuracyTier::from_experimental_and_hundredths(true, cand_res).0,
+        );
+        cand_tier >= inc_tier
     }
 }

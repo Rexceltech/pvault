@@ -134,6 +134,7 @@ pub(super) fn derive_test_biology_class(
         compartment_flags,
         complexity: crate::chain_eval::SequenceComplexityClass::Normal,
         authoritative_kingdom: crate::chain_eval::TaxonomicKingdom::Unknown,
+        taxonomic_kingdom: crate::chain_eval::TaxonomicKingdom::Unknown,
     }
 }
 

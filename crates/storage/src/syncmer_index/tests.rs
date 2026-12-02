@@ -988,3 +988,65 @@ fn test_scored_syncmer_adaptive_sparse_fallback_recovers_single_hit_below_multi_
         "adaptive 2->1 sparse Stage-0 fallback must retain multi-hit cid=5 AND recover single-hit cid=19: {hits:?}"
     );
 }
+
+#[test]
+fn query_syncmer_shortlist_score_ranked_prefers_high_ordinal_exact_over_low_ordinal_partial() {
+    let query_str = concat!(
+        "MCAARLAAAAAAAQSVYAFSARPLAGGEPVSLGSLRGKVLLIENVASLUGTTVRDYTQMN",
+        "ELQRRLGPRGLVVLGFPCNQFGHQENAKNEEILNSLKYVRPGGGFEPNFMLFEKCEVNGA"
+    )
+    .replace('U', "C");
+    let query: Vec<pvault_core::types::Residue> = query_str
+        .bytes()
+        .map(|b| pvault_core::types::Residue::from_ascii(b).expect("ascii"))
+        .collect();
+    let mut query_buckets = Vec::new();
+    extract_open_syncmers_residues(&query, &mut query_buckets);
+    assert!(query_buckets.len() >= 10, "expected >= 10 query syncmers");
+
+    let mut sink = SyncmerIndexSink::new();
+    let mut clusters: Vec<RawClusterMeta> = Vec::new();
+    // Low ordinals 0..19: partial homologs matching only the first 4 syncmers.
+    let partial_buckets = &query_buckets[..4];
+    for cid in 0..19u32 {
+        sink.append_cluster(cid, 120, partial_buckets, None)
+            .expect("append partial");
+        clusters.push(RawClusterMeta {
+            first_seq_id: cid,
+            member_count: 1,
+            centroid_len: 120,
+            delta_shard_id: 0,
+            delta_block_len: 0,
+            delta_block_offset: 0,
+            centroid_data_offset: 0,
+        });
+    }
+    // High ordinal 19: exact 100% match sharing all query syncmers.
+    sink.append_cluster(19, 120, &query_buckets, None)
+        .expect("append exact");
+    clusters.push(RawClusterMeta {
+        first_seq_id: 19,
+        member_count: 1,
+        centroid_len: 120,
+        delta_shard_id: 0,
+        delta_block_len: 0,
+        delta_block_offset: 0,
+        centroid_data_offset: 0,
+    });
+
+    let bytes = sink.build_single_shard_in_memory().expect("build");
+    let view = SyncmerIndexView::from_validated(&bytes).expect("view");
+    let ranked = query_syncmer_shortlist_score_ranked_from_buckets(
+        view,
+        &query_buckets,
+        query.len(),
+        &clusters,
+        4,
+    )
+    .expect("score-ranked shortlist");
+    assert_eq!(ranked.len(), 4);
+    assert_eq!(
+        ranked[0], 19,
+        "high-ordinal exact match cid=19 must sort first by syncmer score: {ranked:?}"
+    );
+}

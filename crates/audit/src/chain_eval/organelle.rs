@@ -1072,6 +1072,7 @@ mod tests {
                 compartment_flags: CompartmentHintFlags::NONE,
                 complexity: super::super::biology::SequenceComplexityClass::Normal,
                 authoritative_kingdom: TaxonomicKingdom::Unknown,
+                taxonomic_kingdom: TaxonomicKingdom::Unknown,
             },
             cleavage_profile,
             builtin_fusion: None,

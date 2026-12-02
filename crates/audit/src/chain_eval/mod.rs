@@ -1745,10 +1745,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // cluster-derived annotations/cofactor hints off into Stage 2 (`INV-P0-3-STAGE2-ANCHOR-SSOT-1`).
         let (stage1, stage1_meta) = self.evaluate_chain_biology_stage1(input);
 
-        // Shared per-chain MPNN cache initialized once with `.p3d` BioAssembly 1 reader
-        // (`RM-162`/`RM-164`/`RM-165`).
-        let mut mpnn_cache =
-            mpnn::ChainMpnnCache::with_p3d_reader(self.0.structure_vault().cloned());
+        // Shared per-chain MPNN cache initialized once with `.p3d` BioAssembly 1 reader and
+        // monomer exogenous-partner filter (`RM-162`/`RM-164`/`RM-165`,
+        // `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+        let partner_filter = if input.stoichiometry.is_multimer() {
+            pvault_query::service::structure3d::AssemblyPartnerFilter::IncludeAllAssembly1Partners
+        } else {
+            pvault_query::service::structure3d::AssemblyPartnerFilter::ExcludeCrossSpeciesPartners
+        };
+        let mut mpnn_cache = mpnn::ChainMpnnCache::with_p3d_and_policy(
+            self.0.structure_vault().cloned(),
+            self.active_taxonomy_arc(),
+            partner_filter,
+        );
 
         // Stage 2: unified `0..=N` homology, `ResolvedClusterAnchor` SSOT, clade conservation
         // (`RW-12` `neff` SSOT), & fitness.
@@ -2306,6 +2315,7 @@ fn finalize_stage4_biology_and_cofactor_gates(
         compartment_flags,
         complexity,
         authoritative_kingdom: bundle.authoritative_kingdom,
+        taxonomic_kingdom: bundle.taxonomic_kingdom,
     };
     let cleared_cofactor_pocket_mask = apply_pure_antibody_substrate_gate(
         biology,
@@ -3316,11 +3326,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // Stage 3.1: Admit `0..=N` 3D domains + resolve per-domain holo (`N >= 2`) + backfill
         // `.pdom` + classify topology/Ig + materialize primary `resolved_3d_mask` STRICTLY BEFORE
         // cropping and rescue (`RW-6`, deleting `refresh_evo_crop_3d_ctx_from_pdom`).
-        let admitted = self.admit_chain_3d_domains(chain_slice, query, spine, stage1, stage2);
+        let monomer_pref = if input.stoichiometry.is_multimer() {
+            pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral
+        } else {
+            pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
+        };
+        let admitted =
+            self.admit_chain_3d_domains(chain_slice, query, spine, stage1, stage2, monomer_pref);
         let resolved_3d_mask =
             ChainStructuralModel::compute_resolved_3d_mask(&admitted, chain_slice.len());
         let (final_pdom, topology_class, ig_class_stage3) =
             self.resolve_stage3_pdom_and_topology(input, stage1, stage2, &admitted);
+        let taxonomic_kingdom = self.resolve_chain_taxonomic_kingdom(input, stage2.annotations());
 
         // Stage 3.2: 4-Layer 3D soluble-core cropping consuming authoritative `topology_class`,
         // `admitted_domains` (`0..=N`), and Stage 1's `cargo_cleavage_profile`.
@@ -3332,6 +3349,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &super::crop_3d::FourLayerCropInput {
                 construct_slice: chain_slice,
                 intent: query.intent,
+                requested_host: query.host,
+                taxonomic_kingdom,
                 topology_class,
                 raw_membrane_n_term_topology: stage1.raw_membrane_n_term_topology,
                 has_signal_peptide: stage1.resolved_sp.is_active(),

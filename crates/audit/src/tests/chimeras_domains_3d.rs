@@ -9,7 +9,7 @@ use pvault_3d::state3di::extract_3di_sequence;
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto};
 use pvault_core::biophysics::{
     CleavageEvalOptions, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    ConstructDiagnosticSeverity, DisorderSpanProvenance, MembraneNTermTopology,
+    ConstructDiagnosticSeverity, DisorderSpanProvenance, ExpressionHost, MembraneNTermTopology,
     SignalPeptideOverride, TopologySpanKind, compute_soluble_core_crop,
     evaluate_cleavage_and_mature_profile_with_options,
 };
@@ -221,7 +221,13 @@ fn composite_p1d_fallback_upgrades_holo_pdb_and_preserves_zn() {
     let empty_spine = PrecomputedChainSpine::empty_short_circuit(dom_res.len());
     let id_map = DomainResidueMap::identity(dom_res.len());
     let best = audit1
-        .resolve_window_best_match(&dom_res, &id_map, ClusterId::ZERO, &empty_spine)
+        .resolve_window_best_match(
+            &dom_res,
+            &id_map,
+            ClusterId::ZERO,
+            &empty_spine,
+            pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
+        )
         .expect("7U5X_A");
     assert_eq!(
         (
@@ -277,7 +283,13 @@ fn composite_p1d_fallback_promotes_afdb_disorder_and_never_regresses() {
         ],
     );
     let best2 = crate::AuditSvc(&h2.service)
-        .resolve_window_best_match(&dom2, &id_map, ClusterId::ZERO, &empty_spine)
+        .resolve_window_best_match(
+            &dom2,
+            &id_map,
+            ClusterId::ZERO,
+            &empty_spine,
+            pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
+        )
         .expect("8ABC_A");
     assert_eq!(
         (
@@ -312,7 +324,13 @@ fn composite_p1d_fallback_promotes_afdb_disorder_and_never_regresses() {
         ],
     );
     let best3 = crate::AuditSvc(&h3.service)
-        .resolve_window_best_match(&dom2, &id_map, ClusterId::ZERO, &empty_spine)
+        .resolve_window_best_match(
+            &dom2,
+            &id_map,
+            ClusterId::ZERO,
+            &empty_spine,
+            pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
+        )
         .expect("AFDB retained");
     assert_eq!(
         (
@@ -2228,6 +2246,8 @@ fn w3_rw6_composite_2domain_crop_uses_unioned_masks_and_stage31_holo_isolation()
     let out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent: ConstructCompartmentIntent::Cytosolic,
+        requested_host: ExpressionHost::Auto,
+        taxonomic_kingdom: crate::chain_eval::TaxonomicKingdom::Unknown,
         topology_class: ChainTopologyClass::Globular,
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         has_signal_peptide: false,
@@ -3325,6 +3345,7 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
         &short_chain,
         &csr_empty,
         None,
+        None,
         &[PreparedChainState::from_raw_short_peptide(
             short_chain[0].clone(),
         )],
@@ -3891,6 +3912,7 @@ fn eval_composite_with_poisoned_spine(
             crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(
                 false,
             ),
+            pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
         )
         .expect("admitted");
     let resolved_3d_mask = ChainStructuralModel::compute_resolved_3d_mask(&admitted, seq.len());
@@ -4545,6 +4567,8 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
     let out = resolve_4layer_3d_soluble_core_crop(&FourLayerCropInput {
         construct_slice: poly,
         intent: ConstructCompartmentIntent::Cytosolic,
+        requested_host: ExpressionHost::Auto,
+        taxonomic_kingdom: crate::chain_eval::TaxonomicKingdom::Unknown,
         topology_class: ChainTopologyClass::Globular,
         raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
         has_signal_peptide: false,
@@ -4602,6 +4626,7 @@ fn dual_track_afdb_primary_and_distant_afdb_abstention() {
             target_cid: ClusterId::new(0),
             exact_member_anchor: None,
             structural_hits: &[],
+            monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
         },
     );
     assert!(r_af.primary_3d.is_some() && r_af.afdb_disorder_track.is_none());
@@ -4641,6 +4666,7 @@ fn dual_track_afdb_primary_and_distant_afdb_abstention() {
             target_cid: ClusterId::new(0),
             exact_member_anchor: None,
             structural_hits: &[],
+            monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
         },
     );
     assert_eq!(
@@ -4717,6 +4743,7 @@ fn dual_track_stage5_fallback_prefers_full_length_afdb_over_distant_or_partial_p
             target_cid: None,
             exact_member_anchor: None,
             structural_hits: &hits_s5,
+            monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
         },
     );
     assert_eq!(
@@ -4778,6 +4805,7 @@ fn dual_track_gapped_projection_defeats_inflated_query_span() {
             target_cid: None,
             exact_member_anchor: None,
             structural_hits: &hits_gap,
+            monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
         },
     );
     assert_eq!(
@@ -4832,6 +4860,7 @@ fn dual_track_chimeric_by_accession_fusions_never_starve_stage5_nmr() {
             target_cid: ClusterId::new(0),
             exact_member_anchor: None,
             structural_hits: &hits_chim,
+            monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
         },
     );
     assert_eq!(
@@ -6486,6 +6515,7 @@ fn audit_ki06_afdb_primary_hands_off_secondary_mature_pdb_and_prefers_mature_cov
             target_cid: Some(ClusterId::ZERO),
             exact_member_anchor: None,
             structural_hits: hits.hits_for_chain(0),
+            monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
         },
     );
     assert_eq!(
@@ -6596,6 +6626,7 @@ fn audit_ki06_sub50_coverage_mature_pdb_decoded_in_primary_promotion_is_not_blac
             target_cid: Some(ClusterId::ZERO),
             exact_member_anchor: None,
             structural_hits: &[],
+            monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
         },
     );
     assert_eq!(
@@ -6970,4 +7001,201 @@ fn w3b_tenant_filter_excluding_centroid_blocks_preemption_and_accession_leak() {
     assert!(rep_c.chains[0].matched_seq_id.is_none());
     assert!(rep_c.chains[0].matched_accession.is_none());
     assert!(rep_c.chains[0].construct_fitness.is_none());
+}
+
+fn build_ki11a_lockstep_vault(
+    dir: &std::path::Path,
+    tem1_seq: &str,
+) -> (
+    Vec<Residue>,
+    Arc<pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>>,
+    TestVaultHandle,
+) {
+    use pvault_core::types::{
+        ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
+        CHAIN_ASM_FLAG_IN_ASSEMBLY1, ExperimentalResolution, RawAssemblyOp, RawChainAssemblyMeta,
+        TaxId,
+    };
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+
+    let seq = parse_res(tem1_seq);
+    let torsions = vec![
+        (
+            -57.0_f32.to_radians(),
+            -47.0_f32.to_radians(),
+            core::f32::consts::PI,
+        );
+        seq.len()
+    ];
+    let atoms = synthesize_ideal_backbone(&seq, &torsions);
+    let state0 = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None).expect("frame");
+    let states_3di = extract_3di_sequence(&atoms);
+
+    let p3d_path = dir.join("ki11a_lockstep.p3d");
+    let mk_op = |source_chain_id: u32, tx: f32, label: &str| RawAssemblyOp {
+        rot_3x3: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        trans: [tx, 0.0, 0.0],
+        source_chain_id,
+        mate_chain_label: RawAssemblyOp::encode_mate_chain_label(label),
+        flags: ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK,
+        assembly_id: 1,
+        reserved: [0; 6],
+    };
+    let mut pw = StructureVaultWriter::new();
+    let eid_cross = pw
+        .register_assembly_entry(&[mk_op(0, 0.0, "A"), mk_op(1, 5.5, "B")])
+        .expect("eid");
+    let asm_flags = CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1;
+    for (acc, tax, res_h, total_chains, eid_opt) in [
+        ("9Q0C_A", 562u32, 178u16, 2u16, Some(eid_cross)),
+        ("9Q0C_B", 1901, 178, 2, Some(eid_cross)),
+        ("1XPB_A", 562, 190, 1, None),
+    ] {
+        let mut prep = StructureVaultWriter::prepare_chain_input_with_license(
+            P3dChainInput {
+                accession: acc.to_owned(),
+                secondary_accession: Some("P62593".to_owned()),
+                description: acc.to_owned(),
+                tax_id: TaxId::new(tax),
+                residues: seq.clone(),
+                span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len()).expect("len"))
+                    .expect("span"),
+                resolution: ExperimentalResolution::from_hundredths(res_h),
+                source: StructureSource::WwPdb,
+                col0_quality_q: 36,
+                col1_worst_quality_q: 44,
+                states_3di: states_3di.clone(),
+                state0_frame: state0.clone(),
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            },
+            None,
+        )
+        .expect("prep");
+        prep.common.assembly_meta = RawChainAssemblyMeta {
+            assembly1_homomer_copies: 1,
+            assembly1_total_chains: total_chains,
+            flags: asm_flags,
+            reserved: [0; 3],
+        };
+        if let Some(eid) = eid_opt {
+            prep.common.assembly_entry_id = eid;
+        }
+        pw.add_prepared_chain(prep).expect("add");
+    }
+    pw.finish(&p3d_path).expect("finish");
+    let p3d_reader = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open"))
+            .expect("p3d"),
+    );
+
+    let sto = make_deep_cluster_sto("TEM1_FAM", "P62593", tem1_seq, &[]);
+    let mut h = crate::tests::fixtures::TestVaultBuilder::new()
+        .stockholm(&sto)
+        .build();
+    h.service = h.service.with_structure_vault(Arc::clone(&p3d_reader));
+    (seq, p3d_reader, h)
+}
+
+#[test]
+fn ki11a_monomer_phase_a_stage5_phase_c_lockstep_prefers_monomer_over_cross_species() {
+    const TEM1_LIKE: &str = concat!(
+        "HPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRVD",
+        "AGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGP"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (seq, p3d_reader, h) = build_ki11a_lockstep_vault(tmp.path(), TEM1_LIKE);
+    let svc = &h.service;
+
+    let hits = vec![
+        stage5_hit(
+            svc,
+            "9Q0C_A",
+            "wwpdb",
+            Some(1.78),
+            (100, 100),
+            (1, 120),
+            120,
+        ),
+        stage5_hit(
+            svc,
+            "1XPB_A",
+            "wwpdb",
+            Some(1.90),
+            (100, 100),
+            (1, 120),
+            120,
+        ),
+    ];
+
+    // 1. Phase-A DualTrackTemplateResolveSpec: PreferSameSpeciesOrMonomer picks 1XPB_A, Neutral picks 9Q0C_A.
+    let poly = PolypeptideSlice::full_length(&seq);
+    let r_mono = crate::AuditSvc(svc).resolve_primary_and_disorder_3d_templates(
+        &DualTrackTemplateResolveSpec {
+            header: ">TEM1",
+            construct_slice: poly,
+            sp_override: SignalPeptideOverride::Predicted,
+            target_cid: Some(ClusterId::ZERO),
+            exact_member_anchor: None,
+            structural_hits: &hits,
+            monomer_pref:
+                pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+        },
+    );
+    assert_eq!(
+        r_mono
+            .primary_3d
+            .as_deref()
+            .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
+        Some("1XPB_A")
+    );
+    let r_neut = crate::AuditSvc(svc).resolve_primary_and_disorder_3d_templates(
+        &DualTrackTemplateResolveSpec {
+            header: ">TEM1",
+            construct_slice: poly,
+            sp_override: SignalPeptideOverride::Predicted,
+            target_cid: Some(ClusterId::ZERO),
+            exact_member_anchor: None,
+            structural_hits: &hits,
+            monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral,
+        },
+    );
+    assert_eq!(
+        r_neut
+            .primary_3d
+            .as_deref()
+            .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
+        Some("9Q0C_A")
+    );
+
+    // 2. Stage-5 monomer novelty ranking puts 1XPB_A first even when 9Q0C_A precedes it.
+    let ranked = crate::multimer::rank_monomer_pdb_novelty_hit_indices(
+        &hits,
+        Some(p3d_reader.as_ref()),
+        None,
+        pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+        false,
+    );
+    assert_eq!(ranked, vec![1, 0]);
+
+    // 3. Full single-chain audit locks Stage-5 shared_pdb_assemblies[0] AND Phase-C primary surface onto 1XPB.
+    let mut csr = ChainStructuralHitCsr::with_chain_capacity(1);
+    csr.push_chain_hits(hits);
+    let rep = run_core_audit_with_hits(svc, &format!(">TEM1\n{TEM1_LIKE}\n"), &csr);
+    assert_eq!(
+        rep.shared_pdb_assemblies.first().map(|a| a.pdb_id.as_str()),
+        Some("1XPB"),
+        "Stage-5 monomer novelty must select clean monomer 1XPB"
+    );
+    assert_eq!(
+        rep.chains[0]
+            .surface_audit
+            .as_ref()
+            .and_then(|s| s.template_accession.as_deref()),
+        Some("1XPB_A"),
+        "Phase-C primary 3D must stay locked on clean monomer 1XPB_A (no overwrite to 9Q0C_A)"
+    );
 }

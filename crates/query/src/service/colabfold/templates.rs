@@ -1038,7 +1038,7 @@ impl<S: VaultStorage> VaultService<S> {
         buf.extend(p3d.query_1d_syncmer_candidates(
             query_residues,
             source_filter,
-            max_direct_candidates,
+            max_direct_candidates.saturating_mul(4),
         ));
 
         if let Some(bundle) = msa_bundle {
@@ -1754,7 +1754,7 @@ impl<S: VaultStorage> VaultService<S> {
         buf.extend(p3d.query_1d_syncmer_candidates(
             query_residues,
             source_filter,
-            max_direct_candidates,
+            max_direct_candidates.saturating_mul(4),
         ));
         let q_min_len = if q_id.contains('/') {
             query_len_u16

@@ -21,7 +21,9 @@ use pvault_query::service::colabfold::template_resolver::{
     SeqHashProbePolicy, for_each_seq_hash_p3d_candidate,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
-use pvault_query::service::structure3d::{AfdbDisorderRankKey, TemplateRankKey};
+use pvault_query::service::structure3d::{
+    AfdbDisorderRankKey, TemplateRankKey, TemplateRankingPolicy,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     AccessionDomainQuery, AfdbModelSelector, CrossTableJoinKey, LocalP3dMmapStorage,
@@ -195,6 +197,7 @@ fn evaluate_precomputed_rank_key(
     p3d_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
     sp_cleavage_pos: usize,
+    policy: Option<TemplateRankingPolicy<'_>>,
 ) -> TemplateRankKey {
     let proj = AtomConstructProjection::<Construct>::build(p3d_ctx, construct_residues);
     let cov = proj.projected_identity_and_coverage(
@@ -213,6 +216,7 @@ fn evaluate_precomputed_rank_key(
         cov.effective_cov_pct(is_exp),
         cov_target_pct,
     )
+    .with_optional_ranking_policy(precomputed_chain_id(p3d_ctx), policy)
 }
 
 pub(super) fn filter_non_poly_unknown_holo_hits<'a>(
@@ -265,6 +269,7 @@ fn project_precomputed_for_promotion(
     p3d_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
     sp_cleavage_pos: usize,
+    policy: Option<TemplateRankingPolicy<'_>>,
 ) -> Option<ProjectedPromotionEval> {
     if is_unmodeled_or_low_complexity_p3d_template(p3d_ctx) {
         return None;
@@ -289,6 +294,7 @@ fn project_precomputed_for_promotion(
                 cov.effective_cov_pct(is_exp),
                 cov_target_pct,
             )
+            .with_optional_ranking_policy(precomputed_chain_id(p3d_ctx), policy)
         });
     Some(ProjectedPromotionEval {
         rank_key,
@@ -302,8 +308,9 @@ fn evaluate_verified_precomputed_rank_key(
     p3d_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],
     sp_cleavage_pos: usize,
+    policy: Option<TemplateRankingPolicy<'_>>,
 ) -> Option<TemplateRankKey> {
-    project_precomputed_for_promotion(p3d_ctx, construct_residues, sp_cleavage_pos)
+    project_precomputed_for_promotion(p3d_ctx, construct_residues, sp_cleavage_pos, policy)
         .and_then(|v| v.rank_key)
 }
 
@@ -522,6 +529,7 @@ fn build_p3d_chain_lower_bound_key(
     p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
     construct_len: usize,
     sp_cleavage_pos: usize,
+    policy: Option<TemplateRankingPolicy<'_>>,
 ) -> TemplateRankKey {
     let span_len = p3d_view.chain_entry(cid).map_or(0, |e| e.span_len);
     let lb_eff_cov = optimistic_exp_cov_pct(span_len, construct_len, sp_cleavage_pos);
@@ -530,6 +538,7 @@ fn build_p3d_chain_lower_bound_key(
         u32::try_from(construct_len).unwrap_or(u32::MAX),
     );
     TemplateRankKey::from_p3d_chain_in_view(cid, p3d_view, 100, lb_eff_cov, lb_cov_target)
+        .with_optional_ranking_policy(cid, policy)
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -538,6 +547,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         chain_residues: &[Residue],
         structural_hits: &[P3dStructuralSearchHitDto],
         sp_cleavage_pos: usize,
+        policy: Option<TemplateRankingPolicy<'_>>,
     ) -> Option<(PrecomputedCluster3d, TemplateRankKey)> {
         let p3d_view = self.structure_vault().map(|p| p.index_view());
         let construct_len = chain_residues.len();
@@ -563,14 +573,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         sp_cleavage_pos,
                         is_exp,
                     );
-                    let sort_key = TemplateRankKey::from_structural_hit(
+                    let mut sort_key = TemplateRankKey::from_structural_hit(
                         h,
                         p3d_view.as_ref(),
                         eff_cov,
                         h.cov_target,
                     );
+                    if let Some(cid) = view_cid {
+                        sort_key = sort_key.with_optional_ranking_policy(cid, policy);
+                    }
                     let mut lb_key = if let (Some(v), Some(cid)) = (p3d_view.as_ref(), view_cid) {
-                        build_p3d_chain_lower_bound_key(cid, v, construct_len, sp_cleavage_pos)
+                        build_p3d_chain_lower_bound_key(
+                            cid,
+                            v,
+                            construct_len,
+                            sp_cleavage_pos,
+                            policy,
+                        )
                     } else {
                         let target_span_len = u32::from(h.target_span.len_u16());
                         let opt_t = pvault_query::service::structure3d::optimistic_target_cov_pct(
@@ -611,9 +630,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let Some(loaded) = self.load_p3d_chain_as_precomputed(p3d_cid) else {
                 continue;
             };
-            let Some(mut exact_key) =
-                evaluate_verified_precomputed_rank_key(&loaded, chain_residues, sp_cleavage_pos)
-            else {
+            let Some(mut exact_key) = evaluate_verified_precomputed_rank_key(
+                &loaded,
+                chain_residues,
+                sp_cleavage_pos,
+                policy,
+            ) else {
                 continue;
             };
             exact_key.neg_tm_milli = sort_key.neg_tm_milli;
@@ -646,6 +668,7 @@ fn push_ranked_exp_cid(
     cid: P3dChainId,
     (est_pct_id, explicit_cov, explicit_cov_target): (u8, Option<u8>, Option<u8>),
     (construct_len, sp_cleavage_pos): (usize, usize),
+    policy: Option<TemplateRankingPolicy<'_>>,
 ) {
     if Some(cid) == incumbent_cid {
         return;
@@ -671,9 +694,11 @@ fn push_ranked_exp_cid(
         est_pct_id,
         explicit_cov.unwrap_or(lb_eff_cov),
         explicit_cov_target.unwrap_or(lb_cov_target),
-    );
+    )
+    .with_optional_ranking_policy(cid, policy);
     let lb_key =
-        TemplateRankKey::from_p3d_chain_in_view(cid, p3d_view, 100, lb_eff_cov, lb_cov_target);
+        TemplateRankKey::from_p3d_chain_in_view(cid, p3d_view, 100, lb_eff_cov, lb_cov_target)
+            .with_optional_ranking_policy(cid, policy);
     dst.push(RankedExpCandidate {
         cid,
         sort_key,
@@ -696,6 +721,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> PartitionedExpCandidates {
         let construct_len = spec.construct_slice.residues().len();
         let p3d_view = p3d.index_view();
+        let policy = self.template_ranking_policy(spec.monomer_pref);
         let incumbent_cid = incumbent.map(precomputed_chain_id);
         let mut certified: Vec<RankedExpCandidate> = Vec::new();
         let mut unverified: Vec<RankedExpCandidate> = Vec::new();
@@ -728,6 +754,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                             cid,
                             (100, None, None),
                             (construct_len, sp_cleavage_pos),
+                            policy,
                         );
                     }
                 }
@@ -754,6 +781,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         certified: &mut Vec<RankedExpCandidate>,
     ) {
         let p3d_view = p3d.index_view();
+        let policy = self.template_ranking_policy(spec.monomer_pref);
         let soa = p3d_view.soa_3d();
         let chains = p3d_view.chains();
         // INV-TEMPLATE-UNIFIED-RESOLVER-1: probe exact raw + SP-stripped mature `BySeqHash`
@@ -772,6 +800,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     cid,
                     (100, None, None),
                     (construct_len, sp_cleavage_pos),
+                    policy,
                 );
             },
         );
@@ -808,6 +837,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         e.chain_id,
                         (est_id, Some(est_cov), Some(est_cov_target)),
                         (construct_len, sp_cleavage_pos),
+                        policy,
                     );
                 }
             }
@@ -829,9 +859,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let eff_cov =
                 structural_hit_effective_cov_pct(hit, construct_len, sp_cleavage_pos, true);
             let sort_key =
-                TemplateRankKey::from_structural_hit(hit, Some(&p3d_view), eff_cov, hit.cov_target);
-            let lb_key =
-                build_p3d_chain_lower_bound_key(cid, &p3d_view, construct_len, sp_cleavage_pos);
+                TemplateRankKey::from_structural_hit(hit, Some(&p3d_view), eff_cov, hit.cov_target)
+                    .with_optional_ranking_policy(cid, policy);
+            let lb_key = build_p3d_chain_lower_bound_key(
+                cid,
+                &p3d_view,
+                construct_len,
+                sp_cleavage_pos,
+                policy,
+            );
             certified.push(RankedExpCandidate {
                 cid,
                 sort_key,
@@ -846,6 +882,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         sorted_by_lb_key: bool,
         residues: &[Residue],
         sp_cleavage_pos: usize,
+        policy: Option<TemplateRankingPolicy<'_>>,
         state: &mut ExpPromotionState,
     ) {
         let p3d_view = self.structure_vault().map(|p| p.index_view());
@@ -866,7 +903,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let Some(loaded) = self.load_p3d_chain_as_precomputed(cand.cid) else {
                 continue;
             };
-            let Some(eval) = project_precomputed_for_promotion(&loaded, residues, sp_cleavage_pos)
+            let Some(eval) =
+                project_precomputed_for_promotion(&loaded, residues, sp_cleavage_pos, policy)
             else {
                 continue;
             };
@@ -1265,6 +1303,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         } else {
             spec.structural_hits
         };
+        let policy = self.template_ranking_policy(spec.monomer_pref);
         let PartitionedExpCandidates {
             certified: certified_exp,
             unverified: unverified_exp,
@@ -1280,6 +1319,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             false,
             residues,
             sp_cleavage_pos,
+            policy,
             promo_state,
         );
         self.promote_best_experimental_candidate(
@@ -1287,6 +1327,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             true,
             residues,
             sp_cleavage_pos,
+            policy,
             promo_state,
         );
     }
@@ -1328,16 +1369,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         }
 
+        let policy = self.template_ranking_policy(spec.monomer_pref);
         let (best_primary, best_key, stage5_evaluated) = if let Some(initial) = self
             .resolve_chain_precomputed_3d(spec.header, residues, spec.target_cid)
             .filter(|loaded| !is_unmodeled_or_low_complexity_p3d_template(loaded))
         {
-            let key = evaluate_precomputed_rank_key(&initial, residues, sp_cleavage_pos);
+            let key = evaluate_precomputed_rank_key(&initial, residues, sp_cleavage_pos, policy);
             (Some(initial), Some(key), false)
         } else if let Some((stage5, key)) = self.resolve_stage5_structural_3d_fallback(
             residues,
             spec.structural_hits,
             sp_cleavage_pos,
+            policy,
         ) {
             (Some(stage5), Some(key), true)
         } else {

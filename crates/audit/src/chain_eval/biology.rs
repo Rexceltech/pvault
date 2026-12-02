@@ -753,9 +753,25 @@ pub(crate) struct ChainBiologyClass {
     /// whenever `tax.pvtax` is absent or taxonomy is unanchored/ambiguous,
     /// `INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
     pub(crate) authoritative_kingdom: TaxonomicKingdom,
+    /// Broad chain taxonomic kingdom (resolved from `.pvtax` with accession/header fallback when
+    /// `.pvtax` is absent; used for compartment plausibility filtering such as prokaryotic
+    /// exclusion of eukaryotic `NLS`/`CRM1 NES` motifs, `INV-CROP-PROKARYOTIC-NUCLEAR-MOTIF-1`).
+    pub(crate) taxonomic_kingdom: TaxonomicKingdom,
 }
 
 impl ChainBiologyClass {
+    /// Returns the most specific available taxonomic kingdom (`taxonomic_kingdom` if known,
+    /// otherwise `authoritative_kingdom`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn effective_taxonomic_kingdom(self) -> TaxonomicKingdom {
+        if matches!(self.taxonomic_kingdom, TaxonomicKingdom::Unknown) {
+            self.authoritative_kingdom
+        } else {
+            self.taxonomic_kingdom
+        }
+    }
+
     /// Derives a cropped-slice biological view without re-running biological classifiers.
     #[must_use]
     pub(crate) const fn for_cropped_slice(
@@ -787,6 +803,7 @@ impl ChainBiologyClass {
             complexity: cropped_complexity,
             compartment_flags: self.compartment_flags,
             authoritative_kingdom: self.authoritative_kingdom,
+            taxonomic_kingdom: self.taxonomic_kingdom,
         }
     }
 }

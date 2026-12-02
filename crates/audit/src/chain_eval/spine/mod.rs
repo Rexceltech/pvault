@@ -89,6 +89,7 @@ struct FreshChainSpineBuildSpec<'a> {
     structural_hits: &'a [P3dStructuralSearchHitDto],
     catalog_entry: Option<&'a ResolvedChainTemplateEntry>,
     solved_targets: &'a [SolvedTemplatePromotionTarget],
+    monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
 }
 
 /// Cohesive template resolution bundle returned by `AuditSvc::resolve_spine_templates`.
@@ -97,6 +98,17 @@ struct ResolvedSpineTemplatesAndSp {
     primary_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
     afdb_disorder_track: Option<AfdbDisorderTrack>,
     secondary_experimental_ref: Option<SecondaryExperimentalRef>,
+}
+
+#[inline]
+pub(super) fn monomer_pref_for_prepared(
+    prepared: &[super::frames::PreparedChainState],
+) -> pvault_query::service::structure3d::MonomerAssemblyPreference {
+    if prepared.iter().filter(|p| p.is_valid_protein()).count() <= 1 {
+        pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
+    } else {
+        pvault_query::service::structure3d::MonomerAssemblyPreference::Neutral
+    }
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -127,6 +139,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     target_cid: spec.target_cid,
                     exact_member_anchor: spec.exact_member_anchor,
                     structural_hits: spec.structural_hits,
+                    monomer_pref: spec.monomer_pref,
                 });
             ResolvedSpineTemplatesAndSp {
                 primary_3d: dual.primary_3d,
@@ -365,6 +378,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         let n = asm_input.prepared.len();
         let is_monomer = n == 1;
+        let monomer_pref = monomer_pref_for_prepared(asm_input.prepared);
         let solved_targets = extract_solved_promotion_targets(
             asm_input,
             self.structure_vault().map(std::sync::Arc::as_ref),
@@ -424,6 +438,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         structural_hits: asm_input.per_chain_hits.hits_for_chain(idx),
                         catalog_entry,
                         solved_targets: &class_solved_targets,
+                        monomer_pref,
                     },
                     &mut p3d_cache,
                 );

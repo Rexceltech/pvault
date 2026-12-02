@@ -1367,15 +1367,15 @@ impl<'a> State3DiSyncmerQuerySpec<'a> {
     }
 }
 
-fn execute_presliced_syncmer_shortlist<I: SyncmerClusterIndex + ?Sized>(
+fn execute_presliced_syncmer_selector<I: SyncmerClusterIndex + ?Sized>(
     view: SyncmerIndexView<'_>,
     presliced: &PreslicedShardRuns<'_>,
     query_ctx: &SyncmerShardQueryCtx<'_, I>,
     shortlist_gate: usize,
-) -> Vec<usize> {
+) -> pvault_core::sort::TopKU64Selector {
     let num_shards = view.shards().len();
     let shards_meta = view.shards();
-    let merged_selector = (0..num_shards)
+    (0..num_shards)
         .into_par_iter()
         .with_min_len(16)
         .fold(
@@ -1397,8 +1397,17 @@ fn execute_presliced_syncmer_shortlist<I: SyncmerClusterIndex + ?Sized>(
         .reduce(
             || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_gate),
             pvault_core::sort::TopKU64Selector::merge,
-        );
-    merged_selector.into_id_sorted_usize_vec()
+        )
+}
+
+fn execute_presliced_syncmer_shortlist<I: SyncmerClusterIndex + ?Sized>(
+    view: SyncmerIndexView<'_>,
+    presliced: &PreslicedShardRuns<'_>,
+    query_ctx: &SyncmerShardQueryCtx<'_, I>,
+    shortlist_gate: usize,
+) -> Vec<usize> {
+    execute_presliced_syncmer_selector(view, presliced, query_ctx, shortlist_gate)
+        .into_id_sorted_usize_vec()
 }
 
 /// Evaluates Stage-0 `SyncmerIndex` shortlisting from scored exact + matrix-neighbor buckets,
@@ -1582,6 +1591,62 @@ pub fn query_syncmer_shortlist_from_buckets<I: SyncmerClusterIndex + ?Sized>(
         shortlist_gate,
     };
     query_syncmer_shortlist_for_spec(view, &spec, index, candidate_seqs)
+}
+
+/// Evaluates Stage-0 `SyncmerIndex` shortlisting from pre-extracted deduplicated `query_buckets`,
+/// returning up to `shortlist_gate` candidate cluster ordinals ordered strictly by
+/// `(syncmer_score DESC, cluster_id ASC)` (`INV-P1D-SCORE-RANKED-SHORTLIST-1`).
+///
+/// Unlike [`query_syncmer_shortlist_from_buckets`] (which sorts winners by ascending `cluster_id`
+/// for sequential `mmap` Stage-1 DP sweeps), this preserves exact top-$K$ syncmer score ranking so
+/// bounded direct-candidate callers never discard high-ordinal exact hits during prefix truncation.
+#[must_use]
+pub fn query_syncmer_shortlist_score_ranked_from_buckets<I: SyncmerClusterIndex + ?Sized>(
+    view: SyncmerIndexView<'_>,
+    query_buckets: &[SyncmerBucketId],
+    query_len: usize,
+    index: &I,
+    shortlist_gate: usize,
+) -> Option<Vec<usize>> {
+    let total_clusters = index.num_clusters();
+    let num_shards = view.shards().len();
+    if query_len < SYNCMER_BYPASS_QUERY_LEN
+        || total_clusters == 0
+        || num_shards == 0
+        || shortlist_gate == 0
+    {
+        return None;
+    }
+    if query_buckets.is_empty() {
+        return Some(Vec::new());
+    }
+    let presliced = preslice_bucket_runs_by_shard(view, query_buckets, num_shards, total_clusters);
+    if presliced.is_empty() {
+        return Some(Vec::new());
+    }
+    let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(query_len);
+    let min_syncmer_hits: u8 =
+        if query_buckets.len() >= 12 && total_clusters > SYNCMER_SHARD_CLUSTERS {
+            2
+        } else {
+            1
+        };
+    let query_ctx = SyncmerShardQueryCtx {
+        index,
+        candidate_seqs: None,
+        excluded_clusters: None,
+        min_syncmer_hits,
+        min_centroid_len,
+        max_centroid_len,
+    };
+    let selector = execute_presliced_syncmer_selector(view, &presliced, &query_ctx, shortlist_gate);
+    Some(
+        selector
+            .into_page(0, shortlist_gate)
+            .into_iter()
+            .map(|id| id as usize)
+            .collect(),
+    )
 }
 
 #[must_use]

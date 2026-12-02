@@ -1288,6 +1288,96 @@ struct BatchMpnnAdjustInput<'a> {
     hoisted_coeffs: Option<&'a [SiteFusionBaseline]>,
 }
 
+/// Closed 1-byte classifier recording whether every parent-relative column difference of a batch
+/// candidate lies strictly on zero-epistasis-gated (`msa_eff_epi == 0.0`) substitution sites
+/// (`INV-BATCH-DISPLAY-COHERENCE-1`), eliminating `f32` `2^-16` cancellation artifacts when
+/// subtracting large parent-vs-centroid epistatic totals (`cand.effective_msa_epi - anc_epi`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum BatchParentEpiGating {
+    #[default]
+    ActiveOrUnanchored = 0,
+    AllParentDiffsZeroGated = 1,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct BatchMpnnAdjustOutcome {
+    adj_indep: f32,
+    adj_epi: f32,
+    effective_msa_epi: f32,
+    parent_epi_gating: BatchParentEpiGating,
+    mpnn_raw_nats: f32,
+}
+
+#[derive(Default)]
+struct BatchMpnnAdjustAccum {
+    indep_adjust: f32,
+    epi_site_adjust: f32,
+    sum_all_site_epi: f32,
+    zero_gated_site_epi: f32,
+    mpnn_raw_nats: f32,
+    mpnn_poisoned: bool,
+    parent_diff_has_active_epi: bool,
+    total_sub_sites: usize,
+    mapped_sub_sites: usize,
+    active_epi_sub_sites: usize,
+    sum_mapped_w_base: f32,
+    sum_mapped_w_rebal: f32,
+}
+
+impl BatchMpnnAdjustAccum {
+    #[inline]
+    fn record_active_epi(&mut self, is_canonical_sub: bool, parent_differs: bool) {
+        if is_canonical_sub {
+            self.active_epi_sub_sites += 1;
+        }
+        if parent_differs {
+            self.parent_diff_has_active_epi = true;
+        }
+    }
+
+    fn finalize(
+        self,
+        raw_indep: f32,
+        raw_epistatic: f32,
+        has_parent_at_col: bool,
+    ) -> BatchMpnnAdjustOutcome {
+        let pairwise_residual = raw_epistatic - self.sum_all_site_epi;
+        let sum_mapped_w = if pairwise_residual < 0.0 {
+            self.sum_mapped_w_rebal
+        } else {
+            self.sum_mapped_w_base
+        };
+        let pairwise_adjust = super::mpnn_ensemble::compute_pairwise_residual_adjust(
+            pairwise_residual,
+            self.total_sub_sites,
+            self.mapped_sub_sites,
+            sum_mapped_w,
+        );
+        let effective_msa_epi = if self.active_epi_sub_sites == 0 {
+            0.0
+        } else {
+            raw_epistatic - self.zero_gated_site_epi
+        };
+        let parent_epi_gating = if has_parent_at_col && !self.parent_diff_has_active_epi {
+            BatchParentEpiGating::AllParentDiffsZeroGated
+        } else {
+            BatchParentEpiGating::ActiveOrUnanchored
+        };
+        BatchMpnnAdjustOutcome {
+            adj_indep: raw_indep + self.indep_adjust,
+            adj_epi: raw_epistatic + self.epi_site_adjust + pairwise_adjust,
+            effective_msa_epi,
+            parent_epi_gating,
+            mpnn_raw_nats: if self.mpnn_poisoned {
+                f32::NAN
+            } else {
+                self.mpnn_raw_nats
+            },
+        }
+    }
+}
+
 struct CoupledPairSweepB<'a> {
     ref_b_idx: usize,
     masks_b: &'a [SampledRowBitmask; 21],
@@ -1319,7 +1409,7 @@ struct DmsCoupledPairSpec {
 struct EvaluatedBatchParent {
     at_col: Vec<Option<Residue>>,
     pure_msa_indep: f32,
-    pure_msa_epi: f32,
+    effective_msa_epi: f32,
     fused_total: f32,
     mpnn_raw_nats: Option<f32>,
 }
@@ -1977,7 +2067,7 @@ impl PreparedBatchEvaluator<'_> {
         }
         let anchor = BatchScoreAnchor {
             pure_msa_indep: parent.pure_msa_indep,
-            pure_msa_epi: parent.pure_msa_epi,
+            effective_msa_epi: parent.effective_msa_epi,
             fused_total: parent.fused_total,
             mpnn_raw_nats: parent.mpnn_raw_nats,
         };
@@ -2153,7 +2243,8 @@ struct IndelScanContext<'a> {
 struct CandidateCoreOutcome {
     mutated_sites: u16,
     pure_msa_indep: f32,
-    pure_msa_epi: f32,
+    effective_msa_epi: f32,
+    parent_epi_gating: BatchParentEpiGating,
     fused_total: f32,
     mpnn_raw_nats: Option<f32>,
     ultraconserved_violations: u16,
@@ -2201,7 +2292,8 @@ struct EvaluatedBatchCandidate {
     stripped_c_cassette: bool,
     mutated_sites: u16,
     pure_msa_indep: f32,
-    pure_msa_epi: f32,
+    effective_msa_epi: f32,
+    parent_epi_gating: BatchParentEpiGating,
     fused_total: f32,
     mpnn_raw_nats: Option<f32>,
     ultraconserved_violations: u16,
@@ -3779,26 +3871,20 @@ impl HoistedClusterEpistasisTable {
             self.centroid_residues.len(),
             &scratch.pairs_buf,
         );
-        let (fused_total, mpnn_raw_nats) = match opts.mpnn_context {
-            Some(mpnn) => {
-                let (ai, ae, nats) =
-                    self.adjust_batch_scores_with_mpnn_hoisted(BatchMpnnAdjustInput {
-                        at_col: &at_col,
-                        parent_at_col: Some(&at_col),
-                        raw_indep: scan.delta_e_indep,
-                        raw_epistatic: scan.delta_e_epistatic,
-                        mpnn,
-                        hoisted_coeffs: hoisted_mpnn_coeffs,
-                    });
-                (ai + ae, nats.is_finite().then_some(nats))
-            }
-            None => (scan.delta_e_indep + scan.delta_e_epistatic, None),
-        };
+        let (fused_total, effective_msa_epi, _parent_gating, mpnn_raw_nats) = self
+            .evaluate_batch_mpnn_or_msa_totals(
+                &at_col,
+                Some(&at_col),
+                scan.delta_e_indep,
+                scan.delta_e_epistatic,
+                opts.mpnn_context,
+                hoisted_mpnn_coeffs,
+            );
         ResolvedBatchParent {
             validated_parent: Some(EvaluatedBatchParent {
                 at_col,
                 pure_msa_indep: scan.delta_e_indep,
-                pure_msa_epi: scan.delta_e_epistatic,
+                effective_msa_epi,
                 fused_total,
                 mpnn_raw_nats,
             }),
@@ -3810,6 +3896,41 @@ impl HoistedClusterEpistasisTable {
         }
     }
 
+    fn evaluate_batch_mpnn_or_msa_totals(
+        &self,
+        at_col: &[Option<Residue>],
+        parent_at_col: Option<&[Option<Residue>]>,
+        raw_indep: f32,
+        raw_epistatic: f32,
+        mpnn_context: Option<BatchMpnnContext<'_>>,
+        hoisted_coeffs: Option<&[SiteFusionBaseline]>,
+    ) -> (f32, f32, BatchParentEpiGating, Option<f32>) {
+        match mpnn_context {
+            Some(mpnn) => {
+                let adj = self.adjust_batch_scores_with_mpnn_hoisted(BatchMpnnAdjustInput {
+                    at_col,
+                    parent_at_col,
+                    raw_indep,
+                    raw_epistatic,
+                    mpnn,
+                    hoisted_coeffs,
+                });
+                (
+                    adj.adj_indep + adj.adj_epi,
+                    adj.effective_msa_epi,
+                    adj.parent_epi_gating,
+                    adj.mpnn_raw_nats.is_finite().then_some(adj.mpnn_raw_nats),
+                )
+            }
+            None => (
+                raw_indep + raw_epistatic,
+                raw_epistatic,
+                BatchParentEpiGating::ActiveOrUnanchored,
+                None,
+            ),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn adjust_batch_scores_with_mpnn(
         &self,
@@ -3818,14 +3939,60 @@ impl HoistedClusterEpistasisTable {
         raw_epistatic: f32,
         mpnn: BatchMpnnContext<'_>,
     ) -> (f32, f32, f32) {
-        self.adjust_batch_scores_with_mpnn_hoisted(BatchMpnnAdjustInput {
+        let out = self.adjust_batch_scores_with_mpnn_hoisted(BatchMpnnAdjustInput {
             at_col,
             parent_at_col: None,
             raw_indep,
             raw_epistatic,
             mpnn,
             hoisted_coeffs: None,
-        })
+        });
+        (out.adj_indep, out.adj_epi, out.mpnn_raw_nats)
+    }
+
+    /// Evaluates the fused single-site contribution to `composite_score` for an MSA-covered
+    /// substitution (`INV-BATCH-DISPLAY-COHERENCE-1`), matching `combine_single_site`,
+    /// `adjust_batch_scores_with_mpnn_hoisted`, and `scan_windowed_dms_with_options` bit-for-bit.
+    ///
+    /// Returns `(site_delta_e, has_finite_3d_site)`.
+    pub(super) fn fused_single_site_delta_e_for_defect(
+        &self,
+        col_idx: usize,
+        ref_aa: Residue,
+        cand_aa: Residue,
+        mpnn_context: Option<BatchMpnnContext<'_>>,
+    ) -> (f32, bool) {
+        let (ci, ce) = self.site_delta_e_parts(col_idx, cand_aa);
+        let (pi, pe) = self.site_delta_e_parts(col_idx, ref_aa);
+        let rel_indep = ci - pi;
+        let rel_epi = ce - pe;
+        let Some(mpnn) = mpnn_context else {
+            return (rel_indep + rel_epi, false);
+        };
+        match self.resolve_dms_site_fusion(Some(mpnn), col_idx) {
+            DmsSiteFusion::MsaOnly => (rel_indep + rel_epi, false),
+            DmsSiteFusion::UnmodeledIdrIn3d(base) => (
+                base.msa_eff * rel_indep + base.msa_eff_epi() * rel_epi,
+                false,
+            ),
+            DmsSiteFusion::Mapped3d(col) => {
+                match mpnn_relative_ddg(col.row, ref_aa, cand_aa).into_finite() {
+                    Some(ddg) => {
+                        let terms = col.scale.asymmetric_terms_from_baseline(
+                            col.baseline,
+                            rel_indep,
+                            rel_epi,
+                            ddg,
+                        );
+                        let fused = (terms.msa_eff_indep * rel_indep
+                            + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
+                            + terms.msa_eff_epi * rel_epi;
+                        (fused, true)
+                    }
+                    None => (rel_indep + rel_epi, false),
+                }
+            }
+        }
     }
 
     #[inline]
@@ -3872,101 +4039,124 @@ impl HoistedClusterEpistasisTable {
     fn adjust_batch_scores_with_mpnn_hoisted(
         &self,
         inp: BatchMpnnAdjustInput<'_>,
-    ) -> (f32, f32, f32) {
+    ) -> BatchMpnnAdjustOutcome {
         let len = self.centroid_residues.len().min(inp.at_col.len());
-        let mut indep_adjust = 0.0_f32;
-        let mut epi_site_adjust = 0.0_f32;
-        let mut sum_all_site_epi = 0.0_f32;
-        let mut mpnn_raw_nats = 0.0_f32;
-        let mut mpnn_poisoned = false;
-        let mut total_sub_sites = 0usize;
-        let mut mapped_sub_sites = 0usize;
-        let mut sum_mapped_w_base = 0.0_f32;
-        let mut sum_mapped_w_rebal = 0.0_f32;
+        let mut acc = BatchMpnnAdjustAccum::default();
         for (col_idx, &opt_aa) in inp.at_col.iter().enumerate().take(len) {
             let Some(cand_aa) = opt_aa else {
+                if inp
+                    .parent_at_col
+                    .and_then(|p| p.get(col_idx).copied())
+                    .flatten()
+                    .is_some()
+                {
+                    acc.parent_diff_has_active_epi = true;
+                }
                 continue;
             };
-            let cent_aa = self.centroid_residues[col_idx];
-            let ref_aa = inp
-                .parent_at_col
-                .and_then(|p| p.get(col_idx).copied().flatten())
-                .unwrap_or(cent_aa);
-            let (ci, ce) = self.site_delta_e_parts(col_idx, cand_aa);
-            let (ri, re) = self.site_delta_e_parts(col_idx, cent_aa);
-            let (pi, pe) = if ref_aa == cent_aa {
-                (ri, re)
-            } else {
-                self.site_delta_e_parts(col_idx, ref_aa)
-            };
-            let (base_indep, base_epi) = (pi - ri, pe - re);
-            let (rel_indep, rel_epi) = (ci - pi, ce - pe);
-            sum_all_site_epi += ce - re;
-
-            let is_canonical_sub = cand_aa != cent_aa && canonical_aa_index(cand_aa).is_some();
-            let is_ref_sub = cand_aa != ref_aa && canonical_aa_index(cand_aa).is_some();
-            if is_canonical_sub {
-                total_sub_sites += 1;
-            }
-            if let Some(atom_idx) = inp.mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
-                && let Some(row) = inp.mpnn.ddg_log_odds.get(atom_idx)
-            {
-                let ddg = match mpnn_relative_ddg(row, ref_aa, cand_aa) {
-                    MpnnRelativeDdg::NonCanonicalResidue => continue,
-                    MpnnRelativeDdg::NonFiniteTensor => {
-                        mpnn_poisoned = true;
-                        continue;
-                    }
-                    MpnnRelativeDdg::Finite(d) => d,
-                };
-                if !is_canonical_sub && !is_ref_sub && ddg == 0.0 {
-                    continue;
-                }
-                let base = self.resolve_batch_site_fusion_baseline(&inp, col_idx, atom_idx);
-                let terms = inp
-                    .mpnn
-                    .scale
-                    .asymmetric_terms_from_baseline(base, rel_indep, rel_epi, ddg);
-                if is_canonical_sub {
-                    mapped_sub_sites += 1;
-                    sum_mapped_w_base += 1.0 - base.msa_eff;
-                    sum_mapped_w_rebal += 1.0 - terms.msa_eff_rebal;
-                }
-                mpnn_raw_nats += ddg;
-                indep_adjust += (base.msa_eff - 1.0) * base_indep
-                    + (terms.msa_eff_indep - 1.0) * rel_indep
-                    + terms.w_eff * (inp.mpnn.scale.alpha * terms.ddg_eff);
-                epi_site_adjust +=
-                    (base.msa_eff_epi() - 1.0) * base_epi + (terms.msa_eff_epi - 1.0) * rel_epi;
-            } else if is_canonical_sub || is_ref_sub {
-                // Genuinely unmodeled IDR column inside active MsaPlusMpnn3d
-                // (`INV-KI08-IDR-FUSION-SCALE-1`, `INV-KI08-5WAY-SSOT-PARITY-3`).
-                let base = self.resolve_batch_unmodeled_baseline(&inp, col_idx);
-                indep_adjust += (base.msa_eff - 1.0) * (base_indep + rel_indep);
-                epi_site_adjust += (base.msa_eff_epi() - 1.0) * (base_epi + rel_epi);
-            }
+            self.accumulate_batch_mpnn_column(&inp, col_idx, cand_aa, &mut acc);
         }
-        let pairwise_residual = inp.raw_epistatic - sum_all_site_epi;
-        let sum_mapped_w = if pairwise_residual < 0.0 {
-            sum_mapped_w_rebal
-        } else {
-            sum_mapped_w_base
-        };
-        let pairwise_adjust = super::mpnn_ensemble::compute_pairwise_residual_adjust(
-            pairwise_residual,
-            total_sub_sites,
-            mapped_sub_sites,
-            sum_mapped_w,
-        );
-        (
-            inp.raw_indep + indep_adjust,
-            inp.raw_epistatic + epi_site_adjust + pairwise_adjust,
-            if mpnn_poisoned {
-                f32::NAN
-            } else {
-                mpnn_raw_nats
-            },
+        acc.finalize(
+            inp.raw_indep,
+            inp.raw_epistatic,
+            inp.parent_at_col.is_some(),
         )
+    }
+
+    fn accumulate_batch_mpnn_column(
+        &self,
+        inp: &BatchMpnnAdjustInput<'_>,
+        col_idx: usize,
+        cand_aa: Residue,
+        acc: &mut BatchMpnnAdjustAccum,
+    ) {
+        let cent_aa = self.centroid_residues[col_idx];
+        let parent_opt = inp
+            .parent_at_col
+            .and_then(|p| p.get(col_idx).copied())
+            .flatten();
+        if inp.parent_at_col.is_some() && parent_opt.is_none() {
+            acc.parent_diff_has_active_epi = true;
+        }
+        let ref_aa = parent_opt.unwrap_or(cent_aa);
+        let (ci, ce) = self.site_delta_e_parts(col_idx, cand_aa);
+        let (ri, re) = self.site_delta_e_parts(col_idx, cent_aa);
+        let (pi, pe) = if ref_aa == cent_aa {
+            (ri, re)
+        } else {
+            self.site_delta_e_parts(col_idx, ref_aa)
+        };
+        let (base_indep, base_epi) = (pi - ri, pe - re);
+        let (rel_indep, rel_epi) = (ci - pi, ce - pe);
+        acc.sum_all_site_epi += ce - re;
+
+        let is_canonical_sub = cand_aa != cent_aa && canonical_aa_index(cand_aa).is_some();
+        let is_ref_sub = cand_aa != ref_aa && canonical_aa_index(cand_aa).is_some();
+        let parent_differs = parent_opt.is_some_and(|p_aa| cand_aa != p_aa);
+        if is_canonical_sub {
+            acc.total_sub_sites += 1;
+        }
+        if let Some(atom_idx) = inp.mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
+            && let Some(row) = inp.mpnn.ddg_log_odds.get(atom_idx)
+        {
+            let ddg = match mpnn_relative_ddg(row, ref_aa, cand_aa) {
+                MpnnRelativeDdg::NonCanonicalResidue => {
+                    if parent_differs {
+                        acc.parent_diff_has_active_epi = true;
+                    }
+                    return;
+                }
+                MpnnRelativeDdg::NonFiniteTensor => {
+                    acc.mpnn_poisoned = true;
+                    if parent_differs {
+                        acc.parent_diff_has_active_epi = true;
+                    }
+                    return;
+                }
+                MpnnRelativeDdg::Finite(d) => d,
+            };
+            if !is_canonical_sub && !is_ref_sub && ddg == 0.0 {
+                return;
+            }
+            let base = self.resolve_batch_site_fusion_baseline(inp, col_idx, atom_idx);
+            let terms = inp
+                .mpnn
+                .scale
+                .asymmetric_terms_from_baseline(base, rel_indep, rel_epi, ddg);
+            if is_canonical_sub {
+                acc.mapped_sub_sites += 1;
+                acc.sum_mapped_w_base += 1.0 - base.msa_eff;
+                acc.sum_mapped_w_rebal += 1.0 - terms.msa_eff_rebal;
+            }
+            acc.mpnn_raw_nats += ddg;
+            acc.indep_adjust += (base.msa_eff - 1.0) * base_indep
+                + (terms.msa_eff_indep - 1.0) * rel_indep
+                + terms.w_eff * (inp.mpnn.scale.alpha * terms.ddg_eff);
+            acc.epi_site_adjust +=
+                (base.msa_eff_epi() - 1.0) * base_epi + (terms.msa_eff_epi - 1.0) * rel_epi;
+            if base.msa_eff_epi() == 0.0 {
+                acc.zero_gated_site_epi += base_epi;
+            }
+            if terms.msa_eff_epi == 0.0 {
+                acc.zero_gated_site_epi += rel_epi;
+            } else {
+                acc.record_active_epi(is_canonical_sub, parent_differs);
+            }
+        } else if is_canonical_sub || is_ref_sub {
+            // Genuinely unmodeled IDR column inside active MsaPlusMpnn3d
+            // (`INV-KI08-IDR-FUSION-SCALE-1`, `INV-KI08-5WAY-SSOT-PARITY-3`,
+            // `INV-BATCH-DISPLAY-COHERENCE-1`).
+            let base = self.resolve_batch_unmodeled_baseline(inp, col_idx);
+            acc.indep_adjust += (base.msa_eff - 1.0) * (base_indep + rel_indep);
+            acc.epi_site_adjust += (base.msa_eff_epi() - 1.0) * (base_epi + rel_epi);
+            if base.msa_eff_epi() == 0.0 {
+                acc.zero_gated_site_epi += base_epi + rel_epi;
+            } else {
+                acc.record_active_epi(is_canonical_sub, parent_differs);
+            }
+        } else if parent_differs {
+            acc.parent_diff_has_active_epi = true;
+        }
     }
 
     fn outlier_core_outcome(
@@ -3977,7 +4167,8 @@ impl HoistedClusterEpistasisTable {
         CandidateCoreOutcome {
             mutated_sites: 0,
             pure_msa_indep: 0.0,
-            pure_msa_epi: 0.0,
+            effective_msa_epi: 0.0,
+            parent_epi_gating: BatchParentEpiGating::ActiveOrUnanchored,
             fused_total: 0.0,
             mpnn_raw_nats: None,
             ultraconserved_violations: 0,
@@ -4041,25 +4232,29 @@ impl HoistedClusterEpistasisTable {
         let outlier_kind = is_unaligned_outlier.then_some(BatchOutlierKind::UnalignedOutlier);
         let top_defect = (!is_unaligned_outlier)
             .then(|| format_top_defect(&scan.sites, scan.worst_single, scan.worst_indel));
-        let (fused_total, mpnn_raw_nats) = if !is_unaligned_outlier
-            && let Some(mpnn) = ctx.mpnn_context
-        {
-            let (ai, ae, nats) = self.adjust_batch_scores_with_mpnn_hoisted(BatchMpnnAdjustInput {
-                at_col: &scratch.at_col_buf,
-                parent_at_col: ctx.validated_parent.map(|p| p.at_col.as_slice()),
-                raw_indep: scan.delta_e_indep,
-                raw_epistatic: scan.delta_e_epistatic,
-                mpnn,
-                hoisted_coeffs: ctx.hoisted_mpnn_coeffs,
-            });
-            (ai + ae, nats.is_finite().then_some(nats))
-        } else {
-            (scan.delta_e_indep + scan.delta_e_epistatic, None)
-        };
+        let (fused_total, effective_msa_epi, parent_epi_gating, mpnn_raw_nats) =
+            if is_unaligned_outlier {
+                (
+                    scan.delta_e_indep + scan.delta_e_epistatic,
+                    scan.delta_e_epistatic,
+                    BatchParentEpiGating::ActiveOrUnanchored,
+                    None,
+                )
+            } else {
+                self.evaluate_batch_mpnn_or_msa_totals(
+                    &scratch.at_col_buf,
+                    ctx.validated_parent.map(|p| p.at_col.as_slice()),
+                    scan.delta_e_indep,
+                    scan.delta_e_epistatic,
+                    ctx.mpnn_context,
+                    ctx.hoisted_mpnn_coeffs,
+                )
+            };
         CandidateCoreOutcome {
             mutated_sites: scan.total_mutated_positions,
             pure_msa_indep: scan.delta_e_indep,
-            pure_msa_epi: scan.delta_e_epistatic,
+            effective_msa_epi,
+            parent_epi_gating,
             fused_total,
             mpnn_raw_nats,
             ultraconserved_violations: scan.ultraconserved_violations,
@@ -4111,7 +4306,8 @@ impl HoistedClusterEpistasisTable {
             stripped_c_cassette: core.stripped_c_cassette,
             mutated_sites: core.mutated_sites,
             pure_msa_indep: core.pure_msa_indep,
-            pure_msa_epi: core.pure_msa_epi,
+            effective_msa_epi: core.effective_msa_epi,
+            parent_epi_gating: core.parent_epi_gating,
             fused_total: core.fused_total,
             mpnn_raw_nats: core.mpnn_raw_nats,
             ultraconserved_violations: core.ultraconserved_violations,
@@ -5370,12 +5566,16 @@ impl HoistedClusterEpistasisTable {
                     let (cand_indep, cand_epi) = self.site_delta_e_parts(col_idx, cand_aa);
                     let raw_indep = cand_indep - ref_indep;
                     let raw_epi = cand_epi - ref_epi;
-                    let (composite_score, mpnn_3d_delta_e) = match site_fusion {
-                        DmsSiteFusion::MsaOnly => (raw_indep + raw_epi, None),
-                        DmsSiteFusion::UnmodeledIdrIn3d(base) => (
-                            base.msa_eff * raw_indep + base.msa_eff_epi() * raw_epi,
-                            None,
-                        ),
+                    let (composite_score, mpnn_3d_delta_e, reported_epi) = match site_fusion {
+                        DmsSiteFusion::MsaOnly => (raw_indep + raw_epi, None, raw_epi),
+                        DmsSiteFusion::UnmodeledIdrIn3d(base) => {
+                            let epi_w = base.msa_eff_epi();
+                            (
+                                base.msa_eff * raw_indep + epi_w * raw_epi,
+                                None,
+                                if epi_w == 0.0 { 0.0 } else { raw_epi },
+                            )
+                        }
                         DmsSiteFusion::Mapped3d(col) => match mapped_ref_ddg.and_then(|ref_ddg| {
                             mpnn_relative_ddg_from_baseline(col.row, ref_ddg, cand_aa.as_usize())
                                 .into_finite()
@@ -5390,9 +5590,14 @@ impl HoistedClusterEpistasisTable {
                                 let fused = (terms.msa_eff_indep * raw_indep
                                     + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
                                     + terms.msa_eff_epi * raw_epi;
-                                (fused, Some(ddg))
+                                let eff_epi = if terms.msa_eff_epi == 0.0 {
+                                    0.0
+                                } else {
+                                    raw_epi
+                                };
+                                (fused, Some(ddg), eff_epi)
                             }
-                            None => (raw_indep + raw_epi, None),
+                            None => (raw_indep + raw_epi, None, raw_epi),
                         },
                     };
                     let mut_char = cand_aa.to_char();
@@ -5405,7 +5610,7 @@ impl HoistedClusterEpistasisTable {
                         mutation_code: format!("{ref_char}{display_pos}{mut_char}"),
                         composite_score,
                         msa_delta_e: Some(raw_indep),
-                        epistatic_penalty: Some(raw_epi),
+                        epistatic_penalty: Some(reported_epi),
                         mpnn_3d_delta_e,
                         ultraconserved: false,
                         redox_cys_warning: redox_regime.flags_unpaired_cys(ref_aa, cand_aa),
@@ -6314,7 +6519,7 @@ fn shared_and_internal_pairwise_identity_pct(a: &[Option<Residue>], b: &[Option<
 #[derive(Copy, Clone, Debug)]
 struct BatchScoreAnchor {
     pure_msa_indep: f32,
-    pure_msa_epi: f32,
+    effective_msa_epi: f32,
     fused_total: f32,
     mpnn_raw_nats: Option<f32>,
 }
@@ -6351,11 +6556,11 @@ fn aligned_median_anchor(candidates: &[EvaluatedBatchCandidate]) -> Option<Batch
             .collect(),
     )
     .unwrap_or(0.0);
-    let pure_msa_epi = median_f32_slice(
+    let effective_msa_epi = median_f32_slice(
         candidates
             .iter()
             .filter(|c| c.outlier_kind.is_none())
-            .map(|c| c.pure_msa_epi)
+            .map(|c| c.effective_msa_epi)
             .collect(),
     )
     .unwrap_or(0.0);
@@ -6367,7 +6572,7 @@ fn aligned_median_anchor(candidates: &[EvaluatedBatchCandidate]) -> Option<Batch
         .and_then(median_f32_slice);
     Some(BatchScoreAnchor {
         pure_msa_indep,
-        pure_msa_epi,
+        effective_msa_epi,
         fused_total,
         mpnn_raw_nats,
     })
@@ -6382,7 +6587,7 @@ struct ResolvedBatchAnchor {
 fn anchor_from_parent(parent: &EvaluatedBatchParent) -> BatchScoreAnchor {
     BatchScoreAnchor {
         pure_msa_indep: parent.pure_msa_indep,
-        pure_msa_epi: parent.pure_msa_epi,
+        effective_msa_epi: parent.effective_msa_epi,
         fused_total: parent.fused_total,
         mpnn_raw_nats: parent.mpnn_raw_nats,
     }
@@ -6460,7 +6665,7 @@ fn resolve_batch_mode_and_anchor(
                         ranking_mode: BatchRankingMode::ParentAnchored,
                         anchor: Some(BatchScoreAnchor {
                             pure_msa_indep: first.pure_msa_indep,
-                            pure_msa_epi: first.pure_msa_epi,
+                            effective_msa_epi: first.effective_msa_epi,
                             fused_total: first.fused_total,
                             mpnn_raw_nats: first.mpnn_raw_nats,
                         }),
@@ -6568,13 +6773,26 @@ fn compute_parent_anchored_axis_scores(
     let (anc_indep, anc_epi, anc_fused, anc_mpnn) = ctx.anchor.map_or((0.0, 0.0, 0.0, None), |a| {
         (
             a.pure_msa_indep,
-            a.pure_msa_epi,
+            a.effective_msa_epi,
             a.fused_total,
             a.mpnn_raw_nats,
         )
     });
     let msa_i = (diff.s_msa_count > 0).then(|| clean_zero_f32(cand.pure_msa_indep - anc_indep));
-    let msa_e = (diff.s_msa_count > 0).then(|| clean_zero_f32(cand.pure_msa_epi - anc_epi));
+    let msa_e = (diff.s_msa_count > 0).then(|| {
+        if matches!(
+            cand.parent_epi_gating,
+            BatchParentEpiGating::AllParentDiffsZeroGated
+        ) && diff
+            .events
+            .iter()
+            .all(|e| matches!(e, super::site_context::ConstructMutationEvent::Sub { .. }))
+        {
+            0.0
+        } else {
+            clean_zero_f32(cand.effective_msa_epi - anc_epi)
+        }
+    });
     let mpnn_nats =
         if ctx.mpnn_context.is_none() || diff.s_3d_count == 0 || diff.mpnn_overhang_poisoned {
             None
@@ -6730,13 +6948,13 @@ fn build_ranked_batch_entries(
                 ctx.anchor.map_or((0.0, 0.0, 0.0, None), |a| {
                     (
                         a.pure_msa_indep,
-                        a.pure_msa_epi,
+                        a.effective_msa_epi,
                         a.fused_total,
                         a.mpnn_raw_nats,
                     )
                 });
             let msa_i = clean_zero_f32(cand.pure_msa_indep - anc_indep);
-            let msa_e = clean_zero_f32(cand.pure_msa_epi - anc_epi);
+            let msa_e = clean_zero_f32(cand.effective_msa_epi - anc_epi);
             let comp = clean_zero_f32(cand.fused_total - anc_fused);
             if !comp.is_finite() {
                 return ConstructBatchRankEntry {

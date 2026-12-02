@@ -976,6 +976,7 @@ fn nucleotide_short_circuit_stage5_chain_id_preservation() {
         &parsed_mix.chains,
         &csr,
         None,
+        None,
         &prepared,
     );
     assert_eq!(nov.novelty_status, ConstructNoveltyStatus::AlreadySolved);
@@ -993,6 +994,7 @@ fn nucleotide_short_circuit_stage5_chain_id_preservation() {
     let nov_p = crate::AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty_for_valid_chains(
         &parsed_mix.chains,
         &csr_para,
+        None,
         None,
         &prepared,
     );
