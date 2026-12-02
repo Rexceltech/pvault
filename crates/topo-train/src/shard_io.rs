@@ -1,14 +1,15 @@
-//! Flat 64-Byte-Aligned `PVTSHD01` Binary Shard Writer, Zero-Copy Verified Reader, Two-Phase
-//! Atomic Commit with RAII Rollback, Stale-Shard Pruning, and `manifest.json` Serialization
-//! (`INV-TOPO-PVTSHD01-LAYOUT-1`, `INV-TOPO-ATOMIC-IO-1`, `INV-TOPO-ZERO-LEAKAGE-1`).
+//! Flat 64-Byte-Aligned `PVTSHD01` / `PVTSHD02` Binary Shard Writer, Zero-Copy Verified Reader,
+//! Two-Phase Atomic Commit with RAII Rollback, Stale-Shard Pruning, and `manifest.json`
+//! Serialization (`INV-TOPO-PVTSHD01-LAYOUT-1`, `INV-TOPO-ATOMIC-IO-1`, `INV-TOPO-ZERO-LEAKAGE-1`).
 
 use crate::bias_audit::BiasAuditReport;
 use crate::features_3d::SlabConfidenceGate;
+use crate::p3d_beta_scan::P3dBetaScanStats;
 use crate::quarantine::{QuarantineIndex, QuarantineOverlapReceipt, QuarantineSummary};
 use crate::types::{
-    CoarseTaxonomy, LabelSourceTier, MSA_PROFILE_CHANNELS, N_TERM_INTACT_WINDOW_AA, PVTSHD_MAGIC,
-    PVTSHD_NUM_SECTIONS, PVTSHD_SECTION_ALIGN, PVTSHD_VERSION, RawTopoRecord, RawTopoShardHeader,
-    RawTopoShardSectionDesc, STRUCT_3D_CHANNELS, TopoProteinClass, UNMAPPED_CLUSTER_ID,
+    CoarseTaxonomy, LabelSourceTier, MSA_PROFILE_CHANNELS, N_TERM_INTACT_WINDOW_AA,
+    PVTSHD_NUM_SECTIONS, PVTSHD_SECTION_ALIGN, PvtshdFormatVersion, RawTopoRecord,
+    RawTopoShardHeader, RawTopoShardSectionDesc, TopoProteinClass, UNMAPPED_CLUSTER_ID,
     align_up_64, crf_state, presence_flags,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -31,10 +32,11 @@ pub struct ExtractedProteinItem {
     pub struct_3d_f32: Vec<f32>,
 }
 
-/// Flat 1D CSR accumulator for a single `PVTSHD01` binary shard (`<= max_shard_bytes`).
+/// Flat 1D CSR accumulator for a single `PVTSHD01` / `PVTSHD02` binary shard (`<= max_shard_bytes`).
 #[derive(Clone, Debug)]
 pub struct PvtshdShardBuilder {
     shard_index: u32,
+    format: PvtshdFormatVersion,
     records: Vec<RawTopoRecord>,
     accession_offsets: Vec<u32>,
     accession_bytes: Vec<u8>,
@@ -46,11 +48,19 @@ pub struct PvtshdShardBuilder {
 }
 
 impl PvtshdShardBuilder {
-    /// Initializes an empty flat 1D shard builder for `shard_index`.
+    /// Initializes an empty flat 1D shard builder for `shard_index` using the default `PVTSHD02` format.
     #[must_use]
     pub fn new(shard_index: u32) -> Self {
+        Self::new_with_version(shard_index, PvtshdFormatVersion::V2)
+    }
+
+    /// Initializes an empty flat 1D shard builder for `shard_index` with an explicit format version
+    /// (`PVTSHD01` = 6 3D channels, `PVTSHD02` = 10 3D channels).
+    #[must_use]
+    pub fn new_with_version(shard_index: u32, format: PvtshdFormatVersion) -> Self {
         Self {
             shard_index,
+            format,
             records: Vec::new(),
             accession_offsets: vec![0u32],
             accession_bytes: Vec::new(),
@@ -69,6 +79,13 @@ impl PvtshdShardBuilder {
         self.records.len()
     }
 
+    /// Format version targeted by this builder.
+    #[inline]
+    #[must_use]
+    pub const fn format(&self) -> PvtshdFormatVersion {
+        self.format
+    }
+
     /// Estimated serialized byte footprint of the currently buffered shard.
     #[must_use]
     pub fn estimated_bytes(&self) -> u64 {
@@ -77,21 +94,22 @@ impl PvtshdShardBuilder {
             (self.records.len() as u64) * (core::mem::size_of::<RawTopoRecord>() as u64);
         let acc_bytes =
             (self.accession_offsets.len() as u64) * 4 + (self.accession_bytes.len() as u64);
-        let per_res =
-            1u64 + 2 + 1 + (MSA_PROFILE_CHANNELS as u64) * 4 + (STRUCT_3D_CHANNELS as u64) * 4;
+        let s3d_ch = self.format.struct3d_channels() as u64;
+        let per_res = 1u64 + 2 + 1 + (MSA_PROFILE_CHANNELS as u64) * 4 + s3d_ch * 4;
         256 + rec_bytes + acc_bytes + total_res * per_res + 512
     }
 
     /// Appends one validated [`ExtractedProteinItem`] into the flat 1D CSR arrays.
     pub fn push(&mut self, item: &ExtractedProteinItem) -> Result<()> {
         let len = usize::from(item.record.seq_len);
+        let s3d_ch = self.format.struct3d_channels();
         ensure!(
             item.aa_u8.len() == len
                 && item.label_mask_u16.len() == len
                 && item.col_flags_u8.len() == len
                 && item.msa_profile_f32.len() == len * MSA_PROFILE_CHANNELS
-                && item.struct_3d_f32.len() == len * STRUCT_3D_CHANNELS,
-            "ExtractedProteinItem '{}' tensor lengths inconsistent with seq_len={len}",
+                && item.struct_3d_f32.len() == len * s3d_ch,
+            "ExtractedProteinItem '{}' tensor lengths inconsistent with seq_len={len} (struct3d_ch={s3d_ch})",
             item.accession
         );
         ensure!(
@@ -184,13 +202,14 @@ impl PvtshdShardBuilder {
                 crc32c: crc,
                 elem_size,
             };
+            let s3d_ch = self.format.struct3d_channels() as u64;
             let shape = match idx {
                 0 => vec![u64::from(num_rec)],
                 1 => vec![u64::from(num_rec) + 1],
                 2 => vec![bytes.len() as u64],
                 3..=5 => vec![total_res],
                 6 => vec![total_res, MSA_PROFILE_CHANNELS as u64],
-                7 => vec![total_res, STRUCT_3D_CHANNELS as u64],
+                7 => vec![total_res, s3d_ch],
                 _ => vec![],
             };
             section_manifests.push(ShardSectionManifest {
@@ -206,14 +225,14 @@ impl PvtshdShardBuilder {
         }
 
         let mut header = RawTopoShardHeader {
-            magic: PVTSHD_MAGIC,
-            version: PVTSHD_VERSION,
+            magic: self.format.magic(),
+            version: self.format.version_u32(),
             shard_index: self.shard_index,
             num_records: num_rec,
             flags: 0,
             total_residues: total_res,
             msa_channels: u16::try_from(MSA_PROFILE_CHANNELS).unwrap_or(22),
-            struct3d_channels: u16::try_from(STRUCT_3D_CHANNELS).unwrap_or(6),
+            struct3d_channels: u16::try_from(self.format.struct3d_channels()).unwrap_or(10),
             num_sections: u32::try_from(PVTSHD_NUM_SECTIONS).unwrap_or(8),
             reserved: [0u8; 20],
             header_crc32c: 0,
@@ -266,9 +285,10 @@ fn write_aligned_shard_bytes(
     Ok((written, sha.finalize().to_hex()))
 }
 
-/// Zero-copy verified view over a `PVTSHD01` binary shard byte slice.
+/// Zero-copy verified view over a `PVTSHD01` (`6` 3D ch) or `PVTSHD02` (`10` 3D ch) shard byte slice.
 #[derive(Copy, Clone)]
 pub struct PvtshdShardView<'a> {
+    pub format: PvtshdFormatVersion,
     pub header: &'a RawTopoShardHeader,
     pub records: &'a [RawTopoRecord],
     pub accession_offsets: &'a [u32],
@@ -281,13 +301,15 @@ pub struct PvtshdShardView<'a> {
 }
 
 impl<'a> PvtshdShardView<'a> {
-    /// Parses and fully validates magic, version, 64B alignment, header + section CRC32C,
-    /// monotonic CSR offsets, valid 13-state `label_mask_u16`, finite floats, and record bounds.
+    /// Parses and fully validates magic, version, cross-field `(magic, version, struct3d_channels)`,
+    /// 64B alignment, header + section CRC32C, monotonic CSR offsets, valid 13-state
+    /// `label_mask_u16`, finite floats, and record bounds for both `PVTSHD01` and `PVTSHD02`.
     pub fn parse_and_validate(raw: &'a [u8]) -> Result<Self> {
-        let header = validate_shard_header(raw)?;
+        let (header, format) = validate_shard_header(raw)?;
         let slices = slice_and_verify_sections(raw, header)?;
         let num_rec = header.num_records as usize;
         let total_res = usize::try_from(header.total_residues)?;
+        let s3d_ch = format.struct3d_channels();
         let records: &'a [RawTopoRecord] = cast_exact_slice(slices[0], num_rec, "records")?;
         let accession_offsets: &'a [u32] =
             cast_exact_slice(slices[1], num_rec + 1, "accession_offsets")?;
@@ -306,7 +328,7 @@ impl<'a> PvtshdShardView<'a> {
             "msa_profile_f32",
         )?;
         let struct_3d_f32: &'a [f32] =
-            cast_exact_slice(slices[7], total_res * STRUCT_3D_CHANNELS, "struct_3d_f32")?;
+            cast_exact_slice(slices[7], total_res * s3d_ch, "struct_3d_f32")?;
 
         validate_shard_relational_invariants(
             records,
@@ -319,6 +341,7 @@ impl<'a> PvtshdShardView<'a> {
         )?;
 
         Ok(Self {
+            format,
             header,
             records,
             accession_offsets,
@@ -340,44 +363,45 @@ impl<'a> PvtshdShardView<'a> {
     }
 }
 
-fn validate_shard_header(raw: &[u8]) -> Result<&RawTopoShardHeader> {
+fn validate_shard_header(raw: &[u8]) -> Result<(&RawTopoShardHeader, PvtshdFormatVersion)> {
     let hdr_size = core::mem::size_of::<RawTopoShardHeader>();
     ensure!(
         raw.len() >= hdr_size,
-        "PVTSHD01 buffer truncated: {} < {hdr_size} bytes",
+        "PVTSHD buffer truncated: {} < {hdr_size} bytes",
         raw.len()
     );
     let header: &RawTopoShardHeader = bytemuck::try_from_bytes(&raw[..hdr_size])
-        .map_err(|e| anyhow::anyhow!("PVTSHD01 header alignment/cast error: {e}"))?;
-    ensure!(
-        header.magic == PVTSHD_MAGIC,
-        "Invalid PVTSHD01 magic {:?}",
-        header.magic
-    );
-    ensure!(
-        header.version == PVTSHD_VERSION,
-        "Unsupported PVTSHD01 version {} (expected {PVTSHD_VERSION})",
-        header.version
-    );
+        .map_err(|e| anyhow::anyhow!("PVTSHD header alignment/cast error: {e}"))?;
+    let Some(format) = PvtshdFormatVersion::from_header_tuple(
+        header.magic,
+        header.version,
+        header.struct3d_channels,
+    ) else {
+        bail!(
+            "Unsupported or mismatched PVTSHD header tuple (magic={:?}, version={}, struct3d_channels={}; \
+             expected (PVTSHD01, 1, 6) or (PVTSHD02, 2, 10))",
+            header.magic,
+            header.version,
+            header.struct3d_channels
+        );
+    };
     ensure!(
         header.num_sections as usize == PVTSHD_NUM_SECTIONS,
-        "Unexpected PVTSHD01 section count {}",
+        "Unexpected PVTSHD section count {}",
         header.num_sections
     );
     ensure!(
-        header.msa_channels as usize == MSA_PROFILE_CHANNELS
-            && header.struct3d_channels as usize == STRUCT_3D_CHANNELS,
-        "Unexpected PVTSHD01 channel dims ({}, {})",
-        header.msa_channels,
-        header.struct3d_channels
+        header.msa_channels as usize == MSA_PROFILE_CHANNELS,
+        "Unexpected PVTSHD msa_channels {} (expected {MSA_PROFILE_CHANNELS})",
+        header.msa_channels
     );
     let expected_hdr_crc = header.compute_header_crc32c();
     ensure!(
         header.header_crc32c == expected_hdr_crc,
-        "PVTSHD01 header CRC32C mismatch (stored {:#010x}, actual {expected_hdr_crc:#010x})",
+        "PVTSHD header CRC32C mismatch (stored {:#010x}, actual {expected_hdr_crc:#010x})",
         header.header_crc32c
     );
-    Ok(header)
+    Ok((header, format))
 }
 
 fn slice_and_verify_sections<'a>(
@@ -750,9 +774,19 @@ pub struct ModalityCoverageSummary {
     pub unoriented_tm: usize,
     pub exact_cleavage: usize,
     pub unknown_cleavage: usize,
+    #[serde(default)]
+    pub gold269_cleavage: usize,
     pub adjacent_tm_junction_proteins: usize,
     pub intramem_proteins: usize,
     pub n_term_sorting_marginalized: usize,
+    #[serde(default)]
+    pub afdb_slab_alpha_features: usize,
+    #[serde(default)]
+    pub afdb_slab_beta_features: usize,
+    #[serde(default)]
+    pub p3d_direct_beta_omp_admitted: usize,
+    #[serde(default)]
+    pub beta_omp_rescued_from_no_ft_tm: usize,
 }
 
 /// Exported 13-state CRF grammar definition in `manifest.json` for Step 2.3 `PyTorch` parity.
@@ -785,6 +819,8 @@ impl Default for CrfGrammarManifest {
 pub struct ExtractionTelemetry {
     pub elapsed_secs: f64,
     pub peak_rss_mib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anon_rss_mib: Option<f64>,
     pub proteins_per_sec: f64,
     pub total_shard_bytes: u64,
 }
@@ -811,24 +847,36 @@ pub struct TopoTrainManifest {
     pub skipped: SkippedCounters,
     pub slab_gate: SlabConfidenceGate,
     pub bias_audit: Option<BiasAuditReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p3d_beta_scan: Option<P3dBetaScanStats>,
     pub telemetry: ExtractionTelemetry,
 }
 
 impl TopoTrainManifest {
-    /// Builds static metadata header fields before populating per-run summaries.
+    /// Builds static metadata header fields for the default `PVTSHD02` format before populating
+    /// per-run summaries.
     #[must_use]
     pub fn empty_shell(slab_gate: SlabConfidenceGate) -> Self {
+        Self::empty_shell_for_version(slab_gate, PvtshdFormatVersion::V2)
+    }
+
+    /// Builds static metadata header fields for `format` (`PVTSHD01` or `PVTSHD02`).
+    #[must_use]
+    pub fn empty_shell_for_version(
+        slab_gate: SlabConfidenceGate,
+        format: PvtshdFormatVersion,
+    ) -> Self {
         let mut presence_flag_bits = BTreeMap::new();
         for (bit, name) in presence_flags::ALL_BITS {
             presence_flag_bits.insert(name.to_owned(), bit);
         }
         Self {
-            format_magic: "PVTSHD01".to_owned(),
-            format_version: PVTSHD_VERSION,
+            format_magic: format.magic_str().to_owned(),
+            format_version: format.version_u32(),
             record_byte_size: core::mem::size_of::<RawTopoRecord>(),
             header_byte_size: core::mem::size_of::<RawTopoShardHeader>(),
             msa_channels: MSA_PROFILE_CHANNELS,
-            struct3d_channels: STRUCT_3D_CHANNELS,
+            struct3d_channels: format.struct3d_channels(),
             n_term_intact_window_aa: N_TERM_INTACT_WINDOW_AA,
             crf_grammar: CrfGrammarManifest::default(),
             classes: TopoProteinClass::ALL
@@ -856,6 +904,7 @@ impl TopoTrainManifest {
             skipped: SkippedCounters::default(),
             slab_gate,
             bias_audit: None,
+            p3d_beta_scan: None,
             telemetry: ExtractionTelemetry::default(),
         }
     }

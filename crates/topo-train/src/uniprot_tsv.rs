@@ -130,6 +130,11 @@ pub struct SortingTmCandidate {
     pub intramems: Vec<ParsedIntramemFt>,
     pub lipid_cys: Vec<ParsedLipidCysFt>,
     pub has_lipoprotein_kw: bool,
+    /// True iff `Keywords` contains `"Transmembrane beta strand"` (`KW-1134`).
+    pub has_beta_omp_kw: bool,
+    /// True iff `Subcellular location [CC]` mentions `"outer membrane"` or `Keywords` mentions
+    /// `"Porin"` (`KW-0626`) / `"Transmembrane beta strand"` (`KW-1134`).
+    pub has_outer_membrane_cc: bool,
 }
 
 /// Normalized pure `Globular` (`Gold269`) soluble negative candidate parsed from `sprot_soluble_pe1.tsv`.
@@ -631,7 +636,14 @@ pub fn parse_sorting_tm_tsv(
             .unwrap_or(0);
         let tsv_length = col_str(&cols, &col_map, "length").parse::<u16>().ok();
         let kw_lower = col_str(&cols, &col_map, "keywords").to_ascii_lowercase();
+        let cc_lower = col_str(&cols, &col_map, "subcellular location [cc]").to_ascii_lowercase();
         let has_lipoprotein_kw = kw_lower.contains("lipoprotein");
+        let has_beta_omp_kw = kw_lower.contains("transmembrane beta strand");
+        let has_outer_membrane_cc = has_beta_omp_kw
+            || kw_lower.contains("porin")
+            || cc_lower.contains("outer membrane")
+            || cc_lower.contains("outer envelope")
+            || cc_lower.contains("porin");
 
         let signals = parse_signals(
             col_str(&cols, &col_map, "signal peptide"),
@@ -670,6 +682,8 @@ pub fn parse_sorting_tm_tsv(
             intramems,
             lipid_cys,
             has_lipoprotein_kw,
+            has_beta_omp_kw,
+            has_outer_membrane_cc,
         });
         line.clear();
     }

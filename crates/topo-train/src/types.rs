@@ -1,26 +1,119 @@
 //! Closed domain ADTs, 13-state graph-disjoint CRF transition constants, and 64-byte-aligned
-//! `PVTSHD01` binary shard structs (`pvault_topo_train::types`).
+//! `PVTSHD01` / `PVTSHD02` binary shard structs (`pvault_topo_train::types`).
 
 use serde::{Deserialize, Serialize};
 
-/// 8-byte magic header identifying a `PVTSHD01` binary topology training shard.
-pub const PVTSHD_MAGIC: [u8; 8] = *b"PVTSHD01";
+/// 8-byte magic header identifying a legacy `PVTSHD01` binary topology training shard (6 3D channels).
+pub const PVTSHD_V1_MAGIC: [u8; 8] = *b"PVTSHD01";
 
-/// Current `PVTSHD01` binary shard format version.
-pub const PVTSHD_VERSION: u32 = 1;
+/// Format version for legacy `PVTSHD01` binary shards.
+pub const PVTSHD_V1_VERSION: u32 = 1;
+
+/// Number of per-residue 3D structure feature channels in `PVTSHD01`
+/// (`dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col`).
+pub const STRUCT_3D_CHANNELS_V1: usize = 6;
+
+/// 8-byte magic header identifying a `PVTSHD02` binary topology training shard (10 3D channels).
+pub const PVTSHD_V2_MAGIC: [u8; 8] = *b"PVTSHD02";
+
+/// Format version for `PVTSHD02` binary shards.
+pub const PVTSHD_V2_VERSION: u32 = 2;
+
+/// Number of per-residue 3D structure feature channels in `PVTSHD02`
+/// (`dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col,
+///   slab_z_abs_norm, slab_z_signed_norm, slab_alpha_conf, slab_beta_conf`).
+pub const STRUCT_3D_CHANNELS_V2: usize = 10;
+
+/// Current default magic header (`PVTSHD02`).
+pub const PVTSHD_MAGIC: [u8; 8] = PVTSHD_V2_MAGIC;
+
+/// Current default binary shard format version (`2`).
+pub const PVTSHD_VERSION: u32 = PVTSHD_V2_VERSION;
 
 /// Mandatory cache-line section alignment (`64` bytes) for zero-copy `mmap` & `np.frombuffer`.
 pub const PVTSHD_SECTION_ALIGN: usize = 64;
 
-/// Fixed number of 64B-aligned sections inside every `PVTSHD01` shard.
+/// Fixed number of 64B-aligned sections inside every `PVTSHD01` / `PVTSHD02` shard.
 pub const PVTSHD_NUM_SECTIONS: usize = 8;
 
 /// Number of per-residue MSA profile channels (`20 AA freqs + gap_frac + norm_entropy`).
 pub const MSA_PROFILE_CHANNELS: usize = 22;
 
-/// Number of per-residue 3D structure feature channels
-/// (`dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col`).
-pub const STRUCT_3D_CHANNELS: usize = 6;
+/// Default number of per-residue 3D structure feature channels (`PVTSHD02` = `10`).
+pub const STRUCT_3D_CHANNELS: usize = STRUCT_3D_CHANNELS_V2;
+
+/// Closed 1-byte discriminator for supported `PVTSHD` binary shard versions (`PVTSHD01` / `PVTSHD02`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum PvtshdFormatVersion {
+    /// Legacy `PVTSHD01` (`version = 1`, `struct3d_channels = 6`).
+    V1 = 1,
+    /// Current `PVTSHD02` (`version = 2`, `struct3d_channels = 10`, with 4 `RM-177` slab channels).
+    #[default]
+    V2 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<PvtshdFormatVersion>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PvtshdFormatVersion>>() == 1);
+
+impl PvtshdFormatVersion {
+    /// Canonical 8-byte file magic for this format version.
+    #[inline]
+    #[must_use]
+    pub const fn magic(self) -> [u8; 8] {
+        match self {
+            Self::V1 => PVTSHD_V1_MAGIC,
+            Self::V2 => PVTSHD_V2_MAGIC,
+        }
+    }
+
+    /// Canonical ASCII magic string serialized into `manifest.json`.
+    #[inline]
+    #[must_use]
+    pub const fn magic_str(self) -> &'static str {
+        match self {
+            Self::V1 => "PVTSHD01",
+            Self::V2 => "PVTSHD02",
+        }
+    }
+
+    /// Canonical `u32` header version integer.
+    #[inline]
+    #[must_use]
+    pub const fn version_u32(self) -> u32 {
+        match self {
+            Self::V1 => PVTSHD_V1_VERSION,
+            Self::V2 => PVTSHD_V2_VERSION,
+        }
+    }
+
+    /// Canonical per-residue `struct_3d_f32` channel count (`6` for V1, `10` for V2).
+    #[inline]
+    #[must_use]
+    pub const fn struct3d_channels(self) -> usize {
+        match self {
+            Self::V1 => STRUCT_3D_CHANNELS_V1,
+            Self::V2 => STRUCT_3D_CHANNELS_V2,
+        }
+    }
+
+    /// Strictly validates the `(magic, version, struct3d_channels)` cross-field tuple.
+    #[inline]
+    #[must_use]
+    pub const fn from_header_tuple(
+        magic: [u8; 8],
+        version: u32,
+        struct3d_channels: u16,
+    ) -> Option<Self> {
+        match (magic, version, struct3d_channels) {
+            (PVTSHD_V1_MAGIC, PVTSHD_V1_VERSION, 6) => Some(Self::V1),
+            (PVTSHD_V2_MAGIC, PVTSHD_V2_VERSION, 10) => Some(Self::V2),
+            _ => None,
+        }
+    }
+}
 
 /// N-terminal column window (`0..70`) over which MSA aggregation restricts strictly to homologs
 /// with `SoaBiophysView::has_intact_n_term == true` (`INV-TOPO-MSA-PARITY-1`).
@@ -304,9 +397,12 @@ pub mod presence_flags {
     pub const HAS_PDB_SLAB_LABEL: u16 = 1 << 11;
     pub const HAS_AFDB_SLAB_LABEL: u16 = 1 << 12;
     pub const HAS_INTRAMEM: u16 = 1 << 13;
+    /// Set iff `cleavage_pos > 0` AND exact cleavage originates from `FtEvidenceTier::Gold269`
+    /// (`ECO:0000269`) experimental evidence.
+    pub const HAS_GOLD269_CLEAVAGE: u16 = 1 << 14;
 
     /// Ordered `(bit_index, name)` descriptors serialized into `manifest.json`.
-    pub const ALL_BITS: [(u8, &str); 14] = [
+    pub const ALL_BITS: [(u8, &str); 15] = [
         (0, "HAS_SEC_SPI"),
         (1, "HAS_SEC_SPII"),
         (2, "HAS_TAT"),
@@ -321,6 +417,7 @@ pub mod presence_flags {
         (11, "HAS_PDB_SLAB_LABEL"),
         (12, "HAS_AFDB_SLAB_LABEL"),
         (13, "HAS_INTRAMEM"),
+        (14, "HAS_GOLD269_CLEAVAGE"),
     ];
 }
 

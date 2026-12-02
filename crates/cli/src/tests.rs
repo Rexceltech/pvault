@@ -278,6 +278,9 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             assert_eq!(args.exclude_tsv.len(), 1);
             assert_eq!(args.exclude_fasta.len(), 1);
             assert!(args.bias_audit_report.is_some());
+            assert!(args.supplement_sorting_tsv.is_empty());
+            assert!(!args.scan_p3d_beta_omp);
+            assert_eq!(args.shard_format, CliTopoShardFormat::V2);
         }
         other => panic!("expected ExtractTopoTrain subcommand, got {other:?}"),
     }
@@ -314,6 +317,43 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             assert_eq!(args.vault.len(), 2);
         }
         other => panic!("expected Merge3d --refresh-p3djoin, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_extract_topo_train_v2_additive_flags() {
+    let topo_v2_parsed = Cli::try_parse_from([
+        "pvault",
+        "extract-topo-train",
+        "--u30-vault",
+        "u30.pvault",
+        "--sprot-vault",
+        "sprot.pvault",
+        "--p3d",
+        "structures.p3d",
+        "--tax",
+        "tax.pvtax",
+        "--sorting-tm-tsv",
+        "sorting.tsv",
+        "--supplement-sorting-tsv",
+        "supp1.tsv",
+        "--supplement-sorting-tsv",
+        "supp2.tsv",
+        "--soluble-pe1-tsv",
+        "soluble.tsv",
+        "--out-dir",
+        "out_v2",
+        "--scan-p3d-beta-omp",
+        "--shard-format",
+        "v1",
+    ]);
+    match topo_v2_parsed.map(|c| c.command) {
+        Ok(Commands::ExtractTopoTrain(args)) => {
+            assert_eq!(args.supplement_sorting_tsv.len(), 2);
+            assert!(args.scan_p3d_beta_omp);
+            assert_eq!(args.shard_format, CliTopoShardFormat::V1);
+        }
+        other => panic!("expected ExtractTopoTrain v2 flags, got {other:?}"),
     }
 }
 

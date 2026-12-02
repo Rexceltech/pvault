@@ -23,6 +23,7 @@ pub(crate) fn cmd_extract_topo_train(args: &ExtractTopoTrainArgs) -> anyhow::Res
         p3d_vault: &args.p3d,
         tax_pvtax: &args.tax,
         sorting_tm_tsv: &args.sorting_tm_tsv,
+        supplement_sorting_tsvs: &args.supplement_sorting_tsv,
         soluble_pe1_tsv: &args.soluble_pe1_tsv,
         exclude_tsvs: &args.exclude_tsv,
         exclude_fastas: &args.exclude_fasta,
@@ -37,6 +38,8 @@ pub(crate) fn cmd_extract_topo_train(args: &ExtractTopoTrainArgs) -> anyhow::Res
             min_beta_slab_energy: args.min_beta_slab_energy,
             min_afdb_slab_mean_plddt: args.min_afdb_slab_plddt,
         },
+        scan_p3d_beta_omp: args.scan_p3d_beta_omp,
+        shard_format: args.shard_format.into(),
     };
     let manifest = run_topo_extract_pipeline(&cfg)?;
     if args.json {
@@ -48,7 +51,10 @@ pub(crate) fn cmd_extract_topo_train(args: &ExtractTopoTrainArgs) -> anyhow::Res
 }
 
 fn print_topo_extract_summary(manifest: &TopoTrainManifest, args: &ExtractTopoTrainArgs) {
-    println!("Extracted PVTSHD01 Topology Training Shards:");
+    println!(
+        "Extracted {} Topology Training Shards (v{}, {} 3D channels):",
+        manifest.format_magic, manifest.format_version, manifest.struct3d_channels
+    );
     println!("  Output Dir:          {}", args.out_dir.display());
     println!("  Shards Written:      {}", manifest.shards.len());
     println!(
@@ -58,12 +64,25 @@ fn print_topo_extract_summary(manifest: &TopoTrainManifest, args: &ExtractTopoTr
         manifest.coverage.total_residues
     );
     println!(
-        "  Modality Coverage:   MSA={} | AFDB-3D={} | PDB-3D-Feats={} | AFDB-Nterm-Trunc={}",
+        "  Modality Coverage:   MSA={} | AFDB-3D={} (alpha_slab={}, beta_slab={}) | Gold269-Cleav={} | PDB-3D-Feats={} | AFDB-Nterm-Trunc={}",
         manifest.coverage.with_msa_profile,
         manifest.coverage.with_afdb_3d_features,
+        manifest.coverage.afdb_slab_alpha_features,
+        manifest.coverage.afdb_slab_beta_features,
+        manifest.coverage.gold269_cleavage,
         manifest.coverage.pdb_3d_feature_count,
         manifest.coverage.afdb_nterm_truncated_count
     );
+    if let Some(ref scan) = manifest.p3d_beta_scan {
+        println!(
+            "  Direct P3D BetaOMP:  chains={} -> soa_pass={} -> dssp_pass={} -> admitted={} ({:.2}s)",
+            scan.total_p3d_chains,
+            scan.soa_sheet_prefilter_passed,
+            scan.dssp_strand_prefilter_passed,
+            scan.beta_omp_admitted,
+            scan.scan_elapsed_secs
+        );
+    }
     println!(
         "  Quarantine Verified: acc={} seq_hash={} u30_cluster={} sprot_cluster={} (dropped={})",
         manifest.quarantine.post_build_verification.overlap_acc,
@@ -79,11 +98,12 @@ fn print_topo_extract_summary(manifest: &TopoTrainManifest, args: &ExtractTopoTr
         manifest.skipped.skipped_quarantined
     );
     println!(
-        "  Telemetry:           {:.2}s ({:.1} proteins/s, {:.2} MiB shards, peak RSS={:.1} MiB)",
+        "  Telemetry:           {:.2}s ({:.1} proteins/s, {:.2} MiB shards, peak RSS={:.1} MiB, anon RSS={:.1} MiB)",
         manifest.telemetry.elapsed_secs,
         manifest.telemetry.proteins_per_sec,
         (manifest.telemetry.total_shard_bytes as f64) / (1024.0 * 1024.0),
-        manifest.telemetry.peak_rss_mib.unwrap_or(0.0)
+        manifest.telemetry.peak_rss_mib.unwrap_or(0.0),
+        manifest.telemetry.anon_rss_mib.unwrap_or(0.0)
     );
     if let Some(ref p) = args.bias_audit_report {
         println!("  Bias Audit Report:   {}", p.display());

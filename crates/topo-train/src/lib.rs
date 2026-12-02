@@ -22,6 +22,7 @@ pub mod crf_labels;
 pub mod features_3d;
 pub mod features_msa;
 pub mod folds;
+pub mod p3d_beta_scan;
 pub mod quarantine;
 pub mod shard_io;
 pub mod types;
@@ -32,10 +33,15 @@ use crate::bias_audit::{
 };
 use crate::crf_labels::{CrfMaskBuildSpec, SortingPrefixSpec, Span1Based, build_crf_label_masks};
 use crate::features_3d::{
-    Protein3dEval, SlabConfidenceGate, evaluate_protein_3d, passes_silver_slab_gate,
+    Afdb3dFeaturesV2, Protein3dEval, SlabConfidenceGate, evaluate_protein_3d,
+    passes_silver_slab_gate, passes_strict_unannotated_beta_barrel_gate,
 };
 use crate::features_msa::extract_msa_profile;
 use crate::folds::{FoldCandidateKey, assign_cluster_stratified_folds};
+use crate::p3d_beta_scan::{
+    DirectBetaOmpHit, P3dBetaEvalCtx, P3dBetaPrepareCtx, P3dBetaScanStats, StageBCandidateMeta,
+    evaluate_p3d_beta_survivors, prepare_p3d_beta_candidates,
+};
 use crate::quarantine::{
     QuarantineHitReason, QuarantineIndex, QuarantineSummary, batch_resolve_vault_clusters,
 };
@@ -46,9 +52,9 @@ use crate::shard_io::{
 };
 use crate::types::{
     CanonicalClusterKey, CoarseTaxonomy, DEFAULT_MAX_SEQ_LEN, DEFAULT_MAX_SHARD_BYTES,
-    DEFAULT_MIN_SEQ_LEN, LabelSourceTier, MsaExtractMode, NO_AFDB_PLDDT_SENTINEL, RawTopoRecord,
-    STRUCT_3D_CHANNELS, SlabSourceKind, TopoProteinClass, UNKNOWN_AA_U8, UNMAPPED_CLUSTER_ID,
-    col_flags, crf_state, presence_flags,
+    DEFAULT_MIN_SEQ_LEN, LabelSourceTier, MsaExtractMode, NO_AFDB_PLDDT_SENTINEL,
+    PvtshdFormatVersion, RawTopoRecord, SlabSourceKind, TopoProteinClass, UNKNOWN_AA_U8,
+    UNMAPPED_CLUSTER_ID, col_flags, crf_state, presence_flags,
 };
 use crate::uniprot_tsv::{
     CandidateParseStats, FtEvidenceTier, SignalKind, SolubleCandidate, SortingTmCandidate,
@@ -77,6 +83,9 @@ pub struct TopoExtractConfig<'a> {
     pub p3d_vault: &'a Path,
     pub tax_pvtax: &'a Path,
     pub sorting_tm_tsv: &'a Path,
+    /// Optional supplemental reviewed Swiss-Prot sorting/TM/outer-membrane TSV(s) merged after
+    /// `sorting_tm_tsv` (deduplicated by canonical accession stem; primary TSV takes priority).
+    pub supplement_sorting_tsvs: &'a [PathBuf],
     pub soluble_pe1_tsv: &'a Path,
     pub exclude_tsvs: &'a [PathBuf],
     pub exclude_fastas: &'a [PathBuf],
@@ -87,6 +96,11 @@ pub struct TopoExtractConfig<'a> {
     pub max_seq_len: u16,
     pub max_shard_bytes: u64,
     pub slab_gate: SlabConfidenceGate,
+    /// When `true`, scans commercial-clean `AFDB` + `wwPDB` chains in `p3d_vault` not already
+    /// covered by the TSVs for `BetaOmp` `SilverSlab3d` training examples.
+    pub scan_p3d_beta_omp: bool,
+    /// Binary shard format version to emit (`PVTSHD02` default, `PVTSHD01` supported).
+    pub shard_format: PvtshdFormatVersion,
 }
 
 /// Input paths bundle for [`TopoExtractConfig::with_defaults`].
@@ -104,7 +118,8 @@ pub struct TopoExtractPaths<'a> {
 }
 
 impl<'a> TopoExtractConfig<'a> {
-    /// Constructs a configuration with canonical default bounds (`20..=4096 aa`, `256 MiB` shards).
+    /// Constructs a configuration with canonical default bounds (`20..=4096 aa`, `256 MiB` shards,
+    /// `PVTSHD02` 10-channel format).
     #[must_use]
     pub fn with_defaults(paths: TopoExtractPaths<'a>) -> Self {
         Self {
@@ -113,6 +128,7 @@ impl<'a> TopoExtractConfig<'a> {
             p3d_vault: paths.p3d_vault,
             tax_pvtax: paths.tax_pvtax,
             sorting_tm_tsv: paths.sorting_tm_tsv,
+            supplement_sorting_tsvs: &[],
             soluble_pe1_tsv: paths.soluble_pe1_tsv,
             exclude_tsvs: paths.exclude_tsvs,
             exclude_fastas: paths.exclude_fastas,
@@ -123,8 +139,19 @@ impl<'a> TopoExtractConfig<'a> {
             max_seq_len: DEFAULT_MAX_SEQ_LEN,
             max_shard_bytes: DEFAULT_MAX_SHARD_BYTES,
             slab_gate: SlabConfidenceGate::default(),
+            scan_p3d_beta_omp: false,
+            shard_format: PvtshdFormatVersion::V2,
         }
     }
+}
+
+/// Provenance origin of an admitted protein record for coverage telemetry.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AdmitOrigin {
+    SwissProtTsv = 0,
+    RescuedNoFtTmBetaOmp = 1,
+    DirectP3dBetaOmp = 2,
 }
 
 /// Raw pre-extraction candidate carrying its decoded precursor sequence and vault mappings.
@@ -173,6 +200,8 @@ struct AdmittedProtein {
     slab_energy: f32,
     slab_source: SlabSourceKind,
     afdb_mean_plddt: u8,
+    afdb_slab_class: MembraneSlabClass,
+    origin: AdmitOrigin,
     label_masks: Vec<u16>,
     struct_3d: Vec<f32>,
     has_3d_col: Vec<bool>,
@@ -195,18 +224,26 @@ enum SkipReason {
     UnsatisfiableMask,
 }
 
-/// Executes the complete `RM-176` Phase 0B pipeline:
+/// Executes the complete `RM-176` shard extraction pipeline (`PVTSHD02` default, `PVTSHD01` supported):
 /// 1. Loads `.pvault` / `.p3d` / `.pvtax` via zero-copy `mmap` views.
 /// 2. Seeds 4-axis quarantine sets from `--exclude-tsv` / `--exclude-fasta` + vault clusters.
-/// 3. Streams Swiss-Prot TSVs, resolves precursor sequences, runs transitive quarantine closure,
-///    and filters out all quarantined entries.
-/// 4. Evaluates full-length AFDB 3D features + `RM-177` 3D slabs in parallel, computing the
-///    Step 2.1 3-Bias Sanity Audit strictly on quarantined (`no O1 + O2`) proteins.
+/// 3. Streams Swiss-Prot TSVs (+ optional supplements), resolves precursor sequences, runs
+///    transitive quarantine closure across BOTH TSV and optional `structures.p3d` β-OMP Stage A/B,
+///    and applies one unified post-closure 4-axis quarantine drop pass.
+/// 4. Evaluates full-length AFDB 10-channel 3D features + `RM-177` 3D slabs in parallel, computing
+///    the Step 2.1 3-Bias Sanity Audit strictly on guaranteed non-oracle proteins, and runs Stage C
+///    direct `structures.p3d` β-OMP mining when enabled.
 /// 5. Assigns deterministic 5-fold `<30%`-ID cluster-stratified CV folds (`INV-TOPO-CLUSTER-CV-1`).
 /// 6. Extracts production-parity MSA profiles in bounded batches, stages `.tmp_shard_*.pvtshd`,
 ///    runs independent fail-closed post-build 4-axis verification, and commits atomically.
-pub fn run_topo_extract_pipeline(cfg: &TopoExtractConfig<'_>) -> Result<TopoTrainManifest> {
-    let t0 = Instant::now();
+struct OpenedPipelineVaults {
+    u30_reader: VaultReader<LocalMmapStorage>,
+    sprot_reader: VaultReader<LocalMmapStorage>,
+    p3d_reader: StructureVaultReader<LocalP3dMmapStorage>,
+    tax_view: TaxPvtaxView,
+}
+
+fn open_pipeline_vaults(cfg: &TopoExtractConfig<'_>) -> Result<OpenedPipelineVaults> {
     let u30_storage = LocalMmapStorage::open(cfg.u30_vault)
         .with_context(|| format!("Failed to map UniRef30 vault {}", cfg.u30_vault.display()))?;
     let u30_reader = VaultReader::open(u30_storage)
@@ -227,14 +264,33 @@ pub fn run_topo_extract_pipeline(cfg: &TopoExtractConfig<'_>) -> Result<TopoTrai
         .with_context(|| format!("Failed to open .p3d vault {}", cfg.p3d_vault.display()))?;
     let tax_view = TaxPvtaxView::open(cfg.tax_pvtax, IntegrityPolicy::HeaderOnlyFastOpen)
         .with_context(|| format!("Failed to open .pvtax {}", cfg.tax_pvtax.display()))?;
+    Ok(OpenedPipelineVaults {
+        u30_reader,
+        sprot_reader,
+        p3d_reader,
+        tax_view,
+    })
+}
+
+pub fn run_topo_extract_pipeline(cfg: &TopoExtractConfig<'_>) -> Result<TopoTrainManifest> {
+    let t0 = Instant::now();
+    let OpenedPipelineVaults {
+        u30_reader,
+        sprot_reader,
+        p3d_reader,
+        tax_view,
+    } = open_pipeline_vaults(cfg)?;
 
     // 1. Seed 4-axis quarantine index & expand to vault clusters.
     let mut quarantine = QuarantineIndex::from_files(cfg.exclude_tsvs, cfg.exclude_fastas)?;
     quarantine.expand_vault_clusters(&u30_reader, &sprot_reader);
 
-    // 2. Parse Swiss-Prot candidate TSVs.
+    // 2. Parse primary + supplemental Swiss-Prot candidate TSVs.
     let mut parse_stats = CandidateParseStats::default();
-    let sorting_rows = parse_sorting_tm_tsv(cfg.sorting_tm_tsv, &mut parse_stats)?;
+    let mut sorting_rows = parse_sorting_tm_tsv(cfg.sorting_tm_tsv, &mut parse_stats)?;
+    for supp_path in cfg.supplement_sorting_tsvs {
+        sorting_rows.extend(parse_sorting_tm_tsv(supp_path, &mut parse_stats)?);
+    }
     let soluble_rows = parse_soluble_pe1_tsv(cfg.soluble_pe1_tsv, &mut parse_stats)?;
 
     let mut skipped = SkippedCounters {
@@ -243,47 +299,57 @@ pub fn run_topo_extract_pipeline(cfg: &TopoExtractConfig<'_>) -> Result<TopoTrai
         ..SkippedCounters::default()
     };
 
-    // 3. Resolve sequences, vault clusters, and transitive quarantine closure.
+    // 3. Resolve TSV sequences & run full transitive quarantine closure across TSV + optional p3d Stage A/B.
     let mut resolve_ctx = ResolveQuarantineCtx {
         u30_reader: &u30_reader,
         sprot_reader: &sprot_reader,
+        p3d_reader: &p3d_reader,
         tax_view: &tax_view,
         quarantine: &mut quarantine,
         cfg,
         skipped: &mut skipped,
     };
-    let (surviving_candidates, mut q_summary) =
-        resolve_and_quarantine_candidates(sorting_rows, soluble_rows, &mut resolve_ctx);
+    let QuarantineStageOutputs {
+        surviving_tsv,
+        surviving_p3d_beta,
+        mut q_summary,
+        mut p3d_scan_stats,
+    } = resolve_and_quarantine_all_pools(sorting_rows, soluble_rows, &mut resolve_ctx);
 
     let (mut admitted, audit_samples) = collect_evaluated_outcomes(
-        surviving_candidates,
+        surviving_tsv,
         &p3d_reader,
         &cfg.slab_gate,
+        cfg.shard_format,
         &mut skipped,
     );
+
+    if let Some(ref mut scan_stats) = p3d_scan_stats {
+        let eval_ctx = P3dBetaEvalCtx {
+            p3d_reader: &p3d_reader,
+            u30_reader: &u30_reader,
+            sprot_reader: &sprot_reader,
+            tax_view: &tax_view,
+            slab_gate: cfg.slab_gate,
+        };
+        let direct_hits =
+            evaluate_p3d_beta_survivors(&surviving_p3d_beta, &eval_ctx, scan_stats, &mut skipped);
+        for hit in direct_hits {
+            admitted.push(admitted_from_direct_beta_hit(hit, cfg.shard_format));
+        }
+    }
+
     admitted.sort_unstable_by(|a, b| a.accession.cmp(&b.accession));
 
     let bias_report = compute_bias_audit_report(&audit_samples, cfg.slab_gate);
     if let Some(report_path) = cfg.bias_audit_report_path {
-        let md = render_bias_audit_markdown(&bias_report);
-        write_text_file_atomic(report_path, &md)?;
+        write_text_file_atomic(report_path, &render_bias_audit_markdown(&bias_report))?;
     }
 
-    let fold_keys: Vec<FoldCandidateKey> = admitted
-        .iter()
-        .map(|p| FoldCandidateKey {
-            cluster_key: p.cluster_key,
-            u30_cid: p.u30_cid,
-            sprot_cid: p.sprot_cid,
-            seq_hash64: p.seq_hash64,
-            primary_class: p.primary_class,
-            label_tier: p.label_tier,
-        })
-        .collect();
-    let fold_ids = assign_cluster_stratified_folds(&fold_keys);
+    let fold_ids = assign_folds_for_admitted(&admitted);
 
     let mut staging = StagedShardSet::new(cfg.out_dir)?;
-    let mut manifest = TopoTrainManifest::empty_shell(cfg.slab_gate);
+    let mut manifest = TopoTrainManifest::empty_shell_for_version(cfg.slab_gate, cfg.shard_format);
     let mut coverage = ModalityCoverageSummary::default();
     let mut all_clusters: HashSet<CanonicalClusterKey> = HashSet::new();
     let mut ctf_acc: HashMap<(TopoProteinClass, LabelSourceTier), ClassTierFoldAcc> =
@@ -316,20 +382,37 @@ pub fn run_topo_extract_pipeline(cfg: &TopoExtractConfig<'_>) -> Result<TopoTrai
             q_summary,
             skipped,
             bias_report,
+            p3d_scan_stats,
             t0,
         },
     )
+}
+
+fn assign_folds_for_admitted(admitted: &[AdmittedProtein]) -> Vec<u8> {
+    let fold_keys: Vec<FoldCandidateKey> = admitted
+        .iter()
+        .map(|p| FoldCandidateKey {
+            cluster_key: p.cluster_key,
+            u30_cid: p.u30_cid,
+            sprot_cid: p.sprot_cid,
+            seq_hash64: p.seq_hash64,
+            primary_class: p.primary_class,
+            label_tier: p.label_tier,
+        })
+        .collect();
+    assign_cluster_stratified_folds(&fold_keys)
 }
 
 fn collect_evaluated_outcomes(
     surviving_candidates: Vec<ResolvedCandidate>,
     p3d_reader: &StructureVaultReader<LocalP3dMmapStorage>,
     slab_gate: &SlabConfidenceGate,
+    shard_format: PvtshdFormatVersion,
     skipped: &mut SkippedCounters,
 ) -> (Vec<AdmittedProtein>, Vec<BiasAuditSample>) {
     let outcomes: Vec<EvalOutcome> = surviving_candidates
         .into_par_iter()
-        .map(|cand| evaluate_and_classify_candidate(cand, p3d_reader, slab_gate))
+        .map(|cand| evaluate_and_classify_candidate(cand, p3d_reader, slab_gate, shard_format))
         .collect();
     let mut admitted = Vec::new();
     let mut audit_samples = Vec::new();
@@ -365,6 +448,7 @@ struct ManifestCommitInputs<'a> {
     q_summary: QuarantineSummary,
     skipped: SkippedCounters,
     bias_report: crate::bias_audit::BiasAuditReport,
+    p3d_scan_stats: Option<P3dBetaScanStats>,
     t0: Instant,
 }
 
@@ -379,6 +463,7 @@ fn finalize_manifest_and_commit(
     manifest.quarantine = inputs.q_summary;
     manifest.skipped = inputs.skipped;
     manifest.bias_audit = Some(inputs.bias_report);
+    manifest.p3d_beta_scan = inputs.p3d_scan_stats;
 
     let elapsed_secs = inputs.t0.elapsed().as_secs_f64();
     let total_shard_bytes: u64 = manifest.shards.iter().map(|s| s.byte_len).sum();
@@ -390,11 +475,55 @@ fn finalize_manifest_and_commit(
     manifest.telemetry = ExtractionTelemetry {
         elapsed_secs,
         peak_rss_mib: read_proc_vmhwm_mib(),
+        anon_rss_mib: read_proc_rss_anon_mib(),
         proteins_per_sec,
         total_shard_bytes,
     };
     staging.commit(&manifest)?;
     Ok(manifest)
+}
+
+fn admitted_from_direct_beta_hit(
+    hit: DirectBetaOmpHit,
+    shard_format: PvtshdFormatVersion,
+) -> AdmittedProtein {
+    let len = hit.seq.len();
+    let (struct_3d, has_3d_col, afdb_mean_plddt, afdb_slab_class, f3d_flag) =
+        unpack_afdb_3d_features_opt(hit.afdb_features, len, shard_format);
+    let mut flags = f3d_flag | presence_flags::HAS_BETA_OMP;
+    match hit.slab.source {
+        SlabSourceKind::Pdb100 => flags |= presence_flags::HAS_PDB_SLAB_LABEL,
+        SlabSourceKind::Afdb => flags |= presence_flags::HAS_AFDB_SLAB_LABEL,
+        SlabSourceKind::None => {}
+    }
+    let cluster_key = canonical_cluster_key(hit.u30_cid, hit.sprot_cid, hit.seq_hash64);
+    let tm_span_count = u16::try_from(hit.slab.spans.len()).unwrap_or(u16::MAX);
+    AdmittedProtein {
+        accession: hit.accession,
+        tax_id: hit.tax_id,
+        coarse_tax: hit.coarse_tax,
+        seq: hit.seq,
+        seq_hash64: hit.seq_hash64,
+        u30_seq_id: hit.u30_seq_id,
+        u30_cid: hit.u30_cid,
+        sprot_cid: hit.sprot_cid,
+        cluster_key,
+        primary_class: TopoProteinClass::BetaOmp,
+        label_tier: LabelSourceTier::SilverSlab3d,
+        cleavage_pos: 0,
+        presence_flags: flags,
+        tm_span_count,
+        slab_energy: hit.slab.slab_energy,
+        slab_source: hit.slab.source,
+        afdb_mean_plddt,
+        afdb_slab_class,
+        origin: AdmitOrigin::DirectP3dBetaOmp,
+        label_masks: hit.label_masks,
+        struct_3d,
+        has_3d_col,
+        n_term_sorting_marginalized: hit.n_term_sorting_marginalized,
+        has_adjacent_tm_junction: hit.has_adjacent_tm_junction,
+    }
 }
 
 #[derive(Default)]
@@ -408,23 +537,32 @@ struct ClassTierFoldAcc {
 struct ResolveQuarantineCtx<'a> {
     u30_reader: &'a VaultReader<LocalMmapStorage>,
     sprot_reader: &'a VaultReader<LocalMmapStorage>,
+    p3d_reader: &'a StructureVaultReader<LocalP3dMmapStorage>,
     tax_view: &'a TaxPvtaxView,
     quarantine: &'a mut QuarantineIndex,
     cfg: &'a TopoExtractConfig<'a>,
     skipped: &'a mut SkippedCounters,
 }
 
+struct QuarantineStageOutputs {
+    surviving_tsv: Vec<ResolvedCandidate>,
+    surviving_p3d_beta: Vec<StageBCandidateMeta>,
+    q_summary: QuarantineSummary,
+    p3d_scan_stats: Option<P3dBetaScanStats>,
+}
+
 fn merge_dedup_raw_candidates(
     sorting_rows: Vec<SortingTmCandidate>,
     soluble_rows: Vec<SolubleCandidate>,
-) -> (Vec<String>, Vec<RawCandidateEntry>) {
-    let mut sorting_acc_set: HashSet<String> = HashSet::with_capacity(sorting_rows.len());
+) -> (Vec<String>, HashSet<String>, Vec<RawCandidateEntry>) {
+    let mut covered_acc_set: HashSet<String> =
+        HashSet::with_capacity(sorting_rows.len() + soluble_rows.len());
     let mut all_stems: Vec<String> = Vec::with_capacity(sorting_rows.len() + soluble_rows.len());
     let mut raw_cands: Vec<RawCandidateEntry> =
         Vec::with_capacity(sorting_rows.len() + soluble_rows.len());
 
     for row in sorting_rows {
-        if sorting_acc_set.insert(row.accession.clone()) {
+        if covered_acc_set.insert(row.accession.clone()) {
             let accession = row.accession.clone();
             let entry_name = row.entry_name.clone();
             let tax_id = row.tax_id;
@@ -440,7 +578,7 @@ fn merge_dedup_raw_candidates(
         }
     }
     for row in soluble_rows {
-        if sorting_acc_set.insert(row.accession.clone()) {
+        if covered_acc_set.insert(row.accession.clone()) {
             let accession = row.accession;
             all_stems.push(accession.clone());
             raw_cands.push(RawCandidateEntry {
@@ -454,7 +592,7 @@ fn merge_dedup_raw_candidates(
     }
     all_stems.sort_unstable();
     all_stems.dedup();
-    (all_stems, raw_cands)
+    (all_stems, covered_acc_set, raw_cands)
 }
 
 fn decode_raw_candidate(
@@ -514,12 +652,82 @@ fn decode_raw_candidate(
     }))
 }
 
-fn resolve_and_quarantine_candidates(
+fn record_quarantine_hit(q_summary: &mut QuarantineSummary, reason: QuarantineHitReason) {
+    match reason {
+        QuarantineHitReason::AccessionStem => q_summary.dropped_by_acc += 1,
+        QuarantineHitReason::SeqHash64 => q_summary.dropped_by_seq_hash += 1,
+        QuarantineHitReason::UniRef30Cluster => q_summary.dropped_by_u30_cluster += 1,
+        QuarantineHitReason::SprotCluster => q_summary.dropped_by_sprot_cluster += 1,
+    }
+}
+
+fn apply_post_closure_quarantine_drops(
+    pre_quarantine_tsv: Vec<ResolvedCandidate>,
+    pre_quarantine_p3d: Vec<StageBCandidateMeta>,
+    pre_dropped: (usize, usize),
+    mut p3d_scan_stats: Option<P3dBetaScanStats>,
+    quarantine: &QuarantineIndex,
+    skipped: &mut SkippedCounters,
+) -> QuarantineStageOutputs {
+    let mut q_summary = QuarantineSummary {
+        excluded_files: quarantine.files.clone(),
+        acc_stem_count: quarantine.acc_stems.len(),
+        seq_hash_count: quarantine.seq_hashes.len(),
+        u30_cluster_count: quarantine.u30_clusters.len(),
+        sprot_cluster_count: quarantine.sprot_clusters.len(),
+        dropped_by_u30_cluster: pre_dropped.0,
+        dropped_by_sprot_cluster: pre_dropped.1,
+        ..QuarantineSummary::default()
+    };
+
+    let mut surviving_tsv = Vec::with_capacity(pre_quarantine_tsv.len());
+    for cand in pre_quarantine_tsv {
+        if let Some(reason) = quarantine.check_candidate(
+            &cand.accession,
+            cand.seq_hash64,
+            cand.u30_cid,
+            cand.sprot_cid,
+        ) {
+            skipped.skipped_quarantined += 1;
+            record_quarantine_hit(&mut q_summary, reason);
+            continue;
+        }
+        surviving_tsv.push(cand);
+    }
+
+    let mut surviving_p3d_beta = Vec::with_capacity(pre_quarantine_p3d.len());
+    for meta in pre_quarantine_p3d {
+        if let Some(reason) = quarantine.check_candidate(
+            &meta.accession,
+            meta.seq_hash64,
+            meta.u30_cid,
+            meta.sprot_cid,
+        ) {
+            skipped.skipped_quarantined += 1;
+            if let Some(ref mut st) = p3d_scan_stats {
+                st.quarantine_skipped_accs += 1;
+            }
+            record_quarantine_hit(&mut q_summary, reason);
+            continue;
+        }
+        surviving_p3d_beta.push(meta);
+    }
+
+    QuarantineStageOutputs {
+        surviving_tsv,
+        surviving_p3d_beta,
+        q_summary,
+        p3d_scan_stats,
+    }
+}
+
+fn resolve_and_quarantine_all_pools(
     sorting_rows: Vec<SortingTmCandidate>,
     soluble_rows: Vec<SolubleCandidate>,
     ctx: &mut ResolveQuarantineCtx<'_>,
-) -> (Vec<ResolvedCandidate>, QuarantineSummary) {
-    let (all_stems, raw_cands) = merge_dedup_raw_candidates(sorting_rows, soluble_rows);
+) -> QuarantineStageOutputs {
+    let (all_stems, tsv_covered_accs, raw_cands) =
+        merge_dedup_raw_candidates(sorting_rows, soluble_rows);
     let sprot_map = batch_resolve_vault_clusters(ctx.sprot_reader, &all_stems);
     let u30_map = batch_resolve_vault_clusters(ctx.u30_reader, &all_stems);
 
@@ -531,7 +739,7 @@ fn resolve_and_quarantine_candidates(
         .map(|raw| decode_raw_candidate(raw, &sprot_map, &u30_map, ctx))
         .collect();
 
-    let mut pre_quarantine: Vec<ResolvedCandidate> = Vec::with_capacity(decoded.len());
+    let mut pre_quarantine_tsv: Vec<ResolvedCandidate> = Vec::with_capacity(decoded.len());
     for item in decoded {
         match item {
             DecodedOutcome::Ready(c) => {
@@ -541,7 +749,7 @@ fn resolve_and_quarantine_candidates(
                     c.u30_cid,
                     c.sprot_cid,
                 );
-                pre_quarantine.push(*c);
+                pre_quarantine_tsv.push(*c);
             }
             DecodedOutcome::Skipped(reason, closure) => {
                 if let Some(rec) = closure {
@@ -563,36 +771,36 @@ fn resolve_and_quarantine_candidates(
         }
     }
 
-    let mut q_summary = QuarantineSummary {
-        excluded_files: ctx.quarantine.files.clone(),
-        acc_stem_count: ctx.quarantine.acc_stems.len(),
-        seq_hash_count: ctx.quarantine.seq_hashes.len(),
-        u30_cluster_count: ctx.quarantine.u30_clusters.len(),
-        sprot_cluster_count: ctx.quarantine.sprot_clusters.len(),
-        ..QuarantineSummary::default()
+    // Optional direct `structures.p3d` β-OMP Stage A + Stage B transitive quarantine expansion
+    // runs strictly BEFORE the single unified 4-axis drop pass & 3-Bias Audit (`INV-TOPO-ZERO-LEAKAGE-1`).
+    let (pre_quarantine_p3d, p3d_scan_stats, pre_dropped) = if ctx.cfg.scan_p3d_beta_omp {
+        let prep_ctx = P3dBetaPrepareCtx {
+            p3d_reader: ctx.p3d_reader,
+            u30_reader: ctx.u30_reader,
+            sprot_reader: ctx.sprot_reader,
+            tsv_covered_accs: &tsv_covered_accs,
+            slab_gate: ctx.cfg.slab_gate,
+            min_seq_len: ctx.cfg.min_seq_len,
+            max_seq_len: ctx.cfg.max_seq_len,
+        };
+        let res = prepare_p3d_beta_candidates(&prep_ctx, ctx.quarantine, ctx.skipped);
+        (
+            res.candidates,
+            Some(res.stats),
+            (res.pre_dropped_u30, res.pre_dropped_sprot),
+        )
+    } else {
+        (Vec::new(), None, (0, 0))
     };
 
-    let mut surviving = Vec::with_capacity(pre_quarantine.len());
-    for cand in pre_quarantine {
-        if let Some(reason) = ctx.quarantine.check_candidate(
-            &cand.accession,
-            cand.seq_hash64,
-            cand.u30_cid,
-            cand.sprot_cid,
-        ) {
-            ctx.skipped.skipped_quarantined += 1;
-            match reason {
-                QuarantineHitReason::AccessionStem => q_summary.dropped_by_acc += 1,
-                QuarantineHitReason::SeqHash64 => q_summary.dropped_by_seq_hash += 1,
-                QuarantineHitReason::UniRef30Cluster => q_summary.dropped_by_u30_cluster += 1,
-                QuarantineHitReason::SprotCluster => q_summary.dropped_by_sprot_cluster += 1,
-            }
-            continue;
-        }
-        surviving.push(cand);
-    }
-
-    (surviving, q_summary)
+    apply_post_closure_quarantine_drops(
+        pre_quarantine_tsv,
+        pre_quarantine_p3d,
+        pre_dropped,
+        p3d_scan_stats,
+        ctx.quarantine,
+        ctx.skipped,
+    )
 }
 
 #[repr(u8)]
@@ -631,6 +839,7 @@ fn evaluate_and_classify_candidate(
     cand: ResolvedCandidate,
     p3d_reader: &StructureVaultReader<LocalP3dMmapStorage>,
     slab_gate: &SlabConfidenceGate,
+    shard_format: PvtshdFormatVersion,
 ) -> EvalOutcome {
     let seq_hash =
         SeqHash64::from_raw(cand.seq_hash64).unwrap_or_else(|| SeqHash64::compute(&cand.seq));
@@ -645,12 +854,12 @@ fn evaluate_and_classify_candidate(
     match &cand.source {
         CandidateKind::Soluble => {
             let audit = build_soluble_audit_sample(&eval_3d);
-            let admitted = build_globular_admitted(cand, eval_3d);
+            let admitted = build_globular_admitted(cand, eval_3d, shard_format);
             EvalOutcome::Admitted(Box::new(admitted), audit)
         }
         CandidateKind::SortingTm(row) => {
             let audit = build_tm_audit_sample(row, &eval_3d);
-            classify_sorting_tm_candidate(cand, eval_3d, slab_gate, audit)
+            classify_sorting_tm_candidate(cand, eval_3d, slab_gate, shard_format, audit)
         }
     }
 }
@@ -709,9 +918,14 @@ fn build_tm_audit_sample(
     })
 }
 
-fn build_globular_admitted(cand: ResolvedCandidate, eval_3d: Protein3dEval) -> AdmittedProtein {
+fn build_globular_admitted(
+    cand: ResolvedCandidate,
+    eval_3d: Protein3dEval,
+    shard_format: PvtshdFormatVersion,
+) -> AdmittedProtein {
     let len = cand.seq.len();
-    let (struct_3d, has_3d_col, afdb_mean_plddt, f3d_flag) = unpack_afdb_3d_features(eval_3d, len);
+    let (struct_3d, has_3d_col, afdb_mean_plddt, afdb_slab_class, f3d_flag) =
+        unpack_afdb_3d_features_opt(eval_3d.afdb_features, len, shard_format);
     let cluster_key = canonical_cluster_key(cand.u30_cid, cand.sprot_cid, cand.seq_hash64);
     AdmittedProtein {
         accession: cand.accession,
@@ -731,6 +945,8 @@ fn build_globular_admitted(cand: ResolvedCandidate, eval_3d: Protein3dEval) -> A
         slab_energy: 0.0,
         slab_source: SlabSourceKind::None,
         afdb_mean_plddt,
+        afdb_slab_class,
+        origin: AdmitOrigin::SwissProtTsv,
         label_masks: vec![crf_state::INSIDE; len],
         struct_3d,
         has_3d_col,
@@ -744,6 +960,7 @@ struct SortingResolution {
     tier: LabelSourceTier,
     prefix: SortingPrefixSpec,
     presence_bit: u16,
+    cleavage_is_gold269: bool,
 }
 
 fn resolve_verified_sorting(
@@ -781,6 +998,8 @@ fn resolve_verified_signal(
                 exact_end_1based: sig.end_1based,
             },
             presence_bit: presence_flags::HAS_TAT,
+            cleavage_is_gold269: sig.end_1based.is_some()
+                && sig.evidence == FtEvidenceTier::Gold269,
         });
     }
 
@@ -815,6 +1034,7 @@ fn resolve_verified_signal(
                 exact_end_1based: Some(cleave_end),
             },
             presence_bit: presence_flags::HAS_SEC_SPII,
+            cleavage_is_gold269: best_ev == FtEvidenceTier::Gold269,
         });
     }
 
@@ -831,6 +1051,7 @@ fn resolve_verified_signal(
             exact_end_1based: sig.end_1based,
         },
         presence_bit: presence_flags::HAS_SEC_SPI,
+        cleavage_is_gold269: sig.end_1based.is_some() && sig.evidence == FtEvidenceTier::Gold269,
     })
 }
 
@@ -873,13 +1094,80 @@ fn resolve_verified_transit(
             exact_end_1based: tr.end_1based,
         },
         presence_bit,
+        cleavage_is_gold269: tr.end_1based.is_some() && tr.evidence == FtEvidenceTier::Gold269,
     }))
+}
+
+fn admit_pure_sorting_protein(
+    cand: ResolvedCandidate,
+    eval_3d: Protein3dEval,
+    sort: &SortingResolution,
+    shard_format: PvtshdFormatVersion,
+    audit: Option<BiasAuditSample>,
+) -> EvalOutcome {
+    let spec = CrfMaskBuildSpec {
+        seq_len: cand.seq.len(),
+        primary_class: sort.class,
+        coarse_tax: cand.coarse_tax,
+        verified_sorting: Some(sort.prefix),
+        has_rule_only_sorting: false,
+        tm_spans: &[],
+        topo_doms: &[],
+        intramems: &[],
+        slab_observed: None,
+    };
+    let Some(mask_res) = build_crf_label_masks(&spec) else {
+        return EvalOutcome::Skipped(SkipReason::UnsatisfiableMask, audit);
+    };
+
+    let len = cand.seq.len();
+    let (struct_3d, has_3d_col, afdb_mean_plddt, afdb_slab_class, f3d_flag) =
+        unpack_afdb_3d_features_opt(eval_3d.afdb_features, len, shard_format);
+    let mut flags = sort.presence_bit | f3d_flag;
+    let cleavage_pos = sort.prefix.exact_end_1based.unwrap_or(0);
+    if cleavage_pos > 0 {
+        flags |= presence_flags::HAS_EXACT_CLEAVAGE;
+        if sort.cleavage_is_gold269 {
+            flags |= presence_flags::HAS_GOLD269_CLEAVAGE;
+        }
+    }
+    let cluster_key = canonical_cluster_key(cand.u30_cid, cand.sprot_cid, cand.seq_hash64);
+    EvalOutcome::Admitted(
+        Box::new(AdmittedProtein {
+            accession: cand.accession,
+            tax_id: cand.tax_id,
+            coarse_tax: cand.coarse_tax,
+            seq: cand.seq,
+            seq_hash64: cand.seq_hash64,
+            u30_seq_id: cand.u30_seq_id,
+            u30_cid: cand.u30_cid,
+            sprot_cid: cand.sprot_cid,
+            cluster_key,
+            primary_class: sort.class,
+            label_tier: sort.tier,
+            cleavage_pos,
+            presence_flags: flags,
+            tm_span_count: 0,
+            slab_energy: 0.0,
+            slab_source: SlabSourceKind::None,
+            afdb_mean_plddt,
+            afdb_slab_class,
+            origin: AdmitOrigin::SwissProtTsv,
+            label_masks: mask_res.label_masks,
+            struct_3d,
+            has_3d_col,
+            n_term_sorting_marginalized: false,
+            has_adjacent_tm_junction: false,
+        }),
+        audit,
+    )
 }
 
 fn classify_sorting_tm_candidate(
     cand: ResolvedCandidate,
     eval_3d: Protein3dEval,
     slab_gate: &SlabConfidenceGate,
+    shard_format: PvtshdFormatVersion,
     audit: Option<BiasAuditSample>,
 ) -> EvalOutcome {
     let CandidateKind::SortingTm(ref row) = cand.source else {
@@ -903,73 +1191,86 @@ fn classify_sorting_tm_candidate(
             cand,
             eval_3d,
             slab_gate,
+            shard_format,
             verified_sorting,
             has_rule_only_sorting,
             audit,
         );
     }
 
-    // No canonical `FT TRANSMEM`: admit pure verified sorting protein (Sec/SPI, Sec/SPII, Tat, mTP, cTP).
+    // Rescue outer-membrane β-barrels lacking `FT TRANSMEM` via `RM-177` `BetaOmp` `SilverSlab3d`:
+    // - Explicitly OM-annotated rows (`KW-1134`, `Porin`, `outer membrane`, `outer envelope`) use
+    //   the calibrated `SlabConfidenceGate`.
+    // - Unannotated bacterial rows lacking verified soluble sorting use the strict in-slab
+    //   β-dominance gate (rejecting soluble secreted peptides like Attacin/Sarcotoxin and αββα
+    //   PT-barrels like prenyltransferases while recovering unannotated Gram-negative OMPs).
+    if let Some(beta_slab) = select_silver_slab(&eval_3d, cand.seq.len(), slab_gate)
+        && beta_slab.class == MembraneSlabClass::BetaOmp
+        && ((row.has_beta_omp_kw || row.has_outer_membrane_cc)
+            || (verified_sorting.is_none()
+                && cand.coarse_tax == CoarseTaxonomy::Bac
+                && passes_strict_unannotated_beta_barrel_gate(beta_slab)))
+    {
+        let slab_spans = beta_slab.spans.clone();
+        let slab_observed = beta_slab.slab_observed.clone();
+        let slab_energy = beta_slab.slab_energy;
+        let slab_source = beta_slab.source;
+        let non_rule_topo_doms: Vec<_> = row
+            .topo_doms
+            .iter()
+            .copied()
+            .filter(|d| d.evidence != FtEvidenceTier::RuleOnly)
+            .collect();
+        let marginalize_sp = has_rule_only_sorting || verified_sorting.is_none();
+        return finalize_membrane_admitted(
+            cand,
+            eval_3d,
+            MembraneAdmitSpec {
+                primary_class: TopoProteinClass::BetaOmp,
+                label_tier: LabelSourceTier::SilverSlab3d,
+                verified_sorting,
+                has_rule_only_sorting: marginalize_sp,
+                tm_spans: &slab_spans,
+                topo_doms: &non_rule_topo_doms,
+                intramems: &[],
+                slab_observed: Some(&slab_observed),
+                slab_energy,
+                slab_source,
+                origin: AdmitOrigin::RescuedNoFtTmBetaOmp,
+                shard_format,
+            },
+            audit,
+        );
+    }
+
+    // Symmetric Anti-TM-Poisoning for `KW-1134` (`Transmembrane beta strand`) entries lacking both
+    // `FT TRANSMEM` and a passing `RM-177` β-barrel slab: NEVER demote into pure soluble `Sec/SPI`.
+    if row.has_beta_omp_kw {
+        let saw_beta_under_gate = eval_3d
+            .pdb_slab
+            .as_ref()
+            .or(eval_3d.afdb_slab.as_ref())
+            .is_some_and(|s| s.class == MembraneSlabClass::BetaOmp && !s.spans.is_empty());
+        let reason = if saw_beta_under_gate {
+            SkipReason::SlabLowCoverage
+        } else {
+            SkipReason::RuleOnlyWithoutSlab
+        };
+        return EvalOutcome::Skipped(reason, audit);
+    }
+
+    // No canonical `FT TRANSMEM` and not a β-OMP: admit pure verified sorting protein.
     let Some(sort) = verified_sorting else {
         return EvalOutcome::Skipped(SkipReason::RuleOnlyWithoutSlab, audit);
     };
-
-    let spec = CrfMaskBuildSpec {
-        seq_len: cand.seq.len(),
-        primary_class: sort.class,
-        coarse_tax: cand.coarse_tax,
-        verified_sorting: Some(sort.prefix),
-        has_rule_only_sorting: false,
-        tm_spans: &[],
-        topo_doms: &[],
-        intramems: &[],
-        slab_observed: None,
-    };
-    let Some(mask_res) = build_crf_label_masks(&spec) else {
-        return EvalOutcome::Skipped(SkipReason::UnsatisfiableMask, audit);
-    };
-
-    let len = cand.seq.len();
-    let (struct_3d, has_3d_col, afdb_mean_plddt, f3d_flag) = unpack_afdb_3d_features(eval_3d, len);
-    let mut flags = sort.presence_bit | f3d_flag;
-    let cleavage_pos = sort.prefix.exact_end_1based.unwrap_or(0);
-    if cleavage_pos > 0 {
-        flags |= presence_flags::HAS_EXACT_CLEAVAGE;
-    }
-    let cluster_key = canonical_cluster_key(cand.u30_cid, cand.sprot_cid, cand.seq_hash64);
-    EvalOutcome::Admitted(
-        Box::new(AdmittedProtein {
-            accession: cand.accession,
-            tax_id: cand.tax_id,
-            coarse_tax: cand.coarse_tax,
-            seq: cand.seq,
-            seq_hash64: cand.seq_hash64,
-            u30_seq_id: cand.u30_seq_id,
-            u30_cid: cand.u30_cid,
-            sprot_cid: cand.sprot_cid,
-            cluster_key,
-            primary_class: sort.class,
-            label_tier: sort.tier,
-            cleavage_pos,
-            presence_flags: flags,
-            tm_span_count: 0,
-            slab_energy: 0.0,
-            slab_source: SlabSourceKind::None,
-            afdb_mean_plddt,
-            label_masks: mask_res.label_masks,
-            struct_3d,
-            has_3d_col,
-            n_term_sorting_marginalized: false,
-            has_adjacent_tm_junction: false,
-        }),
-        audit,
-    )
+    admit_pure_sorting_protein(cand, eval_3d, &sort, shard_format, audit)
 }
 
 fn classify_transmem_protein(
     cand: ResolvedCandidate,
     eval_3d: Protein3dEval,
     slab_gate: &SlabConfidenceGate,
+    shard_format: PvtshdFormatVersion,
     verified_sorting: Option<SortingResolution>,
     has_rule_only_sorting: bool,
     audit: Option<BiasAuditSample>,
@@ -1040,6 +1341,8 @@ fn classify_transmem_protein(
                 slab_observed: None,
                 slab_energy: 0.0,
                 slab_source: SlabSourceKind::None,
+                origin: AdmitOrigin::SwissProtTsv,
+                shard_format,
             },
             audit,
         );
@@ -1050,6 +1353,7 @@ fn classify_transmem_protein(
         eval_3d,
         SilverSlabContext {
             slab_gate,
+            shard_format,
             verified_sorting,
             has_rule_only_sorting,
             is_mixed_rule_tm,
@@ -1062,6 +1366,7 @@ fn classify_transmem_protein(
 
 struct SilverSlabContext<'a> {
     slab_gate: &'a SlabConfidenceGate,
+    shard_format: PvtshdFormatVersion,
     verified_sorting: Option<SortingResolution>,
     has_rule_only_sorting: bool,
     is_mixed_rule_tm: bool,
@@ -1104,6 +1409,8 @@ fn admit_silver_slab_protein(
     let slab_observed = slab.slab_observed.clone();
     let slab_energy = slab.slab_energy;
     let slab_source = slab.source;
+    let marginalize_sp = ctx.has_rule_only_sorting
+        || (primary_class == TopoProteinClass::BetaOmp && ctx.verified_sorting.is_none());
 
     finalize_membrane_admitted(
         cand,
@@ -1112,13 +1419,15 @@ fn admit_silver_slab_protein(
             primary_class,
             label_tier: LabelSourceTier::SilverSlab3d,
             verified_sorting: ctx.verified_sorting,
-            has_rule_only_sorting: ctx.has_rule_only_sorting,
+            has_rule_only_sorting: marginalize_sp,
             tm_spans: &slab_spans,
             topo_doms: ctx.non_rule_topo_doms,
             intramems: ctx.non_rule_intramems,
             slab_observed: Some(&slab_observed),
             slab_energy,
             slab_source,
+            origin: AdmitOrigin::SwissProtTsv,
+            shard_format: ctx.shard_format,
         },
         audit,
     )
@@ -1153,6 +1462,8 @@ struct MembraneAdmitSpec<'a> {
     slab_observed: Option<&'a [bool]>,
     slab_energy: f32,
     slab_source: SlabSourceKind,
+    origin: AdmitOrigin,
+    shard_format: PvtshdFormatVersion,
 }
 
 fn finalize_membrane_admitted(
@@ -1172,6 +1483,8 @@ fn finalize_membrane_admitted(
         slab_observed,
         slab_energy,
         slab_source,
+        origin,
+        shard_format,
     } = admit;
     // Only keep verified sorting prefixes compatible with the membrane class subgraph.
     let compatible_sorting = verified_sorting.filter(|s| {
@@ -1198,7 +1511,8 @@ fn finalize_membrane_admitted(
     };
 
     let len = cand.seq.len();
-    let (struct_3d, has_3d_col, afdb_mean_plddt, f3d_flag) = unpack_afdb_3d_features(eval_3d, len);
+    let (struct_3d, has_3d_col, afdb_mean_plddt, afdb_slab_class, f3d_flag) =
+        unpack_afdb_3d_features_opt(eval_3d.afdb_features, len, shard_format);
     let mut flags = f3d_flag;
     if primary_class == TopoProteinClass::BetaOmp {
         flags |= presence_flags::HAS_BETA_OMP;
@@ -1210,6 +1524,9 @@ fn finalize_membrane_admitted(
         let cp = s.prefix.exact_end_1based.unwrap_or(0);
         if cp > 0 {
             flags |= presence_flags::HAS_EXACT_CLEAVAGE;
+            if s.cleavage_is_gold269 {
+                flags |= presence_flags::HAS_GOLD269_CLEAVAGE;
+            }
         }
         cp
     } else {
@@ -1249,6 +1566,8 @@ fn finalize_membrane_admitted(
             slab_energy,
             slab_source,
             afdb_mean_plddt,
+            afdb_slab_class,
+            origin,
             label_masks: mask_res.label_masks,
             struct_3d,
             has_3d_col,
@@ -1259,19 +1578,34 @@ fn finalize_membrane_admitted(
     )
 }
 
-fn unpack_afdb_3d_features(eval_3d: Protein3dEval, len: usize) -> (Vec<f32>, Vec<bool>, u8, u16) {
-    if let Some(afdb) = eval_3d.afdb_features {
+fn unpack_afdb_3d_features_opt(
+    afdb_features: Option<Afdb3dFeaturesV2>,
+    len: usize,
+    shard_format: PvtshdFormatVersion,
+) -> (Vec<f32>, Vec<bool>, u8, MembraneSlabClass, u16) {
+    if let Some(afdb) = afdb_features {
+        let slab_class = afdb.slab_class;
+        let mean_plddt = afdb.mean_plddt;
+        let (struct_3d, has_3d_col) = match shard_format {
+            PvtshdFormatVersion::V2 => (afdb.struct_3d, afdb.has_3d_col),
+            PvtshdFormatVersion::V1 => {
+                let v1 = afdb.to_v1();
+                (v1.struct_3d, v1.has_3d_col)
+            }
+        };
         (
-            afdb.struct_3d,
-            afdb.has_3d_col,
-            afdb.mean_plddt,
+            struct_3d,
+            has_3d_col,
+            mean_plddt,
+            slab_class,
             presence_flags::HAS_3D_FEATURES,
         )
     } else {
         (
-            vec![0.0f32; len * STRUCT_3D_CHANNELS],
+            vec![0.0f32; len * shard_format.struct3d_channels()],
             vec![false; len],
             NO_AFDB_PLDDT_SENTINEL,
+            MembraneSlabClass::Soluble,
             0,
         )
     }
@@ -1310,7 +1644,7 @@ fn extract_and_stage_shards(
 ) -> Result<()> {
     const BATCH_PROTEINS: usize = 512;
     let mut shard_idx = 0u32;
-    let mut builder = PvtshdShardBuilder::new(shard_idx);
+    let mut builder = PvtshdShardBuilder::new_with_version(shard_idx, ctx.cfg.shard_format);
 
     for batch_start in (0..admitted.len()).step_by(BATCH_PROTEINS) {
         let batch_end = (batch_start + BATCH_PROTEINS).min(admitted.len());
@@ -1344,7 +1678,7 @@ fn extract_and_stage_shards(
                 let entry = builder.write_staged_file(&tmp_path, final_name)?;
                 ctx.manifest.shards.push(entry);
                 shard_idx += 1;
-                builder = PvtshdShardBuilder::new(shard_idx);
+                builder = PvtshdShardBuilder::new_with_version(shard_idx, ctx.cfg.shard_format);
             }
             builder.push(&item)?;
         }
@@ -1456,6 +1790,19 @@ fn record_coverage_and_counts(
     }
     if (f & presence_flags::HAS_3D_FEATURES) != 0 {
         coverage.with_afdb_3d_features += 1;
+        match prot.afdb_slab_class {
+            MembraneSlabClass::AlphaTm => coverage.afdb_slab_alpha_features += 1,
+            MembraneSlabClass::BetaOmp => coverage.afdb_slab_beta_features += 1,
+            MembraneSlabClass::Soluble => {}
+        }
+    }
+    match prot.origin {
+        AdmitOrigin::DirectP3dBetaOmp => coverage.p3d_direct_beta_omp_admitted += 1,
+        AdmitOrigin::RescuedNoFtTmBetaOmp => coverage.beta_omp_rescued_from_no_ft_tm += 1,
+        AdmitOrigin::SwissProtTsv => {}
+    }
+    if (f & presence_flags::HAS_GOLD269_CLEAVAGE) != 0 {
+        coverage.gold269_cleavage += 1;
     }
     if (f & presence_flags::HAS_ALPHA_TM) != 0 && (f & presence_flags::HAS_SEC_SPI) != 0 {
         coverage.dual_sp_alpha_tm += 1;
@@ -1539,11 +1886,20 @@ fn finalize_class_tier_counts(
 /// Reads Linux `/proc/self/status` `VmHWM:` peak RSS in MiB when available.
 #[must_use]
 pub fn read_proc_vmhwm_mib() -> Option<f64> {
+    read_proc_status_kib("VmHWM:").map(|kib| kib / 1024.0)
+}
+
+/// Reads Linux `/proc/self/status` `RssAnon:` anonymous heap RSS in MiB when available.
+#[must_use]
+pub fn read_proc_rss_anon_mib() -> Option<f64> {
+    read_proc_status_kib("RssAnon:").map(|kib| kib / 1024.0)
+}
+
+fn read_proc_status_kib(prefix: &str) -> Option<f64> {
     let text = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            let kib: f64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kib / 1024.0);
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return rest.split_whitespace().next()?.parse().ok();
         }
     }
     None

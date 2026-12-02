@@ -1206,6 +1206,26 @@ impl From<CliTopoMsaMode> for pvault_topo_train::types::MsaExtractMode {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliTopoShardFormat {
+    /// Legacy `PVTSHD01` binary shard (`version = 1`, `6` 3D feature channels)
+    #[value(name = "v1")]
+    V1,
+    /// Current `PVTSHD02` binary shard (`version = 2`, `10` 3D feature channels with `RM-177` slab geometry)
+    #[default]
+    #[value(name = "v2")]
+    V2,
+}
+
+impl From<CliTopoShardFormat> for pvault_topo_train::types::PvtshdFormatVersion {
+    fn from(f: CliTopoShardFormat) -> Self {
+        match f {
+            CliTopoShardFormat::V1 => Self::V1,
+            CliTopoShardFormat::V2 => Self::V2,
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct ExtractTopoTrainArgs {
     /// Primary `<30%`-ID `UniRef30` `.pvault` path (for cluster grouping & MSA profile extraction)
@@ -1223,6 +1243,9 @@ pub(crate) struct ExtractTopoTrainArgs {
     /// Swiss-Prot sorting & transmembrane metadata TSV (`Entry`, `Signal peptide`, `Transmembrane`, etc.)
     #[arg(long)]
     pub(crate) sorting_tm_tsv: PathBuf,
+    /// Repeatable supplemental reviewed Swiss-Prot sorting/TM/outer-membrane TSV(s) merged after `--sorting-tm-tsv`
+    #[arg(long)]
+    pub(crate) supplement_sorting_tsv: Vec<PathBuf>,
     /// Swiss-Prot `PE=1` soluble negatives TSV (`Entry`, `Subcellular location [CC]`, `Keywords`)
     #[arg(long)]
     pub(crate) soluble_pe1_tsv: PathBuf,
@@ -1232,7 +1255,7 @@ pub(crate) struct ExtractTopoTrainArgs {
     /// Repeatable FASTA / 3-line FASTA file(s) whose accessions, sequences, and `<30%`-ID clusters are strictly quarantined
     #[arg(long)]
     pub(crate) exclude_fasta: Vec<PathBuf>,
-    /// Output directory where 64B-aligned `PVTSHD01` binary shards (`shard_*.pvtshd`) and `manifest.json` are written atomically
+    /// Output directory where 64B-aligned `PVTSHD02` (or `PVTSHD01`) binary shards (`shard_*.pvtshd`) and `manifest.json` are written atomically
     #[arg(long)]
     pub(crate) out_dir: PathBuf,
     /// Optional Markdown output path for the quarantined 3-bias `RM-177` 3D membrane-slab sanity audit report
@@ -1241,13 +1264,19 @@ pub(crate) struct ExtractTopoTrainArgs {
     /// MSA extraction mode (`pooled-pass1` = primary cluster when Neff>=100 else `Pass1Only` syncmer pooling; `primary-cluster` = cluster-only)
     #[arg(long, value_enum, default_value_t = CliTopoMsaMode::PooledPass1)]
     pub(crate) msa_mode: CliTopoMsaMode,
+    /// Binary shard format version (`v2` = `PVTSHD02` 10-ch 3D [default]; `v1` = legacy `PVTSHD01` 6-ch 3D)
+    #[arg(long, value_enum, default_value_t = CliTopoShardFormat::V2)]
+    pub(crate) shard_format: CliTopoShardFormat,
+    /// Scan commercial-clean `AFDB` + `wwPDB` chains in `--p3d` not covered by TSVs for `BetaOmp` `SilverSlab3d` examples
+    #[arg(long)]
+    pub(crate) scan_p3d_beta_omp: bool,
     /// Minimum precursor sequence length (`>= 1`, default `20`)
     #[arg(long, default_value_t = 20)]
     pub(crate) min_seq_len: u16,
     /// Maximum precursor sequence length (`<= 4096`, default `4096`)
     #[arg(long, default_value_t = 4_096)]
     pub(crate) max_seq_len: u16,
-    /// Maximum uncompressed size in MiB per flushed `PVTSHD01` shard (default `256`)
+    /// Maximum uncompressed size in MiB per flushed `PVTSHD` shard (default `256`)
     #[arg(long, default_value_t = 256)]
     pub(crate) max_shard_mb: u64,
     /// Minimum `RM-177` slab energy (`kcal/mol`) to admit an `AlphaTM` `SilverSlab3d` label (default `12.0`)

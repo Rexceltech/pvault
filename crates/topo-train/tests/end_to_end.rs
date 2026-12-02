@@ -4,12 +4,13 @@
     reason = "integration tests assert invariants via expect"
 )]
 
-use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+use pvault_3d::membrane_slab::{MembraneSlabClass, MembraneSlabResult, MembraneSlabSpan};
+use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
 use pvault_core::types::{
     CanonicalSpan0, DeltaOp, EntropyBin, ExperimentalResolution, RawRefSeqSegment, Residue,
-    SequenceDelta, StructureSource, TaxId, TopologyMode,
+    SecondaryStructure, SequenceDelta, StructureSource, TaxId, TopologyMode,
 };
 use pvault_storage::p3d::format::P3dChainInput;
 use pvault_storage::p3d::writer::StructureVaultWriter;
@@ -20,7 +21,9 @@ use pvault_topo_train::crf_labels::{
     verify_label_mask_satisfiable,
 };
 use pvault_topo_train::features_3d::{
-    evaluate_chain_slab, extract_strict_full_length_afdb_features,
+    AfdbV2FeatureInputs, ProjectedChainSlab, compute_in_slab_ss_fractions,
+    compute_positive_inside_sign, evaluate_chain_slab, extract_strict_full_length_afdb_features,
+    extract_strict_full_length_afdb_features_v2, passes_strict_unannotated_beta_barrel_gate,
 };
 use pvault_topo_train::features_msa::summarize_flat_msa;
 use pvault_topo_train::folds::{FoldCandidateKey, assign_cluster_stratified_folds};
@@ -31,8 +34,9 @@ use pvault_topo_train::shard_io::{
 };
 use pvault_topo_train::types::{
     CanonicalClusterKey, CoarseTaxonomy, LabelSourceTier, MSA_PROFILE_CHANNELS, MsaExtractMode,
-    N_TERM_INTACT_WINDOW_AA, RawTopoRecord, STRUCT_3D_CHANNELS, SlabSourceKind, TopoProteinClass,
-    col_flags, crf_state, presence_flags,
+    N_TERM_INTACT_WINDOW_AA, PVTSHD_V1_MAGIC, PVTSHD_V2_MAGIC, PvtshdFormatVersion, RawTopoRecord,
+    RawTopoShardHeader, STRUCT_3D_CHANNELS, STRUCT_3D_CHANNELS_V1, STRUCT_3D_CHANNELS_V2,
+    SlabSourceKind, TopoProteinClass, col_flags, crf_state, presence_flags,
 };
 use pvault_topo_train::uniprot_tsv::{
     CandidateParseStats, FtEvidenceTier, ParsedIntramemFt, ParsedTopoDomFt, TopoDomSide,
@@ -1002,15 +1006,18 @@ fn verify_python_numpy_zerocopy(manifest_path: &Path, shard_path: &Path) {
         "import json, mmap, sys; import numpy as np\n",
         "m = json.load(open(sys.argv[1]))\n",
         "s = m['shards'][0]\n",
+        "s3d_ch = int(m['struct3d_channels'])\n",
+        "expected_magic = m['format_magic'].encode('ascii')\n",
         "with open(sys.argv[2], 'rb') as f:\n",
         "    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\n",
-        "    assert mm[:8] == b'PVTSHD01'\n",
+        "    assert mm[:8] == expected_magic\n",
         "    secs = {sec['name']: sec for sec in s['sections']}\n",
         "    aa = np.frombuffer(mm, dtype=np.uint8, count=s['total_residues'], offset=secs['aa_u8']['offset'])\n",
         "    lm = np.frombuffer(mm, dtype=np.uint16, count=s['total_residues'], offset=secs['label_mask_u16']['offset'])\n",
         "    msa = np.frombuffer(mm, dtype=np.float32, count=s['total_residues']*22, offset=secs['msa_profile_f32']['offset']).reshape(-1, 22)\n",
-        "    s3d = np.frombuffer(mm, dtype=np.float32, count=s['total_residues']*6, offset=secs['struct_3d_f32']['offset']).reshape(-1, 6)\n",
+        "    s3d = np.frombuffer(mm, dtype=np.float32, count=s['total_residues']*s3d_ch, offset=secs['struct_3d_f32']['offset']).reshape(-1, s3d_ch)\n",
         "    assert aa.shape == (s['total_residues'],)\n",
+        "    assert s3d.shape == (s['total_residues'], s3d_ch)\n",
         "    assert np.all(lm > 0) and np.all((lm & np.uint16(0xE000)) == 0)\n",
         "    assert np.all(np.isfinite(msa)) and np.all(np.isfinite(s3d))\n",
         "    del aa, lm, msa, s3d\n",
@@ -1141,4 +1148,894 @@ fn test_prokaryotic_lipoprotein_uncertain_cleavage_never_falls_through_to_sec_sp
     let shard_bytes = fs::read(out_dir.join("shard_000.pvtshd")).expect("read shard");
     let view = PvtshdShardView::parse_and_validate(&shard_bytes).expect("view");
     assert_eq!(view.accession(0), Some("B00003"));
+}
+
+#[test]
+fn test_pvtshd01_and_pvtshd02_dual_read_and_mismatch_rejection() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let make_item = |s3d_ch: usize| ExtractedProteinItem {
+        accession: "P90001".to_owned(),
+        record: RawTopoRecord {
+            seq_hash64: 0xDEAD_BEEF,
+            cluster_id: 100,
+            sprot_cluster_id: 200,
+            tax_id: 9606,
+            msa_depth: 1,
+            n_eff: 1.0,
+            slab_energy: 22.0,
+            seq_len: 20,
+            cleavage_pos: 16,
+            presence_flags: presence_flags::HAS_SEC_SPI
+                | presence_flags::HAS_EXACT_CLEAVAGE
+                | presence_flags::HAS_GOLD269_CLEAVAGE,
+            tm_span_count: 0,
+            primary_class: TopoProteinClass::SecSpi as u8,
+            label_tier: LabelSourceTier::Gold269 as u8,
+            coarse_tax: CoarseTaxonomy::Euk as u8,
+            cv_fold: 0,
+            afdb_mean_plddt: 90,
+            slab_source: SlabSourceKind::None as u8,
+            cluster_source: 1,
+            ..RawTopoRecord::default()
+        },
+        aa_u8: vec![0u8; 20],
+        label_mask_u16: vec![crf_state::OUTSIDE; 20],
+        col_flags_u8: vec![col_flags::HAS_3D_COL; 20],
+        msa_profile_f32: vec![0.0f32; 20 * MSA_PROFILE_CHANNELS],
+        struct_3d_f32: vec![0.5f32; 20 * s3d_ch],
+    };
+
+    // 1. Write & validate legacy PVTSHD01 (6 3D channels).
+    let mut b1 = PvtshdShardBuilder::new_with_version(0, PvtshdFormatVersion::V1);
+    b1.push(&make_item(STRUCT_3D_CHANNELS_V1)).expect("push v1");
+    let p1 = dir.path().join("v1.pvtshd");
+    b1.write_staged_file(&p1, "shard_000.pvtshd".to_owned())
+        .expect("write v1");
+    let bytes1 = fs::read(&p1).expect("read v1");
+    let v1 = PvtshdShardView::parse_and_validate(&bytes1).expect("parse v1");
+    assert_eq!(v1.format, PvtshdFormatVersion::V1);
+    assert_eq!(v1.header.magic, PVTSHD_V1_MAGIC);
+    assert_eq!(v1.header.struct3d_channels, 6);
+    assert_eq!(v1.struct_3d_f32.len(), 20 * STRUCT_3D_CHANNELS_V1);
+
+    // 2. Write & validate PVTSHD02 (10 3D channels + HAS_GOLD269_CLEAVAGE).
+    let mut b2 = PvtshdShardBuilder::new_with_version(0, PvtshdFormatVersion::V2);
+    b2.push(&make_item(STRUCT_3D_CHANNELS_V2)).expect("push v2");
+    let p2 = dir.path().join("v2.pvtshd");
+    b2.write_staged_file(&p2, "shard_000.pvtshd".to_owned())
+        .expect("write v2");
+    let mut bytes2 = fs::read(&p2).expect("read v2");
+    let v2 = PvtshdShardView::parse_and_validate(&bytes2).expect("parse v2");
+    assert_eq!(v2.format, PvtshdFormatVersion::V2);
+    assert_eq!(v2.header.magic, PVTSHD_V2_MAGIC);
+    assert_eq!(v2.header.struct3d_channels, 10);
+    assert_eq!(v2.struct_3d_f32.len(), 20 * STRUCT_3D_CHANNELS_V2);
+    assert_ne!(
+        v2.records[0].presence_flags & presence_flags::HAS_GOLD269_CLEAVAGE,
+        0
+    );
+
+    // 3. Mismatched (PVTSHD02, version=2, struct3d_channels=6) must fail closed even with valid CRC!
+    let mut bad_hdr: RawTopoShardHeader = *bytemuck::from_bytes(&bytes2[..256]);
+    bad_hdr.struct3d_channels = 6;
+    bad_hdr.header_crc32c = bad_hdr.compute_header_crc32c();
+    bytes2[..256].copy_from_slice(bytemuck::bytes_of(&bad_hdr));
+    assert!(PvtshdShardView::parse_and_validate(&bytes2).is_err());
+
+    // 4. Mismatched (PVTSHD01, version=1, struct3d_channels=10) must fail closed!
+    let mut bad_v1 = bytes1;
+    let mut bad_hdr1: RawTopoShardHeader = *bytemuck::from_bytes(&bad_v1[..256]);
+    bad_hdr1.struct3d_channels = 10;
+    bad_hdr1.header_crc32c = bad_hdr1.compute_header_crc32c();
+    bad_v1[..256].copy_from_slice(bytemuck::bytes_of(&bad_hdr1));
+    assert!(PvtshdShardView::parse_and_validate(&bad_v1).is_err());
+}
+
+fn build_v2_slab_test_chain(
+    dir: &Path,
+) -> (
+    Vec<Residue>,
+    Vec<BackboneResidueAtoms>,
+    pvault_storage::p3d::format::ResolvedP3dChain,
+) {
+    // +Z flank (z in [+15, +30]) has 4 Lys/Arg; -Z flank (z in [-30, -15]) has 1 Arg.
+    let mut residues = vec![Residue::A; 30];
+    residues[0] = Residue::R;
+    residues[25] = Residue::K;
+    residues[26] = Residue::R;
+    residues[27] = Residue::K;
+    residues[28] = Residue::R;
+    let mut atoms: Vec<BackboneResidueAtoms> = (0..30)
+        .map(|i| {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "small synthetic test index 0..30 fits exactly in f32"
+            )]
+            let z = -22.0_f32 + (i as f32) * 1.65;
+            BackboneResidueAtoms {
+                n: [0.0, 0.0, z - 0.5],
+                ca: [0.0, 0.0, z],
+                c: [0.0, 0.0, z + 0.5],
+                o: [0.8, 0.0, z + 0.5],
+                cb: [1.0, 0.0, z],
+            }
+        })
+        .collect();
+    atoms[15].ca = [f32::NAN, 0.0, 0.0];
+
+    let p3d_path = dir.join("v2_ch.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+    pw.add_chain(make_chain_input(
+        "P88888",
+        StructureSource::AfdbSwissProt,
+        0,
+        residues.clone(),
+        Some(vec![91u8; residues.len()]),
+    ))
+    .expect("add afdb");
+    pw.finish(&p3d_path).expect("finish");
+    let reader = pvault_storage::p3d::reader::StructureVaultReader::<
+        pvault_storage::p3d::backend::LocalP3dMmapStorage,
+    >::open_path(&p3d_path)
+    .expect("open");
+    let chain = reader
+        .load_chain(pvault_core::types::P3dChainId::new(0).expect("cid"))
+        .expect("load");
+    (residues, atoms, chain)
+}
+
+#[test]
+fn test_afdb_v2_slab_channels_and_positive_inside_normal_flip_invariance() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (residues, atoms, chain) = build_v2_slab_test_chain(dir.path());
+    let dssp = vec![SecondaryStructure::Helix; residues.len()];
+    let hse = vec![8u8; residues.len()];
+
+    let extract_with = |slab: &MembraneSlabResult| {
+        extract_strict_full_length_afdb_features_v2(&AfdbV2FeatureInputs {
+            chain: &chain,
+            atoms: &atoms,
+            precursor: &residues,
+            dssp_states: &dssp,
+            hse_up: &hse,
+            slab,
+        })
+        .expect("v2 feats")
+    };
+
+    // 1. Soluble slab -> ch6..9 strictly 0.0 everywhere, !has_3d_col zeros all 10 channels.
+    let f_sol = extract_with(&MembraneSlabResult::soluble());
+    for i in 0..30 {
+        let base = i * STRUCT_3D_CHANNELS_V2;
+        assert_eq!(&f_sol.struct_3d[base + 6..base + 10], &[0.0; 4]);
+    }
+    assert!(!f_sol.has_3d_col[15]);
+    assert_eq!(
+        &f_sol.struct_3d[15 * STRUCT_3D_CHANNELS_V2..16 * STRUCT_3D_CHANNELS_V2],
+        &[0.0; 10]
+    );
+
+    // 2. AlphaTm slab with +Z normal: +Z has 4 K+R > 1 K+R on -Z -> signed_sign == -1.0.
+    let alpha_pos = MembraneSlabResult {
+        class: MembraneSlabClass::AlphaTm,
+        normal: [0.0, 0.0, 1.0],
+        z_center_a: 0.0,
+        half_thickness_a: 15.0,
+        slab_energy: 30.0,
+        spans: vec![MembraneSlabSpan {
+            start_1based: 5,
+            end_1based: 24,
+            secondary_structure: SecondaryStructure::Helix,
+            axial_span_a: 28.0,
+            tilt_deg: 5.0,
+            lipid_exposure_energy: 30.0,
+        }],
+    };
+    assert_eq!(
+        compute_positive_inside_sign(&atoms, &residues, &alpha_pos),
+        -1.0
+    );
+    let f_alpha_pos = extract_with(&alpha_pos);
+    let b28 = 28 * STRUCT_3D_CHANNELS_V2;
+    assert!(f_alpha_pos.struct_3d[b28 + 7] < 0.0);
+    assert!(f_alpha_pos.struct_3d[b28 + 6] > 0.0 && f_alpha_pos.struct_3d[b28 + 6] <= 1.0);
+    assert!((f_alpha_pos.struct_3d[b28 + 8] - 1.0_f32.tanh()).abs() < 1e-5);
+    assert_eq!(f_alpha_pos.struct_3d[b28 + 9], 0.0);
+
+    // 3. Flip normal -> -normal: sign flips to +1.0 and ch6/ch7 stay invariant.
+    let mut alpha_neg = alpha_pos.clone();
+    alpha_neg.normal = [0.0, 0.0, -1.0];
+    assert_eq!(
+        compute_positive_inside_sign(&atoms, &residues, &alpha_neg),
+        1.0
+    );
+    let f_alpha_neg = extract_with(&alpha_neg);
+    for i in 0..30 {
+        let base = i * STRUCT_3D_CHANNELS_V2;
+        assert!((f_alpha_pos.struct_3d[base + 6] - f_alpha_neg.struct_3d[base + 6]).abs() < 1e-6);
+        assert!((f_alpha_pos.struct_3d[base + 7] - f_alpha_neg.struct_3d[base + 7]).abs() < 1e-6);
+    }
+
+    // 4. BetaOmp slab -> ch9 > 0, ch8 == 0; exact K+R tie -> +1.0.
+    let mut beta_slab = alpha_pos.clone();
+    beta_slab.class = MembraneSlabClass::BetaOmp;
+    let f_beta = extract_with(&beta_slab);
+    assert_eq!(f_beta.struct_3d[b28 + 8], 0.0);
+    assert!((f_beta.struct_3d[b28 + 9] - 1.0_f32.tanh()).abs() < 1e-5);
+    assert_eq!(
+        compute_positive_inside_sign(&atoms, &[Residue::A; 30], &alpha_pos),
+        1.0
+    );
+}
+
+#[test]
+fn test_has_gold269_cleavage_provenance_bit_and_kw1134_guard() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pvtax = build_synthetic_tax(dir.path());
+    let seq_gold_sp = make_seq("MKLLLLLLLLLLLLLAAAQEDKRST", 80);
+    let seq_silv_sp = make_seq("MKVVVVVVVVVVVVVAAAQEDKRST", 80);
+    let seq_uncert_sp = make_seq("MKIIIIIIIIIIIIIAAAQEDKRST", 80);
+    let seq_kw1134 = make_seq("MKFFFFFFFFFFFFFAAAQEDKRST", 80);
+
+    let (sprot_path, u30_path) = write_synthetic_vaults(
+        dir.path(),
+        &[
+            ("G00001", &seq_gold_sp),
+            ("G00002", &seq_silv_sp),
+            ("G00003", &seq_uncert_sp),
+            ("G00004", &seq_kw1134),
+        ],
+        &make_seq("MTTTTQQQQEEEERRRRDDDD", 84),
+        &make_seq("MTTTTQQQQEEEERRRRDDDD", 83),
+    );
+    let p3d_path = dir.path().join("empty_g.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir.path());
+    pw.add_chain(make_chain_input(
+        "G00001",
+        StructureSource::AfdbSwissProt,
+        0,
+        seq_gold_sp.clone(),
+        Some(vec![90u8; seq_gold_sp.len()]),
+    ))
+    .expect("add afdb");
+    pw.finish(&p3d_path).expect("finish");
+
+    let sorting_tsv = dir.path().join("gold_cleav_sorting.tsv");
+    fs::write(
+        &sorting_tsv,
+        "Entry\tEntry Name\tOrganism (ID)\tSignal peptide\tTransit peptide\tTransmembrane\tTopological domain\tIntramembrane\tLipidation\tSubcellular location [CC]\tKeywords\tPDB\tLength\n\
+         G00001\tG1_HUMAN\t9606\tSIGNAL 1..18; /evidence=\"ECO:0000269\"\t\t\t\t\t\tSecreted\tSignal\t\t80\n\
+         G00002\tG2_HUMAN\t9606\tSIGNAL 1..18; /evidence=\"ECO:0000305\"\t\t\t\t\t\tSecreted\tSignal\t\t80\n\
+         G00003\tG3_HUMAN\t9606\tSIGNAL 1..?; /evidence=\"ECO:0000269\"\t\t\t\t\t\tSecreted\tSignal\t\t80\n",
+    )
+    .expect("write sorting");
+    let supp_tsv = dir.path().join("supp_kw1134.tsv");
+    fs::write(
+        &supp_tsv,
+        "Entry\tEntry Name\tOrganism (ID)\tSignal peptide\tTransit peptide\tTransmembrane\tTopological domain\tIntramembrane\tLipidation\tSubcellular location [CC]\tKeywords\tPDB\tLength\n\
+         G00004\tG4_ECOLI\t562\tSIGNAL 1..18; /evidence=\"ECO:0000269\"\t\t\t\t\t\tCell outer membrane\tSignal;Transmembrane beta strand\t\t80\n",
+    )
+    .expect("write supp");
+    let soluble_tsv = dir.path().join("empty_sol.tsv");
+    fs::write(
+        &soluble_tsv,
+        "Entry\tEntry Name\tOrganism (ID)\tSubcellular location [CC]\tKeywords\tPDB\tLength\n",
+    )
+    .expect("write sol");
+
+    let out_dir = dir.path().join("out_gold_cleav");
+    let supps = [supp_tsv];
+    let mut cfg = TopoExtractConfig::with_defaults(TopoExtractPaths {
+        u30_vault: &u30_path,
+        sprot_vault: &sprot_path,
+        p3d_vault: &p3d_path,
+        tax_pvtax: &pvtax,
+        sorting_tm_tsv: &sorting_tsv,
+        soluble_pe1_tsv: &soluble_tsv,
+        exclude_tsvs: &[],
+        exclude_fastas: &[],
+        out_dir: &out_dir,
+    });
+    cfg.supplement_sorting_tsvs = &supps;
+    cfg.msa_mode = MsaExtractMode::PrimaryCluster;
+
+    let manifest = run_topo_extract_pipeline(&cfg).expect("run pipeline");
+    // G00004 has KW-1134 (`Transmembrane beta strand`) with no FT TRANSMEM and no passing 3D slab:
+    // MUST NOT be demoted into pure soluble Sec/SPI!
+    assert_eq!(manifest.coverage.total_proteins, 3);
+    assert_eq!(manifest.coverage.gold269_cleavage, 1);
+
+    let bytes = fs::read(out_dir.join("shard_000.pvtshd")).expect("read shard");
+    let view = PvtshdShardView::parse_and_validate(&bytes).expect("validate");
+    assert_eq!(view.format, PvtshdFormatVersion::V2);
+    for i in 0..view.records.len() {
+        let acc = view.accession(i).expect("acc");
+        let f = view.records[i].presence_flags;
+        match acc {
+            "G00001" => {
+                assert_ne!(f & presence_flags::HAS_EXACT_CLEAVAGE, 0);
+                assert_ne!(f & presence_flags::HAS_GOLD269_CLEAVAGE, 0);
+            }
+            "G00002" => {
+                assert_ne!(f & presence_flags::HAS_EXACT_CLEAVAGE, 0);
+                assert_eq!(f & presence_flags::HAS_GOLD269_CLEAVAGE, 0);
+            }
+            "G00003" => {
+                assert_eq!(f & presence_flags::HAS_EXACT_CLEAVAGE, 0);
+                assert_eq!(f & presence_flags::HAS_GOLD269_CLEAVAGE, 0);
+            }
+            other => panic!("unexpected accession {other}"),
+        }
+    }
+}
+
+fn place_beta_barrel_strand(
+    raw: &[BackboneResidueAtoms],
+    theta: f32,
+    radius: f32,
+    going_up: bool,
+) -> Vec<BackboneResidueAtoms> {
+    let p0 = raw[0].ca;
+    let p1 = raw[raw.len() - 1].ca;
+    let ax_raw = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let ax_len = (ax_raw[0] * ax_raw[0] + ax_raw[1] * ax_raw[1] + ax_raw[2] * ax_raw[2]).sqrt();
+    let u_ax = [ax_raw[0] / ax_len, ax_raw[1] / ax_len, ax_raw[2] / ax_len];
+    let mut sc_sum = [0.0_f32; 3];
+    for (k, a) in raw.iter().enumerate() {
+        if k % 2 == 0 {
+            let d = [a.cb[0] - a.ca[0], a.cb[1] - a.ca[1], a.cb[2] - a.ca[2]];
+            let proj = d[0] * u_ax[0] + d[1] * u_ax[1] + d[2] * u_ax[2];
+            for c in 0..3 {
+                sc_sum[c] += d[c] - proj * u_ax[c];
+            }
+        }
+    }
+    let sc_len = (sc_sum[0] * sc_sum[0] + sc_sum[1] * sc_sum[1] + sc_sum[2] * sc_sum[2]).sqrt();
+    let u_out = [sc_sum[0] / sc_len, sc_sum[1] / sc_len, sc_sum[2] / sc_len];
+    let u_tan = [
+        u_ax[1] * u_out[2] - u_ax[2] * u_out[1],
+        u_ax[2] * u_out[0] - u_ax[0] * u_out[2],
+        u_ax[0] * u_out[1] - u_ax[1] * u_out[0],
+    ];
+    let mid = [
+        f32::midpoint(p0[0], p1[0]),
+        f32::midpoint(p0[1], p1[1]),
+        f32::midpoint(p0[2], p1[2]),
+    ];
+
+    let t_out = [theta.cos(), theta.sin(), 0.0_f32];
+    let t_ax = if going_up {
+        [0.0_f32, 0.0, 1.0]
+    } else {
+        [0.0_f32, 0.0, -1.0]
+    };
+    let t_tan = [
+        t_ax[1] * t_out[2] - t_ax[2] * t_out[1],
+        t_ax[2] * t_out[0] - t_ax[0] * t_out[2],
+        t_ax[0] * t_out[1] - t_ax[1] * t_out[0],
+    ];
+    let center = [radius * t_out[0], radius * t_out[1], 0.0_f32];
+    let map_pt = |pt: [f32; 3]| -> [f32; 3] {
+        let d = [pt[0] - mid[0], pt[1] - mid[1], pt[2] - mid[2]];
+        let c_ax = d[0] * u_ax[0] + d[1] * u_ax[1] + d[2] * u_ax[2];
+        let c_out = d[0] * u_out[0] + d[1] * u_out[1] + d[2] * u_out[2];
+        let c_tan = d[0] * u_tan[0] + d[1] * u_tan[1] + d[2] * u_tan[2];
+        [
+            center[0] + c_ax * t_ax[0] + c_out * t_out[0] + c_tan * t_tan[0],
+            center[1] + c_ax * t_ax[1] + c_out * t_out[1] + c_tan * t_tan[1],
+            center[2] + c_ax * t_ax[2] + c_out * t_out[2] + c_tan * t_tan[2],
+        ]
+    };
+
+    raw.iter()
+        .map(|a| BackboneResidueAtoms {
+            n: map_pt(a.n),
+            ca: map_pt(a.ca),
+            c: map_pt(a.c),
+            o: map_pt(a.o),
+            cb: map_pt(a.cb),
+        })
+        .collect()
+}
+
+/// Synthesizes a closed 8-stranded antiparallel inside-out β-barrel whose backbone N/CA/C/O atoms
+/// satisfy Kabsch-Sander DSSP `SecondaryStructure::Sheet` after `AnchoredTorsionFrame` `NeRF`
+/// round-tripping AND pass `detect_membrane_slab` as `MembraneSlabClass::BetaOmp`.
+fn build_nerf_dssp_beta_barrel(
+    n_term_leader_aa: usize,
+) -> (Vec<Residue>, Vec<BackboneResidueAtoms>, Vec<u16>) {
+    use core::f32::consts::PI;
+    let n_strands = 8usize;
+    let strand_len = 11usize;
+    let phi_rad = -139.0_f32 * PI / 180.0;
+    let psi_rad = 135.0_f32 * PI / 180.0;
+    let radius = 6.3_f32;
+
+    let mut strands: Vec<(Vec<Residue>, Vec<BackboneResidueAtoms>)> = Vec::with_capacity(n_strands);
+    for s in 0..n_strands {
+        let s_seq: Vec<Residue> = (0..strand_len)
+            .map(|k| {
+                if k % 2 == 0 {
+                    if k == 0 || k == strand_len - 1 {
+                        Residue::W
+                    } else if k % 4 == 0 {
+                        Residue::L
+                    } else {
+                        Residue::V
+                    }
+                } else if k % 3 == 0 {
+                    Residue::D
+                } else {
+                    Residue::K
+                }
+            })
+            .collect();
+        let raw = synthesize_ideal_backbone(&s_seq, &vec![(phi_rad, psi_rad, PI); strand_len]);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "small strand index 0..8 fits in f32"
+        )]
+        let theta = (s as f32) * (2.0 * PI / (n_strands as f32));
+        strands.push((
+            s_seq,
+            place_beta_barrel_strand(&raw, theta, radius, s % 2 == 0),
+        ));
+    }
+
+    let mut seq = Vec::new();
+    let mut atoms = Vec::new();
+    let mut anchors = Vec::new();
+    let s0_start = strands[0].1[0].ca;
+    for i in 0..n_term_leader_aa {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "small synthetic leader index fits in f32"
+        )]
+        let dist_back = (n_term_leader_aa - i) as f32;
+        seq.push(if i == 0 { Residue::M } else { Residue::A });
+        let z = s0_start[2] - dist_back * 3.4;
+        atoms.push(BackboneResidueAtoms {
+            n: [s0_start[0], s0_start[1], z - 1.0],
+            ca: [s0_start[0], s0_start[1], z],
+            c: [s0_start[0], s0_start[1], z + 1.1],
+            o: [s0_start[0] + 1.0, s0_start[1], z + 1.1],
+            cb: [s0_start[0] - 1.0, s0_start[1], z],
+        });
+    }
+
+    for s in 0..n_strands {
+        anchors.push(u16::try_from(seq.len()).expect("anchor"));
+        let end_ca = strands[s].1[strand_len - 1].ca;
+        let next_ca = strands[(s + 1) % n_strands].1[0].ca;
+        seq.extend_from_slice(&strands[s].0);
+        atoms.extend_from_slice(&strands[s].1);
+        let dz = if s % 2 == 0 { 2.4_f32 } else { -2.4_f32 };
+        anchors.push(u16::try_from(seq.len()).expect("loop anchor"));
+        for t in [0.33_f32, 0.67_f32] {
+            let ca = [
+                end_ca[0] + t * (next_ca[0] - end_ca[0]),
+                end_ca[1] + t * (next_ca[1] - end_ca[1]),
+                end_ca[2] + t * (next_ca[2] - end_ca[2]) + dz,
+            ];
+            let dir = [
+                (next_ca[0] - end_ca[0]) * 0.15,
+                (next_ca[1] - end_ca[1]) * 0.15,
+            ];
+            seq.push(Residue::G);
+            atoms.push(BackboneResidueAtoms {
+                n: [ca[0] - dir[0], ca[1] - dir[1], ca[2]],
+                ca,
+                c: [ca[0] + dir[0], ca[1] + dir[1], ca[2]],
+                o: [ca[0] + dir[0], ca[1] + dir[1], ca[2] + 1.0],
+                cb: ca,
+            });
+        }
+    }
+    (seq, atoms, anchors)
+}
+
+struct BetaChainSpec<'a> {
+    acc: &'a str,
+    sec_acc: Option<&'a str>,
+    source: StructureSource,
+    span_start: u16,
+    seq: Vec<Residue>,
+    atoms: &'a [BackboneResidueAtoms],
+    anchors: &'a [u16],
+    plddt: Option<Vec<u8>>,
+}
+
+fn make_beta_barrel_chain_input(spec: BetaChainSpec<'_>) -> P3dChainInput {
+    let len_u16 = u16::try_from(spec.seq.len()).expect("len");
+    let mut state0_frame = AnchoredTorsionFrame::from_cartesian_with_gaps_and_anchors(
+        &spec.seq,
+        spec.atoms,
+        None,
+        &[],
+        spec.anchors,
+    )
+    .expect("frame");
+    if let Some(q) = spec.plddt {
+        state0_frame.quality_q = q;
+    }
+    let states_3di = extract_3di_sequence(spec.atoms);
+    let resolution = if spec.source.is_experimental() {
+        ExperimentalResolution::from_angstroms(2.0)
+    } else {
+        None
+    };
+    P3dChainInput {
+        accession: spec.acc.to_owned(),
+        secondary_accession: spec.sec_acc.map(str::to_owned),
+        description: format!("{} synthetic beta barrel", spec.acc),
+        tax_id: TaxId::new(562),
+        span: CanonicalSpan0::from_raw(spec.span_start, len_u16).expect("span"),
+        source: spec.source,
+        resolution,
+        col0_quality_q: if spec.source.is_experimental() {
+            40
+        } else {
+            92
+        },
+        col1_worst_quality_q: if spec.source.is_experimental() {
+            20
+        } else {
+            88
+        },
+        residues: spec.seq,
+        states_3di,
+        state0_frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    }
+}
+
+struct BetaMiningFixture {
+    u30_path: PathBuf,
+    sprot_path: PathBuf,
+    p3d_path: PathBuf,
+    pvtax: PathBuf,
+    sorting_tsv: PathBuf,
+    soluble_tsv: PathBuf,
+    exc_fasta: PathBuf,
+}
+
+fn write_beta_mining_vaults(
+    dir: &Path,
+    singletons: &[(&str, &[Residue])],
+    seq_oracle_p3d: &[Residue],
+    seq_p3d_sib: &[Residue],
+    seq_tsv_sib: &[Residue],
+) -> (PathBuf, PathBuf) {
+    let sprot_path = dir.join("beta_sprot.pvault");
+    let u30_path = dir.join("beta_u30.pvault");
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic);
+    let mut uw = VaultWriter::new(TopologyMode::Monolithic);
+
+    let add_singleton = |w: &mut VaultWriter, acc: &str, seq: &[Residue], prefix: &str| {
+        let len_u16 = u16::try_from(seq.len()).expect("len");
+        w.add_cluster(IngestCluster {
+            family_accession: String::new(),
+            family_id_name: String::new(),
+            centroid: seq.to_vec(),
+            col_entropy_bins: vec![EntropyBin::from_u2(0); seq.len()],
+            members: vec![IngestMember::centroid(
+                format!("{prefix}{acc}"),
+                format!("{acc} desc"),
+                TaxId::new(562),
+                len_u16,
+            )],
+        })
+        .expect("add singleton");
+    };
+    for &(acc, seq) in singletons {
+        add_singleton(&mut sw, acc, seq, "");
+        add_singleton(&mut uw, acc, seq, "UniRef100_");
+    }
+
+    let oracle_len_u16 = u16::try_from(seq_oracle_p3d.len()).expect("len");
+    let sibp_delta = SequenceDelta {
+        start_pos: 0,
+        ops: vec![
+            DeltaOp::Match {
+                len: std::num::NonZeroU16::new(1).expect("1"),
+            },
+            DeltaOp::Delete {
+                len: std::num::NonZeroU16::new(1).expect("1"),
+            },
+            DeltaOp::Insert {
+                residues: vec![Residue::F],
+            },
+            DeltaOp::Match {
+                len: std::num::NonZeroU16::new(oracle_len_u16 - 2).expect("rest"),
+            },
+        ],
+    };
+    let sibt_delta = SequenceDelta {
+        start_pos: 0,
+        ops: vec![DeltaOp::Match {
+            len: std::num::NonZeroU16::new(u16::try_from(seq_tsv_sib.len()).expect("tsv len"))
+                .expect("nz"),
+        }],
+    };
+    uw.add_cluster(IngestCluster {
+        family_accession: String::new(),
+        family_id_name: String::new(),
+        centroid: seq_oracle_p3d.to_vec(),
+        col_entropy_bins: vec![EntropyBin::from_u2(0); seq_oracle_p3d.len()],
+        members: vec![
+            IngestMember::centroid(
+                "UniRef100_Q9ORA1".to_owned(),
+                "oracle p3d".to_owned(),
+                TaxId::new(562),
+                oracle_len_u16,
+            ),
+            IngestMember::aligned_member(
+                "UniRef100_Q9SIBP".to_owned(),
+                "p3d sib".to_owned(),
+                TaxId::new(562),
+                u16::try_from(seq_p3d_sib.len()).expect("sibp len"),
+                99,
+                100,
+                sibp_delta,
+            ),
+            IngestMember::aligned_member(
+                "UniRef100_Q9SIBT".to_owned(),
+                "tsv sib".to_owned(),
+                TaxId::new(562),
+                u16::try_from(seq_tsv_sib.len()).expect("sibt len"),
+                80,
+                80,
+                sibt_delta,
+            ),
+        ],
+    })
+    .expect("add shared oracle cluster");
+    add_singleton(&mut sw, "Q9ORA1", seq_oracle_p3d, "");
+    add_singleton(&mut sw, "Q9SIBP", seq_p3d_sib, "");
+    add_singleton(&mut sw, "Q9SIBT", seq_tsv_sib, "");
+    sw.finish(&sprot_path).expect("finish sw");
+    uw.finish(&u30_path).expect("finish uw");
+    (sprot_path, u30_path)
+}
+
+fn write_beta_mining_tsvs(dir: &Path, seq_oracle_p3d: &[Residue]) -> (PathBuf, PathBuf, PathBuf) {
+    let exc_fasta = dir.join("custom_oracle.fasta");
+    fs::write(
+        &exc_fasta,
+        format!(
+            ">CUSTOM_ORACLE_ONLY_HASH\n{}\n",
+            seq_to_string(seq_oracle_p3d)
+        ),
+    )
+    .expect("write exc fasta");
+    let sorting_tsv = dir.join("beta_sorting.tsv");
+    fs::write(
+        &sorting_tsv,
+        "Entry\tEntry Name\tOrganism (ID)\tSignal peptide\tTransit peptide\tTransmembrane\tTopological domain\tIntramembrane\tLipidation\tSubcellular location [CC]\tKeywords\tPDB\tLength\n\
+         Q9SIBT\tSIBT_ECOLI\t562\tSIGNAL 1..18; /evidence=\"ECO:0000269\"\t\t\t\t\t\tPeriplasm\tSignal\t\t80\n",
+    )
+    .expect("write sorting");
+    let soluble_tsv = dir.join("beta_soluble.tsv");
+    fs::write(
+        &soluble_tsv,
+        "Entry\tEntry Name\tOrganism (ID)\tSubcellular location [CC]\tKeywords\tPDB\tLength\n",
+    )
+    .expect("write soluble");
+    (sorting_tsv, soluble_tsv, exc_fasta)
+}
+
+fn build_beta_mining_fixture(dir: &Path) -> BetaMiningFixture {
+    let pvtax = build_synthetic_tax(dir);
+    let (mut seq_afdb_beta, atoms_afdb, anc_afdb) = build_nerf_dssp_beta_barrel(20);
+    seq_afdb_beta[0] = Residue::M;
+    let mut seq_oracle_p3d = seq_afdb_beta.clone();
+    seq_oracle_p3d[1] = Residue::Y;
+    let mut seq_p3d_sib = seq_afdb_beta.clone();
+    seq_p3d_sib[1] = Residue::F;
+    let seq_tsv_sib = make_seq("MKLLLLLLLLLLLLLAAAQEDKRST", 80);
+
+    let (mut seq_pdb_beta, atoms_pdb, anc_pdb) = build_nerf_dssp_beta_barrel(0);
+    seq_pdb_beta[0] = Residue::W;
+    let mut seq_pdb_precursor = make_seq("MKLLLLLLLLLAAAA", 15);
+    seq_pdb_precursor.extend_from_slice(&seq_pdb_beta);
+    let mut seq_giant_precursor = make_seq("MKGGGGGGGGGG", 120);
+    seq_giant_precursor.extend_from_slice(&seq_pdb_beta);
+
+    let (sprot_path, u30_path) = write_beta_mining_vaults(
+        dir,
+        &[
+            ("O10001", seq_afdb_beta.as_slice()),
+            ("O10002", seq_pdb_precursor.as_slice()),
+            ("O_GIANT", seq_giant_precursor.as_slice()),
+        ],
+        &seq_oracle_p3d,
+        &seq_p3d_sib,
+        &seq_tsv_sib,
+    );
+
+    let p3d_path = dir.join("beta_mining.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+    for (acc, seq) in [
+        ("O10001", seq_afdb_beta),
+        ("Q9ORA1", seq_oracle_p3d.clone()),
+        ("Q9SIBP", seq_p3d_sib),
+    ] {
+        let plddt = Some(vec![92u8; seq.len()]);
+        pw.add_chain(make_beta_barrel_chain_input(BetaChainSpec {
+            acc,
+            sec_acc: None,
+            source: StructureSource::AfdbSwissProt,
+            span_start: 0,
+            seq,
+            atoms: &atoms_afdb,
+            anchors: &anc_afdb,
+            plddt,
+        }))
+        .expect("add afdb");
+    }
+    for (acc, sec, start) in [("9OMP_A", "O10002", 15u16), ("9GNT_A", "O_GIANT", 120)] {
+        pw.add_chain(make_beta_barrel_chain_input(BetaChainSpec {
+            acc,
+            sec_acc: Some(sec),
+            source: StructureSource::WwPdb,
+            span_start: start,
+            seq: seq_pdb_beta.clone(),
+            atoms: &atoms_pdb,
+            anchors: &anc_pdb,
+            plddt: None,
+        }))
+        .expect("add pdb");
+    }
+    pw.finish(&p3d_path).expect("finish p3d");
+    let (sorting_tsv, soluble_tsv, exc_fasta) = write_beta_mining_tsvs(dir, &seq_oracle_p3d);
+
+    BetaMiningFixture {
+        u30_path,
+        sprot_path,
+        p3d_path,
+        pvtax,
+        sorting_tsv,
+        soluble_tsv,
+        exc_fasta,
+    }
+}
+
+#[test]
+fn test_p3d_direct_beta_omp_mining_transitive_seqhash_closure_and_max_len_gate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fx = build_beta_mining_fixture(dir.path());
+    let out_dir = dir.path().join("out_beta_mining");
+    let exc_fastas = [fx.exc_fasta];
+    let mut cfg = TopoExtractConfig::with_defaults(TopoExtractPaths {
+        u30_vault: &fx.u30_path,
+        sprot_vault: &fx.sprot_path,
+        p3d_vault: &fx.p3d_path,
+        tax_pvtax: &fx.pvtax,
+        sorting_tm_tsv: &fx.sorting_tsv,
+        soluble_pe1_tsv: &fx.soluble_tsv,
+        exclude_tsvs: &[],
+        exclude_fastas: &exc_fastas,
+        out_dir: &out_dir,
+    });
+    cfg.msa_mode = MsaExtractMode::PrimaryCluster;
+    cfg.scan_p3d_beta_omp = true;
+    cfg.max_seq_len = 160;
+
+    let manifest = run_topo_extract_pipeline(&cfg).expect("run p3d beta mining");
+    assert!(manifest.quarantine.post_build_verification.is_zero());
+    assert_eq!(manifest.coverage.pdb_3d_feature_count, 0);
+    assert_eq!(manifest.coverage.afdb_nterm_truncated_count, 0);
+    assert_eq!(manifest.skipped.skipped_too_long, 1);
+    let scan = manifest.p3d_beta_scan.as_ref().expect("p3d_beta_scan");
+    assert_eq!(scan.closure_stems_harvested, 1);
+    assert_eq!(manifest.coverage.total_proteins, 2);
+    assert_eq!(manifest.coverage.p3d_direct_beta_omp_admitted, 2);
+    assert_eq!(
+        manifest.quarantine.dropped_by_acc
+            + manifest.quarantine.dropped_by_seq_hash
+            + manifest.quarantine.dropped_by_u30_cluster
+            + manifest.quarantine.dropped_by_sprot_cluster,
+        manifest.skipped.skipped_quarantined
+    );
+
+    let shard_bytes = fs::read(out_dir.join("shard_000.pvtshd")).expect("read shard");
+    let view = PvtshdShardView::parse_and_validate(&shard_bytes).expect("validate v2");
+    let accs: Vec<&str> = (0..view.records.len())
+        .filter_map(|i| view.accession(i))
+        .collect();
+    assert_eq!(accs, vec!["O10001", "O10002"]);
+
+    // O10001 (AFDB β-OMP): HAS_3D_FEATURES + HAS_AFDB_SLAB_LABEL + ch9 > 0 + ch8 == 0 + N-term SEC_SPI marginalized!
+    let r0 = view.records[0];
+    assert_eq!(r0.primary_class, TopoProteinClass::BetaOmp as u8);
+    assert_eq!(r0.label_tier, LabelSourceTier::SilverSlab3d as u8);
+    assert_ne!(r0.presence_flags & presence_flags::HAS_3D_FEATURES, 0);
+    assert_ne!(r0.presence_flags & presence_flags::HAS_AFDB_SLAB_LABEL, 0);
+    let o0 = usize::try_from(r0.res_offset).expect("off");
+    assert_ne!(view.label_mask_u16[o0] & crf_state::SEC_SPI, 0);
+    assert_eq!(view.struct_3d_f32[o0 * STRUCT_3D_CHANNELS_V2 + 8], 0.0);
+    assert!(view.struct_3d_f32[o0 * STRUCT_3D_CHANNELS_V2 + 9] > 0.0);
+
+    // O10002 (PDB100-only β-OMP): HAS_PDB_SLAB_LABEL, ZERO 3D input features!
+    let r1 = view.records[1];
+    assert_eq!(r1.primary_class, TopoProteinClass::BetaOmp as u8);
+    assert_eq!(r1.label_tier, LabelSourceTier::SilverSlab3d as u8);
+    assert_eq!(r1.presence_flags & presence_flags::HAS_3D_FEATURES, 0);
+    assert_ne!(r1.presence_flags & presence_flags::HAS_PDB_SLAB_LABEL, 0);
+    let o1 = usize::try_from(r1.res_offset).expect("off");
+    let l1 = usize::from(r1.seq_len);
+    assert!(
+        view.col_flags_u8[o1..o1 + l1]
+            .iter()
+            .all(|&f| (f & col_flags::HAS_3D_COL) == 0)
+    );
+    assert!(
+        view.struct_3d_f32[o1 * STRUCT_3D_CHANNELS_V2..(o1 + l1) * STRUCT_3D_CHANNELS_V2]
+            .iter()
+            .all(|&v| v == 0.0)
+    );
+}
+
+#[test]
+fn test_strict_unannotated_beta_barrel_gate_rejects_pt_barrel_and_admits_multidomain_omp() {
+    let slab = MembraneSlabResult {
+        class: MembraneSlabClass::BetaOmp,
+        normal: [0.0, 0.0, 1.0],
+        z_center_a: 0.0,
+        half_thickness_a: 12.0,
+        slab_energy: 55.0,
+        spans: vec![],
+    };
+    let mk_atom = |z: f32| BackboneResidueAtoms {
+        n: [0.0, 0.0, z - 0.5],
+        ca: [0.0, 0.0, z],
+        c: [0.0, 0.0, z + 0.5],
+        o: [0.8, 0.0, z + 0.5],
+        cb: [1.0, 0.0, z],
+    };
+    // 1. Multi-domain OMP (BamA-like): 10 Sheet residues inside |z|<=12, 20 Helix residues outside |z|=25.
+    let mut atoms_omp = vec![mk_atom(0.0); 10];
+    atoms_omp.extend(vec![mk_atom(25.0); 20]);
+    let mut dssp_omp = vec![SecondaryStructure::Sheet; 10];
+    dssp_omp.extend(vec![SecondaryStructure::Helix; 20]);
+    let (h_omp, e_omp) = compute_in_slab_ss_fractions(&atoms_omp, &dssp_omp, &slab);
+    assert_eq!(h_omp, 0.0);
+    assert_eq!(e_omp, 1.0);
+
+    // 2. Soluble αββα PT-barrel (FolE2/ABBA-prenyltransferase-like): 6 Sheet + 4 Helix inside |z|<=12.
+    let atoms_pt = vec![mk_atom(0.0); 10];
+    let mut dssp_pt = vec![SecondaryStructure::Sheet; 6];
+    dssp_pt.extend(vec![SecondaryStructure::Helix; 4]);
+    let (h_pt, e_pt) = compute_in_slab_ss_fractions(&atoms_pt, &dssp_pt, &slab);
+    assert!((h_pt - 0.4).abs() < 1e-6);
+    assert!((e_pt - 0.6).abs() < 1e-6);
+
+    let spans_8: Vec<Span1Based> = (0..8u16)
+        .map(|k| Span1Based {
+            start_1based: 1 + k * 12,
+            end_1based: 10 + k * 12,
+        })
+        .collect();
+    let base_proj = |h_f: f32, e_f: f32| ProjectedChainSlab {
+        chain_id: pvault_core::types::P3dChainId::new(0).expect("cid"),
+        source: SlabSourceKind::Afdb,
+        class: MembraneSlabClass::BetaOmp,
+        slab_energy: 55.0,
+        half_thickness_a: 12.0,
+        mean_plddt: Some(90),
+        spans: spans_8.clone(),
+        slab_observed: vec![true; 100],
+        slab_observed_count: 100,
+        modeled_target_residues: 100,
+        in_slab_helix_frac: h_f,
+        in_slab_sheet_frac: e_f,
+    };
+    assert!(passes_strict_unannotated_beta_barrel_gate(&base_proj(
+        h_omp, e_omp
+    )));
+    assert!(!passes_strict_unannotated_beta_barrel_gate(&base_proj(
+        h_pt, e_pt
+    )));
 }

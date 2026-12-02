@@ -9,8 +9,13 @@ import math
 
 import numpy as np
 
-PVTSHD_MAGIC = b"PVTSHD01"
-PVTSHD_VERSION = 1
+PVTSHD_V1_MAGIC = b"PVTSHD01"
+PVTSHD_V1_VERSION = 1
+PVTSHD_V2_MAGIC = b"PVTSHD02"
+PVTSHD_V2_VERSION = 2
+
+PVTSHD_MAGIC = PVTSHD_V1_MAGIC
+PVTSHD_VERSION = PVTSHD_V1_VERSION
 PVTSHD_HEADER_BYTES = 256
 PVTSHD_RECORD_BYTES = 64
 PVTSHD_SECTION_ALIGN = 64
@@ -57,19 +62,35 @@ NUM_AA_TOKENS = 21  # 0..19 canonical amino acids, 20 = unknown/non-canonical
 UNKNOWN_AA_U8 = 20
 MSA_PROFILE_CHANNELS = 22  # 20 AA freqs + Ekeberg gap_frac + norm_entropy
 HAS_MSA_CHANNELS = 1
-STRUCT_3D_CHANNELS = 6  # dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col
+STRUCT_3D_CHANNELS_V1 = 6  # dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col
+STRUCT_3D_CHANNELS_V2 = 10  # V1 + slab_z_abs_norm, slab_z_signed_norm, slab_alpha_conf, slab_beta_conf
+STRUCT_3D_CHANNELS = STRUCT_3D_CHANNELS_V1
 COARSE_TAX_CHANNELS = 4  # Unknown, Euk, Bac, Arc
 POS_ENC_CHANNELS = 5  # saturating N/C-term length-invariant encodings
-FEATURE_DIM = (
+FEATURE_DIM_V1 = (
     NUM_AA_TOKENS
     + MSA_PROFILE_CHANNELS
     + HAS_MSA_CHANNELS
-    + STRUCT_3D_CHANNELS
+    + STRUCT_3D_CHANNELS_V1
     + COARSE_TAX_CHANNELS
     + POS_ENC_CHANNELS
 )  # 59
+FEATURE_DIM_V2 = (
+    NUM_AA_TOKENS
+    + MSA_PROFILE_CHANNELS
+    + HAS_MSA_CHANNELS
+    + STRUCT_3D_CHANNELS_V2
+    + COARSE_TAX_CHANNELS
+    + POS_ENC_CHANNELS
+)  # 63
+FEATURE_DIM = FEATURE_DIM_V1
 
-# Feature channel slice boundaries
+PVTSHD_SUPPORTED_FORMATS: dict[tuple[bytes, int], int] = {
+    (PVTSHD_V1_MAGIC, PVTSHD_V1_VERSION): STRUCT_3D_CHANNELS_V1,
+    (PVTSHD_V2_MAGIC, PVTSHD_V2_VERSION): STRUCT_3D_CHANNELS_V2,
+}
+
+# Feature channel slice boundaries (V1 = 59-dim, V2 = 63-dim)
 SLICE_AA = slice(0, 21)
 SLICE_MSA = slice(21, 43)
 IDX_HAS_MSA = 43
@@ -77,6 +98,24 @@ SLICE_3D = slice(44, 50)
 IDX_HAS_3D = 49
 SLICE_TAX = slice(50, 54)
 SLICE_POS = slice(54, 59)
+
+SLICE_3D_V2 = slice(44, 54)
+SLICE_TAX_V2 = slice(54, 58)
+SLICE_POS_V2 = slice(58, 63)
+
+
+def feature_layout_for_struct3d_channels(
+    struct3d_channels: int,
+) -> tuple[int, slice, slice, slice]:
+    """Returns (feature_dim, slice_3d, slice_tax, slice_pos) for PVTSHD01 (6) or PVTSHD02 (10)."""
+    if struct3d_channels == STRUCT_3D_CHANNELS_V1:
+        return FEATURE_DIM_V1, SLICE_3D, SLICE_TAX, SLICE_POS
+    if struct3d_channels == STRUCT_3D_CHANNELS_V2:
+        return FEATURE_DIM_V2, SLICE_3D_V2, SLICE_TAX_V2, SLICE_POS_V2
+    raise ValueError(
+        f"Unsupported struct3d_channels {struct3d_channels} "
+        f"(expected {STRUCT_3D_CHANNELS_V1} or {STRUCT_3D_CHANNELS_V2})"
+    )
 
 UNMAPPED_CLUSTER_ID = 0xFFFFFFFF
 NO_AFDB_PLDDT_SENTINEL = 255
@@ -179,6 +218,7 @@ class PresenceFlags(IntFlag):
     HAS_PDB_SLAB_LABEL = 1 << 11
     HAS_AFDB_SLAB_LABEL = 1 << 12
     HAS_INTRAMEM = 1 << 13
+    HAS_GOLD269_CLEAVAGE = 1 << 14
 
 
 class ColFlags(IntFlag):

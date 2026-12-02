@@ -17,6 +17,8 @@ from topo_train.constants import (
     CoarseTaxonomy,
     ColFlags,
     CrfState,
+    FEATURE_DIM_V1,
+    FEATURE_DIM_V2,
     IDX_HAS_MSA,
     LabelSourceTier,
     MSA_PROFILE_CHANNELS,
@@ -26,12 +28,16 @@ from topo_train.constants import (
     PVTSHD_NUM_SECTIONS,
     PVTSHD_RECORD_BYTES,
     PVTSHD_SECTION_ALIGN,
+    PVTSHD_V2_MAGIC,
+    PVTSHD_V2_VERSION,
     PVTSHD_VERSION,
     PresenceFlags,
     RAW_TOPO_RECORD_DTYPE,
     SLICE_3D,
+    SLICE_3D_V2,
     SLICE_MSA,
     STRUCT_3D_CHANNELS,
+    STRUCT_3D_CHANNELS_V2,
     SlabSourceKind,
     TopoProteinClass,
 )
@@ -42,6 +48,7 @@ from topo_train.dataset import (
     SamplerConfig,
     TopoShardCorpus,
     build_protein_feature_array,
+    collate_protein_batch,
     crc32c,
     open_pvtshd_shard,
 )
@@ -57,8 +64,15 @@ def _align64(n: int) -> int:
 def _write_synthetic_shard_dir(
     out_dir: Path,
     records_spec: list[dict[str, object]],
+    *,
+    format_magic: bytes = PVTSHD_MAGIC,
+    format_version: int = PVTSHD_VERSION,
+    struct3d_channels: int = STRUCT_3D_CHANNELS,
+    manifest_magic: str | None = None,
+    manifest_version: int | None = None,
+    manifest_s3d_ch: int | None = None,
 ) -> tuple[Path, Path]:
-    """Writes a byte-exact PVTSHD01 shard_000.pvtshd and manifest.json."""
+    """Writes a byte-exact PVTSHD01 (6-ch) or PVTSHD02 (10-ch) shard_000.pvtshd and manifest.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
     num_rec = len(records_spec)
     records = np.zeros(num_rec, dtype=RAW_TOPO_RECORD_DTYPE)
@@ -111,11 +125,20 @@ def _write_synthetic_shard_dir(
         msa[:, 20] = 0.1
         msa[:, 21] = 0.5
         msa_parts.append(msa)
-        s3d = np.zeros((seq_len, STRUCT_3D_CHANNELS), dtype="<f4")
-        s3d[:, 0] = 1.0
-        s3d[:, 3] = 0.5
-        s3d[:, 4] = 0.9
-        s3d[:, 5] = 1.0
+        s3d_custom = spec.get("struct_3d")
+        if s3d_custom is not None:
+            s3d = np.asarray(s3d_custom, dtype="<f4")
+        else:
+            s3d = np.zeros((seq_len, struct3d_channels), dtype="<f4")
+            s3d[:, 0] = 1.0
+            s3d[:, 3] = 0.5
+            s3d[:, 4] = 0.9
+            s3d[:, 5] = 1.0
+            if struct3d_channels == STRUCT_3D_CHANNELS_V2:
+                s3d[:, 6] = 0.25
+                s3d[:, 7] = -0.40
+                s3d[:, 8] = 0.75
+                s3d[:, 9] = 0.0
         s3d_parts.append(s3d)
         res_cursor += seq_len
 
@@ -140,28 +163,28 @@ def _write_synthetic_shard_dir(
         cursor += _align64(len(raw_bytes))
 
     hdr_prefix_no_crc = _HEADER_PREFIX_STRUCT.pack(
-        PVTSHD_MAGIC,
-        PVTSHD_VERSION,
+        format_magic,
+        format_version,
         0,
         num_rec,
         0,
         res_cursor,
         MSA_PROFILE_CHANNELS,
-        STRUCT_3D_CHANNELS,
+        struct3d_channels,
         PVTSHD_NUM_SECTIONS,
         b"\x00" * 20,
         0,
     )
     hdr_crc = crc32c(sec_descs, init=crc32c(hdr_prefix_no_crc[:60]))
     hdr_prefix = _HEADER_PREFIX_STRUCT.pack(
-        PVTSHD_MAGIC,
-        PVTSHD_VERSION,
+        format_magic,
+        format_version,
         0,
         num_rec,
         0,
         res_cursor,
         MSA_PROFILE_CHANNELS,
-        STRUCT_3D_CHANNELS,
+        struct3d_channels,
         PVTSHD_NUM_SECTIONS,
         b"\x00" * 20,
         hdr_crc,
@@ -181,12 +204,12 @@ def _write_synthetic_shard_dir(
     sha_hex = hashlib.sha256(buf).hexdigest()
 
     manifest = {
-        "format_magic": "PVTSHD01",
-        "format_version": 1,
+        "format_magic": manifest_magic if manifest_magic is not None else format_magic.decode("ascii"),
+        "format_version": manifest_version if manifest_version is not None else format_version,
         "record_byte_size": PVTSHD_RECORD_BYTES,
         "header_byte_size": PVTSHD_HEADER_BYTES,
         "msa_channels": MSA_PROFILE_CHANNELS,
-        "struct3d_channels": STRUCT_3D_CHANNELS,
+        "struct3d_channels": manifest_s3d_ch if manifest_s3d_ch is not None else struct3d_channels,
         "crf_grammar": CrfGrammar.canonical().to_manifest_dict(),
         "shards": [
             {
@@ -361,6 +384,139 @@ class TestTopoShardDataset(unittest.TestCase):
             sp_mask, _ = _write_synthetic_shard_dir(d_mask, specs_mask)
             with self.assertRaisesRegex(ValueError, "label_mask_u16"):
                 open_pvtshd_shard(sp_mask)
+
+    def test_pvtshd02_10ch_dual_read_and_gold269_cleavage_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            specs = self._sample_specs()
+            specs[2]["presence_flags"] = int(
+                PresenceFlags.HAS_SEC_SPI
+                | PresenceFlags.HAS_EXACT_CLEAVAGE
+                | PresenceFlags.HAS_GOLD269_CLEAVAGE
+            )
+            _write_synthetic_shard_dir(
+                d,
+                specs,
+                format_magic=PVTSHD_V2_MAGIC,
+                format_version=PVTSHD_V2_VERSION,
+                struct3d_channels=STRUCT_3D_CHANNELS_V2,
+            )
+            with TopoShardCorpus(d, verify_sha256=True, verify_section_crc32c=True) as corpus:
+                self.assertEqual(corpus.format_version, PVTSHD_V2_VERSION)
+                self.assertEqual(corpus.struct3d_channels, STRUCT_3D_CHANNELS_V2)
+                self.assertEqual(corpus.feature_dim, FEATURE_DIM_V2)
+
+                shard = corpus.shards[0]
+                self.assertEqual(shard.format_version, PVTSHD_V2_VERSION)
+                self.assertEqual(shard.struct3d_channels, STRUCT_3D_CHANNELS_V2)
+                self.assertFalse(shard.struct_3d_f32.flags.owndata)
+                self.assertEqual(shard.struct_3d_f32.shape, (230, STRUCT_3D_CHANNELS_V2))
+
+                # Verify HAS_GOLD269_CLEAVAGE bit 14 is readable on ProteinIndexRef
+                self.assertNotEqual(
+                    corpus.refs[2].presence_flags & int(PresenceFlags.HAS_GOLD269_CLEAVAGE),
+                    0,
+                )
+                self.assertEqual(
+                    corpus.refs[0].presence_flags & int(PresenceFlags.HAS_GOLD269_CLEAVAGE),
+                    0,
+                )
+
+                # Verify 63-channel feature construction & 10-channel 3D slab values
+                f_all, _ = build_protein_feature_array(
+                    corpus, corpus.refs[0], regime=ModalityRegime.SEQ_1D_MSA_3D
+                )
+                self.assertEqual(f_all.shape, (40, FEATURE_DIM_V2))
+                self.assertAlmostEqual(float(f_all[0, SLICE_3D_V2][6]), 0.25, places=6)
+                self.assertAlmostEqual(float(f_all[0, SLICE_3D_V2][7]), -0.40, places=6)
+                self.assertAlmostEqual(float(f_all[0, SLICE_3D_V2][8]), 0.75, places=6)
+                self.assertAlmostEqual(float(f_all[0, SLICE_3D_V2][9]), 0.0, places=6)
+
+                # Verify 1D-only zeros ALL 10 3D channels including ch6..9
+                f_1d, _ = build_protein_feature_array(
+                    corpus, corpus.refs[0], regime=ModalityRegime.SEQ_1D_ONLY
+                )
+                self.assertEqual(f_1d.shape, (40, FEATURE_DIM_V2))
+                self.assertEqual(float(np.abs(f_1d[:, SLICE_3D_V2]).max()), 0.0)
+
+                # Verify adversarial N-term 3D mask zeros ch0..9 on 0..20 only
+                f_adv, _ = build_protein_feature_array(
+                    corpus,
+                    corpus.refs[0],
+                    regime=ModalityRegime.SEQ_1D_3D,
+                    adversarial_mask_nterm_3d_aa=20,
+                )
+                self.assertEqual(float(np.abs(f_adv[:20, SLICE_3D_V2]).max()), 0.0)
+                self.assertAlmostEqual(float(f_adv[20, SLICE_3D_V2][8]), 0.75, places=6)
+                del _
+
+                batch = collate_protein_batch(corpus, corpus.refs[:2], regime=ModalityRegime.SEQ_1D_MSA_3D)
+                self.assertEqual(tuple(batch.features.shape), (2, 50, FEATURE_DIM_V2))
+
+    def test_pvtshd_mismatched_version_and_channels_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            specs = self._sample_specs()
+
+            # 1. PVTSHD02 claiming 6 3D channels fails closed
+            sp_bad_v2, _ = _write_synthetic_shard_dir(
+                d / "bad_v2_6ch",
+                specs,
+                format_magic=PVTSHD_V2_MAGIC,
+                format_version=PVTSHD_V2_VERSION,
+                struct3d_channels=STRUCT_3D_CHANNELS,
+            )
+            with self.assertRaisesRegex(ValueError, "unexpected channel dims"):
+                open_pvtshd_shard(sp_bad_v2)
+
+            # 2. PVTSHD01 claiming 10 3D channels fails closed
+            sp_bad_v1, _ = _write_synthetic_shard_dir(
+                d / "bad_v1_10ch",
+                specs,
+                format_magic=PVTSHD_MAGIC,
+                format_version=PVTSHD_VERSION,
+                struct3d_channels=STRUCT_3D_CHANNELS_V2,
+            )
+            with self.assertRaisesRegex(ValueError, "unexpected channel dims"):
+                open_pvtshd_shard(sp_bad_v1)
+
+            # 3. Non-finite float in PVTSHD02 ch7 fails closed
+            specs_nan = self._sample_specs()
+            nan_s3d = np.zeros((40, STRUCT_3D_CHANNELS_V2), dtype="<f4")
+            nan_s3d[5, 7] = np.nan
+            specs_nan[0]["struct_3d"] = nan_s3d
+            sp_nan, _ = _write_synthetic_shard_dir(
+                d / "bad_v2_nan",
+                specs_nan,
+                format_magic=PVTSHD_V2_MAGIC,
+                format_version=PVTSHD_V2_VERSION,
+                struct3d_channels=STRUCT_3D_CHANNELS_V2,
+            )
+            with self.assertRaisesRegex(ValueError, "non-finite value in struct_3d_f32"):
+                open_pvtshd_shard(sp_nan)
+
+            # 4. Mixed v1 shard under v2 manifest fails closed
+            mixed_dir = d / "mixed_corpus"
+            _write_synthetic_shard_dir(
+                mixed_dir,
+                specs,
+                format_magic=PVTSHD_MAGIC,
+                format_version=PVTSHD_VERSION,
+                struct3d_channels=STRUCT_3D_CHANNELS,
+                manifest_magic="PVTSHD02",
+                manifest_version=PVTSHD_V2_VERSION,
+                manifest_s3d_ch=STRUCT_3D_CHANNELS_V2,
+            )
+            with self.assertRaisesRegex(ValueError, "mismatches manifest"):
+                TopoShardCorpus(mixed_dir, verify_sha256=True)
+
+            # 5. Legacy PVTSHD01 corpus still reports feature_dim == 59
+            v1_dir = d / "v1_ok"
+            _write_synthetic_shard_dir(v1_dir, specs)
+            with TopoShardCorpus(v1_dir, verify_sha256=True) as v1_corpus:
+                self.assertEqual(v1_corpus.format_version, PVTSHD_VERSION)
+                self.assertEqual(v1_corpus.struct3d_channels, STRUCT_3D_CHANNELS)
+                self.assertEqual(v1_corpus.feature_dim, FEATURE_DIM_V1)
 
 
 if __name__ == "__main__":

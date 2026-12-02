@@ -19,40 +19,34 @@ from torch import Tensor
 
 from .constants import (
     ALL_VALID_CRF_MASK,
-    COARSE_TAX_CHANNELS,
     ClassLossWeights,
     ClusterSourceKind,
     CoarseTaxonomy,
     ColFlags,
     DEFAULT_CLASS_WEIGHTS,
     DEFAULT_TIER_WEIGHTS,
-    FEATURE_DIM,
     IDX_HAS_MSA,
     LabelSourceTier,
     MSA_PROFILE_CHANNELS,
     ModalityRegime,
-    NUM_AA_TOKENS,
     NUM_CV_FOLDS,
     PVTSHD_HEADER_BYTES,
-    PVTSHD_MAGIC,
     PVTSHD_NUM_SECTIONS,
     PVTSHD_RECORD_BYTES,
     PVTSHD_SECTION_ALIGN,
     PVTSHD_SECTION_DESC_BYTES,
-    PVTSHD_VERSION,
+    PVTSHD_SUPPORTED_FORMATS,
+    PVTSHD_V1_VERSION,
     RAW_TOPO_RECORD_DTYPE,
-    SLICE_3D,
-    SLICE_AA,
     SLICE_MSA,
-    SLICE_POS,
-    SLICE_TAX,
-    STRUCT_3D_CHANNELS,
+    STRUCT_3D_CHANNELS_V1,
     SlabSourceKind,
     TierLossWeights,
     TopoProteinClass,
     UNKNOWN_AA_U8,
     UNMAPPED_CLUSTER_ID,
     crc32c,
+    feature_layout_for_struct3d_channels,
 )
 from .crf import CrfGrammar
 
@@ -154,7 +148,7 @@ class TrainFilterConfig:
 
 @dataclass
 class MmapTopoShard:
-    """Zero-copy read-only mmap view over one validated PVTSHD01 shard."""
+    """Zero-copy read-only mmap view over one validated PVTSHD01 (6-ch) or PVTSHD02 (10-ch) shard."""
 
     shard_index: int
     path: Path
@@ -168,6 +162,8 @@ class MmapTopoShard:
     col_flags_u8: np.ndarray
     msa_profile_f32: np.ndarray
     struct_3d_f32: np.ndarray
+    format_version: int = PVTSHD_V1_VERSION
+    struct3d_channels: int = STRUCT_3D_CHANNELS_V1
 
     def accession(self, rec_idx: int) -> str:
         s = int(self.accession_offsets[rec_idx])
@@ -287,12 +283,18 @@ def _parse_mapped_shard(
             header_crc,
         ) = _HEADER_PREFIX_STRUCT.unpack_from(view, 0)
 
-        if magic != PVTSHD_MAGIC:
-            raise ValueError(f"{path.name}: invalid magic {magic!r}")
-        if version != PVTSHD_VERSION:
-            raise ValueError(f"{path.name}: unsupported version {version}")
-        if msa_ch != MSA_PROFILE_CHANNELS or s3d_ch != STRUCT_3D_CHANNELS:
-            raise ValueError(f"{path.name}: unexpected channel dims ({msa_ch}, {s3d_ch})")
+        expected_s3d_ch = PVTSHD_SUPPORTED_FORMATS.get((magic, version))
+        if expected_s3d_ch is None:
+            raise ValueError(
+                f"{path.name}: unsupported (magic={magic!r}, version={version}) "
+                f"(expected PVTSHD01 v1 or PVTSHD02 v2)"
+            )
+        if msa_ch != MSA_PROFILE_CHANNELS or s3d_ch != expected_s3d_ch:
+            raise ValueError(
+                f"{path.name}: unexpected channel dims ({msa_ch}, {s3d_ch}) "
+                f"for {magic.decode('ascii', errors='replace')} v{version} "
+                f"(expected ({MSA_PROFILE_CHANNELS}, {expected_s3d_ch}))"
+            )
         if num_sections != PVTSHD_NUM_SECTIONS:
             raise ValueError(f"{path.name}: unexpected section count {num_sections}")
 
@@ -365,7 +367,7 @@ def _parse_mapped_shard(
         6, "<f4", total_residues * MSA_PROFILE_CHANNELS, shape=(total_residues, MSA_PROFILE_CHANNELS)
     )
     struct_3d_f32 = _slice_array(
-        7, "<f4", total_residues * STRUCT_3D_CHANNELS, shape=(total_residues, STRUCT_3D_CHANNELS)
+        7, "<f4", total_residues * expected_s3d_ch, shape=(total_residues, expected_s3d_ch)
     )
 
     try:
@@ -406,6 +408,8 @@ def _parse_mapped_shard(
         col_flags_u8=col_flags_u8,
         msa_profile_f32=msa_profile_f32,
         struct_3d_f32=struct_3d_f32,
+        format_version=version,
+        struct3d_channels=expected_s3d_ch,
     )
 
 
@@ -635,7 +639,7 @@ def canonical_cluster_key_from_record(rec: Any) -> tuple[int, int]:
 
 
 class TopoShardCorpus:
-    """Zero-copy mmap corpus spanning manifest.json and all PVTSHD01 shards."""
+    """Zero-copy mmap corpus spanning manifest.json and all PVTSHD01 (6-ch) or PVTSHD02 (10-ch) shards."""
 
     def __init__(
         self,
@@ -650,19 +654,28 @@ class TopoShardCorpus:
             raise FileNotFoundError(f"manifest.json not found in {self.shards_dir}")
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("format_magic") != PVTSHD_MAGIC.decode("ascii"):
-            raise ValueError(f"Unexpected manifest format_magic: {manifest.get('format_magic')!r}")
-        if int(manifest.get("format_version", -1)) != PVTSHD_VERSION:
-            raise ValueError(f"Unsupported manifest format_version: {manifest.get('format_version')}")
+        magic_str = str(manifest.get("format_magic", ""))
+        fmt_ver = int(manifest.get("format_version", -1))
+        expected_s3d_ch = PVTSHD_SUPPORTED_FORMATS.get((magic_str.encode("ascii", errors="replace"), fmt_ver))
+        if expected_s3d_ch is None:
+            raise ValueError(
+                f"Unsupported manifest (format_magic={magic_str!r}, format_version={fmt_ver})"
+            )
         if int(manifest.get("record_byte_size", -1)) != PVTSHD_RECORD_BYTES:
             raise ValueError("Manifest record_byte_size mismatch")
         if int(manifest.get("header_byte_size", -1)) != PVTSHD_HEADER_BYTES:
             raise ValueError("Manifest header_byte_size mismatch")
         if int(manifest.get("msa_channels", -1)) != MSA_PROFILE_CHANNELS:
             raise ValueError("Manifest msa_channels mismatch")
-        if int(manifest.get("struct3d_channels", -1)) != STRUCT_3D_CHANNELS:
-            raise ValueError("Manifest struct3d_channels mismatch")
+        if int(manifest.get("struct3d_channels", -1)) != expected_s3d_ch:
+            raise ValueError(
+                f"Manifest struct3d_channels {manifest.get('struct3d_channels')} != expected {expected_s3d_ch} "
+                f"for {magic_str} v{fmt_ver}"
+            )
 
+        self.format_version: int = fmt_ver
+        self.struct3d_channels: int = expected_s3d_ch
+        self.feature_dim: int = feature_layout_for_struct3d_channels(expected_s3d_ch)[0]
         self.manifest: dict[str, Any] = manifest
         self.grammar = CrfGrammar.from_manifest_dict(manifest["crf_grammar"])
         self.shards: list[MmapTopoShard] = []
@@ -677,6 +690,12 @@ class TopoShardCorpus:
                     expected_header_crc32c=int(s_entry["header_crc32c"]),
                     verify_section_crc32c=verify_section_crc32c,
                 )
+                if shard.format_version != self.format_version or shard.struct3d_channels != self.struct3d_channels:
+                    shard.close()
+                    raise ValueError(
+                        f"{shard_path.name}: shard format (v{shard.format_version}, {shard.struct3d_channels} 3D ch) "
+                        f"mismatches manifest (v{self.format_version}, {self.struct3d_channels} 3D ch)"
+                    )
                 s_idx = len(self.shards)
                 self.shards.append(shard)
                 recs = shard.records
@@ -864,10 +883,13 @@ def build_protein_feature_array(
     rng: np.random.Generator | None = None,
     adversarial_mask_nterm_3d_aa: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Constructs [L, 59] float32 input features and [L] uint16 CRF masks for one protein."""
+    """Constructs [L, 59] (PVTSHD01) or [L, 63] (PVTSHD02) float32 features and [L] uint16 CRF masks."""
     aa_u8, label_mask_u16, col_flags_u8, msa_f32, s3d_f32 = corpus.slice_protein_views(ref)
     seq_len = ref.seq_len
-    feats = np.zeros((seq_len, FEATURE_DIM), dtype=np.float32)
+    feat_dim, slice_3d, slice_tax, slice_pos = feature_layout_for_struct3d_channels(
+        corpus.struct3d_channels
+    )
+    feats = np.zeros((seq_len, feat_dim), dtype=np.float32)
 
     # 1. 21-ch AA one-hot
     row_idx = np.arange(seq_len, dtype=np.intp)
@@ -907,29 +929,29 @@ def build_protein_feature_array(
         feats[:, SLICE_MSA] = msa_f32 * has_msa[:, None]
         feats[:, IDX_HAS_MSA] = has_msa
 
-    # 3. 6-ch 3D (channel 5 is has_3d_col)
+    # 3. 6-ch (PVTSHD01) or 10-ch (PVTSHD02) 3D (channel 5 is has_3d_col)
     if use_3d:
         has_3d = ((col_flags_u8 & int(ColFlags.HAS_3D_COL)) != 0).astype(np.float32)
-        feats[:, SLICE_3D] = s3d_f32 * has_3d[:, None]
+        feats[:, slice_3d] = s3d_f32 * has_3d[:, None]
         if nterm_mask_3d and dropout_cfg is not None and rng is not None:
-            apply_nterm_3d_prefix_mask(feats[:, SLICE_3D], rng, dropout_cfg)
+            apply_nterm_3d_prefix_mask(feats[:, slice_3d], rng, dropout_cfg)
         if span_mask_3d and dropout_cfg is not None and rng is not None:
             apply_contiguous_3d_span_mask(
-                feats[:, SLICE_3D],
+                feats[:, slice_3d],
                 rng,
                 dropout_cfg,
                 include_nterm=(dropout_cfg.p_nterm_mask_3d == 0.0),
             )
         if adversarial_mask_nterm_3d_aa > 0:
             k = min(adversarial_mask_nterm_3d_aa, seq_len)
-            feats[:k, SLICE_3D] = 0.0
+            feats[:k, slice_3d] = 0.0
 
     # 4. 4-ch coarse taxonomy one-hot
     tax_code = int(CoarseTaxonomy.UNKNOWN) if drop_tax else ref.coarse_tax
-    feats[:, SLICE_TAX.start + tax_code] = 1.0
+    feats[:, slice_tax.start + tax_code] = 1.0
 
     # 5. 5-ch length-invariant N/C-terminal positional encodings
-    feats[:, SLICE_POS] = compute_length_invariant_pos_features(seq_len)
+    feats[:, slice_pos] = compute_length_invariant_pos_features(seq_len)
     return feats, label_mask_u16
 
 
@@ -937,7 +959,7 @@ def build_protein_feature_array(
 class PaddedBatch:
     """Contiguous padded batch ready for model forward + fp32 partial-label CRF."""
 
-    features: Tensor  # [B, T_max, 59] float32
+    features: Tensor  # [B, T_max, 59 | 63] float32
     label_masks: Tensor  # [B, T_max] int32
     lengths: Tensor  # [B] int64
     tier_weights: Tensor  # [B] float32
@@ -960,7 +982,7 @@ def collate_protein_batch(
         raise ValueError("Cannot collate an empty batch")
     batch_size = len(refs)
     t_max = max(r.seq_len for r in refs)
-    feat_buf = np.zeros((batch_size, t_max, FEATURE_DIM), dtype=np.float32)
+    feat_buf = np.zeros((batch_size, t_max, corpus.feature_dim), dtype=np.float32)
     mask_buf = np.ones((batch_size, t_max), dtype=np.int32)  # safe dummy pad mask (Inside=1)
     lengths_buf = np.empty(batch_size, dtype=np.int64)
     tier_lut = tier_weights_cfg.as_array()

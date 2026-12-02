@@ -3,19 +3,24 @@
 //! Parity (`pvault_topo_train::features_3d`).
 
 use crate::crf_labels::Span1Based;
-use crate::types::{NO_AFDB_PLDDT_SENTINEL, STRUCT_3D_CHANNELS, SlabSourceKind};
+use crate::types::{
+    NO_AFDB_PLDDT_SENTINEL, STRUCT_3D_CHANNELS_V1, STRUCT_3D_CHANNELS_V2, SlabSourceKind,
+};
 use crate::uniprot_tsv::normalize_accession_stem;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::hse::{
     PerResidue3dQuality, compute_experimental_bfactor_z_scores, compute_hse_up_counts,
 };
-use pvault_3d::membrane_slab::{MembraneSlabClass, MembraneSlabInput, detect_membrane_slab};
-use pvault_3d::nerf::BackboneResidueAtoms;
+use pvault_3d::math::dist_sq;
+use pvault_3d::membrane_slab::{
+    MembraneSlabClass, MembraneSlabInput, MembraneSlabResult, detect_membrane_slab,
+};
+use pvault_3d::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX};
 use pvault_core::biophysics::signal_peptide_cleavage_pos;
 use pvault_core::types::{
-    P3dChainId, PolypeptideSlice, RawRefSeqSegment, RefSegmentTarget, Residue, SecondaryStructure,
-    SeqHash64, StructureSource, canonicalize_polymer_gap_runs, polymer_offset_0based_slice,
-    polymer_sep_slice,
+    P3dChainId, PolymerGapRun, PolypeptideSlice, RawRefSeqSegment, RefSegmentTarget, Residue,
+    SecondaryStructure, SeqHash64, StructureSource, canonicalize_polymer_gap_runs,
+    has_gap_run_at_slice, polymer_offset_0based_slice, polymer_sep_slice,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::format::{CrossTableJoinKey, ResolvedP3dChain};
@@ -24,6 +29,23 @@ use serde::{Deserialize, Serialize};
 
 /// HSE-up normalization denominator (`min(hse_up, 32) / 32.0`).
 pub const HSE_UP_NORM_DENOM: f32 = 32.0;
+
+/// Flanking membrane-interface band width (`15.0 Å`) outside `[-h, +h]` used for von Heijne (1986)
+/// positive-inside `Arg + Lys` canonicalization of `slab_z_signed_norm` (`ch7`).
+pub const POSITIVE_INSIDE_FLANK_BAND_A: f64 = 15.0;
+
+/// Normalized `|z_rel| / h` saturation cap (`2.5`) for `slab_z_abs_norm` (`ch6`).
+const SLAB_Z_ABS_CAP_MULT: f64 = 2.5;
+
+/// `RM-177` slab energy normalization scale (`30.0 kcal/mol`) for `slab_alpha_conf` (`ch8`) and
+/// `slab_beta_conf` (`ch9`).
+const SLAB_ENERGY_CONF_SCALE_KCAL: f64 = 30.0;
+
+/// Minimum structured `DSSP::Sheet` residues required by `RM-177` `detect_beta_omp_slab`.
+pub const MIN_BETA_BARREL_SHEET_AA: usize = 48;
+
+/// Minimum traversing β-strands required by `RM-177` `detect_beta_omp_slab`.
+const MIN_BETA_BARREL_STRANDS: usize = 7;
 
 /// Minimum residue identity (`99%`) required for full-length AFDB 3D input features.
 const MIN_AFDB_3D_FEATURE_ID_PCT: usize = 99;
@@ -56,7 +78,8 @@ impl Default for SlabConfidenceGate {
     }
 }
 
-/// Full-length AFDB 3D input feature block (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`).
+/// Full-length AFDB 6-channel 3D input feature block (`PVTSHD01` / `PVTOPO01` v1 compatible,
+/// `INV-TOPO-NO-NTERM-3D-SHORTCUT-1`).
 #[derive(Clone, Debug)]
 pub struct Afdb3dFeatures {
     /// Flattened `[seq_len * 6]` channels: `[dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col]`.
@@ -65,6 +88,41 @@ pub struct Afdb3dFeatures {
     pub has_3d_col: Vec<bool>,
     /// Mean AFDB pLDDT (`0..=100`).
     pub mean_plddt: u8,
+}
+
+/// Full-length AFDB 10-channel 3D input feature block (`PVTSHD02`, `INV-TOPO-NO-NTERM-3D-SHORTCUT-1`,
+/// `INV-TOPO-PVTSHD02-SLAB-CHANNELS-1`).
+#[derive(Clone, Debug)]
+pub struct Afdb3dFeaturesV2 {
+    /// Flattened `[seq_len * 10]` channels:
+    /// `[dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col,
+    ///   slab_z_abs_norm, slab_z_signed_norm, slab_alpha_conf, slab_beta_conf]`.
+    pub struct_3d: Vec<f32>,
+    /// Per-residue `has_3d_col` flags (`len == seq_len`).
+    pub has_3d_col: Vec<bool>,
+    /// Mean AFDB pLDDT (`0..=100`).
+    pub mean_plddt: u8,
+    /// `RM-177` membrane-slab class evaluated on this full-length AFDB chain.
+    pub slab_class: MembraneSlabClass,
+    /// Canonicalized von Heijne (1986) positive-inside sign (`-1.0` or `+1.0`; `+1.0` on tie/Soluble).
+    pub positive_inside_sign: f32,
+}
+
+impl Afdb3dFeaturesV2 {
+    /// Projects the first 6 channels (`ch0..6`) into a legacy `PVTSHD01` [`Afdb3dFeatures`] block.
+    #[must_use]
+    pub fn to_v1(&self) -> Afdb3dFeatures {
+        let len = self.has_3d_col.len();
+        let mut v1 = Vec::with_capacity(len * STRUCT_3D_CHANNELS_V1);
+        for chunk in self.struct_3d.as_chunks::<STRUCT_3D_CHANNELS_V2>().0 {
+            v1.extend_from_slice(&chunk[..STRUCT_3D_CHANNELS_V1]);
+        }
+        Afdb3dFeatures {
+            struct_3d: v1,
+            has_3d_col: self.has_3d_col.clone(),
+            mean_plddt: self.mean_plddt,
+        }
+    }
 }
 
 /// Projected `RM-177` 3D membrane-slab evaluation on a single commercial-clean `.p3d` chain.
@@ -84,13 +142,17 @@ pub struct ProjectedChainSlab {
     pub slab_observed_count: usize,
     /// Count of aligned target-accession modeled residues (before `sp_cleavage_end0` masking).
     pub modeled_target_residues: usize,
+    /// Fraction of modeled residues inside `|z_rel| <= half_thickness_a` assigned `DSSP::Helix`.
+    pub in_slab_helix_frac: f32,
+    /// Fraction of modeled residues inside `|z_rel| <= half_thickness_a` assigned `DSSP::Sheet`.
+    pub in_slab_sheet_frac: f32,
 }
 
 /// Full 3D evaluation bundle for a single precursor protein across `AFDB` and `PDB100`.
 #[derive(Clone, Debug, Default)]
 pub struct Protein3dEval {
-    /// Strict full-length AFDB 3D input features (`None` when unavailable; NEVER from `PDB100`).
-    pub afdb_features: Option<Afdb3dFeatures>,
+    /// Strict full-length AFDB 10-channel 3D input features (`None` when unavailable; NEVER from `PDB100`).
+    pub afdb_features: Option<Afdb3dFeaturesV2>,
     /// Best verified `PDB100` (`CC0-1.0`) `RM-177` slab evaluation (for audit & `SilverSlab3d`).
     pub pdb_slab: Option<ProjectedChainSlab>,
     /// Best verified `AFDB` (`CC-BY-4.0`) `RM-177` slab evaluation (for audit & `SilverSlab3d`).
@@ -214,8 +276,63 @@ pub fn extract_best_afdb_3d_features<S: VaultStorage>(
     None
 }
 
-/// Evaluates full-length `AFDB` 3D features (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`) and `RM-177` 3D
-/// membrane slabs over both `PDB100` and `AFDB` for a single precursor sequence.
+/// Extracts strictly full-length commercial-clean `AFDB` 10-channel `PVTSHD02` 3D input features
+/// (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`, `INV-TOPO-PVTSHD02-SLAB-CHANNELS-1`, NEVER `PDB100`),
+/// running DSSP, HSE-up, and `RM-177` `detect_membrane_slab` in a single pass.
+#[must_use]
+pub fn extract_best_afdb_3d_features_v2<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
+    accession: &str,
+    entry_name: &str,
+    precursor: &[Residue],
+    seq_hash: SeqHash64,
+) -> Option<Afdb3dFeaturesV2> {
+    let candidates = collect_candidate_p3d_chains(p3d, accession, entry_name, seq_hash);
+    if candidates.is_empty() {
+        return None;
+    }
+    let afdb_cands = rank_afdb_candidates(p3d, &candidates);
+    for &(_, _, _, cid) in afdb_cands.iter().take(4) {
+        let Ok(chain) = p3d.load_chain(cid) else {
+            continue;
+        };
+        if !is_commercial_afdb(chain.source) || chain.span.start().as_usize() > 0 {
+            continue;
+        }
+        let Ok(atoms) = chain.ensemble.state0.reconstruct_full(&chain.residues) else {
+            continue;
+        };
+        if !is_full_length_afdb_eligible(&chain, &atoms, precursor) {
+            continue;
+        }
+        let dssp = compute_dssp_secondary_structure_with_gaps(&atoms, None, &[]);
+        let hse_up = compute_hse_up_counts(&atoms);
+        let raw_slab = detect_membrane_slab(&MembraneSlabInput {
+            atoms: &atoms,
+            residues: &chain.residues,
+            gap_runs: &[],
+            quality: chain.quality_track(),
+            dssp_states: Some(&dssp.states),
+            hse_up: Some(&hse_up),
+        });
+        if let Some(feats) = extract_strict_full_length_afdb_features_v2(&AfdbV2FeatureInputs {
+            chain: &chain,
+            atoms: &atoms,
+            precursor,
+            dssp_states: &dssp.states,
+            hse_up: &hse_up,
+            slab: &raw_slab,
+        }) {
+            return Some(feats);
+        }
+    }
+    None
+}
+
+/// Evaluates full-length `AFDB` 10-channel 3D features (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`,
+/// `INV-TOPO-PVTSHD02-SLAB-CHANNELS-1`) and `RM-177` 3D membrane slabs over both `PDB100` and
+/// `AFDB` for a single precursor sequence, running DSSP/HSE-up/`detect_membrane_slab` at most once
+/// per candidate AFDB chain.
 #[must_use]
 pub fn evaluate_protein_3d<S: VaultStorage>(
     p3d: &StructureVaultReader<S>,
@@ -234,17 +351,29 @@ pub fn evaluate_protein_3d<S: VaultStorage>(
     let soa = view.soa_3d();
     let norm_acc = normalize_accession_stem(accession);
     let afdb_cands = rank_afdb_candidates(p3d, &candidates);
+    let pdb_cands = rank_pdb_candidates(&view, &soa, &candidates, &norm_acc);
 
+    evaluate_afdb_candidates(p3d, &afdb_cands, &norm_acc, precursor, &mut eval);
+    evaluate_pdb_candidates(p3d, &pdb_cands, &norm_acc, precursor, &mut eval);
+    eval
+}
+
+fn rank_pdb_candidates(
+    view: &pvault_storage::p3d::format::P3dPinnedIndexView<'_>,
+    soa: &pvault_core::types::SoaStructure3dView<'_>,
+    candidates: &[P3dChainId],
+    norm_acc: &str,
+) -> Vec<(u16, u16, u8, u32, P3dChainId)> {
     let mut pdb_cands: Vec<(u16, u16, u8, u32, P3dChainId)> = Vec::new();
-    for cid in candidates {
+    for &cid in candidates {
         let c_idx = cid.get() as usize;
-        let Some(_entry) = view.chain_entry(cid) else {
+        if view.chain_entry(cid).is_none() {
             continue;
-        };
+        }
         let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
         if is_commercial_pdb(src) {
             let eff_len =
-                view.effective_target_atom_len(cid, RefSegmentTarget::ExactAccession(&norm_acc));
+                view.effective_target_atom_len(cid, RefSegmentTarget::ExactAccession(norm_acc));
             if eff_len == 0 {
                 continue;
             }
@@ -255,15 +384,22 @@ pub fn evaluate_protein_3d<S: VaultStorage>(
             pdb_cands.push((eff_len, res_key, b_key, cid.get(), cid));
         }
     }
-
-    // Best PDB100: highest target-modeled length, lowest resolution, lowest mean B, lowest chain_id.
     pdb_cands.sort_unstable_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
+    pdb_cands
+}
 
+fn evaluate_afdb_candidates<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
+    afdb_cands: &[(u8, u16, u32, P3dChainId)],
+    norm_acc: &str,
+    precursor: &[Residue],
+    eval: &mut Protein3dEval,
+) {
     for &(_, _, _, cid) in afdb_cands.iter().take(4) {
         let Ok(chain) = p3d.load_chain(cid) else {
             continue;
@@ -274,26 +410,75 @@ pub fn evaluate_protein_3d<S: VaultStorage>(
         let Ok(atoms) = chain.ensemble.state0.reconstruct_full(&chain.residues) else {
             continue;
         };
-        if eval.afdb_features.is_none() {
-            if chain.span.start().as_usize() > 0 {
-                eval.rejected_truncated_afdb = true;
-            } else if let Some(feats) =
-                extract_strict_full_length_afdb_features(&chain, &atoms, precursor)
-            {
-                eval.afdb_features = Some(feats);
-            }
+        let n = atoms.len().min(chain.residues.len());
+        if n == 0 || precursor.is_empty() {
+            continue;
         }
-        if eval.afdb_slab.is_none()
-            && let Some(slab) =
-                evaluate_chain_slab(&chain, &atoms, &norm_acc, precursor, SlabSourceKind::Afdb)
+        let need_feats = eval.afdb_features.is_none();
+        let need_slab = eval.afdb_slab.is_none();
+        if need_feats && chain.span.start().as_usize() > 0 {
+            eval.rejected_truncated_afdb = true;
+        }
+        let full_len_ok = need_feats && is_full_length_afdb_eligible(&chain, &atoms, precursor);
+        let canon_gaps = canonicalize_polymer_gap_runs(&chain.ensemble.state0.gap_runs, n);
+        let atom_to_precursor = if need_slab {
+            build_atom_to_precursor_map(&chain, &canon_gaps, n, norm_acc, precursor)
+        } else {
+            None
+        };
+        if !full_len_ok && atom_to_precursor.is_none() {
+            continue;
+        }
+
+        // Single-pass DSSP + HSE-up + RM-177 detect_membrane_slab reused for BOTH v2 3D features
+        // and SilverSlab3d supervision.
+        let dssp = compute_dssp_secondary_structure_with_gaps(&atoms[..n], None, &canon_gaps);
+        let hse_up = compute_hse_up_counts(&atoms[..n]);
+        let raw_slab = detect_membrane_slab(&MembraneSlabInput {
+            atoms: &atoms[..n],
+            residues: &chain.residues[..n],
+            gap_runs: &canon_gaps,
+            quality: chain.quality_track(),
+            dssp_states: Some(&dssp.states),
+            hse_up: Some(&hse_up),
+        });
+
+        if full_len_ok
+            && let Some(feats) = extract_strict_full_length_afdb_features_v2(&AfdbV2FeatureInputs {
+                chain: &chain,
+                atoms: &atoms,
+                precursor,
+                dssp_states: &dssp.states,
+                hse_up: &hse_up,
+                slab: &raw_slab,
+            })
         {
-            eval.afdb_slab = Some(slab);
+            eval.afdb_features = Some(feats);
+        }
+        if let Some(atom_map) = atom_to_precursor {
+            eval.afdb_slab = Some(project_evaluated_chain_slab(&ChainSlabProjectionInput {
+                chain: &chain,
+                atoms: &atoms[..n],
+                dssp_states: &dssp.states,
+                atom_to_precursor: &atom_map,
+                precursor_len: precursor.len(),
+                source_kind: SlabSourceKind::Afdb,
+                raw_slab: &raw_slab,
+            }));
         }
         if eval.afdb_features.is_some() && eval.afdb_slab.is_some() {
             break;
         }
     }
+}
 
+fn evaluate_pdb_candidates<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
+    pdb_cands: &[(u16, u16, u8, u32, P3dChainId)],
+    norm_acc: &str,
+    precursor: &[Residue],
+    eval: &mut Protein3dEval,
+) {
     for &(_, _, _, _, cid) in pdb_cands.iter().take(6) {
         let Ok(chain) = p3d.load_chain(cid) else {
             continue;
@@ -305,27 +490,25 @@ pub fn evaluate_protein_3d<S: VaultStorage>(
             continue;
         };
         if let Some(slab) =
-            evaluate_chain_slab(&chain, &atoms, &norm_acc, precursor, SlabSourceKind::Pdb100)
+            evaluate_chain_slab(&chain, &atoms, norm_acc, precursor, SlabSourceKind::Pdb100)
         {
             eval.pdb_slab = Some(slab);
             break;
         }
     }
-
-    eval
 }
 
-/// Strictly enforces `INV-TOPO-NO-NTERM-3D-SHORTCUT-1`:
-/// extracts 6 per-residue 3D input channels ONLY from a full-length, gap-free `AFDB` chain with
-/// `span_start == 0`, `atoms.len() == precursor.len()`, and `>= 99%` exact residue identity.
+/// Returns `true` iff `chain` satisfies all `INV-TOPO-NO-NTERM-3D-SHORTCUT-1` full-length
+/// commercial-clean `AFDB` feature eligibility criteria (`span_start == 0`, zero gaps, exact
+/// length match, `>= 99%` exact residue identity).
 #[must_use]
-pub fn extract_strict_full_length_afdb_features(
+pub fn is_full_length_afdb_eligible(
     chain: &ResolvedP3dChain,
     atoms: &[BackboneResidueAtoms],
     precursor: &[Residue],
-) -> Option<Afdb3dFeatures> {
+) -> bool {
     if !is_commercial_afdb(chain.source) {
-        return None;
+        return false;
     }
     let len = precursor.len();
     if len == 0
@@ -334,7 +517,7 @@ pub fn extract_strict_full_length_afdb_features(
         || chain.residues.len() != len
         || atoms.len() != len
     {
-        return None;
+        return false;
     }
     let matches = chain
         .residues
@@ -342,65 +525,541 @@ pub fn extract_strict_full_length_afdb_features(
         .zip(precursor.iter())
         .filter(|&(a, b)| a == b)
         .count();
-    if matches.saturating_mul(100) < len.saturating_mul(MIN_AFDB_3D_FEATURE_ID_PCT) {
-        return None;
+    matches.saturating_mul(100) >= len.saturating_mul(MIN_AFDB_3D_FEATURE_ID_PCT)
+}
+
+/// Returns `true` iff `slab` represents an active membrane slab with strictly finite positive geometry.
+#[inline]
+#[must_use]
+pub fn is_active_finite_slab(slab: &MembraneSlabResult) -> bool {
+    slab.class != MembraneSlabClass::Soluble
+        && slab.half_thickness_a.is_finite()
+        && slab.half_thickness_a > 0.0
+        && slab.z_center_a.is_finite()
+        && slab.slab_energy.is_finite()
+        && slab.normal.iter().all(|v| v.is_finite())
+}
+
+#[inline]
+fn dot3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Computes the canonicalized von Heijne (1986) positive-inside membrane orientation sign
+/// (`-1.0` or `+1.0`) from flanking `Arg + Lys` asymmetry across `[+h, +h + 15 Å]` vs.
+/// `[-h - 15 Å, -h]`.
+///
+/// The returned sign ensures the more `K+R`-positive face maps to `< 0.0` (Inside) and the less
+/// positive face maps to `> 0.0` (Outside), making `signed_sign * z_rel` strictly invariant to
+/// normal sign flips (`normal -> -normal`) whenever `pos_kr != neg_kr`. On exact tie or `Soluble`
+/// / degenerate slab, deterministically returns `+1.0`.
+#[must_use]
+pub fn compute_positive_inside_sign(
+    atoms: &[BackboneResidueAtoms],
+    residues: &[Residue],
+    slab: &MembraneSlabResult,
+) -> f64 {
+    if !is_active_finite_slab(slab) {
+        return 1.0;
+    }
+    let h = f64::from(slab.half_thickness_a);
+    let outer = h + POSITIVE_INSIDE_FLANK_BAND_A;
+    let n = atoms.len().min(residues.len());
+    let mut pos_kr = 0usize;
+    let mut neg_kr = 0usize;
+    for i in 0..n {
+        if !matches!(residues[i], Residue::K | Residue::R) {
+            continue;
+        }
+        let ca = atoms[i].ca;
+        if !(ca[0].is_finite() && ca[1].is_finite() && ca[2].is_finite()) {
+            continue;
+        }
+        let z_rel = dot3_f64(
+            [f64::from(ca[0]), f64::from(ca[1]), f64::from(ca[2])],
+            slab.normal,
+        ) - slab.z_center_a;
+        if !z_rel.is_finite() {
+            continue;
+        }
+        if z_rel >= h && z_rel <= outer {
+            pos_kr += 1;
+        } else if z_rel <= -h && z_rel >= -outer {
+            neg_kr += 1;
+        }
+    }
+    if pos_kr > neg_kr { -1.0 } else { 1.0 }
+}
+
+/// Cohesive input bundle for single-pass [`extract_strict_full_length_afdb_features_v2`].
+#[derive(Copy, Clone, Debug)]
+pub struct AfdbV2FeatureInputs<'a> {
+    pub chain: &'a ResolvedP3dChain,
+    pub atoms: &'a [BackboneResidueAtoms],
+    pub precursor: &'a [Residue],
+    pub dssp_states: &'a [SecondaryStructure],
+    pub hse_up: &'a [u8],
+    pub slab: &'a MembraneSlabResult,
+}
+
+#[derive(Copy, Clone)]
+struct V2SlabProjectionParams {
+    active: bool,
+    normal: [f64; 3],
+    z_center_a: f64,
+    half_thickness_a: f64,
+    signed_sign: f64,
+    ch8_const: f32,
+    ch9_const: f32,
+    slab_class: MembraneSlabClass,
+}
+
+impl V2SlabProjectionParams {
+    fn from_slab(
+        atoms: &[BackboneResidueAtoms],
+        residues: &[Residue],
+        slab: &MembraneSlabResult,
+    ) -> Self {
+        let active = is_active_finite_slab(slab);
+        if !active {
+            return Self {
+                active: false,
+                normal: [0.0; 3],
+                z_center_a: 0.0,
+                half_thickness_a: 1.0,
+                signed_sign: 1.0,
+                ch8_const: 0.0,
+                ch9_const: 0.0,
+                slab_class: MembraneSlabClass::Soluble,
+            };
+        }
+        let signed_sign = compute_positive_inside_sign(atoms, residues, slab);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "tanh of non-negative finite energy/30.0 lies strictly in [0.0, 1.0], fitting cleanly in f32"
+        )]
+        let slab_conf =
+            (f64::from(slab.slab_energy.max(0.0)) / SLAB_ENERGY_CONF_SCALE_KCAL).tanh() as f32;
+        let (ch8_const, ch9_const) = match slab.class {
+            MembraneSlabClass::AlphaTm => (slab_conf, 0.0),
+            MembraneSlabClass::BetaOmp => (0.0, slab_conf),
+            MembraneSlabClass::Soluble => (0.0, 0.0),
+        };
+        Self {
+            active: true,
+            normal: slab.normal,
+            z_center_a: slab.z_center_a,
+            half_thickness_a: f64::from(slab.half_thickness_a),
+            signed_sign,
+            ch8_const,
+            ch9_const,
+            slab_class: slab.class,
+        }
     }
 
-    let dssp = compute_dssp_secondary_structure_with_gaps(atoms, None, &[]);
-    let hse_up = compute_hse_up_counts(atoms);
-    let quality = chain.quality_track();
+    #[inline]
+    fn project_ca(self, ca: [f32; 3]) -> [f32; 4] {
+        if !self.active {
+            return [0.0; 4];
+        }
+        let z_rel = dot3_f64(
+            [f64::from(ca[0]), f64::from(ca[1]), f64::from(ca[2])],
+            self.normal,
+        ) - self.z_center_a;
+        if !z_rel.is_finite() {
+            return [0.0; 4];
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped slab_z_abs_norm in [0.0, 1.0] fits accurately in f32"
+        )]
+        let z_abs = ((z_rel.abs() / self.half_thickness_a).clamp(0.0, SLAB_Z_ABS_CAP_MULT)
+            / SLAB_Z_ABS_CAP_MULT) as f32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "tanh output lies strictly in [-1.0, 1.0], fitting accurately in f32"
+        )]
+        let z_signed = ((self.signed_sign * z_rel) / self.half_thickness_a).tanh() as f32;
+        [z_abs, z_signed, self.ch8_const, self.ch9_const]
+    }
+}
+
+/// Strictly enforces `INV-TOPO-NO-NTERM-3D-SHORTCUT-1` & `INV-TOPO-PVTSHD02-SLAB-CHANNELS-1`:
+/// extracts all 10 per-residue 3D input channels (`ch0..5` + `RM-177` slab geometry `ch6..9`)
+/// ONLY from a full-length, gap-free commercial-clean `AFDB` chain using precomputed DSSP, HSE-up,
+/// and `detect_membrane_slab` outputs.
+#[must_use]
+pub fn extract_strict_full_length_afdb_features_v2(
+    inp: &AfdbV2FeatureInputs<'_>,
+) -> Option<Afdb3dFeaturesV2> {
+    if !is_full_length_afdb_eligible(inp.chain, inp.atoms, inp.precursor) {
+        return None;
+    }
+    let len = inp.precursor.len();
+    let quality = inp.chain.quality_track();
     let plddt_slice = match quality {
         PerResidue3dQuality::PredictedPlddt(q) if q.len() >= len => Some(q),
         _ => None,
     };
+    let slab_params = V2SlabProjectionParams::from_slab(inp.atoms, &inp.chain.residues, inp.slab);
 
-    let mut struct_3d = vec![0.0f32; len * STRUCT_3D_CHANNELS];
+    let mut struct_3d = vec![0.0f32; len * STRUCT_3D_CHANNELS_V2];
     let mut has_3d_col = vec![false; len];
     let mut plddt_sum = 0u64;
     let mut plddt_cnt = 0u64;
 
     for i in 0..len {
-        let ca = atoms[i].ca;
+        let ca = inp.atoms[i].ca;
         if !(ca[0].is_finite() && ca[1].is_finite() && ca[2].is_finite()) {
             continue;
         }
-        let ss = dssp
-            .states
+        let ss = inp
+            .dssp_states
             .get(i)
             .copied()
             .unwrap_or(SecondaryStructure::Loop);
-        let (h, e, c) = match ss {
+        let (dh, de, dc) = match ss {
             SecondaryStructure::Helix => (1.0f32, 0.0f32, 0.0f32),
             SecondaryStructure::Sheet => (0.0f32, 1.0f32, 0.0f32),
             SecondaryStructure::Loop | SecondaryStructure::Turn => (0.0f32, 0.0f32, 1.0f32),
         };
-        let hse_val = f32::from(hse_up.get(i).copied().unwrap_or(0).min(32)) / HSE_UP_NORM_DENOM;
+        let hse_val =
+            f32::from(inp.hse_up.get(i).copied().unwrap_or(0).min(32)) / HSE_UP_NORM_DENOM;
         let raw_plddt = plddt_slice
-            .map_or(chain.mean_plddt.unwrap_or(0), |s| s[i])
+            .map_or(inp.chain.mean_plddt.unwrap_or(0), |s| s[i])
             .min(100);
-        let plddt_norm = f32::from(raw_plddt) / 100.0;
         plddt_sum += u64::from(raw_plddt);
         plddt_cnt += 1;
 
-        let base = i * STRUCT_3D_CHANNELS;
-        struct_3d[base] = h;
-        struct_3d[base + 1] = e;
-        struct_3d[base + 2] = c;
-        struct_3d[base + 3] = hse_val;
-        struct_3d[base + 4] = plddt_norm;
-        struct_3d[base + 5] = 1.0;
+        let [ch6, ch7, ch8, ch9] = slab_params.project_ca(ca);
+        let base = i * STRUCT_3D_CHANNELS_V2;
+        struct_3d[base..base + STRUCT_3D_CHANNELS_V2].copy_from_slice(&[
+            dh,
+            de,
+            dc,
+            hse_val,
+            f32::from(raw_plddt) / 100.0,
+            1.0,
+            ch6,
+            ch7,
+            ch8,
+            ch9,
+        ]);
         has_3d_col[i] = true;
     }
 
     let mean_plddt = plddt_sum.checked_div(plddt_cnt).map_or_else(
-        || chain.mean_plddt.unwrap_or(NO_AFDB_PLDDT_SENTINEL),
+        || inp.chain.mean_plddt.unwrap_or(NO_AFDB_PLDDT_SENTINEL),
         |avg| u8::try_from(avg).unwrap_or(100),
     );
-    Some(Afdb3dFeatures {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "signed_sign is exact -1.0 or +1.0, lossless in f32"
+    )]
+    let positive_inside_sign = slab_params.signed_sign as f32;
+    Some(Afdb3dFeaturesV2 {
         struct_3d,
         has_3d_col,
         mean_plddt,
+        slab_class: slab_params.slab_class,
+        positive_inside_sign,
     })
+}
+
+/// Strictly enforces `INV-TOPO-NO-NTERM-3D-SHORTCUT-1`:
+/// extracts legacy 6 per-residue 3D input channels ONLY from a full-length, gap-free `AFDB` chain
+/// with `span_start == 0`, `atoms.len() == precursor.len()`, and `>= 99%` exact residue identity
+/// (`PVTSHD01` / `PVTOPO01` v1 backwards-compatible API).
+#[must_use]
+pub fn extract_strict_full_length_afdb_features(
+    chain: &ResolvedP3dChain,
+    atoms: &[BackboneResidueAtoms],
+    precursor: &[Residue],
+) -> Option<Afdb3dFeatures> {
+    if !is_full_length_afdb_eligible(chain, atoms, precursor) {
+        return None;
+    }
+    let dssp = compute_dssp_secondary_structure_with_gaps(atoms, None, &[]);
+    let hse_up = compute_hse_up_counts(atoms);
+    let soluble_slab = MembraneSlabResult::soluble();
+    extract_strict_full_length_afdb_features_v2(&AfdbV2FeatureInputs {
+        chain,
+        atoms,
+        precursor,
+        dssp_states: &dssp.states,
+        hse_up: &hse_up,
+        slab: &soluble_slab,
+    })
+    .map(|v2| v2.to_v1())
+}
+
+/// Exact zero-FN Stage C β-barrel geometric prefilter mirroring
+/// `pvault_3d::membrane_slab::has_possible_beta_barrel_strands`: returns `true` iff the chain has
+/// `>= 48` structured `DSSP::Sheet` residues AND at least `7` polymer-continuous 1-aa-bulge-bridged
+/// β-strands (`>= 5 aa`) with 3D AABB diagonal `>= 11.0 Å`.
+#[must_use]
+pub fn has_possible_beta_barrel_strands_for_atoms(
+    atoms: &[BackboneResidueAtoms],
+    quality: PerResidue3dQuality<'_>,
+    dssp_states: &[SecondaryStructure],
+    canon_gaps: &[PolymerGapRun],
+) -> bool {
+    const MIN_DIAG_SQ: f64 = 11.0 * 11.0 - 0.1;
+    let n = atoms.len().min(dssp_states.len());
+    if n < MIN_BETA_BARREL_SHEET_AA {
+        return false;
+    }
+    let exp_z = match quality {
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            Some(compute_experimental_bfactor_z_scores(qs, n))
+        }
+        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+    };
+    let mut valid_mask = vec![false; n];
+    let mut sheet_count = 0usize;
+    for i in 0..n {
+        let ca = atoms[i].ca;
+        if ca[0].is_finite()
+            && ca[1].is_finite()
+            && ca[2].is_finite()
+            && quality.is_globular_structured_at(exp_z.as_deref(), i)
+        {
+            valid_mask[i] = true;
+            if dssp_states[i] == SecondaryStructure::Sheet {
+                sheet_count += 1;
+            }
+        }
+    }
+    if sheet_count < MIN_BETA_BARREL_SHEET_AA {
+        return false;
+    }
+    let cont_prev: Vec<bool> = (0..n)
+        .map(|i| {
+            if i == 0 || has_gap_run_at_slice(canon_gaps, i) {
+                return false;
+            }
+            let prev = &atoms[i - 1];
+            let curr = &atoms[i];
+            prev.c[0].is_finite()
+                && prev.c[1].is_finite()
+                && prev.c[2].is_finite()
+                && curr.n[0].is_finite()
+                && curr.n[1].is_finite()
+                && curr.n[2].is_finite()
+                && dist_sq(prev.c, curr.n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX
+        })
+        .collect();
+
+    let mut long_strands = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if !valid_mask[i] || dssp_states[i] != SecondaryStructure::Sheet {
+            i += 1;
+            continue;
+        }
+        let s0 = i;
+        let mut e0 = i + 1;
+        i += 1;
+        while i < n {
+            if valid_mask[i] && dssp_states[i] == SecondaryStructure::Sheet && cont_prev[i] {
+                e0 = i + 1;
+                i += 1;
+            } else if i + 1 < n
+                && valid_mask[i]
+                && valid_mask[i + 1]
+                && dssp_states[i] != SecondaryStructure::Helix
+                && dssp_states[i + 1] == SecondaryStructure::Sheet
+                && cont_prev[i]
+                && cont_prev[i + 1]
+            {
+                e0 = i + 2;
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        if e0 - s0 < 5 {
+            continue;
+        }
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        for atom in &atoms[s0..e0] {
+            for d in 0..3 {
+                let v = f64::from(atom.ca[d]);
+                bmin[d] = bmin[d].min(v);
+                bmax[d] = bmax[d].max(v);
+            }
+        }
+        let dx = bmax[0] - bmin[0];
+        let dy = bmax[1] - bmin[1];
+        let dz = bmax[2] - bmin[2];
+        if dx * dx + dy * dy + dz * dz >= MIN_DIAG_SQ {
+            long_strands += 1;
+            if long_strands >= MIN_BETA_BARREL_STRANDS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Minimum slab energy (`kcal/mol`) required for unannotated genome-wide `BetaOmp` mining.
+pub const STRICT_UNANNOTATED_BETA_MIN_ENERGY: f32 = 35.0;
+/// Minimum traversing β-strands required for unannotated genome-wide `BetaOmp` mining.
+pub const STRICT_UNANNOTATED_BETA_MIN_SPANS: usize = 8;
+/// Maximum in-slab (`|z_rel| <= h`) `DSSP::Helix` fraction allowed for unannotated `BetaOmp`
+/// mining (rejects soluble αββα PT-barrels like `FolE2`/`MptA`/ABBA prenyltransferases and
+/// curved-sheet α+β enzymes like `TruA`/`TruD`/`G6PD` while admitting multi-domain `BamA`/`LptD`
+/// whose α-helical POTRA/soluble domains sit outside `|z_rel| > h`).
+pub const STRICT_UNANNOTATED_BETA_MAX_IN_SLAB_HELIX: f32 = 0.12;
+/// Minimum in-slab (`|z_rel| <= h`) `DSSP::Sheet` fraction required for unannotated `BetaOmp`.
+pub const STRICT_UNANNOTATED_BETA_MIN_IN_SLAB_SHEET: f32 = 0.45;
+
+/// Computes `(in_slab_helix_frac, in_slab_sheet_frac)` over finite modeled residues inside the
+/// axial lipid slab zone `|dot(ca, normal) - z_center_a| <= half_thickness_a`.
+///
+/// Fail-closed returns `(1.0, 0.0)` when the slab is `Soluble`, non-finite, or contains zero
+/// modeled residues.
+#[must_use]
+pub fn compute_in_slab_ss_fractions(
+    atoms: &[BackboneResidueAtoms],
+    dssp_states: &[SecondaryStructure],
+    slab: &MembraneSlabResult,
+) -> (f32, f32) {
+    if !is_active_finite_slab(slab) {
+        return (1.0, 0.0);
+    }
+    let n = atoms.len().min(dssp_states.len());
+    let h = f64::from(slab.half_thickness_a);
+    let mut total = 0u32;
+    let mut helix = 0u32;
+    let mut sheet = 0u32;
+    for i in 0..n {
+        let ca = atoms[i].ca;
+        if !(ca[0].is_finite() && ca[1].is_finite() && ca[2].is_finite()) {
+            continue;
+        }
+        let z_rel = dot3_f64(
+            [f64::from(ca[0]), f64::from(ca[1]), f64::from(ca[2])],
+            slab.normal,
+        ) - slab.z_center_a;
+        if z_rel.is_finite() && z_rel.abs() <= h {
+            total += 1;
+            match dssp_states[i] {
+                SecondaryStructure::Helix => helix += 1,
+                SecondaryStructure::Sheet => sheet += 1,
+                SecondaryStructure::Loop | SecondaryStructure::Turn => {}
+            }
+        }
+    }
+    if total == 0 {
+        return (1.0, 0.0);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "residue counts in a single protein chain (<= 65535) fit exactly in f32 mantissa"
+    )]
+    let denom = total as f32;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "residue counts in a single protein chain (<= 65535) fit exactly in f32 mantissa"
+    )]
+    ((helix as f32) / denom, (sheet as f32) / denom)
+}
+
+/// High-specificity biophysical gate for unannotated `BetaOmp` mining (`structures.p3d` direct
+/// scan and unannotated bacterial Swiss-Prot rows without OM keywords/CC).
+#[inline]
+#[must_use]
+pub fn passes_strict_unannotated_beta_barrel_gate(proj: &ProjectedChainSlab) -> bool {
+    proj.class == MembraneSlabClass::BetaOmp
+        && proj.slab_energy.is_finite()
+        && proj.slab_energy >= STRICT_UNANNOTATED_BETA_MIN_ENERGY
+        && proj.spans.len() >= STRICT_UNANNOTATED_BETA_MIN_SPANS
+        && proj.in_slab_helix_frac <= STRICT_UNANNOTATED_BETA_MAX_IN_SLAB_HELIX
+        && proj.in_slab_sheet_frac >= STRICT_UNANNOTATED_BETA_MIN_IN_SLAB_SHEET
+}
+
+/// Cohesive input descriptor for projecting a pre-evaluated [`MembraneSlabResult`] onto precursor
+/// coordinates without re-running `detect_membrane_slab`.
+#[derive(Copy, Clone, Debug)]
+pub struct ChainSlabProjectionInput<'a> {
+    pub chain: &'a ResolvedP3dChain,
+    pub atoms: &'a [BackboneResidueAtoms],
+    pub dssp_states: &'a [SecondaryStructure],
+    pub atom_to_precursor: &'a [Option<(usize, usize)>],
+    pub precursor_len: usize,
+    pub source_kind: SlabSourceKind,
+    pub raw_slab: &'a MembraneSlabResult,
+}
+
+/// Projects a pre-evaluated [`MembraneSlabResult`] onto full-length precursor spans and
+/// `slab_observed` observability masks (`ExactAccession` chimeric-safe).
+#[must_use]
+pub fn project_evaluated_chain_slab(inp: &ChainSlabProjectionInput<'_>) -> ProjectedChainSlab {
+    let n = inp.atoms.len().min(inp.chain.residues.len());
+    let quality = inp.chain.quality_track();
+    let exp_z = match quality {
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            Some(compute_experimental_bfactor_z_scores(qs, n))
+        }
+        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+    };
+    let sp_cleavage_end0 = if inp.raw_slab.class == MembraneSlabClass::BetaOmp {
+        0usize
+    } else {
+        signal_peptide_cleavage_pos(PolypeptideSlice::full_length(&inp.chain.residues[..n]))
+            .map_or(0usize, |p| usize::from(p).min(n))
+    };
+
+    let mut slab_observed = vec![false; inp.precursor_len];
+    let mut modeled_target_residues = 0usize;
+    for (a_idx, &mapped_opt) in inp.atom_to_precursor.iter().enumerate() {
+        let Some((pos0, _seg_id)) = mapped_opt else {
+            continue;
+        };
+        modeled_target_residues += 1;
+        let ca = inp.atoms[a_idx].ca;
+        let finite = ca[0].is_finite() && ca[1].is_finite() && ca[2].is_finite();
+        let structured = finite && quality.is_globular_structured_at(exp_z.as_deref(), a_idx);
+        if structured && a_idx >= sp_cleavage_end0 {
+            slab_observed[pos0] = true;
+        }
+    }
+    let slab_observed_count = slab_observed.iter().filter(|&&v| v).count();
+    let spans = project_target_spans_without_seams(&inp.raw_slab.spans, inp.atom_to_precursor, n);
+
+    let effective_class = if inp.raw_slab.class != MembraneSlabClass::Soluble && spans.is_empty() {
+        MembraneSlabClass::Soluble
+    } else {
+        inp.raw_slab.class
+    };
+
+    let (in_slab_helix_frac, in_slab_sheet_frac) =
+        compute_in_slab_ss_fractions(inp.atoms, inp.dssp_states, inp.raw_slab);
+
+    ProjectedChainSlab {
+        chain_id: inp.chain.chain_id,
+        source: inp.source_kind,
+        class: effective_class,
+        slab_energy: if inp.raw_slab.slab_energy.is_finite() {
+            inp.raw_slab.slab_energy
+        } else {
+            0.0
+        },
+        half_thickness_a: if inp.raw_slab.half_thickness_a.is_finite() {
+            inp.raw_slab.half_thickness_a
+        } else {
+            0.0
+        },
+        mean_plddt: inp.chain.mean_plddt,
+        spans,
+        slab_observed,
+        slab_observed_count,
+        modeled_target_residues,
+        in_slab_helix_frac,
+        in_slab_sheet_frac,
+    }
 }
 
 /// Evaluates `pvault-3d::membrane_slab::detect_membrane_slab` on a commercial-clean `.p3d` chain
@@ -433,66 +1092,15 @@ pub fn evaluate_chain_slab(
         hse_up: Some(&hse_up),
     });
 
-    // Compute exact `detect_membrane_slab` structured mask (`is_finite_xyz && is_globular_structured_at`).
-    let exp_z = match quality {
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-            Some(compute_experimental_bfactor_z_scores(qs, n))
-        }
-        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
-    // Exact Branch A `sp_cleavage_end0` parity with `detect_membrane_slab` on both AFDB and PDB100.
-    let sp_cleavage_end0 = if raw.class == MembraneSlabClass::BetaOmp {
-        0usize
-    } else {
-        signal_peptide_cleavage_pos(PolypeptideSlice::full_length(&chain.residues[..n]))
-            .map_or(0usize, |p| usize::from(p).min(n))
-    };
-
-    let mut slab_observed = vec![false; precursor.len()];
-    let mut modeled_target_residues = 0usize;
-    for (a_idx, &mapped_opt) in atom_to_precursor.iter().enumerate() {
-        let Some((pos0, _seg_id)) = mapped_opt else {
-            continue;
-        };
-        modeled_target_residues += 1;
-        let ca = atoms[a_idx].ca;
-        let finite = ca[0].is_finite() && ca[1].is_finite() && ca[2].is_finite();
-        let structured = finite && quality.is_globular_structured_at(exp_z.as_deref(), a_idx);
-        if structured && a_idx >= sp_cleavage_end0 {
-            slab_observed[pos0] = true;
-        }
-    }
-    let slab_observed_count = slab_observed.iter().filter(|&&v| v).count();
-
-    let spans = project_target_spans_without_seams(&raw.spans, &atom_to_precursor, n);
-
-    // Guard against chimeric soluble fusion partners yielding 0 surviving target-mapped spans.
-    let effective_class = if raw.class != MembraneSlabClass::Soluble && spans.is_empty() {
-        MembraneSlabClass::Soluble
-    } else {
-        raw.class
-    };
-
-    Some(ProjectedChainSlab {
-        chain_id: chain.chain_id,
-        source: source_kind,
-        class: effective_class,
-        slab_energy: if raw.slab_energy.is_finite() {
-            raw.slab_energy
-        } else {
-            0.0
-        },
-        half_thickness_a: if raw.half_thickness_a.is_finite() {
-            raw.half_thickness_a
-        } else {
-            0.0
-        },
-        mean_plddt: chain.mean_plddt,
-        spans,
-        slab_observed,
-        slab_observed_count,
-        modeled_target_residues,
-    })
+    Some(project_evaluated_chain_slab(&ChainSlabProjectionInput {
+        chain,
+        atoms: &atoms[..n],
+        dssp_states: &dssp.states,
+        atom_to_precursor: &atom_to_precursor,
+        precursor_len: precursor.len(),
+        source_kind,
+        raw_slab: &raw,
+    }))
 }
 
 fn project_target_spans_without_seams(
@@ -546,7 +1154,7 @@ fn project_target_spans_without_seams(
 /// Maps each 0-based model atom `a_idx in 0..n` to `Option<(precursor_pos0, segment_ordinal)>`,
 /// strictly enforcing `RefSegmentTarget::ExactAccession(norm_acc)` on chimeric chains and verifying
 /// `>= 90%` aligned residue identity against `precursor`.
-fn build_atom_to_precursor_map(
+pub(crate) fn build_atom_to_precursor_map(
     chain: &ResolvedP3dChain,
     canon_gaps: &[pvault_core::types::PolymerGapRun],
     n: usize,
