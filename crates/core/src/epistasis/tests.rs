@@ -4905,6 +4905,7 @@ fn a3_negative_and_neutral_ddg_bit_identical_to_symmetric_blend() {
     ];
     for site in sites {
         for &cons in &[0.0_f32, 0.5, 0.95] {
+            let base = scale.site_fusion_baseline(site, cons);
             let (sym_msa, sym_w) = scale.site_fusion_coeffs(site, cons);
             for &ddg in &[-5.0_f32, -1.25, -1e-6, 0.0] {
                 for &msa_indep in &[-4.0_f32, 0.0, 2.5] {
@@ -4917,7 +4918,7 @@ fn a3_negative_and_neutral_ddg_bit_identical_to_symmetric_blend() {
                         let (ci, ce) =
                             scale.combine_single_site(msa_indep, msa_epi, Some(ddg), site, cons);
                         let expected_i = sym_msa * msa_indep + sym_w * (scale.alpha * ddg);
-                        let expected_e = sym_msa * msa_epi;
+                        let expected_e = base.msa_eff_epi() * msa_epi;
                         assert_eq!(ci.to_bits(), expected_i.to_bits());
                         assert_eq!(ce.to_bits(), expected_e.to_bits());
                     }
@@ -6983,4 +6984,454 @@ fn tier1_oxidizing_dms_redox_cys_warning_and_metal_site_token() {
         site_str.contains("metal"),
         "Expected 'metal' token in site context, got {site_str:?}"
     );
+}
+
+#[test]
+fn ki08_unmodeled_idr_rsalor_continuity_and_conservation_protection() {
+    let deep_msa = MsaFusionContext::new_sanitized(350.0, 1.0);
+    let scale = build_a3_test_scale(350.0, 1.0, 1.25);
+
+    // 1. Exact C^0 boundary equivalence between PredictedPlddt(0) + hse_up=0 and unmodeled baseline.
+    for cons in [0.0_f32, 0.25, 0.5, 0.85, 1.0, f32::NAN, -0.5] {
+        let b_unmod = scale.unmodeled_site_fusion_baseline(cons);
+        let b_lim =
+            scale.site_fusion_baseline(Some(SiteFusionReliability::UNMODELED_DISORDERED), cons);
+        assert_eq!(b_unmod, b_lim);
+        assert_eq!(b_unmod.w_mpnn, 0.0);
+        assert_eq!(b_unmod.epi_fold_conf, 0.0);
+        assert_eq!(b_unmod.msa_eff_epi(), 0.0);
+        assert_eq!(b_unmod.msa_eff.to_bits(), b_unmod.rsalor_rho.to_bits());
+    }
+    // Variable unmodeled IDR attenuates to 0.25x, while conserved IDR SLiM retains conservation protection.
+    let rho_var = scale.unmodeled_site_fusion_baseline(0.0).msa_eff;
+    let rho_mid = scale.unmodeled_site_fusion_baseline(0.5).msa_eff;
+    let rho_slim = scale.unmodeled_site_fusion_baseline(1.0).msa_eff;
+    assert!(
+        (rho_var - 0.25).abs() < 1e-6,
+        "Variable IDR must attenuate to 0.25, got {rho_var}"
+    );
+    assert!(rho_var < rho_mid && rho_mid < rho_slim && rho_slim <= 1.0);
+
+    // 2. PredictedPlddt(0..=100) is strictly monotone in pLDDT for both rsalor_msa_scale and
+    //    epi_fold_confidence; low-pLDDT spaghetti cannot fabricate hydrophobic core burial.
+    let mut prev_rho = -1.0_f32;
+    let mut prev_epi = -1.0_f32;
+    for plddt in [0u8, 35, 50, 70, 90, 100] {
+        let s = SiteFusionReliability {
+            hse_up: 8,
+            confidence: SiteStructuralConfidence::PredictedPlddt(plddt),
+            membrane: SiteMembraneContext::SOLUBLE,
+            circular_variance: OptionalUnitQ8::NONE,
+            patch_conservation: OptionalUnitQ8::NONE,
+        };
+        let rho = s.rsalor_msa_scale(deep_msa, 0.0);
+        let epi = s.epi_fold_confidence();
+        assert!(rho > prev_rho && epi > prev_epi);
+        prev_rho = rho;
+        prev_epi = epi;
+    }
+    let af_spaghetti = SiteFusionReliability {
+        hse_up: 6,
+        confidence: SiteStructuralConfidence::PredictedPlddt(35),
+        ..SiteFusionReliability::NEUTRAL
+    };
+    let exp_buried = SiteFusionReliability {
+        hse_up: 6,
+        confidence: SiteStructuralConfidence::ExperimentalOrdered,
+        ..SiteFusionReliability::NEUTRAL
+    };
+    assert!(
+        af_spaghetti.rsalor_msa_scale(deep_msa, 0.0) < 0.30
+            && exp_buried.rsalor_msa_scale(deep_msa, 0.0) > 0.70
+    );
+    assert_eq!(exp_buried.epi_fold_confidence(), 1.0);
+
+    // 3. Unannotated PredictedPlddt(255) sentinel fails closed to 1.0 on both rsalor and epi_fold_conf.
+    let sentinel = SiteFusionReliability {
+        confidence: SiteStructuralConfidence::PredictedPlddt(255),
+        ..exp_buried
+    };
+    assert_eq!(sentinel.rsalor_msa_scale(deep_msa, 0.0), 1.0);
+    assert_eq!(sentinel.epi_fold_confidence(), 1.0);
+    assert_eq!(sentinel.confidence.confidence_factor(), 0.0);
+
+    // 4. Dimensional consistency of MpnnEnsembleScale::compute_from_input on PredictedPlddt:
+    //    lowering pLDDT on an epistatic-heavy table scales sigma_msa down proportionally with epi_fold_conf.
+    let fx = build_a3_parity_fixture(12);
+    let rel_high: Vec<SiteFusionReliability> = (0..12)
+        .map(|_| SiteFusionReliability {
+            hse_up: 10,
+            confidence: SiteStructuralConfidence::PredictedPlddt(95),
+            ..SiteFusionReliability::NEUTRAL
+        })
+        .collect();
+    let rel_mid: Vec<SiteFusionReliability> = (0..12)
+        .map(|_| SiteFusionReliability {
+            hse_up: 10,
+            confidence: SiteStructuralConfidence::PredictedPlddt(70),
+            ..SiteFusionReliability::NEUTRAL
+        })
+        .collect();
+    let sc_high = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &fx.table,
+        ref_residues: &fx.centroid,
+        ref_to_col: &fx.mapping,
+        ref_to_mpnn_atom: &fx.mapping,
+        mpnn_ddg_nats: &fx.mpnn,
+        atom_reliability: Some(&rel_high),
+    })
+    .expect("high plddt scale");
+    let sc_mid = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &fx.table,
+        ref_residues: &fx.centroid,
+        ref_to_col: &fx.mapping,
+        ref_to_mpnn_atom: &fx.mapping,
+        mpnn_ddg_nats: &fx.mpnn,
+        atom_reliability: Some(&rel_mid),
+    })
+    .expect("mid plddt scale");
+    assert!(sc_mid.sigma_msa.is_finite() && sc_high.sigma_msa.is_finite());
+    assert!(
+        sc_mid.sigma_msa < sc_high.sigma_msa,
+        "Lower pLDDT must reduce calibrated sigma_msa via epi_fold_conf + beta_rsalor: mid={} high={}",
+        sc_mid.sigma_msa,
+        sc_high.sigma_msa
+    );
+}
+
+#[test]
+fn ki08_contact3d_gated_zeros_unmodeled_col_epistasis_preserves_folded_partial_and_apc() {
+    let fx = build_a3_parity_fixture(12);
+    let mut base_table = fx.table.clone();
+    base_table.fitness_model = EpistaticFitnessModel::GemmeTraceAndMinDist;
+    for (c, &wt) in base_table.centroid_residues.iter().enumerate() {
+        for a in 0..20 {
+            if a != wt.as_usize() {
+                base_table.dms_delta_e_epistatic[c][a] = -2.4;
+                base_table.dms_delta_e[c][a] = -1.2 + -2.4;
+            }
+        }
+    }
+    let w_epi_apc = estimate_table_gemme_w_epi(&base_table);
+    assert!(w_epi_apc > 0.1);
+
+    // 1. ApcBackgroundCorrected (no 3D structure): all columns keep raw epistasis untouched.
+    assert!(!base_table.is_col_epistasis_contact3d_gated_out(0));
+    let (ind_apc, epi_apc) = base_table.site_delta_e_parts(0, Residue::W);
+    assert!((ind_apc - (-1.2)).abs() < 1e-6 && (epi_apc - (-2.4)).abs() < 1e-6);
+
+    // 2. Majority-covered (>= 50%) Contact3dGated: cols 4..12 modeled & contacting (8/12 = 66.7%),
+    //    cols 0..4 unmodeled IDR (None coords -> degree 0).
+    let mut coords_maj: Vec<Option<[f32; 3]>> = vec![None; 12];
+    for (i, slot) in coords_maj.iter_mut().enumerate().skip(4) {
+        *slot = Some([((i - 4) as f32) * 1.5, 0.0, 0.0]);
+    }
+    let csr_maj = HoistedColumn3dContacts::from_ca_coords(&coords_maj, 12.0);
+    assert!(!csr_maj.has_contacts(0));
+    assert!(csr_maj.has_contacts(4));
+    assert_eq!(csr_maj.count_contacting_cols(12), 8);
+
+    let gated_maj = base_table.clone().with_contacts_3d(Some(csr_maj.clone()));
+    assert!(gated_maj.is_col_epistasis_contact3d_gated_out(0));
+    assert!(!gated_maj.is_col_epistasis_contact3d_gated_out(4));
+    let (ind_idr, epi_idr) = gated_maj.site_delta_e_parts(0, Residue::W);
+    assert!(
+        (ind_idr - (-1.2)).abs() < 1e-6,
+        "indep must not be artificially renormalized: {ind_idr}"
+    );
+    assert_eq!(
+        epi_idr, 0.0,
+        "unmodeled IDR col must emit 0.0 epi under majority Contact3dGated"
+    );
+    let (ind_fold, epi_fold) = gated_maj.site_delta_e_parts(4, Residue::W);
+    assert!((ind_fold - (-1.2)).abs() < 1e-6 && (epi_fold - (-2.4)).abs() < 1e-6);
+
+    // CRIT-06 global w_epi recovery is 0.0 ULP invariant to 3D contact coverage.
+    assert_eq!(
+        estimate_table_gemme_w_epi(&gated_maj).to_bits(),
+        w_epi_apc.to_bits()
+    );
+
+    // Rescue landscape aligns with site_delta_e_parts on gated-out columns.
+    let rescue =
+        gated_maj.evaluate_all_column_epistasis_for_construct(&gated_maj.centroid_residues);
+    assert!((rescue[0][Residue::W.as_usize()] - (-1.2)).abs() < 1e-5);
+    assert!((rescue[4][Residue::W.as_usize()] - (-3.6)).abs() < 1e-5);
+
+    // PVEP v7 round-trip preserves derived majority-covered state bit-identically.
+    let wire = gated_maj.encode_wire_bytes();
+    let decoded = HoistedClusterEpistasisTable::decode_wire_bytes(&wire).expect("decode PVEP v7");
+    assert_eq!(decoded, gated_maj);
+    assert!(decoded.is_col_epistasis_contact3d_gated_out(0));
+    assert!(!decoded.is_col_epistasis_contact3d_gated_out(4));
+
+    // Direct-mutation + clear_apc_background / ensure_apc_background_computed protocol
+    // (VaultService::apply_3d_contact_gating_or_fallback) synchronizes identically to with_contacts_3d.
+    let mut direct_mut = base_table.clone();
+    direct_mut.gating_mode = EpistasisGatingMode::Contact3dGated;
+    direct_mut.contacts_3d = Some(csr_maj);
+    direct_mut.clear_apc_background();
+    assert!(direct_mut.is_col_epistasis_contact3d_gated_out(0));
+    direct_mut.ensure_apc_background_computed();
+    assert!(direct_mut.is_col_epistasis_contact3d_gated_out(0));
+    assert!(!direct_mut.is_col_epistasis_contact3d_gated_out(4));
+
+    // 3. Minority (< 50%) partial-PDB fragment (5 coords -> 4 contacting cols at sep>=3, 4/12 = 33.3%):
+    //    uncrystallized folded domains stay ungated!
+    let mut coords_min: Vec<Option<[f32; 3]>> = vec![None; 12];
+    for (i, slot) in coords_min.iter_mut().enumerate().take(5) {
+        *slot = Some([(i as f32) * 1.5, 0.0, 0.0]);
+    }
+    let csr_min = HoistedColumn3dContacts::from_ca_coords(&coords_min, 12.0);
+    assert_eq!(csr_min.count_contacting_cols(12), 4);
+    let gated_min = base_table.clone().with_contacts_3d(Some(csr_min));
+    assert!(!gated_min.is_col_epistasis_contact3d_gated_out(8));
+    assert_eq!(
+        gated_min.site_delta_e_parts(8, Residue::W),
+        base_table.site_delta_e_parts(8, Residue::W)
+    );
+
+    // 4. Degenerate c_len == 0 fails closed to contact_3d_majority_covered == false.
+    let empty_table = HoistedClusterEpistasisTable::from_input(HoistedEpistasisBuildInput {
+        centroid_residues: Vec::new(),
+        sampled_rows: 0,
+        effective_neff: 0.0,
+        col_residue_masks: Vec::new(),
+        dms_delta_e: Vec::new(),
+        ultraconserved_flags: Vec::new(),
+        dominant_residues: Vec::new(),
+        epistasis_report: ColumnEpistasisReport {
+            cluster_id: ClusterId::new(1).expect("cid"),
+            evaluated_seqs: 0,
+            active_columns: 0,
+            coordinate_frame: EpistasisCoordinateFrame::Centroid,
+            top_couplings: Vec::new(),
+        },
+        apc_init: ApcMiInitMode::DeferUntilGatingResolved,
+    });
+    assert!(!empty_table.is_col_epistasis_contact3d_gated_out(0));
+}
+
+fn assert_ki08_five_way_parity_site(
+    table: &HoistedClusterEpistasisTable,
+    fx: &A3ParityFixture,
+    batch_ctx: BatchMpnnContext<'_>,
+    parent_wt: &[Residue],
+    label: &str,
+    pos0: usize,
+) {
+    let col_to_atom = batch_ctx.col_to_mpnn_atom;
+    let scale = batch_ctx.scale;
+    let wt_ctx = table.prepare_wt_epistasis_context(parent_wt);
+    let alt = Residue::W;
+    let pos1 = u16::try_from(pos0 + 1).expect("pos1");
+    let mut cand = parent_wt.to_vec();
+    cand[pos0] = alt;
+    let (mi, me) = table.site_delta_e_parts(pos0, alt);
+    let (wi, we) = table.site_delta_e_parts(pos0, parent_wt[pos0]);
+    let ddg_opt = col_to_atom[pos0]
+        .map(|a| fx.mpnn[a][alt.as_usize()] - fx.mpnn[a][parent_wt[pos0].as_usize()]);
+    let rel_opt = col_to_atom[pos0].map(|a| fx.rel[a]);
+    let (c_i, c_e) = scale.combine_single_site(
+        mi - wi,
+        me - we,
+        ddg_opt,
+        rel_opt,
+        table.column_conservation(pos0),
+    );
+    let expected = c_i + c_e;
+
+    let (wt_i, wt_e, _) = scale.combine_wt_delta_mutations(
+        &WtDeltaMpnnInput {
+            table,
+            wt_ctx: &wt_ctx,
+            wt_residues: parent_wt,
+            ref_to_mpnn_atom: col_to_atom,
+            mpnn_ddg_nats: &fx.mpnn,
+            atom_reliability: Some(&fx.rel),
+        },
+        &[(pos0, alt)],
+    );
+    let msa_sum = table.evaluate_construct_relative_to_parent_glocal(&cand, parent_wt);
+    let fit_ens = apply_msa_plus_mpnn_to_construct_fitness(&MsaMpnnConstructInput {
+        table,
+        scale,
+        msa_summary: &msa_sum,
+        query_residues: &cand,
+        ref_residues: parent_wt,
+        ref_to_col: &fx.mapping,
+        ref_to_mpnn_atom: col_to_atom,
+        mpnn_ddg_nats: &fx.mpnn,
+        atom_reliability: Some(&fx.rel),
+        site_safety: EpistasisSiteSafetyContext::default(),
+    });
+    let batch_res = table
+        .evaluate_construct_batch_with_options(
+            &[
+                parent_wt.iter().map(|r| r.to_char()).collect(),
+                cand.iter().map(|r| r.to_char()).collect(),
+            ],
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::ForcedVariantParent(parent_wt),
+                mpnn_context: Some(batch_ctx),
+                ..BatchEvalOptions::default()
+            },
+        )
+        .expect("batch");
+    let wt_row = batch_res
+        .entries
+        .iter()
+        .find(|e| e.construct_idx == 0)
+        .expect("wt");
+    let cand_row = batch_res
+        .entries
+        .iter()
+        .find(|e| e.construct_idx == 1)
+        .expect("cand");
+    assert_eq!(
+        wt_row.composite_score,
+        Some(0.0),
+        "[{label}] WT must score 0.0"
+    );
+    assert_eq!(wt_row.epistatic_penalty, Some(0.0));
+    if col_to_atom[pos0].is_none() {
+        assert_eq!(cand_row.epistatic_penalty, Some(0.0));
+        assert_eq!(cand_row.mpnn_3d_delta_e, None);
+    }
+
+    let dms = table
+        .scan_windowed_dms_with_options(Some(parent_wt), pos1, pos1, 20, None, Some(batch_ctx))
+        .expect("dms");
+    let dms_score = dms
+        .top_single_mutants
+        .iter()
+        .find(|e| e.mut_aa == 'W')
+        .expect("W dms")
+        .composite_score;
+    for (surf, got) in [
+        ("wt_delta", wt_i + wt_e),
+        ("construct", fit_ens.delta_e_total),
+        ("batch", cand_row.composite_score.expect("comp")),
+        ("dms", dms_score),
+    ] {
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "[{label} pos={pos0} {surf}] got={got} expected={expected}"
+        );
+    }
+}
+
+fn assert_ki08_coupled_double_plddt_attenuation(
+    table: &HoistedClusterEpistasisTable,
+    centroid: &[Residue],
+    batch_ctx: BatchMpnnContext<'_>,
+) {
+    let mut table_dbl = table.clone();
+    table_dbl.col_residue_masks =
+        build_coupled_pair_masks_64(centroid, 4, Residue::W, 10, Residue::F);
+    table_dbl.sampled_rows = 64;
+    table_dbl.effective_neff = 128.0;
+    let rel_low: Vec<SiteFusionReliability> = (0..12)
+        .map(|_| SiteFusionReliability {
+            hse_up: 8,
+            confidence: SiteStructuralConfidence::PredictedPlddt(35),
+            ..SiteFusionReliability::NEUTRAL
+        })
+        .collect();
+    let rel_exp: Vec<SiteFusionReliability> = (0..12)
+        .map(|_| SiteFusionReliability {
+            hse_up: 8,
+            confidence: SiteStructuralConfidence::ExperimentalOrdered,
+            ..SiteFusionReliability::NEUTRAL
+        })
+        .collect();
+    let dms_low = table_dbl
+        .scan_windowed_dms_with_options(
+            Some(centroid),
+            5,
+            11,
+            20,
+            None,
+            Some(BatchMpnnContext {
+                atom_reliability: Some(&rel_low),
+                ..batch_ctx
+            }),
+        )
+        .expect("low plddt doubles");
+    let dms_exp = table_dbl
+        .scan_windowed_dms_with_options(
+            Some(centroid),
+            5,
+            11,
+            20,
+            None,
+            Some(BatchMpnnContext {
+                atom_reliability: Some(&rel_exp),
+                ..batch_ctx
+            }),
+        )
+        .expect("exp doubles");
+    if let (Some(dl), Some(de)) = (
+        dms_low.top_double_mutants.first(),
+        dms_exp.top_double_mutants.first(),
+    ) {
+        assert!(
+            dl.epistatic_synergy < de.epistatic_synergy * 0.25,
+            "Low-pLDDT coupled-double synergy ({}) must attenuate sharply vs experimental ({})",
+            dl.epistatic_synergy,
+            de.epistatic_synergy
+        );
+    }
+}
+
+#[test]
+fn ki08_five_way_ssot_parity_with_unmodeled_idr_and_wt_ne_centroid() {
+    let fx = build_a3_parity_fixture(12);
+    let mut table = fx.table.clone();
+    table.fitness_model = EpistaticFitnessModel::GemmeTraceAndMinDist;
+    for (c, &wt) in table.centroid_residues.iter().enumerate() {
+        for a in 0..20 {
+            if a != wt.as_usize() {
+                let indep = -0.6 - 0.15 * ((a % 7) as f32) - 0.05 * (c as f32);
+                let epi = -1.2 - 0.12 * ((a % 5) as f32);
+                table.dms_delta_e_epistatic[c][a] = epi;
+                table.dms_delta_e[c][a] = indep + epi;
+            }
+        }
+    }
+    let mut coords: Vec<Option<[f32; 3]>> = vec![None; 12];
+    for (i, slot) in coords.iter_mut().enumerate().skip(4) {
+        *slot = Some([((i - 4) as f32) * 1.5, 0.0, 0.0]);
+    }
+    let table =
+        table.with_contacts_3d(Some(HoistedColumn3dContacts::from_ca_coords(&coords, 12.0)));
+    let col_to_atom: Vec<Option<usize>> = (0..12).map(|c| (c >= 4).then_some(c)).collect();
+    let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
+        table: &table,
+        ref_residues: &fx.centroid,
+        ref_to_col: &fx.mapping,
+        ref_to_mpnn_atom: &col_to_atom,
+        mpnn_ddg_nats: &fx.mpnn,
+        atom_reliability: Some(&fx.rel),
+    })
+    .expect("valid mixed scale");
+    let batch_ctx = BatchMpnnContext {
+        scale,
+        col_to_mpnn_atom: &col_to_atom,
+        ref_to_mpnn_atom: Some(&col_to_atom),
+        ddg_log_odds: &fx.mpnn,
+        atom_reliability: Some(&fx.rel),
+        model_label: Some("ProteinMPNN"),
+        site_safety: EpistasisSiteSafetyContext::default(),
+    };
+
+    let mut wt_ne = fx.centroid.clone();
+    wt_ne[1] = Residue::V;
+    wt_ne[7] = Residue::D;
+    for (label, parent_wt) in [("wt_eq", fx.centroid.clone()), ("wt_ne", wt_ne)] {
+        for pos0 in [1usize, 6usize] {
+            assert_ki08_five_way_parity_site(&table, &fx, batch_ctx, &parent_wt, label, pos0);
+        }
+    }
+    assert_ki08_coupled_double_plddt_attenuation(&table, &fx.centroid, batch_ctx);
 }

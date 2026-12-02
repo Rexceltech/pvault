@@ -415,7 +415,7 @@ impl HoistedClusterEpistasisTable {
             hdr.effective_neff,
         );
 
-        Ok(Self {
+        let mut table = Self {
             cluster_id: hdr.cluster_id,
             centroid_residues,
             sampled_rows: hdr.sampled_rows,
@@ -438,10 +438,13 @@ impl HoistedClusterEpistasisTable {
             },
             gating_mode: hdr.gating_mode,
             contacts_3d,
+            contact_3d_majority_covered: false,
             apc_background,
             apc_coupled_mi_bits: super::evaluator::ApcEdgeMiCache(None),
             potts_state,
-        })
+        };
+        table.refresh_contact_3d_majority_covered();
+        Ok(table)
     }
 }
 

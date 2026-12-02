@@ -1149,3 +1149,154 @@ fn canary_dms_all_locked_window_emits_dms_skipped_and_passes_coherence() {
         check_report_coherence(&rep)
     );
 }
+
+// ============================================================================
+// 5. AUDIT-KI-08: Unmodeled IDR (`P72R`) vs. Folded DBD Hotspots (`R273H`, `R248Q`, `C176F`, `R175H`)
+// ============================================================================
+
+/// 295-aa human `TP53` segment (`1..=295`) spanning the unmodeled N-terminal IDR (`1..=93`, `P72`
+/// at 1-based pos 72) and the full folded DNA-binding domain (`94..=292`, containing cancer
+/// hotspots `R175`, `C176`, `R248`, `R273`).
+const TP53_NIDR_AND_DBD_295: &str = concat!(
+    "MEEPQSDPSVEPPLSQETFSDLWKLLPENNVLSPLPSQAMDDLMLSPDDIEQWFTEDPGPDEAPRMPEAAPPVAPAPAAP",
+    "TPAAPAPAPSWPLSSSVPSQKTYQGSYGFRLGFLHSGTAKSVTCTYSPALNKMFCQLAKTCPVQLWVDSTPPPGTRVRAM",
+    "AIYKQSQHMTEVVRRCPHHERCSDSDGLAPPQHLIRVEGNLRVEYLDDRNTFRHSVVVPYEPPEVGSDCTTIHYNYMCNS",
+    "SCMGGMNRRPILTIITLEDSSGNLLGRNSFEVRVCACPGRDRRTEEENLRKKGEP"
+);
+
+fn build_ki08_p53_stockholm(wt: &str) -> String {
+    let locked = [174usize, 175, 247, 272];
+    let alt_aa = *b"ADEKLQSTVN";
+    let mut sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID   TP53_KI08\n#=GF AC   PF99308.1\nP04637/1-{} {wt}\n",
+        wt.len()
+    );
+    for m in 0..36usize {
+        let mut bytes = wt.as_bytes().to_vec();
+        for (pos, slot) in bytes.iter_mut().enumerate() {
+            if locked.contains(&pos) {
+                continue;
+            }
+            if pos == 140 || pos == 144 {
+                if m % 2 == 0 {
+                    *slot = if pos == 140 { b'K' } else { b'E' };
+                }
+                continue;
+            }
+            let h = pos
+                .wrapping_mul(131)
+                .wrapping_add(m.wrapping_mul(37))
+                .wrapping_add((pos ^ m).wrapping_mul(17));
+            if pos == 71 {
+                // Polymorphic vertebrate N-IDR site (P/A/S/T/Q, without R in close clade) so P72R
+                // has a non-trivial negative MSA delta while staying far less conserved than DBD.
+                if m % 3 != 0 {
+                    *slot = b"ASTQP"[m % 5];
+                }
+            } else if h % 3 == 0 {
+                let cand = alt_aa[h % alt_aa.len()];
+                if cand != *slot {
+                    *slot = cand;
+                }
+            }
+        }
+        let seq = String::from_utf8(bytes).expect("utf8");
+        let _ = writeln!(sto, "TP53_M{m:02}/1-{} {seq}", seq.len());
+    }
+    sto.push_str("//\n");
+    sto
+}
+
+#[test]
+fn canary_ki08_p53_unmodeled_idr_p72r_ranks_above_folded_dbd_hotspots_and_zero_epi() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let models = write_nonuniform_tiny_mpnn_model(tmp.path());
+    // Build a 36-member MSA over TP53 (1..=295) activating GemmeTraceAndMinDist, with locked
+    // conserved DBD hotspots R175 (174), C176 (175), R248 (247), R273 (272) and a genuine 3D
+    // co-evolving pair inside the folded DBD (cols 140 & 144, <= 12 A apart).
+    let wt = TP53_NIDR_AND_DBD_295;
+    assert_eq!(wt.as_bytes()[71], b'P');
+    assert_eq!(wt.as_bytes()[174], b'R');
+    assert_eq!(wt.as_bytes()[175], b'C');
+    assert_eq!(wt.as_bytes()[247], b'R');
+    assert_eq!(wt.as_bytes()[272], b'R');
+    let sto = build_ki08_p53_stockholm(wt);
+
+    // Partial experimental `.p3d` template covering folded DBD `94..=292` (199/295 = 67% >= 50%),
+    // leaving N-terminal IDR `1..=93` (including `P72`) completely unmodeled.
+    let dbd_slice = &wt[93..292];
+    let svc = build_fixture_service(
+        tmp.path(),
+        &sto,
+        vec![("6XRE_M", Some("P04637"), dbd_slice)],
+        Some(models),
+    );
+
+    let batch_seqs = vec![
+        format!(">WT\n{wt}"),
+        format!(">P72R\n{}", mutate_ascii(wt, &[(71, b'R')])),
+        format!(">R175H\n{}", mutate_ascii(wt, &[(174, b'H')])),
+        format!(">C176F\n{}", mutate_ascii(wt, &[(175, b'F')])),
+        format!(">R248Q\n{}", mutate_ascii(wt, &[(247, b'Q')])),
+        format!(">R273H\n{}", mutate_ascii(wt, &[(272, b'H')])),
+    ];
+    let fasta_wt = format!(">P04637\n{wt}");
+    let mut q = ConstructAuditQuery::new(&fasta_wt);
+    q.parent = Some(wt);
+    q.include_epistasis = true;
+    q.batch_construct_seqs = Some(&batch_seqs);
+    let rep = svc.audit_construct(&q).expect("audit ki08 p53 batch");
+
+    assert_eq!(
+        rep.chains[0].epistasis_gating_mode,
+        Some(pvault_core::epistasis::EpistasisGatingMode::Contact3dGated),
+        "Partial DBD 3D template must activate Contact3dGated"
+    );
+    let meta = rep
+        .batch_leaderboard_meta
+        .as_ref()
+        .expect("batch_leaderboard_meta present");
+    assert_eq!(meta.fitness_source, FitnessSource::MsaPlusMpnn3d);
+    let lb = rep
+        .batch_leaderboard
+        .as_ref()
+        .expect("batch_leaderboard present");
+    let find_entry = |lbl: &str| {
+        lb.iter()
+            .find(|e| e.construct_label == lbl)
+            .unwrap_or_else(|| panic!("missing batch entry {lbl}"))
+    };
+    let e_wt = find_entry("WT");
+    let e_p72r = find_entry("P72R");
+    let e_r175h = find_entry("R175H");
+    let e_c176f = find_entry("C176F");
+    let e_r248q = find_entry("R248Q");
+    let e_r273h = find_entry("R273H");
+
+    assert!(e_wt.composite_score.is_some_and(|v| v.abs() <= 1e-5));
+    assert!(e_wt.mpnn_3d_delta_e.is_some_and(|v| v.abs() <= 1e-5));
+    assert_eq!(
+        e_p72r.mpnn_3d_delta_e, None,
+        "Unmodeled N-IDR P72R must have no MPNN 3D delta"
+    );
+    assert_eq!(
+        e_p72r.epistatic_penalty,
+        Some(0.0),
+        "Unmodeled N-IDR P72R must incur 0.0 phantom epistatic_penalty under Contact3dGated, got {:?}",
+        e_p72r.epistatic_penalty
+    );
+    let p72r_score = e_p72r.composite_score.expect("P72R score");
+    for hotspot in [e_r273h, e_r248q, e_c176f, e_r175h] {
+        let hs_score = hotspot.composite_score.expect("hotspot score");
+        assert!(
+            p72r_score > hs_score,
+            "Unmodeled IDR P72R ({p72r_score:.3}) must rank strictly above folded DBD hotspot {} ({hs_score:.3})",
+            hotspot.construct_label
+        );
+    }
+    assert!(
+        check_report_coherence(&rep).is_empty(),
+        "KI-08 p53 batch report must satisfy all coherence rules: {:?}",
+        check_report_coherence(&rep)
+    );
+}

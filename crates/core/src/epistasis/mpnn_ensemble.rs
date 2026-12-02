@@ -653,6 +653,46 @@ impl SiteFusionReliability {
         patch_conservation: OptionalUnitQ8::NONE,
     };
 
+    /// Maximally solvent-exposed, zero-3D-confidence descriptor representing an unmodeled
+    /// intrinsically disordered residue (missing coordinates in a partial 3D crystal/cryo-EM
+    /// template inside an active `MsaPlusMpnn3d` model; `INV-KI08-IDR-FUSION-SCALE-1`).
+    ///
+    /// Physically identical to the continuous `pLDDT -> 0+, HSE-up -> 0` boundary of an `AlphaFold2`
+    /// disordered tail: `burial_fraction() == 0.0`, `c_3d == 0.0`, `w_mpnn == 0.0`,
+    /// `epi_fold_confidence() == 0.0`, and `rsalor_msa_scale(msa, C) == 0.25 + 0.75 * r_MSA * C^2`.
+    pub const UNMODELED_DISORDERED: Self = Self {
+        hse_up: 0,
+        confidence: SiteStructuralConfidence::PredictedPlddt(0),
+        membrane: SiteMembraneContext::SOLUBLE,
+        circular_variance: OptionalUnitQ8::NONE,
+        patch_conservation: OptionalUnitQ8::NONE,
+    };
+
+    /// Evaluates the continuous 3D fold-confidence factor in `[0.0, 1.0]` governing long-range
+    /// epistatic coupling weight (`INV-KI08-IDR-FUSION-SCALE-1`, Jumper et al. 2021, Piovesan et al.
+    /// 2022):
+    /// - `1.0` on all experimental structures (`ExperimentalOrdered`, `ExperimentalMobile`,
+    ///   `ExperimentalLongCoil`) and unannotated predicted sentinels (`raw_q > 100`, fail-closed).
+    /// - `self.confidence.confidence_factor()` in `[0.0, 1.0]` on valid `PredictedPlddt(0..=100)`,
+    ///   smoothly driving disordered low-`pLDDT` ribbons toward `0.0` at `pLDDT -> 0+` in exact
+    ///   $C^0$ continuity with [`Self::UNMODELED_DISORDERED`].
+    #[inline]
+    #[must_use]
+    pub fn epi_fold_confidence(self) -> f32 {
+        match self.confidence {
+            SiteStructuralConfidence::PredictedPlddt(raw_q) => {
+                if decode_predicted_plddt_q(raw_q).is_none() {
+                    1.0
+                } else {
+                    self.confidence.confidence_factor()
+                }
+            }
+            SiteStructuralConfidence::ExperimentalOrdered
+            | SiteStructuralConfidence::ExperimentalMobile
+            | SiteStructuralConfidence::ExperimentalLongCoil(_) => 1.0,
+        }
+    }
+
     /// Evaluates the continuous 3D burial fraction `beta_eff(h_i, CV_i)` in `[0, 1]`,
     /// modulating Hamelryck (2005) directional `HSE-up` burial `beta_HSE(h) = 1 - exp(-h / 6.0)`
     /// by Mezei (2003) / `ESCOTT` `12.0 Å` isotropic Circular Variance (`CV_i`):
@@ -767,7 +807,12 @@ impl SiteFusionReliability {
         } else {
             c_eff_raw
         };
-        let psi_var = (1.0 - self.burial_fraction()) * (1.0 - c_eff);
+        // On predicted structures (valid pLDDT 0..=100), weight burial by 3D fold confidence
+        // (`Jumper et al. 2021`; `Piovesan et al. 2022`; `INV-KI08-IDR-FUSION-SCALE-1`) so
+        // low-pLDDT disordered spaghetti cannot fabricate hydrophobic core burial while preserving
+        // exact 0.0 ULP identity on experimental structures and exact C^0 continuity at pLDDT -> 0+.
+        let beta_rsalor = self.burial_fraction() * self.epi_fold_confidence();
+        let psi_var = (1.0 - beta_rsalor) * (1.0 - c_eff);
         (1.0 - RSALOR_RSA_ATTENUATION * psi_var).clamp(0.0, 1.0)
     }
 
@@ -1200,24 +1245,39 @@ impl EpistasisSiteSafetyContext<'_> {
 /// [`CompartmentRedoxRegime::OxidizingDisulfide`].
 pub const OXIDIZING_DMS_REDOX_CYS_NOTE: &str = "One or more top-ranked DMS substitutions introduce an unpaired Cysteine (-> Cys) in an oxidizing/disulfide-bonded compartment (`redox_cys_warning = true`), risking non-native disulfide scrambling and aggregation; raw physics scores are preserved unpenalized.";
 
-/// Stack-`Copy` per-column baseline coefficients hoisted once per cluster column (`20 B`,
-/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`, `INV-T1-8`).
+/// Stack-`Copy` per-column baseline coefficients hoisted once per cluster column (`24 B`,
+/// `INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`, `INV-T1-8`,
+/// `INV-KI08-IDR-FUSION-SCALE-1`).
 ///
 /// Captures the symmetric `RSALOR + ESCOTT` fusion weights (`msa_eff`, `w_mpnn`), `RSALOR`
 /// solvent-accessibility retention (`rsalor_rho`), depth-weighted effective site conservation
-/// (`c_eff`), and optional cofactor-blind apo-MPNN veto flag so batch and windowed DMS loops
-/// evaluate `A3` asymmetric positive-`ddg` fusion with zero per-variant `exp()` or
-/// `burial_fraction()` recomputation.
+/// (`c_eff`), 3D fold-confidence epistasis gate (`epi_fold_conf`), and optional cofactor-blind
+/// apo-MPNN veto flag so batch and windowed DMS loops evaluate `A3` asymmetric positive-`ddg`
+/// fusion with zero per-variant `exp()` or `burial_fraction()` recomputation.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SiteFusionBaseline {
     pub msa_eff: f32,
     pub w_mpnn: f32,
     pub rsalor_rho: f32,
     pub c_eff: f32,
+    /// Continuous 3D fold-confidence epistasis gate in `[0.0, 1.0]` (`1.0` on experimental
+    /// structures, unannotated sentinels, and `cofactor_blind_veto`; `c_3D(pLDDT)` on valid
+    /// `PredictedPlddt`; `0.0` on unmodeled IDRs; `INV-KI08-IDR-FUSION-SCALE-1`).
+    pub epi_fold_conf: f32,
     pub cofactor_blind_veto: bool,
 }
 
-const _: () = assert!(core::mem::size_of::<SiteFusionBaseline>() == 20);
+const _: () = assert!(core::mem::size_of::<SiteFusionBaseline>() == 24);
+
+impl SiteFusionBaseline {
+    /// Returns the baseline effective epistatic MSA scale `msa_eff * epi_fold_conf`
+    /// (`INV-KI08-IDR-FUSION-SCALE-1`).
+    #[inline]
+    #[must_use]
+    pub fn msa_eff_epi(self) -> f32 {
+        self.msa_eff * self.epi_fold_conf
+    }
+}
 
 /// Stack-`Copy` per-substitution `A3` asymmetric stability–function fusion terms (`20 B`,
 /// `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`; Shoichet et al. 1995; Tokuriki & Tawfik 2009).
@@ -1300,7 +1360,7 @@ pub fn estimate_table_gemme_w_epi(table: &HoistedClusterEpistasisTable) -> f32 {
             if aa == centroid_aa {
                 continue;
             }
-            let (indep, epi) = table.site_delta_e_parts(col_idx, aa);
+            let (indep, epi) = table.raw_site_delta_e_parts(col_idx, aa);
             if indep.is_finite() && epi.is_finite() {
                 let i64 = f64::from(indep);
                 let e64 = f64::from(epi);
@@ -1331,6 +1391,57 @@ pub fn estimate_table_gemme_w_epi(table: &HoistedClusterEpistasisTable) -> f32 {
 }
 
 impl MpnnEnsembleScale {
+    #[inline]
+    fn accumulate_welford_position(
+        inp: &MpnnScaleInput<'_>,
+        msa_context: MsaFusionContext,
+        col_idx: usize,
+        atom_idx: usize,
+        ref_aa: Residue,
+        welford: &mut WeightedWelfordPair,
+    ) {
+        let Some(mpnn_row) = inp.mpnn_ddg_nats.get(atom_idx) else {
+            return;
+        };
+        let site_opt = inp.atom_reliability.and_then(|rel| rel.get(atom_idx));
+        let q_r = site_opt.map_or(1.0_f64, |s| f64::from(s.confidence.confidence_factor()));
+        if !q_r.is_finite() || q_r <= 0.0 {
+            return;
+        }
+        let col_cons = inp.table.column_conservation(col_idx);
+        let rsalor_r = site_opt.map_or(1.0_f64, |s| {
+            f64::from(s.rsalor_msa_scale(msa_context, col_cons))
+        });
+        let epi_conf_r = site_opt.map_or(1.0_f64, |s| f64::from(s.epi_fold_confidence()));
+        let Some(wt_idx) = canonical_aa_index(ref_aa) else {
+            return;
+        };
+        let (wt_msa_indep, wt_msa_epi) = inp.table.site_delta_e_parts(col_idx, ref_aa);
+        if !wt_msa_indep.is_finite() || !wt_msa_epi.is_finite() {
+            return;
+        }
+        let Some(ref_mpnn_ddg) = mpnn_row_ref_baseline(mpnn_row, ref_aa).into_finite() else {
+            return;
+        };
+        for (alt_idx, &alt_aa) in Residue::ALL[..20].iter().enumerate() {
+            if alt_idx == wt_idx {
+                continue;
+            }
+            let (alt_msa_indep, alt_msa_epi) = inp.table.site_delta_e_parts(col_idx, alt_aa);
+            if !alt_msa_indep.is_finite() || !alt_msa_epi.is_finite() {
+                continue;
+            }
+            let Some(rel_mpnn) =
+                mpnn_relative_ddg_from_baseline(mpnn_row, ref_mpnn_ddg, alt_idx).into_finite()
+            else {
+                continue;
+            };
+            let eff_msa_delta = f64::from(alt_msa_indep - wt_msa_indep)
+                + epi_conf_r * f64::from(alt_msa_epi - wt_msa_epi);
+            welford.push(rsalor_r * eff_msa_delta, f64::from(rel_mpnn), q_r);
+        }
+    }
+
     /// Computes the confidence-weighted scale ratio $\alpha = \sigma_{\text{MSA}} / \sigma_{\text{MPNN}}$
     /// and chain-level [`MsaFusionContext`] over all shared positive-confidence non-WT `(position, alt_aa)`
     /// pairs mapped to both the MSA table and the `ProteinMPNN` single-mutant `ddg_log_odds` tensor.
@@ -1387,46 +1498,18 @@ impl MpnnEnsembleScale {
             let Some(atom_idx) = inp.ref_to_mpnn_atom[r] else {
                 continue;
             };
-            let Some(mpnn_row) = inp.mpnn_ddg_nats.get(atom_idx) else {
+            if atom_idx >= inp.mpnn_ddg_nats.len() {
                 continue;
-            };
+            }
             mapped_positions += 1;
-            let site_opt = inp.atom_reliability.and_then(|rel| rel.get(atom_idx));
-            let q_r = site_opt.map_or(1.0_f64, |s| f64::from(s.confidence.confidence_factor()));
-            if !q_r.is_finite() || q_r <= 0.0 {
-                continue;
-            }
-            let col_cons = inp.table.column_conservation(col_idx);
-            let rsalor_r = site_opt.map_or(1.0_f64, |s| {
-                f64::from(s.rsalor_msa_scale(msa_context, col_cons))
-            });
-            let ref_aa = inp.ref_residues[r];
-            let Some(wt_idx) = canonical_aa_index(ref_aa) else {
-                continue;
-            };
-            let wt_msa_total = inp.table.dms_delta_e[col_idx][wt_idx];
-            if !wt_msa_total.is_finite() {
-                continue;
-            }
-            let Some(ref_mpnn_ddg) = mpnn_row_ref_baseline(mpnn_row, ref_aa).into_finite() else {
-                continue;
-            };
-            let msa_row = &inp.table.dms_delta_e[col_idx];
-            for (alt_idx, &msa_val) in msa_row.iter().enumerate() {
-                if alt_idx == wt_idx {
-                    continue;
-                }
-                let Some(rel_mpnn) =
-                    mpnn_relative_ddg_from_baseline(mpnn_row, ref_mpnn_ddg, alt_idx).into_finite()
-                else {
-                    continue;
-                };
-                welford.push(
-                    rsalor_r * f64::from(msa_val - wt_msa_total),
-                    f64::from(rel_mpnn),
-                    q_r,
-                );
-            }
+            Self::accumulate_welford_position(
+                inp,
+                msa_context,
+                col_idx,
+                atom_idx,
+                inp.ref_residues[r],
+                &mut welford,
+            );
         }
 
         if (mapped_positions as f32) / (total_aligned_positions as f32) < MIN_MPNN_3D_COVERAGE_FRAC
@@ -1509,12 +1592,29 @@ impl MpnnEnsembleScale {
         self.site_fusion_baseline_with_safety(site, col_conservation, false)
     }
 
+    /// Evaluates [`SiteFusionBaseline`] for an unmodeled intrinsically disordered column inside
+    /// an active `MsaPlusMpnn3d` model (`atom_idx == None` / `mpnn_ddg_nats == None`,
+    /// `INV-KI08-IDR-FUSION-SCALE-1`).
+    ///
+    /// Delegates directly to [`SiteFusionReliability::UNMODELED_DISORDERED`], yielding
+    /// `w_mpnn == 0.0`, `rsalor_rho == 0.25 + 0.75 * r_MSA * C(c)^2`, `msa_eff == rsalor_rho`,
+    /// and `epi_fold_conf == 0.0` in exact $C^0$ continuity with the `pLDDT -> 0+, HSE-up -> 0`
+    /// boundary of `AlphaFold2` structures.
+    #[inline]
+    #[must_use]
+    pub fn unmodeled_site_fusion_baseline(self, col_conservation: f32) -> SiteFusionBaseline {
+        self.site_fusion_baseline(
+            Some(SiteFusionReliability::UNMODELED_DISORDERED),
+            col_conservation,
+        )
+    }
+
     /// Evaluates [`SiteFusionBaseline`] with explicit cofactor-blind apo-MPNN veto gating
     /// (`INV-T1-8`): when `cofactor_blind_veto == true` (verified 3D metal-coordinating or
-    /// disulfide-bridged site), pins `msa_eff = 1.0` and `rsalor_rho = 1.0` unconditionally
-    /// across all `ddg` so evolutionary conservation is never diluted while steric-clash-only
-    /// MPNN damping (`ddg <= 0.0`) remains globally $C^0$-continuous and monotonically
-    /// non-decreasing at `ddg = 0`.
+    /// disulfide-bridged site), pins `msa_eff = 1.0`, `rsalor_rho = 1.0`, and `epi_fold_conf = 1.0`
+    /// unconditionally across all `ddg` so evolutionary conservation is never diluted while
+    /// steric-clash-only MPNN damping (`ddg <= 0.0`) remains globally $C^0$-continuous and
+    /// monotonically non-decreasing at `ddg = 0`.
     #[inline]
     #[must_use]
     pub fn site_fusion_baseline_with_safety(
@@ -1528,11 +1628,13 @@ impl MpnnEnsembleScale {
                 adaptive_mpnn_weight_with_conservation(self.msa_context, s, col_conservation);
             let rsalor_rho = s.rsalor_msa_scale(self.msa_context, col_conservation);
             let c_eff = s.effective_conservation_with_patch(self.msa_context, col_conservation);
+            let epi_fold_conf = s.epi_fold_confidence();
             SiteFusionBaseline {
                 msa_eff: (1.0 - w_mpnn) * rsalor_rho,
                 w_mpnn,
                 rsalor_rho,
                 c_eff,
+                epi_fold_conf,
                 cofactor_blind_veto: false,
             }
         } else {
@@ -1544,12 +1646,14 @@ impl MpnnEnsembleScale {
                 w_mpnn,
                 rsalor_rho: 1.0,
                 c_eff,
+                epi_fold_conf: 1.0,
                 cofactor_blind_veto: false,
             }
         };
         if cofactor_blind_veto {
             base.msa_eff = 1.0;
             base.rsalor_rho = 1.0;
+            base.epi_fold_conf = 1.0;
             base.cofactor_blind_veto = true;
         }
         base
@@ -1616,7 +1720,7 @@ impl MpnnEnsembleScale {
         if !ddg.is_finite() || ddg <= 0.0 {
             return AsymmetricFusionTerms {
                 msa_eff_indep: base.msa_eff,
-                msa_eff_epi: base.msa_eff,
+                msa_eff_epi: base.msa_eff_epi(),
                 msa_eff_rebal: base.msa_eff,
                 w_eff: base.w_mpnn,
                 ddg_eff: ddg,
@@ -1638,9 +1742,9 @@ impl MpnnEnsembleScale {
             base.msa_eff
         };
         let msa_eff_epi = if msa_epi < 0.0 {
-            msa_eff_rebal
+            msa_eff_rebal * base.epi_fold_conf
         } else {
-            base.msa_eff
+            base.msa_eff_epi()
         };
         AsymmetricFusionTerms {
             msa_eff_indep,
@@ -1670,10 +1774,16 @@ impl MpnnEnsembleScale {
 
     /// Combines a single substitution's `(msa_indep, msa_epi)` with optional finite `mpnn_ddg_nats`,
     /// per-site [`SiteFusionReliability`], and normalized column conservation `col_conservation`
-    /// (`INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`).
+    /// (`INV-DMS-ADAPTIVE-MSA-MPNN-1`, `INV-A3-ASYMMETRIC-STABILITY-FUNCTION-1`,
+    /// `INV-KI08-IDR-FUSION-SCALE-1`).
     ///
-    /// - Mapped finite 3D: `(msa_eff_indep * msa_indep + w_eff * alpha * ddg_eff, msa_eff_epi * msa_epi)`.
-    /// - Unmodeled or non-finite 3D: `(msa_indep, msa_epi)` untouched.
+    /// - Mapped finite 3D (`Some(ddg)` finite):
+    ///   `(msa_eff_indep * msa_indep + w_eff * alpha * ddg_eff, msa_eff_epi * msa_epi)`.
+    /// - Unmodeled IDR inside active `MsaPlusMpnn3d` (`None`):
+    ///   routes through [`Self::unmodeled_site_fusion_baseline`] so unmodeled IDR sites sit on the
+    ///   exact $C^0$-continuous exposed-surface `RSALOR` scale (`0.25 + 0.75 * r_MSA * C^2`) with
+    ///   `epi_fold_conf == 0.0`.
+    /// - Non-finite corrupted 3D tensor (`Some(ddg)` non-finite): fails closed to `(msa_indep, msa_epi)`.
     #[inline]
     #[must_use]
     pub fn combine_single_site(
@@ -1693,7 +1803,11 @@ impl MpnnEnsembleScale {
                     terms.msa_eff_epi * msa_epi,
                 )
             }
-            _ => (msa_indep, msa_epi),
+            None => {
+                let base = self.unmodeled_site_fusion_baseline(col_conservation);
+                (base.msa_eff * msa_indep, base.msa_eff_epi() * msa_epi)
+            }
+            Some(_) => (msa_indep, msa_epi),
         }
     }
 
@@ -1763,7 +1877,12 @@ impl MpnnEnsembleScale {
                 let terms = self.asymmetric_terms_from_baseline(base, msa_indep_full, 0.0, ddg);
                 terms.msa_eff_indep * msa_indep_full + terms.w_eff * (self.alpha * terms.ddg_eff)
             }
-            _ => msa_indep_full,
+            None => {
+                self.unmodeled_site_fusion_baseline(col_conservation)
+                    .msa_eff
+                    * msa_indep_full
+            }
+            Some(_) => msa_indep_full,
         }
     }
 
@@ -1813,14 +1932,22 @@ impl MpnnEnsembleScale {
                 (0.0, 0.0)
             };
             let atom_opt = inp.ref_to_mpnn_atom.get(pos0).copied().flatten();
-            let mpnn_ddg = atom_opt
-                .and_then(|atom_idx| inp.mpnn_ddg_nats.get(atom_idx))
-                .and_then(|row| mpnn_relative_ddg(row, wt_aa, alt_aa).into_finite());
+            let mpnn_ddg = match atom_opt.and_then(|atom_idx| inp.mpnn_ddg_nats.get(atom_idx)) {
+                Some(row) => match mpnn_relative_ddg(row, wt_aa, alt_aa) {
+                    MpnnRelativeDdg::Finite(d) => Some(d),
+                    MpnnRelativeDdg::NonFiniteTensor | MpnnRelativeDdg::NonCanonicalResidue => {
+                        Some(f32::NAN)
+                    }
+                },
+                None => None,
+            };
             let site_rel = atom_opt.and_then(|atom_idx| {
                 inp.atom_reliability
                     .and_then(|rel| rel.get(atom_idx).copied())
             });
-            if let Some(ddg) = mpnn_ddg {
+            if let Some(ddg) = mpnn_ddg
+                && ddg.is_finite()
+            {
                 raw_mpnn_nats += ddg;
             }
             if let Some(col_idx) = col_opt {
@@ -1832,6 +1959,7 @@ impl MpnnEnsembleScale {
                 total_indep_ablated += self
                     .combine_single_site_indep_ablation(msa_indep, mpnn_ddg, site_rel, col_cons);
             } else if let Some(ddg) = mpnn_ddg
+                && ddg.is_finite()
                 && let Some(contrib) = self.combine_3d_only_overhang_site(ddg, site_rel)
             {
                 total_indep += contrib;
@@ -1964,28 +2092,34 @@ impl MsaMpnnSiteAccum {
         self.sum_all_site_epi += site_epi;
         self.total_sub_sites += 1;
 
+        let col_cons = inp.table.column_conservation(col_idx);
         if let Some(atom_idx) = inp.ref_to_mpnn_atom.get(r_idx).copied().flatten()
             && let Some(row) = inp.mpnn_ddg_nats.get(atom_idx)
-            && let Some(ddg) = mpnn_relative_ddg(row, ref_aa, q_aa).into_finite()
         {
-            let site_rel = inp
-                .atom_reliability
-                .and_then(|rel| rel.get(atom_idx).copied());
-            let col_cons = inp.table.column_conservation(col_idx);
-            let cofactor_blind = inp.site_safety.is_cofactor_blind_atom(atom_idx);
-            let base =
-                inp.scale
-                    .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind);
-            let terms = inp
-                .scale
-                .asymmetric_terms_from_baseline(base, site_indep, site_epi, ddg);
-            self.mapped_sub_sites += 1;
-            self.sum_mapped_w_base += 1.0 - base.msa_eff;
-            self.sum_mapped_w_rebal += 1.0 - terms.msa_eff_rebal;
-            self.raw_mpnn_nats += ddg;
-            self.indep_adjust += (terms.msa_eff_indep - 1.0) * site_indep
-                + terms.w_eff * (inp.scale.alpha * terms.ddg_eff);
-            self.epi_site_adjust += (terms.msa_eff_epi - 1.0) * site_epi;
+            if let MpnnRelativeDdg::Finite(ddg) = mpnn_relative_ddg(row, ref_aa, q_aa) {
+                let site_rel = inp
+                    .atom_reliability
+                    .and_then(|rel| rel.get(atom_idx).copied());
+                let cofactor_blind = inp.site_safety.is_cofactor_blind_atom(atom_idx);
+                let base =
+                    inp.scale
+                        .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind);
+                let terms = inp
+                    .scale
+                    .asymmetric_terms_from_baseline(base, site_indep, site_epi, ddg);
+                self.mapped_sub_sites += 1;
+                self.sum_mapped_w_base += 1.0 - base.msa_eff;
+                self.sum_mapped_w_rebal += 1.0 - terms.msa_eff_rebal;
+                self.raw_mpnn_nats += ddg;
+                self.indep_adjust += (terms.msa_eff_indep - 1.0) * site_indep
+                    + terms.w_eff * (inp.scale.alpha * terms.ddg_eff);
+                self.epi_site_adjust += (terms.msa_eff_epi - 1.0) * site_epi;
+            }
+        } else {
+            // Genuinely unmodeled IDR column inside active MsaPlusMpnn3d (`INV-KI08-IDR-FUSION-SCALE-1`).
+            let base = inp.scale.unmodeled_site_fusion_baseline(col_cons);
+            self.indep_adjust += (base.msa_eff - 1.0) * site_indep;
+            self.epi_site_adjust += (base.msa_eff_epi() - 1.0) * site_epi;
         }
     }
 }

@@ -270,6 +270,26 @@ impl HoistedColumn3dContacts {
         Ok(())
     }
 
+    /// Returns `true` iff `col` participates in at least one verified 3D spatial contact
+    /// (`|i - j| >= MIN_EPISTASIS_SEQ_SEP`, $C_\alpha - C_\alpha \le \text{cutoff}$).
+    /// Unmodeled IDR columns (absent from the 3D coordinate frame) have CSR degree `0` (`false`)
+    /// (`INV-KI08-CONTACT3D-IDR-GATE-2`).
+    #[inline]
+    #[must_use]
+    pub fn has_contacts(&self, col: usize) -> bool {
+        self.offsets
+            .get(col)
+            .zip(self.offsets.get(col + 1))
+            .is_some_and(|(&start, &end)| end > start && (end as usize) <= self.neighbors.len())
+    }
+
+    /// Counts columns in `0..c_len` that have at least one verified 3D spatial contact in $O(L)$
+    /// (`INV-KI08-CONTACT3D-IDR-GATE-2`).
+    #[must_use]
+    pub fn count_contacting_cols(&self, c_len: usize) -> usize {
+        (0..c_len).filter(|&col| self.has_contacts(col)).count()
+    }
+
     #[inline]
     #[must_use]
     pub fn are_contacting(&self, col_a: usize, col_b: usize) -> bool {

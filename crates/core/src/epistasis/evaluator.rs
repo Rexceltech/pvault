@@ -971,6 +971,12 @@ pub struct HoistedClusterEpistasisTable {
     pub epistasis_report: ColumnEpistasisReport,
     pub gating_mode: EpistasisGatingMode,
     pub contacts_3d: Option<HoistedColumn3dContacts>,
+    /// Derived in-memory cache (`0 B` wire impact, `INV-KI08-CONTACT3D-IDR-GATE-2`): `true` iff
+    /// `gating_mode == Contact3dGated`, `centroid_residues.len() > 0`, and at least `50%` of
+    /// centroid columns participate in verified 3D contacts (`contacting_cols * 2 >= c_len`).
+    /// Synchronized in `with_contacts_3d`, `decode_wire_bytes`, `clear_apc_background`, and
+    /// `ensure_apc_background_computed`.
+    pub(super) contact_3d_majority_covered: bool,
     /// Encapsulated Dunn et al. (2008) APC background marginals and coupled-pair CSR (`INV-PERF-APC-1`).
     pub(super) apc_background: ApcBackgroundState,
     /// Hoisted per-edge `mi_apc_bits` aligned 1:1 with `apc_coupled_pairs.neighbors` for $O(1)$
@@ -997,6 +1003,7 @@ impl PartialEq for HoistedClusterEpistasisTable {
             && self.epistasis_report == other.epistasis_report
             && self.gating_mode == other.gating_mode
             && self.contacts_3d == other.contacts_3d
+            && self.contact_3d_majority_covered == other.contact_3d_majority_covered
             && self.apc_background == other.apc_background
             && self.apc_coupled_mi_bits == other.apc_coupled_mi_bits;
         if !base_eq {
@@ -1201,6 +1208,26 @@ struct DmsMpnnColumn<'a> {
     baseline: SiteFusionBaseline,
 }
 
+/// Closed 3-variant per-column DMS fusion mode (`INV-KI08-5WAY-SSOT-PARITY-3`), cleanly separating
+/// pure 1D `MsaOnly` from genuinely unmodeled IDR columns inside an active `MsaPlusMpnn3d` model.
+#[derive(Copy, Clone)]
+enum DmsSiteFusion<'a> {
+    MsaOnly,
+    Mapped3d(DmsMpnnColumn<'a>),
+    UnmodeledIdrIn3d(SiteFusionBaseline),
+}
+
+impl DmsSiteFusion<'_> {
+    #[inline]
+    fn msa_eff_epi(self) -> f32 {
+        match self {
+            Self::MsaOnly => 1.0,
+            Self::Mapped3d(col) => col.baseline.msa_eff_epi(),
+            Self::UnmodeledIdrIn3d(base) => base.msa_eff_epi(),
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 struct BatchMpnnAdjustInput<'a> {
     at_col: &'a [Option<Residue>],
@@ -1208,7 +1235,7 @@ struct BatchMpnnAdjustInput<'a> {
     raw_indep: f32,
     raw_epistatic: f32,
     mpnn: BatchMpnnContext<'a>,
-    hoisted_coeffs: Option<&'a [Option<SiteFusionBaseline>]>,
+    hoisted_coeffs: Option<&'a [SiteFusionBaseline]>,
 }
 
 struct CoupledPairSweepB<'a> {
@@ -1221,7 +1248,7 @@ struct CoupledPairSweepB<'a> {
     synergy_scale: f32,
     base_indep_b: f32,
     base_epi_b: f32,
-    mpnn_col_b: Option<DmsMpnnColumn<'a>>,
+    fusion_b: DmsSiteFusion<'a>,
     n_ij: u32,
     redox_regime: CompartmentRedoxRegime,
 }
@@ -1620,7 +1647,7 @@ pub struct PreparedBatchEvaluator<'a> {
     parent_gotoh_cache: Option<ParentGotohCheckpointCache>,
     mpnn_context: Option<BatchMpnnContext<'a>>,
     indel_3d_context: Option<Indel3dContext<'a>>,
-    hoisted_mpnn_coeffs: Option<Vec<Option<SiteFusionBaseline>>>,
+    hoisted_mpnn_coeffs: Option<Vec<SiteFusionBaseline>>,
     site_track: Option<&'a PerResidue3dSiteTrack>,
     expressed_parent_residues: Option<&'a [Residue]>,
     invalid_entry_indices: &'a [usize],
@@ -2100,7 +2127,7 @@ struct BatchCandidateEvalCtx<'a> {
     parent_gotoh_cache: Option<&'a ParentGotohCheckpointCache>,
     mpnn_context: Option<BatchMpnnContext<'a>>,
     indel_3d_context: Option<Indel3dContext<'a>>,
-    hoisted_mpnn_coeffs: Option<&'a [Option<SiteFusionBaseline>]>,
+    hoisted_mpnn_coeffs: Option<&'a [SiteFusionBaseline]>,
     invalid_entry_indices: &'a [usize],
     initiator_col: usize,
     ref_initiator_aa: Option<Residue>,
@@ -2314,6 +2341,7 @@ impl HoistedClusterEpistasisTable {
             epistasis_report: input.epistasis_report,
             gating_mode: EpistasisGatingMode::ApcBackgroundCorrected,
             contacts_3d: None,
+            contact_3d_majority_covered: false,
             apc_background,
             apc_coupled_mi_bits,
             potts_state: PottsTableState::Abstained(PottsSolverRegime::AbstainedLowNeff),
@@ -2692,11 +2720,41 @@ impl HoistedClusterEpistasisTable {
         (1.0 - entropy_bits / LOG2_20).clamp(0.0, 1.0)
     }
 
-    /// Returns `(site_indep, site_epi)` for substituting `centroid_residues[col_idx] -> aa` in $O(1)$
-    /// satisfying `site_indep + site_epi == site_total` and exact `(0.0, 0.0)` on WT/non-canonical.
+    /// Recomputes the derived `contact_3d_majority_covered` cache in $O(L)$
+    /// (`INV-KI08-CONTACT3D-IDR-GATE-2`). Called across `with_contacts_3d`, `decode_wire_bytes`,
+    /// `clear_apc_background`, and `ensure_apc_background_computed` so direct `gating_mode` /
+    /// `contacts_3d` mutations stay 100% synchronized without modifying `pvault-query`.
+    #[inline]
+    pub(super) fn refresh_contact_3d_majority_covered(&mut self) {
+        let c_len = self.centroid_residues.len();
+        self.contact_3d_majority_covered = self.gating_mode == EpistasisGatingMode::Contact3dGated
+            && c_len > 0
+            && self
+                .contacts_3d
+                .as_ref()
+                .is_some_and(|csr| csr.count_contacting_cols(c_len).saturating_mul(2) >= c_len);
+    }
+
+    /// Returns `true` iff `col_idx` is an unmodeled zero-contact column whose long-range global
+    /// epistatic penalty is gated to `0.0` under majority-covered [`EpistasisGatingMode::Contact3dGated`]
+    /// (`INV-KI08-CONTACT3D-IDR-GATE-2`).
     #[inline]
     #[must_use]
-    pub(super) fn site_delta_e_parts(&self, col_idx: usize, aa: Residue) -> (f32, f32) {
+    pub fn is_col_epistasis_contact3d_gated_out(&self, col_idx: usize) -> bool {
+        self.gating_mode == EpistasisGatingMode::Contact3dGated
+            && self.contact_3d_majority_covered
+            && !self
+                .contacts_3d
+                .as_ref()
+                .is_some_and(|csr| csr.has_contacts(col_idx))
+    }
+
+    /// Returns pure ungated `(raw_indep, raw_epi)` for substituting `centroid_residues[col_idx] -> aa`
+    /// satisfying `raw_indep + raw_epi == dms_delta_e[col_idx][idx]` unconditionally
+    /// (`INV-KI08-CONTACT3D-IDR-GATE-2`, used by coverage-invariant `estimate_table_gemme_w_epi`).
+    #[inline]
+    #[must_use]
+    pub(super) fn raw_site_delta_e_parts(&self, col_idx: usize, aa: Residue) -> (f32, f32) {
         let Some(&centroid_aa) = self.centroid_residues.get(col_idx) else {
             return (0.0, 0.0);
         };
@@ -2712,6 +2770,21 @@ impl HoistedClusterEpistasisTable {
             .get(col_idx)
             .map_or(0.0, |row| row[idx]);
         (total - epi, epi)
+    }
+
+    /// Returns contact-gated `(site_indep, site_epi)` for substituting `centroid_residues[col_idx] -> aa`
+    /// in $O(1)$ (`(0.0, 0.0)` on WT/non-canonical; `site_epi == 0.0` on unmodeled zero-contact
+    /// columns under majority-covered `Contact3dGated`, `INV-KI08-CONTACT3D-IDR-GATE-2`).
+    #[inline]
+    #[must_use]
+    pub(super) fn site_delta_e_parts(&self, col_idx: usize, aa: Residue) -> (f32, f32) {
+        let (indep, raw_epi) = self.raw_site_delta_e_parts(col_idx, aa);
+        let epi = if self.is_col_epistasis_contact3d_gated_out(col_idx) {
+            0.0
+        } else {
+            raw_epi
+        };
+        (indep, epi)
     }
 
     /// Returns the encapsulated [`ApcBackgroundState`].
@@ -2755,18 +2828,22 @@ impl HoistedClusterEpistasisTable {
         }
     }
 
-    /// Clears encapsulated APC background state to [`ApcBackgroundState::Uncomputed`].
+    /// Clears encapsulated APC background state to [`ApcBackgroundState::Uncomputed`] and
+    /// synchronizes `contact_3d_majority_covered` (`INV-KI08-CONTACT3D-IDR-GATE-2`).
     #[inline]
     pub fn clear_apc_background(&mut self) {
         self.apc_background = ApcBackgroundState::Uncomputed;
         self.apc_coupled_mi_bits = ApcEdgeMiCache(None);
+        self.refresh_contact_3d_majority_covered();
     }
 
-    /// Enforces the canonical [`ApcBackgroundState`] bijection (`INV-PERF-APC-1`):
+    /// Enforces the canonical [`ApcBackgroundState`] bijection (`INV-PERF-APC-1`) and
+    /// synchronizes `contact_3d_majority_covered` (`INV-KI08-CONTACT3D-IDR-GATE-2`):
     /// - Clears APC state to `Uncomputed` if `Contact3dGated` or `effective_neff < 64.0`.
     /// - Materializes APC marginals and coupled-pair CSR iff `ApcBackgroundCorrected` and
     ///   `effective_neff >= 64.0` and currently `Uncomputed`.
     pub fn ensure_apc_background_computed(&mut self) {
+        self.refresh_contact_3d_majority_covered();
         if self.gating_mode == EpistasisGatingMode::Contact3dGated
             || self.effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF
         {
@@ -3324,6 +3401,21 @@ impl HoistedClusterEpistasisTable {
             return vec![[0.0f32; 20]; c_len];
         }
         let mut out = self.dms_delta_e.clone();
+        if self.gating_mode == EpistasisGatingMode::Contact3dGated
+            && self.contact_3d_majority_covered
+            && self.dms_delta_e_epistatic.len() == c_len
+        {
+            for (c_col, row) in out.iter_mut().enumerate() {
+                if self.is_col_epistasis_contact3d_gated_out(c_col) {
+                    let epi_row = &self.dms_delta_e_epistatic[c_col];
+                    for (slot, &epi_v) in row.iter_mut().zip(epi_row.iter()) {
+                        if slot.is_finite() && epi_v.is_finite() {
+                            *slot -= epi_v;
+                        }
+                    }
+                }
+            }
+        }
         if construct_residues.is_empty() || construct_residues == self.centroid_residues.as_slice()
         {
             return out;
@@ -3469,29 +3561,29 @@ impl HoistedClusterEpistasisTable {
             .evaluate_batch(construct_seqs)
     }
 
-    fn hoist_batch_mpnn_col_coeffs(
-        &self,
-        mpnn: BatchMpnnContext<'_>,
-    ) -> Vec<Option<SiteFusionBaseline>> {
+    fn hoist_batch_mpnn_col_coeffs(&self, mpnn: BatchMpnnContext<'_>) -> Vec<SiteFusionBaseline> {
         let len = self.centroid_residues.len();
         let mut out = Vec::with_capacity(len);
         for col_idx in 0..len {
-            let coeffs = mpnn
+            let col_cons = self.column_conservation(col_idx);
+            let baseline = match mpnn
                 .col_to_mpnn_atom
                 .get(col_idx)
                 .copied()
                 .flatten()
                 .filter(|&atom_idx| atom_idx < mpnn.ddg_log_odds.len())
-                .map(|atom_idx| {
+            {
+                Some(atom_idx) => {
                     let site_rel = mpnn
                         .atom_reliability
                         .and_then(|rel| rel.get(atom_idx).copied());
-                    let col_cons = self.column_conservation(col_idx);
                     let cofactor_blind = mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
                     mpnn.scale
                         .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind)
-                });
-            out.push(coeffs);
+                }
+                None => mpnn.scale.unmodeled_site_fusion_baseline(col_cons),
+            };
+            out.push(baseline);
         }
         out
     }
@@ -3560,7 +3652,7 @@ impl HoistedClusterEpistasisTable {
         &self,
         opts: &BatchEvalOptions<'a>,
         min_aligned_cols_global: u16,
-        hoisted_mpnn_coeffs: Option<&[Option<SiteFusionBaseline>]>,
+        hoisted_mpnn_coeffs: Option<&[SiteFusionBaseline]>,
     ) -> ResolvedBatchParent<'a> {
         let parent_residues = match opts.parent_policy {
             BatchParentPolicy::Auto => {
@@ -3691,7 +3783,7 @@ impl HoistedClusterEpistasisTable {
     ) -> SiteFusionBaseline {
         if let Some(b) = inp
             .hoisted_coeffs
-            .and_then(|slice| slice.get(col_idx).copied().flatten())
+            .and_then(|slice| slice.get(col_idx).copied())
         {
             return b;
         }
@@ -3704,6 +3796,23 @@ impl HoistedClusterEpistasisTable {
         inp.mpnn
             .scale
             .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind)
+    }
+
+    #[inline]
+    fn resolve_batch_unmodeled_baseline(
+        &self,
+        inp: &BatchMpnnAdjustInput<'_>,
+        col_idx: usize,
+    ) -> SiteFusionBaseline {
+        if let Some(b) = inp
+            .hoisted_coeffs
+            .and_then(|slice| slice.get(col_idx).copied())
+        {
+            return b;
+        }
+        inp.mpnn
+            .scale
+            .unmodeled_site_fusion_baseline(self.column_conservation(col_idx))
     }
 
     fn adjust_batch_scores_with_mpnn_hoisted(
@@ -3774,7 +3883,13 @@ impl HoistedClusterEpistasisTable {
                     + (terms.msa_eff_indep - 1.0) * rel_indep
                     + terms.w_eff * (inp.mpnn.scale.alpha * terms.ddg_eff);
                 epi_site_adjust +=
-                    (base.msa_eff - 1.0) * base_epi + (terms.msa_eff_epi - 1.0) * rel_epi;
+                    (base.msa_eff_epi() - 1.0) * base_epi + (terms.msa_eff_epi - 1.0) * rel_epi;
+            } else if is_canonical_sub || is_ref_sub {
+                // Genuinely unmodeled IDR column inside active MsaPlusMpnn3d
+                // (`INV-KI08-IDR-FUSION-SCALE-1`, `INV-KI08-5WAY-SSOT-PARITY-3`).
+                let base = self.resolve_batch_unmodeled_baseline(&inp, col_idx);
+                indep_adjust += (base.msa_eff - 1.0) * (base_indep + rel_indep);
+                epi_site_adjust += (base.msa_eff_epi() - 1.0) * (base_epi + rel_epi);
             }
         }
         let pairwise_residual = inp.raw_epistatic - sum_all_site_epi;
@@ -5186,13 +5301,13 @@ impl HoistedClusterEpistasisTable {
                 let display_pos = target
                     .construct_pos
                     .map_or(col_1idx.get(), ConstructPos1::get);
-                let mpnn_col = self
-                    .resolve_dms_mpnn_col(mpnn_context, col_idx)
-                    .and_then(|col| {
-                        mpnn_row_ref_baseline(col.row, ref_aa)
-                            .into_finite()
-                            .map(|ref_ddg| (col, ref_ddg))
-                    });
+                let site_fusion = self.resolve_dms_site_fusion(mpnn_context, col_idx);
+                let mapped_ref_ddg = match site_fusion {
+                    DmsSiteFusion::Mapped3d(col) => {
+                        mpnn_row_ref_baseline(col.row, ref_aa).into_finite()
+                    }
+                    DmsSiteFusion::MsaOnly | DmsSiteFusion::UnmodeledIdrIn3d(_) => None,
+                };
 
                 for &cand_aa in &Residue::ALL[..20] {
                     if cand_aa == ref_aa {
@@ -5201,13 +5316,17 @@ impl HoistedClusterEpistasisTable {
                     let (cand_indep, cand_epi) = self.site_delta_e_parts(col_idx, cand_aa);
                     let raw_indep = cand_indep - ref_indep;
                     let raw_epi = cand_epi - ref_epi;
-                    let (composite_score, mpnn_3d_delta_e) =
-                        match mpnn_col.and_then(|(col, ref_ddg)| {
+                    let (composite_score, mpnn_3d_delta_e) = match site_fusion {
+                        DmsSiteFusion::MsaOnly => (raw_indep + raw_epi, None),
+                        DmsSiteFusion::UnmodeledIdrIn3d(base) => (
+                            base.msa_eff * raw_indep + base.msa_eff_epi() * raw_epi,
+                            None,
+                        ),
+                        DmsSiteFusion::Mapped3d(col) => match mapped_ref_ddg.and_then(|ref_ddg| {
                             mpnn_relative_ddg_from_baseline(col.row, ref_ddg, cand_aa.as_usize())
                                 .into_finite()
-                                .map(|ddg| (col, ddg))
                         }) {
-                            Some((col, ddg)) => {
+                            Some(ddg) => {
                                 let terms = col.scale.asymmetric_terms_from_baseline(
                                     col.baseline,
                                     raw_indep,
@@ -5220,7 +5339,8 @@ impl HoistedClusterEpistasisTable {
                                 (fused, Some(ddg))
                             }
                             None => (raw_indep + raw_epi, None),
-                        };
+                        },
+                    };
                     let mut_char = cand_aa.to_char();
                     singles.push(DmsSingleMutantEntry {
                         rank: 0,
@@ -5384,42 +5504,60 @@ impl HoistedClusterEpistasisTable {
     fn blend_dms_site_delta_parts(
         raw_indep: f32,
         raw_epi: f32,
-        mpnn_col: Option<DmsMpnnColumn<'_>>,
+        site_fusion: DmsSiteFusion<'_>,
         ref_aa: Residue,
         alt_aa: Residue,
     ) -> f32 {
-        match mpnn_col.and_then(|col| {
-            mpnn_relative_ddg(col.row, ref_aa, alt_aa)
-                .into_finite()
-                .map(|ddg| (col, ddg))
-        }) {
-            Some((col, ddg)) => {
-                let terms =
-                    col.scale
-                        .asymmetric_terms_from_baseline(col.baseline, raw_indep, raw_epi, ddg);
-                (terms.msa_eff_indep * raw_indep + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
-                    + terms.msa_eff_epi * raw_epi
+        match site_fusion {
+            DmsSiteFusion::MsaOnly => raw_indep + raw_epi,
+            DmsSiteFusion::UnmodeledIdrIn3d(base) => {
+                base.msa_eff * raw_indep + base.msa_eff_epi() * raw_epi
             }
-            None => raw_indep + raw_epi,
+            DmsSiteFusion::Mapped3d(col) => {
+                match mpnn_relative_ddg(col.row, ref_aa, alt_aa).into_finite() {
+                    Some(ddg) => {
+                        let terms = col.scale.asymmetric_terms_from_baseline(
+                            col.baseline,
+                            raw_indep,
+                            raw_epi,
+                            ddg,
+                        );
+                        (terms.msa_eff_indep * raw_indep
+                            + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
+                            + terms.msa_eff_epi * raw_epi
+                    }
+                    None => raw_indep + raw_epi,
+                }
+            }
         }
     }
 
     #[inline]
-    fn resolve_dms_mpnn_col<'a>(
+    fn resolve_dms_site_fusion<'a>(
         &self,
         mpnn_context: Option<BatchMpnnContext<'a>>,
         col_idx: usize,
-    ) -> Option<DmsMpnnColumn<'a>> {
-        let m = mpnn_context?;
-        let atom = m.col_to_mpnn_atom.get(col_idx).copied().flatten()?;
-        let row = m.ddg_log_odds.get(atom)?;
-        let site_rel = m.atom_reliability.and_then(|rel| rel.get(atom).copied());
+    ) -> DmsSiteFusion<'a> {
+        let Some(m) = mpnn_context else {
+            return DmsSiteFusion::MsaOnly;
+        };
         let col_cons = self.column_conservation(col_idx);
+        let Some(atom) = m.col_to_mpnn_atom.get(col_idx).copied().flatten() else {
+            return DmsSiteFusion::UnmodeledIdrIn3d(
+                m.scale.unmodeled_site_fusion_baseline(col_cons),
+            );
+        };
+        let Some(row) = m.ddg_log_odds.get(atom) else {
+            return DmsSiteFusion::UnmodeledIdrIn3d(
+                m.scale.unmodeled_site_fusion_baseline(col_cons),
+            );
+        };
+        let site_rel = m.atom_reliability.and_then(|rel| rel.get(atom).copied());
         let cofactor_blind = m.site_safety.is_cofactor_blind_atom(atom);
         let baseline = m
             .scale
             .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind);
-        Some(DmsMpnnColumn {
+        DmsSiteFusion::Mapped3d(DmsMpnnColumn {
             scale: m.scale,
             row,
             baseline,
@@ -5468,7 +5606,7 @@ impl HoistedClusterEpistasisTable {
             let delta_b = Self::blend_dms_site_delta_parts(
                 cand_indep_b - b_ctx.base_indep_b,
                 cand_epi_b - b_ctx.base_epi_b,
-                b_ctx.mpnn_col_b,
+                b_ctx.fusion_b,
                 pair.ref_b,
                 mut_b,
             );
@@ -5522,11 +5660,11 @@ impl HoistedClusterEpistasisTable {
 
         let (base_indep_a, base_epi_a) = self.site_delta_e_parts(pair.col_a, pair.ref_a);
         let (base_indep_b, base_epi_b) = self.site_delta_e_parts(pair.col_b, pair.ref_b);
-        let mpnn_col_a = self.resolve_dms_mpnn_col(mpnn_context, pair.col_a);
-        let mpnn_col_b = self.resolve_dms_mpnn_col(mpnn_context, pair.col_b);
-        let synergy_scale = match (mpnn_col_a, mpnn_col_b) {
-            (Some(a), Some(b)) => f32::midpoint(a.baseline.msa_eff, b.baseline.msa_eff),
-            _ => 1.0_f32,
+        let fusion_a = self.resolve_dms_site_fusion(mpnn_context, pair.col_a);
+        let fusion_b = self.resolve_dms_site_fusion(mpnn_context, pair.col_b);
+        let synergy_scale = match (fusion_a, fusion_b) {
+            (DmsSiteFusion::MsaOnly, DmsSiteFusion::MsaOnly) => 1.0_f32,
+            (a, b) => f32::midpoint(a.msa_eff_epi(), b.msa_eff_epi()),
         };
         let b_ctx = CoupledPairSweepB {
             ref_b_idx,
@@ -5538,7 +5676,7 @@ impl HoistedClusterEpistasisTable {
             synergy_scale,
             base_indep_b,
             base_epi_b,
-            mpnn_col_b,
+            fusion_b,
             n_ij,
             redox_regime,
         };
@@ -5564,7 +5702,7 @@ impl HoistedClusterEpistasisTable {
             let delta_a = Self::blend_dms_site_delta_parts(
                 cand_indep_a - base_indep_a,
                 cand_epi_a - base_epi_a,
-                mpnn_col_a,
+                fusion_a,
                 pair.ref_a,
                 mut_a,
             );
