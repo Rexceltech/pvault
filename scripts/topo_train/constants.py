@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, IntEnum, IntFlag
+import math
 
 import numpy as np
 
@@ -217,15 +218,27 @@ class ArchKind(Enum):
     A2_LARGE = "A2-Large"
 
 
+def _require_positive_finite(name: str, value: float) -> None:
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0.0, got {value!r}")
+
+
 @dataclass(frozen=True)
 class TierLossWeights:
-    """Fixed per-protein loss multipliers indexed by LabelSourceTier."""
+    """Per-protein multiplicative loss weights indexed by LabelSourceTier."""
 
     gold_269: float = 1.0
     silver_non_rule: float = 0.7
     silver_slab_3d: float = 0.35
     silver_lipobox_motif: float = 0.7
     silver_tat_sprot: float = 0.7
+
+    def __post_init__(self) -> None:
+        _require_positive_finite("gold_269", self.gold_269)
+        _require_positive_finite("silver_non_rule", self.silver_non_rule)
+        _require_positive_finite("silver_slab_3d", self.silver_slab_3d)
+        _require_positive_finite("silver_lipobox_motif", self.silver_lipobox_motif)
+        _require_positive_finite("silver_tat_sprot", self.silver_tat_sprot)
 
     def as_array(self) -> np.ndarray:
         return np.array(
@@ -241,6 +254,48 @@ class TierLossWeights:
 
 
 DEFAULT_TIER_WEIGHTS = TierLossWeights()
+
+
+@dataclass(frozen=True)
+class ClassLossWeights:
+    """Per-protein multiplicative loss weights indexed by TopoProteinClass."""
+
+    globular: float = 1.0
+    sec_spi: float = 1.0
+    sec_spii: float = 1.0
+    tat: float = 1.0
+    mtp: float = 1.0
+    ctp: float = 1.0
+    alpha_tm: float = 1.0
+    beta_omp: float = 1.0
+
+    def __post_init__(self) -> None:
+        _require_positive_finite("globular", self.globular)
+        _require_positive_finite("sec_spi", self.sec_spi)
+        _require_positive_finite("sec_spii", self.sec_spii)
+        _require_positive_finite("tat", self.tat)
+        _require_positive_finite("mtp", self.mtp)
+        _require_positive_finite("ctp", self.ctp)
+        _require_positive_finite("alpha_tm", self.alpha_tm)
+        _require_positive_finite("beta_omp", self.beta_omp)
+
+    def as_array(self) -> np.ndarray:
+        return np.array(
+            [
+                self.globular,
+                self.sec_spi,
+                self.sec_spii,
+                self.tat,
+                self.mtp,
+                self.ctp,
+                self.alpha_tm,
+                self.beta_omp,
+            ],
+            dtype=np.float32,
+        )
+
+
+DEFAULT_CLASS_WEIGHTS = ClassLossWeights()
 
 
 # Byte-exact 64-byte little-endian NumPy structured dtype matching #[repr(C)] RawTopoRecord

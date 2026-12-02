@@ -177,6 +177,9 @@ def evaluate_checkpoint_full(
         mean_curated = float(
             np.mean([v["swissprot_curated"]["macro_mcc"] for v in fp32_regimes.values()])
         )
+        mean_gold_and_non_rule = float(
+            np.mean([v["gold_and_non_rule"]["macro_mcc"] for v in fp32_regimes.values()])
+        )
         return {
             "arch": model.arch.value,
             "checkpoint": str(ckpt_path),
@@ -186,8 +189,10 @@ def evaluate_checkpoint_full(
             "footprint": footprint.to_dict(),
             "mean_macro_mcc_all": mean_all,
             "mean_macro_mcc_curated": mean_curated,
+            "mean_macro_mcc_gold_and_non_rule": mean_gold_and_non_rule,
             "monotonicity_all": _check_monotonicity(fp32_regimes, "all"),
             "monotonicity_curated": _check_monotonicity(fp32_regimes, "swissprot_curated"),
+            "monotonicity_gold_and_non_rule": _check_monotonicity(fp32_regimes, "gold_and_non_rule"),
             "adversarial_nterm30_3d_guard": adv_guard,
             "fp32_regimes": fp32_regimes,
             "int8_preview": int8_out,

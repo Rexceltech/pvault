@@ -347,14 +347,20 @@ def evaluate_stratified(
     *,
     long_chain_min_len: int = 1500,
 ) -> dict[str, Any]:
-    """Evaluates All Fold-0, Swiss-Prot Curated (non-SilverSlab3d), and Long-Chain (L >= 1500) strata."""
+    """Evaluates All, Swiss-Prot Curated, Gold269+SilverNonRule, and Long-Chain strata."""
     all_metrics = evaluate_predictions(samples, grammar)
     curated_samples = [
         s for s in samples if s.ref.label_tier != int(LabelSourceTier.SILVER_SLAB_3D)
+    ]
+    gold_and_non_rule_samples = [
+        s
+        for s in samples
+        if s.ref.label_tier in (int(LabelSourceTier.GOLD_269), int(LabelSourceTier.SILVER_NON_RULE))
     ]
     long_samples = [s for s in samples if s.ref.seq_len >= long_chain_min_len]
     return {
         "all": all_metrics,
         "swissprot_curated": evaluate_predictions(curated_samples, grammar),
+        "gold_and_non_rule": evaluate_predictions(gold_and_non_rule_samples, grammar),
         "long_chain_ge_1500": evaluate_predictions(long_samples, grammar),
     }

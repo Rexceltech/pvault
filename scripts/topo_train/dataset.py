@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import mmap
 import os
 from pathlib import Path
@@ -19,9 +20,11 @@ from torch import Tensor
 from .constants import (
     ALL_VALID_CRF_MASK,
     COARSE_TAX_CHANNELS,
+    ClassLossWeights,
     ClusterSourceKind,
     CoarseTaxonomy,
     ColFlags,
+    DEFAULT_CLASS_WEIGHTS,
     DEFAULT_TIER_WEIGHTS,
     FEATURE_DIM,
     IDX_HAS_MSA,
@@ -84,6 +87,16 @@ def crc32c(data: bytes | bytearray | memoryview, init: int = 0) -> int:
     return crc ^ 0xFFFFFFFF
 
 
+def _require_prob(name: str, value: float) -> None:
+    if not math.isfinite(value) or value < 0.0 or value > 1.0:
+        raise ValueError(f"{name} must be finite and in [0.0, 1.0], got {value!r}")
+
+
+def _require_pos_float(name: str, value: float) -> None:
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0.0, got {value!r}")
+
+
 @dataclass(frozen=True)
 class ModalityDropoutConfig:
     """Structured training-time modality dropout + contiguous 3D span masking."""
@@ -91,11 +104,27 @@ class ModalityDropoutConfig:
     p_drop_msa: float = 0.50
     p_drop_3d: float = 0.50
     p_span_mask_3d: float = 0.30
+    p_nterm_mask_3d: float = 0.0
     p_drop_tax: float = 0.10
     nterm_span_min: int = 10
     nterm_span_max: int = 60
     internal_span_min: int = 10
     internal_span_max: int = 80
+
+    def __post_init__(self) -> None:
+        _require_prob("p_drop_msa", self.p_drop_msa)
+        _require_prob("p_drop_3d", self.p_drop_3d)
+        _require_prob("p_span_mask_3d", self.p_span_mask_3d)
+        _require_prob("p_nterm_mask_3d", self.p_nterm_mask_3d)
+        _require_prob("p_drop_tax", self.p_drop_tax)
+        if self.nterm_span_min < 1 or self.nterm_span_min > self.nterm_span_max:
+            raise ValueError(
+                f"Invalid nterm_span range [{self.nterm_span_min}, {self.nterm_span_max}]"
+            )
+        if self.internal_span_min < 1 or self.internal_span_min > self.internal_span_max:
+            raise ValueError(
+                f"Invalid internal_span range [{self.internal_span_min}, {self.internal_span_max}]"
+            )
 
 
 @dataclass(frozen=True)
@@ -105,9 +134,47 @@ class SamplerConfig:
     epoch_samples: int = 4096
     class_temp_alpha: float = 0.35
     alpha_tm_curated_cluster_boost: float = 3.0
+    beta_omp_quota_boost: float = 1.0
+    tat_quota_boost: float = 1.0
     max_tokens_per_batch: int = 12288
     max_batch_size: int = 32
     length_jitter_aa: int = 32
+
+    def __post_init__(self) -> None:
+        if self.epoch_samples < 1:
+            raise ValueError(f"epoch_samples must be >= 1, got {self.epoch_samples}")
+        if not math.isfinite(self.class_temp_alpha) or self.class_temp_alpha < 0.0:
+            raise ValueError(f"class_temp_alpha must be finite and >= 0.0, got {self.class_temp_alpha!r}")
+        _require_pos_float("alpha_tm_curated_cluster_boost", self.alpha_tm_curated_cluster_boost)
+        _require_pos_float("beta_omp_quota_boost", self.beta_omp_quota_boost)
+        _require_pos_float("tat_quota_boost", self.tat_quota_boost)
+        if self.max_tokens_per_batch < 1 or self.max_batch_size < 1:
+            raise ValueError("max_tokens_per_batch and max_batch_size must be >= 1")
+        if self.length_jitter_aa < 0:
+            raise ValueError(f"length_jitter_aa must be >= 0, got {self.length_jitter_aa}")
+
+
+@dataclass(frozen=True)
+class TrainFilterConfig:
+    """Training-split-only runtime filter preserving identical Fold-0 validation denominators."""
+
+    min_alpha_slab_energy: float = 12.0
+    excluded_tiers: frozenset[LabelSourceTier] = frozenset()
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.min_alpha_slab_energy) or self.min_alpha_slab_energy < 0.0:
+            raise ValueError(
+                f"min_alpha_slab_energy must be finite and >= 0.0, got {self.min_alpha_slab_energy!r}"
+            )
+        for tier in self.excluded_tiers:
+            if not isinstance(tier, LabelSourceTier):
+                raise ValueError(f"excluded_tiers entries must be LabelSourceTier, got {tier!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "min_alpha_slab_energy": self.min_alpha_slab_energy,
+            "excluded_tiers": sorted(t.display_name for t in self.excluded_tiers),
+        }
 
 
 @dataclass
@@ -421,6 +488,51 @@ class ProteinIndexRef:
     cluster_key: tuple[int, int]
     u30_cid: int | None = None
     sprot_cid: int | None = None
+    slab_energy: float = 0.0
+
+
+def filter_train_refs(
+    train_refs: list[ProteinIndexRef],
+    cfg: TrainFilterConfig,
+) -> tuple[list[ProteinIndexRef], dict[str, Any]]:
+    """Filters training-split refs only; NEVER invoke on validation Fold-0 refs."""
+    excluded_tier_ints = {int(t) for t in cfg.excluded_tiers}
+    dropped_alpha_slab_energy = 0
+    dropped_by_tier: dict[str, int] = {t.display_name: 0 for t in sorted(cfg.excluded_tiers)}
+    kept: list[ProteinIndexRef] = []
+
+    for ref in train_refs:
+        if ref.label_tier in excluded_tier_ints:
+            t_name = LabelSourceTier(ref.label_tier).display_name
+            dropped_by_tier[t_name] = dropped_by_tier.get(t_name, 0) + 1
+            continue
+        if (
+            ref.primary_class == int(TopoProteinClass.ALPHA_TM)
+            and ref.label_tier == int(LabelSourceTier.SILVER_SLAB_3D)
+            and ref.slab_energy < cfg.min_alpha_slab_energy
+        ):
+            dropped_alpha_slab_energy += 1
+            continue
+        kept.append(ref)
+
+    if not kept:
+        raise ValueError(
+            f"TrainFilterConfig ({cfg.to_dict()}) filtered out all {len(train_refs)} training proteins"
+        )
+
+    surviving_by_class: dict[str, int] = {c.display_name: 0 for c in TopoProteinClass}
+    for ref in kept:
+        surviving_by_class[TopoProteinClass(ref.primary_class).display_name] += 1
+
+    stats = {
+        "input_train_proteins": len(train_refs),
+        "kept_train_proteins": len(kept),
+        "dropped_total": len(train_refs) - len(kept),
+        "dropped_alpha_slab_energy": dropped_alpha_slab_energy,
+        "dropped_by_tier": dropped_by_tier,
+        "surviving_by_class": surviving_by_class,
+    }
+    return kept, stats
 
 
 _CV_RARITY_RANK: dict[int, int] = {
@@ -612,6 +724,7 @@ class TopoShardCorpus:
                             cluster_key=canonical_cluster_key_from_record(rec),
                             u30_cid=None if u30_raw == UNMAPPED_CLUSTER_ID else u30_raw,
                             sprot_cid=None if sp_raw == UNMAPPED_CLUSTER_ID else sp_raw,
+                            slab_energy=float(rec["slab_energy"]),
                         )
                     )
         except Exception:
@@ -657,6 +770,7 @@ class TopoShardCorpus:
                     cluster_key=tk,
                     u30_cid=r.u30_cid,
                     sprot_cid=r.sprot_cid,
+                    slab_energy=r.slab_energy,
                 )
                 for r, tf, tk in zip(self.refs, t_folds, t_keys)
             ]
@@ -723,21 +837,35 @@ def compute_length_invariant_pos_features(seq_len: int) -> np.ndarray:
     return out
 
 
+def apply_nterm_3d_prefix_mask(
+    s3d_out: np.ndarray,
+    rng: np.random.Generator,
+    cfg: ModalityDropoutConfig,
+) -> None:
+    """Zeros a class-independent contiguous N-terminal 3D span 0..U[min, max] in-place."""
+    seq_len = int(s3d_out.shape[0])
+    if seq_len <= 2:
+        return
+    hi = min(cfg.nterm_span_max, seq_len - 1)
+    lo = min(cfg.nterm_span_min, hi)
+    width = int(rng.integers(lo, hi + 1))
+    s3d_out[:width, :] = 0.0
+
+
 def apply_contiguous_3d_span_mask(
     s3d_out: np.ndarray,
     rng: np.random.Generator,
     cfg: ModalityDropoutConfig,
+    *,
+    include_nterm: bool = True,
 ) -> None:
     """Zeros a class-independent contiguous N-term, C-term, or internal 3D span in-place."""
     seq_len = int(s3d_out.shape[0])
     if seq_len <= 2:
         return
-    mode = int(rng.integers(0, 3))
+    mode = int(rng.integers(0, 3)) if include_nterm else int(rng.integers(1, 3))
     if mode == 0:
-        hi = min(cfg.nterm_span_max, seq_len - 1)
-        lo = min(cfg.nterm_span_min, hi)
-        width = int(rng.integers(lo, hi + 1))
-        s3d_out[:width, :] = 0.0
+        apply_nterm_3d_prefix_mask(s3d_out, rng, cfg)
     elif mode == 1:
         hi = min(cfg.nterm_span_max, seq_len - 1)
         lo = min(cfg.nterm_span_min, hi)
@@ -775,16 +903,27 @@ def build_protein_feature_array(
         use_msa = regime.use_msa
         use_3d = regime.use_3d
         drop_tax = False
+        nterm_mask_3d = False
         span_mask_3d = False
     elif dropout_cfg is not None and rng is not None:
         use_msa = bool(rng.random() >= dropout_cfg.p_drop_msa)
         use_3d = bool(rng.random() >= dropout_cfg.p_drop_3d)
         drop_tax = bool(rng.random() < dropout_cfg.p_drop_tax)
-        span_mask_3d = use_3d and bool(rng.random() < dropout_cfg.p_span_mask_3d)
+        nterm_mask_3d = (
+            use_3d
+            and dropout_cfg.p_nterm_mask_3d > 0.0
+            and bool(rng.random() < dropout_cfg.p_nterm_mask_3d)
+        )
+        span_mask_3d = (
+            use_3d
+            and dropout_cfg.p_span_mask_3d > 0.0
+            and bool(rng.random() < dropout_cfg.p_span_mask_3d)
+        )
     else:
         use_msa = True
         use_3d = True
         drop_tax = False
+        nterm_mask_3d = False
         span_mask_3d = False
 
     # 2. 22-ch MSA + 1-ch has_msa_col
@@ -797,8 +936,15 @@ def build_protein_feature_array(
     if use_3d:
         has_3d = ((col_flags_u8 & int(ColFlags.HAS_3D_COL)) != 0).astype(np.float32)
         feats[:, SLICE_3D] = s3d_f32 * has_3d[:, None]
+        if nterm_mask_3d and dropout_cfg is not None and rng is not None:
+            apply_nterm_3d_prefix_mask(feats[:, SLICE_3D], rng, dropout_cfg)
         if span_mask_3d and dropout_cfg is not None and rng is not None:
-            apply_contiguous_3d_span_mask(feats[:, SLICE_3D], rng, dropout_cfg)
+            apply_contiguous_3d_span_mask(
+                feats[:, SLICE_3D],
+                rng,
+                dropout_cfg,
+                include_nterm=(dropout_cfg.p_nterm_mask_3d == 0.0),
+            )
         if adversarial_mask_nterm_3d_aa > 0:
             k = min(adversarial_mask_nterm_3d_aa, seq_len)
             feats[:k, SLICE_3D] = 0.0
@@ -828,6 +974,7 @@ def collate_protein_batch(
     refs: list[ProteinIndexRef],
     *,
     tier_weights_cfg: TierLossWeights = DEFAULT_TIER_WEIGHTS,
+    class_weights_cfg: ClassLossWeights = DEFAULT_CLASS_WEIGHTS,
     regime: ModalityRegime | None = None,
     dropout_cfg: ModalityDropoutConfig | None = None,
     rng: np.random.Generator | None = None,
@@ -842,6 +989,7 @@ def collate_protein_batch(
     mask_buf = np.ones((batch_size, t_max), dtype=np.int32)  # safe dummy pad mask (Inside=1)
     lengths_buf = np.empty(batch_size, dtype=np.int64)
     tier_lut = tier_weights_cfg.as_array()
+    class_lut = class_weights_cfg.as_array()
     weights_buf = np.empty(batch_size, dtype=np.float32)
 
     for b, ref in enumerate(refs):
@@ -857,7 +1005,7 @@ def collate_protein_batch(
         feat_buf[b, :seq_len, :] = feats
         mask_buf[b, :seq_len] = lmask.astype(np.int32, copy=False)
         lengths_buf[b] = seq_len
-        weights_buf[b] = tier_lut[ref.label_tier]
+        weights_buf[b] = tier_lut[ref.label_tier] * class_lut[ref.primary_class]
 
     return PaddedBatch(
         features=torch.from_numpy(feat_buf),
@@ -899,7 +1047,12 @@ class ClusterBalancedEpochSampler:
             ordered_keys = sorted(cmap.keys())
             cluster_lists = [cmap[k] for k in ordered_keys]
             self._class_clusters[cls_id] = cluster_lists
-            raw_weights[cls_id] = float(len(cluster_lists)) ** config.class_temp_alpha
+            cls_weight = float(len(cluster_lists)) ** config.class_temp_alpha
+            if cls_id == int(TopoProteinClass.BETA_OMP):
+                cls_weight *= config.beta_omp_quota_boost
+            elif cls_id == int(TopoProteinClass.TAT):
+                cls_weight *= config.tat_quota_boost
+            raw_weights[cls_id] = cls_weight
 
             # Within AlphaTM, boost Swiss-Prot curated (Gold269/SilverNonRule) clusters for TOPO_DOM supervision.
             c_weights = np.ones(len(cluster_lists), dtype=np.float64)

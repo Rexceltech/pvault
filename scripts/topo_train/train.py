@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+import contextlib
 from dataclasses import asdict, dataclass
 import json
 import math
@@ -16,11 +18,14 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch import nn
+from torch import Tensor, nn
 
 from .constants import (
     ArchKind,
+    ClassLossWeights,
+    DEFAULT_CLASS_WEIGHTS,
     DEFAULT_TIER_WEIGHTS,
+    LabelSourceTier,
     ModalityRegime,
     TierLossWeights,
 )
@@ -30,7 +35,9 @@ from .dataset import (
     ProteinIndexRef,
     SamplerConfig,
     TopoShardCorpus,
+    TrainFilterConfig,
     collate_protein_batch,
+    filter_train_refs,
     make_eval_batches,
 )
 from .metrics import EvaluatedSample, evaluate_predictions
@@ -38,15 +45,68 @@ from .models import TopoCrfModel, build_model, count_parameters
 from .quantize import estimate_weight_footprint
 
 
+class ModelEma:
+    """Exact fp32 Exponential Moving Average shadow weights over trainable parameters."""
+
+    def __init__(self, model: nn.Module, decay: float) -> None:
+        if not math.isfinite(decay) or decay <= 0.0 or decay >= 1.0:
+            raise ValueError(f"EMA decay must be finite and in (0.0, 1.0), got {decay!r}")
+        self.decay = float(decay)
+        self.num_updates = 0
+        self.shadow: dict[str, Tensor] = {
+            name: param.detach().to(dtype=torch.float32).clone()
+            for name, param in model.named_parameters()
+            if param.requires_grad
+        }
+
+    def effective_decay(self, step: int) -> float:
+        """Warmup-ramped effective EMA decay d_eff(t) = min(d, (1 + t) / (10 + t))."""
+        return min(self.decay, float(1 + step) / float(10 + step))
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        self.num_updates += 1
+        d_eff = self.effective_decay(self.num_updates)
+        one_minus_d = 1.0 - d_eff
+        for name, param in model.named_parameters():
+            shadow_param = self.shadow.get(name)
+            if shadow_param is not None:
+                shadow_param.mul_(d_eff).add_(
+                    param.detach().to(dtype=torch.float32, device=shadow_param.device),
+                    alpha=one_minus_d,
+                )
+
+    @contextlib.contextmanager
+    def apply_to(self, model: nn.Module) -> Iterator[None]:
+        """Temporarily swaps EMA shadow weights into `model`, restoring live weights in finally."""
+        backups: dict[str, Tensor] = {}
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                shadow_param = self.shadow.get(name)
+                if shadow_param is not None:
+                    backups[name] = param.detach().clone()
+                    param.copy_(shadow_param.to(dtype=param.dtype, device=param.device))
+        try:
+            yield
+        finally:
+            with torch.no_grad():
+                for name, param in model.named_parameters():
+                    backup = backups.get(name)
+                    if backup is not None:
+                        param.copy_(backup)
+
+
 @dataclass(frozen=True)
 class TrainConfig:
-    """Immutable Stage-1 training configuration persisted inside checkpoints and logs."""
+    """Immutable training configuration persisted inside checkpoints and logs."""
 
     arch: ArchKind
     val_fold: int = 0
     max_epochs: int = 30
+    min_epochs: int = 0
     warmup_epochs: int = 2
     patience: int = 7
+    ema_decay: float = 0.0
     lr: float = 2.0e-3
     lr_min: float = 5.0e-5
     weight_decay: float = 1.0e-2
@@ -58,6 +118,54 @@ class TrainConfig:
     sampler: SamplerConfig = SamplerConfig()
     modality_dropout: ModalityDropoutConfig = ModalityDropoutConfig()
     tier_weights: TierLossWeights = DEFAULT_TIER_WEIGHTS
+    class_weights: ClassLossWeights = DEFAULT_CLASS_WEIGHTS
+    train_filter: TrainFilterConfig = TrainFilterConfig()
+
+    def __post_init__(self) -> None:
+        if self.max_epochs < 1:
+            raise ValueError(f"max_epochs must be >= 1, got {self.max_epochs}")
+        if self.min_epochs < 0:
+            raise ValueError(f"min_epochs must be >= 0, got {self.min_epochs}")
+        if self.warmup_epochs < 0:
+            raise ValueError(f"warmup_epochs must be >= 0, got {self.warmup_epochs}")
+        if self.patience < 1:
+            raise ValueError(f"patience must be >= 1, got {self.patience}")
+        if not math.isfinite(self.ema_decay) or self.ema_decay < 0.0 or self.ema_decay >= 1.0:
+            raise ValueError(f"ema_decay must be finite and in [0.0, 1.0), got {self.ema_decay!r}")
+        if not math.isfinite(self.lr) or not math.isfinite(self.lr_min) or self.lr_min <= 0.0 or self.lr_min > self.lr:
+            raise ValueError(f"Invalid lr bounds: lr={self.lr!r}, lr_min={self.lr_min!r}")
+        if not math.isfinite(self.weight_decay) or self.weight_decay < 0.0:
+            raise ValueError(f"weight_decay must be finite and >= 0.0, got {self.weight_decay!r}")
+        if not math.isfinite(self.grad_clip_norm) or self.grad_clip_norm <= 0.0:
+            raise ValueError(f"grad_clip_norm must be finite and > 0.0, got {self.grad_clip_norm!r}")
+        if not math.isfinite(self.dropout) or self.dropout < 0.0 or self.dropout >= 1.0:
+            raise ValueError(f"dropout must be finite and in [0.0, 1.0), got {self.dropout!r}")
+        if self.threads < 1:
+            raise ValueError(f"threads must be >= 1, got {self.threads}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "arch": self.arch.value,
+            "val_fold": self.val_fold,
+            "max_epochs": self.max_epochs,
+            "min_epochs": self.min_epochs,
+            "warmup_epochs": self.warmup_epochs,
+            "patience": self.patience,
+            "ema_decay": self.ema_decay,
+            "lr": self.lr,
+            "lr_min": self.lr_min,
+            "weight_decay": self.weight_decay,
+            "grad_clip_norm": self.grad_clip_norm,
+            "dropout": self.dropout,
+            "seed": self.seed,
+            "threads": self.threads,
+            "use_bf16": self.use_bf16,
+            "sampler": asdict(self.sampler),
+            "modality_dropout": asdict(self.modality_dropout),
+            "tier_weights": asdict(self.tier_weights),
+            "class_weights": asdict(self.class_weights),
+            "train_filter": self.train_filter.to_dict(),
+        }
 
 
 def read_peak_rss_mib() -> float:
@@ -188,11 +296,14 @@ def train_candidate(
 
     t0_total = time.perf_counter()
     with TopoShardCorpus(shards_dir, verify_sha256=verify_sha256) as corpus:
-        train_refs, val_refs = corpus.split_train_val(
+        raw_train_refs, val_refs = corpus.split_train_val(
             val_fold=cfg.val_fold,
             recompute_transitive_folds=recompute_transitive_folds,
         )
+        # Training-split-only runtime filter: NEVER filter val_refs.
+        train_refs, train_filter_stats = filter_train_refs(raw_train_refs, cfg.train_filter)
         model = build_model(cfg.arch, corpus.grammar, dropout=cfg.dropout)
+        ema = ModelEma(model, decay=cfg.ema_decay) if cfg.ema_decay > 0.0 else None
         footprint = estimate_weight_footprint(model)
         sampler = ClusterBalancedEpochSampler(train_refs, config=cfg.sampler, seed=cfg.seed)
         val_batches = make_eval_batches(val_refs, max_tokens_per_batch=16384, max_batch_size=32)
@@ -210,6 +321,7 @@ def train_candidate(
         epochs_no_improve = 0
         global_step = 0
         ckpt_path = out_dir / "best.pt"
+        summary: dict[str, Any] = {}
 
         for epoch in range(cfg.max_epochs):
             t0_ep = time.perf_counter()
@@ -231,6 +343,7 @@ def train_candidate(
                     corpus,
                     batch_refs,
                     tier_weights_cfg=cfg.tier_weights,
+                    class_weights_cfg=cfg.class_weights,
                     dropout_cfg=cfg.modality_dropout,
                     rng=batch_rng,
                 )
@@ -251,6 +364,8 @@ def train_candidate(
                         f"Non-finite gradient norm ({grad_norm}) at epoch={epoch} step={global_step}"
                     )
                 optimizer.step()
+                if ema is not None:
+                    ema.update(model)
 
                 loss_sum += float(loss.item())
                 n_batches += 1
@@ -260,10 +375,35 @@ def train_candidate(
 
             train_secs = time.perf_counter() - t0_ep
             t0_val = time.perf_counter()
-            val_regimes = run_quick_val_regimes(model, corpus, val_batches, use_bf16=cfg.use_bf16)
-            val_secs = time.perf_counter() - t0_val
-            mean_macro_mcc = float(np.mean([v["macro_mcc"] for v in val_regimes.values()]))
-            peak_rss = read_peak_rss_mib()
+            eval_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
+            with eval_ctx:
+                val_regimes = run_quick_val_regimes(model, corpus, val_batches, use_bf16=cfg.use_bf16)
+                val_secs = time.perf_counter() - t0_val
+                mean_macro_mcc = float(np.mean([v["macro_mcc"] for v in val_regimes.values()]))
+                peak_rss = read_peak_rss_mib()
+
+                improved = mean_macro_mcc > best_score + 1.0e-5
+                if improved:
+                    best_score = mean_macro_mcc
+                    best_epoch = epoch + 1
+                    epochs_no_improve = 0
+                    atomic_save_checkpoint(
+                        ckpt_path,
+                        {
+                            "arch": cfg.arch.value,
+                            "dropout": cfg.dropout,
+                            "grammar": corpus.grammar.to_manifest_dict(),
+                            "model_state_dict": model.state_dict(),
+                            "best_epoch": best_epoch,
+                            "best_val_mean_macro_mcc": best_score,
+                            "num_params": count_parameters(model),
+                            "ema_decay": cfg.ema_decay,
+                            "ema_steps": ema.num_updates if ema is not None else 0,
+                            "config": cfg.to_dict(),
+                        },
+                    )
+                else:
+                    epochs_no_improve += 1
 
             ep_record = {
                 "epoch": epoch + 1,
@@ -277,32 +417,9 @@ def train_candidate(
                 "val_mean_macro_mcc": mean_macro_mcc,
                 "val_regimes": val_regimes,
                 "peak_rss_mib": peak_rss,
+                "ema_steps": ema.num_updates if ema is not None else 0,
             }
             history.append(ep_record)
-
-            improved = mean_macro_mcc > best_score + 1.0e-5
-            if improved:
-                best_score = mean_macro_mcc
-                best_epoch = epoch + 1
-                epochs_no_improve = 0
-                atomic_save_checkpoint(
-                    ckpt_path,
-                    {
-                        "arch": cfg.arch.value,
-                        "dropout": cfg.dropout,
-                        "grammar": corpus.grammar.to_manifest_dict(),
-                        "model_state_dict": model.state_dict(),
-                        "best_epoch": best_epoch,
-                        "best_val_mean_macro_mcc": best_score,
-                        "num_params": count_parameters(model),
-                        "config": {
-                            **asdict(cfg),
-                            "arch": cfg.arch.value,
-                        },
-                    },
-                )
-            else:
-                epochs_no_improve += 1
 
             print(
                 f"[{cfg.arch.value}] ep={epoch + 1:02d}/{cfg.max_epochs} "
@@ -322,7 +439,12 @@ def train_candidate(
                 "arch": cfg.arch.value,
                 "val_fold": cfg.val_fold,
                 "train_proteins": len(train_refs),
+                "raw_train_proteins": len(raw_train_refs),
                 "val_proteins": len(val_refs),
+                "train_filter_stats": train_filter_stats,
+                "ema_decay": cfg.ema_decay,
+                "ema_steps": ema.num_updates if ema is not None else 0,
+                "config": cfg.to_dict(),
                 "footprint": footprint.to_dict(),
                 "class_quotas": sampler.class_quotas,
                 "best_epoch": best_epoch,
@@ -334,10 +456,11 @@ def train_candidate(
             }
             atomic_write_json(out_dir / "train_log.json", summary)
 
-            if epochs_no_improve >= cfg.patience:
+            if (epoch + 1) >= cfg.min_epochs and epochs_no_improve >= cfg.patience:
                 print(
                     f"[{cfg.arch.value}] Early stopping at epoch {epoch + 1} "
-                    f"(best epoch {best_epoch}, best mean Macro MCC={best_score:.4f})",
+                    f"(min_epochs={cfg.min_epochs}, best epoch {best_epoch}, "
+                    f"best mean Macro MCC={best_score:.4f})",
                     flush=True,
                 )
                 break
@@ -345,7 +468,7 @@ def train_candidate(
         return summary
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train a PVTSHD01 sorting & topology CRF model.")
     parser.add_argument("--shards-dir", type=Path, required=True, help="Directory with manifest.json and shard_*.pvtshd")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for checkpoints and JSON logs")
@@ -358,10 +481,64 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--val-fold", type=int, default=0)
     parser.add_argument("--max-epochs", type=int, default=30)
+    parser.add_argument("--min-epochs", type=int, default=0, help="Minimum completed epochs before early stopping")
     parser.add_argument("--warmup-epochs", type=int, default=2)
     parser.add_argument("--patience", type=int, default=7)
+    parser.add_argument("--ema-decay", type=float, default=0.0, help="EMA shadow weight decay in (0, 1); 0 disables EMA")
     parser.add_argument("--epoch-samples", type=int, default=4096)
     parser.add_argument("--lr", type=float, default=2.0e-3)
+    parser.add_argument("--lr-min", type=float, default=5.0e-5)
+    parser.add_argument("--p-drop-msa", type=float, default=0.50, help="Whole-protein MSA dropout probability")
+    parser.add_argument("--p-drop-3d", type=float, default=0.50, help="Whole-protein 3D dropout probability")
+    parser.add_argument("--p-span-mask-3d", type=float, default=0.30, help="Contiguous 3D span masking probability")
+    parser.add_argument(
+        "--p-nterm-mask-3d",
+        type=float,
+        default=0.0,
+        help="Dedicated class-independent N-terminal 3D prefix masking probability on active-3D chains",
+    )
+    parser.add_argument("--silver-slab-weight", type=float, default=0.35, help="Loss weight for SilverSlab3d tier")
+    parser.add_argument(
+        "--min-alpha-slab-energy",
+        type=float,
+        default=12.0,
+        help="Training-only minimum slab_energy (kcal/mol) for SilverSlab3d AlphaTM records",
+    )
+    parser.add_argument("--globular-weight", type=float, default=1.0, help="Class loss weight multiplier for Globular")
+    parser.add_argument(
+        "--beta-omp-boost",
+        type=float,
+        default=1.0,
+        help="Sampling quota multiplier for BetaOMP in ClusterBalancedEpochSampler",
+    )
+    parser.add_argument(
+        "--beta-omp-weight",
+        type=float,
+        default=1.0,
+        help="Class loss weight multiplier for BetaOMP",
+    )
+    parser.add_argument(
+        "--tat-boost",
+        type=float,
+        default=1.0,
+        help="Sampling quota multiplier for Tat in ClusterBalancedEpochSampler",
+    )
+    parser.add_argument(
+        "--tat-weight",
+        type=float,
+        default=1.0,
+        help="Class loss weight multiplier for Tat",
+    )
+    parser.add_argument(
+        "--exclude-silver-lipobox",
+        action="store_true",
+        help="Exclude SilverLipoboxMotif records from training split only (val fold unchanged)",
+    )
+    parser.add_argument(
+        "--exclude-silver-tat",
+        action="store_true",
+        help="Exclude SilverTatSprot records from training split only (val fold unchanged)",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--no-bf16", action="store_true", help="Disable CPU bfloat16 autocast")
@@ -371,23 +548,57 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Use raw shard cv_fold without recomputing transitive (u30, sprot, seq_hash64) closure",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
+    """Assembles a validated immutable TrainConfig from parsed CLI arguments."""
+    excluded: set[LabelSourceTier] = set()
+    if args.exclude_silver_lipobox:
+        excluded.add(LabelSourceTier.SILVER_LIPOBOX_MOTIF)
+    if args.exclude_silver_tat:
+        excluded.add(LabelSourceTier.SILVER_TAT_SPROT)
+
+    return TrainConfig(
+        arch=ArchKind(args.arch),
+        val_fold=args.val_fold,
+        max_epochs=args.max_epochs,
+        min_epochs=args.min_epochs,
+        warmup_epochs=args.warmup_epochs,
+        patience=args.patience,
+        ema_decay=args.ema_decay,
+        lr=args.lr,
+        lr_min=args.lr_min,
+        seed=args.seed,
+        threads=args.threads,
+        use_bf16=not args.no_bf16,
+        sampler=SamplerConfig(
+            epoch_samples=args.epoch_samples,
+            beta_omp_quota_boost=args.beta_omp_boost,
+            tat_quota_boost=args.tat_boost,
+        ),
+        modality_dropout=ModalityDropoutConfig(
+            p_drop_msa=args.p_drop_msa,
+            p_drop_3d=args.p_drop_3d,
+            p_span_mask_3d=args.p_span_mask_3d,
+            p_nterm_mask_3d=args.p_nterm_mask_3d,
+        ),
+        tier_weights=TierLossWeights(silver_slab_3d=args.silver_slab_weight),
+        class_weights=ClassLossWeights(
+            globular=args.globular_weight,
+            beta_omp=args.beta_omp_weight,
+            tat=args.tat_weight,
+        ),
+        train_filter=TrainFilterConfig(
+            min_alpha_slab_energy=args.min_alpha_slab_energy,
+            excluded_tiers=frozenset(excluded),
+        ),
+    )
 
 
 def main() -> None:
     args = _parse_args()
-    cfg = TrainConfig(
-        arch=ArchKind(args.arch),
-        val_fold=args.val_fold,
-        max_epochs=args.max_epochs,
-        warmup_epochs=args.warmup_epochs,
-        patience=args.patience,
-        lr=args.lr,
-        seed=args.seed,
-        threads=args.threads,
-        use_bf16=not args.no_bf16,
-        sampler=SamplerConfig(epoch_samples=args.epoch_samples),
-    )
+    cfg = build_train_config_from_args(args)
     train_candidate(
         shards_dir=args.shards_dir,
         out_dir=args.out_dir,

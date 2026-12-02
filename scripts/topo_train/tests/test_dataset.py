@@ -85,7 +85,7 @@ def _write_synthetic_shard_dir(
         rec["tax_id"] = 9606
         rec["msa_depth"] = 10
         rec["n_eff"] = float(spec.get("n_eff", 5.0))  # type: ignore[arg-type]
-        rec["slab_energy"] = 0.0
+        rec["slab_energy"] = float(spec.get("slab_energy", 0.0))  # type: ignore[arg-type]
         rec["seq_len"] = seq_len
         rec["cleavage_pos"] = int(spec.get("cleavage_pos", 0))  # type: ignore[arg-type]
         rec["presence_flags"] = int(spec.get("presence_flags", 0))  # type: ignore[arg-type]
