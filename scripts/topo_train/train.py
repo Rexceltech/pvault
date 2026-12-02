@@ -29,6 +29,7 @@ from .constants import (
     FeatureConfig,
     LabelSourceTier,
     ModalityRegime,
+    STRUCT_3D_CHANNELS_V2,
     TierLossWeights,
 )
 from .dataset import (
@@ -326,7 +327,13 @@ def train_candidate(
         )
         # Training-split-only runtime filter: NEVER filter val_refs.
         train_refs, train_filter_stats = filter_train_refs(raw_train_refs, cfg.train_filter)
-        in_channels = cfg.feature_config.resolve_for_shard_channels(corpus.struct3d_channels)[0]
+        in_channels, effective_s3d, *_ = cfg.feature_config.resolve_for_shard_channels(
+            corpus.struct3d_channels
+        )
+        effective_feature_cfg = FeatureConfig(
+            use_slab_channels=(effective_s3d == STRUCT_3D_CHANNELS_V2),
+            use_biophys_1d=cfg.feature_config.use_biophys_1d,
+        )
         use_aux_head = cfg.aux_cleavage_weight > 0.0
         model = build_model(
             cfg.arch,
@@ -381,7 +388,7 @@ def train_candidate(
                     class_weights_cfg=cfg.class_weights,
                     dropout_cfg=cfg.modality_dropout,
                     rng=batch_rng,
-                    feature_cfg=cfg.feature_config,
+                    feature_cfg=effective_feature_cfg,
                 )
                 optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16):
@@ -433,7 +440,7 @@ def train_candidate(
                     corpus,
                     val_batches,
                     use_bf16=cfg.use_bf16,
-                    feature_cfg=cfg.feature_config,
+                    feature_cfg=effective_feature_cfg,
                 )
                 val_secs = time.perf_counter() - t0_val
                 mean_macro_mcc = float(np.mean([v["macro_mcc"] for v in val_regimes.values()]))
@@ -449,7 +456,7 @@ def train_candidate(
                         {
                             "arch": cfg.arch.value,
                             "in_channels": in_channels,
-                            "feature_config": cfg.feature_config.to_dict(),
+                            "feature_config": effective_feature_cfg.to_dict(),
                             "dilations": list(model.dilations) if model.dilations else None,
                             "use_aux_cleavage_head": use_aux_head,
                             "dropout": cfg.dropout,
@@ -501,7 +508,7 @@ def train_candidate(
             summary = {
                 "arch": cfg.arch.value,
                 "in_channels": in_channels,
-                "feature_config": cfg.feature_config.to_dict(),
+                "feature_config": effective_feature_cfg.to_dict(),
                 "dilations": list(model.dilations) if model.dilations else None,
                 "use_aux_cleavage_head": use_aux_head,
                 "val_fold": cfg.val_fold,

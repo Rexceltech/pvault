@@ -589,6 +589,65 @@ class TestV2ArchDropoutAndAuxCleavage(unittest.TestCase):
                 1,
             )
 
+    def test_pvtshd01_trained_checkpoint_normalizes_feature_config_and_evals_on_pvtshd02(self) -> None:
+        specs = [
+            {
+                "acc": "P30001",
+                "seq_len": 32,
+                "seq_hash64": 9101,
+                "cluster_id": 601,
+                "primary_class": TopoProteinClass.GLOBULAR,
+                "cv_fold": 1,
+            },
+            {
+                "acc": "P30002",
+                "seq_len": 36,
+                "seq_hash64": 9102,
+                "cluster_id": 602,
+                "primary_class": TopoProteinClass.GLOBULAR,
+                "cv_fold": 0,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            v1_dir = d / "shards_v1"
+            v2_dir = d / "shards_v2"
+            run_dir = d / "run_v1"
+            _write_synthetic_shard_dir(v1_dir, specs)
+            _write_synthetic_shard_dir(
+                v2_dir,
+                specs,
+                format_magic=PVTSHD_V2_MAGIC,
+                format_version=PVTSHD_V2_VERSION,
+                struct3d_channels=STRUCT_3D_CHANNELS_V2,
+            )
+            cfg = TrainConfig(
+                arch=ArchKind.A1,
+                max_epochs=1,
+                min_epochs=1,
+                threads=2,
+                use_bf16=False,
+                sampler=SamplerConfig(epoch_samples=2),
+            )
+            summary = train_candidate(v1_dir, run_dir, cfg, verify_sha256=True, recompute_transitive_folds=False)
+            self.assertEqual(summary["in_channels"], FEATURE_DIM_V1)
+            self.assertFalse(summary["feature_config"]["use_slab_channels"])
+            loaded, raw_ckpt = load_checkpoint(run_dir / "best.pt")
+            self.assertEqual(loaded.in_channels, FEATURE_DIM_V1)
+            self.assertFalse(raw_ckpt["feature_config"]["use_slab_channels"])
+            # Cross-corpus evaluation of the 59-ch PVTSHD01 checkpoint on PVTSHD02 shards MUST succeed cleanly
+            eval_v2 = evaluate_checkpoint_full(
+                run_dir / "best.pt",
+                v2_dir,
+                val_fold=0,
+                threads=2,
+                eval_int8=False,
+                verify_sha256=True,
+                recompute_transitive_folds=False,
+            )
+            self.assertEqual(eval_v2["in_channels"], FEATURE_DIM_V1)
+            self.assertIsNone(eval_v2["diagnostic_no_slab_ch"])
+
 
 if __name__ == "__main__":
     unittest.main()
