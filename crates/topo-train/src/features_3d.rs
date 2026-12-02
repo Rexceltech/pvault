@@ -154,6 +154,66 @@ pub fn collect_candidate_p3d_chains<S: VaultStorage>(
     out
 }
 
+/// Collects and ranks commercial-clean `AFDB` candidate `.p3d` chains deterministically by
+/// `(mean_plddt DESC, span_len DESC, chain_id ASC)`.
+fn rank_afdb_candidates<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
+    candidates: &[P3dChainId],
+) -> Vec<(u8, u16, u32, P3dChainId)> {
+    let view = p3d.index_view();
+    let soa = view.soa_3d();
+    let mut afdb_cands: Vec<(u8, u16, u32, P3dChainId)> = Vec::new();
+    for &cid in candidates {
+        let c_idx = cid.get() as usize;
+        let Some(entry) = view.chain_entry(cid) else {
+            continue;
+        };
+        let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
+        if is_commercial_afdb(src) {
+            let mean_p = soa.predicted_mean_plddt_at(c_idx).unwrap_or(0);
+            afdb_cands.push((mean_p, entry.span_len, cid.get(), cid));
+        }
+    }
+    afdb_cands.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    afdb_cands
+}
+
+/// Extracts strictly full-length commercial-clean `AFDB` 6-channel 3D input features
+/// (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`, NEVER `PDB100`) without running `RM-177` slab detection.
+#[must_use]
+pub fn extract_best_afdb_3d_features<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
+    accession: &str,
+    entry_name: &str,
+    precursor: &[Residue],
+    seq_hash: SeqHash64,
+) -> Option<Afdb3dFeatures> {
+    let candidates = collect_candidate_p3d_chains(p3d, accession, entry_name, seq_hash);
+    if candidates.is_empty() {
+        return None;
+    }
+    let afdb_cands = rank_afdb_candidates(p3d, &candidates);
+    for &(_, _, _, cid) in afdb_cands.iter().take(4) {
+        let Ok(chain) = p3d.load_chain(cid) else {
+            continue;
+        };
+        if !is_commercial_afdb(chain.source) || chain.span.start().as_usize() > 0 {
+            continue;
+        }
+        let Ok(atoms) = chain.ensemble.state0.reconstruct_full(&chain.residues) else {
+            continue;
+        };
+        if let Some(feats) = extract_strict_full_length_afdb_features(&chain, &atoms, precursor) {
+            return Some(feats);
+        }
+    }
+    None
+}
+
 /// Evaluates full-length `AFDB` 3D features (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`) and `RM-177` 3D
 /// membrane slabs over both `PDB100` and `AFDB` for a single precursor sequence.
 #[must_use]
@@ -173,22 +233,16 @@ pub fn evaluate_protein_3d<S: VaultStorage>(
     let view = p3d.index_view();
     let soa = view.soa_3d();
     let norm_acc = normalize_accession_stem(accession);
+    let afdb_cands = rank_afdb_candidates(p3d, &candidates);
 
-    // Partition candidates into deterministic best full-length AFDB and ranked PDB100 chains.
-    let mut afdb_cands: Vec<(u8, u16, u32, P3dChainId)> = Vec::new();
     let mut pdb_cands: Vec<(u16, u16, u8, u32, P3dChainId)> = Vec::new();
-
     for cid in candidates {
         let c_idx = cid.get() as usize;
-        let Some(entry) = view.chain_entry(cid) else {
+        let Some(_entry) = view.chain_entry(cid) else {
             continue;
         };
         let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
-        if is_commercial_afdb(src) {
-            let mean_p = soa.predicted_mean_plddt_at(c_idx).unwrap_or(0);
-            let span_len = entry.span_len;
-            afdb_cands.push((mean_p, span_len, cid.get(), cid));
-        } else if is_commercial_pdb(src) {
+        if is_commercial_pdb(src) {
             let eff_len =
                 view.effective_target_atom_len(cid, RefSegmentTarget::ExactAccession(&norm_acc));
             if eff_len == 0 {
@@ -202,12 +256,6 @@ pub fn evaluate_protein_3d<S: VaultStorage>(
         }
     }
 
-    // Best AFDB: highest mean pLDDT, longest span, lowest chain_id.
-    afdb_cands.sort_unstable_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
     // Best PDB100: highest target-modeled length, lowest resolution, lowest mean B, lowest chain_id.
     pdb_cands.sort_unstable_by(|a, b| {
         b.0.cmp(&a.0)

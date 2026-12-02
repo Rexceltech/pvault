@@ -18,11 +18,10 @@ use crate::mpnn::features::{
 };
 use crate::mpnn::format::{DecLayerWeights, MpnnWeightsView};
 use crate::mpnn::kernel::{
-    EDGE_TILE_RESIDUES, MPNN_MESSAGE_SCALE, MpnnScratch, PackedWeights, TiedTileEdgeMeta,
-    accum_vec_in_place, add_scaled_and_layer_norm_in_place, add_self_nbr_in_place,
-    apply_ffn_and_norm2, layer_norm_in_place, log_softmax_21, matmul_nt_packed,
-    run_edge_mlp_tail_in_place, run_edge_mlp_tail_into, run_encoder_layer, write_fused_w1_e_add2,
-    write_fused_w1_e_add3,
+    EDGE_TILE_RESIDUES, MPNN_MESSAGE_SCALE, MpnnScratch, TiedTileEdgeMeta, accum_vec_in_place,
+    add_scaled_and_layer_norm_in_place, add_self_nbr_in_place, apply_ffn_and_norm2,
+    layer_norm_in_place, log_softmax_21, matmul_nt_packed, run_edge_mlp_tail_in_place,
+    run_edge_mlp_tail_into, run_encoder_layer, write_fused_w1_e_add2, write_fused_w1_e_add3,
 };
 use crate::mpnn::{
     MEMBRANE_NUM_CLASSES, MPNN_CANONICAL_AA_COUNT, MPNN_VOCAB_SIZE, MembraneResidueLabel,
@@ -210,7 +209,7 @@ fn init_encoder_node_states(
     let mut class_lut = vec![0.0_f32; MEMBRANE_NUM_CLASSES * d];
     matmul_nt_packed(
         &v_basis,
-        PackedWeights::full(&mem.w_v),
+        mem.w_v.as_packed(),
         mem.w_v.bias,
         &mut class_lut,
         MEMBRANE_NUM_CLASSES,
@@ -381,7 +380,7 @@ fn project_to_log_probs(
     let mut logits_flat = vec![0.0_f32; len * MPNN_VOCAB_SIZE];
     matmul_nt_packed(
         h_v,
-        PackedWeights::full(&weights.w_out),
+        weights.w_out.as_packed(),
         weights.w_out.bias,
         &mut logits_flat,
         len,
@@ -424,7 +423,7 @@ fn run_unconditional_decoder_layer(
 
     matmul_nt_packed(
         h_v,
-        PackedWeights::col_block(&layer.w1, 0, d),
+        layer.w1.as_packed_col_block(0, d),
         layer.w1.bias,
         &mut scratch.node_self[..len * d],
         len,
@@ -432,14 +431,14 @@ fn run_unconditional_decoder_layer(
     );
     matmul_nt_packed(
         &encoded.h_v_enc,
-        PackedWeights::col_block(&layer.w1, 3 * d, d),
+        layer.w1.as_packed_col_block(3 * d, d),
         None,
         &mut scratch.node_enc_nbr[..len * d],
         len,
         false,
     );
 
-    let w1_edge = PackedWeights::col_block(&layer.w1, d, d);
+    let w1_edge = layer.w1.as_packed_col_block(d, d);
     let mut q0 = 0;
     while q0 < len {
         let q1 = (q0 + EDGE_TILE_RESIDUES).min(len);
@@ -580,7 +579,7 @@ fn prepare_causal_node_projections(
 
     matmul_nt_packed(
         h_v,
-        PackedWeights::col_block(&layer.w1, 0, d),
+        layer.w1.as_packed_col_block(0, d),
         layer.w1.bias,
         &mut scratch.node_self[..len * d],
         len,
@@ -588,7 +587,7 @@ fn prepare_causal_node_projections(
     );
     matmul_nt_packed(
         &scratch.h_s[..len * d],
-        PackedWeights::col_block(&layer.w1, 2 * d, d),
+        layer.w1.as_packed_col_block(2 * d, d),
         None,
         &mut scratch.node_seq[..len * d],
         len,
@@ -596,7 +595,7 @@ fn prepare_causal_node_projections(
     );
     matmul_nt_packed(
         h_v,
-        PackedWeights::col_block(&layer.w1, 3 * d, d),
+        layer.w1.as_packed_col_block(3 * d, d),
         None,
         &mut scratch.node_nbr[..len * d],
         len,
@@ -604,7 +603,7 @@ fn prepare_causal_node_projections(
     );
     matmul_nt_packed(
         &encoded.h_v_enc,
-        PackedWeights::col_block(&layer.w1, 3 * d, d),
+        layer.w1.as_packed_col_block(3 * d, d),
         None,
         &mut scratch.node_enc_nbr[..len * d],
         len,
@@ -629,7 +628,7 @@ fn run_causal_decoder_layer(
     let d = encoded.hidden_dim;
     prepare_causal_node_projections(layer, encoded, h_v, scratch);
 
-    let w1_edge = PackedWeights::col_block(&layer.w1, d, d);
+    let w1_edge = layer.w1.as_packed_col_block(d, d);
     let mut q0 = 0;
     while q0 < len {
         let q1 = (q0 + EDGE_TILE_RESIDUES).min(len);
@@ -1092,7 +1091,7 @@ fn eval_and_scatter_tied_layer0_tile(
 
     matmul_nt_packed(
         &encoded.h_e[tile_start..tile_end],
-        PackedWeights::col_block(&layer.w1, d, d),
+        layer.w1.as_packed_col_block(d, d),
         None,
         &mut scratch.w1_e_tile[..tile_edges * d],
         tile_edges,
@@ -1152,7 +1151,7 @@ fn run_tied_decoder_layer0(
 
     matmul_nt_packed(
         &encoded.h_v_enc,
-        PackedWeights::col_block(&layer.w1, 0, d),
+        layer.w1.as_packed_col_block(0, d),
         layer.w1.bias,
         &mut scratch.node_self[..len * d],
         len,
@@ -1160,7 +1159,7 @@ fn run_tied_decoder_layer0(
     );
     matmul_nt_packed(
         &scratch.h_s[..len * d],
-        PackedWeights::col_block(&layer.w1, 2 * d, d),
+        layer.w1.as_packed_col_block(2 * d, d),
         None,
         &mut scratch.node_seq[..len * d],
         len,
@@ -1168,7 +1167,7 @@ fn run_tied_decoder_layer0(
     );
     matmul_nt_packed(
         &encoded.h_v_enc,
-        PackedWeights::col_block(&layer.w1, 3 * d, d),
+        layer.w1.as_packed_col_block(3 * d, d),
         None,
         &mut scratch.node_enc_nbr[..len * d],
         len,
@@ -1380,7 +1379,7 @@ fn eval_tied_higher_tile_all_levels(
     if ctx.use_w1_e_tile {
         matmul_nt_packed(
             &encoded.h_e[tile_start..tile_end],
-            PackedWeights::col_block(&layer.w1, d, d),
+            layer.w1.as_packed_col_block(d, d),
             None,
             &mut scratch.w1_e_tile[..tile_edges * d],
             tile_edges,
@@ -1392,7 +1391,7 @@ fn eval_tied_higher_tile_all_levels(
         if !ctx.use_w1_e_tile {
             matmul_nt_packed(
                 &encoded.h_e[tile_start..tile_end],
-                PackedWeights::col_block(&layer.w1, d, d),
+                layer.w1.as_packed_col_block(d, d),
                 None,
                 &mut scratch.tile_a[..tile_edges * d],
                 tile_edges,
@@ -1456,7 +1455,7 @@ fn run_tied_decoder_higher_layer(
 
     matmul_nt_packed(
         &scratch.h_s[..len * d],
-        PackedWeights::col_block(&layer.w1, 2 * d, d),
+        layer.w1.as_packed_col_block(2 * d, d),
         None,
         &mut scratch.node_seq[..len * d],
         len,
@@ -1464,7 +1463,7 @@ fn run_tied_decoder_higher_layer(
     );
     matmul_nt_packed(
         &encoded.h_v_enc,
-        PackedWeights::col_block(&layer.w1, 3 * d, d),
+        layer.w1.as_packed_col_block(3 * d, d),
         None,
         &mut scratch.node_enc_nbr[..len * d],
         len,
@@ -1472,7 +1471,7 @@ fn run_tied_decoder_higher_layer(
     );
     matmul_nt_packed(
         &scratch.h_v_levels_prev[lv_start * len * d..n_levels * len * d],
-        PackedWeights::col_block(&layer.w1, 0, d),
+        layer.w1.as_packed_col_block(0, d),
         layer.w1.bias,
         &mut scratch.w1_vi_levels[..active_levels * len * d],
         active_levels * len,
@@ -1480,7 +1479,7 @@ fn run_tied_decoder_higher_layer(
     );
     matmul_nt_packed(
         &scratch.h_v_levels_prev[..n_levels * len * d],
-        PackedWeights::col_block(&layer.w1, 3 * d, d),
+        layer.w1.as_packed_col_block(3 * d, d),
         None,
         &mut scratch.w1_vj_levels[..n_levels * len * d],
         n_levels * len,
@@ -2050,7 +2049,7 @@ fn eval_tied_layer0_partner_pass(
         .h_v_partner_prev
         .copy_from_slice(&encoded.h_v_enc[target_len * d..total_len * d]);
 
-    let w1_edge = PackedWeights::col_block(&layer.w1, d, d);
+    let w1_edge = layer.w1.as_packed_col_block(d, d);
     let mut q0 = target_len;
     while q0 < total_len {
         let q1 = (q0 + EDGE_TILE_RESIDUES).min(total_len);
@@ -2146,7 +2145,7 @@ fn eval_and_scatter_tied_layer0_tile_target_only(
     let tile_end = q1 * k_eff * d;
     matmul_nt_packed(
         &encoded.h_e[tile_start..tile_end],
-        PackedWeights::col_block(&layer.w1, d, d),
+        layer.w1.as_packed_col_block(d, d),
         None,
         &mut scratch.w1_e_tile[..tile_edges * d],
         tile_edges,
@@ -2204,7 +2203,7 @@ fn run_tied_decoder_layer0_target_only(
 
     matmul_nt_packed(
         &encoded.h_v_enc,
-        PackedWeights::col_block(&layer.w1, 0, d),
+        layer.w1.as_packed_col_block(0, d),
         layer.w1.bias,
         &mut scratch.node_self[..total_len * d],
         total_len,
@@ -2212,7 +2211,7 @@ fn run_tied_decoder_layer0_target_only(
     );
     matmul_nt_packed(
         &scratch.h_s[..total_len * d],
-        PackedWeights::col_block(&layer.w1, 2 * d, d),
+        layer.w1.as_packed_col_block(2 * d, d),
         None,
         &mut scratch.node_seq[..total_len * d],
         total_len,
@@ -2220,7 +2219,7 @@ fn run_tied_decoder_layer0_target_only(
     );
     matmul_nt_packed(
         &encoded.h_v_enc,
-        PackedWeights::col_block(&layer.w1, 3 * d, d),
+        layer.w1.as_packed_col_block(3 * d, d),
         None,
         &mut scratch.node_enc_nbr[..total_len * d],
         total_len,
@@ -2288,14 +2287,14 @@ fn eval_tied_higher_partner_pass(
     scratch.h_v_partner_cur.resize(partner_len * d, 0.0);
     matmul_nt_packed(
         &scratch.h_v_partner_prev[..partner_len * d],
-        PackedWeights::col_block(&layer.w1, 0, d),
+        layer.w1.as_packed_col_block(0, d),
         layer.w1.bias,
         &mut scratch.w1_vi_partner[..partner_len * d],
         partner_len,
         false,
     );
 
-    let w1_edge = PackedWeights::col_block(&layer.w1, d, d);
+    let w1_edge = layer.w1.as_packed_col_block(d, d);
     let mut q0 = target_len;
     while q0 < total_len {
         let q1 = (q0 + EDGE_TILE_RESIDUES).min(total_len);
@@ -2486,7 +2485,7 @@ fn eval_tied_higher_tile_all_levels_target_only(
     if ctx.use_w1_e_tile {
         matmul_nt_packed(
             &encoded.h_e[tile_start..tile_end],
-            PackedWeights::col_block(&layer.w1, d, d),
+            layer.w1.as_packed_col_block(d, d),
             None,
             &mut scratch.w1_e_tile[..tile_edges * d],
             tile_edges,
@@ -2498,7 +2497,7 @@ fn eval_tied_higher_tile_all_levels_target_only(
         if !ctx.use_w1_e_tile {
             matmul_nt_packed(
                 &encoded.h_e[tile_start..tile_end],
-                PackedWeights::col_block(&layer.w1, d, d),
+                layer.w1.as_packed_col_block(d, d),
                 None,
                 &mut scratch.tile_a[..tile_edges * d],
                 tile_edges,
@@ -2560,7 +2559,7 @@ fn prepare_tied_higher_target_only_projections(
 
     matmul_nt_packed(
         &scratch.h_s[..total_len * d],
-        PackedWeights::col_block(&layer.w1, 2 * d, d),
+        layer.w1.as_packed_col_block(2 * d, d),
         None,
         &mut scratch.node_seq[..total_len * d],
         total_len,
@@ -2568,7 +2567,7 @@ fn prepare_tied_higher_target_only_projections(
     );
     matmul_nt_packed(
         &encoded.h_v_enc,
-        PackedWeights::col_block(&layer.w1, 3 * d, d),
+        layer.w1.as_packed_col_block(3 * d, d),
         None,
         &mut scratch.node_enc_nbr[..total_len * d],
         total_len,
@@ -2576,7 +2575,7 @@ fn prepare_tied_higher_target_only_projections(
     );
     matmul_nt_packed(
         &scratch.h_v_partner_prev[..partner_len * d],
-        PackedWeights::col_block(&layer.w1, 3 * d, d),
+        layer.w1.as_packed_col_block(3 * d, d),
         None,
         &mut scratch.w1_vj_partner[..partner_len * d],
         partner_len,
@@ -2633,7 +2632,7 @@ fn run_tied_decoder_higher_layer_target_only(
 
     matmul_nt_packed(
         &scratch.h_v_levels_prev[lv_start * target_len * d..n_levels * target_len * d],
-        PackedWeights::col_block(&layer.w1, 0, d),
+        layer.w1.as_packed_col_block(0, d),
         layer.w1.bias,
         &mut scratch.w1_vi_levels[..active_levels * target_len * d],
         active_levels * target_len,
@@ -2641,7 +2640,7 @@ fn run_tied_decoder_higher_layer_target_only(
     );
     matmul_nt_packed(
         &scratch.h_v_levels_prev[..n_levels * target_len * d],
-        PackedWeights::col_block(&layer.w1, 3 * d, d),
+        layer.w1.as_packed_col_block(3 * d, d),
         None,
         &mut scratch.w1_vj_levels[..n_levels * target_len * d],
         n_levels * target_len,

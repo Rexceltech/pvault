@@ -1337,6 +1337,86 @@ fn bench_pv3dcof2(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_pvtopo_a1(c: &mut Criterion) {
+    use pvault_core::biophysics::pvtopo::{
+        CoarseTaxonomy, PVTOPO_MSA_CHANNELS, PVTOPO_STRUCT_3D_CHANNELS, PvTopo3dInput, PvTopoInput,
+        PvTopoMsaInput, PvTopoScratch, build_synthetic_a1_pvtopo_buf, infer_pvtopo,
+    };
+
+    let mut group = c.benchmark_group("pvtopo_a1");
+    let dilations = [1u16, 2, 4, 8, 16, 32];
+    let temps = [0.9728_f32, 0.9528, 0.8674, 0.8638];
+    let buf_k1 = build_synthetic_a1_pvtopo_buf(1, 128, 6, &dilations, temps)
+        .expect("build synthetic K=1 PVTOPO01");
+    let buf_k5 = build_synthetic_a1_pvtopo_buf(5, 128, 6, &dilations, temps)
+        .expect("build synthetic K=5 PVTOPO01");
+    let view_k1 = buf_k1.as_view().expect("view K=1");
+    let view_k5 = buf_k5.as_view().expect("view K=5");
+
+    let seq400: Vec<Residue> = (0..400).map(|i| Residue::ALL[i % 20]).collect();
+    let msa400 = vec![0.05_f32; 400 * PVTOPO_MSA_CHANNELS];
+    let has_msa400 = vec![true; 400];
+    let s3d400 = vec![0.5_f32; 400 * PVTOPO_STRUCT_3D_CHANNELS];
+    let has_3d400 = vec![true; 400];
+    let inp400 = PvTopoInput::from_residues(&seq400)
+        .with_msa(PvTopoMsaInput {
+            profile_f32: &msa400,
+            has_msa_col: &has_msa400,
+        })
+        .with_struct_3d(PvTopo3dInput {
+            features_f32: &s3d400,
+            has_3d_col: &has_3d400,
+        })
+        .with_coarse_tax(CoarseTaxonomy::Euk);
+
+    group.throughput(Throughput::Elements(400));
+    group.bench_function("pvtopo_a1_400aa_1member", |b| {
+        let mut scratch = PvTopoScratch::new();
+        b.iter(|| {
+            let pred = infer_pvtopo(black_box(&view_k1), black_box(&inp400), &mut scratch)
+                .expect("pvtopo K=1 400aa");
+            black_box(pred.log_z)
+        });
+    });
+
+    group.bench_function("pvtopo_a1_400aa_5fold", |b| {
+        let mut scratch = PvTopoScratch::new();
+        b.iter(|| {
+            let pred = infer_pvtopo(black_box(&view_k5), black_box(&inp400), &mut scratch)
+                .expect("pvtopo K=5 400aa");
+            black_box(pred.log_z)
+        });
+    });
+
+    let seq4000: Vec<Residue> = (0..4_000).map(|i| Residue::ALL[i % 20]).collect();
+    let msa4000 = vec![0.05_f32; 4_000 * PVTOPO_MSA_CHANNELS];
+    let has_msa4000 = vec![true; 4_000];
+    let s3d4000 = vec![0.5_f32; 4_000 * PVTOPO_STRUCT_3D_CHANNELS];
+    let has_3d4000 = vec![true; 4_000];
+    let inp4000 = PvTopoInput::from_residues(&seq4000)
+        .with_msa(PvTopoMsaInput {
+            profile_f32: &msa4000,
+            has_msa_col: &has_msa4000,
+        })
+        .with_struct_3d(PvTopo3dInput {
+            features_f32: &s3d4000,
+            has_3d_col: &has_3d4000,
+        })
+        .with_coarse_tax(CoarseTaxonomy::Euk);
+
+    group.throughput(Throughput::Elements(4_000));
+    group.bench_function("pvtopo_a1_4000aa_1member", |b| {
+        let mut scratch = PvTopoScratch::new();
+        b.iter(|| {
+            let pred = infer_pvtopo(black_box(&view_k1), black_box(&inp4000), &mut scratch)
+                .expect("pvtopo K=1 4000aa");
+            black_box(pred.log_z)
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_packed_and_simd,
@@ -1344,6 +1424,7 @@ criterion_group!(
     bench_biophysics,
     bench_epistasis_contacts,
     bench_epistasis_batch,
-    bench_pv3dcof2
+    bench_pv3dcof2,
+    bench_pvtopo_a1
 );
 criterion_main!(benches);

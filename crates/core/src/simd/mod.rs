@@ -211,6 +211,7 @@ pub(super) fn max_u16_64_sse2(bins: &[u16; 64]) -> u16 {
     }
 }
 
+pub mod blis_gemm;
 pub mod ekeberg;
 pub mod gaussian_splat;
 pub mod sha256_hw;
@@ -221,6 +222,7 @@ pub mod swar_pack;
 pub mod teddy;
 pub mod trace_dp;
 
+pub use self::blis_gemm::*;
 pub use self::ekeberg::*;
 pub use self::gaussian_splat::*;
 pub use self::sha256_hw::*;

@@ -11,7 +11,7 @@
 use crate::math::{cross, dist_sq, sub};
 use crate::mpnn::format::{MAX_MPNN_K_NEIGHBORS, MAX_MPNN_MAX_REL_POS, MpnnWeightsView};
 use crate::mpnn::kernel::{
-    MpnnScratch, PackedWeights, add_and_layer_norm_in_place, exp_neg_f32, matmul_nt_packed,
+    MpnnScratch, add_and_layer_norm_in_place, exp_neg_f32, matmul_nt_packed,
 };
 use crate::mpnn::{
     MEMBRANE_INTERFACE_FLANK_RESIDUES, MembraneResidueLabel, MpnnBackboneInput, MpnnInputError,
@@ -289,7 +289,7 @@ pub(crate) fn precompute_pos_emb_lut(weights: &MpnnWeightsView<'_>, lut_out: &mu
     lut_out.resize(buckets * d, 0.0);
     matmul_nt_packed(
         &e_pos_all,
-        PackedWeights::col_block(&weights.edge_embedding, 0, p),
+        weights.edge_embedding.as_packed_col_block(0, p),
         None,
         lut_out,
         buckets,
@@ -782,7 +782,7 @@ pub(crate) fn extract_initial_edge_embeddings_from_prepared(
         let e_slice = &mut scratch.tile_a[..tile_edges * d];
         matmul_nt_packed(
             rbf_slice,
-            PackedWeights::col_block(&weights.edge_embedding, p, rbf_dim),
+            weights.edge_embedding.as_packed_col_block(p, rbf_dim),
             None,
             e_slice,
             tile_edges,
@@ -800,7 +800,7 @@ pub(crate) fn extract_initial_edge_embeddings_from_prepared(
         let h_e_tile = &mut h_e_out[q0 * k_eff * d..q1 * k_eff * d];
         matmul_nt_packed(
             e_slice,
-            PackedWeights::full(&weights.w_e),
+            weights.w_e.as_packed(),
             weights.w_e.bias,
             h_e_tile,
             tile_edges,
@@ -850,7 +850,7 @@ pub(crate) fn extract_initial_edge_embeddings(
         let e_slice = &mut scratch.tile_a[..tile_edges * d];
         matmul_nt_packed(
             rbf_slice,
-            PackedWeights::col_block(&weights.edge_embedding, p, rbf_dim),
+            weights.edge_embedding.as_packed_col_block(p, rbf_dim),
             None,
             e_slice,
             tile_edges,
@@ -881,7 +881,7 @@ pub(crate) fn extract_initial_edge_embeddings(
         let h_e_tile = &mut h_e_out[q0 * k_eff * d..q1 * k_eff * d];
         matmul_nt_packed(
             e_slice,
-            PackedWeights::full(&weights.w_e),
+            weights.w_e.as_packed(),
             weights.w_e.bias,
             h_e_tile,
             tile_edges,

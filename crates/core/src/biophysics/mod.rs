@@ -921,6 +921,7 @@ pub mod n_degron;
 pub mod nucleotide;
 pub mod overflow;
 pub mod predicate;
+pub mod pvtopo;
 pub mod signalp_hmm;
 mod signalp_hmm_luts;
 pub mod soa_view;

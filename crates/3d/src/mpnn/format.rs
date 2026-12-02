@@ -367,7 +367,39 @@ pub struct LinearWeights<'a> {
     pub in_dim: usize,
 }
 
-impl LinearWeights<'_> {
+impl<'a> LinearWeights<'a> {
+    /// Zero-copy full-matrix [`pvault_core::simd::PackedWeights`] view.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_packed(&self) -> pvault_core::simd::PackedWeights<'a> {
+        pvault_core::simd::PackedWeights {
+            panels: self.panels,
+            tail: self.tail,
+            out_dim: self.out_dim,
+            in_dim: self.in_dim,
+            full_in_dim: self.in_dim,
+            col_offset: 0,
+        }
+    }
+
+    /// Zero-copy column-slice [`pvault_core::simd::PackedWeights`] view over `[col_offset..col_offset + in_dim)`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_packed_col_block(
+        &self,
+        col_offset: usize,
+        in_dim: usize,
+    ) -> pvault_core::simd::PackedWeights<'a> {
+        pvault_core::simd::PackedWeights {
+            panels: self.panels,
+            tail: self.tail,
+            out_dim: self.out_dim,
+            in_dim,
+            full_in_dim: self.in_dim,
+            col_offset,
+        }
+    }
+
     /// Reads logical matrix element `(row, col)` from the pre-packed panel or row-major tail.
     #[inline]
     #[must_use]
