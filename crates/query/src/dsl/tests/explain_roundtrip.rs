@@ -1223,7 +1223,7 @@ fn test_dsl_spot_fixes_abs_8_non_negative_biophys_roundtrip_and_equiv() -> anyho
         "cys",
         "pro",
         "trp_tyr",
-        "a280",
+        "a280_01pct",
         "pi",
         "mw",
         "aliphatic_index",

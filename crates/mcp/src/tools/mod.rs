@@ -83,14 +83,26 @@ impl<S: VaultStorage> McpServer<S> {
             return Ok((MetadataFilterSpec::new(FilterExpr::All), None));
         }
         let bare_handle = match &expr {
-            FilterExpr::Handle(raw) => raw.parse::<crate::handle_store::ResultSetHandleId>().ok(),
+            FilterExpr::Handle(raw) => raw
+                .parse::<crate::handle_store::ResultSetHandleId>()
+                .ok()
+                .filter(|&id| self.audit_handle_policy.allows_result_set_read(id)),
             _ => None,
         };
         let resolved = expr.resolve_handles(&mut |raw_handle| {
             let entry = self
                 .handles
-                .get_by_str_for_vault(raw_handle, reader, concrete_vault_opt)?
-                .ok_or_else(|| anyhow::anyhow!("Unknown ResultSetHandleId: {raw_handle}"))?;
+                .get_by_str_for_vault_with_policy(
+                    self.audit_handle_policy,
+                    raw_handle,
+                    reader,
+                    concrete_vault_opt,
+                )?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unknown, expired, or unauthorized ResultSetHandleId: {raw_handle}"
+                    )
+                })?;
             Ok(pvault_query::dsl::ScopedBitmap::vault_seqs(
                 concrete_vault_opt.map(std::sync::Arc::from),
                 entry.seq_bitmap.clone(),
@@ -116,10 +128,29 @@ impl<S: VaultStorage> McpServer<S> {
         target: &str,
     ) -> anyhow::Result<Vec<ClusterId>> {
         let reader = svc.reader();
-        if let Some(entry) = self
-            .handles
-            .get_by_str_for_vault(target, reader, target_vault_name)?
-        {
+        if crate::handle_store::ResultSetHandleId::looks_like_handle_token(target) {
+            let id: crate::handle_store::ResultSetHandleId = target.parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid result-set handle '{target}'; expected '@h_0001' or '@h_<16-hex>'"
+                )
+            })?;
+            let entry = self
+                .handles
+                .get_for_vault_with_policy(
+                    self.audit_handle_policy,
+                    id,
+                    reader,
+                    target_vault_name,
+                )
+                .map_err(|e| {
+                    if e.to_string().contains("Cross-vault handle mismatch") {
+                        e
+                    } else {
+                        anyhow::anyhow!(
+                            "Unknown, expired, or unauthorized result-set handle '{target}' in this MCP session; re-run pvault_query, pvault_search_homologs, pvault_lookup_accession, or pvault_inspect_cluster(slice_subclade=true) to obtain a fresh handle"
+                        )
+                    }
+                })?;
             let cluster_bm = if let Some(umask) = svc.universe_mask()
                 && !(entry.universe_scope == crate::handle_store::HandleUniverseScope::TierMasked
                     && target_vault_name
@@ -135,8 +166,9 @@ impl<S: VaultStorage> McpServer<S> {
             if cids.is_empty() {
                 anyhow::bail!("Handle {target} has no matched clusters");
             }
-            Ok(cids)
-        } else if let Ok(raw_c) = target.trim_start_matches("cluster_").parse::<u32>() {
+            return Ok(cids);
+        }
+        if let Ok(raw_c) = target.trim_start_matches("cluster_").parse::<u32>() {
             let cid = ClusterId::new(raw_c).ok_or_else(|| anyhow::anyhow!("Invalid cluster_id"))?;
             Ok(vec![reader.resolve_cluster(ClusterSelector::ById(cid))?])
         } else {

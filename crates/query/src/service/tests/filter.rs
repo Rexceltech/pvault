@@ -727,7 +727,7 @@ fn assert_precomputed_biophys_cluster_counts<S: pvault_storage::backend::VaultSt
         "pi <= 5.5 AND charge < -1.0 AND gravy < -0.2",
         "pi <= 10.0 AND charge < 10.0 AND gravy < 5.0",
         "pi <= 10.0",
-        "pro >= 1 AND a280 = 0.0..5.0 AND fcr = 0.0..1.0 AND max_hydro_19 <= 4.5",
+        "pro >= 1 AND a280_01pct = 0.0..5.0 AND fcr = 0.0..1.0 AND max_hydro_19 <= 4.5",
     ] {
         let spec = MetadataFilterSpec::parse_where(Some(biophys_q))?;
         let (bm, cnt_src) = service.evaluate_filter_expr_with_cluster_count(&spec.expr)?;

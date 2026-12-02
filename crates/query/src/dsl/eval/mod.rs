@@ -1481,9 +1481,9 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                     sort::OverflowSortSpec::ProPct => {
                         dir.to_u16_primary(sort::exact_residue_pct_bp(dto.pro_count, seq_len))
                     }
-                    sort::OverflowSortSpec::A280 => {
-                        dir.to_u16_primary(pvault_core::biophysics::quantize_a280_x100(dto.a280))
-                    }
+                    sort::OverflowSortSpec::A280 => dir.to_u16_primary(
+                        pvault_core::biophysics::quantize_a280_x100(dto.a280_01pct),
+                    ),
                     sort::OverflowSortSpec::Charge => {
                         let x10 = pvault_core::biophysics::quantize_charge_x10(dto.net_charge_ph74);
                         let biased = sort::biased_charge_x10(x10);

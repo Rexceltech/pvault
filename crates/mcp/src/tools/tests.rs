@@ -1319,7 +1319,7 @@ fn test_mcp_bare_handle_tier_mask_isolation_and_search_homologs_handle_routing()
 
     let seed_res = mcp.call_tool(
         "pvault_query",
-        &json!({ "query": format!("FROM pfam_a_seed WHERE @{full_hid}") }),
+        &json!({ "query": format!("FROM pfam_a_seed WHERE {full_hid}") }),
     )?;
     assert_eq!(
         seed_res["matched_seq_count"].as_u64(),
@@ -1340,7 +1340,7 @@ fn test_mcp_bare_handle_tier_mask_isolation_and_search_homologs_handle_routing()
         .to_owned();
     let re_full = mcp.call_tool(
         "pvault_query",
-        &json!({ "query": format!("FROM pfam_a WHERE @{lk_hid}") }),
+        &json!({ "query": format!("FROM pfam_a WHERE {lk_hid}") }),
     )?;
     assert_eq!(re_full["vault"].as_str(), Some("pfam_a"));
     assert_ne!(re_full["handle_id"].as_str(), Some(lk_hid.as_str()));
@@ -1351,7 +1351,7 @@ fn test_mcp_bare_handle_tier_mask_isolation_and_search_homologs_handle_routing()
         &json!({
             "vault": "both",
             "query": "ACDEFGHIKLMNPQRSTVWY",
-            "where": format!("@{full_hid}"),
+            "where": full_hid,
             "min_pct_id": 20
         }),
     )?;
@@ -2551,6 +2551,311 @@ fn audit_ki12_default_mcp_inline_trim_omits_chain_passed_and_unrequested_epistas
     assert!(
         chain_doc["chain"].get("buffer_audit").is_some(),
         "Spilled /chain/1 must preserve full untrimmed parent buffer_audit"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_constellation_schema_example_drift_guard_both_transports() {
+    for transport in [
+        crate::McpTransportKind::RemoteHttp,
+        crate::McpTransportKind::LocalStdio,
+    ] {
+        let payload = crate::protocol::list_tools_payload_for_transport(transport);
+        let tools = payload["tools"].as_array().expect("tools array");
+        let measure = tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some("pvault_measure_3d_geometry"))
+            .expect("pvault_measure_3d_geometry schema");
+        let desc = measure["inputSchema"]["properties"]["constellation"]["description"]
+            .as_str()
+            .expect("constellation description");
+        assert!(
+            !desc.contains(":ca") && !desc.contains("H-D-S:4.5,6.0"),
+            "stale broken constellation syntax found in {transport:?}: {desc}"
+        );
+        // Extract the example after "e.g. '" up to the closing "'".
+        let (_, rest) = desc
+            .split_once("e.g. '")
+            .expect("constellation description must include e.g. '...' example");
+        let (example, _) = rest
+            .split_once('\'')
+            .expect("constellation example must be single-quoted");
+        pvault_3d::constellation::ConstellationSpec::parse(example).unwrap_or_else(|e| {
+            panic!("schema example '{example}' in {transport:?} failed to parse: {e}")
+        });
+    }
+}
+
+fn build_cross_tool_contracts_server(
+    tmp: &tempfile::TempDir,
+) -> anyhow::Result<crate::McpServer<pvault_storage::backend::LocalMmapStorage>> {
+    use pvault_core::types::{TopologyMode, VaultEntityKind};
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    // 20-aa realistic sequence containing Trp/Tyr for non-zero a280_01pct.
+    let seq_a = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+    let seq_b = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKM";
+    let sto_sp = format!(
+        "# STOCKHOLM 1.0\n#=GF ID CarbAnhyd\n#=GF AC SP00001\nsp|P00918|CAH2_HUMAN {seq_a}\nsp|P00919|CAH3_HUMAN {seq_b}\n//\n"
+    );
+    let sto_pf = format!(
+        "# STOCKHOLM 1.0\n#=GF ID Carb_anhydrase\n#=GF AC PF00194.25\nP00918/1-30 {seq_a}\nQ99999/1-30 {seq_b}\n//\n"
+    );
+    let sp_path = tmp.path().join("sprot.pvault");
+    let pf_path = tmp.path().join("pfam.pvault");
+
+    let mut w_sp = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein);
+    parse_stockholm_stream(Cursor::new(sto_sp.as_bytes()), |c| w_sp.add_cluster(c))?;
+    w_sp.finish(&sp_path)?;
+
+    let mut w_pf =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
+    parse_stockholm_stream(Cursor::new(sto_pf.as_bytes()), |c| w_pf.add_cluster(c))?;
+    w_pf.finish(&pf_path)?;
+
+    let p3d_path = write_demo_p3d_fixture(tmp.path(), "1N8Z_B")?;
+    let p3d = Arc::new(pvault_storage::p3d::StructureVaultReader::open(
+        pvault_storage::p3d::LocalP3dMmapStorage::open(&p3d_path)?,
+    )?);
+
+    let r_sp = Arc::new(VaultReader::open(LocalMmapStorage::open(&sp_path)?)?);
+    let r_pf = Arc::new(VaultReader::open(LocalMmapStorage::open(&pf_path)?)?);
+    let svc_sp = VaultService::new(Arc::clone(&r_sp)).with_structure_vault(Arc::clone(&p3d));
+    let svc_pf = VaultService::new(Arc::clone(&r_pf)).with_structure_vault(Arc::clone(&p3d));
+
+    Ok(crate::McpServer::with_shared(Arc::clone(&r_sp))
+        .with_default_vault_name("sprot")
+        .with_structure_vault(p3d)
+        .with_named_vault("sprot", svc_sp)
+        .with_named_vault("pfam", svc_pf)
+        .with_vault_group("all", vec!["sprot".to_owned(), "pfam".to_owned()])
+        .with_vault_group("only_sp", vec!["sprot".to_owned()]))
+}
+
+#[test]
+fn test_cross_tool_overview_domain_arch_guard_homolog_accession_and_a280_01pct()
+-> anyhow::Result<()> {
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let mut mcp = build_cross_tool_contracts_server(&tmp)?;
+
+    // Item 3: vault_overview(vault="all") returns group aggregate + members with deduplicated .p3d conformations.
+    let ov_all = mcp.call_tool("pvault_vault_overview", &json!({ "vault": "all" }))?;
+    assert!(serde_json::to_string(&ov_all)?.len() < crate::MAX_MCP_RESPONSE_BYTES);
+    assert_eq!(ov_all["vault_group"].as_str(), Some("all"));
+    assert_eq!(ov_all["aggregate"]["total_sequences"].as_u64(), Some(4));
+    assert_eq!(ov_all["aggregate"]["total_clusters"].as_u64(), Some(2));
+    assert_eq!(ov_all["aggregate"]["total_conformations"].as_u64(), Some(1));
+    assert_eq!(ov_all["members"].as_array().map(Vec::len), Some(2));
+
+    // Single-vault overview remains unchanged.
+    let ov_sp = mcp.call_tool("pvault_vault_overview", &json!({ "vault": "sprot" }))?;
+    assert!(ov_sp.get("vault_group").is_none());
+    assert_eq!(ov_sp["total_sequences"].as_u64(), Some(2));
+
+    // Item 5: homolog_align auto-resolves bare UniProt stem ("P00918"), PDB chain ("1N8Z_B"), and raw AA.
+    let h_stem = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({ "vault": "sprot", "mode": "homolog_align", "query": "P00918", "min_pct_id": 20 }),
+    )?;
+    assert!(
+        h_stem["handle_id"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("@h_"))
+    );
+    assert!(
+        h_stem["resolved_query_accession"]
+            .as_str()
+            .is_some_and(|a| a.contains("P00918"))
+    );
+    let h_pdb = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({ "vault": "sprot", "mode": "homolog_align", "query": "1N8Z_B", "min_pct_id": 20 }),
+    )?;
+    assert_eq!(h_pdb["resolved_query_accession"].as_str(), Some("1N8Z_B"));
+
+    let bad_q = mcp
+        .call_tool(
+            "pvault_search_homologs",
+            &json!({ "vault": "sprot", "mode": "homolog_align", "query": "NOT_AN_ACC_999" }),
+        )
+        .expect_err("unknown non-AA non-accession token must fail cleanly");
+    assert!(bad_q.to_string().contains("did not match any accession"));
+
+    // Item 7: domain_architecture rejects Pfam family IDs with actionable hint.
+    let pfam_err = mcp
+        .call_tool(
+            "pvault_lookup_accession",
+            &json!({ "mode": "domain_architecture", "query": "PF00194" }),
+        )
+        .expect_err("Pfam ID must be rejected in domain_architecture");
+    let pfam_msg = pfam_err.to_string();
+    assert!(pfam_msg.contains("PF00194") && pfam_msg.contains("pvault_query"));
+
+    // Item 8: canonical `a280_01pct` works; legacy `a280` / `a280_desc` fail closed.
+    let q_ok = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM sprot WHERE a280_01pct >= 0.1 ORDER BY a280_01pct DESC SELECT accession, a280_01pct" }),
+    )?;
+    assert_eq!(q_ok["matched_seq_count"].as_u64(), Some(2));
+    assert!(q_ok["records"][0]["a280_01pct"].is_number());
+    assert!(q_ok["records"][0].get("a280").is_none());
+    let lk_sp = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "sprot", "query": "P00918" }),
+    )?;
+    assert!(lk_sp["matches"][0]["biophysics"]["a280_01pct"].is_number());
+    assert!(lk_sp["matches"][0]["biophysics"].get("a280").is_none());
+    assert!(
+        mcp.call_tool(
+            "pvault_query",
+            &json!({ "query": "FROM sprot WHERE a280 >= 0.1" })
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_cross_tool_federated_handles_fail_closed_and_artifact_resources() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let mut mcp = build_cross_tool_contracts_server(&tmp)?;
+
+    // Item 6: lookup_accession(vault="all") mints a wire "@h_..." handle preferring FullLengthProtein ("sprot").
+    let lk_all = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "all", "query": "P00918" }),
+    )?;
+    let lk_h = lk_all["handle_id"]
+        .as_str()
+        .expect("federated lookup_accession must mint handle_id")
+        .to_owned();
+    assert!(lk_h.starts_with("@h_"), "expected leading '@': {lk_h}");
+    assert_eq!(lk_all["handle_vault"].as_str(), Some("sprot"));
+
+    // Federated `FROM all WHERE @h_...` narrows cleanly to handle's concrete vault ("sprot").
+    let q_all = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM all WHERE {lk_h}") }),
+    )?;
+    assert_eq!(q_all["vault"].as_str(), Some("sprot"));
+    assert_eq!(q_all["matched_seq_count"].as_u64(), Some(1));
+
+    // Item 2: Non-default-vault handle in materialize_msa(target="@h_...", where="len >= 10") with vault omitted
+    // routes via handle_hint first (no false cross-vault mismatch with default "sprot").
+    let q_pf = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM pfam WHERE len >= 10" }),
+    )?;
+    let pf_h = q_pf["handle_id"].as_str().expect("pfam handle").to_owned();
+    let msa_pf = mcp.call_tool(
+        "pvault_materialize_msa",
+        &json!({ "target": pf_h, "where": "len >= 10" }),
+    )?;
+    assert!(msa_pf["sequences_written"].as_u64().unwrap_or(0) >= 1);
+    let art_uri = msa_pf["artifact_uri"]
+        .as_str()
+        .expect("materialize_msa must expose artifact_uri")
+        .to_owned();
+    assert!(art_uri.starts_with("pvault://artifact/r_0001?"));
+
+    // Item 2: Missing handle NEVER falls through to family lookup.
+    let miss_err = mcp
+        .call_tool("pvault_materialize_msa", &json!({ "target": "@h_9999" }))
+        .expect_err("unknown handle must fail closed");
+    let miss_msg = miss_err.to_string();
+    assert!(
+        !miss_msg.contains("Unknown family accession"),
+        "handle fell through to family lookup: {miss_msg}"
+    );
+
+    // Pre-optimizer fail-closed guards on contradictory conjunction and out-of-group handle.
+    assert!(
+        mcp.call_tool(
+            "pvault_query",
+            &json!({ "query": "FROM all WHERE (len > 100 AND len < 50) AND @h_9999" }),
+        )
+        .is_err()
+    );
+    assert!(
+        mcp.call_tool(
+            "pvault_query",
+            &json!({ "query": format!("FROM only_sp WHERE {pf_h}") }),
+        )
+        .is_err()
+    );
+    assert!(
+        mcp.call_tool(
+            "pvault_query",
+            &json!({ "query": format!("FROM all WHERE {lk_h} OR {pf_h}") }),
+        )
+        .is_err()
+    );
+
+    // Item 4: Pure-MCP resources/read on artifact_uri returns valid paged .a3m text <= 16,383 B.
+    let rd_raw = mcp.handle_jsonrpc(crate::JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(77),
+        method: "resources/read".to_owned(),
+        params: json!({ "uri": art_uri }),
+    })?;
+    let rd_val: serde_json::Value = serde_json::from_str(&rd_raw)?;
+    assert!(
+        rd_val.get("error").is_none(),
+        "artifact read failed: {rd_val}"
+    );
+    let art_text = rd_val["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("artifact JSON text");
+    assert!(art_text.len() <= crate::MAX_MCP_AUDIT_RESOURCE_BYTES);
+    let art_doc: serde_json::Value = serde_json::from_str(art_text)?;
+    assert!(
+        art_doc["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with('>') && t.contains("P00918/1-30")),
+        "expected pfam .a3m text in artifact_uri: {art_doc}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_inspect_cluster_exposes_spatial_conservation_structure_accession() -> anyhow::Result<()> {
+    let fix = mcp_audit_prop_fixture();
+    let mut mcp = crate::McpServer::with_shared(std::sync::Arc::clone(&fix.reader))
+        .with_structure_vault(std::sync::Arc::clone(&fix.p3d));
+    let insp = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &serde_json::json!({ "target": 0, "slice_subclade": true }),
+    )?;
+    assert!(
+        insp["handle_id"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("@h_")),
+        "slice_subclade must mint wire @h_ handle"
+    );
+    assert!(
+        insp["artifact_uri"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("pvault://artifact/r_")),
+        "slice_subclade must mint pvault://artifact/ URI"
+    );
+    let struct_acc = insp
+        .pointer("/spatial_conservation/structure_accession")
+        .and_then(serde_json::Value::as_str);
+    assert!(
+        struct_acc.is_some_and(|s| !s.is_empty()),
+        "spatial_conservation.structure_accession must be populated when 3D structure resolves: {insp}"
     );
     Ok(())
 }

@@ -6,12 +6,12 @@ use super::export_formats::{
     serialize_wide_filtered_records, serialize_wide_structure_chains,
 };
 use super::formatting::{
-    compact_vault_overview_for_mcp, extract_positive_prosite_patterns,
+    QueryHandleEnvelopeMeta, compact_vault_overview_for_mcp, extract_positive_prosite_patterns,
     format_cluster_record_inline, format_filter_metadata_response, format_filter_record_inline,
     format_structure_chain_inline,
 };
 use crate::McpServer;
-use crate::handle_store::HandleUniverseScope;
+use crate::handle_store::{HandleUniverseScope, ResultSetHandleId};
 use crate::protocol::{
     MAX_MCP_EXPORT_ROWS, McpExportSpec, QueryParams, VaultOverviewParams, deserialize_mcp_params,
 };
@@ -166,12 +166,43 @@ impl<'a> McpQueryCtx<'a> {
     }
 }
 
+struct ResolvedQueryHandleState {
+    handle_id: Option<ResultSetHandleId>,
+    vault_name: String,
+    seq_bitmap: roaring::RoaringBitmap,
+    cluster_bitmap: roaring::RoaringBitmap,
+}
+
+impl ResolvedQueryHandleState {
+    #[inline]
+    fn meta(&self) -> QueryHandleEnvelopeMeta<'_> {
+        QueryHandleEnvelopeMeta {
+            handle_id: self.handle_id,
+            vault_name: &self.vault_name,
+            matched_seq_count: self.seq_bitmap.len(),
+            matched_cluster_count: self.cluster_bitmap.len(),
+        }
+    }
+}
+
 impl<S: VaultStorage> McpServer<S> {
     /// Tool 0: `pvault_vault_overview`
     pub(crate) fn tool_vault_overview(&self, args: &Value) -> anyhow::Result<Value> {
         let params: VaultOverviewParams = deserialize_mcp_params("pvault_vault_overview", args)?;
         let mask = params.projection_mask();
-        let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
+        let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
+        let is_group_req = resolved.targets.len() > 1
+            || params.vault.as_deref().map(str::trim).is_some_and(|raw| {
+                raw.eq_ignore_ascii_case("all")
+                    || raw == "*"
+                    || self.registered_vault_groups().contains_key(raw)
+            });
+
+        if is_group_req {
+            return Ok(self.build_vault_group_overview_payload(&resolved));
+        }
+
+        let (concrete_vname, svc) = resolved.into_primary_service_with_env()?;
         let mut val = compact_vault_overview_for_mcp(svc.vault_overview(), mask)?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("vault".to_owned(), json!(concrete_vname));
@@ -188,6 +219,68 @@ impl<S: VaultStorage> McpServer<S> {
             }
         }
         Ok(val)
+    }
+
+    fn build_vault_group_overview_payload(&self, resolved: &ResolvedVaultTargets<S>) -> Value {
+        let mut total_clusters = 0u64;
+        let mut total_sequences = 0u64;
+        let mut total_with_3d = 0u64;
+        let mut total_residues = 0u64;
+        let mut total_bytes = 0u64;
+        let mut total_conformations = 0u64;
+        let mut seen_p3d_ptrs: Vec<usize> = Vec::new();
+        let mut members = Vec::with_capacity(resolved.targets.len());
+
+        for (member_name, svc) in &resolved.targets {
+            let ov = svc.vault_overview();
+            let seqs_with_3d = svc.o1_sequences_with_3d_count();
+            total_clusters = total_clusters.saturating_add(ov.total_clusters);
+            total_sequences = total_sequences.saturating_add(ov.total_sequences);
+            total_with_3d = total_with_3d.saturating_add(seqs_with_3d);
+            total_residues = total_residues.saturating_add(ov.total_residues);
+            total_bytes = total_bytes.saturating_add(ov.total_bytes);
+            if let Some(p3d) = svc.structure_vault() {
+                let ptr = std::sync::Arc::as_ptr(p3d) as usize;
+                if !seen_p3d_ptrs.contains(&ptr) {
+                    seen_p3d_ptrs.push(ptr);
+                    total_conformations =
+                        total_conformations.saturating_add(ov.total_conformations);
+                }
+            }
+            members.push(json!({
+                "vault": member_name,
+                "entity_kind": ov.entity_kind,
+                "total_clusters": ov.total_clusters,
+                "total_sequences": ov.total_sequences,
+                "sequences_with_3d": seqs_with_3d,
+                "total_conformations": ov.total_conformations,
+                "total_residues": ov.total_residues,
+                "total_bytes": ov.total_bytes,
+                "bits_per_residue": ov.bits_per_residue,
+                "has_3d_structures": ov.total_conformations > 0,
+            }));
+        }
+
+        let mut out = json!({
+            "vault_group": resolved.target_label,
+            "aggregate": {
+                "vault_count": members.len(),
+                "total_clusters": total_clusters,
+                "total_sequences": total_sequences,
+                "total_with_3d": total_with_3d,
+                "total_conformations": total_conformations,
+                "total_residues": total_residues,
+                "total_bytes": total_bytes,
+                "has_3d_structures": total_conformations > 0,
+            },
+            "members": members,
+            "default_vault": self.default_vault_name(),
+            "registered_vaults": self.registered_vault_names(),
+        });
+        if !self.registered_vault_groups().is_empty() {
+            out["vault_groups"] = json!(self.registered_vault_groups());
+        }
+        out
     }
 
     /// Tool 1: `pvault_query`
@@ -208,10 +301,14 @@ impl<S: VaultStorage> McpServer<S> {
         vault_names: &[String],
         where_expr: &FilterExpr,
     ) -> anyhow::Result<ResolvedVaultTargets<S>> {
+        // Fallible pre-routing handle resolution: reject invalid, expired, policy-denied, or
+        // multi-vault handle references strictly BEFORE optimization or federated fan-out
+        // (`INV-MCP-CROSS-TOOL-HANDLE-1`).
+        let handle_vault = self.resolve_single_handle_vault_in_expr(where_expr)?;
+
         if vault_names.len() == 1 && VaultTargetQuery::parse(Some(&vault_names[0])).is_default() {
-            if let Some(handle_vault) = self.find_handle_vault_in_expr(where_expr)
-                && let Some((canonical, svc)) =
-                    self.catalog.resolve_single_named_vault(&handle_vault)
+            if let Some(ref hv) = handle_vault
+                && let Some((canonical, svc)) = self.catalog.resolve_single_named_vault(hv)
             {
                 return Ok(ResolvedVaultTargets::single(canonical, svc));
             }
@@ -224,7 +321,24 @@ impl<S: VaultStorage> McpServer<S> {
             }
             return Ok(default_group);
         }
-        self.catalog.resolve_query_vault_targets(vault_names)
+
+        let resolved = self.catalog.resolve_query_vault_targets(vault_names)?;
+        if let Some(hv) = handle_vault
+            && resolved.targets.len() > 1
+        {
+            if let Some((m_name, m_svc)) = resolved
+                .targets
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(&hv))
+            {
+                return Ok(ResolvedVaultTargets::single(m_name.clone(), m_svc.clone()));
+            }
+            anyhow::bail!(
+                "Cross-vault handle mismatch: handle belongs to vault '{hv}', which is not a member of requested FROM target '{}'",
+                resolved.target_label
+            );
+        }
+        Ok(resolved)
     }
 
     fn execute_mcp_structures_query(&self, ctx: &McpQueryCtx<'_>) -> anyhow::Result<Value> {
@@ -314,14 +428,26 @@ impl<S: VaultStorage> McpServer<S> {
         ctx: &McpQueryCtx<'_>,
     ) -> anyhow::Result<Value> {
         let bare_handle_id = match &ctx.stmt.where_expr {
-            FilterExpr::Handle(raw) => raw.parse::<crate::handle_store::ResultSetHandleId>().ok(),
+            FilterExpr::Handle(raw) => raw
+                .parse::<ResultSetHandleId>()
+                .ok()
+                .filter(|&id| self.audit_handle_policy.allows_result_set_read(id)),
             _ => None,
         };
         let resolved_expr = ctx.stmt.where_expr.resolve_handles(&mut |raw_handle| {
             let entry = self
                 .handles
-                .get_by_str_for_vault(raw_handle, svc.reader(), Some(concrete_vname))?
-                .ok_or_else(|| anyhow::anyhow!("Unknown ResultSetHandleId: {raw_handle}"))?;
+                .get_by_str_for_vault_with_policy(
+                    self.audit_handle_policy,
+                    raw_handle,
+                    svc.reader(),
+                    Some(concrete_vname),
+                )?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unknown, expired, or unauthorized ResultSetHandleId: {raw_handle}"
+                    )
+                })?;
             Ok(pvault_query::dsl::ScopedBitmap::vault_seqs(
                 Some(std::sync::Arc::from(concrete_vname)),
                 entry.seq_bitmap.clone(),
@@ -368,7 +494,7 @@ impl<S: VaultStorage> McpServer<S> {
         let mut out = match &ctx.stmt.select {
             QuerySelectSpec::All => format_filter_metadata_response(
                 svc_owned.reader(),
-                &entry,
+                entry.meta(),
                 &report.summary,
                 &spec.expr,
                 &sort_wire,
@@ -376,7 +502,7 @@ impl<S: VaultStorage> McpServer<S> {
             ),
             QuerySelectSpec::Columns(cols) => format_projected_single_vault_records(
                 svc_owned.reader(),
-                &entry,
+                entry.meta(),
                 &report.summary,
                 cols,
                 &sort_wire,
@@ -457,7 +583,7 @@ impl<S: VaultStorage> McpServer<S> {
 
     fn format_single_vault_inline_clusters(
         svc: &VaultService<S>,
-        entry: &crate::handle_store::ResultSetEntry,
+        entry: &ResolvedQueryHandleState,
         ctx: &McpQueryCtx<'_>,
     ) -> anyhow::Result<Value> {
         let cluster_sort = ctx.stmt.cluster_sort_order();
@@ -487,7 +613,7 @@ impl<S: VaultStorage> McpServer<S> {
             FilterPageRequest::summary_only().with_histograms(ctx.histogram_policy()),
         )?;
         let mut out = format_clusters_inline_envelope(
-            Some(entry.handle_id),
+            entry.handle_id,
             &entry.vault_name,
             &report.summary,
             &clusters,
@@ -607,13 +733,18 @@ impl<S: VaultStorage> McpServer<S> {
         svc: &VaultService<S>,
         concrete_vname: &str,
         spec: &MetadataFilterSpec,
-        bare_handle_id: Option<crate::handle_store::ResultSetHandleId>,
-    ) -> anyhow::Result<crate::handle_store::ResultSetEntry> {
+        bare_handle_id: Option<ResultSetHandleId>,
+    ) -> anyhow::Result<ResolvedQueryHandleState> {
         let concrete_vault_opt = Some(concrete_vname);
         if let Some(existing_hid) = bare_handle_id
             && let Ok(existing_entry) = self
                 .handles
-                .get_for_vault(existing_hid, svc.reader(), concrete_vault_opt)
+                .get_for_vault_with_policy(
+                    self.audit_handle_policy,
+                    existing_hid,
+                    svc.reader(),
+                    concrete_vault_opt,
+                )
                 .cloned()
         {
             let scope_matches = match svc.universe_mask() {
@@ -627,16 +758,47 @@ impl<S: VaultStorage> McpServer<S> {
                 }
             };
             if scope_matches {
-                return Ok(existing_entry);
+                return Ok(ResolvedQueryHandleState {
+                    handle_id: Some(existing_entry.handle_id),
+                    vault_name: existing_entry.vault_name,
+                    seq_bitmap: existing_entry.seq_bitmap,
+                    cluster_bitmap: existing_entry.cluster_bitmap,
+                });
             }
             let masked_bm = match svc.universe_mask() {
                 Some(umask) => &existing_entry.seq_bitmap & umask,
                 None => existing_entry.seq_bitmap,
             };
-            return Ok(self.store_handle_for_service(svc, concrete_vault_opt, masked_bm));
+            return Ok(self.mint_or_unmanaged_query_handle_state(svc, concrete_vname, masked_bm));
         }
         let bitmap = svc.filter_metadata(spec)?;
-        Ok(self.store_handle_for_service(svc, concrete_vault_opt, bitmap))
+        Ok(self.mint_or_unmanaged_query_handle_state(svc, concrete_vname, bitmap))
+    }
+
+    fn mint_or_unmanaged_query_handle_state(
+        &mut self,
+        svc: &VaultService<S>,
+        concrete_vname: &str,
+        seq_bitmap: roaring::RoaringBitmap,
+    ) -> ResolvedQueryHandleState {
+        if let Some(entry) =
+            self.store_handle_for_service(svc, Some(concrete_vname), seq_bitmap.clone())
+        {
+            ResolvedQueryHandleState {
+                handle_id: Some(entry.handle_id),
+                vault_name: entry.vault_name,
+                seq_bitmap: entry.seq_bitmap,
+                cluster_bitmap: entry.cluster_bitmap,
+            }
+        } else {
+            let cluster_bitmap = svc.reader().clusters_for_bitmap(&seq_bitmap);
+            ResolvedQueryHandleState {
+                handle_id: None,
+                vault_name: concrete_vname.to_owned(),
+                seq_bitmap,
+                cluster_bitmap,
+            }
+        }
     }
 }
 
@@ -674,7 +836,7 @@ fn stamp_query_envelope_meta(out: &mut Value, kind: &str, target: &str, ctx: &Mc
 
 fn format_projected_single_vault_records<S: VaultStorage>(
     reader: &pvault_storage::reader::VaultReader<S>,
-    entry: &crate::handle_store::ResultSetEntry,
+    meta: QueryHandleEnvelopeMeta<'_>,
     summary: &pvault_query::service::MetadataFilterSummaryDto,
     cols: &[SelectColumn],
     sort_wire: &str,
@@ -697,12 +859,12 @@ fn format_projected_single_vault_records<S: VaultStorage>(
     let next_end = summary
         .offset
         .saturating_add(u64::try_from(returned_count).unwrap_or(0));
-    let has_more = summary.limit > 0 && next_end < entry.seq_bitmap.len();
+    let has_more = summary.limit > 0 && next_end < meta.matched_seq_count;
     let mut val = json!({
-        "handle_id": entry.handle_id,
-        "vault": entry.vault_name,
-        "matched_seq_count": entry.seq_bitmap.len(),
-        "matched_cluster_count": entry.cluster_bitmap.len(),
+        "handle_id": meta.handle_id,
+        "vault": meta.vault_name,
+        "matched_seq_count": meta.matched_seq_count,
+        "matched_cluster_count": meta.matched_cluster_count,
         "offset": summary.offset,
         "limit": summary.limit,
         "returned_count": returned_count,

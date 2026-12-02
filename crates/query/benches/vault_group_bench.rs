@@ -496,7 +496,7 @@ fn bench_vault_group_where_and_export(c: &mut Criterion) {
     acidic_grp.finish();
 
     let new4_spec = MetadataFilterSpec::parse_where(Some(
-        "pro >= 1 AND a280 = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6",
+        "pro >= 1 AND a280_01pct = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6",
     ))
     .expect("new4_spec")
     .with_page(FilterPageRequest::new_interactive(0, Some(50)));

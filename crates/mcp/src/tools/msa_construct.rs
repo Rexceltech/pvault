@@ -86,17 +86,25 @@ const MAX_INLINE_A3M_PREVIEW_BYTES: usize = 4_096;
 
 impl<S: VaultStorage> McpServer<S> {
     fn finalize_monomer_a3m_payload(
-        &self,
+        &mut self,
         output_path: Option<&str>,
         a3m_bytes: Vec<u8>,
         mut payload: serde_json::Map<String, Value>,
     ) -> anyhow::Result<Value> {
         let total_bytes = a3m_bytes.len();
+        let artifact_uri = self.register_text_artifact(
+            "a3m",
+            "text/plain",
+            String::from_utf8_lossy(&a3m_bytes).into_owned(),
+        );
         let has_output_path = output_path.map(str::trim).is_some_and(|s| !s.is_empty());
         if has_output_path {
             let (out_path, download_url) = self.write_or_sink_artifact(output_path, a3m_bytes)?;
             payload.insert("output_path".to_owned(), json!(out_path));
             payload.insert("download_url".to_owned(), json!(download_url));
+            if let Some(uri) = artifact_uri {
+                payload.insert("artifact_uri".to_owned(), json!(uri));
+            }
             payload.insert("total_bytes".to_owned(), json!(total_bytes));
             return Ok(Value::Object(payload));
         }
@@ -110,6 +118,9 @@ impl<S: VaultStorage> McpServer<S> {
         };
         payload.insert("output_path".to_owned(), json!(out_path));
         payload.insert("download_url".to_owned(), json!(download_url));
+        if let Some(uri) = artifact_uri {
+            payload.insert("artifact_uri".to_owned(), json!(uri));
+        }
         payload.insert("a3m_preview".to_owned(), json!(a3m_preview));
         payload.insert("preview_truncated".to_owned(), json!(preview_truncated));
         payload.insert("total_bytes".to_owned(), json!(total_bytes));
@@ -117,7 +128,7 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     fn materialize_multi_cluster_msa(
-        &self,
+        &mut self,
         ctx: &MsaMaterializeContext<'_, S>,
         cluster_ids: &[ClusterId],
     ) -> anyhow::Result<Value> {
@@ -166,7 +177,7 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     fn materialize_colabfold_multimer(
-        &self,
+        &mut self,
         params: &MaterializeMsaParams,
         fasta_query: &str,
         cf_mode: ColabFoldSearchMode,
@@ -191,6 +202,15 @@ impl<S: VaultStorage> McpServer<S> {
         let tar_gz = bundle.tarball_gz.to_vec();
         let archive_bytes = tar_gz.len();
         let paired_bytes = bundle.pair_a3m.as_ref().map_or(0, Vec::len);
+        let artifact_uri = bundle
+            .pair_a3m
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .or_else(|| (!bundle.uniref_a3m.is_empty()).then_some(bundle.uniref_a3m.as_slice()))
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .and_then(|txt| {
+                self.register_text_artifact("colabfold_a3m", "text/plain", txt.to_owned())
+            });
         let template_lines = bundle
             .pdb70_m8
             .split(|&b| b == b'\n')
@@ -200,7 +220,7 @@ impl<S: VaultStorage> McpServer<S> {
         let (out_path, download_url) =
             self.write_or_sink_artifact(params.output_path.as_deref(), tar_gz)?;
 
-        Ok(json!({
+        let mut out = json!({
             "output_path": out_path,
             "download_url": download_url,
             "chain_count": bundle.num_chains,
@@ -209,7 +229,73 @@ impl<S: VaultStorage> McpServer<S> {
             "template_cif_count": template_cif_count,
             "archive_bytes": archive_bytes,
             "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0,
-        }))
+        });
+        if let Some(uri) = artifact_uri {
+            out["artifact_uri"] = json!(uri);
+        }
+        Ok(out)
+    }
+
+    fn resolve_materialize_msa_vault(
+        &self,
+        requested_vault: Option<&str>,
+        target_trimmed: &str,
+        where_clause: Option<&str>,
+    ) -> anyhow::Result<(String, VaultService<S>)> {
+        if crate::handle_store::ResultSetHandleId::looks_like_handle_token(target_trimmed) {
+            let hid: crate::handle_store::ResultSetHandleId = target_trimmed.parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid result-set handle '{target_trimmed}'; expected '@h_0001' or '@h_<16-hex>'"
+                )
+            })?;
+            let entry = self
+                .handles
+                .get_with_policy(self.audit_handle_policy, hid)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unknown, expired, or unauthorized result-set handle '{target_trimmed}' in this MCP session; re-run pvault_query, pvault_search_homologs, pvault_lookup_accession, or pvault_inspect_cluster(slice_subclade=true) to obtain a fresh handle"
+                    )
+                })?;
+            let handle_vault = entry.vault_name.clone();
+            if let Some(w_str) = where_clause.map(str::trim).filter(|s| !s.is_empty()) {
+                let expr = pvault_query::dsl::FilterExpr::parse(w_str)?;
+                if let Some(where_vault) = self.resolve_single_handle_vault_in_expr(&expr)?
+                    && !where_vault.eq_ignore_ascii_case(&handle_vault)
+                {
+                    anyhow::bail!(
+                        "Cross-vault handle mismatch: target handle {hid} belongs to vault '{handle_vault}', while where clause references vault '{where_vault}'"
+                    );
+                }
+            }
+            if Self::is_default_vault_request(requested_vault) {
+                if let Some(resolved) = self.catalog.resolve_single_named_vault(&handle_vault) {
+                    return Ok(resolved);
+                }
+                return self.resolve_primary_vault(None);
+            }
+            let resolved_group = self.resolve_vault_targets(requested_vault)?;
+            if resolved_group.targets.len() > 1 {
+                if let Some((m_name, m_svc)) = resolved_group
+                    .targets
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&handle_vault))
+                {
+                    return Ok((m_name.clone(), m_svc.clone()));
+                }
+                anyhow::bail!(
+                    "Cross-vault handle mismatch: handle {hid} belongs to vault '{handle_vault}', which is not a member of requested vault target '{}'",
+                    resolved_group.target_label
+                );
+            }
+            return resolved_group.into_primary_service_with_env();
+        }
+
+        let family_hint = target_trimmed
+            .trim_start_matches("cluster_")
+            .parse::<u32>()
+            .is_err()
+            .then_some(target_trimmed);
+        self.resolve_smart_primary_vault(requested_vault, family_hint, where_clause)
     }
 
     /// Tool 6: `pvault_materialize_msa`
@@ -217,7 +303,7 @@ impl<S: VaultStorage> McpServer<S> {
     /// (`@h_xxxx` handle, `cluster_id`, or family) and `ColabFold`/`AlphaFold2` paired+unpaired
     /// `.a3m.tar.gz` synthesis (FASTA / `:` chains / AA sequence) with locked opinionated defaults
     /// (`header_format=accession`, `subsampling=hhfilter`, `pairing_strategy=best`, `max_sequences=128`).
-    pub(crate) fn tool_materialize_msa(&self, args: &Value) -> anyhow::Result<Value> {
+    pub(crate) fn tool_materialize_msa(&mut self, args: &Value) -> anyhow::Result<Value> {
         let start = Instant::now();
         let params: MaterializeMsaParams = deserialize_mcp_params("pvault_materialize_msa", args)?;
         match params.resolve_request()? {
@@ -241,20 +327,10 @@ impl<S: VaultStorage> McpServer<S> {
                 sdp_constraints,
             } => {
                 let target_trimmed = target.trim();
-                let handle_hint = self
-                    .handles
-                    .get_by_str(target_trimmed.trim_start_matches('@'))
-                    .map(|_| format!("@{}", target_trimmed.trim_start_matches('@')));
-                let family_hint = (handle_hint.is_none()
-                    && target_trimmed
-                        .trim_start_matches("cluster_")
-                        .parse::<u32>()
-                        .is_err())
-                .then_some(target_trimmed);
-                let (concrete_vname, svc) = self.resolve_smart_primary_vault(
+                let (concrete_vname, svc) = self.resolve_materialize_msa_vault(
                     params.vault.as_deref(),
-                    family_hint,
-                    params.where_clause.as_deref().or(handle_hint.as_deref()),
+                    target_trimmed,
+                    params.where_clause.as_deref(),
                 )?;
                 let cluster_ids = self.resolve_mcp_cluster_ids(
                     &svc,
@@ -294,7 +370,7 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     fn materialize_single_cluster_msa(
-        &self,
+        &mut self,
         ctx: &MsaMaterializeContext<'_, S>,
         cluster_id: ClusterId,
     ) -> anyhow::Result<Value> {

@@ -35,6 +35,141 @@ struct SearchExecutionOutcome {
     matched_cluster_count: u64,
     sort_str: &'static str,
     hits: RankedSearchHits,
+    resolved_query_accession: Option<String>,
+}
+
+struct ResolvedHomologQuery {
+    seq: String,
+    resolved_accession: Option<String>,
+}
+
+/// Resolves `raw_query` for `pvault_search_homologs(mode="homolog_align")`:
+/// - Pure amino-acid strings (or single-record FASTA with header line) execute directly with
+///   zero lookup overhead and zero risk of false accession matches.
+/// - Accession/stem/PDB tokens (containing digits, `_`, `|`, `.`, `/`, etc. such as `"P00918"`,
+///   `"1N8Z_B"`, `"UniRef100_P00918"`, `"sp|P00918|CAH2_HUMAN"`) auto-resolve via
+///   `order_service_refs_for_accession` (`FullLengthProtein` vaults before `DomainSlice`:
+///   `ExactAccession` -> `AccessionStem`, then attached `.p3d` `P3dChainSelector::ByAccession`).
+fn resolve_homolog_align_query<S: VaultStorage>(
+    raw_query: &str,
+    primary_services: &[&VaultService<S>],
+    all_siblings: &[VaultService<S>],
+) -> anyhow::Result<ResolvedHomologQuery> {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Query sequence cannot be empty");
+    }
+    let fasta_stripped: String;
+    let candidate = if trimmed.starts_with('>')
+        && let Some((_, rest)) = trimmed.split_once('\n')
+    {
+        fasta_stripped = rest
+            .lines()
+            .take_while(|l| !l.trim_start().starts_with('>'))
+            .map(str::trim)
+            .collect::<String>();
+        fasta_stripped.as_str()
+    } else {
+        trimmed
+    };
+
+    let mut non_ws_count = 0usize;
+    let mut all_valid_aa = true;
+    for b in candidate.bytes() {
+        if b.is_ascii_whitespace() || b == b'-' {
+            continue;
+        }
+        non_ws_count += 1;
+        if Residue::from_ascii(b).is_none() {
+            all_valid_aa = false;
+            break;
+        }
+    }
+    if non_ws_count > 0 && all_valid_aa {
+        return Ok(ResolvedHomologQuery {
+            seq: candidate.to_owned(),
+            resolved_accession: None,
+        });
+    }
+
+    let mut unique_refs: Vec<&VaultService<S>> =
+        Vec::with_capacity(primary_services.len() + all_siblings.len());
+    for &svc in primary_services {
+        if !unique_refs
+            .iter()
+            .any(|existing| std::sync::Arc::ptr_eq(existing.reader(), svc.reader()))
+        {
+            unique_refs.push(svc);
+        }
+    }
+    for sib in all_siblings {
+        if !unique_refs
+            .iter()
+            .any(|existing| std::sync::Arc::ptr_eq(existing.reader(), sib.reader()))
+        {
+            unique_refs.push(sib);
+        }
+    }
+    let ordered = order_service_refs_for_accession(&unique_refs, trimmed);
+    if let Some(resolved) = lookup_accession_sequence_in_services(&ordered, trimmed) {
+        return Ok(resolved);
+    }
+
+    anyhow::bail!(
+        "Query '{trimmed}' is not a valid amino acid sequence and did not match any accession in the loaded vaults or .p3d structure archive"
+    )
+}
+
+fn lookup_accession_sequence_in_services<S: VaultStorage>(
+    ordered: &[&VaultService<S>],
+    trimmed: &str,
+) -> Option<ResolvedHomologQuery> {
+    for &svc in ordered {
+        if let Ok(recs) = svc.lookup(
+            LookupQuery::ExactAccession(trimmed),
+            LookupEnrichment::FastSoa,
+        ) && let Some(rec) = recs.into_iter().find(|r| !r.sequence.is_empty())
+        {
+            return Some(ResolvedHomologQuery {
+                seq: rec.sequence,
+                resolved_accession: Some(rec.accession),
+            });
+        }
+    }
+    for &svc in ordered {
+        if let Ok(recs) = svc.lookup(
+            LookupQuery::AccessionStem {
+                stem: trimmed,
+                limit: NonZeroU32::MIN,
+            },
+            LookupEnrichment::FastSoa,
+        ) && let Some(rec) = recs.into_iter().find(|r| !r.sequence.is_empty())
+        {
+            return Some(ResolvedHomologQuery {
+                seq: rec.sequence,
+                resolved_accession: Some(rec.accession),
+            });
+        }
+    }
+    for &svc in ordered {
+        if let Some(p3d) = svc.structure_vault()
+            && let Ok(chain) = p3d.resolve_and_load_chain_by_p3d_selector(
+                pvault_storage::p3d::P3dChainSelector::ByAccession(trimmed),
+            )
+            && !chain.residues.is_empty()
+        {
+            let seq: String = chain
+                .residues
+                .iter()
+                .map(|r| char::from(r.to_ascii_upper()))
+                .collect();
+            return Some(ResolvedHomologQuery {
+                seq,
+                resolved_accession: Some(chain.accession),
+            });
+        }
+    }
+    None
 }
 
 fn build_homolog_search_params(params: &SearchHomologsParams) -> QueryHomologSearchParams<'static> {
@@ -146,15 +281,17 @@ fn materialize_3di_matched_seqs<S: VaultStorage>(
 
 fn run_mcp_search_homolog<S: VaultStorage>(
     svc: &VaultService<S>,
+    all_siblings: &[VaultService<S>],
     params: &SearchHomologsParams,
     filter: &MetadataFilterSpec,
     top_limit: NonZeroU32,
     need_sequences: bool,
 ) -> anyhow::Result<SearchExecutionOutcome> {
+    let resolved_query = resolve_homolog_align_query(&params.query, &[svc], all_siblings)?;
     let sort_order = HomologSortOrder::ScoreDesc;
     let search_params = build_homolog_search_params(params);
     let mut res =
-        svc.search_homologs_with_params(&params.query, &search_params, filter, top_limit)?;
+        svc.search_homologs_with_params(&resolved_query.seq, &search_params, filter, top_limit)?;
     sort_order.sort_clusters(&mut res.dto.clusters);
     let items: Vec<RankedHomologHit> = res
         .dto
@@ -173,6 +310,7 @@ fn run_mcp_search_homolog<S: VaultStorage>(
         matched_cluster_count: res.dto.matched_cluster_count as u64,
         sort_str: sort_order.as_str(),
         hits: RankedSearchHits::HomologClusters(items),
+        resolved_query_accession: resolved_query.resolved_accession,
     })
 }
 
@@ -234,21 +372,25 @@ fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
         matched_cluster_count: 0,
         sort_str: sort_order.as_str(),
         hits: RankedSearchHits::Structural3DiChains(items),
+        resolved_query_accession: None,
     })
 }
 
 fn run_federated_search_homolog<S: VaultStorage>(
     targets: &[(String, VaultService<S>)],
+    all_siblings: &[VaultService<S>],
     params: &SearchHomologsParams,
     filter: &MetadataFilterSpec,
     top_limit: NonZeroU32,
     need_sequences: bool,
 ) -> anyhow::Result<SearchExecutionOutcome> {
+    let target_refs: Vec<&VaultService<S>> = targets.iter().map(|(_, s)| s).collect();
+    let resolved_query = resolve_homolog_align_query(&params.query, &target_refs, all_siblings)?;
     let sort_order = HomologSortOrder::ScoreDesc;
     let search_params = build_homolog_search_params(params);
     let mut dto = federated_search_homologs(
         targets,
-        &params.query,
+        &resolved_query.seq,
         &search_params,
         filter,
         top_limit,
@@ -276,6 +418,7 @@ fn run_federated_search_homolog<S: VaultStorage>(
         matched_cluster_count: dto.matched_cluster_count as u64,
         sort_str: sort_order.as_str(),
         hits: RankedSearchHits::HomologClusters(items),
+        resolved_query_accession: resolved_query.resolved_accession,
     })
 }
 
@@ -312,6 +455,7 @@ fn run_federated_search_3di<S: VaultStorage>(
         matched_cluster_count: 0,
         sort_str: sort_order.as_str(),
         hits: RankedSearchHits::Structural3DiChains(items),
+        resolved_query_accession: None,
     })
 }
 
@@ -330,7 +474,7 @@ impl<S: VaultStorage> McpServer<S> {
             let payload_bytes = serialize_ranked_search_hits(&outcome.hits, exp.format)?;
             let (output_path, download_url) =
                 self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
-            return Ok(json!({
+            let mut out = json!({
                 "handle_id": handle_id,
                 "vault": vault_label,
                 "mode": mode.as_str(),
@@ -341,10 +485,14 @@ impl<S: VaultStorage> McpServer<S> {
                 "format": exp.format.as_str(),
                 "output_path": output_path,
                 "download_url": download_url,
-            }));
+            });
+            if let Some(acc) = outcome.resolved_query_accession {
+                out["resolved_query_accession"] = json!(acc);
+            }
+            return Ok(out);
         }
         let top_hits = outcome.hits.into_inline_values(mask);
-        Ok(json!({
+        let mut out = json!({
             "handle_id": handle_id,
             "vault": vault_label,
             "mode": mode.as_str(),
@@ -353,7 +501,11 @@ impl<S: VaultStorage> McpServer<S> {
             "matched_cluster_count": outcome.matched_cluster_count,
             "returned_count": top_hits.len(),
             "top_hits": top_hits,
-        }))
+        });
+        if let Some(acc) = outcome.resolved_query_accession {
+            out["resolved_query_accession"] = json!(acc);
+        }
+        Ok(out)
     }
 
     /// Tool 2: `pvault_search_homologs`
@@ -375,13 +527,13 @@ impl<S: VaultStorage> McpServer<S> {
         )
         .unwrap_or(NonZeroU32::MIN);
 
+        let where_expr = pvault_query::dsl::FilterExpr::parse_opt(params.where_clause.as_deref())?;
+        // Fail-closed pre-routing handle validation before federated fan-out or optimization
+        // (`INV-MCP-CROSS-TOOL-HANDLE-1`).
+        let handle_vault = self.resolve_single_handle_vault_in_expr(&where_expr)?;
+
         let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
-        let has_handle_vault =
-            pvault_query::dsl::FilterExpr::parse_opt(params.where_clause.as_deref())
-                .ok()
-                .and_then(|e| self.find_handle_vault_in_expr(&e))
-                .is_some();
-        if resolved.targets.len() > 1 && !has_handle_vault {
+        if resolved.targets.len() > 1 && handle_vault.is_none() {
             return self.search_homologs_federated(
                 &resolved,
                 &params,
@@ -404,29 +556,41 @@ impl<S: VaultStorage> McpServer<S> {
             concrete_vault_opt,
         )?;
 
+        let all_siblings = self.catalog.all_query_resolution_services();
         let mut outcome = match params.mode {
-            SearchMode::HomologAlign => {
-                run_mcp_search_homolog(&svc, &params, &filter, top_limit, need_sequences)?
-            }
-            SearchMode::Structural3Di => {
-                let all_siblings = self.catalog.all_query_resolution_services();
-                run_mcp_search_3di_with_siblings(
-                    &svc,
-                    &all_siblings,
-                    &params,
-                    &filter,
-                    top_limit,
-                    need_sequences,
-                )?
-            }
+            SearchMode::HomologAlign => run_mcp_search_homolog(
+                &svc,
+                &all_siblings,
+                &params,
+                &filter,
+                top_limit,
+                need_sequences,
+            )?,
+            SearchMode::Structural3Di => run_mcp_search_3di_with_siblings(
+                &svc,
+                &all_siblings,
+                &params,
+                &filter,
+                top_limit,
+                need_sequences,
+            )?,
         };
 
         let entry =
             self.store_handle_for_service(&svc, concrete_vault_opt, outcome.matched_seqs.clone());
-        outcome.matched_cluster_count = entry.cluster_bitmap.len();
+        let (handle_id, vault_label) = if let Some(e) = entry {
+            outcome.matched_cluster_count = e.cluster_bitmap.len();
+            (Some(e.handle_id), e.vault_name)
+        } else {
+            outcome.matched_cluster_count = svc
+                .reader()
+                .clusters_for_bitmap(&outcome.matched_seqs)
+                .len();
+            (None, concrete_vname)
+        };
         self.finalize_search_response(
-            Some(entry.handle_id),
-            &entry.vault_name,
+            handle_id,
+            &vault_label,
             params.mode,
             outcome,
             mask,
@@ -444,10 +608,12 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> anyhow::Result<Value> {
         let filter = MetadataFilterSpec::parse_where(params.where_clause.as_deref())?;
         let need_sequences = mask.has_sequence() || export_spec.is_some();
+        let all_siblings = self.catalog.all_query_resolution_services();
 
         let outcome = match params.mode {
             SearchMode::HomologAlign => run_federated_search_homolog(
                 &resolved.targets,
+                &all_siblings,
                 params,
                 &filter,
                 top_limit,
@@ -493,23 +659,107 @@ impl<S: VaultStorage> McpServer<S> {
         self.lookup_accession_single_vault(&params, capped_limit, mask, export_spec.as_ref())
     }
 
+    fn reject_pfam_family_in_domain_architecture(query: &str) -> anyhow::Result<()> {
+        if is_pfam_family_token(query) {
+            let q = query.trim();
+            anyhow::bail!(
+                "mode='domain_architecture' expects a protein accession / UniProt stem (e.g. 'P04637'), not Pfam family ID '{q}'; use pvault_query(query=\"FROM pfam_a WHERE family = '{q}'\") or pvault_inspect_cluster(target='{q}') instead"
+            );
+        }
+        Ok(())
+    }
+
+    fn mint_federated_domain_arch_handle(
+        &mut self,
+        targets: &[(String, VaultService<S>)],
+        bricks: &[pvault_query::reader::DomainBrick],
+    ) -> Option<(crate::handle_store::ResultSetHandleId, String)> {
+        let has_brick_for = |name: &str| {
+            bricks.iter().any(|b| {
+                b.vault
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(name))
+            })
+        };
+        let (win_name, win_svc) = targets
+            .iter()
+            .find(|(n, s)| s.reader().domain_sidecar().is_some() && has_brick_for(n))
+            .or_else(|| targets.iter().find(|(n, _)| has_brick_for(n)))
+            .or_else(|| {
+                targets
+                    .iter()
+                    .find(|(_, s)| s.reader().domain_sidecar().is_some())
+            })
+            .or_else(|| targets.first())?;
+        let mut bm = RoaringBitmap::new();
+        for b in bricks {
+            if b.vault
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(win_name))
+            {
+                bm.insert(b.seq_id.get());
+            }
+        }
+        let entry = self.store_handle_for_service(win_svc, Some(win_name.as_str()), bm)?;
+        Some((entry.handle_id, entry.vault_name))
+    }
+
+    fn mint_federated_lookup_handle(
+        &mut self,
+        targets: &[(String, VaultService<S>)],
+        records: &[pvault_query::service::SequenceLookupRecordDto],
+    ) -> Option<(crate::handle_store::ResultSetHandleId, String)> {
+        let has_pvault_hit = |name: &str, svc: &VaultService<S>| {
+            records.iter().any(|rec| {
+                rec.vault
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(name))
+                    && is_pvault_lookup_record(svc.reader(), rec)
+            })
+        };
+        let (win_name, win_svc) = targets
+            .iter()
+            .find(|(n, s)| {
+                s.reader().entity_kind() == pvault_core::types::VaultEntityKind::FullLengthProtein
+                    && has_pvault_hit(n, s)
+            })
+            .or_else(|| targets.iter().find(|(n, s)| has_pvault_hit(n, s)))
+            .or_else(|| targets.first())?;
+        let mut bm = RoaringBitmap::new();
+        for rec in records {
+            if rec
+                .vault
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(win_name))
+                && is_pvault_lookup_record(win_svc.reader(), rec)
+            {
+                bm.insert(rec.seq_id);
+            }
+        }
+        let entry = self.store_handle_for_service(win_svc, Some(win_name.as_str()), bm)?;
+        Some((entry.handle_id, entry.vault_name))
+    }
+
     fn lookup_domain_architecture_federated(
+        &mut self,
         target_label: &str,
         targets: &[(String, VaultService<S>)],
         query: &str,
     ) -> anyhow::Result<Value> {
+        Self::reject_pfam_family_in_domain_architecture(query)?;
         let mut arch = federated_resolve_domain_architecture(
             targets,
             query,
             FederatedDedupMode::DeduplicateByAccessionAndLength,
         )?;
         let domain_count = arch.bricks.len();
+        let minted = self.mint_federated_domain_arch_handle(targets, &arch.bricks);
         let truncated = domain_count > 32;
         if truncated {
             arch.bricks.truncate(32);
         }
         let mut out = json!({
-            "handle_id": Value::Null,
+            "handle_id": minted.as_ref().map(|(h, _)| *h),
             "vault": target_label,
             "mode": "domain_architecture",
             "uniprot_stem": arch.uniprot_stem,
@@ -519,6 +769,9 @@ impl<S: VaultStorage> McpServer<S> {
             "returned_count": arch.bricks.len(),
             "domains": arch.bricks,
         });
+        if let Some((_, hv)) = minted {
+            out["handle_vault"] = json!(hv);
+        }
         if truncated {
             out["truncated"] = json!(true);
         }
@@ -526,7 +779,7 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     fn lookup_accession_federated(
-        &self,
+        &mut self,
         target_label: &str,
         targets: &[(String, VaultService<S>)],
         params: &LookupAccessionParams,
@@ -535,11 +788,7 @@ impl<S: VaultStorage> McpServer<S> {
         export_spec: Option<&McpExportSpec>,
     ) -> anyhow::Result<Value> {
         if matches!(params.mode, McpLookupMode::DomainArchitecture) {
-            return Self::lookup_domain_architecture_federated(
-                target_label,
-                targets,
-                &params.query,
-            );
+            return self.lookup_domain_architecture_federated(target_label, targets, &params.query);
         }
 
         let residues_buf: Vec<Residue>;
@@ -592,24 +841,29 @@ impl<S: VaultStorage> McpServer<S> {
             )?;
         }
         let matched_count = records.len();
+        let minted = self.mint_federated_lookup_handle(targets, &records);
         if let Some(exp) = export_spec {
             let payload_bytes = serialize_wide_lookup_records(&records, exp.format)?;
             let (out_path, download_url) =
                 self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
-            return Ok(json!({
-                "handle_id": Value::Null,
+            let mut out = json!({
+                "handle_id": minted.as_ref().map(|(h, _)| *h),
                 "vault": target_label,
                 "matched_count": matched_count,
                 "exported_rows": matched_count,
                 "format": exp.format.as_str(),
                 "output_path": out_path,
                 "download_url": download_url,
-            }));
+            });
+            if let Some((_, hv)) = minted {
+                out["handle_vault"] = json!(hv);
+            }
+            return Ok(out);
         }
 
         let mut out = format_lookup_matches_payload(
             LookupMatchesPayloadSpec {
-                handle_id: None,
+                handle_id: minted.as_ref().map(|(h, _)| *h),
                 vault_label: target_label,
                 requested_limit: params.limit,
                 capped_limit,
@@ -618,6 +872,9 @@ impl<S: VaultStorage> McpServer<S> {
             },
             records,
         );
+        if let Some((_, hv)) = minted {
+            out["handle_vault"] = json!(hv);
+        }
         if matched_count == 0
             && is_pfam_family_token(&params.query)
             && let Some((domain_vault, _)) = targets.iter().find(|(_, s)| {
@@ -634,6 +891,7 @@ impl<S: VaultStorage> McpServer<S> {
         params: &LookupAccessionParams,
     ) -> anyhow::Result<Value> {
         const MAX_INLINE_DOMAIN_BRICKS: usize = 48;
+        Self::reject_pfam_family_in_domain_architecture(&params.query)?;
         let (concrete_vname, svc) = self.resolve_domain_capable_vault(params.vault.as_deref())?;
         let concrete_vault_opt = Some(concrete_vname.as_str());
         let mut arch = svc.resolve_domain_architecture(&params.query)?;
@@ -647,9 +905,13 @@ impl<S: VaultStorage> McpServer<S> {
             arch.bricks.truncate(MAX_INLINE_DOMAIN_BRICKS);
         }
         let handle = self.store_handle_for_service(&svc, concrete_vault_opt, bm);
+        let (handle_id, vault_label) = match handle {
+            Some(h) => (Some(h.handle_id), h.vault_name),
+            None => (None, concrete_vname),
+        };
         let mut out = json!({
-            "handle_id": handle.handle_id,
-            "vault": handle.vault_name,
+            "handle_id": handle_id,
+            "vault": vault_label,
             "mode": "domain_architecture",
             "uniprot_stem": arch.uniprot_stem,
             "organism": arch.organism,
@@ -732,14 +994,18 @@ impl<S: VaultStorage> McpServer<S> {
             }
         }
         let handle = self.store_handle_for_service(&svc, concrete_vault_opt, bm);
+        let (handle_id, vault_label) = match handle {
+            Some(h) => (Some(h.handle_id), h.vault_name),
+            None => (None, concrete_vname),
+        };
 
         if let Some(exp) = export_spec {
             let payload_bytes = serialize_wide_lookup_records(&records, exp.format)?;
             let (out_path, download_url) =
                 self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
             return Ok(json!({
-                "handle_id": handle.handle_id,
-                "vault": handle.vault_name,
+                "handle_id": handle_id,
+                "vault": vault_label,
                 "matched_count": matched_count,
                 "exported_rows": matched_count,
                 "format": exp.format.as_str(),
@@ -750,8 +1016,8 @@ impl<S: VaultStorage> McpServer<S> {
 
         let mut out = format_lookup_matches_payload(
             LookupMatchesPayloadSpec {
-                handle_id: Some(handle.handle_id),
-                vault_label: &handle.vault_name,
+                handle_id,
+                vault_label: &vault_label,
                 requested_limit: params.limit,
                 capped_limit,
                 mask,
@@ -763,10 +1029,7 @@ impl<S: VaultStorage> McpServer<S> {
             && svc.reader().entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice
             && is_pfam_family_token(&params.query)
         {
-            out["hint"] = json!(format_pfam_family_lookup_hint(
-                &params.query,
-                &handle.vault_name
-            ));
+            out["hint"] = json!(format_pfam_family_lookup_hint(&params.query, &vault_label));
         }
         Ok(out)
     }

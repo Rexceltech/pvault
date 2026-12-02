@@ -34,7 +34,7 @@
             "type": "integer"
           },
           "mode": {
-            "description": "Mode (default 'exact').",
+            "description": "Mode (default 'exact'; domain_architecture takes protein accession).",
             "enum": [
               "exact",
               "prefix",
@@ -50,7 +50,7 @@
             "type": "string"
           },
           "query": {
-            "description": "Accession, stem, prefix, seq_id, or sequence.",
+            "description": "Protein accession/stem (e.g. P04637), prefix, seq_id, or seq.",
             "type": "string"
           },
           "vault": {
@@ -221,7 +221,7 @@
             "description": "Accession or seq_id."
           },
           "constellation": {
-            "description": "3D triad pattern in Cβ Å (':ca' for Cα), e.g. 'H-D-S:4.5,6.0'.",
+            "description": "Pairwise Cβ Å ranges ('@CA' for Cα), e.g. 'S-H:2.5..5.5, H-D:2.5..5.0'.",
             "type": "string"
           },
           "residue_pairs": {

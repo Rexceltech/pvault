@@ -190,7 +190,7 @@ fn test_raw_seq_biophys_zone_map_and_14_metrics() {
         BiophysicsSummaryDto::from_polypeptide(crate::types::PolypeptideSlice::full_length(&s1));
     assert_eq!(dto1.pro_count, 1);
     assert!((dto1.fcr - 0.20).abs() < 1e-3);
-    assert!(dto1.a280 > 2.5);
+    assert!(dto1.a280_01pct > 2.5);
     assert!((dto1.max_hydro_19 - max_hydropathy_window_19(&s1)).abs() < 1e-3);
 
     let comp1 = AaComposition::from_residues(&s1);
@@ -201,7 +201,7 @@ fn test_raw_seq_biophys_zone_map_and_14_metrics() {
         BiophysicsSummaryDto::from_polypeptide(crate::types::PolypeptideSlice::full_length(&s3));
     assert_eq!(dto3.pro_count, 0);
     assert!((dto3.fcr - 0.0).abs() < 1e-5);
-    assert!((dto3.a280 - 0.0).abs() < 1e-5);
+    assert!((dto3.a280_01pct - 0.0).abs() < 1e-5);
     assert!((dto3.max_hydro_19 - 4.5).abs() < 1e-3);
 
     // Verify per-residue 19-window profile and O(1) point query parity with max_hydropathy_window_19

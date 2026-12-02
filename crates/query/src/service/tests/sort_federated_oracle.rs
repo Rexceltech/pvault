@@ -327,7 +327,7 @@ fn phase1_unified_a280_x100(r: &SortOracleRow) -> u32 {
             clippy::cast_sign_loss,
             reason = "clamped a280 * 100 fits in u32"
         )]
-        let q = (r.exact_biophys.a280 * 100.0)
+        let q = (r.exact_biophys.a280_01pct * 100.0)
             .round()
             .clamp(0.0, f32::from(u16::MAX)) as u32;
         q
@@ -480,8 +480,8 @@ fn cmp_exact_f32_field(a: &SortOracleRow, b: &SortOracleRow, sort: FilterSortOrd
         FilterSortOrder::SeqEntropyDesc => bb.seq_entropy.total_cmp(&ab.seq_entropy),
         FilterSortOrder::MwAsc => ab.mw_da.total_cmp(&bb.mw_da),
         FilterSortOrder::MwDesc => bb.mw_da.total_cmp(&ab.mw_da),
-        FilterSortOrder::A280Asc => ab.a280.total_cmp(&bb.a280),
-        FilterSortOrder::A280Desc => bb.a280.total_cmp(&ab.a280),
+        FilterSortOrder::A280Asc => ab.a280_01pct.total_cmp(&bb.a280_01pct),
+        FilterSortOrder::A280Desc => bb.a280_01pct.total_cmp(&ab.a280_01pct),
         FilterSortOrder::CysPctAsc => {
             phase1_unified_pct_bp(a, false).cmp(&phase1_unified_pct_bp(b, false))
         }
@@ -1038,9 +1038,12 @@ fn assert_distinct_overflow_cross_page(label: &str, svc: &VaultService<LocalMmap
 
     let a0 = fetch_one(FilterSortOrder::A280Desc, 0);
     let a1 = fetch_one(FilterSortOrder::A280Desc, 1);
-    assert_ne!(a0.seq_id, a1.seq_id, "{label}: a280_desc dup");
-    assert!(a0.biophysics.a280 >= 8.5, "{label}");
-    assert!(a0.biophysics.a280 >= a1.biophysics.a280, "{label}");
+    assert_ne!(a0.seq_id, a1.seq_id, "{label}: a280_01pct_desc dup");
+    assert!(a0.biophysics.a280_01pct >= 8.5, "{label}");
+    assert!(
+        a0.biophysics.a280_01pct >= a1.biophysics.a280_01pct,
+        "{label}"
+    );
 }
 
 #[test]
@@ -1410,7 +1413,7 @@ fn assert_dsl_hardening_r2_projection_and_exact_dto(fx: &SortOracleFixture) {
         ),
         ("pi >= 5.05", Box::new(|b| b.pi >= 5.05)),
         ("fcr <= 0.253", Box::new(|b| b.fcr <= 0.253)),
-        ("a280 >= 0.51", Box::new(|b| b.a280 >= 0.51)),
+        ("a280_01pct >= 0.51", Box::new(|b| b.a280_01pct >= 0.51)),
         ("charge >= 1.2", Box::new(|b| b.net_charge_ph74 >= 1.2)),
         ("cys_pct >= 1.5", Box::new(|b| b.cys_pct >= 1.5)),
         ("pro_pct >= 5.5", Box::new(|b| b.pro_pct >= 5.5)),
@@ -1515,7 +1518,7 @@ fn test_dsl_hardening_r2_quantized_pvovf1_saturation_exact_dto_and_projection_in
 
     // 1. Quantized PVOVF1 saturation boundary queries (`SortDomainBounds` preserves sentinel bin)
     for (where_q, sort) in [
-        ("a280 <= 5.09", FilterSortOrder::A280Desc),
+        ("a280_01pct <= 5.09", FilterSortOrder::A280Desc),
         ("charge <= 63.4", FilterSortOrder::ChargeDesc),
         ("charge >= -63.4", FilterSortOrder::ChargeAsc),
         ("gravy >= 0.059", FilterSortOrder::GravyAsc),
@@ -1690,7 +1693,7 @@ fn assert_r1_review_a280_asc_and_cys_pct_or_topk(
 
     // Also verify A280Asc over sentinel-only subset (`a280 >= 5.10`): legacy 8.0 vs PVOVF1 20.0 -> legacy 8.0 comes first,
     // and cross-page pagination is exact across all 12 rows.
-    let a280_expr = FilterExpr::parse("a280 >= 5.10").expect("a280 >= 5.10");
+    let a280_expr = FilterExpr::parse("a280_01pct >= 5.10").expect("a280_01pct >= 5.10");
     let a1 = federated_filter_metadata_with_summary(
         roster,
         &MetadataFilterSpec::new(a280_expr.clone()).with_page(

@@ -281,7 +281,7 @@ const ALL_67_CANONICAL_CLAUSE_PAIRS: &[(&str, Option<&str>)] = &[
     ("aliphatic_index >= 50.0", None),
     ("pro >= 1", None),
     ("pro_pct >= 1.0", None),
-    ("a280 >= 0.5", None),
+    ("a280_01pct >= 0.5", None),
     ("fcr >= 0.1", None),
     ("max_hydro_19 >= 0.0", None),
     ("tm_helices = 0", Some("tm_helices != 0")),

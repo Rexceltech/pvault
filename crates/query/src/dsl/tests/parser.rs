@@ -94,7 +94,7 @@ fn test_dsl_parser_all_canonical_fields() {
         "pro <= 15",
         "pro_pct >= 8.0",
         "pro_pct <= 12.5",
-        "a280 >= 1.0",
+        "a280_01pct >= 1.0",
         "fcr <= 0.25",
         "max_hydro_19 >= 1.6",
         "tm_helices = 0",
@@ -860,7 +860,7 @@ fn test_query_statement_parser_and_sort_extensions() {
         ("helix_pct_desc", true),
         ("sheet_pct_desc", true),
         ("cov_asc", false),
-        ("a280_asc", false),
+        ("a280_01pct_asc", false),
         ("centroid_len_asc", false),
         ("centroid_len_desc", false),
     ] {
@@ -2538,7 +2538,7 @@ fn test_dsl_spot_fixes_non_negative_biophysical_fields_reject_negative_and_plus(
         "cys",
         "pro",
         "trp_tyr",
-        "a280",
+        "a280_01pct",
         "pi",
         "mw",
         "aliphatic_index",
@@ -2875,5 +2875,45 @@ fn test_wave3_ec_like_escaped_star_roundtrip() {
         ),
     ] {
         assert_like_roundtrip_case(raw_q, &expected_pred, expected_fmt);
+    }
+}
+
+#[test]
+fn test_canonical_a280_01pct_zero_alias_parser_and_sorts() {
+    let stmt = QueryStatement::parse(
+        "FROM default WHERE a280_01pct >= 0.8 ORDER BY a280_01pct DESC SELECT accession, a280_01pct",
+    )
+    .expect("canonical a280_01pct query must parse");
+    assert_eq!(
+        stmt.order_by,
+        Some(QueryOrderBy::Sequences(FilterSortOrder::A280Desc.into()))
+    );
+    let stmt_asc = QueryStatement::parse("FROM default ORDER BY a280_01pct_asc")
+        .expect("a280_01pct_asc sort must parse");
+    assert_eq!(
+        stmt_asc.order_by,
+        Some(QueryOrderBy::Sequences(FilterSortOrder::A280Asc.into()))
+    );
+    let stmt_desc = QueryStatement::parse("FROM default ORDER BY a280_01pct_desc")
+        .expect("a280_01pct_desc sort must parse");
+    assert_eq!(
+        stmt_desc.order_by,
+        Some(QueryOrderBy::Sequences(FilterSortOrder::A280Desc.into()))
+    );
+
+    // Zero legacy aliases: bare `a280`, `a280_desc`, `a280_asc`, `uv280_desc`, `uv280_asc` must fail closed.
+    for legacy in [
+        "FROM default WHERE a280 >= 0.8",
+        "FROM default ORDER BY a280 DESC",
+        "FROM default ORDER BY a280_desc",
+        "FROM default ORDER BY a280_asc",
+        "FROM default ORDER BY uv280_desc",
+        "FROM default ORDER BY uv280_asc",
+        "FROM default SELECT accession, a280",
+    ] {
+        assert!(
+            QueryStatement::parse(legacy).is_err(),
+            "legacy alias must be rejected fail-closed: {legacy}"
+        );
     }
 }

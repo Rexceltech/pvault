@@ -1522,8 +1522,8 @@ fn test_wave2_lane2a_pvovf1_all_capped_columns_and_hybrid_float_precision() {
         ("tm_helices >= 16", vec![2]),
         ("tm_helices <= 15 OR tm_helices > 15", all_ids.clone()),
         ("longest_idr <= 255 OR longest_idr > 255", all_ids.clone()),
-        ("a280 > 10.0", vec![4]),
-        ("a280 <= 5.10 OR a280 > 5.10", all_ids),
+        ("a280_01pct > 10.0", vec![4]),
+        ("a280_01pct <= 5.10 OR a280_01pct > 5.10", all_ids),
         // Exact CysPct & ProPct on `255`-saturated sequence 0 (400/7200 = 5.56% vs clamped 3.54%).
         ("cys_pct > 4.5", vec![0]),
         ("pro_pct > 4.5", vec![0]),
@@ -1574,7 +1574,7 @@ fn assert_lane2a_long_motif_zero_display_opt_parity(
         "motif = '[DE]-x(2)-[RK]' AND fcr = 0",
         "motif = '[DE]-x(2)-[RK]' AND fcr <= 0.00009",
         "motif = '[DE]-x(2)-[RK]' AND fcr <= 0.0001",
-        "motif = 'C-x(2)-C' AND a280 = 0",
+        "motif = 'C-x(2)-C' AND a280_01pct = 0",
     ] {
         let raw = FilterExpr::parse(q).expect(q);
         let opt_exact = crate::dsl::optimizer::optimize_filter_expr_with_config(&raw, exact_cfg);
@@ -2643,7 +2643,7 @@ fn test_pyrrolysine_mw_and_a280_dsl_soundness() -> anyhow::Result<()> {
         );
         assert_eq!(eval_raw_and_opt("mw >= 700000"), vec![2]);
         assert_eq!(
-            eval_raw_and_opt("len <= 100 AND a280 < 0.070 AND motif = 'Y'"),
+            eval_raw_and_opt("len <= 100 AND a280_01pct < 0.070 AND motif = 'Y'"),
             vec![1]
         );
         let high_mw = FilterExpr::parse("mw > 13000000").expect("parse");

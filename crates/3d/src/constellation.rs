@@ -497,15 +497,20 @@ impl ConstellationSpec {
 
             let (pair_part, dist_and_anchor_part) = item.split_once(':').ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Invalid 3D constellation clause '{item}': expected '<ResA>-<ResB>:<min>..<max>[@CA|@CB]' (e.g. 'S-H:2.5..5.5')"
+                    "Invalid 3D constellation clause '{item}': expected '<ResA>-<ResB>:<min>..<max>[@CA|@CB]' (e.g. 'S-H:2.5..5.5, H-D:2.5..5.0')"
                 )
             })?;
 
             let (raw_a, raw_b) = pair_part.trim().split_once('-').ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Invalid residue pair '{pair_part}' in '{item}': expected '<ResA>-<ResB>' (e.g. 'S-H' or '195S-57H')"
+                    "Invalid residue pair '{pair_part}' in '{item}': expected '<ResA>-<ResB>' (e.g. 'S-H:2.5..5.5, H-D:2.5..5.0' or '195S-57H:2.5..5.5')"
                 )
             })?;
+            if raw_b.contains('-') {
+                anyhow::bail!(
+                    "Invalid residue pair '{pair_part}' in '{item}': each clause constrains a single residue pair '<ResA>-<ResB>:<min>..<max>[@CA|@CB]' (split triads into comma-separated pairs, e.g. 'S-H:2.5..5.5, H-D:2.5..5.0')"
+                );
+            }
 
             let node_spec_a = parse_endpoint_token(raw_a.trim())?;
             let raw_spec_b = parse_endpoint_token(raw_b.trim())?;
@@ -2057,7 +2062,7 @@ fn parse_distance_and_anchor(raw: &str) -> anyhow::Result<(&str, ResidueAtomAnch
 fn parse_distance_bounds(dist_str: &str, clause: &str) -> anyhow::Result<(f32, f32)> {
     let (lo_str, hi_str) = dist_str.split_once("..").ok_or_else(|| {
         anyhow::anyhow!(
-            "Invalid distance range '{dist_str}' in '{clause}': expected '<min>..<max>' in Ångströms (e.g. '2.5..5.5')"
+            "Invalid distance range '{dist_str}' in '{clause}': expected '<min>..<max>' in Ångströms (e.g. 'S-H:2.5..5.5, H-D:2.5..5.0')"
         )
     })?;
     let hi_clean = hi_str.strip_prefix('=').unwrap_or(hi_str).trim();
@@ -2444,5 +2449,30 @@ mod tests {
             deg_spec.evaluate_stage2_match_ranked_with_gaps(&seq2, &atoms_tie, 0, &[], None, 3);
         assert_eq!(deg_ranked.len(), 2);
         assert!(deg_ranked[0][0].distance_angstroms.is_finite());
+    }
+
+    #[test]
+    fn test_constellation_parse_actionable_pairwise_error_hints() {
+        // Canonical pairwise grammar (Cβ default and @CA anchor) parses cleanly.
+        assert!(ConstellationSpec::parse("S-H:2.5..5.5, H-D:2.5..5.0").is_ok());
+        assert!(ConstellationSpec::parse("S-H:2.5..5.5@CA, H-D:2.5..5.0@CA").is_ok());
+
+        // Broken 3-node triad shorthand `'H-D-S:4.5,6.0'` returns an actionable pairwise hint.
+        let err_triad = ConstellationSpec::parse("H-D-S:4.5,6.0")
+            .expect_err("3-node triad shorthand must fail closed")
+            .to_string();
+        assert!(
+            err_triad.contains("S-H:2.5..5.5, H-D:2.5..5.0"),
+            "missing canonical example in error: {err_triad}"
+        );
+
+        // Single scalar distance without '..' range returns an actionable range hint.
+        let err_scalar = ConstellationSpec::parse("H-D:4.5")
+            .expect_err("scalar distance without '..' must fail closed")
+            .to_string();
+        assert!(
+            err_scalar.contains("S-H:2.5..5.5, H-D:2.5..5.0"),
+            "missing canonical example in error: {err_scalar}"
+        );
     }
 }

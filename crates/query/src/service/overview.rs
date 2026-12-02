@@ -274,6 +274,25 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
+    /// Returns the exact $O(1)$ count of sequences in this vault linked to `.p3d` structures
+    /// without ever triggering a runtime full-vault join scan (`INV-INGEST-OVER-STARTUP`).
+    #[must_use]
+    pub fn o1_sequences_with_3d_count(&self) -> u64 {
+        let Some(ref p3d) = self.structure_vault else {
+            return 0;
+        };
+        if self.is_coindexed_p3d() {
+            let num_chains = p3d.index_view().header().num_chains;
+            return match self.universe_mask {
+                Some(ref umask) => u32::try_from(num_chains)
+                    .map_or_else(|_| umask.len(), |n| umask.range_cardinality(0..n)),
+                None => num_chains.min(self.reader.index_view().header().num_seqs),
+            };
+        }
+        self.prebuilt_p3d_join_bitmaps()
+            .map_or(0, |join_idx| self.p3d_universe_acc_count(join_idx))
+    }
+
     /// Fast boolean check testing whether `seq_id` has a homology-certified `.p3d`-linked 3D conformation
     /// (`INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
     ///
@@ -721,10 +740,15 @@ impl<S: VaultStorage> VaultService<S> {
                         ..pvault_3d::HseSapInput::new(&atoms0)
                     },
                 );
-                Some(s.filter_map_positions(|atom_pos1| {
+                let mut mapped = s.filter_map_positions(|atom_pos1| {
                     proj.project_0based(atom_pos1.to_0based())
                         .map(CentroidCol0::to_1based)
-                }))
+                });
+                mapped.structure_accession = resolved_3d
+                    .primary_accession
+                    .clone()
+                    .or_else(|| self.reader.metadata().get_accession(sid).ok());
+                Some(mapped)
             });
         (
             summary,

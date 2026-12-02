@@ -2306,7 +2306,7 @@ mod tests {
                     raw.a280_q
                 )
                 .to_bits(),
-                dto.a280.to_bits()
+                dto.a280_01pct.to_bits()
             );
             assert_eq!(
                 CompiledBiophysPredicate::dequantize_byte_idx(

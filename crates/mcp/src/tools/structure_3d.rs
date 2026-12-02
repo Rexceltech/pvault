@@ -7,6 +7,13 @@ use pvault_query::service::{Geometry3dQuery, ResidueContactQuery};
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
 
+struct SubcladeExportArtifacts {
+    artifact_uri: Option<String>,
+    output_path: Option<String>,
+    download_url: Option<String>,
+    exported_bytes: Option<usize>,
+}
+
 impl<S: VaultStorage> McpServer<S> {
     /// Tool 4: `pvault_inspect_cluster`
     /// Uses `VaultService::inspect_cluster_filtered` backed by $O(1)$ per-`DeltaOp::Match` difference-array
@@ -98,23 +105,19 @@ impl<S: VaultStorage> McpServer<S> {
             tree.newick.clone()
         };
         let entry = self.store_handle_for_service(svc, Some(concrete_vname), clade_bm.clone());
+        let handle_id = entry.as_ref().map(|e| e.handle_id);
+        let subclade_seq_count = entry
+            .as_ref()
+            .map_or(clade_bm.len(), |e| e.seq_bitmap.len());
 
-        let raw_out = output_path.map(str::trim).filter(|s| !s.is_empty());
-        let export_artifact = if raw_out.is_some() || self.is_remote_http_transport() {
-            let payload_bytes = build_subclade_export_bytes(
-                raw_out,
-                concrete_vname,
-                cluster_id.get(),
-                entry.handle_id,
-                (&tree.newick, tree.sampled_leaf_count),
-                &asr,
-            )?;
-            let exported_bytes = payload_bytes.len();
-            let (out_path, download_url) = self.write_or_sink_artifact(raw_out, payload_bytes)?;
-            Some((out_path, download_url, exported_bytes))
-        } else {
-            None
-        };
+        let exported = self.materialize_subclade_export_artifact(
+            concrete_vname,
+            cluster_id.get(),
+            handle_id,
+            (&tree.newick, tree.sampled_leaf_count),
+            &asr,
+            output_path,
+        )?;
 
         let mut dto =
             svc.inspect_cluster_filtered(ClusterSelector::ById(cluster_id), 3, Some(&clade_bm))?;
@@ -124,17 +127,14 @@ impl<S: VaultStorage> McpServer<S> {
         let mut val = serde_json::to_value(dto)?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("vault".to_owned(), json!(concrete_vname));
-            obj.insert("handle_id".to_owned(), json!(entry.handle_id));
+            obj.insert("handle_id".to_owned(), json!(handle_id));
             obj.insert("algorithm".to_owned(), json!(phy.algorithm.as_str()));
             obj.insert(
                 "sampled_leaf_count".to_owned(),
                 json!(tree.sampled_leaf_count),
             );
             obj.insert("node_id".to_owned(), json!(target_node.get()));
-            obj.insert(
-                "subclade_seq_count".to_owned(),
-                json!(entry.seq_bitmap.len()),
-            );
+            obj.insert("subclade_seq_count".to_owned(), json!(subclade_seq_count));
             obj.insert("newick_preview".to_owned(), json!(newick_preview));
             obj.insert("newick_truncated".to_owned(), json!(newick_truncated));
             obj.insert("newick_bytes".to_owned(), json!(newick_bytes));
@@ -150,17 +150,74 @@ impl<S: VaultStorage> McpServer<S> {
                     "ancestral_sequence_len": seq_len,
                 }),
             );
-            if let Some((out_path, download_url, exported_bytes)) = export_artifact {
-                if let Some(p) = out_path {
-                    obj.insert("output_path".to_owned(), json!(p));
-                }
-                if let Some(url) = download_url {
-                    obj.insert("download_url".to_owned(), json!(url));
-                }
-                obj.insert("exported_bytes".to_owned(), json!(exported_bytes));
+            if let Some(uri) = exported.artifact_uri {
+                obj.insert("artifact_uri".to_owned(), json!(uri));
+            }
+            if let Some(p) = exported.output_path {
+                obj.insert("output_path".to_owned(), json!(p));
+            }
+            if let Some(url) = exported.download_url {
+                obj.insert("download_url".to_owned(), json!(url));
+            }
+            if let Some(n) = exported.exported_bytes {
+                obj.insert("exported_bytes".to_owned(), json!(n));
             }
         }
         Ok(val)
+    }
+
+    fn materialize_subclade_export_artifact(
+        &mut self,
+        concrete_vname: &str,
+        cluster_id: u32,
+        handle_id: Option<crate::handle_store::ResultSetHandleId>,
+        tree_meta: (&str, u16),
+        asr: &pvault_query::reader::AncestralNodeReconstruction,
+        output_path: Option<&str>,
+    ) -> anyhow::Result<SubcladeExportArtifacts> {
+        let bundle_json_bytes = build_subclade_export_bytes(
+            None,
+            concrete_vname,
+            cluster_id,
+            handle_id,
+            tree_meta,
+            asr,
+        )?;
+        let artifact_uri = self.register_text_artifact(
+            "subclade_bundle",
+            "application/json",
+            String::from_utf8_lossy(&bundle_json_bytes).into_owned(),
+        );
+        let raw_out = output_path.map(str::trim).filter(|s| !s.is_empty());
+        if raw_out.is_some() || self.is_remote_http_transport() {
+            let payload_bytes = if raw_out.is_none() {
+                bundle_json_bytes
+            } else {
+                build_subclade_export_bytes(
+                    raw_out,
+                    concrete_vname,
+                    cluster_id,
+                    handle_id,
+                    tree_meta,
+                    asr,
+                )?
+            };
+            let exported_bytes = payload_bytes.len();
+            let (out_path, download_url) = self.write_or_sink_artifact(raw_out, payload_bytes)?;
+            Ok(SubcladeExportArtifacts {
+                artifact_uri,
+                output_path: out_path,
+                download_url,
+                exported_bytes: Some(exported_bytes),
+            })
+        } else {
+            Ok(SubcladeExportArtifacts {
+                artifact_uri,
+                output_path: None,
+                download_url: None,
+                exported_bytes: None,
+            })
+        }
     }
 
     fn trim_inspect_spatial_conservation(
@@ -260,7 +317,7 @@ fn build_subclade_export_bytes(
     output_path: Option<&str>,
     vault: &str,
     cluster_id: u32,
-    handle_id: crate::handle_store::ResultSetHandleId,
+    handle_id: Option<crate::handle_store::ResultSetHandleId>,
     (newick, sampled_leaf_count): (&str, u16),
     asr: &pvault_query::reader::AncestralNodeReconstruction,
 ) -> anyhow::Result<Vec<u8>> {

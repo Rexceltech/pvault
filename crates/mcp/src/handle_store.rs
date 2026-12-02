@@ -28,6 +28,12 @@ pub const MAX_ACTIVE_AUDIT_HANDLES: usize = 16;
 /// Default cumulative byte budget for `AuditReportStore` (`4 MiB`) per `stdio` session.
 pub const MAX_TOTAL_AUDIT_HANDLE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Default maximum active paged text artifact handles (`r_xxxx`) per `stdio` session.
+pub const MAX_ACTIVE_ARTIFACT_HANDLES: usize = 16;
+
+/// Default cumulative byte budget for `TextArtifactStore` (`8 MiB`) per `stdio` session.
+pub const MAX_TOTAL_ARTIFACT_HANDLE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Closed 1-byte session policy gating whether `pvault_evaluate_construct` may register and
 /// resolve `@a_*` drill-down handles (`INV-MCP-AUDIT-HANDLE-ISOLATION-5`,
 /// `INV-MCP-STATELESS-CAPABILITY-HANDLE-4`).
@@ -81,6 +87,28 @@ impl AuditHandlePolicy {
         match self {
             Self::Enabled => true,
             Self::RandomCapability => matches!(id, AuditReportHandleId::RandomCapability(_)),
+            Self::Disabled => false,
+        }
+    }
+
+    /// Returns `true` iff result-set handle `id` is permitted to be resolved under `self`.
+    #[inline]
+    #[must_use]
+    pub const fn allows_result_set_read(self, id: ResultSetHandleId) -> bool {
+        match self {
+            Self::Enabled => true,
+            Self::RandomCapability => matches!(id, ResultSetHandleId::RandomCapability(_)),
+            Self::Disabled => false,
+        }
+    }
+
+    /// Returns `true` iff text artifact handle `id` is permitted to be resolved under `self`.
+    #[inline]
+    #[must_use]
+    pub const fn allows_artifact_read(self, id: TextArtifactHandleId) -> bool {
+        match self {
+            Self::Enabled => true,
+            Self::RandomCapability => matches!(id, TextArtifactHandleId::RandomCapability(_)),
             Self::Disabled => false,
         }
     }
@@ -412,33 +440,357 @@ impl AuditReportStore {
     }
 }
 
-/// Niche-optimized, stack-allocated identifier for an MCP result set handle (serialized on the wire as `"h_0001"`).
-#[repr(transparent)]
+/// Stack-allocated identifier for a cached paged pure-MCP text artifact (`"r_0001"` on stateful/
+/// `stdio` sessions vs. `"r_<16-hex>"` 64-bit CSPRNG capability ID on stateless HTTP sessions,
+/// `INV-MCP-ARTIFACT-RESOURCE-2`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ResultSetHandleId(pub NonZeroU64);
+pub enum TextArtifactHandleId {
+    /// Sequential session-local artifact handle (`r_0001`).
+    Sequential(NonZeroU64),
+    /// Cryptographically random 64-bit capability handle (`r_<16-hex>`).
+    RandomCapability(NonZeroU64),
+}
 
-const _: () = assert!(core::mem::size_of::<Option<ResultSetHandleId>>() == 8);
+const _: () = assert!(core::mem::size_of::<TextArtifactHandleId>() == 16);
+const _: () = assert!(core::mem::size_of::<Option<TextArtifactHandleId>>() == 16);
 
-impl ResultSetHandleId {
+impl TextArtifactHandleId {
+    /// Constructs a sequential artifact handle (`r_0001`).
     #[inline]
     #[must_use]
     pub const fn new(raw: u64) -> Option<Self> {
         match NonZeroU64::new(raw) {
-            Some(nz) => Some(Self(nz)),
+            Some(nz) => Some(Self::Sequential(nz)),
             None => None,
         }
+    }
+
+    /// Constructs a 64-bit capability handle from an explicit non-zero `u64` (`r_<16-hex>`).
+    #[inline]
+    #[must_use]
+    pub const fn new_random_from_u64(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(nz) => Some(Self::RandomCapability(nz)),
+            None => None,
+        }
+    }
+
+    /// Mints a cryptographically random 64-bit capability handle via `getrandom::fill`.
+    #[must_use]
+    pub fn mint_random() -> Option<Self> {
+        let mut buf = [0u8; 8];
+        for _ in 0..8 {
+            if getrandom::fill(&mut buf).is_err() {
+                return None;
+            }
+            if let Some(nz) = NonZeroU64::new(u64::from_le_bytes(buf)) {
+                return Some(Self::RandomCapability(nz));
+            }
+        }
+        None
     }
 
     #[inline]
     #[must_use]
     pub const fn get(self) -> u64 {
-        self.0.get()
+        match self {
+            Self::Sequential(nz) | Self::RandomCapability(nz) => nz.get(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_random_capability(self) -> bool {
+        matches!(self, Self::RandomCapability(_))
+    }
+}
+
+impl fmt::Display for TextArtifactHandleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sequential(nz) => write!(f, "r_{:04}", nz.get()),
+            Self::RandomCapability(nz) => write!(f, "r_{:016x}", nz.get()),
+        }
+    }
+}
+
+impl FromStr for TextArtifactHandleId {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        let without_at = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        let body = without_at
+            .strip_prefix("r_")
+            .ok_or_else(|| anyhow::anyhow!("Invalid TextArtifactHandleId format: {s}"))?;
+        if body.len() == 16 && body.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let raw = u64::from_str_radix(body, 16)
+                .map_err(|_| anyhow::anyhow!("Invalid hex TextArtifactHandleId: {s}"))?;
+            return Self::new_random_from_u64(raw)
+                .ok_or_else(|| anyhow::anyhow!("TextArtifactHandleId cannot be zero: {s}"));
+        }
+        if !body.is_empty() && body.len() < 16 && body.bytes().all(|b| b.is_ascii_digit()) {
+            let raw: u64 = body
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid TextArtifactHandleId number: {s}"))?;
+            return Self::new(raw)
+                .ok_or_else(|| anyhow::anyhow!("TextArtifactHandleId cannot be zero: {s}"));
+        }
+        anyhow::bail!("Invalid TextArtifactHandleId format (expected r_0001 or r_<16-hex>): {s}")
+    }
+}
+
+/// Single-representation cached UTF-8 text artifact (`.a3m`, subclade Newick/ASR bundle) served
+/// via `pvault://artifact/<id>?offset=0&limit=12000` (`INV-MCP-ARTIFACT-RESOURCE-2`).
+#[derive(Clone, Debug)]
+pub struct StoredTextArtifact {
+    pub handle_id: TextArtifactHandleId,
+    pub kind: &'static str,
+    pub mime_type: &'static str,
+    pub text: Arc<str>,
+}
+
+impl StoredTextArtifact {
+    /// Exact in-memory byte estimate matching the single `text` buffer + scalar header.
+    #[inline]
+    #[must_use]
+    pub fn estimated_bytes(&self) -> u64 {
+        96u64.saturating_add(self.text.len() as u64)
+    }
+}
+
+/// Bounded LRU store for paged pure-MCP text artifacts (`INV-MCP-ARTIFACT-RESOURCE-2`).
+#[derive(Debug)]
+pub struct TextArtifactStore {
+    entries: HashMap<TextArtifactHandleId, StoredTextArtifact>,
+    lru_order: VecDeque<TextArtifactHandleId>,
+    next_seq: NonZeroU64,
+    total_bytes: u64,
+    max_handles: ItemCountCeiling,
+    max_bytes: ByteBudget,
+}
+
+impl Default for TextArtifactStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextArtifactStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_limits(
+            ItemCountCeiling::new_const(MAX_ACTIVE_ARTIFACT_HANDLES),
+            ByteBudget::new_const(MAX_TOTAL_ARTIFACT_HANDLE_BYTES),
+        )
+    }
+
+    #[must_use]
+    pub fn with_limits(max_handles: ItemCountCeiling, max_bytes: ByteBudget) -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru_order: VecDeque::new(),
+            next_seq: NonZeroU64::MIN,
+            total_bytes: 0,
+            max_handles,
+            max_bytes,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn stats(&self) -> HandleStoreStats {
+        HandleStoreStats {
+            active_handles: self.entries.len(),
+            total_bytes: self.total_bytes,
+        }
+    }
+
+    /// Inserts a UTF-8 text artifact according to `policy` (`Sequential` under `Enabled`,
+    /// 64-bit CSPRNG `RandomCapability` under `RandomCapability`, `None` under `Disabled`),
+    /// enforcing `entry_bytes <= max_bytes` strictly BEFORE minting or LRU eviction.
+    pub fn insert_with_policy(
+        &mut self,
+        policy: AuditHandlePolicy,
+        kind: &'static str,
+        mime_type: &'static str,
+        text: Arc<str>,
+    ) -> Option<TextArtifactHandleId> {
+        if !policy.permits_handles() {
+            return None;
+        }
+        let entry_bytes = 96u64.saturating_add(text.len() as u64);
+        if entry_bytes > self.max_bytes.as_u64() {
+            return None;
+        }
+
+        let handle_id = match policy {
+            AuditHandlePolicy::Enabled => {
+                let id = TextArtifactHandleId::Sequential(self.next_seq);
+                self.next_seq = self.next_seq.saturating_add(1);
+                id
+            }
+            AuditHandlePolicy::RandomCapability => {
+                let mut minted = None;
+                for _ in 0..8 {
+                    let cand = TextArtifactHandleId::mint_random()?;
+                    if !self.entries.contains_key(&cand) {
+                        minted = Some(cand);
+                        break;
+                    }
+                }
+                minted?
+            }
+            AuditHandlePolicy::Disabled => return None,
+        };
+
+        let entry = StoredTextArtifact {
+            handle_id,
+            kind,
+            mime_type,
+            text,
+        };
+
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_handles.get()
+                || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes.as_u64())
+        {
+            let Some(oldest) = self.lru_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.estimated_bytes());
+            }
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.lru_order.push_back(handle_id);
+        self.entries.insert(handle_id, entry);
+        Some(handle_id)
+    }
+
+    /// Looks up `id` enforcing `policy.allows_artifact_read(id)` and promotes hits to MRU.
+    #[must_use]
+    pub fn get_with_policy(
+        &mut self,
+        policy: AuditHandlePolicy,
+        id: TextArtifactHandleId,
+    ) -> Option<&StoredTextArtifact> {
+        if !policy.allows_artifact_read(id) || !self.entries.contains_key(&id) {
+            return None;
+        }
+        if let Some(pos) = self.lru_order.iter().position(|&k| k == id) {
+            let _ = self.lru_order.remove(pos);
+            self.lru_order.push_back(id);
+        }
+        self.entries.get(&id)
+    }
+}
+
+/// Stack-allocated identifier for an MCP result-set handle supporting both sequential session
+/// handles (wire `"@h_0001"`, 1..=15 decimal digits) and 64-bit CSPRNG capability handles
+/// (wire `"@h_<16-hex>"`, strictly 16 lowercase hex digits) (`INV-MCP-CROSS-TOOL-HANDLE-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResultSetHandleId {
+    /// Sequential session-local handle (`@h_0001`).
+    Sequential(NonZeroU64),
+    /// Cryptographically random 64-bit capability handle (`@h_<16-hex>`).
+    RandomCapability(NonZeroU64),
+}
+
+const _: () = assert!(core::mem::size_of::<ResultSetHandleId>() == 16);
+const _: () = assert!(core::mem::size_of::<Option<ResultSetHandleId>>() == 16);
+
+impl ResultSetHandleId {
+    /// Constructs a sequential handle (`@h_0001`).
+    #[inline]
+    #[must_use]
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(nz) => Some(Self::Sequential(nz)),
+            None => None,
+        }
+    }
+
+    /// Constructs a 64-bit capability handle from an explicit non-zero `u64` (`@h_<16-hex>`).
+    #[inline]
+    #[must_use]
+    pub const fn new_random_from_u64(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(nz) => Some(Self::RandomCapability(nz)),
+            None => None,
+        }
+    }
+
+    /// Mints a cryptographically random 64-bit capability handle via `getrandom::fill`.
+    #[must_use]
+    pub fn mint_random() -> Option<Self> {
+        let mut buf = [0u8; 8];
+        for _ in 0..8 {
+            if getrandom::fill(&mut buf).is_err() {
+                return None;
+            }
+            if let Some(nz) = NonZeroU64::new(u64::from_le_bytes(buf)) {
+                return Some(Self::RandomCapability(nz));
+            }
+        }
+        None
+    }
+
+    /// Returns `true` iff `raw` is syntactically shaped like a result-set handle token
+    /// (`@h_...`, `@H_...`, or bare `h_<non-empty ASCII hex>`), ensuring handle targets never
+    /// fall through to Pfam family/cluster resolution (`INV-MCP-CROSS-TOOL-HANDLE-1`).
+    #[inline]
+    #[must_use]
+    pub fn looks_like_handle_token(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if let Some(after_at) = trimmed.strip_prefix('@') {
+            return after_at.starts_with("h_") || after_at.starts_with("H_");
+        }
+        trimmed
+            .strip_prefix("h_")
+            .is_some_and(|body| !body.is_empty() && body.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        match self {
+            Self::Sequential(nz) | Self::RandomCapability(nz) => nz.get(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_random_capability(self) -> bool {
+        matches!(self, Self::RandomCapability(_))
     }
 }
 
 impl fmt::Display for ResultSetHandleId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "h_{:04}", self.0.get())
+        match self {
+            Self::Sequential(nz) => write!(f, "@h_{:04}", nz.get()),
+            Self::RandomCapability(nz) => write!(f, "@h_{:016x}", nz.get()),
+        }
     }
 }
 
@@ -446,13 +798,25 @@ impl FromStr for ResultSetHandleId {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let digits = s
+        let trimmed = s.trim();
+        let without_at = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        let body = without_at
             .strip_prefix("h_")
             .ok_or_else(|| anyhow::anyhow!("Invalid ResultSetHandleId format: {s}"))?;
-        let raw: u64 = digits
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid ResultSetHandleId number: {s}"))?;
-        Self::new(raw).ok_or_else(|| anyhow::anyhow!("ResultSetHandleId cannot be zero: {s}"))
+        if body.len() == 16 && body.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let raw = u64::from_str_radix(body, 16)
+                .map_err(|_| anyhow::anyhow!("Invalid hex ResultSetHandleId: {s}"))?;
+            return Self::new_random_from_u64(raw)
+                .ok_or_else(|| anyhow::anyhow!("ResultSetHandleId cannot be zero: {s}"));
+        }
+        if !body.is_empty() && body.len() < 16 && body.bytes().all(|b| b.is_ascii_digit()) {
+            let raw: u64 = body
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid ResultSetHandleId number: {s}"))?;
+            return Self::new(raw)
+                .ok_or_else(|| anyhow::anyhow!("ResultSetHandleId cannot be zero: {s}"));
+        }
+        anyhow::bail!("Invalid ResultSetHandleId format (expected @h_0001 or @h_<16-hex>): {s}")
     }
 }
 
@@ -604,9 +968,63 @@ impl ResultSetStore {
         seq_bitmap: RoaringBitmap,
     ) -> ResultSetEntry {
         let cluster_bitmap = reader.clusters_for_bitmap(&seq_bitmap);
-
-        let handle_id = ResultSetHandleId(self.next_seq);
+        let handle_id = ResultSetHandleId::Sequential(self.next_seq);
         self.next_seq = self.next_seq.saturating_add(1);
+        let entry = ResultSetEntry {
+            handle_id,
+            vault_name: vault_name.to_owned(),
+            vault_ptr: std::ptr::from_ref(reader) as usize,
+            universe_scope,
+            seq_bitmap,
+            cluster_bitmap,
+        };
+        self.insert_entry_evicting(entry.clone());
+        entry
+    }
+
+    /// Allocates and stores a bounded `ResultSetEntry` governed by `policy` (`Sequential` under
+    /// `Enabled`, 64-bit CSPRNG `RandomCapability` under `RandomCapability`, `None` under
+    /// `Disabled`), enforcing `entry_bytes <= max_bytes` strictly BEFORE minting or FIFO eviction
+    /// (`INV-MCP-CROSS-TOOL-HANDLE-1`).
+    pub fn insert_from_sequences_for_vault_with_policy<S: VaultStorage>(
+        &mut self,
+        policy: AuditHandlePolicy,
+        vault_name: &str,
+        reader: &VaultReader<S>,
+        universe_scope: HandleUniverseScope,
+        seq_bitmap: RoaringBitmap,
+    ) -> Option<ResultSetEntry> {
+        if !policy.permits_handles() {
+            return None;
+        }
+        let cluster_bitmap = reader.clusters_for_bitmap(&seq_bitmap);
+        let entry_bytes = 64u64
+            .saturating_add(vault_name.len() as u64)
+            .saturating_add(seq_bitmap.serialized_size() as u64)
+            .saturating_add(cluster_bitmap.serialized_size() as u64);
+        if entry_bytes > self.max_bytes.as_u64() {
+            return None;
+        }
+
+        let handle_id = match policy {
+            AuditHandlePolicy::Enabled => {
+                let id = ResultSetHandleId::Sequential(self.next_seq);
+                self.next_seq = self.next_seq.saturating_add(1);
+                id
+            }
+            AuditHandlePolicy::RandomCapability => {
+                let mut minted = None;
+                for _ in 0..8 {
+                    let cand = ResultSetHandleId::mint_random()?;
+                    if !self.handles.contains_key(&cand) {
+                        minted = Some(cand);
+                        break;
+                    }
+                }
+                minted?
+            }
+            AuditHandlePolicy::Disabled => return None,
+        };
 
         let entry = ResultSetEntry {
             handle_id,
@@ -616,7 +1034,13 @@ impl ResultSetStore {
             seq_bitmap,
             cluster_bitmap,
         };
+        self.insert_entry_evicting(entry.clone());
+        Some(entry)
+    }
+
+    fn insert_entry_evicting(&mut self, entry: ResultSetEntry) {
         let entry_bytes = entry.estimated_bytes();
+        let handle_id = entry.handle_id;
 
         while !self.handles.is_empty()
             && (self.handles.len() >= self.max_handles.get()
@@ -632,12 +1056,24 @@ impl ResultSetStore {
 
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.order.push_back(handle_id);
-        self.handles.insert(handle_id, entry.clone());
-        entry
+        self.handles.insert(handle_id, entry);
     }
 
     #[must_use]
     pub fn get(&self, id: ResultSetHandleId) -> Option<&ResultSetEntry> {
+        self.get_with_policy(AuditHandlePolicy::Enabled, id)
+    }
+
+    /// Resolves `id` enforcing `policy.allows_result_set_read(id)` (`INV-MCP-CROSS-TOOL-HANDLE-1`).
+    #[must_use]
+    pub fn get_with_policy(
+        &self,
+        policy: AuditHandlePolicy,
+        id: ResultSetHandleId,
+    ) -> Option<&ResultSetEntry> {
+        if !policy.allows_result_set_read(id) {
+            return None;
+        }
         self.handles.get(&id)
     }
 
@@ -648,10 +1084,20 @@ impl ResultSetStore {
         reader: &VaultReader<S>,
         target_vault_name: Option<&str>,
     ) -> anyhow::Result<&ResultSetEntry> {
+        self.get_for_vault_with_policy(AuditHandlePolicy::Enabled, id, reader, target_vault_name)
+    }
+
+    /// Resolves `id` enforcing both `policy.allows_result_set_read(id)` and cross-vault isolation.
+    pub fn get_for_vault_with_policy<S: VaultStorage>(
+        &self,
+        policy: AuditHandlePolicy,
+        id: ResultSetHandleId,
+        reader: &VaultReader<S>,
+        target_vault_name: Option<&str>,
+    ) -> anyhow::Result<&ResultSetEntry> {
         let entry = self
-            .handles
-            .get(&id)
-            .ok_or_else(|| anyhow::anyhow!("Unknown ResultSetHandleId: {id}"))?;
+            .get_with_policy(policy, id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown or expired ResultSetHandleId: {id}"))?;
         let expected_ptr = std::ptr::from_ref(reader) as usize;
         if entry.vault_ptr != expected_ptr {
             let target_label = target_vault_name.unwrap_or("default");
@@ -665,8 +1111,18 @@ impl ResultSetStore {
 
     #[must_use]
     pub fn get_by_str(&self, raw: &str) -> Option<&ResultSetEntry> {
+        self.get_by_str_with_policy(AuditHandlePolicy::Enabled, raw)
+    }
+
+    /// Resolves `raw` enforcing `policy.allows_result_set_read(id)`.
+    #[must_use]
+    pub fn get_by_str_with_policy(
+        &self,
+        policy: AuditHandlePolicy,
+        raw: &str,
+    ) -> Option<&ResultSetEntry> {
         let id: ResultSetHandleId = raw.parse().ok()?;
-        self.get(id)
+        self.get_with_policy(policy, id)
     }
 
     /// Resolves `raw` if it parses as a [`ResultSetHandleId`], enforcing cross-vault isolation.
@@ -676,10 +1132,27 @@ impl ResultSetStore {
         reader: &VaultReader<S>,
         target_vault_name: Option<&str>,
     ) -> anyhow::Result<Option<&ResultSetEntry>> {
+        self.get_by_str_for_vault_with_policy(
+            AuditHandlePolicy::Enabled,
+            raw,
+            reader,
+            target_vault_name,
+        )
+    }
+
+    /// Resolves `raw` if it parses as a [`ResultSetHandleId`], enforcing both `policy` and
+    /// cross-vault isolation.
+    pub fn get_by_str_for_vault_with_policy<S: VaultStorage>(
+        &self,
+        policy: AuditHandlePolicy,
+        raw: &str,
+        reader: &VaultReader<S>,
+        target_vault_name: Option<&str>,
+    ) -> anyhow::Result<Option<&ResultSetEntry>> {
         let Ok(id) = raw.parse::<ResultSetHandleId>() else {
             return Ok(None);
         };
-        let entry = self.get_for_vault(id, reader, target_vault_name)?;
+        let entry = self.get_for_vault_with_policy(policy, id, reader, target_vault_name)?;
         Ok(Some(entry))
     }
 }

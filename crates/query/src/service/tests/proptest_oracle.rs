@@ -273,13 +273,13 @@ fn eval_biophys_1d_noncircular(
         }
         BiophysicsMetric::Uv280Extinction => {
             if ctx.has_pvovf1 && ctx.a280_q == u8::MAX {
-                let a280_x100 = (ctx.exact_biophys.a280 * 100.0).round() / 100.0;
+                let a280_x100 = (ctx.exact_biophys.a280_01pct * 100.0).round() / 100.0;
                 return pred.matches_f32(a280_x100);
             }
             if !ctx.has_pvovf1 && ctx.a280_q == u8::MAX {
-                return pred.matches_f32(ctx.exact_biophys.a280);
+                return pred.matches_f32(ctx.exact_biophys.a280_01pct);
             }
-            ctx.exact_biophys.a280
+            ctx.exact_biophys.a280_01pct
         }
         BiophysicsMetric::IsoelectricPoint
         | BiophysicsMetric::Gravy
@@ -2149,7 +2149,7 @@ fn format_termini_field_pred_dsl(pred: &FieldPredicate) -> String {
                 BiophysicsMetric::AliphaticIndex => "aliphatic_index",
                 BiophysicsMetric::ProCount => "pro",
                 BiophysicsMetric::ProPct => "pro_pct",
-                BiophysicsMetric::Uv280Extinction => "a280",
+                BiophysicsMetric::Uv280Extinction => "a280_01pct",
                 BiophysicsMetric::FractionChargedResidues => "fcr",
                 BiophysicsMetric::MaxHydropathyWindow19 => "max_hydro_19",
                 BiophysicsMetric::Topology => "tm_helices",
@@ -2497,7 +2497,10 @@ fn assert_extremes_biophysics_and_topology(
         eval("coiled_coils >= 70").contains(sid_of("CC70_MOUSE")),
         "{label}"
     );
-    assert!(eval("a280 >= 8.5").contains(sid_of("TRP_ECOLI")), "{label}");
+    assert!(
+        eval("a280_01pct >= 8.5").contains(sid_of("TRP_ECOLI")),
+        "{label}"
+    );
 
     // FMN2_HUMAN regression: `pro = 310` with `pro_pct ≈ 18%` (NOT clamped 255/1722 = 14.8%!)
     assert!(

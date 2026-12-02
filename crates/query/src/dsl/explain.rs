@@ -858,7 +858,7 @@ const fn biophysics_metric_dsl_name(
         Bm::AliphaticIndex => "aliphatic_index",
         Bm::ProCount => "pro",
         Bm::ProPct => "pro_pct",
-        Bm::Uv280Extinction => "a280",
+        Bm::Uv280Extinction => "a280_01pct",
         Bm::FractionChargedResidues => "fcr",
         Bm::MaxHydropathyWindow19 => "max_hydro_19",
         Bm::Topology => "topology",
@@ -2124,7 +2124,7 @@ mod tests {
         let svc = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d));
 
         let spec = MetadataFilterSpec::parse_where(Some(
-            "gravy < 0.0 AND pi >= 5.0 AND charge <= 2.0 AND mw >= 1000 AND a280 >= 0.5 AND fcr <= 0.4 AND max_hydro_19 <= 1.6 AND n_term_gravy(20) >= 0.1 AND c_term_charge(16) <= 1.0",
+            "gravy < 0.0 AND pi >= 5.0 AND charge <= 2.0 AND mw >= 1000 AND a280_01pct >= 0.5 AND fcr <= 0.4 AND max_hydro_19 <= 1.6 AND n_term_gravy(20) >= 0.1 AND c_term_charge(16) <= 1.0",
         ))?;
         let plan = svc.explain_filter_metadata(&spec, Some("test"), None);
         let fused = plan.fused_and.as_ref().expect("fused_and");
@@ -2147,7 +2147,7 @@ mod tests {
             "pi",
             "charge",
             "mw",
-            "a280",
+            "a280_01pct",
             "fcr",
             "max_hydro_19",
             "n_term_gravy(20)",
@@ -2245,7 +2245,7 @@ mod tests {
             "len BETWEEN 10 AND 500 AND pct_id >= 50 AND cov >= 80 AND is_centroid = true",
             "pi BETWEEN 5.0 AND 8.0 AND charge <= 5.0 AND gravy >= -2.0 AND cys <= 10 AND cys_pct <= 10.0",
             "aromatic_pct >= 1.0 AND trp_tyr >= 0 AND seq_entropy >= 1.0 AND mw BETWEEN 1000.0 AND 90000.0",
-            "aliphatic_index >= 20.0 AND pro <= 50 AND pro_pct <= 50.0 AND a280 >= 0.1 AND fcr <= 0.8 AND max_hydro_19 <= 3.0",
+            "aliphatic_index >= 20.0 AND pro <= 50 AND pro_pct <= 50.0 AND a280_01pct >= 0.1 AND fcr <= 0.8 AND max_hydro_19 <= 3.0",
             "tm_helices = 0 AND has_signal_peptide = false AND coiled_coils = 0 AND longest_idr <= 50",
             "has_intact_n_term = true AND has_intact_c_term = true AND motif = 'A-C-D' AND motif != 'W-W-W'",
             "n_term_gravy(10) >= -2.0 AND c_term_gravy(10) <= 2.0 AND n_term_charge(10) >= -5.0 AND c_term_charge(10) <= 5.0",

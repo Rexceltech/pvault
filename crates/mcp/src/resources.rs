@@ -5,6 +5,7 @@
 use crate::compaction::MAX_MCP_AUDIT_RESOURCE_BYTES;
 use crate::handle_store::{
     AuditHandlePolicy, AuditReportHandleId, AuditReportStore, StoredAuditReport,
+    TextArtifactHandleId, TextArtifactStore,
 };
 use serde_json::{Map, Value, json};
 
@@ -217,6 +218,12 @@ pub fn list_resource_templates_payload() -> Value {
                 "name": "Audit Raw JSON Slice",
                 "mimeType": "application/json",
                 "description": "Read UTF-8 byte-paginated raw JSON (?offset, ?limit) from cached audit {handle}."
+            },
+            {
+                "uriTemplate": "pvault://artifact/{id}",
+                "name": "Paged Text Artifact (.a3m / Newick)",
+                "mimeType": "application/json",
+                "description": "Read UTF-8 byte-paginated text (?offset=0&limit=12000) from materialize_msa or subclade slice."
             }
         ]
     })
@@ -230,8 +237,25 @@ pub fn is_audit_resource_uri(raw_uri: &str) -> bool {
     raw_uri.trim().starts_with("pvault://audit/")
 }
 
+/// Returns `true` iff `uri` addresses a session-scoped paged pure-MCP text artifact resource
+/// (`pvault://artifact/{id}`).
+#[inline]
+#[must_use]
+pub fn is_artifact_resource_uri(raw_uri: &str) -> bool {
+    raw_uri.trim().starts_with("pvault://artifact/")
+}
+
+/// Returns `true` iff `uri` addresses ANY session-scoped resource (`pvault://audit/*` or
+/// `pvault://artifact/*`) requiring read-only lookup of an existing tenant session.
+#[inline]
+#[must_use]
+pub fn is_session_resource_uri(raw_uri: &str) -> bool {
+    is_audit_resource_uri(raw_uri) || is_artifact_resource_uri(raw_uri)
+}
+
 const AUDIT_RESOURCE_ENVELOPE_RESERVE_BYTES: usize = 512;
 const DEFAULT_AUDIT_RAW_SLICE_LIMIT: usize = 12_288;
+const DEFAULT_ARTIFACT_SLICE_LIMIT: usize = 12_000;
 const DEFAULT_AUDIT_PAGE_LIMIT: usize = 50;
 
 fn parse_query_usize(query: &str, key: &str) -> anyhow::Result<Option<usize>> {
@@ -1110,6 +1134,61 @@ pub fn read_audit_resource_payload_with_policy(
     }
 }
 
+/// Resolves a session-scoped paged pure-MCP text artifact URI
+/// (`pvault://artifact/{id}?offset=0&limit=12000`) against `store`, enforcing `policy`,
+/// UTF-8 char-boundary slicing, and `<= MAX_MCP_AUDIT_RESOURCE_BYTES` (`16,383 B`).
+pub fn read_artifact_resource_payload_with_policy(
+    store: &mut TextArtifactStore,
+    policy: AuditHandlePolicy,
+    raw_uri: &str,
+) -> anyhow::Result<Value> {
+    let uri = raw_uri.trim();
+    let Some(rest) = uri.strip_prefix("pvault://artifact/") else {
+        anyhow::bail!(
+            "Invalid artifact resource URI '{uri}' (expected prefix 'pvault://artifact/')"
+        );
+    };
+    let (raw_id, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let raw_id = raw_id.trim().trim_end_matches('/');
+    let handle_id: TextArtifactHandleId = raw_id.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid artifact handle '{raw_id}' in URI '{uri}' (expected r_0001 or r_<16-hex>)"
+        )
+    })?;
+    let stored = store.get_with_policy(policy, handle_id).cloned().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Unknown, expired, or unauthorized artifact handle '{handle_id}'; re-run pvault_materialize_msa or pvault_inspect_cluster(slice_subclade=true) or use download_url"
+        )
+    })?;
+    let offset = parse_query_usize(query, "offset")?.unwrap_or(0);
+    let limit = parse_query_usize(query, "limit")?
+        .unwrap_or(DEFAULT_ARTIFACT_SLICE_LIMIT)
+        .clamp(1, DEFAULT_AUDIT_RAW_SLICE_LIMIT);
+
+    slice_utf8_chunk_under_budget(
+        stored.text.as_ref(),
+        offset,
+        limit,
+        uri,
+        |chunk, off, total, has_more, next_off| {
+            let mut payload = json!({
+                "artifact_id": stored.handle_id.to_string(),
+                "kind": stored.kind,
+                "mime_type": stored.mime_type,
+                "offset": off,
+                "returned_bytes": chunk.len(),
+                "total_bytes": total,
+                "has_more": has_more,
+                "text": chunk,
+            });
+            if let Some(nxt) = next_off {
+                payload["next_offset"] = json!(nxt);
+            }
+            payload
+        },
+    )
+}
+
 /// Resolves an MCP `resources/read` URI (`pvault://catalog/...`, `pvault://schema/...`, `pvault://guides/...`)
 /// into a bounded (`< 4,096 B`) JSON payload (`INV-MCP-CATALOG-RESOURCES`).
 pub fn read_resource_payload(raw_uri: &str) -> anyhow::Result<Value> {
@@ -1415,7 +1494,7 @@ fn read_where_dsl_overview() -> Value {
             "tier3a": {
                 "uri": "pvault://schema/where-dsl/tier3a",
                 "cost": "SIMD SoA biophysics, terminal windows & 1D PROSITE",
-                "fields": ["pi", "charge", "gravy", "cys", "cys_pct", "aromatic_pct", "pro_pct", "trp_tyr", "seq_entropy", "mw", "aliphatic_index", "pro", "a280", "fcr", "max_hydro_19", "tm_helices", "has_signal_peptide", "coiled_coils", "longest_idr", "motif", "n_term_gravy(W)", "c_term_gravy(W)", "n_term_charge(W)", "c_term_charge(W)", "has_intact_n_term", "has_intact_c_term"]
+                "fields": ["pi", "charge", "gravy", "cys", "cys_pct", "aromatic_pct", "pro_pct", "trp_tyr", "seq_entropy", "mw", "aliphatic_index", "pro", "a280_01pct", "fcr", "max_hydro_19", "tm_helices", "has_signal_peptide", "coiled_coils", "longest_idr", "motif", "n_term_gravy(W)", "c_term_gravy(W)", "n_term_charge(W)", "c_term_charge(W)", "has_intact_n_term", "has_intact_c_term"]
             },
             "tier3b": {
                 "uri": "pvault://schema/where-dsl/tier3b",
@@ -1496,7 +1575,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "coiled_coils", "scale": "u8", "desc": CAVEAT_COILED_COILS, "example": "coiled_coils = 0" },
                 { "name": "longest_idr", "scale": "u16", "desc": CAVEAT_LONGEST_IDR, "example": "longest_idr <= 30" },
                 { "name": "cys / cys_pct", "scale": "u32 / 0..100", "desc": "Cysteine count or percentage", "example": "cys = 0" },
-                { "name": "trp_tyr / a280", "scale": "u32 / f32", "desc": "Trp+Tyr count and specific UV280 extinction", "example": "trp_tyr >= 2 AND a280 >= 0.8" },
+                { "name": "trp_tyr / a280_01pct", "scale": "u32 / f32 (L g^-1 cm^-1)", "desc": "Trp+Tyr count and specific UV280 0.1% absorbance", "example": "trp_tyr >= 2 AND a280_01pct >= 0.8" },
                 { "name": "aromatic_pct / aliphatic_index", "scale": "0..100 / 0..200", "desc": "Aromatic % and Ikai thermostability index", "example": "aliphatic_index >= 85.0" },
                 { "name": "seq_entropy / fcr / pro / pro_pct / mw", "scale": "bits / 0..1 / u32 / 0..100 / Da", "desc": "Shannon complexity (>=3.2 non-LCR), fraction charged, Pro count/%, Da mass", "example": "seq_entropy >= 3.2 AND fcr <= 0.35 AND pro_pct <= 8.0" },
                 { "name": "n_term_gravy(W) / c_term_gravy(W) / n_term_charge(W) / c_term_charge(W)", "scale": "W in 8..=64 (default 20)", "desc": "Terminal window GRAVY or charge", "example": "n_term_gravy(20) >= 1.4 AND c_term_gravy(16) < 0.0" },
@@ -1516,7 +1595,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "helix_pct / sheet_pct / coil_pct", "scale": "0.0..100.0", "desc": "DSSP secondary structure percentages", "example": "helix_pct >= 50.0 AND coil_pct <= 25.0" },
                 { "name": "conformations / hinge_residues / hinge_rmsd", "scale": "u32 / u32 / Angstroms", "desc": "Multi-conformer ensemble count and conformational hinge metrics", "example": "conformations >= 2 AND hinge_rmsd >= 1.8" },
                 { "name": "motif_3di", "scale": "3Di pattern or @3di_<id>", "desc": "Foldseek 20-state (ACDEFGHIKLMNPQRSTVWY; unknown X) structural motif", "example": "motif_3di = '@3di_rossmann_bab'" },
-                { "name": "triad", "scale": "3D constellation (Cβ–Cβ Å)", "desc": "Pairwise Cβ–Cβ distance constraints (default Cβ; ':ca' for Cα; '#1..#9' role sigils for homotypic repeats); wrap coupled 3D terms in chain(...)", "example": "chain(plddt >= 80.0 AND triad = 'C#1-C#2:3.0..6.8, C#1-H:3.0..6.8')" }
+                { "name": "triad", "scale": "3D constellation (Cβ–Cβ Å)", "desc": "Pairwise Cβ–Cβ distance constraints (default Cβ; '@CA' for Cα; '#1..#9' role sigils for homotypic repeats); wrap coupled 3D terms in chain(...)", "example": "chain(plddt >= 80.0 AND triad = 'C#1-C#2:3.0..6.8, C#1-H:3.0..6.8')" }
             ]
         }),
     };
@@ -1593,7 +1672,7 @@ fn read_sort_and_projections_schema() -> Value {
                 "pro_pct_desc / pro_pct_asc",
                 "fcr_desc / fcr_asc",
                 "mw_asc / mw_desc",
-                "a280_desc / a280_asc",
+                "a280_01pct_desc / a280_01pct_asc",
                 "longest_idr_desc / longest_idr_asc / idr_desc / idr_asc",
                 "tm_helices_desc / tm_helices_asc / tm_desc / tm_asc",
                 "coiled_coils_desc / coiled_coils_asc / cc_desc / cc_asc",
@@ -1677,8 +1756,8 @@ fn read_workflows_guide() -> Value {
                 "title": "3. Filtered Clade A3M & ColabFold Multimer MSA Synthesis",
                 "steps": [
                     "Step 1: Narrow a family via pvault_query(query=\"FROM default WHERE family = 'PF00069' AND @preset:active_protein_kinases_hrd_dfg\") -> '@h_0003'.",
-                    "Step 2 (Monomer A3M): Call pvault_materialize_msa(target='@h_0003', max_sequences=256, where='pct_id >= 40 AND cov >= 70').",
-                    "Step 3 (Hetero-Multimer): Call pvault_materialize_msa(target='>ChainA\\n...\\n>ChainB\\n...', mode='all')."
+                    "Step 2 (Monomer A3M): Call pvault_materialize_msa(target='@h_0003', max_sequences=256, where='pct_id >= 40 AND cov >= 70') -> read full .a3m via resources/read on returned artifact_uri ('pvault://artifact/<id>?offset=0&limit=12000') or download_url.",
+                    "Step 3 (Hetero-Multimer): Call pvault_materialize_msa(target='>ChainA\\n...\\n>ChainB\\n...', mode='all') -> fetch full .tar.gz via download_url or paired/uniref text via artifact_uri."
                 ]
             }
         ]
@@ -1746,7 +1825,7 @@ mod tests {
             .as_array()
             .expect("resourceTemplates array")
             .clone();
-        assert_eq!(templates.len(), 12);
+        assert_eq!(templates.len(), 13);
         for tmpl in &templates {
             let uri_tmpl = tmpl["uriTemplate"].as_str().expect("uriTemplate");
             assert!(

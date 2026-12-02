@@ -270,9 +270,10 @@ fn test_mcp_pvdom22_titin_140_domain_csr_pivot_cross_tier_mnemonic_and_canonical
     assert_eq!(titin_val["returned_count"].as_u64(), Some(48));
     assert_eq!(titin_val["truncated"].as_bool(), Some(true));
     let handle_id = titin_val["handle_id"].as_str().expect("handle_id");
+    assert!(handle_id.starts_with("@h_"));
     let filtered = server.call_tool(
         "pvault_query",
-        &json!({ "query": format!("FROM pfam_a WHERE @{handle_id}") }),
+        &json!({ "query": format!("FROM pfam_a WHERE {handle_id}") }),
     )?;
     assert_eq!(filtered["matched_seq_count"].as_u64(), Some(140));
 
@@ -441,9 +442,10 @@ fn test_mcp_3di_remote_fold_retention_cross_modality_dedup_pfam_handle_and_geome
     assert_eq!(hits_unfiltered.len(), 3);
     assert!(hits_unfiltered.iter().any(|h| h["accession"] == "7REM_A"));
     let pfam_handle = res_unfiltered["handle_id"].as_str().expect("handle_id");
+    assert!(pfam_handle.starts_with("@h_"));
     let pfam_handle_check = server.call_tool(
         "pvault_query",
-        &json!({ "query": format!("FROM pfam_a WHERE @{pfam_handle}") }),
+        &json!({ "query": format!("FROM pfam_a WHERE {pfam_handle}") }),
     )?;
     assert_eq!(pfam_handle_check["matched_seq_count"].as_u64(), Some(2));
 
@@ -824,7 +826,7 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
             "pvault_evaluate_construct",
             &json!({
                 "cluster": 1,
-                "where": format!("@{handle_id}")
+                "where": handle_id
             }),
         )
         .expect_err("retired where on MCP pvault_evaluate_construct must fail closed");

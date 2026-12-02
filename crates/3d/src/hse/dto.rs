@@ -781,6 +781,8 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     pub metal_coordinated_residues: Vec<Pos1<S>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub protected_interface_residues_count: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_accession: Option<String>,
 }
 
 impl<S> SpatialConservationSummaryDto<S> {
@@ -809,6 +811,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             metal_coordinated_cysteines_count: 0,
             metal_coordinated_residues: Vec::new(),
             protected_interface_residues_count: 0,
+            structure_accession: None,
         }
     }
 
@@ -879,6 +882,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             metal_coordinated_cysteines_count: self.metal_coordinated_cysteines_count,
             metal_coordinated_residues,
             protected_interface_residues_count: self.protected_interface_residues_count,
+            structure_accession: self.structure_accession,
         }
     }
 

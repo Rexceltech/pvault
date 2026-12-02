@@ -232,7 +232,8 @@ impl<S> JsonSchema for SpatialConservationSummaryDto<S> {
                 "exposed_free_cysteines_total_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
                 "buried_free_cysteines_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
                 "metal_coordinated_cysteines_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
-                "protected_interface_residues_count": { "type": "integer", "minimum": 0, "maximum": 65_535 }
+                "protected_interface_residues_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
+                "structure_accession": { "type": ["string", "null"] }
             }
         })
     }

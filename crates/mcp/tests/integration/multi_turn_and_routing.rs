@@ -65,7 +65,7 @@ fn verify_handshake_and_scoped_search(
         params: json!({
             "name": "pvault_query",
             "arguments": {
-                "query": format!("FROM default WHERE @{handle_1} AND motif = '[AC]-C-D-x(2)-G-H'")
+                "query": format!("FROM default WHERE {handle_1} AND motif = '[AC]-C-D-x(2)-G-H'")
             }
         }),
     })?;
@@ -607,7 +607,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     let h_union_val = server.call_tool(
         "pvault_query",
         &json!({
-            "query": format!("FROM default WHERE @{h_fam0} OR @{h_fam1}")
+            "query": format!("FROM default WHERE {h_fam0} OR {h_fam1}")
         }),
     )?;
     let h_union = h_union_val["handle_id"].as_str().unwrap().to_string();
@@ -618,7 +618,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     let h_excl_val = server.call_tool(
         "pvault_query",
         &json!({
-            "query": format!("FROM default WHERE @{h_union} AND NOT @{h_fam1}")
+            "query": format!("FROM default WHERE {h_union} AND NOT {h_fam1}")
         }),
     )?;
     assert_eq!(h_excl_val["matched_seq_count"].as_u64(), Some(16));
@@ -639,7 +639,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     let h_excl_clusters_val = server.call_tool(
         "pvault_query",
         &json!({
-            "query": format!("FROM default WHERE @{h_union} AND NOT clusters_of(@{h_fam0_human})")
+            "query": format!("FROM default WHERE {h_union} AND NOT clusters_of({h_fam0_human})")
         }),
     )?;
     assert_eq!(h_excl_clusters_val["matched_seq_count"].as_u64(), Some(16));
@@ -652,7 +652,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     let page_val = server.call_tool(
         "pvault_query",
         &json!({
-            "query": format!("FROM default WHERE @{h_union} LIMIT 3 OFFSET 0")
+            "query": format!("FROM default WHERE {h_union} LIMIT 3 OFFSET 0")
         }),
     )?;
     assert_eq!(page_val["handle_id"].as_str(), Some(h_union.as_str()));
@@ -676,7 +676,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         params: json!({
             "name": "pvault_query",
             "arguments": {
-                "query": format!("FROM other_vault WHERE @{handle_2}")
+                "query": format!("FROM other_vault WHERE {handle_2}")
             }
         }),
     })?;
@@ -780,7 +780,7 @@ fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
     let page2_val = server.call_tool(
         "pvault_query",
         &json!({
-            "query": format!("FROM default WHERE @{handle_id} ORDER BY soluble LIMIT 4 OFFSET {returned}")
+            "query": format!("FROM default WHERE {handle_id} ORDER BY soluble LIMIT 4 OFFSET {returned}")
         }),
     )?;
     assert_eq!(page2_val["handle_id"].as_str(), Some(handle_id));
@@ -1108,7 +1108,7 @@ fn test_mcp_jsonrpc_resources_templates_and_schema_reads() -> anyhow::Result<()>
             .as_array()
             .unwrap()
             .len(),
-        12
+        13
     );
 
     for uri in [
@@ -1410,7 +1410,7 @@ fn test_wave2_mcp_default_vault_name_and_structure_vault_handle_resolution() -> 
     assert_eq!(single_mint["matched_seq_count"].as_u64(), Some(1));
     let single_reuse = single_server.call_tool(
         "pvault_query",
-        &json!({ "query": format!("FROM default WHERE @{single_h}") }),
+        &json!({ "query": format!("FROM default WHERE {single_h}") }),
     )?;
     assert_eq!(single_reuse["matched_seq_count"].as_u64(), Some(1));
 
@@ -1436,13 +1436,13 @@ fn test_wave2_mcp_default_vault_name_and_structure_vault_handle_resolution() -> 
 
     let reuse_def = server.call_tool(
         "pvault_query",
-        &json!({ "query": format!("FROM default WHERE @{handle_id}") }),
+        &json!({ "query": format!("FROM default WHERE {handle_id}") }),
     )?;
     assert_eq!(reuse_def["matched_seq_count"].as_u64(), Some(1));
 
     let reuse_named = server.call_tool(
         "pvault_query",
-        &json!({ "query": format!("FROM sprot_custom WHERE @{handle_id}") }),
+        &json!({ "query": format!("FROM sprot_custom WHERE {handle_id}") }),
     )?;
     assert_eq!(reuse_named["matched_seq_count"].as_u64(), Some(1));
     Ok(())

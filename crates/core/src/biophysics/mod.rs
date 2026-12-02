@@ -651,7 +651,7 @@ pub struct BiophysicsSummaryDto {
     pub pro_count: u16,
     #[serde(default)]
     pub pro_pct: f32,
-    pub a280: f32,
+    pub a280_01pct: f32,
     pub fcr: f32,
     pub max_hydro_19: f32,
     #[serde(default)]
@@ -685,7 +685,7 @@ impl BiophysicsSummaryDto {
             BiophysicsMetric::AliphaticIndex => Some(self.aliphatic_index),
             BiophysicsMetric::ProCount => Some(f32::from(self.pro_count)),
             BiophysicsMetric::ProPct => Some(self.pro_pct),
-            BiophysicsMetric::Uv280Extinction => Some(self.a280),
+            BiophysicsMetric::Uv280Extinction => Some(self.a280_01pct),
             BiophysicsMetric::FractionChargedResidues => Some(self.fcr),
             BiophysicsMetric::MaxHydropathyWindow19 => Some(self.max_hydro_19),
             BiophysicsMetric::LongestIdr => Some(f32::from(self.longest_idr)),
@@ -787,7 +787,7 @@ impl BiophysicsSummaryDto {
             aliphatic_index: 2.0 * f32::from(raw.ai_q),
             pro_count: u16::from(raw.pro),
             pro_pct,
-            a280: (f32::from(raw.a280_q) * 20.0).round() / 1000.0,
+            a280_01pct: (f32::from(raw.a280_q) * 20.0).round() / 1000.0,
             fcr: (f32::from(raw.fcr_q) * 5.0).round() / 1000.0,
             max_hydro_19: (f32::from(raw.max_hydro_19_q) * 40.0).round() / 1000.0,
             tm_helices,
@@ -870,7 +870,7 @@ impl BiophysicsSummaryDto {
         if raw.a280_q == u8::MAX
             && let Some(exact_a280) = ovf.lookup_a280(seq_id)
         {
-            self.a280 = exact_a280;
+            self.a280_01pct = exact_a280;
         }
         if crate::types::unpack_topology_tm(raw.topology_q) == crate::types::TOPOLOGY_TM_SENTINEL
             && let Some(exact_tm) = ovf.lookup_tm_helices(seq_id)

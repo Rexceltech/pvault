@@ -73,8 +73,8 @@ pub enum FilterSortOrder {
     /// Highest monomeric molecular weight in Daltons first (`member_mw_deca_da` Desc, refined by exact `mw_da` Desc).
     #[serde(alias = "mw_da_desc")]
     MwDesc = 23,
-    /// Highest specific UV280 absorbance ($A_{280}^{0.1\%}$) first (`RawSeqBiophys.a280_q` Desc, refined by exact `a280` Desc).
-    #[serde(alias = "uv280_desc")]
+    /// Highest specific UV280 absorbance ($A_{280}^{0.1\%}$) first (`RawSeqBiophys.a280_q` Desc, refined by exact `a280_01pct` Desc).
+    #[serde(rename = "a280_01pct_desc")]
     A280Desc = 24,
     /// Shortest maximum SEG-20 low-complexity / intrinsically disordered run first (`RawSeqBiophys.longest_idr` Asc).
     #[serde(alias = "idr_asc")]
@@ -118,8 +118,8 @@ pub enum FilterSortOrder {
     SheetPctDesc = 43,
     /// Lowest alignment coverage to cluster centroid first (`RawSeqEntry.cov_to_centroid` Asc).
     CovAsc = 44,
-    /// Lowest specific UV280 absorbance ($A_{280}^{0.1\%}$) first (`RawSeqBiophys.a280_q` Asc, refined by exact `a280` Asc).
-    #[serde(alias = "uv280_asc")]
+    /// Lowest specific UV280 absorbance ($A_{280}^{0.1\%}$) first (`RawSeqBiophys.a280_q` Asc, refined by exact `a280_01pct` Asc).
+    #[serde(rename = "a280_01pct_asc")]
     A280Asc = 45,
     /// Shortest cluster centroid sequence length first (`RawClusterMeta.centroid_len` Asc).
     CentroidLenAsc = 46,
@@ -250,8 +250,8 @@ impl FilterSortOrder {
             "cys_count_desc" | "cys_desc" => Some(Self::CysCountDesc),
             "mw_asc" | "mw_da_asc" => Some(Self::MwAsc),
             "mw_desc" | "mw_da_desc" => Some(Self::MwDesc),
-            "a280_desc" | "uv280_desc" => Some(Self::A280Desc),
-            "a280_asc" | "uv280_asc" => Some(Self::A280Asc),
+            "a280_01pct_desc" => Some(Self::A280Desc),
+            "a280_01pct_asc" => Some(Self::A280Asc),
             "longest_idr_asc" | "idr_asc" => Some(Self::LongestIdrAsc),
             "longest_idr_desc" | "idr_desc" => Some(Self::LongestIdrDesc),
             "tm_helices_asc" | "tm_asc" => Some(Self::TmHelicesAsc),
@@ -382,7 +382,7 @@ impl FilterSortOrder {
             Self::CysCountDesc => "cys_count_desc",
             Self::MwAsc => "mw_asc",
             Self::MwDesc => "mw_desc",
-            Self::A280Desc => "a280_desc",
+            Self::A280Desc => "a280_01pct_desc",
             Self::LongestIdrAsc => "longest_idr_asc",
             Self::LongestIdrDesc => "longest_idr_desc",
             Self::TmHelicesAsc => "tm_helices_asc",
@@ -408,7 +408,7 @@ impl FilterSortOrder {
             Self::SheetPctDesc => "sheet_pct_desc",
             Self::SheetPctAsc => "sheet_pct_asc",
             Self::CovAsc => "cov_asc",
-            Self::A280Asc => "a280_asc",
+            Self::A280Asc => "a280_01pct_asc",
             Self::CentroidLenAsc => "centroid_len_asc",
             Self::CentroidLenDesc => "centroid_len_desc",
         }
@@ -534,7 +534,7 @@ impl FilterSortOrder {
             Self::CysCountDesc => b.biophysics.cys_count.cmp(&a.biophysics.cys_count),
             Self::MwAsc => a.biophysics.mw_da.total_cmp(&b.biophysics.mw_da),
             Self::MwDesc => b.biophysics.mw_da.total_cmp(&a.biophysics.mw_da),
-            Self::A280Desc => b.biophysics.a280.total_cmp(&a.biophysics.a280),
+            Self::A280Desc => b.biophysics.a280_01pct.total_cmp(&a.biophysics.a280_01pct),
             Self::LongestIdrAsc => a.biophysics.longest_idr.cmp(&b.biophysics.longest_idr),
             Self::LongestIdrDesc => b.biophysics.longest_idr.cmp(&a.biophysics.longest_idr),
             Self::TmHelicesAsc => a.biophysics.tm_helices.cmp(&b.biophysics.tm_helices),
@@ -556,7 +556,7 @@ impl FilterSortOrder {
             Self::FcrAsc => a.biophysics.fcr.total_cmp(&b.biophysics.fcr),
             Self::FcrDesc => b.biophysics.fcr.total_cmp(&a.biophysics.fcr),
             Self::CovAsc => a.cov_to_centroid.cmp(&b.cov_to_centroid),
-            Self::A280Asc => a.biophysics.a280.total_cmp(&b.biophysics.a280),
+            Self::A280Asc => a.biophysics.a280_01pct.total_cmp(&b.biophysics.a280_01pct),
             Self::CentroidLenAsc => a.centroid_len.cmp(&b.centroid_len),
             Self::CentroidLenDesc => b.centroid_len.cmp(&a.centroid_len),
             // `.p3d` structural sorts evaluate in `.p3d` rank space before record materialization.

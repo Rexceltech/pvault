@@ -36,7 +36,7 @@ fn accum_packed_w40_bins(bins: &mut [u16; 32], w: u64) {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ExtinctionRedoxConvention {
     /// Oxidized cystine convention (`5500*n_W + 1490*n_Y + 125*floor(n_C / 2)`), matching
-    /// `ExPASy` `ProtParam` primary $A_{280}$, [`BiophysicsSummaryDto::a280`], and `.pvault`
+    /// `ExPASy` `ProtParam` primary $A_{280}$, [`BiophysicsSummaryDto::a280_01pct`], and `.pvault`
     /// Section 6 `RawSeqBiophys`.
     OxidizedDisulfides = 1,
     /// Reduced free-thiol (`-SH`) convention (`5500*n_W + 1490*n_Y`, zero disulfide contribution),
@@ -513,7 +513,7 @@ impl AaComposition {
             aliphatic_index: (self.aliphatic_index() * 100.0).round() / 100.0,
             pro_count: self.pro_count(),
             pro_pct: (self.pro_pct() * 100.0).round() / 100.0,
-            a280: (self.uv280_extinction() * 1000.0).round() / 1000.0,
+            a280_01pct: (self.uv280_extinction() * 1000.0).round() / 1000.0,
             fcr: (self.fraction_charged_residues() * 1000.0).round() / 1000.0,
             max_hydro_19: (max_hydro_19 * 1000.0).round() / 1000.0,
             tm_helices: topo.tm_helices,
@@ -1109,7 +1109,7 @@ impl AaComposition {
     /// $A_{280,\text{reduced}}^{0.1\%} = \varepsilon_{280,\text{reduced}} / \text{MW}$
     /// ($\text{L}\,\text{g}^{-1}\,\text{cm}^{-1}$) assuming all Cysteines are reduced (`-SH`,
     /// [`ExtinctionRedoxConvention::ReducedThiols`]). For the oxidized-cystine primary convention used
-    /// by [`BiophysicsSummaryDto::a280`] and `.pvault` Section 6, see [`Self::uv280_extinction`].
+    /// by [`BiophysicsSummaryDto::a280_01pct`] and `.pvault` Section 6, see [`Self::uv280_extinction`].
     #[inline]
     #[must_use]
     pub fn abs_280_1g_per_l_reduced(&self) -> f32 {
@@ -1131,7 +1131,7 @@ impl AaComposition {
     /// ($\text{L}\,\text{g}^{-1}\,\text{cm}^{-1}$, [`ExtinctionRedoxConvention::OxidizedDisulfides`]),
     /// where $\varepsilon_{280,\text{oxidized}} = 5500\,n_{\text{Trp}} + 1490\,n_{\text{Tyr}} + 125\,\lfloor n_{\text{Cys}} / 2 \rfloor$.
     ///
-    /// Matches [`BiophysicsSummaryDto::a280`] and `.pvault` Section 6 `RawSeqBiophys`; for reduced
+    /// Matches [`BiophysicsSummaryDto::a280_01pct`] and `.pvault` Section 6 `RawSeqBiophys`; for reduced
     /// free-thiol (`-SH`) cytosolic extinction, use [`Self::abs_280_1g_per_l_reduced`] or
     /// [`Self::abs_280_1g_per_l`]`(`[`ExtinctionRedoxConvention::ReducedThiols`]`)`.
     #[inline]

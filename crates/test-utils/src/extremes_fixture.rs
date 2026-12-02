@@ -609,8 +609,8 @@ fn verify_core_extremes(dtos: &[BiophysicsSummaryDto], max_idr_seen: u16) -> any
             dtos[8].coiled_coils
         );
     }
-    if dtos[9].a280 < 8.5 {
-        anyhow::bail!("expected a280 >= 8.5, got {}", dtos[9].a280);
+    if dtos[9].a280_01pct < 8.5 {
+        anyhow::bail!("expected a280_01pct >= 8.5, got {}", dtos[9].a280_01pct);
     }
     if dtos[10].pro_count != 310 || !(17.0..=19.0).contains(&dtos[10].pro_pct) {
         anyhow::bail!(

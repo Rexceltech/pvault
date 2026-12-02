@@ -509,6 +509,7 @@ fn build_spatial_summary_and_hotspots(
         metal_coordinated_cysteines_count: cys_audit.metal_coordinated_cysteines_count,
         metal_coordinated_residues: cys_audit.metal_coordinated_residues,
         protected_interface_residues_count: sap_out.protected_interface_residues_count,
+        structure_accession: None,
     };
 
     (residues, summary)

@@ -896,7 +896,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         common::ensure_rayon_pool();
         let svc = common::uniref30_service_plain();
         let spec = MetadataFilterSpec::parse_where(Some(
-            "pro >= 1 AND a280 = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6",
+            "pro >= 1 AND a280_01pct = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6",
         ))
         .expect("u30_new4_spec")
         .with_page(FilterPageRequest::new_interactive(0, Some(50)));
@@ -914,7 +914,7 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         common::ensure_rayon_pool();
         let svc = common::uniref30_service_plain();
         let spec = MetadataFilterSpec::parse_where(Some(
-            "pro >= 1 AND a280 = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6",
+            "pro >= 1 AND a280_01pct = 0.8..2.5 AND fcr = 0.15..0.35 AND max_hydro_19 <= 1.6",
         ))
         .expect("u30_new4_spec")
         .with_page(FilterPageRequest::new_interactive(0, Some(50)));

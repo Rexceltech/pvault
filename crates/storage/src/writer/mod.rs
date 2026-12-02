@@ -1514,7 +1514,7 @@ mod tests {
         )
         .expect("dto_heavy");
         assert_eq!(dto_heavy.trp_tyr_count, 3_599);
-        assert!(dto_heavy.a280 > 20.0);
+        assert!(dto_heavy.a280_01pct > 20.0);
         assert!((f64::from(dto_heavy.mw_da) - f64::from(mw_heavy)).abs() <= 1.0);
 
         // Cys+Pro member (seq 2): exact cys/pro + cys_pct/pro_pct hydration

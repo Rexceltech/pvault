@@ -98,7 +98,7 @@ pub(super) fn serialize_wide_filtered_records<S: VaultStorage>(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\thas_intact_n_term\thas_intact_c_term\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
+                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\thas_intact_n_term\thas_intact_c_term\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280_01pct\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
             )?;
             for rec in records {
                 let seq = decode_seq_string(reader, rec.seq_id);
@@ -131,7 +131,7 @@ pub(super) fn serialize_wide_filtered_records<S: VaultStorage>(
                     b.trp_tyr_count,
                     b.aromatic_pct,
                     b.fcr,
-                    b.a280,
+                    b.a280_01pct,
                     b.max_hydro_19,
                     b.tm_helices,
                     b.has_signal_peptide,
@@ -338,7 +338,7 @@ pub(super) fn serialize_wide_lookup_records(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\thas_intact_n_term\thas_intact_c_term\taligned_span\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
+                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\thas_intact_n_term\thas_intact_c_term\taligned_span\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280_01pct\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
             )?;
             for rec in records {
                 let b = &rec.biophysics;
@@ -374,7 +374,7 @@ pub(super) fn serialize_wide_lookup_records(
                     b.trp_tyr_count,
                     b.aromatic_pct,
                     b.fcr,
-                    b.a280,
+                    b.a280_01pct,
                     b.max_hydro_19,
                     b.tm_helices,
                     b.has_signal_peptide,
@@ -442,7 +442,7 @@ pub(super) fn serialize_wide_federated_filtered_records<S: VaultStorage>(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "vault\tseq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\thas_intact_n_term\thas_intact_c_term\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
+                "vault\tseq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\thas_intact_n_term\thas_intact_c_term\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280_01pct\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
             )?;
             for rec in records {
                 let seq = decode_for(rec);
@@ -476,7 +476,7 @@ pub(super) fn serialize_wide_federated_filtered_records<S: VaultStorage>(
                     b.trp_tyr_count,
                     b.aromatic_pct,
                     b.fcr,
-                    b.a280,
+                    b.a280_01pct,
                     b.max_hydro_19,
                     b.tm_helices,
                     b.has_signal_peptide,

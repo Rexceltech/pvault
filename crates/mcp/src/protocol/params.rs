@@ -404,11 +404,16 @@ pub struct LookupAccessionParams {
     pub vault: Option<String>,
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Accession, stem, prefix, seq_id, or sequence.")
+        schemars(description = "Protein accession/stem (e.g. P04637), prefix, seq_id, or seq.")
     )]
     pub query: String,
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(description = "Mode (default 'exact')."))]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(
+            description = "Mode (default 'exact'; domain_architecture takes protein accession)."
+        )
+    )]
     pub mode: McpLookupMode,
     #[serde(default = "default_lookup_limit")]
     #[cfg_attr(feature = "schema", schemars(description = "Max rows (default 5)."))]
@@ -969,7 +974,9 @@ pub struct Measure3dGeometryParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "3D triad pattern in Cβ Å (':ca' for Cα), e.g. 'H-D-S:4.5,6.0'.")
+        schemars(
+            description = "Pairwise Cβ Å ranges ('@CA' for Cα), e.g. 'S-H:2.5..5.5, H-D:2.5..5.0'."
+        )
     )]
     pub constellation: Option<String>,
 }

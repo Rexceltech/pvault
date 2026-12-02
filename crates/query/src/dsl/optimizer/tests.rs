@@ -252,8 +252,8 @@ fn test_rm79_motif_biophysics_contradictions_and_both_termini_len() {
         "motif = '[AVIL]-x(2)-[DE]' AND aliphatic_index = 0 AND len <= 1000",
         "motif = '[FWY]-x(2)-C' AND aromatic_pct = 0 AND len <= 1000",
         "motif = 'C-x(2)-C' AND cys_pct = 0 AND len <= 1000",
-        "motif = 'C-x(2)-C' AND a280 = 0 AND len <= 1000",
-        "motif = 'W-x(2)-A' AND a280 = 0 AND len <= 1000",
+        "motif = 'C-x(2)-C' AND a280_01pct = 0 AND len <= 1000",
+        "motif = 'W-x(2)-A' AND a280_01pct = 0 AND len <= 1000",
         "motif = '[DE]-x(2)-[RK]' AND seq_entropy = 0 AND len <= 1000",
         "motif = '[LIVMF](19)' AND max_hydro_19 <= 0",
         "n_term_gravy > 4.6",
@@ -283,7 +283,7 @@ fn test_rm79_motif_biophysics_contradictions_and_both_termini_len() {
         "motif = '[DE]-x(2)-[RK]' AND fcr = 0",
         "motif = '[DE]-x(2)-[RK]' AND fcr <= 0.00009",
         "motif = '[DE]-x(2)-[RK]' AND fcr <= 0.0001",
-        "motif = 'C-x(2)-C' AND a280 = 0",
+        "motif = 'C-x(2)-C' AND a280_01pct = 0",
         "motif = 'C-x(2)-C' AND cys_pct = 0",
     ] {
         let e = FilterExpr::parse(q).expect(q);
@@ -485,7 +485,7 @@ fn test_wave2_lane2a_optimizer_overflow_float_null_scope_and_option_a() {
         "trp_tyr > 255",
         "charge > 63.5",
         "charge < -63.5",
-        "a280 > 5.10",
+        "a280_01pct > 5.10",
     ] {
         let expr = FilterExpr::parse(q).expect(q);
         for cfg in [

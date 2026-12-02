@@ -236,7 +236,7 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     // 5. Verify parallel ExactMember chunking (`base.len() >= 256` on 300-sequence vault) and
     // the 4 new precalculated biophysics metrics (`pro`, `a280`, `fcr`, `max_hydro_19`).
     let exact_300_expr = FilterExpr::parse(
-        "cys = 1 AND pi = 3.0..12.0 AND gravy > -5.0 AND pro >= 0 AND a280 >= 0.0 AND fcr = 0.0..1.0 AND max_hydro_19 <= 4.5",
+        "cys = 1 AND pi = 3.0..12.0 AND gravy > -5.0 AND pro >= 0 AND a280_01pct >= 0.0 AND fcr = 0.0..1.0 AND max_hydro_19 <= 4.5",
     )?;
     let par_exact_bm = service.evaluate_filter_expr(&exact_300_expr)?;
     assert_eq!(par_exact_bm.len(), 300);

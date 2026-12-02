@@ -161,7 +161,7 @@ pub const SCIENTIFIC_QUERY_PLAYBOOK: [QueryPresetEntry; 30] = [
         title: "IMAC-Clean & Protease-Scar-Free Constructs",
         where_expr: "motif != '@poly_his_run' AND motif != '@n_term_pyro_gln' AND c_term_gravy(16) < 0.0 AND trp_tyr >= 2",
         description: "Soluble C-termini for affinity tagging, guaranteed UV280 absorbance (Trp+Tyr >= 2), and free of endogenous poly-His or pyroglutamate-prone N-termini",
-        recommended_sort: Some("a280_desc"),
+        recommended_sort: Some("a280_01pct_desc"),
     },
     QueryPresetEntry {
         id: "secretory_signal_peptide",

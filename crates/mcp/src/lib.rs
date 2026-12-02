@@ -23,8 +23,10 @@ pub use compaction::{
 };
 pub use handle_store::{
     AuditHandlePolicy, AuditReportHandleId, AuditReportStore, HandleStoreStats,
-    MAX_ACTIVE_AUDIT_HANDLES, MAX_ACTIVE_HANDLES, MAX_TOTAL_AUDIT_HANDLE_BYTES, ResultSetEntry,
-    ResultSetHandleId, ResultSetStore, StoredAuditReport,
+    MAX_ACTIVE_ARTIFACT_HANDLES, MAX_ACTIVE_AUDIT_HANDLES, MAX_ACTIVE_HANDLES,
+    MAX_TOTAL_ARTIFACT_HANDLE_BYTES, MAX_TOTAL_AUDIT_HANDLE_BYTES, ResultSetEntry,
+    ResultSetHandleId, ResultSetStore, StoredAuditReport, StoredTextArtifact, TextArtifactHandleId,
+    TextArtifactStore,
 };
 pub use protocol::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpDispatchOutcome, McpProtocolVersion,
@@ -83,6 +85,7 @@ pub struct McpServer<S: VaultStorage> {
     pub(crate) artifact_transport: ArtifactTransport,
     pub(crate) handles: ResultSetStore,
     pub(crate) audit_handles: AuditReportStore,
+    pub(crate) artifact_handles: TextArtifactStore,
     pub(crate) audit_handle_policy: AuditHandlePolicy,
 }
 
@@ -118,6 +121,7 @@ impl<S: VaultStorage> McpServer<S> {
             artifact_transport: ArtifactTransport::LocalFilesystem,
             handles: ResultSetStore::new(),
             audit_handles: AuditReportStore::new(),
+            artifact_handles: TextArtifactStore::new(),
             audit_handle_policy: AuditHandlePolicy::Enabled,
         }
     }
@@ -278,8 +282,38 @@ impl<S: VaultStorage> McpServer<S> {
         self
     }
 
+    /// Overrides the per-session `TextArtifactStore` (`r_xxxx`) handle count and byte ceilings
+    /// (`INV-MCP-ARTIFACT-RESOURCE-2`).
+    #[must_use]
+    pub fn with_artifact_handle_limits(
+        mut self,
+        max_handles: ItemCountCeiling,
+        max_bytes: ByteBudget,
+    ) -> Self {
+        self.artifact_handles = TextArtifactStore::with_limits(max_handles, max_bytes);
+        self
+    }
+
+    /// Registers a UTF-8 text artifact in this session's bounded [`TextArtifactStore`] under the
+    /// active [`AuditHandlePolicy`], returning its canonical paged `pvault://artifact/<id>` URI
+    /// when permitted and within budget (`INV-MCP-ARTIFACT-RESOURCE-2`).
+    pub(crate) fn register_text_artifact(
+        &mut self,
+        kind: &'static str,
+        mime_type: &'static str,
+        text: String,
+    ) -> Option<String> {
+        let id = self.artifact_handles.insert_with_policy(
+            self.audit_handle_policy,
+            kind,
+            mime_type,
+            Arc::from(text),
+        )?;
+        Some(format!("pvault://artifact/{id}?offset=0&limit=12000"))
+    }
+
     /// Sets the session's [`AuditHandlePolicy`] (`Enabled` for `stdio` and stateful HTTP sessions;
-    /// `Disabled` for HTTP `Ephemeral` and `StatelessDefault` sessions).
+    /// `RandomCapability` for stateless HTTP sessions; `Disabled` for ephemeral/ghost probes).
     #[must_use]
     pub const fn with_audit_handle_policy(mut self, policy: AuditHandlePolicy) -> Self {
         self.audit_handle_policy = policy;
@@ -291,16 +325,24 @@ impl<S: VaultStorage> McpServer<S> {
         self.audit_handle_policy = policy;
     }
 
-    /// Returns a combined snapshot of active handle count and total byte usage across both
-    /// `ResultSetStore` (`@h_xxxx`) and `AuditReportStore` (`@a_xxxx`) (`INV-MCP-LOCK-ORDER`).
+    /// Returns a combined snapshot of active handle count and total byte usage across
+    /// `ResultSetStore` (`@h_*`), `AuditReportStore` (`@a_*`), and `TextArtifactStore` (`r_*`)
+    /// (`INV-MCP-LOCK-ORDER`, `INV-MCP-ARTIFACT-RESOURCE-2`).
     #[inline]
     #[must_use]
     pub fn handle_store_stats(&self) -> HandleStoreStats {
         let rs = self.handles.stats();
         let au = self.audit_handles.stats();
+        let ar = self.artifact_handles.stats();
         HandleStoreStats {
-            active_handles: rs.active_handles.saturating_add(au.active_handles),
-            total_bytes: rs.total_bytes.saturating_add(au.total_bytes),
+            active_handles: rs
+                .active_handles
+                .saturating_add(au.active_handles)
+                .saturating_add(ar.active_handles),
+            total_bytes: rs
+                .total_bytes
+                .saturating_add(au.total_bytes)
+                .saturating_add(ar.total_bytes),
         }
     }
 
@@ -406,11 +448,13 @@ impl<S: VaultStorage> McpServer<S> {
         construct_seq: Option<&str>,
         where_clause: Option<&str>,
     ) -> anyhow::Result<(String, VaultService<S>, pvault_core::types::ClusterId)> {
-        let handle_vault_hint = where_clause
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|w| FilterExpr::parse(w).ok())
-            .and_then(|expr| self.find_handle_vault_in_expr(&expr));
+        let handle_vault_hint = match where_clause.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(w) => match FilterExpr::parse(w) {
+                Ok(expr) => self.resolve_single_handle_vault_in_expr(&expr)?,
+                Err(_) => None,
+            },
+            None => None,
+        };
 
         let mut group = self.resolve_vault_targets(vault_name)?;
         let is_default_req = Self::is_default_vault_request(vault_name);
@@ -446,7 +490,9 @@ impl<S: VaultStorage> McpServer<S> {
         family_name: Option<&str>,
         where_clause: Option<&str>,
     ) -> anyhow::Result<(String, VaultService<S>)> {
-        let resolved_targets = self.resolve_vault_targets(vault_name)?.targets;
+        let resolved_group = self.resolve_vault_targets(vault_name)?;
+        let resolved_targets = resolved_group.targets;
+        let group_label = resolved_group.target_label;
         let is_default_req = Self::is_default_vault_request(vault_name);
         let (primary_name, primary_svc) = self.resolve_primary_vault(vault_name)?;
         if !is_default_req && resolved_targets.len() <= 1 {
@@ -479,11 +525,24 @@ impl<S: VaultStorage> McpServer<S> {
         if let Some(w_str) = where_clause.map(str::trim).filter(|s| !s.is_empty())
             && let Ok(expr) = FilterExpr::parse(w_str)
         {
-            if let Some(handle_vault) = self.find_handle_vault_in_expr(&expr)
-                && handle_vault != primary_name
-                && let Some(resolved) = self.resolve_single_named_vault(&handle_vault)
-            {
-                return Ok(resolved);
+            if let Some(handle_vault) = self.resolve_single_handle_vault_in_expr(&expr)? {
+                if !is_default_req {
+                    if let Some((m_name, m_svc)) = candidates
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(&handle_vault))
+                    {
+                        return Ok((m_name.clone(), m_svc.clone()));
+                    }
+                    anyhow::bail!(
+                        "Cross-vault handle mismatch: handle belongs to vault '{handle_vault}', which is not a member of requested vault target '{group_label}'"
+                    );
+                }
+                if handle_vault != primary_name
+                    && let Some(resolved) = self.resolve_single_named_vault(&handle_vault)
+                {
+                    return Ok(resolved);
+                }
+                return Ok((primary_name, primary_svc));
             }
             if Self::expr_has_tier_pred(&expr) && primary_svc.reader().domain_sidecar().is_none() {
                 for (cand_name, cand_svc) in &candidates {
@@ -510,24 +569,70 @@ impl<S: VaultStorage> McpServer<S> {
         Ok((primary_name, primary_svc))
     }
 
-    pub(crate) fn find_handle_vault_in_expr(&self, expr: &FilterExpr) -> Option<String> {
+    /// Fallible, policy-enforcing pre-routing handle resolver over `expr`
+    /// (`INV-MCP-CROSS-TOOL-HANDLE-1`):
+    /// - Returns `Ok(None)` when `expr` contains zero `FilterExpr::Handle` nodes.
+    /// - Fails closed immediately if any `FilterExpr::Handle` fails `ResultSetHandleId` parsing,
+    ///   is forbidden by `self.audit_handle_policy`, or is missing/evicted from `self.handles`
+    ///   (preventing optimizer `FilterExpr::Empty` short-circuiting or unnecessary federated fan-out).
+    /// - Fails closed if `expr` references handles owned by `>= 2` distinct concrete vaults.
+    /// - Returns `Ok(Some(vault_name))` when all handles resolve to one single concrete vault.
+    pub(crate) fn resolve_single_handle_vault_in_expr(
+        &self,
+        expr: &FilterExpr,
+    ) -> anyhow::Result<Option<String>> {
+        let mut found: Option<(usize, String)> = None;
+        self.collect_handle_vault_in_expr_rec(expr, &mut found)?;
+        Ok(found.map(|(_, name)| name))
+    }
+
+    fn collect_handle_vault_in_expr_rec(
+        &self,
+        expr: &FilterExpr,
+        found: &mut Option<(usize, String)>,
+    ) -> anyhow::Result<()> {
         match expr {
-            FilterExpr::Handle(raw) => self
-                .handles
-                .get_by_str(raw)
-                .map(|entry| entry.vault_name.clone()),
+            FilterExpr::Handle(raw) => {
+                let id: ResultSetHandleId = raw.parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "Invalid result-set handle '@{raw}'; expected '@h_0001' or '@h_<16-hex>'"
+                    )
+                })?;
+                let entry = self
+                    .handles
+                    .get_with_policy(self.audit_handle_policy, id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Unknown, expired, or unauthorized result-set handle '{id}' in this MCP session"
+                        )
+                    })?;
+                if let Some((prev_ptr, ref prev_name)) = *found {
+                    if prev_ptr != entry.vault_ptr {
+                        anyhow::bail!(
+                            "Cross-vault handle mismatch: expression combines handles from different vaults ('{prev_name}' and '{}')",
+                            entry.vault_name
+                        );
+                    }
+                } else {
+                    *found = Some((entry.vault_ptr, entry.vault_name.clone()));
+                }
+                Ok(())
+            }
             FilterExpr::ClustersOf(inner)
             | FilterExpr::Chain(inner)
             | FilterExpr::Protein(inner)
-            | FilterExpr::Not(inner) => self.find_handle_vault_in_expr(inner),
-            FilterExpr::And(children) | FilterExpr::Or(children) => children
-                .iter()
-                .find_map(|c| self.find_handle_vault_in_expr(c)),
+            | FilterExpr::Not(inner) => self.collect_handle_vault_in_expr_rec(inner, found),
+            FilterExpr::And(children) | FilterExpr::Or(children) => {
+                for c in children {
+                    self.collect_handle_vault_in_expr_rec(c, found)?;
+                }
+                Ok(())
+            }
             FilterExpr::All
             | FilterExpr::Empty
             | FilterExpr::Pred(_)
             | FilterExpr::Abs(_)
-            | FilterExpr::Bitmap(_) => None,
+            | FilterExpr::Bitmap(_) => Ok(()),
         }
     }
 
@@ -567,13 +672,14 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     /// Allocates and stores a bounded `ResultSetEntry` tagged with `vault_name` and the
-    /// [`HandleUniverseScope`] matching `svc.universe_mask()` (`INV-MCP-HANDLE-TIER-ISOLATION-2`).
+    /// [`HandleUniverseScope`] matching `svc.universe_mask()` under the session's active
+    /// [`AuditHandlePolicy`] (`INV-MCP-HANDLE-TIER-ISOLATION-2`, `INV-MCP-CROSS-TOOL-HANDLE-1`).
     pub(crate) fn store_handle_for_service(
         &mut self,
         svc: &VaultService<S>,
         vault_name: Option<&str>,
         seq_bitmap: RoaringBitmap,
-    ) -> ResultSetEntry {
+    ) -> Option<ResultSetEntry> {
         let vname = vault_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -584,7 +690,8 @@ impl<S: VaultStorage> McpServer<S> {
         } else {
             crate::handle_store::HandleUniverseScope::Unmasked
         };
-        self.handles.insert_from_sequences_for_vault_with_scope(
+        self.handles.insert_from_sequences_for_vault_with_policy(
+            self.audit_handle_policy,
             &vname,
             svc.reader(),
             scope,
@@ -726,6 +833,25 @@ impl<S: VaultStorage> McpServer<S> {
             }
             return match resources::read_audit_resource_payload_with_policy(
                 &mut self.audit_handles,
+                self.audit_handle_policy,
+                uri,
+            ) {
+                Ok(payload) => {
+                    Self::jsonrpc_ok_inclusive(id, payload, MAX_MCP_AUDIT_RESOURCE_BYTES)
+                }
+                Err(e) => Self::jsonrpc_err(id, -32602, e.to_string()),
+            };
+        }
+        if resources::is_artifact_resource_uri(uri) {
+            if !self.audit_handle_policy.permits_handles() {
+                return Self::jsonrpc_err(
+                    id,
+                    -32602,
+                    "Text artifact handle is unavailable for this session; re-run pvault_materialize_msa or pvault_inspect_cluster(slice_subclade=true) or use download_url",
+                );
+            }
+            return match resources::read_artifact_resource_payload_with_policy(
+                &mut self.artifact_handles,
                 self.audit_handle_policy,
                 uri,
             ) {

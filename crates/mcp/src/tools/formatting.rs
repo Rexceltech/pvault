@@ -1,7 +1,7 @@
 //! MCP Inline JSON Compaction & Response Formatting (`pvault_mcp::tools::formatting`).
 
 use super::cap_inline_sequence;
-use crate::handle_store::ResultSetEntry;
+use crate::handle_store::ResultSetHandleId;
 use crate::protocol::{LookupProjectionMask, OverviewProjectionMask, SearchProjectionMask};
 use pvault_core::types::{MemberSpan1, Residue, SeqId};
 use pvault_query::dsl::{
@@ -283,7 +283,7 @@ fn insert_sorted_biophysics_metric(
             obj.insert("mw_da".to_owned(), json!(rec.biophysics.mw_da));
         }
         FilterSortOrder::A280Desc | FilterSortOrder::A280Asc => {
-            obj.insert("a280".to_owned(), json!(rec.biophysics.a280));
+            obj.insert("a280_01pct".to_owned(), json!(rec.biophysics.a280_01pct));
         }
         FilterSortOrder::LongestIdrAsc | FilterSortOrder::LongestIdrDesc => {
             obj.insert("longest_idr".to_owned(), json!(rec.biophysics.longest_idr));
@@ -377,9 +377,17 @@ pub(super) fn format_cluster_record_inline(c: &FilteredClusterRecordDto) -> Valu
     Value::Object(map)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct QueryHandleEnvelopeMeta<'a> {
+    pub(super) handle_id: Option<ResultSetHandleId>,
+    pub(super) vault_name: &'a str,
+    pub(super) matched_seq_count: u64,
+    pub(super) matched_cluster_count: u64,
+}
+
 pub(super) fn format_filter_metadata_response<S: VaultStorage>(
     reader: &pvault_storage::reader::VaultReader<S>,
-    entry: &ResultSetEntry,
+    meta: QueryHandleEnvelopeMeta<'_>,
     summary: &MetadataFilterSummaryDto,
     expr: &FilterExpr,
     sort_wire: &str,
@@ -396,13 +404,13 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
     let next_end = summary
         .offset
         .saturating_add(u64::try_from(returned_count).unwrap_or(0));
-    let has_more = summary.limit > 0 && next_end < entry.seq_bitmap.len();
+    let has_more = summary.limit > 0 && next_end < meta.matched_seq_count;
 
     let mut out = json!({
-        "handle_id": entry.handle_id,
-        "vault": entry.vault_name,
-        "matched_seq_count": entry.seq_bitmap.len(),
-        "matched_cluster_count": entry.cluster_bitmap.len(),
+        "handle_id": meta.handle_id,
+        "vault": meta.vault_name,
+        "matched_seq_count": meta.matched_seq_count,
+        "matched_cluster_count": meta.matched_cluster_count,
         "offset": summary.offset,
         "limit": summary.limit,
         "returned_count": returned_count,
