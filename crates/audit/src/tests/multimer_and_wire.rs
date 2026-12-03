@@ -8244,3 +8244,82 @@ fn chainsaw_r1_review_remediation_unverified_clade_only_and_excised_tag_disulfid
         AaComposition::from_residues(&full_res).extinction_coeff_280_with_disulfides(1)
     );
 }
+
+#[test]
+fn audit_3chain_greedy_partial_rows_do_not_inflate_complete_paired_or_operon_counts()
+-> anyhow::Result<()> {
+    use pvault_core::types::TopologyMode;
+    use pvault_query::colabfold::{ColabFoldSearchMode, MultimerPairCoverage};
+    use pvault_query::service::{ColabFoldSynthesisOptions, VaultService};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRR";
+    let seq_c = "MGSSHHHHHHENLYFQGADEGKLNQRSTVWYGCAADEGKLNQRSTVYGCA";
+    // 0 species have all 3 chains; TaxID=562 has chromosomal operon-adjacent A+B, TaxID=563 has A+C.
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FamA\n\
+         #=GS NP_414542.1 DE TaxID=562\nNP_414542.1 {seq_a}\n\
+         #=GS NP_414600.1 DE TaxID=563\nNP_414600.1 {seq_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamB\n\
+         #=GS NP_414543.1 DE TaxID=562\nNP_414543.1 {seq_b}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamC\n\
+         #=GS NP_414601.1 DE TaxID=563\nNP_414601.1 {seq_c}\n//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let vpath = tmp.path().join("greedy_audit3.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vpath)?;
+    let svc = VaultService::new(std::sync::Arc::new(VaultReader::open(
+        LocalMmapStorage::open(&vpath)?,
+    )?));
+
+    let fasta = format!(">A\n{seq_a}\n>B\n{seq_b}\n>C\n{seq_c}\n");
+    let opts = ColabFoldSynthesisOptions {
+        mode: ColabFoldSearchMode::UnpairedAndPaired,
+        env_mode: pvault_query::colabfold::ColabFoldEnvMode::PrimaryOnly,
+        template_mode: pvault_query::colabfold::ColabFoldTemplateMode::Disabled,
+        max_seqs: std::num::NonZeroU32::new(64).expect("64"),
+        pairing_strategy: pvault_query::colabfold::ParalogPairingStrategy::BestIdentity,
+        pair_coverage: MultimerPairCoverage::default(),
+        filter_mode: pvault_query::colabfold::ColabFoldFilterMode::default(),
+        subsampling: pvault_query::reader::MsaSubsamplingMode::default(),
+        pass_mode: pvault_core::search::HomologSearchPassMode::default(),
+    };
+    assert_eq!(opts.pair_coverage, MultimerPairCoverage::Greedy);
+
+    let (bundle, audit_ctx) = svc.synthesize_colabfold_with_audit_context(&fasta, opts)?;
+    let paired_msa = audit_ctx.paired_msa.as_ref().expect("paired_msa");
+    assert_eq!(
+        paired_msa.slab.len(),
+        2,
+        "Greedy paired MSA must contain the 2 partial 2-of-3 species rows"
+    );
+    assert!(bundle.pair_a3m.is_some());
+
+    let audited = svc.synthesize_colabfold_with_viability_options(&fasta, opts)?;
+    assert_eq!(
+        audited.viability.paired_species_count, 0,
+        "Partial 2-of-3 Greedy rows must NEVER inflate complete 3-of-3 paired_species_count"
+    );
+    assert_eq!(
+        audited.viability.operon_pair_count, 0,
+        "Partial 2-of-3 Greedy rows must NEVER inflate complete 3-of-3 operon_pair_count"
+    );
+    let pairing_summary = AuditSvc(&svc).materialize_paired_msa_with_taxa(paired_msa, 3);
+    assert_eq!(pairing_summary.summary.paired_species_count, 0);
+    assert_eq!(pairing_summary.summary.operon_pair_count, 0);
+    assert_eq!(pairing_summary.summary.max_subset_chains_paired, 2);
+    assert!(
+        audited.viability.issues.iter().any(|i| i
+            .message
+            .contains("up to 2/3 chains share a common species")),
+        "ComplexViabilityReportDto must report partial 2/3 subset coverage prose"
+    );
+    Ok(())
+}

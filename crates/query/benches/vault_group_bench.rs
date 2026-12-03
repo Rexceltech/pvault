@@ -837,6 +837,8 @@ fn bench_vault_group_search_and_colabfold(c: &mut Criterion) {
         template_mode: pvault_query::colabfold::ColabFoldTemplateMode::Disabled,
         max_seqs: cf_max_seqs,
         pairing_strategy: ParalogPairingStrategy::BestIdentity,
+        pair_coverage: pvault_query::colabfold::MultimerPairCoverage::default(),
+        filter_mode: pvault_query::colabfold::ColabFoldFilterMode::default(),
         subsampling: MsaSubsamplingMode::default(),
         pass_mode: HomologSearchPassMode::TwoPassForced,
     };

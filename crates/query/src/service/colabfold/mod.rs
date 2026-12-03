@@ -8,8 +8,9 @@ mod templates;
 mod tests;
 
 use crate::colabfold::{
-    ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, ParsedFastaChain,
-    SynthesizedMsaBundle, SynthesizedPairedMsa,
+    ColabFoldChainPlan, ColabFoldEnvMode, ColabFoldFilterMode, ColabFoldSearchMode,
+    ColabFoldTemplateMode, MultimerPairCoverage, ParsedFastaChain, SynthesizedMsaBundle,
+    SynthesizedPairedMsa,
 };
 use crate::reader::MsaSubsamplingMode;
 use crate::reader::search::{SeedCentroidEntry, TransitiveClusterHit};
@@ -17,6 +18,7 @@ use bytes::Bytes;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 pub use crate::colabfold::ParalogPairingStrategy;
 pub use templates::{
@@ -43,7 +45,7 @@ pub(super) struct PrimaryChainArtifacts {
     pub(super) tar_uniref_a3m: Vec<u8>,
     pub(super) pdb70_m8: Vec<u8>,
     pub(super) template_cifs: Vec<(String, Vec<u8>)>,
-    pub(super) primary_bundles: Vec<SynthesizedMsaBundle>,
+    pub(super) primary_bundles: Vec<Arc<SynthesizedMsaBundle>>,
     pub(super) per_chain_hits: ChainStructuralHitCsr,
 }
 
@@ -60,9 +62,9 @@ pub(super) struct PairedChainArtifacts {
 
 pub(super) struct PairedSynthesisInput<'a> {
     pub(super) parsed_chains: &'a [ParsedFastaChain],
-    pub(super) disjoint_q_ids: &'a [u32],
+    pub(super) chain_plan: &'a ColabFoldChainPlan,
     pub(super) primary_clusters: &'a ChainClusterHitCsr,
-    pub(super) primary_bundles: &'a [SynthesizedMsaBundle],
+    pub(super) primary_bundles: &'a [Arc<SynthesizedMsaBundle>],
     pub(super) opts: ColabFoldSynthesisOptions,
     pub(super) capped_max_seqs: NonZeroU32,
 }
@@ -151,7 +153,7 @@ impl ChainClusterHitCsr {
 
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "total cluster hits across <= 8 chains * 2048 clusters <= 16384 fits in u32"
+        reason = "total cluster hits across <= 32 chains * 2048 clusters <= 65536 fits in u32"
     )]
     pub fn push_chain_hits(&mut self, hits: impl IntoIterator<Item = TransitiveClusterHit>) {
         self.entries.extend(hits);
@@ -197,7 +199,7 @@ impl ChainSeedCentroidCsr {
 
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "total seed entries across <= 8 chains * 64 seeds <= 512 fits in u32"
+        reason = "total seed entries across <= 32 unique chains * 64 seeds <= 2048 fits in u32"
     )]
     pub(super) fn push_chain_seeds(&mut self, seeds: impl IntoIterator<Item = SeedCentroidEntry>) {
         self.entries.extend(seeds);
@@ -236,7 +238,9 @@ pub struct ColabFoldArchiveBundle {
 pub struct ColabFoldAuditContext {
     pub parsed_chains: Vec<ParsedFastaChain>,
     pub primary_clusters: ChainClusterHitCsr,
-    pub primary_bundles: Vec<SynthesizedMsaBundle>,
+    /// Per-chain `Arc`-shared [`SynthesizedMsaBundle`] handles (`O(U)` heap for homomers,
+    /// $O(1)$ `chain_idx` lookup; `INV-CF-CHAIN-PLAN-DEDUP-4`).
+    pub primary_bundles: Vec<Arc<SynthesizedMsaBundle>>,
     pub per_chain_hits: ChainStructuralHitCsr,
     pub paired_msa: Option<SynthesizedPairedMsa>,
 }
@@ -249,6 +253,8 @@ pub struct ColabFoldSynthesisOptions {
     pub template_mode: ColabFoldTemplateMode,
     pub max_seqs: NonZeroU32,
     pub pairing_strategy: ParalogPairingStrategy,
+    pub pair_coverage: MultimerPairCoverage,
+    pub filter_mode: ColabFoldFilterMode,
     pub subsampling: MsaSubsamplingMode,
     pub pass_mode: HomologSearchPassMode,
 }

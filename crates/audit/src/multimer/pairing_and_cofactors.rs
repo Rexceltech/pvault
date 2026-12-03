@@ -568,7 +568,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 max_subset_chains_paired: if paired_species_count > 0 {
                     total_chains
                 } else {
-                    0
+                    paired_msa.map_or(0, |p| {
+                        p.slab
+                            .max_unique_chains_paired(&p.chain_unique_seq_indices)
+                            .min(total_chains)
+                    })
                 },
                 total_chains,
             }
@@ -584,26 +588,36 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return (0, 0);
         };
         let meta = self.reader().metadata();
-        let operon_cnt = (0..p.slab.len())
-            .filter(|&row_idx| {
-                let ids = p.slab.row_member_seq_ids(row_idx);
-                ids.len() >= 2
-                    && ids.windows(2).all(|w| {
-                        let acc_a = meta.get_accession(w[0]).ok();
-                        let acc_b = meta.get_accession(w[1]).ok();
-                        let ra = pvault_query::colabfold::resolve_operon_numeric_id(
-                            meta.accession_rank(w[0]),
-                            acc_a.as_deref().unwrap_or(""),
-                        );
-                        let rb = pvault_query::colabfold::resolve_operon_numeric_id(
-                            meta.accession_rank(w[1]),
-                            acc_b.as_deref().unwrap_or(""),
-                        );
-                        ra.zip(rb).is_some_and(|(a, b)| a.abs_diff(b) <= 10)
-                    })
-            })
-            .count();
-        (p.slab.len(), operon_cnt)
+        let mut complete_cnt = 0usize;
+        let mut operon_cnt = 0usize;
+        for row_idx in 0..p.slab.len() {
+            if !p.slab.is_complete_row(row_idx) {
+                continue;
+            }
+            complete_cnt += 1;
+            let ids = p.slab.row_member_seq_ids(row_idx);
+            let is_operon = ids.len() >= 2
+                && ids.windows(2).all(|w| {
+                    let (Some(sid_a), Some(sid_b)) = (w[0], w[1]) else {
+                        return false;
+                    };
+                    let acc_a = meta.get_accession(sid_a).ok();
+                    let acc_b = meta.get_accession(sid_b).ok();
+                    let ra = pvault_query::colabfold::resolve_operon_numeric_id(
+                        meta.accession_rank(sid_a),
+                        acc_a.as_deref().unwrap_or(""),
+                    );
+                    let rb = pvault_query::colabfold::resolve_operon_numeric_id(
+                        meta.accession_rank(sid_b),
+                        acc_b.as_deref().unwrap_or(""),
+                    );
+                    ra.zip(rb).is_some_and(|(a, b)| a.abs_diff(b) <= 10)
+                });
+            if is_operon {
+                operon_cnt += 1;
+            }
+        }
+        (complete_cnt, operon_cnt)
     }
 
     /// Aggregates canonical complex-level cofactor annotations across evaluated chain summaries

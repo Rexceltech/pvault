@@ -1084,10 +1084,19 @@ impl MaterializeMsaParams {
                 if target_text_is_fasta_or_sequence(trimmed) {
                     let parsed_chains = pvault_query::colabfold::parse_colabfold_fasta(trimmed)?;
                     let num_chains = parsed_chains.len().max(1);
-                    let mode = ColabFoldSearchMode::from_wire_mode(
-                        self.mode.as_deref().unwrap_or("all"),
-                        num_chains,
-                    );
+                    let raw_mode = self.mode.as_deref().unwrap_or("all").trim();
+                    // Keep MCP's lean 3-value `mode` enum ("all" | "unpaired" | "paired") mapping
+                    // "all" on multimers to combined unpaired+paired synthesis without bloating
+                    // MCP's tool schema (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`).
+                    let mode = if raw_mode.is_empty() || raw_mode.eq_ignore_ascii_case("all") {
+                        if num_chains >= 2 {
+                            ColabFoldSearchMode::UnpairedAndPaired
+                        } else {
+                            ColabFoldSearchMode::UnpairedOnly
+                        }
+                    } else {
+                        ColabFoldSearchMode::from_wire_mode(raw_mode, num_chains)
+                    };
                     return Ok(MsaSynthesisRequest::ColabFoldMultimer {
                         fasta_query: trimmed.to_owned(),
                         mode,
@@ -1165,4 +1174,32 @@ fn schema_mutations(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
         "maxItems": 128,
         "description": "1..=128 mutation specs e.g. 'V01=S100R', 'A42V:K89E', 'del54-56'."
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_mode_all_preserves_multimer_unpaired_and_paired() {
+        let fasta = ">A\nMKTAYIAKQRQISFVKSHFSRQLEERLGL\n>B\nACDEFGHIKLMNPQRSTVWYACDEFGHIK\n";
+        for mode in [None, Some("all".to_owned()), Some("ALL".to_owned())] {
+            let p = MaterializeMsaParams {
+                vault: None,
+                target: McpTargetId::Text(fasta.to_owned()),
+                mode,
+                max_sequences: None,
+                where_clause: None,
+                output_path: None,
+            };
+            match p.resolve_request().expect("resolve") {
+                MsaSynthesisRequest::ColabFoldMultimer { mode, .. } => {
+                    assert_eq!(mode, ColabFoldSearchMode::UnpairedAndPaired);
+                }
+                other @ MsaSynthesisRequest::ClusterOrHandle { .. } => {
+                    panic!("expected ColabFoldMultimer, got {other:?}")
+                }
+            }
+        }
+    }
 }

@@ -1627,3 +1627,196 @@ fn rm146_query_time_pdb70_dedup_prioritizes_diverse_siblings_and_preserves_multi
         vec!["1AAA_A", "2BBB_A"]
     );
 }
+
+fn make_cf_test_opts(
+    mode: ColabFoldSearchMode,
+    env_mode: crate::colabfold::ColabFoldEnvMode,
+    template_mode: ColabFoldTemplateMode,
+    filter_mode: crate::colabfold::ColabFoldFilterMode,
+) -> ColabFoldSynthesisOptions {
+    ColabFoldSynthesisOptions {
+        mode,
+        env_mode,
+        template_mode,
+        max_seqs: NonZeroU32::new(100).expect("100"),
+        pairing_strategy: crate::colabfold::ParalogPairingStrategy::BestIdentity,
+        pair_coverage: crate::colabfold::MultimerPairCoverage::default(),
+        filter_mode,
+        subsampling: super::MsaSubsamplingMode::default(),
+        pass_mode: pvault_core::search::HomologSearchPassMode::default(),
+    }
+}
+
+#[test]
+fn colabfold_env_stub_msa_sh_clean_pdb70_m8_and_integer_bit_score() -> anyhow::Result<()> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let dir = tempfile::tempdir()?;
+    let vpath = dir.path().join("no_p3d.pvault");
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n#=GF ID FamA\n#=GF AC PF30001.1\n",
+        "P00001/1-30 ACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n//\n",
+        "# STOCKHOLM 1.0\n#=GF ID FamB\n#=GF AC PF30002.1\n",
+        "Q00001/1-30 MNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n//\n",
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vpath)?;
+    let reader = std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&vpath)?)?);
+    let svc_no_p3d = VaultService::new(std::sync::Arc::clone(&reader));
+    let fasta = ">0\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n>1\nMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n";
+
+    // 1. mode=env with empty env_vaults emits NUL-framed query-only bfd.mgnify30.metaeuk30.smag30.a3m,
+    //    msa.sh (never alis_2302.sh), and 0-byte pdb70.m8 (zero fake cluster_*_seq_* fallback).
+    let opts = make_cf_test_opts(
+        ColabFoldSearchMode::UnpairedOnly,
+        crate::colabfold::ColabFoldEnvMode::IncludeEnvDb,
+        ColabFoldTemplateMode::M8Only,
+        crate::colabfold::ColabFoldFilterMode::Filtered,
+    );
+    let res = svc_no_p3d.synthesize_colabfold_with_options(fasta, opts)?;
+    assert!(
+        res.pdb70_m8.is_empty(),
+        "absent-p3d pdb70.m8 must be empty (zero fake cluster_*_seq_* fallback)"
+    );
+
+    let tar_map: std::collections::HashMap<String, Vec<u8>> =
+        parse_test_ustar_gz(&res.tarball_gz).into_iter().collect();
+    assert!(tar_map.contains_key("msa.sh"), "tarball must emit msa.sh");
+    assert!(
+        !tar_map.contains_key("alis_2302.sh"),
+        "alis_2302.sh must not be emitted"
+    );
+    assert_eq!(tar_map.get("pdb70.m8").map(Vec::len), Some(0));
+
+    let env_raw = tar_map.get("bfd.mgnify30.metaeuk30.smag30.a3m").expect(
+        "mode=env must emit bfd.mgnify30.metaeuk30.smag30.a3m even when env_vaults is empty",
+    );
+    assert_eq!(env_raw.last(), Some(&0u8));
+    let env_sections: Vec<&[u8]> = env_raw[..env_raw.len() - 1].split(|&b| b == 0).collect();
+    assert_eq!(env_sections.len(), 2);
+    assert_eq!(
+        std::str::from_utf8(env_sections[0])?,
+        ">0\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n"
+    );
+    assert_eq!(
+        std::str::from_utf8(env_sections[1])?,
+        ">1\nMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n"
+    );
+
+    // 2. With .p3d attached: 0-hit query emits empty pdb70.m8; real .p3d hits emit rounded integer bit_score.
+    let p3d = build_colabfold_test_p3d(dir.path());
+    let svc_with_p3d = VaultService::new(reader).with_structure_vault(std::sync::Arc::new(p3d));
+    let res_zero_hit = svc_with_p3d
+        .synthesize_colabfold_with_options(">101\nWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\n", opts)?;
+    assert!(
+        res_zero_hit.pdb70_m8.is_empty(),
+        "0-hit .p3d query must emit empty pdb70.m8"
+    );
+
+    let q_p3d_str: String = "ACDEFGHIKLMNPQRSTVWY".repeat(4);
+    let t_opts = make_cf_test_opts(
+        ColabFoldSearchMode::UnpairedOnly,
+        crate::colabfold::ColabFoldEnvMode::PrimaryOnly,
+        ColabFoldTemplateMode::M8AndCif,
+        crate::colabfold::ColabFoldFilterMode::Filtered,
+    );
+    let res_p3d =
+        svc_with_p3d.synthesize_colabfold_with_options(&format!(">101\n{q_p3d_str}\n"), t_opts)?;
+    let m8_str = std::str::from_utf8(&res_p3d.pdb70_m8)?;
+    assert!(!m8_str.is_empty(), "expected real .p3d template hits");
+    for line in m8_str.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 13, "expected 13-col pdb70.m8 row: {line}");
+        assert!(
+            !cols[11].contains('.') && cols[11].parse::<i64>().is_ok(),
+            "pdb70.m8 col 12 bit_score must be rounded integer bits, got {:?}",
+            cols[11]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn colabfold_homotetramer_dedup_arc_sharing_and_nofilter_passthrough() -> anyhow::Result<()> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID HomoTet\n#=GF AC PF94001.1\n");
+    for i in 0..10u32 {
+        let _ = writeln!(sto, "#=GS H_{i:02} DE TaxID={}\nH_{i:02} {seq_a}", 500 + i);
+    }
+    sto.push_str("//\n");
+
+    let dir = tempfile::tempdir()?;
+    let vpath = dir.path().join("homotet.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vpath)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vpath)?)?;
+    let svc = VaultService::new(std::sync::Arc::new(reader));
+
+    // 1. Homotetramer A:A:A:A deduplicates primary bundles via Arc::ptr_eq and emits 4 NUL sections (>101..>104).
+    let fasta_a4 = format!(">A1\n{seq_a}\n>A2\n{seq_a}\n>A3\n{seq_a}\n>A4\n{seq_a}\n");
+    let opts_filt = make_cf_test_opts(
+        ColabFoldSearchMode::UnpairedAndPaired,
+        crate::colabfold::ColabFoldEnvMode::PrimaryOnly,
+        ColabFoldTemplateMode::Disabled,
+        crate::colabfold::ColabFoldFilterMode::Filtered,
+    );
+    let (bundle_filt, ctx_filt) =
+        svc.synthesize_colabfold_with_audit_context(&fasta_a4, opts_filt)?;
+    assert_eq!(ctx_filt.primary_bundles.len(), 4);
+    for idx in 1..4 {
+        assert!(
+            std::sync::Arc::ptr_eq(&ctx_filt.primary_bundles[0], &ctx_filt.primary_bundles[idx]),
+            "Homotetramer primary_bundles[{idx}] must share Arc with chain 0"
+        );
+    }
+    let tar_map: std::collections::HashMap<String, Vec<u8>> =
+        parse_test_ustar_gz(&bundle_filt.tarball_gz)
+            .into_iter()
+            .collect();
+    let uniref_raw = tar_map.get("uniref.a3m").expect("uniref.a3m");
+    assert_eq!(uniref_raw.last(), Some(&0u8));
+    let secs: Vec<&[u8]> = uniref_raw[..uniref_raw.len() - 1]
+        .split(|&b| b == 0)
+        .collect();
+    assert_eq!(secs.len(), 4);
+    for (idx, sec) in secs.iter().enumerate() {
+        let s = std::str::from_utf8(sec)?;
+        let expected_hdr = format!(">{}\n{seq_a}\n", 101 + idx);
+        assert!(
+            s.starts_with(&expected_hdr),
+            "chain {idx} section header mismatch: {s}"
+        );
+    }
+
+    // 2. NoFilter pass-through retains all 10 near-identical rows on both uniref.a3m and pair.a3m.
+    let opts_nf = make_cf_test_opts(
+        ColabFoldSearchMode::UnpairedAndPaired,
+        crate::colabfold::ColabFoldEnvMode::PrimaryOnly,
+        ColabFoldTemplateMode::Disabled,
+        crate::colabfold::ColabFoldFilterMode::NoFilter,
+    );
+    let (bundle_nf, ctx_nf) = svc.synthesize_colabfold_with_audit_context(&fasta_a4, opts_nf)?;
+    assert_eq!(ctx_nf.primary_bundles[0].member_slab.len(), 10);
+    assert!(
+        ctx_nf.primary_bundles[0].member_slab.len() > ctx_filt.primary_bundles[0].member_slab.len()
+    );
+    let paired_nf = ctx_nf.paired_msa.as_ref().expect("paired_msa");
+    assert_eq!(paired_nf.slab.len(), 10);
+    assert!(bundle_nf.pair_a3m.as_ref().is_some_and(|p| !p.is_empty()));
+    Ok(())
+}

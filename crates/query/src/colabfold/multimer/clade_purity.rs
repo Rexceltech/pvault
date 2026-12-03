@@ -646,10 +646,10 @@ impl ChainTaxonCladeProfile {
 }
 
 /// Precomputed $O(M^2)$ stack-allocated bitmask matrix of phylogenetically discordant chain pairs
-/// (`MAX_PAIRING_CHAINS = 16`, `34 B` total).
+/// (`MAX_PAIRING_CHAINS = 32`, `132 B` total).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CrossChainDiscordanceMatrix {
-    partners_mask: [u16; MAX_PAIRING_CHAINS],
+    partners_mask: [u32; MAX_PAIRING_CHAINS],
     any_discordant: bool,
 }
 
@@ -657,7 +657,7 @@ impl CrossChainDiscordanceMatrix {
     /// Precomputes discordant partner masks across `profiles` once before species intersection.
     #[must_use]
     pub fn from_profiles(profiles: &[ChainTaxonCladeProfile]) -> Self {
-        let mut partners_mask = [0u16; MAX_PAIRING_CHAINS];
+        let mut partners_mask = [0u32; MAX_PAIRING_CHAINS];
         let mut any_discordant = false;
         let n = profiles.len().min(MAX_PAIRING_CHAINS);
         for a in 0..n {
@@ -679,7 +679,7 @@ impl CrossChainDiscordanceMatrix {
                 }
                 let b_support_for_dom_a = prof_b.directional_subtree_count(dom_a);
                 if is_bounded_trace_clade(b_support_for_dom_a, prof_b.total_taxa) {
-                    partners_mask[a] |= 1u16 << b;
+                    partners_mask[a] |= 1u32 << b;
                     any_discordant = true;
                 }
             }
@@ -700,7 +700,7 @@ impl CrossChainDiscordanceMatrix {
     /// Returns the bitmask of chains `b` phylogenetically discordant with chain `chain_idx`.
     #[inline]
     #[must_use]
-    pub const fn partner_mask(&self, chain_idx: usize) -> u16 {
+    pub const fn partner_mask(&self, chain_idx: usize) -> u32 {
         if chain_idx < MAX_PAIRING_CHAINS {
             self.partners_mask[chain_idx]
         } else {

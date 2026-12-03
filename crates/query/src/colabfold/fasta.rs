@@ -225,8 +225,10 @@ fn push_parsed_chain(
     raw_seq: &str,
     total_residues: &mut usize,
 ) -> anyhow::Result<()> {
-    let mut residues = Vec::with_capacity(raw_seq.len());
-    for b in raw_seq.bytes() {
+    // Strip trailing stop codon marker(s) (`*`) and trailing whitespace while rejecting internal `*`.
+    let trimmed_seq = raw_seq.trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '*');
+    let mut residues = Vec::with_capacity(trimmed_seq.len());
+    for b in trimmed_seq.bytes() {
         if b.is_ascii_whitespace() || b == b'-' || b == b'.' {
             continue;
         }

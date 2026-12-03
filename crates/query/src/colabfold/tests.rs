@@ -10,6 +10,8 @@ use std::num::NonZeroU32;
 
 #[test]
 fn test_colabfold_search_mode_from_wire_mode_strict_msa_vs_pair() {
+    use super::{ColabFoldEnvMode, ColabFoldFilterMode, ColabFoldWireMode, MultimerPairCoverage};
+
     assert_eq!(
         ColabFoldSearchMode::from_wire_mode("env", 1),
         ColabFoldSearchMode::UnpairedOnly
@@ -29,16 +31,30 @@ fn test_colabfold_search_mode_from_wire_mode_strict_msa_vs_pair() {
     );
     assert_eq!(
         ColabFoldSearchMode::from_wire_mode("all", 2),
-        ColabFoldSearchMode::UnpairedAndPaired
+        ColabFoldSearchMode::UnpairedOnly,
+        "api.colabfold.com mode=all must map strictly to UnpairedOnly + PrimaryOnly + Filtered"
     );
     assert_eq!(
-        ColabFoldSearchMode::from_wire_mode("full", 2),
-        ColabFoldSearchMode::UnpairedAndPaired
+        ColabFoldEnvMode::from_wire_mode("all"),
+        ColabFoldEnvMode::PrimaryOnly
+    );
+    assert_eq!(
+        ColabFoldEnvMode::from_wire_mode("env"),
+        ColabFoldEnvMode::IncludeEnvDb
     );
     assert_eq!(
         ColabFoldSearchMode::from_wire_mode("unpaired+paired", 2),
         ColabFoldSearchMode::UnpairedAndPaired
     );
+    assert_eq!(
+        ColabFoldSearchMode::from_wire_mode("unpaired paired", 2),
+        ColabFoldSearchMode::UnpairedAndPaired
+    );
+    let r_all = ColabFoldWireMode::parse("all").unwrap().resolve(2);
+    assert_eq!(r_all.search_mode, ColabFoldSearchMode::UnpairedOnly);
+    assert_eq!(r_all.env_mode, ColabFoldEnvMode::PrimaryOnly);
+    assert_eq!(r_all.filter_mode, ColabFoldFilterMode::Filtered);
+    assert_eq!(r_all.pair_coverage, MultimerPairCoverage::Greedy);
 }
 
 #[test]
@@ -780,5 +796,231 @@ fn local_sw_projection_and_expandaln_clip_multidomain_flanks_without_bleed() -> 
             "Local-SW projection must emit leading '-' gaps over unhomologous N-term cols 0..15 instead of jamming flanking domain (gaps={n_term_gaps}/15, row={seq})"
         );
     }
+    Ok(())
+}
+
+const WIRE_MODE_CASES: &[(
+    &str,
+    super::ColabFoldWireMode,
+    super::ColabFoldSearchMode,
+    super::ColabFoldEnvMode,
+    super::ColabFoldFilterMode,
+    super::MultimerPairCoverage,
+)] = &[
+    (
+        "all",
+        super::ColabFoldWireMode::All,
+        super::ColabFoldSearchMode::UnpairedOnly,
+        super::ColabFoldEnvMode::PrimaryOnly,
+        super::ColabFoldFilterMode::Filtered,
+        super::MultimerPairCoverage::Greedy,
+    ),
+    (
+        "  ENV ",
+        super::ColabFoldWireMode::Env,
+        super::ColabFoldSearchMode::UnpairedOnly,
+        super::ColabFoldEnvMode::IncludeEnvDb,
+        super::ColabFoldFilterMode::Filtered,
+        super::MultimerPairCoverage::Greedy,
+    ),
+    (
+        "nofilter",
+        super::ColabFoldWireMode::NoFilter,
+        super::ColabFoldSearchMode::UnpairedOnly,
+        super::ColabFoldEnvMode::PrimaryOnly,
+        super::ColabFoldFilterMode::NoFilter,
+        super::MultimerPairCoverage::Greedy,
+    ),
+    (
+        "env-nofilter",
+        super::ColabFoldWireMode::EnvNoFilter,
+        super::ColabFoldSearchMode::UnpairedOnly,
+        super::ColabFoldEnvMode::IncludeEnvDb,
+        super::ColabFoldFilterMode::NoFilter,
+        super::MultimerPairCoverage::Greedy,
+    ),
+    (
+        "pairgreedy",
+        super::ColabFoldWireMode::PairGreedy,
+        super::ColabFoldSearchMode::PairedOnly,
+        super::ColabFoldEnvMode::PrimaryOnly,
+        super::ColabFoldFilterMode::Filtered,
+        super::MultimerPairCoverage::Greedy,
+    ),
+    (
+        "paircomplete",
+        super::ColabFoldWireMode::PairComplete,
+        super::ColabFoldSearchMode::PairedOnly,
+        super::ColabFoldEnvMode::PrimaryOnly,
+        super::ColabFoldFilterMode::Filtered,
+        super::MultimerPairCoverage::Complete,
+    ),
+    (
+        "pairgreedy-env",
+        super::ColabFoldWireMode::PairGreedyEnv,
+        super::ColabFoldSearchMode::PairedOnly,
+        super::ColabFoldEnvMode::IncludeEnvDb,
+        super::ColabFoldFilterMode::Filtered,
+        super::MultimerPairCoverage::Greedy,
+    ),
+    (
+        "paircomplete-env",
+        super::ColabFoldWireMode::PairCompleteEnv,
+        super::ColabFoldSearchMode::PairedOnly,
+        super::ColabFoldEnvMode::IncludeEnvDb,
+        super::ColabFoldFilterMode::Filtered,
+        super::MultimerPairCoverage::Complete,
+    ),
+    (
+        "unpaired",
+        super::ColabFoldWireMode::Unpaired,
+        super::ColabFoldSearchMode::UnpairedOnly,
+        super::ColabFoldEnvMode::PrimaryOnly,
+        super::ColabFoldFilterMode::Filtered,
+        super::MultimerPairCoverage::Greedy,
+    ),
+    (
+        "paired",
+        super::ColabFoldWireMode::Paired,
+        super::ColabFoldSearchMode::PairedOnly,
+        super::ColabFoldEnvMode::PrimaryOnly,
+        super::ColabFoldFilterMode::Filtered,
+        super::MultimerPairCoverage::Greedy,
+    ),
+    (
+        "unpaired+paired",
+        super::ColabFoldWireMode::UnpairedAndPaired,
+        super::ColabFoldSearchMode::UnpairedAndPaired,
+        super::ColabFoldEnvMode::PrimaryOnly,
+        super::ColabFoldFilterMode::Filtered,
+        super::MultimerPairCoverage::Greedy,
+    ),
+    (
+        "  UNPAIRED   PAIRED ",
+        super::ColabFoldWireMode::UnpairedAndPaired,
+        super::ColabFoldSearchMode::UnpairedAndPaired,
+        super::ColabFoldEnvMode::PrimaryOnly,
+        super::ColabFoldFilterMode::Filtered,
+        super::MultimerPairCoverage::Greedy,
+    ),
+];
+
+#[test]
+fn colabfold_wire_mode_exhaustive_matrix_and_env_mode_parsing() {
+    use super::{ColabFoldEnvMode as E, ColabFoldSearchMode as S, ColabFoldWireMode as W};
+
+    for &(raw, wire, search, env, filter, cov) in WIRE_MODE_CASES {
+        assert_eq!(W::parse(raw), Some(wire), "raw={raw:?}");
+        let res = wire.resolve(2);
+        assert_eq!(res.search_mode, search, "raw={raw:?}");
+        assert_eq!(res.env_mode, env, "raw={raw:?}");
+        assert_eq!(res.filter_mode, filter, "raw={raw:?}");
+        assert_eq!(res.pair_coverage, cov, "raw={raw:?}");
+        assert_eq!(E::from_wire_mode(raw), env, "raw={raw:?}");
+        assert_eq!(S::from_wire_mode(raw, 2), search);
+    }
+
+    assert_eq!(W::parse("invalid_mode"), None);
+    assert_eq!(W::resolve_lossy("invalid_mode", 2), W::All.resolve(2));
+    assert_eq!(E::from_wire_mode("all"), E::PrimaryOnly);
+    assert_eq!(E::from_wire_mode("env"), E::IncludeEnvDb);
+}
+
+#[test]
+fn colabfold_fasta_trailing_stop_codons_and_32_chain_16384_residue_caps() {
+    use super::{MAX_COLABFOLD_CHAINS, MAX_COLABFOLD_QUERY_RESIDUES, parse_colabfold_fasta};
+    use std::fmt::Write as _;
+
+    // Trailing `*` / `**` / `*\r\n` stripped cleanly; internal `*` and stop-only rejected.
+    let stripped = parse_colabfold_fasta(">101\nMKTAYIAK**\r\n>102\nACDEFGHIK*\n").expect("strip");
+    assert_eq!(stripped.len(), 2);
+    assert_eq!(stripped[0].residues.len(), 8);
+    assert_eq!(stripped[1].residues.len(), 9);
+    assert!(parse_colabfold_fasta(">101\nMKT*AYIAK\n").is_err());
+    assert!(parse_colabfold_fasta(">101\n***\n").is_err());
+
+    // 32 chains pass, 33 fail.
+    let mut f32 = String::new();
+    for i in 0..MAX_COLABFOLD_CHAINS {
+        let _ = writeln!(f32, ">{}\nMKTAYIAKQR", 101 + i);
+    }
+    assert_eq!(parse_colabfold_fasta(&f32).expect("32 chains").len(), 32);
+    let _ = writeln!(f32, ">200\nMKTAYIAKQR");
+    assert!(parse_colabfold_fasta(&f32).is_err());
+
+    // 16,384 residues pass, 16,385 fail.
+    let s_max = "A".repeat(MAX_COLABFOLD_QUERY_RESIDUES);
+    let ok = parse_colabfold_fasta(&format!(">101\n{s_max}\n")).expect("16384 aa");
+    assert_eq!(ok[0].residues.len(), 16_384);
+    assert!(parse_colabfold_fasta(&format!(">101\n{s_max}A\n")).is_err());
+}
+
+#[test]
+fn colabfold_chain_plan_disjoint_qids_and_unique_dedup_ssot() {
+    use super::{ColabFoldChainPlan, parse_colabfold_fasta};
+
+    // Zero-indexed Boltz headers `>0`, `>1` MUST be preserved verbatim (`INV-COLABFOLD-TAR-NUL-1`).
+    let zero_idx = parse_colabfold_fasta(">0\nMKTAYIAK\n>1\nMKTAYIAK\n").expect("zero_idx");
+    let plan0 = ColabFoldChainPlan::from_parsed_chains(&zero_idx);
+    let q0: Vec<u32> = (0..plan0.entries().len()).map(|i| plan0.q_id(i)).collect();
+    assert_eq!(q0, vec![0, 1]);
+    assert_eq!(plan0.unique_chain_count(), 1);
+    assert_eq!(plan0.chain_unique_seq_indices(), vec![0, 0]);
+
+    // Duplicate or non-numeric headers fall back deterministically to `101..`.
+    let dup =
+        parse_colabfold_fasta(">102\nMKTAYIAK\n>chainB\nACDEFGHI\n>102\nMKTAYIAK\n").expect("dup");
+    let plan_dup = ColabFoldChainPlan::from_parsed_chains(&dup);
+    let qd: Vec<u32> = (0..plan_dup.entries().len())
+        .map(|i| plan_dup.q_id(i))
+        .collect();
+    assert_eq!(qd, vec![101, 102, 103]);
+    assert_eq!(plan_dup.unique_chain_count(), 2);
+    assert_eq!(plan_dup.chain_unique_seq_indices(), vec![0, 1, 0]);
+    assert_eq!(plan_dup.unique_rep_chain_indices(), &[0, 1]);
+}
+
+#[test]
+fn colabfold_nofilter_mode_retains_pruned_rows_and_honors_32768_ceiling() -> anyhow::Result<()> {
+    use super::{ColabFoldFilterMode, MultiClusterMsaQuery, VaultColabFoldExt};
+    use pvault_core::types::{Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
+    let q_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let q_res: Vec<Residue> = q_str.bytes().filter_map(Residue::from_ascii).collect();
+
+    // Cluster with 12 identical duplicates (Filtered prunes >= 90% id / near-identical duplicates,
+    // while NoFilter retains every decoded member up to max_total / 32,768 ceiling).
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID NoFilterFam\n#=GF AC PF93001.1\n");
+    for i in 0..12 {
+        let _ = writeln!(sto, "DUP_{i:02}/1-50 {q_str}");
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("nofilter.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    let filtered = reader.synthesize_query_msa(&MultiClusterMsaQuery::new("101", &q_res))?;
+    let mut nf_q = MultiClusterMsaQuery::new("101", &q_res);
+    nf_q.filter_mode = ColabFoldFilterMode::NoFilter;
+    let unfiltered = reader.synthesize_query_msa(&nf_q)?;
+
+    assert!(
+        unfiltered.member_slab.len() > filtered.member_slab.len(),
+        "NoFilter ({}) must retain near-identical members pruned by Filtered ({})",
+        unfiltered.member_slab.len(),
+        filtered.member_slab.len()
+    );
+    assert_eq!(unfiltered.member_slab.len(), 12);
+    assert_eq!(super::MAX_COLABFOLD_NOFILTER_MSA_ROWS, 32_768);
     Ok(())
 }

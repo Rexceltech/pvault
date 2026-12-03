@@ -1,7 +1,8 @@
 //! Stage-3 Paired Row Projection, `expandaln` Realignment & Inter-Chain PMI Disambiguation (`pvault_query::colabfold::multimer::pmi_decode`).
 
 use super::super::{
-    ChainQuery, DirectPssmRealignSpec, PairedMsaSlab, align_centroid_for_projection_slices,
+    ChainQuery, ColabFoldChainPlan, ColabFoldFilterMode, DirectPssmRealignSpec, MAX_PAIRING_CHAINS,
+    PairedMsaSlab, PairedRowSpanInput, align_centroid_for_projection_slices,
     clip_a3m_terminal_target_overhangs_in_place, compute_projected_indel_profile,
     front_load_diverse_projected_indices, realign_projected_member_if_beneficial,
 };
@@ -13,12 +14,14 @@ use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, Va
 use bytes::Bytes;
 use pvault_core::search::{QueryPssmProfile, align_query_to_centroid};
 use pvault_core::types::{
-    ClusterId, EmittedRowSpan, Percentage, RawClusterMeta, Residue, SequenceDelta, TaxId,
+    ClusterId, EmittedRowSpan, Percentage, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+/// Keyed by `(unique_seq_idx, ClusterId)` so identical homomer chains reuse cached cluster profiles
+/// and alignments without redundant work (`INV-CF-CHAIN-PLAN-DEDUP-4`).
 type CachedClusterMap = HashMap<(usize, ClusterId), (CentroidProfile, SequenceDelta, Bytes)>;
 
 fn build_paired_cluster_cache<S: VaultStorage>(
@@ -27,7 +30,9 @@ fn build_paired_cluster_cache<S: VaultStorage>(
 ) -> anyhow::Result<CachedClusterMap> {
     let view = reader.index_view();
     let chains = spec.chains;
-    let per_chain_tax_csr = spec.per_chain_tax_csr;
+    let chain_plan = spec.chain_plan;
+    let unique_reps = chain_plan.unique_rep_chain_indices();
+    let unique_tax_csrs = spec.unique_tax_csrs;
     let winning = spec.winning;
     let ambiguous = spec.ambiguous;
     let mut unique_keys: Vec<(usize, ClusterId)> = Vec::new();
@@ -35,8 +40,11 @@ fn build_paired_cluster_cache<S: VaultStorage>(
 
     for sp in &winning.species {
         let tuple = winning.tuple_slice(sp.tuple_idx);
-        for (chain_idx, cand) in tuple.iter().enumerate() {
-            let key = (chain_idx, cand.cluster_id);
+        for (chain_idx, cand_opt) in tuple.iter().enumerate() {
+            let Some(cand) = *cand_opt else {
+                continue;
+            };
+            let key = (chain_plan.unique_seq_idx(chain_idx), cand.cluster_id);
             if seen_keys.insert(key) {
                 unique_keys.push(key);
             }
@@ -45,8 +53,11 @@ fn build_paired_cluster_cache<S: VaultStorage>(
     for sp in &ambiguous.species {
         for t_idx in ambiguous.tuple_range(sp.species_idx) {
             let tuple = ambiguous.tuple_slice(t_idx);
-            for (chain_idx, cand) in tuple.iter().enumerate() {
-                let key = (chain_idx, cand.cluster_id);
+            for (chain_idx, cand_opt) in tuple.iter().enumerate() {
+                let Some(cand) = *cand_opt else {
+                    continue;
+                };
+                let key = (chain_plan.unique_seq_idx(chain_idx), cand.cluster_id);
                 if seen_keys.insert(key) {
                     unique_keys.push(key);
                 }
@@ -54,34 +65,39 @@ fn build_paired_cluster_cache<S: VaultStorage>(
         }
     }
 
-    unique_keys.sort_unstable_by_key(|&(chain_idx, cid)| (cid, chain_idx));
+    unique_keys.sort_unstable_by_key(|&(u_idx, cid)| (cid, u_idx));
 
     let built_cache_entries = unique_keys
         .into_par_iter()
-        .map(|(chain_idx, cluster_id)| {
+        .map(|(u_idx, cluster_id)| {
+            let rep_chain_idx = unique_reps[u_idx];
             let meta = view
                 .cluster_meta(cluster_id)
                 .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
             let profile = reader.unpack_centroid_profile(cluster_id)?;
-            let chain_pssm = spec.chain_pssms.get(chain_idx).copied().flatten();
+            let chain_pssm = spec.unique_pssms.get(u_idx).copied().flatten();
             let q_to_c = chain_pssm
                 .and_then(|pssm| {
                     align_centroid_for_projection_slices(
-                        chains[chain_idx].residues,
+                        chains[rep_chain_idx].residues,
                         Some(pssm),
                         &profile,
                     )
                 })
                 .or_else(|| {
-                    per_chain_tax_csr
-                        .get(chain_idx)
+                    unique_tax_csrs
+                        .get(u_idx)
                         .and_then(|csr| csr.cluster_deltas.get(&cluster_id).cloned())
                 })
                 .or_else(|| {
-                    align_centroid_for_projection_slices(chains[chain_idx].residues, None, &profile)
+                    align_centroid_for_projection_slices(
+                        chains[rep_chain_idx].residues,
+                        None,
+                        &profile,
+                    )
                 })
                 .unwrap_or_else(|| {
-                    align_query_to_centroid(chains[chain_idx].residues, &profile.residues)
+                    align_query_to_centroid(chains[rep_chain_idx].residues, &profile.residues)
                         .query_to_centroid
                 });
             let block_bytes = if meta.member_count <= 1 {
@@ -92,7 +108,7 @@ fn build_paired_cluster_cache<S: VaultStorage>(
                     .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
                 reader.storage().fetch_extent(extent)?
             };
-            Ok(((chain_idx, cluster_id), (profile, q_to_c, block_bytes)))
+            Ok(((u_idx, cluster_id), (profile, q_to_c, block_bytes)))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
@@ -103,14 +119,34 @@ struct RowProjectionContext<'a, S: VaultStorage> {
     reader: &'a VaultReader<S>,
     view: &'a pvault_storage::format::PinnedIndexView<'a>,
     chains: &'a [ChainQuery<'a>],
-    chain_pssms: &'a [Option<&'a QueryPssmProfile>],
+    chain_plan: &'a ColabFoldChainPlan,
+    unique_pssms: &'a [Option<&'a QueryPssmProfile>],
     cluster_cache: &'a CachedClusterMap,
     header_format: MsaHeaderFormat,
+}
+
+#[derive(Copy, Clone)]
+struct ProjectedRowMeta {
+    tax_id: TaxId,
+    mean_pct_id: u8,
+    present_chains: u8,
+    present_chain_mask: u32,
+}
+
+#[derive(Copy, Clone)]
+struct ProjectedCopyCacheEntry {
+    unique_seq_idx: usize,
+    seq_id: SeqId,
+    buf_start: usize,
+    buf_end: usize,
+    row_span: EmittedRowSpan,
 }
 
 struct TupleRowScratch {
     row_spans: Vec<EmittedRowSpan>,
     direct_a3m: Vec<u8>,
+    projected_copies: [Option<ProjectedCopyCacheEntry>; MAX_PAIRING_CHAINS],
+    projected_copy_count: usize,
 }
 
 impl TupleRowScratch {
@@ -118,110 +154,174 @@ impl TupleRowScratch {
         Self {
             row_spans: Vec::with_capacity(num_chains),
             direct_a3m: Vec::with_capacity(max_chain_len + 32),
+            projected_copies: [None; MAX_PAIRING_CHAINS],
+            projected_copy_count: 0,
+        }
+    }
+
+    fn find_prior_copy(&self, u_idx: usize, seq_id: SeqId) -> Option<ProjectedCopyCacheEntry> {
+        self.projected_copies[..self.projected_copy_count]
+            .iter()
+            .flatten()
+            .copied()
+            .find(|e| e.unique_seq_idx == u_idx && e.seq_id == seq_id)
+    }
+
+    fn record_copy(&mut self, entry: ProjectedCopyCacheEntry) {
+        if self.projected_copy_count < MAX_PAIRING_CHAINS {
+            self.projected_copies[self.projected_copy_count] = Some(entry);
+            self.projected_copy_count += 1;
         }
     }
 }
 
+fn project_present_chain_into<S: VaultStorage>(
+    proj_ctx: &RowProjectionContext<'_, S>,
+    chain_idx: usize,
+    u_idx: usize,
+    cand: ChainTaxCandidate,
+    slab: &mut PairedMsaSlab,
+    scratch: &mut TupleRowScratch,
+) -> anyhow::Result<EmittedRowSpan> {
+    if let Some(prior) = scratch.find_prior_copy(u_idx, cand.seq_id) {
+        slab.buf.extend_from_within(prior.buf_start..prior.buf_end);
+        return Ok(prior.row_span);
+    }
+    let q_res = proj_ctx.chains[chain_idx].residues;
+    let meta: RawClusterMeta = ctx_meta(proj_ctx.view, cand.cluster_id)?;
+    let (profile, q_to_c, block_bytes) = proj_ctx
+        .cluster_cache
+        .get(&(u_idx, cand.cluster_id))
+        .ok_or_else(|| anyhow::anyhow!("Missing cached cluster state"))?;
+
+    let tctx = TransitiveQueryContext {
+        cluster_id: cand.cluster_id,
+        meta: &meta,
+        profile,
+        query: q_res,
+        q_to_c,
+        block_bytes,
+    };
+    let chain_seq_start = slab.buf.len();
+    let (_, raw_row_span) = proj_ctx.reader.project_member_to_query_a3m_into(
+        &tctx,
+        cand.seq_id,
+        None,
+        &mut slab.buf,
+    )?;
+    let mut span = clip_a3m_terminal_target_overhangs_in_place(
+        &mut slab.buf,
+        chain_seq_start,
+        q_res.len(),
+        raw_row_span,
+    );
+    let seq_len_aa = proj_ctx
+        .view
+        .seq_entry(cand.seq_id)
+        .map_or(0, |e| e.seq_len);
+
+    if cand.seq_id.get() != meta.first_seq_id
+        && let Some(pssm) = proj_ctx.unique_pssms.get(u_idx).copied().flatten()
+    {
+        let trans_profile =
+            compute_projected_indel_profile(q_res.len(), &slab.buf[chain_seq_start..]);
+        let _ = realign_projected_member_if_beneficial(
+            &DirectPssmRealignSpec {
+                reader: proj_ctx.reader,
+                tctx: &tctx,
+                pssm,
+                domain_span_0based: None,
+                seq_id: cand.seq_id,
+                seq_len: seq_len_aa,
+            },
+            trans_profile,
+            &mut slab.buf,
+            chain_seq_start,
+            &mut span,
+            &mut scratch.direct_a3m,
+        );
+    }
+    scratch.record_copy(ProjectedCopyCacheEntry {
+        unique_seq_idx: u_idx,
+        seq_id: cand.seq_id,
+        buf_start: chain_seq_start,
+        buf_end: slab.buf.len(),
+        row_span: span,
+    });
+    Ok(span)
+}
+
 fn project_candidate_tuple_row_into<S: VaultStorage>(
     proj_ctx: &RowProjectionContext<'_, S>,
-    tax_id: TaxId,
-    mean_pct_id: u8,
-    tuple: &[ChainTaxCandidate],
+    row_meta: ProjectedRowMeta,
+    tuple: &[Option<ChainTaxCandidate>],
     slab: &mut PairedMsaSlab,
     scratch: &mut TupleRowScratch,
 ) -> anyhow::Result<()> {
     scratch.row_spans.clear();
+    scratch.projected_copy_count = 0;
     let seq_start = slab.buf.len();
 
-    for (chain_idx, cand) in tuple.iter().enumerate() {
-        let meta: RawClusterMeta = ctx_meta(proj_ctx.view, cand.cluster_id)?;
-        let (profile, q_to_c, block_bytes) = proj_ctx
-            .cluster_cache
-            .get(&(chain_idx, cand.cluster_id))
-            .ok_or_else(|| anyhow::anyhow!("Missing cached cluster state"))?;
-
+    for (chain_idx, cand_opt) in tuple.iter().enumerate() {
         let q_res = proj_ctx.chains[chain_idx].residues;
-        let tctx = TransitiveQueryContext {
-            cluster_id: cand.cluster_id,
-            meta: &meta,
-            profile,
-            query: q_res,
-            q_to_c,
-            block_bytes,
+        let Some(cand) = *cand_opt else {
+            // Absent chain under `MultimerPairCoverage::Greedy`: fill with `'-' * L_c` and `None` SeqId.
+            slab.buf.resize(slab.buf.len() + q_res.len(), b'-');
+            let rel_end = u32::try_from(slab.buf.len() - seq_start)
+                .map_err(|_| anyhow::anyhow!("PairedMsaSlab row_chain_seq_end exceeds u32::MAX"))?;
+            slab.row_chain_seq_ends.push(rel_end);
+            slab.member_seq_ids.push(None);
+            scratch.row_spans.push(EmittedRowSpan::full_length(0));
+            continue;
         };
-        let chain_seq_start = slab.buf.len();
-        let (_, raw_row_span) = proj_ctx.reader.project_member_to_query_a3m_into(
-            &tctx,
-            cand.seq_id,
-            None,
-            &mut slab.buf,
-        )?;
-        let mut row_span = clip_a3m_terminal_target_overhangs_in_place(
-            &mut slab.buf,
-            chain_seq_start,
-            q_res.len(),
-            raw_row_span,
-        );
-        let seq_len_aa = proj_ctx
-            .view
-            .seq_entry(cand.seq_id)
-            .map_or(0, |e| e.seq_len);
 
-        if cand.seq_id.get() != meta.first_seq_id
-            && let Some(pssm) = proj_ctx.chain_pssms.get(chain_idx).copied().flatten()
-        {
-            let trans_profile =
-                compute_projected_indel_profile(q_res.len(), &slab.buf[chain_seq_start..]);
-            let _ = realign_projected_member_if_beneficial(
-                &DirectPssmRealignSpec {
-                    reader: proj_ctx.reader,
-                    tctx: &tctx,
-                    pssm,
-                    domain_span_0based: None,
-                    seq_id: cand.seq_id,
-                    seq_len: seq_len_aa,
-                },
-                trans_profile,
-                &mut slab.buf,
-                chain_seq_start,
-                &mut row_span,
-                &mut scratch.direct_a3m,
-            );
-        }
-
+        let u_idx = proj_ctx.chain_plan.unique_seq_idx(chain_idx);
+        let row_span = project_present_chain_into(proj_ctx, chain_idx, u_idx, cand, slab, scratch)?;
         let rel_end = u32::try_from(slab.buf.len() - seq_start)
             .map_err(|_| anyhow::anyhow!("PairedMsaSlab row_chain_seq_end exceeds u32::MAX"))?;
         slab.row_chain_seq_ends.push(rel_end);
-        slab.member_seq_ids.push(cand.seq_id);
+        slab.member_seq_ids.push(Some(cand.seq_id));
         scratch.row_spans.push(row_span);
     }
     let seq_len = slab.buf.len() - seq_start;
 
     let header_start = slab.buf.len();
-    write_paired_row_header_into(proj_ctx, tax_id, tuple, &scratch.row_spans, &mut slab.buf);
+    write_paired_row_header_into(
+        proj_ctx,
+        row_meta.tax_id,
+        tuple,
+        &scratch.row_spans,
+        &mut slab.buf,
+    );
     let header_len = slab.buf.len() - header_start;
 
-    slab.push_checked_span(
-        tax_id,
-        Percentage::new(mean_pct_id).unwrap_or(Percentage::FULL),
+    slab.push_checked_span(PairedRowSpanInput {
+        tax_id: row_meta.tax_id,
+        mean_pct_id: Percentage::new(row_meta.mean_pct_id).unwrap_or(Percentage::FULL),
+        present_chains: row_meta.present_chains,
+        present_chain_mask: row_meta.present_chain_mask,
         header_start,
         header_len,
         seq_start,
         seq_len,
-    )
+    })
 }
 
 fn write_paired_row_header_into<S: VaultStorage>(
     proj_ctx: &RowProjectionContext<'_, S>,
     tax_id: TaxId,
-    tuple: &[ChainTaxCandidate],
+    tuple: &[Option<ChainTaxCandidate>],
     row_spans: &[EmittedRowSpan],
     out_buf: &mut Vec<u8>,
 ) {
-    for (idx, cand) in tuple.iter().enumerate() {
+    for (idx, cand_opt) in tuple.iter().enumerate() {
         if idx > 0 {
             out_buf.push(b'\t');
         }
+        let Some(cand) = *cand_opt else {
+            out_buf.extend_from_slice(b"dummy");
+            continue;
+        };
         let seq_len_aa = proj_ctx
             .view
             .seq_entry(cand.seq_id)
@@ -257,11 +357,13 @@ fn ctx_meta(
 
 pub(super) struct PairedStage3DecodeSpec<'a> {
     pub(super) chains: &'a [ChainQuery<'a>],
-    pub(super) per_chain_tax_csr: &'a [ChainTaxCsr],
-    pub(super) chain_pssms: &'a [Option<&'a QueryPssmProfile>],
+    pub(super) chain_plan: &'a ColabFoldChainPlan,
+    pub(super) unique_tax_csrs: &'a [ChainTaxCsr],
+    pub(super) unique_pssms: &'a [Option<&'a QueryPssmProfile>],
     pub(super) winning: &'a WinningParalogSet,
     pub(super) ambiguous: &'a AmbiguousSpeciesCsr,
     pub(super) header_format: MsaHeaderFormat,
+    pub(super) filter_mode: ColabFoldFilterMode,
     pub(super) cap: usize,
 }
 
@@ -283,7 +385,8 @@ pub(super) fn decode_winning_paired_rows<S: VaultStorage>(
         reader,
         view: &view,
         chains,
-        chain_pssms: spec.chain_pssms,
+        chain_plan: spec.chain_plan,
+        unique_pssms: spec.unique_pssms,
         cluster_cache: &cluster_cache,
         header_format: spec.header_format,
     };
@@ -306,7 +409,7 @@ pub(super) fn decode_winning_paired_rows<S: VaultStorage>(
 
     if !ambiguous.is_empty() {
         let pmi_model = (slab.len() >= MIN_PMI_SEED_ROWS)
-            .then(|| InterChainPmiModel::from_seed_slab(chains, &slab));
+            .then(|| InterChainPmiModel::from_seed_slab_with_plan(chains, spec.chain_plan, &slab));
         let amb_chunks = decode_ambiguous_species_chunks(
             &proj_ctx,
             ambiguous,
@@ -320,7 +423,7 @@ pub(super) fn decode_winning_paired_rows<S: VaultStorage>(
         }
     }
 
-    finalize_paired_slab_order_and_cap(&mut slab, total_q_len, spec.cap);
+    finalize_paired_slab_order_and_cap(&mut slab, total_q_len, spec.filter_mode, spec.cap);
     Ok(slab)
 }
 
@@ -347,8 +450,12 @@ fn decode_winning_species_chunks<S: VaultStorage>(
                 let tuple = winning.tuple_slice(sp.tuple_idx);
                 project_candidate_tuple_row_into(
                     proj_ctx,
-                    sp.tax_id,
-                    sp.mean_pct_id,
+                    ProjectedRowMeta {
+                        tax_id: sp.tax_id,
+                        mean_pct_id: sp.mean_pct_id,
+                        present_chains: sp.present_chains,
+                        present_chain_mask: sp.present_chain_mask,
+                    },
                     tuple,
                     &mut chunk_slab,
                     &mut row_scratch,
@@ -394,7 +501,12 @@ fn decode_ambiguous_species_chunks<S: VaultStorage>(
         .collect()
 }
 
-fn finalize_paired_slab_order_and_cap(slab: &mut PairedMsaSlab, total_q_len: usize, cap: usize) {
+fn finalize_paired_slab_order_and_cap(
+    slab: &mut PairedMsaSlab,
+    total_q_len: usize,
+    filter_mode: ColabFoldFilterMode,
+    cap: usize,
+) {
     let n = slab.rows.len();
     let stride = usize::from(slab.num_chains);
     if n <= 1 {
@@ -409,14 +521,40 @@ fn finalize_paired_slab_order_and_cap(slab: &mut PairedMsaSlab, total_q_len: usi
     order.sort_unstable_by(|&ia, &ib| {
         let a = &slab.rows[ia];
         let b = &slab.rows[ib];
-        b.mean_pct_id
-            .get()
-            .cmp(&a.mean_pct_id.get())
+        b.present_chains
+            .cmp(&a.present_chains)
+            .then_with(|| b.mean_pct_id.get().cmp(&a.mean_pct_id.get()))
             .then_with(|| a.tax_id.cmp(&b.tax_id))
     });
-    let mut ordered =
-        front_load_diverse_projected_indices(total_q_len, |idx| slab.row_seq(idx), order);
-    ordered.truncate(cap);
+    let ordered: Vec<usize> = match filter_mode {
+        ColabFoldFilterMode::NoFilter => {
+            order.truncate(cap);
+            order
+        }
+        ColabFoldFilterMode::Filtered => {
+            // Apply diversity front-loading strictly within each contiguous `present_chains` tier
+            // so lower-coverage `pairgreedy` rows never overtake higher-coverage rows (`INV-CF-PAIRGREEDY-COVERAGE-RANK-5`).
+            let mut tiered = Vec::with_capacity(order.len().min(cap));
+            let mut pos = 0usize;
+            while pos < order.len() && tiered.len() < cap {
+                let tier_present = slab.rows[order[pos]].present_chains;
+                let mut end = pos + 1;
+                while end < order.len() && slab.rows[order[end]].present_chains == tier_present {
+                    end += 1;
+                }
+                let tier_indices = order[pos..end].to_vec();
+                let front_loaded = front_load_diverse_projected_indices(
+                    total_q_len,
+                    |idx| slab.row_seq(idx),
+                    tier_indices,
+                );
+                let take = cap.saturating_sub(tiered.len());
+                tiered.extend(front_loaded.into_iter().take(take));
+                pos = end;
+            }
+            tiered
+        }
+    };
     let mut sorted_rows = Vec::with_capacity(ordered.len());
     let mut sorted_ids = Vec::with_capacity(ordered.len() * stride);
     let mut sorted_ends = Vec::with_capacity(ordered.len() * stride);
@@ -446,8 +584,12 @@ fn resolve_ambiguous_species_row_into<S: VaultStorage>(
         let mean_pct = ambiguous.tuple_mean_pct_ids[first_t];
         return project_candidate_tuple_row_into(
             proj_ctx,
-            sp.tax_id,
-            mean_pct,
+            ProjectedRowMeta {
+                tax_id: sp.tax_id,
+                mean_pct_id: mean_pct,
+                present_chains: sp.present_chains,
+                present_chain_mask: sp.present_chain_mask,
+            },
             tuple,
             out_slab,
             row_scratch,
@@ -466,8 +608,12 @@ fn resolve_ambiguous_species_row_into<S: VaultStorage>(
         let row_idx = cand_slab.len();
         project_candidate_tuple_row_into(
             proj_ctx,
-            sp.tax_id,
-            mean_pct,
+            ProjectedRowMeta {
+                tax_id: sp.tax_id,
+                mean_pct_id: mean_pct,
+                present_chains: sp.present_chains,
+                present_chain_mask: sp.present_chain_mask,
+            },
             tuple,
             &mut cand_slab,
             row_scratch,
@@ -497,14 +643,16 @@ fn resolve_ambiguous_species_row_into<S: VaultStorage>(
     out_slab
         .row_chain_seq_ends
         .extend_from_slice(cand_slab.row_chain_seq_ends_slice(best_idx));
-    out_slab.push_checked_span(
-        best_span.tax_id,
-        best_span.mean_pct_id,
-        hdr_start,
-        hdr.len(),
+    out_slab.push_checked_span(PairedRowSpanInput {
+        tax_id: best_span.tax_id,
+        mean_pct_id: best_span.mean_pct_id,
+        present_chains: best_span.present_chains,
+        present_chain_mask: best_span.present_chain_mask,
+        header_start: hdr_start,
+        header_len: hdr.len(),
         seq_start,
-        seq.len(),
-    )
+        seq_len: seq.len(),
+    })
 }
 
 pub(super) fn extract_reference_column_residues(
@@ -529,17 +677,17 @@ pub(super) fn extract_reference_column_residues(
     }
 }
 
-/// Maximum number of unordered chain-pair PMI blocks retained per multimer
-/// (`C(8, 2) = 28`, covering 100% of all chain pairs up to `MAX_COLABFOLD_CHAINS = 8`).
+/// Maximum number of unordered distinct unique-chain PMI blocks retained per multimer
+/// (`C(8, 2) = 28`, covering 100% of all unique pairs up to 8 unique subunits and bounding CPU/RAM up to 32 chains).
 const MAX_PMI_CHAIN_PAIRS: usize = 28;
 
 /// Lightweight inter-chain co-evolutionary Pointwise Mutual Information (`PMI` + `APC`) model
 /// trained on unambiguous/operon seed rows across conserved anchor columns (`INV-MULTIMER-FLAT-CSR-3`,
-/// `INV-MUL-PMI-ZERO-FLOOR-ALLPAIRS-7`).
+/// `INV-MUL-PMI-ZERO-FLOOR-ALLPAIRS-7`, `INV-CF-CHAIN-PLAN-DEDUP-4`, `INV-CF-PAIRGREEDY-COVERAGE-RANK-5`).
 pub(super) struct InterChainPmiModel {
-    /// Global column indices (`0..total_q_len`) of selected anchor positions per chain.
-    chain_anchor_cols: Vec<Vec<usize>>,
-    /// Unordered chain pair `(m1, m2)` (`0 <= m1 < m2 < num_chains`) anchor-pair leave-pair-out
+    /// Global column indices (`0..total_q_len`) of selected anchor positions per unique chain.
+    unique_anchor_cols: Vec<Vec<usize>>,
+    /// Unordered distinct unique-chain pair `(u1, u2)` anchor-pair leave-pair-out
     /// APC-corrected PMI weights and marginal log-odds tables.
     pair_blocks: Vec<ChainPairPmiBlock>,
 }
@@ -553,48 +701,119 @@ struct ChainPairPmiBlock {
     pair_weights: Vec<f32>,
 }
 
-impl InterChainPmiModel {
-    pub(super) fn from_seed_slab(chains: &[ChainQuery<'_>], seed_slab: &PairedMsaSlab) -> Self {
-        let total_q_len: usize = chains.iter().map(|c| c.residues.len()).sum();
-        let n_rows = seed_slab.len();
-        let mut matrix = Vec::with_capacity(n_rows * total_q_len);
-        let mut row_buf = Vec::with_capacity(total_q_len);
-        for idx in 0..n_rows {
-            extract_reference_column_residues(seed_slab.row_seq(idx), total_q_len, &mut row_buf);
-            matrix.extend_from_slice(&row_buf);
-        }
+struct UniqueAnchorSelection {
+    rel_cols: Vec<usize>,
+    abs_cols: Vec<usize>,
+    compact_base: usize,
+}
 
-        let mut chain_anchor_cols = Vec::with_capacity(chains.len());
+impl InterChainPmiModel {
+    #[cfg(test)]
+    pub(super) fn from_seed_slab(chains: &[ChainQuery<'_>], seed_slab: &PairedMsaSlab) -> Self {
+        let plan = ColabFoldChainPlan::from_chain_queries(chains);
+        Self::from_seed_slab_with_plan(chains, &plan, seed_slab)
+    }
+
+    pub(super) fn from_seed_slab_with_plan(
+        chains: &[ChainQuery<'_>],
+        chain_plan: &ColabFoldChainPlan,
+        seed_slab: &PairedMsaSlab,
+    ) -> Self {
+        let n_rows = seed_slab.len();
+        let unique_reps = chain_plan.unique_rep_chain_indices();
+        let num_unique = unique_reps.len();
+        let mut chain_col_offsets = Vec::with_capacity(chains.len());
         let mut col_offset = 0usize;
         for chain in chains {
-            let c_len = chain.residues.len();
-            let anchors =
-                select_chain_anchor_columns(&matrix, n_rows, total_q_len, col_offset, c_len);
-            chain_anchor_cols.push(anchors);
-            col_offset += c_len;
+            chain_col_offsets.push(col_offset);
+            col_offset += chain.residues.len();
         }
 
-        let num_chains = chains.len();
-        let total_pairs = num_chains.saturating_mul(num_chains.saturating_sub(1)) / 2;
+        // Pass 1 (<= 128 KiB scratch): select up to 16 anchor columns per unique chain using strictly
+        // `present_rows` (rows where the representative chain's `present_chain_mask` bit is set).
+        let mut max_unique_len = 0usize;
+        for &rep_c in unique_reps {
+            max_unique_len = max_unique_len.max(chains[rep_c].residues.len());
+        }
+        let mut row_buf = Vec::with_capacity(max_unique_len);
+        let mut selections: Vec<UniqueAnchorSelection> = Vec::with_capacity(num_unique);
+        let mut total_anchors = 0usize;
+        for &rep_c in unique_reps {
+            let chain_len = chains[rep_c].residues.len();
+            let (rel_cols, abs_cols) = select_unique_chain_anchor_columns(
+                seed_slab,
+                rep_c,
+                chain_col_offsets[rep_c],
+                chain_len,
+                &mut row_buf,
+            );
+            let compact_base = total_anchors;
+            total_anchors += rel_cols.len();
+            selections.push(UniqueAnchorSelection {
+                rel_cols,
+                abs_cols,
+                compact_base,
+            });
+        }
+
+        // Pass 2 (<= 16 MiB at 32,768 rows * 512 anchors): materialize strictly selected anchor columns.
+        let mut anchor_matrix = vec![u8::MAX; n_rows.saturating_mul(total_anchors)];
+        if total_anchors > 0 && n_rows > 0 {
+            for (u_idx, &rep_c) in unique_reps.iter().enumerate() {
+                let sel = &selections[u_idx];
+                if sel.rel_cols.is_empty() {
+                    continue;
+                }
+                let chain_len = chains[rep_c].residues.len();
+                let bit = 1u32 << rep_c;
+                for r in 0..n_rows {
+                    if (seed_slab.rows[r].present_chain_mask & bit) == 0 {
+                        continue;
+                    }
+                    extract_reference_column_residues(
+                        seed_slab.row_chain_seq(r, rep_c),
+                        chain_len,
+                        &mut row_buf,
+                    );
+                    let dst_base = r * total_anchors + sel.compact_base;
+                    for (k, &rel_col) in sel.rel_cols.iter().enumerate() {
+                        anchor_matrix[dst_base + k] = row_buf[rel_col];
+                    }
+                }
+            }
+        }
+
+        // Order unique chains by canonical sequence-intrinsic key `(len, residues)` so active pair blocks
+        // are 100% invariant to FASTA input chain permutation even when `num_unique > 8` (`C(U, 2) > 28`).
+        let mut canonical_unique_order: Vec<usize> = (0..num_unique).collect();
+        canonical_unique_order.sort_unstable_by(|&a, &b| {
+            let seq_a = chains[unique_reps[a]].residues;
+            let seq_b = chains[unique_reps[b]].residues;
+            seq_a.len().cmp(&seq_b.len()).then_with(|| seq_a.cmp(seq_b))
+        });
+
+        let total_pairs = num_unique.saturating_mul(num_unique.saturating_sub(1)) / 2;
         let mut pair_blocks = Vec::with_capacity(total_pairs.min(MAX_PMI_CHAIN_PAIRS));
-        'outer: for sep in 1..num_chains {
-            for m1 in 0..(num_chains - sep) {
+        'outer: for sep in 1..num_unique {
+            for i in 0..(num_unique - sep) {
                 if pair_blocks.len() >= MAX_PMI_CHAIN_PAIRS {
                     break 'outer;
                 }
-                let m2 = m1 + sep;
+                let u1 = canonical_unique_order[i];
+                let u2 = canonical_unique_order[i + sep];
                 pair_blocks.push(Self::build_chain_pair_block(
-                    &matrix,
+                    &anchor_matrix,
                     n_rows,
-                    total_q_len,
-                    &chain_anchor_cols[m1],
-                    &chain_anchor_cols[m2],
+                    total_anchors,
+                    &selections[u1],
+                    &selections[u2],
                 ));
             }
         }
 
+        let unique_anchor_cols = selections.into_iter().map(|s| s.abs_cols).collect();
         Self {
-            chain_anchor_cols,
+            unique_anchor_cols,
             pair_blocks,
         }
     }
@@ -607,25 +826,32 @@ impl InterChainPmiModel {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn unique_anchor_col_counts(&self) -> Vec<usize> {
+        self.unique_anchor_cols.iter().map(Vec::len).collect()
+    }
+
     #[expect(
         clippy::cast_precision_loss,
-        reason = "Anchor counts <= 16 and row counts <= 16,384 fit in f32"
+        reason = "Anchor counts <= 16 and row counts <= 32,768 fit in f32"
     )]
     fn build_chain_pair_block(
-        matrix: &[u8],
+        anchor_matrix: &[u8],
         n_rows: usize,
         stride: usize,
-        cols_left: &[usize],
-        cols_right: &[usize],
+        left: &UniqueAnchorSelection,
+        right: &UniqueAnchorSelection,
     ) -> ChainPairPmiBlock {
-        let n_l = cols_left.len();
-        let n_r = cols_right.len();
+        let n_l = left.rel_cols.len();
+        let n_r = right.rel_cols.len();
         let n_pairs = n_l * n_r;
         let mut pmi_lut = vec![0.0f32; n_pairs * 400];
         let mut raw_mi = vec![0.0f32; n_pairs];
 
-        for (i, &col_l) in cols_left.iter().enumerate() {
-            for (j, &col_r) in cols_right.iter().enumerate() {
+        for i in 0..n_l {
+            let col_l = left.compact_base + i;
+            for j in 0..n_r {
+                let col_r = right.compact_base + j;
                 let pair_idx = i * n_r + j;
                 let lut_base = pair_idx * 400;
                 let mut counts_l = [0u16; 20];
@@ -634,7 +860,7 @@ impl InterChainPmiModel {
                 let mut valid_n = 0u32;
 
                 for r in 0..n_rows {
-                    let row_slice = &matrix[r * stride..(r + 1) * stride];
+                    let row_slice = &anchor_matrix[r * stride..(r + 1) * stride];
                     let a = row_slice[col_l] as usize;
                     let b = row_slice[col_r] as usize;
                     if a < 20 && b < 20 {
@@ -673,15 +899,15 @@ impl InterChainPmiModel {
 
         let pair_weights = compute_leave_pair_out_apc_weights(&raw_mi, n_l, n_r);
         ChainPairPmiBlock {
-            cols_left: cols_left.to_vec(),
-            cols_right: cols_right.to_vec(),
+            cols_left: left.abs_cols.clone(),
+            cols_right: right.abs_cols.clone(),
             pmi_lut,
             pair_weights,
         }
     }
 
     pub(super) fn score_concatenated_row(&self, ref_cols: &[u8]) -> f32 {
-        let _ = &self.chain_anchor_cols;
+        let _ = &self.unique_anchor_cols;
         let mut total_score = 0.0f32;
         let mut total_weight = 0.0f32;
         for block in &self.pair_blocks {
@@ -773,47 +999,59 @@ pub(super) fn compute_leave_pair_out_apc_weights(
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Row count <= 16,384 fits in f32"
+    reason = "Row count <= 32,768 fits in f32"
 )]
-fn select_chain_anchor_columns(
-    matrix: &[u8],
-    n_rows: usize,
-    stride: usize,
+fn select_unique_chain_anchor_columns(
+    seed_slab: &PairedMsaSlab,
+    rep_chain_idx: usize,
     col_offset: usize,
     chain_len: usize,
-) -> Vec<usize> {
-    if chain_len == 0 || n_rows == 0 {
-        return Vec::new();
+    row_buf: &mut Vec<u8>,
+) -> (Vec<usize>, Vec<usize>) {
+    let n_rows = seed_slab.len();
+    if chain_len == 0 || n_rows == 0 || rep_chain_idx >= MAX_PAIRING_CHAINS {
+        return (Vec::new(), Vec::new());
     }
-    let mut scored_cols: Vec<(f32, usize)> = Vec::with_capacity(chain_len);
-    let inv_rows = 1.0 / (n_rows as f32);
+    let mut non_gap = vec![0u32; chain_len];
+    let mut aa_mask = vec![0u32; chain_len];
+    let mut present_rows = 0u32;
+    let bit = 1u32 << rep_chain_idx;
 
-    for rel_col in 0..chain_len {
-        let abs_col = col_offset + rel_col;
-        let mut counts = [0u16; 20];
-        let mut non_gap = 0u32;
-        for r in 0..n_rows {
-            let aa = matrix[r * stride + abs_col] as usize;
+    for r in 0..n_rows {
+        if (seed_slab.rows[r].present_chain_mask & bit) == 0 {
+            continue;
+        }
+        present_rows = present_rows.saturating_add(1);
+        extract_reference_column_residues(
+            seed_slab.row_chain_seq(r, rep_chain_idx),
+            chain_len,
+            row_buf,
+        );
+        for (rel_col, &aa) in row_buf.iter().enumerate().take(chain_len) {
             if aa < 20 {
-                counts[aa] = counts[aa].saturating_add(1);
-                non_gap += 1;
+                non_gap[rel_col] = non_gap[rel_col].saturating_add(1);
+                aa_mask[rel_col] |= 1u32 << aa;
             }
         }
-        let occ = (non_gap as f32) * inv_rows;
+    }
+    if present_rows == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let inv_present = 1.0 / (present_rows as f32);
+    let mut scored_cols: Vec<(f32, usize)> = Vec::with_capacity(chain_len);
+    for rel_col in 0..chain_len {
+        let occ = (non_gap[rel_col] as f32) * inv_present;
         if occ < 0.5 {
             continue;
         }
-        // Prefer high-occupancy columns with moderate sequence entropy (informative for co-evolution).
-        let mut distinct = 0u32;
-        for &c in &counts {
-            distinct += u32::from(c > 0);
-        }
+        let distinct = aa_mask[rel_col].count_ones();
         let diversity_bonus = if (2..=12).contains(&distinct) {
             1.0
         } else {
             0.5
         };
-        scored_cols.push((occ * diversity_bonus, abs_col));
+        scored_cols.push((occ * diversity_bonus, rel_col));
     }
 
     scored_cols.sort_by(|a, b| {
@@ -822,7 +1060,8 @@ fn select_chain_anchor_columns(
             .then_with(|| a.1.cmp(&b.1))
     });
     scored_cols.truncate(MAX_ANCHOR_COLS_PER_CHAIN);
-    let mut cols: Vec<usize> = scored_cols.into_iter().map(|(_, c)| c).collect();
-    cols.sort_unstable();
-    cols
+    let mut rel_cols: Vec<usize> = scored_cols.into_iter().map(|(_, c)| c).collect();
+    rel_cols.sort_unstable();
+    let abs_cols: Vec<usize> = rel_cols.iter().map(|&c| col_offset + c).collect();
+    (rel_cols, abs_cols)
 }

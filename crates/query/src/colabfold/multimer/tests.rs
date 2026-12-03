@@ -66,10 +66,10 @@ fn test_operon_proximity_cross_chain_seq_id_deduplication_across_three_chains() 
 
     assert_eq!(winning.species.len(), 1);
     let tuple = winning.tuple_slice(0);
-    assert_eq!(tuple[0].seq_id.get(), 10);
-    assert_eq!(tuple[1].seq_id.get(), 11);
+    assert_eq!(tuple[0].unwrap().seq_id.get(), 10);
+    assert_eq!(tuple[1].unwrap().seq_id.get(), 11);
     assert_eq!(
-        tuple[2].seq_id.get(),
+        tuple[2].unwrap().seq_id.get(),
         12,
         "Chain 2 must not reuse SeqId(11) already assigned to Chain 1"
     );
@@ -106,9 +106,9 @@ fn test_best_identity_ranks_purely_by_pct_id_then_reverse_dist_without_operon_bo
 
     assert_eq!(winning.species.len(), 1);
     let tuple = winning.tuple_slice(0);
-    assert_eq!(tuple[0].seq_id.get(), 1);
-    assert_eq!(tuple[1].seq_id.get(), 3);
-    assert_eq!(tuple[2].seq_id.get(), 4);
+    assert_eq!(tuple[0].unwrap().seq_id.get(), 1);
+    assert_eq!(tuple[1].unwrap().seq_id.get(), 3);
+    assert_eq!(tuple[2].unwrap().seq_id.get(), 4);
 }
 
 #[test]
@@ -139,10 +139,10 @@ fn test_multi_tuple_disjoint_operon_extraction_and_eukaryotic_fallback() {
     );
     assert_eq!(winning.species.len(), 2, "Must emit both disjoint operons");
     assert!(ambiguous.is_empty());
-    assert_eq!(winning.tuple_slice(0)[0].seq_id.get(), 10);
-    assert_eq!(winning.tuple_slice(0)[1].seq_id.get(), 11);
-    assert_eq!(winning.tuple_slice(1)[0].seq_id.get(), 20);
-    assert_eq!(winning.tuple_slice(1)[1].seq_id.get(), 21);
+    assert_eq!(winning.tuple_slice(0)[0].unwrap().seq_id.get(), 10);
+    assert_eq!(winning.tuple_slice(0)[1].unwrap().seq_id.get(), 11);
+    assert_eq!(winning.tuple_slice(1)[0].unwrap().seq_id.get(), 20);
+    assert_eq!(winning.tuple_slice(1)[1].unwrap().seq_id.get(), 21);
 
     // Eukaryotic species (NonProkaryoticForbidden) even with adjacent chromosomal ranks (100, 101)
     // must NEVER trigger operon extraction and must fall back cleanly to BestIdentity!
@@ -172,9 +172,9 @@ fn test_multi_tuple_disjoint_operon_extraction_and_eukaryotic_fallback() {
     );
     assert_eq!(ambiguous.species.len(), 1);
     let euk_primary = ambiguous.tuple_slice(0);
-    assert_eq!(euk_primary[0].seq_id.get(), 30);
+    assert_eq!(euk_primary[0].unwrap().seq_id.get(), 30);
     assert_eq!(
-        euk_primary[1].seq_id.get(),
+        euk_primary[1].unwrap().seq_id.get(),
         33,
         "Eukaryote fallback must choose highest-identity SeqId(33) (95%), not operon-adjacent SeqId(31) (89%)"
     );
@@ -210,18 +210,24 @@ fn test_inter_chain_pmi_model_favors_coevolving_paralog_pair() {
         seeds.buf.extend_from_slice(seq);
         let hdr_start = seeds.buf.len();
         seeds.buf.extend_from_slice(hdr.as_bytes());
-        seeds.member_seq_ids.push(SeqId::new(idx * 2).unwrap());
-        seeds.member_seq_ids.push(SeqId::new(idx * 2 + 1).unwrap());
+        seeds
+            .member_seq_ids
+            .push(Some(SeqId::new(idx * 2).unwrap()));
+        seeds
+            .member_seq_ids
+            .push(Some(SeqId::new(idx * 2 + 1).unwrap()));
         seeds.row_chain_seq_ends.extend_from_slice(&[4, 8]);
         seeds
-            .push_checked_span(
-                TaxId::new(100 + idx).unwrap(),
-                Percentage::new(85).unwrap(),
-                hdr_start,
-                hdr.len(),
+            .push_checked_span(super::super::PairedRowSpanInput {
+                tax_id: TaxId::new(100 + idx).unwrap(),
+                mean_pct_id: Percentage::new(85).unwrap(),
+                present_chains: 2,
+                present_chain_mask: 0b11,
+                header_start: hdr_start,
+                header_len: hdr.len(),
                 seq_start,
-                seq.len(),
-            )
+                seq_len: seq.len(),
+            })
             .unwrap();
     }
 
@@ -328,6 +334,7 @@ fn test_best_identity_lazy_tie_break_and_operon_count_parity() -> anyhow::Result
             header_format: MsaHeaderFormat::AccessionOnly,
             pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassForced,
         },
+        super::super::PairedMsaSynthesisOptions::default(),
     )?;
     assert_eq!(paired_best.slab.len(), 1);
     let hdr = paired_best.slab.row_header(0);
@@ -495,8 +502,12 @@ fn test_operon_m3_chain_order_invariance_strategy_delta_and_bridged_component_re
         );
         assert_eq!(winning.species.len(), 1, "perm {perm:?} must find operon");
         assert!(ambiguous.is_empty());
-        let tup = winning.tuple_slice(0);
-        assert!(is_tuple_operon_proximal(tup, 10));
+        let tup: Vec<ChainTaxCandidate> = winning
+            .tuple_slice(0)
+            .iter()
+            .map(|c| c.expect("present"))
+            .collect();
+        assert!(is_tuple_operon_proximal(&tup, 10));
         for slot in 0..3 {
             assert_eq!(
                 tup[slot].seq_id.get(),
@@ -539,10 +550,12 @@ fn test_operon_bridged_component_rejection_and_cross_namespace_guard() {
     );
     assert_eq!(br_ambiguous.species.len(), 1);
     for t_idx in br_ambiguous.tuple_range(0) {
-        assert!(!is_tuple_operon_proximal(
-            br_ambiguous.tuple_slice(t_idx),
-            10
-        ));
+        let dense: Vec<ChainTaxCandidate> = br_ambiguous
+            .tuple_slice(t_idx)
+            .iter()
+            .map(|c| c.expect("present"))
+            .collect();
+        assert!(!is_tuple_operon_proximal(&dense, 10));
     }
 
     // Cross-namespace non-collision in is_tuple_operon_proximal
@@ -589,6 +602,47 @@ fn test_operon_bridged_component_rejection_and_cross_namespace_guard() {
     }
 }
 
+fn push_test_paired_seed_row(
+    slab: &mut PairedMsaSlab,
+    tax_id: u32,
+    header: &str,
+    chain_seqs: &[&[u8]],
+    present_mask: u32,
+    base_seq_id: u32,
+) {
+    let seq_start = slab.buf.len();
+    let mut cum_len = 0u32;
+    let mut present_chains = 0u8;
+    for (ci, seq) in chain_seqs.iter().enumerate() {
+        slab.buf.extend_from_slice(seq);
+        cum_len += u32::try_from(seq.len()).expect("seq len");
+        slab.row_chain_seq_ends.push(cum_len);
+        let is_present = (present_mask & (1u32 << ci)) != 0;
+        if is_present {
+            present_chains += 1;
+            slab.member_seq_ids.push(Some(
+                SeqId::new(base_seq_id + u32::try_from(ci).expect("ci")).expect("sid"),
+            ));
+        } else {
+            slab.member_seq_ids.push(None);
+        }
+    }
+    let seq_len = slab.buf.len() - seq_start;
+    let hdr_start = slab.buf.len();
+    slab.buf.extend_from_slice(header.as_bytes());
+    slab.push_checked_span(super::super::PairedRowSpanInput {
+        tax_id: TaxId::new(tax_id).expect("tax_id"),
+        mean_pct_id: Percentage::new(85).expect("pct"),
+        present_chains,
+        present_chain_mask: present_mask,
+        header_start: hdr_start,
+        header_len: header.len(),
+        seq_start,
+        seq_len,
+    })
+    .expect("push_checked_span");
+}
+
 #[test]
 fn test_inter_chain_pmi_zero_floor_rank1_cancellation_and_heterotrimer_0_2_interface() {
     // 1. Leave-pair-out rectangular APC unit verification:
@@ -605,14 +659,11 @@ fn test_inter_chain_pmi_zero_floor_rank1_cancellation_and_heterotrimer_0_2_inter
     // (b) Rank-1 phylogenetic background M[i, j] = u[i] * v[j] cancels to exact 0.0 everywhere
     let u = [0.2f32, 0.5, 0.3, 0.7];
     let v = [0.4f32, 0.6, 0.1, 0.9];
-    let mut rank1 = Vec::with_capacity(16);
-    for &ui in &u {
-        for &vj in &v {
-            rank1.push(ui * vj);
-        }
-    }
-    let w_rank1 = compute_leave_pair_out_apc_weights(&rank1, 4, 4);
-    for &w in &w_rank1 {
+    let rank1: Vec<f32> = u
+        .iter()
+        .flat_map(|&ui| v.iter().map(move |&vj| ui * vj))
+        .collect();
+    for &w in &compute_leave_pair_out_apc_weights(&rank1, 4, 4) {
         assert!(
             w <= 1e-6,
             "Rank-1 phylogenetic background must cancel to 0.0, got {w}"
@@ -621,8 +672,6 @@ fn test_inter_chain_pmi_zero_floor_rank1_cancellation_and_heterotrimer_0_2_inter
 
     // 2. Heterotrimer (Chain 0, Chain 1, Chain 2) where ONLY Chain 0 col 1 <-> Chain 2 col 0 co-evolves
     //    strictly as (K, D) or (E, R), while Chain 1 is completely invariant (`AAAA`).
-    //    Adjacent-only (0,1)+(1,2) had zero signal; all-pairs (0,1)+(1,2)+(0,2) must score matched > mismatched
-    //    with exact 0.0 weight on every non-contact background pair!
     let q0 = [Residue::M, Residue::K, Residue::V, Residue::L];
     let q1 = [Residue::A, Residue::A, Residue::A, Residue::A];
     let q2 = [Residue::D, Residue::G, Residue::S, Residue::Y];
@@ -645,51 +694,39 @@ fn test_inter_chain_pmi_zero_floor_rank1_cancellation_and_heterotrimer_0_2_inter
     ];
     let mut seeds = PairedMsaSlab::with_num_chains(3);
     for idx in 0..8u32 {
-        let seq: &[u8] = if idx % 2 == 0 {
-            b"MKVLAAAADGSY"
+        let parts: [&[u8]; 3] = if idx % 2 == 0 {
+            [b"MKVL", b"AAAA", b"DGSY"]
         } else {
-            b"MEVLAAAARGSY"
+            [b"MEVL", b"AAAA", b"RGSY"]
         };
-        let hdr = format!("t{idx}");
-        let seq_start = seeds.buf.len();
-        seeds.buf.extend_from_slice(seq);
-        let hdr_start = seeds.buf.len();
-        seeds.buf.extend_from_slice(hdr.as_bytes());
-        seeds.member_seq_ids.push(SeqId::new(idx * 3).unwrap());
-        seeds.member_seq_ids.push(SeqId::new(idx * 3 + 1).unwrap());
-        seeds.member_seq_ids.push(SeqId::new(idx * 3 + 2).unwrap());
-        seeds.row_chain_seq_ends.extend_from_slice(&[4, 8, 12]);
-        seeds
-            .push_checked_span(
-                TaxId::new(200 + idx).unwrap(),
-                Percentage::new(85).unwrap(),
-                hdr_start,
-                hdr.len(),
-                seq_start,
-                seq.len(),
-            )
-            .unwrap();
+        push_test_paired_seed_row(
+            &mut seeds,
+            200 + idx,
+            &format!("t{idx}"),
+            &parts,
+            0b111,
+            idx * 3,
+        );
     }
 
     let model = InterChainPmiModel::from_seed_slab(&chains, &seeds);
     let block_weights = model.pair_block_weights();
-    assert_eq!(
-        block_weights.len(),
-        3,
-        "Heterotrimer must build all 3 unordered chain pairs (0,1), (1,2), (0,2)"
-    );
-    // Blocks (0,1) and (1,2) have invariant Chain 1 -> all exact 0.0 weights
-    for &w in block_weights[0].iter().chain(block_weights[1].iter()) {
-        assert_eq!(
-            w, 0.0,
-            "Invariant non-contact chain pairs must have exact 0.0 weight"
-        );
-    }
-    // Block (0,2) has exactly 1 positive co-evolving contact and 15 exact 0.0 background pairs
-    let pos_count = block_weights[2].iter().filter(|&&w| w > 0.5).count();
-    let zero_count = block_weights[2].iter().filter(|&&w| w == 0.0).count();
-    assert_eq!(pos_count, 1);
-    assert_eq!(zero_count, 15);
+    assert_eq!(block_weights.len(), 3);
+    // Across the 3 canonical unordered pairs {(AAAA,DGSY), (AAAA,MKVL), (DGSY,MKVL)},
+    // the 2 pairs touching invariant Chain 1 must be exact 0.0 everywhere, and the 1 active
+    // co-evolving pair (MKVL <-> DGSY) must have exactly 1 positive contact and 15 exact 0.0 pairs.
+    let zero_blocks = block_weights
+        .iter()
+        .filter(|blk| blk.iter().all(|&w| w == 0.0))
+        .count();
+    let active_blocks: Vec<&&[f32]> = block_weights
+        .iter()
+        .filter(|blk| blk.iter().any(|&w| w > 0.5))
+        .collect();
+    assert_eq!(zero_blocks, 2);
+    assert_eq!(active_blocks.len(), 1);
+    assert_eq!(active_blocks[0].iter().filter(|&&w| w > 0.5).count(), 1);
+    assert_eq!(active_blocks[0].iter().filter(|&&w| w == 0.0).count(), 15);
 
     let mut cols_matched = Vec::new();
     let mut cols_mismatched = Vec::new();
@@ -697,10 +734,7 @@ fn test_inter_chain_pmi_zero_floor_rank1_cancellation_and_heterotrimer_0_2_inter
     extract_reference_column_residues(b"MEVLAAAADGSY", 12, &mut cols_mismatched);
     let s_match = model.score_concatenated_row(&cols_matched);
     let s_mismatch = model.score_concatenated_row(&cols_mismatched);
-    assert!(
-        s_match > s_mismatch,
-        "Heterotrimer 0<->2 co-evolving pair ({s_match}) must outscore anti-correlated pair ({s_mismatch})"
-    );
+    assert!(s_match > s_mismatch, "{s_match} <= {s_mismatch}");
 }
 
 const CLADE_PURITY_BASE_NODES: &str = "\
@@ -1043,7 +1077,7 @@ fn test_clade_purity_layer2_discordance_and_prokaryotic_database_skew_safety() {
     let disc_gfp =
         CrossChainDiscordanceMatrix::from_profiles(&[gfp_prof.clone(), lysc_prof.clone()]);
     assert!(disc_gfp.any_discordant());
-    assert_ne!(disc_gfp.partner_mask(0) & (1u16 << 1), 0);
+    assert_ne!(disc_gfp.partner_mask(0) & (1u32 << 1), 0);
     assert!(
         !gfp_prof.classify_anchor_layer2(chord_anchor).is_permitted(),
         "8 transgenic Chordata species (1.6% <= 16) in Cnidaria GFP must be rejected by Layer 2"
@@ -1194,5 +1228,311 @@ fn test_crit07_prokaryotic_taxonomy_gate_end_to_end_with_pvtax() -> anyhow::Resu
             "ONLY prokaryotic chromosomal NP_ pair (E. coli 562) may count as operon under {strategy:?}; WP_ and Eukaryota must be excluded"
         );
     }
+    Ok(())
+}
+
+fn build_synthetic_multimer_vault(
+    dir: &std::path::Path,
+    name: &str,
+    stockholm: &str,
+) -> anyhow::Result<VaultReader<pvault_storage::backend::LocalMmapStorage>> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let vault_path = dir.join(name);
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(stockholm.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    VaultReader::open(LocalMmapStorage::open(&vault_path)?)
+}
+
+fn make_test_paired_query<'a>(chains: &'a [ChainQuery<'a>]) -> PairedMsaQuery<'a> {
+    PairedMsaQuery {
+        chains,
+        min_centroid_pct_id: Percentage::new(20).expect("pct"),
+        max_clusters_per_chain: std::num::NonZeroU16::new(8).expect("8"),
+        max_paired_rows: NonZeroU32::new(64).expect("64"),
+        strategy: ParalogPairingStrategy::BestIdentity,
+        header_format: MsaHeaderFormat::Accession,
+        pass_mode: pvault_core::search::HomologSearchPassMode::default(),
+    }
+}
+
+fn make_chain_queries<'a>(seqs: &[&'a [Residue]]) -> Vec<ChainQuery<'a>> {
+    seqs.iter()
+        .enumerate()
+        .map(|(idx, residues)| ChainQuery {
+            chain_id: u16::try_from(idx).expect("idx"),
+            header: "101",
+            residues,
+        })
+        .collect()
+}
+
+fn greedy_filtered_opts() -> crate::colabfold::PairedMsaSynthesisOptions {
+    crate::colabfold::PairedMsaSynthesisOptions {
+        pair_coverage: crate::colabfold::MultimerPairCoverage::Greedy,
+        filter_mode: crate::colabfold::ColabFoldFilterMode::Filtered,
+    }
+}
+
+#[test]
+fn pairgreedy_3chain_subset_ranking_gap_fill_and_2chain_parity() -> anyhow::Result<()> {
+    use crate::colabfold::{ColabFoldA3mWireFormat, PairedMsaSynthesisOptions, VaultColabFoldExt};
+
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRR";
+    let seq_c = "MGSSHHHHHHENLYFQGADEGKLNQRSTVWYGCAADEGKLNQRSTVYGCA";
+    // S1(101): A,B,C | S2(102): A,B | S3(103): A,C | S4(104): B,C | S5(105): A only
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FamA\n\
+         #=GS A_101 DE TaxID=101\nA_101 {seq_a}\n#=GS A_102 DE TaxID=102\nA_102 {seq_a}\n\
+         #=GS A_103 DE TaxID=103\nA_103 {seq_a}\n#=GS A_105 DE TaxID=105\nA_105 {seq_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamB\n\
+         #=GS B_101 DE TaxID=101\nB_101 {seq_b}\n#=GS B_102 DE TaxID=102\nB_102 {seq_b}\n\
+         #=GS B_104 DE TaxID=104\nB_104 {seq_b}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamC\n\
+         #=GS C_101 DE TaxID=101\nC_101 {seq_c}\n#=GS C_103 DE TaxID=103\nC_103 {seq_c}\n\
+         #=GS C_104 DE TaxID=104\nC_104 {seq_c}\n//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let reader = build_synthetic_multimer_vault(tmp.path(), "greedy3.pvault", &sto)?;
+    let qa: Vec<Residue> = seq_a.bytes().filter_map(Residue::from_ascii).collect();
+    let qb: Vec<Residue> = seq_b.bytes().filter_map(Residue::from_ascii).collect();
+    let qc: Vec<Residue> = seq_c.bytes().filter_map(Residue::from_ascii).collect();
+    let c3 = make_chain_queries(&[&qa, &qb, &qc]);
+    let q3 = make_test_paired_query(&c3);
+
+    let comp =
+        reader.synthesize_paired_msa_with_options(&q3, PairedMsaSynthesisOptions::default())?;
+    assert_eq!(comp.slab.len(), 1);
+    assert_eq!(comp.slab.rows[0].tax_id.get(), 101);
+    assert_eq!(comp.slab.rows[0].present_chains, 3);
+    assert!(comp.slab.is_complete_row(0));
+
+    let greedy = reader.synthesize_paired_msa_with_options(&q3, greedy_filtered_opts())?;
+    let taxa: Vec<(u32, u8)> = greedy
+        .slab
+        .rows
+        .iter()
+        .map(|r| (r.tax_id.get(), r.present_chains))
+        .collect();
+    assert_eq!(taxa.len(), 4, "S5 (single chain) must be excluded");
+    assert_eq!(taxa[0], (101, 3));
+    assert!(taxa[1..].iter().all(|&(_, p)| p == 2));
+    let sub_taxa: std::collections::BTreeSet<u32> = taxa[1..].iter().map(|&(t, _)| t).collect();
+    assert_eq!(sub_taxa, std::collections::BTreeSet::from([102, 103, 104]));
+
+    for row_idx in 1..greedy.slab.len() {
+        assert!(!greedy.slab.is_complete_row(row_idx));
+        let ids = greedy.slab.row_member_seq_ids(row_idx);
+        assert_eq!(ids.iter().filter(|id| id.is_none()).count(), 1);
+        assert!(greedy.slab.row_header(row_idx).contains("dummy"));
+        let missing_ci = ids.iter().position(Option::is_none).expect("missing chain");
+        let missing_slice = &greedy.slab.row_seq(row_idx)[missing_ci * 50..(missing_ci + 1) * 50];
+        assert!(missing_slice.iter().all(|&b| b == b'-'));
+    }
+
+    let q2 = make_test_paired_query(&c3[..2]);
+    let g2 = reader.synthesize_paired_msa_with_options(&q2, greedy_filtered_opts())?;
+    let c2 =
+        reader.synthesize_paired_msa_with_options(&q2, PairedMsaSynthesisOptions::default())?;
+    for fmt in [
+        ColabFoldA3mWireFormat::StandaloneCardinalityA3m,
+        ColabFoldA3mWireFormat::ColabFoldTarNulSections,
+    ] {
+        assert_eq!(g2.to_wire_bytes(fmt), c2.to_wire_bytes(fmt));
+    }
+    Ok(())
+}
+
+#[test]
+fn homodimer_and_heterotrimer_self_pairing_and_permutation_invariance() -> anyhow::Result<()> {
+    use crate::colabfold::{PairedMsaSynthesisOptions, VaultColabFoldExt};
+
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRR";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FamA\n\
+         #=GS A_201 DE TaxID=201\nA_201 {seq_a}\n#=GS A_202 DE TaxID=202\nA_202 {seq_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamB\n#=GS B_201 DE TaxID=201\nB_201 {seq_b}\n//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let reader = build_synthetic_multimer_vault(tmp.path(), "homo_hetero.pvault", &sto)?;
+    let qa: Vec<Residue> = seq_a.bytes().filter_map(Residue::from_ascii).collect();
+    let qb: Vec<Residue> = seq_b.bytes().filter_map(Residue::from_ascii).collect();
+
+    let aa = make_chain_queries(&[&qa, &qa]);
+    let aa_res = reader.synthesize_paired_msa_with_options(
+        &make_test_paired_query(&aa),
+        PairedMsaSynthesisOptions::default(),
+    )?;
+    assert_eq!(aa_res.slab.len(), 2);
+    for row_idx in 0..aa_res.slab.len() {
+        let ids = aa_res.slab.row_member_seq_ids(row_idx);
+        assert!(ids[0].is_some() && ids[0] == ids[1]);
+    }
+
+    let aab = make_chain_queries(&[&qa, &qa, &qb]);
+    let baa = make_chain_queries(&[&qb, &qa, &qa]);
+    let res_aab = reader.synthesize_paired_msa_with_options(
+        &make_test_paired_query(&aab),
+        greedy_filtered_opts(),
+    )?;
+    let res_baa = reader.synthesize_paired_msa_with_options(
+        &make_test_paired_query(&baa),
+        greedy_filtered_opts(),
+    )?;
+    let taxa = |res: &super::super::SynthesizedPairedMsa| -> Vec<(u32, u8)> {
+        res.slab
+            .rows
+            .iter()
+            .map(|r| (r.tax_id.get(), r.present_chains))
+            .collect()
+    };
+    assert_eq!(taxa(&res_aab), vec![(201, 3), (202, 2)]);
+    assert_eq!(taxa(&res_baa), vec![(201, 3), (202, 2)]);
+    let ids_aab0 = res_aab.slab.row_member_seq_ids(0);
+    assert_eq!(ids_aab0[0], ids_aab0[1]);
+    assert_ne!(ids_aab0[0], ids_aab0[2]);
+    let ids_baa1 = res_baa.slab.row_member_seq_ids(1);
+    assert!(ids_baa1[0].is_none() && ids_baa1[1].is_some() && ids_baa1[1] == ids_baa1[2]);
+    Ok(())
+}
+
+#[test]
+fn inter_chain_pmi_unique_pair_dedup_and_sparse_greedy_anchors() {
+    let qa = [Residue::M, Residue::K, Residue::V, Residue::L];
+    let qb = [Residue::A, Residue::C, Residue::D, Residue::E];
+    let qc = [Residue::F, Residue::G, Residue::H, Residue::I];
+    let chains_fwd = make_chain_queries(&[&qa, &qa, &qb, &qc]);
+    let mut seeds_fwd = PairedMsaSlab::with_num_chains(4);
+    for i in 0..10u32 {
+        let a_seq: &[u8] = if i % 2 == 0 { b"MKVL" } else { b"MEVL" };
+        let b_seq: &[u8] = if i % 2 == 0 { b"ACDE" } else { b"ACKE" };
+        let (c_seq, mask): (&[u8], u32) = if i < 7 {
+            (b"----", 0b0111)
+        } else if i % 2 == 0 {
+            (b"FGHI", 0b1111)
+        } else {
+            (b"FGRI", 0b1111)
+        };
+        push_test_paired_seed_row(
+            &mut seeds_fwd,
+            300 + i,
+            &format!("r{i}"),
+            &[a_seq, a_seq, b_seq, c_seq],
+            mask,
+            i * 4,
+        );
+    }
+    let model_fwd = InterChainPmiModel::from_seed_slab(&chains_fwd, &seeds_fwd);
+    assert_eq!(model_fwd.pair_block_weights().len(), 3);
+    assert!(
+        model_fwd.unique_anchor_col_counts()[2] > 0,
+        "Chain C omitted in 70% of pairgreedy rows must still select valid anchor columns over present_rows"
+    );
+}
+
+#[test]
+fn inter_chain_pmi_10chain_permutation_invariance() {
+    let seqs10: Vec<[Residue; 4]> = (0..10usize)
+        .map(|i| {
+            [
+                Residue::ALL[i],
+                Residue::ALL[i + 1],
+                Residue::ALL[i + 2],
+                Residue::ALL[i + 3],
+            ]
+        })
+        .collect();
+    let make_10_model = |rev: bool| -> Vec<Vec<f32>> {
+        let order: Vec<usize> = if rev {
+            (0..10).rev().collect()
+        } else {
+            (0..10).collect()
+        };
+        let slices: Vec<&[Residue]> = order.iter().map(|&si| &seqs10[si][..]).collect();
+        let cq = make_chain_queries(&slices);
+        let mut slab = PairedMsaSlab::with_num_chains(10);
+        for row in 0..6u32 {
+            let owned: Vec<[u8; 4]> = order
+                .iter()
+                .map(|&si| {
+                    let mut b = [0u8; 4];
+                    for k in 0..4 {
+                        let r = seqs10[si][k];
+                        let pick = if k == 0 && row % 2 == 1 {
+                            Residue::ALL[(r.as_usize() + 5) % 20]
+                        } else {
+                            r
+                        };
+                        b[k] = pick.to_ascii_lower().to_ascii_uppercase();
+                    }
+                    b
+                })
+                .collect();
+            let refs: Vec<&[u8]> = owned.iter().map(|a| &a[..]).collect();
+            push_test_paired_seed_row(
+                &mut slab,
+                400 + row,
+                &format!("x{row}"),
+                &refs,
+                (1u32 << 10) - 1,
+                row * 10,
+            );
+        }
+        InterChainPmiModel::from_seed_slab(&cq, &slab)
+            .pair_block_weights()
+            .into_iter()
+            .map(<[f32]>::to_vec)
+            .collect()
+    };
+    let w_fwd = make_10_model(false);
+    let w_rev = make_10_model(true);
+    assert_eq!(w_fwd.len(), 28);
+    assert_eq!(w_fwd, w_rev);
+}
+
+#[test]
+fn clade_discordance_and_pairing_32_chain_bitmask_boundary() -> anyhow::Result<()> {
+    use super::clade_purity::{ChainTaxonCladeProfile, CrossChainDiscordanceMatrix};
+    use crate::colabfold::{
+        ColabFoldFilterMode, MultimerPairCoverage, PairedMsaSynthesisOptions, VaultColabFoldExt,
+    };
+
+    let profiles = vec![ChainTaxonCladeProfile::default(); 32];
+    let dm = CrossChainDiscordanceMatrix::from_profiles(&profiles);
+    assert_eq!(dm.partner_mask(0), 0);
+    assert_eq!(dm.partner_mask(31), 0);
+
+    // 32-chain homomer end-to-end intersection exercises bit 31 without shift overflow.
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let sto =
+        format!("# STOCKHOLM 1.0\n#=GF ID Homo32\n#=GS H_562 DE TaxID=562\nH_562 {seq_a}\n//\n");
+    let tmp = tempfile::tempdir()?;
+    let reader = build_synthetic_multimer_vault(tmp.path(), "homo32.pvault", &sto)?;
+    let qa: Vec<Residue> = seq_a.bytes().filter_map(Residue::from_ascii).collect();
+    let chains: Vec<ChainQuery<'_>> = (0..32u16)
+        .map(|ci| ChainQuery {
+            chain_id: ci,
+            header: "101",
+            residues: &qa,
+        })
+        .collect();
+    let res = reader.synthesize_paired_msa_with_options(
+        &make_test_paired_query(&chains),
+        PairedMsaSynthesisOptions {
+            pair_coverage: MultimerPairCoverage::Greedy,
+            filter_mode: ColabFoldFilterMode::Filtered,
+        },
+    )?;
+    assert_eq!(res.slab.len(), 1);
+    assert_eq!(res.slab.rows[0].present_chains, 32);
+    assert_eq!(res.slab.rows[0].present_chain_mask, u32::MAX);
+    assert!(res.slab.is_complete_row(0));
     Ok(())
 }

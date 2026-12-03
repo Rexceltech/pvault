@@ -60,17 +60,20 @@ pub(crate) use projection::{
     front_load_diverse_projected_indices, realign_projected_member_if_beneficial,
 };
 
-/// Maximum total residues allowed across all chains in a single `ColabFold` request (`4,096`).
-pub const MAX_COLABFOLD_QUERY_RESIDUES: usize = 4_096;
+/// Maximum total residues allowed across all chains in a single `ColabFold` request (`16,384`).
+pub const MAX_COLABFOLD_QUERY_RESIDUES: usize = 16_384;
 
-/// Maximum number of polypeptide chains in a multimer `.a3m` synthesis request (`8`).
-pub const MAX_COLABFOLD_CHAINS: usize = 8;
+/// Maximum number of polypeptide chains in a multimer `.a3m` synthesis request (`32`).
+pub const MAX_COLABFOLD_CHAINS: usize = 32;
 
-/// Maximum number of polypeptide chains supported in fast pre-flight taxonomic/operon species pairing (`16`).
-pub const MAX_PAIRING_CHAINS: usize = 16;
+/// Maximum number of polypeptide chains supported in fast pre-flight taxonomic/operon species pairing (`32`).
+pub const MAX_PAIRING_CHAINS: usize = 32;
 
-/// Hard ceiling on decoded MSA rows returned by a single `ColabFold` synthesis call (`16,384`).
+/// Hard ceiling on decoded MSA rows returned by a single filtered `ColabFold` synthesis call (`16,384`).
 pub const MAX_COLABFOLD_MSA_ROWS: u32 = 16_384;
+
+/// Bounded safety ceiling on decoded MSA rows returned under `ColabFoldFilterMode::NoFilter` (`32,768`).
+pub const MAX_COLABFOLD_NOFILTER_MSA_ROWS: u32 = 32_768;
 
 /// Default top-$K$ homologous clusters merged per chain (`2,048`, retaining 100% of Pass 1 + Pass 2 aligned clusters).
 pub const DEFAULT_MAX_CLUSTERS: NonZeroU16 = match NonZeroU16::new(2_048) {
@@ -91,7 +94,7 @@ pub const DEFAULT_MAX_TOTAL_SEQS: NonZeroU32 = match NonZeroU32::new(10_000) {
 };
 
 /// Closed sum type governing `api.colabfold.com` execution mode.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColabFoldSearchMode {
     /// Synthesizes unpaired per-chain MSA (`uniref.a3m`) only.
@@ -104,24 +107,54 @@ pub enum ColabFoldSearchMode {
 }
 
 impl ColabFoldSearchMode {
-    /// Parses a `colabfold_batch` / `MMseqs2` wire `mode` parameter (`"all"`, `"env"`, `"unpaired"`,
-    /// `"paired"`, `"unpaired+paired"`, etc.) into a strongly-typed [`ColabFoldSearchMode`].
+    /// Parses a `colabfold_batch` / `MMseqs2` wire `mode` parameter into a strongly-typed
+    /// [`ColabFoldSearchMode`] via the canonical [`ColabFoldWireMode`] SSOT (`INV-CF-WIRE-MODE-SSOT-1`).
     #[must_use]
     pub fn from_wire_mode(raw: &str, num_chains: usize) -> Self {
-        let lower = raw.trim().to_ascii_lowercase();
-        let has_unpaired = lower.contains("unpaired");
-        let without_unpaired = lower.replace("unpaired", "");
-        let has_paired = without_unpaired.contains("paired") || without_unpaired.contains("pair");
-        let has_all_or_full = lower.contains("all") || lower.contains("full");
+        ColabFoldWireMode::resolve_lossy(raw, num_chains).search_mode
+    }
+}
 
-        if has_unpaired && has_paired {
-            Self::UnpairedAndPaired
-        } else if has_paired && !has_unpaired && !lower.contains("env") && !has_all_or_full {
-            Self::PairedOnly
-        } else if num_chains >= 2 && (has_all_or_full || has_paired) {
-            Self::UnpairedAndPaired
-        } else {
-            Self::UnpairedOnly
+/// Closed sum type governing multimer species-pairing chain coverage (`pairgreedy` vs `paircomplete`,
+/// `size_of::<Option<MultimerPairCoverage>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultimerPairCoverage {
+    /// Emits species rows covering `>= 2` chains (inserting gap characters for missing subunits),
+    /// prioritizing higher chain coverage before intra-tier score/operon ranking (`pairgreedy`).
+    #[default]
+    Greedy = 1,
+    /// Emits only species rows where every query chain has an ortholog (`paircomplete`).
+    Complete = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<MultimerPairCoverage>>() == 1);
+
+/// Closed sum type governing whether MSA diversity/stratification filtering is applied
+/// (`size_of::<Option<ColabFoldFilterMode>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColabFoldFilterMode {
+    /// Applies standard coverage, exact/near-duplicate pruning, identity-bin stratification,
+    /// and Tier-1 diversity front-loading up to [`MAX_COLABFOLD_MSA_ROWS`].
+    #[default]
+    Filtered = 1,
+    /// Bypasses diversity/stratification pruning up to [`MAX_COLABFOLD_NOFILTER_MSA_ROWS`] (`32,768`).
+    NoFilter = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ColabFoldFilterMode>>() == 1);
+
+impl ColabFoldFilterMode {
+    /// Returns the bounded maximum MSA row ceiling permitted under this filter mode.
+    #[inline]
+    #[must_use]
+    pub const fn max_msa_rows(self) -> u32 {
+        match self {
+            Self::Filtered => MAX_COLABFOLD_MSA_ROWS,
+            Self::NoFilter => MAX_COLABFOLD_NOFILTER_MSA_ROWS,
         }
     }
 }
@@ -159,7 +192,7 @@ pub enum ColabFoldA3mWireFormat {
 const _: () = assert!(core::mem::size_of::<Option<ColabFoldA3mWireFormat>>() == 1);
 
 /// Closed sum type governing whether environmental metagenomic databases (`bfd.mgnify30.metaeuk30.smag30.a3m`)
-/// are synthesized in parallel alongside `uniref.a3m` (`size_of::<Option<ColabFoldEnvMode>>() == 1`).
+/// are requested on wire alongside `uniref.a3m` (`size_of::<Option<ColabFoldEnvMode>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,30 +200,297 @@ pub enum ColabFoldEnvMode {
     /// Synthesizes primary `uniref.a3m` (and optional `pair.a3m`) only.
     #[default]
     PrimaryOnly = 1,
-    /// Synthesizes environmental metagenomic `bfd.mgnify30.metaeuk30.smag30.a3m` in parallel with `uniref.a3m`.
+    /// Requests `bfd.mgnify30.metaeuk30.smag30.a3m` alongside `uniref.a3m` (emits a query-only
+    /// NUL-framed stub when no environmental companion vault is attached; `INV-CF-ENV-STUB-TAR-NUL-2`).
     IncludeEnvDb = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ColabFoldEnvMode>>() == 1);
 
 impl ColabFoldEnvMode {
-    /// Resolves whether environmental MSA synthesis should run for a wire `mode` string when `has_env_vault` is true.
+    /// Resolves wire environmental MSA intent from a canonical `api.colabfold.com` `mode` string
+    /// via [`ColabFoldWireMode`] (`INV-CF-WIRE-MODE-SSOT-1`), independently of vault attachment.
     #[must_use]
-    pub fn from_wire_mode(raw: &str, has_env_vault: bool) -> Self {
-        if !has_env_vault {
-            return Self::PrimaryOnly;
+    pub fn from_wire_mode(raw: &str) -> Self {
+        ColabFoldWireMode::resolve_lossy(raw, 1).env_mode
+    }
+}
+
+/// Canonical `api.colabfold.com` wire `mode` token sum type (`INV-CF-WIRE-MODE-SSOT-1`,
+/// `size_of::<Option<ColabFoldWireMode>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColabFoldWireMode {
+    All = 1,
+    Env = 2,
+    NoFilter = 3,
+    EnvNoFilter = 4,
+    PairGreedy = 5,
+    PairComplete = 6,
+    PairGreedyEnv = 7,
+    PairCompleteEnv = 8,
+    Unpaired = 9,
+    Paired = 10,
+    UnpairedAndPaired = 11,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ColabFoldWireMode>>() == 1);
+
+/// Resolved execution modes derived from a canonical [`ColabFoldWireMode`] (`INV-CF-WIRE-MODE-SSOT-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ResolvedColabFoldWireMode {
+    pub wire_mode: ColabFoldWireMode,
+    pub search_mode: ColabFoldSearchMode,
+    pub env_mode: ColabFoldEnvMode,
+    pub filter_mode: ColabFoldFilterMode,
+    pub pair_coverage: MultimerPairCoverage,
+}
+
+impl ColabFoldWireMode {
+    /// Strictly parses an `api.colabfold.com` wire `mode` string (case-insensitive, trimmed,
+    /// collapsing internal ASCII whitespace runs so URL-decoded `"unpaired paired"` matches
+    /// `"unpaired+paired"`). Returns `None` for empty or unrecognized mode tokens.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
         }
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower.is_empty()
-            || lower.contains("env")
-            || lower.contains("all")
-            || lower == "unpaired"
-            || lower == "unpaired+paired"
-        {
-            Self::IncludeEnvDb
-        } else {
-            Self::PrimaryOnly
+        let mut normalized = String::with_capacity(trimmed.len());
+        let mut prev_ws = false;
+        for ch in trimmed.chars() {
+            if ch.is_ascii_whitespace() {
+                if !prev_ws {
+                    normalized.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                normalized.push(ch.to_ascii_lowercase());
+                prev_ws = false;
+            }
         }
+        match normalized.as_str() {
+            "all" => Some(Self::All),
+            "env" => Some(Self::Env),
+            "nofilter" => Some(Self::NoFilter),
+            "env-nofilter" | "nofilter-env" => Some(Self::EnvNoFilter),
+            "pairgreedy" | "pair-greedy" => Some(Self::PairGreedy),
+            "paircomplete" | "pair-complete" => Some(Self::PairComplete),
+            "pairgreedy-env" | "env-pairgreedy" => Some(Self::PairGreedyEnv),
+            "paircomplete-env" | "env-paircomplete" => Some(Self::PairCompleteEnv),
+            "unpaired" => Some(Self::Unpaired),
+            "paired" => Some(Self::Paired),
+            "unpaired+paired" | "unpaired paired" | "paired+unpaired" | "paired unpaired" => {
+                Some(Self::UnpairedAndPaired)
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves this [`ColabFoldWireMode`] into strongly-typed synthesis knobs for `num_chains`.
+    #[inline]
+    #[must_use]
+    pub const fn resolve(self, num_chains: usize) -> ResolvedColabFoldWireMode {
+        let (search_mode, env_mode, filter_mode, pair_coverage) = match self {
+            Self::All | Self::Unpaired => (
+                ColabFoldSearchMode::UnpairedOnly,
+                ColabFoldEnvMode::PrimaryOnly,
+                ColabFoldFilterMode::Filtered,
+                MultimerPairCoverage::Greedy,
+            ),
+            Self::Env => (
+                ColabFoldSearchMode::UnpairedOnly,
+                ColabFoldEnvMode::IncludeEnvDb,
+                ColabFoldFilterMode::Filtered,
+                MultimerPairCoverage::Greedy,
+            ),
+            Self::NoFilter => (
+                ColabFoldSearchMode::UnpairedOnly,
+                ColabFoldEnvMode::PrimaryOnly,
+                ColabFoldFilterMode::NoFilter,
+                MultimerPairCoverage::Greedy,
+            ),
+            Self::EnvNoFilter => (
+                ColabFoldSearchMode::UnpairedOnly,
+                ColabFoldEnvMode::IncludeEnvDb,
+                ColabFoldFilterMode::NoFilter,
+                MultimerPairCoverage::Greedy,
+            ),
+            Self::PairGreedy | Self::Paired => (
+                ColabFoldSearchMode::PairedOnly,
+                ColabFoldEnvMode::PrimaryOnly,
+                ColabFoldFilterMode::Filtered,
+                MultimerPairCoverage::Greedy,
+            ),
+            Self::PairComplete => (
+                ColabFoldSearchMode::PairedOnly,
+                ColabFoldEnvMode::PrimaryOnly,
+                ColabFoldFilterMode::Filtered,
+                MultimerPairCoverage::Complete,
+            ),
+            Self::PairGreedyEnv => (
+                ColabFoldSearchMode::PairedOnly,
+                ColabFoldEnvMode::IncludeEnvDb,
+                ColabFoldFilterMode::Filtered,
+                MultimerPairCoverage::Greedy,
+            ),
+            Self::PairCompleteEnv => (
+                ColabFoldSearchMode::PairedOnly,
+                ColabFoldEnvMode::IncludeEnvDb,
+                ColabFoldFilterMode::Filtered,
+                MultimerPairCoverage::Complete,
+            ),
+            Self::UnpairedAndPaired => (
+                if num_chains >= 2 {
+                    ColabFoldSearchMode::UnpairedAndPaired
+                } else {
+                    ColabFoldSearchMode::UnpairedOnly
+                },
+                ColabFoldEnvMode::PrimaryOnly,
+                ColabFoldFilterMode::Filtered,
+                MultimerPairCoverage::Greedy,
+            ),
+        };
+        ResolvedColabFoldWireMode {
+            wire_mode: self,
+            search_mode,
+            env_mode,
+            filter_mode,
+            pair_coverage,
+        }
+    }
+
+    /// Parses and resolves a wire `mode` string, falling back to [`ColabFoldWireMode::All`] on
+    /// empty or unrecognized inputs.
+    #[must_use]
+    pub fn resolve_lossy(raw: &str, num_chains: usize) -> ResolvedColabFoldWireMode {
+        Self::parse(raw).unwrap_or(Self::All).resolve(num_chains)
+    }
+}
+
+/// Per-chain binding inside [`ColabFoldChainPlan`] mapping a parsed FASTA chain index to its
+/// request-wide disjoint integer wire query ID (`q_id`, preserving `>0, >1, ...` per
+/// `INV-COLABFOLD-TAR-NUL-1`) and canonical unique-sequence group index (`unique_seq_idx`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ColabFoldChainEntry {
+    pub chain_idx: usize,
+    pub q_id: u32,
+    pub unique_seq_idx: usize,
+}
+
+/// Canonical Single Source of Truth (`SSOT`) binding every chain in a `ColabFold` request to its
+/// disjoint wire `q_id` and exact unique-sequence deduplication class (`INV-CF-CHAIN-PLAN-DEDUP-4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColabFoldChainPlan {
+    entries: Vec<ColabFoldChainEntry>,
+    unique_rep_chain_indices: Vec<usize>,
+}
+
+impl ColabFoldChainPlan {
+    /// Builds a [`ColabFoldChainPlan`] from parsed FASTA chains.
+    #[must_use]
+    pub fn from_parsed_chains(chains: &[ParsedFastaChain]) -> Self {
+        let q_ids = resolve_disjoint_colabfold_query_ids(chains);
+        Self::build_from_slices(chains.len(), &q_ids, |idx| chains[idx].residues.as_slice())
+    }
+
+    /// Builds a [`ColabFoldChainPlan`] from borrowed [`ChainQuery`] slices.
+    #[must_use]
+    pub fn from_chain_queries(chains: &[ChainQuery<'_>]) -> Self {
+        let q_ids = resolve_disjoint_header_tokens(chains.iter().map(|c| c.header), chains.len());
+        Self::build_from_slices(chains.len(), &q_ids, |idx| chains[idx].residues)
+    }
+
+    fn build_from_slices<'a, F>(count: usize, q_ids: &[u32], residues_at: F) -> Self
+    where
+        F: Fn(usize) -> &'a [Residue],
+    {
+        let mut entries = Vec::with_capacity(count);
+        let mut unique_rep_chain_indices: Vec<usize> = Vec::with_capacity(count);
+        for chain_idx in 0..count {
+            let seq = residues_at(chain_idx);
+            let unique_seq_idx = unique_rep_chain_indices
+                .iter()
+                .position(|&rep_idx| residues_at(rep_idx) == seq)
+                .unwrap_or_else(|| {
+                    let next_idx = unique_rep_chain_indices.len();
+                    unique_rep_chain_indices.push(chain_idx);
+                    next_idx
+                });
+            let q_id = q_ids
+                .get(chain_idx)
+                .copied()
+                .unwrap_or_else(|| 101u32.saturating_add(u32::try_from(chain_idx).unwrap_or(0)));
+            entries.push(ColabFoldChainEntry {
+                chain_idx,
+                q_id,
+                unique_seq_idx,
+            });
+        }
+        Self {
+            entries,
+            unique_rep_chain_indices,
+        }
+    }
+
+    /// Number of input polypeptide chains in the request.
+    #[inline]
+    #[must_use]
+    pub fn chain_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Number of distinct amino acid sequences in the request (`<= chain_count()`).
+    #[inline]
+    #[must_use]
+    pub fn unique_chain_count(&self) -> usize {
+        self.unique_rep_chain_indices.len()
+    }
+
+    /// Per-chain plan entries in original request order.
+    #[inline]
+    #[must_use]
+    pub fn entries(&self) -> &[ColabFoldChainEntry] {
+        &self.entries
+    }
+
+    /// First `chain_idx` representing each unique sequence (`len() == unique_chain_count()`).
+    #[inline]
+    #[must_use]
+    pub fn unique_rep_chain_indices(&self) -> &[usize] {
+        &self.unique_rep_chain_indices
+    }
+
+    /// Returns the resolved disjoint wire `q_id` for `chain_idx`.
+    #[inline]
+    #[must_use]
+    pub fn q_id(&self, chain_idx: usize) -> u32 {
+        self.entries.get(chain_idx).map_or_else(
+            || 101u32.saturating_add(u32::try_from(chain_idx).unwrap_or(0)),
+            |e| e.q_id,
+        )
+    }
+
+    /// Returns the canonical unique-sequence index (`0..unique_chain_count()`) for `chain_idx`.
+    #[inline]
+    #[must_use]
+    pub fn unique_seq_idx(&self, chain_idx: usize) -> usize {
+        self.entries
+            .get(chain_idx)
+            .map_or(chain_idx, |e| e.unique_seq_idx)
+    }
+
+    /// Returns the request-wide mutually disjoint integer wire query IDs in chain order.
+    #[must_use]
+    pub fn disjoint_q_ids(&self) -> Vec<u32> {
+        self.entries.iter().map(|e| e.q_id).collect()
+    }
+
+    /// Returns the per-chain `unique_seq_idx` mapping in chain order.
+    #[must_use]
+    pub fn chain_unique_seq_indices(&self) -> Vec<usize> {
+        self.entries.iter().map(|e| e.unique_seq_idx).collect()
     }
 }
 
@@ -251,6 +551,7 @@ pub struct MultiClusterMsaQuery<'a> {
     pub filter: ClusterFacetFilter<'a>,
     pub header_format: MsaHeaderFormat,
     pub subsampling: MsaSubsamplingMode,
+    pub filter_mode: ColabFoldFilterMode,
     pub pass_mode: HomologSearchPassMode,
     pub external_seed_centroids: &'a [SeedCentroidEntry],
 }
@@ -269,6 +570,7 @@ impl<'a> MultiClusterMsaQuery<'a> {
             filter: ClusterFacetFilter::default(),
             header_format: MsaHeaderFormat::Accession,
             subsampling: MsaSubsamplingMode::default(),
+            filter_mode: ColabFoldFilterMode::Filtered,
             pass_mode: HomologSearchPassMode::TwoPassForced,
             external_seed_centroids: &[],
         }
@@ -300,18 +602,7 @@ impl SynthesizedMsaBundle {
     pub fn to_wire_bytes(&self, format: ColabFoldA3mWireFormat) -> Vec<u8> {
         match format {
             ColabFoldA3mWireFormat::StandaloneCardinalityA3m => {
-                let approx_row_len = self.query_ascii.len() + 32;
-                let mut out =
-                    Vec::with_capacity((1 + self.member_slab.len()) * approx_row_len + 32);
-                out.extend_from_slice(self.cardinality_header.as_bytes());
-                out.push(b'\n');
-                out.push(b'>');
-                out.extend_from_slice(self.query_header.as_bytes());
-                out.push(b'\n');
-                out.extend_from_slice(&self.query_ascii);
-                out.push(b'\n');
-                self.member_slab.write_a3m_bytes_into(None, &mut out);
-                out
+                self.to_standalone_a3m_bytes_for_header(&self.query_header)
             }
             ColabFoldA3mWireFormat::ColabFoldTarNulSections => {
                 let q_id = self
@@ -324,6 +615,24 @@ impl SynthesizedMsaBundle {
                 self.to_tar_nul_section_bytes(q_id)
             }
         }
+    }
+
+    /// Serializes a standalone `#<L>\t1\n>{header}\n<query>\n...` A3M block using an explicit
+    /// chain `header` without cloning the underlying `ExportedA3mSlab` (`INV-CF-CHAIN-PLAN-DEDUP-4`).
+    #[must_use]
+    pub fn to_standalone_a3m_bytes_for_header(&self, header: &str) -> Vec<u8> {
+        let effective_header = if header.is_empty() { "101" } else { header };
+        let approx_row_len = self.query_ascii.len() + 32;
+        let mut out = Vec::with_capacity((1 + self.member_slab.len()) * approx_row_len + 32);
+        out.extend_from_slice(self.cardinality_header.as_bytes());
+        out.push(b'\n');
+        out.push(b'>');
+        out.extend_from_slice(effective_header.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(&self.query_ascii);
+        out.push(b'\n');
+        self.member_slab.write_a3m_bytes_into(None, &mut out);
+        out
     }
 
     /// Serializes a single `#`-free, `\x00`-terminated `.tar.gz` A3M section using `normalized_q_id`
@@ -426,23 +735,57 @@ pub struct PairedMsaQuery<'a> {
     pub pass_mode: HomologSearchPassMode,
 }
 
+/// Cohesive coverage and filtering options for [`VaultColabFoldExt::synthesize_paired_msa_with_options`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PairedMsaSynthesisOptions {
+    pub pair_coverage: MultimerPairCoverage,
+    pub filter_mode: ColabFoldFilterMode,
+}
+
+impl Default for PairedMsaSynthesisOptions {
+    fn default() -> Self {
+        Self {
+            pair_coverage: MultimerPairCoverage::Complete,
+            filter_mode: ColabFoldFilterMode::Filtered,
+        }
+    }
+}
+
 /// Span metadata for a single species-paired ortholog row across all $M$ query chains inside [`PairedMsaSlab`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PairedOrthologRowSpan {
     pub tax_id: TaxId,
     pub mean_pct_id: Percentage,
+    pub present_chains: u8,
+    pub present_chain_mask: u32,
     pub header_start: u32,
     pub header_len: u16,
     pub seq_start: u32,
     pub seq_len: u32,
 }
 
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct PairedRowSpanInput {
+    pub(crate) tax_id: TaxId,
+    pub(crate) mean_pct_id: Percentage,
+    pub(crate) present_chains: u8,
+    pub(crate) present_chain_mask: u32,
+    pub(crate) header_start: usize,
+    pub(crate) header_len: usize,
+    pub(crate) seq_start: usize,
+    pub(crate) seq_len: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<SeqId>>() == 4);
+
 /// Contiguous slab storing species-paired multimer ortholog rows without per-row heap allocations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PairedMsaSlab {
     pub num_chains: u16,
     pub rows: Vec<PairedOrthologRowSpan>,
-    pub member_seq_ids: Vec<SeqId>,
+    /// Flat strided `rows.len() * usize::from(num_chains)` member `SeqId`s (`None` for gap-filled
+    /// absent chains under `MultimerPairCoverage::Greedy`; zero-overhead 4-byte `NonMaxU32` niche).
+    pub member_seq_ids: Vec<Option<SeqId>>,
     /// Flat `1D` CSR (`rows.len() * usize::from(num_chains)`) cumulative byte offsets relative to
     /// `row.seq_start` delimiting each subunit chain's projected `.a3m` slice (`INV-COLABFOLD-TAR-NUL-1`).
     pub row_chain_seq_ends: Vec<u32>,
@@ -472,6 +815,44 @@ impl PairedMsaSlab {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    /// Returns `true` iff row `row_idx` covers every query chain (`present_chains == num_chains`).
+    #[inline]
+    #[must_use]
+    pub fn is_complete_row(&self, row_idx: usize) -> bool {
+        self.num_chains > 0
+            && self
+                .rows
+                .get(row_idx)
+                .is_some_and(|r| usize::from(r.present_chains) == usize::from(self.num_chains))
+    }
+
+    /// Returns the maximum number of distinct unique subunits co-present in any row (`0` when `< 2`).
+    #[must_use]
+    pub fn max_unique_chains_paired(&self, unique_seq_indices: &[usize]) -> u8 {
+        let stride = usize::from(self.num_chains);
+        if stride == 0 || self.rows.is_empty() {
+            return 0;
+        }
+        let mut max_unique = 0u32;
+        for row in &self.rows {
+            let mut u_mask = 0u32;
+            for c_idx in 0..stride.min(MAX_PAIRING_CHAINS) {
+                if (row.present_chain_mask & (1u32 << c_idx)) != 0 {
+                    let u_idx = unique_seq_indices.get(c_idx).copied().unwrap_or(c_idx);
+                    if u_idx < MAX_PAIRING_CHAINS {
+                        u_mask |= 1u32 << u_idx;
+                    }
+                }
+            }
+            max_unique = max_unique.max(u_mask.count_ones());
+        }
+        if max_unique >= 2 {
+            u8::try_from(max_unique).unwrap_or(u8::MAX)
+        } else {
+            0
+        }
     }
 
     #[inline]
@@ -535,7 +916,7 @@ impl PairedMsaSlab {
 
     #[inline]
     #[must_use]
-    pub fn row_member_seq_ids(&self, idx: usize) -> &[SeqId] {
+    pub fn row_member_seq_ids(&self, idx: usize) -> &[Option<SeqId>] {
         let stride = usize::from(self.num_chains);
         if stride == 0 || idx >= self.rows.len() {
             return &[];
@@ -545,27 +926,34 @@ impl PairedMsaSlab {
         self.member_seq_ids.get(start..end).unwrap_or(&[])
     }
 
-    pub(crate) fn push_checked_span(
-        &mut self,
-        tax_id: TaxId,
-        mean_pct_id: Percentage,
-        header_start: usize,
-        header_len: usize,
-        seq_start: usize,
-        seq_len: usize,
-    ) -> anyhow::Result<()> {
-        let header_start = u32::try_from(header_start)
+    #[inline]
+    #[must_use]
+    pub fn row_member_seq_id(&self, row_idx: usize, chain_idx: usize) -> Option<SeqId> {
+        self.row_member_seq_ids(row_idx)
+            .get(chain_idx)
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn push_checked_span(&mut self, input: PairedRowSpanInput) -> anyhow::Result<()> {
+        let header_start = u32::try_from(input.header_start)
             .map_err(|_| anyhow::anyhow!("PairedMsaSlab header_start exceeds u32::MAX"))?;
-        let header_len = u16::try_from(header_len).map_err(|_| {
-            anyhow::anyhow!("PairedMsaSlab header_len {header_len} exceeds u16::MAX")
+        let header_len = u16::try_from(input.header_len).map_err(|_| {
+            anyhow::anyhow!(
+                "PairedMsaSlab header_len {} exceeds u16::MAX",
+                input.header_len
+            )
         })?;
-        let seq_start = u32::try_from(seq_start)
+        let seq_start = u32::try_from(input.seq_start)
             .map_err(|_| anyhow::anyhow!("PairedMsaSlab seq_start exceeds u32::MAX"))?;
-        let seq_len = u32::try_from(seq_len)
-            .map_err(|_| anyhow::anyhow!("PairedMsaSlab seq_len {seq_len} exceeds u32::MAX"))?;
+        let seq_len = u32::try_from(input.seq_len).map_err(|_| {
+            anyhow::anyhow!("PairedMsaSlab seq_len {} exceeds u32::MAX", input.seq_len)
+        })?;
         self.rows.push(PairedOrthologRowSpan {
-            tax_id,
-            mean_pct_id,
+            tax_id: input.tax_id,
+            mean_pct_id: input.mean_pct_id,
+            present_chains: input.present_chains,
+            present_chain_mask: input.present_chain_mask,
             header_start,
             header_len,
             seq_start,
@@ -598,6 +986,8 @@ impl PairedMsaSlab {
             self.rows.push(PairedOrthologRowSpan {
                 tax_id: span.tax_id,
                 mean_pct_id: span.mean_pct_id,
+                present_chains: span.present_chains,
+                present_chain_mask: span.present_chain_mask,
                 header_start,
                 header_len: span.header_len,
                 seq_start,
@@ -619,7 +1009,9 @@ pub struct SynthesizedPairedMsa {
     pub chain_unpadded_queries: Vec<Vec<u8>>,
     /// Request-wide mutually disjoint integer query IDs (`101, 102, ...` or preserved distinct `u32`s).
     pub disjoint_query_ids: Vec<u32>,
-    /// Species/operon-paired ortholog rows ordered by descending `mean_pct_id` in a contiguous slab.
+    /// Per-chain canonical unique-sequence index (`0..unique_chain_count()`) from [`ColabFoldChainPlan`].
+    pub chain_unique_seq_indices: Vec<usize>,
+    /// Species/operon-paired ortholog rows ordered by descending `present_chains`, then `mean_pct_id`.
     pub slab: PairedMsaSlab,
 }
 
@@ -708,6 +1100,12 @@ pub trait VaultColabFoldExt<S: VaultStorage> {
         &self,
         query: &PairedMsaQuery<'_>,
     ) -> anyhow::Result<SynthesizedPairedMsa>;
+
+    fn synthesize_paired_msa_with_options(
+        &self,
+        query: &PairedMsaQuery<'_>,
+        options: PairedMsaSynthesisOptions,
+    ) -> anyhow::Result<SynthesizedPairedMsa>;
 }
 
 impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
@@ -783,11 +1181,15 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             });
         }
 
-        let max_total = query.max_total_seqs.get().min(MAX_COLABFOLD_MSA_ROWS) as usize;
-        let max_per_cluster = query.max_seqs_per_cluster.get().min(MAX_COLABFOLD_MSA_ROWS) as usize;
-        let decode_budget = max_total
-            .saturating_mul(2)
-            .min((MAX_COLABFOLD_MSA_ROWS as usize).saturating_mul(2));
+        let row_ceiling = query.filter_mode.max_msa_rows();
+        let max_total = query.max_total_seqs.get().min(row_ceiling) as usize;
+        let max_per_cluster = query.max_seqs_per_cluster.get().min(row_ceiling) as usize;
+        let decode_budget = match query.filter_mode {
+            ColabFoldFilterMode::Filtered => max_total
+                .saturating_mul(2)
+                .min((MAX_COLABFOLD_MSA_ROWS as usize).saturating_mul(2)),
+            ColabFoldFilterMode::NoFilter => max_total,
+        };
         let query_pssm = build_cluster_expansion_pssm(
             self,
             q_res,
@@ -811,13 +1213,24 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
                 decode_budget,
                 max_per_cluster,
             )?;
-        let mut member_slab = projection::filter_and_stratify_scored_projected_slab(
-            query_ascii.len(),
-            scored_spans,
-            &cluster_bufs,
-            max_total,
-        );
-        member_slab = crate::reader::subsample_exported_a3m_slab(member_slab, query.subsampling);
+        let member_slab = match query.filter_mode {
+            ColabFoldFilterMode::Filtered => {
+                let stratified = projection::filter_and_stratify_scored_projected_slab(
+                    query_ascii.len(),
+                    scored_spans,
+                    &cluster_bufs,
+                    max_total,
+                );
+                crate::reader::subsample_exported_a3m_slab(stratified, query.subsampling)
+            }
+            ColabFoldFilterMode::NoFilter => {
+                projection::materialize_unfiltered_scored_projected_slab(
+                    &scored_spans,
+                    &cluster_bufs,
+                    max_total,
+                )
+            }
+        };
 
         Ok(SynthesizedMsaBundle {
             cardinality_header,
@@ -845,6 +1258,14 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
         &self,
         query: &PairedMsaQuery<'_>,
     ) -> anyhow::Result<SynthesizedPairedMsa> {
-        multimer::synthesize_paired_msa_impl(self, query)
+        self.synthesize_paired_msa_with_options(query, PairedMsaSynthesisOptions::default())
+    }
+
+    fn synthesize_paired_msa_with_options(
+        &self,
+        query: &PairedMsaQuery<'_>,
+        options: PairedMsaSynthesisOptions,
+    ) -> anyhow::Result<SynthesizedPairedMsa> {
+        multimer::synthesize_paired_msa_impl(self, query, options)
     }
 }

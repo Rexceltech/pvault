@@ -434,13 +434,28 @@ pub(crate) fn cmd_colabfold(
         args.fasta.clone()
     };
     let chains = parse_colabfold_fasta(&fasta_q)?;
-    let wire_mode = match args.mode {
-        CliColabFoldMode::All => "all",
-        CliColabFoldMode::Unpaired => "unpaired",
-        CliColabFoldMode::Paired => "paired",
+    let (cf_mode, env_mode) = match args.mode {
+        CliColabFoldMode::All => (
+            if chains.len() >= 2 {
+                ColabFoldSearchMode::UnpairedAndPaired
+            } else {
+                ColabFoldSearchMode::UnpairedOnly
+            },
+            if service.env_vaults().is_empty() {
+                ColabFoldEnvMode::PrimaryOnly
+            } else {
+                ColabFoldEnvMode::IncludeEnvDb
+            },
+        ),
+        CliColabFoldMode::Unpaired => (
+            ColabFoldSearchMode::UnpairedOnly,
+            ColabFoldEnvMode::PrimaryOnly,
+        ),
+        CliColabFoldMode::Paired => (
+            ColabFoldSearchMode::PairedOnly,
+            ColabFoldEnvMode::PrimaryOnly,
+        ),
     };
-    let cf_mode = ColabFoldSearchMode::from_wire_mode(wire_mode, chains.len());
-    let env_mode = ColabFoldEnvMode::from_wire_mode(wire_mode, !service.env_vaults().is_empty());
     let pass_mode = args.resolve_pass_mode();
     let subsampling = args
         .subsample
@@ -456,6 +471,8 @@ pub(crate) fn cmd_colabfold(
             template_mode: pvault_query::colabfold::ColabFoldTemplateMode::M8AndCif,
             max_seqs: args.max_seqs,
             pairing_strategy: args.pairing.into(),
+            pair_coverage: pvault_query::colabfold::MultimerPairCoverage::default(),
+            filter_mode: pvault_query::colabfold::ColabFoldFilterMode::default(),
             subsampling,
             pass_mode,
         },

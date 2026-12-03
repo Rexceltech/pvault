@@ -347,7 +347,7 @@ pub(crate) struct AuditCoreRequest<'a> {
     pub(crate) exact_member_anchors: &'a [Option<ExactMemberAnchor>],
     pub(crate) pass1_reuse_provenance: &'a [search_seed::Stage1Pass1ReuseProvenance],
     pub(crate) resolved_parents: &'a [Option<ResolvedParentChain>],
-    pub(crate) primary_bundles: &'a [SynthesizedMsaBundle],
+    pub(crate) primary_bundles: &'a [std::sync::Arc<SynthesizedMsaBundle>],
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
     pub(crate) paired_msa: Option<&'a SynthesizedPairedMsa>,
     pub(crate) precomputed_paired: Option<&'a MultimerPairingWithTaxa>,
@@ -1392,24 +1392,33 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         p_msa: &SynthesizedPairedMsa,
         unique_count: usize,
     ) -> MultimerPairingWithTaxa {
+        // Count and collect taxa strictly from complete M-of-M rows so partial `pairgreedy`
+        // subcomplex rows never fabricate full-complex paired counts or pollute absent chains'
+        // backup-ortholog taxon sets (`INV-CF-AUDIT-COMPLETE-VS-GREEDY-8`).
         let mut paired_tax_ids = Vec::with_capacity(p_msa.slab.rows.len());
-        for row in &p_msa.slab.rows {
-            paired_tax_ids.push(row.tax_id);
+        for (row_idx, row) in p_msa.slab.rows.iter().enumerate() {
+            if p_msa.slab.is_complete_row(row_idx) {
+                paired_tax_ids.push(row.tax_id);
+            }
         }
         paired_tax_ids.sort_unstable();
         paired_tax_ids.dedup();
         let (paired_species_count, operon_pair_count) =
             self.count_paired_and_operon_rows(Some(p_msa));
         let total_chains = u8::try_from(unique_count.max(1)).unwrap_or(u8::MAX);
+        let max_subset_chains_paired = if paired_species_count > 0 {
+            total_chains
+        } else {
+            p_msa
+                .slab
+                .max_unique_chains_paired(&p_msa.chain_unique_seq_indices)
+                .min(total_chains)
+        };
         MultimerPairingWithTaxa {
             summary: MultimerPairingSummary {
                 paired_species_count,
                 operon_pair_count,
-                max_subset_chains_paired: if paired_species_count > 0 {
-                    total_chains
-                } else {
-                    0
-                },
+                max_subset_chains_paired,
                 total_chains,
             },
             paired_tax_ids,
@@ -2210,7 +2219,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .copied()
                 .unwrap_or(search_seed::Stage1Pass1ReuseProvenance::Ineligible),
             explicit_parent: input.resolved_parents.get(rep_idx).and_then(Option::as_ref),
-            bundle_opt: input.primary_bundles.get(rep_idx),
+            bundle_opt: input
+                .primary_bundles
+                .get(rep_idx)
+                .map(std::sync::Arc::as_ref),
             query: input.query,
             cluster_pin: input.cluster_pin.for_chain(rep_idx, is_monomer),
             explicit_pin_mismatch: (rep_idx == 0 && is_monomer)

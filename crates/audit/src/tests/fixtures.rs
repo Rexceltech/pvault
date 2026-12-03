@@ -11,7 +11,8 @@ use pvault_core::types::{
     CanonicalSpan0, CentroidCol0, ClusterId, ConstructPos1, Residue, TopologyMode,
 };
 use pvault_query::colabfold::{
-    ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, ParalogPairingStrategy,
+    ColabFoldEnvMode, ColabFoldFilterMode, ColabFoldSearchMode, ColabFoldTemplateMode,
+    MultimerPairCoverage, ParalogPairingStrategy,
 };
 use pvault_query::reader::{MsaSubsamplingMode, VaultReader};
 use pvault_query::service::colabfold::ColabFoldSynthesisOptions;
@@ -52,6 +53,8 @@ pub(super) fn synthesize_colabfold_with_viability<S: pvault_storage::backend::Va
             template_mode: ColabFoldTemplateMode::M8AndCif,
             max_seqs,
             pairing_strategy,
+            pair_coverage: MultimerPairCoverage::default(),
+            filter_mode: ColabFoldFilterMode::default(),
             subsampling: MsaSubsamplingMode::default(),
             pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassForced,
         },

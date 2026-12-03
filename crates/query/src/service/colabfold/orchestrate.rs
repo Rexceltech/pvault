@@ -7,25 +7,37 @@ use super::{
     PairedSynthesisInput, PrimaryChainArtifacts,
 };
 use crate::colabfold::{
-    ChainQuery, ColabFoldA3mWireFormat, ColabFoldEnvMode, ColabFoldSearchMode,
-    ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_SEQS_PER_CLUSTER,
-    MAX_COLABFOLD_MSA_ROWS, MultiClusterMsaQuery, PairedMsaQuery, ParalogPairingStrategy,
-    ParsedFastaChain, SynthesizedMsaBundle, TarArchiveEntry, VaultColabFoldExt,
-    build_colabfold_tar_gz, parse_colabfold_fasta, resolve_disjoint_colabfold_query_ids,
+    ChainQuery, ColabFoldA3mWireFormat, ColabFoldChainPlan, ColabFoldEnvMode, ColabFoldFilterMode,
+    ColabFoldSearchMode, ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_SEQS_PER_CLUSTER,
+    MAX_COLABFOLD_NOFILTER_MSA_ROWS, MultiClusterMsaQuery, MultimerPairCoverage, PairedMsaQuery,
+    PairedMsaSynthesisOptions, ParalogPairingStrategy, ParsedFastaChain, SynthesizedMsaBundle,
+    TarArchiveEntry, VaultColabFoldExt, build_colabfold_tar_gz, parse_colabfold_fasta,
     synthesize_paired_msa_with_precomputed,
 };
 use crate::reader::search::{TransitiveClusterHit, VaultSearchExt};
 use crate::reader::{MsaHeaderFormat, MsaSubsamplingMode};
 use bytes::Bytes;
+use core::fmt::Write as _;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::Percentage;
 use pvault_storage::backend::VaultStorage;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
+use std::sync::Arc;
+
+struct PrimaryEnvSynthSpec<'a> {
+    parsed_chains: &'a [ParsedFastaChain],
+    chain_plan: &'a ColabFoldChainPlan,
+    primary_clusters: &'a ChainClusterHitCsr,
+    unique_seeds: &'a ChainSeedCentroidCsr,
+    opts: ColabFoldSynthesisOptions,
+    capped_max_seqs: NonZeroU32,
+    per_cluster_cap: NonZeroU32,
+}
 
 impl<S: VaultStorage> VaultService<S> {
     /// Synthesizes a complete `api.colabfold.com`-compatible `.tar.gz` bundle (`uniref.a3m`,
-    /// optional `bfd.mgnify30.metaeuk30.smag30.a3m`, optional `pair.a3m`, `pdb70.m8`, and `alis_2302.sh`)
+    /// optional `bfd.mgnify30.metaeuk30.smag30.a3m`, optional `pair.a3m`, `pdb70.m8`, and `msa.sh`)
     /// for one or more FASTA query chains.
     pub fn synthesize_colabfold(
         &self,
@@ -65,6 +77,8 @@ impl<S: VaultStorage> VaultService<S> {
                 template_mode: ColabFoldTemplateMode::M8AndCif,
                 max_seqs,
                 pairing_strategy,
+                pair_coverage: MultimerPairCoverage::default(),
+                filter_mode: ColabFoldFilterMode::default(),
                 subsampling,
                 pass_mode: HomologSearchPassMode::TwoPassForced,
             },
@@ -99,20 +113,31 @@ impl<S: VaultStorage> VaultService<S> {
             opts.template_mode = ColabFoldTemplateMode::Disabled;
             opts.env_mode = ColabFoldEnvMode::PrimaryOnly;
         }
-        let disjoint_q_ids = resolve_disjoint_colabfold_query_ids(&parsed_chains);
-        let capped_max_seqs = NonZeroU32::new(opts.max_seqs.get().min(MAX_COLABFOLD_MSA_ROWS))
-            .unwrap_or(NonZeroU32::MIN);
+        let chain_plan = ColabFoldChainPlan::from_parsed_chains(&parsed_chains);
+        let row_ceiling = opts.filter_mode.max_msa_rows();
+        let capped_max_seqs =
+            NonZeroU32::new(opts.max_seqs.get().min(row_ceiling)).unwrap_or(NonZeroU32::MIN);
+        let per_cluster_cap = match opts.filter_mode {
+            ColabFoldFilterMode::Filtered => DEFAULT_MAX_SEQS_PER_CLUSTER,
+            ColabFoldFilterMode::NoFilter => NonZeroU32::new(MAX_COLABFOLD_NOFILTER_MSA_ROWS)
+                .unwrap_or(DEFAULT_MAX_SEQS_PER_CLUSTER),
+        };
 
         let want_unpaired = matches!(
             opts.mode,
             ColabFoldSearchMode::UnpairedOnly | ColabFoldSearchMode::UnpairedAndPaired
         );
-        let want_env = want_unpaired
+        let want_env_search = want_unpaired
             && opts.env_mode == ColabFoldEnvMode::IncludeEnvDb
             && !self.env_vaults.is_empty();
 
-        let (primary_clusters, per_chain_seeds) = if want_unpaired {
-            self.search_primary_chain_clusters_and_seeds(&parsed_chains, want_env, opts.pass_mode)?
+        let (primary_clusters, unique_seeds) = if want_unpaired {
+            self.search_primary_chain_clusters_and_seeds(
+                &parsed_chains,
+                &chain_plan,
+                want_env_search,
+                opts.pass_mode,
+            )?
         } else {
             (
                 ChainClusterHitCsr::default(),
@@ -120,19 +145,21 @@ impl<S: VaultStorage> VaultService<S> {
             )
         };
 
-        let (primary, env_artifacts) = self.synthesize_primary_and_env_artifacts(
-            &parsed_chains,
-            &disjoint_q_ids,
-            &primary_clusters,
-            &per_chain_seeds,
-            opts,
-            capped_max_seqs,
-        )?;
+        let (primary, env_artifacts) =
+            self.synthesize_primary_and_env_artifacts(&PrimaryEnvSynthSpec {
+                parsed_chains: &parsed_chains,
+                chain_plan: &chain_plan,
+                primary_clusters: &primary_clusters,
+                unique_seeds: &unique_seeds,
+                opts,
+                capped_max_seqs,
+                per_cluster_cap,
+            })?;
 
         // Synthesize paired MSA strictly on the primary reader (`INV-PAIRING-PRIMARY-ONLY`)
         let paired_artifacts = self.synthesize_paired_a3m(&PairedSynthesisInput {
             parsed_chains: &parsed_chains,
-            disjoint_q_ids: &disjoint_q_ids,
+            chain_plan: &chain_plan,
             primary_clusters: &primary_clusters,
             primary_bundles: &primary.primary_bundles,
             opts,
@@ -176,58 +203,70 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn synthesize_primary_and_env_artifacts(
         &self,
-        parsed_chains: &[ParsedFastaChain],
-        disjoint_q_ids: &[u32],
-        primary_clusters: &ChainClusterHitCsr,
-        per_chain_seeds: &ChainSeedCentroidCsr,
-        opts: ColabFoldSynthesisOptions,
-        capped_max_seqs: NonZeroU32,
+        spec: &PrimaryEnvSynthSpec<'_>,
     ) -> anyhow::Result<(PrimaryChainArtifacts, Option<EnvChainArtifacts>)> {
         let want_unpaired = matches!(
-            opts.mode,
+            spec.opts.mode,
             ColabFoldSearchMode::UnpairedOnly | ColabFoldSearchMode::UnpairedAndPaired
         );
-        let want_env = want_unpaired
-            && opts.env_mode == ColabFoldEnvMode::IncludeEnvDb
-            && !self.env_vaults.is_empty();
-        let (primary_res, env_res) = if want_env {
+        let want_env_output = want_unpaired && spec.opts.env_mode == ColabFoldEnvMode::IncludeEnvDb;
+        let want_env_search = want_env_output && !self.env_vaults.is_empty();
+
+        let (primary_res, env_res) = if want_env_search {
             rayon::join(
-                || {
-                    self.expand_and_finalize_primary_chains(
-                        parsed_chains,
-                        disjoint_q_ids,
-                        primary_clusters,
-                        opts,
-                        want_unpaired,
-                        capped_max_seqs,
-                    )
-                },
-                || {
-                    self.synthesize_env_a3m(
-                        parsed_chains,
-                        disjoint_q_ids,
-                        per_chain_seeds,
-                        capped_max_seqs,
-                        opts.subsampling,
-                        opts.pass_mode,
-                    )
-                    .map(Some)
-                },
+                || self.expand_and_finalize_primary_chains(spec, want_unpaired),
+                || self.synthesize_env_a3m(spec).map(Some),
             )
         } else {
+            let env_stub = want_env_output
+                .then(|| Self::synthesize_query_only_env_stub(spec.parsed_chains, spec.chain_plan));
             (
-                self.expand_and_finalize_primary_chains(
-                    parsed_chains,
-                    disjoint_q_ids,
-                    primary_clusters,
-                    opts,
-                    want_unpaired,
-                    capped_max_seqs,
-                ),
-                Ok(None),
+                self.expand_and_finalize_primary_chains(spec, want_unpaired),
+                Ok(env_stub),
             )
         };
         Ok((primary_res?, env_res?))
+    }
+
+    /// Emits a valid NUL-framed query-only `bfd.mgnify30.metaeuk30.smag30.a3m` stub when `env`
+    /// was requested on wire but no environmental companion vaults are attached
+    /// (`INV-CF-ENV-STUB-TAR-NUL-2`, `INV-COLABFOLD-TAR-NUL-1`).
+    fn synthesize_query_only_env_stub(
+        parsed_chains: &[ParsedFastaChain],
+        chain_plan: &ColabFoldChainPlan,
+    ) -> EnvChainArtifacts {
+        let total_res: usize = parsed_chains.iter().map(|c| c.residues.len()).sum();
+        let mut standalone_env_a3m = Vec::with_capacity(total_res + parsed_chains.len() * 32);
+        let mut tar_env_a3m = Vec::with_capacity(total_res + parsed_chains.len() * 16);
+        let mut hdr_scratch = String::with_capacity(32);
+
+        for (chain_idx, chain) in parsed_chains.iter().enumerate() {
+            let q_id = chain_plan.q_id(chain_idx);
+            let query_ascii: Vec<u8> = chain.residues.iter().map(|r| r.to_ascii_upper()).collect();
+            let header = if chain.header.is_empty() {
+                "101"
+            } else {
+                chain.header.as_str()
+            };
+
+            hdr_scratch.clear();
+            let _ = write!(hdr_scratch, "#{}\t1\n>{header}\n", query_ascii.len());
+            standalone_env_a3m.extend_from_slice(hdr_scratch.as_bytes());
+            standalone_env_a3m.extend_from_slice(&query_ascii);
+            standalone_env_a3m.push(b'\n');
+
+            hdr_scratch.clear();
+            let _ = writeln!(hdr_scratch, ">{q_id}");
+            tar_env_a3m.extend_from_slice(hdr_scratch.as_bytes());
+            tar_env_a3m.extend_from_slice(&query_ascii);
+            tar_env_a3m.push(b'\n');
+            tar_env_a3m.push(b'\0');
+        }
+
+        EnvChainArtifacts {
+            standalone_env_a3m,
+            tar_env_a3m,
+        }
     }
 
     pub(super) fn demote_all_cold_payload_pages(&self) {
@@ -240,78 +279,96 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
+    /// Searches primary clusters and optional environmental seed centroids strictly once per unique
+    /// sequence (`O(U)`), remapping matched cluster hits onto every chain index (`INV-CF-CHAIN-PLAN-DEDUP-4`).
     pub(super) fn search_primary_chain_clusters_and_seeds(
         &self,
         parsed_chains: &[ParsedFastaChain],
+        chain_plan: &ColabFoldChainPlan,
         extract_seeds: bool,
         pass_mode: HomologSearchPassMode,
     ) -> anyhow::Result<(ChainClusterHitCsr, ChainSeedCentroidCsr)> {
-        let mut clusters = ChainClusterHitCsr::with_chain_capacity(parsed_chains.len());
-        let mut seeds = if extract_seeds {
-            ChainSeedCentroidCsr::with_chain_capacity(parsed_chains.len())
+        let unique_reps = chain_plan.unique_rep_chain_indices();
+        let mut unique_hits: Vec<Vec<TransitiveClusterHit>> = Vec::with_capacity(unique_reps.len());
+        let mut unique_seeds = if extract_seeds {
+            ChainSeedCentroidCsr::with_chain_capacity(unique_reps.len())
         } else {
             ChainSeedCentroidCsr::default()
         };
-        for chain in parsed_chains {
+        for &rep_idx in unique_reps {
+            let chain = &parsed_chains[rep_idx];
             let mut q_spec = MultiClusterMsaQuery::new(&chain.header, &chain.residues);
             q_spec.max_clusters = DEFAULT_MAX_CLUSTERS;
             q_spec.pass_mode = pass_mode;
             let matched = self.reader.search_chain_homologous_clusters(&q_spec)?;
             if extract_seeds {
-                seeds.push_chain_seeds(self.reader.extract_seed_centroids(
+                unique_seeds.push_chain_seeds(self.reader.extract_seed_centroids(
                     &chain.residues,
                     &matched,
                     MAX_ENV_SEED_CENTROIDS,
                 ));
             }
-            clusters.push_chain_hits(matched);
+            unique_hits.push(matched);
         }
-        Ok((clusters, seeds))
+
+        let mut clusters = ChainClusterHitCsr::with_chain_capacity(parsed_chains.len());
+        for chain_idx in 0..parsed_chains.len() {
+            let u_idx = chain_plan.unique_seq_idx(chain_idx);
+            clusters.push_chain_hits(unique_hits[u_idx].iter().cloned());
+        }
+        Ok((clusters, unique_seeds))
     }
 
     fn expand_and_finalize_primary_chains(
         &self,
-        parsed_chains: &[ParsedFastaChain],
-        disjoint_q_ids: &[u32],
-        primary_clusters: &ChainClusterHitCsr,
-        opts: ColabFoldSynthesisOptions,
+        spec: &PrimaryEnvSynthSpec<'_>,
         want_unpaired: bool,
-        capped_max_seqs: NonZeroU32,
     ) -> anyhow::Result<PrimaryChainArtifacts> {
+        let parsed_chains = spec.parsed_chains;
+        let chain_plan = spec.chain_plan;
         let mut primary_bundles = Vec::with_capacity(if want_unpaired {
             parsed_chains.len()
         } else {
             0
         });
         if want_unpaired {
-            for (chain_idx, chain) in parsed_chains.iter().enumerate() {
+            let unique_reps = chain_plan.unique_rep_chain_indices();
+            let mut unique_bundles: Vec<Arc<SynthesizedMsaBundle>> =
+                Vec::with_capacity(unique_reps.len());
+            for &rep_idx in unique_reps {
+                let chain = &parsed_chains[rep_idx];
                 let mut q_spec = MultiClusterMsaQuery::new(&chain.header, &chain.residues);
-                q_spec.max_total_seqs = capped_max_seqs;
-                q_spec.max_seqs_per_cluster = DEFAULT_MAX_SEQS_PER_CLUSTER;
+                q_spec.max_total_seqs = spec.capped_max_seqs;
+                q_spec.max_seqs_per_cluster = spec.per_cluster_cap;
                 q_spec.max_clusters = DEFAULT_MAX_CLUSTERS;
-                q_spec.subsampling = opts.subsampling;
-                q_spec.pass_mode = opts.pass_mode;
-                let matched = primary_clusters.hits_for_chain(chain_idx).to_vec();
+                q_spec.subsampling = spec.opts.subsampling;
+                q_spec.filter_mode = spec.opts.filter_mode;
+                q_spec.pass_mode = spec.opts.pass_mode;
+                let matched = spec.primary_clusters.hits_for_chain(rep_idx).to_vec();
                 let bundle = self
                     .reader
                     .synthesize_query_msa_from_clusters(&q_spec, matched)?;
-                primary_bundles.push(bundle);
+                unique_bundles.push(Arc::new(bundle));
+            }
+            for chain_idx in 0..parsed_chains.len() {
+                let u_idx = chain_plan.unique_seq_idx(chain_idx);
+                primary_bundles.push(Arc::clone(&unique_bundles[u_idx]));
             }
         }
         Ok(self.finalize_primary_chain_artifacts(
             parsed_chains,
-            disjoint_q_ids,
+            chain_plan,
             primary_bundles,
             want_unpaired,
-            opts.template_mode,
+            spec.opts.template_mode,
         ))
     }
 
     fn finalize_primary_chain_artifacts(
         &self,
         parsed_chains: &[ParsedFastaChain],
-        disjoint_q_ids: &[u32],
-        primary_bundles: Vec<SynthesizedMsaBundle>,
+        chain_plan: &ColabFoldChainPlan,
+        primary_bundles: Vec<Arc<SynthesizedMsaBundle>>,
         want_unpaired: bool,
         template_mode: ColabFoldTemplateMode,
     ) -> PrimaryChainArtifacts {
@@ -319,11 +376,11 @@ impl<S: VaultStorage> VaultService<S> {
         let mut tar_uniref_a3m = Vec::new();
         if want_unpaired {
             for (chain_idx, bundle) in primary_bundles.iter().enumerate() {
-                let q_id = disjoint_q_ids.get(chain_idx).copied().unwrap_or_else(|| {
-                    101u32.saturating_add(u32::try_from(chain_idx).unwrap_or(0))
-                });
-                let standalone_bytes =
-                    bundle.to_wire_bytes(ColabFoldA3mWireFormat::StandaloneCardinalityA3m);
+                let q_id = chain_plan.q_id(chain_idx);
+                let header = parsed_chains
+                    .get(chain_idx)
+                    .map_or(bundle.query_header.as_str(), |c| c.header.as_str());
+                let standalone_bytes = bundle.to_standalone_a3m_bytes_for_header(header);
                 standalone_uniref_a3m.extend_from_slice(&standalone_bytes);
                 let tar_bytes = bundle.to_tar_nul_section_bytes(q_id);
                 tar_uniref_a3m.extend_from_slice(&tar_bytes);
@@ -332,7 +389,7 @@ impl<S: VaultStorage> VaultService<S> {
 
         let templates = self.synthesize_templates_for_chains(
             parsed_chains,
-            disjoint_q_ids,
+            chain_plan,
             &primary_bundles,
             want_unpaired,
             template_mode,
@@ -349,15 +406,12 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn synthesize_env_a3m(
         &self,
-        parsed_chains: &[ParsedFastaChain],
-        disjoint_q_ids: &[u32],
-        per_chain_seeds: &ChainSeedCentroidCsr,
-        capped_max_seqs: NonZeroU32,
-        subsampling: MsaSubsamplingMode,
-        pass_mode: HomologSearchPassMode,
+        spec: &PrimaryEnvSynthSpec<'_>,
     ) -> anyhow::Result<EnvChainArtifacts> {
-        let max_env_rows = capped_max_seqs.get() as usize;
-        let env_pass_mode = match pass_mode {
+        let parsed_chains = spec.parsed_chains;
+        let chain_plan = spec.chain_plan;
+        let max_env_rows = spec.capped_max_seqs.get() as usize;
+        let env_pass_mode = match spec.opts.pass_mode {
             HomologSearchPassMode::SinglePassFast => HomologSearchPassMode::SinglePassFast,
             HomologSearchPassMode::TwoPassAdaptive
             | HomologSearchPassMode::TwoPassForced
@@ -365,18 +419,22 @@ impl<S: VaultStorage> VaultService<S> {
                 HomologSearchPassMode::ThreePassIterative
             }
         };
-        let mut standalone_env_a3m = Vec::new();
-        let mut tar_env_a3m = Vec::new();
-        for (chain_idx, chain) in parsed_chains.iter().enumerate() {
-            let ext_seeds = per_chain_seeds.seeds_for_chain(chain_idx);
+
+        let unique_reps = chain_plan.unique_rep_chain_indices();
+        let mut unique_env_bundles: Vec<Option<SynthesizedMsaBundle>> =
+            Vec::with_capacity(unique_reps.len());
+        for (u_idx, &rep_idx) in unique_reps.iter().enumerate() {
+            let chain = &parsed_chains[rep_idx];
+            let ext_seeds = spec.unique_seeds.seeds_for_chain(u_idx);
             let mut merged_bundle: Option<SynthesizedMsaBundle> = None;
             let mut seen_headers: HashSet<String> = HashSet::new();
             for env_reader in &self.env_vaults {
                 let mut q_spec = MultiClusterMsaQuery::new(&chain.header, &chain.residues);
-                q_spec.max_total_seqs = capped_max_seqs;
-                q_spec.max_seqs_per_cluster = DEFAULT_MAX_SEQS_PER_CLUSTER;
+                q_spec.max_total_seqs = spec.capped_max_seqs;
+                q_spec.max_seqs_per_cluster = spec.per_cluster_cap;
                 q_spec.max_clusters = DEFAULT_MAX_CLUSTERS;
                 q_spec.subsampling = MsaSubsamplingMode::TopIdentity;
+                q_spec.filter_mode = spec.opts.filter_mode;
                 q_spec.pass_mode = env_pass_mode;
                 q_spec.external_seed_centroids = ext_seeds;
                 let part = env_reader.synthesize_query_msa(&q_spec)?;
@@ -406,13 +464,25 @@ impl<S: VaultStorage> VaultService<S> {
             }
             if let Some(mut bundle) = merged_bundle {
                 bundle.member_slab.truncate_rows(max_env_rows);
-                bundle.member_slab =
-                    crate::reader::subsample_exported_a3m_slab(bundle.member_slab, subsampling);
-                let q_id = disjoint_q_ids.get(chain_idx).copied().unwrap_or_else(|| {
-                    101u32.saturating_add(u32::try_from(chain_idx).unwrap_or(0))
-                });
-                let standalone_bytes =
-                    bundle.to_wire_bytes(ColabFoldA3mWireFormat::StandaloneCardinalityA3m);
+                if spec.opts.filter_mode == ColabFoldFilterMode::Filtered {
+                    bundle.member_slab = crate::reader::subsample_exported_a3m_slab(
+                        bundle.member_slab,
+                        spec.opts.subsampling,
+                    );
+                }
+                unique_env_bundles.push(Some(bundle));
+            } else {
+                unique_env_bundles.push(None);
+            }
+        }
+
+        let mut standalone_env_a3m = Vec::new();
+        let mut tar_env_a3m = Vec::new();
+        for (chain_idx, chain) in parsed_chains.iter().enumerate() {
+            let u_idx = chain_plan.unique_seq_idx(chain_idx);
+            if let Some(ref bundle) = unique_env_bundles[u_idx] {
+                let q_id = chain_plan.q_id(chain_idx);
+                let standalone_bytes = bundle.to_standalone_a3m_bytes_for_header(&chain.header);
                 standalone_env_a3m.extend_from_slice(&standalone_bytes);
                 let tar_bytes = bundle.to_tar_nul_section_bytes(q_id);
                 tar_env_a3m.extend_from_slice(&tar_bytes);
@@ -469,15 +539,21 @@ impl<S: VaultStorage> VaultService<S> {
             .iter()
             .map(|b| b.query_pssm.as_deref())
             .collect();
+        let pair_options = PairedMsaSynthesisOptions {
+            pair_coverage: input.opts.pair_coverage,
+            filter_mode: input.opts.filter_mode,
+        };
         let paired_msa = synthesize_paired_msa_with_precomputed(
             &self.reader,
             &pair_spec,
+            pair_options,
             precomputed_hits,
             &pssm_refs,
         )?;
         let standalone_pair_a3m =
             paired_msa.to_wire_bytes(ColabFoldA3mWireFormat::StandaloneCardinalityA3m);
-        let tar_pair_a3m = paired_msa.to_tar_nul_sections_bytes(input.disjoint_q_ids);
+        let disjoint_q_ids = input.chain_plan.disjoint_q_ids();
+        let tar_pair_a3m = paired_msa.to_tar_nul_sections_bytes(&disjoint_q_ids);
         Ok(Some(PairedChainArtifacts {
             standalone_pair_a3m,
             tar_pair_a3m,
@@ -536,7 +612,7 @@ impl<S: VaultStorage> VaultService<S> {
             });
         }
         tar_entries.push(TarArchiveEntry {
-            filename: "alis_2302.sh",
+            filename: "msa.sh",
             payload: manifest_sh,
         });
 
