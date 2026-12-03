@@ -280,48 +280,53 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install musl toolchain and binary verification utilities
+      - name: Install binary verification utilities
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            musl-tools \
             file \
             binutils
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-      - name: Configure static musl C compiler and ARM64 allocator page size
+      - name: Build and strip static pvault binary in native rust:1-alpine
         env:
+          TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          if [[ "${ARCH}" == "x86_64" ]]; then
-            echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
-          elif [[ "${ARCH}" == "aarch64" ]]; then
-            echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
-            echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> "$GITHUB_ENV"
-          else
+          DOCKER_ENV_ARGS=(
+            -e "TARGET=${TARGET}"
+            -e "HOST_UID=$(id -u)"
+            -e "HOST_GID=$(id -g)"
+          )
+          if [[ "${ARCH}" == "aarch64" ]]; then
+            DOCKER_ENV_ARGS+=(-e "JEMALLOC_SYS_WITH_LG_PAGE=16")
+          elif [[ "${ARCH}" != "x86_64" ]]; then
             echo "ERROR: unsupported arch '${ARCH}'" >&2
             exit 1
           fi
-      - name: Build and strip static pvault binary
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          cargo build --locked --release --target "${TARGET}" -p pvault-cli --bin pvault
-          strip "target/${TARGET}/release/pvault"
+          rm -rf out
+          mkdir -p out
+          docker run --rm \
+            -v "${PWD}:/work:ro" \
+            -v "${PWD}/out:/out" \
+            "${DOCKER_ENV_ARGS[@]}" \
+            docker.io/library/rust:1-alpine \
+            sh -euxc '
+              apk add --no-cache build-base binutils
+              mkdir -p /var/tmp/build
+              cp -a /work/Cargo.toml /work/Cargo.lock /work/.cargo /work/crates /work/docs /var/tmp/build/
+              cd /var/tmp/build
+              cargo build --locked --release --target "${TARGET}" -p pvault-cli --bin pvault
+              strip "target/${TARGET}/release/pvault"
+              install -m 0755 "target/${TARGET}/release/pvault" /out/pvault
+              chown "${HOST_UID}:${HOST_GID}" /out/pvault
+            '
       - name: Verify static linkage and CLI/MCP smoke tests
         env:
-          TARGET: ${{ matrix.target }}
           CARGO_VERSION: ${{ needs.validate.outputs.cargo_version }}
         run: |
           set -euo pipefail
-          BIN="target/${TARGET}/release/pvault"
+          BIN="out/pvault"
           FILE_OUT="$(file "${BIN}")"
           echo "${FILE_OUT}"
           grep -Eq "static(-pie|ally) linked" <<< "${FILE_OUT}"
@@ -348,7 +353,7 @@ jobs:
           ARCHIVE="pvault-${RELEASE_TAG}-${TARGET}.tar.gz"
           rm -rf dist
           mkdir -p dist/stage
-          install -m 0755 "target/${TARGET}/release/pvault" dist/stage/pvault
+          install -m 0755 out/pvault dist/stage/pvault
           install -m 0644 LICENSE dist/stage/LICENSE
           install -m 0644 NOTICE.md dist/stage/NOTICE.md
           tar --numeric-owner --owner=0 --group=0 \
