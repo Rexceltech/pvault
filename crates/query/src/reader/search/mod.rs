@@ -12,8 +12,8 @@ pub use crate::reader::lookup::{
     evaluate_column_constraint, project_delta_columns,
 };
 pub(crate) use dp_refine::{
-    LocalSeedClusterMeta, PssmEnrichmentScope, PssmMemberEnrichConfig,
-    build_member_enriched_query_pssm,
+    LocalSeedClusterMeta, PoolingPass1PrefilterMode, PoolingPass1SearchSpec, PssmEnrichmentScope,
+    PssmMemberEnrichConfig, build_member_enriched_query_pssm, run_pooling_pass1_search,
 };
 
 use crate::prosite::PrositePattern;
@@ -487,6 +487,23 @@ pub trait VaultSearchExt<S: VaultStorage> {
         pass_mode: HomologSearchPassMode,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> Vec<TransitiveClusterHit>;
+
+    /// Executes [`Self::search_audit_homologous_clusters`] and additionally returns whether every
+    /// emitted hit originated strictly from full-query Pass-1 BLOSUM62 `LocalSlidingWindow20` local
+    /// SW without Pass-2/3/A2 fallbacks, explicit-cluster semi-global fallbacks, or sub-window
+    /// multidomain additions (`INV-LANE7-STAGE1-REUSE-1`).
+    fn search_audit_homologous_clusters_with_provenance(
+        &self,
+        query: &[Residue],
+        explicit_cid: Option<ClusterId>,
+        pass_mode: HomologSearchPassMode,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> (Vec<TransitiveClusterHit>, bool) {
+        (
+            self.search_audit_homologous_clusters(query, explicit_cid, pass_mode, candidate_seqs),
+            false,
+        )
+    }
 
     fn extract_seed_centroids(
         &self,
@@ -971,6 +988,22 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         pass_mode: HomologSearchPassMode,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> Vec<TransitiveClusterHit> {
+        self.search_audit_homologous_clusters_with_provenance(
+            query,
+            explicit_cid,
+            pass_mode,
+            candidate_seqs,
+        )
+        .0
+    }
+
+    fn search_audit_homologous_clusters_with_provenance(
+        &self,
+        query: &[Residue],
+        explicit_cid: Option<ClusterId>,
+        pass_mode: HomologSearchPassMode,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> (Vec<TransitiveClusterHit>, bool) {
         let params = HomologSearchParams {
             min_pct_id: 20,
             min_cov: 0,
@@ -986,15 +1019,16 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         };
         if let Some(cid) = explicit_cid {
             let ctx = HomologSearchContext::new(self, query, &params);
-            return self
+            let hits = self
                 .index_view()
                 .cluster_meta(cid)
                 .and_then(|meta| ctx.build_explicit_cluster_hit(cid.get() as usize, &meta))
                 .into_iter()
                 .collect();
+            return (hits, false);
         }
         let default_bounds = homolog_centroid_len_bounds(query.len());
-        let mut hits = dp_refine::run_audit_window_search(
+        let (mut hits, is_pure_pass1_window) = dp_refine::run_audit_window_search_with_provenance(
             self,
             query,
             &params,
@@ -1002,7 +1036,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             query.len(),
             dp_refine::OrphanFallbackPolicy::Enabled,
         );
-        dp_refine::finalize_multidomain_homolog_hits(
+        let modified_by_sub_search = dp_refine::finalize_multidomain_homolog_hits_with_provenance(
             Some(self),
             query,
             &params,
@@ -1027,7 +1061,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
                 )
             },
         );
-        hits
+        (hits, is_pure_pass1_window && !modified_by_sub_search)
     }
 
     /// Extracts up to `max_seeds` strided seed centroids from `hits` aligned to `query`

@@ -1926,6 +1926,7 @@ fn evaluate_homomer_with_synthetic_mask(
         dna_translations: &[],
         primary_clusters: &clusters.clusters,
         exact_member_anchors: &clusters.exact_member_anchors,
+        pass1_reuse_provenance: &clusters.pass1_reuse_provenance,
         primary_bundles: &[],
         per_chain_hits: &empty_hits,
         paired_msa: None,

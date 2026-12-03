@@ -1562,6 +1562,7 @@ fn run_core_audit(
             dna_translations: &[],
             primary_clusters: &search.clusters,
             exact_member_anchors: &search.exact_member_anchors,
+            pass1_reuse_provenance: &search.pass1_reuse_provenance,
             primary_bundles: &[],
             per_chain_hits,
             paired_msa: None,
@@ -5022,7 +5023,7 @@ fn giant_3144aa_homolog_and_uncovered_16384aa_and_chimera_recall_end_to_end() {
     assert!(syn_rep.chains[0].seq_len == 16_384 && syn_rep.chains[0].matched_accession.is_none());
 
     let chim_res = parse_res(&format!("{dom_a_2100}GGGGSGGGGSGGGGSGGGGS{dom_b_240}"));
-    let (hits, _) = AuditSvc(&h.service).search_single_audit_chain_clusters(
+    let (hits, _, _) = AuditSvc(&h.service).search_single_audit_chain_clusters(
         &chim_res,
         false,
         None,
@@ -5109,6 +5110,7 @@ fn run_core_audit_with_hits(
             dna_translations: &[],
             primary_clusters: &search.clusters,
             exact_member_anchors: &search.exact_member_anchors,
+            pass1_reuse_provenance: &search.pass1_reuse_provenance,
             primary_bundles: &[],
             per_chain_hits,
             paired_msa: None,

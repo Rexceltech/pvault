@@ -840,9 +840,35 @@ pub(crate) fn merge_pass2_domain_hits(
     matched.extend(remaining_pass1);
 }
 
+/// Closed 1-byte provenance ADT certifying whether a chain's Stage-1 `cluster_hits` were produced
+/// exclusively by an unpinned, unforced, full-query Pass-1 primary-vault search with pairwise
+/// distinct `cluster_id`s and zero fallback/sub-segment mutations (`INV-LANE7-STAGE1-REUSE-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum Stage1Pass1ReuseProvenance {
+    #[default]
+    Ineligible = 0,
+    PureFullQueryPass1 = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Stage1Pass1ReuseProvenance>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Stage1Pass1ReuseProvenance>>() == 1);
+
+/// Returns `true` iff every hit in `hits` carries a distinct `cluster_id` (certifying absence of
+/// multi-copy tandem-repeat hits before CBS filtering, `INV-LANE7-STAGE1-REUSE-1`).
+fn has_pairwise_distinct_cluster_ids(hits: &[pvault_query::reader::TransitiveClusterHit]) -> bool {
+    if hits.len() <= 1 {
+        return true;
+    }
+    let mut ids: Vec<u32> = hits.iter().map(|h| h.cluster_id.get()).collect();
+    ids.sort_unstable();
+    ids.windows(2).all(|w| w[0] != w[1])
+}
+
 pub(crate) struct ChainAuditSearchOutcome {
     pub(crate) clusters: ChainClusterHitCsr,
     pub(crate) exact_member_anchors: Vec<Option<ExactMemberAnchor>>,
+    pub(crate) pass1_reuse_provenance: Vec<Stage1Pass1ReuseProvenance>,
 }
 
 /// Parsed labeled batch construct candidate retained for modal-cluster cold batch seeding.
@@ -1538,6 +1564,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     /// Fragment-Centroid Guard rejects promotion (either `exact_hit` failed alignment gating or
     /// its centroid is strictly fragmented/degraded relative to `matched[0]`,
     /// `INV-SEAM-STAGE1C-BRIDGE-4`).
+    ///
+    /// Returns `true` iff a fresh `Some(exact_cid)` fallback hit was inserted into `matched`.
     fn maybe_promote_exact_cluster_with_fragment_guard(
         self,
         exact_cid: ClusterId,
@@ -1545,16 +1573,16 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         pass_mode: HomologSearchPassMode,
         candidate_seqs: Option<&RoaringBitmap>,
         matched: &mut Vec<pvault_query::reader::TransitiveClusterHit>,
-    ) {
+    ) -> bool {
         if matched.first().is_some_and(|h| h.cluster_id == exact_cid) {
-            return;
+            return false;
         }
         if let Some(pos) = matched.iter().position(|h| h.cluster_id == exact_cid) {
             if !is_fragment_or_degraded_centroid_relative_to(&matched[pos], &matched[0]) {
                 let exact_hit = matched.remove(pos);
                 matched.insert(0, exact_hit);
             }
-            return;
+            return false;
         }
         let Some(exact_hit) = self
             .reader()
@@ -1562,14 +1590,16 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             .into_iter()
             .next()
         else {
-            return;
+            return false;
         };
         let guarded = matched
             .first()
             .is_some_and(|top| is_fragment_or_degraded_centroid_relative_to(&exact_hit, top));
         if !guarded {
             matched.insert(0, exact_hit);
+            return true;
         }
+        false
     }
 
     fn resolve_audit_db_search_space(self) -> (u64, u64) {
@@ -1642,16 +1672,24 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     ) -> (
         Vec<pvault_query::reader::TransitiveClusterHit>,
         Option<ExactMemberAnchor>,
+        bool,
     ) {
         let probe_variants = Self::build_exact_probe_variants(residues, blocked_n_p1_prime_scar);
         let mut exact_found = self.probe_exact_member_stage1(&probe_variants, candidate_seqs);
 
-        let mut matched = self.reader().search_audit_homologous_clusters(
-            residues,
-            search_forced_cid,
-            pass_mode,
-            candidate_seqs,
-        );
+        let (mut matched, raw_pass1_only) = self
+            .reader()
+            .search_audit_homologous_clusters_with_provenance(
+                residues,
+                search_forced_cid,
+                pass_mode,
+                candidate_seqs,
+            );
+        // Check pairwise-distinct `cluster_id`s BEFORE CBS filtering (`INV-LANE7-STAGE1-REUSE-1`)
+        // so tandem-repeat clusters never leak into single-hit Pass-1 reuse.
+        let mut is_pure_pass1 = raw_pass1_only
+            && search_forced_cid.is_none()
+            && has_pairwise_distinct_cluster_ids(&matched);
         if exact_found.is_none() {
             exact_found = self.probe_exact_member_stage2(&matched, &probe_variants, candidate_seqs);
         }
@@ -1679,16 +1717,19 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .next()
             {
                 matched.insert(0, promoted);
+                is_pure_pass1 = false;
             }
         } else if search_forced_cid.is_none() {
             if let Some((exact_cid, _)) = exact_found {
-                self.maybe_promote_exact_cluster_with_fragment_guard(
+                if self.maybe_promote_exact_cluster_with_fragment_guard(
                     exact_cid,
                     residues,
                     pass_mode,
                     candidate_seqs,
                     &mut matched,
-                );
+                ) {
+                    is_pure_pass1 = false;
+                }
             } else {
                 self.stabilize_shallow_cluster_with_near_exact_member(
                     residues,
@@ -1711,16 +1752,18 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             anchor
         });
 
-        if search_forced_cid.is_none() {
-            self.enrich_uncovered_domain_segments_pass2(
+        if search_forced_cid.is_none()
+            && self.enrich_uncovered_domain_segments_pass2(
                 residues,
                 pass_mode,
                 candidate_seqs,
                 &mut matched,
-            );
+            )
+        {
+            is_pure_pass1 = false;
         }
         matched.truncate(512);
-        (matched, exact_anchor)
+        (matched, exact_anchor, is_pure_pass1)
     }
 
     /// Bounded, tenant-isolated shallow-cluster near-exact member stabilization
@@ -1985,10 +2028,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         pass_mode: HomologSearchPassMode,
         candidate_seqs: Option<&RoaringBitmap>,
         matched: &mut Vec<pvault_query::reader::TransitiveClusterHit>,
-    ) {
+    ) -> bool {
         let flank_policy = AuditPass2FlankPolicy::from_query_len(residues.len());
         if flank_policy.requires_significant_pass1_hit() && !has_significant_pass1_hit(matched) {
-            return;
+            return false;
         }
         let max_secondary_flanks = flank_policy.max_secondary_flanks();
         let Some(Pass1CoverUncoveredPlan {
@@ -1997,7 +2040,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             uncovered_segments: initial_uncovered,
         }) = chain_eval::collect_pass1_cover_indices_and_uncovered(matched, residues.len())
         else {
-            return;
+            return false;
         };
         let topo_spans = pvault_core::biophysics::compute_soluble_core_crop(
             pvault_core::types::PolypeptideSlice::full_length(residues),
@@ -2006,7 +2049,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         if initial_uncovered.iter().all(|&(s0, e0)| {
             chain_eval::is_flank_idr_or_sp_tm_overhang(residues, s0, e0, &topo_spans)
         }) {
-            return;
+            return false;
         }
         let db_space = self.resolve_audit_db_search_space();
         let pass1_cover_topologies: Vec<(ClusterId, structural_model::DomainTopologySpan)> =
@@ -2068,7 +2111,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         }
         if !scratch.2.is_empty() {
             merge_pass2_domain_hits(matched, &cover_indices, scratch.2);
+            return true;
         }
+        false
     }
 
     pub(crate) fn search_audit_chain_clusters_prepared(
@@ -2099,6 +2144,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut hit_slots: Vec<Vec<pvault_query::reader::TransitiveClusterHit>> =
             vec![Vec::new(); n];
         let mut exact_member_anchors: Vec<Option<ExactMemberAnchor>> = vec![None; n];
+        let mut pass1_reuse_provenance: Vec<Stage1Pass1ReuseProvenance> =
+            vec![Stage1Pass1ReuseProvenance::Ineligible; n];
 
         for class in cargo_partition.classes() {
             let active_members: Vec<usize> = class
@@ -2136,14 +2183,15 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                         seeded_unique_member_sid,
                     )
                 };
-                let (raw_hits, raw_anchor) = self.search_single_audit_chain_clusters(
-                    &rep_cargo.residues,
-                    all_blocked_scar,
-                    search_forced_cid,
-                    promote_primary_cid,
-                    pass_mode,
-                    candidate_seqs,
-                );
+                let (raw_hits, raw_anchor, raw_pure_pass1) = self
+                    .search_single_audit_chain_clusters(
+                        &rep_cargo.residues,
+                        all_blocked_scar,
+                        search_forced_cid,
+                        promote_primary_cid,
+                        pass_mode,
+                        candidate_seqs,
+                    );
                 for &m in &sub_members {
                     let Some(valid) = prepared[m].as_valid_chain() else {
                         continue;
@@ -2153,6 +2201,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                         valid.cargo_offset_in_eval,
                         valid.eval_chain.residues.len(),
                     );
+                    if raw_pure_pass1
+                        && !cluster_pin.is_pinned()
+                        && valid.cargo_offset_in_eval == 0
+                        && valid.eval_chain.residues.len() == rep_cargo.residues.len()
+                    {
+                        pass1_reuse_provenance[m] = Stage1Pass1ReuseProvenance::PureFullQueryPass1;
+                    }
                     exact_member_anchors[m] = raw_anchor.map(|a| ExactMemberAnchor {
                         seq_id: a.seq_id,
                         match_frame: valid
@@ -2171,6 +2226,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         Ok(ChainAuditSearchOutcome {
             clusters,
             exact_member_anchors,
+            pass1_reuse_provenance,
         })
     }
 

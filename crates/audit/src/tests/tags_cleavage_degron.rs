@@ -149,6 +149,7 @@ fn make_monomer_audit_input<'a>(
         builtin_fusion: None,
         cluster_hits: &[],
         exact_member_anchor: None,
+        pass1_reuse_provenance: crate::search_seed::Stage1Pass1ReuseProvenance::Ineligible,
         bundle_opt: None,
         query,
         cluster_pin: crate::ClusterPin::None,

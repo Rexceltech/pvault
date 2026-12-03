@@ -26,11 +26,12 @@ use crate::reader::{
     AncestralNodeReconstruction, AsrSubstitutionModel, CentroidProfile, ClusterSelector,
     ColumnConstraint, ColumnEpistasisReport, DEFAULT_EPISTASIS_CONTACT_CUTOFF_A,
     EpistasisGatingMode, EpistasisPoolPass2Policy, HoistedColumn3dContacts, HomologSearchParams,
-    LookupQuery, POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, PrositeScanMode,
-    ProteinDomainArchitecture, Query3dEvidenceSource, StructuralMsaAugConfig,
-    StructuralMsaAugInput, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit, TreeNodeId,
-    VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
-    build_pooled_epistasis_table_with_env_and_3di,
+    LookupQuery, POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams,
+    PrecomputedPrimarySearchHits, PrositeScanMode, ProteinDomainArchitecture,
+    Query3dEvidenceSource, StructuralMsaAugConfig, StructuralMsaAugInput, TreeAlgorithm,
+    TreeBuildQuery, TreeLeafLimit, TreeNodeId, VaultConservationExt, VaultEpistasisExt,
+    VaultLookupExt, VaultSearchExt, VaultTreeExt, build_pooled_epistasis_table_with_env_and_3di,
+    stage_pooled_sequence_msa_with_env_vaults,
 };
 use crate::service::{
     HomologClusterHitDto, HomologSearchDto, LookupEnrichment, MetadataFilterSpec,
@@ -77,7 +78,7 @@ pub fn project_chain_ca_coords_onto_anchor(
 }
 
 /// Cohesive options bundle for [`VaultService::build_hoisted_epistasis_table_with_options`]
-/// (`INV-PLMDCA-LAZY-GATE-1`, `INV-POOL-PASS2-POLICY-1`).
+/// (`INV-PLMDCA-LAZY-GATE-1`, `INV-POOL-PASS2-POLICY-1`, `INV-LANE7-STAGE1-REUSE-1`).
 #[derive(Copy, Clone)]
 pub struct HoistedEpistasisBuildOptions<'a> {
     pub filtered_seqs: Option<&'a RoaringBitmap>,
@@ -87,6 +88,9 @@ pub struct HoistedEpistasisBuildOptions<'a> {
     pub precomputed_3d: Option<&'a PrecomputedCluster3d>,
     pub potts_policy: pvault_core::epistasis::PottsSolvePolicy,
     pub pass2_policy: EpistasisPoolPass2Policy,
+    /// Optional request-scoped Stage-1 primary-vault Pass-1 hits verified before pooling reuse
+    /// (`INV-LANE7-STAGE1-REUSE-1`). Defaults to `None` (fresh search).
+    pub precomputed_primary_hits: Option<PrecomputedPrimarySearchHits<'a>>,
 }
 
 impl Default for HoistedEpistasisBuildOptions<'_> {
@@ -100,6 +104,7 @@ impl Default for HoistedEpistasisBuildOptions<'_> {
             precomputed_3d: None,
             potts_policy: pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
             pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
+            precomputed_primary_hits: None,
         }
     }
 }
@@ -1056,6 +1061,7 @@ impl<S: VaultStorage> VaultService<S> {
                 apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
                 potts_policy: options.potts_policy,
                 pass2_policy: options.pass2_policy,
+                precomputed_primary_hits: options.precomputed_primary_hits,
                 ..PooledEpistasisParams::default()
             };
             let env_refs: Vec<&crate::reader::VaultReader<S>> =
@@ -1072,14 +1078,13 @@ impl<S: VaultStorage> VaultService<S> {
                     query_3d: Self::query_3d_source_from_precomputed(options.precomputed_3d),
                     config: StructuralMsaAugConfig::default(),
                 });
-            if let Ok(Some(pooled)) = build_pooled_epistasis_table_with_env_and_3di(
+            if let Some(staged) = stage_pooled_sequence_msa_with_env_vaults(
                 &self.reader,
                 &env_refs,
                 &clade.centroid_residues,
                 &pool_params,
-                struct_aug.as_ref(),
-            ) && (pooled.pooled_cluster_count > 1 || pooled.structural_aug.added_rows() > 0)
-                && pooled.clade_profile.neff > clade.neff
+            ) && let Some(pooled) =
+                staged.finalize_if_improves_over(clade.neff, struct_aug.as_ref())
             {
                 clade = pooled.clade_profile;
                 hoisted_opt = Some(pooled.hoisted);

@@ -20,12 +20,13 @@ use pvault_codec::delta_codec::{
     DeltaDecodeContext, decode_record_to_centroid_columns_prefix_with_lut_into,
     decode_record_to_sequence_with_lut_into,
 };
+use pvault_core::blosum::BLOSUM62_SCORES;
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::search::{
-    AlignerScratch, CentroidAlignment, HomologSearchPassMode, PSSM_PROJECTED_GAP_BYTE,
-    Pssm3MerDiagonalPrefilter, PssmAlignmentOptions, PssmLocalCentroidSpec,
-    PssmProjectedMemberSlab, PssmProjectedRowMeta, PssmSeedCentroid, QueryKmerScorer,
-    QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN, SeqAlignmentOptions,
+    AlignerScratch, CentroidAlignment, CompositionBiasMode, HomologSearchPassMode,
+    PSSM_PROJECTED_GAP_BYTE, Pssm3MerDiagonalPrefilter, PssmAlignmentOptions,
+    PssmLocalCentroidSpec, PssmProjectedMemberSlab, PssmProjectedRowMeta, PssmSeedCentroid,
+    QueryKmerScorer, QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN, SeqAlignmentOptions,
     align_pssm_local_sw_scratch_target_centroid, align_query_local_sw_scratch_target,
     compute_karlin_altschul_stats_with_num_seqs, homolog_centroid_len_bounds,
     with_tls_aligner_scratch,
@@ -2443,14 +2444,14 @@ fn merge_audit_pass1_with_host_containment<S: VaultStorage>(
     }
 }
 
-pub(super) fn run_audit_window_search<S: VaultStorage>(
+pub(super) fn run_audit_window_search_with_provenance<S: VaultStorage>(
     reader: &VaultReader<S>,
     window_query: &[Residue],
     params: &HomologSearchParams<'_>,
     centroid_len_bounds: (u16, u16),
     full_query_len: usize,
     orphan_policy: OrphanFallbackPolicy,
-) -> Vec<TransitiveClusterHit> {
+) -> (Vec<TransitiveClusterHit>, bool) {
     if !matches!(
         params.pass_mode,
         HomologSearchPassMode::TwoPassForced | HomologSearchPassMode::ThreePassIterative
@@ -2464,12 +2465,12 @@ pub(super) fn run_audit_window_search<S: VaultStorage>(
         );
         if let Some(mut fast_hits) = ctx.try_fast_audit_pass1() {
             merge_audit_pass1_with_host_containment(reader, &mut ctx, &mut fast_hits);
-            return fast_hits;
+            return (fast_hits, true);
         }
         let mut pass1_hits = ctx.run_pass1();
         merge_audit_pass1_with_host_containment(reader, &mut ctx, &mut pass1_hits);
         if !pass1_hits.is_empty() || params.external_seed_centroids.is_empty() {
-            return pass1_hits;
+            return (pass1_hits, true);
         }
     }
     let mut hits = run_window_homolog_search(
@@ -2481,10 +2482,29 @@ pub(super) fn run_audit_window_search<S: VaultStorage>(
         orphan_policy,
     );
     sort_audit_homolog_hits_for_reader(reader, &mut hits);
-    hits
+    (hits, false)
 }
 
-pub(super) fn finalize_multidomain_homolog_hits<S: VaultStorage, F>(
+pub(super) fn run_audit_window_search<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    window_query: &[Residue],
+    params: &HomologSearchParams<'_>,
+    centroid_len_bounds: (u16, u16),
+    full_query_len: usize,
+    orphan_policy: OrphanFallbackPolicy,
+) -> Vec<TransitiveClusterHit> {
+    run_audit_window_search_with_provenance(
+        reader,
+        window_query,
+        params,
+        centroid_len_bounds,
+        full_query_len,
+        orphan_policy,
+    )
+    .0
+}
+
+pub(super) fn finalize_multidomain_homolog_hits_with_provenance<S: VaultStorage, F>(
     reader: Option<&VaultReader<S>>,
     query: &[Residue],
     params: &HomologSearchParams<'_>,
@@ -2492,16 +2512,19 @@ pub(super) fn finalize_multidomain_homolog_hits<S: VaultStorage, F>(
     ranking_order: HitRankingOrder,
     hits: &mut Vec<TransitiveClusterHit>,
     mut sub_search: F,
-) where
+) -> bool
+where
     F: FnMut(&[Residue], (u16, u16)) -> Vec<TransitiveClusterHit>,
 {
     let full_len = query.len();
+    let mut modified_by_sub_search = false;
     if hits.is_empty() && full_len >= 60 && default_bounds.0 > 20 {
         *hits = sub_search(query, (20, default_bounds.1));
         sort_hits_with_order(reader, hits, ranking_order);
+        modified_by_sub_search = true;
     }
     if hits.is_empty() || full_len < 60 {
-        return;
+        return modified_by_sub_search;
     }
     let top_s0 = usize::from(hits[0].query_span.start_1based() - 1);
     let top_e0 = usize::from(hits[0].query_span.end_1based()).min(full_len);
@@ -2510,7 +2533,7 @@ pub(super) fn finalize_multidomain_homolog_hits<S: VaultStorage, F>(
         && full_len.saturating_sub(top_e0) < MIN_UNCOVERED_DOMAIN_LEN
     {
         partition_domain_leaders_first(hits);
-        return;
+        return modified_by_sub_search;
     }
     let uncovered = extract_uncovered_domain_segments(full_len, hits);
     let mut added_any = false;
@@ -2543,6 +2566,579 @@ pub(super) fn finalize_multidomain_homolog_hits<S: VaultStorage, F>(
     }
     if added_any {
         sort_hits_with_order(reader, hits, ranking_order);
+        modified_by_sub_search = true;
     }
     partition_domain_leaders_first(hits);
+    modified_by_sub_search
+}
+
+pub(super) fn finalize_multidomain_homolog_hits<S: VaultStorage, F>(
+    reader: Option<&VaultReader<S>>,
+    query: &[Residue],
+    params: &HomologSearchParams<'_>,
+    default_bounds: (u16, u16),
+    ranking_order: HitRankingOrder,
+    hits: &mut Vec<TransitiveClusterHit>,
+    sub_search: F,
+) where
+    F: FnMut(&[Residue], (u16, u16)) -> Vec<TransitiveClusterHit>,
+{
+    let _ = finalize_multidomain_homolog_hits_with_provenance(
+        reader,
+        query,
+        params,
+        default_bounds,
+        ranking_order,
+        hits,
+        sub_search,
+    );
+}
+
+/// Upper query-length ceiling (`512 aa`, matching the `64 × 8`-residue band modulus of
+/// [`Pssm3MerDiagonalPrefilter`]) for `Pass1Only` MMseqs2-style prefilter ranking
+/// (`INV-LANE7-PASS1ONLY-MMSEQS-PREFILTER-3`). Queries `> 512 aa` fall back unconditionally to
+/// exact un-stopped `QueryKmerScorer`.
+const POOLING_PSSM3MER_MAX_QUERY_LEN: usize = 512;
+/// Parallel rank-ordered chunk width inside `Pass1Only` pooling DP.
+const POOLING_RANKED_DP_CHUNK_SIZE: usize = 16;
+/// Minimum evaluated candidates and consecutive rank-ordered misses required before halting
+/// `Pass1Only` chunked DP (`INV-LANE7-PASS1ONLY-MMSEQS-PREFILTER-3`).
+const POOLING_RANKED_DP_MISS_STOP: usize = 48;
+
+/// Closed 1-byte mode governing Pass-1 prefilter & DP execution inside
+/// [`run_pooling_pass1_search`] (`INV-LANE7-POOL-REDUNDANCY-ELIM-2`,
+/// `INV-LANE7-PASS1ONLY-MMSEQS-PREFILTER-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PoolingPass1PrefilterMode {
+    /// Exact `QueryKmerScorer` top-256 shortlist + `push_pass1_candidate_hits` + full un-stopped
+    /// evaluation (`FullAdaptive`: `0.0 ULP` algebraic bit-identity with baseline).
+    ExactQueryKmerFull = 0,
+    /// `Pass1Only` pre-flight audit acceleration: single-hit `align_pass1_candidate` + L1D
+    /// `Pssm3MerDiagonalPrefilter` shortlist ranking & deterministic rank-ordered chunked DP
+    /// (falling back automatically to un-stopped `QueryKmerScorer` outside `15..=512 aa` or when
+    /// `!has_postings()`).
+    Pass1OnlyMmseqsPssm3MerAdaptive = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<PoolingPass1PrefilterMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PoolingPass1PrefilterMode>>() == 1);
+
+/// Cohesive request bundle for [`run_pooling_pass1_search`] (`INV-LANE7-STAGE1-REUSE-1`,
+/// `INV-LANE7-POOL-REDUNDANCY-ELIM-2`, `INV-LANE7-PASS1ONLY-MMSEQS-PREFILTER-3`).
+#[derive(Copy, Clone)]
+pub(crate) struct PoolingPass1SearchSpec<'a> {
+    pub(crate) search_params: &'a HomologSearchParams<'a>,
+    pub(crate) prefilter_mode: PoolingPass1PrefilterMode,
+    /// Set strictly when `primary_cluster_id` has byte-exact centroid equality with `anchor_residues`
+    /// and is admitted by `filtered_seqs`; actual self-DP and `finalize_multidomain_homolog_hits`
+    /// skipping is gated further by [`certify_primary_self_skip`].
+    pub(crate) exact_primary_anchor_cid: Option<ClusterId>,
+    /// Pre-verified vault/sequence/filter-matched Stage-1 Pass-1 hits (validated per-hit inside
+    /// [`build_validated_reused_hit_index`] against `HomologSearchContext`).
+    pub(crate) precomputed_hits: Option<&'a [TransitiveClusterHit]>,
+}
+
+/// Exact De Morgan predicate matching `push_pass1_candidate_hits`'s tandem-repeat flank entry
+/// condition (`INV-LANE7-STAGE1-REUSE-1`): returns `true` iff `hit.query_span` leaves enough
+/// uncovered flank length on either side of `anchor_len` that `push_pass1_candidate_hits` would
+/// probe secondary repeat alignments.
+#[inline]
+fn has_unprobed_repeat_flank_room(hit: &TransitiveClusterHit, anchor_len: usize) -> bool {
+    let min_repeat_seg = usize::from(hit.centroid_len).div_ceil(2).max(20);
+    let p_s0 = usize::from(hit.query_span.start_1based().saturating_sub(1));
+    let p_e0 = usize::from(hit.query_span.end_1based()).min(anchor_len);
+    p_e0 > p_s0
+        && (p_e0 - p_s0) >= 15
+        && (p_s0 >= min_repeat_seg || anchor_len.saturating_sub(p_e0) >= min_repeat_seg)
+}
+
+#[inline]
+fn is_better_reused_hit(cand: &TransitiveClusterHit, existing: &TransitiveClusterHit) -> bool {
+    (
+        cand.alignment_score,
+        cand.pct_id_aligned,
+        cand.cov_query,
+        core::cmp::Reverse(cand.query_span.start()),
+    ) > (
+        existing.alignment_score,
+        existing.pct_id_aligned,
+        existing.cov_query,
+        core::cmp::Reverse(existing.query_span.start()),
+    )
+}
+
+/// Validates and indexes `precomputed_hits` against `ctx`'s active vault metadata, native centroid
+/// length bounds, `min_pass1_score_for_len`, statistical gates, and `ExactQueryKmerFull` flank-repeat
+/// guard (`INV-LANE7-STAGE1-REUSE-1`). Returns a strictly ascending `(cluster_id, hit_idx)` table.
+fn build_validated_reused_hit_index<S: VaultStorage>(
+    ctx: &HomologSearchContext<'_, S>,
+    precomputed_hits: Option<&[TransitiveClusterHit]>,
+    prefilter_mode: PoolingPass1PrefilterMode,
+) -> Vec<(u32, usize)> {
+    let Some(hits) = precomputed_hits else {
+        return Vec::new();
+    };
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    let view = ctx.reader.index_view();
+    let anchor_len = ctx.query.len();
+    let mut entries: Vec<(u32, usize)> = Vec::with_capacity(hits.len());
+    for (idx, h) in hits.iter().enumerate() {
+        let Some(meta) = view.cluster_meta(h.cluster_id) else {
+            continue;
+        };
+        if meta.first_seq_id != h.centroid_seq_id.get()
+            || meta.centroid_len != h.centroid_len
+            || meta.member_count != h.member_count
+        {
+            continue;
+        }
+        if h.centroid_len < ctx.min_centroid_len || h.centroid_len > ctx.max_centroid_len {
+            continue;
+        }
+        let min_score = ctx.min_pass1_score_for_len(h.centroid_len).max(1);
+        if h.aln_len == 0
+            || h.alignment_score < min_score
+            || !h.e_value.is_finite()
+            || h.e_value < 0.0
+            || !h.bit_score.is_finite()
+            || h.bit_score <= 0.0
+            || h.pct_id_to_query < ctx.params.min_pct_id
+            || ctx
+                .params
+                .max_e_value
+                .is_some_and(|ev| h.e_value > ev.get())
+            || usize::from(h.query_span.end_1based()) > anchor_len
+        {
+            continue;
+        }
+        if prefilter_mode == PoolingPass1PrefilterMode::ExactQueryKmerFull
+            && has_unprobed_repeat_flank_room(h, anchor_len)
+        {
+            continue;
+        }
+        entries.push((h.cluster_id.get(), idx));
+    }
+    entries.sort_unstable_by_key(|&(cid, _)| cid);
+    let mut deduped: Vec<(u32, usize)> = Vec::with_capacity(entries.len());
+    for (cid, idx) in entries {
+        if let Some(last) = deduped.last_mut()
+            && last.0 == cid
+        {
+            if is_better_reused_hit(&hits[idx], &hits[last.1]) {
+                last.1 = idx;
+            }
+        } else {
+            deduped.push((cid, idx));
+        }
+    }
+    deduped
+}
+
+/// Certifies whether `exact_primary_anchor_cid` is algebraically guaranteed to achieve the unique
+/// global maximum Local Smith–Waterman score along the ungapped `[0, L)` self-diagonal and clear
+/// `finalize_hit` (`INV-LANE7-POOL-REDUNDANCY-ELIM-2`).
+fn certify_primary_self_skip<S: VaultStorage>(
+    ctx: &HomologSearchContext<'_, S>,
+    exact_primary_anchor_cid: Option<ClusterId>,
+    primary_in_candidates: bool,
+) -> Option<ClusterId> {
+    let cid = exact_primary_anchor_cid?;
+    if !primary_in_candidates || ctx.query.is_empty() {
+        return None;
+    }
+    let meta = ctx.reader.index_view().cluster_meta(cid)?;
+    let l_u16 = u16::try_from(ctx.query.len()).ok()?;
+    if meta.centroid_len != l_u16
+        || meta.centroid_len < ctx.min_centroid_len
+        || meta.centroid_len > ctx.max_centroid_len
+    {
+        return None;
+    }
+    let comp_bias = ctx.precomputed_comp_bias();
+    let mut s_self = 0i32;
+    for (i, &res) in ctx.query.iter().enumerate() {
+        let code = res.as_usize();
+        if code >= 20 {
+            return None;
+        }
+        let bias = comp_bias.and_then(|b| b.get(i).copied()).unwrap_or(0);
+        let d_i = i32::from(BLOSUM62_SCORES[code][code]) + i32::from(bias);
+        if d_i <= 0 {
+            return None;
+        }
+        s_self = s_self.checked_add(d_i)?;
+    }
+    if s_self < ctx.min_pass1_score_for_len(l_u16).max(1) {
+        return None;
+    }
+    let ka = compute_karlin_altschul_stats_with_num_seqs(
+        s_self,
+        ctx.full_query_len_u16,
+        l_u16,
+        ctx.db_total_residues,
+        ctx.db_num_seqs,
+    );
+    let ev_cap = ctx.params.max_e_value.map_or(
+        PASS2_TWILIGHT_MAX_E_VALUE,
+        pvault_core::EValueThreshold::get,
+    );
+    (ka.e_value.is_finite() && ka.e_value <= ev_cap).then_some(cid)
+}
+
+#[inline]
+fn lookup_reused_hit<'a>(
+    raw_cid: u32,
+    reused_by_cid: &[(u32, usize)],
+    reused_hits: &'a [TransitiveClusterHit],
+) -> Option<&'a TransitiveClusterHit> {
+    let pos = reused_by_cid
+        .binary_search_by_key(&raw_cid, |&(k, _)| k)
+        .ok()?;
+    reused_hits.get(reused_by_cid[pos].1)
+}
+
+struct PoolingCandidateEvalCtx<'a> {
+    prefilter_mode: PoolingPass1PrefilterMode,
+    certified_skip_cid: Option<ClusterId>,
+    reused_hits: &'a [TransitiveClusterHit],
+    reused_by_cid: &'a [(u32, usize)],
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "c_idx is bounded by view.num_clusters() <= u32::MAX"
+)]
+fn eval_pooling_unranked_candidates<S: VaultStorage>(
+    ctx: &HomologSearchContext<'_, S>,
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    candidates: Vec<usize>,
+    eval: &PoolingCandidateEvalCtx<'_>,
+) -> Vec<TransitiveClusterHit> {
+    candidates
+        .into_par_iter()
+        .fold(Vec::new, |mut acc, c_idx| {
+            let raw_cid = c_idx as u32;
+            let Some(cid) = ClusterId::new(raw_cid) else {
+                return acc;
+            };
+            if eval.certified_skip_cid == Some(cid) {
+                return acc;
+            }
+            if let Some(hit) = lookup_reused_hit(raw_cid, eval.reused_by_cid, eval.reused_hits) {
+                acc.push(hit.clone());
+                return acc;
+            }
+            let Some(meta) = view.cluster_meta(cid) else {
+                return acc;
+            };
+            if ctx.enforce_len_bounds_on_small_vault
+                && (meta.centroid_len < ctx.min_centroid_len
+                    || meta.centroid_len > ctx.max_centroid_len)
+            {
+                return acc;
+            }
+            with_tls_aligner_scratch(|scratch| match eval.prefilter_mode {
+                PoolingPass1PrefilterMode::ExactQueryKmerFull => {
+                    ctx.push_pass1_candidate_hits(c_idx, &meta, scratch, &mut acc);
+                }
+                PoolingPass1PrefilterMode::Pass1OnlyMmseqsPssm3MerAdaptive => {
+                    if let Some(hit) = ctx.align_pass1_candidate(c_idx, &meta, scratch) {
+                        acc.push(hit);
+                    }
+                }
+            });
+            acc
+        })
+        .reduce(Vec::new, |mut a, b| {
+            a.extend(b);
+            a
+        })
+}
+
+fn eval_pooling_ranked_chunks<S: VaultStorage>(
+    ctx: &HomologSearchContext<'_, S>,
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    ranked_cids: &[u32],
+    eval: &PoolingCandidateEvalCtx<'_>,
+) -> Vec<TransitiveClusterHit> {
+    let mut hits = Vec::new();
+    let mut evaluated = 0usize;
+    let mut consecutive_misses = 0usize;
+    for chunk in ranked_cids.chunks(POOLING_RANKED_DP_CHUNK_SIZE) {
+        let chunk_results: Vec<(bool, Option<TransitiveClusterHit>)> = chunk
+            .par_iter()
+            .map(|&raw_cid| {
+                let Some(cid) = ClusterId::new(raw_cid) else {
+                    return (false, None);
+                };
+                if eval.certified_skip_cid == Some(cid) {
+                    return (true, None);
+                }
+                if let Some(hit) = lookup_reused_hit(raw_cid, eval.reused_by_cid, eval.reused_hits)
+                {
+                    return (true, Some(hit.clone()));
+                }
+                let Some(meta) = view.cluster_meta(cid) else {
+                    return (false, None);
+                };
+                let aligned = with_tls_aligner_scratch(|scratch| {
+                    ctx.align_pass1_candidate(raw_cid as usize, &meta, scratch)
+                });
+                (aligned.is_some(), aligned)
+            })
+            .collect();
+        for (is_hit, hit_opt) in chunk_results {
+            evaluated += 1;
+            if is_hit {
+                consecutive_misses = 0;
+                if let Some(h) = hit_opt {
+                    hits.push(h);
+                }
+            } else {
+                consecutive_misses += 1;
+            }
+        }
+        if evaluated >= POOLING_RANKED_DP_MISS_STOP
+            && consecutive_misses >= POOLING_RANKED_DP_MISS_STOP
+        {
+            break;
+        }
+    }
+    hits
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "total_clusters <= SHORTLIST_CAP_SINGLE_PASS <= u32::MAX"
+)]
+fn collect_small_vault_pooling_candidates<S: VaultStorage>(
+    ctx: &HomologSearchContext<'_, S>,
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    total_clusters: usize,
+) -> Vec<usize> {
+    let mut out = Vec::with_capacity(total_clusters);
+    for c_idx in 0..total_clusters {
+        if let Some(cid) = ClusterId::new(c_idx as u32)
+            && let Some(meta) = view.cluster_meta(cid)
+        {
+            if ctx.enforce_len_bounds_on_small_vault
+                && (meta.centroid_len < ctx.min_centroid_len
+                    || meta.centroid_len > ctx.max_centroid_len)
+            {
+                continue;
+            }
+            if let Some(filter_bm) = ctx.params.candidate_seqs
+                && filter_bm.range_cardinality(meta.seq_id_range()) == 0
+            {
+                continue;
+            }
+            out.push(c_idx);
+        }
+    }
+    out
+}
+
+enum PoolingPass1Candidates {
+    /// Descending `(diag_score DESC, is_exact_syncmer DESC, c_idx ASC)` candidates eligible for
+    /// deterministic chunked stopping (`INV-LANE7-PASS1ONLY-MMSEQS-PREFILTER-3`).
+    RankedPssm3Mer(Vec<u32>),
+    /// Unranked / full-evaluation candidates (`ExactQueryKmerFull`, `L < 15`, `L > 512`, small
+    /// vault, no syncmer index, or `!pssm_prefilter.has_postings()`).
+    UnrankedFull(Vec<usize>),
+}
+
+impl PoolingPass1Candidates {
+    fn contains_cid(&self, cid: ClusterId) -> bool {
+        let raw = cid.get();
+        match self {
+            Self::RankedPssm3Mer(v) => v.contains(&raw),
+            Self::UnrankedFull(v) => v.binary_search(&(raw as usize)).is_ok(),
+        }
+    }
+}
+
+fn select_pooling_pass1_candidates<S: VaultStorage>(
+    ctx: &HomologSearchContext<'_, S>,
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    prefilter_mode: PoolingPass1PrefilterMode,
+) -> PoolingPass1Candidates {
+    let total_clusters = view.num_clusters();
+    let candidate_seqs = ctx.params.candidate_seqs;
+    let shortlist_cap = ctx.shortlist_cap();
+
+    if ctx.query.len() < 5 {
+        return match classify_cluster_scan_scope(view, candidate_seqs, SYNCMER_SHORTLIST_GATE) {
+            NarrowedClusterScan::SmallVaultFullScan => PoolingPass1Candidates::UnrankedFull(
+                collect_small_vault_pooling_candidates(ctx, view, total_clusters),
+            ),
+            NarrowedClusterScan::NarrowedSubset(cids) => PoolingPass1Candidates::UnrankedFull(cids),
+            NarrowedClusterScan::UnboundedLargeVault => {
+                PoolingPass1Candidates::UnrankedFull(Vec::new())
+            }
+        };
+    }
+
+    if total_clusters <= shortlist_cap {
+        return PoolingPass1Candidates::UnrankedFull(collect_small_vault_pooling_candidates(
+            ctx,
+            view,
+            total_clusters,
+        ));
+    }
+
+    let use_pssm3mer = prefilter_mode == PoolingPass1PrefilterMode::Pass1OnlyMmseqsPssm3MerAdaptive
+        && ctx.query.len() >= SYNCMER_BYPASS_QUERY_LEN
+        && ctx.query.len() <= POOLING_PSSM3MER_MAX_QUERY_LEN
+        && ctx.params.comp_bias == CompositionBiasMode::LocalSlidingWindow20;
+
+    let stage0_raw = if ctx.query.len() >= SYNCMER_BYPASS_QUERY_LEN {
+        view.syncmer_index().and_then(|syncmer_view| {
+            query_syncmer_shortlist_with_bounds(
+                syncmer_view,
+                ctx.query,
+                view,
+                candidate_seqs,
+                (ctx.min_centroid_len, ctx.max_centroid_len),
+                SYNCMER_SHORTLIST_GATE,
+            )
+            .map(|raw| (syncmer_view, raw))
+        })
+    } else {
+        None
+    };
+
+    if let Some((syncmer_view, raw_shortlist)) = stage0_raw {
+        if use_pssm3mer {
+            let prior_pssm = QueryPssmProfile::from_query_blosum62_prior(ctx.query);
+            let pssm_prefilter = Pssm3MerDiagonalPrefilter::build(&prior_pssm);
+            let mut shortlist = raw_shortlist.clone();
+            ctx.expand_sparse_pass1_syncmer_shortlist_with_prior(
+                syncmer_view,
+                view,
+                Some(&prior_pssm),
+                &mut shortlist,
+            );
+            if pssm_prefilter.has_postings() {
+                let ranked = ctx.score_pass1_shortlist_pssm3mer_ranked(
+                    view,
+                    &pssm_prefilter,
+                    &shortlist,
+                    &raw_shortlist,
+                    shortlist_cap,
+                );
+                return PoolingPass1Candidates::RankedPssm3Mer(ranked);
+            }
+            let scorer = QueryKmerScorer::new(ctx.query);
+            let sel = ctx.score_pass1_shortlist_clusters(view, &scorer, shortlist, shortlist_cap);
+            return PoolingPass1Candidates::UnrankedFull(sel.into_id_sorted_usize_vec());
+        }
+        let mut shortlist = raw_shortlist;
+        ctx.expand_sparse_pass1_syncmer_shortlist(syncmer_view, view, &mut shortlist);
+        let scorer = QueryKmerScorer::new(ctx.query);
+        let sel = ctx.score_pass1_shortlist_clusters(view, &scorer, shortlist, shortlist_cap);
+        return PoolingPass1Candidates::UnrankedFull(sel.into_id_sorted_usize_vec());
+    }
+
+    let scorer = QueryKmerScorer::new(ctx.query);
+    let sel = match classify_cluster_scan_scope(view, candidate_seqs, SYNCMER_SHORTLIST_GATE) {
+        NarrowedClusterScan::SmallVaultFullScan => {
+            ctx.scan_pass1_dense_fallback(view, &scorer, shortlist_cap)
+        }
+        NarrowedClusterScan::NarrowedSubset(cids) => {
+            ctx.score_pass1_shortlist_clusters(view, &scorer, cids, shortlist_cap)
+        }
+        NarrowedClusterScan::UnboundedLargeVault => {
+            return PoolingPass1Candidates::UnrankedFull(Vec::new());
+        }
+    };
+    PoolingPass1Candidates::UnrankedFull(sel.into_id_sorted_usize_vec())
+}
+
+/// Executes Pass-1 primary-vault pooling search with provenance-certified Stage-1 hit reuse
+/// (`INV-LANE7-STAGE1-REUSE-1`), algebraically certified primary self-DP skip
+/// (`INV-LANE7-POOL-REDUNDANCY-ELIM-2`), and `Pass1Only`-scoped `MMseqs2` L1D prefilter chunked DP
+/// (`INV-LANE7-PASS1ONLY-MMSEQS-PREFILTER-3`).
+pub(crate) fn run_pooling_pass1_search<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    anchor_residues: &[Residue],
+    spec: &PoolingPass1SearchSpec<'_>,
+) -> Vec<TransitiveClusterHit> {
+    let effective_bounds = spec
+        .search_params
+        .resolved_centroid_len_bounds(anchor_residues.len());
+    let ctx = HomologSearchContext::new_with_bounds_and_full_len(
+        reader,
+        anchor_residues,
+        spec.search_params,
+        effective_bounds,
+        anchor_residues.len(),
+    );
+    let view = reader.index_view();
+    let candidates = select_pooling_pass1_candidates(&ctx, &view, spec.prefilter_mode);
+    let primary_in_candidates = spec
+        .exact_primary_anchor_cid
+        .is_some_and(|cid| candidates.contains_cid(cid));
+    let certified_skip_cid =
+        certify_primary_self_skip(&ctx, spec.exact_primary_anchor_cid, primary_in_candidates);
+    let reused_hits = spec.precomputed_hits.unwrap_or(&[]);
+    let reused_by_cid =
+        build_validated_reused_hit_index(&ctx, spec.precomputed_hits, spec.prefilter_mode);
+    let eval = PoolingCandidateEvalCtx {
+        prefilter_mode: spec.prefilter_mode,
+        certified_skip_cid,
+        reused_hits,
+        reused_by_cid: &reused_by_cid,
+    };
+
+    let mut hits = match candidates {
+        PoolingPass1Candidates::RankedPssm3Mer(ranked) => {
+            eval_pooling_ranked_chunks(&ctx, &view, &ranked, &eval)
+        }
+        PoolingPass1Candidates::UnrankedFull(unranked) => {
+            eval_pooling_unranked_candidates(&ctx, &view, unranked, &eval)
+        }
+    };
+    sort_homolog_hits(&mut hits);
+
+    if certified_skip_cid.is_some() {
+        return hits;
+    }
+    let enforce_sub_bounds = !matches!(
+        spec.search_params.centroid_len_policy,
+        CentroidLengthPolicy::StrictNativeBounds
+    );
+    finalize_multidomain_homolog_hits(
+        Some(reader),
+        anchor_residues,
+        spec.search_params,
+        effective_bounds,
+        HitRankingOrder::Standard,
+        &mut hits,
+        |sub_q, bounds| {
+            let sub_params = HomologSearchParams {
+                external_seed_centroids: &[],
+                centroid_len_policy: if enforce_sub_bounds {
+                    CentroidLengthPolicy::ExplicitBounds {
+                        min_len: bounds.0,
+                        max_len: bounds.1,
+                    }
+                } else {
+                    CentroidLengthPolicy::StrictNativeBounds
+                },
+                ..*spec.search_params
+            };
+            run_window_homolog_search(
+                reader,
+                sub_q,
+                &sub_params,
+                bounds,
+                anchor_residues.len(),
+                OrphanFallbackPolicy::Disabled,
+            )
+        },
+    );
+    hits
 }

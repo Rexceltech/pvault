@@ -32,7 +32,8 @@ use pvault_core::types::{
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::reader::{
-    Centroid3dCoreState, CladeConservationProfile, HoistedClusterEpistasisTable, VaultViewportExt,
+    Centroid3dCoreState, CladeConservationProfile, HoistedClusterEpistasisTable,
+    PrecomputedPrimarySearchHits, VaultIdentityFingerprint, VaultViewportExt,
 };
 use pvault_query::service::EpistasisPoolPass2Policy;
 use pvault_query::service::discovery::{HoistedEpistasisBuildOptions, PrecomputedCluster3d};
@@ -3579,6 +3580,7 @@ pub(crate) struct DomainTableCacheRequest<'a> {
     pub(crate) potts_policy: PottsSolvePolicy,
     pub(crate) pass2_policy: EpistasisPoolPass2Policy,
     pub(crate) pinned_seq_id: Option<SeqId>,
+    pub(crate) precomputed_primary_hits: Option<PrecomputedPrimarySearchHits<'a>>,
 }
 
 struct PendingMultidomainWindow {
@@ -3828,6 +3830,41 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             })
     }
 
+    fn build_segment_table_cache_request<'a>(
+        self,
+        input: &'a SingleChainAuditInput<'a>,
+        seg: &DomainCoverSegment<'_>,
+        cluster_plans: &[PreReducedClusterBuildPlan],
+        pre_resolved_3d: Option<&'a PrecomputedCluster3d>,
+        precomputed_primary_hits: Option<PrecomputedPrimarySearchHits<'a>>,
+    ) -> DomainTableCacheRequest<'a> {
+        let query = input.query;
+        let plan = cluster_plans
+            .iter()
+            .find(|p| p.cluster_id == seg.hit.cluster_id)
+            .copied()
+            .unwrap_or(PreReducedClusterBuildPlan {
+                cluster_id: seg.hit.cluster_id,
+                pass2_policy: initial_primary_pool_pass2_policy(query, input.explicit_parent),
+                potts_policy: initial_potts_solve_policy(query, seg.is_primary),
+                use_primary_3d: seg.is_primary && pre_resolved_3d.is_some(),
+            });
+        let pinned_seq_id = seg
+            .is_primary
+            .then(|| self.resolve_primary_segment_pinned_seq_id(input, plan.cluster_id))
+            .flatten();
+        DomainTableCacheRequest {
+            cluster_id: plan.cluster_id,
+            query,
+            pre_resolved_3d,
+            use_primary_3d: plan.use_primary_3d,
+            potts_policy: plan.potts_policy,
+            pass2_policy: plan.pass2_policy,
+            pinned_seq_id,
+            precomputed_primary_hits: seg.is_primary.then_some(precomputed_primary_hits).flatten(),
+        }
+    }
+
     fn evaluate_multidomain_phase_a_windows(
         self,
         ctx: &Stage2WindowCtx<'_>,
@@ -3840,6 +3877,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mpnn_models = self.mpnn_models();
         let segments = ctx.stage1.domain_arch.segments();
         let mut pending_windows: Vec<PendingMultidomainWindow> = Vec::with_capacity(segments.len());
+        let precomputed_primary_hits = self.build_precomputed_primary_hits(input);
 
         // Pre-reduce per-`ClusterId` 3-field policy supremum before Phase A so every `ClusterId`
         // is built once at its final supremum prior to any violation evaluation
@@ -3865,32 +3903,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             let p3d_opt = seg.is_primary.then_some(pre_resolved_3d).flatten();
-            let plan = cluster_plans
-                .iter()
-                .find(|p| p.cluster_id == seg.hit.cluster_id)
-                .copied()
-                .unwrap_or(PreReducedClusterBuildPlan {
-                    cluster_id: seg.hit.cluster_id,
-                    pass2_policy: initial_primary_pool_pass2_policy(query, input.explicit_parent),
-                    potts_policy: initial_potts_solve_policy(query, seg.is_primary),
-                    use_primary_3d: p3d_opt.is_some(),
-                });
-            let pinned_seq_id = seg
-                .is_primary
-                .then(|| self.resolve_primary_segment_pinned_seq_id(input, plan.cluster_id))
-                .flatten();
-            let Some(cache_idx) = self.ensure_domain_table_cached(
-                table_cache,
-                &DomainTableCacheRequest {
-                    cluster_id: plan.cluster_id,
-                    query,
-                    pre_resolved_3d,
-                    use_primary_3d: plan.use_primary_3d,
-                    potts_policy: plan.potts_policy,
-                    pass2_policy: plan.pass2_policy,
-                    pinned_seq_id,
-                },
-            ) else {
+            let cache_req = self.build_segment_table_cache_request(
+                input,
+                seg,
+                &cluster_plans,
+                pre_resolved_3d,
+                precomputed_primary_hits,
+            );
+            let Some(cache_idx) = self.ensure_domain_table_cached(table_cache, &cache_req) else {
                 if let Some(mb) = ctx.mature_bounds
                     && mature_overlap_len(&seg.residue_map, mb) >= MIN_UNCOVERED_DOMAIN_SEGMENT_LEN
                 {
@@ -4084,6 +4104,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     precomputed_3d: effective_p3d,
                     potts_policy: target_potts,
                     pass2_policy: target_pass2,
+                    precomputed_primary_hits: req.precomputed_primary_hits,
                 },
             )
             .ok()?;
@@ -4916,6 +4937,30 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
+    /// Constructs a request-scoped [`PrecomputedPrimarySearchHits`] view for Stage-1 Pass-1 reuse
+    /// strictly when `input` carries [`crate::search_seed::Stage1Pass1ReuseProvenance::PureFullQueryPass1`],
+    /// is unpinned, has non-empty hits, and evaluates the verbatim search-cargo sequence
+    /// (`INV-LANE7-STAGE1-REUSE-1`).
+    fn build_precomputed_primary_hits<'a>(
+        self,
+        input: &'a SingleChainAuditInput<'a>,
+    ) -> Option<PrecomputedPrimarySearchHits<'a>> {
+        if input.pass1_reuse_provenance
+            != crate::search_seed::Stage1Pass1ReuseProvenance::PureFullQueryPass1
+            || input.cluster_pin.is_pinned()
+            || input.cluster_hits.is_empty()
+            || input.chain.residues.as_slice() != input.search_cargo_residues
+        {
+            return None;
+        }
+        Some(PrecomputedPrimarySearchHits {
+            vault_fingerprint: VaultIdentityFingerprint::from_reader(self.reader()),
+            query_residues: input.chain.residues.as_slice(),
+            hits: input.cluster_hits,
+            filtered_seqs: input.query.candidate_seqs,
+        })
+    }
+
     fn evaluate_single_or_orphan_homology_stage2(
         self,
         ctx: &Stage2WindowCtx<'_>,
@@ -4932,6 +4977,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .is_some_and(roaring::RoaringBitmap::is_empty);
         let potts_policy = initial_potts_solve_policy(query, true);
         let pass2_policy = initial_primary_pool_pass2_policy(query, input.explicit_parent);
+        let precomputed_primary_hits = self.build_precomputed_primary_hits(input);
         let loaded = ctx.stage1.domain_arch.primary_cluster_id().and_then(|cid| {
             // Resolve parent BEFORE building the hoisted MSA table (`INV-W3B-MSA-PINNED-SEQID-5`)
             // so blind-header mutants deterministically pin their resolved parent `SeqId` inside
@@ -4956,6 +5002,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     precomputed_3d: pre_resolved_3d,
                     potts_policy,
                     pass2_policy,
+                    precomputed_primary_hits,
                 },
             )
             .ok()

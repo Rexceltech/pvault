@@ -3995,6 +3995,7 @@ fn test_ensure_domain_table_cached_defensive_three_field_lattice_join() {
                     potts_policy: potts,
                     pass2_policy: pass2,
                     pinned_seq_id: None,
+                    precomputed_primary_hits: None,
                 },
             )
             .expect("cache");
@@ -7288,4 +7289,213 @@ fn chainsaw_item19_shared_pdb_assembly_coverage_weighted_ranking_and_diversity()
         ids.contains(&"4CFF"),
         "Higher-coverage 4CFF (81%) must not be crowded out by identical 51%-cov series: {ids:?}"
     );
+}
+
+fn build_lane7_two_family_vault() -> TestVaultHandle {
+    let mut_seq = |base: &str, step: usize, offset: usize| -> String {
+        let aa = b"ACDEFGHIKLMNPQRSTVWY";
+        let mut bytes = base.as_bytes().to_vec();
+        for (i, b) in bytes.iter_mut().enumerate() {
+            if step > 0 && (i + offset).is_multiple_of(step) {
+                *b = aa[(i.wrapping_mul(7) + offset.wrapping_mul(11)) % aa.len()];
+            }
+        }
+        String::from_utf8(bytes).expect("ascii")
+    };
+    let fam_a = CANONICAL_T4L;
+    let fam_a_hom1 = mut_seq(fam_a, 5, 1);
+    let fam_a_hom2 = mut_seq(fam_a, 4, 2);
+    let fam_b = CANONICAL_EGFP;
+    let fam_b_hom1 = mut_seq(fam_b, 5, 3);
+    let fam_b_hom2 = mut_seq(fam_b, 4, 4);
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FamA0\nA0_0 {fam_a}\nA0_1 {}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamA1\nA1_0 {fam_a_hom1}\nA1_1 {}\nA1_2 {}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamA2\nA2_0 {fam_a_hom2}\nA2_1 {}\nA2_2 {}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamB0\nB0_0 {fam_b}\nB0_1 {}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamB1\nB1_0 {fam_b_hom1}\nB1_1 {}\nB1_2 {}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamB2\nB2_0 {fam_b_hom2}\nB2_1 {}\nB2_2 {}\n//\n",
+        mut_seq(fam_a, 19, 1),
+        mut_seq(&fam_a_hom1, 13, 2),
+        mut_seq(&fam_a_hom1, 11, 3),
+        mut_seq(&fam_a_hom2, 13, 4),
+        mut_seq(&fam_a_hom2, 11, 5),
+        mut_seq(fam_b, 19, 6),
+        mut_seq(&fam_b_hom1, 13, 7),
+        mut_seq(&fam_b_hom1, 11, 8),
+        mut_seq(&fam_b_hom2, 13, 9),
+        mut_seq(&fam_b_hom2, 11, 10),
+    );
+    open_sto_vault(&sto)
+}
+
+#[test]
+fn lane7_audit_stage1_provenance_gating_on_pin_forced_pass2_and_tagged_cargo() {
+    use crate::search_seed::Stage1Pass1ReuseProvenance;
+
+    let svc = build_lane7_two_family_vault();
+    let wt_fa = format!(">A0_WT\n{CANONICAL_T4L}\n");
+    let parsed_wt = crate::fasta_input::parse_audit_chains_tolerant(&wt_fa);
+    let prep_wt = AuditSvc(&svc)
+        .prepare_chain_states_for_audit(&parsed_wt, ClusterPin::None, None, None)
+        .expect("prep wt");
+    let s_fast = AuditSvc(&svc)
+        .search_audit_chain_clusters_prepared(
+            &prep_wt,
+            ClusterPin::None,
+            None,
+            HomologSearchPassMode::SinglePassFast,
+            None,
+        )
+        .expect("fast");
+    assert_eq!(
+        s_fast.pass1_reuse_provenance,
+        vec![Stage1Pass1ReuseProvenance::PureFullQueryPass1]
+    );
+    let s_pinned = AuditSvc(&svc)
+        .search_audit_chain_clusters_prepared(
+            &prep_wt,
+            ClusterPin::UserExplicit(ClusterId::ZERO),
+            None,
+            HomologSearchPassMode::SinglePassFast,
+            None,
+        )
+        .expect("pinned");
+    assert_eq!(
+        s_pinned.pass1_reuse_provenance,
+        vec![Stage1Pass1ReuseProvenance::Ineligible]
+    );
+    let s_forced_p2 = AuditSvc(&svc)
+        .search_audit_chain_clusters_prepared(
+            &prep_wt,
+            ClusterPin::None,
+            None,
+            HomologSearchPassMode::TwoPassForced,
+            None,
+        )
+        .expect("forced p2");
+    assert_eq!(
+        s_forced_p2.pass1_reuse_provenance,
+        vec![Stage1Pass1ReuseProvenance::Ineligible]
+    );
+
+    // N-terminal His6-TEV cassette shifts `cargo_offset_in_eval > 0` -> must be Ineligible.
+    let tagged_fa = format!(">TAGGED\nMGSSHHHHHHSSGENLYFQG{CANONICAL_T4L}\n");
+    let parsed_tag = crate::fasta_input::parse_audit_chains_tolerant(&tagged_fa);
+    let prep_tag = AuditSvc(&svc)
+        .prepare_chain_states_for_audit(&parsed_tag, ClusterPin::None, None, None)
+        .expect("prep tag");
+    let s_tag = AuditSvc(&svc)
+        .search_audit_chain_clusters_prepared(
+            &prep_tag,
+            ClusterPin::None,
+            None,
+            HomologSearchPassMode::SinglePassFast,
+            None,
+        )
+        .expect("tag search");
+    assert_eq!(
+        s_tag.pass1_reuse_provenance,
+        vec![Stage1Pass1ReuseProvenance::Ineligible]
+    );
+}
+
+#[test]
+fn lane7_audit_end_to_end_reuse_parity_monomer_mutant_heterodimer_and_flags() {
+    let svc = build_lane7_two_family_vault();
+    let fam_a = CANONICAL_T4L;
+    let fam_b = CANONICAL_EGFP;
+    let mut_a = mutate_ascii(fam_a, &[(10, b'W'), (25, b'K')]);
+    let cases = [
+        (
+            "monomer_wt_default",
+            format!(">WT\n{fam_a}\n"),
+            false,
+            false,
+        ),
+        ("monomer_wt_epi", format!(">WT\n{fam_a}\n"), true, false),
+        ("monomer_wt_rescue", format!(">WT\n{fam_a}\n"), false, true),
+        (
+            "monomer_mut_default",
+            format!(">MUT\n{mut_a}\n"),
+            false,
+            false,
+        ),
+        ("monomer_mut_epi", format!(">MUT\n{mut_a}\n"), true, false),
+        (
+            "heterodimer_default",
+            format!(">A\n{fam_a}\n>B\n{fam_b}\n"),
+            false,
+            false,
+        ),
+        (
+            "heterodimer_epi",
+            format!(">A\n{fam_a}\n>B\n{fam_b}\n"),
+            true,
+            false,
+        ),
+    ];
+    for (label, fasta, include_epistasis, include_rescue) in cases {
+        let mut q = ConstructAuditQuery::new(&fasta).with_vault_name("test");
+        q.include_epistasis = include_epistasis;
+        q.include_rescue = include_rescue;
+        let parsed = crate::fasta_input::parse_audit_chains_tolerant(&fasta);
+        let prepared = AuditSvc(&svc)
+            .prepare_chain_states_for_audit(&parsed, ClusterPin::None, None, None)
+            .expect("prep");
+        let search = AuditSvc(&svc)
+            .search_audit_chain_clusters_prepared(
+                &prepared,
+                ClusterPin::None,
+                None,
+                q.pass_mode,
+                None,
+            )
+            .expect("search");
+        let mut empty_hits =
+            pvault_query::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(
+                prepared.len(),
+            );
+        for _ in 0..prepared.len() {
+            empty_hits.push_chain_hits(Vec::new());
+        }
+        let run_core = |prov: &[crate::search_seed::Stage1Pass1ReuseProvenance]| {
+            AuditSvc(&svc)
+                .build_construct_audit_report_core(crate::AuditCoreRequest {
+                    prepared: &prepared,
+                    precomputed_partitions: None,
+                    primary_clusters: &search.clusters,
+                    exact_member_anchors: &search.exact_member_anchors,
+                    pass1_reuse_provenance: prov,
+                    resolved_parents: &[],
+                    primary_bundles: &[],
+                    per_chain_hits: &empty_hits,
+                    paired_msa: None,
+                    precomputed_paired: None,
+                    query: &q,
+                    cluster_pin: ClusterPin::None,
+                    explicit_pin_mismatch: None,
+                    seeded_unique_member_sid: None,
+                    seeded_from_parent: false,
+                    input_issues: &[],
+                    batch_findings: &[],
+                    dna_translations: &[],
+                    avoid_enzymes: &[],
+                    invalid_entry_indices: &[],
+                })
+                .expect("audit core")
+        };
+        let rep_reused = run_core(&search.pass1_reuse_provenance);
+        let rep_fresh = run_core(&[]);
+        assert_eq!(
+            rep_reused.status, rep_fresh.status,
+            "{label}: status mismatch"
+        );
+        assert_eq!(
+            format!("{rep_reused:#?}"),
+            format!("{rep_fresh:#?}"),
+            "{label}: full ConstructAuditReportDto must be bit-identical between reused and fresh pooling"
+        );
+        assert_coherent(&rep_reused, label);
+    }
 }

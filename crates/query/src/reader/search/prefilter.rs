@@ -151,17 +151,33 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         view: &pvault_storage::format::PinnedIndexView<'_>,
         shortlist: &mut Vec<usize>,
     ) {
+        self.expand_sparse_pass1_syncmer_shortlist_with_prior(syncmer_view, view, None, shortlist);
+    }
+
+    pub(super) fn expand_sparse_pass1_syncmer_shortlist_with_prior(
+        &self,
+        syncmer_view: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        shared_prior_pssm: Option<&QueryPssmProfile>,
+        shortlist: &mut Vec<usize>,
+    ) {
         if shortlist.len() >= SPARSE_PASS1_HIT_THRESHOLD
             || self.query.len() < 8
             || self.params.min_pct_id >= 50
         {
             return;
         }
-        let prior_pssm = QueryPssmProfile::from_query_blosum62_prior(self.query);
+        let owned_prior;
+        let prior_pssm = if let Some(p) = shared_prior_pssm {
+            p
+        } else {
+            owned_prior = QueryPssmProfile::from_query_blosum62_prior(self.query);
+            &owned_prior
+        };
         let mut expanded_buckets = Vec::new();
         expand_pssm_open_syncmers(
             self.query,
-            &prior_pssm,
+            prior_pssm,
             PssmSyncmerExpansionConfig {
                 min_alt_log_odds: 1,
                 max_mutations_per_window: 4,
@@ -186,6 +202,76 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             shortlist.sort_unstable();
             shortlist.dedup();
         }
+    }
+
+    /// Scores a Pass-1 syncmer shortlist via the L1D-resident (`31.25 KiB`) BLOSUM62 3-mer
+    /// diagonal prefilter (`INV-LANE7-PASS1ONLY-MMSEQS-PREFILTER-3`), pruning `diag_score == 0`
+    /// expanded-only decoys while preserving exact-syncmer hits, and returning up to
+    /// `shortlist_cap` cluster IDs sorted strictly in descending
+    /// `(diag_score DESC, is_exact_syncmer DESC, c_idx ASC)` order.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit centroid_data_offset maps into 64-bit host slice and c_idx fits in u32"
+    )]
+    pub(super) fn score_pass1_shortlist_pssm3mer_ranked(
+        &self,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        pssm_prefilter: &Pssm3MerDiagonalPrefilter,
+        shortlist: &[usize],
+        exact_syncmer_sorted: &[usize],
+        shortlist_cap: usize,
+    ) -> Vec<u32> {
+        let arena = view.centroid_arena();
+        let all_exact = exact_syncmer_sorted.len() == shortlist.len();
+        let merged_sel = shortlist
+            .par_chunks(256)
+            .fold(
+                || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),
+                |mut sel, chunk| {
+                    for (idx, &c_idx) in chunk.iter().enumerate() {
+                        if let Some(&pf_idx) = chunk.get(idx + 2)
+                            && let Some(pf_cid) = ClusterId::new(pf_idx as u32)
+                            && let Some(pf_meta) = view.cluster_meta(pf_cid)
+                            && let Some(pf_slice) =
+                                arena.get(pf_meta.centroid_data_offset as usize..)
+                        {
+                            prefetch_read_l1(pf_slice);
+                        }
+                        let raw_cid = c_idx as u32;
+                        let Some(cid) = ClusterId::new(raw_cid) else {
+                            continue;
+                        };
+                        let Some(meta) = view.cluster_meta(cid) else {
+                            continue;
+                        };
+                        let len = meta.centroid_len;
+                        if len < self.min_centroid_len || len > self.max_centroid_len {
+                            continue;
+                        }
+                        let off = meta.centroid_data_offset as usize;
+                        let aa_bytes = packed_5bit_byte_len(len as usize);
+                        let Some(slice) = arena.get(off..off + aa_bytes) else {
+                            continue;
+                        };
+                        let diag_score = pssm_prefilter.score_packed_5bit(slice, len);
+                        let is_exact_syncmer =
+                            all_exact || exact_syncmer_sorted.binary_search(&c_idx).is_ok();
+                        if diag_score == 0 && !is_exact_syncmer {
+                            continue;
+                        }
+                        let packed = (u64::from(!diag_score) << 48)
+                            | (u64::from(!is_exact_syncmer) << 47)
+                            | u64::from(raw_cid);
+                        sel.push_raw_u64(packed);
+                    }
+                    sel
+                },
+            )
+            .reduce(
+                || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),
+                pvault_core::sort::TopKU64Selector::merge,
+            );
+        merged_sel.into_page(0, shortlist_cap)
     }
 
     #[expect(

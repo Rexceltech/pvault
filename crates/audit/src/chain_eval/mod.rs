@@ -328,6 +328,7 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) builtin_fusion: Option<BuiltInFusionTagHit>,
     pub(super) cluster_hits: &'a [TransitiveClusterHit],
     pub(super) exact_member_anchor: Option<crate::ExactMemberAnchor>,
+    pub(super) pass1_reuse_provenance: crate::search_seed::Stage1Pass1ReuseProvenance,
     pub(super) explicit_parent: Option<&'a crate::dto::ResolvedParentChain>,
     pub(super) bundle_opt: Option<&'a SynthesizedMsaBundle>,
     pub(super) query: &'a ConstructAuditQuery<'a>,

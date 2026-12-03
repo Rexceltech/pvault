@@ -341,6 +341,7 @@ pub(crate) struct AuditCoreRequest<'a> {
     pub(crate) precomputed_partitions: Option<&'a PreparedAuditPartitions>,
     pub(crate) primary_clusters: &'a ChainClusterHitCsr,
     pub(crate) exact_member_anchors: &'a [Option<ExactMemberAnchor>],
+    pub(crate) pass1_reuse_provenance: &'a [search_seed::Stage1Pass1ReuseProvenance],
     pub(crate) resolved_parents: &'a [Option<ResolvedParentChain>],
     pub(crate) primary_bundles: &'a [SynthesizedMsaBundle],
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
@@ -727,6 +728,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             precomputed_partitions: Some(&stage1.partitions),
             primary_clusters: &stage1.search_outcome.clusters,
             exact_member_anchors: &stage1.search_outcome.exact_member_anchors,
+            pass1_reuse_provenance: &stage1.search_outcome.pass1_reuse_provenance,
             resolved_parents: &stage1.resolved_parents,
             primary_bundles: &[],
             per_chain_hits: &stage1.per_chain_hits,
@@ -1104,6 +1106,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             precomputed_partitions: None,
             primary_clusters: &audit_ctx.primary_clusters,
             exact_member_anchors: &[],
+            pass1_reuse_provenance: &[],
             resolved_parents: &[],
             primary_bundles: &audit_ctx.primary_bundles,
             per_chain_hits: &audit_ctx.per_chain_hits,
@@ -2209,6 +2212,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             builtin_fusion: rep_valid.builtin_fusion,
             cluster_hits: input.primary_clusters.hits_for_chain(rep_idx),
             exact_member_anchor: input.exact_member_anchors.get(rep_idx).copied().flatten(),
+            pass1_reuse_provenance: input
+                .pass1_reuse_provenance
+                .get(rep_idx)
+                .copied()
+                .unwrap_or(search_seed::Stage1Pass1ReuseProvenance::Ineligible),
             explicit_parent: input.resolved_parents.get(rep_idx).and_then(Option::as_ref),
             bundle_opt: input.primary_bundles.get(rep_idx),
             query: input.query,

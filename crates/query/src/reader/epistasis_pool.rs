@@ -18,7 +18,10 @@ use crate::reader::epistasis::{
     MAX_EPISTASIS_SAMPLED_ROWS, NON_GAP_BITMASK_SLOT, SampledRowBitmask,
     compute_epistasis_report_from_bitmasks, decode_record_cols_and_insertions,
 };
-use crate::reader::search::{HomologSearchParams, TransitiveClusterHit, VaultSearchExt};
+use crate::reader::search::{
+    HomologSearchParams, PoolingPass1PrefilterMode, PoolingPass1SearchSpec, TransitiveClusterHit,
+    VaultSearchExt, run_pooling_pass1_search,
+};
 use crate::reader::structural_msa_aug::{
     STRUCTURAL_ORPHAN_MIN_HOMOLOG_ROWS, StructuralAugmentationOutcome, StructuralMsaAugInput,
     retrieve_structural_msa_homologs,
@@ -264,6 +267,49 @@ pub enum ExcisedHostSearchPolicy {
 const _: () = assert!(core::mem::size_of::<ExcisedHostSearchPolicy>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<ExcisedHostSearchPolicy>>() == 1);
 
+/// $O(1)$ zero-copy content-addressed vault identity fingerprint (`INV-LANE7-STAGE1-REUSE-1`),
+/// binding `PinnedIndexView::header().dataset_uuid` (`INV-P2-ENVELOPE`) alongside vault shape to
+/// prevent cross-vault `ClusterId` namespace aliasing even across equal-shape distinct vaults.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VaultIdentityFingerprint {
+    pub dataset_uuid: [u8; 16],
+    pub num_clusters: usize,
+    pub num_seqs: u64,
+    pub centroid_arena_len: usize,
+}
+
+impl VaultIdentityFingerprint {
+    /// Extracts the $O(1)$ vault identity fingerprint directly from `reader`'s `mmap` index view.
+    #[inline]
+    #[must_use]
+    pub fn from_reader<S: VaultStorage>(reader: &VaultReader<S>) -> Self {
+        let view = reader.index_view();
+        let header = view.header();
+        Self {
+            dataset_uuid: header.dataset_uuid,
+            num_clusters: view.num_clusters(),
+            num_seqs: header.num_seqs,
+            centroid_arena_len: view.centroid_arena().len(),
+        }
+    }
+}
+
+/// Request-scoped provenance-certified primary-vault Stage-1 search hits eligible for zero-copy
+/// DP reuse inside Pass-1 multi-cluster pooling (`INV-LANE7-STAGE1-REUSE-1`, 0 B persistent RAM).
+#[derive(Copy, Clone, Debug)]
+pub struct PrecomputedPrimarySearchHits<'a> {
+    /// Identity fingerprint of the vault that produced `hits`.
+    pub vault_fingerprint: VaultIdentityFingerprint,
+    /// Exact residue slice in whose 0-based coordinate frame `hits` were aligned (zero offset).
+    pub query_residues: &'a [Residue],
+    /// Hits guaranteed to originate strictly from full-query primary Pass-1 BLOSUM62
+    /// `LocalSlidingWindow20` local SW (`local_offset_0based == 0`, zero tandem-repeat flank hits,
+    /// zero Pass-2/3 PSSM or A2 orphan hits, zero semi-global explicit-cluster fallbacks).
+    pub hits: &'a [TransitiveClusterHit],
+    /// Exact sequence filter mask governing the Stage-1 search (`None` = unfiltered).
+    pub filtered_seqs: Option<&'a RoaringBitmap>,
+}
+
 /// Parameters controlling direct zero-`.a3m` multi-cluster match-column pooling.
 #[derive(Clone, Debug)]
 pub struct PooledEpistasisParams<'a> {
@@ -292,6 +338,9 @@ pub struct PooledEpistasisParams<'a> {
     pub pass2_policy: EpistasisPoolPass2Policy,
     /// Conditional excised-domain multi-domain host containment policy (`ExpandIfShallow` by default).
     pub excised_host_policy: ExcisedHostSearchPolicy,
+    /// Optional request-scoped provenance-certified primary-vault Stage-1 hits eligible for
+    /// exact-frame DP reuse (`INV-LANE7-STAGE1-REUSE-1`). Always `None` on auxiliary `env_vaults`.
+    pub precomputed_primary_hits: Option<PrecomputedPrimarySearchHits<'a>>,
 }
 
 impl Default for PooledEpistasisParams<'_> {
@@ -310,6 +359,7 @@ impl Default for PooledEpistasisParams<'_> {
             potts_policy: pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
             pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
             excised_host_policy: ExcisedHostSearchPolicy::ExpandIfShallow,
+            precomputed_primary_hits: None,
         }
     }
 }
@@ -1117,48 +1167,118 @@ const fn explicit_centroid_len_policy(
     }
 }
 
+#[inline]
+fn filter_masks_match(a: Option<&RoaringBitmap>, b: Option<&RoaringBitmap>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => core::ptr::eq(lhs, rhs) || lhs == rhs,
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
+fn eligible_precomputed_primary_hits<'a, S: VaultStorage>(
+    reader: &VaultReader<S>,
+    anchor_residues: &[Residue],
+    params: &'a PooledEpistasisParams<'a>,
+    explicit_bounds: Option<(u16, u16)>,
+) -> Option<&'a [TransitiveClusterHit]> {
+    if explicit_bounds.is_some() {
+        return None;
+    }
+    let seed = params.precomputed_primary_hits?;
+    if seed.hits.is_empty()
+        || seed.vault_fingerprint != VaultIdentityFingerprint::from_reader(reader)
+        || seed.query_residues != anchor_residues
+        || !filter_masks_match(seed.filtered_seqs, params.filtered_seqs)
+    {
+        return None;
+    }
+    Some(seed.hits)
+}
+
 fn collect_pass1_pooled_plans<S: VaultStorage>(
     reader: &VaultReader<S>,
     anchor_residues: &[Residue],
     params: &PooledEpistasisParams<'_>,
     explicit_bounds: Option<(u16, u16)>,
 ) -> (Vec<PooledClusterPlan>, Vec<u32>, Vec<TransitiveClusterHit>) {
+    let entity_kind = reader.entity_kind();
+    let max_clusters = params.max_clusters.max(1);
+    let mut primary_plan: Option<(PooledClusterPlan, bool)> = None;
+
+    if let Some(primary_cid) = params.primary_cluster_id
+        && let Ok(profile) = reader.unpack_centroid_profile(primary_cid)
+    {
+        let exact_centroid = anchor_residues == profile.residues.as_slice();
+        let pairs = aligned_pairs_from_frame_projection(anchor_residues, &profile.residues);
+        if !pairs.is_empty() {
+            let meta_opt = reader.index_view().cluster_meta(primary_cid);
+            let member_count = meta_opt.map_or(1, |m| m.member_count.max(1));
+            let primary_admitted = exact_centroid
+                && meta_opt.is_some_and(|m| {
+                    params
+                        .filtered_seqs
+                        .is_none_or(|bm| bm.range_cardinality(m.seq_id_range()) > 0)
+                });
+            primary_plan = Some((
+                PooledClusterPlan {
+                    cluster_id: primary_cid,
+                    aligned_pairs: pairs,
+                    ortholog_tier: ClusterOrthologTier::BidirectionalOrtholog,
+                    is_close_ortholog: true,
+                    member_count,
+                },
+                primary_admitted,
+            ));
+        }
+    }
+
+    let prefilter_mode = match params.pass2_policy {
+        EpistasisPoolPass2Policy::FullAdaptive => PoolingPass1PrefilterMode::ExactQueryKmerFull,
+        EpistasisPoolPass2Policy::Pass1Only => {
+            PoolingPass1PrefilterMode::Pass1OnlyMmseqsPssm3MerAdaptive
+        }
+    };
+    let max_e_value = if params.pass2_policy == EpistasisPoolPass2Policy::Pass1Only
+        && entity_kind == VaultEntityKind::FullLengthProtein
+    {
+        EValueThreshold::new(POOLED_EPISTASIS_TARGET_COV_MAX_EVALUE)
+    } else {
+        EValueThreshold::new(1e-2)
+    };
     let search_params = HomologSearchParams {
         min_pct_id: params.min_centroid_pct_id,
         min_cov: 0,
-        max_e_value: EValueThreshold::new(1e-2),
+        max_e_value,
         comp_bias: CompositionBiasMode::LocalSlidingWindow20,
         pass_mode: HomologSearchPassMode::SinglePassFast,
         candidate_seqs: params.filtered_seqs,
         centroid_len_policy: explicit_centroid_len_policy(explicit_bounds),
         ..HomologSearchParams::default()
     };
-    let hits = reader.search_homologous_clusters_with_params(anchor_residues, &search_params);
-    let entity_kind = reader.entity_kind();
-    let max_clusters = params.max_clusters.max(1);
+    let exact_primary_anchor_cid = primary_plan
+        .as_ref()
+        .and_then(|(plan, admitted)| admitted.then_some(plan.cluster_id));
+    let precomputed_hits =
+        eligible_precomputed_primary_hits(reader, anchor_residues, params, explicit_bounds);
+    let hits = run_pooling_pass1_search(
+        reader,
+        anchor_residues,
+        &PoolingPass1SearchSpec {
+            search_params: &search_params,
+            prefilter_mode,
+            exact_primary_anchor_cid,
+            precomputed_hits,
+        },
+    );
 
     let mut plans = Vec::with_capacity(max_clusters.min(hits.len().saturating_add(1)));
     let mut seen_cids: Vec<u32> = Vec::with_capacity(max_clusters);
     let mut admitted_hits: Vec<TransitiveClusterHit> = Vec::with_capacity(hits.len().min(64));
 
-    if let Some(primary_cid) = params.primary_cluster_id
-        && let Ok(profile) = reader.unpack_centroid_profile(primary_cid)
-    {
-        let pairs = aligned_pairs_from_frame_projection(anchor_residues, &profile.residues);
-        if !pairs.is_empty() {
-            let member_count = reader
-                .index_view()
-                .cluster_meta(primary_cid)
-                .map_or(1, |m| m.member_count.max(1));
-            seen_cids.push(primary_cid.get());
-            plans.push(PooledClusterPlan {
-                cluster_id: primary_cid,
-                aligned_pairs: pairs,
-                ortholog_tier: ClusterOrthologTier::BidirectionalOrtholog,
-                is_close_ortholog: true,
-                member_count,
-            });
-        }
+    if let Some((plan, _)) = primary_plan {
+        seen_cids.push(plan.cluster_id.get());
+        plans.push(plan);
     }
 
     let scope = HitAdmissionScope {
@@ -2238,6 +2358,7 @@ fn collect_env_vault_plans<S: VaultStorage>(
         potts_policy: params.potts_policy,
         pass2_policy: params.pass2_policy,
         excised_host_policy: params.excised_host_policy,
+        precomputed_primary_hits: None,
     };
     let effective_bounds = match env_reader.entity_kind() {
         VaultEntityKind::FullLengthProtein => excised_bounds,
@@ -2735,9 +2856,34 @@ impl StagedSequencePool<'_> {
     /// and `struct_aug` is `Some`. Supports zero-sequence orphan admission when `>= 2` non-self,
     /// fold-pure structural homologs are found (`ClusterId(0)` fallback).
     pub fn finalize_with_optional_3di<S: VaultStorage>(
-        mut self,
+        self,
         struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
     ) -> anyhow::Result<Option<PooledEpistasisResult>> {
+        Ok(self.finalize_inner(None, struct_aug))
+    }
+
+    /// Finalizes the staged sequence pool **only** when the pooled (+ optional `RM-161` 3Di) MSA
+    /// strictly improves effective depth over `primary_neff` with
+    /// `(pooled_cluster_count > 1 || added_structural_rows > 0)` and finite
+    /// `reported_effective_neff.max(1.0) > primary_neff` (`INV-LANE7-POOL-REDUNDANCY-ELIM-2`).
+    ///
+    /// Returns `None` before invoking `finalize_pooled_profile_and_table` (skipping column
+    /// summarization, bitmask packing, damped MI epistasis, GEMME, and Potts) whenever the pool
+    /// does not strictly improve over `primary_neff` or either depth is non-finite.
+    #[must_use]
+    pub fn finalize_if_improves_over<S: VaultStorage>(
+        self,
+        primary_neff: f32,
+        struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
+    ) -> Option<PooledEpistasisResult> {
+        self.finalize_inner(Some(primary_neff), struct_aug)
+    }
+
+    fn finalize_inner<S: VaultStorage>(
+        mut self,
+        min_neff_exclusive: Option<f32>,
+        struct_aug: Option<&StructuralMsaAugInput<'_, S>>,
+    ) -> Option<PooledEpistasisResult> {
         let is_tenant_filtered = self.params.filtered_seqs.is_some();
         let fused = apply_structural_msa_augmentation_to_builder(
             self.anchor_residues,
@@ -2750,13 +2896,20 @@ impl StagedSequencePool<'_> {
         let report_cid = self
             .report_cid
             .or_else(|| has_struct_rescue.then(|| ClusterId::new(0)).flatten());
-        let Some(report_cid) = report_cid else {
-            return Ok(None);
-        };
+        let report_cid = report_cid?;
         if self.builder.n_rows == 0
             || (self.pooled_cluster_count == 0 && fused.added_structural_rows == 0)
         {
-            return Ok(None);
+            return None;
+        }
+        if let Some(primary_neff) = min_neff_exclusive {
+            let improves = fused.reported_effective_neff.is_finite()
+                && primary_neff.is_finite()
+                && (self.pooled_cluster_count > 1 || fused.added_structural_rows > 0)
+                && fused.reported_effective_neff.max(1.0) > primary_neff;
+            if !improves {
+                return None;
+            }
         }
 
         let n_rows = self.builder.n_rows;
@@ -2781,14 +2934,14 @@ impl StagedSequencePool<'_> {
             gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
         });
 
-        Ok(Some(PooledEpistasisResult {
+        Some(PooledEpistasisResult {
             clade_profile,
             hoisted,
             pooled_cluster_count: self.pooled_cluster_count,
             pooled_raw_seqs: n_rows,
             structural_aug: fused.outcome,
             resolved_3d_ca_coords: fused.resolved_3d_ca_coords,
-        }))
+        })
     }
 }
 
@@ -5093,6 +5246,620 @@ mod tests {
             expected_pin_row.as_slice(),
             "env vault with colliding (ClusterId, SeqId) must never overwrite primary pinned_parent_row"
         );
+        Ok(())
+    }
+
+    fn assert_pooled_results_bit_identical(
+        actual: &PooledEpistasisResult,
+        expected: &PooledEpistasisResult,
+        ctx: &str,
+    ) {
+        assert_eq!(
+            actual.pooled_cluster_count, expected.pooled_cluster_count,
+            "{ctx}: pooled_cluster_count mismatch"
+        );
+        assert_eq!(
+            actual.pooled_raw_seqs, expected.pooled_raw_seqs,
+            "{ctx}: pooled_raw_seqs mismatch"
+        );
+        assert_eq!(
+            actual.clade_profile.neff.to_bits(),
+            expected.clade_profile.neff.to_bits(),
+            "{ctx}: neff bit mismatch ({} vs {})",
+            actual.clade_profile.neff,
+            expected.clade_profile.neff
+        );
+        assert_eq!(
+            actual.hoisted.sampled_rows, expected.hoisted.sampled_rows,
+            "{ctx}: sampled_rows mismatch"
+        );
+        assert_eq!(
+            actual.clade_profile.columns.len(),
+            expected.clade_profile.columns.len(),
+            "{ctx}: column count mismatch"
+        );
+        for (idx, (a, b)) in actual
+            .clade_profile
+            .columns
+            .iter()
+            .zip(expected.clade_profile.columns.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                a.shannon_entropy_bits.to_bits(),
+                b.shannon_entropy_bits.to_bits(),
+                "{ctx}: col {idx} entropy mismatch"
+            );
+            assert_eq!(
+                a.occupancy.to_bits(),
+                b.occupancy.to_bits(),
+                "{ctx}: col {idx} occupancy mismatch"
+            );
+        }
+        assert_eq!(
+            actual.hoisted.epistasis_report.top_couplings.len(),
+            expected.hoisted.epistasis_report.top_couplings.len(),
+            "{ctx}: top_couplings len mismatch"
+        );
+        for (idx, (a, b)) in actual
+            .hoisted
+            .epistasis_report
+            .top_couplings
+            .iter()
+            .zip(expected.hoisted.epistasis_report.top_couplings.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                (a.col_i, a.col_j, a.mi_apc_bits.to_bits()),
+                (b.col_i, b.col_j, b.mi_apc_bits.to_bits()),
+                "{ctx}: coupling {idx} mismatch"
+            );
+        }
+    }
+
+    fn mutate_pattern(base: &str, step: usize, offset: usize) -> String {
+        let aa = b"ACDEFGHIKLMNPQRSTVWY";
+        let mut bytes = base.as_bytes().to_vec();
+        for (i, b) in bytes.iter_mut().enumerate() {
+            if step > 0 && (i + offset).is_multiple_of(step) {
+                *b = aa[(i.wrapping_mul(7) + offset.wrapping_mul(13)) % aa.len()];
+            }
+        }
+        String::from_utf8(bytes).expect("ascii")
+    }
+
+    fn open_temp_sto_vault(
+        dir: &std::path::Path,
+        name: &str,
+        sto: &str,
+    ) -> Result<VaultReader<LocalMmapStorage>, Box<dyn std::error::Error>> {
+        let path = dir.join(name);
+        let mut w = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+        w.finish(&path)?;
+        Ok(VaultReader::open(LocalMmapStorage::open(&path)?)?)
+    }
+
+    struct Lane7ReuseFixture {
+        _tmp: tempfile::TempDir,
+        reader: VaultReader<LocalMmapStorage>,
+        alt_reader: VaultReader<LocalMmapStorage>,
+        anchor: Vec<Residue>,
+        other_query: Vec<Residue>,
+        stage1_hits: Vec<TransitiveClusterHit>,
+    }
+
+    fn build_lane7_reuse_fixture() -> Result<Lane7ReuseFixture, Box<dyn std::error::Error>> {
+        let base = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEH";
+        let hom1 = mutate_pattern(base, 5, 1);
+        let hom2 = mutate_pattern(base, 4, 2);
+        let sto_primary = format!(
+            "# STOCKHOLM 1.0\n#=GF ID PrimA\nP0_0 {base}\nP0_1 {}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID HomB\nH1_0 {hom1}\nH1_1 {}\nH1_2 {}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID HomC\nH2_0 {hom2}\nH2_1 {}\nH2_2 {}\n//\n",
+            mutate_pattern(base, 17, 3),
+            mutate_pattern(&hom1, 13, 4),
+            mutate_pattern(&hom1, 11, 5),
+            mutate_pattern(&hom2, 13, 6),
+            mutate_pattern(&hom2, 11, 7),
+        );
+        let alt_base = mutate_pattern(base, 2, 9);
+        let sto_equal_shape = format!(
+            "# STOCKHOLM 1.0\n#=GF ID AltA\nA0_0 {alt_base}\nA0_1 {}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID AltB\nA1_0 {}\nA1_1 {}\nA1_2 {}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID AltC\nA2_0 {}\nA2_1 {}\nA2_2 {}\n//\n",
+            mutate_pattern(&alt_base, 17, 3),
+            mutate_pattern(&alt_base, 5, 1),
+            mutate_pattern(&alt_base, 13, 4),
+            mutate_pattern(&alt_base, 11, 5),
+            mutate_pattern(&alt_base, 4, 2),
+            mutate_pattern(&alt_base, 13, 6),
+            mutate_pattern(&alt_base, 11, 7),
+        );
+        let tmp = tempfile::tempdir()?;
+        let reader = open_temp_sto_vault(tmp.path(), "primary.pvault", &sto_primary)?;
+        let alt_reader = open_temp_sto_vault(tmp.path(), "alt_shape.pvault", &sto_equal_shape)?;
+        let anchor = residues_from_str(base);
+        let other_query = residues_from_str(&hom1);
+        let (stage1_hits, is_pure_pass1) = reader.search_audit_homologous_clusters_with_provenance(
+            &anchor,
+            None,
+            HomologSearchPassMode::SinglePassFast,
+            None,
+        );
+        assert!(is_pure_pass1 && stage1_hits.len() >= 2);
+        Ok(Lane7ReuseFixture {
+            _tmp: tmp,
+            reader,
+            alt_reader,
+            anchor,
+            other_query,
+            stage1_hits,
+        })
+    }
+
+    #[test]
+    fn lane7_stage1_hit_reuse_matches_fresh_search_0_ulp_and_env_isolation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fx = build_lane7_reuse_fixture()?;
+        let fp_primary = VaultIdentityFingerprint::from_reader(&fx.reader);
+        for policy in [
+            EpistasisPoolPass2Policy::Pass1Only,
+            EpistasisPoolPass2Policy::FullAdaptive,
+        ] {
+            let ref_params = PooledEpistasisParams {
+                primary_cluster_id: Some(ClusterId::ZERO),
+                pass2_policy: policy,
+                ..PooledEpistasisParams::default()
+            };
+            let expected = build_pooled_epistasis_table(&fx.reader, &fx.anchor, &ref_params)?
+                .expect("ref pooled");
+            let reused = build_pooled_epistasis_table(
+                &fx.reader,
+                &fx.anchor,
+                &PooledEpistasisParams {
+                    precomputed_primary_hits: Some(PrecomputedPrimarySearchHits {
+                        vault_fingerprint: fp_primary,
+                        query_residues: &fx.anchor,
+                        hits: &fx.stage1_hits,
+                        filtered_seqs: None,
+                    }),
+                    ..ref_params
+                },
+            )?
+            .expect("reused pooled");
+            assert_pooled_results_bit_identical(
+                &reused,
+                &expected,
+                &format!("exact reuse {policy:?}"),
+            );
+
+            let mut dup_fwd = fx.stage1_hits.clone();
+            dup_fwd.extend(fx.stage1_hits.iter().cloned());
+            let mut dup_rev = dup_fwd.clone();
+            dup_rev.reverse();
+            for (tag, slice) in [("dup fwd", &dup_fwd), ("dup rev", &dup_rev)] {
+                let res = build_pooled_epistasis_table(
+                    &fx.reader,
+                    &fx.anchor,
+                    &PooledEpistasisParams {
+                        precomputed_primary_hits: Some(PrecomputedPrimarySearchHits {
+                            vault_fingerprint: fp_primary,
+                            query_residues: &fx.anchor,
+                            hits: slice,
+                            filtered_seqs: None,
+                        }),
+                        ..ref_params
+                    },
+                )?
+                .expect(tag);
+                assert_pooled_results_bit_identical(&res, &expected, tag);
+            }
+        }
+
+        // env_vaults isolation: primary precomputed hits must never alias auxiliary env vault.
+        let env_ref = build_pooled_epistasis_table_with_env_vaults(
+            &fx.reader,
+            &[&fx.alt_reader],
+            &fx.anchor,
+            &PooledEpistasisParams {
+                primary_cluster_id: Some(ClusterId::ZERO),
+                ..PooledEpistasisParams::default()
+            },
+        )?
+        .expect("env ref");
+        let env_reused = build_pooled_epistasis_table_with_env_vaults(
+            &fx.reader,
+            &[&fx.alt_reader],
+            &fx.anchor,
+            &PooledEpistasisParams {
+                primary_cluster_id: Some(ClusterId::ZERO),
+                precomputed_primary_hits: Some(PrecomputedPrimarySearchHits {
+                    vault_fingerprint: fp_primary,
+                    query_residues: &fx.anchor,
+                    hits: &fx.stage1_hits,
+                    filtered_seqs: None,
+                }),
+                ..PooledEpistasisParams::default()
+            },
+        )?
+        .expect("env reused");
+        assert_pooled_results_bit_identical(&env_reused, &env_ref, "env_vaults isolation");
+        Ok(())
+    }
+
+    #[test]
+    fn lane7_stage1_hit_reuse_fail_closes_on_vault_query_filter_and_tampered_hits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fx = build_lane7_reuse_fixture()?;
+        let fp_primary = VaultIdentityFingerprint::from_reader(&fx.reader);
+        let fp_alt = VaultIdentityFingerprint::from_reader(&fx.alt_reader);
+        assert_eq!(fp_primary.num_clusters, fp_alt.num_clusters);
+        assert_eq!(fp_primary.num_seqs, fp_alt.num_seqs);
+        assert_ne!(
+            fp_primary.dataset_uuid, fp_alt.dataset_uuid,
+            "equal-shape distinct vaults must carry distinct dataset_uuid"
+        );
+
+        let mut bm = RoaringBitmap::new();
+        bm.insert(0);
+        let mut tampered = fx.stage1_hits.clone();
+        if let Some(h) = tampered.get_mut(0) {
+            h.alignment_score = 0;
+        }
+        if let Some(h) = tampered.get_mut(1) {
+            h.e_value = f64::NAN;
+            h.aln_len = 0;
+        }
+
+        for policy in [
+            EpistasisPoolPass2Policy::Pass1Only,
+            EpistasisPoolPass2Policy::FullAdaptive,
+        ] {
+            let ref_params = PooledEpistasisParams {
+                primary_cluster_id: Some(ClusterId::ZERO),
+                pass2_policy: policy,
+                ..PooledEpistasisParams::default()
+            };
+            let expected = build_pooled_epistasis_table(&fx.reader, &fx.anchor, &ref_params)?
+                .expect("ref pooled");
+            let cases = [
+                (
+                    "cross-vault uuid",
+                    PrecomputedPrimarySearchHits {
+                        vault_fingerprint: fp_alt,
+                        query_residues: &fx.anchor,
+                        hits: &fx.stage1_hits,
+                        filtered_seqs: None,
+                    },
+                ),
+                (
+                    "anchor != query",
+                    PrecomputedPrimarySearchHits {
+                        vault_fingerprint: fp_primary,
+                        query_residues: &fx.other_query,
+                        hits: &fx.stage1_hits,
+                        filtered_seqs: None,
+                    },
+                ),
+                (
+                    "filtered_seqs mismatch",
+                    PrecomputedPrimarySearchHits {
+                        vault_fingerprint: fp_primary,
+                        query_residues: &fx.anchor,
+                        hits: &fx.stage1_hits,
+                        filtered_seqs: Some(&bm),
+                    },
+                ),
+                (
+                    "tampered hits",
+                    PrecomputedPrimarySearchHits {
+                        vault_fingerprint: fp_primary,
+                        query_residues: &fx.anchor,
+                        hits: &tampered,
+                        filtered_seqs: None,
+                    },
+                ),
+            ];
+            for (label, pre) in cases {
+                let res = build_pooled_epistasis_table(
+                    &fx.reader,
+                    &fx.anchor,
+                    &PooledEpistasisParams {
+                        precomputed_primary_hits: Some(pre),
+                        ..ref_params
+                    },
+                )?
+                .expect(label);
+                assert_pooled_results_bit_identical(&res, &expected, label);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lane7_full_adaptive_0_ulp_parity_on_degenerate_anchors_and_tandem_repeats()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let unit = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let tandem = format!("{unit}GGGGS{unit}");
+        let hom_unit = mutate_pattern(unit, 6, 1);
+        let x_anchor = format!("{}XXXXX{}", &unit[..25], &unit[30..]);
+        let poly_a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID TandemHost\nT0 {tandem}\nT1 {}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID SingleUnit\nU0 {hom_unit}\nU1 {}\nU2 {}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID XMasked\nX0 {x_anchor}\nX1 {}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID PolyA\nPA0 {poly_a}\nPA1 {poly_a}\n//\n",
+            mutate_pattern(&tandem, 19, 2),
+            mutate_pattern(&hom_unit, 15, 3),
+            mutate_pattern(&hom_unit, 13, 4),
+            mutate_pattern(&x_anchor, 17, 5),
+        );
+        let tmp = tempfile::tempdir()?;
+        let reader = open_temp_sto_vault(tmp.path(), "degenerate.pvault", &sto)?;
+        let fp = VaultIdentityFingerprint::from_reader(&reader);
+
+        // 1. Tandem-repeat query with single-copy Stage-1 hit leaving flank repeat room:
+        //    `has_unprobed_repeat_flank_room` forces fresh `push_pass1_candidate_hits` on FullAdaptive.
+        let tandem_res = residues_from_str(&tandem);
+        let single_unit_hits: Vec<TransitiveClusterHit> = reader
+            .search_audit_homologous_clusters(
+                &tandem_res,
+                None,
+                HomologSearchPassMode::SinglePassFast,
+                None,
+            )
+            .into_iter()
+            .fold(Vec::new(), |mut acc, h| {
+                if !acc.iter().any(|x| x.cluster_id == h.cluster_id) {
+                    acc.push(h);
+                }
+                acc
+            });
+        let base_tandem = build_pooled_epistasis_table(
+            &reader,
+            &tandem_res,
+            &PooledEpistasisParams {
+                primary_cluster_id: Some(ClusterId::ZERO),
+                pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
+                ..PooledEpistasisParams::default()
+            },
+        )?
+        .expect("tandem base");
+        let reused_tandem = build_pooled_epistasis_table(
+            &reader,
+            &tandem_res,
+            &PooledEpistasisParams {
+                primary_cluster_id: Some(ClusterId::ZERO),
+                pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
+                precomputed_primary_hits: Some(PrecomputedPrimarySearchHits {
+                    vault_fingerprint: fp,
+                    query_residues: &tandem_res,
+                    hits: &single_unit_hits,
+                    filtered_seqs: None,
+                }),
+                ..PooledEpistasisParams::default()
+            },
+        )?
+        .expect("tandem reused");
+        assert_pooled_results_bit_identical(
+            &reused_tandem,
+            &base_tandem,
+            "FullAdaptive tandem flank guard",
+        );
+
+        // 2. X-masked and homopolymer anchors exercise `certify_primary_self_skip` fallback cleanly.
+        for (cid_raw, seq_str, label) in [
+            (2u32, x_anchor.as_str(), "X-masked"),
+            (3u32, poly_a, "PolyA"),
+        ] {
+            let cid = ClusterId::new(cid_raw).expect("cid");
+            let anchor = residues_from_str(seq_str);
+            let ref_res = build_pooled_epistasis_table(
+                &reader,
+                &anchor,
+                &PooledEpistasisParams {
+                    primary_cluster_id: Some(cid),
+                    pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
+                    ..PooledEpistasisParams::default()
+                },
+            )?;
+            let with_pre = build_pooled_epistasis_table(
+                &reader,
+                &anchor,
+                &PooledEpistasisParams {
+                    primary_cluster_id: Some(cid),
+                    pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
+                    precomputed_primary_hits: Some(PrecomputedPrimarySearchHits {
+                        vault_fingerprint: fp,
+                        query_residues: &anchor,
+                        hits: &[],
+                        filtered_seqs: None,
+                    }),
+                    ..PooledEpistasisParams::default()
+                },
+            )?;
+            assert_eq!(ref_res.is_some(), with_pre.is_some(), "{label}: presence");
+            if let (Some(a), Some(b)) = (with_pre, ref_res) {
+                assert_pooled_results_bit_identical(&a, &b, label);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lane7_staged_pool_finalize_if_improves_over_gates_depth_and_non_finite_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEH";
+        let hom1 = mutate_pattern(base, 5, 1);
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID Prim\nP0 {base}\nP1 {}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID Hom\nH0 {hom1}\nH1 {}\nH2 {}\n//\n",
+            mutate_pattern(base, 17, 2),
+            mutate_pattern(&hom1, 13, 3),
+            mutate_pattern(&hom1, 11, 4),
+        );
+        let tmp = tempfile::tempdir()?;
+        let reader = open_temp_sto_vault(tmp.path(), "gate.pvault", &sto)?;
+        let anchor = residues_from_str(base);
+        let params = PooledEpistasisParams {
+            primary_cluster_id: Some(ClusterId::ZERO),
+            pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+            ..PooledEpistasisParams::default()
+        };
+
+        let ref_pool = stage_pooled_sequence_msa_with_env_vaults(&reader, &[], &anchor, &params)
+            .expect("staged")
+            .finalize_with_optional_3di::<LocalMmapStorage>(None)?
+            .expect("finalized");
+        assert!(ref_pool.pooled_cluster_count >= 2);
+        let pooled_neff = ref_pool.clade_profile.neff;
+
+        // Rejects equal, higher, and all non-finite baselines without finalizing.
+        for bad_baseline in [
+            pooled_neff,
+            pooled_neff + 1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let staged = stage_pooled_sequence_msa_with_env_vaults(&reader, &[], &anchor, &params)
+                .expect("staged");
+            assert!(
+                staged
+                    .finalize_if_improves_over::<LocalMmapStorage>(bad_baseline, None)
+                    .is_none(),
+                "must reject baseline={bad_baseline}"
+            );
+        }
+
+        // Accepts baseline = 0.0 (matching `.max(1.0)` floor) and baseline strictly below pooled_neff.
+        for good_baseline in [0.0_f32, (pooled_neff - 0.25).max(0.0)] {
+            let staged = stage_pooled_sequence_msa_with_env_vaults(&reader, &[], &anchor, &params)
+                .expect("staged");
+            let improved = staged
+                .finalize_if_improves_over::<LocalMmapStorage>(good_baseline, None)
+                .expect("must improve");
+            assert_pooled_results_bit_identical(
+                &improved,
+                &ref_pool,
+                &format!("finalize_if_improves_over({good_baseline})"),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lane7_pass1only_mmseqs_pssm3mer_prefilter_recall_determinism_and_fallbacks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = concat!(
+            "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEH",
+            "GKVYFDLTTGDKVVLRRFLGDRHVVFGKVTKEGMDIVEAIEKYGSQSGKTSKKITIADCGQL"
+        );
+        let mut sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID Prim0\nP0_0 {base}\nP0_1 {}\n//\n",
+            mutate_pattern(base, 19, 1)
+        );
+        // 4 genuine homologous clusters at ~60–80% identity.
+        for h in 0..4usize {
+            let cent = mutate_pattern(base, 4 + h, h + 2);
+            let m1 = mutate_pattern(&cent, 13, h + 10);
+            let m2 = mutate_pattern(&cent, 11, h + 20);
+            let _ = std::fmt::Write::write_fmt(
+                &mut sto,
+                format_args!(
+                    "# STOCKHOLM 1.0\n#=GF ID Hom_{h}\nH{h}_0 {cent}\nH{h}_1 {m1}\nH{h}_2 {m2}\n//\n"
+                ),
+            );
+        }
+        // 300 unrelated deterministic decoy clusters so `num_clusters > SHORTLIST_CAP_SINGLE_PASS` (256).
+        let aa = b"ACDEFGHIKLMNPQRSTVWY";
+        for d in 0..300usize {
+            let mut seq = Vec::with_capacity(base.len());
+            let mut state = (d as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+            for _ in 0..base.len() {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                seq.push(aa[((state >> 33) as usize) % aa.len()]);
+            }
+            let s = String::from_utf8(seq).expect("ascii");
+            let _ = std::fmt::Write::write_fmt(
+                &mut sto,
+                format_args!("# STOCKHOLM 1.0\n#=GF ID Decoy_{d}\nD{d}_0 {s}\n//\n"),
+            );
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let reader = open_temp_sto_vault(tmp.path(), "large_prefilter.pvault", &sto)?;
+        assert!(reader.index_view().num_clusters() > 256);
+
+        let anchor = residues_from_str(base);
+        let full_params = PooledEpistasisParams {
+            primary_cluster_id: Some(ClusterId::ZERO),
+            pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
+            ..PooledEpistasisParams::default()
+        };
+        let p1_params = PooledEpistasisParams {
+            primary_cluster_id: Some(ClusterId::ZERO),
+            pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+            ..PooledEpistasisParams::default()
+        };
+        let expected_full =
+            build_pooled_epistasis_table(&reader, &anchor, &full_params)?.expect("full");
+        let p1_res = build_pooled_epistasis_table(&reader, &anchor, &p1_params)?.expect("p1");
+        assert!(
+            p1_res.pooled_cluster_count >= 5,
+            "Pass1Only MMseqs2 3-mer prefilter must recall primary + all 4 homologs, got {}",
+            p1_res.pooled_cluster_count
+        );
+        assert_eq!(
+            p1_res.pooled_cluster_count, expected_full.pooled_cluster_count,
+            "Pass1Only must recall the exact same homolog cluster count as FullAdaptive"
+        );
+
+        // 1-thread vs 4-thread determinism (`INV-LANE7-PASS1ONLY-MMSEQS-PREFILTER-3`).
+        let pool1 = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        let pool4 = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+        let res_1t = pool1
+            .install(|| build_pooled_epistasis_table(&reader, &anchor, &p1_params))?
+            .expect("1t");
+        let res_4t = pool4
+            .install(|| build_pooled_epistasis_table(&reader, &anchor, &p1_params))?
+            .expect("4t");
+        assert_pooled_results_bit_identical(&res_1t, &res_4t, "1-thread vs 4-thread determinism");
+
+        // All-X anchor (`!has_postings()`) falls back cleanly without panicking.
+        let all_x = vec![Residue::X; 60];
+        let _ = build_pooled_epistasis_table(
+            &reader,
+            &all_x,
+            &PooledEpistasisParams {
+                pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+                ..PooledEpistasisParams::default()
+            },
+        )?;
+
+        // `L > 512` anchor falls back unconditionally to exact `QueryKmerScorer`.
+        let long_anchor = residues_from_str(&base.repeat(4));
+        assert!(long_anchor.len() > 512);
+        let long_p1 = build_pooled_epistasis_table(
+            &reader,
+            &long_anchor,
+            &PooledEpistasisParams {
+                pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+                ..PooledEpistasisParams::default()
+            },
+        )?;
+        let long_full = build_pooled_epistasis_table(
+            &reader,
+            &long_anchor,
+            &PooledEpistasisParams {
+                pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
+                ..PooledEpistasisParams::default()
+            },
+        )?;
+        assert_eq!(long_p1.is_some(), long_full.is_some());
         Ok(())
     }
 }
