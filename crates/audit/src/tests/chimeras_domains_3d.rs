@@ -38,13 +38,14 @@ use super::super::*;
 use super::fixtures::{
     CANONICAL_EGFP, CANONICAL_SUMO, INS_HUMAN_110, P04002_ANTIFREEZE, SYUA_HUMAN_WT,
     TRASTUZUMAB_VH, TRASTUZUMAB_VL, TestBackboneGeometry, TestDiagFixtureSpec, TestP3dChainSpec,
-    TestVaultHandle, assert_coherent, assert_has_code_sev, assert_has_code_str, assert_no_code,
-    assert_no_code_str, audit_fasta, audit_with_intent, build_polymorphic_audit_test_service,
-    build_synthetic_precomputed_3d, build_test_chain_diagnostics, build_wave6_p3d_vault_chain,
-    compact_alpha_hairpin_turn, cpos, cspan, default_stub_chain, default_transitive_hit,
-    derive_test_biology_class, is_authoritative_ig_domain_chain, make_deep_cluster_sto,
-    make_minimal_chain_dto, make_minimal_report, make_pdb_hit, mutate_ascii, nz16,
-    open_sto_p3d_vault_unwarmed, open_sto_vault, parse_res, place_atom_with_cb, shift_atoms,
+    TestP3dChainSpecExt, TestVaultHandle, assert_coherent, assert_has_code_sev,
+    assert_has_code_str, assert_no_code, assert_no_code_str, audit_fasta, audit_with_intent,
+    build_polymorphic_audit_test_service, build_synthetic_precomputed_3d,
+    build_test_chain_diagnostics, build_wave6_p3d_vault_chain, compact_alpha_hairpin_turn, cpos,
+    cspan, default_stub_chain, default_transitive_hit, derive_test_biology_class,
+    is_authoritative_ig_domain_chain, make_deep_cluster_sto, make_minimal_chain_dto,
+    make_minimal_report, make_pdb_hit, mutate_ascii, nz16, open_sto_p3d_vault_unwarmed,
+    open_sto_vault, parse_res, place_atom_with_cb, shift_atoms,
     synthesize_colabfold_with_viability, synthesize_compact_globular_backbone, topo_span,
 };
 use super::{TestDiagnosticItem, flatten_check_emissions};

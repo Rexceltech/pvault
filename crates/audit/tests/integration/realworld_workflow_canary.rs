@@ -14,11 +14,14 @@
 //!    fragment-centroid cluster vs. intact homolog cluster.
 
 use super::common::{
+    LigandContactSpec, TestBackboneGeometry, TestP3dChainSpec, TestP3dChainSpecExt,
     build_deep_stockholm_cluster_cys_preserved as build_deep_stockholm_cluster,
-    build_sto_p3d_service as build_service, make_experimental_p3d_chain, mutate_ascii, parse_res,
-    synthesize_compact_globular_backbone,
+    build_sto_p3d_service as build_service, make_experimental_p3d_chain,
+    make_lig_contact as make_lig_contact_spec, mutate_ascii, parse_res,
+    place_atom_with_cb as place_atom_cb, synthesize_compact_globular_backbone,
+    write_p3d_vault_with_ligands, write_stockholm_pvault,
 };
-use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
+use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
     AuditDetailLevel, AuditIssueCode, AuditIssueSeverity, ClusterPin, ConstructAuditQuery,
@@ -31,22 +34,15 @@ use pvault_core::biophysics::{
 use pvault_core::dna::DnaInputMode;
 use pvault_core::epistasis::parse_batch_fasta_constructs;
 use pvault_core::types::{
-    CanonicalSpan0, ClusterId, CofactorCode, ConstructSpan1, ExperimentalResolution,
-    LIGAND_FLAG_COORD_VALENCE_VERIFIED, P3dLigandContactInput, RawLigandChemistryDesc,
-    StructureSource, TaxId, TopologyMode,
+    CanonicalSpan0, ClusterId, CofactorCode, ConstructSpan1, LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+    P3dLigandContactInput, RawLigandChemistryDesc, StructureSource, TaxId,
 };
-use pvault_query::reader::{ClusterSelector, VaultReader};
+use pvault_query::reader::ClusterSelector;
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
-use pvault_storage::p3d::{
-    LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
-};
-use pvault_storage::writer::VaultWriter;
-use pvault_test_utils::parse_stockholm_stream;
+use pvault_storage::p3d::P3dChainInput;
 use std::fmt::Write as _;
-use std::io::Cursor;
 use std::path::Path;
-use std::sync::Arc;
 
 /// 259-aa human carbonic anhydrase II (`P00918` / CAH2) core sequence.
 const CAH2_WT_259: &str = concat!(
@@ -533,40 +529,11 @@ fn build_service_with_ligands(
     sto: &str,
     chains_with_ligs: Vec<(P3dChainInput, Vec<P3dLigandContactInput>)>,
 ) -> VaultService<LocalMmapStorage> {
-    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
-        .expect("parse stockholm");
-    let vault_path = dir.join("lig_canary.pvault");
-    writer.finish(&vault_path).expect("finish pv");
-    let reader = Arc::new(
-        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
-            .expect("open reader"),
-    );
-    let p3d_path = dir.join("lig_canary.p3d");
-    let mut p3d_writer = StructureVaultWriter::new();
-    for (ch, ligs) in chains_with_ligs {
-        p3d_writer
-            .add_chain_with_ligand_contacts(ch, ligs)
-            .expect("add p3d chain with ligs");
-    }
-    p3d_writer.finish(&p3d_path).expect("finish p3d");
-    let p3d = Arc::new(
-        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d mmap"))
-            .expect("open p3d"),
-    );
+    let reader = write_stockholm_pvault(dir, "lig_canary", sto).expect("write pv");
+    let p3d = write_p3d_vault_with_ligands(dir, "lig_canary", chains_with_ligs).expect("write p3d");
     let svc = VaultService::new(reader).with_structure_vault(p3d);
     svc.prewarm_p3d_join_index();
     svc
-}
-
-fn place_atom_cb(cb: [f32; 3]) -> BackboneResidueAtoms {
-    BackboneResidueAtoms {
-        n: [cb[0] - 1.2, cb[1] - 1.0, cb[2]],
-        ca: [cb[0], cb[1] - 1.5, cb[2]],
-        c: [cb[0] + 1.2, cb[1] - 1.0, cb[2]],
-        o: [cb[0] + 1.6, cb[1] - 0.2, cb[2]],
-        cb,
-    }
 }
 
 /// `RW-1` (Trastuzumab secreted-monomer `IgG` hinge/CH1 Cys protection & `cys_scrubbed`),
@@ -696,26 +663,12 @@ fn make_lig_p3d_chain(
     for &(idx, cb) in overrides {
         atoms[idx] = place_atom_cb(cb);
     }
-    let mut frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None).expect("frame");
-    frame.quality_q = vec![20u8; res.len()];
-    let len_u16 = u16::try_from(res.len()).expect("len u16");
-    P3dChainInput {
-        accession: acc.to_owned(),
-        secondary_accession: Some(sec.to_owned()),
-        description: format!("{acc} ligand fixture"),
-        tax_id: TaxId::new(9606),
-        residues: res,
-        span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
-        resolution: ExperimentalResolution::from_angstroms(1.8),
-        source: StructureSource::WwPdb,
-        col0_quality_q: 20,
-        col1_worst_quality_q: 20,
-        states_3di: extract_3di_sequence(&atoms),
-        state0_frame: frame,
-        variants: Vec::new(),
-        bound_cofactors: cofactors,
-        cofactor_contact_positions: contacts,
-    }
+    TestP3dChainSpec::from_residues(acc, res)
+        .secondary(sec)
+        .description(&format!("{acc} ligand fixture"))
+        .geometry(TestBackboneGeometry::CustomAtoms(atoms))
+        .cofactors(cofactors, contacts)
+        .build()
 }
 
 /// `RW-3`: 3-Cys `[4Fe-4S]` Aconitase recovery & Cys masking via `PV3DCOF2`.
@@ -784,18 +737,15 @@ fn make_lig_contact(
     flags: u16,
     contact_positions: Vec<u16>,
 ) -> P3dLigandContactInput {
-    P3dLigandContactInput {
+    make_lig_contact_spec(LigandContactSpec {
         code,
-        chemistry: RawLigandChemistryDesc {
-            donor_atom_count: donors.0,
-            cys_donors: donors.1,
-            his_asp_glu_donors: donors.2,
-            min_dist_tenth_a,
-            flags,
-            reserved: 0,
-        },
+        donor_atom_count: donors.0,
+        cys_donors: donors.1,
+        his_asp_glu_donors: donors.2,
+        min_dist_tenth_a,
+        flags,
         contact_positions,
-    }
+    })
 }
 
 /// `RW-7`: CAH2 separate `ZN`/`B22` spans & ABL1 1-donor crystal-salt `ZN` rejection.

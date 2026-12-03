@@ -3665,13 +3665,7 @@ mod tier1_molybdopterin_tests {
     use pvault_core::types::{CanonicalCofactorGroup, CofactorCode, Construct, Residue};
 
     fn make_atom(x: f32, y: f32, z: f32) -> pvault_3d::nerf::BackboneResidueAtoms {
-        pvault_3d::nerf::BackboneResidueAtoms {
-            n: [x - 1.2, y, z],
-            ca: [x, y, z],
-            c: [x + 1.2, y, z],
-            o: [x + 1.2, y + 1.2, z],
-            cb: [x, y - 1.4, z],
-        }
+        pvault_test_utils::make_backbone_atom_at_ca([x, y, z], -1.4)
     }
 
     #[test]

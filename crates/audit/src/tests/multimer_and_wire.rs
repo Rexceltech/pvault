@@ -3,6 +3,9 @@
 use super::super::chain_eval::{ContextualMotifContext, partition_chain_motifs};
 use super::super::*;
 use super::fixtures::*;
+use super::fixtures::{
+    make_assembly_meta as asm_meta, make_default_biomt_op as biomt_op, mk_domain_span as mk_domain,
+};
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
 use crate::ChainEvaluatedSummary;
 use crate::chain_eval::SequenceComplexityClass;
@@ -27,9 +30,9 @@ use crate::dto::{
     AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext,
     ChainPassedChecksDto, ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto,
     CofactorProvenance, ConstructAuditQuery, ConstructAuditReportDto, ConstructColumnViolationDto,
-    ConstructDefectKind, ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
-    DiagnosticActionKind, PdbSubunitMappingDto, PostCropDeltaDto, SharedPdbAssemblyDto,
-    SynthesizedConstructVariantDto, VariantMutationDto,
+    ConstructDefectKind, ConstructDomainSource, ConstructNoveltyStatus, DiagnosticActionKind,
+    PdbSubunitMappingDto, PostCropDeltaDto, SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
+    VariantMutationDto,
 };
 use crate::fasta_input::parse_audit_chains_tolerant;
 use crate::linkers_orthologs::{
@@ -70,8 +73,7 @@ use pvault_core::epistasis::{ConstructFitnessSummary, MutationalEffectClass};
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::search::align_dp::AlignerScratch;
 use pvault_core::types::{
-    ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
-    CHAIN_ASM_FLAG_IN_ASSEMBLY1, CanonicalSpan0, CentroidCol1, ClusterId, CofactorClass,
+    CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CanonicalSpan0, CentroidCol1, ClusterId, CofactorClass,
     ConstructSpan1, EntropyBin, ExperimentalResolution, ModelAtomSpan1, P3D_NO_ASSEMBLY_ENTRY,
     PolypeptideSlice, RawAssemblyOp, RawChainAssemblyMeta, Residue, SequenceTermini,
     StructureSource, TaxId, TopologyMode,
@@ -216,14 +218,6 @@ fn push_chain_pass(rep: &mut ConstructAuditReportDto, chain_id: u32, code: Audit
         });
     }
     sync_counts(rep);
-}
-
-fn mk_domain(s: u16, e: u16, source: ConstructDomainSource, label: &str) -> ConstructDomainSpanDto {
-    ConstructDomainSpanDto {
-        span: cspan(s, e),
-        source,
-        label: label.to_owned(),
-    }
 }
 
 fn mk_shared_pdb(pdb_id: &str, mappings: &[(u32, &str, u8, u8, f32)]) -> SharedPdbAssemblyDto {
@@ -1370,27 +1364,6 @@ const PHASE_A_SEQ_A: &str =
     "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
 const PHASE_A_SEQ_B: &str =
     "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTI";
-
-fn asm_meta(copies: u16, total: u16) -> RawChainAssemblyMeta {
-    RawChainAssemblyMeta {
-        assembly1_homomer_copies: copies,
-        assembly1_total_chains: total,
-        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
-        reserved: [0; 3],
-    }
-}
-
-fn biomt_op(source_ordinal: u32, label: &str, delta: [f32; 3]) -> RawAssemblyOp {
-    RawAssemblyOp {
-        rot_3x3: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-        trans: delta,
-        source_chain_id: source_ordinal,
-        mate_chain_label: RawAssemblyOp::encode_mate_chain_label(label),
-        flags: ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK,
-        assembly_id: 1,
-        reserved: [0; 6],
-    }
-}
 
 fn tangent_surface_dock_shift(
     atoms: &[BackboneResidueAtoms],

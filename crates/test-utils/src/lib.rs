@@ -4,6 +4,18 @@
 pub mod extremes_fixture;
 pub mod p3d_oracle_fixture;
 pub mod proptest_strategies;
+pub mod synthetic_3d;
+
+pub use synthetic_3d::{
+    GlobularLobeLayout, LigandContactSpec, StockholmClusterSpec, StockholmCollisionMode,
+    StockholmMutationSchedule, TestBackboneGeometry, TestP3dChainSpec, build_dense_globular_lobe,
+    compact_alpha_hairpin_turn, compact_globular_torsion_angles, fill_compact_globular_span,
+    make_assembly_meta, make_backbone_atom_at_ca, make_biomt_op, make_default_biomt_op,
+    make_lig_contact, mutate_ascii, parse_res, place_atom_with_cb, shift_atoms,
+    synthesize_compact_core_with_extended_tails, synthesize_compact_globular_backbone,
+    synthesize_cylindrical_globular_backbone, write_p3d_vault, write_p3d_vault_with_ligands,
+    write_stockholm_pvault,
+};
 
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::types::{Residue, SubRank, TopologyMode, VaultEntityKind};

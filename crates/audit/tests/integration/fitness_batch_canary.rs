@@ -19,9 +19,7 @@
 //! 6. Locked DMS window (`window_cols > 0`, `top_single_mutants.is_empty()`) emitting
 //!    `AuditSkippedCode::DmsSkipped` while satisfying `COH-DMS-LOCK-4`.
 
-use super::common::{
-    make_experimental_p3d_chain as make_experimental_p3d_chain_res, mutate_ascii, parse_res,
-};
+use super::common::{cpos, make_experimental_p3d_chain, mutate_ascii, parse_res};
 use pvault_3d::mpnn::{MPNN_VOCAB_SIZE, MpnnConfig, serialize_mpnn_weights};
 use pvault_audit::{
     AuditSkippedCode, CoherenceViolationKind, ConstructAuditQuery, VaultAuditExt,
@@ -38,13 +36,11 @@ use pvault_core::epistasis::{
     project_candidate_via_parent_to_centroid_pairs_into,
 };
 use pvault_core::search::AlignerScratch;
-use pvault_core::types::{ClusterId, ConstructPos1, ConstructSpan1, Residue, TopologyMode};
+use pvault_core::types::{ClusterId, ConstructSpan1, Residue, TopologyMode};
 use pvault_query::reader::VaultReader;
 use pvault_query::service::{MpnnModelSet, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
-use pvault_storage::p3d::{
-    LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
-};
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader, StructureVaultWriter};
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
 use std::fmt::Write as _;
@@ -65,14 +61,6 @@ const TP53_CORE_220: &str = concat!(
     "TPAAPAPAPSWPLSSSVPSQKTYQGSYGFRLGFLHSGTAKSVTCTYSPALNKMFCQLAKTCPVQLWVDSTPPPGTRVRAM",
     "AIYKQSQHMTEVVRRCPHHERCSDSDGLAPPQHLIRVEGNLRVEYLDDRNTFRHSVVVPY"
 );
-
-fn make_experimental_p3d_chain(
-    accession: &str,
-    secondary_accession: Option<&str>,
-    seq: &str,
-) -> P3dChainInput {
-    make_experimental_p3d_chain_res(accession, secondary_accession, seq, 1.8)
-}
 
 fn write_nonuniform_tiny_mpnn_model(dir: &Path) -> Arc<MpnnModelSet> {
     use pvault_3d::mpnn::canonical_tensor_lengths_for_kind;
@@ -164,7 +152,7 @@ fn build_fixture_service(
         let p3d_path = dir.join("canary.p3d");
         let mut pw = StructureVaultWriter::new();
         for (acc, sec, seq_str) in p3d_chains {
-            pw.add_chain(make_experimental_p3d_chain(acc, sec, seq_str))
+            pw.add_chain(make_experimental_p3d_chain(acc, sec, seq_str, 1.8))
                 .expect("append p3d");
         }
         pw.finish(&p3d_path).expect("finish p3d");
@@ -246,10 +234,6 @@ fn build_synthetic_hoisted_table(
         epistasis_report: report,
         apc_init: ApcMiInitMode::DeferUntilGatingResolved,
     })
-}
-
-fn cpos(p: u16) -> ConstructPos1 {
-    ConstructPos1::new(p).expect("nonzero pos")
 }
 
 // ============================================================================

@@ -20,7 +20,7 @@
 //! 10. Bug M1 `IsoelectricBufferAuditDto::strip_titration_curves()` invariance & `NaN` fail-closed.
 
 use super::common::{
-    ExperimentalP3dChainSpec, assert_coherent, build_deep_stockholm_cluster,
+    ExperimentalP3dChainSpec, StockholmClusterSpec, assert_coherent, build_deep_stockholm_cluster,
     make_experimental_chain_from_atoms, parse_res, synthesize_globular_backbone,
 };
 use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
@@ -41,7 +41,6 @@ use pvault_storage::p3d::{
 };
 use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
 use pvault_test_utils::parse_stockholm_stream;
-use std::fmt::Write as _;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
@@ -906,28 +905,7 @@ fn build_diverse_stockholm_cluster(
     centroid_seq: &str,
     protected_cols0: &[usize],
 ) -> String {
-    let mut sto = format!("# STOCKHOLM 1.0\n#=GF ID {fam_id}\n");
-    let _ = writeln!(sto, "{centroid_acc} {centroid_seq}");
-    let alts = b"DEKRNQSTAVILGPFYHW";
-    let base = centroid_seq.as_bytes();
-    for row in 1..=20usize {
-        let mut s = base.to_vec();
-        for (col, slot) in s.iter_mut().enumerate() {
-            if protected_cols0.contains(&col) {
-                continue;
-            }
-            if (col * 5 + row * 3) % 3 == 0 {
-                let cand = alts[(col * 7 + row * 11) % alts.len()];
-                if cand != *slot {
-                    *slot = cand;
-                }
-            }
-        }
-        let s_str = String::from_utf8(s).expect("ascii");
-        let _ = writeln!(sto, "{fam_id}_DIV_{row:02} {s_str}");
-    }
-    sto.push_str("//\n");
-    sto
+    StockholmClusterSpec::diverse(fam_id, centroid_acc, centroid_seq, protected_cols0).build()
 }
 
 fn audit_lowres_two_cys_case(

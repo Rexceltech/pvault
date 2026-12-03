@@ -7,20 +7,34 @@ use super::super::rescue::build_single_sequence_clade_and_hoisted;
 use super::super::*;
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
 use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructDiagnosticSeverity};
-use pvault_core::types::{
-    CanonicalSpan0, CentroidCol0, ClusterId, ConstructPos1, Residue, TopologyMode,
-};
+use pvault_core::types::{CanonicalSpan0, CentroidCol0, ClusterId, ConstructPos1, Residue};
 use pvault_query::colabfold::{
     ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, ParalogPairingStrategy,
 };
-use pvault_query::reader::{MsaSubsamplingMode, VaultReader};
+use pvault_query::reader::MsaSubsamplingMode;
 use pvault_query::service::colabfold::ColabFoldSynthesisOptions;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
-use pvault_storage::writer::VaultWriter;
-use pvault_test_utils::parse_stockholm_stream;
-use std::io::Cursor;
+pub(crate) use pvault_test_utils::parse_res;
+pub(super) use pvault_test_utils::{
+    GlobularLobeLayout, LigandContactSpec, StockholmClusterSpec, TestBackboneGeometry,
+    TestP3dChainSpec, build_dense_globular_lobe, compact_alpha_hairpin_turn,
+    compact_globular_torsion_angles, make_assembly_meta, make_biomt_op, make_default_biomt_op,
+    make_lig_contact, mutate_ascii, place_atom_with_cb, shift_atoms,
+    synthesize_compact_core_with_extended_tails, synthesize_compact_globular_backbone,
+    write_p3d_vault, write_p3d_vault_with_ligands, write_stockholm_pvault,
+};
 use std::sync::Arc;
+
+pub(super) trait TestP3dChainSpecExt {
+    fn build(self) -> pvault_storage::p3d::P3dChainInput;
+}
+
+impl TestP3dChainSpecExt for TestP3dChainSpec {
+    fn build(self) -> pvault_storage::p3d::P3dChainInput {
+        self.try_build().expect("valid synthetic p3d chain")
+    }
+}
 
 pub(crate) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> ChainViabilityDto {
     ChainViabilityDto::new_stub(
@@ -649,127 +663,9 @@ pub(super) fn build_polymorphic_audit_test_service() -> (
     }
     sto.push_str("//\n");
 
-    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
-        .expect("ingest polymorphic stockholm");
     let tmp = tempfile::tempdir().expect("tempdir");
-    let vault_path = tmp.path().join("poly_audit.pvault");
-    writer.finish(&vault_path).expect("finish vault");
-    let reader = Arc::new(
-        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
-            .expect("open reader"),
-    );
+    let reader = write_stockholm_pvault(tmp.path(), "poly_audit", &sto).expect("write vault");
     (tmp, VaultService::new(reader), seqs)
-}
-
-pub(super) fn place_atom_with_cb(cb: [f32; 3]) -> pvault_3d::nerf::BackboneResidueAtoms {
-    pvault_3d::nerf::BackboneResidueAtoms {
-        n: [cb[0] - 1.2, cb[1] - 1.0, cb[2]],
-        ca: [cb[0], cb[1] - 1.5, cb[2]],
-        c: [cb[0] + 1.2, cb[1] - 1.0, cb[2]],
-        o: [cb[0] + 1.6, cb[1] - 0.2, cb[2]],
-        cb,
-    }
-}
-
-/// Returns a cached 3-residue antiparallel alpha-hairpin turn torsion triple `(phi, psi, omega)`
-/// producing compact globular packing (`|i - j| >= 12` Cα contacts `<= 8 Å`, Flory `R_g/N^(1/3) < 2.8 Å`)
-/// with valid continuous peptide bonds and lossless `AnchoredTorsionFrame` `NeRF` roundtrip.
-pub(super) fn compact_alpha_hairpin_turn() -> [(f32, f32, f32); 3] {
-    use pvault_3d::nerf::{dist_sq, synthesize_ideal_backbone};
-    use std::sync::OnceLock;
-
-    static TURN: OnceLock<[(f32, f32, f32); 3]> = OnceLock::new();
-    *TURN.get_or_init(|| {
-        let pi = std::f32::consts::PI;
-        let probe_res = vec![Residue::A; 53];
-        let base = (-60.0_f32.to_radians(), -45.0_f32.to_radians(), pi);
-        let grid = [-120.0_f32, -90.0, -60.0, 0.0, 60.0, 90.0, 120.0];
-        let mut best_turn = [base; 3];
-        let mut best_contacts = 0usize;
-        for &phi1 in &grid {
-            for &psi1 in &grid {
-                for &phi2 in &grid {
-                    for &psi2 in &grid {
-                        let mut angles = vec![base; probe_res.len()];
-                        angles[25] = (phi1.to_radians(), psi1.to_radians(), pi);
-                        angles[26] = (phi2.to_radians(), psi2.to_radians(), pi);
-                        angles[27] = (phi1.to_radians(), (-psi2).to_radians(), pi);
-                        let cand = synthesize_ideal_backbone(&probe_res, &angles);
-                        let mut min_d2 = f32::INFINITY;
-                        let mut contacts = 0usize;
-                        for i in 2..24 {
-                            for j in 29..51 {
-                                let d2 = dist_sq(cand[i].ca, cand[j].ca);
-                                min_d2 = min_d2.min(d2);
-                                if d2 <= 64.0 {
-                                    contacts += 1;
-                                }
-                            }
-                        }
-                        if min_d2 >= 14.0 && contacts > best_contacts {
-                            best_contacts = contacts;
-                            best_turn = [angles[25], angles[26], angles[27]];
-                            if best_contacts >= 28 {
-                                return best_turn;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        best_turn
-    })
-}
-
-/// Builds a physically continuous, compact multi-helix globular torsion schedule for `len` residues
-/// (alternating ~20-aa alpha-helices folded by 3-residue antiparallel hairpin turns).
-pub(super) fn compact_globular_torsion_angles(len: usize) -> Vec<(f32, f32, f32)> {
-    let pi = std::f32::consts::PI;
-    let helix = (-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi);
-    let mut angles = vec![helix; len];
-    if len < 30 {
-        return angles;
-    }
-    let turn = compact_alpha_hairpin_turn();
-    // Place an antiparallel 3-residue hairpin turn every ~22 residues (or midpoint for 30..48 aa)
-    let stride = if len < 50 { len / 2 } else { 22 };
-    let mut pos = stride;
-    while pos + 8 < len {
-        angles[pos] = turn[0];
-        angles[pos + 1] = turn[1];
-        angles[pos + 2] = turn[2];
-        pos += stride + 3;
-    }
-    angles
-}
-
-/// Synthesizes a compact globular multi-helix backbone inside `[core_start0..core_end0_excl)` with
-/// extended random-coil tails outside the core so terminal IDRs remain physically solvent-exposed
-/// without artificial long-range contacts back into the folded domain.
-pub(super) fn synthesize_compact_core_with_extended_tails(
-    residues: &[Residue],
-    core_start0: usize,
-    core_end0_excl: usize,
-) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
-    let pi = std::f32::consts::PI;
-    let ext = (-135.0_f32.to_radians(), 135.0_f32.to_radians(), pi);
-    let n = residues.len();
-    let s0 = core_start0.min(n);
-    let e0 = core_end0_excl.min(n).max(s0);
-    let mut angles = vec![ext; n];
-    let core_angles = compact_globular_torsion_angles(e0 - s0);
-    angles[s0..e0].copy_from_slice(&core_angles);
-    pvault_3d::nerf::synthesize_ideal_backbone(residues, &angles)
-}
-
-/// Synthesizes a compact globular multi-helix backbone with genuine `|i - j| >= 12` `< 8 Å`
-/// tertiary contacts so `GlobularFoldAuthority` classifies synthetic folded domains cleanly.
-pub(super) fn synthesize_compact_globular_backbone(
-    residues: &[Residue],
-) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
-    let angles = compact_globular_torsion_angles(residues.len());
-    pvault_3d::nerf::synthesize_ideal_backbone(residues, &angles)
 }
 
 pub(super) fn build_wave6_p3d_vault_chain(
@@ -778,11 +674,7 @@ pub(super) fn build_wave6_p3d_vault_chain(
     core_range_1based: std::ops::RangeInclusive<usize>,
     span_0based: (u16, u16),
 ) -> (Vec<Residue>, pvault_storage::p3d::P3dChainInput) {
-    use pvault_3d::nerf::AnchoredTorsionFrame;
-    use pvault_3d::state3di::extract_3di_sequence;
-    use pvault_core::types::{StructureSource, TaxId};
-
-    let full_res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+    let full_res = parse_res(seq_str);
     let s0 = usize::from(span_0based.0);
     let e0 = s0 + usize::from(span_0based.1);
     let modeled_res = full_res[s0..e0].to_vec();
@@ -791,10 +683,7 @@ pub(super) fn build_wave6_p3d_vault_chain(
         .saturating_sub(1)
         .saturating_sub(s0);
     let core_e0 = core_range_1based.end().saturating_sub(s0);
-    let atoms0 = synthesize_compact_core_with_extended_tails(&modeled_res, core_s0, core_e0);
-    let mut frame0 =
-        AnchoredTorsionFrame::from_cartesian(&modeled_res, &atoms0, None).expect("frame0");
-    frame0.quality_q = (0..modeled_res.len())
+    let q = (0..modeled_res.len())
         .map(|atom_idx| {
             let construct_pos_1b = s0 + atom_idx + 1;
             if core_range_1based.contains(&construct_pos_1b) {
@@ -804,24 +693,21 @@ pub(super) fn build_wave6_p3d_vault_chain(
             }
         })
         .collect();
-    let states_3di = extract_3di_sequence(&atoms0);
-    let input = pvault_storage::p3d::P3dChainInput {
-        accession: accession.to_owned(),
-        secondary_accession: Some(accession.to_owned()),
-        description: accession.to_owned(),
-        tax_id: TaxId::new(3702),
-        residues: modeled_res,
-        span: CanonicalSpan0::from_raw(span_0based.0, span_0based.1).expect("span"),
-        resolution: None,
-        source: StructureSource::AfdbSwissProt,
-        col0_quality_q: 88,
-        col1_worst_quality_q: 32,
-        states_3di,
-        state0_frame: frame0,
-        variants: Vec::new(),
-        bound_cofactors: Vec::new(),
-        cofactor_contact_positions: Vec::new(),
-    };
+    let input = TestP3dChainSpec::from_residues(accession, modeled_res)
+        .secondary(accession)
+        .description(accession)
+        .tax_id(3702)
+        .span(span_0based.0, span_0based.1)
+        .no_resolution()
+        .source(pvault_core::types::StructureSource::AfdbSwissProt)
+        .geometry(TestBackboneGeometry::CoreWithExtendedTails {
+            core_start0: core_s0,
+            core_end0_excl: core_e0,
+        })
+        .quality(88)
+        .worst_quality(32)
+        .quality_vec(q)
+        .build();
     (full_res, input)
 }
 
@@ -987,20 +873,45 @@ pub(super) const HBB_SEQ: &str = concat!(
     "LKGTFATLSELHCDKLHVDPENFRLLGNVLVCVLAHHFGKEFTPPVQAAYQKVVAGVANALAHKYH"
 );
 
-pub(crate) fn parse_res(seq: &str) -> Vec<Residue> {
-    seq.bytes().filter_map(Residue::from_ascii).collect()
-}
-
 pub(super) fn nz16(v: u16) -> core::num::NonZeroU16 {
     core::num::NonZeroU16::new(v).expect("non-zero u16")
 }
 
-pub(super) fn mutate_ascii(base: &str, subs: &[(usize, u8)]) -> String {
-    let mut bytes = base.as_bytes().to_vec();
-    for &(idx0, aa) in subs {
-        bytes[idx0] = aa;
+pub(super) fn mk_domain_span(
+    start: u16,
+    end: u16,
+    source: ConstructDomainSource,
+    label: &str,
+) -> ConstructDomainSpanDto {
+    ConstructDomainSpanDto {
+        span: cspan(start, end),
+        source,
+        label: label.to_owned(),
     }
-    String::from_utf8(bytes).expect("ascii aa")
+}
+
+pub(super) fn mk_pfam_domain_span(label: &str, start: u16, end: u16) -> ConstructDomainSpanDto {
+    mk_domain_span(start, end, ConstructDomainSource::PfamPdom, label)
+}
+
+pub(super) fn make_pross_mut(
+    pos_1based: u16,
+    wt_aa: char,
+    target_aa: char,
+    wt_sap_8a: f32,
+    predicted_delta_sap_8a: f32,
+) -> pvault_3d::ProssRescueMutationDto {
+    pvault_3d::ProssRescueMutationDto {
+        position_1based: cpos(pos_1based),
+        wt_aa,
+        target_aa,
+        wt_sap_8a,
+        predicted_delta_sap_8a,
+        pssm_log2_odds: Some(2.5),
+        homolog_freq_pct: Some(68),
+        shannon_entropy_bits: Some(1.8),
+        mpnn_ddg_log_odds: None,
+    }
 }
 
 pub(super) fn topo_span(
@@ -1076,22 +987,6 @@ pub(super) fn make_minimal_report(mut chains: Vec<ChainViabilityDto>) -> Constru
     }
 }
 
-pub(super) fn shift_atoms(
-    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
-    dx: [f32; 3],
-) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
-    atoms
-        .iter()
-        .map(|a| pvault_3d::nerf::BackboneResidueAtoms {
-            n: [a.n[0] + dx[0], a.n[1] + dx[1], a.n[2] + dx[2]],
-            ca: [a.ca[0] + dx[0], a.ca[1] + dx[1], a.ca[2] + dx[2]],
-            c: [a.c[0] + dx[0], a.c[1] + dx[1], a.c[2] + dx[2]],
-            o: [a.o[0] + dx[0], a.o[1] + dx[1], a.o[2] + dx[2]],
-            cb: [a.cb[0] + dx[0], a.cb[1] + dx[1], a.cb[2] + dx[2]],
-        })
-        .collect()
-}
-
 pub(super) fn write_tiny_mpnn_model(
     dir: &std::path::Path,
 ) -> Arc<pvault_query::service::MpnnModelSet> {
@@ -1130,185 +1025,8 @@ pub(super) fn make_deep_cluster_sto(
     centroid_seq: &str,
     protected_cols0: &[usize],
 ) -> String {
-    use std::fmt::Write as _;
-    let mut sto = format!("# STOCKHOLM 1.0\n#=GF ID {fam_id}\n");
-    let _ = writeln!(sto, "{centroid_acc} {centroid_seq}");
-    let alts = b"ASTNQDEKRV";
-    let base = centroid_seq.as_bytes();
-    for row in 1..=24usize {
-        let mut s = base.to_vec();
-        for (col, slot) in s.iter_mut().enumerate() {
-            if *slot == b'C' || protected_cols0.contains(&col) {
-                continue;
-            }
-            if (col + row * 3) % 4 == 0 {
-                let cand = alts[(col + row) % alts.len()];
-                if cand != *slot {
-                    *slot = cand;
-                }
-            }
-        }
-        let s_str = String::from_utf8(s).expect("ascii");
-        let _ = writeln!(sto, "{fam_id}_HOM_{row:02} {s_str}");
-    }
-    sto.push_str("//\n");
-    sto
-}
-
-pub(super) enum TestBackboneGeometry {
-    IdealHelix,
-    CompactGlobular,
-    CustomAtoms(Vec<pvault_3d::nerf::BackboneResidueAtoms>),
-}
-
-pub(super) struct TestP3dChainSpec {
-    accession: String,
-    secondary_accession: Option<String>,
-    description: String,
-    tax_id: u32,
-    residues: Vec<Residue>,
-    span: Option<CanonicalSpan0>,
-    resolution_a: Option<f32>,
-    source: pvault_core::types::StructureSource,
-    geometry: TestBackboneGeometry,
-    quality_q: u8,
-    quality_vec: Option<Vec<u8>>,
-    bound_cofactors: Vec<pvault_core::types::CofactorCode>,
-    cofactor_contact_positions: Vec<u16>,
-}
-
-impl TestP3dChainSpec {
-    pub(super) fn new(accession: &str, seq: &str) -> Self {
-        Self {
-            accession: accession.to_owned(),
-            secondary_accession: None,
-            description: format!("Synthetic {accession}"),
-            tax_id: 9606,
-            residues: parse_res(seq),
-            span: None,
-            resolution_a: Some(1.8),
-            source: pvault_core::types::StructureSource::WwPdb,
-            geometry: TestBackboneGeometry::CompactGlobular,
-            quality_q: 20,
-            quality_vec: None,
-            bound_cofactors: Vec::new(),
-            cofactor_contact_positions: Vec::new(),
-        }
-    }
-
-    pub(super) fn afdb(accession: &str, seq: &str) -> Self {
-        Self {
-            resolution_a: None,
-            source: pvault_core::types::StructureSource::AfdbSwissProt,
-            quality_q: 88,
-            ..Self::new(accession, seq)
-        }
-    }
-
-    pub(super) fn secondary(mut self, acc: &str) -> Self {
-        self.secondary_accession = Some(acc.to_owned());
-        self
-    }
-
-    pub(super) fn description(mut self, desc: &str) -> Self {
-        self.description = desc.to_owned();
-        self
-    }
-
-    pub(super) fn tax_id(mut self, id: u32) -> Self {
-        self.tax_id = id;
-        self
-    }
-
-    pub(super) fn resolution(mut self, r: f32) -> Self {
-        self.resolution_a = Some(r);
-        self
-    }
-
-    pub(super) fn no_resolution(mut self) -> Self {
-        self.resolution_a = None;
-        self
-    }
-
-    pub(super) fn source(mut self, src: pvault_core::types::StructureSource) -> Self {
-        self.source = src;
-        self
-    }
-
-    pub(super) fn geometry(mut self, geom: TestBackboneGeometry) -> Self {
-        self.geometry = geom;
-        self
-    }
-
-    pub(super) fn quality(mut self, q: u8) -> Self {
-        self.quality_q = q;
-        self
-    }
-
-    pub(super) fn quality_vec(mut self, qv: Vec<u8>) -> Self {
-        self.quality_vec = Some(qv);
-        self
-    }
-
-    pub(super) fn span(mut self, start0: u16, len: u16) -> Self {
-        self.span = CanonicalSpan0::from_raw(start0, len);
-        self
-    }
-
-    pub(super) fn cofactors(
-        mut self,
-        cofactors: Vec<pvault_core::types::CofactorCode>,
-        contacts: Vec<u16>,
-    ) -> Self {
-        self.bound_cofactors = cofactors;
-        self.cofactor_contact_positions = contacts;
-        self
-    }
-
-    pub(super) fn build(self) -> pvault_storage::p3d::P3dChainInput {
-        let atoms = match self.geometry {
-            TestBackboneGeometry::IdealHelix => {
-                let pi = std::f32::consts::PI;
-                let angles =
-                    vec![(-57.0_f32.to_radians(), -47.0_f32.to_radians(), pi); self.residues.len()];
-                pvault_3d::nerf::synthesize_ideal_backbone(&self.residues, &angles)
-            }
-            TestBackboneGeometry::CompactGlobular => {
-                synthesize_compact_globular_backbone(&self.residues)
-            }
-            TestBackboneGeometry::CustomAtoms(a) => a,
-        };
-        let mut frame =
-            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&self.residues, &atoms, None)
-                .expect("valid cartesian frame");
-        let qv = self
-            .quality_vec
-            .unwrap_or_else(|| vec![self.quality_q; self.residues.len()]);
-        let worst_q = qv.iter().copied().min().unwrap_or(self.quality_q);
-        frame.quality_q = qv;
-        let len_u16 = u16::try_from(self.residues.len()).expect("len u16");
-        pvault_storage::p3d::P3dChainInput {
-            accession: self.accession,
-            secondary_accession: self.secondary_accession,
-            description: self.description,
-            tax_id: pvault_core::types::TaxId::new(self.tax_id),
-            residues: self.residues,
-            span: self
-                .span
-                .unwrap_or_else(|| CanonicalSpan0::from_raw(0, len_u16).expect("span")),
-            resolution: self
-                .resolution_a
-                .and_then(pvault_core::types::ExperimentalResolution::from_angstroms),
-            source: self.source,
-            col0_quality_q: self.quality_q,
-            col1_worst_quality_q: worst_q,
-            states_3di: pvault_3d::state3di::extract_3di_sequence(&atoms),
-            state0_frame: frame,
-            variants: Vec::new(),
-            bound_cofactors: self.bound_cofactors,
-            cofactor_contact_positions: self.cofactor_contact_positions,
-        }
-    }
+    StockholmClusterSpec::deep_audit_fixtures(fam_id, centroid_acc, centroid_seq, protected_cols0)
+        .build()
 }
 
 pub(super) struct TestVaultHandle {
@@ -1394,33 +1112,11 @@ impl TestVaultBuilder {
     pub(super) fn build(self) -> TestVaultHandle {
         let tmp = tempfile::tempdir().expect("tempdir");
         let sto = self.sto_chunks.concat();
-        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-        if !sto.is_empty() {
-            parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
-                .expect("parse stockholm");
-        }
-        let vault_path = tmp.path().join("test.pvault");
-        writer.finish(&vault_path).expect("finish vault");
-        let reader = Arc::new(
-            VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
-                .expect("open reader"),
-        );
+        let reader = write_stockholm_pvault(tmp.path(), "test", &sto).expect("write vault");
         let service = if self.p3d_chains.is_empty() {
             VaultService::new(reader)
         } else {
-            let p3d_path = tmp.path().join("test.p3d");
-            let mut p3d_w = pvault_storage::p3d::StructureVaultWriter::new();
-            for ch in self.p3d_chains {
-                p3d_w.add_chain(ch).expect("add p3d chain");
-            }
-            p3d_w.finish(&p3d_path).expect("finish p3d");
-            let p3d = Arc::new(
-                pvault_storage::p3d::StructureVaultReader::open(
-                    pvault_storage::p3d::LocalP3dMmapStorage::open(&p3d_path)
-                        .expect("open p3d mmap"),
-                )
-                .expect("open p3d"),
-            );
+            let p3d = write_p3d_vault(tmp.path(), "test", self.p3d_chains).expect("write p3d");
             let svc = VaultService::new(reader).with_structure_vault(p3d);
             if self.prewarm_p3d_join {
                 svc.prewarm_p3d_join_index();
@@ -1706,30 +1402,11 @@ pub(super) fn build_service_in_dir(
     p3d_chains: Vec<pvault_storage::p3d::P3dChainInput>,
     prewarm: bool,
 ) -> VaultService<LocalMmapStorage> {
-    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
-        .expect("parse stockholm");
-    let vault_path = dir.join("test.pvault");
-    writer.finish(&vault_path).expect("finish vault");
-    let reader = Arc::new(
-        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
-            .expect("open reader"),
-    );
+    let reader = write_stockholm_pvault(dir, "test", sto).expect("write vault");
     if p3d_chains.is_empty() {
         return VaultService::new(reader);
     }
-    let p3d_path = dir.join("test.p3d");
-    let mut p3d_w = pvault_storage::p3d::StructureVaultWriter::new();
-    for ch in p3d_chains {
-        p3d_w.add_chain(ch).expect("add p3d chain");
-    }
-    p3d_w.finish(&p3d_path).expect("finish p3d");
-    let p3d = Arc::new(
-        pvault_storage::p3d::StructureVaultReader::open(
-            pvault_storage::p3d::LocalP3dMmapStorage::open(&p3d_path).expect("open p3d mmap"),
-        )
-        .expect("open p3d"),
-    );
+    let p3d = write_p3d_vault(dir, "test", p3d_chains).expect("write p3d");
     let svc = VaultService::new(reader).with_structure_vault(p3d);
     if prewarm {
         svc.prewarm_p3d_join_index();

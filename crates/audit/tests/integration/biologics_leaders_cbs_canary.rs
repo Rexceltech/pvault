@@ -32,15 +32,15 @@
 //!      from unrelated `E/K/L/A`-rich coiled-coil clusters (`PF20607`-style).
 //!    - Natural coiled-coil homologs (`1LVM`/tropomyosin-like) remain cleanly admitted.
 
-use super::common::{build_sto_vault_service, parse_res};
-use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
-use pvault_3d::state3di::extract_3di_sequence;
+use super::common::{
+    TestBackboneGeometry, TestP3dChainSpec, TestP3dChainSpecExt, assert_coherent,
+    build_sto_vault_service,
+};
 use pvault_audit::{
     AuditIssueCode, AuditIssueSeverity, AuditSkippedCode, ConstructAuditQuery, VaultAuditExt,
-    check_report_coherence,
 };
 use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
-use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, StructureSource, TaxId};
+use pvault_core::types::StructureSource;
 use pvault_query::reader::VaultReader;
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
@@ -115,32 +115,17 @@ fn make_ideal_p3d_chain(
     seq_str: &str,
     source: StructureSource,
 ) -> P3dChainInput {
-    let residues = parse_res(seq_str);
-    let pi = std::f32::consts::PI;
-    let angles = vec![(-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi); residues.len()];
-    let atoms = synthesize_ideal_backbone(&residues, &angles);
-    let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
-    let len_u16 = u16::try_from(residues.len()).expect("len u16");
-    P3dChainInput {
-        accession: accession.to_owned(),
-        secondary_accession: secondary_accession.map(str::to_owned),
-        description: format!("{accession} canary chain"),
-        tax_id: TaxId::new(9606),
-        residues,
-        span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
-        resolution: source
-            .is_experimental()
-            .then(|| ExperimentalResolution::from_angstroms(1.8))
-            .flatten(),
-        source,
-        col0_quality_q: 90,
-        col1_worst_quality_q: 85,
-        states_3di: extract_3di_sequence(&atoms),
-        state0_frame: frame,
-        variants: Vec::new(),
-        bound_cofactors: Vec::new(),
-        cofactor_contact_positions: Vec::new(),
+    let mut spec = TestP3dChainSpec::new(accession, seq_str)
+        .secondary_opt(secondary_accession)
+        .description(&format!("{accession} canary chain"))
+        .source(source)
+        .geometry(TestBackboneGeometry::IdealHelix)
+        .quality(90)
+        .worst_quality(85);
+    if !source.is_experimental() {
+        spec = spec.no_resolution();
     }
+    spec.build()
 }
 
 fn make_query(
@@ -152,14 +137,6 @@ fn make_query(
     q.intent = intent;
     q.host = host;
     q
-}
-
-fn assert_coherent(report: &pvault_audit::ConstructAuditReportDto, label: &str) {
-    let violations = check_report_coherence(report);
-    assert!(
-        violations.is_empty(),
-        "[{label}] Expected zero coherence violations, got: {violations:?}"
-    );
 }
 
 fn build_leaders_test_service(dir: &Path) -> VaultService<LocalMmapStorage> {
@@ -188,7 +165,7 @@ fn canary_req1_gp67_secreted_cytosolic_and_exogenous_cah2_isolation() {
             ExpressionHost::Insect,
         ))
         .expect("audit gp67 secreted");
-    assert_coherent(&gp67_sec, "gp67_insect_secreted");
+    assert_coherent("gp67_insect_secreted", &gp67_sec);
     assert!(gp67_sec.chains[0].has_signal_peptide);
     assert_eq!(
         gp67_sec.chains[0]
@@ -210,7 +187,7 @@ fn canary_req1_gp67_secreted_cytosolic_and_exogenous_cah2_isolation() {
             ExpressionHost::EColi,
         ))
         .expect("audit gp67 cytosolic");
-    assert_coherent(&gp67_cyto, "gp67_cytosolic");
+    assert_coherent("gp67_cytosolic", &gp67_cyto);
     let sp_cyto_issue = gp67_cyto
         .issues
         .iter()
@@ -230,7 +207,7 @@ fn canary_req1_gp67_secreted_cytosolic_and_exogenous_cah2_isolation() {
             ExpressionHost::Insect,
         ))
         .expect("audit gp67-CAH2");
-    assert_coherent(&rep_cah2, "gp67_cah2");
+    assert_coherent("gp67_cah2", &rep_cah2);
     assert!(rep_cah2.chains[0].has_signal_peptide);
     assert_eq!(
         rep_cah2.chains[0]
@@ -263,7 +240,7 @@ fn canary_req1_melittin_igk_pelb_ompa_post_leader_tags_and_mfa_prepro_nglyc_clea
                 host,
             ))
             .expect("audit post-leader tagged");
-        assert_coherent(&rep, name);
+        assert_coherent(name, &rep);
         assert_eq!(
             rep.chains[0]
                 .signal_peptide_cleavage_pos
@@ -298,7 +275,7 @@ fn canary_req1_melittin_igk_pelb_ompa_post_leader_tags_and_mfa_prepro_nglyc_clea
                 host,
             ))
             .expect("audit leader");
-        assert_coherent(&rep, name);
+        assert_coherent(name, &rep);
         assert!(rep.chains[0].has_signal_peptide, "{name} must detect SP");
         assert_eq!(
             rep.chains[0]
@@ -322,7 +299,7 @@ fn canary_req1_melittin_igk_pelb_ompa_post_leader_tags_and_mfa_prepro_nglyc_clea
                 ExpressionHost::Yeast,
             ))
             .expect("audit MFα");
-        assert_coherent(&rep, name);
+        assert_coherent(name, &rep);
         assert_eq!(
             rep.chains[0]
                 .signal_peptide_cleavage_pos
@@ -367,7 +344,7 @@ fn canary_req2_igg_fc_ch2_n297_info_and_fab_cooccurrence_warning() {
                 ExpressionHost::Mammalian,
             ))
             .expect("audit Fc");
-        assert_coherent(&rep, name);
+        assert_coherent(name, &rep);
         let nglyc = rep
             .issues
             .iter()
@@ -393,7 +370,7 @@ fn canary_req2_igg_fc_ch2_n297_info_and_fab_cooccurrence_warning() {
             ExpressionHost::Mammalian,
         ))
         .expect("audit mAb");
-    assert_coherent(&rep_mab, "mab_fab_plus_fc");
+    assert_coherent("mab_fab_plus_fc", &rep_mab);
     let mab_nglyc = rep_mab
         .issues
         .iter()
@@ -421,7 +398,7 @@ fn canary_req2_non_fc_warning_and_ecoli_skip() {
             ExpressionHost::Mammalian,
         ))
         .expect("audit non-Fc");
-    assert_coherent(&rep_non_fc, "non_fc_random_nst");
+    assert_coherent("non_fc_random_nst", &rep_non_fc);
     let non_fc_nglyc = rep_non_fc
         .issues
         .iter()
@@ -436,7 +413,7 @@ fn canary_req2_non_fc_warning_and_ecoli_skip() {
             ExpressionHost::EColi,
         ))
         .expect("audit Fc EColi");
-    assert_coherent(&rep_ecoli, "igg1_fc_ecoli");
+    assert_coherent("igg1_fc_ecoli", &rep_ecoli);
     assert!(!rep_ecoli.has_issue_code(AuditIssueCode::SecretedNGlycosylation));
     assert!(
         rep_ecoli
@@ -548,7 +525,7 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
             ExpressionHost::EColi,
         ))
         .expect("audit SOD2 exp");
-    assert_coherent(&rep_sod2, "sod2_exp_overhang");
+    assert_coherent("sod2_exp_overhang", &rep_sod2);
     let sod2_issue = rep_sod2
         .issues
         .iter()
@@ -572,7 +549,7 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
             ExpressionHost::EColi,
         ))
         .expect("audit FER1 exp");
-    assert_coherent(&rep_fer1, "fer1_exp_overhang");
+    assert_coherent("fer1_exp_overhang", &rep_fer1);
     let fer1_issue = rep_fer1
         .issues
         .iter()
@@ -607,7 +584,7 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
             ExpressionHost::Mammalian,
         ))
         .expect("audit KDEL");
-    assert_coherent(&rep_kdel, "secreted_kdel");
+    assert_coherent("secreted_kdel", &rep_kdel);
     let kdel_issue = rep_kdel
         .issues
         .iter()
@@ -667,7 +644,7 @@ fn canary_req3_apo_and_afdb_abstain_with_explicit_skipped_record() {
         let rep = svc
             .audit_construct(&make_query(&fasta, intent, ExpressionHost::Auto))
             .expect("audit apo/afdb");
-        assert_coherent(&rep, label);
+        assert_coherent(label, &rep);
         assert!(
             !rep.has_issue_code(AuditIssueCode::OrganelleTargetingSignalDetected),
             "[{label}] Must NEVER emit uncorroborated 1D ORGANELLE_TARGETING_SIGNAL_DETECTED"
@@ -737,7 +714,7 @@ fn canary_req4_cbs_rejects_de_novo_helical_bundle_while_admitting_natural_coiled
             ExpressionHost::EColi,
         ))
         .expect("audit de novo bundle");
-    assert_coherent(&rep_dn, "r5_11_de_novo_cbs");
+    assert_coherent("r5_11_de_novo_cbs", &rep_dn);
     assert!(
         rep_dn.chains[0].cluster_id.is_none(),
         "De novo E/K/L/A helical bundle must be rejected from unrelated PF20607 coiled-coil decoy, got cluster={:?} family={:?}",
@@ -772,7 +749,7 @@ fn canary_req4_cbs_rejects_de_novo_helical_bundle_while_admitting_natural_coiled
             ExpressionHost::EColi,
         ))
         .expect("audit natural coiled-coil");
-    assert_coherent(&rep_nat, "tpm1_natural_coiled_coil");
+    assert_coherent("tpm1_natural_coiled_coil", &rep_nat);
     assert!(
         rep_nat.chains[0].cluster_id.is_some(),
         "Natural coiled-coil ortholog must remain admitted through CBS guard"

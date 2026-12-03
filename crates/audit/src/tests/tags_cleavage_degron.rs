@@ -1923,28 +1923,8 @@ fn build_deep_polymorphic_stockholm_cluster(
     centroid_seq: &str,
     protected_cols0: &[usize],
 ) -> String {
-    let mut sto = format!("# STOCKHOLM 1.0\n#=GF ID {fam_id}\n{centroid_acc} {centroid_seq}\n");
-    let alts = b"DEKRNQSTAVIL";
-    for row in 1..=14usize {
-        let mut s = centroid_seq.as_bytes().to_vec();
-        for (col, slot) in s.iter_mut().enumerate() {
-            if !protected_cols0.contains(&col) && (col + row) % 3 == 0 {
-                let idx = (col + row * 5) % alts.len();
-                *slot = if alts[idx] == *slot {
-                    alts[(idx + 1) % alts.len()]
-                } else {
-                    alts[idx]
-                };
-            }
-        }
-        let _ = writeln!(
-            sto,
-            "{fam_id}_HOM_{row:02} {}",
-            String::from_utf8(s).expect("ascii")
-        );
-    }
-    sto.push_str("//\n");
-    sto
+    StockholmClusterSpec::deep_polymorphic(fam_id, centroid_acc, centroid_seq, protected_cols0)
+        .build()
 }
 
 fn parse_mutation_token_1based(tok: &str) -> Option<(u8, u16, u8)> {

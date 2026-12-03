@@ -16,11 +16,12 @@
 //!    12-chain `MULTIMER_COMPARTMENT_CONFLICT` (`Error`).
 
 use super::common::{
-    ExperimentalP3dChainSpec, build_deep_stockholm_cluster, compact_globular_angles,
-    make_experimental_chain_from_atoms, parse_res, synthesize_globular_backbone,
+    ExperimentalP3dChainSpec, GlobularLobeLayout, TestBackboneGeometry, TestP3dChainSpec,
+    TestP3dChainSpecExt, build_deep_stockholm_cluster,
+    build_dense_globular_lobe as build_globular_lobe, make_experimental_chain_from_atoms,
+    parse_res, shift_atoms, synthesize_globular_backbone, write_p3d_vault, write_stockholm_pvault,
 };
-use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
-use pvault_3d::state3di::extract_3di_sequence;
+use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_audit::{
     CofactorProvenance, ConstructAuditQuery, ConstructNoveltyStatus, VaultAuditExt,
     check_report_coherence,
@@ -28,16 +29,11 @@ use pvault_audit::{
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructPreFlightStatus, TopologySpanKind,
 };
-use pvault_core::types::{
-    CanonicalSpan0, ClusterId, CofactorCode, ConstructSpan1, Residue, StructureSource, TaxId,
-    TopologyMode,
-};
+use pvault_core::types::{CanonicalSpan0, ClusterId, CofactorCode, ConstructSpan1, TopologyMode};
 use pvault_query::reader::{ClusterSelector, VaultReader};
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
-use pvault_storage::p3d::{
-    LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
-};
+use pvault_storage::p3d::P3dChainInput;
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
 use std::fmt::Write as _;
@@ -85,22 +81,6 @@ const SRC_LIKE_120: &str = concat!(
     "GGVTTFVALYDYESRTETDLSFKKGERLQIVNNTEGDW"
 );
 
-fn synthesize_core_with_extended_tails(
-    residues: &[Residue],
-    core_s0: usize,
-    core_e0: usize,
-) -> Vec<BackboneResidueAtoms> {
-    let pi = std::f32::consts::PI;
-    let ext = (-135.0_f32.to_radians(), 135.0_f32.to_radians(), pi);
-    let n = residues.len();
-    let s0 = core_s0.min(n);
-    let e0 = core_e0.min(n).max(s0);
-    let mut angles = vec![ext; n];
-    let core_angles = compact_globular_angles(e0 - s0);
-    angles[s0..e0].copy_from_slice(&core_angles);
-    synthesize_ideal_backbone(residues, &angles)
-}
-
 fn make_experimental_chain(
     acc: &str,
     sec: Option<&str>,
@@ -110,14 +90,7 @@ fn make_experimental_chain(
     cofactor_contacts: Vec<u16>,
 ) -> P3dChainInput {
     let residues = parse_res(seq);
-    let mut atoms = synthesize_globular_backbone(&residues);
-    for a in &mut atoms {
-        for pt in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
-            pt[0] += translation[0];
-            pt[1] += translation[1];
-            pt[2] += translation[2];
-        }
-    }
+    let atoms = shift_atoms(&synthesize_globular_backbone(&residues), translation);
     make_experimental_chain_from_atoms(ExperimentalP3dChainSpec {
         accession: acc,
         secondary_accession: sec,
@@ -138,30 +111,20 @@ fn make_afdb_core_tail_chain(
     let residues = parse_res(seq);
     let s0 = core_start_1based.saturating_sub(1);
     let e0 = core_end_1based.min(residues.len());
-    let atoms = synthesize_core_with_extended_tails(&residues, s0, e0);
-    let mut frame =
-        AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("valid frame");
-    frame.quality_q = (0..residues.len())
+    let q = (0..residues.len())
         .map(|i| if i >= s0 && i < e0 { 90u8 } else { 32u8 })
         .collect();
-    P3dChainInput {
-        accession: acc.to_owned(),
-        secondary_accession: Some(acc.to_owned()),
-        description: format!("AFDB {acc}"),
-        tax_id: TaxId::new(9606),
-        residues: residues.clone(),
-        span: CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).expect("len"))
-            .expect("span"),
-        resolution: None,
-        source: StructureSource::AfdbSwissProt,
-        col0_quality_q: 80,
-        col1_worst_quality_q: 32,
-        states_3di: extract_3di_sequence(&atoms),
-        state0_frame: frame,
-        variants: Vec::new(),
-        bound_cofactors: Vec::new(),
-        cofactor_contact_positions: Vec::new(),
-    }
+    TestP3dChainSpec::afdb(acc, seq)
+        .secondary(acc)
+        .description(&format!("AFDB {acc}"))
+        .geometry(TestBackboneGeometry::CoreWithExtendedTails {
+            core_start0: s0,
+            core_end0_excl: e0,
+        })
+        .quality(80)
+        .worst_quality(32)
+        .quality_vec(q)
+        .build()
 }
 
 fn build_synthetic_service(
@@ -169,28 +132,11 @@ fn build_synthetic_service(
     sto: &str,
     p3d_chains: Vec<P3dChainInput>,
 ) -> VaultService<LocalMmapStorage> {
-    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
-        .expect("parse stockholm");
-    let vault_path = dir.join("wave5.pvault");
-    writer.finish(&vault_path).expect("finish pv");
-    let reader = Arc::new(
-        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
-            .expect("open reader"),
-    );
+    let reader = write_stockholm_pvault(dir, "wave5", sto).expect("write pv");
     if p3d_chains.is_empty() {
         return VaultService::new(reader);
     }
-    let p3d_path = dir.join("wave5.p3d");
-    let mut p3d_writer = StructureVaultWriter::new();
-    for ch in p3d_chains {
-        p3d_writer.add_chain(ch).expect("add p3d chain");
-    }
-    p3d_writer.finish(&p3d_path).expect("finish p3d");
-    let p3d = Arc::new(
-        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d mmap"))
-            .expect("open p3d"),
-    );
+    let p3d = write_p3d_vault(dir, "wave5", p3d_chains).expect("write p3d");
     VaultService::new(reader).with_structure_vault(p3d)
 }
 
@@ -278,40 +224,7 @@ fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
 }
 
 fn build_dense_globular_lobe(n: usize, origin: [f32; 3]) -> Vec<BackboneResidueAtoms> {
-    // Compact Greek-key / barrel-like 3D core where N-half and C-half pack tightly against each
-    // other (abundant cross-half Cα <= 8 Å contacts so bisecting 1..70 severs the hydrophobic core).
-    let mut atoms = Vec::with_capacity(n);
-    let side = 5usize;
-    for i in 0..n {
-        let raw_layer = i / (side * side);
-        let layer = if raw_layer >= 3 {
-            5usize.saturating_sub(raw_layer)
-        } else {
-            raw_layer
-        };
-        let rem = i % (side * side);
-        let row = rem / side;
-        let col = rem % side;
-        let x_idx = if row.is_multiple_of(2) {
-            col
-        } else {
-            side - 1 - col
-        };
-        let half_shift = if raw_layer >= 3 { 2.0 } else { 0.0 };
-        let ca = [
-            origin[0] + (x_idx as f32) * 3.8 + half_shift,
-            origin[1] + (row as f32) * 4.0 + half_shift,
-            origin[2] + (layer as f32) * 4.2,
-        ];
-        atoms.push(BackboneResidueAtoms {
-            n: [ca[0] - 1.2, ca[1] + 0.8, ca[2]],
-            ca,
-            c: [ca[0] + 1.2, ca[1] + 0.8, ca[2]],
-            o: [ca[0] + 1.8, ca[1] + 1.6, ca[2]],
-            cb: [ca[0], ca[1] - 1.4, ca[2] + 0.5],
-        });
-    }
-    atoms
+    build_globular_lobe(n, origin, GlobularLobeLayout::FoldedGreekKey5x5)
 }
 
 #[test]
@@ -321,27 +234,14 @@ fn wave5_crosslane_domak_bisection_vs_intact_globular_domain() {
     let sto = build_deep_stockholm_cluster("LOBE_DOM", "P42212", lobe_seq, &[]);
     let residues = parse_res(lobe_seq);
     let atoms = build_dense_globular_lobe(residues.len(), [0.0, 0.0, 0.0]);
-    let mut frame =
-        AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("valid frame");
-    frame.quality_q = vec![92u8; residues.len()];
-    let p3d = vec![P3dChainInput {
-        accession: "P42212".to_owned(),
-        secondary_accession: Some("P42212".to_owned()),
-        description: "Dense globular 140-aa lobe".to_owned(),
-        tax_id: TaxId::new(9606),
-        residues: residues.clone(),
-        span: CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).expect("len"))
-            .expect("span"),
-        resolution: None,
-        source: StructureSource::AfdbSwissProt,
-        col0_quality_q: 92,
-        col1_worst_quality_q: 92,
-        states_3di: extract_3di_sequence(&atoms),
-        state0_frame: frame,
-        variants: Vec::new(),
-        bound_cofactors: Vec::new(),
-        cofactor_contact_positions: Vec::new(),
-    }];
+    let p3d = vec![
+        TestP3dChainSpec::afdb("P42212", lobe_seq)
+            .secondary("P42212")
+            .description("Dense globular 140-aa lobe")
+            .geometry(TestBackboneGeometry::CustomAtoms(atoms))
+            .quality(92)
+            .build(),
+    ];
     let svc = build_synthetic_service(dir.path(), &sto, p3d);
 
     let full_fasta = format!(">query\n{lobe_seq}\n");

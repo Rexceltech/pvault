@@ -5,13 +5,15 @@
 //! 4. Hoisted `PrecomputedChainSpine`, `TERMINAL_BOUNDARY_CAP_PASS` Suppression & `IdrLocusKind` Coherence
 //!    (`INV-WAVE4-DIAG-CROP-COHERENCE-5`, `INV-WAVE4-SPINE-DAG-6`).
 
-use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
-use pvault_3d::state3di::extract_3di_sequence;
+use super::common::{
+    TestBackboneGeometry, TestP3dChainSpec, TestP3dChainSpecExt, fill_compact_globular_span,
+    parse_res as parse_aa,
+};
+use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_audit::{ConstructAuditQuery, VaultAuditExt};
 use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
 use pvault_core::types::{
-    CanonicalSpan0, CentroidCol0, ClusterId, ConstructDefect, QueryCol0, Residue, StructureSource,
-    TaxId, TopologyMode,
+    CentroidCol0, ClusterId, ConstructDefect, QueryCol0, Residue, TaxId, TopologyMode,
 };
 use pvault_query::reader::{
     CladeConservationProfile, ClusterSelector, ColumnConservationStats, ConstructViolationEvalSpec,
@@ -19,9 +21,7 @@ use pvault_query::reader::{
 };
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
-use pvault_storage::p3d::{
-    LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
-};
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader, StructureVaultWriter};
 use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxonomyInputSource};
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
@@ -105,10 +105,6 @@ const DAG1_HUMAN_SEQ: &str = concat!(
     "PLNQDTMGEYTPLRDEDPNAPPYQPPPPFTAPMEGKGSRPKNMTPYRSPPPYVPP"
 );
 
-fn parse_aa(s: &str) -> Vec<Residue> {
-    s.bytes().filter_map(Residue::from_ascii).collect()
-}
-
 fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
@@ -139,74 +135,6 @@ fn build_min_pvtax(dir: &Path) {
     std::fs::write(taxdump.join("names.dmp"), names).expect("names");
     let src = TaxonomyInputSource::detect(&taxdump).expect("detect");
     TaxPvtaxBuilder::build_to_file(&src, &dir.join("tax.pvtax"), "2026_03").expect("pvtax");
-}
-
-fn compact_hairpin_turn_angles() -> [(f32, f32, f32); 3] {
-    use std::sync::OnceLock;
-    static TURN: OnceLock<[(f32, f32, f32); 3]> = OnceLock::new();
-    *TURN.get_or_init(|| {
-        let probe = vec![Residue::A; 53];
-        let base = (-60.0_f32.to_radians(), -45.0_f32.to_radians(), PI);
-        let grid = [-120.0_f32, -90.0, -60.0, 0.0, 60.0, 90.0, 120.0];
-        let mut best_turn = [base; 3];
-        let mut best_contacts = 0usize;
-        for &phi1 in &grid {
-            for &psi1 in &grid {
-                for &phi2 in &grid {
-                    for &psi2 in &grid {
-                        let mut angles = vec![base; probe.len()];
-                        angles[25] = (phi1.to_radians(), psi1.to_radians(), PI);
-                        angles[26] = (phi2.to_radians(), psi2.to_radians(), PI);
-                        angles[27] = (phi1.to_radians(), (-psi2).to_radians(), PI);
-                        let cand = synthesize_ideal_backbone(&probe, &angles);
-                        let mut min_d2 = f32::INFINITY;
-                        let mut contacts = 0usize;
-                        for i in 2..24 {
-                            for j in 29..51 {
-                                let d = dist3(cand[i].ca, cand[j].ca);
-                                min_d2 = min_d2.min(d * d);
-                                if d <= 8.0 {
-                                    contacts += 1;
-                                }
-                            }
-                        }
-                        if min_d2 >= 14.0 && contacts > best_contacts {
-                            best_contacts = contacts;
-                            best_turn = [angles[25], angles[26], angles[27]];
-                            if best_contacts >= 28 {
-                                return best_turn;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        best_turn
-    })
-}
-
-fn fill_compact_globular_span(angles: &mut [(f32, f32, f32)], start: usize, end: usize) {
-    let end = end.min(angles.len());
-    if end <= start {
-        return;
-    }
-    let helix = (-58.0_f32.to_radians(), -47.0_f32.to_radians(), PI);
-    for a in &mut angles[start..end] {
-        *a = helix;
-    }
-    let span_len = end - start;
-    if span_len < 30 {
-        return;
-    }
-    let turn = compact_hairpin_turn_angles();
-    let stride = if span_len < 50 { span_len / 2 } else { 22 };
-    let mut pos = start + stride;
-    while pos + 8 < end {
-        angles[pos] = turn[0];
-        angles[pos + 1] = turn[1];
-        angles[pos + 2] = turn[2];
-        pos += stride + 3;
-    }
 }
 
 fn compact_angles_outside_ext_ranges(
@@ -291,28 +219,18 @@ fn push_p3d_chain(
     residues: Vec<Residue>,
     atoms0: &[BackboneResidueAtoms],
 ) {
-    let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).unwrap()).unwrap();
-    let frame0 = AnchoredTorsionFrame::from_cartesian(&residues, atoms0, None).unwrap();
-    let states_3di = extract_3di_sequence(atoms0);
-    writer
-        .add_chain(P3dChainInput {
-            accession: accession.to_owned(),
-            secondary_accession: secondary.map(str::to_owned),
-            description: accession.to_owned(),
-            tax_id: TaxId::new(3702),
-            residues,
-            span,
-            resolution: None,
-            source: StructureSource::AfdbSwissProt,
-            col0_quality_q: 88,
-            col1_worst_quality_q: 82,
-            states_3di,
-            state0_frame: frame0,
-            variants: Vec::new(),
-            bound_cofactors: Vec::new(),
-            cofactor_contact_positions: Vec::new(),
-        })
-        .expect("add p3d chain");
+    let chain = TestP3dChainSpec::from_residues(accession, residues)
+        .secondary_opt(secondary)
+        .description(accession)
+        .tax_id(3702)
+        .no_resolution()
+        .source(pvault_core::types::StructureSource::AfdbSwissProt)
+        .geometry(TestBackboneGeometry::CustomAtoms(atoms0.to_vec()))
+        .quality(88)
+        .worst_quality(82)
+        .quality_vec(Vec::new())
+        .build();
+    writer.add_chain(chain).expect("add p3d chain");
 }
 
 fn build_wave4_arath_6chain_service(dir: &Path) -> VaultService<LocalMmapStorage> {
@@ -910,31 +828,21 @@ fn build_dag1_human_test_service(dir: &std::path::Path) -> VaultService<LocalMma
         cb: [c669.cb[0], c669.cb[1] + 3.85, c669.cb[2]],
     };
     let mut p3d_writer = StructureVaultWriter::new();
-    let span = CanonicalSpan0::from_raw(0, u16::try_from(dag1_res.len()).unwrap()).unwrap();
-    let mut frame0 = AnchoredTorsionFrame::from_cartesian(&dag1_res, &dag1_atoms, None).unwrap();
     let mut q = vec![92u8; dag1_res.len()];
     q[313..485].fill(35); // AFDB low-pLDDT mucin stalk (3D-confirmed internal IDR)
     q[778..].fill(35); // AFDB low-pLDDT cytosolic tail
-    frame0.quality_q = q;
-    let states_3di = extract_3di_sequence(&dag1_atoms);
+    let dag1_chain = TestP3dChainSpec::from_residues("Q14118/1-895", dag1_res)
+        .secondary("Q14118")
+        .description("Q14118/1-895")
+        .no_resolution()
+        .source(pvault_core::types::StructureSource::AfdbSwissProt)
+        .geometry(TestBackboneGeometry::CustomAtoms(dag1_atoms))
+        .quality(82)
+        .worst_quality(35)
+        .quality_vec(q)
+        .build();
     p3d_writer
-        .add_chain(P3dChainInput {
-            accession: "Q14118/1-895".to_owned(),
-            secondary_accession: Some("Q14118".to_owned()),
-            description: "Q14118/1-895".to_owned(),
-            tax_id: TaxId::new(9606),
-            residues: dag1_res,
-            span,
-            resolution: None,
-            source: StructureSource::AfdbSwissProt,
-            col0_quality_q: 82,
-            col1_worst_quality_q: 35,
-            states_3di,
-            state0_frame: frame0,
-            variants: Vec::new(),
-            bound_cofactors: Vec::new(),
-            cofactor_contact_positions: Vec::new(),
-        })
+        .add_chain(dag1_chain)
         .expect("add DAG1 p3d chain");
     p3d_writer.finish(&p3d_path).unwrap();
 
@@ -1034,33 +942,20 @@ fn push_afdb_low_plddt_chain(
     let res = parse_aa(seq_str);
     let angles = compact_angles_outside_ext_ranges(res.len(), low_ranges);
     let atoms = synthesize_ideal_backbone(&res, &angles);
-    let span = CanonicalSpan0::from_raw(0, u16::try_from(res.len()).unwrap()).unwrap();
-    let mut frame0 = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None).unwrap();
     let mut q = vec![90u8; res.len()];
     for &(lo, hi) in low_ranges {
         q[lo..hi].fill(35);
     }
-    frame0.quality_q = q;
-    let states_3di = extract_3di_sequence(&atoms);
-    p3d_writer
-        .add_chain(P3dChainInput {
-            accession: acc.to_owned(),
-            secondary_accession: Some(sec.to_owned()),
-            description: acc.to_owned(),
-            tax_id: TaxId::new(3702),
-            residues: res,
-            span,
-            resolution: None,
-            source: StructureSource::AfdbSwissProt,
-            col0_quality_q: 84,
-            col1_worst_quality_q: 35,
-            states_3di,
-            state0_frame: frame0,
-            variants: Vec::new(),
-            bound_cofactors: Vec::new(),
-            cofactor_contact_positions: Vec::new(),
-        })
-        .expect("add p3d chain");
+    let chain = TestP3dChainSpec::afdb(acc, seq_str)
+        .secondary(sec)
+        .description(acc)
+        .tax_id(3702)
+        .geometry(TestBackboneGeometry::CustomAtoms(atoms))
+        .quality(84)
+        .worst_quality(35)
+        .quality_vec(q)
+        .build();
+    p3d_writer.add_chain(chain).expect("add p3d chain");
 }
 
 #[test]

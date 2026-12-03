@@ -2680,11 +2680,7 @@ mod tests {
         ConstructViolationEvalSpec, evaluate_construct_domain_violations_with_3d_core,
     };
 
-    fn parse_res(seq: &str) -> Vec<Residue> {
-        seq.bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid ASCII residue"))
-            .collect()
-    }
+    use pvault_test_utils::parse_res;
 
     fn needs_3d_reference(
         construct: &[Residue],

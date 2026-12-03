@@ -2,22 +2,25 @@
 
 use super::super::*;
 use super::fixtures::{
-    CAMELID_VHH, CANONICAL_GST, CANONICAL_MBP, KRAS_188, TRASTUZUMAB_VH, TRASTUZUMAB_VL,
-    TestBackboneGeometry, TestDiagFixtureSpec, TestP3dChainSpec, TestVaultHandle, assert_coherent,
-    assert_has_code, assert_has_code_sev, assert_has_code_str, assert_has_issue, assert_no_code,
-    assert_no_code_str, assert_no_issue, audit_fasta, audit_with_intent,
-    build_partial_domain_rescue_fixture, build_polymorphic_audit_test_service,
-    build_service_in_dir, build_synthetic_precomputed_3d, build_test_chain_diagnostics,
-    build_test_chain_diagnostics_with_motifs, build_wave6_p3d_vault_chain, classify_disulfide_pair,
-    compact_globular_torsion_angles, cpos, cspan, dag1_human_residues, default_motif_ctx,
-    default_stub_chain, default_surface_audit, empty_crop_dto,
-    evaluate_mature_buffer_and_boundary_caps, find_code, has_code, has_code_sev, has_issue_sev,
+    CAMELID_VHH, CANONICAL_GST, CANONICAL_MBP, KRAS_188, LigandContactSpec, TRASTUZUMAB_VH,
+    TRASTUZUMAB_VL, TestBackboneGeometry, TestDiagFixtureSpec, TestP3dChainSpec,
+    TestP3dChainSpecExt, TestVaultHandle, assert_coherent, assert_has_code, assert_has_code_sev,
+    assert_has_code_str, assert_has_issue, assert_no_code, assert_no_code_str, assert_no_issue,
+    audit_fasta, audit_with_intent, build_partial_domain_rescue_fixture,
+    build_polymorphic_audit_test_service, build_service_in_dir, build_synthetic_precomputed_3d,
+    build_test_chain_diagnostics, build_test_chain_diagnostics_with_motifs,
+    build_wave6_p3d_vault_chain, classify_disulfide_pair, compact_globular_torsion_angles, cpos,
+    cspan, dag1_human_residues, default_motif_ctx, default_stub_chain, default_surface_audit,
+    empty_crop_dto, evaluate_mature_buffer_and_boundary_caps, find_code, has_code, has_code_sev,
+    has_issue_sev, make_assembly_meta as asm_meta, make_biomt_op, make_lig_contact,
     make_minimal_chain_dto, make_minimal_report, make_pdb_hit, make_unconserved_cys_clade,
-    mutate_ascii, open_sto_p3d_vault_unwarmed, open_sto_vault, parse_res, place_atom_with_cb,
-    run_4layer_confirmed_3d_idr_for_test, scan_and_partition_chain_motifs, shift_atoms,
-    summary_from_test_chain, synthesize_chain_variant_panel,
-    synthesize_compact_core_with_extended_tails, synthesize_compact_globular_backbone, topo_span,
-    validate_holo_chain_cofactors, validate_holo_chain_cofactors_with_gsh_guard,
+    mk_pfam_domain_span as mk_domain, mutate_ascii, open_sto_p3d_vault_unwarmed, open_sto_vault,
+    parse_res, place_atom_with_cb, run_4layer_confirmed_3d_idr_for_test,
+    scan_and_partition_chain_motifs, shift_atoms, summary_from_test_chain,
+    synthesize_chain_variant_panel, synthesize_compact_core_with_extended_tails,
+    synthesize_compact_globular_backbone, topo_span, validate_holo_chain_cofactors,
+    validate_holo_chain_cofactors_with_gsh_guard, write_p3d_vault_with_ligands,
+    write_stockholm_pvault,
 };
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::holo_propagate::{
@@ -63,12 +66,11 @@ use pvault_core::biophysics::{
     evaluate_cleavage_and_mature_profile_with_options, fuse_tm_helix_and_loop_sidedness,
 };
 use pvault_core::types::{
-    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK,
-    CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, CanonicalSpan0, CentroidCol0,
-    CentroidCol1, ClusterId, CofactorCode, ConstructPos1, ConstructSpan1, FrameMask, FrameMaskRef,
-    LogoResidueCount, ModelAtomSpan1, P3D_NO_ASSEMBLY_ENTRY, P3dChainId, PolypeptideSlice, Pos1,
-    RawAssemblyOp, RawChainAssemblyMeta, RawP3dChainEntry, Residue, SequenceTermini,
-    StructureSource, TaxId, TopologyMode,
+    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, CanonicalSpan0,
+    CentroidCol0, CentroidCol1, ClusterId, CofactorCode, ConstructPos1, ConstructSpan1, FrameMask,
+    FrameMaskRef, LogoResidueCount, ModelAtomSpan1, P3D_NO_ASSEMBLY_ENTRY, P3dChainId,
+    PolypeptideSlice, Pos1, RawAssemblyOp, RawChainAssemblyMeta, RawP3dChainEntry, Residue,
+    SequenceTermini, StructureSource, TaxId, TopologyMode,
 };
 use pvault_query::reader::{
     CladeConservationProfile, ClusterSelector, ColumnConservationStats, FoldabilityTier,
@@ -129,25 +131,8 @@ fn build_service_with_pv3dcof2(
     )>,
 ) -> TestVaultHandle {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut w = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c)).expect("sto");
-    let vp = tmp.path().join("cof2.pvault");
-    w.finish(&vp).expect("finish pv");
-    let r = Arc::new(VaultReader::open(LocalMmapStorage::open(&vp).expect("mmap")).expect("open"));
-    let pp = tmp.path().join("cof2.p3d");
-    let mut pw = StructureVaultWriter::new();
-    for (ch, ligs) in chains {
-        if ligs.is_empty() {
-            pw.add_chain(ch).expect("add");
-        } else {
-            pw.add_chain_with_ligand_contacts(ch, ligs)
-                .expect("add cof2");
-        }
-    }
-    pw.finish(&pp).expect("finish p3d");
-    let p3d = Arc::new(
-        StructureVaultReader::open(LocalP3dMmapStorage::open(&pp).expect("p3d mmap")).expect("p3d"),
-    );
+    let r = write_stockholm_pvault(tmp.path(), "cof2", sto).expect("write pv");
+    let p3d = write_p3d_vault_with_ligands(tmp.path(), "cof2", chains).expect("write p3d");
     TestVaultHandle {
         _tmp: tmp,
         service: VaultService::new(r).with_structure_vault(p3d),
@@ -161,18 +146,15 @@ fn mk_lig_contact(
     flags: u16,
     contacts: Vec<u16>,
 ) -> pvault_core::types::P3dLigandContactInput {
-    pvault_core::types::P3dLigandContactInput {
+    make_lig_contact(LigandContactSpec {
         code: CofactorCode::from_ascii_const(code),
-        chemistry: pvault_core::types::RawLigandChemistryDesc {
-            donor_atom_count: donors.0,
-            cys_donors: donors.1,
-            his_asp_glu_donors: donors.2,
-            min_dist_tenth_a: dist_tenth_a,
-            flags,
-            reserved: 0,
-        },
+        donor_atom_count: donors.0,
+        cys_donors: donors.1,
+        his_asp_glu_donors: donors.2,
+        min_dist_tenth_a: dist_tenth_a,
+        flags,
         contact_positions: contacts,
-    }
+    })
 }
 
 #[test]
@@ -4188,14 +4170,6 @@ fn rw3_3cys_4fe4s_recovery_cys_masking_and_4cys_strictness() {
 
 const DROMEDARY_EXTRA_CDR1_CYS_VHH: &str = "QVQLQESGGGSVQAGGSLRLSCAASGYTYSCYCMGWFRQAPGKEREGVAAIYTDGSTYYADSVKGRFTISQDNAKNTVYLQMNSLKPEDTAMYYCAAGYGCYDYWGQGTQVTVSS";
 
-fn mk_domain(label: &str, start: u16, end: u16) -> ConstructDomainSpanDto {
-    ConstructDomainSpanDto {
-        span: cspan(start, end),
-        label: label.to_owned(),
-        source: ConstructDomainSource::PfamPdom,
-    }
-}
-
 fn build_pem_like_full_igg4_heavy() -> Vec<Residue> {
     parse_res(&format!(
         "{TRASTUZUMAB_VH}ASTKGPSVFPLAPCSRSTSESTAALGCLVKDYFPEPVTVSWNSGALTSGVHTFPAVLQSSGLYSLSSVVTVPSSSLGTKTYTCNVDHKPSNTKVDKRVESKYGPPCPPCPAPEFLG{}",
@@ -6658,27 +6632,6 @@ fn build_service_with_entries(
     TestVaultHandle {
         _tmp: tmp,
         service: VaultService::new(reader).with_structure_vault(p3d),
-    }
-}
-
-fn make_biomt_op(source_ordinal: u32, label: &str, trans: [f32; 3], flags: u8) -> RawAssemblyOp {
-    RawAssemblyOp {
-        rot_3x3: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-        trans,
-        source_chain_id: source_ordinal,
-        mate_chain_label: RawAssemblyOp::encode_mate_chain_label(label),
-        flags,
-        assembly_id: 1,
-        reserved: [0; 6],
-    }
-}
-
-fn asm_meta(homomer: u16, total: u16) -> RawChainAssemblyMeta {
-    RawChainAssemblyMeta {
-        assembly1_homomer_copies: homomer,
-        assembly1_total_chains: total,
-        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
-        reserved: [0; 3],
     }
 }
 

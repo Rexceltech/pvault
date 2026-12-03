@@ -4174,24 +4174,8 @@ fn test_wave3a_unnamed_uniref_hint_and_two_mode_batch_parity() {
 // Wave 4a: Band-1/2 Anchoring, DOMAK 3D Completeness, Uniform Deep Gate & Composite 3D
 // =============================================================================
 
-fn build_dense_globular_lobe(n: usize, origin: [f32; 3]) -> Vec<BackboneResidueAtoms> {
-    let side = 4usize;
-    (0..n)
-        .map(|i| {
-            let (layer, rem) = (i / (side * side), i % (side * side));
-            let (row, col) = (rem / side, rem % side);
-            let x_idx = if row.is_multiple_of(2) {
-                col
-            } else {
-                side - 1 - col
-            };
-            place_atom_with_cb([
-                origin[0] + (x_idx as f32) * 3.8,
-                origin[1] + (row as f32) * 4.4,
-                origin[2] + (layer as f32) * 4.6,
-            ])
-        })
-        .collect()
+fn build_dense_globular_lobe_4x4(n: usize, origin: [f32; 3]) -> Vec<BackboneResidueAtoms> {
+    build_dense_globular_lobe(n, origin, GlobularLobeLayout::SerpentineGrid4x4)
 }
 
 fn run_w4a_diags(
@@ -4471,7 +4455,7 @@ fn wave4a_req1_src_human_splice_indel_and_inv_w4a_1_conservation() {
 #[test]
 fn wave4a_req2_domak_3d_bisected_and_split_pdb_truncation() {
     let full_seq = parse_res(std::str::from_utf8(&diverse_bytes(140, 4)).unwrap());
-    let full_atoms = build_dense_globular_lobe(140, [0.0, 0.0, 0.0]);
+    let full_atoms = build_dense_globular_lobe_4x4(140, [0.0, 0.0, 0.0]);
     let full_p3d = synth_p3d(
         &full_seq,
         full_atoms.clone(),
@@ -4556,7 +4540,7 @@ fn wave4a_req2_domak_3d_bisected_and_split_pdb_truncation() {
 fn wave4a_req2_domak_3d_multidomain_and_disordered_tail_controls() {
     // Control B: autonomous 2-domain template cropped to lobe 1 -> NOT truncated
     let two_dom_seq = parse_res(std::str::from_utf8(&diverse_bytes(210, 6)).unwrap());
-    let mut two_dom_atoms = build_dense_globular_lobe(100, [0.0, 0.0, 0.0]);
+    let mut two_dom_atoms = build_dense_globular_lobe_4x4(100, [0.0, 0.0, 0.0]);
     for k in 0..10u16 {
         two_dom_atoms.push(place_atom_with_cb([
             15.0 + f32::from(k + 1) * 3.8,
@@ -4564,7 +4548,7 @@ fn wave4a_req2_domak_3d_multidomain_and_disordered_tail_controls() {
             0.0,
         ]));
     }
-    two_dom_atoms.extend(build_dense_globular_lobe(100, [60.0, 0.0, 0.0]));
+    two_dom_atoms.extend(build_dense_globular_lobe_4x4(100, [60.0, 0.0, 0.0]));
     let two_dom_p3d = synth_p3d(
         &two_dom_seq,
         two_dom_atoms,
@@ -4582,7 +4566,7 @@ fn wave4a_req2_domak_3d_multidomain_and_disordered_tail_controls() {
 
     // Control C: globular core (pLDDT=92) + disordered tail (pLDDT=40) trimmed to core -> NOT truncated
     let tail_seq = parse_res(std::str::from_utf8(&diverse_bytes(160, 7)).unwrap());
-    let mut tail_atoms = build_dense_globular_lobe(120, [0.0, 0.0, 0.0]);
+    let mut tail_atoms = build_dense_globular_lobe_4x4(120, [0.0, 0.0, 0.0]);
     for k in 0..40u16 {
         tail_atoms.push(place_atom_with_cb([20.0 + f32::from(k) * 3.8, 25.0, 25.0]));
     }
@@ -4999,43 +4983,12 @@ fn build_deep_stockholm_cluster(
     protected_cols0: &[usize],
     rows: usize,
 ) -> String {
-    let mut sto = format!(
-        "# STOCKHOLM 1.0\n#=GF ID {fam_id}\n#=GF AC PF97100.1\n{centroid_acc} {centroid_seq}\n"
-    );
-    let alts = b"DEKRNQSTAVILMFY";
-    let base = centroid_seq.as_bytes();
-    for row in 1..=rows {
-        let mut s = base.to_vec();
-        for (col, slot) in s.iter_mut().enumerate() {
-            if !protected_cols0.contains(&col) && (col + row * 7) % 5 == 0 {
-                let cand = alts[(col * 3 + row * 5) % alts.len()];
-                if cand != *slot {
-                    *slot = cand;
-                }
-            }
-        }
-        let _ = writeln!(
-            sto,
-            "{fam_id}_HOM_{row:03} {}",
-            String::from_utf8(s).expect("ascii")
-        );
-    }
-    sto.push_str("//\n");
-    sto
+    StockholmClusterSpec::deep_pf97100(fam_id, centroid_acc, centroid_seq, protected_cols0, rows)
+        .build()
 }
 
-fn make_pross_mut(pos_1based: u16, wt_aa: char, target_aa: char) -> ProssRescueMutationDto {
-    ProssRescueMutationDto {
-        position_1based: cpos(pos_1based),
-        wt_aa,
-        target_aa,
-        wt_sap_8a: 0.72,
-        predicted_delta_sap_8a: -0.45,
-        pssm_log2_odds: Some(2.5),
-        homolog_freq_pct: Some(68),
-        shannon_entropy_bits: Some(1.8),
-        mpnn_ddg_log_odds: None,
-    }
+fn make_pross_mut_default(pos_1based: u16, wt_aa: char, target_aa: char) -> ProssRescueMutationDto {
+    make_pross_mut(pos_1based, wt_aa, target_aa, 0.72, -0.45)
 }
 
 fn make_ser_dominant_clade(
@@ -5113,11 +5066,11 @@ fn lane1a_1_egfr_post_crop_colloidal_gate_and_coherence_rule5() {
         resolve_intent_crop_decision(&crop, ConstructCompartmentIntent::Secreted, None, None);
     let rescue = ConstructRescueReportDto {
         pross_rescue_mutations: vec![
-            make_pross_mut(28, 'I', 'R'),
-            make_pross_mut(32, 'V', 'K'),
-            make_pross_mut(38, 'M', 'R'),
-            make_pross_mut(42, 'L', 'K'),
-            make_pross_mut(62, 'F', 'Y'),
+            make_pross_mut_default(28, 'I', 'R'),
+            make_pross_mut_default(32, 'V', 'K'),
+            make_pross_mut_default(38, 'M', 'R'),
+            make_pross_mut_default(42, 'L', 'K'),
+            make_pross_mut_default(62, 'F', 'Y'),
         ],
         serp_patches: Vec::new(),
         pross_rescue_source: None,
@@ -5190,7 +5143,7 @@ fn lane1a_2_uncropped_baseline_split_brain_coherence() {
     let mut_pos = u16::try_from(crash_precursor.len() - 5).expect("pos");
     let wt_ch = crash_precursor[usize::from(mut_pos - 1)].to_char();
     let rescue = ConstructRescueReportDto {
-        pross_rescue_mutations: vec![make_pross_mut(
+        pross_rescue_mutations: vec![make_pross_mut_default(
             mut_pos,
             wt_ch,
             if wt_ch == 'Y' { 'S' } else { 'Y' },

@@ -1,6 +1,7 @@
 //! Wave 3 Integration & Scientific Oracle Suite (`ARATH` 6-Chain Multimer, Domain Envelopes,
 //! Ortholog Length/Coverage Bounds, & Live `longest_idr` Subtraction).
 
+use super::common::parse_res as parse_aa;
 use pvault_audit::*;
 use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::search::HomologSearchPassMode;
@@ -81,10 +82,6 @@ const FLZ13_SEQ: &str = concat!(
     "NDYRRVHKPMVTVDEPPVIERQSVRGPTEFLSSCCLCKKKLQGKDIYMYKGEMGFCSAEC",
     "RSVQIMNDERQEQCKTQVSRNADVLSSPYAAGQRLSAGVFVF"
 );
-
-fn parse_aa(s: &str) -> Vec<Residue> {
-    s.bytes().filter_map(Residue::from_ascii).collect()
-}
 
 /// Builds a `tax.pvtax` side-table where Genus `Arabidopsis` (`3701`) has `> 2,100` child species
 /// before `Arabidopsis thaliana` (`3702`), plus `Brassicaceae` (`3700`, `family`), `Brassicales`

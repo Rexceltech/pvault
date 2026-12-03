@@ -62,9 +62,7 @@ struct FixtureSeqs {
     seq_90: String,
 }
 
-fn parse_aa(seq: &str) -> Vec<Residue> {
-    seq.bytes().filter_map(Residue::from_ascii).collect()
-}
+use crate::parse_res as parse_aa;
 
 impl<'a> ChainSpec<'a> {
     fn afdb(acc: &'a str, secondary: &'a str, tax: u32, seq: &'a str, q: (u8, u8)) -> Self {

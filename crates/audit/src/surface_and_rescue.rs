@@ -3278,11 +3278,8 @@ mod p1_3_mature_pdb_exemption_tests {
     use pvault_storage::p3d::{
         LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
     };
+    use pvault_test_utils::parse_res;
     use std::sync::Arc;
-
-    fn parse_res(s: &str) -> Vec<Residue> {
-        s.bytes().filter_map(Residue::from_ascii).collect()
-    }
 
     fn build_p3d_with_chain(
         acc: &str,

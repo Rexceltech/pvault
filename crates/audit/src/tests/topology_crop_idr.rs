@@ -202,18 +202,13 @@ fn run_4layer_crop(
     })
 }
 
-fn make_pross_mut(pos: u16, wt_aa: char, target_aa: char, dsap: f32) -> ProssRescueMutationDto {
-    ProssRescueMutationDto {
-        position_1based: cpos(pos),
-        wt_aa,
-        target_aa,
-        wt_sap_8a: 1.5,
-        predicted_delta_sap_8a: dsap,
-        pssm_log2_odds: Some(2.5),
-        homolog_freq_pct: Some(68),
-        shannon_entropy_bits: Some(1.8),
-        mpnn_ddg_log_odds: None,
-    }
+fn make_pross_mut_dsap(
+    pos: u16,
+    wt_aa: char,
+    target_aa: char,
+    dsap: f32,
+) -> ProssRescueMutationDto {
+    make_pross_mut(pos, wt_aa, target_aa, 1.5, dsap)
 }
 
 fn make_serp_patch(start: u16, end: u16, motif: &str, subs: &[&str]) -> SerpPatchDto {
@@ -703,10 +698,10 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
     };
     let rescue = make_rescue_report(
         vec![
-            make_pross_mut(1, 'G', 'S', -0.5),
-            make_pross_mut(5, 'G', 'D', -0.4),
-            make_pross_mut(21, 'L', 'K', -0.75),
-            make_pross_mut(22, 'W', 'K', -0.6),
+            make_pross_mut_dsap(1, 'G', 'S', -0.5),
+            make_pross_mut_dsap(5, 'G', 'D', -0.4),
+            make_pross_mut_dsap(21, 'L', 'K', -0.75),
+            make_pross_mut_dsap(22, 'W', 'K', -0.6),
         ],
         Vec::new(),
     );
@@ -3811,9 +3806,9 @@ fn wave4b_2_rescue_variants_compose_onto_recommended_crop_with_remapped_coords_a
     };
     let rescue = make_rescue_report(
         vec![
-            make_pross_mut(10, 'E', 'D', -0.45),
-            make_pross_mut(84, 'F', 'Y', -0.45),
-            make_pross_mut(105, 'F', 'Y', -0.45),
+            make_pross_mut_dsap(10, 'E', 'D', -0.45),
+            make_pross_mut_dsap(84, 'F', 'Y', -0.45),
+            make_pross_mut_dsap(105, 'F', 'Y', -0.45),
         ],
         vec![
             make_serp_patch(5, 7, "QEP", &["Q5A", "E6A"]),
@@ -3875,11 +3870,11 @@ fn wave4b_2_pross_aggressive_emits_distinct_panel_when_gt3_mutations_survive_cro
     };
     let rescue = make_rescue_report(
         vec![
-            make_pross_mut(5, 'E', 'D', -0.45),
-            make_pross_mut(23, 'F', 'Y', -0.45),
-            make_pross_mut(31, 'F', 'Y', -0.45),
-            make_pross_mut(37, 'F', 'Y', -0.45),
-            make_pross_mut(44, 'F', 'Y', -0.45),
+            make_pross_mut_dsap(5, 'E', 'D', -0.45),
+            make_pross_mut_dsap(23, 'F', 'Y', -0.45),
+            make_pross_mut_dsap(31, 'F', 'Y', -0.45),
+            make_pross_mut_dsap(37, 'F', 'Y', -0.45),
+            make_pross_mut_dsap(44, 'F', 'Y', -0.45),
         ],
         Vec::new(),
     );
@@ -3965,8 +3960,8 @@ fn wave4b_2_adrb2_membrane_tail_crop_and_egfr_secreted_ectodomain_sp_preservatio
     };
     let egfr_rescue = make_rescue_report(
         vec![
-            make_pross_mut(5, 'M', 'L', -0.45),
-            make_pross_mut(30, 'F', 'Y', -0.45),
+            make_pross_mut_dsap(5, 'M', 'L', -0.45),
+            make_pross_mut_dsap(30, 'F', 'Y', -0.45),
         ],
         Vec::new(),
     );
@@ -4441,15 +4436,20 @@ fn d2_5_and_d2_6_serp_non_globular_abstention_and_pross_colloidal_charge_filter(
     // 4 basic + 2 His vs 3 acidic -> Safe pI = 8.19; L11E drops pI to 6.93 inside [6.90, 7.90]; L11K -> 9.11 Safe!
     let raw_30 = parse_res("KTAYIAKQRQLSFVCSHFSHQLEERLGLIE");
     assert!(
-        filter_pross_proposals_colloidal_safe(&raw_30, 0, &[make_pross_mut(11, 'L', 'E', -0.9)], 4)
-            .is_empty()
+        filter_pross_proposals_colloidal_safe(
+            &raw_30,
+            0,
+            &[make_pross_mut_dsap(11, 'L', 'E', -0.9)],
+            4
+        )
+        .is_empty()
     );
     let kept = filter_pross_proposals_colloidal_safe(
         &raw_30,
         0,
         &[
-            make_pross_mut(11, 'L', 'E', -0.9),
-            make_pross_mut(11, 'L', 'K', -0.7),
+            make_pross_mut_dsap(11, 'L', 'E', -0.9),
+            make_pross_mut_dsap(11, 'L', 'K', -0.7),
         ],
         4,
     );

@@ -16,15 +16,15 @@
 //!    - 3-producer holo `ZN` metal-ligand masking parity across `measure_3d_geometry`, `audit_construct`,
 //!      and `inspect_cluster`.
 
-use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
-use pvault_3d::state3di::extract_3di_sequence;
+use super::common::{TestBackboneGeometry, TestP3dChainSpec, TestP3dChainSpecExt};
+use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_audit::ConstructAuditQuery;
 use pvault_audit::*;
 use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    CanonicalSpan0, ClusterId, CofactorCode, DeltaOp, EntropyBin, ExperimentalResolution, Residue,
-    SeqId, SequenceDelta, SequenceTermini, StructureSource, TaxId, TopologyMode, VaultEntityKind,
+    ClusterId, CofactorCode, DeltaOp, EntropyBin, Residue, SeqId, SequenceDelta, SequenceTermini,
+    StructureSource, TaxId, TopologyMode, VaultEntityKind,
 };
 use pvault_query::colabfold::ParalogPairingStrategy;
 use pvault_query::reader::{ClusterSelector, Structural3DiSearchParams, VaultReader};
@@ -112,28 +112,17 @@ fn build_test_p3d_chain_from_atoms(
     src: StructureSource,
     res_hundredths: Option<u16>,
 ) -> P3dChainInput {
-    let states_3di = extract_3di_sequence(atoms);
-    let mut state0_frame = AnchoredTorsionFrame::from_cartesian(seq, atoms, None).unwrap();
     let q_val = if src.is_experimental() { 35u8 } else { 92u8 };
-    state0_frame.quality_q = vec![q_val; seq.len()];
     let modeled_len = u16::try_from(seq.len()).unwrap();
-    P3dChainInput {
-        accession: acc.to_owned(),
-        secondary_accession: sec.map(str::to_owned),
-        description: format!("Chain {acc}"),
-        tax_id: TaxId::new(9606),
-        span: CanonicalSpan0::from_raw(start0, modeled_len).unwrap(),
-        resolution: res_hundredths.and_then(ExperimentalResolution::from_hundredths),
-        source: src,
-        col0_quality_q: q_val,
-        col1_worst_quality_q: q_val,
-        residues: seq.to_vec(),
-        states_3di,
-        state0_frame,
-        variants: Vec::new(),
-        bound_cofactors: Vec::new(),
-        cofactor_contact_positions: Vec::new(),
-    }
+    TestP3dChainSpec::from_residues(acc, seq.to_vec())
+        .secondary_opt(sec)
+        .description(&format!("Chain {acc}"))
+        .span(start0, modeled_len)
+        .resolution_hundredths(res_hundredths)
+        .source(src)
+        .geometry(TestBackboneGeometry::CustomAtoms(atoms.to_vec()))
+        .quality(q_val)
+        .build()
 }
 
 struct ChimeraFixturePaths {
