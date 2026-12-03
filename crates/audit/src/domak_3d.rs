@@ -9,7 +9,9 @@
 use super::chain_eval::DomainCompleteness;
 use super::projection::AtomConstructProjection;
 use pvault_3d::PerResidue3dQuality;
-use pvault_3d::dssp::{DsspAssignment, compute_dssp_secondary_structure_with_gaps};
+#[cfg(test)]
+use pvault_3d::dssp::DsspAssignment;
+use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::nerf::{BackboneResidueAtoms, dist_sq};
 use pvault_3d::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use pvault_core::types::{
@@ -180,20 +182,49 @@ impl DomainMembership<'_> {
     }
 }
 
+/// Lazy source for [`DsspAssignment`] in DOMAK helpers so `prescan_*` early exits never
+/// eagerly trigger DSSP computation on templates that do not need DOMAK partitioning.
+#[derive(Copy, Clone)]
+pub(crate) enum DsspSource<'a> {
+    Compute,
+    Cached(&'a PrecomputedCluster3d),
+    #[cfg(test)]
+    Explicit(&'a DsspAssignment),
+}
+
+impl<'a> DsspSource<'a> {
+    #[inline]
+    fn resolve(
+        self,
+        input: &Domak3dInput<'_>,
+        gaps: &[PolymerGapRun],
+    ) -> std::borrow::Cow<'a, [SecondaryStructure]> {
+        match self {
+            Self::Cached(p3d) => std::borrow::Cow::Borrowed(&p3d.dssp().states),
+            #[cfg(test)]
+            Self::Explicit(dssp) => std::borrow::Cow::Borrowed(&dssp.states),
+            Self::Compute => std::borrow::Cow::Owned(
+                compute_dssp_secondary_structure_with_gaps(input.atoms, input.residues, gaps)
+                    .states,
+            ),
+        }
+    }
+}
+
 /// Segments a construct into $\ge 2$ ordered 1-based domain spans ([`ConstructSpan1`])
 /// via contiguous-plateau DOMAK $C_\alpha$ contact profiling (`Siddiqui & Barton, 1995`) with
 /// Kabsch–Sander DSSP secondary-structure element non-splitting.
 /// Returns `Vec::new()` (abstaining cleanly) whenever `< 2` domains qualify.
 #[must_use]
 pub fn segment_domains_domak_3d(input: &Domak3dInput<'_>) -> Vec<ConstructSpan1> {
-    segment_domains_domak_3d_with_dssp(input, None)
+    segment_domains_domak_3d_with_dssp(input, DsspSource::Compute)
 }
 
 fn segment_domains_domak_3d_with_dssp(
     input: &Domak3dInput<'_>,
-    precomputed_dssp: Option<&DsspAssignment>,
+    dssp_source: DsspSource<'_>,
 ) -> Vec<ConstructSpan1> {
-    let mapped = collect_mapped_globular_atoms(input, precomputed_dssp);
+    let mapped = collect_mapped_globular_atoms(input, dssp_source);
     let n = mapped.len();
     if n < MIN_DOMAK_MAPPED_ATOMS {
         return Vec::new();
@@ -219,7 +250,7 @@ pub(super) fn segment_construct_domains_domak_3d(
     construct_len: usize,
 ) -> Vec<ConstructSpan1> {
     let input = Domak3dInput::from_precomputed(p3d_ctx, proj, construct_len, None);
-    segment_domains_domak_3d_with_dssp(&input, Some(p3d_ctx.dssp()))
+    segment_domains_domak_3d_with_dssp(&input, DsspSource::Cached(p3d_ctx))
 }
 
 #[derive(Copy, Clone)]
@@ -369,21 +400,15 @@ struct GlobularAtomVisit {
 }
 
 /// Unified globular-atom visitor shared across template completeness, crop domain-truncation
-/// vetting, and DOMAK multi-domain segmentation, reusing cached [`DsspAssignment`] when available.
+/// vetting, and DOMAK multi-domain segmentation, lazily resolving [`DsspSource`] only when called.
 fn collect_globular_atoms_core(
     input: &Domak3dInput<'_>,
     exp_z: Option<&[f32]>,
     gaps: &[PolymerGapRun],
-    precomputed_dssp: Option<&DsspAssignment>,
+    dssp_source: DsspSource<'_>,
     mut on_atom: impl FnMut(GlobularAtomVisit),
 ) {
-    let owned_dssp;
-    let dssp_states: &[SecondaryStructure] = if let Some(cached) = precomputed_dssp {
-        &cached.states
-    } else {
-        owned_dssp = compute_dssp_secondary_structure_with_gaps(input.atoms, input.residues, gaps);
-        &owned_dssp.states
-    };
+    let dssp_states = dssp_source.resolve(input, gaps);
     let mut gap_cursor = 0usize;
     let mut cum_gap = 0u32;
     for (a_idx, atom) in input.atoms.iter().enumerate() {
@@ -413,10 +438,10 @@ fn collect_template_globular_atoms(
     exp_z: Option<&[f32]>,
     gaps: &[PolymerGapRun],
     total_glob: usize,
-    precomputed_dssp: Option<&DsspAssignment>,
+    dssp_source: DsspSource<'_>,
 ) -> Vec<TemplateGlobularAtom> {
     let mut out = Vec::with_capacity(total_glob);
-    collect_globular_atoms_core(input, exp_z, gaps, precomputed_dssp, |v| {
+    collect_globular_atoms_core(input, exp_z, gaps, dssp_source, |v| {
         let Some(tpos1) = ConstructPos1::try_from_usize(v.a_idx + 1) else {
             return;
         };
@@ -703,7 +728,7 @@ fn find_worst_domain_coverage_fallback(
 #[must_use]
 pub(crate) fn evaluate_template_completeness(
     input: &Domak3dInput<'_>,
-    precomputed_dssp: Option<&DsspAssignment>,
+    dssp_source: DsspSource<'_>,
     run_coverage_fallback: bool,
 ) -> DomainCompleteness {
     let n_atoms = input.atoms.len();
@@ -732,13 +757,8 @@ pub(crate) fn evaluate_template_completeness(
         };
     }
 
-    let dom_atoms = collect_template_globular_atoms(
-        input,
-        exp_z.as_deref(),
-        gaps,
-        total_glob,
-        precomputed_dssp,
-    );
+    let dom_atoms =
+        collect_template_globular_atoms(input, exp_z.as_deref(), gaps, total_glob, dssp_source);
     if dom_atoms.is_empty() {
         return if run_coverage_fallback {
             DomainCompleteness::Complete
@@ -762,8 +782,8 @@ pub(crate) fn evaluate_template_completeness(
     find_worst_domain_coverage_fallback(&dom_atoms, &partition)
 }
 
-/// Evaluates [`evaluate_template_completeness`] on a resolved [`PrecomputedCluster3d`], reusing
-/// its lazily cached [`DsspAssignment`].
+/// Evaluates [`evaluate_template_completeness`] on a resolved [`PrecomputedCluster3d`], lazily
+/// reusing its cached [`DsspAssignment`] strictly if the $O(N)$ pre-scan requires partitioning.
 #[must_use]
 pub(crate) fn evaluate_construct_template_completeness(
     p3d_ctx: &PrecomputedCluster3d,
@@ -777,7 +797,7 @@ pub(crate) fn evaluate_construct_template_completeness(
         construct_residues.len(),
         Some(construct_residues),
     );
-    evaluate_template_completeness(&input, Some(p3d_ctx.dssp()), run_coverage_fallback)
+    evaluate_template_completeness(&input, DsspSource::Cached(p3d_ctx), run_coverage_fallback)
 }
 
 #[cfg(test)]
@@ -785,7 +805,7 @@ pub(crate) fn evaluate_construct_template_completeness(
 pub(crate) fn detect_interior_dssp_sse_deletion(
     input: &Domak3dInput<'_>,
 ) -> Option<DomainCompleteness> {
-    match evaluate_template_completeness(input, None, false) {
+    match evaluate_template_completeness(input, DsspSource::Compute, false) {
         dc @ DomainCompleteness::InteriorSseDeletion { .. } => Some(dc),
         _ => None,
     }
@@ -868,7 +888,7 @@ fn count_severed_intra_domain_contacts(
 pub(crate) fn template_crop_induces_domain_truncation(
     base_input: &Domak3dInput<'_>,
     cropped_atom_to_construct: &[Option<ConstructPos0>],
-    precomputed_dssp: Option<&DsspAssignment>,
+    dssp_source: DsspSource<'_>,
 ) -> bool {
     let n_atoms = base_input.atoms.len();
     if n_atoms < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS || base_input.construct_len == 0 {
@@ -885,7 +905,7 @@ pub(crate) fn template_crop_induces_domain_truncation(
     let mut dom_atoms = Vec::with_capacity(total_glob);
     let mut base_retained_flags = Vec::with_capacity(total_glob);
     let mut crop_retained_flags = Vec::with_capacity(total_glob);
-    collect_globular_atoms_core(base_input, exp_z.as_deref(), gaps, precomputed_dssp, |v| {
+    collect_globular_atoms_core(base_input, exp_z.as_deref(), gaps, dssp_source, |v| {
         let Some(tpos1) = ConstructPos1::try_from_usize(v.a_idx + 1) else {
             return;
         };
@@ -945,7 +965,7 @@ pub(crate) fn template_crop_induces_domain_truncation(
 
 fn collect_mapped_globular_atoms(
     input: &Domak3dInput<'_>,
-    precomputed_dssp: Option<&DsspAssignment>,
+    dssp_source: DsspSource<'_>,
 ) -> Vec<MappedGlobularAtom> {
     let construct_len = input.construct_len;
     let n_atoms = input.atoms.len();
@@ -957,7 +977,7 @@ fn collect_mapped_globular_atoms(
     let gaps = canon_gaps.as_ref();
     let mut out = Vec::with_capacity(n_atoms);
     let mut prev_c1 = 0u16;
-    collect_globular_atoms_core(input, exp_z.as_deref(), gaps, precomputed_dssp, |v| {
+    collect_globular_atoms_core(input, exp_z.as_deref(), gaps, dssp_source, |v| {
         let Some(c0) = input
             .atom_to_construct
             .get(v.a_idx)
@@ -2228,7 +2248,11 @@ mod tests {
         };
         for run_fb in [false, true] {
             assert_eq!(
-                evaluate_template_completeness(&inp_interior, Some(&dssp_all_helix), run_fb),
+                evaluate_template_completeness(
+                    &inp_interior,
+                    DsspSource::Explicit(&dssp_all_helix),
+                    run_fb
+                ),
                 DomainCompleteness::InteriorSseDeletion {
                     deleted_ss_aa: 30,
                     deleted_run_aa: 30,
@@ -2254,11 +2278,11 @@ mod tests {
             construct_residues: Some(&q_res_term),
         };
         assert_eq!(
-            evaluate_template_completeness(&inp_term, Some(&dssp_all_helix), false),
+            evaluate_template_completeness(&inp_term, DsspSource::Explicit(&dssp_all_helix), false),
             DomainCompleteness::NotApplicable
         );
         assert_eq!(
-            evaluate_template_completeness(&inp_term, Some(&dssp_all_helix), true),
+            evaluate_template_completeness(&inp_term, DsspSource::Explicit(&dssp_all_helix), true),
             DomainCompleteness::TruncatedTemplateFallback {
                 retained_aa: 60,
                 domain_aa: 100,

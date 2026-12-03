@@ -19,7 +19,7 @@ use super::chain_eval::outcomes::{
     CropAbstentionKind, CropAbstentionReason, CropDecision, CropReason,
 };
 use super::chain_eval::{ChainTopologyClass, PrecomputedChainSpine, TaxonomicKingdom};
-use super::domak_3d::{Domak3dInput, template_crop_induces_domain_truncation};
+use super::domak_3d::{Domak3dInput, DsspSource, template_crop_induces_domain_truncation};
 use super::linkers_orthologs::LabeledDomainSpan;
 use super::projection::AtomConstructProjection;
 use super::structural_model::{AdmittedDomainTemplate, DomainResidueMap};
@@ -1587,7 +1587,7 @@ fn template_crop_induces_domak_truncation(
     template_crop_induces_domain_truncation(
         &domak_input,
         &cropped_atom_to_construct,
-        Some(p3d_ctx.dssp()),
+        DsspSource::Cached(p3d_ctx),
     )
 }
 
@@ -3528,14 +3528,19 @@ fn detect_and_project_track_slab(
     overlaid_residues: Option<&[Residue]>,
 ) -> ProjectedMembraneSlab3d {
     let atoms0 = &track.p3d_ctx.atoms0;
-    let residues = overlaid_residues.unwrap_or_else(|| track.p3d_ctx.active_3d_residues());
+    let active_res = track.p3d_ctx.active_3d_residues();
+    let residues = overlaid_residues.unwrap_or(active_res);
     let gap_runs = &track.p3d_ctx.resolved_3d.ensemble.state0.gap_runs;
+    let dssp_states = (atoms0.len() >= 18
+        && residues.len() == atoms0.len()
+        && (overlaid_residues.is_none() || residues == active_res))
+        .then(|| track.p3d_ctx.dssp().states.as_slice());
     let raw = detect_membrane_slab(&MembraneSlabInput {
         atoms: atoms0,
         residues,
         gap_runs,
         quality: track.p3d_ctx.quality_track(),
-        dssp_states: None,
+        dssp_states,
         hse_up: None,
     });
     project_slab_result(&raw, track)
