@@ -2441,16 +2441,15 @@ impl<'a> LazySpCysCalibrator<'a> {
         let expressed_poly = self.expressed_poly;
         let raw_topo_spans = self.raw_topo_spans;
         self.cached.get_or_insert_with(|| {
-            let (hmm_resolved, hmm, sp_post) =
-                pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
-                    expressed_poly.as_slice(),
-                    pvault_core::biophysics::SignalPeptideOverride::Predicted,
-                );
+            let sp_bundle = pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
+                expressed_poly.as_slice(),
+                pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            );
             let tm_spans = super::motifs::sorted_tm_spans_from_topology(raw_topo_spans);
             CachedSpPosterior {
-                hmm_resolved,
-                hmm,
-                sp_post,
+                hmm_resolved: sp_bundle.resolved,
+                hmm: sp_bundle.hmm,
+                sp_post: sp_bundle.posterior,
                 tm_spans,
             }
         })

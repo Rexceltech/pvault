@@ -489,22 +489,21 @@ pub fn infer_pvtopo(
         &mut scratch.crf,
     )?;
 
-    let (primary_class, sorting_signal, alpha_tm_spans, beta_omp_spans, class_confidence) =
-        decode_path_metadata(&state_path, &state_posteriors);
-    let cleavage_end0 = sorting_signal.map(|s| s.cleavage_end0);
+    let meta = decode_path_metadata(&state_path, &state_posteriors);
+    let cleavage_end0 = meta.sorting_signal.map(|s| s.cleavage_end0);
 
     Ok(PvTopoPrediction {
-        primary_class,
-        sorting_signal,
+        primary_class: meta.primary_class,
+        sorting_signal: meta.sorting_signal,
         cleavage_end0,
-        alpha_tm_spans,
-        beta_omp_spans,
+        alpha_tm_spans: meta.alpha_tm_spans,
+        beta_omp_spans: meta.beta_omp_spans,
         state_path,
         state_posteriors,
         emissions,
         regime,
         temperature,
         log_z,
-        class_confidence,
+        class_confidence: meta.class_confidence,
     })
 }

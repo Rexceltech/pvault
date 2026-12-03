@@ -70,6 +70,16 @@ pub struct AaComposition {
 
 const _: () = assert!(core::mem::size_of::<AaComposition>() == 48);
 
+/// Named bundle returned by [`AaComposition::gravy_entropy_a280_and_mw_with_totals`] replacing an
+/// anonymous 4-float tuple (`C4`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(in crate::biophysics) struct FusedCompositionMetrics {
+    pub gravy: f32,
+    pub entropy_bits: f32,
+    pub a280_01pct: f32,
+    pub mw_da: f32,
+}
+
 impl AaComposition {
     pub const EMPTY: Self = Self {
         counts: [0; 20],
@@ -1191,27 +1201,28 @@ impl AaComposition {
         &self,
         canon_len: u32,
         total_len: u32,
-    ) -> (f32, f32, f32, f32) {
+    ) -> FusedCompositionMetrics {
         let canon_usize = canon_len as usize;
         if canon_usize == 0 || canon_usize >= C_LOG2_C_LUT_LEN {
-            let mw = self.molecular_weight_da_with_total(total_len);
+            let mw_da = self.molecular_weight_da_with_total(total_len);
             let n_w = u32::from(self.counts[Residue::W.as_usize()]);
             let n_y = u32::from(self.counts[Residue::Y.as_usize()]);
             let n_c_pairs = u32::from(self.counts[Residue::C.as_usize()]) / 2;
-            let a280 = if (n_w == 0 && n_y == 0 && n_c_pairs == 0) || total_len == 0 || mw <= 0.0 {
-                0.0
-            } else {
-                let eps = (EPS280_TRP as f32) * (n_w as f32)
-                    + (EPS280_TYR as f32) * (n_y as f32)
-                    + (EPS280_CYSTINE as f32) * (n_c_pairs as f32);
-                eps / mw
+            let a280_01pct =
+                if (n_w == 0 && n_y == 0 && n_c_pairs == 0) || total_len == 0 || mw_da <= 0.0 {
+                    0.0
+                } else {
+                    let eps = (EPS280_TRP as f32) * (n_w as f32)
+                        + (EPS280_TYR as f32) * (n_y as f32)
+                        + (EPS280_CYSTINE as f32) * (n_c_pairs as f32);
+                    eps / mw_da
+                };
+            return FusedCompositionMetrics {
+                gravy: self.gravy(),
+                entropy_bits: self.shannon_entropy_bits_with_canon(canon_len),
+                a280_01pct,
+                mw_da,
             };
-            return (
-                self.gravy(),
-                self.shannon_entropy_bits_with_canon(canon_len),
-                a280,
-                mw,
-            );
         }
         let lut: &[f32; C_LOG2_C_LUT_LEN] = &C_LOG2_C_LUT;
         let mut sum_tenths = 0i32;
@@ -1236,15 +1247,21 @@ impl AaComposition {
         let n_w = u32::from(self.counts[Residue::W.as_usize()]);
         let n_y = u32::from(self.counts[Residue::Y.as_usize()]);
         let n_c_pairs = u32::from(self.counts[Residue::C.as_usize()]) / 2;
-        let a280 = if (n_w == 0 && n_y == 0 && n_c_pairs == 0) || total_len == 0 || mass <= 0.0 {
-            0.0
-        } else {
-            let eps = (EPS280_TRP as f32) * (n_w as f32)
-                + (EPS280_TYR as f32) * (n_y as f32)
-                + (EPS280_CYSTINE as f32) * (n_c_pairs as f32);
-            eps / mass
-        };
-        (gravy, entropy_bits, a280, mass)
+        let a280_01pct =
+            if (n_w == 0 && n_y == 0 && n_c_pairs == 0) || total_len == 0 || mass <= 0.0 {
+                0.0
+            } else {
+                let eps = (EPS280_TRP as f32) * (n_w as f32)
+                    + (EPS280_TYR as f32) * (n_y as f32)
+                    + (EPS280_CYSTINE as f32) * (n_c_pairs as f32);
+                eps / mass
+            };
+        FusedCompositionMetrics {
+            gravy,
+            entropy_bits,
+            a280_01pct,
+            mw_da: mass,
+        }
     }
 
     /// Computes Das-Pappu fraction of charged residues (`FCR`, $(n_{\text{Asp}} + n_{\text{Glu}} + n_{\text{Lys}} + n_{\text{Arg}}) / L_{\text{total}} \in [0.0, 1.0]$).

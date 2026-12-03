@@ -372,18 +372,21 @@ where
     spans
 }
 
+/// Decoded structural topology class, sorting signal, membrane spans, and calibrated confidence
+/// extracted from a legal `pvtopo` CRF path (`C4`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedCrfPathMetadata {
+    pub primary_class: TopoProteinClass,
+    pub sorting_signal: Option<PvTopoSortingSignal>,
+    pub alpha_tm_spans: Vec<PvTopoSpan>,
+    pub beta_omp_spans: Vec<PvTopoSpan>,
+    pub class_confidence: f32,
+}
+
 /// Decodes `primary_class`, optional `sorting_signal` (preserving dual `SP+TM`/`SP+OMP`),
 /// `alpha_tm_spans`, `beta_omp_spans`, and calibrated `class_confidence` from a legal CRF path.
-pub fn decode_path_metadata(
-    path: &[CrfState],
-    posteriors: &[[f32; S]],
-) -> (
-    TopoProteinClass,
-    Option<PvTopoSortingSignal>,
-    Vec<PvTopoSpan>,
-    Vec<PvTopoSpan>,
-    f32,
-) {
+#[must_use]
+pub fn decode_path_metadata(path: &[CrfState], posteriors: &[[f32; S]]) -> DecodedCrfPathMetadata {
     let alpha_tm_spans = extract_membrane_spans(path, CrfState::alpha_tm_orientation);
     let beta_omp_spans = extract_membrane_spans(path, CrfState::beta_omp_orientation);
 
@@ -412,13 +415,13 @@ pub fn decode_path_metadata(
 
     let class_confidence =
         compute_class_confidence(path, posteriors, primary_class, sorting_signal);
-    (
+    DecodedCrfPathMetadata {
         primary_class,
         sorting_signal,
         alpha_tm_spans,
         beta_omp_spans,
         class_confidence,
-    )
+    }
 }
 
 fn compute_class_confidence(

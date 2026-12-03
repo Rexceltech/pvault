@@ -1,11 +1,12 @@
 //! Compiled 256-bit LUT biophysical predicates and centroid evaluators.
 
 use super::{
-    BiophysicsColumnId, BiophysicsMetric, RawSeqBiophys, SoaBiophysView, ZoneMatch,
-    bitmask_256_range, cluster_pro_pct_q_bounds, eval_u8_coupled_lut32_ge_mask64,
-    eval_u8_coupled_lut32_ge_mask64_exact, eval_u8_lut_mask64, eval_u8_range_mask64,
-    eval_u8_range_mask64_exact, i8_to_u8_biased, member_mw_deca_da, member_pct_q_exact,
-    member_pro_pct_q, mw_seq_len_may_overflow, quantize_hydropathy_i8,
+    BIOPHYS_COUNT_SENTINEL_U8, BIOPHYS_MW_SENTINEL_U16, BiophysicsColumnId, BiophysicsMetric,
+    RawSeqBiophys, SoaBiophysView, ZoneMatch, bitmask_256_range, cluster_pro_pct_q_bounds,
+    eval_u8_coupled_lut32_ge_mask64, eval_u8_coupled_lut32_ge_mask64_exact, eval_u8_lut_mask64,
+    eval_u8_range_mask64, eval_u8_range_mask64_exact, i8_to_u8_biased, member_mw_deca_da,
+    member_pct_q_exact, member_pro_pct_q, mw_deca_exact, mw_seq_len_may_overflow,
+    quantize_hydropathy_i8,
 };
 use crate::types::ClusterBiophysZone;
 
@@ -308,7 +309,7 @@ impl MwEvalSpec<'_> {
                 }
             } else {
                 let mw_deca = member_mw_deca_da(seq_len, mass_q);
-                if mw_deca == u16::MAX {
+                if mw_deca_exact(mw_deca).is_none() {
                     return self.overflow_const_verdict != Some(false);
                 }
                 return self
@@ -840,7 +841,7 @@ impl CompiledBiophysPredicate {
             .filter(|&&(lo, hi)| lo <= hi)
             .map(|&(lo, hi)| {
                 let da_lo = u32::from(lo).saturating_mul(10);
-                let da_hi = if hi == u16::MAX {
+                let da_hi = if hi == BIOPHYS_MW_SENTINEL_U16 {
                     u32::MAX
                 } else {
                     u32::from(hi).saturating_mul(10).saturating_add(9)
@@ -1378,7 +1379,8 @@ impl CompiledBiophysPredicate {
                 let col = col_id.as_usize();
                 let lo = zone.min_cols[col];
                 let hi = if *col_id == BiophysicsColumnId::CysPct
-                    && zone.max_cols[BiophysicsColumnId::CysCount.as_usize()] == u8::MAX
+                    && zone.max_cols[BiophysicsColumnId::CysCount.as_usize()]
+                        == BIOPHYS_COUNT_SENTINEL_U8
                 {
                     200
                 } else {
@@ -1408,7 +1410,8 @@ impl CompiledBiophysPredicate {
                 overflow_const_verdict,
                 ..
             } => {
-                if overflow_const_verdict.is_none() && zone.max_mw_deca_da == u16::MAX {
+                if overflow_const_verdict.is_none() && mw_deca_exact(zone.max_mw_deca_da).is_none()
+                {
                     return ZoneMatch::SomeMayMatch;
                 }
                 Self::evaluate_zone_mw_intervals(deca_ivs, zone.min_mw_deca_da, zone.max_mw_deca_da)
@@ -1817,7 +1820,11 @@ impl CompiledBiophysPredicate {
     ) {
         let cys_slice = &ctx.soa.column(BiophysicsColumnId::CysCount)
             [ctx.base_seq_idx..ctx.base_seq_idx + ctx.n];
-        let mut sat = eval_u8_range_mask64(cys_slice, u8::MAX, u8::MAX) & active_mask;
+        let mut sat = eval_u8_range_mask64(
+            cys_slice,
+            BIOPHYS_COUNT_SENTINEL_U8,
+            BIOPHYS_COUNT_SENTINEL_U8,
+        ) & active_mask;
         if sat == 0 {
             return;
         }
@@ -1859,7 +1866,7 @@ impl CompiledBiophysPredicate {
             rem &= rem - 1;
             let pro = pro_slice[i];
             let seq_len = len_slice[i];
-            let matched = if pro == u8::MAX {
+            let matched = if pro == BIOPHYS_COUNT_SENTINEL_U8 {
                 eval_pct_sentinel_member(
                     ctx.soa,
                     false,

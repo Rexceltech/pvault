@@ -745,15 +745,15 @@ impl BiophysicsSummaryDto {
         }
         let cys_pct = if raw.cys == 0 {
             0.0
-        } else if raw.cys < 255 {
-            (((f32::from(raw.cys) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0
+        } else if let Some(exact_cys) = raw.cys_exact() {
+            (((f32::from(exact_cys) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0
         } else {
             0.5 * f32::from(cys_pct_q)
         };
         let pro_pct = if raw.pro == 0 {
             0.0
-        } else if raw.pro < 255 {
-            (((f32::from(raw.pro) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0
+        } else if let Some(exact_pro) = raw.pro_exact() {
+            (((f32::from(exact_pro) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0
         } else {
             0.5 * f32::from(member_pro_pct_q(raw.pro, seq_len))
         };
@@ -834,26 +834,26 @@ impl BiophysicsSummaryDto {
         mean_res_mass_q: u8,
         ovf: &BiophysOverflowView<'_>,
     ) {
-        if raw.cys == u8::MAX
+        if raw.is_cys_saturated()
             && let Some(exact_cys) = ovf.lookup_cys(seq_id)
         {
             self.cys_count = exact_cys;
             self.cys_pct =
                 (((f32::from(exact_cys) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0;
         }
-        if raw.pro == u8::MAX
+        if raw.is_pro_saturated()
             && let Some(exact_pro) = ovf.lookup_pro(seq_id)
         {
             self.pro_count = exact_pro;
             self.pro_pct =
                 (((f32::from(exact_pro) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0;
         }
-        if raw.trp_tyr == u8::MAX
+        if raw.is_trp_tyr_saturated()
             && let Some(exact_wy) = ovf.lookup_trp_tyr(seq_id)
         {
             self.trp_tyr_count = exact_wy;
         }
-        if raw.a280_q == u8::MAX
+        if raw.is_a280_saturated()
             && let Some(exact_a280) = ovf.lookup_a280(seq_id)
         {
             self.a280_01pct = exact_a280;
@@ -868,7 +868,7 @@ impl BiophysicsSummaryDto {
         {
             self.coiled_coils = exact_cc;
         }
-        if (member_mw_deca_da(seq_len, mean_res_mass_q) == u16::MAX
+        if (mw_deca_exact(member_mw_deca_da(seq_len, mean_res_mass_q)).is_none()
             || mw_seq_len_may_overflow(seq_len))
             && let Some(exact_mw) = ovf.lookup_mw_da(seq_id)
         {
@@ -876,7 +876,7 @@ impl BiophysicsSummaryDto {
                 self.mw_da = exact_mw as f32;
             }
         }
-        if raw.charge_q.unsigned_abs() >= 127
+        if raw.is_charge_saturated()
             && let Some(exact_charge) = ovf.lookup_charge(seq_id)
         {
             self.net_charge_ph74 = exact_charge;

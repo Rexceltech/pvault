@@ -972,14 +972,15 @@ fn signal_peptide_cleavage_from_codes(codes: &[u8]) -> Option<u8> {
     if lim < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
         return None;
     }
-    let (resolved, _, _) = resolve_signal_peptide_posterior_from_codes(
+    let sp = resolve_signal_peptide_posterior_from_codes(
         &codes[..lim],
         codes.len(),
         true,
         SignalPeptideOverride::Predicted,
-    );
-    if resolved.has_signal_peptide && resolved.cleavage_end > 0 {
-        u8::try_from(resolved.cleavage_end).ok()
+    )
+    .resolved;
+    if sp.has_signal_peptide && sp.cleavage_end > 0 {
+        u8::try_from(sp.cleavage_end).ok()
     } else {
         None
     }
@@ -1111,6 +1112,16 @@ fn resolve_sp_decision_from_posteriors(
     }
 }
 
+/// Bundled signal-peptide decision, raw 3-state SignalP-HMM posterior, and fused Bayesian
+/// SP-vs-TM1 posterior returned by [`resolve_signal_peptide_posterior_from_codes`] and
+/// [`resolve_signal_peptide_posterior_residues`].
+#[derive(Copy, Clone, Debug)]
+pub struct SignalPeptidePosteriorBundle {
+    pub resolved: ResolvedSignalPeptide,
+    pub hmm: super::super::signalp_hmm::SignalPeptideHmmPosterior,
+    pub posterior: super::super::bayesian::NTermSpVsTm1Posterior,
+}
+
 /// Evaluates signal-peptide status, raw 3-state [`SignalPeptideHmmPosterior`], and fused
 /// [`NTermSpVsTm1Posterior`] on a 5-bit residue code prefix (`<= 70` aa) with zero heap allocation.
 #[must_use]
@@ -1119,11 +1130,7 @@ pub fn resolve_signal_peptide_posterior_from_codes(
     full_seq_len: usize,
     has_intact_n_term: bool,
     sp_override: SignalPeptideOverride,
-) -> (
-    ResolvedSignalPeptide,
-    super::super::signalp_hmm::SignalPeptideHmmPosterior,
-    super::super::bayesian::NTermSpVsTm1Posterior,
-) {
+) -> SignalPeptidePosteriorBundle {
     use super::super::bayesian::{DecisionCostProfile, NTermSpVsTm1Input, fuse_n_term_sp_vs_tm1};
     use super::super::signalp_hmm::{SignalPeptideHmmPosterior, evaluate_signal_peptide_hmm_codes};
 
@@ -1135,20 +1142,20 @@ pub fn resolve_signal_peptide_posterior_from_codes(
         cleavage_cdf_prefix: [0.0; 65],
     };
     if !has_intact_n_term || full_seq_len < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
-        let post = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
+        let posterior = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: empty_hmm,
             hessa_tm1_dg_kcal: None,
             cost_profile: DecisionCostProfile::LowCostInfoHint,
         });
-        return (
-            ResolvedSignalPeptide {
+        return SignalPeptidePosteriorBundle {
+            resolved: ResolvedSignalPeptide {
                 has_signal_peptide: false,
                 cleavage_end: 0,
                 provenance,
             },
-            empty_hmm,
-            post,
-        );
+            hmm: empty_hmm,
+            posterior,
+        };
     }
 
     let lim = codes.len().min(SP_HMM_UNPACK_WINDOW);
@@ -1163,7 +1170,11 @@ pub fn resolve_signal_peptide_posterior_from_codes(
     });
     let resolved =
         resolve_sp_decision_from_posteriors(prefix, full_seq_len, sp_override, &hmm, &posterior);
-    (resolved, hmm, posterior)
+    SignalPeptidePosteriorBundle {
+        resolved,
+        hmm,
+        posterior,
+    }
 }
 
 #[inline]
@@ -1175,7 +1186,7 @@ fn resolve_signal_peptide_from_codes(
     sp_override: SignalPeptideOverride,
 ) -> ResolvedSignalPeptide {
     resolve_signal_peptide_posterior_from_codes(codes, full_seq_len, has_intact_n_term, sp_override)
-        .0
+        .resolved
 }
 
 /// Evaluates signal-peptide status, raw [`SignalPeptideHmmPosterior`], and fused
@@ -1185,11 +1196,7 @@ fn resolve_signal_peptide_from_codes(
 pub fn resolve_signal_peptide_posterior_residues(
     slice: crate::types::PolypeptideSlice<'_>,
     sp_override: SignalPeptideOverride,
-) -> (
-    ResolvedSignalPeptide,
-    super::super::signalp_hmm::SignalPeptideHmmPosterior,
-    super::super::bayesian::NTermSpVsTm1Posterior,
-) {
+) -> SignalPeptidePosteriorBundle {
     let residues = slice.residues();
     let lim = residues.len().min(SP_HMM_UNPACK_WINDOW);
     let mut codes = [0u8; SP_HMM_UNPACK_WINDOW];
@@ -1212,7 +1219,7 @@ pub fn resolve_signal_peptide_residues(
     slice: crate::types::PolypeptideSlice<'_>,
     sp_override: SignalPeptideOverride,
 ) -> ResolvedSignalPeptide {
-    resolve_signal_peptide_posterior_residues(slice, sp_override).0
+    resolve_signal_peptide_posterior_residues(slice, sp_override).resolved
 }
 
 /// Unpacks strictly `seq_len.min(SP_HMM_UNPACK_WINDOW)` (`70`) 5-bit residue codes from
@@ -1685,6 +1692,138 @@ struct SegIdrRingState {
     max_idr_len: u16,
 }
 
+/// Shared SSOT predicate checking whether a 20-aa `SEG20` window's canonical counts satisfy
+/// both Wootton-Federhen low-complexity ($H \le 2.20\text{ bits}$, `n_canon >= 10`) and
+/// non-hydrophobic Kyte-Doolittle exclusion (`mean KD < +1.0`).
+#[inline]
+#[must_use]
+fn seg20_counts_are_non_hydrophobic_low_complexity(
+    counts: &[u8; 20],
+    sum_q10: i32,
+    n_canon: u8,
+) -> bool {
+    if sum_q10 < SEG20_LOW_COMPLEXITY_THRESHOLD_Q10[usize::from(n_canon)] {
+        return false;
+    }
+    let mut kd_sum = 0i32;
+    for (idx, &cnt) in counts.iter().enumerate() {
+        kd_sum += i32::from(cnt) * i32::from(KYTE_DOOLITTLE_TENTHS_32[idx]);
+    }
+    kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON * i32::from(n_canon)
+}
+
+/// Single 20-residue sliding-window sample emitted by [`for_each_seg20_window`].
+#[derive(Copy, Clone, Debug)]
+pub(super) struct Seg20WindowSample {
+    /// `0`-based inclusive window start index in `residues`.
+    pub(super) win_start: usize,
+    /// `0`-based exclusive window end index in `residues` (`win_start + SEG_IDR_WINDOW`).
+    pub(super) win_end: usize,
+    /// Incremental Wootton-Federhen Q10 entropy deficit numerator (`sum(c * log2(c)) * 1024`).
+    pub(super) sum_q10: i32,
+    /// Exact window Kyte-Doolittle hydropathy sum in tenths (maintained when `TRACK_KD == true`).
+    pub(super) kd_sum: i32,
+    /// Canonical amino-acid count (`0..=20`) in the current window.
+    pub(super) n_canon: u8,
+    counts: [u8; 20],
+}
+
+impl Seg20WindowSample {
+    /// Returns `true` iff this window is non-hydrophobic (`mean KD < +1.0`) and low-complexity
+    /// ($H \le 2.20\text{ bits}$, `n_canon >= 10`), using the tracked `kd_sum` when `TRACK_KD` is
+    /// `true` or lazy `counts[0..20]` summation when `TRACK_KD` is `false`.
+    #[inline]
+    #[must_use]
+    pub(super) fn is_non_hydrophobic_low_complexity(&self, tracked_kd: bool) -> bool {
+        if tracked_kd {
+            self.sum_q10 >= SEG20_LOW_COMPLEXITY_THRESHOLD_Q10[usize::from(self.n_canon)]
+                && self.kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON * i32::from(self.n_canon)
+        } else {
+            seg20_counts_are_non_hydrophobic_low_complexity(
+                &self.counts,
+                self.sum_q10,
+                self.n_canon,
+            )
+        }
+    }
+
+    /// Returns `true` iff this window has `>= SEG20_MIN_CANONICAL_RESIDUES` (`10`) canonical
+    /// residues and satisfies the non-hydrophobic Kyte-Doolittle gate (`mean KD < +1.0`).
+    #[inline]
+    #[must_use]
+    pub(super) fn passes_non_hydrophobic_gate(&self) -> bool {
+        self.n_canon >= SEG20_MIN_CANONICAL_RESIDUES
+            && self.kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON * i32::from(self.n_canon)
+    }
+}
+
+/// Unified zero-allocation 20-residue `SEG20` + Kyte-Doolittle sliding-window driver shared
+/// across `longest_idr_seg20_from_slice`, `append_seg_idr_topology_spans`, and
+/// `fill_seg20_continuous_scores` (`B3`).
+///
+/// When `TRACK_KD` is `false`, `kd_sum` is omitted from the per-residue inner loop and evaluated
+/// lazily only on low-complexity windows via [`Seg20WindowSample::is_non_hydrophobic_low_complexity`].
+#[inline]
+pub(super) fn for_each_seg20_window<const TRACK_KD: bool, F>(
+    residues: &[Residue],
+    mature_start: usize,
+    mut on_window: F,
+) where
+    F: FnMut(&Seg20WindowSample),
+{
+    let seq_len = residues.len();
+    if seq_len.saturating_sub(mature_start) < SEG_IDR_WINDOW {
+        return;
+    }
+    let mut sample = Seg20WindowSample {
+        win_start: mature_start,
+        win_end: mature_start + SEG_IDR_WINDOW,
+        sum_q10: 0,
+        kd_sum: 0,
+        n_canon: 0,
+        counts: [0u8; 20],
+    };
+    for &r in &residues[mature_start..mature_start + SEG_IDR_WINDOW] {
+        let idx = usize::from(r.as_u8() & 0x1F);
+        if TRACK_KD {
+            sample.kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[idx]);
+        }
+        if idx < 20 {
+            let c = usize::from(sample.counts[idx]).min(SEG_IDR_WINDOW);
+            sample.sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c]);
+            sample.counts[idx] += 1;
+            sample.n_canon += 1;
+        }
+    }
+    on_window(&sample);
+
+    for i in (mature_start + SEG_IDR_WINDOW)..seq_len {
+        let out_idx = usize::from(residues[i - SEG_IDR_WINDOW].as_u8() & 0x1F);
+        let in_idx = usize::from(residues[i].as_u8() & 0x1F);
+        if TRACK_KD {
+            sample.kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[in_idx])
+                - i32::from(KYTE_DOOLITTLE_TENTHS_32[out_idx]);
+        }
+        if out_idx != in_idx {
+            if out_idx < 20 {
+                let c_out = usize::from(sample.counts[out_idx]);
+                sample.counts[out_idx] = sample.counts[out_idx].saturating_sub(1);
+                sample.sum_q10 -= i32::from(SEG20_ENTROPY_DELTA_Q10[c_out.saturating_sub(1)]);
+                sample.n_canon = sample.n_canon.saturating_sub(1);
+            }
+            if in_idx < 20 {
+                let c_in = usize::from(sample.counts[in_idx]).min(SEG_IDR_WINDOW);
+                sample.sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
+                sample.counts[in_idx] += 1;
+                sample.n_canon += 1;
+            }
+        }
+        sample.win_start = i + 1 - SEG_IDR_WINDOW;
+        sample.win_end = i + 1;
+        on_window(&sample);
+    }
+}
+
 impl SegIdrRingState {
     #[inline]
     const fn new() -> Self {
@@ -1704,17 +1843,7 @@ impl SegIdrRingState {
 
     #[inline]
     fn is_non_hydrophobic_low_complexity(&self) -> bool {
-        if self.sum_q10 < SEG20_LOW_COMPLEXITY_THRESHOLD_Q10[self.n_canon as usize] {
-            return false;
-        }
-        // Compute Kyte-Doolittle sum lazily from `counts[0..20]` only on rare low-complexity
-        // windows (`KYTE_DOOLITTLE_TENTHS_32[20..32]` are all 0), keeping the per-residue
-        // sliding-window hot loop free of hydropathy loads.
-        let mut kd_sum = 0i32;
-        for (idx, &cnt) in self.counts.iter().enumerate() {
-            kd_sum += i32::from(cnt) * i32::from(KYTE_DOOLITTLE_TENTHS_32[idx]);
-        }
-        kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS_PER_CANON * i32::from(self.n_canon)
+        seg20_counts_are_non_hydrophobic_low_complexity(&self.counts, self.sum_q10, self.n_canon)
     }
 
     #[inline]
@@ -1813,11 +1942,27 @@ pub(in crate::biophysics) fn longest_idr_seg20_from_slice(mature: &[Residue]) ->
     if mature.len() < SEG_IDR_WINDOW {
         return 0;
     }
-    let mut state = SegIdrRingState::new();
-    for &r in mature {
-        state.step(r.as_u8());
-    }
-    state.max_idr_len
+    let mut active_span_start = 0usize;
+    let mut active_span_end = 0usize;
+    let mut max_idr_len = 0u16;
+    for_each_seg20_window::<false, _>(mature, 0, |win| {
+        if win.is_non_hydrophobic_low_complexity(false) {
+            if active_span_end == 0 || win.win_start > active_span_end {
+                active_span_start = win.win_start;
+            }
+            active_span_end = win.win_end;
+            let span_len = (active_span_end - active_span_start).min(usize::from(u16::MAX));
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "span_len is clamped to <= u16::MAX"
+            )]
+            let span_u16 = span_len as u16;
+            if span_u16 > max_idr_len {
+                max_idr_len = span_u16;
+            }
+        }
+    });
+    max_idr_len
 }
 
 /// Terminus-aware 5-bit packed `SEG20` longest IDR evaluator (`INV-TERMINUS-BIOPHYS-GATING-2`):

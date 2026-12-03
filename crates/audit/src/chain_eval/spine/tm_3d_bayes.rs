@@ -1001,10 +1001,11 @@ fn resolve_loop_bp_sp_posterior(input: &ChainLoopSidednessInput<'_, '_>) -> f32 
     };
 
     let has_sp = input.resolved_sp.is_active();
-    let (_, _, post) = resolve_signal_peptide_posterior_residues(
+    let post = resolve_signal_peptide_posterior_residues(
         input.expressed_slice,
         input.expressed_sp_override,
-    );
+    )
+    .posterior;
     if has_sp {
         post.p_sp.max(0.80)
     } else if post.p_sp >= CHOW_LOW_COST_INFO_POSITIVE_MIN {

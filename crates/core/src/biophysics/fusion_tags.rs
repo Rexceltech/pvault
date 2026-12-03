@@ -14,8 +14,8 @@
 //! 3. `>= 30 aa` of cassette-free non-tag biological cargo remaining after cleavage.
 
 use super::cassette::{
-    BlockedProteaseCandidate, ProteaseCutHit, ProteaseMatch, ProteaseScanScope, TagTerminus,
-    TerminalTagKind, match_fusion_protease_at, match_protease_site_at,
+    BlockedProteaseCandidate, ProteaseCutHit, ProteaseKind, ProteaseMatch, ProteaseScanScope,
+    TagTerminus, TerminalTagKind, match_fusion_protease_at, match_protease_site_at,
     resolve_construct_sp_cleavage_end, scan_terminal_engineering_cassettes,
     scan_terminal_tag_only_bounds,
 };
@@ -927,7 +927,7 @@ fn find_ulp1_sumo_cut(
             )
         {
             return Some(ProteaseCutHit {
-                label: "Ulp1 (SUMO GG↓X)",
+                label: ProteaseKind::Ulp1Sumo.label(),
                 motif_start: gg_end - 4,
                 scissile_cut: gg_end,
                 motif_recognition_end: gg_end,
@@ -1202,7 +1202,7 @@ fn find_blocked_n_junction_match(
             find_blocked_ulp1_sumo_site(residues, tag_end_0based, ref_len, ref_end_0based)
     {
         return Some(BlockedJunctionMatch {
-            protease_label: "Ulp1 (SUMO GG↓X)",
+            protease_label: ProteaseKind::Ulp1Sumo.label(),
             scissile_cut: gg_end,
             motif_recognition_end: gg_end.saturating_add(1).min(residues.len()),
             motif_span,

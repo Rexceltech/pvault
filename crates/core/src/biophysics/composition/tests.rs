@@ -1273,3 +1273,71 @@ fn test_rm125_fused_composition_hessa_pregate_zero_false_negatives() {
         "Expected fused pre-gate to prune >= 50% of uniform cytosolic sequences: pruned {total_pruned}/{total_random_globular}"
     );
 }
+
+#[test]
+fn seg20_window_driver_and_biophys_saturation_sentinels_hold() {
+    use super::topology::for_each_seg20_window;
+    use crate::biophysics::{
+        BIOPHYS_A280_SENTINEL_U8, BIOPHYS_COUNT_SENTINEL_U8, BIOPHYS_MW_SENTINEL_U16,
+        RawSeqBiophys, mw_deca_exact,
+    };
+
+    // Short (<20) and empty slices emit zero windows without underflow.
+    let mut visited = 0usize;
+    for_each_seg20_window::<true, _>(&[], 0, |_| visited += 1);
+    for_each_seg20_window::<false, _>(&[Residue::Q; 19], 0, |_| visited += 1);
+    assert_eq!(visited, 0);
+
+    // Tracked vs lazy KD predicates agree identically across polar low-complexity, hydrophobic
+    // poly-Leu, and poly-X windows.
+    let mut seq = vec![Residue::Q; 22];
+    seq.extend_from_slice(&[Residue::L; 22]);
+    seq.extend_from_slice(&[Residue::X; 22]);
+    let mut tracked_flags = Vec::new();
+    let mut lazy_flags = Vec::new();
+    for_each_seg20_window::<true, _>(&seq, 0, |w| {
+        tracked_flags.push(w.is_non_hydrophobic_low_complexity(true));
+    });
+    for_each_seg20_window::<false, _>(&seq, 0, |w| {
+        lazy_flags.push(w.is_non_hydrophobic_low_complexity(false));
+    });
+    assert_eq!(tracked_flags, lazy_flags);
+    assert!(tracked_flags[0], "poly-Q window must trigger SEG20");
+    assert!(!tracked_flags[22], "poly-L hydrophobic window must abstain");
+    assert!(
+        !tracked_flags[44],
+        "poly-X window (n_canon=0 < 10) must abstain"
+    );
+
+    // RawSeqBiophys saturation sentinel const accessors & mw_deca_exact.
+    let exact = RawSeqBiophys {
+        cys: 12,
+        pro: 40,
+        trp_tyr: 18,
+        a280_q: 95,
+        charge_q: -12,
+        ..RawSeqBiophys::default()
+    };
+    assert_eq!(exact.cys_exact(), Some(12));
+    assert_eq!(exact.pro_exact(), Some(40));
+    assert_eq!(exact.trp_tyr_exact(), Some(18));
+    assert_eq!(exact.a280_q_exact(), Some(95));
+    assert!(!exact.has_any_overflow_sentinel());
+
+    let saturated = RawSeqBiophys {
+        cys: BIOPHYS_COUNT_SENTINEL_U8,
+        pro: BIOPHYS_COUNT_SENTINEL_U8,
+        trp_tyr: BIOPHYS_COUNT_SENTINEL_U8,
+        a280_q: BIOPHYS_A280_SENTINEL_U8,
+        charge_q: -127,
+        ..RawSeqBiophys::default()
+    };
+    assert_eq!(saturated.cys_exact(), None);
+    assert_eq!(saturated.pro_exact(), None);
+    assert_eq!(saturated.trp_tyr_exact(), None);
+    assert_eq!(saturated.a280_q_exact(), None);
+    assert!(saturated.is_charge_saturated());
+    assert!(saturated.has_any_overflow_sentinel());
+    assert_eq!(mw_deca_exact(65_534), Some(65_534));
+    assert_eq!(mw_deca_exact(BIOPHYS_MW_SENTINEL_U16), None);
+}
