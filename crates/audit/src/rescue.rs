@@ -22,7 +22,7 @@ use pvault_query::service::ConstructRescueReportDto;
 use pvault_storage::backend::VaultStorage;
 
 /// Request descriptor for [`crate::AuditSvc::evaluate_construct_rescue_report_for_intent`].
-pub(crate) struct ClusterRescueEvalSpec<'a> {
+struct ClusterRescueEvalSpec<'a> {
     pub(crate) cluster_id: ClusterId,
     pub(crate) construct_residues: &'a [Residue],
     pub(crate) intent: ConstructCompartmentIntent,
@@ -172,7 +172,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Evaluates 3D PROSS/SERp rescue for `spec` with explicit [`ConstructCompartmentIntent`]
     /// compartment isolation (`INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`).
     #[must_use]
-    pub(crate) fn evaluate_construct_rescue_report_for_intent(
+    fn evaluate_construct_rescue_report_for_intent(
         self,
         spec: &ClusterRescueEvalSpec<'_>,
     ) -> ConstructRescueReportDto {
@@ -398,7 +398,7 @@ impl ColloidalChargeGuard {
     /// mutating state, updating N/C-terminal `pKa` via `with_substitution_at_pos` whenever
     /// a mutation targets position `0` or `slice_len - 1`.
     #[must_use]
-    pub(crate) fn can_accept_positioned_substitutions(
+    fn can_accept_positioned_substitutions(
         &self,
         subs: &[PositionedSub],
     ) -> Option<pvault_core::biophysics::AaComposition> {
@@ -431,7 +431,7 @@ impl ColloidalChargeGuard {
     }
 
     #[inline]
-    pub(crate) fn commit_composition(&mut self, next_comp: pvault_core::biophysics::AaComposition) {
+    fn commit_composition(&mut self, next_comp: pvault_core::biophysics::AaComposition) {
         self.cur_comp = next_comp;
     }
 
@@ -450,9 +450,7 @@ impl ColloidalChargeGuard {
     /// substitutions against [`Self::can_accept_positioned_substitutions`] (zero formula
     /// duplication; `INV-PROSS-COLLOIDAL-TARGET-FALLBACK-1`).
     #[must_use]
-    pub(crate) fn derive_pross_charge_sign_policy(
-        &self,
-    ) -> pvault_3d::ProssColloidalChargeSignPolicy {
+    fn derive_pross_charge_sign_policy(&self) -> pvault_3d::ProssColloidalChargeSignPolicy {
         const NEUTRAL_PROBES: [Residue; 13] = [
             Residue::A,
             Residue::G,

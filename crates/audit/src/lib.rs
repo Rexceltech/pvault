@@ -299,7 +299,7 @@ impl<'a, S: VaultStorage> AuditSvc<'a, S> {
     /// `.p3d` structure vault (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
     #[inline]
     #[must_use]
-    pub(crate) fn active_taxonomy_view(self) -> Option<&'a pvault_storage::taxonomy::TaxPvtaxView> {
+    fn active_taxonomy_view(self) -> Option<&'a pvault_storage::taxonomy::TaxPvtaxView> {
         let svc = self.0;
         svc.reader()
             .metadata()
@@ -609,7 +609,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     /// Executes the unified fast pre-flight Construct Audit with explicit [`ClusterPin`]
     /// provenance (`INV-SEAM-PIN-2`, `INV-SEAM-COHERENCE-HOOK-1`).
-    pub(crate) fn audit_construct_with_cluster_pin(
+    fn audit_construct_with_cluster_pin(
         self,
         query: &ConstructAuditQuery<'_>,
         initial_pin: ClusterPin,
@@ -653,7 +653,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         (cluster_pin, None)
     }
 
-    pub(crate) fn audit_construct_with_cluster_pin_and_parsed(
+    fn audit_construct_with_cluster_pin_and_parsed(
         self,
         query: &ConstructAuditQuery<'_>,
         initial_pin: ClusterPin,
@@ -1076,7 +1076,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         })
     }
 
-    pub(crate) fn build_complex_viability_report_with_options(
+    fn build_complex_viability_report_with_options(
         self,
         audit_ctx: &ColabFoldAuditContext,
         pairing_strategy: ParalogPairingStrategy,

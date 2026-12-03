@@ -54,7 +54,7 @@ use surface_and_evolution::{
 /// Closed overflow-suffix policy for [`format_capped_preview_with_policy`], eliminating
 /// adjacent interchangeable `usize` parameters (`cap` vs `total_count`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PreviewOverflow {
+enum PreviewOverflow {
     /// Append `" (+M more)"` whenever `items.len() > shown`.
     FromSliceLen,
     /// Append `" (+M more)"` whenever `total_count > shown` (for truncated DTO slices where the
@@ -68,7 +68,7 @@ pub(crate) enum PreviewOverflow {
 /// `String` without intermediate `Vec<String>` allocations, applying [`PreviewOverflow`] to
 /// decide whether a `" (+M more)"` tail is appended.
 #[must_use]
-pub(crate) fn format_capped_preview_with_policy<T>(
+fn format_capped_preview_with_policy<T>(
     items: &[T],
     max_shown: usize,
     overflow: PreviewOverflow,
@@ -106,7 +106,7 @@ pub(crate) fn format_capped_preview_with_policy<T>(
 /// [`PreviewOverflow::FromSliceLen`].
 #[inline]
 #[must_use]
-pub(crate) fn format_capped_preview<T>(
+fn format_capped_preview<T>(
     items: &[T],
     max_shown: usize,
     write_item: impl FnMut(&mut String, &T),

@@ -27,7 +27,7 @@ use pvault_query::reader::{
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
 
-pub(super) struct WindowViolationEvalArgs<'a> {
+struct WindowViolationEvalArgs<'a> {
     pub(super) centroid_res: &'a [Residue],
     pub(super) window_res: &'a [Residue],
     pub(super) full_chain_len: usize,
@@ -48,7 +48,7 @@ pub(super) struct WindowViolationEvalArgs<'a> {
 /// construct-frame `vetted_contacts` (mapped into domain-local space via `residue_map`) with
 /// direct-primary model-atom `vetted_primary_atom_contacts` (preserving indel fidelity on deleted
 /// direct-primary pocket residues, `INV-COF-SSOT-1`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
-pub(super) fn project_vetted_cofactor_contacts_to_centroid_cols(
+fn project_vetted_cofactor_contacts_to_centroid_cols(
     window_res: &[Residue],
     residue_map: &DomainResidueMap,
     centroid_residues: &[Residue],
@@ -133,7 +133,7 @@ pub(crate) fn build_buried_structured_core_centroid_states(
     project_model_atom_core_states_to_centroid_cols(active_res, centroid_residues, &atom_states)
 }
 
-pub(super) fn merge_window_violations(
+fn merge_window_violations(
     acc: &mut Vec<ConstructColumnViolationDto>,
     incoming: Vec<ConstructColumnViolationDto>,
 ) {
@@ -544,7 +544,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         win_cols_opt
     }
 
-    pub(super) fn collect_window_column_violations(
+    fn collect_window_column_violations(
         args: &WindowViolationEvalArgs<'_>,
     ) -> (
         Vec<ConstructColumnViolationDto>,

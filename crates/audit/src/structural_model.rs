@@ -517,7 +517,7 @@ impl DomainResidueMap {
     /// Shifts every segment's `construct_start0` forward by `offset0` clamped to `max_len`
     /// (used during bifurcated `CargoToExpressedFrame` rebasing).
     #[must_use]
-    pub(crate) fn shift_construct_by(&self, offset0: usize, max_len: usize) -> Self {
+    fn shift_construct_by(&self, offset0: usize, max_len: usize) -> Self {
         let shifted: Vec<(usize, usize)> = self
             .segments
             .iter()
@@ -555,7 +555,7 @@ pub(crate) struct ProjectedDomain3d {
 impl ProjectedDomain3d {
     /// Returns the number of domain-local residues mapped onto modeled template atoms.
     #[must_use]
-    pub(crate) fn mapped_residue_count(&self) -> usize {
+    fn mapped_residue_count(&self) -> usize {
         self.projection
             .construct_to_atom
             .iter()
@@ -567,7 +567,7 @@ impl ProjectedDomain3d {
     /// Returns `true` iff this domain's template is an experimental PDB structure covering at least
     /// `50%` of its domain residues.
     #[must_use]
-    pub(crate) fn is_experimental_with_half_coverage(&self) -> bool {
+    fn is_experimental_with_half_coverage(&self) -> bool {
         let dom_len = self.residue_map.domain_len();
         if dom_len == 0
             || !self
@@ -585,7 +585,7 @@ impl ProjectedDomain3d {
     /// crystallographic resolution (`resolution_angstroms.is_some()`).
     #[inline]
     #[must_use]
-    pub(crate) fn has_experimental_resolution(&self) -> bool {
+    fn has_experimental_resolution(&self) -> bool {
         self.template.resolved_3d.resolution_angstroms.is_some()
     }
 }
@@ -608,7 +608,7 @@ pub(crate) struct DomainEvoView<'evo> {
 impl<'evo> DomainEvoView<'evo> {
     #[inline]
     #[must_use]
-    pub(crate) fn from_cached(entry: &'evo CachedDomainEvoEntry) -> Self {
+    fn from_cached(entry: &'evo CachedDomainEvoEntry) -> Self {
         Self {
             clade_profile: &entry.clade_profile,
             hoisted: &entry.hoisted,
@@ -618,7 +618,7 @@ impl<'evo> DomainEvoView<'evo> {
 
     #[inline]
     #[must_use]
-    pub(crate) fn from_primary_stage2(stage2: &'evo ChainHomologyStage2) -> Option<Self> {
+    fn from_primary_stage2(stage2: &'evo ChainHomologyStage2) -> Option<Self> {
         let clade_profile = stage2.anchor.clade_profile()?;
         let (_, _, hoisted) = stage2.anchor.hoisted_tuple()?;
         Some(Self {
@@ -661,7 +661,7 @@ pub(crate) struct AdmittedDomainTemplate<'evo> {
 
 impl AdmittedDomainTemplate<'_> {
     #[must_use]
-    pub(crate) fn total_mapped_residues(&self) -> usize {
+    fn total_mapped_residues(&self) -> usize {
         self.provenance_segments
             .iter()
             .map(|s| usize::from(s.mapped_residues))
@@ -1074,7 +1074,7 @@ const STAGE_A_PRIMARY_SKIP_MIN_ID_PCT: usize = 85;
 /// (`INV-S1B-COMPOSITE-HOLO-TIER-6`).
 const COMPOSITE_P1D_FALLBACK_IDENTITY_FLOOR_PCT: u8 = 85;
 
-pub(crate) type AdmittedWindowMatch = (
+type AdmittedWindowMatch = (
     Arc<PrecomputedCluster3d>,
     Option<AfdbDisorderTrack>,
     AtomConstructProjection,

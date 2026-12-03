@@ -202,7 +202,7 @@ impl CropAbstentionReason {
 
     #[inline]
     #[must_use]
-    pub(crate) fn into_parts(self) -> (CropAbstentionKind, String, Option<ConstructSpan1>) {
+    fn into_parts(self) -> (CropAbstentionKind, String, Option<ConstructSpan1>) {
         (self.kind, self.message, self.span)
     }
 }
@@ -605,7 +605,7 @@ impl ReferenceAnchor {
 
     #[inline]
     #[must_use]
-    pub(crate) fn centroid_accession(&self) -> Option<&str> {
+    fn centroid_accession(&self) -> Option<&str> {
         match self {
             Self::ExplicitParent { .. } | Self::StructureTemplate { .. } => None,
             Self::ExplicitClusterCentroid { centroid_acc }
@@ -1624,7 +1624,7 @@ pub(crate) struct RescueReportMeta {
 /// Materializes the wire [`ConstructRescueReportDto`] directly from `pross_outcome`,
 /// `serp_outcome`, and `meta`.
 #[must_use]
-pub(crate) fn materialize_construct_rescue_dto(
+pub(super) fn materialize_construct_rescue_dto(
     pross_outcome: &RescueTrackOutcome<
         pvault_3d::ProssRescueMutationDto,
         crate::rescue::ProssRescueAbstention,
@@ -1831,7 +1831,7 @@ fn token_is_soft_thiolate_metal(tok: &str, class: CofactorClass) -> bool {
 
 /// Exempts soft $d^{10}$ `Zn`/`Cd`/`Cu` and mononuclear `Fe`-thiolate cages from oxidizing
 /// `SHuffle`/`Origami` recommendations (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`).
-pub(crate) fn has_soft_thiolate_metal_cage(
+fn has_soft_thiolate_metal_cage(
     cofactors: &[CofactorAnnotationDto],
     surf: &ChainSurfaceAuditDto,
 ) -> bool {

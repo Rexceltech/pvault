@@ -19,11 +19,11 @@ pub(crate) const MAX_AUDIT_RESIDUES: usize = 16_384;
 
 /// Maximum cleaned nucleotide bases accepted per chain prior to ORF/Frame1 translation
 /// (`16,384 aa * 3 + 3 bp stop = 49,155 bp`; `INV-DNA-PRE-RESIDUE-STAGE-3`).
-pub(crate) const MAX_DNA_INPUT_BP_PER_CHAIN: usize = MAX_AUDIT_RESIDUES * 3 + 3;
+const MAX_DNA_INPUT_BP_PER_CHAIN: usize = MAX_AUDIT_RESIDUES * 3 + 3;
 
 /// Maximum cumulative cleaned nucleotide bases accepted across all chains prior to ORF scanning
 /// (`256 KiB`; `INV-DNA-PRE-RESIDUE-STAGE-3`).
-pub(crate) const MAX_DNA_INPUT_TOTAL_BP: usize = 256 * 1024;
+const MAX_DNA_INPUT_TOTAL_BP: usize = 256 * 1024;
 
 /// Per-chain DNA translation record produced in the pre-residue stage (`INV-DNA-PRE-RESIDUE-STAGE-3`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,7 +140,7 @@ const _: () = assert!(core::mem::size_of::<Option<RawInputAlphabet>>() == 1);
 impl RawInputAlphabet {
     #[inline]
     #[must_use]
-    pub(crate) const fn from_dna_mode(mode: pvault_core::dna::DnaInputMode) -> Self {
+    const fn from_dna_mode(mode: pvault_core::dna::DnaInputMode) -> Self {
         match mode {
             pvault_core::dna::DnaInputMode::Off => Self::Protein,
             pvault_core::dna::DnaInputMode::LongestOrf | pvault_core::dna::DnaInputMode::Frame1 => {
@@ -1336,7 +1336,7 @@ pub(crate) const MIN_PROTEIN_AUDIT_PEPTIDE_LEN: usize = 10;
 
 /// Minimum residue length (`7 aa`) for peptide ligands (e.g., MHC class-I 8–9 mer epitopes)
 /// admitted inside multi-chain submissions alongside at least one valid `>= 10 aa` partner protein.
-pub(crate) const MIN_MULTIMER_PEPTIDE_LIGAND_LEN: usize = 7;
+const MIN_MULTIMER_PEPTIDE_LIGAND_LEN: usize = 7;
 
 fn chain_has_short_circuit_reason(
     findings: &[InputValidationFinding],

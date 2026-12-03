@@ -538,7 +538,7 @@ fn is_nucleotide_ploop_motif(m: &pvault_query::prosite::MatchedCatalogMotifDto) 
         || matches!(m.secondary_id.as_deref(), Some("PS00017" | "PS00107"))
 }
 
-pub(super) fn resolve_mature_post_sp_slice_bounds(
+fn resolve_mature_post_sp_slice_bounds(
     seq_len: usize,
     sp_cleavage_pos: Option<ConstructPos1>,
     mature_span: Option<ConstructSpan1>,

@@ -832,7 +832,7 @@ pub(super) fn build_query_equivalence_classes_for_indices(
     classes
 }
 
-pub(super) fn build_query_equivalence_classes(
+fn build_query_equivalence_classes(
     parsed_chains: &[ParsedFastaChain],
     num_chains: usize,
 ) -> (Vec<QueryEquivalenceClass>, Vec<usize>) {
@@ -848,7 +848,7 @@ pub(super) fn build_query_equivalence_classes(
     (classes, chain_to_class)
 }
 
-pub(super) fn resolve_hit_entity_key(
+fn resolve_hit_entity_key(
     hit: &P3dStructuralSearchHitDto,
     pdb_chain: &str,
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,

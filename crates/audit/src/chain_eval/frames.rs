@@ -58,7 +58,7 @@ fn counts_are_unmodeled_or_low_complexity(counts: &[u32; Residue::COUNT], n: usi
 /// Wootton & Federhen (1993) low-complexity poly-`ALA` trace (`H < 0.5` bits,
 /// `INV-W4C-POLYALA-ENTROPY-4`) predicate over a residue slice in a single $O(N)$ pass.
 #[must_use]
-pub(crate) fn is_unmodeled_or_low_complexity_residues(residues: &[Residue]) -> bool {
+fn is_unmodeled_or_low_complexity_residues(residues: &[Residue]) -> bool {
     let n = residues.len();
     if n == 0 {
         return true;
@@ -425,7 +425,7 @@ pub(crate) struct TemplateCatalogBuildInput<'a> {
 /// Expands a cargo-frame boolean mask into a containing `eval_chain` mask of length `eval_len` at
 /// 0-based start offset `offset0`.
 #[must_use]
-pub(crate) fn expand_bool_mask_at_offset(
+pub(super) fn expand_bool_mask_at_offset(
     cargo_mask: &[bool],
     offset0: usize,
     eval_len: usize,
@@ -444,7 +444,7 @@ pub(crate) fn expand_bool_mask_at_offset(
 
 /// Shifts 0-based cargo-frame residue indices by `+offset0` into `0..eval_len`.
 #[must_use]
-pub(crate) fn shift_usize_indices_at_offset(
+pub(super) fn shift_usize_indices_at_offset(
     indices: &[usize],
     offset0: usize,
     eval_len: usize,
@@ -563,7 +563,7 @@ pub(crate) const EXTREME_CTAG_EPEA: [Residue; 4] = [Residue::E, Residue::P, Resi
 /// `homolog`'s extreme C-terminus with zero overhang and `>= 75%` (`>= 3 / 4`) residue identity
 /// (`INV-W1A-CONSERVED-CTAG-4`).
 #[must_use]
-pub(crate) fn is_flush_conserved_cterm_epea(query: &[Residue], homolog: &[Residue]) -> bool {
+fn is_flush_conserved_cterm_epea(query: &[Residue], homolog: &[Residue]) -> bool {
     let q_len = query.len();
     let h_len = homolog.len();
     if q_len < 4 || h_len < 4 || query[(q_len - 4)..] != EXTREME_CTAG_EPEA {
@@ -986,7 +986,7 @@ impl CargoToExpressedFrame {
         self.expand_bool_mask(cargo_mask.as_bool_slice())
     }
 
-    pub(super) fn expand_bool_mask(self, cargo_mask: &[bool]) -> Cow<'_, [bool]> {
+    fn expand_bool_mask(self, cargo_mask: &[bool]) -> Cow<'_, [bool]> {
         if !self.is_bifurcated || (self.offset0 == 0 && cargo_mask.len() == self.expressed_len) {
             return Cow::Borrowed(cargo_mask);
         }

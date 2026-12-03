@@ -503,7 +503,7 @@ fn emit_monomer_assembly_outcome(outcome: &MonomerAssemblyOutcome, sink: &mut Di
     }
 }
 
-pub(crate) fn append_novelty_diagnostics(
+fn append_novelty_diagnostics(
     novelty_status: ConstructNoveltyStatus,
     novelty_note: &str,
     shared_pdb_assemblies: &[SharedPdbAssemblyDto],

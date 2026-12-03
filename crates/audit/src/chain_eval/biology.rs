@@ -587,9 +587,7 @@ impl TractHazards {
     /// (extreme Trp/Tyr-enriched aromatic composition).
     #[inline]
     #[must_use]
-    pub(crate) fn is_high_aromatic_molar_absorptivity(
-        chain: &crate::dto::ChainViabilityDto,
-    ) -> bool {
+    fn is_high_aromatic_molar_absorptivity(chain: &crate::dto::ChainViabilityDto) -> bool {
         let Some(cp) = chain.cleavage_profile.as_ref() else {
             return false;
         };
@@ -801,7 +799,7 @@ impl IgBiologyClass {
     /// Returns `true` iff this chain is classified as a single-domain camelid VHH / nanobody.
     #[inline]
     #[must_use]
-    pub(crate) const fn is_vhh(self) -> bool {
+    const fn is_vhh(self) -> bool {
         matches!(self, Self::Vhh)
     }
 

@@ -21,7 +21,7 @@ use pvault_core::epistasis::{
 };
 use pvault_core::types::ConstructSpan1;
 
-pub(crate) const EXPLICIT_PARENT_MISMATCH_REMEDIATION: &str = "Verify that the explicit parent matches the submitted construct's protein family (aligned indel-consistent identity must be >= 90.0% for engineered variant ΔE scoring), or omit parent for unanchored auditing.";
+pub(super) const EXPLICIT_PARENT_MISMATCH_REMEDIATION: &str = "Verify that the explicit parent matches the submitted construct's protein family (aligned indel-consistent identity must be >= 90.0% for engineered variant ΔE scoring), or omit parent for unanchored auditing.";
 const EXPLICIT_DMS_UNALIGNED_REMEDIATION: &str = "Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).";
 
 /// Closed 1-byte origin tag distinguishing direct protein FASTA/AA inputs from pre-residue
@@ -38,7 +38,7 @@ const _: () = assert!(core::mem::size_of::<Option<SequenceOrigin>>() == 1);
 
 /// Closed cardinality ADT for Stage-0 ceiling truncation remediation (`INV-AUDIT-ADT-TRUST-7`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ComplexCardinality {
+enum ComplexCardinality {
     Monomer,
     Multimer { total_chains: usize },
 }
@@ -46,7 +46,7 @@ pub(crate) enum ComplexCardinality {
 impl ComplexCardinality {
     #[inline]
     #[must_use]
-    pub(crate) const fn truncation_remediation(self) -> &'static str {
+    const fn truncation_remediation(self) -> &'static str {
         match self {
             Self::Monomer => {
                 "Trim or split the sequence into domain-sized constructs of <= 16,384 aa."

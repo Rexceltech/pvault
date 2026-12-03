@@ -63,7 +63,7 @@ pub(super) struct SolvedTemplatePromotionTarget {
 impl SolvedTemplatePromotionTarget {
     #[inline]
     #[must_use]
-    pub(super) fn pdb_id_str(&self) -> &str {
+    fn pdb_id_str(&self) -> &str {
         core::str::from_utf8(&self.pdb_id).unwrap_or("")
     }
 }

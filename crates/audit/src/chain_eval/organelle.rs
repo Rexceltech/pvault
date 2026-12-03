@@ -43,14 +43,14 @@ use pvault_query::service::discovery::PrecomputedCluster3d;
 
 /// Minimum experimental PDB projected 1D sequence identity (`80%`) required for mature-PDB
 /// N-terminal overhang corroboration (`INV-4`, `AUDIT-KI-06`).
-pub(crate) const MIN_EXP_3D_CORROB_PCT_ID: u8 = 80;
+pub(super) const MIN_EXP_3D_CORROB_PCT_ID: u8 = 80;
 /// Minimum experimental PDB aligned residue pairs (`40 aa`) required for overhang corroboration.
-pub(crate) const MIN_EXP_3D_CORROB_ALIGNED_PAIRS: usize = 40;
+pub(super) const MIN_EXP_3D_CORROB_ALIGNED_PAIRS: usize = 40;
 /// Minimum native N-terminal presequence overhang length (`15 aa`) upstream of mature PDB start.
-pub(crate) const MIN_MATURE_PDB_NTERM_OVERHANG_AA: usize = 15;
+const MIN_MATURE_PDB_NTERM_OVERHANG_AA: usize = 15;
 /// Maximum native N-terminal presequence overhang length (`85 aa`) before treating as an unmodeled
 /// multi-domain / large IDR region rather than a cleaved presequence.
-pub(crate) const MAX_MATURE_PDB_NTERM_OVERHANG_AA: usize = 85;
+const MAX_MATURE_PDB_NTERM_OVERHANG_AA: usize = 85;
 /// Minimum surviving overhang length (`15 aa`) after cropping to retain a pre-crop detection.
 const MIN_SURVIVING_CROPPED_OVERHANG_AA: u16 = 15;
 
@@ -275,7 +275,7 @@ impl OrganelleTargetingAudit {
 /// - Immutable spine tracks (`spine_projection`, `afdb_disorder_track`, and
 ///   `secondary_experimental_ref`) remain in **cargo (`eval_chain`) coordinates** and are shifted
 ///   by `frame.cargo_offset0()` when translating to/from expressed coordinates.
-pub(crate) struct OrganelleEvalInput<'a> {
+pub(super) struct OrganelleEvalInput<'a> {
     pub(crate) chain_kind: super::EvaluatedChainKind,
     pub(crate) expressed_residues: &'a [Residue],
     pub(crate) intent: ConstructCompartmentIntent,
@@ -307,7 +307,7 @@ struct ExpDomainBoundarySummary {
 /// 2007) strictly under eukaryotic `Secreted` intent
 /// (`intent == Secreted && !effective_host.is_ecoli()`).
 #[must_use]
-pub(crate) fn detect_c_terminal_er_retention_motif(
+fn detect_c_terminal_er_retention_motif(
     slice_residues: &[Residue],
     slice_start0: usize,
     intent: ConstructCompartmentIntent,
@@ -341,7 +341,7 @@ pub(crate) fn detect_c_terminal_er_retention_motif(
 /// using exact `PolymerGapRun::atom_idx` semantics (`gap.atom_idx` is the 0-based atom index
 /// immediately FOLLOWING the missing-density break, `INV-4`).
 #[must_use]
-pub(crate) fn compute_pre_post_internal_template_gaps(
+fn compute_pre_post_internal_template_gaps(
     raw_gap_runs: &[pvault_3d::PolymerGapRun],
     template_atom_len: usize,
     first_mapped_atom_idx: usize,
@@ -762,7 +762,7 @@ fn evaluate_experimental_n_term_overhang(
 /// and eukaryotic `Secreted` C-terminal Raykhel (2007) KDELR ER-retention signal detection
 /// (`NEW-08`).
 #[must_use]
-pub(crate) fn evaluate_corroborated_organelle_targeting(
+pub(super) fn evaluate_corroborated_organelle_targeting(
     inp: &OrganelleEvalInput<'_>,
 ) -> OrganelleTargetingAudit {
     if !inp.chain_kind.is_full_protein() || inp.expressed_residues.is_empty() {

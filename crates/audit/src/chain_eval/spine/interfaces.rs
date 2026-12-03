@@ -37,7 +37,7 @@ pub(crate) struct AssemblyInterfaceMaskInput<'a> {
 /// for one chain in a 3D contact pair (`INV-2`, `INV-3`, `INV-D3-INTERCHAIN-DISULFIDE-1`).
 ///
 /// Designed for reuse by both ASU chain pairs and virtual `SE(3)` biological-assembly mates.
-pub(crate) struct InterfaceChainProjection<'a> {
+struct InterfaceChainProjection<'a> {
     pub(crate) atoms: &'a [BackboneResidueAtoms],
     pub(crate) p3d_ctx: &'a PrecomputedCluster3d,
     pub(crate) construct_residues: &'a [Residue],
@@ -143,7 +143,7 @@ fn project_interchain_3d_disulfide_pair(
 /// inter-chain disulfide bridges (`pvault_3d::mark_interchain_3d_disulfide_pair`) onto both
 /// construct masks strictly when the pair passes the `>= 10` inter-chain $C_\alpha \le 8.0\text{ \AA}$
 /// crystal-packing guard (`INV-2`, `INV-3`, `INV-D3-INTERCHAIN-DISULFIDE-1`).
-pub(crate) fn project_interchain_3d_contact_pair(
+fn project_interchain_3d_contact_pair(
     chain_a: &mut InterfaceChainProjection<'_>,
     chain_b: &mut InterfaceChainProjection<'_>,
 ) -> bool {

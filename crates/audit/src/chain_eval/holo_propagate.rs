@@ -31,10 +31,10 @@ use pvault_storage::p3d::{P3dPinnedIndexView, P3dStructuralSearchHitDto, Structu
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
-pub(crate) const HOLO_PROPAGATION_MIN_PCT_ID: u8 = 85;
-pub(crate) const MAX_HOLO_PROPAGATION_SCAN_HITS: usize = 12;
-pub(crate) const HOLO_CONSENSUS_MIN_EXP_ENTRIES: usize = 10;
-pub(crate) const HOLO_CONSENSUS_MIN_OCCUPANCY_PCT: usize = 10;
+pub(super) const HOLO_PROPAGATION_MIN_PCT_ID: u8 = 85;
+const MAX_HOLO_PROPAGATION_SCAN_HITS: usize = 12;
+const HOLO_CONSENSUS_MIN_EXP_ENTRIES: usize = 10;
+const HOLO_CONSENSUS_MIN_OCCUPANCY_PCT: usize = 10;
 
 const FES_HOMOLOG_MIN_PCT_ID: u8 = 50;
 const FES_HOMOLOG_MIN_COV_QUERY: u8 = 80;
@@ -68,7 +68,7 @@ impl PdbHoloOccupancy {
     /// Returns `true` iff `1 <= k <= N` (well-formed non-zero occupancy observation).
     #[inline]
     #[must_use]
-    pub(crate) const fn is_valid(self) -> bool {
+    const fn is_valid(self) -> bool {
         self.holo_entries >= 1 && self.holo_entries <= self.total_entries
     }
 
@@ -93,7 +93,7 @@ impl PdbHoloOccupancy {
     /// larger `k`.
     #[inline]
     #[must_use]
-    pub(crate) const fn is_strictly_better_than(self, other: Self) -> bool {
+    const fn is_strictly_better_than(self, other: Self) -> bool {
         match (self.is_valid(), other.is_valid()) {
             (true, false) => true,
             (false, _) => false,
@@ -176,7 +176,7 @@ fn is_posterior_strictly_better(
 
 #[inline]
 #[must_use]
-pub(crate) fn merge_cofactor_bayesian_posterior(
+fn merge_cofactor_bayesian_posterior(
     a: Option<CofactorBayesianPosterior>,
     b: Option<CofactorBayesianPosterior>,
 ) -> Option<CofactorBayesianPosterior> {
@@ -511,7 +511,7 @@ pub(crate) struct GshRedoxGuard {
 impl GshRedoxGuard {
     #[inline]
     #[must_use]
-    pub(crate) const fn should_reject_unpaired_cys_gsh(self) -> bool {
+    const fn should_reject_unpaired_cys_gsh(self) -> bool {
         matches!(self.redox_ctx, SecretoryRedoxContext::OxidizingSecretory)
             && matches!(self.occupancy, GshExperimentalOccupancy::SparseObserved)
     }
@@ -1525,7 +1525,7 @@ pub(crate) struct HoloValidationFilter<'a> {
     pub(crate) prebuilt_proj: Option<&'a AtomConstructProjection>,
 }
 
-pub(crate) fn is_biotin_sequence_corroborated(construct_residues: &[Residue]) -> bool {
+fn is_biotin_sequence_corroborated(construct_residues: &[Residue]) -> bool {
     const AVITAG: [Residue; 15] = [
         Residue::G,
         Residue::L,
@@ -1565,7 +1565,7 @@ pub(crate) fn is_biotin_sequence_corroborated(construct_residues: &[Residue]) ->
                 .any(|w| w == AVITAG))
 }
 
-pub(crate) fn is_biotin_pdom_family_label(family_label: &str) -> bool {
+fn is_biotin_pdom_family_label(family_label: &str) -> bool {
     if let Some(cf) = pvault_core::types::lookup_pfam_obligate_cofactor(family_label)
         && canonical_cofactor_chemical_group(cf.label, cf.cofactor_class)
             == Some(CanonicalCofactorGroup::Biotin)
@@ -2035,7 +2035,7 @@ pub(crate) struct CanonicalDomainSpan {
 
 impl CanonicalDomainSpan {
     #[inline]
-    pub(crate) fn from_precomputed(ctx: &PrecomputedCluster3d) -> Self {
+    fn from_precomputed(ctx: &PrecomputedCluster3d) -> Self {
         ctx.resolved_3d.span.map_or(
             Self {
                 start: 0,
@@ -2048,7 +2048,7 @@ impl CanonicalDomainSpan {
         )
     }
 
-    pub(crate) fn from_precomputed_with_projection(
+    fn from_precomputed_with_projection(
         ctx: &PrecomputedCluster3d,
         proj: &AtomConstructProjection,
     ) -> (Self, bool) {
@@ -2066,7 +2066,7 @@ impl CanonicalDomainSpan {
         (Self::from_precomputed(ctx), ctx.resolved_3d.span.is_some())
     }
 
-    pub(crate) fn from_precomputed_for_query_with_provenance(
+    fn from_precomputed_for_query_with_provenance(
         ctx: &PrecomputedCluster3d,
         construct_residues: &[Residue],
     ) -> (Self, bool) {
@@ -3530,7 +3530,7 @@ pub(crate) fn annotation_from_verified_3d_code(
 
 #[inline]
 #[must_use]
-pub(crate) fn annotation_from_verified_3d_entry(
+pub(super) fn annotation_from_verified_3d_entry(
     entry: VerifiedHoloCofactor,
 ) -> Option<crate::dto::CofactorAnnotationDto> {
     let cofactor_class = entry.code.classify_cofactor()?;
@@ -3550,7 +3550,7 @@ pub(crate) fn annotation_from_verified_3d_entry(
 
 #[inline]
 #[must_use]
-pub(crate) fn annotation_from_cofactor_hint(
+pub(super) fn annotation_from_cofactor_hint(
     hint: &str,
     provenance: crate::dto::CofactorProvenance,
 ) -> crate::dto::CofactorAnnotationDto {

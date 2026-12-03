@@ -15,27 +15,27 @@ use pvault_query::service::discovery::PrecomputedCluster3d;
 /// Half-width (`±5 aa`, up to 10 flanking positions excluding central Cys) of the local-register
 /// confidence window gating 3D disulfide calls on non-identity templates (`Chothia & Lesk 1986`,
 /// `Sánchez & Šali 1998`, `Fiser et al. 2000`).
-pub(crate) const DISULFIDE_LOCAL_REGISTER_HALF_WINDOW: usize = 5;
+const DISULFIDE_LOCAL_REGISTER_HALF_WINDOW: usize = 5;
 /// Minimum flanking positions inside `[eff_lo..=eff_hi]` (excluding central Cys and crystallographic
 /// `PolymerGapRun` missing-density residues) required to evaluate local-register sequence identity.
-pub(crate) const DISULFIDE_LOCAL_REGISTER_MIN_FLANK_LEN: usize = 2;
+const DISULFIDE_LOCAL_REGISTER_MIN_FLANK_LEN: usize = 2;
 /// Minimum local flanking sequence identity (`40%`, exact integer cross-multiplication) around each
 /// paired Cys required to assert a 3D disulfide bridge on a non-identity template.
-pub(crate) const DISULFIDE_LOCAL_REGISTER_MIN_IDENTITY_PCT: usize = 40;
+const DISULFIDE_LOCAL_REGISTER_MIN_IDENTITY_PCT: usize = 40;
 
 /// Minimum mapped construct residues (`30 aa`) required for general/modeled 3D surface auditing
 /// (`INV-AUDIT-HEADER-3D-HOMOLOGY-1`).
-pub(crate) const MIN_SURFACE_3D_MAPPED_RESIDUES: usize = 30;
+const MIN_SURFACE_3D_MAPPED_RESIDUES: usize = 30;
 /// Lowered mapped-residue floor (`15 aa`) strictly for high-identity (`>= 80%`), high-coverage
 /// (`>= 90%`) experimental PDB structures (e.g., 21-aa mature Insulin A-chain on PDB `1BEN`,
 /// `INV-W1C-5`).
-pub(crate) const MIN_EXPERIMENTAL_HIGH_ID_SURFACE_3D_MAPPED_RESIDUES: usize = 15;
+const MIN_EXPERIMENTAL_HIGH_ID_SURFACE_3D_MAPPED_RESIDUES: usize = 15;
 /// Minimum projected 1D identity (`>= 80%`) for short (`15..30 aa`) experimental PDB 3D surface
 /// projection (`INV-W1C-5`).
-pub(crate) const MIN_EXPERIMENTAL_SHORT_SURFACE_3D_IDENTITY_PCT: usize = 80;
+const MIN_EXPERIMENTAL_SHORT_SURFACE_3D_IDENTITY_PCT: usize = 80;
 /// Minimum projected query coverage (`>= 90%`) for short (`15..30 aa`) experimental PDB 3D surface
 /// projection (`INV-W1C-5`).
-pub(crate) const MIN_EXPERIMENTAL_SHORT_SURFACE_3D_COVERAGE_PCT: usize = 90;
+const MIN_EXPERIMENTAL_SHORT_SURFACE_3D_COVERAGE_PCT: usize = 90;
 
 /// Single-pass construct-frame alignment identity and coverage statistics projected from a 3D
 /// template onto a query construct (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-3D-DUAL-TRACK-DISORDER-2`).
@@ -1091,7 +1091,7 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
     priors
 }
 
-pub(crate) fn map_construct_to_centroid_columns(
+fn map_construct_to_centroid_columns(
     construct_residues: &[Residue],
     centroid_residues: &[Residue],
 ) -> Vec<Option<usize>> {

@@ -655,7 +655,7 @@ pub(crate) enum DiagnosticAction {
 impl DiagnosticAction {
     /// Serializes this typed action into the canonical wire `(action_kind, action_payload)` pair.
     #[must_use]
-    pub(crate) fn into_wire_parts(self) -> (DiagnosticActionKind, String) {
+    fn into_wire_parts(self) -> (DiagnosticActionKind, String) {
         match self {
             Self::StripSignal(span) => (
                 DiagnosticActionKind::StripSignal,
@@ -683,7 +683,7 @@ impl DiagnosticAction {
 
     /// Parses a wire `(action_kind, action_payload)` pair back into a typed [`DiagnosticAction`].
     #[must_use]
-    pub(crate) fn parse_wire(kind: DiagnosticActionKind, payload: &str) -> Option<Self> {
+    fn parse_wire(kind: DiagnosticActionKind, payload: &str) -> Option<Self> {
         let parse_span = |raw: &str| -> Option<ConstructSpan1> {
             let (s_raw, e_raw) = raw.split_once(':')?;
             let s = s_raw.parse::<u16>().ok()?;

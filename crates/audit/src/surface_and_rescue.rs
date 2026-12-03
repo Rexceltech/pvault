@@ -567,14 +567,14 @@ impl PrecomputedChainSpineCore {
     }
 }
 
-pub(crate) struct Window3dMetalMasksAndSeq {
+struct Window3dMetalMasksAndSeq {
     pub(crate) owned_atom_seq: Option<Vec<Residue>>,
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
     pub(crate) motif_binuclear_ligand_mask: Vec<bool>,
 }
 
 /// Cohesive input bundle for [`build_window_3d_metal_masks_and_atom_seq`] (`INV-COF-SSOT-1`).
-pub(crate) struct Window3dMetalMasksInput<'a> {
+struct Window3dMetalMasksInput<'a> {
     pub(crate) p3d_ctx: &'a PrecomputedCluster3d,
     pub(crate) win_residues: &'a [Residue],
     pub(crate) proj: &'a AtomConstructProjection,
@@ -588,7 +588,7 @@ pub(crate) struct Window3dMetalMasksInput<'a> {
 /// Builds overlaid atom residues and 3D holo/apo/Hx3H metal masks directly from an already-aligned
 /// [`AtomConstructProjection`], avoiding redundant DP alignment and discarded 1D/3D crop scans on
 /// composite multi-domain chimera windows (`INV-D3-MULTIDOMAIN-3D-PROJECTION-4`, `INV-COF-SSOT-1`).
-pub(crate) fn build_window_3d_metal_masks_and_atom_seq(
+fn build_window_3d_metal_masks_and_atom_seq(
     inp: &Window3dMetalMasksInput<'_>,
 ) -> Window3dMetalMasksAndSeq {
     let seq_len_u16 = u16::try_from(inp.win_residues.len()).unwrap_or(u16::MAX);
@@ -1591,9 +1591,7 @@ pub(crate) fn detect_putative_lowres_conserved_disulfides(
 /// Deterministically selects a 1-to-1 non-overlapping set of putative conserved disulfide pairs
 /// ordered by ascending `(ca_dist_milli, cb_dist_milli, res_i_1based, res_j_1based)`, then sorts
 /// the retained pairs by `(res_i_1based, res_j_1based)` (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
-pub(crate) fn dedup_putative_lowres_conserved_disulfides(
-    pairs: &mut Vec<PutativeConservedDisulfidePair>,
-) {
+fn dedup_putative_lowres_conserved_disulfides(pairs: &mut Vec<PutativeConservedDisulfidePair>) {
     if pairs.is_empty() {
         return;
     }
@@ -1624,7 +1622,7 @@ pub(crate) fn dedup_putative_lowres_conserved_disulfides(
 /// (into `redox_out`) in a single pass (`INV-1.3`, `INV-W2A-NGLYC-OST-6`,
 /// `INV-COF-REDOX-RECONCILE-4`). Callers sort and deduplicate once in
 /// [`finalize_domain_accumulators`].
-pub(crate) fn append_untruncated_3d_cys_with_map(
+fn append_untruncated_3d_cys_with_map(
     local_residues: &[Residue],
     proj: &AtomConstructProjection,
     per_res: &[pvault_3d::ResidueSpatialHotspot],
@@ -1690,7 +1688,7 @@ impl PdomBoundsPresence {
 
     #[inline]
     #[must_use]
-    pub(crate) const fn is_present(self) -> bool {
+    const fn is_present(self) -> bool {
         matches!(self, Self::CanonicalBounds)
     }
 }
@@ -2510,7 +2508,7 @@ fn record_domain_cys_and_disulfides(
 /// `p50 = 63 aa`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum MaturePdbExemptionVerdict {
+enum MaturePdbExemptionVerdict {
     NotEligible = 1,
     ExemptPrecursorPfam = 2,
 }
@@ -2561,7 +2559,7 @@ fn experimental_pdb_polymer_len(p3d: &PrecomputedCluster3d) -> usize {
 
 /// Evaluates all 6 strict `INV-2` criteria for exempting precursor-Pfam `TruncatedPdom` on an
 /// intact, unsliced, mature proteolytically processed experimental PDB polymer chain.
-pub(crate) fn evaluate_mature_experimental_pdb_pdom_exemption<S: VaultStorage>(
+fn evaluate_mature_experimental_pdb_pdom_exemption<S: VaultStorage>(
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     p3d: &PrecomputedCluster3d,
     proj: &AtomConstructProjection,

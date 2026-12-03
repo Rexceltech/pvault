@@ -105,7 +105,7 @@ pub(crate) struct ChainDomainArchitecture<'a> {
 
 impl<'a> ChainDomainArchitecture<'a> {
     #[inline]
-    pub(super) const fn primary_cluster_id(&self) -> Option<ClusterId> {
+    const fn primary_cluster_id(&self) -> Option<ClusterId> {
         self.primary_cluster_id
     }
 
@@ -126,9 +126,7 @@ impl<'a> ChainDomainArchitecture<'a> {
 
     /// Yields 0-based half-open `[s0, e0)` annotated globular `.pdom` spans with width
     /// `>= MIN_DOMAIN_SCOPED_SPAN_AA` (`50 aa`) for `RW-12` domain-scoped fitness admission.
-    pub(super) fn annotated_globular_pdom_spans(
-        &self,
-    ) -> impl Iterator<Item = (usize, usize)> + '_ {
+    fn annotated_globular_pdom_spans(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.pre_domak_pdom.spans.iter().filter_map(|dom| {
             let s0 = usize::from(dom.span.start_1based().saturating_sub(1));
             let e0 = usize::from(dom.span.end_1based());
@@ -138,7 +136,7 @@ impl<'a> ChainDomainArchitecture<'a> {
 
     /// Returns `Some(DomainAttributionDto)` iff `seg` originates from a non-primary domain cluster
     /// (`Some(seg.hit.cluster_id) != self.primary_cluster_id`, `INV-PR4-DOMAIN-ATTR-3`).
-    pub(super) fn attribution_for_segment(
+    fn attribution_for_segment(
         &self,
         seg: &DomainCoverSegment<'_>,
     ) -> Option<DomainAttributionDto> {
@@ -186,7 +184,7 @@ impl ClusterParentMatch {
     /// Returns `Some(seq_id)` when this parent match resolved a concrete member residing inside
     /// `primary_cid` suitable for deterministic MSA row pinning (`INV-W3B-MSA-PINNED-SEQID-5`).
     #[inline]
-    pub(super) const fn pinned_seq_id_in_cluster(&self) -> Option<SeqId> {
+    const fn pinned_seq_id_in_cluster(&self) -> Option<SeqId> {
         match *self {
             Self::ExactMember {
                 seq_id,
@@ -207,7 +205,7 @@ impl ClusterParentMatch {
     /// Strictly rejects cross-cluster chimeras, synthetic tandem repeats, asymmetric short-centroid
     /// clusters, and cross-cluster fragment-guarded exact anchors (`in_cluster == false`).
     #[inline]
-    pub(super) const fn is_full_length_single_cluster_anchor(
+    const fn is_full_length_single_cluster_anchor(
         &self,
         centroid_len: usize,
         mature_len: usize,
@@ -473,7 +471,7 @@ pub(super) fn aligned_coverage_pct(aligned_cols: usize, mature_len: usize) -> f3
 /// Counts aligned mature columns and computes their 1-based inclusive expressed/eval-frame
 /// envelope strictly inside `mature_bounds` (`scored_span ⊆ mature_span`, `INV-PR4-FITNESS-SCOPE-1`),
 /// translating domain-local indices exclusively through `residue_map`.
-pub(crate) fn compute_mature_scored_span_and_count_with_map(
+fn compute_mature_scored_span_and_count_with_map(
     win_cols_opt: Option<&[Option<CentroidCol0>]>,
     residue_map: &DomainResidueMap,
     mature_bounds: (usize, usize),
@@ -535,7 +533,7 @@ pub(crate) struct FitnessScopeCandidate<'a> {
 /// Leaves [`resolve_fitness_scope`] (`INV-PR4-FITNESS-SCOPE-1`) completely unchanged for
 /// unanchored/centroid audits while guaranteeing consistent `WholeCargo` vs. `DomainScoped` vs.
 /// `None` (`AbstainedLowCoverage`) transitions for all `explicit_parent` audits.
-pub(crate) fn resolve_explicit_parent_fitness_scope(
+pub(super) fn resolve_explicit_parent_fitness_scope(
     mature_len: usize,
     parent_scored_cols: usize,
     scored_span: Option<ConstructSpan1>,
@@ -606,7 +604,7 @@ const SYNTHETIC_M1_MAX_BODY_WINDOW_AA: usize = 10;
 /// synthetic cloning initiator `Met1` aligned to an internal non-Met reference residue
 /// `ref_pos0 > 0` immediately preceding a contiguous `>= 80%`-identical WT domain body
 /// (`INV-AUDIT-SYNTHETIC-M1-EXEMPT-4`).
-pub(super) fn detect_synthetic_initiator_m1_from_projection(
+fn detect_synthetic_initiator_m1_from_projection(
     query_slice: &[Residue],
     ref_slice: &[Residue],
     proj: &FrameProjection<Construct, Construct>,
@@ -1167,7 +1165,7 @@ pub(crate) struct ParentDomainMutationPartition {
 /// Closed outcome of unifying parent-domain mutation coverage across Mode-1 (`domain_cover.rs`)
 /// and Mode-2 (`mpnn.rs`) (`INV-1`).
 #[derive(Clone, Debug)]
-pub(super) enum ParentDomainMutationScope {
+enum ParentDomainMutationScope {
     Scored {
         effective_scope: FitnessScope,
         unscored_positions: Vec<ConstructPos1>,
@@ -1296,7 +1294,7 @@ pub(crate) fn partition_parent_mutations_by_scored_span(
 /// `WholeCargo` and `DomainScoped` candidate scopes, abstaining cleanly when 100% of parent
 /// mutations fall outside `scored_span` and harmonizing `FitnessScope` + `mutated_positions`
 /// when both in-domain and out-of-domain mutations coexist (satisfying Rules 23 and 35).
-pub(super) fn finalize_parent_domain_mutation_scope(
+fn finalize_parent_domain_mutation_scope(
     inp: &ParentDomainScopeInput<'_>,
 ) -> ParentDomainMutationScope {
     let span_opt = match inp.fitness_scope {

@@ -505,7 +505,7 @@ pub(crate) fn has_post_snap_tertiary_packing(
 /// chimeric `PV3DREF1` segments and verified intact biological termini (`INV-P1-3-TERMINUS-RELATION`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum TemplateTerminusRelation {
+enum TemplateTerminusRelation {
     /// Template continues within the same canonical protein past the query terminus (genuine
     /// intra-domain truncation candidate).
     IntraDomainTruncation = 1,
@@ -2753,7 +2753,7 @@ pub(crate) fn count_post_sp_mature_cysteines(
 /// against full-length `full_topology_spans` paired with `raw_membrane_n_term_topology` so
 /// `CroppedCore` slices never invert lumenal vs. cytoplasmic parity when N-terminal TM helices
 /// are excised.
-pub(crate) fn count_secreted_lumenal_cysteines(
+fn count_secreted_lumenal_cysteines(
     mature_view: Option<MatureCargoView<'_>>,
     signal_peptide: super::biology::ResolvedSignalPeptide,
     full_topology_spans: &[TopologySpanDto],

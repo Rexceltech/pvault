@@ -3431,10 +3431,7 @@ fn atom_step_crosses_polymer_gap(
 
 /// Returns `true` iff `track` models `>= 70%` of `span` with finite $C_\alpha$ coordinates and
 /// zero internal `PolymerGapRun` transitions.
-pub(crate) fn track_models_span_70pct_ungapped(
-    track: Tm3dTemplateTrack<'_>,
-    span: ConstructSpan1,
-) -> bool {
+fn track_models_span_70pct_ungapped(track: Tm3dTemplateTrack<'_>, span: ConstructSpan1) -> bool {
     let s0 = usize::from(span.start_1based().saturating_sub(1));
     let e0 = usize::from(span.end_1based());
     let span_len = e0.saturating_sub(s0);
@@ -3701,7 +3698,7 @@ impl DualTrackMembraneSlabs3d {
 
     /// Returns the active projected `BetaOmp` slab (primary-first) when `has_omp_beta_barrel_3d`.
     #[must_use]
-    pub(crate) fn active_beta_omp_slab(&self) -> Option<&ProjectedMembraneSlab3d> {
+    fn active_beta_omp_slab(&self) -> Option<&ProjectedMembraneSlab3d> {
         if !self.has_omp_beta_barrel_3d {
             return None;
         }

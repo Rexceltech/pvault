@@ -741,7 +741,7 @@ impl MpnnCacheSlot {
 /// the exact [`MpnnConditioningProvenance`] so `SiteFusionReliability` lifts legacy `0.55×` TM
 /// attenuation under `MembraneMPNN` and `m_iface` attenuation under multi-chain Biological Assembly 1
 /// conditioning (`INV-MPNN-MEMBRANE-1`, `INV-MPNN-MULTICHAIN-ASM-1`).
-pub(crate) struct EvaluatedFitnessMpnn {
+struct EvaluatedFitnessMpnn {
     pub(crate) ddg: Arc<MpnnTiedDdgOutput>,
     pub(crate) provenance: MpnnConditioningProvenance,
 }
@@ -805,10 +805,7 @@ impl ChainMpnnCache {
 
     /// Returns cached template-invariant [`BaseIndel3dAtomGeom`] (`ca_xyz`, `u32` `chain_seg_id`,
     /// break-aware Kabsch–Sander DSSP `IndelSsClass`) for `p3d`, keyed by [`IndelGeomCacheKey`].
-    pub(crate) fn base_indel_3d_geom(
-        &mut self,
-        p3d: &PrecomputedCluster3d,
-    ) -> &[BaseIndel3dAtomGeom] {
+    fn base_indel_3d_geom(&mut self, p3d: &PrecomputedCluster3d) -> &[BaseIndel3dAtomGeom] {
         let key = IndelGeomCacheKey::from_p3d(p3d);
         if self.base_indel_geom_key != Some(key)
             || self.base_indel_3d_geom.len() != p3d.atoms0.len()
@@ -884,10 +881,7 @@ impl ChainMpnnCache {
 
     /// Returns cached `(hse_up, circular_variance, SiteStructuralConfidence, oligomer_interface)`
     /// per-atom base reliability for `p3d`, keyed by [`AtomReliabilityCacheKey`].
-    pub(crate) fn base_atom_reliability(
-        &mut self,
-        p3d: &PrecomputedCluster3d,
-    ) -> &[SiteFusionReliability] {
+    fn base_atom_reliability(&mut self, p3d: &PrecomputedCluster3d) -> &[SiteFusionReliability] {
         let key = AtomReliabilityCacheKey::from_p3d(p3d, self.p3d_reader.is_some());
         if self.base_rel_key != Some(key) || self.base_atom_reliability.len() != p3d.atoms0.len() {
             self.base_rel_key = Some(key);
@@ -963,7 +957,7 @@ impl ChainMpnnCache {
     /// any Hessa et al. (2007) TM helix mask (via idempotent `with_transmembrane()` lattice join),
     /// inverse-folding conditioning `provenance` (`MembraneMPNN` + multi-chain Biological Assembly 1), and
     /// $8.0\text{ \AA}$ `PC_i` conserved surface patch scores.
-    pub(crate) fn build_atom_reliability_for_ref(
+    fn build_atom_reliability_for_ref(
         &mut self,
         p3d: &PrecomputedCluster3d,
         ref_residues: &[Residue],
@@ -1191,7 +1185,7 @@ impl ChainMpnnCache {
     /// Fails closed to `None` when `p3d.atoms0` is empty, exceeds `MAX_MPNN_RESIDUES`, has
     /// non-finite `(n, ca, c, o)` coordinates, has an out-of-bounds `PolymerGapRun`, has
     /// mismatched `conditioning_residues.len()`, or inference returns an error.
-    pub(crate) fn get_or_eval_tied_ddg(
+    fn get_or_eval_tied_ddg(
         &mut self,
         weights: &MappedMpnnWeights,
         p3d: &PrecomputedCluster3d,
@@ -1391,7 +1385,7 @@ impl ChainMpnnCache {
     ///   installed (`INV-MPNN-MEMBRANE-1`), sharing one `PreparedBackboneFeatures` extraction.
     /// - Returns [`EvaluatedFitnessMpnn`] carrying both `ddg` (`len == p3d.atoms0.len()`) and exact
     ///   [`MpnnConditioningProvenance`] (`INV-MPNN-MULTICHAIN-ASM-1`).
-    pub(crate) fn eval_protein_mpnn(
+    fn eval_protein_mpnn(
         &mut self,
         models: Option<&MpnnModelSet>,
         p3d: &PrecomputedCluster3d,
@@ -1457,7 +1451,7 @@ pub(crate) struct PrimaryChainMpnnHandoff {
 /// Overlays `ref_residues` onto `p3d.active_3d_residues()` via `FrameProjection<Construct, ModelAtom>`,
 /// returning `(overlaid_template_residues, ref_to_atom)` where `overlaid.len() == p3d.atoms0.len()`.
 #[must_use]
-pub(crate) fn overlay_reference_onto_p3d_template(
+fn overlay_reference_onto_p3d_template(
     p3d: &PrecomputedCluster3d,
     ref_residues: &[Residue],
 ) -> Option<(Vec<Residue>, Vec<Option<usize>>)> {
@@ -1504,7 +1498,7 @@ pub(crate) fn overlay_priors_onto_p3d_template(
 
 /// Builds a `0..ref_residues.len()` -> `Option<centroid_col0>` mapping against `table.centroid_residues`.
 #[must_use]
-pub(crate) fn project_ref_to_centroid_cols(
+fn project_ref_to_centroid_cols(
     ref_residues: &[Residue],
     centroid_residues: &[Residue],
 ) -> Vec<Option<usize>> {
@@ -1527,7 +1521,7 @@ pub(crate) fn project_ref_to_centroid_cols(
 }
 
 /// Cohesive inputs for Mode 1 (`MsaPlusMpnn3d`) single-construct fitness ensembling.
-pub(crate) struct MsaPlusMpnnSingleInput<'a> {
+pub(super) struct MsaPlusMpnnSingleInput<'a> {
     pub(crate) table: &'a HoistedClusterEpistasisTable,
     pub(crate) msa_summary: &'a ConstructFitnessSummary,
     pub(crate) query_residues: &'a [Residue],
@@ -1650,7 +1644,7 @@ fn project_col_to_atom(
 
 /// Shared conditioned reference MPNN + reliability context produced by
 /// [`prepare_conditioned_ref_context`].
-pub(crate) struct PreparedConditionedRef {
+pub(super) struct PreparedConditionedRef {
     pub(crate) ref_to_atom: Vec<Option<usize>>,
     pub(crate) ref_to_col: Vec<Option<usize>>,
     pub(crate) ddg_out: Option<Arc<MpnnTiedDdgOutput>>,
@@ -1659,7 +1653,7 @@ pub(crate) struct PreparedConditionedRef {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ConditionedMpnnMode {
+pub(super) enum ConditionedMpnnMode {
     /// Require MPNN evaluation (returns `None` when `atoms0.len() > MAX_MPNN_RESIDUES` or eval fails).
     Required,
     /// Optional MPNN evaluation (degrades cleanly to geometry-only `ddg_out = None`).
@@ -1667,7 +1661,7 @@ pub(crate) enum ConditionedMpnnMode {
 }
 
 /// Shared reference-conditioning setup for Mode-1 single/batch/indel and orphan batch scoring.
-pub(crate) fn prepare_conditioned_ref_context(
+pub(super) fn prepare_conditioned_ref_context(
     p3d: &PrecomputedCluster3d,
     ref_residues: &[Residue],
     table: Option<&HoistedClusterEpistasisTable>,
@@ -1736,7 +1730,7 @@ pub(crate) fn prepare_conditioned_ref_context(
 /// Evaluates Mode 1 (`MsaPlusMpnn3d`) scale-equalized single-construct fitness conditioned on
 /// `P_overlaid` (`ref_residues`), returning `None` cleanly if `p3d` exceeds `MAX_MPNN_RESIDUES`,
 /// coverage `< 50%`, or ensemble scale abstains.
-pub(crate) fn try_apply_msa_plus_mpnn_single_fitness(
+pub(super) fn try_apply_msa_plus_mpnn_single_fitness(
     inp: &MsaPlusMpnnSingleInput<'_>,
     cache: &mut ChainMpnnCache,
 ) -> Option<ConstructFitnessSummary> {
@@ -2344,7 +2338,7 @@ pub(crate) fn prepare_indel_3d_bundle(
 /// Owned bundle backing [`pvault_core::epistasis::BatchMpnnContext`] and [`Indel3dContext`] for
 /// Mode 1 (`MsaPlusMpnn3d`) hoisted batch leaderboard and windowed DMS scoring conditioned on
 /// `Q_overlaid`.
-pub(crate) struct PreparedBatchMpnnBundle {
+pub(super) struct PreparedBatchMpnnBundle {
     pub(crate) scale: MpnnEnsembleScale,
     pub(crate) col_to_mpnn_atom: Vec<Option<usize>>,
     pub(crate) ref_to_mpnn_atom: Vec<Option<usize>>,
@@ -2385,7 +2379,7 @@ impl PreparedBatchMpnnBundle {
 
 /// Prepares scale-equalized `MsaPlusMpnn3d` batch/DMS context conditioned on `ref_residues`
 /// (`Q_overlaid`, or `table.centroid_residues` when cluster-only).
-pub(crate) fn prepare_batch_mpnn_bundle(
+pub(super) fn prepare_batch_mpnn_bundle(
     table: &HoistedClusterEpistasisTable,
     ref_residues: &[Residue],
     p3d: &PrecomputedCluster3d,

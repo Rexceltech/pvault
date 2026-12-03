@@ -167,7 +167,7 @@ const _: () = assert!(core::mem::size_of::<Option<TmSpan3dEnvironment>>() == 1);
 
 impl TmSpan3dEnvironment {
     #[inline]
-    pub(crate) const fn is_definitive(self) -> bool {
+    const fn is_definitive(self) -> bool {
         matches!(
             self,
             Self::NonSpanningLoop
@@ -664,7 +664,7 @@ impl<'a> Tm3dChainEvalCache<'a> {
     /// Returns `true` iff this cached evaluation matches `spans` in exact order, span bounds, and
     /// `peak_score` bits (used by `classify_tm_helix_domain_context`).
     #[inline]
-    pub(crate) fn matches_spans(&self, spans: &[TopologySpanDto]) -> bool {
+    fn matches_spans(&self, spans: &[TopologySpanDto]) -> bool {
         self.tm_spans.len() == spans.len()
             && self
                 .tm_spans

@@ -143,7 +143,7 @@ use std::borrow::Cow;
 
 /// Initial cluster-derived vault annotations and cofactor hints produced in Stage 1 and moved
 /// by value into Stage 2 to construct [`ResolvedClusterAnchor`] (`INV-P0-3-STAGE2-ANCHOR-SSOT-1`).
-pub(crate) struct Stage1ClusterMetadata {
+struct Stage1ClusterMetadata {
     pub(crate) annotations: ChainVaultAnnotations,
     pub(crate) raw_cofactor_hints: Vec<String>,
 }
@@ -407,7 +407,7 @@ pub(crate) struct BatchDmsMpnnInput<'a> {
 
 /// Shared SSOT boundary alignment-slip tolerance (`6 aa`) for composite distinct-gene inter-domain
 /// Furin seam resolution (`INV-5`, `AUDIT-KI-04` Part 1).
-pub(crate) const MAX_COMPOSITE_SEAM_SLIP_AA: u16 = 6;
+const MAX_COMPOSITE_SEAM_SLIP_AA: u16 = 6;
 
 /// Single-authority Stage-4 protease liability label emitted exclusively by
 /// [`screen_composite_chimera_secreted_furin_linkers`] (`INV-5`).
@@ -416,7 +416,7 @@ pub(crate) const COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL: &str =
 
 /// Exact interval-union summary of a domainless periodic synthetic tandem repeat (`INV-4`, `P2-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PeriodicTandemRepeatSpec {
+struct PeriodicTandemRepeatSpec {
     pub(crate) period_aa: u8,
     pub(crate) covered_aa: u16,
     pub(crate) coverage_pct: u8,
@@ -426,9 +426,7 @@ pub(crate) struct PeriodicTandemRepeatSpec {
 /// exact sorted interval-union coverage `>= 80%`) in $O(7 L)$ single-pass time and $O(1)$ stack
 /// space (`INV-4`, `P2-1`).
 #[must_use]
-pub(crate) fn detect_periodic_tandem_repeat(
-    residues: &[Residue],
-) -> Option<PeriodicTandemRepeatSpec> {
+fn detect_periodic_tandem_repeat(residues: &[Residue]) -> Option<PeriodicTandemRepeatSpec> {
     const MIN_REPEAT_SEQ_LEN: usize = 20;
     const MIN_PERIOD: usize = 2;
     const MAX_PERIOD: usize = 8;
@@ -846,7 +844,7 @@ pub(crate) struct DmsConstructFrame<'a> {
 /// `BatchRankingMode::ParentAnchored` via `ForcedVariantParent`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum BatchParentAnchorOrigin {
+enum BatchParentAnchorOrigin {
     #[default]
     ContextualPrimary = 0,
     ExplicitParent = 1,
@@ -4050,7 +4048,7 @@ pub(crate) fn derive_parent_folded_core_cargo_span(
 
 /// Projects a 0-based inclusive cargo-frame folded-core interval `[core_q_lo..=core_q_hi]` onto
 /// aligned 0-based inclusive centroid column bounds `(core_first_col, core_last_col)` (`RW-3`).
-pub(crate) fn project_cargo_span_to_centroid_cols(
+fn project_cargo_span_to_centroid_cols(
     batch_ref: &[Residue],
     centroid: &[Residue],
     core_cargo_span: (usize, usize),

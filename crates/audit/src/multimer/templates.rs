@@ -162,7 +162,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
 pub(crate) use pvault_core::types::parse_pdb_id_4_upper;
 
-pub(super) fn parse_experimental_pdb_id_4(raw_acc: &str, chain_id: u32) -> Option<[u8; 4]> {
+fn parse_experimental_pdb_id_4(raw_acc: &str, chain_id: u32) -> Option<[u8; 4]> {
     if raw_acc.is_empty()
         || raw_acc
             .get(..3)
@@ -507,7 +507,7 @@ pub(super) struct MonomerNoveltyHitRankKey {
     chain_id: u32,
 }
 
-pub(super) fn monomer_novelty_hit_rank_key(
+fn monomer_novelty_hit_rank_key(
     hit: &P3dStructuralSearchHitDto,
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     tax_opt: Option<&TaxPvtaxView>,
