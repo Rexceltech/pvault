@@ -2553,6 +2553,35 @@ impl VaultDepthClass {
     pub(crate) const fn is_deep(self) -> bool {
         matches!(self, Self::DeepHomologOrMetagenomic)
     }
+
+    /// Concise trailing retry clause shared across PROSS/SERp rescue skip messages
+    /// (`INV-W3B-VAULT-AWARE-HINT-4`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn deeper_vault_retry_clause(self) -> &'static str {
+        if self.is_deep() {
+            ""
+        } else {
+            "; retry against a deeper homologous vault (e.g. 'uniref30_2601')"
+        }
+    }
+
+    /// Standalone remediation sentence for shallow/missing clade batch/DMS skips
+    /// (`INV-W3B-VAULT-AWARE-HINT-4`).
+    #[must_use]
+    pub(crate) fn format_deeper_vault_retry_hint(self, vault_name: Option<&str>) -> String {
+        let vault = vault_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("active vault");
+        if self.is_deep() {
+            format!(
+                "No deeper homologs exist in '{vault}'; supply an explicit multi-sequence cluster_id if an evolutionary family is known."
+            )
+        } else {
+            "Retry against a deeper sequence vault (e.g. 'uniref30_2601') or supply an explicit multi-sequence cluster_id.".to_owned()
+        }
+    }
 }
 
 /// Closed 1-byte bitmask of uniform report-level opt-out `Skipped` diagnostics collapsed from

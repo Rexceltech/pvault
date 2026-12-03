@@ -736,10 +736,20 @@ fn collect_mapped_span_atoms(
 ///   `tm_idx`'s own intra-helix atoms (`atom_tm_owner[a_j] == NON_TM_ATOM_OWNER || == tm_idx`),
 ///   strictly excluding OTHER TM spans so `tm == 1` preserves bit-identical `>= 14.0` calibration
 ///   while multi-pass TM bundles never inflate soluble-core burial density.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "19-aa TM span atom count fits exactly in f32 mantissa"
-)]
+const TM_3D_BURIAL_CA_RADIUS_SQ: f32 = 100.0;
+/// Conservative AABB prune threshold absorbing up to 2 ULPs (~1.53e-5 at 100.0) of rounding
+/// difference between non-FMA `CaBlockAabb::min_dist_sq_to_point` and FMA `pvault_3d::math::dist_sq`
+/// so block pruning is a mathematically sound 0-ULP lower bound on `dist_sq <= 100.0`
+/// (`INV-L9-CABLOCK-EXACT-3`, matching `MPNN_CROP_AABB_PRUNE_SQ_A2`).
+const TM_3D_BURIAL_CA_AABB_PRUNE_SQ: f32 = TM_3D_BURIAL_CA_RADIUS_SQ + 1e-3;
+
+struct Tm3dBurialEnv<'a> {
+    atoms: &'a [pvault_3d::nerf::BackboneResidueAtoms],
+    gap_runs: &'a [pvault_3d::PolymerGapRun],
+    atom_tm_owner: &'a [u8],
+    ca_blocks: Option<&'a [pvault_3d::state3di::CaBlockAabb]>,
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "caller guarantees tm_idx < tm_spans.len() <= MAX_3D_TM_BURIAL_SPANS (254) < u8::MAX"
@@ -749,18 +759,14 @@ fn is_internal_tm_span_buried_in_globular_3d(
     tm_idx: usize,
     span: pvault_core::biophysics::TopologySpanDto,
     mapped_atoms: &[usize],
-    atom_tm_owner: &[u8],
-    (atoms, gap_runs): (
-        &[pvault_3d::nerf::BackboneResidueAtoms],
-        &[pvault_3d::PolymerGapRun],
-    ),
+    env: &Tm3dBurialEnv<'_>,
 ) -> bool {
     let tm_s = span.span.start_1based();
     let tm_e = span.span.end_1based();
     if span.peak_score >= 2.50
         || tm_s <= 35
         || usize::from(tm_e).saturating_add(15) >= seq_len
-        || atoms.len() < 40
+        || env.atoms.len() < 40
     {
         return false;
     }
@@ -771,17 +777,50 @@ fn is_internal_tm_span_buried_in_globular_3d(
     let self_owner = tm_idx as u8;
     let mut total_neighbors = 0usize;
     for &a_i in mapped_atoms {
-        let ca_i = atoms[a_i].ca;
-        for (a_j, atom_j) in atoms.iter().enumerate() {
-            let owner = atom_tm_owner[a_j];
-            if owner != NON_TM_ATOM_OWNER && owner != self_owner {
-                continue;
+        let ca_i = env.atoms[a_i].ca;
+        if !pvault_3d::math::is_finite_xyz(ca_i) {
+            continue;
+        }
+        if let Some(blocks) = env.ca_blocks {
+            for (b_idx, block) in blocks.iter().enumerate() {
+                if block.min_dist_sq_to_point(ca_i) > TM_3D_BURIAL_CA_AABB_PRUNE_SQ {
+                    continue;
+                }
+                let j_start = b_idx * pvault_3d::state3di::CA_BLOCK_LEN;
+                let j_end = (j_start + pvault_3d::state3di::CA_BLOCK_LEN).min(env.atoms.len());
+                for (offset, atom_j) in env.atoms[j_start..j_end].iter().enumerate() {
+                    let a_j = j_start + offset;
+                    let owner = env.atom_tm_owner[a_j];
+                    if owner != NON_TM_ATOM_OWNER && owner != self_owner {
+                        continue;
+                    }
+                    if pvault_core::types::polymer_sep_slice(
+                        env.gap_runs,
+                        a_i.min(a_j),
+                        a_i.max(a_j),
+                    ) <= 2
+                    {
+                        continue;
+                    }
+                    if dist_sq(atom_j.ca, ca_i) <= TM_3D_BURIAL_CA_RADIUS_SQ {
+                        total_neighbors += 1;
+                    }
+                }
             }
-            if pvault_core::types::polymer_sep_slice(gap_runs, a_i.min(a_j), a_i.max(a_j)) <= 2 {
-                continue;
-            }
-            if dist_sq(atom_j.ca, ca_i) <= 100.0 {
-                total_neighbors += 1;
+        } else {
+            for (a_j, atom_j) in env.atoms.iter().enumerate() {
+                let owner = env.atom_tm_owner[a_j];
+                if owner != NON_TM_ATOM_OWNER && owner != self_owner {
+                    continue;
+                }
+                if pvault_core::types::polymer_sep_slice(env.gap_runs, a_i.min(a_j), a_i.max(a_j))
+                    <= 2
+                {
+                    continue;
+                }
+                if dist_sq(atom_j.ca, ca_i) <= TM_3D_BURIAL_CA_RADIUS_SQ {
+                    total_neighbors += 1;
+                }
             }
         }
     }
@@ -829,22 +868,41 @@ pub(crate) fn build_spine_crop_with_3d_tm_guard(
     }
     let mut kept: Vec<pvault_core::biophysics::TopologySpanDto> =
         Vec::with_capacity(tm_spans.len());
+    let mut ca_blocks_cache: Option<Vec<pvault_3d::state3di::CaBlockAabb>> = None;
     for (idx, &span) in tm_spans.iter().enumerate() {
         if membrane_slabs.span_contradicted_by_beta_barrel(span.span) {
             continue;
         }
         let slab_corroborated =
             membrane_slabs.span_corroborated_by_alpha_slab(span.span, primary_track);
-        if slab_corroborated
-            || !is_internal_tm_span_buried_in_globular_3d(
-                construct_residues.len(),
-                idx,
-                span,
-                &mapped_spans[idx],
-                &atom_tm_owner,
-                atoms_and_gaps,
+        if slab_corroborated {
+            kept.push(span);
+            continue;
+        }
+        let ca_blocks = if atoms.len() >= pvault_3d::state3di::CA_BLOCK_MIN_CHAIN_LEN {
+            Some(
+                ca_blocks_cache
+                    .get_or_insert_with(|| {
+                        pvault_3d::state3di::CaBlockAabb::from_points_with(atoms, |a| a.ca)
+                    })
+                    .as_slice(),
             )
-        {
+        } else {
+            None
+        };
+        let burial_env = Tm3dBurialEnv {
+            atoms,
+            gap_runs: atoms_and_gaps.1,
+            atom_tm_owner: &atom_tm_owner,
+            ca_blocks,
+        };
+        if !is_internal_tm_span_buried_in_globular_3d(
+            construct_residues.len(),
+            idx,
+            span,
+            &mapped_spans[idx],
+            &burial_env,
+        ) {
             kept.push(span);
         }
     }
@@ -3614,6 +3672,195 @@ mod p1_3_mature_pdb_exemption_tests {
                 ConstructPos1::new(2).expect("pos2"),
                 ConstructPos1::new(4).expect("pos4"),
             ]
+        );
+    }
+
+    #[test]
+    fn tm_burial_ca_block_aabb_matches_linear_scan_large_gaps_and_nonfinite() {
+        let n = 440usize;
+        let mut atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
+            .map(|i| {
+                // Compact 3D helix-bundle / globular cloud so residues have varying 10 Å densities
+                // across 28 16-residue CaBlockAabb blocks, including exact 10.0 Å boundary pairs.
+                let angle = (i as f32) * 0.41;
+                let ring = ((i % 22) as f32) * 2.6;
+                let z = ((i / 22) as f32) * 4.2;
+                let ca = [ring * angle.cos(), ring * angle.sin(), z];
+                pvault_3d::nerf::BackboneResidueAtoms {
+                    n: [ca[0] - 1.0, ca[1], ca[2]],
+                    ca,
+                    c: [ca[0] + 1.0, ca[1], ca[2]],
+                    o: [ca[0] + 1.0, ca[1] + 1.0, ca[2]],
+                    cb: [ca[0], ca[1] + 1.5, ca[2]],
+                }
+            })
+            .collect();
+        // Inject an exact 10.0 Å neighbor pair, a NaN neighbor inside a finite block,
+        // an +inf neighbor, and a NaN query atom inside the TM span.
+        atoms[200].ca = [atoms[60].ca[0] + 10.0, atoms[60].ca[1], atoms[60].ca[2]];
+        atoms[123].ca = [f32::NAN, 0.0, 0.0];
+        atoms[255].ca = [f32::INFINITY, 1.0, 2.0];
+        atoms[65].ca = [f32::NAN, f32::NAN, 0.0];
+
+        let gap_runs = vec![pvault_3d::PolymerGapRun {
+            atom_idx: 62,
+            missing_residues: 5,
+        }];
+        let mut atom_tm_owner = vec![NON_TM_ATOM_OWNER; n];
+        for slot in &mut atom_tm_owner[55..74] {
+            *slot = 0;
+        }
+        for slot in &mut atom_tm_owner[140..160] {
+            *slot = 1;
+        }
+        let mapped: Vec<usize> = (55..74).collect();
+        let span = pvault_core::biophysics::TopologySpanDto {
+            kind: pvault_core::biophysics::TopologySpanKind::TransmembraneHelix,
+            span: ConstructSpan1::from_raw_1based(56, 74).expect("span"),
+            peak_score: 1.8,
+            provenance: None,
+            oligomer_state: None,
+            heptad_stutters: None,
+        };
+        let blocks = pvault_3d::state3di::CaBlockAabb::from_points_with(&atoms, |a| a.ca);
+
+        let linear = is_internal_tm_span_buried_in_globular_3d(
+            n,
+            0,
+            span,
+            &mapped,
+            &Tm3dBurialEnv {
+                atoms: &atoms,
+                gap_runs: &gap_runs,
+                atom_tm_owner: &atom_tm_owner,
+                ca_blocks: None,
+            },
+        );
+        let pruned = is_internal_tm_span_buried_in_globular_3d(
+            n,
+            0,
+            span,
+            &mapped,
+            &Tm3dBurialEnv {
+                atoms: &atoms,
+                gap_runs: &gap_runs,
+                atom_tm_owner: &atom_tm_owner,
+                ca_blocks: Some(&blocks),
+            },
+        );
+        assert_eq!(
+            pruned, linear,
+            "CaBlockAabb TM burial check must match brute-force scan exactly"
+        );
+    }
+
+    #[test]
+    fn tm_burial_ca_block_aabb_preserves_fma_boundary_neighbor_at_threshold() {
+        // Threshold-sensitive FMA (dist_sq) vs. non-FMA (CaBlockAabb::min_dist_sq_to_point)
+        // regression test: dropping a single 10.0 Å boundary neighbor flips the >= 14.0 verdict
+        // from true (266 / 19 == 14.0) to false (265 / 19 < 14.0).
+        let n = 440usize;
+        let mapped: Vec<usize> = (55..74).collect();
+        let span = pvault_core::biophysics::TopologySpanDto {
+            kind: pvault_core::biophysics::TopologySpanKind::TransmembraneHelix,
+            span: ConstructSpan1::from_raw_1based(56, 74).expect("span"),
+            peak_score: 1.8,
+            provenance: None,
+            oligomer_state: None,
+            heptad_stutters: None,
+        };
+        let origin = [0.0_f32, 0.0, 0.0];
+        let cluster_b = [-1000.0_f32, -1000.0, -1000.0];
+        let far = [2000.0_f32, 2000.0, 2000.0];
+        let fma_boundary = [
+            f32::from_bits(0x40b8_c075),
+            f32::from_bits(0x40b8_c089),
+            f32::from_bits(0x40b8_c09d),
+        ];
+        assert!(dist_sq(fma_boundary, origin) <= TM_3D_BURIAL_CA_RADIUS_SQ);
+        let mk = |ca: [f32; 3]| pvault_3d::nerf::BackboneResidueAtoms {
+            n: ca,
+            ca,
+            c: ca,
+            o: ca,
+            cb: ca,
+        };
+        let mut fma_atoms = vec![mk(far); n];
+        // Isolate atom 55 at origin with 13 close neighbors (atoms 0..13) + 1 FMA-boundary
+        // neighbor at atom 400 (isolated in block 25 = atoms 400..416), and give each of the
+        // other 18 span atoms (56..74) its own isolated site with 14 close neighbors (atoms
+        // 100..352). Total = 13 + 1 + 18 * 14 = 266 (266 / 19 == 14.0); without atom 400,
+        // total = 265 (265 / 19 < 14.0).
+        fma_atoms[55] = mk(origin);
+        for slot in &mut fma_atoms[0..13] {
+            *slot = mk([1.0, 0.0, 0.0]);
+        }
+        fma_atoms[400] = mk(fma_boundary);
+        let mut next_nb = 100usize;
+        for (idx, a_i) in (56..74).enumerate() {
+            let base = [-500.0 - (idx as f32) * 50.0, cluster_b[1], cluster_b[2]];
+            fma_atoms[a_i] = mk(base);
+            for _ in 0..14 {
+                fma_atoms[next_nb] = mk([base[0] + 1.0, base[1], base[2]]);
+                next_nb += 1;
+            }
+        }
+        let mut fma_owner = vec![NON_TM_ATOM_OWNER; n];
+        for slot in &mut fma_owner[55..74] {
+            *slot = 0;
+        }
+        let fma_blocks = pvault_3d::state3di::CaBlockAabb::from_points_with(&fma_atoms, |a| a.ca);
+        assert!(
+            fma_blocks[25].min_dist_sq_to_point(origin) > TM_3D_BURIAL_CA_RADIUS_SQ,
+            "block 25 non-FMA min_dist_sq_to_point must exceed 100.0 to exercise FMA prune margin"
+        );
+        let fma_linear = is_internal_tm_span_buried_in_globular_3d(
+            n,
+            0,
+            span,
+            &mapped,
+            &Tm3dBurialEnv {
+                atoms: &fma_atoms,
+                gap_runs: &[],
+                atom_tm_owner: &fma_owner,
+                ca_blocks: None,
+            },
+        );
+        let fma_pruned = is_internal_tm_span_buried_in_globular_3d(
+            n,
+            0,
+            span,
+            &mapped,
+            &Tm3dBurialEnv {
+                atoms: &fma_atoms,
+                gap_runs: &[],
+                atom_tm_owner: &fma_owner,
+                ca_blocks: Some(&fma_blocks),
+            },
+        );
+        assert!(fma_linear, "266 / 19 == 14.0 must evaluate as buried");
+        assert_eq!(
+            fma_pruned, fma_linear,
+            "FMA/non-FMA 2-ULP rounding must not flip 14.0 TM burial threshold"
+        );
+        // Removing the single FMA-boundary neighbor must flip the verdict to false (265 / 19 < 14.0).
+        fma_atoms[400] = mk(far);
+        let fma_blocks_without =
+            pvault_3d::state3di::CaBlockAabb::from_points_with(&fma_atoms, |a| a.ca);
+        assert!(
+            !is_internal_tm_span_buried_in_globular_3d(
+                n,
+                0,
+                span,
+                &mapped,
+                &Tm3dBurialEnv {
+                    atoms: &fma_atoms,
+                    gap_runs: &[],
+                    atom_tm_owner: &fma_owner,
+                    ca_blocks: Some(&fma_blocks_without),
+                },
+            ),
+            "265 / 19 < 14.0 must evaluate as non-buried, confirming 1-neighbor sensitivity"
         );
     }
 }

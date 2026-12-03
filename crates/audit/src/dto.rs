@@ -1692,9 +1692,6 @@ impl ResolvedParentChain {
     }
 }
 
-/// Default active-column budget (`2..=64`) for hoisted APC epistasis construction.
-pub const DEFAULT_MAX_ACTIVE_COLS: usize = 48;
-
 /// Closed 1-byte classifier of the primary audit target supplied at Stage 0 ingress
 /// (`INV-PR2-DEFAULTS-SSOT-1`, `INV-MPNN-WAVE2-LANE-ISOLATION-7`).
 #[repr(u8)]
@@ -1756,7 +1753,7 @@ impl ConstructAuditDefaults {
     pub const HOST: ExpressionHost = ExpressionHost::Auto;
     pub const PAIRING_STRATEGY: ParalogPairingStrategy = ParalogPairingStrategy::BestIdentity;
     pub const PASS_MODE: HomologSearchPassMode = HomologSearchPassMode::TwoPassAdaptive;
-    pub const MAX_ACTIVE_COLS: usize = DEFAULT_MAX_ACTIVE_COLS;
+    pub const MAX_ACTIVE_COLS: usize = 48;
     pub const TOP_K: usize = 16;
     pub const MCP_TOP_K: usize = 8;
     pub const INCLUDE_EPISTASIS: bool = false;

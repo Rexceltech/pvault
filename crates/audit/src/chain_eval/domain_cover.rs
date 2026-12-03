@@ -1086,6 +1086,16 @@ pub(super) fn align_query_slice_to_explicit_parent(
     .map(|(aln, _)| aln)
 }
 
+fn resolve_fitness_scope_or_abstain(
+    cand: &FitnessScopeCandidate<'_>,
+    reference: &ReferenceAnchor,
+) -> Result<FitnessScope, FitnessEvalOutcome> {
+    resolve_fitness_scope(cand).ok_or_else(|| FitnessEvalOutcome::AbstainedLowCoverage {
+        aligned_cov_pct: cand.aligned_cov_pct,
+        reference: reference.clone(),
+    })
+}
+
 /// Resolves the closed 4-surface [`FitnessScope`] governing whether mutational ΔE scoring runs as
 /// `WholeCargo`, `DomainScoped`, or abstains (`None` -> `AbstainedLowCoverage`)
 /// (`INV-PR4-FITNESS-SCOPE-1`).
@@ -2573,19 +2583,20 @@ pub(crate) fn build_multidomain_fitness_outcome(
     {
         return abstained;
     }
-    let Some(fitness_scope) = resolve_fitness_scope(&FitnessScopeCandidate {
-        aligned_cov_pct,
-        mature_aligned_cols: inp.mature_fitness_aligned_cols,
-        scored_span: inp.scored_span,
-        unaudited_segments: inp.unaudited_segments,
-        has_well_covered_annotated_domain: inp.scope_guards.has_well_covered_annotated_domain,
-        excluded_globular_domain: inp.scope_guards.excluded_globular_domain,
-        has_sub_glocal_fitness_window: inp.scope_guards.has_sub_glocal_fitness_window,
-    }) else {
-        return FitnessEvalOutcome::AbstainedLowCoverage {
+    let fitness_scope = match resolve_fitness_scope_or_abstain(
+        &FitnessScopeCandidate {
             aligned_cov_pct,
-            reference: anchor,
-        };
+            mature_aligned_cols: inp.mature_fitness_aligned_cols,
+            scored_span: inp.scored_span,
+            unaudited_segments: inp.unaudited_segments,
+            has_well_covered_annotated_domain: inp.scope_guards.has_well_covered_annotated_domain,
+            excluded_globular_domain: inp.scope_guards.excluded_globular_domain,
+            has_sub_glocal_fitness_window: inp.scope_guards.has_sub_glocal_fitness_window,
+        },
+        &anchor,
+    ) {
+        Ok(scope) => scope,
+        Err(abstained) => return abstained,
     };
     let mut summary = inp.acc_fitness.summary;
     summary.reference_accession = inp.primary_centroid_acc;
@@ -2941,19 +2952,20 @@ fn resolve_exact_member_fitness_outcome(
             reason: ShallowCladeReason::SingletonOrLowNeff,
         };
     }
-    let Some(fitness_scope) = resolve_fitness_scope(&FitnessScopeCandidate {
-        aligned_cov_pct,
-        mature_aligned_cols: inp.mature_aligned_cols,
-        scored_span: inp.scored_span,
-        unaudited_segments: inp.unaudited_segments,
-        has_well_covered_annotated_domain: inp.has_well_covered_annotated_domain,
-        excluded_globular_domain: false,
-        has_sub_glocal_fitness_window: false,
-    }) else {
-        return FitnessEvalOutcome::AbstainedLowCoverage {
+    let fitness_scope = match resolve_fitness_scope_or_abstain(
+        &FitnessScopeCandidate {
             aligned_cov_pct,
-            reference: anchor,
-        };
+            mature_aligned_cols: inp.mature_aligned_cols,
+            scored_span: inp.scored_span,
+            unaudited_segments: inp.unaudited_segments,
+            has_well_covered_annotated_domain: inp.has_well_covered_annotated_domain,
+            excluded_globular_domain: false,
+            has_sub_glocal_fitness_window: false,
+        },
+        &anchor,
+    ) {
+        Ok(scope) => scope,
+        Err(abstained) => return abstained,
     };
     let mut summary = ConstructFitnessSummary {
         mutated_positions: 0,
@@ -3256,19 +3268,20 @@ fn resolve_single_chain_fitness_outcome(
     {
         return abstained;
     }
-    let Some(fitness_scope) = resolve_fitness_scope(&FitnessScopeCandidate {
-        aligned_cov_pct,
-        mature_aligned_cols: inp.mature_aligned_cols,
-        scored_span: inp.scored_span,
-        unaudited_segments: inp.unaudited_segments,
-        has_well_covered_annotated_domain: inp.has_well_covered_annotated_domain,
-        excluded_globular_domain: false,
-        has_sub_glocal_fitness_window: false,
-    }) else {
-        return FitnessEvalOutcome::AbstainedLowCoverage {
+    let fitness_scope = match resolve_fitness_scope_or_abstain(
+        &FitnessScopeCandidate {
             aligned_cov_pct,
-            reference: pref.anchor,
-        };
+            mature_aligned_cols: inp.mature_aligned_cols,
+            scored_span: inp.scored_span,
+            unaudited_segments: inp.unaudited_segments,
+            has_well_covered_annotated_domain: inp.has_well_covered_annotated_domain,
+            excluded_globular_domain: false,
+            has_sub_glocal_fitness_window: false,
+        },
+        &pref.anchor,
+    ) {
+        Ok(scope) => scope,
+        Err(abstained) => return abstained,
     };
     evaluate_and_finalize_non_exact_single_fitness(inp, mature, pref, fitness_scope, mpnn_cache)
 }

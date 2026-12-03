@@ -44,7 +44,7 @@ use pvault_core::types::{
 use pvault_query::reader::CladeConservationProfile;
 use std::borrow::Cow;
 
-const MIN_TRIM_PER_TERMINUS_AA: u16 = 15;
+pub(crate) const MIN_TRIM_PER_TERMINUS_AA: u16 = 15;
 pub(crate) use pvault_3d::GlobularFoldAuthority;
 use pvault_3d::MIN_FOLDED_CORE_AA;
 const MIN_CLAMPED_PREDICTED_SP_LEN: u16 = 15;
@@ -3622,35 +3622,87 @@ fn track_span_has_beta_sheet_majority(track: Tm3dTemplateTrack<'_>, span: Constr
     modeled > 0 && sheet.saturating_mul(2) >= modeled
 }
 
+const MAX_STACK_SLAB_SPAN_CA: usize = 64;
+
+#[inline]
+fn collect_span_ca_into_stack(
+    track: Tm3dTemplateTrack<'_>,
+    sp: ConstructSpan1,
+    buf: &mut [[f32; 3]; MAX_STACK_SLAB_SPAN_CA],
+) -> Option<usize> {
+    let s0 = usize::from(sp.start_1based().saturating_sub(1));
+    let e0 = usize::from(sp.end_1based());
+    if e0.saturating_sub(s0) > MAX_STACK_SLAB_SPAN_CA {
+        return None;
+    }
+    let mut len = 0usize;
+    for q0 in s0..e0 {
+        if let Some(a_idx) = mapped_finite_atom(track, q0) {
+            buf[len] = track.p3d_ctx.atoms0[a_idx].ca;
+            len += 1;
+        }
+    }
+    Some(len)
+}
+
+fn span_packs_against_bundle_direct(
+    track: Tm3dTemplateTrack<'_>,
+    cand: ConstructSpan1,
+    bundle: ConstructSpan1,
+) -> bool {
+    let cs0 = usize::from(cand.start_1based().saturating_sub(1));
+    let ce0 = usize::from(cand.end_1based());
+    let bs0 = usize::from(bundle.start_1based().saturating_sub(1));
+    let be0 = usize::from(bundle.end_1based());
+    let mut contacts = 0usize;
+    for q_c in cs0..ce0 {
+        let Some(a_c) = mapped_finite_atom(track, q_c) else {
+            continue;
+        };
+        let p = track.p3d_ctx.atoms0[a_c].ca;
+        for q_b in bs0..be0 {
+            let Some(a_b) = mapped_finite_atom(track, q_b) else {
+                continue;
+            };
+            if dist_sq(p, track.p3d_ctx.atoms0[a_b].ca) <= TM_3D_BUNDLE_PACK_CUTOFF_SQ_A2 {
+                contacts += 1;
+                if contacts >= TM_3D_BUNDLE_PACK_MIN_CONTACTS {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn span_packs_against_track_spans(
     track: Tm3dTemplateTrack<'_>,
     cand: ConstructSpan1,
     bundle_spans: &[ProjectedSlabSpan],
 ) -> bool {
-    let collect_ca = |sp: ConstructSpan1| -> Vec<[f32; 3]> {
-        let s0 = usize::from(sp.start_1based().saturating_sub(1));
-        let e0 = usize::from(sp.end_1based());
-        (s0..e0)
-            .filter_map(|q0| mapped_finite_atom(track, q0))
-            .map(|a_idx| track.p3d_ctx.atoms0[a_idx].ca)
-            .collect()
-    };
-    let cand_ca = collect_ca(cand);
-    if cand_ca.is_empty() {
+    let mut cand_buf = [[0.0f32; 3]; MAX_STACK_SLAB_SPAN_CA];
+    let cand_len = collect_span_ca_into_stack(track, cand, &mut cand_buf);
+    if cand_len == Some(0) {
         return false;
     }
+    let mut bundle_buf = [[0.0f32; 3]; MAX_STACK_SLAB_SPAN_CA];
     for b in bundle_spans {
-        let b_ca = collect_ca(b.span);
-        let mut contacts = 0usize;
-        for &p in &cand_ca {
-            for &q in &b_ca {
-                if dist_sq(p, q) <= TM_3D_BUNDLE_PACK_CUTOFF_SQ_A2 {
-                    contacts += 1;
-                    if contacts >= TM_3D_BUNDLE_PACK_MIN_CONTACTS {
-                        return true;
+        if let Some(c_len) = cand_len
+            && let Some(b_len) = collect_span_ca_into_stack(track, b.span, &mut bundle_buf)
+        {
+            let mut contacts = 0usize;
+            for &p in &cand_buf[..c_len] {
+                for &q in &bundle_buf[..b_len] {
+                    if dist_sq(p, q) <= TM_3D_BUNDLE_PACK_CUTOFF_SQ_A2 {
+                        contacts += 1;
+                        if contacts >= TM_3D_BUNDLE_PACK_MIN_CONTACTS {
+                            return true;
+                        }
                     }
                 }
             }
+        } else if span_packs_against_bundle_direct(track, cand, b.span) {
+            return true;
         }
     }
     false
@@ -4509,6 +4561,62 @@ mod fold_authority_tests {
         assert!(
             !flags_unann[70].has(Residue3dFlags::STRUCTURED_3D),
             "Unannotated modeled run without long-range Cα contact must NOT set STRUCTURED_3D"
+        );
+    }
+
+    #[test]
+    fn span_packs_against_track_spans_handles_per_helix_isolation_and_over_64aa_fallback() {
+        let n = 160usize;
+        let seq = vec![Residue::L; n];
+        let mut atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
+            .map(|i| {
+                // Place all atoms far from the origin and far from each other by default.
+                let ca = [((i + 1) as f32) * 20.0 + 100.0, 0.0, 0.0];
+                pvault_3d::nerf::BackboneResidueAtoms {
+                    n: [ca[0] - 1.0, 0.0, 0.0],
+                    ca,
+                    c: [ca[0] + 1.0, 0.0, 0.0],
+                    o: [ca[0] + 1.0, 1.0, 0.0],
+                    cb: [ca[0], 1.5, 0.0],
+                }
+            })
+            .collect();
+        // Candidate span 1..=70 (> 64 aa -> triggers direct zero-alloc fallback).
+        // Put atom 68 (index 67, beyond the 64-element stack cap) near two distant bundle helices:
+        // bundle1 (80..=95): only 2 contacts (below TM_3D_BUNDLE_PACK_MIN_CONTACTS = 3),
+        // bundle2 (100..=115): only 2 contacts -> must NOT sum to 4 across distinct helices!
+        atoms[67].ca = [0.0, 0.0, 0.0];
+        atoms[80].ca = [5.0, 0.0, 0.0];
+        atoms[81].ca = [6.0, 0.0, 0.0];
+        atoms[100].ca = [0.0, 5.0, 0.0];
+        atoms[101].ca = [0.0, 6.0, 0.0];
+        let p3d = crate::tests::fixtures::build_synthetic_precomputed_3d(&seq, atoms.clone(), None);
+        let proj = AtomConstructProjection::identity(n);
+        let track = Tm3dTemplateTrack {
+            p3d_ctx: &p3d,
+            proj: &proj,
+        };
+        let mk_slab = |s: u16, e: u16| ProjectedSlabSpan {
+            span: ConstructSpan1::from_raw_1based(s, e).expect("span"),
+            tilt_deg: 15.0,
+            has_internal_polymer_gap: false,
+        };
+        let cand_long = ConstructSpan1::from_raw_1based(1, 70).expect("cand_long");
+        let bundles = [mk_slab(81, 95), mk_slab(101, 115)];
+        assert!(
+            !span_packs_against_track_spans(track, cand_long, &bundles),
+            "2 + 2 contacts split across two helices must NOT sum across bundle spans"
+        );
+        // Adding a 3rd contact in bundle2 at atom 67 (index 67 > 64) must pack with zero truncation!
+        atoms[102].ca = [0.0, 0.0, 5.0];
+        let p3d_pack = crate::tests::fixtures::build_synthetic_precomputed_3d(&seq, atoms, None);
+        let track_pack = Tm3dTemplateTrack {
+            p3d_ctx: &p3d_pack,
+            proj: &proj,
+        };
+        assert!(
+            span_packs_against_track_spans(track_pack, cand_long, &bundles),
+            ">64 aa span must pack via direct zero-alloc fallback without truncating residue 68"
         );
     }
 }

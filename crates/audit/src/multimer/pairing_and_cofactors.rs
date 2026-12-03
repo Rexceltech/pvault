@@ -10,10 +10,7 @@ use pvault_query::colabfold::{
 };
 use pvault_storage::backend::VaultStorage;
 
-/// Minimum per-subunit 1D sequence identity (`>= 80%`) required for an experimental PDB
-/// co-complex assembly to bridge conflicting macro-compartments (aligned bit-for-bit with
-/// `coherence.rs` Rule 2).
-const VERIFIED_COCOMPLEX_MIN_PCT_ID: u8 = 80;
+use crate::coherence::VERIFIED_COCOMPLEX_MIN_PCT_ID;
 
 /// Minimum per-subunit 1D sequence identity (`>= 50%`) required for an experimental PDB
 /// co-complex assembly covering ALL unique valid subunits to bypass the `P1-9` deep-family

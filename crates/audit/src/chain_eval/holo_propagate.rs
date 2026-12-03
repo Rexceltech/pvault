@@ -40,6 +40,11 @@ const FES_HOMOLOG_MIN_PCT_ID: u8 = 50;
 const FES_HOMOLOG_MIN_COV_QUERY: u8 = 80;
 const COMPACT_METAL_SHELL_CB_MAX_SQ: f32 = 10.50 * 10.50;
 const ALKALINE_BURIAL_CA_RADIUS_SQ: f32 = 10.0 * 10.0;
+/// Conservative AABB prune threshold absorbing up to 2 ULPs (~1.53e-5 at 100.0) of rounding
+/// difference between non-FMA `CaBlockAabb::min_dist_sq_to_point` and FMA `pvault_3d::math::dist_sq`
+/// so block pruning is a mathematically sound 0-ULP lower bound on `dist_sq <= 100.0`
+/// (`INV-L9-CABLOCK-EXACT-3`, matching `MPNN_CROP_AABB_PRUNE_SQ_A2`).
+const ALKALINE_BURIAL_CA_AABB_PRUNE_SQ: f32 = ALKALINE_BURIAL_CA_RADIUS_SQ + 1e-3;
 const CRYSTALLOGRAPHIC_BUFFER_SUGAR_CCD_CODES: [CofactorCode; 2] = [
     CofactorCode::from_ascii_const(b"FRU"),
     CofactorCode::from_ascii_const(b"TRE"),
@@ -889,6 +894,23 @@ struct SiteEvalEnv<'a> {
     proj: &'a AtomConstructProjection,
     is_propagated_template: bool,
     gsh_guard: GshRedoxGuard,
+    ca_blocks: std::cell::OnceCell<Vec<pvault_3d::state3di::CaBlockAabb>>,
+}
+
+impl SiteEvalEnv<'_> {
+    #[inline]
+    fn ca_blocks_if_large(&self) -> Option<&[pvault_3d::state3di::CaBlockAabb]> {
+        if self.atoms0.len() < pvault_3d::state3di::CA_BLOCK_MIN_CHAIN_LEN {
+            return None;
+        }
+        Some(
+            self.ca_blocks
+                .get_or_init(|| {
+                    pvault_3d::state3di::CaBlockAabb::from_points_with(self.atoms0, |a| a.ca)
+                })
+                .as_slice(),
+        )
+    }
 }
 
 fn has_compact_3donor_shell(
@@ -917,12 +939,12 @@ fn has_compact_3donor_shell(
 
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     reason = "neighbor totals <= 65535^2 fit losslessly in f64; mean in [0.0, 65535.0] fits in f32"
 )]
 fn compute_alkaline_mean_ca_neighbors_10a(
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
     donors: &[usize],
+    ca_blocks: Option<&[pvault_3d::state3di::CaBlockAabb]>,
 ) -> f32 {
     if donors.is_empty() || atoms0.is_empty() {
         return 0.0;
@@ -935,16 +957,37 @@ fn compute_alkaline_mean_ca_neighbors_10a(
         if !pvault_3d::math::is_finite_xyz(anchor.ca) {
             return 0.0;
         }
-        let local = atoms0
-            .iter()
-            .enumerate()
-            .filter(|&(j, o)| {
-                a_idx.abs_diff(j) > 1 && {
-                    let sq = dist_sq(anchor.ca, o.ca);
-                    sq.is_finite() && sq <= ALKALINE_BURIAL_CA_RADIUS_SQ
+        let local = if let Some(blocks) = ca_blocks {
+            let mut n_local = 0u64;
+            for (b_idx, block) in blocks.iter().enumerate() {
+                if block.min_dist_sq_to_point(anchor.ca) > ALKALINE_BURIAL_CA_AABB_PRUNE_SQ {
+                    continue;
                 }
-            })
-            .count() as u64;
+                let j_start = b_idx * pvault_3d::state3di::CA_BLOCK_LEN;
+                let j_end = (j_start + pvault_3d::state3di::CA_BLOCK_LEN).min(atoms0.len());
+                for (offset, o) in atoms0[j_start..j_end].iter().enumerate() {
+                    let j = j_start + offset;
+                    if a_idx.abs_diff(j) > 1 {
+                        let sq = dist_sq(anchor.ca, o.ca);
+                        if sq.is_finite() && sq <= ALKALINE_BURIAL_CA_RADIUS_SQ {
+                            n_local += 1;
+                        }
+                    }
+                }
+            }
+            n_local
+        } else {
+            atoms0
+                .iter()
+                .enumerate()
+                .filter(|&(j, o)| {
+                    a_idx.abs_diff(j) > 1 && {
+                        let sq = dist_sq(anchor.ca, o.ca);
+                        sq.is_finite() && sq <= ALKALINE_BURIAL_CA_RADIUS_SQ
+                    }
+                })
+                .count() as u64
+        };
         total += local;
         counted = counted.saturating_add(1);
     }
@@ -1120,8 +1163,11 @@ fn compute_site_stats(
         .with_manganese(has_compact_3donor_shell(env.atoms0, &donor_idx.mn))
         .with_alkaline_earth(has_compact_3donor_shell(env.atoms0, &donor_idx.alk));
     if need_alkaline_burial {
-        ms.alkaline_mean_ca_neighbors_10a =
-            compute_alkaline_mean_ca_neighbors_10a(env.atoms0, &donor_idx.alk);
+        ms.alkaline_mean_ca_neighbors_10a = compute_alkaline_mean_ca_neighbors_10a(
+            env.atoms0,
+            &donor_idx.alk,
+            env.ca_blocks_if_large(),
+        );
     }
     let binding_span = mapped_q
         .iter()
@@ -1200,6 +1246,72 @@ struct AcceptedSite {
     mapped_count: usize,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct AcceptedSiteMeta {
+    grade: ApoDonorShellGeometryGrade,
+    is_prosthetic_metal: bool,
+    is_direct_fes_3cys: bool,
+    co_assisted_only: bool,
+}
+
+impl AcceptedSiteMeta {
+    const NON_METAL: Self = Self {
+        grade: ApoDonorShellGeometryGrade::Unavailable,
+        is_prosthetic_metal: false,
+        is_direct_fes_3cys: false,
+        co_assisted_only: false,
+    };
+    const DIRECT_FES_3CYS: Self = Self {
+        grade: ApoDonorShellGeometryGrade::CanonicalVetted,
+        is_prosthetic_metal: true,
+        is_direct_fes_3cys: true,
+        co_assisted_only: false,
+    };
+    const MOLYBDOPTERIN_MO: Self = Self {
+        grade: ApoDonorShellGeometryGrade::Unavailable,
+        is_prosthetic_metal: true,
+        is_direct_fes_3cys: false,
+        co_assisted_only: true,
+    };
+}
+
+impl AcceptedSite {
+    #[inline]
+    const fn from_stats(
+        site_idx: usize,
+        code: CofactorCode,
+        st: &SiteResidueStats,
+        meta: AcceptedSiteMeta,
+    ) -> Self {
+        Self {
+            site_idx,
+            code,
+            binding_span: st.binding_span,
+            grade: meta.grade,
+            is_prosthetic_metal: meta.is_prosthetic_metal,
+            is_direct_fes_3cys: meta.is_direct_fes_3cys,
+            co_assisted_only: meta.co_assisted_only,
+            exact_matches: st.exact_query_matches,
+            mapped_count: st.mapped_count,
+        }
+    }
+
+    #[inline]
+    const fn empty_identity_organic(site_idx: usize, code: CofactorCode) -> Self {
+        Self {
+            site_idx,
+            code,
+            binding_span: None,
+            grade: ApoDonorShellGeometryGrade::Unavailable,
+            is_prosthetic_metal: false,
+            is_direct_fes_3cys: false,
+            co_assisted_only: false,
+            exact_matches: 0,
+            mapped_count: 0,
+        }
+    }
+}
+
 #[inline]
 const fn grade_from_verdict(v: pvault_3d::MetalCoordinationVerdict) -> ApoDonorShellGeometryGrade {
     use pvault_3d::MetalCoordinationVerdict as V;
@@ -1244,17 +1356,7 @@ fn evaluate_organic_sites(
                 && !env.is_propagated_template
                 && env.proj.is_identity
             {
-                accepted.push(AcceptedSite {
-                    site_idx: idx,
-                    code: site.code,
-                    binding_span: None,
-                    grade: ApoDonorShellGeometryGrade::Unavailable,
-                    is_prosthetic_metal: false,
-                    is_direct_fes_3cys: false,
-                    co_assisted_only: false,
-                    exact_matches: 0,
-                    mapped_count: 0,
-                });
+                accepted.push(AcceptedSite::empty_identity_organic(idx, site.code));
             }
             continue;
         }
@@ -1266,17 +1368,12 @@ fn evaluate_organic_sites(
         if st.passes_organic() && gtp_ok && gsh_ok {
             validated_organic_indices.push(idx);
             if emit {
-                accepted.push(AcceptedSite {
-                    site_idx: idx,
-                    code: site.code,
-                    binding_span: st.binding_span,
-                    grade: ApoDonorShellGeometryGrade::Unavailable,
-                    is_prosthetic_metal: false,
-                    is_direct_fes_3cys: false,
-                    co_assisted_only: false,
-                    exact_matches: st.exact_query_matches,
-                    mapped_count: st.mapped_count,
-                });
+                accepted.push(AcceptedSite::from_stats(
+                    idx,
+                    site.code,
+                    &st,
+                    AcceptedSiteMeta::NON_METAL,
+                ));
             }
         }
     }
@@ -1318,17 +1415,12 @@ fn evaluate_metal_and_heme_sites(
                 if st.template_non_disulfide_cys >= 3
                     && st.query_conserved_non_disulfide_cys >= req_cys
                 {
-                    accepted.push(AcceptedSite {
-                        site_idx: idx,
-                        code: site.code,
-                        binding_span: st.binding_span,
-                        grade: ApoDonorShellGeometryGrade::CanonicalVetted,
-                        is_prosthetic_metal: true,
-                        is_direct_fes_3cys: true,
-                        co_assisted_only: false,
-                        exact_matches: st.exact_query_matches,
-                        mapped_count: st.mapped_count,
-                    });
+                    accepted.push(AcceptedSite::from_stats(
+                        idx,
+                        site.code,
+                        &st,
+                        AcceptedSiteMeta::DIRECT_FES_3CYS,
+                    ));
                 }
                 continue;
             }
@@ -1346,33 +1438,28 @@ fn evaluate_metal_and_heme_sites(
                     pvault_3d::ClusterOrganicSupport::Absent,
                 )
                 .is_accepted();
-                accepted.push(AcceptedSite {
-                    site_idx: idx,
-                    code: site.code,
-                    binding_span: st.binding_span,
-                    grade: grade_from_verdict(verdict),
-                    is_prosthetic_metal: is_prosthetic,
-                    is_direct_fes_3cys: false,
-                    co_assisted_only: val_dec == MetalValenceDecision::CoAssistedHeavyAtom
-                        || !standalone_ok,
-                    exact_matches: st.exact_query_matches,
-                    mapped_count: st.mapped_count,
-                });
+                accepted.push(AcceptedSite::from_stats(
+                    idx,
+                    site.code,
+                    &st,
+                    AcceptedSiteMeta {
+                        grade: grade_from_verdict(verdict),
+                        is_prosthetic_metal: is_prosthetic,
+                        is_direct_fes_3cys: false,
+                        co_assisted_only: val_dec == MetalValenceDecision::CoAssistedHeavyAtom
+                            || !standalone_ok,
+                    },
+                ));
             }
         } else if site.code.is_porphyrin_heme() {
             let st = compute_site_stats(&site.atoms, env, false);
             if st.passes_heme() {
-                accepted.push(AcceptedSite {
-                    site_idx: idx,
-                    code: site.code,
-                    binding_span: st.binding_span,
-                    grade: ApoDonorShellGeometryGrade::Unavailable,
-                    is_prosthetic_metal: false,
-                    is_direct_fes_3cys: false,
-                    co_assisted_only: false,
-                    exact_matches: st.exact_query_matches,
-                    mapped_count: st.mapped_count,
-                });
+                accepted.push(AcceptedSite::from_stats(
+                    idx,
+                    site.code,
+                    &st,
+                    AcceptedSiteMeta::NON_METAL,
+                ));
             }
         }
     }
@@ -1403,17 +1490,12 @@ fn evaluate_colocalized_molybdopterin_mo_sites(
             && st.passes_coverage()
             && st.exact_query_matches.saturating_mul(10) >= st.mapped_count.saturating_mul(7)
         {
-            accepted.push(AcceptedSite {
-                site_idx: idx,
-                code: site.code,
-                binding_span: st.binding_span,
-                grade: ApoDonorShellGeometryGrade::Unavailable,
-                is_prosthetic_metal: true,
-                is_direct_fes_3cys: false,
-                co_assisted_only: true,
-                exact_matches: st.exact_query_matches,
-                mapped_count: st.mapped_count,
-            });
+            accepted.push(AcceptedSite::from_stats(
+                idx,
+                site.code,
+                &st,
+                AcceptedSiteMeta::MOLYBDOPTERIN_MO,
+            ));
         }
     }
 }
@@ -1710,6 +1792,7 @@ fn validate_holo_chain_cofactors_filtered(
         proj,
         is_propagated_template,
         gsh_guard: filter.gsh_guard,
+        ca_blocks: std::cell::OnceCell::new(),
     };
     let (mut accepted, validated_organic_indices) = evaluate_resolved_sites(&sites, &env);
     if accepted.is_empty() {
@@ -3325,7 +3408,7 @@ pub(crate) fn canonical_cofactor_chemical_group(
         .find_map(|&(needles, g)| needles.iter().any(|n| low.contains(n)).then_some(g))
 }
 
-fn merge_chain_ids_sorted(dst: &mut Vec<u32>, src: &[u32]) {
+pub(crate) fn extend_unique_sorted_chain_ids(dst: &mut Vec<u32>, src: &[u32]) {
     if !src.is_empty() {
         dst.extend(src.iter().copied().filter(|&id| id > 0));
         dst.sort_unstable();
@@ -3337,7 +3420,7 @@ fn merge_cofactor_metadata(
     dst: &mut crate::dto::CofactorAnnotationDto,
     src: &crate::dto::CofactorAnnotationDto,
 ) {
-    merge_chain_ids_sorted(&mut dst.chain_ids, &src.chain_ids);
+    extend_unique_sorted_chain_ids(&mut dst.chain_ids, &src.chain_ids);
     dst.bayesian_posterior =
         merge_cofactor_bayesian_posterior(dst.bayesian_posterior, src.bayesian_posterior);
     dst.pdb_holo_occupancy =
@@ -3369,7 +3452,7 @@ impl AbsorbedCofactorMeta {
     }
 
     fn apply_into(self, dst: &mut crate::dto::CofactorAnnotationDto) {
-        merge_chain_ids_sorted(&mut dst.chain_ids, &self.chain_ids);
+        extend_unique_sorted_chain_ids(&mut dst.chain_ids, &self.chain_ids);
         dst.bayesian_posterior =
             merge_cofactor_bayesian_posterior(dst.bayesian_posterior, self.bayesian_posterior);
         dst.pdb_holo_occupancy =
@@ -3623,6 +3706,7 @@ mod tier1_molybdopterin_tests {
             proj: &proj,
             is_propagated_template: false,
             gsh_guard: GshRedoxGuard::default(),
+            ca_blocks: std::cell::OnceCell::new(),
         };
 
         let make_pgd_site = || ResolvedLigandSite {
@@ -3718,5 +3802,94 @@ mod tier1_molybdopterin_tests {
         check(mg, zero, true, false, false);
         check(mg, weak_1, true, true, true);
         check(mg, weak_1, false, false, true);
+    }
+
+    #[test]
+    fn alkaline_ca_neighbors_10a_block_aabb_matches_linear_scan_large_and_nonfinite() {
+        let n = 450usize;
+        let mut atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
+            .map(|i| {
+                let angle = (i as f32) * 0.37;
+                let r = ((i % 19) as f32) * 2.4;
+                let z = ((i / 19) as f32) * 3.9;
+                let ca = [r * angle.cos(), r * angle.sin(), z];
+                pvault_3d::nerf::BackboneResidueAtoms {
+                    n: [ca[0] - 1.0, ca[1], ca[2]],
+                    ca,
+                    c: [ca[0] + 1.0, ca[1], ca[2]],
+                    o: [ca[0] + 1.0, ca[1] + 1.0, ca[2]],
+                    cb: [ca[0], ca[1] + 1.5, ca[2]],
+                }
+            })
+            .collect();
+        // Exact 10.0 Å boundary neighbor plus NaN/Inf atoms inside populated blocks.
+        atoms0[300].ca = [atoms0[40].ca[0] + 10.0, atoms0[40].ca[1], atoms0[40].ca[2]];
+        atoms0[45].ca = [f32::NAN, 1.0, 2.0];
+        atoms0[180].ca = [f32::NEG_INFINITY, 0.0, 0.0];
+        let blocks = pvault_3d::state3di::CaBlockAabb::from_points_with(&atoms0, |a| a.ca);
+
+        let donors = [40usize, 120, 240, 399];
+        let linear = compute_alkaline_mean_ca_neighbors_10a(&atoms0, &donors, None);
+        let pruned = compute_alkaline_mean_ca_neighbors_10a(&atoms0, &donors, Some(&blocks));
+        assert_eq!(
+            pruned.to_bits(),
+            linear.to_bits(),
+            "0-ULP CaBlockAabb parity failed: pruned={pruned} linear={linear}"
+        );
+        assert!(pruned > 0.0);
+
+        // Non-finite donor anchor must return exact 0.0 in both modes.
+        let nonfinite_donors = [40usize, 45];
+        assert_eq!(
+            compute_alkaline_mean_ca_neighbors_10a(&atoms0, &nonfinite_donors, Some(&blocks))
+                .to_bits(),
+            0.0f32.to_bits()
+        );
+        assert_eq!(
+            compute_alkaline_mean_ca_neighbors_10a(&atoms0, &nonfinite_donors, None).to_bits(),
+            0.0f32.to_bits()
+        );
+
+        // Regression test for FMA (dist_sq) vs. non-FMA (CaBlockAabb::min_dist_sq_to_point)
+        // 2-ULP rounding divergence right on the 100.0 Å² boundary:
+        //   dist_sq(b, origin) == 100.0 (0x42c8_0000), while non-FMA block distance == 100.000015 (0x42c8_0002).
+        let origin = [0.0_f32, 0.0, 0.0];
+        let fma_boundary = [
+            f32::from_bits(0x40b8_c075),
+            f32::from_bits(0x40b8_c089),
+            f32::from_bits(0x40b8_c09d),
+        ];
+        assert!(
+            dist_sq(fma_boundary, origin) <= ALKALINE_BURIAL_CA_RADIUS_SQ,
+            "FMA dist_sq must accept exact 100.0 boundary counterexample"
+        );
+        let far = [1000.0_f32, 1000.0, 1000.0];
+        let mut fma_atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
+            .map(|_| pvault_3d::nerf::BackboneResidueAtoms {
+                n: far,
+                ca: far,
+                c: far,
+                o: far,
+                cb: far,
+            })
+            .collect();
+        fma_atoms[40].ca = origin;
+        // Isolate the FMA boundary point in its own 16-atom block (block 25 = atoms 400..416)
+        // with all other block atoms >= fma_boundary so block.min == fma_boundary.
+        fma_atoms[400].ca = fma_boundary;
+        let fma_blocks = pvault_3d::state3di::CaBlockAabb::from_points_with(&fma_atoms, |a| a.ca);
+        assert!(
+            fma_blocks[25].min_dist_sq_to_point(origin) > ALKALINE_BURIAL_CA_RADIUS_SQ,
+            "block 25 non-FMA min_dist_sq_to_point must exceed 100.0 to exercise FMA prune margin"
+        );
+        let fma_linear = compute_alkaline_mean_ca_neighbors_10a(&fma_atoms, &[40], None);
+        let fma_pruned =
+            compute_alkaline_mean_ca_neighbors_10a(&fma_atoms, &[40], Some(&fma_blocks));
+        assert_eq!(fma_linear.to_bits(), 1.0_f32.to_bits());
+        assert_eq!(
+            fma_pruned.to_bits(),
+            fma_linear.to_bits(),
+            "FMA/non-FMA 2-ULP rounding must never falsely prune a 10.0 Å boundary neighbor"
+        );
     }
 }

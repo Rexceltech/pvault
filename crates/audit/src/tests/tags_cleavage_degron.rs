@@ -147,6 +147,7 @@ fn make_monomer_audit_input<'a>(
         chain,
         search_cargo_residues: &chain.residues,
         builtin_fusion: None,
+        conserved_cterm_epea_cache: None,
         cluster_hits: &[],
         exact_member_anchor: None,
         pass1_reuse_provenance: crate::search_seed::Stage1Pass1ReuseProvenance::Ineligible,
@@ -1838,6 +1839,13 @@ fn wave1a_req4_conserved_cterm_ctag_guard_syua_wt_a53t_vs_engineered_gfp_epea() 
     assert!(
         !has_ctag(&audit_fasta(&svc_ext, &syua_a53t)),
         "majority EPEA suppresses C-tag"
+    );
+    // N-terminally His6-TEV tagged SYUA-A53T exercises the Stage-1 n_s0 > 0 cache-bypass path
+    // and must still suppress native C-terminal EPEA identically in Stage 4 (`INV-L9-EPEA-CACHE-1`).
+    let tagged_syua_a53t = format!("MGSSHHHHHHSSGENLYFQG{syua_a53t}");
+    assert!(
+        !has_ctag(&audit_fasta(&svc_ext, &tagged_syua_a53t)),
+        "N-tagged SYUA A53T must still suppress native C-terminal EPEA via Stage-4 fallback"
     );
 }
 

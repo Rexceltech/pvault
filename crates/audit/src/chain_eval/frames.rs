@@ -231,6 +231,15 @@ impl EvaluatedChainKind {
     }
 }
 
+/// Request-scoped memoization of the Stage-1 cluster-level conserved C-terminal `EPEA` check
+/// (`INV-L9-EPEA-CACHE-1`), eliminating redundant 16-member cluster decodes in Stage 4 when the
+/// evaluated `eval_chain` slice and resolved `ClusterId` match identically (`0 B` persistent RAM).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConservedCtermEpeaCache {
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) conserved: bool,
+}
+
 /// Prepared valid protein/peptide chain carrying `expressed_chain`, `eval_chain`, and tag-stripped
 /// `cargo_chain` (`INV-SEAM-5`, `INV-W4C-CARGO-NORM-1`, `INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`).
 #[derive(Clone, Debug)]
@@ -245,6 +254,9 @@ pub(crate) struct ValidPreparedChain {
     /// before initiator `M` during exact-member lookup.
     pub(crate) blocked_n_p1_prime_scar: bool,
     pub(crate) builtin_fusion: Option<BuiltInFusionTagHit>,
+    /// Stage-1 memoized conserved C-terminal `EPEA` verdict for `eval_chain.residues` when
+    /// evaluated verbatim (`n_s0 == 0 && c_e0_no_epea == eval_len`, `INV-L9-EPEA-CACHE-1`).
+    pub(crate) conserved_cterm_epea_cache: Option<ConservedCtermEpeaCache>,
 }
 
 impl ValidPreparedChain {
@@ -258,6 +270,7 @@ impl ValidPreparedChain {
             cassette_strip_kind: CassetteStripKind::None,
             blocked_n_p1_prime_scar: false,
             builtin_fusion: None,
+            conserved_cterm_epea_cache: None,
         }
     }
 
@@ -595,6 +608,49 @@ pub(crate) fn is_flush_conserved_cterm_epea(query: &[Residue], homolog: &[Residu
         }
     }
     true
+}
+
+/// Returns `true` iff `query` ends with extreme C-terminal `EPEA` AND the cluster centroid of
+/// `cid` (or `>= 50%` consensus across up to `16` decoded cluster members, min `2` flush members)
+/// aligns flush to that `EPEA` C-terminus at `>= 75%` identity (`INV-W1A-CONSERVED-CTAG-4`,
+/// `INV-L9-EPEA-CACHE-1`).
+#[must_use]
+pub(crate) fn has_cluster_conserved_cterm_epea<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    query: &[Residue],
+    cid: ClusterId,
+) -> bool {
+    if !query.ends_with(&EXTREME_CTAG_EPEA) {
+        return false;
+    }
+    if let Some(meta) = reader.cluster_meta(cid)
+        && let Some(centroid_sid) = SeqId::new(meta.first_seq_id)
+        && let Ok(centroid_seq) = reader.decode_sequence(centroid_sid)
+        && is_flush_conserved_cterm_epea(query, &centroid_seq)
+    {
+        return true;
+    }
+    let range = reader.index_view().cluster_seq_id_range(cid);
+    let mut cluster_cache = None;
+    let mut scratch = Vec::new();
+    let mut decoded = 0usize;
+    let mut flush_matches = 0usize;
+    for raw_sid in range.take(16) {
+        let Some(sid) = SeqId::new(raw_sid) else {
+            continue;
+        };
+        if reader
+            .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut scratch)
+            .is_err()
+        {
+            continue;
+        }
+        decoded += 1;
+        if is_flush_conserved_cterm_epea(query, &scratch) {
+            flush_matches += 1;
+        }
+    }
+    decoded >= 2 && flush_matches >= 2 && flush_matches.saturating_mul(2) >= decoded
 }
 
 /// Zero-copy typed view of the full submitted expressed construct (`1..=L_exp`, `INV-W0-1`).

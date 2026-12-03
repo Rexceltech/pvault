@@ -1,7 +1,8 @@
 //! Homomer Polymer-Entity Sibling Matching, Crystal-Packing Contact Graph,
 //! and Subunit Sequence Equivalence Partitioning (`pvault_audit::sibling_assembly`).
 
-use pvault_3d::nerf::{BackboneResidueAtoms, dot, sub};
+use pvault_3d::math::dist_sq;
+use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::search::align_dp::{
     AlignerScratch, align_pass1_stats, align_query_to_centroid_into_scratch,
 };
@@ -338,6 +339,81 @@ fn finite_ca_aabb(atoms: &[BackboneResidueAtoms]) -> Option<([f32; 3], [f32; 3])
     any_finite.then_some((min_v, max_v))
 }
 
+#[derive(Copy, Clone)]
+struct FiniteCaSlice<'a> {
+    pts: &'a [[f32; 3]],
+    aabb: ([f32; 3], [f32; 3]),
+}
+
+#[inline]
+fn aabbs_within_dist(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3]), max_dist_a: f32) -> bool {
+    let (min_a, max_a) = a;
+    let (min_b, max_b) = b;
+    !(max_a[0] + max_dist_a < min_b[0]
+        || max_b[0] + max_dist_a < min_a[0]
+        || max_a[1] + max_dist_a < min_b[1]
+        || max_b[1] + max_dist_a < min_a[1]
+        || max_a[2] + max_dist_a < min_b[2]
+        || max_b[2] + max_dist_a < min_a[2])
+}
+
+#[inline]
+fn point_in_inflated_aabb(
+    p: [f32; 3],
+    (min_b, max_b): ([f32; 3], [f32; 3]),
+    max_dist_a: f32,
+) -> bool {
+    p[0] >= min_b[0] - max_dist_a
+        && p[0] <= max_b[0] + max_dist_a
+        && p[1] >= min_b[1] - max_dist_a
+        && p[1] <= max_b[1] + max_dist_a
+        && p[2] >= min_b[2] - max_dist_a
+        && p[2] <= max_b[2] + max_dist_a
+}
+
+fn has_min_ca_contacts_sliced(
+    a: FiniteCaSlice<'_>,
+    b: FiniteCaSlice<'_>,
+    max_dist_a: f32,
+    min_pairs: usize,
+    b_scratch: &mut Vec<[f32; 3]>,
+) -> bool {
+    if min_pairs == 0 {
+        return true;
+    }
+    if a.pts.is_empty() || b.pts.is_empty() || !max_dist_a.is_finite() || max_dist_a < 0.0 {
+        return false;
+    }
+    if !aabbs_within_dist(a.aabb, b.aabb, max_dist_a) {
+        return false;
+    }
+    b_scratch.clear();
+    for &pb in b.pts {
+        if point_in_inflated_aabb(pb, a.aabb, max_dist_a) {
+            b_scratch.push(pb);
+        }
+    }
+    if b_scratch.is_empty() {
+        return false;
+    }
+    let max_dist_sq = max_dist_a * max_dist_a;
+    let mut count = 0usize;
+    for &pa in a.pts {
+        if !point_in_inflated_aabb(pa, b.aabb, max_dist_a) {
+            continue;
+        }
+        for &pb in b_scratch.iter() {
+            if dist_sq(pb, pa) <= max_dist_sq {
+                count += 1;
+                if count >= min_pairs {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` iff `atoms_a` and `atoms_b` share at least `min_pairs` finite inter-chain
 /// $C_\alpha$ residue pairs within `max_dist_a` Å (`INV-2`).
 #[must_use]
@@ -353,45 +429,42 @@ pub(crate) fn has_min_interchain_ca_contacts(
     if atoms_a.is_empty() || atoms_b.is_empty() || !max_dist_a.is_finite() || max_dist_a < 0.0 {
         return false;
     }
-    let (Some((min_a, max_a)), Some((min_b, max_b))) =
-        (finite_ca_aabb(atoms_a), finite_ca_aabb(atoms_b))
-    else {
+    let (Some(aabb_a), Some(aabb_b)) = (finite_ca_aabb(atoms_a), finite_ca_aabb(atoms_b)) else {
         return false;
     };
-    for k in 0..3 {
-        if max_a[k] + max_dist_a < min_b[k] || max_b[k] + max_dist_a < min_a[k] {
-            return false;
-        }
+    if !aabbs_within_dist(aabb_a, aabb_b, max_dist_a) {
+        return false;
     }
-    let max_dist_sq = max_dist_a * max_dist_a;
-    let mut count = 0usize;
-    for a in atoms_a {
-        if !is_finite_vec3(a.ca) {
-            continue;
-        }
-        if a.ca[0] + max_dist_a < min_b[0]
-            || a.ca[0] - max_dist_a > max_b[0]
-            || a.ca[1] + max_dist_a < min_b[1]
-            || a.ca[1] - max_dist_a > max_b[1]
-            || a.ca[2] + max_dist_a < min_b[2]
-            || a.ca[2] - max_dist_a > max_b[2]
-        {
-            continue;
-        }
-        for b in atoms_b {
-            if !is_finite_vec3(b.ca) {
-                continue;
-            }
-            let d = sub(b.ca, a.ca);
-            if dot(d, d) <= max_dist_sq {
-                count += 1;
-                if count >= min_pairs {
-                    return true;
-                }
-            }
-        }
+    let a_pts: Vec<[f32; 3]> = atoms_a
+        .iter()
+        .map(|a| a.ca)
+        .filter(|&p| is_finite_vec3(p) && point_in_inflated_aabb(p, aabb_b, max_dist_a))
+        .collect();
+    if a_pts.is_empty() {
+        return false;
     }
-    false
+    let b_pts: Vec<[f32; 3]> = atoms_b
+        .iter()
+        .map(|b| b.ca)
+        .filter(|&p| is_finite_vec3(p) && point_in_inflated_aabb(p, aabb_a, max_dist_a))
+        .collect();
+    if b_pts.is_empty() {
+        return false;
+    }
+    let mut b_scratch = Vec::with_capacity(b_pts.len());
+    has_min_ca_contacts_sliced(
+        FiniteCaSlice {
+            pts: &a_pts,
+            aabb: aabb_a,
+        },
+        FiniteCaSlice {
+            pts: &b_pts,
+            aabb: aabb_b,
+        },
+        max_dist_a,
+        min_pairs,
+        &mut b_scratch,
+    )
 }
 
 #[inline]
@@ -1204,75 +1277,19 @@ fn has_min_interchain_ca_contacts_cached(
     min_pairs: usize,
     b_scratch: &mut Vec<[f32; 3]>,
 ) -> bool {
-    if min_pairs == 0 {
-        return true;
-    }
-    if a.finite_ca.is_empty()
-        || b.finite_ca.is_empty()
-        || !max_dist_a.is_finite()
-        || max_dist_a < 0.0
-    {
-        return false;
-    }
-    let (min_a, max_a) = a.aabb;
-    let (min_b, max_b) = b.aabb;
-    for k in 0..3 {
-        if max_a[k] + max_dist_a < min_b[k] || max_b[k] + max_dist_a < min_a[k] {
-            return false;
-        }
-    }
-    let a_min_x = min_a[0] - max_dist_a;
-    let a_max_x = max_a[0] + max_dist_a;
-    let a_min_y = min_a[1] - max_dist_a;
-    let a_max_y = max_a[1] + max_dist_a;
-    let a_min_z = min_a[2] - max_dist_a;
-    let a_max_z = max_a[2] + max_dist_a;
-
-    b_scratch.clear();
-    for &pb in &b.finite_ca {
-        if pb[0] >= a_min_x
-            && pb[0] <= a_max_x
-            && pb[1] >= a_min_y
-            && pb[1] <= a_max_y
-            && pb[2] >= a_min_z
-            && pb[2] <= a_max_z
-        {
-            b_scratch.push(pb);
-        }
-    }
-    if b_scratch.is_empty() {
-        return false;
-    }
-
-    let b_min_x = min_b[0] - max_dist_a;
-    let b_max_x = max_b[0] + max_dist_a;
-    let b_min_y = min_b[1] - max_dist_a;
-    let b_max_y = max_b[1] + max_dist_a;
-    let b_min_z = min_b[2] - max_dist_a;
-    let b_max_z = max_b[2] + max_dist_a;
-    let max_dist_sq = max_dist_a * max_dist_a;
-    let mut count = 0usize;
-    for &pa in &a.finite_ca {
-        if pa[0] < b_min_x
-            || pa[0] > b_max_x
-            || pa[1] < b_min_y
-            || pa[1] > b_max_y
-            || pa[2] < b_min_z
-            || pa[2] > b_max_z
-        {
-            continue;
-        }
-        for &pb in b_scratch.iter() {
-            let d = sub(pb, pa);
-            if dot(d, d) <= max_dist_sq {
-                count += 1;
-                if count >= min_pairs {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    has_min_ca_contacts_sliced(
+        FiniteCaSlice {
+            pts: &a.finite_ca,
+            aabb: a.aabb,
+        },
+        FiniteCaSlice {
+            pts: &b.finite_ca,
+            aabb: b.aabb,
+        },
+        max_dist_a,
+        min_pairs,
+        b_scratch,
+    )
 }
 
 /// Selects the deterministic best physically connected component (edges defined by `>= 10`

@@ -46,11 +46,10 @@ pub use dto::{
     CofactorAnnotationDto, CofactorProvenance, ComplexViabilityReportDto, ConstructAuditDefaults,
     ConstructAuditQuery, ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
     ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
-    ConstructTemplateMutationDto, DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, DnaEmitMode,
-    DomainAttributionDto, EpistasisResolutionInput, PdbSubunitMappingDto, PostCropDeltaDto,
-    ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
-    SynthesizedConstructVariantDto, SynthesizedVariantKind, VariantMutationDto, VaultLabel,
-    opt_structure_source_wire,
+    ConstructTemplateMutationDto, DiagnosticActionKind, DnaEmitMode, DomainAttributionDto,
+    EpistasisResolutionInput, PdbSubunitMappingDto, PostCropDeltaDto, ProjectedDomainTemplateDto,
+    SharedPdbAssemblyDto, SkippedCheckDto, SynthesizedConstructVariantDto, SynthesizedVariantKind,
+    VariantMutationDto, VaultLabel, opt_structure_source_wire,
 };
 pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,
@@ -90,9 +89,9 @@ pub(crate) use search_seed::{
 };
 
 use chain_eval::frames::{
-    CassetteStripKind, EXTREME_CTAG_EPEA, EvaluatedChainKind, PreparedChainState,
-    TemplateCatalogBuildInput, ValidPreparedChain, is_flush_conserved_cterm_epea,
-    is_low_complexity_sequence, peel_builtin_n_fusion_hit,
+    CassetteStripKind, ConservedCtermEpeaCache, EXTREME_CTAG_EPEA, EvaluatedChainKind,
+    PreparedChainState, TemplateCatalogBuildInput, ValidPreparedChain,
+    has_cluster_conserved_cterm_epea, is_low_complexity_sequence, peel_builtin_n_fusion_hit,
 };
 use chain_eval::{
     AssemblyInterfaceMaskInput, BatchDmsResidues, ComplexOptOutCollapseMask,
@@ -330,6 +329,13 @@ impl<'a, S: VaultStorage> AuditSvc<'a, S> {
             ),
         )
     }
+}
+
+struct EvalCargoSearchBounds {
+    n_s0: usize,
+    c_e0: usize,
+    blocked_n_scar: bool,
+    conserved_cterm_epea_cache: Option<ConservedCtermEpeaCache>,
 }
 
 /// Cohesive input request for [`AuditSvc::build_construct_audit_report_core`] (`INV-SEAM-5`),
@@ -874,14 +880,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Ok(items)
     }
 
-    fn is_native_conserved_cterm_epea_pre_search(
+    fn evaluate_native_conserved_cterm_epea_pre_search(
         self,
         cand_with_epea: &[Residue],
         forced_cid: Option<ClusterId>,
         candidate_seqs: Option<&RoaringBitmap>,
-    ) -> bool {
+        matches_full_eval_chain: bool,
+    ) -> (bool, Option<ConservedCtermEpeaCache>) {
         if !cand_with_epea.ends_with(&EXTREME_CTAG_EPEA) {
-            return false;
+            return (false, None);
         }
         let reader = self.reader();
         if reader
@@ -891,7 +898,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .find_exact_member_in_compact_vault(cand_with_epea, candidate_seqs)
                 .is_some()
         {
-            return true;
+            return (true, None);
         }
         let cid = forced_cid.or_else(|| {
             reader
@@ -906,36 +913,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .map(|h| h.cluster_id)
         });
         let Some(cid) = cid else {
-            return false;
+            return (false, None);
         };
-        if let Some(meta) = reader.cluster_meta(cid)
-            && let Some(centroid_sid) = SeqId::new(meta.first_seq_id)
-            && let Ok(centroid_seq) = reader.decode_sequence(centroid_sid)
-            && is_flush_conserved_cterm_epea(cand_with_epea, &centroid_seq)
-        {
-            return true;
-        }
-        let range = reader.index_view().cluster_seq_id_range(cid);
-        let mut cluster_cache = None;
-        let mut scratch = Vec::new();
-        let mut decoded = 0usize;
-        let mut flush_matches = 0usize;
-        for raw_sid in range.take(16) {
-            let Some(sid) = SeqId::new(raw_sid) else {
-                continue;
-            };
-            if reader
-                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut scratch)
-                .is_err()
-            {
-                continue;
-            }
-            decoded += 1;
-            if is_flush_conserved_cterm_epea(cand_with_epea, &scratch) {
-                flush_matches += 1;
-            }
-        }
-        decoded >= 2 && flush_matches >= 2 && flush_matches.saturating_mul(2) >= decoded
+        let conserved = has_cluster_conserved_cterm_epea(reader, cand_with_epea, cid);
+        let cache = matches_full_eval_chain.then_some(ConservedCtermEpeaCache {
+            cluster_id: cid,
+            conserved,
+        });
+        (conserved, cache)
     }
 
     fn resolve_builtin_fusion_eval_chain(
@@ -973,7 +958,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         eval_chain: &ParsedFastaChain,
         forced_cid: Option<ClusterId>,
         candidate_seqs: Option<&RoaringBitmap>,
-    ) -> (usize, usize, bool) {
+    ) -> EvalCargoSearchBounds {
         let eval_len = eval_chain.residues.len();
         let intact_n = eval_chain.termini.has_intact_n_term();
         let outer_sp = intact_n
@@ -1003,6 +988,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let blocked_n_scar =
             search_bounds.blocked_n_p1_prime_scar && search_bounds.start >= mf_alpha_strip_end;
         let c_e0_with_epea = search_bounds.end.min(eval_len).max(n_s0);
+        let mut conserved_cterm_epea_cache = None;
         let c_e0 = if has_terminal_epea
             && matches!(
                 scan_with_epea.c_protease,
@@ -1018,21 +1004,32 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .end
                 .min(eval_len)
                 .max(n_s0);
-            if c_e0_with_epea < c_e0_no_epea
-                && self.is_native_conserved_cterm_epea_pre_search(
+            if c_e0_with_epea < c_e0_no_epea {
+                let matches_full_eval_chain = n_s0 == 0 && c_e0_no_epea == eval_len;
+                let (conserved, cache) = self.evaluate_native_conserved_cterm_epea_pre_search(
                     &eval_chain.residues[n_s0..c_e0_no_epea],
                     forced_cid,
                     candidate_seqs,
-                )
-            {
-                c_e0_no_epea
+                    matches_full_eval_chain,
+                );
+                conserved_cterm_epea_cache = cache;
+                if conserved {
+                    c_e0_no_epea
+                } else {
+                    c_e0_with_epea
+                }
             } else {
                 c_e0_with_epea
             }
         } else {
             c_e0_with_epea
         };
-        (n_s0, c_e0, blocked_n_scar)
+        EvalCargoSearchBounds {
+            n_s0,
+            c_e0,
+            blocked_n_scar,
+            conserved_cterm_epea_cache,
+        }
     }
 
     fn prepare_valid_full_protein_chain(
@@ -1047,8 +1044,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // P0-1: Strip BOTH cleavable and sterically blocked (`P1' == Pro`) terminal affinity/protease
         // cassettes (plus recombinant non-native yeast MFα prepro leaders) on `search_cargo` while
         // leaving `expressed_chain`, `mature_span`, and `BLOCKED_PROTEASE_CLEAVAGE_SITE` untouched.
-        let (n_s0, c_e0, blocked_n_scar) =
-            self.resolve_eval_chain_search_cargo_bounds(&eval_chain, forced_cid, candidate_seqs);
+        let EvalCargoSearchBounds {
+            n_s0,
+            c_e0,
+            blocked_n_scar,
+            conserved_cterm_epea_cache,
+        } = self.resolve_eval_chain_search_cargo_bounds(&eval_chain, forced_cid, candidate_seqs);
         let can_strip =
             (n_s0 > 0 || c_e0 < eval_len) && c_e0.saturating_sub(n_s0) >= MIN_MATURE_CORE_LEN;
         let (cargo_residues, cargo_offset_in_eval, cassette_strip_kind, blocked_n_p1_prime_scar) =
@@ -1082,6 +1083,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cassette_strip_kind,
             blocked_n_p1_prime_scar,
             builtin_fusion,
+            conserved_cterm_epea_cache,
         })
     }
 
@@ -2209,6 +2211,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             chain: &rep_valid.eval_chain,
             search_cargo_residues: &rep_valid.cargo_chain.residues,
             builtin_fusion: rep_valid.builtin_fusion,
+            conserved_cterm_epea_cache: rep_valid.conserved_cterm_epea_cache,
             cluster_hits: input.primary_clusters.hits_for_chain(rep_idx),
             exact_member_anchor: input.exact_member_anchors.get(rep_idx).copied().flatten(),
             pass1_reuse_provenance: input

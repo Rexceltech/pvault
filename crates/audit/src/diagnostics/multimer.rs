@@ -153,14 +153,7 @@ fn select_stronger_cofactor_posterior<'a>(
     }
 }
 
-fn extend_unique_sorted_chain_ids(dst: &mut Vec<u32>, src: &[u32]) {
-    if src.is_empty() {
-        return;
-    }
-    dst.extend(src.iter().copied().filter(|&id| id > 0));
-    dst.sort_unstable();
-    dst.dedup();
-}
+use crate::chain_eval::holo_propagate::extend_unique_sorted_chain_ids;
 
 impl<'a> CofactorClassBucket<'a> {
     #[inline]

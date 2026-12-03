@@ -197,30 +197,10 @@ pub(super) fn exact_target_cov_pct(aligned_pairs: usize, template_atom_len: usiz
 }
 
 #[inline]
-fn compute_template_rank_key_in_view(
-    p3d_ctx: &PrecomputedCluster3d,
-    cov: ProjectedIdentityCoverage,
-    p3d_view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
-    policy: Option<TemplateRankingPolicy<'_>>,
-) -> TemplateRankKey {
-    let is_exp = p3d_ctx
-        .resolved_3d
-        .structure_source
-        .is_some_and(StructureSource::is_experimental);
-    let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, p3d_ctx.atoms0.len());
-    TemplateRankKey::from_precomputed_3d(
-        p3d_ctx,
-        cov.pct_id_1d,
-        cov.effective_cov_pct(is_exp),
-        cov_target_pct,
-    )
-    .with_optional_ranking_policy_in_view(p3d_ctx.chain_id(), p3d_view, policy)
-}
-
-#[inline]
 fn compute_template_rank_key(
     p3d_ctx: &PrecomputedCluster3d,
     cov: ProjectedIdentityCoverage,
+    p3d_view: Option<&pvault_storage::p3d::P3dPinnedIndexView<'_>>,
     policy: Option<TemplateRankingPolicy<'_>>,
 ) -> TemplateRankKey {
     let is_exp = p3d_ctx
@@ -228,13 +208,16 @@ fn compute_template_rank_key(
         .structure_source
         .is_some_and(StructureSource::is_experimental);
     let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, p3d_ctx.atoms0.len());
-    TemplateRankKey::from_precomputed_3d(
+    let base = TemplateRankKey::from_precomputed_3d(
         p3d_ctx,
         cov.pct_id_1d,
         cov.effective_cov_pct(is_exp),
         cov_target_pct,
-    )
-    .with_optional_ranking_policy(p3d_ctx.chain_id(), policy)
+    );
+    match p3d_view {
+        Some(v) => base.with_optional_ranking_policy_in_view(p3d_ctx.chain_id(), v, policy),
+        None => base.with_optional_ranking_policy(p3d_ctx.chain_id(), policy),
+    }
 }
 
 fn evaluate_precomputed_rank_key(
@@ -249,7 +232,7 @@ fn evaluate_precomputed_rank_key(
         construct_residues,
         sp_cleavage_pos,
     );
-    compute_template_rank_key(p3d_ctx, cov, policy)
+    compute_template_rank_key(p3d_ctx, cov, None, policy)
 }
 
 pub(super) fn filter_non_poly_unknown_holo_hits<'a>(
@@ -308,10 +291,7 @@ fn project_precomputed_for_promotion_with_view(
     );
     let rank_key = cov
         .meets_construct_homology(construct_residues.len())
-        .then(|| match p3d_view {
-            Some(v) => compute_template_rank_key_in_view(p3d_ctx, cov, v, policy),
-            None => compute_template_rank_key(p3d_ctx, cov, policy),
-        });
+        .then(|| compute_template_rank_key(p3d_ctx, cov, p3d_view, policy));
     Some(ProjectedPromotionEval {
         rank_key,
         projection: proj,
@@ -752,11 +732,23 @@ impl ProjectionCovMemo {
     }
 }
 
-fn push_ranked_exp_cid(
+#[derive(Copy, Clone)]
+enum ExpCandidatePushMode {
+    Certified(ExpCoverageEstimate),
+    /// Lossless branch-and-bound push for `unverified` (`ByAccession`) experimental candidates:
+    /// skips per-chain assembly-partner species checks and vector insertion whenever the optimistic
+    /// pre-policy `lb_key` (`SameSpeciesOrMonomer <= CrossSpeciesHeteromer`) is already `>= best_key`
+    /// (`INV-L6-RESOLVE-RANK-4`).
+    UnverifiedPruned {
+        incumbent_best_key: Option<TemplateRankKey>,
+    },
+}
+
+fn push_exp_cid_candidate(
     dst: &mut Vec<RankedExpCandidate>,
     ctx: ExpRankCtx<'_>,
     cid: P3dChainId,
-    est: ExpCoverageEstimate,
+    mode: ExpCandidatePushMode,
 ) {
     if Some(cid) == ctx.incumbent_cid {
         return;
@@ -777,69 +769,48 @@ fn push_ranked_exp_cid(
         u32::from(span_len),
         construct_len_u32,
     );
-    let sort_key = TemplateRankKey::from_p3d_chain_in_view(
-        cid,
-        ctx.p3d_view,
-        est.est_pct_id,
-        est.explicit_cov.unwrap_or(lb_eff_cov),
-        est.explicit_cov_target.unwrap_or(lb_cov_target),
-    )
-    .with_optional_ranking_policy_in_view(cid, ctx.p3d_view, ctx.policy);
-    let lb_key =
-        if est.est_pct_id == 100 && est.explicit_cov.is_none() && est.explicit_cov_target.is_none()
-        {
-            sort_key
-        } else {
-            sort_key.with_coverage_and_identity(100, lb_eff_cov, lb_cov_target)
-        };
+    let (sort_key, lb_key) = match mode {
+        ExpCandidatePushMode::Certified(est) => {
+            let sort_key = TemplateRankKey::from_p3d_chain_in_view(
+                cid,
+                ctx.p3d_view,
+                est.est_pct_id,
+                est.explicit_cov.unwrap_or(lb_eff_cov),
+                est.explicit_cov_target.unwrap_or(lb_cov_target),
+            )
+            .with_optional_ranking_policy_in_view(cid, ctx.p3d_view, ctx.policy);
+            let lb_key = if est.est_pct_id == 100
+                && est.explicit_cov.is_none()
+                && est.explicit_cov_target.is_none()
+            {
+                sort_key
+            } else {
+                sort_key.with_coverage_and_identity(100, lb_eff_cov, lb_cov_target)
+            };
+            (sort_key, lb_key)
+        }
+        ExpCandidatePushMode::UnverifiedPruned { incumbent_best_key } => {
+            let pre_policy_lb = TemplateRankKey::from_p3d_chain_in_view(
+                cid,
+                ctx.p3d_view,
+                100,
+                lb_eff_cov,
+                lb_cov_target,
+            );
+            if incumbent_best_key.is_some_and(|bk| pre_policy_lb >= bk) {
+                return;
+            }
+            let lb_key =
+                pre_policy_lb.with_optional_ranking_policy_in_view(cid, ctx.p3d_view, ctx.policy);
+            if incumbent_best_key.is_some_and(|bk| lb_key >= bk) {
+                return;
+            }
+            (lb_key, lb_key)
+        }
+    };
     dst.push(RankedExpCandidate {
         cid,
         sort_key,
-        lb_key,
-    });
-}
-
-/// Lossless branch-and-bound push for `unverified` (`ByAccession`) experimental candidates:
-/// skips per-chain assembly-partner species checks and vector insertion whenever the optimistic
-/// pre-policy `lb_key` (`SameSpeciesOrMonomer <= CrossSpeciesHeteromer`) is already `>= best_key`
-/// (`INV-L6-RESOLVE-RANK-4`).
-fn push_unverified_exp_cid(
-    dst: &mut Vec<RankedExpCandidate>,
-    ctx: ExpRankCtx<'_>,
-    cid: P3dChainId,
-    incumbent_best_key: Option<TemplateRankKey>,
-) {
-    if Some(cid) == ctx.incumbent_cid {
-        return;
-    }
-    let c_idx = cid.get() as usize;
-    if !ctx
-        .p3d_view
-        .soa_3d()
-        .source(c_idx)
-        .is_some_and(StructureSource::is_experimental)
-    {
-        return;
-    }
-    let span_len = ctx.p3d_view.chains().get(c_idx).map_or(0, |e| e.span_len);
-    let construct_len_u32 = u32::try_from(ctx.construct_len).unwrap_or(u32::MAX);
-    let lb_eff_cov = optimistic_exp_cov_pct(span_len, ctx.construct_len, ctx.sp_cleavage_pos);
-    let lb_cov_target = pvault_query::service::structure3d::optimistic_target_cov_pct(
-        u32::from(span_len),
-        construct_len_u32,
-    );
-    let pre_policy_lb =
-        TemplateRankKey::from_p3d_chain_in_view(cid, ctx.p3d_view, 100, lb_eff_cov, lb_cov_target);
-    if incumbent_best_key.is_some_and(|bk| pre_policy_lb >= bk) {
-        return;
-    }
-    let lb_key = pre_policy_lb.with_optional_ranking_policy_in_view(cid, ctx.p3d_view, ctx.policy);
-    if incumbent_best_key.is_some_and(|bk| lb_key >= bk) {
-        return;
-    }
-    dst.push(RankedExpCandidate {
-        cid,
-        sort_key: lb_key,
         lb_key,
     });
 }
@@ -918,7 +889,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         .is_ok()
                 },
                 |cid| {
-                    push_unverified_exp_cid(&mut unverified, rank_ctx, cid, incumbent_best_key);
+                    push_exp_cid_candidate(
+                        &mut unverified,
+                        rank_ctx,
+                        cid,
+                        ExpCandidatePushMode::UnverifiedPruned { incumbent_best_key },
+                    );
                 },
             );
         }
@@ -955,15 +931,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .then_some(rank_ctx.sp_cleavage_pos),
             },
             |cid| {
-                push_ranked_exp_cid(
+                push_exp_cid_candidate(
                     certified,
                     rank_ctx,
                     cid,
-                    ExpCoverageEstimate {
+                    ExpCandidatePushMode::Certified(ExpCoverageEstimate {
                         est_pct_id: 100,
                         explicit_cov: None,
                         explicit_cov_target: None,
-                    },
+                    }),
                 );
             },
         );
@@ -982,15 +958,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 u32::from(span_len),
                 u32::from(e.chain_atom_len),
             );
-            push_ranked_exp_cid(
+            push_exp_cid_candidate(
                 certified,
                 rank_ctx,
                 e.chain_id,
-                ExpCoverageEstimate {
+                ExpCandidatePushMode::Certified(ExpCoverageEstimate {
                     est_pct_id,
                     explicit_cov: Some(est_cov),
                     explicit_cov_target: Some(est_cov_target),
-                },
+                }),
             );
         });
         for hit in structural_hits {
@@ -1078,10 +1054,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 && let Some(cov) = cov_memo.lookup(&loaded)
             {
                 if cov.meets_construct_homology(query.residues.len()) {
-                    let rank_key = match p3d_view.as_ref() {
-                        Some(v) => compute_template_rank_key_in_view(&loaded, cov, v, query.policy),
-                        None => compute_template_rank_key(&loaded, cov, query.policy),
-                    };
+                    let rank_key =
+                        compute_template_rank_key(&loaded, cov, p3d_view.as_ref(), query.policy);
                     if state.best_key.is_none_or(|bk| rank_key < bk) {
                         state.best_primary = Some(loaded);
                         state.best_key = Some(rank_key);

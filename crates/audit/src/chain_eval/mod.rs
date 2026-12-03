@@ -326,6 +326,7 @@ pub(crate) struct SingleChainAuditInput<'a> {
     /// pairwise homology verification (`SYN-6`).
     pub(super) search_cargo_residues: &'a [Residue],
     pub(super) builtin_fusion: Option<BuiltInFusionTagHit>,
+    pub(super) conserved_cterm_epea_cache: Option<frames::ConservedCtermEpeaCache>,
     pub(super) cluster_hits: &'a [TransitiveClusterHit],
     pub(super) exact_member_anchor: Option<crate::ExactMemberAnchor>,
     pub(super) pass1_reuse_provenance: crate::search_seed::Stage1Pass1ReuseProvenance,
@@ -1723,6 +1724,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &input.chain.residues,
                 top_hit,
                 input.cluster_pin.cluster_id(),
+                input.conserved_cterm_epea_cache,
             )
     }
 
@@ -1731,6 +1733,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         cargo_residues: &[Residue],
         top_hit: Option<&TransitiveClusterHit>,
         forced_cid: Option<ClusterId>,
+        cached: Option<frames::ConservedCtermEpeaCache>,
     ) -> bool {
         if !cargo_residues.ends_with(&frames::EXTREME_CTAG_EPEA) {
             return false;
@@ -1742,35 +1745,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let Some(cid) = cid else {
             return false;
         };
-        let reader = self.reader();
-        if let Some(meta) = reader.cluster_meta(cid)
-            && let Some(centroid_sid) = SeqId::new(meta.first_seq_id)
-            && let Ok(centroid_seq) = reader.decode_sequence(centroid_sid)
-            && frames::is_flush_conserved_cterm_epea(cargo_residues, &centroid_seq)
+        if let Some(hit) = cached
+            && hit.cluster_id == cid
         {
-            return true;
+            return hit.conserved;
         }
-        let range = reader.index_view().cluster_seq_id_range(cid);
-        let mut cluster_cache = None;
-        let mut scratch = Vec::new();
-        let mut decoded = 0usize;
-        let mut flush_matches = 0usize;
-        for raw_sid in range.take(16) {
-            let Some(sid) = SeqId::new(raw_sid) else {
-                continue;
-            };
-            if reader
-                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut scratch)
-                .is_err()
-            {
-                continue;
-            }
-            decoded += 1;
-            if frames::is_flush_conserved_cterm_epea(cargo_residues, &scratch) {
-                flush_matches += 1;
-            }
-        }
-        decoded >= 2 && flush_matches >= 2 && flush_matches.saturating_mul(2) >= decoded
+        frames::has_cluster_conserved_cterm_epea(self.reader(), cargo_residues, cid)
     }
 }
 
@@ -3151,23 +3131,6 @@ pub(crate) struct BatchAndDmsEvalOutcome {
     pub(crate) diag_outcomes: Vec<BatchDmsDiagOutcome>,
 }
 
-fn format_deeper_vault_retry_hint(
-    vault_name: Option<&str>,
-    vault_depth: VaultDepthClass,
-) -> String {
-    let vault = vault_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("active vault");
-    if vault_depth.is_deep() {
-        format!(
-            "No deeper homologs exist in '{vault}'; supply an explicit multi-sequence cluster_id if an evolutionary family is known."
-        )
-    } else {
-        "Retry against a deeper sequence vault (e.g. 'uniref30_2601') or supply an explicit multi-sequence cluster_id.".to_owned()
-    }
-}
-
 fn validate_optional_batch_and_dms_inputs(
     residues: BatchDmsResidues<'_>,
     hoisted: Option<&HoistedClusterEpistasisTable>,
@@ -3249,7 +3212,7 @@ fn build_batch_dms_skipped_outcomes(
             "no homologous multi-sequence cluster matched in vault '{vault}' (orphan/de novo sequence)"
         )
     };
-    let remediation = format_deeper_vault_retry_hint(query.vault_name, vault_depth);
+    let remediation = vault_depth.format_deeper_vault_retry_hint(query.vault_name);
     let chain_id = primary_chain.map(|ch| ch.chain_id);
     let mut outcomes = Vec::new();
     if query.batch_construct_seqs.is_some_and(|s| !s.is_empty()) {
@@ -4032,7 +3995,7 @@ pub(crate) fn derive_parent_folded_core_cargo_span(
     prepared: &frames::ValidPreparedChain,
     primary_chain: &ChainViabilityDto,
 ) -> Option<(usize, usize)> {
-    const MIN_TRIM_PER_TERMINUS_AA: usize = 15;
+    let min_trim_per_terminus_aa = usize::from(crate::crop_3d::MIN_TRIM_PER_TERMINUS_AA);
     let cargo_len = prepared.cargo_chain.residues.len();
     if cargo_len < pvault_core::biophysics::MIN_MATURE_CORE_LEN {
         return None;
@@ -4082,13 +4045,13 @@ pub(crate) fn derive_parent_folded_core_cargo_span(
         });
     }
     if let Some((dom_lo, dom_hi)) = dom_bounds {
-        let core_q_lo = if dom_lo >= MIN_TRIM_PER_TERMINUS_AA || crop_trims_n || has_n_term_idr {
+        let core_q_lo = if dom_lo >= min_trim_per_terminus_aa || crop_trims_n || has_n_term_idr {
             dom_lo
         } else {
             0
         };
         let c_tail = cargo_len.saturating_sub(1).saturating_sub(dom_hi);
-        let core_q_hi = if c_tail >= MIN_TRIM_PER_TERMINUS_AA || crop_trims_c || has_c_term_idr {
+        let core_q_hi = if c_tail >= min_trim_per_terminus_aa || crop_trims_c || has_c_term_idr {
             dom_hi
         } else {
             cargo_len - 1

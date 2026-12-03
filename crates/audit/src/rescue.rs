@@ -1255,55 +1255,59 @@ fn check_unified_pross_abstention(
     None
 }
 
-fn abstained_fatal_topology_tracks(
-    topology_class: ChainTopologyClass,
-) -> (
-    RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
-    RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
-    Option<RescueReportMeta>,
-) {
-    let (pross_abs, note) = if topology_class.is_outer_membrane_beta_barrel() {
-        (
-            ProssRescueAbstention::OuterMembraneBetaBarrel,
-            "Outer-membrane beta-barrel topology under Cytosolic intent; soluble PROSS/SERp surface solubilization abstained.",
-        )
-    } else {
-        (
-            ProssRescueAbstention::FatalTmTopologyConflict,
-            "Integral transmembrane helices retained under Cytosolic intent; soluble PROSS/SERp surface solubilization abstained.",
-        )
-    };
-    (
-        RescueTrackOutcome::Skipped(pross_abs),
-        RescueTrackOutcome::Skipped(SerpRescueAbstention::FatalTmTopologyConflict),
-        Some(RescueReportMeta {
-            rescue_note: Some(note.to_owned()),
-            pross_rescue_source: None,
-        }),
-    )
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TopologyRescueAbstentionMode {
+    FatalTopologyConflict = 0,
+    MembraneIntent = 1,
 }
 
-fn abstained_membrane_intent_tracks(
+fn abstained_topology_rescue_tracks(
     topology_class: ChainTopologyClass,
+    mode: TopologyRescueAbstentionMode,
 ) -> (
     RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     Option<RescueReportMeta>,
 ) {
-    let (pross_abs, note) = if topology_class.is_outer_membrane_beta_barrel() {
-        (
-            ProssRescueAbstention::OuterMembraneBetaBarrel,
-            "Outer-membrane β-barrel detected (Goldenzweig et al., 2016): lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization.",
-        )
-    } else {
-        (
-            ProssRescueAbstention::MembraneIntent,
-            "Membrane compartment intent active: 3D PROSS soluble-surface solubilization, SERp crystallization patch screening, and automated free-Cys scrubbing skipped to preserve lipid-facing transmembrane helices and native extracellular disulfides.",
-        )
+    let is_omp = topology_class.is_outer_membrane_beta_barrel();
+    let (pross_abs, serp_abs, note) = match mode {
+        TopologyRescueAbstentionMode::FatalTopologyConflict => {
+            let (pross_abs, note) = if is_omp {
+                (
+                    ProssRescueAbstention::OuterMembraneBetaBarrel,
+                    "Outer-membrane beta-barrel topology under Cytosolic intent; soluble PROSS/SERp surface solubilization abstained.",
+                )
+            } else {
+                (
+                    ProssRescueAbstention::FatalTmTopologyConflict,
+                    "Integral transmembrane helices retained under Cytosolic intent; soluble PROSS/SERp surface solubilization abstained.",
+                )
+            };
+            (
+                pross_abs,
+                SerpRescueAbstention::FatalTmTopologyConflict,
+                note,
+            )
+        }
+        TopologyRescueAbstentionMode::MembraneIntent => {
+            let (pross_abs, note) = if is_omp {
+                (
+                    ProssRescueAbstention::OuterMembraneBetaBarrel,
+                    "Outer-membrane β-barrel detected (Goldenzweig et al., 2016): lipid-facing transmembrane β-strands require hydrophobic membrane-contact surfaces unsuitable for soluble cytosolic PROSS surface solubilization.",
+                )
+            } else {
+                (
+                    ProssRescueAbstention::MembraneIntent,
+                    "Membrane compartment intent active: 3D PROSS soluble-surface solubilization, SERp crystallization patch screening, and automated free-Cys scrubbing skipped to preserve lipid-facing transmembrane helices and native extracellular disulfides.",
+                )
+            };
+            (pross_abs, SerpRescueAbstention::MembraneIntent, note)
+        }
     };
     (
         RescueTrackOutcome::Skipped(pross_abs),
-        RescueTrackOutcome::Skipped(SerpRescueAbstention::MembraneIntent),
+        RescueTrackOutcome::Skipped(serp_abs),
         Some(RescueReportMeta {
             rescue_note: Some(note.to_owned()),
             pross_rescue_source: None,
@@ -1330,13 +1334,22 @@ pub(crate) fn evaluate_unified_domains_rescue_tracks(
             );
         }
         RescueEligibility::AbstainedFatalTopologyConflict => {
-            return abstained_fatal_topology_tracks(ctx.topology_class);
+            return abstained_topology_rescue_tracks(
+                ctx.topology_class,
+                TopologyRescueAbstentionMode::FatalTopologyConflict,
+            );
         }
         RescueEligibility::AbstainedMembraneIntent => {
-            return abstained_membrane_intent_tracks(ctx.topology_class);
+            return abstained_topology_rescue_tracks(
+                ctx.topology_class,
+                TopologyRescueAbstentionMode::MembraneIntent,
+            );
         }
         RescueEligibility::Eligible if ctx.intent == ConstructCompartmentIntent::Membrane => {
-            return abstained_membrane_intent_tracks(ctx.topology_class);
+            return abstained_topology_rescue_tracks(
+                ctx.topology_class,
+                TopologyRescueAbstentionMode::MembraneIntent,
+            );
         }
         RescueEligibility::Eligible => {}
     }

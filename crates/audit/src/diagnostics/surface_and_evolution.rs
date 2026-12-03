@@ -1774,15 +1774,6 @@ fn append_fitness_outcome_diagnostic(
     }
 }
 
-#[inline]
-const fn deeper_vault_retry_clause(vault_depth: VaultDepthClass) -> &'static str {
-    if vault_depth.is_deep() {
-        ""
-    } else {
-        "; retry against a deeper homologous vault (e.g. 'uniref30_2601')"
-    }
-}
-
 pub(crate) fn format_pross_skip_message(
     pross_outcome: &RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     vault_depth: VaultDepthClass,
@@ -1793,7 +1784,7 @@ pub(crate) fn format_pross_skip_message(
     } else {
         " (3D SERp patch screening preserved)"
     };
-    let retry_clause = deeper_vault_retry_clause(vault_depth);
+    let retry_clause = vault_depth.deeper_vault_retry_clause();
     match pross_outcome {
         RescueTrackOutcome::NotRequested => {
             Some("Mutagenic 3D PROSS/SERp rescue variants not requested.".to_owned())
@@ -1855,7 +1846,7 @@ fn format_serp_skip_message(
     serp_outcome: &RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     vault_depth: VaultDepthClass,
 ) -> Option<String> {
-    let retry_clause = deeper_vault_retry_clause(vault_depth);
+    let retry_clause = vault_depth.deeper_vault_retry_clause();
     match serp_outcome {
         RescueTrackOutcome::Skipped(SerpRescueAbstention::NonGlobularFold) => Some(
             "3D SERp crystallization patch screening skipped: 3D fold authority classified this chain as non-globular / intrinsically disordered (Goldschmidt et al., 2007 applicability domain requires a compact globular fold with patch pLDDT >= 70).".to_owned(),

@@ -25,7 +25,7 @@ use std::collections::HashSet;
 
 use CoherenceViolationKind as K;
 
-const VERIFIED_COCOMPLEX_MIN_PCT_ID: u8 = 80;
+pub(crate) const VERIFIED_COCOMPLEX_MIN_PCT_ID: u8 = 80;
 
 /// Closed 1-byte classifier of end-to-end coherence invariants (`size_of == 1`, `Option == 1`).
 #[repr(u8)]
