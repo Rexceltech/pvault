@@ -35,10 +35,11 @@ use pvault_core::biophysics::{
     DetectedTerminalTagDto, DsspTerminalCutEvidence, DsspTerminusCut, ExtremeCTagPolicy,
     FusionTagTerminus, IsoelectricBufferAuditDto, MIN_MATURE_CORE_LEN, MembraneNTermTopology,
     ProteinSolEvalOutcome, SolubleCoreCropDto, TagTerminus, TerminalBoundaryCapAuditDto,
-    TopologySpanDto, TopologySpanKind, evaluate_cleavage_and_mature_profile_with_options,
+    TerminalCapEvalRequest, TopologySpanDto, TopologySpanKind,
+    evaluate_cleavage_and_mature_profile_with_options,
     evaluate_isoelectric_buffer_audit_with_masked_cys, evaluate_n_degron_audit,
-    evaluate_protein_sol_with_seg_gate,
-    evaluate_target_core_boundary_caps_with_reference_and_sp_clamp, find_longest_poly_gln_tract,
+    evaluate_protein_sol_with_seg_gate, evaluate_target_core_boundary_caps,
+    find_longest_poly_gln_tract,
 };
 use pvault_core::types::{
     Construct, ConstructPos1, ConstructSpan1, FrameMaskRef, PolymerGapRun, PolypeptideSlice,
@@ -128,7 +129,7 @@ fn recover_upstream_n_cleavage_for_short_c_fusion(
 
 /// Applies a verified C-terminal built-in solubility/purification fusion tag (`FusionTagTerminus::CTerm`)
 /// onto `cp` **strictly before** `evaluate_isoelectric_buffer_audit_with_masked_cys` and
-/// `evaluate_target_core_boundary_caps_with_reference_and_sp` execute (`INV-W2A-THREE-PHASE-BIFURCATION-2`,
+/// `evaluate_target_core_boundary_caps` execute (`INV-W2A-THREE-PHASE-BIFURCATION-2`,
 /// `INV-PI-BINARY-CYS-MASK-1`).
 #[expect(
     clippy::cast_possible_truncation,
@@ -1684,12 +1685,11 @@ pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_fusion(
         cleavage_opts,
         builtin_fusion,
     );
-    let boundary_cap_audit = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
-        construct_slice,
-        &cleavage_profile,
-        reference_residues,
-        cleavage_opts.sp_override,
-        cleavage_opts.predicted_sp_clamp,
+    let boundary_cap_audit = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(construct_slice, &cleavage_profile)
+            .with_reference(reference_residues)
+            .with_sp_override(cleavage_opts.sp_override)
+            .with_sp_clamp(cleavage_opts.predicted_sp_clamp),
     );
     (cleavage_profile, buffer_audit, boundary_cap_audit)
 }
@@ -2974,12 +2974,11 @@ pub(crate) fn evaluate_cropped_cleavage_and_dssp_cap_with_precomputed(
             pvault_core::biophysics::PredictedSpClampPolicy::Retracted,
         )
     };
-    let mut cropped_cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
-        cropped_cap_poly,
-        &cropped_cp,
-        centroid_residues,
-        cap_sp_override,
-        cap_sp_clamp,
+    let mut cropped_cap = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(cropped_cap_poly, &cropped_cp)
+            .with_reference(centroid_residues)
+            .with_sp_override(cap_sp_override)
+            .with_sp_clamp(cap_sp_clamp),
     );
     if let Some(dssp_ctx) = dssp_boundary_ctx {
         let evidence = dssp_ctx.evaluate_slice_cuts(&DsspSliceBoundarySpec {

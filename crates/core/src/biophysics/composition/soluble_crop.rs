@@ -723,14 +723,70 @@ pub enum TmSpanOverride<'a> {
     Corroborated3d(&'a [TopologySpanDto]),
 }
 
-/// Cohesive request bundle for [`compute_soluble_core_crop_with_request`].
+/// Cohesive request bundle for [`compute_soluble_core_crop_with_request`] (`C3`).
+///
+/// When `intent` is `None`, applies intent-agnostic soluble-core TM excision
+/// (`TmCropPolicy::ExciseTmForSolubleCore`); when `Some(intent)`, applies compartment-aware
+/// cropping (`Membrane` preserves TM helices, `Secreted` isolates Type-I ectodomains, `Cytosolic`
+/// isolates Type-I intracellular domains).
 #[derive(Copy, Clone, Debug)]
 pub struct SolubleCoreCropRequest<'a> {
     pub slice: crate::types::PolypeptideSlice<'a>,
     pub explicit_anchors: &'a [ProtectedCoreAnchor],
     pub sp_override: SignalPeptideOverride,
-    pub intent: ConstructCompartmentIntent,
+    pub intent: Option<ConstructCompartmentIntent>,
     pub tm_override: TmSpanOverride<'a>,
+}
+
+impl<'a> SolubleCoreCropRequest<'a> {
+    /// Intent-agnostic soluble-core crop request with empty anchors, predicted SP, and 1D Hessa TM.
+    #[inline]
+    #[must_use]
+    pub const fn new(slice: crate::types::PolypeptideSlice<'a>) -> Self {
+        Self {
+            slice,
+            explicit_anchors: &[],
+            sp_override: SignalPeptideOverride::Predicted,
+            intent: None,
+            tm_override: TmSpanOverride::Predicted1d,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_anchors(mut self, explicit_anchors: &'a [ProtectedCoreAnchor]) -> Self {
+        self.explicit_anchors = explicit_anchors;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_sp_override(mut self, sp_override: SignalPeptideOverride) -> Self {
+        self.sp_override = sp_override;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_intent(mut self, intent: ConstructCompartmentIntent) -> Self {
+        self.intent = Some(intent);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_tm_override(mut self, tm_override: TmSpanOverride<'a>) -> Self {
+        self.tm_override = tm_override;
+        self
+    }
+
+    /// Suppresses all structurally refuted 1D predicted TM spans (`TmSpanOverride::SuppressAllRefuted`).
+    #[inline]
+    #[must_use]
+    pub const fn ignoring_tm(mut self) -> Self {
+        self.tm_override = TmSpanOverride::SuppressAllRefuted;
+        self
+    }
 }
 
 fn push_corroborated_tm_spans_full_frame(
@@ -1747,63 +1803,23 @@ pub fn compute_soluble_core_crop_with_anchors(
     slice: crate::types::PolypeptideSlice<'_>,
     explicit_anchors: &[ProtectedCoreAnchor],
 ) -> SolubleCoreCropDto {
-    compute_soluble_core_crop_with_anchors_and_sp(
-        slice,
-        explicit_anchors,
-        SignalPeptideOverride::Predicted,
+    compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(slice).with_anchors(explicit_anchors),
     )
 }
 
-/// Computes the deterministic 1-click soluble folded-core crop with explicit structural core
-/// anchors and an explicit [`SignalPeptideOverride`] (`INV-SP-CURATED-HYDRATION-PARITY`).
-#[must_use]
-pub fn compute_soluble_core_crop_with_anchors_and_sp(
-    slice: crate::types::PolypeptideSlice<'_>,
-    explicit_anchors: &[ProtectedCoreAnchor],
-    sp_override: SignalPeptideOverride,
-) -> SolubleCoreCropDto {
-    compute_soluble_core_crop_impl(
-        slice,
-        explicit_anchors,
-        TmCropPolicy::ExciseTmForSolubleCore,
-        sp_override,
-        TmSpanOverride::Predicted1d,
-    )
-}
-
-/// Computes the deterministic 1-click core crop honoring compartment intent:
-/// - [`ConstructCompartmentIntent::Membrane`]: preserves Hessa $\Delta G_{\text{app}} \le 0$
-///   transmembrane helices intact.
-/// - [`ConstructCompartmentIntent::Secreted`]: isolates Type-I single-pass ectodomains
-///   (`SP_end..TM_start`, `INV-D2-TYPE1-CROP-ORIENTATION-9`).
-/// - [`ConstructCompartmentIntent::Cytosolic`]: isolates Type-I single-pass intracellular
-///   domains (`TM_end..C_end`) when the post-TM1 ordered non-IDR core is `>= 40 aa`.
-#[must_use]
-pub fn compute_soluble_core_crop_with_anchors_sp_and_intent(
-    slice: crate::types::PolypeptideSlice<'_>,
-    explicit_anchors: &[ProtectedCoreAnchor],
-    sp_override: SignalPeptideOverride,
-    intent: ConstructCompartmentIntent,
-) -> SolubleCoreCropDto {
-    compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-        slice,
-        explicit_anchors,
-        sp_override,
-        intent,
-        tm_override: TmSpanOverride::Predicted1d,
-    })
-}
-
-/// Computes the deterministic 1-click core crop honoring compartment intent and an explicit
-/// [`TmSpanOverride`] (`INV-W2A-TM-COOP-DSSP-3`, `INV-W2A-TM-BUNDLE-RESCUE-4`).
+/// Computes the deterministic 1-click core crop honoring optional compartment intent, explicit
+/// structural core anchors, [`SignalPeptideOverride`], and [`TmSpanOverride`]
+/// (`INV-W2A-TM-COOP-DSSP-3`, `INV-W2A-TM-BUNDLE-RESCUE-4`, `C3`).
 #[must_use]
 pub fn compute_soluble_core_crop_with_request(
     req: &SolubleCoreCropRequest<'_>,
 ) -> SolubleCoreCropDto {
     let tm_policy = match req.intent {
-        ConstructCompartmentIntent::Membrane => TmCropPolicy::PreserveTmHelices,
-        ConstructCompartmentIntent::Secreted => TmCropPolicy::ExciseTmSecretedEctodomain,
-        ConstructCompartmentIntent::Cytosolic => TmCropPolicy::ExciseTmCytosolicIntracellular,
+        None => TmCropPolicy::ExciseTmForSolubleCore,
+        Some(ConstructCompartmentIntent::Membrane) => TmCropPolicy::PreserveTmHelices,
+        Some(ConstructCompartmentIntent::Secreted) => TmCropPolicy::ExciseTmSecretedEctodomain,
+        Some(ConstructCompartmentIntent::Cytosolic) => TmCropPolicy::ExciseTmCytosolicIntracellular,
     };
     compute_soluble_core_crop_impl(
         req.slice,
@@ -1811,39 +1827,6 @@ pub fn compute_soluble_core_crop_with_request(
         tm_policy,
         req.sp_override,
         req.tm_override,
-    )
-}
-
-/// Re-evaluates the canonical soluble folded-core crop (`recommended_span`),
-/// coiled-coil protection, `explicit_anchors` protection, and `MIN_FOLDED_CORE_LEN` bounds after a
-/// candidate 1D transmembrane span has been structurally refuted (`INV-WAVE5-TM-CHARGED-GUARD-1`,
-/// `INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
-#[must_use]
-pub fn compute_soluble_core_crop_ignoring_tm(
-    slice: crate::types::PolypeptideSlice<'_>,
-    explicit_anchors: &[ProtectedCoreAnchor],
-) -> SolubleCoreCropDto {
-    compute_soluble_core_crop_ignoring_tm_with_sp(
-        slice,
-        explicit_anchors,
-        SignalPeptideOverride::Predicted,
-    )
-}
-
-/// Re-evaluates the soluble folded-core crop ignoring refuted 1D TM spans while honoring an
-/// explicit [`SignalPeptideOverride`].
-#[must_use]
-pub fn compute_soluble_core_crop_ignoring_tm_with_sp(
-    slice: crate::types::PolypeptideSlice<'_>,
-    explicit_anchors: &[ProtectedCoreAnchor],
-    sp_override: SignalPeptideOverride,
-) -> SolubleCoreCropDto {
-    compute_soluble_core_crop_impl(
-        slice,
-        explicit_anchors,
-        TmCropPolicy::ExciseTmForSolubleCore,
-        sp_override,
-        TmSpanOverride::SuppressAllRefuted,
     )
 }
 
@@ -2244,13 +2227,12 @@ mod tests {
             oligomer_state: None,
             heptad_stutters: None,
         }];
-        let crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-            slice: crate::types::PolypeptideSlice::full_length(&res),
-            explicit_anchors: &[],
-            sp_override: SignalPeptideOverride::curated_flag(false),
-            intent: ConstructCompartmentIntent::Membrane,
-            tm_override: TmSpanOverride::Corroborated3d(&corrob),
-        });
+        let crop = compute_soluble_core_crop_with_request(
+            &SolubleCoreCropRequest::new(crate::types::PolypeptideSlice::full_length(&res))
+                .with_sp_override(SignalPeptideOverride::curated_flag(false))
+                .with_intent(ConstructCompartmentIntent::Membrane)
+                .with_tm_override(TmSpanOverride::Corroborated3d(&corrob)),
+        );
         let emitted_tms: Vec<ConstructSpan1> = crop
             .topology_spans
             .iter()
@@ -2290,13 +2272,13 @@ mod tests {
         let len_u16 = u16::try_from(res.len()).expect("len fits u16");
         let tms = [make_tm_span(3, 25, 3.2), make_tm_span(218, 240, 2.1)];
         let pdom = [ProtectedCoreAnchor::pfam_pdom(38, 493, len_u16)];
-        let guarded = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-            slice: crate::types::PolypeptideSlice::full_length(&res),
-            explicit_anchors: &pdom,
-            sp_override: SignalPeptideOverride::curated_flag(false),
-            intent: ConstructCompartmentIntent::Cytosolic,
-            tm_override: TmSpanOverride::Corroborated3d(&tms),
-        });
+        let guarded = compute_soluble_core_crop_with_request(
+            &SolubleCoreCropRequest::new(crate::types::PolypeptideSlice::full_length(&res))
+                .with_anchors(&pdom)
+                .with_sp_override(SignalPeptideOverride::curated_flag(false))
+                .with_intent(ConstructCompartmentIntent::Cytosolic)
+                .with_tm_override(TmSpanOverride::Corroborated3d(&tms)),
+        );
         assert!(
             !guarded.crop_applied,
             "internal TM strictly inside intact PfamPdom must abstain instead of bisecting domain: {guarded:?}"
@@ -2346,13 +2328,13 @@ mod tests {
             ProtectedCoreAnchor::pfam_pdom(10, 233, two_len),
             ProtectedCoreAnchor::pfam_pdom(245, 495, two_len),
         ];
-        let isolated = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-            slice: crate::types::PolypeptideSlice::full_length(&two_res),
-            explicit_anchors: &two_anchors,
-            sp_override: SignalPeptideOverride::curated_flag(false),
-            intent: ConstructCompartmentIntent::Cytosolic,
-            tm_override: TmSpanOverride::Corroborated3d(&two_tms),
-        });
+        let isolated = compute_soluble_core_crop_with_request(
+            &SolubleCoreCropRequest::new(crate::types::PolypeptideSlice::full_length(&two_res))
+                .with_anchors(&two_anchors)
+                .with_sp_override(SignalPeptideOverride::curated_flag(false))
+                .with_intent(ConstructCompartmentIntent::Cytosolic)
+                .with_tm_override(TmSpanOverride::Corroborated3d(&two_tms)),
+        );
         assert!(isolated.crop_applied);
         assert_eq!(
             isolated.recommended_span,

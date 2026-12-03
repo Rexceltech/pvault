@@ -3,10 +3,10 @@
 //! (`1D-01` .. `1D-17`).
 
 use pvault_core::biophysics::{
-    AaComposition, ConstructCompartmentIntent, TopologySpanKind, compute_soluble_core_crop,
-    count_coiled_coils_28, count_tm_helices_19, evaluate_cleavage_and_mature_profile,
-    evaluate_isoelectric_buffer_audit, instability_index_residues, longest_idr_seg20,
-    longest_idr_seg20_packed_with_termini,
+    AaComposition, ConstructCompartmentIntent, PackedTopologyInput, TopologySpanKind,
+    compute_soluble_core_crop, count_coiled_coils_28, count_tm_helices_19,
+    evaluate_cleavage_and_mature_profile, evaluate_isoelectric_buffer_audit,
+    instability_index_residues, longest_idr_seg20, longest_idr_seg20_packed,
 };
 use pvault_core::blosum::{BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
 use pvault_core::packed::pack_residues_5bit;
@@ -260,11 +260,11 @@ fn seg20_unknown_x_mask_and_mature_signal_peptide_exclusion() {
         "unknown XXXX masks must not be clamped to Tyrosine and flagged as IDR"
     );
     assert_eq!(
-        longest_idr_seg20_packed_with_termini(
+        longest_idr_seg20_packed(PackedTopologyInput::with_termini(
             &packed_buf,
             x_mask_seq.len(),
-            SequenceTermini::BOTH_INTACT
-        ),
+            SequenceTermini::BOTH_INTACT,
+        )),
         0
     );
 
@@ -285,11 +285,11 @@ fn seg20_unknown_x_mask_and_mature_signal_peptide_exclusion() {
         0
     );
     assert_eq!(
-        longest_idr_seg20_packed_with_termini(
+        longest_idr_seg20_packed(PackedTopologyInput::with_termini(
             &sp_packed,
             sp_plus_globular.len(),
-            SequenceTermini::BOTH_INTACT
-        ),
+            SequenceTermini::BOTH_INTACT,
+        )),
         0
     );
     // Genuine polar low-complexity leader before an explicit curated SP cleavage boundary is excised
@@ -1122,7 +1122,7 @@ fn campen_2008_table2_top_idp25_exact_values_rank_order_and_dimensional_homogene
 fn seg20_poly_leu_parity_sp_excised_coiled_coils_and_extinction_redox_convention() {
     use pvault_core::biophysics::{
         ExtinctionRedoxConvention, SignalPeptideOverride, count_coiled_coils_28_with_sp,
-        eval_construct_topology_packed_with_sp, eval_construct_topology_residues_with_sp,
+        eval_construct_topology_packed, eval_construct_topology_residues_with_sp,
         eval_idr_component_profile,
     };
 
@@ -1131,11 +1131,11 @@ fn seg20_poly_leu_parity_sp_excised_coiled_coils_and_extinction_redox_convention
     let poly_l_packed = pack_residues_5bit(&poly_l);
     assert_eq!(longest_idr_seg20(PolypeptideSlice::full_length(&poly_l)), 0);
     assert_eq!(
-        longest_idr_seg20_packed_with_termini(
+        longest_idr_seg20_packed(PackedTopologyInput::with_termini(
             &poly_l_packed,
             poly_l.len(),
-            SequenceTermini::BOTH_INTACT
-        ),
+            SequenceTermini::BOTH_INTACT,
+        )),
         0
     );
     assert!(
@@ -1157,11 +1157,13 @@ fn seg20_poly_leu_parity_sp_excised_coiled_coils_and_extinction_redox_convention
         PolypeptideSlice::full_length(&cc_leader_plus_glob),
         cur_sp,
     );
-    let topo_sp_pck = eval_construct_topology_packed_with_sp(
-        &packed_cc,
-        cc_leader_plus_glob.len(),
-        SequenceTermini::BOTH_INTACT,
-        cur_sp,
+    let topo_sp_pck = eval_construct_topology_packed(
+        PackedTopologyInput::with_termini(
+            &packed_cc,
+            cc_leader_plus_glob.len(),
+            SequenceTermini::BOTH_INTACT,
+        )
+        .with_sp_override(cur_sp),
     );
     assert_eq!(topo_sp.coiled_coils, 0);
     assert_eq!(topo_sp, topo_sp_pck);

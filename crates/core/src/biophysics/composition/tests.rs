@@ -5,19 +5,19 @@ use crate::biophysics::composition::{
     AaComposition, COILED_COIL_WINDOW, CoiledCoilOligomerState, ConstructTopologyMetrics,
     CoreAnchorKind, DEFAULT_TERMINAL_WINDOW_LEN, HESSA_TM_COOP_THRESHOLD_MCAL,
     HESSA_TM_INIT_THRESHOLD_MCAL, HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN, MAX_TERMINAL_WINDOW_LEN,
-    MIN_SIGNAL_PEPTIDE_SEQ_LEN, MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, ProtectedCoreAnchor,
-    SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10, SP_SCAN_WINDOW,
-    SP_UNPACK_WINDOW, SignalPeptideProvenance, SolubleCoreCropDto, TerminalBiophysMetrics,
-    TerminalMetricKind, TerminusKind, TopologySpanDto, TopologySpanKind,
-    compute_hydropathy_window_19_profile, compute_soluble_core_crop,
-    compute_soluble_core_crop_ignoring_tm, compute_soluble_core_crop_with_anchors,
-    count_coiled_coils_28, count_coiled_coils_28_packed, count_tm_helices_19,
-    count_tm_helices_19_packed_with_termini, eval_construct_topology_packed_with_termini,
+    MIN_SIGNAL_PEPTIDE_SEQ_LEN, MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, PackedTopologyInput,
+    ProtectedCoreAnchor, SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10,
+    SP_SCAN_WINDOW, SP_UNPACK_WINDOW, SignalPeptideProvenance, SolubleCoreCropDto,
+    SolubleCoreCropRequest, TerminalBiophysMetrics, TerminalMetricKind, TerminusKind,
+    TopologySpanDto, TopologySpanKind, compute_hydropathy_window_19_profile,
+    compute_soluble_core_crop, compute_soluble_core_crop_with_anchors,
+    compute_soluble_core_crop_with_request, count_coiled_coils_28, count_coiled_coils_28_packed,
+    count_tm_helices_19, count_tm_helices_19_packed, eval_construct_topology_packed,
     eval_construct_topology_residues, eval_terminal_biophysics_packed,
     eval_terminal_biophysics_residues, eval_terminal_biophysics_subwindow, hydropathy_window_19_at,
     inferred_len_bounds_for_mw, instability_index_packed_5bit, instability_index_residues,
-    longest_idr_seg20, longest_idr_seg20_packed_with_termini, max_hydropathy_window_19,
-    residue_charge_ph74, signal_peptide_cleavage_pos, signal_peptide_cleavage_pos_packed,
+    longest_idr_seg20, longest_idr_seg20_packed, max_hydropathy_window_19, residue_charge_ph74,
+    signal_peptide_cleavage_pos, signal_peptide_cleavage_pos_packed,
 };
 use crate::packed::pack_residues_5bit;
 use crate::types::{PolypeptideSlice, Residue, SequenceTermini};
@@ -62,7 +62,14 @@ fn test_three_surface_reexport_parity() {
         let extreme = parse_seq(&ch.to_string().repeat(40));
         let packed_ext = pack_residues_5bit(&extreme);
         assert_eq!(count_coiled_coils_28(&extreme), 0);
-        assert_eq!(count_coiled_coils_28_packed(&packed_ext, extreme.len()), 0);
+        assert_eq!(
+            count_coiled_coils_28_packed(PackedTopologyInput::with_termini(
+                &packed_ext,
+                extreme.len(),
+                crate::types::SequenceTermini::NONE,
+            )),
+            0
+        );
     }
 
     let seq = parse_seq("ACDEFGHIKLMNPQRSTVWY");
@@ -144,30 +151,26 @@ fn test_packed_vs_residues_equivalence_across_tail_remainders() {
         );
         assert_eq!(
             count_tm_helices_19(sub_slice),
-            count_tm_helices_19_packed_with_termini(
-                &packed,
-                sub.len(),
-                SequenceTermini::BOTH_INTACT
-            ),
+            count_tm_helices_19_packed(PackedTopologyInput::full_length(&packed, sub.len())),
             "count_tm_helices_19 mismatch at len={len}"
         );
         assert_eq!(
             count_coiled_coils_28(sub),
-            count_coiled_coils_28_packed(&packed, sub.len()),
+            count_coiled_coils_28_packed(PackedTopologyInput::with_termini(
+                &packed,
+                sub.len(),
+                SequenceTermini::NONE,
+            )),
             "count_coiled_coils_28 mismatch at len={len}"
         );
         assert_eq!(
             longest_idr_seg20(sub_slice),
-            longest_idr_seg20_packed_with_termini(&packed, sub.len(), SequenceTermini::BOTH_INTACT),
+            longest_idr_seg20_packed(PackedTopologyInput::full_length(&packed, sub.len())),
             "longest_idr_seg20 mismatch at len={len}"
         );
         assert_eq!(
             eval_construct_topology_residues(sub_slice),
-            eval_construct_topology_packed_with_termini(
-                &packed,
-                sub.len(),
-                SequenceTermini::BOTH_INTACT
-            ),
+            eval_construct_topology_packed(PackedTopologyInput::full_length(&packed, sub.len())),
             "eval_construct_topology mismatch at len={len}"
         );
 
@@ -251,7 +254,7 @@ fn test_subwindow_unaligned_bit_shifts_and_truncated_inputs() {
     );
     assert_eq!(instability_index_packed_5bit(&packed[..2], 20), 0.0);
     assert_eq!(
-        eval_construct_topology_packed_with_termini(&packed[..2], 40, SequenceTermini::BOTH_INTACT),
+        eval_construct_topology_packed(PackedTopologyInput::full_length(&packed[..2], 40)),
         ConstructTopologyMetrics::default()
     );
 }
@@ -390,8 +393,8 @@ fn test_terminal_gravy_canon_count_parity_with_non_canonical_and_all_x_windows()
 #[test]
 fn test_min_seq_len_for_coiled_coils_exact_tight_bounds() {
     use super::topology::{
-        COILED_COIL_MIN_REPEAT_STEP, COILED_COIL_SHORT_WINDOW, count_coiled_coils_28,
-        count_coiled_coils_28_packed, eval_construct_topology_packed_with_termini,
+        COILED_COIL_MIN_REPEAT_STEP, COILED_COIL_SHORT_WINDOW, PackedTopologyInput,
+        count_coiled_coils_28, count_coiled_coils_28_packed, eval_construct_topology_packed,
         eval_construct_topology_residues, min_seq_len_for_coiled_coils,
     };
     use crate::biophysics::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN;
@@ -411,13 +414,17 @@ fn test_min_seq_len_for_coiled_coils_exact_tight_bounds() {
     assert_eq!(cc14.len(), 14);
     let cc14_packed = pack_residues_5bit(&cc14);
     assert_eq!(count_coiled_coils_28(&cc14), 1);
-    assert_eq!(count_coiled_coils_28_packed(&cc14_packed, cc14.len()), 1);
-    let topo14_res = eval_construct_topology_residues(PolypeptideSlice::full_length(&cc14));
-    let topo14_pck = eval_construct_topology_packed_with_termini(
-        &cc14_packed,
-        cc14.len(),
-        SequenceTermini::BOTH_INTACT,
+    assert_eq!(
+        count_coiled_coils_28_packed(PackedTopologyInput::with_termini(
+            &cc14_packed,
+            cc14.len(),
+            SequenceTermini::NONE,
+        )),
+        1
     );
+    let topo14_res = eval_construct_topology_residues(PolypeptideSlice::full_length(&cc14));
+    let topo14_pck =
+        eval_construct_topology_packed(PackedTopologyInput::full_length(&cc14_packed, cc14.len()));
     assert_eq!(topo14_res.coiled_coils, 1);
     assert_eq!(topo14_res, topo14_pck);
 
@@ -427,21 +434,42 @@ fn test_min_seq_len_for_coiled_coils_exact_tight_bounds() {
     assert_eq!(cc29.len(), 29);
     let cc29_packed = pack_residues_5bit(&cc29);
     assert_eq!(count_coiled_coils_28(&cc29), 2);
-    assert_eq!(count_coiled_coils_28_packed(&cc29_packed, cc29.len()), 2);
+    assert_eq!(
+        count_coiled_coils_28_packed(PackedTopologyInput::with_termini(
+            &cc29_packed,
+            cc29.len(),
+            SequenceTermini::NONE,
+        )),
+        2
+    );
 
     // 21-aa ideal 3-heptad GCN4-like coiled coil (`L-E-E-L-K-E-K` x 3) achieves k = 1
     let cc21 = parse_seq("LEELKEKLEELKEKLEELKEK");
     assert_eq!(cc21.len(), 21);
     let cc21_packed = pack_residues_5bit(&cc21);
     assert_eq!(count_coiled_coils_28(&cc21), 1);
-    assert_eq!(count_coiled_coils_28_packed(&cc21_packed, cc21.len()), 1);
+    assert_eq!(
+        count_coiled_coils_28_packed(PackedTopologyInput::with_termini(
+            &cc21_packed,
+            cc21.len(),
+            SequenceTermini::NONE,
+        )),
+        1
+    );
 
     // 43-aa two 21-aa coiled coils separated by a 1-aa proline breaker (`21 + 1 + 21 = 43`) achieve k = 2
     let cc43 = parse_seq("LEELKEKLEELKEKLEELKEKPLEELKEKLEELKEKLEELKEK");
     assert_eq!(cc43.len(), 43);
     let cc43_packed = pack_residues_5bit(&cc43);
     assert_eq!(count_coiled_coils_28(&cc43), 2);
-    assert_eq!(count_coiled_coils_28_packed(&cc43_packed, cc43.len()), 2);
+    assert_eq!(
+        count_coiled_coils_28_packed(PackedTopologyInput::with_termini(
+            &cc43_packed,
+            cc43.len(),
+            SequenceTermini::NONE,
+        )),
+        2
+    );
 }
 
 #[test]
@@ -495,7 +523,11 @@ fn test_soluble_crop_ignoring_refuted_tm_preserves_cterm_metal_anchor_and_trims_
         "Unrefuted internal TM partitions before aa 61: {with_tm:?}"
     );
 
-    let ignoring_tm = compute_soluble_core_crop_ignoring_tm(seq_slice, &[cys_anchor]);
+    let ignoring_tm = compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(seq_slice)
+            .with_anchors(&[cys_anchor])
+            .ignoring_tm(),
+    );
     assert!(
         !ignoring_tm.has_any_transmembrane_span(),
         "Refuted TM mode must suppress TransmembraneHelix spans"
@@ -553,11 +585,7 @@ fn test_eval_idr_component_profile_matches_soluble_crop_spans_and_scores() {
 
 #[test]
 fn test_seg20_hydrophobic_parity_sp_excised_coiled_coil_and_redox_extinction_adt() {
-    use super::{
-        ExtinctionRedoxConvention, SignalPeptideOverride,
-        count_coiled_coils_28_packed_with_sp_hint, count_coiled_coils_28_packed_with_sp_override,
-        count_coiled_coils_28_packed_with_termini, count_coiled_coils_28_with_sp,
-    };
+    use super::{ExtinctionRedoxConvention, SignalPeptideOverride, count_coiled_coils_28_with_sp};
 
     // 1. Hydrophobic poly-Leu (L*25) and L_10 X_10 must return 0 across scalar, packed, topology, and spans
     for seq_str in ["LLLLLLLLLLLLLLLLLLLLLLLLL", "LLLLLLLLLLXXXXXXXXXX"] {
@@ -566,17 +594,13 @@ fn test_seg20_hydrophobic_parity_sp_excised_coiled_coil_and_redox_extinction_adt
         let slice = PolypeptideSlice::full_length(&seq);
         assert_eq!(longest_idr_seg20(slice), 0);
         assert_eq!(
-            longest_idr_seg20_packed_with_termini(&packed, seq.len(), SequenceTermini::BOTH_INTACT),
+            longest_idr_seg20_packed(PackedTopologyInput::full_length(&packed, seq.len())),
             0
         );
         assert_eq!(eval_construct_topology_residues(slice).longest_idr, 0);
         assert_eq!(
-            eval_construct_topology_packed_with_termini(
-                &packed,
-                seq.len(),
-                SequenceTermini::BOTH_INTACT
-            )
-            .longest_idr,
+            eval_construct_topology_packed(PackedTopologyInput::full_length(&packed, seq.len()))
+                .longest_idr,
             0
         );
         let prof = super::eval_idr_component_profile(slice);
@@ -590,32 +614,29 @@ fn test_seg20_hydrophobic_parity_sp_excised_coiled_coil_and_redox_extinction_adt
     for termini in [SequenceTermini::BOTH_INTACT, SequenceTermini::NONE] {
         let slice = PolypeptideSlice::with_termini(&sp_plus_cc, termini);
         let topo_res = eval_construct_topology_residues(slice);
-        let topo_pck =
-            eval_construct_topology_packed_with_termini(&packed_cc, sp_plus_cc.len(), termini);
+        let packed_in = PackedTopologyInput::with_termini(&packed_cc, sp_plus_cc.len(), termini);
+        let topo_pck = eval_construct_topology_packed(packed_in);
         assert_eq!(topo_res, topo_pck);
         assert_eq!(
             count_coiled_coils_28_with_sp(slice, SignalPeptideOverride::Predicted),
             topo_res.coiled_coils
         );
         assert_eq!(
-            count_coiled_coils_28_packed_with_termini(&packed_cc, sp_plus_cc.len(), termini),
+            count_coiled_coils_28_packed(packed_in),
             topo_res.coiled_coils
         );
         assert_eq!(
-            count_coiled_coils_28_packed_with_sp_override(
-                &packed_cc,
-                sp_plus_cc.len(),
-                termini,
-                SignalPeptideOverride::Predicted
+            count_coiled_coils_28_packed(
+                packed_in.with_sp_override(SignalPeptideOverride::Predicted),
             ),
             topo_res.coiled_coils
         );
         assert_eq!(
-            count_coiled_coils_28_packed_with_sp_hint(
+            count_coiled_coils_28_packed(PackedTopologyInput::with_sp_hint(
                 &packed_cc,
                 sp_plus_cc.len(),
-                termini.has_intact_n_term()
-            ),
+                termini.has_intact_n_term(),
+            )),
             topo_res.coiled_coils
         );
     }
@@ -742,11 +763,7 @@ fn test_syn5_tm_per_window_and_core_entropy_floor_tag_invariance() {
             "{label} must report 0 TM helices"
         );
         assert_eq!(
-            count_tm_helices_19_packed_with_termini(
-                &packed,
-                res.len(),
-                SequenceTermini::BOTH_INTACT
-            ),
+            count_tm_helices_19_packed(PackedTopologyInput::full_length(&packed, res.len())),
             0,
             "{label} packed must report 0 TM helices"
         );
@@ -872,7 +889,14 @@ fn test_coiled_coil_dual_window_norm_q8_precedence_parity() {
     let seq = parse_seq("LKQLEDKVEELLSKNYHLENEGWWWWLEELEEKLEELEEKLEELEEK");
     let packed = pack_residues_5bit(&seq);
     assert_eq!(count_coiled_coils_28(&seq), 2);
-    assert_eq!(count_coiled_coils_28_packed(&packed, seq.len()), 2);
+    assert_eq!(
+        count_coiled_coils_28_packed(PackedTopologyInput::with_termini(
+            &packed,
+            seq.len(),
+            SequenceTermini::NONE,
+        )),
+        2
+    );
 }
 
 /// Original unoptimized Hessa et al. (2007) reference formula using `f32::hypot` (`libm::hypotf`)

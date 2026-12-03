@@ -20,13 +20,13 @@ pub(super) fn rebuild_crop_with_3d_tms_and_idr(
     tm_spans: &[TopologySpanDto],
     spine: &PrecomputedChainSpine,
 ) -> SolubleCoreCropDto {
-    let mut crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-        slice: construct_slice,
-        explicit_anchors: anchors,
-        sp_override: effective_sp_override,
-        intent,
-        tm_override: TmSpanOverride::Corroborated3d(tm_spans),
-    });
+    let mut crop = compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(construct_slice)
+            .with_anchors(anchors)
+            .with_sp_override(effective_sp_override)
+            .with_intent(intent)
+            .with_tm_override(TmSpanOverride::Corroborated3d(tm_spans)),
+    );
     if let Some(track) = spine.disorder_track() {
         crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             &mut crop,

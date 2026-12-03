@@ -1423,76 +1423,98 @@ fn with_unpacked_5bit_codes<R, F: FnOnce(&[u8]) -> R>(
     }
 }
 
-/// Terminus-aware 5-bit packed Hessa et al. (2007) $\alpha$-TM helix counter (`INV-TERMINUS-BIOPHYS-GATING-2`):
-/// runs von Heijne `signal_peptide_cleavage_pos_packed` **iff** `termini.has_intact_n_term()`.
-#[inline]
-#[must_use]
-pub fn count_tm_helices_19_packed_with_termini(
-    packed_seq: &[u8],
-    seq_len: usize,
-    termini: SequenceTermini,
-) -> u8 {
-    count_tm_helices_19_packed_with_sp_override(
-        packed_seq,
-        seq_len,
-        termini,
-        SignalPeptideOverride::Predicted,
-    )
+/// Cohesive input bundle for 5-bit packed construct-topology evaluators (`C3`), consolidating
+/// terminus provenance, SP-hint fast-path gating, and explicit [`SignalPeptideOverride`].
+#[derive(Copy, Clone, Debug)]
+pub struct PackedTopologyInput<'a> {
+    pub packed_seq: &'a [u8],
+    pub seq_len: usize,
+    pub termini: SequenceTermini,
+    pub sp_override: SignalPeptideOverride,
 }
 
-/// Evaluates 5-bit packed Hessa et al. (2007) $\alpha$-TM helix count honoring an explicit
-/// [`SignalPeptideOverride`] (used by Sentinel Pass 3A on curated Swiss-Prot vaults).
+impl<'a> PackedTopologyInput<'a> {
+    /// Full-length sequence with intact N/C termini and predicted signal peptide evaluation.
+    #[inline]
+    #[must_use]
+    pub const fn full_length(packed_seq: &'a [u8], seq_len: usize) -> Self {
+        Self {
+            packed_seq,
+            seq_len,
+            termini: SequenceTermini::BOTH_INTACT,
+            sp_override: SignalPeptideOverride::Predicted,
+        }
+    }
+
+    /// Sequence with explicit [`SequenceTermini`] provenance and predicted signal peptide evaluation.
+    #[inline]
+    #[must_use]
+    pub const fn with_termini(
+        packed_seq: &'a [u8],
+        seq_len: usize,
+        termini: SequenceTermini,
+    ) -> Self {
+        Self {
+            packed_seq,
+            seq_len,
+            termini,
+            sp_override: SignalPeptideOverride::Predicted,
+        }
+    }
+
+    /// Sequence gated by a precomputed `may_have_sp` hint (e.g. `termini.has_intact_n_term() &&
+    /// soa.has_signal_peptide(seq_id)` on non-curated vaults).
+    #[inline]
+    #[must_use]
+    pub const fn with_sp_hint(packed_seq: &'a [u8], seq_len: usize, may_have_sp: bool) -> Self {
+        Self {
+            packed_seq,
+            seq_len,
+            termini: if may_have_sp {
+                SequenceTermini::BOTH_INTACT
+            } else {
+                SequenceTermini::NONE
+            },
+            sp_override: SignalPeptideOverride::Predicted,
+        }
+    }
+
+    /// Overrides the signal-peptide provenance policy (`Predicted` vs curated `FT SIGNAL`).
+    #[inline]
+    #[must_use]
+    pub const fn with_sp_override(mut self, sp_override: SignalPeptideOverride) -> Self {
+        self.sp_override = sp_override;
+        self
+    }
+}
+
+/// Evaluates 5-bit packed Hessa et al. (2007) $\alpha$-TM helix count honoring [`PackedTopologyInput`]
+/// (`INV-TERMINUS-BIOPHYS-GATING-2`, `C3`).
 #[inline]
 #[must_use]
-pub fn count_tm_helices_19_packed_with_sp_override(
-    packed_seq: &[u8],
-    seq_len: usize,
-    termini: SequenceTermini,
-    sp_override: SignalPeptideOverride,
-) -> u8 {
-    if seq_len < HESSA_TM_MIN_LEN || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+pub fn count_tm_helices_19_packed(input: PackedTopologyInput<'_>) -> u8 {
+    if input.seq_len < HESSA_TM_MIN_LEN
+        || input.packed_seq.len() < packed_5bit_byte_len(input.seq_len)
+    {
         return 0;
     }
-    with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
-        let prefix = &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)];
+    with_unpacked_5bit_codes(input.packed_seq, input.seq_len, |codes| {
+        let prefix = &codes[..input.seq_len.min(SP_HMM_UNPACK_WINDOW)];
         let sp = resolve_signal_peptide_from_codes(
             prefix,
-            seq_len,
-            termini.has_intact_n_term(),
-            sp_override,
+            input.seq_len,
+            input.termini.has_intact_n_term(),
+            input.sp_override,
         );
         let tm_start = tm_n_term_exclusion_end_codes(
             prefix,
-            seq_len,
-            termini.has_intact_n_term(),
+            input.seq_len,
+            input.termini.has_intact_n_term(),
             sp,
-            sp_override,
+            input.sp_override,
         );
         count_tm_helices_from_codes(&codes[tm_start..])
     })
-}
-
-/// Evaluates 5-bit packed Hessa et al. (2007) $\alpha$-TM helix count, running
-/// `signal_peptide_cleavage_pos_packed` only when `may_have_sp` is `true`
-/// (e.g. `termini.has_intact_n_term() && soa.has_signal_peptide(seq_id)` on non-curated vaults).
-#[inline]
-#[must_use]
-pub fn count_tm_helices_19_packed_with_sp_hint(
-    packed_seq: &[u8],
-    seq_len: usize,
-    may_have_sp: bool,
-) -> u8 {
-    let termini = if may_have_sp {
-        SequenceTermini::BOTH_INTACT
-    } else {
-        SequenceTermini::NONE
-    };
-    count_tm_helices_19_packed_with_sp_override(
-        packed_seq,
-        seq_len,
-        termini,
-        SignalPeptideOverride::Predicted,
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1506,24 +1528,6 @@ pub fn count_tm_helices_19_packed_with_sp_hint(
 #[must_use]
 pub fn count_coiled_coils_28(residues: &[Residue]) -> u8 {
     super::super::coiled_coil_hmm::count_coiled_coil_segments_residues(residues)
-}
-
-/// Counts non-overlapping Delorenzi & Speed (2002) `MARCOIL` 64-state windowless HMM coiled-coil
-/// segments directly from a 5-bit packed `.pvpack` sequence slice in $O(L)$ with 100% bit-exact
-/// parity against [`count_coiled_coils_28`] (`INV-CC-MARCOIL-PARITY-4`).
-#[inline]
-#[must_use]
-pub fn count_coiled_coils_28_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
-    if seq_len < super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN
-        || packed_seq.len() < packed_5bit_byte_len(seq_len)
-    {
-        return 0;
-    }
-    with_unpacked_5bit_codes(
-        packed_seq,
-        seq_len,
-        super::super::coiled_coil_hmm::count_coiled_coil_segments_codes,
-    )
 }
 
 /// Counts non-overlapping Delorenzi & Speed (2002) `MARCOIL` 64-state windowless HMM coiled-coil
@@ -1542,71 +1546,29 @@ pub fn count_coiled_coils_28_with_sp(
     count_coiled_coils_28(&residues[sp_end..])
 }
 
-/// Terminus-aware 5-bit packed `MARCOIL` coiled-coil segment counter (`INV-TERMINUS-BIOPHYS-GATING-2`):
-/// excises a predicted von Heijne N-terminal signal peptide **iff** `termini.has_intact_n_term()`,
-/// matching [`count_coiled_coils_28_with_sp`] bit-for-bit.
+/// Evaluates 5-bit packed mature-chain `MARCOIL` coiled-coil segment count honoring
+/// [`PackedTopologyInput`] (`INV-CC-MARCOIL-PARITY-4`, `C3`).
+///
+/// Pass `PackedTopologyInput::with_termini(packed, len, SequenceTermini::NONE)` to evaluate the
+/// raw sequence without N-terminal signal-peptide excision.
 #[inline]
 #[must_use]
-pub fn count_coiled_coils_28_packed_with_termini(
-    packed_seq: &[u8],
-    seq_len: usize,
-    termini: SequenceTermini,
-) -> u8 {
-    count_coiled_coils_28_packed_with_sp_override(
-        packed_seq,
-        seq_len,
-        termini,
-        SignalPeptideOverride::Predicted,
-    )
-}
-
-/// Evaluates 5-bit packed mature-chain `MARCOIL` coiled-coil segment count honoring an explicit
-/// [`SignalPeptideOverride`] (matching [`eval_construct_topology_packed_with_sp`] bit-for-bit).
-#[inline]
-#[must_use]
-pub fn count_coiled_coils_28_packed_with_sp_override(
-    packed_seq: &[u8],
-    seq_len: usize,
-    termini: SequenceTermini,
-    sp_override: SignalPeptideOverride,
-) -> u8 {
-    if seq_len < super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN
-        || packed_seq.len() < packed_5bit_byte_len(seq_len)
+pub fn count_coiled_coils_28_packed(input: PackedTopologyInput<'_>) -> u8 {
+    if input.seq_len < super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN
+        || input.packed_seq.len() < packed_5bit_byte_len(input.seq_len)
     {
         return 0;
     }
-    with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
+    with_unpacked_5bit_codes(input.packed_seq, input.seq_len, |codes| {
         let sp = resolve_signal_peptide_from_codes(
-            &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)],
-            seq_len,
-            termini.has_intact_n_term(),
-            sp_override,
+            &codes[..input.seq_len.min(SP_HMM_UNPACK_WINDOW)],
+            input.seq_len,
+            input.termini.has_intact_n_term(),
+            input.sp_override,
         );
-        let sp_end = usize::from(sp.cleavage_end).min(seq_len);
+        let sp_end = usize::from(sp.cleavage_end).min(input.seq_len);
         super::super::coiled_coil_hmm::count_coiled_coil_segments_codes(&codes[sp_end..])
     })
-}
-
-/// Evaluates 5-bit packed mature-chain `MARCOIL` coiled-coil segment count, running signal-peptide
-/// excision only when `may_have_sp` is `true`.
-#[inline]
-#[must_use]
-pub fn count_coiled_coils_28_packed_with_sp_hint(
-    packed_seq: &[u8],
-    seq_len: usize,
-    may_have_sp: bool,
-) -> u8 {
-    let termini = if may_have_sp {
-        SequenceTermini::BOTH_INTACT
-    } else {
-        SequenceTermini::NONE
-    };
-    count_coiled_coils_28_packed_with_sp_override(
-        packed_seq,
-        seq_len,
-        termini,
-        SignalPeptideOverride::Predicted,
-    )
 }
 
 /// Minimum number of canonical residues (`>= 50%` of the 20-aa `SEG` window) required for
@@ -1965,77 +1927,35 @@ pub(in crate::biophysics) fn longest_idr_seg20_from_slice(mature: &[Residue]) ->
     max_idr_len
 }
 
-/// Terminus-aware 5-bit packed `SEG20` longest IDR evaluator (`INV-TERMINUS-BIOPHYS-GATING-2`):
-/// runs von Heijne `signal_peptide_cleavage_pos_packed` **iff** `termini.has_intact_n_term()`.
+/// Evaluates 5-bit packed `SEG20` longest IDR length honoring [`PackedTopologyInput`]
+/// (`INV-TERMINUS-BIOPHYS-GATING-2`, `C3`).
 #[inline]
 #[must_use]
-pub fn longest_idr_seg20_packed_with_termini(
-    packed_seq: &[u8],
-    seq_len: usize,
-    termini: SequenceTermini,
-) -> u16 {
-    longest_idr_seg20_packed_with_sp_override(
-        packed_seq,
-        seq_len,
-        termini,
-        SignalPeptideOverride::Predicted,
-    )
-}
-
-/// Evaluates 5-bit packed `SEG20` longest IDR length honoring an explicit [`SignalPeptideOverride`]
-/// (used by Sentinel Pass 3A on curated Swiss-Prot vaults).
-#[inline]
-#[must_use]
-pub fn longest_idr_seg20_packed_with_sp_override(
-    packed_seq: &[u8],
-    seq_len: usize,
-    termini: SequenceTermini,
-    sp_override: SignalPeptideOverride,
-) -> u16 {
-    if seq_len < SEG_IDR_WINDOW || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+pub fn longest_idr_seg20_packed(input: PackedTopologyInput<'_>) -> u16 {
+    if input.seq_len < SEG_IDR_WINDOW
+        || input.packed_seq.len() < packed_5bit_byte_len(input.seq_len)
+    {
         return 0;
     }
     let mut prefix = [0u8; SP_HMM_UNPACK_WINDOW];
-    let n = unpack_prefix_5bit_codes(packed_seq, seq_len, &mut prefix);
+    let n = unpack_prefix_5bit_codes(input.packed_seq, input.seq_len, &mut prefix);
     let sp = resolve_signal_peptide_from_codes(
         &prefix[..n],
-        seq_len,
-        termini.has_intact_n_term(),
-        sp_override,
+        input.seq_len,
+        input.termini.has_intact_n_term(),
+        input.sp_override,
     );
-    let sp_end = usize::from(sp.cleavage_end).min(seq_len);
-    if seq_len.saturating_sub(sp_end) < SEG_IDR_WINDOW {
+    let sp_end = usize::from(sp.cleavage_end).min(input.seq_len);
+    if input.seq_len.saturating_sub(sp_end) < SEG_IDR_WINDOW {
         return 0;
     }
     let mut state = SegIdrRingState::new();
-    visit_packed_5bit_codes(packed_seq, seq_len, |pos, code| {
+    visit_packed_5bit_codes(input.packed_seq, input.seq_len, |pos, code| {
         if pos >= sp_end {
             state.step(code);
         }
     });
     state.max_idr_len
-}
-
-/// Evaluates 5-bit packed `SEG20` longest IDR length, running `signal_peptide_cleavage_pos_packed`
-/// only when `may_have_sp` is `true`.
-#[inline]
-#[must_use]
-pub fn longest_idr_seg20_packed_with_sp_hint(
-    packed_seq: &[u8],
-    seq_len: usize,
-    may_have_sp: bool,
-) -> u16 {
-    let termini = if may_have_sp {
-        SequenceTermini::BOTH_INTACT
-    } else {
-        SequenceTermini::NONE
-    };
-    longest_idr_seg20_packed_with_sp_override(
-        packed_seq,
-        seq_len,
-        termini,
-        SignalPeptideOverride::Predicted,
-    )
 }
 
 /// Evaluates all four construct-topology sequence properties (`has_signal_peptide`,
@@ -2094,52 +2014,31 @@ pub(in crate::biophysics) fn eval_construct_topology_residues_with_sp_and_tm_hin
     }
 }
 
-/// Terminus-aware 5-bit packed construct-topology evaluator (`INV-TERMINUS-BIOPHYS-GATING-2`).
+/// Terminus-aware 5-bit packed construct-topology evaluator honoring [`PackedTopologyInput`]
+/// (`INV-TERMINUS-BIOPHYS-GATING-2`, `C3`).
 #[inline]
 #[must_use]
-pub fn eval_construct_topology_packed_with_termini(
-    packed_seq: &[u8],
-    seq_len: usize,
-    termini: SequenceTermini,
-) -> ConstructTopologyMetrics {
-    eval_construct_topology_packed_with_sp(
-        packed_seq,
-        seq_len,
-        termini,
-        SignalPeptideOverride::Predicted,
-    )
-}
-
-/// Terminus-aware 5-bit packed construct-topology evaluator honoring an explicit
-/// [`SignalPeptideOverride`].
-#[inline]
-#[must_use]
-pub fn eval_construct_topology_packed_with_sp(
-    packed_seq: &[u8],
-    seq_len: usize,
-    termini: SequenceTermini,
-    sp_override: SignalPeptideOverride,
-) -> ConstructTopologyMetrics {
-    if seq_len < super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN
-        || packed_seq.len() < packed_5bit_byte_len(seq_len)
+pub fn eval_construct_topology_packed(input: PackedTopologyInput<'_>) -> ConstructTopologyMetrics {
+    if input.seq_len < super::super::coiled_coil_hmm::COILED_COIL_MIN_SPAN_LEN
+        || input.packed_seq.len() < packed_5bit_byte_len(input.seq_len)
     {
         return ConstructTopologyMetrics::default();
     }
-    with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
-        let prefix = &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)];
+    with_unpacked_5bit_codes(input.packed_seq, input.seq_len, |codes| {
+        let prefix = &codes[..input.seq_len.min(SP_HMM_UNPACK_WINDOW)];
         let sp = resolve_signal_peptide_from_codes(
             prefix,
-            seq_len,
-            termini.has_intact_n_term(),
-            sp_override,
+            input.seq_len,
+            input.termini.has_intact_n_term(),
+            input.sp_override,
         );
-        let sp_end = usize::from(sp.cleavage_end).min(seq_len);
+        let sp_end = usize::from(sp.cleavage_end).min(input.seq_len);
         let tm_start = tm_n_term_exclusion_end_codes(
             prefix,
-            seq_len,
-            termini.has_intact_n_term(),
+            input.seq_len,
+            input.termini.has_intact_n_term(),
             sp,
-            sp_override,
+            input.sp_override,
         );
         let tm_helices = count_tm_helices_from_codes(&codes[tm_start..]);
         let coiled_coils =
@@ -2230,22 +2129,26 @@ mod commit5_signalp_hmm_tests {
         );
 
         // Packed vs unpacked 70-aa parity + single-threshold INV-BIOPHYS-PARITY with
-        // `count_tm_helices_19_packed_with_sp_hint` across boundary lengths 60..=75.
+        // `count_tm_helices_19_packed` across boundary lengths 60..=75.
         for len in 60..=igk.len() {
             let sub = &igk[..len];
             let packed = pack_residues_5bit(sub);
             let topo = eval_construct_topology_residues(PolypeptideSlice::full_length(sub));
             assert_eq!(
                 topo,
-                eval_construct_topology_packed_with_termini(
+                eval_construct_topology_packed(PackedTopologyInput::with_termini(
                     &packed,
                     len,
-                    SequenceTermini::BOTH_INTACT
-                ),
+                    SequenceTermini::BOTH_INTACT,
+                )),
                 "packed/unpacked topology parity mismatch at len={len}"
             );
             assert_eq!(
-                count_tm_helices_19_packed_with_sp_hint(&packed, len, topo.has_signal_peptide),
+                count_tm_helices_19_packed(PackedTopologyInput::with_sp_hint(
+                    &packed,
+                    len,
+                    topo.has_signal_peptide,
+                )),
                 topo.tm_helices,
                 "INV-BIOPHYS-PARITY mismatch at len={len}"
             );
@@ -2254,11 +2157,11 @@ mod commit5_signalp_hmm_tests {
             let packed = pack_residues_5bit(seq);
             let topo = eval_construct_topology_residues(PolypeptideSlice::full_length(seq));
             assert_eq!(
-                count_tm_helices_19_packed_with_sp_hint(
+                count_tm_helices_19_packed(PackedTopologyInput::with_sp_hint(
                     &packed,
                     seq.len(),
-                    topo.has_signal_peptide
-                ),
+                    topo.has_signal_peptide,
+                )),
                 topo.tm_helices,
                 "single-threshold SP/TM hint parity must hold for every sequence"
             );

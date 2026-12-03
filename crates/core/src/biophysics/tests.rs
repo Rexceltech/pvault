@@ -756,11 +756,11 @@ fn test_count_tm_helices_19_residues_and_packed_parity() {
     );
     let short_packed = pack_residues_5bit(&short_tm);
     assert_eq!(
-        count_tm_helices_19_packed_with_termini(
+        count_tm_helices_19_packed(PackedTopologyInput::with_termini(
             &short_packed,
             short_tm.len(),
-            SequenceTermini::BOTH_INTACT
-        ),
+            SequenceTermini::BOTH_INTACT,
+        )),
         0
     );
     let raw_short = RawSeqBiophys::from_polypeptide(PolypeptideSlice::full_length(&short_tm));
@@ -775,11 +775,11 @@ fn test_count_tm_helices_19_residues_and_packed_parity() {
     );
     let sol_packed = pack_residues_5bit(&soluble);
     assert_eq!(
-        count_tm_helices_19_packed_with_termini(
+        count_tm_helices_19_packed(PackedTopologyInput::with_termini(
             &sol_packed,
             soluble.len(),
-            SequenceTermini::BOTH_INTACT
-        ),
+            SequenceTermini::BOTH_INTACT,
+        )),
         0
     );
     assert_eq!(
@@ -795,11 +795,11 @@ fn test_count_tm_helices_19_residues_and_packed_parity() {
     );
     let single_packed = pack_residues_5bit(&single_tm);
     assert_eq!(
-        count_tm_helices_19_packed_with_termini(
+        count_tm_helices_19_packed(PackedTopologyInput::with_termini(
             &single_packed,
             single_tm.len(),
-            SequenceTermini::BOTH_INTACT
-        ),
+            SequenceTermini::BOTH_INTACT,
+        )),
         1
     );
     assert_eq!(
@@ -818,11 +818,11 @@ fn test_count_tm_helices_19_residues_and_packed_parity() {
     );
     let multi_packed = pack_residues_5bit(&multi_tm);
     assert_eq!(
-        count_tm_helices_19_packed_with_termini(
+        count_tm_helices_19_packed(PackedTopologyInput::with_termini(
             &multi_packed,
             multi_tm.len(),
-            SequenceTermini::BOTH_INTACT
-        ),
+            SequenceTermini::BOTH_INTACT,
+        )),
         3
     );
     let multi_dto =
@@ -849,11 +849,11 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     );
     assert_eq!(count_tm_helices_19(full(&sp_soluble)), 0);
     assert_eq!(
-        count_tm_helices_19_packed_with_termini(
+        count_tm_helices_19_packed(PackedTopologyInput::with_termini(
             &sp_packed,
             sp_soluble.len(),
-            SequenceTermini::BOTH_INTACT
-        ),
+            SequenceTermini::BOTH_INTACT,
+        )),
         0
     );
     let topo_sp = eval_construct_topology_residues(full(&sp_soluble));
@@ -862,11 +862,11 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     assert_eq!(topo_sp.tm_helices, 0);
     assert_eq!(
         topo_sp,
-        eval_construct_topology_packed_with_termini(
+        eval_construct_topology_packed(PackedTopologyInput::with_termini(
             &sp_packed,
             sp_soluble.len(),
-            SequenceTermini::BOTH_INTACT
-        )
+            SequenceTermini::BOTH_INTACT,
+        ))
     );
 
     // 1b. von Heijne [-3, -1] weight matrix peak selection & P1' != Pro inhibition:
@@ -896,7 +896,14 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     let cc_seq = parse_seq("AAALKELEKLLKELEKLLKELEKLLKELEKLLKELEKLAAA");
     let cc_packed = pack_residues_5bit(&cc_seq);
     assert_eq!(count_coiled_coils_28(&cc_seq), 1);
-    assert_eq!(count_coiled_coils_28_packed(&cc_packed, cc_seq.len()), 1);
+    assert_eq!(
+        count_coiled_coils_28_packed(PackedTopologyInput::with_termini(
+            &cc_packed,
+            cc_seq.len(),
+            SequenceTermini::NONE,
+        )),
+        1
+    );
 
     // 4. Low-complexity poly-GS IDR linker (30 residues of GSGS...) flanked by high-complexity globular regions:
     let idr_seq =
@@ -906,13 +913,16 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     assert!(idr_len >= 30, "expected longest_idr >= 30, got {idr_len}");
     assert_eq!(
         idr_len,
-        longest_idr_seg20_packed_with_termini(
+        longest_idr_seg20_packed(PackedTopologyInput::with_termini(
             &idr_packed,
             idr_seq.len(),
-            SequenceTermini::BOTH_INTACT
-        )
+            SequenceTermini::BOTH_INTACT,
+        ))
     );
+}
 
+#[test]
+fn test_topology_component_mask_zone_pruning_soundness() {
     // 5. Component-wise TopologyComponentMask zone pruning soundness:
     // Member A: (tm=2, cc=0, sp=true), Member B: (tm=0, cc=2, sp=false)
     // Component-wise min = (tm=0, cc=0, sp=false), max = (tm=2, cc=2, sp=true).
@@ -985,18 +995,33 @@ fn test_topology_component_mask_require_sp_or_tm_zone_bounds() {
 #[test]
 fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
     use crate::packed::pack_residues_5bit;
+    use crate::types::SequenceTermini;
 
     // 1. Canonical GCN4 leucine zipper (P03069, 32 aa) -> 1 coiled coil, ParallelDimer (N at a):
     let gcn4 = parse_seq("MKQLEDKVEELLSKNYHLENEVARLKKLVGER");
     let gcn4_packed = pack_residues_5bit(&gcn4);
     assert_eq!(count_coiled_coils_28(&gcn4), 1);
-    assert_eq!(count_coiled_coils_28_packed(&gcn4_packed, gcn4.len()), 1);
+    assert_eq!(
+        count_coiled_coils_28_packed(PackedTopologyInput::with_termini(
+            &gcn4_packed,
+            gcn4.len(),
+            SequenceTermini::NONE,
+        )),
+        1
+    );
 
     // 2. Non-leucine Tropomyosin (P09493, aa 92..126, zero Leucines at a/d, buried N switch at a):
     let tpm1 = parse_seq("RRIQLVEEELDRAQERLATALQKLEEAEKAADESER");
     let tpm1_packed = pack_residues_5bit(&tpm1);
     assert_eq!(count_coiled_coils_28(&tpm1), 1);
-    assert_eq!(count_coiled_coils_28_packed(&tpm1_packed, tpm1.len()), 1);
+    assert_eq!(
+        count_coiled_coils_28_packed(PackedTopologyInput::with_termini(
+            &tpm1_packed,
+            tpm1.len(),
+            SequenceTermini::NONE,
+        )),
+        1
+    );
 
     // 3. Monomeric Alanine-core charged single alpha-helices ((AEEAKKE)_4, (AEEEKKE)_4),
     // coreless N/A or N/C acidic repeats ((NEEAEEE)_4, (NEECEEE)_4), and transmembrane helices
@@ -1013,12 +1038,19 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
         let pck = pack_residues_5bit(neg);
         assert_eq!(count_coiled_coils_28(neg), 0, "failed on neg={idx}");
         assert_eq!(
-            count_coiled_coils_28_packed(&pck, neg.len()),
+            count_coiled_coils_28_packed(PackedTopologyInput::with_termini(
+                &pck,
+                neg.len(),
+                SequenceTermini::NONE,
+            )),
             0,
             "failed packed on neg={idx}"
         );
     }
+}
 
+#[test]
+fn test_harbury_oligomer_stutter_and_idr_retention() {
     // 4. Harbury (1993) oligomer state classification (ParallelDimer vs Trimer vs Tetramer):
     // ParallelDimer: I at a, L at d ((IEKLKKE)_4)
     let dimer_seq = parse_seq("IEKLKKEIEKLKKEIEKLKKEIEKLKKE");
@@ -1511,8 +1543,9 @@ fn test_wave4_juxta_sp_and_terminal_tm_anchor_bounds() {
 fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
     use crate::biophysics::{
         AaComposition, BLACK_MOULD_SHIFTED_HYDROPHOBICITY, ConstructCompartmentIntent,
-        evaluate_cleavage_and_mature_profile, evaluate_isoelectric_buffer_audit,
-        evaluate_target_core_boundary_caps_with_reference, is_sap_hydrophobic_patch_center,
+        TerminalCapEvalRequest, evaluate_cleavage_and_mature_profile,
+        evaluate_isoelectric_buffer_audit, evaluate_target_core_boundary_caps,
+        is_sap_hydrophobic_patch_center,
     };
 
     // 1. Shifted Black & Mould (1991) scale (`Gly = 0.0`, `[-0.501, +0.499]`) & patch center set
@@ -1590,10 +1623,8 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
     );
     let flz13_cleavage =
         evaluate_cleavage_and_mature_profile(flz13_slice, ConstructCompartmentIntent::Cytosolic);
-    let flz13_cap = evaluate_target_core_boundary_caps_with_reference(
-        flz13_slice,
-        &flz13_cleavage,
-        Some(&n_ext_ref),
+    let flz13_cap = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(flz13_slice, &flz13_cleavage).with_reference(Some(&n_ext_ref)),
     );
     assert_eq!(flz13_cap.snapped_span.map(|s| s.start_1based()), Some(1));
     assert!(
@@ -1763,16 +1794,17 @@ fn test_termini_gated_topology_egfr_and_internal_slice_parity() {
     ] {
         let slice = PolypeptideSlice::with_termini(&egfr_like, termini);
         let u_topo = eval_construct_topology_residues(slice);
-        let p_topo =
-            eval_construct_topology_packed_with_termini(&packed_egfr, egfr_like.len(), termini);
+        let packed_input =
+            PackedTopologyInput::with_termini(&packed_egfr, egfr_like.len(), termini);
+        let p_topo = eval_construct_topology_packed(packed_input);
         assert_eq!(u_topo, p_topo);
         assert_eq!(
             count_tm_helices_19(slice),
-            count_tm_helices_19_packed_with_termini(&packed_egfr, egfr_like.len(), termini)
+            count_tm_helices_19_packed(packed_input)
         );
         assert_eq!(
             longest_idr_seg20(slice),
-            longest_idr_seg20_packed_with_termini(&packed_egfr, egfr_like.len(), termini)
+            longest_idr_seg20_packed(packed_input)
         );
         let raw_bio = RawSeqBiophys::from_polypeptide(slice);
         assert_eq!(raw_bio.has_signal_peptide(), termini.has_intact_n_term());
@@ -2110,11 +2142,9 @@ fn test_x_residue_tm_helices_hessa_parity_across_ingest_dto_and_packed() {
         let poly = PolypeptideSlice::full_length(&seq);
         let raw = RawSeqBiophys::from_polypeptide(poly);
         let dto = BiophysicsSummaryDto::from_polypeptide(poly);
-        let packed_tm = count_tm_helices_19_packed_with_sp_override(
-            &packed,
-            seq.len(),
-            SequenceTermini::BOTH_INTACT,
-            SignalPeptideOverride::Predicted,
+        let packed_tm = count_tm_helices_19_packed(
+            PackedTopologyInput::with_termini(&packed, seq.len(), SequenceTermini::BOTH_INTACT)
+                .with_sp_override(SignalPeptideOverride::Predicted),
         );
         assert_eq!(
             unpack_topology_tm(raw.topology_q),
@@ -2443,11 +2473,8 @@ fn test_wave_a1_membrane_tm_crop_preservation_and_positive_inside_topology() {
         "VVVVLLLLIIIIVVVVLLLLIII",                          // TM2 (23 aa)
         "KKRRDDEEQQ"                                        // C-tail (10 aa)
     ));
-    let crop_mem = compute_soluble_core_crop_with_anchors_sp_and_intent(
-        full(&seq),
-        &[],
-        SignalPeptideOverride::Predicted,
-        ConstructCompartmentIntent::Membrane,
+    let crop_mem = compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(full(&seq)).with_intent(ConstructCompartmentIntent::Membrane),
     );
     let tm_spans: Vec<_> = crop_mem
         .topology_spans

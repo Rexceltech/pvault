@@ -2429,7 +2429,7 @@ fn resolve_post_tag_sp_cleavage_end(
 }
 
 /// Single-source tag-aware N-terminal signal-peptide localization + terminal engineering cassette
-/// scan shared across [`super::composition::compute_soluble_core_crop_with_anchors_and_sp`] and
+/// scan shared across [`super::composition::compute_soluble_core_crop_with_request`] and
 /// [`super::developability::evaluate_cleavage_and_mature_profile_with_options`] (`INV-SEAM-4`).
 #[must_use]
 pub fn localize_tag_aware_signal_peptide(

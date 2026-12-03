@@ -929,10 +929,21 @@ fn test_step1_cassette_crop_anchor_alignment_and_boundary_cap_invariance() {
         ConstructCompartmentIntent::Cytosolic,
     );
     assert_eq!(
-        evaluate_target_core_boundary_caps(full(&clean_dom), &prof_clean).defect_locus,
-        evaluate_target_core_boundary_caps(full(&c_his_dom), &prof_chis).defect_locus
+        evaluate_target_core_boundary_caps(&TerminalCapEvalRequest::new(
+            full(&clean_dom),
+            &prof_clean,
+        ))
+        .defect_locus,
+        evaluate_target_core_boundary_caps(&TerminalCapEvalRequest::new(
+            full(&c_his_dom),
+            &prof_chis,
+        ))
+        .defect_locus
     );
+}
 
+#[test]
+fn test_step1_unpartitionable_multipass_tm_with_sp_and_tags_resets_crop() {
     // Unpartitionable multi-pass TM + SP + tag (no >= 40 aa soluble domain) must reset to 1..=seq_len with crop_applied == false
     let multipass_tm_body =
         "KDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDK";
@@ -970,10 +981,8 @@ fn test_reference_boundary_caps_preserve_tag_invariance_and_detect_biological_tr
         full(&wt_c_his),
         ConstructCompartmentIntent::Cytosolic,
     );
-    let cap_wt_chis = evaluate_target_core_boundary_caps_with_reference(
-        full(&wt_c_his),
-        &prof_wt_chis,
-        Some(&ref_wt),
+    let cap_wt_chis = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(full(&wt_c_his), &prof_wt_chis).with_reference(Some(&ref_wt)),
     );
     assert!(
         !cap_wt_chis.cuts_structured_element,
@@ -988,10 +997,8 @@ fn test_reference_boundary_caps_preserve_tag_invariance_and_detect_biological_tr
         full(&trunc_c_his),
         ConstructCompartmentIntent::Cytosolic,
     );
-    let cap_trunc = evaluate_target_core_boundary_caps_with_reference(
-        full(&trunc_c_his),
-        &prof_trunc,
-        Some(&ref_wt),
+    let cap_trunc = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(full(&trunc_c_his), &prof_trunc).with_reference(Some(&ref_wt)),
     );
     assert!(cap_trunc.cuts_structured_element);
 }
@@ -1310,7 +1317,8 @@ fn signal_peptide_snap_boundary_raw_and_his6_before_sp_ins() {
     // 1. Raw SP snaps cleanly past cleavage boundary (1..=24 -> 25..=110)
     let prof_raw =
         evaluate_cleavage_and_mature_profile(full(&ins_raw), ConstructCompartmentIntent::Cytosolic);
-    let cap_raw = evaluate_target_core_boundary_caps(full(&ins_raw), &prof_raw);
+    let cap_raw =
+        evaluate_target_core_boundary_caps(&TerminalCapEvalRequest::new(full(&ins_raw), &prof_raw));
     assert!(cap_raw.hydrophobic_overhang);
     assert_eq!(
         cap_raw.snapped_span,
@@ -1330,7 +1338,10 @@ fn signal_peptide_snap_boundary_raw_and_his6_before_sp_ins() {
     );
 
     // 2a. Without reference: snaps strictly past SP (38..=123, never 15..=123)
-    let cap_no_ref = evaluate_target_core_boundary_caps(full(&his6_before_sp_ins), &prof_his_ins);
+    let cap_no_ref = evaluate_target_core_boundary_caps(&TerminalCapEvalRequest::new(
+        full(&his6_before_sp_ins),
+        &prof_his_ins,
+    ));
     assert_eq!(
         cap_no_ref.snapped_span,
         ConstructSpan1::from_raw_1based(38, 123)
@@ -1347,11 +1358,9 @@ fn signal_peptide_snap_boundary_raw_and_his6_before_sp_ins() {
     // 2b. With N-terminally extended reference centroid (triggering n_cuts_ref on MALW...):
     //     MUST preserve uncleaved_sp_end snap at 38..=123 instead of regressing to 15..=123!
     let extended_ref = parse_seq(&format!("AAAA{INS_HUMAN}"));
-    let cap_with_ref = evaluate_target_core_boundary_caps_with_reference_and_sp(
-        full(&his6_before_sp_ins),
-        &prof_his_ins,
-        Some(&extended_ref),
-        crate::biophysics::SignalPeptideOverride::Predicted,
+    let cap_with_ref = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(full(&his6_before_sp_ins), &prof_his_ins)
+            .with_reference(Some(&extended_ref)),
     );
     assert_eq!(
         cap_with_ref.snapped_span,
@@ -1368,10 +1377,10 @@ fn signal_peptide_snap_boundary_raw_and_his6_before_sp_ins() {
     );
 
     // 2c. Curated full-construct cleavage_end = Some(37) rebases by core_s0=13 -> 38..=123
-    let cap_curated_37 = evaluate_target_core_boundary_caps_with_sp(
-        full(&his6_before_sp_ins),
-        &prof_his_ins,
-        crate::biophysics::SignalPeptideOverride::curated_with_end(true, 37),
+    let cap_curated_37 = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(full(&his6_before_sp_ins), &prof_his_ins).with_sp_override(
+            crate::biophysics::SignalPeptideOverride::curated_with_end(true, 37),
+        ),
     );
     assert_eq!(
         cap_curated_37.snapped_span,
@@ -1394,8 +1403,10 @@ fn signal_peptide_snap_boundary_raw_and_his6_before_sp_ins() {
         prof_sec.mature_span,
         ConstructSpan1::from_raw_1based(25, 110)
     );
-    let cap_sec =
-        evaluate_target_core_boundary_caps_with_sp(full(&ins_raw), &prof_sec, curated_unlocalized);
+    let cap_sec = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(full(&ins_raw), &prof_sec)
+            .with_sp_override(curated_unlocalized),
+    );
     assert!(
         cap_sec
             .boundary_note
@@ -1416,7 +1427,8 @@ fn wave3b_dssp_3d_terminal_cuts_preserve_sp_suppress_half_fold_snap_and_rebase()
     let seq = parse_seq("VVTSGDKQNSTGDKQNSTGDKQNSTGDKQNSTGDKQNSTGDKQNVV");
     let prof =
         evaluate_cleavage_and_mature_profile(full(&seq), ConstructCompartmentIntent::Cytosolic);
-    let mut cap = evaluate_target_core_boundary_caps(full(&seq), &prof);
+    let mut cap =
+        evaluate_target_core_boundary_caps(&TerminalCapEvalRequest::new(full(&seq), &prof));
     assert!(!cap.hydrophobic_overhang);
     assert!(!cap.has_cap_defect());
     cap.apply_dssp_3d_terminal_cuts(DsspTerminalCutEvidence {
@@ -1477,7 +1489,8 @@ fn wave3b_dssp_3d_terminal_cuts_preserve_sp_suppress_half_fold_snap_and_rebase()
     let ins_raw = parse_seq(INS_HUMAN);
     let ins_prof =
         evaluate_cleavage_and_mature_profile(full(&ins_raw), ConstructCompartmentIntent::Cytosolic);
-    let mut ins_cap = evaluate_target_core_boundary_caps(full(&ins_raw), &ins_prof);
+    let mut ins_cap =
+        evaluate_target_core_boundary_caps(&TerminalCapEvalRequest::new(full(&ins_raw), &ins_prof));
     assert_eq!(
         ins_cap.snapped_span,
         ConstructSpan1::from_raw_1based(25, 110)
@@ -1512,7 +1525,6 @@ fn wave3b_dssp_3d_terminal_cuts_preserve_sp_suppress_half_fold_snap_and_rebase()
 
 #[test]
 fn wave1b_predicted_sp_clamp_and_terminal_caps_rebasing() {
-    use crate::biophysics::SignalPeptideOverride;
     use crate::types::ConstructPos1;
     use core::num::NonZeroU16;
     const INS_HUMAN: &str = "MALWMRLLPLLALLALWGPDPAAAFVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPLALEGSLQKRGIVEQCCTSICSLYQLENYCN";
@@ -1542,11 +1554,9 @@ fn wave1b_predicted_sp_clamp_and_terminal_caps_rebasing() {
         opts_clamped,
     );
     assert_eq!(prof_clamped_cyto.cleavage_pos, None);
-    let cap_clamped = evaluate_target_core_boundary_caps_with_sp_and_clamp(
-        full(&ins_raw),
-        &prof_clamped_cyto,
-        SignalPeptideOverride::Predicted,
-        clamped_policy,
+    let cap_clamped = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(full(&ins_raw), &prof_clamped_cyto)
+            .with_sp_clamp(clamped_policy),
     );
     assert_eq!(
         cap_clamped.snapped_span,
@@ -1565,11 +1575,9 @@ fn wave1b_predicted_sp_clamp_and_terminal_caps_rebasing() {
         opts_retracted,
     );
     assert_eq!(prof_retracted.cleavage_pos, None);
-    let cap_retracted = evaluate_target_core_boundary_caps_with_sp_and_clamp(
-        full(&ins_raw),
-        &prof_retracted,
-        SignalPeptideOverride::Predicted,
-        PredictedSpClampPolicy::Retracted,
+    let cap_retracted = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(full(&ins_raw), &prof_retracted)
+            .with_sp_clamp(PredictedSpClampPolicy::Retracted),
     );
     assert!(
         cap_retracted
