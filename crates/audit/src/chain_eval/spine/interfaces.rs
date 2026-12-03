@@ -46,52 +46,68 @@ pub(crate) struct InterfaceChainProjection<'a> {
     pub(crate) disulfide_mask: &'a mut FrameMask<Construct>,
 }
 
-fn prepare_interchain_disulfide_buffers<'a>(
-    atoms: &[BackboneResidueAtoms],
-    p3d_ctx: &'a PrecomputedCluster3d,
-    construct_residues: &'a [Residue],
-    proj: &AtomConstructProjection,
-) -> (Cow<'a, [Residue]>, Option<Vec<bool>>) {
-    let active = p3d_ctx.active_3d_residues();
-    let atom_len = atoms.len();
-    let overlaid = if proj.is_identity && construct_residues.len() >= atom_len {
-        Cow::Borrowed(&construct_residues[..atom_len])
-    } else {
-        let mut buf = active[..atom_len.min(active.len())].to_vec();
-        for (a_idx, &opt_q) in proj.atom_to_construct.iter().enumerate() {
-            if let Some(q0) = opt_q
-                && let (Some(dst), Some(&src)) =
-                    (buf.get_mut(a_idx), construct_residues.get(q0.as_usize()))
-            {
-                *dst = src;
-            }
+impl InterfaceChainProjection<'_> {
+    #[inline]
+    fn with_atoms<'b>(
+        &'b mut self,
+        atoms: &'b [BackboneResidueAtoms],
+    ) -> InterfaceChainProjection<'b> {
+        InterfaceChainProjection {
+            atoms,
+            p3d_ctx: self.p3d_ctx,
+            construct_residues: self.construct_residues,
+            projection: self.projection,
+            mask: self.mask,
+            disulfide_mask: self.disulfide_mask,
         }
-        Cow::Owned(buf)
-    };
-    let exclude_mask = (!proj.is_identity || construct_residues.len() < atom_len).then(|| {
-        (0..atom_len)
-            .map(|a| proj.atom_to_construct_usize(a).is_none())
-            .collect()
-    });
-    (overlaid, exclude_mask)
+    }
+}
+
+struct PairMaskTarget<'a> {
+    projection: &'a AtomConstructProjection,
+    atom_len: usize,
+    dst: &'a mut FrameMask<Construct>,
+}
+
+fn project_pair_atom_masks(
+    a: &mut PairMaskTarget<'_>,
+    b: &mut PairMaskTarget<'_>,
+    mark: impl FnOnce(&mut [bool], &mut [bool]) -> bool,
+) {
+    if a.projection.is_identity && b.projection.is_identity {
+        let _ = mark(a.dst.as_bool_mut_slice(), b.dst.as_bool_mut_slice());
+    } else {
+        let mut atom_a = vec![false; a.atom_len];
+        let mut atom_b = vec![false; b.atom_len];
+        if mark(&mut atom_a, &mut atom_b) {
+            a.projection
+                .project_atom_mask_to_construct(FrameMaskRef::<ModelAtom>::new(&atom_a), a.dst);
+            b.projection
+                .project_atom_mask_to_construct(FrameMaskRef::<ModelAtom>::new(&atom_b), b.dst);
+        }
+    }
 }
 
 fn project_interchain_3d_disulfide_pair(
     chain_a: &mut InterfaceChainProjection<'_>,
     chain_b: &mut InterfaceChainProjection<'_>,
 ) {
-    let (res_a, excl_a) = prepare_interchain_disulfide_buffers(
-        chain_a.atoms,
+    let res_a = chain_a.projection.build_overlaid_atom_residues_for_len(
         chain_a.p3d_ctx,
+        chain_a.atoms.len(),
         chain_a.construct_residues,
-        chain_a.projection,
     );
-    let (res_b, excl_b) = prepare_interchain_disulfide_buffers(
-        chain_b.atoms,
+    let excl_a = chain_a
+        .projection
+        .unmapped_atom_exclude_mask(chain_a.atoms.len(), chain_a.construct_residues.len());
+    let res_b = chain_b.projection.build_overlaid_atom_residues_for_len(
         chain_b.p3d_ctx,
+        chain_b.atoms.len(),
         chain_b.construct_residues,
-        chain_b.projection,
     );
+    let excl_b = chain_b
+        .projection
+        .unmapped_atom_exclude_mask(chain_b.atoms.len(), chain_b.construct_residues.len());
     let in_a = pvault_3d::InterchainDisulfideChainInput {
         atoms: chain_a.atoms,
         residues: res_a.as_ref(),
@@ -108,33 +124,19 @@ fn project_interchain_3d_disulfide_pair(
             .then_some(chain_b.p3d_ctx.active_3d_residues()),
         exclude_mask: excl_b.as_deref(),
     };
-    if chain_a.projection.is_identity && chain_b.projection.is_identity {
-        let _ = pvault_3d::mark_interchain_3d_disulfide_pair(
-            &in_a,
-            &in_b,
-            chain_a.disulfide_mask.as_bool_mut_slice(),
-            chain_b.disulfide_mask.as_bool_mut_slice(),
-        );
-    } else {
-        let mut atom_ss_a = vec![false; chain_a.atoms.len()];
-        let mut atom_ss_b = vec![false; chain_b.atoms.len()];
-        if pvault_3d::mark_interchain_3d_disulfide_pair(
-            &in_a,
-            &in_b,
-            &mut atom_ss_a,
-            &mut atom_ss_b,
-        ) > 0
-        {
-            chain_a.projection.project_atom_mask_to_construct(
-                FrameMaskRef::<ModelAtom>::new(&atom_ss_a),
-                chain_a.disulfide_mask,
-            );
-            chain_b.projection.project_atom_mask_to_construct(
-                FrameMaskRef::<ModelAtom>::new(&atom_ss_b),
-                chain_b.disulfide_mask,
-            );
-        }
-    }
+    project_pair_atom_masks(
+        &mut PairMaskTarget {
+            projection: chain_a.projection,
+            atom_len: chain_a.atoms.len(),
+            dst: chain_a.disulfide_mask,
+        },
+        &mut PairMaskTarget {
+            projection: chain_b.projection,
+            atom_len: chain_b.atoms.len(),
+            dst: chain_b.disulfide_mask,
+        },
+        |ss_a, ss_b| pvault_3d::mark_interchain_3d_disulfide_pair(&in_a, &in_b, ss_a, ss_b) > 0,
+    );
 }
 
 /// Projects inter-chain 3D contacts (`pvault_3d::mark_interchain_3d_interface_pair`) and covalent
@@ -153,31 +155,24 @@ pub(crate) fn project_interchain_3d_contact_pair(
     ) {
         return false;
     }
-    if chain_a.projection.is_identity && chain_b.projection.is_identity {
-        pvault_3d::mark_interchain_3d_interface_pair(
-            chain_a.atoms,
-            chain_a.mask.as_bool_mut_slice(),
-            chain_b.atoms,
-            chain_b.mask.as_bool_mut_slice(),
-        );
-    } else {
-        let mut atom_mask_a = vec![false; chain_a.atoms.len()];
-        let mut atom_mask_b = vec![false; chain_b.atoms.len()];
-        pvault_3d::mark_interchain_3d_interface_pair(
-            chain_a.atoms,
-            &mut atom_mask_a,
-            chain_b.atoms,
-            &mut atom_mask_b,
-        );
-        chain_a.projection.project_atom_mask_to_construct(
-            FrameMaskRef::<ModelAtom>::new(&atom_mask_a),
-            chain_a.mask,
-        );
-        chain_b.projection.project_atom_mask_to_construct(
-            FrameMaskRef::<ModelAtom>::new(&atom_mask_b),
-            chain_b.mask,
-        );
-    }
+    let atoms_a = chain_a.atoms;
+    let atoms_b = chain_b.atoms;
+    project_pair_atom_masks(
+        &mut PairMaskTarget {
+            projection: chain_a.projection,
+            atom_len: atoms_a.len(),
+            dst: chain_a.mask,
+        },
+        &mut PairMaskTarget {
+            projection: chain_b.projection,
+            atom_len: atoms_b.len(),
+            dst: chain_b.mask,
+        },
+        |mask_a, mask_b| {
+            pvault_3d::mark_interchain_3d_interface_pair(atoms_a, mask_a, atoms_b, mask_b);
+            true
+        },
+    );
     project_interchain_3d_disulfide_pair(chain_a, chain_b);
     true
 }
@@ -469,6 +464,33 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
+#[inline]
+fn or_bool_slice_window(dst: &mut [bool], src: &[bool]) -> bool {
+    let mut any = false;
+    for (d, &s) in dst.iter_mut().zip(src) {
+        if s {
+            *d = true;
+            any = true;
+        }
+    }
+    any
+}
+
+#[inline]
+fn collect_mask_window(dst: &mut [bool], src: &[bool], start0: usize, len: usize) -> bool {
+    let end0 = start0.saturating_add(len).min(src.len());
+    src.get(start0..end0)
+        .is_some_and(|win| or_bool_slice_window(dst, win))
+}
+
+#[inline]
+fn scatter_mask_window(dst: &mut [bool], src: &[bool], start0: usize, len: usize) {
+    let end0 = start0.saturating_add(len).min(dst.len());
+    if let Some(win) = dst.get_mut(start0..end0) {
+        let _ = or_bool_slice_window(win, src);
+    }
+}
+
 /// Unconditionally unions quaternary interface masks, inter-chain disulfide masks, and
 /// `has_shared_3d_co_complex` across EVERY member of every multi-copy equivalence class in
 /// `partition` (`INV-SEAM-5`, `INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`, `RW-13`), aligning
@@ -503,71 +525,54 @@ pub(super) fn propagate_homotypic_partial_template_masks(
         if common_cargo_len == 0 {
             continue;
         }
+        let member_starts: Vec<(usize, usize)> = members
+            .iter()
+            .filter_map(|&m| {
+                let (_, valid) = prepared[m].as_valid()?;
+                let met_delta = valid
+                    .cargo_chain
+                    .residues
+                    .len()
+                    .saturating_sub(common_cargo_len);
+                Some((
+                    m,
+                    usize::from(valid.cargo_offset_in_eval).saturating_add(met_delta),
+                ))
+            })
+            .collect();
         let mut union_mask = vec![false; common_cargo_len];
         let mut union_ss_mask = vec![false; common_cargo_len];
         let mut any_set = false;
-        for &m in &members {
-            let Some((_, valid)) = prepared[m].as_valid() else {
-                continue;
-            };
-            let met_delta = valid
-                .cargo_chain
-                .residues
-                .len()
-                .saturating_sub(common_cargo_len);
-            let start0 = usize::from(valid.cargo_offset_in_eval).saturating_add(met_delta);
-            let q_slice = spines[m].quaternary_interface_mask.as_bool_slice();
-            if start0 < q_slice.len() {
-                let end0 = start0.saturating_add(common_cargo_len).min(q_slice.len());
-                for (dst, &src) in union_mask.iter_mut().zip(&q_slice[start0..end0]) {
-                    if src {
-                        *dst = true;
-                        any_set = true;
-                    }
-                }
-            }
-            let ss_slice = spines[m].interchain_disulfide_mask.as_bool_slice();
-            if start0 < ss_slice.len() {
-                let end0 = start0.saturating_add(common_cargo_len).min(ss_slice.len());
-                for (dst, &src) in union_ss_mask.iter_mut().zip(&ss_slice[start0..end0]) {
-                    if src {
-                        *dst = true;
-                        any_set = true;
-                    }
-                }
-            }
+        for &(m, start0) in &member_starts {
+            any_set |= collect_mask_window(
+                &mut union_mask,
+                spines[m].quaternary_interface_mask.as_bool_slice(),
+                start0,
+                common_cargo_len,
+            );
+            any_set |= collect_mask_window(
+                &mut union_ss_mask,
+                spines[m].interchain_disulfide_mask.as_bool_slice(),
+                start0,
+                common_cargo_len,
+            );
         }
         if !any_set {
             continue;
         }
-        for &m in &members {
-            let Some((_, valid)) = prepared[m].as_valid() else {
-                continue;
-            };
-            let met_delta = valid
-                .cargo_chain
-                .residues
-                .len()
-                .saturating_sub(common_cargo_len);
-            let start0 = usize::from(valid.cargo_offset_in_eval).saturating_add(met_delta);
-            let q_mut = spines[m].quaternary_interface_mask.as_bool_mut_slice();
-            if start0 < q_mut.len() {
-                let end0 = start0.saturating_add(common_cargo_len).min(q_mut.len());
-                for (dst, &src) in q_mut[start0..end0].iter_mut().zip(&union_mask) {
-                    if src {
-                        *dst = true;
-                    }
-                }
-            }
-            let ss_mut = spines[m].interchain_disulfide_mask.as_bool_mut_slice();
-            if start0 < ss_mut.len() {
-                let end0 = start0.saturating_add(common_cargo_len).min(ss_mut.len());
-                for (dst, &src) in ss_mut[start0..end0].iter_mut().zip(&union_ss_mask) {
-                    if src {
-                        *dst = true;
-                    }
-                }
-            }
+        for &(m, start0) in &member_starts {
+            scatter_mask_window(
+                spines[m].quaternary_interface_mask.as_bool_mut_slice(),
+                &union_mask,
+                start0,
+                common_cargo_len,
+            );
+            scatter_mask_window(
+                spines[m].interchain_disulfide_mask.as_bool_mut_slice(),
+                &union_ss_mask,
+                start0,
+                common_cargo_len,
+            );
         }
     }
 }
@@ -658,22 +663,8 @@ fn project_shared_entry_pairwise_interfaces(
     for atoms_i in &world_i {
         for atoms_j in &world_j {
             let _ = project_interchain_3d_contact_pair(
-                &mut InterfaceChainProjection {
-                    atoms: atoms_i.as_ref(),
-                    p3d_ctx: chain_i.p3d_ctx,
-                    construct_residues: chain_i.construct_residues,
-                    projection: chain_i.projection,
-                    mask: chain_i.mask,
-                    disulfide_mask: chain_i.disulfide_mask,
-                },
-                &mut InterfaceChainProjection {
-                    atoms: atoms_j.as_ref(),
-                    p3d_ctx: chain_j.p3d_ctx,
-                    construct_residues: chain_j.construct_residues,
-                    projection: chain_j.projection,
-                    mask: chain_j.mask,
-                    disulfide_mask: chain_j.disulfide_mask,
-                },
+                &mut chain_i.with_atoms(atoms_i.as_ref()),
+                &mut chain_j.with_atoms(atoms_j.as_ref()),
             );
         }
     }

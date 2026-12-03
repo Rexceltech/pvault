@@ -2050,7 +2050,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             cover_indices,
             cover_topologies,
             uncovered_segments: initial_uncovered,
-        }) = Self::pass1_cover_indices_and_uncovered_segments(matched, residues.len())
+        }) = chain_eval::collect_pass1_cover_indices_and_uncovered(matched, residues.len())
         else {
             return;
         };
@@ -2088,7 +2088,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 let mut cover_refs: Vec<&pvault_query::reader::TransitiveClusterHit> =
                     cover_indices.iter().map(|&idx| &matched[idx]).collect();
                 cover_refs.extend(scratch.2.iter());
-                Self::find_uncovered_domain_segments_from_cover(
+                chain_eval::find_uncovered_domain_segments(
                     &cover_refs,
                     residues.len(),
                     45,

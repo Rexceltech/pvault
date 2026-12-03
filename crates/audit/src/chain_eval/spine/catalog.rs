@@ -1,20 +1,22 @@
 //! Multi-Chain `ResolvedTemplateCatalog` Construction & Phase-C Reconciliation.
 
+use super::FreshChainSpineBuildSpec;
 use super::interfaces::AssemblyInterfaceMaskInput;
 use super::templates::{
     HeaderTemplatePin, exact_target_cov_pct, precomputed_template_matches_pdb_id,
     resolve_cassette_aware_sp_cleavage_pos, validate_afdb_disorder_candidate_arc,
 };
-use super::{FreshChainSpineBuildSpec, ResolvedSpineTemplatesAndSp};
 use crate::ExactMemberAnchor;
 use crate::chain_eval::frames::{
     PreparedChainState, ResolvedChainTemplateEntry, ResolvedTemplateCatalog,
     TemplateCatalogBuildInput, is_low_complexity_sequence,
-    is_unmodeled_or_low_complexity_p3d_chain_packed, is_unmodeled_or_low_complexity_p3d_template,
+    is_unmodeled_or_low_complexity_p3d_chain_packed,
+    is_unmodeled_or_low_complexity_p3d_chain_with_table,
+    is_unmodeled_or_low_complexity_p3d_template,
 };
 use crate::dto::ConstructNoveltyStatus;
 use crate::projection::AtomConstructProjection;
-use crate::surface_and_rescue::DualTrackTemplateResolveSpec;
+use crate::surface_and_rescue::{DualTrackTemplateResolveSpec, ResolvedDualTrackTemplates};
 use pvault_core::biophysics::SignalPeptideOverride;
 use pvault_core::types::{
     ClusterId, Construct, P3dChainId, RawChainAssemblyMeta, Residue, SeqHash64, StructureSource,
@@ -287,27 +289,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ))) {
             push_if_exp(cid);
         }
-        if let Some(join_idx) = self.p3d_join_bitmaps() {
-            let mut entries = Vec::new();
-            let sids = [
-                exact_member_anchor.map(|a| a.seq_id),
-                target_cid.and_then(|cid| self.first_3d_seq_in_cluster(cid)),
-            ];
-            for sid in sids.into_iter().flatten() {
-                entries.clear();
-                join_idx.collect_entries_for_seq(sid, &mut entries);
-                for e in &entries {
-                    push_if_exp(e.chain_id);
-                }
-            }
-        }
+        self.for_each_p3d_join_entry_for_anchor(exact_member_anchor, target_cid, |e| {
+            push_if_exp(e.chain_id);
+        });
         ranked.sort_unstable_by_key(|&(rank, cid)| (cid.get(), rank));
         ranked.dedup_by_key(|(_, cid)| *cid);
         ranked.sort_unstable_by_key(|&(rank, _)| rank);
 
+        let packed_table = p3d.packed_residue_table();
         let mut out = Vec::with_capacity(MAX_CATALOG_EXP_CIDS_PER_CHAIN);
         if let Some(prim) = primary_exp_cid
-            && !is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, prim)
+            && !is_unmodeled_or_low_complexity_p3d_chain_with_table(packed_table.as_ref(), prim)
         {
             out.push(prim);
         }
@@ -315,7 +307,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             if out.len() >= MAX_CATALOG_EXP_CIDS_PER_CHAIN {
                 break;
             }
-            if !is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid) {
+            if !is_unmodeled_or_low_complexity_p3d_chain_with_table(packed_table.as_ref(), cid) {
                 out.push(cid);
             }
         }
@@ -329,6 +321,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         prepared: &[PreparedChainState],
         cargo_residues: &[Residue],
     ) -> Vec<P3dChainId> {
+        let packed_table = p3d.packed_residue_table();
         let mut pooled: Vec<P3dChainId> = Vec::new();
         for &m in members {
             let (pin, tok_opt) = HeaderTemplatePin::classify(&prepared[m].cargo_chain().header);
@@ -341,7 +334,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let Some(cid) = p3d.resolve_primary_chain_id_for_selector(tok) else {
                 continue;
             };
-            if is_unmodeled_or_low_complexity_p3d_chain_packed(p3d, cid) {
+            if is_unmodeled_or_low_complexity_p3d_chain_with_table(packed_table.as_ref(), cid) {
                 continue;
             }
             let Some(loaded) = self.load_p3d_chain_as_precomputed(cid) else {
@@ -645,7 +638,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn reconcile_solved_primary_template(
         self,
         spec: &FreshChainSpineBuildSpec<'_>,
-        resolved: &mut ResolvedSpineTemplatesAndSp,
+        resolved: &mut ResolvedDualTrackTemplates,
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
     ) {
         let is_own_cluster_pin = spec

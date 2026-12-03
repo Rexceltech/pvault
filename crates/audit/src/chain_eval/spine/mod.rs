@@ -12,13 +12,14 @@ pub(crate) use self::interfaces::AssemblyInterfaceMaskInput;
 pub(crate) use self::interfaces::order_shared_assemblies_for_interface_projection;
 #[cfg(test)]
 pub(crate) use self::templates::HeaderTemplatePin;
+pub(crate) use self::tm_3d_bayes::Tm3dChainEvalCache;
 pub(super) use self::tm_3d_bayes::{
     ChainLoopSidednessInput, evaluate_chain_tm_loop_sidedness_posteriors,
     evaluate_strongest_retained_tm_helix_posterior,
 };
 #[cfg(test)]
 pub(crate) use self::tm_3d_bayes::{
-    Tm3dChainEvalCache, TmSpan3dEnvironment, apply_3d_tm_corroboration_and_globular_filter,
+    TmSpan3dEnvironment, apply_3d_tm_corroboration_and_globular_filter,
     classify_tm_helix_3d_slab_evidence,
 };
 
@@ -30,52 +31,23 @@ use self::interfaces::{
     mark_pairwise_interchain_3d_interfaces, propagate_homotypic_partial_template_masks,
 };
 use self::templates::filter_non_poly_unknown_holo_hits;
-use super::frames::{
-    CassetteStripKind, ResolvedChainTemplateEntry, expand_bool_mask_at_offset,
-    shift_usize_indices_at_offset,
-};
+use super::frames::{CassetteStripKind, ResolvedChainTemplateEntry};
+use super::holo_propagate::ValidatedHoloCofactorResult;
 use super::motifs::scan_sequence_motifs_with_projected_3di;
 use super::{EvaluatedChainKind, PrecomputedChainSpine};
 use crate::ExactMemberAnchor;
 use crate::surface_and_rescue::{
-    AfdbDisorderTrack, DualTrackTemplateResolveSpec, PrecomputedChainSpineCore,
-    SecondaryExperimentalRef, SpineCoreBuildSpec,
+    DualTrackTemplateResolveSpec, PrecomputedChainSpineCore, ResolvedDualTrackTemplates,
+    SpineCoreBuildSpec,
 };
 use pvault_core::biophysics::{SignalPeptideOverride, has_construct_signal_peptide};
-use pvault_core::types::{ClusterId, Construct, FrameMask, P3dChainId};
+use pvault_core::types::{ClusterId, FrameMask, P3dChainId};
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::service::colabfold::ChainClusterHitCsr;
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use std::collections::BTreeMap;
-
-/// Cohesive eval-frame holo cofactor validation bundle produced by
-/// `resolve_spine_holo_in_eval_frame` (`INV-COF-SSOT-1`).
-struct SpineHoloEvalResult {
-    cofactor_pocket_mask: FrameMask<Construct>,
-    verified_3d_cofactors: Vec<pvault_core::types::CofactorCode>,
-    verified_3d_cofactor_spans: Vec<super::holo_propagate::VerifiedHoloCofactor>,
-    propagated_metal_cys_construct_indices: Vec<usize>,
-    vetted_cofactor_contacts: super::holo_propagate::VettedCofactorContactsBuf,
-    vetted_primary_atom_contacts: super::holo_propagate::VettedPrimaryAtomContactsBuf,
-    direct_primary_verified_cofactors: Vec<pvault_core::types::CofactorCode>,
-}
-
-impl SpineHoloEvalResult {
-    fn empty(eval_len: usize) -> Self {
-        Self {
-            cofactor_pocket_mask: FrameMask::falses(eval_len),
-            verified_3d_cofactors: Vec::new(),
-            verified_3d_cofactor_spans: Vec::new(),
-            propagated_metal_cys_construct_indices: Vec::new(),
-            vetted_cofactor_contacts: super::holo_propagate::VettedCofactorContactsBuf::empty(),
-            vetted_primary_atom_contacts:
-                super::holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
-            direct_primary_verified_cofactors: Vec::new(),
-        }
-    }
-}
 
 struct FreshChainSpineBuildSpec<'a> {
     eval_chain: &'a ParsedFastaChain,
@@ -90,14 +62,6 @@ struct FreshChainSpineBuildSpec<'a> {
     catalog_entry: Option<&'a ResolvedChainTemplateEntry>,
     solved_targets: &'a [SolvedTemplatePromotionTarget],
     monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
-}
-
-/// Cohesive template resolution bundle returned by `AuditSvc::resolve_spine_templates`.
-#[derive(Default)]
-struct ResolvedSpineTemplatesAndSp {
-    primary_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
-    afdb_disorder_track: Option<AfdbDisorderTrack>,
-    secondary_experimental_ref: Option<SecondaryExperimentalRef>,
 }
 
 #[inline]
@@ -116,36 +80,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         spec: &FreshChainSpineBuildSpec<'_>,
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
-    ) -> ResolvedSpineTemplatesAndSp {
+    ) -> ResolvedDualTrackTemplates {
         if !spec.chain_kind.is_full_protein() {
-            return ResolvedSpineTemplatesAndSp::default();
+            return ResolvedDualTrackTemplates::default();
         }
         let mut resolved = if let Some(entry) = spec.catalog_entry {
-            ResolvedSpineTemplatesAndSp {
-                primary_3d: entry.dual_track.primary_3d.clone(),
-                afdb_disorder_track: entry.dual_track.afdb_disorder_track.clone(),
-                secondary_experimental_ref: entry.dual_track.secondary_experimental_ref.clone(),
-            }
+            entry.dual_track.clone()
         } else {
-            let dual =
-                self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
-                    header: if spec.header_agnostic {
-                        ""
-                    } else {
-                        &spec.cargo_chain.header
-                    },
-                    construct_slice: spec.cargo_chain.as_polypeptide_slice(),
-                    sp_override: SignalPeptideOverride::Predicted,
-                    target_cid: spec.target_cid,
-                    exact_member_anchor: spec.exact_member_anchor,
-                    structural_hits: spec.structural_hits,
-                    monomer_pref: spec.monomer_pref,
-                });
-            ResolvedSpineTemplatesAndSp {
-                primary_3d: dual.primary_3d,
-                afdb_disorder_track: dual.afdb_disorder_track,
-                secondary_experimental_ref: dual.secondary_experimental_ref,
-            }
+            self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
+                header: if spec.header_agnostic {
+                    ""
+                } else {
+                    &spec.cargo_chain.header
+                },
+                construct_slice: spec.cargo_chain.as_polypeptide_slice(),
+                sp_override: SignalPeptideOverride::Predicted,
+                target_cid: spec.target_cid,
+                exact_member_anchor: spec.exact_member_anchor,
+                structural_hits: spec.structural_hits,
+                monomer_pref: spec.monomer_pref,
+            })
         };
         if let Some(arc) = resolved.primary_3d.as_ref() {
             p3d_cache
@@ -161,13 +115,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spec: &FreshChainSpineBuildSpec<'_>,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
         afdb_p3d: Option<&PrecomputedCluster3d>,
-    ) -> SpineHoloEvalResult {
+    ) -> ValidatedHoloCofactorResult {
         let eval_len = spec.eval_chain.residues.len();
         if !spec.chain_kind.is_full_protein() {
-            return SpineHoloEvalResult::empty(eval_len);
+            return ValidatedHoloCofactorResult::empty(eval_len);
         }
         let cargo_offset0 = usize::from(spec.cargo_offset_in_eval);
-        let needs_rebase = cargo_offset0 > 0 || spec.cargo_chain.residues.len() != eval_len;
         let safe_holo_hits = filter_non_poly_unknown_holo_hits(
             self.structure_vault().map(std::sync::Arc::as_ref),
             spec.structural_hits,
@@ -192,48 +145,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             safe_holo_hits.as_ref(),
             redox_ctx,
         );
-        let cofactor_pocket_mask = if needs_rebase {
-            FrameMask::from_vec(expand_bool_mask_at_offset(
-                &holo.cofactor_pocket_mask,
-                cargo_offset0,
-                eval_len,
-            ))
-        } else {
-            FrameMask::from_vec(holo.cofactor_pocket_mask)
-        };
-        let propagated_metal_cys_construct_indices = if needs_rebase {
-            shift_usize_indices_at_offset(
-                &holo.propagated_metal_cys_construct_indices,
-                cargo_offset0,
-                eval_len,
-            )
-        } else {
-            holo.propagated_metal_cys_construct_indices
-        };
-        let verified_3d_cofactor_spans: Vec<super::holo_propagate::VerifiedHoloCofactor> =
-            if needs_rebase {
-                holo.verified_cofactor_spans
-                    .into_iter()
-                    .map(|e| e.shift_by(cargo_offset0, eval_len))
-                    .collect()
-            } else {
-                holo.verified_cofactor_spans
-            };
-        let vetted_cofactor_contacts = if needs_rebase {
-            holo.vetted_construct_contacts
-                .shift_by(cargo_offset0, eval_len)
-        } else {
-            holo.vetted_construct_contacts
-        };
-        SpineHoloEvalResult {
-            cofactor_pocket_mask,
-            verified_3d_cofactors: holo.verified_cofactors,
-            verified_3d_cofactor_spans,
-            propagated_metal_cys_construct_indices,
-            vetted_cofactor_contacts,
-            vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts,
-            direct_primary_verified_cofactors: holo.direct_primary_verified_cofactors,
-        }
+        holo.into_eval_frame(cargo_offset0, eval_len)
     }
 
     fn build_fresh_chain_spine(
@@ -279,7 +191,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             afdb_disorder_track,
             sp_override: SignalPeptideOverride::Predicted,
             propagated_metal_cys_construct_indices: &holo.propagated_metal_cys_construct_indices,
-            vetted_cofactor_contacts: holo.vetted_cofactor_contacts.as_ref(),
+            vetted_cofactor_contacts: holo.vetted_construct_contacts.as_ref(),
             vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts.as_ref(),
             direct_primary_verified_cofactors: &holo.direct_primary_verified_cofactors,
         });
@@ -297,12 +209,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             interchain_3d_mask: FrameMask::falses(0),
             interchain_disulfide_mask: FrameMask::falses(eval_len),
             cofactor_pocket_mask: holo.cofactor_pocket_mask,
-            vetted_cofactor_contacts: holo.vetted_cofactor_contacts,
+            vetted_cofactor_contacts: holo.vetted_construct_contacts,
             vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts,
-            direct_primary_verified_cofactors: holo.direct_primary_verified_cofactors,
             propagated_metal_cys_construct_indices: holo.propagated_metal_cys_construct_indices,
-            verified_3d_cofactors: holo.verified_3d_cofactors,
-            verified_3d_cofactor_spans: holo.verified_3d_cofactor_spans,
+            verified_3d_cofactors: holo.verified_cofactors,
+            verified_3d_cofactor_spans: holo.verified_cofactor_spans,
             has_shared_3d_co_complex: false,
         }
     }
@@ -311,25 +222,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         rep: &PrecomputedChainSpine,
         eval_len: usize,
     ) -> PrecomputedChainSpine {
-        PrecomputedChainSpine {
-            matched_motifs: rep.matched_motifs.clone(),
-            pre_resolved_3d: rep.pre_resolved_3d.clone(),
-            secondary_experimental_ref: rep.secondary_experimental_ref.clone(),
-            core: rep.core.clone(),
-            quaternary_interface_mask: FrameMask::falses(eval_len),
-            interchain_3d_mask: FrameMask::falses(0),
-            interchain_disulfide_mask: FrameMask::falses(eval_len),
-            cofactor_pocket_mask: rep.cofactor_pocket_mask.clone(),
-            vetted_cofactor_contacts: rep.vetted_cofactor_contacts.clone(),
-            vetted_primary_atom_contacts: rep.vetted_primary_atom_contacts.clone(),
-            direct_primary_verified_cofactors: rep.direct_primary_verified_cofactors.clone(),
-            propagated_metal_cys_construct_indices: rep
-                .propagated_metal_cys_construct_indices
-                .clone(),
-            verified_3d_cofactors: rep.verified_3d_cofactors.clone(),
-            verified_3d_cofactor_spans: rep.verified_3d_cofactor_spans.clone(),
-            has_shared_3d_co_complex: false,
-        }
+        let mut cloned = rep.clone();
+        cloned.quaternary_interface_mask = FrameMask::falses(eval_len);
+        cloned.interchain_3d_mask = FrameMask::falses(0);
+        cloned.interchain_disulfide_mask = FrameMask::falses(eval_len);
+        cloned.has_shared_3d_co_complex = false;
+        cloned
     }
 
     fn finalize_spine_quaternary_and_coiled_coil_masks(

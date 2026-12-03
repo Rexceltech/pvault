@@ -3486,8 +3486,6 @@ fn wave1b_req5_unmodeled_cys_parity_and_interchain_disulfide_accounting() {
 
 // --- Wave 2A: Multidomain Cover, Pass-2 Rescaling & Composite Dual-Track ---
 
-type AuditMmapSvc<'a> = crate::AuditSvc<'a, LocalMmapStorage>;
-
 fn cover_hit(
     cid: u32,
     q_start: u16,
@@ -3558,36 +3556,31 @@ fn place_compact_3his_zn_pocket(
 #[test]
 fn wave2a_find_uncovered_domain_segments_edge_cases() {
     assert_eq!(
-        AuditMmapSvc::find_uncovered_domain_segments(&[], 200, 45, 2),
+        find_uncovered_domain_segments(&[], 200, 45, 2),
         vec![(0, 200)]
     );
-    assert!(AuditMmapSvc::find_uncovered_domain_segments(&[], 44, 45, 2).is_empty());
-    assert!(AuditMmapSvc::find_uncovered_domain_segments(&[], 0, 45, 2).is_empty());
-    assert!(AuditMmapSvc::find_uncovered_domain_segments(&[], 200, 45, 0).is_empty());
+    assert!(find_uncovered_domain_segments(&[], 44, 45, 2).is_empty());
+    assert!(find_uncovered_domain_segments(&[], 0, 45, 2).is_empty());
+    assert!(find_uncovered_domain_segments(&[], 200, 45, 0).is_empty());
 
     let full = cover_hit(0, 1, 238, 900, 350.0);
-    assert!(AuditMmapSvc::find_uncovered_domain_segments(&[&full], 238, 45, 2).is_empty());
+    assert!(find_uncovered_domain_segments(&[&full], 238, 45, 2).is_empty());
     assert!(
-        AuditMmapSvc::find_uncovered_domain_segments(
-            &[&cover_hit(0, 44, 200, 800, 300.0)],
-            244,
-            45,
-            2
-        )
-        .is_empty()
+        find_uncovered_domain_segments(&[&cover_hit(0, 44, 200, 800, 300.0)], 244, 45, 2)
+            .is_empty()
     );
     assert_eq!(
-        AuditMmapSvc::find_uncovered_domain_segments(&[&full], 513, 45, 2),
+        find_uncovered_domain_segments(&[&full], 513, 45, 2),
         vec![(238, 513)]
     );
 
     let mid = cover_hit(0, 61, 160, 500, 200.0);
     assert_eq!(
-        AuditMmapSvc::find_uncovered_domain_segments(&[&mid], 250, 45, 2),
+        find_uncovered_domain_segments(&[&mid], 250, 45, 2),
         vec![(160, 250), (0, 60)]
     );
     assert_eq!(
-        AuditMmapSvc::find_uncovered_domain_segments(&[&mid], 220, 45, 2),
+        find_uncovered_domain_segments(&[&mid], 220, 45, 2),
         vec![(0, 60), (160, 220)]
     );
 
@@ -3597,7 +3590,7 @@ fn wave2a_find_uncovered_domain_segments_edge_cases() {
         cover_hit(2, 281, 330, 300, 120.0),
     );
     assert_eq!(
-        AuditMmapSvc::find_uncovered_domain_segments(&[&h1, &h2, &h3], 380, 45, 2),
+        find_uncovered_domain_segments(&[&h1, &h2, &h3], 380, 45, 2),
         vec![(200, 280), (0, 50)]
     );
     let (oa, ob, cl) = (
@@ -3606,17 +3599,75 @@ fn wave2a_find_uncovered_domain_segments_edge_cases() {
         cover_hit(2, 260, 600, 300, 110.0),
     );
     assert_eq!(
-        AuditMmapSvc::find_uncovered_domain_segments(&[&oa, &ob, &cl], 300, 45, 2),
+        find_uncovered_domain_segments(&[&oa, &ob, &cl], 300, 45, 2),
         vec![(210, 259)]
     );
     assert!(
-        AuditMmapSvc::pass1_cover_indices_and_uncovered_segments(std::slice::from_ref(&full), 238)
-            .is_none()
+        crate::chain_eval::collect_pass1_cover_indices_and_uncovered(
+            std::slice::from_ref(&full),
+            238
+        )
+        .is_none()
     );
     assert!(
-        AuditMmapSvc::pass1_cover_indices_and_uncovered_segments(std::slice::from_ref(&full), 99)
-            .is_none()
+        crate::chain_eval::collect_pass1_cover_indices_and_uncovered(
+            std::slice::from_ref(&full),
+            99
+        )
+        .is_none()
     );
+}
+
+#[test]
+fn flank_overhang_uses_interval_union_without_double_counting_overlapping_spans() {
+    let seq: Vec<Residue> = b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSMKTAYIAKQRQISFVKSHFSRQLEERLG"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    assert_eq!(seq.len(), 100);
+    let span = |s: u16, e: u16, kind: pvault_core::biophysics::TopologySpanKind| {
+        pvault_core::biophysics::TopologySpanDto {
+            kind,
+            span: ConstructSpan1::from_raw_1based(s, e).expect("valid span"),
+            peak_score: 1.0,
+            provenance: None,
+            oligomer_state: None,
+            heptad_stutters: None,
+        }
+    };
+    // Three overlapping spans covering the exact same 50 aa [1..=50] sum to 150 aa naively,
+    // but their exact set-union is 50 / 100 = 50% (< 70%).
+    let overlapping = vec![
+        span(
+            1,
+            50,
+            pvault_core::biophysics::TopologySpanKind::SignalPeptide,
+        ),
+        span(
+            1,
+            50,
+            pvault_core::biophysics::TopologySpanKind::LowComplexityIdr,
+        ),
+        span(
+            1,
+            50,
+            pvault_core::biophysics::TopologySpanKind::TransmembraneHelix,
+        ),
+    ];
+    assert!(
+        !crate::chain_eval::is_flank_idr_or_sp_tm_overhang(&seq, 0, 100, &overlapping),
+        "overlapping SP+IDR+TM spans on [1..=50] cover only 50% by interval union and must not double-count"
+    );
+    // Extending the union to 70 aa [1..=70] crosses the >= 70% threshold.
+    let mut union_70 = overlapping;
+    union_70.push(span(
+        40,
+        70,
+        pvault_core::biophysics::TopologySpanKind::LowComplexityIdr,
+    ));
+    assert!(crate::chain_eval::is_flank_idr_or_sp_tm_overhang(
+        &seq, 0, 100, &union_70
+    ));
 }
 
 #[test]

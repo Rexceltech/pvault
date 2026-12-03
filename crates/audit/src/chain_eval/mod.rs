@@ -46,15 +46,15 @@ pub(crate) use self::domain_cover::{
     aligned_intervals_from_cols, aligned_intervals_from_cols_with_map,
     build_multidomain_fitness_outcome, compute_aligned_span_and_unaudited_segments,
     compute_domain_cover_windows, compute_mature_scored_span_and_count,
-    detect_synthetic_initiator_m1_vs_ref, find_uncovered_domain_segments,
-    initial_potts_solve_policy, initial_primary_pool_pass2_policy,
-    is_segment_non_globular_idr_or_sp_overhang, pre_reduce_multidomain_cluster_plans,
-    resolve_fitness_scope, resolve_segment_pool_pass2_policy, select_non_overlapping_domain_cover,
-    strip_micro_islands_fixed_point,
+    detect_synthetic_initiator_m1_vs_ref, initial_potts_solve_policy,
+    initial_primary_pool_pass2_policy, is_segment_non_globular_idr_or_sp_overhang,
+    pre_reduce_multidomain_cluster_plans, resolve_fitness_scope, resolve_segment_pool_pass2_policy,
+    select_non_overlapping_domain_cover, strip_micro_islands_fixed_point,
 };
 pub(crate) use self::domain_cover::{
-    CachedDomainEvoEntry, DomainCoverSegment, compute_domain_cover_topologies,
-    extract_effective_domain_topology, is_flank_idr_or_sp_tm_overhang,
+    CachedDomainEvoEntry, DomainCoverSegment, collect_pass1_cover_indices_and_uncovered,
+    compute_domain_cover_topologies, extract_effective_domain_topology,
+    find_uncovered_domain_segments, is_flank_idr_or_sp_tm_overhang,
 };
 pub(crate) use self::frames::ExpressedPolypeptide;
 #[cfg(test)]
@@ -162,6 +162,7 @@ pub(crate) struct ChainBiologyStage1<'a> {
     pub(crate) pre_abstention_reason: Option<SolubleCropAbstentionReason>,
     pub(crate) rescued_tm_spans: Vec<ConstructSpan1>,
     pub(crate) raw_membrane_n_term_topology: MembraneNTermTopology,
+    pub(crate) tm_3d_cache: Option<spine::Tm3dChainEvalCache<'a>>,
 }
 
 /// **Stage 2** read-only producer output: unified `0..=N` homology, clade conservation, and
@@ -288,6 +289,7 @@ impl Default for ChainStructureStage3 {
 
 pub(crate) use frames::{EvaluatedChainKind, PreparedChainState, ShortCircuitReason};
 
+#[derive(Clone)]
 pub(crate) struct PrecomputedChainSpine {
     pub(super) matched_motifs: Vec<pvault_query::prosite::MatchedCatalogMotifDto>,
     pub(super) pre_resolved_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
@@ -300,7 +302,6 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) cofactor_pocket_mask: FrameMask<Construct>,
     pub(super) vetted_cofactor_contacts: holo_propagate::VettedCofactorContactsBuf,
     pub(super) vetted_primary_atom_contacts: holo_propagate::VettedPrimaryAtomContactsBuf,
-    pub(super) direct_primary_verified_cofactors: Vec<CofactorCode>,
     pub(super) propagated_metal_cys_construct_indices: Vec<usize>,
     pub(super) verified_3d_cofactors: Vec<CofactorCode>,
     pub(super) verified_3d_cofactor_spans: Vec<holo_propagate::VerifiedHoloCofactor>,
@@ -320,7 +321,6 @@ impl PrecomputedChainSpine {
             cofactor_pocket_mask: FrameMask::falses(seq_len),
             vetted_cofactor_contacts: holo_propagate::VettedCofactorContactsBuf::empty(),
             vetted_primary_atom_contacts: holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
-            direct_primary_verified_cofactors: Vec::new(),
             propagated_metal_cys_construct_indices: Vec::new(),
             verified_3d_cofactors: Vec::new(),
             verified_3d_cofactor_spans: Vec::new(),
@@ -334,6 +334,29 @@ impl PrecomputedChainSpine {
             self.pre_resolved_3d.as_deref(),
             self.vetted_cofactor_contacts.as_ref(),
         )
+    }
+
+    #[inline]
+    pub(crate) fn tm_3d_tracks(
+        &self,
+    ) -> (
+        Option<crate::crop_3d::Tm3dTemplateTrack<'_>>,
+        Option<crate::crop_3d::Tm3dTemplateTrack<'_>>,
+    ) {
+        let primary = self
+            .pre_resolved_3d
+            .as_deref()
+            .zip(self.core.projection.as_ref())
+            .map(|(p3d_ctx, proj)| crate::crop_3d::Tm3dTemplateTrack { p3d_ctx, proj });
+        let afdb =
+            self.core
+                .afdb_disorder_track
+                .as_ref()
+                .map(|t| crate::crop_3d::Tm3dTemplateTrack {
+                    p3d_ctx: t.p3d.as_ref(),
+                    proj: &t.projection,
+                });
+        (primary, afdb)
     }
 }
 
@@ -1172,12 +1195,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
-struct ClampedSpBaseCrop {
+struct ClampedSpBaseCrop<'a> {
     base_crop: SolubleCoreCropDto,
     cargo_cleavage_opts: CleavageEvalOptions,
     expressed_cleavage_opts: CleavageEvalOptions,
     pre_abstention_reason: Option<SolubleCropAbstentionReason>,
     rescued_tm_spans: Vec<ConstructSpan1>,
+    tm_3d_cache: Option<spine::Tm3dChainEvalCache<'a>>,
 }
 
 #[inline]
@@ -1354,19 +1378,20 @@ pub(crate) fn apply_secreted_type1_cterm_tm_orientation(
     (override_fusion.loops, n_term_topo)
 }
 
-fn evaluate_loop_sidedness_for_chain(
-    input: &SingleChainAuditInput<'_>,
+fn evaluate_loop_sidedness_for_chain<'a>(
+    input: &SingleChainAuditInput<'a>,
     frame: CargoToExpressedFrame,
     topology_spans: &[pvault_core::biophysics::TopologySpanDto],
     rescued_tm_spans: &[ConstructSpan1],
     resolved_sp: ResolvedSignalPeptide,
+    tm_3d_cache: &mut Option<spine::Tm3dChainEvalCache<'a>>,
 ) -> (
     Vec<pvault_core::biophysics::LoopSidednessPosterior>,
     MembraneNTermTopology,
 ) {
     let cargo_sp_end0 = compute_cargo_local_sp_end0(frame, resolved_sp, input.chain.residues.len());
-    let (base_loops, base_n_term_topo) =
-        spine::evaluate_chain_tm_loop_sidedness_posteriors(&spine::ChainLoopSidednessInput {
+    let (base_loops, base_n_term_topo) = spine::evaluate_chain_tm_loop_sidedness_posteriors(
+        &spine::ChainLoopSidednessInput {
             cargo_slice: input.chain.as_polypeptide_slice(),
             expressed_slice: input.expressed_chain.as_polypeptide_slice(),
             topology_spans,
@@ -1375,7 +1400,9 @@ fn evaluate_loop_sidedness_for_chain(
             expressed_sp_override: SignalPeptideOverride::Predicted,
             cargo_sp_end0,
             spine: input.spine,
-        });
+        },
+        tm_3d_cache,
+    );
     apply_secreted_type1_cterm_tm_orientation(
         &Type1SecretedOrientationInput {
             intent: input.query.intent,
@@ -1390,16 +1417,58 @@ fn evaluate_loop_sidedness_for_chain(
     )
 }
 
+fn evaluate_stage4_tm_loop_and_posterior<'a>(
+    input: &SingleChainAuditInput<'a>,
+    stage1: &mut ChainBiologyStage1<'a>,
+    stage3: &ChainStructureStage3,
+) -> (
+    Vec<pvault_core::biophysics::LoopSidednessPosterior>,
+    MembraneNTermTopology,
+    Option<pvault_core::biophysics::TmHelixPosterior>,
+) {
+    let (loop_sidedness_posteriors, raw_membrane_n_term_topology) =
+        evaluate_loop_sidedness_for_chain(
+            input,
+            stage1.frame,
+            &stage3.soluble_core_crop.topology_spans,
+            &stage1.rescued_tm_spans,
+            stage1.resolved_sp,
+            &mut stage1.tm_3d_cache,
+        );
+    let may_report_tm_posterior = stage1.bio.tm_helices > 0
+        || stage1
+            .expressed_sp_ctx
+            .as_ref()
+            .is_some_and(|c| c.has_signal_peptide);
+    let pre_rebase_tm_posterior = may_report_tm_posterior
+        .then(|| {
+            spine::evaluate_strongest_retained_tm_helix_posterior(
+                &input.chain.residues,
+                &stage3.soluble_core_crop.topology_spans,
+                &stage1.rescued_tm_spans,
+                &stage3.final_pdom,
+                input.spine,
+                &mut stage1.tm_3d_cache,
+            )
+        })
+        .flatten();
+    (
+        loop_sidedness_posteriors,
+        raw_membrane_n_term_topology,
+        pre_rebase_tm_posterior,
+    )
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    fn resolve_clamped_sp_cleavage_and_base_crop(
+    fn resolve_clamped_sp_cleavage_and_base_crop<'a>(
         self,
-        input: &SingleChainAuditInput<'_>,
+        input: &SingleChainAuditInput<'a>,
         (frame, suppress_native_c_tag): (CargoToExpressedFrame, bool),
         domain_arch: &ChainDomainArchitecture<'_>,
         compartment_hints: &[String],
         resolved_sp: &mut ResolvedSignalPeptide,
         bio: &mut BiophysicsSummaryDto,
-    ) -> ClampedSpBaseCrop {
+    ) -> ClampedSpBaseCrop<'a> {
         let pre_domak_pdom = domain_arch.pre_domak_pdom();
         let spine = input.spine;
         let cargo_slice = input.chain.as_polypeptide_slice();
@@ -1471,6 +1540,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             expressed_cleavage_opts,
             pre_abstention_reason: init_res.pre_abstention_reason,
             rescued_tm_spans: init_res.rescued_tm_spans,
+            tm_3d_cache: init_res.tm_3d_cache,
         }
     }
 }
@@ -1656,6 +1726,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             expressed_cleavage_opts,
             pre_abstention_reason,
             rescued_tm_spans,
+            mut tm_3d_cache,
         } = self.resolve_clamped_sp_cleavage_and_base_crop(
             input,
             (frame, suppress_native_c_tag),
@@ -1679,6 +1750,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &base_crop.topology_spans,
             &rescued_tm_spans,
             resolved_sp,
+            &mut tm_3d_cache,
         );
         (
             ChainBiologyStage1 {
@@ -1694,6 +1766,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pre_abstention_reason,
                 rescued_tm_spans,
                 raw_membrane_n_term_topology,
+                tm_3d_cache,
             },
             Stage1ClusterMetadata {
                 annotations,
@@ -1942,10 +2015,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
-    fn finalize_single_chain_stage4(
+    fn finalize_single_chain_stage4<'a>(
         self,
-        input: &SingleChainAuditInput<'_>,
-        mut stage1: ChainBiologyStage1<'_>,
+        input: &SingleChainAuditInput<'a>,
+        mut stage1: ChainBiologyStage1<'a>,
         mut stage2: ChainHomologyStage2,
         mut stage3: ChainStructureStage3,
         mpnn_cache: mpnn::ChainMpnnCache,
@@ -1954,21 +2027,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .cluster_pin
             .cluster_id()
             .or_else(|| stage2.annotations().cluster_id.and_then(ClusterId::new));
-        let (loop_sidedness_posteriors, raw_membrane_n_term_topology) =
-            evaluate_loop_sidedness_for_chain(
-                input,
-                stage1.frame,
-                &stage3.soluble_core_crop.topology_spans,
-                &stage1.rescued_tm_spans,
-                stage1.resolved_sp,
-            );
-        let pre_rebase_tm_posterior = spine::evaluate_strongest_retained_tm_helix_posterior(
-            &input.chain.residues,
-            &stage3.soluble_core_crop.topology_spans,
-            &stage1.rescued_tm_spans,
-            &stage3.final_pdom,
-            input.spine,
-        );
+        let (loop_sidedness_posteriors, raw_membrane_n_term_topology, pre_rebase_tm_posterior) =
+            evaluate_stage4_tm_loop_and_posterior(input, &mut stage1, &stage3);
         let domains_state = Self::evaluate_and_rebase_bifurcated_cargo_phase(
             input,
             &mut stage1,
@@ -3803,41 +3863,29 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
             (!handoff.cargo_residues.is_empty()).then_some(handoff.cargo_residues.as_slice())
         })
         .unwrap_or_else(|| p3d.active_3d_residues());
-    let Some((overlaid_ref, ref_to_atom)) =
-        mpnn::overlay_reference_onto_p3d_template(p3d, ref_residues)
-    else {
-        return Ok(None);
-    };
-    let atom_membrane_labels =
-        pvault_3d::mpnn::build_atom_membrane_labels(ref_residues, &ref_to_atom, p3d.atoms0.len());
-    let Some(eval) = handoff.mpnn_cache.eval_protein_mpnn(
-        Some(models),
+    let Some(ctx) = mpnn::prepare_conditioned_ref_context(
         p3d,
-        &overlaid_ref,
-        atom_membrane_labels.as_deref(),
+        ref_residues,
+        None,
+        Some(models),
+        mpnn::ConditionedMpnnMode::Required,
+        &mut handoff.mpnn_cache,
     ) else {
         return Ok(None);
     };
-    let ddg_out = eval.ddg;
-    let buried_mask = mpnn::build_buried_core_atom_mask(p3d);
-    let atom_reliability = handoff.mpnn_cache.build_atom_reliability_for_ref(
-        p3d,
-        ref_residues,
-        &ref_to_atom,
-        None,
-        eval.provenance,
-    );
+    let Some(ddg_out) = ctx.ddg_out else {
+        return Ok(None);
+    };
+    let ref_to_atom = ctx.ref_to_atom;
+    let atom_reliability = ctx.atom_reliability;
+    let mpnn_model = ctx.mpnn_model;
     let indel_3d_sites = handoff.mpnn_cache.finalize_indel_3d_sites(
         p3d,
         &atom_reliability,
         Some(&ddg_out.ddg_log_odds),
     );
+    let buried_mask = handoff.mpnn_cache.buried_core_atom_mask(p3d);
     let cofactor_blind_mask = handoff.mpnn_cache.cofactor_blind_atom_mask(p3d);
-    let mpnn_model = if atom_membrane_labels.is_some() {
-        "MembraneMPNN"
-    } else {
-        "ProteinMPNN"
-    };
     let (batch_leaderboard_meta, batch_leaderboard) = eval_orphan_mpnn_batch_leaderboard(
         query,
         residues,

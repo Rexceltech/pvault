@@ -4,10 +4,40 @@ use crate::chain_eval::PrecomputedChainSpine;
 use pvault_3d::math::{dist_sq, dot, sub};
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ConstructCompartmentIntent, KYTE_DOOLITTLE_TENTHS, SignalPeptideOverride,
-    SolubleCoreCropDto, SolubleCoreCropRequest, TmSpanOverride, TopologySpanKind,
+    SolubleCoreCropDto, SolubleCoreCropRequest, TmSpanOverride, TopologySpanDto, TopologySpanKind,
     compute_soluble_core_crop_with_request,
 };
 use pvault_core::types::{ConstructSpan1, PolypeptideSlice, Residue};
+use std::borrow::Cow;
+
+/// Rebuilds a `SolubleCoreCropDto` with `TmSpanOverride::Corroborated3d(tm_spans)` and applies
+/// 3D structured-region subtraction to IDR spans when a disorder track is available.
+pub(super) fn rebuild_crop_with_3d_tms_and_idr(
+    construct_slice: PolypeptideSlice<'_>,
+    anchors: &[pvault_core::biophysics::ProtectedCoreAnchor],
+    effective_sp_override: SignalPeptideOverride,
+    intent: ConstructCompartmentIntent,
+    tm_spans: &[TopologySpanDto],
+    spine: &PrecomputedChainSpine,
+) -> SolubleCoreCropDto {
+    let mut crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
+        slice: construct_slice,
+        explicit_anchors: anchors,
+        sp_override: effective_sp_override,
+        intent,
+        tm_override: TmSpanOverride::Corroborated3d(tm_spans),
+    });
+    if let Some(track) = spine.disorder_track() {
+        crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
+            &mut crop,
+            construct_slice.len(),
+            track,
+            anchors,
+            None,
+        );
+    }
+    crop
+}
 
 /// Returns `true` iff a polymer chain break (`PolymerGapRun::atom_idx`, the 0-based `ModelAtomIdx0`
 /// immediately following the break per `raw_p3d/mod.rs`) lies strictly between `prev` and `a_idx`.
@@ -36,20 +66,7 @@ fn corroborate_crop_tm_spans_with_spine_3d(
     spine: &PrecomputedChainSpine,
     crop: &mut SolubleCoreCropDto,
 ) -> (bool, Vec<ConstructSpan1>) {
-    let primary = spine
-        .pre_resolved_3d
-        .as_deref()
-        .zip(spine.core.projection.as_ref())
-        .map(|(p3d_ctx, proj)| crate::crop_3d::Tm3dTemplateTrack { p3d_ctx, proj });
-    let afdb_fallback =
-        spine
-            .core
-            .afdb_disorder_track
-            .as_ref()
-            .map(|t| crate::crop_3d::Tm3dTemplateTrack {
-                p3d_ctx: t.p3d.as_ref(),
-                proj: &t.projection,
-            });
+    let (primary, afdb_fallback) = spine.tm_3d_tracks();
     let initial_tms: Vec<ConstructSpan1> = crop
         .topology_spans
         .iter()
@@ -73,22 +90,14 @@ fn corroborate_crop_tm_spans_with_spine_3d(
     if !outcome.modified() {
         return (false, rescued_spans);
     }
-    *crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-        slice: construct_slice,
-        explicit_anchors: &spine.core.anchors,
-        sp_override: effective_sp_override,
+    *crop = rebuild_crop_with_3d_tms_and_idr(
+        construct_slice,
+        &spine.core.anchors,
+        effective_sp_override,
         intent,
-        tm_override: TmSpanOverride::Corroborated3d(&outcome.tm_spans),
-    });
-    if let Some(track) = spine.disorder_track() {
-        crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
-            crop,
-            construct_slice.len(),
-            track,
-            &spine.core.anchors,
-            None,
-        );
-    }
+        &outcome.tm_spans,
+        spine,
+    );
     (true, rescued_spans)
 }
 
@@ -203,7 +212,7 @@ struct TmCoreAtom {
 /// `filter_globular_false_tm_spans_bayesian`, `evaluate_chain_tm_loop_sidedness_posteriors`, and
 /// `refute_internal_tm_spans_by_homologs` (`0 B` / `0 ns` on 0-TM chains).
 pub(crate) struct Tm3dChainEvalCache<'a> {
-    tm_spans: &'a [pvault_core::biophysics::TopologySpanDto],
+    tm_spans: Cow<'a, [TopologySpanDto]>,
     membrane_slabs: &'a crate::crop_3d::DualTrackMembraneSlabs3d,
     primary_track: Option<crate::crop_3d::Tm3dTemplateTrack<'a>>,
     resolved_envs: Vec<TmSpan3dEnvironment>,
@@ -599,37 +608,23 @@ fn evaluate_track_span_envs(
 }
 
 impl<'a> Tm3dChainEvalCache<'a> {
-    /// Builds the hoisted per-chain 3D TM evaluation cache once across `primary` and `afdb`
-    /// tracks (`0 B` / `0 ns` on 0-TM chains or chains lacking 3D templates).
-    pub(crate) fn build(
+    fn build_from_cow(
         residues: &[Residue],
-        tm_spans: &'a [pvault_core::biophysics::TopologySpanDto],
+        tm_spans: Cow<'a, [TopologySpanDto]>,
         spine: &'a PrecomputedChainSpine,
     ) -> Self {
-        let primary = spine
-            .pre_resolved_3d
-            .as_deref()
-            .zip(spine.core.projection.as_ref())
-            .map(|(p3d_ctx, proj)| crate::crop_3d::Tm3dTemplateTrack { p3d_ctx, proj });
+        let (primary, afdb) = spine.tm_3d_tracks();
         if tm_spans.is_empty() || residues.is_empty() {
+            let n = tm_spans.len();
             return Self {
                 tm_spans,
                 membrane_slabs: &spine.core.membrane_slabs_3d,
                 primary_track: primary,
-                resolved_envs: vec![TmSpan3dEnvironment::Unmodeled; tm_spans.len()],
+                resolved_envs: vec![TmSpan3dEnvironment::Unmodeled; n],
             };
         }
-        let afdb =
-            spine
-                .core
-                .afdb_disorder_track
-                .as_ref()
-                .map(|t| crate::crop_3d::Tm3dTemplateTrack {
-                    p3d_ctx: t.p3d.as_ref(),
-                    proj: &t.projection,
-                });
-        let primary_envs = primary.map(|t| evaluate_track_span_envs(t, residues, tm_spans));
-        let afdb_envs = afdb.map(|t| evaluate_track_span_envs(t, residues, tm_spans));
+        let primary_envs = primary.map(|t| evaluate_track_span_envs(t, residues, &tm_spans));
+        let afdb_envs = afdb.map(|t| evaluate_track_span_envs(t, residues, &tm_spans));
         let mut resolved_envs = Vec::with_capacity(tm_spans.len());
         for i in 0..tm_spans.len() {
             let p_env = primary_envs
@@ -655,6 +650,52 @@ impl<'a> Tm3dChainEvalCache<'a> {
             primary_track: primary,
             resolved_envs,
         }
+    }
+
+    /// Builds the hoisted per-chain 3D TM evaluation cache once across `primary` and `afdb`
+    /// tracks (`0 B` / `0 ns` on 0-TM chains or chains lacking 3D templates).
+    #[cfg(test)]
+    pub(crate) fn build(
+        residues: &[Residue],
+        tm_spans: &'a [TopologySpanDto],
+        spine: &'a PrecomputedChainSpine,
+    ) -> Self {
+        Self::build_from_cow(residues, Cow::Borrowed(tm_spans), spine)
+    }
+
+    /// Builds an owned-span [`Tm3dChainEvalCache`] suitable for hoisting across Stage 1 and Stage 4.
+    pub(crate) fn build_owned(
+        residues: &[Residue],
+        tm_spans: Vec<TopologySpanDto>,
+        spine: &'a PrecomputedChainSpine,
+    ) -> Self {
+        Self::build_from_cow(residues, Cow::Owned(tm_spans), spine)
+    }
+
+    /// Returns `true` iff this cached evaluation matches `spans` in exact order, span bounds, and
+    /// `peak_score` bits (used by `classify_tm_helix_domain_context`).
+    #[inline]
+    pub(crate) fn matches_spans(&self, spans: &[TopologySpanDto]) -> bool {
+        self.tm_spans.len() == spans.len()
+            && self
+                .tm_spans
+                .iter()
+                .zip(spans)
+                .all(|(a, b)| a.span == b.span && a.peak_score.to_bits() == b.peak_score.to_bits())
+    }
+
+    /// Reuses an existing cached evaluation in `slot` when `matches_spans(tm_spans)` holds, or
+    /// rebuilds and stores a fresh owned cache otherwise.
+    pub(crate) fn ensure_for_spans<'c>(
+        slot: &'c mut Option<Self>,
+        residues: &[Residue],
+        tm_spans: &[TopologySpanDto],
+        spine: &'a PrecomputedChainSpine,
+    ) -> &'c Self {
+        if slot.as_ref().is_some_and(|c| !c.matches_spans(tm_spans)) {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| Self::build_owned(residues, tm_spans.to_vec(), spine))
     }
 
     #[inline]
@@ -706,19 +747,7 @@ fn pdom_span_is_modeled_globular_3d(
     tm_span: ConstructSpan1,
     spine: &PrecomputedChainSpine,
 ) -> bool {
-    let primary = spine
-        .pre_resolved_3d
-        .as_deref()
-        .zip(spine.core.projection.as_ref())
-        .map(|(p3d_ctx, proj)| crate::crop_3d::Tm3dTemplateTrack { p3d_ctx, proj });
-    let afdb = spine
-        .core
-        .afdb_disorder_track
-        .as_ref()
-        .map(|t| crate::crop_3d::Tm3dTemplateTrack {
-            p3d_ctx: t.p3d.as_ref(),
-            proj: &t.projection,
-        });
+    let (primary, afdb) = spine.tm_3d_tracks();
     let s0 = usize::from(pdom_span.start_1based().saturating_sub(1));
     let e0 = usize::from(pdom_span.end_1based());
     let tm_s0 = usize::from(tm_span.start_1based().saturating_sub(1));
@@ -813,21 +842,24 @@ fn classify_tm_helix_domain_context(
 /// whose `fuse_single_tm_helix_posterior` classifies as `ConfidentNegative` (`p_tm <= 0.20`),
 /// while preserving 1D Hessa Fig. 4 cooperative multi-pass helices (`domain_context == None`) and
 /// 3D-rescued polar helices (`CorroboratedByBundleSlab`) (`INV-TM-3D-LIPID-BELT-1`).
-fn filter_globular_false_tm_spans_bayesian(
+///
+/// Returns `Some(tm_3d_cache)` strictly when no TM span was pruned so downstream Stage-1/Stage-4
+/// evaluators can reuse the exact pre-evaluated 3D lipid-belt/slab cache without rebuilding it.
+fn filter_globular_false_tm_spans_bayesian<'a>(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     effective_sp_override: SignalPeptideOverride,
     pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
     rescued_spans: &[ConstructSpan1],
-    spine: &PrecomputedChainSpine,
+    spine: &'a PrecomputedChainSpine,
     crop: &mut SolubleCoreCropDto,
-) -> bool {
+) -> Option<Tm3dChainEvalCache<'a>> {
     use pvault_core::biophysics::{
         BayesianDecisionTier, DecisionCostProfile, Tm3dSlabEvidence, TmHelixDomainContext,
         TmHelixEvidenceInput, TmInsertionContext, fuse_single_tm_helix_posterior,
     };
 
-    let tm_spans: Vec<pvault_core::biophysics::TopologySpanDto> = crop
+    let mut tm_spans: Vec<TopologySpanDto> = crop
         .topology_spans
         .iter()
         .copied()
@@ -838,16 +870,18 @@ fn filter_globular_false_tm_spans_bayesian(
             && spine.pre_resolved_3d.is_none()
             && spine.core.afdb_disorder_track.is_none())
     {
-        return false;
+        return None;
     }
-    let tm_3d_cache = Tm3dChainEvalCache::build(construct_slice.residues(), &tm_spans, spine);
-    let slabs: Vec<Tm3dSlabEvidence> = (0..tm_spans.len())
+    tm_spans.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
+    let tm_3d_cache = Tm3dChainEvalCache::build_owned(construct_slice.residues(), tm_spans, spine);
+    let span_slice = tm_3d_cache.tm_spans.as_ref();
+    let slabs: Vec<Tm3dSlabEvidence> = (0..span_slice.len())
         .map(|i| classify_tm_helix_3d_slab_evidence(i, rescued_spans, &tm_3d_cache))
         .collect();
-    let domains: Vec<TmHelixDomainContext> = (0..tm_spans.len())
+    let domains: Vec<TmHelixDomainContext> = (0..span_slice.len())
         .map(|i| classify_tm_helix_domain_context(i, slabs[i], pre_domak_pdom, spine, &tm_3d_cache))
         .collect();
-    let corroborated_or_strong = tm_spans
+    let corroborated_or_strong = span_slice
         .iter()
         .enumerate()
         .filter(|&(i, s)| {
@@ -860,9 +894,8 @@ fn filter_globular_false_tm_spans_bayesian(
     } else {
         TmInsertionContext::Standalone
     };
-    let mut kept: Vec<pvault_core::biophysics::TopologySpanDto> =
-        Vec::with_capacity(tm_spans.len());
-    for (i, &span) in tm_spans.iter().enumerate() {
+    let mut kept: Vec<TopologySpanDto> = Vec::with_capacity(span_slice.len());
+    for (i, &span) in span_slice.iter().enumerate() {
         let has_negative_disproof = domains[i] != TmHelixDomainContext::None
             || slabs[i] == Tm3dSlabEvidence::DisprovedSolubleNonSlab;
         if has_negative_disproof && slabs[i] != Tm3dSlabEvidence::CorroboratedByBundleSlab {
@@ -881,8 +914,8 @@ fn filter_globular_false_tm_spans_bayesian(
         }
         kept.push(span);
     }
-    if kept.len() == tm_spans.len() {
-        return false;
+    if kept.len() == span_slice.len() {
+        return Some(tm_3d_cache);
     }
     // Hessa (2007) Fig. 4 cooperative-only helices (`peak_score < 0.0`, ΔG_app > 0 kcal/mol)
     // cannot stand alone once every primary hydrophobic TM anchor (`peak_score >= 0.0`) has been
@@ -890,23 +923,15 @@ fn filter_globular_false_tm_spans_bayesian(
     if kept.iter().all(|s| s.peak_score < 0.0) {
         kept.clear();
     }
-    *crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-        slice: construct_slice,
-        explicit_anchors: &spine.core.anchors,
-        sp_override: effective_sp_override,
+    *crop = rebuild_crop_with_3d_tms_and_idr(
+        construct_slice,
+        &spine.core.anchors,
+        effective_sp_override,
         intent,
-        tm_override: TmSpanOverride::Corroborated3d(&kept),
-    });
-    if let Some(track) = spine.disorder_track() {
-        crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
-            crop,
-            construct_slice.len(),
-            track,
-            &spine.core.anchors,
-            None,
-        );
-    }
-    true
+        &kept,
+        spine,
+    );
+    None
 }
 
 fn collect_loop_kr_evidence_inputs(
@@ -970,18 +995,18 @@ fn collect_loop_kr_evidence_inputs(
 /// Cohesive input descriptor for [`evaluate_chain_tm_loop_sidedness_posteriors`], keeping
 /// expressed-frame SP evaluation strictly separate from cargo-frame TM/loop coordinates on
 /// bifurcated fusion constructs (`INV-S2A-3`, `INV-W2A-THREE-PHASE-BIFURCATION-2`).
-pub(in crate::chain_eval) struct ChainLoopSidednessInput<'a> {
+pub(in crate::chain_eval) struct ChainLoopSidednessInput<'a, 's> {
     pub(in crate::chain_eval) cargo_slice: PolypeptideSlice<'a>,
     pub(in crate::chain_eval) expressed_slice: PolypeptideSlice<'a>,
-    pub(in crate::chain_eval) topology_spans: &'a [pvault_core::biophysics::TopologySpanDto],
+    pub(in crate::chain_eval) topology_spans: &'a [TopologySpanDto],
     pub(in crate::chain_eval) rescued_tm_spans: &'a [ConstructSpan1],
     pub(in crate::chain_eval) resolved_sp: crate::chain_eval::biology::ResolvedSignalPeptide,
     pub(in crate::chain_eval) expressed_sp_override: SignalPeptideOverride,
     pub(in crate::chain_eval) cargo_sp_end0: usize,
-    pub(in crate::chain_eval) spine: &'a PrecomputedChainSpine,
+    pub(in crate::chain_eval) spine: &'s PrecomputedChainSpine,
 }
 
-fn resolve_loop_bp_sp_posterior(input: &ChainLoopSidednessInput<'_>) -> f32 {
+fn resolve_loop_bp_sp_posterior(input: &ChainLoopSidednessInput<'_, '_>) -> f32 {
     use pvault_core::biophysics::{
         CHOW_LOW_COST_INFO_POSITIVE_MIN, resolve_signal_peptide_posterior_residues,
     };
@@ -1004,8 +1029,9 @@ fn resolve_loop_bp_sp_posterior(input: &ChainLoopSidednessInput<'_>) -> f32 {
 
 /// Evaluates exact log-domain 2-state Belief Propagation loop-sidedness posteriors and reconciles
 /// `MembraneNTermTopology` on the retained TM topology spans (`INV-S2A-3`).
-pub(in crate::chain_eval) fn evaluate_chain_tm_loop_sidedness_posteriors(
-    input: &ChainLoopSidednessInput<'_>,
+pub(in crate::chain_eval) fn evaluate_chain_tm_loop_sidedness_posteriors<'s>(
+    input: &ChainLoopSidednessInput<'_, 's>,
+    tm_3d_cache: &mut Option<Tm3dChainEvalCache<'s>>,
 ) -> (
     Vec<pvault_core::biophysics::LoopSidednessPosterior>,
     pvault_core::biophysics::MembraneNTermTopology,
@@ -1017,7 +1043,7 @@ pub(in crate::chain_eval) fn evaluate_chain_tm_loop_sidedness_posteriors(
     };
 
     let residues = input.cargo_slice.residues();
-    let mut tm_spans: Vec<pvault_core::biophysics::TopologySpanDto> = input
+    let mut tm_spans: Vec<TopologySpanDto> = input
         .topology_spans
         .iter()
         .copied()
@@ -1034,39 +1060,44 @@ pub(in crate::chain_eval) fn evaluate_chain_tm_loop_sidedness_posteriors(
     } else {
         TmInsertionContext::Standalone
     };
-    let tm_3d_cache = Tm3dChainEvalCache::build(residues, &tm_spans, input.spine);
-    let helices: Vec<TmHelixEvidenceInput> = tm_spans
-        .iter()
-        .enumerate()
-        .map(|(i, &span)| {
-            // Retained TM helices MUST satisfy `l_tm >= 0.0` (`q >= 0.50`) so `propagate_flip_log_odds`
-            // never inverts compartment parity across a retained helix: clamp `DisprovedSolubleNonSlab`
-            // (`-2.20` nats) to neutral `Unmodeled` here after per-helix pruning has completed.
-            let slab_3d =
-                match classify_tm_helix_3d_slab_evidence(i, input.rescued_tm_spans, &tm_3d_cache) {
-                    Tm3dSlabEvidence::CorroboratedByBundleSlab => {
-                        Tm3dSlabEvidence::CorroboratedByBundleSlab
-                    }
-                    Tm3dSlabEvidence::Unmodeled | Tm3dSlabEvidence::DisprovedSolubleNonSlab => {
-                        Tm3dSlabEvidence::Unmodeled
-                    }
+    let helices: Vec<TmHelixEvidenceInput> = if tm_spans.is_empty() {
+        Vec::new()
+    } else {
+        let cache =
+            Tm3dChainEvalCache::ensure_for_spans(tm_3d_cache, residues, &tm_spans, input.spine);
+        tm_spans
+            .iter()
+            .enumerate()
+            .map(|(i, &span)| {
+                // Retained TM helices MUST satisfy `l_tm >= 0.0` (`q >= 0.50`) so `propagate_flip_log_odds`
+                // never inverts compartment parity across a retained helix: clamp `DisprovedSolubleNonSlab`
+                // (`-2.20` nats) to neutral `Unmodeled` here after per-helix pruning has completed.
+                let slab_3d =
+                    match classify_tm_helix_3d_slab_evidence(i, input.rescued_tm_spans, cache) {
+                        Tm3dSlabEvidence::CorroboratedByBundleSlab => {
+                            Tm3dSlabEvidence::CorroboratedByBundleSlab
+                        }
+                        Tm3dSlabEvidence::Unmodeled | Tm3dSlabEvidence::DisprovedSolubleNonSlab => {
+                            Tm3dSlabEvidence::Unmodeled
+                        }
+                    };
+                let raw_dg = -span.peak_score;
+                let eff_dg = if slab_3d == Tm3dSlabEvidence::CorroboratedByBundleSlab {
+                    raw_dg.min(0.0)
+                } else if insertion_context == TmInsertionContext::MultiPassCooperative {
+                    raw_dg.min(0.98)
+                } else {
+                    raw_dg.min(0.0)
                 };
-            let raw_dg = -span.peak_score;
-            let eff_dg = if slab_3d == Tm3dSlabEvidence::CorroboratedByBundleSlab {
-                raw_dg.min(0.0)
-            } else if insertion_context == TmInsertionContext::MultiPassCooperative {
-                raw_dg.min(0.98)
-            } else {
-                raw_dg.min(0.0)
-            };
-            TmHelixEvidenceInput {
-                hessa_dg_kcal: eff_dg,
-                domain_context: TmHelixDomainContext::None,
-                slab_3d,
-                insertion_context,
-            }
-        })
-        .collect();
+                TmHelixEvidenceInput {
+                    hessa_dg_kcal: eff_dg,
+                    domain_context: TmHelixDomainContext::None,
+                    slab_3d,
+                    insertion_context,
+                }
+            })
+            .collect()
+    };
 
     let sp_end0 = input.cargo_sp_end0.min(residues.len());
     let loops = collect_loop_kr_evidence_inputs(residues, &tm_spans, sp_end0);
@@ -1120,19 +1151,20 @@ pub(in crate::chain_eval) fn evaluate_chain_tm_loop_sidedness_posteriors(
 /// lipid-belt/slab evidence, and globular domain context) for glass-box diagnostic attribution
 /// (`RM-128` Phase 2B, `INV-AUDIT-BAYESIAN-CALIBRATION-1`).
 #[must_use]
-pub(in crate::chain_eval) fn evaluate_strongest_retained_tm_helix_posterior(
+pub(in crate::chain_eval) fn evaluate_strongest_retained_tm_helix_posterior<'s>(
     residues: &[Residue],
-    topology_spans: &[pvault_core::biophysics::TopologySpanDto],
+    topology_spans: &[TopologySpanDto],
     rescued_tm_spans: &[ConstructSpan1],
     pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
-    spine: &PrecomputedChainSpine,
+    spine: &'s PrecomputedChainSpine,
+    tm_3d_cache: &mut Option<Tm3dChainEvalCache<'s>>,
 ) -> Option<pvault_core::biophysics::TmHelixPosterior> {
     use pvault_core::biophysics::{
         DecisionCostProfile, TmHelixEvidenceInput, TmInsertionContext,
         fuse_single_tm_helix_posterior,
     };
 
-    let mut tm_spans: Vec<pvault_core::biophysics::TopologySpanDto> = topology_spans
+    let mut tm_spans: Vec<TopologySpanDto> = topology_spans
         .iter()
         .copied()
         .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
@@ -1146,12 +1178,12 @@ pub(in crate::chain_eval) fn evaluate_strongest_retained_tm_helix_posterior(
     } else {
         TmInsertionContext::Standalone
     };
-    let tm_3d_cache = Tm3dChainEvalCache::build(residues, &tm_spans, spine);
+    let cache = Tm3dChainEvalCache::ensure_for_spans(tm_3d_cache, residues, &tm_spans, spine);
     let mut best: Option<pvault_core::biophysics::TmHelixPosterior> = None;
     for (i, &span) in tm_spans.iter().enumerate() {
-        let slab_3d = classify_tm_helix_3d_slab_evidence(i, rescued_tm_spans, &tm_3d_cache);
+        let slab_3d = classify_tm_helix_3d_slab_evidence(i, rescued_tm_spans, cache);
         let domain_context =
-            classify_tm_helix_domain_context(i, slab_3d, pre_domak_pdom, spine, &tm_3d_cache);
+            classify_tm_helix_domain_context(i, slab_3d, pre_domak_pdom, spine, cache);
         let post = fuse_single_tm_helix_posterior(
             TmHelixEvidenceInput {
                 hessa_dg_kcal: -span.peak_score,
@@ -1171,15 +1203,15 @@ pub(in crate::chain_eval) fn evaluate_strongest_retained_tm_helix_posterior(
     best
 }
 
-pub(crate) fn apply_3d_tm_corroboration_and_globular_filter(
+pub(crate) fn apply_3d_tm_corroboration_and_globular_filter<'a>(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     effective_sp_override: SignalPeptideOverride,
     pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
-    spine: &PrecomputedChainSpine,
+    spine: &'a PrecomputedChainSpine,
     crop: &mut SolubleCoreCropDto,
     bio: &mut BiophysicsSummaryDto,
-) -> Vec<ConstructSpan1> {
+) -> (Vec<ConstructSpan1>, Option<Tm3dChainEvalCache<'a>>) {
     let (_, rescued_spans) = corroborate_crop_tm_spans_with_spine_3d(
         construct_slice,
         intent,
@@ -1188,7 +1220,7 @@ pub(crate) fn apply_3d_tm_corroboration_and_globular_filter(
         spine,
         crop,
     );
-    let _ = filter_globular_false_tm_spans_bayesian(
+    let tm_3d_cache = filter_globular_false_tm_spans_bayesian(
         construct_slice,
         intent,
         effective_sp_override,
@@ -1203,7 +1235,7 @@ pub(crate) fn apply_3d_tm_corroboration_and_globular_filter(
         .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
         .count();
     bio.tm_helices = u8::try_from(tm_count).unwrap_or(u8::MAX);
-    rescued_spans
+    (rescued_spans, tm_3d_cache)
 }
 
 #[cfg(test)]
@@ -1360,8 +1392,8 @@ mod commit6_bayesian_tm_tests {
             mk_tm(307, 328, -4.01),
         ];
         let empty_spine = PrecomputedChainSpine::empty_short_circuit(gpcr.len());
-        let (loops, n_topo) =
-            evaluate_chain_tm_loop_sidedness_posteriors(&ChainLoopSidednessInput {
+        let (loops, n_topo) = evaluate_chain_tm_loop_sidedness_posteriors(
+            &ChainLoopSidednessInput {
                 cargo_slice: PolypeptideSlice::full_length(&gpcr),
                 expressed_slice: PolypeptideSlice::full_length(&gpcr),
                 topology_spans: &gpcr_tms,
@@ -1370,7 +1402,9 @@ mod commit6_bayesian_tm_tests {
                 expressed_sp_override: SignalPeptideOverride::Predicted,
                 cargo_sp_end0: 0,
                 spine: &empty_spine,
-            });
+            },
+            &mut None,
+        );
         assert_eq!(n_topo, MembraneNTermTopology::LumenalOrPeriplasmicOutside);
         assert_eq!(loops.len(), 8);
         assert_eq!(loops[0].tier, BayesianDecisionTier::ConfidentPositive);
@@ -1383,8 +1417,8 @@ mod commit6_bayesian_tm_tests {
                 .map(|b| Residue::from_ascii(b).expect("res"))
                 .collect();
         let sp_spine = PrecomputedChainSpine::empty_short_circuit(igk_like.len());
-        let (retracted_loops, retracted_topo) =
-            evaluate_chain_tm_loop_sidedness_posteriors(&ChainLoopSidednessInput {
+        let (retracted_loops, retracted_topo) = evaluate_chain_tm_loop_sidedness_posteriors(
+            &ChainLoopSidednessInput {
                 cargo_slice: PolypeptideSlice::full_length(&igk_like),
                 expressed_slice: PolypeptideSlice::full_length(&igk_like),
                 topology_spans: &[],
@@ -1393,7 +1427,9 @@ mod commit6_bayesian_tm_tests {
                 expressed_sp_override: SignalPeptideOverride::curated_flag(false),
                 cargo_sp_end0: 0,
                 spine: &sp_spine,
-            });
+            },
+            &mut None,
+        );
         assert_eq!(retracted_topo, MembraneNTermTopology::Indeterminate);
         assert_eq!(retracted_loops.len(), 1);
         assert!(
@@ -1585,5 +1621,46 @@ mod commit6_bayesian_tm_tests {
             TmHelixDomainContext::InsideGlobularPfam,
             "NaN Cα template must stay InsideGlobularPfam, never InsidePfamAnd3dGlobular"
         );
+    }
+
+    #[test]
+    fn tm_3d_cache_matches_spans_reuses_unchanged_and_invalidates_changed() {
+        let seq = vec![Residue::A; 180];
+        let spine = PrecomputedChainSpine::empty_short_circuit(seq.len());
+        let spans_v1 = vec![mk_tm(20, 42, 1.8), mk_tm(90, 112, 1.5)];
+        let spans_same = vec![mk_tm(20, 42, 1.8), mk_tm(90, 112, 1.5)];
+        let spans_peak_changed = vec![mk_tm(20, 42, 1.8), mk_tm(90, 112, 1.4)];
+        let spans_pruned = vec![mk_tm(20, 42, 1.8)];
+
+        let mut slot: Option<Tm3dChainEvalCache<'_>> = None;
+        let ptr_first = std::ptr::from_ref(
+            Tm3dChainEvalCache::ensure_for_spans(&mut slot, &seq, &spans_v1, &spine)
+                .tm_spans
+                .as_ref(),
+        );
+        assert!(slot.as_ref().is_some_and(|c| c.matches_spans(&spans_same)));
+        assert!(
+            !slot
+                .as_ref()
+                .is_some_and(|c| c.matches_spans(&spans_peak_changed))
+        );
+        assert!(
+            !slot
+                .as_ref()
+                .is_some_and(|c| c.matches_spans(&spans_pruned))
+        );
+
+        // Unchanged spans reuse the existing allocation without rebuilding.
+        let ptr_reused = std::ptr::from_ref(
+            Tm3dChainEvalCache::ensure_for_spans(&mut slot, &seq, &spans_same, &spine)
+                .tm_spans
+                .as_ref(),
+        );
+        assert_eq!(ptr_first, ptr_reused);
+
+        // Pruned spans invalidate and rebuild cleanly.
+        let rebuilt = Tm3dChainEvalCache::ensure_for_spans(&mut slot, &seq, &spans_pruned, &spine);
+        assert_eq!(rebuilt.tm_spans.len(), 1);
+        assert!(rebuilt.matches_spans(&spans_pruned));
     }
 }

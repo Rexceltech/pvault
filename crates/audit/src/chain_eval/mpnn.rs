@@ -4,6 +4,8 @@
 
 use super::outcomes::{FitnessEvalOutcome, ReferenceAnchor};
 use crate::diagnostics::canonical_f32_bits;
+#[cfg(test)]
+use pvault_3d::compute_spatial_conservation_and_hse;
 use pvault_3d::hse::{
     SiteFusionTrackInput, build_site_fusion_reliability_track,
     overlay_conserved_surface_patch_onto_reliability,
@@ -24,17 +26,15 @@ use pvault_3d::mpnn::{
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_3d::state3di::{CA_BLOCK_LEN, CaBlockAabb};
-use pvault_3d::{
-    PerResidue3dQuality, ResidueEvolutionaryPrior, SURFACE_LIABILITY_HSE_UP_MAX,
-    compute_spatial_conservation_and_hse,
-};
+use pvault_3d::{PerResidue3dQuality, ResidueEvolutionaryPrior, SURFACE_LIABILITY_HSE_UP_MAX};
 use pvault_core::epistasis::{
     CompartmentRedoxRegime, ConstructFitnessSummary, EpistasisSiteSafetyContext, FitnessSource,
-    HoistedClusterEpistasisTable, Indel3dAtomSite, Indel3dContext, Mpnn3dOnlyOptions,
-    MpnnComplexConditioningMode, MpnnConditioningProvenance, MpnnEnsembleScale,
-    MpnnMembranePriorMode, MpnnScaleInput, MsaFusionContext, MsaMpnnConstructInput,
-    MutationalEffectClass, SiteFusionReliability, apply_msa_plus_mpnn_to_construct_fitness,
-    build_tm_helix_mask, evaluate_mpnn_3d_only_construct_with_options, project_seq_mask_to_atoms,
+    HoistedClusterEpistasisTable, Indel3dAtomSite, Indel3dContext, IndelSsClass, Mpnn3dOnlyOptions,
+    Mpnn3dSingleConstructResult, MpnnComplexConditioningMode, MpnnConditioningProvenance,
+    MpnnEnsembleScale, MpnnMembranePriorMode, MpnnScaleInput, MsaFusionContext,
+    MsaMpnnConstructInput, MutationalEffectClass, SiteFusionReliability, SiteStructuralConfidence,
+    apply_msa_plus_mpnn_to_construct_fitness, build_tm_helix_mask,
+    evaluate_mpnn_3d_only_construct_with_options, project_seq_mask_to_atoms,
     project_table_patch_conservation_to_atoms,
 };
 use pvault_core::types::{
@@ -50,6 +50,7 @@ use pvault_query::service::structure3d::{
 use pvault_query::service::{MappedMpnnWeights, MpnnModelSet};
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::taxonomy::TaxPvtaxView;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Minimum aligned identity (`90.0%`) required for single-construct `Mpnn3dOnly` scoring.
@@ -493,7 +494,76 @@ impl<'a> EvalBackboneSlice<'a> {
     }
 }
 
+/// Pre-validated backbone slice with canonicalized `PolymerGapRun`s and 128-bit content-addressed
+/// [`BackboneIdentityKey`], computed once across `MembraneMPNN + Protein020 + Protein002`.
+struct PreparedSliceKey<'a> {
+    slice: EvalBackboneSlice<'a>,
+    canon_gaps: Cow<'a, [PolymerGapRun]>,
+    identity: BackboneIdentityKey,
+}
+
+impl<'a> PreparedSliceKey<'a> {
+    fn prepare(slice: EvalBackboneSlice<'a>) -> Option<Self> {
+        let atoms = slice.atoms;
+        let raw_gaps = slice.raw_gaps;
+        if slice.target_len == 0
+            || slice.target_len > atoms.len()
+            || slice.conditioning_residues.len() != atoms.len()
+            || !validate_backbone_atoms_and_gaps(atoms, raw_gaps)
+            || slice
+                .chain_ids
+                .is_some_and(|cids| cids.len() != atoms.len())
+            || slice
+                .membrane_labels
+                .is_some_and(|labels| labels.len() != atoms.len())
+        {
+            return None;
+        }
+        let canon_gaps = canonicalize_polymer_gap_runs(raw_gaps, atoms.len());
+        let identity = slice.identity_with_gaps(&canon_gaps);
+        Some(Self {
+            slice,
+            canon_gaps,
+            identity,
+        })
+    }
+
+    fn without_membrane_labels(&self) -> PreparedSliceKey<'_> {
+        let prot_slice = self.slice.without_membrane_labels();
+        let identity = if self.slice.membrane_labels.is_some() {
+            prot_slice.identity_with_gaps(&self.canon_gaps)
+        } else {
+            self.identity
+        };
+        PreparedSliceKey {
+            slice: prot_slice,
+            canon_gaps: Cow::Borrowed(&self.canon_gaps),
+            identity,
+        }
+    }
+}
+
 impl CachedBackboneEntry {
+    fn from_prepared(
+        key: &PreparedSliceKey<'_>,
+        encoded: Arc<MpnnEncodedBackbone>,
+        out: &Arc<MpnnTiedDdgOutput>,
+    ) -> Self {
+        Self {
+            identity: key.identity,
+            target_len: key.slice.target_len,
+            atoms: key.slice.atoms.to_vec(),
+            chain_ids: key.slice.chain_ids.map(<[u16]>::to_vec),
+            gap_runs: key.canon_gaps.as_ref().to_vec(),
+            membrane_labels: key
+                .slice
+                .membrane_labels
+                .map(<[MembraneResidueLabel]>::to_vec),
+            encoded,
+            ddg_by_seq: vec![(key.slice.conditioning_residues.to_vec(), Arc::clone(out))],
+        }
+    }
+
     #[inline]
     fn he_floats(&self) -> usize {
         self.encoded.h_e().len()
@@ -685,7 +755,7 @@ pub(crate) struct EvaluatedFitnessMpnn {
 struct SlotDdgQuery<'a> {
     slot: MpnnCacheSlot,
     weights: &'a MappedMpnnWeights,
-    slice: EvalBackboneSlice<'a>,
+    key: &'a PreparedSliceKey<'a>,
     prepared: Option<&'a PreparedBackboneFeatures>,
 }
 
@@ -860,6 +930,39 @@ impl ChainMpnnCache {
         &self.base_atom_reliability
     }
 
+    /// Derives the per-atom buried folded-core mask (`HSE-up > 12`, DSSP `Helix`/`Sheet`,
+    /// `pLDDT >= 70` or non-mobile experimental B) in $O(L)$ directly from cached
+    /// `base_atom_reliability(p3d)` and `base_indel_3d_geom(p3d)` tracks with exact mathematical
+    /// bijection to DSSP + HSE + quality evaluation.
+    pub(crate) fn buried_core_atom_mask(&mut self, p3d: &PrecomputedCluster3d) -> Vec<bool> {
+        let atoms0 = &p3d.atoms0;
+        if atoms0.is_empty() || p3d.active_3d_residues().len() != atoms0.len() {
+            return Vec::new();
+        }
+        let _ = self.base_atom_reliability(p3d);
+        let _ = self.base_indel_3d_geom(p3d);
+        self.base_atom_reliability
+            .iter()
+            .zip(&self.base_indel_3d_geom)
+            .map(|(rel, geom)| {
+                let is_core_ss = matches!(
+                    geom.ss_class,
+                    IndelSsClass::HelixCap
+                        | IndelSsClass::HelixInterior
+                        | IndelSsClass::SheetCap
+                        | IndelSsClass::SheetInterior
+                );
+                let is_globular_structured = match rel.confidence {
+                    SiteStructuralConfidence::PredictedPlddt(q) => q >= 70,
+                    SiteStructuralConfidence::ExperimentalMobile => false,
+                    SiteStructuralConfidence::ExperimentalOrdered
+                    | SiteStructuralConfidence::ExperimentalLongCoil(_) => true,
+                };
+                is_core_ss && is_globular_structured && rel.hse_up > SURFACE_LIABILITY_HSE_UP_MAX
+            })
+            .collect()
+    }
+
     /// Builds a per-atom [`SiteFusionReliability`] track for `(p3d, ref_residues, ref_to_atom)`,
     /// reusing cached `(hse_up, circular_variance, confidence, oligomer_interface)` and overlaying
     /// any Hessa et al. (2007) TM helix mask (via idempotent `with_transmembrane()` lattice join),
@@ -986,15 +1089,14 @@ impl ChainMpnnCache {
     fn eval_isolated_crop_plan(
         &mut self,
         query: &SlotDdgQuery<'_>,
-        identity: BackboneIdentityKey,
-        canon_gaps: &[PolymerGapRun],
     ) -> Option<Arc<MpnnTiedDdgOutput>> {
-        if !query.slice.is_single_chain() {
+        let key = query.key;
+        if !key.slice.is_single_chain() {
             return None;
         }
         let plan = self
             .slot_ref(query.slot)
-            .find_isolated_crop_plan(query.slice, canon_gaps)?;
+            .find_isolated_crop_plan(key.slice, &key.canon_gaps)?;
         match plan {
             IsolatedCropReusePlan::DirectTiedDdgSlice(sliced_ddg) => Some(sliced_ddg),
             IsolatedCropReusePlan::SlicedEncodedBackbone {
@@ -1019,27 +1121,18 @@ impl ChainMpnnCache {
                     score_single_mutants_tied_ddg_from_encoded(
                         &view,
                         &sliced_enc,
-                        query.slice.conditioning_residues,
+                        key.slice.conditioning_residues,
                         &mut self.scratch,
                     )
                     .ok()?,
                 );
-                self.slot_mut(query.slot).entries.push(CachedBackboneEntry {
-                    identity,
-                    target_len: query.slice.target_len,
-                    atoms: query.slice.atoms.to_vec(),
-                    chain_ids: None,
-                    gap_runs: canon_gaps.to_vec(),
-                    membrane_labels: query
-                        .slice
-                        .membrane_labels
-                        .map(<[MembraneResidueLabel]>::to_vec),
-                    encoded: Arc::new(sliced_enc),
-                    ddg_by_seq: vec![(
-                        query.slice.conditioning_residues.to_vec(),
-                        Arc::clone(&out),
-                    )],
-                });
+                self.slot_mut(query.slot)
+                    .entries
+                    .push(CachedBackboneEntry::from_prepared(
+                        key,
+                        Arc::new(sliced_enc),
+                        &out,
+                    ));
                 Some(out)
             }
         }
@@ -1049,28 +1142,13 @@ impl ChainMpnnCache {
         &mut self,
         query: &SlotDdgQuery<'_>,
     ) -> Option<Arc<MpnnTiedDdgOutput>> {
-        let slice = query.slice;
+        let key = query.key;
+        let slice = key.slice;
         let atoms = slice.atoms;
-        let raw_gaps = slice.raw_gaps;
-        if slice.target_len == 0
-            || slice.target_len > atoms.len()
-            || slice.conditioning_residues.len() != atoms.len()
-            || !validate_backbone_atoms_and_gaps(atoms, raw_gaps)
-            || slice
-                .chain_ids
-                .is_some_and(|cids| cids.len() != atoms.len())
-            || slice
-                .membrane_labels
-                .is_some_and(|labels| labels.len() != atoms.len())
-        {
-            return None;
-        }
-        let canon_gaps = canonicalize_polymer_gap_runs(raw_gaps, atoms.len());
-        let identity = slice.identity_with_gaps(&canon_gaps);
 
-        if let Some(entry_idx) = self
-            .slot_ref(query.slot)
-            .find_exact(identity, slice, &canon_gaps)
+        if let Some(entry_idx) =
+            self.slot_ref(query.slot)
+                .find_exact(key.identity, slice, &key.canon_gaps)
         {
             if let Some((_, cached)) = self.slot_ref(query.slot).entries[entry_idx]
                 .ddg_by_seq
@@ -1096,7 +1174,7 @@ impl ChainMpnnCache {
             return Some(out);
         }
 
-        if let Some(sliced) = self.eval_isolated_crop_plan(query, identity, &canon_gaps) {
+        if let Some(sliced) = self.eval_isolated_crop_plan(query) {
             return Some(sliced);
         }
 
@@ -1120,16 +1198,9 @@ impl ChainMpnnCache {
             )
             .ok()?,
         );
-        self.slot_mut(query.slot).entries.push(CachedBackboneEntry {
-            identity,
-            target_len: slice.target_len,
-            atoms: atoms.to_vec(),
-            chain_ids: slice.chain_ids.map(<[u16]>::to_vec),
-            gap_runs: canon_gaps.into_owned(),
-            membrane_labels: slice.membrane_labels.map(<[MembraneResidueLabel]>::to_vec),
-            encoded,
-            ddg_by_seq: vec![(slice.conditioning_residues.to_vec(), Arc::clone(&out))],
-        });
+        self.slot_mut(query.slot)
+            .entries
+            .push(CachedBackboneEntry::from_prepared(key, encoded, &out));
         Some(out)
     }
 
@@ -1146,10 +1217,15 @@ impl ChainMpnnCache {
         conditioning_residues: &[Residue],
     ) -> Option<Arc<MpnnTiedDdgOutput>> {
         let slot = MpnnCacheSlot::from_model_kind(weights.model_kind());
+        let key = PreparedSliceKey::prepare(EvalBackboneSlice::single_chain(
+            p3d,
+            conditioning_residues,
+            None,
+        ))?;
         self.get_or_eval_tied_ddg_in_slot(&SlotDdgQuery {
             slot,
             weights,
-            slice: EvalBackboneSlice::single_chain(p3d, conditioning_residues, None),
+            key: &key,
             prepared: None,
         })
     }
@@ -1157,38 +1233,28 @@ impl ChainMpnnCache {
     fn eval_protein_mpnn_aqueous(
         &mut self,
         set: &MpnnModelSet,
-        slice: EvalBackboneSlice<'_>,
+        prot_key: &PreparedSliceKey<'_>,
         shared_prepared: Option<&PreparedBackboneFeatures>,
     ) -> Option<Arc<MpnnTiedDdgOutput>> {
         let w020 = set.protein_mpnn()?;
         if w020.model_kind() != MpnnModelKind::ProteinMpnn {
             return None;
         }
-        let prot_slice = slice.without_membrane_labels();
         let Some(w002) = set.protein_mpnn_002() else {
             return self.get_or_eval_tied_ddg_in_slot(&SlotDdgQuery {
                 slot: MpnnCacheSlot::Protein020,
                 weights: w020,
-                slice: prot_slice,
+                key: prot_key,
                 prepared: shared_prepared,
             });
         };
 
-        if prot_slice.conditioning_residues.len() != prot_slice.atoms.len()
-            || !validate_backbone_atoms_and_gaps(prot_slice.atoms, prot_slice.raw_gaps)
-        {
-            return None;
-        }
-        let canon_gaps = canonicalize_polymer_gap_runs(prot_slice.raw_gaps, prot_slice.atoms.len());
-        let identity = prot_slice.identity_with_gaps(&canon_gaps);
-        let needs_020 =
-            self.slot_needs_encode(MpnnCacheSlot::Protein020, identity, prot_slice, &canon_gaps);
-        let needs_002 =
-            self.slot_needs_encode(MpnnCacheSlot::Protein002, identity, prot_slice, &canon_gaps);
+        let needs_020 = self.slot_needs_encode(MpnnCacheSlot::Protein020, prot_key);
+        let needs_002 = self.slot_needs_encode(MpnnCacheSlot::Protein002, prot_key);
 
         let owned_prepared = if shared_prepared.is_none() && needs_020 && needs_002 {
             let cfg = w020.config();
-            let bb = prot_slice.to_mpnn_backbone_input();
+            let bb = prot_key.slice.to_mpnn_backbone_input();
             Some(
                 prepare_backbone_features(&bb, cfg.k_neighbors, cfg.max_rel_pos, &mut self.scratch)
                     .ok()?,
@@ -1201,13 +1267,13 @@ impl ChainMpnnCache {
         let out_020 = self.get_or_eval_tied_ddg_in_slot(&SlotDdgQuery {
             slot: MpnnCacheSlot::Protein020,
             weights: w020,
-            slice: prot_slice,
+            key: prot_key,
             prepared: prep_ref,
         })?;
         let out_002 = self.get_or_eval_tied_ddg_in_slot(&SlotDdgQuery {
             slot: MpnnCacheSlot::Protein002,
             weights: w002,
-            slice: prot_slice,
+            key: prot_key,
             prepared: prep_ref,
         })?;
         let combined = combine_tied_ddg_outputs(&[
@@ -1218,16 +1284,14 @@ impl ChainMpnnCache {
         Some(Arc::new(combined))
     }
 
-    fn slot_needs_encode(
-        &self,
-        slot: MpnnCacheSlot,
-        identity: BackboneIdentityKey,
-        slice: EvalBackboneSlice<'_>,
-        canon_gaps: &[PolymerGapRun],
-    ) -> bool {
+    fn slot_needs_encode(&self, slot: MpnnCacheSlot, key: &PreparedSliceKey<'_>) -> bool {
         let cache = self.slot_ref(slot);
-        cache.find_exact(identity, slice, canon_gaps).is_none()
-            && cache.find_isolated_crop_plan(slice, canon_gaps).is_none()
+        cache
+            .find_exact(key.identity, key.slice, &key.canon_gaps)
+            .is_none()
+            && cache
+                .find_isolated_crop_plan(key.slice, &key.canon_gaps)
+                .is_none()
     }
 
     fn prepare_shared_membrane_and_protein_features(
@@ -1235,44 +1299,22 @@ impl ChainMpnnCache {
         set: &MpnnModelSet,
         w_mem: &MappedMpnnWeights,
         w020: &MappedMpnnWeights,
-        slice: EvalBackboneSlice<'_>,
+        mem_key: &PreparedSliceKey<'_>,
+        prot_key: &PreparedSliceKey<'_>,
     ) -> Result<Option<PreparedBackboneFeatures>, ()> {
-        let labels = slice.membrane_labels.ok_or(())?;
-        if slice.conditioning_residues.len() != slice.atoms.len()
-            || labels.len() != slice.atoms.len()
-            || !validate_backbone_atoms_and_gaps(slice.atoms, slice.raw_gaps)
-        {
-            return Err(());
-        }
-        let canon_gaps = canonicalize_polymer_gap_runs(slice.raw_gaps, slice.atoms.len());
-        let mem_identity = slice.identity_with_gaps(&canon_gaps);
-        let prot_slice = slice.without_membrane_labels();
-        let prot_identity = prot_slice.identity_with_gaps(&canon_gaps);
-        let misses = usize::from(self.slot_needs_encode(
-            MpnnCacheSlot::Membrane,
-            mem_identity,
-            slice,
-            &canon_gaps,
-        )) + usize::from(self.slot_needs_encode(
-            MpnnCacheSlot::Protein020,
-            prot_identity,
-            prot_slice,
-            &canon_gaps,
-        )) + usize::from(set.protein_mpnn_002().is_some_and(|_| {
-            self.slot_needs_encode(
-                MpnnCacheSlot::Protein002,
-                prot_identity,
-                prot_slice,
-                &canon_gaps,
-            )
-        }));
+        let misses = usize::from(self.slot_needs_encode(MpnnCacheSlot::Membrane, mem_key))
+            + usize::from(self.slot_needs_encode(MpnnCacheSlot::Protein020, prot_key))
+            + usize::from(
+                set.protein_mpnn_002()
+                    .is_some_and(|_| self.slot_needs_encode(MpnnCacheSlot::Protein002, prot_key)),
+            );
         let m_cfg = w_mem.config();
         let p_cfg = w020.config();
         if misses >= 2
             && m_cfg.k_neighbors == p_cfg.k_neighbors
             && m_cfg.max_rel_pos == p_cfg.max_rel_pos
         {
-            let bb = slice.to_mpnn_backbone_input();
+            let bb = mem_key.slice.to_mpnn_backbone_input();
             let prep = prepare_backbone_features(
                 &bb,
                 m_cfg.k_neighbors,
@@ -1292,6 +1334,7 @@ impl ChainMpnnCache {
         slice: EvalBackboneSlice<'_>,
         complex_conditioning: MpnnComplexConditioningMode,
     ) -> Option<EvaluatedFitnessMpnn> {
+        let prepared_key = PreparedSliceKey::prepare(slice)?;
         if let (Some(labels), Some(w_mem)) = (slice.membrane_labels, set.membrane_mpnn())
             && w_mem.model_kind() == MpnnModelKind::MembraneMpnn
         {
@@ -1299,17 +1342,24 @@ impl ChainMpnnCache {
                 .protein_mpnn()
                 .filter(|p| p.model_kind() == MpnnModelKind::ProteinMpnn);
             if let Some(w020) = prot_opt {
+                let prot_key = prepared_key.without_membrane_labels();
                 let shared_prepared = self
-                    .prepare_shared_membrane_and_protein_features(set, w_mem, w020, slice)
+                    .prepare_shared_membrane_and_protein_features(
+                        set,
+                        w_mem,
+                        w020,
+                        &prepared_key,
+                        &prot_key,
+                    )
                     .ok()?;
                 let mem_out = self.get_or_eval_tied_ddg_in_slot(&SlotDdgQuery {
                     slot: MpnnCacheSlot::Membrane,
                     weights: w_mem,
-                    slice,
+                    key: &prepared_key,
                     prepared: shared_prepared.as_ref(),
                 })?;
                 let prot_out =
-                    self.eval_protein_mpnn_aqueous(set, slice, shared_prepared.as_ref())?;
+                    self.eval_protein_mpnn_aqueous(set, &prot_key, shared_prepared.as_ref())?;
                 let combined = pvault_3d::mpnn::combine_per_site_membrane_and_soluble_tied_ddg(
                     mem_out.as_ref(),
                     prot_out.as_ref(),
@@ -1328,7 +1378,7 @@ impl ChainMpnnCache {
             let ddg = self.get_or_eval_tied_ddg_in_slot(&SlotDdgQuery {
                 slot: MpnnCacheSlot::Membrane,
                 weights: w_mem,
-                slice,
+                key: &prepared_key,
                 prepared: None,
             })?;
             return Some(EvaluatedFitnessMpnn {
@@ -1340,7 +1390,8 @@ impl ChainMpnnCache {
             });
         }
 
-        let ddg = self.eval_protein_mpnn_aqueous(set, slice, None)?;
+        let prot_key = prepared_key.without_membrane_labels();
+        let ddg = self.eval_protein_mpnn_aqueous(set, &prot_key, None)?;
         Some(EvaluatedFitnessMpnn {
             ddg,
             provenance: MpnnConditioningProvenance::new(
@@ -1470,8 +1521,9 @@ pub(crate) fn overlay_priors_onto_p3d_template(
     Some(overlaid)
 }
 
-/// Computes per-atom buried folded-core mask (`HSE-up > 12`, DSSP `Helix`/`Sheet`,
-/// `quality_track.is_globular_structured_at`, i.e., `pLDDT >= 70` or non-mobile experimental B).
+/// Reference oracle computing per-atom buried folded-core mask (`HSE-up > 12`, DSSP
+/// `Helix`/`Sheet`, `quality_track.is_globular_structured_at`) from scratch for parity testing.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn build_buried_core_atom_mask(p3d: &PrecomputedCluster3d) -> Vec<bool> {
     let atoms0 = &p3d.atoms0;
@@ -1620,6 +1672,112 @@ fn compute_cofactor_blind_atom_mask(p3d: &PrecomputedCluster3d) -> Vec<bool> {
     mask
 }
 
+/// Projects per-reference centroid columns (`ref_to_col`) and `.p3d` atom indices (`ref_to_atom`)
+/// into a centroid-column-indexed `col_to_atom` map (first-writer-wins on duplicate columns).
+#[must_use]
+fn project_col_to_atom(
+    centroid_len: usize,
+    ref_to_col: &[Option<usize>],
+    ref_to_atom: &[Option<usize>],
+) -> Vec<Option<usize>> {
+    let mut col_to_atom = vec![None; centroid_len];
+    for (r_idx, &opt_col) in ref_to_col.iter().enumerate() {
+        if let (Some(col_idx), Some(atom_idx)) = (opt_col, ref_to_atom[r_idx])
+            && col_idx < col_to_atom.len()
+            && col_to_atom[col_idx].is_none()
+        {
+            col_to_atom[col_idx] = Some(atom_idx);
+        }
+    }
+    col_to_atom
+}
+
+/// Shared conditioned reference MPNN + reliability context produced by
+/// [`prepare_conditioned_ref_context`].
+pub(crate) struct PreparedConditionedRef {
+    pub(crate) ref_to_atom: Vec<Option<usize>>,
+    pub(crate) ref_to_col: Vec<Option<usize>>,
+    pub(crate) ddg_out: Option<Arc<MpnnTiedDdgOutput>>,
+    pub(crate) atom_reliability: Vec<SiteFusionReliability>,
+    pub(crate) mpnn_model: &'static str,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConditionedMpnnMode {
+    /// Require MPNN evaluation (returns `None` when `atoms0.len() > MAX_MPNN_RESIDUES` or eval fails).
+    Required,
+    /// Optional MPNN evaluation (degrades cleanly to geometry-only `ddg_out = None`).
+    Optional { allow_mpnn: bool },
+}
+
+/// Shared reference-conditioning setup for Mode-1 single/batch/indel and orphan batch scoring.
+pub(crate) fn prepare_conditioned_ref_context(
+    p3d: &PrecomputedCluster3d,
+    ref_residues: &[Residue],
+    table: Option<&HoistedClusterEpistasisTable>,
+    mpnn_models: Option<&MpnnModelSet>,
+    mpnn_mode: ConditionedMpnnMode,
+    cache: &mut ChainMpnnCache,
+) -> Option<PreparedConditionedRef> {
+    if p3d.atoms0.is_empty() || ref_residues.is_empty() {
+        return None;
+    }
+    if mpnn_mode == ConditionedMpnnMode::Required && p3d.atoms0.len() > MAX_MPNN_RESIDUES {
+        return None;
+    }
+    let (overlaid_ref, ref_to_atom) = overlay_reference_onto_p3d_template(p3d, ref_residues)?;
+    let run_mpnn = match mpnn_mode {
+        ConditionedMpnnMode::Required => true,
+        ConditionedMpnnMode::Optional { allow_mpnn } => {
+            allow_mpnn && p3d.atoms0.len() <= MAX_MPNN_RESIDUES
+        }
+    };
+    let (eval_opt, has_membrane_prior) = if run_mpnn {
+        let atom_membrane_labels =
+            build_atom_membrane_labels(ref_residues, &ref_to_atom, p3d.atoms0.len());
+        let has_mem = atom_membrane_labels.is_some();
+        let eval = cache.eval_protein_mpnn(
+            mpnn_models,
+            p3d,
+            &overlaid_ref,
+            atom_membrane_labels.as_deref(),
+        );
+        if mpnn_mode == ConditionedMpnnMode::Required && eval.is_none() {
+            return None;
+        }
+        (eval, has_mem)
+    } else {
+        (None, false)
+    };
+    let (ddg_out, provenance) = match eval_opt {
+        Some(eval) => (Some(eval.ddg), eval.provenance),
+        None => (None, MpnnConditioningProvenance::MONOMERIC_AQUEOUS),
+    };
+    let ref_to_col = table
+        .map(|t| project_ref_to_centroid_cols(ref_residues, &t.centroid_residues))
+        .unwrap_or_default();
+    let msa_patch = table.map(|t| (t, ref_to_col.as_slice()));
+    let atom_reliability = cache.build_atom_reliability_for_ref(
+        p3d,
+        ref_residues,
+        &ref_to_atom,
+        msa_patch,
+        provenance,
+    );
+    let mpnn_model = if has_membrane_prior {
+        "MembraneMPNN"
+    } else {
+        "ProteinMPNN"
+    };
+    Some(PreparedConditionedRef {
+        ref_to_atom,
+        ref_to_col,
+        ddg_out,
+        atom_reliability,
+        mpnn_model,
+    })
+}
+
 /// Evaluates Mode 1 (`MsaPlusMpnn3d`) scale-equalized single-construct fitness conditioned on
 /// `P_overlaid` (`ref_residues`), returning `None` cleanly if `p3d` exceeds `MAX_MPNN_RESIDUES`,
 /// coverage `< 50%`, or ensemble scale abstains.
@@ -1627,36 +1785,23 @@ pub(crate) fn try_apply_msa_plus_mpnn_single_fitness(
     inp: &MsaPlusMpnnSingleInput<'_>,
     cache: &mut ChainMpnnCache,
 ) -> Option<ConstructFitnessSummary> {
-    if inp.p3d.atoms0.len() > MAX_MPNN_RESIDUES {
-        return None;
-    }
-    let (overlaid_ref, ref_to_atom) =
-        overlay_reference_onto_p3d_template(inp.p3d, inp.ref_residues)?;
-    let atom_membrane_labels =
-        build_atom_membrane_labels(inp.ref_residues, &ref_to_atom, inp.p3d.atoms0.len());
-    let eval = cache.eval_protein_mpnn(
-        Some(inp.mpnn_models),
-        inp.p3d,
-        &overlaid_ref,
-        atom_membrane_labels.as_deref(),
-    )?;
-    let ddg_out = eval.ddg;
-    let ref_to_col = project_ref_to_centroid_cols(inp.ref_residues, &inp.table.centroid_residues);
-    let atom_reliability = cache.build_atom_reliability_for_ref(
+    let ctx = prepare_conditioned_ref_context(
         inp.p3d,
         inp.ref_residues,
-        &ref_to_atom,
-        Some((inp.table, &ref_to_col)),
-        eval.provenance,
-    );
+        Some(inp.table),
+        Some(inp.mpnn_models),
+        ConditionedMpnnMode::Required,
+        cache,
+    )?;
+    let ddg_out = ctx.ddg_out?;
     let cofactor_blind_mask = cache.cofactor_blind_atom_mask(inp.p3d);
     let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
         table: inp.table,
         ref_residues: inp.ref_residues,
-        ref_to_col: &ref_to_col,
-        ref_to_mpnn_atom: &ref_to_atom,
+        ref_to_col: &ctx.ref_to_col,
+        ref_to_mpnn_atom: &ctx.ref_to_atom,
         mpnn_ddg_nats: &ddg_out.ddg_log_odds,
-        atom_reliability: Some(&atom_reliability),
+        atom_reliability: Some(&ctx.atom_reliability),
     })?;
     Some(apply_msa_plus_mpnn_to_construct_fitness(
         &MsaMpnnConstructInput {
@@ -1665,10 +1810,10 @@ pub(crate) fn try_apply_msa_plus_mpnn_single_fitness(
             msa_summary: inp.msa_summary,
             query_residues: inp.query_residues,
             ref_residues: inp.ref_residues,
-            ref_to_col: &ref_to_col,
-            ref_to_mpnn_atom: &ref_to_atom,
+            ref_to_col: &ctx.ref_to_col,
+            ref_to_mpnn_atom: &ctx.ref_to_atom,
             mpnn_ddg_nats: &ddg_out.ddg_log_odds,
-            atom_reliability: Some(&atom_reliability),
+            atom_reliability: Some(&ctx.atom_reliability),
             site_safety: EpistasisSiteSafetyContext {
                 cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
                     .then_some(&cofactor_blind_mask),
@@ -1678,13 +1823,12 @@ pub(crate) fn try_apply_msa_plus_mpnn_single_fitness(
     ))
 }
 
-/// Minimum aligned overlap (`30 aa`) and aligned-span identity (`50%`) required before an
-/// explicit `parent` sequence activates `Mpnn3dOnly` scoring (`INV-PR3-MPNN-EXPLICIT-PARENT-GLOCAL-3`).
-const MIN_EXPLICIT_PARENT_HOMOLOGY_COLS: usize = 30;
-const MIN_EXPLICIT_PARENT_HOMOLOGY_PCT_ID: f32 = 50.0;
 /// Terminal overhang length (`>= 30 aa`) trimmed symmetrically during explicit-parent glocal
 /// `Mpnn3dOnly` sub-slicing (`INV-PR3-MPNN-EXPLICIT-PARENT-GLOCAL-3`).
 const GLOCAL_OVERHANG_TRIM_LEN: usize = 30;
+/// Minimum aligned overlap (`30 aa`) for restricting a multi-domain parent slice to a single
+/// crystallized 3D domain (`INV-PR3-MPNN-EXPLICIT-PARENT-GLOCAL-3`).
+const MIN_EXPLICIT_PARENT_3D_DOMAIN_COLS: usize = 30;
 
 /// Cohesive inputs for standalone Mode 2 (`Mpnn3dOnly`) single-construct fitness evaluation.
 pub(crate) struct Mpnn3dOnlyEvalInput<'a> {
@@ -1695,44 +1839,83 @@ pub(crate) struct Mpnn3dOnlyEvalInput<'a> {
     pub(crate) explicit_parent: Option<&'a crate::dto::ResolvedParentChain>,
 }
 
-/// Returns `true` iff at least one query-vs-parent substitution, deletion (internal or `< 30 aa`
-/// modeled terminal truncation), or internal-insertion flanking residue maps onto a modeled `.p3d`
-/// atom (`ref_to_atom[p_idx].is_some()`; `INV-PR3-MPNN-EXPLICIT-PARENT-GLOCAL-3`).
-fn has_modeled_3d_parent_mutation(
-    mature_sub: &[Residue],
-    parent_sub: &[Residue],
-    ref_to_atom: &[Option<usize>],
-) -> bool {
-    let proj = FrameProjection::<Construct, Construct>::build(mature_sub, parent_sub);
-    let mut parent_mapped = vec![false; parent_sub.len()];
+/// Single-pass Gotoh alignment summary over `(slice.mature_sub, slice.parent_sub)` combining
+/// modeled-mutation presence and 3D-modeled span/column counts (`INV-3`).
+struct Modeled3dParentAlignmentStats {
+    has_modeled_mutation: bool,
+    modeled_cols: usize,
+    modeled_span: Option<ConstructSpan1>,
+}
+
+fn analyze_modeled_3d_parent_alignment(
+    slice: &GlocalMpnnParentSlice<'_>,
+    mature_start_offset0: usize,
+) -> Modeled3dParentAlignmentStats {
+    let proj = FrameProjection::<Construct, Construct>::build(slice.mature_sub, slice.parent_sub);
+    let mut parent_mapped = vec![false; slice.parent_sub.len()];
     let mut prev_pair: Option<(usize, usize)> = None;
-    for (qi, &q_aa) in mature_sub.iter().enumerate() {
+    let mut has_modeled_mutation = false;
+    let mut modeled_cols = 0usize;
+    let mut first_q: Option<usize> = None;
+    let mut last_q = 0usize;
+
+    for (qi, &q_aa) in slice.mature_sub.iter().enumerate() {
         let Some(p0) = proj.project_raw_0based(qi) else {
             continue;
         };
         let pi = p0.as_usize();
-        if pi >= parent_sub.len() {
+        if pi >= slice.parent_sub.len() {
             continue;
         }
         parent_mapped[pi] = true;
-        if q_aa != parent_sub[pi] && ref_to_atom.get(pi).copied().flatten().is_some() {
-            return true;
+        let pi_modeled = slice.ref_to_atom.get(pi).copied().flatten().is_some();
+        if pi_modeled {
+            modeled_cols = modeled_cols.saturating_add(1);
+            first_q.get_or_insert(qi);
+            last_q = qi;
+            if q_aa != slice.parent_sub[pi] {
+                has_modeled_mutation = true;
+            }
         }
-        if let Some((prev_q, prev_p)) = prev_pair
+        if !has_modeled_mutation
+            && let Some((prev_q, prev_p)) = prev_pair
             && qi > prev_q + 1
-            && (ref_to_atom.get(prev_p).copied().flatten().is_some()
-                || ref_to_atom.get(pi).copied().flatten().is_some())
+            && (pi_modeled || slice.ref_to_atom.get(prev_p).copied().flatten().is_some())
         {
-            return true;
+            has_modeled_mutation = true;
         }
         prev_pair = Some((qi, pi));
     }
-    for (pi, &mapped) in parent_mapped.iter().enumerate() {
-        if !mapped && ref_to_atom.get(pi).copied().flatten().is_some() {
-            return true;
+    if !has_modeled_mutation {
+        for (pi, &mapped) in parent_mapped.iter().enumerate() {
+            if !mapped && slice.ref_to_atom.get(pi).copied().flatten().is_some() {
+                has_modeled_mutation = true;
+                break;
+            }
         }
     }
-    false
+    let modeled_span = first_q.and_then(|fq| {
+        let s1 = u16::try_from(
+            mature_start_offset0
+                .saturating_add(slice.q_lo)
+                .saturating_add(fq)
+                .saturating_add(1),
+        )
+        .ok()?;
+        let e1 = u16::try_from(
+            mature_start_offset0
+                .saturating_add(slice.q_lo)
+                .saturating_add(last_q)
+                .saturating_add(1),
+        )
+        .ok()?;
+        ConstructSpan1::from_raw_1based(s1, e1)
+    });
+    Modeled3dParentAlignmentStats {
+        has_modeled_mutation,
+        modeled_cols,
+        modeled_span,
+    }
 }
 
 struct GlocalMpnnParentSlice<'a> {
@@ -1790,7 +1973,7 @@ fn restrict_parent_slice_to_3d_domain<'a>(
     }
     let new_p_lo = p_lo + first_m;
     let new_p_hi = p_lo + last_m;
-    if new_p_hi.saturating_sub(new_p_lo).saturating_add(1) < MIN_EXPLICIT_PARENT_HOMOLOGY_COLS {
+    if new_p_hi.saturating_sub(new_p_lo).saturating_add(1) < MIN_EXPLICIT_PARENT_3D_DOMAIN_COLS {
         return None;
     }
     let (mut fq_m, mut lq_m, mut mapped_q_cols) = (None, 0usize, 0usize);
@@ -1805,7 +1988,7 @@ fn restrict_parent_slice_to_3d_domain<'a>(
         }
     }
     let new_q_lo = fq_m?;
-    if mapped_q_cols < MIN_EXPLICIT_PARENT_HOMOLOGY_COLS {
+    if mapped_q_cols < MIN_EXPLICIT_PARENT_3D_DOMAIN_COLS {
         return None;
     }
     let parent_sub = &p_res[new_p_lo..=new_p_hi];
@@ -1827,52 +2010,6 @@ fn restrict_parent_slice_to_3d_domain<'a>(
     })
 }
 
-struct GlocalParentBounds {
-    first_q: usize,
-    last_q: usize,
-    first_p: usize,
-    last_p: usize,
-    aligned_cols: usize,
-    exact_matches: usize,
-}
-
-fn scan_glocal_explicit_parent_bounds(
-    mature: &[Residue],
-    p_res: &[Residue],
-    proj: &FrameProjection<Construct, Construct>,
-    start_qi: usize,
-) -> Option<GlocalParentBounds> {
-    let (mut aligned_cols, mut exact_matches) = (0usize, 0usize);
-    let (mut first_q, mut last_q, mut first_p, mut last_p) = (None, 0usize, None, 0usize);
-    for (qi, &q_aa) in mature.iter().enumerate().skip(start_qi) {
-        if let Some(p0) = proj.project_raw_0based(qi) {
-            let pi = p0.as_usize();
-            if let Some(&p_aa) = p_res.get(pi) {
-                aligned_cols += 1;
-                if q_aa == p_aa {
-                    exact_matches += 1;
-                }
-                first_q.get_or_insert(qi);
-                last_q = qi;
-                first_p.get_or_insert(pi);
-                last_p = pi;
-            }
-        }
-    }
-    Some(GlocalParentBounds {
-        first_q: first_q?,
-        last_q,
-        first_p: first_p?,
-        last_p,
-        aligned_cols,
-        exact_matches,
-    })
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Protein chain lengths <= 16,384 fit losslessly in f32 mantissa"
-)]
 fn extract_glocal_mpnn_explicit_parent_slice<'a>(
     mature: &'a [Residue],
     p_res: &'a [Residue],
@@ -1880,29 +2017,14 @@ fn extract_glocal_mpnn_explicit_parent_slice<'a>(
     active_3d: &[Residue],
     mature_start_offset0: usize,
 ) -> Option<GlocalMpnnParentSlice<'a>> {
-    if mature.is_empty() || p_res.is_empty() {
-        return None;
-    }
-    let proj = FrameProjection::<Construct, Construct>::build(mature, p_res);
-    let initiator_m1_exemption = super::domain_cover::detect_synthetic_initiator_m1_from_projection(
+    let (aln, proj) = super::domain_cover::align_query_slice_to_explicit_parent_with_proj(
         mature,
         p_res,
-        &proj,
+        None,
         mature_start_offset0 == 0,
-    );
-    let bounds = scan_glocal_explicit_parent_bounds(
-        mature,
-        p_res,
-        &proj,
-        usize::from(initiator_m1_exemption.is_exempt()),
     )?;
-    let aligned_pct_id = (bounds.exact_matches as f32) * 100.0 / (bounds.aligned_cols as f32);
-    if bounds.aligned_cols < MIN_EXPLICIT_PARENT_HOMOLOGY_COLS
-        || aligned_pct_id < MIN_EXPLICIT_PARENT_HOMOLOGY_PCT_ID
-    {
-        return None;
-    }
-    let (fq, last_q, fp, last_p) = (bounds.first_q, bounds.last_q, bounds.first_p, bounds.last_p);
+    let initiator_m1_exemption = aln.initiator_m1_exemption;
+    let (fq, last_q, fp, last_p) = (aln.q_lo, aln.q_hi, aln.p_lo, aln.p_hi);
     let q_lo = if initiator_m1_exemption.is_exempt() || fq >= GLOCAL_OVERHANG_TRIM_LEN {
         fq
     } else {
@@ -1972,77 +2094,48 @@ fn extract_glocal_mpnn_explicit_parent_slice<'a>(
     })
 }
 
-fn compute_modeled_3d_parent_span_and_cols(
-    slice: &GlocalMpnnParentSlice<'_>,
-    mature_start_offset0: usize,
-) -> (usize, Option<ConstructSpan1>) {
-    let proj = FrameProjection::<Construct, Construct>::build(slice.mature_sub, slice.parent_sub);
-    let mut modeled_cols = 0usize;
-    let mut first_q: Option<usize> = None;
-    let mut last_q = 0usize;
-    for qi in 0..slice.mature_sub.len() {
-        let Some(p0) = proj.project_raw_0based(qi) else {
-            continue;
-        };
-        let pi = p0.as_usize();
-        if slice.ref_to_atom.get(pi).copied().flatten().is_some() {
-            modeled_cols = modeled_cols.saturating_add(1);
-            first_q.get_or_insert(qi);
-            last_q = qi;
-        }
-    }
-    let modeled_span = first_q.and_then(|fq| {
-        let s1 = u16::try_from(
-            mature_start_offset0
-                .saturating_add(slice.q_lo)
-                .saturating_add(fq)
-                .saturating_add(1),
-        )
-        .ok()?;
-        let e1 = u16::try_from(
-            mature_start_offset0
-                .saturating_add(slice.q_lo)
-                .saturating_add(last_q)
-                .saturating_add(1),
-        )
-        .ok()?;
-        ConstructSpan1::from_raw_1based(s1, e1)
-    });
-    (modeled_cols, modeled_span)
+/// Cohesive inputs for [`eval_mpnn_3d_only_prepared`] shared by explicit-parent and standalone
+/// Mode-2 (`Mpnn3dOnly`) single-construct scoring.
+struct PreparedMpnn3dOnlySpec<'a> {
+    query_residues: &'a [Residue],
+    ref_residues: &'a [Residue],
+    conditioning_residues: &'a [Residue],
+    ref_to_atom: &'a [Option<usize>],
+    p3d: &'a PrecomputedCluster3d,
+    mpnn_models: &'a MpnnModelSet,
+    reference_accession: Option<String>,
 }
 
-fn score_explicit_parent_mpnn_slice(
-    inp: &Mpnn3dOnlyEvalInput<'_>,
-    parent_label: &str,
-    slice: &GlocalMpnnParentSlice<'_>,
+fn eval_mpnn_3d_only_prepared(
+    spec: &PreparedMpnn3dOnlySpec<'_>,
     cache: &mut ChainMpnnCache,
-) -> Option<pvault_core::epistasis::ConstructFitnessSummary> {
+) -> Option<Mpnn3dSingleConstructResult> {
     let atom_membrane_labels =
-        build_atom_membrane_labels(slice.parent_sub, &slice.ref_to_atom, inp.p3d.atoms0.len());
+        build_atom_membrane_labels(spec.ref_residues, spec.ref_to_atom, spec.p3d.atoms0.len());
     let eval = cache.eval_protein_mpnn(
-        Some(inp.mpnn_models),
-        inp.p3d,
-        &slice.overlaid_parent,
+        Some(spec.mpnn_models),
+        spec.p3d,
+        spec.conditioning_residues,
         atom_membrane_labels.as_deref(),
     )?;
-    let buried_core_mask = build_buried_core_atom_mask(inp.p3d);
     let atom_reliability = cache.build_atom_reliability_for_ref(
-        inp.p3d,
-        slice.parent_sub,
-        &slice.ref_to_atom,
+        spec.p3d,
+        spec.ref_residues,
+        spec.ref_to_atom,
         None,
         eval.provenance,
     );
     let indel_3d_sites =
-        cache.finalize_indel_3d_sites(inp.p3d, &atom_reliability, Some(&eval.ddg.ddg_log_odds));
-    let cofactor_blind_mask = cache.cofactor_blind_atom_mask(inp.p3d);
-    let res = evaluate_mpnn_3d_only_construct_with_options(
-        slice.mature_sub,
-        slice.parent_sub,
-        &slice.ref_to_atom,
+        cache.finalize_indel_3d_sites(spec.p3d, &atom_reliability, Some(&eval.ddg.ddg_log_odds));
+    let buried_core_mask = cache.buried_core_atom_mask(spec.p3d);
+    let cofactor_blind_mask = cache.cofactor_blind_atom_mask(spec.p3d);
+    Some(evaluate_mpnn_3d_only_construct_with_options(
+        spec.query_residues,
+        spec.ref_residues,
+        spec.ref_to_atom,
         &eval.ddg.ddg_log_odds,
         Mpnn3dOnlyOptions {
-            buried_core_atom_mask: Some(&buried_core_mask),
+            buried_core_atom_mask: (!buried_core_mask.is_empty()).then_some(&buried_core_mask),
             parent_folded_core_span: None,
             indel_3d_sites: Some(&indel_3d_sites),
             atom_reliability: Some(&atom_reliability),
@@ -2060,23 +2153,10 @@ fn score_explicit_parent_mpnn_slice(
                 redox_regime: CompartmentRedoxRegime::ReducingCytosol,
             },
         },
-        Some(parent_label.to_owned()),
-    );
-    if res.aligned_positions == 0 || res.summary.reference_pct_id < MIN_MPNN_3D_ONLY_IDENTITY_PCT {
-        return None;
-    }
-    if res.summary.mutated_positions > 0
-        && !has_modeled_3d_parent_mutation(slice.mature_sub, slice.parent_sub, &slice.ref_to_atom)
-    {
-        return None;
-    }
-    Some(res.summary)
+        spec.reference_accession.clone(),
+    ))
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Protein chain lengths <= 16,384 fit losslessly in f32 mantissa"
-)]
 fn evaluate_mpnn_3d_only_with_explicit_parent(
     inp: &Mpnn3dOnlyEvalInput<'_>,
     parent: &crate::dto::ResolvedParentChain,
@@ -2090,60 +2170,61 @@ fn evaluate_mpnn_3d_only_with_explicit_parent(
         active_3d,
         inp.mature_start_offset0,
     )?;
-    let mut summary = score_explicit_parent_mpnn_slice(inp, &parent.label, &slice, cache)?;
+    let res = eval_mpnn_3d_only_prepared(
+        &PreparedMpnn3dOnlySpec {
+            query_residues: slice.mature_sub,
+            ref_residues: slice.parent_sub,
+            conditioning_residues: &slice.overlaid_parent,
+            ref_to_atom: &slice.ref_to_atom,
+            p3d: inp.p3d,
+            mpnn_models: inp.mpnn_models,
+            reference_accession: Some(parent.label.clone()),
+        },
+        cache,
+    )?;
+    if res.aligned_positions == 0 || res.summary.reference_pct_id < MIN_MPNN_3D_ONLY_IDENTITY_PCT {
+        return None;
+    }
+    // Single-pass Gotoh alignment over `(slice.mature_sub, slice.parent_sub)` producing both
+    // modeled-mutation presence and 3D-modeled span/column counts (`INV-1`, `INV-3`).
+    let aln_stats = analyze_modeled_3d_parent_alignment(&slice, inp.mature_start_offset0);
+    if res.summary.mutated_positions > 0 && !aln_stats.has_modeled_mutation {
+        return None;
+    }
+    let mut summary = res.summary;
     let anchor = ReferenceAnchor::ExplicitParent {
         label: parent.label.clone(),
     };
-    // INV-1: Bind Mode-2 actual scored span and column count strictly to 3D-modeled residues
-    // (`slice.ref_to_atom[pi].is_some()`) rather than the query-to-parent slice envelope.
-    let (parent_scored_cols, scored_span) =
-        compute_modeled_3d_parent_span_and_cols(&slice, inp.mature_start_offset0);
+    let (parent_scored_cols, scored_span) = (aln_stats.modeled_cols, aln_stats.modeled_span);
     let Some(fitness_scope) = super::domain_cover::resolve_explicit_parent_fitness_scope(
         inp.mature_residues.len(),
         parent_scored_cols,
         scored_span,
     ) else {
-        let aligned_cov_pct = ((parent_scored_cols as f32) * 100.0
-            / (inp.mature_residues.len().max(1) as f32))
-            .clamp(0.0, 100.0);
+        let aligned_cov_pct = super::domain_cover::aligned_coverage_pct(
+            parent_scored_cols,
+            inp.mature_residues.len(),
+        );
         return Some(FitnessEvalOutcome::AbstainedLowCoverage {
             aligned_cov_pct,
             reference: anchor,
         });
     };
-    match super::domain_cover::finalize_parent_domain_mutation_scope(
-        &super::domain_cover::ParentDomainScopeInput {
-            mature_residues: inp.mature_residues,
-            mature_start_offset0: inp.mature_start_offset0,
-            parent_residues: &parent.residues,
-            fitness_scope,
-            actual_scored_span: scored_span,
-            scored_cols: parent_scored_cols,
-            m1_exempt: slice.initiator_m1_exemption,
-            summary_mutated_positions: summary.mutated_positions,
-            summary_delta_e_total: summary.delta_e_total,
-        },
-    ) {
-        super::domain_cover::ParentDomainMutationScope::AllMutationsOutsideScoredDomain {
-            ..
-        } => {
-            return None;
-        }
-        super::domain_cover::ParentDomainMutationScope::Scored {
-            effective_scope,
-            unscored_positions,
-            min_total_mutated_positions,
-        } => {
-            summary.fitness_scope = Some(effective_scope);
-            summary.unscored_out_of_domain_positions = unscored_positions;
-            summary.mutated_positions = summary.mutated_positions.max(min_total_mutated_positions);
-        }
-    }
+    let scope_inp = super::domain_cover::ParentDomainScopeInput {
+        mature_residues: inp.mature_residues,
+        mature_start_offset0: inp.mature_start_offset0,
+        parent_residues: &parent.residues,
+        fitness_scope,
+        actual_scored_span: scored_span,
+        scored_cols: parent_scored_cols,
+        m1_exempt: slice.initiator_m1_exemption,
+        summary_mutated_positions: summary.mutated_positions,
+        summary_delta_e_total: summary.delta_e_total,
+    };
+    super::domain_cover::apply_parent_domain_scope_to_summary(&mut summary, &scope_inp, &anchor)
+        .ok()?;
     summary.fitness_source = Some(FitnessSource::Mpnn3dOnly);
-    if summary.mutated_positions == 0
-        && summary.reference_pct_id >= 99.95
-        && summary.delta_e_total >= -0.05
-    {
+    if super::domain_cover::is_exact_wt_zero_point(&summary) {
         summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
     }
     let modeled_aligned_u16 = u16::try_from(parent_scored_cols).unwrap_or(u16::MAX);
@@ -2175,53 +2256,19 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
         return evaluate_mpnn_3d_only_with_explicit_parent(inp, parent, active_3d, cache);
     }
     let ref_to_atom: Vec<Option<usize>> = (0..active_3d.len()).map(Some).collect();
-    let atom_membrane_labels =
-        build_atom_membrane_labels(active_3d, &ref_to_atom, inp.p3d.atoms0.len());
-    let eval = cache.eval_protein_mpnn(
-        Some(inp.mpnn_models),
-        inp.p3d,
-        active_3d,
-        atom_membrane_labels.as_deref(),
-    )?;
-    let ddg_out = eval.ddg;
-    let buried_core_mask = build_buried_core_atom_mask(inp.p3d);
-    let atom_reliability = cache.build_atom_reliability_for_ref(
-        inp.p3d,
-        active_3d,
-        &ref_to_atom,
-        None,
-        eval.provenance,
-    );
-    let indel_3d_sites =
-        cache.finalize_indel_3d_sites(inp.p3d, &atom_reliability, Some(&ddg_out.ddg_log_odds));
-    let cofactor_blind_mask = cache.cofactor_blind_atom_mask(inp.p3d);
     let template_acc = inp.p3d.resolved_3d.primary_accession.clone();
-    let mut res = evaluate_mpnn_3d_only_construct_with_options(
-        inp.mature_residues,
-        active_3d,
-        &ref_to_atom,
-        &ddg_out.ddg_log_odds,
-        Mpnn3dOnlyOptions {
-            buried_core_atom_mask: Some(&buried_core_mask),
-            parent_folded_core_span: None,
-            indel_3d_sites: Some(&indel_3d_sites),
-            atom_reliability: Some(&atom_reliability),
-            model_label: Some(if atom_membrane_labels.is_some() {
-                "MembraneMPNN"
-            } else {
-                "ProteinMPNN"
-            }),
-            invalid_entry_indices: &[],
-            site_track: None,
-            expressed_parent_residues: None,
-            site_safety: EpistasisSiteSafetyContext {
-                cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
-                    .then_some(&cofactor_blind_mask),
-                redox_regime: CompartmentRedoxRegime::ReducingCytosol,
-            },
+    let mut res = eval_mpnn_3d_only_prepared(
+        &PreparedMpnn3dOnlySpec {
+            query_residues: inp.mature_residues,
+            ref_residues: active_3d,
+            conditioning_residues: active_3d,
+            ref_to_atom: &ref_to_atom,
+            p3d: inp.p3d,
+            mpnn_models: inp.mpnn_models,
+            reference_accession: template_acc.clone(),
         },
-        template_acc.clone(),
-    );
+        cache,
+    )?;
     if res.aligned_positions == 0
         || res.summary.reference_pct_id < MIN_MPNN_3D_ONLY_IDENTITY_PCT
         || res.template_coverage_frac < MIN_MPNN_3D_ONLY_COVERAGE_FRAC
@@ -2235,10 +2282,7 @@ pub(crate) fn try_evaluate_mpnn_3d_only_fitness_outcome(
 
     res.summary.fitness_scope = Some(pvault_core::epistasis::FitnessScope::WholeCargo);
     // 1. Exact 100% identity to `.p3d` template (with zero terminal truncation penalty) -> NearlyNeutral zero-point.
-    if res.summary.mutated_positions == 0
-        && res.summary.reference_pct_id >= 99.95
-        && res.summary.delta_e_total >= -0.05
-    {
+    if super::domain_cover::is_exact_wt_zero_point(&res.summary) {
         res.summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
         res.summary.fitness_source = Some(FitnessSource::Mpnn3dOnly);
         return Some(FitnessEvalOutcome::scored_with_aligned_cols(
@@ -2321,49 +2365,28 @@ pub(crate) fn prepare_indel_3d_bundle(
     allow_mpnn: bool,
     cache: &mut ChainMpnnCache,
 ) -> Option<PreparedIndel3dBundle> {
-    if p3d.atoms0.is_empty() || ref_residues.is_empty() || table.centroid_residues.is_empty() {
+    if table.centroid_residues.is_empty() {
         return None;
     }
-    let (overlaid_ref, ref_to_atom) = overlay_reference_onto_p3d_template(p3d, ref_residues)?;
-    let ref_to_col = project_ref_to_centroid_cols(ref_residues, &table.centroid_residues);
-    let eval_opt = if allow_mpnn && p3d.atoms0.len() <= MAX_MPNN_RESIDUES {
-        let atom_membrane_labels =
-            build_atom_membrane_labels(ref_residues, &ref_to_atom, p3d.atoms0.len());
-        cache.eval_protein_mpnn(
-            mpnn_models,
-            p3d,
-            &overlaid_ref,
-            atom_membrane_labels.as_deref(),
-        )
-    } else {
-        None
-    };
-    let (ddg_out, provenance) = match eval_opt {
-        Some(eval) => (Some(eval.ddg), eval.provenance),
-        None => (None, MpnnConditioningProvenance::MONOMERIC_AQUEOUS),
-    };
-    let atom_reliability = cache.build_atom_reliability_for_ref(
+    let ctx = prepare_conditioned_ref_context(
         p3d,
         ref_residues,
-        &ref_to_atom,
-        Some((table, &ref_to_col)),
-        provenance,
-    );
+        Some(table),
+        mpnn_models,
+        ConditionedMpnnMode::Optional { allow_mpnn },
+        cache,
+    )?;
     let sites = cache.finalize_indel_3d_sites(
         p3d,
-        &atom_reliability,
-        ddg_out.as_deref().map(|o| o.ddg_log_odds.as_slice()),
+        &ctx.atom_reliability,
+        ctx.ddg_out.as_deref().map(|o| o.ddg_log_odds.as_slice()),
     );
-    let mut col_to_atom = vec![None; table.centroid_residues.len()];
-    for (r_idx, &opt_col) in ref_to_col.iter().enumerate() {
-        if let (Some(col_idx), Some(atom_idx)) = (opt_col, ref_to_atom[r_idx])
-            && col_idx < col_to_atom.len()
-            && col_to_atom[col_idx].is_none()
-        {
-            col_to_atom[col_idx] = Some(atom_idx);
-        }
-    }
-    let msa_context = compute_msa_fusion_context(table, ref_residues, &ref_to_col);
+    let col_to_atom = project_col_to_atom(
+        table.centroid_residues.len(),
+        &ctx.ref_to_col,
+        &ctx.ref_to_atom,
+    );
+    let msa_context = compute_msa_fusion_context(table, ref_residues, &ctx.ref_to_col);
     Some(PreparedIndel3dBundle {
         sites,
         col_to_atom,
@@ -2422,62 +2445,40 @@ pub(crate) fn prepare_batch_mpnn_bundle(
     mpnn_models: &MpnnModelSet,
     cache: &mut ChainMpnnCache,
 ) -> Option<PreparedBatchMpnnBundle> {
-    if p3d.atoms0.len() > MAX_MPNN_RESIDUES || ref_residues.is_empty() {
-        return None;
-    }
-    let (overlaid_q, ref_to_atom) = overlay_reference_onto_p3d_template(p3d, ref_residues)?;
-    let atom_membrane_labels =
-        build_atom_membrane_labels(ref_residues, &ref_to_atom, p3d.atoms0.len());
-    let has_membrane_prior = atom_membrane_labels.is_some();
-    let eval = cache.eval_protein_mpnn(
-        Some(mpnn_models),
-        p3d,
-        &overlaid_q,
-        atom_membrane_labels.as_deref(),
-    )?;
-    let ddg_out = eval.ddg;
-    let ref_to_col = project_ref_to_centroid_cols(ref_residues, &table.centroid_residues);
-    let atom_reliability = cache.build_atom_reliability_for_ref(
+    let ctx = prepare_conditioned_ref_context(
         p3d,
         ref_residues,
-        &ref_to_atom,
-        Some((table, &ref_to_col)),
-        eval.provenance,
-    );
+        Some(table),
+        Some(mpnn_models),
+        ConditionedMpnnMode::Required,
+        cache,
+    )?;
+    let ddg_out = ctx.ddg_out?;
     let scale = MpnnEnsembleScale::compute_from_input(&MpnnScaleInput {
         table,
         ref_residues,
-        ref_to_col: &ref_to_col,
-        ref_to_mpnn_atom: &ref_to_atom,
+        ref_to_col: &ctx.ref_to_col,
+        ref_to_mpnn_atom: &ctx.ref_to_atom,
         mpnn_ddg_nats: &ddg_out.ddg_log_odds,
-        atom_reliability: Some(&atom_reliability),
+        atom_reliability: Some(&ctx.atom_reliability),
     })?;
     let indel_3d_sites =
-        cache.finalize_indel_3d_sites(p3d, &atom_reliability, Some(&ddg_out.ddg_log_odds));
+        cache.finalize_indel_3d_sites(p3d, &ctx.atom_reliability, Some(&ddg_out.ddg_log_odds));
     let cofactor_blind_atom_mask = cache.cofactor_blind_atom_mask(p3d);
-    let mut col_to_mpnn_atom = vec![None; table.centroid_residues.len()];
-    for (r_idx, &opt_col) in ref_to_col.iter().enumerate() {
-        if let (Some(col_idx), Some(atom_idx)) = (opt_col, ref_to_atom[r_idx])
-            && col_idx < col_to_mpnn_atom.len()
-            && col_to_mpnn_atom[col_idx].is_none()
-        {
-            col_to_mpnn_atom[col_idx] = Some(atom_idx);
-        }
-    }
-    let mpnn_model = if has_membrane_prior {
-        "MembraneMPNN"
-    } else {
-        "ProteinMPNN"
-    };
+    let col_to_mpnn_atom = project_col_to_atom(
+        table.centroid_residues.len(),
+        &ctx.ref_to_col,
+        &ctx.ref_to_atom,
+    );
     Some(PreparedBatchMpnnBundle {
         scale,
         col_to_mpnn_atom,
-        ref_to_mpnn_atom: ref_to_atom,
+        ref_to_mpnn_atom: ctx.ref_to_atom,
         ddg_out,
-        atom_reliability,
+        atom_reliability: ctx.atom_reliability,
         indel_3d_sites,
         cofactor_blind_atom_mask,
-        mpnn_model,
+        mpnn_model: ctx.mpnn_model,
     })
 }
 
@@ -3336,11 +3337,19 @@ mod tests {
         labels[8..14].fill(MembraneResidueLabel::Buried);
 
         let labeled_slice = EvalBackboneSlice::single_chain(&p3d, &seq, Some(&labels));
+        let mem_key = PreparedSliceKey::prepare(labeled_slice).expect("mem key");
+        let prot_key = mem_key.without_membrane_labels();
+        assert_ne!(
+            mem_key.identity, prot_key.identity,
+            "membrane-labeled and aqueous PreparedSliceKey identities must be disjoint"
+        );
         let mut cache = ChainMpnnCache::default();
         // Cold cache: all 3 slots miss -> builds shared PreparedBackboneFeatures once.
         assert!(
             cache
-                .prepare_shared_membrane_and_protein_features(&set, w_mem, w020, labeled_slice)
+                .prepare_shared_membrane_and_protein_features(
+                    &set, w_mem, w020, &mem_key, &prot_key
+                )
                 .expect("cold ok")
                 .is_some()
         );
@@ -3353,7 +3362,9 @@ mod tests {
         // All 3 slots warm -> 0 misses -> skips PreparedBackboneFeatures.
         assert!(
             cache
-                .prepare_shared_membrane_and_protein_features(&set, w_mem, w020, labeled_slice)
+                .prepare_shared_membrane_and_protein_features(
+                    &set, w_mem, w020, &mem_key, &prot_key
+                )
                 .expect("warm ok")
                 .is_none()
         );
@@ -3361,7 +3372,9 @@ mod tests {
         cache.protein_002.entries.clear();
         assert!(
             cache
-                .prepare_shared_membrane_and_protein_features(&set, w_mem, w020, labeled_slice)
+                .prepare_shared_membrane_and_protein_features(
+                    &set, w_mem, w020, &mem_key, &prot_key
+                )
                 .expect("single-miss ok")
                 .is_none()
         );
@@ -3369,7 +3382,9 @@ mod tests {
         cache.protein.entries.clear();
         assert!(
             cache
-                .prepare_shared_membrane_and_protein_features(&set, w_mem, w020, labeled_slice)
+                .prepare_shared_membrane_and_protein_features(
+                    &set, w_mem, w020, &mem_key, &prot_key
+                )
                 .expect("two-miss ok")
                 .is_some()
         );
@@ -3413,11 +3428,13 @@ mod tests {
             membrane_labels: None,
         };
 
+        let mono_key = PreparedSliceKey::prepare(mono_slice).expect("mono key");
+        let complex_key = PreparedSliceKey::prepare(complex_slice).expect("complex key");
         let out_mono = cache
             .get_or_eval_tied_ddg_in_slot(&SlotDdgQuery {
                 slot: MpnnCacheSlot::Protein020,
                 weights: w020,
-                slice: mono_slice,
+                key: &mono_key,
                 prepared: None,
             })
             .expect("mono eval");
@@ -3425,7 +3442,7 @@ mod tests {
             .get_or_eval_tied_ddg_in_slot(&SlotDdgQuery {
                 slot: MpnnCacheSlot::Protein020,
                 weights: w020,
-                slice: complex_slice,
+                key: &complex_key,
                 prepared: None,
             })
             .expect("complex eval");
@@ -3558,5 +3575,56 @@ mod tests {
             !mask_hem[3] && !mask_hem[4] && !mask_hem[5],
             "Experimental HEM holo crystal must NOT run speculative apo trilateration on atoms 3..=5: {mask_hem:?}"
         );
+    }
+
+    #[test]
+    fn cached_buried_core_atom_mask_exact_bijection_across_quality_modalities() {
+        let seq = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKL");
+        // Compact 3-helix bundle so inner residues achieve HSE-up > 12 and DSSP Helix core.
+        let mut atoms = make_helix_atoms(&seq);
+        let base_len = seq.len();
+        for (idx, atom) in atoms.iter_mut().enumerate() {
+            if (18..34).contains(&idx) {
+                *atom = translate_atom(*atom, [0.0, 5.5, -24.0]);
+            } else if idx >= 34 {
+                *atom = translate_atom(*atom, [5.5, 2.5, -48.0]);
+            }
+        }
+        let mut plddt = vec![92u8; base_len];
+        plddt[5] = 69; // below 70 -> excluded
+        plddt[6] = 70; // exact boundary -> included if core+buried
+        plddt[7] = u8::MAX; // unannotated sentinel -> included in is_globular_structured_at
+        let p3d_afdb = make_p3d_from_atoms(
+            &seq,
+            atoms.clone(),
+            Vec::new(),
+            StructureSource::AlphaFold3,
+            plddt,
+        );
+        let mut b_half = vec![40u8; base_len];
+        b_half[10] = 240; // extreme mobile crystallographic outlier (B = 120 A^2, z > 3.5)
+        let p3d_exp = make_p3d_from_atoms(
+            &seq,
+            atoms.clone(),
+            Vec::new(),
+            StructureSource::WwPdb,
+            b_half,
+        );
+        let p3d_unann =
+            make_p3d_from_atoms(&seq, atoms, Vec::new(), StructureSource::WwPdb, Vec::new());
+
+        let mut cache = ChainMpnnCache::default();
+        for (label, p3d) in [
+            ("afdb", &p3d_afdb),
+            ("exp_bfactor", &p3d_exp),
+            ("unannotated", &p3d_unann),
+        ] {
+            let expected = build_buried_core_atom_mask(p3d);
+            let actual = cache.buried_core_atom_mask(p3d);
+            assert_eq!(
+                actual, expected,
+                "buried_core_atom_mask mismatch for modality {label}"
+            );
+        }
     }
 }

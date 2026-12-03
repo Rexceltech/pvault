@@ -559,8 +559,10 @@ impl PrecomputedChainSpineCore {
         let atoms0 = &p3d_ctx.atoms0;
         let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
         let proj = AtomConstructProjection::build(p3d_ctx, construct_residues);
-        let owned_atom_seq = (!proj.is_identity)
-            .then(|| build_overlaid_atom_residues(p3d_ctx, &proj, construct_residues));
+        let owned_atom_seq = (!proj.is_identity).then(|| {
+            proj.build_overlaid_atom_residues(p3d_ctx, construct_residues)
+                .into_owned()
+        });
         let seq_for_audit = owned_atom_seq.as_deref().unwrap_or(construct_residues);
 
         let disulfide_register_untrusted =
@@ -667,8 +669,11 @@ pub(crate) fn build_window_3d_metal_masks_and_atom_seq(
     let seq_len_u16 = u16::try_from(inp.win_residues.len()).unwrap_or(u16::MAX);
     let metal_spans =
         pvault_core::prosite::extract_curated_structural_metal_clusters(inp.win_residues);
-    let owned_atom_seq = (!inp.proj.is_identity)
-        .then(|| build_overlaid_atom_residues(inp.p3d_ctx, inp.proj, inp.win_residues));
+    let owned_atom_seq = (!inp.proj.is_identity).then(|| {
+        inp.proj
+            .build_overlaid_atom_residues(inp.p3d_ctx, inp.win_residues)
+            .into_owned()
+    });
     let seq_for_audit = owned_atom_seq.as_deref().unwrap_or(inp.win_residues);
     let prep = collect_3d_spine_metal_and_disulfide_masks(&SpineMetalDisulfideInput {
         p3d_ctx: inp.p3d_ctx,
@@ -687,26 +692,6 @@ pub(crate) fn build_window_3d_metal_masks_and_atom_seq(
         motif_metal_ligand_mask: prep.motif_metal_ligand_mask,
         motif_binuclear_ligand_mask: prep.motif_binuclear_ligand_mask,
     }
-}
-
-fn build_overlaid_atom_residues(
-    p3d_ctx: &PrecomputedCluster3d,
-    proj: &AtomConstructProjection,
-    construct_residues: &[Residue],
-) -> Vec<Residue> {
-    let active_full = p3d_ctx.active_3d_residues();
-    let mut overlaid = active_full[..p3d_ctx.atoms0.len().min(active_full.len())].to_vec();
-    for (a_idx, &opt_q) in proj.atom_to_construct.iter().enumerate() {
-        if let Some(q0) = opt_q
-            && let (Some(dst), Some(&src)) = (
-                overlaid.get_mut(a_idx),
-                construct_residues.get(q0.as_usize()),
-            )
-        {
-            *dst = src;
-        }
-    }
-    overlaid
 }
 
 /// Maximum candidate TM span count supported by the 1-byte `atom_tm_owner` mask (`0..254`,
@@ -904,18 +889,6 @@ struct Hx3hCorroborationOut<'a> {
     anchors: &'a mut Vec<ProtectedCoreAnchor>,
 }
 
-fn unmapped_atom_exclude_mask(
-    proj: &AtomConstructProjection,
-    atom_len: usize,
-    construct_len: usize,
-) -> Option<Vec<bool>> {
-    (!proj.is_identity || construct_len < atom_len).then(|| {
-        (0..atom_len)
-            .map(|a| proj.atom_to_construct_usize(a).is_none())
-            .collect()
-    })
-}
-
 fn corroborate_3d_hx3h_metal_spans(
     construct_residues: &[Residue],
     seq_for_audit: &[Residue],
@@ -928,7 +901,7 @@ fn corroborate_3d_hx3h_metal_spans(
     is_exp_non_metal: bool,
     out: &mut Hx3hCorroborationOut<'_>,
 ) {
-    let unmapped_mask = unmapped_atom_exclude_mask(proj, atoms0.len(), construct_residues.len());
+    let unmapped_mask = proj.unmapped_atom_exclude_mask(atoms0.len(), construct_residues.len());
     for (q_h0, w) in construct_residues.windows(5).enumerate() {
         if w[0] != Residue::H || w[4] != Residue::H {
             continue;
@@ -1412,7 +1385,7 @@ fn corroborate_3d_holo_cofactor_metal_masks(
     let atoms0 = &p3d_ctx.atoms0;
     let active_template = p3d_ctx.active_3d_residues();
     let template_slice = &active_template[..atoms0.len().min(active_template.len())];
-    let unmapped_mask = unmapped_atom_exclude_mask(proj, atoms0.len(), usize::from(seq_len_u16));
+    let unmapped_mask = proj.unmapped_atom_exclude_mask(atoms0.len(), usize::from(seq_len_u16));
     let holo_masks =
         pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
             atoms: atoms0,
@@ -1459,7 +1432,7 @@ fn append_3d_holo_metal_and_disulfide_anchors(
     let seq_len_u16 = inp.seq_len_u16;
     let atoms0 = &p3d_ctx.atoms0;
     let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
-    let unmapped_mask = unmapped_atom_exclude_mask(proj, atoms0.len(), usize::from(seq_len_u16));
+    let unmapped_mask = proj.unmapped_atom_exclude_mask(atoms0.len(), usize::from(seq_len_u16));
     let native_res = (!proj.is_identity).then_some(p3d_ctx.active_3d_residues());
     let (holo_metal_spans, disulfide_spans) =
         pvault_3d::hse::detect_3d_metal_and_disulfide_anchor_spans_with_input(
@@ -1598,10 +1571,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             quaternary_interface_mask: FrameMask::from_vec(cc_mask),
             interchain_3d_mask: FrameMask::falses(seq_len),
             interchain_disulfide_mask: FrameMask::falses(seq_len),
-            cofactor_pocket_mask: FrameMask::from_vec(holo.cofactor_pocket_mask),
+            cofactor_pocket_mask: holo.cofactor_pocket_mask,
             vetted_cofactor_contacts: holo.vetted_construct_contacts,
             vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts,
-            direct_primary_verified_cofactors: holo.direct_primary_verified_cofactors,
             propagated_metal_cys_construct_indices: holo.propagated_metal_cys_construct_indices,
             verified_3d_cofactors: holo.verified_cofactors,
             verified_3d_cofactor_spans: holo.verified_cofactor_spans,

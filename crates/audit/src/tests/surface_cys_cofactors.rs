@@ -19,9 +19,8 @@ use super::fixtures::{
 };
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::holo_propagate::{
-    CanonicalCofactorGroup, CanonicalDomainSpan, ConsensusCofactorKey,
-    HOLO_CONSENSUS_MIN_EXP_ENTRIES, SpanHoloConsensus, is_crystallographic_buffer_sugar,
-    validate_holo_chain_cofactors,
+    CanonicalCofactorGroup, CanonicalDomainSpan, ConsensusCofactorKey, SpanHoloConsensus,
+    is_crystallographic_buffer_sugar, validate_holo_chain_cofactors,
 };
 use crate::chain_eval::{
     ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass, CladeEvalOutcome,
@@ -3830,7 +3829,9 @@ fn req3_small_molecule_inhibitor_populates_pocket_mask_and_rescues_mg() {
         res.verified_cofactors.iter().any(|c| c.as_str() == "VDO")
             && res.verified_cofactors.iter().any(|c| c.as_str() == "MG")
     );
-    assert!(res.cofactor_pocket_mask[5] && res.cofactor_pocket_mask[6]);
+    assert!(
+        res.cofactor_pocket_mask.as_bool_slice()[5] && res.cofactor_pocket_mask.as_bool_slice()[6]
+    );
 }
 
 #[test]
@@ -4785,7 +4786,12 @@ fn pr4_req4_exclude_crystallographic_buffer_sugars_and_preserve_nucleotides() {
     fc_p3d.resolved_3d.cofactor_contact_positions = vec![20, 21, 22, 23, 24];
     let holo_fc = validate_holo_chain_cofactors(&fc_p3d, &fc_seq, false);
     assert!(
-        holo_fc.verified_cofactors.is_empty() && holo_fc.cofactor_pocket_mask.iter().all(|&b| !b)
+        holo_fc.verified_cofactors.is_empty()
+            && holo_fc
+                .cofactor_pocket_mask
+                .as_bool_slice()
+                .iter()
+                .all(|&b| !b)
     );
 
     let mut enz_p3d = build_synthetic_precomputed_3d(&fc_seq, fc_atoms, None);
@@ -6690,6 +6696,7 @@ fn mutate_n_positions(seq: &str, count: usize) -> String {
 
 #[test]
 fn holo_consensus_monotonicity_span_coverage_and_chemical_group_pooling_unit() {
+    let grp = ConsensusCofactorKey::Group;
     let [hem, hec, atp, ags, zn, mg, sf4, sti] = [
         b"HEM".as_slice(),
         b"HEC",
@@ -6702,59 +6709,26 @@ fn holo_consensus_monotonicity_span_coverage_and_chemical_group_pooling_unit() {
     ]
     .map(CofactorCode::from_ascii_const);
     for (code, expected) in [
-        (
-            hem,
-            Some(ConsensusCofactorKey::Group(CanonicalCofactorGroup::Heme)),
-        ),
-        (
-            hec,
-            Some(ConsensusCofactorKey::Group(CanonicalCofactorGroup::Heme)),
-        ),
-        (
-            atp,
-            Some(ConsensusCofactorKey::Group(
-                CanonicalCofactorGroup::AdenineNucleotide,
-            )),
-        ),
-        (
-            ags,
-            Some(ConsensusCofactorKey::Group(
-                CanonicalCofactorGroup::AdenineNucleotide,
-            )),
-        ),
-        (
-            zn,
-            Some(ConsensusCofactorKey::Group(CanonicalCofactorGroup::Zinc)),
-        ),
-        (
-            mg,
-            Some(ConsensusCofactorKey::Group(
-                CanonicalCofactorGroup::Magnesium,
-            )),
-        ),
+        (hem, Some(grp(CanonicalCofactorGroup::Heme))),
+        (hec, Some(grp(CanonicalCofactorGroup::Heme))),
+        (atp, Some(grp(CanonicalCofactorGroup::AdenineNucleotide))),
+        (ags, Some(grp(CanonicalCofactorGroup::AdenineNucleotide))),
+        (zn, Some(grp(CanonicalCofactorGroup::Zinc))),
+        (mg, Some(grp(CanonicalCofactorGroup::Magnesium))),
         (sf4, None),
         (sti, None),
     ] {
         assert_eq!(ConsensusCofactorKey::from_code(code), expected);
     }
 
-    let mut keys = vec![
-        (ConsensusCofactorKey::Group(CanonicalCofactorGroup::Heme), 9),
-        (
-            ConsensusCofactorKey::Group(CanonicalCofactorGroup::AdenineNucleotide),
-            10,
-        ),
-        (ConsensusCofactorKey::Group(CanonicalCofactorGroup::Zinc), 9),
-        (
-            ConsensusCofactorKey::Group(CanonicalCofactorGroup::Magnesium),
-            10,
-        ),
+    let mut decisions = vec![
+        (grp(CanonicalCofactorGroup::Heme), false),
+        (grp(CanonicalCofactorGroup::AdenineNucleotide), true),
+        (grp(CanonicalCofactorGroup::Zinc), false),
+        (grp(CanonicalCofactorGroup::Magnesium), true),
     ];
-    keys.sort_unstable_by_key(|&(k, _)| k);
-    let active_100 = SpanHoloConsensus::Active {
-        total_distinct_exp_entries: 100,
-        group_entry_counts: keys,
-    };
+    decisions.sort_unstable_by_key(|&(k, _)| k);
+    let active_100 = SpanHoloConsensus::KeyDecisions(decisions);
     assert!(!active_100.admits_code(hem) && !active_100.admits_code(hec));
     assert!(active_100.admits_code(atp) && active_100.admits_code(ags));
     assert!(!active_100.admits_code(zn) && active_100.admits_code(mg));
@@ -6765,10 +6739,7 @@ fn holo_consensus_monotonicity_span_coverage_and_chemical_group_pooling_unit() {
             && SpanHoloConsensus::Inactive.admits_code(zn)
     );
 
-    let sparse_9 = SpanHoloConsensus::Active {
-        total_distinct_exp_entries: HOLO_CONSENSUS_MIN_EXP_ENTRIES - 1,
-        group_entry_counts: vec![(ConsensusCofactorKey::Group(CanonicalCofactorGroup::Heme), 1)],
-    };
+    let sparse_9 = SpanHoloConsensus::KeyDecisions(vec![(grp(CanonicalCofactorGroup::Heme), true)]);
     assert!(sparse_9.admits_code(hem));
 
     let full = CanonicalDomainSpan { start: 0, len: 800 };

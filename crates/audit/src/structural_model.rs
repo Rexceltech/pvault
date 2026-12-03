@@ -1611,7 +1611,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         construct_propagated_metal_cys.dedup();
         WindowHoloVetting {
             verified_cofactors: holo.verified_cofactors,
-            local_cofactor_pocket_mask: holo.cofactor_pocket_mask,
+            local_cofactor_pocket_mask: holo.cofactor_pocket_mask.into_vec(),
             local_propagated_metal_cys: holo.propagated_metal_cys_construct_indices,
             construct_propagated_metal_cys,
             construct_vetted_contacts,

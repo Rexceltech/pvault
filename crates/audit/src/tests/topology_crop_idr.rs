@@ -158,7 +158,6 @@ fn make_test_spine(
             crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
         vetted_primary_atom_contacts:
             crate::chain_eval::holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
-        direct_primary_verified_cofactors: Vec::new(),
         propagated_metal_cys_construct_indices: Vec::new(),
         verified_3d_cofactors: Vec::new(),
         verified_3d_cofactor_spans: Vec::new(),
@@ -4757,11 +4756,15 @@ fn d2_r2_and_r3_replicated_metal_subset_recomputes_pocket_mask_and_preserves_atp
     .expect("CA accepted");
     assert_eq!(acc_ca.verified_cofactors, vec![ca]);
     assert!(acc_ca.propagated_metal_cys_construct_indices.is_empty());
-    assert!([10, 12, 14].iter().all(|&i| acc_ca.cofactor_pocket_mask[i]));
+    assert!(
+        [10, 12, 14]
+            .iter()
+            .all(|&i| acc_ca.cofactor_pocket_mask.as_bool_slice()[i])
+    );
     assert!(
         [25, 27, 29, 31]
             .iter()
-            .all(|&i| !acc_ca.cofactor_pocket_mask[i])
+            .all(|&i| !acc_ca.cofactor_pocket_mask.as_bool_slice()[i])
     );
 
     // 2. ATP-supported MG replicated across 1AAA and 2BBB survives metal subset recompute
@@ -4791,11 +4794,15 @@ fn d2_r2_and_r3_replicated_metal_subset_recomputes_pocket_mask_and_preserves_atp
     .expect("MG accepted");
     assert_eq!(acc_mg.verified_cofactors, vec![mg]);
     assert!(acc_mg.propagated_metal_cys_construct_indices.is_empty());
-    assert!([10, 12, 14].iter().all(|&i| acc_mg.cofactor_pocket_mask[i]));
+    assert!(
+        [10, 12, 14]
+            .iter()
+            .all(|&i| acc_mg.cofactor_pocket_mask.as_bool_slice()[i])
+    );
     assert!(
         [25, 27, 29, 31]
             .iter()
-            .all(|&i| !acc_mg.cofactor_pocket_mask[i])
+            .all(|&i| !acc_mg.cofactor_pocket_mask.as_bool_slice()[i])
     );
 }
 

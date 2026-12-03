@@ -2,16 +2,14 @@
 
 use super::tm_3d_bayes::{
     Tm3dChainEvalCache, apply_3d_tm_corroboration_and_globular_filter,
-    classify_tm_helix_3d_slab_evidence,
+    classify_tm_helix_3d_slab_evidence, rebuild_crop_with_3d_tms_and_idr,
 };
 use crate::chain_eval::PrecomputedChainSpine;
 use crate::surface_and_rescue::{Tm3dRefutationOutcome, collect_non_signal_tm_spans};
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ConstructCompartmentIntent, SignalPeptideOverride, SolubleCoreCropDto,
-    SolubleCoreCropRequest, TmSpanOverride, TopologySpanDto, TopologySpanKind,
-    compute_soluble_core_crop_ignoring_tm_with_sp,
-    compute_soluble_core_crop_with_anchors_sp_and_intent, compute_soluble_core_crop_with_request,
-    count_tm_helices_19_with_sp,
+    TopologySpanDto, TopologySpanKind, compute_soluble_core_crop_ignoring_tm_with_sp,
+    compute_soluble_core_crop_with_anchors_sp_and_intent, count_tm_helices_19_with_sp,
 };
 use pvault_core::types::{
     PolypeptideSlice, Residue, SeqId, TOPOLOGY_TM_SENTINEL, unpack_topology_sp, unpack_topology_tm,
@@ -109,22 +107,14 @@ fn apply_type1_intent_oriented_crop(
         .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
         .collect();
     let anchors_ref = anchors_with_3d_ic.as_deref().unwrap_or(&spine.core.anchors);
-    *crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-        slice: construct_slice,
-        explicit_anchors: anchors_ref,
-        sp_override: effective_sp_override,
+    *crop = rebuild_crop_with_3d_tms_and_idr(
+        construct_slice,
+        anchors_ref,
+        effective_sp_override,
         intent,
-        tm_override: TmSpanOverride::Corroborated3d(&existing_tms),
-    });
-    if let Some(track) = spine.disorder_track() {
-        crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
-            crop,
-            construct_slice.len(),
-            track,
-            anchors_ref,
-            None,
-        );
-    }
+        &existing_tms,
+        spine,
+    );
     if intent == ConstructCompartmentIntent::Cytosolic && !crop.crop_applied {
         Some(crate::chain_eval::SolubleCropAbstentionReason::NoFoldedCytosolicCore)
     } else {
@@ -137,18 +127,15 @@ fn rebuild_spine_crop_for_effective_sp(
     spine: &PrecomputedChainSpine,
     effective_sp_override: SignalPeptideOverride,
 ) -> (SolubleCoreCropDto, Tm3dRefutationOutcome) {
-    if let (Some(p3d_ctx), Some(proj)) = (
-        spine.pre_resolved_3d.as_deref(),
-        spine.core.projection.as_ref(),
-    ) {
+    if let (Some(primary_track), _) = spine.tm_3d_tracks() {
+        let p3d_ctx = primary_track.p3d_ctx;
         let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
-        let primary_track = crate::crop_3d::Tm3dTemplateTrack { p3d_ctx, proj };
         let (mut crop, tm_refutation) =
             crate::surface_and_rescue::build_spine_crop_with_3d_tm_guard(
                 construct_slice,
                 &spine.core.anchors,
                 (&p3d_ctx.atoms0, gap_runs),
-                proj,
+                primary_track.proj,
                 (&spine.core.membrane_slabs_3d, Some(primary_track)),
                 effective_sp_override,
             );
@@ -179,30 +166,31 @@ fn rebuild_spine_crop_for_effective_sp(
     (crop, spine.core.tm_refutation)
 }
 
-pub(in crate::chain_eval) struct InitialCropTmSpec<'a> {
+pub(in crate::chain_eval) struct InitialCropTmSpec<'a, 's> {
     pub(in crate::chain_eval) construct_slice: PolypeptideSlice<'a>,
     pub(in crate::chain_eval) intent: ConstructCompartmentIntent,
     pub(in crate::chain_eval) effective_sp_override: SignalPeptideOverride,
     pub(in crate::chain_eval) top_hit: Option<&'a TransitiveClusterHit>,
     pub(in crate::chain_eval) pre_domak_pdom: &'a crate::linkers_orthologs::PreDomakPdomResult,
     pub(in crate::chain_eval) compartment_hints: &'a [String],
-    pub(in crate::chain_eval) spine: &'a PrecomputedChainSpine,
+    pub(in crate::chain_eval) spine: &'s PrecomputedChainSpine,
 }
 
-pub(in crate::chain_eval) struct InitialCropTmResolution {
+pub(in crate::chain_eval) struct InitialCropTmResolution<'s> {
     pub(in crate::chain_eval) crop: SolubleCoreCropDto,
     pub(in crate::chain_eval) pre_abstention_reason:
         Option<crate::chain_eval::SolubleCropAbstentionReason>,
     pub(in crate::chain_eval) rescued_tm_spans: Vec<pvault_core::types::ConstructSpan1>,
+    pub(in crate::chain_eval) tm_3d_cache: Option<Tm3dChainEvalCache<'s>>,
 }
 
-struct HomologTmRefuteSpec<'a> {
+struct HomologTmRefuteSpec<'a, 's> {
     residues: &'a [Residue],
-    tm_spans: &'a [pvault_core::biophysics::TopologySpanDto],
+    tm_spans: &'a [TopologySpanDto],
     rescued_tm_spans: &'a [pvault_core::types::ConstructSpan1],
     top_hit: &'a TransitiveClusterHit,
     compartment_hints: &'a [String],
-    spine: &'a PrecomputedChainSpine,
+    spine: &'s PrecomputedChainSpine,
 }
 
 #[inline]
@@ -225,11 +213,11 @@ fn tm_span_covered_by_hit(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    pub(in crate::chain_eval) fn resolve_initial_crop_and_tm_refutation(
+    pub(in crate::chain_eval) fn resolve_initial_crop_and_tm_refutation<'s>(
         self,
-        spec: &InitialCropTmSpec<'_>,
+        spec: &InitialCropTmSpec<'_, 's>,
         bio: &mut BiophysicsSummaryDto,
-    ) -> InitialCropTmResolution {
+    ) -> InitialCropTmResolution<'s> {
         let construct_slice = spec.construct_slice;
         let intent = spec.intent;
         let effective_sp_override = spec.effective_sp_override;
@@ -244,7 +232,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             if crop.signal_peptide_cleavage_pos.is_some() {
                 bio.has_signal_peptide = true;
             }
-            let rescued_tm_spans = apply_3d_tm_corroboration_and_globular_filter(
+            let (rescued_tm_spans, tm_3d_cache) = apply_3d_tm_corroboration_and_globular_filter(
                 construct_slice,
                 intent,
                 effective_sp_override,
@@ -257,6 +245,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 crop,
                 pre_abstention_reason: None,
                 rescued_tm_spans,
+                tm_3d_cache,
             };
         }
         // INV-W0-2: when upstream `.pdom`/3D SP retraction overrides `spine.core.sp_override`,
@@ -279,6 +268,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     crop,
                     pre_abstention_reason: None,
                     rescued_tm_spans: Vec::new(),
+                    tm_3d_cache: None,
                 };
             }
             Tm3dRefutationOutcome::Partial => {
@@ -291,7 +281,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             Tm3dRefutationOutcome::None => {}
         }
-        let rescued_tm_spans = apply_3d_tm_corroboration_and_globular_filter(
+        let (rescued_tm_spans, mut tm_3d_cache) = apply_3d_tm_corroboration_and_globular_filter(
             construct_slice,
             intent,
             effective_sp_override,
@@ -310,46 +300,60 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &mut crop,
             );
         }
-        if self.apply_homolog_tm_refutation_to_crop(spec, &rescued_tm_spans, &mut crop, bio) {
+        if self.apply_homolog_tm_refutation_to_crop(
+            spec,
+            &rescued_tm_spans,
+            &mut tm_3d_cache,
+            &mut crop,
+            bio,
+        ) {
             return InitialCropTmResolution {
                 crop,
                 pre_abstention_reason: None,
                 rescued_tm_spans: Vec::new(),
+                tm_3d_cache: None,
             };
         }
         InitialCropTmResolution {
             crop,
             pre_abstention_reason: pre_abstention,
             rescued_tm_spans,
+            tm_3d_cache,
         }
     }
 
     /// Applies per-span homolog TM refutation to `crop` and synchronizes `bio.tm_helices`.
     /// Returns `true` iff all candidate TM spans were refuted (`bio.tm_helices == 0`).
-    fn apply_homolog_tm_refutation_to_crop(
+    fn apply_homolog_tm_refutation_to_crop<'s>(
         self,
-        spec: &InitialCropTmSpec<'_>,
+        spec: &InitialCropTmSpec<'_, 's>,
         rescued_tm_spans: &[pvault_core::types::ConstructSpan1],
+        tm_3d_cache: &mut Option<Tm3dChainEvalCache<'s>>,
         crop: &mut SolubleCoreCropDto,
         bio: &mut BiophysicsSummaryDto,
     ) -> bool {
-        let candidate_tms = collect_non_signal_tm_spans(crop);
+        let mut candidate_tms = collect_non_signal_tm_spans(crop);
         let Some(hit) = (!candidate_tms.is_empty() && !bio.has_signal_peptide)
             .then_some(spec.top_hit)
             .flatten()
         else {
             return false;
         };
-        let Some(kept) = self.refute_internal_tm_spans_by_homologs(&HomologTmRefuteSpec {
-            residues: spec.construct_slice.residues(),
-            tm_spans: &candidate_tms,
-            rescued_tm_spans,
-            top_hit: hit,
-            compartment_hints: spec.compartment_hints,
-            spine: spec.spine,
-        }) else {
+        candidate_tms.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
+        let Some(kept) = self.refute_internal_tm_spans_by_homologs(
+            &HomologTmRefuteSpec {
+                residues: spec.construct_slice.residues(),
+                tm_spans: &candidate_tms,
+                rescued_tm_spans,
+                top_hit: hit,
+                compartment_hints: spec.compartment_hints,
+                spine: spec.spine,
+            },
+            tm_3d_cache,
+        ) else {
             return false;
         };
+        *tm_3d_cache = None;
         if kept.is_empty() {
             *crop = compute_soluble_core_crop_ignoring_tm_with_sp(
                 spec.construct_slice,
@@ -359,22 +363,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             bio.tm_helices = 0;
             return true;
         }
-        *crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-            slice: spec.construct_slice,
-            explicit_anchors: &spec.spine.core.anchors,
-            sp_override: spec.effective_sp_override,
-            intent: spec.intent,
-            tm_override: TmSpanOverride::Corroborated3d(&kept),
-        });
-        if let Some(track) = spec.spine.disorder_track() {
-            crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
-                crop,
-                spec.construct_slice.len(),
-                track,
-                &spec.spine.core.anchors,
-                None,
-            );
-        }
+        *crop = rebuild_crop_with_3d_tms_and_idr(
+            spec.construct_slice,
+            &spec.spine.core.anchors,
+            spec.effective_sp_override,
+            spec.intent,
+            &kept,
+            spec.spine,
+        );
         bio.tm_helices = u8::try_from(kept.len()).unwrap_or(u8::MAX);
         false
     }
@@ -458,17 +454,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )
     }
 
-    fn refute_internal_tm_spans_by_homologs(
+    fn refute_internal_tm_spans_by_homologs<'s>(
         self,
-        spec: &HomologTmRefuteSpec<'_>,
-    ) -> Option<Vec<pvault_core::biophysics::TopologySpanDto>> {
+        spec: &HomologTmRefuteSpec<'_, 's>,
+        tm_3d_cache: &mut Option<Tm3dChainEvalCache<'s>>,
+    ) -> Option<Vec<TopologySpanDto>> {
         use pvault_core::biophysics::Tm3dSlabEvidence;
 
         if spec.top_hit.pct_id_aligned < 35 || spec.top_hit.cov_query < 70 {
             return None;
         }
         let seq_len = spec.residues.len();
-        let tm_3d_cache = Tm3dChainEvalCache::build(spec.residues, spec.tm_spans, spec.spine);
         let mut eligible = Vec::with_capacity(spec.tm_spans.len());
         let mut eligible_count = 0usize;
         for (i, &span) in spec.tm_spans.iter().enumerate() {
@@ -477,10 +473,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let is_internal = tm_s > 35 && usize::from(tm_e).saturating_add(15) < seq_len;
             let is_borderline = span.peak_score < 2.50;
             let is_covered = tm_span_covered_by_hit(span, spec.top_hit.query_span);
-            let is_bundle_corroborated =
-                classify_tm_helix_3d_slab_evidence(i, spec.rescued_tm_spans, &tm_3d_cache)
-                    == Tm3dSlabEvidence::CorroboratedByBundleSlab;
-            let can_refute = is_internal && is_borderline && is_covered && !is_bundle_corroborated;
+            let can_refute = if is_internal && is_borderline && is_covered {
+                let cache = Tm3dChainEvalCache::ensure_for_spans(
+                    tm_3d_cache,
+                    spec.residues,
+                    spec.tm_spans,
+                    spec.spine,
+                );
+                classify_tm_helix_3d_slab_evidence(i, spec.rescued_tm_spans, cache)
+                    != Tm3dSlabEvidence::CorroboratedByBundleSlab
+            } else {
+                false
+            };
             eligible.push(can_refute);
             if can_refute {
                 eligible_count += 1;

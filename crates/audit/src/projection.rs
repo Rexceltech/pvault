@@ -261,6 +261,59 @@ impl<F> AtomConstructProjection<F> {
         }
     }
 
+    /// Overlays `construct_residues` onto `p3d_ctx.active_3d_residues()[..atom_len]` through this
+    /// projection, borrowing `construct_residues[..atom_len]` with zero allocation on identity
+    /// projections (`self.is_identity && construct_residues.len() >= atom_len`).
+    #[must_use]
+    pub(crate) fn build_overlaid_atom_residues_for_len<'a>(
+        &self,
+        p3d_ctx: &PrecomputedCluster3d,
+        atom_len: usize,
+        construct_residues: &'a [Residue],
+    ) -> std::borrow::Cow<'a, [Residue]> {
+        if self.is_identity && construct_residues.len() >= atom_len {
+            return std::borrow::Cow::Borrowed(&construct_residues[..atom_len]);
+        }
+        let active_full = p3d_ctx.active_3d_residues();
+        let mut overlaid = active_full[..atom_len.min(active_full.len())].to_vec();
+        for (a_idx, &opt_q) in self.atom_to_construct.iter().enumerate() {
+            if let Some(q0) = opt_q
+                && let (Some(dst), Some(&src)) = (
+                    overlaid.get_mut(a_idx),
+                    construct_residues.get(q0.as_usize()),
+                )
+            {
+                *dst = src;
+            }
+        }
+        std::borrow::Cow::Owned(overlaid)
+    }
+
+    /// Overlays `construct_residues` onto `p3d_ctx.active_3d_residues()[..p3d_ctx.atoms0.len()]`.
+    #[must_use]
+    pub(crate) fn build_overlaid_atom_residues<'a>(
+        &self,
+        p3d_ctx: &PrecomputedCluster3d,
+        construct_residues: &'a [Residue],
+    ) -> std::borrow::Cow<'a, [Residue]> {
+        self.build_overlaid_atom_residues_for_len(p3d_ctx, p3d_ctx.atoms0.len(), construct_residues)
+    }
+
+    /// Returns an optional per-atom exclusion mask marking atoms unmapped to any construct
+    /// residue, returning `None` in $O(1)$ on full-coverage identity projections.
+    #[must_use]
+    pub(crate) fn unmapped_atom_exclude_mask(
+        &self,
+        atom_len: usize,
+        construct_len: usize,
+    ) -> Option<Vec<bool>> {
+        (!self.is_identity || construct_len < atom_len).then(|| {
+            (0..atom_len)
+                .map(|a| self.atom_to_construct_usize(a).is_none())
+                .collect()
+        })
+    }
+
     /// Computes exact aligned 1D identity, raw construct coverage, and dimensionally homogeneous
     /// post-signal-peptide mature coverage (`[sp_cleavage_pos .. construct_residues.len())`) in a
     /// single pass (`INV-3D-TEMPLATE-TIER-RANK-1`, `INV-3D-DUAL-TRACK-DISORDER-2`).
