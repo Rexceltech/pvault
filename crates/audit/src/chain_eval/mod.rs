@@ -191,8 +191,6 @@ pub(crate) struct ChainStructureStage3 {
     pub(crate) serp_outcome: RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     pub(crate) rescue_meta: Option<RescueReportMeta>,
     pub(crate) stage3_compartment_flags: biology::CompartmentHintFlags,
-    pub(crate) stage3_topology_class: biology::ChainTopologyClass,
-    pub(crate) stage3_has_omp_beta_barrel_pdom: bool,
 }
 
 #[cfg(test)]
@@ -209,8 +207,6 @@ impl Default for ChainStructureStage3 {
             serp_outcome: RescueTrackOutcome::default(),
             rescue_meta: None,
             stage3_compartment_flags: biology::CompartmentHintFlags::default(),
-            stage3_topology_class: biology::ChainTopologyClass::Globular,
-            stage3_has_omp_beta_barrel_pdom: false,
         }
     }
 }
@@ -2137,17 +2133,22 @@ struct Stage4ResolvedBundle {
 }
 
 fn finalize_stage4_biology_and_cofactor_gates(
-    input: &SingleChainAuditInput<'_>,
-    stage1: &ChainBiologyStage1<'_>,
+    (residues, has_omp_beta_barrel_3d): (&[Residue], bool),
+    (bio, resolved_sp): (&BiophysicsSummaryDto, ResolvedSignalPeptide),
     stage2: &mut ChainHomologyStage2,
     stage3: &mut ChainStructureStage3,
-    bundle: &mut Stage4ResolvedBundle,
+    domains_and_linkers: &super::linkers_orthologs::ChainDomainsAndLinkers,
+    motifs: &mut motifs::PartitionedChainMotifs,
+    (ig_class, authoritative_kingdom, taxonomic_kingdom): (
+        IgBiologyClass,
+        biology::TaxonomicKingdom,
+        biology::TaxonomicKingdom,
+    ),
 ) -> (ChainBiologyClass, bool) {
-    let pdom_summary = bundle.domains_and_linkers.pdom_summary;
-    let has_omp_beta_barrel_3d = input.spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d;
+    let pdom_summary = domains_and_linkers.pdom_summary;
     let mut compartment_flags = stage3.stage3_compartment_flags;
     if (pdom_summary.has_outer_membrane_beta_barrel() || has_omp_beta_barrel_3d)
-        && stage1.bio.tm_helices == 0
+        && bio.tm_helices == 0
         && !compartment_flags.has_outer_membrane()
     {
         stage2
@@ -2161,11 +2162,11 @@ fn finalize_stage4_biology_and_cofactor_gates(
         clippy::cast_possible_truncation,
         reason = "Shannon entropy over 26 residues is in [0.0, log2(26) ~= 4.70], exact in f32 within 1e-6"
     )]
-    let shannon_bits = (!input.chain.residues.is_empty())
-        .then(|| frames::shannon_sequence_entropy_bits(&input.chain.residues) as f32);
+    let shannon_bits =
+        (!residues.is_empty()).then(|| frames::shannon_sequence_entropy_bits(residues) as f32);
     let mut complexity = biology::SequenceComplexityClass::classify(
-        input.chain.residues.len(),
-        stage1.bio.cys_count,
+        residues.len(),
+        bio.cys_count,
         None,
         shannon_bits,
     );
@@ -2173,9 +2174,9 @@ fn finalize_stage4_biology_and_cofactor_gates(
     // tandem repeats (`unit 2..=8 aa`, `>= 20 aa`, exact interval-union `>= 80%`), clamping
     // milli-bits strictly to `>= 501` so it stays disjoint from `biology.rs` (`<= 500`).
     if complexity.is_normal()
-        && bundle.domains_and_linkers.domains.is_empty()
+        && domains_and_linkers.domains.is_empty()
         && stage3.structural_model.surface_audit.is_none()
-        && detect_periodic_tandem_repeat(&input.chain.residues).is_some()
+        && detect_periodic_tandem_repeat(residues).is_some()
     {
         #[expect(
             clippy::cast_possible_truncation,
@@ -2189,34 +2190,31 @@ fn finalize_stage4_biology_and_cofactor_gates(
             shannon_entropy_milli_bits: Some(milli),
         };
     }
-    let topology = if compartment_flags == stage3.stage3_compartment_flags
-        && pdom_summary.has_outer_membrane_beta_barrel() == stage3.stage3_has_omp_beta_barrel_pdom
-    {
-        stage3.stage3_topology_class
-    } else {
-        ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
-            tm_helices: stage1.bio.tm_helices,
-            coiled_coils: stage1.bio.coiled_coils,
-            residues: &input.chain.residues,
-            has_omp_beta_barrel_pdom: pdom_summary.has_outer_membrane_beta_barrel(),
-            has_omp_beta_barrel_3d,
-            compartment_flags,
-        })
-    };
+    // Reclassify unconditionally from final Stage-4 `bio.tm_helices` (which may have been
+    // reconciled by `reconcile_rebased_expressed_sp` after Stage 3) alongside cached
+    // `compartment_flags` (avoiding re-scanning hint strings while preventing stale topology reuse).
+    let topology = ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
+        tm_helices: bio.tm_helices,
+        coiled_coils: bio.coiled_coils,
+        residues,
+        has_omp_beta_barrel_pdom: pdom_summary.has_outer_membrane_beta_barrel(),
+        has_omp_beta_barrel_3d,
+        compartment_flags,
+    });
     let biology = ChainBiologyClass {
         topology,
-        signal_peptide: stage1.resolved_sp,
-        ig_class: bundle.ig_class,
+        signal_peptide: resolved_sp,
+        ig_class,
         compartment_flags,
         complexity,
-        authoritative_kingdom: bundle.authoritative_kingdom,
-        taxonomic_kingdom: bundle.taxonomic_kingdom,
+        authoritative_kingdom,
+        taxonomic_kingdom,
     };
     let cleared_cofactor_pocket_mask = apply_pure_antibody_substrate_gate(
         biology,
-        stage1.bio.tm_helices,
+        bio.tm_helices,
         pdom_summary,
-        &mut bundle.motifs.cofactors,
+        &mut motifs.cofactors,
         &mut stage3.structural_model,
     );
     (biology, cleared_cofactor_pocket_mask)
@@ -2320,11 +2318,20 @@ fn assemble_stage4_chain_output(
 ) -> SingleChainAuditOutput {
     finalize_explicit_parent_mismatch_outcome(input, &mut stage2.fitness_outcome);
     let (biology, cleared_cofactor_pocket_mask) = finalize_stage4_biology_and_cofactor_gates(
-        input,
-        stage1,
+        (
+            &input.chain.residues,
+            input.spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d,
+        ),
+        (&stage1.bio, stage1.resolved_sp),
         &mut stage2,
         &mut stage3,
-        &mut bundle,
+        &bundle.domains_and_linkers,
+        &mut bundle.motifs,
+        (
+            bundle.ig_class,
+            bundle.authoritative_kingdom,
+            bundle.taxonomic_kingdom,
+        ),
     );
     let centroid_residues = bundle
         .hoisted
@@ -3103,8 +3110,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             ChainStructuralModel::compute_resolved_3d_mask(&admitted, chain_slice.len());
         let (final_pdom, stage3_compartment_flags, topology_class, ig_class_stage3) =
             self.resolve_stage3_pdom_and_topology(input, stage1, stage2, &admitted);
-        let stage3_has_omp_beta_barrel_pdom =
-            final_pdom.family_summary.has_outer_membrane_beta_barrel();
         let taxonomic_kingdom =
             self.resolve_chain_taxonomic_kingdom(input, stage2.anchor.annotations());
 
@@ -3172,8 +3177,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             crop_abstention_reason,
             final_pdom,
             stage3_compartment_flags,
-            stage3_topology_class: topology_class,
-            stage3_has_omp_beta_barrel_pdom,
             pross_outcome: unified.pross_outcome,
             serp_outcome: unified.serp_outcome,
             rescue_meta: unified.rescue_meta,
@@ -4361,5 +4364,88 @@ mod wave2_periodic_and_composite_furin_tests {
             &mut pro_linkers,
         );
         assert!(pro_linkers.is_empty(), "P1'=Pro must block Furin cleavage");
+    }
+
+    #[test]
+    fn stage4_biology_reclassifies_topology_when_tm_helices_changes_after_stage3() {
+        let seq = parse_res(&"ACDEFGHIKLMNPQRSTVWY".repeat(8));
+        let poly = PolypeptideSlice::full_length(&seq);
+        let mut bio = BiophysicsSummaryDto::from_polypeptide_with_sp_override(
+            poly,
+            pvault_core::biophysics::SignalPeptideOverride::Predicted,
+        );
+        let mut stage2 = ChainHomologyStage2::default();
+        let mut stage3 = ChainStructureStage3::default();
+        let domains_and_linkers = crate::linkers_orthologs::ChainDomainsAndLinkers {
+            domains: Vec::new(),
+            pdom_sea_spans: Vec::new(),
+            pdom_cofactors: Vec::new(),
+            pdom_summary: crate::linkers_orthologs::PdomFamilySummary::default(),
+            template_mutations: Vec::new(),
+            inter_domain_linkers: Vec::new(),
+        };
+        let mut motifs = motifs::PartitionedChainMotifs {
+            liability_motifs: Vec::new(),
+            cofactors: Vec::new(),
+            nglyc_sites: Vec::new(),
+        };
+        let eval = |b: &BiophysicsSummaryDto,
+                    s2: &mut ChainHomologyStage2,
+                    s3: &mut ChainStructureStage3,
+                    m: &mut motifs::PartitionedChainMotifs| {
+            finalize_stage4_biology_and_cofactor_gates(
+                (&seq, false),
+                (b, ResolvedSignalPeptide::default()),
+                s2,
+                s3,
+                &domains_and_linkers,
+                m,
+                (
+                    IgBiologyClass::None,
+                    biology::TaxonomicKingdom::Unknown,
+                    biology::TaxonomicKingdom::Unknown,
+                ),
+            )
+            .0
+            .topology
+        };
+
+        // 1 -> 0 TM reconciliation transitions SinglePassTm -> Globular.
+        bio.tm_helices = 1;
+        assert_eq!(
+            eval(&bio, &mut stage2, &mut stage3, &mut motifs),
+            ChainTopologyClass::SinglePassTm
+        );
+        bio.tm_helices = 0;
+        assert_eq!(
+            eval(&bio, &mut stage2, &mut stage3, &mut motifs),
+            ChainTopologyClass::Globular
+        );
+
+        // 2 -> 1 TM reconciliation transitions MultiPassTm -> SinglePassTm.
+        bio.tm_helices = 2;
+        assert_eq!(
+            eval(&bio, &mut stage2, &mut stage3, &mut motifs),
+            ChainTopologyClass::MultiPassTm
+        );
+        bio.tm_helices = 1;
+        assert_eq!(
+            eval(&bio, &mut stage2, &mut stage3, &mut motifs),
+            ChainTopologyClass::SinglePassTm
+        );
+
+        // Outer-membrane 160-aa chain: 1 -> 0 transitions SinglePassTm -> OuterMembraneBetaBarrel.
+        stage3.stage3_compartment_flags =
+            biology::CompartmentHintFlags::from_hint_strings(&["Outer membrane".to_owned()]);
+        bio.tm_helices = 1;
+        assert_eq!(
+            eval(&bio, &mut stage2, &mut stage3, &mut motifs),
+            ChainTopologyClass::SinglePassTm
+        );
+        bio.tm_helices = 0;
+        assert_eq!(
+            eval(&bio, &mut stage2, &mut stage3, &mut motifs),
+            ChainTopologyClass::OuterMembraneBetaBarrel
+        );
     }
 }
