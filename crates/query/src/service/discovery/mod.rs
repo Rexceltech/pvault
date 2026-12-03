@@ -172,13 +172,84 @@ pub fn resolve_aligned_ca_coords_from_p3d(
     None
 }
 
+/// Cached per-template 3D disorder & tertiary-contact vectors lazily computed once per
+/// [`PrecomputedCluster3d`] instance (`INV-LANE2-1`).
+pub struct Precomputed3dDisorderContacts {
+    pub exp_z: Option<Vec<f32>>,
+    pub lr_atom_mask: Vec<bool>,
+}
+
 pub struct PrecomputedCluster3d {
     pub rep_residues: Vec<Residue>,
     pub resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D,
     pub atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    dssp_cache: std::sync::OnceLock<pvault_3d::dssp::DsspAssignment>,
+    disorder_contacts_cache: std::sync::OnceLock<Precomputed3dDisorderContacts>,
 }
 
 impl PrecomputedCluster3d {
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        rep_residues: Vec<Residue>,
+        resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+        atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    ) -> Self {
+        Self {
+            rep_residues,
+            resolved_3d,
+            atoms0,
+            dssp_cache: std::sync::OnceLock::new(),
+            disorder_contacts_cache: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Resets lazily memoized derived caches (`dssp`, `disorder_contacts`).
+    ///
+    /// Production [`PrecomputedCluster3d`] instances are immutable after construction; call this
+    /// only in test builders that mutate `atoms0`, `rep_residues`, or `resolved_3d` after querying.
+    #[inline]
+    pub fn invalidate_derived_caches(&mut self) {
+        self.dssp_cache = std::sync::OnceLock::new();
+        self.disorder_contacts_cache = std::sync::OnceLock::new();
+    }
+
+    /// Returns the lazily computed, thread-safe Kabsch–Sander (1983) DSSP assignment for this
+    /// template (`atoms0`, gap-aware, Proline amide-H aware when `active_3d_residues.len() == atoms0.len()`).
+    #[must_use]
+    pub fn dssp(&self) -> &pvault_3d::dssp::DsspAssignment {
+        self.dssp_cache.get_or_init(|| {
+            let active_res = self.active_3d_residues();
+            let res_opt = (active_res.len() == self.atoms0.len()).then_some(active_res);
+            pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps(
+                &self.atoms0,
+                res_opt,
+                &self.resolved_3d.ensemble.state0.gap_runs,
+            )
+        })
+    }
+
+    /// Returns the lazily computed experimental B-factor Z-scores and long-range $C_\alpha$
+    /// contact mask ($|i - j| \ge 12$, $d_{C_\alpha} < 8.0\text{ \AA}$) for this template.
+    #[must_use]
+    pub fn disorder_contacts(&self) -> &Precomputed3dDisorderContacts {
+        self.disorder_contacts_cache.get_or_init(|| {
+            let quality = self.quality_track();
+            let exp_z = quality.exp_bfactor_z_scores(self.atoms0.len());
+            let lr_atom_mask = pvault_3d::compute_long_range_ca_contact_mask(
+                &self.atoms0,
+                &self.resolved_3d.ensemble.state0.gap_runs,
+                quality,
+                12,
+                8.0,
+            );
+            Precomputed3dDisorderContacts {
+                exp_z,
+                lr_atom_mask,
+            }
+        })
+    }
+
     #[inline]
     #[must_use]
     pub fn active_3d_residues(&self) -> &[Residue] {
@@ -1205,11 +1276,11 @@ impl<S: VaultStorage> VaultService<S> {
             bound_cofactors,
             cofactor_contact_positions,
         };
-        Some(PrecomputedCluster3d {
-            rep_residues: chain.residues,
+        Some(PrecomputedCluster3d::new(
+            chain.residues,
             resolved_3d,
             atoms0,
-        })
+        ))
     }
 
     #[must_use]
@@ -1236,11 +1307,7 @@ impl<S: VaultStorage> VaultService<S> {
             .state0
             .reconstruct_full(active_seq)
             .ok()?;
-        Some(PrecomputedCluster3d {
-            rep_residues,
-            resolved_3d,
-            atoms0,
-        })
+        Some(PrecomputedCluster3d::new(rep_residues, resolved_3d, atoms0))
     }
 
     /// Verifies that a header-resolved or Stage-5 `.p3d` template shares genuine sequence homology

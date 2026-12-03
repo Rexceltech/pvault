@@ -42,8 +42,7 @@ use crate::diagnostics::{
     emit_complex_opt_out_skipped_diagnostics, partition_check_emissions,
 };
 use crate::domak_3d::{
-    Domak3dInput, detect_interior_dssp_sse_deletion,
-    evaluate_construct_template_domain_coverage_fallback,
+    Domak3dInput, detect_interior_dssp_sse_deletion, evaluate_construct_template_completeness,
 };
 use crate::dto::{
     AuditIssueSeverity, AuditPolicyContext, AuditTargetKind, ConstructColumnViolationDto,
@@ -51,11 +50,12 @@ use crate::dto::{
     ResolvedParentChain, ResolvedParentSource, SharedPdbAssemblyDto,
 };
 use crate::projection::AtomConstructProjection;
-use crate::rescue::{
-    ColloidalChargeGuard, ProssRescueAbstention, RescueEval3dContext, SerpRescueAbstention,
-    StandaloneRescueInput, evaluate_standalone_3d_rescue_without_cluster_with_abstention,
-};
+use crate::rescue::{ColloidalChargeGuard, ProssRescueAbstention, SerpRescueAbstention};
 use crate::structural_model::{DomainResidueMap, DomainTopologySpan};
+use crate::tests::fixtures::{
+    RescueEval3dContext, StandaloneRescueInput,
+    evaluate_standalone_3d_rescue_without_cluster_with_abstention,
+};
 use crate::variants::{VariantSynthesisContext, synthesize_variant_panel_with_context};
 use crate::{AuditSvc, ConstructAuditDefaults, ConstructAuditQuery, VaultAuditExt};
 use pvault_3d::mpnn::{
@@ -4489,10 +4489,11 @@ fn wave4a_req2_domak_3d_bisected_and_split_pdb_truncation() {
 
     // 1. Bisected globular domain (1..70 of 140) -> TruncatedTemplateFallback + warning + suppresses PASS
     let half_seq = &full_seq[..70];
-    let half_comp = evaluate_construct_template_domain_coverage_fallback(
+    let half_comp = evaluate_construct_template_completeness(
         &full_p3d,
         &AtomConstructProjection::build(&full_p3d, half_seq),
         half_seq,
+        true,
     );
     assert_eq!(
         half_comp,
@@ -4548,10 +4549,11 @@ fn wave4a_req2_domak_3d_bisected_and_split_pdb_truncation() {
 
     // 3. Control A: intact single globular domain -> Complete
     assert_eq!(
-        evaluate_construct_template_domain_coverage_fallback(
+        evaluate_construct_template_completeness(
             &full_p3d,
             &AtomConstructProjection::build(&full_p3d, &full_seq),
-            &full_seq
+            &full_seq,
+            true,
         ),
         DomainCompleteness::Complete
     );
@@ -4577,10 +4579,11 @@ fn wave4a_req2_domak_3d_multidomain_and_disordered_tail_controls() {
         false,
         vec![92u8; 210],
     );
-    let lobe1_comp = evaluate_construct_template_domain_coverage_fallback(
+    let lobe1_comp = evaluate_construct_template_completeness(
         &two_dom_p3d,
         &AtomConstructProjection::build(&two_dom_p3d, &two_dom_seq[..100]),
         &two_dom_seq[..100],
+        true,
     );
     assert!(!lobe1_comp.is_truncated());
 
@@ -4593,10 +4596,11 @@ fn wave4a_req2_domak_3d_multidomain_and_disordered_tail_controls() {
     let mut q_track = vec![92u8; 120];
     q_track.extend(std::iter::repeat_n(40u8, 40));
     let tail_p3d = synth_p3d(&tail_seq, tail_atoms, "AF-TAIL-F1", false, q_track);
-    let tail_comp = evaluate_construct_template_domain_coverage_fallback(
+    let tail_comp = evaluate_construct_template_completeness(
         &tail_p3d,
         &AtomConstructProjection::build(&tail_p3d, &tail_seq[..120]),
         &tail_seq[..120],
+        true,
     );
     assert!(!tail_comp.is_truncated());
 }

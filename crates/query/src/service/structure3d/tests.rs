@@ -886,11 +886,7 @@ fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_meta
                 .collect(),
             cofactor_contact_positions: Vec::new(),
         };
-        crate::service::discovery::PrecomputedCluster3d {
-            rep_residues: Vec::new(),
-            resolved_3d: resolved,
-            atoms0: Vec::new(),
-        }
+        crate::service::discovery::PrecomputedCluster3d::new(Vec::new(), resolved, Vec::new())
     };
 
     let apo_18 = make_ctx(1, 1.8, &[]);

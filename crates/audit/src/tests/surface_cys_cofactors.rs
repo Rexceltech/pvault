@@ -43,9 +43,11 @@ use crate::rescue::protect_camelid_vhh_fr2_hallmark_priors;
 use crate::structural_model::ChainStructuralModel;
 use crate::surface_and_rescue::{
     MsaAtomConservationCtx, PutativeConservedDisulfidePair, PutativeLowResDisulfideInput,
-    RescueEval3dContext, Tm3dRefutationOutcome, any_atom_is_covalent_sg_disulfide,
-    build_spine_crop_with_3d_tm_guard, detect_putative_lowres_conserved_disulfides,
-    evaluate_standalone_3d_rescue_without_cluster, project_msa_cys_his_freq_to_atoms,
+    Tm3dRefutationOutcome, any_atom_is_covalent_sg_disulfide, build_spine_crop_with_3d_tm_guard,
+    detect_putative_lowres_conserved_disulfides, project_msa_cys_his_freq_to_atoms,
+};
+use crate::tests::fixtures::{
+    Chain3dSurfaceAndContacts, RescueEval3dContext, evaluate_standalone_3d_rescue_without_cluster,
 };
 use crate::variants::{
     VariantProtectedCys, synthesize_chain_variant_panel,
@@ -951,26 +953,25 @@ fn wave2_oligomer_interface_wording_and_offending_span_cases() {
 #[test]
 fn wave2_partial_p3d_chain_local_span_full_and_cropped_rescue_parity() {
     let fx = build_partial_domain_rescue_fixture();
-    let eval_priors =
-        |construct: &[Residue], surf: &crate::surface_and_rescue::Chain3dSurfaceAndContacts| {
-            build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
-                active_3d_residues: &fx.partial_seq,
-                construct_residues: construct,
-                residue_map: None,
-                clade_profile: &fx.full_clade,
-                hoisted: &fx.full_hoisted,
-                resolved_3d: &fx.partial_p3d.resolved_3d,
-                projection: surf.projection.as_ref(),
-                quaternary_interface_mask: None,
-                cofactor_pocket_mask: None,
-                construct_topology_exclude_mask: Some(surf.construct_topo_mask.as_ref()),
-                atom_topology_exclude_mask: Some(surf.atom_topo_mask.as_ref()),
-                metal_coordinated_construct_positions: surf
-                    .surface_audit
-                    .as_ref()
-                    .map(|s| s.metal_coordinated_residues.as_slice()),
-            })
-        };
+    let eval_priors = |construct: &[Residue], surf: &Chain3dSurfaceAndContacts| {
+        build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+            active_3d_residues: &fx.partial_seq,
+            construct_residues: construct,
+            residue_map: None,
+            clade_profile: &fx.full_clade,
+            hoisted: &fx.full_hoisted,
+            resolved_3d: &fx.partial_p3d.resolved_3d,
+            projection: surf.projection.as_ref(),
+            quaternary_interface_mask: None,
+            cofactor_pocket_mask: None,
+            construct_topology_exclude_mask: Some(surf.construct_topo_mask.as_ref()),
+            atom_topology_exclude_mask: Some(surf.atom_topo_mask.as_ref()),
+            metal_coordinated_construct_positions: surf
+                .surface_audit
+                .as_ref()
+                .map(|s| s.metal_coordinated_residues.as_slice()),
+        })
+    };
 
     // Full construct
     let surf_full = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(

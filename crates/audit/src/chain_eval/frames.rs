@@ -451,17 +451,6 @@ impl PreparedChainState {
     }
 }
 
-/// Clones a [`ResolvedDualTrackTemplates`] (`Arc::clone` on `primary_3d` + `Clone` on
-/// `afdb_disorder_track` and `secondary_experimental_ref`).
-#[must_use]
-pub(crate) fn clone_dual_track(src: &ResolvedDualTrackTemplates) -> ResolvedDualTrackTemplates {
-    ResolvedDualTrackTemplates {
-        primary_3d: src.primary_3d.clone(),
-        afdb_disorder_track: src.afdb_disorder_track.clone(),
-        secondary_experimental_ref: src.secondary_experimental_ref.clone(),
-    }
-}
-
 /// Pre-resolved per-chain 3D template entry produced once in Phase A (`resolve_chain_template_catalog`)
 /// and shared across Stage-5 PDB novelty (`multimer_novelty.rs`) and spine construction (`spine.rs`)
 /// with zero duplicate `NeRF` decodes (`INV-W4C-TEMPLATE-CATALOG-3`).

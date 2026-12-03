@@ -210,13 +210,13 @@ impl VariantColloidalGate {
         }
     }
 
-    /// Returns `true` iff `entry` does not induce a pH 7.40 `BufferZoneVerdict::IsoelectricCrash`
-    /// on the mature biological core frame (`base.mature_biophys_span`, matching `coherence.rs`
-    /// Rule 5 and Oracle #20 lockstep).
-    fn accepts_mutagenic_variant(&self, entry: &SynthesizedConstructVariantDto) -> bool {
+    /// Returns `true` iff `isoelectric_point` does not induce a pH 7.40
+    /// `BufferZoneVerdict::IsoelectricCrash` on the mature biological core frame
+    /// (`base.mature_biophys_span`, matching `coherence.rs` Rule 5 and Oracle #20 lockstep).
+    #[inline]
+    fn accepts_isoelectric_point(&self, isoelectric_point: f32) -> bool {
         !(self.enforce_mature_non_crash
-            && classify_buffer_zone_ph74(entry.isoelectric_point)
-                == BufferZoneVerdict::IsoelectricCrash)
+            && classify_buffer_zone_ph74(isoelectric_point) == BufferZoneVerdict::IsoelectricCrash)
     }
 }
 
@@ -476,7 +476,7 @@ fn append_cropped_core_variant(
             base.span.end_1based()
         )
     };
-    panel.push(build_synthesized_variant_entry(VariantEntrySpec {
+    if let Some(entry) = try_build_synthesized_variant_entry(VariantEntrySpec {
         wt_baseline,
         variant_id: SynthesizedVariantKind::WtCroppedCore,
         label: if retains_membrane_tm {
@@ -492,7 +492,10 @@ fn append_cropped_core_variant(
         remaining_exposed_free_cys: rem_cys,
         non_titratable_cys_masked: base.non_titratable_cys_masked,
         variant_slice,
-    }));
+        colloidal_gate: None,
+    }) {
+        panel.push(entry);
+    }
 }
 
 fn append_cys_scrubbed_variant(
@@ -503,7 +506,7 @@ fn append_cys_scrubbed_variant(
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
     // AUDIT-KI-01: Never emit automated free-Cys scrubbing mutations under Membrane intent
-    // (matching `GlobularRescueEligibility::MembraneIntent` and protecting native extracellular
+    // (matching `RescueEligibility::AbstainedMembraneIntent` and protecting native extracellular
     // disulfides on reduced/mutant integral membrane templates).
     if ctx.intent == ConstructCompartmentIntent::Membrane {
         return;
@@ -555,7 +558,7 @@ fn append_cys_scrubbed_variant(
     } else {
         String::new()
     };
-    let entry = build_synthesized_variant_entry(VariantEntrySpec {
+    if let Some(entry) = try_build_synthesized_variant_entry(VariantEntrySpec {
         wt_baseline,
         variant_id: SynthesizedVariantKind::CysScrubbed,
         label: "Free-Cys Scrubbed",
@@ -570,8 +573,8 @@ fn append_cys_scrubbed_variant(
         remaining_exposed_free_cys: rem_exposed,
         non_titratable_cys_masked: base.non_titratable_cys_masked,
         variant_slice: pvault_core::types::PolypeptideSlice::with_termini(&mutated, base.termini),
-    });
-    if colloidal_gate.accepts_mutagenic_variant(&entry) {
+        colloidal_gate: Some(colloidal_gate),
+    }) {
         panel.push(entry);
     }
 }
@@ -632,7 +635,7 @@ fn build_gated_pross_variant(
     if muts.is_empty() || skip_if_same_as.is_some_and(|prev| prev == muts.as_slice()) {
         return None;
     }
-    let entry = build_synthesized_variant_entry(VariantEntrySpec {
+    let entry = try_build_synthesized_variant_entry(VariantEntrySpec {
         wt_baseline: ctx.wt_baseline,
         variant_id,
         label,
@@ -649,10 +652,9 @@ fn build_gated_pross_variant(
         ),
         non_titratable_cys_masked: base.non_titratable_cys_masked,
         variant_slice: pvault_core::types::PolypeptideSlice::with_termini(&seq, base.termini),
-    });
-    ctx.colloidal_gate
-        .accepts_mutagenic_variant(&entry)
-        .then_some((entry, muts))
+        colloidal_gate: Some(ctx.colloidal_gate),
+    })?;
+    Some((entry, muts))
 }
 
 fn append_pross_variants(
@@ -675,13 +677,16 @@ fn append_pross_variants(
         &ctx.raw_residues[mat_s0..mat_e0],
         base.mature_biophys_span.start_1based(),
     );
-    let cons_filtered = crate::rescue::filter_pross_proposals_colloidal_safe_dual(
+    // Greedy prefix-monotonic colloidal filter runs ONCE (cap 8 when >= 4 in-core candidates);
+    // conservative slices the exact first `..min(3)` prefix (`INV-LANE2-5`).
+    let filter_cap = if in_core.len() >= 4 { 8 } else { 3 };
+    let filtered = crate::rescue::filter_pross_proposals_colloidal_safe_in_frame(
         mature_frame,
-        None,
         base.non_titratable_cys_masked,
         &in_core,
-        3,
+        filter_cap,
     );
+    let cons_filtered = &filtered[..filtered.len().min(3)];
     let cons_rationale = if base.is_cropped {
         "Applies up to 3 highest-confidence surface solubilizing mutations reducing SAP-8Å combined with recommended core boundaries."
     } else {
@@ -689,7 +694,7 @@ fn append_pross_variants(
     };
     let emitted_cons_muts = build_gated_pross_variant(
         ctx,
-        &cons_filtered,
+        cons_filtered,
         SynthesizedVariantKind::ProssConservative,
         "PROSS Conservative (Top 3)",
         cons_rationale,
@@ -701,19 +706,12 @@ fn append_pross_variants(
     });
 
     if in_core.len() >= 4 {
-        let agg_filtered = crate::rescue::filter_pross_proposals_colloidal_safe_dual(
-            mature_frame,
-            None,
-            base.non_titratable_cys_masked,
-            &in_core,
-            8,
-        );
         // INV-W4B-VARIANT-COMPOSE-2 / INV-5.1: omit `pross_aggressive` if post-crop /
         // colloidal-guard filtering collapses it to the exact same mutation set as
         // `pross_conservative`.
         if let Some((entry, _)) = build_gated_pross_variant(
             ctx,
-            &agg_filtered,
+            &filtered,
             SynthesizedVariantKind::ProssAggressive,
             "PROSS Aggressive Solubilized",
             "Applies up to 8 evolutionarily tolerated surface solubilizing mutations combined with soluble core boundaries.",
@@ -832,8 +830,8 @@ fn append_serp_variant(
             });
         }
     }
-    if !serp_muts.is_empty() {
-        let entry = build_synthesized_variant_entry(VariantEntrySpec {
+    if !serp_muts.is_empty()
+        && let Some(entry) = try_build_synthesized_variant_entry(VariantEntrySpec {
             wt_baseline: ctx.wt_baseline,
             variant_id: SynthesizedVariantKind::SerpCrystallography,
             label: "SERp Crystallography Patch",
@@ -858,10 +856,10 @@ fn append_serp_variant(
                 &serp_seq,
                 base.termini,
             ),
-        });
-        if ctx.colloidal_gate.accepts_mutagenic_variant(&entry) {
-            panel.push(entry);
-        }
+            colloidal_gate: Some(ctx.colloidal_gate),
+        })
+    {
+        panel.push(entry);
     }
 }
 
@@ -921,6 +919,7 @@ struct VariantEntrySpec<'a> {
     remaining_exposed_free_cys: usize,
     non_titratable_cys_masked: u16,
     variant_slice: pvault_core::types::PolypeptideSlice<'a>,
+    colloidal_gate: Option<VariantColloidalGate>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -929,7 +928,9 @@ struct WtBaselineMetrics {
     avg_mass_da: Option<f64>,
 }
 
-fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedConstructVariantDto {
+fn try_build_synthesized_variant_entry(
+    spec: VariantEntrySpec<'_>,
+) -> Option<SynthesizedConstructVariantDto> {
     let rel_s0 = usize::from(
         spec.mature_biophys_span
             .start_1based()
@@ -948,6 +949,16 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         .then(|| spec.variant_slice.subslice(rel_s0..rel_e0))
         .flatten()
         .unwrap_or(spec.variant_slice);
+    // Cheap pH 7.40 Bjellqvist colloidal verdict runs BEFORE full `BiophysicsSummaryDto`,
+    // `ElementalFormula`, and sequence `String` construction.
+    let (isoelectric_point, net_charge_ph74) =
+        masked_pi_and_net_charge_ph74(mature_poly.residues(), spec.non_titratable_cys_masked);
+    if spec
+        .colloidal_gate
+        .is_some_and(|gate| !gate.accepts_isoelectric_point(isoelectric_point))
+    {
+        return None;
+    }
     let bio = BiophysicsSummaryDto::from_polypeptide(mature_poly);
     let variant_formula =
         pvault_core::biophysics::ElementalFormula::from_residues(mature_poly.residues());
@@ -958,8 +969,6 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         .map(|(f, wt_avg)| {
             pvault_core::biophysics::round_mass_da_4dp(f.average_mass_da() - wt_avg)
         });
-    let (isoelectric_point, net_charge_ph74) =
-        masked_pi_and_net_charge_ph74(mature_poly.residues(), spec.non_titratable_cys_masked);
     let sequence: String = spec
         .variant_slice
         .residues()
@@ -970,7 +979,7 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
     let delta_gravy = ((bio.gravy - spec.wt_baseline.gravy) * 1000.0).round() / 1000.0;
     let mature_span =
         (spec.mature_biophys_span != spec.crop_span).then_some(spec.mature_biophys_span);
-    SynthesizedConstructVariantDto {
+    Some(SynthesizedConstructVariantDto {
         variant_id: spec.variant_id,
         label: spec.label.to_owned(),
         rationale: spec.rationale,
@@ -989,7 +998,7 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         remaining_exposed_free_cys: u8::try_from(spec.remaining_exposed_free_cys)
             .unwrap_or(u8::MAX),
         sequence: Some(sequence),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1049,5 +1058,79 @@ mod tests {
             false,
             &["K10A", "Q11A"],
         )));
+    }
+
+    #[test]
+    fn test_lane2_pross_prefix_monotonic_and_pre_biophysics_colloidal_gate() {
+        let wt: Vec<Residue> = b"MDDDDDDDDAAAAAAAAVVVVVVVVEEEEEEEELLLLLLLLDDDDAAAA"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("res"))
+            .collect();
+        let ranked: Vec<pvault_3d::ProssRescueMutationDto> = [18u16, 19, 20, 21, 22, 23]
+            .into_iter()
+            .map(|p| pvault_3d::ProssRescueMutationDto {
+                position_1based: ConstructPos1::new(p).expect("pos"),
+                wt_aa: 'V',
+                target_aa: 'D',
+                wt_sap_8a: 1.25,
+                predicted_delta_sap_8a: -0.45,
+                pssm_log2_odds: Some(1.5),
+                homolog_freq_pct: Some(35),
+                shannon_entropy_bits: Some(2.0),
+                mpnn_ddg_log_odds: None,
+            })
+            .collect();
+        let frame = crate::rescue::ColloidalSliceFrame::full(&wt);
+        let cap3 =
+            crate::rescue::filter_pross_proposals_colloidal_safe_in_frame(frame, 0, &ranked, 3);
+        let cap8 =
+            crate::rescue::filter_pross_proposals_colloidal_safe_in_frame(frame, 0, &ranked, 8);
+        assert_eq!(cap3.as_slice(), &cap8[..cap8.len().min(3)]);
+
+        // Pre-biophysics colloidal gate rejects a mutagenic variant landing in pH 7.40 pI crash.
+        // 9 K + 9 E + 3 H with N-term Ala (pKa 7.59) lands at Bjellqvist pI ~ 7.08 in [6.90, 7.90].
+        let crash_seq: Vec<Residue> = b"AAKAAEEEAAKAAEEEAAKAAEEEAAKAAKAAKAAKAAKAAKAAHHHAA"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("res"))
+            .collect();
+        assert_eq!(
+            classify_masked_slice_buffer_zone(&crash_seq, 0),
+            BufferZoneVerdict::IsoelectricCrash
+        );
+        let crash_span =
+            ConstructSpan1::from_raw_1based(1, u16::try_from(crash_seq.len()).expect("len"))
+                .expect("span");
+        let gate = VariantColloidalGate {
+            base: VariantBaseSpan {
+                span: crash_span,
+                mature_biophys_span: crash_span,
+                termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+                is_cropped: false,
+                preserves_native_sp: false,
+                non_titratable_cys_masked: 0,
+            },
+            enforce_mature_non_crash: true,
+        };
+        let rejected = try_build_synthesized_variant_entry(VariantEntrySpec {
+            wt_baseline: WtBaselineMetrics {
+                gravy: 0.0,
+                avg_mass_da: None,
+            },
+            variant_id: SynthesizedVariantKind::ProssConservative,
+            label: "PROSS",
+            rationale: String::new(),
+            crop_span: crash_span,
+            mature_biophys_span: crash_span,
+            mutations_applied: Vec::new(),
+            predicted_delta_sap_8a: 0.0,
+            remaining_exposed_free_cys: 0,
+            non_titratable_cys_masked: 0,
+            variant_slice: pvault_core::types::PolypeptideSlice::full_length(&crash_seq),
+            colloidal_gate: Some(gate),
+        });
+        assert!(
+            rejected.is_none(),
+            "Colloidal gate must short-circuit IsoelectricCrash variants before DTO assembly"
+        );
     }
 }

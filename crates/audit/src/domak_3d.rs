@@ -9,7 +9,7 @@
 use super::chain_eval::DomainCompleteness;
 use super::projection::AtomConstructProjection;
 use pvault_3d::PerResidue3dQuality;
-use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
+use pvault_3d::dssp::{DsspAssignment, compute_dssp_secondary_structure_with_gaps};
 use pvault_3d::nerf::{BackboneResidueAtoms, dist_sq};
 use pvault_3d::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use pvault_core::types::{
@@ -28,6 +28,39 @@ pub struct Domak3dInput<'a> {
     pub atom_to_construct: &'a [Option<ConstructPos0>],
     pub construct_len: usize,
     pub construct_residues: Option<&'a [Residue]>,
+}
+
+impl<'a> Domak3dInput<'a> {
+    /// Builds a zero-copy [`Domak3dInput`] from a resolved [`PrecomputedCluster3d`] and
+    /// [`AtomConstructProjection`], enforcing exact `active_3d_residues.len() == atoms0.len()`
+    /// registration for Proline amide-H exclusion.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_precomputed(
+        p3d_ctx: &'a PrecomputedCluster3d,
+        proj: &'a AtomConstructProjection,
+        construct_len: usize,
+        construct_residues: Option<&'a [Residue]>,
+    ) -> Self {
+        let active_res = p3d_ctx.active_3d_residues();
+        let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
+        Self {
+            atoms: &p3d_ctx.atoms0,
+            residues,
+            quality: p3d_ctx.quality_track(),
+            gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
+            atom_to_construct: &proj.atom_to_construct,
+            construct_len,
+            construct_residues,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_quality(mut self, quality: PerResidue3dQuality<'a>) -> Self {
+        self.quality = quality;
+        self
+    }
 }
 
 const MIN_DOMAK_MAPPED_ATOMS: usize = 100;
@@ -153,7 +186,14 @@ impl DomainMembership<'_> {
 /// Returns `Vec::new()` (abstaining cleanly) whenever `< 2` domains qualify.
 #[must_use]
 pub fn segment_domains_domak_3d(input: &Domak3dInput<'_>) -> Vec<ConstructSpan1> {
-    let mapped = collect_mapped_globular_atoms(input);
+    segment_domains_domak_3d_with_dssp(input, None)
+}
+
+fn segment_domains_domak_3d_with_dssp(
+    input: &Domak3dInput<'_>,
+    precomputed_dssp: Option<&DsspAssignment>,
+) -> Vec<ConstructSpan1> {
+    let mapped = collect_mapped_globular_atoms(input, precomputed_dssp);
     let n = mapped.len();
     if n < MIN_DOMAK_MAPPED_ATOMS {
         return Vec::new();
@@ -178,17 +218,8 @@ pub(super) fn segment_construct_domains_domak_3d(
     proj: &AtomConstructProjection,
     construct_len: usize,
 ) -> Vec<ConstructSpan1> {
-    let active_res = p3d_ctx.active_3d_residues();
-    let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
-    segment_domains_domak_3d(&Domak3dInput {
-        atoms: &p3d_ctx.atoms0,
-        residues,
-        quality: p3d_ctx.quality_track(),
-        gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-        atom_to_construct: &proj.atom_to_construct,
-        construct_len,
-        construct_residues: None,
-    })
+    let input = Domak3dInput::from_precomputed(p3d_ctx, proj, construct_len, None);
+    segment_domains_domak_3d_with_dssp(&input, Some(p3d_ctx.dssp()))
 }
 
 #[derive(Copy, Clone)]
@@ -243,13 +274,6 @@ fn advance_polymer_pos1(
         .unwrap_or(u32::MAX)
         .saturating_add(*cum_gap);
     (polymer_pos1, preceded_by_gap)
-}
-
-struct CollectedTemplateGlobularAtoms {
-    atoms: Vec<TemplateGlobularAtom>,
-    retained_count: usize,
-    missing_count: usize,
-    is_high_identity_template: bool,
 }
 
 struct GlobularPrescanSummary {
@@ -335,75 +359,83 @@ fn prescan_template_globular_atoms(
     }
 }
 
-fn collect_template_globular_atoms(input: &Domak3dInput<'_>) -> CollectedTemplateGlobularAtoms {
-    let empty = |retained_count, missing_count| CollectedTemplateGlobularAtoms {
-        atoms: Vec::new(),
-        retained_count,
-        missing_count,
-        is_high_identity_template: false,
+#[derive(Copy, Clone)]
+struct GlobularAtomVisit {
+    a_idx: usize,
+    ca: [f32; 3],
+    polymer_pos1: u32,
+    preceded_by_gap: bool,
+    ss: SecondaryStructure,
+}
+
+/// Unified globular-atom visitor shared across template completeness, crop domain-truncation
+/// vetting, and DOMAK multi-domain segmentation, reusing cached [`DsspAssignment`] when available.
+fn collect_globular_atoms_core(
+    input: &Domak3dInput<'_>,
+    exp_z: Option<&[f32]>,
+    gaps: &[PolymerGapRun],
+    precomputed_dssp: Option<&DsspAssignment>,
+    mut on_atom: impl FnMut(GlobularAtomVisit),
+) {
+    let owned_dssp;
+    let dssp_states: &[SecondaryStructure] = if let Some(cached) = precomputed_dssp {
+        &cached.states
+    } else {
+        owned_dssp = compute_dssp_secondary_structure_with_gaps(input.atoms, input.residues, gaps);
+        &owned_dssp.states
     };
-    let atoms = input.atoms;
-    let n_atoms = atoms.len();
-    if n_atoms < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS || input.construct_len == 0 {
-        return empty(0, 0);
-    }
-    let quality = input.quality;
-    let exp_z = quality.exp_bfactor_z_scores(n_atoms);
-    let canon_gaps = canonicalize_polymer_gap_runs(input.gap_runs, n_atoms);
-    let gaps = canon_gaps.as_ref();
-
-    // Zero-contact O(N_atoms) fast pre-scan (`INV-W4A-5`).
-    let scan = prescan_template_globular_atoms(input, exp_z.as_deref(), gaps);
-    let total_glob = scan.retained_count + scan.missing_count;
-    if total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
-        || scan.retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
-        || (scan.missing_count < MIN_COMPLETENESS_MISSING_ATOMS
-            && !scan.has_candidate_internal_core_del)
-    {
-        return empty(scan.retained_count, scan.missing_count);
-    }
-
-    let dssp = compute_dssp_secondary_structure_with_gaps(atoms, input.residues, gaps);
-    let mut out = Vec::with_capacity(total_glob);
     let mut gap_cursor = 0usize;
     let mut cum_gap = 0u32;
-    for (a_idx, atom) in atoms.iter().enumerate() {
+    for (a_idx, atom) in input.atoms.iter().enumerate() {
         let (polymer_pos1, preceded_by_gap) =
             advance_polymer_pos1(gaps, &mut gap_cursor, &mut cum_gap, a_idx);
         if !atom.ca.iter().all(|c| c.is_finite())
-            || !quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
+            || !input.quality.is_globular_structured_at(exp_z, a_idx)
         {
             continue;
         }
-        let Some(tpos1) = ConstructPos1::try_from_usize(a_idx + 1) else {
-            continue;
-        };
-        let construct_pos0 = input
-            .atom_to_construct
-            .get(a_idx)
-            .copied()
-            .flatten()
-            .filter(|c0| c0.as_usize() < input.construct_len);
-        let ss = dssp
-            .states
+        let ss = dssp_states
             .get(a_idx)
             .copied()
             .unwrap_or(SecondaryStructure::Loop);
-        out.push(TemplateGlobularAtom {
+        on_atom(GlobularAtomVisit {
+            a_idx,
             ca: atom.ca,
-            template_pos1: tpos1,
             polymer_pos1,
-            ss,
-            construct_pos0,
             preceded_by_gap,
+            ss,
         });
     }
-    CollectedTemplateGlobularAtoms {
-        atoms: out,
-        retained_count: scan.retained_count,
-        missing_count: scan.missing_count,
-        is_high_identity_template: scan.is_high_identity_template,
-    }
+}
+
+fn collect_template_globular_atoms(
+    input: &Domak3dInput<'_>,
+    exp_z: Option<&[f32]>,
+    gaps: &[PolymerGapRun],
+    total_glob: usize,
+    precomputed_dssp: Option<&DsspAssignment>,
+) -> Vec<TemplateGlobularAtom> {
+    let mut out = Vec::with_capacity(total_glob);
+    collect_globular_atoms_core(input, exp_z, gaps, precomputed_dssp, |v| {
+        let Some(tpos1) = ConstructPos1::try_from_usize(v.a_idx + 1) else {
+            return;
+        };
+        let construct_pos0 = input
+            .atom_to_construct
+            .get(v.a_idx)
+            .copied()
+            .flatten()
+            .filter(|c0| c0.as_usize() < input.construct_len);
+        out.push(TemplateGlobularAtom {
+            ca: v.ca,
+            template_pos1: tpos1,
+            polymer_pos1: v.polymer_pos1,
+            ss: v.ss,
+            construct_pos0,
+            preceded_by_gap: v.preceded_by_gap,
+        });
+    });
+    out
 }
 
 /// Computes `(total_ss_residues, max_contiguous_ss_run)` across an excised interior run.
@@ -593,28 +625,10 @@ fn evaluate_single_domain_coverage_fallback(
     })
 }
 
-/// Evaluates interior DSSP secondary-structure-element deletions on a high-identity (`>= 85%`)
-/// 3D template inside a single DOMAK-partitioned domain (`Siddiqui & Barton 1995`, `SV >= 50.0`).
-#[must_use]
-pub(crate) fn detect_interior_dssp_sse_deletion(
-    input: &Domak3dInput<'_>,
+fn find_best_interior_dssp_sse_deletion(
+    dom_atoms: &[TemplateGlobularAtom],
+    partition: &DomakPartition,
 ) -> Option<DomainCompleteness> {
-    let CollectedTemplateGlobularAtoms {
-        atoms: dom_atoms,
-        retained_count,
-        missing_count,
-        is_high_identity_template,
-    } = collect_template_globular_atoms(input);
-    let total_glob = retained_count + missing_count;
-    if !is_high_identity_template
-        || total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
-        || retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
-        || missing_count < INTERNAL_CORE_DEL_MIN_MISSING_ATOMS
-        || dom_atoms.is_empty()
-    {
-        return None;
-    }
-    let partition = partition_template_globular_atoms(&dom_atoms);
     let mut best: Option<(u16, u16)> = None;
     let mut dom_indices = Vec::with_capacity(dom_atoms.len());
     for dom_id in 0..partition.domain_count {
@@ -627,8 +641,7 @@ pub(crate) fn detect_interior_dssp_sse_deletion(
         if dom_indices.len() < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS {
             continue;
         }
-        if let Some(cand) =
-            detect_single_domain_interior_dssp_sse_deletion(&dom_atoms, &dom_indices)
+        if let Some(cand) = detect_single_domain_interior_dssp_sse_deletion(dom_atoms, &dom_indices)
             && best.is_none_or(|prev| cand > prev)
         {
             best = Some(cand);
@@ -642,49 +655,10 @@ pub(crate) fn detect_interior_dssp_sse_deletion(
     )
 }
 
-/// Evaluates [`detect_interior_dssp_sse_deletion`] on a resolved [`PrecomputedCluster3d`].
-#[must_use]
-pub(crate) fn detect_construct_interior_dssp_sse_deletion(
-    p3d_ctx: &PrecomputedCluster3d,
-    proj: &AtomConstructProjection,
-    construct_residues: &[Residue],
-) -> Option<DomainCompleteness> {
-    let active_res = p3d_ctx.active_3d_residues();
-    let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
-    detect_interior_dssp_sse_deletion(&Domak3dInput {
-        atoms: &p3d_ctx.atoms0,
-        residues,
-        quality: p3d_ctx.quality_track(),
-        gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-        atom_to_construct: &proj.atom_to_construct,
-        construct_len: construct_residues.len(),
-        construct_residues: Some(construct_residues),
-    })
-}
-
-/// Strictly monotonic DOMAK-partitioned template coverage fallback (`< 75%` retained globular
-/// atoms on a single autonomous `SV >= 50.0` DOMAK domain, `>= 20` retained and `>= 15` missing),
-/// invoked strictly when Phase 0B `PVDOM23` canonical length bounds are absent.
-#[must_use]
-pub(crate) fn evaluate_template_domain_coverage_fallback(
-    input: &Domak3dInput<'_>,
+fn find_worst_domain_coverage_fallback(
+    dom_atoms: &[TemplateGlobularAtom],
+    partition: &DomakPartition,
 ) -> DomainCompleteness {
-    let CollectedTemplateGlobularAtoms {
-        atoms: dom_atoms,
-        retained_count,
-        missing_count,
-        ..
-    } = collect_template_globular_atoms(input);
-    let total_glob = retained_count + missing_count;
-    if total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
-        || retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
-    {
-        return DomainCompleteness::NotApplicable;
-    }
-    if missing_count < MIN_COMPLETENESS_MISSING_ATOMS || dom_atoms.is_empty() {
-        return DomainCompleteness::Complete;
-    }
-    let partition = partition_template_globular_atoms(&dom_atoms);
     let mut worst: Option<(u16, u16)> = None;
     for dom_id in 0..partition.domain_count {
         let membership = DomainMembership {
@@ -694,7 +668,7 @@ pub(crate) fn evaluate_template_domain_coverage_fallback(
         if let Some(DomainCompleteness::TruncatedTemplateFallback {
             retained_aa,
             domain_aa,
-        }) = evaluate_single_domain_coverage_fallback(&dom_atoms, membership)
+        }) = evaluate_single_domain_coverage_fallback(dom_atoms, membership)
         {
             let replace = match worst {
                 None => true,
@@ -721,24 +695,100 @@ pub(crate) fn evaluate_template_domain_coverage_fallback(
     }
 }
 
-/// Evaluates [`evaluate_template_domain_coverage_fallback`] on a resolved [`PrecomputedCluster3d`].
+/// Single-pass DOMAK-partitioned template completeness evaluator (`INV-LANE2-3`): runs prescan,
+/// DSSP lookup, $8.0\text{ \AA}$ $C_\alpha$ AABB contacts, and DOMAK (`SV >= 50.0`) partitioning
+/// at most **once** per template, evaluating high-identity (`>= 85%`) interior DSSP SSE deletion
+/// first and falling through to the monotonic `< 75%` coverage fallback on the same partition
+/// when `run_coverage_fallback` is `true`.
 #[must_use]
-pub(crate) fn evaluate_construct_template_domain_coverage_fallback(
+pub(crate) fn evaluate_template_completeness(
+    input: &Domak3dInput<'_>,
+    precomputed_dssp: Option<&DsspAssignment>,
+    run_coverage_fallback: bool,
+) -> DomainCompleteness {
+    let n_atoms = input.atoms.len();
+    if n_atoms < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS || input.construct_len == 0 {
+        return DomainCompleteness::NotApplicable;
+    }
+    let exp_z = input.quality.exp_bfactor_z_scores(n_atoms);
+    let canon_gaps = canonicalize_polymer_gap_runs(input.gap_runs, n_atoms);
+    let gaps = canon_gaps.as_ref();
+
+    // Zero-contact O(N_atoms) fast pre-scan (`INV-W4A-5`).
+    let scan = prescan_template_globular_atoms(input, exp_z.as_deref(), gaps);
+    let total_glob = scan.retained_count + scan.missing_count;
+    if total_glob < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS
+        || scan.retained_count < MIN_COMPLETENESS_RETAINED_ATOMS
+    {
+        return DomainCompleteness::NotApplicable;
+    }
+    let needs_fallback_partition =
+        run_coverage_fallback && scan.missing_count >= MIN_COMPLETENESS_MISSING_ATOMS;
+    if !scan.has_candidate_internal_core_del && !needs_fallback_partition {
+        return if run_coverage_fallback {
+            DomainCompleteness::Complete
+        } else {
+            DomainCompleteness::NotApplicable
+        };
+    }
+
+    let dom_atoms = collect_template_globular_atoms(
+        input,
+        exp_z.as_deref(),
+        gaps,
+        total_glob,
+        precomputed_dssp,
+    );
+    if dom_atoms.is_empty() {
+        return if run_coverage_fallback {
+            DomainCompleteness::Complete
+        } else {
+            DomainCompleteness::NotApplicable
+        };
+    }
+    let partition = partition_template_globular_atoms(&dom_atoms);
+    if scan.is_high_identity_template
+        && scan.missing_count >= INTERNAL_CORE_DEL_MIN_MISSING_ATOMS
+        && let Some(sse_del) = find_best_interior_dssp_sse_deletion(&dom_atoms, &partition)
+    {
+        return sse_del;
+    }
+    if !run_coverage_fallback {
+        return DomainCompleteness::NotApplicable;
+    }
+    if scan.missing_count < MIN_COMPLETENESS_MISSING_ATOMS {
+        return DomainCompleteness::Complete;
+    }
+    find_worst_domain_coverage_fallback(&dom_atoms, &partition)
+}
+
+/// Evaluates [`evaluate_template_completeness`] on a resolved [`PrecomputedCluster3d`], reusing
+/// its lazily cached [`DsspAssignment`].
+#[must_use]
+pub(crate) fn evaluate_construct_template_completeness(
     p3d_ctx: &PrecomputedCluster3d,
     proj: &AtomConstructProjection,
     construct_residues: &[Residue],
+    run_coverage_fallback: bool,
 ) -> DomainCompleteness {
-    let active_res = p3d_ctx.active_3d_residues();
-    let residues = (active_res.len() == p3d_ctx.atoms0.len()).then_some(active_res);
-    evaluate_template_domain_coverage_fallback(&Domak3dInput {
-        atoms: &p3d_ctx.atoms0,
-        residues,
-        quality: p3d_ctx.quality_track(),
-        gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-        atom_to_construct: &proj.atom_to_construct,
-        construct_len: construct_residues.len(),
-        construct_residues: Some(construct_residues),
-    })
+    let input = Domak3dInput::from_precomputed(
+        p3d_ctx,
+        proj,
+        construct_residues.len(),
+        Some(construct_residues),
+    );
+    evaluate_template_completeness(&input, Some(p3d_ctx.dssp()), run_coverage_fallback)
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) fn detect_interior_dssp_sse_deletion(
+    input: &Domak3dInput<'_>,
+) -> Option<DomainCompleteness> {
+    match evaluate_template_completeness(input, None, false) {
+        dc @ DomainCompleteness::InteriorSseDeletion { .. } => Some(dc),
+        _ => None,
+    }
 }
 
 fn prescan_crop_globular_drop(
@@ -818,6 +868,7 @@ fn count_severed_intra_domain_contacts(
 pub(crate) fn template_crop_induces_domain_truncation(
     base_input: &Domak3dInput<'_>,
     cropped_atom_to_construct: &[Option<ConstructPos0>],
+    precomputed_dssp: Option<&DsspAssignment>,
 ) -> bool {
     let n_atoms = base_input.atoms.len();
     if n_atoms < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS || base_input.construct_len == 0 {
@@ -831,53 +882,35 @@ pub(crate) fn template_crop_induces_domain_truncation(
     };
     let canon_gaps = canonicalize_polymer_gap_runs(base_input.gap_runs, n_atoms);
     let gaps = canon_gaps.as_ref();
-    let dssp =
-        compute_dssp_secondary_structure_with_gaps(base_input.atoms, base_input.residues, gaps);
     let mut dom_atoms = Vec::with_capacity(total_glob);
     let mut base_retained_flags = Vec::with_capacity(total_glob);
     let mut crop_retained_flags = Vec::with_capacity(total_glob);
-    let mut gap_cursor = 0usize;
-    let mut cum_gap = 0u32;
-    for (a_idx, atom) in base_input.atoms.iter().enumerate() {
-        let (polymer_pos1, preceded_by_gap) =
-            advance_polymer_pos1(gaps, &mut gap_cursor, &mut cum_gap, a_idx);
-        if !atom.ca.iter().all(|c| c.is_finite())
-            || !base_input
-                .quality
-                .is_globular_structured_at(exp_z.as_deref(), a_idx)
-        {
-            continue;
-        }
-        let Some(tpos1) = ConstructPos1::try_from_usize(a_idx + 1) else {
-            continue;
+    collect_globular_atoms_core(base_input, exp_z.as_deref(), gaps, precomputed_dssp, |v| {
+        let Some(tpos1) = ConstructPos1::try_from_usize(v.a_idx + 1) else {
+            return;
         };
         let base_c0 = base_input
             .atom_to_construct
-            .get(a_idx)
+            .get(v.a_idx)
             .copied()
             .flatten()
             .filter(|c0| c0.as_usize() < base_input.construct_len);
         let crop_c0 = cropped_atom_to_construct
-            .get(a_idx)
+            .get(v.a_idx)
             .copied()
             .flatten()
             .filter(|c0| c0.as_usize() < base_input.construct_len);
-        let ss = dssp
-            .states
-            .get(a_idx)
-            .copied()
-            .unwrap_or(SecondaryStructure::Loop);
         dom_atoms.push(TemplateGlobularAtom {
-            ca: atom.ca,
+            ca: v.ca,
             template_pos1: tpos1,
-            polymer_pos1,
-            ss,
+            polymer_pos1: v.polymer_pos1,
+            ss: v.ss,
             construct_pos0: crop_c0,
-            preceded_by_gap,
+            preceded_by_gap: v.preceded_by_gap,
         });
         base_retained_flags.push(base_c0.is_some());
         crop_retained_flags.push(crop_c0.is_some());
-    }
+    });
 
     let (partition, contact_pairs) = partition_template_globular_atoms_with_contacts(&dom_atoms);
     let dom_count = usize::from(partition.domain_count);
@@ -910,63 +943,48 @@ pub(crate) fn template_crop_induces_domain_truncation(
     })
 }
 
-fn collect_mapped_globular_atoms(input: &Domak3dInput<'_>) -> Vec<MappedGlobularAtom> {
-    let atoms: &[BackboneResidueAtoms] = input.atoms;
+fn collect_mapped_globular_atoms(
+    input: &Domak3dInput<'_>,
+    precomputed_dssp: Option<&DsspAssignment>,
+) -> Vec<MappedGlobularAtom> {
     let construct_len = input.construct_len;
-    let n_atoms = atoms.len();
+    let n_atoms = input.atoms.len();
     if n_atoms < MIN_DOMAK_MAPPED_ATOMS || construct_len < MIN_DOMAK_MAPPED_ATOMS {
         return Vec::new();
     }
-    let quality = input.quality;
-    let exp_z = quality.exp_bfactor_z_scores(n_atoms);
+    let exp_z = input.quality.exp_bfactor_z_scores(n_atoms);
     let canon_gaps = canonicalize_polymer_gap_runs(input.gap_runs, n_atoms);
     let gaps = canon_gaps.as_ref();
-    let dssp = compute_dssp_secondary_structure_with_gaps(atoms, input.residues, gaps);
-
     let mut out = Vec::with_capacity(n_atoms);
     let mut prev_c1 = 0u16;
-    let mut gap_cursor = 0usize;
-    let mut cum_gap = 0u32;
-    for (a_idx, atom) in atoms.iter().enumerate() {
-        let (polymer_pos1, preceded_by_gap) =
-            advance_polymer_pos1(gaps, &mut gap_cursor, &mut cum_gap, a_idx);
-        if !atom.ca.iter().all(|c| c.is_finite())
-            || !quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
-        {
-            continue;
-        }
+    collect_globular_atoms_core(input, exp_z.as_deref(), gaps, precomputed_dssp, |v| {
         let Some(c0) = input
             .atom_to_construct
-            .get(a_idx)
+            .get(v.a_idx)
             .copied()
             .flatten()
             .map(ConstructPos0::as_usize)
         else {
-            continue;
+            return;
         };
         if c0 >= construct_len {
-            continue;
+            return;
         }
         let Some(c1) = u16::try_from(c0 + 1).ok().and_then(ConstructPos1::new) else {
-            continue;
+            return;
         };
         if c1.get() <= prev_c1 {
-            continue;
+            return;
         }
         prev_c1 = c1.get();
-        let ss = dssp
-            .states
-            .get(a_idx)
-            .copied()
-            .unwrap_or(SecondaryStructure::Loop);
         out.push(MappedGlobularAtom {
-            ca: atom.ca,
+            ca: v.ca,
             construct_pos1: c1,
-            polymer_pos1,
-            ss,
-            preceded_by_gap,
+            polymer_pos1: v.polymer_pos1,
+            ss: v.ss,
+            preceded_by_gap: v.preceded_by_gap,
         });
-    }
+    });
     out
 }
 
@@ -2158,5 +2176,93 @@ mod tests {
             count_severed_intra_domain_contacts(&part, &contacts, &base_ret, &crop_ret);
         assert_eq!(severed_bisect, vec![24]);
         assert!(severed_bisect[0] >= MIN_DOMAK_DISCONT_STITCH_CONTACTS);
+    }
+
+    #[test]
+    fn test_lane2_single_pass_evaluate_template_completeness_precedence() {
+        let n = 100usize;
+        let residues = vec![Residue::A; n];
+        let mut atoms = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = ((i % 4) as f32) * 4.2;
+            let y = (((i / 4) % 5) as f32) * 4.2;
+            let z = ((i / 20) as f32) * 4.2;
+            atoms.push(BackboneResidueAtoms {
+                n: [x - 1.0, y, z],
+                ca: [x, y, z],
+                c: [x + 1.0, y, z],
+                o: [x + 1.0, y + 1.0, z],
+                cb: [x, y - 1.4, z],
+            });
+        }
+        let plddts = vec![92u8; n];
+        let dssp_all_helix = DsspAssignment {
+            states: vec![SecondaryStructure::Helix; n],
+            helix_pct: 100.0,
+            sheet_pct: 0.0,
+            coil_pct: 0.0,
+        };
+
+        // Case 1: Interior 30-aa excised helical run (35..65) triggers BOTH InteriorSseDeletion
+        // and <75% coverage (70/100); single-pass evaluator MUST return InteriorSseDeletion
+        // regardless of `run_coverage_fallback`.
+        let mut map_interior: Vec<Option<ConstructPos0>> = Vec::with_capacity(n);
+        let mut q = 0usize;
+        for i in 0..n {
+            if (35..65).contains(&i) {
+                map_interior.push(None);
+            } else {
+                map_interior.push(ConstructPos0::try_from_usize(q));
+                q += 1;
+            }
+        }
+        let q_res_interior = vec![Residue::A; q];
+        let inp_interior = Domak3dInput {
+            atoms: &atoms,
+            residues: Some(&residues),
+            quality: PerResidue3dQuality::PredictedPlddt(&plddts),
+            gap_runs: &[],
+            atom_to_construct: &map_interior,
+            construct_len: q,
+            construct_residues: Some(&q_res_interior),
+        };
+        for run_fb in [false, true] {
+            assert_eq!(
+                evaluate_template_completeness(&inp_interior, Some(&dssp_all_helix), run_fb),
+                DomainCompleteness::InteriorSseDeletion {
+                    deleted_ss_aa: 30,
+                    deleted_run_aa: 30,
+                },
+                "InteriorSseDeletion must take precedence over TruncatedTemplateFallback (run_fb={run_fb})"
+            );
+        }
+
+        // Case 2: Terminal 40-aa truncation (only 0..60 retained) has no interior deletion:
+        // returns NotApplicable when run_coverage_fallback=false, TruncatedTemplateFallback when true.
+        let mut map_term: Vec<Option<ConstructPos0>> = vec![None; n];
+        for (i, slot) in map_term.iter_mut().take(60).enumerate() {
+            *slot = ConstructPos0::try_from_usize(i);
+        }
+        let q_res_term = vec![Residue::A; 60];
+        let inp_term = Domak3dInput {
+            atoms: &atoms,
+            residues: Some(&residues),
+            quality: PerResidue3dQuality::PredictedPlddt(&plddts),
+            gap_runs: &[],
+            atom_to_construct: &map_term,
+            construct_len: 60,
+            construct_residues: Some(&q_res_term),
+        };
+        assert_eq!(
+            evaluate_template_completeness(&inp_term, Some(&dssp_all_helix), false),
+            DomainCompleteness::NotApplicable
+        );
+        assert_eq!(
+            evaluate_template_completeness(&inp_term, Some(&dssp_all_helix), true),
+            DomainCompleteness::TruncatedTemplateFallback {
+                retained_aa: 60,
+                domain_aa: 100,
+            }
+        );
     }
 }

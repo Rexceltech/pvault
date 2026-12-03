@@ -760,17 +760,26 @@ pub(crate) struct ChainStructuralModel {
 }
 
 impl ChainStructuralModel {
+    /// Selects the highest-mapped constituent domain template from `domains`
+    /// (`INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
+    #[must_use]
+    pub(crate) fn select_primary_domain_template(
+        domains: &[ProjectedDomain3d],
+    ) -> Option<Arc<PrecomputedCluster3d>> {
+        domains
+            .iter()
+            .max_by_key(|d| d.mapped_residue_count())
+            .map(|d| Arc::clone(&d.template))
+    }
+
     /// Returns the authoritative primary 3D template owned by this structural model
     /// (`primary_template`, falling back to the highest-mapped constituent domain template on
     /// composite chains, `INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
     #[must_use]
     pub(crate) fn primary_template(&self) -> Option<Arc<PrecomputedCluster3d>> {
-        self.primary_template.clone().or_else(|| {
-            self.domains
-                .iter()
-                .max_by_key(|d| d.mapped_residue_count())
-                .map(|d| Arc::clone(&d.template))
-        })
+        self.primary_template
+            .clone()
+            .or_else(|| Self::select_primary_domain_template(&self.domains))
     }
 
     /// Returns `true` iff this model represents a multi-domain composite 3D projection (`>= 2`
@@ -797,6 +806,30 @@ impl ChainStructuralModel {
         None
     }
 
+    /// Computes `(has_full_cov_exp_pdb, has_full_cov_resolved_exp_pdb)` for a single resolved
+    /// template with `mapped` aligned residues over `construct_len` (`>= 70%` experimental PDB
+    /// coverage, with `resolution_angstroms.is_some()` tracked separately for NMR parity).
+    #[must_use]
+    pub(crate) fn compute_single_template_experimental_coverage_flags(
+        p3d: &PrecomputedCluster3d,
+        mapped: usize,
+        construct_len: usize,
+    ) -> (bool, bool) {
+        if construct_len == 0
+            || !p3d
+                .resolved_3d
+                .structure_source
+                .is_some_and(StructureSource::is_experimental)
+        {
+            return (false, false);
+        }
+        let full_cov = mapped.saturating_mul(10) >= construct_len.saturating_mul(7);
+        (
+            full_cov,
+            full_cov && p3d.resolved_3d.resolution_angstroms.is_some(),
+        )
+    }
+
     /// Computes `(has_full_cov_exp_pdb, has_full_cov_resolved_exp_pdb)` uniformly over a set of
     /// resolved [`ProjectedDomain3d`] domains for a construct of length `construct_len`.
     #[must_use]
@@ -809,17 +842,11 @@ impl ChainStructuralModel {
         }
         if domains.len() == 1 {
             let d = &domains[0];
-            let is_exp = d
-                .template
-                .resolved_3d
-                .structure_source
-                .is_some_and(StructureSource::is_experimental);
-            if !is_exp {
-                return (false, false);
-            }
-            let mapped = d.mapped_residue_count();
-            let full_cov = mapped.saturating_mul(10) >= construct_len.saturating_mul(7);
-            return (full_cov, full_cov && d.has_experimental_resolution());
+            return Self::compute_single_template_experimental_coverage_flags(
+                &d.template,
+                d.mapped_residue_count(),
+                construct_len,
+            );
         }
         let all_exp_half = domains
             .iter()
@@ -1085,17 +1112,6 @@ pub(crate) type AdmittedWindowMatch = (
 );
 
 #[inline]
-fn is_poly_unknown_template(p3d: &PrecomputedCluster3d) -> bool {
-    let active = p3d.active_3d_residues();
-    let n = active.len().min(p3d.atoms0.len());
-    if n == 0 {
-        return true;
-    }
-    let x_count = active[..n].iter().filter(|&&r| r == Residue::X).count();
-    x_count.saturating_mul(5) > n
-}
-
-#[inline]
 fn is_same_p3d_template(a: &Arc<PrecomputedCluster3d>, b: &Arc<PrecomputedCluster3d>) -> bool {
     Arc::ptr_eq(a, b)
         || (a.resolved_3d.primary_accession.is_some()
@@ -1104,30 +1120,33 @@ fn is_same_p3d_template(a: &Arc<PrecomputedCluster3d>, b: &Arc<PrecomputedCluste
             && a.atoms0.len() == b.atoms0.len())
 }
 
-fn validate_window_fallback_afdb_disorder(
-    track: &AfdbDisorderTrack,
+/// Validates and projects a candidate predicted `PredictedPlddt` template onto `win_slice` as an
+/// [`AfdbDisorderTrack`], rejecting unmodeled/poly-ALA (`INV-W4C-POLYALA-ENTROPY-4`),
+/// experimental, or unannotated models and enforcing `meets_afdb_disorder_gate`.
+fn try_as_window_afdb_disorder_track(
+    p3d: Arc<PrecomputedCluster3d>,
+    existing_proj: Option<AtomConstructProjection>,
     win_slice: &[Residue],
 ) -> Option<AfdbDisorderTrack> {
-    let afdb = track.p3d.as_ref();
-    if is_poly_unknown_template(afdb)
-        || afdb
+    let p3d_ref = p3d.as_ref();
+    if crate::chain_eval::frames::is_unmodeled_or_low_complexity_p3d_template(p3d_ref)
+        || p3d_ref
             .resolved_3d
             .structure_source
             .is_some_and(StructureSource::is_experimental)
         || !matches!(
-            afdb.quality_track(),
+            p3d_ref.quality_track(),
             pvault_3d::PerResidue3dQuality::PredictedPlddt(_)
         )
     {
         return None;
     }
-    let proj = AtomConstructProjection::<Construct>::build(afdb, win_slice);
-    let cov = proj.projected_identity_and_coverage(afdb.active_3d_residues(), win_slice, 0);
+    let projection = existing_proj
+        .unwrap_or_else(|| AtomConstructProjection::<Construct>::build(p3d_ref, win_slice));
+    let cov =
+        projection.projected_identity_and_coverage(p3d_ref.active_3d_residues(), win_slice, 0);
     cov.meets_afdb_disorder_gate(win_slice.len())
-        .then(|| AfdbDisorderTrack {
-            p3d: Arc::clone(&track.p3d),
-            projection: proj,
-        })
+        .then_some(AfdbDisorderTrack { p3d, projection })
 }
 
 #[derive(Copy, Clone)]
@@ -1432,36 +1451,6 @@ fn needs_composite_p1d_fallback(admitted: Option<&AdmittedWindowMatch>) -> bool 
     }
 }
 
-fn promote_cluster_afdb_disorder_track(
-    cluster: AdmittedWindowMatch,
-    win_slice: &[Residue],
-) -> Option<AfdbDisorderTrack> {
-    if let Some(afdb) = cluster.1 {
-        return Some(afdb);
-    }
-    let p3d = cluster.0.as_ref();
-    if crate::chain_eval::frames::is_unmodeled_or_low_complexity_p3d_template(p3d)
-        || p3d
-            .resolved_3d
-            .structure_source
-            .is_some_and(StructureSource::is_experimental)
-        || !matches!(
-            p3d.quality_track(),
-            pvault_3d::PerResidue3dQuality::PredictedPlddt(_)
-        )
-    {
-        return None;
-    }
-    let cov = cluster
-        .2
-        .projected_identity_and_coverage(p3d.active_3d_residues(), win_slice, 0);
-    cov.meets_afdb_disorder_gate(win_slice.len())
-        .then_some(AfdbDisorderTrack {
-            p3d: cluster.0,
-            projection: cluster.2,
-        })
-}
-
 fn select_better_window_match(
     cluster: Option<AdmittedWindowMatch>,
     p1d: Option<AdmittedWindowMatch>,
@@ -1481,7 +1470,9 @@ fn select_better_window_match(
                         .structure_source
                         .is_some_and(StructureSource::is_experimental)
                 {
-                    p.1 = promote_cluster_afdb_disorder_track(c, win_slice);
+                    p.1 = c
+                        .1
+                        .or_else(|| try_as_window_afdb_disorder_track(c.0, Some(c.2), win_slice));
                 }
                 Some(p)
             } else {
@@ -1560,15 +1551,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         if admitted_match.is_none()
             && let Some(primary) = spine.pre_resolved_3d.as_ref()
-            && !is_poly_unknown_template(primary)
+            && !crate::chain_eval::frames::is_unmodeled_or_low_complexity_p3d_template(primary)
             && let Some((proj, provenance_segments)) =
                 evaluate_window_template_admission(primary, win_slice, residue_map)
         {
-            let afdb_disorder_track = spine
-                .core
-                .afdb_disorder_track
-                .as_ref()
-                .and_then(|t| validate_window_fallback_afdb_disorder(t, win_slice));
+            let afdb_disorder_track = spine.core.afdb_disorder_track.as_ref().and_then(|t| {
+                try_as_window_afdb_disorder_track(Arc::clone(&t.p3d), None, win_slice)
+            });
             admitted_match = Some((
                 Arc::clone(primary),
                 afdb_disorder_track,

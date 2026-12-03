@@ -1406,6 +1406,7 @@ struct HoloValidationFilter<'a> {
     biotin_pdom_corroborated: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn validate_holo_chain_cofactors(
     holo_ctx: &PrecomputedCluster3d,
     construct_residues: &[Residue],

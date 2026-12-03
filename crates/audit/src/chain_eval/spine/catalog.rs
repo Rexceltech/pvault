@@ -9,7 +9,7 @@ use super::{FreshChainSpineBuildSpec, ResolvedSpineTemplatesAndSp};
 use crate::ExactMemberAnchor;
 use crate::chain_eval::frames::{
     PreparedChainState, ResolvedChainTemplateEntry, ResolvedTemplateCatalog,
-    TemplateCatalogBuildInput, clone_dual_track, is_low_complexity_sequence,
+    TemplateCatalogBuildInput, is_low_complexity_sequence,
     is_unmodeled_or_low_complexity_p3d_chain_packed, is_unmodeled_or_low_complexity_p3d_template,
 };
 use crate::dto::ConstructNoveltyStatus;
@@ -547,7 +547,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }
                 for &m in sub_members.iter().skip(1) {
                     entries[m] = Some(ResolvedChainTemplateEntry {
-                        dual_track: clone_dual_track(&rep_entry.dual_track),
+                        dual_track: rep_entry.dual_track.clone(),
                         primary_exp_cid: rep_entry.primary_exp_cid,
                         experimental_cids: rep_entry.experimental_cids.clone(),
                     });

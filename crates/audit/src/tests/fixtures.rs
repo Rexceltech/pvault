@@ -351,9 +351,9 @@ pub(crate) fn build_synthetic_precomputed_3d(
             .expect("valid cartesian frame");
     frame0.quality_q = vec![88u8; chain_residues.len()];
     let states_3di = Some(pvault_3d::state3di::extract_3di_sequence(&atoms0));
-    pvault_query::service::discovery::PrecomputedCluster3d {
-        rep_residues: chain_residues.to_vec(),
-        resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+    pvault_query::service::discovery::PrecomputedCluster3d::new(
+        chain_residues.to_vec(),
+        pvault_storage::p3d::ResolvedSequenceEnsemble3D {
             source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
                 chain_id: pvault_core::types::P3dChainId::new(0).expect("valid P3dChainId"),
             },
@@ -380,7 +380,7 @@ pub(crate) fn build_synthetic_precomputed_3d(
             cofactor_contact_positions: Vec::new(),
         },
         atoms0,
-    }
+    )
 }
 
 pub(super) fn dag1_human_residues() -> Vec<Residue> {
@@ -2036,5 +2036,544 @@ impl<'a> TestDiagFixtureSpec<'a> {
         let chain = self.chain;
         let raw = self.emit_raw();
         flatten_check_emissions(&raw, std::slice::from_ref(chain))
+    }
+}
+
+// ============================================================================
+// Relocated 3D Surface & Rescue Unit-Test Harnesses (from `rescue.rs` & `surface_and_rescue.rs`)
+// ============================================================================
+
+pub(crate) fn clone_p3d_for_test(
+    p: &pvault_query::service::discovery::PrecomputedCluster3d,
+) -> std::sync::Arc<pvault_query::service::discovery::PrecomputedCluster3d> {
+    std::sync::Arc::new(pvault_query::service::discovery::PrecomputedCluster3d::new(
+        p.rep_residues.clone(),
+        p.resolved_3d.clone(),
+        p.atoms0.clone(),
+    ))
+}
+
+#[derive(Default)]
+pub(crate) struct Chain3dSurfaceAndContacts {
+    pub(crate) surface_audit: Option<crate::dto::ChainSurfaceAuditDto>,
+    pub(crate) domain_completeness: crate::chain_eval::DomainCompleteness,
+    pub(crate) raw_non_titratable_cys_masked: u16,
+    pub(crate) cached_active_hse: Option<Vec<pvault_3d::ResidueSpatialHotspot>>,
+    pub(crate) construct_topo_mask: pvault_core::types::FrameMask<pvault_core::types::Construct>,
+    pub(crate) atom_topo_mask: pvault_core::types::FrameMask<pvault_core::types::ModelAtom>,
+    pub(crate) projection: Option<crate::projection::AtomConstructProjection>,
+}
+
+pub(crate) struct RescueEval3dContext<'a> {
+    pub(crate) precomputed_3d: Option<&'a pvault_query::service::discovery::PrecomputedCluster3d>,
+    pub(crate) cached_active_hse: Option<&'a [pvault_3d::ResidueSpatialHotspot]>,
+    pub(crate) projection: Option<&'a crate::projection::AtomConstructProjection>,
+    pub(crate) quaternary_interface_mask:
+        Option<pvault_core::types::FrameMaskRef<'a, pvault_core::types::Construct>>,
+    pub(crate) cofactor_pocket_mask:
+        Option<pvault_core::types::FrameMaskRef<'a, pvault_core::types::Construct>>,
+    pub(crate) construct_topology_exclude_mask:
+        Option<pvault_core::types::FrameMaskRef<'a, pvault_core::types::Construct>>,
+    pub(crate) atom_topology_exclude_mask:
+        Option<pvault_core::types::FrameMaskRef<'a, pvault_core::types::ModelAtom>>,
+    pub(crate) metal_coordinated_construct_positions: Option<&'a [ConstructPos1]>,
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
+    pub(crate) raw_non_titratable_cys_masked: u16,
+    pub(crate) antibody_ig_v: bool,
+    pub(crate) topology_class: crate::chain_eval::ChainTopologyClass,
+    pub(crate) active_vault_name: Option<&'a str>,
+    pub(crate) mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
+}
+
+pub(crate) struct StandaloneRescueInput<'a> {
+    pub(crate) construct_residues: &'a [Residue],
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
+    pub(crate) antibody_ig_v: bool,
+    pub(crate) topology_class: crate::chain_eval::ChainTopologyClass,
+    pub(crate) precomputed_3d: Option<&'a pvault_query::service::discovery::PrecomputedCluster3d>,
+    pub(crate) surf_ctx: &'a Chain3dSurfaceAndContacts,
+    pub(crate) quaternary_interface_mask: &'a [bool],
+    pub(crate) cofactor_pocket_mask: &'a [bool],
+    pub(crate) mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
+}
+
+struct TestRescueSurfaceInputs<'a> {
+    per_res_hse: Vec<pvault_3d::ResidueSpatialHotspot>,
+    proj: crate::projection::AtomConstructProjection,
+    construct_topo: pvault_core::types::FrameMaskRef<'a, pvault_core::types::Construct>,
+    atom_topo: pvault_core::types::FrameMask<pvault_core::types::ModelAtom>,
+    metal_pos: &'a [ConstructPos1],
+    masked_cys: u16,
+}
+
+fn resolve_test_rescue_surface_inputs<'a>(
+    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    ctx_3d: &'a RescueEval3dContext<'a>,
+    fallback_surf: Option<&'a Chain3dSurfaceAndContacts>,
+) -> TestRescueSurfaceInputs<'a> {
+    if let Some(fb) = fallback_surf {
+        TestRescueSurfaceInputs {
+            per_res_hse: fb.cached_active_hse.clone().unwrap_or_default(),
+            proj: fb.projection.clone().unwrap_or_else(|| {
+                crate::projection::AtomConstructProjection::build(p3d_ctx, construct_residues)
+            }),
+            construct_topo: fb.construct_topo_mask.as_ref(),
+            atom_topo: fb.atom_topo_mask.clone(),
+            metal_pos: fb
+                .surface_audit
+                .as_ref()
+                .map_or(&[][..], |s| s.metal_coordinated_residues.as_slice()),
+            masked_cys: fb.raw_non_titratable_cys_masked,
+        }
+    } else {
+        TestRescueSurfaceInputs {
+            per_res_hse: ctx_3d.cached_active_hse.unwrap_or(&[]).to_vec(),
+            proj: ctx_3d.projection.cloned().unwrap_or_else(|| {
+                crate::projection::AtomConstructProjection::build(p3d_ctx, construct_residues)
+            }),
+            construct_topo: ctx_3d
+                .construct_topology_exclude_mask
+                .unwrap_or(pvault_core::types::FrameMaskRef::new(&[])),
+            atom_topo: pvault_core::types::FrameMask::from_vec(
+                ctx_3d
+                    .atom_topology_exclude_mask
+                    .map_or(&[][..], pvault_core::types::FrameMaskRef::as_bool_slice)
+                    .to_vec(),
+            ),
+            metal_pos: ctx_3d.metal_coordinated_construct_positions.unwrap_or(&[]),
+            masked_cys: ctx_3d.raw_non_titratable_cys_masked,
+        }
+    }
+}
+
+fn build_test_single_domain_projected_3d(
+    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    construct_len: usize,
+    surf: TestRescueSurfaceInputs<'_>,
+    fallback_surf: Option<&Chain3dSurfaceAndContacts>,
+    fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
+) -> crate::structural_model::ProjectedDomain3d {
+    let topology = crate::structural_model::DomainTopologySpan::from_segments_0based(
+        &[(0, construct_len)],
+        construct_len,
+    )
+    .unwrap_or_else(|| {
+        crate::structural_model::DomainTopologySpan::Contiguous(
+            ConstructSpan1::from_raw_1based(1, 1).unwrap_or_else(|| unreachable!()),
+        )
+    });
+    crate::structural_model::ProjectedDomain3d {
+        topology,
+        residue_map: crate::structural_model::DomainResidueMap::identity(construct_len),
+        template: clone_p3d_for_test(p3d_ctx),
+        projection: surf.proj,
+        vetted_cofactor_contacts:
+            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
+        verified_cofactor_spans: Vec::new(),
+        propagated_metal_cys_construct_indices: Vec::new(),
+        provenance_segments: Vec::new(),
+        per_res_hse: surf.per_res_hse,
+        max_sap_8a: fallback_surf
+            .and_then(|fb| fb.surface_audit.as_ref())
+            .map_or(0.0, |s| s.max_sap_8a),
+        atom_topo_mask: surf.atom_topo,
+        fold_authority: fold_authority
+            .unwrap_or(crate::crop_3d::GlobularFoldAuthority::GlobularCompact),
+    }
+}
+
+fn evaluate_single_domain_rescue_for_test(
+    construct_slice: pvault_core::types::PolypeptideSlice<'_>,
+    evo: Option<(
+        &pvault_query::reader::CladeConservationProfile,
+        &pvault_query::reader::HoistedClusterEpistasisTable,
+    )>,
+    ctx_3d: &RescueEval3dContext<'_>,
+    caps: (usize, usize),
+    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+) -> (
+    pvault_query::service::ConstructRescueReportDto,
+    Option<crate::rescue::ProssRescueAbstention>,
+    Option<crate::rescue::SerpRescueAbstention>,
+) {
+    use crate::chain_eval::RescueTrackOutcome;
+    use crate::rescue::{
+        ProssRescueAbstention, RescueEligibility, SerpRescueAbstention, UnifiedRescueCtx,
+        evaluate_unified_domains_rescue_tracks, no_3d_rescue_report, rescue_outcomes_to_report_dto,
+    };
+    use crate::structural_model::DomainEvoView;
+    use pvault_core::types::FrameMaskRef;
+
+    let Some(p3d_ctx) = ctx_3d.precomputed_3d else {
+        return (
+            no_3d_rescue_report(),
+            Some(ProssRescueAbstention::NoLinked3d),
+            Some(SerpRescueAbstention::NoLinked3d),
+        );
+    };
+    let construct_residues = construct_slice.residues();
+    let fallback_surf = (ctx_3d.cached_active_hse.is_none()
+        || ctx_3d.projection.is_none()
+        || ctx_3d.construct_topology_exclude_mask.is_none()
+        || ctx_3d.atom_topology_exclude_mask.is_none())
+    .then(|| {
+        crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(p3d_ctx),
+            construct_slice,
+            ctx_3d.intent,
+            ctx_3d
+                .quaternary_interface_mask
+                .map_or(&[], FrameMaskRef::as_bool_slice),
+        )
+    });
+    let surf = resolve_test_rescue_surface_inputs(
+        p3d_ctx,
+        construct_residues,
+        ctx_3d,
+        fallback_surf.as_ref(),
+    );
+    let construct_topo = surf.construct_topo;
+    let metal_pos = surf.metal_pos;
+    let masked_cys = surf.masked_cys;
+    let domain = build_test_single_domain_projected_3d(
+        p3d_ctx,
+        construct_residues.len(),
+        surf,
+        fallback_surf.as_ref(),
+        ctx_3d.fold_authority,
+    );
+    let evo_view = evo.map(|(clade_profile, hoisted)| DomainEvoView {
+        clade_profile,
+        hoisted,
+        aligned_cols: None,
+    });
+    let evaluated = [(domain, evo_view)];
+    let rescue_eligibility = if ctx_3d.intent == ConstructCompartmentIntent::Membrane {
+        RescueEligibility::AbstainedMembraneIntent
+    } else {
+        RescueEligibility::Eligible
+    };
+    let (pross_out, serp_out, meta) = evaluate_unified_domains_rescue_tracks(
+        &UnifiedRescueCtx {
+            rescue_eligibility,
+            intent: ctx_3d.intent,
+            vault_name: ctx_3d.active_vault_name,
+            rescue_caps: caps,
+            antibody_ig_v: ctx_3d.antibody_ig_v,
+            topology_class: ctx_3d.topology_class,
+            construct_residues,
+            evaluated_domains: &evaluated,
+            quaternary_interface_mask: ctx_3d
+                .quaternary_interface_mask
+                .unwrap_or(FrameMaskRef::new(&[])),
+            merged_cofactor_pocket_mask: ctx_3d
+                .cofactor_pocket_mask
+                .unwrap_or(FrameMaskRef::new(&[])),
+            full_topo_mask: construct_topo,
+            merged_metal_positions: metal_pos,
+            raw_non_titratable_cys_masked: masked_cys,
+            mpnn_models: ctx_3d.mpnn_models,
+        },
+        mpnn_cache,
+    );
+    let pross_abs = match &pross_out {
+        RescueTrackOutcome::Skipped(a) => Some(*a),
+        _ => None,
+    };
+    let serp_abs = match &serp_out {
+        RescueTrackOutcome::Skipped(a) => Some(*a),
+        _ => None,
+    };
+    (
+        rescue_outcomes_to_report_dto(pross_out, serp_out, meta),
+        pross_abs,
+        serp_abs,
+    )
+}
+
+pub(crate) fn evaluate_standalone_3d_rescue_without_cluster(
+    construct_residues: &[Residue],
+    intent: ConstructCompartmentIntent,
+    precomputed_3d: Option<&pvault_query::service::discovery::PrecomputedCluster3d>,
+    surf_ctx: &Chain3dSurfaceAndContacts,
+    quaternary_interface_mask: &[bool],
+    cofactor_pocket_mask: &[bool],
+) -> pvault_query::service::ConstructRescueReportDto {
+    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+    evaluate_standalone_3d_rescue_without_cluster_with_abstention(
+        &StandaloneRescueInput {
+            construct_residues,
+            intent,
+            fold_authority: None,
+            antibody_ig_v: false,
+            topology_class: crate::chain_eval::ChainTopologyClass::Globular,
+            precomputed_3d,
+            surf_ctx,
+            quaternary_interface_mask,
+            cofactor_pocket_mask,
+            mpnn_models: None,
+        },
+        &mut mpnn_cache,
+    )
+    .0
+}
+
+pub(crate) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
+    inp: &StandaloneRescueInput<'_>,
+    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
+) -> (
+    pvault_query::service::ConstructRescueReportDto,
+    Option<crate::rescue::ProssRescueAbstention>,
+    Option<crate::rescue::SerpRescueAbstention>,
+) {
+    use crate::rescue::{ProssRescueAbstention, SerpRescueAbstention, no_3d_rescue_report};
+    use pvault_core::types::{FrameMaskRef, PolypeptideSlice};
+
+    let (Some(p3d_ctx), Some(hse_slice)) = (
+        inp.precomputed_3d,
+        inp.surf_ctx.cached_active_hse.as_deref(),
+    ) else {
+        return (
+            no_3d_rescue_report(),
+            Some(ProssRescueAbstention::NoLinked3d),
+            Some(SerpRescueAbstention::NoLinked3d),
+        );
+    };
+    evaluate_single_domain_rescue_for_test(
+        PolypeptideSlice::full_length(inp.construct_residues),
+        None,
+        &RescueEval3dContext {
+            precomputed_3d: Some(p3d_ctx),
+            cached_active_hse: Some(hse_slice),
+            projection: inp.surf_ctx.projection.as_ref(),
+            quaternary_interface_mask: Some(FrameMaskRef::new(inp.quaternary_interface_mask)),
+            cofactor_pocket_mask: Some(FrameMaskRef::new(inp.cofactor_pocket_mask)),
+            construct_topology_exclude_mask: Some(inp.surf_ctx.construct_topo_mask.as_ref()),
+            atom_topology_exclude_mask: Some(inp.surf_ctx.atom_topo_mask.as_ref()),
+            metal_coordinated_construct_positions: inp
+                .surf_ctx
+                .surface_audit
+                .as_ref()
+                .map(|s| s.metal_coordinated_residues.as_slice()),
+            intent: inp.intent,
+            fold_authority: inp.fold_authority,
+            raw_non_titratable_cys_masked: inp.surf_ctx.raw_non_titratable_cys_masked,
+            antibody_ig_v: inp.antibody_ig_v,
+            topology_class: inp.topology_class,
+            active_vault_name: None,
+            mpnn_models: inp.mpnn_models,
+        },
+        (8, 4),
+        mpnn_cache,
+    )
+}
+
+fn build_test_surface_eval_masks(
+    construct_slice: pvault_core::types::PolypeptideSlice<'_>,
+    intent: ConstructCompartmentIntent,
+    spine_core: &crate::surface_and_rescue::PrecomputedChainSpineCore,
+) -> (
+    Vec<bool>,
+    Vec<bool>,
+    Vec<bool>,
+    crate::surface_and_rescue::ChainSpanBounds,
+    bool,
+) {
+    let seq_len = construct_slice.residues().len();
+    let active_crop = &spine_core.soluble_core_crop;
+    let cleavage_opts = pvault_core::biophysics::CleavageEvalOptions {
+        sp_override: spine_core.sp_override,
+        ..pvault_core::biophysics::CleavageEvalOptions::default()
+    };
+    let cleavage = pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+        construct_slice,
+        intent,
+        cleavage_opts,
+    );
+    let topo_class = crate::rescue::classify_crop_tm_topology(
+        active_crop,
+        spine_core.membrane_slabs_3d.has_omp_beta_barrel_3d,
+    );
+    let has_sp = active_crop.signal_peptide_cleavage_pos.is_some();
+    let (full_topo_mask, full_dipole_mask) =
+        crate::surface_and_rescue::build_surface_and_dipole_masks_for_bounds(
+            active_crop,
+            seq_len,
+            intent,
+            topo_class,
+            crate::chain_eval::SurfaceEvalBounds::from_has_signal_peptide(has_sp),
+        );
+    let (full_sp_tm_mask, _) = active_crop.build_surface_and_dipole_exclusion_masks(seq_len);
+    let bounds = crate::surface_and_rescue::resolve_chain_span_bounds_from_stage1(
+        construct_slice,
+        &cleavage,
+        active_crop,
+        intent,
+        cleavage_opts,
+    );
+    (
+        full_topo_mask,
+        full_dipole_mask,
+        full_sp_tm_mask,
+        bounds,
+        has_sp,
+    )
+}
+
+impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
+    pub(crate) fn evaluate_construct_rescue_report_with_3d(
+        construct_slice: pvault_core::types::PolypeptideSlice<'_>,
+        clade_profile: &pvault_query::reader::CladeConservationProfile,
+        hoisted: &pvault_query::reader::HoistedClusterEpistasisTable,
+        ctx_3d: &RescueEval3dContext<'_>,
+        caps: (usize, usize),
+    ) -> pvault_query::service::ConstructRescueReportDto {
+        Self::evaluate_construct_rescue_report_with_3d_and_abstention(
+            construct_slice,
+            clade_profile,
+            hoisted,
+            ctx_3d,
+            caps,
+        )
+        .0
+    }
+
+    pub(crate) fn evaluate_construct_rescue_report_with_3d_and_abstention(
+        construct_slice: pvault_core::types::PolypeptideSlice<'_>,
+        clade_profile: &pvault_query::reader::CladeConservationProfile,
+        hoisted: &pvault_query::reader::HoistedClusterEpistasisTable,
+        ctx_3d: &RescueEval3dContext<'_>,
+        caps: (usize, usize),
+    ) -> (
+        pvault_query::service::ConstructRescueReportDto,
+        Option<crate::rescue::ProssRescueAbstention>,
+        Option<crate::rescue::SerpRescueAbstention>,
+    ) {
+        let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
+        evaluate_single_domain_rescue_for_test(
+            construct_slice,
+            Some((clade_profile, hoisted)),
+            ctx_3d,
+            caps,
+            &mut mpnn_cache,
+        )
+    }
+
+    pub(crate) fn compute_chain_3d_surface_and_contacts(
+        precomputed_3d: Option<&pvault_query::service::discovery::PrecomputedCluster3d>,
+        construct_slice: pvault_core::types::PolypeptideSlice<'_>,
+        intent: ConstructCompartmentIntent,
+        quaternary_interface_mask: &[bool],
+    ) -> Chain3dSurfaceAndContacts {
+        let Some(p3d_ctx) = precomputed_3d else {
+            return Chain3dSurfaceAndContacts::default();
+        };
+        let spine_core = crate::surface_and_rescue::PrecomputedChainSpineCore::build(
+            construct_slice,
+            Some(p3d_ctx),
+        );
+        Self::compute_chain_3d_surface_and_contacts_with_spine(
+            Some(p3d_ctx),
+            construct_slice,
+            intent,
+            &spine_core,
+            quaternary_interface_mask,
+        )
+    }
+
+    pub(crate) fn compute_chain_3d_surface_and_contacts_with_spine(
+        precomputed_3d: Option<&pvault_query::service::discovery::PrecomputedCluster3d>,
+        construct_slice: pvault_core::types::PolypeptideSlice<'_>,
+        intent: ConstructCompartmentIntent,
+        spine_core: &crate::surface_and_rescue::PrecomputedChainSpineCore,
+        quaternary_interface_mask: &[bool],
+    ) -> Chain3dSurfaceAndContacts {
+        use crate::chain_eval::{DomainCompleteness, PrecomputedChainSpine};
+        use crate::projection::AtomConstructProjection;
+        use crate::structural_model::{
+            AdmittedDomainTemplate, DomainResidueMap, DomainTopologySpan,
+        };
+        use crate::surface_and_rescue::{
+            Domain3dEvalAccumulators, PdomBoundsPresence, UnifiedWindowEvalShared,
+            evaluate_single_admitted_domain,
+        };
+        use pvault_core::types::FrameMask;
+        use std::sync::Arc;
+
+        let Some(p3d_ctx) = precomputed_3d else {
+            return Chain3dSurfaceAndContacts::default();
+        };
+        let construct_residues = construct_slice.residues();
+        let seq_len = construct_residues.len();
+        let proj = spine_core
+            .projection
+            .clone()
+            .unwrap_or_else(|| AtomConstructProjection::build(p3d_ctx, construct_residues));
+        if !proj.has_sufficient_surface_3d_coverage(p3d_ctx, construct_residues) {
+            return Chain3dSurfaceAndContacts::default();
+        }
+        let Some(topology) = DomainTopologySpan::from_segments_0based(&[(0, seq_len)], seq_len)
+        else {
+            return Chain3dSurfaceAndContacts::default();
+        };
+        let (full_topo_mask, full_dipole_mask, full_sp_tm_mask, bounds, has_sp) =
+            build_test_surface_eval_masks(construct_slice, intent, spine_core);
+        let active_crop = &spine_core.soluble_core_crop;
+        let p3d_arc = clone_p3d_for_test(p3d_ctx);
+        let mut spine = PrecomputedChainSpine::empty_short_circuit(seq_len);
+        spine.pre_resolved_3d = Some(Arc::clone(&p3d_arc));
+        spine.core = spine_core.clone();
+        spine.quaternary_interface_mask = FrameMask::from_vec(quaternary_interface_mask.to_vec());
+        let shared = UnifiedWindowEvalShared {
+            construct_residues,
+            spine: &spine,
+            full_topo_mask: &full_topo_mask,
+            full_dipole_mask: &full_dipole_mask,
+            full_sp_tm_mask: &full_sp_tm_mask,
+            labeled_domains: &[],
+            pdom_bounds: PdomBoundsPresence::Absent,
+            is_composite_windows: false,
+            bounds,
+            intent,
+            has_signal_peptide: has_sp,
+            collect_raw_tail: active_crop.crop_applied
+                && intent != ConstructCompartmentIntent::Membrane
+                && !active_crop.has_any_transmembrane_span(),
+            single_track_fold_authority: None,
+        };
+        let dom = AdmittedDomainTemplate {
+            topology,
+            residue_map: DomainResidueMap::identity(seq_len),
+            p3d: p3d_arc,
+            proj,
+            afdb_disorder_track: spine_core.afdb_disorder_track.clone(),
+            holo: None,
+            provenance_segments: Vec::new(),
+            evo: None,
+            surface_eligible: true,
+            from_primary_spine: true,
+        };
+        let mut acc = Domain3dEvalAccumulators::for_spine(
+            &spine,
+            false,
+            seq_len,
+            DomainCompleteness::NotApplicable,
+        );
+        let no_reader: Option<&pvault_storage::p3d::StructureVaultReader<LocalMmapStorage>> = None;
+        let step = evaluate_single_admitted_domain(no_reader, dom, &shared, &mut acc);
+        let surface_audit = std::mem::take(&mut acc.surf_acc)
+            .finalize_with_single_meta(step.single_meta.as_ref().map(|(a, c)| (a.as_ref(), *c)));
+        Chain3dSurfaceAndContacts {
+            surface_audit: Some(surface_audit),
+            domain_completeness: acc.domain_completeness,
+            raw_non_titratable_cys_masked: acc.raw_non_titratable_cys_masked,
+            cached_active_hse: Some(step.projected.per_res_hse),
+            construct_topo_mask: FrameMask::from_vec(full_topo_mask),
+            atom_topo_mask: step.projected.atom_topo_mask,
+            projection: Some(step.projected.projection),
+        }
     }
 }

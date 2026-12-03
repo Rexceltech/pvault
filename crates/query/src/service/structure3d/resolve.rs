@@ -1806,11 +1806,7 @@ impl<S: VaultStorage> VaultService<S> {
             .ok()?;
         let resolved_3d = Self::into_resolved_sequence_ensemble_3d(chain);
         let rep_residues = resolved_3d.chain_residues.clone();
-        Some(PrecomputedCluster3d {
-            rep_residues,
-            resolved_3d,
-            atoms0,
-        })
+        Some(PrecomputedCluster3d::new(rep_residues, resolved_3d, atoms0))
     }
 
     fn resolve_full_length_1d_fallback_for_p3d(&self, trimmed: &str) -> Option<Vec<Residue>> {

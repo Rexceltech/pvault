@@ -44,10 +44,9 @@ use crate::sibling_assembly::{
     SequenceEquivalencePartition, SiblingMatchContext, chains_belong_to_same_polymer_entity,
     sequences_share_homologous_entity,
 };
-use crate::surface_and_rescue::{
-    MIN_PROSS_MSA_NEFF, ProssRescueAbstention, RescueEval3dContext, SerpRescueAbstention,
-};
+use crate::surface_and_rescue::{MIN_PROSS_MSA_NEFF, ProssRescueAbstention, SerpRescueAbstention};
 use crate::terminal_arch::TerminalArchitecture;
+use crate::tests::fixtures::RescueEval3dContext;
 use crate::variants::synthesize_chain_variant_panel;
 use crate::{AuditSvc, VaultAuditExt};
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};

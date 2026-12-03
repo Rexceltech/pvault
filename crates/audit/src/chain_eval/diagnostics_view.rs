@@ -22,7 +22,7 @@ use crate::variants::{
     VariantProtectedCys, VariantSynthesisContext, synthesize_variant_panel_with_protected_cys,
 };
 use pvault_3d::PerResidue3dQuality;
-use pvault_3d::dssp::{DsspAssignment, compute_dssp_secondary_structure_with_gaps};
+use pvault_3d::dssp::DsspAssignment;
 use pvault_3d::math::dist_sq;
 use pvault_3d::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX};
 use pvault_3d::state3di::{CA_BLOCK_LEN, CaBlockAabb};
@@ -716,7 +716,8 @@ pub(crate) struct DsspChainBoundaryCtx<'a> {
     canon_gaps: Cow<'a, [PolymerGapRun]>,
     quality: PerResidue3dQuality<'a>,
     exp_z: Option<Vec<f32>>,
-    dssp_cache: Option<DsspAssignment>,
+    #[cfg(test)]
+    dssp_override: Option<DsspAssignment>,
 }
 
 pub(crate) struct DsspSliceBoundarySpec<'a> {
@@ -795,7 +796,8 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             canon_gaps,
             quality,
             exp_z,
-            dssp_cache: None,
+            #[cfg(test)]
+            dssp_override: None,
         })
     }
 
@@ -1336,17 +1338,13 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             return DsspTerminalCutEvidence::default();
         }
 
-        if self.dssp_cache.is_none() {
-            let active_res = self.p3d.active_3d_residues();
-            self.dssp_cache = Some(compute_dssp_secondary_structure_with_gaps(
-                &self.p3d.atoms0,
-                Some(active_res),
-                self.canon_gaps.as_ref(),
-            ));
-        }
-        let Some(dssp) = self.dssp_cache.as_ref() else {
-            return DsspTerminalCutEvidence::default();
-        };
+        #[cfg(test)]
+        let dssp = self
+            .dssp_override
+            .as_ref()
+            .unwrap_or_else(|| self.p3d.dssp());
+        #[cfg(not(test))]
+        let dssp = self.p3d.dssp();
         let core_atom_bounds = anchors
             .core_n_cargo0
             .zip(anchors.core_c_cargo0)
@@ -3644,11 +3642,7 @@ mod p1_5_excised_sse_and_chaperone_tests {
             bound_cofactors: Vec::new(),
             cofactor_contact_positions: Vec::new(),
         };
-        PrecomputedCluster3d {
-            rep_residues: residues,
-            resolved_3d: resolved,
-            atoms0,
-        }
+        PrecomputedCluster3d::new(residues, resolved, atoms0)
     }
 
     fn make_dssp(states: Vec<SecondaryStructure>) -> DsspAssignment {
@@ -3830,7 +3824,7 @@ mod p1_5_excised_sse_and_chaperone_tests {
             canon_gaps: Cow::Borrowed(&[]),
             quality: p3d.quality_track(),
             exp_z: None,
-            dssp_cache: None,
+            dssp_override: None,
         };
         assert_eq!(
             ctx.resolve_n_boundary_anchor(0),
@@ -3889,7 +3883,7 @@ mod p1_5_excised_sse_and_chaperone_tests {
             canon_gaps: Cow::Borrowed(&[]),
             quality: two_p3d.quality_track(),
             exp_z: None,
-            dssp_cache: None,
+            dssp_override: None,
         };
         assert!(
             !two_ctx.excised_flank_passes_siddiqui_barton_guard(
@@ -3925,7 +3919,7 @@ mod p1_5_excised_sse_and_chaperone_tests {
             canon_gaps: Cow::Borrowed(&[]),
             quality: p3d.quality_track(),
             exp_z: None,
-            dssp_cache: None,
+            dssp_override: None,
         };
         assert!(
             ctx.excised_flank_passes_siddiqui_barton_guard(
@@ -3997,7 +3991,7 @@ mod p1_5_excised_sse_and_chaperone_tests {
             canon_gaps: Cow::Borrowed(&[]),
             quality: p3d.quality_track(),
             exp_z: None,
-            dssp_cache: Some(make_dssp(states)),
+            dssp_override: Some(make_dssp(states)),
         };
         let spec = DsspSliceBoundarySpec {
             raw_slice: PolypeptideSlice::full_length(&cargo),

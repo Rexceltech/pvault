@@ -4534,13 +4534,11 @@ fn dual_track_reconciled_fold_authority_prevents_split_brain() {
         Some(GlobularFoldAuthority::NonGlobularExtended)
     );
     assert_eq!(
-        crate::crop_3d::classify_effective_3d_fold_authority(
-            spine.pre_resolved_3d.as_deref().expect("pdb"),
-            spine
-                .core
-                .afdb_disorder_track
-                .as_ref()
-                .map(|t| t.p3d.as_ref())
+        crate::crop_3d::classify_3d_fold_authority(
+            spine.core.afdb_disorder_track.as_ref().map_or_else(
+                || spine.pre_resolved_3d.as_deref().expect("pdb"),
+                |t| t.p3d.as_ref(),
+            )
         ),
         GlobularFoldAuthority::NonGlobularExtended,
     );

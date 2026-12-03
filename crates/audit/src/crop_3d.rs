@@ -26,7 +26,7 @@ use super::structural_model::{AdmittedDomainTemplate, DomainResidueMap};
 use pvault_3d::math::{dist_sq, sym3x3_eigenvalues_desc};
 use pvault_3d::{
     MembraneSlabClass, MembraneSlabInput, MembraneSlabResult, PerResidue3dQuality,
-    compute_long_range_ca_contact_mask, detect_membrane_slab,
+    detect_membrane_slab,
 };
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent, CoreAnchorKind,
@@ -660,6 +660,29 @@ impl<'a> DisorderTemplateTrack<'a> {
     }
 
     #[inline]
+    pub(crate) fn from_optional_afdb(
+        primary_p3d: &'a pvault_query::service::discovery::PrecomputedCluster3d,
+        primary_proj: &'a AtomConstructProjection,
+        afdb_track: Option<&'a crate::surface_and_rescue::AfdbDisorderTrack>,
+        vetted_cofactor_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts<'a>,
+    ) -> Self {
+        if let Some(afdb) = afdb_track {
+            Self {
+                disorder_p3d: afdb.p3d.as_ref(),
+                disorder_proj: &afdb.projection,
+                primary_for_reconcile: Some(PrimaryCofactorRef {
+                    p3d_ctx: primary_p3d,
+                    proj: primary_proj,
+                }),
+                vetted_cofactor_contacts,
+            }
+        } else {
+            Self::single_track(primary_p3d, primary_proj)
+                .with_vetted_cofactors(vetted_cofactor_contacts)
+        }
+    }
+
+    #[inline]
     pub(crate) const fn with_vetted_cofactors(
         mut self,
         vetted_cofactor_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts<'a>,
@@ -677,34 +700,31 @@ impl<'a> DisorderTemplateTrack<'a> {
     }
 }
 
-/// Hoisted per-chain 3D disorder & tertiary-packing precomputation bundle, computing
-/// `compute_experimental_bfactor_z_scores`, `compute_long_range_ca_contact_mask`, and
-/// reconciled [`GlobularFoldAuthority`] once per chain across refutation, anchor-masking,
-/// `Confirmed3d`, and `SERp` (`INV-3D-DUAL-TRACK-COFACTOR-PROJECTION-3`).
-struct Prepared3dDisorderContext {
-    exp_z: Option<Vec<f32>>,
-    lr_atom_mask: Vec<bool>,
+/// Zero-allocation borrowed view of per-template 3D disorder & tertiary-packing metrics backed by
+/// [`pvault_query::service::discovery::PrecomputedCluster3d::disorder_contacts`] (`INV-LANE2-1`).
+#[derive(Copy, Clone)]
+struct Prepared3dDisorderContext<'a> {
+    exp_z: Option<&'a [f32]>,
+    lr_atom_mask: &'a [bool],
     fold_authority: GlobularFoldAuthority,
 }
 
-impl Prepared3dDisorderContext {
-    fn build(p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d) -> Self {
-        let atoms0 = &p3d_ctx.atoms0;
-        let quality = p3d_ctx.quality_track();
-        let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
-        let exp_z = quality.exp_bfactor_z_scores(atoms0.len());
-        let lr_atom_mask = compute_long_range_ca_contact_mask(atoms0, gap_runs, quality, 12, 8.0);
-        let fold_authority =
-            classify_3d_globular_fold_authority(atoms0, quality, exp_z.as_deref(), &lr_atom_mask);
+impl<'a> Prepared3dDisorderContext<'a> {
+    fn build(p3d_ctx: &'a pvault_query::service::discovery::PrecomputedCluster3d) -> Self {
+        let contacts = p3d_ctx.disorder_contacts();
+        let exp_z = contacts.exp_z.as_deref();
+        let lr_atom_mask = contacts.lr_atom_mask.as_slice();
+        let fold_authority = classify_3d_globular_fold_authority(
+            &p3d_ctx.atoms0,
+            p3d_ctx.quality_track(),
+            exp_z,
+            lr_atom_mask,
+        );
         Self {
             exp_z,
             lr_atom_mask,
             fold_authority,
         }
-    }
-
-    fn build_reconciled(track: DisorderTemplateTrack<'_>) -> Self {
-        Self::build(track.disorder_p3d)
     }
 }
 
@@ -715,21 +735,6 @@ pub(crate) fn classify_3d_fold_authority(
     p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
 ) -> GlobularFoldAuthority {
     Prepared3dDisorderContext::build(p3d_ctx).fold_authority
-}
-
-/// Classifies the unified 3D tertiary packing authority when an experimental primary
-/// template coexists with a parallel AFDB disorder track (`INV-3D-DUAL-TRACK-DISORDER-2`).
-///
-/// Full-length monomeric AFDB models already restrict compactness evaluation to their
-/// `pLDDT >= 70` structured core, so AFDB returns `NonGlobularExtended` only for genuinely
-/// non-globular / intrinsically disordered chains (preventing amyloid fibrils such as `9IC7_n`
-/// α-synuclein or dimer-swapped fragments such as `3R2P_A` ApoA-I from overriding IDP authority).
-#[must_use]
-pub(crate) fn classify_effective_3d_fold_authority(
-    primary: &pvault_query::service::discovery::PrecomputedCluster3d,
-    disorder_override: Option<&pvault_query::service::discovery::PrecomputedCluster3d>,
-) -> GlobularFoldAuthority {
-    classify_3d_fold_authority(disorder_override.unwrap_or(primary))
 }
 
 #[expect(
@@ -879,28 +884,115 @@ struct PreparedCrop3dSurface {
     is_composite: bool,
 }
 
-fn disorder_track_for_admitted_domain<'a>(
-    dom: &'a AdmittedDomainTemplate<'_>,
-) -> DisorderTemplateTrack<'a> {
-    if let Some(afdb) = dom.afdb_disorder_track.as_ref() {
-        DisorderTemplateTrack {
-            disorder_p3d: afdb.p3d.as_ref(),
-            disorder_proj: &afdb.projection,
-            primary_for_reconcile: Some(PrimaryCofactorRef {
-                p3d_ctx: dom.p3d.as_ref(),
-                proj: &dom.proj,
-            }),
-            vetted_cofactor_contacts:
-                crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(),
+/// Borrowed zero-allocation view over a construct-frame 3D structured mask (`&[bool]` or
+/// `&[Residue3dFlags]`), eliminating intermediate `Vec<bool>` round-trips (`INV-LANE2-2`).
+#[derive(Copy, Clone)]
+enum StructuredMaskRef<'a> {
+    Bools(&'a [bool]),
+    Flags(&'a [Residue3dFlags]),
+}
+
+impl StructuredMaskRef<'_> {
+    #[inline]
+    fn is_structured(self, idx: usize) -> bool {
+        match self {
+            Self::Bools(slice) => slice.get(idx).copied().unwrap_or(false),
+            Self::Flags(flags) => flags
+                .get(idx)
+                .is_some_and(|f| f.has(Residue3dFlags::STRUCTURED_3D)),
         }
-    } else {
-        DisorderTemplateTrack::single_track(dom.p3d.as_ref(), &dom.proj)
+    }
+
+    #[inline]
+    fn any(self) -> bool {
+        match self {
+            Self::Bools(slice) => slice.iter().any(|&b| b),
+            Self::Flags(flags) => flags.iter().any(|f| f.has(Residue3dFlags::STRUCTURED_3D)),
+        }
     }
 }
 
+/// Visits every construct position mapped from a `>= 4`-residue contiguous globular-structured
+/// atom run directly without allocating an intermediate `Vec<bool>` atom buffer (`INV-LANE2-2`).
+fn visit_globular_structured_run_construct_positions(
+    atoms_len: usize,
+    quality: PerResidue3dQuality<'_>,
+    exp_z: Option<&[f32]>,
+    proj: &AtomConstructProjection,
+    seq_len: usize,
+    mut on_q0: impl FnMut(usize),
+) {
+    let mut run_start = 0usize;
+    while run_start < atoms_len {
+        if !quality.is_globular_structured_at(exp_z, run_start) {
+            run_start += 1;
+            continue;
+        }
+        let mut run_end = run_start + 1;
+        while run_end < atoms_len && quality.is_globular_structured_at(exp_z, run_end) {
+            run_end += 1;
+        }
+        if run_end - run_start >= 4 {
+            for a_idx in run_start..run_end {
+                if let Some(q0) = proj.atom_to_construct_usize(a_idx)
+                    && q0 < seq_len
+                {
+                    on_q0(q0);
+                }
+            }
+        }
+        run_start = run_end;
+    }
+}
+
+/// Overlays 3D-corroborated compact core anchors, vetted cofactor contacts (`±2`), and
+/// interchain contacts onto construct positions modeled on `track` (`INV-LANE2-2`).
+fn visit_3d_structured_overlay_positions(
+    seq_len: usize,
+    track: DisorderTemplateTrack<'_>,
+    corroborated_3d_anchors: &[ProtectedCoreAnchor],
+    interchain_3d_mask: Option<&[bool]>,
+    mut on_q0: impl FnMut(usize),
+) {
+    for anchor in corroborated_3d_anchors {
+        if !anchor.kind.is_compact_core_anchor() {
+            continue;
+        }
+        let s0 = usize::from(anchor.core_start_pos().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(anchor.core_end_pos()).min(seq_len);
+        for q_idx in s0..e0 {
+            if track.is_construct_pos_modeled(q_idx) {
+                on_q0(q_idx);
+            }
+        }
+    }
+    for &vetted_q0 in track.vetted_cofactor_contacts.as_slice() {
+        let q_idx = usize::from(vetted_q0);
+        if q_idx < seq_len {
+            let lo = q_idx.saturating_sub(2);
+            let hi = (q_idx + 3).min(seq_len);
+            for k in lo..hi {
+                if track.is_construct_pos_modeled(k) {
+                    on_q0(k);
+                }
+            }
+        }
+    }
+    if let Some(ic_mask) = interchain_3d_mask {
+        for (q_idx, &in_ic) in ic_mask.iter().enumerate().take(seq_len) {
+            if in_ic && track.is_construct_pos_modeled(q_idx) {
+                on_q0(q_idx);
+            }
+        }
+    }
+}
+
+/// Single-pass per-residue `Residue3dFlags` builder populating `DISORDER_MODELED`, `MOBILE_3D`,
+/// `FOLDED_3D`, and base `STRUCTURED_3D` (strictly honoring `!Unannotated` for globular atom
+/// runs while always projecting `lr_atom_mask` under `GlobularCompact`, `INV-LANE2-2`).
 fn populate_single_track_flags(
     track: DisorderTemplateTrack<'_>,
-    disorder_ctx: &Prepared3dDisorderContext,
+    disorder_ctx: Prepared3dDisorderContext<'_>,
     seq_len: usize,
 ) -> (bool, Vec<Residue3dFlags>) {
     let p3d_ctx = track.disorder_p3d;
@@ -915,30 +1007,36 @@ fn populate_single_track_flags(
                 && a_idx < atoms_len
             {
                 slot.set(Residue3dFlags::DISORDER_MODELED);
-                if quality.is_mobile_or_disordered_at(disorder_ctx.exp_z.as_deref(), a_idx) {
+                if quality.is_mobile_or_disordered_at(disorder_ctx.exp_z, a_idx) {
                     slot.set(Residue3dFlags::MOBILE_3D);
                 }
             }
         }
     }
-    let mut folded_3d_bool =
-        pvault_core::types::FrameMask::<pvault_core::types::Construct>::falses(seq_len);
-    if disorder_ctx.fold_authority == GlobularFoldAuthority::GlobularCompact {
-        mark_globular_structured_atom_runs(
+    if seq_len > 0
+        && atoms_len > 0
+        && disorder_ctx.fold_authority == GlobularFoldAuthority::GlobularCompact
+    {
+        let run_bits = if annotated {
+            Residue3dFlags::FOLDED_3D | Residue3dFlags::STRUCTURED_3D
+        } else {
+            Residue3dFlags::FOLDED_3D
+        };
+        visit_globular_structured_run_construct_positions(
             atoms_len,
             quality,
-            disorder_ctx.exp_z.as_deref(),
+            disorder_ctx.exp_z,
             proj,
-            &mut folded_3d_bool,
+            seq_len,
+            |q0| flags[q0].set(run_bits),
         );
-        proj.project_atom_mask_to_construct(
-            pvault_core::types::FrameMaskRef::new(&disorder_ctx.lr_atom_mask),
-            &mut folded_3d_bool,
-        );
-    }
-    for (slot, &is_folded) in flags.iter_mut().zip(folded_3d_bool.as_bool_slice()) {
-        if is_folded {
-            slot.set(Residue3dFlags::FOLDED_3D);
+        for (a_idx, &is_lr) in disorder_ctx.lr_atom_mask.iter().enumerate() {
+            if is_lr
+                && let Some(q0) = proj.atom_to_construct_usize(a_idx)
+                && q0 < seq_len
+            {
+                flags[q0].set(Residue3dFlags::FOLDED_3D | Residue3dFlags::STRUCTURED_3D);
+            }
         }
     }
     (annotated, flags)
@@ -950,42 +1048,38 @@ fn prepare_single_track_crop_surface(
     crop: &mut SolubleCoreCropDto,
 ) -> PreparedCrop3dSurface {
     let seq_len = input.construct_slice.residues().len();
-    let disorder_ctx = Prepared3dDisorderContext::build_reconciled(track);
+    let disorder_ctx = Prepared3dDisorderContext::build(track.disorder_p3d);
     let (has_any_annotated_track, mut flags) =
-        populate_single_track_flags(track, &disorder_ctx, seq_len);
-    let is_3d_structured = build_3d_structured_mask_with_ctx(
-        seq_len,
-        track,
-        &disorder_ctx,
-        &input.spine.core.anchors,
-        Some(input.spine.interchain_3d_mask.as_bool_slice()),
-    );
-    if is_3d_structured.iter().any(|&b| b)
+        populate_single_track_flags(track, disorder_ctx, seq_len);
+    if !track.disorder_p3d.atoms0.is_empty() {
+        visit_3d_structured_overlay_positions(
+            seq_len,
+            track,
+            &input.spine.core.anchors,
+            Some(input.spine.interchain_3d_mask.as_bool_slice()),
+            |q0| flags[q0].set(Residue3dFlags::STRUCTURED_3D),
+        );
+    }
+    let structured_view = StructuredMaskRef::Flags(&flags);
+    if structured_view.any()
         && crop
             .topology_spans
             .iter()
             .any(|s| s.kind == TopologySpanKind::LowComplexityIdr)
     {
-        retain_unrefuted_idr_subspans(&mut crop.topology_spans, &is_3d_structured, seq_len);
+        retain_unrefuted_idr_subspans(&mut crop.topology_spans, structured_view, seq_len);
     }
     let confirmed_mask = build_confirmed_3d_disorder_mask(&Confirmed3dDisorderInput {
         crop,
         seq_len,
         track,
-        disorder_ctx: &disorder_ctx,
+        disorder_ctx,
         corroborated_3d_anchors: &input.spine.core.anchors,
         interchain_3d_mask: Some(input.spine.interchain_3d_mask.as_bool_slice()),
-        is_3d_structured: &is_3d_structured,
+        is_3d_structured: structured_view,
         domain_context: None,
     });
-    for ((slot, &st), &cf) in flags
-        .iter_mut()
-        .zip(is_3d_structured.iter())
-        .zip(confirmed_mask.iter())
-    {
-        if st {
-            slot.set(Residue3dFlags::STRUCTURED_3D);
-        }
+    for (slot, &cf) in flags.iter_mut().zip(confirmed_mask.iter()) {
         if cf {
             slot.set(Residue3dFlags::CONFIRMED_DISORDER);
         }
@@ -998,17 +1092,17 @@ fn prepare_single_track_crop_surface(
     }
 }
 
-struct Composite3dMaskAccumulator {
+struct Composite3dMaskAccumulator<'a> {
     has_any_annotated_track: bool,
     any_globular_compact: bool,
     flags: Vec<Residue3dFlags>,
-    per_dom_ctxs: Vec<Prepared3dDisorderContext>,
+    per_dom_ctxs: Vec<Prepared3dDisorderContext<'a>>,
 }
 
-fn accumulate_composite_domain_3d_masks(
-    admitted_domains: &[AdmittedDomainTemplate<'_>],
+fn accumulate_composite_domain_3d_masks<'a>(
+    admitted_domains: &'a [AdmittedDomainTemplate<'_>],
     seq_len: usize,
-) -> Composite3dMaskAccumulator {
+) -> Composite3dMaskAccumulator<'a> {
     let mut acc = Composite3dMaskAccumulator {
         has_any_annotated_track: false,
         any_globular_compact: false,
@@ -1017,13 +1111,17 @@ fn accumulate_composite_domain_3d_masks(
     };
     for dom in admitted_domains {
         let dom_len = dom.residue_map.domain_len();
-        let dom_track = disorder_track_for_admitted_domain(dom);
-        let dom_ctx = Prepared3dDisorderContext::build_reconciled(dom_track);
+        let dom_track = DisorderTemplateTrack::from_optional_afdb(
+            dom.p3d.as_ref(),
+            &dom.proj,
+            dom.afdb_disorder_track.as_ref(),
+            crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(),
+        );
+        let dom_ctx = Prepared3dDisorderContext::build(dom_track.disorder_p3d);
         acc.any_globular_compact |=
             dom_ctx.fold_authority == GlobularFoldAuthority::GlobularCompact;
-        let (dom_annotated, dom_flags) = populate_single_track_flags(dom_track, &dom_ctx, dom_len);
+        let (dom_annotated, dom_flags) = populate_single_track_flags(dom_track, dom_ctx, dom_len);
         acc.has_any_annotated_track |= dom_annotated;
-        let dom_struct = build_3d_structured_mask_with_ctx(dom_len, dom_track, &dom_ctx, &[], None);
         for (local_q0, flag) in dom_flags.iter().enumerate().take(dom_len) {
             let Some(q0) = dom.residue_map.local_to_construct0(local_q0) else {
                 continue;
@@ -1035,9 +1133,6 @@ fn accumulate_composite_domain_3d_masks(
             if dom_track.is_construct_pos_modeled(local_q0) {
                 dst.set(Residue3dFlags::ANY_TRACK_MODELED);
             }
-            if dom_struct.get(local_q0).copied().unwrap_or(false) {
-                dst.set(Residue3dFlags::STRUCTURED_3D);
-            }
         }
         acc.per_dom_ctxs.push(dom_ctx);
     }
@@ -1046,29 +1141,42 @@ fn accumulate_composite_domain_3d_masks(
 
 fn build_composite_confirmed_disorder_mask(
     admitted_domains: &[AdmittedDomainTemplate<'_>],
-    per_dom_ctxs: &[Prepared3dDisorderContext],
+    per_dom_ctxs: &[Prepared3dDisorderContext<'_>],
     crop: &SolubleCoreCropDto,
     construct_excluded: &[bool],
-    is_3d_structured: &[bool],
+    construct_flags: &[Residue3dFlags],
     seq_len: usize,
 ) -> Vec<bool> {
     let mut confirmed_mask = vec![false; seq_len];
-    for (dom, dom_ctx) in admitted_domains.iter().zip(per_dom_ctxs.iter()) {
-        let dom_track = disorder_track_for_admitted_domain(dom);
+    for (dom, &dom_ctx) in admitted_domains.iter().zip(per_dom_ctxs.iter()) {
+        let dom_track = DisorderTemplateTrack::from_optional_afdb(
+            dom.p3d.as_ref(),
+            &dom.proj,
+            dom.afdb_disorder_track.as_ref(),
+            crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(),
+        );
         let local_excluded = dom
             .residue_map
             .gather_construct_mask_to_local(construct_excluded);
-        let local_structured = dom
-            .residue_map
-            .gather_construct_mask_to_local(is_3d_structured);
+        let dom_len = dom.residue_map.domain_len();
+        let mut local_structured = vec![false; dom_len];
+        for (local_q0, slot) in local_structured.iter_mut().enumerate() {
+            if let Some(q0) = dom.residue_map.local_to_construct0(local_q0)
+                && construct_flags
+                    .get(q0)
+                    .is_some_and(|f| f.has(Residue3dFlags::STRUCTURED_3D))
+            {
+                *slot = true;
+            }
+        }
         let dom_confirmed = build_confirmed_3d_disorder_mask(&Confirmed3dDisorderInput {
             crop,
-            seq_len: dom.residue_map.domain_len(),
+            seq_len: dom_len,
             track: dom_track,
             disorder_ctx: dom_ctx,
             corroborated_3d_anchors: &[],
             interchain_3d_mask: None,
-            is_3d_structured: &local_structured,
+            is_3d_structured: StructuredMaskRef::Bools(&local_structured),
             domain_context: Some(CompositeDisorderDomainContext {
                 residue_map: &dom.residue_map,
                 full_construct_len: seq_len,
@@ -1078,7 +1186,11 @@ fn build_composite_confirmed_disorder_mask(
         dom.residue_map
             .scatter_local_mask_to_construct(&dom_confirmed, &mut confirmed_mask);
     }
-    bridge_confirmed_3d_micro_gaps(&mut confirmed_mask, construct_excluded, is_3d_structured);
+    bridge_confirmed_3d_micro_gaps(
+        &mut confirmed_mask,
+        construct_excluded,
+        StructuredMaskRef::Flags(construct_flags),
+    );
     confirmed_mask
 }
 
@@ -1131,18 +1243,14 @@ fn prepare_composite_3d_crop_surface(
         }
     }
 
-    let is_3d_structured: Vec<bool> = acc
-        .flags
-        .iter()
-        .map(|f| f.has(Residue3dFlags::STRUCTURED_3D))
-        .collect();
-    if is_3d_structured.iter().any(|&b| b)
+    let structured_view = StructuredMaskRef::Flags(&acc.flags);
+    if structured_view.any()
         && crop
             .topology_spans
             .iter()
             .any(|s| s.kind == TopologySpanKind::LowComplexityIdr)
     {
-        retain_unrefuted_idr_subspans(&mut crop.topology_spans, &is_3d_structured, seq_len);
+        retain_unrefuted_idr_subspans(&mut crop.topology_spans, structured_view, seq_len);
     }
 
     let construct_excluded = build_3d_disorder_anchor_exclude_mask(
@@ -1157,7 +1265,7 @@ fn prepare_composite_3d_crop_surface(
         &acc.per_dom_ctxs,
         crop,
         &construct_excluded,
-        &is_3d_structured,
+        &acc.flags,
         seq_len,
     );
     for (slot, &cf) in acc.flags.iter_mut().zip(confirmed_mask.iter()) {
@@ -1473,20 +1581,13 @@ fn template_crop_induces_domak_truncation(
             !is_excised_sp_or_tm && quality.is_globular_structured_at(exp_z.as_deref(), a_idx);
         masked_plddt.push(if keep_globular { 90u8 } else { 0u8 });
     }
-    let active_res = p3d_ctx.active_3d_residues();
-    let residues = (active_res.len() == n_atoms).then_some(active_res);
     let masked_quality = PerResidue3dQuality::PredictedPlddt(&masked_plddt);
+    let domak_input = Domak3dInput::from_precomputed(p3d_ctx, proj, domak_construct_len, None)
+        .with_quality(masked_quality);
     template_crop_induces_domain_truncation(
-        &Domak3dInput {
-            atoms: &p3d_ctx.atoms0,
-            residues,
-            quality: masked_quality,
-            gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
-            atom_to_construct: &proj.atom_to_construct,
-            construct_len: domak_construct_len,
-            construct_residues: None,
-        },
+        &domak_input,
         &cropped_atom_to_construct,
+        Some(p3d_ctx.dssp()),
     )
 }
 
@@ -1553,7 +1654,12 @@ fn enforce_post_crop_domain_and_3d_completeness_guard(
         false
     } else if !composite_domains.is_empty() {
         composite_domains.iter().any(|dom| {
-            let dom_track = disorder_track_for_admitted_domain(dom);
+            let dom_track = DisorderTemplateTrack::from_optional_afdb(
+                dom.p3d.as_ref(),
+                &dom.proj,
+                dom.afdb_disorder_track.as_ref(),
+                crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(),
+            );
             crop_induces_domak_3d_domain_truncation(
                 dom_track,
                 Some(&dom.residue_map),
@@ -1666,9 +1772,9 @@ pub(super) fn resolve_folded_3d_intracellular_core_span(
     if mapped_annotated.saturating_mul(2) < intra_len {
         return Type1Intracellular3dFold::Insufficient3dCoverage;
     }
-    let disorder_ctx = Prepared3dDisorderContext::build_reconciled(track);
+    let disorder_ctx = Prepared3dDisorderContext::build(track.disorder_p3d);
     let is_3d_structured =
-        build_3d_structured_mask_with_ctx(seq_len, track, &disorder_ctx, anchors, None);
+        build_3d_structured_mask_with_ctx(seq_len, track, disorder_ctx, anchors, None);
     let mut structured_count = 0usize;
     let mut first_s0: Option<usize> = None;
     let mut last_s0: usize = intra_s0;
@@ -2025,78 +2131,58 @@ fn resolve_partial_trim_stop_anchor(
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "first_anchor0 < construct length <= u16::MAX"
+    reason = "anchor0 < construct length <= u16::MAX"
 )]
-fn classify_nterm_rejection(
+fn classify_terminus_rejection(
     win: &BioTargetWindow,
     masks: &AnchorMasks,
     bounds_3d: Option<(usize, usize)>,
-    first_anchor0: usize,
+    anchor0: usize,
+    is_cterm: bool,
 ) -> TerminusCropRejection {
     if masks.has_msa_layer {
         let min_needed = usize::from(MIN_LOOP_CUSHION_AA) + usize::from(MIN_TRIM_PER_TERMINUS_AA);
         let msa_span = match bounds_3d {
             Some((first_3d, _))
-                if first_anchor0 < first_3d
+                if !is_cterm
+                    && anchor0 < first_3d
                     && first_3d.saturating_sub(win.bio_s0) >= min_needed =>
             {
                 find_outermost_msa_island_span(&masks.layer_bits, win.bio_s0, first_3d, false)
             }
-            None => {
-                find_outermost_msa_island_span(&masks.layer_bits, win.bio_s0, win.bio_e0, false)
-            }
-            _ => None,
-        };
-        if let Some(span) = msa_span {
-            return TerminusCropRejection::MsaConservedMotifAnchor { span };
-        }
-    }
-    let first_anchor_1b = (first_anchor0 + 1) as u16;
-    let min_cand = win
-        .bio_span
-        .start_1based()
-        .saturating_add(MIN_TRIM_PER_TERMINUS_AA);
-    let max_cand_by_cushion = first_anchor_1b.saturating_sub(MIN_LOOP_CUSHION_AA);
-    if min_cand <= max_cand_by_cushion {
-        TerminusCropRejection::Moderate3dConfidenceOverhang
-    } else {
-        TerminusCropRejection::CoreAnchorWithinMinTrim
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "last_anchor0 < construct length <= u16::MAX"
-)]
-fn classify_cterm_rejection(
-    win: &BioTargetWindow,
-    masks: &AnchorMasks,
-    bounds_3d: Option<(usize, usize)>,
-    last_anchor0: usize,
-) -> TerminusCropRejection {
-    if masks.has_msa_layer {
-        let min_needed = usize::from(MIN_LOOP_CUSHION_AA) + usize::from(MIN_TRIM_PER_TERMINUS_AA);
-        let msa_span = match bounds_3d {
             Some((_, last_3d))
-                if last_anchor0 > last_3d
+                if is_cterm
+                    && anchor0 > last_3d
                     && win.bio_e0.saturating_sub(last_3d + 1) >= min_needed =>
             {
                 find_outermost_msa_island_span(&masks.layer_bits, last_3d + 1, win.bio_e0, true)
             }
-            None => find_outermost_msa_island_span(&masks.layer_bits, win.bio_s0, win.bio_e0, true),
+            None => {
+                find_outermost_msa_island_span(&masks.layer_bits, win.bio_s0, win.bio_e0, is_cterm)
+            }
             _ => None,
         };
         if let Some(span) = msa_span {
             return TerminusCropRejection::MsaConservedMotifAnchor { span };
         }
     }
-    let last_anchor_1b = (last_anchor0 + 1) as u16;
-    let max_cand = win
-        .bio_span
-        .end_1based()
-        .checked_sub(MIN_TRIM_PER_TERMINUS_AA);
-    let min_cand_by_cushion = last_anchor_1b.saturating_add(MIN_LOOP_CUSHION_AA);
-    if max_cand.is_some_and(|mc| min_cand_by_cushion <= mc) {
+    let anchor_1b = (anchor0 + 1) as u16;
+    let has_overhang_budget = if is_cterm {
+        let max_cand = win
+            .bio_span
+            .end_1based()
+            .checked_sub(MIN_TRIM_PER_TERMINUS_AA);
+        let min_cand_by_cushion = anchor_1b.saturating_add(MIN_LOOP_CUSHION_AA);
+        max_cand.is_some_and(|mc| min_cand_by_cushion <= mc)
+    } else {
+        let min_cand = win
+            .bio_span
+            .start_1based()
+            .saturating_add(MIN_TRIM_PER_TERMINUS_AA);
+        let max_cand_by_cushion = anchor_1b.saturating_sub(MIN_LOOP_CUSHION_AA);
+        min_cand <= max_cand_by_cushion
+    };
+    if has_overhang_budget {
         TerminusCropRejection::Moderate3dConfidenceOverhang
     } else {
         TerminusCropRejection::CoreAnchorWithinMinTrim
@@ -2117,10 +2203,10 @@ fn resolve_no_trim_abstention_reason(
     );
     let n_rej = win
         .has_1d_nterm_idr
-        .then(|| classify_nterm_rejection(win, masks, bounds_3d, first_anchor0));
+        .then(|| classify_terminus_rejection(win, masks, bounds_3d, first_anchor0, false));
     let c_rej = win
         .has_1d_cterm_idr
-        .then(|| classify_cterm_rejection(win, masks, bounds_3d, last_anchor0));
+        .then(|| classify_terminus_rejection(win, masks, bounds_3d, last_anchor0, true));
     let chosen = match (n_rej, c_rej) {
         (Some(n), Some(c)) => {
             if c.precedence() > n.precedence() {
@@ -2132,8 +2218,8 @@ fn resolve_no_trim_abstention_reason(
         (Some(n), None) => n,
         (None, Some(c)) => c,
         (None, None) => {
-            let n = classify_nterm_rejection(win, masks, bounds_3d, first_anchor0);
-            let c = classify_cterm_rejection(win, masks, bounds_3d, last_anchor0);
+            let n = classify_terminus_rejection(win, masks, bounds_3d, first_anchor0, false);
+            let c = classify_terminus_rejection(win, masks, bounds_3d, last_anchor0, true);
             if c.precedence() > n.precedence() {
                 c
             } else {
@@ -2142,35 +2228,6 @@ fn resolve_no_trim_abstention_reason(
         }
     };
     chosen.into_abstention()
-}
-
-fn mark_globular_structured_atom_runs(
-    atoms_len: usize,
-    quality: PerResidue3dQuality<'_>,
-    exp_z: Option<&[f32]>,
-    proj: &AtomConstructProjection,
-    is_anchored: &mut pvault_core::types::FrameMask<pvault_core::types::Construct>,
-) {
-    let mut atom_runs = vec![false; atoms_len];
-    let mut run_start = 0usize;
-    while run_start < atoms_len {
-        if !quality.is_globular_structured_at(exp_z, run_start) {
-            run_start += 1;
-            continue;
-        }
-        let mut run_end = run_start + 1;
-        while run_end < atoms_len && quality.is_globular_structured_at(exp_z, run_end) {
-            run_end += 1;
-        }
-        if run_end - run_start >= 4 {
-            atom_runs[run_start..run_end].fill(true);
-        }
-        run_start = run_end;
-    }
-    proj.project_atom_mask_to_construct(
-        pvault_core::types::FrameMaskRef::new(&atom_runs),
-        is_anchored,
-    );
 }
 
 fn mark_cofactor_topology_and_interface_anchors(
@@ -2604,68 +2661,47 @@ fn apply_validated_3d_trims(
 fn build_3d_structured_mask_with_ctx(
     seq_len: usize,
     track: DisorderTemplateTrack<'_>,
-    disorder_ctx: &Prepared3dDisorderContext,
+    disorder_ctx: Prepared3dDisorderContext<'_>,
     corroborated_3d_anchors: &[ProtectedCoreAnchor],
     interchain_3d_mask: Option<&[bool]>,
 ) -> Vec<bool> {
-    let mut is_3d_structured_mask =
-        pvault_core::types::FrameMask::<pvault_core::types::Construct>::falses(seq_len);
+    let mut is_3d_structured = vec![false; seq_len];
     let p3d_ctx = track.disorder_p3d;
     let proj = track.disorder_proj;
-    let atoms0 = &p3d_ctx.atoms0;
-    if seq_len == 0 || atoms0.is_empty() {
-        return is_3d_structured_mask.into_vec();
+    let atoms_len = p3d_ctx.atoms0.len();
+    if seq_len == 0 || atoms_len == 0 {
+        return is_3d_structured;
     }
     let quality = p3d_ctx.quality_track();
 
     if disorder_ctx.fold_authority == GlobularFoldAuthority::GlobularCompact {
         if !matches!(quality, PerResidue3dQuality::Unannotated) {
-            mark_globular_structured_atom_runs(
-                atoms0.len(),
+            visit_globular_structured_run_construct_positions(
+                atoms_len,
                 quality,
-                disorder_ctx.exp_z.as_deref(),
+                disorder_ctx.exp_z,
                 proj,
-                &mut is_3d_structured_mask,
+                seq_len,
+                |q0| is_3d_structured[q0] = true,
             );
         }
-        proj.project_atom_mask_to_construct(
-            pvault_core::types::FrameMaskRef::new(&disorder_ctx.lr_atom_mask),
-            &mut is_3d_structured_mask,
-        );
+        for (a_idx, &is_lr) in disorder_ctx.lr_atom_mask.iter().enumerate() {
+            if is_lr
+                && let Some(q0) = proj.atom_to_construct_usize(a_idx)
+                && q0 < seq_len
+            {
+                is_3d_structured[q0] = true;
+            }
+        }
     }
-    let mut is_3d_structured = is_3d_structured_mask.into_vec();
 
-    for anchor in corroborated_3d_anchors {
-        if !anchor.kind.is_compact_core_anchor() {
-            continue;
-        }
-        let s0 = usize::from(anchor.core_start_pos().saturating_sub(1)).min(seq_len);
-        let e0 = usize::from(anchor.core_end_pos()).min(seq_len);
-        for (q_idx, slot) in is_3d_structured.iter_mut().enumerate().take(e0).skip(s0) {
-            if track.is_construct_pos_modeled(q_idx) {
-                *slot = true;
-            }
-        }
-    }
-    for &vetted_q0 in track.vetted_cofactor_contacts.as_slice() {
-        let q_idx = usize::from(vetted_q0);
-        if q_idx < seq_len {
-            let lo = q_idx.saturating_sub(2);
-            let hi = (q_idx + 3).min(seq_len);
-            for (k, slot) in is_3d_structured.iter_mut().enumerate().take(hi).skip(lo) {
-                if track.is_construct_pos_modeled(k) {
-                    *slot = true;
-                }
-            }
-        }
-    }
-    if let Some(ic_mask) = interchain_3d_mask {
-        for (q_idx, &in_ic) in ic_mask.iter().enumerate().take(seq_len) {
-            if in_ic && track.is_construct_pos_modeled(q_idx) {
-                is_3d_structured[q_idx] = true;
-            }
-        }
-    }
+    visit_3d_structured_overlay_positions(
+        seq_len,
+        track,
+        corroborated_3d_anchors,
+        interchain_3d_mask,
+        |q0| is_3d_structured[q0] = true,
+    );
     is_3d_structured
 }
 
@@ -2694,23 +2730,24 @@ pub(super) fn subtract_3d_modeled_structured_from_idr_spans(
     {
         return;
     }
-    let disorder_ctx = Prepared3dDisorderContext::build_reconciled(track);
+    let disorder_ctx = Prepared3dDisorderContext::build(track.disorder_p3d);
     let is_3d_structured = build_3d_structured_mask_with_ctx(
         seq_len,
         track,
-        &disorder_ctx,
+        disorder_ctx,
         corroborated_3d_anchors,
         interchain_3d_mask,
     );
-    if !is_3d_structured.iter().any(|&b| b) {
+    let structured_view = StructuredMaskRef::Bools(&is_3d_structured);
+    if !structured_view.any() {
         return;
     }
-    retain_unrefuted_idr_subspans(&mut crop.topology_spans, &is_3d_structured, seq_len);
+    retain_unrefuted_idr_subspans(&mut crop.topology_spans, structured_view, seq_len);
 }
 
 fn retain_unrefuted_idr_subspans(
     spans: &mut Vec<TopologySpanDto>,
-    refuted_mask: &[bool],
+    refuted_mask: StructuredMaskRef<'_>,
     seq_len: usize,
 ) {
     let mut updated = Vec::with_capacity(spans.len());
@@ -2725,12 +2762,12 @@ fn retain_unrefuted_idr_subspans(
         let e0 = usize::from(span.span.end_1based()).min(seq_len);
         let mut run_s0 = s0;
         while run_s0 < e0 {
-            if refuted_mask[run_s0] {
+            if refuted_mask.is_structured(run_s0) {
                 run_s0 += 1;
                 continue;
             }
             let mut run_e0 = run_s0 + 1;
-            while run_e0 < e0 && !refuted_mask[run_e0] {
+            while run_e0 < e0 && !refuted_mask.is_structured(run_e0) {
                 run_e0 += 1;
             }
             if run_e0 - run_s0 >= 20
@@ -2949,7 +2986,7 @@ fn mark_experimental_pdb_verified_terminal_seqres_overhangs(
 fn bridge_confirmed_3d_micro_gaps(
     confirmed_mask: &mut [bool],
     excluded: &[bool],
-    is_3d_structured: &[bool],
+    is_3d_structured: StructuredMaskRef<'_>,
 ) {
     let seq_len = confirmed_mask.len();
     let max_gap = usize::from(IDR_UNION_GAP_BRIDGE_RESIDUES);
@@ -2970,7 +3007,7 @@ fn bridge_confirmed_3d_micro_gaps(
             && gap_len <= max_gap
             && confirmed_mask[gap_s - 1]
             && confirmed_mask[gap_e]
-            && (gap_s..gap_e).all(|p| !excluded[p] && !is_3d_structured[p])
+            && (gap_s..gap_e).all(|p| !excluded[p] && !is_3d_structured.is_structured(p))
         {
             confirmed_mask[gap_s..gap_e].fill(true);
         }
@@ -2988,17 +3025,17 @@ struct Confirmed3dDisorderInput<'a> {
     crop: &'a SolubleCoreCropDto,
     seq_len: usize,
     track: DisorderTemplateTrack<'a>,
-    disorder_ctx: &'a Prepared3dDisorderContext,
+    disorder_ctx: Prepared3dDisorderContext<'a>,
     corroborated_3d_anchors: &'a [ProtectedCoreAnchor],
     interchain_3d_mask: Option<&'a [bool]>,
-    is_3d_structured: &'a [bool],
+    is_3d_structured: StructuredMaskRef<'a>,
     domain_context: Option<CompositeDisorderDomainContext<'a>>,
 }
 
 fn mark_confirmed_3d_quality_disorder_mask(
     p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
     proj: &AtomConstructProjection,
-    disorder_ctx: &Prepared3dDisorderContext,
+    disorder_ctx: Prepared3dDisorderContext<'_>,
     excluded: &[bool],
     domain_context: Option<CompositeDisorderDomainContext<'_>>,
     confirmed_mask: &mut [bool],
@@ -3029,7 +3066,7 @@ fn mark_confirmed_3d_quality_disorder_mask(
             }
         }
         PerResidue3dQuality::ExperimentalHalfBFactor(half_bs) => {
-            let exp_z = disorder_ctx.exp_z.as_deref().unwrap_or(&[]);
+            let exp_z = disorder_ctx.exp_z.unwrap_or(&[]);
             for (q_idx, opt_a) in proj.construct_to_atom.iter().enumerate().take(seq_len) {
                 if excluded[q_idx] {
                     continue;
@@ -3118,7 +3155,7 @@ fn build_confirmed_3d_disorder_mask(input: &Confirmed3dDisorderInput<'_>) -> Vec
             .count();
         if modeled_in_construct.saturating_mul(10) >= seq_len.saturating_mul(7) {
             for (q_idx, opt_a) in proj.construct_to_atom.iter().enumerate().take(seq_len) {
-                if !excluded[q_idx] && !is_3d_structured[q_idx] && opt_a.is_some() {
+                if !excluded[q_idx] && !is_3d_structured.is_structured(q_idx) && opt_a.is_some() {
                     confirmed_mask[q_idx] = true;
                 }
             }
@@ -3221,7 +3258,11 @@ fn apply_confirmed_3d_idr_spans(
             emitted_mask[s0..e0].fill(true);
         }
     }
-    retain_unrefuted_idr_subspans(&mut crop.topology_spans, &emitted_mask, seq_len);
+    retain_unrefuted_idr_subspans(
+        &mut crop.topology_spans,
+        StructuredMaskRef::Bools(&emitted_mask),
+        seq_len,
+    );
     for &span in &confirmed_spans {
         crop.topology_spans.push(TopologySpanDto {
             kind: TopologySpanKind::LowComplexityIdr,
@@ -3250,11 +3291,11 @@ pub(crate) fn synthesize_confirmed_3d_idr_spans(
     corroborated_3d_anchors: &[ProtectedCoreAnchor],
 ) -> Vec<ConstructSpan1> {
     let track = DisorderTemplateTrack::single_track(p3d_ctx, proj);
-    let disorder_ctx = Prepared3dDisorderContext::build_reconciled(track);
+    let disorder_ctx = Prepared3dDisorderContext::build(track.disorder_p3d);
     let is_3d_structured = build_3d_structured_mask_with_ctx(
         seq_len,
         track,
-        &disorder_ctx,
+        disorder_ctx,
         corroborated_3d_anchors,
         None,
     );
@@ -3262,10 +3303,10 @@ pub(crate) fn synthesize_confirmed_3d_idr_spans(
         crop,
         seq_len,
         track,
-        disorder_ctx: &disorder_ctx,
+        disorder_ctx,
         corroborated_3d_anchors,
         interchain_3d_mask: None,
-        is_3d_structured: &is_3d_structured,
+        is_3d_structured: StructuredMaskRef::Bools(&is_3d_structured),
         domain_context: None,
     });
     apply_confirmed_3d_idr_spans(crop, &confirmed_mask)
@@ -3501,9 +3542,7 @@ fn detect_and_project_track_slab(
 }
 
 fn track_span_has_beta_sheet_majority(track: Tm3dTemplateTrack<'_>, span: ConstructSpan1) -> bool {
-    let atoms0 = &track.p3d_ctx.atoms0;
-    let gap_runs = &track.p3d_ctx.resolved_3d.ensemble.state0.gap_runs;
-    let dssp = pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps(atoms0, None, gap_runs);
+    let dssp = track.p3d_ctx.dssp();
     let s0 = usize::from(span.start_1based().saturating_sub(1));
     let e0 = usize::from(span.end_1based());
     let mut modeled = 0usize;
@@ -3955,6 +3994,7 @@ pub(crate) fn corroborate_tm_spans_with_3d(
 mod fold_authority_tests {
     use super::*;
     use core::f32::consts::PI;
+    use pvault_3d::compute_long_range_ca_contact_mask;
 
     #[test]
     fn test_globular_fold_authority_separates_extended_helix_from_compact_fold() {
@@ -4152,9 +4192,9 @@ mod fold_authority_tests {
             .expect("valid frame");
         frame0.quality_q = vec![92u8; n];
         let n_u16 = u16::try_from(n).expect("len fits u16");
-        pvault_query::service::discovery::PrecomputedCluster3d {
-            rep_residues: seq.clone(),
-            resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+        pvault_query::service::discovery::PrecomputedCluster3d::new(
+            seq.clone(),
+            pvault_storage::p3d::ResolvedSequenceEnsemble3D {
                 source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
                     chain_id: pvault_core::types::P3dChainId::new(0).expect("cid"),
                 },
@@ -4180,8 +4220,8 @@ mod fold_authority_tests {
                 bound_cofactors: Vec::new(),
                 cofactor_contact_positions: Vec::new(),
             },
-            atoms0: atoms,
-        }
+            atoms,
+        )
     }
 
     #[test]
@@ -4321,6 +4361,80 @@ mod fold_authority_tests {
                 n,
             ),
             "Bisecting the retained soluble domain in half (211..=280) must still trigger DOMAK truncation"
+        );
+    }
+
+    #[test]
+    fn test_lane2_precomputed_3d_dssp_and_disorder_cache_memoize_and_invalidate() {
+        let mut p3d = build_compact_lattice_cluster_3d(80);
+        let dssp_ptr_1 = std::ptr::from_ref(p3d.dssp());
+        let dssp_ptr_2 = std::ptr::from_ref(p3d.dssp());
+        assert_eq!(
+            dssp_ptr_1, dssp_ptr_2,
+            "PrecomputedCluster3d::dssp() must return the memoized OnceLock reference"
+        );
+        let contacts_ptr_1 = std::ptr::from_ref(p3d.disorder_contacts());
+        let contacts_ptr_2 = std::ptr::from_ref(p3d.disorder_contacts());
+        assert_eq!(
+            contacts_ptr_1, contacts_ptr_2,
+            "PrecomputedCluster3d::disorder_contacts() must return the memoized OnceLock reference"
+        );
+        assert_eq!(p3d.disorder_contacts().lr_atom_mask.len(), 80);
+
+        p3d.invalidate_derived_caches();
+        p3d.atoms0.truncate(40);
+        p3d.resolved_3d.chain_residues.truncate(40);
+        p3d.rep_residues.truncate(40);
+        p3d.resolved_3d.ensemble.state0.quality_q.truncate(40);
+        assert_eq!(p3d.dssp().states.len(), 40);
+        assert_eq!(p3d.disorder_contacts().lr_atom_mask.len(), 40);
+    }
+
+    #[test]
+    fn test_lane2_single_pass_populate_flags_preserves_unannotated_folded_vs_structured_asymmetry()
+    {
+        // Compact 60-aa core (atoms 0..60) plus 20-aa isolated extended tail (atoms 60..80)
+        // with zero long-range contacts on the tail.
+        let mut p3d = build_compact_lattice_cluster_3d(80);
+        for idx in 60..80 {
+            p3d.atoms0[idx].ca = [120.0 + ((idx - 60) as f32) * 3.8, 0.0, 0.0];
+        }
+        let proj = AtomConstructProjection::identity(80);
+        let track = DisorderTemplateTrack::single_track(&p3d, &proj);
+
+        // 1. Annotated PredictedPlddt (quality_q = 92): both FOLDED_3D and STRUCTURED_3D set on tail.
+        let ctx_ann = Prepared3dDisorderContext::build(&p3d);
+        assert_eq!(
+            ctx_ann.fold_authority,
+            GlobularFoldAuthority::GlobularCompact
+        );
+        let (is_ann, flags_ann) = populate_single_track_flags(track, ctx_ann, 80);
+        assert!(is_ann);
+        assert!(flags_ann[70].has(Residue3dFlags::FOLDED_3D));
+        assert!(flags_ann[70].has(Residue3dFlags::STRUCTURED_3D));
+
+        // 2. Unannotated quality track: FOLDED_3D remains set on >=4-aa modeled runs,
+        //    whereas STRUCTURED_3D is set strictly by lr_atom_mask (false on isolated tail).
+        p3d.resolved_3d.ensemble.state0.quality_q.clear();
+        p3d.invalidate_derived_caches();
+        let track_unann = DisorderTemplateTrack::single_track(&p3d, &proj);
+        let ctx_unann = Prepared3dDisorderContext::build(&p3d);
+        assert_eq!(
+            ctx_unann.fold_authority,
+            GlobularFoldAuthority::GlobularCompact
+        );
+        assert!(
+            !ctx_unann.lr_atom_mask[70],
+            "isolated tail residue 70 must have no long-range Cα contacts"
+        );
+        let (is_ann2, flags_unann) = populate_single_track_flags(track_unann, ctx_unann, 80);
+        assert!(!is_ann2);
+        assert!(flags_unann[10].has(Residue3dFlags::FOLDED_3D));
+        assert!(flags_unann[10].has(Residue3dFlags::STRUCTURED_3D));
+        assert!(flags_unann[70].has(Residue3dFlags::FOLDED_3D));
+        assert!(
+            !flags_unann[70].has(Residue3dFlags::STRUCTURED_3D),
+            "Unannotated modeled run without long-range Cα contact must NOT set STRUCTURED_3D"
         );
     }
 }

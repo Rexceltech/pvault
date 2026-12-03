@@ -4,7 +4,6 @@
 
 use super::outcomes::{FitnessEvalOutcome, ReferenceAnchor};
 use crate::diagnostics::canonical_f32_bits;
-use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::hse::{
     SiteFusionTrackInput, build_site_fusion_reliability_track,
     overlay_conserved_surface_patch_onto_reliability,
@@ -1480,8 +1479,7 @@ pub(crate) fn build_buried_core_atom_mask(p3d: &PrecomputedCluster3d) -> Vec<boo
     if atoms0.is_empty() || active_res.len() != atoms0.len() {
         return Vec::new();
     }
-    let gap_runs = p3d.resolved_3d.ensemble.state0.gap_runs.as_slice();
-    let dssp = compute_dssp_secondary_structure_with_gaps(atoms0, Some(active_res), gap_runs);
+    let dssp = p3d.dssp();
     let (hotspots, _) = compute_spatial_conservation_and_hse(atoms0, None);
     let quality = p3d.quality_track();
     let exp_z = quality.exp_bfactor_z_scores(atoms0.len());
@@ -2575,9 +2573,9 @@ mod tests {
             });
         frame0.gap_runs = gap_runs;
         frame0.quality_q = quality_q;
-        PrecomputedCluster3d {
-            rep_residues: seq.to_vec(),
-            resolved_3d: ResolvedSequenceEnsemble3D {
+        PrecomputedCluster3d::new(
+            seq.to_vec(),
+            ResolvedSequenceEnsemble3D {
                 source: EnsembleResolutionSource::LinkedStructureVault {
                     chain_id: P3dChainId::new(0).expect("cid"),
                 },
@@ -2603,8 +2601,8 @@ mod tests {
                 bound_cofactors: Vec::new(),
                 cofactor_contact_positions: Vec::new(),
             },
-            atoms0: atoms,
-        }
+            atoms,
+        )
     }
 
     fn make_helix_atoms(seq: &[Residue]) -> Vec<BackboneResidueAtoms> {

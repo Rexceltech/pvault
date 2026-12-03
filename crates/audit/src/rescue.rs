@@ -12,19 +12,13 @@ use crate::chain_eval::{
 use crate::crop_3d::GlobularFoldAuthority;
 use crate::projection::{AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input};
 use crate::structural_model::{DomainEvoView, ProjectedDomain3d};
-#[cfg(test)]
-use crate::surface_and_rescue::Chain3dSurfaceAndContacts;
 use crate::surface_and_rescue::Cluster3dConstructEvalRequest;
 use pvault_core::biophysics::{ConstructCompartmentIntent, SolubleCoreCropDto};
 use pvault_core::types::{
     CentroidCol0, ClusterId, Construct, ConstructPos1, FrameMaskRef, Residue,
 };
-#[cfg(test)]
-use pvault_core::types::{ModelAtom, PolypeptideSlice};
 use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
 use pvault_query::service::ConstructRescueReportDto;
-#[cfg(test)]
-use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
 
 /// Request descriptor for [`crate::VaultAuditExt::evaluate_construct_rescue_report_for_intent`].
@@ -137,33 +131,6 @@ impl RescueEligibility {
     }
 }
 
-/// Shared single-source-of-truth globular rescue eligibility gate governing BOTH `PROSS` and
-/// `SERp` across `rescue.rs` and `composite_3d.rs` (`P1-2`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum GlobularRescueEligibility {
-    Eligible,
-    MembraneIntent,
-    NonGlobularFold,
-}
-
-impl GlobularRescueEligibility {
-    #[inline]
-    #[must_use]
-    pub(crate) fn evaluate(
-        intent: ConstructCompartmentIntent,
-        fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
-    ) -> Self {
-        if intent == ConstructCompartmentIntent::Membrane {
-            Self::MembraneIntent
-        } else if fold_authority == Some(crate::crop_3d::GlobularFoldAuthority::NonGlobularExtended)
-        {
-            Self::NonGlobularFold
-        } else {
-            Self::Eligible
-        }
-    }
-}
-
 /// Single-source-of-truth abstention state recorded by the 3D `SERp` crystallization patch evaluator
 /// (`INV-D2-SERP-APPLICABILITY-5`, `INV-W1B-COLLOIDAL-SHARED-6`, `INV-W4A-7`, Goldschmidt et al. 2007).
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -175,25 +142,6 @@ pub(crate) enum SerpRescueAbstention {
     ColloidalChargeBlocked,
     ShallowClade { clade_neff: f32, sampled_rows: u16 },
     OrphanNoCluster,
-}
-
-#[cfg(test)]
-pub(crate) struct RescueEval3dContext<'a> {
-    pub(crate) precomputed_3d: Option<&'a PrecomputedCluster3d>,
-    pub(crate) cached_active_hse: Option<&'a [pvault_3d::ResidueSpatialHotspot]>,
-    pub(crate) projection: Option<&'a crate::projection::AtomConstructProjection>,
-    pub(crate) quaternary_interface_mask: Option<FrameMaskRef<'a, Construct>>,
-    pub(crate) cofactor_pocket_mask: Option<FrameMaskRef<'a, Construct>>,
-    pub(crate) construct_topology_exclude_mask: Option<FrameMaskRef<'a, Construct>>,
-    pub(crate) atom_topology_exclude_mask: Option<FrameMaskRef<'a, ModelAtom>>,
-    pub(crate) metal_coordinated_construct_positions: Option<&'a [ConstructPos1]>,
-    pub(crate) intent: ConstructCompartmentIntent,
-    pub(crate) fold_authority: Option<GlobularFoldAuthority>,
-    pub(crate) raw_non_titratable_cys_masked: u16,
-    pub(crate) antibody_ig_v: bool,
-    pub(crate) topology_class: ChainTopologyClass,
-    pub(crate) active_vault_name: Option<&'a str>,
-    pub(crate) mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -241,46 +189,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         })
         .construct_rescue
         .unwrap_or_else(no_3d_rescue_report)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn evaluate_construct_rescue_report_with_3d(
-        construct_slice: PolypeptideSlice<'_>,
-        clade_profile: &CladeConservationProfile,
-        hoisted: &HoistedClusterEpistasisTable,
-        ctx_3d: &RescueEval3dContext<'_>,
-        caps: (usize, usize),
-    ) -> ConstructRescueReportDto {
-        Self::evaluate_construct_rescue_report_with_3d_and_abstention(
-            construct_slice,
-            clade_profile,
-            hoisted,
-            ctx_3d,
-            caps,
-        )
-        .0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn evaluate_construct_rescue_report_with_3d_and_abstention(
-        construct_slice: PolypeptideSlice<'_>,
-        clade_profile: &CladeConservationProfile,
-        hoisted: &HoistedClusterEpistasisTable,
-        ctx_3d: &RescueEval3dContext<'_>,
-        caps: (usize, usize),
-    ) -> (
-        ConstructRescueReportDto,
-        Option<ProssRescueAbstention>,
-        Option<SerpRescueAbstention>,
-    ) {
-        let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
-        evaluate_single_domain_rescue_for_test(
-            construct_slice,
-            Some((clade_profile, hoisted)),
-            ctx_3d,
-            caps,
-            &mut mpnn_cache,
-        )
     }
 }
 
@@ -536,6 +444,16 @@ impl ColloidalChargeGuard {
         self.cur_comp = next_comp;
     }
 
+    /// Commits `subs` to `cur_comp` iff the resulting Bjellqvist pH 7.40 state remains safe.
+    #[inline]
+    pub(crate) fn try_accept_positioned_substitutions(&mut self, subs: &[PositionedSub]) -> bool {
+        let Some(next_comp) = self.can_accept_positioned_substitutions(subs) else {
+            return false;
+        };
+        self.commit_composition(next_comp);
+        true
+    }
+
     /// Derives the Bjellqvist pH 7.40 charge-sign exclusion policy for per-site `PROSS` target
     /// selection by probing virtual neutral-to-acidic (`+D`) and neutral-to-basic (`+K`) single
     /// substitutions against [`Self::can_accept_positioned_substitutions`] (zero formula
@@ -632,61 +550,10 @@ pub(crate) fn classify_crop_tm_topology(
     )
 }
 
-/// Stack-allocated lockstep colloidal charge guard enforcing Bjellqvist pH 7.40 stability
-/// simultaneously across both a primary synthesized sequence frame (`base.span`) and an optional
-/// distinct cleaved mature core frame (`mature_biophys_span`) in $O(1)$ per candidate.
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct DualSpanColloidalGuard {
-    primary: ColloidalChargeGuard,
-    secondary: Option<ColloidalChargeGuard>,
-}
-
-impl DualSpanColloidalGuard {
-    #[must_use]
-    pub(crate) fn new(
-        primary: ColloidalSliceFrame<'_>,
-        secondary: Option<ColloidalSliceFrame<'_>>,
-        masked_cys: u16,
-    ) -> Option<Self> {
-        let primary_guard = ColloidalChargeGuard::new_in_frame(primary, masked_cys)?;
-        let secondary_guard = match secondary {
-            Some(sec) => Some(ColloidalChargeGuard::new_in_frame(sec, masked_cys)?),
-            None => None,
-        };
-        Some(Self {
-            primary: primary_guard,
-            secondary: secondary_guard,
-        })
-    }
-
-    /// Commits `subs` to all active frame guards if and only if EVERY active guard accepts them.
-    pub(crate) fn try_accept_positioned_substitutions(&mut self, subs: &[PositionedSub]) -> bool {
-        let Some(next_primary) = self.primary.can_accept_positioned_substitutions(subs) else {
-            return false;
-        };
-        let next_secondary = match self.secondary.as_ref() {
-            Some(sec) => {
-                let Some(next_sec) = sec.can_accept_positioned_substitutions(subs) else {
-                    return false;
-                };
-                Some(next_sec)
-            }
-            None => None,
-        };
-        self.primary.commit_composition(next_primary);
-        if let (Some(sec), Some(next_sec)) = (self.secondary.as_mut(), next_secondary) {
-            sec.commit_composition(next_sec);
-        }
-        true
-    }
-}
-
 /// Cumulatively filters ranked `PROSS` mutation candidates against Bjellqvist (1993, 1994) colloidal
-/// pH 7.40 precipitation/net-charge safety across `primary` and optional `secondary` frames
-/// in lockstep ($O(1)$ per candidate, terminal-position aware).
-pub(crate) fn filter_pross_proposals_colloidal_safe_dual(
-    primary: ColloidalSliceFrame<'_>,
-    secondary: Option<ColloidalSliceFrame<'_>>,
+/// pH 7.40 precipitation/net-charge safety in `frame` ($O(1)$ per candidate, terminal-position aware).
+pub(crate) fn filter_pross_proposals_colloidal_safe_in_frame(
+    frame: ColloidalSliceFrame<'_>,
     masked_cys: u16,
     ranked_proposals: &[pvault_3d::ProssRescueMutationDto],
     max_mutations: usize,
@@ -694,7 +561,7 @@ pub(crate) fn filter_pross_proposals_colloidal_safe_dual(
     if ranked_proposals.is_empty() || max_mutations == 0 {
         return Vec::new();
     }
-    let Some(mut guard) = DualSpanColloidalGuard::new(primary, secondary, masked_cys) else {
+    let Some(mut guard) = ColloidalChargeGuard::new_in_frame(frame, masked_cys) else {
         return Vec::new();
     };
     let mut accepted = Vec::with_capacity(max_mutations.min(ranked_proposals.len()));
@@ -729,9 +596,8 @@ pub(crate) fn filter_pross_proposals_colloidal_safe(
     ranked_proposals: &[pvault_3d::ProssRescueMutationDto],
     max_mutations: usize,
 ) -> Vec<pvault_3d::ProssRescueMutationDto> {
-    filter_pross_proposals_colloidal_safe_dual(
+    filter_pross_proposals_colloidal_safe_in_frame(
         ColloidalSliceFrame::full(wt_slice),
-        None,
         masked_cys,
         ranked_proposals,
         max_mutations,
@@ -762,17 +628,17 @@ fn parse_serp_patch_substitutions(
     (count > 0).then_some((subs, count))
 }
 
-/// Selects the first pre-parsed `SERp` candidate passing [`DualSpanColloidalGuard`] without
+/// Selects the first pre-parsed `SERp` candidate passing [`ColloidalChargeGuard`] without
 /// re-parsing substitution strings (`variants.rs::append_serp_variant` single-pass path).
 pub(crate) fn select_first_colloidal_safe_preparsed_serp_patch(
-    primary: ColloidalSliceFrame<'_>,
+    frame: ColloidalSliceFrame<'_>,
     masked_cys: u16,
     candidates: &[&[(Residue, pvault_core::types::ConstructPos1, Residue)]],
 ) -> Option<usize> {
     if candidates.is_empty() {
         return None;
     }
-    let mut guard = DualSpanColloidalGuard::new(primary, None, masked_cys)?;
+    let mut guard = ColloidalChargeGuard::new_in_frame(frame, masked_cys)?;
     for (idx, parsed_subs) in candidates.iter().enumerate() {
         if parsed_subs.is_empty() || parsed_subs.len() > 8 {
             continue;
@@ -796,11 +662,12 @@ pub(crate) fn select_first_colloidal_safe_preparsed_serp_patch(
     None
 }
 
-/// Cumulatively filters ranked `SERp` crystallization patches through lockstep
-/// [`DualSpanColloidalGuard`] across `primary` and optional `secondary` frames.
-pub(crate) fn filter_serp_patches_colloidal_safe_dual(
-    primary: ColloidalSliceFrame<'_>,
-    secondary: Option<ColloidalSliceFrame<'_>>,
+/// Cumulatively filters ranked `SERp` crystallization patches through the shared
+/// [`ColloidalChargeGuard`] (`INV-W1B-COLLOIDAL-SHARED-6`), returning `(accepted, all_blocked)`
+/// where `all_blocked == true` iff `ranked_patches` was non-empty and every candidate patch was
+/// rejected for violating pH 7.40 colloidal stability.
+pub(crate) fn filter_serp_patches_colloidal_safe(
+    wt_slice: &[Residue],
     masked_cys: u16,
     ranked_patches: &[pvault_3d::SerpPatchDto],
     max_patches: usize,
@@ -808,7 +675,9 @@ pub(crate) fn filter_serp_patches_colloidal_safe_dual(
     if ranked_patches.is_empty() || max_patches == 0 {
         return (Vec::new(), false);
     }
-    let Some(mut guard) = DualSpanColloidalGuard::new(primary, secondary, masked_cys) else {
+    let Some(mut guard) =
+        ColloidalChargeGuard::new_in_frame(ColloidalSliceFrame::full(wt_slice), masked_cys)
+    else {
         return (Vec::new(), false);
     };
     let mut accepted = Vec::with_capacity(max_patches.min(ranked_patches.len()));
@@ -824,25 +693,6 @@ pub(crate) fn filter_serp_patches_colloidal_safe_dual(
     }
     let all_blocked = accepted.is_empty();
     (accepted, all_blocked)
-}
-
-/// Cumulatively filters ranked `SERp` crystallization patches through the shared
-/// [`ColloidalChargeGuard`] (`INV-W1B-COLLOIDAL-SHARED-6`), returning `(accepted, all_blocked)`
-/// where `all_blocked == true` iff `ranked_patches` was non-empty and every candidate patch was
-/// rejected for violating pH 7.40 colloidal stability.
-pub(crate) fn filter_serp_patches_colloidal_safe(
-    wt_slice: &[Residue],
-    masked_cys: u16,
-    ranked_patches: &[pvault_3d::SerpPatchDto],
-    max_patches: usize,
-) -> (Vec<pvault_3d::SerpPatchDto>, bool) {
-    filter_serp_patches_colloidal_safe_dual(
-        ColloidalSliceFrame::full(wt_slice),
-        None,
-        masked_cys,
-        ranked_patches,
-        max_patches,
-    )
 }
 
 #[derive(Copy, Clone)]
@@ -1092,8 +942,7 @@ fn accumulate_domain_rescue_tracks(
 
     if !ctx.topology_class.is_outer_membrane_beta_barrel()
         && !ctx.antibody_ig_v
-        && GlobularRescueEligibility::evaluate(ctx.intent, Some(dom.fold_authority))
-            == GlobularRescueEligibility::Eligible
+        && dom.fold_authority != GlobularFoldAuthority::NonGlobularExtended
     {
         accumulate_domain_pross_candidates(
             dom,
@@ -1150,14 +999,10 @@ fn resolve_unified_pross_source(
 fn merge_unified_serp_patches(
     mut all_scored_serp: Vec<(f32, pvault_3d::SerpPatchDto)>,
     depth: UnifiedSerpDepthSummary,
-    intent: ConstructCompartmentIntent,
     construct_residues: &[Residue],
     raw_non_titratable_cys_masked: u16,
     max_patches: usize,
 ) -> (Vec<pvault_3d::SerpPatchDto>, Option<SerpRescueAbstention>) {
-    if intent == ConstructCompartmentIntent::Membrane {
-        return (Vec::new(), Some(SerpRescueAbstention::MembraneIntent));
-    }
     if !depth.any_globular_domain {
         return (Vec::new(), Some(SerpRescueAbstention::NonGlobularFold));
     }
@@ -1352,13 +1197,6 @@ fn check_unified_pross_abstention(
                 .to_owned(),
         ));
     }
-    if ctx.intent == ConstructCompartmentIntent::Membrane {
-        return Some((
-            ProssRescueAbstention::MembraneIntent,
-            "Membrane compartment intent active: 3D PROSS soluble-surface solubilization and SERp crystallization patch screening skipped to preserve lipid-facing transmembrane helices."
-                .to_owned(),
-        ));
-    }
     if serp_abstention == Some(SerpRescueAbstention::NonGlobularFold) {
         return Some((
             ProssRescueAbstention::NonGlobularFold,
@@ -1497,6 +1335,9 @@ pub(crate) fn evaluate_unified_domains_rescue_tracks(
         RescueEligibility::AbstainedMembraneIntent => {
             return abstained_membrane_intent_tracks(ctx.topology_class);
         }
+        RescueEligibility::Eligible if ctx.intent == ConstructCompartmentIntent::Membrane => {
+            return abstained_membrane_intent_tracks(ctx.topology_class);
+        }
         RescueEligibility::Eligible => {}
     }
     let colloidal_charge_policy = ColloidalChargeGuard::new_in_frame(
@@ -1521,7 +1362,6 @@ pub(crate) fn evaluate_unified_domains_rescue_tracks(
     let (serp_patches, serp_abstention) = merge_unified_serp_patches(
         std::mem::take(&mut acc.all_scored_serp),
         acc.serp_depth,
-        ctx.intent,
         ctx.construct_residues,
         ctx.raw_non_titratable_cys_masked,
         ctx.rescue_caps.1,
@@ -1545,262 +1385,6 @@ pub(crate) fn evaluate_unified_domains_rescue_tracks(
             rescue_note,
             pross_rescue_source: pross_source,
         }),
-    )
-}
-
-#[cfg(test)]
-pub(crate) struct StandaloneRescueInput<'a> {
-    pub(crate) construct_residues: &'a [Residue],
-    pub(crate) intent: ConstructCompartmentIntent,
-    pub(crate) fold_authority: Option<GlobularFoldAuthority>,
-    pub(crate) antibody_ig_v: bool,
-    pub(crate) topology_class: ChainTopologyClass,
-    pub(crate) precomputed_3d: Option<&'a PrecomputedCluster3d>,
-    pub(crate) surf_ctx: &'a Chain3dSurfaceAndContacts,
-    pub(crate) quaternary_interface_mask: &'a [bool],
-    pub(crate) cofactor_pocket_mask: &'a [bool],
-    pub(crate) mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
-}
-
-#[cfg(test)]
-struct TestRescueSurfaceInputs<'a> {
-    per_res_hse: Vec<pvault_3d::ResidueSpatialHotspot>,
-    proj: crate::projection::AtomConstructProjection,
-    construct_topo: FrameMaskRef<'a, Construct>,
-    atom_topo: pvault_core::types::FrameMask<ModelAtom>,
-    metal_pos: &'a [ConstructPos1],
-    masked_cys: u16,
-}
-
-#[cfg(test)]
-fn resolve_test_rescue_surface_inputs<'a>(
-    p3d_ctx: &PrecomputedCluster3d,
-    construct_residues: &[Residue],
-    ctx_3d: &'a RescueEval3dContext<'a>,
-    fallback_surf: Option<&'a Chain3dSurfaceAndContacts>,
-) -> TestRescueSurfaceInputs<'a> {
-    if let Some(fb) = fallback_surf {
-        TestRescueSurfaceInputs {
-            per_res_hse: fb.cached_active_hse.clone().unwrap_or_default(),
-            proj: fb.projection.clone().unwrap_or_else(|| {
-                crate::projection::AtomConstructProjection::build(p3d_ctx, construct_residues)
-            }),
-            construct_topo: fb.construct_topo_mask.as_ref(),
-            atom_topo: fb.atom_topo_mask.clone(),
-            metal_pos: fb
-                .surface_audit
-                .as_ref()
-                .map_or(&[][..], |s| s.metal_coordinated_residues.as_slice()),
-            masked_cys: fb.raw_non_titratable_cys_masked,
-        }
-    } else {
-        TestRescueSurfaceInputs {
-            per_res_hse: ctx_3d.cached_active_hse.unwrap_or(&[]).to_vec(),
-            proj: ctx_3d.projection.cloned().unwrap_or_else(|| {
-                crate::projection::AtomConstructProjection::build(p3d_ctx, construct_residues)
-            }),
-            construct_topo: ctx_3d
-                .construct_topology_exclude_mask
-                .unwrap_or(FrameMaskRef::new(&[])),
-            atom_topo: pvault_core::types::FrameMask::from_vec(
-                ctx_3d
-                    .atom_topology_exclude_mask
-                    .map_or(&[][..], FrameMaskRef::as_bool_slice)
-                    .to_vec(),
-            ),
-            metal_pos: ctx_3d.metal_coordinated_construct_positions.unwrap_or(&[]),
-            masked_cys: ctx_3d.raw_non_titratable_cys_masked,
-        }
-    }
-}
-
-#[cfg(test)]
-fn evaluate_single_domain_rescue_for_test(
-    construct_slice: PolypeptideSlice<'_>,
-    evo: Option<(&CladeConservationProfile, &HoistedClusterEpistasisTable)>,
-    ctx_3d: &RescueEval3dContext<'_>,
-    caps: (usize, usize),
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
-) -> (
-    ConstructRescueReportDto,
-    Option<ProssRescueAbstention>,
-    Option<SerpRescueAbstention>,
-) {
-    let Some(p3d_ctx) = ctx_3d.precomputed_3d else {
-        return (
-            no_3d_rescue_report(),
-            Some(ProssRescueAbstention::NoLinked3d),
-            Some(SerpRescueAbstention::NoLinked3d),
-        );
-    };
-    let construct_residues = construct_slice.residues();
-    let fallback_surf = (ctx_3d.cached_active_hse.is_none()
-        || ctx_3d.projection.is_none()
-        || ctx_3d.construct_topology_exclude_mask.is_none()
-        || ctx_3d.atom_topology_exclude_mask.is_none())
-    .then(|| {
-        crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
-            Some(p3d_ctx),
-            construct_slice,
-            ctx_3d.intent,
-            ctx_3d
-                .quaternary_interface_mask
-                .map_or(&[], FrameMaskRef::as_bool_slice),
-        )
-    });
-    let surf = resolve_test_rescue_surface_inputs(
-        p3d_ctx,
-        construct_residues,
-        ctx_3d,
-        fallback_surf.as_ref(),
-    );
-    let topology = crate::structural_model::DomainTopologySpan::from_segments_0based(
-        &[(0, construct_residues.len())],
-        construct_residues.len(),
-    )
-    .unwrap_or_else(|| {
-        crate::structural_model::DomainTopologySpan::Contiguous(
-            pvault_core::types::ConstructSpan1::from_raw_1based(1, 1)
-                .unwrap_or_else(|| unreachable!()),
-        )
-    });
-    let domain = ProjectedDomain3d {
-        topology,
-        residue_map: crate::structural_model::DomainResidueMap::identity(construct_residues.len()),
-        template: crate::surface_and_rescue::clone_p3d_for_test(p3d_ctx),
-        projection: surf.proj,
-        vetted_cofactor_contacts:
-            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::empty(),
-        verified_cofactor_spans: Vec::new(),
-        propagated_metal_cys_construct_indices: Vec::new(),
-        provenance_segments: Vec::new(),
-        per_res_hse: surf.per_res_hse,
-        max_sap_8a: fallback_surf
-            .as_ref()
-            .and_then(|fb| fb.surface_audit.as_ref())
-            .map_or(0.0, |s| s.max_sap_8a),
-        atom_topo_mask: surf.atom_topo,
-        fold_authority: ctx_3d
-            .fold_authority
-            .unwrap_or(GlobularFoldAuthority::GlobularCompact),
-    };
-    let evo_view = evo.map(|(clade_profile, hoisted)| DomainEvoView {
-        clade_profile,
-        hoisted,
-        aligned_cols: None,
-    });
-    let evaluated = [(domain, evo_view)];
-    let (pross_out, serp_out, meta) = evaluate_unified_domains_rescue_tracks(
-        &UnifiedRescueCtx {
-            rescue_eligibility: RescueEligibility::Eligible,
-            intent: ctx_3d.intent,
-            vault_name: ctx_3d.active_vault_name,
-            rescue_caps: caps,
-            antibody_ig_v: ctx_3d.antibody_ig_v,
-            topology_class: ctx_3d.topology_class,
-            construct_residues,
-            evaluated_domains: &evaluated,
-            quaternary_interface_mask: ctx_3d
-                .quaternary_interface_mask
-                .unwrap_or(FrameMaskRef::new(&[])),
-            merged_cofactor_pocket_mask: ctx_3d
-                .cofactor_pocket_mask
-                .unwrap_or(FrameMaskRef::new(&[])),
-            full_topo_mask: surf.construct_topo,
-            merged_metal_positions: surf.metal_pos,
-            raw_non_titratable_cys_masked: surf.masked_cys,
-            mpnn_models: ctx_3d.mpnn_models,
-        },
-        mpnn_cache,
-    );
-    let pross_abs = match &pross_out {
-        RescueTrackOutcome::Skipped(a) => Some(*a),
-        _ => None,
-    };
-    let serp_abs = match &serp_out {
-        RescueTrackOutcome::Skipped(a) => Some(*a),
-        _ => None,
-    };
-    (
-        rescue_outcomes_to_report_dto(pross_out, serp_out, meta),
-        pross_abs,
-        serp_abs,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn evaluate_standalone_3d_rescue_without_cluster(
-    construct_residues: &[Residue],
-    intent: ConstructCompartmentIntent,
-    precomputed_3d: Option<&PrecomputedCluster3d>,
-    surf_ctx: &Chain3dSurfaceAndContacts,
-    quaternary_interface_mask: &[bool],
-    cofactor_pocket_mask: &[bool],
-) -> ConstructRescueReportDto {
-    let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::default();
-    evaluate_standalone_3d_rescue_without_cluster_with_abstention(
-        &StandaloneRescueInput {
-            construct_residues,
-            intent,
-            fold_authority: None,
-            antibody_ig_v: false,
-            topology_class: ChainTopologyClass::Globular,
-            precomputed_3d,
-            surf_ctx,
-            quaternary_interface_mask,
-            cofactor_pocket_mask,
-            mpnn_models: None,
-        },
-        &mut mpnn_cache,
-    )
-    .0
-}
-
-#[cfg(test)]
-pub(crate) fn evaluate_standalone_3d_rescue_without_cluster_with_abstention(
-    inp: &StandaloneRescueInput<'_>,
-    mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
-) -> (
-    ConstructRescueReportDto,
-    Option<ProssRescueAbstention>,
-    Option<SerpRescueAbstention>,
-) {
-    let (Some(p3d_ctx), Some(hse_slice)) = (
-        inp.precomputed_3d,
-        inp.surf_ctx.cached_active_hse.as_deref(),
-    ) else {
-        return (
-            no_3d_rescue_report(),
-            Some(ProssRescueAbstention::NoLinked3d),
-            Some(SerpRescueAbstention::NoLinked3d),
-        );
-    };
-    evaluate_single_domain_rescue_for_test(
-        PolypeptideSlice::full_length(inp.construct_residues),
-        None,
-        &RescueEval3dContext {
-            precomputed_3d: Some(p3d_ctx),
-            cached_active_hse: Some(hse_slice),
-            projection: inp.surf_ctx.projection.as_ref(),
-            quaternary_interface_mask: Some(FrameMaskRef::new(inp.quaternary_interface_mask)),
-            cofactor_pocket_mask: Some(FrameMaskRef::new(inp.cofactor_pocket_mask)),
-            construct_topology_exclude_mask: Some(inp.surf_ctx.construct_topo_mask.as_ref()),
-            atom_topology_exclude_mask: Some(inp.surf_ctx.atom_topo_mask.as_ref()),
-            metal_coordinated_construct_positions: inp
-                .surf_ctx
-                .surface_audit
-                .as_ref()
-                .map(|s| s.metal_coordinated_residues.as_slice()),
-            intent: inp.intent,
-            fold_authority: inp.fold_authority,
-            raw_non_titratable_cys_masked: inp.surf_ctx.raw_non_titratable_cys_masked,
-            antibody_ig_v: inp.antibody_ig_v,
-            topology_class: inp.topology_class,
-            active_vault_name: None,
-            mpnn_models: inp.mpnn_models,
-        },
-        (8, 4),
-        mpnn_cache,
     )
 }
 
@@ -1900,7 +1484,6 @@ mod serp_colloidal_order_tests {
                 max_shallow_neff: 0.0,
                 max_shallow_rows: 0,
             },
-            ConstructCompartmentIntent::Cytosolic,
             &construct_residues,
             0,
             pvault_3d::MAX_REPORTED_SERP_PATCHES,

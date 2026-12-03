@@ -609,41 +609,86 @@ impl<F> AtomConstructProjection<F> {
         construct_residues: &[Residue],
     ) -> ChainSurfaceAuditDto {
         let template_coverage_pct = self.template_coverage_pct(construct_residues.len());
-        if self.is_identity {
+        let max_sap_8a = s.max_sap_8a;
+        let folded_surface_residues_count = s.folded_surface_residues_count;
+        let interchain_disulfide_cysteines_count = s.interchain_disulfide_cysteines_count;
+        let buried_free_cysteines_count = s.buried_free_cysteines_count;
+        let protected_interface_residues_count = s.protected_interface_residues_count;
+        let (
+            disulfide_pairs,
+            disulfide_pairs_total_count,
+            exposed_free_cysteines,
+            exposed_free_cysteines_total_count,
+            raw_metal_positions,
+        ) = if self.is_identity {
             let s_construct = s.filter_map_positions(|a_pos1| {
                 pvault_core::types::ConstructPos1::new(a_pos1.get())
             });
-            let (metal_coordinated_residues, metal_coordinated_cysteines_count) =
-                normalize_projected_metal_residues(
-                    s_construct.metal_coordinated_residues,
-                    construct_residues,
-                );
             let ss_total = s_construct
                 .disulfide_pairs_total_count
                 .max(u16::try_from(s_construct.disulfide_pairs.len()).unwrap_or(u16::MAX));
             let cys_total = s_construct
                 .exposed_free_cysteines_total_count
                 .max(u16::try_from(s_construct.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
-            return ChainSurfaceAuditDto {
-                max_sap_8a: s_construct.max_sap_8a,
-                folded_surface_residues_count: s_construct.folded_surface_residues_count,
-                disulfide_pairs: s_construct.disulfide_pairs,
-                disulfide_pairs_total_count: ss_total,
-                interchain_disulfide_cysteines_count: s_construct
-                    .interchain_disulfide_cysteines_count,
-                exposed_free_cysteines: s_construct.exposed_free_cysteines,
-                exposed_free_cysteines_total_count: cys_total,
-                buried_free_cysteines_count: s_construct.buried_free_cysteines_count,
-                metal_coordinated_cysteines_count,
-                metal_coordinated_residues,
-                protected_interface_residues_count: s_construct.protected_interface_residues_count,
-                template_accession: None,
-                template_source: None,
-                template_coverage_pct,
-                projected_domains: Vec::new(),
-            };
+            (
+                s_construct.disulfide_pairs,
+                ss_total,
+                s_construct.exposed_free_cysteines,
+                cys_total,
+                s_construct.metal_coordinated_residues,
+            )
+        } else {
+            let c_len = construct_residues.len();
+            let raw_ss_len = s.disulfide_pairs.len();
+            let raw_cys_len = s.exposed_free_cysteines.len();
+            let disulfide_pairs =
+                self.project_disulfide_pairs(s.disulfide_pairs, construct_residues);
+            let exposed_free_cysteines =
+                self.project_exposed_free_cysteines(s.exposed_free_cysteines, construct_residues);
+            let mapped_metal = s
+                .metal_coordinated_residues
+                .into_iter()
+                .filter_map(|p| self.map_atom_pos_to_construct(p, c_len).map(|(_, cp)| cp))
+                .collect();
+            let ss_total = reconcile_projected_total_count(
+                raw_ss_len,
+                pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES,
+                disulfide_pairs.len(),
+                s.disulfide_pairs_total_count,
+            );
+            let cys_total = reconcile_projected_total_count(
+                raw_cys_len,
+                pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES,
+                exposed_free_cysteines.len(),
+                s.exposed_free_cysteines_total_count,
+            );
+            (
+                disulfide_pairs,
+                ss_total,
+                exposed_free_cysteines,
+                cys_total,
+                mapped_metal,
+            )
+        };
+        let (metal_coordinated_residues, metal_coordinated_cysteines_count) =
+            normalize_projected_metal_residues(raw_metal_positions, construct_residues);
+        ChainSurfaceAuditDto {
+            max_sap_8a,
+            folded_surface_residues_count,
+            disulfide_pairs,
+            disulfide_pairs_total_count,
+            interchain_disulfide_cysteines_count,
+            exposed_free_cysteines,
+            exposed_free_cysteines_total_count,
+            buried_free_cysteines_count,
+            metal_coordinated_cysteines_count,
+            metal_coordinated_residues,
+            protected_interface_residues_count,
+            template_accession: None,
+            template_source: None,
+            template_coverage_pct,
+            projected_domains: Vec::new(),
         }
-        self.project_non_identity_surface_summary(s, construct_residues, template_coverage_pct)
     }
 
     fn map_atom_pos_to_construct(
@@ -702,56 +747,6 @@ impl<F> AtomConstructProjection<F> {
                 })
             })
             .collect()
-    }
-
-    fn project_non_identity_surface_summary(
-        &self,
-        s: pvault_3d::SpatialConservationSummaryDto<pvault_core::types::ModelAtom>,
-        construct_residues: &[Residue],
-        template_coverage_pct: Option<u8>,
-    ) -> ChainSurfaceAuditDto {
-        let c_len = construct_residues.len();
-        let raw_ss_len = s.disulfide_pairs.len();
-        let raw_cys_len = s.exposed_free_cysteines.len();
-        let disulfide_pairs = self.project_disulfide_pairs(s.disulfide_pairs, construct_residues);
-        let exposed_free_cysteines =
-            self.project_exposed_free_cysteines(s.exposed_free_cysteines, construct_residues);
-        let mapped_metal = s
-            .metal_coordinated_residues
-            .into_iter()
-            .filter_map(|p| self.map_atom_pos_to_construct(p, c_len).map(|(_, cp)| cp))
-            .collect();
-        let (metal_coordinated_residues, metal_coordinated_cysteines_count) =
-            normalize_projected_metal_residues(mapped_metal, construct_residues);
-        let ss_total = reconcile_projected_total_count(
-            raw_ss_len,
-            pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES,
-            disulfide_pairs.len(),
-            s.disulfide_pairs_total_count,
-        );
-        let cys_total = reconcile_projected_total_count(
-            raw_cys_len,
-            16,
-            exposed_free_cysteines.len(),
-            s.exposed_free_cysteines_total_count,
-        );
-        ChainSurfaceAuditDto {
-            max_sap_8a: s.max_sap_8a,
-            folded_surface_residues_count: s.folded_surface_residues_count,
-            disulfide_pairs,
-            disulfide_pairs_total_count: ss_total,
-            interchain_disulfide_cysteines_count: s.interchain_disulfide_cysteines_count,
-            exposed_free_cysteines,
-            exposed_free_cysteines_total_count: cys_total,
-            buried_free_cysteines_count: s.buried_free_cysteines_count,
-            metal_coordinated_cysteines_count,
-            metal_coordinated_residues,
-            protected_interface_residues_count: s.protected_interface_residues_count,
-            template_accession: None,
-            template_source: None,
-            template_coverage_pct,
-            projected_domains: Vec::new(),
-        }
     }
 }
 

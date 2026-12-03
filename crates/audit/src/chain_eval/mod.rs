@@ -4403,11 +4403,7 @@ mod wave2_periodic_and_composite_furin_tests {
             bound_cofactors: Vec::new(),
             cofactor_contact_positions: Vec::new(),
         };
-        let p3d = Arc::new(PrecomputedCluster3d {
-            rep_residues: t_res.clone(),
-            resolved_3d: resolved,
-            atoms0: atoms,
-        });
+        let p3d = Arc::new(PrecomputedCluster3d::new(t_res.clone(), resolved, atoms));
         let s0 = usize::from(s1 - 1);
         let e0 = usize::from(e1);
         let rmap = crate::structural_model::DomainResidueMap::contiguous(s0, e0);

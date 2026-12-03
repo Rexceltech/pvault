@@ -1007,9 +1007,9 @@ mod tests {
         let mut state0 = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(res, &atoms0, None)
             .expect("valid synthetic frame");
         state0.quality_q = quality_q;
-        PrecomputedCluster3d {
-            rep_residues: res.to_vec(),
-            resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+        PrecomputedCluster3d::new(
+            res.to_vec(),
+            pvault_storage::p3d::ResolvedSequenceEnsemble3D {
                 source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
                     chain_id: pvault_core::types::P3dChainId::new(0).expect("valid P3dChainId"),
                 },
@@ -1036,7 +1036,7 @@ mod tests {
                 cofactor_contact_positions: Vec::new(),
             },
             atoms0,
-        }
+        )
     }
 
     fn make_synthetic_afdb_track(res: &[Residue], quality_q: Vec<u8>) -> AfdbDisorderTrack {

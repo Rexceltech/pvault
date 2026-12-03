@@ -1521,9 +1521,9 @@ mod commit6_bayesian_tm_tests {
         for atom in &mut nan_atoms {
             atom.ca = [f32::NAN; 3];
         }
-        let p3d = PrecomputedCluster3d {
-            rep_residues: seq.clone(),
-            resolved_3d: ResolvedSequenceEnsemble3D {
+        let p3d = PrecomputedCluster3d::new(
+            seq.clone(),
+            ResolvedSequenceEnsemble3D {
                 source: EnsembleResolutionSource::LinkedStructureVault {
                     chain_id: P3dChainId::new(0).expect("chain_id"),
                 },
@@ -1549,8 +1549,8 @@ mod commit6_bayesian_tm_tests {
                 bound_cofactors: Vec::new(),
                 cofactor_contact_positions: Vec::new(),
             },
-            atoms0: nan_atoms,
-        };
+            nan_atoms,
+        );
         let proj = AtomConstructProjection {
             construct_to_atom: (0..len)
                 .map(|i| Some(ModelAtomIdx0::try_from_usize(i).expect("atom")))

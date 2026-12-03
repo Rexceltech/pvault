@@ -5,7 +5,6 @@ use crate::chain_eval::PrecomputedChainSpine;
 use crate::domak_3d::segment_construct_domains_domak_3d;
 use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto, ConstructTemplateMutationDto};
 use crate::projection::AtomConstructProjection;
-use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::nerf::dist_sq;
 use pvault_core::biophysics::{
     AaComposition, ConstructCompartmentIntent, InterDomainLinkerAuditDto,
@@ -2867,12 +2866,10 @@ impl<'a> ProjectedDsspBackbone<'a> {
         residues: &'a [Residue],
     ) -> Self {
         let n_atoms = p3d.atoms0.len();
-        let active_res = p3d.active_3d_residues();
-        let res_opt = (active_res.len() == n_atoms).then_some(active_res);
         let canon_gaps =
             canonicalize_polymer_gap_runs(&p3d.resolved_3d.ensemble.state0.gap_runs, n_atoms)
                 .into_owned();
-        let dssp = compute_dssp_secondary_structure_with_gaps(&p3d.atoms0, res_opt, &canon_gaps);
+        let dssp = p3d.dssp();
 
         let n = residues.len();
         let mut ss = vec![SecondaryStructure::Loop; n];

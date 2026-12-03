@@ -111,12 +111,7 @@ pub(crate) fn build_buried_structured_core_centroid_states(
     if atoms0.is_empty() || active_res.len() != atoms0.len() || centroid_residues.is_empty() {
         return Vec::new();
     }
-    let gap_runs = p3d.resolved_3d.ensemble.state0.gap_runs.as_slice();
-    let dssp = pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps(
-        atoms0,
-        Some(active_res),
-        gap_runs,
-    );
+    let dssp = p3d.dssp();
     let (hotspots, _) = pvault_3d::compute_spatial_conservation_and_hse(atoms0, None);
     let quality = p3d.quality_track();
     let exp_z = quality.exp_bfactor_z_scores(atoms0.len());
