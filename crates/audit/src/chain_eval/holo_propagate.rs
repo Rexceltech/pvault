@@ -891,34 +891,6 @@ struct SiteEvalEnv<'a> {
     gsh_guard: GshRedoxGuard,
 }
 
-#[inline]
-const fn is_trans_donor(r: Residue) -> bool {
-    matches!(r, Residue::C | Residue::H | Residue::D | Residue::E)
-}
-#[inline]
-const fn is_alk_donor(r: Residue) -> bool {
-    matches!(
-        r,
-        Residue::D | Residue::E | Residue::N | Residue::Q | Residue::S | Residue::T
-    )
-}
-#[inline]
-const fn is_mn_donor(r: Residue) -> bool {
-    matches!(
-        r,
-        Residue::H | Residue::D | Residue::E | Residue::N | Residue::Q | Residue::S | Residue::T
-    )
-}
-#[inline]
-const fn is_heme_axial(r: Residue) -> bool {
-    // Canonical heme iron axial ligands: Cys (P450), His, Tyr (catalase), Met (Cyt c),
-    // and Glu (cytochrome bd heme d, e.g. E. coli AppB/CydB Glu99; Safarian et al. 2019).
-    matches!(
-        r,
-        Residue::C | Residue::H | Residue::Y | Residue::M | Residue::E
-    )
-}
-
 fn has_compact_3donor_shell(
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
     donors: &[usize],
@@ -960,7 +932,7 @@ fn compute_alkaline_mean_ca_neighbors_10a(
         let Some(anchor) = atoms0.get(a_idx) else {
             continue;
         };
-        if !anchor.ca.iter().all(|v| v.is_finite()) {
+        if !pvault_3d::math::is_finite_xyz(anchor.ca) {
             return 0.0;
         }
         let local = atoms0
@@ -1024,19 +996,20 @@ fn tally_template_metal_donors(
     t_res: Residue,
     is_ss: bool,
 ) {
-    if is_trans_donor(t_res) && !is_ss {
+    use pvault_3d::MetalClass;
+    if MetalClass::TransitionThiolateImidazole.accepts_donor(t_res) && !is_ss {
         ms.template_transition_donors = ms.template_transition_donors.saturating_add(1);
     }
     if matches!(t_res, Residue::C | Residue::H) && !is_ss {
         ms.template_soft_ch_donors = ms.template_soft_ch_donors.saturating_add(1);
     }
-    if is_alk_donor(t_res) {
+    if MetalClass::AlkalineEarthHard.accepts_donor(t_res) {
         ms.template_alkaline_donors = ms.template_alkaline_donors.saturating_add(1);
     }
     if matches!(t_res, Residue::D | Residue::E) {
         ms.template_acidic_de_donors = ms.template_acidic_de_donors.saturating_add(1);
     }
-    if is_mn_donor(t_res) {
+    if MetalClass::ManganeseRedox.accepts_donor(t_res) {
         ms.template_mn_donors = ms.template_mn_donors.saturating_add(1);
     }
     if matches!(t_res, Residue::H | Residue::D | Residue::E) {
@@ -1059,7 +1032,11 @@ fn tally_query_metal_donors(
     a_idx: usize,
     out: &mut QueryMetalDonorIndices,
 ) {
-    if is_trans_donor(t_res) && !is_ss && is_trans_donor(q_res) {
+    use pvault_3d::MetalClass;
+    if MetalClass::TransitionThiolateImidazole.accepts_donor(t_res)
+        && !is_ss
+        && MetalClass::TransitionThiolateImidazole.accepts_donor(q_res)
+    {
         ms.query_transition_donors = ms.query_transition_donors.saturating_add(1);
         out.trans.push(a_idx);
     }
@@ -1069,14 +1046,18 @@ fn tally_query_metal_donors(
     {
         ms.query_soft_ch_donors = ms.query_soft_ch_donors.saturating_add(1);
     }
-    if is_alk_donor(t_res) && is_alk_donor(q_res) {
+    if MetalClass::AlkalineEarthHard.accepts_donor(t_res)
+        && MetalClass::AlkalineEarthHard.accepts_donor(q_res)
+    {
         ms.query_alkaline_donors = ms.query_alkaline_donors.saturating_add(1);
         out.alk.push(a_idx);
     }
     if matches!(t_res, Residue::D | Residue::E) && matches!(q_res, Residue::D | Residue::E) {
         ms.query_acidic_de_donors = ms.query_acidic_de_donors.saturating_add(1);
     }
-    if is_mn_donor(t_res) && is_mn_donor(q_res) {
+    if MetalClass::ManganeseRedox.accepts_donor(t_res)
+        && MetalClass::ManganeseRedox.accepts_donor(q_res)
+    {
         ms.query_mn_donors = ms.query_mn_donors.saturating_add(1);
         out.mn.push(a_idx);
     }
@@ -1126,7 +1107,10 @@ fn compute_site_stats(
                 q_cys += 1;
             }
             tally_query_metal_donors(&mut ms, t_res, q_res, is_ss, a_idx, &mut donor_idx);
-            if is_heme_axial(t_res) && !is_ss && is_heme_axial(q_res) {
+            if pvault_3d::MetalLigandClass::PorphyrinHeme.accepts_donor(t_res)
+                && !is_ss
+                && pvault_3d::MetalLigandClass::PorphyrinHeme.accepts_donor(q_res)
+            {
                 q_heme += 1;
             }
         }

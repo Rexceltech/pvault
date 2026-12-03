@@ -54,6 +54,37 @@ pub const MAX_PEPTIDE_BOND_GAP_SQ: f32 =
 /// Alias for squared peptide `C_{i-1} - N_i` contiguity threshold (`6.25 Å²`).
 pub const PEPTIDE_BREAK_C_N_DIST_SQ_MAX: f32 = MAX_PEPTIDE_BOND_GAP_SQ;
 
+/// Returns `true` iff adjacent backbone residues `(prev, next)` carry finite peptide-bond anchor
+/// atoms (`prev.c`, `next.n`) within the covalent peptide-bond contiguity threshold
+/// (`d(C_{i-1}, N_i)^2 <= 6.25 Å²`).
+#[inline]
+#[must_use]
+pub fn has_peptide_bond_continuity(
+    prev: &BackboneResidueAtoms,
+    next: &BackboneResidueAtoms,
+) -> bool {
+    crate::math::dist_sq_finite(prev.c, next.n).is_some_and(|sq| sq <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX)
+}
+
+/// Returns `true` iff `right_idx` is a valid interior index (`0 < right_idx < atoms.len()`), is
+/// not preceded by an explicit [`PolymerGapRun`], and satisfies [`has_peptide_bond_continuity`]
+/// with `atoms[right_idx - 1]`.
+#[inline]
+#[must_use]
+pub fn has_backbone_peptide_continuity(
+    atoms: &[BackboneResidueAtoms],
+    canon_gaps: &[PolymerGapRun],
+    right_idx: usize,
+) -> bool {
+    if right_idx == 0
+        || right_idx >= atoms.len()
+        || pvault_core::types::has_gap_run_at_slice(canon_gaps, right_idx)
+    {
+        return false;
+    }
+    has_peptide_bond_continuity(&atoms[right_idx - 1], &atoms[right_idx])
+}
+
 /// Serialized v3 `AnchoredTorsionFrame` 16-byte header size (`num_res: u32, num_anchors: u16, num_gap_runs: u16, num_chis: u32, flags: u16, reserved: u16`).
 pub const TORSION_FRAME_V3_HEADER_BYTES: usize = 16;
 /// v3 `flags` bit 0: explicit 3-byte [`QuantizedBondAngleResiduals`] array is present.

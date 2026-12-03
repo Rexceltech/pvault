@@ -7,8 +7,8 @@ use super::dto::{
     PerResidue3dQuality, ProssRescueMutationDto, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
     SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, compute_experimental_bfactor_z_scores,
 };
-use crate::math::{cross, dist_sq, dot, sub};
-use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, dihedral_angle};
+use crate::math::{cross, dist_sq, dot, is_finite_xyz, sub};
+use crate::nerf::{BackboneResidueAtoms, dihedral_angle, has_peptide_bond_continuity};
 use crate::state3di::{compute_virtual_center, resolve_residue_cb};
 use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
 use pvault_core::types::{
@@ -72,11 +72,6 @@ pub enum ProssBackboneFilter<'a> {
 }
 
 #[inline]
-const fn is_finite_xyz(p: [f32; 3]) -> bool {
-    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
-}
-
-#[inline]
 fn is_positive_phi_glycine_canonical(
     atoms: &[BackboneResidueAtoms],
     idx: usize,
@@ -91,14 +86,10 @@ fn is_positive_phi_glycine_canonical(
     }
     let prev = &atoms[idx - 1];
     let curr = &atoms[idx];
-    if !is_finite_xyz(prev.c)
-        || !is_finite_xyz(curr.n)
+    if !has_peptide_bond_continuity(prev, curr)
         || !is_finite_xyz(curr.ca)
         || !is_finite_xyz(curr.c)
     {
-        return false;
-    }
-    if dist_sq(prev.c, curr.n) > PEPTIDE_BREAK_C_N_DIST_SQ_MAX {
         return false;
     }
     let b1 = sub(curr.ca, curr.n);

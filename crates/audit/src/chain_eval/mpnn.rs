@@ -86,10 +86,7 @@ const fn mix_splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-#[inline]
-fn is_finite_xyz(p: [f32; 3]) -> bool {
-    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
-}
+use pvault_3d::math::is_finite_xyz;
 
 struct Digest128 {
     lo: u64,

@@ -1263,3 +1263,119 @@ fn quantized_chi1_sg_overshoot_recovers_convergent_disulfide_and_vetoes_free_thi
     .expect("backbone-only convergent disulfide");
     assert_eq!(no_sg.evidence, DisulfideEvidenceKind::CbConvergentNoSg);
 }
+
+#[test]
+fn unified_metal_and_heme_donor_chemistry_matches_canonical_classes() {
+    use super::super::cmm::MetalClass;
+    use super::super::holo_metal::MetalLigandClass;
+
+    // PorphyrinHeme unified on {C, H, Y, M, E} (including cytochrome bd heme d axial Glu99)
+    for r in [Residue::C, Residue::H, Residue::Y, Residue::M, Residue::E] {
+        assert!(MetalLigandClass::PorphyrinHeme.accepts_donor(r));
+    }
+    for r in [Residue::D, Residue::A, Residue::K, Residue::W] {
+        assert!(!MetalLigandClass::PorphyrinHeme.accepts_donor(r));
+    }
+
+    // Transition/Fe-S: {C, H, D, E}
+    for mc in [
+        MetalClass::TransitionThiolateImidazole,
+        MetalClass::IronSulfurCluster,
+    ] {
+        for r in [Residue::C, Residue::H, Residue::D, Residue::E] {
+            assert!(mc.accepts_donor(r));
+        }
+        for r in [Residue::N, Residue::Q, Residue::S, Residue::T, Residue::A] {
+            assert!(!mc.accepts_donor(r));
+        }
+    }
+
+    // Mn: {H, D, E, N, Q, S, T}; Alkaline Earth: {D, E, N, Q, S, T}
+    assert!(MetalClass::ManganeseRedox.accepts_donor(Residue::H));
+    assert!(!MetalClass::AlkalineEarthHard.accepts_donor(Residue::H));
+    for r in [
+        Residue::D,
+        Residue::E,
+        Residue::N,
+        Residue::Q,
+        Residue::S,
+        Residue::T,
+    ] {
+        assert!(MetalClass::ManganeseRedox.accepts_donor(r));
+        assert!(MetalClass::AlkalineEarthHard.accepts_donor(r));
+    }
+    assert!(!MetalClass::ManganeseRedox.accepts_donor(Residue::C));
+    assert!(!MetalClass::AlkalineEarthHard.accepts_donor(Residue::C));
+}
+
+#[test]
+fn apo_metal_3d_selection_fails_closed_on_oob_indices_and_partial_nan_fallback() {
+    use pvault_core::prosite::{MetalClusterStoichiometry, StructuralMetalMotifSpan};
+
+    let mk_atom = |cb: [f32; 3]| BackboneResidueAtoms {
+        n: [cb[0] - 1.2, cb[1] - 0.8, cb[2]],
+        ca: [cb[0], cb[1] - 1.5, cb[2]],
+        c: [cb[0] + 1.2, cb[1] - 0.8, cb[2]],
+        o: [cb[0] + 1.2, cb[1] - 2.0, cb[2]],
+        cb,
+    };
+    let mut atoms = vec![
+        mk_atom([0.0, 0.0, 0.0]),
+        mk_atom([3.8, 0.0, 0.0]),
+        mk_atom([1.9, 3.3, 0.0]),
+        mk_atom([1.9, 1.1, 3.1]),
+    ];
+    // Regular tetrahedron passes variance check
+    assert!(valid_apo_metal_tetrad_cb_variance(&atoms, [0, 1, 2, 3]).is_some());
+    // Out-of-bounds index fails closed without panicking
+    assert!(valid_apo_metal_tetrad_cb_variance(&atoms, [0, 1, 2, 99]).is_none());
+
+    // Partially-NaN fallback ligand set must fail closed to Refuted (never drop NaN via f32::max/min)
+    atoms[3] = BackboneResidueAtoms {
+        n: [f32::NAN; 3],
+        ca: [f32::NAN; 3],
+        c: [f32::NAN; 3],
+        o: [f32::NAN; 3],
+        cb: [f32::NAN; 3],
+    };
+    assert!(valid_apo_metal_tetrad_cb_variance(&atoms, [0, 1, 2, 3]).is_none());
+    assert!(max_pairwise_cb_dist_sq(&atoms, &[0, 1, 2, 3]).is_none());
+    assert!(min_cross_knuckle_cb_dist_sq(&atoms, &[0, 1], &[2, 3]).is_none());
+
+    let span = StructuralMetalMotifSpan {
+        motif_id: "radical_sam_cxxxcyyc",
+        stoichiometry: MetalClusterStoichiometry::Mononuclear3,
+        start_pos: 1,
+        end_pos: 4,
+        n_knuckle_ligands: vec![1, 2],
+        c_knuckle_ligands: vec![3, 4],
+        n_knuckle_candidates: Vec::new(),
+        c_knuckle_candidates: Vec::new(),
+    };
+    let seq = [Residue::C, Residue::C, Residue::C, Residue::C];
+    assert_eq!(
+        select_apo_metal_span_3d_atoms(&ApoMetalSpanCandidates {
+            construct_residues: &seq,
+            span: &span,
+            n_candidates: &[],
+            c_candidates: &[],
+            default_n_atoms: &[0, 1],
+            default_c_atoms: &[2, 3], // idx 3 has NaN CB
+            atoms: &atoms,
+        }),
+        ApoMetalSpanSelection::Refuted
+    );
+    // Out-of-bounds default atom index also fails closed to Refuted
+    assert_eq!(
+        select_apo_metal_span_3d_atoms(&ApoMetalSpanCandidates {
+            construct_residues: &seq,
+            span: &span,
+            n_candidates: &[],
+            c_candidates: &[],
+            default_n_atoms: &[0, 1],
+            default_c_atoms: &[2, 99],
+            atoms: &atoms,
+        }),
+        ApoMetalSpanSelection::Refuted
+    );
+}

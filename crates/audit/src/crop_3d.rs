@@ -3590,7 +3590,7 @@ pub(crate) struct DualTrackMembraneSlabs3d {
 fn mapped_finite_atom(track: Tm3dTemplateTrack<'_>, q0: usize) -> Option<usize> {
     let a_idx = track.proj.construct_to_atom_usize(q0)?;
     let atom = track.p3d_ctx.atoms0.get(a_idx)?;
-    atom.ca.iter().all(|c| c.is_finite()).then_some(a_idx)
+    pvault_3d::math::is_finite_xyz(atom.ca).then_some(a_idx)
 }
 
 #[inline]
@@ -3612,12 +3612,7 @@ fn atom_step_crosses_polymer_gap(
         return true;
     }
     if next_a == prev_a + 1 {
-        let prev = &atoms0[prev_a];
-        let next = &atoms0[next_a];
-        if !prev.c.iter().all(|v| v.is_finite()) || !next.n.iter().all(|v| v.is_finite()) {
-            return true;
-        }
-        return dist_sq(next.n, prev.c) > pvault_3d::nerf::PEPTIDE_BREAK_C_N_DIST_SQ_MAX;
+        return !pvault_3d::nerf::has_peptide_bond_continuity(&atoms0[prev_a], &atoms0[next_a]);
     }
     false
 }

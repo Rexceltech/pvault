@@ -60,14 +60,18 @@ impl HoloCofactorMetalMasks {
 
 #[inline]
 const fn is_chelating_holo_residue(r: Residue) -> bool {
-    matches!(r, Residue::C | Residue::H | Residue::D | Residue::E)
+    super::cmm::MetalClass::TransitionThiolateImidazole.accepts_donor(r)
 }
 
-/// Canonical axial protein ligands coordinating heme/porphyrin iron (`His`, `Cys` [P450/NOS],
-/// `Tyr` [catalase], and `Met` [cytochrome *c* `Met80`]; Bowman & Bren 2008; Poulos 2014).
+/// Canonical axial protein ligands coordinating heme/porphyrin iron (`Cys` [P450/NOS], `His`,
+/// `Tyr` [catalase], `Met` [cytochrome *c* `Met80`], and `Glu` [cytochrome *bd* heme *d* `Glu99`,
+/// e.g. *E. coli* AppB/CydB; Bowman & Bren 2008; Poulos 2014; Safarian et al. 2019]).
 #[inline]
 const fn is_heme_axial_holo_residue(r: Residue) -> bool {
-    matches!(r, Residue::C | Residue::H | Residue::Y | Residue::M)
+    matches!(
+        r,
+        Residue::C | Residue::H | Residue::Y | Residue::M | Residue::E
+    )
 }
 
 #[inline]
@@ -372,8 +376,8 @@ fn select_verified_holo_subcores(
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MetalLigandClass {
-    /// Porphyrin/heme axial iron ligation (`{Cys, His, Tyr, Met}`, `min_k_template = 1`;
-    /// Bowman & Bren 2008; Poulos 2014).
+    /// Porphyrin/heme axial iron ligation (`{Cys, His, Tyr, Met, Glu}`, `min_k_template = 1`;
+    /// Bowman & Bren 2008; Poulos 2014; Safarian et al. 2019).
     PorphyrinHeme = 1,
     /// Non-porphyrin transition metals and Fe-S metalloclusters (`{Cys, His, Asp, Glu}`,
     /// `min_k_template = 2`, mixed-cofactor shell gating when organic ligands co-occur; Harding 2004).

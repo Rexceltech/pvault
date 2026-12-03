@@ -319,10 +319,7 @@ pub(crate) struct SiblingMatchContext {
     chain_cache: BTreeMap<P3dChainId, Option<CachedSiblingChain>>,
 }
 
-#[inline]
-fn is_finite_vec3(v: [f32; 3]) -> bool {
-    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
-}
+use pvault_3d::math::is_finite_xyz as is_finite_vec3;
 
 fn finite_ca_aabb(atoms: &[BackboneResidueAtoms]) -> Option<([f32; 3], [f32; 3])> {
     let mut min_v = [f32::INFINITY; 3];

@@ -49,7 +49,7 @@ use super::thiolate_cluster::{
     ThiolateClusterCommit, run_dense_metallothionein_thiolate_cage_step,
 };
 use crate::nerf::{
-    AnchoredTorsionFrame, BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, dist_sq, dot, sub,
+    AnchoredTorsionFrame, BackboneResidueAtoms, dist_sq, dot, has_peptide_bond_continuity, sub,
 };
 use crate::sidechain::{
     HisDonorAtoms, frame_has_authentic_sidechain_chis, try_reconstruct_cys_sg_from_frame,
@@ -153,7 +153,7 @@ pub(super) fn effective_cys_metal_sep(
     let sep = polymer_sep_slice(gap_runs, lo, hi);
     if lo + 1 == hi
         && !has_gap_run_at_slice(gap_runs, hi)
-        && dist_sq(atoms[lo].c, atoms[hi].n) > PEPTIDE_BREAK_C_N_DIST_SQ_MAX
+        && !has_peptide_bond_continuity(&atoms[lo], &atoms[hi])
     {
         7
     } else {
@@ -874,6 +874,14 @@ pub(super) fn audit_3d_cysteines(
         metal_coordinated_residues,
     }
 }
+
+pub use super::apo_metal::{
+    APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ, APO_METAL_MONONUCLEAR3_MAX_CB_SQ,
+    APO_METAL_TETRAD_MAX_CB_VARIANCE, APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ, ApoMetalSpanCandidates,
+    ApoMetalSpanSelection, any_atom_is_covalent_sg_disulfide, max_pairwise_cb_dist_sq,
+    min_cross_knuckle_cb_dist_sq, select_apo_metal_span_3d_atoms,
+    valid_apo_metal_tetrad_cb_variance,
+};
 
 #[cfg(test)]
 #[path = "cys_metal_tests.rs"]

@@ -15,7 +15,7 @@ use super::dto::{
 use super::is_mask_set;
 use super::sap_electrostatics::{SapSurfaceOutcome, compute_sap_surface_only};
 use crate::math::{dist_sq, dot, normalize, orthogonal_unit_axis_checked, sub};
-use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX};
+use crate::nerf::{BackboneResidueAtoms, has_peptide_bond_continuity};
 use crate::state3di::{
     CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, calc_virtual_cb, resolve_residue_cb,
 };
@@ -641,13 +641,13 @@ pub(super) fn is_peptide_window_contiguous(
     if gap_runs.is_empty() {
         (start..end_inclusive).all(|k| {
             dist_sq(atoms[k].ca, atoms[k + 1].ca) <= CA_CONTIGUOUS_DIST_SQ_MAX
-                && dist_sq(atoms[k].c, atoms[k + 1].n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX
+                && has_peptide_bond_continuity(&atoms[k], &atoms[k + 1])
         })
     } else {
         (start..end_inclusive).all(|k| {
             !has_gap_run_at_slice(gap_runs, k + 1)
                 && dist_sq(atoms[k].ca, atoms[k + 1].ca) <= CA_CONTIGUOUS_DIST_SQ_MAX
-                && dist_sq(atoms[k].c, atoms[k + 1].n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX
+                && has_peptide_bond_continuity(&atoms[k], &atoms[k + 1])
         })
     }
 }

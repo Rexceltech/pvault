@@ -237,7 +237,7 @@ fn unit_sidechain_dir(
     is_gly: bool,
 ) -> ([f32; 3], bool) {
     let atom = &atoms0[a_idx];
-    if !is_gly && atom.cb.iter().all(|c| c.is_finite()) {
+    if !is_gly && pvault_3d::math::is_finite_xyz(atom.cb) {
         let d = [
             atom.cb[0] - atom.ca[0],
             atom.cb[1] - atom.ca[1],
@@ -257,8 +257,8 @@ fn unit_sidechain_dir(
         let p_prev = atoms0[a_idx - 1].ca;
         let p_cur = atom.ca;
         let p_next = atoms0[a_idx + 1].ca;
-        if p_prev.iter().all(|c| c.is_finite())
-            && p_next.iter().all(|c| c.is_finite())
+        if pvault_3d::math::is_finite_xyz(p_prev)
+            && pvault_3d::math::is_finite_xyz(p_next)
             && dist_sq(p_prev, p_cur) <= 25.0
             && dist_sq(p_cur, p_next) <= 25.0
         {
@@ -301,7 +301,7 @@ fn collect_structured_track_atoms(
         let Some(atom) = atoms0.get(a_idx) else {
             continue;
         };
-        if !atom.ca.iter().all(|c| c.is_finite())
+        if !pvault_3d::math::is_finite_xyz(atom.ca)
             || !quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
         {
             continue;
@@ -362,7 +362,7 @@ fn collect_span_modeled_core_atoms(
         let Some(atom) = atoms0.get(a_idx) else {
             continue;
         };
-        if !atom.ca.iter().all(|c| c.is_finite()) {
+        if !pvault_3d::math::is_finite_xyz(atom.ca) {
             continue;
         }
         let Ok(q0_u16) = u16::try_from(q0) else {
@@ -761,7 +761,7 @@ fn pdom_span_is_modeled_globular_3d(
         for q0 in s0..e0 {
             if let Some(a_idx) = track.proj.construct_to_atom_usize(q0)
                 && let Some(atom) = atoms0.get(a_idx)
-                && atom.ca.iter().all(|c| c.is_finite())
+                && pvault_3d::math::is_finite_xyz(atom.ca)
             {
                 modeled += 1;
                 if q0 < tm_s0 {

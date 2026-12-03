@@ -25,7 +25,8 @@ use crate::variants::{VariantProtectedCys, VariantSynthesisContext, synthesize_v
 use pvault_3d::PerResidue3dQuality;
 use pvault_3d::dssp::DsspAssignment;
 use pvault_3d::math::dist_sq;
-use pvault_3d::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX};
+use pvault_3d::math::is_finite_xyz;
+use pvault_3d::nerf::{BackboneResidueAtoms, has_backbone_peptide_continuity};
 use pvault_3d::state3di::{CA_BLOCK_LEN, CaBlockAabb};
 use pvault_core::biophysics::{
     AaComposition, BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions,
@@ -400,11 +401,6 @@ const _: () = assert!(core::mem::size_of::<TerminalDsspCutKind>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TerminalDsspCutKind>>() == 1);
 
 #[inline]
-fn is_finite_xyz(p: [f32; 3]) -> bool {
-    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
-}
-
-#[inline]
 const fn same_structured_dssp_element(
     a: SecondaryStructure,
     b: SecondaryStructure,
@@ -414,22 +410,6 @@ const fn same_structured_dssp_element(
         (SecondaryStructure::Sheet, SecondaryStructure::Sheet) => Some(SecondaryStructure::Sheet),
         _ => None,
     }
-}
-
-#[inline]
-fn has_backbone_peptide_continuity(
-    atoms: &[BackboneResidueAtoms],
-    canon_gaps: &[PolymerGapRun],
-    right_idx: usize,
-) -> bool {
-    if right_idx == 0 || right_idx >= atoms.len() || has_gap_run_at_slice(canon_gaps, right_idx) {
-        return false;
-    }
-    let prev = &atoms[right_idx - 1];
-    let curr = &atoms[right_idx];
-    is_finite_xyz(prev.c)
-        && is_finite_xyz(curr.n)
-        && dist_sq(prev.c, curr.n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX
 }
 
 fn resolve_target_core_bounds_0based(

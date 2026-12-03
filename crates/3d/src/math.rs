@@ -1,5 +1,24 @@
 //! Shared Inline 3D Euclidean Vector, Distance & Orthonormal Basis Primitives (`pvault_3d::math`).
 
+/// Returns `true` iff all three Cartesian coordinates of `p` are finite (neither `NaN` nor `+/-Inf`).
+#[inline]
+#[must_use]
+pub const fn is_finite_xyz(p: [f32; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+/// Computes the squared Euclidean distance between two 3D points, returning `None` if either
+/// point contains non-finite coordinates or the squared distance overflows to infinity.
+#[inline]
+#[must_use]
+pub fn dist_sq_finite(a: [f32; 3], b: [f32; 3]) -> Option<f32> {
+    if !is_finite_xyz(a) || !is_finite_xyz(b) {
+        return None;
+    }
+    let sq = dist_sq(a, b);
+    sq.is_finite().then_some(sq)
+}
+
 /// Subtracts two 3D vectors (`a - b`).
 #[inline]
 #[must_use]
@@ -349,5 +368,24 @@ mod tests {
         let inf_mat = [[1.0, 0.0, 0.0], [0.0, f64::INFINITY, 0.0], [0.0, 0.0, 3.0]];
         assert!(sym3x3_eigenvalues_desc(inf_mat).is_none());
         assert!(jacobi_eigenvectors_sym3x3(inf_mat).is_none());
+    }
+
+    #[test]
+    fn is_finite_xyz_and_dist_sq_finite_fail_closed_on_nan_and_inf() {
+        assert!(is_finite_xyz([1.0, -2.5, 0.0]));
+        assert!(!is_finite_xyz([f32::NAN, 0.0, 0.0]));
+        assert!(!is_finite_xyz([0.0, f32::INFINITY, 0.0]));
+        assert!(!is_finite_xyz([0.0, 0.0, f32::NEG_INFINITY]));
+
+        assert_eq!(dist_sq_finite([0.0, 0.0, 0.0], [3.0, 4.0, 0.0]), Some(25.0));
+        assert_eq!(dist_sq_finite([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            dist_sq_finite([0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            dist_sq_finite([-f32::MAX, 0.0, 0.0], [f32::MAX, 0.0, 0.0]),
+            None
+        );
     }
 }

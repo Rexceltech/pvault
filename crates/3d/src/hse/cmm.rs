@@ -8,10 +8,10 @@
 //! than computing physical metal-centered Bond Valence Sum (BVS), Valence Vector Sum (VECSUM), or
 //! coordination-polyhedron geometry RMSD (gRMSD).
 
-use crate::math::{dist_sq, dot, sub};
+use crate::math::{dist_sq, dot, is_finite_xyz, sub};
 use crate::nerf::BackboneResidueAtoms;
 use crate::state3di::resolve_residue_cb;
-use pvault_core::types::CofactorCode;
+use pvault_core::types::{CofactorCode, Residue};
 
 /// Maximum squared distance (`6.0 Å * 6.0 Å = 36.0 Å²`) from an alkaline-earth anchor pocket
 /// centroid to a coordinating backbone carbonyl oxygen `O` (Harding 2004 EF-hand / C2 shell).
@@ -65,6 +65,32 @@ impl MetalClass {
             }
         } else {
             None
+        }
+    }
+
+    /// Returns `true` iff `r` is an accepted sidechain donor residue for this metal coordination
+    /// chemistry class (`INV-CMM-1`, `INV-LANE1-METAL-COFACTOR-5`; Harding 2004; Andreini et al. 2008).
+    #[inline]
+    #[must_use]
+    pub const fn accepts_donor(self, r: Residue) -> bool {
+        match self {
+            Self::TransitionThiolateImidazole | Self::IronSulfurCluster => {
+                matches!(r, Residue::C | Residue::H | Residue::D | Residue::E)
+            }
+            Self::ManganeseRedox => matches!(
+                r,
+                Residue::H
+                    | Residue::D
+                    | Residue::E
+                    | Residue::N
+                    | Residue::Q
+                    | Residue::S
+                    | Residue::T
+            ),
+            Self::AlkalineEarthHard => matches!(
+                r,
+                Residue::D | Residue::E | Residue::N | Residue::Q | Residue::S | Residue::T
+            ),
         }
     }
 }
@@ -170,11 +196,6 @@ pub struct MetalShellGeometrySummary {
     /// Mean non-local $C_\alpha$ neighbors within $10.0\text{ \AA}$ (`|i - j| > 1`) across
     /// conserved alkaline-earth donor residues (`0.0` when uncomputed or non-finite).
     pub alkaline_mean_ca_neighbors_10a: f32,
-}
-
-#[inline]
-const fn is_finite_xyz(p: [f32; 3]) -> bool {
-    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
 }
 
 /// Counts backbone carbonyl (`C=O`) oxygens in `cluster_indices` whose `C -> O` bond vector points

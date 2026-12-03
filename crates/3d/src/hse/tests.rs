@@ -493,8 +493,9 @@ fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
 #[test]
 fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 1. Verify production submodule line budgets (strictly <= 900 lines each)
-    let prod_files: [(&str, &str); 14] = [
+    let prod_files: [(&str, &str); 15] = [
         ("mod.rs", include_str!("mod.rs")),
+        ("apo_metal.rs", include_str!("apo_metal.rs")),
         ("contacts.rs", include_str!("contacts.rs")),
         ("coord_mode.rs", include_str!("coord_mode.rs")),
         ("dto.rs", include_str!("dto.rs")),

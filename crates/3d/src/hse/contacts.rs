@@ -116,10 +116,7 @@ impl<'a> SiteFusionTrackInput<'a> {
     }
 }
 
-#[inline]
-const fn is_finite_xyz(p: [f32; 3]) -> bool {
-    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
-}
+use crate::math::is_finite_xyz;
 
 /// Returns a per-atom boolean mask (`len == atoms.len()`) marking structured (non-disordered,
 /// non-mobile) atoms that form at least one long-range tertiary $C_\alpha - C_\alpha$ contact
