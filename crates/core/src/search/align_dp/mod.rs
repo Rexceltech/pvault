@@ -1,5 +1,6 @@
 //! Two-Pass Thresholded Affine-Gap BLOSUM62 Aligner (`pvault_core::search::align_dp`).
 
+mod dp_driver;
 pub mod fast_trim;
 pub mod joint_3di_dp;
 pub mod pssm_dp;
@@ -536,22 +537,11 @@ pub(super) fn select_ge_packed(a: i64, b: i64) -> i64 {
     core::hint::select_unpredictable(ge_packed_score(a, b), a, b)
 }
 
-/// Branchlessly encodes the Gotoh `H` predecessor state (`0 = MatchOrSub`, `1 = DeleteFromQuery`,
-/// `2 = InsertInCentroid`) and `(ext_e, ext_f)` trace bitflags into a single `u8`.
-#[inline]
-pub(super) const fn pack_trace_byte(
-    diag: i32,
-    best_gap: i32,
-    f_curr: i32,
-    e_curr: i32,
-    ext_e: bool,
-    ext_f: bool,
-) -> u8 {
-    let is_gap = (diag < best_gap) as u8;
-    let is_ins = (f_curr < e_curr) as u8;
-    let pred = is_gap + (is_gap & is_ins);
-    pred | ((ext_e as u8) << 2) | ((ext_f as u8) << 3)
-}
+pub(super) use crate::simd::trace_dp::{
+    TRACE_EXTEND_E, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_INSERT_IN_CENTROID,
+    TRACE_PRED_MATCH_OR_SUB, TRACE_PRED_STOP, TRACE_PREDECESSOR_MASK,
+    pack_trace_byte_i32 as pack_trace_byte,
+};
 
 /// Query row parameters for a Pass-1 packed `(score << 32) | (matches << 16) | aligned_cols`
 /// affine Gotoh DP sweep under four-terminus free overhangs (`INV-DP-SYMMETRIC-OVERHANG-1`).
@@ -964,19 +954,6 @@ pub(super) fn empty_centroid_alignment(
         query_to_centroid: delta,
     }
 }
-
-/// Packed direction trace bitflags per DP matrix cell `(q_idx, c_idx)`.
-///
-/// - Bits `0..2` (`TRACE_PREDECESSOR_MASK = 0b0011`): `H` predecessor state (`0 = MatchOrSub`, `1 = DeleteFromQuery`, `2 = InsertInCentroid`).
-/// - Bit `2` (`TRACE_EXTEND_E = 0b0100`): `E` came from extending `E` (`1`) vs opening from `H` (`0`).
-/// - Bit `3` (`TRACE_EXTEND_F = 0b1000`): `F` came from extending `F` (`1`) vs opening from `H` (`0`).
-pub(super) const TRACE_PRED_MATCH_OR_SUB: u8 = 0;
-pub(super) const TRACE_PRED_DELETE_FROM_QUERY: u8 = 1;
-pub(super) const TRACE_PRED_INSERT_IN_CENTROID: u8 = 2;
-pub(super) const TRACE_PRED_STOP: u8 = 3;
-pub(super) const TRACE_PREDECESSOR_MASK: u8 = 0b0011;
-pub(super) const TRACE_EXTEND_E: u8 = 1 << 2;
-pub(super) const TRACE_EXTEND_F: u8 = 1 << 3;
 
 /// Affine Gotoh DP traceback state.
 #[repr(u8)]

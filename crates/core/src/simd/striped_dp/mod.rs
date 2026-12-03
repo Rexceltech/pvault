@@ -2070,7 +2070,7 @@ unsafe fn shift_left_1_lane_avx2(
     clippy::cast_possible_truncation,
     reason = "_mm_extract_epi16 extracts a 16-bit lane zero-extended to i32; casting to i16 recovers the signed i16 lane"
 )]
-unsafe fn horizontal_max_i16_avx2(v: core::arch::x86_64::__m256i) -> i16 {
+pub(super) unsafe fn horizontal_max_i16_avx2(v: core::arch::x86_64::__m256i) -> i16 {
     use core::arch::x86_64::{
         _mm_extract_epi16, _mm_max_epi16, _mm_srli_si128, _mm256_castsi256_si128,
         _mm256_extracti128_si256,

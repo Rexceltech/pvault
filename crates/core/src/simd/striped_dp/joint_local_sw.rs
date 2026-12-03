@@ -2,12 +2,14 @@
 //! exact `i32` fallback) Score-Only Local Smith-Waterman Joint `1D (BLOSUM62) + 3Di` Kernel
 //! (`INV-JOINT-LOCAL-SW-SIMD-PARITY-1`).
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-use super::kogge_stone_e_scan_i16_avx2;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use super::kogge_stone_e_scan_i16_neon;
 use super::{PrecomputedSimdRowI16, select_max_i32};
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+use super::{horizontal_max_i16_avx2, kogge_stone_e_scan_i16_avx2};
 use crate::blosum::BLOSUM62_SCORES;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+use crate::simd::trace_dp::{TRACE_PRED_STOP, pack_trace_byte_i16};
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "avx2"),
     all(target_arch = "aarch64", target_feature = "neon")
@@ -537,29 +539,6 @@ unsafe fn step_avx2_local_sw_block16(
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[target_feature(enable = "avx2")]
-#[inline]
-#[expect(
-    clippy::cast_ptr_alignment,
-    reason = "_mm256_storeu_si256 supports arbitrary unaligned byte addresses"
-)]
-unsafe fn horizontal_max_i16_avx2(v_max_h: core::arch::x86_64::__m256i, seed: i16) -> i32 {
-    use core::arch::x86_64::{__m256i, _mm256_storeu_si256};
-    let mut lanes = [0i16; 16];
-    // SAFETY: `lanes` is a 32-byte mutable `[i16; 16]` array and `target_feature = "avx2"` is enabled.
-    unsafe {
-        _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), v_max_h);
-    }
-    let mut best = seed;
-    for lane in lanes {
-        if lane > best {
-            best = lane;
-        }
-    }
-    i32::from(best)
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[expect(
     clippy::cast_ptr_alignment,
     reason = "_mm_loadu_si128 supports arbitrary unaligned byte addresses"
@@ -672,7 +651,7 @@ fn score_local_sw_joint_i16_avx2(
                 step_local_sw_i16_scalar_tail(&mut tail, &mut scalar_best);
             }
         }
-        horizontal_max_i16_avx2(carry.max_h, scalar_best)
+        i32::from(horizontal_max_i16_avx2(carry.max_h).max(scalar_best))
     }
 }
 
@@ -1292,11 +1271,8 @@ fn step_local_sw_trace_i16_scalar_tail(
         if h_curr > *row_best_tail {
             *row_best_tail = h_curr;
         }
-        let is_gap = u8::from(diag < best_gap);
-        let is_ins = u8::from(f_curr < e_curr);
-        let pred = is_gap + (is_gap & is_ins);
-        let stop_mask = u8::from(h_curr <= 0) * 3;
-        row_trace[col] = pred | stop_mask | (u8::from(ext_e) << 2) | (u8::from(ext_f) << 3);
+        let raw_trace = pack_trace_byte_i16(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
+        row_trace[col] = raw_trace | (u8::from(h_curr <= 0) * TRACE_PRED_STOP);
     }
 }
 
@@ -1655,11 +1631,8 @@ fn step_local_sw_1d_trace_i16_scalar_tail(
         if h_curr > *row_best_tail {
             *row_best_tail = h_curr;
         }
-        let is_gap = u8::from(diag < best_gap);
-        let is_ins = u8::from(f_curr < e_curr);
-        let pred = is_gap + (is_gap & is_ins);
-        let stop_mask = u8::from(h_curr <= 0) * 3;
-        row_trace[col] = pred | stop_mask | (u8::from(ext_e) << 2) | (u8::from(ext_f) << 3);
+        let raw_trace = pack_trace_byte_i16(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
+        row_trace[col] = raw_trace | (u8::from(h_curr <= 0) * TRACE_PRED_STOP);
     }
 }
 

@@ -1,17 +1,19 @@
 //! Position-Specific Scoring Matrix (`QueryPssmProfile`) Synthesis & Gotoh Affine-Gap Aligner
 //! (`pvault_core::search::align_dp::pssm_dp`).
 
-use super::joint_3di_dp::{
-    LocalSwPeak, build_joint_local_cigar_alignment, traceback_joint_local_sw,
+#[cfg(test)]
+use super::dp_driver::fill_local_sw_trace_scalar;
+use super::dp_driver::{
+    LocalSwCentroidDriverSpec, Pass1GateMode, PrecomputedRowReuse, align_local_sw_centroid,
+    align_with_trace_into_scratch_with_options as align_rows_with_trace, fill_local_sw_trace,
+    score_pass1_local_sw, score_pass1_with_options,
 };
+#[cfg(test)]
+use super::joint_3di_dp::LocalSwPeak;
+use super::joint_3di_dp::{build_joint_local_cigar_alignment, traceback_joint_local_sw};
 use super::{
-    AlignerScratch, CentroidAlignment, GAP_EXTEND_I16, GAP_OPEN_I16, LocalCigarAlignment, NEG_INF,
-    ScoreOnlyRowState, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_STOP,
-    TraceRowQuery, TraceRowState, align_query_to_centroid_with_options, empty_centroid_alignment,
-    finalize_centroid_alignment_from_cols, init_score_only_first_row,
-    init_score_only_first_row_i16, init_trace_first_row, pack_trace_byte,
-    step_pass1_row_score_only_uniform, step_trace_row_uniform_gaps, traceback_affine_dp,
-    traceback_local_sw_to_cols,
+    AlignerScratch, CentroidAlignment, GAP_EXTEND_I16, GAP_OPEN_I16, LocalCigarAlignment,
+    align_query_to_centroid_with_options, empty_centroid_alignment,
 };
 use crate::blosum::{
     BLOSUM62_BG_PERMIL, BLOSUM62_BG_PROBS, BLOSUM62_CONDITIONAL_PROBS, BLOSUM62_GAPPED_LAMBDA_11_1,
@@ -19,10 +21,7 @@ use crate::blosum::{
 };
 use crate::search::stats::{CompositionBiasMode, ScoringMode};
 use crate::simd::{
-    MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedLocalSwProfileI32,
-    StripedProfileI32, StripedPssmProfileI16, score_striped_i32_simd,
-    score_striped_local_sw_i32_simd, score_striped_pssm_i16_simd, score_uniform_i16_matrix_simd,
-    score_uniform_i32_matrix_simd, select_max_i32, try_fill_local_sw_1d_trace_simd,
+    PrecomputedSimdRowI16, StripedLocalSwProfileI32, StripedProfileI32, StripedPssmProfileI16,
 };
 use crate::types::{Construct, DeltaOp, EntropyBin, ModelAtom, Residue, SequenceDelta};
 use std::sync::OnceLock;
@@ -1747,241 +1746,14 @@ pub fn align_pssm_to_centroid_with_score_floor(
 }
 
 #[inline]
-fn score_pass1_pssm_uniform_i16(
-    query: &[Residue],
-    pssm: &QueryPssmProfile,
-    centroid: &[Residue],
-    precomputed_comp_bias: Option<&[i8]>,
-    scratch: &mut AlignerScratch,
-) -> Option<i32> {
-    let query_len = query.len();
-    let centroid_len = centroid.len();
-    let stride = centroid_len + 1;
-    let padded_stride = stride + 16;
-
-    scratch.h_row_i16.clear();
-    scratch.h_row_i16.resize(padded_stride, NEG_INF_I16);
-    scratch.f_row_i16.clear();
-    scratch.f_row_i16.resize(padded_stride, NEG_INF_I16);
-
-    let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
-
-    if comp_bias.is_empty() {
-        if pssm.simd_rows_unbiased().len() == query_len {
-            let h_row = &mut scratch.h_row_i16[..padded_stride];
-            let f_row = &mut scratch.f_row_i16[..padded_stride];
-            init_score_only_first_row_i16(&mut h_row[..stride], centroid_len);
-            return Some(score_uniform_i16_matrix_simd(
-                pssm.simd_rows_unbiased(),
-                centroid,
-                h_row,
-                f_row,
-            ));
-        }
-        if let Some(striped) = pssm.striped_unbiased()
-            && striped.query_len() == query_len
-        {
-            return Some(score_striped_pssm_i16_simd(striped, centroid));
-        }
-    }
-    if core::ptr::eq(comp_bias.as_ptr(), pssm.local_comp_bias().as_ptr())
-        || comp_bias == pssm.local_comp_bias()
-    {
-        if pssm.simd_rows_local_bias().len() == query_len {
-            let h_row = &mut scratch.h_row_i16[..padded_stride];
-            let f_row = &mut scratch.f_row_i16[..padded_stride];
-            init_score_only_first_row_i16(&mut h_row[..stride], centroid_len);
-            return Some(score_uniform_i16_matrix_simd(
-                pssm.simd_rows_local_bias(),
-                centroid,
-                h_row,
-                f_row,
-            ));
-        }
-        if let Some(striped) = pssm.striped_local_bias()
-            && striped.query_len() == query_len
-        {
-            return Some(score_striped_pssm_i16_simd(striped, centroid));
-        }
-    }
-
-    scratch.simd_rows_i16.clear();
-    scratch.simd_rows_i16.reserve(query_len);
-    for q_idx in 0..query_len {
-        let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
-        let col_gap = pssm.col_gap_penalty(q_idx);
-        let row = PrecomputedSimdRowI16::try_from_row(
-            pssm.row(q_idx),
-            q_bias,
-            i16::from(col_gap.gap_open),
-            i16::from(col_gap.gap_ext),
-        )?;
-        scratch.simd_rows_i16.push(row);
-    }
-    let h_row = &mut scratch.h_row_i16[..padded_stride];
-    let f_row = &mut scratch.f_row_i16[..padded_stride];
-    init_score_only_first_row_i16(&mut h_row[..stride], centroid_len);
-    Some(score_uniform_i16_matrix_simd(
-        &scratch.simd_rows_i16[..query_len],
-        centroid,
-        h_row,
-        f_row,
-    ))
-}
-
-#[inline]
-fn score_pass1_pssm_uniform_i32(
-    query: &[Residue],
-    pssm: &QueryPssmProfile,
-    centroid: &[Residue],
-    precomputed_comp_bias: Option<&[i8]>,
-    scratch: &mut AlignerScratch,
-) -> Option<i32> {
-    let query_len = query.len();
-    let centroid_len = centroid.len();
-    let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
-
-    let is_unbiased = comp_bias.is_empty();
-    let is_local_bias = !is_unbiased
-        && (core::ptr::eq(comp_bias.as_ptr(), pssm.local_comp_bias().as_ptr())
-            || comp_bias == pssm.local_comp_bias());
-
-    if is_unbiased
-        && let Some(striped) = pssm.striped_i32_unbiased()
-        && striped.query_len() == query_len
-    {
-        return Some(score_striped_i32_simd(
-            striped,
-            centroid,
-            &mut scratch.striped_h_i32,
-            &mut scratch.striped_e_i32,
-        ));
-    }
-    if is_local_bias
-        && let Some(striped) = pssm.striped_i32_local_bias()
-        && striped.query_len() == query_len
-    {
-        return Some(score_striped_i32_simd(
-            striped,
-            centroid,
-            &mut scratch.striped_h_i32,
-            &mut scratch.striped_e_i32,
-        ));
-    }
-
-    let stride = centroid_len + 1;
-    let padded_stride = stride + 8;
-    scratch.h_row.clear();
-    scratch.h_row.resize(padded_stride, NEG_INF);
-    scratch.f_row.clear();
-    scratch.f_row.resize(padded_stride, NEG_INF);
-
-    if is_unbiased && pssm.simd_rows_unbiased().len() == query_len {
-        let h_row = &mut scratch.h_row[..padded_stride];
-        let f_row = &mut scratch.f_row[..padded_stride];
-        init_score_only_first_row(&mut h_row[..stride], centroid_len);
-        return Some(score_uniform_i32_matrix_simd(
-            pssm.simd_rows_unbiased(),
-            centroid,
-            h_row,
-            f_row,
-        ));
-    }
-    if is_local_bias && pssm.simd_rows_local_bias().len() == query_len {
-        let h_row = &mut scratch.h_row[..padded_stride];
-        let f_row = &mut scratch.f_row[..padded_stride];
-        init_score_only_first_row(&mut h_row[..stride], centroid_len);
-        return Some(score_uniform_i32_matrix_simd(
-            pssm.simd_rows_local_bias(),
-            centroid,
-            h_row,
-            f_row,
-        ));
-    }
-
-    scratch.simd_rows_i16.clear();
-    scratch.simd_rows_i16.reserve(query_len);
-    for q_idx in 0..query_len {
-        let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
-        let col_gap = pssm.col_gap_penalty(q_idx);
-        let row = PrecomputedSimdRowI16::try_from_row(
-            pssm.row(q_idx),
-            q_bias,
-            i16::from(col_gap.gap_open),
-            i16::from(col_gap.gap_ext),
-        )?;
-        scratch.simd_rows_i16.push(row);
-    }
-    let h_row = &mut scratch.h_row[..padded_stride];
-    let f_row = &mut scratch.f_row[..padded_stride];
-    init_score_only_first_row(&mut h_row[..stride], centroid_len);
-    Some(score_uniform_i32_matrix_simd(
-        &scratch.simd_rows_i16[..query_len],
-        centroid,
-        h_row,
-        f_row,
-    ))
-}
-
-#[inline]
 fn score_pass1_pssm_with_options(
-    query: &[Residue],
+    _query: &[Residue],
     pssm: &QueryPssmProfile,
     centroid: &[Residue],
     precomputed_comp_bias: Option<&[i8]>,
     scratch: &mut AlignerScratch,
 ) -> i32 {
-    let query_len = query.len();
-    let centroid_len = centroid.len();
-    if query_len.max(centroid_len) <= MAX_I16_SCORE_ONLY_DP_LEN
-        && let Some(score) =
-            score_pass1_pssm_uniform_i16(query, pssm, centroid, precomputed_comp_bias, scratch)
-    {
-        return score;
-    }
-    if let Some(score) =
-        score_pass1_pssm_uniform_i32(query, pssm, centroid, precomputed_comp_bias, scratch)
-    {
-        return score;
-    }
-    let stride = centroid_len + 1;
-
-    scratch.h_row.clear();
-    scratch.h_row.resize(stride, NEG_INF);
-    scratch.f_row.clear();
-    scratch.f_row.resize(stride, NEG_INF);
-
-    let h_row = &mut scratch.h_row[..stride];
-    let f_row = &mut scratch.f_row[..stride];
-    let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
-    init_score_only_first_row(h_row, centroid_len);
-
-    for q_idx in 0..query_len {
-        let is_last_q = q_idx + 1 == query_len;
-        let q_bias = comp_bias.get(q_idx).copied().unwrap_or(0);
-        let scores_q = pssm.row(q_idx);
-        let col_gap = pssm.col_gap_penalty(q_idx);
-        let prev_h_diag = h_row[0];
-
-        h_row[0] = if is_last_q { NEG_INF } else { 0 };
-        f_row[0] = NEG_INF;
-
-        let row_q = TraceRowQuery {
-            scores_q,
-            q_bias,
-            q_gap_open: i32::from(col_gap.gap_open),
-            q_gap_ext: i32::from(col_gap.gap_ext),
-            is_last_q,
-        };
-        let row_state = ScoreOnlyRowState {
-            prev_h_diag,
-            h_row,
-            f_row,
-        };
-        step_pass1_row_score_only_uniform(centroid, row_q, row_state);
-    }
-
-    h_row[centroid_len].max(0)
+    score_pass1_with_options(&pssm, centroid, precomputed_comp_bias, None, scratch).0
 }
 
 #[inline]
@@ -1992,60 +1764,14 @@ fn align_pssm_with_trace_into_scratch_with_options(
     precomputed_comp_bias: Option<&[i8]>,
     scratch: &mut AlignerScratch,
 ) -> CentroidAlignment {
-    let query_len = query.len();
-    let centroid_len = centroid.len();
-    let stride = centroid_len + 1;
-    let trace_len = (query_len + 1) * stride;
-
-    if scratch.trace.len() < trace_len {
-        scratch.trace.resize(trace_len, 0u8);
-    }
-    scratch.h_row.clear();
-    scratch.h_row.resize(stride, NEG_INF);
-    scratch.f_row.clear();
-    scratch.f_row.resize(stride, NEG_INF);
-
-    let trace = &mut scratch.trace[..trace_len];
-    let h_row = &mut scratch.h_row[..stride];
-    let f_row = &mut scratch.f_row[..stride];
-    let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
-
-    init_trace_first_row(h_row, trace, centroid_len);
-
-    for q_idx in 1..=query_len {
-        let is_last_q = q_idx == query_len;
-        let q_bias = comp_bias.get(q_idx - 1).copied().unwrap_or(0);
-        let scores_q = pssm.row(q_idx - 1);
-        let col_gap = pssm.col_gap_penalty(q_idx - 1);
-        let prev_h_diag = h_row[0];
-        h_row[0] = if is_last_q { NEG_INF } else { 0 };
-        f_row[0] = NEG_INF;
-        let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
-        row_trace[0] = if q_idx > 1 {
-            TRACE_PRED_DELETE_FROM_QUERY | TRACE_EXTEND_F
-        } else {
-            TRACE_PRED_DELETE_FROM_QUERY
-        };
-
-        let row_q = TraceRowQuery {
-            scores_q,
-            q_bias,
-            q_gap_open: i32::from(col_gap.gap_open),
-            q_gap_ext: i32::from(col_gap.gap_ext),
-            is_last_q,
-        };
-        let row_state = TraceRowState {
-            prev_h_diag,
-            h_row,
-            f_row,
-            row_trace,
-        };
-        step_trace_row_uniform_gaps(centroid, row_q, row_state);
-    }
-
-    let score = h_row[centroid_len].max(0);
-    let cols = traceback_affine_dp(query, centroid, trace, stride);
-    super::finalize_centroid_alignment_from_cols(score, query, centroid, cols, None)
+    align_rows_with_trace(
+        query,
+        &pssm,
+        centroid,
+        precomputed_comp_bias,
+        PrecomputedRowReuse::BuildFromQuery,
+        scratch,
+    )
 }
 
 /// Result of a true Local Smith-Waterman Gotoh alignment of a `QueryPssmProfile` against a target
@@ -2122,240 +1848,17 @@ pub fn score_pass1_pssm_local_sw(
     comp_bias: &[i8],
     scratch: &mut AlignerScratch,
 ) -> i32 {
-    let query_len = pssm.len().min(usize::from(u16::MAX));
-    let target_len = target.len().min(usize::from(u16::MAX));
-    if query_len == 0 || target_len == 0 {
-        return 0;
-    }
-    let stride = target_len + 1;
-    scratch.h_row.clear();
-    scratch.h_row.resize(stride, 0);
-    scratch.f_row.clear();
-    scratch.f_row.resize(stride, 0);
-
-    let h_row = &mut scratch.h_row[..stride];
-    let f_row = &mut scratch.f_row[..stride];
-    let mut best_score = 0i32;
-
-    for q_idx in 0..query_len {
-        let q_bias = i32::from(comp_bias.get(q_idx).copied().unwrap_or(0));
-        let scores_q = pssm.row(q_idx);
-        let mut sub_lut = [0i32; Residue::COUNT];
-        for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
-            *slot = i32::from(scores_q[aa_idx]) + q_bias;
-        }
-        let col_gap = pssm.col_gap_penalty(q_idx);
-        let gap_first = i32::from(col_gap.gap_open) + i32::from(col_gap.gap_ext);
-        let gap_ext = i32::from(col_gap.gap_ext);
-
-        let mut prev_h_diag = 0i32;
-        let mut e_val = 0i32;
-        let mut h_left = 0i32;
-
-        for ((&t_res, h_slot), f_slot) in target[..target_len]
-            .iter()
-            .zip(&mut h_row[1..=target_len])
-            .zip(&mut f_row[1..=target_len])
-        {
-            let h_up = *h_slot;
-            let f_curr = select_max_i32(select_max_i32(*f_slot + gap_ext, h_up + gap_first), 0);
-            *f_slot = f_curr;
-
-            let e_curr = select_max_i32(select_max_i32(e_val + gap_ext, h_left + gap_first), 0);
-            e_val = e_curr;
-
-            let diag = prev_h_diag + sub_lut[t_res.as_usize()];
-            prev_h_diag = h_up;
-
-            let h_curr = select_max_i32(select_max_i32(diag, select_max_i32(f_curr, e_curr)), 0);
-            *h_slot = h_curr;
-            h_left = h_curr;
-            if h_curr > best_score {
-                best_score = h_curr;
-            }
-        }
-    }
-    best_score
+    score_pass1_local_sw(&pssm, target, comp_bias, scratch)
 }
 
+#[cfg(test)]
 fn fill_pssm_local_sw_trace_scalar(
     pssm: &QueryPssmProfile,
     target: &[Residue],
     comp_bias: &[i8],
     scratch: &mut AlignerScratch,
 ) -> LocalSwPeak {
-    let query_len = pssm.len().min(usize::from(u16::MAX));
-    let target_len = target.len().min(usize::from(u16::MAX));
-    let stride = target_len + 1;
-    let trace_len = (query_len + 1) * stride;
-
-    if scratch.trace.len() < trace_len {
-        scratch.trace.resize(trace_len, TRACE_PRED_STOP);
-    }
-    scratch.h_row.clear();
-    scratch.h_row.resize(stride, 0);
-    scratch.f_row.clear();
-    scratch.f_row.resize(stride, 0);
-
-    let trace = &mut scratch.trace[..trace_len];
-    let h_row = &mut scratch.h_row[..stride];
-    let f_row = &mut scratch.f_row[..stride];
-    trace[..stride].fill(TRACE_PRED_STOP);
-
-    let mut peak = LocalSwPeak::default();
-    for q_idx in 1..=query_len {
-        let q0 = q_idx - 1;
-        let q_bias = i32::from(comp_bias.get(q0).copied().unwrap_or(0));
-        let scores_q = pssm.row(q0);
-        let mut sub_lut = [0i32; Residue::COUNT];
-        for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
-            *slot = i32::from(scores_q[aa_idx]) + q_bias;
-        }
-        let col_gap = pssm.col_gap_penalty(q0);
-        let gap_first = i32::from(col_gap.gap_open) + i32::from(col_gap.gap_ext);
-        let gap_ext = i32::from(col_gap.gap_ext);
-
-        h_row[0] = 0;
-        f_row[0] = 0;
-        let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
-        row_trace[0] = TRACE_PRED_STOP;
-
-        let mut prev_h_diag = 0i32;
-        let mut e_val = 0i32;
-        let mut h_left = 0i32;
-
-        for (c_idx, (((&t_res, h_slot), f_slot), t_slot)) in target[..target_len]
-            .iter()
-            .zip(&mut h_row[1..=target_len])
-            .zip(&mut f_row[1..=target_len])
-            .zip(&mut row_trace[1..=target_len])
-            .enumerate()
-        {
-            let h_up = *h_slot;
-            let f_from_m = h_up + gap_first;
-            let f_from_f = *f_slot + gap_ext;
-            let ext_f = f_from_f >= f_from_m;
-            let f_curr = select_max_i32(select_max_i32(f_from_f, f_from_m), 0);
-            *f_slot = f_curr;
-
-            let e_from_m = h_left + gap_first;
-            let e_from_e = e_val + gap_ext;
-            let ext_e = e_from_e >= e_from_m;
-            let e_curr = select_max_i32(select_max_i32(e_from_e, e_from_m), 0);
-            e_val = e_curr;
-
-            let diag = prev_h_diag + sub_lut[t_res.as_usize()];
-            prev_h_diag = h_up;
-
-            let best_gap = select_max_i32(f_curr, e_curr);
-            let h_curr = select_max_i32(select_max_i32(diag, best_gap), 0);
-            *h_slot = h_curr;
-            h_left = h_curr;
-
-            let raw_trace = pack_trace_byte(diag, best_gap, f_curr, e_curr, ext_e, ext_f);
-            *t_slot = raw_trace | (u8::from(h_curr <= 0) * TRACE_PRED_STOP);
-
-            if h_curr > peak.score {
-                peak.score = h_curr;
-                peak.best_i = q_idx;
-                peak.best_j = c_idx + 1;
-            }
-        }
-    }
-    peak
-}
-
-#[inline]
-fn matches_pssm_local_bias(comp_bias: &[i8], pssm: &QueryPssmProfile) -> bool {
-    let cached = pssm.local_comp_bias();
-    core::ptr::eq(comp_bias, cached) || comp_bias == cached
-}
-
-fn fill_pssm_local_sw_trace(
-    pssm: &QueryPssmProfile,
-    target: &[Residue],
-    comp_bias: &[i8],
-    scratch: &mut AlignerScratch,
-) -> LocalSwPeak {
-    let query_len = pssm.len().min(usize::from(u16::MAX));
-    let target_len = target.len().min(usize::from(u16::MAX));
-    let simd_rows = if comp_bias.is_empty() && pssm.simd_rows_unbiased().len() == pssm.len() {
-        Some(&pssm.simd_rows_unbiased()[..query_len])
-    } else if matches_pssm_local_bias(comp_bias, pssm)
-        && pssm.simd_rows_local_bias().len() == pssm.len()
-    {
-        Some(&pssm.simd_rows_local_bias()[..query_len])
-    } else {
-        None
-    };
-    if let Some(rows) = simd_rows
-        && let Some(p) = try_fill_local_sw_1d_trace_simd(
-            rows,
-            &target[..target_len],
-            &mut scratch.h_row_i16,
-            &mut scratch.f_row_i16,
-            &mut scratch.trace,
-        )
-    {
-        return LocalSwPeak {
-            score: p.score,
-            best_i: p.best_i,
-            best_j: p.best_j,
-        };
-    }
-    fill_pssm_local_sw_trace_scalar(pssm, target, comp_bias, scratch)
-}
-
-#[inline]
-fn score_pass1_pssm_local_sw_cached(
-    pssm: &QueryPssmProfile,
-    target: &[Residue],
-    resolved_bias: &[i8],
-    scratch: &mut AlignerScratch,
-) -> i32 {
-    let query_len = pssm.len().min(usize::from(u16::MAX));
-    let target_len = target.len().min(usize::from(u16::MAX));
-    let target_slice = &target[..target_len];
-    let is_unbiased = resolved_bias.is_empty();
-    let is_local_bias = !is_unbiased && matches_pssm_local_bias(resolved_bias, pssm);
-
-    if is_unbiased {
-        if let Some(s) = pssm.striped_local_sw_unbiased()
-            && s.query_len() == query_len
-            && let Some(score) = s.score_target(target_slice)
-        {
-            return score;
-        }
-        if let Some(s32) = pssm.striped_local_sw_i32_unbiased()
-            && s32.query_len() == query_len
-        {
-            return score_striped_local_sw_i32_simd(
-                s32,
-                target_slice,
-                &mut scratch.striped_h_i32,
-                &mut scratch.striped_e_i32,
-            );
-        }
-    } else if is_local_bias {
-        if let Some(s) = pssm.striped_local_sw_local_bias()
-            && s.query_len() == query_len
-            && let Some(score) = s.score_target(target_slice)
-        {
-            return score;
-        }
-        if let Some(s32) = pssm.striped_local_sw_i32_local_bias()
-            && s32.query_len() == query_len
-        {
-            return score_striped_local_sw_i32_simd(
-                s32,
-                target_slice,
-                &mut scratch.striped_h_i32,
-                &mut scratch.striped_e_i32,
-            );
-        }
-    }
-
-    score_pass1_pssm_local_sw(pssm, target_slice, resolved_bias, scratch)
+    fill_local_sw_trace_scalar(&pssm, target, comp_bias, scratch)
 }
 
 /// Cohesive parameter bundle for two-pass Local Smith–Waterman Gotoh alignment of a
@@ -2381,12 +1884,6 @@ pub fn align_pssm_local_sw_centroid(
     if pssm.len() != query.len() {
         return None;
     }
-    let query_len = query.len().min(usize::from(u16::MAX));
-    let centroid_len = centroid.len().min(usize::from(u16::MAX));
-    if query_len == 0 || centroid_len == 0 {
-        return None;
-    }
-
     let resolved_bias: &[i8] = match spec.precomputed_comp_bias {
         Some(bias) => bias,
         None => match spec.opts.comp_bias {
@@ -2395,36 +1892,20 @@ pub fn align_pssm_local_sw_centroid(
         },
     };
     let ScoringMode::StandardBlosum62 = spec.opts.scoring_mode;
-    let effective_min = spec.min_score.max(1);
-    let pass1_score = score_pass1_pssm_local_sw_cached(pssm, centroid, resolved_bias, scratch);
-    if pass1_score < effective_min {
-        return None;
-    }
-
-    let peak = fill_pssm_local_sw_trace(pssm, centroid, resolved_bias, scratch);
-    if peak.score < effective_min || peak.best_i == 0 || peak.best_j == 0 {
-        return None;
-    }
-
-    let stride = centroid_len + 1;
-    let trace_len = (query_len + 1) * stride;
-    let query_slice = &query[..query_len];
-    let centroid_slice = &centroid[..centroid_len];
-    let cols = traceback_local_sw_to_cols(
-        query_slice,
-        centroid_slice,
-        &scratch.trace[..trace_len],
-        peak,
-        stride,
-    );
-    let aln = finalize_centroid_alignment_from_cols(
-        peak.score,
-        query_slice,
-        centroid_slice,
-        cols,
-        spec.opts.centroid_entropy_bins,
-    );
-    (aln.pct_id >= spec.opts.min_pct_id && aln.score >= effective_min).then_some(aln)
+    align_local_sw_centroid(
+        query,
+        &pssm,
+        centroid,
+        LocalSwCentroidDriverSpec {
+            min_score: spec.min_score,
+            min_pct_id: spec.opts.min_pct_id,
+            comp_bias: resolved_bias,
+            centroid_entropy_bins: spec.opts.centroid_entropy_bins,
+            pass1_profile: None,
+            gate_mode: Pass1GateMode::Always,
+        },
+        scratch,
+    )
 }
 
 /// Aligns `query` using `pssm` against `scratch.target_aa` via true two-pass Local Smith–Waterman
@@ -2483,7 +1964,7 @@ pub fn align_pssm_local_sw_with_score_floor(
         return None;
     }
 
-    let peak = fill_pssm_local_sw_trace(pssm, target, resolved_bias, scratch);
+    let peak = fill_local_sw_trace(&pssm, target, resolved_bias, scratch);
     if peak.score < effective_min {
         return None;
     }
