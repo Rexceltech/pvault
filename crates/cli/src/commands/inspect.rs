@@ -9,7 +9,9 @@ use pvault_core::types::{
     StructureSourceSummaryDto,
 };
 use pvault_query::reader::ClusterSelector;
-use pvault_query::service::VaultService;
+use pvault_query::service::{
+    Mpnn3dSourcePresence, MpnnInspectStatus, VaultService, probe_mpnn_inspect_status,
+};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{P3D_FLAG_HAS_PACKED_RESIDUES, StructureVaultReader};
 
@@ -131,14 +133,70 @@ pub(super) fn format_p3d_constituent_sources_text(
     out
 }
 
-fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
-    let p3d = StructureVaultReader::open_path(&args.vault)?;
-    let view = p3d.index_view();
-    let header = view.header();
-    let total_residues: u64 = view.chains().iter().map(|c| u64::from(c.span_len)).sum();
-    let has_packed_residues = (header.flags & P3D_FLAG_HAS_PACKED_RESIDUES) != 0;
-    let prov = p3d.provenance();
+fn format_mpnn_inspect_status_text(status: &MpnnInspectStatus) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    match status {
+        MpnnInspectStatus::LoadedFullBundle(inv) => {
+            let total_mib = (inv.total_bytes() as f64) / (1024.0 * 1024.0);
+            let _ = writeln!(
+                out,
+                "  3D Inverse-Folding Weights (MPNN): loaded (4/4 models, {total_mib:.2} MiB)"
+            );
+            for m in &inv.models {
+                let mib = (m.byte_len as f64) / (1024.0 * 1024.0);
+                let _ = writeln!(
+                    out,
+                    "    - {:<30} [{:<13}] {:>8} bytes ({:.2} MiB)",
+                    m.filename,
+                    m.kind.as_str(),
+                    m.byte_len,
+                    mib
+                );
+            }
+        }
+        MpnnInspectStatus::IncompleteOrInvalid {
+            dir,
+            missing,
+            invalid,
+        } => {
+            let _ = writeln!(
+                out,
+                "  3D Inverse-Folding Weights (MPNN): INCOMPLETE OR INVALID in {dir}"
+            );
+            if !missing.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    Missing ({}/4): {}",
+                    missing.len(),
+                    missing.join(", ")
+                );
+            }
+            for detail in invalid {
+                let _ = writeln!(out, "    Invalid ({}): {}", detail.filename, detail.error);
+            }
+        }
+        MpnnInspectStatus::NotFound { probed_dirs } => {
+            let _ = writeln!(
+                out,
+                "  3D Inverse-Folding Weights (MPNN): NOT FOUND (probed: {})",
+                probed_dirs.join(", ")
+            );
+        }
+        MpnnInspectStatus::NotApplicableNo3d => {
+            let _ = writeln!(
+                out,
+                "  3D Inverse-Folding Weights (MPNN): not_applicable_no_3d"
+            );
+        }
+    }
+    out
+}
 
+fn collect_p3d_sections_json(
+    header: &pvault_storage::p3d::RawP3dHeader,
+    total_residues: u64,
+) -> Vec<serde_json::Value> {
     let mut sections_json = Vec::with_capacity(P3dSectionKind::COUNT);
     for kind in P3dSectionKind::ALL {
         let desc = header.descriptor(kind);
@@ -157,11 +215,32 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
             "crc32c": format!("0x{:08x}", desc.crc32c),
         }));
     }
+    sections_json
+}
+
+fn inspect_standalone_p3d(
+    args: &InspectArgs,
+    explicit_mpnn_dir: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let p3d = StructureVaultReader::open_path(&args.vault)?;
+    let view = p3d.index_view();
+    let header = view.header();
+    let total_residues: u64 = view.chains().iter().map(|c| u64::from(c.span_len)).sum();
+    let has_packed_residues = (header.flags & P3D_FLAG_HAS_PACKED_RESIDUES) != 0;
+    let prov = p3d.provenance();
+    let sections_json = collect_p3d_sections_json(header, total_residues);
 
     let (sources_json, licenses_json) = compute_p3d_source_and_license_breakdown(&p3d);
     let p1d_view = p3d.companion_p1d().index_view();
     let (biophys_fp_hex, biophys_fp_status) =
         format_biophys_algo_fingerprint(p1d_view.soa_biophys().as_ref());
+    let base_dir = args
+        .vault
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mpnn_inspect =
+        probe_mpnn_inspect_status(base_dir, explicit_mpnn_dir, Mpnn3dSourcePresence::Present);
 
     if args.json {
         let val = serde_json::json!({
@@ -179,6 +258,7 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
             "structure_sources": p3d.source_breakdown(),
             "sections": sections_json,
             "provenance": prov,
+            "mpnn": mpnn_inspect,
         });
         println!("{}", serde_json::to_string_pretty(&val)?);
         return Ok(());
@@ -233,6 +313,7 @@ fn inspect_standalone_p3d(args: &InspectArgs) -> anyhow::Result<()> {
             p3d.source_breakdown()
         )
     );
+    print!("{}", format_mpnn_inspect_status_text(&mpnn_inspect));
     Ok(())
 }
 
@@ -272,6 +353,7 @@ fn inspect_standalone_pvtax(args: &InspectArgs) -> anyhow::Result<()> {
 fn inspect_vault_overview(
     args: &InspectArgs,
     service: &VaultService<LocalMmapStorage>,
+    explicit_mpnn_dir: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let overview = service.vault_overview();
     let res_cfg = pvault_storage::config::PvaultResourceConfig::global();
@@ -282,6 +364,16 @@ fn inspect_vault_overview(
     let (biophys_fp_hex, biophys_fp_status) =
         format_biophys_algo_fingerprint(view.soa_biophys().as_ref());
     let dom_opt = service.reader().domain_sidecar();
+    let base_dir = args
+        .vault
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mpnn_inspect = probe_mpnn_inspect_status(
+        base_dir,
+        explicit_mpnn_dir,
+        Mpnn3dSourcePresence::from_bool(service.structure_vault().is_some()),
+    );
     if args.json {
         let mut val = serde_json::to_value(&overview)?;
         val["biophys_algo_fingerprint"] = serde_json::to_value(&biophys_fp_hex)?;
@@ -291,6 +383,7 @@ fn inspect_vault_overview(
             "superblock_count": sb_count,
             "bucket_count": bucket_count,
         });
+        val["mpnn"] = serde_json::to_value(&mpnn_inspect)?;
         if let Some(dom) = dom_opt {
             val["dom_sidecar"] = serde_json::json!({
                 "format": "PVDOM23",
@@ -356,12 +449,14 @@ fn inspect_vault_overview(
             &overview.structure_sources
         )
     );
+    print!("{}", format_mpnn_inspect_status_text(&mpnn_inspect));
     Ok(())
 }
 
 pub(crate) fn cmd_inspect(
     args: &InspectArgs,
     explicit_p3d: Option<&std::path::Path>,
+    explicit_mpnn_dir: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     if args
         .vault
@@ -369,7 +464,7 @@ pub(crate) fn cmd_inspect(
         .and_then(|s| s.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("p3d"))
     {
-        return inspect_standalone_p3d(args);
+        return inspect_standalone_p3d(args, explicit_mpnn_dir);
     }
     if args
         .vault
@@ -419,7 +514,7 @@ pub(crate) fn cmd_inspect(
             }
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
-        InspectScope::VaultOverview => inspect_vault_overview(args, &service)?,
+        InspectScope::VaultOverview => inspect_vault_overview(args, &service, explicit_mpnn_dir)?,
     }
     Ok(())
 }

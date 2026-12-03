@@ -728,6 +728,9 @@ pub(crate) struct AuditArgs {
     /// Optional output path to write a Twist/IDT order-ready `.csv` file atomically (implies `--emit-dna`)
     #[arg(long)]
     pub(crate) emit_dna_csv: Option<PathBuf>,
+    /// Explicitly disable fail-closed 3D MPNN inverse-folding weight loading when `.p3d` structures are attached (env: `PVAULT_ALLOW_NO_MPNN=1`)
+    #[arg(long)]
+    pub(crate) allow_no_mpnn: bool,
     #[command(flatten)]
     pub(crate) output_opts: AuditOutputArgs,
 }
@@ -976,6 +979,9 @@ pub(crate) struct ServeMcpArgs {
     /// Path to the `.pvault` file
     #[arg(short, long)]
     pub(crate) vault: PathBuf,
+    /// Explicitly disable fail-closed 3D MPNN inverse-folding weight loading when `.p3d` structures are attached (env: `PVAULT_ALLOW_NO_MPNN=1`)
+    #[arg(long)]
+    pub(crate) allow_no_mpnn: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1166,18 +1172,18 @@ pub(crate) struct ScoreDmsArgs {
     /// Optional auxiliary environmental `.pvault` for shallow-MSA federation
     #[arg(long)]
     pub(crate) env_vault: Option<PathBuf>,
-    /// Optional `.p3d` structure vault override (also usable on clinical tracks in standalone mode)
+    /// Optional `.p3d` structure vault override (for `--mode vault` only; forbidden in `--mode standalone`)
     #[arg(long = "p3d-vault")]
     pub(crate) p3d_override: Option<PathBuf>,
     /// Optional `.pvmpnn` weights directory override
     #[arg(long = "mpnn-weights")]
     pub(crate) mpnn_weights: Option<PathBuf>,
-    /// Output column name for the full joint model score
+    /// Explicitly disable fail-closed 3D MPNN inverse-folding weight loading when 3D structures are attached (env: `PVAULT_ALLOW_NO_MPNN=1`)
+    #[arg(long)]
+    pub(crate) allow_no_mpnn: bool,
+    /// Output column name for the model score
     #[arg(long, default_value = "pvault_score")]
     pub(crate) score_column: String,
-    /// Output column name for the MSA-only ablation score
-    #[arg(long, default_value = "pvault_msa_only")]
-    pub(crate) msa_only_column: String,
     /// Optional maximum number of assays to score (for smoke testing)
     #[arg(long)]
     pub(crate) limit: Option<usize>,
@@ -1378,7 +1384,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Ingest3d(ref args) => cmd_ingest_3d(args, compute_threads),
         Commands::Merge3d(ref args) => cmd_merge_3d(args, compute_threads),
         Commands::ExportPdb(ref args) => cmd_export_pdb(args, explicit_p3d, args.state),
-        Commands::Inspect(ref args) => cmd_inspect(args, explicit_p3d),
+        Commands::Inspect(ref args) => cmd_inspect(args, explicit_p3d, explicit_mpnn_dir),
         Commands::Audit(ref args) => cmd_audit(args, explicit_p3d, explicit_mpnn_dir),
         Commands::Lookup(ref args) => cmd_lookup(args, explicit_p3d),
         Commands::Query(ref args) => cmd_query(args, explicit_p3d),

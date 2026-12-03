@@ -134,12 +134,11 @@ pub enum SubstitutionEngine<'a> {
     BlosumFallback,
 }
 
-/// Finite `(joint_score, msa_only_score)` pair emitted for a single substitution variant
+/// Finite score emitted for a single substitution variant
 /// (higher = fitter / more benign, `directionality = +1`).
 #[derive(Copy, Clone, Debug)]
 pub struct SubstitutionVariantScore {
-    pub joint: f64,
-    pub msa_only: f64,
+    pub score: f64,
     pub used_fallback: bool,
 }
 
@@ -182,21 +181,18 @@ impl SubstitutionEngine<'_> {
                         muts,
                     );
                     let joint_raw = f64::from(di + de);
-                    let joint = if joint_raw.is_finite() {
+                    let score = if joint_raw.is_finite() {
                         joint_raw
                     } else {
                         msa_opt.or(mpnn_opt).unwrap_or(safe_blosum)
                     };
-                    let msa_only = msa_opt.unwrap_or(safe_blosum);
                     SubstitutionVariantScore {
-                        joint,
-                        msa_only,
+                        score,
                         used_fallback: false,
                     }
                 } else {
                     SubstitutionVariantScore {
-                        joint: safe_blosum,
-                        msa_only: safe_blosum,
+                        score: safe_blosum,
                         used_fallback: true,
                     }
                 }
@@ -204,38 +200,32 @@ impl SubstitutionEngine<'_> {
             Self::MsaOnly { table, wt_ctx } => {
                 let fit = wt_ctx.evaluate_wt_delta_construct_mutations(table, muts);
                 if fit.mapped_mutations > 0 && fit.delta_e_total.is_finite() {
-                    let v = f64::from(fit.delta_e_total);
                     SubstitutionVariantScore {
-                        joint: v,
-                        msa_only: v,
+                        score: f64::from(fit.delta_e_total),
                         used_fallback: false,
                     }
                 } else {
                     SubstitutionVariantScore {
-                        joint: safe_blosum,
-                        msa_only: safe_blosum,
+                        score: safe_blosum,
                         used_fallback: true,
                     }
                 }
             }
             Self::Mpnn3dOnly { mpnn } => {
-                if let Some(v) = sum_mpnn_ddg_bits(mpnn, muts).filter(|v| v.is_finite()) {
+                if let Some(score) = sum_mpnn_ddg_bits(mpnn, muts).filter(|v| v.is_finite()) {
                     SubstitutionVariantScore {
-                        joint: v,
-                        msa_only: safe_blosum,
+                        score,
                         used_fallback: false,
                     }
                 } else {
                     SubstitutionVariantScore {
-                        joint: safe_blosum,
-                        msa_only: safe_blosum,
+                        score: safe_blosum,
                         used_fallback: true,
                     }
                 }
             }
             Self::BlosumFallback => SubstitutionVariantScore {
-                joint: safe_blosum,
-                msa_only: safe_blosum,
+                score: safe_blosum,
                 used_fallback: true,
             },
         }
@@ -317,16 +307,16 @@ pub fn score_indel_sequences_with_evaluator(
     scores
 }
 
-/// Scores a slice of indel variant sequences with both the full joint (`MSA + 3D/MPNN`) engine and
-/// the pure `MSA-only` ablation engine.
+/// Scores a slice of indel variant sequences in a single pass with the configured
+/// (`MSA + 3D/MPNN` or pure `MSA-only`) engine (`INV-SCORE-DMS-MODALITY-ISOLATION-1`).
 #[must_use]
-pub fn score_indel_sequences_dual(
+pub fn score_indel_sequences(
     table: &HoistedClusterEpistasisTable,
     wt: &[Residue],
     indel_3d: Option<&ResolvedIndel3dBundle>,
     mut_seqs: &[String],
-) -> (Vec<f64>, Vec<f64>) {
-    let joint_eval = table.prepare_batch_evaluator(BatchEvalOptions {
+) -> Vec<f64> {
+    let eval = table.prepare_batch_evaluator(BatchEvalOptions {
         parent_policy: BatchParentPolicy::ForcedVariantParent(wt),
         reference_envelope: None,
         mpnn_context: indel_3d.and_then(ResolvedIndel3dBundle::as_mpnn_context),
@@ -336,23 +326,7 @@ pub fn score_indel_sequences_dual(
         invalid_entry_indices: &[],
         expressed_parent_residues: Some(wt),
     });
-    let joint_scores = score_indel_sequences_with_evaluator(&joint_eval, wt.len(), mut_seqs);
-    let msa_only_scores = if indel_3d.is_some() {
-        let msa_eval = table.prepare_batch_evaluator(BatchEvalOptions {
-            parent_policy: BatchParentPolicy::ForcedVariantParent(wt),
-            reference_envelope: None,
-            mpnn_context: None,
-            indel_3d_context: None,
-            parent_folded_core_cols: None,
-            site_track: None,
-            invalid_entry_indices: &[],
-            expressed_parent_residues: Some(wt),
-        });
-        score_indel_sequences_with_evaluator(&msa_eval, wt.len(), mut_seqs)
-    } else {
-        joint_scores.clone()
-    };
-    (joint_scores, msa_only_scores)
+    score_indel_sequences_with_evaluator(&eval, wt.len(), mut_seqs)
 }
 
 /// Computes the 0-based edit span `[edit_start, edit_end]` on `wt` for one `mut_seq` via exact
@@ -397,20 +371,14 @@ pub fn slice_variant_to_window(
     Some(mut_seq[win_start..mut_end].to_owned())
 }
 
-/// Writes one CSV score row (`key,joint,msa_only\n`), quoting `key` only if needed.
-pub fn write_score_csv_row(
-    out: &mut impl Write,
-    key: &str,
-    joint: f64,
-    msa_only: f64,
-) -> anyhow::Result<()> {
-    let j = if joint.is_finite() { joint } else { 0.0 };
-    let m = if msa_only.is_finite() { msa_only } else { 0.0 };
+/// Writes one strict 2-column CSV score row (`key,score\n`), quoting `key` only if needed.
+pub fn write_score_csv_row(out: &mut impl Write, key: &str, score: f64) -> anyhow::Result<()> {
+    let s = if score.is_finite() { score } else { 0.0 };
     if key.contains(',') || key.contains('"') {
         let escaped = key.replace('"', "\"\"");
-        writeln!(out, "\"{escaped}\",{j:.6},{m:.6}")?;
+        writeln!(out, "\"{escaped}\",{s:.6}")?;
     } else {
-        writeln!(out, "{key},{j:.6},{m:.6}")?;
+        writeln!(out, "{key},{s:.6}")?;
     }
     Ok(())
 }

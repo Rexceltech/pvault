@@ -108,6 +108,7 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         avoid_enzymes: None,
         emit_dna_gb: None,
         emit_dna_csv: None,
+        allow_no_mpnn: false,
         output_opts: crate::AuditOutputArgs {
             output: None,
             json: true,
@@ -356,7 +357,7 @@ fn cmd_inspect_surfaces_section6_biophys_algo_fingerprint() {
             dms_window: None,
             json,
         };
-        super::cmd_inspect(&args, None).expect("cmd_inspect succeeds");
+        super::cmd_inspect(&args, None, None).expect("cmd_inspect succeeds");
     }
 }
 
@@ -630,4 +631,482 @@ fn rm168_cli_audit_mutations_and_mutations_file() {
     let (_cid2, report2, _) =
         build_cli_audit_report_and_json(&file_args, None, None).expect("cli mutations-file");
     assert_eq!(report2.batch_leaderboard.as_ref().map(Vec::len), Some(2));
+}
+
+fn write_test_cli_synthetic_mpnn_bundle(dir: &std::path::Path) {
+    use pvault_3d::mpnn::{
+        MPNN_VOCAB_SIZE, MpnnConfig, canonical_tensor_lengths_for_kind, serialize_mpnn_weights,
+    };
+    use pvault_query::service::CANONICAL_MPNN_BUNDLE_SLOTS;
+
+    std::fs::create_dir_all(dir).expect("mkdir mpnn");
+    let cfg = MpnnConfig {
+        hidden_dim: 16,
+        num_enc_layers: 1,
+        num_dec_layers: 1,
+        k_neighbors: 4,
+        num_rbf: 2,
+        max_rel_pos: 4,
+        pos_emb_dim: 16,
+        vocab_size: MPNN_VOCAB_SIZE,
+    };
+    for (slot_idx, &(filename, kind)) in CANONICAL_MPNN_BUNDLE_SLOTS.iter().enumerate() {
+        let lens = canonical_tensor_lengths_for_kind(cfg, kind);
+        let owned: Vec<Vec<f32>> = lens
+            .iter()
+            .enumerate()
+            .map(|(t_idx, &n)| {
+                (0..n)
+                    .map(|i| {
+                        let phase = ((t_idx * 97 + i * 13 + 7 + slot_idx * 31) as f32) * 0.17;
+                        0.35 * phase.sin() + 0.15 * (phase * 0.5).cos()
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+        let buf = serialize_mpnn_weights(cfg, kind, &refs, "MIT License (test)")
+            .expect("serialize .pvmpnn");
+        std::fs::write(dir.join(filename), buf.as_bytes()).expect("write .pvmpnn");
+    }
+}
+
+fn write_test_cli_companion_p3d(dir: &std::path::Path, seq_ascii: &str) -> PathBuf {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, TaxId};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+
+    let residues: Vec<Residue> = seq_ascii
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid residue"))
+        .collect();
+    let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+    let atoms = synthesize_ideal_backbone(&residues, &angles);
+    let p3d_path = dir.join("structures.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+    pw.add_chain(P3dChainInput {
+        accession: "SEQ1".to_owned(),
+        secondary_accession: None,
+        description: "RM-172 CLI test chain".to_owned(),
+        tax_id: TaxId::new(9606),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).unwrap()).unwrap(),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 92,
+        col1_worst_quality_q: 88,
+        residues: residues.clone(),
+        states_3di: extract_3di_sequence(&atoms),
+        state0_frame: AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap(),
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+    .expect("add p3d chain");
+    pw.finish(&p3d_path).expect("finish p3d");
+    p3d_path
+}
+
+#[test]
+fn rm172_cli_audit_fail_closed_allow_no_mpnn_and_inspect_diagnostic() {
+    use super::inspect::cmd_inspect;
+    use super::open_vault_service_with_mpnn;
+    use pvault_query::service::{
+        Mpnn3dSourcePresence, MpnnInspectStatus, MpnnLoadPolicy, MpnnRuntimeStatus,
+    };
+
+    let (tmp, vault_path) = write_test_cli_vault();
+    let wt = "MKVLWALLVTFLAGACDEFGHIKL";
+    let _p3d_path = write_test_cli_companion_p3d(tmp.path(), wt);
+
+    // 1. Companion `.p3d` with missing MPNN weights MUST fail closed on `pvault audit`.
+    let mut args = default_audit_args(vault_path.clone());
+    args.construct_seq = Some(wt.to_owned());
+    let err = build_cli_audit_report_and_json(&args, None, None)
+        .expect_err("3D-backed audit without MPNN weights must fail closed")
+        .to_string();
+    assert!(
+        err.contains("proteinmpnn_v48_020.pvmpnn") && err.contains("--allow-no-mpnn"),
+        "expected fail-closed error mentioning missing model and --allow-no-mpnn, got: {err}"
+    );
+
+    // 2. Contradictory explicit `--mpnn-dir` + `--allow-no-mpnn` MUST fail closed.
+    let explicit_dir = tmp.path().join("explicit_mpnn");
+    std::fs::create_dir_all(&explicit_dir).expect("mkdir explicit");
+    let err_conflict = match open_vault_service_with_mpnn(
+        &vault_path,
+        None,
+        Some(&explicit_dir),
+        MpnnLoadPolicy::DisabledByFlag,
+    ) {
+        Ok(_) => panic!("explicit --mpnn-dir + --allow-no-mpnn must fail closed"),
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        err_conflict.contains("Contradictory") || err_conflict.contains("--allow-no-mpnn"),
+        "expected contradiction error, got: {err_conflict}"
+    );
+
+    // 3. `pvault inspect` is a non-failing read-only diagnostic (no `--allow-no-mpnn` needed).
+    let inspect_args = crate::InspectArgs {
+        vault: vault_path.clone(),
+        cluster_id: None,
+        family: None,
+        epistasis: false,
+        construct_seq: None,
+        batch_fasta: None,
+        dms_window: None,
+        json: true,
+    };
+    cmd_inspect(&inspect_args, None, None).expect("inspect must succeed on missing MPNN");
+    let probed_missing = pvault_query::service::probe_mpnn_inspect_status_with_env(
+        tmp.path(),
+        None,
+        None,
+        Mpnn3dSourcePresence::Present,
+    );
+    assert!(matches!(probed_missing, MpnnInspectStatus::NotFound { .. }));
+
+    // 4. `--allow-no-mpnn` explicitly opts out -> audit succeeds with `DisabledByFlag`.
+    args.allow_no_mpnn = true;
+    let (_cid, _rep, _json) =
+        build_cli_audit_report_and_json(&args, None, None).expect("audit with --allow-no-mpnn");
+    let svc_disabled =
+        open_vault_service_with_mpnn(&vault_path, None, None, MpnnLoadPolicy::DisabledByFlag)
+            .expect("open disabled");
+    assert!(matches!(
+        svc_disabled.mpnn_status(),
+        MpnnRuntimeStatus::DisabledByFlag
+    ));
+}
+
+#[test]
+fn rm172_cli_partial_vs_full_4_model_bundle_and_inspect_diagnostic() {
+    use super::inspect::cmd_inspect;
+    use super::open_vault_service_with_mpnn;
+    use pvault_query::service::{
+        Mpnn3dSourcePresence, MpnnInspectStatus, MpnnLoadPolicy, MpnnRuntimeStatus,
+    };
+
+    let (tmp, vault_path) = write_test_cli_vault();
+    let wt = "MKVLWALLVTFLAGACDEFGHIKL";
+    let _p3d_path = write_test_cli_companion_p3d(tmp.path(), wt);
+    let mut args = default_audit_args(vault_path.clone());
+    args.construct_seq = Some(wt.to_owned());
+    let inspect_args = crate::InspectArgs {
+        vault: vault_path.clone(),
+        cluster_id: None,
+        family: None,
+        epistasis: false,
+        construct_seq: None,
+        batch_fasta: None,
+        dms_window: None,
+        json: true,
+    };
+
+    // 1. Partial 2/4 bundle in `<dir>/mpnn/` -> audit fails closed, `inspect` reports IncompleteOrInvalid.
+    let mpnn_dir = tmp.path().join("mpnn");
+    write_test_cli_synthetic_mpnn_bundle(&mpnn_dir);
+    std::fs::remove_file(mpnn_dir.join("solublempnn_v48_020.pvmpnn")).expect("rm soluble");
+    std::fs::remove_file(mpnn_dir.join("membrane_mpnn_v48_020.pvmpnn")).expect("rm membrane");
+
+    let err_partial = build_cli_audit_report_and_json(&args, None, None)
+        .expect_err("partial 2/4 MPNN bundle must fail closed")
+        .to_string();
+    assert!(
+        err_partial.contains("solublempnn_v48_020.pvmpnn")
+            && err_partial.contains("membrane_mpnn_v48_020.pvmpnn"),
+        "expected missing filenames in partial error, got: {err_partial}"
+    );
+    cmd_inspect(&inspect_args, None, None).expect("inspect must succeed on partial 2/4 bundle");
+    let probed_partial = pvault_query::service::probe_mpnn_inspect_status_with_env(
+        tmp.path(),
+        None,
+        None,
+        Mpnn3dSourcePresence::Present,
+    );
+    assert!(matches!(
+        probed_partial,
+        MpnnInspectStatus::IncompleteOrInvalid { ref missing, .. } if missing.len() == 2
+    ));
+
+    // 2. Full 4/4 bundle in `<dir>/mpnn/` -> audit succeeds with `LoadedFullBundle`.
+    write_test_cli_synthetic_mpnn_bundle(&mpnn_dir);
+    let (_cid_ok, _rep_ok, _json_ok) =
+        build_cli_audit_report_and_json(&args, None, None).expect("audit with full 4/4 bundle");
+    let svc_loaded = open_vault_service_with_mpnn(
+        &vault_path,
+        None,
+        None,
+        MpnnLoadPolicy::RequireIf3dOrExplicit,
+    )
+    .expect("open loaded");
+    assert!(matches!(
+        svc_loaded.mpnn_status(),
+        MpnnRuntimeStatus::LoadedFullBundle(inv) if inv.models.len() == 4
+    ));
+    assert!(matches!(
+        svc_loaded.vault_overview().mpnn,
+        MpnnRuntimeStatus::LoadedFullBundle(_)
+    ));
+}
+
+fn default_score_dms_args(
+    mode: crate::CliDmsMode,
+    track: crate::CliDmsTrack,
+    reference: PathBuf,
+    assays_dir: PathBuf,
+    out_dir: PathBuf,
+) -> crate::ScoreDmsArgs {
+    crate::ScoreDmsArgs {
+        mode,
+        track,
+        reference,
+        assays_dir,
+        out_dir,
+        msa_dir: None,
+        pdb_dir: None,
+        pdb_source: crate::CliPdbSourcePolicy::Auto,
+        vault: None,
+        sprot_vault: None,
+        pfam_vault: None,
+        env_vault: None,
+        p3d_override: None,
+        mpnn_weights: None,
+        allow_no_mpnn: false,
+        score_column: "pvault_score".to_owned(),
+        limit: None,
+        dms_id: None,
+        json: true,
+    }
+}
+
+struct ScoreDmsTestFixture {
+    tmp: tempfile::TempDir,
+    vault_path: PathBuf,
+    p3d_path: PathBuf,
+    msa_dir: PathBuf,
+    pdb_dir: PathBuf,
+    assays_dir: PathBuf,
+    out_dir: PathBuf,
+    ref_csv: PathBuf,
+}
+
+fn setup_score_dms_test_fixture() -> ScoreDmsTestFixture {
+    let (tmp, vault_path) = write_test_cli_vault();
+    let wt = "MKVLWALLVTFLAGACDEFGHIKL";
+    let p3d_path = write_test_cli_companion_p3d(tmp.path(), wt);
+    let msa_dir = tmp.path().join("msa");
+    let pdb_dir = tmp.path().join("pdbs");
+    let assays_dir = tmp.path().join("assays");
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&msa_dir).expect("mkdir msa");
+    std::fs::create_dir_all(&pdb_dir).expect("mkdir pdbs");
+    std::fs::create_dir_all(&assays_dir).expect("mkdir assays");
+
+    let ref_csv = tmp.path().join("ref.csv");
+    std::fs::write(
+        &ref_csv,
+        format!(
+            "DMS_id,DMS_filename,target_seq,MSA_filename,MSA_start,MSA_end\n\
+             CLI_SUB,CLI_SUB.csv,{wt},CLI_SUB.a2m,1,{}\n",
+            wt.len()
+        ),
+    )
+    .expect("write ref");
+    std::fs::write(
+        msa_dir.join("CLI_SUB.a2m"),
+        format!(">wt\n{wt}\n>h1\nMKVLWALLVTFLAGACDEFGHIKI\n>h2\nMKVLWALLVTFLAGACDEFGHIKV\n"),
+    )
+    .expect("write a2m");
+    std::fs::write(
+        assays_dir.join("CLI_SUB.csv"),
+        "mutant,DMS_score\nM1A,-0.5\nL24V,0.2\n",
+    )
+    .expect("write assay");
+
+    ScoreDmsTestFixture {
+        tmp,
+        vault_path,
+        p3d_path,
+        msa_dir,
+        pdb_dir,
+        assays_dir,
+        out_dir,
+        ref_csv,
+    }
+}
+
+#[test]
+fn score_dms_cli_enforces_symmetric_mode_isolation_and_pure_msa_env_immunity() {
+    use super::score_dms::resolve_score_dms_preflight_with_env;
+    use pvault_query::service::MpnnRuntimeStatus;
+    use std::ffi::OsStr;
+
+    let f = setup_score_dms_test_fixture();
+
+    // 1. `--mode standalone` + `--p3d-vault` (or global `--p3d`) MUST fail closed.
+    let mut sa = default_score_dms_args(
+        crate::CliDmsMode::Standalone,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    sa.msa_dir = Some(f.msa_dir.clone());
+    sa.p3d_override = Some(f.p3d_path.clone());
+    let err_sa_p3d = resolve_score_dms_preflight_with_env(&sa, None, None, None, None)
+        .expect_err("standalone + --p3d-vault must fail closed")
+        .to_string();
+    assert!(err_sa_p3d.contains("--p3d-vault") && err_sa_p3d.contains("standalone"));
+    sa.p3d_override = None;
+    let err_sa_global =
+        resolve_score_dms_preflight_with_env(&sa, Some(&f.p3d_path), None, None, None)
+            .expect_err("standalone + global --p3d must fail closed")
+            .to_string();
+    assert!(err_sa_global.contains("standalone"));
+
+    // 2. `--mode vault` + `--pdb-dir` MUST fail closed.
+    let mut v = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    v.vault = Some(f.vault_path.clone());
+    v.pdb_dir = Some(f.pdb_dir.clone());
+    let err_v_pdb = resolve_score_dms_preflight_with_env(&v, None, None, None, None)
+        .expect_err("vault + --pdb-dir must fail closed")
+        .to_string();
+    assert!(err_v_pdb.contains("--pdb-dir") && err_v_pdb.contains("vault"));
+
+    // 3. Pure-MSA `score-dms` (standalone & vault) ignores ambient `PVAULT_MPNN_DIR` (even broken!)
+    //    and reports `MpnnRuntimeStatus::NotRequiredNo3d` with `0 B` mapped.
+    let broken_env_mpnn = f.tmp.path().join("nonexistent_ambient_mpnn");
+    let (_, sa_eff_p3d, sa_bundle) = resolve_score_dms_preflight_with_env(
+        &sa,
+        None,
+        None,
+        Some(&broken_env_mpnn),
+        Some(OsStr::new("1")),
+    )
+    .expect("pure-MSA standalone must ignore ambient PVAULT_MPNN_DIR");
+    assert!(sa_eff_p3d.is_none());
+    assert!(sa_bundle.models.is_none());
+    assert_eq!(sa_bundle.status, MpnnRuntimeStatus::NotRequiredNo3d);
+
+    v.pdb_dir = None;
+    let (_, v_eff_p3d, v_bundle) = resolve_score_dms_preflight_with_env(
+        &v,
+        None,
+        None,
+        Some(&broken_env_mpnn),
+        Some(OsStr::new("1")),
+    )
+    .expect("pure-MSA vault must ignore ambient PVAULT_MPNN_DIR");
+    assert!(v_eff_p3d.is_none());
+    assert!(v_bundle.models.is_none());
+    assert_eq!(v_bundle.status, MpnnRuntimeStatus::NotRequiredNo3d);
+}
+
+#[test]
+fn score_dms_cli_enforces_mpnn_precedence_and_emits_two_column_csv_with_summary_json() {
+    use super::score_dms::{cmd_score_dms, resolve_score_dms_preflight_with_env};
+    use pvault_query::service::MpnnRuntimeStatus;
+
+    let f = setup_score_dms_test_fixture();
+    let mpnn_dir = f.tmp.path().join("valid_mpnn");
+    write_test_cli_synthetic_mpnn_bundle(&mpnn_dir);
+
+    // 1. Explicit `--mpnn-weights` on pure-MSA `score-dms` MUST fail closed.
+    let mut sa = default_score_dms_args(
+        crate::CliDmsMode::Standalone,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    sa.msa_dir = Some(f.msa_dir.clone());
+    sa.mpnn_weights = Some(mpnn_dir.clone());
+    let err_no_3d = resolve_score_dms_preflight_with_env(&sa, None, None, None, None)
+        .expect_err("explicit --mpnn-weights on pure-MSA standalone must fail closed")
+        .to_string();
+    assert!(err_no_3d.contains("--pdb-dir"));
+
+    // 2. Explicit `--mpnn-weights` + `--allow-no-mpnn` on 3D run MUST fail closed.
+    sa.pdb_dir = Some(f.pdb_dir.clone());
+    sa.allow_no_mpnn = true;
+    let err_conflict = resolve_score_dms_preflight_with_env(&sa, None, None, None, None)
+        .expect_err("explicit --mpnn-weights + --allow-no-mpnn must fail closed")
+        .to_string();
+    assert!(err_conflict.contains("Contradictory"));
+
+    // 3. Standalone `--pdb-dir <P>` without `<P>/mpnn` fails closed with actionable hint;
+    //    populating `<P>/mpnn` with 4-model bundle succeeds with `LoadedFullBundle`.
+    sa.mpnn_weights = None;
+    sa.allow_no_mpnn = false;
+    let err_missing = resolve_score_dms_preflight_with_env(&sa, None, None, None, None)
+        .expect_err("standalone --pdb-dir without MPNN must fail closed")
+        .to_string();
+    assert!(err_missing.contains("--mpnn-weights") && err_missing.contains("PVAULT_MPNN_DIR"));
+    write_test_cli_synthetic_mpnn_bundle(&f.pdb_dir.join("mpnn"));
+    let (_, _, sa_loaded) = resolve_score_dms_preflight_with_env(&sa, None, None, None, None)
+        .expect("standalone --pdb-dir with <P>/mpnn 4-model bundle must succeed");
+    assert!(matches!(
+        sa_loaded.status,
+        MpnnRuntimeStatus::LoadedFullBundle(ref inv) if inv.models.len() == 4
+    ));
+
+    // 4. Vault `--p3d-vault` + `--allow-no-mpnn` succeeds with `DisabledByFlag`.
+    let mut v = default_score_dms_args(
+        crate::CliDmsMode::Vault,
+        crate::CliDmsTrack::DmsSubs,
+        f.ref_csv.clone(),
+        f.assays_dir.clone(),
+        f.out_dir.clone(),
+    );
+    v.vault = Some(f.vault_path.clone());
+    v.p3d_override = Some(f.p3d_path.clone());
+    v.allow_no_mpnn = true;
+    let (_, _, v_disabled) = resolve_score_dms_preflight_with_env(&v, None, None, None, None)
+        .expect("vault + --p3d-vault + --allow-no-mpnn must succeed");
+    assert!(v_disabled.models.is_none());
+    assert_eq!(v_disabled.status, MpnnRuntimeStatus::DisabledByFlag);
+
+    // 5. End-to-end `cmd_score_dms` emits strict 2-column CSV and JSON includes `mpnn_status`.
+    sa.pdb_dir = None;
+    cmd_score_dms(&sa, None, None).expect("cmd_score_dms pure-MSA run succeeds");
+    let csv_text = std::fs::read_to_string(f.out_dir.join("CLI_SUB.csv")).expect("read out csv");
+    let lines: Vec<&str> = csv_text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0], "mutant,pvault_score");
+    assert_eq!(lines[1].split(',').count(), 2);
+    assert_eq!(lines[2].split(',').count(), 2);
+
+    let summary_out = pvault_query::dms_scoring::run_dms_scoring_benchmark(
+        &pvault_query::dms_scoring::DmsScoreConfig {
+            mode: pvault_query::dms_scoring::DmsScoringMode::Standalone,
+            track: pvault_query::dms_scoring::DmsTrackKind::DmsSubstitutions,
+            reference_csv: f.ref_csv,
+            assays_dir: f.assays_dir,
+            out_dir: f.tmp.path().join("out_json_check"),
+            msa_dir: Some(f.msa_dir),
+            pdb_dir: None,
+            pdb_source: pvault_query::dms_scoring::PdbSourcePolicy::Auto,
+            score_column: "pvault_score".to_owned(),
+            limit: None,
+            dms_id_filter: None,
+        },
+        &pvault_query::dms_scoring::DmsVaultBundle {
+            mpnn_status: MpnnRuntimeStatus::DisabledByFlag,
+            ..pvault_query::dms_scoring::DmsVaultBundle::default()
+        },
+    )
+    .expect("run_dms_scoring_benchmark succeeds");
+    let summary_json = serde_json::to_value(&summary_out).expect("serialize DmsScoringSummary");
+    assert_eq!(
+        summary_json["mpnn_status"]["status"].as_str(),
+        Some("disabled_by_flag")
+    );
 }

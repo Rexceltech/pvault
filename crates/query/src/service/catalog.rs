@@ -9,14 +9,14 @@ use super::{
     ColabFoldArchiveBundle, ColabFoldSynthesisOptions, FederatedClusterFilterPageRequest,
     FederatedDedupMode, FilterPageRequest, FilteredClusterRecordDto, FilteredSeqRecordDto,
     HomologSearchDto, LookupEnrichment, MetadataFilterSpec, MetadataFilterSummaryDto, MpnnModelSet,
-    P3dStructuralSearchHitDto, PrositeScanMode, PrositeSearchDto, SequenceLookupRecordDto,
-    VaultService, federated_explain_filter_metadata_with_mode,
-    federated_export_filtered_cluster_fasta, federated_export_filtered_fasta,
-    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
-    federated_lookup, federated_materialize_filtered_cluster_page,
-    federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
-    federated_search_3di_with_resolution_siblings, federated_search_homologs,
-    federated_search_prosite,
+    MpnnRuntimeStatus, P3dStructuralSearchHitDto, PrositeScanMode, PrositeSearchDto,
+    ResolvedMpnnBundle, SequenceLookupRecordDto, VaultService,
+    federated_explain_filter_metadata_with_mode, federated_export_filtered_cluster_fasta,
+    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
+    federated_filter_metadata_with_summary, federated_lookup,
+    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
+    federated_resolve_domain_architecture, federated_search_3di_with_resolution_siblings,
+    federated_search_homologs, federated_search_prosite,
 };
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
@@ -968,6 +968,7 @@ pub struct VaultCatalog<S: VaultStorage> {
     vault_groups: HashMap<String, Vec<String>>,
     domain_vaults: Vec<Arc<VaultReader<S>>>,
     mpnn_models: Option<Arc<MpnnModelSet>>,
+    mpnn_status: MpnnRuntimeStatus,
     explicit_reviewed_reference_vault: Option<(Option<String>, Arc<VaultReader<S>>)>,
     reviewed_reference_vault: Option<Arc<VaultReader<S>>>,
 }
@@ -1159,6 +1160,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
         let raw_default = default_vault_name.into();
         let canonical_default = Self::canonical_vault_stem(&raw_default).to_owned();
         let mpnn_models = default_service.mpnn_models_arc();
+        let mpnn_status = default_service.mpnn_status().clone();
         let default_service = default_service.with_vault_name(&canonical_default);
         let mut catalog = Self {
             default_vault_name: canonical_default,
@@ -1167,6 +1169,7 @@ impl<S: VaultStorage> VaultCatalog<S> {
             vault_groups: HashMap::new(),
             domain_vaults,
             mpnn_models,
+            mpnn_status,
             explicit_reviewed_reference_vault,
             reviewed_reference_vault: None,
         };
@@ -1180,6 +1183,9 @@ impl<S: VaultStorage> VaultCatalog<S> {
         if models.is_empty() {
             return;
         }
+        if let Some(inv) = models.bundle_inventory() {
+            self.mpnn_status = MpnnRuntimeStatus::LoadedFullBundle(inv);
+        }
         self.default_service = self
             .default_service
             .clone()
@@ -1190,11 +1196,32 @@ impl<S: VaultStorage> VaultCatalog<S> {
         self.mpnn_models = Some(models);
     }
 
+    /// Propagates a complete fail-closed [`ResolvedMpnnBundle`] (including `DisabledByFlag`)
+    /// across `default_service` and every registered named `VaultService` (`INV-MPNN-FAIL-CLOSED-1`).
+    pub fn register_mpnn_bundle(&mut self, bundle: ResolvedMpnnBundle) {
+        self.default_service = self
+            .default_service
+            .clone()
+            .with_mpnn_bundle(bundle.clone());
+        for svc in self.named_vaults.values_mut() {
+            *svc = svc.clone().with_mpnn_bundle(bundle.clone());
+        }
+        self.mpnn_models = bundle.models.filter(|m| !m.is_empty());
+        self.mpnn_status = bundle.status;
+    }
+
     /// Returns the zero-copy [`MpnnModelSet`] registered on this catalog, if any.
     #[inline]
     #[must_use]
     pub fn mpnn_models(&self) -> Option<&Arc<MpnnModelSet>> {
         self.mpnn_models.as_ref()
+    }
+
+    /// Returns the closed [`MpnnRuntimeStatus`] registered on this catalog.
+    #[inline]
+    #[must_use]
+    pub const fn mpnn_status(&self) -> &MpnnRuntimeStatus {
+        &self.mpnn_status
     }
 
     /// Registers a `.pdom`-equipped companion `VaultReader` across `default_service` and all
@@ -1251,13 +1278,20 @@ impl<S: VaultStorage> VaultCatalog<S> {
         }
         if let Some(mpnn) = service.mpnn_models_arc() {
             self.register_mpnn_models(mpnn);
+        } else if service.mpnn_status().is_disabled_by_flag()
+            && matches!(self.mpnn_status, MpnnRuntimeStatus::NotRequiredNo3d)
+        {
+            self.register_mpnn_bundle(ResolvedMpnnBundle::disabled_by_flag());
         }
         if let Some(pre_ref) = service.reviewed_reference_vault() {
             self.record_explicit_reviewed_candidate(None, Arc::clone(pre_ref));
         }
         self.default_service = service
             .with_domain_vaults(self.domain_vaults.clone())
-            .with_opt_mpnn_models(self.mpnn_models.clone())
+            .with_mpnn_bundle(ResolvedMpnnBundle {
+                models: self.mpnn_models.clone(),
+                status: self.mpnn_status.clone(),
+            })
             .with_vault_name(&self.default_vault_name);
         self.reconcile_reviewed_reference_vault();
     }
@@ -1277,6 +1311,10 @@ impl<S: VaultStorage> VaultCatalog<S> {
             && self.mpnn_models.is_none()
         {
             self.register_mpnn_models(mpnn);
+        } else if service.mpnn_status().is_disabled_by_flag()
+            && matches!(self.mpnn_status, MpnnRuntimeStatus::NotRequiredNo3d)
+        {
+            self.register_mpnn_bundle(ResolvedMpnnBundle::disabled_by_flag());
         }
         if let Some(pre_ref) = service.reviewed_reference_vault() {
             self.record_explicit_reviewed_candidate(None, Arc::clone(pre_ref));
@@ -1285,7 +1323,10 @@ impl<S: VaultStorage> VaultCatalog<S> {
         let canonical = Self::canonical_vault_stem(&raw).to_owned();
         let enriched = service
             .with_domain_vaults(self.domain_vaults.clone())
-            .with_opt_mpnn_models(self.mpnn_models.clone())
+            .with_mpnn_bundle(ResolvedMpnnBundle {
+                models: self.mpnn_models.clone(),
+                status: self.mpnn_status.clone(),
+            })
             .with_vault_name(&canonical);
         self.named_vaults.insert(canonical, enriched);
         self.reconcile_reviewed_reference_vault();

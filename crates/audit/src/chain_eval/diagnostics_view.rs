@@ -2833,6 +2833,22 @@ fn emit_slice_for_parts(
         query.intent,
         spec.protein_sol_outcome,
     );
+    let has_resolved_3d_template = spec.chain.surface_audit.is_some()
+        || spec.chain.primary_template.is_some()
+        || !matches!(spec.surface_cys_eval, SurfaceCysEval::Skipped);
+    let requests_mpnn_eval = query.include_epistasis
+        || query.include_rescue
+        || query.batch_construct_seqs.is_some()
+        || query.mutations.is_some()
+        || query.dms_span.is_some();
+    let mpnn_3d_skip = if parts.input.mpnn_status.is_disabled_by_flag()
+        && has_resolved_3d_template
+        && requests_mpnn_eval
+    {
+        crate::diagnostics::Mpnn3dAuditSkipState::DisabledByFlagOn3dEval
+    } else {
+        crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable
+    };
     emit_slice_diagnostics(&AuditedSlice {
         chain: spec.chain,
         slice_kind: spec.slice_kind,
@@ -2868,6 +2884,7 @@ fn emit_slice_for_parts(
         structural_regime: parts.stage3.structural_model.structural_regime,
         linker_eval: spec.linker_eval,
         crop_decision: spec.crop_decision,
+        mpnn_3d_skip,
     })
 }
 

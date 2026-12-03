@@ -60,6 +60,7 @@ All third-party Rust dependencies linked into `pvault` are licensed under FSF-ce
    - Source: <https://github.com/kad-ecoli/mmCIF2BioLiP> (`BSD-2-Clause`: redistribution and use in source and binary forms, with or without modification, are permitted provided that the above copyright notice, this list of conditions, and the standard BSD 2-Clause disclaimer are retained).
 9. **Empirical Bayes Obligate Cofactor & Outer-Membrane β-Barrel Table (`UniProtKB/Swiss-Prot` `CC-BY 4.0` × `Pfam-A` `CC0 1.0`):**
    - Embedded static lookup table in `crates/core/src/types/raw_p3d/pfam_cofactors.rs`, derived reproducibly from reviewed `UniProtKB/Swiss-Prot` (`CC-BY 4.0`) and `Pfam-A` (`CC0 1.0`).
-10. **ProteinMPNN Architecture & Parity Test Fixture (`MIT`):**
-   - `crates/3d/src/mpnn` implements a pure-Rust inference engine compatible with ProteinMPNN checkpoints (`dauparas/ProteinMPNN`, MIT License), and `crates/3d/tests/fixtures/mpnn_golden_logits.bin` stores deterministic reference parity test vectors.
-   - Dauparas, J. et al. *Robust deep learning-based protein sequence design using ProteinMPNN.* Science 378(6615), 49–56 (2022).
+10. **ProteinMPNN & LigandMPNN/MembraneMPNN Architectures, Exporter & Parity Test Fixture (`MIT`):**
+   - `crates/3d/src/mpnn` implements a pure-Rust inference engine compatible with checkpoints from `dauparas/ProteinMPNN` (`v_48_020.pt`, `v_48_002.pt`, `soluble_v_48_020.pt`, MIT License) and `dauparas/LigandMPNN` (`per_residue_label_membrane_mpnn_v_48_020.pt`, MIT License); `scripts/export-mpnn-weights.py` converts those official MIT `.pt` checkpoints into `PVMPNN01` sidecars without PyTorch, and `crates/3d/tests/fixtures/mpnn_golden_logits.bin` stores deterministic reference parity test vectors.
+   - Dauparas, J. et al. *Robust deep learning-based protein sequence design using ProteinMPNN.* Science 378(6615), 49–56 (2022). Source: <https://github.com/dauparas/ProteinMPNN> (`MIT`).
+   - Dauparas, J. et al. *Atomic context-conditioned protein sequence design using LigandMPNN.* Nature Methods 22, 1110–1116 (2025). Source: <https://github.com/dauparas/LigandMPNN> (`MIT`).

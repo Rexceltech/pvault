@@ -64,7 +64,9 @@ pub fn crc32c_castagnoli(bytes: &[u8]) -> u32 {
 
 /// Discriminant identifying the neural architecture stored in a `PVMPNN01` sidecar.
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
 pub enum MpnnModelKind {
     /// Vanilla Dauparas et al. (2022) `ProteinMPNN` (`v_48_020` / `v_48_002`).
     ProteinMpnn = 1,
@@ -77,6 +79,9 @@ pub enum MpnnModelKind {
     MembraneMpnn = 4,
 }
 
+const _: () = assert!(core::mem::size_of::<MpnnModelKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MpnnModelKind>>() == 1);
+
 impl MpnnModelKind {
     /// Decodes a raw `u8` tag into [`MpnnModelKind`].
     #[inline]
@@ -88,6 +93,18 @@ impl MpnnModelKind {
             3 => Some(Self::ThermoDdgHead),
             4 => Some(Self::MembraneMpnn),
             _ => None,
+        }
+    }
+
+    /// Returns the canonical `snake_case` wire label for this model kind.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProteinMpnn => "protein_mpnn",
+            Self::SolubleMpnn => "soluble_mpnn",
+            Self::ThermoDdgHead => "thermo_ddg_head",
+            Self::MembraneMpnn => "membrane_mpnn",
         }
     }
 }

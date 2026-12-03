@@ -154,8 +154,40 @@ fn test_tools_list_schema_completeness_and_frame_budget() {
     }
 }
 
-#[test]
-fn test_compact_vault_overview_with_all_structure_sources_respects_inv_5_1() {
+fn sample_loaded_mpnn_status() -> pvault_query::service::MpnnRuntimeStatus {
+    use pvault_3d::mpnn::MpnnModelKind;
+    use pvault_query::service::{
+        MEMBRANE_MPNN_WEIGHTS_FILENAME, MpnnBundleInventory, MpnnModelDescriptor,
+        MpnnRuntimeStatus, PROTEIN_MPNN_002_WEIGHTS_FILENAME, PROTEIN_MPNN_WEIGHTS_FILENAME,
+        SOLUBLE_MPNN_WEIGHTS_FILENAME,
+    };
+    MpnnRuntimeStatus::LoadedFullBundle(MpnnBundleInventory {
+        models: [
+            MpnnModelDescriptor {
+                filename: PROTEIN_MPNN_WEIGHTS_FILENAME.to_owned(),
+                kind: MpnnModelKind::ProteinMpnn,
+                byte_len: 6_789_012,
+            },
+            MpnnModelDescriptor {
+                filename: PROTEIN_MPNN_002_WEIGHTS_FILENAME.to_owned(),
+                kind: MpnnModelKind::ProteinMpnn,
+                byte_len: 6_789_012,
+            },
+            MpnnModelDescriptor {
+                filename: SOLUBLE_MPNN_WEIGHTS_FILENAME.to_owned(),
+                kind: MpnnModelKind::SolubleMpnn,
+                byte_len: 6_789_012,
+            },
+            MpnnModelDescriptor {
+                filename: MEMBRANE_MPNN_WEIGHTS_FILENAME.to_owned(),
+                kind: MpnnModelKind::MembraneMpnn,
+                byte_len: 6_794_240,
+            },
+        ],
+    })
+}
+
+fn sample_vault_overview_dto() -> pvault_query::service::VaultOverviewDto {
     use pvault_core::types::{
         DatasetProvenance, ProvenancePreset, SectionKind, StructureSource,
         StructureSourceSummaryDto,
@@ -185,7 +217,16 @@ fn test_compact_vault_overview_with_all_structure_sources_respects_inv_5_1() {
             )
         })
         .collect();
-    let dto = VaultOverviewDto {
+    let mut stats = pvault_core::column_stats::VaultColumnStats::empty();
+    let full = pvault_core::column_stats::ColumnCdf256::from_histogram(&[16u16; 256]);
+    stats.seq_len_cdf = full;
+    stats.biophys_cdf = [full; pvault_core::types::BiophysicsColumnId::COUNT];
+    let column_distributions = stats.to_distribution_summaries();
+    assert!(
+        column_distributions.len() >= 14,
+        "expected a fully populated sparkline payload"
+    );
+    VaultOverviewDto {
         entity_kind: pvault_core::types::VaultEntityKind::FullLengthProtein,
         topology_mode: 0,
         flags: 0,
@@ -206,25 +247,30 @@ fn test_compact_vault_overview_with_all_structure_sources_respects_inv_5_1() {
             "2026_01",
         )),
         structure_sources,
-        column_distributions: {
-            let mut stats = pvault_core::column_stats::VaultColumnStats::empty();
-            let full = pvault_core::column_stats::ColumnCdf256::from_histogram(&[16u16; 256]);
-            stats.seq_len_cdf = full;
-            stats.biophys_cdf = [full; pvault_core::types::BiophysicsColumnId::COUNT];
-            let summaries = stats.to_distribution_summaries();
-            assert!(
-                summaries.len() >= 14,
-                "expected a fully populated sparkline payload"
-            );
-            summaries
-        },
-    };
+        column_distributions,
+        mpnn: sample_loaded_mpnn_status(),
+    }
+}
+
+#[test]
+fn test_compact_vault_overview_with_all_structure_sources_respects_inv_5_1() {
+    use pvault_core::types::StructureSource;
+
+    let dto = sample_vault_overview_dto();
     let default_compact = super::formatting::compact_vault_overview_for_mcp(
         dto.clone(),
         OverviewProjectionMask::default(),
     )
     .expect("default compact overview");
     assert_eq!(default_compact["entity_kind"], "full_length_protein");
+    assert_eq!(default_compact["mpnn"]["status"], "loaded");
+    assert_eq!(
+        default_compact["mpnn"]["models"]
+            .as_array()
+            .expect("4 models")
+            .len(),
+        4
+    );
     let mask = OverviewProjectionMask::from_slice(&[
         OverviewIncludeField::Sections,
         OverviewIncludeField::Provenance,

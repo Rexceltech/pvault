@@ -319,6 +319,7 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) seeded_unique_member_sid: Option<SeqId>,
     pub(super) spine: &'a PrecomputedChainSpine,
     pub(super) is_multi_copy_expressed_class: bool,
+    pub(super) mpnn_status: &'a pvault_query::service::MpnnRuntimeStatus,
 }
 
 /// Builds a consistent short-circuit [`ChainViabilityDto`] for a `TOO_SHORT_PEPTIDE`,

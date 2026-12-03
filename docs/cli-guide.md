@@ -208,10 +208,17 @@ pvault serve-mcp \
 
 ## 8. Zero-Shot DMS & Clinical Variant Scoring (`score-dms`)
 
-Evaluate ProteinGym-compatible deep mutational scanning (DMS) or clinical substitution/indel manifests in either standalone `.a2m`/`.pdb` mode or live `.pvault`/`.p3d` vault mode:
+Evaluate ProteinGym-compatible deep mutational scanning (DMS) or clinical substitution/indel manifests in either **standalone** (`.a2m`/`.a3m` + optional `.pdb`/`.cif`) or **vault** (live `.pvault` + optional `.p3d`) mode.
+
+Each invocation writes strict 2-column CSVs (`mutant,<score_column>` for substitutions; `mutated_sequence,<score_column>` for indels, defaulting to `pvault_score`) and reports the resolved 4-model MPNN runtime status (`loaded`, `disabled_by_flag`, or `not_required_no_3d`). Modes are strictly isolated:
+
+- `--mode standalone` accepts `--msa-dir` and optional `--pdb-dir` (forbids `--p3d-vault` / `--p3d` and never invokes `State3Di` structural MSA augmentation).
+- `--mode vault` accepts `--vault`/`--sprot-vault`/`--pfam-vault`/`--env-vault` and optional `--p3d-vault` (forbids `--pdb-dir`).
+- Pure-MSA evaluation omits `--pdb-dir` / `--p3d-vault` in a separate invocation, guaranteeing zero 3D files or MPNN weights are opened (ignoring ambient `PVAULT_MPNN_DIR`).
+- Whenever a 3D source is attached, `score-dms` fails closed unless a complete 4-model `.pvmpnn` bundle is validated (via `--mpnn-weights`, `PVAULT_MPNN_DIR`, or implicit discovery) or `--allow-no-mpnn` (`PVAULT_ALLOW_NO_MPNN=1`) is explicitly passed.
 
 ```bash
-# Mode A: Standalone external .a2m/.a3m MSAs + AlphaFold/PDB structures + ProteinMPNN
+# Mode A (Structure & MSA): Standalone .a2m/.a3m MSAs + AF2/PDB structures + 4-model MPNN
 pvault score-dms \
   --mode standalone \
   --track dms-subs \
@@ -223,7 +230,16 @@ pvault score-dms \
   --mpnn-weights mpnn/ \
   --out-dir scores_standalone/
 
-# Mode B: Live vault evaluation (zero pre-built MSAs or .pdb files)
+# Mode A (Pure MSA): Separate run with zero 3D structures or MPNN weights
+pvault score-dms \
+  --mode standalone \
+  --track dms-subs \
+  --reference DMS_substitutions.csv \
+  --assays-dir assays/ \
+  --msa-dir DMS_msa_files/ \
+  --out-dir scores_standalone_msa_only/
+
+# Mode B (Structure & MSA): Live vault retrieval + structures.p3d + 4-model MPNN
 pvault score-dms \
   --mode vault \
   --track dms-subs \
@@ -235,6 +251,28 @@ pvault score-dms \
   --p3d-vault structures.p3d \
   --mpnn-weights mpnn/ \
   --out-dir scores_vault/
+
+# Mode B (Pure MSA): Live sequence vaults only (zero .p3d, zero State3Di, zero MPNN)
+pvault score-dms \
+  --mode vault \
+  --track dms-subs \
+  --reference DMS_substitutions.csv \
+  --assays-dir assays/ \
+  --vault uniref30.pvault \
+  --sprot-vault sprot.pvault \
+  --pfam-vault pfam_a.pvault \
+  --out-dir scores_vault_msa_only/
+
+# Explicit 3D contacts without MPNN weights (opt-out)
+pvault score-dms \
+  --mode standalone \
+  --track dms-subs \
+  --reference DMS_substitutions.csv \
+  --assays-dir assays/ \
+  --msa-dir DMS_msa_files/ \
+  --pdb-dir structures/ \
+  --allow-no-mpnn \
+  --out-dir scores_standalone_no_mpnn/
 ```
 
 For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, and `extract-topo-train`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).

@@ -2495,17 +2495,30 @@ mod tests {
     }
 
     fn load_tiny_models(dir: &std::path::Path) -> MpnnModelSet {
+        use pvault_query::service::{
+            MEMBRANE_MPNN_WEIGHTS_FILENAME, PROTEIN_MPNN_002_WEIGHTS_FILENAME,
+        };
         write_tiny_deterministic_pvmpnn(
             &dir.join(PROTEIN_MPNN_WEIGHTS_FILENAME),
             MpnnModelKind::ProteinMpnn,
             11,
         );
         write_tiny_deterministic_pvmpnn(
+            &dir.join(PROTEIN_MPNN_002_WEIGHTS_FILENAME),
+            MpnnModelKind::ProteinMpnn,
+            73,
+        );
+        write_tiny_deterministic_pvmpnn(
             &dir.join(SOLUBLE_MPNN_WEIGHTS_FILENAME),
             MpnnModelKind::SolubleMpnn,
             29,
         );
-        MpnnModelSet::discover_from_dir_strict(dir).expect("discover")
+        write_tiny_deterministic_pvmpnn(
+            &dir.join(MEMBRANE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::MembraneMpnn,
+            91,
+        );
+        MpnnModelSet::discover_from_dir_strict(dir).expect("discover 4-model bundle")
     }
 
     fn translate_atom(a: BackboneResidueAtoms, shift: [f32; 3]) -> BackboneResidueAtoms {
@@ -3085,7 +3098,9 @@ mod tests {
 
     #[test]
     fn multinoise_two_checkpoint_cache_cold_vs_warm_and_three_slot_budget() {
-        use pvault_query::service::PROTEIN_MPNN_002_WEIGHTS_FILENAME;
+        use pvault_query::service::{
+            MEMBRANE_MPNN_WEIGHTS_FILENAME, PROTEIN_MPNN_002_WEIGHTS_FILENAME,
+        };
 
         let tmp = tempfile::tempdir().expect("tempdir");
         write_tiny_deterministic_pvmpnn(
@@ -3103,7 +3118,12 @@ mod tests {
             MpnnModelKind::SolubleMpnn,
             29,
         );
-        let models = MpnnModelSet::discover_from_dir_strict(tmp.path()).expect("2-ckpt set");
+        write_tiny_deterministic_pvmpnn(
+            &tmp.path().join(MEMBRANE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::MembraneMpnn,
+            91,
+        );
+        let models = MpnnModelSet::discover_from_dir_strict(tmp.path()).expect("4-model set");
         assert_eq!(models.protein_mpnn_checkpoint_count(), 2);
 
         let seq_a = parse_seq("ACDEFGHIKLMNPQRSTVWY");
@@ -3207,12 +3227,12 @@ mod tests {
         use pvault_query::service::MEMBRANE_MPNN_WEIGHTS_FILENAME;
 
         let tmp = tempfile::tempdir().expect("tempdir");
-        write_tiny_deterministic_pvmpnn(
-            &tmp.path().join(MEMBRANE_MPNN_WEIGHTS_FILENAME),
-            MpnnModelKind::MembraneMpnn,
-            91,
-        );
-        let mem_only = MpnnModelSet::discover_from_dir_strict(tmp.path()).expect("mem-only");
+        let mem_path = tmp.path().join(MEMBRANE_MPNN_WEIGHTS_FILENAME);
+        write_tiny_deterministic_pvmpnn(&mem_path, MpnnModelKind::MembraneMpnn, 91);
+        let mem_w = MappedMpnnWeights::open_path(&mem_path, Some(MpnnModelKind::MembraneMpnn))
+            .expect("open mem");
+        let mem_only =
+            MpnnModelSet::with_multi_noise(None, None, None, Some(mem_w)).expect("mem-only");
 
         let seq = parse_seq("ACDEFGHIKLMNPQRSTVWY");
         let p3d = make_p3d_from_atoms(
@@ -3288,11 +3308,16 @@ mod tests {
             22,
         );
         write_tiny_deterministic_pvmpnn(
+            &tmp.path().join(SOLUBLE_MPNN_WEIGHTS_FILENAME),
+            MpnnModelKind::SolubleMpnn,
+            29,
+        );
+        write_tiny_deterministic_pvmpnn(
             &tmp.path().join(MEMBRANE_MPNN_WEIGHTS_FILENAME),
             MpnnModelKind::MembraneMpnn,
             33,
         );
-        let set = MpnnModelSet::discover_from_dir_strict(tmp.path()).expect("3-model set");
+        let set = MpnnModelSet::discover_from_dir_strict(tmp.path()).expect("4-model set");
         let w_mem = set.membrane_mpnn().expect("membrane");
         let w020 = set.protein_mpnn().expect("protein020");
 

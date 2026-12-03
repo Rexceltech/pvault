@@ -506,7 +506,9 @@ pub(crate) fn cmd_serve_mcp(
             pvault_audit::VaultLabel::from_path(&args.vault)
                 .map(pvault_audit::VaultLabel::into_string)
         });
-    let service = open_vault_service_with_mpnn(&args.vault, explicit_p3d, explicit_mpnn_dir)?;
+    let mpnn_policy = pvault_query::service::MpnnLoadPolicy::from_cli_and_env(args.allow_no_mpnn);
+    let service =
+        open_vault_service_with_mpnn(&args.vault, explicit_p3d, explicit_mpnn_dir, mpnn_policy)?;
     let mut server = McpServer::with_shared(Arc::clone(service.reader()))
         .with_domain_vaults(service.domain_vaults().iter().cloned());
     if let Some(ref_vault) = service.reviewed_reference_vault() {
@@ -518,9 +520,7 @@ pub(crate) fn cmd_serve_mcp(
     if let Some(p3d) = service.structure_vault() {
         server = server.with_structure_vault(Arc::clone(p3d));
     }
-    if let Some(mpnn) = service.mpnn_models_arc() {
-        server = server.with_mpnn_models(mpnn);
-    }
+    server = server.with_mpnn_bundle(service.mpnn_bundle());
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     server.serve_stdio(stdin.lock(), stdout.lock())

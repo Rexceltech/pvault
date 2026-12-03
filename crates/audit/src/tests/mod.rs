@@ -128,6 +128,7 @@ fn category_for_skipped(code: AuditSkippedCode) -> ConstructDiagnosticCategory {
         | S::CladeConservationSkipped
         | S::DmsSkipped
         | S::EpistasisFitnessSkipped
+        | S::Mpnn3dDisabledByFlagSkipped
         | S::ParentMutationsOutsideScoredDomainSkipped
         | S::ProssRescueSkipped
         | S::SerpRescueSkipped

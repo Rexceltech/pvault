@@ -126,22 +126,24 @@ pub(crate) fn open_vault_service(
     Ok(service)
 }
 
-/// Opens a [`VaultService`] and attaches zero-copy `mmap`'d `.pvmpnn` weights discovered via
-/// explicit `--mpnn-dir` / `PVAULT_MPNN_DIR` (fail-closed) or sibling `<vault_dir>/mpnn/`
-/// (fail-open `None` when absent, `INV-MPNN-WAVE2-MMAP-1`).
+/// Opens a [`VaultService`] and resolves the canonical 4-model `.pvmpnn` bundle via the fail-closed
+/// Total Resolution Precedence Table (`INV-MPNN-FAIL-CLOSED-1`).
 pub(crate) fn open_vault_service_with_mpnn(
     vault_path: &std::path::Path,
     explicit_p3d: Option<&std::path::Path>,
     explicit_mpnn_dir: Option<&std::path::Path>,
+    mpnn_policy: pvault_query::service::MpnnLoadPolicy,
 ) -> anyhow::Result<VaultService<LocalMmapStorage>> {
     let mut service = open_vault_service(vault_path, explicit_p3d)?;
-    let mpnn = pvault_query::service::MpnnModelSet::discover_for_vault_path(
+    let source_3d =
+        pvault_query::service::Mpnn3dSourcePresence::from_bool(service.structure_vault().is_some());
+    let resolved = pvault_query::service::resolve_mpnn_bundle_for_vault_path(
         vault_path,
         explicit_mpnn_dir,
+        mpnn_policy,
+        source_3d,
     )?;
-    if !mpnn.is_empty() {
-        service = service.with_mpnn_models(Arc::new(mpnn));
-    }
+    service = service.with_mpnn_bundle(resolved);
     Ok(service)
 }
 

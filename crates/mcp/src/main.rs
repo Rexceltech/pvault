@@ -17,6 +17,7 @@ fn main() -> anyhow::Result<()> {
     let mut vault_path: Option<PathBuf> = None;
     let mut p3d_path: Option<PathBuf> = None;
     let mut mpnn_dir: Option<PathBuf> = None;
+    let mut allow_no_mpnn = false;
 
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -39,8 +40,13 @@ fn main() -> anyhow::Result<()> {
                         anyhow::anyhow!("Missing value for --mpnn-dir")
                     })?));
             }
+            Some("--allow-no-mpnn") => {
+                allow_no_mpnn = true;
+            }
             Some("-h" | "--help") => {
-                println!("Usage: pvault-mcp --vault <PATH> [--p3d <PATH>] [--mpnn-dir <DIR>]");
+                println!(
+                    "Usage: pvault-mcp --vault <PATH> [--p3d <PATH>] [--mpnn-dir <DIR>] [--allow-no-mpnn]"
+                );
                 return Ok(());
             }
             Some("-V" | "--version") => {
@@ -83,20 +89,22 @@ fn main() -> anyhow::Result<()> {
         server = server.with_default_vault_name(alias);
     }
 
-    let resolved_p3d = p3d_path.or_else(|| {
-        let candidate = vault.with_extension("p3d");
-        candidate.exists().then_some(candidate)
-    });
+    let resolved_p3d =
+        p3d_path.or_else(|| pvault_storage::p3d::resolve_companion_p3d_path(&vault, None));
+    let has_3d = resolved_p3d.is_some();
     if let Some(p3d) = resolved_p3d {
         let p3d_storage = LocalP3dMmapStorage::open(&p3d)?;
         let p3d_reader = Arc::new(StructureVaultReader::open(p3d_storage)?);
         server = server.with_structure_vault(p3d_reader);
     }
-    let mpnn =
-        pvault_query::service::MpnnModelSet::discover_for_vault_path(&vault, mpnn_dir.as_deref())?;
-    if !mpnn.is_empty() {
-        server = server.with_mpnn_models(Arc::new(mpnn));
-    }
+    let mpnn_policy = pvault_query::service::MpnnLoadPolicy::from_cli_and_env(allow_no_mpnn);
+    let mpnn_bundle = pvault_query::service::resolve_mpnn_bundle_for_vault_path(
+        &vault,
+        mpnn_dir.as_deref(),
+        mpnn_policy,
+        pvault_query::service::Mpnn3dSourcePresence::from_bool(has_3d),
+    )?;
+    server = server.with_mpnn_bundle(mpnn_bundle);
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();

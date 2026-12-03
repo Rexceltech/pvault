@@ -273,6 +273,7 @@ impl<S: VaultStorage> McpServer<S> {
                 "total_bytes": total_bytes,
                 "has_3d_structures": total_conformations > 0,
             },
+            "mpnn": self.mpnn_status(),
             "members": members,
             "default_vault": self.default_vault_name(),
             "registered_vaults": self.registered_vault_names(),

@@ -106,11 +106,16 @@ fn pfam_seed_fixture() -> &'static PfamSeedAuditFixture {
             VaultReader::open(LocalMmapStorage::open(&pfam_path).expect("open pfam_a.pvault"))
                 .expect("read pfam_a.pvault"),
         );
+        let mpnn_bundle = pvault_query::service::resolve_mpnn_bundle_for_base_dir(
+            &data,
+            None,
+            pvault_query::service::MpnnLoadPolicy::RequireIf3dOrExplicit,
+            pvault_query::service::Mpnn3dSourcePresence::Present,
+        )
+        .expect("4-model MPNN bundle required for pfam_seed audit_bench");
         let mut seed_svc = VaultService::new(Arc::clone(&pfam_reader))
             .with_structure_vault(p3d)
-            .with_mpnn_models(Arc::new(
-                pvault_query::service::MpnnModelSet::discover_optional(&data),
-            ));
+            .with_mpnn_bundle(mpnn_bundle);
         if pfam_reader.domain_sidecar().is_some() {
             seed_svc = seed_svc
                 .with_pfam_tier(PfamTier::Seed)
@@ -199,11 +204,16 @@ fn sprot_fixture() -> &'static SprotAuditFixture {
             VaultReader::open(LocalMmapStorage::open(&sprot_path).expect("open sprot2503.pvault"))
                 .expect("read sprot2503.pvault"),
         );
+        let mpnn_bundle = pvault_query::service::resolve_mpnn_bundle_for_base_dir(
+            &data_dir(),
+            None,
+            pvault_query::service::MpnnLoadPolicy::RequireIf3dOrExplicit,
+            pvault_query::service::Mpnn3dSourcePresence::Present,
+        )
+        .expect("4-model MPNN bundle required for sprot audit_bench");
         let svc = VaultService::new(reader)
             .with_structure_vault(Arc::clone(&p3d))
-            .with_mpnn_models(Arc::new(
-                pvault_query::service::MpnnModelSet::discover_optional(&data_dir()),
-            ));
+            .with_mpnn_bundle(mpnn_bundle);
         let (p53_monomer_fasta, fab_1n8z_fasta, hb_a2b2_fasta, sod1_homodimer_fasta) =
             build_sprot_fastas(&svc, &p3d);
 
@@ -259,9 +269,15 @@ fn u30_fixture() -> &'static U30AuditFixture {
             )
             .expect("read uniref30_2601.pvault"),
         );
-        let mut svc = VaultService::new(u30_reader).with_mpnn_models(Arc::new(
-            pvault_query::service::MpnnModelSet::discover_optional(&data),
-        ));
+        let p3d_opt = shared_p3d_reader();
+        let mpnn_bundle = pvault_query::service::resolve_mpnn_bundle_for_base_dir(
+            &data,
+            None,
+            pvault_query::service::MpnnLoadPolicy::RequireIf3dOrExplicit,
+            pvault_query::service::Mpnn3dSourcePresence::from_bool(p3d_opt.is_some()),
+        )
+        .expect("MPNN bundle resolution for u30 audit_bench");
+        let mut svc = VaultService::new(u30_reader).with_mpnn_bundle(mpnn_bundle);
         let mut cah2_p00918_fasta = lookup_sprot_sequence(svc.reader(), "UniRef100_P00918")
             .or_else(|| lookup_sprot_sequence(svc.reader(), "P00918"))
             .map(|seq| format!(">CAH2_P00918\n{seq}\n"));

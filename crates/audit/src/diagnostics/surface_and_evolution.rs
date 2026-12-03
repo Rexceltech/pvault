@@ -1328,6 +1328,13 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         append_chain_fitness_track(slice, out);
     }
     append_rescue_track_diagnostics(slice, out);
+    if slice.mpnn_3d_skip == super::Mpnn3dAuditSkipState::DisabledByFlagOn3dEval {
+        out.emit_skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::Mpnn3dDisabledByFlagSkipped,
+            "3D inverse-folding (ProteinMPNN / SolubleMPNN / MembraneMPNN) was intentionally disabled via --allow-no-mpnn (PVAULT_ALLOW_NO_MPNN); 3D fitness, DMS, and PROSS evaluation fell back to 1D/MSA-only scoring.",
+        );
+    }
 }
 
 fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {

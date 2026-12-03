@@ -22,10 +22,7 @@
 use super::common::{
     make_experimental_p3d_chain as make_experimental_p3d_chain_res, mutate_ascii, parse_res,
 };
-use pvault_3d::mpnn::{
-    MPNN_VOCAB_SIZE, MpnnConfig, MpnnModelKind, format::canonical_tensor_lengths,
-    serialize_mpnn_weights,
-};
+use pvault_3d::mpnn::{MPNN_VOCAB_SIZE, MpnnConfig, serialize_mpnn_weights};
 use pvault_audit::{
     AuditSkippedCode, CoherenceViolationKind, ConstructAuditQuery, VaultAuditExt,
     check_report_coherence,
@@ -43,7 +40,7 @@ use pvault_core::epistasis::{
 use pvault_core::search::AlignerScratch;
 use pvault_core::types::{ClusterId, ConstructPos1, ConstructSpan1, Residue, TopologyMode};
 use pvault_query::reader::VaultReader;
-use pvault_query::service::{MpnnModelSet, PROTEIN_MPNN_WEIGHTS_FILENAME, VaultService};
+use pvault_query::service::{MpnnModelSet, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
     LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
@@ -78,6 +75,9 @@ fn make_experimental_p3d_chain(
 }
 
 fn write_nonuniform_tiny_mpnn_model(dir: &Path) -> Arc<MpnnModelSet> {
+    use pvault_3d::mpnn::canonical_tensor_lengths_for_kind;
+    use pvault_query::service::CANONICAL_MPNN_BUNDLE_SLOTS;
+
     let mpnn_dir = dir.join("mpnn");
     std::fs::create_dir_all(&mpnn_dir).expect("mkdir mpnn");
     let cfg = MpnnConfig {
@@ -90,25 +90,26 @@ fn write_nonuniform_tiny_mpnn_model(dir: &Path) -> Arc<MpnnModelSet> {
         pos_emb_dim: 16,
         vocab_size: MPNN_VOCAB_SIZE,
     };
-    let lens = canonical_tensor_lengths(cfg);
-    let owned: Vec<Vec<f32>> = lens
-        .iter()
-        .enumerate()
-        .map(|(t_idx, &n)| {
-            (0..n)
-                .map(|i| {
-                    let phase = ((t_idx * 97 + i * 13 + 7) as f32) * 0.17;
-                    0.35 * phase.sin() + 0.15 * (phase * 0.5).cos()
-                })
-                .collect()
-        })
-        .collect();
-    let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-    let buf = serialize_mpnn_weights(cfg, MpnnModelKind::ProteinMpnn, &refs, "MIT License (test)")
-        .expect("serialize pvmpnn");
-    std::fs::write(mpnn_dir.join(PROTEIN_MPNN_WEIGHTS_FILENAME), buf.as_bytes())
-        .expect("write pvmpnn");
-    Arc::new(MpnnModelSet::discover_from_dir_strict(&mpnn_dir).expect("discover mpnn"))
+    for (slot_idx, &(filename, kind)) in CANONICAL_MPNN_BUNDLE_SLOTS.iter().enumerate() {
+        let lens = canonical_tensor_lengths_for_kind(cfg, kind);
+        let owned: Vec<Vec<f32>> = lens
+            .iter()
+            .enumerate()
+            .map(|(t_idx, &n)| {
+                (0..n)
+                    .map(|i| {
+                        let phase = ((t_idx * 97 + i * 13 + 7 + slot_idx * 31) as f32) * 0.17;
+                        0.35 * phase.sin() + 0.15 * (phase * 0.5).cos()
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+        let buf = serialize_mpnn_weights(cfg, kind, &refs, "MIT License (test)")
+            .expect("serialize pvmpnn");
+        std::fs::write(mpnn_dir.join(filename), buf.as_bytes()).expect("write pvmpnn");
+    }
+    Arc::new(MpnnModelSet::discover_from_dir_strict(&mpnn_dir).expect("discover 4-model mpnn"))
 }
 
 fn make_cluster_stockholm(
@@ -1237,4 +1238,55 @@ fn canary_ki08_p53_unmodeled_idr_p72r_ranks_above_folded_dbd_hotspots_and_zero_e
         "KI-08 p53 batch report must satisfy all coherence rules: {:?}",
         check_report_coherence(&rep)
     );
+}
+
+#[test]
+fn test_rm172_mpnn_disabled_by_flag_emits_skipped_code_on_3d_eval() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sto = make_cluster_stockholm("PF99172", "P04637", TP53_CORE_220, 28, &[]);
+
+    // 1. DisabledByFlag on 3D-backed service + epistasis/rescue requested -> emits Mpnn3dDisabledByFlagSkipped.
+    let svc_disabled = build_fixture_service(
+        dir.path(),
+        &sto,
+        vec![("P04637", Some("1TUP_A"), TP53_CORE_220)],
+        None,
+    )
+    .with_mpnn_disabled_by_flag();
+    let mut q = ConstructAuditQuery::new(TP53_CORE_220).with_vault_name("rm172");
+    q.include_epistasis = true;
+    let rep_disabled = svc_disabled.audit_construct(&q).expect("audit disabled");
+    assert!(
+        rep_disabled
+            .checks
+            .skipped
+            .iter()
+            .any(|s| s.code == AuditSkippedCode::Mpnn3dDisabledByFlagSkipped),
+        "Expected Mpnn3dDisabledByFlagSkipped in checks.skipped, got: {:?}",
+        rep_disabled.checks.skipped
+    );
+    assert!(
+        check_report_coherence(&rep_disabled).is_empty(),
+        "DisabledByFlag audit report must pass all coherence rules: {:?}",
+        check_report_coherence(&rep_disabled)
+    );
+
+    // 2. When full 4-model bundle is loaded, Mpnn3dDisabledByFlagSkipped must NOT be emitted.
+    let models = write_nonuniform_tiny_mpnn_model(dir.path());
+    let svc_loaded = build_fixture_service(
+        dir.path(),
+        &sto,
+        vec![("P04637", Some("1TUP_A"), TP53_CORE_220)],
+        Some(models),
+    );
+    let rep_loaded = svc_loaded.audit_construct(&q).expect("audit loaded");
+    assert!(
+        !rep_loaded
+            .checks
+            .skipped
+            .iter()
+            .any(|s| s.code == AuditSkippedCode::Mpnn3dDisabledByFlagSkipped),
+        "Loaded 4-model bundle must NOT emit Mpnn3dDisabledByFlagSkipped"
+    );
+    assert!(check_report_coherence(&rep_loaded).is_empty());
 }

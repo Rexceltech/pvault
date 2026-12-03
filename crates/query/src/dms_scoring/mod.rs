@@ -4,9 +4,10 @@
 //! Supports two complementary evaluation modes sharing the exact same internal epistasis,
 //! `ProteinMPNN` 3D inverse-folding, and `Indel3dContext` physics kernels:
 //! - **Standalone (`--mode standalone`)**: consumes pre-built `.a2m`/`.a3m` alignments and
-//!   standalone `.pdb`/`.cif` (or optional `.p3d`) structures for apples-to-apples benchmark parity.
-//! - **Vault (`--mode vault`)**: retrieves homologs and 3D structures live from `.pvault` + `.p3d`
-//!   vaults with zero pre-built MSAs or PDBs for end-to-end production assessment.
+//!   optional standalone `.pdb`/`.cif` structures for apples-to-apples benchmark parity (strictly
+//!   forbids `.p3d` vaults and `State3Di` structural MSA augmentation).
+//! - **Vault (`--mode vault`)**: retrieves homologs and optional 3D structures live from `.pvault`
+//!   + `.p3d` vaults with zero pre-built MSAs or `.pdb` files for end-to-end production assessment.
 
 pub mod a2m;
 pub mod backbone;
@@ -25,7 +26,7 @@ pub use backbone::{
 };
 pub use scorers::{
     SubstitutionEngine, SubstitutionVariantScore, find_indel_edit_span, parse_csv_line,
-    parse_mutant_spec, score_indel_sequences_dual, score_indel_sequences_with_evaluator,
+    parse_mutant_spec, score_indel_sequences, score_indel_sequences_with_evaluator,
     seq_str_to_residues, slice_variant_to_window, sum_mpnn_ddg_bits, write_score_csv_row,
 };
 
@@ -34,8 +35,8 @@ use crate::reader::epistasis_pool::{
     POOLED_EPISTASIS_DOMAIN_FALLBACK_MIN_PCT_ID, POOLED_EPISTASIS_EXCISED_PASS1B_NEFF_FLOOR,
     POOLED_EPISTASIS_MAX_QUERY_LEN, POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams,
     StagedSequencePool, admits_domain_fallback_hit,
-    build_epistasis_table_from_external_flat_msa_with_3di,
-    build_epistasis_table_from_external_flat_msa_with_gemme_stream_and_3di,
+    build_epistasis_table_from_external_flat_msa_with_gemme_stream,
+    build_epistasis_table_from_external_flat_msa_with_scope,
     build_subfamily_weighted_cluster_epistasis_table, excised_domain_host_bounds,
     stage_pooled_sequence_msa_with_env_vaults,
 };
@@ -46,8 +47,8 @@ use crate::reader::{
     HoistedTableBuildSpec, HomologSearchParams, VaultConservationExt, VaultEpistasisExt,
     VaultSearchExt,
 };
-use crate::service::MpnnModelSet;
 use crate::service::structure3d::resolve_pv3dasm2_oligomer_context;
+use crate::service::{MpnnModelSet, MpnnRuntimeStatus};
 use pvault_3d::mpnn::MAX_MPNN_RESIDUES;
 use pvault_3d::nerf::PolymerGapRun;
 use pvault_core::epistasis::{
@@ -73,9 +74,9 @@ use std::time::Instant;
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DmsScoringMode {
-    /// Apples-to-apples external `.a2m` MSA + standalone `.pdb`/`.cif` (or optional `.p3d`).
+    /// Apples-to-apples external `.a2m` MSA + optional standalone `.pdb`/`.cif` (forbids `.p3d`).
     Standalone = 1,
-    /// End-to-end live `.pvault` + `.p3d` retrieval with zero pre-built MSAs or PDBs.
+    /// End-to-end live `.pvault` + optional `.p3d` retrieval (forbids `--pdb-dir`).
     Vault = 2,
 }
 
@@ -131,6 +132,7 @@ pub struct DmsVaultBundle {
     pub env_vault: Option<Arc<VaultReader<LocalMmapStorage>>>,
     pub p3d: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     pub mpnn_models: Option<Arc<MpnnModelSet>>,
+    pub mpnn_status: MpnnRuntimeStatus,
 }
 
 /// Configuration for [`run_dms_scoring_benchmark`].
@@ -145,7 +147,6 @@ pub struct DmsScoreConfig {
     pub pdb_dir: Option<PathBuf>,
     pub pdb_source: PdbSourcePolicy,
     pub score_column: String,
-    pub msa_only_column: String,
     pub limit: Option<usize>,
     pub dms_id_filter: Option<String>,
 }
@@ -167,6 +168,7 @@ pub struct AssayScoringDiag {
 pub struct DmsScoringSummary {
     pub mode: String,
     pub track: String,
+    pub mpnn_status: MpnnRuntimeStatus,
     pub assays_total: usize,
     pub assays_scored: usize,
     pub assays_missing_csv: usize,
@@ -615,7 +617,6 @@ fn resolve_standalone_msa_table(
     entry: &ManifestEntry,
     wt: &[Residue],
     window_override: Option<(usize, usize)>,
-    struct_aug: Option<&StructuralMsaAugInput<'_, LocalP3dMmapStorage>>,
 ) -> Option<HoistedClusterEpistasisTable> {
     let msa_name = entry.msa_filename.as_deref()?;
     let msa_path = resolve_existing_file(msa_dir, msa_name)?;
@@ -666,7 +667,7 @@ fn resolve_standalone_msa_table(
 
     let anchor_slice = &wt[anchor_start0..anchor_end0];
     let summary = parse_a2m_file_with_summary(&msa_path, anchor_slice, col_win).ok()?;
-    if summary.matrix.n_rows == 0 || (summary.matrix.n_rows < 2 && struct_aug.is_none()) {
+    if summary.matrix.n_rows < 2 {
         return None;
     }
     let skip_potts_params = PooledEpistasisParams {
@@ -675,14 +676,13 @@ fn resolve_standalone_msa_table(
     };
     let retained_homologs = summary.matrix.n_rows.saturating_sub(1);
     let res = if summary.total_passing_homologs <= retained_homologs {
-        build_epistasis_table_from_external_flat_msa_with_3di(
+        build_epistasis_table_from_external_flat_msa_with_scope(
             summary.matrix,
             &skip_potts_params,
             GemmeDistanceScope::FullQuery,
-            struct_aug,
         )?
     } else {
-        build_epistasis_table_from_external_flat_msa_with_gemme_stream_and_3di(
+        build_epistasis_table_from_external_flat_msa_with_gemme_stream(
             summary.matrix,
             &skip_potts_params,
             GemmeDistanceScope::FullQuery,
@@ -695,7 +695,6 @@ fn resolve_standalone_msa_table(
                     stats,
                 );
             },
-            struct_aug,
         )?
     };
     (res.pooled_raw_seqs >= 2).then_some(res.hoisted)
@@ -844,29 +843,29 @@ fn resolve_assay_backbone(
     wt: &[Residue],
     max_residues: usize,
 ) -> Option<(ResolvedBackbone, bool)> {
-    if cfg.mode == DmsScoringMode::Standalone
-        && let Some(pdb_dir) = cfg.pdb_dir.as_deref()
-    {
-        let candidate_names: [Option<String>; 3] = [
-            entry.pdb_file.clone(),
-            entry.uniprot_id.as_ref().map(|u| format!("{u}.pdb")),
-            Some(format!("{}.pdb", entry.dms_id)),
-        ];
-        for name in candidate_names.into_iter().flatten() {
-            if let Some(pdb_path) = resolve_existing_file(pdb_dir, &name)
-                && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, cfg.pdb_source)
-                && bb.residues.len() <= max_residues
-            {
-                return Some((bb, true));
+    match cfg.mode {
+        DmsScoringMode::Standalone => {
+            let pdb_dir = cfg.pdb_dir.as_deref()?;
+            let candidate_names: [Option<String>; 3] = [
+                entry.pdb_file.clone(),
+                entry.uniprot_id.as_ref().map(|u| format!("{u}.pdb")),
+                Some(format!("{}.pdb", entry.dms_id)),
+            ];
+            for name in candidate_names.into_iter().flatten() {
+                if let Some(pdb_path) = resolve_existing_file(pdb_dir, &name)
+                    && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, cfg.pdb_source)
+                    && bb.residues.len() <= max_residues
+                {
+                    return Some((bb, true));
+                }
             }
+            None
+        }
+        DmsScoringMode::Vault => {
+            let p3d = vaults.p3d.as_deref()?;
+            resolve_p3d_backbone_with_excised_slicing(p3d, wt, max_residues).map(|bb| (bb, false))
         }
     }
-    if let Some(p3d) = vaults.p3d.as_deref()
-        && let Some(bb) = resolve_p3d_backbone_with_excised_slicing(p3d, wt, max_residues)
-    {
-        return Some((bb, false));
-    }
-    None
 }
 
 fn stream_substitution_csv(
@@ -891,7 +890,7 @@ fn stream_substitution_csv(
         .ok_or_else(|| anyhow::anyhow!("Missing 'mutant' column in '{}'", in_csv.display()))?;
 
     let mut out = BufWriter::with_capacity(64 * 1024, File::create(out_csv)?);
-    writeln!(out, "mutant,{},{}", cfg.score_column, cfg.msa_only_column)?;
+    writeln!(out, "mutant,{}", cfg.score_column)?;
 
     let mut variants_written = 0usize;
     let mut fallback_variants = 0usize;
@@ -914,15 +913,14 @@ fn stream_substitution_csv(
             engine.score_variant(wt, &muts, blosum_delta)
         } else {
             SubstitutionVariantScore {
-                joint: 0.0,
-                msa_only: 0.0,
+                score: 0.0,
                 used_fallback: true,
             }
         };
         if scored.used_fallback {
             fallback_variants += 1;
         }
-        write_score_csv_row(&mut out, raw_mut, scored.joint, scored.msa_only)?;
+        write_score_csv_row(&mut out, raw_mut, scored.score)?;
         variants_written += 1;
     }
     out.flush()?;
@@ -936,17 +934,19 @@ fn resolve_substitution_or_indel_table(
     wt: &[Residue],
     backbone_opt: Option<&(ResolvedBackbone, bool)>,
 ) -> Option<HoistedClusterEpistasisTable> {
-    let struct_aug = vaults
-        .p3d
-        .as_deref()
-        .zip(backbone_opt.map(|(bb, _)| bb))
-        .map(|(p3d, bb)| build_structural_aug_input(p3d, bb));
     match cfg.mode {
         DmsScoringMode::Standalone => cfg
             .msa_dir
             .as_deref()
-            .and_then(|d| resolve_standalone_msa_table(d, entry, wt, None, struct_aug.as_ref())),
-        DmsScoringMode::Vault => resolve_vault_epistasis_table(vaults, wt, struct_aug.as_ref()),
+            .and_then(|d| resolve_standalone_msa_table(d, entry, wt, None)),
+        DmsScoringMode::Vault => {
+            let struct_aug = vaults
+                .p3d
+                .as_deref()
+                .zip(backbone_opt.map(|(bb, _)| bb))
+                .map(|(p3d, bb)| build_structural_aug_input(p3d, bb));
+            resolve_vault_epistasis_table(vaults, wt, struct_aug.as_ref())
+        }
     }
 }
 
@@ -1137,9 +1137,8 @@ fn score_giant_indel_assay(
     entry: &ManifestEntry,
     wt: &[Residue],
     mut_seqs: &[String],
-) -> (Vec<f64>, Vec<f64>, bool, f32, usize) {
-    let mut joint_all = vec![f64::NAN; mut_seqs.len()];
-    let mut msa_all = vec![f64::NAN; mut_seqs.len()];
+) -> (Vec<f64>, bool, f32, usize) {
+    let mut scores_all = vec![f64::NAN; mut_seqs.len()];
     let mut any_msa = false;
     let mut max_neff = 0.0f32;
 
@@ -1150,7 +1149,7 @@ fn score_giant_indel_assay(
             DmsScoringMode::Standalone => cfg
                 .msa_dir
                 .as_deref()
-                .and_then(|d| resolve_standalone_msa_table(d, entry, wt, Some((ws, we)), None)),
+                .and_then(|d| resolve_standalone_msa_table(d, entry, wt, Some((ws, we)))),
             DmsScoringMode::Vault => resolve_vault_epistasis_table(vaults, win_wt, None),
         };
         let Some(table) = table_opt else {
@@ -1170,23 +1169,20 @@ fn score_giant_indel_assay(
         if sliced_seqs.is_empty() {
             continue;
         }
-        let (j_scores, m_scores) = score_indel_sequences_dual(&table, win_wt, None, &sliced_seqs);
-        for ((&orig_i, &jv), &mv) in sliced_orig.iter().zip(j_scores.iter()).zip(m_scores.iter()) {
-            joint_all[orig_i] = jv;
-            msa_all[orig_i] = mv;
+        let win_scores = score_indel_sequences(&table, win_wt, None, &sliced_seqs);
+        for (&orig_i, &sv) in sliced_orig.iter().zip(win_scores.iter()) {
+            scores_all[orig_i] = sv;
         }
     }
 
     let mut fallbacks = 0usize;
     for i in 0..mut_seqs.len() {
-        if !joint_all[i].is_finite() {
-            let fb = -(mut_seqs[i].len().abs_diff(wt.len()) as f64);
-            joint_all[i] = fb;
-            msa_all[i] = fb;
+        if !scores_all[i].is_finite() {
+            scores_all[i] = -(mut_seqs[i].len().abs_diff(wt.len()) as f64);
             fallbacks += 1;
         }
     }
-    (joint_all, msa_all, any_msa, max_neff, fallbacks)
+    (scores_all, any_msa, max_neff, fallbacks)
 }
 
 #[expect(
@@ -1203,69 +1199,53 @@ fn score_indel_assay(
     let wt = seq_str_to_residues(&entry.target_seq);
     let mut_seqs = read_indel_variant_sequences(in_csv, entry.mutated_seq_col_override.as_deref())?;
 
-    let (joint_scores, msa_scores, used_msa, used_3d_contacts, used_indel_3d, neff, fallbacks) =
-        if wt.len() > POOLED_EPISTASIS_MAX_QUERY_LEN {
-            let (j, m, any_msa, max_neff, fb) =
-                score_giant_indel_assay(cfg, vaults, entry, &wt, &mut_seqs);
-            (j, m, any_msa, false, false, max_neff, fb)
-        } else {
-            let backbone_opt =
-                resolve_assay_backbone(cfg, vaults, entry, &wt, MAX_CONSTRUCT_SEQ_LEN);
-            let mut table_opt =
-                resolve_substitution_or_indel_table(cfg, vaults, entry, &wt, backbone_opt.as_ref());
-            let mut used_contacts = false;
-            if let Some((bb, _)) = backbone_opt.as_ref()
-                && let Some(table) = table_opt.take()
-            {
-                if let Some(contacts) =
-                    build_3d_contacts_from_backbone(bb, &table.centroid_residues)
-                {
-                    table_opt = Some(table.with_contacts_3d(Some(contacts)));
-                    used_contacts = true;
-                } else {
-                    table_opt = Some(table);
-                }
-            }
-            if let Some(table) = table_opt.as_ref() {
-                let mpnn_weights = vaults
-                    .mpnn_models
-                    .as_deref()
-                    .and_then(MpnnModelSet::protein_mpnn)
-                    .map(Arc::as_ref);
-                let indel_3d = backbone_opt.as_ref().and_then(|(bb, is_standalone)| {
-                    build_indel_3d_bundle_from_backbone(
-                        bb,
-                        table,
-                        &wt,
-                        mpnn_weights,
-                        *is_standalone,
-                    )
-                });
-                let used_3d = indel_3d.is_some();
-                let (j, m) = score_indel_sequences_dual(table, &wt, indel_3d.as_ref(), &mut_seqs);
-                (j, m, true, used_contacts, used_3d, table.effective_neff, 0)
+    let (scores, used_msa, used_3d_contacts, used_indel_3d, neff, fallbacks) = if wt.len()
+        > POOLED_EPISTASIS_MAX_QUERY_LEN
+    {
+        let (s, any_msa, max_neff, fb) =
+            score_giant_indel_assay(cfg, vaults, entry, &wt, &mut_seqs);
+        (s, any_msa, false, false, max_neff, fb)
+    } else {
+        let backbone_opt = resolve_assay_backbone(cfg, vaults, entry, &wt, MAX_CONSTRUCT_SEQ_LEN);
+        let mut table_opt =
+            resolve_substitution_or_indel_table(cfg, vaults, entry, &wt, backbone_opt.as_ref());
+        let mut used_contacts = false;
+        if let Some((bb, _)) = backbone_opt.as_ref()
+            && let Some(table) = table_opt.take()
+        {
+            if let Some(contacts) = build_3d_contacts_from_backbone(bb, &table.centroid_residues) {
+                table_opt = Some(table.with_contacts_3d(Some(contacts)));
+                used_contacts = true;
             } else {
-                let fb: Vec<f64> = mut_seqs
-                    .iter()
-                    .map(|s| -(s.len().abs_diff(wt.len()) as f64))
-                    .collect();
-                let n_fb = fb.len();
-                (fb.clone(), fb, false, false, false, 0.0, n_fb)
+                table_opt = Some(table);
             }
-        };
+        }
+        if let Some(table) = table_opt.as_ref() {
+            let mpnn_weights = vaults
+                .mpnn_models
+                .as_deref()
+                .and_then(MpnnModelSet::protein_mpnn)
+                .map(Arc::as_ref);
+            let indel_3d = backbone_opt.as_ref().and_then(|(bb, is_standalone)| {
+                build_indel_3d_bundle_from_backbone(bb, table, &wt, mpnn_weights, *is_standalone)
+            });
+            let used_3d = indel_3d.is_some();
+            let s = score_indel_sequences(table, &wt, indel_3d.as_ref(), &mut_seqs);
+            (s, true, used_contacts, used_3d, table.effective_neff, 0)
+        } else {
+            let fb: Vec<f64> = mut_seqs
+                .iter()
+                .map(|s| -(s.len().abs_diff(wt.len()) as f64))
+                .collect();
+            let n_fb = fb.len();
+            (fb, false, false, false, 0.0, n_fb)
+        }
+    };
 
     let mut out = BufWriter::with_capacity(64 * 1024, File::create(out_csv)?);
-    writeln!(
-        out,
-        "mutated_sequence,{},{}",
-        cfg.score_column, cfg.msa_only_column
-    )?;
-    for ((seq, &jv), &mv) in mut_seqs
-        .iter()
-        .zip(joint_scores.iter())
-        .zip(msa_scores.iter())
-    {
-        write_score_csv_row(&mut out, seq, jv, mv)?;
+    writeln!(out, "mutated_sequence,{}", cfg.score_column)?;
+    for (seq, &sv) in mut_seqs.iter().zip(scores.iter()) {
+        write_score_csv_row(&mut out, seq, sv)?;
     }
     out.flush()?;
 
@@ -1286,6 +1266,32 @@ pub fn run_dms_scoring_benchmark(
     cfg: &DmsScoreConfig,
     vaults: &DmsVaultBundle,
 ) -> anyhow::Result<DmsScoringSummary> {
+    // Symmetric mode / 3D-source isolation (`INV-SCORE-DMS-MODALITY-ISOLATION-1`):
+    // - Standalone mode forbids `.p3d` vaults (only external `--pdb-dir` is permitted).
+    // - Vault mode forbids `--pdb-dir` (only `.p3d` vaults are permitted).
+    match cfg.mode {
+        DmsScoringMode::Standalone => {
+            anyhow::ensure!(
+                vaults.p3d.is_none(),
+                "DmsScoringMode::Standalone forbids attaching a .p3d vault (modality isolation: INV-SCORE-DMS-MODALITY-ISOLATION-1)"
+            );
+        }
+        DmsScoringMode::Vault => {
+            anyhow::ensure!(
+                cfg.pdb_dir.is_none(),
+                "DmsScoringMode::Vault forbids --pdb-dir external PDB structures (modality isolation: INV-SCORE-DMS-MODALITY-ISOLATION-1)"
+            );
+        }
+    }
+
+    let mpnn_status = match (&vaults.mpnn_status, vaults.mpnn_models.as_deref()) {
+        (MpnnRuntimeStatus::NotRequiredNo3d, Some(models)) => models.bundle_inventory().map_or(
+            MpnnRuntimeStatus::NotRequiredNo3d,
+            MpnnRuntimeStatus::LoadedFullBundle,
+        ),
+        (status, _) => status.clone(),
+    };
+
     let t0 = Instant::now();
     fs::create_dir_all(&cfg.out_dir)?;
     let mut entries = parse_manifest_csv(&cfg.reference_csv)?;
@@ -1346,6 +1352,7 @@ pub fn run_dms_scoring_benchmark(
             DmsScoringMode::Vault => "vault".to_owned(),
         },
         track: cfg.track.as_str().to_owned(),
+        mpnn_status,
         assays_total,
         assays_scored,
         assays_missing_csv,
@@ -1360,10 +1367,7 @@ pub fn run_dms_scoring_benchmark(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reader::epistasis_pool::{
-        FLAT_MSA_GAP_BYTE, build_epistasis_table_from_external_flat_msa_with_gemme_stream,
-        build_epistasis_table_from_external_flat_msa_with_scope,
-    };
+    use crate::reader::epistasis_pool::FLAT_MSA_GAP_BYTE;
     use std::io::Cursor;
 
     #[test]
@@ -1452,12 +1456,12 @@ mod tests {
         let (mut_variable, bl_v) = parse_mutant_spec("Y20V", &anchor).expect("parse Y20V");
         let sc_c = engine.score_variant(&anchor, &mut_conserved, bl_c);
         let sc_v = engine.score_variant(&anchor, &mut_variable, bl_v);
-        assert!(sc_c.joint.is_finite() && sc_v.joint.is_finite());
+        assert!(sc_c.score.is_finite() && sc_v.score.is_finite());
         assert!(
-            sc_v.joint > sc_c.joint,
+            sc_v.score > sc_c.score,
             "variable site Y20V ({}) should score fitter than conserved site A1W ({})",
-            sc_v.joint,
-            sc_c.joint
+            sc_v.score,
+            sc_c.score
         );
     }
 
@@ -1698,5 +1702,233 @@ mod tests {
             oligomer_partner_context: None,
         };
         assert!(slice_resolved_backbone_span(&malformed_bb, 10, 30, 64).is_none());
+    }
+
+    fn write_minimal_dms_msa_fixture(root: &Path) -> (PathBuf, PathBuf, &'static str) {
+        let msa_dir = root.join("msa");
+        let assays_dir = root.join("assays");
+        fs::create_dir_all(&msa_dir).expect("mkdir msa");
+        fs::create_dir_all(&assays_dir).expect("mkdir assays");
+        let wt = "ACDEFGHIKLMNPQRSTVWY";
+        let a2m = "\
+>wt
+ACDEFGHIKLMNPQRSTVWY
+>h1
+ACDEFGHIKLMNPQRSTVWV
+>h2
+ACDEFGHIKLMNPQRSTVWI
+>h3
+ACDEFGHIKLMNPQRSTVWL
+>h4
+ACDEFGHIKLMNPQRSTVWF
+";
+        fs::write(msa_dir.join("TEST_ASSAY.a2m"), a2m).expect("write a2m");
+        (msa_dir, assays_dir, wt)
+    }
+
+    fn assert_strict_two_column_csv(path: &Path, expected_header: &str, expected_data_rows: usize) {
+        let csv_text = fs::read_to_string(path).expect("read out csv");
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(lines.len(), expected_data_rows + 1);
+        assert_eq!(lines[0], expected_header);
+        for row in &lines[1..] {
+            let cols = parse_csv_line(row);
+            assert_eq!(
+                cols.len(),
+                2,
+                "expected strict 2-column score row, got: {row}"
+            );
+            let score: f64 = cols[1].parse().expect("finite score");
+            assert!(score.is_finite());
+        }
+    }
+
+    #[test]
+    fn dms_scoring_emits_strict_two_column_csvs_for_subs_and_indels() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (msa_dir, assays_dir, wt) = write_minimal_dms_msa_fixture(tmp.path());
+
+        let sub_ref = tmp.path().join("subs_ref.csv");
+        fs::write(
+            &sub_ref,
+            format!(
+                "DMS_id,DMS_filename,target_seq,MSA_filename,MSA_start,MSA_end\n\
+                 TEST_SUB,TEST_SUB.csv,{wt},TEST_ASSAY.a2m,1,{}\n",
+                wt.len()
+            ),
+        )
+        .expect("write sub ref");
+        fs::write(
+            assays_dir.join("TEST_SUB.csv"),
+            "mutant,DMS_score\nA1W,-1.0\nY20V,0.5\n",
+        )
+        .expect("write sub assay");
+
+        let out_subs = tmp.path().join("out_subs");
+        let sub_summary = run_dms_scoring_benchmark(
+            &DmsScoreConfig {
+                mode: DmsScoringMode::Standalone,
+                track: DmsTrackKind::DmsSubstitutions,
+                reference_csv: sub_ref,
+                assays_dir: assays_dir.clone(),
+                out_dir: out_subs.clone(),
+                msa_dir: Some(msa_dir.clone()),
+                pdb_dir: None,
+                pdb_source: PdbSourcePolicy::Auto,
+                score_column: "pvault_score".to_owned(),
+                limit: None,
+                dms_id_filter: None,
+            },
+            &DmsVaultBundle::default(),
+        )
+        .expect("standalone pure-MSA subs scoring succeeds");
+        assert_eq!(sub_summary.assays_scored, 1);
+        assert_eq!(sub_summary.assays_with_msa, 1);
+        assert_eq!(sub_summary.assays_with_3d, 0);
+        assert_eq!(sub_summary.mpnn_status, MpnnRuntimeStatus::NotRequiredNo3d);
+        assert_strict_two_column_csv(&out_subs.join("TEST_SUB.csv"), "mutant,pvault_score", 2);
+
+        let indel_ref = tmp.path().join("indels_ref.csv");
+        fs::write(
+            &indel_ref,
+            format!(
+                "DMS_id,DMS_filename,target_seq,MSA_filename,MSA_start,MSA_end\n\
+                 TEST_INDEL,TEST_INDEL.csv,{wt},TEST_ASSAY.a2m,1,{}\n",
+                wt.len()
+            ),
+        )
+        .expect("write indel ref");
+        fs::write(
+            assays_dir.join("TEST_INDEL.csv"),
+            "mutated_sequence,DMS_score\nACDEFGHIKLMNPQRSTVW,-0.2\nACDEFGHIKLMNPQRSTVWYA,0.1\n",
+        )
+        .expect("write indel assay");
+
+        let out_indels = tmp.path().join("out_indels");
+        let indel_summary = run_dms_scoring_benchmark(
+            &DmsScoreConfig {
+                mode: DmsScoringMode::Standalone,
+                track: DmsTrackKind::DmsIndels,
+                reference_csv: indel_ref,
+                assays_dir,
+                out_dir: out_indels.clone(),
+                msa_dir: Some(msa_dir),
+                pdb_dir: None,
+                pdb_source: PdbSourcePolicy::Auto,
+                score_column: "pvault_score".to_owned(),
+                limit: None,
+                dms_id_filter: None,
+            },
+            &DmsVaultBundle::default(),
+        )
+        .expect("standalone pure-MSA indels scoring succeeds");
+        assert_eq!(indel_summary.assays_scored, 1);
+        assert_eq!(indel_summary.assays_with_msa, 1);
+        assert_eq!(indel_summary.assays_with_3d, 0);
+        assert_eq!(
+            indel_summary.mpnn_status,
+            MpnnRuntimeStatus::NotRequiredNo3d
+        );
+        assert_strict_two_column_csv(
+            &out_indels.join("TEST_INDEL.csv"),
+            "mutated_sequence,pvault_score",
+            2,
+        );
+    }
+
+    #[test]
+    fn dms_scoring_enforces_symmetric_mode_3d_source_isolation() {
+        use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+        use pvault_3d::state3di::extract_3di_sequence;
+        use pvault_core::types::{CanonicalSpan0, StructureSource, TaxId};
+        use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt = "MKVLWALLVTFLAGACDEFGHIKL";
+        let residues = seq_str_to_residues(wt);
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        let p3d_path = tmp.path().join("structures.p3d");
+        let mut pw = StructureVaultWriter::new().with_spool_dir(tmp.path());
+        pw.add_chain(P3dChainInput {
+            accession: "SEQ1".to_owned(),
+            secondary_accession: None,
+            description: "dms_scoring isolation test".to_owned(),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).unwrap()).unwrap(),
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 90,
+            col1_worst_quality_q: 85,
+            residues: residues.clone(),
+            states_3di: extract_3di_sequence(&atoms),
+            state0_frame: AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap(),
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add p3d chain");
+        pw.finish(&p3d_path).expect("finish p3d");
+        let p3d = Arc::new(
+            StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("mmap p3d"))
+                .expect("open p3d"),
+        );
+
+        let ref_csv = tmp.path().join("ref.csv");
+        fs::write(
+            &ref_csv,
+            format!("DMS_id,DMS_filename,target_seq\nT1,T1.csv,{wt}\n"),
+        )
+        .expect("write ref");
+
+        // 1. Standalone + attached `.p3d` MUST fail closed.
+        let standalone_cfg = DmsScoreConfig {
+            mode: DmsScoringMode::Standalone,
+            track: DmsTrackKind::DmsSubstitutions,
+            reference_csv: ref_csv.clone(),
+            assays_dir: tmp.path().to_path_buf(),
+            out_dir: tmp.path().join("out_sa"),
+            msa_dir: Some(tmp.path().to_path_buf()),
+            pdb_dir: None,
+            pdb_source: PdbSourcePolicy::Auto,
+            score_column: "pvault_score".to_owned(),
+            limit: None,
+            dms_id_filter: None,
+        };
+        let standalone_err = run_dms_scoring_benchmark(
+            &standalone_cfg,
+            &DmsVaultBundle {
+                p3d: Some(Arc::clone(&p3d)),
+                ..DmsVaultBundle::default()
+            },
+        )
+        .expect_err("Standalone mode with .p3d MUST fail closed")
+        .to_string();
+        assert!(
+            standalone_err.contains("Standalone") && standalone_err.contains(".p3d"),
+            "unexpected standalone error: {standalone_err}"
+        );
+
+        // 2. Vault + `--pdb-dir` MUST fail closed.
+        let vault_cfg = DmsScoreConfig {
+            mode: DmsScoringMode::Vault,
+            track: DmsTrackKind::DmsSubstitutions,
+            reference_csv: ref_csv,
+            assays_dir: tmp.path().to_path_buf(),
+            out_dir: tmp.path().join("out_v"),
+            msa_dir: None,
+            pdb_dir: Some(tmp.path().join("pdbs")),
+            pdb_source: PdbSourcePolicy::Auto,
+            score_column: "pvault_score".to_owned(),
+            limit: None,
+            dms_id_filter: None,
+        };
+        let vault_err = run_dms_scoring_benchmark(&vault_cfg, &DmsVaultBundle::default())
+            .expect_err("Vault mode with --pdb-dir MUST fail closed")
+            .to_string();
+        assert!(
+            vault_err.contains("Vault") && vault_err.contains("--pdb-dir"),
+            "unexpected vault error: {vault_err}"
+        );
     }
 }

@@ -115,7 +115,9 @@ pub(super) fn build_cli_audit_report_and_json(
 
     let max_active_cols = validate_cli_audit_bounds(args)?;
 
-    let service = open_vault_service_with_mpnn(&args.vault, explicit_p3d, explicit_mpnn_dir)?;
+    let mpnn_policy = pvault_query::service::MpnnLoadPolicy::from_cli_and_env(args.allow_no_mpnn);
+    let service =
+        open_vault_service_with_mpnn(&args.vault, explicit_p3d, explicit_mpnn_dir, mpnn_policy)?;
     let sanitized_vault = pvault_audit::VaultLabel::from_path(&args.vault);
     let raw_fasta_or_seq = resolve_cli_audit_fasta_or_seq(args)?;
     let batch_seqs = match args.batch_fasta.as_deref() {
@@ -1518,6 +1520,7 @@ mod tests {
             avoid_enzymes: None,
             emit_dna_gb: None,
             emit_dna_csv: None,
+            allow_no_mpnn: false,
             output_opts: crate::AuditOutputArgs {
                 output: None,
                 json: false,

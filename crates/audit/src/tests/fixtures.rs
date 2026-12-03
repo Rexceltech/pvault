@@ -343,6 +343,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             domain_completeness: crate::chain_eval::DomainCompleteness::NotApplicable,
             linker_eval: &linker_eval,
             crop_decision: &crop_decision,
+            mpnn_3d_skip: crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable,
         })
         .into_emissions(),
         std::slice::from_ref(chain),
@@ -1014,8 +1015,7 @@ pub(super) fn write_tiny_mpnn_model(
     dir: &std::path::Path,
 ) -> Arc<pvault_query::service::MpnnModelSet> {
     use pvault_3d::mpnn::{
-        MPNN_VOCAB_SIZE, MpnnConfig, MpnnModelKind, format::canonical_tensor_lengths,
-        serialize_mpnn_weights,
+        MPNN_VOCAB_SIZE, MpnnConfig, canonical_tensor_lengths_for_kind, serialize_mpnn_weights,
     };
     let mpnn_dir = dir.join("mpnn");
     std::fs::create_dir_all(&mpnn_dir).expect("mkdir mpnn");
@@ -1029,16 +1029,14 @@ pub(super) fn write_tiny_mpnn_model(
         pos_emb_dim: 16,
         vocab_size: MPNN_VOCAB_SIZE,
     };
-    let lens = canonical_tensor_lengths(cfg);
-    let owned: Vec<Vec<f32>> = lens.iter().map(|&n| vec![0.01_f32; n]).collect();
-    let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-    let buf = serialize_mpnn_weights(cfg, MpnnModelKind::ProteinMpnn, &refs, "MIT License (test)")
-        .expect("serialize pvmpnn");
-    std::fs::write(
-        mpnn_dir.join(pvault_query::service::PROTEIN_MPNN_WEIGHTS_FILENAME),
-        buf.as_bytes(),
-    )
-    .expect("write pvmpnn");
+    for &(filename, kind) in &pvault_query::service::CANONICAL_MPNN_BUNDLE_SLOTS {
+        let lens = canonical_tensor_lengths_for_kind(cfg, kind);
+        let owned: Vec<Vec<f32>> = lens.iter().map(|&n| vec![0.01_f32; n]).collect();
+        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+        let buf = serialize_mpnn_weights(cfg, kind, &refs, "MIT License (test)")
+            .expect("serialize pvmpnn");
+        std::fs::write(mpnn_dir.join(filename), buf.as_bytes()).expect("write pvmpnn");
+    }
     Arc::new(
         pvault_query::service::MpnnModelSet::discover_from_dir_strict(&mpnn_dir)
             .expect("discover mpnn"),
@@ -2042,6 +2040,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             domain_completeness: self.domain_completeness,
             linker_eval: &linker,
             crop_decision: &crop_dec,
+            mpnn_3d_skip: crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable,
         })
         .into_emissions()
     }

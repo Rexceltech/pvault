@@ -158,6 +158,7 @@ fn make_monomer_audit_input<'a>(
         spine,
         is_multi_copy_expressed_class: false,
         explicit_parent: None,
+        mpnn_status: &pvault_query::service::MpnnRuntimeStatus::NotRequiredNo3d,
     }
 }
 

@@ -1090,21 +1090,14 @@ fn load_tiny_test_mpnn_models(dir: &std::path::Path) -> Arc<pvault_query::servic
         pos_emb_dim: 16,
         vocab_size: pvault_3d::mpnn::MPNN_VOCAB_SIZE,
     };
-    let lens = pvault_3d::mpnn::format::canonical_tensor_lengths(cfg);
-    let owned: Vec<Vec<f32>> = lens.iter().map(|&n| vec![0.01_f32; n]).collect();
-    let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
-    let buf = pvault_3d::mpnn::serialize_mpnn_weights(
-        cfg,
-        pvault_3d::mpnn::MpnnModelKind::ProteinMpnn,
-        &refs,
-        "MIT License (test)",
-    )
-    .expect("serialize pvmpnn");
-    std::fs::write(
-        mpnn_dir.join(pvault_query::service::PROTEIN_MPNN_WEIGHTS_FILENAME),
-        buf.as_bytes(),
-    )
-    .expect("write mpnn weights");
+    for &(filename, kind) in &pvault_query::service::CANONICAL_MPNN_BUNDLE_SLOTS {
+        let lens = pvault_3d::mpnn::canonical_tensor_lengths_for_kind(cfg, kind);
+        let owned: Vec<Vec<f32>> = lens.iter().map(|&n| vec![0.01_f32; n]).collect();
+        let refs: Vec<&[f32]> = owned.iter().map(Vec::as_slice).collect();
+        let buf = pvault_3d::mpnn::serialize_mpnn_weights(cfg, kind, &refs, "MIT License (test)")
+            .expect("serialize pvmpnn");
+        std::fs::write(mpnn_dir.join(filename), buf.as_bytes()).expect("write mpnn weights");
+    }
     Arc::new(
         pvault_query::service::MpnnModelSet::discover_from_dir_strict(&mpnn_dir)
             .expect("load mpnn"),

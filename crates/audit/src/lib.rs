@@ -2182,6 +2182,7 @@ fn drain_evaluated_chain_slots(
 
 impl<S: VaultStorage> AuditSvc<'_, S> {
     fn build_single_chain_audit_input<'b>(
+        mpnn_status: &'b pvault_query::service::MpnnRuntimeStatus,
         input: &'b AuditCoreRequest<'b>,
         eval_ctx: &'b AuditChainsEvalContext<'b>,
         class: &SubunitEquivalenceClass,
@@ -2224,6 +2225,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     .cargo_partition
                     .class_for_chain(rep_idx)
                     .is_some_and(SubunitEquivalenceClass::is_multi_copy),
+            mpnn_status,
         }
     }
 
@@ -2266,8 +2268,14 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 PreparedChainState::FullProtein(v) => (EvaluatedChainKind::FullProtein, v.as_ref()),
             };
 
-            let single_input =
-                Self::build_single_chain_audit_input(input, eval_ctx, class, chain_kind, rep_valid);
+            let single_input = Self::build_single_chain_audit_input(
+                self.mpnn_status(),
+                input,
+                eval_ctx,
+                class,
+                chain_kind,
+                rep_valid,
+            );
             let chain_eval::SingleChainAuditOutput {
                 dto: rep_dto,
                 summary: rep_summary,

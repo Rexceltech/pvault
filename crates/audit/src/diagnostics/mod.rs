@@ -114,6 +114,19 @@ fn format_capped_preview<T>(
     format_capped_preview_with_policy(items, max_shown, PreviewOverflow::FromSliceLen, write_item)
 }
 
+/// Closed 1-byte indicator governing whether [`AuditSkippedCode::Mpnn3dDisabledByFlagSkipped`]
+/// should be emitted on a slice (`INV-MPNN-FAIL-CLOSED-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mpnn3dAuditSkipState {
+    #[default]
+    ActiveOrNotApplicable = 1,
+    DisabledByFlagOn3dEval = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Mpnn3dAuditSkipState>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Mpnn3dAuditSkipState>>() == 1);
+
 /// Single cohesive read-only consumer view borrowing slice-scoped metrics and frozen Stage 1/2/3
 /// outcomes directly for [`emit_slice_diagnostics`] (`INV-W4-1`, `INV-AUDIT-STAGE-SSOT-4`).
 pub(crate) struct AuditedSlice<'a> {
@@ -149,6 +162,7 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) domain_completeness: DomainCompleteness,
     pub(crate) linker_eval: &'a LinkerEvalOutcome,
     pub(crate) crop_decision: &'a CropDecision,
+    pub(crate) mpnn_3d_skip: Mpnn3dAuditSkipState,
 }
 
 /// Single pure write-only diagnostic emitter consuming an [`AuditedSlice`] for either

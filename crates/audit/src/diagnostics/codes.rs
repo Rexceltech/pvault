@@ -352,6 +352,7 @@ define_closed_code_enum! {
             EpistasisFitnessSkipped => "EPISTASIS_FITNESS_SKIPPED",
             HomomerCoevolutionSkipped => "HOMOMER_COEVOLUTION_SKIPPED",
             InterDomainLinkerSkipped => "INTER_DOMAIN_LINKER_SKIPPED",
+            Mpnn3dDisabledByFlagSkipped => "MPNN_3D_DISABLED_BY_FLAG_SKIPPED",
             MultimerPairingSkipped => "MULTIMER_PAIRING_SKIPPED",
             NDegronSkipped => "N_DEGRON_SKIPPED",
             OrganelleTargetingCheckSkipped => "ORGANELLE_TARGETING_CHECK_SKIPPED",
@@ -377,7 +378,7 @@ mod tests {
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
         assert_eq!(AuditIssueCode::ALL.len(), 75);
         assert_eq!(AuditPassCode::ALL.len(), 18);
-        assert_eq!(AuditSkippedCode::ALL.len(), 20);
+        assert_eq!(AuditSkippedCode::ALL.len(), 21);
         assert!(AuditIssueCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
         assert!(AuditPassCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
         assert!(AuditSkippedCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));

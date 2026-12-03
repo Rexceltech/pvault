@@ -75,9 +75,14 @@ pub use filter::{
     select_sorted_p3d_chain_ids,
 };
 pub use mpnn::{
-    FitnessMpnnRoutingWeights, FitnessMpnnTargetInput, MEMBRANE_MPNN_WEIGHTS_FILENAME,
-    MappedMpnnWeights, MpnnModelSet, PROTEIN_MPNN_002_WEIGHTS_FILENAME,
-    PROTEIN_MPNN_WEIGHTS_FILENAME, PVAULT_MPNN_DIR_ENV, SOLUBLE_MPNN_WEIGHTS_FILENAME,
+    CANONICAL_MPNN_BUNDLE_SLOTS, FitnessMpnnRoutingWeights, FitnessMpnnTargetInput,
+    MEMBRANE_MPNN_WEIGHTS_FILENAME, MappedMpnnWeights, Mpnn3dSourcePresence, MpnnBundleInventory,
+    MpnnInspectStatus, MpnnInvalidFileDetail, MpnnLoadPolicy, MpnnModelDescriptor, MpnnModelSet,
+    MpnnRuntimeStatus, PROTEIN_MPNN_002_WEIGHTS_FILENAME, PROTEIN_MPNN_WEIGHTS_FILENAME,
+    PVAULT_ALLOW_NO_MPNN_ENV, PVAULT_MPNN_DIR_ENV, ResolvedMpnnBundle,
+    SOLUBLE_MPNN_WEIGHTS_FILENAME, probe_mpnn_inspect_status, probe_mpnn_inspect_status_with_env,
+    resolve_mpnn_bundle_for_base_dir, resolve_mpnn_bundle_for_vault_path,
+    resolve_mpnn_bundle_with_env_and_probe_dirs, resolve_mpnn_bundle_with_probe_dirs,
     score_fitness_tied_ddg_with_membrane_routing,
 };
 pub use pvault_3d::{
@@ -151,8 +156,10 @@ pub struct VaultService<S: VaultStorage> {
     pub(crate) vault_name: Option<Arc<str>>,
     /// Controls whether `.p3djoin` misses build in-memory (`AllowBuildAndSave`) or require a prebuilt sidecar (`PrebuiltSidecarOnly`).
     pub(crate) p3d_join_policy: P3dJoinLoadPolicy,
-    /// Optional zero-copy `Arc<Mmap>` `ProteinMPNN` / `SolubleMPNN` weight sidecars (`None` when absent -> `0 B`).
+    /// Optional zero-copy `Arc<Mmap>` `ProteinMPNN` / `SolubleMPNN` / `MembraneMPNN` weight sidecars (`None` when absent -> `0 B`).
     pub(crate) mpnn_models: Option<Arc<MpnnModelSet>>,
+    /// Closed runtime MPNN availability & 4-model inventory state (`INV-MPNN-FAIL-CLOSED-1`).
+    pub(crate) mpnn_status: MpnnRuntimeStatus,
 }
 
 impl<S: VaultStorage> Clone for VaultService<S> {
@@ -171,6 +178,7 @@ impl<S: VaultStorage> Clone for VaultService<S> {
             vault_name: self.vault_name.as_ref().map(Arc::clone),
             p3d_join_policy: self.p3d_join_policy,
             mpnn_models: self.mpnn_models.as_ref().map(Arc::clone),
+            mpnn_status: self.mpnn_status.clone(),
         }
     }
 }
@@ -193,6 +201,7 @@ impl<S: VaultStorage> VaultService<S> {
             vault_name: None,
             p3d_join_policy: P3dJoinLoadPolicy::AllowBuildAndSave,
             mpnn_models: None,
+            mpnn_status: MpnnRuntimeStatus::NotRequiredNo3d,
         }
     }
 
@@ -396,10 +405,13 @@ impl<S: VaultStorage> VaultService<S> {
         self.p3d_join_policy
     }
 
-    /// Attaches zero-copy `Arc<Mmap>` `ProteinMPNN` / `SolubleMPNN` weight sidecars
-    /// (`INV-MPNN-WAVE2-MMAP-1`). Passing an empty set leaves `mpnn_models = None`.
+    /// Attaches zero-copy `Arc<Mmap>` `ProteinMPNN` / `SolubleMPNN` / `MembraneMPNN` weight sidecars
+    /// (`INV-MPNN-WAVE2-MMAP-1`, `INV-MPNN-FAIL-CLOSED-1`). Passing an empty set leaves `mpnn_models = None`.
     #[must_use]
     pub fn with_mpnn_models(mut self, models: Arc<MpnnModelSet>) -> Self {
+        if let Some(inv) = models.bundle_inventory() {
+            self.mpnn_status = MpnnRuntimeStatus::LoadedFullBundle(inv);
+        }
         self.mpnn_models = (!models.is_empty()).then_some(models);
         self
     }
@@ -407,8 +419,48 @@ impl<S: VaultStorage> VaultService<S> {
     /// Attaches an optional zero-copy [`MpnnModelSet`] handle.
     #[must_use]
     pub fn with_opt_mpnn_models(mut self, models: Option<Arc<MpnnModelSet>>) -> Self {
-        self.mpnn_models = models.filter(|m| !m.is_empty());
+        let filtered = models.filter(|m| !m.is_empty());
+        if let Some(ref m) = filtered
+            && let Some(inv) = m.bundle_inventory()
+        {
+            self.mpnn_status = MpnnRuntimeStatus::LoadedFullBundle(inv);
+        }
+        self.mpnn_models = filtered;
         self
+    }
+
+    /// Attaches a complete fail-closed [`ResolvedMpnnBundle`] (updating both mapped weights and
+    /// [`MpnnRuntimeStatus`] atomically, `INV-MPNN-FAIL-CLOSED-1`).
+    #[must_use]
+    pub fn with_mpnn_bundle(mut self, bundle: ResolvedMpnnBundle) -> Self {
+        self.mpnn_models = bundle.models.filter(|m| !m.is_empty());
+        self.mpnn_status = bundle.status;
+        self
+    }
+
+    /// Marks 3D MPNN inverse-folding as intentionally disabled via `--allow-no-mpnn` (`0 B` mapped).
+    #[must_use]
+    pub fn with_mpnn_disabled_by_flag(mut self) -> Self {
+        self.mpnn_models = None;
+        self.mpnn_status = MpnnRuntimeStatus::DisabledByFlag;
+        self
+    }
+
+    /// Stamps the closed [`MpnnRuntimeStatus`] on this service.
+    #[must_use]
+    pub fn with_mpnn_status(mut self, status: MpnnRuntimeStatus) -> Self {
+        if !status.is_loaded() {
+            self.mpnn_models = None;
+        }
+        self.mpnn_status = status;
+        self
+    }
+
+    /// Returns the closed [`MpnnRuntimeStatus`] for this service (`INV-MPNN-FAIL-CLOSED-1`).
+    #[inline]
+    #[must_use]
+    pub const fn mpnn_status(&self) -> &MpnnRuntimeStatus {
+        &self.mpnn_status
     }
 
     /// Returns a borrowed reference to the attached [`MpnnModelSet`], if any.
@@ -423,6 +475,16 @@ impl<S: VaultStorage> VaultService<S> {
     #[must_use]
     pub fn mpnn_models_arc(&self) -> Option<Arc<MpnnModelSet>> {
         self.mpnn_models.as_ref().map(Arc::clone)
+    }
+
+    /// Returns a cloned [`ResolvedMpnnBundle`] combining mapped weights and runtime status.
+    #[inline]
+    #[must_use]
+    pub fn mpnn_bundle(&self) -> ResolvedMpnnBundle {
+        ResolvedMpnnBundle {
+            models: self.mpnn_models.as_ref().map(Arc::clone),
+            status: self.mpnn_status.clone(),
+        }
     }
 
     #[must_use]
