@@ -5,6 +5,7 @@ mod crop_tm;
 mod interfaces;
 mod templates;
 mod tm_3d_bayes;
+mod tm_slab;
 
 pub(super) use self::crop_tm::InitialCropTmSpec;
 pub(crate) use self::interfaces::AssemblyInterfaceMaskInput;
@@ -22,6 +23,9 @@ pub(crate) use self::tm_3d_bayes::{
     TmSpan3dEnvironment, apply_3d_tm_corroboration_and_globular_filter,
     classify_tm_helix_3d_slab_evidence,
 };
+pub(crate) use self::tm_slab::{DualTrackMembraneSlabs3d, Tm3dTemplateTrack};
+#[cfg(test)]
+pub(crate) use self::tm_slab::{Tm3dCorroborationOutcome, corroborate_tm_spans_with_cached_slabs};
 
 use self::catalog::{
     SolvedTemplatePromotionTarget, extract_solved_promotion_targets, pool_class_solved_targets,

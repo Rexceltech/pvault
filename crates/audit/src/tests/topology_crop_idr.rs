@@ -7,6 +7,7 @@ use crate::chain_eval::TaxonomicKingdom;
 use crate::chain_eval::biology::{ChainTopologyClassifyInput, has_sp2_lipobox_in_n_term_window};
 use crate::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical;
 use crate::chain_eval::outcomes::{CropDecision, CropReason};
+use crate::chain_eval::spine::{DualTrackMembraneSlabs3d, Tm3dTemplateTrack};
 use crate::chain_eval::{
     ChainBiologyClass, ChainTopologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
     ContextualMotifContext, FitnessEvalOutcome, InterchainDisulfideCoverage, LinkerEvalOutcome,
@@ -17,7 +18,7 @@ use crate::chain_eval::{
     partition_chain_motifs, scan_sequence_motifs_with_projected_3di,
 };
 use crate::crop_3d::{
-    FourLayerCropInput, GlobularFoldAuthority, PredictedSpClampOutcome, Tm3dTemplateTrack,
+    FourLayerCropInput, GlobularFoldAuthority, PredictedSpClampOutcome,
     apply_predicted_sp_clamp_to_crop, classify_3d_fold_authority, crop_decision_variant_span,
     evaluate_predicted_sp_clamp, filter_compartment_implausible_removed_motifs,
     is_removed_functional_motif_compartment_plausible, resolve_4layer_3d_soluble_core_crop,
@@ -2292,8 +2293,7 @@ fn spine_with_primary_and_afdb(
             None,
         )
     });
-    spine.core.membrane_slabs_3d =
-        crate::crop_3d::DualTrackMembraneSlabs3d::build(prim_tm, afdb_tm);
+    spine.core.membrane_slabs_3d = DualTrackMembraneSlabs3d::build(prim_tm, afdb_tm);
     spine
 }
 
@@ -5149,7 +5149,7 @@ fn rm177_novel_3d_beta_omp_topology_parity_and_dual_track_loop_gap_tolerance() {
     };
     let soluble_atoms = make_extended_strand(len, [0.0, 0.0, 0.0]);
     let exp_partial = build_synthetic_precomputed_3d(&seq, soluble_atoms.clone(), None);
-    let dual_partial = crate::crop_3d::DualTrackMembraneSlabs3d::build(
+    let dual_partial = DualTrackMembraneSlabs3d::build(
         Some((
             Tm3dTemplateTrack {
                 p3d_ctx: &exp_partial,
@@ -5182,7 +5182,7 @@ fn rm177_novel_3d_beta_omp_topology_parity_and_dual_track_loop_gap_tolerance() {
             atom_idx: u16::try_from(loop_mid_atom).expect("loop atom fits u16"),
             missing_residues: 3,
         });
-    let dual_full = crate::crop_3d::DualTrackMembraneSlabs3d::build(
+    let dual_full = DualTrackMembraneSlabs3d::build(
         Some((
             Tm3dTemplateTrack {
                 p3d_ctx: &exp_full_with_loop_gap,

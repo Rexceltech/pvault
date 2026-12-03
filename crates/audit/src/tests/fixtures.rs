@@ -3415,14 +3415,14 @@ pub(crate) fn corroborate_tm_spans_with_3d(
     residues: &[Residue],
     crop: &pvault_core::biophysics::SolubleCoreCropDto,
     has_signal_peptide: bool,
-    primary: Option<crate::crop_3d::Tm3dTemplateTrack<'_>>,
-    afdb_fallback: Option<crate::crop_3d::Tm3dTemplateTrack<'_>>,
-) -> crate::crop_3d::Tm3dCorroborationOutcome {
-    let slabs = crate::crop_3d::DualTrackMembraneSlabs3d::build(
+    primary: Option<crate::chain_eval::spine::Tm3dTemplateTrack<'_>>,
+    afdb_fallback: Option<crate::chain_eval::spine::Tm3dTemplateTrack<'_>>,
+) -> crate::chain_eval::spine::Tm3dCorroborationOutcome {
+    let slabs = crate::chain_eval::spine::DualTrackMembraneSlabs3d::build(
         primary.map(|t| (t, None)),
         afdb_fallback.map(|t| (t, None)),
     );
-    crate::crop_3d::corroborate_tm_spans_with_cached_slabs(
+    crate::chain_eval::spine::corroborate_tm_spans_with_cached_slabs(
         residues,
         crop,
         has_signal_peptide,

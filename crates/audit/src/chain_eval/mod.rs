@@ -11,7 +11,7 @@ mod motifs;
 pub(crate) mod mpnn;
 pub(crate) mod organelle;
 pub(crate) mod outcomes;
-mod spine;
+pub(crate) mod spine;
 #[cfg(test)]
 pub(crate) use self::spine::{
     Tm3dChainEvalCache, TmSpan3dEnvironment, apply_3d_tm_corroboration_and_globular_filter,
@@ -253,22 +253,22 @@ impl PrecomputedChainSpine {
     pub(crate) fn tm_3d_tracks(
         &self,
     ) -> (
-        Option<crate::crop_3d::Tm3dTemplateTrack<'_>>,
-        Option<crate::crop_3d::Tm3dTemplateTrack<'_>>,
+        Option<self::spine::Tm3dTemplateTrack<'_>>,
+        Option<self::spine::Tm3dTemplateTrack<'_>>,
     ) {
         let primary = self
             .pre_resolved_3d
             .as_deref()
             .zip(self.core.projection.as_ref())
-            .map(|(p3d_ctx, proj)| crate::crop_3d::Tm3dTemplateTrack { p3d_ctx, proj });
-        let afdb =
-            self.core
-                .afdb_disorder_track
-                .as_ref()
-                .map(|t| crate::crop_3d::Tm3dTemplateTrack {
-                    p3d_ctx: t.p3d.as_ref(),
-                    proj: &t.projection,
-                });
+            .map(|(p3d_ctx, proj)| self::spine::Tm3dTemplateTrack { p3d_ctx, proj });
+        let afdb = self
+            .core
+            .afdb_disorder_track
+            .as_ref()
+            .map(|t| self::spine::Tm3dTemplateTrack {
+                p3d_ctx: t.p3d.as_ref(),
+                proj: &t.projection,
+            });
         (primary, afdb)
     }
 }

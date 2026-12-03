@@ -73,7 +73,7 @@ fn corroborate_crop_tm_spans_with_spine_3d(
         .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
         .map(|s| s.span)
         .collect();
-    let outcome = crate::crop_3d::corroborate_tm_spans_with_cached_slabs(
+    let outcome = super::tm_slab::corroborate_tm_spans_with_cached_slabs(
         construct_slice.residues(),
         crop,
         has_signal_peptide,
@@ -213,8 +213,8 @@ struct TmCoreAtom {
 /// `refute_internal_tm_spans_by_homologs` (`0 B` / `0 ns` on 0-TM chains).
 pub(crate) struct Tm3dChainEvalCache<'a> {
     tm_spans: Cow<'a, [TopologySpanDto]>,
-    membrane_slabs: &'a crate::crop_3d::DualTrackMembraneSlabs3d,
-    primary_track: Option<crate::crop_3d::Tm3dTemplateTrack<'a>>,
+    membrane_slabs: &'a super::tm_slab::DualTrackMembraneSlabs3d,
+    primary_track: Option<super::tm_slab::Tm3dTemplateTrack<'a>>,
     resolved_envs: Vec<TmSpan3dEnvironment>,
 }
 
@@ -278,7 +278,7 @@ fn unit_sidechain_dir(
 }
 
 fn collect_structured_track_atoms(
-    track: crate::crop_3d::Tm3dTemplateTrack<'_>,
+    track: super::tm_slab::Tm3dTemplateTrack<'_>,
     residues: &[Residue],
     tm_spans: &[pvault_core::biophysics::TopologySpanDto],
 ) -> Vec<StructuredTrackAtom> {
@@ -344,7 +344,7 @@ fn collect_structured_track_atoms(
 }
 
 fn collect_span_modeled_core_atoms(
-    track: crate::crop_3d::Tm3dTemplateTrack<'_>,
+    track: super::tm_slab::Tm3dTemplateTrack<'_>,
     residues: &[Residue],
     span: ConstructSpan1,
 ) -> (Vec<TmCoreAtom>, usize, bool) {
@@ -577,7 +577,7 @@ fn evaluate_span_env_on_track(
 }
 
 fn evaluate_track_span_envs(
-    track: crate::crop_3d::Tm3dTemplateTrack<'_>,
+    track: super::tm_slab::Tm3dTemplateTrack<'_>,
     residues: &[Residue],
     tm_spans: &[pvault_core::biophysics::TopologySpanDto],
 ) -> Vec<TmSpan3dEnvironment> {
@@ -1451,7 +1451,7 @@ mod commit6_bayesian_tm_tests {
 
     #[test]
     fn cached_slab_ssot_corroborates_alpha_and_disproves_beta_barrel_collision() {
-        use crate::crop_3d::{
+        use super::super::tm_slab::{
             DualTrackMembraneSlabs3d, ProjectedMembraneSlab3d, ProjectedSlabSpan,
         };
         use pvault_3d::MembraneSlabClass;
