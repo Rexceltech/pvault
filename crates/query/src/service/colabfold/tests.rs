@@ -413,7 +413,7 @@ fn emit_p3d_templates_aligns_m8_and_cif_full_polymer_and_subject_bijection() {
 
     let cif_1abc = std::str::from_utf8(&cifs[0].1).expect("utf8");
     assert!(
-        cif_1abc.contains("1 200 TYR\n"),
+        cif_1abc.contains("1 200 TYR n\n"),
         "full 1..=200 _entity_poly_seq required"
     );
     // Check 2-residue segment 10..=11 (auth 29..=30), main segment 50..=120 (auth 69..=139), tail 150..=175 (auth 169..=194)
