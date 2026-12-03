@@ -2004,25 +2004,7 @@ fn resolve_pair_disulfide_redox_context(
 /// `SCDKTHTC`).
 const IG_CONSTANT_CTERM_INTERCHAIN_TAIL_AA: u16 = 8;
 
-/// Returns `true` iff `pos_1based` is a cysteine inside a canonical `CPPCP` `IgG` hinge pentapeptide
-/// (covers shorter Fc+hinge constructs below the `350 aa` full-IgG length floor of
-/// `is_igg_core_hinge_cys`) or matches [`crate::linkers_orthologs::is_igg_core_hinge_cys`].
-#[must_use]
-pub(crate) fn is_cppcp_or_igg_hinge_cys(residues: &[Residue], pos_1based: ConstructPos1) -> bool {
-    if crate::linkers_orthologs::is_igg_core_hinge_cys(residues, pos_1based) {
-        return true;
-    }
-    let idx = usize::from(pos_1based.get().saturating_sub(1));
-    if residues.get(idx).copied() != Some(Residue::C) {
-        return false;
-    }
-    let is_first_c = residues.get(idx..idx.saturating_add(5))
-        == Some(&[Residue::C, Residue::P, Residue::P, Residue::C, Residue::P]);
-    let is_second_c = idx >= 3
-        && residues.get(idx - 3..idx.saturating_add(2))
-            == Some(&[Residue::C, Residue::P, Residue::P, Residue::C, Residue::P]);
-    is_first_c || is_second_c
-}
+pub(crate) use pvault_core::biophysics::immunoglobulin::is_cppcp_or_igg_hinge_cys;
 
 /// Returns `true` iff `pos_1based` falls within a `PF07654` (`C1-set`) Ig-constant domain span or
 /// its `<= 8 aa` C-terminal interchain disulfide tail (`RW-1`).

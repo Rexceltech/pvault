@@ -5042,20 +5042,28 @@ fn protect_camelid_vhh_fr2_hallmark_priors_and_conserved_surface_patch_protectio
             })
             .collect()
     };
-    let vhh = parse_res("AASGFWFRQAPGKEREFVAAIS");
+    let vhh = parse_res(CAMELID_VHH);
     let mut priors = mk_priors(&vhh);
     protect_camelid_vhh_fr2_hallmark_priors(&vhh, &mut priors);
+    let w = 35usize;
+    assert_eq!(vhh[w], Residue::W);
     assert!(
-        [6usize, 13, 14, 16]
+        [w + 1, w + 8, w + 9, w + 11]
             .iter()
             .all(|&i| priors[i].is_protected_site)
-            && !priors[12].is_protected_site
+            && !priors[w + 7].is_protected_site
     );
 
-    let human = parse_res("AASGFWVRQAPGKGLEWVAAIS");
+    let human = parse_res(TRASTUZUMAB_VH);
     let mut hpriors = mk_priors(&human);
     protect_camelid_vhh_fr2_hallmark_priors(&human, &mut hpriors);
     assert!(hpriors.iter().all(|p| !p.is_protected_site));
+
+    // Bare non-Ig 22-aa snippet containing stray FR2 12-mer must not falsely protect sites
+    let stray = parse_res("AASGFWFRQAPGKEREFVAAIS");
+    let mut spriors = mk_priors(&stray);
+    protect_camelid_vhh_fr2_hallmark_priors(&stray, &mut spriors);
+    assert!(spriors.iter().all(|p| !p.is_protected_site));
 
     // RM-156 conserved 3D surface patch protects PROSS on deep clade (Neff=50)
     let pi = core::f32::consts::PI;

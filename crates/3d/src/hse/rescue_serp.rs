@@ -86,46 +86,7 @@ const fn is_serp_high_entropy_residue(res: Residue) -> bool {
     matches!(res, Residue::K | Residue::E | Residue::Q)
 }
 
-/// Conserved Muyldermans (2013) *Annu. Rev. Biochem.* 82:775–797 camelid VHH FR2 hallmark motif
-/// length (`W[FYV]RQ.PG[KQ][EQ]R.[FGLW]`, anchored on conserved Ig-VH `Trp36` at offset `0`).
-const VHH_FR2_MOTIF_LEN: usize = 12;
-/// 0-based offsets from `Trp36` for the 4 camelid VHH FR2 hydrophilic hallmark residues
-/// (Kabat positions `37`, `44`, `45`, `47`; `INV-S3A-VHH-FR2-2`).
-const VHH_FR2_HALLMARK_OFFSETS: [usize; 4] = [1, 8, 9, 11];
-
-#[inline]
-fn matches_camelid_vhh_fr2_motif(win: &[Residue]) -> bool {
-    win.len() >= VHH_FR2_MOTIF_LEN
-        && win[0] == Residue::W
-        && matches!(win[1], Residue::F | Residue::Y | Residue::V)
-        && win[2] == Residue::R
-        && win[3] == Residue::Q
-        && win[5] == Residue::P
-        && win[6] == Residue::G
-        && matches!(win[7], Residue::K | Residue::Q)
-        && matches!(win[8], Residue::E | Residue::Q)
-        && win[9] == Residue::R
-        && matches!(win[11], Residue::F | Residue::G | Residue::L | Residue::W)
-}
-
-/// Builds a residue-level protection mask for all Muyldermans (2013) camelid VHH FR2 hallmark
-/// tetrads (`F/Y/V37, E/Q44, R45, F/G/L/W47`) in `residues`, allocating nothing on non-VHH chains.
-#[must_use]
-pub fn build_camelid_vhh_fr2_protected_mask(residues: &[Residue]) -> Option<Vec<bool>> {
-    if residues.len() < VHH_FR2_MOTIF_LEN {
-        return None;
-    }
-    let mut mask: Option<Vec<bool>> = None;
-    for i in 0..=(residues.len() - VHH_FR2_MOTIF_LEN) {
-        if matches_camelid_vhh_fr2_motif(&residues[i..i + VHH_FR2_MOTIF_LEN]) {
-            let m = mask.get_or_insert_with(|| vec![false; residues.len()]);
-            for off in VHH_FR2_HALLMARK_OFFSETS {
-                m[i + off] = true;
-            }
-        }
-    }
-    mask
-}
+pub use pvault_core::biophysics::immunoglobulin::build_camelid_vhh_fr2_protected_mask;
 
 struct SerpEvalInputs<'a> {
     atoms: &'a [BackboneResidueAtoms],
@@ -496,16 +457,21 @@ mod tests {
 
     #[test]
     fn camelid_vhh_fr2_hallmark_mask_protects_single_and_tandem_vhh_but_not_human_vh() {
-        // Camelid VHH (6Y0E-like FR2 `WFRQAPGKEREF` starting at index 5)
-        let vhh = residues_from_str("AASGFWFRQAPGKEREFVAAIS");
+        // Full-length camelid VHH (6Y0E-like FR2 `WFRQAPGKEREF`, Trp41 at 0-based index 35)
+        let vhh = residues_from_str(concat!(
+            "QVQLVESGGGLVQAGGSLRLSCAASGRTFSSYAMGWFRQAPGKEREFVAAISWSGGSTYY",
+            "ADSVKGRFTISRDNAKNTVYLQMNSLKPEDTAVYYCAADRGSYYSDYWGQGTQVTVSS"
+        ));
         let mask =
             build_camelid_vhh_fr2_protected_mask(&vhh).expect("VHH must produce protection mask");
-        // W36 at idx 5 -> hallmarks at idx 6 (F37), 13 (E44), 14 (R45), 16 (F47)
-        for &idx in &[6usize, 13, 14, 16] {
+        let w = 35usize;
+        assert_eq!(vhh[w], Residue::W);
+        // W36/IMGT41 at idx 35 -> hallmarks at idx 36 (F37), 43 (E44), 44 (R45), 46 (F47)
+        for &idx in &[w + 1, w + 8, w + 9, w + 11] {
             assert!(mask[idx], "VHH hallmark index {idx} must be protected");
         }
-        assert!(!mask[5], "W36 anchor itself is not in the 4-site tetrad");
-        assert!(!mask[12], "K43 outside tetrad remains unprotected");
+        assert!(!mask[w], "W36 anchor itself is not in the 4-site tetrad");
+        assert!(!mask[w + 7], "K43 outside tetrad remains unprotected");
 
         // Tandem bivalent VHH: both FR2 tetrads must be protected
         let mut tandem = vhh.clone();
@@ -514,14 +480,14 @@ mod tests {
             .expect("Tandem VHH must produce protection mask");
         let offset = vhh.len();
         for &idx in &[
-            6usize,
-            13,
-            14,
-            16,
-            offset + 6,
-            offset + 13,
-            offset + 14,
-            offset + 16,
+            w + 1,
+            w + 8,
+            w + 9,
+            w + 11,
+            offset + w + 1,
+            offset + w + 8,
+            offset + w + 9,
+            offset + w + 11,
         ] {
             assert!(
                 tmask[idx],
@@ -530,10 +496,20 @@ mod tests {
         }
 
         // Classical human VH (`WVRQAPGKGLEW` — G44, L45) must NOT match
-        let human_vh = residues_from_str("AASGFWVRQAPGKGLEWVAAIS");
+        let human_vh = residues_from_str(concat!(
+            "EVQLVESGGGLVQPGGSLRLSCAASGFNIKDTYIHWVRQAPGKGLEWVARIYPTNGYTRY",
+            "ADSVKGRFTISADTSKNTAYLQMNSLRAEDTAVYYCSRWGGDGFYAMDYWGQGTLVTVSS"
+        ));
         assert!(
             build_camelid_vhh_fr2_protected_mask(&human_vh).is_none(),
             "Classical human VH FR2 must not trigger camelid VHH hallmark mask"
+        );
+
+        // Non-Ig short fragment with stray FR2 12-mer must NOT falsely trigger protection
+        let stray_decoy = residues_from_str("AASGFWFRQAPGKEREFVAAIS");
+        assert!(
+            build_camelid_vhh_fr2_protected_mask(&stray_decoy).is_none(),
+            "Non-Ig 22-aa decoy without IMGT triad must not trigger camelid VHH hallmark mask"
         );
     }
 
