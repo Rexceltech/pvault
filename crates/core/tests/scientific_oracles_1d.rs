@@ -959,10 +959,12 @@ fn pure_3di_alignment_reports_zero_pct_id_1d() {
 #[test]
 fn prosite_curated_verbatim_parity_and_frequent_handles_totality() {
     use pvault_core::prosite::catalog::{
-        FREQUENT_CURATED_HANDLES, MetalClusterStoichiometry, PrositeOverridePolicy,
-        extract_curated_structural_metal_clusters, resolve_named_motif, scan_sequence_motifs,
+        FREQUENT_CURATED_HANDLES, PrositeOverridePolicy, resolve_named_motif, scan_sequence_motifs,
     };
-    use pvault_core::prosite::{CURATED_MOTIFS, PROSITE_MOTIFS};
+    use pvault_core::prosite::{
+        CURATED_MOTIFS, MetalClusterStoichiometry, PROSITE_MOTIFS,
+        extract_curated_structural_metal_clusters,
+    };
 
     // 1. Every FREQUENT_CURATED_HANDLES ID must exist in CURATED_MOTIFS
     assert!(!FREQUENT_CURATED_HANDLES.is_empty());

@@ -4,7 +4,7 @@ use super::{
     BranchElectrostaticBounds, MASK_60BIT_12LANES, MAX_MOTIF_BRANCHES, MAX_TERMINAL_WINDOW_LEN,
     MIN_TERMINAL_WINDOW_LEN, MemberPos0, ModelAtomIdx0, MotifAlphabetMode, MotifCompositionBounds,
     MotifElectrostaticBounds, MotifSpan, MotifSyntaxDialect, MultiBranchShiftOr, MurphyGroup,
-    NonZeroU16, ParsedMotifToken, RESIDUE_BG_FREQ_PP10K, Residue, ShiftOrAutomaton,
+    NonZeroU16, ParsedMotifToken, RESIDUE_BG_FREQ_PP10K, Residue, ResidueMask, ShiftOrAutomaton,
     SmallClassCodes, State3Di, Structural3DiGroup, SyncmerBucketId, TeddyAnchorMasks,
     TeddyAnchorPair, TerminalAnchorSpec, TerminalMetricKind, TerminusKind,
     branch_terminal_lower_bounds, compute_branch_composition_bounds,
@@ -138,12 +138,9 @@ impl PrositeBranch {
         self.syncmer_plan.conjunctive_anchors()
     }
 
-    fn unique_murphy_group(allowed: &[bool; Residue::COUNT]) -> Option<MurphyGroup> {
+    fn unique_murphy_group(allowed: ResidueMask) -> Option<MurphyGroup> {
         let mut found: Option<MurphyGroup> = None;
-        for (code, &ok) in allowed.iter().enumerate() {
-            if !ok {
-                continue;
-            }
+        for code in allowed.iter_indices() {
             let r = Residue::from_u8(u8::try_from(code).ok()?)?;
             // `Rolling2MerWindow::push` resets on `Residue::X`, so any token admitting
             // `Residue::X` cannot belong to a guaranteed contiguous 1D syncmer run.
@@ -160,12 +157,9 @@ impl PrositeBranch {
         found
     }
 
-    fn unique_3di_group(allowed: &[bool; Residue::COUNT]) -> Option<Structural3DiGroup> {
+    fn unique_3di_group(allowed: ResidueMask) -> Option<Structural3DiGroup> {
         let mut found: Option<Structural3DiGroup> = None;
-        for (code, &ok) in allowed.iter().enumerate() {
-            if !ok {
-                continue;
-            }
+        for code in allowed.iter_indices() {
             let st = State3Di::from_u8(u8::try_from(code).ok()?)?;
             // `Rolling3Di2MerWindow::push` resets on `State3Di::Unknown`, so any token admitting
             // `Unknown` cannot belong to a guaranteed contiguous 3Di syncmer run.
@@ -182,12 +176,9 @@ impl PrositeBranch {
         found
     }
 
-    fn group_mask_1d(allowed: &[bool; Residue::COUNT]) -> u8 {
+    fn group_mask_1d(allowed: ResidueMask) -> u8 {
         let mut mask = 0u8;
-        for (code, &ok) in allowed.iter().enumerate() {
-            if !ok {
-                continue;
-            }
+        for code in allowed.iter_indices() {
             let Some(r) = u8::try_from(code).ok().and_then(Residue::from_u8) else {
                 return 0;
             };
@@ -199,12 +190,9 @@ impl PrositeBranch {
         mask
     }
 
-    fn group_mask_3di(allowed: &[bool; Residue::COUNT]) -> u8 {
+    fn group_mask_3di(allowed: ResidueMask) -> u8 {
         let mut mask = 0u8;
-        for (code, &ok) in allowed.iter().enumerate() {
-            if !ok {
-                continue;
-            }
+        for code in allowed.iter_indices() {
             let Some(st) = u8::try_from(code).ok().and_then(State3Di::from_u8) else {
                 return 0;
             };
@@ -218,7 +206,7 @@ impl PrositeBranch {
 
     fn collect_group_mask_runs(
         tokens: &[ParsedMotifToken],
-        mask_fn: fn(&[bool; Residue::COUNT]) -> u8,
+        mask_fn: fn(ResidueMask) -> u8,
     ) -> Vec<Vec<u8>> {
         // Same guaranteed-suffix loop invariant as `collect_strict_syncmers_from_group_runs`.
         let mut runs: Vec<Vec<u8>> = Vec::new();
@@ -226,7 +214,7 @@ impl PrositeBranch {
         for token in tokens {
             let tok_min = token.quantifier.min_usize();
             let tok_max = token.quantifier.max_usize();
-            let m = mask_fn(&token.allowed);
+            let m = mask_fn(token.allowed);
             if m != 0 {
                 if tok_min == tok_max {
                     cur.extend(core::iter::repeat_n(m, tok_max));
@@ -365,7 +353,7 @@ impl PrositeBranch {
 
     fn collect_disjunctive_syncmer_hitting_set<G: Copy>(
         tokens: &[ParsedMotifToken],
-        mask_fn: fn(&[bool; Residue::COUNT]) -> u8,
+        mask_fn: fn(ResidueMask) -> u8,
         all_groups: [G; 8],
         extract_run: fn(&[G], &mut Vec<SyncmerBucketId>),
     ) -> BranchSyncmerPlan {
@@ -429,7 +417,7 @@ impl PrositeBranch {
 
     fn collect_strict_syncmers_from_group_runs<G: Copy>(
         tokens: &[ParsedMotifToken],
-        map_group: fn(&[bool; Residue::COUNT]) -> Option<G>,
+        map_group: fn(ResidueMask) -> Option<G>,
         extract_run: fn(&[G], &mut Vec<SyncmerBucketId>),
     ) -> Vec<SyncmerBucketId> {
         // Loop invariant (`INV-MOTIF-MURPHY-SYNCMER-COLLAPSE-6`): before processing `tokens[i]`,
@@ -441,7 +429,7 @@ impl PrositeBranch {
         for token in tokens {
             let tok_min = token.quantifier.min_usize();
             let tok_max = token.quantifier.max_usize();
-            if let Some(g) = map_group(&token.allowed) {
+            if let Some(g) = map_group(token.allowed) {
                 if tok_min == tok_max {
                     cur_run.extend(core::iter::repeat_n(g, tok_max));
                 } else {
@@ -523,11 +511,10 @@ impl PrositeBranch {
         if let Some(token) = tokens.first()
             && token.quantifier.min_usize() >= 1
         {
-            let (allowed_count, single_code) = count_allowed(&token.allowed);
-            if allowed_count == 1 {
-                first_fixed_code = single_code;
-            } else if allowed_count <= 4 {
-                first_small_class = SmallClassCodes::from_allowed(&token.allowed);
+            if let Some(single_code) = token.allowed.single_code() {
+                first_fixed_code = Some(single_code);
+            } else if token.allowed.count() <= 4 {
+                first_small_class = SmallClassCodes::from_mask(token.allowed);
             }
         }
         let syncmer_plan = Self::extract_branch_syncmer_plan(tokens, is_3di);
@@ -586,7 +573,7 @@ impl PrositeBranch {
             return None;
         }
         let mut state = !0u64;
-        if self.fwd.opt_mask_0 == 0 && self.fwd.start_entry_mask == 1 {
+        if self.fwd.opt_skips.is_empty() && self.fwd.start_entry_mask == 1 {
             let masks = &self.fwd.char_masks;
             let accept = self.fwd.accept_bit;
             let mut base = 0usize;
@@ -921,7 +908,10 @@ impl PrositeBranch {
         if (self.first_entry_mask32 & (1u32 << code0)) == 0 {
             return false;
         }
-        if self.fwd.opt_mask_0 == 0 && self.fwd.min_len >= 2 && start_off == 0 && packed.len() >= 2
+        if self.fwd.opt_skips.is_empty()
+            && self.fwd.min_len >= 2
+            && start_off == 0
+            && packed.len() >= 2
         {
             let code1 =
                 (((u16::from(packed[0]) | (u16::from(packed[1]) << 8)) >> 5) & 0x1F) as usize;
@@ -948,7 +938,7 @@ impl PrositeBranch {
         if (self.rev_first_entry_mask32 & (1u32 << r_last.as_u8())) == 0 {
             return false;
         }
-        if self.rev.opt_mask_0 == 0
+        if self.rev.opt_skips.is_empty()
             && self.rev.min_len >= 2
             && let Some(prev_pos) = last_pos.get().checked_sub(1).and_then(MemberPos0::new)
         {
@@ -1467,7 +1457,7 @@ impl PrositeBranch {
             byte_idx = (idx >> 3) * 5;
         }
 
-        if self.fwd.opt_mask_0 == 0 && self.fwd.start_entry_mask == 1 {
+        if self.fwd.opt_skips.is_empty() && self.fwd.start_entry_mask == 1 {
             while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
                 let b = &packed[byte_idx..byte_idx + 5];
                 let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
@@ -1596,7 +1586,7 @@ impl MultiBranchShiftOr {
             byte_idx = (idx >> 3) * 5;
         }
 
-        if self.opt_mask_0 == 0 {
+        if self.opt_skips.is_empty() {
             let clear_entry = !self.start_entry_mask;
             while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
                 let b = &packed[byte_idx..byte_idx + 5];
@@ -2391,7 +2381,7 @@ impl PrositeBranch {
         for (t, tok) in self.tokens.iter().enumerate() {
             let mut mm = 0u64;
             for (p, &res) in sub.iter().enumerate() {
-                if tok.allowed[res.as_usize()] {
+                if tok.allowed.contains(res) {
                     mm |= 1u64 << p;
                 }
             }
@@ -2431,7 +2421,7 @@ impl PrositeBranch {
             let cur_fwd = fwd_reach[t];
             let min_r = tok.quantifier.min_usize();
             let max_r = tok.quantifier.max_usize();
-            let canon_count = tok.allowed[..20].iter().filter(|&&b| b).count();
+            let canon_count = tok.allowed.canonical_count() as usize;
             let is_constrained =
                 token_range.contains(&t) && (1..=max_canon_allowed).contains(&canon_count);
             let mut prev_bwd = 0u64;
@@ -2515,46 +2505,20 @@ pub fn unpack_packed_window(
 }
 
 #[inline]
-pub(super) fn count_allowed(allowed: &[bool; Residue::COUNT]) -> (usize, Option<u8>) {
-    let mut count = 0usize;
-    let mut single_code = None;
-    for (idx, &ok) in allowed.iter().enumerate() {
-        if ok {
-            count += 1;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "idx < Residue::COUNT (26), which fits in u8"
-            )]
-            {
-                single_code = Some(idx as u8);
-            }
-        }
-    }
-    (count, if count == 1 { single_code } else { None })
-}
-
-#[inline]
-pub(super) fn is_wildcard_class(allowed: &[bool; Residue::COUNT]) -> bool {
-    allowed.iter().all(|&ok| ok)
-}
-
-#[inline]
-pub(super) fn class_bg_prob_pp10k(allowed: &[bool; Residue::COUNT]) -> u32 {
-    if is_wildcard_class(allowed) {
+pub(super) fn class_bg_prob_pp10k(allowed: ResidueMask) -> u32 {
+    if allowed.is_wildcard() {
         return 10_000;
     }
     let mut sum = 0u32;
-    for i in 0..Residue::COUNT {
-        if allowed[i] {
-            sum += RESIDUE_BG_FREQ_PP10K[i];
-        }
+    for i in allowed.iter_indices() {
+        sum += RESIDUE_BG_FREQ_PP10K[i];
     }
     sum.clamp(1, 10_000)
 }
 
 #[derive(Copy, Clone)]
 pub(super) struct RigidAnchorPos {
-    pub(super) allowed: [bool; Residue::COUNT],
+    pub(super) allowed: ResidueMask,
     pub(super) prob_pp10k: u32,
     pub(super) seg_id: usize,
     pub(super) seg_offset: usize,
@@ -2579,8 +2543,8 @@ pub(super) fn collect_rigid_anchor_positions(
     for tok in tokens {
         let tok_min = tok.quantifier.min_usize();
         let tok_max = tok.quantifier.max_usize();
-        let prob = class_bg_prob_pp10k(&tok.allowed);
-        let is_wc = is_wildcard_class(&tok.allowed);
+        let prob = class_bg_prob_pp10k(tok.allowed);
+        let is_wc = tok.allowed.is_wildcard();
         for r in 0..tok_min {
             if !is_wc {
                 non_wildcard_count += 1;
@@ -2637,8 +2601,8 @@ pub(super) fn select_teddy_anchor_pair(
             }
             let mut score = u64::from(pa.prob_pp10k) * u64::from(pb.prob_pp10k);
             // Favor pairs where one or both anchors are single fixed residues or small classes (<= 4) for 5-bit SWAR skipping:
-            let a_count = count_allowed(&pa.allowed).0;
-            let b_count = count_allowed(&pb.allowed).0;
+            let a_count = pa.allowed.count();
+            let b_count = pb.allowed.count();
             if a_count == 1 && b_count == 1 {
                 score /= 4;
             } else if (a_count == 1 && b_count <= 4) || (b_count == 1 && a_count <= 4) {
@@ -2676,7 +2640,7 @@ pub(super) fn select_teddy_anchor_pair(
             return None;
         }
         return Some(TeddyAnchorPair {
-            masks: TeddyAnchorMasks::new(&pa.allowed, &pb.allowed, d_u8),
+            masks: TeddyAnchorMasks::new(pa.allowed, pb.allowed, d_u8),
             lead_min_prefix: min_p,
             lead_max_prefix: max_p,
             trail_min_suffix: min_s,
@@ -2691,7 +2655,7 @@ pub(super) fn select_teddy_anchor_pair(
         .filter(|p| p.prob_pp10k < 9_000)
         .min_by_key(|p| {
             let mut s = p.prob_pp10k;
-            if count_allowed(&p.allowed).0 == 1 {
+            if p.allowed.count() == 1 {
                 s /= 2;
             }
             s
@@ -2711,7 +2675,7 @@ pub(super) fn select_teddy_anchor_pair(
         return None;
     };
     Some(TeddyAnchorPair {
-        masks: TeddyAnchorMasks::new(&best_single.allowed, &best_single.allowed, 0),
+        masks: TeddyAnchorMasks::new(best_single.allowed, best_single.allowed, 0),
         lead_min_prefix: min_p,
         lead_max_prefix: max_p,
         trail_min_suffix: min_s,
@@ -2722,7 +2686,7 @@ pub(super) fn select_teddy_anchor_pair(
 
 #[inline]
 fn branch_is_match_packed_3di(branch: &PrositeBranch, packed: &[u8], len: usize) -> bool {
-    if branch.fwd.opt_mask_0 == 0 && branch.fwd.start_entry_mask == 1 {
+    if branch.fwd.opt_skips.is_empty() && branch.fwd.start_entry_mask == 1 {
         branch_is_match_packed_3di_fixed(branch, packed, len)
     } else {
         branch_is_match_packed_3di_opt(branch, packed, len)

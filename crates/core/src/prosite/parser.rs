@@ -4,9 +4,9 @@ use super::{
     AaComposition, BranchElectrostaticBounds, KYTE_DOOLITTLE_TENTHS, MAX_MOTIF_BRANCHES,
     MotifCompositionBounds, MotifQuantifier, MotifSyntaxDialect, MotifTopologyImplication,
     ParsedMotifToken, PrositeBranch, Q74_ASP, Q74_C_TERM_MIN, Q74_N_TERM_MIN,
-    RESIDUE_MASS_TENTHS_CEIL, RESIDUE_MASS_TENTHS_FLOOR, Residue, State3Di, TerminalAnchorSpec,
-    TerminusKind, quantize_hydropathy_i8, quantize_net_charge_ph74_i8, quantize_pi_q_with_total,
-    residue_charge_ph74,
+    RESIDUE_MASS_TENTHS_CEIL, RESIDUE_MASS_TENTHS_FLOOR, Residue, ResidueMask, State3Di,
+    State3DiMask, TerminalAnchorSpec, TerminusKind, quantize_hydropathy_i8,
+    quantize_net_charge_ph74_i8, quantize_pi_q_with_total, residue_charge_ph74,
 };
 
 pub(super) fn detect_motif_dialect(pattern: &str) -> MotifSyntaxDialect {
@@ -527,25 +527,25 @@ pub(super) fn parse_sequence_branch_tokens(
 }
 
 #[inline]
-fn apply_motif_class_byte(mask: &mut [bool; Residue::COUNT], b: u8, allow: bool) -> bool {
+fn apply_motif_class_byte(mask: &mut ResidueMask, b: u8, allow: bool) -> bool {
     let Some(r) = Residue::from_ascii(b) else {
         return false;
     };
-    mask[r.as_usize()] = allow;
+    mask.set(r, allow);
     match r {
         // In PROSITE character classes `[...]` / `{...}`, `B` (Asx) matches `D` and `N`,
         // `Z` (Glx) matches `E` and `Q`, and `J` (Xle) matches `I` and `L`.
         Residue::B => {
-            mask[Residue::D.as_usize()] = allow;
-            mask[Residue::N.as_usize()] = allow;
+            mask.set(Residue::D, allow);
+            mask.set(Residue::N, allow);
         }
         Residue::Z => {
-            mask[Residue::E.as_usize()] = allow;
-            mask[Residue::Q.as_usize()] = allow;
+            mask.set(Residue::E, allow);
+            mask.set(Residue::Q, allow);
         }
         Residue::J => {
-            mask[Residue::I.as_usize()] = allow;
-            mask[Residue::L.as_usize()] = allow;
+            mask.set(Residue::I, allow);
+            mask.set(Residue::L, allow);
         }
         _ => {}
     }
@@ -553,108 +553,199 @@ fn apply_motif_class_byte(mask: &mut [bool; Residue::COUNT], b: u8, allow: bool)
 }
 
 #[inline]
-fn finalize_negated_residue_mask(mask: &mut [bool; Residue::COUNT]) {
+fn finalize_negated_residue_mask(mask: &mut ResidueMask) {
     // Unknown `X` may represent a forbidden residue and must never match a negated class `{...}` or `[^...]`.
-    mask[Residue::X.as_usize()] = false;
+    mask.remove(Residue::X);
     // Ambiguous codes `B = D|N`, `Z = E|Q`, `J = I|L` must be excluded if either constituent is excluded.
-    if !mask[Residue::D.as_usize()] || !mask[Residue::N.as_usize()] {
-        mask[Residue::B.as_usize()] = false;
+    if !mask.contains(Residue::D) || !mask.contains(Residue::N) {
+        mask.remove(Residue::B);
     }
-    if !mask[Residue::E.as_usize()] || !mask[Residue::Q.as_usize()] {
-        mask[Residue::Z.as_usize()] = false;
+    if !mask.contains(Residue::E) || !mask.contains(Residue::Q) {
+        mask.remove(Residue::Z);
     }
-    if !mask[Residue::I.as_usize()] || !mask[Residue::L.as_usize()] {
-        mask[Residue::J.as_usize()] = false;
+    if !mask.contains(Residue::I) || !mask.contains(Residue::L) {
+        mask.remove(Residue::J);
     }
 }
 
-fn parse_bracket_class(s: &str, start: usize) -> anyhow::Result<([bool; Residue::COUNT], usize)> {
-    let rel_close = s[start + 1..]
-        .find(']')
-        .ok_or_else(|| anyhow::anyhow!("Unclosed '[' in motif '{s}'"))?;
+fn parse_class_members(
+    inner: &str,
+    negated: bool,
+    mode: MotifAlphabetMode,
+    delimiter_desc: &str,
+) -> anyhow::Result<ResidueMask> {
+    match mode {
+        MotifAlphabetMode::AminoAcid1D => {
+            let mut mask = if negated {
+                ResidueMask::ALL_26
+            } else {
+                ResidueMask::EMPTY
+            };
+            for ch in inner.chars() {
+                let ok =
+                    u8::try_from(ch).is_ok_and(|b| apply_motif_class_byte(&mut mask, b, !negated));
+                if !ok {
+                    anyhow::bail!("Invalid residue '{ch}' in {delimiter_desc}");
+                }
+            }
+            if negated {
+                finalize_negated_residue_mask(&mut mask);
+            }
+            Ok(mask)
+        }
+        MotifAlphabetMode::Structural3Di => {
+            let mut mask = if negated {
+                State3DiMask::ALL_CANONICAL
+            } else {
+                State3DiMask::EMPTY
+            };
+            for ch in inner.chars() {
+                let idx = u8::try_from(ch)
+                    .ok()
+                    .and_then(parse_3di_symbol)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Invalid 3Di state '{ch}' in {delimiter_desc} (expected Foldseek 20-state 3Di alphabet ACDEFGHIKLMNPQRSTVWY; B, J, O, U, Z are invalid)"
+                        )
+                    })?;
+                mask.set_code(idx, !negated);
+            }
+            Ok(mask.to_residue_mask())
+        }
+    }
+}
+
+fn parse_bracket_class(
+    s: &str,
+    start: usize,
+    mode: MotifAlphabetMode,
+) -> anyhow::Result<(ResidueMask, usize)> {
+    let rel_close = s[start + 1..].find(']').ok_or_else(|| match mode {
+        MotifAlphabetMode::AminoAcid1D => anyhow::anyhow!("Unclosed '[' in motif '{s}'"),
+        MotifAlphabetMode::Structural3Di => anyhow::anyhow!("Unclosed '[' in 3Di motif '{s}'"),
+    })?;
     let close_idx = start + 1 + rel_close;
     let inner = &s[start + 1..close_idx];
     if inner.is_empty() {
-        anyhow::bail!("Empty character class '[]' in motif '{s}'");
+        match mode {
+            MotifAlphabetMode::AminoAcid1D => {
+                anyhow::bail!("Empty character class '[]' in motif '{s}'")
+            }
+            MotifAlphabetMode::Structural3Di => {
+                anyhow::bail!("Empty 3Di bracket '[]' in motif_3di pattern '{s}'")
+            }
+        }
     }
-    if let Some(negated) = inner.strip_prefix('^') {
+    let mask = if let Some(negated) = inner.strip_prefix('^') {
         if negated.is_empty() {
-            anyhow::bail!("Empty negated character class '[^]' in motif '{s}'");
-        }
-        let mut mask = [true; Residue::COUNT];
-        for ch in negated.chars() {
-            let ok = u8::try_from(ch).is_ok_and(|b| apply_motif_class_byte(&mut mask, b, false));
-            if !ok {
-                anyhow::bail!("Invalid residue '{ch}' in negated bracket '[^...]'");
+            match mode {
+                MotifAlphabetMode::AminoAcid1D => {
+                    anyhow::bail!("Empty negated character class '[^]' in motif '{s}'")
+                }
+                MotifAlphabetMode::Structural3Di => {
+                    anyhow::bail!("Empty negated 3Di bracket '[^]' in motif_3di pattern '{s}'")
+                }
             }
         }
-        finalize_negated_residue_mask(&mut mask);
-        Ok((mask, close_idx + 1))
+        parse_class_members(negated, true, mode, "negated bracket '[^...]'")?
     } else {
-        let mut mask = [false; Residue::COUNT];
-        for ch in inner.chars() {
-            let ok = u8::try_from(ch).is_ok_and(|b| apply_motif_class_byte(&mut mask, b, true));
-            if !ok {
-                anyhow::bail!("Invalid residue '{ch}' in bracket '[...]'");
-            }
-        }
-        Ok((mask, close_idx + 1))
-    }
-}
-
-fn parse_brace_class(s: &str, start: usize) -> anyhow::Result<([bool; Residue::COUNT], usize)> {
-    let rel_close = s[start + 1..]
-        .find('}')
-        .ok_or_else(|| anyhow::anyhow!("Unclosed '{{' in motif '{s}'"))?;
-    let close_idx = start + 1 + rel_close;
-    let inner = &s[start + 1..close_idx];
-    if inner.is_empty() {
-        anyhow::bail!("Empty PROSITE negation '{{}}' in motif '{s}'");
-    }
-    let mut mask = [true; Residue::COUNT];
-    for ch in inner.chars() {
-        let ok = u8::try_from(ch).is_ok_and(|b| apply_motif_class_byte(&mut mask, b, false));
-        if !ok {
-            anyhow::bail!("Invalid residue '{ch}' in PROSITE negation '{{...}}'");
-        }
-    }
-    finalize_negated_residue_mask(&mut mask);
+        parse_class_members(inner, false, mode, "bracket '[...]'")?
+    };
     Ok((mask, close_idx + 1))
 }
 
-pub(super) fn parse_next_motif_atom(
+fn parse_brace_class(
     s: &str,
     start: usize,
-) -> anyhow::Result<([bool; Residue::COUNT], usize)> {
-    let bytes = s.as_bytes();
-    match bytes[start] {
-        b'[' => parse_bracket_class(s, start),
-        b'{' => parse_brace_class(s, start),
-        b'.' | b'x' | b'X' => Ok(([true; Residue::COUNT], start + 1)),
-        b'^' | b'$' | b'<' | b'>' => {
-            anyhow::bail!(
-                "Mid-pattern terminal anchor '{}' in motif '{s}'",
-                bytes[start] as char
-            )
-        }
-        b'*' | b'+' | b'?' | b'(' | b')' | b'}' | b']' => {
-            anyhow::bail!(
-                "Unexpected quantifier or delimiter '{}' without preceding atom in motif '{s}'",
-                bytes[start] as char
-            )
-        }
-        b => {
-            let Some(r) = Residue::from_ascii(b) else {
-                anyhow::bail!(
-                    "Invalid residue '{}' in motif pattern '{s}'",
-                    first_char_lossy(&s[start..])
-                );
-            };
-            let mut mask = [false; Residue::COUNT];
-            mask[r.as_usize()] = true;
-            Ok((mask, start + 1))
+    mode: MotifAlphabetMode,
+) -> anyhow::Result<(ResidueMask, usize)> {
+    let rel_close = s[start + 1..].find('}').ok_or_else(|| match mode {
+        MotifAlphabetMode::AminoAcid1D => anyhow::anyhow!("Unclosed '{{' in motif '{s}'"),
+        MotifAlphabetMode::Structural3Di => anyhow::anyhow!("Unclosed '{{' in 3Di motif '{s}'"),
+    })?;
+    let close_idx = start + 1 + rel_close;
+    let inner = &s[start + 1..close_idx];
+    if inner.is_empty() {
+        match mode {
+            MotifAlphabetMode::AminoAcid1D => {
+                anyhow::bail!("Empty PROSITE negation '{{}}' in motif '{s}'")
+            }
+            MotifAlphabetMode::Structural3Di => {
+                anyhow::bail!("Empty 3Di negation '{{}}' in motif_3di pattern '{s}'")
+            }
         }
     }
+    let desc = match mode {
+        MotifAlphabetMode::AminoAcid1D => "PROSITE negation '{...}'",
+        MotifAlphabetMode::Structural3Di => "negation '{...}'",
+    };
+    let mask = parse_class_members(inner, true, mode, desc)?;
+    Ok((mask, close_idx + 1))
+}
+
+pub(super) fn parse_next_atom_for_mode(
+    s: &str,
+    start: usize,
+    mode: MotifAlphabetMode,
+) -> anyhow::Result<(ResidueMask, usize)> {
+    let bytes = s.as_bytes();
+    match bytes[start] {
+        b'[' => parse_bracket_class(s, start, mode),
+        b'{' => parse_brace_class(s, start, mode),
+        b'.' | b'x' | b'X' => {
+            let wildcard = match mode {
+                MotifAlphabetMode::AminoAcid1D => ResidueMask::ALL_26,
+                MotifAlphabetMode::Structural3Di => State3DiMask::ALL_21.to_residue_mask(),
+            };
+            Ok((wildcard, start + 1))
+        }
+        b'^' | b'$' | b'<' | b'>' => match mode {
+            MotifAlphabetMode::AminoAcid1D => anyhow::bail!(
+                "Mid-pattern terminal anchor '{}' in motif '{s}'",
+                bytes[start] as char
+            ),
+            MotifAlphabetMode::Structural3Di => anyhow::bail!(
+                "Terminal anchor '{}' is not supported in 3Di structural motif '{s}'",
+                bytes[start] as char
+            ),
+        },
+        b'*' | b'+' | b'?' | b'(' | b')' | b'}' | b']' => match mode {
+            MotifAlphabetMode::AminoAcid1D => anyhow::bail!(
+                "Unexpected quantifier or delimiter '{}' without preceding atom in motif '{s}'",
+                bytes[start] as char
+            ),
+            MotifAlphabetMode::Structural3Di => anyhow::bail!(
+                "Unexpected quantifier or delimiter '{}' without preceding atom in 3Di motif '{s}'",
+                bytes[start] as char
+            ),
+        },
+        b => match mode {
+            MotifAlphabetMode::AminoAcid1D => {
+                let Some(r) = Residue::from_ascii(b) else {
+                    anyhow::bail!(
+                        "Invalid residue '{}' in motif pattern '{s}'",
+                        first_char_lossy(&s[start..])
+                    );
+                };
+                Ok((ResidueMask::from_residue(r), start + 1))
+            }
+            MotifAlphabetMode::Structural3Di => {
+                let idx = parse_3di_symbol(b).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Invalid 3Di state '{}' in motif_3di pattern '{s}' (expected Foldseek 20-state 3Di alphabet ACDEFGHIKLMNPQRSTVWY, x, or .; B, J, O, U, Z are invalid)",
+                        first_char_lossy(&s[start..])
+                    )
+                })?;
+                let mut mask = State3DiMask::EMPTY;
+                mask.set_code(idx, true);
+                Ok((mask.to_residue_mask(), start + 1))
+            }
+        },
+    }
+}
+
+pub(super) fn parse_next_motif_atom(s: &str, start: usize) -> anyhow::Result<(ResidueMask, usize)> {
+    parse_next_atom_for_mode(s, start, MotifAlphabetMode::AminoAcid1D)
 }
 
 pub(super) fn parse_optional_quantifier(
@@ -724,19 +815,12 @@ pub(super) fn parse_quantifier_range(
 }
 
 #[inline]
-fn is_canonical_only_class(allowed: &[bool; Residue::COUNT]) -> bool {
-    allowed[20..Residue::COUNT].iter().all(|&ok| !ok)
-}
-
-#[inline]
-fn token_residue_mass_tenths_minmax(allowed: &[bool; Residue::COUNT]) -> (u32, u32) {
+fn token_residue_mass_tenths_minmax(allowed: ResidueMask) -> (u32, u32) {
     let mut min_m = u32::MAX;
     let mut max_m = 0u32;
-    for (idx, &ok) in allowed.iter().enumerate() {
-        if ok {
-            min_m = min_m.min(RESIDUE_MASS_TENTHS_FLOOR[idx]);
-            max_m = max_m.max(RESIDUE_MASS_TENTHS_CEIL[idx]);
-        }
+    for idx in allowed.iter_indices() {
+        min_m = min_m.min(RESIDUE_MASS_TENTHS_FLOOR[idx]);
+        max_m = max_m.max(RESIDUE_MASS_TENTHS_CEIL[idx]);
     }
     if min_m == u32::MAX {
         (0, 0)
@@ -747,30 +831,19 @@ fn token_residue_mass_tenths_minmax(allowed: &[bool; Residue::COUNT]) -> (u32, u
 
 #[inline]
 fn push_bridged_canonical_kd(
-    tok: &ParsedMotifToken,
+    tok: ParsedMotifToken,
     tok_min: usize,
     tok_max: usize,
     out: &mut Vec<(i16, i16)>,
 ) {
-    if is_canonical_only_class(&tok.allowed)
-        && let Some(kd_pair) = min_canonical_kd_tenths_pair(&tok.allowed)
+    if tok.allowed.is_canonical_only()
+        && let Some(kd_pair) = min_canonical_kd_tenths_pair(tok.allowed)
     {
         out.extend(core::iter::repeat_n(kd_pair, tok_min));
         out.extend(core::iter::repeat_n((-45, -45), tok_max - tok_min));
     } else {
         out.extend(core::iter::repeat_n((-45, -45), tok_max));
     }
-}
-
-#[inline]
-fn token_allowed_mask26(allowed: &[bool; Residue::COUNT]) -> u32 {
-    let mut mask = 0u32;
-    for (idx, &ok) in allowed.iter().enumerate() {
-        if ok {
-            mask |= 1u32 << idx;
-        }
-    }
-    mask
 }
 
 /// Exact position-dependent sound upper bound on Hessa et al. (2007) `L = 19` $\Delta G_{\text{app}}$
@@ -846,12 +919,12 @@ fn has_guaranteed_hessa_tm_window(slots: &[Option<u32>]) -> bool {
 }
 
 fn push_hessa_mandatory_run(
-    tok: &ParsedMotifToken,
+    tok: ParsedMotifToken,
     tok_min: usize,
     tok_max: usize,
     out: &mut Vec<Option<u32>>,
 ) {
-    let mask = Some(token_allowed_mask26(&tok.allowed));
+    let mask = Some(tok.allowed.raw());
     if tok_max == tok_min {
         out.extend(core::iter::repeat_n(mask, tok_min));
     } else {
@@ -871,7 +944,7 @@ fn compute_branch_topology_implication(
         return MotifTopologyImplication::None;
     }
     let mut full_slots: Vec<Option<u32>> = Vec::with_capacity(min_len);
-    for tok in tokens {
+    for &tok in tokens {
         push_hessa_mandatory_run(
             tok,
             tok.quantifier.min_usize(),
@@ -891,7 +964,7 @@ fn compute_branch_topology_implication(
     let mut post_sp_slots: Vec<Option<u32>> = Vec::with_capacity(min_len);
     let mut skipped_min = 0usize;
     let mut post_sp_min_len = 0usize;
-    for tok in tokens {
+    for &tok in tokens {
         let tok_min = tok.quantifier.min_usize();
         let tok_max = tok.quantifier.max_usize();
         if skipped_min >= SP_SCAN_WINDOW {
@@ -922,10 +995,8 @@ fn compute_both_termini_max_gravy_q(tokens: &[ParsedMotifToken]) -> Option<i8> {
     let mut total_len = 0i64;
     for tok in tokens {
         let mut max_kd = i16::MIN;
-        for (idx, &ok) in tok.allowed[..20].iter().enumerate() {
-            if ok {
-                max_kd = max_kd.max(KYTE_DOOLITTLE_TENTHS[idx]);
-            }
+        for idx in tok.allowed.iter_canonical_indices() {
+            max_kd = max_kd.max(KYTE_DOOLITTLE_TENTHS[idx]);
         }
         if max_kd == i16::MIN {
             return None;
@@ -967,7 +1038,7 @@ fn compute_both_termini_max_gravy_q(tokens: &[ParsedMotifToken]) -> Option<i8> {
 #[inline]
 fn accumulate_both_termini_max_counts(
     bounds: &mut MotifCompositionBounds,
-    allowed: &[bool; Residue::COUNT],
+    allowed: ResidueMask,
     tok_max: u16,
 ) {
     let add_if = |slot: &mut Option<u16>, cond: bool| {
@@ -975,79 +1046,77 @@ fn accumulate_both_termini_max_counts(
             *slot = Some(slot.unwrap_or(0).saturating_add(tok_max));
         }
     };
-    add_if(&mut bounds.max_cys, allowed[Residue::C.as_usize()]);
-    add_if(&mut bounds.max_pro, allowed[Residue::P.as_usize()]);
+    add_if(&mut bounds.max_cys, allowed.contains(Residue::C));
+    add_if(&mut bounds.max_pro, allowed.contains(Residue::P));
     add_if(
         &mut bounds.max_trp_tyr,
-        allowed[Residue::W.as_usize()] || allowed[Residue::Y.as_usize()],
+        allowed.contains(Residue::W) || allowed.contains(Residue::Y),
     );
     add_if(
         &mut bounds.max_aromatic,
-        allowed[Residue::F.as_usize()]
-            || allowed[Residue::W.as_usize()]
-            || allowed[Residue::Y.as_usize()],
+        allowed.contains(Residue::F)
+            || allowed.contains(Residue::W)
+            || allowed.contains(Residue::Y),
     );
     add_if(
         &mut bounds.max_acidic,
-        allowed[Residue::D.as_usize()] || allowed[Residue::E.as_usize()],
+        allowed.contains(Residue::D) || allowed.contains(Residue::E),
     );
     add_if(
         &mut bounds.max_basic,
-        allowed[Residue::K.as_usize()]
-            || allowed[Residue::R.as_usize()]
-            || allowed[Residue::H.as_usize()],
+        allowed.contains(Residue::K)
+            || allowed.contains(Residue::R)
+            || allowed.contains(Residue::H),
     );
     add_if(
         &mut bounds.max_charged_dekr,
-        allowed[Residue::D.as_usize()]
-            || allowed[Residue::E.as_usize()]
-            || allowed[Residue::K.as_usize()]
-            || allowed[Residue::R.as_usize()],
+        allowed.contains(Residue::D)
+            || allowed.contains(Residue::E)
+            || allowed.contains(Residue::K)
+            || allowed.contains(Residue::R),
     );
     add_if(
         &mut bounds.max_aliphatic,
-        allowed[Residue::A.as_usize()]
-            || allowed[Residue::V.as_usize()]
-            || allowed[Residue::I.as_usize()]
-            || allowed[Residue::L.as_usize()],
+        allowed.contains(Residue::A)
+            || allowed.contains(Residue::V)
+            || allowed.contains(Residue::I)
+            || allowed.contains(Residue::L),
     );
 }
 
 #[inline]
-fn token_charge_rank_minmax(allowed: &[bool; Residue::COUNT]) -> (usize, usize) {
+fn token_charge_rank_minmax(allowed: ResidueMask) -> (usize, usize) {
     // Strict pH-invariant Bjellqvist ordering across all pH in [0, 14]:
     // 0: D (4.05) < 1: E (4.45) < 2: U (5.20) < 3: C (9.00) < 4: Y (10.00) < 5: Neutral (0) < 6: H (5.98) < 7: K (10.00) < 8: R (12.00)
-    // Keeping `allowed[20..Residue::COUNT]` (including `U`) in `has_neutral` guarantees that
+    // Keeping `allowed.has_non_canonical()` (including `U`) in `has_neutral` guarantees that
     // `max_rank >= 5` when `U` is allowed, preserving zero-reingest soundness on legacy `.pvault`
     // rows where `U` was precomputed as neutral while `min_rank` captures negative `U` (pKa 5.20).
-    let has_neutral = allowed[20..Residue::COUNT].iter().any(|&ok| ok)
-        || [
-            Residue::A,
-            Residue::F,
-            Residue::G,
-            Residue::I,
-            Residue::L,
-            Residue::M,
-            Residue::N,
-            Residue::P,
-            Residue::Q,
-            Residue::S,
-            Residue::T,
-            Residue::V,
-            Residue::W,
-        ]
-        .iter()
-        .any(|&r| allowed[r.as_usize()]);
+    const NEUTRAL_CANON_MASK: ResidueMask = ResidueMask::from_raw_masked(
+        (1u32 << Residue::A.as_u8())
+            | (1u32 << Residue::F.as_u8())
+            | (1u32 << Residue::G.as_u8())
+            | (1u32 << Residue::I.as_u8())
+            | (1u32 << Residue::L.as_u8())
+            | (1u32 << Residue::M.as_u8())
+            | (1u32 << Residue::N.as_u8())
+            | (1u32 << Residue::P.as_u8())
+            | (1u32 << Residue::Q.as_u8())
+            | (1u32 << Residue::S.as_u8())
+            | (1u32 << Residue::T.as_u8())
+            | (1u32 << Residue::V.as_u8())
+            | (1u32 << Residue::W.as_u8()),
+    );
+    let has_neutral = allowed.has_non_canonical() || allowed.intersects(NEUTRAL_CANON_MASK);
     let flags = [
-        allowed[Residue::D.as_usize()],
-        allowed[Residue::E.as_usize()],
-        allowed[Residue::U.as_usize()],
-        allowed[Residue::C.as_usize()],
-        allowed[Residue::Y.as_usize()],
+        allowed.contains(Residue::D),
+        allowed.contains(Residue::E),
+        allowed.contains(Residue::U),
+        allowed.contains(Residue::C),
+        allowed.contains(Residue::Y),
         has_neutral,
-        allowed[Residue::H.as_usize()],
-        allowed[Residue::K.as_usize()],
-        allowed[Residue::R.as_usize()],
+        allowed.contains(Residue::H),
+        allowed.contains(Residue::K),
+        allowed.contains(Residue::R),
     ];
     let min_rank = flags.iter().position(|&ok| ok).unwrap_or(0);
     let max_rank = flags.iter().rposition(|&ok| ok).unwrap_or(8);
@@ -1067,7 +1136,7 @@ pub(super) fn compute_branch_electrostatic_bounds(
     let mut hi_tot = 0u32;
 
     for tok in tokens {
-        let (min_rank, max_rank) = token_charge_rank_minmax(&tok.allowed);
+        let (min_rank, max_rank) = token_charge_rank_minmax(tok.allowed);
         min_charge_base[min_rank] =
             min_charge_base[min_rank].saturating_add(tok.quantifier.min_rep);
         if is_both_termini {
@@ -1146,19 +1215,19 @@ pub(super) fn compute_branch_composition_bounds(
     for token in tokens {
         let tok_min = token.quantifier.min_usize();
         let tok_max = token.quantifier.max_usize();
-        let is_canon_only = is_canonical_only_class(&token.allowed);
+        let is_canon_only = token.allowed.is_canonical_only();
         if !is_canon_only {
             bounds.all_tokens_canonical_only = false;
         }
-        accumulate_token_composition_bounds(&mut bounds, &token.allowed, tok_min);
+        accumulate_token_composition_bounds(&mut bounds, token.allowed, tok_min);
 
-        let (min_m, max_m) = token_residue_mass_tenths_minmax(&token.allowed);
+        let (min_m, max_m) = token_residue_mass_tenths_minmax(token.allowed);
         bounds.min_residue_mass_tenths_da = bounds
             .min_residue_mass_tenths_da
             .saturating_add(u32::from(token.quantifier.min_rep).saturating_mul(min_m));
         if is_both_termini {
             let max_rep_u16 = u16::from(token.quantifier.max_rep);
-            accumulate_both_termini_max_counts(&mut bounds, &token.allowed, max_rep_u16);
+            accumulate_both_termini_max_counts(&mut bounds, token.allowed, max_rep_u16);
             if let Some(ref mut hi_m) = bounds.max_residue_mass_tenths_da {
                 *hi_m =
                     hi_m.saturating_add(u32::from(token.quantifier.max_rep).saturating_mul(max_m));
@@ -1169,12 +1238,7 @@ pub(super) fn compute_branch_composition_bounds(
             bounds.min_canon_len = bounds
                 .min_canon_len
                 .saturating_add(u16::from(token.quantifier.min_rep));
-            let mut tok_mask = 0u32;
-            for (idx, &ok) in token.allowed[..20].iter().enumerate() {
-                if ok {
-                    tok_mask |= 1u32 << idx;
-                }
-            }
+            let tok_mask = (token.allowed & ResidueMask::ALL_CANONICAL).raw();
             if tok_mask != 0 {
                 if canon_mandatory_positions == 0 {
                     common_canon_mask = tok_mask;
@@ -1185,7 +1249,7 @@ pub(super) fn compute_branch_composition_bounds(
             }
         }
 
-        push_bridged_canonical_kd(token, tok_min, tok_max, &mut bridged_kd);
+        push_bridged_canonical_kd(*token, tok_min, tok_max, &mut bridged_kd);
     }
 
     update_hydro19_lower_bound_from_run(&bridged_kd, &mut bounds);
@@ -1204,13 +1268,10 @@ pub(super) fn compute_branch_composition_bounds(
 }
 
 #[inline]
-pub(super) fn token_min_kd_and_charge(allowed: &[bool; Residue::COUNT]) -> (i16, f32) {
+pub(super) fn token_min_kd_and_charge(allowed: ResidueMask) -> (i16, f32) {
     let mut min_kd = i16::MAX;
     let mut min_q74 = f32::INFINITY;
-    for (idx, &ok) in allowed.iter().enumerate() {
-        if !ok {
-            continue;
-        }
+    for idx in allowed.iter_indices() {
         if idx < 20 {
             min_kd = min_kd.min(KYTE_DOOLITTLE_TENTHS[idx]);
             min_q74 = min_q74.min(residue_charge_ph74(Residue::ALL[idx], false, false));
@@ -1266,8 +1327,8 @@ pub(super) fn branch_terminal_lower_bounds(
         let mut sc_charge_sum = 0.0_f32;
 
         let mut accumulate = |tok: &ParsedMotifToken| {
-            let (tok_kd, tok_q74) = token_min_kd_and_charge(&tok.allowed);
-            let is_canon_only = is_canonical_only_class(&tok.allowed);
+            let (tok_kd, tok_q74) = token_min_kd_and_charge(tok.allowed);
+            let is_canon_only = tok.allowed.is_canonical_only();
             for r in 0..tok.quantifier.min_usize() {
                 if max_offset + r < w_eff {
                     mandatory_in_win += 1;
@@ -1344,16 +1405,14 @@ pub(super) fn branch_terminal_lower_bounds(
 }
 
 #[inline]
-pub(super) fn min_canonical_kd_tenths_pair(allowed: &[bool; Residue::COUNT]) -> Option<(i16, i16)> {
+pub(super) fn min_canonical_kd_tenths_pair(allowed: ResidueMask) -> Option<(i16, i16)> {
     let mut min_kd: Option<i16> = None;
     let mut min_kd_no_wy: Option<i16> = None;
-    for (idx, &ok) in allowed[..20].iter().enumerate() {
-        if ok {
-            let kd = KYTE_DOOLITTLE_TENTHS[idx];
-            min_kd = Some(min_kd.map_or(kd, |cur| cur.min(kd)));
-            if idx != Residue::W.as_usize() && idx != Residue::Y.as_usize() {
-                min_kd_no_wy = Some(min_kd_no_wy.map_or(kd, |cur| cur.min(kd)));
-            }
+    for idx in allowed.iter_canonical_indices() {
+        let kd = KYTE_DOOLITTLE_TENTHS[idx];
+        min_kd = Some(min_kd.map_or(kd, |cur| cur.min(kd)));
+        if idx != Residue::W.as_usize() && idx != Residue::Y.as_usize() {
+            min_kd_no_wy = Some(min_kd_no_wy.map_or(kd, |cur| cur.min(kd)));
         }
     }
     let kd_all = min_kd?;
@@ -1396,21 +1455,13 @@ pub(super) fn update_hydro19_lower_bound_from_run(
 
 pub(super) fn accumulate_token_composition_bounds(
     bounds: &mut MotifCompositionBounds,
-    allowed: &[bool; Residue::COUNT],
+    allowed: ResidueMask,
     min_rep: usize,
 ) {
-    if min_rep == 0 {
+    if min_rep == 0 || allowed.is_empty() {
         return;
     }
-    let mut allowed_bits = 0u32;
-    for (idx, &ok) in allowed.iter().enumerate() {
-        if ok {
-            allowed_bits |= 1u32 << idx;
-        }
-    }
-    if allowed_bits == 0 {
-        return;
-    }
+    let allowed_bits = allowed.raw();
     let rep = u16::try_from(min_rep).unwrap_or(u16::MAX);
     let bit = |r: Residue| 1u32 << r.as_u8();
     let is_subset = |class_mask: u32| (allowed_bits & !class_mask) == 0;
@@ -1470,109 +1521,6 @@ pub(super) const fn parse_3di_symbol(b: u8) -> Option<usize> {
     }
 }
 
-fn parse_3di_bracket_class(
-    s: &str,
-    start: usize,
-) -> anyhow::Result<([bool; State3Di::COUNT], usize)> {
-    let rel_close = s[start + 1..]
-        .find(']')
-        .ok_or_else(|| anyhow::anyhow!("Unclosed '[' in 3Di motif '{s}'"))?;
-    let close_idx = start + 1 + rel_close;
-    let inner = &s[start + 1..close_idx];
-    if inner.is_empty() {
-        anyhow::bail!("Empty 3Di bracket '[]' in motif_3di pattern '{s}'");
-    }
-    if let Some(negated) = inner.strip_prefix('^') {
-        if negated.is_empty() {
-            anyhow::bail!("Empty negated 3Di bracket '[^]' in motif_3di pattern '{s}'");
-        }
-        let mut mask = [true; State3Di::COUNT];
-        mask[State3Di::Unknown.as_usize()] = false;
-        for ch in negated.chars() {
-            let idx = u8::try_from(ch)
-                .ok()
-                .and_then(parse_3di_symbol)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Invalid 3Di state '{ch}' in negated bracket '[^...]' (expected Foldseek 20-state 3Di alphabet ACDEFGHIKLMNPQRSTVWY; B, J, O, U, Z are invalid)"
-                    )
-                })?;
-            mask[idx] = false;
-        }
-        Ok((mask, close_idx + 1))
-    } else {
-        let mut mask = [false; State3Di::COUNT];
-        for ch in inner.chars() {
-            let idx = u8::try_from(ch)
-                .ok()
-                .and_then(parse_3di_symbol)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Invalid 3Di state '{ch}' in bracket '[...]' (expected Foldseek 20-state 3Di alphabet ACDEFGHIKLMNPQRSTVWY; B, J, O, U, Z are invalid)"
-                    )
-                })?;
-            mask[idx] = true;
-        }
-        Ok((mask, close_idx + 1))
-    }
-}
-
-fn parse_3di_brace_class(
-    s: &str,
-    start: usize,
-) -> anyhow::Result<([bool; State3Di::COUNT], usize)> {
-    let rel_close = s[start + 1..]
-        .find('}')
-        .ok_or_else(|| anyhow::anyhow!("Unclosed '{{' in 3Di motif '{s}'"))?;
-    let close_idx = start + 1 + rel_close;
-    let inner = &s[start + 1..close_idx];
-    if inner.is_empty() {
-        anyhow::bail!("Empty 3Di negation '{{}}' in motif_3di pattern '{s}'");
-    }
-    let mut mask = [true; State3Di::COUNT];
-    mask[State3Di::Unknown.as_usize()] = false;
-    for ch in inner.chars() {
-        let idx = u8::try_from(ch)
-            .ok()
-            .and_then(parse_3di_symbol)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Invalid 3Di state '{ch}' in negation '{{...}}' (expected Foldseek 20-state 3Di alphabet ACDEFGHIKLMNPQRSTVWY; B, J, O, U, Z are invalid)"
-                )
-            })?;
-        mask[idx] = false;
-    }
-    Ok((mask, close_idx + 1))
-}
-
-fn parse_next_3di_atom(s: &str, start: usize) -> anyhow::Result<([bool; State3Di::COUNT], usize)> {
-    let bytes = s.as_bytes();
-    match bytes[start] {
-        b'[' => parse_3di_bracket_class(s, start),
-        b'{' => parse_3di_brace_class(s, start),
-        b'.' | b'x' | b'X' => Ok(([true; State3Di::COUNT], start + 1)),
-        b'^' | b'$' | b'<' | b'>' => anyhow::bail!(
-            "Terminal anchor '{}' is not supported in 3Di structural motif '{s}'",
-            bytes[start] as char
-        ),
-        b'*' | b'+' | b'?' | b'(' | b')' | b'}' | b']' => anyhow::bail!(
-            "Unexpected quantifier or delimiter '{}' without preceding atom in 3Di motif '{s}'",
-            bytes[start] as char
-        ),
-        b => {
-            let idx = parse_3di_symbol(b).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Invalid 3Di state '{}' in motif_3di pattern '{s}' (expected Foldseek 20-state 3Di alphabet ACDEFGHIKLMNPQRSTVWY, x, or .; B, J, O, U, Z are invalid)",
-                    first_char_lossy(&s[start..])
-                )
-            })?;
-            let mut mask = [false; State3Di::COUNT];
-            mask[idx] = true;
-            Ok((mask, start + 1))
-        }
-    }
-}
-
 /// Tokenizes a single Foldseek 20-state `3Di` branch string (`ACDEFGHIKLMNPQRSTVWY` strictly,
 /// zero 1D IUPAC ambiguity expansion) into `Vec<ParsedMotifToken>`. Supports unhyphenated (`DDD`),
 /// spaced (`D - P`), `{n,m}` / `(n,m)` / `?` quantifiers, `[...]` / `[^...]` / `{...}` classes,
@@ -1604,10 +1552,8 @@ pub(super) fn parse_3di_branch_tokens(branch_str: &str) -> anyhow::Result<Vec<Pa
             continue;
         }
         saw_hyphen = false;
-        let (allowed_3di, next_i) = parse_next_3di_atom(s, i)?;
+        let (allowed, next_i) = parse_next_atom_for_mode(s, i, MotifAlphabetMode::Structural3Di)?;
         let (quantifier, after_q) = parse_optional_quantifier(s, next_i)?;
-        let mut allowed = [false; Residue::COUNT];
-        allowed[..State3Di::COUNT].copy_from_slice(&allowed_3di);
         tokens.push(ParsedMotifToken {
             allowed,
             quantifier,

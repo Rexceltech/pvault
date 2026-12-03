@@ -1,11 +1,79 @@
 //! Unidirectional 64-state Shift-Or (Baeza-Yates) bit-parallel automaton.
 
-use super::{ParsedMotifToken, Residue, SmallClassCodes, State3Di};
+use super::{ParsedMotifToken, Residue, ResidueMask, SmallClassCodes, State3Di};
 
 /// Maximum number of unanchored branches packed into a single 64-bit [`MultiBranchShiftOr`] word
 /// (used both for [`super::PrositePattern`] alternations up to `MAX_MOTIF_BRANCHES = 8` and for
 /// catalog anchorless/liability batch words up to 16 short motifs per `u64` word).
 pub(super) const MAX_PACKED_SHIFT_OR_BRANCHES: usize = 16;
+
+/// Two-stage two's-complement optional-quantifier carry-propagation masks shared between
+/// [`ShiftOrAutomaton`] and [`MultiBranchShiftOr`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct OptionalSkipMasks {
+    pub(super) mask_0: u64,
+    pub(super) entry_0: u64,
+    pub(super) mask_1: u64,
+    pub(super) entry_1: u64,
+}
+
+impl OptionalSkipMasks {
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_empty(self) -> bool {
+        self.mask_0 == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn all_optional_bits(self) -> u64 {
+        self.mask_0 | self.mask_1
+    }
+
+    #[inline]
+    fn push_run(&mut self, run_mask: u64, entry_bit: u64) {
+        if (self.mask_0 & (entry_bit >> 1)) == 0 {
+            self.mask_0 |= run_mask;
+            self.entry_0 |= entry_bit;
+        } else {
+            self.mask_1 |= run_mask;
+            self.entry_1 |= entry_bit;
+        }
+    }
+
+    #[inline]
+    fn merge_shifted(&mut self, other: Self, offset: usize, lane_mask: u64) {
+        self.mask_0 |= (other.mask_0 << offset) & lane_mask;
+        self.entry_0 |= (other.entry_0 << offset) & lane_mask;
+        self.mask_1 |= (other.mask_1 << offset) & lane_mask;
+        self.entry_1 |= (other.entry_1 << offset) & lane_mask;
+    }
+
+    /// Propagates two's-complement optional-quantifier skips across `state` until fixed point.
+    #[inline]
+    #[must_use]
+    pub(super) fn propagate_optional_skips(self, mut state: u64) -> u64 {
+        let opt0 = self.mask_0;
+        if opt0 != 0 {
+            let opt1 = self.mask_1;
+            loop {
+                let prev = state;
+                let newly_entered = ((!state) << 1) & self.entry_0;
+                let can_skip = (opt0.wrapping_add(newly_entered) ^ opt0) & opt0;
+                state &= !can_skip;
+                if opt1 != 0 {
+                    let newly_entered_1 = ((!state) << 1) & self.entry_1;
+                    let can_skip_1 = (opt1.wrapping_add(newly_entered_1) ^ opt1) & opt1;
+                    state &= !can_skip_1;
+                }
+                if opt1 == 0 || state == prev {
+                    break;
+                }
+            }
+        }
+        state
+    }
+}
 
 /// Unidirectional 64-state Shift-Or (Baeza-Yates) automaton with two-stage two's-complement carry
 /// propagation supporting arbitrary bounded `[0..=m]` and `[n..=m]` quantifiers.
@@ -13,10 +81,7 @@ pub(super) const MAX_PACKED_SHIFT_OR_BRANCHES: usize = 16;
 pub(super) struct ShiftOrAutomaton {
     pub(super) char_masks: [u64; Residue::COUNT],
     pub(super) start_entry_mask: u64,
-    pub(super) opt_mask_0: u64,
-    pub(super) opt_entry_0: u64,
-    pub(super) opt_mask_1: u64,
-    pub(super) opt_entry_1: u64,
+    pub(super) opt_skips: OptionalSkipMasks,
     pub(super) min_len: usize,
     pub(super) len: usize,
     pub(super) accept_bit: u64,
@@ -27,10 +92,7 @@ impl ShiftOrAutomaton {
         let mut char_masks = [!0u64; Residue::COUNT];
         let mut start_entry_mask = 1u64;
         let mut prefix_all_optional = true;
-        let mut opt_mask_0 = 0u64;
-        let mut opt_entry_0 = 0u64;
-        let mut opt_mask_1 = 0u64;
-        let mut opt_entry_1 = 0u64;
+        let mut opt_skips = OptionalSkipMasks::default();
         let mut pos = 0usize;
         let mut min_len = 0usize;
 
@@ -46,10 +108,8 @@ impl ShiftOrAutomaton {
 
             for r in 0..tok_max {
                 let bit = 1u64 << (pos + r);
-                for (aa_idx, &is_ok) in token.allowed.iter().enumerate() {
-                    if is_ok {
-                        char_masks[aa_idx] &= !bit;
-                    }
+                for aa_idx in token.allowed.iter_indices() {
+                    char_masks[aa_idx] &= !bit;
                 }
             }
 
@@ -71,14 +131,7 @@ impl ShiftOrAutomaton {
                 for bit_idx in opt_start..(pos + tok_max) {
                     run_mask |= 1u64 << bit_idx;
                 }
-                let entry_bit = 1u64 << opt_start;
-                if (opt_mask_0 & (entry_bit >> 1)) == 0 {
-                    opt_mask_0 |= run_mask;
-                    opt_entry_0 |= entry_bit;
-                } else {
-                    opt_mask_1 |= run_mask;
-                    opt_entry_1 |= entry_bit;
-                }
+                opt_skips.push_run(run_mask, 1u64 << opt_start);
             }
 
             pos += tok_max;
@@ -95,10 +148,7 @@ impl ShiftOrAutomaton {
         Ok(Self {
             char_masks,
             start_entry_mask,
-            opt_mask_0,
-            opt_entry_0,
-            opt_mask_1,
-            opt_entry_1,
+            opt_skips,
             min_len,
             len: pos,
             accept_bit: 1u64 << (pos - 1),
@@ -106,37 +156,14 @@ impl ShiftOrAutomaton {
     }
 
     #[inline]
-    pub(super) fn step_with_entry(
-        &self,
-        mut state: u64,
-        sym_idx: usize,
-        allow_new_start: bool,
-    ) -> u64 {
+    pub(super) fn step_with_entry(&self, state: u64, sym_idx: usize, allow_new_start: bool) -> u64 {
         let shifted = if allow_new_start {
             (state << 1) & !self.start_entry_mask
         } else {
             (state << 1) | 1
         };
-        state = shifted | self.char_masks[sym_idx];
-        let opt0 = self.opt_mask_0;
-        if opt0 != 0 {
-            let opt1 = self.opt_mask_1;
-            loop {
-                let prev = state;
-                let newly_entered = ((!state) << 1) & self.opt_entry_0;
-                let can_skip = (opt0.wrapping_add(newly_entered) ^ opt0) & opt0;
-                state &= !can_skip;
-                if opt1 != 0 {
-                    let newly_entered_1 = ((!state) << 1) & self.opt_entry_1;
-                    let can_skip_1 = (opt1.wrapping_add(newly_entered_1) ^ opt1) & opt1;
-                    state &= !can_skip_1;
-                }
-                if opt1 == 0 || state == prev {
-                    break;
-                }
-            }
-        }
-        state
+        self.opt_skips
+            .propagate_optional_skips(shifted | self.char_masks[sym_idx])
     }
 
     #[inline]
@@ -201,10 +228,7 @@ impl ShiftOrAutomaton {
 pub(super) struct MultiBranchShiftOr {
     pub(super) char_masks: [u64; Residue::COUNT],
     pub(super) start_entry_mask: u64,
-    pub(super) opt_mask_0: u64,
-    pub(super) opt_entry_0: u64,
-    pub(super) opt_mask_1: u64,
-    pub(super) opt_entry_1: u64,
+    pub(super) opt_skips: OptionalSkipMasks,
     pub(super) accept_mask: u64,
     pub(super) branch_accept_bits: [u64; MAX_PACKED_SHIFT_OR_BRANCHES],
     pub(super) branch_count: u8,
@@ -236,14 +260,11 @@ impl MultiBranchShiftOr {
 
         let mut char_masks = [!0u64; Residue::COUNT];
         let mut start_entry_mask = 0u64;
-        let mut opt_mask_0 = 0u64;
-        let mut opt_entry_0 = 0u64;
-        let mut opt_mask_1 = 0u64;
-        let mut opt_entry_1 = 0u64;
+        let mut opt_skips = OptionalSkipMasks::default();
         let mut accept_mask = 0u64;
         let mut branch_accept_bits = [0u64; MAX_PACKED_SHIFT_OR_BRANCHES];
         let mut all_rigid_no_opt_prefix = true;
-        let mut first_union = [false; Residue::COUNT];
+        let mut first_union = ResidueMask::EMPTY;
 
         let mut offset = 0usize;
         for (idx, a) in automata.iter().enumerate() {
@@ -259,18 +280,15 @@ impl MultiBranchShiftOr {
                 let shifted = (a.char_masks[aa] << offset) & lane_mask;
                 char_masks[aa] = (char_masks[aa] & !lane_mask) | shifted;
                 if (a.char_masks[aa] & a.start_entry_mask) != a.start_entry_mask {
-                    first_union[aa] = true;
+                    first_union.set_code(aa, true);
                 }
             }
             start_entry_mask |= (a.start_entry_mask << offset) & lane_mask;
-            opt_mask_0 |= (a.opt_mask_0 << offset) & lane_mask;
-            opt_entry_0 |= (a.opt_entry_0 << offset) & lane_mask;
-            opt_mask_1 |= (a.opt_mask_1 << offset) & lane_mask;
-            opt_entry_1 |= (a.opt_entry_1 << offset) & lane_mask;
+            opt_skips.merge_shifted(a.opt_skips, offset, lane_mask);
             let acc = a.accept_bit << offset;
             accept_mask |= acc;
             branch_accept_bits[idx] = acc;
-            if a.opt_mask_0 != 0 || a.start_entry_mask != 1 {
+            if !a.opt_skips.is_empty() || a.start_entry_mask != 1 {
                 all_rigid_no_opt_prefix = false;
             }
             offset += a.len;
@@ -281,7 +299,7 @@ impl MultiBranchShiftOr {
             // has cardinality <= 2 (skip rate >= 43%); at 3..=4 distinct codes, >70-83% of
             // 8-residue packed words trigger anyway, causing branch mispredictions vs. the
             // branchless packed-word loop.
-            SmallClassCodes::from_allowed(&first_union).filter(|sc| sc.len <= 2)
+            SmallClassCodes::from_mask(first_union).filter(|sc| sc.len <= 2)
         } else {
             None
         };
@@ -294,10 +312,7 @@ impl MultiBranchShiftOr {
         Some(Self {
             char_masks,
             start_entry_mask,
-            opt_mask_0,
-            opt_entry_0,
-            opt_mask_1,
-            opt_entry_1,
+            opt_skips,
             accept_mask,
             branch_accept_bits,
             branch_count,
@@ -308,28 +323,10 @@ impl MultiBranchShiftOr {
 
     #[inline]
     #[must_use]
-    pub(super) fn step(&self, mut state: u64, sym_idx: usize) -> u64 {
+    pub(super) fn step(&self, state: u64, sym_idx: usize) -> u64 {
         let shifted = (state << 1) & !self.start_entry_mask;
-        state = shifted | self.char_masks[sym_idx];
-        let opt0 = self.opt_mask_0;
-        if opt0 != 0 {
-            let opt1 = self.opt_mask_1;
-            loop {
-                let prev = state;
-                let newly_entered = ((!state) << 1) & self.opt_entry_0;
-                let can_skip = (opt0.wrapping_add(newly_entered) ^ opt0) & opt0;
-                state &= !can_skip;
-                if opt1 != 0 {
-                    let newly_entered_1 = ((!state) << 1) & self.opt_entry_1;
-                    let can_skip_1 = (opt1.wrapping_add(newly_entered_1) ^ opt1) & opt1;
-                    state &= !can_skip_1;
-                }
-                if opt1 == 0 || state == prev {
-                    break;
-                }
-            }
-        }
-        state
+        self.opt_skips
+            .propagate_optional_skips(shifted | self.char_masks[sym_idx])
     }
 
     /// Scans `seq` in a single pass and returns the 0-based ending index of the first match across
@@ -342,7 +339,7 @@ impl MultiBranchShiftOr {
         }
         let mut state = !0u64;
         let accept = self.accept_mask;
-        if self.opt_mask_0 == 0 {
+        if self.opt_skips.is_empty() {
             let masks = &self.char_masks;
             let clear_entry = !self.start_entry_mask;
             let mut base = 0usize;
@@ -395,7 +392,7 @@ impl MultiBranchShiftOr {
         let mut state = !0u64;
         let accept = self.accept_mask;
         let mut fired_accept_bits = 0u64;
-        if self.opt_mask_0 == 0 {
+        if self.opt_skips.is_empty() {
             let masks = &self.char_masks;
             let clear_entry = !self.start_entry_mask;
             let mut base = 0usize;

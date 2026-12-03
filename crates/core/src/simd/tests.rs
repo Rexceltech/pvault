@@ -168,16 +168,13 @@ fn packed_8x_5bit_lane_eq_mask_is_exact_without_cross_lane_borrow() {
 
 #[test]
 fn find_teddy_pair_candidates_matches_scalar_across_all_residues_and_lengths() {
-    let mut lead = [false; Residue::COUNT];
-    let mut trail = [false; Residue::COUNT];
+    use crate::prosite::ResidueMask;
     // Include both low-nibble (< 16) and high-nibble (16..26) residues to verify cross-nibble matching:
-    lead[Residue::C.as_usize()] = true; // < 16
-    lead[Residue::W.as_usize()] = true; // >= 16
-    trail[Residue::H.as_usize()] = true; // < 16
-    trail[Residue::Y.as_usize()] = true; // >= 16
+    let lead = ResidueMask::from_residue(Residue::C) | ResidueMask::from_residue(Residue::W);
+    let trail = ResidueMask::from_residue(Residue::H) | ResidueMask::from_residue(Residue::Y);
 
     for delta in [1u8, 3, 7, 13, 16, 31] {
-        let masks = TeddyAnchorMasks::new(&lead, &trail, delta);
+        let masks = TeddyAnchorMasks::new(lead, trail, delta);
         for len in [0usize, 1, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 97] {
             let mut buf = vec![Residue::A.as_u8(); len];
             assert_eq!(
@@ -212,7 +209,7 @@ fn find_teddy_pair_candidates_matches_scalar_across_all_residues_and_lengths() {
     }
 
     // Also test delta = 0 (single-position anchor where lead == trail):
-    let masks0 = TeddyAnchorMasks::new(&lead, &lead, 0);
+    let masks0 = TeddyAnchorMasks::new(lead, lead, 0);
     for len in [1usize, 16, 32, 65] {
         let mut buf = vec![Residue::A.as_u8(); len];
         for pos in 0..len {

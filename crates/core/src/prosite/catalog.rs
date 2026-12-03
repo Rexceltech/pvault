@@ -548,9 +548,9 @@ pub struct MatchedCatalogMotifDto<S = Construct> {
     pub spans: Vec<Span1<S>>,
 }
 
-struct CompiledCatalogMotif {
-    meta: ResolvedNamedMotif,
-    compiled: PrositePattern,
+pub(super) struct CompiledCatalogMotif {
+    pub(super) meta: ResolvedNamedMotif,
+    pub(super) compiled: PrositePattern,
     high_frequency: bool,
 }
 
@@ -618,71 +618,72 @@ pub fn is_high_frequency_catalog_motif(
         && compiled.min_len() <= 4
 }
 
-static COMPILED_CATALOG_MOTIFS: LazyLock<Vec<CompiledCatalogMotif>> = LazyLock::new(|| {
-    let mut list = Vec::with_capacity(CURATED_MOTIFS.len() + PROSITE_MOTIFS.len());
-    for entry in &CURATED_MOTIFS {
-        let meta = ResolvedNamedMotif {
-            handle_id: entry.id,
-            secondary_id: entry.prosite_accession,
-            name: entry.name,
-            pattern: entry.pattern,
-            category: entry.category,
-            source: MotifCatalogSource::Curated,
-            description: entry.description,
-        };
-        let compiled_res = if entry.category.is_3di() {
-            PrositePattern::compile_3di(entry.pattern)
-        } else {
-            PrositePattern::compile(entry.pattern)
-        };
-        if let Ok(compiled) = compiled_res {
-            let high_frequency = is_high_frequency_catalog_motif(
-                meta.handle_id,
-                meta.secondary_id,
-                meta.category,
-                &compiled,
-            );
-            list.push(CompiledCatalogMotif {
-                meta,
-                compiled,
-                high_frequency,
-            });
+pub(super) static COMPILED_CATALOG_MOTIFS: LazyLock<Vec<CompiledCatalogMotif>> =
+    LazyLock::new(|| {
+        let mut list = Vec::with_capacity(CURATED_MOTIFS.len() + PROSITE_MOTIFS.len());
+        for entry in &CURATED_MOTIFS {
+            let meta = ResolvedNamedMotif {
+                handle_id: entry.id,
+                secondary_id: entry.prosite_accession,
+                name: entry.name,
+                pattern: entry.pattern,
+                category: entry.category,
+                source: MotifCatalogSource::Curated,
+                description: entry.description,
+            };
+            let compiled_res = if entry.category.is_3di() {
+                PrositePattern::compile_3di(entry.pattern)
+            } else {
+                PrositePattern::compile(entry.pattern)
+            };
+            if let Ok(compiled) = compiled_res {
+                let high_frequency = is_high_frequency_catalog_motif(
+                    meta.handle_id,
+                    meta.secondary_id,
+                    meta.category,
+                    &compiled,
+                );
+                list.push(CompiledCatalogMotif {
+                    meta,
+                    compiled,
+                    high_frequency,
+                });
+            }
         }
-    }
 
-    for entry in &PROSITE_MOTIFS {
-        // Skip official PROSITE entries already represented verbatim by a curated alias with the same accession
-        if CURATED_MOTIFS.iter().any(|c| {
-            c.prosite_override_policy() == PrositeOverridePolicy::VerbatimOfficial
-                && c.prosite_accession == Some(entry.accession)
-        }) {
-            continue;
+        for entry in &PROSITE_MOTIFS {
+            // Skip official PROSITE entries already represented verbatim by a curated alias with the same accession
+            if CURATED_MOTIFS.iter().any(|c| {
+                c.prosite_override_policy() == PrositeOverridePolicy::VerbatimOfficial
+                    && c.prosite_accession == Some(entry.accession)
+            }) {
+                continue;
+            }
+            let meta = ResolvedNamedMotif {
+                handle_id: entry.accession,
+                secondary_id: Some(entry.id),
+                name: entry.name,
+                pattern: entry.pattern,
+                category: MotifCategory::PrositeOfficial,
+                source: MotifCatalogSource::Prosite,
+                description: entry.name,
+            };
+            if let Ok(compiled) = PrositePattern::compile(entry.pattern) {
+                let high_frequency = is_high_frequency_catalog_motif(
+                    meta.handle_id,
+                    meta.secondary_id,
+                    meta.category,
+                    &compiled,
+                );
+                list.push(CompiledCatalogMotif {
+                    meta,
+                    compiled,
+                    high_frequency,
+                });
+            }
         }
-        let meta = ResolvedNamedMotif {
-            handle_id: entry.accession,
-            secondary_id: Some(entry.id),
-            name: entry.name,
-            pattern: entry.pattern,
-            category: MotifCategory::PrositeOfficial,
-            source: MotifCatalogSource::Prosite,
-            description: entry.name,
-        };
-        if let Ok(compiled) = PrositePattern::compile(entry.pattern) {
-            let high_frequency = is_high_frequency_catalog_motif(
-                meta.handle_id,
-                meta.secondary_id,
-                meta.category,
-                &compiled,
-            );
-            list.push(CompiledCatalogMotif {
-                meta,
-                compiled,
-                high_frequency,
-            });
-        }
-    }
-    list
-});
+        list
+    });
 
 /// Stack-allocated L1-resident (`3,332 B`, `0` heap allocations) single-pass residue presence and
 /// gapped residue-pair signature over `delta in 0..=31` (`INV-MOTIF-CATALOG-PAIR-SIG-5`).
@@ -856,7 +857,7 @@ fn extract_branch_pair_gate(
         }
     }
     // Every leading prefix bit strictly below the highest `start_entry_mask` bit is optional,
-    // and every bit in `opt_mask_0 | opt_mask_1` is optional. All remaining bits are strictly
+    // and every bit in `opt_skips.all_optional_bits()` is optional. All remaining bits are strictly
     // mandatory, and any contiguous run of non-optional bits has exact fixed pairwise distances.
     let highest_start_bit = if fwd.start_entry_mask == 0 {
         0
@@ -868,7 +869,7 @@ fn extract_branch_pair_gate(
     } else {
         (1u64 << highest_start_bit) - 1
     };
-    let opt_all = prefix_opt | fwd.opt_mask_0 | fwd.opt_mask_1;
+    let opt_all = prefix_opt | fwd.opt_skips.all_optional_bits();
 
     let mut required_single_mask32 = 0u32;
     let mut candidates: Vec<(u16, u8, u8, usize, usize, u32, u32)> = Vec::new();
@@ -1480,589 +1481,6 @@ pub(super) fn scan_sequence_motifs_unindexed_oracle(
     }
     sort_matched_catalog_hits(&mut hits);
     hits
-}
-
-/// Closed stoichiometric coordination class for curated structural metal clusters (`INV-DOMAIN-ADT-NICHE-0`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MetalClusterStoichiometry {
-    /// Mononuclear/cubane 3-protein-ligand cluster (`radical_sam_cxxxcyyc`: `(1, 2)` `Cys`).
-    Mononuclear3 = 1,
-    /// Mononuclear/cubane symmetric 4-ligand cluster (`(2, 2)` non-vicinal `{Cys, His}`).
-    Mononuclear4Symmetric = 2,
-    /// Heterometallic asymmetric 4-ligand cluster (`nifq_mofes`: `(3, 1)` `{Cys, His, Cys}` + `Cys`).
-    Mononuclear4Asymmetric3Plus1 = 3,
-    /// Cross-braced binuclear `2 x Zn2+` cage (`ring_finger_c3hc4`, `phd_zinc_finger`).
-    Binuclear8 = 4,
-}
-
-const _: () = assert!(core::mem::size_of::<Option<MetalClusterStoichiometry>>() == 1);
-
-/// Curated multi-knuckle ($\ge 3$-ligand) structural metal-chelation motif match with grammar-exact
-/// candidate donor sets and 1D-disambiguated N-knuckle and C-knuckle `{Cys, His}` coordinating positions
-/// (`INV-WAVE4-CORE-ANCHOR-UNION-1`, `INV-WAVE4-APO-METAL-CYS-MASK-2`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StructuralMetalMotifSpan {
-    pub motif_id: &'static str,
-    pub stoichiometry: MetalClusterStoichiometry,
-    pub start_pos: u16,
-    pub end_pos: u16,
-    pub n_knuckle_ligands: Vec<u16>,
-    pub c_knuckle_ligands: Vec<u16>,
-    pub n_knuckle_candidates: Vec<u16>,
-    pub c_knuckle_candidates: Vec<u16>,
-}
-
-impl StructuralMetalMotifSpan {
-    /// Returns `true` iff this motif coordinates a cross-braced binuclear `2 x Zn2+` cage (`RING` / `PHD`).
-    #[inline]
-    #[must_use]
-    pub const fn is_binuclear(&self) -> bool {
-        matches!(self.stoichiometry, MetalClusterStoichiometry::Binuclear8)
-    }
-
-    /// Iterates all 1-based `{Cys, His}` 1D-disambiguated coordinating positions across both knuckles.
-    pub fn all_ligands(&self) -> impl Iterator<Item = u16> + '_ {
-        self.n_knuckle_ligands
-            .iter()
-            .copied()
-            .chain(self.c_knuckle_ligands.iter().copied())
-    }
-
-    /// Returns `true` iff `hex = [c1, c2, c3, c4, h5, c6]` (1-based) satisfies the exact
-    /// `phd_zinc_finger` (`C-x(1,2)-C-x(8,21)-C-x(2,4)-C-x(4,5)-H-x(2)-C`) residue-type and spacing grammar.
-    #[must_use]
-    pub fn is_valid_phd_hexad(residues: &[Residue], hex: [u16; 6]) -> bool {
-        let [c1, c2, c3, c4, h5, c6] = hex;
-        if c1 == 0 || usize::from(c6) > residues.len() {
-            return false;
-        }
-        let r = |p: u16| residues[usize::from(p - 1)];
-        r(c1) == Residue::C
-            && r(c2) == Residue::C
-            && r(c3) == Residue::C
-            && r(c4) == Residue::C
-            && r(h5) == Residue::H
-            && r(c6) == Residue::C
-            && (2..=3).contains(&c2.saturating_sub(c1))
-            && (9..=22).contains(&c3.saturating_sub(c2))
-            && (3..=5).contains(&c4.saturating_sub(c3))
-            && (5..=6).contains(&h5.saturating_sub(c4))
-            && c6.saturating_sub(h5) == 3
-    }
-
-    /// Returns `true` iff `tet = [c1, h2, c3, c4]` (1-based) satisfies the exact `nifq_mofes`
-    /// (`C-[DE]-x-[DE]-x-H-x(3,5)-C-x(13,24)-C` with `>= 2` basic `R/K` loop residues) grammar.
-    #[must_use]
-    pub fn is_valid_nifq_tetrad(residues: &[Residue], tet: [u16; 4]) -> bool {
-        let [c1, h2, c3, c4] = tet;
-        if c1 == 0 || usize::from(c4) > residues.len() {
-            return false;
-        }
-        let i0 = usize::from(c1 - 1);
-        let c3_0 = usize::from(c3 - 1);
-        let c4_0 = usize::from(c4 - 1);
-        if i0 + 5 >= residues.len()
-            || residues[i0] != Residue::C
-            || !matches!(residues[i0 + 1], Residue::D | Residue::E)
-            || !matches!(residues[i0 + 3], Residue::D | Residue::E)
-            || residues[i0 + 5] != Residue::H
-            || h2 != c1.saturating_add(5)
-            || !(4..=6).contains(&c3.saturating_sub(h2))
-            || residues[c3_0] != Residue::C
-            || !(14..=25).contains(&c4.saturating_sub(c3))
-            || residues[c4_0] != Residue::C
-        {
-            return false;
-        }
-        residues[(c3_0 + 1)..c4_0]
-            .iter()
-            .filter(|&&res| matches!(res, Residue::R | Residue::K))
-            .count()
-            >= 2
-    }
-}
-
-const MULTI_KNUCKLE_STRUCTURAL_METAL_IDS: [&str; 10] = [
-    "gata_zinc_finger",
-    "zinc_finger_c2h2",
-    "ring_finger_c3hc4",
-    "phd_zinc_finger",
-    "nuclear_receptor_c4",
-    "radical_sam_cxxxcyyc",
-    "fe2s2_ferredoxin",
-    "fe4s4_ferredoxin",
-    "rieske_2fe2s",
-    "rubredoxin_fe_c4",
-];
-
-struct RawMetalCandidateSpan {
-    motif_id: &'static str,
-    stoichiometry: MetalClusterStoichiometry,
-    start_pos: u16,
-    end_pos: u16,
-    n_cands: Vec<u16>,
-    c_cands: Vec<u16>,
-}
-
-fn collect_masked_positions_filtered<F>(
-    residues: &[Residue],
-    mask: &[bool],
-    start_1based: u16,
-    end_1based: u16,
-    keep: F,
-) -> Vec<u16>
-where
-    F: Fn(Residue) -> bool,
-{
-    if start_1based == 0 || end_1based < start_1based {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(6);
-    for pos in start_1based..=end_1based {
-        let idx = usize::from(pos - 1);
-        if mask.get(idx).copied().unwrap_or(false) && residues.get(idx).copied().is_some_and(&keep)
-        {
-            out.push(pos);
-        }
-    }
-    out
-}
-
-struct MetalSpanScratch<'a> {
-    residues: &'a [Residue],
-    n_mask_buf: &'a mut [bool],
-    c_mask_buf: &'a mut [bool],
-}
-
-impl MetalSpanScratch<'_> {
-    fn probe_variable_knuckle_tokens(
-        &mut self,
-        compiled: &PrositePattern,
-        s: u16,
-        e: u16,
-        n_tokens: core::ops::Range<usize>,
-        c_tokens: core::ops::Range<usize>,
-    ) {
-        let s0 = usize::from(s - 1);
-        let e0 = usize::from(e);
-        self.n_mask_buf[s0..e0].fill(false);
-        self.c_mask_buf[s0..e0].fill(false);
-        for s_cand in s..=s.saturating_add(6).min(e) {
-            let _ = compiled.mark_exact_token_range_match_positions(
-                self.residues,
-                s_cand,
-                e,
-                n_tokens.clone(),
-                self.n_mask_buf,
-            );
-            let _ = compiled.mark_exact_token_range_match_positions(
-                self.residues,
-                s_cand,
-                e,
-                c_tokens.clone(),
-                self.c_mask_buf,
-            );
-        }
-    }
-}
-
-#[derive(Copy, Clone)]
-enum KnuckleCLigandFilter {
-    CysOnly,
-    HisOnly,
-    CysOrHis,
-}
-
-impl KnuckleCLigandFilter {
-    #[inline]
-    const fn matches(self, r: Residue) -> bool {
-        match self {
-            Self::CysOnly => matches!(r, Residue::C),
-            Self::HisOnly => matches!(r, Residue::H),
-            Self::CysOrHis => matches!(r, Residue::C | Residue::H),
-        }
-    }
-}
-
-fn extract_variable_knuckle_metal_candidates(
-    id: &'static str,
-    compiled: &PrositePattern,
-    s: u16,
-    e: u16,
-    scratch: &mut MetalSpanScratch<'_>,
-) -> Option<(MetalClusterStoichiometry, Vec<u16>, Vec<u16>)> {
-    let (stoich, n_tokens, c_tokens, c_filter) = match id {
-        "gata_zinc_finger" => (
-            MetalClusterStoichiometry::Mononuclear4Symmetric,
-            0..3,
-            4..7,
-            KnuckleCLigandFilter::CysOnly,
-        ),
-        "zinc_finger_c2h2" => (
-            MetalClusterStoichiometry::Mononuclear4Symmetric,
-            0..3,
-            6..9,
-            KnuckleCLigandFilter::HisOnly,
-        ),
-        "phd_zinc_finger" => (
-            MetalClusterStoichiometry::Binuclear8,
-            0..3,
-            4..11,
-            KnuckleCLigandFilter::CysOrHis,
-        ),
-        _ => return None,
-    };
-    scratch.probe_variable_knuckle_tokens(compiled, s, e, n_tokens, c_tokens);
-    let n_cands =
-        collect_masked_positions_filtered(scratch.residues, scratch.n_mask_buf, s, e, |r| {
-            r == Residue::C
-        });
-    let c_cands =
-        collect_masked_positions_filtered(scratch.residues, scratch.c_mask_buf, s, e, |r| {
-            c_filter.matches(r)
-        });
-    Some((stoich, n_cands, c_cands))
-}
-
-fn extract_per_span_metal_candidates(
-    id: &'static str,
-    compiled: &PrositePattern,
-    s: u16,
-    e: u16,
-    scratch: &mut MetalSpanScratch<'_>,
-) -> Option<RawMetalCandidateSpan> {
-    let (stoichiometry, n_cands, c_cands) = match id {
-        "radical_sam_cxxxcyyc" => (
-            MetalClusterStoichiometry::Mononuclear3,
-            vec![s],
-            vec![s.saturating_add(4), e],
-        ),
-        "fe2s2_ferredoxin" => (
-            MetalClusterStoichiometry::Mononuclear3,
-            vec![s],
-            vec![s.saturating_add(5), e],
-        ),
-        "fe4s4_ferredoxin" => (
-            MetalClusterStoichiometry::Mononuclear4Symmetric,
-            vec![s, s.saturating_add(3)],
-            vec![s.saturating_add(6), s.saturating_add(10)],
-        ),
-        "rieske_2fe2s" => (
-            MetalClusterStoichiometry::Mononuclear4Symmetric,
-            vec![s, s.saturating_add(2)],
-            vec![e.saturating_sub(3), e],
-        ),
-        "nuclear_receptor_c4" | "rubredoxin_fe_c4" => (
-            MetalClusterStoichiometry::Mononuclear4Symmetric,
-            vec![s, s.saturating_add(3)],
-            vec![e.saturating_sub(3), e],
-        ),
-        "ring_finger_c3hc4" => (
-            MetalClusterStoichiometry::Binuclear8,
-            vec![s, s.saturating_add(2)],
-            vec![s.saturating_add(5), s.saturating_add(8)],
-        ),
-        _ => extract_variable_knuckle_metal_candidates(id, compiled, s, e, scratch)?,
-    };
-    if n_cands.is_empty() || c_cands.is_empty() {
-        return None;
-    }
-    Some(RawMetalCandidateSpan {
-        motif_id: id,
-        stoichiometry,
-        start_pos: s,
-        end_pos: e,
-        n_cands,
-        c_cands,
-    })
-}
-
-fn sorted_slices_intersect(a: &[u16], b: &[u16]) -> bool {
-    a.iter().any(|x| b.binary_search(x).is_ok())
-}
-
-fn merge_sorted_unique(dst: &mut Vec<u16>, src: &[u16]) {
-    dst.extend_from_slice(src);
-    dst.sort_unstable();
-    dst.dedup();
-}
-
-fn merge_same_side_overlapping_metal_spans(
-    raw: Vec<RawMetalCandidateSpan>,
-) -> Vec<RawMetalCandidateSpan> {
-    let mut merged: Vec<RawMetalCandidateSpan> = Vec::with_capacity(raw.len());
-    for cand in raw {
-        if let Some(existing) = merged.iter_mut().find(|m| {
-            m.motif_id == cand.motif_id
-                && (sorted_slices_intersect(&m.n_cands, &cand.n_cands)
-                    || sorted_slices_intersect(&m.c_cands, &cand.c_cands))
-        }) {
-            existing.start_pos = existing.start_pos.min(cand.start_pos);
-            existing.end_pos = existing.end_pos.max(cand.end_pos);
-            merge_sorted_unique(&mut existing.n_cands, &cand.n_cands);
-            merge_sorted_unique(&mut existing.c_cands, &cand.c_cands);
-        } else {
-            merged.push(cand);
-        }
-    }
-    merged
-}
-
-fn pick_canonical_non_vicinal_pair(
-    cands: &[u16],
-    min_pos: u16,
-    preferred_gap: u16,
-) -> Option<[u16; 2]> {
-    let mut best: Option<(u16, [u16; 2])> = None;
-    for (i, &a) in cands.iter().enumerate() {
-        if a < min_pos {
-            continue;
-        }
-        for &b in &cands[(i + 1)..] {
-            if b.saturating_sub(a) < 2 {
-                continue;
-            }
-            let gap_err = b.saturating_sub(a).abs_diff(preferred_gap);
-            match best {
-                None => best = Some((gap_err, [a, b])),
-                Some((best_err, _)) if gap_err < best_err => best = Some((gap_err, [a, b])),
-                _ => {}
-            }
-        }
-    }
-    best.map(|(_, pair)| pair)
-}
-
-fn disambiguate_1d_metal_span(
-    residues: &[Residue],
-    raw: RawMetalCandidateSpan,
-) -> Option<StructuralMetalMotifSpan> {
-    let (n_knuckle_ligands, c_knuckle_ligands) = match raw.stoichiometry {
-        MetalClusterStoichiometry::Mononuclear3 => {
-            if raw.n_cands.len() != 1 || raw.c_cands.len() < 2 {
-                return None;
-            }
-            let c_pair =
-                pick_canonical_non_vicinal_pair(&raw.c_cands, raw.n_cands[0].saturating_add(2), 3)?;
-            (vec![raw.n_cands[0]], c_pair.to_vec())
-        }
-        MetalClusterStoichiometry::Mononuclear4Symmetric => {
-            let c_pref_gap = if raw.motif_id == "zinc_finger_c2h2" {
-                4
-            } else {
-                3
-            };
-            let n_pair = pick_canonical_non_vicinal_pair(&raw.n_cands, 1, 3)?;
-            let c_pair = pick_canonical_non_vicinal_pair(
-                &raw.c_cands,
-                n_pair[1].saturating_add(2),
-                c_pref_gap,
-            )?;
-            (n_pair.to_vec(), c_pair.to_vec())
-        }
-        MetalClusterStoichiometry::Mononuclear4Asymmetric3Plus1 => {
-            if raw.n_cands.len() < 3 || raw.c_cands.is_empty() {
-                return None;
-            }
-            let c1 = raw.n_cands[0];
-            let h2 = raw.n_cands[1];
-            let mut chosen: Option<([u16; 3], u16)> = None;
-            'nifq_search: for &c3 in &raw.n_cands[2..] {
-                for &c4 in &raw.c_cands {
-                    if StructuralMetalMotifSpan::is_valid_nifq_tetrad(residues, [c1, h2, c3, c4]) {
-                        chosen = Some(([c1, h2, c3], c4));
-                        break 'nifq_search;
-                    }
-                }
-            }
-            let (n3, c4) = chosen?;
-            (n3.to_vec(), vec![c4])
-        }
-        MetalClusterStoichiometry::Binuclear8 => {
-            if raw.motif_id == "ring_finger_c3hc4" {
-                let n_pair = pick_canonical_non_vicinal_pair(&raw.n_cands, 1, 2)?;
-                let c_pair =
-                    pick_canonical_non_vicinal_pair(&raw.c_cands, n_pair[1].saturating_add(2), 3)?;
-                (n_pair.to_vec(), c_pair.to_vec())
-            } else {
-                let mut best_hex: Option<(u16, [u16; 6])> = None;
-                for (i1, &c1) in raw.n_cands.iter().enumerate() {
-                    for &c2 in &raw.n_cands[(i1 + 1)..] {
-                        for (i3, &c3) in raw.c_cands.iter().enumerate() {
-                            for (i4, &c4) in raw.c_cands[(i3 + 1)..].iter().enumerate() {
-                                for (i5, &h5) in raw.c_cands[(i3 + 1 + i4 + 1)..].iter().enumerate()
-                                {
-                                    for &c6 in &raw.c_cands[(i3 + 1 + i4 + 1 + i5 + 1)..] {
-                                        let hex = [c1, c2, c3, c4, h5, c6];
-                                        if !StructuralMetalMotifSpan::is_valid_phd_hexad(
-                                            residues, hex,
-                                        ) {
-                                            continue;
-                                        }
-                                        let gap_err = c2
-                                            .saturating_sub(c1)
-                                            .abs_diff(3)
-                                            .saturating_add(c4.saturating_sub(c3).abs_diff(3));
-                                        if best_hex.is_none_or(|(be, _)| gap_err < be) {
-                                            best_hex = Some((gap_err, hex));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let (_, [c1, c2, c3, c4, h5, c6]) = best_hex?;
-                (vec![c1, c2], vec![c3, c4, h5, c6])
-            }
-        }
-    };
-    Some(StructuralMetalMotifSpan {
-        motif_id: raw.motif_id,
-        stoichiometry: raw.stoichiometry,
-        start_pos: raw.start_pos,
-        end_pos: raw.end_pos,
-        n_knuckle_ligands,
-        c_knuckle_ligands,
-        n_knuckle_candidates: raw.n_cands,
-        c_knuckle_candidates: raw.c_cands,
-    })
-}
-
-/// Scans `residues` against all 11 curated structural metal-coordination motifs (`K = 3` for
-/// Radical-SAM `CxxxCxxC`, `K = 4` for mononuclear/cubane/NifQ cages, and binuclear `RING`/`PHD`),
-/// extracting grammar-exact donor positions per span *before* merging overlapping same-side knuckles
-/// and applying deterministic non-vicinal 1D canonical disambiguation.
-#[must_use]
-pub fn extract_curated_structural_metal_clusters(
-    residues: &[Residue],
-) -> Vec<StructuralMetalMotifSpan> {
-    if residues.len() < 8 {
-        return Vec::new();
-    }
-    let comp = AaComposition::from_residues(residues);
-    let counts = comp.canonical_counts();
-    let cys = counts[Residue::C.as_usize()];
-    let his = counts[Residue::H.as_usize()];
-    if cys < 2 || cys.saturating_add(his) < 3 {
-        return Vec::new();
-    }
-
-    let mut raw_spans = Vec::new();
-    let mut n_mask_buf = vec![false; residues.len()];
-    let mut c_mask_buf = vec![false; residues.len()];
-    let mut scratch = MetalSpanScratch {
-        residues,
-        n_mask_buf: &mut n_mask_buf,
-        c_mask_buf: &mut c_mask_buf,
-    };
-
-    for item in COMPILED_CATALOG_MOTIFS.iter().take(CURATED_MOTIFS.len()) {
-        let id = item.meta.handle_id;
-        if !MULTI_KNUCKLE_STRUCTURAL_METAL_IDS.contains(&id) {
-            continue;
-        }
-        if residues.len() < item.compiled.min_len()
-            || !item.compiled.composition_bounds().is_satisfied_by(&comp)
-        {
-            continue;
-        }
-        for span in item.compiled.find_all_distinct_spans(residues) {
-            if let Some(cand) = extract_per_span_metal_candidates(
-                id,
-                &item.compiled,
-                span.start_pos.get(),
-                span.end_pos.get(),
-                &mut scratch,
-            ) {
-                raw_spans.push(cand);
-            }
-        }
-    }
-    if cys >= 3 && his >= 1 {
-        append_nifq_mofes_raw_candidates(residues, &mut raw_spans);
-    }
-
-    merge_same_side_overlapping_metal_spans(raw_spans)
-        .into_iter()
-        .filter_map(|raw| disambiguate_1d_metal_span(residues, raw))
-        .collect()
-}
-
-/// Detects the canonical `PF08892` `NifQ` `[Mo-3Fe-4S]` cluster-binding motif
-/// (`C-[DE]-x-[DE]-x-H-x(3,5)-C-x(13,24)-C` with $\ge 2$ molybdate-coordinating basic `R/K`
-/// residues in the C-terminal loop; Hernandez et al., *PNAS* 2008) without altering the
-/// fixed 89-entry `CURATED_MOTIFS` table (`INV-NAMED-MOTIF-CATALOG`).
-fn append_nifq_mofes_raw_candidates(residues: &[Residue], out: &mut Vec<RawMetalCandidateSpan>) {
-    let n = residues.len();
-    if n < 24 {
-        return;
-    }
-    for i in 0..n.saturating_sub(23) {
-        if residues[i] != Residue::C
-            || !matches!(residues[i + 1], Residue::D | Residue::E)
-            || !matches!(residues[i + 3], Residue::D | Residue::E)
-            || residues[i + 5] != Residue::H
-        {
-            continue;
-        }
-        let (Ok(s_1b), Ok(h_1b)) = (u16::try_from(i + 1), u16::try_from(i + 6)) else {
-            continue;
-        };
-        let mut c2_cands = Vec::new();
-        let mut c3_cands = Vec::new();
-        let mut max_end = s_1b;
-        let c2_hi = (i + 11).min(n.saturating_sub(15));
-        for c2 in (i + 9)..=c2_hi {
-            if residues[c2] != Residue::C {
-                continue;
-            }
-            let Ok(c2_1b) = u16::try_from(c2 + 1) else {
-                continue;
-            };
-            let c3_lo = c2 + 14;
-            let c3_hi = (c2 + 25).min(n - 1);
-            if c3_lo > c3_hi {
-                continue;
-            }
-            let mut any_c3 = false;
-            for c3 in c3_lo..=c3_hi {
-                let Ok(c3_1b) = u16::try_from(c3 + 1) else {
-                    continue;
-                };
-                if StructuralMetalMotifSpan::is_valid_nifq_tetrad(
-                    residues,
-                    [s_1b, h_1b, c2_1b, c3_1b],
-                ) {
-                    any_c3 = true;
-                    max_end = max_end.max(c3_1b);
-                    if !c3_cands.contains(&c3_1b) {
-                        c3_cands.push(c3_1b);
-                    }
-                }
-            }
-            if any_c3 {
-                c2_cands.push(c2_1b);
-            }
-        }
-        if !c2_cands.is_empty() && !c3_cands.is_empty() {
-            c3_cands.sort_unstable();
-            let mut n_cands = Vec::with_capacity(2 + c2_cands.len());
-            n_cands.push(s_1b);
-            n_cands.push(h_1b);
-            n_cands.extend_from_slice(&c2_cands);
-            out.push(RawMetalCandidateSpan {
-                motif_id: "nifq_mofes",
-                stoichiometry: MetalClusterStoichiometry::Mononuclear4Asymmetric3Plus1,
-                start_pos: s_1b,
-                end_pos: max_end,
-                n_cands,
-                c_cands: c3_cands,
-            });
-        }
-    }
 }
 
 /// Closed typed registry of curated construct-engineering liability and internal protease motifs,
