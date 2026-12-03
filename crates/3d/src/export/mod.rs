@@ -11,7 +11,11 @@ mod tests;
 pub use crate::pdb_residues::{
     decode_hybrid36_i32, encode_hybrid36_i32_4, encode_hybrid36_u32_5, residue_to_three_letter,
 };
-pub use mmcif_writer::{format_mmcif_template, format_multichain_mmcif_template};
+pub use mmcif_writer::{
+    DEFAULT_MMCIF_REVISION_DATE, MmcifTemplateMetadata, format_mmcif_template,
+    format_mmcif_template_with_metadata, format_multichain_mmcif_template,
+    format_multichain_mmcif_template_with_metadata,
+};
 pub use pdb_writer::format_pdb_with_provenance;
 
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};

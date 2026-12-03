@@ -1,16 +1,19 @@
 use super::{
-    ExportAtomScope, ExportBFactorMode, ExportFormat, ExportProvenanceInfo, ExportSequenceMode,
-    ExportTempFactorTrack, MmcifChainSliceSpec, PdbExportSpec, StructureExportSpec,
-    decode_hybrid36_i32, encode_hybrid36_i32_4, encode_hybrid36_u32_5,
-    format_multichain_mmcif_template, format_pdb_with_provenance, format_structure_export,
+    DEFAULT_MMCIF_REVISION_DATE, ExportAtomScope, ExportBFactorMode, ExportFormat,
+    ExportProvenanceInfo, ExportSequenceMode, ExportTempFactorTrack, MmcifChainSliceSpec,
+    MmcifTemplateExportSpec, MmcifTemplateMetadata, PdbExportSpec, StructureExportSpec,
+    decode_hybrid36_i32, encode_hybrid36_i32_4, encode_hybrid36_u32_5, format_mmcif_template,
+    format_mmcif_template_with_metadata, format_multichain_mmcif_template,
+    format_multichain_mmcif_template_with_metadata, format_pdb_with_provenance,
+    format_structure_export,
 };
 use crate::nerf::{AnchoredTorsionFrame, ChiMask, QuantizedAngle, synthesize_ideal_backbone};
-use crate::pdb_ingest::parse_pdb_bytes;
+use crate::pdb_ingest::{parse_mmcif_bytes, parse_pdb_bytes};
 use crate::sidechain::{
     ca_placed_heavy_atom, dunbrack_modal_chis, reconstruct_residue_heavy_atoms,
     reconstruct_residue_heavy_backbone,
 };
-use pvault_core::types::Residue;
+use pvault_core::types::{ExperimentalResolution, Residue};
 
 fn sample_frame(seq: &[Residue]) -> AnchoredTorsionFrame {
     let angles: Vec<(f32, f32, f32)> = vec![(-1.05, -0.78, std::f32::consts::PI); seq.len()];
@@ -61,7 +64,7 @@ fn format_multichain_mmcif_emits_distinct_chains_and_continuous_serials() {
     .expect("multichain mmCIF formatting succeeds");
 
     assert!(cif.contains("data_1abc\n"));
-    assert!(cif.contains("1 1 MET\n1 2 ALA\n1 3 GLY\n2 1 VAL\n2 2 LEU\n"));
+    assert!(cif.contains("1 1 MET n\n1 2 ALA n\n1 3 GLY n\n2 1 VAL n\n2 2 LEU n\n"));
     assert!(cif.contains("ATOM 1 N N . MET A 1 1 ?"));
     assert!(cif.contains("95.00 1 MET A N 1"));
     assert!(cif.contains("84.00 2 ALA A N 1"));
@@ -104,14 +107,19 @@ fn format_multichain_mmcif_preserves_full_polymer_seq_and_coalesces_active_range
     )
     .expect("full-polymer active-range mmCIF formatting succeeds");
 
-    let poly_rows: Vec<&str> = cif.lines().filter(|l| l.starts_with("1 ")).collect();
+    let poly_rows: Vec<&str> = cif
+        .lines()
+        .skip_while(|l| *l != "_entity_poly_seq.hetero")
+        .skip(1)
+        .take_while(|l| *l != "#")
+        .collect();
     assert_eq!(
         poly_rows.len(),
         200,
         "_entity_poly_seq must emit all 200 polymer residues"
     );
-    assert!(poly_rows[0].starts_with("1 1 "));
-    assert!(poly_rows[199].starts_with("1 200 "));
+    assert!(poly_rows[0].starts_with("1 1 ") && poly_rows[0].ends_with(" n"));
+    assert!(poly_rows[199].starts_with("1 200 ") && poly_rows[199].ends_with(" n"));
 
     let mut ca_label_seqs = Vec::new();
     let mut ca_auth_seqs = Vec::new();
@@ -966,4 +974,512 @@ fn export_filters_default_unmodeled_chi_sentinel_to_dunbrack_modal_rotamers() {
         prov_atoms, modal_atoms,
         "format_pdb_with_provenance must match Dunbrack modal fallback for DEFAULT_UNMODELED_CHI_Q"
     );
+}
+
+/// Minimal STAR / `PDBx` mmCIF tokenizer simulating `Bio.PDB.MMCIF2Dict` (scalars, `loop_` tables,
+/// single-quoted strings, and `;...;` multiline text fields) for `AlphaFold2` `mmcif_parsing.py`
+/// compliance verification.
+fn parse_mmcif_dict_for_test(cif: &str) -> std::collections::HashMap<String, Vec<String>> {
+    use std::collections::HashMap;
+
+    let mut tokens: Vec<String> = Vec::new();
+    let lines: Vec<&str> = cif.lines().collect();
+    let mut line_idx = 0usize;
+    while line_idx < lines.len() {
+        let line = lines[line_idx];
+        if let Some(rest) = line.strip_prefix(';') {
+            let mut block = String::from(rest);
+            line_idx += 1;
+            while line_idx < lines.len() {
+                if lines[line_idx].starts_with(';') {
+                    break;
+                }
+                block.push('\n');
+                block.push_str(lines[line_idx]);
+                line_idx += 1;
+            }
+            tokens.push(block);
+            line_idx += 1;
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] == b'#' {
+                break;
+            }
+            if bytes[i] == b'\'' || bytes[i] == b'"' {
+                let quote = bytes[i];
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                tokens.push(line[start..i].to_owned());
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                tokens.push(line[start..i].to_owned());
+            }
+        }
+        line_idx += 1;
+    }
+
+    let mut dict: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pos = 0usize;
+    while pos < tokens.len() {
+        let tok = &tokens[pos];
+        if tok.starts_with("data_") {
+            pos += 1;
+        } else if tok == "loop_" {
+            pos += 1;
+            let mut cols = Vec::new();
+            while pos < tokens.len() && tokens[pos].starts_with('_') {
+                cols.push(tokens[pos].clone());
+                dict.entry(tokens[pos].clone()).or_default();
+                pos += 1;
+            }
+            assert!(!cols.is_empty(), "empty loop_ header in mmCIF");
+            let mut row_count = 0usize;
+            while pos < tokens.len()
+                && tokens[pos] != "loop_"
+                && !tokens[pos].starts_with('_')
+                && !tokens[pos].starts_with("data_")
+            {
+                for col in &cols {
+                    assert!(pos < tokens.len(), "truncated loop_ row for {col}");
+                    dict.entry(col.clone())
+                        .or_default()
+                        .push(tokens[pos].clone());
+                    pos += 1;
+                }
+                row_count += 1;
+            }
+            assert!(row_count > 0, "empty loop_ body for {cols:?}");
+        } else if tok.starts_with('_') {
+            let key = tok.clone();
+            assert!(pos + 1 < tokens.len(), "missing value for scalar tag {key}");
+            dict.entry(key).or_default().push(tokens[pos + 1].clone());
+            pos += 2;
+        } else {
+            panic!("unexpected stray mmCIF token: {tok}");
+        }
+    }
+    dict
+}
+
+fn verify_af2_header_and_chem_comp<'a>(
+    dict: &'a std::collections::HashMap<String, Vec<String>>,
+    expected_date: &str,
+    expected_resolution: Option<&str>,
+) -> std::collections::HashMap<&'a str, &'a str> {
+    assert_eq!(
+        dict.get("_pdbx_audit_revision_history.ordinal"),
+        Some(&vec!["1".to_owned()])
+    );
+    let rev_dates = dict
+        .get("_pdbx_audit_revision_history.revision_date")
+        .expect("_pdbx_audit_revision_history.revision_date required by AF2");
+    assert_eq!(rev_dates, &vec![expected_date.to_owned()]);
+    let res_vals = dict
+        .get("_refine.ls_d_res_high")
+        .expect("_refine.ls_d_res_high required");
+    assert_eq!(
+        res_vals,
+        &vec![expected_resolution.unwrap_or("?").to_owned()]
+    );
+
+    let cc_ids = dict.get("_chem_comp.id").expect("_chem_comp.id required");
+    let cc_types = dict
+        .get("_chem_comp.type")
+        .expect("_chem_comp.type required");
+    assert_eq!(cc_ids.len(), cc_types.len());
+    let mut chem_comps = std::collections::HashMap::new();
+    for (id, ty) in cc_ids.iter().zip(cc_types.iter()) {
+        assert!(
+            chem_comps.insert(id.as_str(), ty.as_str()).is_none(),
+            "duplicate _chem_comp.id '{id}'"
+        );
+        let expected_ty = if id == "GLY" {
+            "peptide linking"
+        } else {
+            "L-peptide linking"
+        };
+        assert_eq!(ty, expected_ty);
+    }
+    chem_comps
+}
+
+struct Af2EntityMaps<'a> {
+    asym_to_entity: std::collections::HashMap<&'a str, &'a str>,
+    poly_lookup: std::collections::HashMap<(&'a str, &'a str), &'a str>,
+}
+
+fn verify_af2_entities_and_poly_seq<'a>(
+    dict: &'a std::collections::HashMap<String, Vec<String>>,
+    chem_comps: &std::collections::HashMap<&str, &str>,
+    expected_chains: &[(&str, &str)],
+) -> Af2EntityMaps<'a> {
+    let entity_ids = dict.get("_entity.id").expect("_entity.id required");
+    let entity_types = dict.get("_entity.type").expect("_entity.type required");
+    assert_eq!(entity_ids.len(), expected_chains.len());
+    assert!(entity_types.iter().all(|t| t == "polymer"));
+
+    let ep_eids = dict
+        .get("_entity_poly.entity_id")
+        .expect("_entity_poly.entity_id");
+    let ep_types = dict.get("_entity_poly.type").expect("_entity_poly.type");
+    let ep_strands = dict
+        .get("_entity_poly.pdbx_strand_id")
+        .expect("_entity_poly.pdbx_strand_id");
+    let ep_seqs = dict
+        .get("_entity_poly.pdbx_seq_one_letter_code_can")
+        .expect("_entity_poly.pdbx_seq_one_letter_code_can");
+    assert_eq!(ep_eids.len(), expected_chains.len());
+    for (idx, &(exp_cid, exp_seq)) in expected_chains.iter().enumerate() {
+        assert_eq!(ep_eids[idx], (idx + 1).to_string());
+        assert_eq!(ep_types[idx], "polypeptide(L)");
+        assert_eq!(ep_strands[idx], exp_cid);
+        let unwrapped: String = ep_seqs[idx].chars().filter(|&c| c != '\n').collect();
+        assert_eq!(unwrapped, exp_seq);
+    }
+
+    let asym_ids = dict.get("_struct_asym.id").expect("_struct_asym.id");
+    let asym_eids = dict
+        .get("_struct_asym.entity_id")
+        .expect("_struct_asym.entity_id");
+    assert_eq!(asym_ids.len(), expected_chains.len());
+    let mut asym_to_entity = std::collections::HashMap::new();
+    for (idx, &(exp_cid, _)) in expected_chains.iter().enumerate() {
+        assert_eq!(asym_ids[idx], exp_cid);
+        assert_eq!(asym_eids[idx], (idx + 1).to_string());
+        assert!(
+            asym_to_entity
+                .insert(asym_ids[idx].as_str(), asym_eids[idx].as_str())
+                .is_none()
+        );
+    }
+
+    let eps_eids = dict
+        .get("_entity_poly_seq.entity_id")
+        .expect("_entity_poly_seq.entity_id");
+    let eps_nums = dict
+        .get("_entity_poly_seq.num")
+        .expect("_entity_poly_seq.num");
+    let eps_mons = dict
+        .get("_entity_poly_seq.mon_id")
+        .expect("_entity_poly_seq.mon_id");
+    let eps_hets = dict
+        .get("_entity_poly_seq.hetero")
+        .expect("_entity_poly_seq.hetero");
+    assert!(eps_hets.iter().all(|h| h == "n"));
+
+    let mut poly_lookup = std::collections::HashMap::new();
+    let mut seen_mons = std::collections::HashSet::new();
+    for i in 0..eps_eids.len() {
+        let mon = eps_mons[i].as_str();
+        let cc_type = chem_comps
+            .get(mon)
+            .unwrap_or_else(|| panic!("AF2 KeyError: mon_id '{mon}' missing from _chem_comp"));
+        assert!(cc_type.contains("peptide"));
+        seen_mons.insert(mon);
+        poly_lookup.insert((eps_eids[i].as_str(), eps_nums[i].as_str()), mon);
+    }
+    assert_eq!(seen_mons.len(), chem_comps.len());
+    Af2EntityMaps {
+        asym_to_entity,
+        poly_lookup,
+    }
+}
+
+/// Validates every invariant required by `AlphaFold2` / `ColabFold`
+/// `alphafold/data/mmcif_parsing.py` (`_get_header`, `_get_protein_chains`, `_struct_asym`,
+/// `_entity`, `_entity_poly`, `_entity_poly_seq`, and `_atom_site` bijection).
+fn assert_af2_mmcif_parsing_compliance(
+    cif: &str,
+    expected_date: &str,
+    expected_resolution: Option<&str>,
+    expected_chains: &[(&str, &str)],
+) {
+    let dict = parse_mmcif_dict_for_test(cif);
+    let chem_comps = verify_af2_header_and_chem_comp(&dict, expected_date, expected_resolution);
+    let maps = verify_af2_entities_and_poly_seq(&dict, &chem_comps, expected_chains);
+    let asym_to_entity = maps.asym_to_entity;
+    let poly_lookup = maps.poly_lookup;
+
+    let atom_label_asym = dict
+        .get("_atom_site.label_asym_id")
+        .expect("_atom_site.label_asym_id");
+    let atom_auth_asym = dict
+        .get("_atom_site.auth_asym_id")
+        .expect("_atom_site.auth_asym_id");
+    let atom_entity = dict
+        .get("_atom_site.label_entity_id")
+        .expect("_atom_site.label_entity_id");
+    let atom_label_seq = dict
+        .get("_atom_site.label_seq_id")
+        .expect("_atom_site.label_seq_id");
+    let atom_label_comp = dict
+        .get("_atom_site.label_comp_id")
+        .expect("_atom_site.label_comp_id");
+    let atom_auth_comp = dict
+        .get("_atom_site.auth_comp_id")
+        .expect("_atom_site.auth_comp_id");
+    let atom_ins = dict
+        .get("_atom_site.pdbx_PDB_ins_code")
+        .expect("_atom_site.pdbx_PDB_ins_code");
+    let atom_model = dict
+        .get("_atom_site.pdbx_PDB_model_num")
+        .expect("_atom_site.pdbx_PDB_model_num");
+    assert!(!atom_label_asym.is_empty());
+    for i in 0..atom_label_asym.len() {
+        assert_eq!(atom_label_asym[i], atom_auth_asym[i]);
+        assert_eq!(
+            asym_to_entity.get(atom_label_asym[i].as_str()).copied(),
+            Some(atom_entity[i].as_str())
+        );
+        assert_eq!(
+            poly_lookup
+                .get(&(atom_entity[i].as_str(), atom_label_seq[i].as_str()))
+                .copied(),
+            Some(atom_label_comp[i].as_str())
+        );
+        assert_eq!(atom_label_comp[i], atom_auth_comp[i]);
+        assert_eq!(atom_ins[i], "?");
+        assert_eq!(atom_model[i], "1");
+    }
+}
+
+#[test]
+fn af2_mmcif_compliance_single_chain_resolution_and_long_wrap() {
+    let seq_single = [Residue::M, Residue::Q, Residue::I, Residue::F, Residue::V];
+    let frame_single = sample_frame(&seq_single);
+    let cif_res = format_mmcif_template_with_metadata(
+        &MmcifTemplateExportSpec {
+            template_id: "1ubq",
+            chain_id: "A",
+            accession: "1UBQ_A",
+            description: "Ubiquitin 'crystal' structure\nline2",
+            residues: &seq_single,
+            frame: &frame_single,
+            span_start_1based: 1,
+            temp_factors: ExportTempFactorTrack::Unannotated,
+        },
+        MmcifTemplateMetadata {
+            resolution: ExperimentalResolution::from_hundredths(180),
+            revision_date: Some("2024-02-29"),
+        },
+    )
+    .expect("single-chain AF2 mmCIF");
+    assert_af2_mmcif_parsing_compliance(&cif_res, "2024-02-29", Some("1.80"), &[("A", "MQIFV")]);
+
+    let parsed_single = parse_mmcif_bytes(cif_res.as_bytes(), Some("1ubq.cif"))
+        .expect("pvault parse_mmcif_bytes roundtrip");
+    assert_eq!(parsed_single.len(), 1);
+    assert_eq!(
+        parsed_single[0].resolution,
+        ExperimentalResolution::from_hundredths(180)
+    );
+    assert_eq!(parsed_single[0].models[0].residues, seq_single);
+
+    // Long chain (> 80 aa -> 165 aa) exercises 80-col `;...;` multiline wrapping + round-trip
+    let long_seq: Vec<Residue> = (0..165).map(|i| Residue::ALL[i % 20]).collect();
+    let long_expected_1letter: String = long_seq.iter().map(|r| r.to_char()).collect();
+    let long_frame = sample_frame(&long_seq);
+    let cif_long = format_mmcif_template(&MmcifTemplateExportSpec {
+        template_id: "3lng",
+        chain_id: "A",
+        accession: "3LNG_A",
+        description: "Long chain multiline wrap test",
+        residues: &long_seq,
+        frame: &long_frame,
+        span_start_1based: 1,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+    })
+    .expect("long chain mmCIF");
+    assert!(
+        cif_long.contains("\n;"),
+        ">80 aa sequence must wrap in STAR ;...; multiline block"
+    );
+    assert_af2_mmcif_parsing_compliance(
+        &cif_long,
+        DEFAULT_MMCIF_REVISION_DATE,
+        None,
+        &[("A", &long_expected_1letter)],
+    );
+    let parsed_long = parse_mmcif_bytes(cif_long.as_bytes(), Some("3lng.cif"))
+        .expect("round-trip long multiline mmCIF");
+    assert_eq!(parsed_long.len(), 1);
+    assert_eq!(parsed_long[0].full_chain_len, 165);
+    assert_eq!(parsed_long[0].models[0].residues.len(), 165);
+}
+
+#[test]
+fn af2_mmcif_compliance_multichain_nonstandard_residues_and_date_fallbacks() {
+    let seq_a = [
+        Residue::G,
+        Residue::A,
+        Residue::X,
+        Residue::U,
+        Residue::O,
+        Residue::B,
+        Residue::Z,
+        Residue::J,
+    ];
+    let seq_b = [Residue::M, Residue::K, Residue::G, Residue::W];
+    let frame_a = sample_frame(&seq_a);
+    let frame_b = sample_frame(&seq_b);
+
+    for bad_date in [
+        None,
+        Some(""),
+        Some("2023-02-29"),
+        Some("2024-13-01"),
+        Some("1899-12-31"),
+        Some("2024-01-01; DROP"),
+    ] {
+        let cif_multi = format_multichain_mmcif_template_with_metadata(
+            "2xyz",
+            &[
+                MmcifChainSliceSpec {
+                    chain_id: "A",
+                    accession: "2XYZ_A",
+                    description: "Non-standard residue polymer",
+                    residues: &seq_a,
+                    frame: &frame_a,
+                    span_start_1based: 1,
+                    temp_factors: ExportTempFactorTrack::Unannotated,
+                    active_ranges: &[],
+                },
+                MmcifChainSliceSpec {
+                    chain_id: "b",
+                    accession: "2XYZ_b",
+                    description: "Lowercase chain b",
+                    residues: &seq_b,
+                    frame: &frame_b,
+                    span_start_1based: 5,
+                    temp_factors: ExportTempFactorTrack::Unannotated,
+                    active_ranges: &[],
+                },
+            ],
+            MmcifTemplateMetadata {
+                resolution: None,
+                revision_date: bad_date,
+            },
+        )
+        .expect("multi-chain AF2 mmCIF");
+        assert_af2_mmcif_parsing_compliance(
+            &cif_multi,
+            DEFAULT_MMCIF_REVISION_DATE,
+            None,
+            &[("A", "GAXUOBZJ"), ("b", "MKGW")],
+        );
+    }
+}
+
+#[test]
+fn format_multichain_mmcif_rejects_duplicate_sanitized_chain_ids() {
+    let seq = [Residue::A, Residue::C, Residue::D];
+    let frame = sample_frame(&seq);
+    let spec_1 = MmcifChainSliceSpec {
+        chain_id: "A",
+        accession: "1DUP_A",
+        description: "First A",
+        residues: &seq,
+        frame: &frame,
+        span_start_1based: 1,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        active_ranges: &[],
+    };
+    let spec_2 = MmcifChainSliceSpec {
+        chain_id: " A! ", // sanitizes to "A" -> collides with spec_1
+        accession: "1DUP_A2",
+        description: "Duplicate A",
+        residues: &seq,
+        frame: &frame,
+        span_start_1based: 1,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        active_ranges: &[],
+    };
+    let err = format_multichain_mmcif_template("1dup", &[spec_1, spec_2])
+        .expect_err("duplicate sanitized chain_id must fail closed");
+    assert!(
+        err.to_string()
+            .contains("Duplicate sanitized mmCIF chain_id")
+    );
+}
+
+#[test]
+fn format_structure_export_mmcif_emits_af2_tables_and_handles_empty_threaded_construct() {
+    let seq = [Residue::M, Residue::G, Residue::W, Residue::X];
+    let frame = sample_frame(&seq);
+    let atoms = frame.reconstruct_full(&seq).expect("backbone");
+
+    let out = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Mmcif,
+        atom_scope: ExportAtomScope::HeavyBackbone,
+        b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+        sequence_mode: ExportSequenceMode::Native,
+        start_1based: 1,
+        end_1based: seq.len(),
+        include_provenance: false,
+        accession: "1TST_A",
+        title: "AF2 unified export check",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 1,
+        native_residues: &seq,
+        backbone_atoms: &atoms,
+        chi_frame: Some(&frame),
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: None,
+        global_lddt: None,
+        target_aligned_ascii: None,
+        target_label: None,
+        provenance: None,
+    });
+    assert_af2_mmcif_parsing_compliance(
+        &out.content,
+        DEFAULT_MMCIF_REVISION_DATE,
+        None,
+        &[("A", "MGWX")],
+    );
+
+    // Empty threaded mmCIF must omit empty _chem_comp loop_ and emit `?` for canonical sequence
+    let empty_thr = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Mmcif,
+        atom_scope: ExportAtomScope::CaTrace,
+        b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+        sequence_mode: ExportSequenceMode::ThreadedConstruct,
+        start_1based: 1,
+        end_1based: seq.len(),
+        include_provenance: false,
+        accession: "EMPTY_CIF",
+        title: "Empty threaded mmCIF",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 1,
+        native_residues: &seq,
+        backbone_atoms: &atoms,
+        chi_frame: Some(&frame),
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: None,
+        global_lddt: None,
+        target_aligned_ascii: Some(b"----"),
+        target_label: None,
+        provenance: None,
+    });
+    assert_eq!(empty_thr.emitted_residue_count, 0);
+    assert!(!empty_thr.content.contains("_chem_comp.id"));
+    assert!(empty_thr.content.contains("1 'polypeptide(L)' A ?\n"));
 }

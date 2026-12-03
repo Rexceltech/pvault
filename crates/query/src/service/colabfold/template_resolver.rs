@@ -8,12 +8,24 @@
 //! - Bounded `.p3d.p1d` sequence-homology candidate search (`search_p1d_homolog_cids`) and
 //!   `INV-P1D-COALIGNED-DEDUP-3` `BySeqHash` sibling expansion (`for_each_p1d_hit_with_seq_hash_siblings`).
 
+use crate::colabfold::{TarArchiveEntry, build_colabfold_tar_gz};
 use crate::reader::VaultSearchExt;
-use pvault_core::types::{
-    P3dChainId, PolypeptideSlice, RawP3dChainEntry, Residue, SeqHash64, SoaStructure3dView,
+use crate::service::VaultService;
+use bytes::Bytes;
+use core::cmp::Reverse;
+use core::fmt;
+use core::num::NonZeroU32;
+use pvault_3d::export::{
+    ExportTempFactorTrack, MmcifChainSliceSpec, MmcifTemplateMetadata,
+    format_multichain_mmcif_template_with_metadata,
 };
+use pvault_core::types::{
+    ExperimentalResolution, P3dChainId, PolypeptideSlice, RawP3dChainEntry, Residue, SeqHash64,
+    SoaStructure3dView,
+};
+use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
-    CrossTableJoinKey, LocalP3dMmapStorage, P3dSourceFilter, StructureVaultReader,
+    CrossTableJoinKey, LocalP3dMmapStorage, P3dSourceFilter, ResolvedP3dChain, StructureVaultReader,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -269,5 +281,911 @@ pub fn for_each_p1d_hit_with_seq_hash_siblings(
                 f(sib_cid);
             }
         }
+    }
+}
+
+/// Maximum raw wire template IDs accepted in a single `/template/{ids}` batch request
+/// (`INV-CF-TEMPLATE-BATCH-DEDUP-4`).
+pub const MAX_COLABFOLD_TEMPLATE_BATCH_IDS: usize = 64;
+
+/// Maximum chains admitted per bare 4-character PDB prefix scan (`INV-CF-TEMPLATE-BATCH-DEDUP-4`).
+pub const MAX_CHAINS_PER_TEMPLATE_PDB: u32 = 64;
+
+/// Hard batch-wide ceiling on total resolved `.p3d` chains across all PDB groups in a single
+/// `/template/{ids}` request (`INV-CF-TEMPLATE-BATCH-DEDUP-4`).
+pub const MAX_COLABFOLD_TEMPLATE_TOTAL_CHAINS: usize = 256;
+
+/// Hard batch-wide ceiling (`64 MiB`) on cumulative uncompressed `.cif` payload bytes materialized
+/// across a single `/template/{ids}` request (`INV-CF-TEMPLATE-BATCH-DEDUP-4`).
+pub const MAX_COLABFOLD_TEMPLATE_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Compact, stack-allocated, validated 4-character PDB template identifier with optional chain
+/// suffix (`1..=4` ASCII alphanumeric characters, e.g. `"1ubq"` or `"1ubq_A"`).
+///
+/// Normalizes the 4-character PDB code to lowercase ASCII while preserving exact chain-ID case so
+/// distinct mmCIF chains (e.g. `A` vs `a` in large complexes) never alias, and structurally makes
+/// path traversal (`..`, `/`, `\`), control/whitespace injection, and USTAR filename overflow
+/// unrepresentable (`INV-CF-TEMPLATE-ID-SAFE-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PdbTemplateId {
+    pdb_code: [u8; 4],
+    chain_buf: [u8; 4],
+    chain_len: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<PdbTemplateId>() <= 12);
+
+impl PdbTemplateId {
+    /// Parses and validates a single wire template identifier (`<pdb4>` or `<pdb4>_<chain>`).
+    ///
+    /// Strictly rejects whitespace, control characters, path separators/traversal (`..`, `/`, `\`),
+    /// non-ASCII bytes, extra underscores, empty chain suffixes, or out-of-range lengths.
+    #[must_use]
+    pub fn parse_wire_id(raw: &str) -> Option<Self> {
+        let bytes = raw.as_bytes();
+        if bytes.len() < 4 || bytes.len() > 9 {
+            return None;
+        }
+        let mut pdb_code = [0u8; 4];
+        for (dst, &b) in pdb_code.iter_mut().zip(&bytes[..4]) {
+            if !b.is_ascii_alphanumeric() {
+                return None;
+            }
+            *dst = b.to_ascii_lowercase();
+        }
+
+        if bytes.len() == 4 {
+            return Some(Self {
+                pdb_code,
+                chain_buf: [0u8; 4],
+                chain_len: 0,
+            });
+        }
+
+        if bytes[4] != b'_' {
+            return None;
+        }
+        let chain_bytes = &bytes[5..];
+        if chain_bytes.is_empty() || chain_bytes.len() > 4 {
+            return None;
+        }
+        let mut chain_buf = [0u8; 4];
+        for (dst, &b) in chain_buf.iter_mut().zip(chain_bytes) {
+            if !b.is_ascii_alphanumeric() {
+                return None;
+            }
+            *dst = b;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "chain_bytes.len() is checked to be in 1..=4 which fits in u8"
+        )]
+        let chain_len = chain_bytes.len() as u8;
+        Some(Self {
+            pdb_code,
+            chain_buf,
+            chain_len,
+        })
+    }
+
+    /// Parses a comma-separated `/template/{ids}` wire list, enforcing
+    /// [`MAX_COLABFOLD_TEMPLATE_BATCH_IDS`] eagerly and rejecting empty or malformed tokens.
+    pub fn parse_comma_separated(raw: &str) -> anyhow::Result<Vec<Self>> {
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for token in raw.split(',') {
+            if out.len() >= MAX_COLABFOLD_TEMPLATE_BATCH_IDS {
+                anyhow::bail!(
+                    "ColabFold template batch exceeds maximum of {MAX_COLABFOLD_TEMPLATE_BATCH_IDS} IDs"
+                );
+            }
+            let parsed = Self::parse_wire_id(token)
+                .ok_or_else(|| anyhow::anyhow!("Invalid ColabFold template ID '{token}'"))?;
+            out.push(parsed);
+        }
+        Ok(out)
+    }
+
+    /// Lowercase 4-character PDB code (e.g. `"1ubq"`).
+    #[inline]
+    #[must_use]
+    pub fn pdb_code(&self) -> &str {
+        core::str::from_utf8(&self.pdb_code).unwrap_or("")
+    }
+
+    /// Raw 4-byte lowercase PDB code key.
+    #[inline]
+    #[must_use]
+    pub const fn pdb_code_bytes(&self) -> [u8; 4] {
+        self.pdb_code
+    }
+
+    /// Validated case-preserved chain identifier (e.g. `Some("A")`), or `None` for bare `<pdb4>`.
+    #[inline]
+    #[must_use]
+    pub fn chain_id(&self) -> Option<&str> {
+        let len = usize::from(self.chain_len);
+        if len == 0 || len > self.chain_buf.len() {
+            return None;
+        }
+        core::str::from_utf8(&self.chain_buf[..len]).ok()
+    }
+
+    /// Canonical `colabfold_batch` / `AlphaFold2` archive entry filename (`"<pdb4_lower>.cif"`).
+    #[must_use]
+    pub fn cif_filename(&self) -> String {
+        format!("{}.cif", self.pdb_code())
+    }
+
+    /// Normalized wire identifier (`"<pdb4_lower>"` or `"<pdb4_lower>_<chain>"`).
+    #[must_use]
+    pub fn wire_id(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl fmt::Display for PdbTemplateId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.pdb_code())?;
+        if let Some(chain) = self.chain_id() {
+            f.write_str("_")?;
+            f.write_str(chain)?;
+        }
+        Ok(())
+    }
+}
+
+/// Typed result returned by [`export_p3d_templates_tar_gz`] and
+/// [`VaultService::export_colabfold_templates_tar_gz`].
+#[derive(Clone, Debug)]
+pub struct ColabFoldTemplateArchive {
+    /// In-memory POSIX USTAR `.tar.gz` archive containing `<pdb4_lower>.cif` entries.
+    pub tarball_gz: Bytes,
+    /// Number of deduplicated requested template IDs (`requested_count == matched_count + missing_ids.len()`).
+    pub requested_count: usize,
+    /// Number of deduplicated requested template IDs whose chain(s) were emitted into `tarball_gz`.
+    pub matched_count: usize,
+    /// Deterministic first-seen wire IDs for deduplicated requests with no chain emitted into `tarball_gz`.
+    pub missing_ids: Vec<String>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TemplateBatchLimits {
+    batch_ids: usize,
+    chains_per_pdb: u32,
+    total_chains: usize,
+    uncompressed_bytes: usize,
+}
+
+impl Default for TemplateBatchLimits {
+    fn default() -> Self {
+        Self {
+            batch_ids: MAX_COLABFOLD_TEMPLATE_BATCH_IDS,
+            chains_per_pdb: MAX_CHAINS_PER_TEMPLATE_PDB,
+            total_chains: MAX_COLABFOLD_TEMPLATE_TOTAL_CHAINS,
+            uncompressed_bytes: MAX_COLABFOLD_TEMPLATE_UNCOMPRESSED_BYTES,
+        }
+    }
+}
+
+type ChainCandidateRankKey = (bool, u16, Reverse<u16>, u32);
+
+#[inline]
+fn chain_candidate_rank_key(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    cid: P3dChainId,
+) -> ChainCandidateRankKey {
+    let view = p3d.index_view();
+    let soa = view.soa_3d();
+    let c_idx = cid.get() as usize;
+    let is_exp = soa
+        .source(c_idx)
+        .is_some_and(pvault_core::types::StructureSource::is_experimental);
+    let res_h = soa
+        .resolution(c_idx)
+        .map_or(u16::MAX, ExperimentalResolution::hundredths);
+    let span_len = view.chain_entry(cid).map_or(0, |e| e.span_len);
+    (!is_exp, res_h, Reverse(span_len), cid.get())
+}
+
+fn format_pdb_upper_bytes(pdb_lower: [u8; 4]) -> [u8; 4] {
+    [
+        pdb_lower[0].to_ascii_uppercase(),
+        pdb_lower[1].to_ascii_uppercase(),
+        pdb_lower[2].to_ascii_uppercase(),
+        pdb_lower[3].to_ascii_uppercase(),
+    ]
+}
+
+fn resolve_explicit_pdb_chain(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    id: PdbTemplateId,
+    chain: &str,
+) -> Option<P3dChainId> {
+    let pdb_lower = id.pdb_code();
+    let upper_bytes = format_pdb_upper_bytes(id.pdb_code_bytes());
+    let pdb_upper = core::str::from_utf8(&upper_bytes).unwrap_or("");
+    let probes = [
+        format!("{pdb_upper}_{chain}"),
+        format!("{pdb_lower}_{chain}"),
+        format!("{pdb_upper}:{chain}"),
+        format!("{pdb_lower}:{chain}"),
+    ];
+
+    let mut best: Option<(ChainCandidateRankKey, P3dChainId)> = None;
+    let mut consider = |cid: P3dChainId| {
+        let rank = chain_candidate_rank_key(p3d, cid);
+        if best.is_none_or(|(b_rank, _)| rank < b_rank) {
+            best = Some((rank, cid));
+        }
+    };
+
+    for probe in &probes {
+        p3d.metadata()
+            .for_each_exact_accession_seq_id(probe, |seq_id| {
+                if let Some(cid) = P3dChainId::new(seq_id.get()) {
+                    consider(cid);
+                }
+            });
+    }
+    best.map(|(_, cid)| cid)
+}
+
+fn extract_bare_pdb_chain_label(acc: &str, pdb_lower: &str) -> Option<String> {
+    let bytes = acc.as_bytes();
+    if bytes.len() < 4 || !acc.is_ascii() || !acc[..4].eq_ignore_ascii_case(pdb_lower) {
+        return None;
+    }
+    if bytes.len() == 4 {
+        return Some("A".to_owned());
+    }
+    if !matches!(bytes[4], b'_' | b':') {
+        return None;
+    }
+    let suffix = &acc[5..];
+    if suffix.is_empty() || suffix.len() > 4 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(suffix.to_owned())
+}
+
+fn resolve_bare_pdb_chains(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    id: PdbTemplateId,
+    max_chains_per_pdb: u32,
+) -> Vec<(String, P3dChainId)> {
+    let Some(scan_limit) = NonZeroU32::new(max_chains_per_pdb.max(1)) else {
+        return Vec::new();
+    };
+    let pdb_lower = id.pdb_code();
+    let upper_bytes = format_pdb_upper_bytes(id.pdb_code_bytes());
+    let pdb_upper = core::str::from_utf8(&upper_bytes).unwrap_or("");
+
+    let mut by_chain: HashMap<String, (ChainCandidateRankKey, P3dChainId)> = HashMap::new();
+    let mut record = |label: String, cid: P3dChainId| {
+        let rank = chain_candidate_rank_key(p3d, cid);
+        match by_chain.get_mut(&label) {
+            Some(existing) if rank < existing.0 => *existing = (rank, cid),
+            Some(_) => {}
+            None => {
+                by_chain.insert(label, (rank, cid));
+            }
+        }
+    };
+
+    for prefix in [
+        format!("{pdb_upper}_"),
+        format!("{pdb_lower}_"),
+        format!("{pdb_upper}:"),
+        format!("{pdb_lower}:"),
+    ] {
+        for (seq_id, acc) in p3d.metadata().scan_accession_prefix(&prefix, scan_limit) {
+            if let Some(cid) = P3dChainId::new(seq_id.get())
+                && let Some(label) = extract_bare_pdb_chain_label(&acc, pdb_lower)
+            {
+                record(label, cid);
+            }
+        }
+    }
+
+    for exact in [pdb_upper, pdb_lower] {
+        p3d.metadata()
+            .for_each_exact_accession_seq_id(exact, |seq_id| {
+                if let Some(cid) = P3dChainId::new(seq_id.get()) {
+                    record("A".to_owned(), cid);
+                }
+            });
+    }
+
+    let mut out: Vec<(String, P3dChainId)> = by_chain
+        .into_iter()
+        .map(|(label, (_, cid))| (label, cid))
+        .collect();
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    out.truncate(max_chains_per_pdb as usize);
+    out
+}
+
+struct PendingPdbGroup {
+    pdb_code: [u8; 4],
+    chains: Vec<(String, P3dChainId)>,
+}
+
+fn collect_pending_pdb_groups(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    unique_ids: &[PdbTemplateId],
+    limits: TemplateBatchLimits,
+) -> anyhow::Result<Vec<PendingPdbGroup>> {
+    let mut groups: Vec<PendingPdbGroup> = Vec::new();
+    let mut group_idx_by_pdb: HashMap<[u8; 4], usize> = HashMap::new();
+    let mut total_unique_chains = 0usize;
+
+    for &id in unique_ids {
+        let resolved: Vec<(String, P3dChainId)> = match id.chain_id() {
+            Some(chain) => resolve_explicit_pdb_chain(p3d, id, chain)
+                .into_iter()
+                .map(|cid| (chain.to_owned(), cid))
+                .collect(),
+            None => resolve_bare_pdb_chains(p3d, id, limits.chains_per_pdb),
+        };
+        if resolved.is_empty() {
+            continue;
+        }
+        let g_idx = *group_idx_by_pdb
+            .entry(id.pdb_code_bytes())
+            .or_insert_with(|| {
+                let idx = groups.len();
+                groups.push(PendingPdbGroup {
+                    pdb_code: id.pdb_code_bytes(),
+                    chains: Vec::new(),
+                });
+                idx
+            });
+        let group = &mut groups[g_idx];
+        for (chain_label, cid) in resolved {
+            if let Some((_, existing_cid)) = group
+                .chains
+                .iter_mut()
+                .find(|(existing_label, _)| *existing_label == chain_label)
+            {
+                if chain_candidate_rank_key(p3d, cid) < chain_candidate_rank_key(p3d, *existing_cid)
+                {
+                    *existing_cid = cid;
+                }
+            } else {
+                total_unique_chains = total_unique_chains.saturating_add(1);
+                if total_unique_chains > limits.total_chains {
+                    anyhow::bail!(
+                        "ColabFold template batch resolved more than {} total chains across requested PDBs",
+                        limits.total_chains
+                    );
+                }
+                group.chains.push((chain_label, cid));
+            }
+        }
+    }
+
+    Ok(groups)
+}
+
+fn build_mmcif_for_loaded_group(
+    pdb_code: &str,
+    loaded: &[(String, ResolvedP3dChain)],
+) -> anyhow::Result<String> {
+    let best_resolution = loaded.iter().filter_map(|(_, c)| c.resolution).min();
+    let chain_specs: Vec<MmcifChainSliceSpec<'_>> = loaded
+        .iter()
+        .map(|(chain_label, chain)| MmcifChainSliceSpec {
+            chain_id: chain_label.as_str(),
+            accession: chain.accession.as_str(),
+            description: chain.description.as_str(),
+            residues: chain.residues.as_slice(),
+            frame: &chain.ensemble.state0,
+            span_start_1based: chain.span.start_1based(),
+            temp_factors: ExportTempFactorTrack::from_frame_and_scalars(
+                &chain.ensemble.state0,
+                chain.source.is_experimental(),
+                chain.mean_plddt,
+                chain.mean_b_factor,
+            ),
+            active_ranges: &[],
+        })
+        .collect();
+    format_multichain_mmcif_template_with_metadata(
+        pdb_code,
+        &chain_specs,
+        MmcifTemplateMetadata {
+            resolution: best_resolution,
+            revision_date: None,
+        },
+    )
+}
+
+/// Formats `loaded` chains for a single `<pdb4>.cif` with per-chain fault isolation:
+/// happy path performs one `NeRF` reconstruction pass; if any chain fails reconstruction or
+/// formatting, corrupt chains are isolated individually so healthy siblings still emit cleanly.
+fn format_loaded_group_isolated(
+    pdb_code: &str,
+    loaded: Vec<(String, ResolvedP3dChain)>,
+) -> Option<(Vec<String>, Vec<u8>)> {
+    let mut healthy: Vec<(String, ResolvedP3dChain)> = loaded
+        .into_iter()
+        .filter(|(_, c)| !c.residues.is_empty() && c.residues.len() == c.ensemble.state0.len())
+        .collect();
+    if healthy.is_empty() {
+        return None;
+    }
+
+    if let Ok(cif) = build_mmcif_for_loaded_group(pdb_code, &healthy) {
+        let emitted_labels = healthy.into_iter().map(|(label, _)| label).collect();
+        return Some((emitted_labels, cif.into_bytes()));
+    }
+
+    // Rare fault path: isolate per chain so one unreconstructable chain never poisons siblings.
+    healthy
+        .retain(|item| build_mmcif_for_loaded_group(pdb_code, core::slice::from_ref(item)).is_ok());
+    if healthy.is_empty() {
+        return None;
+    }
+    let cif = build_mmcif_for_loaded_group(pdb_code, &healthy).ok()?;
+    let emitted_labels = healthy.into_iter().map(|(label, _)| label).collect();
+    Some((emitted_labels, cif.into_bytes()))
+}
+
+fn export_p3d_templates_tar_gz_with_limits(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    ids: &[PdbTemplateId],
+    limits: TemplateBatchLimits,
+) -> anyhow::Result<ColabFoldTemplateArchive> {
+    if ids.len() > limits.batch_ids {
+        anyhow::bail!(
+            "ColabFold template batch size {} exceeds maximum of {}",
+            ids.len(),
+            limits.batch_ids
+        );
+    }
+
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    let mut seen_ids = HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if seen_ids.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+    if unique_ids.is_empty() {
+        return Ok(ColabFoldTemplateArchive {
+            tarball_gz: build_colabfold_tar_gz(&[])?,
+            requested_count: 0,
+            matched_count: 0,
+            missing_ids: Vec::new(),
+        });
+    }
+
+    // Stage 1: Lightweight metadata-only resolution & total-chain cap enforcement (zero .p3d.pack I/O).
+    let pending_groups = collect_pending_pdb_groups(p3d, &unique_ids, limits)?;
+
+    // Stage 2: One-PDB-group-at-a-time chain loading, per-chain fault isolation, and byte-capped formatting.
+    let mut rendered_cifs: Vec<(String, Vec<u8>)> = Vec::with_capacity(pending_groups.len());
+    let mut emitted_chains: HashSet<([u8; 4], String)> = HashSet::new();
+    let mut emitted_pdbs: HashSet<[u8; 4]> = HashSet::new();
+    let mut cumulative_bytes = 0usize;
+
+    for mut group in pending_groups {
+        group.chains.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let pdb_code_str = core::str::from_utf8(&group.pdb_code).unwrap_or("tmpl");
+        let loaded: Vec<(String, ResolvedP3dChain)> = group
+            .chains
+            .into_iter()
+            .filter_map(|(label, cid)| p3d.load_chain(cid).ok().map(|chain| (label, chain)))
+            .collect();
+        let Some((emitted_labels, cif_bytes)) = format_loaded_group_isolated(pdb_code_str, loaded)
+        else {
+            continue;
+        };
+        cumulative_bytes = cumulative_bytes.saturating_add(cif_bytes.len());
+        if cumulative_bytes > limits.uncompressed_bytes {
+            anyhow::bail!(
+                "ColabFold template batch uncompressed payload ({cumulative_bytes} bytes) exceeds maximum of {} bytes",
+                limits.uncompressed_bytes
+            );
+        }
+        emitted_pdbs.insert(group.pdb_code);
+        for label in emitted_labels {
+            emitted_chains.insert((group.pdb_code, label));
+        }
+        rendered_cifs.push((format!("{pdb_code_str}.cif"), cif_bytes));
+    }
+
+    // Stage 3: Finalize counts strictly against actually-emitted chains and pack USTAR .tar.gz.
+    let mut matched_count = 0usize;
+    let mut missing_ids = Vec::new();
+    for &id in &unique_ids {
+        let is_matched = match id.chain_id() {
+            Some(chain) => emitted_chains.contains(&(id.pdb_code_bytes(), chain.to_owned())),
+            None => emitted_pdbs.contains(&id.pdb_code_bytes()),
+        };
+        if is_matched {
+            matched_count += 1;
+        } else {
+            missing_ids.push(id.wire_id());
+        }
+    }
+
+    let tar_entries: Vec<TarArchiveEntry<'_>> = rendered_cifs
+        .iter()
+        .map(|(name, payload)| TarArchiveEntry {
+            filename: name.as_str(),
+            payload: payload.as_slice(),
+        })
+        .collect();
+    let tarball_gz = build_colabfold_tar_gz(&tar_entries)?;
+
+    Ok(ColabFoldTemplateArchive {
+        tarball_gz,
+        requested_count: unique_ids.len(),
+        matched_count,
+        missing_ids,
+    })
+}
+
+/// Resolves a validated batch of [`PdbTemplateId`]s against `p3d` (`structures.p3d`), merges
+/// multiple chains sharing the same 4-character PDB code into a single `AlphaFold2`-compliant
+/// multi-chain `<pdb4_lower>.cif`, and packs all entries into an in-memory POSIX USTAR `.tar.gz`
+/// (`INV-CF-TEMPLATE-ID-SAFE-3`, `INV-CF-TEMPLATE-BATCH-DEDUP-4`).
+pub fn export_p3d_templates_tar_gz(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    ids: &[PdbTemplateId],
+) -> anyhow::Result<ColabFoldTemplateArchive> {
+    export_p3d_templates_tar_gz_with_limits(p3d, ids, TemplateBatchLimits::default())
+}
+
+impl<S: VaultStorage> VaultService<S> {
+    /// Exports a validated batch of `ColabFold` `/template/{ids}` structural templates from the
+    /// attached `.p3d` vault as an in-memory `<pdb4_lower>.cif` POSIX USTAR `.tar.gz` archive
+    /// (`INV-CF-TEMPLATE-ID-SAFE-3`, `INV-CF-TEMPLATE-BATCH-DEDUP-4`).
+    pub fn export_colabfold_templates_tar_gz(
+        &self,
+        ids: &[PdbTemplateId],
+    ) -> anyhow::Result<ColabFoldTemplateArchive> {
+        let Some(p3d) = self.structure_vault.as_deref() else {
+            anyhow::bail!("No .p3d structure vault attached for ColabFold template export");
+        };
+        export_p3d_templates_tar_gz(p3d, ids)
+    }
+}
+
+#[cfg(test)]
+mod template_archive_tests {
+    use super::*;
+    use flate2::read::GzDecoder;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, StructureSource, TaxId};
+    use pvault_storage::p3d::format::P3dChainInput;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+    use std::io::Read as _;
+    use std::sync::Arc;
+
+    fn extract_ustar_gz(gz: &[u8]) -> Vec<(String, String)> {
+        let mut decoder = GzDecoder::new(gz);
+        let mut tar_bytes = Vec::new();
+        decoder
+            .read_to_end(&mut tar_bytes)
+            .expect("valid gzip stream");
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        while offset + 512 <= tar_bytes.len() {
+            let hdr = &tar_bytes[offset..offset + 512];
+            if hdr.iter().all(|&b| b == 0) {
+                break;
+            }
+            let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+            let name = String::from_utf8(hdr[..name_end].to_vec()).expect("utf8 filename");
+            let size_end = hdr[124..136].iter().position(|&b| b == 0).unwrap_or(12);
+            let size_str = core::str::from_utf8(&hdr[124..124 + size_end])
+                .expect("octal size")
+                .trim();
+            let size = usize::from_str_radix(size_str, 8).expect("valid octal");
+            let payload_start = offset + 512;
+            let payload_end = payload_start + size;
+            let content =
+                String::from_utf8(tar_bytes[payload_start..payload_end].to_vec()).expect("utf8");
+            out.push((name, content));
+            let padded = size.div_ceil(512) * 512;
+            offset = payload_start + padded;
+        }
+        out
+    }
+
+    fn make_synthetic_chain(
+        accession: &str,
+        len: usize,
+        source: StructureSource,
+        resolution_hundredths: Option<u16>,
+    ) -> P3dChainInput {
+        let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .cycle()
+            .take(len)
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); len];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        let state0 = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
+        let states_3di = extract_3di_sequence(&atoms);
+        let resolution = resolution_hundredths.and_then(ExperimentalResolution::from_hundredths);
+        P3dChainInput {
+            accession: accession.to_owned(),
+            secondary_accession: None,
+            description: format!("Synthetic template {accession}"),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(len).expect("u16")).expect("span"),
+            resolution,
+            source,
+            col0_quality_q: if source.is_experimental() { 37 } else { 92 },
+            col1_worst_quality_q: 80,
+            residues,
+            states_3di,
+            state0_frame: state0,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        }
+    }
+
+    fn build_test_template_p3d(dir: &std::path::Path) -> StructureVaultReader<LocalP3dMmapStorage> {
+        let mut writer = StructureVaultWriter::new();
+        for chain in [
+            make_synthetic_chain("1UBQ_A", 24, StructureSource::WwPdb, Some(180)),
+            make_synthetic_chain("1GLA_A", 20, StructureSource::WwPdb, Some(220)),
+            make_synthetic_chain("1GLA_B", 18, StructureSource::WwPdb, Some(195)),
+            make_synthetic_chain("1RIB_A", 16, StructureSource::WwPdb, Some(250)),
+            make_synthetic_chain("1RIB_a", 22, StructureSource::WwPdb, Some(250)),
+            make_synthetic_chain("2PRD_A", 20, StructureSource::AfdbSwissProt, None),
+            make_synthetic_chain("3BAR", 15, StructureSource::WwPdb, Some(150)),
+        ] {
+            writer.add_chain(chain).expect("add chain");
+        }
+        let path = dir.join("templates_test.p3d");
+        writer.finish(&path).expect("finish p3d");
+        StructureVaultReader::open_path(&path).expect("open p3d")
+    }
+
+    #[test]
+    fn pdb_template_id_parse_validates_strictly_and_blocks_traversal() {
+        let id1 = PdbTemplateId::parse_wire_id("1UBQ_A").expect("1UBQ_A");
+        assert_eq!(id1.pdb_code(), "1ubq");
+        assert_eq!(id1.chain_id(), Some("A"));
+        assert_eq!(id1.cif_filename(), "1ubq.cif");
+        assert_eq!(id1.wire_id(), "1ubq_A");
+
+        let id_lower_chain = PdbTemplateId::parse_wire_id("1Rib_a").expect("1Rib_a");
+        assert_eq!(id_lower_chain.pdb_code(), "1rib");
+        assert_eq!(id_lower_chain.chain_id(), Some("a"));
+        assert_ne!(
+            id_lower_chain,
+            PdbTemplateId::parse_wire_id("1Rib_A").expect("1Rib_A")
+        );
+
+        let id_bare = PdbTemplateId::parse_wire_id("2ABC").expect("2ABC");
+        assert_eq!(id_bare.pdb_code(), "2abc");
+        assert_eq!(id_bare.chain_id(), None);
+        assert_eq!(id_bare.wire_id(), "2abc");
+
+        let id_4ch = PdbTemplateId::parse_wire_id("9xyz_A1b2").expect("4-char chain");
+        assert_eq!(id_4ch.chain_id(), Some("A1b2"));
+
+        for bad in [
+            "",
+            "1ub",
+            "1ubqx",
+            "1ubq_",
+            "1ubq_ABCDE",
+            "1ubq_A_B",
+            "1ubq:A",
+            "../1ubq",
+            "1ubq/A",
+            "1ubq\\A",
+            "1ubq_..",
+            " 1ubq_A",
+            "1ubq_A ",
+            "1ubq_A\n",
+            "1ubq\0",
+            "1ubq_A!",
+            "1üpq_A",
+        ] {
+            assert!(
+                PdbTemplateId::parse_wire_id(bad).is_none(),
+                "must reject malformed wire ID '{bad}'"
+            );
+        }
+
+        let parsed_list =
+            PdbTemplateId::parse_comma_separated("1UBQ_A,2abc,1gla_B").expect("csv list");
+        assert_eq!(parsed_list.len(), 3);
+        assert!(
+            PdbTemplateId::parse_comma_separated("")
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(PdbTemplateId::parse_comma_separated("1ubq_A,,2abc").is_err());
+        assert!(PdbTemplateId::parse_comma_separated("1ubq_A,").is_err());
+        let over_cap = (0..=MAX_COLABFOLD_TEMPLATE_BATCH_IDS)
+            .map(|i| format!("{i:04x}_A"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(PdbTemplateId::parse_comma_separated(&over_cap).is_err());
+    }
+
+    #[test]
+    fn export_p3d_templates_merges_multichain_dedups_preserves_order_and_af2_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d = build_test_template_p3d(dir.path());
+
+        let ids = PdbTemplateId::parse_comma_separated(
+            "1GLA_B,1UBQ_A,1gla_A,1gla_B,9ZZZ_A,2prd_A,1rib_a,3BAR",
+        )
+        .expect("parse batch");
+        let archive = export_p3d_templates_tar_gz(&p3d, &ids).expect("export archive");
+
+        // 7 unique requested IDs (1GLA_B deduplicated): 6 matched + 1 missing (9zzz_A)
+        assert_eq!(archive.requested_count, 7);
+        assert_eq!(archive.matched_count, 6);
+        assert_eq!(archive.missing_ids, vec!["9zzz_A".to_owned()]);
+        assert_eq!(
+            archive.requested_count,
+            archive.matched_count + archive.missing_ids.len()
+        );
+
+        let entries = extract_ustar_gz(&archive.tarball_gz);
+        let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        // First-seen PDB order with 1gla_B + 1gla_A merged into ONE 1gla.cif (zero duplicates)
+        assert_eq!(
+            names,
+            vec!["1gla.cif", "1ubq.cif", "2prd.cif", "1rib.cif", "3bar.cif"]
+        );
+
+        // 1gla.cif contains both A and B sorted lexicographically with best resolution 1.95 Å
+        let cif_1gla = &entries[0].1;
+        assert!(cif_1gla.contains("_pdbx_audit_revision_history.revision_date 1970-01-01\n"));
+        assert!(cif_1gla.contains("_refine.ls_d_res_high 1.95\n"));
+        assert!(cif_1gla.contains("_chem_comp.id\n_chem_comp.type\n"));
+        assert!(cif_1gla.contains("_struct_asym.id\n_struct_asym.entity_id\nA 1\nB 2\n"));
+        assert!(cif_1gla.contains("1 'polypeptide(L)' A "));
+        assert!(cif_1gla.contains("2 'polypeptide(L)' B "));
+
+        // 1ubq.cif carries real 1.80 Å resolution
+        let cif_1ubq = &entries[1].1;
+        assert!(cif_1ubq.contains("_refine.ls_d_res_high 1.80\n"));
+
+        // 2prd.cif (predicted / no resolution) emits `?`
+        let cif_2prd = &entries[2].1;
+        assert!(cif_2prd.contains("_refine.ls_d_res_high ?\n"));
+
+        // 1rib.cif matched lowercase chain `a` (22 residues) without aliasing uppercase `A` (16 residues)
+        let cif_1rib = &entries[3].1;
+        assert!(cif_1rib.contains("_struct_asym.id\n_struct_asym.entity_id\na 1\n"));
+        assert!(cif_1rib.contains("1 22 "));
+        assert!(!cif_1rib.contains("_struct_asym.id\n_struct_asym.entity_id\nA 1\n"));
+
+        // Bare PDB lookup `1gla` resolves both A & B and deduplicates overlap with `1gla_B`
+        let bare_ids = PdbTemplateId::parse_comma_separated("1gla,1gla_B").expect("bare+explicit");
+        let bare_archive = export_p3d_templates_tar_gz(&p3d, &bare_ids).expect("bare export");
+        assert_eq!(bare_archive.requested_count, 2);
+        assert_eq!(bare_archive.matched_count, 2);
+        assert!(bare_archive.missing_ids.is_empty());
+        let bare_entries = extract_ustar_gz(&bare_archive.tarball_gz);
+        assert_eq!(bare_entries.len(), 1);
+        assert_eq!(bare_entries[0].0, "1gla.cif");
+        assert!(bare_entries[0].1.contains("A 1\nB 2\n"));
+    }
+
+    #[test]
+    fn export_p3d_templates_handles_empty_overcap_limits_fault_isolation_and_missing_vault() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d = build_test_template_p3d(dir.path());
+
+        // 1. Empty input -> valid empty .tar.gz
+        let empty = export_p3d_templates_tar_gz(&p3d, &[]).expect("empty batch");
+        assert_eq!(empty.requested_count, 0);
+        assert_eq!(empty.matched_count, 0);
+        assert!(empty.missing_ids.is_empty());
+        assert!(extract_ustar_gz(&empty.tarball_gz).is_empty());
+
+        // 2. Over-cap batch ID count (> 64) -> fails closed even if all IDs are duplicates
+        let dup_65 = vec![PdbTemplateId::parse_wire_id("1ubq_A").expect("id"); 65];
+        assert!(export_p3d_templates_tar_gz(&p3d, &dup_65).is_err());
+
+        // 3. Batch-wide total-chain ceiling enforced pre-I/O
+        let multi_ids = PdbTemplateId::parse_comma_separated("1gla,1ubq_A").expect("3 chains");
+        assert!(
+            export_p3d_templates_tar_gz_with_limits(
+                &p3d,
+                &multi_ids,
+                TemplateBatchLimits {
+                    total_chains: 2,
+                    ..TemplateBatchLimits::default()
+                },
+            )
+            .is_err()
+        );
+
+        // 4. Uncompressed byte ceiling enforced incrementally
+        assert!(
+            export_p3d_templates_tar_gz_with_limits(
+                &p3d,
+                &multi_ids,
+                TemplateBatchLimits {
+                    uncompressed_bytes: 256,
+                    ..TemplateBatchLimits::default()
+                },
+            )
+            .is_err()
+        );
+
+        // 5. Per-chain fault isolation: corrupt chain `1gla_B` (cleared anchors)
+        // must NOT poison healthy sibling `1gla_A` inside `1gla.cif`
+        let cid_a = resolve_explicit_pdb_chain(
+            &p3d,
+            PdbTemplateId::parse_wire_id("1gla_A").expect("id"),
+            "A",
+        )
+        .expect("1gla_A");
+        let cid_b = resolve_explicit_pdb_chain(
+            &p3d,
+            PdbTemplateId::parse_wire_id("1gla_B").expect("id"),
+            "B",
+        )
+        .expect("1gla_B");
+        let healthy_a = p3d.load_chain(cid_a).expect("load A");
+        let mut corrupt_b = p3d.load_chain(cid_b).expect("load B");
+        corrupt_b.ensemble.state0.anchors.clear();
+        let (emitted_labels, cif_bytes) = format_loaded_group_isolated(
+            "1gla",
+            vec![("A".to_owned(), healthy_a), ("B".to_owned(), corrupt_b)],
+        )
+        .expect("healthy sibling A must survive corrupt sibling B");
+        assert_eq!(emitted_labels, vec!["A".to_owned()]);
+        let cif_text = core::str::from_utf8(&cif_bytes).expect("utf8");
+        assert!(cif_text.contains("_struct_asym.id\n_struct_asym.entity_id\nA 1\n"));
+        assert!(!cif_text.contains("B 2"));
+    }
+
+    #[test]
+    fn vault_service_export_colabfold_templates_requires_structure_vault() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d = build_test_template_p3d(dir.path());
+        let pv_path = dir.path().join("dummy.pvault");
+        let sto = "# STOCKHOLM 1.0\n#=GF AC PF99999\nP00001/1-20 ACDEFGHIKLMNPQRSTVWY\n//\n";
+        let mut writer =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        pvault_ingest::stockholm::parse_stockholm_stream(
+            std::io::Cursor::new(sto.as_bytes()),
+            |c| writer.add_cluster(c),
+        )
+        .expect("parse stockholm");
+        writer.finish(&pv_path).expect("finish vault");
+        let storage = pvault_storage::backend::LocalMmapStorage::open(&pv_path).expect("open mmap");
+        let reader = Arc::new(crate::reader::VaultReader::open(storage).expect("open dummy vault"));
+
+        let svc_no_p3d = VaultService::new(Arc::clone(&reader));
+        let req_one = vec![PdbTemplateId::parse_wire_id("1ubq_A").expect("id")];
+        let err = svc_no_p3d
+            .export_colabfold_templates_tar_gz(&req_one)
+            .expect_err("missing structure_vault must fail closed");
+        assert!(err.to_string().contains("structure vault"));
+
+        let svc_with_p3d = VaultService::new(reader).with_structure_vault(Arc::new(p3d));
+        let svc_archive = svc_with_p3d
+            .export_colabfold_templates_tar_gz(&req_one)
+            .expect("VaultService export succeeds");
+        assert_eq!(svc_archive.requested_count, 1);
+        assert_eq!(svc_archive.matched_count, 1);
+        assert!(svc_archive.missing_ids.is_empty());
+        let svc_entries = extract_ustar_gz(&svc_archive.tarball_gz);
+        assert_eq!(svc_entries.len(), 1);
+        assert_eq!(svc_entries[0].0, "1ubq.cif");
     }
 }

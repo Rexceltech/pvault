@@ -8,7 +8,9 @@ use super::{
     ChainStructuralHitCsr, ChainTemplateArtifacts, MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN,
     MAX_COLABFOLD_M8_HITS_PER_CHAIN, MAX_DIRECT_MEMBER_TEMPLATE_PROBES,
 };
-use crate::colabfold::{ColabFoldTemplateMode, ParsedFastaChain, SynthesizedMsaBundle};
+use crate::colabfold::{
+    ColabFoldChainPlan, ColabFoldTemplateMode, ParsedFastaChain, SynthesizedMsaBundle,
+};
 use crate::reader::StructureVaultSearchExt;
 use crate::reader::pssm_p1d_templates::{
     MAX_PSSM_MODE1_FALLBACK_E_VALUE, PssmP1dDiscoveredCandidate, PssmP1dSearchConfig,
@@ -34,6 +36,7 @@ use pvault_storage::p3d::{
 };
 use std::collections::HashSet;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 /// Primary direct `.p3d` candidate buffer budget (distinct `(seq_hash64, span_len)` slots)
 /// before evaluating Kabsch-verified 1D+3Di alignments (`INV-TEMPLATE-P3DJOIN-CLUSTER-PROBE-3`).
@@ -857,8 +860,8 @@ impl<S: VaultStorage> VaultService<S> {
     pub(super) fn synthesize_templates_for_chains(
         &self,
         parsed_chains: &[ParsedFastaChain],
-        disjoint_q_ids: &[u32],
-        primary_bundles: &[SynthesizedMsaBundle],
+        chain_plan: &ColabFoldChainPlan,
+        primary_bundles: &[Arc<SynthesizedMsaBundle>],
         want_unpaired: bool,
         template_mode: ColabFoldTemplateMode,
     ) -> ChainTemplateArtifacts {
@@ -872,16 +875,9 @@ impl<S: VaultStorage> VaultService<S> {
             };
         }
 
+        // Never fabricate synthetic `cluster_<id>_seq_<id>` non-PDB rows into `pdb70.m8`
+        // (`INV-CF-PDB70-REAL-TEMPLATES-ONLY-3`).
         let Some(ref p3d) = self.structure_vault else {
-            if want_unpaired {
-                for (idx, bundle) in primary_bundles.iter().enumerate() {
-                    let q_id = disjoint_q_ids
-                        .get(idx)
-                        .copied()
-                        .unwrap_or_else(|| 101u32.saturating_add(u32::try_from(idx).unwrap_or(0)));
-                    pdb70_m8.extend_from_slice(&bundle.to_pdb70_m8_bytes_for_query_id(q_id));
-                }
-            }
             return ChainTemplateArtifacts {
                 pdb70_m8,
                 template_cifs,
@@ -890,25 +886,34 @@ impl<S: VaultStorage> VaultService<S> {
         };
 
         let is_multimer = parsed_chains.len() >= 2;
-        let mut per_chain_hits = ChainStructuralHitCsr::with_chain_capacity(parsed_chains.len());
-        for (idx, chain) in parsed_chains.iter().enumerate() {
+        let unique_reps = chain_plan.unique_rep_chain_indices();
+        let mut unique_hits: Vec<Vec<P3dStructuralSearchHitDto>> =
+            Vec::with_capacity(unique_reps.len());
+        for &rep_idx in unique_reps {
+            let chain = &parsed_chains[rep_idx];
             let acc_hint = chain
                 .header
                 .split_ascii_whitespace()
                 .next()
                 .unwrap_or("query");
             let msa_bundle = if want_unpaired {
-                primary_bundles.get(idx)
+                primary_bundles.get(rep_idx).map(Arc::as_ref)
             } else {
                 None
             };
-            per_chain_hits.push_chain_hits(self.resolve_p3d_template_hits_for_chain(
+            unique_hits.push(self.resolve_p3d_template_hits_for_chain(
                 p3d,
                 acc_hint,
                 &chain.residues,
                 msa_bundle,
                 is_multimer,
             ));
+        }
+
+        let mut per_chain_hits = ChainStructuralHitCsr::with_chain_capacity(parsed_chains.len());
+        for idx in 0..parsed_chains.len() {
+            let u_idx = chain_plan.unique_seq_idx(idx);
+            per_chain_hits.push_chain_hits(unique_hits[u_idx].iter().cloned());
         }
 
         if parsed_chains.len() >= 2 {
@@ -918,12 +923,8 @@ impl<S: VaultStorage> VaultService<S> {
         let mut bundle_state = ColabFoldTemplateBundleState::default();
         for idx in 0..parsed_chains.len() {
             let hits = per_chain_hits.hits_for_chain(idx);
-            let q_id = disjoint_q_ids
-                .get(idx)
-                .copied()
-                .unwrap_or_else(|| 101u32.saturating_add(u32::try_from(idx).unwrap_or(0)));
-            let q_id_str = q_id.to_string();
-            let emitted = Self::emit_p3d_templates_for_chain(
+            let q_id_str = chain_plan.q_id(idx).to_string();
+            let _ = Self::emit_p3d_templates_for_chain(
                 p3d,
                 &q_id_str,
                 hits,
@@ -931,12 +932,6 @@ impl<S: VaultStorage> VaultService<S> {
                 &mut pdb70_m8,
                 &mut bundle_state,
             );
-            if !emitted
-                && want_unpaired
-                && let Some(bundle) = primary_bundles.get(idx)
-            {
-                pdb70_m8.extend_from_slice(&bundle.to_pdb70_m8_bytes_for_query_id(q_id));
-            }
         }
 
         if template_mode == ColabFoldTemplateMode::M8AndCif
@@ -1883,10 +1878,15 @@ impl<S: VaultStorage> VaultService<S> {
         let q_start = hit.query_span.start_1based();
         let q_end = hit.query_span.end_1based();
 
+        let bit_score_bits = if hit.bit_score.is_finite() {
+            hit.bit_score.max(0.0).round() + 0.0
+        } else {
+            0.0
+        };
         let _ = writeln!(
             state.m8_text,
-            "{q_id}\t{template_id}_{pdb_chain_id}\t{fident:.3}\t{aln_len}\t{mismatches}\t{gap_opens}\t{q_start}\t{q_end}\t{t_start}\t{t_end}\t{:.2e}\t{:.1}\t{}",
-            hit.e_value, hit.bit_score, hit.cigar
+            "{q_id}\t{template_id}_{pdb_chain_id}\t{fident:.3}\t{aln_len}\t{mismatches}\t{gap_opens}\t{q_start}\t{q_end}\t{t_start}\t{t_end}\t{:.2e}\t{bit_score_bits:.0}\t{}",
+            hit.e_value, hit.cigar
         );
         true
     }

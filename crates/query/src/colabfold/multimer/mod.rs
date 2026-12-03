@@ -9,8 +9,8 @@ mod tarball;
 mod tests;
 
 use super::{
-    ChainQuery, MAX_COLABFOLD_CHAINS, MAX_COLABFOLD_MSA_ROWS, MAX_COLABFOLD_QUERY_RESIDUES,
-    PairedMsaQuery, PairedMsaSlab, SynthesizedPairedMsa, resolve_disjoint_header_tokens,
+    ChainQuery, ColabFoldChainPlan, MAX_COLABFOLD_CHAINS, MAX_COLABFOLD_QUERY_RESIDUES,
+    PairedMsaQuery, PairedMsaSlab, PairedMsaSynthesisOptions, SynthesizedPairedMsa,
 };
 use crate::reader::search::TransitiveClusterHit;
 use pvault_core::search::QueryPssmProfile;
@@ -50,13 +50,15 @@ const MIN_PMI_SEED_ROWS: usize = 4;
 pub(super) fn synthesize_paired_msa_impl<S: VaultStorage>(
     reader: &VaultReader<S>,
     query: &PairedMsaQuery<'_>,
+    options: PairedMsaSynthesisOptions,
 ) -> anyhow::Result<SynthesizedPairedMsa> {
-    synthesize_paired_msa_with_precomputed(reader, query, None, &[])
+    synthesize_paired_msa_with_precomputed(reader, query, options, None, &[])
 }
 
 pub(crate) fn synthesize_paired_msa_with_precomputed<S: VaultStorage>(
     reader: &VaultReader<S>,
     query: &PairedMsaQuery<'_>,
+    options: PairedMsaSynthesisOptions,
     precomputed_hits: Option<&[&[TransitiveClusterHit]]>,
     precomputed_pssms: &[Option<&QueryPssmProfile>],
 ) -> anyhow::Result<SynthesizedPairedMsa> {
@@ -78,60 +80,58 @@ pub(crate) fn synthesize_paired_msa_with_precomputed<S: VaultStorage>(
         );
     }
 
+    let chain_plan = ColabFoldChainPlan::from_chain_queries(chains);
     let cardinality_header = build_multimer_cardinality_header(chains);
     let chain_query_rows = build_multimer_padded_query_rows(chains, total_len);
     let chain_unpadded_queries: Vec<Vec<u8>> = chains
         .iter()
         .map(|c| c.residues.iter().map(|r| r.to_ascii_upper()).collect())
         .collect();
-    let disjoint_query_ids =
-        resolve_disjoint_header_tokens(chains.iter().map(|c| c.header), chains.len());
+    let disjoint_query_ids = chain_plan.disjoint_q_ids();
+    let chain_unique_seq_indices = chain_plan.chain_unique_seq_indices();
 
     let view = reader.index_view();
     let meta_index = reader.metadata();
 
-    // Stage 1: Gather pre-decode candidates into a flat 1D CSR grouped by TaxId + per-chain PSSMs.
-    let (per_chain_tax_csr, owned_pssms) = pairing::build_per_chain_tax_csrs_and_pssms(
+    // Stage 1: Gather pre-decode candidates strictly once per unique sequence into flat 1D CSRs + PSSMs.
+    let (unique_tax_csrs, owned_pssms) = pairing::build_unique_tax_csrs_and_pssms(
         reader,
         &view,
         meta_index,
         query,
+        &chain_plan,
         precomputed_hits,
         precomputed_pssms,
     );
-    let chain_pssm_refs: Vec<Option<&QueryPssmProfile>> = (0..chains.len())
-        .map(|idx| {
+    let unique_pssm_refs: Vec<Option<&QueryPssmProfile>> = chain_plan
+        .unique_rep_chain_indices()
+        .iter()
+        .enumerate()
+        .map(|(u_idx, &rep_idx)| {
             precomputed_pssms
-                .get(idx)
+                .get(rep_idx)
                 .copied()
                 .flatten()
-                .or_else(|| owned_pssms.get(idx).and_then(Option::as_ref))
+                .or_else(|| owned_pssms.get(u_idx).and_then(Option::as_ref))
         })
         .collect();
 
-    // Stage 2: Intersect TaxIds present in all M chains via monotonic CSR cursors + sub-order LCA climb.
+    // Stage 2: Intersect TaxIds across unique sequence groups via monotonic CSR cursors + sub-order LCA climb.
+    let grouping = pairing::ChainGroupingPlan::from_chain_plan(&chain_plan);
     let (mut winning, mut ambiguous, _max_subset) = pairing::intersect_species_paralog_tuples(
-        &per_chain_tax_csr,
+        &unique_tax_csrs,
         meta_index,
-        chains.len(),
+        &grouping,
         query.strategy,
+        options.pair_coverage,
     );
 
-    // Sort winning species tuples by descending mean_pct_id, then ascending TaxId, then tuple_idx for determinism.
-    winning.species.sort_unstable_by(|a, b| {
-        b.mean_pct_id
-            .cmp(&a.mean_pct_id)
-            .then_with(|| a.tax_id.cmp(&b.tax_id))
-            .then_with(|| a.tuple_idx.cmp(&b.tuple_idx))
-    });
-    ambiguous.species.sort_unstable_by(|a, b| {
-        b.best_mean_pct_id
-            .cmp(&a.best_mean_pct_id)
-            .then_with(|| a.tax_id.cmp(&b.tax_id))
-    });
-    let cap = query.max_paired_rows.get().min(MAX_COLABFOLD_MSA_ROWS) as usize;
-    winning.species.truncate(cap);
-    ambiguous.species.truncate(cap);
+    // Prioritize higher chain coverage (`present_chains` desc), then mean_pct_id desc, then TaxId asc.
+    let cap = query
+        .max_paired_rows
+        .get()
+        .min(options.filter_mode.max_msa_rows()) as usize;
+    sort_and_cap_stage2_species(&mut winning, &mut ambiguous, cap);
 
     if winning.is_empty() && ambiguous.is_empty() {
         let num_chains_u16 = u16::try_from(chains.len()).unwrap_or(0);
@@ -140,20 +140,23 @@ pub(crate) fn synthesize_paired_msa_with_precomputed<S: VaultStorage>(
             chain_query_rows,
             chain_unpadded_queries,
             disjoint_query_ids,
+            chain_unique_seq_indices,
             slab: PairedMsaSlab::with_num_chains(num_chains_u16),
         });
     }
 
-    // Stage 3: Fetch and align only the needed (chain_idx, cluster_id) pairs and decode winning + PMI-disambiguated rows!
+    // Stage 3: Fetch and align only the needed (unique_seq_idx, cluster_id) pairs and decode winning + PMI-disambiguated rows!
     let slab = pmi_decode::decode_winning_paired_rows(
         reader,
         &pmi_decode::PairedStage3DecodeSpec {
             chains,
-            per_chain_tax_csr: &per_chain_tax_csr,
-            chain_pssms: &chain_pssm_refs,
+            chain_plan: &chain_plan,
+            unique_tax_csrs: &unique_tax_csrs,
+            unique_pssms: &unique_pssm_refs,
             winning: &winning,
             ambiguous: &ambiguous,
             header_format: query.header_format,
+            filter_mode: options.filter_mode,
             cap,
         },
     )?;
@@ -163,8 +166,31 @@ pub(crate) fn synthesize_paired_msa_with_precomputed<S: VaultStorage>(
         chain_query_rows,
         chain_unpadded_queries,
         disjoint_query_ids,
+        chain_unique_seq_indices,
         slab,
     })
+}
+
+fn sort_and_cap_stage2_species(
+    winning: &mut pairing::WinningParalogSet,
+    ambiguous: &mut pairing::AmbiguousSpeciesCsr,
+    cap: usize,
+) {
+    winning.species.sort_unstable_by(|a, b| {
+        b.present_chains
+            .cmp(&a.present_chains)
+            .then_with(|| b.mean_pct_id.cmp(&a.mean_pct_id))
+            .then_with(|| a.tax_id.cmp(&b.tax_id))
+            .then_with(|| a.tuple_idx.cmp(&b.tuple_idx))
+    });
+    ambiguous.species.sort_unstable_by(|a, b| {
+        b.present_chains
+            .cmp(&a.present_chains)
+            .then_with(|| b.best_mean_pct_id.cmp(&a.best_mean_pct_id))
+            .then_with(|| a.tax_id.cmp(&b.tax_id))
+    });
+    winning.species.truncate(cap);
+    ambiguous.species.truncate(cap);
 }
 
 #[inline]

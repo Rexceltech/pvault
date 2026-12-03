@@ -28,7 +28,7 @@ pub(super) struct PreparedExportResidue {
 }
 
 pub(super) struct PreparedExportPayload {
-    pub(super) poly_seq_entries: Vec<(usize, &'static str)>,
+    pub(super) poly_seq_entries: Vec<(usize, Residue)>,
     pub(super) records: Vec<PreparedExportResidue>,
     pub(super) breaks: Vec<UnclosedBackboneBreak>,
 }
@@ -42,7 +42,7 @@ pub(super) struct UnclosedBackboneBreak {
 }
 
 struct ExportPolymerTable {
-    poly_seq_entries: Vec<(usize, &'static str)>,
+    poly_seq_entries: Vec<(usize, Residue)>,
     per_idx0_active: Vec<Option<(usize, Residue)>>,
 }
 
@@ -71,14 +71,14 @@ fn build_export_polymer_table(
             }
             let res = Residue::from_ascii(t_byte).unwrap_or(Residue::X);
             let label_num = poly_seq_entries.len() + 1;
-            poly_seq_entries.push((label_num, residue_to_three_letter(res)));
+            poly_seq_entries.push((label_num, res));
             per_idx0_active.push(Some((label_num, res)));
         }
     } else {
         for (idx0, &res) in spec.native_residues.iter().take(total_residues).enumerate() {
             let poly_off = valid_chi.map_or(idx0, |f| f.polymer_offset_0based(idx0));
             let label_num = poly_off.saturating_add(1);
-            poly_seq_entries.push((label_num, residue_to_three_letter(res)));
+            poly_seq_entries.push((label_num, res));
             per_idx0_active.push(Some((label_num, res)));
         }
     }
@@ -270,6 +270,12 @@ pub(super) fn reconstruct_chain_active_segments(
     }
     if full_len != chain.frame.len() {
         anyhow::bail!("Sequence len {full_len} != frame len {}", chain.frame.len());
+    }
+    if chain.frame.anchors.is_empty() {
+        anyhow::bail!(
+            "Cannot format mmCIF template chain '{}': torsion frame has zero coordinate anchors",
+            chain.chain_id
+        );
     }
     let ranges = normalize_active_mmcif_ranges(chain.active_ranges, full_len);
     if ranges.is_empty() {

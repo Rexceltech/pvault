@@ -1,8 +1,8 @@
 //! Taxonomic Intersection, Sub-Order LCA Climb & Paralog / Operon Pairing (`pvault_query::colabfold::multimer::pairing`).
 
 use super::super::{
-    DEFAULT_MAX_CLUSTERS, MAX_COLABFOLD_MSA_ROWS, MAX_PAIRING_CHAINS, PairedMsaQuery,
-    ParalogPairingStrategy, build_cluster_expansion_pssm,
+    ColabFoldChainPlan, DEFAULT_MAX_CLUSTERS, MAX_COLABFOLD_MSA_ROWS, MAX_PAIRING_CHAINS,
+    MultimerPairCoverage, PairedMsaQuery, ParalogPairingStrategy, build_cluster_expansion_pssm,
 };
 use super::MAX_CANDIDATE_TUPLES_PER_SPECIES;
 use super::MAX_OPERON_TUPLES_PER_SPECIES;
@@ -179,6 +179,7 @@ pub(super) struct ChainTaxCandidate {
 }
 
 const _: () = assert!(core::mem::size_of::<ChainTaxCandidate>() == 24);
+const _: () = assert!(core::mem::size_of::<Option<ChainTaxCandidate>>() == 24);
 
 impl ChainTaxCandidate {
     #[inline]
@@ -606,18 +607,186 @@ impl ChainTaxCsr {
     }
 }
 
+/// Precomputed chain-to-unique-sequence grouping and suffix multiplicities for $O(U)$ Stage-2
+/// species intersection and permutation-invariant `Greedy`/`Complete` early exit
+/// (`INV-CF-CHAIN-PLAN-DEDUP-4`).
+#[derive(Copy, Clone, Debug)]
+pub(super) struct ChainGroupingPlan {
+    pub(super) num_chains: usize,
+    pub(super) num_unique: usize,
+    pub(super) unique_chain_masks: [u32; MAX_PAIRING_CHAINS],
+    pub(super) unique_multiplicities: [usize; MAX_PAIRING_CHAINS],
+    pub(super) remaining_chains_after: [usize; MAX_PAIRING_CHAINS],
+}
+
+impl ChainGroupingPlan {
+    pub(super) fn identity(num_chains: usize) -> Self {
+        let clamped = num_chains.min(MAX_PAIRING_CHAINS);
+        let mut unique_chain_masks = [0u32; MAX_PAIRING_CHAINS];
+        let mut unique_multiplicities = [0usize; MAX_PAIRING_CHAINS];
+        let mut remaining_chains_after = [0usize; MAX_PAIRING_CHAINS];
+        for c in 0..clamped {
+            unique_chain_masks[c] = 1u32 << c;
+            unique_multiplicities[c] = 1;
+            remaining_chains_after[c] = clamped.saturating_sub(1 + c);
+        }
+        Self {
+            num_chains: clamped,
+            num_unique: clamped,
+            unique_chain_masks,
+            unique_multiplicities,
+            remaining_chains_after,
+        }
+    }
+
+    pub(super) fn from_chain_plan(plan: &ColabFoldChainPlan) -> Self {
+        let num_chains = plan.chain_count().min(MAX_PAIRING_CHAINS);
+        let num_unique = plan.unique_chain_count().min(MAX_PAIRING_CHAINS);
+        let mut unique_chain_masks = [0u32; MAX_PAIRING_CHAINS];
+        let mut unique_multiplicities = [0usize; MAX_PAIRING_CHAINS];
+        for entry in plan.entries().iter().take(num_chains) {
+            if entry.unique_seq_idx < num_unique {
+                unique_chain_masks[entry.unique_seq_idx] |= 1u32 << entry.chain_idx;
+                unique_multiplicities[entry.unique_seq_idx] += 1;
+            }
+        }
+        let mut remaining_chains_after = [0usize; MAX_PAIRING_CHAINS];
+        let mut suffix = 0usize;
+        for u in (0..num_unique).rev() {
+            remaining_chains_after[u] = suffix;
+            suffix += unique_multiplicities[u];
+        }
+        Self {
+            num_chains,
+            num_unique,
+            unique_chain_masks,
+            unique_multiplicities,
+            remaining_chains_after,
+        }
+    }
+}
+
+/// Maps active unique-sequence slots (`0..active_unique_count`) back onto original chain masks
+/// and multiplicities so paralog/operon selection runs strictly on distinct sequences and expands
+/// symmetrically onto identical chain copies (`INV-CF-CHAIN-PLAN-DEDUP-4`).
+#[derive(Copy, Clone)]
+struct SpeciesExpansionMap {
+    num_chains: usize,
+    active_unique_count: usize,
+    present_chains: u8,
+    present_chain_mask: u32,
+    slot_chain_masks: [u32; MAX_PAIRING_CHAINS],
+    slot_multiplicities: [u32; MAX_PAIRING_CHAINS],
+}
+
+impl SpeciesExpansionMap {
+    fn empty(num_chains: usize) -> Self {
+        Self {
+            num_chains: num_chains.min(MAX_PAIRING_CHAINS),
+            active_unique_count: 0,
+            present_chains: 0,
+            present_chain_mask: 0,
+            slot_chain_masks: [0u32; MAX_PAIRING_CHAINS],
+            slot_multiplicities: [0u32; MAX_PAIRING_CHAINS],
+        }
+    }
+
+    #[cfg(test)]
+    fn identity_complete(num_chains: usize) -> Self {
+        let clamped = num_chains.min(MAX_PAIRING_CHAINS);
+        let present_chain_mask = if clamped >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << clamped) - 1
+        };
+        let mut slot_chain_masks = [0u32; MAX_PAIRING_CHAINS];
+        let mut slot_multiplicities = [0u32; MAX_PAIRING_CHAINS];
+        for c in 0..clamped {
+            slot_chain_masks[c] = 1u32 << c;
+            slot_multiplicities[c] = 1;
+        }
+        Self {
+            num_chains: clamped,
+            active_unique_count: clamped,
+            present_chains: u8::try_from(clamped).unwrap_or(u8::MAX),
+            present_chain_mask,
+            slot_chain_masks,
+            slot_multiplicities,
+        }
+    }
+
+    #[inline]
+    fn populate_active<'a>(
+        &mut self,
+        grouping: &ChainGroupingPlan,
+        permitted_unique_mask: u32,
+        unique_lists: &[&'a [ChainTaxCandidate]; MAX_PAIRING_CHAINS],
+        active_unique_lists: &mut [&'a [ChainTaxCandidate]; MAX_PAIRING_CHAINS],
+    ) {
+        let mut active_unique_count = 0usize;
+        let mut present_chain_mask = 0u32;
+        for u_idx in 0..grouping.num_unique {
+            if (permitted_unique_mask & (1u32 << u_idx)) != 0 {
+                let mask = grouping.unique_chain_masks[u_idx];
+                active_unique_lists[active_unique_count] = unique_lists[u_idx];
+                self.slot_chain_masks[active_unique_count] = mask;
+                self.slot_multiplicities[active_unique_count] =
+                    u32::try_from(grouping.unique_multiplicities[u_idx]).unwrap_or(1);
+                present_chain_mask |= mask;
+                active_unique_count += 1;
+            }
+        }
+        self.num_chains = grouping.num_chains;
+        self.active_unique_count = active_unique_count;
+        self.present_chain_mask = present_chain_mask;
+        self.present_chains = u8::try_from(present_chain_mask.count_ones()).unwrap_or(u8::MAX);
+    }
+
+    /// Expands an `active_unique_count`-slot tuple into `dst[..self.num_chains]`, avoiding
+    /// 768-byte full-`MAX_PAIRING_CHAINS` zeroing on typical 2–8 chain complexes.
+    #[inline]
+    fn expand_tuple_into(
+        &self,
+        active_tuple: &[ChainTaxCandidate],
+        dst: &mut [Option<ChainTaxCandidate>],
+    ) -> u8 {
+        debug_assert_eq!(dst.len(), self.num_chains);
+        dst.fill(None);
+        let mut sum_pct = 0u32;
+        for (slot, &cand) in active_tuple
+            .iter()
+            .enumerate()
+            .take(self.active_unique_count)
+        {
+            let mut mask = self.slot_chain_masks[slot];
+            while mask != 0 {
+                let c_idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if c_idx < self.num_chains {
+                    dst[c_idx] = Some(cand);
+                }
+            }
+            sum_pct += u32::from(cand.pct_id) * self.slot_multiplicities[slot];
+        }
+        let denom = u32::from(self.present_chains).max(1);
+        u8::try_from(sum_pct / denom).unwrap_or(100)
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(super) struct WinningSpeciesMeta {
     pub(super) tax_id: TaxId,
     pub(super) mean_pct_id: u8,
+    pub(super) present_chains: u8,
+    pub(super) present_chain_mask: u32,
     pub(super) tuple_idx: u32,
 }
 
-/// Flat strided 1D arena holding the winning `M`-chain [`ChainTaxCandidate`] tuples across species.
+/// Flat strided 1D arena holding the winning `M`-chain [`Option<ChainTaxCandidate>`] tuples across species.
 pub(super) struct WinningParalogSet {
     num_chains: usize,
     pub(super) species: Vec<WinningSpeciesMeta>,
-    candidates_arena: Vec<ChainTaxCandidate>,
+    candidates_arena: Vec<Option<ChainTaxCandidate>>,
 }
 
 impl WinningParalogSet {
@@ -639,19 +808,28 @@ impl WinningParalogSet {
         clippy::cast_possible_truncation,
         reason = "species count is bounded by distinct TaxIds in the vault (<= u32::MAX)"
     )]
-    fn push_tuple(&mut self, tax_id: TaxId, mean_pct_id: u8, tuple: &[ChainTaxCandidate]) {
+    fn push_tuple(
+        &mut self,
+        tax_id: TaxId,
+        mean_pct_id: u8,
+        present_chains: u8,
+        present_chain_mask: u32,
+        tuple: &[Option<ChainTaxCandidate>],
+    ) {
         debug_assert_eq!(tuple.len(), self.num_chains);
         let tuple_idx = self.species.len() as u32;
         self.species.push(WinningSpeciesMeta {
             tax_id,
             mean_pct_id,
+            present_chains,
+            present_chain_mask,
             tuple_idx,
         });
         self.candidates_arena.extend_from_slice(tuple);
     }
 
     #[inline]
-    pub(super) fn tuple_slice(&self, tuple_idx: u32) -> &[ChainTaxCandidate] {
+    pub(super) fn tuple_slice(&self, tuple_idx: u32) -> &[Option<ChainTaxCandidate>] {
         let start = (tuple_idx as usize) * self.num_chains;
         &self.candidates_arena[start..start + self.num_chains]
     }
@@ -661,6 +839,8 @@ impl WinningParalogSet {
 pub(super) struct AmbiguousSpeciesMeta {
     pub(super) tax_id: TaxId,
     pub(super) best_mean_pct_id: u8,
+    pub(super) present_chains: u8,
+    pub(super) present_chain_mask: u32,
     pub(super) species_idx: u32,
 }
 
@@ -671,7 +851,7 @@ pub(super) struct AmbiguousSpeciesCsr {
     pub(super) species: Vec<AmbiguousSpeciesMeta>,
     tuple_offsets: Vec<u32>,
     pub(super) tuple_mean_pct_ids: Vec<u8>,
-    candidates_arena: Vec<ChainTaxCandidate>,
+    candidates_arena: Vec<Option<ChainTaxCandidate>>,
 }
 
 impl AmbiguousSpeciesCsr {
@@ -694,26 +874,29 @@ impl AmbiguousSpeciesCsr {
         clippy::cast_possible_truncation,
         reason = "species and candidate tuple counts are bounded by vault TaxIds (<= u32::MAX)"
     )]
-    fn push_species_tuples(
+    fn push_species_flat_tuples(
         &mut self,
         tax_id: TaxId,
-        tuples: &[([ChainTaxCandidate; MAX_PAIRING_CHAINS], u8)],
+        present_chains: u8,
+        present_chain_mask: u32,
+        flat_tuples: &[Option<ChainTaxCandidate>],
+        means: &[u8],
     ) {
-        if tuples.is_empty() {
+        if means.is_empty() {
             return;
         }
+        debug_assert_eq!(flat_tuples.len(), means.len() * self.num_chains);
         let species_idx = self.species.len() as u32;
-        let best_mean_pct_id = tuples.iter().map(|&(_, pct)| pct).max().unwrap_or(0);
+        let best_mean_pct_id = means.iter().copied().max().unwrap_or(0);
         self.species.push(AmbiguousSpeciesMeta {
             tax_id,
             best_mean_pct_id,
+            present_chains,
+            present_chain_mask,
             species_idx,
         });
-        for &(ref tup, mean_pct) in tuples {
-            self.tuple_mean_pct_ids.push(mean_pct);
-            self.candidates_arena
-                .extend_from_slice(&tup[..self.num_chains]);
-        }
+        self.tuple_mean_pct_ids.extend_from_slice(means);
+        self.candidates_arena.extend_from_slice(flat_tuples);
         self.tuple_offsets
             .push(self.tuple_mean_pct_ids.len() as u32);
     }
@@ -726,28 +909,31 @@ impl AmbiguousSpeciesCsr {
     }
 
     #[inline]
-    pub(super) fn tuple_slice(&self, tuple_idx: usize) -> &[ChainTaxCandidate] {
+    pub(super) fn tuple_slice(&self, tuple_idx: usize) -> &[Option<ChainTaxCandidate>] {
         let start = tuple_idx * self.num_chains;
         &self.candidates_arena[start..start + self.num_chains]
     }
 }
 
-pub(super) fn build_per_chain_tax_csrs_and_pssms<S: VaultStorage>(
+pub(super) fn build_unique_tax_csrs_and_pssms<S: VaultStorage>(
     reader: &VaultReader<S>,
     view: &pvault_storage::format::PinnedIndexView<'_>,
     meta_index: &pvault_storage::metadata::MetadataIndex,
     query: &PairedMsaQuery<'_>,
+    chain_plan: &ColabFoldChainPlan,
     precomputed_hits: Option<&[&[TransitiveClusterHit]]>,
     precomputed_pssms: &[Option<&QueryPssmProfile>],
 ) -> (Vec<ChainTaxCsr>, Vec<Option<QueryPssmProfile>>) {
-    let mut per_chain_tax_csr = Vec::with_capacity(query.chains.len());
-    let mut owned_pssms = Vec::with_capacity(query.chains.len());
+    let unique_reps = chain_plan.unique_rep_chain_indices();
+    let mut unique_tax_csr = Vec::with_capacity(unique_reps.len());
+    let mut owned_pssms = Vec::with_capacity(unique_reps.len());
     let max_clusters = usize::from(query.max_clusters_per_chain.get());
 
-    for (idx, chain) in query.chains.iter().enumerate() {
+    for &rep_idx in unique_reps {
+        let chain = &query.chains[rep_idx];
         let owned_hits;
         let hits_slice: &[TransitiveClusterHit] =
-            if let Some(existing) = precomputed_hits.and_then(|s| s.get(idx)).copied() {
+            if let Some(existing) = precomputed_hits.and_then(|s| s.get(rep_idx)).copied() {
                 &existing[..existing.len().min(max_clusters)]
             } else {
                 let mut searched = reader.search_homologous_clusters_with_params(
@@ -771,7 +957,7 @@ pub(super) fn build_per_chain_tax_csrs_and_pssms<S: VaultStorage>(
                 owned_hits = searched;
                 owned_hits.as_slice()
             };
-        let pssm_opt = if precomputed_pssms.get(idx).copied().flatten().is_some() {
+        let pssm_opt = if precomputed_pssms.get(rep_idx).copied().flatten().is_some() {
             None
         } else {
             let unconstrained = crate::reader::ClusterFacetFilter::default();
@@ -780,7 +966,7 @@ pub(super) fn build_per_chain_tax_csrs_and_pssms<S: VaultStorage>(
         owned_pssms.push(pssm_opt);
 
         let query_len = u16::try_from(chain.residues.len()).unwrap_or(u16::MAX);
-        per_chain_tax_csr.push(build_chain_tax_csr_from_input(
+        unique_tax_csr.push(build_chain_tax_csr_from_input(
             view,
             meta_index,
             MultimerChainTaxInput {
@@ -791,7 +977,7 @@ pub(super) fn build_per_chain_tax_csrs_and_pssms<S: VaultStorage>(
             true,
         ));
     }
-    (per_chain_tax_csr, owned_pssms)
+    (unique_tax_csr, owned_pssms)
 }
 
 #[inline]
@@ -1141,6 +1327,7 @@ fn serials_are_operon_proximal(serials: &[AccessionSerial], max_rank_delta: u32)
         .all(|w| w[1].saturating_sub(w[0]) <= max_delta_u64)
 }
 
+#[cfg(test)]
 #[inline]
 fn tuple_has_distinct_seq_ids(tuple: &[ChainTaxCandidate]) -> bool {
     for i in 0..tuple.len() {
@@ -1153,6 +1340,7 @@ fn tuple_has_distinct_seq_ids(tuple: &[ChainTaxCandidate]) -> bool {
     true
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn is_tuple_operon_proximal(tuple: &[ChainTaxCandidate], max_rank_delta: u32) -> bool {
     let n = tuple.len();
@@ -1172,25 +1360,55 @@ pub(super) fn is_tuple_operon_proximal(tuple: &[ChainTaxCandidate], max_rank_del
     serials_are_operon_proximal(&serials[..n], max_rank_delta)
 }
 
-fn is_tuple_operon_proximal_for_strategy(
-    tuple: &[ChainTaxCandidate],
+fn is_opt_tuple_operon_proximal_for_strategy(
+    tuple: &[Option<ChainTaxCandidate>],
     strategy: ParalogPairingStrategy,
     meta_index: &pvault_storage::metadata::MetadataIndex,
 ) -> bool {
-    let max_delta = operon_max_rank_delta_for_strategy(strategy);
-    if matches!(strategy, ParalogPairingStrategy::OperonProximity { .. }) {
-        return is_tuple_operon_proximal(tuple, max_delta);
-    }
     let n = tuple.len();
-    if !(2..=MAX_PAIRING_CHAINS).contains(&n) || !tuple_has_distinct_seq_ids(tuple) {
+    if !(2..=MAX_PAIRING_CHAINS).contains(&n) {
         return false;
     }
+    let max_delta = operon_max_rank_delta_for_strategy(strategy);
+    let use_precomputed = matches!(strategy, ParalogPairingStrategy::OperonProximity { .. });
+    // Fast zero-buffer register path for 2-chain dimers (dominates hot preflight counting).
+    if let [Some(a), Some(b)] = *tuple {
+        if a.seq_id == b.seq_id {
+            return false;
+        }
+        let (sa, sb) = if use_precomputed {
+            (a.operon_serial(), b.operon_serial())
+        } else {
+            (
+                resolve_candidate_operon_serial(meta_index, a),
+                resolve_candidate_operon_serial(meta_index, b),
+            )
+        };
+        return sa
+            .zip(sb)
+            .is_some_and(|(x, y)| x.distance(y).is_some_and(|d| d <= u64::from(max_delta)));
+    }
+    // General 3..=32 chain path with zero 768-byte dense copy.
     let mut serials = [AccessionSerial {
         namespace: AccessionSerialNamespace::RefSeqNp,
         serial: 0,
     }; MAX_PAIRING_CHAINS];
-    for (idx, &cand) in tuple.iter().enumerate() {
-        let Some(s) = resolve_candidate_operon_serial(meta_index, cand) else {
+    for (idx, opt_cand) in tuple.iter().enumerate() {
+        let Some(cand) = *opt_cand else {
+            return false;
+        };
+        if tuple[..idx]
+            .iter()
+            .any(|prev| prev.is_some_and(|p| p.seq_id == cand.seq_id))
+        {
+            return false;
+        }
+        let resolved = if use_precomputed {
+            cand.operon_serial()
+        } else {
+            resolve_candidate_operon_serial(meta_index, cand)
+        };
+        let Some(s) = resolved else {
             return false;
         };
         serials[idx] = s;
@@ -1236,8 +1454,14 @@ pub fn collect_paired_species_summary_and_taxa_from_hits<S: VaultStorage>(
             false,
         ));
     }
-    let (winning, ambiguous, max_subset_chains_paired) =
-        intersect_species_paralog_tuples(&per_chain_tax_csr, meta_index, num_chains, strategy);
+    let grouping = ChainGroupingPlan::identity(num_chains);
+    let (winning, ambiguous, max_subset_chains_paired) = intersect_species_paralog_tuples(
+        &per_chain_tax_csr,
+        meta_index,
+        &grouping,
+        strategy,
+        MultimerPairCoverage::Complete,
+    );
     let pvtax = meta_index.taxonomy().map(std::sync::Arc::as_ref);
     let cap = MAX_COLABFOLD_MSA_ROWS as usize;
     let paired_species_count = (winning.species.len() + ambiguous.species.len()).min(cap);
@@ -1246,7 +1470,7 @@ pub fn collect_paired_species_summary_and_taxa_from_hits<S: VaultStorage>(
     for sp in winning.species.iter().take(cap) {
         paired_tax_ids.push(sp.tax_id);
         if classify_operon_taxonomy_eligibility(pvtax, sp.tax_id).is_eligible()
-            && is_tuple_operon_proximal_for_strategy(
+            && is_opt_tuple_operon_proximal_for_strategy(
                 winning.tuple_slice(sp.tuple_idx),
                 strategy,
                 meta_index,
@@ -1263,7 +1487,7 @@ pub fn collect_paired_species_summary_and_taxa_from_hits<S: VaultStorage>(
         }
         let range = ambiguous.tuple_range(sp.species_idx);
         if range.into_iter().any(|t_idx| {
-            is_tuple_operon_proximal_for_strategy(
+            is_opt_tuple_operon_proximal_for_strategy(
                 ambiguous.tuple_slice(t_idx),
                 strategy,
                 meta_index,
@@ -1316,12 +1540,12 @@ fn collect_candidate_species_union(per_chain_tax_csr: &[ChainTaxCsr]) -> Vec<Tax
 fn build_chain_clade_profiles(
     pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
     per_chain_tax_csr: &[ChainTaxCsr],
-    num_chains: usize,
+    num_unique: usize,
     clade_cache: &mut CladeProjectionCache,
 ) -> Vec<ChainTaxonCladeProfile> {
-    let mut profiles = Vec::with_capacity(num_chains);
+    let mut profiles = Vec::with_capacity(num_unique);
     let mut lca_scratch: Vec<TaxId> = Vec::new();
-    for csr in per_chain_tax_csr.iter().take(num_chains) {
+    for csr in per_chain_tax_csr.iter().take(num_unique) {
         if csr.lca_by_tax_id.is_empty() {
             profiles.push(ChainTaxonCladeProfile::from_admitted_sorted_taxa(
                 pvtax,
@@ -1350,26 +1574,27 @@ struct ChainCladeFilterCtx<'a> {
 }
 
 impl ChainCladeFilterCtx<'_> {
-    fn filter_permitted_chains(
+    fn filter_permitted_unique_groups(
         &self,
         clade_cache: &mut CladeProjectionCache,
         tax_id: TaxId,
-        raw_mask: u16,
-    ) -> u16 {
+        raw_unique_mask: u32,
+    ) -> u32 {
         let Some(tax) = self.pvtax else {
-            return raw_mask;
+            return raw_unique_mask;
         };
         if !self.has_any_dominant_depth {
-            return raw_mask;
+            return raw_unique_mask;
         }
         let Some(anchor) = clade_cache.resolve_major_clade(tax, tax_id) else {
-            return raw_mask;
+            return raw_unique_mask;
         };
 
-        let mut post_l1_mask = 0u16;
-        for (c_idx, profile) in self.profiles.iter().enumerate() {
-            let bit = 1u16 << c_idx;
-            if (raw_mask & bit) != 0 && profile.classify_anchor_layer1(anchor).is_permitted() {
+        let mut post_l1_mask = 0u32;
+        for (u_idx, profile) in self.profiles.iter().enumerate() {
+            let bit = 1u32 << u_idx;
+            if (raw_unique_mask & bit) != 0 && profile.classify_anchor_layer1(anchor).is_permitted()
+            {
                 post_l1_mask |= bit;
             }
         }
@@ -1377,15 +1602,15 @@ impl ChainCladeFilterCtx<'_> {
             return post_l1_mask;
         }
 
-        // Layer 2 evaluates every chain symmetrically against the immutable post-Layer-1 set `post_l1_mask`
-        // to preserve strict chain-order permutation invariance (`INV-WAVE3-MULTIMER-LCA-EULER-6`).
-        let mut post_l2_mask = 0u16;
-        for (c_idx, profile) in self.profiles.iter().enumerate() {
-            let bit = 1u16 << c_idx;
+        // Layer 2 evaluates every unique group symmetrically against the immutable post-Layer-1 set
+        // `post_l1_mask` to preserve strict chain-order permutation invariance (`INV-WAVE3-MULTIMER-LCA-EULER-6`).
+        let mut post_l2_mask = 0u32;
+        for (u_idx, profile) in self.profiles.iter().enumerate() {
+            let bit = 1u32 << u_idx;
             if (post_l1_mask & bit) == 0 {
                 continue;
             }
-            let has_discordant_partner = (post_l1_mask & self.discordance.partner_mask(c_idx)) != 0;
+            let has_discordant_partner = (post_l1_mask & self.discordance.partner_mask(u_idx)) != 0;
             if !has_discordant_partner || profile.classify_anchor_layer2(anchor).is_permitted() {
                 post_l2_mask |= bit;
             }
@@ -1400,20 +1625,88 @@ struct SpeciesDispatchCtx<'a> {
     strategy: ParalogPairingStrategy,
 }
 
+/// Reusable flat scratch arenas for per-species paralog tuple enumeration, eliminating
+/// per-species heap allocations and `[Option<ChainTaxCandidate>; 32]` (768 B) copies.
+struct SpeciesEnumerationScratch {
+    cand_tuples_flat: Vec<Option<ChainTaxCandidate>>,
+    cand_means: Vec<u8>,
+    alt_flat: Vec<ChainTaxCandidate>,
+    alt_keys: Vec<(u32, usize)>,
+    sorted_list: Vec<ChainTaxCandidate>,
+    expanded_tmp: Vec<Option<ChainTaxCandidate>>,
+    primary_buf: Vec<ChainTaxCandidate>,
+}
+
+impl SpeciesEnumerationScratch {
+    fn new(num_chains: usize) -> Self {
+        Self {
+            cand_tuples_flat: Vec::with_capacity(MAX_CANDIDATE_TUPLES_PER_SPECIES * num_chains),
+            cand_means: Vec::with_capacity(MAX_CANDIDATE_TUPLES_PER_SPECIES),
+            alt_flat: Vec::new(),
+            alt_keys: Vec::new(),
+            sorted_list: Vec::new(),
+            expanded_tmp: vec![None; num_chains],
+            primary_buf: Vec::with_capacity(num_chains),
+        }
+    }
+}
+
+struct SpeciesPairingOutputs<'a> {
+    resolved_vecs: Option<&'a mut [Vec<ChainTaxCandidate>; MAX_PAIRING_CHAINS]>,
+    scratch: &'a mut SpeciesEnumerationScratch,
+    winning: &'a mut WinningParalogSet,
+    ambiguous: &'a mut AmbiguousSpeciesCsr,
+}
+
+fn select_homomer_best_candidate(list: &[ChainTaxCandidate]) -> Option<ChainTaxCandidate> {
+    let mut best: Option<ChainTaxCandidate> = None;
+    for &c in list {
+        let is_better = best.is_none_or(|cur| {
+            c.pct_id > cur.pct_id || (c.pct_id == cur.pct_id && c.seq_id.get() < cur.seq_id.get())
+        });
+        if is_better {
+            best = Some(c);
+        }
+    }
+    best
+}
+
 fn dispatch_species_paralog_pairing(
     dispatch_ctx: &SpeciesDispatchCtx<'_>,
     tax_id: TaxId,
-    chain_lists: &[&[ChainTaxCandidate]],
-    resolved_vecs: Option<&mut [Vec<ChainTaxCandidate>; MAX_PAIRING_CHAINS]>,
-    winning: &mut WinningParalogSet,
-    ambiguous: &mut AmbiguousSpeciesCsr,
+    active_unique_lists: &[&[ChainTaxCandidate]],
+    expansion: &SpeciesExpansionMap,
+    outputs: &mut SpeciesPairingOutputs<'_>,
 ) {
-    let num_chains = chain_lists.len();
+    let active_unique = active_unique_lists.len();
+    if active_unique == 0 {
+        return;
+    }
+    if active_unique == 1 {
+        // Pure homomer (`A:A`, `A:A:A:A`) or identical-copy subset under `Greedy`:
+        // pick the highest-identity ortholog and broadcast symmetrically across all active copies.
+        if let Some(best) = select_homomer_best_candidate(active_unique_lists[0]) {
+            let mean_pct = expansion.expand_tuple_into(&[best], &mut outputs.scratch.expanded_tmp);
+            outputs.winning.push_tuple(
+                tax_id,
+                mean_pct,
+                expansion.present_chains,
+                expansion.present_chain_mask,
+                &outputs.scratch.expanded_tmp,
+            );
+        }
+        return;
+    }
+
     let operon_gate = classify_operon_taxonomy_eligibility(dispatch_ctx.pvtax, tax_id);
     if operon_gate.is_eligible()
-        && let Some(vecs) = resolved_vecs
+        && let Some(vecs) = outputs.resolved_vecs.as_deref_mut()
     {
-        for (src, dst) in chain_lists.iter().zip(vecs.iter_mut()).take(num_chains) {
+        for (src, dst) in active_unique_lists
+            .iter()
+            .zip(vecs.iter_mut())
+            .take(active_unique)
+        {
             dst.clear();
             dst.reserve(src.len());
             for &cand in *src {
@@ -1431,21 +1724,25 @@ fn dispatch_species_paralog_pairing(
         }
         let active_refs: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] =
             core::array::from_fn(|i| vecs[i].as_slice());
-        append_species_paralog_candidates(
+        append_species_paralog_candidates_expanded(
             tax_id,
-            &active_refs[..num_chains],
+            &active_refs[..active_unique],
             SpeciesPairingCtx {
                 strategy: dispatch_ctx.strategy,
                 operon_gate,
                 lazy_meta: None,
             },
-            winning,
-            ambiguous,
+            expansion,
+            SpeciesAppendSink {
+                scratch: outputs.scratch,
+                winning: outputs.winning,
+                ambiguous: outputs.ambiguous,
+            },
         );
     } else {
-        append_species_paralog_candidates(
+        append_species_paralog_candidates_expanded(
             tax_id,
-            chain_lists,
+            active_unique_lists,
             SpeciesPairingCtx {
                 strategy: if operon_gate.is_eligible() {
                     dispatch_ctx.strategy
@@ -1455,27 +1752,79 @@ fn dispatch_species_paralog_pairing(
                 operon_gate,
                 lazy_meta: operon_gate.is_eligible().then_some(dispatch_ctx.meta_index),
             },
-            winning,
-            ambiguous,
+            expansion,
+            SpeciesAppendSink {
+                scratch: outputs.scratch,
+                winning: outputs.winning,
+                ambiguous: outputs.ambiguous,
+            },
         );
     }
 }
 
+struct SpeciesScanCtx<'a> {
+    unique_tax_csrs: &'a [ChainTaxCsr],
+    grouping: &'a ChainGroupingPlan,
+    pvtax: Option<&'a pvault_storage::taxonomy::TaxPvtaxView>,
+    pair_coverage: MultimerPairCoverage,
+}
+
+#[inline]
+fn collect_species_unique_candidates<'a>(
+    scan: &SpeciesScanCtx<'a>,
+    tax_id: TaxId,
+    raw_max_subset: usize,
+    cursors: &mut [usize; MAX_PAIRING_CHAINS],
+    unique_lists: &mut [&'a [ChainTaxCandidate]; MAX_PAIRING_CHAINS],
+) -> (u32, usize) {
+    let mut raw_unique_mask = 0u32;
+    let mut raw_chain_count = 0usize;
+    for (u_idx, csr) in scan
+        .unique_tax_csrs
+        .iter()
+        .enumerate()
+        .take(scan.grouping.num_unique)
+    {
+        let found = csr.lookup_from(tax_id, &mut cursors[u_idx]).or_else(|| {
+            scan.pvtax
+                .and_then(|tax| lookup_lca_ancestor_candidate(csr, tax, tax_id))
+        });
+        if let Some(cands) = found {
+            unique_lists[u_idx] = cands;
+            raw_unique_mask |= 1u32 << u_idx;
+            raw_chain_count += scan.grouping.unique_multiplicities[u_idx];
+        } else {
+            let max_possible = raw_chain_count + scan.grouping.remaining_chains_after[u_idx];
+            let can_prune = match scan.pair_coverage {
+                MultimerPairCoverage::Complete => max_possible <= raw_max_subset,
+                MultimerPairCoverage::Greedy => max_possible < 2,
+            };
+            if can_prune {
+                break;
+            }
+        }
+    }
+    (raw_unique_mask, raw_chain_count)
+}
+
 pub(super) fn intersect_species_paralog_tuples(
-    per_chain_tax_csr: &[ChainTaxCsr],
+    unique_tax_csrs: &[ChainTaxCsr],
     meta_index: &pvault_storage::metadata::MetadataIndex,
-    num_chains: usize,
+    grouping: &ChainGroupingPlan,
     strategy: ParalogPairingStrategy,
+    pair_coverage: MultimerPairCoverage,
 ) -> (WinningParalogSet, AmbiguousSpeciesCsr, u8) {
+    let num_chains = grouping.num_chains;
+    let num_unique = grouping.num_unique;
     let mut winning = WinningParalogSet::new(num_chains);
     let mut ambiguous = AmbiguousSpeciesCsr::new(num_chains);
-    if per_chain_tax_csr.is_empty() || num_chains == 0 {
+    if unique_tax_csrs.is_empty() || num_chains == 0 || num_unique == 0 {
         return (winning, ambiguous, 0);
     }
     let pvtax = meta_index.taxonomy().map(std::sync::Arc::as_ref);
     let mut clade_cache = CladeProjectionCache::new(pvtax);
     let clade_profiles =
-        build_chain_clade_profiles(pvtax, per_chain_tax_csr, num_chains, &mut clade_cache);
+        build_chain_clade_profiles(pvtax, unique_tax_csrs, num_unique, &mut clade_cache);
     let discordance = CrossChainDiscordanceMatrix::from_profiles(&clade_profiles);
     let clade_filter = ChainCladeFilterCtx {
         pvtax,
@@ -1490,50 +1839,69 @@ pub(super) fn intersect_species_paralog_tuples(
         pvtax,
         strategy,
     };
-    let candidate_species = collect_candidate_species_union(per_chain_tax_csr);
+    let candidate_species = collect_candidate_species_union(&unique_tax_csrs[..num_unique]);
     let mut cursors = [0usize; MAX_PAIRING_CHAINS];
-    let mut chain_lists: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] = [&[]; MAX_PAIRING_CHAINS];
+    let mut unique_lists: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] = [&[]; MAX_PAIRING_CHAINS];
+    let mut active_unique_lists: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] =
+        [&[]; MAX_PAIRING_CHAINS];
+    let mut expansion = SpeciesExpansionMap::empty(num_chains);
+    let mut scratch = SpeciesEnumerationScratch::new(num_chains);
     let mut resolved_vecs: Option<[Vec<ChainTaxCandidate>; MAX_PAIRING_CHAINS]> =
         matches!(strategy, ParalogPairingStrategy::OperonProximity { .. })
             .then(|| core::array::from_fn(|_| Vec::new()));
     let mut raw_max_subset = 0usize;
+    let min_required_chains = match pair_coverage {
+        MultimerPairCoverage::Complete => num_chains,
+        MultimerPairCoverage::Greedy => 2,
+    };
+
+    let scan_ctx = SpeciesScanCtx {
+        unique_tax_csrs,
+        grouping,
+        pvtax,
+        pair_coverage,
+    };
 
     for &tax_id in &candidate_species {
         if clade_cache.is_synthetic_or_vector(pvtax, tax_id) {
             continue;
         }
-        let mut raw_mask = 0u16;
-        let mut raw_count = 0usize;
-        for (c_idx, csr) in per_chain_tax_csr.iter().enumerate().take(num_chains) {
-            let found = csr
-                .lookup_from(tax_id, &mut cursors[c_idx])
-                .or_else(|| pvtax.and_then(|tax| lookup_lca_ancestor_candidate(csr, tax, tax_id)));
-            if let Some(cands) = found {
-                chain_lists[c_idx] = cands;
-                raw_mask |= 1u16 << c_idx;
-                raw_count += 1;
-            } else if raw_count + (num_chains - 1 - c_idx) <= raw_max_subset {
-                break;
-            }
-        }
-        if raw_count < 2 {
-            raw_max_subset = raw_max_subset.max(raw_count);
+        let (raw_unique_mask, raw_chain_count) = collect_species_unique_candidates(
+            &scan_ctx,
+            tax_id,
+            raw_max_subset,
+            &mut cursors,
+            &mut unique_lists,
+        );
+        if raw_chain_count < 2 {
+            raw_max_subset = raw_max_subset.max(raw_chain_count);
             continue;
         }
-        let permitted_mask =
-            clade_filter.filter_permitted_chains(&mut clade_cache, tax_id, raw_mask);
-        let present_chains = permitted_mask.count_ones() as usize;
+        let permitted_unique_mask =
+            clade_filter.filter_permitted_unique_groups(&mut clade_cache, tax_id, raw_unique_mask);
+        expansion.populate_active(
+            grouping,
+            permitted_unique_mask,
+            &unique_lists,
+            &mut active_unique_lists,
+        );
+        let present_chains = usize::from(expansion.present_chains);
         raw_max_subset = raw_max_subset.max(present_chains);
-        if present_chains < num_chains {
+        if present_chains < min_required_chains {
             continue;
         }
+        let mut outputs = SpeciesPairingOutputs {
+            resolved_vecs: resolved_vecs.as_mut(),
+            scratch: &mut scratch,
+            winning: &mut winning,
+            ambiguous: &mut ambiguous,
+        };
         dispatch_species_paralog_pairing(
             &dispatch_ctx,
             tax_id,
-            &chain_lists[..num_chains],
-            resolved_vecs.as_mut(),
-            &mut winning,
-            &mut ambiguous,
+            &active_unique_lists[..expansion.active_unique_count],
+            &expansion,
+            &mut outputs,
         );
     }
     let max_subset = if raw_max_subset >= 2 {
@@ -1544,6 +1912,13 @@ pub(super) fn intersect_species_paralog_tuples(
     (winning, ambiguous, max_subset)
 }
 
+struct SpeciesAppendSink<'a> {
+    scratch: &'a mut SpeciesEnumerationScratch,
+    winning: &'a mut WinningParalogSet,
+    ambiguous: &'a mut AmbiguousSpeciesCsr,
+}
+
+#[cfg(test)]
 pub(super) fn append_species_paralog_candidates(
     tax_id: TaxId,
     chain_lists: &[&[ChainTaxCandidate]],
@@ -1551,6 +1926,33 @@ pub(super) fn append_species_paralog_candidates(
     winning: &mut WinningParalogSet,
     ambiguous: &mut AmbiguousSpeciesCsr,
 ) {
+    let expansion = SpeciesExpansionMap::identity_complete(chain_lists.len());
+    let mut scratch = SpeciesEnumerationScratch::new(chain_lists.len());
+    append_species_paralog_candidates_expanded(
+        tax_id,
+        chain_lists,
+        ctx,
+        &expansion,
+        SpeciesAppendSink {
+            scratch: &mut scratch,
+            winning,
+            ambiguous,
+        },
+    );
+}
+
+fn append_species_paralog_candidates_expanded(
+    tax_id: TaxId,
+    chain_lists: &[&[ChainTaxCandidate]],
+    ctx: SpeciesPairingCtx<'_>,
+    expansion: &SpeciesExpansionMap,
+    sink: SpeciesAppendSink<'_>,
+) {
+    let SpeciesAppendSink {
+        scratch,
+        winning,
+        ambiguous,
+    } = sink;
     let Some(&first_list) = chain_lists.first() else {
         return;
     };
@@ -1560,7 +1962,6 @@ pub(super) fn append_species_paralog_candidates(
     if chain_lists.iter().any(|l| l.is_empty()) {
         return;
     }
-    let num_chains = chain_lists.len();
 
     if ctx.operon_gate.is_eligible()
         && let ParalogPairingStrategy::OperonProximity { max_rank_delta } = ctx.strategy
@@ -1569,7 +1970,8 @@ pub(super) fn append_species_paralog_candidates(
             tax_id,
             chain_lists,
             max_rank_delta.get(),
-            first_seed,
+            expansion,
+            &mut scratch.expanded_tmp,
             winning,
         );
         if extracted > 0 {
@@ -1578,14 +1980,51 @@ pub(super) fn append_species_paralog_candidates(
         // Fallback when a prokaryotic species has 0 operon-proximal pairs.
     }
 
-    let cand_tuples = enumerate_candidate_paralog_tuples(chain_lists, first_seed, ctx);
-    match cand_tuples.as_slice() {
-        [] => {}
-        [(only_tup, mean_pct)] => {
-            winning.push_tuple(tax_id, *mean_pct, &only_tup[..num_chains]);
+    // Zero-allocation fast path for unambiguous 1-candidate-per-chain species.
+    if chain_lists.iter().all(|l| l.len() == 1) {
+        let num_active = chain_lists.len();
+        scratch.primary_buf.clear();
+        for &l in chain_lists {
+            let cand = l[0];
+            if scratch.primary_buf.iter().any(|p| p.seq_id == cand.seq_id) {
+                return;
+            }
+            scratch.primary_buf.push(cand);
         }
-        many => {
-            ambiguous.push_species_tuples(tax_id, many);
+        let mean_pct = expansion.expand_tuple_into(
+            &scratch.primary_buf[..num_active],
+            &mut scratch.expanded_tmp,
+        );
+        winning.push_tuple(
+            tax_id,
+            mean_pct,
+            expansion.present_chains,
+            expansion.present_chain_mask,
+            &scratch.expanded_tmp,
+        );
+        return;
+    }
+
+    enumerate_candidate_paralog_tuples_into(chain_lists, first_seed, ctx, expansion, scratch);
+    match scratch.cand_means.as_slice() {
+        [] => {}
+        &[only_mean] => {
+            winning.push_tuple(
+                tax_id,
+                only_mean,
+                expansion.present_chains,
+                expansion.present_chain_mask,
+                &scratch.cand_tuples_flat[..expansion.num_chains],
+            );
+        }
+        many_means => {
+            ambiguous.push_species_flat_tuples(
+                tax_id,
+                expansion.present_chains,
+                expansion.present_chain_mask,
+                &scratch.cand_tuples_flat,
+                many_means,
+            );
         }
     }
 }
@@ -1871,10 +2310,10 @@ fn search_operon_component(
     canonical_rank: [usize; MAX_PAIRING_CHAINS],
     pool: &mut OperonCandidatePool,
 ) {
-    let full_mask: u16 = if num_chains >= 16 {
-        u16::MAX
+    let full_mask: u32 = if num_chains >= 32 {
+        u32::MAX
     } else {
-        (1u16 << num_chains) - 1
+        (1u32 << num_chains) - 1
     };
     let max_span = u64::try_from(num_chains.saturating_sub(1))
         .unwrap_or(0)
@@ -1888,10 +2327,10 @@ fn search_operon_component(
         let max_serial = min_serial.saturating_add(max_span);
 
         let mut end = start;
-        let mut mask = 1u16 << anchor.chain_idx;
+        let mut mask = 1u32 << anchor.chain_idx;
         while end + 1 < comp.len() && comp[end + 1].serial.serial <= max_serial {
             end += 1;
-            mask |= 1u16 << comp[end].chain_idx;
+            mask |= 1u32 << comp[end].chain_idx;
         }
         if mask != full_mask {
             if end + 1 == comp.len() {
@@ -1938,15 +2377,18 @@ fn extract_disjoint_operon_tuples(
     tax_id: TaxId,
     chain_lists: &[&[ChainTaxCandidate]],
     max_delta: u32,
-    first_seed: ChainTaxCandidate,
+    expansion: &SpeciesExpansionMap,
+    expanded_tmp: &mut [Option<ChainTaxCandidate>],
     winning: &mut WinningParalogSet,
 ) -> usize {
-    let num_chains = chain_lists.len();
-    if !(2..=MAX_PAIRING_CHAINS).contains(&num_chains) || max_delta == 0 {
+    let num_active = chain_lists.len();
+    let Some(&first_seed) = chain_lists.first().and_then(|l| l.first()) else {
+        return 0;
+    };
+    if !(2..=MAX_PAIRING_CHAINS).contains(&num_active) || max_delta == 0 {
         return 0;
     }
     let max_delta_u64 = u64::from(max_delta);
-    let n_chains_u32 = u32::try_from(num_chains).unwrap_or(1).max(1);
     let deduped = dedup_operon_chain_lists(chain_lists);
     if deduped.iter().any(Vec::is_empty) {
         return 0;
@@ -1978,16 +2420,16 @@ fn extract_disjoint_operon_tuples(
             .then_with(|| a.canonical_rank.cmp(&b.canonical_rank))
     });
 
-    let full_mask: u16 = if num_chains >= 16 {
-        u16::MAX
+    let full_mask: u32 = if num_active >= 32 {
+        u32::MAX
     } else {
-        (1u16 << num_chains) - 1
+        (1u32 << num_active) - 1
     };
     let mut pool = OperonCandidatePool::new();
     let mut comp_start = 0usize;
     while comp_start < pooled.len() {
         let mut comp_end = comp_start;
-        let mut comp_mask = 1u16 << pooled[comp_start].chain_idx;
+        let mut comp_mask = 1u32 << pooled[comp_start].chain_idx;
         while comp_end + 1 < pooled.len() {
             let prev = pooled[comp_end].serial;
             let next = pooled[comp_end + 1].serial;
@@ -1995,7 +2437,7 @@ fn extract_disjoint_operon_tuples(
                 && next.serial.saturating_sub(prev.serial) <= max_delta_u64
             {
                 comp_end += 1;
-                comp_mask |= 1u16 << pooled[comp_end].chain_idx;
+                comp_mask |= 1u32 << pooled[comp_end].chain_idx;
             } else {
                 break;
             }
@@ -2003,7 +2445,7 @@ fn extract_disjoint_operon_tuples(
         if comp_mask == full_mask {
             search_operon_component(
                 &pooled[comp_start..=comp_end],
-                num_chains,
+                num_active,
                 max_delta_u64,
                 first_seed,
                 canonical_rank,
@@ -2014,16 +2456,22 @@ fn extract_disjoint_operon_tuples(
     }
 
     let mut used_seq_ids: Vec<SeqId> =
-        Vec::with_capacity(MAX_OPERON_TUPLES_PER_SPECIES * num_chains);
+        Vec::with_capacity(MAX_OPERON_TUPLES_PER_SPECIES * num_active);
     let mut emitted = 0usize;
     for item in pool.items {
-        let active = &item.tuple[..num_chains];
+        let active = &item.tuple[..num_active];
         if active.iter().any(|c| used_seq_ids.contains(&c.seq_id)) {
             continue;
         }
         used_seq_ids.extend(active.iter().map(|c| c.seq_id));
-        let mean_pct = u8::try_from(item.sum_pct / n_chains_u32).unwrap_or(100);
-        winning.push_tuple(tax_id, mean_pct, active);
+        let mean_pct = expansion.expand_tuple_into(active, expanded_tmp);
+        winning.push_tuple(
+            tax_id,
+            mean_pct,
+            expansion.present_chains,
+            expansion.present_chain_mask,
+            expanded_tmp,
+        );
         emitted += 1;
         if emitted >= MAX_OPERON_TUPLES_PER_SPECIES {
             break;
@@ -2032,75 +2480,95 @@ fn extract_disjoint_operon_tuples(
     emitted
 }
 
-fn enumerate_candidate_paralog_tuples(
+fn enumerate_candidate_paralog_tuples_into(
     chain_lists: &[&[ChainTaxCandidate]],
     first_seed: ChainTaxCandidate,
     ctx: SpeciesPairingCtx<'_>,
-) -> Vec<([ChainTaxCandidate; MAX_PAIRING_CHAINS], u8)> {
-    let num_chains = chain_lists.len();
-    let n_chains_u32 = u32::try_from(num_chains).unwrap_or(1).max(1);
-    let mut out: Vec<([ChainTaxCandidate; MAX_PAIRING_CHAINS], u8)> =
-        Vec::with_capacity(MAX_CANDIDATE_TUPLES_PER_SPECIES);
-
-    let mut primary = [first_seed; MAX_PAIRING_CHAINS];
-    let Some(primary_sum) =
-        select_best_identity_paralog_tuple(chain_lists, &mut primary[..num_chains], ctx)
-    else {
-        return out;
-    };
-    let primary_mean = u8::try_from(primary_sum / n_chains_u32).unwrap_or(100);
-    out.push((primary, primary_mean));
+    expansion: &SpeciesExpansionMap,
+    scratch: &mut SpeciesEnumerationScratch,
+) {
+    let num_active = chain_lists.len();
+    let num_chains = expansion.num_chains;
+    scratch.cand_tuples_flat.clear();
+    scratch.cand_means.clear();
+    scratch.primary_buf.clear();
+    scratch.primary_buf.resize(num_active, first_seed);
+    if select_best_identity_paralog_tuple(chain_lists, &mut scratch.primary_buf, ctx).is_none() {
+        return;
+    }
+    let primary_mean = expansion.expand_tuple_into(&scratch.primary_buf, &mut scratch.expanded_tmp);
+    scratch
+        .cand_tuples_flat
+        .extend_from_slice(&scratch.expanded_tmp);
+    scratch.cand_means.push(primary_mean);
 
     if chain_lists.iter().all(|l| l.len() <= 1) {
-        return out;
+        return;
     }
 
     // Generate up to MAX_CANDIDATE_TUPLES_PER_SPECIES - 1 alternative paralog combinations by
-    // substituting runner-up paralogs in chains with > 1 candidate.
-    let mut alt_candidates: Vec<(u32, [ChainTaxCandidate; MAX_PAIRING_CHAINS])> = Vec::new();
+    // substituting runner-up paralogs in unique chains with > 1 candidate into flat scratch.
+    scratch.alt_flat.clear();
+    scratch.alt_keys.clear();
     for (vary_chain, &list) in chain_lists.iter().enumerate() {
         if list.len() <= 1 {
             continue;
         }
-        let mut sorted_list: Vec<ChainTaxCandidate> = list.to_vec();
-        sorted_list.sort_by(|a, b| {
+        scratch.sorted_list.clear();
+        scratch.sorted_list.extend_from_slice(list);
+        scratch.sorted_list.sort_unstable_by(|a, b| {
             b.pct_id
                 .cmp(&a.pct_id)
                 .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))
         });
-        for &alt_cand in sorted_list.iter().take(MAX_CANDIDATE_TUPLES_PER_SPECIES) {
-            if alt_cand.seq_id == primary[vary_chain].seq_id {
+        for &alt_cand in scratch
+            .sorted_list
+            .iter()
+            .take(MAX_CANDIDATE_TUPLES_PER_SPECIES)
+        {
+            if alt_cand.seq_id == scratch.primary_buf[vary_chain].seq_id {
                 continue;
             }
-            let mut trial = primary;
-            trial[vary_chain] = alt_cand;
-            let active = &trial[..num_chains];
-            let has_dup_seq = (0..num_chains)
-                .any(|i| (i + 1..num_chains).any(|j| active[i].seq_id == active[j].seq_id));
+            let base = scratch.alt_flat.len();
+            scratch.alt_flat.extend_from_slice(&scratch.primary_buf);
+            scratch.alt_flat[base + vary_chain] = alt_cand;
+            let active = &scratch.alt_flat[base..base + num_active];
+            let has_dup_seq = (0..num_active)
+                .any(|i| (i + 1..num_active).any(|j| active[i].seq_id == active[j].seq_id));
             if has_dup_seq {
+                scratch.alt_flat.truncate(base);
                 continue;
             }
-            let sum_pct: u32 = active.iter().map(|c| u32::from(c.pct_id)).sum();
-            alt_candidates.push((sum_pct, trial));
+            let sum_pct: u32 = active
+                .iter()
+                .enumerate()
+                .map(|(slot, c)| u32::from(c.pct_id) * expansion.slot_multiplicities[slot])
+                .sum();
+            scratch.alt_keys.push((sum_pct, base));
         }
     }
 
-    alt_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (sum_pct, tup) in alt_candidates {
-        if out.len() >= MAX_CANDIDATE_TUPLES_PER_SPECIES {
+    scratch.alt_keys.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for &(_sum_pct, base) in &scratch.alt_keys {
+        if scratch.cand_means.len() >= MAX_CANDIDATE_TUPLES_PER_SPECIES {
             break;
         }
-        if out
-            .iter()
-            .any(|(existing, _)| existing[..num_chains] == tup[..num_chains])
-        {
+        let mean_pct = expansion.expand_tuple_into(
+            &scratch.alt_flat[base..base + num_active],
+            &mut scratch.expanded_tmp,
+        );
+        let is_dup = scratch
+            .cand_tuples_flat
+            .chunks_exact(num_chains)
+            .any(|existing| existing == scratch.expanded_tmp.as_slice());
+        if is_dup {
             continue;
         }
-        let mean_pct = u8::try_from(sum_pct / n_chains_u32).unwrap_or(100);
-        out.push((tup, mean_pct));
+        scratch
+            .cand_tuples_flat
+            .extend_from_slice(&scratch.expanded_tmp);
+        scratch.cand_means.push(mean_pct);
     }
-
-    out
 }
 
 #[cfg(test)]
@@ -2120,11 +2588,13 @@ pub(super) fn append_winning_paralog_tuple(
         return;
     }
     let num_chains = chain_lists.len();
-    let mut chosen = [first_seed; MAX_PAIRING_CHAINS];
+    let expansion = SpeciesExpansionMap::identity_complete(num_chains);
+    let mut chosen = vec![first_seed; num_chains];
+    let mut expanded_tmp = vec![None; num_chains];
 
-    let selected_sum_pct = match ctx.strategy {
+    let selected = match ctx.strategy {
         ParalogPairingStrategy::BestIdentity => {
-            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains], ctx)
+            select_best_identity_paralog_tuple(chain_lists, &mut chosen, ctx)
         }
         ParalogPairingStrategy::OperonProximity { max_rank_delta } => {
             if ctx.operon_gate.is_eligible() {
@@ -2132,21 +2602,27 @@ pub(super) fn append_winning_paralog_tuple(
                     tax_id,
                     chain_lists,
                     max_rank_delta.get(),
-                    first_seed,
+                    &expansion,
+                    &mut expanded_tmp,
                     winning,
                 );
                 if extracted > 0 {
                     return;
                 }
             }
-            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains], ctx)
+            select_best_identity_paralog_tuple(chain_lists, &mut chosen, ctx)
         }
     };
 
-    if let Some(sum_pct) = selected_sum_pct {
-        let n_chains = u32::try_from(num_chains).unwrap_or(1).max(1);
-        let mean_pct = u8::try_from(sum_pct / n_chains).unwrap_or(100);
-        winning.push_tuple(tax_id, mean_pct, &chosen[..num_chains]);
+    if selected.is_some() {
+        let mean_pct = expansion.expand_tuple_into(&chosen, &mut expanded_tmp);
+        winning.push_tuple(
+            tax_id,
+            mean_pct,
+            expansion.present_chains,
+            expansion.present_chain_mask,
+            &expanded_tmp,
+        );
     }
 }
 

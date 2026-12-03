@@ -1093,15 +1093,11 @@ fn select_overcap_pruned_stratified_indices(
     selected
 }
 
-#[must_use]
-pub(super) fn filter_and_stratify_scored_projected_slab(
-    query_len: usize,
-    mut scored_rows: Vec<ScoredProjectedRowSpan>,
+fn pack_scored_projected_indices_into_slab(
+    scored_rows: &[ScoredProjectedRowSpan],
     bufs: &[Vec<u8>],
-    max_total: usize,
+    ordered_indices: &[usize],
 ) -> ExportedA3mSlab {
-    let ordered_indices =
-        select_stratified_and_front_loaded_indices(query_len, &mut scored_rows, bufs, max_total);
     if ordered_indices.is_empty() {
         return ExportedA3mSlab::default();
     }
@@ -1116,7 +1112,7 @@ pub(super) fn filter_and_stratify_scored_projected_slab(
         buf: Vec::with_capacity(total_bytes.min((u32::MAX as usize) / 2)),
     };
     let mut total_rows = 0usize;
-    for idx in ordered_indices {
+    for &idx in ordered_indices {
         let Some(row) = scored_rows.get(idx) else {
             continue;
         };
@@ -1140,6 +1136,35 @@ pub(super) fn filter_and_stratify_scored_projected_slab(
         chunks.push(cur);
     }
     ExportedA3mSlab { chunks, total_rows }
+}
+
+#[must_use]
+pub(super) fn filter_and_stratify_scored_projected_slab(
+    query_len: usize,
+    mut scored_rows: Vec<ScoredProjectedRowSpan>,
+    bufs: &[Vec<u8>],
+    max_total: usize,
+) -> ExportedA3mSlab {
+    let ordered_indices =
+        select_stratified_and_front_loaded_indices(query_len, &mut scored_rows, bufs, max_total);
+    pack_scored_projected_indices_into_slab(&scored_rows, bufs, &ordered_indices)
+}
+
+/// Materializes decoded projected rows directly in cluster-rank order up to `max_total` without
+/// coverage/identity filtering, duplicate pruning, or diversity front-loading (`ColabFoldFilterMode::NoFilter`,
+/// `INV-CF-NOFILTER-BOUNDED-7`).
+#[must_use]
+pub(super) fn materialize_unfiltered_scored_projected_slab(
+    scored_rows: &[ScoredProjectedRowSpan],
+    bufs: &[Vec<u8>],
+    max_total: usize,
+) -> ExportedA3mSlab {
+    let count = scored_rows.len().min(max_total);
+    if count == 0 {
+        return ExportedA3mSlab::default();
+    }
+    let ordered_indices: Vec<usize> = (0..count).collect();
+    pack_scored_projected_indices_into_slab(scored_rows, bufs, &ordered_indices)
 }
 
 /// Maximum number of `< 80%` mutually non-redundant Tier-1 lineages tracked during
