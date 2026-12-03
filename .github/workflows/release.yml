@@ -1,0 +1,489 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      cargo_version: ${{ steps.meta.outputs.cargo_version }}
+      major_minor: ${{ steps.meta.outputs.major_minor }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_publish: ${{ steps.meta.outputs.is_publish }}
+      build_sha: ${{ steps.meta.outputs.build_sha }}
+      build_branch: ${{ steps.meta.outputs.build_branch }}
+      image_name: ${{ steps.meta.outputs.image_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate release metadata and Cargo.toml version parity
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          commit_sha = os.environ["COMMIT_SHA"]
+          repository = os.environ["GITHUB_REPOSITORY"]
+          github_output = Path(os.environ["GITHUB_OUTPUT"])
+
+          with Path("Cargo.toml").open("rb") as f:
+              cargo_data = tomllib.load(f)
+          cargo_version = cargo_data["workspace"]["package"]["version"]
+
+          cargo_match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", cargo_version)
+          if cargo_match is None:
+              sys.exit(
+                  f"ERROR: workspace.package.version '{cargo_version}' must match MAJOR.MINOR.PATCH"
+              )
+
+          if event_name == "push":
+              if len(ref_name) > 128:
+                  sys.exit(
+                      f"ERROR: tag '{ref_name}' exceeds OCI 128-character tag length ceiling"
+                  )
+              tag_match = re.fullmatch(
+                  r"v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?", ref_name
+              )
+              if tag_match is None:
+                  sys.exit(
+                      f"ERROR: tag '{ref_name}' must match ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$ (OCI-compatible SemVer without '+' build metadata)"
+                  )
+              tag_core = f"{tag_match.group(1)}.{tag_match.group(2)}.{tag_match.group(3)}"
+              if tag_core != cargo_version:
+                  sys.exit(
+                      f"ERROR: tag core version '{tag_core}' (from '{ref_name}') does not match Cargo.toml workspace.package.version '{cargo_version}'"
+                  )
+              release_tag = ref_name
+              major_minor = f"{tag_match.group(1)}.{tag_match.group(2)}"
+              is_prerelease = "true" if tag_match.group(4) is not None else "false"
+              is_publish = "true"
+          elif event_name == "workflow_dispatch":
+              release_tag = f"v{cargo_version}-dryrun"
+              major_minor = f"{cargo_match.group(1)}.{cargo_match.group(2)}"
+              is_prerelease = "true"
+              is_publish = "false"
+          else:
+              sys.exit(f"ERROR: unsupported trigger event '{event_name}'")
+
+          if not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
+              sys.exit(f"ERROR: invalid commit SHA '{commit_sha}'")
+          if "\n" in ref_name or "\r" in ref_name:
+              sys.exit("ERROR: ref_name contains newline characters")
+
+          image_name = f"ghcr.io/{repository.lower()}"
+          if not re.fullmatch(r"ghcr\.io/[a-z0-9._/-]+", image_name):
+              sys.exit(f"ERROR: invalid container image name '{image_name}'")
+
+          outputs = {
+              "release_tag": release_tag,
+              "cargo_version": cargo_version,
+              "major_minor": major_minor,
+              "is_prerelease": is_prerelease,
+              "is_publish": is_publish,
+              "build_sha": commit_sha,
+              "build_branch": ref_name,
+              "image_name": image_name,
+          }
+          with github_output.open("a", encoding="utf-8") as out:
+              for key, value in outputs.items():
+                  out.write(f"{key}={value}\n")
+
+          print(
+              f"Validated release metadata: release_tag={release_tag} cargo_version={cargo_version} "
+              f"major_minor={major_minor} is_prerelease={is_prerelease} is_publish={is_publish} "
+              f"image_name={image_name}"
+          )
+          PY
+
+  build-containers:
+    needs: [validate]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux/amd64
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Docker Buildx (docker-container driver)
+        uses: docker/setup-buildx-action@v4
+      - name: Build distroless container locally for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          provenance: false
+          tags: pvault:release-smoke-${{ matrix.arch }}
+          build-args: |
+            PVAULT_BUILD_SHA=${{ needs.validate.outputs.build_sha }}
+            PVAULT_BUILD_BRANCH=${{ needs.validate.outputs.build_branch }}
+      - name: Smoke-test local distroless container
+        env:
+          ARCH: ${{ matrix.arch }}
+          CARGO_VERSION: ${{ needs.validate.outputs.cargo_version }}
+        run: |
+          set -euo pipefail
+          IMAGE="pvault:release-smoke-${ARCH}"
+          docker run --rm "${IMAGE}" --help >/dev/null
+          ACTUAL_VERSION="$(docker run --rm "${IMAGE}" --version)"
+          echo "Container version: ${ACTUAL_VERSION}"
+          test "${ACTUAL_VERSION}" = "pvault ${CARGO_VERSION}"
+          docker run --rm "${IMAGE}" serve-mcp --help >/dev/null
+      - name: Log in to GitHub Container Registry
+        if: needs.validate.outputs.is_publish == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push container image by immutable digest
+        if: needs.validate.outputs.is_publish == 'true'
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          outputs: type=image,name=${{ needs.validate.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            PVAULT_BUILD_SHA=${{ needs.validate.outputs.build_sha }}
+            PVAULT_BUILD_BRANCH=${{ needs.validate.outputs.build_branch }}
+      - name: Record verified image digest
+        if: needs.validate.outputs.is_publish == 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: invalid pushed digest '${DIGEST}'" >&2
+            exit 1
+          fi
+          mkdir -p digests
+          printf '%s\n' "${DIGEST}" > "digests/${ARCH}.digest"
+      - name: Upload container digest artifact
+        if: needs.validate.outputs.is_publish == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: container-digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}.digest
+          if-no-files-found: error
+          retention-days: 5
+
+  merge-container-manifest:
+    needs: [validate, build-containers]
+    if: needs.validate.outputs.is_publish == 'true'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download per-arch image digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: container-digest-*
+          merge-multiple: true
+          path: digests
+      - name: Create and verify multi-arch OCI manifest list
+        env:
+          IMAGE_NAME: ${{ needs.validate.outputs.image_name }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          MAJOR_MINOR: ${{ needs.validate.outputs.major_minor }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            if [[ ! -f "digests/${arch}.digest" ]]; then
+              echo "ERROR: missing digest artifact digests/${arch}.digest" >&2
+              exit 1
+            fi
+          done
+          AMD64_DIGEST="$(tr -d '[:space:]' < digests/amd64.digest)"
+          ARM64_DIGEST="$(tr -d '[:space:]' < digests/arm64.digest)"
+          for d in "${AMD64_DIGEST}" "${ARM64_DIGEST}"; do
+            if [[ ! "${d}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "ERROR: invalid digest '${d}'" >&2
+              exit 1
+            fi
+          done
+
+          TAG_ARGS=(-t "${IMAGE_NAME}:${RELEASE_TAG}")
+          if [[ "${IS_PRERELEASE}" == "false" ]]; then
+            TAG_ARGS+=(-t "${IMAGE_NAME}:${MAJOR_MINOR}" -t "${IMAGE_NAME}:latest")
+          fi
+
+          docker buildx imagetools create \
+            "${TAG_ARGS[@]}" \
+            "${IMAGE_NAME}@${AMD64_DIGEST}" \
+            "${IMAGE_NAME}@${ARM64_DIGEST}"
+
+          INSPECT_OUT="$(docker buildx imagetools inspect "${IMAGE_NAME}:${RELEASE_TAG}")"
+          printf '%s\n' "${INSPECT_OUT}"
+          grep -q "linux/amd64" <<< "${INSPECT_OUT}"
+          grep -q "linux/arm64" <<< "${INSPECT_OUT}"
+
+  build-binaries:
+    needs: [validate]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install musl toolchain and binary verification utilities
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            musl-tools \
+            file \
+            binutils
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Configure static musl C compiler and ARM64 allocator page size
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          if [[ "${ARCH}" == "x86_64" ]]; then
+            echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+          elif [[ "${ARCH}" == "aarch64" ]]; then
+            echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+            echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> "$GITHUB_ENV"
+          else
+            echo "ERROR: unsupported arch '${ARCH}'" >&2
+            exit 1
+          fi
+      - name: Build and strip static pvault binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "${TARGET}" -p pvault-cli --bin pvault
+          strip "target/${TARGET}/release/pvault"
+      - name: Verify static linkage and CLI/MCP smoke tests
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_VERSION: ${{ needs.validate.outputs.cargo_version }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/pvault"
+          FILE_OUT="$(file "${BIN}")"
+          echo "${FILE_OUT}"
+          grep -Eq "static(-pie|ally) linked" <<< "${FILE_OUT}"
+          if readelf -l "${BIN}" | grep -q "INTERP"; then
+            echo "ERROR: binary contains dynamic ELF interpreter (INTERP)" >&2
+            exit 1
+          fi
+          if readelf -d "${BIN}" 2>/dev/null | grep -q "(NEEDED)"; then
+            echo "ERROR: binary has dynamic shared library dependencies (NEEDED)" >&2
+            exit 1
+          fi
+          ldd "${BIN}" || true
+          "${BIN}" --help >/dev/null
+          ACTUAL_VERSION="$("${BIN}" --version)"
+          echo "Binary version: ${ACTUAL_VERSION}"
+          test "${ACTUAL_VERSION}" = "pvault ${CARGO_VERSION}"
+          "${BIN}" serve-mcp --help >/dev/null
+      - name: Package release tarball and per-artifact checksum
+        env:
+          TARGET: ${{ matrix.target }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="pvault-${RELEASE_TAG}-${TARGET}.tar.gz"
+          rm -rf dist
+          mkdir -p dist/stage
+          install -m 0755 "target/${TARGET}/release/pvault" dist/stage/pvault
+          install -m 0644 LICENSE dist/stage/LICENSE
+          install -m 0644 NOTICE.md dist/stage/NOTICE.md
+          tar --numeric-owner --owner=0 --group=0 \
+            -C dist/stage -czf "dist/${ARCHIVE}" \
+            pvault LICENSE NOTICE.md
+          ARCHIVE_CONTENTS="$(tar -tzf "dist/${ARCHIVE}" | LC_ALL=C sort)"
+          EXPECTED_CONTENTS="$(printf 'LICENSE\nNOTICE.md\npvault')"
+          if [[ "${ARCHIVE_CONTENTS}" != "${EXPECTED_CONTENTS}" ]]; then
+            echo "ERROR: unexpected tarball contents:" >&2
+            printf '%s\n' "${ARCHIVE_CONTENTS}" >&2
+            exit 1
+          fi
+          (
+            cd dist
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+            sha256sum -c "${ARCHIVE}.sha256"
+          )
+      - name: Upload static binary tarball artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.target }}
+          path: |
+            dist/pvault-*.tar.gz
+            dist/pvault-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 5
+
+  verify-dryrun-checksums:
+    needs: [validate, build-containers, build-binaries]
+    if: needs.validate.outputs.is_publish == 'false'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download static binary tarballs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: release-assets
+      - name: Verify per-artifact checksums and generate combined SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ARM_TAR="pvault-${RELEASE_TAG}-aarch64-unknown-linux-musl.tar.gz"
+          X86_TAR="pvault-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz"
+          sha256sum -c "${ARM_TAR}.sha256"
+          sha256sum -c "${X86_TAR}.sha256"
+          sha256sum "${ARM_TAR}" "${X86_TAR}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload dry-run SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: dryrun-sha256sums
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 5
+
+  github-release:
+    needs: [validate, build-binaries, merge-container-manifest]
+    if: always() && needs.validate.outputs.is_publish == 'true' && needs.build-binaries.result == 'success' && needs.merge-container-manifest.result == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download static binary tarballs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: release-assets
+      - name: Verify per-artifact checksums, create SHA256SUMS.txt, and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+          IMAGE_NAME: ${{ needs.validate.outputs.image_name }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ARM_TAR="pvault-${RELEASE_TAG}-aarch64-unknown-linux-musl.tar.gz"
+          X86_TAR="pvault-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz"
+          sha256sum -c "${ARM_TAR}.sha256"
+          sha256sum -c "${X86_TAR}.sha256"
+          sha256sum "${ARM_TAR}" "${X86_TAR}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          image_name = os.environ["IMAGE_NAME"]
+          release_tag = os.environ["RELEASE_TAG"]
+
+          notes = f"""### Container Image (Multi-Arch `linux/amd64` + `linux/arm64`)
+
+          ```bash
+          docker pull {image_name}:{release_tag}
+          ```
+
+          ### Static Linux Binaries (`musl`)
+
+          Each archive contains the single statically linked `pvault` binary (including the embedded stdio MCP server via `pvault serve-mcp`), `LICENSE`, and `NOTICE.md`.
+
+          Verify downloads before extracting:
+
+          ```bash
+          sha256sum -c SHA256SUMS.txt
+          ```
+
+          ### Minimum CPU Requirements
+
+          - **x86_64 (`linux/amd64` / `x86_64-unknown-linux-musl`)**: `x86-64-v3` (AVX2, BMI1/BMI2, FMA) + `PCLMULQDQ` + `AES-NI`
+          - **ARM64 (`linux/arm64` / `aarch64-unknown-linux-musl`)**: `ARMv8-A` + `NEON` + `CRC32` + `SHA2` (compiled with 64 KiB jemalloc page support for both 4 KiB AWS Graviton and 64 KiB ARM64 Linux kernels)
+          """
+          Path("release-notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+          RELEASE_ARGS=(
+            "${RELEASE_TAG}"
+            "${X86_TAR}"
+            "${ARM_TAR}"
+            "SHA256SUMS.txt"
+            --repo "${GITHUB_REPOSITORY}"
+            --verify-tag
+            --title "${RELEASE_TAG}"
+            --notes-file release-notes.md
+            --generate-notes
+          )
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${RELEASE_ARGS[@]}"

@@ -3,7 +3,32 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'CITATION.cff'
+      - 'CLA.md'
+      - 'CONTRIBUTING.md'
+      - 'NOTICE.md'
+      - 'LICENSE'
+      - 'SECURITY.md'
+      - 'CHANGELOG.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
   pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'CITATION.cff'
+      - 'CLA.md'
+      - 'CONTRIBUTING.md'
+      - 'NOTICE.md'
+      - 'LICENSE'
+      - 'SECURITY.md'
+      - 'CHANGELOG.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -11,14 +36,27 @@ concurrency:
 
 jobs:
   check-and-test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
       - uses: taiki-e/install-action@nextest
+      - name: Configure ARM64 64 KiB jemalloc page size
+        if: matrix.arch == 'aarch64'
+        run: echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> "$GITHUB_ENV"
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy (workspace)
@@ -33,10 +71,24 @@ jobs:
         run: cargo nextest run -p pvault-mcp --features schema
 
   container-smoke:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+            docker_arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            docker_arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - name: Build distroless pvault container
-        run: docker build -f Containerfile -t pvault:ci .
+        env:
+          DOCKER_ARCH: ${{ matrix.docker_arch }}
+        run: docker build -f Containerfile --build-arg "TARGETARCH=${DOCKER_ARCH}" -t pvault:ci .
       - name: Verify distroless binary entrypoint
-        run: docker run --rm pvault:ci --help
+        run: |
+          docker run --rm pvault:ci --help
+          docker run --rm pvault:ci --version

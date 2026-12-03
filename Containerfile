@@ -2,6 +2,7 @@
 ARG BUILDER_IMAGE=docker.io/library/rust:1-trixie
 FROM ${BUILDER_IMAGE} AS builder
 
+ARG TARGETARCH
 ARG PVAULT_BUILD_SHA=unknown
 ARG PVAULT_BUILD_BRANCH=unknown
 ARG CARGO_HOME=/cargo-cache
@@ -23,6 +24,7 @@ RUN --mount=type=cache,target=/cargo-cache/registry,sharing=locked \
     --mount=type=cache,target=/cargo-cache/git,sharing=locked \
     --mount=type=cache,target=/sccache,sharing=shared \
     mkdir -p "${CARGO_HOME}" "${SCCACHE_DIR}" && \
+    if [ "${TARGETARCH:-}" = "arm64" ] || [ "$(uname -m)" = "aarch64" ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi && \
     if command -v sccache >/dev/null 2>&1; then export RUSTC_WRAPPER=sccache; fi && \
     cargo build --locked --release -p pvault-cli --bin pvault && \
     strip /build/target/release/pvault && \
