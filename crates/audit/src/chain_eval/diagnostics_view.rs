@@ -700,8 +700,6 @@ pub(crate) struct DsspChainBoundaryCtx<'a> {
     canon_gaps: Cow<'a, [PolymerGapRun]>,
     quality: PerResidue3dQuality<'a>,
     exp_z: Option<Vec<f32>>,
-    #[cfg(test)]
-    dssp_override: Option<DsspAssignment>,
 }
 
 pub(crate) struct DsspSliceBoundarySpec<'a> {
@@ -780,8 +778,6 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             canon_gaps,
             quality,
             exp_z,
-            #[cfg(test)]
-            dssp_override: None,
         })
     }
 
@@ -1303,6 +1299,14 @@ impl<'a> DsspChainBoundaryCtx<'a> {
         &mut self,
         spec: &DsspSliceBoundarySpec<'_>,
     ) -> DsspTerminalCutEvidence {
+        self.evaluate_slice_cuts_with_dssp(spec, None)
+    }
+
+    fn evaluate_slice_cuts_with_dssp(
+        &mut self,
+        spec: &DsspSliceBoundarySpec<'_>,
+        dssp_override: Option<&DsspAssignment>,
+    ) -> DsspTerminalCutEvidence {
         let (local_core_s0, local_core_e0) =
             resolve_target_core_bounds_0based(spec.slice_len, spec.slice_cleavage);
         let core_len = local_core_e0.saturating_sub(local_core_s0);
@@ -1316,13 +1320,7 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             return DsspTerminalCutEvidence::default();
         }
 
-        #[cfg(test)]
-        let dssp = self
-            .dssp_override
-            .as_ref()
-            .unwrap_or_else(|| self.p3d.dssp());
-        #[cfg(not(test))]
-        let dssp = self.p3d.dssp();
+        let dssp = dssp_override.unwrap_or_else(|| self.p3d.dssp());
         let core_atom_bounds = anchors
             .core_n_cargo0
             .zip(anchors.core_c_cargo0)
@@ -1668,53 +1666,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
     (dto, summary, diags)
 }
 
-#[cfg(test)]
-pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop(
-    construct_slice: PolypeptideSlice<'_>,
-    intent: ConstructCompartmentIntent,
-    non_titratable_cys_masked: u16,
-    soluble_core_crop: &SolubleCoreCropDto,
-    reference_residues: Option<&[Residue]>,
-) -> (
-    CleavageMatureProfileDto,
-    IsoelectricBufferAuditDto,
-    TerminalBoundaryCapAuditDto,
-) {
-    evaluate_mature_buffer_and_boundary_caps_with_crop_and_options(
-        construct_slice,
-        intent,
-        CleavageEvalOptions {
-            sp_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
-            non_titratable_cys_masked,
-            ..CleavageEvalOptions::default()
-        },
-        soluble_core_crop,
-        reference_residues,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_crop_and_options(
-    construct_slice: PolypeptideSlice<'_>,
-    intent: ConstructCompartmentIntent,
-    cleavage_opts: CleavageEvalOptions,
-    _soluble_core_crop: &SolubleCoreCropDto,
-    reference_residues: Option<&[Residue]>,
-) -> (
-    CleavageMatureProfileDto,
-    IsoelectricBufferAuditDto,
-    TerminalBoundaryCapAuditDto,
-) {
-    evaluate_mature_buffer_and_boundary_caps_with_fusion(
-        construct_slice,
-        intent,
-        cleavage_opts,
-        None,
-        reference_residues,
-    )
-}
-
-fn evaluate_mature_buffer_and_boundary_caps_with_fusion(
+pub(crate) fn evaluate_mature_buffer_and_boundary_caps_with_fusion(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     cleavage_opts: CleavageEvalOptions,
@@ -2919,31 +2871,7 @@ fn emit_slice_for_parts(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn evaluate_cropped_cleavage_and_dssp_cap(
-    raw_slice: PolypeptideSlice<'_>,
-    cropped_poly: PolypeptideSlice<'_>,
-    crop_bounds: (usize, usize),
-    intent: ConstructCompartmentIntent,
-    cleavage_and_refs: (
-        CleavageEvalOptions,
-        Option<BuiltInFusionTagHit>,
-        Option<&[Residue]>,
-    ),
-    non_titratable_cys_masked: u16,
-    dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
-) -> (CleavageMatureProfileDto, TerminalBoundaryCapAuditDto) {
-    evaluate_cropped_cleavage_and_dssp_cap_with_precomputed(
-        (raw_slice, cropped_poly, crop_bounds),
-        intent,
-        cleavage_and_refs,
-        non_titratable_cys_masked,
-        None,
-        dssp_boundary_ctx,
-    )
-}
-
-fn evaluate_cropped_cleavage_and_dssp_cap_with_precomputed(
+pub(crate) fn evaluate_cropped_cleavage_and_dssp_cap_with_precomputed(
     (raw_slice, cropped_poly, crop_bounds): (
         PolypeptideSlice<'_>,
         PolypeptideSlice<'_>,
@@ -3723,7 +3651,6 @@ mod p1_5_excised_sse_and_chaperone_tests {
             canon_gaps: Cow::Borrowed(&[]),
             quality: p3d.quality_track(),
             exp_z: None,
-            dssp_override: None,
         };
         assert_eq!(
             ctx.resolve_n_boundary_anchor(0),
@@ -3782,7 +3709,6 @@ mod p1_5_excised_sse_and_chaperone_tests {
             canon_gaps: Cow::Borrowed(&[]),
             quality: two_p3d.quality_track(),
             exp_z: None,
-            dssp_override: None,
         };
         assert!(
             !two_ctx.excised_flank_passes_siddiqui_barton_guard(
@@ -3818,7 +3744,6 @@ mod p1_5_excised_sse_and_chaperone_tests {
             canon_gaps: Cow::Borrowed(&[]),
             quality: p3d.quality_track(),
             exp_z: None,
-            dssp_override: None,
         };
         assert!(
             ctx.excised_flank_passes_siddiqui_barton_guard(
@@ -3890,7 +3815,6 @@ mod p1_5_excised_sse_and_chaperone_tests {
             canon_gaps: Cow::Borrowed(&[]),
             quality: p3d.quality_track(),
             exp_z: None,
-            dssp_override: Some(make_dssp(states)),
         };
         let spec = DsspSliceBoundarySpec {
             raw_slice: PolypeptideSlice::full_length(&cargo),
@@ -3898,7 +3822,8 @@ mod p1_5_excised_sse_and_chaperone_tests {
             slice_len: cargo.len(),
             slice_cleavage: &cleavage,
         };
-        ctx.evaluate_slice_cuts(&spec)
+        let dssp = make_dssp(states);
+        ctx.evaluate_slice_cuts_with_dssp(&spec, Some(&dssp))
     }
 
     #[test]

@@ -307,7 +307,7 @@ fn select_canonical_post_crop_anchor_rows(full_post_crop: &[CheckEmission]) -> V
         .collect()
 }
 
-fn dedup_post_crop_with_policy(
+pub(crate) fn dedup_post_crop_with_policy(
     raw: &[CheckEmission],
     full_post_crop: Vec<CheckEmission>,
     anchor_policy: DedupAnchorPolicy,
@@ -380,20 +380,6 @@ fn dedup_post_crop_with_policy(
         emissions: deduped,
         resolved_codes,
     }
-}
-
-/// Deduplicates per-chain `full_post_crop` against `raw` into a lossless delta (`INV-W1C-2`,
-/// `INV-PR3-RW19-POST-CROP-DELTA-10`, `INV-AUDIT-STAGE-SSOT-4`).
-#[cfg(test)]
-pub(crate) fn dedup_post_crop_against_raw(
-    raw: &[CheckEmission],
-    full_post_crop: Vec<CheckEmission>,
-) -> PostCropDedupResult {
-    dedup_post_crop_with_policy(
-        raw,
-        full_post_crop,
-        DedupAnchorPolicy::RequireAnchorForPerChain,
-    )
 }
 
 /// Partitions finalized pre-dedup post-crop diagnostics by `chain_id` and executes
@@ -559,7 +545,11 @@ mod tier1_post_crop_scope_tests {
         ));
         let mut post_sink = DiagnosticSink::new();
         post_sink.emit_pass_chain(1, AuditPassCode::Surface3dAndCysPass);
-        let delta = dedup_post_crop_against_raw(raw_sink.as_slice(), post_sink.into_emissions());
+        let delta = dedup_post_crop_with_policy(
+            raw_sink.as_slice(),
+            post_sink.into_emissions(),
+            DedupAnchorPolicy::RequireAnchorForPerChain,
+        );
         assert!(
             delta
                 .resolved_codes

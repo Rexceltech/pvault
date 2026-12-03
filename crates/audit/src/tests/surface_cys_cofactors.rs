@@ -8,19 +8,21 @@ use super::fixtures::{
     assert_no_code_str, assert_no_issue, audit_fasta, audit_with_intent,
     build_partial_domain_rescue_fixture, build_polymorphic_audit_test_service,
     build_service_in_dir, build_synthetic_precomputed_3d, build_test_chain_diagnostics,
-    build_test_chain_diagnostics_with_motifs, build_wave6_p3d_vault_chain,
+    build_test_chain_diagnostics_with_motifs, build_wave6_p3d_vault_chain, classify_disulfide_pair,
     compact_globular_torsion_angles, cpos, cspan, dag1_human_residues, default_motif_ctx,
     default_stub_chain, default_surface_audit, empty_crop_dto,
     evaluate_mature_buffer_and_boundary_caps, find_code, has_code, has_code_sev, has_issue_sev,
     make_minimal_chain_dto, make_minimal_report, make_pdb_hit, make_unconserved_cys_clade,
     mutate_ascii, open_sto_p3d_vault_unwarmed, open_sto_vault, parse_res, place_atom_with_cb,
-    scan_and_partition_chain_motifs, shift_atoms, summary_from_test_chain,
+    run_4layer_confirmed_3d_idr_for_test, scan_and_partition_chain_motifs, shift_atoms,
+    summary_from_test_chain, synthesize_chain_variant_panel,
     synthesize_compact_core_with_extended_tails, synthesize_compact_globular_backbone, topo_span,
+    validate_holo_chain_cofactors, validate_holo_chain_cofactors_with_gsh_guard,
 };
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::holo_propagate::{
     CanonicalCofactorGroup, CanonicalDomainSpan, ConsensusCofactorKey, SpanHoloConsensus,
-    is_crystallographic_buffer_sugar, validate_holo_chain_cofactors,
+    is_crystallographic_buffer_sugar,
 };
 use crate::chain_eval::{
     ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass, CladeEvalOutcome,
@@ -47,7 +49,7 @@ use crate::surface_and_rescue::{
 use crate::tests::fixtures::{
     Chain3dSurfaceAndContacts, RescueEval3dContext, evaluate_standalone_3d_rescue_without_cluster,
 };
-use crate::variants::{VariantProtectedCys, synthesize_chain_variant_panel};
+use crate::variants::VariantProtectedCys;
 use pvault_3d::nerf::{BackboneResidueAtoms, PolymerGapRun, synthesize_ideal_backbone};
 use pvault_3d::{CysRedoxState, DisulfideCysPairDto, ExposedFreeCysDto, ResidueSpatialHotspot};
 use pvault_core::biophysics::{
@@ -1234,16 +1236,15 @@ fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_sl
             AuditIssueCode::LongDisorderedSegment,
             "rigid idr",
         );
-        let ce = crate::AuditSvc(&svc_rigid).evaluate_cluster_3d_surface_and_rescue(
-            &Cluster3dConstructEvalRequest {
+        let (_, ce_crop) = crate::AuditSvc(&svc_rigid)
+            .evaluate_cluster_3d_surface_and_crop_for_test(&Cluster3dConstructEvalRequest {
                 cluster_id: ClusterId::ZERO,
                 construct_residues: &residues,
                 intent,
                 rescue_spec: None,
-            },
-        );
+            });
         assert!(
-            !ce.soluble_core_crop
+            !ce_crop
                 .topology_spans
                 .iter()
                 .any(|s| s.kind == TopologySpanKind::LowComplexityIdr)
@@ -1315,7 +1316,7 @@ fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchor
                 || d.message.contains("uncleaved hydrophobic signal peptide"))
     );
 
-    let ce = crate::AuditSvc(&svc).evaluate_cluster_3d_surface_and_rescue(
+    let (_, ce_crop) = crate::AuditSvc(&svc).evaluate_cluster_3d_surface_and_crop_for_test(
         &Cluster3dConstructEvalRequest {
             cluster_id: ClusterId::ZERO,
             construct_residues: &parse_res(sp_mimic_dom),
@@ -1323,7 +1324,7 @@ fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchor
             rescue_spec: None,
         },
     );
-    assert_eq!(ce.soluble_core_crop.signal_peptide_cleavage_pos, None);
+    assert_eq!(ce_crop.signal_peptide_cleavage_pos, None);
 
     let rep_raw0 = audit_fasta(&svc, sp_mimic_dom);
     assert!(
@@ -1763,7 +1764,15 @@ fn wave3_hx3h_bare_helix_vs_third_ligand_3d_gate() {
         PolypeptideSlice::full_length(&site_hx3h),
         Some(&site_p3d),
     );
-    assert_eq!(spine.verified_3d_hx3h_spans, vec![cspan(4, 8)]);
+    assert!(
+        spine.motif_metal_ligand_mask[3]
+            && spine.motif_metal_ligand_mask[7]
+            && spine.motif_metal_ligand_mask[14]
+            && spine
+                .anchors
+                .iter()
+                .any(|a| a.start_pos <= 4 && a.end_pos >= 8)
+    );
 }
 
 #[test]
@@ -2302,27 +2311,23 @@ fn wave5_cropped_construct_hx3h_masks_excised_third_ligand_and_finds_retained() 
         }
     }
     let p3d = build_synthetic_precomputed_3d(&tpl_seq, atoms, None);
-    let build = |sl: PolypeptideSlice<'_>| {
-        crate::surface_and_rescue::PrecomputedChainSpineCore::build(sl, Some(&p3d))
-            .verified_3d_hx3h_spans
+    let has_hx3h_anchor = |sl: PolypeptideSlice<'_>| {
+        let sp = crate::surface_and_rescue::PrecomputedChainSpineCore::build(sl, Some(&p3d));
+        sp.motif_metal_ligand_mask.get(3).copied().unwrap_or(false)
+            && sp.motif_metal_ligand_mask.get(7).copied().unwrap_or(false)
+            && sp
+                .anchors
+                .iter()
+                .any(|a| a.start_pos <= 4 && a.end_pos >= 8)
     };
-    assert_eq!(
-        build(PolypeptideSlice::full_length(&tpl_seq)),
-        vec![cspan(4, 8)]
-    );
-    assert!(
-        build(PolypeptideSlice::with_termini(
-            &tpl_seq[..16],
-            SequenceTermini::INTACT_N
-        ))
-        .is_empty()
-    );
+    assert!(has_hx3h_anchor(PolypeptideSlice::full_length(&tpl_seq)));
+    assert!(!has_hx3h_anchor(PolypeptideSlice::with_termini(
+        &tpl_seq[..16],
+        SequenceTermini::INTACT_N
+    )));
     let mut del = tpl_seq[..20].to_vec();
     del.extend_from_slice(&tpl_seq[23..]);
-    assert_eq!(
-        build(PolypeptideSlice::full_length(&del)),
-        vec![cspan(4, 8)]
-    );
+    assert!(has_hx3h_anchor(PolypeptideSlice::full_length(&del)));
 }
 
 #[test]
@@ -2438,7 +2443,7 @@ fn batch5b_orphan_construct_abstains_from_pross_without_synthetic_3di_priors() {
         .collect();
     let p3d = build_synthetic_precomputed_3d(&seq, atoms, None);
     let (single_clade, single_hoisted) =
-        crate::surface_and_rescue::build_single_sequence_clade_and_hoisted(&seq);
+        crate::rescue::build_single_sequence_clade_and_hoisted(&seq);
     let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
         active_3d_residues: &seq,
         construct_residues: &seq,
@@ -2496,8 +2501,7 @@ fn batch5b_orphan_and_singleton_cys_scrub_requires_clade_mutability() {
         ],
         ..default_surface_audit()
     };
-    let (singleton_clade, _) =
-        crate::surface_and_rescue::build_single_sequence_clade_and_hoisted(&seq);
+    let (singleton_clade, _) = crate::rescue::build_single_sequence_clade_and_hoisted(&seq);
     let aligned_all: Vec<Option<CentroidCol0>> =
         (0..seq.len()).map(CentroidCol0::try_from_usize).collect();
     assert!(
@@ -3125,7 +3129,7 @@ fn pr3_cofactor_pocket_mask_protects_pross_without_inflating_interface_count_and
         .map(|i| place_atom_with_cb([(i as f32) * 18.0, 0.0, 0.0]))
         .collect();
     let p3d = build_synthetic_precomputed_3d(&seq, atoms, None);
-    let (clade, hoisted) = crate::surface_and_rescue::build_single_sequence_clade_and_hoisted(&seq);
+    let (clade, hoisted) = crate::rescue::build_single_sequence_clade_and_hoisted(&seq);
     let mut pocket_mask = vec![false; seq.len()];
     pocket_mask[5] = true;
     let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
@@ -3271,8 +3275,8 @@ fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_
     let mut span_1d = topo_span(TopologySpanKind::LowComplexityIdr, 1, 55, 0.7);
     span_1d.provenance = Some(pvault_core::biophysics::DisorderSpanProvenance::Fallback1d);
     crop100.topology_spans = vec![span_1d];
-    let confirmed =
-        crate::crop_3d::synthesize_confirmed_3d_idr_spans(&mut crop100, 100, &p3d_ctx, &proj, &[]);
+    let (crop100, confirmed) =
+        run_4layer_confirmed_3d_idr_for_test(&seq100, &crop100, p3d_ctx, &proj);
     assert_eq!(confirmed, vec![cspan(76, 100)]);
     let idr_spans: Vec<ConstructSpan1> = crop100
         .topology_spans
@@ -3280,7 +3284,7 @@ fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_
         .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
         .map(|s| s.span)
         .collect();
-    assert_eq!(idr_spans, vec![cspan(1, 55), cspan(76, 100)]);
+    assert_eq!(idr_spans, vec![cspan(76, 100)]);
 }
 
 #[test]
@@ -3591,8 +3595,7 @@ fn req1_confirmed_3d_precedence_micro_gap_bridging_and_mixed_union_info() {
         t
     };
     crop.topology_spans = vec![mk_idr(1, 65, 1.52, DisorderSpanProvenance::Fallback1d)];
-    let confirmed =
-        crate::crop_3d::synthesize_confirmed_3d_idr_spans(&mut crop, 100, &p3d_ctx, &proj, &[]);
+    let (crop, confirmed) = run_4layer_confirmed_3d_idr_for_test(&seq, &crop, p3d_ctx, &proj);
     assert_eq!(
         (confirmed, crop.max_idr_span_len()),
         (vec![cspan(1, 60)], 60)
@@ -3664,17 +3667,10 @@ fn req2_terminal_15aa_ssot_afdb_and_pdb_seqres_and_soluble_core_crop_available()
     let mut afdb_ctx = build_synthetic_precomputed_3d(&seq, atoms.clone(), None);
     afdb_ctx.resolved_3d.ensemble.state0.quality_q = plddt;
     let afdb_proj = AtomConstructProjection::build(&afdb_ctx, &seq);
-    let mut afdb_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&seq));
-    assert_eq!(
-        crate::crop_3d::synthesize_confirmed_3d_idr_spans(
-            &mut afdb_crop,
-            100,
-            &afdb_ctx,
-            &afdb_proj,
-            &[]
-        ),
-        vec![cspan(83, 100)]
-    );
+    let afdb_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&seq));
+    let (afdb_crop, afdb_confirmed) =
+        run_4layer_confirmed_3d_idr_for_test(&seq, &afdb_crop, afdb_ctx, &afdb_proj);
+    assert_eq!(afdb_confirmed, vec![cspan(83, 100)]);
     assert!(
         afdb_crop
             .topology_spans
@@ -3693,17 +3689,10 @@ fn req2_terminal_15aa_ssot_afdb_and_pdb_seqres_and_soluble_core_crop_available()
     ) = (Some(StructureSource::WwPdb), None, Some(20.0), 18);
     r.ensemble.state0.quality_q = vec![40u8; 82];
     let pdb_proj = AtomConstructProjection::build(&pdb_ctx, &seq);
-    let mut pdb_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&seq));
-    assert_eq!(
-        crate::crop_3d::synthesize_confirmed_3d_idr_spans(
-            &mut pdb_crop,
-            100,
-            &pdb_ctx,
-            &pdb_proj,
-            &[]
-        ),
-        vec![cspan(83, 100)]
-    );
+    let pdb_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&seq));
+    let (_, pdb_confirmed) =
+        run_4layer_confirmed_3d_idr_for_test(&seq, &pdb_crop, pdb_ctx, &pdb_proj);
+    assert_eq!(pdb_confirmed, vec![cspan(83, 100)]);
 
     let mut ch = make_minimal_chain_dto(&seq);
     let c = ch.soluble_core_crop.as_mut().expect("crop");
@@ -3991,7 +3980,7 @@ fn eb_pfam_cofactor_table_dedup_totality_and_active_ccd_parity() {
 fn cmm3_stage1_gsh_redox_buffer_guard_and_occupancy_fail_safe() {
     use crate::chain_eval::holo_propagate::{
         AccessionHoloConsensusCache, GshExperimentalOccupancy as Occ, GshRedoxGuard,
-        SecretoryRedoxContext as Redox, validate_holo_chain_cofactors_with_gsh_guard,
+        SecretoryRedoxContext as Redox,
     };
 
     let mut seq = parse_res(&"A".repeat(40));

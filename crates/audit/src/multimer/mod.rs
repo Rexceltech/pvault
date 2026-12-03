@@ -10,12 +10,10 @@ pub(crate) use complex_novelty::{
     find_unbridged_membrane_soluble_chains, format_homolog_complex_novelty_note,
     rank_monomer_pdb_novelty_hit_indices, select_subset_diverse_wire_assemblies,
 };
+#[cfg(test)]
+pub(crate) use pairing_and_cofactors::classify_chain_conflict_compartment_from_summary;
 pub(crate) use pairing_and_cofactors::{
     ChainConflictCompartment, classify_chain_conflict_compartment, count_oxidizing_3d_disulfides,
-};
-#[cfg(test)]
-pub(crate) use pairing_and_cofactors::{
-    classify_chain_conflict_compartment_from_summary, has_multimer_compartment_conflict,
 };
 #[cfg(test)]
 pub(crate) use templates::{ClassPdbRepRank, has_all_class_distinct_rank0_stem};

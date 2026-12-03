@@ -701,19 +701,6 @@ fn push_unique_stem(out: &mut Vec<String>, cand: &str) {
 
 pub(crate) use pvault_core::types::extract_canonical_uniprot_stem;
 
-/// Returns `true` iff `raw` denotes a `UniParc` (`UPI...`) accession (`INV-1B-1`).
-#[cfg(test)]
-#[inline]
-pub(crate) fn is_uniparc_accession(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let cleaned = trimmed.strip_prefix("UniRef30_").unwrap_or(trimmed);
-    let stem = extract_uniprot_protein_stem(cleaned);
-    stem.len() >= 10
-        && stem
-            .get(..3)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UPI"))
-}
-
 fn push_expanded_query_stems(out: &mut Vec<String>, raw: &str) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1421,29 +1408,6 @@ impl PdomFamilySummary {
     pub(crate) const fn c1_set_count(self) -> u8 {
         self.c1_set_count
     }
-
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn from_ig_counts(
-        has_ig_domain: bool,
-        has_non_ig_domain: bool,
-        v_set_count: u8,
-        c1_set_count: u8,
-    ) -> Self {
-        let mut flags = 0u8;
-        if has_ig_domain || v_set_count > 0 || c1_set_count > 0 {
-            flags |= Self::FLAG_IG_DOMAIN;
-        }
-        if has_non_ig_domain {
-            flags |= Self::FLAG_NON_IG_DOMAIN;
-        }
-        Self {
-            flags,
-            v_set_count,
-            c1_set_count,
-        }
-    }
 }
 
 /// Provenance of pre-DOMAK `.pdom` spans separating homology-projected spans (which are invariant
@@ -2114,45 +2078,6 @@ pub(crate) fn classify_ig_biology_class(
 /// Authoritative external-evidence Ig-V / Ig-C1 detector (`INV-1B-2`, `INV-W1B-IGV-PROSS-5`,
 /// `INV-SCI-EXTERNAL-ORACLE-1`): returns `true` on `.pdom` (`PF07686`/`PF07654`/`PF00047`
 /// preserved pre-DOMAK), PROSITE `PS00290` (`IG_MHC`), or Lefranc (2003) IMGT V-domain triad.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn is_authoritative_ig_domain_chain(
-    pdom_has_ig_domain: bool,
-    domains: &[ConstructDomainSpanDto],
-    matched_motifs: &[MatchedCatalogMotifDto],
-    residues: &[Residue],
-) -> bool {
-    classify_ig_biology_class(&IgClassifyInput {
-        pdom_summary: PdomFamilySummary::from_ig_counts(pdom_has_ig_domain, false, 0, 0),
-        domains,
-        matched_motifs,
-        residues,
-        annotation_cues: &[],
-    })
-    .is_antibody_ig_v()
-}
-
-/// Multi-signal Ig-V / scFv / VHH detector combining [`is_authoritative_ig_domain_chain`] with
-/// unambiguous variable-domain/engineered-antibody metadata cues (`INV-W1B-IGV-PROSS-5`).
-#[cfg(test)]
-#[must_use]
-pub(crate) fn is_authoritative_ig_domain_chain_with_cues(
-    pdom_has_ig_domain: bool,
-    domains: &[ConstructDomainSpanDto],
-    matched_motifs: &[MatchedCatalogMotifDto],
-    residues: &[Residue],
-    annotation_cues: &[Option<&str>],
-) -> bool {
-    classify_ig_biology_class(&IgClassifyInput {
-        pdom_summary: PdomFamilySummary::from_ig_counts(pdom_has_ig_domain, false, 0, 0),
-        domains,
-        matched_motifs,
-        residues,
-        annotation_cues,
-    })
-    .is_antibody_ig_v()
-}
-
 /// Closed 1-byte compartment-hint classification shared by cytosolic SP gating (`INV-1B-5`,
 /// `INV-S3B-COMPARTMENT-TOPOLOGY-3`) and multimer compartment-conflict detection
 /// (`INV-P3DJOIN-V10-QUATERNARY-COMPARTMENT-1`).
@@ -4255,10 +4180,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Computes `(homolog_count, neff)` strictly over the single evaluated clade or synthesized
     /// MSA sequence set that produced `neff` (`INV-W3C-HOMOLOG-NEFF-PARITY-1`), never summing
     /// unrelated supplemental `cluster_hits` into `homolog_count`.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "homolog_count upper bound is clamped to (1 << 24) = 16_777_216, the exact IEEE-754 binary32 integer mantissa ceiling"
-    )]
     pub(crate) fn compute_chain_homolog_count_and_neff(
         self,
         bundle_opt: Option<&SynthesizedMsaBundle>,

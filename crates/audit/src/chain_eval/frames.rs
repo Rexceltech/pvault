@@ -304,21 +304,6 @@ impl PreparedChainState {
         Self::FullProtein(Box::new(ValidPreparedChain::from_raw(chain)))
     }
 
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn from_raw_short_peptide(chain: ParsedFastaChain) -> Self {
-        Self::ShortPeptide1d(Box::new(ValidPreparedChain::from_raw(chain)))
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn short_circuited(chain: ParsedFastaChain, reason: ShortCircuitReason) -> Self {
-        Self::ShortCircuited {
-            expressed_chain: chain,
-            reason,
-        }
-    }
-
     #[inline]
     #[must_use]
     pub(crate) fn expressed_chain(&self) -> &ParsedFastaChain {
@@ -861,13 +846,6 @@ impl<'a> TargetCoreView<'a> {
         let end1 = u16::try_from(expressed.len()).ok()?;
         let span = ConstructSpan1::from_raw_1based(1, end1)?;
         Self::from_span(expressed, span)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn target_core_span(self) -> ConstructSpan1 {
-        self.target_core_span
     }
 
     /// Returns the 0-based half-open `[start0, end0)` bounds inside the parent construct frame.

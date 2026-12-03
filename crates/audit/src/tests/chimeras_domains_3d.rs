@@ -42,10 +42,10 @@ use super::fixtures::{
     assert_no_code_str, audit_fasta, audit_with_intent, build_polymorphic_audit_test_service,
     build_synthetic_precomputed_3d, build_test_chain_diagnostics, build_wave6_p3d_vault_chain,
     compact_alpha_hairpin_turn, cpos, cspan, default_stub_chain, default_transitive_hit,
-    derive_test_biology_class, make_deep_cluster_sto, make_minimal_chain_dto, make_minimal_report,
-    make_pdb_hit, mutate_ascii, nz16, open_sto_p3d_vault_unwarmed, open_sto_vault, parse_res,
-    place_atom_with_cb, shift_atoms, synthesize_colabfold_with_viability,
-    synthesize_compact_globular_backbone, topo_span,
+    derive_test_biology_class, is_authoritative_ig_domain_chain, make_deep_cluster_sto,
+    make_minimal_chain_dto, make_minimal_report, make_pdb_hit, mutate_ascii, nz16,
+    open_sto_p3d_vault_unwarmed, open_sto_vault, parse_res, place_atom_with_cb, shift_atoms,
+    synthesize_colabfold_with_viability, synthesize_compact_globular_backbone, topo_span,
 };
 use super::{TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::frames::{
@@ -67,8 +67,7 @@ use crate::crop_3d::{
 use crate::linkers_orthologs::{
     LabeledDomainSpan, detect_deterministic_large_n_fusion_tag,
     evaluate_3d_anchored_inter_domain_linkers, extract_canonical_uniprot_stem,
-    has_imgt_v_domain_framework_triad, is_authoritative_ig_domain_chain, is_ig_pfam_family_name,
-    is_pure_cytoplasm_compartment_hint, is_uniparc_accession,
+    has_imgt_v_domain_framework_triad, is_ig_pfam_family_name, is_pure_cytoplasm_compartment_hint,
     normalize_non_overlapping_labeled_domains,
 };
 use crate::multimer::{classify_chain_conflict_compartment, passes_monomer_pdb_novelty_floor};
@@ -2614,8 +2613,10 @@ fn wave1b_req1_pdom_uniref30_tier2_sibling_fallback() -> anyhow::Result<()> {
         None
     );
     assert!(
-        is_uniparc_accession("UniRef100_UPI0001234567")
-            && !is_uniparc_accession("UniRef100_P01857")
+        pvault_core::types::ReferenceAccessionTier::classify(Some("UniRef100_UPI0001234567"))
+            == pvault_core::types::ReferenceAccessionTier::UniParcUpi
+            && pvault_core::types::ReferenceAccessionTier::classify(Some("UniRef100_P01857"))
+                != pvault_core::types::ReferenceAccessionTier::UniParcUpi
     );
 
     let tmp = tempfile::tempdir()?;
@@ -4302,7 +4303,7 @@ fn preproinsulin_and_canonical_123aa_his6_before_sp_ins_prefer_nmr_2kqp_and_pres
             (Some("2KQP_A"), 3, 0)
         );
     }
-    let ce = crate::AuditSvc(&h.service).evaluate_cluster_3d_surface_and_rescue(
+    let (ce_surf, _) = crate::AuditSvc(&h.service).evaluate_cluster_3d_surface_and_crop_for_test(
         &Cluster3dConstructEvalRequest {
             cluster_id: ClusterId::new(0).expect("cid0"),
             construct_residues: &ins_res,
@@ -4310,7 +4311,7 @@ fn preproinsulin_and_canonical_123aa_his6_before_sp_ins_prefer_nmr_2kqp_and_pres
             rescue_spec: None,
         },
     );
-    let csurf = ce.surface_audit.expect("cluster surf");
+    let csurf = ce_surf.expect("cluster surf");
     assert_eq!(
         (
             csurf.template_accession.as_deref(),
@@ -6285,8 +6286,7 @@ fn d3_4_domain2_offset_protection_and_composite_info_diagnostic() {
         .map(|i| place_atom_with_cb([(i as f32) * 18.0, 0.0, 0.0]))
         .collect();
     let p3d = build_synthetic_precomputed_3d(&win_seq, atoms, None);
-    let (clade, hoisted) =
-        crate::surface_and_rescue::build_single_sequence_clade_and_hoisted(&win_seq);
+    let (clade, hoisted) = crate::rescue::build_single_sequence_clade_and_hoisted(&win_seq);
 
     let (mut full_iface, mut full_pocket, mut full_topo) =
         (vec![false; 140], vec![false; 140], vec![false; 140]);

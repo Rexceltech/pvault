@@ -3,10 +3,6 @@
 
 use super::chain_eval::{CropDecision, IgBiologyClass};
 use super::crop_3d::crop_decision_variant_span;
-#[cfg(test)]
-use super::crop_3d::resolve_intent_crop_decision;
-#[cfg(test)]
-use super::dto::ChainViabilityDto;
 use super::dto::{
     ChainSurfaceAuditDto, SynthesizedConstructVariantDto, SynthesizedVariantKind,
     VariantMutationDto,
@@ -22,37 +18,6 @@ use pvault_core::types::{
 };
 use pvault_query::reader::CladeConservationProfile;
 use pvault_query::service::ConstructRescueReportDto;
-
-#[cfg(test)]
-pub(super) fn synthesize_chain_variant_panel(
-    raw_residues: &[Residue],
-    chain: &ChainViabilityDto,
-) -> Vec<SynthesizedConstructVariantDto> {
-    let Some(crop) = chain.soluble_core_crop.as_ref() else {
-        return Vec::new();
-    };
-    let decision =
-        resolve_intent_crop_decision(crop, ConstructCompartmentIntent::Cytosolic, None, None);
-    synthesize_variant_panel(&VariantSynthesisContext {
-        raw_residues,
-        raw_termini: SequenceTermini::BOTH_INTACT,
-        intent: ConstructCompartmentIntent::Cytosolic,
-        soluble_core_crop: crop,
-        crop_decision: &decision,
-        surface_audit: chain.surface_audit.as_ref(),
-        construct_rescue: chain.construct_rescue.as_ref(),
-        clade_profile: None,
-        aligned_query_cols: None,
-        quaternary_interface_mask: FrameMaskRef::empty(),
-        cofactor_pocket_mask: FrameMaskRef::empty(),
-        include_mutagenic_rescue: true,
-        raw_non_titratable_cys_masked: 0,
-        cropped_non_titratable_cys_masked: 0,
-        authoritative_baseline_verdict: None,
-        cleaved_mature_span: None,
-        protected_cys: VariantProtectedCys::default(),
-    })
-}
 
 /// Shared borrowed context for conservation-, metal-, and interface-gated construct variant
 /// synthesis (`INV-WAVE3-MUTABILITY-GATE-2`, `INV-SEAM-6`).
@@ -251,15 +216,6 @@ pub(crate) struct VariantProtectedCys<'a> {
     /// invariant (`RW-1`: monomeric low-pLDDT `< 70` loop, Ig-constant `PF07654` + tail, or `IgG`
     /// hinge `CPPCP`, across both `SingleCopy` and `MultiCopy`).
     pub(crate) monomeric_secreted_protected_cys: &'a [ConstructPos1],
-}
-
-#[cfg(test)]
-impl VariantProtectedCys<'static> {
-    pub(crate) const NONE: Self = Self {
-        ig_class: IgBiologyClass::None,
-        putative_lowres_conserved_disulfides: &[],
-        monomeric_secreted_protected_cys: &[],
-    };
 }
 
 fn collect_gated_cys_scrub_candidates(
@@ -734,17 +690,6 @@ fn is_parsed_serp_patch_trevino_compliant(
             .all(|&(wt, _, alt)| !pvault_3d::is_trevino_forbidden_mutation(wt, alt))
 }
 
-#[cfg(test)]
-fn is_serp_patch_trevino_compliant(patch: &pvault_3d::SerpPatchDto) -> bool {
-    let Some(parsed) = patch
-        .parse_substitutions()
-        .collect::<Option<Vec<(Residue, ConstructPos1, Residue)>>>()
-    else {
-        return false;
-    };
-    is_parsed_serp_patch_trevino_compliant(patch, &parsed)
-}
-
 struct ParsedSerpCandidate<'a> {
     patch: &'a pvault_3d::SerpPatchDto,
     subs: Vec<(Residue, ConstructPos1, Residue)>,
@@ -1005,6 +950,16 @@ mod tests {
             trevino_solubility_guarded,
             suggested_substitutions: subs.iter().map(|s| (*s).to_owned()).collect(),
         }
+    }
+
+    fn is_serp_patch_trevino_compliant(patch: &pvault_3d::SerpPatchDto) -> bool {
+        let Some(parsed) = patch
+            .parse_substitutions()
+            .collect::<Option<Vec<(Residue, ConstructPos1, Residue)>>>()
+        else {
+            return false;
+        };
+        is_parsed_serp_patch_trevino_compliant(patch, &parsed)
     }
 
     #[test]

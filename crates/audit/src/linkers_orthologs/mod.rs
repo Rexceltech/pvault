@@ -21,6 +21,5 @@ pub(crate) use domains_linkers::{
 pub(crate) use domains_linkers::{
     detect_deterministic_large_n_fusion_tag, evaluate_template_mutations_against_reference,
     extract_canonical_uniprot_stem, extract_chain_header_annotations,
-    is_authoritative_ig_domain_chain, is_authoritative_ig_domain_chain_with_cues,
-    is_uniparc_accession, normalize_non_overlapping_labeled_domains,
+    normalize_non_overlapping_labeled_domains,
 };

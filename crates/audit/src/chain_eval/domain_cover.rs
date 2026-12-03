@@ -460,10 +460,6 @@ fn round_domain_scoped_cov_pct(pct: f32) -> f32 {
     round_pct_1dp(pct.clamp(0.1, 100.0))
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "construct mature length fits in f32 mantissa"
-)]
 #[inline]
 pub(super) fn aligned_coverage_pct(aligned_cols: usize, mature_len: usize) -> f32 {
     if mature_len == 0 {
@@ -991,10 +987,6 @@ pub(super) struct AlignedExplicitParentSlice {
     pub(super) initiator_m1_exemption: InitiatorMet1Exemption,
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Protein chain lengths <= 16,384 fit losslessly in f32 mantissa"
-)]
 pub(super) fn align_query_slice_to_explicit_parent_with_proj(
     query_slice: &[Residue],
     parent_res: &[Residue],
@@ -1166,8 +1158,8 @@ fn has_well_covered_annotated_domain<C: AsRef<[Option<CentroidCol0>]>>(
 /// Single-pass partition of query-vs-parent mutations (substitutions and internal indels)
 /// relative to an actual aligned `scored_span` (`INV-1`).
 #[derive(Clone, Debug, Default)]
-pub(super) struct ParentDomainMutationPartition {
-    pub(super) unscored_positions: Vec<ConstructPos1>,
+pub(crate) struct ParentDomainMutationPartition {
+    pub(crate) unscored_positions: Vec<ConstructPos1>,
     pub(super) in_domain_mutations: u16,
     pub(super) total_unscored_mutations: u16,
 }
@@ -1205,7 +1197,7 @@ fn push_unscored_pos(out: &mut Vec<ConstructPos1>, pos1: ConstructPos1) {
     }
 }
 
-pub(super) fn partition_parent_mutations_by_scored_span(
+pub(crate) fn partition_parent_mutations_by_scored_span(
     mature_res: &[Residue],
     mat_s0: usize,
     parent_residues: &[Residue],
@@ -1392,25 +1384,6 @@ pub(super) fn apply_parent_domain_scope_to_summary(
             Ok(effective_scope)
         }
     }
-}
-
-/// Computes sorted, deduplicated 1-based eval-frame residue positions where `mature` differs from
-/// `parent_residues` strictly outside `scored_span`, capped at `MAX_UNSCORED_OUT_OF_DOMAIN_POSITIONS`
-/// (`INV-PR4-FITNESS-SCOPE-1`).
-#[cfg(test)]
-pub(crate) fn collect_unscored_out_of_domain_positions(
-    mature: TargetCoreView<'_>,
-    parent_residues: &[Residue],
-    scored_span: ConstructSpan1,
-) -> Vec<ConstructPos1> {
-    partition_parent_mutations_by_scored_span(
-        mature.residues(),
-        mature.bounds_0based().0,
-        parent_residues,
-        scored_span,
-        InitiatorMet1Exemption::None,
-    )
-    .unscored_positions
 }
 
 /// Minimum solid-block length (`15 aa`) below which isolated SW micro-islands flanked by large
@@ -2111,23 +2084,6 @@ pub(crate) fn compute_aligned_span_and_unaudited_segments_with_topology(
     (aligned_span, unaudited)
 }
 
-#[cfg(test)]
-pub(crate) fn compute_aligned_span_and_unaudited_segments(
-    residues: &[Residue],
-    mature_bounds: Option<(usize, usize)>,
-    covered_intervals: &[(usize, usize)],
-) -> (
-    Option<pvault_core::types::ConstructSpan1>,
-    Vec<pvault_core::types::ConstructSpan1>,
-) {
-    compute_aligned_span_and_unaudited_segments_with_topology(
-        residues,
-        mature_bounds,
-        covered_intervals,
-        None,
-    )
-}
-
 /// Extracts maximal 0-based half-open covered construct intervals `[s0, e0)` from domain-local
 /// per-residue centroid column alignments mapped through `residue_map`, splitting strictly at
 /// every excision-seam segment boundary as well as any internal contiguous `None` run of length
@@ -2296,28 +2252,6 @@ pub(crate) fn compute_domain_cover_topologies(
         .collect()
 }
 
-#[cfg(test)]
-pub(crate) fn compute_domain_cover_windows(
-    cover: &[&TransitiveClusterHit],
-    seq_len: usize,
-) -> Vec<(usize, usize)> {
-    compute_domain_cover_topologies(cover, seq_len)
-        .into_iter()
-        .map(|(topo, map)| {
-            if let Some(first) = map.segments().first()
-                && let Some(last) = map.segments().last()
-            {
-                (first.construct_start0, last.construct_end0())
-            } else {
-                let env = topo.envelope();
-                let s0 = usize::from(env.start_1based().saturating_sub(1)).min(seq_len);
-                let e0 = usize::from(env.end_1based()).min(seq_len).max(s0);
-                (s0, e0)
-            }
-        })
-        .collect()
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MultiDomainFitnessAccumulator {
     pub(crate) summary: ConstructFitnessSummary,
@@ -2415,10 +2349,6 @@ pub(super) fn compute_window_aligned_identity_counts(
     (exact, denom)
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "summed construct window lengths fit in f32 mantissa"
-)]
 fn aligned_identity_pct_from_counts(exact: usize, denom: usize) -> f32 {
     if denom == 0 {
         0.0
@@ -4669,10 +4599,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         scratch: &mut Vec<Residue>,
     ) -> ClusterParentMatch {
         if let ExactLengthBandScan::BestHighIdentity(Some((best_ex, best_sid, best_seq))) = band1 {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "construct mature length <= 16,384 fits losslessly in f32 mantissa"
-            )]
             let best_pct = (best_ex as f32) * 100.0 / (spec.mature_residues.len() as f32);
             let beats_centroid = centroid_pair.is_none_or(|cp| {
                 let centroid_pct = cp.pct_id();

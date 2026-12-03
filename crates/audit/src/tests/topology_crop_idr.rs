@@ -5,10 +5,7 @@ use super::fixtures::*;
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::TaxonomicKingdom;
 use crate::chain_eval::biology::{ChainTopologyClassifyInput, has_sp2_lipobox_in_n_term_window};
-use crate::chain_eval::holo_propagate::{
-    accept_propagated_holo_candidate, upsert_cofactor_annotation_canonical,
-    validate_holo_chain_cofactors,
-};
+use crate::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical;
 use crate::chain_eval::outcomes::{CropDecision, CropReason};
 use crate::chain_eval::{
     ChainBiologyClass, ChainTopologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
@@ -17,33 +14,32 @@ use crate::chain_eval::{
     ProssDeepCladeEvidence, RescueTrackOutcome, SliceKind, SolubleCropAbstentionReason,
     SurfaceCysEval, Tm3dChainEvalCache, TmSpan3dEnvironment,
     apply_3d_tm_corroboration_and_globular_filter, classify_tm_helix_3d_slab_evidence,
-    compute_domain_cover_windows, partition_chain_motifs, scan_sequence_motifs_with_projected_3di,
+    partition_chain_motifs, scan_sequence_motifs_with_projected_3di,
 };
 use crate::crop_3d::{
     FourLayerCropInput, GlobularFoldAuthority, PredictedSpClampOutcome, Tm3dTemplateTrack,
-    apply_predicted_sp_clamp_to_crop, classify_3d_fold_authority, corroborate_tm_spans_with_3d,
-    crop_decision_variant_span, evaluate_predicted_sp_clamp,
-    filter_compartment_implausible_removed_motifs,
+    apply_predicted_sp_clamp_to_crop, classify_3d_fold_authority, crop_decision_variant_span,
+    evaluate_predicted_sp_clamp, filter_compartment_implausible_removed_motifs,
     is_removed_functional_motif_compartment_plausible, resolve_4layer_3d_soluble_core_crop,
     resolve_intent_crop_decision, score_nterm_cut_candidate,
 };
 use crate::diagnostics::complex_buffer::emit_multimer_buffer_and_colysis_diagnostics;
-use crate::diagnostics::{CheckEmission, DiagnosticSink, dedup_post_crop_against_raw};
+use crate::diagnostics::{CheckEmission, DiagnosticSink};
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance,
     DiagnosticActionKind,
 };
-use crate::linkers_orthologs::{
-    CompartmentHintClass, LabeledDomainSpan, PreDomakPdomResult,
-    is_authoritative_ig_domain_chain_with_cues,
-};
+use crate::linkers_orthologs::{CompartmentHintClass, LabeledDomainSpan, PreDomakPdomResult};
 use crate::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };
+use crate::rescue::{
+    build_single_sequence_clade_and_hoisted, filter_pross_proposals_colloidal_safe,
+    filter_serp_patches_colloidal_safe,
+};
 use crate::surface_and_rescue::{
     AfdbDisorderTrack, PrecomputedChainSpineCore, ProssRescueAbstention, SerpRescueAbstention,
-    SpineCoreBuildSpec, build_single_sequence_clade_and_hoisted,
-    filter_pross_proposals_colloidal_safe, filter_serp_patches_colloidal_safe,
+    SpineCoreBuildSpec,
 };
 use pvault_3d::domak::{Domak3dInput, segment_domains_domak_3d};
 use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
@@ -277,10 +273,6 @@ fn atom_at_ca(ca: [f32; 3], cb_y: f32) -> BackboneResidueAtoms {
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "synthetic len <= 200 fits in f32"
-)]
 fn make_linear_atoms(
     len: usize,
     step_x: f32,
@@ -2305,10 +2297,6 @@ fn spine_with_primary_and_afdb(
     spine
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "synthetic helix indices <= 30 fit losslessly in f32"
-)]
 fn place_helix(
     atoms: &mut [BackboneResidueAtoms],
     start0: usize,
@@ -2329,10 +2317,6 @@ fn place_helix(
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "synthetic solenoid ring geometry indices <= 300 fit losslessly in f32"
-)]
 fn build_buried_solenoid_fixture(
     num_false_tms: usize,
 ) -> (
@@ -2469,10 +2453,6 @@ fn apply_se3_transform(src: &[BackboneResidueAtoms]) -> Vec<BackboneResidueAtoms
         .collect()
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "synthetic 2-TM channel indices <= 260 fit losslessly in f32"
-)]
 fn build_exposed_2tm_channel_fixture() -> (Vec<Residue>, Vec<BackboneResidueAtoms>) {
     let mut seq = vec![Residue::E; 260];
     seq[80..101].fill(Residue::L);
@@ -2584,7 +2564,6 @@ fn wave2_pr5_non_spanning_15aa_hairpin_and_multitrack_partial_pdb_vs_afdb_preced
     seq16[20..36].fill(Residue::L);
     let mut atoms16 = vec![mk_atom_with_cb([50.0, 50.0, 50.0], [1.0, 0.0, 0.0]); 60];
     for k in 0..16 {
-        #[expect(clippy::cast_precision_loss, reason = "k < 16 exact in f32")]
         let theta = (k as f32) * core::f32::consts::PI / 15.0;
         atoms16[20 + k] = mk_atom_with_cb(
             [4.0 - 4.0 * theta.cos(), 0.0, 4.0 * theta.sin()],
@@ -2883,7 +2862,6 @@ fn wave2_pr5_collinear_glycine_peripheral_amphipathic_and_nan_pdom_fail_closed()
     let (mut col_seq, mut col_atoms, col_tms) = build_buried_solenoid_fixture(1);
     for (k, slot) in col_seq[90..111].iter_mut().enumerate() {
         *slot = Residue::G;
-        #[expect(clippy::cast_precision_loss, reason = "k < 21 exact in f32")]
         let z = (k as f32) * 1.5;
         col_atoms[90 + k] = mk_atom_with_cb([0.0, 0.0, z], [0.0, 0.0, 0.0]);
         col_atoms[90 + k].cb = [f32::NAN; 3];
@@ -2901,7 +2879,6 @@ fn wave2_pr5_collinear_glycine_peripheral_amphipathic_and_nan_pdom_fail_closed()
     let (mut amph_seq, mut amph_atoms, amph_tms) = build_buried_solenoid_fixture(1);
     for k in 0..21 {
         let q0 = 90 + k;
-        #[expect(clippy::cast_precision_loss, reason = "k < 21 exact in f32")]
         let z = (k as f32) * 1.5;
         if k % 2 == 0 {
             amph_seq[q0] = Residue::E;
@@ -3470,7 +3447,6 @@ fn w2a_nglyc_ost_3d_burial_untruncated_disulfide_nonfinite_abstention_and_ctag_i
             let ca = atoms[idx0].ca;
             let u = pvault_3d::hse::compute_outward_sidechain_unit_vector(atoms, idx0);
             for (k, d) in donors.enumerate() {
-                #[expect(clippy::cast_precision_loss, reason = "k < 20 fits in f32")]
                 let r = 4.5 + (k as f32) * 0.25;
                 atoms[d] = atom_at_ca([ca[0] + u[0] * r, ca[1] + u[1] * r, ca[2] + u[2] * r], -1.5);
             }
@@ -4592,7 +4568,6 @@ fn d2_r1_holo_propagate_cross_pdb_metal_replication_and_extended_helix_fold_auth
                 14 => [0.0, 1.5, 0.0],
                 16 => [0.0, -1.5, 0.0],
                 _ => {
-                    #[expect(clippy::cast_precision_loss, reason = "i < 40 fits in f32")]
                     let x = 20.0 + (i as f32) * 3.8;
                     [x, 0.0, 0.0]
                 }
@@ -4658,7 +4633,6 @@ fn d2_r2_propagated_mixed_cofactor_preserves_subcore_isolation() {
                 15 => [7.5, 0.0, 0.0],
                 20 => [13.5, 0.0, 0.0],
                 _ => {
-                    #[expect(clippy::cast_precision_loss, reason = "i < 45 fits in f32")]
                     let x = 50.0 + (i as f32) * 3.8;
                     [x, 0.0, 0.0]
                 }
@@ -4710,7 +4684,6 @@ fn make_disjoint_pocket_ctx(
                 29 => [40.0, 1.5, 0.0],
                 31 => [40.0, -1.5, 0.0],
                 _ => {
-                    #[expect(clippy::cast_precision_loss, reason = "i < 45 fits in f32")]
                     let x = 100.0 + (i as f32) * 3.8;
                     [x, 0.0, 0.0]
                 }
@@ -4813,7 +4786,6 @@ fn s3b_pross_depth_threshold_and_wt_rebasing_with_serp_msa_preservation() {
     let seq = parse_res("LVWFILVWFILVWFILVWFILVWFILVWFI");
     let atoms: Vec<BackboneResidueAtoms> = (0..seq.len())
         .map(|i| {
-            #[expect(clippy::cast_precision_loss, reason = "test len = 30")]
             let x = (i as f32) * 18.0;
             place_atom_with_cb([x, 0.0, 0.0])
         })
@@ -4960,7 +4932,6 @@ fn s3b_type1_cytosolic_non_leakage_and_type4_tail_anchored_topology() {
 fn s3b_domak_long_coil_connector_and_multimer_0_disulfide_abstention() {
     fn push_globule(atoms: &mut Vec<BackboneResidueAtoms>, x0: f32) {
         for i in 0..60usize {
-            #[expect(clippy::cast_precision_loss, reason = "i < 60")]
             let fi = i as f32;
             atoms.push(place_atom_with_cb([
                 x0 + (fi % 6.0) * 3.8,
@@ -4972,7 +4943,6 @@ fn s3b_domak_long_coil_connector_and_multimer_0_disulfide_abstention() {
     let mut atoms = Vec::with_capacity(195);
     push_globule(&mut atoms, 0.0);
     for i in 0..75usize {
-        #[expect(clippy::cast_precision_loss, reason = "i < 75")]
         let x = 25.0 + (i as f32) * 3.8;
         atoms.push(place_atom_with_cb([x, 0.0, 0.0]));
     }
@@ -5038,10 +5008,6 @@ fn s3b_domak_long_coil_connector_and_multimer_0_disulfide_abstention() {
     assert_eq!(cpos(1).get(), 1);
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "synthetic 12-strand beta-barrel indices <= 250 fit losslessly in f32"
-)]
 fn build_synthetic_omp_beta_barrel_3d() -> (Vec<Residue>, Vec<BackboneResidueAtoms>, usize) {
     let n_strands = 12usize;
     let strand_len = 12usize;

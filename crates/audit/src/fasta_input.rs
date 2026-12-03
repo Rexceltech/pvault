@@ -855,10 +855,6 @@ enum DnaIntakeOutcome {
 const MIN_DNA_ENTROPY_GATE_BP: usize = 15;
 
 /// Computes 4-state canonical nucleotide (`A, C, G, T`) Shannon entropy in bits (`0.0..=2.0`).
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Cleaned DNA length is capped at 49,155 bp and converts losslessly to f64"
-)]
 fn dna_shannon_entropy_bits(cleaned: &[u8]) -> f64 {
     let mut counts = [0usize; 4];
     for &b in cleaned {

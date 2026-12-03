@@ -529,10 +529,6 @@ fn evaluate_alignment_cbs(
         return None;
     }
 
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "aligned_sub_cols <= MAX_AUDIT_RESIDUES (16,384) and local_bias_abs_sum <= 6 * 16,384, exact in f64"
-    )]
     let (n_cols_f, local_bias_deducted_mean, exact_f) = (
         aligned_sub_cols as f64,
         (tallies.local_bias_abs_sum as f64) / (aligned_sub_cols as f64),

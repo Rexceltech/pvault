@@ -522,20 +522,6 @@ pub(crate) fn classify_chain_conflict_compartment(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn has_multimer_compartment_conflict(chains: &[ChainViabilityDto]) -> bool {
-    let mut has_intracellular = false;
-    let mut has_extracellular = false;
-    for chain in chains {
-        match classify_chain_conflict_compartment(chain) {
-            ChainConflictCompartment::PureIntracellular => has_intracellular = true,
-            ChainConflictCompartment::PureExtracellular => has_extracellular = true,
-            ChainConflictCompartment::Abstain => {}
-        }
-    }
-    has_intracellular && has_extracellular
-}
-
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Single-authority Stage 0/1 vault evolutionary-depth classification (`INV-W3B-VAULT-AWARE-HINT-4`,
     /// `INV-AUDIT-STAGE-SSOT-4`): inspects sanitized vault stem first, falling back to probing the

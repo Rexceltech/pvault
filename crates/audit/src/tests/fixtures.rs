@@ -3,7 +3,7 @@ use super::super::chain_eval::{
     SpCleavedCysAdjustment, VaultDepthClass,
 };
 use super::super::diagnostics::{AuditedSlice, emit_slice_diagnostics};
-use super::super::surface_and_rescue::build_single_sequence_clade_and_hoisted;
+use super::super::rescue::build_single_sequence_clade_and_hoisted;
 use super::super::*;
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
 use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructDiagnosticSeverity};
@@ -808,11 +808,15 @@ pub(super) fn evaluate_mature_buffer_and_boundary_caps(
     let full_slice = pvault_core::types::PolypeptideSlice::full_length(residues);
     let soluble_core_crop = pvault_core::biophysics::compute_soluble_core_crop(full_slice);
     let (cleavage_profile, buffer_audit, boundary_cap_audit) =
-        super::super::chain_eval::evaluate_mature_buffer_and_boundary_caps_with_crop(
+        super::super::chain_eval::evaluate_mature_buffer_and_boundary_caps_with_fusion(
             full_slice,
             intent,
-            non_titratable_cys_masked,
-            &soluble_core_crop,
+            pvault_core::biophysics::CleavageEvalOptions {
+                sp_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
+                non_titratable_cys_masked,
+                ..pvault_core::biophysics::CleavageEvalOptions::default()
+            },
+            None,
             None,
         );
     (
@@ -2595,10 +2599,6 @@ pub(crate) fn make_synthetic_p3d_with_quality(
     quality_q: Vec<u8>,
 ) -> pvault_query::service::discovery::PrecomputedCluster3d {
     let n = res.len();
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "test synthetic chain length <= 500 fits losslessly in f32"
-    )]
     let atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
         .map(|i| {
             let x = (i as f32) * 3.8;
@@ -2816,4 +2816,870 @@ pub(crate) fn make_projected_domain(
         fold_authority: crate::crop_3d::GlobularFoldAuthority::GlobularCompact,
     };
     (dto, domain_3d)
+}
+
+// ============================================================================
+// Test-Only Convenience Builders & Migrated Shim Helpers (`Lane 9`)
+// ============================================================================
+
+impl crate::dto::ChainViabilityDto {
+    #[must_use]
+    pub(crate) fn cp(&self) -> &pvault_core::biophysics::CleavageMatureProfileDto {
+        self.cleavage_profile
+            .as_ref()
+            .expect("cleavage_profile present on valid chain")
+    }
+
+    #[must_use]
+    pub(crate) fn buf(&self) -> &pvault_core::biophysics::IsoelectricBufferAuditDto {
+        self.buffer_audit
+            .as_ref()
+            .expect("buffer_audit present on valid chain")
+    }
+
+    #[must_use]
+    pub(crate) fn crop(&self) -> &pvault_core::biophysics::SolubleCoreCropDto {
+        self.soluble_core_crop
+            .as_ref()
+            .expect("soluble_core_crop present on valid chain")
+    }
+}
+
+impl crate::dto::AuditPolicyContext {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn for_intent(intent: ConstructCompartmentIntent) -> Self {
+        Self::new(
+            intent,
+            pvault_core::biophysics::ExpressionHost::Auto,
+            false,
+            false,
+        )
+    }
+}
+
+impl crate::chain_eval::frames::PreparedChainState {
+    #[must_use]
+    pub(crate) fn from_raw_short_peptide(chain: pvault_query::colabfold::ParsedFastaChain) -> Self {
+        Self::ShortPeptide1d(Box::new(
+            crate::chain_eval::frames::ValidPreparedChain::from_raw(chain),
+        ))
+    }
+
+    #[must_use]
+    pub(crate) fn short_circuited(
+        chain: pvault_query::colabfold::ParsedFastaChain,
+        reason: crate::chain_eval::ShortCircuitReason,
+    ) -> Self {
+        Self::ShortCircuited {
+            expressed_chain: chain,
+            reason,
+        }
+    }
+}
+
+impl crate::chain_eval::frames::TargetCoreView<'_> {
+    #[inline]
+    #[must_use]
+    pub(crate) fn target_core_span(self) -> pvault_core::types::ConstructSpan1 {
+        let (s0, e0) = self.bounds_0based();
+        pvault_core::types::ConstructSpan1::from_raw_1based(
+            u16::try_from(s0.saturating_add(1)).expect("s1 u16"),
+            u16::try_from(e0).expect("e1 u16"),
+        )
+        .expect("non-empty target core span")
+    }
+}
+
+impl crate::chain_eval::StructuredLiabilityMotif {
+    pub(crate) fn from_parts(
+        handle_tag: &str,
+        name: &str,
+        span: Option<pvault_core::types::ConstructSpan1>,
+    ) -> Self {
+        Self::from_parts_with_hits(handle_tag, name, span, usize::from(span.is_some()))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_free_dithiol_cx2c(&self) -> bool {
+        self.display.starts_with("@free_dithiol_cx2c")
+    }
+}
+
+impl crate::chain_eval::ClassifiedNglycSite {
+    #[must_use]
+    pub(crate) fn high_occupancy_lumenal(span: pvault_core::types::ConstructSpan1) -> Self {
+        let posterior = pvault_core::biophysics::fuse_nglyc_site_occupancy(
+            pvault_core::biophysics::NglycBayesianInput {
+                x_res: Residue::A,
+                st_res: Residue::T,
+                c_term_dist_aa: 100,
+                steric_3d: pvault_core::biophysics::Nglyc3dStericEvidence::Unmodeled1d,
+                p_lumenal: 1.0,
+                cost_profile: pvault_core::biophysics::DecisionCostProfile::LowCostInfoHint,
+            },
+        );
+        Self {
+            span,
+            tier: pvault_core::biophysics::NglycOccupancyTier::HighOccupancy,
+            posterior,
+            loop_sidedness_tier: pvault_core::biophysics::BayesianDecisionTier::ConfidentPositive,
+            role: crate::chain_eval::NglycSiteRole::Standard,
+        }
+    }
+}
+
+impl Default for crate::chain_eval::ContextualMotifContext<'_> {
+    fn default() -> Self {
+        Self {
+            construct_slice: pvault_core::types::PolypeptideSlice::full_length(&[]),
+            intent: ConstructCompartmentIntent::Cytosolic,
+            has_signal_peptide: false,
+            sp_cleavage_pos: None,
+            tm_helices: 0,
+            raw_membrane_n_term_topology:
+                pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+            loop_sidedness_posteriors: &[],
+            target_core_bounds: None,
+            mature_span: None,
+            topology_spans: &[],
+            atoms0: None,
+            gap_runs: &[],
+            projection: None,
+            structural_model: None,
+            refuted_3d_metal_spans: &[],
+            metal_coordinated_residues: &[],
+            disulfide_bonded_residues: &[],
+            redox_occupied_cys_1based: &[],
+            has_full_cov_exp_pdb: false,
+            verified_3d_cofactors: &[],
+            pdom_sea_spans: &[],
+            pdom_ig_spans: &[],
+            pdom_v_set_spans: &[],
+            pdom_c1_set_spans: &[],
+            pdom_znf_spans: &[],
+            pdom_cofactors: &[],
+            has_cytochrome_c_pdom: false,
+            ig_class: crate::chain_eval::IgBiologyClass::None,
+        }
+    }
+}
+
+impl Default for crate::chain_eval::ChainStructureStage3 {
+    fn default() -> Self {
+        Self {
+            structural_model: crate::structural_model::ChainStructuralModel::default(),
+            soluble_core_crop: pvault_core::biophysics::compute_soluble_core_crop(
+                pvault_core::types::PolypeptideSlice::full_length(&[]),
+            ),
+            crop_abstention_reason: None,
+            final_pdom: crate::linkers_orthologs::PreDomakPdomResult::default(),
+            pross_outcome: crate::chain_eval::RescueTrackOutcome::default(),
+            serp_outcome: crate::chain_eval::RescueTrackOutcome::default(),
+            rescue_meta: None,
+            stage3_compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::default(),
+        }
+    }
+}
+
+impl Default for crate::chain_eval::ResolvedClusterAnchor {
+    fn default() -> Self {
+        Self::UnmatchedOrphan {
+            annotations: crate::linkers_orthologs::ChainVaultAnnotations::default(),
+            clade_outcome: crate::chain_eval::CladeEvalOutcome::NoCluster,
+        }
+    }
+}
+
+impl crate::chain_eval::FitnessEvalOutcome {
+    #[inline]
+    #[must_use]
+    pub(crate) fn scored_from_summary_with_anchor(
+        summary: pvault_core::epistasis::ConstructFitnessSummary,
+        reference: crate::chain_eval::ReferenceAnchor,
+    ) -> Self {
+        let fallback_cols = match summary.fitness_scope {
+            Some(pvault_core::epistasis::FitnessScope::DomainScoped { scored_span, .. }) => {
+                scored_span.len_u16()
+            }
+            _ => 0,
+        };
+        Self::scored_with_aligned_cols(summary, reference, fallback_cols)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn scored_from_summary(
+        summary: pvault_core::epistasis::ConstructFitnessSummary,
+    ) -> Self {
+        let reference =
+            if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly) {
+                crate::chain_eval::ReferenceAnchor::StructureTemplate {
+                    template_acc: summary.reference_accession.clone(),
+                }
+            } else {
+                crate::chain_eval::ReferenceAnchor::ExplicitClusterCentroid {
+                    centroid_acc: summary.reference_accession.clone(),
+                }
+            };
+        Self::scored_from_summary_with_anchor(summary, reference)
+    }
+}
+
+impl crate::chain_eval::SurfaceCysEval {
+    #[must_use]
+    pub(crate) fn from_surface_audit_with_coverage(
+        surf: Option<&crate::dto::ChainSurfaceAuditDto>,
+        intent: ConstructCompartmentIntent,
+        cofactors: &[crate::dto::CofactorAnnotationDto],
+        interchain_disulfide_coverage: crate::chain_eval::InterchainDisulfideCoverage,
+    ) -> Self {
+        Self::from_surface_audit_with_context(
+            surf,
+            &crate::chain_eval::SurfaceCysEvalContext {
+                intent,
+                cofactors,
+                interchain_disulfide_coverage,
+                ig_class: crate::chain_eval::IgBiologyClass::None,
+                copy_stoichiometry: crate::chain_eval::ChainCopyStoichiometry::SingleCopy,
+                expressed_residues: &[],
+                putative_lowres_conserved_disulfides: &[],
+                active_slice_span: None,
+                monomeric_exposed_cys_1based: &[],
+                low_plddt_exposed_cys_1based: &[],
+                ig_constant_spans: &[],
+                unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
+            },
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn from_surface_audit(
+        surf: Option<&crate::dto::ChainSurfaceAuditDto>,
+        intent: ConstructCompartmentIntent,
+        cofactors: &[crate::dto::CofactorAnnotationDto],
+    ) -> Self {
+        Self::from_surface_audit_with_coverage(
+            surf,
+            intent,
+            cofactors,
+            crate::chain_eval::InterchainDisulfideCoverage::MonomerNotApplicable,
+        )
+    }
+}
+
+impl crate::surface_and_rescue::PrecomputedChainSpineCore {
+    pub(crate) fn build(
+        construct_slice: pvault_core::types::PolypeptideSlice<'_>,
+        pre_resolved_3d: Option<&pvault_query::service::discovery::PrecomputedCluster3d>,
+    ) -> Self {
+        let direct_holo = pre_resolved_3d.map(|p3d_ctx| {
+            validate_holo_chain_cofactors(p3d_ctx, construct_slice.residues(), false)
+        });
+        Self::build_with_spec(crate::surface_and_rescue::SpineCoreBuildSpec {
+            construct_slice,
+            pre_resolved_3d,
+            afdb_disorder_track: None,
+            sp_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            propagated_metal_cys_construct_indices: &[],
+            vetted_cofactor_contacts: direct_holo.as_ref().map_or(
+                crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(),
+                |h| h.vetted_construct_contacts.as_ref(),
+            ),
+            vetted_primary_atom_contacts: direct_holo.as_ref().map_or(
+                crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts::empty(),
+                |h| h.vetted_primary_atom_contacts.as_ref(),
+            ),
+            direct_primary_verified_cofactors: direct_holo
+                .as_ref()
+                .map_or(&[][..], |h| h.direct_primary_verified_cofactors.as_slice()),
+        })
+    }
+}
+
+impl crate::surface_and_rescue::CompositeSurfaceAccumulator {
+    pub(crate) fn finalize(self) -> crate::dto::ChainSurfaceAuditDto {
+        self.finalize_with_single_meta(None)
+    }
+}
+
+impl crate::linkers_orthologs::PdomFamilySummary {
+    #[must_use]
+    pub(crate) fn from_ig_counts(
+        has_ig_domain: bool,
+        has_non_ig_domain: bool,
+        v_set_count: u8,
+        c1_set_count: u8,
+    ) -> Self {
+        let mut s = Self::default();
+        for _ in 0..v_set_count {
+            s.record_family_name("V-set");
+        }
+        for _ in 0..c1_set_count {
+            s.record_family_name("C1-set");
+        }
+        if has_ig_domain && v_set_count == 0 && c1_set_count == 0 {
+            s.record_family_name("Ig");
+        }
+        if has_non_ig_domain {
+            s.record_family_name("Pkinase");
+        }
+        s
+    }
+}
+
+impl crate::variants::VariantProtectedCys<'static> {
+    pub(crate) const NONE: Self = Self {
+        ig_class: crate::chain_eval::IgBiologyClass::None,
+        putative_lowres_conserved_disulfides: &[],
+        monomeric_secreted_protected_cys: &[],
+    };
+}
+
+impl crate::rescue::ColloidalChargeGuard {
+    #[must_use]
+    pub(crate) fn new(wt_slice: &[Residue], masked_cys: u16) -> Option<Self> {
+        Self::new_in_frame(
+            crate::rescue::ColloidalSliceFrame::full(wt_slice),
+            masked_cys,
+        )
+    }
+
+    pub(crate) fn try_accept_substitutions(&mut self, subs: &[(Residue, Residue)]) -> bool {
+        let positioned: Vec<crate::rescue::PositionedSub> = subs
+            .iter()
+            .map(|&(wt, target)| crate::rescue::PositionedSub {
+                pos_1based: None,
+                wt,
+                target,
+            })
+            .collect();
+        self.try_accept_positioned_substitutions(&positioned)
+    }
+}
+
+impl<F: Copy> crate::projection::AtomConstructProjection<F> {
+    #[must_use]
+    pub(crate) fn identity(len: usize) -> Self {
+        Self::from_offset(len, len, 0, 0, len)
+    }
+}
+
+impl crate::sibling_assembly::SequenceEquivalencePartition {
+    #[must_use]
+    pub(crate) fn from_parsed_chains(chains: &[pvault_query::colabfold::ParsedFastaChain]) -> Self {
+        let keys: Vec<&[Residue]> = chains.iter().map(|c| c.residues.as_slice()).collect();
+        Self::from_key_slices(&keys)
+    }
+}
+
+impl crate::structural_model::DomainTopologySpan {
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_discontinuous(&self) -> bool {
+        matches!(self, Self::Discontinuous(_))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn envelope(&self) -> pvault_core::types::ConstructSpan1 {
+        match self {
+            Self::Contiguous(sp) => *sp,
+            Self::Discontinuous(segs) => {
+                let first = segs[0];
+                let last = segs[segs.len() - 1];
+                pvault_core::types::ConstructSpan1::from_raw_1based(
+                    first.start_1based(),
+                    last.end_1based(),
+                )
+                .unwrap_or(first)
+            }
+        }
+    }
+}
+
+impl crate::structural_model::DomainResidueMap {
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_contiguous(&self) -> bool {
+        self.segments().len() <= 1
+    }
+}
+
+impl<'a> crate::chain_eval::Tm3dChainEvalCache<'a> {
+    pub(crate) fn build(
+        residues: &[Residue],
+        tm_spans: &'a [pvault_core::biophysics::TopologySpanDto],
+        spine: &'a crate::chain_eval::PrecomputedChainSpine,
+    ) -> Self {
+        Self::build_owned(residues, tm_spans.to_vec(), spine)
+    }
+}
+
+impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
+    pub(crate) fn evaluate_stage5_pdb_novelty(
+        parsed_chains: &[pvault_query::colabfold::ParsedFastaChain],
+        per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
+        p3d_opt: Option<
+            &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        >,
+    ) -> crate::multimer::PdbNoveltyEvaluation {
+        let total_submitted_chains = parsed_chains.len().max(per_chain_hits.num_chains());
+        let tax_opt = p3d_opt.and_then(|p| p.metadata().taxonomy().map(Arc::as_ref));
+        Self::evaluate_stage5_pdb_novelty_with_chain_ids(
+            parsed_chains,
+            per_chain_hits,
+            p3d_opt,
+            tax_opt,
+            None,
+            total_submitted_chains,
+        )
+    }
+
+    pub(crate) fn evaluate_optional_batch_and_dms(
+        residues: crate::chain_eval::BatchDmsResidues<'_>,
+        hoisted: Option<&pvault_core::epistasis::HoistedClusterEpistasisTable>,
+        primary_chain: Option<&ChainViabilityDto>,
+        query: &ConstructAuditQuery<'_>,
+        vault_depth: VaultDepthClass,
+        mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
+        mpnn_handoff: Option<&mut crate::chain_eval::mpnn::PrimaryChainMpnnHandoff>,
+    ) -> anyhow::Result<crate::chain_eval::BatchAndDmsEvalOutcome> {
+        Self::evaluate_optional_batch_and_dms_with_cofactor_locks(
+            residues,
+            None,
+            hoisted,
+            primary_chain,
+            query,
+            vault_depth,
+            crate::chain_eval::BatchDmsMpnnInput {
+                models: mpnn_models,
+                handoff: mpnn_handoff,
+            },
+        )
+    }
+
+    pub(crate) fn evaluate_cluster_3d_surface_and_crop_for_test(
+        self,
+        req: &crate::surface_and_rescue::Cluster3dConstructEvalRequest<'_>,
+    ) -> (
+        Option<crate::dto::ChainSurfaceAuditDto>,
+        pvault_core::biophysics::SolubleCoreCropDto,
+    ) {
+        let construct_slice =
+            self.resolve_cluster_construct_slice(req.cluster_id, req.construct_residues);
+        let resolved_templates = self.resolve_primary_and_disorder_3d_templates(
+            &crate::surface_and_rescue::DualTrackTemplateResolveSpec {
+                header: "",
+                construct_slice,
+                sp_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
+                target_cid: Some(req.cluster_id),
+                exact_member_anchor: None,
+                structural_hits: &[],
+                monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+            },
+        );
+        let Some(p3d_ctx_arc) = resolved_templates.primary_3d else {
+            let spine_core = crate::surface_and_rescue::PrecomputedChainSpineCore::build_with_spec(
+                crate::surface_and_rescue::SpineCoreBuildSpec {
+                    construct_slice,
+                    pre_resolved_3d: None,
+                    afdb_disorder_track: None,
+                    sp_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
+                    propagated_metal_cys_construct_indices: &[],
+                    vetted_cofactor_contacts:
+                        crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(),
+                    vetted_primary_atom_contacts:
+                        crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts::empty(),
+                    direct_primary_verified_cofactors: &[],
+                },
+            );
+            return (None, spine_core.soluble_core_crop);
+        };
+        let seq_len = req.construct_residues.len();
+        let has_sp = pvault_core::biophysics::has_construct_signal_peptide(
+            construct_slice,
+            pvault_core::biophysics::SignalPeptideOverride::Predicted,
+        );
+        let (spine, admitted) = self.build_cluster_spine_and_admitted(
+            req,
+            construct_slice,
+            p3d_ctx_arc,
+            resolved_templates.afdb_disorder_track,
+            has_sp,
+        );
+        let soluble_core_crop = spine.core.soluble_core_crop.clone();
+        let resolved_3d_mask =
+            crate::structural_model::ChainStructuralModel::compute_resolved_3d_mask(
+                &admitted, seq_len,
+            );
+        let cleavage_opts = pvault_core::biophysics::CleavageEvalOptions {
+            sp_override: spine.core.sp_override,
+            ..pvault_core::biophysics::CleavageEvalOptions::default()
+        };
+        let cargo_cleavage_profile =
+            pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+                construct_slice,
+                req.intent,
+                cleavage_opts,
+            );
+        let mut mpnn_cache = crate::chain_eval::mpnn::ChainMpnnCache::with_p3d_and_policy(
+            self.0.structure_vault().cloned(),
+            self.active_taxonomy_arc(),
+            pvault_query::service::structure3d::AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+        );
+        let unified = self.evaluate_chain_domains_surface_and_rescue(
+            admitted,
+            &crate::surface_and_rescue::UnifiedDomain3dEvalInput {
+                construct_slice,
+                intent: req.intent,
+                include_rescue: false,
+                vault_name: None,
+                rescue_caps: (8, 4),
+                spine: &spine,
+                cargo_cleavage_profile: &cargo_cleavage_profile,
+                cleavage_opts,
+                active_crop: &soluble_core_crop,
+                has_signal_peptide: has_sp,
+                antibody_ig_v: crate::linkers_orthologs::has_imgt_v_domain_framework_triad(
+                    req.construct_residues,
+                ),
+                topology_class: crate::rescue::classify_crop_tm_topology(
+                    &soluble_core_crop,
+                    spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d,
+                ),
+                labeled_domains: &[],
+                pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
+                resolved_3d_mask,
+                single_track_fold_authority: None,
+                suite: AuditSuiteRequest::StandardOnly,
+            },
+            &mut mpnn_cache,
+        );
+        (unified.structural_model.surface_audit, soluble_core_crop)
+    }
+}
+
+pub(crate) fn validate_holo_chain_cofactors(
+    holo_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    is_propagated_template: bool,
+) -> crate::chain_eval::holo_propagate::ValidatedHoloCofactorResult {
+    crate::chain_eval::holo_propagate::validate_holo_chain_cofactors_filtered(
+        holo_ctx,
+        None,
+        construct_residues,
+        is_propagated_template,
+        crate::chain_eval::holo_propagate::HoloValidationFilter::default(),
+        None,
+    )
+}
+
+pub(crate) fn validate_holo_chain_cofactors_with_gsh_guard(
+    holo_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    is_propagated_template: bool,
+    gsh_guard: crate::chain_eval::holo_propagate::GshRedoxGuard,
+) -> crate::chain_eval::holo_propagate::ValidatedHoloCofactorResult {
+    crate::chain_eval::holo_propagate::validate_holo_chain_cofactors_filtered(
+        holo_ctx,
+        None,
+        construct_residues,
+        is_propagated_template,
+        crate::chain_eval::holo_propagate::HoloValidationFilter {
+            gsh_guard,
+            ..crate::chain_eval::holo_propagate::HoloValidationFilter::default()
+        },
+        None,
+    )
+}
+
+pub(crate) fn accept_propagated_holo_candidate(
+    holo_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
+    construct_residues: &[Residue],
+    is_primary_apo_exp: bool,
+    seen_metal_pdb4s: &mut Vec<(pvault_core::types::CofactorCode, [u8; 4])>,
+) -> Option<crate::chain_eval::holo_propagate::ValidatedHoloCofactorResult> {
+    crate::chain_eval::holo_propagate::accept_propagated_holo_candidate_with_consensus(
+        holo_ctx,
+        None,
+        construct_residues,
+        is_primary_apo_exp,
+        crate::chain_eval::holo_propagate::HoloValidationFilter::default(),
+        None,
+        seen_metal_pdb4s,
+    )
+}
+
+pub(crate) fn corroborate_tm_spans_with_3d(
+    residues: &[Residue],
+    crop: &pvault_core::biophysics::SolubleCoreCropDto,
+    has_signal_peptide: bool,
+    primary: Option<crate::crop_3d::Tm3dTemplateTrack<'_>>,
+    afdb_fallback: Option<crate::crop_3d::Tm3dTemplateTrack<'_>>,
+) -> crate::crop_3d::Tm3dCorroborationOutcome {
+    let slabs = crate::crop_3d::DualTrackMembraneSlabs3d::build(
+        primary.map(|t| (t, None)),
+        afdb_fallback.map(|t| (t, None)),
+    );
+    crate::crop_3d::corroborate_tm_spans_with_cached_slabs(
+        residues,
+        crop,
+        has_signal_peptide,
+        &slabs,
+        primary,
+        afdb_fallback,
+    )
+}
+
+pub(crate) fn collect_unscored_out_of_domain_positions(
+    mature: crate::chain_eval::frames::TargetCoreView<'_>,
+    parent_residues: &[Residue],
+    scored_span: pvault_core::types::ConstructSpan1,
+) -> Vec<ConstructPos1> {
+    crate::chain_eval::partition_parent_mutations_by_scored_span(
+        mature.residues(),
+        mature.bounds_0based().0,
+        parent_residues,
+        scored_span,
+        crate::chain_eval::InitiatorMet1Exemption::None,
+    )
+    .unscored_positions
+}
+
+pub(crate) fn compute_aligned_span_and_unaudited_segments(
+    residues: &[Residue],
+    mature_bounds: Option<(usize, usize)>,
+    covered_intervals: &[(usize, usize)],
+) -> (
+    Option<pvault_core::types::ConstructSpan1>,
+    Vec<pvault_core::types::ConstructSpan1>,
+) {
+    crate::chain_eval::compute_aligned_span_and_unaudited_segments_with_topology(
+        residues,
+        mature_bounds,
+        covered_intervals,
+        None,
+    )
+}
+
+pub(crate) fn compute_domain_cover_windows(
+    cover: &[&pvault_query::reader::TransitiveClusterHit],
+    seq_len: usize,
+) -> Vec<(usize, usize)> {
+    crate::chain_eval::compute_domain_cover_topologies(cover, seq_len)
+        .into_iter()
+        .map(|(topo, map)| {
+            if let Some(first) = map.segments().first()
+                && let Some(last) = map.segments().last()
+            {
+                (first.construct_start0, last.construct_end0())
+            } else {
+                let env = topo.envelope();
+                let s0 = usize::from(env.start_1based().saturating_sub(1)).min(seq_len);
+                let e0 = usize::from(env.end_1based()).min(seq_len).max(s0);
+                (s0, e0)
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn is_authoritative_ig_domain_chain(
+    pdom_has_ig_domain: bool,
+    domains: &[crate::dto::ConstructDomainSpanDto],
+    matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+    residues: &[Residue],
+) -> bool {
+    crate::linkers_orthologs::classify_ig_biology_class(
+        &crate::linkers_orthologs::IgClassifyInput {
+            pdom_summary: crate::linkers_orthologs::PdomFamilySummary::from_ig_counts(
+                pdom_has_ig_domain,
+                false,
+                0,
+                0,
+            ),
+            domains,
+            matched_motifs,
+            residues,
+            annotation_cues: &[],
+        },
+    )
+    .is_antibody_ig_v()
+}
+
+pub(crate) fn is_authoritative_ig_domain_chain_with_cues(
+    pdom_has_ig_domain: bool,
+    domains: &[crate::dto::ConstructDomainSpanDto],
+    matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+    residues: &[Residue],
+    annotation_cues: &[Option<&str>],
+) -> bool {
+    crate::linkers_orthologs::classify_ig_biology_class(
+        &crate::linkers_orthologs::IgClassifyInput {
+            pdom_summary: crate::linkers_orthologs::PdomFamilySummary::from_ig_counts(
+                pdom_has_ig_domain,
+                false,
+                0,
+                0,
+            ),
+            domains,
+            matched_motifs,
+            residues,
+            annotation_cues,
+        },
+    )
+    .is_antibody_ig_v()
+}
+
+pub(crate) fn has_multimer_compartment_conflict(chains: &[ChainViabilityDto]) -> bool {
+    let mut has_intracellular = false;
+    let mut has_extracellular = false;
+    for chain in chains {
+        match crate::multimer::classify_chain_conflict_compartment(chain) {
+            crate::multimer::ChainConflictCompartment::PureIntracellular => {
+                has_intracellular = true;
+            }
+            crate::multimer::ChainConflictCompartment::PureExtracellular => {
+                has_extracellular = true;
+            }
+            crate::multimer::ChainConflictCompartment::Abstain => {}
+        }
+    }
+    has_intracellular && has_extracellular
+}
+
+pub(crate) fn synthesize_chain_variant_panel(
+    raw_residues: &[Residue],
+    chain: &ChainViabilityDto,
+) -> Vec<crate::dto::SynthesizedConstructVariantDto> {
+    let Some(crop) = chain.soluble_core_crop.as_ref() else {
+        return Vec::new();
+    };
+    let decision = crate::crop_3d::resolve_intent_crop_decision(
+        crop,
+        ConstructCompartmentIntent::Cytosolic,
+        None,
+        None,
+    );
+    crate::variants::synthesize_variant_panel(&crate::variants::VariantSynthesisContext {
+        raw_residues,
+        raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        soluble_core_crop: crop,
+        crop_decision: &decision,
+        surface_audit: chain.surface_audit.as_ref(),
+        construct_rescue: chain.construct_rescue.as_ref(),
+        clade_profile: None,
+        aligned_query_cols: None,
+        quaternary_interface_mask: pvault_core::types::FrameMaskRef::empty(),
+        cofactor_pocket_mask: pvault_core::types::FrameMaskRef::empty(),
+        include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
+        protected_cys: crate::variants::VariantProtectedCys::default(),
+    })
+}
+
+pub(crate) fn dedup_post_crop_against_raw(
+    raw: &[crate::diagnostics::CheckEmission],
+    full_post_crop: Vec<crate::diagnostics::CheckEmission>,
+) -> crate::diagnostics::PostCropDedupResult {
+    crate::diagnostics::dedup_post_crop_with_policy(
+        raw,
+        full_post_crop,
+        crate::diagnostics::DedupAnchorPolicy::RequireAnchorForPerChain,
+    )
+}
+
+pub(crate) const fn classify_disulfide_pair(
+    res_i_1based: u16,
+    res_j_1based: u16,
+) -> crate::chain_eval::outcomes::DisulfideClass {
+    crate::chain_eval::outcomes::classify_disulfide_pair_with_context(
+        res_i_1based,
+        res_j_1based,
+        crate::chain_eval::outcomes::DisulfideRedoxContext::Standard,
+    )
+}
+
+pub(crate) fn evaluate_cropped_cleavage_and_dssp_cap(
+    raw_slice: pvault_core::types::PolypeptideSlice<'_>,
+    cropped_poly: pvault_core::types::PolypeptideSlice<'_>,
+    crop_bounds: (usize, usize),
+    intent: ConstructCompartmentIntent,
+    cleavage_and_refs: (
+        pvault_core::biophysics::CleavageEvalOptions,
+        Option<pvault_core::biophysics::BuiltInFusionTagHit>,
+        Option<&[Residue]>,
+    ),
+    non_titratable_cys_masked: u16,
+    dssp_boundary_ctx: Option<&mut crate::chain_eval::DsspChainBoundaryCtx<'_>>,
+) -> (
+    pvault_core::biophysics::CleavageMatureProfileDto,
+    pvault_core::biophysics::TerminalBoundaryCapAuditDto,
+) {
+    crate::chain_eval::evaluate_cropped_cleavage_and_dssp_cap_with_precomputed(
+        (raw_slice, cropped_poly, crop_bounds),
+        intent,
+        cleavage_and_refs,
+        non_titratable_cys_masked,
+        None,
+        dssp_boundary_ctx,
+    )
+}
+
+pub(crate) fn run_4layer_confirmed_3d_idr_for_test(
+    seq: &[Residue],
+    base_crop: &pvault_core::biophysics::SolubleCoreCropDto,
+    p3d_ctx: pvault_query::service::discovery::PrecomputedCluster3d,
+    proj: &crate::projection::AtomConstructProjection,
+) -> (
+    pvault_core::biophysics::SolubleCoreCropDto,
+    Vec<pvault_core::types::ConstructSpan1>,
+) {
+    let mut spine = crate::chain_eval::PrecomputedChainSpine::empty_short_circuit(seq.len());
+    spine.pre_resolved_3d = Some(Arc::new(p3d_ctx));
+    spine.core = crate::surface_and_rescue::PrecomputedChainSpineCore {
+        projection: Some(proj.clone()),
+        ..crate::surface_and_rescue::PrecomputedChainSpineCore::empty_short_circuit()
+    };
+    let slice = pvault_core::types::PolypeptideSlice::full_length(seq);
+    let cleavage = pvault_core::biophysics::evaluate_cleavage_and_mature_profile_with_options(
+        slice,
+        ConstructCompartmentIntent::Cytosolic,
+        pvault_core::biophysics::CleavageEvalOptions::default(),
+    );
+    let out =
+        crate::crop_3d::resolve_4layer_3d_soluble_core_crop(&crate::crop_3d::FourLayerCropInput {
+            construct_slice: slice,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            requested_host: pvault_core::biophysics::ExpressionHost::Auto,
+            taxonomic_kingdom: crate::chain_eval::TaxonomicKingdom::Unknown,
+            topology_class: crate::chain_eval::ChainTopologyClass::Globular,
+            raw_membrane_n_term_topology:
+                pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+            has_signal_peptide: false,
+            base_crop: base_crop.clone(),
+            pre_abstention_reason: None,
+            spine: &spine,
+            admitted_domains: &[],
+            clade_profile: None,
+            aligned_query_cols: None,
+            cargo_cleavage_profile: &cleavage,
+        });
+    let confirmed: Vec<pvault_core::types::ConstructSpan1> = out
+        .crop
+        .topology_spans
+        .iter()
+        .filter(|s| {
+            s.kind == pvault_core::biophysics::TopologySpanKind::LowComplexityIdr
+                && s.provenance
+                    == Some(pvault_core::biophysics::DisorderSpanProvenance::Confirmed3d)
+        })
+        .map(|s| s.span)
+        .collect();
+    (out.crop, confirmed)
 }

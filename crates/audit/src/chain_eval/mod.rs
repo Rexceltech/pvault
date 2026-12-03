@@ -35,13 +35,12 @@ pub(crate) use self::clade_violations::{
 #[cfg(test)]
 pub(crate) use self::diagnostics_view::{
     DsspChainBoundaryCtx, DsspSliceBoundarySpec, count_post_sp_mature_cysteines,
-    evaluate_cropped_cleavage_and_dssp_cap, evaluate_mature_buffer_and_boundary_caps_with_crop,
-    filter_liability_motifs_to_bounds, has_post_snap_tertiary_packing,
+    evaluate_cropped_cleavage_and_dssp_cap_with_precomputed,
+    evaluate_mature_buffer_and_boundary_caps_with_fusion, filter_liability_motifs_to_bounds,
+    has_post_snap_tertiary_packing,
 };
 #[cfg(test)]
 pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
-#[cfg(test)]
-pub(crate) use self::domain_cover::collect_unscored_out_of_domain_positions;
 #[cfg(test)]
 pub(crate) use self::domain_cover::compute_aligned_span_and_unaudited_segments_with_topology;
 #[cfg(test)]
@@ -49,12 +48,12 @@ pub(crate) use self::domain_cover::{
     AlignedQueryBlock, CachedDomainTableEntry, DomainScopedFitnessGuards, DomainTableCacheRequest,
     FitnessScopeCandidate, InitiatorMet1Exemption, MultiDomainFitnessInput, SegmentPass2PolicyCtx,
     aligned_intervals_from_cols, aligned_intervals_from_cols_with_map,
-    build_multidomain_fitness_outcome, compute_aligned_span_and_unaudited_segments,
-    compute_domain_cover_windows, compute_mature_scored_span_and_count,
+    build_multidomain_fitness_outcome, compute_mature_scored_span_and_count,
     detect_synthetic_initiator_m1_vs_ref, initial_potts_solve_policy,
     initial_primary_pool_pass2_policy, is_segment_non_globular_idr_or_sp_overhang,
-    pre_reduce_multidomain_cluster_plans, resolve_fitness_scope, resolve_segment_pool_pass2_policy,
-    select_non_overlapping_domain_cover, strip_micro_islands_fixed_point,
+    partition_parent_mutations_by_scored_span, pre_reduce_multidomain_cluster_plans,
+    resolve_fitness_scope, resolve_segment_pool_pass2_policy, select_non_overlapping_domain_cover,
+    strip_micro_islands_fixed_point,
 };
 pub(crate) use self::domain_cover::{
     CachedDomainEvoEntry, DomainCoverSegment, collect_pass1_cover_indices_and_uncovered,
@@ -199,24 +198,6 @@ pub(crate) struct ChainStructureStage3 {
     pub(crate) serp_outcome: RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     pub(crate) rescue_meta: Option<RescueReportMeta>,
     pub(crate) stage3_compartment_flags: biology::CompartmentHintFlags,
-}
-
-#[cfg(test)]
-impl Default for ChainStructureStage3 {
-    fn default() -> Self {
-        Self {
-            structural_model: ChainStructuralModel::default(),
-            soluble_core_crop: pvault_core::biophysics::compute_soluble_core_crop(
-                PolypeptideSlice::full_length(&[]),
-            ),
-            crop_abstention_reason: None,
-            final_pdom: PreDomakPdomResult::default(),
-            pross_outcome: RescueTrackOutcome::default(),
-            serp_outcome: RescueTrackOutcome::default(),
-            rescue_meta: None,
-            stage3_compartment_flags: biology::CompartmentHintFlags::default(),
-        }
-    }
 }
 
 pub(crate) use frames::{EvaluatedChainKind, PreparedChainState, ShortCircuitReason};
@@ -3260,30 +3241,6 @@ fn build_batch_dms_skipped_outcomes(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    #[cfg(test)]
-    pub(super) fn evaluate_optional_batch_and_dms(
-        residues: BatchDmsResidues<'_>,
-        hoisted: Option<&HoistedClusterEpistasisTable>,
-        primary_chain: Option<&ChainViabilityDto>,
-        query: &ConstructAuditQuery<'_>,
-        vault_depth: VaultDepthClass,
-        mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
-        mpnn_handoff: Option<&mut mpnn::PrimaryChainMpnnHandoff>,
-    ) -> anyhow::Result<BatchAndDmsEvalOutcome> {
-        Self::evaluate_optional_batch_and_dms_with_cofactor_locks(
-            residues,
-            None,
-            hoisted,
-            primary_chain,
-            query,
-            vault_depth,
-            BatchDmsMpnnInput {
-                models: mpnn_models,
-                handoff: mpnn_handoff,
-            },
-        )
-    }
-
     pub(super) fn evaluate_optional_batch_and_dms_with_cofactor_locks(
         residues: BatchDmsResidues<'_>,
         cargo_cofactor_pocket_mask: Option<&[bool]>,

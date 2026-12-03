@@ -468,20 +468,6 @@ impl DeepCladeEvidence {
             None
         }
     }
-
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn neff(self) -> f32 {
-        self.neff
-    }
-
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn sampled_rows(self) -> usize {
-        self.sampled_rows
-    }
 }
 
 /// Proof token attesting that clade evolutionary depth meets Goldenzweig et al. (2016)
@@ -800,41 +786,6 @@ impl FitnessEvalOutcome {
             reference,
             aligned_cols_in_mature,
         }
-    }
-
-    /// Constructs a [`Self::Scored`] outcome with its calibrated [`FitnessVerdict`] (`INV-W4A-3`)
-    /// and explicit [`ReferenceAnchor`] provenance (`INV-P0-2-FITNESS-LOCKSTEP-SORT`).
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn scored_from_summary_with_anchor(
-        summary: ConstructFitnessSummary,
-        reference: ReferenceAnchor,
-    ) -> Self {
-        let fallback_cols = match summary.fitness_scope {
-            Some(pvault_core::epistasis::FitnessScope::DomainScoped { scored_span, .. }) => {
-                scored_span.len_u16()
-            }
-            _ => 0,
-        };
-        Self::scored_with_aligned_cols(summary, reference, fallback_cols)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn scored_from_summary(summary: ConstructFitnessSummary) -> Self {
-        let reference =
-            if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly) {
-                ReferenceAnchor::StructureTemplate {
-                    template_acc: summary.reference_accession.clone(),
-                }
-            } else {
-                ReferenceAnchor::ExplicitClusterCentroid {
-                    centroid_acc: summary.reference_accession.clone(),
-                }
-            };
-        Self::scored_from_summary_with_anchor(summary, reference)
     }
 
     #[inline]
@@ -1309,25 +1260,6 @@ impl CladeEvalOutcome {
         }
     }
 
-    /// Returns a [`DeepCladeEvidence`] proof token when this clade evaluation satisfies the
-    /// uniform evolutionary depth floor (`neff >= 5.0 && aligned_homologs >= 5`).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn deep_clade_evidence(&self) -> Option<DeepCladeEvidence> {
-        match self {
-            Self::Audited {
-                aligned_homologs,
-                neff,
-                ..
-            } => DeepCladeEvidence::try_new(Self::sanitize_aligned_neff(*neff), *aligned_homologs),
-            Self::NoCluster
-            | Self::EmptyWhereFilter
-            | Self::UnalignedMismatch { .. }
-            | Self::UnrelatedExplicitPin(_)
-            | Self::ShallowClade { .. } => None,
-        }
-    }
-
     /// Projects [`Self`] onto a `CroppedCore` span, filtering `Audited.violations` to `span`.
     /// If cropping removes all violations from a low-diversity (`neff <= 1.5`) or
     /// twilight-zone shallow (`aligned_pct_id < 40.0%`, `DeepCladeEvidence == None`) cluster,
@@ -1446,16 +1378,6 @@ pub(crate) enum ResolvedClusterAnchor {
     },
     /// Valid aligned cluster match or explicitly anchored cluster.
     MatchedCluster(Box<MatchedClusterAnchorState>),
-}
-
-#[cfg(test)]
-impl Default for ResolvedClusterAnchor {
-    fn default() -> Self {
-        Self::UnmatchedOrphan {
-            annotations: ChainVaultAnnotations::default(),
-            clade_outcome: CladeEvalOutcome::NoCluster,
-        }
-    }
 }
 
 fn clear_cluster_identity_annotations(annotations: &mut ChainVaultAnnotations) {
@@ -1868,9 +1790,6 @@ pub(crate) enum SurfaceCysEval {
         /// flavoprotein `C-x(4)-C` dithiols), plus any untruncated overflow beyond the 16-entry
         /// `disulfide_pairs` DTO counted conservatively as structural.
         structural_disulfide_pairs_count: u16,
-        /// Redox-active vicinal catalytic `C-x-x-C` disulfide pairs (`|i - j| == 3`).
-        #[cfg(test)]
-        catalytic_cxxc_pairs_count: u16,
         /// Exact pre-classified structural intra-chain disulfide pairs (excluding catalytic
         /// `C-x-x-C` and verified flavoprotein `C-x(4)-C` dithiols) for zero-reclassification
         /// Stage-4 diagnostic rendering (`INV-AUDIT-WRITEONLY-SINK-1`).
@@ -2166,8 +2085,6 @@ impl SurfaceCysEval {
         let has_flavin = has_flavin_prosthetic_cofactor(ctx.cofactors);
         let has_nad = has_nad_cofactor(ctx.cofactors);
         let mut structural_disulfide_pairs = Vec::new();
-        #[cfg(test)]
-        let mut catalytic_cxxc_pairs_count = 0u16;
         for pair in &s.disulfide_pairs {
             let redox_ctx = resolve_pair_disulfide_redox_context(
                 has_flavin,
@@ -2176,21 +2093,15 @@ impl SurfaceCysEval {
                 pair.res_i_1based.get(),
                 pair.res_j_1based.get(),
             );
-            match classify_disulfide_pair_with_context(
-                pair.res_i_1based.get(),
-                pair.res_j_1based.get(),
-                redox_ctx,
+            if matches!(
+                classify_disulfide_pair_with_context(
+                    pair.res_i_1based.get(),
+                    pair.res_j_1based.get(),
+                    redox_ctx,
+                ),
+                DisulfideClass::Structural
             ) {
-                DisulfideClass::Structural => {
-                    structural_disulfide_pairs.push(*pair);
-                }
-                DisulfideClass::CatalyticVicinalCxxC => {
-                    #[cfg(test)]
-                    {
-                        catalytic_cxxc_pairs_count = catalytic_cxxc_pairs_count.saturating_add(1);
-                    }
-                }
-                DisulfideClass::CatalyticFlavoproteinCxxxxC => {}
+                structural_disulfide_pairs.push(*pair);
             }
         }
         let structural_in_vec = u16::try_from(structural_disulfide_pairs.len()).unwrap_or(u16::MAX);
@@ -2217,8 +2128,6 @@ impl SurfaceCysEval {
             unmodeled_secreted_cys_guard: ctx.unmodeled_secreted_cys_guard,
             disulfide_pairs_total_count,
             structural_disulfide_pairs_count,
-            #[cfg(test)]
-            catalytic_cxxc_pairs_count,
             structural_disulfide_pairs,
             interchain_disulfide_cys_count,
             metal_coordinated_cys_count: s.metal_coordinated_cysteines_count,
@@ -2226,48 +2135,6 @@ impl SurfaceCysEval {
             disulfide_in_cytosolic_actionable,
             interchain_disulfide_coverage: ctx.interchain_disulfide_coverage,
         }
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn from_surface_audit_with_coverage(
-        surf: Option<&ChainSurfaceAuditDto>,
-        intent: ConstructCompartmentIntent,
-        cofactors: &[CofactorAnnotationDto],
-        interchain_disulfide_coverage: InterchainDisulfideCoverage,
-    ) -> Self {
-        Self::from_surface_audit_with_context(
-            surf,
-            &SurfaceCysEvalContext {
-                intent,
-                cofactors,
-                interchain_disulfide_coverage,
-                ig_class: super::biology::IgBiologyClass::None,
-                copy_stoichiometry: super::biology::ChainCopyStoichiometry::SingleCopy,
-                expressed_residues: &[],
-                putative_lowres_conserved_disulfides: &[],
-                active_slice_span: None,
-                monomeric_exposed_cys_1based: &[],
-                low_plddt_exposed_cys_1based: &[],
-                ig_constant_spans: &[],
-                unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
-            },
-        )
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn from_surface_audit(
-        surf: Option<&ChainSurfaceAuditDto>,
-        intent: ConstructCompartmentIntent,
-        cofactors: &[CofactorAnnotationDto],
-    ) -> Self {
-        Self::from_surface_audit_with_coverage(
-            surf,
-            intent,
-            cofactors,
-            InterchainDisulfideCoverage::MonomerNotApplicable,
-        )
     }
 }
 
@@ -2402,24 +2269,6 @@ pub(crate) const fn classify_disulfide_pair_with_context(
         }
         _ => DisulfideClass::Structural,
     }
-}
-
-/// Classifies an intra-chain 1-based cysteine disulfide pair `(res_i_1based, res_j_1based)` under
-/// [`DisulfideRedoxContext::Standard`]: [`DisulfideClass::CatalyticVicinalCxxC`] when
-/// `|res_j - res_i| == 3`, otherwise [`DisulfideClass::Structural`]. Order-invariant and
-/// overflow-free.
-#[cfg(test)]
-#[inline]
-#[must_use]
-pub(crate) const fn classify_disulfide_pair(
-    res_i_1based: u16,
-    res_j_1based: u16,
-) -> DisulfideClass {
-    classify_disulfide_pair_with_context(
-        res_i_1based,
-        res_j_1based,
-        DisulfideRedoxContext::Standard,
-    )
 }
 
 /// Closed 4-variant classification of engineered synthetic purification/fusion tag cassettes on a

@@ -149,13 +149,7 @@ impl<F> AtomConstructProjection<F> {
         }
     }
 
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn identity(len: usize) -> Self {
-        Self::from_offset(len, len, 0, 0, len)
-    }
-
-    fn from_offset(
+    pub(crate) fn from_offset(
         atoms_len: usize,
         construct_len: usize,
         atom_offset: usize,

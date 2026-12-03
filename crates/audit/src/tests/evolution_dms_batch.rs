@@ -1,9 +1,8 @@
 //! Domain 6: Clade Conservation (RW-12), DMS/Epistasis, Explicit Parent (RW-8), MPNN, PROSS/SERp Rescue, Orthologs & Batch Tests.
 
 use super::super::chain_eval::PrecomputedChainSpine;
-use super::super::surface_and_rescue::{
-    AfdbDisorderTrack, PrecomputedChainSpineCore, build_single_sequence_clade_and_hoisted,
-};
+use super::super::rescue::build_single_sequence_clade_and_hoisted;
+use super::super::surface_and_rescue::{AfdbDisorderTrack, PrecomputedChainSpineCore};
 use super::super::*;
 use super::fixtures::*;
 use super::{TestDiagnosticItem, flatten_check_emissions};
@@ -21,7 +20,6 @@ use crate::chain_eval::{
     MultiDomainFitnessInput, ReferenceAnchor, RescueTrackOutcome, ResolvedSignalPeptide,
     SegmentPass2PolicyCtx, ShallowCladeReason, SurfaceCysEval, aligned_intervals_from_cols,
     build_buried_structured_core_centroid_states, build_multidomain_fitness_outcome,
-    collect_unscored_out_of_domain_positions, compute_aligned_span_and_unaudited_segments,
     compute_mature_scored_span_and_count, detect_synthetic_initiator_m1_vs_ref,
     fused_sp_cys_cleavage_posterior, has_high_confidence_core_deletion, initial_potts_solve_policy,
     initial_primary_pool_pass2_policy, is_segment_non_globular_idr_or_sp_overhang,
@@ -2071,10 +2069,6 @@ fn pr5_active_site_defect_and_conserved_warning_effect_class_cap() {
     );
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Synthetic helix bundle coordinates (n <= 100) fit losslessly in f32"
-)]
 fn build_compact_helix_bundle(n: usize) -> (Vec<Residue>, Vec<BackboneResidueAtoms>) {
     let seq = vec![Residue::A; n];
     let mut atoms = ideal_backbone(&seq, -57.0, -47.0);
@@ -4180,10 +4174,6 @@ fn test_wave3a_unnamed_uniref_hint_and_two_mode_batch_parity() {
 // Wave 4a: Band-1/2 Anchoring, DOMAK 3D Completeness, Uniform Deep Gate & Composite 3D
 // =============================================================================
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Synthetic globular lobe grid indices (<= 16) fit losslessly in f32"
-)]
 fn build_dense_globular_lobe(n: usize, origin: [f32; 3]) -> Vec<BackboneResidueAtoms> {
     let side = 4usize;
     (0..n)
@@ -5455,7 +5445,6 @@ fn lane1a_4_catalytic_cxxc_exempted_while_mixed_structural_and_overflow_disulfid
         SurfaceCysEval::Audited {
             disulfide_pairs_total_count: 1,
             structural_disulfide_pairs_count: 0,
-            catalytic_cxxc_pairs_count: 1,
             disulfide_in_cytosolic_actionable: false,
             ..
         }
@@ -5500,8 +5489,8 @@ fn lane1a_4_catalytic_cxxc_exempted_while_mixed_structural_and_overflow_disulfid
             &[]
         ),
         SurfaceCysEval::Audited {
+            disulfide_pairs_total_count: 18,
             structural_disulfide_pairs_count: 2,
-            catalytic_cxxc_pairs_count: 16,
             disulfide_in_cytosolic_actionable: true,
             ..
         }

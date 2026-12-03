@@ -92,13 +92,6 @@ impl DomainTopologySpan {
         }
     }
 
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_discontinuous(&self) -> bool {
-        matches!(self, Self::Discontinuous(_))
-    }
-
     /// Returns the constituent 1-based inclusive spans in ascending construct order.
     #[inline]
     #[must_use]
@@ -117,22 +110,6 @@ impl DomainTopologySpan {
             .iter()
             .map(pvault_core::types::Span1::len)
             .sum()
-    }
-
-    /// Minimum enclosing 1-based envelope across all constituent segments.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn envelope(&self) -> ConstructSpan1 {
-        match self {
-            Self::Contiguous(sp) => *sp,
-            Self::Discontinuous(segs) => {
-                let first = segs[0];
-                let last = segs[segs.len() - 1];
-                ConstructSpan1::from_raw_1based(first.start_1based(), last.end_1based())
-                    .unwrap_or(first)
-            }
-        }
     }
 
     /// Segment-wise overlap check (`min_overlap` residues) between two topologies — never comparing
@@ -272,13 +249,6 @@ impl DomainResidueMap {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.domain_len == 0
-    }
-
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_contiguous(&self) -> bool {
-        self.segments.len() <= 1
     }
 
     #[inline]

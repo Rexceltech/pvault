@@ -9,8 +9,7 @@ use crate::chain_eval::{
     CropDecision, DsspChainBoundaryCtx, DsspSliceBoundarySpec, EvaluatedChainKind,
     FitnessEvalOutcome, HostBiologySpContext, LinkerEvalOutcome, PrecomputedChainSpine,
     ReferenceAccessionTier, RescueTrackOutcome, ResolvedSignalPeptide, SingleChainAuditInput,
-    SliceKind, SurfaceCysEval, VaultDepthClass, evaluate_cropped_cleavage_and_dssp_cap,
-    has_post_snap_tertiary_packing,
+    SliceKind, SurfaceCysEval, VaultDepthClass, has_post_snap_tertiary_packing,
 };
 use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 use crate::dto::{

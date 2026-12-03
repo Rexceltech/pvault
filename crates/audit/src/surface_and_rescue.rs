@@ -40,13 +40,7 @@ use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
 use std::sync::Arc;
 
-#[cfg(test)]
-pub(crate) use crate::rescue::{
-    MIN_PROSS_MSA_NEFF, build_single_sequence_clade_and_hoisted,
-    filter_pross_proposals_colloidal_safe, filter_serp_patches_colloidal_safe,
-};
-
-/// Request descriptor for [`crate::VaultAuditExt::evaluate_cluster_3d_surface_and_rescue`].
+/// Request descriptor for [`crate::AuditSvc::evaluate_cluster_3d_surface_and_rescue`].
 pub(crate) struct Cluster3dConstructEvalRequest<'a> {
     pub cluster_id: ClusterId,
     pub construct_residues: &'a [Residue],
@@ -57,15 +51,6 @@ pub(crate) struct Cluster3dConstructEvalRequest<'a> {
         usize,
         usize,
     )>,
-}
-
-/// Unified single-pass 3D surface, cofactor, and optional PROSS/SERp rescue bundle (`INV-AUDIT-PARITY-3`).
-pub(crate) struct PreparedCluster3dConstructAudit {
-    #[cfg(test)]
-    pub(crate) surface_audit: Option<ChainSurfaceAuditDto>,
-    pub(crate) construct_rescue: Option<ConstructRescueReportDto>,
-    #[cfg(test)]
-    pub(crate) soluble_core_crop: SolubleCoreCropDto,
 }
 
 /// Minimum effective MSA depth (`Neff >= 5.0`) required for general evolutionary conservation,
@@ -234,8 +219,6 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
     pub(crate) motif_binuclear_ligand_mask: Vec<bool>,
     pub(crate) refuted_3d_metal_spans: Vec<(&'static str, ConstructSpan1)>,
-    #[cfg(test)]
-    pub(crate) verified_3d_hx3h_spans: Vec<ConstructSpan1>,
     pub(crate) anchors: Vec<ProtectedCoreAnchor>,
     pub(crate) soluble_core_crop: SolubleCoreCropDto,
     pub(crate) tm_refutation: Tm3dRefutationOutcome,
@@ -246,8 +229,6 @@ struct SpineMetalDisulfidePrep {
     motif_metal_ligand_mask: Vec<bool>,
     motif_binuclear_ligand_mask: Vec<bool>,
     refuted_3d_metal_spans: Vec<(&'static str, ConstructSpan1)>,
-    #[cfg(test)]
-    verified_3d_hx3h_spans: Vec<ConstructSpan1>,
     anchors: Vec<ProtectedCoreAnchor>,
 }
 
@@ -352,8 +333,6 @@ fn detect_spine_sg_disulfides_and_corroborate_apo_metals(
             &mut Hx3hCorroborationOut {
                 sg_disulfide_cys_mask: &sg_disulfide_cys_mask,
                 motif_metal_ligand_mask: &mut prep.motif_metal_ligand_mask,
-                #[cfg(test)]
-                verified_3d_hx3h_spans: &mut prep.verified_3d_hx3h_spans,
                 anchors: &mut prep.anchors,
             },
         );
@@ -368,8 +347,6 @@ fn collect_3d_spine_metal_and_disulfide_masks(
         motif_metal_ligand_mask: vec![false; atoms0.len()],
         motif_binuclear_ligand_mask: vec![false; atoms0.len()],
         refuted_3d_metal_spans: Vec::new(),
-        #[cfg(test)]
-        verified_3d_hx3h_spans: Vec::new(),
         anchors: Vec::with_capacity(inp.metal_spans.len() + 4),
     };
 
@@ -453,8 +430,6 @@ impl PrecomputedChainSpineCore {
             motif_metal_ligand_mask: Vec::new(),
             motif_binuclear_ligand_mask: Vec::new(),
             refuted_3d_metal_spans: Vec::new(),
-            #[cfg(test)]
-            verified_3d_hx3h_spans: Vec::new(),
             anchors: Vec::new(),
             soluble_core_crop: pvault_core::biophysics::compute_soluble_core_crop(
                 PolypeptideSlice::full_length(&[]),
@@ -462,38 +437,6 @@ impl PrecomputedChainSpineCore {
             tm_refutation: Tm3dRefutationOutcome::None,
             membrane_slabs_3d: super::crop_3d::DualTrackMembraneSlabs3d::default(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn build(
-        construct_slice: PolypeptideSlice<'_>,
-        pre_resolved_3d: Option<&PrecomputedCluster3d>,
-    ) -> Self {
-        let direct_holo = pre_resolved_3d.map(|p3d_ctx| {
-            crate::chain_eval::holo_propagate::validate_holo_chain_cofactors(
-                p3d_ctx,
-                construct_slice.residues(),
-                false,
-            )
-        });
-        Self::build_with_spec(SpineCoreBuildSpec {
-            construct_slice,
-            pre_resolved_3d,
-            afdb_disorder_track: None,
-            sp_override: SignalPeptideOverride::Predicted,
-            propagated_metal_cys_construct_indices: &[],
-            vetted_cofactor_contacts: direct_holo.as_ref().map_or(
-                crate::chain_eval::holo_propagate::VettedCofactorContacts::empty(),
-                |h| h.vetted_construct_contacts.as_ref(),
-            ),
-            vetted_primary_atom_contacts: direct_holo.as_ref().map_or(
-                crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts::empty(),
-                |h| h.vetted_primary_atom_contacts.as_ref(),
-            ),
-            direct_primary_verified_cofactors: direct_holo
-                .as_ref()
-                .map_or(&[][..], |h| h.direct_primary_verified_cofactors.as_slice()),
-        })
     }
 
     fn build_without_3d(
@@ -516,8 +459,6 @@ impl PrecomputedChainSpineCore {
             motif_metal_ligand_mask: Vec::new(),
             motif_binuclear_ligand_mask: Vec::new(),
             refuted_3d_metal_spans: Vec::new(),
-            #[cfg(test)]
-            verified_3d_hx3h_spans: Vec::new(),
             anchors,
             soluble_core_crop,
             tm_refutation: Tm3dRefutationOutcome::None,
@@ -559,8 +500,6 @@ impl PrecomputedChainSpineCore {
             motif_metal_ligand_mask,
             motif_binuclear_ligand_mask,
             refuted_3d_metal_spans,
-            #[cfg(test)]
-            verified_3d_hx3h_spans,
             anchors,
         } = collect_3d_spine_metal_and_disulfide_masks(&SpineMetalDisulfideInput {
             p3d_ctx,
@@ -620,8 +559,6 @@ impl PrecomputedChainSpineCore {
             motif_metal_ligand_mask,
             motif_binuclear_ligand_mask,
             refuted_3d_metal_spans,
-            #[cfg(test)]
-            verified_3d_hx3h_spans,
             anchors,
             soluble_core_crop,
             tm_refutation,
@@ -930,8 +867,6 @@ pub(crate) fn build_spine_crop_with_3d_tm_guard(
 struct Hx3hCorroborationOut<'a> {
     sg_disulfide_cys_mask: &'a [bool],
     motif_metal_ligand_mask: &'a mut [bool],
-    #[cfg(test)]
-    verified_3d_hx3h_spans: &'a mut Vec<ConstructSpan1>,
     anchors: &'a mut Vec<ProtectedCoreAnchor>,
 }
 
@@ -992,10 +927,6 @@ fn corroborate_3d_hx3h_metal_spans(
             }
         }
         let e_1b = s_1b.saturating_add(4);
-        #[cfg(test)]
-        if let Some(sp) = ConstructSpan1::from_raw_1based(s_1b, e_1b) {
-            out.verified_3d_hx3h_spans.push(sp);
-        }
         let make_anchor = |s: u16, e: u16| {
             if is_exp_non_metal {
                 ProtectedCoreAnchor::putative_pocket(s, e, seq_len_u16)
@@ -1257,7 +1188,7 @@ fn append_3d_holo_metal_and_disulfide_anchors(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    fn resolve_cluster_construct_slice(
+    pub(crate) fn resolve_cluster_construct_slice(
         self,
         cluster_id: ClusterId,
         construct_residues: &[Residue],
@@ -1274,7 +1205,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         PolypeptideSlice::with_termini(construct_residues, termini)
     }
 
-    fn build_cluster_spine_and_admitted<'a>(
+    pub(crate) fn build_cluster_spine_and_admitted<'a>(
         self,
         req: &Cluster3dConstructEvalRequest<'a>,
         construct_slice: PolypeptideSlice<'_>,
@@ -1358,7 +1289,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(crate) fn evaluate_cluster_3d_surface_and_rescue(
         self,
         req: &Cluster3dConstructEvalRequest<'_>,
-    ) -> PreparedCluster3dConstructAudit {
+    ) -> Option<ConstructRescueReportDto> {
         let construct_slice =
             self.resolve_cluster_construct_slice(req.cluster_id, req.construct_residues);
         let resolved_templates =
@@ -1373,7 +1304,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
             });
         let Some(p3d_ctx_arc) = resolved_templates.primary_3d else {
-            return build_no_3d_cluster_construct_audit(req, construct_slice);
+            return req.rescue_spec.map(|_| no_3d_rescue_report());
         };
         let seq_len = req.construct_residues.len();
         let has_sp = pvault_core::biophysics::has_construct_signal_peptide(
@@ -1431,20 +1362,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             },
             &mut mpnn_cache,
         );
-        let construct_rescue = req.rescue_spec.map(|_| {
+        req.rescue_spec.map(|_| {
             rescue_outcomes_to_report_dto(
                 unified.pross_outcome,
                 unified.serp_outcome,
                 unified.rescue_meta,
             )
-        });
-        PreparedCluster3dConstructAudit {
-            #[cfg(test)]
-            surface_audit: unified.structural_model.surface_audit,
-            construct_rescue,
-            #[cfg(test)]
-            soluble_core_crop,
-        }
+        })
     }
 }
 
@@ -1737,37 +1661,6 @@ pub(crate) fn append_untruncated_3d_cys_with_map(
     }
 }
 
-fn build_no_3d_cluster_construct_audit(
-    req: &Cluster3dConstructEvalRequest<'_>,
-    construct_slice: PolypeptideSlice<'_>,
-) -> PreparedCluster3dConstructAudit {
-    #[cfg(test)]
-    let soluble_core_crop = {
-        let construct_residues = construct_slice.residues();
-        let seq_len_u16 = u16::try_from(construct_residues.len()).unwrap_or(u16::MAX);
-        let anchors: Vec<ProtectedCoreAnchor> =
-            pvault_core::prosite::extract_curated_structural_metal_clusters(construct_residues)
-                .into_iter()
-                .map(|s| ProtectedCoreAnchor::metal_cluster(s.start_pos, s.end_pos, seq_len_u16))
-                .collect();
-        compute_soluble_core_crop_with_anchors_and_sp(
-            construct_slice,
-            &anchors,
-            SignalPeptideOverride::Predicted,
-        )
-    };
-    #[cfg(not(test))]
-    let _ = construct_slice;
-    let construct_rescue = req.rescue_spec.map(|_| no_3d_rescue_report());
-    PreparedCluster3dConstructAudit {
-        #[cfg(test)]
-        surface_audit: None,
-        construct_rescue,
-        #[cfg(test)]
-        soluble_core_crop,
-    }
-}
-
 // ============================================================================
 // Stage 3.3: Unified `0..=N` Surface, Holo, Cys & PROSS/SERp Rescue Evaluator
 // ============================================================================
@@ -1976,11 +1869,6 @@ impl CompositeSurfaceAccumulator {
         }
         self.projected_domains
             .extend_from_slice(provenance_segments);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn finalize(self) -> ChainSurfaceAuditDto {
-        self.finalize_with_single_meta(None)
     }
 
     pub(crate) fn finalize_with_single_meta(

@@ -1517,48 +1517,12 @@ fn evaluate_resolved_sites(
 }
 
 #[derive(Copy, Clone, Default)]
-struct HoloValidationFilter<'a> {
-    allowed_codes: Option<&'a [CofactorCode]>,
-    consensus: Option<&'a SpanHoloConsensus>,
-    gsh_guard: GshRedoxGuard,
-    biotin_pdom_corroborated: bool,
-    prebuilt_proj: Option<&'a AtomConstructProjection>,
-}
-
-#[cfg(test)]
-pub(crate) fn validate_holo_chain_cofactors(
-    holo_ctx: &PrecomputedCluster3d,
-    construct_residues: &[Residue],
-    is_propagated_template: bool,
-) -> ValidatedHoloCofactorResult {
-    validate_holo_chain_cofactors_filtered(
-        holo_ctx,
-        None,
-        construct_residues,
-        is_propagated_template,
-        HoloValidationFilter::default(),
-        None,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn validate_holo_chain_cofactors_with_gsh_guard(
-    holo_ctx: &PrecomputedCluster3d,
-    construct_residues: &[Residue],
-    is_propagated_template: bool,
-    gsh_guard: GshRedoxGuard,
-) -> ValidatedHoloCofactorResult {
-    validate_holo_chain_cofactors_filtered(
-        holo_ctx,
-        None,
-        construct_residues,
-        is_propagated_template,
-        HoloValidationFilter {
-            gsh_guard,
-            ..HoloValidationFilter::default()
-        },
-        None,
-    )
+pub(crate) struct HoloValidationFilter<'a> {
+    pub(crate) allowed_codes: Option<&'a [CofactorCode]>,
+    pub(crate) consensus: Option<&'a SpanHoloConsensus>,
+    pub(crate) gsh_guard: GshRedoxGuard,
+    pub(crate) biotin_pdom_corroborated: bool,
+    pub(crate) prebuilt_proj: Option<&'a AtomConstructProjection>,
 }
 
 pub(crate) fn is_biotin_sequence_corroborated(construct_residues: &[Residue]) -> bool {
@@ -1657,7 +1621,7 @@ fn collect_filtered_bio_cofactors(
         .collect()
 }
 
-struct HoloOccupancyGate<'a> {
+pub(crate) struct HoloOccupancyGate<'a> {
     p3d_opt: Option<&'a StructureVaultReader>,
     query_span: CanonicalDomainSpan,
     consensus_cache: &'a mut AccessionHoloConsensusCache,
@@ -1741,7 +1705,7 @@ fn apply_occupancy_gate_and_cascade_eviction(
     kept_occ
 }
 
-fn validate_holo_chain_cofactors_filtered(
+pub(crate) fn validate_holo_chain_cofactors_filtered(
     holo_ctx: &PrecomputedCluster3d,
     p3d_opt: Option<&StructureVaultReader>,
     construct_residues: &[Residue],
@@ -2676,25 +2640,7 @@ fn collect_sibling_experimental_holo_cids(
     cids
 }
 
-#[cfg(test)]
-pub(crate) fn accept_propagated_holo_candidate(
-    holo_ctx: &PrecomputedCluster3d,
-    construct_residues: &[Residue],
-    is_primary_apo_exp: bool,
-    seen_metal_pdb4s: &mut Vec<(CofactorCode, [u8; 4])>,
-) -> Option<ValidatedHoloCofactorResult> {
-    accept_propagated_holo_candidate_with_consensus(
-        holo_ctx,
-        None,
-        construct_residues,
-        is_primary_apo_exp,
-        HoloValidationFilter::default(),
-        None,
-        seen_metal_pdb4s,
-    )
-}
-
-fn accept_propagated_holo_candidate_with_consensus(
+pub(crate) fn accept_propagated_holo_candidate_with_consensus(
     holo_ctx: &PrecomputedCluster3d,
     p3d_opt: Option<&StructureVaultReader>,
     construct_residues: &[Residue],

@@ -150,11 +150,6 @@ pub(crate) struct StructuredLiabilityMotif {
 }
 
 impl StructuredLiabilityMotif {
-    #[cfg(test)]
-    pub(crate) fn from_parts(handle_tag: &str, name: &str, span: Option<ConstructSpan1>) -> Self {
-        Self::from_parts_with_hits(handle_tag, name, span, usize::from(span.is_some()))
-    }
-
     pub(crate) fn from_parts_with_hits(
         handle_tag: &str,
         name: &str,
@@ -180,14 +175,6 @@ impl StructuredLiabilityMotif {
             span,
             protease_kind: ProteaseLiabilityKind::from_handle_tag(handle_tag),
         }
-    }
-
-    /// Returns `true` iff this motif is a redox-sensitive `@free_dithiol_cx2c` (`CxxC`) hit.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_free_dithiol_cx2c(&self) -> bool {
-        self.display.starts_with("@free_dithiol_cx2c")
     }
 
     /// Returns `true` iff this motif is an actionable endogenous autoproteolytic site
@@ -256,30 +243,6 @@ pub(crate) struct ClassifiedNglycSite {
     pub(crate) role: NglycSiteRole,
 }
 
-impl ClassifiedNglycSite {
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn high_occupancy_lumenal(span: ConstructSpan1) -> Self {
-        let posterior = pvault_core::biophysics::fuse_nglyc_site_occupancy(
-            pvault_core::biophysics::NglycBayesianInput {
-                x_res: Residue::A,
-                st_res: Residue::T,
-                c_term_dist_aa: 100,
-                steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
-                p_lumenal: 1.0,
-                cost_profile: pvault_core::biophysics::DecisionCostProfile::LowCostInfoHint,
-            },
-        );
-        Self {
-            span,
-            tier: NglycOccupancyTier::HighOccupancy,
-            posterior,
-            loop_sidedness_tier: pvault_core::biophysics::BayesianDecisionTier::ConfidentPositive,
-            role: NglycSiteRole::Standard,
-        }
-    }
-}
-
 pub(crate) struct PartitionedChainMotifs {
     pub(crate) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(crate) cofactors: Vec<CofactorAnnotationDto>,
@@ -318,42 +281,6 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(crate) has_cytochrome_c_pdom: bool,
     pub(crate) ig_class: super::biology::IgBiologyClass,
-}
-
-#[cfg(test)]
-impl Default for ContextualMotifContext<'_> {
-    fn default() -> Self {
-        Self {
-            construct_slice: PolypeptideSlice::full_length(&[]),
-            intent: ConstructCompartmentIntent::Cytosolic,
-            has_signal_peptide: false,
-            sp_cleavage_pos: None,
-            tm_helices: 0,
-            raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
-            loop_sidedness_posteriors: &[],
-            target_core_bounds: None,
-            mature_span: None,
-            topology_spans: &[],
-            atoms0: None,
-            gap_runs: &[],
-            projection: None,
-            structural_model: None,
-            refuted_3d_metal_spans: &[],
-            metal_coordinated_residues: &[],
-            disulfide_bonded_residues: &[],
-            redox_occupied_cys_1based: &[],
-            has_full_cov_exp_pdb: false,
-            verified_3d_cofactors: &[],
-            pdom_sea_spans: &[],
-            pdom_ig_spans: &[],
-            pdom_v_set_spans: &[],
-            pdom_c1_set_spans: &[],
-            pdom_znf_spans: &[],
-            pdom_cofactors: &[],
-            has_cytochrome_c_pdom: false,
-            ig_class: super::biology::IgBiologyClass::None,
-        }
-    }
 }
 
 pub(crate) fn scan_sequence_motifs_with_projected_3di(

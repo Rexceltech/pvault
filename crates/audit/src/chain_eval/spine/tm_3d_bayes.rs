@@ -652,17 +652,6 @@ impl<'a> Tm3dChainEvalCache<'a> {
         }
     }
 
-    /// Builds the hoisted per-chain 3D TM evaluation cache once across `primary` and `afdb`
-    /// tracks (`0 B` / `0 ns` on 0-TM chains or chains lacking 3D templates).
-    #[cfg(test)]
-    pub(crate) fn build(
-        residues: &[Residue],
-        tm_spans: &'a [TopologySpanDto],
-        spine: &'a PrecomputedChainSpine,
-    ) -> Self {
-        Self::build_from_cow(residues, Cow::Borrowed(tm_spans), spine)
-    }
-
     /// Builds an owned-span [`Tm3dChainEvalCache`] suitable for hoisting across Stage 1 and Stage 4.
     pub(crate) fn build_owned(
         residues: &[Residue],
@@ -1539,7 +1528,6 @@ mod commit6_bayesian_tm_tests {
         let seq = vec![Residue::A; len];
         let valid_atoms: Vec<BackboneResidueAtoms> = (0..len)
             .map(|i| {
-                #[expect(clippy::cast_precision_loss, reason = "i < 220 exact in f32")]
                 let x = (i as f32) * 3.8;
                 BackboneResidueAtoms {
                     n: [x - 1.2, 0.0, 0.0],

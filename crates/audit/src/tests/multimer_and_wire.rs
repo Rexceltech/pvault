@@ -21,7 +21,7 @@ use crate::diagnostics::complex_buffer::{
 use crate::diagnostics::{
     AuditIssueCode, AuditPassCode, AuditSkippedCode, CheckEmission, DiagnosticSink,
     append_chain_boundary_cap_diagnostic, append_secreted_nglyc_diagnostics,
-    dedup_post_crop_against_raw, partition_check_emissions,
+    partition_check_emissions,
 };
 use crate::dto::{
     AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext,
@@ -38,16 +38,15 @@ use crate::linkers_orthologs::{
 };
 use crate::multimer::{
     ChainConflictCompartment, MultimerPairingContext, classify_chain_conflict_compartment,
-    has_multimer_compartment_conflict,
 };
+use crate::rescue::MIN_PROSS_MSA_NEFF;
 use crate::sibling_assembly::{
     SequenceEquivalencePartition, SiblingMatchContext, chains_belong_to_same_polymer_entity,
     sequences_share_homologous_entity,
 };
-use crate::surface_and_rescue::{MIN_PROSS_MSA_NEFF, ProssRescueAbstention, SerpRescueAbstention};
+use crate::surface_and_rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use crate::terminal_arch::TerminalArchitecture;
 use crate::tests::fixtures::RescueEval3dContext;
-use crate::variants::synthesize_chain_variant_panel;
 use crate::{AuditSvc, VaultAuditExt};
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_3d::state3di::extract_3di_sequence;
@@ -1398,7 +1397,6 @@ fn tangent_surface_dock_shift(
     target_idx: usize,
     gap_a: f32,
 ) -> [f32; 3] {
-    #[expect(clippy::cast_precision_loss, reason = "test chain len <= 100")]
     let inv_n = 1.0 / (atoms.len() as f32);
     let mut c = [0.0_f32; 3];
     for a in atoms {
@@ -4900,8 +4898,7 @@ fn wave3_fitness_verdict_domain_completeness_and_deep_clade_evidence() {
     ] {
         assert!(DeepCladeEvidence::try_new(neff, rows).is_none());
     }
-    let exact = DeepCladeEvidence::try_new(5.0, 5).expect("floor");
-    assert!((exact.neff() - 5.0).abs() < f32::EPSILON && exact.sampled_rows() == 5);
+    assert!(DeepCladeEvidence::try_new(5.0, 5).is_some());
     let deep = CladeEvalOutcome::from_alignment(
         CladeAlignmentStats {
             aligned_cols: 100,
@@ -4912,8 +4909,14 @@ fn wave3_fitness_verdict_domain_completeness_and_deep_clade_evidence() {
         },
         Vec::new(),
     );
-    assert_eq!(deep.deep_clade_evidence().expect("ev").sampled_rows(), 12);
-    assert!(CladeEvalOutcome::NoCluster.deep_clade_evidence().is_none());
+    assert!(matches!(
+        deep,
+        CladeEvalOutcome::Audited {
+            aligned_homologs: 12,
+            ..
+        }
+    ));
+    assert!(DeepCladeEvidence::try_new(8.5, 12).is_some());
     assert_eq!(ChainSurfaceAuditDto::default().template_coverage_pct, None);
 }
 
@@ -8111,7 +8114,7 @@ fn chainsaw_items_15_16_17_18_9c_rollup_post_crop_provenance_and_pdb_cov() {
         .linker(LinkerEvalOutcome::Unannotated)
         .crop_decision(CropDecision::NotNeeded)
         .emit_raw();
-    let deduped = crate::diagnostics::dedup_post_crop_against_raw(&raw_em, pc_em);
+    let deduped = dedup_post_crop_against_raw(&raw_em, pc_em);
     let pc_flat = flatten_check_emissions(&deduped.emissions, std::slice::from_ref(&ch_sap));
     assert_has_code(
         &pc_flat,

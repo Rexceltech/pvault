@@ -285,25 +285,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn evaluate_stage5_pdb_novelty(
-        parsed_chains: &[ParsedFastaChain],
-        per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
-        p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
-    ) -> PdbNoveltyEvaluation {
-        let total_submitted_chains = parsed_chains.len().max(per_chain_hits.num_chains());
-        let tax_opt = p3d_opt.and_then(|p| p.metadata().taxonomy().map(std::sync::Arc::as_ref));
-        Self::evaluate_stage5_pdb_novelty_with_chain_ids(
-            parsed_chains,
-            per_chain_hits,
-            p3d_opt,
-            tax_opt,
-            None,
-            total_submitted_chains,
-        )
-    }
-
-    fn evaluate_stage5_pdb_novelty_with_chain_ids(
+    pub(crate) fn evaluate_stage5_pdb_novelty_with_chain_ids(
         parsed_chains: &[ParsedFastaChain],
         per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,

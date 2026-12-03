@@ -66,8 +66,7 @@ pub(crate) use fasta_input::MAX_AUDIT_RESIDUES;
 pub(crate) use chain_eval::holo_propagate::is_o2_labile_fes_hint;
 #[cfg(test)]
 pub(crate) use chain_eval::outcomes::{
-    DisulfideClass, DisulfideRedoxContext, TagCassetteOutcome, classify_disulfide_pair,
-    classify_disulfide_pair_with_context,
+    DisulfideClass, DisulfideRedoxContext, TagCassetteOutcome, classify_disulfide_pair_with_context,
 };
 #[cfg(test)]
 pub(crate) use dto::AuditPolicyContext;
@@ -514,16 +513,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let transl_table =
             pvault_core::dna::DnaTranslTable::from_effective_host(query.policy().effective_host);
         parse_audit_chains_tolerant_with_dna(query.fasta_or_seq, query.dna_input_mode, transl_table)
-    }
-
-    /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-NO-A3M-1`) without
-    /// synthesizing `.a3m` member strings, environmental MSA expansions, `.cif` coordinates, or `.tar.gz` archives.
-    #[cfg(test)]
-    pub(crate) fn audit_construct(
-        self,
-        query: &ConstructAuditQuery<'_>,
-    ) -> anyhow::Result<ConstructAuditReportDto> {
-        self.audit_construct_with_cluster_pin(query, ClusterPin::None)
     }
 
     fn resolve_initial_cluster_pin(

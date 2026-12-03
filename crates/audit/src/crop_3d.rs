@@ -2164,10 +2164,6 @@ fn mark_cofactor_topology_and_interface_anchors(
 /// [`DomainResidueSegment`] (`DomainResidueMap::identity(seq_len)` for `N = 1`, never bridging an
 /// internal excision seam on `N >= 2`, upholding `INV-STAGE23-DOMAIN-MAP-TOTALITY` and `A-B` vs
 /// `B-A` permutation symmetry).
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "MSA_ISLAND_WINDOW == 5 is exact in IEEE-754 f32"
-)]
 fn mark_msa_conserved_islands_with_map(
     clade: &CladeConservationProfile,
     aligned_local_cols: &[Option<CentroidCol0>],
@@ -3340,40 +3336,6 @@ pub(crate) fn resolve_long_idr_span_and_provenance(
         })
 }
 
-/// Synthesizes `Confirmed3d` `LowComplexityIdr` spans (`>= 15 aa` terminal overhang, `>= 20 aa`
-/// internal loop, bridging `<= 3 aa` un-excluded non-structured micro-gaps) under the Two-Branch
-/// 3D Disorder Authority and merges them into `crop.topology_spans` with strict per-residue
-/// precedence over `Fallback1d` (`INV-1`, `INV-2`, `INV-4`).
-#[cfg(test)]
-pub(crate) fn synthesize_confirmed_3d_idr_spans(
-    crop: &mut SolubleCoreCropDto,
-    seq_len: usize,
-    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
-    proj: &AtomConstructProjection,
-    corroborated_3d_anchors: &[ProtectedCoreAnchor],
-) -> Vec<ConstructSpan1> {
-    let track = DisorderTemplateTrack::single_track(p3d_ctx, proj);
-    let disorder_ctx = Prepared3dDisorderContext::build(track.disorder_p3d);
-    let is_3d_structured = build_3d_structured_mask_with_ctx(
-        seq_len,
-        track,
-        disorder_ctx,
-        corroborated_3d_anchors,
-        None,
-    );
-    let confirmed_mask = build_confirmed_3d_disorder_mask(&Confirmed3dDisorderInput {
-        crop,
-        seq_len,
-        track,
-        disorder_ctx,
-        corroborated_3d_anchors,
-        interchain_3d_mask: None,
-        is_3d_structured: StructuredMaskRef::Bools(&is_3d_structured),
-        domain_context: None,
-    });
-    apply_confirmed_3d_idr_spans(crop, &confirmed_mask)
-}
-
 /// Borrowed 3D coordinate & projection track for 3D-template transmembrane corroboration
 /// (`INV-W2A-TM-COOP-DSSP-3`, `INV-W2A-TM-BUNDLE-RESCUE-4`).
 #[derive(Copy, Clone)]
@@ -4079,31 +4041,6 @@ pub(crate) fn corroborate_tm_spans_with_cached_slabs(
     }
 }
 
-/// Standalone entry point for corroborating 1D Hessa transmembrane spans against pre-decoded 3D
-/// coordinates via [`DualTrackMembraneSlabs3d`] (`INV-AUDIT-3D-SLAB-SSOT-3`).
-#[cfg(test)]
-#[must_use]
-pub(crate) fn corroborate_tm_spans_with_3d(
-    residues: &[Residue],
-    crop: &SolubleCoreCropDto,
-    has_signal_peptide: bool,
-    primary: Option<Tm3dTemplateTrack<'_>>,
-    afdb_fallback: Option<Tm3dTemplateTrack<'_>>,
-) -> Tm3dCorroborationOutcome {
-    let slabs = DualTrackMembraneSlabs3d::build(
-        primary.map(|t| (t, None)),
-        afdb_fallback.map(|t| (t, None)),
-    );
-    corroborate_tm_spans_with_cached_slabs(
-        residues,
-        crop,
-        has_signal_peptide,
-        &slabs,
-        primary,
-        afdb_fallback,
-    )
-}
-
 #[cfg(test)]
 mod fold_authority_tests {
     use super::*;
@@ -4617,6 +4554,43 @@ mod fold_authority_tests {
         assert!(
             span_packs_against_track_spans(track_pack, cand_long, &bundles),
             ">64 aa span must pack via direct zero-alloc fallback without truncating residue 68"
+        );
+    }
+
+    #[test]
+    fn apply_confirmed_3d_idr_spans_preserves_non_overlapping_fallback_1d() {
+        let seq = vec![Residue::A; 100];
+        let mut crop =
+            pvault_core::biophysics::compute_soluble_core_crop(PolypeptideSlice::full_length(&seq));
+        let mut fallback = TopologySpanDto {
+            kind: TopologySpanKind::LowComplexityIdr,
+            span: ConstructSpan1::from_raw_1based(1, 55).expect("span"),
+            peak_score: 0.7,
+            provenance: Some(pvault_core::biophysics::DisorderSpanProvenance::Fallback1d),
+            oligomer_state: None,
+            heptad_stutters: None,
+        };
+        fallback.provenance = Some(pvault_core::biophysics::DisorderSpanProvenance::Fallback1d);
+        crop.topology_spans = vec![fallback];
+        let mut confirmed_mask = vec![false; 100];
+        confirmed_mask[75..100].fill(true);
+        let confirmed = apply_confirmed_3d_idr_spans(&mut crop, &confirmed_mask);
+        assert_eq!(
+            confirmed,
+            vec![ConstructSpan1::from_raw_1based(76, 100).expect("76..=100")]
+        );
+        let idr_spans: Vec<ConstructSpan1> = crop
+            .topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+            .map(|s| s.span)
+            .collect();
+        assert_eq!(
+            idr_spans,
+            vec![
+                ConstructSpan1::from_raw_1based(1, 55).expect("1..=55"),
+                ConstructSpan1::from_raw_1based(76, 100).expect("76..=100"),
+            ]
         );
     }
 }

@@ -167,13 +167,6 @@ impl SequenceEquivalencePartition {
         }
     }
 
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn from_parsed_chains(chains: &[ParsedFastaChain]) -> Self {
-        let keys: Vec<&[Residue]> = chains.iter().map(|c| c.residues.as_slice()).collect();
-        Self::from_key_slices(&keys)
-    }
-
     #[must_use]
     pub(crate) fn from_cargo_chains(chains: &[ParsedFastaChain]) -> Self {
         let keys: Vec<&[Residue]> = chains

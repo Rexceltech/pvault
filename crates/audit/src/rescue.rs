@@ -187,7 +187,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 spec.max_patches,
             )),
         })
-        .construct_rescue
         .unwrap_or_else(no_3d_rescue_report)
     }
 }
@@ -373,14 +372,6 @@ pub(crate) struct ColloidalChargeGuard {
 }
 
 impl ColloidalChargeGuard {
-    /// Initializes a guard from wild-type `wt_slice` (starting at 1-based position `1`) and
-    /// verified `masked_cys` count, returning `None` on empty slices.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn new(wt_slice: &[Residue], masked_cys: u16) -> Option<Self> {
-        Self::new_in_frame(ColloidalSliceFrame::full(wt_slice), masked_cys)
-    }
-
     /// Initializes a position-aware guard from [`ColloidalSliceFrame`] and verified `masked_cys`,
     /// returning `None` on empty slices.
     #[must_use]
@@ -503,25 +494,6 @@ impl ColloidalChargeGuard {
             (false, true) => pvault_3d::ProssColloidalChargeSignPolicy::ExcludeAcidic,
             (true, false) => pvault_3d::ProssColloidalChargeSignPolicy::ExcludeBasic,
             (false, false) => pvault_3d::ProssColloidalChargeSignPolicy::ExcludeAllCharged,
-        }
-    }
-
-    /// Atomically evaluates and commits positionless `subs` on `cur_comp`.
-    #[cfg(test)]
-    pub(crate) fn try_accept_substitutions(&mut self, subs: &[(Residue, Residue)]) -> bool {
-        let positioned: Vec<PositionedSub> = subs
-            .iter()
-            .map(|&(wt, target)| PositionedSub {
-                pos_1based: None,
-                wt,
-                target,
-            })
-            .collect();
-        if let Some(next_comp) = self.can_accept_positioned_substitutions(&positioned) {
-            self.commit_composition(next_comp);
-            true
-        } else {
-            false
         }
     }
 }
@@ -1423,7 +1395,6 @@ mod serp_colloidal_order_tests {
         let n = construct_residues.len();
         let atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
             .map(|i| {
-                #[expect(clippy::cast_precision_loss, reason = "n < 100 fits exactly in f32")]
                 let x = (i as f32) * 3.8;
                 pvault_3d::nerf::BackboneResidueAtoms {
                     n: [x - 1.2, 0.0, 0.0],

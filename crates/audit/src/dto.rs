@@ -556,35 +556,6 @@ pub struct SynthesizedConstructVariantDto {
     pub sequence: Option<String>,
 }
 
-impl ChainViabilityDto {
-    /// Returns the raw expressed-frame cleavage profile in unit tests (panics on rejected chains).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn cp(&self) -> &CleavageMatureProfileDto {
-        self.cleavage_profile
-            .as_ref()
-            .expect("cleavage_profile present on valid chain")
-    }
-
-    /// Returns the raw buffer audit in unit tests (panics on rejected chains).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn buf(&self) -> &IsoelectricBufferAuditDto {
-        self.buffer_audit
-            .as_ref()
-            .expect("buffer_audit present on valid chain")
-    }
-
-    /// Returns the soluble-core crop report in unit tests (panics on rejected chains).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn crop(&self) -> &SolubleCoreCropDto {
-        self.soluble_core_crop
-            .as_ref()
-            .expect("soluble_core_crop present on valid chain")
-    }
-}
-
 /// Experimental PDB quaternary/monomeric novelty tier (`INV-AUDIT-PARITY-3`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1561,14 +1532,6 @@ impl AuditPolicyContext {
             include_rescue,
             include_epistasis,
         }
-    }
-
-    /// Shorthand for default `Auto` host with rescue and epistasis disabled.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn for_intent(intent: ConstructCompartmentIntent) -> Self {
-        Self::new(intent, ExpressionHost::Auto, false, false)
     }
 
     /// Derives an [`AuditPolicyContext`] directly from a [`ConstructAuditQuery`].

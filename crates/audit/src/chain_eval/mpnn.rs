@@ -4,8 +4,6 @@
 
 use super::outcomes::{FitnessEvalOutcome, ReferenceAnchor};
 use crate::dto::canonical_f32_bits;
-#[cfg(test)]
-use pvault_3d::compute_spatial_conservation_and_hse;
 use pvault_3d::hse::{
     SiteFusionTrackInput, build_site_fusion_reliability_track,
     overlay_conserved_surface_patch_onto_reliability,
@@ -1069,20 +1067,6 @@ impl ChainMpnnCache {
         protected_idx
     }
 
-    #[cfg(test)]
-    fn evict_before_backbone_alloc(
-        &mut self,
-        target_kind: MpnnModelKind,
-        incoming_he_floats: usize,
-        protected_idx: Option<usize>,
-    ) -> Option<usize> {
-        self.evict_before_backbone_alloc_slot(
-            MpnnCacheSlot::from_model_kind(target_kind),
-            incoming_he_floats,
-            protected_idx,
-        )
-    }
-
     fn eval_isolated_crop_plan(
         &mut self,
         query: &SlotDdgQuery<'_>,
@@ -1518,31 +1502,6 @@ pub(crate) fn overlay_priors_onto_p3d_template(
     Some(overlaid)
 }
 
-/// Reference oracle computing per-atom buried folded-core mask (`HSE-up > 12`, DSSP
-/// `Helix`/`Sheet`, `quality_track.is_globular_structured_at`) from scratch for parity testing.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn build_buried_core_atom_mask(p3d: &PrecomputedCluster3d) -> Vec<bool> {
-    let atoms0 = &p3d.atoms0;
-    let active_res = p3d.active_3d_residues();
-    if atoms0.is_empty() || active_res.len() != atoms0.len() {
-        return Vec::new();
-    }
-    let dssp = p3d.dssp();
-    let (hotspots, _) = compute_spatial_conservation_and_hse(atoms0, None);
-    let quality = p3d.quality_track();
-    let exp_z = quality.exp_bfactor_z_scores(atoms0.len());
-    (0..atoms0.len())
-        .map(|a_idx| {
-            dssp.is_core(a_idx)
-                && quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
-                && hotspots
-                    .get(a_idx)
-                    .is_some_and(|h| h.hse_up > SURFACE_LIABILITY_HSE_UP_MAX)
-        })
-        .collect()
-}
-
 /// Builds a `0..ref_residues.len()` -> `Option<centroid_col0>` mapping against `table.centroid_residues`.
 #[must_use]
 pub(crate) fn project_ref_to_centroid_cols(
@@ -1923,10 +1882,6 @@ struct GlocalMpnnParentSlice<'a> {
     initiator_m1_exemption: super::domain_cover::InitiatorMet1Exemption,
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Protein chain lengths <= 16,384 fit losslessly in f32 mantissa"
-)]
 fn p3d_parent_overlay_stats(
     parent_sub: &[Residue],
     ref_to_atom: &[Option<usize>],
@@ -2319,10 +2274,6 @@ impl PreparedIndel3dBundle {
 }
 
 /// Computes `MsaFusionContext` (`eff_neff`, `wt_id_frac`) from `ref_residues` aligned to `table`.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Protein lengths <= 16384 fit losslessly in f32"
-)]
 fn compute_msa_fusion_context(
     table: &HoistedClusterEpistasisTable,
     ref_residues: &[Residue],
@@ -2481,9 +2432,31 @@ pub(crate) fn prepare_batch_mpnn_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pvault_3d::compute_spatial_conservation_and_hse;
     use pvault_3d::mpnn::{
         MPNN_VOCAB_SIZE, MpnnConfig, canonical_tensor_lengths_for_kind, serialize_mpnn_weights,
     };
+
+    fn build_buried_core_atom_mask(p3d: &PrecomputedCluster3d) -> Vec<bool> {
+        let atoms0 = &p3d.atoms0;
+        let active_res = p3d.active_3d_residues();
+        if atoms0.is_empty() || active_res.len() != atoms0.len() {
+            return Vec::new();
+        }
+        let dssp = p3d.dssp();
+        let (hotspots, _) = compute_spatial_conservation_and_hse(atoms0, None);
+        let quality = p3d.quality_track();
+        let exp_z = quality.exp_bfactor_z_scores(atoms0.len());
+        (0..atoms0.len())
+            .map(|a_idx| {
+                dssp.is_core(a_idx)
+                    && quality.is_globular_structured_at(exp_z.as_deref(), a_idx)
+                    && hotspots
+                        .get(a_idx)
+                        .is_some_and(|h| h.hse_up > SURFACE_LIABILITY_HSE_UP_MAX)
+            })
+            .collect()
+    }
     use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
     use pvault_core::types::{CanonicalSpan0, P3dChainId, SequenceTermini, StructureSource};
     use pvault_query::service::{PROTEIN_MPNN_WEIGHTS_FILENAME, SOLUBLE_MPNN_WEIGHTS_FILENAME};
@@ -3100,7 +3073,11 @@ mod tests {
         let prot_he = protected_enc.h_e().len();
         let incoming_budget_test = MAX_COMBINED_CACHED_HE_FLOATS - prot_he;
         let updated_idx = cache
-            .evict_before_backbone_alloc(MpnnModelKind::ProteinMpnn, incoming_budget_test, Some(1))
+            .evict_before_backbone_alloc_slot(
+                MpnnCacheSlot::from_model_kind(MpnnModelKind::ProteinMpnn),
+                incoming_budget_test,
+                Some(1),
+            )
             .expect("protected index preserved");
         assert_eq!(updated_idx, 0);
         assert_eq!(cache.protein.entries.len(), 1);
@@ -3289,7 +3266,11 @@ mod tests {
 
         // Unified 4-slot budget eviction: evicting for Protein020 evicts sibling Membrane entries.
         let budget_fill = MAX_COMBINED_CACHED_HE_FLOATS;
-        cache.evict_before_backbone_alloc(MpnnModelKind::ProteinMpnn, budget_fill, None);
+        cache.evict_before_backbone_alloc_slot(
+            MpnnCacheSlot::from_model_kind(MpnnModelKind::ProteinMpnn),
+            budget_fill,
+            None,
+        );
         assert_eq!(cache.membrane.entries.len(), 0);
         assert_eq!(cache.combined_he_floats(), 0);
     }
