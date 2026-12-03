@@ -2,16 +2,17 @@
 
 use super::ChainViabilityBuildParts;
 use super::biology::{
-    ChainBiologyClass, PreservedLeadingSp, TractHazards, is_cytosolic_n_degron_skipped,
+    ChainBiologyClass, EvaluatedHostCompatibility, HostCompatibilitySliceInput, PreservedLeadingSp,
+    TractHazards, is_cytosolic_n_degron_skipped,
 };
 use super::frames::{ExpressedPolypeptide, MatureCargoView};
 use super::motifs::{
     ClassifiedNglycSite, StructuredLiabilityMotif, is_position_lumenal_extracellular,
 };
 use super::outcomes::{
-    AuditSuiteRequest, LinkerEvalOutcome, OneDDiagnosticsContext, SliceKind,
-    SpCleavedCysAdjustment, SurfaceCysEval, UnmodeledSecretedCysGuard,
-    materialize_construct_rescue_dto,
+    AuditSuiteRequest, LinkerEvalOutcome, OneDDiagnosticsContext, PositiveGravyEvalInput,
+    PositiveGravyOutcome, SliceKind, SpCleavedCysAdjustment, SurfaceCysEval,
+    UnmodeledSecretedCysGuard, materialize_construct_rescue_dto,
 };
 use crate::ChainEvaluatedSummary;
 use crate::crop_3d::resolve_active_bio_window;
@@ -2827,6 +2828,7 @@ fn emit_slice_for_parts(
     spec: &SliceEmissionSpec<'_>,
 ) -> DiagnosticSink {
     let query = parts.input.query;
+    let policy = query.policy();
     let one_d_ctx = build_one_d_diagnostics_context(
         spec.mature_view,
         spec.biology.signal_peptide,
@@ -2849,12 +2851,41 @@ fn emit_slice_for_parts(
     } else {
         crate::diagnostics::Mpnn3dAuditSkipState::ActiveOrNotApplicable
     };
+    let signal_peptide_order = crate::terminal_arch::TerminalArchitecture::from_chain(
+        spec.chain,
+        policy,
+        spec.biology.topology,
+        spec.biology.signal_peptide,
+        spec.slice_kind,
+    )
+    .signal_peptide;
+    let host_compatibility =
+        EvaluatedHostCompatibility::evaluate_for_slice(HostCompatibilitySliceInput {
+            policy,
+            signal_peptide_order,
+            chain_canonical_leader: spec
+                .chain
+                .cleavage_profile
+                .as_ref()
+                .and_then(|cp| cp.canonical_leader),
+            preserved_leading_sp: spec.preserved_leading_sp,
+            authoritative_kingdom: spec.biology.authoritative_kingdom,
+            nglyc_sites: spec.nglyc_sites,
+        });
+    let structural_regime = parts.stage3.structural_model.structural_regime;
+    let positive_gravy_outcome = PositiveGravyOutcome::evaluate(&PositiveGravyEvalInput {
+        chain: spec.chain,
+        policy,
+        biology: spec.biology,
+        structural_regime,
+        one_d_ctx,
+    });
     emit_slice_diagnostics(&AuditedSlice {
         chain: spec.chain,
         slice_kind: spec.slice_kind,
         vault_depth: parts.input.vault_depth,
         chain_kind: parts.input.chain_kind,
-        policy: query.policy(),
+        policy,
         stoichiometry: parts.input.stoichiometry,
         opt_out_collapse_mask: parts.input.opt_out_collapse_mask,
         sp_cys_adjustment: spec.sp_cys_adjustment,
@@ -2864,7 +2895,8 @@ fn emit_slice_for_parts(
         ),
         has_explicit_parent: query.parent.is_some(),
         biology: spec.biology,
-        preserved_leading_sp: spec.preserved_leading_sp,
+        host_compatibility,
+        positive_gravy_outcome,
         one_d_ctx,
         post_sp_cys_count: spec.post_sp_cys_count,
         raw_membrane_n_term_topology: spec.raw_membrane_n_term_topology,
@@ -2881,7 +2913,7 @@ fn emit_slice_for_parts(
         serp_outcome: &parts.stage3.serp_outcome,
         surface_cys_eval: spec.surface_cys_eval,
         domain_completeness: parts.stage3.structural_model.domain_completeness,
-        structural_regime: parts.stage3.structural_model.structural_regime,
+        structural_regime,
         linker_eval: spec.linker_eval,
         crop_decision: spec.crop_decision,
         mpnn_3d_skip,

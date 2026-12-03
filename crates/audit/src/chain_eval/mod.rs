@@ -18,13 +18,14 @@ pub(crate) use self::spine::{
     classify_tm_helix_3d_slab_evidence, order_shared_assemblies_for_interface_projection,
 };
 
+#[cfg(test)]
+pub(crate) use self::biology::HostCompatibilitySliceInput;
 pub(crate) use self::biology::{
     ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass,
-    EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS, EukaryoticInProkaryoticReason, HostBiologySpContext,
-    HostCompatibilityEmitSpans, HostCompatibilityEvalInput, HostCompatibilityOutcome,
-    IgBiologyClass, LowComplexityPresentation, PreservedLeadingSp, ResolvedSignalPeptide,
-    SequenceComplexityClass, TaxonomicKingdom, count_confident_mature_nglyc,
-    is_cytosolic_n_degron_skipped,
+    EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS, EukaryoticInProkaryoticReason,
+    EvaluatedHostCompatibility, HostCompatibilityEmitSpans, HostCompatibilityOutcome,
+    IgBiologyClass, LowComplexityPresentation, ResolvedSignalPeptide, SequenceComplexityClass,
+    TaxonomicKingdom, count_confident_mature_nglyc, is_cytosolic_n_degron_skipped,
 };
 pub(crate) use self::clade_violations::cmp_violation_priority;
 #[cfg(test)]
@@ -74,19 +75,20 @@ pub(crate) use self::organelle::{
 };
 #[cfg(test)]
 pub(crate) use self::outcomes::{
-    AnchorAuthority, CladeAlignmentStats, CropAbstentionReason, CropReason, ReferenceAnchor,
-    ResolvedClusterAnchorSpec,
+    AnchorAuthority, CladeAlignmentStats, CropAbstentionReason, CropReason, PositiveGravyEvalInput,
+    ReferenceAnchor, ResolvedClusterAnchorSpec,
 };
 pub(crate) use self::outcomes::{
     AuditSuiteRequest, ChainBayesianEvidence, CladeEvalOutcome, ComplexOptOutCollapseMask,
     CropDecision, DeepCladeEvidence, DisulfideCytosolicActionPolicy, DomainCompleteness,
     FitnessEvalOutcome, FitnessVerdict, HydrophobicSurface3dOutcome, InterchainDisulfideCoverage,
     LinkerEvalOutcome, MonomericSecretedCysGuardReason, OneDDiagnosticsContext,
-    ProssDeepCladeEvidence, ProtectedMonomericSecretedCys, ProteinSolAuditOutcome,
-    RescueReportMeta, RescueTrackOutcome, ResolvedClusterAnchor, ShallowCladeReason, SliceKind,
-    SolubleCropAbstentionReason, SpCleavedCysAdjustment, Structural3dRegime, SurfaceCysEval,
-    SurfaceCysEvalContext, SurfaceEvalBounds, TradeoffStabilitySignal, UnmodeledSecretedCysGuard,
-    VaultDepthClass, evaluate_hydrophobic_surface_3d_outcome, evaluate_protein_sol_audit_outcome,
+    PositiveGravyOutcome, ProssDeepCladeEvidence, ProtectedMonomericSecretedCys,
+    ProteinSolAuditOutcome, RescueReportMeta, RescueTrackOutcome, ResolvedClusterAnchor,
+    ShallowCladeReason, SliceKind, SolubleCropAbstentionReason, SpCleavedCysAdjustment,
+    Structural3dRegime, SurfaceCysEval, SurfaceCysEvalContext, SurfaceEvalBounds,
+    TradeoffStabilitySignal, UnmodeledSecretedCysGuard, VaultDepthClass,
+    evaluate_hydrophobic_surface_3d_outcome, evaluate_protein_sol_audit_outcome,
     is_cppcp_or_igg_hinge_cys, is_in_ig_constant_or_tail,
     requires_interchain_disulfide_verification,
 };

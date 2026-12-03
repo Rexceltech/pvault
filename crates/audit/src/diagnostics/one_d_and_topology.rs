@@ -7,13 +7,12 @@ use crate::chain_eval::outcomes::TagCassetteOutcome;
 use crate::chain_eval::{
     ChainBiologyClass, ChainTopologyClass, ClassifiedNglycSite, ComplexOptOutCollapseMask,
     ComplexStoichiometryKind, CropDecision, EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS,
-    EukaryoticInProkaryoticReason, ExperimentalNTermOverhangOutcome, HostBiologySpContext,
-    HostCompatibilityEmitSpans, HostCompatibilityEvalInput, HostCompatibilityOutcome,
-    HydrophobicSurface3dOutcome, LinkerEvalOutcome, LowComplexityPresentation, NglycSiteRole,
-    OneDDiagnosticsContext, OrganelleTargetingAbstention, OrganelleTargetingAudit,
-    ProteinSolAuditOutcome, SequenceComplexityClass, SliceKind, Structural3dRegime,
-    StructuredLiabilityMotif, TaxonomicKingdom, count_confident_mature_nglyc,
-    evaluate_hydrophobic_surface_3d_outcome, evaluate_protein_sol_audit_outcome,
+    EukaryoticInProkaryoticReason, EvaluatedHostCompatibility, ExperimentalNTermOverhangOutcome,
+    HostCompatibilityEmitSpans, HostCompatibilityOutcome, LinkerEvalOutcome,
+    LowComplexityPresentation, NglycSiteRole, OneDDiagnosticsContext, OrganelleTargetingAbstention,
+    OrganelleTargetingAudit, PositiveGravyOutcome, ProteinSolAuditOutcome, SequenceComplexityClass,
+    SliceKind, Structural3dRegime, StructuredLiabilityMotif, TaxonomicKingdom,
+    count_confident_mature_nglyc, evaluate_protein_sol_audit_outcome,
     is_cytosolic_n_degron_skipped,
 };
 use crate::crop_3d::{
@@ -1119,10 +1118,11 @@ fn format_eukaryotic_in_prokaryotic_diagnostic(
 
 fn emit_host_compatibility_diagnostic(
     chain: &ChainViabilityDto,
-    spans: HostCompatibilityEmitSpans,
-    outcome: HostCompatibilityOutcome,
+    host_compat: EvaluatedHostCompatibility,
     out: &mut DiagnosticSink,
 ) -> bool {
+    let spans = host_compat.spans;
+    let outcome = host_compat.outcome;
     match outcome {
         HostCompatibilityOutcome::Compatible => false,
         HostCompatibilityOutcome::CanonicalLeaderHostMismatch {
@@ -1187,33 +1187,6 @@ fn emit_host_compatibility_diagnostic(
     }
 }
 
-fn evaluate_and_emit_host_compatibility(
-    chain: &ChainViabilityDto,
-    policy: AuditPolicyContext,
-    sp_span: Option<ConstructSpan1>,
-    canonical_leader: Option<ExpressionLeaderKind>,
-    host_ctx: HostBiologySpContext<'_>,
-    out: &mut DiagnosticSink,
-) -> bool {
-    let (mature_nglyc_count, first_nglyc_span) = count_confident_mature_nglyc(host_ctx.nglyc_sites);
-    let host_outcome = HostCompatibilityOutcome::evaluate(HostCompatibilityEvalInput {
-        canonical_leader,
-        sp_span,
-        policy,
-        authoritative_kingdom: host_ctx.authoritative_kingdom,
-        mature_nglyc_count,
-    });
-    emit_host_compatibility_diagnostic(
-        chain,
-        HostCompatibilityEmitSpans {
-            sp_span,
-            first_nglyc_span,
-        },
-        host_outcome,
-        out,
-    )
-}
-
 fn emit_cytosolic_sp_warning(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
@@ -1251,111 +1224,76 @@ fn emit_cytosolic_sp_warning(
     );
 }
 
-fn emit_native_leading_sp_diagnostic(
-    chain: &ChainViabilityDto,
-    term_arch: &TerminalArchitecture<'_>,
-    crop_decision: &CropDecision,
-    sp_span: ConstructSpan1,
-    host_ctx: HostBiologySpContext<'_>,
-    out: &mut DiagnosticSink,
-) {
-    let sp_end_u16 = sp_span.end_1based();
-    match term_arch.policy.intent {
-        ConstructCompartmentIntent::Cytosolic => {
-            emit_cytosolic_sp_warning(
-                chain,
-                term_arch,
-                crop_decision,
-                sp_span,
-                format!(
-                    "Cleavable N-terminal signal peptide (1..{sp_end_u16}) retained under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
-                ),
-                host_ctx.sp_posterior,
-                out,
-            );
-        }
-        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
-            let canonical_leader = chain
-                .cleavage_profile
-                .as_ref()
-                .and_then(|cp| cp.canonical_leader);
-            if !evaluate_and_emit_host_compatibility(
-                chain,
-                term_arch.policy,
-                Some(sp_span),
-                canonical_leader,
-                host_ctx,
-                out,
-            ) {
-                out.emit_pass_chain(chain.chain_id, AuditPassCode::SignalPeptideDetected);
-            }
-        }
-    }
+/// Cohesive rendering context for a detected signal peptide (`NativeLeading` or
+/// `MisorderedBehindTag`), unifying the shared `Cytosolic` vs `Secreted | Membrane` dispatch.
+struct PresentSpRenderCtx<'a> {
+    term_arch: &'a TerminalArchitecture<'a>,
+    crop_decision: &'a CropDecision,
+    host_compatibility: EvaluatedHostCompatibility,
+    sp_posterior: Option<&'a pvault_core::biophysics::NTermSpVsTm1Posterior>,
 }
 
-fn emit_misordered_sp_diagnostic(
+fn emit_present_sp_diagnostic(
     chain: &ChainViabilityDto,
-    term_arch: &TerminalArchitecture<'_>,
-    crop_decision: &CropDecision,
-    sp_spans: (ConstructSpan1, ConstructSpan1),
-    host_ctx: HostBiologySpContext<'_>,
+    leading_tag_span: Option<ConstructSpan1>,
+    sp_span: ConstructSpan1,
+    ctx: &PresentSpRenderCtx<'_>,
     out: &mut DiagnosticSink,
 ) {
-    let (leading_tag_span, sp_span) = sp_spans;
     let sp_start = sp_span.start_1based();
     let sp_end_u16 = sp_span.end_1based();
-    let tag_end = leading_tag_span.end_1based();
-    let next_start = sp_end_u16.saturating_add(1);
-    let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
-    match term_arch.policy.intent {
+    match ctx.term_arch.policy.intent {
         ConstructCompartmentIntent::Cytosolic => {
+            let message = match leading_tag_span {
+                None => format!(
+                    "Cleavable N-terminal signal peptide (1..{sp_end_u16}) retained under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
+                ),
+                Some(tag_span) => format!(
+                    "Cleavable secretory signal peptide ({sp_start}..{sp_end_u16}) retained behind N-terminal tag cassette (1..{}) under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation.",
+                    tag_span.end_1based()
+                ),
+            };
             emit_cytosolic_sp_warning(
                 chain,
-                term_arch,
-                crop_decision,
+                ctx.term_arch,
+                ctx.crop_decision,
                 sp_span,
-                format!(
-                    "Cleavable secretory signal peptide ({sp_start}..{sp_end_u16}) retained behind N-terminal tag cassette (1..{tag_end}) under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
-                ),
-                host_ctx.sp_posterior,
+                message,
+                ctx.sp_posterior,
                 out,
             );
         }
         ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
-            let leader_span = ConstructSpan1::from_raw_1based(1, sp_end_u16);
-            out.emit_issue(
-                AuditIssueDto::for_chain(
-                    chain.chain_id,
-                    AuditIssueSeverity::Warning,
-                    leader_span,
-                    AuditIssueCode::MisorderedTagBeforeSignalPeptide,
-                    format!(
-                        "N-terminal tag/fusion cassette (1..{tag_end}) precedes secretory signal peptide ({sp_start}..{sp_end_u16}); hydrophilic tags upstream of an ER/periplasmic leader impair SRP/Sec61 translocation or are cleaved off by Signal Peptidase I."
-                    ),
-                )
-                .with_remediation(format!(
-                    "Place the secretory signal peptide ({sp_start}..{sp_end_u16}) flush at residue 1 ahead of the affinity tag (SP-Tag-Target) or strip 1..={sp_end_u16} ({next_start}..={end_pos}) and supply an exogenous vector leader."
-                ))
-                .with_opt_typed_action(
-                    ConstructSpan1::from_raw_1based(next_start, end_pos)
-                        .map(DiagnosticAction::StripSignal),
-                )
-                .with_opt_calibrated_evidence(host_ctx.sp_posterior.map(|p| {
-                    pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(p, false)
-                })),
-            );
-            let canonical_leader = chain
-                .cleavage_profile
-                .as_ref()
-                .and_then(|cp| cp.canonical_leader);
-            let _ = evaluate_and_emit_host_compatibility(
-                chain,
-                term_arch.policy,
-                Some(sp_span),
-                canonical_leader,
-                host_ctx,
-                out,
-            );
+            if let Some(tag_span) = leading_tag_span {
+                let tag_end = tag_span.end_1based();
+                let next_start = sp_end_u16.saturating_add(1);
+                let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+                let leader_span = ConstructSpan1::from_raw_1based(1, sp_end_u16);
+                out.emit_issue(
+                    AuditIssueDto::for_chain(
+                        chain.chain_id,
+                        AuditIssueSeverity::Warning,
+                        leader_span,
+                        AuditIssueCode::MisorderedTagBeforeSignalPeptide,
+                        format!(
+                            "N-terminal tag/fusion cassette (1..{tag_end}) precedes secretory signal peptide ({sp_start}..{sp_end_u16}); hydrophilic tags upstream of an ER/periplasmic leader impair SRP/Sec61 translocation or are cleaved off by Signal Peptidase I."
+                        ),
+                    )
+                    .with_remediation(format!(
+                        "Place the secretory signal peptide ({sp_start}..{sp_end_u16}) flush at residue 1 ahead of the affinity tag (SP-Tag-Target) or strip 1..={sp_end_u16} ({next_start}..={end_pos}) and supply an exogenous vector leader."
+                    ))
+                    .with_opt_typed_action(
+                        ConstructSpan1::from_raw_1based(next_start, end_pos)
+                            .map(DiagnosticAction::StripSignal),
+                    )
+                    .with_opt_calibrated_evidence(ctx.sp_posterior.map(|p| {
+                        pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(p, false)
+                    })),
+                );
+                let _ = emit_host_compatibility_diagnostic(chain, ctx.host_compatibility, out);
+            } else if !emit_host_compatibility_diagnostic(chain, ctx.host_compatibility, out) {
+                out.emit_pass_chain(chain.chain_id, AuditPassCode::SignalPeptideDetected);
+            }
         }
     }
 }
@@ -1437,46 +1375,29 @@ pub(crate) fn append_signal_peptide_diagnostics(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
     crop_decision: &CropDecision,
-    host_ctx: HostBiologySpContext<'_>,
+    host_compatibility: EvaluatedHostCompatibility,
+    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
     out: &mut DiagnosticSink,
 ) {
+    let ctx = PresentSpRenderCtx {
+        term_arch,
+        crop_decision,
+        host_compatibility,
+        sp_posterior,
+    };
     match term_arch.signal_peptide {
         SignalPeptideOrderStatus::NativeLeading { span } => {
-            emit_native_leading_sp_diagnostic(chain, term_arch, crop_decision, span, host_ctx, out);
+            emit_present_sp_diagnostic(chain, None, span, &ctx, out);
         }
         SignalPeptideOrderStatus::MisorderedBehindTag {
             leading_tag_span,
             sp_span,
         } => {
-            emit_misordered_sp_diagnostic(
-                chain,
-                term_arch,
-                crop_decision,
-                (leading_tag_span, sp_span),
-                host_ctx,
-                out,
-            );
+            emit_present_sp_diagnostic(chain, Some(leading_tag_span), sp_span, &ctx, out);
         }
         SignalPeptideOrderStatus::Absent => {
-            maybe_emit_missing_sp_in_secreted(
-                chain,
-                term_arch,
-                crop_decision,
-                host_ctx.sp_posterior,
-                out,
-            );
-            let preserved_sp_span = host_ctx.preserved_leading_sp.map(|p| p.span);
-            let preserved_canonical_leader = host_ctx
-                .preserved_leading_sp
-                .and_then(|p| p.canonical_leader);
-            let _ = evaluate_and_emit_host_compatibility(
-                chain,
-                term_arch.policy,
-                preserved_sp_span,
-                preserved_canonical_leader,
-                host_ctx,
-                out,
-            );
+            maybe_emit_missing_sp_in_secreted(chain, term_arch, crop_decision, sp_posterior, out);
+            let _ = emit_host_compatibility_diagnostic(chain, host_compatibility, out);
         }
     }
 }
@@ -1495,12 +1416,8 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
         chain,
         term_arch,
         crop_decision,
-        HostBiologySpContext {
-            authoritative_kingdom: biology.authoritative_kingdom,
-            nglyc_sites: slice.nglyc_sites,
-            sp_posterior: bayesian_evidence.sp_vs_tm1.as_ref(),
-            preserved_leading_sp: slice.preserved_leading_sp,
-        },
+        slice.host_compatibility,
+        bayesian_evidence.sp_vs_tm1.as_ref(),
         out,
     );
     append_chain_tm_diagnostics(
@@ -2011,239 +1928,150 @@ fn append_long_disordered_segment_diagnostic(
     );
 }
 
-/// Single-authority mature-frame homopolymer & aromatic insolubility guard executing across ALL
-/// expression intents (`Cytosolic`, `Secreted`, `Membrane`). Returns `true` iff
-/// `LOW_COMPLEXITY_HOMOPOLYMER` was emitted (which also suppresses `GlobularOrderAndHydropathyPass`).
+fn resolve_low_complexity_homopolymer_issue(
+    chain: &ChainViabilityDto,
+    complexity: SequenceComplexityClass,
+    one_d_ctx: OneDDiagnosticsContext,
+) -> Option<(Option<ConstructSpan1>, String, &'static str)> {
+    let aromatic_span = one_d_ctx.tract_hazards.aromatic_run_span;
+    if let Some(low_cx) = LowComplexityPresentation::from_complexity(complexity) {
+        let is_periodic = matches!(
+            low_cx,
+            LowComplexityPresentation::DomainlessPeriodicTandemRepeat { .. }
+        );
+        let is_aromatic = one_d_ctx.tract_hazards.is_aromatic_insoluble(chain);
+        let entropy_clause = low_cx.entropy_clause();
+        let gravy = chain.gravy.unwrap_or(0.0);
+        let seq_len = chain.seq_len;
+        let (msg, rem) = match (is_periodic, is_aromatic) {
+            (true, true) => (
+                format!(
+                    "Domainless periodic aromatic tandem-repeat sequence detected (no resolved Pfam/DOMAK domains or 3D structural template; {entropy_clause}; GRAVY = {gravy:+.2}): aromatic tandem repeats drive severe π-stacking aggregation and insolubility."
+                ),
+                "Replace or interrupt the aromatic tandem-repeat tract before recombinant expression.",
+            ),
+            (true, false) => (
+                format!(
+                    "Domainless periodic synthetic tandem-repeat sequence detected (no resolved Pfam/DOMAK domains or 3D structural template; {entropy_clause}; {seq_len} aa): low-complexity engineered linker or repeat tract without a folded globular domain."
+                ),
+                "Verify that this sequence is an intentional standalone synthetic linker/repeat tract or attach a folded globular target domain before expression.",
+            ),
+            (false, true) => (
+                format!(
+                    "Extreme low-complexity aromatic homopolymer detected ({entropy_clause}; GRAVY = {gravy:+.2}): poly-Trp/Tyr/Phe repeats drive severe π-stacking aggregation and insolubility despite negative Kyte–Doolittle GRAVY."
+                ),
+                "Replace or interrupt the extreme aromatic homopolymer tract before recombinant expression; Kyte–Doolittle GRAVY underestimates aromatic insolubility.",
+            ),
+            (false, false) => (
+                format!(
+                    "Extreme low-complexity/homopolymer composition detected ({entropy_clause}; {seq_len} aa): non-globular repeat sequence with severe synthesis, misfolding, or precipitation risk."
+                ),
+                "Verify the input sequence is a genuine target polypeptide rather than a synthetic homopolymer or degenerate repeat tract before expression.",
+            ),
+        };
+        return Some((aromatic_span, msg, rem));
+    }
+    aromatic_span.map(|span| {
+        (
+            Some(span),
+            format!(
+                "Extreme aromatic homopolymer tract detected at aa {}..={} ({} aa of contiguous F/W/Y): severe π-stacking aggregation and inclusion-body insolubility risk despite negative Kyte–Doolittle GRAVY on Trp/Tyr.",
+                span.start_1based(),
+                span.end_1based(),
+                span.len_u16(),
+            ),
+            "Truncate or interrupt the contiguous aromatic (F/W/Y) repeat tract or verify construct boundaries before recombinant expression.",
+        )
+    })
+}
+
+/// Single-authority mature-frame homopolymer & aromatic insolubility renderer executing across ALL
+/// expression intents (`Cytosolic`, `Secreted`, `Membrane`).
 fn append_low_complexity_homopolymer_diagnostic(
     chain: &ChainViabilityDto,
     complexity: SequenceComplexityClass,
     one_d_ctx: OneDDiagnosticsContext,
     out: &mut DiagnosticSink,
-) -> bool {
-    let aromatic_span = one_d_ctx.tract_hazards.aromatic_run_span;
-    if let Some(low_cx) = LowComplexityPresentation::from_complexity(complexity) {
-        let is_aromatic = one_d_ctx.tract_hazards.is_aromatic_insoluble(chain);
-        let entropy_clause = low_cx.entropy_clause();
-        let (msg, rem) = match low_cx {
-            LowComplexityPresentation::DomainlessPeriodicTandemRepeat { .. } => {
-                if is_aromatic {
-                    (
-                        format!(
-                            "Domainless periodic aromatic tandem-repeat sequence detected (no resolved Pfam/DOMAK domains or 3D structural template; {entropy_clause}; GRAVY = {:+.2}): aromatic tandem repeats drive severe π-stacking aggregation and insolubility.",
-                            chain.gravy.unwrap_or(0.0)
-                        ),
-                        "Replace or interrupt the aromatic tandem-repeat tract before recombinant expression.",
-                    )
-                } else {
-                    (
-                        format!(
-                            "Domainless periodic synthetic tandem-repeat sequence detected (no resolved Pfam/DOMAK domains or 3D structural template; {entropy_clause}; {} aa): low-complexity engineered linker or repeat tract without a folded globular domain.",
-                            chain.seq_len
-                        ),
-                        "Verify that this sequence is an intentional standalone synthetic linker/repeat tract or attach a folded globular target domain before expression.",
-                    )
-                }
-            }
-            LowComplexityPresentation::LowEntropyHomopolymer { .. }
-            | LowComplexityPresentation::CysHomopolymerBound => {
-                if is_aromatic {
-                    (
-                        format!(
-                            "Extreme low-complexity aromatic homopolymer detected ({entropy_clause}; GRAVY = {:+.2}): poly-Trp/Tyr/Phe repeats drive severe π-stacking aggregation and insolubility despite negative Kyte–Doolittle GRAVY.",
-                            chain.gravy.unwrap_or(0.0)
-                        ),
-                        "Replace or interrupt the extreme aromatic homopolymer tract before recombinant expression; Kyte–Doolittle GRAVY underestimates aromatic insolubility.",
-                    )
-                } else {
-                    (
-                        format!(
-                            "Extreme low-complexity/homopolymer composition detected ({entropy_clause}; {} aa): non-globular repeat sequence with severe synthesis, misfolding, or precipitation risk.",
-                            chain.seq_len
-                        ),
-                        "Verify the input sequence is a genuine target polypeptide rather than a synthetic homopolymer or degenerate repeat tract before expression.",
-                    )
-                }
-            }
-        };
+) {
+    if let Some((span, msg, rem)) =
+        resolve_low_complexity_homopolymer_issue(chain, complexity, one_d_ctx)
+    {
         out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
-                aromatic_span,
+                span,
                 AuditIssueCode::LowComplexityHomopolymer,
                 msg,
             )
             .with_remediation(rem),
         );
-        return true;
-    }
-    if let Some(span) = aromatic_span {
-        out.emit_issue(
-            AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Warning,
-                Some(span),
-                AuditIssueCode::LowComplexityHomopolymer,
-                format!(
-                    "Extreme aromatic homopolymer tract detected at aa {}..={} ({} aa of contiguous F/W/Y): severe π-stacking aggregation and inclusion-body insolubility risk despite negative Kyte–Doolittle GRAVY on Trp/Tyr.",
-                    span.start_1based(),
-                    span.end_1based(),
-                    span.len_u16(),
-                ),
-            )
-            .with_remediation(
-                "Truncate or interrupt the contiguous aromatic (F/W/Y) repeat tract or verify construct boundaries before recombinant expression.",
-            ),
-        );
-        return true;
-    }
-    false
-}
-
-/// Minimum mature polypeptide length (`>= 50 aa`) required to emit 1D Kyte–Doolittle
-/// `POSITIVE_GRAVY_HYDROPHOBIC` or `GLOBULAR_ORDER_AND_HYDROPATHY_PASS`
-/// (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`).
-const MIN_GRAVY_DIAGNOSTIC_MATURE_LEN: usize = 50;
-
-#[inline]
-fn effective_gravy_mature_len(
-    chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    one_d_ctx: OneDDiagnosticsContext,
-) -> usize {
-    if intent == ConstructCompartmentIntent::Secreted
-        && let Some(post_sp_len) = one_d_ctx.mature_post_sp_len
-    {
-        usize::from(post_sp_len)
-    } else {
-        chain
-            .cleavage_profile
-            .as_ref()
-            .map_or(chain.seq_len, |cp| usize::from(cp.mature_len))
     }
 }
 
-#[inline]
-fn effective_eval_gravy(
-    chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    one_d_ctx: OneDDiagnosticsContext,
-) -> Option<f32> {
-    if intent == ConstructCompartmentIntent::Secreted {
-        one_d_ctx.mature_post_sp_gravy.or(chain.gravy)
-    } else {
-        chain.gravy
-    }
-}
-
-/// Single-authority predicate for non-Membrane chains governing `POSITIVE_GRAVY_HYDROPHOBIC`
-/// emission (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`): active strictly with
-/// `effective_mature_len >= 50`, NO 3D structural surface coverage (`surface_audit.is_none()`),
-/// and finite `eval_gravy >= +0.10`.
-#[inline]
-fn active_non_membrane_positive_gravy(
-    chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    one_d_ctx: OneDDiagnosticsContext,
-) -> Option<f32> {
-    if chain.surface_audit.is_some()
-        || effective_gravy_mature_len(chain, intent, one_d_ctx) < MIN_GRAVY_DIAGNOSTIC_MATURE_LEN
-    {
-        return None;
-    }
-    effective_eval_gravy(chain, intent, one_d_ctx).filter(|g| g.is_finite() && *g >= 0.10)
-}
-
-fn append_chain_gravy_diagnostic(
-    slice: &AuditedSlice<'_>,
-    is_low_complexity_homopolymer: bool,
-    out: &mut DiagnosticSink,
-) {
+fn append_chain_gravy_diagnostic(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
     let chain = slice.chain;
     let policy = slice.policy;
     let intent = policy.intent;
-    let one_d_ctx = slice.one_d_ctx;
-    if intent == ConstructCompartmentIntent::Membrane {
-        return;
-    }
-    if let Some(eval_gravy) = active_non_membrane_positive_gravy(chain, intent, one_d_ctx) {
-        let hydro_tier = if eval_gravy >= 1.0 {
-            "strongly hydrophobic / aggregation-prone"
-        } else {
-            "moderately hydrophobic"
-        };
-        let (msg, rem) = if intent == ConstructCompartmentIntent::Secreted {
-            let rem = match policy.effective_host {
-                EffectiveExpressionHost::EColi => {
-                    "Consider periplasmic chaperone co-expression (Skp/FkpA) or a DsbC/MBP periplasmic carrier fusion if periplasmic aggregation occurs."
-                }
-                EffectiveExpressionHost::Insect => {
-                    "Consider an insect baculovirus gp67-tagged carrier fusion or mild non-ionic surfactant (0.01–0.05% polysorbate-20/80) if secreted aggregation occurs."
-                }
-                EffectiveExpressionHost::Yeast => {
-                    "Consider a yeast α-factor secreted carrier fusion or mild non-ionic surfactant (0.01–0.05% polysorbate-20/80) if secreted aggregation occurs."
-                }
-                EffectiveExpressionHost::Mammalian | EffectiveExpressionHost::Unspecified => {
-                    "Consider a secretory carrier fusion (e.g., Fc or human serum albumin) or mild non-ionic surfactant (0.01–0.05% polysorbate-20/80) if secreted aggregation occurs."
-                }
-            };
-            (
-                format!(
-                    "Elevated mature post-SP sequence GRAVY ({eval_gravy:+.2} >= +0.10) indicates {hydro_tier} secreted composition."
-                ),
-                rem,
-            )
-        } else {
-            let rem = if policy.effective_host.is_ecoli() {
-                "Consider a solubility fusion tag (His6-SUMO / His6-MBP) if inclusion bodies occur."
+    match slice.positive_gravy_outcome {
+        PositiveGravyOutcome::Abstained => {}
+        PositiveGravyOutcome::PositiveGravyWarning { eval_gravy } => {
+            let hydro_tier = if eval_gravy >= 1.0 {
+                "strongly hydrophobic / aggregation-prone"
             } else {
-                "Consider a eukaryotic solubility carrier (e.g., GFP/HaloTag or GST fusion) or glycerol/non-ionic surfactant buffer additives if cytosolic aggregation occurs."
+                "moderately hydrophobic"
             };
-            (
-                format!(
-                    "Elevated sequence GRAVY ({eval_gravy:+.2} >= +0.10) indicates {hydro_tier} composition."
-                ),
-                rem,
-            )
-        };
-        out.emit_issue(
-            AuditIssueDto::for_chain(
+            let (msg, rem) = if intent == ConstructCompartmentIntent::Secreted {
+                let rem = match policy.effective_host {
+                    EffectiveExpressionHost::EColi => {
+                        "Consider periplasmic chaperone co-expression (Skp/FkpA) or a DsbC/MBP periplasmic carrier fusion if periplasmic aggregation occurs."
+                    }
+                    EffectiveExpressionHost::Insect => {
+                        "Consider an insect baculovirus gp67-tagged carrier fusion or mild non-ionic surfactant (0.01–0.05% polysorbate-20/80) if secreted aggregation occurs."
+                    }
+                    EffectiveExpressionHost::Yeast => {
+                        "Consider a yeast α-factor secreted carrier fusion or mild non-ionic surfactant (0.01–0.05% polysorbate-20/80) if secreted aggregation occurs."
+                    }
+                    EffectiveExpressionHost::Mammalian | EffectiveExpressionHost::Unspecified => {
+                        "Consider a secretory carrier fusion (e.g., Fc or human serum albumin) or mild non-ionic surfactant (0.01–0.05% polysorbate-20/80) if secreted aggregation occurs."
+                    }
+                };
+                (
+                    format!(
+                        "Elevated mature post-SP sequence GRAVY ({eval_gravy:+.2} >= +0.10) indicates {hydro_tier} secreted composition."
+                    ),
+                    rem,
+                )
+            } else {
+                let rem = if policy.effective_host.is_ecoli() {
+                    "Consider a solubility fusion tag (His6-SUMO / His6-MBP) if inclusion bodies occur."
+                } else {
+                    "Consider a eukaryotic solubility carrier (e.g., GFP/HaloTag or GST fusion) or glycerol/non-ionic surfactant buffer additives if cytosolic aggregation occurs."
+                };
+                (
+                    format!(
+                        "Elevated sequence GRAVY ({eval_gravy:+.2} >= +0.10) indicates {hydro_tier} composition."
+                    ),
+                    rem,
+                )
+            };
+            out.emit_issue(
+                AuditIssueDto::for_chain(
+                    chain.chain_id,
+                    AuditIssueSeverity::Info,
+                    None,
+                    AuditIssueCode::PositiveGravyHydrophobic,
+                    msg,
+                )
+                .with_remediation(rem),
+            );
+        }
+        PositiveGravyOutcome::GlobularOrderAndHydropathyPass => {
+            out.emit_pass_chain(
                 chain.chain_id,
-                AuditIssueSeverity::Info,
-                None,
-                AuditIssueCode::PositiveGravyHydrophobic,
-                msg,
-            )
-            .with_remediation(rem),
-        );
-        return;
-    }
-    if effective_gravy_mature_len(chain, intent, one_d_ctx) < MIN_GRAVY_DIAGNOSTIC_MATURE_LEN
-        || chain.longest_idr >= 50
-        || is_low_complexity_homopolymer
-    {
-        return;
-    }
-    let hydropathy_pass = if chain.surface_audit.is_some() {
-        evaluate_hydrophobic_surface_3d_outcome(
-            chain,
-            policy,
-            slice.biology,
-            slice.structural_regime,
-        ) == HydrophobicSurface3dOutcome::Pass
-    } else {
-        chain.tm_helices == 0
-            && !slice.biology.topology.is_multi_pass_tm()
-            && !slice.biology.topology.is_outer_membrane_beta_barrel()
-            && !slice.structural_regime.is_severed_globular_core()
-            && effective_eval_gravy(chain, intent, one_d_ctx)
-                .is_some_and(|g| g.is_finite() && g < 0.10)
-    };
-    if hydropathy_pass {
-        out.emit_pass_chain(
-            chain.chain_id,
-            AuditPassCode::GlobularOrderAndHydropathyPass,
-        );
+                AuditPassCode::GlobularOrderAndHydropathyPass,
+            );
+        }
     }
 }
 
@@ -2384,13 +2212,8 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
             out,
         );
     }
-    let is_low_complexity_homopolymer = append_low_complexity_homopolymer_diagnostic(
-        chain,
-        slice.biology.complexity,
-        one_d_ctx,
-        out,
-    );
-    append_chain_gravy_diagnostic(slice, is_low_complexity_homopolymer, out);
+    append_low_complexity_homopolymer_diagnostic(chain, slice.biology.complexity, one_d_ctx, out);
+    append_chain_gravy_diagnostic(slice, out);
     if !slice.slice_kind.is_cropped() {
         append_soluble_core_crop_available_diagnostic(chain, intent, crop_decision, out);
     }
@@ -3229,5 +3052,75 @@ mod wave2_presentation_and_origin_tests {
                 ProteaseLinkerOrigin::EngineeredOrCompositeChimera
             );
         }
+    }
+
+    #[test]
+    fn deduplicated_low_complexity_and_aromatic_branches_preserve_exact_copy() {
+        let mut chain = crate::tests::fixtures::test_stub_chain(1, "lc_test", 40);
+        chain.gravy = Some(-0.90);
+        let run_span = ConstructSpan1::from_raw_1based(5, 20);
+        let arom_ctx = OneDDiagnosticsContext {
+            tract_hazards: crate::chain_eval::biology::TractHazards {
+                aromatic_run_span: run_span,
+                ..crate::chain_eval::biology::TractHazards::default()
+            },
+            ..OneDDiagnosticsContext::default()
+        };
+
+        // 1. Periodic + aromatic
+        let (sp1, msg1, _) = resolve_low_complexity_homopolymer_issue(
+            &chain,
+            SequenceComplexityClass::LowComplexity {
+                shannon_entropy_milli_bits: Some(720),
+            },
+            arom_ctx,
+        )
+        .expect("periodic aromatic");
+        assert_eq!(sp1, run_span);
+        assert!(msg1.starts_with("Domainless periodic aromatic tandem-repeat sequence detected"));
+
+        // 2. Periodic + non-aromatic
+        let (sp2, msg2, _) = resolve_low_complexity_homopolymer_issue(
+            &chain,
+            SequenceComplexityClass::LowComplexity {
+                shannon_entropy_milli_bits: Some(720),
+            },
+            OneDDiagnosticsContext::default(),
+        )
+        .expect("periodic synthetic");
+        assert_eq!(sp2, None);
+        assert!(msg2.starts_with("Domainless periodic synthetic tandem-repeat sequence detected"));
+
+        // 3. Homopolymer + aromatic
+        let (_, msg3, _) = resolve_low_complexity_homopolymer_issue(
+            &chain,
+            SequenceComplexityClass::LowComplexity {
+                shannon_entropy_milli_bits: Some(400),
+            },
+            arom_ctx,
+        )
+        .expect("homopolymer aromatic");
+        assert!(msg3.starts_with("Extreme low-complexity aromatic homopolymer detected"));
+
+        // 4. Homopolymer + non-aromatic
+        let (_, msg4, _) = resolve_low_complexity_homopolymer_issue(
+            &chain,
+            SequenceComplexityClass::LowComplexity {
+                shannon_entropy_milli_bits: Some(400),
+            },
+            OneDDiagnosticsContext::default(),
+        )
+        .expect("homopolymer non-aromatic");
+        assert!(msg4.starts_with("Extreme low-complexity/homopolymer composition detected"));
+
+        // 5. Normal complexity + standalone aromatic run
+        let (sp5, msg5, _) = resolve_low_complexity_homopolymer_issue(
+            &chain,
+            SequenceComplexityClass::Normal,
+            arom_ctx,
+        )
+        .expect("standalone aromatic");
+        assert_eq!(sp5, run_span);
+        assert!(msg5.starts_with("Extreme aromatic homopolymer tract detected at aa 5..=20"));
     }
 }

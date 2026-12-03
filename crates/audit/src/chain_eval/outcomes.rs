@@ -13,7 +13,7 @@
 //! - [`LinkerEvalOutcome`]
 
 use crate::dto::{
-    ChainSurfaceAuditDto, CofactorAnnotationDto, ConstructColumnViolationDto,
+    ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, ConstructColumnViolationDto,
     ConstructDomainSpanDto,
 };
 use crate::linkers_orthologs::ChainVaultAnnotations;
@@ -2628,6 +2628,135 @@ pub(crate) enum HydrophobicSurface3dOutcome {
     Warning(f32),
 }
 
+/// Minimum mature polypeptide length (`>= 50 aa`) required to emit 1D Kyte–Doolittle
+/// `POSITIVE_GRAVY_HYDROPHOBIC` or `GLOBULAR_ORDER_AND_HYDROPATHY_PASS`
+/// (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`).
+const MIN_GRAVY_DIAGNOSTIC_MATURE_LEN: usize = 50;
+
+#[inline]
+fn effective_gravy_mature_len(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    one_d_ctx: OneDDiagnosticsContext,
+) -> usize {
+    if intent == ConstructCompartmentIntent::Secreted
+        && let Some(post_sp_len) = one_d_ctx.mature_post_sp_len
+    {
+        usize::from(post_sp_len)
+    } else {
+        chain
+            .cleavage_profile
+            .as_ref()
+            .map_or(chain.seq_len, |cp| usize::from(cp.mature_len))
+    }
+}
+
+#[inline]
+fn effective_eval_gravy(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    one_d_ctx: OneDDiagnosticsContext,
+) -> Option<f32> {
+    if intent == ConstructCompartmentIntent::Secreted {
+        one_d_ctx.mature_post_sp_gravy.or(chain.gravy)
+    } else {
+        chain.gravy
+    }
+}
+
+/// Single-authority predicate for non-Membrane chains governing `POSITIVE_GRAVY_HYDROPHOBIC`
+/// emission (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`): active strictly with
+/// `effective_mature_len >= 50`, NO 3D structural surface coverage (`surface_audit.is_none()`),
+/// and finite `eval_gravy >= +0.10`.
+#[inline]
+fn active_non_membrane_positive_gravy(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    one_d_ctx: OneDDiagnosticsContext,
+) -> Option<f32> {
+    if chain.surface_audit.is_some()
+        || effective_gravy_mature_len(chain, intent, one_d_ctx) < MIN_GRAVY_DIAGNOSTIC_MATURE_LEN
+    {
+        return None;
+    }
+    effective_eval_gravy(chain, intent, one_d_ctx).filter(|g| g.is_finite() && *g >= 0.10)
+}
+
+/// Cohesive borrowed input for Stage-1 pre-evaluation of [`PositiveGravyOutcome`] inside
+/// `chain_eval/` (`INV-AUDIT-WRITEONLY-SINK-1`, `INV-AUDIT-GRAVY-UNMODELED-LONG-6`).
+#[derive(Copy, Clone)]
+pub(crate) struct PositiveGravyEvalInput<'a> {
+    pub(crate) chain: &'a ChainViabilityDto,
+    pub(crate) policy: crate::dto::AuditPolicyContext,
+    pub(crate) biology: super::biology::ChainBiologyClass,
+    pub(crate) structural_regime: Structural3dRegime,
+    pub(crate) one_d_ctx: OneDDiagnosticsContext,
+}
+
+/// Closed 8-byte outcome ADT pre-evaluating non-membrane positive GRAVY warning vs.
+/// `GLOBULAR_ORDER_AND_HYDROPATHY_PASS` in `chain_eval/` so Stage-4 `diagnostics/` performs
+/// 100% pure rendering (`INV-AUDIT-WRITEONLY-SINK-1`, `INV-AUDIT-GRAVY-UNMODELED-LONG-6`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) enum PositiveGravyOutcome {
+    #[default]
+    Abstained,
+    PositiveGravyWarning {
+        eval_gravy: f32,
+    },
+    GlobularOrderAndHydropathyPass,
+}
+
+const _: () = assert!(core::mem::size_of::<PositiveGravyOutcome>() <= 8);
+
+impl PositiveGravyOutcome {
+    /// Pre-evaluates [`Self`] with exact precedence: `Membrane` abstains, then unmodeled
+    /// `>= 50 aa` finite `eval_gravy >= +0.10` takes precedence over IDR/low-complexity checks,
+    /// and remaining `>= 50 aa` ordered non-homopolymer chains pass via 3D `SAP-8Å` or 1D GRAVY.
+    #[must_use]
+    pub(crate) fn evaluate(input: &PositiveGravyEvalInput<'_>) -> Self {
+        let intent = input.policy.intent;
+        if intent == ConstructCompartmentIntent::Membrane {
+            return Self::Abstained;
+        }
+        if let Some(eval_gravy) =
+            active_non_membrane_positive_gravy(input.chain, intent, input.one_d_ctx)
+        {
+            return Self::PositiveGravyWarning { eval_gravy };
+        }
+        let is_low_complexity_homopolymer =
+            super::biology::LowComplexityPresentation::from_complexity(input.biology.complexity)
+                .is_some()
+                || input.one_d_ctx.tract_hazards.aromatic_run_span.is_some();
+        if effective_gravy_mature_len(input.chain, intent, input.one_d_ctx)
+            < MIN_GRAVY_DIAGNOSTIC_MATURE_LEN
+            || input.chain.longest_idr >= 50
+            || is_low_complexity_homopolymer
+        {
+            return Self::Abstained;
+        }
+        let hydropathy_pass = if input.chain.surface_audit.is_some() {
+            evaluate_hydrophobic_surface_3d_outcome(
+                input.chain,
+                input.policy,
+                input.biology,
+                input.structural_regime,
+            ) == HydrophobicSurface3dOutcome::Pass
+        } else {
+            input.chain.tm_helices == 0
+                && !input.biology.topology.is_multi_pass_tm()
+                && !input.biology.topology.is_outer_membrane_beta_barrel()
+                && !input.structural_regime.is_severed_globular_core()
+                && effective_eval_gravy(input.chain, intent, input.one_d_ctx)
+                    .is_some_and(|g| g.is_finite() && g < 0.10)
+        };
+        if hydropathy_pass {
+            Self::GlobularOrderAndHydropathyPass
+        } else {
+            Self::Abstained
+        }
+    }
+}
+
 /// Single-authority 3D `SAP-8Å` hydrophobic surface evaluator (`INV-T1-5`,
 /// `INV-AUDIT-GRAVY-UNMODELED-LONG-6`, `INV-AUDIT-ORTHOLOG-RESCUE-GATE-7`).
 #[inline]
@@ -3002,5 +3131,104 @@ mod tests {
             );
         }
         assert_eq!(VaultDepthClass::classify_name(None), None);
+    }
+
+    #[test]
+    fn positive_gravy_outcome_enforces_precedence_nan_secreted_override_and_3d_gate() {
+        use crate::chain_eval::biology::{
+            ChainBiologyClass, SequenceComplexityClass, TractHazards,
+        };
+        use crate::dto::AuditPolicyContext;
+
+        let mut base = crate::tests::fixtures::test_stub_chain(1, "gravy_test", 120);
+        base.gravy = Some(0.25);
+        base.longest_idr = 60;
+        let cyto = AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic);
+        let mem = AuditPolicyContext::for_intent(ConstructCompartmentIntent::Membrane);
+        let sec = AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted);
+        let normal_bio = ChainBiologyClass::default();
+
+        // 1. Membrane always abstains.
+        assert_eq!(
+            PositiveGravyOutcome::evaluate(&PositiveGravyEvalInput {
+                chain: &base,
+                policy: mem,
+                biology: normal_bio,
+                structural_regime: Structural3dRegime::UnmodeledNo3d,
+                one_d_ctx: OneDDiagnosticsContext::default(),
+            }),
+            PositiveGravyOutcome::Abstained
+        );
+
+        // 2. Positive GRAVY >= +0.10 takes precedence even when longest_idr >= 50 and low-complexity.
+        let mut low_cx_bio = normal_bio;
+        low_cx_bio.complexity = SequenceComplexityClass::LowComplexity {
+            shannon_entropy_milli_bits: Some(400),
+        };
+        assert_eq!(
+            PositiveGravyOutcome::evaluate(&PositiveGravyEvalInput {
+                chain: &base,
+                policy: cyto,
+                biology: low_cx_bio,
+                structural_regime: Structural3dRegime::UnmodeledNo3d,
+                one_d_ctx: OneDDiagnosticsContext {
+                    tract_hazards: TractHazards {
+                        aromatic_run_span: ConstructSpan1::from_raw_1based(10, 25),
+                        ..TractHazards::default()
+                    },
+                    ..OneDDiagnosticsContext::default()
+                },
+            }),
+            PositiveGravyOutcome::PositiveGravyWarning { eval_gravy: 0.25 }
+        );
+
+        // 3. Non-finite GRAVY abstains (neither warning nor pass).
+        let mut nan_chain = base.clone();
+        nan_chain.gravy = Some(f32::NAN);
+        nan_chain.longest_idr = 0;
+        assert_eq!(
+            PositiveGravyOutcome::evaluate(&PositiveGravyEvalInput {
+                chain: &nan_chain,
+                policy: cyto,
+                biology: normal_bio,
+                structural_regime: Structural3dRegime::UnmodeledNo3d,
+                one_d_ctx: OneDDiagnosticsContext::default(),
+            }),
+            PositiveGravyOutcome::Abstained
+        );
+
+        // 4. Short mature length (< 50 aa) abstains under Secreted post-SP length override.
+        assert_eq!(
+            PositiveGravyOutcome::evaluate(&PositiveGravyEvalInput {
+                chain: &base,
+                policy: sec,
+                biology: normal_bio,
+                structural_regime: Structural3dRegime::UnmodeledNo3d,
+                one_d_ctx: OneDDiagnosticsContext {
+                    mature_post_sp_gravy: Some(0.45),
+                    mature_post_sp_len: Some(49),
+                    ..OneDDiagnosticsContext::default()
+                },
+            }),
+            PositiveGravyOutcome::Abstained
+        );
+
+        // 5. Ordered 1D soluble chain with Secreted post-SP GRAVY < 0.10 passes.
+        let mut ordered = base;
+        ordered.longest_idr = 0;
+        assert_eq!(
+            PositiveGravyOutcome::evaluate(&PositiveGravyEvalInput {
+                chain: &ordered,
+                policy: sec,
+                biology: normal_bio,
+                structural_regime: Structural3dRegime::UnmodeledNo3d,
+                one_d_ctx: OneDDiagnosticsContext {
+                    mature_post_sp_gravy: Some(-0.20),
+                    mature_post_sp_len: Some(90),
+                    ..OneDDiagnosticsContext::default()
+                },
+            }),
+            PositiveGravyOutcome::GlobularOrderAndHydropathyPass
+        );
     }
 }

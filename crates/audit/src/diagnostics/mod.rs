@@ -27,10 +27,10 @@ pub(crate) use surface_and_evolution::emit_complex_opt_out_skipped_diagnostics;
 use super::chain_eval::{
     AuditSuiteRequest, ChainBiologyClass, CladeEvalOutcome, ClassifiedNglycSite,
     ComplexOptOutCollapseMask, ComplexStoichiometryKind, CropDecision, DomainCompleteness,
-    EvaluatedChainKind, FitnessEvalOutcome, LinkerEvalOutcome, OneDDiagnosticsContext,
-    OrganelleTargetingAudit, PreservedLeadingSp, RescueTrackOutcome, SliceKind,
-    SpCleavedCysAdjustment, Structural3dRegime, StructuredLiabilityMotif, SurfaceCysEval,
-    VaultDepthClass,
+    EvaluatedChainKind, EvaluatedHostCompatibility, FitnessEvalOutcome, LinkerEvalOutcome,
+    OneDDiagnosticsContext, OrganelleTargetingAudit, PositiveGravyOutcome, RescueTrackOutcome,
+    SliceKind, SpCleavedCysAdjustment, Structural3dRegime, StructuredLiabilityMotif,
+    SurfaceCysEval, VaultDepthClass,
 };
 use super::dto::{
     AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainResolvedCodesDto,
@@ -141,7 +141,8 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) suite: AuditSuiteRequest,
     pub(crate) has_explicit_parent: bool,
     pub(crate) biology: ChainBiologyClass,
-    pub(crate) preserved_leading_sp: Option<PreservedLeadingSp>,
+    pub(crate) host_compatibility: EvaluatedHostCompatibility,
+    pub(crate) positive_gravy_outcome: PositiveGravyOutcome,
     pub(crate) one_d_ctx: OneDDiagnosticsContext,
     pub(crate) post_sp_cys_count: u16,
     pub(crate) raw_membrane_n_term_topology: MembraneNTermTopology,

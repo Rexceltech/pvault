@@ -7,7 +7,7 @@ use crate::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical;
 use crate::chain_eval::{
     ChainBiologyClass, ChainTopologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
     CropDecision, DsspChainBoundaryCtx, DsspSliceBoundarySpec, EvaluatedChainKind,
-    FitnessEvalOutcome, HostBiologySpContext, LinkerEvalOutcome, PrecomputedChainSpine,
+    EvaluatedHostCompatibility, FitnessEvalOutcome, LinkerEvalOutcome, PrecomputedChainSpine,
     ReferenceAccessionTier, RescueTrackOutcome, ResolvedSignalPeptide, SingleChainAuditInput,
     SliceKind, SurfaceCysEval, VaultDepthClass, has_post_snap_tertiary_packing,
 };
@@ -3509,7 +3509,8 @@ fn misordered_sp_clamps_unclamped_topology_span_to_cleavage_pos() {
         &chain,
         &arch,
         &CropDecision::NotNeeded,
-        HostBiologySpContext::default(),
+        EvaluatedHostCompatibility::default(),
+        None,
         &mut diags,
     );
     let flat_diags = flatten_check_emissions(&diags.into_emissions(), std::slice::from_ref(&chain));

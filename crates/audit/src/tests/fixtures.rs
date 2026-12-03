@@ -22,7 +22,7 @@ use pvault_test_utils::parse_stockholm_stream;
 use std::io::Cursor;
 use std::sync::Arc;
 
-pub(super) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> ChainViabilityDto {
+pub(crate) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> ChainViabilityDto {
     ChainViabilityDto::new_stub(
         chain_id,
         None,
@@ -247,17 +247,70 @@ fn derive_test_clade_and_fitness(
     }
 }
 
-pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
+struct TestHostGravyEvalSpec<'a> {
+    chain: &'a ChainViabilityDto,
+    policy: crate::AuditPolicyContext,
+    biology: crate::chain_eval::ChainBiologyClass,
+    structural_regime: crate::chain_eval::Structural3dRegime,
+    slice_kind: SliceKind,
+    one_d_ctx: OneDDiagnosticsContext,
+    nglyc_sites: &'a [crate::chain_eval::ClassifiedNglycSite],
+}
+
+fn evaluate_test_host_and_gravy_outcomes(
+    spec: &TestHostGravyEvalSpec<'_>,
+) -> (
+    crate::chain_eval::EvaluatedHostCompatibility,
+    crate::chain_eval::PositiveGravyOutcome,
+) {
+    let signal_peptide_order = crate::terminal_arch::TerminalArchitecture::from_chain(
+        spec.chain,
+        spec.policy,
+        spec.biology.topology,
+        spec.biology.signal_peptide,
+        spec.slice_kind,
+    )
+    .signal_peptide;
+    let host_compatibility = crate::chain_eval::EvaluatedHostCompatibility::evaluate_for_slice(
+        crate::chain_eval::HostCompatibilitySliceInput {
+            policy: spec.policy,
+            signal_peptide_order,
+            chain_canonical_leader: spec
+                .chain
+                .cleavage_profile
+                .as_ref()
+                .and_then(|cp| cp.canonical_leader),
+            preserved_leading_sp: None,
+            authoritative_kingdom: spec.biology.authoritative_kingdom,
+            nglyc_sites: spec.nglyc_sites,
+        },
+    );
+    let positive_gravy_outcome = crate::chain_eval::PositiveGravyOutcome::evaluate(
+        &crate::chain_eval::PositiveGravyEvalInput {
+            chain: spec.chain,
+            policy: spec.policy,
+            biology: spec.biology,
+            structural_regime: spec.structural_regime,
+            one_d_ctx: spec.one_d_ctx,
+        },
+    );
+    (host_compatibility, positive_gravy_outcome)
+}
+
+fn default_test_rescue_outcomes(
     chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    host: pvault_core::biophysics::ExpressionHost,
     include_rescue: bool,
-    liability_motifs: &[super::super::chain_eval::StructuredLiabilityMotif],
-    nglyc_spans: &[ConstructSpan1],
-    quaternary_interface_mask: &[bool],
-) -> Vec<TestDiagnosticItem> {
-    let (clade_outcome, fitness_outcome) = derive_test_clade_and_fitness(chain);
-    let (pross_outcome, serp_outcome) = if !include_rescue {
+) -> (
+    crate::chain_eval::RescueTrackOutcome<
+        pvault_3d::ProssRescueMutationDto,
+        crate::surface_and_rescue::ProssRescueAbstention,
+    >,
+    crate::chain_eval::RescueTrackOutcome<
+        pvault_3d::SerpPatchDto,
+        crate::surface_and_rescue::SerpRescueAbstention,
+    >,
+) {
+    if !include_rescue {
         (
             crate::chain_eval::RescueTrackOutcome::NotRequested,
             crate::chain_eval::RescueTrackOutcome::NotRequested,
@@ -283,7 +336,20 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             crate::chain_eval::RescueTrackOutcome::NoneNeeded,
             crate::chain_eval::RescueTrackOutcome::NoneNeeded,
         )
-    };
+    }
+}
+
+pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    host: pvault_core::biophysics::ExpressionHost,
+    include_rescue: bool,
+    liability_motifs: &[super::super::chain_eval::StructuredLiabilityMotif],
+    nglyc_spans: &[ConstructSpan1],
+    quaternary_interface_mask: &[bool],
+) -> Vec<TestDiagnosticItem> {
+    let (clade_outcome, fitness_outcome) = derive_test_clade_and_fitness(chain);
+    let (pross_outcome, serp_outcome) = default_test_rescue_outcomes(chain, include_rescue);
     let surface_cys_eval = crate::chain_eval::SurfaceCysEval::from_surface_audit(
         chain.surface_audit.as_ref(),
         intent,
@@ -299,30 +365,45 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
         .iter()
         .map(|&span| crate::chain_eval::ClassifiedNglycSite::high_occupancy_lumenal(span))
         .collect();
+    let policy = crate::AuditPolicyContext::new(intent, host, include_rescue, false);
+    let biology = derive_test_biology_class(chain);
+    let structural_regime = crate::chain_eval::Structural3dRegime::resolve(
+        chain.surface_audit.is_some(),
+        chain
+            .surface_audit
+            .as_ref()
+            .map_or(0, |s| s.folded_surface_residues_count),
+        crate::chain_eval::DomainCompleteness::NotApplicable,
+        None,
+    );
+    let one_d_ctx = OneDDiagnosticsContext::default();
+    let (host_compatibility, positive_gravy_outcome) =
+        evaluate_test_host_and_gravy_outcomes(&TestHostGravyEvalSpec {
+            chain,
+            policy,
+            biology,
+            structural_regime,
+            slice_kind: SliceKind::FullConstruct,
+            one_d_ctx,
+            nglyc_sites: &nglyc_sites,
+        });
     flatten_check_emissions(
         &emit_slice_diagnostics(&AuditedSlice {
             chain,
             slice_kind: SliceKind::FullConstruct,
             vault_depth: VaultDepthClass::CuratedReference,
             chain_kind: crate::chain_eval::EvaluatedChainKind::FullProtein,
-            policy: crate::AuditPolicyContext::new(intent, host, include_rescue, false),
+            policy,
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
             opt_out_collapse_mask: ComplexOptOutCollapseMask::NONE,
             sp_cys_adjustment: &SpCleavedCysAdjustment::None,
             suite: AuditSuiteRequest::default(),
             has_explicit_parent: false,
-            structural_regime: crate::chain_eval::Structural3dRegime::resolve(
-                chain.surface_audit.is_some(),
-                chain
-                    .surface_audit
-                    .as_ref()
-                    .map_or(0, |s| s.folded_surface_residues_count),
-                crate::chain_eval::DomainCompleteness::NotApplicable,
-                None,
-            ),
-            biology: derive_test_biology_class(chain),
-            preserved_leading_sp: None,
-            one_d_ctx: OneDDiagnosticsContext::default(),
+            structural_regime,
+            biology,
+            host_compatibility,
+            positive_gravy_outcome,
+            one_d_ctx,
             post_sp_cys_count: chain.cys_count,
             raw_membrane_n_term_topology:
                 pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
@@ -1989,37 +2070,47 @@ impl<'a> TestDiagFixtureSpec<'a> {
                     crate::crop_3d::resolve_intent_crop_decision(crop, self.intent, None, None)
                 })
         });
+        let policy =
+            crate::AuditPolicyContext::new(self.intent, self.host, self.include_rescue, false);
+        let structural_regime = self.structural_regime.unwrap_or_else(|| {
+            crate::chain_eval::Structural3dRegime::resolve(
+                self.chain.surface_audit.is_some(),
+                self.chain
+                    .surface_audit
+                    .as_ref()
+                    .map_or(0, |s| s.folded_surface_residues_count),
+                self.domain_completeness,
+                None,
+            )
+        });
+        let biology = self
+            .biology
+            .unwrap_or_else(|| derive_test_biology_class(self.chain));
+        let (host_compatibility, positive_gravy_outcome) =
+            evaluate_test_host_and_gravy_outcomes(&TestHostGravyEvalSpec {
+                chain: self.chain,
+                policy,
+                biology,
+                structural_regime,
+                slice_kind: self.slice_kind,
+                one_d_ctx: self.one_d_ctx,
+                nglyc_sites: &self.nglyc_sites,
+            });
         emit_slice_diagnostics(&AuditedSlice {
             chain: self.chain,
             slice_kind: self.slice_kind,
             vault_depth: VaultDepthClass::classify_name(self.vault_name).unwrap_or_default(),
             chain_kind: self.chain_kind,
-            policy: crate::AuditPolicyContext::new(
-                self.intent,
-                self.host,
-                self.include_rescue,
-                false,
-            ),
+            policy,
             stoichiometry: self.stoichiometry,
             opt_out_collapse_mask: self.opt_out_collapse_mask,
             sp_cys_adjustment: &SpCleavedCysAdjustment::None,
             suite: self.suite,
             has_explicit_parent: self.has_explicit_parent,
-            structural_regime: self.structural_regime.unwrap_or_else(|| {
-                crate::chain_eval::Structural3dRegime::resolve(
-                    self.chain.surface_audit.is_some(),
-                    self.chain
-                        .surface_audit
-                        .as_ref()
-                        .map_or(0, |s| s.folded_surface_residues_count),
-                    self.domain_completeness,
-                    None,
-                )
-            }),
-            biology: self
-                .biology
-                .unwrap_or_else(|| derive_test_biology_class(self.chain)),
-            preserved_leading_sp: None,
+            structural_regime,
+            biology,
+            host_compatibility,
+            positive_gravy_outcome,
             one_d_ctx: self.one_d_ctx,
             post_sp_cys_count: self.post_sp_cys_count.unwrap_or(self.chain.cys_count),
             raw_membrane_n_term_topology: self.raw_membrane_n_term_topology,

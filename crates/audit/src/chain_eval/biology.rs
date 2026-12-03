@@ -938,12 +938,12 @@ const _: () = assert!(core::mem::size_of::<Option<EukaryoticInProkaryoticReason>
 
 /// Cohesive stack-`Copy` inputs to [`HostCompatibilityOutcome::evaluate`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HostCompatibilityEvalInput {
-    pub(crate) canonical_leader: Option<pvault_core::biophysics::ExpressionLeaderKind>,
-    pub(crate) sp_span: Option<ConstructSpan1>,
-    pub(crate) policy: crate::dto::AuditPolicyContext,
-    pub(crate) authoritative_kingdom: TaxonomicKingdom,
-    pub(crate) mature_nglyc_count: u8,
+struct HostCompatibilityEvalInput {
+    canonical_leader: Option<pvault_core::biophysics::ExpressionLeaderKind>,
+    sp_span: Option<ConstructSpan1>,
+    policy: crate::dto::AuditPolicyContext,
+    authoritative_kingdom: TaxonomicKingdom,
+    mature_nglyc_count: u8,
 }
 
 /// Cohesive stack-`Copy` spans used to anchor `HOST_EXPRESSION_INCOMPATIBILITY` diagnostics.
@@ -965,19 +965,68 @@ pub(crate) struct PreservedLeadingSp {
 const _: () = assert!(core::mem::size_of::<PreservedLeadingSp>() <= 6);
 const _: () = assert!(core::mem::size_of::<Option<PreservedLeadingSp>>() <= 6);
 
-/// Cohesive borrowed host-biology context passed into signal-peptide diagnostics.
-#[derive(Copy, Clone, Debug, Default)]
-pub(crate) struct HostBiologySpContext<'a> {
+/// Cohesive borrowed slice input for Stage-1 pre-evaluation of [`EvaluatedHostCompatibility`]
+/// inside `chain_eval/` (`INV-AUDIT-WRITEONLY-SINK-1`, `INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+#[derive(Copy, Clone)]
+pub(crate) struct HostCompatibilitySliceInput<'a> {
+    pub(crate) policy: crate::dto::AuditPolicyContext,
+    pub(crate) signal_peptide_order: crate::terminal_arch::SignalPeptideOrderStatus,
+    pub(crate) chain_canonical_leader: Option<pvault_core::biophysics::ExpressionLeaderKind>,
+    pub(crate) preserved_leading_sp: Option<PreservedLeadingSp>,
     pub(crate) authoritative_kingdom: TaxonomicKingdom,
     pub(crate) nglyc_sites: &'a [super::motifs::ClassifiedNglycSite],
-    pub(crate) sp_posterior: Option<&'a pvault_core::biophysics::NTermSpVsTm1Posterior>,
-    pub(crate) preserved_leading_sp: Option<PreservedLeadingSp>,
+}
+
+/// Pre-evaluated host-expression compatibility outcome + anchor spans passed into pure
+/// Stage-4 rendering (`INV-AUDIT-WRITEONLY-SINK-1`, `INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EvaluatedHostCompatibility {
+    pub(crate) outcome: HostCompatibilityOutcome,
+    pub(crate) spans: HostCompatibilityEmitSpans,
+}
+
+const _: () = assert!(core::mem::size_of::<EvaluatedHostCompatibility>() <= 16);
+
+impl EvaluatedHostCompatibility {
+    /// Pre-evaluates [`HostCompatibilityOutcome`] and diagnostic anchor spans for an audited slice.
+    #[must_use]
+    pub(crate) fn evaluate_for_slice(input: HostCompatibilitySliceInput<'_>) -> Self {
+        use crate::terminal_arch::SignalPeptideOrderStatus;
+
+        let (sp_span, canonical_leader) = match input.signal_peptide_order {
+            SignalPeptideOrderStatus::NativeLeading { span }
+            | SignalPeptideOrderStatus::MisorderedBehindTag { sp_span: span, .. } => {
+                (Some(span), input.chain_canonical_leader)
+            }
+            SignalPeptideOrderStatus::Absent => (
+                input.preserved_leading_sp.map(|p| p.span),
+                input.preserved_leading_sp.and_then(|p| p.canonical_leader),
+            ),
+        };
+        let (mature_nglyc_count, first_nglyc_span) =
+            count_confident_mature_nglyc(input.nglyc_sites);
+        let outcome = HostCompatibilityOutcome::evaluate(HostCompatibilityEvalInput {
+            canonical_leader,
+            sp_span,
+            policy: input.policy,
+            authoritative_kingdom: input.authoritative_kingdom,
+            mature_nglyc_count,
+        });
+        Self {
+            outcome,
+            spans: HostCompatibilityEmitSpans {
+                sp_span,
+                first_nglyc_span,
+            },
+        }
+    }
 }
 
 /// Closed classification of host-expression compatibility for a construct chain (`P1-1` &
 /// `AUDIT-KI-02`, `INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum HostCompatibilityOutcome {
+    #[default]
     Compatible,
     CanonicalLeaderHostMismatch {
         leader_kind: pvault_core::biophysics::ExpressionLeaderKind,
@@ -998,7 +1047,7 @@ impl HostCompatibilityOutcome {
     /// eukaryotic-in-*E. coli* compatibility (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
     #[inline]
     #[must_use]
-    pub(crate) const fn evaluate(input: HostCompatibilityEvalInput) -> Self {
+    const fn evaluate(input: HostCompatibilityEvalInput) -> Self {
         use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
 
         if matches!(input.policy.intent, ConstructCompartmentIntent::Cytosolic)
@@ -1225,5 +1274,112 @@ mod tests {
                 "{vesicle} must disqualify peripheral inner-leaflet cytosolic"
             );
         }
+    }
+
+    #[test]
+    fn evaluated_host_compatibility_covers_sp_order_preserved_sp_and_cytosolic_abstention() {
+        use crate::dto::AuditPolicyContext;
+        use crate::terminal_arch::SignalPeptideOrderStatus;
+        use pvault_core::biophysics::{
+            ConstructCompartmentIntent, ExpressionHost, ExpressionLeaderKind,
+        };
+
+        let sp = ConstructSpan1::from_raw_1based(1, 20).expect("sp");
+        let tag = ConstructSpan1::from_raw_1based(1, 7).expect("tag");
+        let mis_sp = ConstructSpan1::from_raw_1based(8, 25).expect("mis_sp");
+        let ng1 = ConstructSpan1::from_raw_1based(60, 63).expect("ng1");
+        let ng2 = ConstructSpan1::from_raw_1based(90, 93).expect("ng2");
+        let nglyc = [
+            super::super::motifs::ClassifiedNglycSite::high_occupancy_lumenal(ng1),
+            super::super::motifs::ClassifiedNglycSite::high_occupancy_lumenal(ng2),
+        ];
+        let secreted_ecoli = AuditPolicyContext::new(
+            ConstructCompartmentIntent::Secreted,
+            ExpressionHost::EColi,
+            false,
+            false,
+        );
+        let cytosolic_ecoli = AuditPolicyContext::new(
+            ConstructCompartmentIntent::Cytosolic,
+            ExpressionHost::EColi,
+            false,
+            false,
+        );
+
+        // 1. Native leading eukaryotic SP + 2 mature N-glyc sites in E. coli -> combined reason.
+        let native = EvaluatedHostCompatibility::evaluate_for_slice(HostCompatibilitySliceInput {
+            policy: secreted_ecoli,
+            signal_peptide_order: SignalPeptideOrderStatus::NativeLeading { span: sp },
+            chain_canonical_leader: None,
+            preserved_leading_sp: None,
+            authoritative_kingdom: TaxonomicKingdom::Metazoa,
+            nglyc_sites: &nglyc,
+        });
+        assert_eq!(
+            native.outcome,
+            HostCompatibilityOutcome::EukaryoticSecretedBiologicInProkaryoticHost {
+                kingdom: TaxonomicKingdom::Metazoa,
+                reason: EukaryoticInProkaryoticReason::NativeSignalPeptideAndObligateNGlycosylation,
+                mature_nglyc_count: 2,
+            }
+        );
+        assert_eq!(native.spans.sp_span, Some(sp));
+        assert_eq!(native.spans.first_nglyc_span, Some(ng1));
+
+        // 2. Misordered behind tag with canonical yeast leader -> CanonicalLeaderHostMismatch.
+        let mis = EvaluatedHostCompatibility::evaluate_for_slice(HostCompatibilitySliceInput {
+            policy: secreted_ecoli,
+            signal_peptide_order: SignalPeptideOrderStatus::MisorderedBehindTag {
+                leading_tag_span: tag,
+                sp_span: mis_sp,
+            },
+            chain_canonical_leader: Some(ExpressionLeaderKind::YeastMfAlphaPrepro),
+            preserved_leading_sp: None,
+            authoritative_kingdom: TaxonomicKingdom::Fungi,
+            nglyc_sites: &[],
+        });
+        assert_eq!(
+            mis.outcome,
+            HostCompatibilityOutcome::CanonicalLeaderHostMismatch {
+                leader_kind: ExpressionLeaderKind::YeastMfAlphaPrepro,
+                expected_host: ExpressionHost::Yeast,
+                requested_host: ExpressionHost::EColi,
+            }
+        );
+        assert_eq!(mis.spans.sp_span, Some(mis_sp));
+
+        // 3. Absent on cropped slice with PreservedLeadingSp retains native SP incompatibility.
+        let preserved =
+            EvaluatedHostCompatibility::evaluate_for_slice(HostCompatibilitySliceInput {
+                policy: secreted_ecoli,
+                signal_peptide_order: SignalPeptideOrderStatus::Absent,
+                chain_canonical_leader: None,
+                preserved_leading_sp: Some(PreservedLeadingSp {
+                    span: sp,
+                    canonical_leader: None,
+                }),
+                authoritative_kingdom: TaxonomicKingdom::Metazoa,
+                nglyc_sites: &[],
+            });
+        assert_eq!(
+            preserved.outcome,
+            HostCompatibilityOutcome::EukaryoticSecretedBiologicInProkaryoticHost {
+                kingdom: TaxonomicKingdom::Metazoa,
+                reason: EukaryoticInProkaryoticReason::NativeSignalPeptideOnly,
+                mature_nglyc_count: 0,
+            }
+        );
+        assert_eq!(preserved.spans.sp_span, Some(sp));
+
+        // 4. Cytosolic intent always abstains to Compatible.
+        let cyto = EvaluatedHostCompatibility::evaluate_for_slice(HostCompatibilitySliceInput {
+            policy: cytosolic_ecoli,
+            signal_peptide_order: SignalPeptideOrderStatus::NativeLeading { span: sp },
+            chain_canonical_leader: Some(ExpressionLeaderKind::YeastMfAlphaPrepro),
+            preserved_leading_sp: None,
+            authoritative_kingdom: TaxonomicKingdom::Metazoa,
+            nglyc_sites: &nglyc,
+        });
+        assert_eq!(cyto.outcome, HostCompatibilityOutcome::Compatible);
     }
 }
