@@ -4,8 +4,8 @@
 use super::input_and_suite::EXPLICIT_PARENT_MISMATCH_REMEDIATION;
 use super::sink::DiagnosticSink;
 use super::{
-    AuditIssueCode, AuditPassCode, AuditSkippedCode, AuditedSlice, format_capped_preview,
-    format_capped_preview_with_total,
+    AuditIssueCode, AuditPassCode, AuditSkippedCode, AuditedSlice, PreviewOverflow,
+    format_capped_preview, format_capped_preview_with_policy,
 };
 use crate::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, ComplexOptOutCollapseMask, DeepCladeEvidence,
@@ -249,9 +249,14 @@ fn format_free_cys_preview(
     if exposed_free_cys.is_empty() {
         return String::new();
     }
-    let preview = format_capped_preview_with_total(exposed_free_cys, total_free, 4, |buf, c| {
-        let _ = write!(buf, "Cys{}", c.residue_1based);
-    });
+    let preview = format_capped_preview_with_policy(
+        exposed_free_cys,
+        4,
+        PreviewOverflow::FromTotal(total_free),
+        |buf, c| {
+            let _ = write!(buf, "Cys{}", c.residue_1based);
+        },
+    );
     format!(" [{preview}]")
 }
 
@@ -274,10 +279,10 @@ fn append_disulfide_in_cytosolic_diagnostic(
         "reducing eukaryotic cytoplasm (GSH/GSSG redox buffer)"
     };
     let message = if structural_ss > 0 {
-        let pairs_preview = format_capped_preview_with_total(
+        let pairs_preview = format_capped_preview_with_policy(
             structural_pairs,
-            structural_ss,
             structural_pairs.len(),
+            PreviewOverflow::FromTotal(structural_ss),
             |buf, p| {
                 let _ = write!(
                     buf,
@@ -442,7 +447,7 @@ fn append_unmodeled_odd_cys_secreted_diagnostic(
 }
 
 fn format_cys_list_prefix(positions: &[ConstructPos1]) -> String {
-    format_capped_preview_with_total(positions, positions.len().min(4), 4, |buf, p| {
+    format_capped_preview_with_policy(positions, 4, PreviewOverflow::OmitSuffix, |buf, p| {
         let _ = write!(buf, "Cys{p}");
     })
 }
@@ -552,10 +557,10 @@ fn format_mixed_exposed_cys_copy(
     let non_protected_count = counts
         .exposed_free_total
         .saturating_sub(protected_positions.len());
-    let non_protected_preview = format_capped_preview_with_total(
+    let non_protected_preview = format_capped_preview_with_policy(
         non_protected_visible,
-        non_protected_visible.len().min(4),
         4,
+        PreviewOverflow::OmitSuffix,
         |buf, c| {
             let _ = write!(buf, "Cys{}", c.residue_1based);
         },
@@ -1958,5 +1963,131 @@ pub(crate) fn emit_complex_opt_out_skipped_diagnostics(
                 "All {non_dup_count} unique chains: cytosolic Arg/N-end rule check skipped under Secreted intent."
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::biophysics::ConstructPreFlightStatus;
+
+    fn mk_cys(pos: u16) -> pvault_3d::ExposedFreeCysDto {
+        pvault_3d::ExposedFreeCysDto {
+            residue_1based: ConstructPos1::new(pos).expect("pos"),
+            hse_up: 3,
+            coord_8a: 5,
+        }
+    }
+
+    fn mk_ss(i: u16, j: u16) -> pvault_3d::DisulfideCysPairDto {
+        pvault_3d::DisulfideCysPairDto {
+            res_i_1based: ConstructPos1::new(i).expect("i"),
+            res_j_1based: ConstructPos1::new(j).expect("j"),
+            cb_distance_a: 3.85,
+            ca_distance_a: 5.4,
+        }
+    }
+
+    #[test]
+    fn free_cys_preview_and_list_prefix_never_fabricate_or_drop_overflow() {
+        let one = [mk_cys(42)];
+        assert_eq!(format_free_cys_preview(&one, 1), " [Cys42]");
+
+        let six = [
+            mk_cys(1),
+            mk_cys(2),
+            mk_cys(3),
+            mk_cys(4),
+            mk_cys(5),
+            mk_cys(6),
+        ];
+        assert_eq!(
+            format_free_cys_preview(&six, 6),
+            " [Cys1, Cys2, Cys3, Cys4 (+2 more)]"
+        );
+        assert_eq!(
+            format_free_cys_preview(&six[..4], 10),
+            " [Cys1, Cys2, Cys3, Cys4 (+6 more)]"
+        );
+
+        let hinge = [
+            ConstructPos1::new(226).expect("p"),
+            ConstructPos1::new(229).expect("p"),
+        ];
+        assert_eq!(format_cys_list_prefix(&hinge), "Cys226, Cys229");
+        assert_eq!(format_cys_list_prefix(&hinge[..1]), "Cys226");
+
+        let chain = ChainViabilityDto::new_stub(
+            1,
+            None,
+            "DISULFIDE_TRUNC".to_owned(),
+            120,
+            ConstructPreFlightStatus::Warning,
+        );
+        let pairs = [mk_ss(10, 20), mk_ss(30, 40)];
+        let mut sink = DiagnosticSink::new();
+        append_disulfide_in_cytosolic_diagnostic(
+            &chain,
+            EffectiveExpressionHost::EColi,
+            ChainBiologyClass::default(),
+            &pairs,
+            (5, 0),
+            &mut sink,
+        );
+        let (issues, _) = crate::diagnostics::partition_check_emissions(sink.into_emissions());
+        assert_eq!(issues.len(), 1);
+        assert!(
+            issues[0]
+                .message
+                .contains("(Cys10-Cys20 (3.85 Å), Cys30-Cys40 (3.85 Å) (+3 more))"),
+            "unexpected message: {}",
+            issues[0].message
+        );
+
+        let mut sink_unshown = DiagnosticSink::new();
+        append_disulfide_in_cytosolic_diagnostic(
+            &chain,
+            EffectiveExpressionHost::EColi,
+            ChainBiologyClass::default(),
+            &[],
+            (3, 0),
+            &mut sink_unshown,
+        );
+        let (issues_unshown, _) =
+            crate::diagnostics::partition_check_emissions(sink_unshown.into_emissions());
+        assert!(
+            issues_unshown[0].message.contains("(+3 more)"),
+            "unexpected unshown message: {}",
+            issues_unshown[0].message
+        );
+
+        let non_prot = [mk_cys(50)];
+        let non_prot_refs: Vec<&pvault_3d::ExposedFreeCysDto> = non_prot.iter().collect();
+        let protected = [ProtectedMonomericSecretedCys {
+            pos: hinge[0],
+            reason: MonomericSecretedCysGuardReason::IgGCoreHingeSingleCopy,
+        }];
+        let (_, msg, rem) = format_mixed_exposed_cys_copy(
+            &protected,
+            &hinge,
+            &non_prot_refs,
+            &ExposedCysCopyCtx {
+                counts: SurfaceCysCounts {
+                    exposed_free_total: 3,
+                    disulfide_pairs_total: 2,
+                    metal_coordinated_cys: 0,
+                    buried_free: 0,
+                    interchain_disulfide_cys: 0,
+                },
+                preview_clause: " [Cys50, Cys226, Cys229]",
+                stats_tail: "2 disulfide pair(s), 0 buried free Cys",
+                template_scope: "on 3D template",
+                intent: ConstructCompartmentIntent::Secreted,
+            },
+        );
+        assert!(msg.contains("[Cys226, Cys229]"), "unexpected msg: {msg}");
+        assert!(!msg.contains("(+"), "spurious overflow in msg: {msg}");
+        assert!(rem.contains("(Cys50)"), "unexpected rem: {rem}");
+        assert!(!rem.contains("(+"), "spurious overflow in rem: {rem}");
     }
 }

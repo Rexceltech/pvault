@@ -51,21 +51,43 @@ use surface_and_evolution::{
     append_chain_evolutionary_diagnostics, append_chain_surface_and_cys_diagnostics,
 };
 
-/// Formats up to `cap` items from `items` separated by `", "` directly into a single `String`
-/// without intermediate `Vec<String>` allocations, appending `" (+M more)"` when
-/// `total_count > shown` (`M = total_count - shown`).
+/// Closed overflow-suffix policy for [`format_capped_preview_with_policy`], eliminating
+/// adjacent interchangeable `usize` parameters (`cap` vs `total_count`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewOverflow {
+    /// Append `" (+M more)"` whenever `items.len() > shown`.
+    FromSliceLen,
+    /// Append `" (+M more)"` whenever `total_count > shown` (for truncated DTO slices where the
+    /// authoritative total exceeds `items.len()`).
+    FromTotal(usize),
+    /// Render up to `max_shown` items with no `(+M more)` suffix (caller owns overflow prose).
+    OmitSuffix,
+}
+
+/// Formats up to `max_shown` items from `items` separated by `", "` directly into a single
+/// `String` without intermediate `Vec<String>` allocations, applying [`PreviewOverflow`] to
+/// decide whether a `" (+M more)"` tail is appended.
 #[must_use]
-pub(crate) fn format_capped_preview_with_total<T>(
+pub(crate) fn format_capped_preview_with_policy<T>(
     items: &[T],
-    cap: usize,
-    total_count: usize,
+    max_shown: usize,
+    overflow: PreviewOverflow,
     mut write_item: impl FnMut(&mut String, &T),
 ) -> String {
     use std::fmt::Write as _;
 
-    let shown = items.len().min(cap);
+    let shown = items.len().min(max_shown);
+    let total_count = match overflow {
+        PreviewOverflow::FromSliceLen => items.len(),
+        PreviewOverflow::FromTotal(total) => total,
+        PreviewOverflow::OmitSuffix => shown,
+    };
     if shown == 0 {
-        return String::new();
+        return if total_count > 0 {
+            format!("+{total_count} more")
+        } else {
+            String::new()
+        };
     }
     let mut out = String::with_capacity(shown * 10 + 16);
     for (idx, item) in items.iter().take(shown).enumerate() {
@@ -80,15 +102,16 @@ pub(crate) fn format_capped_preview_with_total<T>(
     out
 }
 
-/// Convenience wrapper around [`format_capped_preview_with_total`] when `total_count == items.len()`.
+/// Convenience wrapper around [`format_capped_preview_with_policy`] using
+/// [`PreviewOverflow::FromSliceLen`].
 #[inline]
 #[must_use]
 pub(crate) fn format_capped_preview<T>(
     items: &[T],
-    cap: usize,
+    max_shown: usize,
     write_item: impl FnMut(&mut String, &T),
 ) -> String {
-    format_capped_preview_with_total(items, cap, items.len(), write_item)
+    format_capped_preview_with_policy(items, max_shown, PreviewOverflow::FromSliceLen, write_item)
 }
 
 /// Single cohesive read-only consumer view borrowing slice-scoped metrics and frozen Stage 1/2/3
@@ -464,6 +487,44 @@ mod tier1_post_crop_scope_tests {
                 let _ = write!(b, "#{x}");
             }),
             "#1, #2, #3, #4 (+2 more)"
+        );
+        assert_eq!(
+            format_capped_preview_with_policy(
+                &[42u32],
+                4,
+                PreviewOverflow::FromTotal(1),
+                |b, x| {
+                    let _ = write!(b, "#{x}");
+                },
+            ),
+            "#42"
+        );
+        assert_eq!(
+            format_capped_preview_with_policy(&exact, 4, PreviewOverflow::FromTotal(10), |b, x| {
+                let _ = write!(b, "#{x}");
+            },),
+            "#1, #2, #3, #4 (+6 more)"
+        );
+        assert_eq!(
+            format_capped_preview_with_policy(&empty, 0, PreviewOverflow::FromTotal(3), |_, _| {},),
+            "+3 more"
+        );
+        assert_eq!(
+            format_capped_preview_with_policy(
+                &[1u32, 2],
+                4,
+                PreviewOverflow::OmitSuffix,
+                |b, x| {
+                    let _ = write!(b, "#{x}");
+                },
+            ),
+            "#1, #2"
+        );
+        assert_eq!(
+            format_capped_preview_with_policy(&over, 4, PreviewOverflow::OmitSuffix, |b, x| {
+                let _ = write!(b, "#{x}");
+            }),
+            "#1, #2, #3, #4"
         );
     }
 
