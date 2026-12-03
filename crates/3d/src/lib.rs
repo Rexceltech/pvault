@@ -3,6 +3,7 @@
 
 pub mod conf_delta;
 pub mod constellation;
+pub mod domak;
 pub mod dssp;
 pub mod export;
 pub mod hse;
@@ -35,6 +36,9 @@ pub use crate::constellation::{
     MAX_RANKED_CONSTELLATION_TOP_K, ResidueAtomAnchor,
 };
 
+pub use crate::domak::{
+    Domak3dInput, DomakDsspProvider, DomakTemplateCompleteness, segment_domains_domak_3d,
+};
 pub use crate::dssp::{
     DsspAssignment, compute_dssp_secondary_structure, compute_dssp_secondary_structure_with_gaps,
 };
@@ -45,10 +49,11 @@ pub use crate::hse::{
     ClusterOrganicSupport, CompactShellFlags, CysRedoxState,
     DISULFIDE_SG_CONVERGENT_FALLBACK_MAX_A, DisulfideCandidateGeom, DisulfideCysPairDto,
     DisulfideEvidenceKind, DsspResidueContext, EXTREME_SAP_8A_WARNING_THRESHOLD, ExposedFreeCysDto,
-    HoloCofactorMetalMaskInput, HoloCofactorMetalMasks, HotspotQuadrant, HotspotQuadrantCounts,
-    HotspotResidueDto, HseCoordinateMode, HseSapInput, InterchainDisulfideChainInput,
-    MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA, MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS,
-    MAX_REPORTED_PROSS_MUTATIONS, MAX_REPORTED_SERP_PATCHES, MetalClass, MetalCoordinationVerdict,
+    GlobularFoldAuthority, HoloCofactorMetalMaskInput, HoloCofactorMetalMasks, HotspotQuadrant,
+    HotspotQuadrantCounts, HotspotResidueDto, HseCoordinateMode, HseSapInput,
+    InterchainDisulfideChainInput, MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA,
+    MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS, MAX_REPORTED_PROSS_MUTATIONS,
+    MAX_REPORTED_SERP_PATCHES, MIN_FOLDED_CORE_AA, MetalClass, MetalCoordinationVerdict,
     MetalLigandClass, MetalShellGeometrySummary, PerResidue3dQuality, ProssBackboneFilter,
     ProssColloidalChargeSignPolicy, ProssGateRejectionCounts, ProssMpnnGuidance,
     ProssRescueMutationDto, ProssRescueOptions, ProssRescueOutcome, ProssRescueSource,
@@ -58,23 +63,24 @@ pub use crate::hse::{
     SurfacePatchScore, SurfaceSapProfile, WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput,
     WorkbenchSpatialProfileReport, any_atom_is_covalent_sg_disulfide,
     build_camelid_vhh_fr2_protected_mask, build_holo_cofactor_metal_masks,
-    build_site_fusion_reliability_track, compute_circular_variance,
-    compute_conserved_surface_patch_scores, compute_experimental_bfactor_z_scores,
-    compute_hse_and_circular_variance, compute_long_range_ca_contact_mask,
-    compute_outward_sidechain_unit_vector, compute_spatial_conservation_and_hse,
-    compute_spatial_conservation_hse_and_sap, compute_spatial_conservation_hse_sap_in,
-    compute_spatial_conservation_hse_sap_with_input, compute_surface_sap_profile,
-    compute_workbench_spatial_profile, conservation_dms_proxy,
+    build_site_fusion_reliability_track, classify_3d_globular_fold_authority,
+    compute_circular_variance, compute_conserved_surface_patch_scores,
+    compute_experimental_bfactor_z_scores, compute_hse_and_circular_variance,
+    compute_long_range_ca_contact_mask, compute_outward_sidechain_unit_vector,
+    compute_spatial_conservation_and_hse, compute_spatial_conservation_hse_and_sap,
+    compute_spatial_conservation_hse_sap_in, compute_spatial_conservation_hse_sap_with_input,
+    compute_surface_sap_profile, compute_workbench_spatial_profile, conservation_dms_proxy,
     count_convergent_backbone_carbonyl_donors, detect_3d_metal_and_disulfide_anchor_spans,
     detect_3d_metal_and_disulfide_anchor_spans_masked,
     detect_3d_metal_and_disulfide_anchor_spans_with_gaps, detect_serp_crystallization_patches,
     detect_serp_crystallization_patches_scored, detect_serp_crystallization_patches_with_gaps,
-    evaluate_holo_metal_coordination, find_3d_third_metal_ligand_near_hx3h,
-    find_3d_third_metal_ligand_near_hx3h_masked, find_3d_third_metal_ligand_near_hx3h_with_gaps,
-    has_3d_third_metal_ligand_near_hx3h, is_alpha_helical_i_i4_segment,
-    is_alpha_helical_i_i4_segment_with_gaps, is_helical_or_sheet_core,
-    is_helical_or_sheet_core_with_gaps, is_helical_or_sheet_core_with_residues_and_gaps,
-    is_positive_phi_glycine, is_residue_in_alpha_helix_3d, is_residue_in_alpha_helix_3d_with_gaps,
+    evaluate_holo_metal_coordination, evaluate_subset_fold_authority,
+    find_3d_third_metal_ligand_near_hx3h, find_3d_third_metal_ligand_near_hx3h_masked,
+    find_3d_third_metal_ligand_near_hx3h_with_gaps, has_3d_third_metal_ligand_near_hx3h,
+    is_alpha_helical_i_i4_segment, is_alpha_helical_i_i4_segment_with_gaps,
+    is_helical_or_sheet_core, is_helical_or_sheet_core_with_gaps,
+    is_helical_or_sheet_core_with_residues_and_gaps, is_positive_phi_glycine,
+    is_residue_in_alpha_helix_3d, is_residue_in_alpha_helix_3d_with_gaps,
     is_trevino_forbidden_mutation, mark_conserved_surface_patch_protected_priors,
     mark_interchain_3d_disulfide_pair, mark_interchain_3d_interface_pair, max_pairwise_cb_dist_sq,
     min_cross_knuckle_cb_dist_sq, overlay_conserved_surface_patch_onto_reliability,

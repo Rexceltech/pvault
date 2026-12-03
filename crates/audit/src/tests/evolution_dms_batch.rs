@@ -43,9 +43,7 @@ use crate::diagnostics::{
     CheckEmission, DiagnosticSink, emit_complex_opt_out_skipped_diagnostics,
     partition_check_emissions,
 };
-use crate::domak_3d::{
-    Domak3dInput, detect_interior_dssp_sse_deletion, evaluate_construct_template_completeness,
-};
+use crate::domak_3d::evaluate_construct_template_completeness;
 use crate::dto::{
     AuditIssueSeverity, AuditPolicyContext, AuditTargetKind, ConstructColumnViolationDto,
     ConstructDefectKind, DomainAttributionDto, EpistasisResolutionInput, PdbSubunitMappingDto,
@@ -62,6 +60,9 @@ use crate::tests::fixtures::{
 };
 use crate::variants::{VariantProtectedCys, VariantSynthesisContext, synthesize_variant_panel};
 use crate::{AuditSvc, ConstructAuditDefaults, ConstructAuditQuery, VaultAuditExt};
+use pvault_3d::domak::{
+    Domak3dInput, DomakTemplateCompleteness, detect_interior_dssp_sse_deletion,
+};
 use pvault_3d::mpnn::{
     MAX_MPNN_RESIDUES, MPNN_VOCAB_SIZE, MpnnConfig, MpnnModelKind,
     format::canonical_tensor_lengths, serialize_mpnn_weights,
@@ -2127,7 +2128,7 @@ fn pr5_internal_buried_ss_core_deletion_triggers_truncated_fold_while_intact_pas
     }
     assert!(matches!(
         run(&del_map, &del_seq),
-        Some(DomainCompleteness::InteriorSseDeletion { .. })
+        Some(DomakTemplateCompleteness::InteriorSseDeletion { .. })
     ));
 
     let divergent_map: Vec<_> = (0..n)

@@ -40,7 +40,6 @@ mod tests;
 pub use coherence::{CoherenceViolation, CoherenceViolationKind, check_report_coherence};
 pub use diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 pub use dna::{ChainDnaReportDto, ConstructDnaReportDto};
-pub use domak_3d::{Domak3dInput, segment_domains_domak_3d};
 pub use dto::{
     AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditTargetKind,
     ChainPassedChecksDto, ChainResolvedCodesDto, ChainSurfaceAuditDto, ChainViabilityDto,

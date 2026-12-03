@@ -177,11 +177,12 @@ pub fn resolve_aligned_ca_coords_from_p3d(
     None
 }
 
-/// Cached per-template 3D disorder & tertiary-contact vectors lazily computed once per
-/// [`PrecomputedCluster3d`] instance (`INV-LANE2-1`).
+/// Cached per-template 3D disorder, tertiary-contact, and globular fold authority metrics lazily
+/// computed once per [`PrecomputedCluster3d`] instance (`INV-LANE2-1`).
 pub struct Precomputed3dDisorderContacts {
     pub exp_z: Option<Vec<f32>>,
     pub lr_atom_mask: Vec<bool>,
+    pub fold_authority: pvault_3d::GlobularFoldAuthority,
 }
 
 pub struct PrecomputedCluster3d {
@@ -248,9 +249,16 @@ impl PrecomputedCluster3d {
                 12,
                 8.0,
             );
+            let fold_authority = pvault_3d::classify_3d_globular_fold_authority(
+                &self.atoms0,
+                quality,
+                exp_z.as_deref(),
+                &lr_atom_mask,
+            );
             Precomputed3dDisorderContacts {
                 exp_z,
                 lr_atom_mask,
+                fold_authority,
             }
         })
     }

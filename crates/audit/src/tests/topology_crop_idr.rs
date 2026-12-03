@@ -29,7 +29,6 @@ use crate::crop_3d::{
 };
 use crate::diagnostics::complex_buffer::emit_multimer_buffer_and_colysis_diagnostics;
 use crate::diagnostics::{CheckEmission, DiagnosticSink, dedup_post_crop_against_raw};
-use crate::domak_3d::{Domak3dInput, segment_domains_domak_3d};
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance,
     DiagnosticActionKind,
@@ -46,6 +45,7 @@ use crate::surface_and_rescue::{
     SpineCoreBuildSpec, build_single_sequence_clade_and_hoisted,
     filter_pross_proposals_colloidal_safe, filter_serp_patches_colloidal_safe,
 };
+use pvault_3d::domak::{Domak3dInput, segment_domains_domak_3d};
 use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto, ProssRescueMutationDto, SerpPatchDto};
 use pvault_core::biophysics::ExpressionHost;

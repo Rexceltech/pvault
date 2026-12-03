@@ -86,9 +86,7 @@ fn is_positive_phi_glycine_canonical(
     }
     let prev = &atoms[idx - 1];
     let curr = &atoms[idx];
-    if !has_peptide_bond_continuity(prev, curr)
-        || !is_finite_xyz(curr.ca)
-        || !is_finite_xyz(curr.c)
+    if !has_peptide_bond_continuity(prev, curr) || !is_finite_xyz(curr.ca) || !is_finite_xyz(curr.c)
     {
         return false;
     }

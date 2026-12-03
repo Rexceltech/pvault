@@ -2,7 +2,7 @@
 //! (`INV-WAVE4-APO-METAL-CYS-MASK-2`).
 //!
 //! Corroborates or refutes 1D multi-knuckle `{Cys, His}` structural metal motifs
-//! (`Mononuclear4Symmetric`, `Mononuclear4Asymmetric3Plus1` NifQ, `Binuclear8` PHD hexad, and
+//! (`Mononuclear4Symmetric`, `Mononuclear4Asymmetric3Plus1` `NifQ`, `Binuclear8` `PHD` hexad, and
 //! default-knuckle fallback) directly in 3D $C_\beta$ coordinates with fail-closed bounds checking
 //! and per-atom/per-pair finiteness validation.
 

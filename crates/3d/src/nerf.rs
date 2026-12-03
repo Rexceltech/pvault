@@ -63,7 +63,8 @@ pub fn has_peptide_bond_continuity(
     prev: &BackboneResidueAtoms,
     next: &BackboneResidueAtoms,
 ) -> bool {
-    crate::math::dist_sq_finite(prev.c, next.n).is_some_and(|sq| sq <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX)
+    crate::math::dist_sq_finite(prev.c, next.n)
+        .is_some_and(|sq| sq <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX)
 }
 
 /// Returns `true` iff `right_idx` is a valid interior index (`0 < right_idx < atoms.len()`), is
@@ -1421,14 +1422,11 @@ impl AnchoredTorsionFrame {
         let hinge_start = n / 3;
         let hinge_end = (n * 2) / 3;
         let span = (hinge_end.saturating_sub(hinge_start)).max(1) as f32;
-        for (i, t) in frame_1
-            .torsions
+        for (rel, t) in frame_1.torsions[hinge_start..hinge_end]
             .iter_mut()
             .enumerate()
-            .take(hinge_end)
-            .skip(hinge_start)
         {
-            let phase = ((i - hinge_start) as f32) / span;
+            let phase = (rel as f32) / span;
             let delta_rad = (phase * PI).sin() * (8.5 * PI / 180.0);
             let phi_1 = t.phi.to_radians() + delta_rad;
             let psi_1 = t.psi.to_radians() - delta_rad * 0.75;

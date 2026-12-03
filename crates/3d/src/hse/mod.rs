@@ -16,6 +16,7 @@ mod cys_metal;
 mod cys_metal_solver;
 mod dto;
 mod exposure;
+mod fold_authority;
 mod holo_metal;
 mod interchain_disulfide;
 mod rescue;
@@ -77,6 +78,10 @@ pub use self::exposure::{
     is_helical_or_sheet_core, is_helical_or_sheet_core_with_gaps,
     is_helical_or_sheet_core_with_residues_and_gaps, is_residue_in_alpha_helix_3d,
     is_residue_in_alpha_helix_3d_with_gaps,
+};
+pub use self::fold_authority::{
+    GlobularFoldAuthority, MIN_FOLDED_CORE_AA, classify_3d_globular_fold_authority,
+    evaluate_subset_fold_authority,
 };
 pub use self::holo_metal::{
     HoloCofactorMetalMaskInput, HoloCofactorMetalMasks, MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA,

@@ -5030,7 +5030,7 @@ fn test_msa_cys_his_conservation_monotonicity_and_sg_disulfide_guard() {
 }
 
 #[test]
-fn protect_camelid_vhh_fr2_hallmark_priors_and_conserved_surface_patch_protection() {
+fn protect_camelid_vhh_fr2_hallmark_priors_requires_imgt_triad() {
     let mk_priors = |res: &[Residue]| -> Vec<pvault_3d::ResidueEvolutionaryPrior> {
         res.iter()
             .enumerate()
@@ -5064,7 +5064,10 @@ fn protect_camelid_vhh_fr2_hallmark_priors_and_conserved_surface_patch_protectio
     let mut spriors = mk_priors(&stray);
     protect_camelid_vhh_fr2_hallmark_priors(&stray, &mut spriors);
     assert!(spriors.iter().all(|p| !p.is_protected_site));
+}
 
+#[test]
+fn protect_camelid_vhh_fr2_hallmark_priors_and_conserved_surface_patch_protection() {
     // RM-156 conserved 3D surface patch protects PROSS on deep clade (Neff=50)
     let pi = core::f32::consts::PI;
     let seq = parse_res("LKEKQAGA");

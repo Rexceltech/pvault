@@ -1567,12 +1567,10 @@ pub(crate) fn detect_putative_lowres_conserved_disulfides(
             if sep < PUTATIVE_DISULFIDE_MIN_SEQ_SEP {
                 continue;
             }
-            let (Some(ca_sq), Some(cb_sq)) =
-                (
-                    pvault_3d::math::dist_sq_finite(a.ca, b.ca),
-                    pvault_3d::math::dist_sq_finite(a.cb, b.cb),
-                )
-            else {
+            let (Some(ca_sq), Some(cb_sq)) = (
+                pvault_3d::math::dist_sq_finite(a.ca, b.ca),
+                pvault_3d::math::dist_sq_finite(a.cb, b.cb),
+            ) else {
                 continue;
             };
             if ca_sq > PUTATIVE_DISULFIDE_CA_CUTOFF_SQ || cb_sq > PUTATIVE_DISULFIDE_CB_CUTOFF_SQ {

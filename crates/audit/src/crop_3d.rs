@@ -19,11 +19,11 @@ use super::chain_eval::outcomes::{
     CropAbstentionKind, CropAbstentionReason, CropDecision, CropReason,
 };
 use super::chain_eval::{ChainTopologyClass, PrecomputedChainSpine, TaxonomicKingdom};
-use super::domak_3d::{Domak3dInput, DsspSource, template_crop_induces_domain_truncation};
+use super::domak_3d::domak_input_from_precomputed;
 use super::linkers_orthologs::LabeledDomainSpan;
 use super::projection::AtomConstructProjection;
 use super::structural_model::{AdmittedDomainTemplate, DomainResidueMap};
-use pvault_3d::math::{dist_sq, sym3x3_eigenvalues_desc};
+use pvault_3d::math::dist_sq;
 use pvault_3d::{
     MembraneSlabClass, MembraneSlabInput, MembraneSlabResult, PerResidue3dQuality,
     detect_membrane_slab,
@@ -45,7 +45,8 @@ use pvault_query::reader::CladeConservationProfile;
 use std::borrow::Cow;
 
 const MIN_TRIM_PER_TERMINUS_AA: u16 = 15;
-const MIN_FOLDED_CORE_AA: usize = 30;
+pub(crate) use pvault_3d::GlobularFoldAuthority;
+use pvault_3d::MIN_FOLDED_CORE_AA;
 const MIN_CLAMPED_PREDICTED_SP_LEN: u16 = 15;
 const MIN_MULTIPASS_SOLUBLE_FRAGMENT_FOLDED_AA: usize = 60;
 const MAX_MULTIPASS_SOLUBLE_FRAGMENT_HYDRO_19: f32 = 1.6;
@@ -592,36 +593,6 @@ impl TerminusCropRejection {
 /// Closed 2-variant 3D globular fold authority classification (`size_of::<Option<_>>() == 1`).
 ///
 /// Gates whether per-residue local quality runs (`pLDDT >= 70` / low B-factor) may act as
-/// globular folded-domain anchors and refute 1D disorder predictions (`Lobanov et al., 2008`
-/// Flory scaling (`R_g / N^(1/3)`) + non-local tertiary contact density (`|i - j| >= 12`, `< 8.0 Å`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum GlobularFoldAuthority {
-    GlobularCompact = 1,
-    NonGlobularExtended = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<Option<GlobularFoldAuthority>>() == 1);
-
-/// Minimum non-local (`|i - j| >= 12`, `d_Ca < 8.0 Å`) tertiary contact fraction
-/// required for an extended (`R_g / N^(1/3) > 3.5 Å`) 3D structure to retain globular authority.
-const NON_GLOBULAR_MAX_LR_CONTACT_FRAC: f64 = 0.20;
-/// Strict non-local tertiary contact floor below which any >= 30-aa structure lacks a globular
-/// fold even when curved (e.g., micelle-bound helical hairpins such as `1XQ8` alpha-synuclein).
-const NON_GLOBULAR_STRICT_LR_CONTACT_FLOOR: f64 = 0.05;
-/// Lobanov et al. (2008) Flory compactness ceiling (`R_g / N^(1/3)`) separating globular proteins
-/// (`~2.2--2.8 Å`) from extended single helices and unfolded IDPs.
-const NON_GLOBULAR_FLORY_RG_RATIO_MIN: f64 = 3.5;
-/// Minimal 3D gyration principal semi-axis (`sigma_3 = sqrt(lambda_3) < 1.45 Å`) and flatness
-/// ratio (`sqrt(lambda_3 / lambda_1) < 0.14`) separating single-layer planar cross-β amyloid
-/// fibril protomers (bounded by the 4.75 Å cross-β inter-rung repeat -> `sigma_3 ~ 0.5--1.2 Å`)
-/// from genuine 3D folds including compact 2-helix antiparallel α-hairpins (ideal α-helix `C_α`
-/// cylinder radius `R_α = 2.30 Å` -> `sigma_3 >= R_α / sqrt(2) = 1.626 Å`; `Lobanov et al., 2008`,
-/// `INV-3D-FIBRIL-PLANARITY-1`).
-const NON_GLOBULAR_MIN_SEMI_AXIS_A: f64 = 1.45;
-const NON_GLOBULAR_MIN_FLATNESS_RATIO: f64 = 0.14;
-const GYRATION_DEGENERATE_LAMBDA_MAX: f64 = 1e-9;
-
 /// Borrowed primary experimental template + construct projection pair used to preserve
 /// primary cofactor-contact protection and reconciled [`GlobularFoldAuthority`] when a
 /// parallel AFDB disorder track drives `crop_3d` (`INV-3D-DUAL-TRACK-COFACTOR-PROJECTION-3`).
@@ -710,148 +681,26 @@ struct Prepared3dDisorderContext<'a> {
 }
 
 impl<'a> Prepared3dDisorderContext<'a> {
+    #[inline]
     fn build(p3d_ctx: &'a pvault_query::service::discovery::PrecomputedCluster3d) -> Self {
         let contacts = p3d_ctx.disorder_contacts();
-        let exp_z = contacts.exp_z.as_deref();
-        let lr_atom_mask = contacts.lr_atom_mask.as_slice();
-        let fold_authority = classify_3d_globular_fold_authority(
-            &p3d_ctx.atoms0,
-            p3d_ctx.quality_track(),
-            exp_z,
-            lr_atom_mask,
-        );
         Self {
-            exp_z,
-            lr_atom_mask,
-            fold_authority,
+            exp_z: contacts.exp_z.as_deref(),
+            lr_atom_mask: contacts.lr_atom_mask.as_slice(),
+            fold_authority: contacts.fold_authority,
         }
     }
 }
 
 /// Classifies the 3D tertiary packing authority (`GlobularCompact` vs. `NonGlobularExtended`)
-/// for a precomputed 3D template (`INV-D2-SERP-APPLICABILITY-5`, `INV-AUDIT-PARITY-3`).
+/// for a precomputed 3D template via its request-scoped memoized `disorder_contacts()`
+/// (`INV-D2-SERP-APPLICABILITY-5`, `INV-AUDIT-PARITY-3`).
+#[inline]
 #[must_use]
 pub(crate) fn classify_3d_fold_authority(
     p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
 ) -> GlobularFoldAuthority {
-    Prepared3dDisorderContext::build(p3d_ctx).fold_authority
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "atom counts <= 16,384 fit exactly in IEEE-754 f64 mantissa (53 bits)"
-)]
-fn evaluate_subset_fold_authority(
-    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
-    lr_atom_mask: &[bool],
-    include_atom: impl Fn(usize) -> bool,
-) -> Option<GlobularFoldAuthority> {
-    let mut sum_x = 0.0_f64;
-    let mut sum_y = 0.0_f64;
-    let mut sum_z = 0.0_f64;
-    let mut count = 0usize;
-    let mut lr_hits = 0usize;
-
-    for (idx, atom) in atoms0.iter().enumerate() {
-        if !atom.ca.iter().all(|c| c.is_finite()) || !include_atom(idx) {
-            continue;
-        }
-        sum_x += f64::from(atom.ca[0]);
-        sum_y += f64::from(atom.ca[1]);
-        sum_z += f64::from(atom.ca[2]);
-        count += 1;
-        if lr_atom_mask.get(idx).copied().unwrap_or(false) {
-            lr_hits += 1;
-        }
-    }
-    if count < MIN_FOLDED_CORE_AA {
-        return None;
-    }
-
-    let n_f = count as f64;
-    let cx = sum_x / n_f;
-    let cy = sum_y / n_f;
-    let cz = sum_z / n_f;
-    let mut g = [[0.0_f64; 3]; 3];
-    for (idx, atom) in atoms0.iter().enumerate() {
-        if !atom.ca.iter().all(|c| c.is_finite()) || !include_atom(idx) {
-            continue;
-        }
-        let dx = f64::from(atom.ca[0]) - cx;
-        let dy = f64::from(atom.ca[1]) - cy;
-        let dz = f64::from(atom.ca[2]) - cz;
-        g[0][0] += dx * dx;
-        g[0][1] += dx * dy;
-        g[0][2] += dx * dz;
-        g[1][1] += dy * dy;
-        g[1][2] += dy * dz;
-        g[2][2] += dz * dz;
-    }
-    let inv_n = 1.0 / n_f;
-    g[0][0] *= inv_n;
-    g[0][1] *= inv_n;
-    g[0][2] *= inv_n;
-    g[1][0] = g[0][1];
-    g[1][1] *= inv_n;
-    g[1][2] *= inv_n;
-    g[2][0] = g[0][2];
-    g[2][1] = g[1][2];
-    g[2][2] *= inv_n;
-
-    // INV-3D-FIBRIL-PLANARITY-1: reject single-layer planar cross-β amyloid fibril rungs and 1D
-    // extended rods BEFORE the `lr_frac >= 0.20` shortcut (planar β-arches pack in-plane at
-    // |i-j| >= 12, d_Ca < 8 Å while remaining ~4.75 Å flat along the fibril axis).
-    let Some([lambda_1, _, lambda_3]) = sym3x3_eigenvalues_desc(g) else {
-        return Some(GlobularFoldAuthority::NonGlobularExtended);
-    };
-    let lambda_1 = lambda_1.max(0.0);
-    let lambda_3 = lambda_3.max(0.0);
-    if lambda_1 <= GYRATION_DEGENERATE_LAMBDA_MAX {
-        return Some(GlobularFoldAuthority::NonGlobularExtended);
-    }
-    let sigma_3 = lambda_3.sqrt();
-    let flatness_ratio = (lambda_3 / lambda_1).sqrt();
-    if sigma_3 < NON_GLOBULAR_MIN_SEMI_AXIS_A && flatness_ratio < NON_GLOBULAR_MIN_FLATNESS_RATIO {
-        return Some(GlobularFoldAuthority::NonGlobularExtended);
-    }
-
-    let lr_frac = (lr_hits as f64) / n_f;
-    if lr_frac < NON_GLOBULAR_STRICT_LR_CONTACT_FLOOR {
-        return Some(GlobularFoldAuthority::NonGlobularExtended);
-    }
-    if lr_frac >= NON_GLOBULAR_MAX_LR_CONTACT_FRAC {
-        return Some(GlobularFoldAuthority::GlobularCompact);
-    }
-
-    let rg = (g[0][0] + g[1][1] + g[2][2]).max(0.0).sqrt();
-    let rg_flory_ratio = rg / n_f.cbrt();
-    Some(if rg_flory_ratio > NON_GLOBULAR_FLORY_RG_RATIO_MIN {
-        GlobularFoldAuthority::NonGlobularExtended
-    } else {
-        GlobularFoldAuthority::GlobularCompact
-    })
-}
-
-fn classify_3d_globular_fold_authority(
-    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
-    quality: PerResidue3dQuality<'_>,
-    exp_z: Option<&[f32]>,
-    lr_atom_mask: &[bool],
-) -> GlobularFoldAuthority {
-    let is_unannotated = matches!(quality, PerResidue3dQuality::Unannotated);
-    if !is_unannotated
-        && let Some(structured_verdict) =
-            evaluate_subset_fold_authority(atoms0, lr_atom_mask, |idx| {
-                quality.is_globular_structured_at(exp_z, idx)
-            })
-    {
-        return structured_verdict;
-    }
-    // When < 30 structured residues exist (e.g., moderate-pLDDT 50..69 extended AFDB IDPs or
-    // Unannotated NMR micelle helices), evaluate whole-chain non-local contact density and Flory
-    // compactness over all finite modeled atoms; short (< 30 aa) peptides default GlobularCompact.
-    evaluate_subset_fold_authority(atoms0, lr_atom_mask, |_| true)
-        .unwrap_or(GlobularFoldAuthority::GlobularCompact)
+    p3d_ctx.disorder_contacts().fold_authority
 }
 
 fn resolve_spine_disorder_track<'a>(
@@ -1582,12 +1431,13 @@ fn template_crop_induces_domak_truncation(
         masked_plddt.push(if keep_globular { 90u8 } else { 0u8 });
     }
     let masked_quality = PerResidue3dQuality::PredictedPlddt(&masked_plddt);
-    let domak_input = Domak3dInput::from_precomputed(p3d_ctx, proj, domak_construct_len, None)
+    let domak_input = domak_input_from_precomputed(p3d_ctx, proj, domak_construct_len, None)
         .with_quality(masked_quality);
-    template_crop_induces_domain_truncation(
+    let lazy_dssp = || p3d_ctx.dssp().states.as_slice();
+    pvault_3d::domak::template_crop_induces_domain_truncation(
         &domak_input,
         &cropped_atom_to_construct,
-        DsspSource::Cached(p3d_ctx),
+        pvault_3d::domak::DomakDsspProvider::Lazy(&lazy_dssp),
     )
 }
 
@@ -4206,7 +4056,7 @@ pub(crate) fn corroborate_tm_spans_with_3d(
 mod fold_authority_tests {
     use super::*;
     use core::f32::consts::PI;
-    use pvault_3d::compute_long_range_ca_contact_mask;
+    use pvault_3d::{classify_3d_globular_fold_authority, compute_long_range_ca_contact_mask};
 
     #[test]
     fn test_globular_fold_authority_separates_extended_helix_from_compact_fold() {
@@ -4592,14 +4442,26 @@ mod fold_authority_tests {
             "PrecomputedCluster3d::disorder_contacts() must return the memoized OnceLock reference"
         );
         assert_eq!(p3d.disorder_contacts().lr_atom_mask.len(), 80);
+        assert_eq!(
+            p3d.disorder_contacts().fold_authority,
+            GlobularFoldAuthority::GlobularCompact
+        );
 
         p3d.invalidate_derived_caches();
         p3d.atoms0.truncate(40);
+        for (i, atom) in p3d.atoms0.iter_mut().enumerate() {
+            let x = (i as f32) * 3.8;
+            atom.ca = [x, 0.0, 0.0];
+        }
         p3d.resolved_3d.chain_residues.truncate(40);
         p3d.rep_residues.truncate(40);
         p3d.resolved_3d.ensemble.state0.quality_q.truncate(40);
         assert_eq!(p3d.dssp().states.len(), 40);
         assert_eq!(p3d.disorder_contacts().lr_atom_mask.len(), 40);
+        assert_eq!(
+            p3d.disorder_contacts().fold_authority,
+            GlobularFoldAuthority::NonGlobularExtended
+        );
     }
 
     #[test]
@@ -4608,8 +4470,8 @@ mod fold_authority_tests {
         // Compact 60-aa core (atoms 0..60) plus 20-aa isolated extended tail (atoms 60..80)
         // with zero long-range contacts on the tail.
         let mut p3d = build_compact_lattice_cluster_3d(80);
-        for (idx, atom) in p3d.atoms0.iter_mut().enumerate().take(80).skip(60) {
-            atom.ca = [120.0 + ((idx - 60) as f32) * 3.8, 0.0, 0.0];
+        for (offset, atom) in p3d.atoms0[60..80].iter_mut().enumerate() {
+            atom.ca = [120.0 + (offset as f32) * 3.8, 0.0, 0.0];
         }
         let proj = AtomConstructProjection::identity(80);
         let track = DisorderTemplateTrack::single_track(&p3d, &proj);

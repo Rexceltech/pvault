@@ -41,8 +41,7 @@ use pvault_core::biophysics::{
 };
 use pvault_core::types::{
     Construct, ConstructPos1, ConstructSpan1, FrameMaskRef, PolymerGapRun, PolypeptideSlice,
-    Residue, SecondaryStructure, canonicalize_polymer_gap_runs, has_gap_run_at_slice,
-    polymer_sep_slice,
+    Residue, SecondaryStructure, canonicalize_polymer_gap_runs, polymer_sep_slice,
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use std::borrow::Cow;
