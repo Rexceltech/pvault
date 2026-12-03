@@ -1417,6 +1417,63 @@ fn bench_pvtopo_a1(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_pvs1_wire(c: &mut Criterion) {
+    use pvault_core::wire::{WireStructureCoords, decode_structure_pvs1, encode_structure_pvs1};
+
+    let n = 400usize;
+    let backbone: Vec<[[f32; 3]; 5]> = (0..n)
+        .map(|i| {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "benchmark residue index < 400 fits exactly in f32"
+            )]
+            let fi = i as f32;
+            let ang = fi * 1.745_329_3_f32;
+            let ca = [2.3 * ang.cos(), 2.3 * ang.sin(), 1.5 * fi];
+            let n_atom = [ca[0] - 0.851, ca[1] - 1.123, ca[2] - 0.427];
+            let c_atom = [ca[0] + 0.914, ca[1] + 1.082, ca[2] + 0.553];
+            let o_atom = [ca[0] + 1.452, ca[1] + 1.718, ca[2] + 1.184];
+            let cb_atom = if i % 10 == 0 {
+                ca
+            } else {
+                [ca[0] + 0.324, ca[1] - 1.241, ca[2] + 0.812]
+            };
+            [n_atom, ca, c_atom, o_atom, cb_atom]
+        })
+        .collect();
+    let ca_only: Vec<[f32; 3]> = backbone.iter().map(|a| a[1]).collect();
+    let encoded_bb =
+        encode_structure_pvs1(0, WireStructureCoords::Backbone5(&backbone)).expect("encode bb");
+    let encoded_ca =
+        encode_structure_pvs1(0, WireStructureCoords::CaOnly(&ca_only)).expect("encode ca");
+
+    let mut group = c.benchmark_group("core_wire_pvs1");
+    group.throughput(Throughput::Elements(n as u64));
+    group.bench_function("pvs1_encode_400aa_backbone5", |b| {
+        b.iter(|| {
+            black_box(
+                encode_structure_pvs1(0, WireStructureCoords::Backbone5(black_box(&backbone)))
+                    .expect("encode"),
+            )
+        });
+    });
+    group.bench_function("pvs1_decode_400aa_backbone5", |b| {
+        b.iter(|| black_box(decode_structure_pvs1(black_box(&encoded_bb)).expect("decode")));
+    });
+    group.bench_function("pvs1_encode_400aa_ca_only", |b| {
+        b.iter(|| {
+            black_box(
+                encode_structure_pvs1(0, WireStructureCoords::CaOnly(black_box(&ca_only)))
+                    .expect("encode"),
+            )
+        });
+    });
+    group.bench_function("pvs1_decode_400aa_ca_only", |b| {
+        b.iter(|| black_box(decode_structure_pvs1(black_box(&encoded_ca)).expect("decode")));
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_packed_and_simd,
@@ -1425,6 +1482,7 @@ criterion_group!(
     bench_epistasis_contacts,
     bench_epistasis_batch,
     bench_pv3dcof2,
-    bench_pvtopo_a1
+    bench_pvtopo_a1,
+    bench_pvs1_wire
 );
 criterion_main!(benches);

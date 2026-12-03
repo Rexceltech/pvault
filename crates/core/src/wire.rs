@@ -15,6 +15,30 @@ pub const WIRE_MAGIC_PROFILE: [u8; 4] = *b"PVCP";
 /// 4-byte magic tag for binary Viewport MSA Tile frames (`"PVM2"`).
 pub const WIRE_MAGIC_TILE: [u8; 4] = *b"PVM2";
 
+/// 4-byte magic tag for binary 3D Structure coordinate frames (`"PVS1"`).
+pub const WIRE_MAGIC_STRUCTURE: [u8; 4] = *b"PVS1";
+
+/// `BinaryStructureHeader::flags` bit indicating the optional `(N, C, O, CB) - CA` milli-Angstrom
+/// `i16` offset slab follows the contiguous `[f32; 3]` `CA` coordinate slab (`INV-WIRE-PVS1-3`).
+pub const PVS1_FLAG_HAS_BACKBONE: u16 = 0x0001;
+
+/// Milli-Angstrom quantization scale (`1000.0` units per Angstrom -> `0.001 Å` step).
+pub const PVS1_COORD_SCALE: f32 = 1000.0;
+
+/// Inverse milli-Angstrom quantization scale (`0.001 Å` per unit).
+pub const PVS1_INV_COORD_SCALE: f32 = 0.001;
+
+/// Sentinel value (`i16::MIN = -32768`) encoding an absent/unmodeled bonded atom (`[NaN, NaN, NaN]`)
+/// on all three axes of a `PVS1` backbone offset triple.
+pub const PVS1_MISSING_ATOM_SENTINEL: i16 = i16::MIN;
+
+/// Maximum finite bonded-atom offset magnitude representable without colliding with
+/// [`PVS1_MISSING_ATOM_SENTINEL`] (`32.767 Å`, strictly `> 10x` protein covalent bond lengths).
+pub const PVS1_MAX_OFFSET_ANGSTROMS: f32 = 32.767;
+
+/// Hard maximum residue count accepted in a single `PVS1` frame (`65,535` residues, `<= 2.36 MiB`).
+pub const PVS1_MAX_RESIDUES: u32 = 65_535;
+
 /// Fixed 16-byte header for a binary `CladeConservationProfile` wire frame.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -96,6 +120,43 @@ pub struct BinaryRowHeader {
 }
 
 const _: () = assert!(core::mem::size_of::<BinaryRowHeader>() == 20);
+
+/// Fixed 16-byte header for a `PVS1` binary 3D structure coordinate frame (`INV-WIRE-PVS1-3`).
+///
+/// Layout:
+/// - Bytes `0..16`: `BinaryStructureHeader` (`cluster_id` at `4..8`, matching `PVCP` and `PVM2`)
+/// - Bytes `16..16 + 12*N`: contiguous little-endian `[f32; 3]` exact `CA` coordinates (`0.0 ULP`)
+/// - Optional bytes `16 + 12*N..16 + 36*N` (iff `flags & PVS1_FLAG_HAS_BACKBONE != 0` and `N > 0`):
+///   contiguous little-endian `[i16; 12]` milli-Angstrom `(N, C, O, CB) - CA` offsets.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct BinaryStructureHeader {
+    pub magic: [u8; 4],
+    pub cluster_id: u32,
+    pub num_residues: u32,
+    pub flags: u16,
+    pub reserved: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<BinaryStructureHeader>() == 16);
+
+/// Closed coordinate input ADT for [`encode_structure_pvs1`], preventing mismatched lengths or
+/// divergent `CA` positions between `ca_coords` and `backbone_atoms` by construction.
+#[derive(Copy, Clone, Debug)]
+pub enum WireStructureCoords<'a> {
+    /// Exact `CA`-only trace (`12 B/res`, `flags = 0`).
+    CaOnly(&'a [[f32; 3]]),
+    /// Full 5-atom backbone `[N, CA, C, O, CB]` (`36 B/res`, `flags = PVS1_FLAG_HAS_BACKBONE` when non-empty).
+    Backbone5(&'a [[[f32; 3]; 5]]),
+}
+
+/// Owned decoded representation of a `PVS1` binary 3D structure frame (`INV-WIRE-PVS1-3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WireStructureScene {
+    pub cluster_id: u32,
+    pub ca_coords: Vec<[f32; 3]>,
+    pub backbone_atoms: Option<Vec<[[f32; 3]; 5]>>,
+}
 
 /// Pure-Rust representation of a column's conservation statistics shared between backend and WASM.
 #[derive(Clone, Debug, PartialEq)]
@@ -444,4 +505,426 @@ fn decode_binary_member_rows(
         });
     }
     Ok(rows)
+}
+
+#[inline]
+fn is_finite_xyz(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+#[inline]
+fn is_all_nan_xyz(v: [f32; 3]) -> bool {
+    v[0].is_nan() && v[1].is_nan() && v[2].is_nan()
+}
+
+fn quantize_bonded_offset_xyz(
+    atom: [f32; 3],
+    ca: [f32; 3],
+    res_idx: usize,
+    atom_label: &str,
+) -> anyhow::Result<[i16; 3]> {
+    if is_all_nan_xyz(atom) {
+        return Ok([PVS1_MISSING_ATOM_SENTINEL; 3]);
+    }
+    if !is_finite_xyz(atom) {
+        anyhow::bail!(
+            "PVS1 residue {res_idx} atom {atom_label} has partial NaN or non-finite coordinate {atom:?}"
+        );
+    }
+    let mut out = [0i16; 3];
+    for axis in 0..3 {
+        let delta = atom[axis] - ca[axis];
+        if !delta.is_finite() || delta.abs() > PVS1_MAX_OFFSET_ANGSTROMS {
+            anyhow::bail!(
+                "PVS1 residue {res_idx} atom {atom_label} axis {axis} offset {delta} exceeds +/-{PVS1_MAX_OFFSET_ANGSTROMS} A"
+            );
+        }
+        let scaled = (delta * PVS1_COORD_SCALE).round();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "|delta| <= 32.767 ensures scaled.round() is strictly in [-32767.0, 32767.0], never colliding with i16::MIN"
+        )]
+        let q = (scaled as i16).clamp(-32_767, 32_767);
+        out[axis] = q;
+    }
+    Ok(out)
+}
+
+fn dequantize_bonded_offset_xyz(
+    q: [i16; 3],
+    ca: [f32; 3],
+    res_idx: usize,
+    atom_label: &str,
+) -> anyhow::Result<[f32; 3]> {
+    let sentinels = [
+        q[0] == PVS1_MISSING_ATOM_SENTINEL,
+        q[1] == PVS1_MISSING_ATOM_SENTINEL,
+        q[2] == PVS1_MISSING_ATOM_SENTINEL,
+    ];
+    if sentinels == [true, true, true] {
+        return Ok([f32::NAN; 3]);
+    }
+    if sentinels.iter().any(|&s| s) {
+        anyhow::bail!(
+            "PVS1 residue {res_idx} atom {atom_label} has corrupt partial i16::MIN sentinel {q:?}"
+        );
+    }
+    Ok([
+        ca[0] + f32::from(q[0]) * PVS1_INV_COORD_SCALE,
+        ca[1] + f32::from(q[1]) * PVS1_INV_COORD_SCALE,
+        ca[2] + f32::from(q[2]) * PVS1_INV_COORD_SCALE,
+    ])
+}
+
+/// Encodes `CA`-only or 5-atom backbone coordinates into a canonical `PVS1` binary frame
+/// (`16 + 12*N` bytes `CA`-only, or `16 + 36*N` bytes with 5-atom backbone).
+///
+/// When `num_residues == 0`, unconditionally emits the canonical 16-byte frame with `flags = 0`.
+pub fn encode_structure_pvs1(
+    cluster_id: u32,
+    coords: WireStructureCoords<'_>,
+) -> anyhow::Result<Vec<u8>> {
+    let (n_res, has_backbone) = match coords {
+        WireStructureCoords::CaOnly(ca) => (ca.len(), false),
+        WireStructureCoords::Backbone5(bb) => (bb.len(), !bb.is_empty()),
+    };
+    let n_u32 = u32::try_from(n_res).map_err(|_| {
+        anyhow::anyhow!("PVS1 residue count {n_res} exceeds {PVS1_MAX_RESIDUES} limit")
+    })?;
+    if n_u32 > PVS1_MAX_RESIDUES {
+        anyhow::bail!("PVS1 residue count {n_u32} exceeds {PVS1_MAX_RESIDUES} limit");
+    }
+
+    let hdr = BinaryStructureHeader {
+        magic: WIRE_MAGIC_STRUCTURE,
+        cluster_id,
+        num_residues: n_u32,
+        flags: if has_backbone {
+            PVS1_FLAG_HAS_BACKBONE
+        } else {
+            0
+        },
+        reserved: 0,
+    };
+    let total_bytes = core::mem::size_of::<BinaryStructureHeader>()
+        + n_res * 12
+        + if has_backbone { n_res * 24 } else { 0 };
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(bytemuck::bytes_of(&hdr));
+
+    match coords {
+        WireStructureCoords::CaOnly(ca_slice) => {
+            for (idx, &ca) in ca_slice.iter().enumerate() {
+                if !is_finite_xyz(ca) {
+                    anyhow::bail!("PVS1 residue {idx} CA coordinate is non-finite: {ca:?}");
+                }
+                for coord in ca {
+                    out.extend_from_slice(&coord.to_le_bytes());
+                }
+            }
+        }
+        WireStructureCoords::Backbone5(bb_slice) => {
+            for (idx, atoms) in bb_slice.iter().enumerate() {
+                let ca = atoms[1];
+                if !is_finite_xyz(ca) {
+                    anyhow::bail!("PVS1 residue {idx} CA coordinate is non-finite: {ca:?}");
+                }
+                for coord in ca {
+                    out.extend_from_slice(&coord.to_le_bytes());
+                }
+            }
+            for (idx, atoms) in bb_slice.iter().enumerate() {
+                let ca = atoms[1];
+                for (atom, label) in [
+                    (atoms[0], "N"),
+                    (atoms[2], "C"),
+                    (atoms[3], "O"),
+                    (atoms[4], "CB"),
+                ] {
+                    let q = quantize_bonded_offset_xyz(atom, ca, idx, label)?;
+                    for axis_q in q {
+                        out.extend_from_slice(&axis_q.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Validates and decodes a `PVS1` binary 3D structure frame, failing closed on bad magic,
+/// unknown flags, non-zero reserved bytes, `N == 0 && has_backbone`, truncated/trailing bytes,
+/// non-finite `CA` coordinates, or partial `i16::MIN` sentinels.
+pub fn decode_structure_pvs1(bytes: &[u8]) -> anyhow::Result<WireStructureScene> {
+    let hdr_size = core::mem::size_of::<BinaryStructureHeader>();
+    if bytes.len() < hdr_size {
+        anyhow::bail!("PVS1 frame too short ({} < {hdr_size} bytes)", bytes.len());
+    }
+    let hdr: BinaryStructureHeader = bytemuck::pod_read_unaligned(&bytes[..hdr_size]);
+    if hdr.magic != WIRE_MAGIC_STRUCTURE {
+        anyhow::bail!("Invalid PVS1 magic {:?}", hdr.magic);
+    }
+    if hdr.reserved != 0 {
+        anyhow::bail!("Non-zero reserved field in PVS1 header: {}", hdr.reserved);
+    }
+    if (hdr.flags & !PVS1_FLAG_HAS_BACKBONE) != 0 {
+        anyhow::bail!("Unsupported PVS1 flags: {:#06x}", hdr.flags);
+    }
+    if hdr.num_residues > PVS1_MAX_RESIDUES {
+        anyhow::bail!(
+            "PVS1 residue count {} exceeds {PVS1_MAX_RESIDUES} limit",
+            hdr.num_residues
+        );
+    }
+    let has_backbone = (hdr.flags & PVS1_FLAG_HAS_BACKBONE) != 0;
+    if hdr.num_residues == 0 && has_backbone {
+        anyhow::bail!("Invalid PVS1 empty frame with PVS1_FLAG_HAS_BACKBONE set");
+    }
+
+    let n = hdr.num_residues as usize;
+    let ca_bytes = n * 12;
+    let bb_bytes = if has_backbone { n * 24 } else { 0 };
+    let expected_len = hdr_size + ca_bytes + bb_bytes;
+    if bytes.len() != expected_len {
+        anyhow::bail!(
+            "Invalid PVS1 frame length {} (expected {expected_len} for N={n}, has_backbone={has_backbone})",
+            bytes.len()
+        );
+    }
+
+    let mut ca_coords = Vec::with_capacity(n);
+    let ca_slice = &bytes[hdr_size..hdr_size + ca_bytes];
+    for (idx, chunk) in ca_slice.as_chunks::<12>().0.iter().enumerate() {
+        let ca = [
+            f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+        ];
+        if !is_finite_xyz(ca) {
+            anyhow::bail!("PVS1 residue {idx} CA coordinate is non-finite: {ca:?}");
+        }
+        ca_coords.push(ca);
+    }
+
+    let backbone_atoms = if has_backbone {
+        let bb_slice = &bytes[hdr_size + ca_bytes..expected_len];
+        let mut out_bb = Vec::with_capacity(n);
+        for (idx, chunk) in bb_slice.as_chunks::<24>().0.iter().enumerate() {
+            let ca = ca_coords[idx];
+            let read_triple = |off: usize| -> [i16; 3] {
+                [
+                    i16::from_le_bytes([chunk[off], chunk[off + 1]]),
+                    i16::from_le_bytes([chunk[off + 2], chunk[off + 3]]),
+                    i16::from_le_bytes([chunk[off + 4], chunk[off + 5]]),
+                ]
+            };
+            let n_atom = dequantize_bonded_offset_xyz(read_triple(0), ca, idx, "N")?;
+            let c_atom = dequantize_bonded_offset_xyz(read_triple(6), ca, idx, "C")?;
+            let o_atom = dequantize_bonded_offset_xyz(read_triple(12), ca, idx, "O")?;
+            let cb_atom = dequantize_bonded_offset_xyz(read_triple(18), ca, idx, "CB")?;
+            out_bb.push([n_atom, ca, c_atom, o_atom, cb_atom]);
+        }
+        Some(out_bb)
+    } else {
+        None
+    };
+
+    Ok(WireStructureScene {
+        cluster_id: hdr.cluster_id,
+        ca_coords,
+        backbone_atoms,
+    })
+}
+
+/// Atomically updates `BinaryStructureHeader::cluster_id` (bytes `4..8`) inside an existing
+/// validated `PVS1` byte buffer without re-quantizing coordinates (`INV-WIRE-PVS1-3`).
+pub fn patch_pvs1_cluster_id(bytes: &mut [u8], cluster_id: u32) -> anyhow::Result<()> {
+    let hdr_size = core::mem::size_of::<BinaryStructureHeader>();
+    if bytes.len() < hdr_size || bytes[..4] != WIRE_MAGIC_STRUCTURE {
+        anyhow::bail!("Cannot patch cluster_id on non-PVS1 buffer");
+    }
+    bytes[4..8].copy_from_slice(&cluster_id.to_le_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_helix_backbone(n: usize, offset_xyz: [f32; 3]) -> Vec<[[f32; 3]; 5]> {
+        (0..n)
+            .map(|i| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "test fixture index <= 512 fits exactly in f32"
+                )]
+                let fi = i as f32;
+                let ang = fi * 1.745_329_3_f32;
+                let ca = [
+                    offset_xyz[0] + 2.3 * ang.cos(),
+                    offset_xyz[1] + 2.3 * ang.sin(),
+                    offset_xyz[2] + 1.5 * fi,
+                ];
+                let n_atom = [ca[0] - 0.851, ca[1] - 1.123, ca[2] - 0.427];
+                let c_atom = [ca[0] + 0.914, ca[1] + 1.082, ca[2] + 0.553];
+                let o_atom = [ca[0] + 1.452, ca[1] + 1.718, ca[2] + 1.184];
+                let cb_atom = if i % 7 == 0 {
+                    ca // Glycine CB == CA convention
+                } else if i % 7 == 1 {
+                    [f32::NAN; 3] // Explicit absent-CB sentinel
+                } else {
+                    [ca[0] + 0.324, ca[1] - 1.241, ca[2] + 0.812]
+                };
+                [n_atom, ca, c_atom, o_atom, cb_atom]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_pvs1_roundtrip_backbone5_precision_glycine_and_nan_sentinel() {
+        let bb = sample_helix_backbone(400, [5000.0, -4500.0, 1234.5]);
+        let bytes = encode_structure_pvs1(42, WireStructureCoords::Backbone5(&bb))
+            .expect("encode PVS1 backbone5");
+        assert_eq!(bytes.len(), 16 + 36 * 400);
+        assert_eq!(&bytes[0..4], b"PVS1");
+        assert_eq!(
+            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            42
+        );
+
+        let decoded = decode_structure_pvs1(&bytes).expect("decode PVS1 backbone5");
+        assert_eq!(decoded.cluster_id, 42);
+        assert_eq!(decoded.ca_coords.len(), 400);
+        let dec_bb = decoded.backbone_atoms.expect("backbone_atoms present");
+        assert_eq!(dec_bb.len(), 400);
+
+        let mut max_bonded_err = 0.0_f32;
+        for (i, (orig, dec)) in bb.iter().zip(dec_bb.iter()).enumerate() {
+            // Exact 0.0 ULP on CA
+            for axis in 0..3 {
+                assert_eq!(
+                    decoded.ca_coords[i][axis].to_bits(),
+                    orig[1][axis].to_bits(),
+                    "CA must be 0.0 ULP exact at residue {i} axis {axis}"
+                );
+                assert_eq!(dec[1][axis].to_bits(), orig[1][axis].to_bits());
+            }
+            // Glycine CB == CA -> exact 0.0 ULP
+            if i % 7 == 0 {
+                for axis in 0..3 {
+                    assert_eq!(dec[4][axis].to_bits(), orig[1][axis].to_bits());
+                }
+            } else if i % 7 == 1 {
+                // Missing CB sentinel -> exact NaN on all 3 axes
+                assert!(dec[4].iter().all(|v| v.is_nan()));
+            }
+            for atom_slot in [0usize, 2, 3, 4] {
+                if atom_slot == 4 && i % 7 == 1 {
+                    continue;
+                }
+                for axis in 0..3 {
+                    let err = (dec[atom_slot][axis] - orig[atom_slot][axis]).abs();
+                    max_bonded_err = max_bonded_err.max(err);
+                }
+            }
+        }
+        assert!(
+            max_bonded_err <= 0.001,
+            "Expected <= 0.001 A max bonded atom error, got {max_bonded_err}"
+        );
+    }
+
+    #[test]
+    fn test_pvs1_roundtrip_ca_only_empty_and_patch_cluster_id() {
+        let ca = vec![[1.25_f32, -2.5, 3.75], [4.0, 5.125, -6.5]];
+        let mut bytes =
+            encode_structure_pvs1(7, WireStructureCoords::CaOnly(&ca)).expect("encode CA-only");
+        assert_eq!(bytes.len(), 16 + 12 * 2);
+        patch_pvs1_cluster_id(&mut bytes, 99).expect("patch cluster_id");
+        let dec = decode_structure_pvs1(&bytes).expect("decode CA-only");
+        assert_eq!(dec.cluster_id, 99);
+        assert_eq!(dec.ca_coords, ca);
+        assert!(dec.backbone_atoms.is_none());
+
+        // N == 0 canonical 16-byte frame for both CaOnly(&[]) and Backbone5(&[])
+        let empty_ca = encode_structure_pvs1(11, WireStructureCoords::CaOnly(&[])).expect("empty");
+        let empty_bb =
+            encode_structure_pvs1(11, WireStructureCoords::Backbone5(&[])).expect("empty bb");
+        assert_eq!(empty_ca.len(), 16);
+        assert_eq!(empty_ca, empty_bb);
+        let dec_empty = decode_structure_pvs1(&empty_ca).expect("decode empty");
+        assert_eq!(dec_empty.cluster_id, 11);
+        assert!(dec_empty.ca_coords.is_empty());
+        assert!(dec_empty.backbone_atoms.is_none());
+    }
+
+    #[test]
+    fn test_pvs1_fail_closed_validation() {
+        // 1. N == 0 with PVS1_FLAG_HAS_BACKBONE set
+        let mut empty_bad_flag =
+            encode_structure_pvs1(0, WireStructureCoords::CaOnly(&[])).expect("empty");
+        empty_bad_flag[12..14].copy_from_slice(&PVS1_FLAG_HAS_BACKBONE.to_le_bytes());
+        assert!(decode_structure_pvs1(&empty_bad_flag).is_err());
+
+        // 2. Unknown flag bits & non-zero reserved
+        let valid = encode_structure_pvs1(1, WireStructureCoords::CaOnly(&[[0.0, 0.0, 0.0]]))
+            .expect("valid");
+        let mut bad_flags = valid.clone();
+        bad_flags[12..14].copy_from_slice(&0x0002u16.to_le_bytes());
+        assert!(decode_structure_pvs1(&bad_flags).is_err());
+
+        let mut bad_reserved = valid.clone();
+        bad_reserved[14..16].copy_from_slice(&1u16.to_le_bytes());
+        assert!(decode_structure_pvs1(&bad_reserved).is_err());
+
+        // 3. Bad magic, truncated, trailing bytes
+        let mut bad_magic = valid.clone();
+        bad_magic[0..4].copy_from_slice(b"PVS0");
+        assert!(decode_structure_pvs1(&bad_magic).is_err());
+        assert!(decode_structure_pvs1(&valid[..valid.len() - 1]).is_err());
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(decode_structure_pvs1(&trailing).is_err());
+
+        // 4. Non-finite CA on encode & decode
+        assert!(
+            encode_structure_pvs1(0, WireStructureCoords::CaOnly(&[[f32::NAN, 0.0, 0.0]])).is_err()
+        );
+        let mut nan_ca = valid;
+        nan_ca[16..20].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(decode_structure_pvs1(&nan_ca).is_err());
+
+        // 5. Partial NaN or out-of-range bonded offset on encode
+        let partial_nan_bb = [[
+            [f32::NAN, 1.0, 2.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.5, 0.5, 0.0],
+            [0.0, 0.0, 0.0],
+        ]];
+        assert!(encode_structure_pvs1(0, WireStructureCoords::Backbone5(&partial_nan_bb)).is_err());
+
+        let oob_bb = [[
+            [40.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.5, 0.5, 0.0],
+            [0.0, 0.0, 0.0],
+        ]];
+        assert!(encode_structure_pvs1(0, WireStructureCoords::Backbone5(&oob_bb)).is_err());
+
+        // 6. Partial i16::MIN sentinel on decode
+        let good_bb = sample_helix_backbone(1, [0.0, 0.0, 0.0]);
+        let mut partial_sentinel =
+            encode_structure_pvs1(0, WireStructureCoords::Backbone5(&good_bb)).expect("good bb");
+        // Corrupt first axis of N offset (at 16 + 12 = 28) to i16::MIN while leaving y/z non-sentinel
+        partial_sentinel[28..30].copy_from_slice(&i16::MIN.to_le_bytes());
+        assert!(decode_structure_pvs1(&partial_sentinel).is_err());
+
+        // 7. Residue count exceeding PVS1_MAX_RESIDUES
+        let mut over_cap = encode_structure_pvs1(0, WireStructureCoords::CaOnly(&[])).expect("e");
+        over_cap[8..12].copy_from_slice(&(PVS1_MAX_RESIDUES + 1).to_le_bytes());
+        assert!(decode_structure_pvs1(&over_cap).is_err());
+    }
 }
