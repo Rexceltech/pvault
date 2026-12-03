@@ -36,69 +36,14 @@ use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::ops::Range;
 
-/// Wootton & Federhen (1993) Shannon sequence entropy threshold (bits) below which a protein
-/// query or `.p3d` template is rejected as a zero-complexity homopolymer / cryo-EM poly-`ALA`
-/// backbone-only trace (`INV-W4C-POLYALA-ENTROPY-4`).
-pub(crate) const LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS: f64 = 0.5;
-
-/// Computes exact Wootton & Federhen (1993) Shannon sequence entropy (in bits, `f64`) from a
-/// stack-allocated 26-symbol [`Residue`] count histogram (`INV-W4C-POLYALA-ENTROPY-4`).
-#[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Construct and template lengths are bounded by <= u16::MAX (65_535), fitting losslessly in f64 mantissa"
-)]
-pub(crate) fn shannon_entropy_bits_from_counts(
-    counts: &[u32; Residue::COUNT],
-    total: usize,
-) -> f64 {
-    if total == 0 {
-        return 0.0;
-    }
-    let inv_n = 1.0_f64 / (total as f64);
-    let mut entropy = 0.0_f64;
-    for &c in counts {
-        if c > 0 {
-            let p = f64::from(c) * inv_n;
-            entropy -= p * p.log2();
-        }
-    }
-    entropy.max(0.0)
-}
-
-/// Computes Wootton & Federhen (1993) Shannon sequence entropy (in bits, `f64`) over `residues`
-/// in a single $O(N)$ pass with zero heap allocations (`INV-W4C-POLYALA-ENTROPY-4`).
-#[must_use]
-pub(crate) fn shannon_sequence_entropy_bits(residues: &[Residue]) -> f64 {
-    if residues.is_empty() {
-        return 0.0;
-    }
-    let mut counts = [0u32; Residue::COUNT];
-    for &r in residues {
-        let idx = r.as_usize();
-        if let Some(slot) = counts.get_mut(idx) {
-            *slot = slot.saturating_add(1);
-        }
-    }
-    shannon_entropy_bits_from_counts(&counts, residues.len())
-}
-
-/// Returns `true` iff `residues` is empty or has Wootton & Federhen (1993) Shannon entropy
-/// `< 0.5` bits (`INV-W4C-POLYALA-ENTROPY-4`).
-#[inline]
-#[must_use]
-pub(crate) fn is_low_complexity_sequence(residues: &[Residue]) -> bool {
-    residues.is_empty()
-        || shannon_sequence_entropy_bits(residues) < LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS
-}
+pub(crate) use pvault_core::biophysics::{
+    is_low_complexity_sequence, shannon_sequence_entropy_bits,
+};
 
 /// Returns `true` iff `counts` (total length `n > 0`) violates either the `> 20%` `Residue::X`
 /// unmodeled-sidechain guard (`INV-W1A-X-GUARD-3LAYER-2`) or the Wootton & Federhen (1993)
-/// low-complexity guard $H(\mathbf{p}) < 0.5$ bits (`INV-W4C-POLYALA-ENTROPY-4`).
-///
-/// Exact Schur-concavity fast path: for any discrete distribution with maximum symbol probability
-/// `p_max <= 0.88`, binary entropy satisfies `H(p) >= H2(p_max) >= H2(0.88) ~= 0.52936 > 0.5` bits
-/// unconditionally, avoiding all `f64::log2` evaluations on normal proteins with zero approximation.
+/// low-complexity guard $H(\mathbf{p}) < 0.5$ bits (`INV-W4C-POLYALA-ENTROPY-4`), routed through
+/// the exact Schur-concavity fast path in `pvault_core::biophysics::counts_are_low_complexity`.
 #[inline]
 #[must_use]
 fn counts_are_unmodeled_or_low_complexity(counts: &[u32; Residue::COUNT], n: usize) -> bool {
@@ -106,11 +51,7 @@ fn counts_are_unmodeled_or_low_complexity(counts: &[u32; Residue::COUNT], n: usi
     if x_count.saturating_mul(5) > n {
         return true;
     }
-    let max_count = counts.iter().copied().max().unwrap_or(0) as usize;
-    if max_count.saturating_mul(100) <= n.saturating_mul(88) {
-        return false;
-    }
-    shannon_entropy_bits_from_counts(counts, n) < LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS
+    pvault_core::biophysics::counts_are_low_complexity(counts)
 }
 
 /// Combined unmodeled-sidechain (`> 20%` `Residue::X`, `INV-W1A-X-GUARD-3LAYER-2`) and
@@ -122,13 +63,7 @@ pub(crate) fn is_unmodeled_or_low_complexity_residues(residues: &[Residue]) -> b
     if n == 0 {
         return true;
     }
-    let mut counts = [0u32; Residue::COUNT];
-    for &r in residues {
-        let idx = r.as_usize();
-        if let Some(slot) = counts.get_mut(idx) {
-            *slot = slot.saturating_add(1);
-        }
-    }
+    let counts = pvault_core::biophysics::count_residues_26(residues);
     counts_are_unmodeled_or_low_complexity(&counts, n)
 }
 

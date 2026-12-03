@@ -185,6 +185,117 @@ impl Residue {
     pub const fn to_char(self) -> char {
         self.to_ascii_upper() as char
     }
+
+    /// Converts a [`Residue`] to its canonical 3-letter IUPAC/PDB amino acid code (`"ALA"`,
+    /// `"SEC"`, `"PYL"`, `"ASX"`, `"GLX"`, `"XLE"`, `"UNK"`).
+    #[inline]
+    #[must_use]
+    pub const fn to_three_letter(self) -> &'static str {
+        match self {
+            Self::A => "ALA",
+            Self::C => "CYS",
+            Self::D => "ASP",
+            Self::E => "GLU",
+            Self::F => "PHE",
+            Self::G => "GLY",
+            Self::H => "HIS",
+            Self::I => "ILE",
+            Self::K => "LYS",
+            Self::L => "LEU",
+            Self::M => "MET",
+            Self::N => "ASN",
+            Self::O => "PYL",
+            Self::P => "PRO",
+            Self::Q => "GLN",
+            Self::R => "ARG",
+            Self::S => "SER",
+            Self::T => "THR",
+            Self::U => "SEC",
+            Self::V => "VAL",
+            Self::W => "TRP",
+            Self::Y => "TYR",
+            Self::B => "ASX",
+            Self::Z => "GLX",
+            Self::J => "XLE",
+            Self::X => "UNK",
+        }
+    }
+
+    /// Zero-allocation parser for strictly the 26 canonical 3-letter IUPAC amino acid codes
+    /// (`ALA..=VAL`, `ASX`, `GLX`, `XLE`, `SEC`, `PYL`, `XAA`), case-insensitive, without PDB
+    /// PTM aliases or `"UNK"`.
+    #[inline]
+    #[must_use]
+    pub const fn from_three_letter_canonical_bytes(bytes: &[u8]) -> Option<Self> {
+        let [b0, b1, b2] = *bytes else {
+            return None;
+        };
+        match &[
+            b0.to_ascii_uppercase(),
+            b1.to_ascii_uppercase(),
+            b2.to_ascii_uppercase(),
+        ] {
+            b"ALA" => Some(Self::A),
+            b"CYS" => Some(Self::C),
+            b"ASP" => Some(Self::D),
+            b"GLU" => Some(Self::E),
+            b"PHE" => Some(Self::F),
+            b"GLY" => Some(Self::G),
+            b"HIS" => Some(Self::H),
+            b"ILE" => Some(Self::I),
+            b"LYS" => Some(Self::K),
+            b"LEU" => Some(Self::L),
+            b"MET" => Some(Self::M),
+            b"ASN" => Some(Self::N),
+            b"PYL" => Some(Self::O),
+            b"PRO" => Some(Self::P),
+            b"GLN" => Some(Self::Q),
+            b"ARG" => Some(Self::R),
+            b"SER" => Some(Self::S),
+            b"THR" => Some(Self::T),
+            b"SEC" => Some(Self::U),
+            b"VAL" => Some(Self::V),
+            b"TRP" => Some(Self::W),
+            b"TYR" => Some(Self::Y),
+            b"ASX" => Some(Self::B),
+            b"GLX" => Some(Self::Z),
+            b"XLE" => Some(Self::J),
+            b"XAA" => Some(Self::X),
+            _ => None,
+        }
+    }
+
+    /// Zero-allocation parser for 3-letter IUPAC and PDB CCD amino acid codes (canonical 26 codes
+    /// plus `"UNK"` and standard PTM/protonation CCD aliases such as `"MSE"`, `"SEP"`, `"TPO"`,
+    /// `"PTR"`, `"CSO"`, `"HID"`).
+    #[inline]
+    #[must_use]
+    pub const fn from_three_letter_pdb_bytes(bytes: &[u8]) -> Option<Self> {
+        if let Some(res) = Self::from_three_letter_canonical_bytes(bytes) {
+            return Some(res);
+        }
+        let [b0, b1, b2] = *bytes else {
+            return None;
+        };
+        match &[
+            b0.to_ascii_uppercase(),
+            b1.to_ascii_uppercase(),
+            b2.to_ascii_uppercase(),
+        ] {
+            b"CSO" | b"CSD" | b"CME" | b"CSS" => Some(Self::C),
+            b"IAS" => Some(Self::D),
+            b"PCA" | b"CGU" => Some(Self::E),
+            b"HID" | b"HIE" | b"HIP" | b"HSD" | b"HSE" | b"HSP" => Some(Self::H),
+            b"MLY" | b"KCX" | b"LLP" => Some(Self::K),
+            b"MSE" | b"FME" => Some(Self::M),
+            b"HYP" => Some(Self::P),
+            b"SEP" => Some(Self::S),
+            b"TPO" => Some(Self::T),
+            b"PTR" | b"TYS" => Some(Self::Y),
+            b"UNK" => Some(Self::X),
+            _ => None,
+        }
+    }
 }
 
 /// 20 Foldseek local 3D structural states (0..=19) + Unmodeled (20).
@@ -441,6 +552,25 @@ const _: () = {
     assert!(State3Di::from_ascii(b'O').is_none());
     assert!(State3Di::from_ascii(b'U').is_none());
     assert!(State3Di::from_ascii(b'Z').is_none());
+    assert!(matches!(
+        Residue::from_three_letter_canonical_bytes(b"ALA"),
+        Some(Residue::A)
+    ));
+    assert!(matches!(
+        Residue::from_three_letter_canonical_bytes(b"xaa"),
+        Some(Residue::X)
+    ));
+    assert!(Residue::from_three_letter_canonical_bytes(b"UNK").is_none());
+    assert!(Residue::from_three_letter_canonical_bytes(b"MSE").is_none());
+    assert!(matches!(
+        Residue::from_three_letter_pdb_bytes(b"UNK"),
+        Some(Residue::X)
+    ));
+    assert!(matches!(
+        Residue::from_three_letter_pdb_bytes(b"MSE"),
+        Some(Residue::M)
+    ));
+    assert!(Residue::from_three_letter_pdb_bytes(b"HOH").is_none());
     let mut k = 0usize;
     while k < SubRank::COUNT {
         assert!(SubRank::ALL[k] as usize == k);

@@ -160,21 +160,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
-/// Canonical 4-character ASCII alphanumeric PDB stem parser returning uppercase bytes.
-#[inline]
-#[must_use]
-pub(crate) fn parse_pdb_id_4_upper(raw: &str) -> Option<[u8; 4]> {
-    let bytes = raw.as_bytes();
-    if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_alphanumeric) {
-        return None;
-    }
-    Some([
-        bytes[0].to_ascii_uppercase(),
-        bytes[1].to_ascii_uppercase(),
-        bytes[2].to_ascii_uppercase(),
-        bytes[3].to_ascii_uppercase(),
-    ])
-}
+pub(crate) use pvault_core::types::parse_pdb_id_4_upper;
 
 pub(super) fn parse_experimental_pdb_id_4(raw_acc: &str, chain_id: u32) -> Option<[u8; 4]> {
     if raw_acc.is_empty()

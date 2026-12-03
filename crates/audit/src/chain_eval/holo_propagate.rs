@@ -2180,31 +2180,6 @@ struct ExpChainConsensusRecord {
     span: CanonicalDomainSpan,
 }
 
-fn normalize_canonical_acc_probe(raw: &str) -> Option<&str> {
-    let base = raw.trim().split('/').next()?.trim();
-    if base.is_empty() {
-        return None;
-    }
-    if let Some(rest) = base
-        .strip_prefix("AF-")
-        .or_else(|| base.strip_prefix("af-"))
-    {
-        let core = rest.split('-').next().unwrap_or(rest).trim();
-        if !core.is_empty() {
-            return Some(core);
-        }
-    }
-    for pfx in ["sp|", "tr|", "SP|", "TR|"] {
-        if let Some(rest) = base.strip_prefix(pfx) {
-            let core = rest.split('|').next().unwrap_or(rest).trim();
-            if !core.is_empty() {
-                return Some(core);
-            }
-        }
-    }
-    Some(base)
-}
-
 pub(crate) struct AccessionHoloConsensusCache {
     probes: Vec<String>,
     encoded_probes: Vec<[u8; 16]>,
@@ -2234,7 +2209,7 @@ impl AccessionHoloConsensusCache {
         ];
         let mut probes = Vec::with_capacity(4);
         for r in raw.into_iter().flatten() {
-            if let Some(n) = normalize_canonical_acc_probe(r)
+            if let Some(n) = pvault_core::types::normalize_accession_probe(r)
                 && !probes.iter().any(|p: &String| p.eq_ignore_ascii_case(n))
             {
                 probes.push(n.to_owned());
@@ -2255,7 +2230,7 @@ impl AccessionHoloConsensusCache {
     }
 
     fn matches_probe(&self, acc: Option<&str>) -> bool {
-        acc.and_then(normalize_canonical_acc_probe)
+        acc.and_then(pvault_core::types::normalize_accession_probe)
             .is_some_and(|n| self.probes.iter().any(|p| p.eq_ignore_ascii_case(n)))
     }
 

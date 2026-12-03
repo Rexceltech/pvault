@@ -151,128 +151,6 @@ impl RawInputAlphabet {
 }
 const _: () = assert!(core::mem::size_of::<Option<RawInputRejectionKind>>() == 1);
 
-#[inline]
-fn is_pdb_id_token(tok: &str) -> bool {
-    let bytes = tok.as_bytes();
-    if bytes.len() < 4 || !bytes[0].is_ascii_digit() {
-        return false;
-    }
-    if !bytes[1..4].iter().all(u8::is_ascii_alphanumeric)
-        || !bytes[1..4].iter().any(u8::is_ascii_alphabetic)
-    {
-        return false;
-    }
-    if bytes.len() == 4 {
-        return true;
-    }
-    if matches!(bytes[4], b'_' | b'.') {
-        let suffix = &bytes[5..];
-        return (1..=4).contains(&suffix.len()) && suffix.iter().all(u8::is_ascii_alphanumeric);
-    }
-    false
-}
-
-#[inline]
-fn is_pfam_id_token(tok: &str) -> bool {
-    let base = tok.split('.').next().unwrap_or(tok);
-    let b = base.as_bytes();
-    b.len() == 7
-        && b[0].eq_ignore_ascii_case(&b'P')
-        && b[1].eq_ignore_ascii_case(&b'F')
-        && b[2..7].iter().all(u8::is_ascii_digit)
-}
-
-#[inline]
-fn is_ensembl_id_token(tok: &str) -> bool {
-    let base = match tok.split_once('.') {
-        Some((lhs, ver)) => {
-            if ver.is_empty() || !ver.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
-            }
-            lhs
-        }
-        None => tok,
-    };
-    let b = base.as_bytes();
-    if !(15..=21).contains(&b.len()) || !b[..3].eq_ignore_ascii_case(b"ENS") {
-        return false;
-    }
-    let digits_start = b.len() - 11;
-    let kind_byte = b[digits_start - 1].to_ascii_uppercase();
-    matches!(kind_byte, b'G' | b'T' | b'P')
-        && b[3..digits_start - 1].iter().all(u8::is_ascii_alphabetic)
-        && b[digits_start..].iter().all(u8::is_ascii_digit)
-}
-
-#[inline]
-fn is_uniparc_id_token(tok: &str) -> bool {
-    let b = tok.as_bytes();
-    b.len() >= 10
-        && b[..4].eq_ignore_ascii_case(b"UPI0")
-        && b[4..].iter().all(u8::is_ascii_hexdigit)
-}
-
-#[inline]
-fn is_afdb_id_token(tok: &str) -> bool {
-    let Some(after_af) = tok
-        .get(3..)
-        .filter(|_| tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("AF-")))
-    else {
-        return false;
-    };
-    let Some((acc, rest)) = after_af.split_once('-') else {
-        return false;
-    };
-    if !(6..=16).contains(&acc.len())
-        || !acc.bytes().all(|b| b.is_ascii_alphanumeric())
-        || !acc.bytes().any(|b| b.is_ascii_digit())
-    {
-        return false;
-    }
-    let frag = rest.split_once('-').map_or(rest, |(f, _)| f);
-    let fb = frag.as_bytes();
-    fb.len() >= 2 && fb[0].eq_ignore_ascii_case(&b'F') && fb[1..].iter().all(u8::is_ascii_digit)
-}
-
-#[inline]
-fn is_uniref_id_token(tok: &str) -> bool {
-    tok.get(..6)
-        .is_some_and(|p| p.eq_ignore_ascii_case("uniref"))
-        && tok.contains('_')
-}
-
-#[inline]
-fn is_pipe_db_header_token(tok: &str) -> bool {
-    let Some((prefix, rest)) = tok.split_once('|') else {
-        return false;
-    };
-    !rest.is_empty()
-        && (prefix.eq_ignore_ascii_case("sp")
-            || prefix.eq_ignore_ascii_case("tr")
-            || prefix.eq_ignore_ascii_case("pdb")
-            || prefix.eq_ignore_ascii_case("ref")
-            || prefix.eq_ignore_ascii_case("gb")
-            || prefix.eq_ignore_ascii_case("emb")
-            || prefix.eq_ignore_ascii_case("dbj")
-            || rest.contains('|'))
-}
-
-#[inline]
-fn is_underscore_identifier_token(tok: &str) -> bool {
-    if tok.len() > 48 {
-        return false;
-    }
-    let Some((lhs, rhs)) = tok.split_once('_') else {
-        return false;
-    };
-    !lhs.is_empty()
-        && !rhs.is_empty()
-        && lhs.bytes().all(|b| b.is_ascii_alphanumeric())
-        && rhs
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
 /// Returns `true` iff a raw non-FASTA input string looks like a database accession token
 /// (e.g., `"P42212"`, `"1BZ1_A"`, `"UniRef100_..."`, `"PF00069"`, `"sp|P00918|CAH2_HUMAN"`)
 /// rather than a protein/nucleotide sequence (`INV-AUDIT-STAGE-SSOT-1`).
@@ -282,31 +160,7 @@ pub(crate) fn is_accession_like_sequence_token(raw: &str) -> bool {
     if trimmed.is_empty() || trimmed.starts_with('>') || trimmed.contains('\n') {
         return false;
     }
-    is_pasted_accession_input(trimmed)
-}
-
-fn is_pasted_accession_input(trimmed: &str) -> bool {
-    let mut words = trimmed.split_whitespace();
-    let Some(first) = words.next() else {
-        return false;
-    };
-    let is_single_token = words.next().is_none();
-    if is_pipe_db_header_token(first)
-        || is_uniref_id_token(first)
-        || is_uniparc_id_token(first)
-        || is_afdb_id_token(first)
-    {
-        return true;
-    }
-    if !is_single_token {
-        return false;
-    }
-    let bare = first.trim_end_matches([',', ';']);
-    pvault_storage::pdom::is_canonical_uniprot_accession(bare)
-        || is_pdb_id_token(bare)
-        || is_pfam_id_token(bare)
-        || is_ensembl_id_token(bare)
-        || is_underscore_identifier_token(bare)
+    pvault_core::types::is_pasted_accession_input(trimmed)
 }
 
 #[inline]
@@ -768,24 +622,9 @@ fn has_multi_word_lowercase_prose_signature(trimmed: &str, alphabet: RawInputAlp
         && (has_titlecase || has_short_nonfinal_lower || has_non_canon_lower_word)
 }
 
-const THREE_LETTER_AA_CODES: [[u8; 3]; 26] = [
-    *b"ALA", *b"ARG", *b"ASN", *b"ASP", *b"ASX", *b"CYS", *b"GLN", *b"GLU", *b"GLX", *b"GLY",
-    *b"HIS", *b"ILE", *b"LEU", *b"LYS", *b"MET", *b"PHE", *b"PRO", *b"PYL", *b"SEC", *b"SER",
-    *b"THR", *b"TRP", *b"TYR", *b"VAL", *b"XAA", *b"XLE",
-];
-
 #[inline]
 fn is_canonical_three_letter_aa_token(tok: &str) -> bool {
-    let b = tok.as_bytes();
-    if b.len() != 3 {
-        return false;
-    }
-    let key = [
-        b[0].to_ascii_uppercase(),
-        b[1].to_ascii_uppercase(),
-        b[2].to_ascii_uppercase(),
-    ];
-    THREE_LETTER_AA_CODES.binary_search(&key).is_ok()
+    Residue::from_three_letter_canonical_bytes(tok.as_bytes()).is_some()
 }
 
 #[inline]
@@ -864,7 +703,7 @@ pub(crate) fn classify_invalid_sequence_input(
     if trimmed.is_empty() {
         return None;
     }
-    if is_pasted_accession_input(trimmed) {
+    if pvault_core::types::is_pasted_accession_input(trimmed) {
         return Some(RawInputRejectionKind::PastedAccession);
     }
     if is_three_letter_amino_acid_input(trimmed) {

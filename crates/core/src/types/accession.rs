@@ -62,12 +62,400 @@ impl ReferenceAccessionTier {
         }
     }
 
+    /// Classifies a canonical `UniProtKB` accession stem (handling `sp|`, `tr|`, `UniRef*_`,
+    /// `AF-<AC>-F<N>`, `.version`, `_<SPECIES>`, and `/start-end` wrappers) into its provenance
+    /// tier: classic 6-char Swiss-Prot -> `ReviewedSwissProt`, canonical 10-char `UniProtKB` ->
+    /// `TrEmbl`, and `UniParc` (`UPI...`) or non-UniProt stems -> `UniParcUpi`.
+    #[inline]
+    #[must_use]
+    pub fn classify_uniprot_stem(stem: &str) -> Self {
+        match extract_canonical_uniprot_stem(stem) {
+            Some(ac) if ac.len() == 6 => Self::ReviewedSwissProt,
+            Some(_) => Self::TrEmbl,
+            None => Self::UniParcUpi,
+        }
+    }
+
     /// Returns `true` iff `self` represents a reviewed Swiss-Prot accession tier.
     #[inline]
     #[must_use]
     pub const fn is_reviewed_swissprot(self) -> bool {
         matches!(self, Self::ReviewedSwissProt)
     }
+
+    /// Returns `true` iff `self` represents a canonical `UniProtKB` accession (`ReviewedSwissProt`
+    /// or `TrEmbl`), excluding `UniParc` (`UPI...`) and unannotated non-UniProt stems.
+    #[inline]
+    #[must_use]
+    pub const fn is_canonical_uniprot(self) -> bool {
+        !matches!(self, Self::UniParcUpi)
+    }
+
+    /// Returns the higher-curation tier (`ReviewedSwissProt` > `TrEmbl` > `UniParcUpi`),
+    /// corresponding to the smaller `#[repr(u8)]` discriminant.
+    #[inline]
+    #[must_use]
+    pub const fn better(self, other: Self) -> Self {
+        if (self as u8) <= (other as u8) {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+#[inline]
+const fn is_upper_alnum(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit()
+}
+
+#[inline]
+const fn is_non_opq_upper(b: u8) -> bool {
+    b.is_ascii_uppercase() && !matches!(b, b'O' | b'P' | b'Q')
+}
+
+/// Returns `true` iff `s` matches the official 6-character `UniProtKB` accession syntax
+/// (`[OPQ][0-9][A-Z0-9]{3}[0-9]` or `[A-NR-Z][0-9][A-Z][A-Z0-9]{2}[0-9]`).
+#[inline]
+#[must_use]
+pub const fn is_classic_6char_uniprot_accession(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 6 {
+        return false;
+    }
+    let opq_form = matches!(b[0], b'O' | b'P' | b'Q')
+        && b[1].is_ascii_digit()
+        && is_upper_alnum(b[2])
+        && is_upper_alnum(b[3])
+        && is_upper_alnum(b[4])
+        && b[5].is_ascii_digit();
+    let alpha_form = is_non_opq_upper(b[0])
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_uppercase()
+        && is_upper_alnum(b[3])
+        && is_upper_alnum(b[4])
+        && b[5].is_ascii_digit();
+    opq_form || alpha_form
+}
+
+/// Returns `true` iff `s` matches the official 6- or 10-character `UniProtKB` accession syntax
+/// (`[OPQ][0-9][A-Z0-9]{3}[0-9]` or `[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2}`).
+#[inline]
+#[must_use]
+pub const fn is_canonical_uniprot_accession(s: &str) -> bool {
+    let b = s.as_bytes();
+    match b.len() {
+        6 => is_classic_6char_uniprot_accession(s),
+        10 => {
+            is_non_opq_upper(b[0])
+                && b[1].is_ascii_digit()
+                && b[2].is_ascii_uppercase()
+                && is_upper_alnum(b[3])
+                && is_upper_alnum(b[4])
+                && b[5].is_ascii_digit()
+                && b[6].is_ascii_uppercase()
+                && is_upper_alnum(b[7])
+                && is_upper_alnum(b[8])
+                && b[9].is_ascii_digit()
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn strip_uniref_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("UniRef100_")
+        .or_else(|| trimmed.strip_prefix("UniRef90_"))
+        .or_else(|| trimmed.strip_prefix("UniRef50_"))
+        .or_else(|| trimmed.strip_prefix("UniRef30_"))
+        .unwrap_or(trimmed)
+}
+
+#[inline]
+fn strip_afdb_tile_suffix(s: &str) -> Option<&str> {
+    let (prefix, frag) = s.rsplit_once("-F")?;
+    if frag.is_empty() || !frag.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    is_canonical_uniprot_accession(prefix).then_some(prefix)
+}
+
+#[inline]
+fn extract_afdb_ac_slice(raw: &str) -> Option<&str> {
+    let stem = raw.split('/').next().unwrap_or(raw);
+    let after_af = if stem.len() >= 6 && stem.as_bytes()[..3].eq_ignore_ascii_case(b"AF-") {
+        &stem[3..]
+    } else {
+        return None;
+    };
+    let without_model = match after_af.rsplit_once('-') {
+        Some((lhs, rhs))
+            if rhs.len() > 7
+                && rhs.as_bytes()[..7].eq_ignore_ascii_case(b"model_v")
+                && rhs.as_bytes()[7..].iter().all(u8::is_ascii_digit) =>
+        {
+            lhs
+        }
+        _ => after_af,
+    };
+    let (ac, frag) = without_model.rsplit_once('-')?;
+    let fb = frag.as_bytes();
+    if fb.len() >= 2 && fb[0].eq_ignore_ascii_case(&b'F') && fb[1..].iter().all(u8::is_ascii_digit)
+    {
+        Some(ac)
+    } else {
+        None
+    }
+}
+
+/// Extracts a canonical 6- or 10-character `UniProtKB` accession stem from `raw` with zero heap
+/// allocations, stripping `UniRef{30,50,90,100}_`, `AF-<AC>-F<N>[-model_v<V>]`, `sp|`/`tr|`,
+/// `/start-end`, `.version`, `_<SPECIES>`, and `-F<N>` tile wrappers. Returns `None` for
+/// `UniParc` (`UPI...`), PDB/Pfam IDs, or non-`UniProtKB` accessions.
+#[inline]
+#[must_use]
+pub fn extract_canonical_uniprot_stem(raw: &str) -> Option<&str> {
+    let cleaned = strip_uniref_prefix(raw);
+    if let Some(af_ac) = extract_afdb_ac_slice(cleaned)
+        && is_canonical_uniprot_accession(af_ac)
+    {
+        return Some(af_ac);
+    }
+    let without_range = cleaned.split('/').next().unwrap_or(cleaned);
+    let core_tok = if let Some(rest) = without_range
+        .strip_prefix("sp|")
+        .or_else(|| without_range.strip_prefix("tr|"))
+        .or_else(|| without_range.strip_prefix("SP|"))
+        .or_else(|| without_range.strip_prefix("TR|"))
+    {
+        rest.split('|').next().unwrap_or(rest)
+    } else {
+        without_range
+    };
+    let no_ver = core_tok.split('.').next().unwrap_or(core_tok);
+    if is_canonical_uniprot_accession(no_ver) {
+        return Some(no_ver);
+    }
+    if let Some((prefix, species)) = no_ver.split_once('_')
+        && !species.is_empty()
+        && is_canonical_uniprot_accession(prefix)
+    {
+        return Some(prefix);
+    }
+    strip_afdb_tile_suffix(no_ver)
+}
+
+/// Normalizes an accession probe string by stripping trailing `/range` coordinates and `AF-` /
+/// `sp|` / `tr|` wrapper prefixes while preserving non-UniProt stems (such as PDB chain IDs).
+#[inline]
+#[must_use]
+pub fn normalize_accession_probe(raw: &str) -> Option<&str> {
+    let base = raw.trim().split('/').next()?.trim();
+    if base.is_empty() {
+        return None;
+    }
+    if let Some(rest) = base
+        .strip_prefix("AF-")
+        .or_else(|| base.strip_prefix("af-"))
+    {
+        let core = rest.split('-').next().unwrap_or(rest).trim();
+        if !core.is_empty() {
+            return Some(core);
+        }
+    }
+    for pfx in ["sp|", "tr|", "SP|", "TR|"] {
+        if let Some(rest) = base.strip_prefix(pfx) {
+            let core = rest.split('|').next().unwrap_or(rest).trim();
+            if !core.is_empty() {
+                return Some(core);
+            }
+        }
+    }
+    Some(base)
+}
+
+/// Canonical 4-character ASCII alphanumeric PDB stem parser returning uppercase bytes.
+#[inline]
+#[must_use]
+pub fn parse_pdb_id_4_upper(raw: &str) -> Option<[u8; 4]> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    Some([
+        bytes[0].to_ascii_uppercase(),
+        bytes[1].to_ascii_uppercase(),
+        bytes[2].to_ascii_uppercase(),
+        bytes[3].to_ascii_uppercase(),
+    ])
+}
+
+/// Returns `true` iff `tok` matches a 4-character PDB ID with optional `_<chain>` or `.<chain>` suffix.
+#[inline]
+#[must_use]
+pub fn is_pdb_id_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    if !bytes[1..4].iter().all(u8::is_ascii_alphanumeric)
+        || !bytes[1..4].iter().any(u8::is_ascii_alphabetic)
+    {
+        return false;
+    }
+    if bytes.len() == 4 {
+        return true;
+    }
+    if matches!(bytes[4], b'_' | b'.') {
+        let suffix = &bytes[5..];
+        return (1..=4).contains(&suffix.len()) && suffix.iter().all(u8::is_ascii_alphanumeric);
+    }
+    false
+}
+
+/// Returns `true` iff `tok` matches a Pfam family accession (`PF\d{5}(.\d+)?`).
+#[inline]
+#[must_use]
+pub fn is_pfam_id_token(tok: &str) -> bool {
+    let base = tok.split('.').next().unwrap_or(tok);
+    let b = base.as_bytes();
+    b.len() == 7
+        && b[0].eq_ignore_ascii_case(&b'P')
+        && b[1].eq_ignore_ascii_case(&b'F')
+        && b[2..7].iter().all(u8::is_ascii_digit)
+}
+
+/// Returns `true` iff `tok` matches an Ensembl gene/transcript/protein identifier (`ENS...[GTP]\d{11}`).
+#[inline]
+#[must_use]
+pub fn is_ensembl_id_token(tok: &str) -> bool {
+    let base = match tok.split_once('.') {
+        Some((lhs, ver)) => {
+            if ver.is_empty() || !ver.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            lhs
+        }
+        None => tok,
+    };
+    let b = base.as_bytes();
+    if !(15..=21).contains(&b.len()) || !b[..3].eq_ignore_ascii_case(b"ENS") {
+        return false;
+    }
+    let digits_start = b.len() - 11;
+    let kind_byte = b[digits_start - 1].to_ascii_uppercase();
+    matches!(kind_byte, b'G' | b'T' | b'P')
+        && b[3..digits_start - 1].iter().all(u8::is_ascii_alphabetic)
+        && b[digits_start..].iter().all(u8::is_ascii_digit)
+}
+
+/// Returns `true` iff `tok` matches a `UniParc` accession (`UPI0[0-9A-Fa-f]{6,}`).
+#[inline]
+#[must_use]
+pub fn is_uniparc_id_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 10
+        && b[..4].eq_ignore_ascii_case(b"UPI0")
+        && b[4..].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Returns `true` iff `tok` matches an `AlphaFold` DB identifier (`AF-<AC>-F<digits>...`).
+#[inline]
+#[must_use]
+pub fn is_afdb_id_token(tok: &str) -> bool {
+    let Some(after_af) = tok
+        .get(3..)
+        .filter(|_| tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("AF-")))
+    else {
+        return false;
+    };
+    let Some((acc, rest)) = after_af.split_once('-') else {
+        return false;
+    };
+    if !(6..=16).contains(&acc.len())
+        || !acc.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !acc.bytes().any(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let frag = rest.split_once('-').map_or(rest, |(f, _)| f);
+    let fb = frag.as_bytes();
+    fb.len() >= 2 && fb[0].eq_ignore_ascii_case(&b'F') && fb[1..].iter().all(u8::is_ascii_digit)
+}
+
+/// Returns `true` iff `tok` matches a `UniRef` cluster identifier (`UniRef..._...`).
+#[inline]
+#[must_use]
+pub fn is_uniref_id_token(tok: &str) -> bool {
+    tok.get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("uniref"))
+        && tok.contains('_')
+}
+
+/// Returns `true` iff `tok` is a pipe-delimited database FASTA header token (`sp|...`, `pdb|...`, etc.).
+#[inline]
+#[must_use]
+pub fn is_pipe_db_header_token(tok: &str) -> bool {
+    let Some((prefix, rest)) = tok.split_once('|') else {
+        return false;
+    };
+    !rest.is_empty()
+        && (prefix.eq_ignore_ascii_case("sp")
+            || prefix.eq_ignore_ascii_case("tr")
+            || prefix.eq_ignore_ascii_case("pdb")
+            || prefix.eq_ignore_ascii_case("ref")
+            || prefix.eq_ignore_ascii_case("gb")
+            || prefix.eq_ignore_ascii_case("emb")
+            || prefix.eq_ignore_ascii_case("dbj")
+            || rest.contains('|'))
+}
+
+/// Returns `true` iff `tok` is a compact underscore-joined identifier (`<alnum>_<alnum/._->`, `<= 48 B`).
+#[inline]
+#[must_use]
+pub fn is_underscore_identifier_token(tok: &str) -> bool {
+    if tok.len() > 48 {
+        return false;
+    }
+    let Some((lhs, rhs)) = tok.split_once('_') else {
+        return false;
+    };
+    !lhs.is_empty()
+        && !rhs.is_empty()
+        && lhs.bytes().all(|b| b.is_ascii_alphanumeric())
+        && rhs
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Returns `true` iff a single-line trimmed input looks like a pasted database accession token
+/// rather than a polypeptide or nucleotide sequence.
+#[inline]
+#[must_use]
+pub fn is_pasted_accession_input(trimmed: &str) -> bool {
+    let mut words = trimmed.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let is_single_token = words.next().is_none();
+    if is_pipe_db_header_token(first)
+        || is_uniref_id_token(first)
+        || is_uniparc_id_token(first)
+        || is_afdb_id_token(first)
+    {
+        return true;
+    }
+    if !is_single_token {
+        return false;
+    }
+    let bare = first.trim_end_matches([',', ';']);
+    is_canonical_uniprot_accession(bare)
+        || is_pdb_id_token(bare)
+        || is_pfam_id_token(bare)
+        || is_ensembl_id_token(bare)
+        || is_underscore_identifier_token(bare)
 }
 
 /// Closed 1-byte discrete clade-depth tier ordered monotonically (`Singleton < Shallow2To4 <
@@ -165,5 +553,78 @@ mod tests {
         assert!(ClusterDepthTier::Singleton < ClusterDepthTier::Shallow2To4);
         assert!(ClusterDepthTier::Shallow2To4 < ClusterDepthTier::Moderate5To15);
         assert!(ClusterDepthTier::Moderate5To15 < ClusterDepthTier::Deep16Plus);
+    }
+
+    #[test]
+    fn canonical_uniprot_stem_and_accession_classifiers_cover_wrappers_and_reject_non_uniprot() {
+        assert_eq!(
+            extract_canonical_uniprot_stem("UniRef100_P01857"),
+            Some("P01857")
+        );
+        assert_eq!(
+            extract_canonical_uniprot_stem("UniRef30_A0A0B4J1X5"),
+            Some("A0A0B4J1X5")
+        );
+        assert_eq!(
+            extract_canonical_uniprot_stem("AF-P04637-F1-model_v4/1-200"),
+            Some("P04637")
+        );
+        assert_eq!(
+            extract_canonical_uniprot_stem("sp|P00533|EGFR_HUMAN"),
+            Some("P00533")
+        );
+        assert_eq!(
+            extract_canonical_uniprot_stem("P00533_HUMAN/712-979"),
+            Some("P00533")
+        );
+        assert_eq!(extract_canonical_uniprot_stem("P04637-F1"), Some("P04637"));
+        assert_eq!(
+            extract_canonical_uniprot_stem("UniRef100_UPI0001234567"),
+            None
+        );
+        assert_eq!(extract_canonical_uniprot_stem("1N8Z_A"), None);
+        assert_eq!(extract_canonical_uniprot_stem("PF00069"), None);
+
+        assert_eq!(
+            ReferenceAccessionTier::classify_uniprot_stem("P04637"),
+            ReferenceAccessionTier::ReviewedSwissProt
+        );
+        assert_eq!(
+            ReferenceAccessionTier::classify_uniprot_stem("A0A0B4J1X5"),
+            ReferenceAccessionTier::TrEmbl
+        );
+        assert_eq!(
+            ReferenceAccessionTier::classify_uniprot_stem("1N8Z_A"),
+            ReferenceAccessionTier::UniParcUpi
+        );
+        assert!(ReferenceAccessionTier::ReviewedSwissProt.is_canonical_uniprot());
+        assert!(ReferenceAccessionTier::TrEmbl.is_canonical_uniprot());
+        assert!(!ReferenceAccessionTier::UniParcUpi.is_canonical_uniprot());
+        assert_eq!(
+            ReferenceAccessionTier::UniParcUpi.better(ReferenceAccessionTier::TrEmbl),
+            ReferenceAccessionTier::TrEmbl
+        );
+        assert_eq!(
+            ReferenceAccessionTier::TrEmbl.better(ReferenceAccessionTier::ReviewedSwissProt),
+            ReferenceAccessionTier::ReviewedSwissProt
+        );
+
+        assert_eq!(normalize_accession_probe("AF-P00918-F1"), Some("P00918"));
+        assert_eq!(
+            normalize_accession_probe("sp|P00918|CAH2_HUMAN/1-260"),
+            Some("P00918")
+        );
+        assert_eq!(normalize_accession_probe("1n8z_A/1-200"), Some("1n8z_A"));
+        assert_eq!(normalize_accession_probe("   "), None);
+
+        assert_eq!(parse_pdb_id_4_upper("1n8z"), Some(*b"1N8Z"));
+        assert_eq!(parse_pdb_id_4_upper("1N8Z_A"), None);
+        assert!(is_pasted_accession_input("P42212"));
+        assert!(is_pasted_accession_input("1BZ1_A"));
+        assert!(is_pasted_accession_input("PF00069.25"));
+        assert!(is_pasted_accession_input("ENSP00000269305.4"));
+        assert!(is_pasted_accession_input("AF-P04637-F1-model_v4"));
+        assert!(is_pasted_accession_input("sp|P00918|CAH2_HUMAN"));
+        assert!(!is_pasted_accession_input("ACDEFGHIKLMNPQRSTVWY"));
     }
 }

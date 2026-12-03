@@ -494,24 +494,7 @@ pub(crate) fn detect_periodic_tandem_repeat(
 }
 
 fn extract_canonical_uniprot_gene_stem(raw: &str) -> Option<String> {
-    use pvault_storage::p3d::{AccessionDomainQuery, AfdbModelSelector};
-    use pvault_storage::pdom::{extract_uniprot_protein_stem, is_canonical_uniprot_accession};
-
-    let cleaned = raw.trim().strip_prefix("UniRef30_").unwrap_or(raw.trim());
-    if let Some(af) = AfdbModelSelector::parse(cleaned)
-        && is_canonical_uniprot_accession(af.ac)
-    {
-        return Some(af.ac.to_ascii_uppercase());
-    }
-    let stem = extract_uniprot_protein_stem(cleaned);
-    if is_canonical_uniprot_accession(stem) {
-        return Some(stem.to_ascii_uppercase());
-    }
-    let pa = AccessionDomainQuery::parse(cleaned);
-    if is_canonical_uniprot_accession(pa.bare_accession) {
-        return Some(pa.bare_accession.to_ascii_uppercase());
-    }
-    None
+    pvault_core::types::extract_canonical_uniprot_stem(raw).map(str::to_ascii_uppercase)
 }
 
 fn resolve_composite_domain_parent_gene(

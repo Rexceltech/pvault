@@ -1498,6 +1498,101 @@ pub fn inferred_len_bounds_for_mw(min_da: f32, max_da: f32) -> (u16, u16) {
     (min_len, max_len)
 }
 
+/// Wootton & Federhen (1993) Shannon sequence entropy threshold (bits) below which a protein
+/// query or `.p3d` template is rejected as a zero-complexity homopolymer / cryo-EM poly-`ALA`
+/// backbone-only trace (`INV-W4C-POLYALA-ENTROPY-4`).
+pub const LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS: f64 = 0.5;
+
+/// Computes exact Wootton & Federhen (1993) Shannon sequence entropy (in bits, `f64`) from a
+/// stack-allocated 26-symbol [`Residue`] count histogram (`INV-W4C-POLYALA-ENTROPY-4`).
+///
+/// Derives exact `total = sum(counts)` in `u64` directly from the histogram so normalization
+/// (`sum(p) == 1`) holds by construction and `total <= 26 * u32::MAX < 2^37 < 2^53` fits
+/// losslessly in IEEE-754 `f64`. Returns `0.0` for all-zero histograms.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "sum of 26 u32 counts is <= 26 * u32::MAX (< 2^37), fitting losslessly in IEEE-754 f64 mantissa (53 bits)"
+)]
+pub fn shannon_entropy_from_counts(counts: &[u32; Residue::COUNT]) -> f64 {
+    let total: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+    if total == 0 {
+        return 0.0;
+    }
+    let inv_n = 1.0_f64 / (total as f64);
+    let mut entropy = 0.0_f64;
+    for &c in counts {
+        if c > 0 {
+            let p = f64::from(c) * inv_n;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy.max(0.0)
+}
+
+/// Returns `true` iff a 26-symbol [`Residue`] count histogram is empty (`total == 0`) or has
+/// Wootton & Federhen (1993) Shannon entropy `< 0.5` bits (`INV-W4C-POLYALA-ENTROPY-4`).
+///
+/// Exact Schur-concavity fast path: for any normalized distribution (`sum(counts) == N > 0`) with
+/// maximum symbol probability `p_max <= 0.88`, binary entropy satisfies
+/// `H(p) >= H2(p_max) >= H2(0.88) ~= 0.52936 > 0.5` bits unconditionally, avoiding all
+/// `f64::log2` evaluations on normal proteins with `0 ULP` exact parity. Uses exact `u64`
+/// arithmetic (`26 * u32::MAX * 100 < 2^44 < u64::MAX`), overflow-free on both 64-bit and `wasm32`.
+#[inline]
+#[must_use]
+pub fn counts_are_low_complexity(counts: &[u32; Residue::COUNT]) -> bool {
+    let mut total = 0u64;
+    let mut max_count = 0u32;
+    for &c in counts {
+        total += u64::from(c);
+        if c > max_count {
+            max_count = c;
+        }
+    }
+    if total == 0 {
+        return true;
+    }
+    if u64::from(max_count) * 100 <= total * 88 {
+        return false;
+    }
+    shannon_entropy_from_counts(counts) < LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS
+}
+
+/// Accumulates a 26-symbol [`Residue`] count histogram over `residues` in a single $O(N)$ pass.
+#[inline]
+#[must_use]
+pub fn count_residues_26(residues: &[Residue]) -> [u32; Residue::COUNT] {
+    let mut counts = [0u32; Residue::COUNT];
+    for &r in residues {
+        counts[r.as_usize()] = counts[r.as_usize()].saturating_add(1);
+    }
+    counts
+}
+
+/// Computes Wootton & Federhen (1993) Shannon sequence entropy (in bits, `f64`) over `residues`
+/// (all 26 [`Residue`] symbols) in a single $O(N)$ pass with zero heap allocations
+/// (`INV-W4C-POLYALA-ENTROPY-4`).
+#[must_use]
+pub fn shannon_sequence_entropy_bits(residues: &[Residue]) -> f64 {
+    if residues.is_empty() {
+        return 0.0;
+    }
+    let counts = count_residues_26(residues);
+    shannon_entropy_from_counts(&counts)
+}
+
+/// Returns `true` iff `residues` is empty or has Wootton & Federhen (1993) Shannon entropy
+/// `< 0.5` bits (`INV-W4C-POLYALA-ENTROPY-4`), routed through the exact Schur-concavity fast path.
+#[inline]
+#[must_use]
+pub fn is_low_complexity_sequence(residues: &[Residue]) -> bool {
+    if residues.is_empty() {
+        return true;
+    }
+    let counts = count_residues_26(residues);
+    counts_are_low_complexity(&counts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1539,5 +1634,48 @@ mod tests {
         for v in compute_hydropathy_window_19_profile(&full_xi) {
             assert!((v - expected_full).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn shannon_entropy_and_schur_concavity_low_complexity_exact_parity() {
+        // Empty / all-zero histogram must return 0.0 bits and low-complexity == true
+        let empty = [0u32; Residue::COUNT];
+        assert_eq!(shannon_entropy_from_counts(&empty), 0.0);
+        assert!(counts_are_low_complexity(&empty));
+        assert!(is_low_complexity_sequence(&[]));
+
+        // Homopolymer and extreme u32::MAX homopolymer (verifying overflow-free u64 arithmetic)
+        let mut max_homo = [0u32; Residue::COUNT];
+        max_homo[Residue::A.as_usize()] = u32::MAX;
+        assert_eq!(shannon_entropy_from_counts(&max_homo), 0.0);
+        assert!(counts_are_low_complexity(&max_homo));
+
+        // Exhaustive boundary check across 80%..=100% dominant symbol (including 88% Schur boundary)
+        for dominant in 80u32..=100u32 {
+            let mut counts = [0u32; Residue::COUNT];
+            counts[Residue::A.as_usize()] = dominant;
+            counts[Residue::G.as_usize()] = 100 - dominant;
+            let exact =
+                shannon_entropy_from_counts(&counts) < LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS;
+            assert_eq!(
+                counts_are_low_complexity(&counts),
+                exact,
+                "Schur-concavity fast path must match exact entropy at dominant={dominant}/100"
+            );
+        }
+
+        // 88% A + 12% G has H2(0.88) ~= 0.52936 > 0.5; 90% A + 10% G has H2(0.90) ~= 0.469 < 0.5
+        let mut a88 = vec![Residue::A; 88];
+        a88.extend(std::iter::repeat_n(Residue::G, 12));
+        assert!(!is_low_complexity_sequence(&a88));
+        let mut a90 = vec![Residue::A; 90];
+        a90.extend(std::iter::repeat_n(Residue::G, 10));
+        assert!(is_low_complexity_sequence(&a90));
+
+        // Extended IUPAC symbols (X, U, O) are preserved in 26-symbol entropy
+        let mixed_ext = parse_res("ACDEFGHIKLMNPQRSTVWYBZJUOX");
+        let h_ext = shannon_sequence_entropy_bits(&mixed_ext);
+        assert!((h_ext - 26.0_f64.log2()).abs() < 1e-12);
+        assert!(!is_low_complexity_sequence(&mixed_ext));
     }
 }

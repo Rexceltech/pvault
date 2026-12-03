@@ -218,16 +218,6 @@ const fn pdom_full_length_floor_aa(p10: u16, p50: u16) -> usize {
     }
 }
 
-#[inline]
-fn is_classic_6char_uniprot_stem(stem: &str) -> bool {
-    extract_canonical_uniprot_stem(stem).is_some_and(|ac| ac.len() == 6)
-}
-
-#[inline]
-fn has_canonical_uniprot_stem(stem: &str) -> bool {
-    extract_canonical_uniprot_stem(stem).is_some()
-}
-
 /// Exact integer basis-point ratio `min(num, den) * 10_000 / den` (`0` when `den == 0`).
 #[inline]
 fn ratio_capped_bp(num: usize, den: usize) -> u32 {
@@ -308,44 +298,6 @@ fn deterministic_span_digest(spans: &[LabeledDomainSpan]) -> (std::cmp::Reverse<
 /// to the `[95%, 100%]` same-protein band (`INV-1`).
 type PdomParentAuthority = (bool, u32, bool, u32);
 
-/// Closed 1-byte `UniProtKB` accession authority tier for `.pdom` candidate provenance (`INV-1`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-enum UniProtAccessionTier {
-    /// Non-UniProt or unannotated accession stem.
-    #[default]
-    Other = 0,
-    /// Canonical 10-character UniProtKB/TrEMBL accession stem (e.g. `A0A...`).
-    Canonical10Char = 1,
-    /// Curated classic 6-character Swiss-Prot/UniProtKB accession stem (e.g. `P69905`, `P42212`).
-    Classic6Char = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<UniProtAccessionTier>() == 1);
-
-impl UniProtAccessionTier {
-    #[inline]
-    fn from_stem(stem: &str) -> Self {
-        if is_classic_6char_uniprot_stem(stem) {
-            Self::Classic6Char
-        } else if has_canonical_uniprot_stem(stem) {
-            Self::Canonical10Char
-        } else {
-            Self::Other
-        }
-    }
-
-    #[inline]
-    const fn is_canonical(self) -> bool {
-        !matches!(self, Self::Other)
-    }
-
-    #[inline]
-    const fn is_classic_6char(self) -> bool {
-        matches!(self, Self::Classic6Char)
-    }
-}
-
 /// Closed 1-byte span presence tier for `PdomProjectionRank`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -378,7 +330,7 @@ enum PdomIntactnessStatus {
 
 const PDOM_SAME_PROTEIN_ID_CAP_BP: u32 = 9_500;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct PdomProjectionResult {
     spans: Vec<LabeledDomainSpan>,
     truncated_domain: Option<PdomDomainTruncation>,
@@ -387,14 +339,31 @@ struct PdomProjectionResult {
     parent_meets_full_length_floor: bool,
     exact_id_bp: u32,
     min_parent_canon_len_bp: u32,
-    uniprot_tier: UniProtAccessionTier,
+    uniprot_tier: pvault_core::types::ReferenceAccessionTier,
+}
+
+impl Default for PdomProjectionResult {
+    fn default() -> Self {
+        Self {
+            spans: Vec::new(),
+            truncated_domain: None,
+            truncated_locus: None,
+            has_canonical_bounds: false,
+            parent_meets_full_length_floor: false,
+            exact_id_bp: 0,
+            min_parent_canon_len_bp: 0,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::UniParcUpi,
+        }
+    }
 }
 
 impl PdomProjectionResult {
     #[inline]
     fn with_stem_provenance(mut self, stem: Option<&str>) -> Self {
         if let Some(s) = stem {
-            self.uniprot_tier = self.uniprot_tier.max(UniProtAccessionTier::from_stem(s));
+            self.uniprot_tier = self
+                .uniprot_tier
+                .better(pvault_core::types::ReferenceAccessionTier::classify_uniprot_stem(s));
         }
         self
     }
@@ -409,7 +378,7 @@ impl PdomProjectionResult {
         (
             self.parent_meets_full_length_floor,
             capped,
-            self.uniprot_tier.is_classic_6char(),
+            self.uniprot_tier.is_reviewed_swissprot(),
             self.exact_id_bp,
         )
     }
@@ -431,7 +400,7 @@ impl PdomProjectionResult {
             && self.has_canonical_bounds
             && self.truncated_domain.is_none()
             && self.parent_meets_full_length_floor
-            && self.uniprot_tier.is_classic_6char()
+            && self.uniprot_tier.is_reviewed_swissprot()
             && construct_len > 0
             && usize::try_from(union_span_coverage_aa(&self.spans))
                 .unwrap_or(0)
@@ -545,7 +514,7 @@ impl PdomProjectionRank {
             covered_construct_aa: union_span_coverage_aa(&res.spans),
             min_completeness_bp: min_span_completeness_bp(&res.spans),
             capped_exact_id_bp,
-            is_classic_6char_uniprot: res.uniprot_tier.is_classic_6char(),
+            is_classic_6char_uniprot: res.uniprot_tier.is_reviewed_swissprot(),
             exact_id_bp: res.exact_id_bp,
             intact_status: if res.has_canonical_bounds
                 && res.truncated_domain.is_none()
@@ -556,7 +525,7 @@ impl PdomProjectionRank {
                 PdomIntactnessStatus::TruncatedOrUnbounded
             },
             min_parent_canon_len_bp: res.min_parent_canon_len_bp,
-            is_canonical_uniprot: res.uniprot_tier.is_canonical(),
+            is_canonical_uniprot: res.uniprot_tier.is_canonical_uniprot(),
             span_count: u16::try_from(res.spans.len()).unwrap_or(u16::MAX),
             truncation_tie_key: trunc_key,
             span_digest: deterministic_span_digest(&res.spans),
@@ -730,49 +699,14 @@ fn push_unique_stem(out: &mut Vec<String>, cand: &str) {
     }
 }
 
-fn strip_afdb_tile_suffix(s: &str) -> Option<&str> {
-    let (prefix, frag) = s.rsplit_once("-F")?;
-    if frag.is_empty() || !frag.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    is_canonical_uniprot_accession(prefix).then_some(prefix)
-}
-
-#[inline]
-fn strip_uniref30_prefix(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed.strip_prefix("UniRef30_").unwrap_or(trimmed)
-}
-
-/// Extracts a canonical 6- or 10-character `UniProtKB` accession stem from `raw`, returning `None`
-/// for `UniParc` (`UPI...`) or non-`UniProtKB` accessions (`INV-1B-1`).
-#[inline]
-pub(crate) fn extract_canonical_uniprot_stem(raw: &str) -> Option<&str> {
-    let cleaned = strip_uniref30_prefix(raw);
-    if let Some(af) = AfdbModelSelector::parse(cleaned)
-        && is_canonical_uniprot_accession(af.ac)
-    {
-        return Some(af.ac);
-    }
-    let stem = extract_uniprot_protein_stem(cleaned);
-    if is_canonical_uniprot_accession(stem) {
-        return Some(stem);
-    }
-    if let Some(base_ac) = strip_afdb_tile_suffix(stem) {
-        return Some(base_ac);
-    }
-    let pa = AccessionDomainQuery::parse(cleaned);
-    if is_canonical_uniprot_accession(pa.bare_accession) {
-        return Some(pa.bare_accession);
-    }
-    strip_afdb_tile_suffix(pa.stem_without_range)
-}
+pub(crate) use pvault_core::types::extract_canonical_uniprot_stem;
 
 /// Returns `true` iff `raw` denotes a `UniParc` (`UPI...`) accession (`INV-1B-1`).
 #[cfg(test)]
 #[inline]
 pub(crate) fn is_uniparc_accession(raw: &str) -> bool {
-    let cleaned = strip_uniref30_prefix(raw);
+    let trimmed = raw.trim();
+    let cleaned = trimmed.strip_prefix("UniRef30_").unwrap_or(trimmed);
     let stem = extract_uniprot_protein_stem(cleaned);
     stem.len() >= 10
         && stem
@@ -788,18 +722,15 @@ fn push_expanded_query_stems(out: &mut Vec<String>, raw: &str) {
     if let Some(af) = AfdbModelSelector::parse(trimmed) {
         push_unique_stem(out, af.ac);
     }
+    if let Some(canon) = extract_canonical_uniprot_stem(trimmed) {
+        push_unique_stem(out, canon);
+    }
     let pa = AccessionDomainQuery::parse(trimmed);
     if is_canonical_uniprot_accession(pa.bare_accession) {
         push_unique_stem(out, pa.bare_accession);
     }
-    if let Some(base_ac) = strip_afdb_tile_suffix(pa.stem_without_range) {
-        push_unique_stem(out, base_ac);
-    }
     push_unique_stem(out, pa.stem_without_range);
     let stem = extract_uniprot_protein_stem(trimmed);
-    if let Some(base_ac) = strip_afdb_tile_suffix(stem) {
-        push_unique_stem(out, base_ac);
-    }
     push_unique_stem(out, stem);
     let before_slash = trimmed.split('/').next().unwrap_or(trimmed);
     if let Some((prefix, rest)) = before_slash.split_once('|')
@@ -1392,7 +1323,7 @@ fn project_canonical_domains_with_parent(
         parent_meets_full_length_floor,
         exact_id_bp,
         min_parent_canon_len_bp,
-        uniprot_tier: UniProtAccessionTier::Other,
+        uniprot_tier: pvault_core::types::ReferenceAccessionTier::UniParcUpi,
     }
 }
 
@@ -4416,7 +4347,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             parent_meets_full_length_floor,
             exact_id_bp,
             min_parent_canon_len_bp,
-            uniprot_tier: UniProtAccessionTier::Other,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::UniParcUpi,
         }
     }
 }
@@ -4882,7 +4813,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: false,
             exact_id_bp: 9_800,
             min_parent_canon_len_bp: 6_846,
-            uniprot_tier: UniProtAccessionTier::Canonical10Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::TrEmbl,
         };
         let full = PdomProjectionResult {
             spans: vec![mk_span(27, 137, "PF00042", Some((105, 111)))],
@@ -4892,7 +4823,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 9_900,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         for pair in [
             [(partial.clone(), "A0A1234567"), (full.clone(), "P69905")],
@@ -4929,7 +4860,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 10_000,
             min_parent_canon_len_bp: 9_876,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let longer_sib = PdomProjectionResult {
             spans: vec![mk_span(1, 160, "PF00959", Some((121, 162)))],
@@ -4939,7 +4870,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 8_800,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let mut r1 = PdomBatchRanker::default();
         r1.push(longer_sib, Some("P00721"));
@@ -4955,7 +4886,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 10_000,
             min_parent_canon_len_bp: 9_142,
-            uniprot_tier: UniProtAccessionTier::Canonical10Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::TrEmbl,
         };
         let div_sp = PdomProjectionResult {
             spans: vec![mk_span(1, 160, "PF09999", Some((120, 175)))],
@@ -4965,7 +4896,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 8_600,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let mut r2 = PdomBatchRanker::default();
         r2.push(div_sp, Some("P12345"));
@@ -4988,7 +4919,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 10_000,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let shorter_div_sp = PdomProjectionResult {
             spans: vec![mk_span(1, 210, "PF00194", Some((112, 235)))],
@@ -4998,7 +4929,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 9_200,
             min_parent_canon_len_bp: 9_361,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let mut r_mod = PdomBatchRanker::default();
         r_mod.push(shorter_div_sp, Some("P00919"));
@@ -5014,7 +4945,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 10_000,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let gfp_orf_sib = PdomProjectionResult {
             spans: vec![mk_span(1, 157, "PF01353", Some((78, 211)))],
@@ -5024,7 +4955,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 9_800,
             min_parent_canon_len_bp: 8_009,
-            uniprot_tier: UniProtAccessionTier::Canonical10Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::TrEmbl,
         };
         let mut r_sev = PdomBatchRanker::default();
         r_sev.push(gfp_orf_sib, Some("A0A0000001"));
@@ -5042,7 +4973,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 10_000,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let same_tier_sib = PdomProjectionResult {
             spans: vec![mk_span(1, 170, "PF08888", Some((140, 200)))],
@@ -5052,7 +4983,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 9_600,
             min_parent_canon_len_bp: 9_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let mut r_b3 = PdomBatchRanker::default();
         r_b3.push(same_tier_sib, Some("P88889"));
@@ -5074,7 +5005,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 9_900,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let two_dom_chop = PdomProjectionResult {
             spans: vec![mk_span(1, 100, "PF00001", Some((80, 100)))],
@@ -5084,7 +5015,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 9_900,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let mut r_multi = PdomBatchRanker::default();
         r_multi.push(dom1_only, Some("P11111"));
@@ -5103,7 +5034,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: false,
             exact_id_bp: 10_000,
             min_parent_canon_len_bp: 0,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let bounded_0span = PdomProjectionResult {
             spans: Vec::new(),
@@ -5113,7 +5044,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 10_000,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let mut r_unb = PdomBatchRanker::default();
         r_unb.push(unbounded_win, Some("P77777"));
@@ -5134,7 +5065,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 9_900,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let sp_b = PdomProjectionResult {
             spans: vec![mk_span(1, 132, "PF00042", Some((105, 111)))],
@@ -5144,7 +5075,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 9_900,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Classic6Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt,
         };
         let mut r_ab = PdomBatchRanker::default();
         r_ab.push(sp_a.clone(), Some("P69905"));
@@ -5167,7 +5098,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 6_300,
             min_parent_canon_len_bp: 9_457,
-            uniprot_tier: UniProtAccessionTier::Canonical10Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::TrEmbl,
         };
         let distant_pf13416 = PdomProjectionResult {
             spans: vec![mk_span(23, 350, "PF13416", Some((260, 320)))],
@@ -5177,7 +5108,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 3_600,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Canonical10Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::TrEmbl,
         };
         for pair in [
             [
@@ -5260,7 +5191,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 5_000,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Canonical10Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::TrEmbl,
         };
         let cand_b = PdomProjectionResult {
             spans: Vec::new(),
@@ -5270,7 +5201,7 @@ mod pdom_truncation_tests {
             parent_meets_full_length_floor: true,
             exact_id_bp: 8_000,
             min_parent_canon_len_bp: 10_000,
-            uniprot_tier: UniProtAccessionTier::Canonical10Char,
+            uniprot_tier: pvault_core::types::ReferenceAccessionTier::TrEmbl,
         };
         let merged = PdomBatchRanker::merge_two(cand_a, cand_b);
         assert!(merged.spans.is_empty());

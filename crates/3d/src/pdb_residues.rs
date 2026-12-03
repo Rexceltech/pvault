@@ -175,34 +175,7 @@ pub fn decode_hybrid36_i32(raw: &[u8]) -> Option<i32> {
 #[inline]
 #[must_use]
 pub const fn residue_to_three_letter(res: Residue) -> &'static str {
-    match res {
-        Residue::A => "ALA",
-        Residue::C => "CYS",
-        Residue::D => "ASP",
-        Residue::E => "GLU",
-        Residue::F => "PHE",
-        Residue::G => "GLY",
-        Residue::H => "HIS",
-        Residue::I => "ILE",
-        Residue::K => "LYS",
-        Residue::L => "LEU",
-        Residue::M => "MET",
-        Residue::N => "ASN",
-        Residue::O => "PYL",
-        Residue::P => "PRO",
-        Residue::Q => "GLN",
-        Residue::R => "ARG",
-        Residue::S => "SER",
-        Residue::T => "THR",
-        Residue::U => "SEC",
-        Residue::V => "VAL",
-        Residue::W => "TRP",
-        Residue::Y => "TYR",
-        Residue::B => "ASX",
-        Residue::Z => "GLX",
-        Residue::J => "XLE",
-        Residue::X => "UNK",
-    }
+    res.to_three_letter()
 }
 
 /// Zero-allocation conversion of a 3-letter IUPAC amino acid byte slice (`b"ALA"`, `b"MSE"`, `b"SEC"`, ...)
@@ -210,42 +183,7 @@ pub const fn residue_to_three_letter(res: Residue) -> &'static str {
 #[inline]
 #[must_use]
 pub const fn parse_three_letter_residue_bytes(comp_bytes: &[u8]) -> Option<Residue> {
-    let [b0, b1, b2] = *trim_ascii_fast(comp_bytes) else {
-        return None;
-    };
-    match &[
-        b0.to_ascii_uppercase(),
-        b1.to_ascii_uppercase(),
-        b2.to_ascii_uppercase(),
-    ] {
-        b"ALA" => Some(Residue::A),
-        b"CYS" | b"CSO" | b"CSD" | b"CME" | b"CSS" => Some(Residue::C),
-        b"ASP" | b"IAS" => Some(Residue::D),
-        b"GLU" | b"PCA" | b"CGU" => Some(Residue::E),
-        b"PHE" => Some(Residue::F),
-        b"GLY" => Some(Residue::G),
-        b"HIS" | b"HID" | b"HIE" | b"HIP" | b"HSD" | b"HSE" | b"HSP" => Some(Residue::H),
-        b"ILE" => Some(Residue::I),
-        b"LYS" | b"MLY" | b"KCX" | b"LLP" => Some(Residue::K),
-        b"LEU" => Some(Residue::L),
-        b"MET" | b"MSE" | b"FME" => Some(Residue::M),
-        b"ASN" => Some(Residue::N),
-        b"PYL" => Some(Residue::O),
-        b"PRO" | b"HYP" => Some(Residue::P),
-        b"GLN" => Some(Residue::Q),
-        b"ARG" => Some(Residue::R),
-        b"SER" | b"SEP" => Some(Residue::S),
-        b"THR" | b"TPO" => Some(Residue::T),
-        b"SEC" => Some(Residue::U),
-        b"VAL" => Some(Residue::V),
-        b"TRP" => Some(Residue::W),
-        b"TYR" | b"PTR" | b"TYS" => Some(Residue::Y),
-        b"ASX" => Some(Residue::B),
-        b"GLX" => Some(Residue::Z),
-        b"XLE" => Some(Residue::J),
-        b"UNK" | b"XAA" => Some(Residue::X),
-        _ => None,
-    }
+    Residue::from_three_letter_pdb_bytes(trim_ascii_fast(comp_bytes))
 }
 
 /// Converts a 3-letter IUPAC amino acid code (`"ALA"`, `"MSE"`, `"SEC"`, ...) to [`Residue`].
