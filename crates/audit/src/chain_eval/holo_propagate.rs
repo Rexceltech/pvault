@@ -16,6 +16,7 @@ use super::frames::{
     is_unmodeled_or_low_complexity_p3d_template,
 };
 use crate::projection::AtomConstructProjection;
+use pvault_3d::math::dist_sq;
 use pvault_core::biophysics::{ApoDonorShellGeometryGrade, CofactorBayesianPosterior};
 pub(crate) use pvault_core::types::CanonicalCofactorGroup;
 use pvault_core::types::{
@@ -25,9 +26,7 @@ use pvault_core::types::{
 };
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::{
-    EnsembleResolutionSource, P3dPinnedIndexView, P3dStructuralSearchHitDto, StructureVaultReader,
-};
+use pvault_storage::p3d::{P3dPinnedIndexView, P3dStructuralSearchHitDto, StructureVaultReader};
 use std::borrow::Cow;
 
 pub(crate) const HOLO_PROPAGATION_MIN_PCT_ID: u8 = 85;
@@ -730,7 +729,7 @@ fn try_resolve_p3d_cof2_sites<'a>(
     bio_cofactors: &[CofactorCode],
     target_acc: Option<&[u8; 16]>,
 ) -> Option<Vec<ResolvedLigandSite<'a>>> {
-    let EnsembleResolutionSource::LinkedStructureVault { chain_id } = holo_ctx.resolved_3d.source;
+    let chain_id = holo_ctx.chain_id();
     let p3d_view = p3d.index_view();
     let chain_entry = p3d_view.chain_entry(chain_id)?;
     let entries: Vec<LigandContactEntry<'a>> = p3d.chain_ligand_entries_iter(chain_id).collect();
@@ -883,12 +882,7 @@ fn has_compact_3donor_shell(
             .iter()
             .filter(|&&b| {
                 atoms0.get(b).is_some_and(|other| {
-                    let (dx, dy, dz) = (
-                        anchor.cb[0] - other.cb[0],
-                        anchor.cb[1] - other.cb[1],
-                        anchor.cb[2] - other.cb[2],
-                    );
-                    let sq = dx * dx + dy * dy + dz * dz;
+                    let sq = dist_sq(anchor.cb, other.cb);
                     sq.is_finite() && sq <= COMPACT_METAL_SHELL_CB_MAX_SQ
                 })
             })
@@ -922,12 +916,7 @@ fn compute_alkaline_mean_ca_neighbors_10a(
             .enumerate()
             .filter(|&(j, o)| {
                 a_idx.abs_diff(j) > 1 && {
-                    let (dx, dy, dz) = (
-                        anchor.ca[0] - o.ca[0],
-                        anchor.ca[1] - o.ca[1],
-                        anchor.ca[2] - o.ca[2],
-                    );
-                    let sq = dx * dx + dy * dy + dz * dz;
+                    let sq = dist_sq(anchor.ca, o.ca);
                     sq.is_finite() && sq <= ALKALINE_BURIAL_CA_RADIUS_SQ
                 }
             })
@@ -1155,12 +1144,7 @@ fn sites_spatially_colocalized(
         };
         b.iter().any(|&ib| {
             atoms0.get(usize::from(ib)).is_some_and(|bb| {
-                let (dx, dy, dz) = (
-                    ba.cb[0] - bb.cb[0],
-                    ba.cb[1] - bb.cb[1],
-                    ba.cb[2] - bb.cb[2],
-                );
-                let sq = dx * dx + dy * dy + dz * dz;
+                let sq = dist_sq(ba.cb, bb.cb);
                 sq.is_finite() && sq <= COMPACT_METAL_SHELL_CB_MAX_SQ
             })
         })
@@ -3376,18 +3360,6 @@ fn merge_chain_ids_sorted(dst: &mut Vec<u32>, src: &[u32]) {
     }
 }
 
-#[inline]
-fn merge_spans(a: Option<ConstructSpan1>, b: Option<ConstructSpan1>) -> Option<ConstructSpan1> {
-    match (a, b) {
-        (Some(sa), Some(sb)) => ConstructSpan1::from_raw_1based(
-            sa.start_1based().min(sb.start_1based()),
-            sa.end_1based().max(sb.end_1based()),
-        ),
-        (Some(s), None) | (None, Some(s)) => Some(s),
-        (None, None) => None,
-    }
-}
-
 struct AbsorbedCofactorMeta<'a> {
     chain_ids: &'a mut Vec<u32>,
     bayesian_posterior: &'a mut Option<CofactorBayesianPosterior>,
@@ -3469,7 +3441,8 @@ fn merge_into_existing_cofactor_annotation(
             }
         }
     } else if ann.provenance == cofactors[idx].provenance {
-        cofactors[idx].binding_span = merge_spans(cofactors[idx].binding_span, ann.binding_span);
+        cofactors[idx].binding_span =
+            ConstructSpan1::union_opt(cofactors[idx].binding_span, ann.binding_span);
     }
 }
 
@@ -3538,14 +3511,14 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
             .merge_stronger(ann.fe_s_ligation_support);
         if (ann.label.len(), ann.label.as_str()) < (ex.label.len(), ex.label.as_str()) {
             merge_chain_ids_sorted(&mut ann.chain_ids, &ex.chain_ids);
-            ann.binding_span = merge_spans(ann.binding_span, ex.binding_span);
+            ann.binding_span = ConstructSpan1::union_opt(ann.binding_span, ex.binding_span);
             ann.bayesian_posterior = post;
             ann.pdb_holo_occupancy = occ;
             ann.fe_s_ligation_support = fes_sup;
             *ex = ann;
         } else {
             merge_chain_ids_sorted(&mut ex.chain_ids, &ann.chain_ids);
-            ex.binding_span = merge_spans(ex.binding_span, ann.binding_span);
+            ex.binding_span = ConstructSpan1::union_opt(ex.binding_span, ann.binding_span);
             ex.bayesian_posterior = post;
             ex.pdb_holo_occupancy = occ;
             ex.fe_s_ligation_support = fes_sup;

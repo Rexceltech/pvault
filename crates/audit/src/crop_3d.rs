@@ -23,10 +23,10 @@ use super::domak_3d::{Domak3dInput, template_crop_induces_domain_truncation};
 use super::linkers_orthologs::LabeledDomainSpan;
 use super::projection::AtomConstructProjection;
 use super::structural_model::{AdmittedDomainTemplate, DomainResidueMap};
+use pvault_3d::math::{dist_sq, sym3x3_eigenvalues_desc};
 use pvault_3d::{
     MembraneSlabClass, MembraneSlabInput, MembraneSlabResult, PerResidue3dQuality,
-    compute_experimental_bfactor_z_scores, compute_long_range_ca_contact_mask,
-    detect_membrane_slab,
+    compute_long_range_ca_contact_mask, detect_membrane_slab,
 };
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent, CoreAnchorKind,
@@ -692,12 +692,7 @@ impl Prepared3dDisorderContext {
         let atoms0 = &p3d_ctx.atoms0;
         let quality = p3d_ctx.quality_track();
         let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
-        let exp_z = match quality {
-            PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-                Some(compute_experimental_bfactor_z_scores(qs, atoms0.len()))
-            }
-            PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-        };
+        let exp_z = quality.exp_bfactor_z_scores(atoms0.len());
         let lr_atom_mask = compute_long_range_ca_contact_mask(atoms0, gap_runs, quality, 12, 8.0);
         let fold_authority =
             classify_3d_globular_fold_authority(atoms0, quality, exp_z.as_deref(), &lr_atom_mask);
@@ -804,6 +799,8 @@ fn evaluate_subset_fold_authority(
     let Some([lambda_1, _, lambda_3]) = sym3x3_eigenvalues_desc(g) else {
         return Some(GlobularFoldAuthority::NonGlobularExtended);
     };
+    let lambda_1 = lambda_1.max(0.0);
+    let lambda_3 = lambda_3.max(0.0);
     if lambda_1 <= GYRATION_DEGENERATE_LAMBDA_MAX {
         return Some(GlobularFoldAuthority::NonGlobularExtended);
     }
@@ -1455,12 +1452,7 @@ fn template_crop_induces_domak_truncation(
             .map_or(0, ConstructPos1::get),
     );
     let quality = p3d_ctx.quality_track();
-    let exp_z = match quality {
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-            Some(compute_experimental_bfactor_z_scores(qs, n_atoms))
-        }
-        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
+    let exp_z = quality.exp_bfactor_z_scores(n_atoms);
     let mut cropped_atom_to_construct = Vec::with_capacity(proj.atom_to_construct.len());
     let mut masked_plddt = Vec::with_capacity(n_atoms);
     for a_idx in 0..n_atoms {
@@ -3306,7 +3298,7 @@ impl Tm3dCorroborationOutcome {
 
 const TM_3D_RESCUE_MIN_HELIX_AA: usize = 15;
 const TM_3D_RESCUE_MAX_HESSA_DG_KCAL: f32 = 5.0;
-const TM_3D_SLAB_OVERLAP_MIN_AA: usize = 5;
+const TM_3D_SLAB_OVERLAP_MIN_AA: u16 = 5;
 const TM_3D_BUNDLE_PACK_CUTOFF_SQ_A2: f32 = 12.0 * 12.0;
 const TM_3D_BUNDLE_PACK_MIN_CONTACTS: usize = 3;
 /// Spherical triangle-inequality coherence ceiling (`42.0 deg < 45.0 deg`) for multi-pass rescue:
@@ -3342,13 +3334,6 @@ pub(crate) struct DualTrackMembraneSlabs3d {
 }
 
 #[inline]
-fn spans_overlap_min_aa(a: ConstructSpan1, b: ConstructSpan1, min_aa: usize) -> bool {
-    let lo = a.start_1based().max(b.start_1based());
-    let hi = a.end_1based().min(b.end_1based());
-    hi >= lo && usize::from(hi - lo) + 1 >= min_aa
-}
-
-#[inline]
 fn mapped_finite_atom(track: Tm3dTemplateTrack<'_>, q0: usize) -> Option<usize> {
     let a_idx = track.proj.construct_to_atom_usize(q0)?;
     let atom = track.p3d_ctx.atoms0.get(a_idx)?;
@@ -3379,10 +3364,7 @@ fn atom_step_crosses_polymer_gap(
         if !prev.c.iter().all(|v| v.is_finite()) || !next.n.iter().all(|v| v.is_finite()) {
             return true;
         }
-        let dx = next.n[0] - prev.c[0];
-        let dy = next.n[1] - prev.c[1];
-        let dz = next.n[2] - prev.c[2];
-        return dx * dx + dy * dy + dz * dz > pvault_3d::nerf::PEPTIDE_BREAK_C_N_DIST_SQ_MAX;
+        return dist_sq(next.n, prev.c) > pvault_3d::nerf::PEPTIDE_BREAK_C_N_DIST_SQ_MAX;
     }
     false
 }
@@ -3476,7 +3458,7 @@ fn project_slab_result(
                 prev_a = Some(a0);
             }
         }
-        if mapped_cnt < TM_3D_SLAB_OVERLAP_MIN_AA || min_q0 > max_q0 {
+        if mapped_cnt < usize::from(TM_3D_SLAB_OVERLAP_MIN_AA) || min_q0 > max_q0 {
             continue;
         }
         let (Ok(s1), Ok(e1)) = (u16::try_from(min_q0 + 1), u16::try_from(max_q0 + 1)) else {
@@ -3561,10 +3543,7 @@ fn span_packs_against_track_spans(
         let mut contacts = 0usize;
         for &p in &cand_ca {
             for &q in &b_ca {
-                let dx = p[0] - q[0];
-                let dy = p[1] - q[1];
-                let dz = p[2] - q[2];
-                if dx * dx + dy * dy + dz * dz <= TM_3D_BUNDLE_PACK_CUTOFF_SQ_A2 {
+                if dist_sq(p, q) <= TM_3D_BUNDLE_PACK_CUTOFF_SQ_A2 {
                     contacts += 1;
                     if contacts >= TM_3D_BUNDLE_PACK_MIN_CONTACTS {
                         return true;
@@ -3631,9 +3610,10 @@ impl DualTrackMembraneSlabs3d {
     ) -> bool {
         if let Some(ref p) = self.primary
             && p.class == MembraneSlabClass::AlphaTm
-            && p.spans
-                .iter()
-                .any(|s| spans_overlap_min_aa(s.span, span, TM_3D_SLAB_OVERLAP_MIN_AA))
+            && p.spans.iter().any(|s| {
+                s.span
+                    .overlaps_min_residues(span, TM_3D_SLAB_OVERLAP_MIN_AA)
+            })
         {
             return true;
         }
@@ -3641,10 +3621,10 @@ impl DualTrackMembraneSlabs3d {
             return false;
         };
         if a.class != MembraneSlabClass::AlphaTm
-            || !a
-                .spans
-                .iter()
-                .any(|s| spans_overlap_min_aa(s.span, span, TM_3D_SLAB_OVERLAP_MIN_AA))
+            || !a.spans.iter().any(|s| {
+                s.span
+                    .overlaps_min_residues(span, TM_3D_SLAB_OVERLAP_MIN_AA)
+            })
         {
             return false;
         }
@@ -3671,11 +3651,10 @@ impl DualTrackMembraneSlabs3d {
         let Some(beta) = self.active_beta_omp_slab() else {
             return false;
         };
-        if beta
-            .spans
-            .iter()
-            .any(|s| spans_overlap_min_aa(s.span, span, TM_3D_SLAB_OVERLAP_MIN_AA))
-        {
+        if beta.spans.iter().any(|s| {
+            s.span
+                .overlaps_min_residues(span, TM_3D_SLAB_OVERLAP_MIN_AA)
+        }) {
             return true;
         }
         if let (Some(first), Some(last)) = (beta.spans.first(), beta.spans.last())
@@ -3691,72 +3670,6 @@ impl DualTrackMembraneSlabs3d {
         }
         false
     }
-}
-
-/// Exact deterministic $3 \times 3$ symmetric cyclic Jacobi diagonalization returning
-/// `(diagonalized_matrix, eigenvector_columns)` for gyration-tensor planarity checks
-/// (`INV-3D-FIBRIL-PLANARITY-1`).
-fn jacobi_diagonalize_sym3x3(mut mat: [[f64; 3]; 3]) -> ([[f64; 3]; 3], [[f64; 3]; 3]) {
-    let mut vecs = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    for _ in 0..15 {
-        let mut max_off = 0.0f64;
-        for (row_idx, col_idx) in [(0, 1), (0, 2), (1, 2)] {
-            let off_val = mat[row_idx][col_idx];
-            if off_val.abs() > max_off {
-                max_off = off_val.abs();
-            }
-            if off_val.abs() <= 1e-12 {
-                continue;
-            }
-            let tau = (mat[col_idx][col_idx] - mat[row_idx][row_idx]) / (2.0 * off_val);
-            let tan = if tau >= 0.0 {
-                1.0 / (tau + (1.0 + tau * tau).sqrt())
-            } else {
-                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-            };
-            let cos = 1.0 / (1.0 + tan * tan).sqrt();
-            let sin = tan * cos;
-            let diag_r = mat[row_idx][row_idx];
-            let diag_c = mat[col_idx][col_idx];
-            mat[row_idx][row_idx] = diag_r - tan * off_val;
-            mat[col_idx][col_idx] = diag_c + tan * off_val;
-            mat[row_idx][col_idx] = 0.0;
-            mat[col_idx][row_idx] = 0.0;
-            let other = 3 - row_idx - col_idx;
-            let mat_or = mat[other][row_idx];
-            let mat_oc = mat[other][col_idx];
-            mat[other][row_idx] = cos * mat_or - sin * mat_oc;
-            mat[row_idx][other] = mat[other][row_idx];
-            mat[other][col_idx] = sin * mat_or + cos * mat_oc;
-            mat[col_idx][other] = mat[other][col_idx];
-            for row in &mut vecs {
-                let vr = row[row_idx];
-                let vc = row[col_idx];
-                row[row_idx] = cos * vr - sin * vc;
-                row[col_idx] = sin * vr + cos * vc;
-            }
-        }
-        if max_off <= 1e-12 {
-            break;
-        }
-    }
-    (mat, vecs)
-}
-
-/// Returns sorted descending non-negative eigenvalues `[lambda_1, lambda_2, lambda_3]` for a
-/// $3 \times 3$ positive semi-definite symmetric matrix, clamping negative roundoff (`-1e-14`)
-/// to `0.0` before any downstream `.sqrt()` and failing closed (`None`) on non-finite entries.
-fn sym3x3_eigenvalues_desc(mat: [[f64; 3]; 3]) -> Option<[f64; 3]> {
-    let (diag, _) = jacobi_diagonalize_sym3x3(mat);
-    let mut vals = [diag[0][0], diag[1][1], diag[2][2]];
-    for v in &mut vals {
-        if !v.is_finite() {
-            return None;
-        }
-        *v = v.max(0.0);
-    }
-    vals.sort_by(|a, b| b.total_cmp(a));
-    Some(vals)
 }
 
 fn refute_uncorroborated_1d_tm_spans(
@@ -3798,7 +3711,8 @@ fn collect_authoritative_rescue_slab_spans(
             .filter(|tm| {
                 slab.spans.iter().any(|s| {
                     s.tilt_deg <= TM_3D_RESCUE_MAX_ANCHOR_TILT_DEG
-                        && spans_overlap_min_aa(s.span, tm.span, TM_3D_SLAB_OVERLAP_MIN_AA)
+                        && s.span
+                            .overlaps_min_residues(tm.span, TM_3D_SLAB_OVERLAP_MIN_AA)
                 })
             })
             .count()
@@ -3820,7 +3734,8 @@ fn collect_authoritative_rescue_slab_spans(
             for &af_sp in &a.spans {
                 if af_sp.has_internal_polymer_gap
                     || out.iter().any(|s| {
-                        spans_overlap_min_aa(s.span, af_sp.span, TM_3D_SLAB_OVERLAP_MIN_AA)
+                        s.span
+                            .overlaps_min_residues(af_sp.span, TM_3D_SLAB_OVERLAP_MIN_AA)
                     })
                 {
                     continue;

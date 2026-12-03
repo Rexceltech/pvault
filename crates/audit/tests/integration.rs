@@ -6,14 +6,35 @@
     reason = "Integration test assertions"
 )]
 
+#[path = "integration/common.rs"]
+mod common;
+
 #[path = "integration/audit_oracles.rs"]
 mod audit_oracles;
+
+#[path = "integration/biologics_leaders_cbs_canary.rs"]
+mod biologics_leaders_cbs_canary;
+
+#[path = "integration/cofactor_hygiene_canary.rs"]
+mod cofactor_hygiene_canary;
+
+#[path = "integration/dna_orf_canary.rs"]
+mod dna_orf_canary;
+
+#[path = "integration/fitness_batch_canary.rs"]
+mod fitness_batch_canary;
+
+#[path = "integration/realworld_workflow_canary.rs"]
+mod realworld_workflow_canary;
 
 #[path = "integration/wave3_arath_multimer.rs"]
 mod wave3_arath_multimer;
 
 #[path = "integration/wave4_arath_polish.rs"]
 mod wave4_arath_polish;
+
+#[path = "integration/wave5_adversarial_regression.rs"]
+mod wave5_adversarial_regression;
 
 #[path = "integration/wave5_public_corpus.rs"]
 mod wave5_public_corpus;

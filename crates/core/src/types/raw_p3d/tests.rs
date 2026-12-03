@@ -1480,3 +1480,36 @@ fn canonical_cofactor_group_ssot_recognizes_molybdopterin_6mo_pgd_without_breaki
         );
     }
 }
+
+#[test]
+fn raw_assembly_op_is_exact_identity_bounds() {
+    let mut id_op = RawAssemblyOp {
+        rot_3x3: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        trans: [0.0, -0.0, 0.0],
+        source_chain_id: 0,
+        mate_chain_label: RawAssemblyOp::encode_mate_chain_label("A"),
+        flags: ASM_OP_BIOMT_ASSEMBLY1,
+        assembly_id: 1,
+        reserved: [0; 6],
+    };
+    assert!(id_op.is_exact_identity());
+
+    // Composed SE(3) roundoff within 1e-6 remains identity
+    id_op.rot_3x3[0] = 1.0 - 5e-7;
+    id_op.trans[2] = 5e-7;
+    assert!(id_op.is_exact_identity());
+
+    // Non-trivial rotation or translation > 1e-6 rejected
+    let mut moved = id_op;
+    moved.trans[0] = 1e-5;
+    assert!(!moved.is_exact_identity());
+    assert!(!sample_rot_z_op().is_exact_identity());
+
+    // Non-finite fails closed
+    let mut nan_op = id_op;
+    nan_op.rot_3x3[4] = f32::NAN;
+    assert!(!nan_op.is_exact_identity());
+    let mut inf_op = id_op;
+    inf_op.trans[1] = f32::INFINITY;
+    assert!(!inf_op.is_exact_identity());
+}

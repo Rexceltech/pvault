@@ -6,11 +6,12 @@
 use super::scoring::{
     AROMATIC_BELT_HALF_BAND_A, COARSE_BETA_HEMI_DIRS, ProjectedSample, SlabSweepScratch,
     SlabWindow1d, dot_f64, generate_fibonacci_hemisphere, insert_separated_candidate,
-    jacobi_eigenvectors_sym3x3, normalize_f64, orthonormal_tangent_basis_f64,
-    refine_normal_tangent_plane, sweep_1d_slab_window,
+    normalize_f64, orthonormal_tangent_basis_f64, refine_normal_tangent_plane,
+    sweep_1d_slab_window,
 };
 use super::{MembraneSlabClass, MembraneSlabResult, MembraneSlabSpan, PreparedSlabChain};
 use crate::hse::SURFACE_LIABILITY_HSE_UP_MAX;
+use crate::math::jacobi_eigenvectors_sym3x3;
 use core::f64::consts::TAU;
 use pvault_core::types::SecondaryStructure;
 

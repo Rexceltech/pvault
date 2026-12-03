@@ -324,41 +324,18 @@ pub(crate) fn protect_camelid_vhh_fr2_hallmark_priors(
     construct_residues: &[Residue],
     priors: &mut [pvault_3d::ResidueEvolutionaryPrior],
 ) {
-    const VHH_FR2_MOTIF_LEN: usize = 12;
-    const VHH_FR2_HALLMARK_OFFSETS: [usize; 4] = [1, 8, 9, 11];
-    if construct_residues.len() < VHH_FR2_MOTIF_LEN || priors.is_empty() {
+    if priors.is_empty() {
         return;
     }
-    let mut protected_positions: Vec<pvault_core::types::ConstructPos1> = Vec::new();
-    for i in 0..=(construct_residues.len() - VHH_FR2_MOTIF_LEN) {
-        let w = &construct_residues[i..i + VHH_FR2_MOTIF_LEN];
-        let is_vhh_fr2 = w[0] == Residue::W
-            && matches!(w[1], Residue::F | Residue::Y | Residue::V)
-            && w[2] == Residue::R
-            && w[3] == Residue::Q
-            && w[5] == Residue::P
-            && w[6] == Residue::G
-            && matches!(w[7], Residue::K | Residue::Q)
-            && matches!(w[8], Residue::E | Residue::Q)
-            && w[9] == Residue::R
-            && matches!(w[11], Residue::F | Residue::G | Residue::L | Residue::W);
-        if !is_vhh_fr2 {
-            continue;
-        }
-        for off in VHH_FR2_HALLMARK_OFFSETS {
-            if let Some(pos1) = pvault_core::types::ConstructPos1::try_from_usize(i + off + 1) {
-                protected_positions.push(pos1);
-            }
-        }
-    }
-    if protected_positions.is_empty() {
+    let Some(mask) = pvault_3d::build_camelid_vhh_fr2_protected_mask(construct_residues) else {
         return;
-    }
-    protected_positions.sort_unstable();
-    protected_positions.dedup();
+    };
     for prior in priors {
         if let Some(cpos) = prior.construct_pos
-            && protected_positions.binary_search(&cpos).is_ok()
+            && mask
+                .get(usize::from(cpos.get() - 1))
+                .copied()
+                .unwrap_or(false)
         {
             prior.is_protected_site = true;
         }
@@ -427,18 +404,12 @@ pub(crate) fn no_3d_rescue_report() -> ConstructRescueReportDto {
 }
 
 #[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Bounded polypeptide net charge at pH 7.40 fits finite IEEE-754 f32"
-)]
 fn evaluate_bjellqvist_ph74_state(
     comp: pvault_core::biophysics::AaComposition,
     masked_cys: u16,
 ) -> (bool, f32, f32) {
-    let (masked, _) = comp.without_titratable_cys(masked_cys);
-    let pi = (masked.isoelectric_point() * 100.0).round() / 100.0;
+    let (pi, z74) = comp.masked_ph74_pi_and_charge(masked_cys);
     let crashes = pvault_core::biophysics::is_in_ph74_isoelectric_zone(pi);
-    let z74 = ((masked.net_charge_at_ph_f64(7.40) as f32) * 100.0).round() / 100.0;
     (crashes, pi, z74)
 }
 
@@ -776,25 +747,53 @@ fn parse_serp_patch_substitutions(
         target: Residue::A,
     }; 8];
     let mut count = 0usize;
-    for raw in &patch.suggested_substitutions {
-        let bytes = raw.as_bytes();
-        if bytes.len() < 3 || count >= subs.len() {
+    for parsed in patch.parse_substitutions() {
+        let (wt, pos, target) = parsed?;
+        if count >= subs.len() {
             return None;
         }
-        if !bytes[1..bytes.len() - 1].iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        let wt_res = Residue::from_ascii(bytes[0])?;
-        let tgt_res = Residue::from_ascii(bytes[bytes.len() - 1])?;
-        let pos_1based = raw[1..raw.len() - 1].parse::<u16>().ok();
         subs[count] = PositionedSub {
-            pos_1based,
-            wt: wt_res,
-            target: tgt_res,
+            pos_1based: Some(pos.get()),
+            wt,
+            target,
         };
         count += 1;
     }
     (count > 0).then_some((subs, count))
+}
+
+/// Selects the first pre-parsed `SERp` candidate passing [`DualSpanColloidalGuard`] without
+/// re-parsing substitution strings (`variants.rs::append_serp_variant` single-pass path).
+pub(crate) fn select_first_colloidal_safe_preparsed_serp_patch(
+    primary: ColloidalSliceFrame<'_>,
+    masked_cys: u16,
+    candidates: &[&[(Residue, pvault_core::types::ConstructPos1, Residue)]],
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut guard = DualSpanColloidalGuard::new(primary, None, masked_cys)?;
+    for (idx, parsed_subs) in candidates.iter().enumerate() {
+        if parsed_subs.is_empty() || parsed_subs.len() > 8 {
+            continue;
+        }
+        let mut subs = [PositionedSub {
+            pos_1based: None,
+            wt: Residue::A,
+            target: Residue::A,
+        }; 8];
+        for (dst, &(wt, pos, target)) in subs.iter_mut().zip(parsed_subs.iter()) {
+            *dst = PositionedSub {
+                pos_1based: Some(pos.get()),
+                wt,
+                target,
+            };
+        }
+        if guard.try_accept_positioned_substitutions(&subs[..parsed_subs.len()]) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Cumulatively filters ranked `SERp` crystallization patches through lockstep

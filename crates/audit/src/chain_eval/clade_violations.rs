@@ -119,13 +119,7 @@ pub(crate) fn build_buried_structured_core_centroid_states(
     );
     let (hotspots, _) = pvault_3d::compute_spatial_conservation_and_hse(atoms0, None);
     let quality = p3d.quality_track();
-    let exp_z = match quality {
-        pvault_3d::PerResidue3dQuality::ExperimentalHalfBFactor(qs) => Some(
-            pvault_3d::compute_experimental_bfactor_z_scores(qs, atoms0.len()),
-        ),
-        pvault_3d::PerResidue3dQuality::Unannotated
-        | pvault_3d::PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
+    let exp_z = quality.exp_bfactor_z_scores(atoms0.len());
     let atom_states: Vec<Centroid3dCoreState> = (0..atoms0.len())
         .map(|a_idx| {
             if !dssp.is_core(a_idx) || !quality.is_globular_structured_at(exp_z.as_deref(), a_idx) {

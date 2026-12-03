@@ -21,10 +21,11 @@ use crate::structural_model::ChainStructuralModel;
 use crate::variants::{
     VariantProtectedCys, VariantSynthesisContext, synthesize_variant_panel_with_protected_cys,
 };
+use pvault_3d::PerResidue3dQuality;
 use pvault_3d::dssp::{DsspAssignment, compute_dssp_secondary_structure_with_gaps};
+use pvault_3d::math::dist_sq;
 use pvault_3d::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX};
 use pvault_3d::state3di::{CA_BLOCK_LEN, CaBlockAabb};
-use pvault_3d::{PerResidue3dQuality, compute_experimental_bfactor_z_scores};
 use pvault_core::biophysics::{
     AaComposition, BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions,
     CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructPreFlightStatus,
@@ -183,12 +184,12 @@ fn apply_builtin_c_term_fusion_to_cleavage_profile(
 
     let mature_slice = &expressed_residues[mature_start0..mature_end0];
     let mature_comp = AaComposition::from_residues(mature_slice);
-    let (mature_titratable, _) =
-        mature_comp.without_titratable_cys(cleavage_opts.non_titratable_cys_masked);
+    let (mature_pi, mature_charge_ph74) =
+        mature_comp.masked_ph74_pi_and_charge(cleavage_opts.non_titratable_cys_masked);
     cp.mature_len = mature_slice.len() as u16;
     cp.mature_mw_da = round_2dp(mature_comp.molecular_weight_da());
-    cp.mature_pi = round_2dp(mature_titratable.isoelectric_point());
-    cp.mature_charge_ph74 = round_2dp(mature_titratable.net_charge_at_ph_f64(7.40) as f32);
+    cp.mature_pi = mature_pi;
+    cp.mature_charge_ph74 = mature_charge_ph74;
     let mature_proven_pairs = match cleavage_opts.disulfide_redox {
         pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent => None,
         pvault_core::biophysics::CleavageDisulfideRedoxPolicy::Proven3d {
@@ -403,14 +404,6 @@ fn is_finite_xyz(p: [f32; 3]) -> bool {
 }
 
 #[inline]
-fn xyz_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    dx * dx + dy * dy + dz * dz
-}
-
-#[inline]
 const fn same_structured_dssp_element(
     a: SecondaryStructure,
     b: SecondaryStructure,
@@ -435,7 +428,7 @@ fn has_backbone_peptide_continuity(
     let curr = &atoms[right_idx];
     is_finite_xyz(prev.c)
         && is_finite_xyz(curr.n)
-        && xyz_dist_sq(prev.c, curr.n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX
+        && dist_sq(prev.c, curr.n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX
 }
 
 fn resolve_target_core_bounds_0based(
@@ -486,7 +479,7 @@ pub(crate) fn has_post_snap_tertiary_packing(
                     continue;
                 }
                 if polymer_sep_slice(canon_gaps, i, j) >= SEVERED_FOLD_MIN_POLYMER_SEP
-                    && xyz_dist_sq(atom_i.ca, atom_j.ca) < SEVERED_FOLD_CA_CUTOFF_SQ_A2
+                    && dist_sq(atom_i.ca, atom_j.ca) < SEVERED_FOLD_CA_CUTOFF_SQ_A2
                 {
                     contacts += 1;
                     if contacts >= SEVERED_FOLD_TERTIARY_CONTACT_CAP {
@@ -552,7 +545,7 @@ fn count_unordered_contacts_to_core_range(
                     continue;
                 }
                 if polymer_sep_slice(canon_gaps, i, j) >= SEVERED_FOLD_MIN_POLYMER_SEP
-                    && xyz_dist_sq(atom_i.ca, atom_j.ca) < SEVERED_FOLD_CA_CUTOFF_SQ_A2
+                    && dist_sq(atom_i.ca, atom_j.ca) < SEVERED_FOLD_CA_CUTOFF_SQ_A2
                 {
                     contacts += 1;
                 }
@@ -594,7 +587,7 @@ fn count_unordered_internal_contacts_capped(
                     continue;
                 }
                 if polymer_sep_slice(canon_gaps, idx_a, idx_b) >= SEVERED_FOLD_MIN_POLYMER_SEP
-                    && xyz_dist_sq(ca_a, ca_b) < SEVERED_FOLD_CA_CUTOFF_SQ_A2
+                    && dist_sq(ca_a, ca_b) < SEVERED_FOLD_CA_CUTOFF_SQ_A2
                 {
                     contacts += 1;
                     if contacts >= stop_at {
@@ -777,12 +770,7 @@ impl<'a> DsspChainBoundaryCtx<'a> {
         let canon_gaps =
             canonicalize_polymer_gap_runs(&p3d.resolved_3d.ensemble.state0.gap_runs, atoms0.len());
         let quality = p3d.quality_track();
-        let exp_z = match quality {
-            PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-                Some(compute_experimental_bfactor_z_scores(qs, atoms0.len()))
-            }
-            PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-        };
+        let exp_z = quality.exp_bfactor_z_scores(atoms0.len());
         let afdb_ref = input
             .spine
             .core
@@ -3536,9 +3524,7 @@ fn build_cropped_chain_viability_view(
         .topology_spans
         .iter()
         .filter_map(|sp| {
-            let s = sp.span.start_1based().max(cs);
-            let e = sp.span.end_1based().min(ce);
-            let clamped = ConstructSpan1::from_raw_1based(s, e)?;
+            let clamped = rec_span.map_or(Some(sp.span), |r| sp.span.intersect(r))?;
             Some(TopologySpanDto {
                 kind: sp.kind,
                 span: clamped,
@@ -3598,9 +3584,7 @@ fn build_cropped_chain_viability_view(
         .domains
         .into_iter()
         .filter_map(|mut dom| {
-            let s = dom.span.start_1based().max(cs);
-            let e = dom.span.end_1based().min(ce);
-            dom.span = ConstructSpan1::from_raw_1based(s, e)?;
+            dom.span = rec_span.map_or(Some(dom.span), |r| dom.span.intersect(r))?;
             Some(dom)
         })
         .collect();

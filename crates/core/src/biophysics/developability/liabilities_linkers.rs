@@ -137,7 +137,9 @@ pub fn mark_coiled_coil_heptad_core_mask(residues: &[Residue], mask: &mut [bool]
     super::super::coiled_coil_hmm::mark_coiled_coil_heptad_core_mask_hmm(residues, mask);
 }
 
-const SYNTHETIC_LINKER_MOTIFS: [(LinkerClass, &[Residue]); 5] = [
+/// Canonical engineered synthetic inter-domain linker sequence motifs paired with their
+/// [`LinkerClass`] (`GGGGS`, `EAAAK`, `GSAGSA`, `PAPAP`, and Whitlow 18-aa `KESGSVSSEQLAQFRSLD`).
+pub const CORE_SYNTHETIC_LINKER_MOTIFS: [(LinkerClass, &[Residue]); 5] = [
     (
         LinkerClass::FlexibleGs,
         &[Residue::G, Residue::G, Residue::G, Residue::G, Residue::S],
@@ -188,7 +190,7 @@ const SYNTHETIC_LINKER_MOTIFS: [(LinkerClass, &[Residue]); 5] = [
 
 #[inline]
 fn classify_synthetic_linker_subsequence(slice: &[Residue]) -> Option<LinkerClass> {
-    for (cls, motif) in SYNTHETIC_LINKER_MOTIFS {
+    for (cls, motif) in CORE_SYNTHETIC_LINKER_MOTIFS {
         if slice.len() >= motif.len() && slice.windows(motif.len()).any(|w| w == motif) {
             return Some(cls);
         }
@@ -196,14 +198,23 @@ fn classify_synthetic_linker_subsequence(slice: &[Residue]) -> Option<LinkerClas
     None
 }
 
-/// Checks an engineered synthetic linker slice `residues[start_0..end_0_excl]` for secretory
-/// Furin/PCSK cleavage (`R-x-[RK]-R-{P}`, Duckert et al. 2004 `P1' != P` exclusion) strictly
-/// under `ConstructCompartmentIntent::Secreted`.
+/// Returns `true` iff `slice` contains any canonical engineered synthetic linker motif from
+/// [`CORE_SYNTHETIC_LINKER_MOTIFS`].
+#[inline]
+#[must_use]
+pub fn contains_core_synthetic_linker_motif(slice: &[Residue]) -> bool {
+    classify_synthetic_linker_subsequence(slice).is_some()
+}
+
+/// Canonical Duckert et al. (2004) secretory Furin/PCSK cleavage site detector (`R-x-[RK]-R-{P}`
+/// with `P1' != Pro` evaluated in the full `residues` frame at `start_0 + i + 4`) strictly under
+/// [`ConstructCompartmentIntent::Secreted`].
 ///
 /// Scans `0..slice_len.saturating_sub(3)` and resolves `P1'` from `residues.get(start_0 + i + 4)`
 /// so junction-terminal `R-x-[RK]-R` sites whose `P1'` is the first residue of the downstream
 /// domain are detected while C-terminal truncation (`None`) and `P1' == Pro` remain excluded.
-fn detect_linker_protease_liability(
+#[must_use]
+pub fn detect_secreted_furin_liability(
     residues: &[Residue],
     start_0: usize,
     end_0_excl: usize,
@@ -230,12 +241,54 @@ fn detect_linker_protease_liability(
 /// Physical trans-peptide virtual $C_\alpha\text{–}C_\alpha$ step length (`3.80 Å`, Engh & Huber
 /// 1991; Zhou 2001). An $L$-residue linker spanning flanking domain anchors `start_0 - 1` and
 /// `end_0_excl` crosses exactly `L + 1` peptide bonds (`max_extended_contour = 3.80 * (L + 1)`).
-const TRANS_PEPTIDE_CA_STEP_A: f32 = 3.80;
+pub const TRANS_PEPTIDE_CA_STEP_A: f32 = 3.80;
 
+#[inline]
+fn resolve_anchor_pair_distance_a(anchor_ca_pair: Option<([f32; 3], [f32; 3])>) -> Option<f32> {
+    anchor_ca_pair.and_then(|(ca_a, ca_b)| {
+        let dx = ca_b[0] - ca_a[0];
+        let dy = ca_b[1] - ca_a[1];
+        let dz = ca_b[2] - ca_a[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        dist.is_finite().then_some(dist)
+    })
+}
+
+/// Builds an [`InterDomainLinkerAuditDto`] for an engineered synthetic inter-domain linker at
+/// `span` within `residues`, computing 2dp-rounded anchor $C_\alpha\text{–}C_\alpha$ distance,
+/// Engh–Huber/Zhou geometric tautness (`dist >= 3.80 * (L + 1)`), and secreted Furin liability
+/// (`R-x-[RK]-R-{P}`). Returns `None` if `span` exceeds `residues.len()`.
+#[must_use]
 #[expect(
     clippy::cast_precision_loss,
+    reason = "Linker length bounded by MAX_SEQ_LEN <= u16::MAX (< 2^24) is exact in IEEE-754 f32 mantissa"
+)]
+pub fn build_engineered_linker_audit_dto(
+    residues: &[Residue],
+    span: ConstructSpan1,
+    linker_class: LinkerClass,
+    intent: ConstructCompartmentIntent,
+    anchor_ca_pair: Option<([f32; 3], [f32; 3])>,
+) -> Option<InterDomainLinkerAuditDto> {
+    let start_0 = usize::from(span.start_1based() - 1);
+    let end_0_excl = usize::from(span.end_1based());
+    let slice = residues.get(start_0..end_0_excl)?;
+    let sequence: String = slice.iter().map(|r| r.to_char()).collect();
+    let raw_dist_a = resolve_anchor_pair_distance_a(anchor_ca_pair);
+    let max_extended_contour = TRANS_PEPTIDE_CA_STEP_A * ((slice.len() + 1) as f32);
+    Some(InterDomainLinkerAuditDto {
+        span,
+        sequence,
+        linker_class,
+        protease_liability: detect_secreted_furin_liability(residues, start_0, end_0_excl, intent),
+        end_to_end_distance_a: raw_dist_a.map(round_2dp),
+        is_geometrically_strained: raw_dist_a.is_some_and(|dist| dist >= max_extended_contour),
+    })
+}
+
+#[expect(
     clippy::cast_possible_truncation,
-    reason = "Linker coordinates and 1-based spans fit in u16 and f32"
+    reason = "Linker 1-based span coordinates fit in u16 (bounded by MAX_SEQ_LEN)"
 )]
 fn build_linker_audit_entry_resolved_anchors(
     residues: &[Residue],
@@ -243,8 +296,7 @@ fn build_linker_audit_entry_resolved_anchors(
     intent: ConstructCompartmentIntent,
     anchor_ca_pair: Option<([f32; 3], [f32; 3])>,
 ) -> Option<InterDomainLinkerAuditDto> {
-    let slice = &residues[spec.start_0..spec.end_0_excl];
-    let seq_str: String = slice.iter().map(|r| r.to_char()).collect();
+    let slice = residues.get(spec.start_0..spec.end_0_excl)?;
     let comp = AaComposition::from_residues(slice);
     let linker_class = if spec.base_class != LinkerClass::NaturalInterdomain {
         spec.base_class
@@ -253,36 +305,22 @@ fn build_linker_audit_entry_resolved_anchors(
     } else {
         spec.base_class
     };
-    let raw_dist_a = anchor_ca_pair.and_then(|(ca_a, ca_b)| {
-        let dx = ca_b[0] - ca_a[0];
-        let dy = ca_b[1] - ca_a[1];
-        let dz = ca_b[2] - ca_a[2];
-        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-        dist.is_finite().then_some(dist)
-    });
-    let end_to_end_distance_a = raw_dist_a.map(round_2dp);
-    let (protease_liability, is_geometrically_strained) = match spec.origin {
+    let span = ConstructSpan1::from_raw_1based((spec.start_0 + 1) as u16, spec.end_0_excl as u16)?;
+    match spec.origin {
         // Native folded 3D inter-domain linkers cannot physically exceed peptide contour length
         // and are exempt from engineered-linker geometric strain and protease liability warnings.
-        LinkerOrigin::NaturalInterdomain => (None, false),
+        LinkerOrigin::NaturalInterdomain => Some(InterDomainLinkerAuditDto {
+            span,
+            sequence: slice.iter().map(|r| r.to_char()).collect(),
+            linker_class,
+            protease_liability: None,
+            end_to_end_distance_a: resolve_anchor_pair_distance_a(anchor_ca_pair).map(round_2dp),
+            is_geometrically_strained: false,
+        }),
         LinkerOrigin::EngineeredSynthetic => {
-            let max_extended_contour = TRANS_PEPTIDE_CA_STEP_A * ((slice.len() + 1) as f32);
-            (
-                detect_linker_protease_liability(residues, spec.start_0, spec.end_0_excl, intent),
-                raw_dist_a.is_some_and(|dist| dist >= max_extended_contour),
-            )
+            build_engineered_linker_audit_dto(residues, span, linker_class, intent, anchor_ca_pair)
         }
-    };
-
-    let span = ConstructSpan1::from_raw_1based((spec.start_0 + 1) as u16, spec.end_0_excl as u16)?;
-    Some(InterDomainLinkerAuditDto {
-        span,
-        sequence: seq_str,
-        linker_class,
-        protease_liability,
-        end_to_end_distance_a,
-        is_geometrically_strained,
-    })
+    }
 }
 
 #[inline]
@@ -371,7 +409,7 @@ fn scan_synthetic_motif_linkers<F>(
     let mut idx = 4usize;
     while idx + 5 <= n.saturating_sub(4) {
         let mut matched: Option<(LinkerClass, &[Residue], usize)> = None;
-        for (cls, motif) in SYNTHETIC_LINKER_MOTIFS {
+        for (cls, motif) in CORE_SYNTHETIC_LINKER_MOTIFS {
             if residues[idx..].starts_with(motif) {
                 let mut end_idx = idx + motif.len();
                 while end_idx + motif.len() <= n && residues[end_idx..].starts_with(motif) {

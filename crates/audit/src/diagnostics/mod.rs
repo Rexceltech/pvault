@@ -426,7 +426,7 @@ pub(crate) struct PostCropDedupResult {
 }
 
 #[inline]
-pub(crate) fn canonical_f32_bits(v: f32) -> u32 {
+pub(crate) const fn canonical_f32_bits(v: f32) -> u32 {
     if v.is_nan() {
         u32::MAX
     } else if v == 0.0 {

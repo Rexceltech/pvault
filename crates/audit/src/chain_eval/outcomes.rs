@@ -1359,11 +1359,7 @@ impl CladeEvalOutcome {
                     })
                     .cloned()
                     .collect();
-                let cropped_aligned_span = aligned_span.and_then(|sp| {
-                    let s = sp.start_1based().max(cs);
-                    let e = sp.end_1based().min(ce);
-                    ConstructSpan1::from_raw_1based(s, e)
-                });
+                let cropped_aligned_span = aligned_span.and_then(|sp| sp.intersect(span));
                 let cropped_aligned_cols = match (aligned_span, cropped_aligned_span) {
                     (Some(_), Some(c)) => (*aligned_cols).min(c.len_u16()),
                     (Some(_), None) => 0,
@@ -1372,9 +1368,7 @@ impl CladeEvalOutcome {
                 let cropped_unaudited: Vec<_> = unaudited_segments
                     .iter()
                     .filter_map(|&sp| {
-                        let s = sp.start_1based().max(cs);
-                        let e = sp.end_1based().min(ce);
-                        let clipped = ConstructSpan1::from_raw_1based(s, e)?;
+                        let clipped = sp.intersect(span)?;
                         (usize::from(clipped.len_u16()) >= 45).then_some(clipped)
                     })
                     .collect();

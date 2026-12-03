@@ -1616,6 +1616,22 @@ impl RawAssemblyOp {
             && self.is_valid_proper_se3()
     }
 
+    /// Returns `true` iff this rigid $SE(3)$ operator is the identity transform within `1e-6`
+    /// componentwise (`|R - I| <= 1e-6` and `|t| <= 1e-6 Å`), failing closed (`false`) on non-finite
+    /// entries. Covers both raw `BIOMT` identity records and composed $R_{\text{self}}^T R_{\text{partner}}$
+    /// relative transforms while remaining $10^4\times$ tighter than atomic coordinate resolution.
+    #[inline]
+    #[must_use]
+    pub fn is_exact_identity(&self) -> bool {
+        const IDENTITY_ROT: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        const IDENTITY_TOL: f32 = 1e-6;
+        self.rot_3x3
+            .iter()
+            .zip(IDENTITY_ROT)
+            .all(|(&a, b)| (a - b).abs() <= IDENTITY_TOL)
+            && self.trans.iter().all(|&t| t.abs() <= IDENTITY_TOL)
+    }
+
     /// Applies this rigid $SE(3)$ transform ($x' = R x + t$) to a single 3D Cartesian coordinate.
     #[inline]
     #[must_use]

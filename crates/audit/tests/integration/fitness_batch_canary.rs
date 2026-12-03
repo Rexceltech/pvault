@@ -19,19 +19,13 @@
 //! 6. Locked DMS window (`window_cols > 0`, `top_single_mutants.is_empty()`) emitting
 //!    `AuditSkippedCode::DmsSkipped` while satisfying `COH-DMS-LOCK-4`.
 
-#![allow(
-    clippy::allow_attributes,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "Integration test assertions"
-)]
-
+use super::common::{
+    make_experimental_p3d_chain as make_experimental_p3d_chain_res, mutate_ascii, parse_res,
+};
 use pvault_3d::mpnn::{
     MPNN_VOCAB_SIZE, MpnnConfig, MpnnModelKind, format::canonical_tensor_lengths,
     serialize_mpnn_weights,
 };
-use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
-use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
     AuditSkippedCode, CoherenceViolationKind, ConstructAuditQuery, VaultAuditExt,
     check_report_coherence,
@@ -47,10 +41,7 @@ use pvault_core::epistasis::{
     project_candidate_via_parent_to_centroid_pairs_into,
 };
 use pvault_core::search::AlignerScratch;
-use pvault_core::types::{
-    CanonicalSpan0, ClusterId, ConstructPos1, ConstructSpan1, ExperimentalResolution, Residue,
-    StructureSource, TaxId, TopologyMode,
-};
+use pvault_core::types::{ClusterId, ConstructPos1, ConstructSpan1, Residue, TopologyMode};
 use pvault_query::reader::VaultReader;
 use pvault_query::service::{MpnnModelSet, PROTEIN_MPNN_WEIGHTS_FILENAME, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
@@ -78,65 +69,12 @@ const TP53_CORE_220: &str = concat!(
     "AIYKQSQHMTEVVRRCPHHERCSDSDGLAPPQHLIRVEGNLRVEYLDDRNTFRHSVVVPY"
 );
 
-fn parse_res(seq: &str) -> Vec<Residue> {
-    seq.bytes().filter_map(Residue::from_ascii).collect()
-}
-
-fn mutate_ascii(base: &str, subs: &[(usize, u8)]) -> String {
-    let mut bytes = base.as_bytes().to_vec();
-    for &(idx0, aa) in subs {
-        bytes[idx0] = aa;
-    }
-    String::from_utf8(bytes).expect("ascii")
-}
-
-fn synthesize_compact_globular_backbone(residues: &[Residue]) -> Vec<BackboneResidueAtoms> {
-    let pi = std::f32::consts::PI;
-    let angles = vec![(-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi); residues.len()];
-    let mut atoms = synthesize_ideal_backbone(residues, &angles);
-    for (idx, a) in atoms.iter_mut().enumerate() {
-        let t = idx as f32;
-        let radius = 10.5 + 3.0 * (t * 0.17).sin();
-        let angle = t * 0.41;
-        let z = (t * 0.27).cos() * 8.5;
-        let ca = [radius * angle.cos(), radius * angle.sin(), z];
-        let delta = [ca[0] - a.ca[0], ca[1] - a.ca[1], ca[2] - a.ca[2]];
-        for p in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
-            p[0] += delta[0];
-            p[1] += delta[1];
-            p[2] += delta[2];
-        }
-    }
-    atoms
-}
-
 fn make_experimental_p3d_chain(
     accession: &str,
     secondary_accession: Option<&str>,
     seq: &str,
 ) -> P3dChainInput {
-    let residues = parse_res(seq);
-    let atoms = synthesize_compact_globular_backbone(&residues);
-    let mut frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
-    frame.quality_q = vec![20u8; residues.len()];
-    let len_u16 = u16::try_from(residues.len()).expect("len u16");
-    P3dChainInput {
-        accession: accession.to_owned(),
-        secondary_accession: secondary_accession.map(str::to_owned),
-        description: format!("Experimental {accession}"),
-        tax_id: TaxId::new(9606),
-        residues,
-        span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
-        resolution: ExperimentalResolution::from_angstroms(1.8),
-        source: StructureSource::WwPdb,
-        col0_quality_q: 20,
-        col1_worst_quality_q: 20,
-        states_3di: extract_3di_sequence(&atoms),
-        state0_frame: frame,
-        variants: Vec::new(),
-        bound_cofactors: Vec::new(),
-        cofactor_contact_positions: Vec::new(),
-    }
+    make_experimental_p3d_chain_res(accession, secondary_accession, seq, 1.8)
 }
 
 fn write_nonuniform_tiny_mpnn_model(dir: &Path) -> Arc<MpnnModelSet> {

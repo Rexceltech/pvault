@@ -4,6 +4,7 @@ use super::super::discovery::PrecomputedCluster3d;
 use super::super::dto::ResidueContactQuery;
 use super::super::{P3dJoinEntry, P3dJoinIndex, VaultService};
 use core::num::NonZeroU32;
+use pvault_3d::math::dist_sq;
 use pvault_core::types::{
     CofactorClass, CofactorCode, ExperimentalResolution, P3dChainId, RefSegmentTarget, Residue,
     SeqHash64, SeqId, StructureSource, VaultEntityKind,
@@ -2013,24 +2014,6 @@ fn is_finite_xyz3(p: [f32; 3]) -> bool {
 }
 
 #[inline]
-fn xyz3_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    dx * dx + dy * dy + dz * dz
-}
-
-#[inline]
-fn is_exact_identity_assembly_op(op: &pvault_core::types::RawAssemblyOp) -> bool {
-    const ID_ROT: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-    op.rot_3x3
-        .iter()
-        .zip(ID_ROT)
-        .all(|(&a, b)| (a - b).abs() <= 1e-6)
-        && op.trans.iter().all(|&t| t.abs() <= 1e-6)
-}
-
-#[inline]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Quantized SE(3) matrix/translation components are clamped strictly within i32 range"
@@ -2074,7 +2057,7 @@ fn is_near_duplicate_self_pose(
         return false;
     }
     let op_center_world = op.transform_point(self_center_local);
-    let d2 = xyz3_dist_sq(self_center_world, op_center_world);
+    let d2 = dist_sq(self_center_world, op_center_world);
     d2.is_finite() && d2 < 0.25
 }
 
@@ -2120,7 +2103,7 @@ fn compute_atoms_bounding_sphere(
     let mut max_r2 = 0.0_f32;
     for atom in atoms {
         if is_finite_xyz3(atom.ca) {
-            max_r2 = max_r2.max(xyz3_dist_sq(center, atom.ca));
+            max_r2 = max_r2.max(dist_sq(center, atom.ca));
         }
         let cb = if is_finite_xyz3(atom.cb) {
             atom.cb
@@ -2128,7 +2111,7 @@ fn compute_atoms_bounding_sphere(
             pvault_3d::mpnn::dauparas_virtual_cb(atom)
         };
         if is_finite_xyz3(cb) {
-            max_r2 = max_r2.max(xyz3_dist_sq(center, cb));
+            max_r2 = max_r2.max(dist_sq(center, cb));
         }
     }
     let radius = max_r2.sqrt();
@@ -2274,7 +2257,7 @@ pub fn compute_pv3dasm2_oligomer_interface_mask_with_filter(
     let dedup_ops = dedup_valid_assembly1_ops(p3d_reader.assembly_ops_for_entry(entry_id));
     let self_idx = dedup_ops
         .iter()
-        .position(|op| op.source_chain_id == chain_id.get() && is_exact_identity_assembly_op(op))
+        .position(|op| op.source_chain_id == chain_id.get() && op.is_exact_identity())
         .or_else(|| {
             dedup_ops
                 .iter()
@@ -2283,7 +2266,7 @@ pub fn compute_pv3dasm2_oligomer_interface_mask_with_filter(
     let self_op = dedup_ops[self_idx];
     let (self_center_local, self_radius) = compute_atoms_bounding_sphere(self_atoms)?;
     let self_center_world = self_op.transform_point(self_center_local);
-    let self_is_identity = is_exact_identity_assembly_op(&self_op);
+    let self_is_identity = self_op.is_exact_identity();
     let self_is_full_chain = p3d_reader
         .index_view()
         .chain_entry(chain_id)
@@ -2338,7 +2321,7 @@ pub fn compute_pv3dasm2_oligomer_interface_mask_with_filter(
 
         let partner_center_world = op.transform_point(partner_center);
         let max_sep = self_radius + partner_radius + cutoff + 1e-2;
-        if xyz3_dist_sq(self_center_world, partner_center_world) > max_sep * max_sep {
+        if dist_sq(self_center_world, partner_center_world) > max_sep * max_sep {
             continue;
         }
 
@@ -2349,7 +2332,7 @@ pub fn compute_pv3dasm2_oligomer_interface_mask_with_filter(
                 .get_or_insert_with(|| transform_backbone_atoms_by_op(self_atoms, &self_op))
                 .as_slice()
         };
-        let partner_world_owned = (!is_exact_identity_assembly_op(&op))
+        let partner_world_owned = (!op.is_exact_identity())
             .then(|| transform_backbone_atoms_by_op(partner_atoms_ref, &op));
         let partner_world = partner_world_owned.as_deref().unwrap_or(partner_atoms_ref);
 
@@ -2393,7 +2376,7 @@ fn compose_relative_se3_op(
     self_op: &pvault_core::types::RawAssemblyOp,
     partner_op: &pvault_core::types::RawAssemblyOp,
 ) -> pvault_core::types::RawAssemblyOp {
-    if is_exact_identity_assembly_op(self_op) {
+    if self_op.is_exact_identity() {
         return *partner_op;
     }
     let rs = &self_op.rot_3x3;
@@ -2548,14 +2531,14 @@ fn scan_partner_within_ca_cutoff(
                 let s1 = (s0 + pvault_3d::state3di::CA_BLOCK_LEN).min(self_atoms.len());
                 for s_atom in &self_atoms[s0..s1] {
                     if is_finite_xyz3(s_atom.ca) {
-                        best_d2 = best_d2.min(xyz3_dist_sq(p_ca, s_atom.ca));
+                        best_d2 = best_d2.min(dist_sq(p_ca, s_atom.ca));
                     }
                 }
             }
         } else {
             for s_atom in self_atoms {
                 if is_finite_xyz3(s_atom.ca) {
-                    best_d2 = best_d2.min(xyz3_dist_sq(p_ca, s_atom.ca));
+                    best_d2 = best_d2.min(dist_sq(p_ca, s_atom.ca));
                 }
             }
         }
@@ -2690,7 +2673,7 @@ fn prepare_assembly1_self_frame(
     dedup_ops.sort_unstable_by_key(canonical_se3_pose_key);
     let self_idx = dedup_ops
         .iter()
-        .position(|op| op.source_chain_id == chain_id.get() && is_exact_identity_assembly_op(op))
+        .position(|op| op.source_chain_id == chain_id.get() && op.is_exact_identity())
         .or_else(|| {
             dedup_ops
                 .iter()
@@ -2770,11 +2753,11 @@ fn transform_partner_atoms_if_in_range(
 ) -> Option<([f32; 3], Vec<pvault_3d::nerf::BackboneResidueAtoms>)> {
     let partner_center_world = op.transform_point(cached.center);
     let max_sep = frame.self_radius + cached.radius + max_cutoff + 1e-2;
-    if xyz3_dist_sq(frame.self_center_world, partner_center_world) > max_sep * max_sep {
+    if dist_sq(frame.self_center_world, partner_center_world) > max_sep * max_sep {
         return None;
     }
     let rel_op = compose_relative_se3_op(&frame.self_op, op);
-    let rel_atoms = if is_exact_identity_assembly_op(&rel_op) {
+    let rel_atoms = if rel_op.is_exact_identity() {
         cached.atoms.clone()
     } else {
         transform_backbone_atoms_by_op(&cached.atoms, &rel_op)
@@ -2973,9 +2956,7 @@ pub fn resolve_pv3dasm2_oligomer_context_with_filter(
         };
 
         let iface_max_sep = frame.self_radius + cached.radius + iface_cutoff + 1e-2;
-        if xyz3_dist_sq(frame.self_center_world, partner_center_world)
-            <= iface_max_sep * iface_max_sep
-        {
+        if dist_sq(frame.self_center_world, partner_center_world) <= iface_max_sep * iface_max_sep {
             iface.record_partner_if_in_cutoff(
                 self_atoms,
                 &rel_atoms,

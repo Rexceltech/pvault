@@ -97,12 +97,8 @@ impl ExperimentalNTermOverhangOutcome {
                 template_accession,
                 has_organelle_hint,
             } => {
-                let ov_s = overhang_span.start_1based().max(crop_span.start_1based());
-                let ov_e = overhang_span.end_1based().min(crop_span.end_1based());
-                if ov_e >= ov_s
-                    && ov_e.saturating_sub(ov_s).saturating_add(1)
-                        >= MIN_SURVIVING_CROPPED_OVERHANG_AA
-                    && let Some(clamped_span) = ConstructSpan1::from_raw_1based(ov_s, ov_e)
+                if let Some(clamped_span) = overhang_span.intersect(crop_span)
+                    && clamped_span.len_u16() >= MIN_SURVIVING_CROPPED_OVERHANG_AA
                 {
                     let clamped_boundary = mature_boundary_1based
                         .get()

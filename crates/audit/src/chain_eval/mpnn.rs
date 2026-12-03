@@ -3,6 +3,7 @@
 //! `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
 
 use super::outcomes::{FitnessEvalOutcome, ReferenceAnchor};
+use crate::diagnostics::canonical_f32_bits;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::hse::{
     SiteFusionTrackInput, build_site_fusion_reliability_track,
@@ -12,6 +13,7 @@ use pvault_3d::hse::{
 use pvault_3d::indel_3d::{
     BaseIndel3dAtomGeom, build_base_indel_3d_geom, finalize_indel_3d_atom_sites,
 };
+use pvault_3d::math::dist_sq;
 use pvault_3d::mpnn::{
     ComplexTargetSlice, DEFAULT_MULTINOISE_COMPANION_WEIGHT, DEFAULT_MULTINOISE_PRIMARY_WEIGHT,
     MAX_MPNN_RESIDUES, MembraneResidueLabel, MpnnBackboneInput, MpnnEncodedBackbone, MpnnModelKind,
@@ -25,7 +27,7 @@ use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_3d::state3di::{CA_BLOCK_LEN, CaBlockAabb};
 use pvault_3d::{
     PerResidue3dQuality, ResidueEvolutionaryPrior, SURFACE_LIABILITY_HSE_UP_MAX,
-    compute_experimental_bfactor_z_scores, compute_spatial_conservation_and_hse,
+    compute_spatial_conservation_and_hse,
 };
 use pvault_core::epistasis::{
     CompartmentRedoxRegime, ConstructFitnessSummary, EpistasisSiteSafetyContext, FitnessSource,
@@ -47,7 +49,7 @@ use pvault_query::service::structure3d::{
     resolve_pv3dasm2_oligomer_context_with_filter,
 };
 use pvault_query::service::{MappedMpnnWeights, MpnnModelSet};
-use pvault_storage::p3d::{EnsembleResolutionSource, LocalP3dMmapStorage, StructureVaultReader};
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::taxonomy::TaxPvtaxView;
 use std::sync::Arc;
 
@@ -85,25 +87,8 @@ const fn mix_splitmix64(mut x: u64) -> u64 {
 }
 
 #[inline]
-fn normalize_f32_bits(v: f32) -> u32 {
-    if v == 0.0 {
-        0.0_f32.to_bits()
-    } else {
-        v.to_bits()
-    }
-}
-
-#[inline]
 fn is_finite_xyz(p: [f32; 3]) -> bool {
     p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
-}
-
-#[inline]
-fn xyz_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    dx * dx + dy * dy + dz * dz
 }
 
 struct Digest128 {
@@ -128,9 +113,9 @@ impl Digest128 {
 
     #[inline]
     fn write_xyz_norm(&mut self, p: [f32; 3]) {
-        let a = u64::from(normalize_f32_bits(p[0]));
-        let b = u64::from(normalize_f32_bits(p[1]));
-        let c = u64::from(normalize_f32_bits(p[2]));
+        let a = u64::from(canonical_f32_bits(p[0]));
+        let b = u64::from(canonical_f32_bits(p[1]));
+        let c = u64::from(canonical_f32_bits(p[2]));
         self.write_u64(a | (b << 32));
         self.write_u64(c);
     }
@@ -295,9 +280,7 @@ impl AtomReliabilityCacheKey {
         }
         let (qual_hash_lo, qual_hash_hi) = q_h.finish();
         let p3d_chain_id_tag = if has_p3d_reader {
-            let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-                p3d.resolved_3d.source;
-            u64::from(chain_id.get()) + 1
+            u64::from(p3d.chain_id().get()) + 1
         } else {
             0
         };
@@ -314,9 +297,9 @@ impl AtomReliabilityCacheKey {
 
 #[inline]
 fn xyz_norm_eq(a: [f32; 3], b: [f32; 3]) -> bool {
-    normalize_f32_bits(a[0]) == normalize_f32_bits(b[0])
-        && normalize_f32_bits(a[1]) == normalize_f32_bits(b[1])
-        && normalize_f32_bits(a[2]) == normalize_f32_bits(b[2])
+    canonical_f32_bits(a[0]) == canonical_f32_bits(b[0])
+        && canonical_f32_bits(a[1]) == canonical_f32_bits(b[1])
+        && canonical_f32_bits(a[2]) == canonical_f32_bits(b[2])
 }
 
 #[inline]
@@ -389,7 +372,7 @@ fn point_is_isolated_from_blocks(
             let j_lo = b_idx * CA_BLOCK_LEN;
             let j_hi = (j_lo + CA_BLOCK_LEN).min(core_len);
             for j in j_lo..j_hi {
-                let d2 = xyz_dist_sq(pt, core_pts(j));
+                let d2 = dist_sq(pt, core_pts(j));
                 if !d2.is_finite() || d2 <= MPNN_CROP_ISOLATION_CUTOFF_SQ_A2 {
                     return false;
                 }
@@ -811,7 +794,7 @@ impl ChainMpnnCache {
         p3d: &PrecomputedCluster3d,
     ) -> Option<Arc<Pv3dAsm2OligomerContext>> {
         let reader = self.p3d_reader.as_deref()?;
-        let EnsembleResolutionSource::LinkedStructureVault { chain_id } = p3d.resolved_3d.source;
+        let chain_id = p3d.chain_id();
         let canon_gaps = canonicalize_polymer_gap_runs(
             &p3d.resolved_3d.ensemble.state0.gap_runs,
             p3d.atoms0.len(),
@@ -862,8 +845,7 @@ impl ChainMpnnCache {
                     overlay_oligomeric_interface_onto_reliability(iface_mask, &mut track);
                 }
             } else if let Some(reader) = self.p3d_reader.as_deref() {
-                let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-                    p3d.resolved_3d.source;
+                let chain_id = p3d.chain_id();
                 if let Some(iface_mask) = compute_pv3dasm2_oligomer_interface_mask_with_filter(
                     reader,
                     chain_id,
@@ -1502,12 +1484,7 @@ pub(crate) fn build_buried_core_atom_mask(p3d: &PrecomputedCluster3d) -> Vec<boo
     let dssp = compute_dssp_secondary_structure_with_gaps(atoms0, Some(active_res), gap_runs);
     let (hotspots, _) = compute_spatial_conservation_and_hse(atoms0, None);
     let quality = p3d.quality_track();
-    let exp_z = match quality {
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-            Some(compute_experimental_bfactor_z_scores(qs, atoms0.len()))
-        }
-        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
+    let exp_z = quality.exp_bfactor_z_scores(atoms0.len());
     (0..atoms0.len())
         .map(|a_idx| {
             dssp.is_core(a_idx)
@@ -3021,8 +2998,8 @@ mod tests {
             o: rot180_around_perp(base_atom.o),
             cb: rot180_around_perp(base_atom.cb),
         };
-        let ca_d = xyz_dist_sq(base_atom.ca, facing_atom.ca).sqrt();
-        let cb_d = xyz_dist_sq(
+        let ca_d = dist_sq(base_atom.ca, facing_atom.ca).sqrt();
+        let cb_d = dist_sq(
             dauparas_virtual_cb(&base_atom),
             dauparas_virtual_cb(&facing_atom),
         )

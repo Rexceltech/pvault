@@ -8,10 +8,10 @@
 
 use super::chain_eval::DomainCompleteness;
 use super::projection::AtomConstructProjection;
+use pvault_3d::PerResidue3dQuality;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::nerf::{BackboneResidueAtoms, dist_sq};
 use pvault_3d::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
-use pvault_3d::{PerResidue3dQuality, compute_experimental_bfactor_z_scores};
 use pvault_core::types::{
     ConstructPos0, ConstructPos1, ConstructSpan1, PolymerGapRun, Residue, SecondaryStructure,
     canonicalize_polymer_gap_runs, has_gap_run_at_slice,
@@ -348,12 +348,7 @@ fn collect_template_globular_atoms(input: &Domak3dInput<'_>) -> CollectedTemplat
         return empty(0, 0);
     }
     let quality = input.quality;
-    let exp_z = match quality {
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-            Some(compute_experimental_bfactor_z_scores(qs, n_atoms))
-        }
-        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
+    let exp_z = quality.exp_bfactor_z_scores(n_atoms);
     let canon_gaps = canonicalize_polymer_gap_runs(input.gap_runs, n_atoms);
     let gaps = canon_gaps.as_ref();
 
@@ -828,12 +823,7 @@ pub(crate) fn template_crop_induces_domain_truncation(
     if n_atoms < MIN_COMPLETENESS_TEMPLATE_GLOBULAR_ATOMS || base_input.construct_len == 0 {
         return false;
     }
-    let exp_z = match base_input.quality {
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-            Some(compute_experimental_bfactor_z_scores(qs, n_atoms))
-        }
-        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
+    let exp_z = base_input.quality.exp_bfactor_z_scores(n_atoms);
     let Some(total_glob) =
         prescan_crop_globular_drop(base_input, cropped_atom_to_construct, exp_z.as_deref())
     else {
@@ -928,12 +918,7 @@ fn collect_mapped_globular_atoms(input: &Domak3dInput<'_>) -> Vec<MappedGlobular
         return Vec::new();
     }
     let quality = input.quality;
-    let exp_z = match quality {
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-            Some(compute_experimental_bfactor_z_scores(qs, n_atoms))
-        }
-        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
+    let exp_z = quality.exp_bfactor_z_scores(n_atoms);
     let canon_gaps = canonicalize_polymer_gap_runs(input.gap_runs, n_atoms);
     let gaps = canon_gaps.as_ref();
     let dssp = compute_dssp_secondary_structure_with_gaps(atoms, input.residues, gaps);

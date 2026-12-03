@@ -8,7 +8,7 @@
 
 use super::dto::{
     PerResidue3dQuality, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
-    SURFACE_LIABILITY_HSE_UP_MAX, compute_experimental_bfactor_z_scores,
+    SURFACE_LIABILITY_HSE_UP_MAX,
 };
 use super::exposure::{ResidueHseFrame, accumulate_hse_and_coord_8a_unmapped, build_hse_frames};
 use super::is_mask_set;
@@ -147,12 +147,7 @@ pub fn compute_long_range_ca_contact_mask(
     let cutoff_sq = cutoff_a * cutoff_a;
     let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, n);
     let gaps = canon_gaps.as_ref();
-    let exp_z = match quality_track {
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-            Some(compute_experimental_bfactor_z_scores(qs, n))
-        }
-        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
+    let exp_z = quality_track.exp_bfactor_z_scores(n);
     let structured: Vec<bool> = (0..n)
         .map(|idx| {
             is_finite_xyz(atoms[idx].ca) && quality_track.is_structured_at(exp_z.as_deref(), idx)
@@ -802,12 +797,7 @@ pub fn build_site_fusion_reliability_track(
     let patch_scores = inp
         .atom_conservation
         .map(|cons| compute_conserved_surface_patch_scores(inp.atoms, &hse_up, cons));
-    let exp_z = match inp.quality {
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-            Some(compute_experimental_bfactor_z_scores(qs, n))
-        }
-        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
+    let exp_z = inp.quality.exp_bfactor_z_scores(n);
     let exp_coil_lens = match inp.quality {
         PerResidue3dQuality::PredictedPlddt(_) => None,
         PerResidue3dQuality::ExperimentalHalfBFactor(_) | PerResidue3dQuality::Unannotated => Some(

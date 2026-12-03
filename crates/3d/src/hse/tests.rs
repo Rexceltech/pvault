@@ -2428,3 +2428,80 @@ fn test_pross_colloidal_charge_sign_policy_fallback_and_gate_ordering() {
             .contains("colloidal_charge_blocked=1")
     );
 }
+
+#[test]
+fn serp_substitution_parser_trevino_guard_and_quality_z_scores() {
+    use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1};
+
+    // Valid tokens + whitespace trimming
+    assert_eq!(
+        parse_serp_substitution_token::<Construct>(" K142S "),
+        Some((
+            Residue::K,
+            ConstructPos1::new(142).expect("pos"),
+            Residue::S
+        ))
+    );
+    assert_eq!(
+        parse_serp_substitution_token::<Construct>("Q7T"),
+        Some((Residue::Q, ConstructPos1::new(7).expect("pos"), Residue::T))
+    );
+
+    // Malformed / edge-case rejections (including multi-byte UTF-8, leading '+', pos 0, no-op)
+    for bad in [
+        "", "K1", "K0A", "K+12A", "K12K", "K65536A", "é12A", "K12é", "112A",
+    ] {
+        assert_eq!(
+            parse_serp_substitution_token::<Construct>(bad),
+            None,
+            "malformed SERp token '{bad}' must return None"
+        );
+    }
+
+    // SerpPatchDto::parse_substitutions preserves malformed entries as None without truncation
+    let patch = SerpPatchDto {
+        span: ConstructSpan1::from_raw_1based(10, 14).expect("span"),
+        motif: "KEQK".to_owned(),
+        mean_hse_up: 4.0,
+        mean_sap_8a: SERP_TREVINO_GUARD_MEAN_SAP_THRESHOLD,
+        mean_shannon_entropy_bits: 1.5,
+        trevino_solubility_guarded: true,
+        suggested_substitutions: vec!["K10S".to_owned(), "bad".to_owned(), "Q12T".to_owned()],
+    };
+    let parsed: Vec<_> = patch.parse_substitutions().collect();
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(
+        parsed[0],
+        Some((Residue::K, ConstructPos1::new(10).expect("pos"), Residue::S))
+    );
+    assert_eq!(parsed[1], None);
+    assert_eq!(
+        parsed[2],
+        Some((Residue::Q, ConstructPos1::new(12).expect("pos"), Residue::T))
+    );
+
+    // Trevino-Derewenda forbidden mutation matrix
+    assert!(is_trevino_forbidden_mutation(Residue::E, Residue::A));
+    assert!(is_trevino_forbidden_mutation(Residue::E, Residue::S));
+    assert!(is_trevino_forbidden_mutation(Residue::K, Residue::A));
+    assert!(is_trevino_forbidden_mutation(Residue::Q, Residue::A));
+    assert!(!is_trevino_forbidden_mutation(Residue::K, Residue::S));
+    assert!(!is_trevino_forbidden_mutation(Residue::Q, Residue::T));
+
+    // PerResidue3dQuality::exp_bfactor_z_scores modality dispatch
+    let half_b = [40u8, 40, 40, 40, 40, 80, 80, 80, 80, 80];
+    assert!(
+        PerResidue3dQuality::Unannotated
+            .exp_bfactor_z_scores(10)
+            .is_none()
+    );
+    assert!(
+        PerResidue3dQuality::PredictedPlddt(&half_b)
+            .exp_bfactor_z_scores(10)
+            .is_none()
+    );
+    assert_eq!(
+        PerResidue3dQuality::ExperimentalHalfBFactor(&half_b).exp_bfactor_z_scores(10),
+        Some(compute_experimental_bfactor_z_scores(&half_b, 10))
+    );
+}

@@ -572,16 +572,6 @@ pub(super) fn propagate_homotypic_partial_template_masks(
     }
 }
 
-#[inline]
-fn is_exact_identity_op(op: &RawAssemblyOp) -> bool {
-    const IDENTITY_ROT: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-    op.rot_3x3
-        .iter()
-        .zip(IDENTITY_ROT)
-        .all(|(&a, b)| (a - b).abs() <= f32::EPSILON)
-        && op.trans.iter().all(|&v| v.abs() <= f32::EPSILON)
-}
-
 fn resolve_precomputed_p3d_cid_and_meta(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     pre: &PrecomputedCluster3d,
@@ -629,7 +619,7 @@ fn transform_ops_to_world_atoms<'a>(
 ) -> Vec<Cow<'a, [BackboneResidueAtoms]>> {
     ops.iter()
         .map(|op| {
-            if is_exact_identity_op(op) {
+            if op.is_exact_identity() {
                 Cow::Borrowed(base_atoms)
             } else {
                 Cow::Owned(transform_backbone_atoms(base_atoms, op))

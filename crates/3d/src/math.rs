@@ -140,6 +140,120 @@ pub(crate) fn apply_se3_point(
     ]
 }
 
+#[inline]
+fn normalize_f64_checked(v: [f64; 3]) -> Option<[f64; 3]> {
+    let sq = v[0].mul_add(v[0], v[1].mul_add(v[1], v[2] * v[2]));
+    if !sq.is_finite() || sq <= 1e-18 {
+        return None;
+    }
+    let inv = sq.sqrt().recip();
+    Some([v[0] * inv, v[1] * inv, v[2] * inv])
+}
+
+struct JacobiSweepResult {
+    diag: [[f64; 3]; 3],
+    vecs: [[f64; 3]; 3],
+}
+
+/// Core deterministic $3\times 3$ symmetric cyclic Jacobi sweep. When `COMPUTE_VECS` is `false`,
+/// all eigenvector rotations are elided at compile time.
+fn jacobi_sweep_sym3x3<const COMPUTE_VECS: bool>(
+    mut mat: [[f64; 3]; 3],
+) -> Option<JacobiSweepResult> {
+    if !mat.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut vecs = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..15 {
+        let mut max_off = 0.0_f64;
+        for (r, c) in [(0, 1), (0, 2), (1, 2)] {
+            let off = mat[r][c];
+            if off.abs() > max_off {
+                max_off = off.abs();
+            }
+            if off.abs() <= 1e-12 {
+                continue;
+            }
+            let tau = (mat[c][c] - mat[r][r]) / (2.0 * off);
+            let tan = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let cos = 1.0 / (1.0 + tan * tan).sqrt();
+            let sin = tan * cos;
+            let dr = mat[r][r];
+            let dc = mat[c][c];
+            mat[r][r] = dr - tan * off;
+            mat[c][c] = dc + tan * off;
+            mat[r][c] = 0.0;
+            mat[c][r] = 0.0;
+            let other = 3 - r - c;
+            let mor = mat[other][r];
+            let moc = mat[other][c];
+            mat[other][r] = cos * mor - sin * moc;
+            mat[r][other] = mat[other][r];
+            mat[other][c] = sin * mor + cos * moc;
+            mat[c][other] = mat[other][c];
+            if COMPUTE_VECS {
+                for row in &mut vecs {
+                    let vr = row[r];
+                    let vc = row[c];
+                    row[r] = cos * vr - sin * vc;
+                    row[c] = sin * vr + cos * vc;
+                }
+            }
+        }
+        if max_off <= 1e-12 {
+            break;
+        }
+    }
+    Some(JacobiSweepResult { diag: mat, vecs })
+}
+
+/// Exact deterministic $3\times 3$ symmetric cyclic Jacobi eigensolver returning sorted descending
+/// eigenvalues `[λ1, λ2, λ3]` and their corresponding normalized eigenvectors `[e0, e1, e2]`.
+///
+/// Fails closed (`None`) if any input entry or converged eigenvalue is non-finite.
+#[must_use]
+pub fn jacobi_eigenvectors_sym3x3(mat: [[f64; 3]; 3]) -> Option<([f64; 3], [[f64; 3]; 3])> {
+    let JacobiSweepResult { diag, vecs } = jacobi_sweep_sym3x3::<true>(mat)?;
+    let mut pairs = [
+        (diag[0][0], [vecs[0][0], vecs[1][0], vecs[2][0]]),
+        (diag[1][1], [vecs[0][1], vecs[1][1], vecs[2][1]]),
+        (diag[2][2], [vecs[0][2], vecs[1][2], vecs[2][2]]),
+    ];
+    for (val, _) in &pairs {
+        if !val.is_finite() {
+            return None;
+        }
+    }
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let e0 = normalize_f64_checked(pairs[0].1)?;
+    let e1 = normalize_f64_checked(pairs[1].1)?;
+    let e2 = normalize_f64_checked(pairs[2].1)?;
+    Some(([pairs[0].0, pairs[1].0, pairs[2].0], [e0, e1, e2]))
+}
+
+/// Exact deterministic $3\times 3$ symmetric cyclic Jacobi eigensolver returning signed eigenvalues
+/// `[λ1, λ2, λ3]` sorted descending (`λ1 >= λ2 >= λ3`), skipping eigenvector matrix rotations.
+///
+/// Preserves true signed eigenvalues (exact parity with [`jacobi_eigenvectors_sym3x3`]); callers
+/// with positive semi-definite inputs (e.g. gyration tensors) should clamp roundoff (`.max(0.0)`)
+/// before taking `.sqrt()`. Fails closed (`None`) on any non-finite input or converged eigenvalue.
+#[must_use]
+pub fn sym3x3_eigenvalues_desc(mat: [[f64; 3]; 3]) -> Option<[f64; 3]> {
+    let JacobiSweepResult { diag, .. } = jacobi_sweep_sym3x3::<false>(mat)?;
+    let mut vals = [diag[0][0], diag[1][1], diag[2][2]];
+    for &v in &vals {
+        if !v.is_finite() {
+            return None;
+        }
+    }
+    vals.sort_by(|a, b| b.total_cmp(a));
+    Some(vals)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +288,66 @@ mod tests {
         assert!(dot(e1, e2).abs() < 1e-6);
         assert!(dot(e1, e3).abs() < 1e-6);
         assert!(dot(e2, e3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sym3x3_eigenvalues_desc_matches_full_jacobi_eigenvectors() {
+        let matrices = [
+            // Zero matrix
+            [[0.0_f64; 3]; 3],
+            // Diagonal with repeated eigenvalues
+            [[5.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 5.0]],
+            // PSD gyration-like matrix
+            [[14.2, -3.1, 2.4], [-3.1, 8.7, -1.5], [2.4, -1.5, 4.9]],
+            // Indefinite symmetric matrix with negative eigenvalues
+            [[-6.0, 2.5, -1.2], [2.5, 3.0, 4.1], [-1.2, 4.1, -2.0]],
+        ];
+
+        for mat in matrices {
+            let (full_vals, vecs) =
+                jacobi_eigenvectors_sym3x3(mat).expect("finite symmetric matrix must converge");
+            let fast_vals =
+                sym3x3_eigenvalues_desc(mat).expect("eigenvalue-only path must converge");
+            assert!(full_vals[0] >= full_vals[1] && full_vals[1] >= full_vals[2]);
+            for k in 0..3 {
+                assert!(
+                    (full_vals[k] - fast_vals[k]).abs() <= 1e-12,
+                    "eigenvalue parity mismatch at k={k}: full={} fast={}",
+                    full_vals[k],
+                    fast_vals[k]
+                );
+                // Verify A * v_k == lambda_k * v_k
+                let v = vecs[k];
+                for r in 0..3 {
+                    let av = mat[r][0] * v[0] + mat[r][1] * v[1] + mat[r][2] * v[2];
+                    assert!(
+                        (av - full_vals[k] * v[r]).abs() <= 1e-9,
+                        "eigenpair residual too large at k={k}, r={r}"
+                    );
+                }
+            }
+            // Verify eigenvector orthonormality
+            for i in 0..3 {
+                for j in 0..3 {
+                    let d =
+                        vecs[i][0] * vecs[j][0] + vecs[i][1] * vecs[j][1] + vecs[i][2] * vecs[j][2];
+                    let expected = if i == j { 1.0 } else { 0.0 };
+                    assert!((d - expected).abs() <= 1e-10);
+                }
+            }
+        }
+
+        // Indefinite matrix must preserve its negative eigenvalue without clamping
+        let indef = [[-6.0, 2.5, -1.2], [2.5, 3.0, 4.1], [-1.2, 4.1, -2.0]];
+        let vals = sym3x3_eigenvalues_desc(indef).expect("indefinite");
+        assert!(vals[2] < -4.0, "negative eigenvalue must not be clamped");
+
+        // Fail closed on NaN / Inf
+        let nan_mat = [[1.0, f64::NAN, 0.0], [f64::NAN, 2.0, 0.0], [0.0, 0.0, 3.0]];
+        assert!(sym3x3_eigenvalues_desc(nan_mat).is_none());
+        assert!(jacobi_eigenvectors_sym3x3(nan_mat).is_none());
+        let inf_mat = [[1.0, 0.0, 0.0], [0.0, f64::INFINITY, 0.0], [0.0, 0.0, 3.0]];
+        assert!(sym3x3_eigenvalues_desc(inf_mat).is_none());
+        assert!(jacobi_eigenvectors_sym3x3(inf_mat).is_none());
     }
 }

@@ -727,32 +727,6 @@ fn resolve_composite_seam_junction_span(
     ConstructSpan1::from_raw_1based(s1, e1)
 }
 
-/// Canonical Duckert et al. (2004) secreted Furin/PCSK cleavage site detector (`R-x-[RK]-R-{P}`
-/// with `P1' != Pro` evaluated in the full `residues` frame at `start_0 + i + 4`).
-pub(crate) fn detect_secreted_furin_liability(
-    residues: &[Residue],
-    start_0: usize,
-    end_0_excl: usize,
-    intent: ConstructCompartmentIntent,
-) -> Option<String> {
-    if intent != ConstructCompartmentIntent::Secreted {
-        return None;
-    }
-    let slice = residues.get(start_0..end_0_excl)?;
-    for i in 0..slice.len().saturating_sub(3) {
-        if slice[i] == Residue::R
-            && matches!(slice[i + 2], Residue::K | Residue::R)
-            && slice[i + 3] == Residue::R
-            && residues
-                .get(start_0 + i + 4)
-                .is_some_and(|&p1_prime| p1_prime != Residue::P)
-        {
-            return Some("Furin/PCSK endoprotease cleavage site (R-x-[RK]-R-{P})".to_owned());
-        }
-    }
-    None
-}
-
 /// Unconditionally screens inter-domain junctions between adjacent composite 3D `projected_domains`
 /// from distinct parent genes/templates for `R-x-[RK]-R-{P}` (`P1' != P`, Duckert et al. 2004)
 /// strictly under `ConstructCompartmentIntent::Secreted` (`INV-5`, `AUDIT-KI-04` Part 1).
@@ -822,7 +796,9 @@ fn screen_composite_chimera_secreted_furin_linkers(
         }
         let j_s0 = usize::from(junction_span.start_1based() - 1);
         let j_e0 = usize::from(junction_span.end_1based());
-        if detect_secreted_furin_liability(residues, j_s0, j_e0, intent).is_none() {
+        if pvault_core::biophysics::detect_secreted_furin_liability(residues, j_s0, j_e0, intent)
+            .is_none()
+        {
             continue;
         }
         let seq_str: String = residues[j_s0..j_e0].iter().map(|r| r.to_char()).collect();
@@ -3986,11 +3962,10 @@ fn evaluate_windowed_dms_mpnn_3d_only_in_frame(
     if frame.cargo_residues.is_empty() {
         return Ok(empty_unaligned_dms_report(requested_span, mpnn_src));
     }
-    let inter_start = requested_span.start_1based().max(cargo_span.start_1based());
-    let inter_end = requested_span.end_1based().min(cargo_span.end_1based());
-    if inter_start > inter_end {
+    let Some(inter_span) = requested_span.intersect(cargo_span) else {
         return Ok(empty_unaligned_dms_report(requested_span, mpnn_src));
-    }
+    };
+    let (inter_start, inter_end) = (inter_span.start_1based(), inter_span.end_1based());
     let cargo_shift = cargo_span.start_1based().saturating_sub(1);
     let local_start = inter_start.saturating_sub(cargo_shift);
     let local_end = inter_end.saturating_sub(cargo_shift);
@@ -4166,11 +4141,10 @@ fn evaluate_windowed_dms_in_frame(
     if frame.cargo_residues.is_empty() {
         return Ok(empty_unaligned_dms_report(requested_span, None));
     }
-    let inter_start = requested_span.start_1based().max(cargo_span.start_1based());
-    let inter_end = requested_span.end_1based().min(cargo_span.end_1based());
-    if inter_start > inter_end {
+    let Some(inter_span) = requested_span.intersect(cargo_span) else {
         return Ok(empty_unaligned_dms_report(requested_span, None));
-    }
+    };
+    let (inter_start, inter_end) = (inter_span.start_1based(), inter_span.end_1based());
     let cargo_shift = cargo_span.start_1based().saturating_sub(1);
     let local_start = inter_start.saturating_sub(cargo_shift);
     let local_end = inter_end.saturating_sub(cargo_shift);

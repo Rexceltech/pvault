@@ -686,6 +686,36 @@ fn resolve_db_effective_search_space(
     altschul_2001_effective_db_search_space(m, n_db, n_seqs, params.k, params.edge_correction())
 }
 
+/// Evaluates database-wide length-corrected Karlin-Altschul $E$-value directly from an
+/// already-calibrated `bit_score` $S'$ using Altschul (2001) Newton–Raphson effective search space
+/// (`INV-KA-DB-TARGET-INVARIANCE-1`).
+///
+/// Fails closed to [`f64::INFINITY`] when `bit_score` is non-finite (`NaN` or `±Inf`). Whenever
+/// `db_total_residues > 0 && db_num_seqs > 0`, the returned $E$-value is strictly invariant to
+/// single-target length `target_len`.
+#[inline]
+#[must_use]
+pub fn compute_e_value_from_bit_score(
+    bit_score: f64,
+    query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+    db_num_seqs: u64,
+    params: KarlinAltschulParams,
+) -> f64 {
+    if !bit_score.is_finite() {
+        return f64::INFINITY;
+    }
+    let eff_space = resolve_db_effective_search_space(
+        query_len,
+        target_len,
+        db_total_residues,
+        db_num_seqs,
+        params,
+    );
+    (eff_space * (-bit_score).exp2()).clamp(0.0, 1.0e300)
+}
+
 /// Computes Karlin-Altschul `bit_score` and database-wide length-corrected `e_value` using explicit
 /// [`KarlinAltschulParams`] and database residue / sequence counts (`INV-KA-DB-TARGET-INVARIANCE-1`).
 ///
@@ -705,19 +735,18 @@ pub fn compute_karlin_altschul_stats_with_params(
     db_num_seqs: u64,
     params: KarlinAltschulParams,
 ) -> KarlinAltschulStats {
-    let eff_space = resolve_db_effective_search_space(
+    let clamped_raw = f64::from(raw_score.max(0));
+    let bit_score_f64 =
+        ((params.lambda * clamped_raw - params.k.ln()) / core::f64::consts::LN_2).max(0.0);
+    let bit_score = bit_score_f64 as f32;
+    let e_value = compute_e_value_from_bit_score(
+        bit_score_f64,
         query_len,
         target_len,
         db_total_residues,
         db_num_seqs,
         params,
     );
-
-    let clamped_raw = f64::from(raw_score.max(0));
-    let bit_score_f64 =
-        ((params.lambda * clamped_raw - params.k.ln()) / core::f64::consts::LN_2).max(0.0);
-    let bit_score = bit_score_f64 as f32;
-    let e_value = (eff_space * (-bit_score_f64).exp2()).clamp(0.0, 1.0e300);
 
     KarlinAltschulStats {
         raw_score,
@@ -1269,6 +1298,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn compute_e_value_from_bit_score_target_invariance_and_parity() {
+        let params = super::KarlinAltschulParams::BLOSUM62_GAPPED;
+        // Exact parity with compute_karlin_altschul_stats_with_params for integer raw scores
+        for raw_score in [0i32, 30, 80, 200] {
+            let stats = super::compute_karlin_altschul_stats_with_params(
+                raw_score, 150, 240, 50_000_000, 150_000, params,
+            );
+            let exact_bits = ((params.lambda * f64::from(raw_score.max(0)) - params.k.ln())
+                / core::f64::consts::LN_2)
+                .max(0.0);
+            let ev = super::compute_e_value_from_bit_score(
+                exact_bits, 150, 240, 50_000_000, 150_000, params,
+            );
+            assert_eq!(ev.to_bits(), stats.e_value.to_bits());
+        }
+
+        // INV-KA-DB-TARGET-INVARIANCE-1: strictly invariant to target_len when db counts are set
+        let e_short =
+            super::compute_e_value_from_bit_score(42.5, 180, 40, 50_000_000, 150_000, params);
+        let e_long =
+            super::compute_e_value_from_bit_score(42.5, 180, 2_500, 50_000_000, 150_000, params);
+        assert_eq!(e_short.to_bits(), e_long.to_bits());
+
+        // Monotonicity across negative/positive bit scores & fail-closed non-finite handling
+        let e_neg =
+            super::compute_e_value_from_bit_score(-5.0, 180, 200, 50_000_000, 150_000, params);
+        let e_zero =
+            super::compute_e_value_from_bit_score(0.0, 180, 200, 50_000_000, 150_000, params);
+        assert!(e_neg > e_zero && e_neg <= 1.0e300);
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                super::compute_e_value_from_bit_score(
+                    non_finite, 180, 200, 50_000_000, 150_000, params
+                ),
+                f64::INFINITY
+            );
         }
     }
 }

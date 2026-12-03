@@ -4,11 +4,12 @@
 
 use super::scoring::{
     COARSE_ALPHA_HEMI_DIRS, ProjectedSample, SlabSweepScratch, SlabWindow1d, dot_f64,
-    generate_fibonacci_hemisphere, insert_separated_candidate, jacobi_eigenvectors_sym3x3,
-    normalize_f64, refine_normal_tangent_plane, sweep_1d_slab_window,
+    generate_fibonacci_hemisphere, insert_separated_candidate, normalize_f64,
+    refine_normal_tangent_plane, sweep_1d_slab_window,
 };
 use super::{MembraneSlabClass, MembraneSlabResult, MembraneSlabSpan, PreparedSlabChain};
 use crate::hse::SURFACE_LIABILITY_HSE_UP_MAX;
+use crate::math::jacobi_eigenvectors_sym3x3;
 use pvault_core::types::SecondaryStructure;
 
 /// Coarse hydrophobic core half-thicknesses (`12, 16 Å`) swept at `2.0 Å` bin resolution.

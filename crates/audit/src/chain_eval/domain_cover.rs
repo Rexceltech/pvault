@@ -512,21 +512,6 @@ pub(crate) fn compute_mature_scored_span_and_count(
     compute_mature_scored_span_and_count_with_map(Some(cols), &map, mature_bounds)
 }
 
-#[inline]
-fn union_construct_spans(
-    a: Option<ConstructSpan1>,
-    b: Option<ConstructSpan1>,
-) -> Option<ConstructSpan1> {
-    match (a, b) {
-        (Some(x), Some(y)) => ConstructSpan1::from_raw_1based(
-            x.start_1based().min(y.start_1based()),
-            x.end_1based().max(y.end_1based()),
-        ),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
-}
-
 pub(crate) struct FitnessScopeCandidate<'a> {
     pub(crate) aligned_cov_pct: f32,
     pub(crate) mature_aligned_cols: usize,
@@ -3424,7 +3409,7 @@ fn accumulate_window_explicit_parent_fitness(
             sub_bounds,
         );
         state.parent_scored_cols = state.parent_scored_cols.saturating_add(sub_cols);
-        state.parent_scored_span = union_construct_spans(state.parent_scored_span, sub_span);
+        state.parent_scored_span = ConstructSpan1::union_opt(state.parent_scored_span, sub_span);
     }
 }
 
@@ -3469,7 +3454,8 @@ fn record_window_mature_coverage_only(
     if win_mat_cols < MIN_DOMAIN_SCOPED_SPAN_AA {
         state.scope_guards.has_sub_glocal_fitness_window = true;
     } else {
-        state.fitness_scored_span = union_construct_spans(state.fitness_scored_span, win_mat_span);
+        state.fitness_scored_span =
+            ConstructSpan1::union_opt(state.fitness_scored_span, win_mat_span);
         if let Some(cols) = win_cols_opt {
             state
                 .fitness_contributing_windows
@@ -3593,7 +3579,8 @@ fn accumulate_window_mature_fitness(
     if win_mat_cols < MIN_DOMAIN_SCOPED_SPAN_AA {
         state.scope_guards.has_sub_glocal_fitness_window = true;
     } else {
-        state.fitness_scored_span = union_construct_spans(state.fitness_scored_span, win_mat_span);
+        state.fitness_scored_span =
+            ConstructSpan1::union_opt(state.fitness_scored_span, win_mat_span);
         if let Some(cols) = win_cols_opt {
             state
                 .fitness_contributing_windows

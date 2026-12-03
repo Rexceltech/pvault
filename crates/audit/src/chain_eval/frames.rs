@@ -1272,21 +1272,10 @@ fn shift_substitution_token(token: &str, offset0: u16) -> Option<String> {
     if offset0 == 0 {
         return None;
     }
-    let trimmed = token.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 3
-        || !bytes[0].is_ascii_alphabetic()
-        || !bytes[bytes.len() - 1].is_ascii_alphabetic()
-    {
-        return None;
-    }
-    let pos1 = trimmed[1..bytes.len() - 1].parse::<u16>().ok()?;
-    let shifted = pos1.checked_add(offset0)?;
-    Some(format!(
-        "{}{shifted}{}",
-        char::from(bytes[0]),
-        char::from(bytes[bytes.len() - 1])
-    ))
+    let (wt, pos1, alt) =
+        pvault_3d::parse_serp_substitution_token::<pvault_core::types::Construct>(token)?;
+    let shifted = pos1.get().checked_add(offset0)?;
+    Some(format!("{}{shifted}{}", wt.to_char(), alt.to_char()))
 }
 
 fn parse_u16_prefix(s: &str) -> Option<(u16, usize)> {

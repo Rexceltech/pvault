@@ -1,6 +1,7 @@
 //! 3D TM-Helix Slab / Globular-Fold / Domain-Context Classification, Bayesian TM Filtering, & Loop-Sidedness BP.
 
 use crate::chain_eval::PrecomputedChainSpine;
+use pvault_3d::math::{dist_sq, dot, sub};
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ConstructCompartmentIntent, KYTE_DOOLITTLE_TENTHS, SignalPeptideOverride,
     SolubleCoreCropDto, SolubleCoreCropRequest, TmSpanOverride, TopologySpanKind,
@@ -96,10 +97,7 @@ fn span_ca_end_to_end_sq(coords: &[TmCoreAtom]) -> f32 {
     let (Some(first), Some(last)) = (coords.first(), coords.last()) else {
         return 0.0;
     };
-    let dx = last.ca[0] - first.ca[0];
-    let dy = last.ca[1] - first.ca[1];
-    let dz = last.ca[2] - first.ca[2];
-    dx * dx + dy * dy + dz * dz
+    dist_sq(last.ca, first.ca)
 }
 
 /// Folded globular/surface hairpin loops (`< 16.0 Å`, e.g. CYP3A4 F-G loop `~11.9 Å`) physically
@@ -221,14 +219,6 @@ fn kd_tenths_for_residue(res: Residue) -> i16 {
     }
 }
 
-#[inline]
-fn dist_sq_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    dx * dx + dy * dy + dz * dz
-}
-
 /// Computes the $SE(3)$-equivariant unit sidechain direction (`Cα -> Cβ`, or Hamelryck 2005
 /// `Cα`-bisector fallback for Glycine / degenerate `Cβ` when contiguous non-gap neighbors exist).
 fn unit_sidechain_dir(
@@ -260,8 +250,8 @@ fn unit_sidechain_dir(
         let p_next = atoms0[a_idx + 1].ca;
         if p_prev.iter().all(|c| c.is_finite())
             && p_next.iter().all(|c| c.is_finite())
-            && dist_sq_3d(p_prev, p_cur) <= 25.0
-            && dist_sq_3d(p_cur, p_next) <= 25.0
+            && dist_sq(p_prev, p_cur) <= 25.0
+            && dist_sq(p_cur, p_next) <= 25.0
         {
             let b = [
                 (p_cur[0] - p_prev[0]) + (p_cur[0] - p_next[0]),
@@ -416,14 +406,12 @@ fn is_exposed_hse_up_in_pool(
         if nbr.q0 == q0 {
             continue;
         }
-        let dx = nbr.ca[0] - ca[0];
-        let dy = nbr.ca[1] - ca[1];
-        let dz = nbr.ca[2] - ca[2];
-        let d_sq = dx * dx + dy * dy + dz * dz;
+        let d = sub(nbr.ca, ca);
+        let d_sq = dot(d, d);
         if d_sq <= 1.0e-8 || d_sq > HSE_CUTOFF_SQ_A2 {
             continue;
         }
-        if !has_sc_dir || (dx * sc_dir[0] + dy * sc_dir[1] + dz * sc_dir[2]) > 0.0 {
+        if !has_sc_dir || dot(d, sc_dir) > 0.0 {
             count += 1;
             if count > limit {
                 return false;
@@ -478,7 +466,7 @@ fn classify_core_lipid_belt_vs_globular_shell(
         }
         let mut min_sq = f32::INFINITY;
         for c in core_atoms {
-            let d_sq = dist_sq_3d(nbr.ca, c.ca);
+            let d_sq = dist_sq(nbr.ca, c.ca);
             if d_sq < min_sq {
                 min_sq = d_sq;
             }

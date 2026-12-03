@@ -15,13 +15,10 @@
 //! 6. 12-copy flat-titration homomer `COMPLEX_BUFFER_PH_CONFLICT` homomer-safe remediation and
 //!    12-chain `MULTIMER_COMPARTMENT_CONFLICT` (`Error`).
 
-#![allow(
-    clippy::allow_attributes,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "Integration test assertions"
-)]
-
+use super::common::{
+    ExperimentalP3dChainSpec, build_deep_stockholm_cluster, compact_globular_angles,
+    make_experimental_chain_from_atoms, parse_res, synthesize_globular_backbone,
+};
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
@@ -32,8 +29,8 @@ use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructPreFlightStatus, TopologySpanKind,
 };
 use pvault_core::types::{
-    CanonicalSpan0, ClusterId, CofactorCode, ConstructSpan1, ExperimentalResolution, Residue,
-    StructureSource, TaxId, TopologyMode,
+    CanonicalSpan0, ClusterId, CofactorCode, ConstructSpan1, Residue, StructureSource, TaxId,
+    TopologyMode,
 };
 use pvault_query::reader::{ClusterSelector, VaultReader};
 use pvault_query::service::VaultService;
@@ -46,7 +43,7 @@ use pvault_test_utils::parse_stockholm_stream;
 use std::fmt::Write as _;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 const HIS6_TEV_PREFIX: &str = "MGSSHHHHHHSSGENLYFQG";
 const HIS6_SUMO_PREFIX: &str = concat!(
@@ -88,84 +85,6 @@ const SRC_LIKE_120: &str = concat!(
     "GGVTTFVALYDYESRTETDLSFKKGERLQIVNNTEGDW"
 );
 
-fn parse_res(s: &str) -> Vec<Residue> {
-    s.bytes().filter_map(Residue::from_ascii).collect()
-}
-
-fn compact_alpha_hairpin_turn() -> [(f32, f32, f32); 3] {
-    static TURN: OnceLock<[(f32, f32, f32); 3]> = OnceLock::new();
-    *TURN.get_or_init(|| {
-        let pi = std::f32::consts::PI;
-        let helix = (-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi);
-        let dummy = vec![Residue::A; 54];
-        let mut best_contacts = 0usize;
-        let mut best_turn = [
-            (-90.0_f32.to_radians(), 120.0_f32.to_radians(), pi),
-            (60.0_f32.to_radians(), 30.0_f32.to_radians(), pi),
-            (-100.0_f32.to_radians(), 130.0_f32.to_radians(), pi),
-        ];
-        for phi1 in [-120_i32, -80, 60] {
-            for psi1 in [-30_i32, 90, 140] {
-                for phi2 in [-100_i32, 60, 90] {
-                    for psi2 in [-30_i32, 30, 120] {
-                        let mut angles = vec![helix; 54];
-                        angles[25] = ((phi1 as f32).to_radians(), (psi1 as f32).to_radians(), pi);
-                        angles[26] = ((phi2 as f32).to_radians(), (psi2 as f32).to_radians(), pi);
-                        angles[27] = (-90.0_f32.to_radians(), 135.0_f32.to_radians(), pi);
-                        let atoms = synthesize_ideal_backbone(&dummy, &angles);
-                        let mut contacts = 0usize;
-                        let mut min_d2 = f32::MAX;
-                        for i in 0..24 {
-                            for j in 30..54 {
-                                let dx = atoms[i].ca[0] - atoms[j].ca[0];
-                                let dy = atoms[i].ca[1] - atoms[j].ca[1];
-                                let dz = atoms[i].ca[2] - atoms[j].ca[2];
-                                let d2 = dx * dx + dy * dy + dz * dz;
-                                min_d2 = min_d2.min(d2);
-                                if d2 <= 64.0 {
-                                    contacts += 1;
-                                }
-                            }
-                        }
-                        if min_d2 >= 14.0 && contacts > best_contacts {
-                            best_contacts = contacts;
-                            best_turn = [angles[25], angles[26], angles[27]];
-                            if best_contacts >= 28 {
-                                return best_turn;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        best_turn
-    })
-}
-
-fn compact_globular_angles(len: usize) -> Vec<(f32, f32, f32)> {
-    let pi = std::f32::consts::PI;
-    let helix = (-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi);
-    let mut angles = vec![helix; len];
-    if len < 30 {
-        return angles;
-    }
-    let turn = compact_alpha_hairpin_turn();
-    let stride = if len < 50 { len / 2 } else { 22 };
-    let mut pos = stride;
-    while pos + 8 < len {
-        angles[pos] = turn[0];
-        angles[pos + 1] = turn[1];
-        angles[pos + 2] = turn[2];
-        pos += stride + 3;
-    }
-    angles
-}
-
-fn synthesize_globular_backbone(residues: &[Residue]) -> Vec<BackboneResidueAtoms> {
-    let angles = compact_globular_angles(residues.len());
-    synthesize_ideal_backbone(residues, &angles)
-}
-
 fn synthesize_core_with_extended_tails(
     residues: &[Residue],
     core_s0: usize,
@@ -180,36 +99,6 @@ fn synthesize_core_with_extended_tails(
     let core_angles = compact_globular_angles(e0 - s0);
     angles[s0..e0].copy_from_slice(&core_angles);
     synthesize_ideal_backbone(residues, &angles)
-}
-
-fn build_deep_stockholm_cluster(
-    fam_id: &str,
-    centroid_acc: &str,
-    centroid_seq: &str,
-    protected_cols0: &[usize],
-) -> String {
-    let mut sto = format!("# STOCKHOLM 1.0\n#=GF ID {fam_id}\n");
-    let _ = writeln!(sto, "{centroid_acc} {centroid_seq}");
-    let alts = b"DEKRNQSTAVIL";
-    let base = centroid_seq.as_bytes();
-    for row in 1..=20usize {
-        let mut s = base.to_vec();
-        for (col, slot) in s.iter_mut().enumerate() {
-            if protected_cols0.contains(&col) {
-                continue;
-            }
-            if (col + row * 7) % 17 == 0 {
-                let cand = alts[(col + row) % alts.len()];
-                if cand != *slot {
-                    *slot = cand;
-                }
-            }
-        }
-        let s_str = String::from_utf8(s).expect("ascii");
-        let _ = writeln!(sto, "{fam_id}_HOM_{row:02} {s_str}");
-    }
-    sto.push_str("//\n");
-    sto
 }
 
 fn make_experimental_chain(
@@ -229,27 +118,15 @@ fn make_experimental_chain(
             pt[2] += translation[2];
         }
     }
-    let mut frame =
-        AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("valid frame");
-    frame.quality_q = vec![20u8; residues.len()];
-    P3dChainInput {
-        accession: acc.to_owned(),
-        secondary_accession: sec.map(str::to_owned),
-        description: format!("Experimental {acc}"),
-        tax_id: TaxId::new(9606),
-        residues: residues.clone(),
-        span: CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).expect("len"))
-            .expect("span"),
-        resolution: ExperimentalResolution::from_angstroms(1.8),
-        source: StructureSource::WwPdb,
-        col0_quality_q: 20,
-        col1_worst_quality_q: 20,
-        states_3di: extract_3di_sequence(&atoms),
-        state0_frame: frame,
-        variants: Vec::new(),
-        bound_cofactors: cofactors,
-        cofactor_contact_positions: cofactor_contacts,
-    }
+    make_experimental_chain_from_atoms(ExperimentalP3dChainSpec {
+        accession: acc,
+        secondary_accession: sec,
+        seq,
+        atoms: &atoms,
+        resolution_a: 1.8,
+        cofactors,
+        cofactor_contacts,
+    })
 }
 
 fn make_afdb_core_tail_chain(

@@ -161,27 +161,15 @@ impl VariantBaseSpan {
 
 #[inline]
 fn intersect_construct_spans(a: ConstructSpan1, b: ConstructSpan1) -> Option<ConstructSpan1> {
-    let start = a.start_1based().max(b.start_1based());
-    let end = a.end_1based().min(b.end_1based());
-    (start <= end)
-        .then(|| ConstructSpan1::from_raw_1based(start, end))
-        .flatten()
+    a.intersect(b)
 }
 
 #[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "net charge at pH 7.40 bounded by |Z| <= MAX_AUDIT_RESIDUES fits in f32 with exact 2dp display rounding"
-)]
 fn masked_pi_and_net_charge_ph74(
     residues: &[Residue],
     non_titratable_cys_masked: u16,
 ) -> (f32, f32) {
-    let (masked_comp, _) =
-        AaComposition::from_residues(residues).without_titratable_cys(non_titratable_cys_masked);
-    let isoelectric_point = (masked_comp.isoelectric_point() * 100.0).round() / 100.0;
-    let net_charge_ph74 = ((masked_comp.net_charge_at_ph_f64(7.40) as f32) * 100.0).round() / 100.0;
-    (isoelectric_point, net_charge_ph74)
+    AaComposition::from_residues(residues).masked_ph74_pi_and_charge(non_titratable_cys_masked)
 }
 
 #[inline]
@@ -736,72 +724,46 @@ fn append_pross_variants(
     }
 }
 
-fn parse_serp_sub_token(token: &str) -> Option<(Residue, ConstructPos1, Residue)> {
-    let tok = token.trim();
-    if tok.len() < 3 {
-        return None;
-    }
-    let wt_res = Residue::from_ascii(*tok.as_bytes().first()?)?;
-    let tgt_res = Residue::from_ascii(*tok.as_bytes().last()?)?;
-    let pos1 = tok[1..tok.len() - 1].parse::<u16>().ok()?;
-    let cpos = ConstructPos1::new(pos1)?;
-    (tgt_res != wt_res).then_some((wt_res, cpos, tgt_res))
-}
-
-fn is_serp_patch_within_span(
-    patch: &pvault_3d::SerpPatchDto,
-    allowed_span: ConstructSpan1,
-) -> bool {
-    let mut parsed_any = false;
-    for token in &patch.suggested_substitutions {
-        let Some((_, pos, _)) = parse_serp_sub_token(token) else {
-            return false;
-        };
-        if !allowed_span.contains(pos) {
-            return false;
-        }
-        parsed_any = true;
-    }
-    parsed_any
-}
-
-/// Window-level Trevino–Derewenda (2007) mean `SAP-8Å` hydrophobicity threshold matching
-/// `pvault_3d::hse::rescue::evaluate_serp_window` and `coherence.rs` Rule 12 (`mean_sap >= 0.65`).
-const TREVINO_GUARD_MEAN_SAP_THRESHOLD: f32 = 0.65;
-
-#[inline]
-const fn is_trevino_forbidden_mutation(wt: Residue, alt: Residue) -> bool {
-    matches!(wt, Residue::E) || (matches!(wt, Residue::K | Residue::Q) && matches!(alt, Residue::A))
-}
-
 /// Validates two-regime Trevino–Derewenda (2007) compliance (`INV-S3A-TREVINO-3`, lockstep with
-/// `coherence.rs` Rule 12 `SerpVariantIgnoresTrevinoGuard`):
-/// - Fails closed on non-finite `mean_sap_8a` or hydrophobic windows (`mean_sap_8a >= 0.65`)
-///   lacking `trevino_solubility_guarded == true`.
+/// `coherence.rs` Rule 12 `SerpVariantIgnoresTrevinoGuard`) against already-parsed substitutions:
+/// - Fails closed on empty substitutions, non-finite `mean_sap_8a`, or hydrophobic windows
+///   (`mean_sap_8a >= 0.65`) lacking `trevino_solubility_guarded == true`.
 /// - Under the guarded regime (`mean_sap_8a >= 0.65 || trevino_solubility_guarded`), forbids any
 ///   `E -> *` mutation or `K/Q -> A` substitution (permitting polar `K -> S` / `Q -> T`).
 /// - Under the hydrophilic unguarded regime (`mean_sap_8a < 0.65 && !trevino_solubility_guarded`),
 ///   permits canonical Derewenda `K/E/Q -> A` substitutions.
-fn is_serp_patch_trevino_compliant(patch: &pvault_3d::SerpPatchDto) -> bool {
-    if !patch.mean_sap_8a.is_finite() {
+fn is_parsed_serp_patch_trevino_compliant(
+    patch: &pvault_3d::SerpPatchDto,
+    parsed_subs: &[(Residue, ConstructPos1, Residue)],
+) -> bool {
+    if parsed_subs.is_empty() || !patch.mean_sap_8a.is_finite() {
         return false;
     }
-    let window_hydrophobic = patch.mean_sap_8a >= TREVINO_GUARD_MEAN_SAP_THRESHOLD;
+    let window_hydrophobic = patch.mean_sap_8a >= pvault_3d::SERP_TREVINO_GUARD_MEAN_SAP_THRESHOLD;
     if window_hydrophobic && !patch.trevino_solubility_guarded {
         return false;
     }
     let guarded_regime = window_hydrophobic || patch.trevino_solubility_guarded;
-    let mut parsed_any = false;
-    for token in &patch.suggested_substitutions {
-        let Some((wt, _, alt)) = parse_serp_sub_token(token) else {
-            return false;
-        };
-        if guarded_regime && is_trevino_forbidden_mutation(wt, alt) {
-            return false;
-        }
-        parsed_any = true;
-    }
-    parsed_any
+    !guarded_regime
+        || parsed_subs
+            .iter()
+            .all(|&(wt, _, alt)| !pvault_3d::is_trevino_forbidden_mutation(wt, alt))
+}
+
+#[cfg(test)]
+fn is_serp_patch_trevino_compliant(patch: &pvault_3d::SerpPatchDto) -> bool {
+    let Some(parsed) = patch
+        .parse_substitutions()
+        .collect::<Option<Vec<(Residue, ConstructPos1, Residue)>>>()
+    else {
+        return false;
+    };
+    is_parsed_serp_patch_trevino_compliant(patch, &parsed)
+}
+
+struct ParsedSerpCandidate<'a> {
+    patch: &'a pvault_3d::SerpPatchDto,
+    subs: Vec<(Residue, ConstructPos1, Residue)>,
 }
 
 fn append_serp_variant(
@@ -810,15 +772,26 @@ fn append_serp_variant(
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
     let base = ctx.base;
-    let in_core_patches: Vec<pvault_3d::SerpPatchDto> = patches
-        .iter()
-        .filter(|p| {
-            is_serp_patch_within_span(p, base.mature_biophys_span)
-                && is_serp_patch_trevino_compliant(p)
-        })
-        .cloned()
-        .collect();
-    if in_core_patches.is_empty() {
+    // Parse each patch's substitutions ONCE and reuse across span, Trevino, colloidal, and apply passes.
+    let mut parsed_candidates: Vec<ParsedSerpCandidate<'_>> = Vec::with_capacity(patches.len());
+    for patch in patches {
+        let Some(subs) = patch
+            .parse_substitutions()
+            .collect::<Option<Vec<(Residue, ConstructPos1, Residue)>>>()
+        else {
+            continue;
+        };
+        if subs.is_empty()
+            || !subs
+                .iter()
+                .all(|&(_, pos, _)| base.mature_biophys_span.contains(pos))
+            || !is_parsed_serp_patch_trevino_compliant(patch, &subs)
+        {
+            continue;
+        }
+        parsed_candidates.push(ParsedSerpCandidate { patch, subs });
+    }
+    if parsed_candidates.is_empty() {
         return;
     }
     let (s0, e0) = VariantBaseSpan::slice_range_0based(base.span, ctx.raw_residues.len());
@@ -828,23 +801,24 @@ fn append_serp_variant(
         &ctx.raw_residues[mat_s0..mat_e0],
         base.mature_biophys_span.start_1based(),
     );
-    let (safe_patches, _) = crate::rescue::filter_serp_patches_colloidal_safe_dual(
+    let candidate_slices: Vec<&[(Residue, ConstructPos1, Residue)]> = parsed_candidates
+        .iter()
+        .map(|cand| cand.subs.as_slice())
+        .collect();
+    let Some(chosen_idx) = crate::rescue::select_first_colloidal_safe_preparsed_serp_patch(
         mature_frame,
-        None,
         base.non_titratable_cys_masked,
-        &in_core_patches,
-        1,
-    );
-    let Some(chosen_patch) = safe_patches.into_iter().next() else {
+        &candidate_slices,
+    ) else {
         return;
     };
+    let chosen = &parsed_candidates[chosen_idx];
+    let chosen_patch = chosen.patch;
+    let chosen_subs = &chosen.subs;
 
     let mut serp_seq = ctx.raw_residues[s0..e0].to_vec();
-    let mut serp_muts = Vec::with_capacity(chosen_patch.suggested_substitutions.len());
-    for token in &chosen_patch.suggested_substitutions {
-        let Some((wt_res, expressed_pos, tgt_res)) = parse_serp_sub_token(token) else {
-            continue;
-        };
+    let mut serp_muts = Vec::with_capacity(chosen_subs.len());
+    for &(wt_res, expressed_pos, tgt_res) in chosen_subs {
         let Some(cropped_pos0) = VariantBaseSpan::to_cropped_pos0(base.span, expressed_pos) else {
             continue;
         };

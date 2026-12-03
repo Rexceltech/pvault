@@ -2,9 +2,8 @@
 
 use super::interfaces::AssemblyInterfaceMaskInput;
 use super::templates::{
-    HeaderTemplatePin, exact_target_cov_pct, precomputed_chain_id,
-    precomputed_template_matches_pdb_id, resolve_cassette_aware_sp_cleavage_pos,
-    validate_afdb_disorder_candidate_arc,
+    HeaderTemplatePin, exact_target_cov_pct, precomputed_template_matches_pdb_id,
+    resolve_cassette_aware_sp_cleavage_pos, validate_afdb_disorder_candidate_arc,
 };
 use super::{FreshChainSpineBuildSpec, ResolvedSpineTemplatesAndSp};
 use crate::ExactMemberAnchor;
@@ -228,7 +227,7 @@ pub(super) fn seed_phase_c_p3d_cache(
     for entry in cat.entries.iter().flatten() {
         if let Some(arc) = entry.dual_track.primary_3d.as_ref() {
             cache
-                .entry(precomputed_chain_id(arc))
+                .entry(PrecomputedCluster3d::chain_id(arc))
                 .or_insert_with(|| std::sync::Arc::clone(arc));
         }
     }
@@ -388,7 +387,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .structure_source
                     .is_some_and(StructureSource::is_experimental)
             })
-            .map(precomputed_chain_id);
+            .map(PrecomputedCluster3d::chain_id);
         let experimental_cids = if let Some(prim) = primary_exp_cid
             && (spec.is_monomer
                 || (spec.multimer_has_shared_exact
@@ -679,7 +678,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if resolved
             .primary_3d
             .as_deref()
-            .is_some_and(|inc| precomputed_chain_id(inc) == best.target.source_cid)
+            .is_some_and(|inc| PrecomputedCluster3d::chain_id(inc) == best.target.source_cid)
         {
             return;
         }
@@ -788,7 +787,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let Some(policy) = self.template_ranking_policy(monomer_pref) else {
             return false;
         };
-        let inc_cid = precomputed_chain_id(incumbent);
+        let inc_cid = PrecomputedCluster3d::chain_id(incumbent);
         let inc_key = TemplateRankKey::from_precomputed_3d(
             incumbent,
             inc_pct_id_1d,

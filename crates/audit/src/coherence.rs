@@ -12,6 +12,7 @@ use crate::dto::{
     SynthesizedConstructVariantDto, SynthesizedVariantKind,
 };
 use crate::multimer::{ChainConflictCompartment, classify_chain_conflict_compartment};
+use pvault_3d::{SERP_TREVINO_GUARD_MEAN_SAP_THRESHOLD, is_trevino_forbidden_mutation};
 use pvault_core::biophysics::{
     BufferZoneVerdict, ConstructCompartmentIntent, ConstructPreFlightStatus,
     classify_buffer_zone_ph74,
@@ -25,7 +26,6 @@ use std::collections::HashSet;
 use CoherenceViolationKind as K;
 
 const VERIFIED_COCOMPLEX_MIN_PCT_ID: u8 = 80;
-const TREVINO_GUARD_MEAN_SAP_THRESHOLD: f32 = 0.65;
 
 /// Closed 1-byte classifier of end-to-end coherence invariants (`size_of == 1`, `Option == 1`).
 #[repr(u8)]
@@ -330,24 +330,6 @@ fn check_crop_leaves_all_idr(report: &ConstructAuditReportDto, out: &mut Out) {
     }
 }
 
-fn parse_serp_sub(token: &str) -> Option<(Residue, ConstructPos1, Residue)> {
-    let b = token.trim().as_bytes();
-    let p: u16 = core::str::from_utf8(b.get(1..b.len().checked_sub(1)?)?)
-        .ok()?
-        .parse()
-        .ok()?;
-    Some((
-        Residue::from_ascii(*b.first()?)?,
-        ConstructPos1::new(p)?,
-        Residue::from_ascii(*b.last()?)?,
-    ))
-}
-
-#[inline]
-const fn is_trevino_forbidden(wt: Residue, alt: Residue) -> bool {
-    matches!(wt, Residue::E) || (matches!(wt, Residue::K | Residue::Q) && matches!(alt, Residue::A))
-}
-
 fn check_serp_patch(
     cid: u32,
     v: &SynthesizedConstructVariantDto,
@@ -355,27 +337,32 @@ fn check_serp_patch(
     out: &mut Out,
 ) {
     let bad = |m: &crate::dto::VariantMutationDto| {
-        p.span.contains(m.expressed_pos) && is_trevino_forbidden(m.wt, m.alt)
+        p.span.contains(m.expressed_pos) && is_trevino_forbidden_mutation(m.wt, m.alt)
     };
     let mut err: Option<String> = None;
-    if p.mean_sap_8a.is_finite() && p.mean_sap_8a >= TREVINO_GUARD_MEAN_SAP_THRESHOLD {
+    if p.mean_sap_8a.is_finite() && p.mean_sap_8a >= SERP_TREVINO_GUARD_MEAN_SAP_THRESHOLD {
         if !p.trevino_solubility_guarded {
             err = Some(format!("Chain #{cid} hydrophobic SERp lacks guard"));
         } else if let Some(m) = v.mutations_applied.iter().find(|m| bad(m)) {
             err = Some(format!("Chain #{cid} serp applied forbidden '{m}'"));
-        } else if let Some(tok) = p.suggested_substitutions.iter().find(|t| {
-            parse_serp_sub(t)
-                .is_some_and(|(w, pos, a)| p.span.contains(pos) && is_trevino_forbidden(w, a))
-        }) {
+        } else if let Some((tok, _)) = p
+            .suggested_substitutions
+            .iter()
+            .zip(p.parse_substitutions())
+            .find(|(_, parsed)| {
+                parsed.is_some_and(|(w, pos, a)| {
+                    p.span.contains(pos) && is_trevino_forbidden_mutation(w, a)
+                })
+            })
+        {
             err = Some(format!("Chain #{cid} SERp suggests forbidden '{tok}'"));
         }
     } else if p.trevino_solubility_guarded
         && let Some(m) = v.mutations_applied.iter().find(|m| {
             bad(m)
                 && !p
-                    .suggested_substitutions
-                    .iter()
-                    .any(|t| parse_serp_sub(t) == Some((m.wt, m.expressed_pos, m.alt)))
+                    .parse_substitutions()
+                    .any(|parsed| parsed == Some((m.wt, m.expressed_pos, m.alt)))
         })
     {
         err = Some(format!("Chain #{cid} serp unauthorized '{m}'"));

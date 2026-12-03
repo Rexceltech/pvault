@@ -216,7 +216,7 @@ fn evaluate_precomputed_rank_key(
         cov.effective_cov_pct(is_exp),
         cov_target_pct,
     )
-    .with_optional_ranking_policy(precomputed_chain_id(p3d_ctx), policy)
+    .with_optional_ranking_policy(p3d_ctx.chain_id(), policy)
 }
 
 pub(super) fn filter_non_poly_unknown_holo_hits<'a>(
@@ -294,7 +294,7 @@ fn project_precomputed_for_promotion(
                 cov.effective_cov_pct(is_exp),
                 cov_target_pct,
             )
-            .with_optional_ranking_policy(precomputed_chain_id(p3d_ctx), policy)
+            .with_optional_ranking_policy(p3d_ctx.chain_id(), policy)
         });
     Some(ProjectedPromotionEval {
         rank_key,
@@ -448,15 +448,9 @@ pub(super) fn precomputed_template_matches_pdb_id(
     };
     let stem = pvault_query::service::colabfold::normalize_colabfold_template_id(
         acc,
-        precomputed_chain_id(p3d_ctx).get(),
+        p3d_ctx.chain_id().get(),
     );
     stem.len() == 4 && stem.eq_ignore_ascii_case(pdb_id)
-}
-
-pub(super) fn precomputed_chain_id(p3d_ctx: &PrecomputedCluster3d) -> P3dChainId {
-    let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-        p3d_ctx.resolved_3d.source;
-    chain_id
 }
 
 fn push_unique_expanded_probes<'a>(raw: &'a str, out: &mut Vec<&'a str>) {
@@ -722,7 +716,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let construct_len = spec.construct_slice.residues().len();
         let p3d_view = p3d.index_view();
         let policy = self.template_ranking_policy(spec.monomer_pref);
-        let incumbent_cid = incumbent.map(precomputed_chain_id);
+        let incumbent_cid = incumbent.map(PrecomputedCluster3d::chain_id);
         let mut certified: Vec<RankedExpCandidate> = Vec::new();
         let mut unverified: Vec<RankedExpCandidate> = Vec::new();
 

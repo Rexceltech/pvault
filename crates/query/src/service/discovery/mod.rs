@@ -191,6 +191,14 @@ impl PrecomputedCluster3d {
 
     #[inline]
     #[must_use]
+    pub const fn chain_id(&self) -> pvault_core::types::P3dChainId {
+        let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+            self.resolved_3d.source;
+        chain_id
+    }
+
+    #[inline]
+    #[must_use]
     pub fn quality_track(&self) -> pvault_3d::PerResidue3dQuality<'_> {
         let is_exp = self
             .resolved_3d

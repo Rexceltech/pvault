@@ -2985,3 +2985,99 @@ fn test_wave4b_bjellqvist_v2_residue_specific_termini_all_27_pairs_and_cutpoints
         }
     }
 }
+
+#[test]
+fn detect_secreted_furin_liability_and_engineered_linker_builder() {
+    use crate::types::ConstructSpan1;
+
+    // Furin R-x-[RK]-R-{P}: detected under Secreted when P1' != P, ignored under Cytosolic or P1' == P or C-term
+    let seq_ok = parse_seq("AAAARAKRAAAA");
+    assert!(
+        detect_secreted_furin_liability(&seq_ok, 4, 8, ConstructCompartmentIntent::Secreted)
+            .is_some()
+    );
+    assert!(
+        detect_secreted_furin_liability(&seq_ok, 4, 8, ConstructCompartmentIntent::Cytosolic)
+            .is_none()
+    );
+    let seq_pro = parse_seq("AAAARAKRPAAA");
+    assert!(
+        detect_secreted_furin_liability(&seq_pro, 4, 8, ConstructCompartmentIntent::Secreted)
+            .is_none()
+    );
+    let seq_cterm = parse_seq("AAAARAKR");
+    assert!(
+        detect_secreted_furin_liability(&seq_cterm, 4, 8, ConstructCompartmentIntent::Secreted)
+            .is_none()
+    );
+    assert!(
+        detect_secreted_furin_liability(&seq_ok, 4, 99, ConstructCompartmentIntent::Secreted)
+            .is_none()
+    );
+
+    // Core synthetic linker motifs
+    assert!(contains_core_synthetic_linker_motif(&parse_seq("AAGGGGSA")));
+    assert!(contains_core_synthetic_linker_motif(&parse_seq("EAAAK")));
+    assert!(!contains_core_synthetic_linker_motif(&parse_seq(
+        "ACDEFGHIK"
+    )));
+
+    // Engineered linker DTO builder: strained vs relaxed vs OOB vs non-finite coordinates
+    let seq_lnk = parse_seq("AAAAGGGGSRAKRAAAA");
+    let span = ConstructSpan1::from_raw_1based(5, 13).expect("span");
+    let contour = TRANS_PEPTIDE_CA_STEP_A * 10.0; // L=9 => L+1 = 10 steps = 38.0 Å
+    let strained = build_engineered_linker_audit_dto(
+        &seq_lnk,
+        span,
+        LinkerClass::FlexibleGs,
+        ConstructCompartmentIntent::Secreted,
+        Some(([0.0, 0.0, 0.0], [contour + 1.0, 0.0, 0.0])),
+    )
+    .expect("valid linker");
+    assert!(strained.is_geometrically_strained);
+    assert!(strained.protease_liability.is_some());
+    assert_eq!(strained.end_to_end_distance_a, Some(39.0));
+
+    let nan_dist = build_engineered_linker_audit_dto(
+        &seq_lnk,
+        span,
+        LinkerClass::FlexibleGs,
+        ConstructCompartmentIntent::Cytosolic,
+        Some(([0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0])),
+    )
+    .expect("valid linker");
+    assert_eq!(nan_dist.end_to_end_distance_a, None);
+    assert!(!nan_dist.is_geometrically_strained);
+    assert!(nan_dist.protease_liability.is_none());
+
+    let oob_span = ConstructSpan1::from_raw_1based(5, 50).expect("oob");
+    assert!(
+        build_engineered_linker_audit_dto(
+            &seq_lnk,
+            oob_span,
+            LinkerClass::FlexibleGs,
+            ConstructCompartmentIntent::Cytosolic,
+            None,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn aa_composition_masked_ph74_pi_and_charge_parity() {
+    assert_eq!(
+        AaComposition::default().masked_ph74_pi_and_charge(4),
+        (7.0, 0.0)
+    );
+
+    let seq = parse_seq("MKELQACGRCGAVWSTHLDPCKKCGYVQNAERLKTGDFIY");
+    let comp = AaComposition::from_residues(&seq);
+    for masked_cys in [0u16, 2, 4, 99] {
+        let (pi, z74) = comp.masked_ph74_pi_and_charge(masked_cys);
+        let (masked, _) = comp.without_titratable_cys(masked_cys);
+        let exp_pi = (masked.isoelectric_point() * 100.0).round() / 100.0;
+        let exp_z74 = (masked.net_charge_at_ph_f64(7.40) * 100.0).round() / 100.0;
+        assert_eq!(pi, exp_pi);
+        assert!((f64::from(z74) - exp_z74).abs() < 1e-5);
+    }
+}

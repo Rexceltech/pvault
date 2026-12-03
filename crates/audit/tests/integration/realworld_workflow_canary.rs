@@ -13,14 +13,12 @@
 //! 5. Stage 1c `SeqHash64` + `.p3djoin` exact-member bridge + Fragment-Centroid Guard on a
 //!    fragment-centroid cluster vs. intact homolog cluster.
 
-#![allow(
-    clippy::allow_attributes,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "Integration test assertions"
-)]
-
-use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
+use super::common::{
+    build_deep_stockholm_cluster_cys_preserved as build_deep_stockholm_cluster,
+    build_sto_p3d_service as build_service, make_experimental_p3d_chain, mutate_ascii, parse_res,
+    synthesize_compact_globular_backbone,
+};
+use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
     AuditDetailLevel, AuditIssueCode, AuditIssueSeverity, ClusterPin, ConstructAuditQuery,
@@ -34,7 +32,7 @@ use pvault_core::dna::DnaInputMode;
 use pvault_core::epistasis::parse_batch_fasta_constructs;
 use pvault_core::types::{
     CanonicalSpan0, ClusterId, CofactorCode, ConstructSpan1, ExperimentalResolution,
-    LIGAND_FLAG_COORD_VALENCE_VERIFIED, P3dLigandContactInput, RawLigandChemistryDesc, Residue,
+    LIGAND_FLAG_COORD_VALENCE_VERIFIED, P3dLigandContactInput, RawLigandChemistryDesc,
     StructureSource, TaxId, TopologyMode,
 };
 use pvault_query::reader::{ClusterSelector, VaultReader};
@@ -75,130 +73,6 @@ const HIS6_SUMO_PREFIX: &str = concat!(
     "MGSSHHHHHHSSG",
     "MSDSEVNQEAKPEVKPEVKPETHINLKVSDGSSEIFFKIKKTTPLRRLMEAFAKRQGKEMDSLRFLYDGIRIQADQTPEDLDMEDNDIIEAHREQIGG"
 );
-
-fn parse_res(seq: &str) -> Vec<Residue> {
-    seq.bytes().filter_map(Residue::from_ascii).collect()
-}
-
-fn mutate_ascii(base: &str, subs: &[(usize, u8)]) -> String {
-    let mut bytes = base.as_bytes().to_vec();
-    for &(idx0, aa) in subs {
-        bytes[idx0] = aa;
-    }
-    String::from_utf8(bytes).expect("ascii")
-}
-
-fn synthesize_compact_globular_backbone(residues: &[Residue]) -> Vec<BackboneResidueAtoms> {
-    let pi = std::f32::consts::PI;
-    let angles = vec![(-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi); residues.len()];
-    let mut atoms = synthesize_ideal_backbone(residues, &angles);
-    for (idx, a) in atoms.iter_mut().enumerate() {
-        let t = idx as f32;
-        let radius = 10.5 + 3.0 * (t * 0.17).sin();
-        let angle = t * 0.41;
-        let z = (t * 0.27).cos() * 8.5;
-        let ca = [radius * angle.cos(), radius * angle.sin(), z];
-        let delta = [ca[0] - a.ca[0], ca[1] - a.ca[1], ca[2] - a.ca[2]];
-        for p in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
-            p[0] += delta[0];
-            p[1] += delta[1];
-            p[2] += delta[2];
-        }
-    }
-    atoms
-}
-
-fn make_experimental_p3d_chain(
-    accession: &str,
-    secondary_accession: Option<&str>,
-    seq: &str,
-    resolution_a: f32,
-) -> P3dChainInput {
-    let residues = parse_res(seq);
-    let atoms = synthesize_compact_globular_backbone(&residues);
-    let mut frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
-    frame.quality_q = vec![20u8; residues.len()];
-    let len_u16 = u16::try_from(residues.len()).expect("len u16");
-    P3dChainInput {
-        accession: accession.to_owned(),
-        secondary_accession: secondary_accession.map(str::to_owned),
-        description: format!("Experimental {accession}"),
-        tax_id: TaxId::new(9606),
-        residues,
-        span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
-        resolution: ExperimentalResolution::from_angstroms(resolution_a),
-        source: StructureSource::WwPdb,
-        col0_quality_q: 20,
-        col1_worst_quality_q: 20,
-        states_3di: extract_3di_sequence(&atoms),
-        state0_frame: frame,
-        variants: Vec::new(),
-        bound_cofactors: Vec::new(),
-        cofactor_contact_positions: Vec::new(),
-    }
-}
-
-fn build_deep_stockholm_cluster(
-    fam_id: &str,
-    centroid_acc: &str,
-    centroid_seq: &str,
-    protected_cols0: &[usize],
-) -> String {
-    let mut sto = format!("# STOCKHOLM 1.0\n#=GF ID {fam_id}\n");
-    let _ = writeln!(sto, "{centroid_acc} {centroid_seq}");
-    let alts = b"DEKRNQSTAVIL";
-    let base = centroid_seq.as_bytes();
-    for row in 1..=18usize {
-        let mut s = base.to_vec();
-        for (col, slot) in s.iter_mut().enumerate() {
-            if *slot == b'C' || protected_cols0.contains(&col) {
-                continue;
-            }
-            if (col + row * 7) % 21 == 0 {
-                let cand = alts[(col + row) % alts.len()];
-                if cand != *slot {
-                    *slot = cand;
-                }
-            }
-        }
-        let s_str = String::from_utf8(s).expect("ascii");
-        let _ = writeln!(sto, "{fam_id}_HOM_{row:02} {s_str}");
-    }
-    sto.push_str("//\n");
-    sto
-}
-
-fn build_service(
-    dir: &Path,
-    sto: &str,
-    p3d_chains: Vec<P3dChainInput>,
-) -> VaultService<LocalMmapStorage> {
-    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
-        .expect("parse stockholm");
-    let vault_path = dir.join("canary.pvault");
-    writer.finish(&vault_path).expect("finish pv");
-    let reader = Arc::new(
-        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
-            .expect("open reader"),
-    );
-    if p3d_chains.is_empty() {
-        return VaultService::new(reader);
-    }
-    let p3d_path = dir.join("canary.p3d");
-    let mut p3d_writer = StructureVaultWriter::new();
-    for ch in p3d_chains {
-        p3d_writer.add_chain(ch).expect("add p3d chain");
-    }
-    p3d_writer.finish(&p3d_path).expect("finish p3d");
-    let p3d = Arc::new(
-        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d mmap"))
-            .expect("open p3d"),
-    );
-    let svc = VaultService::new(reader).with_structure_vault(p3d);
-    svc.prewarm_p3d_join_index();
-    svc
-}
 
 fn assert_promoted_clean_template(
     rep: &pvault_audit::ConstructAuditReportDto,

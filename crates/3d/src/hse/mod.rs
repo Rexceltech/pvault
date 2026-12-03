@@ -58,8 +58,7 @@ pub use self::dto::{
     MSA_METAL_CONSERVATION_MIN_COL_MEFF, MSA_METAL_CONSERVATION_MIN_COL_OCC,
     MSA_METAL_CONSERVATION_MIN_FREQ, MSA_METAL_CONSERVATION_MIN_NEFF, MsaMetalLigandConservation,
     PerResidue3dQuality, ProssRescueMutationDto, ProssRescueSource, ResidueEvolutionaryPrior,
-    ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD, SERP_MAX_EXP_BFACTOR_Z,
-    SERP_MAX_EXP_HALF_BFACTOR, SERP_MIN_PLDDT, SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto,
+    ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto,
     SpatialConservationSummaryDto, SpatialConservationTier, compute_experimental_bfactor_z_scores,
 };
 pub use self::exposure::{
@@ -91,8 +90,11 @@ pub use self::rescue::{
     propose_pross_surface_rescue_ranked_with_options, propose_pross_surface_rescue_with_filter,
 };
 pub use self::rescue_serp::{
+    SERP_MAX_EXP_BFACTOR_Z, SERP_MAX_EXP_HALF_BFACTOR, SERP_MIN_PLDDT,
+    SERP_TREVINO_GUARD_MEAN_SAP_THRESHOLD, build_camelid_vhh_fr2_protected_mask,
     detect_serp_crystallization_patches, detect_serp_crystallization_patches_scored,
-    detect_serp_crystallization_patches_with_gaps,
+    detect_serp_crystallization_patches_with_gaps, is_trevino_forbidden_mutation,
+    parse_serp_substitution_token,
 };
 pub use self::sap_electrostatics::{
     EXTREME_SAP_8A_WARNING_THRESHOLD, SapGlobularStatus, SurfaceSapProfile,

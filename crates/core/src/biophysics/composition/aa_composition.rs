@@ -838,6 +838,21 @@ impl AaComposition {
         f32::midpoint(lo, hi)
     }
 
+    /// Applies [`Self::without_titratable_cys`] for `masked_cys` non-titratable disulfide/metal
+    /// cysteines and returns 2-decimal-place rounded `(isoelectric_point, net_charge_ph74)`.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Bounded polypeptide net charge at pH 7.40 (|Z| <= u16::MAX) fits finite IEEE-754 f32 with exact 2dp display rounding"
+    )]
+    pub fn masked_ph74_pi_and_charge(self, masked_cys: u16) -> (f32, f32) {
+        let (masked, _) = self.without_titratable_cys(masked_cys);
+        let pi = (masked.isoelectric_point() * 100.0).round() / 100.0;
+        let z74 = ((masked.net_charge_at_ph_f64(7.40) as f32) * 100.0).round() / 100.0;
+        (pi, z74)
+    }
+
     /// Returns `(sum_tenths, canonical_len)` where `sum_tenths = sum(counts[i] * KYTE_DOOLITTLE_TENTHS[i])`,
     /// computed in a single 20-element integer pass.
     #[inline]

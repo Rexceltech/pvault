@@ -26,8 +26,8 @@ use self::scoring::{
 };
 use crate::dssp::compute_dssp_secondary_structure_with_gaps;
 use crate::hse::{
-    PerResidue3dQuality, SURFACE_LIABILITY_HSE_UP_MAX, compute_experimental_bfactor_z_scores,
-    compute_hse_up_counts, compute_outward_sidechain_unit_vector,
+    PerResidue3dQuality, SURFACE_LIABILITY_HSE_UP_MAX, compute_hse_up_counts,
+    compute_outward_sidechain_unit_vector,
 };
 use crate::math::dist_sq;
 use crate::mpnn::MembraneResidueLabel;
@@ -247,12 +247,7 @@ fn compute_structured_mask_and_centroid(
     quality: PerResidue3dQuality<'_>,
 ) -> Option<(Vec<bool>, [f64; 3], usize)> {
     let n = atoms_slice.len();
-    let exp_z = match quality {
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-            Some(compute_experimental_bfactor_z_scores(qs, n))
-        }
-        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
+    let exp_z = quality.exp_bfactor_z_scores(n);
     let mut valid_mask = vec![false; n];
     let mut sum = [0.0_f64; 3];
     let mut valid_cnt = 0usize;

@@ -9,6 +9,7 @@ use crate::chain_eval::frames::{
     EvaluatedChainKind, PreparedChainState, is_low_complexity_sequence,
     is_unmodeled_or_low_complexity_p3d_chain_packed,
 };
+use crate::diagnostics::canonical_f32_bits;
 use crate::dto::{ConstructNoveltyStatus, PdbSubunitMappingDto, SharedPdbAssemblyDto};
 use crate::sibling_assembly::{
     EntityCandidateChains, ResolvedAssemblyChain, SiblingMatchContext,
@@ -819,16 +820,6 @@ pub(super) fn resolve_hit_entity_key(
     key
 }
 
-#[inline]
-fn is_exact_identity_se3(op: &RawAssemblyOp) -> bool {
-    const IDENTITY_ROT: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-    op.rot_3x3
-        .iter()
-        .zip(IDENTITY_ROT)
-        .all(|(&a, b)| (a - b).abs() <= f32::EPSILON)
-        && op.trans.iter().all(|&v| v.abs() <= f32::EPSILON)
-}
-
 #[derive(Copy, Clone)]
 struct AdmittedAssemblyOp {
     op_idx: usize,
@@ -868,7 +859,7 @@ fn insert_admitted_op_into_rebuilt(
         next_suffix,
     );
     let proximity_rank = u16::try_from(admitted.op_idx).unwrap_or(u16::MAX);
-    let resolved = if is_exact_identity_se3(&admitted.op) {
+    let resolved = if admitted.op.is_exact_identity() {
         ResolvedAssemblyChain::stored(admitted.source_cid)
     } else {
         ResolvedAssemblyChain::virtual_mate(admitted.source_cid, admitted.op)
@@ -896,14 +887,9 @@ fn collect_entity_stored_seeds(
         .collect()
 }
 
-#[inline]
-const fn canonical_f32_bits(v: f32) -> u32 {
-    if v == 0.0 { 0 } else { v.to_bits() }
-}
-
-/// Bitwise $SE(3)$ operator identity key (`-0.0` canonicalized to `+0.0`) preventing both
-/// 4-byte `mate_chain_label` truncation collisions (`AAA#2`/`AAA#3`) and duplicate-op ghost
-/// chains prior to materialization (`INV-W2B-BIOMT-STOICH-RANK-2`).
+/// Bitwise $SE(3)$ operator identity key (`-0.0` canonicalized to `+0.0`, `NaN` canonicalized)
+/// preventing both 4-byte `mate_chain_label` truncation collisions (`AAA#2`/`AAA#3`) and
+/// duplicate-op ghost chains prior to materialization (`INV-W2B-BIOMT-STOICH-RANK-2`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CanonicalSe3OpKey {
     source_chain_id: u32,
@@ -1073,7 +1059,7 @@ fn expand_entity_legacy_asu_ops(
                 continue;
             }
             let op_src_cid = P3dChainId::new(op.source_chain_id).unwrap_or(base_cid);
-            if op_src_cid != base_cid || is_exact_identity_se3(op) {
+            if op_src_cid != base_cid || op.is_exact_identity() {
                 continue;
             }
             let mate_label = allocate_unique_mate_label(

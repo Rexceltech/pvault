@@ -1175,6 +1175,63 @@ impl<S> Span1<S> {
         let shorter = if len_a < len_b { len_a } else { len_b };
         ov * 100 >= shorter * (min_pct as u32)
     }
+
+    /// Returns the closed `1-based` intersection `[max(start), min(end)]` of `self` and `other`,
+    /// or `None` when the spans are disjoint.
+    #[inline]
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Option<Self> {
+        let lo = if self.start.get() > other.start.get() {
+            self.start.get()
+        } else {
+            other.start.get()
+        };
+        let hi = if self.end.get() < other.end.get() {
+            self.end.get()
+        } else {
+            other.end.get()
+        };
+        Self::from_raw_1based(lo, hi)
+    }
+
+    /// Returns the bounding hull `[min(start), max(end)]` of two optional spans, propagating
+    /// whichever operand is `Some` when the other is `None`.
+    #[inline]
+    #[must_use]
+    pub const fn union_opt(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(x), Some(y)) => {
+                let lo = if x.start.get() < y.start.get() {
+                    x.start.get()
+                } else {
+                    y.start.get()
+                };
+                let hi = if x.end.get() > y.end.get() {
+                    x.end.get()
+                } else {
+                    y.end.get()
+                };
+                Self::from_raw_1based(lo, hi)
+            }
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    /// Clamps `self` to `[1, max_len]`, returning `None` when `max_len == 0` or `self.start > max_len`.
+    #[inline]
+    #[must_use]
+    pub const fn clamp_to_len(self, max_len: u16) -> Option<Self> {
+        if max_len == 0 || self.start.get() > max_len {
+            return None;
+        }
+        let hi = if self.end.get() < max_len {
+            self.end.get()
+        } else {
+            max_len
+        };
+        Self::from_raw_1based(self.start.get(), hi)
+    }
 }
 
 /// Inter-column insertion junction in match-column space `S` (`INV-TRANSITIVE-A3M-I0-1`).
@@ -2445,5 +2502,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn span1_intersect_union_opt_and_clamp_to_len() {
+        let a = ConstructSpan1::from_raw_1based(10, 30).expect("a");
+        let b = ConstructSpan1::from_raw_1based(20, 45).expect("b");
+        let c = ConstructSpan1::from_raw_1based(31, 50).expect("c");
+
+        assert_eq!(a.intersect(b), ConstructSpan1::from_raw_1based(20, 30));
+        assert_eq!(b.intersect(a), ConstructSpan1::from_raw_1based(20, 30));
+        assert_eq!(a.intersect(c), None);
+
+        assert_eq!(ConstructSpan1::union_opt(None, None), None);
+        assert_eq!(ConstructSpan1::union_opt(Some(a), None), Some(a));
+        assert_eq!(ConstructSpan1::union_opt(None, Some(b)), Some(b));
+        assert_eq!(
+            ConstructSpan1::union_opt(Some(a), Some(c)),
+            ConstructSpan1::from_raw_1based(10, 50)
+        );
+
+        assert_eq!(a.clamp_to_len(0), None);
+        assert_eq!(a.clamp_to_len(9), None);
+        assert_eq!(a.clamp_to_len(10), ConstructSpan1::from_raw_1based(10, 10));
+        assert_eq!(a.clamp_to_len(25), ConstructSpan1::from_raw_1based(10, 25));
+        assert_eq!(a.clamp_to_len(100), Some(a));
     }
 }

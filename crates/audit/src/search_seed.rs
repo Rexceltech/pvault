@@ -22,7 +22,7 @@ use crate::{MAX_AUDIT_RESIDUES, TolerantParsedChains};
 use pvault_core::biophysics::MIN_MATURE_CORE_LEN;
 use pvault_core::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
 use pvault_core::search::{
-    HomologSearchPassMode, KarlinAltschulParams, compute_karlin_altschul_stats_with_num_seqs,
+    HomologSearchPassMode, KarlinAltschulParams, compute_e_value_from_bit_score,
     compute_local_composition_bias,
 };
 use pvault_core::types::{
@@ -399,7 +399,7 @@ fn shannon_entropy_and_top4_frac(probs: &[f64; 20]) -> (f64, f64) {
 }
 
 /// Evaluates target-length-invariant database-wide Altschul (2001) $E_{\text{cbs}}$ directly via
-/// canonical [`compute_karlin_altschul_stats_with_num_seqs`] (`INV-KA-DB-TARGET-INVARIANCE-1`).
+/// canonical [`compute_e_value_from_bit_score`] (`INV-KA-DB-TARGET-INVARIANCE-1`).
 #[must_use]
 pub(crate) fn compute_cbs_database_e_value(
     cbs_bit_score: f64,
@@ -408,20 +408,14 @@ pub(crate) fn compute_cbs_database_e_value(
     db_total_residues: u64,
     db_num_seqs: u64,
 ) -> f64 {
-    if !cbs_bit_score.is_finite() {
-        return f64::INFINITY;
-    }
-    let params = KarlinAltschulParams::BLOSUM62_GAPPED;
-    let zero_stats = compute_karlin_altschul_stats_with_num_seqs(
-        0,
+    compute_e_value_from_bit_score(
+        cbs_bit_score,
         full_query_len,
         target_len,
         db_total_residues,
         db_num_seqs,
-    );
-    // At raw_score == 0: zero_stats.e_value == eff_space * 2^(-(-ln(K)/ln(2))) == eff_space * K.
-    let eff_space = zero_stats.e_value / params.k;
-    (eff_space * (-cbs_bit_score).exp2()).clamp(0.0, 1.0e300)
+        KarlinAltschulParams::BLOSUM62_GAPPED,
+    )
 }
 
 struct CbsAlignedSubTallies {
@@ -694,10 +688,10 @@ pub(crate) fn has_significant_pass1_hit(
 }
 
 /// Query-length-only Karlin-Altschul $E$-value rescaling from an already-calibrated `bit_score`
-/// $S'$ (`Karlin & Altschul 1990`; `Altschul et al. 1997`), preserving `1D-12`
+/// $S'$ (`Karlin & Altschul 1990`; `Altschul et al. 2001`), preserving `1D-12`
 /// $\lambda_{\text{PSSM}}/\lambda_{\text{B62}}$ calibration for Pass-2/Pass-3 PSSM hits while
-/// adjusting the edge-corrected search space $m_{\text{eff}}(m_{\text{full}}, n)\cdot
-/// N_{\text{db,eff}}(m_{\text{full}}, n)$ to full construct length.
+/// adjusting the target-length-invariant database effective search space
+/// (`INV-KA-DB-TARGET-INVARIANCE-1`) to full construct length.
 #[must_use]
 pub(crate) fn rescale_pass2_e_value_for_full_query_len(
     bit_score: f32,
@@ -709,27 +703,14 @@ pub(crate) fn rescale_pass2_e_value_for_full_query_len(
     if !bit_score.is_finite() || bit_score < 0.0 {
         return f64::INFINITY;
     }
-    let params = pvault_core::search::KarlinAltschulParams::BLOSUM62_GAPPED;
-    let m = f64::from(full_query_len.max(1));
-    let n = f64::from(target_len.max(1));
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "db_total_residues and db_num_seqs are continuous Karlin-Altschul search space sizes matching pvault_core::search::stats"
-    )]
-    let (n_db, n_seqs_raw) = (
-        (db_total_residues as f64).max(n),
-        if db_num_seqs == 0 {
-            (db_total_residues as f64).max(n) / n.max(1.0)
-        } else {
-            db_num_seqs as f64
-        },
-    );
-    let max_edge = (m - 1.0).min(n - 1.0).max(0.0);
-    let edge_l = ((params.k * m * n).ln() / params.h).clamp(0.0, max_edge);
-    let m_eff = (m - edge_l).max(1.0);
-    let n_seqs = n_seqs_raw.min(n_db / n.max(1.0)).max(1.0);
-    let n_db_eff = (n_db - n_seqs * edge_l).max(1.0);
-    (m_eff * n_db_eff * (-f64::from(bit_score)).exp2()).clamp(0.0, 1.0e300)
+    compute_e_value_from_bit_score(
+        f64::from(bit_score),
+        full_query_len,
+        target_len,
+        db_total_residues,
+        db_num_seqs,
+        KarlinAltschulParams::BLOSUM62_GAPPED,
+    )
 }
 
 /// Rebases a Pass-2 sub-segment hit into full cargo-frame coordinates, rescales strictly

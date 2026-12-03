@@ -9,7 +9,8 @@ use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::nerf::dist_sq;
 use pvault_core::biophysics::{
     AaComposition, ConstructCompartmentIntent, InterDomainLinkerAuditDto,
-    audit_inter_domain_linkers_with_optional_ca,
+    audit_inter_domain_linkers_with_optional_ca, build_engineered_linker_audit_dto,
+    contains_core_synthetic_linker_motif,
 };
 use pvault_core::blosum::BLOSUM62_SCORES;
 use pvault_core::types::{
@@ -2827,51 +2828,6 @@ const TERTIARY_CONTACT_CUTOFF_SQ_A2: f32 = 64.0;
 /// coordinates) excluding intra-helix/curved-helix local neighbors (`i +- 1..7`) so un-packed
 /// helical rods and solvent-exposed `(EAAAK)_n` linkers register zero tertiary contacts.
 const TERTIARY_MIN_SEQ_SEP: usize = 8;
-/// Physical trans-peptide virtual $C_\alpha\text{–}C_\alpha$ step length (`3.80 Å`, Engh & Huber
-/// 1991; Zhou 2001). An $L$-residue linker spanning flanking domain anchors `anchor_a0` and
-/// `anchor_b0` crosses `L + 1` virtual $C_\alpha\text{–}C_\alpha$ peptide bonds.
-const TRANS_PEPTIDE_CA_STEP_A: f32 = 3.80;
-
-const CORE_SYNTHETIC_LINKER_MOTIFS: [&[Residue]; 5] = [
-    &[Residue::G, Residue::G, Residue::G, Residue::G, Residue::S],
-    &[Residue::E, Residue::A, Residue::A, Residue::A, Residue::K],
-    &[
-        Residue::G,
-        Residue::S,
-        Residue::A,
-        Residue::G,
-        Residue::S,
-        Residue::A,
-    ],
-    &[Residue::P, Residue::A, Residue::P, Residue::A, Residue::P],
-    &[
-        Residue::K,
-        Residue::E,
-        Residue::S,
-        Residue::G,
-        Residue::S,
-        Residue::V,
-        Residue::S,
-        Residue::S,
-        Residue::E,
-        Residue::Q,
-        Residue::L,
-        Residue::A,
-        Residue::Q,
-        Residue::F,
-        Residue::R,
-        Residue::S,
-        Residue::L,
-        Residue::D,
-    ],
-];
-
-#[inline]
-fn contains_core_synthetic_linker_motif(slice: &[Residue]) -> bool {
-    CORE_SYNTHETIC_LINKER_MOTIFS
-        .iter()
-        .any(|motif| slice.len() >= motif.len() && slice.windows(motif.len()).any(|w| w == *motif))
-}
 
 #[inline]
 fn is_short_synthetic_gs_linker(slice: &[Residue]) -> bool {
@@ -2890,8 +2846,6 @@ fn contains_gs_digram(slice: &[Residue]) -> bool {
         )
     })
 }
-
-use crate::chain_eval::detect_secreted_furin_liability;
 
 #[inline]
 const fn is_dssp_structured(ss: SecondaryStructure) -> bool {
@@ -3112,50 +3066,35 @@ impl<'a> ProjectedDsspBackbone<'a> {
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Tightened synthetic linker length is bounded by 15 aa, exact in f32 mantissa"
-)]
 fn build_tightened_synthetic_linker_entry(
     backbone: &ProjectedDsspBackbone<'_>,
     gap_span: ConstructSpan1,
     anchor_a0: usize,
     anchor_b0: usize,
     intent: ConstructCompartmentIntent,
-) -> InterDomainLinkerAuditDto {
+) -> Option<InterDomainLinkerAuditDto> {
     let gap_s0 = usize::from(gap_span.start_1based() - 1);
     let gap_e0 = usize::from(gap_span.end_1based());
-    let slice = &backbone.residues[gap_s0..gap_e0];
-    let sequence: String = slice.iter().map(|r| r.to_char()).collect();
+    let slice = backbone.residues.get(gap_s0..gap_e0)?;
     let comp = AaComposition::from_residues(slice);
     let linker_class = if slice.len() >= 8 && comp.gravy() > 0.50 {
         pvault_core::biophysics::LinkerClass::HydrophobicCollapseRisk
     } else {
         pvault_core::biophysics::LinkerClass::FlexibleGs
     };
-    let raw_dist_a = backbone
+    let anchor_ca_pair = backbone
         .ca
         .get(anchor_a0)
         .copied()
         .flatten()
-        .zip(backbone.ca.get(anchor_b0).copied().flatten())
-        .and_then(|(ca_a, ca_b)| {
-            let d = dist_sq(ca_a, ca_b).sqrt();
-            d.is_finite().then_some(d)
-        });
-    let max_extended_contour = TRANS_PEPTIDE_CA_STEP_A * ((slice.len() + 1) as f32);
-    let is_geometrically_strained = raw_dist_a.is_some_and(|d| d >= max_extended_contour);
-    let end_to_end_distance_a = raw_dist_a.map(|d| (d * 100.0).round() / 100.0);
-    let protease_liability =
-        detect_secreted_furin_liability(backbone.residues, gap_s0, gap_e0, intent);
-    InterDomainLinkerAuditDto {
-        span: gap_span,
-        sequence,
+        .zip(backbone.ca.get(anchor_b0).copied().flatten());
+    build_engineered_linker_audit_dto(
+        backbone.residues,
+        gap_span,
         linker_class,
-        protease_liability,
-        end_to_end_distance_a,
-        is_geometrically_strained,
-    }
+        intent,
+        anchor_ca_pair,
+    )
 }
 
 /// Evaluates inter-domain linkers with optional 3D-DSSP domain boundary tightening, short
@@ -3252,8 +3191,11 @@ pub(crate) fn evaluate_3d_anchored_inter_domain_linkers(
         if !qualifies {
             continue;
         }
-        let upgraded =
-            build_tightened_synthetic_linker_entry(b, gap_span, anchor_a0, anchor_b0, intent);
+        let Some(upgraded) =
+            build_tightened_synthetic_linker_entry(b, gap_span, anchor_a0, anchor_b0, intent)
+        else {
+            continue;
+        };
         if let Some(existing) = linkers.iter_mut().find(|l| l.span == gap_span) {
             let is_upgradeable_natural = existing.linker_class
                 == pvault_core::biophysics::LinkerClass::NaturalInterdomain

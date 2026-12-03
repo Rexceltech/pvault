@@ -32,13 +32,7 @@
 //!      from unrelated `E/K/L/A`-rich coiled-coil clusters (`PF20607`-style).
 //!    - Natural coiled-coil homologs (`1LVM`/tropomyosin-like) remain cleanly admitted.
 
-#![allow(
-    clippy::allow_attributes,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "Integration canary test assertions"
-)]
-
+use super::common::{build_sto_vault_service, parse_res};
 use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
@@ -46,18 +40,13 @@ use pvault_audit::{
     check_report_coherence,
 };
 use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
-use pvault_core::types::{
-    CanonicalSpan0, ExperimentalResolution, Residue, StructureSource, TaxId, TopologyMode,
-};
+use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, StructureSource, TaxId};
 use pvault_query::reader::VaultReader;
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
     LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
 };
-use pvault_storage::writer::VaultWriter;
-use pvault_test_utils::parse_stockholm_stream;
-use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -119,23 +108,6 @@ const CD59_SP: &str = "MGIQGGSVLFGLLLVLAVFCHSGHSL";
 const CD59_MATURE: &str =
     "QCYNCPNPTADCKTAVNCSSDFDACLITKAGLQVYNKCWKFEHCNFNDVTTRLRENELTYYCCKKDLCNFNEQLEN";
 const CD59_GPI_TAIL: &str = "GGTSLSEKTVLLLVTPFLAAAWSLHP";
-
-fn parse_res(s: &str) -> Vec<Residue> {
-    s.bytes().filter_map(Residue::from_ascii).collect()
-}
-
-fn build_sto_vault_service(dir: &Path, name: &str, sto: &str) -> VaultService<LocalMmapStorage> {
-    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
-        .expect("parse stockholm");
-    let vault_path = dir.join(format!("{name}.pvault"));
-    writer.finish(&vault_path).expect("finish vault");
-    let reader = Arc::new(
-        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
-            .expect("open reader"),
-    );
-    VaultService::new(reader)
-}
 
 fn make_ideal_p3d_chain(
     accession: &str,

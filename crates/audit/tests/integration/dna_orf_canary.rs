@@ -17,13 +17,7 @@
 //! 6. Owczarzy et al. (2008) divalent Mg2+ + excess-primer heteroduplex PCR primer `Tm` &
 //!    palindromic heteroduplex non-jump verification.
 
-#![allow(
-    clippy::allow_attributes,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "Integration canary test assertions"
-)]
-
+use super::common::{build_sto_vault_service, parse_res};
 use pvault_audit::{
     AuditIssueCode, AuditIssueSeverity, ConstructAuditQuery, VaultAuditExt, check_report_coherence,
 };
@@ -33,15 +27,10 @@ use pvault_core::dna::{
     DnaOptimizeInput, DuplexAnnealingMode, PcrBufferConditions, PrimerOverhangPreset, codon_str,
     design_cloning_primers, optimize_coding_dna, owczarzy_2008_tm_c, reverse_complement_bytes,
 };
-use pvault_core::types::{Residue, TopologyMode};
-use pvault_query::reader::VaultReader;
+use pvault_core::types::Residue;
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
-use pvault_storage::writer::VaultWriter;
-use pvault_test_utils::parse_stockholm_stream;
-use std::io::Cursor;
 use std::path::Path;
-use std::sync::Arc;
 
 /// Human Ubiquitin (76 aa, canonical soluble cytosolic fold).
 const UBIQ_76: &str =
@@ -57,20 +46,11 @@ fn build_minimal_service(dir: &Path) -> VaultService<LocalMmapStorage> {
          UBQ_YEAST/1-76          MQIFVKTLTGKTITLEVESSDTIDNVKSKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG\n\
          //\n"
     );
-    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
-        .expect("parse stockholm");
-    let vault_path = dir.join("dna_orf_canary.pvault");
-    writer.finish(&vault_path).expect("finish pv");
-    let reader = Arc::new(
-        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
-            .expect("open reader"),
-    );
-    VaultService::new(reader)
+    build_sto_vault_service(dir, "dna_orf_canary", &sto)
 }
 
 fn encode_ubiq_cds_ecoli() -> String {
-    let residues: Vec<Residue> = UBIQ_76.bytes().filter_map(Residue::from_ascii).collect();
+    let residues = parse_res(UBIQ_76);
     optimize_coding_dna(&DnaOptimizeInput {
         protein_residues: &residues,
         original_cds_dna: None,

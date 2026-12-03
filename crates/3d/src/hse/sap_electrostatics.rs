@@ -2,10 +2,7 @@
 //! opt-in `PROSS` / `SERp` surface rescue, and Quaternary 3D Interface Masking.
 
 use super::cys_metal::audit_3d_cysteines;
-use super::dto::{
-    CysRedoxState, HseSapInput, PerResidue3dQuality, SURFACE_LIABILITY_HSE_UP_MAX,
-    compute_experimental_bfactor_z_scores,
-};
+use super::dto::{CysRedoxState, HseSapInput, SURFACE_LIABILITY_HSE_UP_MAX};
 use super::exposure::{
     ResidueHseFrame, accumulate_hse_and_coord_8a_unmapped, build_hse_frames,
     is_peptide_window_contiguous,
@@ -247,12 +244,7 @@ pub(super) fn compute_sap_surface_only(
     let mut exposed_hydro = vec![0.0f32; len];
     let mut sap_globular_flags = vec![false; n];
     let mut folded_surface_residues_count = 0u16;
-    let exp_z_scores = match input.quality_track {
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-            Some(compute_experimental_bfactor_z_scores(qs, len))
-        }
-        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
-    };
+    let exp_z_scores = input.quality_track.exp_bfactor_z_scores(len);
 
     let statuses = classify_sap_globular_statuses(input, frames, exp_z_scores.as_deref(), len);
     for i in 0..len {

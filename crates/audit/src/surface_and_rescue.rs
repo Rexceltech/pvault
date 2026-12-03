@@ -23,6 +23,7 @@ use crate::structural_model::{
     AdmittedDomainTemplate, ChainStructuralModel, DomainEvoView, DomainResidueMap,
     DomainTopologySpan, ProjectedDomain3d, WindowHoloVetting,
 };
+use pvault_3d::math::dist_sq;
 use pvault_core::biophysics::{
     CleavageEvalOptions, CleavageMatureProfileDto, ConstructCompartmentIntent, CoreAnchorKind,
     ProtectedCoreAnchor, SignalPeptideOverride, SolubleCoreCropDto,
@@ -866,10 +867,7 @@ fn is_internal_tm_span_buried_in_globular_3d(
             if pvault_core::types::polymer_sep_slice(gap_runs, a_i.min(a_j), a_i.max(a_j)) <= 2 {
                 continue;
             }
-            let dx = atom_j.ca[0] - ca_i[0];
-            let dy = atom_j.ca[1] - ca_i[1];
-            let dz = atom_j.ca[2] - ca_i[2];
-            if dx * dx + dy * dy + dz * dz <= 100.0 {
+            if dist_sq(atom_j.ca, ca_i) <= 100.0 {
                 total_neighbors += 1;
             }
         }
@@ -1095,10 +1093,7 @@ fn valid_tetrad_cb_variance(
     let mut k = 0usize;
     for u in 0..4 {
         for v in (u + 1)..4 {
-            let dx = cbs[v][0] - cbs[u][0];
-            let dy = cbs[v][1] - cbs[u][1];
-            let dz = cbs[v][2] - cbs[u][2];
-            let sq = dx * dx + dy * dy + dz * dz;
+            let sq = dist_sq(cbs[v], cbs[u]);
             max_sq = max_sq.max(sq);
             edges[k] = sq.sqrt();
             k += 1;
@@ -1125,10 +1120,7 @@ fn max_pairwise_cb_dist_sq(
         let cb_a = pvault_3d::state3di::resolve_residue_cb(&atoms0[a]);
         for &b in &mapped[(i + 1)..] {
             let cb_b = pvault_3d::state3di::resolve_residue_cb(&atoms0[b]);
-            let dx = cb_b[0] - cb_a[0];
-            let dy = cb_b[1] - cb_a[1];
-            let dz = cb_b[2] - cb_a[2];
-            max_sq = max_sq.max(dx * dx + dy * dy + dz * dz);
+            max_sq = max_sq.max(dist_sq(cb_b, cb_a));
         }
     }
     max_sq
@@ -1448,10 +1440,7 @@ fn min_cross_knuckle_cb_dist_sq(
         let cb_a = pvault_3d::state3di::resolve_residue_cb(&atoms0[a]);
         for &b in mapped_c {
             let cb_b = pvault_3d::state3di::resolve_residue_cb(&atoms0[b]);
-            let dx = cb_b[0] - cb_a[0];
-            let dy = cb_b[1] - cb_a[1];
-            let dz = cb_b[2] - cb_a[2];
-            min_sq = min_sq.min(dx * dx + dy * dy + dz * dz);
+            min_sq = min_sq.min(dist_sq(cb_b, cb_a));
         }
     }
     min_sq
@@ -2015,10 +2004,7 @@ struct EligiblePutativeCys {
 
 #[inline]
 fn dist_sq_finite_3d(a: [f32; 3], b: [f32; 3]) -> Option<f32> {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    let sq = dx * dx + dy * dy + dz * dz;
+    let sq = dist_sq(a, b);
     sq.is_finite().then_some(sq)
 }
 

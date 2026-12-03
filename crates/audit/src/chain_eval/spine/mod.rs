@@ -29,7 +29,7 @@ use self::catalog::{
 use self::interfaces::{
     mark_pairwise_interchain_3d_interfaces, propagate_homotypic_partial_template_masks,
 };
-use self::templates::{filter_non_poly_unknown_holo_hits, precomputed_chain_id};
+use self::templates::filter_non_poly_unknown_holo_hits;
 use super::frames::{
     CassetteStripKind, ResolvedChainTemplateEntry, expand_bool_mask_at_offset,
     shift_usize_indices_at_offset,
@@ -149,7 +149,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         if let Some(arc) = resolved.primary_3d.as_ref() {
             p3d_cache
-                .entry(precomputed_chain_id(arc))
+                .entry(arc.chain_id())
                 .or_insert_with(|| std::sync::Arc::clone(arc));
         }
         self.reconcile_solved_primary_template(spec, &mut resolved, p3d_cache);
