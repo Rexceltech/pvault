@@ -7,6 +7,10 @@ authors:
     given-names: Graham
     email: graham.heffern@rexceltech.com
     affiliation: RexCelTech
+  - family-names: Joseph
+    given-names: Soumya
+    email: soumya.joseph@rexceltech.com
+    affiliation: RexCelTech
 repository-code: "https://github.com/Rexceltech/pvault"
 url: "https://github.com/Rexceltech/pvault"
 license: AGPL-3.0-or-later
