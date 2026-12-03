@@ -437,6 +437,132 @@ const POLY_ALA_BULKY_HYDROPHOBIC_MASK: u32 = (1u32 << crate::types::Residue::F.a
     | (1u32 << crate::types::Residue::V.as_u8())
     | (1u32 << crate::types::Residue::W.as_u8());
 
+/// Minimum 1-based lipobox `+1` Cys position for prokaryotic `Sec/SPII` (`LspA`) lipobox guard
+/// (`PROSITE PS51257` / Juncker et al., 2003 `LipoP`).
+const LIPOBOX_MIN_CYS_POS1: usize = 15;
+/// Maximum 1-based lipobox `+1` Cys position for prokaryotic `Sec/SPII` (`LspA`) lipobox guard.
+const LIPOBOX_MAX_CYS_POS1: usize = 30;
+/// Bitmask for canonical bacterial lipobox `-3` residues (`{L, V, I}`).
+const LIPOBOX_M3_MASK: u32 = (1u32 << crate::types::Residue::L.as_u8())
+    | (1u32 << crate::types::Residue::V.as_u8())
+    | (1u32 << crate::types::Residue::I.as_u8());
+/// Bitmask for canonical bacterial lipobox `-2` residues (`{A, S, T, V, I}`).
+const LIPOBOX_M2_MASK: u32 = (1u32 << crate::types::Residue::A.as_u8())
+    | (1u32 << crate::types::Residue::S.as_u8())
+    | (1u32 << crate::types::Residue::T.as_u8())
+    | (1u32 << crate::types::Residue::V.as_u8())
+    | (1u32 << crate::types::Residue::I.as_u8());
+/// Bitmask for canonical bacterial lipobox `-1` residues (`{G, A, S}`).
+const LIPOBOX_M1_MASK: u32 = (1u32 << crate::types::Residue::G.as_u8())
+    | (1u32 << crate::types::Residue::A.as_u8())
+    | (1u32 << crate::types::Residue::S.as_u8());
+const LIPOBOX_BASIC_MASK: u32 =
+    (1u32 << crate::types::Residue::K.as_u8()) | (1u32 << crate::types::Residue::R.as_u8());
+const LIPOBOX_ACIDIC_MASK: u32 =
+    (1u32 << crate::types::Residue::D.as_u8()) | (1u32 << crate::types::Residue::E.as_u8());
+const LIPOBOX_H_FORBIDDEN_MASK: u32 =
+    LIPOBOX_BASIC_MASK | LIPOBOX_ACIDIC_MASK | (1u32 << crate::types::Residue::P.as_u8());
+const LIPOBOX_H_STRONG_HYDRO_MASK: u32 =
+    POLY_ALA_BULKY_HYDROPHOBIC_MASK | (1u32 << crate::types::Residue::A.as_u8());
+/// Minimum mean Kyte–Doolittle hydropathy (`* 10` = `16`, i.e., `>= +1.60`) in the uncharged
+/// prokaryotic `h`-region preceding a `Sec/SPII` lipobox (`PROSITE PS51257` / `LipoP`).
+const LIPOBOX_H_MIN_KD_TENTHS_PER_RES: i32 = 16;
+
+/// Detects the earliest prokaryotic `Sec/SPII` lipoprotein signal-peptidase II (`LspA`) lipobox
+/// (`[LVI][ASTVI][GAS]C` with `+1` Cys in 1-based `15..=30`, strictly disjoint positively charged
+/// `n`-region `1..h_lo.min(7)`, and uncharged proline-free hydrophobic `h`-region `h_lo..=(c-4)`
+/// with mean KD `>= +1.60` and `>= 4` `{A, F, I, L, M, V, W}`).
+///
+/// Scans strictly `codes[1..lim]` (zero inspection of `codes[0]`) to preserve bit-exact `t = 0`
+/// initiator-Met invariance (`INV-T1-9`). Returns the earliest matching 1-based `cys_pos1`.
+#[must_use]
+pub(crate) fn detect_prokaryotic_lipobox_cys_pos1(codes: &[u8]) -> Option<usize> {
+    let lim = codes.len();
+    if lim < crate::biophysics::MIN_SIGNAL_PEPTIDE_SEQ_LEN {
+        return None;
+    }
+    let cys_cd = crate::types::Residue::C.as_u8();
+    let max_c = (LIPOBOX_MAX_CYS_POS1 - 1).min(lim.saturating_sub(2));
+    for c in (LIPOBOX_MIN_CYS_POS1 - 1)..=max_c {
+        let p1 = codes[c] & 0x1F;
+        if p1 != cys_cd {
+            continue;
+        }
+        let m1 = codes[c - 1] & 0x1F;
+        let m2 = codes[c - 2] & 0x1F;
+        let m3 = codes[c - 3] & 0x1F;
+        if ((LIPOBOX_M1_MASK >> m1) & 1) == 0
+            || ((LIPOBOX_M2_MASK >> m2) & 1) == 0
+            || ((LIPOBOX_M3_MASK >> m3) & 1) == 0
+        {
+            continue;
+        }
+        // Strictly disjoint n-region (`1..h_lo.min(7)`) and h-region (`h_lo..=(c - 4)`).
+        let h_lo = c.saturating_sub(11).max(3);
+        let n_end = h_lo.min(7);
+        if n_end <= 1 {
+            continue;
+        }
+        let mut basic_n = 0u8;
+        let mut acidic_n = 0u8;
+        for &raw in &codes[1..n_end] {
+            let cd = raw & 0x1F;
+            if ((LIPOBOX_BASIC_MASK >> cd) & 1) != 0 {
+                basic_n = basic_n.saturating_add(1);
+            }
+            if ((LIPOBOX_ACIDIC_MASK >> cd) & 1) != 0 {
+                acidic_n = acidic_n.saturating_add(1);
+            }
+        }
+        if basic_n == 0 || acidic_n > 0 {
+            continue;
+        }
+        let h_hi = c - 4;
+        let h_len = h_hi + 1 - h_lo;
+        if h_len < 7 {
+            continue;
+        }
+        let mut h_forbidden = false;
+        let mut strong_hydro = 0u8;
+        let mut kd_tenths_sum = 0i32;
+        for &raw in &codes[h_lo..=h_hi] {
+            let cd = raw & 0x1F;
+            if ((LIPOBOX_H_FORBIDDEN_MASK >> cd) & 1) != 0 {
+                h_forbidden = true;
+                break;
+            }
+            if ((LIPOBOX_H_STRONG_HYDRO_MASK >> cd) & 1) != 0 {
+                strong_hydro = strong_hydro.saturating_add(1);
+            }
+            kd_tenths_sum += i32::from(super::KYTE_DOOLITTLE_TENTHS_32[usize::from(cd)]);
+        }
+        let h_len_i32 = i32::try_from(h_len).unwrap_or(i32::MAX);
+        if !h_forbidden
+            && strong_hydro >= 4
+            && kd_tenths_sum >= LIPOBOX_H_MIN_KD_TENTHS_PER_RES * h_len_i32
+        {
+            return Some(c + 1);
+        }
+    }
+    None
+}
+
+/// Zero-allocation residue-slice wrapper around [`detect_prokaryotic_lipobox_cys_pos1`].
+#[must_use]
+pub fn detect_prokaryotic_lipobox_cys_pos1_residues(
+    residues: &[crate::types::Residue],
+) -> Option<usize> {
+    if residues.len() < crate::biophysics::MIN_SIGNAL_PEPTIDE_SEQ_LEN {
+        return None;
+    }
+    let lim = residues.len().min(SIGNALP_HMM_MAX_PREFIX_LEN);
+    let mut codes = [0u8; SIGNALP_HMM_MAX_PREFIX_LEN];
+    for (slot, &r) in codes[..lim].iter_mut().zip(&residues[..lim]) {
+        *slot = r.as_u8() & 0x1F;
+    }
+    detect_prokaryotic_lipobox_cys_pos1(&codes[..lim])
+}
+
 fn eval_hmm_prefix_codes(codes: &[u8]) -> SignalPeptideHmmPosterior {
     let lim = codes.len();
     let mut sp = SpBranchState::new();
@@ -996,6 +1122,50 @@ mod tests {
             post_tem1.p_sp >= 0.85,
             "Canonical TEM-1 Sec/SPI signal peptide must remain high-confidence, got p_sp={}",
             post_tem1.p_sp
+        );
+    }
+
+    #[test]
+    fn prokaryotic_lipobox_guard_abstains_lpp_without_hurting_sec_spi_recall() {
+        use crate::biophysics::{
+            SignalPeptideOverride, has_construct_signal_peptide, resolve_construct_sp_cleavage_end,
+        };
+        // E. coli Braun's lipoprotein Lpp (P69776): canonical Sec/SPII lipobox `LAG|C21`
+        let lpp = "MKATKLVLGAVILGSTLLAGCSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
+        let lpp_res: Vec<Residue> = lpp.bytes().filter_map(Residue::from_ascii).collect();
+        let lpp_codes: Vec<u8> = lpp_res.iter().map(|r| r.as_u8()).collect();
+        assert_eq!(
+            detect_prokaryotic_lipobox_cys_pos1(&lpp_codes),
+            Some(21),
+            "Lpp must detect canonical [LVI][ASTVI][GAS]C21 lipobox"
+        );
+        let lpp_poly = PolypeptideSlice::full_length(&lpp_res);
+        assert_eq!(
+            resolve_construct_sp_cleavage_end(lpp_poly, SignalPeptideOverride::Predicted),
+            None,
+            "Lpp Sec/SPII lipoprotein must abstain from Sec/SPI cleavage past Cys21"
+        );
+        assert!(
+            !has_construct_signal_peptide(lpp_poly, SignalPeptideOverride::Predicted),
+            "Lpp Sec/SPII lipoprotein must abstain from Sec/SPI presence call"
+        );
+        // Non-lipoprotein bacterial Sec/SPI controls retain full cleavage recall
+        let ompa =
+            "MKKTAIAIAVALAGFATVAQAAPKDNTWYTGAKLGWSQYHDTGFINNNGPTHENQLGAGAFGGYQVNPYVGFEMGYDWL";
+        let ompa_res: Vec<Residue> = ompa.bytes().filter_map(Residue::from_ascii).collect();
+        let ompa_codes: Vec<u8> = ompa_res.iter().map(|r| r.as_u8()).collect();
+        assert_eq!(detect_prokaryotic_lipobox_cys_pos1(&ompa_codes), None);
+        let ompa_poly = PolypeptideSlice::full_length(&ompa_res);
+        assert!(
+            resolve_construct_sp_cleavage_end(ompa_poly, SignalPeptideOverride::Predicted)
+                .is_some(),
+            "OmpA Sec/SPI control must retain construct Sec/SPI cleavage"
+        );
+        let post_ompa = evaluate_signal_peptide_hmm(ompa_poly);
+        assert!(
+            post_ompa.p_sp >= 0.85,
+            "OmpA Sec/SPI control must keep high p_sp, got {}",
+            post_ompa.p_sp
         );
     }
 }

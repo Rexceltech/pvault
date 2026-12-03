@@ -179,9 +179,9 @@ const fn is_zero_u16(val: &u16) -> bool {
 }
 
 /// Isoelectric precipitation dead-zone check at standard pH 7.4 with crash-checked Good's
-/// alkanesulfonate escape buffer recommendations (`MES`/`MOPS`/`HEPES`/`EPPS`), 17-knot Bjellqvist
-/// titration curves (`pH 5.50..=9.50`, excluding verified non-titratable disulfide/metal-coordinated
-/// cysteines), and 1D N-to-C charge dipole asymmetry (`INV-W3B-BUFFER-SSOT-1`, `INV-PI-BINARY-CYS-MASK-1`).
+/// alkanesulfonate escape buffer recommendations (`MES`/`MOPS`/`HEPES`/`EPPS`) and 17-knot Bjellqvist
+/// titration curves (`pH 5.50..=9.50`, rounded to 2 decimal places, excluding verified non-titratable
+/// disulfide/metal-coordinated cysteines; `INV-W3B-BUFFER-SSOT-1`, `INV-PI-BINARY-CYS-MASK-1`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IsoelectricBufferAuditDto {
@@ -193,8 +193,6 @@ pub struct IsoelectricBufferAuditDto {
     pub net_charge_ph74: f32,
     pub charge_mes_ph60: f32,
     pub charge_epps_ph85: f32,
-    #[serde(default)]
-    pub n_to_c_charge_dipole_1d: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_acidic_buffer: Option<&'static str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,7 +371,6 @@ pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
             net_charge_ph74: 0.0,
             charge_mes_ph60: 0.0,
             charge_epps_ph85: 0.0,
-            n_to_c_charge_dipole_1d: 0.0,
             recommended_acidic_buffer: None,
             recommended_acidic_charge: None,
             recommended_basic_buffer: None,
@@ -384,32 +381,10 @@ pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
     let (comp, clamped_masked) = AaComposition::from_residues(mature_residues)
         .without_titratable_cys(non_titratable_cys_masked);
     let pi = round_2dp(comp.isoelectric_point());
-    let charge_curve_ph55_95 = comp.compute_charge_curve_ph55_95();
+    let mut charge_curve_ph55_95 = comp.compute_charge_curve_ph55_95();
     let z74 = round_2dp(comp.net_charge_at_ph_f64(7.40) as f32);
     let z60 = round_2dp(comp.net_charge_at_ph_f64(6.00) as f32);
     let z85 = round_2dp(comp.net_charge_at_ph_f64(8.50) as f32);
-
-    let n_to_c_charge_dipole_1d = if mature_residues.len() < 10 {
-        0.0
-    } else {
-        let mid = mature_residues.len() / 2;
-        let n_comp = AaComposition::from_residues(&mature_residues[..mid]);
-        let c_comp = AaComposition::from_residues(&mature_residues[mid..]);
-        let n_cys = u32::from(n_comp.cys_count());
-        let c_cys = u32::from(c_comp.cys_count());
-        let total_cys = n_cys + c_cys;
-        let mask_frac = if total_cys > 0 && clamped_masked > 0 {
-            f64::from(clamped_masked) / f64::from(total_cys)
-        } else {
-            0.0
-        };
-        let cys_q74 = f64::from(crate::biophysics::Q74_CYS);
-        let z_n = f64::from(n_comp.net_charge_ph74_with_termini(true, false))
-            - mask_frac * f64::from(n_cys) * cys_q74;
-        let z_c = f64::from(c_comp.net_charge_ph74_with_termini(false, true))
-            - mask_frac * f64::from(c_cys) * cys_q74;
-        round_2dp((z_n - z_c).abs() as f32)
-    };
 
     let mut dto = IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
@@ -418,7 +393,6 @@ pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
         net_charge_ph74: z74,
         charge_mes_ph60: z60,
         charge_epps_ph85: z85,
-        n_to_c_charge_dipole_1d,
         recommended_acidic_buffer: None,
         recommended_acidic_charge: None,
         recommended_basic_buffer: None,
@@ -426,6 +400,10 @@ pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
         charge_curve_ph55_95: Some(charge_curve_ph55_95),
     };
     dto.refresh_precipitation_and_escape_buffers();
+    for knot in &mut charge_curve_ph55_95 {
+        *knot = round_2dp(*knot);
+    }
+    dto.charge_curve_ph55_95 = Some(charge_curve_ph55_95);
     dto
 }
 
@@ -831,7 +809,7 @@ mod buffer_zone_verdict_tests {
     }
 
     #[test]
-    fn cys_masked_dipole_conservation_and_in_precipitation_parity() {
+    fn cys_masked_charge_conservation_and_in_precipitation_parity() {
         let seq: Vec<Residue> = b"CCCCCCCCCCCCCCCCCCCCAAAAAAAAAAAAAAAAAAAA"
             .iter()
             .filter_map(|&b| Residue::from_ascii(b))
@@ -840,11 +818,9 @@ mod buffer_zone_verdict_tests {
         let fully_masked = evaluate_isoelectric_buffer_audit_with_masked_cys(&seq, 20);
         assert_eq!(fully_masked.non_titratable_cys_masked, 20);
         assert!(
-            (fully_masked.n_to_c_charge_dipole_1d - unmasked.n_to_c_charge_dipole_1d).abs() > 0.25
+            (fully_masked.net_charge_ph74 - unmasked.net_charge_ph74).abs() > 0.25,
+            "masking 20 Cys must shift net charge at pH 7.4"
         );
-        let expected_masked_dipole =
-            round_2dp((crate::biophysics::Q74_N_TERM - crate::biophysics::Q74_C_TERM).abs());
-        assert_eq!(fully_masked.n_to_c_charge_dipole_1d, expected_masked_dipole);
         let half_masked = evaluate_isoelectric_buffer_audit_with_masked_cys(&seq, 10);
         assert_eq!(
             half_masked.in_precipitation_zone,

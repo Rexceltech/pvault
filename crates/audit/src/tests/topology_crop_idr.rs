@@ -37,9 +37,8 @@ use crate::dto::{
     DiagnosticActionKind,
 };
 use crate::linkers_orthologs::{
-    CompartmentHintClass, LabeledDomainSpan, PreDomakPdomResult, TAX_ID_SYNTHETIC_CONSTRUCT,
-    TAX_ID_UNIDENTIFIED, is_authoritative_ig_domain_chain_with_cues, is_excluded_ortholog_tax_id,
-    is_within_ortholog_mature_length_window,
+    CompartmentHintClass, LabeledDomainSpan, PreDomakPdomResult,
+    is_authoritative_ig_domain_chain_with_cues,
 };
 use crate::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
@@ -476,7 +475,7 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
     );
     assert_has_code(
         &mem_diags,
-        AuditPassCode::TerminalBoundaryCapPass,
+        AuditPassCode::TmTopologyConfirmed,
         "mem multipass",
     );
 }
@@ -1727,7 +1726,6 @@ fn w1b_req1_omp_beta_barrel_cytosolic_warning_and_crop_block() {
         ConstructDiagnosticSeverity::Warning,
         "OMP",
     );
-    assert_no_code(&diags, AuditPassCode::CytosolicSolubleTopologyPass, "OMP");
 
     let spine = make_test_spine(poly, None);
     let mut base_crop = compute_soluble_core_crop(poly);
@@ -2176,7 +2174,8 @@ fn w1b_req3_crm1_nes_compartment_gating() {
             true,
         ),
     ));
-    assert!(is_removed_functional_motif_compartment_plausible(
+    // Item 20: nuclear_export_nes is unconditionally excluded from construct audit across all compartments.
+    assert!(!is_removed_functional_motif_compartment_plausible(
         &nes_ic,
         &tm_span,
         mk_ctx(
@@ -2185,7 +2184,7 @@ fn w1b_req3_crm1_nes_compartment_gating() {
             true,
         ),
     ));
-    assert!(is_removed_functional_motif_compartment_plausible(
+    assert!(!is_removed_functional_motif_compartment_plausible(
         &nes_ecto,
         &[],
         mk_ctx(
@@ -2207,7 +2206,7 @@ fn w1b_req3_crm1_nes_compartment_gating() {
             true,
         ),
     );
-    assert_eq!(crop.removed_functional_motifs, vec![nes_ic]);
+    assert!(crop.removed_functional_motifs.is_empty());
 }
 
 #[test]
@@ -2240,20 +2239,6 @@ fn w1b_req4_dlvo_buffer_calibration_narrow_colysis_window_and_ortholog_hygiene()
     let diags_flz1 = emit_buf(&ubq);
     assert_has_code_str(&diags_flz1, "BUFFER_SOLUBILITY_PH74_PASS", "flz1");
     assert_no_code(&diags_flz1, AuditIssueCode::IsoelectricCrashPh74, "flz1");
-
-    assert!(
-        is_excluded_ortholog_tax_id(TAX_ID_SYNTHETIC_CONSTRUCT)
-            && is_excluded_ortholog_tax_id(TAX_ID_UNIDENTIFIED)
-    );
-    assert!(!is_excluded_ortholog_tax_id(9606) && !is_excluded_ortholog_tax_id(562));
-    assert!(
-        is_within_ortholog_mature_length_window(170, 200)
-            && is_within_ortholog_mature_length_window(230, 200)
-    );
-    assert!(
-        !is_within_ortholog_mature_length_window(169, 200)
-            && !is_within_ortholog_mature_length_window(231, 200)
-    );
 }
 
 // =============================================================================
@@ -4596,35 +4581,6 @@ fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
     .recommended_span
     .expect("cyto");
     assert!(sp_sec.end_1based() < 125 && sp_cyto.start_1based() > 140);
-
-    let mut chain = make_minimal_chain_dto(&type1);
-    chain.tm_helices = 0;
-    chain.compartment_hints = vec!["outer_membrane".to_owned()];
-    chain.backup_orthologs = vec![OrthologBackupDto {
-        seq_id: 1,
-        accession: "OMPA_TEST".to_owned(),
-        taxon_label: "Escherichia coli".to_owned(),
-        seq_len: 200,
-        pct_id_to_centroid: 92,
-        pct_id_to_query: Some(90),
-        tm_helices: 0,
-        gravy: -0.2,
-        cys_count: 2,
-        aliphatic_index: 78.0,
-        sequence: Some("A".repeat(200)),
-    }];
-    let diags = build_test_chain_diagnostics(
-        &chain,
-        ConstructCompartmentIntent::Membrane,
-        false,
-        &[],
-        &[],
-    );
-    assert_no_code(
-        &diags,
-        AuditIssueCode::SolubleOrthologRescueAvailable,
-        "OMP no ortholog",
-    );
 }
 
 #[test]
@@ -5500,26 +5456,11 @@ fn audit_retirements_psol_binary_ndegron_cleaved_only_and_pross_skip() {
 }
 
 #[test]
-fn audit_retirements_gravy_unmodeled_long_sap3d_outcome_and_ortholog_gating() {
-    let orth = OrthologBackupDto {
-        seq_id: 2,
-        accession: "ORTH_01".to_owned(),
-        taxon_label: "Bos taurus".to_owned(),
-        seq_len: 260,
-        pct_id_to_centroid: 90,
-        pct_id_to_query: Some(88),
-        tm_helices: 0,
-        gravy: -0.5,
-        cys_count: 1,
-        aliphatic_index: 75.0,
-        sequence: None,
-    };
-
+fn audit_retirements_gravy_unmodeled_long_sap3d_outcome() {
     // 1. Short < 50 aa hydrophobic peptide (Insulin B-like 30 aa): zero GRAVY issue & zero Pass.
     let ins_b = parse_res("FVNQHLCGSHLVEALYLVCGERGFFYTPKT");
     let mut ch_short = make_minimal_chain_dto(&ins_b);
     ch_short.gravy = Some(0.35);
-    ch_short.backup_orthologs = vec![orth.clone()];
     let d_short = TestDiagFixtureSpec::new(&ch_short)
         .clade(CladeEvalOutcome::NoCluster)
         .surface_cys(SurfaceCysEval::Skipped)
@@ -5532,14 +5473,9 @@ fn audit_retirements_gravy_unmodeled_long_sap3d_outcome_and_ortholog_gating() {
         AuditPassCode::GlobularOrderAndHydropathyPass,
         "ins_b pass",
     );
-    assert_no_code(
-        &d_short,
-        AuditIssueCode::SolubleOrthologRescueAvailable,
-        "ins_b orth",
-    );
 
-    // 2. >= 50 aa 3D-covered benign SAP (0.90) with positive GRAVY: zero GRAVY issue, zero
-    //    unprompted ortholog nag, emits GLOBULAR_ORDER_AND_HYDROPATHY_PASS.
+    // 2. >= 50 aa 3D-covered benign SAP (0.90) with positive GRAVY: zero GRAVY issue,
+    //    emits GLOBULAR_ORDER_AND_HYDROPATHY_PASS.
     let seq60 = parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
     let mut ch_3d_ok = make_minimal_chain_dto(&seq60);
     ch_3d_ok.gravy = Some(0.45);
@@ -5549,18 +5485,12 @@ fn audit_retirements_gravy_unmodeled_long_sap3d_outcome_and_ortholog_gating() {
         folded_surface_residues_count: 55,
         ..default_surface_audit()
     });
-    ch_3d_ok.backup_orthologs = vec![orth.clone()];
     let d_3d_ok = TestDiagFixtureSpec::new(&ch_3d_ok)
         .clade(CladeEvalOutcome::NoCluster)
         .linker(LinkerEvalOutcome::Unannotated)
         .crop_decision(CropDecision::NotNeeded)
         .emit();
     assert_no_code(&d_3d_ok, AuditIssueCode::PositiveGravyHydrophobic, "3d ok");
-    assert_no_code(
-        &d_3d_ok,
-        AuditIssueCode::SolubleOrthologRescueAvailable,
-        "3d ok orth",
-    );
     assert_has_code_sev(
         &d_3d_ok,
         AuditPassCode::GlobularOrderAndHydropathyPass,
@@ -5569,7 +5499,7 @@ fn audit_retirements_gravy_unmodeled_long_sap3d_outcome_and_ortholog_gating() {
     );
 
     // 3. >= 50 aa 3D-covered extreme SAP (1.80 >= 1.65): triggers HYDROPHOBIC_SURFACE_PATCH_3D
-    //    and SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE, and suppresses GLOBULAR_ORDER_AND_HYDROPATHY_PASS.
+    //    and suppresses GLOBULAR_ORDER_AND_HYDROPATHY_PASS.
     let mut ch_3d_sap = ch_3d_ok.clone();
     ch_3d_sap.surface_audit.as_mut().expect("surf").max_sap_8a = 1.80;
     let d_3d_sap = TestDiagFixtureSpec::new(&ch_3d_sap)
@@ -5582,12 +5512,6 @@ fn audit_retirements_gravy_unmodeled_long_sap3d_outcome_and_ortholog_gating() {
         AuditIssueCode::HydrophobicSurfacePatch3d,
         ConstructDiagnosticSeverity::Warning,
         "3d sap warn",
-    );
-    assert_has_code_sev(
-        &d_3d_sap,
-        AuditIssueCode::SolubleOrthologRescueAvailable,
-        ConstructDiagnosticSeverity::Info,
-        "3d sap orth",
     );
     assert_no_code(
         &d_3d_sap,
@@ -5721,14 +5645,19 @@ fn nit3_prokaryotic_eukaryotic_nuclear_motif_suppression_and_dto_issue_lockstep(
         ));
     }
 
-    // Preserved for eukaryotic or unclassified synthetic proteins under Auto / Mammalian hosts.
+    // NLS motifs remain preserved for eukaryotic or unclassified synthetic proteins under Auto /
+    // Mammalian hosts, while noisy 1D nuclear_export_nes is unconditionally excluded (Item 20).
     for (host, kingdom) in [
         (ExpressionHost::Auto, TaxonomicKingdom::Metazoa),
         (ExpressionHost::Mammalian, TaxonomicKingdom::Unknown),
         (ExpressionHost::Auto, TaxonomicKingdom::Unknown),
     ] {
         let ctx = mk_ctx(host, kingdom);
-        for m in [&nes, &nls, &bi_nls] {
+        assert!(
+            !is_removed_functional_motif_compartment_plausible(&nes, &[], ctx),
+            "nuclear_export_nes must be unconditionally suppressed for ({host:?}, {kingdom:?})"
+        );
+        for m in [&nls, &bi_nls] {
             assert!(
                 is_removed_functional_motif_compartment_plausible(m, &[], ctx),
                 "{} must be preserved for ({host:?}, {kingdom:?})",

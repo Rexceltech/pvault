@@ -190,6 +190,63 @@ impl schemars::JsonSchema for BatchVariantStatus {
     }
 }
 
+/// Multi-mutant epistatic interaction regime active across a batch leaderboard
+/// (`INV-TRUST-BATCH-MULTIMUT-1`, `1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BatchMultiMutantMode {
+    /// Multi-mutant rows sum per-site single-mutant contributions (including single-site GEMME
+    /// global epistasis) without cross-site pairwise coupling $J_{ij}(a, b)$.
+    AdditiveSingleSite = 1,
+    /// Cross-site pairwise epistatic coupling $J_{ij}(a, b)$ contributed to at least one scored
+    /// multi-mutant row in this leaderboard.
+    PairwiseCoupled = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<BatchMultiMutantMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BatchMultiMutantMode>>() == 1);
+
+impl BatchMultiMutantMode {
+    /// Canonical lowercase `snake_case` wire token.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AdditiveSingleSite => "additive_single_site",
+            Self::PairwiseCoupled => "pairwise_coupled",
+        }
+    }
+}
+
+/// 3D `ProteinMPNN` backbone coverage status on an individual batch leaderboard entry
+/// (`INV-TRUST-BATCH-UNMODELED-3D-1`, `1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BatchMpnn3dStatus {
+    /// At least one mutated site lies on an unmodeled 3D backbone gap (e.g., missing crystal loop
+    /// or `HETATM` modified chromophore such as `CRO` in `avGFP`), so 3D `ProteinMPNN` abstained
+    /// at the positions listed in `unmodeled_3d_sites`.
+    UnmodeledBackboneGap = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<BatchMpnn3dStatus>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BatchMpnn3dStatus>>() == 1);
+
+impl BatchMpnn3dStatus {
+    /// Canonical lowercase `snake_case` wire token.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnmodeledBackboneGap => "unmodeled_backbone_gap",
+        }
+    }
+}
+
 /// Hoisted per-batch provenance header emitted once per leaderboard (`RM-171`, `INV-BATCH-3AXIS-SITE-CTX-1`),
 /// eliminating repeated per-row `ranking_mode` and `fitness_source` boilerplate across all 4 surfaces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -203,6 +260,11 @@ pub struct BatchLeaderboardMeta {
     /// Active 3D inverse-folding weight identifier when MPNN is active (e.g. `"proteinmpnn_v48_020"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mpnn_model: Option<String>,
+    /// Multi-mutant coupling regime (`"additive_single_site"` vs `"pairwise_coupled"`); emitted
+    /// when at least one `Scored` leaderboard entry has `mutated_sites >= 2`
+    /// (`INV-TRUST-BATCH-MULTIMUT-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_mutant_mode: Option<BatchMultiMutantMode>,
 }
 
 /// Combined batch leaderboard output pairing hoisted [`BatchLeaderboardMeta`] with ranked entries.
@@ -636,6 +698,34 @@ pub(super) fn format_bounded_site_context_aligned(
     } else {
         None
     }
+}
+
+/// Returns `true` iff any substitution or deletion in `events` mutates away or deletes a verified
+/// 3D disulfide-bonded cysteine (`Site1dFlags::DISULFIDE`) in `track`
+/// (`INV-TRUST-DISULFIDE-LOCK-1`). Insertions adjacent to a disulfide cysteine do not break it.
+/// Fails closed (`false`) on any frame length mismatch.
+#[must_use]
+pub(super) fn events_break_3d_disulfide_aligned(
+    track: &PerResidue3dSiteTrack,
+    events: &[ConstructMutationEvent],
+    parent_raw_len: usize,
+    cargo_offset0: usize,
+    cargo_len: usize,
+) -> bool {
+    let offset0 = if track.entries.len() == parent_raw_len {
+        0
+    } else if cargo_offset0 > 0 && track.entries.len() == cargo_len {
+        cargo_offset0
+    } else {
+        return false;
+    };
+    events.iter().any(|&ev| match ev {
+        ConstructMutationEvent::Sub { .. } | ConstructMutationEvent::DelSpan { .. } => {
+            lookup_event_site_entry(track, ev, offset0)
+                .is_some_and(|entry| entry.flags.contains(Site1dFlags::DISULFIDE))
+        }
+        ConstructMutationEvent::InsJunction { .. } => false,
+    })
 }
 
 fn lookup_event_site_entry(

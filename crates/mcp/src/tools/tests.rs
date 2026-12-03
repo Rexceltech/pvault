@@ -64,7 +64,6 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "intent",
             "host",
             "include_epistasis",
-            "include_rescue",
             "emit_dna",
             "translate_dna",
             "output_path",
@@ -355,7 +354,6 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
         "construct_seqs": batch_128,
         "scan_mutagenesis_span": [1, 20],
         "include_epistasis": true,
-        "include_rescue": true,
         "output_path": export_file.to_string_lossy(),
     });
 
@@ -540,7 +538,6 @@ fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> an
             "cluster": 0,
             "sequence": wt_seq,
             "intent": intent,
-            "include_rescue": true,
         }))?;
         if intent == "cytosolic" || intent == "secreted" {
             assert_wave2_tm_span_and_crop(&mut mcp, &payload, intent)?;
@@ -635,7 +632,6 @@ fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> 
             "name": "pvault_evaluate_construct",
             "arguments": {
                 "sequence": fasta_8,
-                "include_rescue": true,
                 "include_epistasis": true,
                 "output_path": multimer_out.to_string_lossy(),
             }
@@ -1883,7 +1879,6 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
             "construct_seqs": batch_64,
             "scan_mutagenesis_span": [1, 20],
             "include_epistasis": true,
-            "include_rescue": true,
         }),
         &json!("large-1"),
     )?;
@@ -2197,7 +2192,6 @@ proptest::proptest! {
         chain_count in 1usize..=6,
         batch_len in 1usize..=48,
         include_epistasis in proptest::prelude::any::<bool>(),
-        include_rescue in proptest::prelude::any::<bool>(),
         emit_dna in proptest::prelude::any::<bool>(),
     ) {
         let fix = mcp_audit_prop_fixture();
@@ -2216,7 +2210,6 @@ proptest::proptest! {
                 "parent": "TRYP_BOVIN",
                 "mutations": muts,
                 "include_epistasis": include_epistasis,
-                "include_rescue": include_rescue,
                 "emit_dna": emit_dna,
             })
         } else {
@@ -2227,7 +2220,6 @@ proptest::proptest! {
             serde_json::json!({
                 "sequence": fasta,
                 "include_epistasis": include_epistasis,
-                "include_rescue": include_rescue,
                 "emit_dna": emit_dna,
             })
         };
@@ -2857,5 +2849,50 @@ fn test_inspect_cluster_exposes_spatial_conservation_structure_accession() -> an
         struct_acc.is_some_and(|s| !s.is_empty()),
         "spatial_conservation.structure_accession must be populated when 3D structure resolves: {insp}"
     );
+    Ok(())
+}
+
+#[test]
+fn test_mcp_chainsaw_include_rescue_rejected_and_charge_curve_stripped() -> anyhow::Result<()> {
+    let fix = mcp_audit_prop_fixture();
+    let mut mcp = crate::McpServer::with_shared(std::sync::Arc::clone(&fix.reader))
+        .with_structure_vault(std::sync::Arc::clone(&fix.p3d));
+
+    // 1. Item 11: MCP rejects benched `include_rescue` with an explicit migration hint
+    let err = mcp
+        .call_tool(
+            "pvault_evaluate_construct",
+            &serde_json::json!({
+                "sequence": fix.seq_str,
+                "include_rescue": true,
+            }),
+        )
+        .expect_err("MCP must reject benched include_rescue");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("include_rescue") && err_msg.contains("REST"),
+        "expected migration hint mentioning include_rescue + REST, got: {err_msg}"
+    );
+
+    // 2. Item 25 + 10 + 21 + 24: MCP evaluate_construct wire output omits charge_curve_ph55_95,
+    //    backup_orthologs, fasta_snippet, and n_to_c_charge_dipole_1d unconditionally.
+    let resp = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &serde_json::json!({
+            "sequence": fix.seq_str,
+        }),
+    )?;
+    let wire = serde_json::to_string(&resp)?;
+    for forbidden in [
+        "charge_curve_ph55_95",
+        "backup_orthologs",
+        "fasta_snippet",
+        "n_to_c_charge_dipole_1d",
+    ] {
+        assert!(
+            !wire.contains(forbidden),
+            "MCP evaluate_construct wire payload must omit '{forbidden}'"
+        );
+    }
     Ok(())
 }

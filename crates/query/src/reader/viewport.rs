@@ -2212,11 +2212,12 @@ fn evaluate_single_clade_column_violation(
         ctx.query_at_centroid_col,
         ctx.envelope,
     );
+    let effective_explicit_parent = col_has_explicit_parent && !col_is_exact_vault_member;
     let explicit_parent_severe_sub =
-        ctx.col_has_explicit_parent_severe_sub(c, col_stat, col_has_explicit_parent, in_cofactor);
+        ctx.col_has_explicit_parent_severe_sub(c, col_stat, effective_explicit_parent, in_cofactor);
     let col_unanchored_confidence =
         ctx.unanchored_confidence_for_col(c, col_stat.dominant_residue, col_is_exact_vault_member);
-    if !col_has_explicit_parent
+    if !effective_explicit_parent
         && is_unanchored_impossible_column_signal(
             col_impossible,
             col_unanchored_confidence,
@@ -2252,7 +2253,7 @@ fn evaluate_single_clade_column_violation(
         ViolationSeverityContext {
             neff: ctx.prof.neff,
             anchor_mode: ReferenceAnchorMode::from_flags(
-                col_has_explicit_parent,
+                effective_explicit_parent,
                 col_impossible,
                 col_unanchored_confidence,
             ),
@@ -2360,8 +2361,9 @@ fn append_extra_cofactor_contact_violations(
             col_stat.dominant_residue,
             col_is_exact_vault_member,
         );
+        let effective_explicit_parent = col_has_explicit_parent && !col_is_exact_vault_member;
         if col_impossible
-            && !col_has_explicit_parent
+            && !effective_explicit_parent
             && col_unanchored_confidence.is_high_confidence_for_neff(prof.neff)
         {
             *has_unanchored_impossible_site = true;
@@ -2381,7 +2383,7 @@ fn append_extra_cofactor_contact_violations(
             ViolationSeverityContext {
                 neff: prof.neff,
                 anchor_mode: ReferenceAnchorMode::from_flags(
-                    col_has_explicit_parent,
+                    effective_explicit_parent,
                     col_impossible,
                     col_unanchored_confidence,
                 ),

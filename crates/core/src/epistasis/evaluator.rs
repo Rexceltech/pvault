@@ -35,8 +35,9 @@ use super::potts::{
     solve_potts_from_bitmasks, solve_potts_from_flat_msa,
 };
 use super::site_context::{
-    BatchEvalResult, BatchLeaderboardMeta, BatchOutlierKind, BatchVariantStatus,
-    PerResidue3dSiteTrack, format_bounded_site_context_aligned,
+    BatchEvalResult, BatchLeaderboardMeta, BatchMpnn3dStatus, BatchMultiMutantMode,
+    BatchOutlierKind, BatchVariantStatus, PerResidue3dSiteTrack, events_break_3d_disulfide_aligned,
+    format_bounded_site_context_aligned,
 };
 use super::{
     DEFAULT_DMS_TOP_K, EPISTASIS_MARGINAL_SUPPORT_KAPPA, EPISTASIS_PMI_CONTINUITY_TAU,
@@ -377,6 +378,15 @@ pub struct BatchEvalOptions<'a> {
     pub invalid_entry_indices: &'a [usize],
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T signature"
+)]
+#[inline]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Ranked candidate construct entry in a hoisted batch leaderboard (`RM-43`, `INV-W3A-3`, `RM-171`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -392,7 +402,10 @@ pub struct ConstructBatchRankEntry {
     /// Pure unblended independent MSA $\Delta E$ in bits (`None` under `Mpnn3dOnly`, non-`Scored`, or `M > 0 && S_MSA == ∅`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_delta_e: Option<f32>,
-    /// Pure unblended epistatic MSA $\Delta E$ in bits (`None` under `Mpnn3dOnly`, non-`Scored`, or `M > 0 && S_MSA == ∅`).
+    /// Pure unblended additive sum of per-site GEMME global-epistasis $\Delta E$ terms in bits
+    /// (does NOT include cross-site pairwise `A:B` coupling $J_{ij}$ when
+    /// `batch_leaderboard_meta.multi_mutant_mode == "additive_single_site"`; `None` under
+    /// `Mpnn3dOnly`, non-`Scored`, or `M > 0 && S_MSA == ∅`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epistatic_penalty: Option<f32>,
     /// Pure unblended additive Dutton (2024) `ProteinMPNN` 3D $\Delta\Delta G$ in nats (`None` under `MsaOnly`, non-`Scored`, non-finite MPNN, or `M > 0 && S_3D == ∅`).
@@ -413,6 +426,19 @@ pub struct ConstructBatchRankEntry {
     /// Exact `f64` neutral monoisotopic mass shift (`cand - expressed_parent`) in Daltons (`RM-136`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_mass_da: Option<f64>,
+    /// Non-scoring structural safety flag: `true` iff this `ParentAnchored` variant mutates away
+    /// or deletes at least one verified 3D disulfide-bonded cysteine (`INV-TRUST-DISULFIDE-LOCK-1`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub breaks_3d_disulfide: bool,
+    /// Non-scoring 3D `ProteinMPNN` coverage flag when active 3D scoring encountered an unmodeled
+    /// backbone gap (e.g., `HETATM` chromophore or missing loop) on any mutated site
+    /// (`INV-TRUST-BATCH-UNMODELED-3D-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpnn_3d_status: Option<BatchMpnn3dStatus>,
+    /// Sorted `1-based` construct positions of mutated sites lacking a modeled 3D atom when
+    /// `ProteinMPNN` 3D scoring is active (`omitted` when empty, `INV-TRUST-BATCH-UNMODELED-3D-1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmodeled_3d_sites: Vec<ConstructPos1>,
 }
 
 /// Coordinate frame of a [`WindowedDmsReport`] (`INV-DMS-FRAME-PARITY-1`).
@@ -1905,34 +1931,10 @@ impl PreparedBatchEvaluator<'_> {
             auto_anchor_raw_owned.as_deref(),
             auto_parent_projection.as_ref(),
         );
-        // When `parent_frame` was auto-built from `construct_seqs[0]` (`parent_raw_residues` was
-        // absent), `ref_to_mpnn_atom` and `site_track` were built against a different reference
-        // frame (centroid or rejected contextual parent), so drop them to prevent cross-frame
-        // indexing on overhang sites.
-        let (rank_mpnn_context, rank_site_track) = if auto_anchor_raw_owned.is_some() {
-            (
-                self.mpnn_context.map(|mut m| {
-                    m.ref_to_mpnn_atom = None;
-                    m
-                }),
-                None,
-            )
-        } else {
-            (self.mpnn_context, self.site_track)
-        };
-        let expressed_parent_mono_da = if ranking_mode == BatchRankingMode::ParentAnchored {
-            let parent_slice = if auto_anchor_raw_owned.is_some() {
-                auto_anchor_raw_owned.as_deref()
-            } else {
-                self.expressed_parent_residues.or(self.parent_raw_residues)
-            };
-            parent_slice.and_then(|res| {
-                crate::biophysics::ElementalFormula::from_residues(res)
-                    .map(crate::biophysics::ElementalFormula::monoisotopic_mass_da)
-            })
-        } else {
-            None
-        };
+        let (rank_mpnn_context, rank_site_track) =
+            self.resolve_rank_mpnn_and_site_track(auto_anchor_raw_owned.is_some());
+        let expressed_parent_mono_da =
+            self.resolve_expressed_parent_mono_da(ranking_mode, auto_anchor_raw_owned.as_deref());
         let mut entries = build_ranked_batch_entries(
             self.table,
             raw_candidates,
@@ -1947,16 +1949,61 @@ impl PreparedBatchEvaluator<'_> {
             },
         );
         sort_and_rank_batch_entries(&mut entries);
+        let multi_mutant_mode = entries
+            .iter()
+            .any(|e| e.status == BatchVariantStatus::Scored && e.mutated_sites >= 2)
+            .then_some(BatchMultiMutantMode::AdditiveSingleSite);
         Ok(BatchEvalResult {
-            meta: self.build_batch_leaderboard_meta(ranking_mode, batch_fitness_source),
+            meta: self.build_batch_leaderboard_meta(
+                ranking_mode,
+                batch_fitness_source,
+                multi_mutant_mode,
+            ),
             entries,
         })
+    }
+
+    fn resolve_rank_mpnn_and_site_track(
+        &self,
+        auto_built_from_first: bool,
+    ) -> (Option<BatchMpnnContext<'_>>, Option<&PerResidue3dSiteTrack>) {
+        // When `parent_frame` was auto-built from `construct_seqs[0]` (`parent_raw_residues` was
+        // absent), `ref_to_mpnn_atom` and `site_track` were built against a different reference
+        // frame (centroid or rejected contextual parent), so drop them to prevent cross-frame
+        // indexing on overhang sites.
+        if auto_built_from_first {
+            (
+                self.mpnn_context.map(|mut m| {
+                    m.ref_to_mpnn_atom = None;
+                    m
+                }),
+                None,
+            )
+        } else {
+            (self.mpnn_context, self.site_track)
+        }
+    }
+
+    fn resolve_expressed_parent_mono_da(
+        &self,
+        ranking_mode: BatchRankingMode,
+        auto_anchor_raw: Option<&[Residue]>,
+    ) -> Option<f64> {
+        if ranking_mode != BatchRankingMode::ParentAnchored {
+            return None;
+        }
+        let parent_slice = auto_anchor_raw
+            .or(self.expressed_parent_residues)
+            .or(self.parent_raw_residues)?;
+        crate::biophysics::ElementalFormula::from_residues(parent_slice)
+            .map(crate::biophysics::ElementalFormula::monoisotopic_mass_da)
     }
 
     fn build_batch_leaderboard_meta(
         &self,
         ranking_mode: BatchRankingMode,
         fitness_source: FitnessSource,
+        multi_mutant_mode: Option<BatchMultiMutantMode>,
     ) -> BatchLeaderboardMeta {
         BatchLeaderboardMeta {
             ranking_mode,
@@ -1970,6 +2017,7 @@ impl PreparedBatchEvaluator<'_> {
                 .mpnn_context
                 .and_then(|m| m.model_label)
                 .map(str::to_owned),
+            multi_mutant_mode,
         }
     }
 
@@ -6729,7 +6777,7 @@ fn compute_cand_delta_mass_da(
     ))
 }
 
-fn unscored_batch_rank_entry(
+struct UnscoredBatchEntrySpec {
     construct_idx: u16,
     construct_label: String,
     status: BatchVariantStatus,
@@ -6737,23 +6785,36 @@ fn unscored_batch_rank_entry(
     ultraconserved_violations: u16,
     unscored_positions: Vec<ConstructPos1>,
     delta_mass_da: Option<f64>,
-) -> ConstructBatchRankEntry {
+    unmodeled_3d_sites: Vec<ConstructPos1>,
+}
+
+fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> ConstructBatchRankEntry {
+    let mpnn_3d_status = (!spec.status.is_outlier() && !spec.unmodeled_3d_sites.is_empty())
+        .then_some(BatchMpnn3dStatus::UnmodeledBackboneGap);
+    let unmodeled_3d_sites = if mpnn_3d_status.is_some() {
+        spec.unmodeled_3d_sites
+    } else {
+        Vec::new()
+    };
     ConstructBatchRankEntry {
         rank: 0,
-        construct_idx,
-        construct_label,
-        status,
-        mutated_sites,
+        construct_idx: spec.construct_idx,
+        construct_label: spec.construct_label,
+        status: spec.status,
+        mutated_sites: spec.mutated_sites,
         composite_score: None,
         msa_delta_e: None,
         epistatic_penalty: None,
         mpnn_3d_delta_e: None,
-        ultraconserved_violations,
+        ultraconserved_violations: spec.ultraconserved_violations,
         effect_class: None,
-        unscored_positions,
+        unscored_positions: spec.unscored_positions,
         top_defect: None,
         site: None,
-        delta_mass_da,
+        delta_mass_da: spec.delta_mass_da,
+        breaks_3d_disulfide: false,
+        mpnn_3d_status,
+        unmodeled_3d_sites,
     }
 }
 
@@ -6843,15 +6904,16 @@ fn build_parent_anchored_entry(
     let delta_mass_da =
         compute_cand_delta_mass_da(&cand.raw_residues, ctx.expressed_parent_mono_da);
     if diff.mutated_sites > 0 && diff.s_msa_count == 0 && diff.s_3d_count == 0 {
-        return unscored_batch_rank_entry(
-            cand.construct_idx,
-            cand.construct_label,
-            BatchVariantStatus::UnscoredOutsideCoverage,
-            diff.mutated_sites,
-            0,
-            diff.unscored_positions,
+        return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+            construct_idx: cand.construct_idx,
+            construct_label: cand.construct_label,
+            status: BatchVariantStatus::UnscoredOutsideCoverage,
+            mutated_sites: diff.mutated_sites,
+            ultraconserved_violations: 0,
+            unscored_positions: diff.unscored_positions,
             delta_mass_da,
-        );
+            unmodeled_3d_sites: diff.unmodeled_3d_sites,
+        });
     }
 
     let (msa_delta_e, epistatic_penalty, mpnn_3d_delta_e, composite_score) =
@@ -6862,15 +6924,16 @@ fn build_parent_anchored_entry(
         } else {
             BatchVariantStatus::UnscoredOutsideCoverage
         };
-        return unscored_batch_rank_entry(
-            cand.construct_idx,
-            cand.construct_label,
+        return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+            construct_idx: cand.construct_idx,
+            construct_label: cand.construct_label,
             status,
-            diff.mutated_sites,
-            cand.ultraconserved_violations,
-            diff.unscored_positions,
-            (!status.is_outlier()).then_some(delta_mass_da).flatten(),
-        );
+            mutated_sites: diff.mutated_sites,
+            ultraconserved_violations: cand.ultraconserved_violations,
+            unscored_positions: diff.unscored_positions,
+            delta_mass_da: (!status.is_outlier()).then_some(delta_mass_da).flatten(),
+            unmodeled_3d_sites: diff.unmodeled_3d_sites,
+        });
     };
     let is_mpnn_3d_only = diff.s_msa_count == 0 && diff.s_3d_count > 0;
     let effect_class = Some(MutationalEffectClass::from_delta_e_and_mpnn(
@@ -6878,19 +6941,10 @@ fn build_parent_anchored_entry(
         mpnn_3d_delta_e,
         is_mpnn_3d_only,
     ));
-    let site = if diff.mutated_sites > 0 {
-        ctx.site_track.and_then(|track| {
-            format_bounded_site_context_aligned(
-                track,
-                &diff.events,
-                frame.raw.len(),
-                frame.strip_offset0,
-                frame.stripped.len(),
-            )
-        })
-    } else {
-        None
-    };
+    let (site, breaks_3d_disulfide) =
+        resolve_batch_site_and_disulfide_flags(ctx.site_track, &diff, frame);
+    let mpnn_3d_status =
+        (!diff.unmodeled_3d_sites.is_empty()).then_some(BatchMpnn3dStatus::UnmodeledBackboneGap);
 
     ConstructBatchRankEntry {
         rank: 0,
@@ -6908,7 +6962,35 @@ fn build_parent_anchored_entry(
         top_defect: diff.top_defect,
         site,
         delta_mass_da,
+        breaks_3d_disulfide,
+        mpnn_3d_status,
+        unmodeled_3d_sites: diff.unmodeled_3d_sites,
     }
+}
+
+fn resolve_batch_site_and_disulfide_flags(
+    site_track: Option<&PerResidue3dSiteTrack>,
+    diff: &super::batch_frame::ConstructDiffOutcome,
+    frame: &ParentConstructFrame<'_>,
+) -> (Option<String>, bool) {
+    let Some(track) = site_track.filter(|_| diff.mutated_sites > 0) else {
+        return (None, false);
+    };
+    let site = format_bounded_site_context_aligned(
+        track,
+        &diff.events,
+        frame.raw.len(),
+        frame.strip_offset0,
+        frame.stripped.len(),
+    );
+    let breaks_ss = events_break_3d_disulfide_aligned(
+        track,
+        &diff.events,
+        frame.raw.len(),
+        frame.strip_offset0,
+        frame.stripped.len(),
+    );
+    (site, breaks_ss)
 }
 
 fn build_ranked_batch_entries(
@@ -6920,23 +7002,16 @@ fn build_ranked_batch_entries(
         .into_iter()
         .map(|cand| {
             if let Some(kind) = cand.outlier_kind {
-                return ConstructBatchRankEntry {
-                    rank: 0,
+                return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
                     construct_idx: cand.construct_idx,
                     construct_label: cand.construct_label,
                     status: BatchVariantStatus::Outlier(kind),
                     mutated_sites: cand.mutated_sites,
-                    composite_score: None,
-                    msa_delta_e: None,
-                    epistatic_penalty: None,
-                    mpnn_3d_delta_e: None,
                     ultraconserved_violations: cand.ultraconserved_violations,
-                    effect_class: None,
                     unscored_positions: Vec::new(),
-                    top_defect: None,
-                    site: None,
                     delta_mass_da: None,
-                };
+                    unmodeled_3d_sites: Vec::new(),
+                });
             }
             if ctx.ranking_mode == BatchRankingMode::ParentAnchored
                 && let Some(frame) = ctx.parent_frame
@@ -6957,23 +7032,16 @@ fn build_ranked_batch_entries(
             let msa_e = clean_zero_f32(cand.effective_msa_epi - anc_epi);
             let comp = clean_zero_f32(cand.fused_total - anc_fused);
             if !comp.is_finite() {
-                return ConstructBatchRankEntry {
-                    rank: 0,
+                return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
                     construct_idx: cand.construct_idx,
                     construct_label: cand.construct_label,
                     status: BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier),
                     mutated_sites: cand.mutated_sites,
-                    composite_score: None,
-                    msa_delta_e: None,
-                    epistatic_penalty: None,
-                    mpnn_3d_delta_e: None,
                     ultraconserved_violations: cand.ultraconserved_violations,
-                    effect_class: None,
                     unscored_positions: Vec::new(),
-                    top_defect: None,
-                    site: None,
                     delta_mass_da: None,
-                };
+                    unmodeled_3d_sites: Vec::new(),
+                });
             }
             let mpnn_3d_delta_e = subtract_finite_mpnn_nats(cand.mpnn_raw_nats, anc_mpnn);
             let effect_class = (ctx.ranking_mode == BatchRankingMode::ParentAnchored).then(|| {
@@ -7009,6 +7077,9 @@ fn build_ranked_batch_entries(
                 top_defect,
                 site: None,
                 delta_mass_da,
+                breaks_3d_disulfide: false,
+                mpnn_3d_status: None,
+                unmodeled_3d_sites: Vec::new(),
             }
         })
         .collect()
@@ -7573,5 +7644,168 @@ mod wave_d2_glocal_tests {
             .expect("Auto downgrade batch")
             .entries;
         assert_eq!(fallback_ranked.len(), 2);
+    }
+
+    fn build_chainsaw_tier3_test_fixture() -> (
+        Vec<Residue>,
+        HoistedClusterEpistasisTable,
+        crate::epistasis::site_context::PerResidue3dSiteTrack,
+        Vec<String>,
+    ) {
+        use crate::epistasis::site_context::{PerResidue3dSiteTrack, Site1dFlags};
+        let parent_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+        let mut cys_parent: Vec<Residue> =
+            parent_str.bytes().filter_map(Residue::from_ascii).collect();
+        cys_parent[9] = Residue::C;
+        cys_parent[29] = Residue::C;
+        let table = build_synthetic_epistasis_table(&cys_parent, 120.0);
+        let mut site_track = PerResidue3dSiteTrack::empty(cys_parent.len());
+        site_track.entries[9].flags.set(Site1dFlags::DISULFIDE);
+        site_track.entries[29].flags.set(Site1dFlags::DISULFIDE);
+
+        let mut single_dis = cys_parent.clone();
+        single_dis[9] = Residue::A;
+        let mut pair_dis = cys_parent.clone();
+        pair_dis[9] = Residue::A;
+        pair_dis[29] = Residue::A;
+        let mut non_dis = cys_parent.clone();
+        non_dis[4] = Residue::A;
+        let mut del_dis = cys_parent.clone();
+        del_dis.remove(9);
+        let to_s = |v: &[Residue]| v.iter().map(|r| r.to_char()).collect::<String>();
+        let batch = vec![
+            format!("WT:{}", to_s(&cys_parent)),
+            format!("C10A:{}", to_s(&single_dis)),
+            format!("C10A_C30A:{}", to_s(&pair_dis)),
+            format!("Y5A:{}", to_s(&non_dis)),
+            format!("delC10:{}", to_s(&del_dis)),
+        ];
+        (cys_parent, table, site_track, batch)
+    }
+
+    #[test]
+    fn chainsaw_tier3_disulfide_flag_and_multi_mutant_mode_zero_score_drift() {
+        use crate::epistasis::site_context::BatchMultiMutantMode;
+        let (cys_parent, table, site_track, batch) = build_chainsaw_tier3_test_fixture();
+        let plain_res = table
+            .evaluate_construct_batch_with_options(
+                &batch,
+                BatchEvalOptions {
+                    parent_policy: BatchParentPolicy::ForcedVariantParent(&cys_parent),
+                    ..BatchEvalOptions::default()
+                },
+            )
+            .expect("plain batch");
+        let flagged_res = table
+            .evaluate_construct_batch_with_options(
+                &batch,
+                BatchEvalOptions {
+                    parent_policy: BatchParentPolicy::ForcedVariantParent(&cys_parent),
+                    site_track: Some(&site_track),
+                    ..BatchEvalOptions::default()
+                },
+            )
+            .expect("flagged batch");
+        assert_eq!(
+            flagged_res.meta.multi_mutant_mode,
+            Some(BatchMultiMutantMode::AdditiveSingleSite)
+        );
+        for lbl in ["WT", "C10A", "C10A_C30A", "Y5A", "delC10"] {
+            let a = plain_res
+                .entries
+                .iter()
+                .find(|e| e.construct_label == lbl)
+                .expect(lbl);
+            let b = flagged_res
+                .entries
+                .iter()
+                .find(|e| e.construct_label == lbl)
+                .expect(lbl);
+            assert_eq!(
+                a.composite_score.map(f32::to_bits),
+                b.composite_score.map(f32::to_bits),
+                "disulfide flag must cause ZERO score drift on {lbl}"
+            );
+            assert_eq!(
+                b.breaks_3d_disulfide,
+                matches!(lbl, "C10A" | "C10A_C30A" | "delC10"),
+                "breaks_3d_disulfide on {lbl}"
+            );
+        }
+        let single_only = table
+            .evaluate_construct_batch_with_options(
+                &batch[..2],
+                BatchEvalOptions {
+                    parent_policy: BatchParentPolicy::ForcedVariantParent(&cys_parent),
+                    ..BatchEvalOptions::default()
+                },
+            )
+            .expect("single-only batch");
+        assert_eq!(single_only.meta.multi_mutant_mode, None);
+    }
+
+    #[test]
+    fn chainsaw_tier3_unmodeled_3d_backbone_gap_metadata() {
+        use crate::epistasis::mpnn_ensemble::{
+            BatchMpnnContext, EpistasisSiteSafetyContext, MpnnEnsembleScale, MsaFusionContext,
+        };
+        use crate::epistasis::site_context::BatchMpnn3dStatus;
+        let (cys_parent, table, site_track, batch) = build_chainsaw_tier3_test_fixture();
+        let mut ref_to_atom: Vec<Option<usize>> = (0..cys_parent.len()).map(Some).collect();
+        ref_to_atom[4] = None;
+        let col_to_atom = ref_to_atom.clone();
+        let ddg = vec![[0.0f32; 20]; cys_parent.len()];
+        let mpnn_ctx = BatchMpnnContext {
+            scale: MpnnEnsembleScale {
+                sigma_msa: 1.0,
+                sigma_mpnn: 1.0,
+                alpha: 1.0,
+                shared_pairs: 100,
+                mapped_positions: cys_parent.len() - 1,
+                total_aligned_positions: cys_parent.len(),
+                msa_context: MsaFusionContext::new_sanitized(120.0, 1.0),
+                gemme_w_epi: 0.0,
+            },
+            col_to_mpnn_atom: &col_to_atom,
+            ref_to_mpnn_atom: Some(&ref_to_atom),
+            ddg_log_odds: &ddg,
+            atom_reliability: None,
+            model_label: Some("proteinmpnn_v48_020"),
+            site_safety: EpistasisSiteSafetyContext::default(),
+        };
+        let gap_res = table
+            .evaluate_construct_batch_with_options(
+                &batch,
+                BatchEvalOptions {
+                    parent_policy: BatchParentPolicy::ForcedVariantParent(&cys_parent),
+                    mpnn_context: Some(mpnn_ctx),
+                    site_track: Some(&site_track),
+                    ..BatchEvalOptions::default()
+                },
+            )
+            .expect("gap batch");
+        let y5a = gap_res
+            .entries
+            .iter()
+            .find(|e| e.construct_label == "Y5A")
+            .expect("Y5A");
+        assert_eq!(
+            y5a.mpnn_3d_status,
+            Some(BatchMpnn3dStatus::UnmodeledBackboneGap)
+        );
+        assert_eq!(
+            y5a.unmodeled_3d_sites
+                .iter()
+                .map(|p| p.get())
+                .collect::<Vec<_>>(),
+            vec![5]
+        );
+        let c10a = gap_res
+            .entries
+            .iter()
+            .find(|e| e.construct_label == "C10A")
+            .expect("C10A");
+        assert_eq!(c10a.mpnn_3d_status, None);
+        assert!(c10a.unmodeled_3d_sites.is_empty());
     }
 }

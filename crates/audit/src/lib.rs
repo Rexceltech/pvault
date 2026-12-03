@@ -53,10 +53,9 @@ pub use dto::{
     ConstructColumnViolationDto, ConstructDefectKind, ConstructDomainSource,
     ConstructDomainSpanDto, ConstructNoveltyStatus, ConstructTemplateMutationDto,
     DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, DnaEmitMode, DomainAttributionDto,
-    EpistasisResolutionInput, OrthologBackupDto, PdbSubunitMappingDto, PostCropDeltaDto,
-    ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
-    SynthesizedConstructVariantDto, SynthesizedVariantKind, VariantMutationDto, VaultLabel,
-    opt_structure_source_wire,
+    EpistasisResolutionInput, PdbSubunitMappingDto, PostCropDeltaDto, ProjectedDomainTemplateDto,
+    SharedPdbAssemblyDto, SkippedCheckDto, SynthesizedConstructVariantDto, SynthesizedVariantKind,
+    VariantMutationDto, VaultLabel, opt_structure_source_wire,
 };
 pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, MAX_DNA_INPUT_BP_PER_CHAIN,
@@ -116,7 +115,7 @@ use pvault_core::epistasis::trim_bom_and_whitespace;
 use pvault_core::search::HomologSearchPassMode;
 #[cfg(test)]
 use pvault_core::types::ConstructSpan1;
-use pvault_core::types::{ClusterId, Residue, SeqId, TaxId};
+use pvault_core::types::{ClusterId, Residue, SeqId};
 use pvault_query::StructureVaultSearchExt;
 use pvault_query::colabfold::{
     ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, MultimerChainTaxInput,
@@ -704,7 +703,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .is_some_and(|c| !matches!(c, ChainIngressClass::ValidProtein));
             anyhow::ensure!(
                 !has_short_circuit && !parsed.chains[0].residues.is_empty(),
-                "mutations requires a valid single-chain protein template (got short-circuited or empty sequence; pass translate_dna=true / dna_input_mode='longest_orf' for coding DNA)"
+                "mutations requires a valid single-chain protein template (got short-circuited or empty sequence; pass translate_dna=true for coding DNA)"
             );
             return Ok(parsed.chains[0].residues.clone());
         }
@@ -1578,9 +1577,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         valid_indices: &[usize],
         valid_partition: &SequenceEquivalencePartition,
         shared_pdb_assemblies: &[SharedPdbAssemblyDto],
-    ) -> (Option<MultimerPairingSummary>, Vec<TaxId>) {
+    ) -> Option<MultimerPairingSummary> {
         if valid_indices.len() < 2 || valid_partition.unique_count() < 2 {
-            return (None, Vec::new());
+            return None;
         }
         let guard_ctx = P19GuardCtx {
             eval_chains,
@@ -1592,7 +1591,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         if let Some(pre) = input.precomputed_paired {
             let mut guarded = pre.clone();
             self.apply_p1_9_guard_resolving_hits(input, &guard_ctx, &mut guarded);
-            return (Some(guarded.summary), guarded.paired_tax_ids);
+            return Some(guarded.summary);
         }
 
         if valid_partition.is_mixed_stoichiometry() {
@@ -1617,7 +1616,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 )
             };
             if let Some(guarded) = mixed {
-                return (Some(guarded.summary), guarded.paired_tax_ids);
+                return Some(guarded.summary);
             }
         }
 
@@ -1625,9 +1624,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             let mut guarded =
                 self.materialize_paired_msa_with_taxa(p_msa, valid_partition.unique_count());
             self.apply_p1_9_guard_resolving_hits(input, &guard_ctx, &mut guarded);
-            return (Some(guarded.summary), guarded.paired_tax_ids);
+            return Some(guarded.summary);
         }
-        (None, Vec::new())
+        None
     }
 }
 
@@ -2145,7 +2144,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &partitions.cargo_chains,
             cargo_classes,
         );
-        let (effective_paired_counts, paired_tax_ids) = self.resolve_effective_pairing_and_taxa(
+        let effective_paired_counts = self.resolve_effective_pairing_and_taxa(
             &input,
             &partitions.cargo_chains,
             &valid_subset.valid_indices,
@@ -2163,7 +2162,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 partition: expressed_classes,
                 cargo_partition: cargo_classes,
                 chain_spines: &chain_spines,
-                paired_tax_ids: &paired_tax_ids,
                 stoichiometry: valid_subset.stoichiometry,
                 opt_out_collapse_mask,
             },
@@ -2176,6 +2174,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             },
         );
 
+        reconcile_shared_pdb_assembly_coverage_with_chains(
+            &chains,
+            &mut novelty_eval.shared_pdb_assemblies,
+        );
         let complex_eval = self.finalize_complex_level_evaluation(
             &ComplexEvalInputs {
                 audit: &input,
@@ -2299,7 +2301,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             chain_kind,
             stoichiometry: eval_ctx.stoichiometry,
             opt_out_collapse_mask: eval_ctx.opt_out_collapse_mask,
-            paired_tax_ids: eval_ctx.paired_tax_ids,
             expressed_chain: &rep_valid.expressed_chain,
             chain: &rep_valid.eval_chain,
             search_cargo_residues: &rep_valid.cargo_chain.residues,
@@ -2468,33 +2469,54 @@ pub(crate) struct AuditChainsEvalContext<'a> {
     pub(crate) partition: &'a SequenceEquivalencePartition,
     pub(crate) cargo_partition: &'a SequenceEquivalencePartition,
     pub(crate) chain_spines: &'a [chain_eval::PrecomputedChainSpine],
-    pub(crate) paired_tax_ids: &'a [TaxId],
     pub(crate) stoichiometry: ComplexStoichiometryKind,
     pub(crate) opt_out_collapse_mask: ComplexOptOutCollapseMask,
 }
 
-fn restamp_variant_fasta_snippet(snippet: &str, rep_header: &str, copy_header: &str) -> String {
-    if rep_header == copy_header {
-        return snippet.to_owned();
+/// Reconciles `shared_pdb_assemblies[].subunit_mappings[].cov_query` (and `max_cov_query`)
+/// against each matching chain's `surface_audit.template_coverage_pct` when the PDB chain
+/// accession matches, preventing conflicting coverage percentages in the same report
+/// (`INV-TRUST-PDB-COV-PARITY-1`).
+fn reconcile_shared_pdb_assembly_coverage_with_chains(
+    chains: &[ChainViabilityDto],
+    assemblies: &mut [SharedPdbAssemblyDto],
+) {
+    if chains.is_empty() || assemblies.is_empty() {
+        return;
     }
-    let Some(rest) = snippet.strip_prefix('>') else {
-        return snippet.to_owned();
+    let resolve_chain = |cid: u32| -> Option<&ChainViabilityDto> {
+        let ch = chains.iter().find(|c| c.chain_id == cid)?;
+        ch.identical_to_chain_id
+            .and_then(|rep_id| chains.iter().find(|c| c.chain_id == rep_id))
+            .or(Some(ch))
     };
-    if let Some(after_rep) = rest.strip_prefix(rep_header)
-        && (after_rep.is_empty()
-            || after_rep.starts_with('_')
-            || after_rep.starts_with(' ')
-            || after_rep.starts_with('\n')
-            || after_rep.starts_with('|'))
-    {
-        return format!(">{copy_header}{after_rep}");
+    for asm in assemblies {
+        let mut updated = false;
+        for m in &mut asm.subunit_mappings {
+            if let Some(ch) = resolve_chain(m.query_chain_id)
+                && let Some(sa) = ch.surface_audit.as_ref()
+                && sa.template_accession.as_deref() == Some(m.template_accession.as_str())
+                && let Some(cov_pct) = sa.template_coverage_pct
+                && m.cov_query != cov_pct
+            {
+                m.cov_query = cov_pct;
+                updated = true;
+            }
+        }
+        if updated {
+            asm.max_cov_query = asm
+                .subunit_mappings
+                .iter()
+                .map(|m| m.cov_query)
+                .max()
+                .unwrap_or(0);
+        }
     }
-    snippet.to_owned()
 }
 
 fn project_copy_chain_dto(
     rep_dto: &ChainViabilityDto,
-    rep_header: &str,
+    _rep_header: &str,
     copy_idx: usize,
     copy_header: &str,
 ) -> ChainViabilityDto {
@@ -2502,12 +2524,6 @@ fn project_copy_chain_dto(
     copy.chain_id = u32::try_from(copy_idx + 1).unwrap_or(1);
     copy_header.clone_into(&mut copy.header);
     copy.identical_to_chain_id = Some(rep_dto.chain_id);
-    copy.backup_orthologs.clear();
-    for v in &mut copy.recommended_variants {
-        if let Some(ref mut snippet) = v.fasta_snippet {
-            *snippet = restamp_variant_fasta_snippet(snippet, rep_header, copy_header);
-        }
-    }
     copy
 }
 

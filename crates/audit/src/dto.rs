@@ -233,27 +233,6 @@ impl AuditIssueSeverity {
 
 impl_str_backed_enum_traits!(AuditIssueSeverity);
 
-/// Soluble, zero-TM backup ortholog candidate from the same sequence cluster for one-click construct rescue.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct OrthologBackupDto {
-    pub seq_id: u32,
-    pub accession: String,
-    pub taxon_label: String,
-    pub seq_len: usize,
-    pub pct_id_to_centroid: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pct_id_to_query: Option<u8>,
-    #[serde(default, skip_serializing_if = "is_zero_u8")]
-    pub tm_helices: u8,
-    pub gravy: f32,
-    #[serde(default, skip_serializing_if = "is_zero_u16")]
-    pub cys_count: u16,
-    pub aliphatic_index: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<String>,
-}
-
 #[inline]
 #[expect(
     clippy::trivially_copy_pass_by_ref,
@@ -597,8 +576,6 @@ pub struct SynthesizedConstructVariantDto {
     pub remaining_exposed_free_cys: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fasta_snippet: Option<String>,
 }
 
 impl ChainViabilityDto {
@@ -692,7 +669,6 @@ pub enum DiagnosticActionKind {
     StripSignal,
     SwitchIntent,
     ApplyPross,
-    SwapOrtholog,
     OpenPdb,
     CropSolubleCore,
 }
@@ -707,7 +683,6 @@ impl DiagnosticActionKind {
             Self::StripSignal => "strip_signal",
             Self::SwitchIntent => "switch_intent",
             Self::ApplyPross => "apply_pross",
-            Self::SwapOrtholog => "swap_ortholog",
             Self::OpenPdb => "open_pdb",
             Self::CropSolubleCore => "crop_soluble_core",
         }
@@ -722,7 +697,6 @@ impl DiagnosticActionKind {
             "strip_signal" => Some(Self::StripSignal),
             "switch_intent" => Some(Self::SwitchIntent),
             "apply_pross" => Some(Self::ApplyPross),
-            "swap_ortholog" => Some(Self::SwapOrtholog),
             "open_pdb" => Some(Self::OpenPdb),
             "crop_soluble_core" => Some(Self::CropSolubleCore),
             _ => None,
@@ -741,7 +715,6 @@ pub(crate) enum DiagnosticAction {
     CropSolubleCore(ConstructSpan1),
     SwitchIntent(ConstructCompartmentIntent),
     ApplyPross(String),
-    SwapOrtholog(String),
     OpenPdb([u8; 4]),
 }
 
@@ -767,7 +740,6 @@ impl DiagnosticAction {
                 intent.as_str().to_owned(),
             ),
             Self::ApplyPross(payload) => (DiagnosticActionKind::ApplyPross, payload),
-            Self::SwapOrtholog(acc) => (DiagnosticActionKind::SwapOrtholog, acc),
             Self::OpenPdb(pdb_id) => {
                 let s = std::str::from_utf8(&pdb_id).unwrap_or("0000").to_owned();
                 (DiagnosticActionKind::OpenPdb, s)
@@ -797,7 +769,6 @@ impl DiagnosticAction {
                 }
             }
             DiagnosticActionKind::ApplyPross => Some(Self::ApplyPross(payload.to_owned())),
-            DiagnosticActionKind::SwapOrtholog => Some(Self::SwapOrtholog(payload.to_owned())),
             DiagnosticActionKind::OpenPdb => {
                 let b = payload.trim().as_bytes();
                 (b.len() == 4 && b.iter().all(u8::is_ascii_alphanumeric))
@@ -936,8 +907,6 @@ pub struct ChainViabilityDto {
     pub compartment_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactors: Vec<CofactorAnnotationDto>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub backup_orthologs: Vec<OrthologBackupDto>,
     /// Pre-/post-cleavage biophysical profile; omitted (`None`) on short-circuit rejected chains
     /// (`P1-9`), homomer stubs (`INV-AUDIT-HOMOMER-STUB-3`), or clean untagged chains in `Standard`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1027,7 +996,6 @@ impl ChainViabilityDto {
             liability_motifs: Vec::new(),
             compartment_hints: Vec::new(),
             cofactors: Vec::new(),
-            backup_orthologs: Vec::new(),
             cleavage_profile: None,
             exact_mass: None,
             buffer_audit: None,
@@ -1297,11 +1265,13 @@ pub struct ChainPassedChecksDto {
 }
 
 /// Deduplicated sorted list of raw [`AuditIssueCode`] values completely resolved on a cropped
-/// chain slice (`INV-PR3-RW19-POST-CROP-DELTA-10`, `INV-AUDIT-STAGE-SSOT-4`).
+/// chain slice (or at complex scope when `chain_id == None`, e.g., `COMPLEX_BUFFER_PH_CONFLICT`;
+/// `INV-PR3-RW19-POST-CROP-DELTA-10`, `INV-AUDIT-STAGE-SSOT-4`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ChainResolvedCodesDto {
-    pub chain_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<u32>,
     pub codes: Vec<AuditIssueCode>,
 }
 

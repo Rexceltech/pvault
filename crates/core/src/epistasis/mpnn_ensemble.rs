@@ -16,8 +16,9 @@ use super::indel_3d::{
 };
 use super::parsers::parse_labeled_construct_sequence_tolerant;
 use super::site_context::{
-    BatchEvalResult, BatchLeaderboardMeta, BatchOutlierKind, BatchVariantStatus,
-    ConstructMutationEvent, PerResidue3dSiteTrack, format_bounded_site_context_aligned,
+    BatchEvalResult, BatchLeaderboardMeta, BatchMpnn3dStatus, BatchMultiMutantMode,
+    BatchOutlierKind, BatchVariantStatus, ConstructMutationEvent, PerResidue3dSiteTrack,
+    events_break_3d_disulfide_aligned, format_bounded_site_context_aligned,
 };
 use super::{
     DEFAULT_DMS_TOP_K, EpistaticFitnessModel, FitnessSource, MAX_CONSTRUCT_BATCH_SIZE,
@@ -2393,6 +2394,7 @@ struct Mpnn3dCandidateScore {
     scored_sites: u16,
     mutated_sites: u16,
     unscored_positions: Vec<ConstructPos1>,
+    unmodeled_3d_sites: Vec<ConstructPos1>,
     events: Vec<ConstructMutationEvent>,
     worst_buried_core_site_bits: Option<f32>,
     top_defect: Option<String>,
@@ -2596,6 +2598,7 @@ struct Mpnn3dSubAccum {
     mutated_sites: u16,
     scored_sites: u16,
     unscored_positions: Vec<ConstructPos1>,
+    unmodeled_3d_sites: Vec<ConstructPos1>,
     events: Vec<ConstructMutationEvent>,
 }
 
@@ -2621,7 +2624,18 @@ impl Mpnn3dSubAccum {
             self.events.push(ConstructMutationEvent::Sub { pos1 });
         }
         let mut site_scored = false;
-        if let Some(atom_idx) = ctx.ref_to_mpnn_atom.get(r_idx).copied().flatten()
+        let mapped_atom = ctx
+            .ref_to_mpnn_atom
+            .get(r_idx)
+            .copied()
+            .flatten()
+            .filter(|&atom_idx| atom_idx < ctx.mpnn_ddg_nats.len());
+        if mapped_atom.is_none()
+            && let Some(pos1) = pos1_opt
+        {
+            self.unmodeled_3d_sites.push(pos1);
+        }
+        if let Some(atom_idx) = mapped_atom
             && let Some(row) = ctx.mpnn_ddg_nats.get(atom_idx)
         {
             match mpnn_relative_ddg(row, ref_aa, q_aa) {
@@ -2692,6 +2706,15 @@ impl Mpnn3dSubAccum {
                 start1: s1,
                 end1: e1,
             });
+        }
+        for r in start_r..end_r {
+            if ref_to_mpnn_atom.get(r).copied().flatten().is_none()
+                && let Some(pos1) = u16::try_from(pos_offset0.saturating_add(r).saturating_add(1))
+                    .ok()
+                    .and_then(ConstructPos1::new)
+            {
+                self.unmodeled_3d_sites.push(pos1);
+            }
         }
         let any_modeled =
             (start_r..end_r).any(|r| ref_to_mpnn_atom.get(r).copied().flatten().is_some());
@@ -2854,6 +2877,8 @@ fn score_aligned_candidate_mpnn_3d_only(
 
     acc.unscored_positions.sort_unstable();
     acc.unscored_positions.dedup();
+    acc.unmodeled_3d_sites.sort_unstable();
+    acc.unmodeled_3d_sites.dedup();
     let top_defect = match (worst_indel, acc.worst_sub) {
         (Some((ip, idesc)), Some((sp, sdesc))) => Some(if ip <= sp { idesc } else { sdesc }),
         (Some((_, idesc)), None) => Some(idesc),
@@ -2869,6 +2894,7 @@ fn score_aligned_candidate_mpnn_3d_only(
         scored_sites: acc.scored_sites,
         mutated_sites: acc.mutated_sites,
         unscored_positions: acc.unscored_positions,
+        unmodeled_3d_sites: acc.unmodeled_3d_sites,
         events: acc.events,
         worst_buried_core_site_bits: acc.worst_buried_core_site_bits,
         top_defect,
@@ -2930,6 +2956,7 @@ struct RawMpnnBatchCand {
     raw_mono_da: Option<f64>,
     pct_id_to_ref: f32,
     unscored_positions: Vec<ConstructPos1>,
+    unmodeled_3d_sites: Vec<ConstructPos1>,
     events: Vec<ConstructMutationEvent>,
     top_defect: Option<String>,
 }
@@ -2951,6 +2978,7 @@ fn mpnn_outlier_cand(
         raw_mono_da: None,
         pct_id_to_ref,
         unscored_positions: Vec::new(),
+        unmodeled_3d_sites: Vec::new(),
         events: Vec::new(),
         top_defect: None,
     }
@@ -3096,6 +3124,7 @@ fn build_raw_mpnn_scored_cand(
             raw_mono_da,
             pct_id_to_ref,
             unscored_positions: scored.unscored_positions,
+            unmodeled_3d_sites: scored.unmodeled_3d_sites,
             events: Vec::new(),
             top_defect: None,
         };
@@ -3119,6 +3148,7 @@ fn build_raw_mpnn_scored_cand(
         raw_mono_da,
         pct_id_to_ref,
         unscored_positions: scored.unscored_positions,
+        unmodeled_3d_sites: scored.unmodeled_3d_sites,
         events: scored.events,
         top_defect,
     }
@@ -3353,11 +3383,11 @@ fn finalize_mpnn_batch_entry(
     let raw_parent_len = parent_frame
         .cassette_spec
         .map_or(parent_frame.cargo_ref.len(), |s| s.raw.len());
-    let site = if is_scored
+    let (site, breaks_3d_disulfide) = if is_scored
         && anchor.ranking_mode == BatchRankingMode::ParentAnchored
         && c.mutated_sites > 0
     {
-        site_track.and_then(|track| {
+        let site = site_track.and_then(|track| {
             format_bounded_site_context_aligned(
                 track,
                 &c.events,
@@ -3365,9 +3395,19 @@ fn finalize_mpnn_batch_entry(
                 parent_frame.cargo_pos_offset0,
                 parent_frame.cargo_ref.len(),
             )
-        })
+        });
+        let breaks_ss = site_track.is_some_and(|track| {
+            events_break_3d_disulfide_aligned(
+                track,
+                &c.events,
+                raw_parent_len,
+                parent_frame.cargo_pos_offset0,
+                parent_frame.cargo_ref.len(),
+            )
+        });
+        (site, breaks_ss)
     } else {
-        None
+        (None, false)
     };
     let delta_mass_da =
         if anchor.ranking_mode == BatchRankingMode::ParentAnchored && !status.is_outlier() {
@@ -3377,6 +3417,13 @@ fn finalize_mpnn_batch_entry(
         } else {
             None
         };
+    let mpnn_3d_status = (!status.is_outlier() && !c.unmodeled_3d_sites.is_empty())
+        .then_some(BatchMpnn3dStatus::UnmodeledBackboneGap);
+    let unmodeled_3d_sites = if mpnn_3d_status.is_some() {
+        c.unmodeled_3d_sites
+    } else {
+        Vec::new()
+    };
     ConstructBatchRankEntry {
         rank: 0,
         construct_idx: c.construct_idx,
@@ -3393,6 +3440,9 @@ fn finalize_mpnn_batch_entry(
         top_defect: if is_scored { c.top_defect } else { None },
         site,
         delta_mass_da,
+        breaks_3d_disulfide,
+        mpnn_3d_status,
+        unmodeled_3d_sites,
     }
 }
 
@@ -3483,12 +3533,17 @@ pub fn evaluate_mpnn_3d_only_batch_with_3d_options(
     for (i, entry) in entries.iter_mut().enumerate() {
         entry.rank = (i + 1) as u16;
     }
+    let has_scored_multi_mutant = entries
+        .iter()
+        .any(|e| e.status == BatchVariantStatus::Scored && e.mutated_sites >= 2);
     Ok(BatchEvalResult {
         meta: BatchLeaderboardMeta {
             ranking_mode: anchor.ranking_mode,
             fitness_source: FitnessSource::Mpnn3dOnly,
             neff: None,
             mpnn_model: opts.model_label.map(str::to_owned),
+            multi_mutant_mode: has_scored_multi_mutant
+                .then_some(BatchMultiMutantMode::AdditiveSingleSite),
         },
         entries,
     })

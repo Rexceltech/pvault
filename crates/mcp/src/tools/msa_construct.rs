@@ -566,7 +566,7 @@ impl<S: VaultStorage> McpServer<S> {
             top_k: pvault_core::epistasis::DEFAULT_DMS_TOP_K,
             dms_top_k,
             include_epistasis,
-            include_rescue: params.include_rescue,
+            include_rescue: false,
             detail: pvault_audit::AuditDetailLevel::Standard,
             include_curves: false,
             batch_construct_seqs: validated_batch_seqs,

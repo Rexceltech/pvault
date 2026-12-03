@@ -64,9 +64,9 @@ pub use lookup::{
 };
 pub use motif_and_facet_search::{ClusterFacetFilter, PrositeMemberHit, PrositeScanMode};
 pub use pvault_core::epistasis::{
-    BatchEvalResult, BatchLeaderboardMeta, BatchOutlierKind, BatchVariantStatus,
-    PerResidue3dSiteTrack, Residue3dSiteEntry, ResidueBurialClass, ResidueDsspClass, Site1dFlags,
-    SmallAsciiTag,
+    BatchEvalResult, BatchLeaderboardMeta, BatchMpnn3dStatus, BatchMultiMutantMode,
+    BatchOutlierKind, BatchVariantStatus, PerResidue3dSiteTrack, Residue3dSiteEntry,
+    ResidueBurialClass, ResidueDsspClass, Site1dFlags, SmallAsciiTag,
 };
 pub use pvault_storage::reader::{
     AlignedA3mRow, CentroidProfile, ClusterFilterOutcome, ClusterMetaBounds,

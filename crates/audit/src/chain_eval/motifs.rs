@@ -153,8 +153,24 @@ pub(crate) struct StructuredLiabilityMotif {
 }
 
 impl StructuredLiabilityMotif {
+    #[cfg(test)]
     pub(crate) fn from_parts(handle_tag: &str, name: &str, span: Option<ConstructSpan1>) -> Self {
+        Self::from_parts_with_hits(handle_tag, name, span, usize::from(span.is_some()))
+    }
+
+    pub(crate) fn from_parts_with_hits(
+        handle_tag: &str,
+        name: &str,
+        span: Option<ConstructSpan1>,
+        total_hits: usize,
+    ) -> Self {
         let display = match span {
+            Some(sp) if total_hits > 1 => format!(
+                "@{handle_tag} ({name} [{}..={}] (+{} more))",
+                sp.start_1based(),
+                sp.end_1based(),
+                total_hits - 1
+            ),
             Some(sp) => format!(
                 "@{handle_tag} ({name} [{}..={}])",
                 sp.start_1based(),
@@ -1121,17 +1137,19 @@ fn append_curated_liability_motifs(
         {
             continue;
         }
-        let chosen_span = hit.spans.iter().find(|&&sp| {
+        let mut first_span: Option<ConstructSpan1> = None;
+        let mut valid_hits = 0usize;
+        for &sp in &hit.spans {
             if let Some(core) = ctx.target_core_bounds
                 && (sp.start_1based() < core.start_1based() || sp.end_1based() > core.end_1based())
             {
-                return false;
+                continue;
             }
             if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::NLinkedGlycosylation
                 && ctx.intent != ConstructCompartmentIntent::Cytosolic
                 && !nglyc_sites.iter().any(|s| s.span == sp)
             {
-                return false;
+                continue;
             }
             if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::FreeDithiolCx2c {
                 let overlaps_metal = active_metal_spans.iter().any(|ms| {
@@ -1139,7 +1157,7 @@ fn append_curated_liability_motifs(
                         .any(|p| p >= sp.start_1based() && p <= sp.end_1based())
                 });
                 if overlaps_metal {
-                    return false;
+                    continue;
                 }
                 // INV-COF-SSOT-REDOX-3: suppress any `CxxC` span whose both thiol endpoints
                 // (`start` and `end`) are proven 3D redox-occupied (disulfide-bridged or
@@ -1154,16 +1172,20 @@ fn append_curated_liability_motifs(
                         .binary_search(&sp.end())
                         .is_ok();
                 if both_cys_occupied {
-                    return false;
+                    continue;
                 }
             }
-            true
-        });
-        if let Some(&sp) = chosen_span {
-            liability_motifs.push(StructuredLiabilityMotif::from_parts(
+            if first_span.is_none() {
+                first_span = Some(sp);
+            }
+            valid_hits += 1;
+        }
+        if let Some(sp) = first_span {
+            liability_motifs.push(StructuredLiabilityMotif::from_parts_with_hits(
                 hit.motif_id.as_str(),
                 hit.name,
                 Some(sp),
+                valid_hits,
             ));
         }
     }
@@ -1492,22 +1514,31 @@ fn collect_matched_catalog_motif(
             return;
         }
         let handle_tag = m.handle.strip_prefix('@').unwrap_or(m.handle.as_str());
-        let first_core_span = if m.spans.is_empty() {
-            None
+        let (first_core_span, core_hits) = if m.spans.is_empty() {
+            (None, 0usize)
         } else {
-            let Some(&sp) = m.spans.iter().find(|&&sp| {
-                ctx.target_core_bounds.is_none_or(|core| {
+            let mut first = None;
+            let mut count = 0usize;
+            for &sp in &m.spans {
+                if ctx.target_core_bounds.is_none_or(|core| {
                     sp.start_1based() >= core.start_1based() && sp.end_1based() <= core.end_1based()
-                })
-            }) else {
+                }) {
+                    if first.is_none() {
+                        first = Some(sp);
+                    }
+                    count += 1;
+                }
+            }
+            if first.is_none() {
                 return;
-            };
-            Some(sp)
+            }
+            (first, count)
         };
-        liability_motifs.push(StructuredLiabilityMotif::from_parts(
+        liability_motifs.push(StructuredLiabilityMotif::from_parts_with_hits(
             handle_tag,
             &m.name,
             first_core_span,
+            core_hits,
         ));
     } else if matches!(
         m.category,
@@ -1717,6 +1748,8 @@ fn append_sea_autoproteolysis_if_eligible(
         return;
     }
     let residues = ctx.construct_slice.residues();
+    let mut first_sea_span: Option<ConstructSpan1> = None;
+    let mut sea_hits = 0usize;
     for (i, w) in residues.windows(5).enumerate() {
         let is_canonical_sea = w[0] == Residue::G
             && w[1] == Residue::S
@@ -1753,13 +1786,19 @@ fn append_sea_autoproteolysis_if_eligible(
             })
         });
         if !overlaps_ploop && !helical_cleavage_site {
-            liability_motifs.push(StructuredLiabilityMotif::from_parts(
-                "sea_autoproteolysis",
-                "SEA-domain Gly|Ser autoproteolysis consensus",
-                Some(sp),
-            ));
-            break;
+            if first_sea_span.is_none() {
+                first_sea_span = Some(sp);
+            }
+            sea_hits += 1;
         }
+    }
+    if let Some(sp) = first_sea_span {
+        liability_motifs.push(StructuredLiabilityMotif::from_parts_with_hits(
+            "sea_autoproteolysis",
+            "SEA-domain Gly|Ser autoproteolysis consensus",
+            Some(sp),
+            sea_hits,
+        ));
     }
 }
 

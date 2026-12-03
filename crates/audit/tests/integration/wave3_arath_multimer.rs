@@ -558,28 +558,6 @@ fn wave3_kinb3_domain_envelope_vs_internal_deletion_and_ortholog_length_bounds()
         "12-aa N-terminal chop without Met1 must flag Deleted at query_pos_1based=1: {:?}",
         rep_chop.chains[0].violations
     );
-
-    // 4. Ortholog rescue bounds on full KINB2: ONLY ORTH_GOOD_280 (280 aa, 97% len/cov) is admitted;
-    // +43% ORTH_FUSION_413 and -49% ORTH_FRAG_147 are strictly rejected!
-    let fasta_kinb2 = format!(">KINB2\n{KINB2_SEQ}\n");
-    let rep_kinb2 = svc
-        .audit_construct(&ConstructAuditQuery::new(&fasta_kinb2))
-        .expect("audit kinb2");
-    let orth_accs: Vec<&str> = rep_kinb2.chains[0]
-        .backup_orthologs
-        .iter()
-        .map(|o| o.accession.as_str())
-        .collect();
-    assert!(
-        orth_accs.iter().any(|a| a.starts_with("ORTH_GOOD_280")),
-        "Expected ORTH_GOOD_280 in backup_orthologs, got {orth_accs:?}"
-    );
-    assert!(
-        !orth_accs
-            .iter()
-            .any(|a| a.contains("FRAG_147") || a.contains("FUSION_413")),
-        "Length-mismatched fragment/fusion orthologs must be excluded: {orth_accs:?}"
-    );
 }
 
 #[test]

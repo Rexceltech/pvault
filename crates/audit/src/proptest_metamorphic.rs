@@ -557,16 +557,13 @@ fn check_archetype_report_invariants(
     }
 
     if matches!(arch, ProteinArchetype::Homopolymer) {
-        let has_vacuous_pass = rep.checks.chain_passed.iter().any(|cp| {
-            cp.codes
-                .contains(&AuditPassCode::CytosolicSolubleTopologyPass)
-                || cp.codes.contains(&AuditPassCode::PdbNovelTargetPass)
-        });
+        let has_vacuous_pass = rep
+            .checks
+            .chain_passed
+            .iter()
+            .any(|cp| cp.codes.contains(&AuditPassCode::PdbNovelTargetPass));
         if has_vacuous_pass {
-            return Err(
-                "Homopolymer must not emit CytosolicSolubleTopologyPass or PdbNovelTargetPass"
-                    .to_owned(),
-            );
+            return Err("Homopolymer must not emit PdbNovelTargetPass".to_owned());
         }
     }
 
@@ -1014,11 +1011,13 @@ fn regression_targeted_secreted_anchor_dna_hint_and_surface_neutrality() {
             .iter()
             .any(|i| i.code == AuditIssueCode::LowComplexityHomopolymer)
     );
-    assert!(!rep_hom.checks.chain_passed.iter().any(|cp| {
-        cp.codes
-            .contains(&AuditPassCode::CytosolicSolubleTopologyPass)
-            || cp.codes.contains(&AuditPassCode::PdbNovelTargetPass)
-    }));
+    assert!(
+        !rep_hom
+            .checks
+            .chain_passed
+            .iter()
+            .any(|cp| cp.codes.contains(&AuditPassCode::PdbNovelTargetPass))
+    );
 }
 
 fn write_dirty_crystal_p3d(

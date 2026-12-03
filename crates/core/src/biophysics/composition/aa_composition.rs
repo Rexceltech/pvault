@@ -1094,6 +1094,24 @@ impl AaComposition {
     }
 
     /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` molar extinction coefficient
+    /// $\varepsilon_{280} = 5500\,n_{\text{Trp}} + 1490\,n_{\text{Tyr}} + 125\,n_{\text{SS}}$
+    /// ($\text{M}^{-1}\,\text{cm}^{-1}$) using an explicit verified disulfide-bond count
+    /// `disulfide_pairs` clamped to $\lfloor n_{\text{Cys}} / 2 \rfloor$ (`INV-TRUST-REDOX-1`).
+    #[inline]
+    #[must_use]
+    pub const fn extinction_coeff_280_with_disulfides(&self, disulfide_pairs: u16) -> u32 {
+        let n_w = self.counts[Residue::W.as_usize()] as u32;
+        let n_y = self.counts[Residue::Y.as_usize()] as u32;
+        let max_pairs = (self.counts[Residue::C.as_usize()] as u32) / 2;
+        let ss = if (disulfide_pairs as u32) < max_pairs {
+            disulfide_pairs as u32
+        } else {
+            max_pairs
+        };
+        n_w * 5500 + n_y * 1490 + ss * 125
+    }
+
+    /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` molar extinction coefficient
     /// $\varepsilon_{280,\text{reduced}} = 5500\,n_{\text{Trp}} + 1490\,n_{\text{Tyr}}$
     /// ($\text{M}^{-1}\,\text{cm}^{-1}$) assuming all Cysteines are reduced (`-SH`, zero disulfide bonds,
     /// [`ExtinctionRedoxConvention::ReducedThiols`]).

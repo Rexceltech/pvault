@@ -26,9 +26,7 @@ pub(crate) use one_d_and_topology::{
     resolve_active_idr_window,
 };
 pub(crate) use sink::{CheckEmission, DiagnosticSink, partition_check_emissions};
-pub(crate) use surface_and_evolution::{
-    OrthologComplexContext, emit_complex_opt_out_skipped_diagnostics,
-};
+pub(crate) use surface_and_evolution::emit_complex_opt_out_skipped_diagnostics;
 
 use super::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, ClassifiedNglycSite, ComplexStoichiometryKind,
@@ -295,7 +293,6 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) stoichiometry: ComplexStoichiometryKind,
     pub(crate) opt_out_collapse_mask: ComplexOptOutCollapseMask,
     pub(crate) sp_cys_adjustment: &'a SpCleavedCysAdjustment,
-    pub(crate) ortholog_ctx: OrthologComplexContext,
     pub(crate) suite: AuditSuiteRequest,
     pub(crate) has_explicit_parent: bool,
     pub(crate) biology: ChainBiologyClass,
@@ -399,7 +396,6 @@ pub(super) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> Ch
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),
-        backup_orthologs: Vec::new(),
         cleavage_profile: None,
         exact_mass: None,
         buffer_audit: None,
@@ -529,9 +525,6 @@ pub(crate) fn dedup_post_crop_against_raw(
     raw: &[CheckEmission],
     full_post_crop: Vec<CheckEmission>,
 ) -> PostCropDedupResult {
-    if full_post_crop.is_empty() {
-        return PostCropDedupResult::default();
-    }
     let raw_has_error_or_warning = raw.iter().any(|d| {
         d.as_issue().is_some_and(|i| {
             matches!(
@@ -637,12 +630,26 @@ pub(crate) fn dedup_all_reconciled_post_crop_diagnostics(
         out_diags.extend(res.emissions);
         if !res.resolved_codes.is_empty() {
             resolved_codes.push(ChainResolvedCodesDto {
-                chain_id: cid,
+                chain_id: Some(cid),
                 codes: res.resolved_codes,
             });
         }
     }
-    out_diags.extend(complex_rows);
+    let raw_complex: Vec<CheckEmission> = raw_slice
+        .iter()
+        .filter(|d| d.chain_id().is_none())
+        .cloned()
+        .collect();
+    if !complex_rows.is_empty() || !raw_complex.is_empty() {
+        let complex_res = dedup_post_crop_against_raw(&raw_complex, complex_rows);
+        out_diags.extend(complex_res.emissions);
+        if !complex_res.resolved_codes.is_empty() {
+            resolved_codes.push(ChainResolvedCodesDto {
+                chain_id: None,
+                codes: complex_res.resolved_codes,
+            });
+        }
+    }
     (out_diags, resolved_codes)
 }
 
@@ -698,6 +705,26 @@ mod tier1_post_crop_scope_tests {
                 .contains(&AuditIssueCode::CofactorSupplementationHint),
             "RawOnlyInvariant code must NEVER leak into post_crop.resolved_codes: {:?}",
             delta.resolved_codes
+        );
+    }
+
+    #[test]
+    fn chainsaw_item17_complex_buffer_ph_conflict_records_resolved_none_chain_id() {
+        let mut raw_cx = DiagnosticSink::new();
+        raw_cx.emit_issue(AuditIssueDto::for_complex(
+            AuditIssueSeverity::Warning,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            AuditIssueCode::ComplexBufferPhConflict,
+            "Complex buffer conflict".to_owned(),
+        ));
+        let mut post_cx = DiagnosticSink::new();
+        post_cx.emit_pass_chain(1, AuditPassCode::Surface3dAndCysPass);
+        let (_pc_em, resolved_cx) = dedup_all_reconciled_post_crop_diagnostics(&raw_cx, post_cx);
+        assert_eq!(resolved_cx.len(), 1);
+        assert_eq!(resolved_cx[0].chain_id, None);
+        assert_eq!(
+            resolved_cx[0].codes,
+            vec![AuditIssueCode::ComplexBufferPhConflict]
         );
     }
 }

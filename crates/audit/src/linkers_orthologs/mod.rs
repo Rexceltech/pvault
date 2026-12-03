@@ -1,13 +1,10 @@
-//! Vault Header Annotation, `.pdom` Inter-Domain Linkers, Clade $N_{\text{eff}}$, & Soluble
-//! Backup Ortholog Resolution (`pvault_audit::linkers_orthologs`).
+//! Vault Header Annotation, `.pdom` Inter-Domain Linkers, & Clade $N_{\text{eff}}$
+//! (`pvault_audit::linkers_orthologs`).
 //!
-//! Modularized into:
-//! - [`domains_linkers`]: header annotations, `.pdom` + DOMAK domain projection, 3D-anchored
-//!   inter-domain linkers, Ig-V classification, large N-fusion fallback, and clade $N_{\text{eff}}$.
-//! - [`orthologs`]: taxonomy/length-filtered backup ortholog prescan, ranking, and formatting.
+//! Contains header annotations, `.pdom` + DOMAK domain projection, 3D-anchored inter-domain
+//! linkers, Ig-V classification, large N-fusion fallback, and clade $N_{\text{eff}}$.
 
 mod domains_linkers;
-mod orthologs;
 
 pub(crate) use domains_linkers::{
     ChainDomainsAndLinkers, ChainVaultAnnotations, CompartmentHintClass, DomainEvalChainContext,
@@ -25,10 +22,3 @@ pub(crate) use domains_linkers::{
     is_authoritative_ig_domain_chain_with_cues, is_ig_pfam_family_name, is_uniparc_accession,
     normalize_non_overlapping_labeled_domains,
 };
-#[cfg(test)]
-pub(crate) use orthologs::{
-    BackupOrthologCandidate, TAX_ID_SYNTHETIC_CONSTRUCT, TAX_ID_UNIDENTIFIED,
-    compare_backup_ortholog_candidates, is_excluded_ortholog_tax_id,
-    is_non_improving_backup_ortholog, is_within_ortholog_mature_length_window,
-};
-pub(crate) use orthologs::{BackupOrthologCollection, BackupOrthologQueryCtx};

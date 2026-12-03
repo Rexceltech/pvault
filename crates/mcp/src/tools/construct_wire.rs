@@ -132,6 +132,15 @@ const fn is_scored_status(status: &BatchVariantStatus) -> bool {
     matches!(status, BatchVariantStatus::Scored)
 }
 
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T signature"
+)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Compact inline leaderboard row emitted inside [`McpAuditExecutiveSummaryResponse`] when a
 /// large batch audit spills past `24,576 B` (`INV-MCP-BATCH-LEADERBOARD-DELIVERY-4`, `RM-171`).
 #[derive(Clone, Debug, Serialize)]
@@ -158,6 +167,12 @@ pub(crate) struct CompactBatchRankRowDto {
     pub(crate) top_defect: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) site: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub(crate) breaks_3d_disulfide: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mpnn_3d_status: Option<pvault_core::epistasis::BatchMpnn3dStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unmodeled_3d_sites: Vec<ConstructPos1>,
 }
 
 /// Compact `<= 6,144 B` Executive Summary emitted when a construct audit exceeds `8,192 B` or
@@ -234,8 +249,14 @@ pub(crate) fn apply_default_mcp_inline_trim(
     if let Some(ref mut pc) = report.post_crop {
         pc.checks.chain_passed.clear();
     }
-    if !cfg.explicit_include_epistasis {
-        for ch in &mut report.chains {
+    for ch in &mut report.chains {
+        if let Some(ref mut buf) = ch.buffer_audit {
+            buf.strip_titration_curves();
+        }
+        if let Some(ref mut cbuf) = ch.cropped_buffer_audit {
+            cbuf.strip_titration_curves();
+        }
+        if !cfg.explicit_include_epistasis {
             ch.epistasis = None;
         }
     }
@@ -264,7 +285,6 @@ pub(crate) fn apply_default_mcp_inline_trim(
             | !ch.liability_motifs.is_empty()
             | !ch.compartment_hints.is_empty()
             | !ch.cofactors.is_empty()
-            | !ch.backup_orthologs.is_empty()
             | !ch.violations.is_empty();
         ch.domains.clear();
         ch.template_mutations.clear();
@@ -273,7 +293,6 @@ pub(crate) fn apply_default_mcp_inline_trim(
         ch.liability_motifs.clear();
         ch.compartment_hints.clear();
         ch.cofactors.clear();
-        ch.backup_orthologs.clear();
         ch.violations.clear();
     }
     stripped_parent
@@ -445,6 +464,9 @@ fn build_compact_leaderboard_rows(
             unscored_positions: entry.unscored_positions.clone(),
             top_defect: entry.top_defect.clone(),
             site: entry.site.clone(),
+            breaks_3d_disulfide: entry.breaks_3d_disulfide,
+            mpnn_3d_status: entry.mpnn_3d_status,
+            unmodeled_3d_sites: entry.unmodeled_3d_sites.clone(),
         })
         .collect();
     (rows, omitted)
@@ -876,7 +898,6 @@ mod tests {
                 liability_motifs: Vec::new(),
                 compartment_hints: Vec::new(),
                 cofactors: Vec::new(),
-                backup_orthologs: Vec::new(),
                 cleavage_profile: None,
                 exact_mass: None,
                 buffer_audit: None,

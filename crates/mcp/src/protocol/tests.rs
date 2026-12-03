@@ -151,11 +151,12 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
             assert!(!props.contains_key("construct_seq"));
             assert!(!props.contains_key("fasta_query"));
             assert!(!props.contains_key("dna_input_mode"));
+            assert!(!props.contains_key("include_rescue"));
         }
     }
     assert_eq!(
-        stdio_param_count, 48,
-        "stdio tools/list must advertise exactly 48 params"
+        stdio_param_count, 47,
+        "stdio tools/list must advertise exactly 47 params"
     );
 
     let mut http_param_count = 0usize;
@@ -171,8 +172,8 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
         );
     }
     assert_eq!(
-        http_param_count, 42,
-        "HTTP tools/list must advertise exactly 42 params"
+        http_param_count, 41,
+        "HTTP tools/list must advertise exactly 41 params"
     );
 }
 

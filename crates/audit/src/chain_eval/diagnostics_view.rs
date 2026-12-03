@@ -49,15 +49,6 @@ fn round_2dp(v: f32) -> f32 {
     (v * 100.0).round() / 100.0
 }
 
-#[inline]
-fn compute_molar_extinction_280(comp: &AaComposition, intent: ConstructCompartmentIntent) -> u32 {
-    if intent == ConstructCompartmentIntent::Cytosolic {
-        comp.extinction_coeff_280_reduced()
-    } else {
-        comp.extinction_coeff_280_oxidized()
-    }
-}
-
 /// Recovers N-terminal cleavage bounds when a short-cargo C-terminal fusion (`cargo_end <= 64`)
 /// caused `pvault-core`'s N-terminal cassette scan (`0..64`) to claim the C-junction protease.
 fn recover_upstream_n_cleavage_for_short_c_fusion(
@@ -96,6 +87,7 @@ fn recover_upstream_n_cleavage_for_short_c_fusion(
         CleavageEvalOptions {
             sp_override: cleavage_opts.sp_override,
             non_titratable_cys_masked: 0,
+            disulfide_redox: pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent,
             c_tag_policy: ExtremeCTagPolicy::SuppressExactWildType,
             large_n_fusion_tag: None,
             predicted_sp_clamp: cleavage_opts.predicted_sp_clamp,
@@ -197,11 +189,22 @@ fn apply_builtin_c_term_fusion_to_cleavage_profile(
     cp.mature_mw_da = round_2dp(mature_comp.molecular_weight_da());
     cp.mature_pi = round_2dp(mature_titratable.isoelectric_point());
     cp.mature_charge_ph74 = round_2dp(mature_titratable.net_charge_at_ph_f64(7.40) as f32);
-    cp.mature_a280_molar = compute_molar_extinction_280(&mature_comp, intent);
+    let mature_proven_pairs = match cleavage_opts.disulfide_redox {
+        pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent => None,
+        pvault_core::biophysics::CleavageDisulfideRedoxPolicy::Proven3d {
+            mature_pairs, ..
+        } => Some(mature_pairs),
+    };
+    cp.mature_a280_molar = pvault_core::biophysics::compute_molar_extinction_280_with_disulfides(
+        &mature_comp,
+        intent,
+        mature_proven_pairs,
+    );
     cp.mature_a280_molar_reduced =
-        pvault_core::biophysics::compute_optional_reduced_molar_extinction_280(
+        pvault_core::biophysics::compute_optional_reduced_molar_extinction_280_with_disulfides(
             &mature_comp,
             intent,
+            mature_proven_pairs,
         );
     cp.neo_n_terminus = mature_slice.first().map_or('-', |r| r.to_char());
     cp.nt_pyroglutamate_risk = (cp.cleavage_pos.is_some()
@@ -1572,7 +1575,6 @@ fn build_initial_chain_viability_dto(
         liability_motifs: liability_motif_strings,
         compartment_hints: std::mem::take(&mut parts.annotations.compartment_hints),
         cofactors: std::mem::take(&mut parts.cofactors),
-        backup_orthologs: std::mem::take(&mut parts.backup_orthologs),
         cleavage_profile: Some(std::mem::take(&mut parts.cleavage_profile)),
         exact_mass,
         buffer_audit: Some(std::mem::take(&mut parts.buffer_audit)),
@@ -1817,8 +1819,24 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
     TerminalBoundaryCapAuditDto,
     Option<IsoelectricBufferAuditDto>,
 ) {
+    let disulfide_redox = if intent != ConstructCompartmentIntent::Cytosolic
+        && structural_model
+            .surface_audit
+            .as_ref()
+            .is_some_and(|sa| sa.template_coverage_pct.unwrap_or(100) >= 70)
+    {
+        let proven_pairs = u16::try_from(structural_model.disulfide_bonded_cys_1based.len() / 2)
+            .unwrap_or(u16::MAX);
+        pvault_core::biophysics::CleavageDisulfideRedoxPolicy::Proven3d {
+            expressed_pairs: proven_pairs,
+            mature_pairs: proven_pairs,
+        }
+    } else {
+        pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent
+    };
     let raw_opts = CleavageEvalOptions {
         non_titratable_cys_masked: structural_model.raw_non_titratable_cys_masked,
+        disulfide_redox,
         ..cleavage_opts
     };
     let (cleavage_profile, buffer_audit, boundary_cap_audit) =
@@ -2882,7 +2900,6 @@ fn emit_slice_for_parts(
         stoichiometry: parts.input.stoichiometry,
         opt_out_collapse_mask: parts.input.opt_out_collapse_mask,
         sp_cys_adjustment: spec.sp_cys_adjustment,
-        ortholog_ctx: parts.ortholog_ctx,
         suite: crate::diagnostics::AuditSuiteRequest::from_flags(
             query.batch_construct_seqs.is_some(),
             query.dms_span.is_some(),

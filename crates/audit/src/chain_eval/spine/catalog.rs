@@ -649,7 +649,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         resolved: &mut ResolvedSpineTemplatesAndSp,
         p3d_cache: &mut BTreeMap<P3dChainId, std::sync::Arc<PrecomputedCluster3d>>,
     ) {
-        if spec.solved_targets.is_empty() || spec.cluster_pin.is_user_explicit() {
+        let is_own_cluster_pin = spec
+            .exact_member_anchor
+            .is_some_and(|a| a.scope == crate::ExactAnchorClusterScope::InPrimaryCluster);
+        if spec.solved_targets.is_empty()
+            || (spec.cluster_pin.is_user_explicit() && !is_own_cluster_pin)
+        {
             return;
         }
         if !spec.header_agnostic

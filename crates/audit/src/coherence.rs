@@ -700,12 +700,7 @@ fn check_report_status_and_counts(report: &ConstructAuditReportDto, out: &mut Ou
         }
     }
     let chain_is_verified = |ch: &ChainViabilityDto| -> bool {
-        let resolved = report.resolve_chain(ch.chain_id).unwrap_or(ch);
-        resolved.has_verification_coverage()
-            || report.checks.chain_passed.iter().any(|cp| {
-                (cp.chain_id == ch.chain_id || cp.chain_id == resolved.chain_id)
-                    && cp.codes.contains(&AuditPassCode::Surface3dAndCysPass)
-            })
+        crate::fasta_input::report_chain_has_verification_coverage(report, ch.chain_id)
     };
     let all_chains_verified =
         !report.chains.is_empty() && report.chains.iter().all(chain_is_verified);
@@ -1017,27 +1012,35 @@ fn check_post_crop_headers(
     }
     for entry in &pc.resolved_codes {
         if !is_inc(&entry.codes) {
-            out.c(
-                K::PostCropParityViolation,
-                entry.chain_id,
-                format!("Chain #{} resolved unsorted", entry.chain_id),
-            );
+            match entry.chain_id {
+                Some(cid) => out.c(
+                    K::PostCropParityViolation,
+                    cid,
+                    format!("Chain #{cid} resolved unsorted"),
+                ),
+                None => out.r(
+                    K::PostCropParityViolation,
+                    "Complex resolved unsorted".to_owned(),
+                ),
+            }
         }
         for &code in &entry.codes {
             if !report
                 .issues
                 .iter()
-                .any(|d| d.chain_id == Some(entry.chain_id) && d.code == code)
+                .any(|d| d.chain_id == entry.chain_id && d.code == code)
             {
-                out.c(
-                    K::PostCropParityViolation,
-                    entry.chain_id,
-                    format!(
-                        "Chain #{} resolved {} absent",
-                        entry.chain_id,
-                        code.as_str()
+                match entry.chain_id {
+                    Some(cid) => out.c(
+                        K::PostCropParityViolation,
+                        cid,
+                        format!("Chain #{cid} resolved {} absent", code.as_str()),
                     ),
-                );
+                    None => out.r(
+                        K::PostCropParityViolation,
+                        format!("Complex resolved {} absent", code.as_str()),
+                    ),
+                }
             }
         }
     }
@@ -1249,10 +1252,9 @@ fn effective_post_crop_chain_buffer_flags(
         pc.checks.chain_passed.iter().any(|e| {
             e.chain_id == cid && e.codes.contains(&AuditPassCode::BufferSolubilityPh74Pass)
         });
-    let resolved_crash = pc
-        .resolved_codes
-        .iter()
-        .any(|e| e.chain_id == cid && e.codes.contains(&AuditIssueCode::IsoelectricCrashPh74));
+    let resolved_crash = pc.resolved_codes.iter().any(|e| {
+        e.chain_id == Some(cid) && e.codes.contains(&AuditIssueCode::IsoelectricCrashPh74)
+    });
     let eff_crash = post_crash || (raw_crash && !resolved_crash && !post_pass);
     let eff_pass = post_pass || (raw_pass && !post_crash);
     (eff_crash, eff_pass)
@@ -1262,8 +1264,8 @@ fn check_single_slice_buffer_flag_parity(
     cid: u32,
     slice_label: &str,
     buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
-    has_crash: bool,
-    has_pass: bool,
+    chain_is_verified: bool,
+    (has_crash, has_pass): (bool, bool),
     out: &mut Out,
 ) {
     if has_crash && has_pass {
@@ -1274,12 +1276,15 @@ fn check_single_slice_buffer_flag_parity(
         );
         return;
     }
-    if buf.in_precipitation_zone != has_crash || buf.in_precipitation_zone == has_pass {
+    if buf.in_precipitation_zone != has_crash
+        || (chain_is_verified && buf.in_precipitation_zone == has_pass)
+        || (!chain_is_verified && has_pass)
+    {
         out.c(
             K::BufferAuditDiagnosticParity,
             cid,
             format!(
-                "Chain #{cid} {slice_label} in_precipitation_zone={} disagrees with crash={has_crash}/pass={has_pass}",
+                "Chain #{cid} {slice_label} in_precipitation_zone={} (verified={chain_is_verified}) disagrees with crash={has_crash}/pass={has_pass}",
                 buf.in_precipitation_zone
             ),
         );
@@ -1297,6 +1302,8 @@ fn check_buffer_audit_diagnostic_parity(report: &ConstructAuditReportDto, out: &
             continue;
         }
         let cid = ch.chain_id;
+        let chain_is_verified =
+            crate::fasta_input::report_chain_has_verification_coverage(report, cid);
         if let Some(buf) = ch.buffer_audit.as_ref() {
             let expected = buf.crashes_1d_at_ph74();
             if buf.in_precipitation_zone != expected {
@@ -1310,8 +1317,15 @@ fn check_buffer_audit_diagnostic_parity(report: &ConstructAuditReportDto, out: &
                 );
             }
             if is_cytosolic && !buf.is_empty_slice() {
-                let (has_crash, has_pass) = raw_chain_buffer_diag_flags(report, cid);
-                check_single_slice_buffer_flag_parity(cid, "raw", buf, has_crash, has_pass, out);
+                let flags = raw_chain_buffer_diag_flags(report, cid);
+                check_single_slice_buffer_flag_parity(
+                    cid,
+                    "raw",
+                    buf,
+                    chain_is_verified,
+                    flags,
+                    out,
+                );
             }
         }
         if let Some(cbuf) = ch.cropped_buffer_audit.as_ref() {
@@ -1331,13 +1345,13 @@ fn check_buffer_audit_diagnostic_parity(report: &ConstructAuditReportDto, out: &
                 && let Some(pc) = report.post_crop.as_ref()
                 && pc.evaluated_chain_ids.contains(&cid)
             {
-                let (eff_crash, eff_pass) = effective_post_crop_chain_buffer_flags(report, pc, cid);
+                let eff_flags = effective_post_crop_chain_buffer_flags(report, pc, cid);
                 check_single_slice_buffer_flag_parity(
                     cid,
                     "post_crop",
                     cbuf,
-                    eff_crash,
-                    eff_pass,
+                    chain_is_verified,
+                    eff_flags,
                     out,
                 );
             }

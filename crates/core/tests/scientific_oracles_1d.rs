@@ -174,12 +174,11 @@ fn midpoint_charge_dipole_excludes_internal_peptide_bond_termini() {
     assert!(z_c < 0.0, "C-half carries only free C-terminus (-charge)");
 
     let audit = evaluate_isoelectric_buffer_audit(&poly_a);
-    let expected_dipole = ((z_n - z_c).abs() * 100.0).round() / 100.0;
     assert!(
-        (audit.n_to_c_charge_dipole_1d - expected_dipole).abs() < 1e-5,
-        "audit dipole {} != expected {}",
-        audit.n_to_c_charge_dipole_1d,
-        expected_dipole
+        (audit.net_charge_ph74 - (z_total * 100.0).round() / 100.0).abs() < 1e-5,
+        "audit net_charge_ph74 {} != expected {}",
+        audit.net_charge_ph74,
+        z_total
     );
 }
 

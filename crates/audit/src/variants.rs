@@ -411,7 +411,6 @@ pub(crate) fn synthesize_variant_panel_with_protected_cys(
     if let Some(rescue) = ctx.construct_rescue {
         append_pross_and_serp_variants(
             &ProssSerpVariantCtx {
-                header: ctx.header,
                 raw_residues,
                 wt_baseline,
                 surface_audit: ctx.surface_audit,
@@ -490,7 +489,6 @@ fn append_cropped_core_variant(
         )
     };
     panel.push(build_synthesized_variant_entry(VariantEntrySpec {
-        header: ctx.header,
         wt_baseline,
         variant_id: SynthesizedVariantKind::WtCroppedCore,
         label: if retains_membrane_tm {
@@ -570,7 +568,6 @@ fn append_cys_scrubbed_variant(
         String::new()
     };
     let entry = build_synthesized_variant_entry(VariantEntrySpec {
-        header: ctx.header,
         wt_baseline,
         variant_id: SynthesizedVariantKind::CysScrubbed,
         label: "Free-Cys Scrubbed",
@@ -592,7 +589,6 @@ fn append_cys_scrubbed_variant(
 }
 
 struct ProssSerpVariantCtx<'a> {
-    header: &'a str,
     raw_residues: &'a [Residue],
     wt_baseline: WtBaselineMetrics,
     surface_audit: Option<&'a ChainSurfaceAuditDto>,
@@ -649,7 +645,6 @@ fn build_gated_pross_variant(
         return None;
     }
     let entry = build_synthesized_variant_entry(VariantEntrySpec {
-        header: ctx.header,
         wt_baseline: ctx.wt_baseline,
         variant_id,
         label,
@@ -865,7 +860,6 @@ fn append_serp_variant(
     }
     if !serp_muts.is_empty() {
         let entry = build_synthesized_variant_entry(VariantEntrySpec {
-            header: ctx.header,
             wt_baseline: ctx.wt_baseline,
             variant_id: SynthesizedVariantKind::SerpCrystallography,
             label: "SERp Crystallography Patch",
@@ -942,7 +936,6 @@ fn apply_pross_mutations_in_span(
 }
 
 struct VariantEntrySpec<'a> {
-    header: &'a str,
     wt_baseline: WtBaselineMetrics,
     variant_id: SynthesizedVariantKind,
     label: &'a str,
@@ -1001,23 +994,6 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         .collect();
     let mutation_count = u16::try_from(spec.mutations_applied.len()).unwrap_or(u16::MAX);
     let delta_gravy = ((bio.gravy - spec.wt_baseline.gravy) * 1000.0).round() / 1000.0;
-    let muts_str = if spec.mutations_applied.is_empty() {
-        "none".to_owned()
-    } else {
-        spec.mutations_applied
-            .iter()
-            .copied()
-            .map(VariantMutationDto::to_hgvs_short)
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    let fasta_snippet = format!(
-        ">{}_{} span={}..={} muts={muts_str}\n{sequence}",
-        spec.header,
-        spec.variant_id,
-        spec.crop_span.start_1based(),
-        spec.crop_span.end_1based(),
-    );
     let mature_span =
         (spec.mature_biophys_span != spec.crop_span).then_some(spec.mature_biophys_span);
     SynthesizedConstructVariantDto {
@@ -1039,7 +1015,6 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         remaining_exposed_free_cys: u8::try_from(spec.remaining_exposed_free_cys)
             .unwrap_or(u8::MAX),
         sequence: Some(sequence),
-        fasta_snippet: Some(fasta_snippet),
     }
 }
 

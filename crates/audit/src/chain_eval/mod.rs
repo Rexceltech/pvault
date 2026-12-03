@@ -97,17 +97,15 @@ use self::domain_cover::select_non_overlapping_domain_cover;
 use self::frames::{CargoToExpressedFrame, ExpressedSpContext};
 use self::motifs::{MotifMergePdomInputs, partition_and_merge_chain_motifs};
 use super::diagnostics::input_and_suite::{BatchDmsDiagOutcome, DmsWindowUnalignedOrigin};
-use super::diagnostics::{
-    ChainTwoSliceDiagnostics, ComplexOptOutCollapseMask, OrthologComplexContext,
-};
+use super::diagnostics::{ChainTwoSliceDiagnostics, ComplexOptOutCollapseMask};
 use super::dto::{
     ChainViabilityDto, CofactorAnnotationDto, ConstructAuditQuery, ConstructDomainSpanDto,
-    ConstructTemplateMutationDto, OrthologBackupDto,
+    ConstructTemplateMutationDto,
 };
 use super::linkers_orthologs::{
-    BackupOrthologCollection, BackupOrthologQueryCtx, ChainVaultAnnotations,
-    DomainEvalChainContext, IgClassifyInput, LabeledDomainSpan, PdomFamilySummary, PdomSpanOrigin,
-    PreDomakPdomResult, classify_ig_biology_class, resolve_large_n_fusion_tag,
+    ChainVaultAnnotations, DomainEvalChainContext, IgClassifyInput, LabeledDomainSpan,
+    PdomFamilySummary, PdomSpanOrigin, PreDomakPdomResult, classify_ig_biology_class,
+    resolve_large_n_fusion_tag,
 };
 use super::rescue::{ProssRescueAbstention, SerpRescueAbstention};
 use super::structural_model::ChainStructuralModel;
@@ -126,7 +124,7 @@ use pvault_core::epistasis::{
 };
 use pvault_core::types::{
     CentroidCol0, ClusterId, CofactorCode, Construct, ConstructPos1, ConstructSpan1, FrameMask,
-    PolypeptideSlice, Residue, SeqId, TaxId,
+    PolypeptideSlice, Residue, SeqId,
 };
 use pvault_query::colabfold::{ParsedFastaChain, SynthesizedMsaBundle};
 use pvault_query::reader::search::TransitiveClusterHit;
@@ -356,11 +354,6 @@ impl ComplexStoichiometryKind {
     pub(crate) const fn is_multimer(self) -> bool {
         !matches!(self, Self::Monomer)
     }
-
-    #[inline]
-    pub(super) const fn is_heteromer(self) -> bool {
-        matches!(self, Self::Heteromer)
-    }
 }
 
 pub(crate) struct SingleChainAuditInput<'a> {
@@ -368,7 +361,6 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) chain_kind: EvaluatedChainKind,
     pub(super) stoichiometry: ComplexStoichiometryKind,
     pub(super) opt_out_collapse_mask: ComplexOptOutCollapseMask,
-    pub(super) paired_tax_ids: &'a [TaxId],
     /// Full expressed construct sequence (`1..=L_exp`).
     pub(super) expressed_chain: &'a ParsedFastaChain,
     /// Cargo-frame evaluation chain (`1..=L_cargo`; identical to `expressed_chain` when
@@ -432,7 +424,6 @@ pub(crate) fn build_short_circuit_chain_dto(
         liability_motifs: Vec::new(),
         compartment_hints: Vec::new(),
         cofactors: Vec::new(),
-        backup_orthologs: Vec::new(),
         cleavage_profile: None,
         exact_mass: None,
         buffer_audit: None,
@@ -461,8 +452,6 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) homolog_count: usize,
     pub(super) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(super) cofactors: Vec<CofactorAnnotationDto>,
-    pub(super) backup_orthologs: Vec<OrthologBackupDto>,
-    pub(super) ortholog_ctx: OrthologComplexContext,
     pub(super) cleavage_profile: CleavageMatureProfileDto,
     pub(super) buffer_audit: IsoelectricBufferAuditDto,
     pub(super) cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
@@ -1130,6 +1119,7 @@ fn build_cargo_and_expressed_cleavage_options(
         sp_override: SignalPeptideOverride::Predicted,
         predicted_sp_clamp,
         non_titratable_cys_masked: 0,
+        disulfide_redox: pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent,
         c_tag_policy: cargo_c_tag_policy,
         large_n_fusion_tag: if input.builtin_fusion.is_some() {
             None
@@ -1141,6 +1131,7 @@ fn build_cargo_and_expressed_cleavage_options(
         sp_override: SignalPeptideOverride::Predicted,
         predicted_sp_clamp,
         non_titratable_cys_masked: 0,
+        disulfide_redox: pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent,
         c_tag_policy: expressed_c_tag_policy,
         large_n_fusion_tag,
     };
@@ -1870,8 +1861,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 struct RebasedFusionDomains {
     domains_and_linkers: super::linkers_orthologs::ChainDomainsAndLinkers,
     motifs: motifs::PartitionedChainMotifs,
-    backup_orthologs: Vec<OrthologBackupDto>,
-    ortholog_ctx: OrthologComplexContext,
     ig_class: IgBiologyClass,
 }
 
@@ -1882,7 +1871,6 @@ enum BifurcatedDomainsState {
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn evaluate_and_rebase_bifurcated_cargo_phase(
-        self,
         input: &SingleChainAuditInput<'_>,
         stage1: &mut ChainBiologyStage1<'_>,
         stage2: &mut ChainHomologyStage2,
@@ -1909,23 +1897,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 final_pdom,
                 raw_cofactor_hints,
             );
-        let cargo_sp_len = stage3
-            .soluble_core_crop
-            .signal_peptide_cleavage_pos
-            .map_or(0u32, |p| u32::from(p.get()));
-        let cargo_mature_len = u32::try_from(input.chain.residues.len())
-            .unwrap_or(u32::MAX)
-            .saturating_sub(cargo_sp_len);
-        let (backup_orthologs, ortholog_ctx) = self.resolve_chain_backup_orthologs_and_ctx(
-            input,
-            &stage2.anchor,
-            &stage1.bio,
-            cargo_mature_len,
-            ig_class,
-            domains_and_linkers
-                .pdom_summary
-                .has_outer_membrane_beta_barrel(),
-        );
 
         // Phase B: total cargo-to-expressed coordinate rebasing + expressed SP injection.
         stage1.frame.rebase_cargo_crop_to_cloneable(
@@ -1945,14 +1916,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         BifurcatedDomainsState::RebasedFusion(Box::new(RebasedFusionDomains {
             domains_and_linkers,
             motifs,
-            backup_orthologs,
-            ortholog_ctx,
             ig_class,
         }))
     }
 
-    fn resolve_domains_motifs_and_orthologs_phase_c(
-        self,
+    fn resolve_domains_and_motifs_phase_c(
         domains_state: BifurcatedDomainsState,
         input: &SingleChainAuditInput<'_>,
         stage1: &ChainBiologyStage1<'_>,
@@ -1965,8 +1933,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> (
         super::linkers_orthologs::ChainDomainsAndLinkers,
         motifs::PartitionedChainMotifs,
-        Vec<OrthologBackupDto>,
-        OrthologComplexContext,
         IgBiologyClass,
     ) {
         match domains_state {
@@ -1974,8 +1940,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 let RebasedFusionDomains {
                     mut domains_and_linkers,
                     motifs,
-                    backup_orthologs,
-                    ortholog_ctx,
                     ig_class,
                 } = *rebased;
                 if let Some(core) = cleavage_profile.target_core_span {
@@ -1984,18 +1948,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                             && lnk.span.end_1based() <= core.end_1based()
                     });
                 }
-                (
-                    domains_and_linkers,
-                    motifs,
-                    backup_orthologs,
-                    ortholog_ctx,
-                    ig_class,
-                )
+                (domains_and_linkers, motifs, ig_class)
             }
             BifurcatedDomainsState::PendingNonFusion => {
                 let final_pdom = std::mem::take(&mut stage3.final_pdom);
                 let raw_cofactor_hints = stage2.take_raw_cofactor_hints();
-                let (dl, m, ig_class) = Self::evaluate_chain_domains_and_motifs(
+                Self::evaluate_chain_domains_and_motifs(
                     input,
                     &stage1.bio,
                     (&stage3.soluble_core_crop, cleavage_profile),
@@ -2003,35 +1961,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     (raw_membrane_n_term_topology, loop_sidedness_posteriors),
                     final_pdom,
                     raw_cofactor_hints,
-                );
-                let sp_len = stage3
-                    .soluble_core_crop
-                    .signal_peptide_cleavage_pos
-                    .map_or(0u32, |p| u32::from(p.get()));
-                let q_mature_len = if cleavage_profile.mature_len > 0 {
-                    let mat_len = u32::from(cleavage_profile.mature_len);
-                    let mat_start = cleavage_profile
-                        .mature_span
-                        .map_or(1u32, |s| u32::from(s.start_1based()));
-                    if sp_len > 0 && mat_start == 1 {
-                        mat_len.saturating_sub(sp_len)
-                    } else {
-                        mat_len
-                    }
-                } else {
-                    u32::try_from(input.chain.residues.len())
-                        .unwrap_or(u32::MAX)
-                        .saturating_sub(sp_len)
-                };
-                let (orths, octx) = self.resolve_chain_backup_orthologs_and_ctx(
-                    input,
-                    &stage2.anchor,
-                    &stage1.bio,
-                    q_mature_len,
-                    ig_class,
-                    dl.pdom_summary.has_outer_membrane_beta_barrel(),
-                );
-                (dl, m, orths, octx, ig_class)
+                )
             }
         }
     }
@@ -2063,7 +1993,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &stage3.final_pdom,
             input.spine,
         );
-        let domains_state = self.evaluate_and_rebase_bifurcated_cargo_phase(
+        let domains_state = Self::evaluate_and_rebase_bifurcated_cargo_phase(
             input,
             &mut stage1,
             &mut stage2,
@@ -2104,15 +2034,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .map(|(_, _, h)| h.centroid_residues.as_slice());
         let (centroid_termini, matched_member_ref) =
             self.resolve_intact_vault_reference_member(stage2.annotations(), centroid_residues);
-        let (domains_and_linkers, motifs, backup_orthologs, ortholog_ctx, ig_class) = self
-            .resolve_domains_motifs_and_orthologs_phase_c(
-                domains_state,
-                input,
-                &stage1,
-                (&mut stage2, &mut stage3),
-                &buf_state.cleavage_profile,
-                (raw_membrane_n_term_topology, &loop_sidedness_posteriors),
-            );
+        let (domains_and_linkers, motifs, ig_class) = Self::resolve_domains_and_motifs_phase_c(
+            domains_state,
+            input,
+            &stage1,
+            (&mut stage2, &mut stage3),
+            &buf_state.cleavage_profile,
+            (raw_membrane_n_term_topology, &loop_sidedness_posteriors),
+        );
         let taxonomic_kingdom = self.resolve_chain_taxonomic_kingdom(input, stage2.annotations());
         let authoritative_kingdom =
             self.resolve_authoritative_pvtax_kingdom(input, stage2.annotations());
@@ -2131,8 +2060,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 matched_member_ref,
                 domains_and_linkers,
                 motifs,
-                backup_orthologs,
-                ortholog_ctx,
                 ig_class,
                 taxonomic_kingdom,
                 authoritative_kingdom,
@@ -2237,8 +2164,6 @@ struct Stage4ResolvedBundle {
     matched_member_ref: Option<(Vec<Residue>, pvault_core::types::SequenceTermini)>,
     domains_and_linkers: super::linkers_orthologs::ChainDomainsAndLinkers,
     motifs: motifs::PartitionedChainMotifs,
-    backup_orthologs: Vec<OrthologBackupDto>,
-    ortholog_ctx: OrthologComplexContext,
     ig_class: IgBiologyClass,
     taxonomic_kingdom: biology::TaxonomicKingdom,
     authoritative_kingdom: biology::TaxonomicKingdom,
@@ -2477,8 +2402,6 @@ fn assemble_stage4_chain_output(
             homolog_count: bundle.buf_state.homolog_count,
             liability_motifs: bundle.motifs.liability_motifs,
             cofactors: bundle.motifs.cofactors,
-            backup_orthologs: bundle.backup_orthologs,
-            ortholog_ctx: bundle.ortholog_ctx,
             cleavage_profile: bundle.buf_state.cleavage_profile,
             buffer_audit: bundle.buf_state.buffer_audit,
             cropped_buffer_audit: bundle.buf_state.cropped_buffer_audit,
@@ -2604,18 +2527,33 @@ fn resolve_expressed_cofactor_masks<'a>(
     structural_model: &ChainStructuralModel,
     cleared_cofactor_pocket_mask: bool,
 ) -> (std::borrow::Cow<'a, [bool]>, Option<Vec<bool>>) {
-    if cleared_cofactor_pocket_mask {
-        return (
-            std::borrow::Cow::Owned(vec![false; input.expressed_chain.residues.len()]),
-            None,
+    let expressed_len = input.expressed_chain.residues.len();
+    let (expanded_spine, mut expressed) = if cleared_cofactor_pocket_mask {
+        (std::borrow::Cow::Owned(vec![false; expressed_len]), None)
+    } else {
+        let expanded = frame.expand_frame_mask(input.spine.cofactor_pocket_mask.as_ref());
+        let model_pocket_slice = structural_model.cofactor_pocket_mask.as_bool_slice();
+        let expr = extract_active_expressed_cofactor_mask(
+            (!model_pocket_slice.is_empty()).then_some(model_pocket_slice),
+            expanded.as_ref(),
         );
+        (expanded, expr)
+    };
+    // INV-TRUST-DISULFIDE-LOCK-1: Lock verified 3D disulfide-bonded cysteines in the DMS
+    // extra-lock mask so windowed saturation mutagenesis never recommends mutating structural
+    // disulfide partners (e.g., TEM-1 C75/C121), without perturbing PROSS/SERp rescue masks.
+    if !structural_model.disulfide_bonded_cys_1based.is_empty() && expressed_len > 0 {
+        let mask = expressed.get_or_insert_with(|| vec![false; expressed_len]);
+        if mask.len() < expressed_len {
+            mask.resize(expressed_len, false);
+        }
+        for &pos1 in &structural_model.disulfide_bonded_cys_1based {
+            let idx0 = pos1.to_0based().as_usize();
+            if let Some(slot) = mask.get_mut(idx0) {
+                *slot = true;
+            }
+        }
     }
-    let expanded_spine = frame.expand_frame_mask(input.spine.cofactor_pocket_mask.as_ref());
-    let model_pocket_slice = structural_model.cofactor_pocket_mask.as_bool_slice();
-    let expressed = extract_active_expressed_cofactor_mask(
-        (!model_pocket_slice.is_empty()).then_some(model_pocket_slice),
-        expanded_spine.as_ref(),
-    );
     (expanded_spine, expressed)
 }
 
@@ -3127,83 +3065,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             },
         );
         (domains_and_linkers, motifs, ig_class)
-    }
-
-    fn resolve_chain_backup_orthologs_and_ctx(
-        self,
-        input: &SingleChainAuditInput<'_>,
-        anchor: &ResolvedClusterAnchor,
-        bio: &BiophysicsSummaryDto,
-        q_mature_len: u32,
-        ig_class: IgBiologyClass,
-        has_omp_beta_barrel_pdom: bool,
-    ) -> (Vec<OrthologBackupDto>, OrthologComplexContext) {
-        // INV-P0-3-STAGE2-ANCHOR-SSOT-1: unanchored `UnalignedMismatch` orphans and unrelated
-        // explicit cluster pins must never mine `input.cluster_hits` for backup orthologs.
-        if !anchor.is_matched_cluster() {
-            return (Vec::new(), OrthologComplexContext::MonomerOrHomomer);
-        }
-        let annotations = anchor.annotations();
-        let top_hit = input.cluster_hits.first();
-        let chain_slice = input.chain.as_polypeptide_slice();
-        let query_is_omp_beta_barrel =
-            ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
-                tm_helices: bio.tm_helices,
-                coiled_coils: bio.coiled_coils,
-                residues: chain_slice.residues(),
-                has_omp_beta_barrel_pdom,
-                has_omp_beta_barrel_3d: input.spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d,
-                compartment_flags: biology::CompartmentHintFlags::from_hint_strings(
-                    &annotations.compartment_hints,
-                ),
-            })
-            .is_outer_membrane_beta_barrel();
-        if ig_class.is_antibody_ig_v() || query_is_omp_beta_barrel {
-            return (Vec::new(), OrthologComplexContext::MonomerOrHomomer);
-        }
-        // Strict `query_tax_id` provenance (`INV-6`): inherit query species TaxId ONLY from a
-        // verified same-protein anchor (`exact_member_anchor` or `>= 98%` ID + `>= 90%` coverage)
-        // so blind/remote queries never inherit a cross-species cluster centroid taxon.
-        let has_verified_same_protein_anchor = input.exact_member_anchor.is_some()
-            || top_hit.is_some_and(|h| h.pct_id_to_query >= 98 && h.cov_query >= 90);
-        let query_tax_id = has_verified_same_protein_anchor
-            .then_some(annotations.matched_seq_id)
-            .flatten()
-            .and_then(SeqId::new)
-            .and_then(|sid| {
-                let meta = self.reader().metadata();
-                meta.species_tax_id_for_seq(sid)
-                    .or_else(|| meta.seq_tax_id(sid))
-            });
-        let BackupOrthologCollection {
-            orthologs,
-            top_in_paired_species,
-        } = top_hit.map_or_else(BackupOrthologCollection::default, |h| {
-            let paired_tax_ids = if input.stoichiometry.is_heteromer() {
-                input.paired_tax_ids
-            } else {
-                &[]
-            };
-            self.collect_cluster_backup_orthologs(
-                h,
-                chain_slice,
-                BackupOrthologQueryCtx {
-                    q_bio: bio,
-                    q_mature_len,
-                    paired_tax_ids,
-                    query_tax_id,
-                    query_is_omp_beta_barrel,
-                },
-            )
-        });
-        let ortholog_ctx = if input.stoichiometry.is_heteromer() {
-            OrthologComplexContext::Heteromer {
-                top_in_paired_species,
-            }
-        } else {
-            OrthologComplexContext::MonomerOrHomomer
-        };
-        (orthologs, ortholog_ctx)
     }
 
     fn resolve_chain_cover_and_annotations<'a>(

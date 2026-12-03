@@ -315,7 +315,7 @@ fn append_blocked_protease_diagnostics(
                     site.label,
                 ),
                 format!(
-                    "Avoid Pro at P1' (position {p1_pos}) immediately downstream of {} by inserting a Gly or Ser spacer (e.g., G/S/GS) between the cleavage motif and the target insert.",
+                    "Proline at P1' (position {p1_pos}) sterically blocks {} cleavage; redesign the junction before the target insert or select an alternative cleavage system compatible with your expression host.",
                     site.label,
                 ),
             ),
@@ -325,7 +325,7 @@ fn append_blocked_protease_diagnostics(
                     site.label,
                 ),
                 format!(
-                    "Avoid Pro or Arg at P1' (position {p1_pos}) immediately downstream of {} by inserting a Gly or Ser spacer (e.g., G/S/GS) between the cleavage motif and the target insert (or switch to TEV/HRV-3C).",
+                    "Arg at P1' (position {p1_pos}) impairs {} cleavage; redesign the cleavage junction or select an alternative protease system.",
                     site.label,
                 ),
             ),
@@ -337,7 +337,7 @@ fn append_blocked_protease_diagnostics(
                         site.label,
                     ),
                     format!(
-                        "Restore canonical P1' Gly (LEVLFQ|GP) at position {p1_pos} or switch to a TEV protease site (ENLYFQ|G or ENLYFQ|S) for efficient cleavage."
+                        "HRV-3C / PreScission requires canonical P1'|P2' Gly-Pro (LEVLFQ|GP) at positions {p1_pos}..={p2_pos}; verify the recognition motif or select an alternative cleavage system."
                     ),
                 )
             }
@@ -347,7 +347,7 @@ fn append_blocked_protease_diagnostics(
                     site.label,
                 ),
                 format!(
-                    "Insert a Gly or Ser spacer (e.g., G/S/GS) after {} at position {p1_pos} to restore clean enzymatic cleavage.",
+                    "P1' residue '{p1_ch}' at position {p1_pos} impairs {} cleavage; redesign the cleavage junction or select an alternative cleavage system.",
                     site.label,
                 ),
             ),
@@ -471,7 +471,7 @@ fn append_neo_nterm_pyroglutamate_diagnostic(
                 "Post-cleavage neo-N-terminus is '{}' (residue {m_start}); spontaneous cyclization to pyroglutamate causes -17/-18 Da mass and charge heterogeneity.",
                 cp.neo_n_terminus
             ),
-            "Insert a Gly-Ser spacer after the protease site or mutate the neo-N-terminal Gln/Glu.",
+            "Verify whether N-terminal pyroglutamate heterogeneity is acceptable for downstream assays (confirm by intact-mass LC-MS), or adjust the cleavage junction / neo-N-terminal residue while preserving protease specificity.",
         ),
         pvault_core::biophysics::CleavageMechanism::None
         | pvault_core::biophysics::CleavageMechanism::EngineeredTagProtease {
@@ -483,7 +483,7 @@ fn append_neo_nterm_pyroglutamate_diagnostic(
                 "Uninitiated N-terminus is '{}' (residue {m_start}); exposed N-terminal Gln spontaneously cyclizes to pyroglutamate (-17 Da mass and charge heterogeneity; consistent with @n_term_pyro_gln).",
                 cp.neo_n_terminus
             ),
-            "Prepend initiator Met1/Met-Gly (or subclone behind a cleavable tag leaving a non-Gln P1' spacer) or mutate N-terminal Gln if charge heterogeneity is undesirable.",
+            "Prepend initiator Met1 or adjust the N-terminal cleavage junction / residue if pyroglutamate charge heterogeneity is undesirable.",
         ),
     };
     out.emit_issue(
@@ -1170,9 +1170,39 @@ fn append_chain_n_degron_diagnostic(
     };
 
     if nd.is_direct_destabilizing_for_host(host) {
-        let (sev, msg) = classify_cleaved_n_degron_risk_severity_and_message(nd, host);
-        let remediation =
-            nd.format_cleaved_neo_nterm_remediation_for_host(cp.n_protease_site.as_deref(), host);
+        let is_engineered_tag_cut = matches!(
+            cp.n_cleavage_mechanism,
+            CleavageMechanism::EngineeredTagProtease { .. }
+        );
+        let (sev, msg, remediation) = if is_engineered_tag_cut {
+            let hl_clause = format_n_degron_half_life_clause(nd, host);
+            let protease_lbl = cp
+                .n_protease_site
+                .as_deref()
+                .unwrap_or("engineered tag protease");
+            let pathway_label = if host.is_ecoli() {
+                "bacterial ClpS/Aat N-end rule proteolysis"
+            } else if host.is_eukaryotic() {
+                "eukaryotic UBR/ATE1 Arg/N-end rule proteolysis"
+            } else {
+                "Varshavsky Arg/N-end rule proteolysis"
+            };
+            (
+                AuditIssueSeverity::Info,
+                format!(
+                    "Engineered tag cleavage ({protease_lbl}) exposes a destabilizing neo-N-terminus ('{}{}') under {pathway_label} ({hl_clause}) if cleaved in vivo; benign for standard in vitro post-purification tag removal.",
+                    nd.first_residue, nd.penultimate_residue,
+                ),
+                format!(
+                    "Benign for standard in vitro post-purification cleavage with purified {protease_lbl} (cytosolic N-end rule machinery is absent in vitro). Only modify the P1' junction if co-expressing the protease in vivo."
+                ),
+            )
+        } else {
+            let (sev, msg) = classify_cleaved_n_degron_risk_severity_and_message(nd, host);
+            let remediation = nd
+                .format_cleaved_neo_nterm_remediation_for_host(cp.n_protease_site.as_deref(), host);
+            (sev, msg, remediation)
+        };
         out.emit_issue(
             AuditIssueDto::for_chain(
                 chain.chain_id,
@@ -2108,11 +2138,6 @@ fn append_zero_tm_intent_diagnostics(
                 out.emit_issue(build_no_tm_in_membrane_intent_issue(chain.chain_id));
             }
         }
-        ConstructCompartmentIntent::Cytosolic
-            if !biology.signal_peptide.is_active() && biology.complexity.is_normal() =>
-        {
-            out.emit_pass_chain(chain.chain_id, AuditPassCode::CytosolicSolubleTopologyPass);
-        }
         ConstructCompartmentIntent::Secreted => {
             out.emit_pass_chain(
                 chain.chain_id,
@@ -2332,8 +2357,9 @@ fn resolve_long_idr_span_and_provenance(
 ) -> Option<(ConstructSpan1, DisorderSpanProvenance)> {
     // Emit `Confirmed3d` (`Warning`) strictly when active `crop.topology_spans` contains a pure
     // `Confirmed3d` span of length `>= 50 aa`, never absorbing adjacent `Fallback1d` residues
-    // (`INV-1`). Otherwise fall back to the longest contiguous mixed-provenance union span `>= 50 aa`
-    // as `Fallback1d` (`Info`).
+    // (`INV-1`). Otherwise fall back to the longest contiguous union span `>= 50 aa`, reporting
+    // `Moderate3dWith1dSignal` when covered by moderate/mixed 3D spans without unobserved 1D
+    // fallback spans, else `Fallback1d` (`Info`).
     let best_confirmed = crop
         .topology_spans
         .iter()
@@ -2349,7 +2375,24 @@ fn resolve_long_idr_span_and_provenance(
     }
     crop.longest_idr_span()
         .filter(|s| s.len_u16() >= 50)
-        .map(|span| (span, DisorderSpanProvenance::Fallback1d))
+        .map(|span| {
+            let has_moderate_3d = crop.topology_spans.iter().any(|sp| {
+                sp.kind == TopologySpanKind::LowComplexityIdr
+                    && sp.provenance == Some(DisorderSpanProvenance::Moderate3dWith1dSignal)
+                    && sp.span.overlaps(span)
+            });
+            let has_unobserved_1d = crop.topology_spans.iter().any(|sp| {
+                sp.kind == TopologySpanKind::LowComplexityIdr
+                    && sp.provenance == Some(DisorderSpanProvenance::Fallback1d)
+                    && sp.span.overlaps(span)
+            });
+            let prov = if has_moderate_3d && !has_unobserved_1d {
+                DisorderSpanProvenance::Moderate3dWith1dSignal
+            } else {
+                DisorderSpanProvenance::Fallback1d
+            };
+            (span, prov)
+        })
 }
 
 fn append_long_disordered_segment_diagnostic(
@@ -2365,6 +2408,17 @@ fn append_long_disordered_segment_diagnostic(
             resolve_long_idr_span_and_provenance(crop).map_or(
                 (crop.longest_idr_span(), DisorderSpanProvenance::Fallback1d),
                 |(sp, prov)| (Some(sp), prov),
+            )
+        },
+    );
+    let span_lbl = idr_span.map_or_else(
+        || format!("{} aa", chain.longest_idr),
+        |s| {
+            format!(
+                "aa {}..={} ({} aa)",
+                s.start_1based(),
+                s.end_1based(),
+                s.len_u16()
             )
         },
     );
@@ -2387,18 +2441,16 @@ fn append_long_disordered_segment_diagnostic(
                 act,
             )
         }
+        DisorderSpanProvenance::Moderate3dWith1dSignal => (
+            AuditIssueSeverity::Info,
+            format!(
+                "Moderate-confidence / mixed 3D region with 1D disorder signal ({span_lbl} >= 50 aa, below the >= 50 aa pure pLDDT < 50 3D-confirmed threshold); inspect per-residue 3D confidence before truncating."
+            ),
+            "Region is covered by a 3D template at moderate confidence (pLDDT 50-70 or fragmented < 50 aa pLDDT < 50 sub-runs); inspect local per-residue 3D confidence, secondary structure, and functional motifs before manually cropping."
+                .to_owned(),
+            None,
+        ),
         DisorderSpanProvenance::Fallback1d => {
-            let span_lbl = idr_span.map_or_else(
-                || format!("{} aa", chain.longest_idr),
-                |s| {
-                    format!(
-                        "aa {}..={} ({} aa)",
-                        s.start_1based(),
-                        s.end_1based(),
-                        s.len_u16()
-                    )
-                },
-            );
             let has_full_3d_coverage = chain
                 .surface_audit
                 .as_ref()
@@ -2911,12 +2963,12 @@ fn emit_chain_ph74_buffer_diagnostic(
         } else {
             String::new()
         };
-        let sev = if !stoichiometry.is_multimer()
+        let (sev, cutoff_label) = if !stoichiometry.is_multimer()
             && pvault_core::biophysics::is_extreme_ph74_isoelectric_crash(buf.active_pi)
         {
-            AuditIssueSeverity::Warning
+            (AuditIssueSeverity::Warning, "<= 0.30")
         } else {
-            AuditIssueSeverity::Info
+            (AuditIssueSeverity::Info, "<= 0.50")
         };
         out.emit_issue(
             AuditIssueDto::for_chain(
@@ -2926,7 +2978,7 @@ fn emit_chain_ph74_buffer_diagnostic(
                 None,
                 AuditIssueCode::IsoelectricCrashPh74,
                 format!(
-                    "Isoelectric precipitation zone at pH 7.40: active pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.2} (|7.40 - pI| <= 0.50 proximity to isoelectric point risks aggregation during IMAC/lysis).",
+                    "Isoelectric precipitation zone at pH 7.40: active pI = {:.2}{cys_note}, net charge Z(pH 7.40) = {:+.2} (|7.40 - pI| {cutoff_label} proximity to isoelectric point risks aggregation during IMAC/lysis).",
                     buf.active_pi, buf.net_charge_ph74
                 ),
             )

@@ -189,22 +189,21 @@ pub enum AuditIssueCode {
     SelenocysteineUgaStopRisk = 63,
     SignalPeptideInCytosolic = 64,
     SolubleCoreCropAvailable = 65,
-    SolubleOrthologRescueAvailable = 66,
-    StabilityFunctionTradeoff = 67,
-    TerminalBoundaryCap = 68,
-    TmAnchorInSecreted = 69,
-    TmInCytosolic = 70,
-    TooShortPeptide = 71,
-    TruncatedGlobularDomain = 72,
-    UltraconservedViolation = 73,
-    UnauditedUnalignedSegment = 74,
-    WhereFilterEmpty = 75,
+    StabilityFunctionTradeoff = 66,
+    TerminalBoundaryCap = 67,
+    TmAnchorInSecreted = 68,
+    TmInCytosolic = 69,
+    TooShortPeptide = 70,
+    TruncatedGlobularDomain = 71,
+    UltraconservedViolation = 72,
+    UnauditedUnalignedSegment = 73,
+    WhereFilterEmpty = 74,
 }
 
 impl AuditIssueCode {
     /// Complete ordered table of every [`AuditIssueCode`] variant aligned 1-to-1 with its
     /// `#[repr(u8)]` discriminant and [`Self::WIRE_NAMES`].
-    pub const ALL: [Self; 76] = [
+    pub const ALL: [Self; 75] = [
         Self::AlignmentGapsStripped,
         Self::AmbiguousResidueDetected,
         Self::AmbiguousResidueSequence,
@@ -271,7 +270,6 @@ impl AuditIssueCode {
         Self::SelenocysteineUgaStopRisk,
         Self::SignalPeptideInCytosolic,
         Self::SolubleCoreCropAvailable,
-        Self::SolubleOrthologRescueAvailable,
         Self::StabilityFunctionTradeoff,
         Self::TerminalBoundaryCap,
         Self::TmAnchorInSecreted,
@@ -284,7 +282,7 @@ impl AuditIssueCode {
     ];
 
     /// Strictly sorted canonical wire JSON `code` strings indexed by `AuditIssueCode as usize`.
-    pub const WIRE_NAMES: [&'static str; 76] = [
+    pub const WIRE_NAMES: [&'static str; 75] = [
         "ALIGNMENT_GAPS_STRIPPED",
         "AMBIGUOUS_RESIDUE_DETECTED",
         "AMBIGUOUS_RESIDUE_SEQUENCE",
@@ -351,7 +349,6 @@ impl AuditIssueCode {
         "SELENOCYSTEINE_UGA_STOP_RISK",
         "SIGNAL_PEPTIDE_IN_CYTOSOLIC",
         "SOLUBLE_CORE_CROP_AVAILABLE",
-        "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE",
         "STABILITY_FUNCTION_TRADEOFF",
         "TERMINAL_BOUNDARY_CAP",
         "TM_ANCHOR_IN_SECRETED",
@@ -408,7 +405,6 @@ impl AuditIssueCode {
             | Self::SecretedNGlycosylation
             | Self::SelenocysteineUgaStopRisk
             | Self::SignalPeptideInCytosolic
-            | Self::SolubleOrthologRescueAvailable
             | Self::StabilityFunctionTradeoff
             | Self::TmAnchorInSecreted
             | Self::TmInCytosolic
@@ -468,32 +464,30 @@ pub enum AuditPassCode {
     ComplexBufferPhPass = 3,
     Cysteine1dCountPass = 4,
     CytosolicExpressionSolubilityPass = 5,
-    CytosolicSolubleTopologyPass = 6,
-    GlobularOrderAndHydropathyPass = 7,
-    InterDomainLinkerPass = 8,
-    NTermHalfLifePass = 9,
-    OmpBetaBarrelTopologyConfirmed = 10,
-    PdbNovelTargetPass = 11,
-    RetainedAffinityTagDetected = 12,
-    SecretedEctodomainTopologyPass = 13,
-    SecretedNglycPass = 14,
-    SignalPeptideDetected = 15,
-    Surface3dAndCysPass = 16,
-    TerminalBoundaryCapPass = 17,
-    TmTopologyConfirmed = 18,
+    GlobularOrderAndHydropathyPass = 6,
+    InterDomainLinkerPass = 7,
+    NTermHalfLifePass = 8,
+    OmpBetaBarrelTopologyConfirmed = 9,
+    PdbNovelTargetPass = 10,
+    RetainedAffinityTagDetected = 11,
+    SecretedEctodomainTopologyPass = 12,
+    SecretedNglycPass = 13,
+    SignalPeptideDetected = 14,
+    Surface3dAndCysPass = 15,
+    TerminalBoundaryCapPass = 16,
+    TmTopologyConfirmed = 17,
 }
 
 impl AuditPassCode {
     /// Complete ordered table of every [`AuditPassCode`] variant aligned 1-to-1 with its
     /// `#[repr(u8)]` discriminant and [`Self::WIRE_NAMES`].
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 18] = [
         Self::BufferSolubilityPh74Pass,
         Self::CladeConservationPass,
         Self::CleavableTagDetected,
         Self::ComplexBufferPhPass,
         Self::Cysteine1dCountPass,
         Self::CytosolicExpressionSolubilityPass,
-        Self::CytosolicSolubleTopologyPass,
         Self::GlobularOrderAndHydropathyPass,
         Self::InterDomainLinkerPass,
         Self::NTermHalfLifePass,
@@ -509,14 +503,13 @@ impl AuditPassCode {
     ];
 
     /// Strictly sorted canonical wire JSON `code` strings indexed by `AuditPassCode as usize`.
-    pub const WIRE_NAMES: [&'static str; 19] = [
+    pub const WIRE_NAMES: [&'static str; 18] = [
         "BUFFER_SOLUBILITY_PH74_PASS",
         "CLADE_CONSERVATION_PASS",
         "CLEAVABLE_TAG_DETECTED",
         "COMPLEX_BUFFER_PH_PASS",
         "CYSTEINE_1D_COUNT_PASS",
         "CYTOSOLIC_EXPRESSION_SOLUBILITY_PASS",
-        "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS",
         "GLOBULAR_ORDER_AND_HYDROPATHY_PASS",
         "INTER_DOMAIN_LINKER_PASS",
         "N_TERM_HALF_LIFE_PASS",

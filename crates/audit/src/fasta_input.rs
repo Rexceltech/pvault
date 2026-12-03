@@ -1140,7 +1140,7 @@ fn validate_and_clean_explicit_dna(
             record.header.as_str(),
             dna_mode,
             "input contains non-IUPAC nucleotide characters (e.g. protein amino-acid letters E/F/I/L/P/Q); refusing implicit protein fallback.",
-            "Use dna_input_mode='off' for protein amino-acid sequences, or supply a valid IUPAC DNA/RNA coding sequence (A/C/G/T/U).",
+            "Set translate_dna=false for protein amino-acid sequences, or supply a valid IUPAC DNA/RNA coding sequence (A/C/G/T/U).",
             findings,
         );
         return None;
@@ -1151,7 +1151,7 @@ fn validate_and_clean_explicit_dna(
             record.header.as_str(),
             dna_mode,
             "input contains fewer than 3 canonical DNA/RNA bases (A/C/G/T/U).",
-            "Supply at least one valid DNA/RNA coding triplet (>= 3 canonical A/C/G/T/U bases) or switch dna_input_mode to 'off'.",
+            "Supply at least one valid DNA/RNA coding triplet (>= 3 canonical A/C/G/T/U bases) or set translate_dna=false.",
             findings,
         );
         return None;
@@ -1167,7 +1167,7 @@ fn validate_and_clean_explicit_dna(
                     "low-entropy repetitive nucleotide sequence ({} bp, H = {entropy:.2} <= 1.00 bits) is non-coding and cannot be audited as a protein construct.",
                     cleaned.len()
                 ),
-                "Supply a real coding DNA sequence (CDS) with >= 3 distinct bases (H > 1.00 bits) or switch dna_input_mode to 'off'.",
+                "Supply a real coding DNA sequence (CDS) with >= 3 distinct bases (H > 1.00 bits) or set translate_dna=false.",
                 findings,
             );
             return None;
@@ -1224,7 +1224,7 @@ fn try_translate_raw_record_as_dna(
                     record.header.as_str(),
                     dna_mode,
                     "no valid start-initiated open reading frame (ORF) was found across all 6 reading frames.",
-                    "Supply a DNA sequence containing a valid start codon (ATG, or GTG/TTG under Bacterial11), or use dna_input_mode='frame1' for a headless CDS fragment.",
+                    "Supply a DNA sequence containing a valid start codon (ATG, or GTG/TTG under Bacterial11), or submit the pre-translated protein sequence for a headless CDS fragment.",
                     findings,
                 );
                 return DnaIntakeOutcome::RejectedFailClosed;
@@ -1744,7 +1744,7 @@ pub(crate) fn invalid_sequence_input_reason_and_remediation(
         ),
         (RawInputRejectionKind::PastedAccession, RawInputAlphabet::Nucleotide) => (
             "looks like a database accession identifier rather than a DNA/RNA nucleotide sequence",
-            "Resolve database accessions to their DNA/RNA coding sequence (or set dna_input_mode='off' and submit the protein amino acid sequence, or supply the accession as `parent` alongside `mutations` or `scan_mutagenesis_span`).",
+            "Resolve database accessions to their DNA/RNA coding sequence (or set translate_dna=false and submit the protein amino acid sequence, or supply the accession as `parent` alongside `mutations` or `scan_mutagenesis_span`).",
         ),
         (RawInputRejectionKind::NonSequenceProse, RawInputAlphabet::Protein) => (
             "appears to be non-sequence prose or invalid markup rather than an amino acid sequence",
@@ -1752,7 +1752,7 @@ pub(crate) fn invalid_sequence_input_reason_and_remediation(
         ),
         (RawInputRejectionKind::NonSequenceProse, RawInputAlphabet::Nucleotide) => (
             "appears to be non-sequence prose or invalid markup rather than a DNA/RNA nucleotide sequence",
-            "Submit one or more valid IUPAC DNA/RNA nucleotide sequences in FASTA (>header\\nSEQUENCE) or raw A/C/G/T/U format when dna_input_mode is enabled (or set dna_input_mode='off' for protein sequences).",
+            "Submit one or more valid IUPAC DNA/RNA nucleotide sequences in FASTA (>header\\nSEQUENCE) or raw A/C/G/T/U format when translate_dna=true (or set translate_dna=false for protein sequences).",
         ),
         (RawInputRejectionKind::ThreeLetterAminoAcidCode, RawInputAlphabet::Protein) => (
             "appears to use 3-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly) rather than 1-letter amino acid notation",
@@ -1760,7 +1760,7 @@ pub(crate) fn invalid_sequence_input_reason_and_remediation(
         ),
         (RawInputRejectionKind::ThreeLetterAminoAcidCode, RawInputAlphabet::Nucleotide) => (
             "appears to use 3-letter IUPAC amino acid codes (e.g., Met-Ser-His-Gly) rather than a DNA/RNA nucleotide sequence",
-            "Submit a valid IUPAC DNA/RNA coding sequence (A/C/G/T/U) when dna_input_mode is enabled, or convert 3-letter amino acid codes to 1-letter IUPAC amino acids with dna_input_mode='off'.",
+            "Submit a valid IUPAC DNA/RNA coding sequence (A/C/G/T/U) when translate_dna=true, or convert 3-letter amino acid codes to 1-letter IUPAC amino acids with translate_dna=false.",
         ),
     }
 }
@@ -2029,8 +2029,163 @@ pub(crate) fn sort_issues_slice(issues: &mut [AuditIssueDto]) {
     });
 }
 
+/// Canonical `Summary`-invariant predicate determining whether a chain received real homology
+/// conservation/fitness OR 3D structural verification coverage (`INV-TRUST-UNVERIFIED-5`).
+///
+/// A weak partial `UniRef30` hit where evolutionary conservation, fitness, AND 3D structure were
+/// ALL skipped returns `false`, forcing `ConstructPreFlightStatus::Unverified` (never
+/// `NoIssuesFound`) across `Full`, `Standard`, and `Summary` detail levels.
+#[must_use]
+pub(crate) fn report_chain_has_verification_coverage(
+    report: &ConstructAuditReportDto,
+    chain_id: u32,
+) -> bool {
+    use crate::diagnostics::{AuditPassCode, AuditSkippedCode};
+    let Some(resolved) = report.resolve_chain(chain_id) else {
+        return false;
+    };
+    let has_3d = resolved.surface_audit.is_some()
+        || resolved.primary_template.is_some()
+        || report
+            .checks
+            .chain_passed_has(resolved.chain_id, AuditPassCode::Surface3dAndCysPass);
+    if has_3d {
+        return true;
+    }
+    if resolved.matched_accession.is_none() {
+        return false;
+    }
+    let conservation_ran = !report.checks.chain_skipped_has(
+        resolved.chain_id,
+        AuditSkippedCode::CladeConservationSkipped,
+    );
+    let fitness_ran = !report
+        .checks
+        .chain_skipped_has(resolved.chain_id, AuditSkippedCode::EpistasisFitnessSkipped);
+    conservation_ran || fitness_ran
+}
+
+/// Returns `true` for 1D heuristic pass codes that must be suppressed on unverified chains so
+/// unverified sequences (`MWCHYNFQPK × 14`) never inflate `pass_count` (`INV-TRUST-UNVERIFIED-5`).
+#[inline]
+const fn is_vacuous_unverified_pass(code: crate::diagnostics::AuditPassCode) -> bool {
+    use crate::diagnostics::AuditPassCode;
+    matches!(
+        code,
+        AuditPassCode::BufferSolubilityPh74Pass
+            | AuditPassCode::CytosolicExpressionSolubilityPass
+            | AuditPassCode::GlobularOrderAndHydropathyPass
+            | AuditPassCode::TerminalBoundaryCapPass
+            | AuditPassCode::Cysteine1dCountPass
+    )
+}
+
+fn rollup_uniform_n_degron_skipped(report: &mut ConstructAuditReportDto) {
+    use crate::diagnostics::AuditSkippedCode;
+    if report
+        .checks
+        .skipped
+        .iter()
+        .any(|s| s.chain_id.is_none() && s.code == AuditSkippedCode::NDegronSkipped)
+    {
+        return;
+    }
+    let unique_valid_ids: Vec<u32> = report
+        .chains
+        .iter()
+        .filter(|ch| {
+            ch.identical_to_chain_id.is_none()
+                && !report.issues.iter().any(|i| {
+                    i.chain_id == Some(ch.chain_id)
+                        && i.severity == AuditIssueSeverity::Error
+                        && i.category == ConstructDiagnosticCategory::InputValidation
+                })
+        })
+        .map(|ch| ch.chain_id)
+        .collect();
+    if unique_valid_ids.len() < 2 {
+        return;
+    }
+    let mut uniform_reason: Option<String> = None;
+    for &cid in &unique_valid_ids {
+        let Some(entry) = report
+            .checks
+            .skipped
+            .iter()
+            .find(|s| s.chain_id == Some(cid) && s.code == AuditSkippedCode::NDegronSkipped)
+        else {
+            return;
+        };
+        match &uniform_reason {
+            None => uniform_reason = Some(entry.reason.clone()),
+            Some(prev) if prev == &entry.reason => {}
+            Some(_) => return,
+        }
+    }
+    let Some(reason) = uniform_reason else {
+        return;
+    };
+    report.checks.skipped.retain(|s| {
+        !(s.code == AuditSkippedCode::NDegronSkipped
+            && s.chain_id
+                .is_some_and(|cid| unique_valid_ids.contains(&cid)))
+    });
+    let body = if let Some(first) = reason.chars().next() {
+        let mut s = String::with_capacity(reason.len());
+        for lc in first.to_lowercase() {
+            s.push(lc);
+        }
+        s.push_str(&reason[first.len_utf8()..]);
+        s
+    } else {
+        reason
+    };
+    report.checks.skipped.push(crate::dto::SkippedCheckDto {
+        chain_id: None,
+        code: AuditSkippedCode::NDegronSkipped,
+        reason: format!("All {} unique chains: {body}", unique_valid_ids.len()),
+    });
+}
+
+fn strip_unverified_vacuous_passes(report: &mut ConstructAuditReportDto, verified_flags: &[bool]) {
+    let unverified_chain_ids: Vec<u32> = report
+        .chains
+        .iter()
+        .zip(verified_flags.iter().copied())
+        .filter_map(|(ch, is_v)| (!is_v).then_some(ch.chain_id))
+        .collect();
+    if unverified_chain_ids.is_empty() {
+        return;
+    }
+    for entry in &mut report.checks.chain_passed {
+        if unverified_chain_ids.contains(&entry.chain_id) {
+            entry.codes.retain(|&c| !is_vacuous_unverified_pass(c));
+        }
+    }
+    if let Some(ref mut pc) = report.post_crop {
+        for entry in &mut pc.checks.chain_passed {
+            if unverified_chain_ids.contains(&entry.chain_id) {
+                entry.codes.retain(|&c| !is_vacuous_unverified_pass(c));
+            }
+        }
+    }
+    report
+        .checks
+        .passed
+        .retain(|&c| c != crate::diagnostics::AuditPassCode::PdbNovelTargetPass);
+}
+
 pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut ConstructAuditReportDto) {
     sort_issues_slice(&mut report.issues);
+    rollup_uniform_n_degron_skipped(report);
+
+    let verified_flags: Vec<bool> = report
+        .chains
+        .iter()
+        .map(|ch| report_chain_has_verification_coverage(report, ch.chain_id))
+        .collect();
+    strip_unverified_vacuous_passes(report, &verified_flags);
+
     report.checks.passed.sort_unstable();
     report.checks.passed.dedup();
     for entry in &mut report.checks.chain_passed {
@@ -2087,16 +2242,6 @@ pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut Construct
     report.pass_count = report.checks.pass_count();
     report.skipped_count = report.checks.skipped.len();
 
-    let verified_flags: Vec<bool> = report
-        .chains
-        .iter()
-        .map(|ch| {
-            report
-                .resolve_chain(ch.chain_id)
-                .unwrap_or(ch)
-                .has_verification_coverage()
-        })
-        .collect();
     for (chain, is_verified) in report.chains.iter_mut().zip(verified_flags) {
         let (own_err, own_warn) = chain_own_issue_counts(&report.issues, chain.chain_id);
         let (rep_err, rep_warn) = chain.identical_to_chain_id.map_or((0, 0), |rep_id| {
@@ -2122,6 +2267,7 @@ pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut Construct
 
 fn project_chain_for_detail(
     chain: &mut ChainViabilityDto,
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
     detail: AuditDetailLevel,
     effective_include_curves: bool,
     effective_host: pvault_core::biophysics::EffectiveExpressionHost,
@@ -2135,6 +2281,24 @@ fn project_chain_for_detail(
     if chain.identical_to_chain_id.is_some() {
         *chain = chain.to_homomer_stub();
         return;
+    }
+
+    if intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic {
+        chain.putative_nglyc_positions.clear();
+    }
+    if chain
+        .boundary_cap_audit
+        .as_ref()
+        .is_some_and(pvault_core::biophysics::TerminalBoundaryCapAuditDto::is_noop)
+    {
+        chain.boundary_cap_audit = None;
+    }
+    if chain
+        .soluble_core_crop
+        .as_ref()
+        .is_some_and(pvault_core::biophysics::SolubleCoreCropDto::is_wire_noop)
+    {
+        chain.soluble_core_crop = None;
     }
 
     if !effective_include_curves {
@@ -2151,27 +2315,9 @@ fn project_chain_for_detail(
         AuditDetailLevel::Standard => {
             for v in &mut chain.recommended_variants {
                 v.sequence = None;
-                v.fasta_snippet = None;
-            }
-            for o in &mut chain.backup_orthologs {
-                o.sequence = None;
             }
             if let Some(ref mut cp) = chain.cleavage_profile {
                 cp.compact_stable_n_degron_for_host(effective_host);
-            }
-            if chain.boundary_cap_audit.as_ref().is_some_and(|cap| {
-                !cap.cuts_structured_element
-                    && !cap.hydrophobic_overhang
-                    && cap.snapped_span.is_none()
-            }) {
-                chain.boundary_cap_audit = None;
-            }
-            if chain
-                .soluble_core_crop
-                .as_ref()
-                .is_some_and(pvault_core::biophysics::SolubleCoreCropDto::is_wire_noop)
-            {
-                chain.soluble_core_crop = None;
             }
         }
         AuditDetailLevel::Summary => {
@@ -2180,7 +2326,6 @@ fn project_chain_for_detail(
                 .as_ref()
                 .and_then(|s| s.template_accession.clone())
                 .or_else(|| chain.primary_template.take());
-            chain.backup_orthologs.clear();
             chain.cleavage_profile = None;
             chain.exact_mass = None;
             chain.buffer_audit = None;
@@ -2213,8 +2358,15 @@ pub(super) fn finalize_normalized_report(
     recompute_normalized_report_counts_and_sort(report);
     let effective_include_curves = detail != AuditDetailLevel::Summary && include_curves;
     let effective_host = report.host.resolve_effective(report.intent);
+    let intent = report.intent;
     for chain in &mut report.chains {
-        project_chain_for_detail(chain, detail, effective_include_curves, effective_host);
+        project_chain_for_detail(
+            chain,
+            intent,
+            detail,
+            effective_include_curves,
+            effective_host,
+        );
     }
     if detail == AuditDetailLevel::Summary
         && let Some(ref mut dna_report) = report.dna

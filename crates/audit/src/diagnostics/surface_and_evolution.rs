@@ -883,21 +883,37 @@ fn append_extreme_hydrophobic_patch_3d_diagnostic(
             "Review the {} proposed 3D PROSS / SolubleMPNN surface-solubilizing mutation(s) to break up the exposed hydrophobic aggregation patch.",
             props.len()
         ),
-        _ => "Re-run with include_rescue=true to generate 3D PROSS / SolubleMPNN surface-solubilizing mutations targeting exposed hydrophobic patch residues (Chennamsetty et al., 2009)."
+        _ => "Inspect exposed hydrophobic patch residues on the 3D surface and consider targeted hydrophilic surface substitutions, oligomeric partner co-expression, or solubilizing buffer additives (Chennamsetty et al., 2009)."
             .to_owned(),
+    };
+    let (span, msg) = match slice.slice_kind {
+        super::SliceKind::CroppedCore { crop_span, .. } => (
+            Some(crop_span),
+            format!(
+                "Cropped core ({}..={}) retains an extreme 3D solvent-exposed hydrophobic surface patch on the soluble globular fold (max SAP-8Å = {:.2} >= {:.2}; Chennamsetty et al., 2009 / Lauer et al., 2012 aggregation risk).",
+                crop_span.start_1based(),
+                crop_span.end_1based(),
+                surf.max_sap_8a,
+                pvault_3d::EXTREME_SAP_8A_WARNING_THRESHOLD,
+            ),
+        ),
+        super::SliceKind::FullConstruct => (
+            None,
+            format!(
+                "Extreme 3D solvent-exposed hydrophobic surface patch detected on soluble globular fold (max SAP-8Å = {:.2} >= {:.2}; Chennamsetty et al., 2009 / Lauer et al., 2012 aggregation risk).",
+                surf.max_sap_8a,
+                pvault_3d::EXTREME_SAP_8A_WARNING_THRESHOLD,
+            ),
+        ),
     };
     out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Warning,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            None,
+            span,
             AuditIssueCode::HydrophobicSurfacePatch3d,
-            format!(
-                "Extreme 3D solvent-exposed hydrophobic surface patch detected on soluble globular fold (max SAP-8Å = {:.2} >= {:.2}; Chennamsetty et al., 2009 / Lauer et al., 2012 aggregation risk).",
-                surf.max_sap_8a,
-                pvault_3d::EXTREME_SAP_8A_WARNING_THRESHOLD,
-            ),
+            msg,
         )
         .with_remediation(remediation),
     );
@@ -1044,12 +1060,6 @@ pub(crate) fn format_top_violation_detail(
     } else {
         lead
     }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum OrthologComplexContext {
-    MonomerOrHomomer,
-    Heteromer { top_in_paired_species: bool },
 }
 
 fn cmp_violation_priority(
@@ -1498,7 +1508,6 @@ pub(super) fn append_chain_evolutionary_diagnostics(
         append_chain_fitness_track(slice, out);
     }
     append_rescue_track_diagnostics(slice, out);
-    append_backup_ortholog_diagnostic(slice, out);
 }
 
 fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
@@ -2046,10 +2055,9 @@ pub(crate) fn format_pross_skip_message(
         "; retry against a deeper homologous vault (e.g. 'uniref30_2601')"
     };
     match pross_outcome {
-        RescueTrackOutcome::NotRequested => Some(
-            "Mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true)."
-                .to_owned(),
-        ),
+        RescueTrackOutcome::NotRequested => {
+            Some("Mutagenic 3D PROSS/SERp rescue variants not requested.".to_owned())
+        }
         RescueTrackOutcome::Skipped(ProssRescueAbstention::NoLinked3d) => Some(
             "No linked .p3d 3D structure resolved for this chain; 3D PROSS surface solubilization and SERp patch rescue skipped."
                 .to_owned(),
@@ -2162,140 +2170,6 @@ fn append_rescue_track_diagnostics(slice: &AuditedSlice<'_>, out: &mut Diagnosti
     }
 }
 
-/// Single-source-of-truth policy gate for emitting `SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE`
-/// (`INV-6`, `INV-AUDIT-STAGE-SSOT-4`, `INV-AUDIT-ADT-TRUST-7`, `INV-AUDIT-ORTHOLOG-RESCUE-GATE-7`):
-/// excludes antibody Ig-V chains, OMP β-barrels, 100%-disordered IDPs (`AllDisordered3d`), and
-/// uncroppable integral multi-pass membrane proteins (`Cytosolic` + `MultiPassTm`) uniformly;
-/// emits the rescue issue ONLY when `include_rescue` is active on an eligible fold or the
-/// construct exhibits an active solubility, croppable single-pass TM, 3D extreme hydrophobic
-/// patch (`HYDROPHOBIC_SURFACE_PATCH_3D`), or eligible unmodeled GRAVY defect.
-pub(crate) fn chain_warrants_ortholog_rescue(
-    chain: &ChainViabilityDto,
-    policy: AuditPolicyContext,
-    biology: ChainBiologyClass,
-    structural_regime: crate::chain_eval::Structural3dRegime,
-    one_d_ctx: super::OneDDiagnosticsContext,
-) -> bool {
-    if biology.ig_class.is_antibody_ig_v()
-        || biology.topology.is_outer_membrane_beta_barrel()
-        || matches!(
-            structural_regime,
-            crate::chain_eval::Structural3dRegime::AllDisordered3d
-        )
-        || (policy.intent == ConstructCompartmentIntent::Cytosolic
-            && biology.topology.is_multi_pass_tm())
-    {
-        return false;
-    }
-    if policy.include_rescue {
-        return true;
-    }
-    let intent = policy.intent;
-    if intent != ConstructCompartmentIntent::Membrane && chain.tm_helices > 0 {
-        return true;
-    }
-    if intent == ConstructCompartmentIntent::Cytosolic
-        && policy.effective_host.is_ecoli()
-        && chain.protein_sol_score.is_some_and(|s| {
-            s.is_finite() && s < pvault_core::biophysics::PROTEIN_SOL_LOW_THRESHOLD
-        })
-    {
-        return true;
-    }
-    if evaluate_hydrophobic_surface_3d_outcome(chain, policy, biology, structural_regime)
-        == super::HydrophobicSurface3dOutcome::Warning
-    {
-        return true;
-    }
-    super::one_d_and_topology::is_positive_gravy_hydrophobic_active(chain, policy, one_d_ctx)
-        .is_some()
-}
-
-fn append_backup_ortholog_diagnostic(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
-    let chain = slice.chain;
-    let biology = slice.biology;
-    let ortholog_ctx = slice.ortholog_ctx;
-    if biology.ig_class.is_antibody_ig_v() || biology.topology.is_outer_membrane_beta_barrel() {
-        return;
-    }
-    let Some(top_orth) = chain.backup_orthologs.first() else {
-        return;
-    };
-    if !chain_warrants_ortholog_rescue(
-        chain,
-        slice.policy,
-        biology,
-        slice.structural_regime,
-        slice.one_d_ctx,
-    ) {
-        return;
-    }
-    let id_clause = top_orth
-        .pct_id_to_query
-        .map_or_else(String::new, |qid| format!(", {qid}% query id"));
-    let count = chain.backup_orthologs.len();
-    let (message, remediation) = match ortholog_ctx {
-        OrthologComplexContext::MonomerOrHomomer => (
-            format!(
-                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys).",
-                top_orth.accession,
-                top_orth.taxon_label,
-                top_orth.seq_len,
-                top_orth.gravy,
-                top_orth.cys_count,
-            ),
-            format!(
-                "Swap construct to soluble ortholog {} if wild-type expression fails.",
-                top_orth.accession
-            ),
-        ),
-        OrthologComplexContext::Heteromer {
-            top_in_paired_species: true,
-        } => (
-            format!(
-                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], co-evolving paired-species taxon, {} aa{id_clause}, GRAVY {:+.2}, {} Cys); verify heteromer interface compatibility before single-subunit swap.",
-                top_orth.accession,
-                top_orth.taxon_label,
-                top_orth.seq_len,
-                top_orth.gravy,
-                top_orth.cys_count,
-            ),
-            format!(
-                "Ortholog {} shares a co-evolving paired-species taxon with this complex, but swapping a single heteromer subunit can still disrupt binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
-                top_orth.accession
-            ),
-        ),
-        OrthologComplexContext::Heteromer {
-            top_in_paired_species: false,
-        } => (
-            format!(
-                "{count} soluble 0-TM backup ortholog(s) available in cluster (top: {} [{}], {} aa{id_clause}, GRAVY {:+.2}, {} Cys); heteromer subunit swap carries interface-compatibility risk.",
-                top_orth.accession,
-                top_orth.taxon_label,
-                top_orth.seq_len,
-                top_orth.gravy,
-                top_orth.cys_count,
-            ),
-            format!(
-                "Exercise heteromer interface caution before swapping a single subunit to {}: cross-species substitution can disrupt heteromer binding interfaces unless partner subunits are co-swapped or conserved interface residues are verified.",
-                top_orth.accession
-            ),
-        ),
-    };
-    out.emit_issue(
-        AuditIssueDto::for_chain(
-            chain.chain_id,
-            AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            None,
-            AuditIssueCode::SolubleOrthologRescueAvailable,
-            message,
-        )
-        .with_remediation(remediation)
-        .with_typed_action(DiagnosticAction::SwapOrtholog(top_orth.accession.clone())),
-    );
-}
-
 /// Emits single-pass complex-scoped (`chain_id: None`) opt-out `Skipped` diagnostics on
 /// multi-chain reports (`>= 2` non-duplicate chains, zero short-circuited chains) corresponding
 /// to the per-chain skips suppressed via [`ComplexOptOutCollapseMask`] (`INV-W1C-7`,
@@ -2310,7 +2184,7 @@ pub(crate) fn emit_complex_opt_out_skipped_diagnostics(
         sink.emit_skipped_complex(
             AuditSkippedCode::ProssRescueSkipped,
             format!(
-                "All {non_dup_count} unique chains: mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true)."
+                "All {non_dup_count} unique chains: mutagenic 3D PROSS/SERp rescue variants not requested."
             ),
         );
     }

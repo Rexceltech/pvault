@@ -89,12 +89,14 @@ impl SolubleCoreCropDto {
             crate::prosite::scan_excised_terminal_functional_motifs(slice, rec_span)
                 .into_iter()
                 .filter(|hit| {
-                    !self.topology_spans.iter().any(|sp| {
-                        matches!(
-                            sp.kind,
-                            TopologySpanKind::SignalPeptide | TopologySpanKind::TransmembraneHelix
-                        ) && hit.span.overlaps(sp.span)
-                    })
+                    hit.motif_id != crate::prosite::ExcisedFunctionalMotifId::NesCrm1
+                        && !self.topology_spans.iter().any(|sp| {
+                            matches!(
+                                sp.kind,
+                                TopologySpanKind::SignalPeptide
+                                    | TopologySpanKind::TransmembraneHelix
+                            ) && hit.span.overlaps(sp.span)
+                        })
                 })
                 .map(|hit| RemovedFunctionalMotifDto {
                     motif_id: hit.motif_id.as_str().to_owned(),

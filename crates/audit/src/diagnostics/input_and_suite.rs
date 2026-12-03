@@ -503,7 +503,7 @@ fn format_nucleotide_like_issue(finding: &InputValidationFinding) -> AuditIssueD
             ),
         )
         .with_remediation(
-            "Enable translate_dna=true (or dna_input_mode='longest_orf' / 'frame1') to translate coding DNA automatically, or submit the translated protein amino-acid sequence.",
+            "Enable translate_dna=true to translate coding DNA automatically, or submit the translated protein amino-acid sequence.",
         ),
         InputValidationFinding::CpGMicrosatelliteRepeat {
             chain_id,

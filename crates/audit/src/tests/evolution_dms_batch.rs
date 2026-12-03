@@ -35,7 +35,7 @@ use crate::crop_3d::{
 use crate::diagnostics::multimer::format_homolog_complex_coverage_range_note;
 use crate::diagnostics::surface_and_evolution::{
     DisulfideCytosolicActionPolicy, append_stability_function_tradeoff_diagnostic,
-    chain_warrants_ortholog_rescue, format_pross_skip_message, format_top_violation_detail,
+    format_pross_skip_message, format_top_violation_detail,
 };
 use crate::diagnostics::{
     CheckEmission, ComplexOptOutCollapseMask, DiagnosticSink,
@@ -49,9 +49,6 @@ use crate::dto::{
     AuditIssueSeverity, AuditPolicyContext, AuditTargetKind, ConstructColumnViolationDto,
     ConstructDefectKind, DomainAttributionDto, EpistasisResolutionInput, PdbSubunitMappingDto,
     ResolvedParentChain, ResolvedParentSource, SharedPdbAssemblyDto,
-};
-use crate::linkers_orthologs::{
-    BackupOrthologCandidate, compare_backup_ortholog_candidates, is_non_improving_backup_ortholog,
 };
 use crate::projection::AtomConstructProjection;
 use crate::rescue::{
@@ -71,8 +68,8 @@ use pvault_3d::{
     ProssRescueSource, SerpPatchDto,
 };
 use pvault_core::biophysics::{
-    AaComposition, BayesianDecisionTier, BiophysicsSummaryDto, BufferZoneVerdict,
-    BuiltInFusionTagHit, BuiltInFusionTagKind, CleavageEvalOptions, ConstructCompartmentIntent,
+    AaComposition, BayesianDecisionTier, BufferZoneVerdict, BuiltInFusionTagHit,
+    BuiltInFusionTagKind, CleavageEvalOptions, ConstructCompartmentIntent,
     ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
     EvidenceTrail, ExpressionHost, FusionTagTerminus, IsoelectricBufferAuditDto,
     MembraneNTermTopology, NTermSpVsTm1Posterior, ProtectedCoreAnchor,
@@ -616,56 +613,7 @@ fn omp_pross_copy_and_disulfide_policy() {
 }
 
 #[test]
-fn omp_ortholog_gate_and_complex_cov_range() {
-    let omp_bio = test_bio_class(ChainTopologyClass::OuterMembraneBetaBarrel);
-    let sol_bio = test_bio_class(ChainTopologyClass::Globular);
-    let cyto_policy = AuditPolicyContext::new(
-        ConstructCompartmentIntent::Cytosolic,
-        ExpressionHost::Auto,
-        false,
-        false,
-    );
-    let mem_policy = AuditPolicyContext::new(
-        ConstructCompartmentIntent::Membrane,
-        ExpressionHost::Auto,
-        false,
-        false,
-    );
-    let mut healthy_sol = crate::diagnostics::test_stub_chain(1, "GFP", 238);
-    healthy_sol.cys_count = 2;
-    healthy_sol.gravy = Some(-0.45);
-    healthy_sol.protein_sol_score = Some(0.62);
-    assert!(!chain_warrants_ortholog_rescue(
-        &healthy_sol,
-        cyto_policy,
-        sol_bio,
-        crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
-        crate::diagnostics::OneDDiagnosticsContext::default(),
-    ));
-
-    let mut healthy_omp = crate::diagnostics::test_stub_chain(2, "OmpF", 362);
-    healthy_omp.gravy = Some(-0.20);
-    healthy_omp.surface_audit = Some(ChainSurfaceAuditDto {
-        max_sap_8a: 1.80,
-        ..default_surface_audit()
-    });
-    assert!(!chain_warrants_ortholog_rescue(
-        &healthy_omp,
-        mem_policy,
-        omp_bio,
-        crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
-        crate::diagnostics::OneDDiagnosticsContext::default(),
-    ));
-
-    healthy_sol.protein_sol_score = Some(0.30);
-    assert!(chain_warrants_ortholog_rescue(
-        &healthy_sol,
-        cyto_policy,
-        sol_bio,
-        crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
-        crate::diagnostics::OneDDiagnosticsContext::default(),
-    ));
-
+fn complex_cov_range_formatting() {
     let asm = SharedPdbAssemblyDto {
         pdb_id: "1FIN".to_owned(),
         subunit_mappings: vec![
@@ -695,268 +643,6 @@ fn omp_ortholog_gate_and_complex_cov_range() {
         format_homolog_complex_coverage_range_note(note, Some(&asm))
             .contains("60..100% query coverage")
     );
-}
-
-// =============================================================================
-// Ortholog Ranking, Strain Normalization & 4-Layer Crop Stop-Reason Transparency
-// =============================================================================
-
-fn bio_stub(tm_helices: u8, cys_count: u16, gravy: f32) -> BiophysicsSummaryDto {
-    BiophysicsSummaryDto {
-        tm_helices,
-        cys_count,
-        gravy,
-        ..BiophysicsSummaryDto::default()
-    }
-}
-
-fn cand_stub(
-    raw_sid: u32,
-    pct_id_to_query: Option<u8>,
-    pct_id_to_centroid: u8,
-    in_paired_species: bool,
-    len_diff: u32,
-    bio: BiophysicsSummaryDto,
-) -> BackupOrthologCandidate {
-    BackupOrthologCandidate {
-        sid: SeqId::new(raw_sid).expect("valid sid"),
-        pct_id_to_centroid,
-        pct_id_to_query,
-        in_paired_species,
-        len_diff,
-        bio,
-        sequence: String::new(),
-    }
-}
-
-#[test]
-fn strict_backup_ortholog_improvement_filter_and_query_centric_ranking() {
-    let sol_wt = bio_stub(0, 0, -0.37);
-    let cys_wt = bio_stub(0, 2, -0.50);
-    let tm_wt = bio_stub(1, 2, 0.20);
-    for (wt, cand, expect_reject) in [
-        (&sol_wt, bio_stub(0, 0, -0.27), true),
-        (&sol_wt, bio_stub(0, 0, -0.24), true),
-        (&sol_wt, bio_stub(0, 0, -0.20), true),
-        (&sol_wt, bio_stub(0, 0, -0.41), true),
-        (&sol_wt, bio_stub(0, 0, -0.42), false),
-        (&cys_wt, bio_stub(0, 1, -0.46), false),
-        (&cys_wt, bio_stub(0, 0, -0.44), true),
-        (&cys_wt, bio_stub(0, 3, -0.95), true),
-        (&tm_wt, bio_stub(0, 2, 0.15), false),
-        (&tm_wt, bio_stub(0, 2, 0.16), true),
-        (&tm_wt, bio_stub(1, 0, -0.50), true),
-        (&sol_wt, bio_stub(0, 0, f32::NAN), true),
-    ] {
-        assert_eq!(is_non_improving_backup_ortholog(wt, &cand), expect_reject);
-    }
-    assert!(is_non_improving_backup_ortholog(
-        &bio_stub(0, 2, f32::INFINITY),
-        &bio_stub(0, 0, -0.50)
-    ));
-
-    let pairs = [
-        (
-            -0.60,
-            cand_stub(1, Some(82), 68, false, 2, bio_stub(0, 0, -0.70)),
-            cand_stub(2, Some(88), 100, false, 0, bio_stub(0, 2, -0.65)),
-        ),
-        (
-            -0.37,
-            cand_stub(3, Some(86), 74, false, 0, bio_stub(0, 1, -0.37)),
-            cand_stub(4, Some(91), 98, false, 0, bio_stub(0, 3, -0.35)),
-        ),
-        (
-            -0.36,
-            cand_stub(5, Some(95), 70, false, 0, bio_stub(0, 0, -0.41)),
-            cand_stub(6, Some(60), 99, false, 0, bio_stub(0, 0, -0.44)),
-        ),
-        (
-            -0.36,
-            cand_stub(5, Some(95), 70, false, 0, bio_stub(0, 0, -0.41)),
-            cand_stub(7, Some(31), 50, false, 0, bio_stub(0, 0, -0.75)),
-        ),
-        (
-            -0.36,
-            cand_stub(8, Some(78), 70, true, 1, bio_stub(0, 1, -0.42)),
-            cand_stub(9, Some(95), 100, false, 0, bio_stub(0, 0, -0.75)),
-        ),
-    ];
-    for (gravy, better, worse) in &pairs {
-        assert!(compare_backup_ortholog_candidates(*gravy, better, worse).is_lt());
-    }
-}
-
-#[test]
-fn vault_ortholog_pipeline_rejects_non_improving_wt_scores_indel_query_id_and_suppresses_empty_diag()
- {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let wt_soluble = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
-    let worse_cand = "MKTAYIAKQRQISFVKSHFSRQLEERLGLILVLAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
-    let mut sto_empty = String::new();
-    append_tax_cluster(
-        &mut sto_empty,
-        "SolFam",
-        &[
-            ("SOL_CENT", "Centroid", 562, worse_cand),
-            ("SOL_WT", "WildType", 562, wt_soluble),
-        ],
-    );
-    let svc_empty = VaultService::new(open_full_length_vault(
-        tmp.path(),
-        "empty_orth",
-        &sto_empty,
-        None,
-    ));
-    let rep_empty = audit_fasta(&svc_empty, &format!(">WT\n{wt_soluble}\n"));
-    assert!(rep_empty.chains[0].backup_orthologs.is_empty());
-    assert_no_code_str(
-        &rep_empty.all_diagnostics(),
-        "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE",
-        "empty orth",
-    );
-
-    let wt_cys = "MKTAYICKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKCLPDGQFEVVHS";
-    let cent_worse = "MKTAYICKQRQISFVKSHFSRQLEERLGLILVLAPILSRVGDGTQDNLSGAEEAVQVKVKCLPDGQFEVVHS";
-    let indel_better = format!("mg{}", wt_cys.replace('C', "S"));
-    let cent_padded = format!("..{cent_worse}");
-    let mut sto_indel = String::new();
-    append_tax_cluster(
-        &mut sto_indel,
-        "IndelFam",
-        &[
-            ("CENT_WORSE", "Centroid", 562, &cent_padded),
-            ("ORTH_INDEL", "IndelOrth", 99287, &indel_better),
-        ],
-    );
-    let svc_indel = VaultService::new(open_full_length_vault(
-        tmp.path(),
-        "indel_orth",
-        &sto_indel,
-        None,
-    ));
-    let indel_fasta = format!(">WT_CYS\n{wt_cys}\n");
-    let mut q_indel = ConstructAuditQuery::new(&indel_fasta);
-    q_indel.include_rescue = true;
-    let rep_indel = svc_indel.audit_construct(&q_indel).expect("audit");
-    assert_eq!(rep_indel.chains[0].backup_orthologs.len(), 1);
-    let top = &rep_indel.chains[0].backup_orthologs[0];
-    assert_eq!(top.accession, "ORTH_INDEL");
-    assert_eq!(top.cys_count, 0);
-    let qid = top.pct_id_to_query.expect("pct_id_to_query");
-    assert!(qid >= 95, "indel query id={qid}");
-    let diags = rep_indel.all_diagnostics();
-    let rescue_diag = diags
-        .iter()
-        .find(|d| d.code == AuditIssueCode::SolubleOrthologRescueAvailable)
-        .expect("rescue diag");
-    assert!(rescue_diag.message.contains(&format!("{qid}% query id")));
-    assert!(!rescue_diag.message.contains("heteromer"));
-}
-
-#[test]
-fn heteromer_strain_normalized_paired_species_boost_and_interface_caution() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let chain_a = "MKTAYICKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKCLPDGQFEVVHS";
-    let chain_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEKVRREIKILRLFM";
-
-    let nodes = "1\t|\t1\t|\tno rank\t|\n2\t|\t1\t|\tsuperkingdom\t|\n562\t|\t2\t|\tspecies\t|\n\
-                 83333\t|\t562\t|\tstrain\t|\n9606\t|\t1\t|\tspecies\t|\n10090\t|\t1\t|\tspecies\t|\n";
-    let names = "1\t|\troot\t|\t\t|\tscientific name\t|\n2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
-                 562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
-                 83333\t|\tEscherichia coli K-12\t|\t\t|\tscientific name\t|\n\
-                 9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n10090\t|\tMus musculus\t|\t\t|\tscientific name\t|\n";
-    let taxdump = tmp.path().join("taxdump");
-    std::fs::create_dir_all(&taxdump).expect("mkdir taxdump");
-    std::fs::write(taxdump.join("nodes.dmp"), nodes).expect("nodes.dmp");
-    std::fs::write(taxdump.join("names.dmp"), names).expect("names.dmp");
-    let tax_path = tmp.path().join("tax.pvtax");
-    TaxPvtaxBuilder::build_to_file(
-        &TaxonomyInputSource::detect(&taxdump).expect("detect"),
-        &tax_path,
-        "2026_03",
-    )
-    .expect("pvtax");
-    let tax_view = Arc::new(
-        TaxPvtaxView::open(
-            &tax_path,
-            pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
-        )
-        .expect("open pvtax"),
-    );
-
-    let mut sto =
-        String::from("# STOCKHOLM 1.0\n#=GF ID HeteroA\n#=GS A_CENT DE Centroid TaxID=10090\n");
-    for k in 1..=26 {
-        let _ = writeln!(sto, "#=GS A_UNPAIRED_{k:02} DE Unpaired TaxID=9606");
-    }
-    sto.push_str("#=GS A_STRAIN_PAIRED DE EcoliK12 TaxID=83333\n");
-    let _ = writeln!(sto, "A_CENT {chain_a}");
-    let mut a_base = chain_a.replace('C', "S").into_bytes();
-    for k in 1..=26 {
-        let mut s = a_base.clone();
-        let p = 10 + (k % 20);
-        s[p] = b'D';
-        s[p + 1] = b'E';
-        let _ = writeln!(
-            sto,
-            "A_UNPAIRED_{k:02} {}",
-            std::str::from_utf8(&s).expect("utf8")
-        );
-    }
-    a_base[6] = b'C';
-    let _ = writeln!(
-        sto,
-        "A_STRAIN_PAIRED {}\n//",
-        std::str::from_utf8(&a_base).expect("utf8")
-    );
-    append_tax_cluster(&mut sto, "HeteroB", &[("B_ECOLI", "Ecoli", 562, chain_b)]);
-
-    let svc = VaultService::new(open_full_length_vault(
-        tmp.path(),
-        "hetero",
-        &sto,
-        Some(tax_view),
-    ));
-    let fasta = format!(">A\n{chain_a}\n>B\n{chain_b}\n");
-    let mut q_het = ConstructAuditQuery::new(&fasta);
-    q_het.include_rescue = true;
-    let rep = svc.audit_construct(&q_het).expect("heteromer audit");
-    assert_eq!(rep.paired_species_count, 1);
-    assert_eq!(
-        rep.chains[0]
-            .backup_orthologs
-            .first()
-            .expect("top orth")
-            .accession,
-        "A_STRAIN_PAIRED"
-    );
-    let diag_a = rep
-        .all_diagnostics()
-        .into_iter()
-        .find(|d| d.chain_id == Some(1) && d.code == AuditIssueCode::SolubleOrthologRescueAvailable)
-        .expect("Chain A rescue diag");
-    assert!(
-        diag_a.message.contains("co-evolving paired-species taxon")
-            && diag_a.message.contains("heteromer interface")
-    );
-    assert!(
-        diag_a
-            .remediation
-            .as_deref()
-            .is_some_and(|r| r.contains("co-swapped") || r.contains("interface"))
-    );
-
-    let hom_fasta = format!(">A1\n{chain_a}\n>A2\n{chain_a}\n");
-    let mut q_hom = ConstructAuditQuery::new(&hom_fasta);
-    q_hom.include_rescue = true;
-    let hom_rep = svc.audit_construct(&q_hom).expect("homomer audit");
-    let hom_diag = hom_rep
-        .all_diagnostics()
-        .into_iter()
-        .find(|d| d.code == AuditIssueCode::SolubleOrthologRescueAvailable)
-        .expect("Homomer rescue diag");
-    assert!(!hom_diag.message.contains("heteromer"));
 }
 
 fn build_disordered_overhang_crop_fixture(
@@ -6422,8 +6108,6 @@ fn wave8_p1_9_synthetic_vector_and_no_tax_fallback() {
         ),
         0
     );
-    assert_eq!(rep.chains[0].backup_orthologs.len(), 1);
-    assert_eq!(rep.chains[0].backup_orthologs[0].accession, "A_NAT");
 
     // Without tax.pvtax: scalar 32630/32644/28384 still excluded while 10090 pairs gracefully
     let (bn, bs) = (
@@ -6461,8 +6145,6 @@ fn wave8_p1_9_synthetic_vector_and_no_tax_fallback() {
         synthesize_pair_count(&r_nt, &[("A", SEQ_A_CNIDARIA), ("B", SEQ_B_CHORDATA)]),
         1
     );
-    assert_eq!(rep_nt.chains[0].backup_orthologs.len(), 1);
-    assert_eq!(rep_nt.chains[0].backup_orthologs[0].accession, "A_MOUSE");
 }
 
 #[test]
@@ -6655,106 +6337,6 @@ fn wave8_p1_9_broad_multi_kingdom_and_native_heteromers() {
     assert_eq!(
         synthesize_pair_count(&r_nat, &[("Hba", SEQ_B_CHORDATA), ("Hbb", SEQ_C_CHORDATA)]),
         30
-    );
-}
-
-#[test]
-fn wave8_p1_9_backup_ortholog_purity_transgenic_rejected() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let pvtax = build_rich_pvtax(tmp.path());
-    let mouse_sol = SEQ_A_CNIDARIA.replace('C', "S").replace("VV", "DD");
-    let nat_imp = make_improving_variant(SEQ_A_CNIDARIA, 5);
-    let mut gfp_rows = vec![
-        ("GFP_WT".to_owned(), "WT", 6100u32, SEQ_A_CNIDARIA),
-        (
-            "GFP_TRANSGENIC_MOUSE".to_owned(),
-            "MouseGFP",
-            10090,
-            mouse_sol.as_str(),
-        ),
-        (
-            "GFP_NATIVE_ORTH".to_owned(),
-            "NativeCnidaria",
-            50000,
-            nat_imp.as_str(),
-        ),
-    ];
-    gfp_rows.extend((1..14u32).map(|i| {
-        (
-            format!("GFP_BG_{i:02}"),
-            "BgCnidaria",
-            50_000 + i,
-            SEQ_A_CNIDARIA,
-        )
-    }));
-    let mut sto_gfp = String::new();
-    append_tax_cluster_owned(&mut sto_gfp, "GfpOrth", &gfp_rows);
-    let rep_gfp = audit_fasta(
-        &VaultService::new(open_full_length_vault(
-            tmp.path(),
-            "orth_gfp",
-            &sto_gfp,
-            Some(pvtax),
-        )),
-        &format!(">GFP\n{SEQ_A_CNIDARIA}\n"),
-    );
-    assert_eq!(rep_gfp.chains[0].backup_orthologs.len(), 1);
-    assert_eq!(
-        rep_gfp.chains[0].backup_orthologs[0].accession,
-        "GFP_NATIVE_ORTH"
-    );
-}
-
-#[test]
-fn wave8_p1_9_backup_ortholog_purity_thermophile_and_ancestral_preserved() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let pvtax = build_rich_pvtax(tmp.path());
-    let mouse_sol = SEQ_A_CNIDARIA.replace('C', "S").replace("VV", "DD");
-    let nat_imp = make_improving_variant(SEQ_A_CNIDARIA, 5);
-    let mut th_rows = vec![
-        ("WT_CHORD".to_owned(), "Human", 9606u32, SEQ_A_CNIDARIA),
-        (
-            "ORTH_AQUIFEX".to_owned(),
-            "Aquifex",
-            224_324,
-            mouse_sol.as_str(),
-        ),
-        (
-            "ORTH_METAZOA".to_owned(),
-            "BroadMetazoa",
-            33208,
-            nat_imp.as_str(),
-        ),
-        ("BAC_2".to_owned(), "Ecoli", 562, SEQ_A_CNIDARIA),
-        ("BAC_3".to_owned(), "Bsubtilis", 1423, SEQ_A_CNIDARIA),
-    ];
-    th_rows.extend((0..55u32).map(|i| {
-        (
-            format!("CHORD_BG_{i:02}"),
-            "Chordata",
-            60_000 + i,
-            SEQ_A_CNIDARIA,
-        )
-    }));
-    let mut sto_th = String::new();
-    append_tax_cluster_owned(&mut sto_th, "ThermoFam", &th_rows);
-    let rep_th = audit_fasta(
-        &VaultService::new(open_full_length_vault(
-            tmp.path(),
-            "orth_thermo",
-            &sto_th,
-            Some(pvtax),
-        )),
-        &format!(">WT\n{SEQ_A_CNIDARIA}\n"),
-    );
-    let th_accs: Vec<&str> = rep_th.chains[0]
-        .backup_orthologs
-        .iter()
-        .map(|o| o.accession.as_str())
-        .collect();
-    assert!(
-        th_accs.contains(&"ORTH_AQUIFEX") && th_accs.contains(&"ORTH_METAZOA"),
-        "accs={th_accs:?}"
     );
 }
 
@@ -6997,7 +6579,7 @@ fn commit11_p1_9_deep_same_clade_heteromer_preservation() {
     q_same.include_rescue = true;
     let rep_same = svc_same.audit_construct(&q_same).expect("same clade 6");
     assert_eq!(rep_same.paired_species_count, 6);
-    assert!(has_coevolving_phrase(&rep_same.issues));
+    assert_coherent(&rep_same, "same clade 6");
 }
 
 #[test]
@@ -7229,41 +6811,6 @@ fn audit_adt_trust_rescue_and_ortholog_eligibility() {
         crate::rescue::RescueEligibility::AbstainedMembraneIntent,
         "AUDIT-KI-01: Membrane intent must abstain mutagenic rescue"
     );
-
-    // 3. Ortholog rescue vetoes AllDisordered3d (100% IDP) & Cytosolic MultiPassTm
-    let mut idp_chain = crate::diagnostics::test_stub_chain(1, "SNCA", 140);
-    idp_chain.protein_sol_score = Some(0.25);
-    let rescue_cyto = AuditPolicyContext::new(
-        ConstructCompartmentIntent::Cytosolic,
-        ExpressionHost::Auto,
-        true,
-        false,
-    );
-    let glob_bio = ChainBiologyClass::default();
-    assert!(
-        !chain_warrants_ortholog_rescue(
-            &idp_chain,
-            rescue_cyto,
-            glob_bio,
-            crate::chain_eval::Structural3dRegime::AllDisordered3d,
-            crate::diagnostics::OneDDiagnosticsContext::default(),
-        ),
-        "100% IDP (AllDisordered3d) must veto SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"
-    );
-    let mp_bio = ChainBiologyClass {
-        topology: ChainTopologyClass::MultiPassTm,
-        ..glob_bio
-    };
-    assert!(
-        !chain_warrants_ortholog_rescue(
-            &idp_chain,
-            rescue_cyto,
-            mp_bio,
-            crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
-            crate::diagnostics::OneDDiagnosticsContext::default(),
-        ),
-        "Cytosolic MultiPassTm must veto SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE"
-    );
 }
 
 #[test]
@@ -7439,7 +6986,6 @@ fn p0_3_and_p2_2_denovo_unanchored_unaligned_demotes_to_orphan_and_warns_dms() {
     assert_eq!(rep.chains[0].cluster_id, None);
     assert_eq!(rep.chains[0].homolog_count, 0);
     assert!(rep.chains[0].epistasis_gating_mode.is_none());
-    assert!(rep.chains[0].backup_orthologs.is_empty());
     assert_has_code_sev(
         &rep.all_diagnostics(),
         AuditIssueCode::OrphanUnverifiedNovelFold,
@@ -7654,4 +7200,88 @@ fn p2_2_tagged_orphan_mpnn_3d_dms_inside_tag_preserves_source_and_coherence() {
             &format!("tagged orphan mpnn3d dms inside tag {detail:?}"),
         );
     }
+}
+
+#[test]
+fn chainsaw_item7_cluster_pinned_exact_wt_with_dms_no_false_violations() {
+    // Build a deep polymorphic cluster where member #1 (non-centroid) diverges from the centroid
+    // at an ultraconserved column (simulating TEM-1 P62593 inside cluster 12036149), then audit
+    // exact WT member #1 with explicit `cluster_selector + dms_span`.
+    let wt_member = mutate_ascii(CANONICAL_T4L, &[(15, b'W')]);
+    let mut sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID TemLikeFam\nP00001_CENT {CANONICAL_T4L}\nP62593_WT {wt_member}\n"
+    );
+    let aa_cycle = *b"ADEGKLNQRSTV";
+    for idx in 0..40usize {
+        let mut s = CANONICAL_T4L.as_bytes().to_vec();
+        for pos in [4usize, 8, 12, 22, 28, 36, 44, 52, 60] {
+            if pos < s.len() {
+                s[pos] = aa_cycle[(idx + pos) % aa_cycle.len()];
+            }
+        }
+        let s_str = std::str::from_utf8(&s).expect("utf8");
+        let _ = writeln!(sto, "HOM_{idx:03} {s_str}");
+    }
+    sto.push_str("//\n");
+
+    let svc = open_sto_vault(&sto);
+    let fasta = format!(">P62593_WT\n{wt_member}\n");
+    let mut q = ConstructAuditQuery::new(&fasta);
+    q.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    q.dms_span = Some(cspan(10, 20));
+    let rep = svc.audit_construct(&q).expect("pinned exact wt + dms");
+    assert_no_code(
+        &rep.all_diagnostics(),
+        AuditIssueCode::UltraconservedViolation,
+        "exact WT vault member must never emit ULTRACONSERVED_VIOLATION when cluster-pinned",
+    );
+    assert_no_code(
+        &rep.all_diagnostics(),
+        AuditIssueCode::EvolutionaryFitnessDestabilizing,
+        "exact WT vault member must never emit EVOLUTIONARY_FITNESS_DESTABILIZING (dE=0)",
+    );
+    assert!(rep.dms_window.is_some());
+    assert_coherent(&rep, "item7 pinned exact wt dms");
+}
+
+#[test]
+fn chainsaw_item19_shared_pdb_assembly_coverage_weighted_ranking_and_diversity() {
+    use crate::multimer::select_subset_diverse_wire_assemblies;
+    let mk_asm = |pdb_id: &str, cov: u8, tm: f32| SharedPdbAssemblyDto {
+        pdb_id: pdb_id.to_owned(),
+        subunit_mappings: vec![
+            PdbSubunitMappingDto {
+                query_chain_id: 1,
+                pdb_chain: "A".to_owned(),
+                template_accession: format!("{pdb_id}_A"),
+                pct_id_1d: 95,
+                cov_query: cov,
+                tm_score: tm,
+            },
+            PdbSubunitMappingDto {
+                query_chain_id: 2,
+                pdb_chain: "B".to_owned(),
+                template_accession: format!("{pdb_id}_B"),
+                pct_id_1d: 95,
+                cov_query: cov,
+                tm_score: tm,
+            },
+        ],
+        max_pct_id_1d: 95,
+        max_cov_query: cov,
+        max_tm_score: tm,
+    };
+    let candidates = vec![
+        mk_asm("6E4U", 51, 0.96),
+        mk_asm("6E4W", 51, 0.95),
+        mk_asm("6E4T", 51, 0.94),
+        mk_asm("6E4V", 51, 0.93),
+        mk_asm("4CFF", 81, 0.91),
+    ];
+    let selected = select_subset_diverse_wire_assemblies(candidates, 3);
+    let ids: Vec<&str> = selected.iter().map(|a| a.pdb_id.as_str()).collect();
+    assert!(
+        ids.contains(&"4CFF"),
+        "Higher-coverage 4CFF (81%) must not be crowded out by identical 51%-cov series: {ids:?}"
+    );
 }

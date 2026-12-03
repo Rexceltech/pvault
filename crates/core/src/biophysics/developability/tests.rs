@@ -2189,13 +2189,18 @@ fn rm144_ndegron_host_conditioned_helpers() {
         Some("TEV"),
         EffectiveExpressionHost::Mammalian,
     );
-    assert!(rem_mam.contains("GID4") && !rem_mam.contains("ClpS"));
+    assert!(
+        rem_mam.contains("Arg/N-end rule")
+            && rem_mam.contains("in vitro")
+            && !rem_mam.contains("ClpS")
+    );
     let uninit_ecoli =
         nd_phe.format_uninitiated_risk_message_for_host(EffectiveExpressionHost::EColi);
     assert!(uninit_ecoli.contains("E. coli") && !uninit_ecoli.contains("Eukaryotic"));
     let non_cleaved_mam =
         nd_pro.format_non_cleaved_remediation_for_host(EffectiveExpressionHost::Mammalian);
-    assert!(non_cleaved_mam.is_some_and(|s| s.contains("ENLYFQ|SA")
+    assert!(non_cleaved_mam.is_some_and(|s| s.contains("GID4")
+        && !s.contains("ENLYFQ|SA")
         && !s.contains("ENLYFQ|GS")
         && !s.contains("ClpS")));
 }
@@ -2375,8 +2380,30 @@ fn cleavage_mature_profile_emits_reduced_a280_only_when_oxidized_differs() {
     // so mature_a280_molar_reduced is Some(reduced) < mature_a280_molar.
     let cys_rich = parse_seq("MAWYGCKLMDCPQRSTVWY");
     let comp_cys = AaComposition::from_residues(&cys_rich);
-    let red = compute_molar_extinction_280(&comp_cys, ConstructCompartmentIntent::Cytosolic);
-    let ox = compute_molar_extinction_280(&comp_cys, ConstructCompartmentIntent::Secreted);
+    let red = compute_molar_extinction_280_with_disulfides(
+        &comp_cys,
+        ConstructCompartmentIntent::Cytosolic,
+        None,
+    );
+    let ox = compute_molar_extinction_280_with_disulfides(
+        &comp_cys,
+        ConstructCompartmentIntent::Secreted,
+        None,
+    );
+    let ox_proven_zero = compute_molar_extinction_280_with_disulfides(
+        &comp_cys,
+        ConstructCompartmentIntent::Secreted,
+        Some(0),
+    );
+    assert_eq!(ox_proven_zero, red);
+    assert_eq!(
+        compute_optional_reduced_molar_extinction_280_with_disulfides(
+            &comp_cys,
+            ConstructCompartmentIntent::Secreted,
+            Some(0),
+        ),
+        None
+    );
     let red_sec = compute_optional_reduced_molar_extinction_280(
         &comp_cys,
         ConstructCompartmentIntent::Secreted,

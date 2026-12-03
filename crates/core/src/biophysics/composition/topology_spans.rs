@@ -63,8 +63,9 @@ impl CoiledCoilOligomerState {
 /// element floor; shared single source of truth across Rust and TypeScript).
 pub const IDR_UNION_GAP_BRIDGE_RESIDUES: u16 = 3;
 
-/// Closed 2-variant provenance classification for `TopologySpanKind::LowComplexityIdr` spans
-/// (`size_of::<Option<DisorderSpanProvenance>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`).
+/// Closed 3-variant provenance classification for `TopologySpanKind::LowComplexityIdr` spans
+/// (`size_of::<Option<DisorderSpanProvenance>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`,
+/// `INV-TRUST-DISORDER-PROV-2`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -76,6 +77,11 @@ pub enum DisorderSpanProvenance {
     /// Derived solely from 1D `TOP-IDP25` / `SEG-20` sequence predictors (`INFO`-only fallback).
     #[serde(rename = "fallback_1d")]
     Fallback1d = 2,
+    /// Moderate-confidence or mixed 3D-covered region (`>= 90%` template coverage) carrying a
+    /// 1D disorder signal below the `>= 50 aa` pure `pLDDT < 50` 3D-confirmed threshold
+    /// (`INV-TRUST-DISORDER-PROV-2`).
+    #[serde(rename = "moderate_3d_with_1d_signal")]
+    Moderate3dWith1dSignal = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<DisorderSpanProvenance>() == 1);
@@ -88,6 +94,7 @@ impl DisorderSpanProvenance {
         match self {
             Self::Confirmed3d => "confirmed_3d",
             Self::Fallback1d => "fallback_1d",
+            Self::Moderate3dWith1dSignal => "moderate_3d_with_1d_signal",
         }
     }
 }

@@ -1364,6 +1364,7 @@ struct RankedSharedAssembly {
     min_id: u8,
     min_cov_query: u8,
     min_cov_target: u8,
+    sum_cov_weighted_tm: u64,
     sum_tm_micro: u64,
     sum_cov_query: u32,
     effective_resolution_x100: u16,
@@ -1448,6 +1449,10 @@ fn build_ranked_shared_assembly(
             }
         })
         .fold(0.0_f32, f32::max);
+    let sum_cov_weighted_tm: u64 = mappings
+        .iter()
+        .map(|m| u64::from(tm_micro_u32(m.tm_score)).saturating_mul(u64::from(m.cov_query)))
+        .sum();
     let sum_tm_micro: u64 = mappings
         .iter()
         .map(|m| u64::from(tm_micro_u32(m.tm_score)))
@@ -1464,6 +1469,7 @@ fn build_ranked_shared_assembly(
         min_id,
         min_cov_query,
         min_cov_target,
+        sum_cov_weighted_tm,
         sum_tm_micro,
         sum_cov_query,
         effective_resolution_x100,
@@ -1532,12 +1538,16 @@ fn collect_bipartite_shared_pdb_assemblies(
             );
         }
         record_paralog_competition_witnesses(
-            &pdb_id,
-            &classes,
-            &entities,
-            &assignment,
-            is_multichain,
-            p3d_opt,
+            ParalogWitnessCtx {
+                pdb_id: &pdb_id,
+                classes: &classes,
+                entities: &entities,
+                assignment: &assignment,
+                materialized_mappings: &materialized.mappings,
+                orig_chain_ids,
+                is_multichain_assembly: is_multichain,
+                p3d_opt,
+            },
             &mut paralog_witnesses,
         );
         if is_multichain {
@@ -1580,6 +1590,7 @@ fn sort_ranked_shared_assemblies(
             .len()
             .cmp(&a.dto.subunit_mappings.len())
             .then_with(|| b.is_exact_solved().cmp(&a.is_exact_solved()))
+            .then_with(|| b.sum_cov_weighted_tm.cmp(&a.sum_cov_weighted_tm))
             .then_with(|| b.sum_tm_micro.cmp(&a.sum_tm_micro))
             .then_with(|| b.sum_cov_query.cmp(&a.sum_cov_query))
             .then_with(|| b.min_cov_query.cmp(&a.min_cov_query))
@@ -1606,10 +1617,26 @@ pub(crate) fn assembly_covered_chain_subset(asm: &SharedPdbAssemblyDto) -> Vec<u
     subset
 }
 
-/// Selects up to `max_wire` assemblies for wire DTO emission via deterministic two-pass
-/// subset-diverse selection (`INV-W3C-SHARED-PDB-RANK-2`):
+/// Coverage-binned diversity signature (`(query_chain_id, cov_query / 5)` sorted by `query_chain_id`)
+/// preventing redundant crystal series at identical partial coverage (e.g., 51%-cov series) from
+/// crowding out higher- or differently-covering assemblies in the top wire slice.
+fn assembly_coverage_signature(asm: &SharedPdbAssemblyDto) -> Vec<(u32, u8)> {
+    let mut sig: Vec<(u32, u8)> = asm
+        .subunit_mappings
+        .iter()
+        .map(|m| (m.query_chain_id, m.cov_query / 5))
+        .collect();
+    sig.sort_unstable();
+    sig.dedup_by_key(|(cid, _)| *cid);
+    sig
+}
+
+/// Selects up to `max_wire` assemblies for wire DTO emission via deterministic three-pass
+/// subset- and coverage-diverse selection (`INV-W3C-SHARED-PDB-RANK-2`):
 /// 1. Pass 1 reserves the highest-ranked assembly for each distinct covered query-chain subset.
-/// 2. Pass 2 backfills remaining slots up to `max_wire` in global rank order.
+/// 2. Pass 2 reserves the highest-ranked remaining assembly for each distinct per-chain coverage
+///    bin (`cov_query / 5`) so redundant same-series structures do not crowd out distinct spans.
+/// 3. Pass 3 backfills remaining slots up to `max_wire` in global rank order.
 ///
 /// The output preserves strict global rank order (guaranteeing `wire[0] == ranked[0]`).
 #[must_use]
@@ -1623,11 +1650,22 @@ pub(crate) fn select_subset_diverse_wire_assemblies(
     let mut selected = vec![false; ranked.len()];
     let mut selected_count = 0usize;
     let mut seen_subsets: BTreeSet<Vec<u32>> = BTreeSet::new();
+    let mut seen_cov_sigs: BTreeSet<Vec<(u32, u8)>> = BTreeSet::new();
     for (idx, asm) in ranked.iter().enumerate() {
         if selected_count >= max_wire {
             break;
         }
         if seen_subsets.insert(assembly_covered_chain_subset(asm)) {
+            selected[idx] = true;
+            selected_count += 1;
+            seen_cov_sigs.insert(assembly_coverage_signature(asm));
+        }
+    }
+    for (idx, asm) in ranked.iter().enumerate() {
+        if selected_count >= max_wire {
+            break;
+        }
+        if !selected[idx] && seen_cov_sigs.insert(assembly_coverage_signature(asm)) {
             selected[idx] = true;
             selected_count += 1;
         }
@@ -1922,17 +1960,24 @@ fn has_exact_paralog_template_residue_overlap(
     shorter > 0 && shared.saturating_mul(10) >= shorter.saturating_mul(3)
 }
 
-fn record_paralog_competition_witnesses(
-    pdb_id: &str,
-    classes: &[QueryEquivalenceClass],
-    entities: &[StemPolymerEntity],
-    assignment: &[(usize, usize)],
+#[derive(Copy, Clone)]
+struct ParalogWitnessCtx<'a> {
+    pdb_id: &'a str,
+    classes: &'a [QueryEquivalenceClass],
+    entities: &'a [StemPolymerEntity],
+    assignment: &'a [(usize, usize)],
+    materialized_mappings: &'a [PdbSubunitMappingDto],
+    orig_chain_ids: Option<&'a [u32]>,
     is_multichain_assembly: bool,
-    p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    p3d_opt: Option<&'a StructureVaultReader<LocalP3dMmapStorage>>,
+}
+
+fn record_paralog_competition_witnesses(
+    ctx: ParalogWitnessCtx<'_>,
     witnesses: &mut BTreeMap<(usize, usize), ParalogWitness>,
 ) {
-    for &(u, e) in assignment {
-        let Some(ent) = entities.get(e) else {
+    for &(u, e) in ctx.assignment {
+        let Some(ent) = ctx.entities.get(e) else {
             continue;
         };
         let Some(edge_u) = ent.class_best.get(&u) else {
@@ -1941,6 +1986,15 @@ fn record_paralog_competition_witnesses(
         if !edge_u.is_strong_paralog_match() {
             continue;
         }
+        let materialized_pdb_chain = ctx.classes.get(u).and_then(|cls_u| {
+            cls_u.chain_indices.iter().find_map(|&q_idx| {
+                let q_id = resolve_orig_chain_id(ctx.orig_chain_ids, q_idx);
+                ctx.materialized_mappings
+                    .iter()
+                    .find(|m| m.query_chain_id == q_id)
+                    .map(|m| m.pdb_chain.as_str())
+            })
+        });
         let mut unpacked_template: Option<Option<Vec<Residue>>> = None;
         for (&v, edge_v) in &ent.class_best {
             if v == u
@@ -1952,7 +2006,8 @@ fn record_paralog_competition_witnesses(
             // INV-D1-PARALOG-BIPARTITE-3: if paralogous class `v` is already assigned to its
             // own distinct polymer entity `e_v != e` in this same PDB complex (e.g., Hb alpha/beta
             // or Fab VH/VL), it is a co-assembling heteromer partner rather than a competing isoform.
-            if assignment
+            if ctx
+                .assignment
                 .iter()
                 .any(|&(c, ent_idx)| c == v && ent_idx != e)
             {
@@ -1961,14 +2016,14 @@ fn record_paralog_competition_witnesses(
             // P0-6: verify exact template-residue overlap when `.p3d` template sequence is
             // available so chimeric insertion fusions (`ADRB2-T4L` in `2RH1_A`/`4WTV_A`) never
             // collide on bounding-box enclosure.
-            if let Some(p3d) = p3d_opt {
+            if let Some(p3d) = ctx.p3d_opt {
                 let tmpl_opt = unpacked_template.get_or_insert_with(|| {
                     ent.canonical_seed()
                         .1
                         .and_then(|cid| p3d.unpack_chain_residues(cid).ok())
                 });
                 if let (Some(tmpl), Some(cls_u), Some(cls_v)) =
-                    (tmpl_opt.as_deref(), classes.get(u), classes.get(v))
+                    (tmpl_opt.as_deref(), ctx.classes.get(u), ctx.classes.get(v))
                     && !has_exact_paralog_template_residue_overlap(
                         &cls_u.canonical_key.1,
                         &cls_v.canonical_key.1,
@@ -1980,12 +2035,14 @@ fn record_paralog_competition_witnesses(
             }
             let pair = if u < v { (u, v) } else { (v, u) };
             let cand = ParalogWitness {
-                is_multichain_assembly,
+                is_multichain_assembly: ctx.is_multichain_assembly,
                 min_pct_id: edge_u.pct_id_1d.min(edge_v.pct_id_1d),
                 min_cov: edge_u.cov_query.min(edge_v.cov_query),
                 min_tm_milli: tm_milli_i32(edge_u.tm_score).min(tm_milli_i32(edge_v.tm_score)),
-                pdb_id: pdb_id.to_owned(),
-                pdb_chain: edge_u.pdb_chain.clone(),
+                pdb_id: ctx.pdb_id.to_owned(),
+                pdb_chain: materialized_pdb_chain
+                    .unwrap_or(edge_u.pdb_chain.as_str())
+                    .to_owned(),
                 copy_count: ent.pdb_chains.len().max(1),
             };
             match witnesses.get(&pair) {

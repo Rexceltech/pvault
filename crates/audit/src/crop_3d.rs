@@ -397,38 +397,9 @@ pub(crate) fn is_removed_functional_motif_compartment_plausible(
             && !effective_sp;
     }
     if motif.motif_id == "nuclear_export_nes" {
-        if ctx.intent == ConstructCompartmentIntent::Secreted {
-            return false;
-        }
-        let mut tm_ends: Vec<u16> = topology_spans
-            .iter()
-            .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-            .map(|s| s.span.end_1based())
-            .collect();
-        tm_ends.sort_unstable();
-        if effective_sp {
-            if tm_ends.is_empty() {
-                return false;
-            }
-            let seg_idx = tm_ends
-                .iter()
-                .filter(|&&tm_e| tm_e < motif.span.start_1based())
-                .count();
-            return !seg_idx.is_multiple_of(2);
-        }
-        if !tm_ends.is_empty()
-            && ctx.raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate
-        {
-            let seg_idx = tm_ends
-                .iter()
-                .filter(|&&tm_e| tm_e < motif.span.start_1based())
-                .count();
-            return match ctx.raw_membrane_n_term_topology {
-                MembraneNTermTopology::LumenalOrPeriplasmicOutside => !seg_idx.is_multiple_of(2),
-                MembraneNTermTopology::CytosolicInside => seg_idx.is_multiple_of(2),
-                MembraneNTermTopology::Indeterminate => true,
-            };
-        }
+        // Excluded from automatic construct audit (`INV-TRUST-NO-NES-AUDIT-1`): the 1D hydrophobic
+        // CRM1 NES regex produces high false-positive rates on cytosolic globular helices/tails.
+        return false;
     }
     true
 }
@@ -3176,7 +3147,30 @@ fn apply_confirmed_3d_idr_spans_from_flags(
         .iter()
         .map(|f| f.has(Residue3dFlags::CONFIRMED_DISORDER))
         .collect();
-    apply_confirmed_3d_idr_spans(crop, &confirmed_mask)
+    let confirmed = apply_confirmed_3d_idr_spans(crop, &confirmed_mask);
+    // Stamp `Moderate3dWith1dSignal` on any remaining 1D-fallback IDR span that is `>= 90%`
+    // covered by a modeled 3D template (`INV-TRUST-IDR-PROVENANCE-1`) so structured
+    // `topology_spans[].provenance` agrees with the moderate-confidence diagnostic prose.
+    let seq_len = flags.len();
+    for sp in &mut crop.topology_spans {
+        if sp.kind == TopologySpanKind::LowComplexityIdr
+            && sp.provenance == Some(DisorderSpanProvenance::Fallback1d)
+        {
+            let s0 = usize::from(sp.span.start_1based().saturating_sub(1)).min(seq_len);
+            let e0 = usize::from(sp.span.end_1based()).min(seq_len);
+            if e0 > s0 {
+                let len = e0 - s0;
+                let modeled = flags[s0..e0]
+                    .iter()
+                    .filter(|f| f.has(Residue3dFlags::ANY_TRACK_MODELED))
+                    .count();
+                if modeled.saturating_mul(10) >= len.saturating_mul(9) {
+                    sp.provenance = Some(DisorderSpanProvenance::Moderate3dWith1dSignal);
+                }
+            }
+        }
+    }
+    confirmed
 }
 
 fn apply_confirmed_3d_idr_spans(

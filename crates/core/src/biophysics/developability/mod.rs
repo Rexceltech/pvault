@@ -629,26 +629,69 @@ pub use self::nglyc_ost::*;
 pub use self::protein_sol::*;
 pub use self::terminal_caps::*;
 
+/// Closed redox policy governing Pace et al. (1995) $\varepsilon_{280}$ cystine disulfide
+/// contribution in [`evaluate_cleavage_and_mature_profile_with_options`] (`INV-TRUST-REDOX-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum CleavageDisulfideRedoxPolicy {
+    /// Unmodeled 1D fallback: reducing (`0` disulfides) under `Cytosolic`, oxidized
+    /// (`floor(cys_count / 2)`) under `Secreted`/`Membrane`.
+    #[default]
+    DefaultByIntent,
+    /// Authoritative 3D-verified untruncated span-reconciled disulfide pair counts for the
+    /// expressed and mature spans (eliminating phantom `+125 * pairs` extinction on 0-disulfide
+    /// secreted constructs such as GFP–GFP while preserving `> 16`-SS proteins).
+    Proven3d {
+        expressed_pairs: u16,
+        mature_pairs: u16,
+    },
+}
+
+/// Computes Pace et al. (1995) molar extinction coefficient $\varepsilon_{280}$ under
+/// `(intent, proven_disulfide_pairs)` (`INV-TRUST-REDOX-1`).
 #[inline]
-fn compute_molar_extinction_280(comp: &AaComposition, intent: ConstructCompartmentIntent) -> u32 {
-    if intent == ConstructCompartmentIntent::Cytosolic {
+#[must_use]
+pub const fn compute_molar_extinction_280_with_disulfides(
+    comp: &AaComposition,
+    intent: ConstructCompartmentIntent,
+    proven_disulfide_pairs: Option<u16>,
+) -> u32 {
+    if matches!(intent, ConstructCompartmentIntent::Cytosolic) {
         comp.extinction_coeff_280_reduced()
+    } else if let Some(pairs) = proven_disulfide_pairs {
+        comp.extinction_coeff_280_with_disulfides(pairs)
     } else {
         comp.extinction_coeff_280_oxidized()
     }
 }
 
-/// Returns `Some(reduced_a280)` iff `intent != Cytosolic` and oxidized `A280` differs from reduced
-/// `A280` (i.e., `>= 2` Cys in `comp`), keeping wire JSON zero-overhead when reduced == oxidized.
+/// Returns `Some(reduced_a280)` iff `active_a280` differs from reduced `A280` (i.e., oxidizing
+/// compartment with `>= 1` active disulfide bond), keeping wire JSON zero-overhead when
+/// reduced == oxidized (`INV-TRUST-REDOX-1`).
 #[inline]
 #[must_use]
 pub fn compute_optional_reduced_molar_extinction_280(
     comp: &AaComposition,
     intent: ConstructCompartmentIntent,
 ) -> Option<u32> {
-    let active = compute_molar_extinction_280(comp, intent);
+    compute_optional_reduced_molar_extinction_280_with_disulfides(comp, intent, None)
+}
+
+/// Returns `Some(reduced_a280)` iff `intent != Cytosolic` and active $\varepsilon_{280}$ under
+/// `proven_disulfide_pairs` differs from reduced $\varepsilon_{280}$ (`INV-TRUST-REDOX-1`).
+#[inline]
+#[must_use]
+pub const fn compute_optional_reduced_molar_extinction_280_with_disulfides(
+    comp: &AaComposition,
+    intent: ConstructCompartmentIntent,
+    proven_disulfide_pairs: Option<u16>,
+) -> Option<u32> {
+    let active = compute_molar_extinction_280_with_disulfides(comp, intent, proven_disulfide_pairs);
     let reduced = comp.extinction_coeff_280_reduced();
-    (active != reduced).then_some(reduced)
+    if active == reduced {
+        None
+    } else {
+        Some(reduced)
+    }
 }
 
 #[inline]
@@ -818,6 +861,7 @@ pub struct CleavageEvalOptions {
     pub sp_override: super::SignalPeptideOverride,
     pub predicted_sp_clamp: PredictedSpClampPolicy,
     pub non_titratable_cys_masked: u16,
+    pub disulfide_redox: CleavageDisulfideRedoxPolicy,
     pub c_tag_policy: ExtremeCTagPolicy,
     pub large_n_fusion_tag: Option<LargeFusionTagHit>,
 }
@@ -829,6 +873,7 @@ impl Default for CleavageEvalOptions {
             sp_override: super::SignalPeptideOverride::Predicted,
             predicted_sp_clamp: PredictedSpClampPolicy::Unclamped,
             non_titratable_cys_masked: 0,
+            disulfide_redox: CleavageDisulfideRedoxPolicy::DefaultByIntent,
             c_tag_policy: ExtremeCTagPolicy::Detect,
             large_n_fusion_tag: None,
         }
@@ -910,6 +955,7 @@ impl CleavageEvalOptions {
             sp_override: self.sp_override,
             predicted_sp_clamp: self.predicted_sp_clamp,
             non_titratable_cys_masked: cropped_non_titratable_cys_masked,
+            disulfide_redox: self.disulfide_redox,
             c_tag_policy,
             large_n_fusion_tag,
         }
@@ -935,6 +981,7 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
             sp_override,
             predicted_sp_clamp: PredictedSpClampPolicy::Unclamped,
             non_titratable_cys_masked,
+            disulfide_redox: CleavageDisulfideRedoxPolicy::DefaultByIntent,
             c_tag_policy: ExtremeCTagPolicy::Detect,
             large_n_fusion_tag: None,
         },
@@ -1320,6 +1367,8 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
     let nt_pyroglutamate_risk = (was_n_cleaved && matches!(neo_n, 'Q' | 'E'))
         || (!was_n_cleaved && polypeptide.termini().has_intact_n_term() && neo_n == 'Q');
 
+    let (expressed_proven_ss, mature_proven_ss) = options.disulfide_redox.proven_pair_counts();
+
     CleavageMatureProfileDto {
         detected_tags: bounds.detected_tags,
         blocked_protease_sites: bounds.blocked_protease_sites,
@@ -1342,20 +1391,42 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
         expressed_mw_da: round_2dp(expressed_comp.molecular_weight_da()),
         expressed_pi: round_2dp(expressed_titratable.isoelectric_point()),
         expressed_charge_ph74: round_2dp(expressed_titratable.net_charge_at_ph_f64(7.40) as f32),
-        expressed_a280_molar: compute_molar_extinction_280(&expressed_comp, intent),
+        expressed_a280_molar: compute_molar_extinction_280_with_disulfides(
+            &expressed_comp,
+            intent,
+            expressed_proven_ss,
+        ),
         mature_len: mature_slice.len() as u16,
         mature_mw_da: round_2dp(mature_comp.molecular_weight_da()),
         mature_pi: round_2dp(mature_titratable.isoelectric_point()),
         mature_charge_ph74: round_2dp(mature_titratable.net_charge_at_ph_f64(7.40) as f32),
-        mature_a280_molar: compute_molar_extinction_280(&mature_comp, intent),
-        mature_a280_molar_reduced: compute_optional_reduced_molar_extinction_280(
+        mature_a280_molar: compute_molar_extinction_280_with_disulfides(
             &mature_comp,
             intent,
+            mature_proven_ss,
+        ),
+        mature_a280_molar_reduced: compute_optional_reduced_molar_extinction_280_with_disulfides(
+            &mature_comp,
+            intent,
+            mature_proven_ss,
         ),
         neo_n_terminus: neo_n,
         nt_pyroglutamate_risk,
         mature_n_degron: Some(evaluate_n_degron_audit(mature_slice)),
         n_degron_summary: None,
+    }
+}
+
+impl CleavageDisulfideRedoxPolicy {
+    #[inline]
+    const fn proven_pair_counts(self) -> (Option<u16>, Option<u16>) {
+        match self {
+            Self::DefaultByIntent => (None, None),
+            Self::Proven3d {
+                expressed_pairs,
+                mature_pairs,
+            } => (Some(expressed_pairs), Some(mature_pairs)),
+        }
     }
 }
 

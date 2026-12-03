@@ -141,7 +141,6 @@ fn make_monomer_audit_input<'a>(
         chain_kind: EvaluatedChainKind::FullProtein,
         stoichiometry: ComplexStoichiometryKind::Monomer,
         opt_out_collapse_mask: crate::diagnostics::ComplexOptOutCollapseMask::NONE,
-        paired_tax_ids: &[],
         expressed_chain,
         chain,
         search_cargo_residues: &chain.residues,
@@ -2087,11 +2086,8 @@ fn wave2a_his6_mbp_tev_gfp_bifurcates_without_pdom_and_translates_all_coords() {
             && m.hgvs_short == format!("{wt_aa_30}{expected_viol_pos}W")
     }));
     assert_translated_rescue_surface_and_variants(ch, &expressed_str, &prefix, cargo_offset0);
-    assert!(
-        ch.putative_nglyc_positions
-            .iter()
-            .any(|p| p.get() == cargo_offset0 + 120)
-    );
+    // Item 22: putative_nglyc_positions is omitted under cytosolic intent.
+    assert!(ch.putative_nglyc_positions.is_empty());
 }
 
 #[test]
@@ -2263,11 +2259,6 @@ fn wave2a_exogenous_sp_guards_and_windowed_dms_expressed_frame_parity() {
     assert_has_code(
         &cyto_diags,
         AuditIssueCode::SignalPeptideInCytosolic,
-        "sp-mbp-gfp",
-    );
-    assert_no_code(
-        &cyto_diags,
-        AuditPassCode::CytosolicSolubleTopologyPass,
         "sp-mbp-gfp",
     );
 

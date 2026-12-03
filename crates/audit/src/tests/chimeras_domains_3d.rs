@@ -1,7 +1,6 @@
 //! Domain 5: Multi-Domain Chimeras (RW-2), `.pdom`, `ChainStructuralModel` (RW-6), 3D Projection, Templates & Linkers Tests.
 
 use std::fmt::Write as _;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
@@ -22,7 +21,6 @@ use pvault_core::types::{
     ModelAtomIdx0, P3dChainId, PolymerGapRun, PolypeptideSlice, Residue, SeqId, SequenceDelta,
     SequenceTermini, StructureSource, SubRank, TaxId, TopologyMode, VaultEntityKind,
 };
-use pvault_ingest::stockholm::parse_stockholm_stream;
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::prosite::MatchedCatalogMotifDto;
 use pvault_query::reader::search::GiantQueryBudgetTier;
@@ -1768,12 +1766,13 @@ fn pr1_req1_monomer_already_solved_promotes_exact_template_and_preserves_pins() 
         &hits,
         ClusterPin::UserExplicit(forced_cid),
     );
+    // Own-cluster explicit pin still reconciles exact-WT monomer to solved 3K1K_A template (Item 7)
     assert_eq!(
         rep_forced.chains[0]
             .surface_audit
             .as_ref()
             .and_then(|s| s.template_accession.as_deref()),
-        Some("6Y0E_B")
+        Some("3K1K_A")
     );
     assert!(check_report_coherence(&rep_forced).is_empty());
 
@@ -2959,56 +2958,6 @@ fn wave1b_req2_authoritative_ig_veto_predicates() {
         &ps00290,
         &dummy_seq
     ));
-}
-
-#[test]
-fn wave1b_req2_trastuzumab_vh_veto_and_fabi_ortholog_preservation() -> anyhow::Result<()> {
-    // End-to-end: Trastuzumab VH suppresses backup orthologs while FabI enzyme preserves them
-    let fabi_wt = "MKTAYICKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKCLPDGQFEVVHS";
-    let fabi_better = fabi_wt.replace('C', "S");
-    let vh_better = mutate_ascii(TRASTUZUMAB_VH, &[(95, b'D')]);
-    let sto = format!(
-        "# STOCKHOLM 1.0\n#=GF ID VhCluster\n#=GS P01857 DE Centroid\n#=GS P01858 DE Alt\nP01857 {TRASTUZUMAB_VH}\nP01858 {vh_better}\n//\n\
-         # STOCKHOLM 1.0\n#=GF ID FabICluster\n#=GS FABI_ECOLI DE Enoyl-[acyl-carrier-protein] reductase FabI\n\
-         #=GS FABI_SALTY DE Enoyl-[acyl-carrier-protein] reductase FabI\nFABI_ECOLI {fabi_wt}\nFABI_SALTY {fabi_better}\n//\n"
-    );
-    let tmp = tempfile::tempdir()?;
-    let v_path = tmp.path().join("ig_vs_fabi.pvault");
-    let mut w = VaultWriter::new(TopologyMode::Monolithic)
-        .with_entity_kind(VaultEntityKind::FullLengthProtein);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut c| {
-        for m in &mut c.members {
-            m.termini = SequenceTermini::BOTH_INTACT;
-        }
-        w.add_cluster(c)
-    })?;
-    w.finish(&v_path)?;
-    let svc = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
-        &v_path,
-    )?)?));
-
-    let vh_fa = format!(">VH\n{TRASTUZUMAB_VH}");
-    let mut q_vh = ConstructAuditQuery::new(&vh_fa);
-    q_vh.include_rescue = true;
-    let rep_vh = svc.audit_construct(&q_vh)?;
-    assert!(rep_vh.chains[0].backup_orthologs.is_empty());
-    assert_no_code_str(
-        &rep_vh.all_diagnostics(),
-        "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE",
-        "vh_veto",
-    );
-
-    let fabi_fa = format!(">FabI_enzyme\n{fabi_wt}");
-    let mut q_fabi = ConstructAuditQuery::new(&fabi_fa);
-    q_fabi.include_rescue = true;
-    let rep_fabi = svc.audit_construct(&q_fabi)?;
-    assert!(!rep_fabi.chains[0].backup_orthologs.is_empty());
-    assert_has_code_str(
-        &rep_fabi.all_diagnostics(),
-        "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE",
-        "fabi_ok",
-    );
-    Ok(())
 }
 
 #[test]

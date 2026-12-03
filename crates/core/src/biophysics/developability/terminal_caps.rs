@@ -119,6 +119,22 @@ impl TerminalBoundaryCapAuditDto {
         self.cuts_structured_element || self.hydrophobic_overhang
     }
 
+    /// Returns `true` iff this boundary cap audit is a no-op (zero cap defects, no boundary note,
+    /// and no non-trivial snapped trim) and can be omitted cleanly from wire JSON.
+    #[inline]
+    #[must_use]
+    pub const fn is_noop(&self) -> bool {
+        let span_is_noop = match self.snapped_span {
+            None => true,
+            Some(span) => {
+                self.eval_start_1based > 0
+                    && span.start_1based() == self.eval_start_1based
+                    && span.end_1based() == self.eval_end_1based
+            }
+        };
+        !self.has_cap_defect() && self.boundary_note.is_none() && span_is_noop
+    }
+
     /// Returns `true` when the sole terminal boundary cap defect is an uncleaved N-terminal
     /// signal peptide leader (with no C-terminal overhang or 3D DSSP mid-element cut), allowing
     /// `Cytosolic` diagnostics to avoid duplicating `SIGNAL_PEPTIDE_IN_CYTOSOLIC` (`P0-5`).

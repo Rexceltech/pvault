@@ -343,10 +343,6 @@
             "description": "Compute MI_APC/Potts & ΔE.",
             "type": "boolean"
           },
-          "include_rescue": {
-            "description": "Synthesize rescue variants.",
-            "type": "boolean"
-          },
           "intent": {
             "description": "Compartment intent (default: cytosolic).",
             "enum": [

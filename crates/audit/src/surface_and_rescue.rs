@@ -2718,12 +2718,32 @@ pub(crate) fn merge_domain_completeness(
     }
 }
 
+/// Returns `true` iff a cysteine with 3D redox state `state` is non-titratable in Bjellqvist
+/// `pI` under `intent` (`INV-TRUST-REDOX-1`): cytosolic reducing compartments leave structural
+/// disulfides free/titratable and mask only metal-coordinated Cys (`Zn`-fingers, `Fe-S`), while
+/// oxidizing `Secreted`/`Membrane` compartments mask both disulfide-bridged and metal-coordinated Cys.
+#[inline]
+pub(crate) const fn is_cys_non_titratable_for_intent(
+    intent: ConstructCompartmentIntent,
+    state: Option<pvault_3d::CysRedoxState>,
+) -> bool {
+    matches!(
+        (intent, state),
+        (_, Some(pvault_3d::CysRedoxState::MetalCoordinated))
+            | (
+                ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane,
+                Some(pvault_3d::CysRedoxState::DisulfideBridged),
+            )
+    )
+}
+
 fn count_window_non_titratable_cys_in_bounds(
     construct_residues: &[Residue],
     residue_map: &DomainResidueMap,
     bounds: (usize, usize),
     proj: &AtomConstructProjection,
     per_res: &[pvault_3d::ResidueSpatialHotspot],
+    intent: ConstructCompartmentIntent,
 ) -> u16 {
     let mut masked = 0u16;
     for seg in residue_map.segments() {
@@ -2739,13 +2759,7 @@ fn count_window_non_titratable_cys_in_bounds(
             let local_q = seg.local_start0 + (full_q - seg.construct_start0);
             if let Some(a_idx) = proj.construct_to_atom_usize(local_q)
                 && let Some(spot) = per_res.get(a_idx)
-                && matches!(
-                    spot.cys_redox_state,
-                    Some(
-                        pvault_3d::CysRedoxState::DisulfideBridged
-                            | pvault_3d::CysRedoxState::MetalCoordinated
-                    )
-                )
+                && is_cys_non_titratable_for_intent(intent, spot.cys_redox_state)
             {
                 masked = masked.saturating_add(1);
             }
@@ -3102,6 +3116,7 @@ fn record_domain_cys_and_disulfides(
             shared.bounds.mature_raw,
             &dom.proj,
             &hse.per_res,
+            shared.intent,
         ),
     );
     if let Some(c_bounds) = shared.bounds.mature_cropped {
@@ -3113,6 +3128,7 @@ fn record_domain_cys_and_disulfides(
                 c_bounds,
                 &dom.proj,
                 &hse.per_res,
+                shared.intent,
             ));
     }
     if shared.collect_raw_tail {

@@ -727,7 +727,6 @@ fn test_pass2_mcp_summary_spill_and_all_drilldown_resources() -> anyhow::Result<
                 "mutations": muts_128,
                 "scan_mutagenesis_span": [1, 20],
                 "include_epistasis": true,
-                "include_rescue": true,
                 "output_path": out_file.to_string_lossy()
             }
         }),

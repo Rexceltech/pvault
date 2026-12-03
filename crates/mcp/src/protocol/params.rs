@@ -100,7 +100,7 @@ pub fn retired_mcp_field_hint(tool_name: &str, field: &str) -> Option<&'static s
         }
         (
             "pvault_evaluate_construct",
-            "where" | "detail" | "include_curves" | "max_active_cols" | "top_k"
+            "where" | "detail" | "include_curves" | "include_rescue" | "max_active_cols" | "top_k"
             | "pairing_strategy" | "avoid_enzymes",
         ) => Some(
             "trimmed from MCP (uses tuned defaults); use CLI 'pvault audit' or REST POST /api/v1/construct/audit for full flags",
@@ -784,12 +784,6 @@ pub struct EvaluateConstructParams {
         schemars(description = "Compute MI_APC/Potts & ΔE.")
     )]
     pub include_epistasis: Option<bool>,
-    #[serde(default)]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(description = "Synthesize rescue variants.")
-    )]
-    pub include_rescue: bool,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",

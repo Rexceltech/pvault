@@ -722,7 +722,14 @@ pub(super) fn format_audit_construct_text(
             let _ = writeln!(out, "  Post-Crop Resolved Issues:");
             for entry in &pc.resolved_codes {
                 let codes: Vec<&str> = entry.codes.iter().map(|c| c.as_str()).collect();
-                let _ = writeln!(out, "    - Chain #{}: {}", entry.chain_id, codes.join(", "));
+                match entry.chain_id {
+                    Some(cid) => {
+                        let _ = writeln!(out, "    - Chain #{cid}: {}", codes.join(", "));
+                    }
+                    None => {
+                        let _ = writeln!(out, "    - Complex: {}", codes.join(", "));
+                    }
+                }
             }
         }
         append_checks_summary_text(
@@ -1008,7 +1015,6 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
         ch.coiled_coils,
         ch.longest_idr,
     );
-    append_backup_orthologs_text(out, &ch.backup_orthologs);
     if let Some(ref surf) = ch.surface_audit {
         append_surface_audit_provenance_text(out, surf);
     }
@@ -1167,31 +1173,6 @@ fn append_synthesized_variants_text(
             v.predicted_delta_sap_8a,
             v.isoelectric_point,
             v.gravy,
-        );
-    }
-}
-
-fn append_backup_orthologs_text(out: &mut String, orthologs: &[pvault_audit::OrthologBackupDto]) {
-    use std::fmt::Write as _;
-
-    if orthologs.is_empty() {
-        return;
-    }
-    let _ = writeln!(out, "  Backup Orthologs ({}):", orthologs.len());
-    for orth in orthologs {
-        let id_str = orth.pct_id_to_query.map_or_else(
-            || format!("centroid_id={}%", orth.pct_id_to_centroid),
-            |qid| format!("query_id={qid}%"),
-        );
-        let _ = writeln!(
-            out,
-            "    - {} [{}] ({} aa, {id_str}, GRAVY={:+.2}, Cys={}, Aliph={:.0})",
-            orth.accession,
-            orth.taxon_label,
-            orth.seq_len,
-            orth.gravy,
-            orth.cys_count,
-            orth.aliphatic_index,
         );
     }
 }
@@ -1640,7 +1621,7 @@ mod tests {
                     skipped: Vec::new(),
                 },
                 resolved_codes: vec![ChainResolvedCodesDto {
-                    chain_id: 1,
+                    chain_id: Some(1),
                     codes: vec![AuditIssueCode::EndogenousProteaseCleavageSite],
                 }],
                 evaluated_chain_ids: vec![1, 2],
@@ -1727,7 +1708,6 @@ mod tests {
             liability_motifs: Vec::new(),
             compartment_hints: Vec::new(),
             cofactors: Vec::new(),
-            backup_orthologs: Vec::new(),
             cleavage_profile: Some(evaluate_cleavage_and_mature_profile(
                 empty_poly,
                 ConstructCompartmentIntent::Cytosolic,

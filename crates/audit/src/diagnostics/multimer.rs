@@ -486,19 +486,19 @@ fn emit_monomer_assembly_outcome(outcome: &MonomerAssemblyOutcome, sink: &mut Di
                 let noun = format_homomer_stoichiometry_noun(*copies);
                 (
                     format!(
-                        "Experimental template {template_label} is a biological {noun} (Assembly 1 stoichiometry = {copies} identical copies); monomer audit leaves surface patches unmasked."
+                        "Template metadata: crystallographic PDB Assembly 1 for {template_label} lists a {noun} ({copies} identical copies; single-structure PDB Assembly 1 metadata — native solution stoichiometry may differ). Monomer audit leaves oligomerization interfaces unmasked."
                     ),
                     format!(
-                        "Consider auditing this construct as a {copies}-chain homo-oligomer to enable homomeric 3D interface masking (quaternary_interface_mask) and avoid flagging buried oligomerization interfaces as aggregation-prone surface patches."
+                        "If your target assembles as a homo-oligomer in solution, audit it as a multi-chain complex (e.g., {copies} copies per PDB Assembly 1 or verified native stoichiometry) to enable 3D interface masking (quaternary_interface_mask)."
                     ),
                 )
             } else {
                 (
                     format!(
-                        "Experimental template {template_label} contains {copies} copies of this subunit within a {total_chains}-chain biological assembly (Assembly 1); monomer audit leaves surface patches unmasked."
+                        "Template metadata: crystallographic PDB Assembly 1 for {template_label} lists {copies} copies of this subunit within a {total_chains}-chain assembly (single-structure PDB Assembly 1 metadata — native solution stoichiometry may differ). Monomer audit leaves oligomerization interfaces unmasked."
                     ),
                     format!(
-                        "Consider auditing this construct with its oligomeric partners ({copies} copies / {total_chains}-chain assembly) to enable quaternary 3D interface masking (quaternary_interface_mask) and avoid flagging buried oligomerization interfaces as aggregation-prone surface patches."
+                        "If your target assembles with oligomeric partners in solution, audit the multi-chain complex ({copies} copies / {total_chains}-chain PDB Assembly 1 or verified native stoichiometry) to enable 3D interface masking (quaternary_interface_mask)."
                     ),
                 )
             };

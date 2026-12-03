@@ -33,7 +33,6 @@ use crate::chain_eval::{
     apply_secreted_type1_cterm_tm_orientation, partition_chain_motifs,
     partition_chain_motifs_with_posteriors_and_extras,
 };
-use crate::diagnostics::surface_and_evolution::chain_warrants_ortholog_rescue;
 use crate::linkers_orthologs::{
     IgClassifyInput, LabeledDomainSpan, PdomFamilySummary, classify_ig_biology_class,
 };
@@ -2694,22 +2693,17 @@ fn test_wave_a1_ndegron_compartment_and_neo_nterm_gating() {
         ">phe\nMGSSHHHHHHSSGENLYFQFDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS",
     )
     .all_diagnostics();
-    assert_has_code_sev(
-        &d_phe,
-        AuditIssueCode::NDegronHalfLifeRisk,
-        Sev::Warning,
-        "phe",
-    );
+    let phe_nd = find_code(&d_phe, AuditIssueCode::NDegronHalfLifeRisk).expect("phe");
+    assert_eq!(phe_nd.severity, Sev::Info);
+    assert!(phe_nd.message.contains("in vitro"));
 
     let cleaved_asp = ">asp\nMGSSHHHHHHSSGENLYFQDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDQLS";
     let mut q_asp = ConstructAuditQuery::new(cleaved_asp);
     q_asp.host = ExpressionHost::Mammalian;
-    assert_has_code_sev(
-        &svc.audit_construct(&q_asp).expect("asp").all_diagnostics(),
-        AuditIssueCode::NDegronHalfLifeRisk,
-        Sev::Warning,
-        "asp_mam",
-    );
+    let d_asp = svc.audit_construct(&q_asp).expect("asp").all_diagnostics();
+    let asp_nd = find_code(&d_asp, AuditIssueCode::NDegronHalfLifeRisk).expect("asp_mam");
+    assert_eq!(asp_nd.severity, Sev::Info);
+    assert!(asp_nd.message.contains("in vitro"));
     assert_no_code(
         &audit_fasta(&svc, cleaved_asp).all_diagnostics(),
         AuditIssueCode::NDegronHalfLifeRisk,
@@ -5167,7 +5161,6 @@ fn make_cys_scrubbed_variant(
         delta_gravy: 0.0,
         remaining_exposed_free_cys: 2,
         sequence: Some(mut_seq.iter().map(|r| r.to_char()).collect()),
-        fasta_snippet: None,
     }
 }
 
@@ -5713,108 +5706,6 @@ fn w2b_inv5_ph74_buffer_demotion_symmetry_and_nan_fail_closed() {
             assert!(d.remediation.as_deref().is_some_and(|r| r.contains("MES")));
         }
     }
-}
-
-#[test]
-fn w2b_inv6_ortholog_rescue_policy_gate_and_candidate_hygiene() {
-    let mut passing = make_minimal_chain_dto(&parse_res(
-        "MDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK",
-    ));
-    (passing.protein_sol_score, passing.gravy, passing.tm_helices) = (Some(0.42), Some(-0.30), 0);
-    for (intent, rescue, topo, ig, exp) in [
-        (
-            Intent::Cytosolic,
-            false,
-            ChainTopologyClass::Globular,
-            IgBiologyClass::None,
-            false,
-        ),
-        (
-            Intent::Cytosolic,
-            true,
-            ChainTopologyClass::Globular,
-            IgBiologyClass::None,
-            true,
-        ),
-        (
-            Intent::Cytosolic,
-            true,
-            ChainTopologyClass::OuterMembraneBetaBarrel,
-            IgBiologyClass::None,
-            false,
-        ),
-        (
-            Intent::Secreted,
-            true,
-            ChainTopologyClass::Globular,
-            IgBiologyClass::Vhh,
-            false,
-        ),
-    ] {
-        let pol = AuditPolicyContext::new(intent, ExpressionHost::Auto, rescue, false);
-        let bio = ChainBiologyClass {
-            topology: topo,
-            ig_class: ig,
-            ..ChainBiologyClass::default()
-        };
-        assert_eq!(
-            chain_warrants_ortholog_rescue(
-                &passing,
-                pol,
-                bio,
-                crate::chain_eval::Structural3dRegime::UnmodeledNo3d,
-                crate::diagnostics::OneDDiagnosticsContext::default(),
-            ),
-            exp
-        );
-    }
-
-    let wt =
-        "MKTAYICKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKCLPDGQFEVVHSLAKWKRQQIAAALV";
-    let frag =
-        "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKALPDGQFEVVHSLAKWKRQQI-----";
-    let same_sp_short =
-        "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKALPDGQFEVVHSLAKWKRQ-------";
-    let pure_idp =
-        "MDEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEKEK";
-    let porin =
-        "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKALPDGQFEVVHSLAKWKRQQIAAALV";
-    let cyclosporin =
-        "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEEAVQVKVKALPDGQFEVVHSLAKWKRQQIAAALA";
-    let sto = format!(
-        "# STOCKHOLM 1.0\n#=GF ID ORTH_HYG\n\
-         #=GS WT_QUERY DE Target enzyme TaxID=9606\n\
-         #=GS FRAG_OTHER DE Target enzyme (Fragment) TaxID=10090\n\
-         #=GS SAME_SP_SHORT DE Target enzyme isoform TaxID=9606\n\
-         #=GS PURE_IDP DE Disordered homolog TaxID=10090\n\
-         #=GS OMP_PORIN DE Outer membrane porin F TaxID=562\n\
-         #=GS SOL_CYCLOSPORIN DE Peptidyl-prolyl isomerase cyclosporin-binding TaxID=10090\n\
-         WT_QUERY {wt}\nFRAG_OTHER {frag}\nSAME_SP_SHORT {same_sp_short}\nPURE_IDP {pure_idp}\nOMP_PORIN {porin}\nSOL_CYCLOSPORIN {cyclosporin}\n//\n"
-    );
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let v_path = tmp.path().join("orth_hygiene.pvault");
-    let mut w = VaultWriter::new(TopologyMode::Monolithic)
-        .with_entity_kind(pvault_core::types::VaultEntityKind::FullLengthProtein);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut c| {
-        for m in &mut c.members {
-            m.termini = SequenceTermini::BOTH_INTACT;
-        }
-        w.add_cluster(c)
-    })
-    .expect("sto");
-    w.finish(&v_path).expect("finish");
-    let svc = VaultService::new(Arc::new(
-        VaultReader::open(LocalMmapStorage::open(&v_path).expect("mmap")).expect("open"),
-    ));
-    let fasta = format!(">WT_QUERY\n{wt}\n");
-    let mut q = ConstructAuditQuery::new(&fasta);
-    q.include_rescue = true;
-    let accs: Vec<String> = svc.audit_construct(&q).expect("audit").chains[0]
-        .backup_orthologs
-        .iter()
-        .map(|o| o.accession.clone())
-        .collect();
-    assert_eq!(accs, vec!["SOL_CYCLOSPORIN".to_owned()]);
 }
 
 #[test]

@@ -9,7 +9,7 @@ use crate::chain_eval::SequenceComplexityClass;
 use crate::chain_eval::{
     ChainBiologyClass, ChainTopologyClass, CladeAlignmentStats, CladeEvalOutcome,
     ComplexStoichiometryKind, CropAbstentionReason, CropDecision, CropReason, DeepCladeEvidence,
-    DomainCompleteness, ExpressedPolypeptide, FitnessEvalOutcome, FitnessVerdict, IgBiologyClass,
+    DomainCompleteness, ExpressedPolypeptide, FitnessEvalOutcome, FitnessVerdict,
     LinkerEvalOutcome, MatureCargoView, PreparedChainState, RescueTrackOutcome,
     ResolvedSignalPeptide, StructuredLiabilityMotif, SurfaceCysEval,
 };
@@ -28,8 +28,8 @@ use crate::dto::{
     ChainPassedChecksDto, ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto,
     CofactorProvenance, ConstructAuditQuery, ConstructAuditReportDto, ConstructColumnViolationDto,
     ConstructDefectKind, ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
-    DiagnosticActionKind, OrthologBackupDto, PdbSubunitMappingDto, PostCropDeltaDto,
-    SharedPdbAssemblyDto, SynthesizedConstructVariantDto, VariantMutationDto,
+    DiagnosticActionKind, PdbSubunitMappingDto, PostCropDeltaDto, SharedPdbAssemblyDto,
+    SynthesizedConstructVariantDto, VariantMutationDto,
 };
 use crate::fasta_input::parse_audit_chains_tolerant;
 use crate::linkers_orthologs::{
@@ -150,7 +150,6 @@ fn make_variant(id: &str, pi: f32, z: f32) -> SynthesizedConstructVariantDto {
         delta_gravy: 0.0,
         remaining_exposed_free_cys: 0,
         sequence: None,
-        fasta_snippet: None,
     }
 }
 
@@ -815,7 +814,7 @@ fn coherence_rule_40_post_crop_presence_pass_and_bare_tag() {
     r40.post_crop = Some(PostCropDeltaDto {
         evaluated_chain_ids: vec![1],
         resolved_codes: vec![crate::dto::ChainResolvedCodesDto {
-            chain_id: 1,
+            chain_id: Some(1),
             codes: vec![AuditIssueCode::SignalPeptideInCytosolic],
         }],
         ..PostCropDeltaDto::default()
@@ -889,7 +888,7 @@ fn coherence_rule_40_post_crop_whole_code_and_anchor_fallback() {
         evaluated_chain_ids: vec![1],
         issues: vec![warn_a],
         resolved_codes: vec![crate::dto::ChainResolvedCodesDto {
-            chain_id: 1,
+            chain_id: Some(1),
             codes: vec![AuditIssueCode::SignalPeptideInCytosolic],
         }],
         checks: AuditChecksSummaryDto::default(),
@@ -1743,12 +1742,8 @@ fn phase_a_alpha6_homomer_mask_propagation_and_coevolution_skip() {
     );
     for ch in &rep.chains[1..] {
         assert_eq!(
-            (
-                ch.identical_to_chain_id,
-                ch.status,
-                ch.backup_orthologs.is_empty()
-            ),
-            (Some(1), ConstructPreFlightStatus::Warning, true)
+            (ch.identical_to_chain_id, ch.status),
+            (Some(1), ConstructPreFlightStatus::Warning)
         );
         assert!(diags.iter().all(|d| d.chain_id != Some(ch.chain_id)));
     }
@@ -1968,7 +1963,6 @@ fn evaluate_homomer_with_synthetic_mask(
             partition: &partition,
             cargo_partition: &partition,
             chain_spines: &spines,
-            paired_tax_ids: &[],
             stoichiometry: ComplexStoichiometryKind::Homomer,
             opt_out_collapse_mask: ComplexOptOutCollapseMask::NONE,
         },
@@ -2047,10 +2041,7 @@ fn phase_a_homomer_class_memoization_mask_union_and_input_isolation() {
     );
     for cid in [2u32, 3u32] {
         let idx = usize::try_from(cid - 1).expect("idx");
-        assert!(
-            report.chains[idx].backup_orthologs.is_empty()
-                && report.chains[idx].surface_audit.is_none()
-        );
+        assert!(report.chains[idx].surface_audit.is_none());
         assert_eq!(
             report.chains[0].surface_audit,
             report.resolve_chain(cid).expect("res").surface_audit
@@ -2236,7 +2227,7 @@ fn p3d_v4_biomt_homodimer_crystal_monomer_and_native_homooligomer_info() {
         (info_d.severity, info_d.chain_id),
         (ConstructDiagnosticSeverity::Info, Some(1))
     );
-    assert!(info_d.message.contains("biological homodimer"));
+    assert!(info_d.message.contains("crystallographic PDB Assembly 1"));
     assert_eq!(resolved_masked_count(&rep_m, 1), 0);
 
     // 3. Monomer audit on hetero-oligomer (copies=2, total=4) & true monomer (copies=1, total=1)
@@ -2258,7 +2249,7 @@ fn p3d_v4_biomt_homodimer_crystal_monomer_and_native_homooligomer_info() {
         find_code(&het_diags, AuditIssueCode::PdbNativeHomooligomerInfo)
             .expect("het info")
             .message
-            .contains("2 copies of this subunit within a 4-chain biological assembly")
+            .contains("2 copies of this subunit within a 4-chain assembly")
     );
     assert_no_code(
         &run_mono("1MON_A", 1, 1).all_diagnostics(),
@@ -2889,41 +2880,6 @@ fn rw11_template_mutation_gate_and_sap_ortholog_gating() {
         )
         .is_empty()
     );
-
-    let mut sap_ch = make_minimal_chain_dto(&seq40);
-    sap_ch.gravy = Some(-0.5);
-    sap_ch.surface_audit = Some(ChainSurfaceAuditDto {
-        max_sap_8a: 0.95,
-        ..default_surface_audit()
-    });
-    sap_ch.backup_orthologs = vec![OrthologBackupDto {
-        seq_id: 2,
-        accession: "ORTH_01".to_owned(),
-        taxon_label: "Thermus".to_owned(),
-        seq_len: 40,
-        pct_id_to_centroid: 70,
-        pct_id_to_query: Some(68),
-        tm_helices: 0,
-        gravy: -0.6,
-        cys_count: 0,
-        aliphatic_index: 80.0,
-        sequence: None,
-    }];
-    let sap_d = TestDiagFixtureSpec::new(&sap_ch)
-        .post_sp_cys(0)
-        .clade(CladeEvalOutcome::NoCluster)
-        .surface_cys(SurfaceCysEval::Skipped)
-        .linker(LinkerEvalOutcome::SingleDomain {
-            span: cspan(1, 40),
-            label: String::new(),
-        })
-        .crop_decision(CropDecision::NotNeeded)
-        .emit();
-    assert_no_code(
-        &sap_d,
-        AuditIssueCode::SolubleOrthologRescueAvailable,
-        "rw11 sap gating",
-    );
 }
 
 #[test]
@@ -3159,7 +3115,7 @@ fn pr2_rw8_pyroglutamate_sp1_vs_engineered_protease_tiering() {
         d_tev
             .remediation
             .as_deref()
-            .is_some_and(|r| r.contains("Gly-Ser spacer"))
+            .is_some_and(|r| !r.contains("Gly-Ser spacer"))
     );
     let d_blk = run_pyro(
         'Q',
@@ -3292,9 +3248,9 @@ fn assert_count_conservation(r: &ConstructAuditReportDto) {
 
 #[test]
 fn pass2_normalized_wire_conservation_homomer_stubs_and_detail_matrix() {
-    let svc = open_sto_vault(&format!(
-        "# STOCKHOLM 1.0\n#=GF ID T4L_Fam\nP00720 {CANONICAL_T4L}\n//\n"
-    ));
+    let svc = TestVaultBuilder::new()
+        .deep_cluster("T4L_Fam", "P00720", CANONICAL_T4L, &[10, 20])
+        .build();
     let mono_fasta = format!(">t4l_wt\n{CANONICAL_T4L}");
 
     // 1. Count conservation & checks vs issues split
@@ -3472,7 +3428,6 @@ fn domain_adts_preserve_snake_case_wire_representation() {
         (DiagnosticActionKind::StripSignal, "strip_signal"),
         (DiagnosticActionKind::SwitchIntent, "switch_intent"),
         (DiagnosticActionKind::ApplyPross, "apply_pross"),
-        (DiagnosticActionKind::SwapOrtholog, "swap_ortholog"),
         (DiagnosticActionKind::OpenPdb, "open_pdb"),
     ] {
         assert_eq!(
@@ -3960,7 +3915,7 @@ fn audit_polish_6_clade_fail_closed_and_protease_n_degron_remediation() {
         .remediation
         .as_deref()
         .unwrap_or("");
-    assert!(rem.contains("Gly, Ser, or Ala spacer") && rem.contains("TEV"));
+    assert!(rem.contains("TEV") && rem.contains("in vitro") && !rem.contains("spacer"));
     assert!(!rem.contains("avoid flush SUMO") && !rem.contains("use a TEV/3C protease site"));
 }
 
@@ -4263,37 +4218,6 @@ fn wave0_topology_classification_and_ig_v_ortholog_veto() {
         cls_topo(0, false, &["cell_outer_membrane".to_owned()]),
         ChainTopologyClass::OuterMembraneBetaBarrel
     );
-
-    let gpx1_res = parse_res(GPX1_LIKE_SEQ);
-    let mut ig_ch = make_minimal_chain_dto(&gpx1_res);
-    ig_ch.backup_orthologs = vec![OrthologBackupDto {
-        seq_id: 1,
-        accession: "ORTH_IG".to_owned(),
-        taxon_label: "Homo sapiens".to_owned(),
-        seq_len: 120,
-        pct_id_to_centroid: 90,
-        pct_id_to_query: Some(85),
-        tm_helices: 0,
-        gravy: -0.3,
-        cys_count: 2,
-        aliphatic_index: 70.0,
-        sequence: Some("A".repeat(120)),
-    }];
-    let ig_d = TestDiagFixtureSpec::new(&ig_ch)
-        .intent(ConstructCompartmentIntent::Secreted)
-        .biology(ChainBiologyClass {
-            ig_class: IgBiologyClass::Vhh,
-            ..ChainBiologyClass::default()
-        })
-        .post_sp_cys(2)
-        .clade(CladeEvalOutcome::NoCluster)
-        .pross(RescueTrackOutcome::NotRequested)
-        .serp(RescueTrackOutcome::NotRequested)
-        .surface_cys(SurfaceCysEval::Skipped)
-        .linker(LinkerEvalOutcome::Unannotated)
-        .crop_decision(CropDecision::NotNeeded)
-        .emit();
-    assert_no_code_str(&ig_d, "SOLUBLE_ORTHOLOG_RESCUE_AVAILABLE", "ig_v veto");
 }
 
 #[test]
@@ -5595,9 +5519,10 @@ fn lane1b_req4_mammalian_ndegron_prose_p50_and_cpro() {
         .as_deref()
         .unwrap_or("");
     assert!(
-        rem_cp.contains("2-aa Ser-Ala spacer")
-            && rem_cp.contains("ENLYFQ|SA")
-            && !rem_cp.contains("Insert a stabilizing Gly, Ser, or Ala spacer")
+        rem_cp.contains("GID4")
+            && rem_cp.contains("in vitro")
+            && !rem_cp.contains("ENLYFQ|SA")
+            && !rem_cp.contains("spacer")
     );
     assert_coherent(
         &wrap_report(
@@ -5619,12 +5544,14 @@ fn lane1b_req4_hrv3c_ecoli_abstention_and_r50_coherence() {
     ));
     ch_hrv.protein_sol_score = None;
     let d_hrv = eval_cytosolic_host_diags(&ch_hrv, ExpressionHost::Mammalian);
+    let hrv_nd = find_code(&d_hrv, AuditIssueCode::NDegronHalfLifeRisk).expect("hrv");
+    assert_eq!(hrv_nd.severity, ConstructDiagnosticSeverity::Info);
+    assert!(hrv_nd.message.contains("in vitro") && hrv_nd.message.contains("HRV-3C"));
     assert!(
-        find_code(&d_hrv, AuditIssueCode::NDegronHalfLifeRisk)
-            .expect("hrv")
+        hrv_nd
             .remediation
             .as_deref()
-            .is_some_and(|r| r.contains("TEV") && r.contains("avoid HRV-3C"))
+            .is_some_and(|r| r.contains("in vitro") && !r.contains("spacer"))
     );
     assert_coherent(
         &wrap_report(
@@ -7977,4 +7904,270 @@ fn diagnostics_tone_pass_zero_all_caps_imperatives() {
             }
         }
     }
+}
+
+#[test]
+fn chainsaw_items_1_3_5_11_21_23_24_25_trust_gates_and_bloat_cuts() {
+    // 1. Item 1: NUCLEOTIDE_LIKE_SEQUENCE never cites dead `dna_input_mode`.
+    let svc = TestVaultBuilder::new()
+        .deep_cluster("T4L_Fam", "P00720", CANONICAL_T4L, &[10, 20])
+        .build();
+    let dna_rep = audit_fasta(
+        &svc,
+        ">dna_like\nATGCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGA\n",
+    );
+    for issue in &dna_rep.issues {
+        assert!(!issue.message.contains("dna_input_mode"));
+        assert!(
+            !issue
+                .remediation
+                .as_deref()
+                .is_some_and(|r| r.contains("dna_input_mode"))
+        );
+    }
+
+    // 2. Items 3 & 5: MWCHYNFQPK x 14 (unverified synthetic repeat) returns Unverified + pass_count == 0
+    //    across Full, Standard, and Summary detail levels.
+    let synth = "MWCHYNFQPK".repeat(14);
+    let synth_fa = format!(">synth14\n{synth}\n");
+    for detail in [
+        AuditDetailLevel::Full,
+        AuditDetailLevel::Standard,
+        AuditDetailLevel::Summary,
+    ] {
+        let mut q = ConstructAuditQuery::new(&synth_fa);
+        q.detail = detail;
+        let rep = svc.audit_construct(&q).expect("synth14 audit");
+        assert_eq!(
+            rep.status,
+            ConstructPreFlightStatus::Unverified,
+            "Unverified sequence must never report NoIssuesFound in {detail:?}"
+        );
+        assert_eq!(
+            rep.pass_count, 0,
+            "Unverified sequence must have zero vacuous passes in {detail:?}"
+        );
+        assert_coherent(&rep, "synth14 unverified");
+    }
+
+    // 3. Items 11, 23, 25: zero `include_rescue=true` prose, no-op boundary_cap/soluble_core_crop
+    //    omitted in Full detail, and 2dp rounding on charge_curve_ph55_95.
+    let capped_soluble = format!(">capped\nMGSSDGSTQ{CANONICAL_T4L}QSGSDGSS\n");
+    let mut q_full = ConstructAuditQuery::new(&capped_soluble);
+    q_full.detail = AuditDetailLevel::Full;
+    q_full.include_curves = true;
+    let rep_full = svc.audit_construct(&q_full).expect("capped full");
+    for issue in &rep_full.issues {
+        assert!(!issue.message.contains("include_rescue=true"));
+        assert!(
+            !issue
+                .remediation
+                .as_deref()
+                .is_some_and(|r| r.contains("include_rescue=true"))
+        );
+    }
+    assert!(
+        rep_full.chains[0].boundary_cap_audit.is_none(),
+        "No-op boundary_cap_audit must be omitted in Full detail"
+    );
+    assert!(
+        rep_full.chains[0].soluble_core_crop.is_none(),
+        "No-op soluble_core_crop must be omitted in Full detail"
+    );
+    let curve = rep_full.chains[0]
+        .buffer_audit
+        .as_ref()
+        .and_then(|b| b.charge_curve_ph55_95)
+        .expect("curve");
+    for &v in &curve {
+        assert!(
+            ((v * 100.0).round() - v * 100.0).abs() < 1e-4,
+            "charge_curve_ph55_95 value {v} must be rounded to 2dp"
+        );
+    }
+}
+
+#[test]
+fn chainsaw_items_6_9_redox_parity_multi_hit_motifs_and_isoelectric_cutoffs() {
+    use crate::surface_and_rescue::is_cys_non_titratable_for_intent;
+    use pvault_3d::CysRedoxState;
+
+    // 1. Item 6a: Cytosolic reducing intent leaves structural disulfides titratable in pI (masking
+    //    only metal-coordinated Cys), so human lysozyme (4 SS = 8 Cys) matches reduced pI ~9.38.
+    assert!(!is_cys_non_titratable_for_intent(
+        ConstructCompartmentIntent::Cytosolic,
+        Some(CysRedoxState::DisulfideBridged)
+    ));
+    assert!(is_cys_non_titratable_for_intent(
+        ConstructCompartmentIntent::Cytosolic,
+        Some(CysRedoxState::MetalCoordinated)
+    ));
+    assert!(is_cys_non_titratable_for_intent(
+        ConstructCompartmentIntent::Secreted,
+        Some(CysRedoxState::DisulfideBridged)
+    ));
+    let lys_mature = "KVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGYNTRATNYNAGDRSTDYGIFQINSRYWCNDGKTPGAVNACHLSCSALLQDNIADAVACAKRVVRDPQGIRAWVAWRNRCQNRDVRQYVQGCGV";
+    let lys_res = parse_res(lys_mature);
+    let buf_cyto =
+        pvault_core::biophysics::evaluate_isoelectric_buffer_audit_with_masked_cys(&lys_res, 0);
+    let buf_sec =
+        pvault_core::biophysics::evaluate_isoelectric_buffer_audit_with_masked_cys(&lys_res, 8);
+    assert!(
+        (buf_cyto.active_pi - 9.38).abs() < 0.20,
+        "Cytosolic human lysozyme pI must match reduced ~9.38, got {}",
+        buf_cyto.active_pi
+    );
+    assert!(
+        buf_sec.active_pi > 10.0,
+        "Secreted oxidized human lysozyme pI must exceed 10.0, got {}",
+        buf_sec.active_pi
+    );
+
+    // 2. Item 9a & 9b: multi-hit liability_motifs (+N more) and exact ISOELECTRIC_CRASH_PH74 tier cutoff
+    let multi = crate::chain_eval::StructuredLiabilityMotif::from_parts_with_hits(
+        "nglyc",
+        "N-Glycosylation Sequon",
+        Some(cspan(51, 54)),
+        3,
+    );
+    assert!(
+        multi.display.contains("[51..=54] (+2 more)"),
+        "Expected (+2 more), got {}",
+        multi.display
+    );
+    let seq60 = parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
+    let mut ch_warn = make_minimal_chain_dto(&seq60);
+    ch_warn.protein_sol_score = Some(0.30);
+    ch_warn.buffer_audit = Some(IsoelectricBufferAuditDto {
+        in_precipitation_zone: true,
+        active_pi: 7.25,
+        net_charge_ph74: -0.5,
+        charge_mes_ph60: 3.0,
+        charge_epps_ph85: -4.0,
+        recommended_acidic_buffer: Some("MES pH 6.0"),
+        recommended_acidic_charge: Some(3.0),
+        recommended_basic_buffer: Some("EPPS pH 8.5"),
+        recommended_basic_charge: Some(-4.0),
+        charge_curve_ph55_95: None,
+        non_titratable_cys_masked: 0,
+    });
+    let d_warn = TestDiagFixtureSpec::new(&ch_warn)
+        .clade(CladeEvalOutcome::NoCluster)
+        .surface_cys(SurfaceCysEval::Skipped)
+        .linker(LinkerEvalOutcome::Unannotated)
+        .crop_decision(CropDecision::NotNeeded)
+        .emit();
+    let iso_w = find_code(&d_warn, AuditIssueCode::IsoelectricCrashPh74).expect("iso warn");
+    assert_eq!(iso_w.severity, ConstructDiagnosticSeverity::Warning);
+    assert!(iso_w.message.contains("<= 0.30"), "got: {}", iso_w.message);
+    ch_warn.buffer_audit.as_mut().expect("buf").active_pi = 7.00;
+    let d_info = TestDiagFixtureSpec::new(&ch_warn)
+        .clade(CladeEvalOutcome::NoCluster)
+        .surface_cys(SurfaceCysEval::Skipped)
+        .linker(LinkerEvalOutcome::Unannotated)
+        .crop_decision(CropDecision::NotNeeded)
+        .emit();
+    let iso_i = find_code(&d_info, AuditIssueCode::IsoelectricCrashPh74).expect("iso info");
+    assert_eq!(iso_i.severity, ConstructDiagnosticSeverity::Info);
+    assert!(iso_i.message.contains("<= 0.50"), "got: {}", iso_i.message);
+}
+
+#[test]
+fn chainsaw_items_15_16_17_18_9c_rollup_post_crop_provenance_and_pdb_cov() {
+    let seq60 = parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
+    let mut ch1 = make_minimal_chain_dto(&seq60);
+    ch1.chain_id = 1;
+    let mut ch2 = make_minimal_chain_dto(&seq60);
+    ch2.chain_id = 2;
+    let mut rep_nd = ConstructAuditReportDto {
+        intent: ConstructCompartmentIntent::Secreted,
+        chains: vec![ch1, ch2],
+        checks: AuditChecksSummaryDto {
+            skipped: vec![
+                SkippedCheckDto {
+                    code: AuditSkippedCode::NDegronSkipped,
+                    reason: "Cytosolic N-degron skipped in secreted compartment.".to_owned(),
+                    chain_id: Some(1),
+                },
+                SkippedCheckDto {
+                    code: AuditSkippedCode::NDegronSkipped,
+                    reason: "Cytosolic N-degron skipped in secreted compartment.".to_owned(),
+                    chain_id: Some(2),
+                },
+            ],
+            ..AuditChecksSummaryDto::default()
+        },
+        ..ConstructAuditReportDto::default()
+    };
+    crate::fasta_input::recompute_normalized_report_counts_and_sort(&mut rep_nd);
+    assert_eq!(rep_nd.checks.skipped.len(), 1);
+    assert_eq!(rep_nd.checks.skipped[0].chain_id, None);
+    assert!(
+        rep_nd.checks.skipped[0]
+            .reason
+            .starts_with("All 2 unique chains:")
+    );
+
+    // 4. Item 16: Cropped chain with max_sap_8a >= 1.65 retains HYDROPHOBIC_SURFACE_PATCH_3D in post_crop.issues
+    let mut ch_sap = make_minimal_chain_dto(&seq60);
+    ch_sap.surface_audit = Some(ChainSurfaceAuditDto {
+        max_sap_8a: 1.85,
+        folded_surface_residues_count: 55,
+        ..default_surface_audit()
+    });
+    let raw_em = TestDiagFixtureSpec::new(&ch_sap)
+        .clade(CladeEvalOutcome::NoCluster)
+        .linker(LinkerEvalOutcome::Unannotated)
+        .crop_decision(CropDecision::NotNeeded)
+        .emit_raw();
+    let pc_em = TestDiagFixtureSpec::new(&ch_sap)
+        .slice_kind(crate::diagnostics::SliceKind::CroppedCore {
+            crop_span: cspan(10, 55),
+            raw_has_native_leading_sp: false,
+        })
+        .clade(CladeEvalOutcome::NoCluster)
+        .linker(LinkerEvalOutcome::Unannotated)
+        .crop_decision(CropDecision::NotNeeded)
+        .emit_raw();
+    let deduped = crate::diagnostics::dedup_post_crop_against_raw(&raw_em, pc_em);
+    let pc_flat = flatten_check_emissions(&deduped.emissions, std::slice::from_ref(&ch_sap));
+    assert_has_code(
+        &pc_flat,
+        AuditIssueCode::HydrophobicSurfacePatch3d,
+        "Cropped chain with unchanged max_sap_8a >= 1.65 must retain HYDROPHOBIC_SURFACE_PATCH_3D in post_crop.issues",
+    );
+
+    // 5. Item 17 is verified in `diagnostics::tier1_post_crop_scope_tests::chainsaw_item17_complex_buffer_ph_conflict_records_resolved_none_chain_id`
+    // (preserving `INV-AUDIT-WRITEONLY-SINK-1` without widening `DiagnosticSink` visibility).
+
+    // 6. Item 18: Moderate3dWith1dSignal variant exists and compares distinct from Fallback1d
+    assert_ne!(
+        pvault_core::biophysics::DisorderSpanProvenance::Moderate3dWith1dSignal,
+        pvault_core::biophysics::DisorderSpanProvenance::Fallback1d
+    );
+
+    // 7. Item 9c: reconcile_shared_pdb_assembly_coverage_with_chains reconciles cov_query
+    let mut ch_cov = make_minimal_chain_dto(&seq60);
+    ch_cov.surface_audit = Some(ChainSurfaceAuditDto {
+        template_accession: Some("4CFF_A".to_owned()),
+        template_coverage_pct: Some(81),
+        ..default_surface_audit()
+    });
+    let mut asms = vec![SharedPdbAssemblyDto {
+        pdb_id: "4CFF".to_owned(),
+        subunit_mappings: vec![PdbSubunitMappingDto {
+            query_chain_id: 1,
+            pdb_chain: "A".to_owned(),
+            template_accession: "4CFF_A".to_owned(),
+            pct_id_1d: 99,
+            cov_query: 51,
+            tm_score: 0.92,
+        }],
+        max_pct_id_1d: 99,
+        max_cov_query: 51,
+        max_tm_score: 0.92,
+    }];
+    crate::reconcile_shared_pdb_assembly_coverage_with_chains(&[ch_cov], &mut asms);
+    assert_eq!(asms[0].subunit_mappings[0].cov_query, 81);
+    assert_eq!(asms[0].max_cov_query, 81);
 }

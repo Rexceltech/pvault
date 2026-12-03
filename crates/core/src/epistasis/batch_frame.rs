@@ -106,6 +106,7 @@ pub(super) struct ConstructDiffOutcome {
     pub(super) overhang_mpnn_nats: f32,
     pub(super) mpnn_overhang_poisoned: bool,
     pub(super) unscored_positions: Vec<ConstructPos1>,
+    pub(super) unmodeled_3d_sites: Vec<ConstructPos1>,
     pub(super) events: Vec<ConstructMutationEvent>,
     pub(super) top_defect: Option<String>,
 }
@@ -119,6 +120,7 @@ struct DiffAccumulator {
     overhang_mpnn_nats: f32,
     mpnn_overhang_poisoned: bool,
     unscored_positions: Vec<ConstructPos1>,
+    unmodeled_3d_sites: Vec<ConstructPos1>,
     events: Vec<ConstructMutationEvent>,
     worst_defect: Option<(f32, String)>,
 }
@@ -180,6 +182,17 @@ impl DiffAccumulator {
 
         if let Some(col_idx) = col_opt {
             self.s_msa_count = self.s_msa_count.saturating_add(1);
+            if let Some(mpnn) = mpnn_context
+                && let Some(pos1) = pos1_opt
+                && mpnn
+                    .col_to_mpnn_atom
+                    .get(col_idx)
+                    .copied()
+                    .flatten()
+                    .is_none_or(|atom_idx| atom_idx >= mpnn.ddg_log_odds.len())
+            {
+                self.unmodeled_3d_sites.push(pos1);
+            }
             let (delta, has_3d_site) =
                 table.fused_single_site_delta_e_for_defect(col_idx, ref_aa, cand_aa, mpnn_context);
             self.update_defect(
@@ -199,39 +212,51 @@ impl DiffAccumulator {
 
         // Outside MSA envelope: attempt single-SSOT 3D-only overhang calibration.
         let mut scored_3d = false;
-        if let Some(mpnn) = mpnn_context
-            && let Some(atom_idx) = mpnn
+        if let Some(mpnn) = mpnn_context {
+            let overhang_atom = mpnn
                 .ref_to_mpnn_atom
                 .and_then(|map| frame.mpnn_atom_for_raw_pos(map, r_idx))
-            && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
-        {
-            match mpnn_relative_ddg(row, ref_aa, cand_aa) {
-                MpnnRelativeDdg::NonCanonicalResidue => {}
-                MpnnRelativeDdg::NonFiniteTensor => {
-                    self.mpnn_overhang_poisoned = true;
-                }
-                MpnnRelativeDdg::Finite(ddg) => {
-                    let site_rel = mpnn
-                        .atom_reliability
-                        .and_then(|rel| rel.get(atom_idx).copied());
-                    let cofactor_blind = mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
-                    if let Some(overhang_bits) = mpnn
-                        .scale
-                        .combine_3d_only_overhang_site_with_safety(ddg, site_rel, cofactor_blind)
-                    {
-                        scored_3d = true;
-                        self.s_3d_count = self.s_3d_count.saturating_add(1);
-                        self.overhang_composite_bits += overhang_bits;
-                        self.overhang_mpnn_nats += ddg;
-                        self.update_defect(
-                            overhang_bits,
-                            format!(
-                                "{}{}{} (3D:{ddg:+.2} nats)",
-                                ref_aa.to_char(),
-                                q_pos1_disp,
-                                cand_aa.to_char()
-                            ),
-                        );
+                .filter(|&atom_idx| atom_idx < mpnn.ddg_log_odds.len());
+            if overhang_atom.is_none()
+                && mpnn.ref_to_mpnn_atom.is_some()
+                && let Some(pos1) = pos1_opt
+            {
+                self.unmodeled_3d_sites.push(pos1);
+            }
+            if let Some(atom_idx) = overhang_atom
+                && let Some(row) = mpnn.ddg_log_odds.get(atom_idx)
+            {
+                match mpnn_relative_ddg(row, ref_aa, cand_aa) {
+                    MpnnRelativeDdg::NonCanonicalResidue => {}
+                    MpnnRelativeDdg::NonFiniteTensor => {
+                        self.mpnn_overhang_poisoned = true;
+                    }
+                    MpnnRelativeDdg::Finite(ddg) => {
+                        let site_rel = mpnn
+                            .atom_reliability
+                            .and_then(|rel| rel.get(atom_idx).copied());
+                        let cofactor_blind = mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
+                        if let Some(overhang_bits) =
+                            mpnn.scale.combine_3d_only_overhang_site_with_safety(
+                                ddg,
+                                site_rel,
+                                cofactor_blind,
+                            )
+                        {
+                            scored_3d = true;
+                            self.s_3d_count = self.s_3d_count.saturating_add(1);
+                            self.overhang_composite_bits += overhang_bits;
+                            self.overhang_mpnn_nats += ddg;
+                            self.update_defect(
+                                overhang_bits,
+                                format!(
+                                    "{}{}{} (3D:{ddg:+.2} nats)",
+                                    ref_aa.to_char(),
+                                    q_pos1_disp,
+                                    cand_aa.to_char()
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -247,6 +272,7 @@ impl DiffAccumulator {
         r_span: core::ops::Range<usize>,
         flank_q1: (Option<u16>, Option<u16>),
         penalty_hint: Option<f32>,
+        mpnn_context: Option<BatchMpnnContext<'_>>,
     ) {
         let (start_r, end_r_exclusive) = (r_span.start, r_span.end);
         if end_r_exclusive <= start_r {
@@ -258,6 +284,30 @@ impl DiffAccumulator {
         let end1 = u16::try_from(end_r_exclusive).unwrap_or(u16::MAX);
         self.events
             .push(ConstructMutationEvent::DelSpan { start1, end1 });
+
+        if let Some(mpnn) = mpnn_context {
+            for r in start_r..end_r_exclusive {
+                let is_unmodeled = if let Some(col_idx) = frame.pos_to_col.get(r).copied().flatten()
+                {
+                    mpnn.col_to_mpnn_atom
+                        .get(col_idx)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|atom_idx| atom_idx >= mpnn.ddg_log_odds.len())
+                } else if let Some(map) = mpnn.ref_to_mpnn_atom {
+                    frame
+                        .mpnn_atom_for_raw_pos(map, r)
+                        .is_none_or(|atom_idx| atom_idx >= mpnn.ddg_log_odds.len())
+                } else {
+                    false
+                };
+                if is_unmodeled
+                    && let Some(pos1) = u16::try_from(r + 1).ok().and_then(ConstructPos1::new)
+                {
+                    self.unmodeled_3d_sites.push(pos1);
+                }
+            }
+        }
 
         let any_msa = (start_r..end_r_exclusive)
             .any(|r| frame.pos_to_col.get(r).copied().flatten().is_some());
@@ -336,6 +386,8 @@ impl DiffAccumulator {
     fn into_outcome(mut self) -> ConstructDiffOutcome {
         self.unscored_positions.sort_unstable();
         self.unscored_positions.dedup();
+        self.unmodeled_3d_sites.sort_unstable();
+        self.unmodeled_3d_sites.dedup();
         let top_defect = match self.worst_defect {
             Some((_, desc)) => Some(desc),
             None => (self.mutated_sites == 0).then(|| "WT".to_owned()),
@@ -348,6 +400,7 @@ impl DiffAccumulator {
             overhang_mpnn_nats: self.overhang_mpnn_nats,
             mpnn_overhang_poisoned: self.mpnn_overhang_poisoned,
             unscored_positions: self.unscored_positions,
+            unmodeled_3d_sites: self.unmodeled_3d_sites,
             events: self.events,
             top_defect,
         }
@@ -519,6 +572,7 @@ fn record_projected_interior_diffs(
                     (slices.r_offset + prev_r + 1)..(slices.r_offset + local_r),
                     (after1, before1),
                     rel_indel_hint,
+                    mpnn_context,
                 );
             }
             if q_idx > prev_q + 1 {
@@ -560,6 +614,7 @@ fn record_terminal_indel_diffs(
     slices: DiffSlicePair<'_>,
     extrema: AlignedExtrema,
     rel_indel_hint: Option<f32>,
+    mpnn_context: Option<BatchMpnnContext<'_>>,
 ) {
     if let Some(f_r) = extrema.first_r
         && f_r > 0
@@ -583,6 +638,7 @@ fn record_terminal_indel_diffs(
                 slices.r_offset..(slices.r_offset + f_r),
                 (None, before1),
                 rel_indel_hint,
+                mpnn_context,
             );
         }
     }
@@ -597,6 +653,7 @@ fn record_terminal_indel_diffs(
             (slices.r_offset + l_r + 1)..(slices.r_offset + slices.parent_slice.len()),
             (after1, None),
             rel_indel_hint,
+            mpnn_context,
         );
     }
     if let Some(f_q) = extrema.first_q
@@ -1208,6 +1265,14 @@ pub(super) fn analyze_parent_anchored_construct_diff(
         mpnn_context,
         rel_indel_hint,
     );
-    record_terminal_indel_diffs(&mut acc, table, frame, slices, extrema, rel_indel_hint);
+    record_terminal_indel_diffs(
+        &mut acc,
+        table,
+        frame,
+        slices,
+        extrema,
+        rel_indel_hint,
+        mpnn_context,
+    );
     acc.into_outcome()
 }
