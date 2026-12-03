@@ -508,15 +508,7 @@ impl HitAlignmentSummary {
         let e_a = usize::from(self.target_span.end_1based());
         let s_b = usize::from(other.target_span.start_1based());
         let e_b = usize::from(other.target_span.end_1based());
-        if e_a < s_a || e_b < s_b {
-            return false;
-        }
-        let len_a = e_a - s_a + 1;
-        let len_b = e_b - s_b + 1;
-        let shorter = len_a.min(len_b);
-        if shorter == 0 {
-            return false;
-        }
+        let shorter = self.target_span.len().min(other.target_span.len());
         let ov_s = s_a.max(s_b);
         let ov_e = e_a.min(e_b);
         let ov_len = if ov_e >= ov_s { ov_e - ov_s + 1 } else { 0 };
@@ -697,18 +689,10 @@ impl StemPolymerEntity {
                 .or_insert(rec);
         }
         for (u, summary) in other.class_best {
-            let mut slot = self.class_best.remove(&u);
-            upsert_best_hit(&mut slot, summary);
-            if let Some(best) = slot {
-                self.class_best.insert(u, best);
-            }
+            upsert_best_hit_entry(&mut self.class_best, u, summary);
         }
         for (c_idx, summary) in other.chain_best {
-            let mut slot = self.chain_best.remove(&c_idx);
-            upsert_best_hit(&mut slot, summary);
-            if let Some(best) = slot {
-                self.chain_best.insert(c_idx, best);
-            }
+            upsert_best_hit_entry(&mut self.chain_best, c_idx, summary);
         }
     }
 }
@@ -741,12 +725,12 @@ impl ParalogWitness {
     }
 }
 
-pub(super) fn build_query_equivalence_classes(
+pub(super) fn build_query_equivalence_classes_for_indices(
     parsed_chains: &[ParsedFastaChain],
-    num_chains: usize,
-) -> (Vec<QueryEquivalenceClass>, Vec<usize>) {
+    indices: impl IntoIterator<Item = usize>,
+) -> Vec<QueryEquivalenceClass> {
     let mut classes: Vec<QueryEquivalenceClass> = Vec::new();
-    for idx in 0..num_chains {
+    for idx in indices {
         if let Some(pc) = parsed_chains.get(idx) {
             let canon = crate::sibling_assembly::canonical_cargo_core_key(&pc.residues);
             if let Some(existing) = classes
@@ -770,6 +754,14 @@ pub(super) fn build_query_equivalence_classes(
         }
     }
     classes.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
+    classes
+}
+
+pub(super) fn build_query_equivalence_classes(
+    parsed_chains: &[ParsedFastaChain],
+    num_chains: usize,
+) -> (Vec<QueryEquivalenceClass>, Vec<usize>) {
+    let classes = build_query_equivalence_classes_for_indices(parsed_chains, 0..num_chains);
     let mut chain_to_class = vec![0usize; num_chains];
     for (u, cls) in classes.iter().enumerate() {
         for &c_idx in &cls.chain_indices {
@@ -927,25 +919,6 @@ fn is_valid_biomt_assembly1_op(op: &RawAssemblyOp) -> bool {
     (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0 && op.is_valid_proper_se3()
 }
 
-fn stem_has_valid_biomt_assembly1_ops(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    merged: &[StemPolymerEntity],
-) -> bool {
-    merged.iter().any(|ent| {
-        ent.pdb_chains.values().any(|rec| {
-            rec.resolved.is_some_and(|rc| {
-                rc.se3_op.is_none()
-                    && p3d.assembly_entry_id(rc.source_cid).is_some_and(|eid| {
-                        p3d.assembly_ops_for_entry(eid)
-                            .iter()
-                            .take(MAX_ASSEMBLY1_OPS_PER_ENTRY)
-                            .any(is_valid_biomt_assembly1_op)
-                    })
-            })
-        })
-    })
-}
-
 fn bucket_entry_assembly1_ops_by_entity(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     entry_id: u32,
@@ -995,7 +968,7 @@ fn rebuild_stem_entities_in_single_assembly1_frame(
     pdb_id: &str,
     merged: &mut [StemPolymerEntity],
     match_ctx: &mut SiblingMatchContext,
-) {
+) -> bool {
     let all_seeds: Vec<Vec<(String, P3dChainId, StemChainRecord)>> =
         merged.iter().map(collect_entity_stored_seeds).collect();
     let entity_cids: Vec<BTreeSet<P3dChainId>> = all_seeds
@@ -1017,7 +990,7 @@ fn rebuild_stem_entities_in_single_assembly1_frame(
     });
 
     let Some(entry_id) = shared_entry_id else {
-        return;
+        return false;
     };
 
     let buckets =
@@ -1042,6 +1015,7 @@ fn rebuild_stem_entities_in_single_assembly1_frame(
         }
         ent.pdb_chains = rebuilt;
     }
+    true
 }
 
 fn expand_entity_legacy_asu_ops(
@@ -1184,9 +1158,9 @@ fn canonicalize_and_optionally_expand_stem_entities(
         || merged.len() >= 2
         || merged.first().is_some_and(|e| e.class_best.len() >= 2);
     if should_expand_ops {
-        if stem_has_assembly1_meta || stem_has_valid_biomt_assembly1_ops(p3d, &merged) {
+        let rebuilt_biomt =
             rebuild_stem_entities_in_single_assembly1_frame(p3d, pdb_id, &mut merged, match_ctx);
-        } else {
+        if !rebuilt_biomt && !stem_has_assembly1_meta {
             for ent in &mut merged {
                 expand_entity_legacy_asu_ops(p3d, pdb_id, ent);
             }
@@ -1196,12 +1170,20 @@ fn canonicalize_and_optionally_expand_stem_entities(
     merged
 }
 
-fn upsert_best_hit(slot: &mut Option<HitAlignmentSummary>, cand: HitAlignmentSummary) {
-    if slot
-        .as_ref()
-        .is_none_or(|prev| cand.rank_key() > prev.rank_key())
-    {
-        *slot = Some(cand);
+fn upsert_best_hit_entry(
+    map: &mut BTreeMap<usize, HitAlignmentSummary>,
+    key: usize,
+    cand: HitAlignmentSummary,
+) {
+    match map.entry(key) {
+        std::collections::btree_map::Entry::Vacant(v) => {
+            v.insert(cand);
+        }
+        std::collections::btree_map::Entry::Occupied(mut o) => {
+            if cand.rank_key() > o.get().rank_key() {
+                o.insert(cand);
+            }
+        }
     }
 }
 
@@ -1251,16 +1233,8 @@ fn ingest_hits_by_stem(
                 resolution_x100: resolution_angstroms_to_x100(hit.resolution_angstroms),
                 target_span: hit.target_span,
             };
-            let mut cls_slot = ent.class_best.remove(&u);
-            upsert_best_hit(&mut cls_slot, summary.clone());
-            if let Some(best) = cls_slot {
-                ent.class_best.insert(u, best);
-            }
-            let mut ch_slot = ent.chain_best.remove(&chain_idx);
-            upsert_best_hit(&mut ch_slot, summary);
-            if let Some(best) = ch_slot {
-                ent.chain_best.insert(chain_idx, best);
-            }
+            upsert_best_hit_entry(&mut ent.class_best, u, summary.clone());
+            upsert_best_hit_entry(&mut ent.chain_best, chain_idx, summary);
         }
     }
     by_stem
@@ -1703,10 +1677,11 @@ fn solve_entity_class_bipartite_matching(
         return Vec::new();
     }
     let dim = num_classes.max(num_entities);
-    let mut weights = vec![vec![0_i64; dim]; dim];
+    let mut weights = vec![0_i64; dim * dim];
     for (cls_idx, cls) in classes.iter().enumerate() {
+        let row_off = cls_idx * dim;
         for (ent_idx, ent) in entities.iter().enumerate() {
-            weights[cls_idx][ent_idx] = compute_class_entity_weight(cls, ent, cls_idx);
+            weights[row_off + ent_idx] = compute_class_entity_weight(cls, ent, cls_idx);
         }
     }
 
@@ -1715,22 +1690,25 @@ fn solve_entity_class_bipartite_matching(
     let mut v_pot = vec![0_i64; dim + 1];
     let mut p_col = vec![0_usize; dim + 1];
     let mut way = vec![0_usize; dim + 1];
+    let mut min_v = vec![0_i64; dim + 1];
+    let mut used = vec![false; dim + 1];
 
     for row_idx in 1..=dim {
         p_col[0] = row_idx;
         let mut j0 = 0_usize;
-        let mut min_v = vec![i64::MAX / 4; dim + 1];
-        let mut used = vec![false; dim + 1];
+        min_v.fill(i64::MAX / 4);
+        used.fill(false);
         loop {
             used[j0] = true;
             let i0 = p_col[j0];
+            let row_off = (i0 - 1) * dim;
             let mut delta = i64::MAX / 4;
             let mut j1 = 0_usize;
             for col_idx in 1..=dim {
                 if used[col_idx] {
                     continue;
                 }
-                let cost = -weights[i0 - 1][col_idx - 1];
+                let cost = -weights[row_off + (col_idx - 1)];
                 let cur = cost - u_pot[i0] - v_pot[col_idx];
                 if cur < min_v[col_idx] {
                     min_v[col_idx] = cur;
@@ -1766,10 +1744,10 @@ fn solve_entity_class_bipartite_matching(
 
     let mut pairs = Vec::new();
     for (col_idx, &row) in p_col.iter().enumerate().take(num_entities + 1).skip(1) {
-        if row >= 1 && row <= num_classes {
+        if (1..=num_classes).contains(&row) {
             let cls_idx = row - 1;
             let ent_idx = col_idx - 1;
-            if weights[cls_idx][ent_idx] > 0 {
+            if weights[cls_idx * dim + ent_idx] > 0 {
                 pairs.push((cls_idx, ent_idx));
             }
         }
@@ -1788,16 +1766,22 @@ fn materialize_stem_subunit_mappings(
     let mut mappings = Vec::new();
     let mut min_cov_target = u8::MAX;
     let mut best_fallback_eff_res = u16::MAX;
-    let mut record_hit_metrics = |hit: &HitAlignmentSummary| {
-        min_cov_target = min_cov_target.min(hit.cov_target);
-        best_fallback_eff_res =
-            best_fallback_eff_res.min(effective_resolution_x100(hit.resolution_x100));
-    };
-    for &(u, e) in assignment {
-        let Some(cls) = classes.get(u) else {
-            continue;
+    let mut push_mapping =
+        |q_idx: usize, pdb_chain: &str, rec: &StemChainRecord, hit: &HitAlignmentSummary| {
+            min_cov_target = min_cov_target.min(hit.cov_target);
+            best_fallback_eff_res =
+                best_fallback_eff_res.min(effective_resolution_x100(hit.resolution_x100));
+            mappings.push(PdbSubunitMappingDto {
+                query_chain_id: resolve_orig_chain_id(orig_chain_ids, q_idx),
+                pdb_chain: pdb_chain.to_owned(),
+                template_accession: rec.accession.clone(),
+                pct_id_1d: hit.pct_id_1d,
+                cov_query: hit.cov_query,
+                tm_score: hit.tm_score,
+            });
         };
-        let Some(ent) = entities.get(e) else {
+    for &(u, e) in assignment {
+        let (Some(cls), Some(ent)) = (classes.get(u), entities.get(e)) else {
             continue;
         };
         let Some(class_edge) = ent.class_best.get(&u) else {
@@ -1828,29 +1812,13 @@ fn materialize_stem_subunit_mappings(
         {
             let q_idx = cls.chain_indices[0];
             let hit = ent.chain_best.get(&q_idx).unwrap_or(class_edge);
-            record_hit_metrics(hit);
-            mappings.push(PdbSubunitMappingDto {
-                query_chain_id: resolve_orig_chain_id(orig_chain_ids, q_idx),
-                pdb_chain: class_edge.pdb_chain.clone(),
-                template_accession: rec.accession.clone(),
-                pct_id_1d: hit.pct_id_1d,
-                cov_query: hit.cov_query,
-                tm_score: hit.tm_score,
-            });
+            push_mapping(q_idx, &class_edge.pdb_chain, rec, hit);
             continue;
         }
         for (&q_idx, (pdb_chain, rec)) in cls.chain_indices.iter().zip(filtered_chains).take(copies)
         {
             let hit = ent.chain_best.get(&q_idx).unwrap_or(class_edge);
-            record_hit_metrics(hit);
-            mappings.push(PdbSubunitMappingDto {
-                query_chain_id: resolve_orig_chain_id(orig_chain_ids, q_idx),
-                pdb_chain: pdb_chain.clone(),
-                template_accession: rec.accession.clone(),
-                pct_id_1d: hit.pct_id_1d,
-                cov_query: hit.cov_query,
-                tm_score: hit.tm_score,
-            });
+            push_mapping(q_idx, pdb_chain, rec, hit);
         }
     }
     mappings.sort_by_key(|m| m.query_chain_id);
@@ -2049,15 +2017,11 @@ fn build_paralog_competition_findings(
 ) -> Vec<ParalogCompetitionFinding> {
     let mut rows: Vec<((u32, u32), ParalogCompetitionFinding)> = Vec::new();
     for ((u_a, u_b), wit) in witnesses {
-        let Some(idx_a) = classes
-            .get(u_a)
-            .and_then(|c| c.chain_indices.first().copied())
-        else {
+        let (Some(cls_a), Some(cls_b)) = (classes.get(u_a), classes.get(u_b)) else {
             continue;
         };
-        let Some(idx_b) = classes
-            .get(u_b)
-            .and_then(|c| c.chain_indices.first().copied())
+        let (Some(&idx_a), Some(&idx_b)) =
+            (cls_a.chain_indices.first(), cls_b.chain_indices.first())
         else {
             continue;
         };
@@ -2074,23 +2038,12 @@ fn build_paralog_competition_findings(
         let hdr_hi = parsed_chains
             .get(hi_idx)
             .map_or("chain", |c| c.header.as_str());
-        let mut paralog_chain_ids: Vec<u32> = Vec::new();
-        if let Some(cls_a) = classes.get(u_a) {
-            paralog_chain_ids.extend(
-                cls_a
-                    .chain_indices
-                    .iter()
-                    .map(|&ci| resolve_orig_chain_id(orig_chain_ids, ci)),
-            );
-        }
-        if let Some(cls_b) = classes.get(u_b) {
-            paralog_chain_ids.extend(
-                cls_b
-                    .chain_indices
-                    .iter()
-                    .map(|&ci| resolve_orig_chain_id(orig_chain_ids, ci)),
-            );
-        }
+        let mut paralog_chain_ids: Vec<u32> = cls_a
+            .chain_indices
+            .iter()
+            .chain(cls_b.chain_indices.iter())
+            .map(|&ci| resolve_orig_chain_id(orig_chain_ids, ci))
+            .collect();
         paralog_chain_ids.sort_unstable();
         paralog_chain_ids.dedup();
         rows.push((

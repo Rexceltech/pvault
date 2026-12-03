@@ -1450,21 +1450,11 @@ pub(crate) enum ResolvedClusterAnchor {
     MatchedCluster(Box<MatchedClusterAnchorState>),
 }
 
-fn empty_vault_annotations() -> ChainVaultAnnotations {
-    ChainVaultAnnotations {
-        matched_accession: None,
-        matched_seq_id: None,
-        cluster_id: None,
-        family_name: None,
-        compartment_hints: Vec::new(),
-    }
-}
-
 #[cfg(test)]
 impl Default for ResolvedClusterAnchor {
     fn default() -> Self {
         Self::UnmatchedOrphan {
-            annotations: empty_vault_annotations(),
+            annotations: ChainVaultAnnotations::default(),
             clade_outcome: CladeEvalOutcome::NoCluster,
         }
     }
@@ -1570,7 +1560,7 @@ impl ResolvedClusterAnchor {
     #[inline]
     #[must_use]
     pub(crate) fn take_annotations(&mut self) -> ChainVaultAnnotations {
-        std::mem::replace(self.annotations_mut(), empty_vault_annotations())
+        std::mem::take(self.annotations_mut())
     }
 
     #[inline]
@@ -1894,9 +1884,36 @@ pub(crate) enum SurfaceCysEval {
     },
 }
 
+/// Returns `true` iff a single `'/'`-delimited prosthetic metal label token denotes a soft $d^{10}$
+/// `Zn`/`Cd`/`Cu` (including dinuclear `CUA`) or explicit mononuclear `Fe`-thiolate center
+/// (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`), intentionally excluding generic non-thiolate `"iron"`
+/// prose (e.g., `"non-heme iron"`, `"di-iron"`).
+fn token_is_soft_thiolate_metal(tok: &str, class: CofactorClass) -> bool {
+    use super::holo_propagate::{CanonicalCofactorGroup, canonical_cofactor_chemical_group};
+
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        canonical_cofactor_chemical_group(trimmed, class),
+        Some(CanonicalCofactorGroup::Zinc | CanonicalCofactorGroup::Copper)
+    ) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(lower.as_str(), "cd" | "cua" | "fe" | "fe2")
+        || lower.contains("cd2+")
+        || lower.contains("cadmium")
+        || lower.contains("fe2+")
+        || lower.contains("fe3+")
+        || lower.contains("fe(2+)")
+        || lower.contains("rubredoxin")
+}
+
 /// Exempts soft $d^{10}$ `Zn`/`Cd`/`Cu` and mononuclear `Fe`-thiolate cages from oxidizing
 /// `SHuffle`/`Origami` recommendations (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`).
-fn has_soft_thiolate_metal_cage(
+pub(crate) fn has_soft_thiolate_metal_cage(
     cofactors: &[CofactorAnnotationDto],
     surf: &ChainSurfaceAuditDto,
 ) -> bool {
@@ -1905,29 +1922,11 @@ fn has_soft_thiolate_metal_cage(
     }
     surf.metal_coordinated_cysteines_count >= 2
         && cofactors.iter().any(|cf| {
-            if cf.cofactor_class != CofactorClass::ProstheticMetalOrRedox {
-                return false;
-            }
-            let trimmed = cf.label.trim();
-            if matches!(trimmed, "ZN" | "CD" | "CU" | "CU1" | "CUA" | "FE" | "FE2") {
-                return true;
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            matches!(
-                lower.as_str(),
-                "zn" | "cd" | "cu" | "cu1" | "cua" | "fe" | "fe2"
-            ) || lower.contains("zn2+")
-                || lower.contains("zn(2+)")
-                || lower.contains("zinc")
-                || lower.contains("cd2+")
-                || lower.contains("cadmium")
-                || lower.contains("cu2+")
-                || lower.contains("cu+")
-                || lower.contains("copper")
-                || lower.contains("fe2+")
-                || lower.contains("fe3+")
-                || lower.contains("fe(2+)")
-                || lower.contains("rubredoxin")
+            cf.cofactor_class == CofactorClass::ProstheticMetalOrRedox
+                && cf
+                    .label
+                    .split('/')
+                    .any(|tok| token_is_soft_thiolate_metal(tok, cf.cofactor_class))
         })
 }
 
@@ -2524,6 +2523,69 @@ impl TagCassetteOutcome {
             Self::RetainedSyntheticTag { synthetic_tags }
         } else {
             Self::NoSyntheticTags
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dto::{CofactorAnnotationDto, CofactorProvenance};
+    use pvault_core::types::CofactorClass;
+
+    fn mk_cofactor(label: &str, cofactor_class: CofactorClass) -> CofactorAnnotationDto {
+        CofactorAnnotationDto {
+            label: label.to_owned(),
+            cofactor_class,
+            provenance: CofactorProvenance::PdbHolo,
+            verified_3d: false,
+            binding_span: None,
+            chain_ids: Vec::new(),
+            bayesian_posterior: None,
+            pdb_holo_occupancy: None,
+            fe_s_ligation_support: crate::dto::FeSLigationSupport::default(),
+        }
+    }
+
+    #[test]
+    fn soft_thiolate_metal_cage_parity_and_negative_controls() {
+        let surf_2 = crate::tests::fixtures::make_surface_audit(0, 2);
+        let surf_1 = crate::tests::fixtures::make_surface_audit(0, 1);
+        let surf_3 = crate::tests::fixtures::make_surface_audit(0, 3);
+        assert!(has_soft_thiolate_metal_cage(&[], &surf_3));
+        assert!(!has_soft_thiolate_metal_cage(
+            &[mk_cofactor("ZN", CofactorClass::ProstheticMetalOrRedox)],
+            &surf_1
+        ));
+        for pos in [
+            "ZN",
+            "Zn(2+)",
+            "CD",
+            "CU",
+            "CUA",
+            "FE",
+            "Fe2+/Fe3+",
+            "Cu+/Cu2+",
+            "Zn2+/Cu2+",
+            "rubredoxin",
+        ] {
+            let c = [mk_cofactor(pos, CofactorClass::ProstheticMetalOrRedox)];
+            assert!(
+                has_soft_thiolate_metal_cage(&c, &surf_2),
+                "expected soft-thiolate metal match for {pos}"
+            );
+        }
+        // Non-ProstheticMetalOrRedox class must be rejected even for ZN.
+        let transient_zn = [mk_cofactor("ZN", CofactorClass::FoldingEssentialLigand)];
+        assert!(!has_soft_thiolate_metal_cage(&transient_zn, &surf_2));
+
+        // Non-thiolate metals and generic non-heme/di-iron must be rejected.
+        for neg in ["non-heme iron", "di-iron", "iron", "MG", "CA", "MN", "ATP"] {
+            let c = [mk_cofactor(neg, CofactorClass::ProstheticMetalOrRedox)];
+            assert!(
+                !has_soft_thiolate_metal_cage(&c, &surf_2),
+                "unexpected soft-thiolate match for {neg}"
+            );
         }
     }
 }

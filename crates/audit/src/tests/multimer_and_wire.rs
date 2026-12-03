@@ -33,7 +33,7 @@ use crate::dto::{
 };
 use crate::fasta_input::parse_audit_chains_tolerant;
 use crate::linkers_orthologs::{
-    LabeledDomainSpan, TemplateMutationReference, detect_deterministic_large_n_fusion_tag,
+    LabeledDomainSpan, detect_deterministic_large_n_fusion_tag,
     evaluate_template_mutations_against_reference,
 };
 use crate::multimer::{
@@ -1810,7 +1810,7 @@ fn eval_test_spines(
         .map(PreparedChainState::from_raw_full)
         .collect();
     let clusters = AuditSvc(svc)
-        .search_audit_chain_clusters(
+        .search_audit_chain_clusters_prepared(
             &prepared,
             ClusterPin::None,
             None,
@@ -1898,7 +1898,7 @@ fn evaluate_homomer_with_synthetic_mask(
     query.intent = ConstructCompartmentIntent::Cytosolic;
     let prepared = build_prepared_full_chains(parsed_chains);
     let clusters = AuditSvc(svc)
-        .search_audit_chain_clusters(
+        .search_audit_chain_clusters_prepared(
             &prepared,
             ClusterPin::None,
             None,
@@ -2859,11 +2859,7 @@ fn rw11_template_mutation_gate_and_sap_ortholog_gating() {
         };
     }
     assert_eq!(
-        evaluate_template_mutations_against_reference(
-            &mut_85,
-            TemplateMutationReference::ExperimentalPdbTemplate(&seq40)
-        )
-        .len(),
+        evaluate_template_mutations_against_reference(&mut_85, &seq40).len(),
         6
     );
     let mut mut_82 = mut_85;
@@ -2872,13 +2868,7 @@ fn rw11_template_mutation_gate_and_sap_ortholog_gating() {
     } else {
         Residue::A
     };
-    assert!(
-        evaluate_template_mutations_against_reference(
-            &mut_82,
-            TemplateMutationReference::ExperimentalPdbTemplate(&seq40)
-        )
-        .is_empty()
-    );
+    assert!(evaluate_template_mutations_against_reference(&mut_82, &seq40).is_empty());
 }
 
 #[test]

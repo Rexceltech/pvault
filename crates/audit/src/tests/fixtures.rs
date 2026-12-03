@@ -718,9 +718,6 @@ pub(super) fn scan_and_partition_chain_motifs(
         spine_core.projection.as_ref(),
     );
     let atoms0_slice = pre_resolved_3d.map(|p3d| p3d.atoms0.as_slice());
-    let states_3di_slice = pre_resolved_3d
-        .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())
-        .filter(|s| pre_resolved_3d.is_some_and(|p3d| s.len() == p3d.atoms0.len()));
     let cp = pvault_core::biophysics::evaluate_cleavage_and_mature_profile(full_slice, intent);
     let sp_cleavage_pos = spine_core.soluble_core_crop.signal_peptide_cleavage_pos;
     let ctx = super::super::chain_eval::ContextualMotifContext {
@@ -737,17 +734,8 @@ pub(super) fn scan_and_partition_chain_motifs(
             p3d.resolved_3d.ensemble.state0.gap_runs.as_slice()
         }),
         projection: spine_core.projection.as_ref(),
-        states_3di: states_3di_slice,
         refuted_3d_metal_spans: &spine_core.refuted_3d_metal_spans,
-        metal_coordinated_residues: &[],
-        disulfide_bonded_residues: &[],
-        redox_occupied_cys_1based: &[],
-        has_full_cov_exp_pdb: false,
-        verified_3d_cofactors: &[],
-        pdom_sea_spans: &[],
-        pdom_cofactors: &[],
-        has_cytochrome_c_pdom: false,
-        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+        ..super::super::chain_eval::ContextualMotifContext::default()
     };
     let mut out = super::super::chain_eval::partition_chain_motifs(&matched_motifs, &ctx);
     if let Some(p3d) = pre_resolved_3d {
@@ -869,7 +857,7 @@ pub(super) const HBB_SEQ: &str = concat!(
     "LKGTFATLSELHCDKLHVDPENFRLLGNVLVCVLAHHFGKEFTPPVQAAYQKVVAGVANALAHKYH"
 );
 
-pub(super) fn parse_res(seq: &str) -> Vec<Residue> {
+pub(crate) fn parse_res(seq: &str) -> Vec<Residue> {
     seq.bytes().filter_map(Residue::from_ascii).collect()
 }
 
@@ -1629,26 +1617,7 @@ pub(super) fn default_motif_ctx(
     super::super::chain_eval::ContextualMotifContext {
         construct_slice,
         intent,
-        has_signal_peptide: false,
-        sp_cleavage_pos: None,
-        tm_helices: 0,
-        target_core_bounds: None,
-        mature_span: None,
-        topology_spans: &[],
-        atoms0: None,
-        gap_runs: &[],
-        projection: None,
-        states_3di: None,
-        refuted_3d_metal_spans: &[],
-        metal_coordinated_residues: &[],
-        disulfide_bonded_residues: &[],
-        redox_occupied_cys_1based: &[],
-        has_full_cov_exp_pdb: false,
-        verified_3d_cofactors: &[],
-        pdom_sea_spans: &[],
-        pdom_cofactors: &[],
-        has_cytochrome_c_pdom: false,
-        raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
+        ..super::super::chain_eval::ContextualMotifContext::default()
     }
 }
 
@@ -2576,4 +2545,234 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
             projection: Some(step.projected.projection),
         }
     }
+}
+
+pub(crate) fn make_synthetic_p3d_with_quality(
+    res: &[Residue],
+    source: pvault_core::types::StructureSource,
+    acc: &str,
+    quality_q: Vec<u8>,
+) -> pvault_query::service::discovery::PrecomputedCluster3d {
+    let n = res.len();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "test synthetic chain length <= 500 fits losslessly in f32"
+    )]
+    let atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
+        .map(|i| {
+            let x = (i as f32) * 3.8;
+            pvault_3d::nerf::BackboneResidueAtoms {
+                n: [x - 1.2, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.2, 0.0, 0.0],
+                o: [x + 1.2, 1.2, 0.0],
+                cb: [x, -1.5, 0.0],
+            }
+        })
+        .collect();
+    let mut state0 = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(res, &atoms0, None)
+        .expect("valid synthetic frame");
+    state0.quality_q = quality_q;
+    pvault_query::service::discovery::PrecomputedCluster3d::new(
+        res.to_vec(),
+        pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+            source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+                chain_id: pvault_core::types::P3dChainId::new(0).expect("valid P3dChainId"),
+            },
+            structure_source: Some(source),
+            license: None,
+            chain_residues: res.to_vec(),
+            ensemble: pvault_storage::p3d::StoredEnsemble3D {
+                state0,
+                variant_deltas: Vec::new(),
+            },
+            states_3di: None,
+            span: None,
+            full_chain_len: u16::try_from(n).ok(),
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+            ref_segments: Vec::new(),
+            seqres_n_lead: 0,
+            seqres_c_tail: 0,
+            mean_plddt: None,
+            mean_b_factor: None,
+            resolution_angstroms: None,
+            primary_accession: Some(acc.to_owned()),
+            secondary_accession: None,
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        },
+        atoms0,
+    )
+}
+
+pub(crate) fn make_synthetic_p3d_with_ref_segments(
+    residues: Vec<Residue>,
+    atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    ref_segments: Vec<pvault_core::types::RawRefSeqSegment>,
+) -> pvault_query::service::discovery::PrecomputedCluster3d {
+    let len = residues.len();
+    let len_u16 = u16::try_from(len).expect("u16");
+    let mut frame = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms0, None)
+        .expect("valid frame");
+    frame.quality_q = vec![20u8; len];
+    let resolved = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+        source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+            chain_id: pvault_core::types::P3dChainId::new(0).expect("cid"),
+        },
+        structure_source: Some(pvault_core::types::StructureSource::WwPdb),
+        license: None,
+        chain_residues: residues.clone(),
+        ensemble: pvault_storage::p3d::StoredEnsemble3D {
+            state0: frame,
+            variant_deltas: Vec::new(),
+        },
+        states_3di: Some(pvault_3d::state3di::extract_3di_sequence(&atoms0)),
+        span: CanonicalSpan0::from_raw(0, len_u16),
+        full_chain_len: Some(len_u16),
+        termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        ref_segments,
+        seqres_n_lead: 0,
+        seqres_c_tail: 0,
+        mean_plddt: None,
+        mean_b_factor: Some(20.0),
+        resolution_angstroms: Some(1.5),
+        primary_accession: Some("2QLE_B".to_owned()),
+        secondary_accession: Some("P42212".to_owned()),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    };
+    pvault_query::service::discovery::PrecomputedCluster3d::new(residues, resolved, atoms0)
+}
+
+pub(crate) fn make_dssp(
+    states: Vec<pvault_core::types::SecondaryStructure>,
+) -> pvault_3d::dssp::DsspAssignment {
+    pvault_3d::dssp::DsspAssignment {
+        states,
+        helix_pct: 0.0,
+        sheet_pct: 0.0,
+        coil_pct: 0.0,
+    }
+}
+
+pub(crate) fn make_backbone_atom(
+    n: [f32; 3],
+    ca: [f32; 3],
+    c: [f32; 3],
+    o: [f32; 3],
+) -> pvault_3d::nerf::BackboneResidueAtoms {
+    pvault_3d::nerf::BackboneResidueAtoms {
+        n,
+        ca,
+        c,
+        o,
+        cb: [ca[0], ca[1], ca[2] + 1.5],
+    }
+}
+
+pub(crate) fn make_surface_audit(
+    disulfides: u16,
+    metal_cys: u16,
+) -> crate::dto::ChainSurfaceAuditDto {
+    crate::dto::ChainSurfaceAuditDto {
+        max_sap_8a: 0.0,
+        folded_surface_residues_count: 100,
+        disulfide_pairs: Vec::new(),
+        disulfide_pairs_total_count: disulfides,
+        interchain_disulfide_cysteines_count: 0,
+        exposed_free_cysteines: Vec::new(),
+        exposed_free_cysteines_total_count: 0,
+        buried_free_cysteines_count: 0,
+        metal_coordinated_cysteines_count: metal_cys,
+        metal_coordinated_residues: Vec::new(),
+        protected_interface_residues_count: 0,
+        template_accession: None,
+        template_source: None,
+        template_coverage_pct: None,
+        projected_domains: Vec::new(),
+    }
+}
+
+pub(crate) fn make_projected_domain(
+    acc: &str,
+    secondary_acc: Option<&str>,
+    template_seq: &str,
+    construct_res: &[Residue],
+    s1: u16,
+    e1: u16,
+) -> (
+    crate::dto::ProjectedDomainTemplateDto,
+    crate::structural_model::ProjectedDomain3d,
+) {
+    let t_res = parse_res(template_seq);
+    let pi = std::f32::consts::PI;
+    let angles = vec![(-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi); t_res.len()];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&t_res, &angles);
+    let mut frame =
+        pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&t_res, &atoms, None).expect("frame");
+    frame.quality_q = vec![20; t_res.len()];
+    let len_u16 = u16::try_from(t_res.len()).expect("u16");
+    let resolved = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+        source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+            chain_id: pvault_core::types::P3dChainId::new(0).expect("cid"),
+        },
+        structure_source: Some(pvault_core::types::StructureSource::WwPdb),
+        license: None,
+        chain_residues: t_res.clone(),
+        ensemble: pvault_storage::p3d::StoredEnsemble3D {
+            state0: frame,
+            variant_deltas: Vec::new(),
+        },
+        states_3di: Some(pvault_3d::state3di::extract_3di_sequence(&atoms)),
+        span: CanonicalSpan0::from_raw(0, len_u16),
+        full_chain_len: Some(len_u16),
+        termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        ref_segments: Vec::new(),
+        seqres_n_lead: 0,
+        seqres_c_tail: 0,
+        mean_plddt: None,
+        mean_b_factor: Some(20.0),
+        resolution_angstroms: Some(1.8),
+        primary_accession: Some(acc.to_owned()),
+        secondary_accession: secondary_acc.map(str::to_owned),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    };
+    let p3d = std::sync::Arc::new(pvault_query::service::discovery::PrecomputedCluster3d::new(
+        t_res, resolved, atoms,
+    ));
+    let s0 = usize::from(s1 - 1);
+    let e0 = usize::from(e1);
+    let rmap = crate::structural_model::DomainResidueMap::contiguous(s0, e0);
+    let local_slice = rmap.extract_residues(construct_res);
+    let proj = crate::projection::AtomConstructProjection::build(&p3d, &local_slice);
+    let span = ConstructSpan1::from_raw_1based(s1, e1).expect("span");
+    let dto = crate::dto::ProjectedDomainTemplateDto {
+        query_span: span,
+        template_accession: acc.to_owned(),
+        template_source: Some(pvault_core::types::StructureSource::WwPdb),
+        identity_pct: 99,
+        mapped_residues: u16::try_from(e0 - s0).unwrap_or(u16::MAX),
+    };
+    let topology = crate::structural_model::DomainTopologySpan::from_segments_0based(
+        &[(s0, e0)],
+        construct_res.len(),
+    )
+    .expect("topology");
+    let domain_3d = crate::structural_model::ProjectedDomain3d {
+        topology,
+        residue_map: rmap,
+        template: p3d,
+        projection: proj,
+        vetted_cofactor_contacts:
+            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::default(),
+        verified_cofactor_spans: Vec::new(),
+        propagated_metal_cys_construct_indices: Vec::new(),
+        provenance_segments: vec![dto.clone()],
+        per_res_hse: Vec::new(),
+        max_sap_8a: 0.0,
+        atom_topo_mask: pvault_core::types::FrameMask::from_vec(vec![false; len_u16 as usize]),
+        fold_authority: crate::crop_3d::GlobularFoldAuthority::GlobularCompact,
+    };
+    (dto, domain_3d)
 }

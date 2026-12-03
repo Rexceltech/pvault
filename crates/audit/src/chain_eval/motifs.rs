@@ -1,12 +1,10 @@
 //! Sequence Motif Scanning, 3D Structural Refutation, and Contextual Liability Partitioning.
 
 use super::holo_propagate::{
-    VerifiedHoloCofactor, annotation_from_cofactor_hint, annotation_from_verified_3d_code,
+    annotation_from_cofactor_hint, annotation_from_verified_3d_code,
     annotation_from_verified_3d_entry, upsert_cofactor_annotation_canonical,
 };
-use super::{
-    ChainHomologyStage2, ChainStructureStage3, PrecomputedChainSpine, SingleChainAuditInput,
-};
+use super::{ChainHomologyStage2, ChainStructureStage3, SingleChainAuditInput};
 use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto, CofactorProvenance};
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::ChainStructuralModel;
@@ -149,7 +147,6 @@ pub(crate) struct StructuredLiabilityMotif {
     pub(crate) display: String,
     pub(crate) span: Option<ConstructSpan1>,
     pub(crate) protease_kind: ProteaseLiabilityKind,
-    pub(crate) free_dithiol_cx2c: bool,
 }
 
 impl StructuredLiabilityMotif {
@@ -182,15 +179,15 @@ impl StructuredLiabilityMotif {
             display,
             span,
             protease_kind: ProteaseLiabilityKind::from_handle_tag(handle_tag),
-            free_dithiol_cx2c: handle_tag.eq_ignore_ascii_case("free_dithiol_cx2c"),
         }
     }
 
     /// Returns `true` iff this motif is a redox-sensitive `@free_dithiol_cx2c` (`CxxC`) hit.
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) const fn is_free_dithiol_cx2c(&self) -> bool {
-        self.free_dithiol_cx2c
+    pub(crate) fn is_free_dithiol_cx2c(&self) -> bool {
+        self.display.starts_with("@free_dithiol_cx2c")
     }
 
     /// Returns `true` iff this motif is an actionable endogenous autoproteolytic site
@@ -296,13 +293,14 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) sp_cleavage_pos: Option<ConstructPos1>,
     pub(crate) tm_helices: u8,
     pub(crate) raw_membrane_n_term_topology: MembraneNTermTopology,
+    pub(crate) loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
     pub(crate) target_core_bounds: Option<ConstructSpan1>,
     pub(crate) mature_span: Option<ConstructSpan1>,
     pub(crate) topology_spans: &'a [TopologySpanDto],
     pub(crate) atoms0: Option<&'a [pvault_3d::nerf::BackboneResidueAtoms]>,
     pub(crate) gap_runs: &'a [pvault_3d::PolymerGapRun],
     pub(crate) projection: Option<&'a AtomConstructProjection>,
-    pub(crate) states_3di: Option<&'a [pvault_core::types::State3Di]>,
+    pub(crate) structural_model: Option<&'a ChainStructuralModel>,
     pub(crate) refuted_3d_metal_spans: &'a [(&'static str, ConstructSpan1)],
     pub(crate) metal_coordinated_residues: &'a [ConstructPos1],
     pub(crate) disulfide_bonded_residues: &'a [ConstructPos1],
@@ -313,8 +311,49 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) has_full_cov_exp_pdb: bool,
     pub(crate) verified_3d_cofactors: &'a [CofactorCode],
     pub(crate) pdom_sea_spans: &'a [ConstructSpan1],
+    pub(crate) pdom_ig_spans: &'a [ConstructSpan1],
+    pub(crate) pdom_v_set_spans: &'a [ConstructSpan1],
+    pub(crate) pdom_c1_set_spans: &'a [ConstructSpan1],
+    pub(crate) pdom_znf_spans: &'a [ConstructSpan1],
     pub(crate) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(crate) has_cytochrome_c_pdom: bool,
+    pub(crate) ig_class: super::biology::IgBiologyClass,
+}
+
+#[cfg(test)]
+impl Default for ContextualMotifContext<'_> {
+    fn default() -> Self {
+        Self {
+            construct_slice: PolypeptideSlice::full_length(&[]),
+            intent: ConstructCompartmentIntent::Cytosolic,
+            has_signal_peptide: false,
+            sp_cleavage_pos: None,
+            tm_helices: 0,
+            raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+            loop_sidedness_posteriors: &[],
+            target_core_bounds: None,
+            mature_span: None,
+            topology_spans: &[],
+            atoms0: None,
+            gap_runs: &[],
+            projection: None,
+            structural_model: None,
+            refuted_3d_metal_spans: &[],
+            metal_coordinated_residues: &[],
+            disulfide_bonded_residues: &[],
+            redox_occupied_cys_1based: &[],
+            has_full_cov_exp_pdb: false,
+            verified_3d_cofactors: &[],
+            pdom_sea_spans: &[],
+            pdom_ig_spans: &[],
+            pdom_v_set_spans: &[],
+            pdom_c1_set_spans: &[],
+            pdom_znf_spans: &[],
+            pdom_cofactors: &[],
+            has_cytochrome_c_pdom: false,
+            ig_class: super::biology::IgBiologyClass::None,
+        }
+    }
 }
 
 pub(crate) fn scan_sequence_motifs_with_projected_3di(
@@ -382,13 +421,6 @@ pub(crate) fn scan_sequence_motifs_with_projected_3di(
     hits
 }
 
-fn upsert_cofactor_annotation(
-    cofactors: &mut Vec<CofactorAnnotationDto>,
-    ann: CofactorAnnotationDto,
-) {
-    upsert_cofactor_annotation_canonical(cofactors, ann);
-}
-
 /// Minimum verified 3D disulfide bridges on a secreted protein (`has_signal_peptide`) to activate
 /// the oxidizing-compartment guard against speculative `Geometry3d` metal announcements (`INV-A2-4`).
 const OXIDIZING_ECTODOMAIN_MIN_DISULFIDES: u16 = 4;
@@ -406,7 +438,7 @@ fn merge_extra_cofactors(
     ctx: &ExtraCofactorMergeCtx<'_>,
 ) {
     for hint in raw_cofactor_hints {
-        upsert_cofactor_annotation(
+        upsert_cofactor_annotation_canonical(
             cofactors,
             annotation_from_cofactor_hint(&hint, CofactorProvenance::Motif1d),
         );
@@ -435,7 +467,7 @@ fn merge_extra_cofactors(
                 n.is_finite() && n >= pvault_3d::hse::MSA_METAL_CONSERVATION_MIN_NEFF
             });
         if !is_disulfide_rich_secreted || conserved_c4_shell {
-            upsert_cofactor_annotation(
+            upsert_cofactor_annotation_canonical(
                 cofactors,
                 annotation_from_cofactor_hint(
                     "Zn2+ / structural metal",
@@ -444,108 +476,6 @@ fn merge_extra_cofactors(
             );
         }
     }
-}
-
-struct SpineMotifPartitionSpec<'a> {
-    spine: &'a PrecomputedChainSpine,
-    structural_model: &'a ChainStructuralModel,
-    verified_3d_cofactors: &'a [CofactorCode],
-    verified_3d_cofactor_spans: &'a [VerifiedHoloCofactor],
-    has_full_cov_exp_pdb: bool,
-    construct_slice: PolypeptideSlice<'a>,
-    intent: ConstructCompartmentIntent,
-    has_signal_peptide: bool,
-    sp_cleavage_pos: Option<ConstructPos1>,
-    tm_helices: u8,
-    raw_membrane_n_term_topology: MembraneNTermTopology,
-    loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
-    target_core_bounds: Option<ConstructSpan1>,
-    mature_span: Option<ConstructSpan1>,
-    topology_spans: &'a [TopologySpanDto],
-    metal_coordinated_residues: &'a [ConstructPos1],
-    disulfide_bonded_residues: &'a [ConstructPos1],
-    redox_occupied_cys_1based: &'a [ConstructPos1],
-    pdom_sea_spans: &'a [ConstructSpan1],
-    pdom_ig_spans: &'a [ConstructSpan1],
-    pdom_v_set_spans: &'a [ConstructSpan1],
-    pdom_c1_set_spans: &'a [ConstructSpan1],
-    pdom_znf_spans: &'a [ConstructSpan1],
-    pdom_cofactors: &'a [&'static PfamObligateCofactor],
-    has_cytochrome_c_pdom: bool,
-    ig_class: super::biology::IgBiologyClass,
-}
-
-fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> PartitionedChainMotifs {
-    let is_composite = spec.structural_model.is_composite();
-    // On composite multi-domain chains, suppress superseded single-template spine coordinates,
-    // 3Di states, metal refutations, and Hx3H verifications; per-domain 3D steric evidence is
-    // resolved directly through `spec.structural_model` (`Plan §1.3`).
-    let pre_resolved_3d = (!is_composite)
-        .then_some(spec.spine.pre_resolved_3d.as_deref())
-        .flatten();
-    let atoms0_slice = pre_resolved_3d.map(|p3d| p3d.atoms0.as_slice());
-    let states_3di_slice = pre_resolved_3d
-        .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())
-        .filter(|s| pre_resolved_3d.is_some_and(|p3d| s.len() == p3d.atoms0.len()));
-    let ctx = ContextualMotifContext {
-        construct_slice: spec.construct_slice,
-        intent: spec.intent,
-        has_signal_peptide: spec.has_signal_peptide,
-        sp_cleavage_pos: spec.sp_cleavage_pos,
-        tm_helices: spec.tm_helices,
-        raw_membrane_n_term_topology: spec.raw_membrane_n_term_topology,
-        target_core_bounds: spec.target_core_bounds,
-        mature_span: spec.mature_span,
-        topology_spans: spec.topology_spans,
-        atoms0: atoms0_slice,
-        gap_runs: pre_resolved_3d.map_or(&[], |p3d| {
-            p3d.resolved_3d.ensemble.state0.gap_runs.as_slice()
-        }),
-        projection: (!is_composite)
-            .then_some(spec.spine.core.projection.as_ref())
-            .flatten(),
-        states_3di: states_3di_slice,
-        refuted_3d_metal_spans: if is_composite {
-            &[]
-        } else {
-            &spec.spine.core.refuted_3d_metal_spans
-        },
-        metal_coordinated_residues: spec.metal_coordinated_residues,
-        disulfide_bonded_residues: spec.disulfide_bonded_residues,
-        redox_occupied_cys_1based: spec.redox_occupied_cys_1based,
-        has_full_cov_exp_pdb: spec.has_full_cov_exp_pdb,
-        verified_3d_cofactors: spec.verified_3d_cofactors,
-        pdom_sea_spans: spec.pdom_sea_spans,
-        pdom_cofactors: spec.pdom_cofactors,
-        has_cytochrome_c_pdom: spec.has_cytochrome_c_pdom,
-    };
-    let mut out = partition_chain_motifs_with_posteriors_and_extras(
-        &spec.spine.matched_motifs,
-        &ctx,
-        spec.loop_sidedness_posteriors,
-        MotifStructuralExtras {
-            structural_model: Some(spec.structural_model),
-            pdom_ig_spans: spec.pdom_ig_spans,
-            pdom_v_set_spans: spec.pdom_v_set_spans,
-            pdom_c1_set_spans: spec.pdom_c1_set_spans,
-            pdom_znf_spans: spec.pdom_znf_spans,
-            ig_class: spec.ig_class,
-        },
-    );
-    if spec.verified_3d_cofactor_spans.is_empty() {
-        for &cf in spec.verified_3d_cofactors {
-            if let Some(ann) = annotation_from_verified_3d_code(cf) {
-                upsert_cofactor_annotation(&mut out.cofactors, ann);
-            }
-        }
-    } else {
-        for &entry in spec.verified_3d_cofactor_spans {
-            if let Some(ann) = annotation_from_verified_3d_entry(entry) {
-                upsert_cofactor_annotation(&mut out.cofactors, ann);
-            }
-        }
-    }
-    out
 }
 
 pub(super) struct MotifMergePdomInputs<'a> {
@@ -574,16 +504,15 @@ pub(super) fn partition_and_merge_chain_motifs(
     let active_surface = model.surface_audit.as_ref();
     let metal_coordinated_residues =
         active_surface.map_or(&[][..], |s| s.metal_coordinated_residues.as_slice());
-
+    let is_composite = model.is_composite();
     // Phase 3C (`Plan §1.3`): `ChainStructuralModel` is the exclusive Stage 3 authority for
     // untruncated disulfides, redox-occupied Cys, verified 3D cofactors, and experimental coverage
-    // flags — eliminating superseded primary-spine leaks on composite multi-domain chains.
-    let mut motifs = partition_spine_chain_motifs(&SpineMotifPartitionSpec {
-        spine: input.spine,
-        structural_model: model,
-        verified_3d_cofactors: &model.verified_3d_cofactors,
-        verified_3d_cofactor_spans: &model.verified_3d_cofactor_spans,
-        has_full_cov_exp_pdb: model.has_full_cov_exp_pdb,
+    // flags; on composite multi-domain chains, suppress superseded single-template spine coordinates
+    // and metal refutations.
+    let pre_resolved_3d = (!is_composite)
+        .then_some(input.spine.pre_resolved_3d.as_deref())
+        .flatten();
+    let ctx = ContextualMotifContext {
         construct_slice: input.chain.as_polypeptide_slice(),
         intent: input.query.intent,
         has_signal_peptide: bio.has_signal_peptide,
@@ -594,9 +523,24 @@ pub(super) fn partition_and_merge_chain_motifs(
         target_core_bounds: cleavage_profile.target_core_span,
         mature_span: cleavage_profile.mature_span,
         topology_spans: &soluble_core_crop.topology_spans,
+        atoms0: pre_resolved_3d.map(|p3d| p3d.atoms0.as_slice()),
+        gap_runs: pre_resolved_3d.map_or(&[], |p3d| {
+            p3d.resolved_3d.ensemble.state0.gap_runs.as_slice()
+        }),
+        projection: (!is_composite)
+            .then_some(input.spine.core.projection.as_ref())
+            .flatten(),
+        structural_model: Some(model),
+        refuted_3d_metal_spans: if is_composite {
+            &[]
+        } else {
+            &input.spine.core.refuted_3d_metal_spans
+        },
         metal_coordinated_residues,
         disulfide_bonded_residues: &model.disulfide_bonded_cys_1based,
         redox_occupied_cys_1based: &model.redox_occupied_cys_1based,
+        has_full_cov_exp_pdb: model.has_full_cov_exp_pdb,
+        verified_3d_cofactors: &model.verified_3d_cofactors,
         pdom_sea_spans: pdom.pdom_sea_spans,
         pdom_ig_spans: pdom.pdom_ig_spans,
         pdom_v_set_spans: pdom.pdom_v_set_spans,
@@ -605,14 +549,28 @@ pub(super) fn partition_and_merge_chain_motifs(
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
         ig_class: pdom.ig_class,
-    });
+    };
+    let mut motifs = partition_chain_motifs(&input.spine.matched_motifs, &ctx);
+    if model.verified_3d_cofactor_spans.is_empty() {
+        for &cf in &model.verified_3d_cofactors {
+            if let Some(ann) = annotation_from_verified_3d_code(cf) {
+                upsert_cofactor_annotation_canonical(&mut motifs.cofactors, ann);
+            }
+        }
+    } else {
+        for &entry in &model.verified_3d_cofactor_spans {
+            if let Some(ann) = annotation_from_verified_3d_entry(entry) {
+                upsert_cofactor_annotation_canonical(&mut motifs.cofactors, ann);
+            }
+        }
+    }
     merge_extra_cofactors(
         &mut motifs.cofactors,
         raw_cofactor_hints,
         &ExtraCofactorMergeCtx {
             surface_audit: active_surface,
             has_signal_peptide: bio.has_signal_peptide,
-            clade_neff: stage2.clade_outcome().neff(),
+            clade_neff: stage2.anchor.clade_outcome().neff(),
             has_full_cov_resolved_exp_pdb: model.has_full_cov_resolved_exp_pdb,
         },
     );
@@ -745,13 +703,7 @@ fn resolve_nglyc_loop_sidedness(
 
 struct NglycSequonScanEnv<'a> {
     ctx: &'a ContextualMotifContext<'a>,
-    loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
-    structural_model: Option<&'a ChainStructuralModel>,
-    pdom_ig_spans: &'a [ConstructSpan1],
-    pdom_v_set_spans: &'a [ConstructSpan1],
-    pdom_c1_set_spans: &'a [ConstructSpan1],
     imgt_v_windows: &'a [ConstructSpan1],
-    ig_class: super::biology::IgBiologyClass,
     tm_spans: &'a [(u16, u16)],
     cargo_c_end_1based: u16,
 }
@@ -779,17 +731,22 @@ fn matches_igg_fc_ch2_n297_consensus(residues: &[Residue], asn_q0: usize) -> boo
 /// `IgBiologyClass`, overlapping `.pdom` Ig/C1-set domain, or canonical 3D CH2 intrachain
 /// disulfide bracketing (`C261–C321`, `50 <= c_j - c_i <= 70` spanning `asn_pos_1based`, `INV-3`).
 fn has_igg_fc_ch2_corroboration(env: &NglycSequonScanEnv<'_>, asn_pos_1based: u16) -> bool {
-    if env.ig_class != super::biology::IgBiologyClass::None {
+    if env.ctx.ig_class != super::biology::IgBiologyClass::None {
         return true;
     }
     if env
+        .ctx
         .pdom_ig_spans
         .iter()
         .any(|sp| asn_pos_1based >= sp.start_1based() && asn_pos_1based <= sp.end_1based())
     {
         return true;
     }
-    if let Some(surf) = env.structural_model.and_then(|m| m.surface_audit.as_ref()) {
+    if let Some(surf) = env
+        .ctx
+        .structural_model
+        .and_then(|m| m.surface_audit.as_ref())
+    {
         let has_ch2_bracket = surf.disulfide_pairs.iter().any(|pair| {
             let ci = pair.res_i_1based.get();
             let cj = pair.res_j_1based.get();
@@ -874,14 +831,19 @@ fn classify_nglyc_site_role(
     // Strictly require Secreted intent AND explicit antibody V-domain authority so non-antibody
     // PF07686 (V-set) immune receptors (PD-1, PD-L1, CTLA-4, CD4, SIRPα) stay at Info.
     let has_antibody_v_authority =
-        env.ig_class.is_canonical_antibody_format() || !env.imgt_v_windows.is_empty();
+        env.ctx.ig_class.is_canonical_antibody_format() || !env.imgt_v_windows.is_empty();
     if env.ctx.intent == ConstructCompartmentIntent::Secreted
         && has_antibody_v_authority
         && !env
+            .ctx
             .pdom_c1_set_spans
             .iter()
             .any(|c1| c1.overlaps(cand_span))
-        && (env.pdom_v_set_spans.iter().any(|v| v.overlaps(cand_span))
+        && (env
+            .ctx
+            .pdom_v_set_spans
+            .iter()
+            .any(|v| v.overlaps(cand_span))
             || env.imgt_v_windows.iter().any(|v| v.overlaps(cand_span)))
     {
         return NglycSiteRole::IgFabVariableDomain;
@@ -919,7 +881,7 @@ fn evaluate_single_nglyc_sequon(
         env.ctx,
         start_1based,
         env.tm_spans,
-        env.loop_sidedness_posteriors,
+        env.ctx.loop_sidedness_posteriors,
     );
     if loop_sidedness_tier == BayesianDecisionTier::ConfidentNegative {
         return;
@@ -951,14 +913,12 @@ fn evaluate_single_nglyc_sequon(
 
 fn scan_classified_nglyc_sites(
     ctx: &ContextualMotifContext<'_>,
-    loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
-    extras: MotifStructuralExtras<'_>,
+    tm_spans: &[(u16, u16)],
     imgt_v_windows: &[ConstructSpan1],
 ) -> Vec<ClassifiedNglycSite> {
     let residues = ctx.construct_slice.residues();
     let (mature_s0, mature_e0) =
         resolve_mature_post_sp_slice_bounds(residues.len(), ctx.sp_cleavage_pos, ctx.mature_span);
-    let tm_spans = sorted_tm_spans_from_topology(ctx.topology_spans);
     let seq_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
     // INV-W4C-CARGO-NORM-1: compute C-terminal distance relative to tag-stripped cargo boundary.
     let cargo_c_end_1based = ctx
@@ -967,14 +927,8 @@ fn scan_classified_nglyc_sites(
         .map_or(seq_len_u16, |sp| sp.end_1based());
     let env = NglycSequonScanEnv {
         ctx,
-        loop_sidedness_posteriors,
-        structural_model: extras.structural_model,
-        pdom_ig_spans: extras.pdom_ig_spans,
-        pdom_v_set_spans: extras.pdom_v_set_spans,
-        pdom_c1_set_spans: extras.pdom_c1_set_spans,
         imgt_v_windows,
-        ig_class: extras.ig_class,
-        tm_spans: &tm_spans,
+        tm_spans,
         cargo_c_end_1based,
     };
 
@@ -992,7 +946,8 @@ fn scan_classified_nglyc_sites(
 }
 
 /// Builds sorted 1-based `(start, end)` `TransmembraneHelix` intervals from `topology_spans`.
-fn sorted_tm_spans_from_topology(topology_spans: &[TopologySpanDto]) -> Vec<(u16, u16)> {
+/// Shared across `chain_eval/motifs.rs`, `chain_eval/diagnostics_view.rs`, and `chain_eval/mod.rs`.
+pub(super) fn sorted_tm_spans_from_topology(topology_spans: &[TopologySpanDto]) -> Vec<(u16, u16)> {
     let mut tm_spans: Vec<(u16, u16)> = topology_spans
         .iter()
         .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix)
@@ -1040,80 +995,13 @@ fn is_span_refuted_in_3d(
     })
 }
 
-/// Scans non-overlapping Lefranc et al. (2003) IMGT V-domain framework triad spans
-/// (`Cys23..=Y[YF]C104`, canonical separation bounds `11..=18` aa `Cys23->Trp41(WYQ/WFQ/WVRQ)`
-/// and `45..=70` aa `Trp41->Y[YF]C104` aligned with `linkers_orthologs/domains_linkers.rs`).
+/// Projects canonical Lefranc et al. (2003) IMGT V-domain framework triad coordinates from
+/// `linkers_orthologs::scan_imgt_v_domain_triad_coords` into 1-based construct spans.
 fn collect_imgt_v_domain_triad_spans(residues: &[Residue]) -> Vec<ConstructSpan1> {
-    const IMGT_CDR1_MIN_SEP: usize = 11;
-    const IMGT_CDR1_MAX_SEP: usize = 18;
-    const IMGT_FR2_TO_FR3_MIN_SEP: usize = 45;
-    const IMGT_FR2_TO_FR3_MAX_SEP: usize = 70;
-    const MIN_TRIAD_SPAN: usize = IMGT_CDR1_MIN_SEP + IMGT_FR2_TO_FR3_MIN_SEP + 3;
-
-    let n = residues.len();
-    if n < MIN_TRIAD_SPAN {
-        return Vec::new();
-    }
-    let matches_fr2_trp41 = |w: usize| -> bool {
-        let light = w + 2 < n
-            && residues[w] == Residue::W
-            && matches!(residues[w + 1], Residue::Y | Residue::F)
-            && residues[w + 2] == Residue::Q;
-        let heavy = w + 3 < n
-            && residues[w] == Residue::W
-            && matches!(
-                residues[w + 1],
-                Residue::V | Residue::F | Residue::I | Residue::L | Residue::M | Residue::Y
-            )
-            && matches!(
-                residues[w + 2],
-                Residue::R | Residue::K | Residue::Q | Residue::L
-            )
-            && residues[w + 3] == Residue::Q;
-        light || heavy
-    };
-    let mut out = Vec::new();
-    let mut c1 = 0usize;
-    while c1 + MIN_TRIAD_SPAN <= n {
-        if residues[c1] != Residue::C {
-            c1 += 1;
-            continue;
-        }
-        let w_lo = c1.saturating_add(IMGT_CDR1_MIN_SEP);
-        let w_hi = c1
-            .saturating_add(IMGT_CDR1_MAX_SEP)
-            .min(n.saturating_sub(3));
-        let mut matched_end: Option<usize> = None;
-        'outer: for w in w_lo..=w_hi {
-            if !matches_fr2_trp41(w) {
-                continue;
-            }
-            let y_lo = w.saturating_add(IMGT_FR2_TO_FR3_MIN_SEP);
-            let y_hi = w
-                .saturating_add(IMGT_FR2_TO_FR3_MAX_SEP)
-                .min(n.saturating_sub(3));
-            for y in y_lo..=y_hi {
-                if residues[y] == Residue::Y
-                    && matches!(residues[y + 1], Residue::Y | Residue::F)
-                    && residues[y + 2] == Residue::C
-                {
-                    matched_end = Some(y + 2);
-                    break 'outer;
-                }
-            }
-        }
-        if let Some(c2) = matched_end {
-            if let (Ok(s1), Ok(e1)) = (u16::try_from(c1 + 1), u16::try_from(c2 + 1))
-                && let Some(sp) = ConstructSpan1::from_raw_1based(s1, e1)
-            {
-                out.push(sp);
-            }
-            c1 = c2 + 1;
-        } else {
-            c1 += 1;
-        }
-    }
-    out
+    crate::linkers_orthologs::scan_imgt_v_domain_triad_coords(residues)
+        .into_iter()
+        .filter_map(crate::linkers_orthologs::ImgtVTriadCoord::construct_span)
+        .collect()
 }
 
 fn append_curated_liability_motifs(
@@ -1203,14 +1091,6 @@ fn resolve_seg_cargo_slice<'a>(ctx: &ContextualMotifContext<'a>) -> &'a [Residue
     let s0 = usize::from(span.start_1based().saturating_sub(1)).min(residues.len());
     let e0 = usize::from(span.end_1based()).min(residues.len()).max(s0);
     if e0 > s0 { &residues[s0..e0] } else { residues }
-}
-
-#[cfg(test)]
-pub(crate) fn partition_chain_motifs(
-    matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
-    ctx: &ContextualMotifContext<'_>,
-) -> PartitionedChainMotifs {
-    partition_chain_motifs_with_posteriors(matched_motifs, ctx, &[])
 }
 
 /// Single-authority 3D holo cofactor corroboration check (`INV-KI09-FES-LIGATION-GATE-1`):
@@ -1305,7 +1185,7 @@ fn append_bayesian_pdom_cofactors(
         if posterior.tier == BayesianDecisionTier::ConfidentNegative {
             continue;
         }
-        upsert_cofactor_annotation(
+        upsert_cofactor_annotation_canonical(
             cofactors,
             CofactorAnnotationDto {
                 label: pfam_cf.label.to_owned(),
@@ -1320,32 +1200,6 @@ fn append_bayesian_pdom_cofactors(
             },
         );
     }
-}
-
-/// Cohesive supplemental structural & Pfam Ig domain context threaded into motif partitioning
-/// without breaking existing [`ContextualMotifContext`] test constructors.
-#[derive(Copy, Clone, Default)]
-pub(crate) struct MotifStructuralExtras<'a> {
-    pub(crate) structural_model: Option<&'a ChainStructuralModel>,
-    pub(crate) pdom_ig_spans: &'a [ConstructSpan1],
-    pub(crate) pdom_v_set_spans: &'a [ConstructSpan1],
-    pub(crate) pdom_c1_set_spans: &'a [ConstructSpan1],
-    pub(crate) pdom_znf_spans: &'a [ConstructSpan1],
-    pub(crate) ig_class: super::biology::IgBiologyClass,
-}
-
-#[cfg(test)]
-pub(crate) fn partition_chain_motifs_with_posteriors(
-    matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
-    ctx: &ContextualMotifContext<'_>,
-    loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
-) -> PartitionedChainMotifs {
-    partition_chain_motifs_with_posteriors_and_extras(
-        matched_motifs,
-        ctx,
-        loop_sidedness_posteriors,
-        MotifStructuralExtras::default(),
-    )
 }
 
 #[inline]
@@ -1377,31 +1231,28 @@ fn collect_fe_s_motif_spans(
 
 struct CatalogMotifCollectEnv<'a> {
     ctx: &'a ContextualMotifContext<'a>,
-    extras: MotifStructuralExtras<'a>,
+    sorted_tm_spans: &'a [(u16, u16)],
     fe_s_motif_spans: &'a [ConstructSpan1],
     seg_low_complexity_cargo: bool,
 }
 
-pub(crate) fn partition_chain_motifs_with_posteriors_and_extras(
+pub(crate) fn partition_chain_motifs(
     matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
     ctx: &ContextualMotifContext<'_>,
-    loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
-    extras: MotifStructuralExtras<'_>,
 ) -> PartitionedChainMotifs {
-    let _ = ctx.states_3di;
     let mut liability_motifs = Vec::new();
     let mut cofactors = Vec::new();
     let residues = ctx.construct_slice.residues();
     let seg_low_complexity_cargo =
         is_extreme_low_complexity_homopolymer(resolve_seg_cargo_slice(ctx));
+    let sorted_tm_spans = sorted_tm_spans_from_topology(ctx.topology_spans);
     let imgt_v_windows = if ctx.intent == ConstructCompartmentIntent::Secreted {
         let triads = collect_imgt_v_domain_triad_spans(residues);
-        expand_imgt_v_domain_windows(residues, &triads, extras.pdom_c1_set_spans)
+        expand_imgt_v_domain_windows(residues, &triads, ctx.pdom_c1_set_spans)
     } else {
         Vec::new()
     };
-    let nglyc_sites =
-        scan_classified_nglyc_sites(ctx, loop_sidedness_posteriors, extras, &imgt_v_windows);
+    let nglyc_sites = scan_classified_nglyc_sites(ctx, &sorted_tm_spans, &imgt_v_windows);
     let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
 
     let active_metal_spans: Vec<pvault_core::prosite::StructuralMetalMotifSpan> =
@@ -1419,7 +1270,7 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_extras(
     let fe_s_motif_spans = collect_fe_s_motif_spans(matched_motifs, &active_metal_spans);
     let env = CatalogMotifCollectEnv {
         ctx,
-        extras,
+        sorted_tm_spans: &sorted_tm_spans,
         fe_s_motif_spans: &fe_s_motif_spans,
         seg_low_complexity_cargo,
     };
@@ -1438,11 +1289,6 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_extras(
     // priors with optional experimental-apo negative evidence via `fuse_cofactor_posterior`.
     append_bayesian_pdom_cofactors(&env, &mut cofactors);
 
-    let sorted_tm_spans = if ctx.has_signal_peptide {
-        sorted_tm_spans_from_topology(ctx.topology_spans)
-    } else {
-        Vec::new()
-    };
     for span in &active_metal_spans {
         if span.motif_id == "nifq_mofes" {
             let overlaps_metal_geom = ctx
@@ -1469,7 +1315,7 @@ pub(crate) fn partition_chain_motifs_with_posteriors_and_extras(
                 }
                 CofactorProvenance::Motif1d
             };
-            upsert_cofactor_annotation(
+            upsert_cofactor_annotation_canonical(
                 &mut cofactors,
                 annotation_from_cofactor_hint("NifQ [Mo-3Fe-4S] Cofactor Cluster", provenance),
             );
@@ -1551,8 +1397,8 @@ fn collect_matched_catalog_motif(
 fn has_strictly_cytosolic_unrefuted_metal_span(
     m: &pvault_query::prosite::MatchedCatalogMotifDto,
     ctx: &ContextualMotifContext<'_>,
+    sorted_tm_spans: &[(u16, u16)],
 ) -> bool {
-    let sorted_tm_spans = sorted_tm_spans_from_topology(ctx.topology_spans);
     m.spans.iter().any(|sp| {
         !is_span_refuted_in_3d(
             ctx.refuted_3d_metal_spans,
@@ -1562,7 +1408,7 @@ fn has_strictly_cytosolic_unrefuted_metal_span(
         ) && is_span_strictly_reducing_cytosolic(
             sp.start_1based(),
             sp.end_1based(),
-            &sorted_tm_spans,
+            sorted_tm_spans,
             ctx.raw_membrane_n_term_topology,
         )
     })
@@ -1596,7 +1442,7 @@ fn is_c4_znf_suppressed_by_fe_s_or_lacks_corroboration(
         || ctx.verified_3d_cofactors.iter().any(|c| c.as_str() == "ZN")
         || m.spans
             .iter()
-            .any(|sp| env.extras.pdom_znf_spans.iter().any(|z| z.overlaps(*sp)))
+            .any(|sp| ctx.pdom_znf_spans.iter().any(|z| z.overlaps(*sp)))
         || ctx.pdom_cofactors.iter().any(|cf| {
             canonical_cofactor_chemical_group(cf.label, cf.cofactor_class)
                 == Some(CanonicalCofactorGroup::Zinc)
@@ -1670,7 +1516,7 @@ fn collect_cofactor_catalog_motif(
     if provenance == CofactorProvenance::Motif1d
         && ctx.has_signal_peptide
         && is_multi_knuckle_structural_metal_motif_id(&m.id)
-        && !has_strictly_cytosolic_unrefuted_metal_span(m, ctx)
+        && !has_strictly_cytosolic_unrefuted_metal_span(m, ctx, env.sorted_tm_spans)
     {
         return;
     }
@@ -1727,7 +1573,7 @@ fn collect_cofactor_catalog_motif(
     {
         return;
     }
-    upsert_cofactor_annotation(cofactors, ann);
+    upsert_cofactor_annotation_canonical(cofactors, ann);
 }
 
 fn append_sea_autoproteolysis_if_eligible(
@@ -1805,26 +1651,7 @@ fn append_sea_autoproteolysis_if_eligible(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn make_surface_audit(disulfides: u16, metal_cys: u16) -> ChainSurfaceAuditDto {
-        ChainSurfaceAuditDto {
-            max_sap_8a: 0.0,
-            folded_surface_residues_count: 100,
-            disulfide_pairs: Vec::new(),
-            disulfide_pairs_total_count: disulfides,
-            interchain_disulfide_cysteines_count: 0,
-            exposed_free_cysteines: Vec::new(),
-            exposed_free_cysteines_total_count: 0,
-            buried_free_cysteines_count: 0,
-            metal_coordinated_cysteines_count: metal_cys,
-            metal_coordinated_residues: Vec::new(),
-            protected_interface_residues_count: 0,
-            template_accession: None,
-            template_source: None,
-            template_coverage_pct: None,
-            projected_domains: Vec::new(),
-        }
-    }
+    use crate::tests::fixtures::make_surface_audit;
 
     #[test]
     fn test_oxidizing_compartment_guard_on_speculative_geometry3d_metal() {
@@ -1955,25 +1782,10 @@ mod tests {
             construct_slice: poly,
             intent: ConstructCompartmentIntent::Cytosolic,
             has_signal_peptide: true,
-            sp_cleavage_pos: None,
             tm_helices: u8::try_from(topo_spans.len()).unwrap_or(0),
             raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
-            target_core_bounds: None,
-            mature_span: None,
             topology_spans: topo_spans,
-            atoms0: None,
-            gap_runs: &[],
-            projection: None,
-            states_3di: None,
-            refuted_3d_metal_spans: &[],
-            metal_coordinated_residues: &[],
-            disulfide_bonded_residues: &[],
-            redox_occupied_cys_1based: &[],
-            has_full_cov_exp_pdb: false,
-            verified_3d_cofactors: &[],
-            pdom_sea_spans: &[],
-            pdom_cofactors: &[],
-            has_cytochrome_c_pdom: false,
+            ..ContextualMotifContext::default()
         };
 
         // 1. Pure secreted SP+ protein (0 TMs): uncorroborated Motif1d suppressed
@@ -2033,30 +1845,6 @@ mod tests {
             oligomer_state: None,
             heptad_stutters: None,
         }];
-        let ctx = ContextualMotifContext {
-            construct_slice: PolypeptideSlice::full_length(&seq),
-            intent: ConstructCompartmentIntent::Membrane,
-            has_signal_peptide: false,
-            sp_cleavage_pos: None,
-            tm_helices: 1,
-            raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
-            target_core_bounds: None,
-            mature_span: None,
-            topology_spans: &tm,
-            atoms0: None,
-            gap_runs: &[],
-            projection: None,
-            states_3di: None,
-            refuted_3d_metal_spans: &[],
-            metal_coordinated_residues: &[],
-            disulfide_bonded_residues: &[],
-            redox_occupied_cys_1based: &[],
-            has_full_cov_exp_pdb: false,
-            verified_3d_cofactors: &[],
-            pdom_sea_spans: &[],
-            pdom_cofactors: &[],
-            has_cytochrome_c_pdom: false,
-        };
         // Loop 0: AmbiguousAbstain (p=0.50); Loop 1: ConfidentNegative (p=0.05, cytosolic)
         let loop_posts = [
             LoopSidednessPosterior {
@@ -2072,7 +1860,16 @@ mod tests {
                 evidence_terms: EvidenceTrail::new(),
             },
         ];
-        let part = partition_chain_motifs_with_posteriors(&[], &ctx, &loop_posts);
+        let ctx = ContextualMotifContext {
+            construct_slice: PolypeptideSlice::full_length(&seq),
+            intent: ConstructCompartmentIntent::Membrane,
+            tm_helices: 1,
+            raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            topology_spans: &tm,
+            loop_sidedness_posteriors: &loop_posts,
+            ..ContextualMotifContext::default()
+        };
+        let part = partition_chain_motifs(&[], &ctx);
         // Loop 1 cytosolic site excluded; Loop 0 uncertain site retained with AmbiguousAbstain
         assert_eq!(part.nglyc_sites.len(), 1);
         assert_eq!(part.nglyc_sites[0].span.start_1based(), 20);

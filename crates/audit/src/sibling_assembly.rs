@@ -85,10 +85,32 @@ pub(crate) fn canonical_cargo_core_key(residues: &[Residue]) -> &[Residue] {
     }
 }
 
+/// Groups `indices` into deterministic first-seen exact-residue subgroups `(rep_idx, members)`
+/// so 1-aa `Met1`-delta copies inside the same biological equivalence class never share
+/// mismatched-length coordinates while avoiding duplicate evaluations (`RW-13`, `INV-5`).
+#[must_use]
+pub(crate) fn group_indices_by_exact_residues<'a, F>(
+    indices: &[usize],
+    residues_of: F,
+) -> Vec<(usize, Vec<usize>)>
+where
+    F: Fn(usize) -> &'a [Residue],
+{
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &idx in indices {
+        let seq = residues_of(idx);
+        if let Some((_, members)) = groups.iter_mut().find(|(rep, _)| residues_of(*rep) == seq) {
+            members.push(idx);
+        } else {
+            groups.push((idx, vec![idx]));
+        }
+    }
+    groups
+}
+
 /// One sequence equivalence class inside a [`SequenceEquivalencePartition`] (`INV-SEAM-5`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SubunitEquivalenceClass {
-    pub(crate) class_idx: usize,
     pub(crate) rep_idx: usize,
     pub(crate) member_indices: Vec<usize>,
 }
@@ -125,11 +147,9 @@ impl SequenceEquivalencePartition {
                 chain_to_rep_idx[idx] = rep_idx;
                 classes[class_idx].member_indices.push(idx);
             } else {
-                let class_idx = classes.len();
                 unique_rep_indices.push(idx);
                 chain_to_rep_idx[idx] = idx;
                 classes.push(SubunitEquivalenceClass {
-                    class_idx,
                     rep_idx: idx,
                     member_indices: vec![idx],
                 });
@@ -143,6 +163,7 @@ impl SequenceEquivalencePartition {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn from_parsed_chains(chains: &[ParsedFastaChain]) -> Self {
         let keys: Vec<&[Residue]> = chains.iter().map(|c| c.residues.as_slice()).collect();
@@ -545,6 +566,16 @@ fn best_monotone_block_chain(
     if blocks.is_empty() {
         return (0, 0);
     }
+    if blocks.len() > MAX_GIANT_CHAIN_BLOCKS {
+        blocks.sort_unstable_by(|x, y| {
+            y.matches
+                .cmp(&x.matches)
+                .then_with(|| x.a_start.cmp(&y.a_start))
+                .then_with(|| x.b_start.cmp(&y.b_start))
+                .then_with(|| x.a_end.cmp(&y.a_end))
+        });
+        blocks.truncate(MAX_GIANT_CHAIN_BLOCKS);
+    }
     blocks.sort_unstable_by(|x, y| {
         x.a_start
             .cmp(&y.a_start)
@@ -552,21 +583,6 @@ fn best_monotone_block_chain(
             .then_with(|| y.matches.cmp(&x.matches))
             .then_with(|| x.a_end.cmp(&y.a_end))
     });
-    if blocks.len() > MAX_GIANT_CHAIN_BLOCKS {
-        blocks.sort_unstable_by(|x, y| {
-            y.matches
-                .cmp(&x.matches)
-                .then_with(|| x.a_start.cmp(&y.a_start))
-                .then_with(|| x.b_start.cmp(&y.b_start))
-        });
-        blocks.truncate(MAX_GIANT_CHAIN_BLOCKS);
-        blocks.sort_unstable_by(|x, y| {
-            x.a_start
-                .cmp(&y.a_start)
-                .then_with(|| x.b_start.cmp(&y.b_start))
-                .then_with(|| y.matches.cmp(&x.matches))
-        });
-    }
 
     let m = blocks.len();
     let mut dp_matches = vec![0usize; m];
@@ -960,4 +976,42 @@ pub(crate) fn select_physically_connected_assembly_chains(
         }
     }
     allowed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_indices_by_exact_residues_preserves_first_seen_order_and_splits_met1_deltas() {
+        let seqs = [
+            vec![Residue::M, Residue::A, Residue::C],
+            vec![Residue::A, Residue::C],
+            vec![Residue::M, Residue::A, Residue::C],
+            vec![Residue::A, Residue::C],
+        ];
+        let groups = group_indices_by_exact_residues(&[0, 1, 2, 3], |idx| seqs[idx].as_slice());
+        assert_eq!(groups, vec![(0, vec![0, 2]), (1, vec![1, 3])]);
+    }
+
+    #[test]
+    fn best_monotone_block_chain_single_pass_truncates_above_cap_deterministically() {
+        let seq = vec![Residue::A; 4000];
+        let mut blocks: Vec<GiantAlignBlock> = (0..(MAX_GIANT_CHAIN_BLOCKS + 10))
+            .map(|i| {
+                let s = i * 20;
+                GiantAlignBlock {
+                    a_start: s,
+                    a_end: s + 15,
+                    b_start: s,
+                    b_end: s + 15,
+                    matches: if i < 10 { 10 } else { 15 },
+                }
+            })
+            .collect();
+        let (m, aln) = best_monotone_block_chain(&seq, &seq, &mut blocks);
+        assert_eq!(blocks.len(), MAX_GIANT_CHAIN_BLOCKS);
+        assert_eq!(m, MAX_GIANT_CHAIN_BLOCKS * 15);
+        assert_eq!(aln, MAX_GIANT_CHAIN_BLOCKS * 15);
+    }
 }

@@ -24,7 +24,6 @@ use pvault_core::biophysics::{
 use pvault_core::types::{
     CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameMaskRef,
     FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SeqId, SequenceTermini,
-    SubcellularLocation,
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::VaultLookupExt;
@@ -518,6 +517,28 @@ pub(crate) fn shift_usize_indices_at_offset(
         .collect()
 }
 
+/// Shared N-terminal chained protease peeling helper used by both `peel_builtin_n_fusion_hit`
+/// (`frames.rs`) and `peel_large_n_fusion_tag_hit` (`chain_eval/mod.rs`).
+#[must_use]
+pub(super) fn peel_n_protease_cut(
+    residues: &[Residue],
+    label: &'static str,
+    scissile_cut: usize,
+    motif_recognition_end: usize,
+    end_limit: usize,
+) -> ProteaseCutHit {
+    peel_chained_n_terminal_protease(
+        residues,
+        ProteaseCutHit {
+            label,
+            motif_start: scissile_cut,
+            scissile_cut,
+            motif_recognition_end,
+        },
+        end_limit,
+    )
+}
+
 /// Iteratively peels any immediately downstream canonical N-terminal protease (e.g., `TEV`
 /// following `SUMO` `Ulp1` in `His6-SUMO-TEV-GFP`) ahead of cargo slicing so both homolog search
 /// and cleavage/N-degron diagnostics observe the innermost cleaved N-terminus
@@ -531,14 +552,11 @@ pub(crate) fn peel_builtin_n_fusion_hit(
         return hit;
     }
     let cargo_e0 = usize::from(hit.cargo_span_1based.end_1based()).min(residues.len());
-    let peeled = peel_chained_n_terminal_protease(
+    let peeled = peel_n_protease_cut(
         residues,
-        ProteaseCutHit {
-            label: hit.protease_label,
-            motif_start: hit.scissile_cut_0based,
-            scissile_cut: hit.scissile_cut_0based,
-            motif_recognition_end: hit.motif_recognition_end_0based,
-        },
+        hit.protease_label,
+        hit.scissile_cut_0based,
+        hit.motif_recognition_end_0based,
         cargo_e0,
     );
     if peeled.motif_recognition_end > hit.motif_recognition_end_0based
@@ -700,19 +718,30 @@ pub(crate) struct MatureCargoView<'a> {
     is_tag_shifted: bool,
 }
 
+/// Clamps a 1-based `raw_span` onto `expressed` and returns `(clamped_span, slice, is_tag_shifted)`.
+/// Shared strictly as a private clamping helper between compile-time-distinct [`MatureCargoView`]
+/// and [`TargetCoreView`].
+fn clamp_expressed_span(
+    expressed: ExpressedPolypeptide<'_>,
+    raw_span: ConstructSpan1,
+) -> Option<(ConstructSpan1, PolypeptideSlice<'_>, bool)> {
+    let exp_len = expressed.len();
+    let s0 = usize::from(raw_span.start_1based().saturating_sub(1)).min(exp_len);
+    let e0 = usize::from(raw_span.end_1based()).min(exp_len).max(s0);
+    if e0 <= s0 {
+        return None;
+    }
+    let slice = expressed.subslice(s0..e0)?;
+    let start1 = u16::try_from(s0.saturating_add(1)).ok()?;
+    let end1 = u16::try_from(e0).ok()?;
+    let clamped = ConstructSpan1::from_raw_1based(start1, end1)?;
+    let is_tag_shifted = s0 > 0 || e0 < exp_len;
+    Some((clamped, slice, is_tag_shifted))
+}
+
 impl<'a> MatureCargoView<'a> {
     fn from_span(expressed: ExpressedPolypeptide<'a>, raw_span: ConstructSpan1) -> Option<Self> {
-        let exp_len = expressed.len();
-        let s0 = usize::from(raw_span.start_1based().saturating_sub(1)).min(exp_len);
-        let e0 = usize::from(raw_span.end_1based()).min(exp_len).max(s0);
-        if e0 <= s0 {
-            return None;
-        }
-        let slice = expressed.subslice(s0..e0)?;
-        let start1 = u16::try_from(s0.saturating_add(1)).ok()?;
-        let end1 = u16::try_from(e0).ok()?;
-        let expressed_span = ConstructSpan1::from_raw_1based(start1, end1)?;
-        let is_tag_shifted = s0 > 0 || e0 < exp_len;
+        let (expressed_span, slice, is_tag_shifted) = clamp_expressed_span(expressed, raw_span)?;
         Some(Self {
             expressed_span,
             slice,
@@ -799,16 +828,7 @@ pub(crate) struct TargetCoreView<'a> {
 
 impl<'a> TargetCoreView<'a> {
     fn from_span(expressed: ExpressedPolypeptide<'a>, raw_span: ConstructSpan1) -> Option<Self> {
-        let exp_len = expressed.len();
-        let s0 = usize::from(raw_span.start_1based().saturating_sub(1)).min(exp_len);
-        let e0 = usize::from(raw_span.end_1based()).min(exp_len).max(s0);
-        if e0 <= s0 {
-            return None;
-        }
-        let slice = expressed.subslice(s0..e0)?;
-        let start1 = u16::try_from(s0.saturating_add(1)).ok()?;
-        let end1 = u16::try_from(e0).ok()?;
-        let target_core_span = ConstructSpan1::from_raw_1based(start1, end1)?;
+        let (target_core_span, slice, _) = clamp_expressed_span(expressed, raw_span)?;
         Some(Self {
             target_core_span,
             slice,
@@ -990,14 +1010,11 @@ impl CargoToExpressedFrame {
         if !self.is_bifurcated || (self.offset0 == 0 && cargo_mask.len() == self.expressed_len) {
             return Cow::Borrowed(cargo_mask);
         }
-        let mut out = vec![false; self.expressed_len];
-        let s0 = usize::from(self.offset0);
-        for (i, &flag) in cargo_mask.iter().enumerate() {
-            if let Some(slot) = out.get_mut(s0.saturating_add(i)) {
-                *slot = flag;
-            }
-        }
-        Cow::Owned(out)
+        Cow::Owned(expand_bool_mask_at_offset(
+            cargo_mask,
+            usize::from(self.offset0),
+            self.expressed_len,
+        ))
     }
 
     fn expand_aligned_cols(
@@ -1184,7 +1201,7 @@ impl CargoToExpressedFrame {
                 ref mut unaudited_segments,
                 ref mut violations,
                 ..
-            } = *stage2.clade_outcome_mut()
+            } = *stage2.anchor.clade_outcome_mut()
             {
                 *aligned_span = aligned_span.map(|sp| self.shift_span(sp));
                 for seg in unaudited_segments {
@@ -1214,8 +1231,10 @@ impl CargoToExpressedFrame {
         stage3
             .structural_model
             .rebase_construct_positions(usize::from(self.offset0), self.expressed_len);
-        if let Some(cols) = stage2.take_aligned_query_cols() {
-            stage2.set_aligned_query_cols(Some(self.expand_aligned_cols(cols)));
+        if let Some(cols) = stage2.anchor.take_aligned_query_cols() {
+            stage2
+                .anchor
+                .set_aligned_query_cols(Some(self.expand_aligned_cols(cols)));
         }
     }
 
@@ -1387,60 +1406,13 @@ fn probe_reviewed_exact_seq<S: VaultStorage>(
     None
 }
 
-fn extract_bracket_tag_value(desc: &str, prefix: &str) -> Option<String> {
-    let start = desc.find('[')?;
-    let mut rest = &desc[start..];
-    while let Some(open) = rest.find('[') {
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find(']') else {
-            break;
-        };
-        let inside = after_open[..close].trim();
-        if let Some(val) = inside.strip_prefix(prefix) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-        rest = &after_open[close + 1..];
-    }
-    None
-}
-
 fn extract_reviewed_compartment_hints(
     meta: &pvault_storage::metadata::MetadataIndex,
     sid: SeqId,
     desc: &str,
 ) -> Vec<String> {
     let mut hints = Vec::new();
-    for loc in SubcellularLocation::ALL {
-        if meta.bitmap_for_location(loc).contains(sid.get()) {
-            hints.push(loc.as_str().to_owned());
-        }
-    }
-    if hints.is_empty()
-        && let Some(sub) = extract_bracket_tag_value(desc, "SUBCELL=")
-    {
-        hints.push(sub);
-    }
-    let has_outer_hint = hints.iter().any(|h| {
-        h.eq_ignore_ascii_case("outer_membrane") || h.eq_ignore_ascii_case("cell_outer_membrane")
-    });
-    if !has_outer_hint {
-        let subcell_mentions_outer = extract_bracket_tag_value(desc, "SUBCELL=").is_some_and(|s| {
-            let low = s.to_ascii_lowercase();
-            low.contains("outer membrane") || low.contains("outer_membrane")
-        });
-        let desc_lower = desc.to_ascii_lowercase();
-        let desc_mentions_outer_barrel = (meta
-            .bitmap_for_location(SubcellularLocation::CellMembrane)
-            .contains(sid.get())
-            || desc_lower.contains("outer membrane"))
-            && (desc_lower.contains("outer membrane") || desc_lower.contains("porin"));
-        if subcell_mentions_outer || desc_mentions_outer_barrel {
-            hints.push("outer_membrane".to_owned());
-        }
-    }
+    crate::linkers_orthologs::populate_reviewed_compartment_hints(meta, sid, desc, &mut hints);
     hints
 }
 

@@ -22,6 +22,7 @@ pub(crate) use self::biology::{
     ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass, IgBiologyClass,
     ResolvedSignalPeptide, SequenceComplexityClass, TaxonomicKingdom, TractHazards,
 };
+pub(crate) use self::clade_violations::cmp_violation_priority;
 #[cfg(test)]
 pub(crate) use self::clade_violations::{
     FitnessAnchoringMode, FitnessUnanchoredGuard, FitnessViolationSeverityCap,
@@ -62,8 +63,8 @@ pub(crate) use self::frames::MatureCargoView;
 pub(super) use self::motifs::{ClassifiedNglycSite, NglycSiteRole, StructuredLiabilityMotif};
 #[cfg(test)]
 pub(super) use self::motifs::{
-    ContextualMotifContext, MotifStructuralExtras, PartitionedChainMotifs, partition_chain_motifs,
-    partition_chain_motifs_with_posteriors_and_extras, scan_sequence_motifs_with_projected_3di,
+    ContextualMotifContext, PartitionedChainMotifs, partition_chain_motifs,
+    scan_sequence_motifs_with_projected_3di,
 };
 pub(crate) use self::organelle::{
     ExperimentalNTermOverhangOutcome, OrganelleTargetingAbstention, OrganelleTargetingAudit,
@@ -89,7 +90,8 @@ pub(crate) use self::spine::HeaderTemplatePin;
 pub(crate) use pvault_core::types::ReferenceAccessionTier;
 
 use self::diagnostics_view::{
-    assemble_and_finalize_chain_viability, evaluate_chain_mature_and_cropped_buffers,
+    PrecomputedCroppedBufferAudit, assemble_and_finalize_chain_viability,
+    evaluate_chain_mature_and_cropped_buffers,
 };
 use self::domain_cover::ChainDomainArchitecture;
 #[cfg(not(test))]
@@ -123,14 +125,11 @@ use pvault_core::epistasis::{
     PerResidue3dSiteTrack,
 };
 use pvault_core::types::{
-    CentroidCol0, ClusterId, CofactorCode, Construct, ConstructPos1, ConstructSpan1, FrameMask,
-    PolypeptideSlice, Residue, SeqId,
+    ClusterId, CofactorCode, Construct, ConstructSpan1, FrameMask, PolypeptideSlice, Residue, SeqId,
 };
 use pvault_query::colabfold::{ParsedFastaChain, SynthesizedMsaBundle};
 use pvault_query::reader::search::TransitiveClusterHit;
-use pvault_query::reader::{
-    CladeConservationProfile, HoistedClusterEpistasisTable, MAX_DMS_WINDOW_COLS, WindowedDmsReport,
-};
+use pvault_query::reader::{HoistedClusterEpistasisTable, MAX_DMS_WINDOW_COLS, WindowedDmsReport};
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
 use std::borrow::Cow;
@@ -179,83 +178,6 @@ pub(crate) struct ChainHomologyStage2 {
     pub(crate) domain_evo_cache: Vec<CachedDomainEvoEntry>,
 }
 
-impl ChainHomologyStage2 {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_unmatched_orphan(&self) -> bool {
-        self.anchor.is_unmatched_orphan()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn annotations(&self) -> &ChainVaultAnnotations {
-        self.anchor.annotations()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn annotations_mut(&mut self) -> &mut ChainVaultAnnotations {
-        self.anchor.annotations_mut()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn take_annotations(&mut self) -> ChainVaultAnnotations {
-        self.anchor.take_annotations()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn take_raw_cofactor_hints(&mut self) -> Vec<String> {
-        self.anchor.take_raw_cofactor_hints()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn clade_outcome(&self) -> &CladeEvalOutcome {
-        self.anchor.clade_outcome()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn clade_outcome_mut(&mut self) -> &mut CladeEvalOutcome {
-        self.anchor.clade_outcome_mut()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn clade_profile(&self) -> Option<&CladeConservationProfile> {
-        self.anchor.clade_profile()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn aligned_query_cols(&self) -> Option<&[Option<CentroidCol0>]> {
-        self.anchor.aligned_query_cols()
-    }
-
-    #[inline]
-    pub(crate) fn take_aligned_query_cols(&mut self) -> Option<Vec<Option<CentroidCol0>>> {
-        self.anchor.take_aligned_query_cols()
-    }
-
-    #[inline]
-    pub(crate) fn set_aligned_query_cols(&mut self, cols: Option<Vec<Option<CentroidCol0>>>) {
-        self.anchor.set_aligned_query_cols(cols);
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn hoisted_tuple(&self) -> Option<&HoistedEpistasisTuple> {
-        self.anchor.hoisted_tuple()
-    }
-
-    #[inline]
-    pub(crate) fn take_hoisted_tuple(&mut self) -> Option<HoistedEpistasisTuple> {
-        self.anchor.take_hoisted_tuple()
-    }
-}
-
 /// **Stage 3** read-only producer output: reordered 3.1 Admission + Per-Domain Holo + `.pdom`
 /// Backfill + `resolved_3d_mask` -> 3.2 4-Layer 3D Cropping -> 3.3 Unified `0..=N` Surface,
 /// Holo, Cys & PROSS/SERp Rescue (`INV-W3-RW6-STAGE3-ORDER-4`, `INV-W3-UNIFIED-N1-NGE2-5`).
@@ -268,6 +190,9 @@ pub(crate) struct ChainStructureStage3 {
         RescueTrackOutcome<pvault_3d::ProssRescueMutationDto, ProssRescueAbstention>,
     pub(crate) serp_outcome: RescueTrackOutcome<pvault_3d::SerpPatchDto, SerpRescueAbstention>,
     pub(crate) rescue_meta: Option<RescueReportMeta>,
+    pub(crate) stage3_compartment_flags: biology::CompartmentHintFlags,
+    pub(crate) stage3_topology_class: biology::ChainTopologyClass,
+    pub(crate) stage3_has_omp_beta_barrel_pdom: bool,
 }
 
 #[cfg(test)]
@@ -283,6 +208,9 @@ impl Default for ChainStructureStage3 {
             pross_outcome: RescueTrackOutcome::default(),
             serp_outcome: RescueTrackOutcome::default(),
             rescue_meta: None,
+            stage3_compartment_flags: biology::CompartmentHintFlags::default(),
+            stage3_topology_class: biology::ChainTopologyClass::Globular,
+            stage3_has_omp_beta_barrel_pdom: false,
         }
     }
 }
@@ -477,7 +405,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) cofactors: Vec<CofactorAnnotationDto>,
     pub(super) cleavage_profile: CleavageMatureProfileDto,
     pub(super) buffer_audit: IsoelectricBufferAuditDto,
-    pub(super) cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
+    pub(super) cropped_buffer_audit: Option<PrecomputedCroppedBufferAudit>,
     pub(super) boundary_cap_audit: TerminalBoundaryCapAuditDto,
     pub(super) centroid_residues: Option<&'a [Residue]>,
     pub(super) intact_vault_ref: Option<(&'a [Residue], pvault_core::types::SequenceTermini)>,
@@ -918,12 +846,6 @@ fn populate_domains_and_linkers_from_composite_3d(
     out.inter_domain_linkers = linkers;
 }
 
-fn push_outer_membrane_hint_if_absent(compartment_hints: &mut Vec<String>) {
-    if !biology::CompartmentHintFlags::from_hint_strings(compartment_hints).has_outer_membrane() {
-        compartment_hints.push("outer_membrane".to_owned());
-    }
-}
-
 fn extract_expressed_sp_context(
     expressed_slice: PolypeptideSlice<'_>,
     cargo_residues: &[Residue],
@@ -1029,30 +951,6 @@ pub(crate) struct BatchDmsResidues<'a> {
     pub(crate) explicit_pin_mismatch: Option<&'a crate::search_seed::ExplicitClusterPinMismatch>,
 }
 
-/// Post-3D reconciliation pass (`INV-COF-SSOT-REDOX-3`): strips any `@free_dithiol_cx2c` liability
-/// motif whose both thiol endpoints (`start` and `end`) are proven occupied by a 3D disulfide bridge
-/// or 3D metal coordination site in expressed coordinates. Runs before DTO/cropped-view finalization
-/// so raw and post-crop views stay in lockstep.
-fn reconcile_3d_redox_free_dithiol_motifs(
-    liability_motifs: &mut Vec<motifs::StructuredLiabilityMotif>,
-    redox_occupied_cys_1based: &[ConstructPos1],
-) {
-    if redox_occupied_cys_1based.is_empty() {
-        return;
-    }
-    liability_motifs.retain(|m| {
-        if !m.is_free_dithiol_cx2c() {
-            return true;
-        }
-        let Some(sp) = m.span else {
-            return true;
-        };
-        let start_occ = redox_occupied_cys_1based.binary_search(&sp.start()).is_ok();
-        let end_occ = redox_occupied_cys_1based.binary_search(&sp.end()).is_ok();
-        !(start_occ && end_occ)
-    });
-}
-
 fn peel_large_n_fusion_tag_hit(
     expressed_residues: &[Residue],
     hit: pvault_core::biophysics::LargeFusionTagHit,
@@ -1060,14 +958,11 @@ fn peel_large_n_fusion_tag_hit(
     if hit.is_blocked() {
         return hit;
     }
-    let peeled = pvault_core::biophysics::peel_chained_n_terminal_protease(
+    let peeled = frames::peel_n_protease_cut(
         expressed_residues,
-        pvault_core::biophysics::ProteaseCutHit {
-            label: hit.protease_label,
-            motif_start: hit.scissile_cut,
-            scissile_cut: hit.scissile_cut,
-            motif_recognition_end: hit.motif_recognition_end,
-        },
+        hit.protease_label,
+        hit.scissile_cut,
+        hit.motif_recognition_end,
         expressed_residues.len(),
     );
     pvault_core::biophysics::LargeFusionTagHit {
@@ -1143,7 +1038,7 @@ struct ChainNeffAndBufferState {
     cleavage_profile: CleavageMatureProfileDto,
     buffer_audit: IsoelectricBufferAuditDto,
     boundary_cap_audit: TerminalBoundaryCapAuditDto,
-    cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
+    cropped_buffer_audit: Option<PrecomputedCroppedBufferAudit>,
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -1151,34 +1046,54 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         self,
         input: &SingleChainAuditInput<'_>,
         target_cid: Option<ClusterId>,
-        expressed_cleavage_opts: CleavageEvalOptions,
+        stage1: &ChainBiologyStage1<'_>,
         stage2: &ChainHomologyStage2,
         stage3: &ChainStructureStage3,
     ) -> ChainNeffAndBufferState {
         let centroid_residues = stage2
+            .anchor
             .hoisted_tuple()
             .map(|(_, _, h)| h.centroid_residues.as_slice());
-        let primary_clade_total_seqs = stage2.clade_outcome().cluster_homologs().or_else(|| {
+        let primary_clade_total_seqs =
             stage2
-                .clade_profile()
-                .map(|p| p.total_cluster_seqs as usize)
-        });
-        let (homolog_count, neff) = if stage2.is_unmatched_orphan() {
+                .anchor
+                .clade_outcome()
+                .cluster_homologs()
+                .or_else(|| {
+                    stage2
+                        .anchor
+                        .clade_profile()
+                        .map(|p| p.total_cluster_seqs as usize)
+                });
+        let (homolog_count, neff) = if stage2.anchor.is_unmatched_orphan() {
             (0, 1.0)
         } else {
             self.compute_chain_homolog_count_and_neff(
                 input.bundle_opt,
                 target_cid,
-                stage2.clade_outcome().neff(),
+                stage2.anchor.clade_outcome().neff(),
                 primary_clade_total_seqs,
                 input.query.candidate_seqs,
             )
         };
+        let expressed_slice = input.expressed_chain.as_polypeptide_slice();
+        let expressed_cys_count = if stage1.frame.is_bifurcated() {
+            u16::try_from(
+                expressed_slice
+                    .residues()
+                    .iter()
+                    .filter(|&&r| r == Residue::C)
+                    .count(),
+            )
+            .unwrap_or(u16::MAX)
+        } else {
+            stage1.bio.cys_count
+        };
         let (cleavage_profile, buffer_audit, boundary_cap_audit, cropped_buffer_audit) =
             evaluate_chain_mature_and_cropped_buffers(
-                input.expressed_chain.as_polypeptide_slice(),
+                (expressed_slice, expressed_cys_count),
                 input.query.intent,
-                expressed_cleavage_opts,
+                stage1.expressed_cleavage_opts,
                 input.builtin_fusion,
                 &stage3.structural_model,
                 &stage3.soluble_core_crop,
@@ -1919,6 +1834,33 @@ enum BifurcatedDomainsState {
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    fn evaluate_domains_motifs_in_frame(
+        input: &SingleChainAuditInput<'_>,
+        bio: &BiophysicsSummaryDto,
+        cleavage_profile: &CleavageMatureProfileDto,
+        (stage2, stage3): (&mut ChainHomologyStage2, &mut ChainStructureStage3),
+        (raw_membrane_n_term_topology, loop_sidedness_posteriors): (
+            MembraneNTermTopology,
+            &[pvault_core::biophysics::LoopSidednessPosterior],
+        ),
+    ) -> (
+        super::linkers_orthologs::ChainDomainsAndLinkers,
+        motifs::PartitionedChainMotifs,
+        IgBiologyClass,
+    ) {
+        let final_pdom = std::mem::take(&mut stage3.final_pdom);
+        let raw_cofactor_hints = stage2.anchor.take_raw_cofactor_hints();
+        Self::evaluate_chain_domains_and_motifs(
+            input,
+            bio,
+            (&stage3.soluble_core_crop, cleavage_profile),
+            (stage2, stage3),
+            (raw_membrane_n_term_topology, loop_sidedness_posteriors),
+            final_pdom,
+            raw_cofactor_hints,
+        )
+    }
+
     fn evaluate_and_rebase_bifurcated_cargo_phase(
         input: &SingleChainAuditInput<'_>,
         stage1: &mut ChainBiologyStage1<'_>,
@@ -1934,17 +1876,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         let mut cargo_bio_for_motifs = stage1.bio;
         cargo_bio_for_motifs.has_signal_peptide = stage1.resolved_sp.is_active();
-        let final_pdom = std::mem::take(&mut stage3.final_pdom);
-        let raw_cofactor_hints = stage2.take_raw_cofactor_hints();
         let (mut domains_and_linkers, mut motifs, ig_class) =
-            Self::evaluate_chain_domains_and_motifs(
+            Self::evaluate_domains_motifs_in_frame(
                 input,
                 &cargo_bio_for_motifs,
-                (&stage3.soluble_core_crop, &stage1.cargo_cleavage_profile),
+                &stage1.cargo_cleavage_profile,
                 (stage2, stage3),
                 (raw_membrane_n_term_topology, loop_sidedness_posteriors),
-                final_pdom,
-                raw_cofactor_hints,
             );
 
         // Phase B: total cargo-to-expressed coordinate rebasing + expressed SP injection.
@@ -1999,19 +1937,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }
                 (domains_and_linkers, motifs, ig_class)
             }
-            BifurcatedDomainsState::PendingNonFusion => {
-                let final_pdom = std::mem::take(&mut stage3.final_pdom);
-                let raw_cofactor_hints = stage2.take_raw_cofactor_hints();
-                Self::evaluate_chain_domains_and_motifs(
-                    input,
-                    &stage1.bio,
-                    (&stage3.soluble_core_crop, cleavage_profile),
-                    (stage2, stage3),
-                    (raw_membrane_n_term_topology, loop_sidedness_posteriors),
-                    final_pdom,
-                    raw_cofactor_hints,
-                )
-            }
+            BifurcatedDomainsState::PendingNonFusion => Self::evaluate_domains_motifs_in_frame(
+                input,
+                &stage1.bio,
+                cleavage_profile,
+                (stage2, stage3),
+                (raw_membrane_n_term_topology, loop_sidedness_posteriors),
+            ),
         }
     }
 
@@ -2023,10 +1955,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         mut stage3: ChainStructureStage3,
         mpnn_cache: mpnn::ChainMpnnCache,
     ) -> SingleChainAuditOutput {
-        let target_cid = input
-            .cluster_pin
-            .cluster_id()
-            .or_else(|| stage2.annotations().cluster_id.and_then(ClusterId::new));
+        let target_cid = input.cluster_pin.cluster_id().or_else(|| {
+            stage2
+                .anchor
+                .annotations()
+                .cluster_id
+                .and_then(ClusterId::new)
+        });
         let (loop_sidedness_posteriors, raw_membrane_n_term_topology, pre_rebase_tm_posterior) =
             evaluate_stage4_tm_loop_and_posterior(input, &mut stage1, &stage3);
         let domains_state = Self::evaluate_and_rebase_bifurcated_cargo_phase(
@@ -2052,24 +1987,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .then_some(pre_rebase_tm_posterior)
                 .flatten(),
         };
-        let mut buf_state = self.evaluate_chain_neff_and_buffer_state(
-            input,
-            target_cid,
-            stage1.expressed_cleavage_opts,
-            &stage2,
-            &stage3,
-        );
+        let mut buf_state =
+            self.evaluate_chain_neff_and_buffer_state(input, target_cid, &stage1, &stage2, &stage3);
         sync_rebased_sp_tag_into_cleavage(
             stage1.resolved_sp,
             &stage3.soluble_core_crop,
             &mut buf_state.cleavage_profile,
         );
-        let hoisted = stage2.take_hoisted_tuple();
+        let hoisted = stage2.anchor.take_hoisted_tuple();
         let centroid_residues = hoisted
             .as_ref()
             .map(|(_, _, h)| h.centroid_residues.as_slice());
-        let (centroid_termini, matched_member_ref) =
-            self.resolve_intact_vault_reference_member(stage2.annotations(), centroid_residues);
+        let (centroid_termini, matched_member_ref) = self
+            .resolve_intact_vault_reference_member(stage2.anchor.annotations(), centroid_residues);
         let (domains_and_linkers, motifs, ig_class) = Self::resolve_domains_and_motifs_phase_c(
             domains_state,
             input,
@@ -2078,9 +2008,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &buf_state.cleavage_profile,
             (raw_membrane_n_term_topology, &loop_sidedness_posteriors),
         );
-        let taxonomic_kingdom = self.resolve_chain_taxonomic_kingdom(input, stage2.annotations());
+        let taxonomic_kingdom =
+            self.resolve_chain_taxonomic_kingdom(input, stage2.anchor.annotations());
         let authoritative_kingdom =
-            self.resolve_authoritative_pvtax_kingdom(input, stage2.annotations());
+            self.resolve_authoritative_pvtax_kingdom(input, stage2.anchor.annotations());
         assemble_stage4_chain_output(
             input,
             &stage1,
@@ -2214,22 +2145,18 @@ fn finalize_stage4_biology_and_cofactor_gates(
 ) -> (ChainBiologyClass, bool) {
     let pdom_summary = bundle.domains_and_linkers.pdom_summary;
     let has_omp_beta_barrel_3d = input.spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d;
+    let mut compartment_flags = stage3.stage3_compartment_flags;
     if (pdom_summary.has_outer_membrane_beta_barrel() || has_omp_beta_barrel_3d)
         && stage1.bio.tm_helices == 0
+        && !compartment_flags.has_outer_membrane()
     {
-        push_outer_membrane_hint_if_absent(&mut stage2.annotations_mut().compartment_hints);
+        stage2
+            .anchor
+            .annotations_mut()
+            .compartment_hints
+            .push("outer_membrane".to_owned());
+        compartment_flags = compartment_flags.with_outer_membrane();
     }
-    let compartment_flags =
-        biology::CompartmentHintFlags::from_hint_strings(&stage2.annotations().compartment_hints);
-    let cys_count = u16::try_from(
-        input
-            .chain
-            .residues
-            .iter()
-            .filter(|&&r| r == Residue::C)
-            .count(),
-    )
-    .unwrap_or(u16::MAX);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Shannon entropy over 26 residues is in [0.0, log2(26) ~= 4.70], exact in f32 within 1e-6"
@@ -2238,7 +2165,7 @@ fn finalize_stage4_biology_and_cofactor_gates(
         .then(|| frames::shannon_sequence_entropy_bits(&input.chain.residues) as f32);
     let mut complexity = biology::SequenceComplexityClass::classify(
         input.chain.residues.len(),
-        cys_count,
+        stage1.bio.cys_count,
         None,
         shannon_bits,
     );
@@ -2262,15 +2189,22 @@ fn finalize_stage4_biology_and_cofactor_gates(
             shannon_entropy_milli_bits: Some(milli),
         };
     }
-    let biology = ChainBiologyClass {
-        topology: ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
+    let topology = if compartment_flags == stage3.stage3_compartment_flags
+        && pdom_summary.has_outer_membrane_beta_barrel() == stage3.stage3_has_omp_beta_barrel_pdom
+    {
+        stage3.stage3_topology_class
+    } else {
+        ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
             tm_helices: stage1.bio.tm_helices,
             coiled_coils: stage1.bio.coiled_coils,
             residues: &input.chain.residues,
             has_omp_beta_barrel_pdom: pdom_summary.has_outer_membrane_beta_barrel(),
             has_omp_beta_barrel_3d,
             compartment_flags,
-        }),
+        })
+    };
+    let biology = ChainBiologyClass {
+        topology,
         signal_peptide: stage1.resolved_sp,
         ig_class: bundle.ig_class,
         compartment_flags,
@@ -2284,10 +2218,6 @@ fn finalize_stage4_biology_and_cofactor_gates(
         pdom_summary,
         &mut bundle.motifs.cofactors,
         &mut stage3.structural_model,
-    );
-    reconcile_3d_redox_free_dithiol_motifs(
-        &mut bundle.motifs.liability_motifs,
-        &stage3.structural_model.redox_occupied_cys_1based,
     );
     (biology, cleared_cofactor_pocket_mask)
 }
@@ -2405,8 +2335,7 @@ fn assemble_stage4_chain_output(
     let (epistasis_gating_mode, epistasis) = project_chain_epistasis_for_frame(
         bundle.hoisted.as_ref(),
         input.query.include_epistasis,
-        stage1.frame.is_bifurcated(),
-        input.builtin_fusion,
+        stage1.frame,
     );
     let (cofactor_pocket_mask, expressed_cofactor_pocket_mask) = resolve_expressed_cofactor_masks(
         input,
@@ -2428,7 +2357,7 @@ fn assemble_stage4_chain_output(
         &domains,
         bundle.taxonomic_kingdom,
     );
-    let annotations = stage2.take_annotations();
+    let annotations = stage2.anchor.take_annotations();
     let (dto, summary, diagnostics) = assemble_and_finalize_chain_viability(
         ChainViabilityBuildParts {
             input,
@@ -2682,47 +2611,26 @@ fn merge_reviewed_hint_compartments(
     }
 }
 
-#[inline]
-fn is_reviewed_pdom_sea_label(label: &str) -> bool {
-    let trimmed = label.trim();
-    let base = trimmed.split('.').next().unwrap_or(trimmed);
-    base.eq_ignore_ascii_case("PF01390") || trimmed.eq_ignore_ascii_case("SEA")
-}
-
 fn build_pre_domak_pdom_from_reviewed_domains(
     domains: &[ConstructDomainSpanDto],
 ) -> PreDomakPdomResult {
-    let mut spans = Vec::with_capacity(domains.len());
-    let mut sea_spans = Vec::new();
-    let mut cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor> = Vec::new();
-    let mut family_summary = PdomFamilySummary::default();
-
-    for dom in domains {
-        let label = dom.label.trim();
-        spans.push(LabeledDomainSpan {
-            span: dom.span,
-            family_name: (!label.is_empty()).then(|| label.to_owned()),
-            canonical_len_bounds: None,
-        });
-        if label.is_empty() {
-            continue;
-        }
-        if is_reviewed_pdom_sea_label(label) {
-            sea_spans.push(dom.span);
-        }
-        if let Some(cf) = pvault_core::types::lookup_pfam_obligate_cofactor(label)
-            && !cofactors.iter().any(|ex| ex.accession == cf.accession)
-        {
-            cofactors.push(cf);
-        }
-        family_summary.record_family_name(label);
-    }
-
+    let spans: Vec<LabeledDomainSpan> = domains
+        .iter()
+        .map(|dom| {
+            let label = dom.label.trim();
+            LabeledDomainSpan {
+                span: dom.span,
+                family_name: (!label.is_empty()).then(|| label.to_owned()),
+                canonical_len_bounds: None,
+            }
+        })
+        .collect();
+    let ann = super::linkers_orthologs::extract_pre_domak_pdom_annotations(&spans);
     PreDomakPdomResult {
         spans,
-        sea_spans,
-        cofactors,
-        family_summary,
+        sea_spans: ann.sea_spans,
+        cofactors: ann.cofactors,
+        family_summary: ann.family_summary,
         truncated_domain: None,
         has_canonical_bounds: false,
         origin: PdomSpanOrigin::ReviewedExactReferenceFallback,
@@ -2859,19 +2767,16 @@ fn sync_rebased_sp_tag_into_cleavage(
 fn project_chain_epistasis_for_frame(
     hoisted_tuple: Option<&HoistedEpistasisTuple>,
     include_epistasis: bool,
-    is_bifurcated: bool,
-    builtin_fusion: Option<BuiltInFusionTagHit>,
+    frame: CargoToExpressedFrame,
 ) -> (
     Option<pvault_core::epistasis::EpistasisGatingMode>,
     Option<pvault_core::epistasis::ColumnEpistasisReport>,
 ) {
-    let cargo_offset0 = builtin_fusion.map_or(0usize, |hit| {
-        usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))
-    });
+    let cargo_offset0 = frame.cargo_offset0();
     hoisted_tuple.map_or((None, None), |(g, r, _)| {
         let rep = include_epistasis.then(|| {
             let mut cloned = r.clone();
-            if is_bifurcated && cargo_offset0 > 0 {
+            if frame.is_bifurcated() && cargo_offset0 > 0 {
                 cloned.shift_construct_positions(cargo_offset0);
             }
             cloned
@@ -2880,39 +2785,9 @@ fn project_chain_epistasis_for_frame(
     })
 }
 
-/// Returns `true` iff a `.pdom` domain label represents a canonical immunoglobulin-fold Pfam
-/// family (`PF07686` V-set, `PF07654` C1-set, or `PF00047` ig).
-fn is_ig_pfam_domain_label(label: &str) -> bool {
-    if crate::linkers_orthologs::is_ig_v_or_c1_pfam_family_name(label) {
-        return true;
-    }
-    label
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
-        .any(|tok| {
-            let base = tok.split('.').next().unwrap_or(tok);
-            base.eq_ignore_ascii_case("PF00047") || tok.eq_ignore_ascii_case("ig")
-        })
-}
-
-/// Returns `true` iff a `.pdom` domain label specifically represents Pfam `PF07686` (`V-set`).
-pub(crate) fn is_ig_v_set_domain_label(label: &str) -> bool {
-    label
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
-        .any(|tok| {
-            let base = tok.split('.').next().unwrap_or(tok);
-            base.eq_ignore_ascii_case("PF07686") || tok.eq_ignore_ascii_case("V-set")
-        })
-}
-
-/// Returns `true` iff a `.pdom` domain label specifically represents Pfam `PF07654` (`C1-set`).
-pub(crate) fn is_ig_c1_set_domain_label(label: &str) -> bool {
-    label
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
-        .any(|tok| {
-            let base = tok.split('.').next().unwrap_or(tok);
-            base.eq_ignore_ascii_case("PF07654") || tok.eq_ignore_ascii_case("C1-set")
-        })
-}
+/// Canonical Pfam `PF07654` (`C1-set`) domain label matcher re-exported for `coherence.rs` Rule 32
+/// and `diagnostics_view.rs` (`INV-1B-2`, `RW-1`).
+pub(crate) use super::linkers_orthologs::is_ig_c1_set_pfam_family_name as is_ig_c1_set_domain_label;
 
 /// Returns `true` iff a `.pdom` domain label represents a canonical zinc-finger Pfam family
 /// (e.g. `PF00320` `GATA`, `PF00105` `zf-C4`, `PF00096` `zf-C2H2`, `PF00097` `zf-C3HC4`,
@@ -3007,13 +2882,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         motifs::PartitionedChainMotifs,
         IgBiologyClass,
     ) {
-        let annotations = stage2.annotations();
-        let tm_spans: Vec<ConstructSpan1> = soluble_core_crop
-            .topology_spans
-            .iter()
-            .filter(|ts| ts.kind == TopologySpanKind::TransmembraneHelix)
-            .map(|ts| ts.span)
-            .collect();
+        let annotations = stage2.anchor.annotations();
+        let tm_spans: Vec<ConstructSpan1> =
+            motifs::sorted_tm_spans_from_topology(&soluble_core_crop.topology_spans)
+                .into_iter()
+                .filter_map(|(s, e)| ConstructSpan1::from_raw_1based(s, e))
+                .collect();
         let mut domains_and_linkers = Self::finalize_chain_domains_and_linkers(
             input.chain,
             DomainEvalChainContext::from_audit(input, annotations),
@@ -3045,42 +2919,27 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             residues: &input.chain.residues,
             annotation_cues: &ig_cues,
         });
-        let pdom_ig_spans: Vec<pvault_core::types::ConstructSpan1> = domains_and_linkers
-            .domains
-            .iter()
-            .filter(|d| {
-                d.source == crate::dto::ConstructDomainSource::PfamPdom
-                    && is_ig_pfam_domain_label(&d.label)
-            })
-            .map(|d| d.span)
-            .collect();
-        let pdom_v_set_spans: Vec<pvault_core::types::ConstructSpan1> = domains_and_linkers
-            .domains
-            .iter()
-            .filter(|d| {
-                d.source == crate::dto::ConstructDomainSource::PfamPdom
-                    && is_ig_v_set_domain_label(&d.label)
-            })
-            .map(|d| d.span)
-            .collect();
-        let pdom_c1_set_spans: Vec<pvault_core::types::ConstructSpan1> = domains_and_linkers
-            .domains
-            .iter()
-            .filter(|d| {
-                d.source == crate::dto::ConstructDomainSource::PfamPdom
-                    && is_ig_c1_set_domain_label(&d.label)
-            })
-            .map(|d| d.span)
-            .collect();
-        let pdom_znf_spans: Vec<pvault_core::types::ConstructSpan1> = domains_and_linkers
-            .domains
-            .iter()
-            .filter(|d| {
-                d.source == crate::dto::ConstructDomainSource::PfamPdom
-                    && is_znf_pfam_domain_label(&d.label)
-            })
-            .map(|d| d.span)
-            .collect();
+        let mut pdom_ig_spans = Vec::new();
+        let mut pdom_v_set_spans = Vec::new();
+        let mut pdom_c1_set_spans = Vec::new();
+        let mut pdom_znf_spans = Vec::new();
+        for d in &domains_and_linkers.domains {
+            if d.source != crate::dto::ConstructDomainSource::PfamPdom {
+                continue;
+            }
+            if super::linkers_orthologs::is_ig_pfam_family_name(&d.label) {
+                pdom_ig_spans.push(d.span);
+            }
+            if super::linkers_orthologs::is_ig_v_set_pfam_family_name(&d.label) {
+                pdom_v_set_spans.push(d.span);
+            }
+            if super::linkers_orthologs::is_ig_c1_set_pfam_family_name(&d.label) {
+                pdom_c1_set_spans.push(d.span);
+            }
+            if is_znf_pfam_domain_label(&d.label) {
+                pdom_znf_spans.push(d.span);
+            }
+        }
         let motifs = partition_and_merge_chain_motifs(
             input,
             bio,
@@ -3152,7 +3011,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         stage1: &ChainBiologyStage1<'_>,
         stage2: &ChainHomologyStage2,
         admitted: &[crate::structural_model::AdmittedDomainTemplate<'_>],
-    ) -> (PreDomakPdomResult, ChainTopologyClass, IgBiologyClass) {
+    ) -> (
+        PreDomakPdomResult,
+        biology::CompartmentHintFlags,
+        ChainTopologyClass,
+        IgBiologyClass,
+    ) {
         let chain_slice = input.chain.as_polypeptide_slice();
         let mut final_pdom = stage1.domain_arch.pre_domak_pdom().clone();
         let should_backfill_pdom =
@@ -3176,20 +3040,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // INV-P0-3-STAGE2-ANCHOR-SSOT-1: Unmatched orphan constructs (including Stage-2 demoted
         // unanchored `UnalignedMismatch`) with zero admitted 3D templates must not inherit spurious
         // `.pdom` truncation calls from non-homologous background cluster centroids.
-        if stage2.is_unmatched_orphan() && admitted.is_empty() {
+        if stage2.anchor.is_unmatched_orphan() && admitted.is_empty() {
             final_pdom.truncated_domain = None;
             final_pdom.has_canonical_bounds = false;
         }
-        let annotations = stage2.annotations();
+        let annotations = stage2.anchor.annotations();
+        let compartment_flags =
+            biology::CompartmentHintFlags::from_hint_strings(&annotations.compartment_hints);
         let topology_class = ChainTopologyClass::classify(&biology::ChainTopologyClassifyInput {
             tm_helices: stage1.bio.tm_helices,
             coiled_coils: stage1.bio.coiled_coils,
             residues: chain_slice.residues(),
             has_omp_beta_barrel_pdom: final_pdom.family_summary.has_outer_membrane_beta_barrel(),
             has_omp_beta_barrel_3d: input.spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d,
-            compartment_flags: biology::CompartmentHintFlags::from_hint_strings(
-                &annotations.compartment_hints,
-            ),
+            compartment_flags,
         });
         let ig_cues = [
             (!input.is_multi_copy_expressed_class).then_some(input.chain.header.as_str()),
@@ -3203,7 +3067,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             residues: chain_slice.residues(),
             annotation_cues: &ig_cues,
         });
-        (final_pdom, topology_class, ig_class_stage3)
+        (
+            final_pdom,
+            compartment_flags,
+            topology_class,
+            ig_class_stage3,
+        )
     }
 
     /// **Stage 3**: Reordered 3.1 Admission + Per-Domain Holo + `.pdom` Backfill +
@@ -3232,9 +3101,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.admit_chain_3d_domains(chain_slice, query, spine, stage1, stage2, monomer_pref);
         let resolved_3d_mask =
             ChainStructuralModel::compute_resolved_3d_mask(&admitted, chain_slice.len());
-        let (final_pdom, topology_class, ig_class_stage3) =
+        let (final_pdom, stage3_compartment_flags, topology_class, ig_class_stage3) =
             self.resolve_stage3_pdom_and_topology(input, stage1, stage2, &admitted);
-        let taxonomic_kingdom = self.resolve_chain_taxonomic_kingdom(input, stage2.annotations());
+        let stage3_has_omp_beta_barrel_pdom =
+            final_pdom.family_summary.has_outer_membrane_beta_barrel();
+        let taxonomic_kingdom =
+            self.resolve_chain_taxonomic_kingdom(input, stage2.anchor.annotations());
 
         // Stage 3.2: 4-Layer 3D soluble-core cropping consuming authoritative `topology_class`,
         // `admitted_domains` (`0..=N`), and Stage 1's `cargo_cleavage_profile`.
@@ -3255,8 +3127,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pre_abstention_reason: stage1.pre_abstention_reason,
                 spine,
                 admitted_domains: &admitted,
-                clade_profile: stage2.clade_profile(),
-                aligned_query_cols: stage2.aligned_query_cols(),
+                clade_profile: stage2.anchor.clade_profile(),
+                aligned_query_cols: stage2.anchor.aligned_query_cols(),
                 cargo_cleavage_profile: &stage1.cargo_cleavage_profile,
             },
         );
@@ -3299,6 +3171,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             soluble_core_crop,
             crop_abstention_reason,
             final_pdom,
+            stage3_compartment_flags,
+            stage3_topology_class: topology_class,
+            stage3_has_omp_beta_barrel_pdom,
             pross_outcome: unified.pross_outcome,
             serp_outcome: unified.serp_outcome,
             rescue_meta: unified.rescue_meta,
@@ -3586,28 +3461,30 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             _ => (None, None),
         };
-        // INV-DMS-FRAME-PARITY-1 & INV-W1C-6: `evaluate_windowed_dms_in_frame` aligns strictly
+        // INV-DMS-FRAME-PARITY-1 & INV-W1C-6: `run_windowed_dms_in_frame` aligns strictly
         // the tag-masked mature cargo slice against the centroid while accepting and reporting
         // coordinates in the submitted expressed-construct frame (`1..=L_exp`), recording
         // `BatchDmsDiagOutcome::DmsWindowUnaligned` when the requested span lies inside a tag.
         let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
-        let dms_align = DmsMpnnAlignment {
-            batch_ref: residues.batch_ref,
-            primary_3d: mpnn
-                .handoff
-                .as_deref()
-                .and_then(|h| h.primary_3d.as_deref()),
-            mpnn_ctx,
-            redox_regime,
-        };
-        let (dms_window, diag_outcomes) = evaluate_optional_hoisted_dms(
-            h_table,
-            residues.dms_frame,
-            cargo_cofactor_pocket_mask,
-            primary_chain,
-            query,
-            dms_top_k,
-            dms_align,
+        let primary_3d = mpnn
+            .handoff
+            .as_deref()
+            .and_then(|h| h.primary_3d.as_deref());
+        let (dms_window, diag_outcomes) = evaluate_optional_dms_window(
+            query.dms_span,
+            primary_chain.map(|c| c.chain_id),
+            query.include_epistasis,
+            |span| {
+                scan_hoisted_windowed_dms_in_frame(
+                    h_table,
+                    residues,
+                    span,
+                    dms_top_k,
+                    cargo_cofactor_pocket_mask,
+                    mpnn_ctx,
+                    (primary_3d, redox_regime),
+                )
+            },
         )?;
         Ok(BatchAndDmsEvalOutcome {
             batch_leaderboard_meta,
@@ -3618,36 +3495,69 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
-fn evaluate_optional_hoisted_dms(
+fn scan_hoisted_windowed_dms_in_frame(
     h_table: &HoistedClusterEpistasisTable,
-    dms_frame: Option<DmsConstructFrame<'_>>,
-    cargo_cofactor_pocket_mask: Option<&[bool]>,
-    primary_chain: Option<&ChainViabilityDto>,
-    query: &ConstructAuditQuery<'_>,
+    residues: BatchDmsResidues<'_>,
+    span: ConstructSpan1,
     dms_top_k: usize,
-    dms_align: DmsMpnnAlignment<'_>,
-) -> anyhow::Result<(
-    Option<pvault_core::epistasis::WindowedDmsReport>,
-    Vec<BatchDmsDiagOutcome>,
-)> {
-    let Some(span) = query.dms_span else {
+    cargo_cofactor_pocket_mask: Option<&[bool]>,
+    mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'_>>,
+    (primary_3d, redox_regime): (
+        Option<&PrecomputedCluster3d>,
+        pvault_core::epistasis::CompartmentRedoxRegime,
+    ),
+) -> anyhow::Result<WindowedDmsReport> {
+    run_windowed_dms_in_frame(
+        residues.dms_frame,
+        span,
+        None,
+        |cargo_slice, local_start, local_end| {
+            let needs_reproj = cargo_slice.is_some_and(|c| residues.batch_ref != Some(c));
+            let owned_cargo_to_atom = if needs_reproj {
+                cargo_slice
+                    .zip(mpnn_ctx)
+                    .zip(primary_3d)
+                    .map(|((cargo, ctx), p3d)| {
+                        project_cargo_to_p3d_atoms(cargo, p3d, ctx.ddg_log_odds.len())
+                    })
+            } else {
+                None
+            };
+            let aligned_mpnn_ctx = mpnn_ctx.map(|mut ctx| {
+                if needs_reproj {
+                    ctx.ref_to_mpnn_atom = owned_cargo_to_atom.as_deref();
+                }
+                ctx
+            });
+            h_table.scan_windowed_dms_with_safety(
+                cargo_slice,
+                local_start,
+                local_end,
+                dms_top_k,
+                pvault_core::epistasis::WindowedDmsScanOptions {
+                    extra_locked_construct_mask: cargo_slice.and(cargo_cofactor_pocket_mask),
+                    mpnn_context: aligned_mpnn_ctx,
+                    redox_regime,
+                },
+            )
+        },
+    )
+}
+
+fn evaluate_optional_dms_window(
+    dms_span: Option<ConstructSpan1>,
+    primary_chain_id: Option<u32>,
+    include_epistasis: bool,
+    run: impl FnOnce(ConstructSpan1) -> anyhow::Result<WindowedDmsReport>,
+) -> anyhow::Result<(Option<WindowedDmsReport>, Vec<BatchDmsDiagOutcome>)> {
+    let Some(span) = dms_span else {
         return Ok((None, Vec::new()));
     };
-    let dms = evaluate_windowed_dms_in_frame(
-        h_table,
-        dms_frame,
-        cargo_cofactor_pocket_mask,
-        span,
-        dms_top_k,
-        dms_align,
-    )?;
+    let dms = run(span)?;
     let mut diag_outcomes = Vec::new();
-    if let Some(outcome) = BatchDmsDiagOutcome::from_dms_report(
-        primary_chain.map(|c| c.chain_id),
-        span,
-        query.include_epistasis,
-        &dms,
-    ) {
+    if let Some(outcome) =
+        BatchDmsDiagOutcome::from_dms_report(primary_chain_id, span, include_epistasis, &dms)
+    {
         diag_outcomes.push(outcome);
     }
     Ok((Some(dms), diag_outcomes))
@@ -3901,23 +3811,26 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
         ),
     )?;
     let redox_regime = resolve_dms_redox_regime(query.intent, primary_chain);
-    let (dms_window, diag_outcomes) = eval_orphan_mpnn_dms_window(
+    let site_safety = pvault_core::epistasis::EpistasisSiteSafetyContext {
+        cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
+            .then_some(&cofactor_blind_mask),
+        redox_regime,
+    };
+    let (dms_window, diag_outcomes) = evaluate_optional_dms_window(
         query.dms_span,
-        residues.dms_frame,
-        &Mpnn3dDmsEvalContext {
-            p3d,
-            ref_residues,
-            ref_to_atom: &ref_to_atom,
-            ddg_log_odds: &ddg_out.ddg_log_odds,
-            cargo_cofactor_pocket_mask,
-            site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext {
-                cofactor_blind_mpnn_atom_mask: (!cofactor_blind_mask.is_empty())
-                    .then_some(&cofactor_blind_mask),
-                redox_regime,
-            },
+        primary_chain.map(|c| c.chain_id),
+        false,
+        |span| {
+            scan_orphan_mpnn_windowed_dms_in_frame(
+                residues.dms_frame,
+                span,
+                (p3d, ref_residues),
+                (&ref_to_atom, &ddg_out.ddg_log_odds),
+                dms_top_k,
+                cargo_cofactor_pocket_mask,
+                site_safety,
+            )
         },
-        primary_chain,
-        dms_top_k,
     )?;
 
     Ok(Some(BatchAndDmsEvalOutcome {
@@ -3928,33 +3841,39 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
     }))
 }
 
-fn eval_orphan_mpnn_dms_window(
-    dms_span: Option<ConstructSpan1>,
+fn scan_orphan_mpnn_windowed_dms_in_frame(
     dms_frame: Option<DmsConstructFrame<'_>>,
-    ctx: &Mpnn3dDmsEvalContext<'_>,
-    primary_chain: Option<&ChainViabilityDto>,
+    span: ConstructSpan1,
+    (p3d, ref_residues): (&PrecomputedCluster3d, &[Residue]),
+    (ref_to_atom, ddg_log_odds): (&[Option<usize>], &[[f32; 20]]),
     dms_top_k: usize,
-) -> anyhow::Result<(
-    Option<pvault_core::epistasis::WindowedDmsReport>,
-    Vec<BatchDmsDiagOutcome>,
-)> {
-    let mut diag_outcomes = Vec::new();
-    let dms_window = match dms_span {
-        Some(span) => {
-            let dms = evaluate_windowed_dms_mpnn_3d_only_in_frame(dms_frame, ctx, span, dms_top_k)?;
-            if let Some(outcome) = BatchDmsDiagOutcome::from_dms_report(
-                primary_chain.map(|c| c.chain_id),
-                span,
-                false,
-                &dms,
-            ) {
-                diag_outcomes.push(outcome);
-            }
-            Some(dms)
-        }
-        None => None,
-    };
-    Ok((dms_window, diag_outcomes))
+    cargo_cofactor_pocket_mask: Option<&[bool]>,
+    site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext<'_>,
+) -> anyhow::Result<WindowedDmsReport> {
+    run_windowed_dms_in_frame(
+        dms_frame,
+        span,
+        Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly),
+        |cargo_slice, local_start, local_end| {
+            let (active_res, owned_to_atom) = match cargo_slice {
+                Some(cargo) if cargo != ref_residues => (
+                    cargo,
+                    Some(project_cargo_to_p3d_atoms(cargo, p3d, ddg_log_odds.len())),
+                ),
+                Some(cargo) => (cargo, None),
+                None => (ref_residues, None),
+            };
+            let active_to_atom = owned_to_atom.as_deref().unwrap_or(ref_to_atom);
+            pvault_core::epistasis::scan_windowed_dms_mpnn_3d_only_with_safety(
+                active_res,
+                active_to_atom,
+                ddg_log_odds,
+                (local_start, local_end, dms_top_k),
+                cargo_cofactor_pocket_mask,
+                site_safety,
+            )
+        },
+    )
 }
 
 #[inline]
@@ -3974,77 +3893,63 @@ fn resolve_dms_redox_regime(
     }
 }
 
-struct Mpnn3dDmsEvalContext<'a> {
-    p3d: &'a pvault_query::service::discovery::PrecomputedCluster3d,
-    ref_residues: &'a [Residue],
-    ref_to_atom: &'a [Option<usize>],
-    ddg_log_odds: &'a [[f32; 20]],
-    cargo_cofactor_pocket_mask: Option<&'a [bool]>,
-    site_safety: pvault_core::epistasis::EpistasisSiteSafetyContext<'a>,
+fn project_cargo_to_p3d_atoms(
+    cargo_residues: &[Residue],
+    p3d: &PrecomputedCluster3d,
+    ddg_len: usize,
+) -> Vec<Option<usize>> {
+    let active_3d = p3d.active_3d_residues();
+    let proj = pvault_core::types::FrameProjection::<
+        pvault_core::types::Construct,
+        pvault_core::types::ModelAtom,
+    >::build(cargo_residues, active_3d);
+    (0..cargo_residues.len())
+        .map(|q| {
+            proj.project_raw_0based(q)
+                .map(pvault_core::types::Pos0::as_usize)
+                .filter(|&a| a < ddg_len)
+        })
+        .collect()
 }
 
-fn evaluate_windowed_dms_mpnn_3d_only_in_frame(
-    dms_frame: Option<DmsConstructFrame<'_>>,
-    ctx: &Mpnn3dDmsEvalContext<'_>,
+/// Shared expressed-to-cargo frame translation + post-scan expressed-frame coordinate rebasing for
+/// both MSA-hoisted and 3D-only MPNN windowed DMS (`INV-DMS-FRAME-PARITY-1`, `INV-W1C-6`).
+fn run_windowed_dms_in_frame<'a>(
+    dms_frame: Option<DmsConstructFrame<'a>>,
     requested_span: ConstructSpan1,
-    dms_top_k: usize,
+    empty_fitness_source: Option<pvault_core::epistasis::FitnessSource>,
+    scan_fn: impl FnOnce(Option<&'a [Residue]>, u16, u16) -> anyhow::Result<WindowedDmsReport>,
 ) -> anyhow::Result<WindowedDmsReport> {
     let Some(frame) = dms_frame.filter(|f| f.expressed_len > 0) else {
-        return pvault_core::epistasis::scan_windowed_dms_mpnn_3d_only_with_safety(
-            ctx.ref_residues,
-            ctx.ref_to_atom,
-            ctx.ddg_log_odds,
-            (
-                requested_span.start_1based(),
-                requested_span.end_1based(),
-                dms_top_k,
-            ),
-            ctx.cargo_cofactor_pocket_mask,
-            ctx.site_safety,
+        return scan_fn(
+            None,
+            requested_span.start_1based(),
+            requested_span.end_1based(),
         );
     };
-    let mpnn_src = Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
     let Some(cargo_span) = frame.cargo_span_expressed else {
-        return Ok(empty_unaligned_dms_report(requested_span, mpnn_src));
+        return Ok(empty_unaligned_dms_report(
+            requested_span,
+            empty_fitness_source,
+        ));
     };
     if frame.cargo_residues.is_empty() {
-        return Ok(empty_unaligned_dms_report(requested_span, mpnn_src));
+        return Ok(empty_unaligned_dms_report(
+            requested_span,
+            empty_fitness_source,
+        ));
     }
     let Some(inter_span) = requested_span.intersect(cargo_span) else {
-        return Ok(empty_unaligned_dms_report(requested_span, mpnn_src));
+        return Ok(empty_unaligned_dms_report(
+            requested_span,
+            empty_fitness_source,
+        ));
     };
     let (inter_start, inter_end) = (inter_span.start_1based(), inter_span.end_1based());
     let cargo_shift = cargo_span.start_1based().saturating_sub(1);
     let local_start = inter_start.saturating_sub(cargo_shift);
     let local_end = inter_end.saturating_sub(cargo_shift);
-    let owned_frame_to_atom: Option<Vec<Option<usize>>> =
-        if frame.cargo_residues == ctx.ref_residues {
-            None
-        } else {
-            let active_3d = ctx.p3d.active_3d_residues();
-            let proj = pvault_core::types::FrameProjection::<
-                pvault_core::types::Construct,
-                pvault_core::types::ModelAtom,
-            >::build(frame.cargo_residues, active_3d);
-            Some(
-                (0..frame.cargo_residues.len())
-                    .map(|q| {
-                        proj.project_raw_0based(q)
-                            .map(pvault_core::types::Pos0::as_usize)
-                            .filter(|&a| a < ctx.ddg_log_odds.len())
-                    })
-                    .collect(),
-            )
-        };
-    let active_to_atom = owned_frame_to_atom.as_deref().unwrap_or(ctx.ref_to_atom);
-    let local_dms = pvault_core::epistasis::scan_windowed_dms_mpnn_3d_only_with_safety(
-        frame.cargo_residues,
-        active_to_atom,
-        ctx.ddg_log_odds,
-        (local_start, local_end, dms_top_k),
-        ctx.cargo_cofactor_pocket_mask,
-        ctx.site_safety,
-    )?;
+    let local_dms = scan_fn(Some(frame.cargo_residues), local_start, local_end)?;
     Ok(rebase_dms_report_to_expressed_frame(
         local_dms,
         requested_span,
@@ -4152,92 +4057,6 @@ fn rebase_dms_report_to_expressed_frame(
         }
     }
     dms
-}
-
-#[derive(Copy, Clone)]
-struct DmsMpnnAlignment<'a> {
-    batch_ref: Option<&'a [Residue]>,
-    primary_3d: Option<&'a PrecomputedCluster3d>,
-    mpnn_ctx: Option<pvault_core::epistasis::BatchMpnnContext<'a>>,
-    redox_regime: pvault_core::epistasis::CompartmentRedoxRegime,
-}
-
-fn evaluate_windowed_dms_in_frame(
-    h_table: &HoistedClusterEpistasisTable,
-    dms_frame: Option<DmsConstructFrame<'_>>,
-    cargo_cofactor_pocket_mask: Option<&[bool]>,
-    requested_span: ConstructSpan1,
-    dms_top_k: usize,
-    mpnn: DmsMpnnAlignment<'_>,
-) -> anyhow::Result<WindowedDmsReport> {
-    let Some(frame) = dms_frame.filter(|f| f.expressed_len > 0) else {
-        return h_table.scan_windowed_dms_with_safety(
-            None,
-            requested_span.start_1based(),
-            requested_span.end_1based(),
-            dms_top_k,
-            pvault_core::epistasis::WindowedDmsScanOptions {
-                extra_locked_construct_mask: None,
-                mpnn_context: mpnn.mpnn_ctx,
-                redox_regime: mpnn.redox_regime,
-            },
-        );
-    };
-    let Some(cargo_span) = frame.cargo_span_expressed else {
-        return Ok(empty_unaligned_dms_report(requested_span, None));
-    };
-    if frame.cargo_residues.is_empty() {
-        return Ok(empty_unaligned_dms_report(requested_span, None));
-    }
-    let Some(inter_span) = requested_span.intersect(cargo_span) else {
-        return Ok(empty_unaligned_dms_report(requested_span, None));
-    };
-    let (inter_start, inter_end) = (inter_span.start_1based(), inter_span.end_1based());
-    let cargo_shift = cargo_span.start_1based().saturating_sub(1);
-    let local_start = inter_start.saturating_sub(cargo_shift);
-    let local_end = inter_end.saturating_sub(cargo_shift);
-    let needs_reproj = mpnn.batch_ref != Some(frame.cargo_residues);
-    let owned_cargo_to_atom: Option<Vec<Option<usize>>> = if needs_reproj {
-        mpnn.mpnn_ctx.zip(mpnn.primary_3d).map(|(ctx, p3d)| {
-            let active_3d = p3d.active_3d_residues();
-            let proj = pvault_core::types::FrameProjection::<
-                pvault_core::types::Construct,
-                pvault_core::types::ModelAtom,
-            >::build(frame.cargo_residues, active_3d);
-            (0..frame.cargo_residues.len())
-                .map(|q| {
-                    proj.project_raw_0based(q)
-                        .map(pvault_core::types::Pos0::as_usize)
-                        .filter(|&a| a < ctx.ddg_log_odds.len())
-                })
-                .collect()
-        })
-    } else {
-        None
-    };
-    let aligned_mpnn_ctx = mpnn.mpnn_ctx.map(|mut ctx| {
-        if needs_reproj {
-            ctx.ref_to_mpnn_atom = owned_cargo_to_atom.as_deref();
-        }
-        ctx
-    });
-    let local_dms = h_table.scan_windowed_dms_with_safety(
-        Some(frame.cargo_residues),
-        local_start,
-        local_end,
-        dms_top_k,
-        pvault_core::epistasis::WindowedDmsScanOptions {
-            extra_locked_construct_mask: cargo_cofactor_pocket_mask,
-            mpnn_context: aligned_mpnn_ctx,
-            redox_regime: mpnn.redox_regime,
-        },
-    )?;
-    Ok(rebase_dms_report_to_expressed_frame(
-        local_dms,
-        requested_span,
-        (inter_start, inter_end),
-        cargo_shift,
-    ))
 }
 
 fn rebase_expressed_span_to_cargo_0based(
@@ -4398,94 +4217,8 @@ pub(crate) fn project_cargo_span_to_centroid_cols(
 #[cfg(test)]
 mod wave2_periodic_and_composite_furin_tests {
     use super::*;
-    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use crate::tests::fixtures::{make_projected_domain, parse_res};
     use pvault_core::biophysics::LinkerClass;
-    use pvault_core::types::{CanonicalSpan0, StructureSource};
-    use std::sync::Arc;
-
-    fn parse_res(s: &str) -> Vec<Residue> {
-        s.bytes().filter_map(Residue::from_ascii).collect()
-    }
-
-    fn make_projected_domain(
-        acc: &str,
-        secondary_acc: Option<&str>,
-        template_seq: &str,
-        construct_res: &[Residue],
-        s1: u16,
-        e1: u16,
-    ) -> (
-        crate::dto::ProjectedDomainTemplateDto,
-        crate::structural_model::ProjectedDomain3d,
-    ) {
-        let t_res = parse_res(template_seq);
-        let pi = std::f32::consts::PI;
-        let angles = vec![(-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi); t_res.len()];
-        let atoms = synthesize_ideal_backbone(&t_res, &angles);
-        let mut frame = AnchoredTorsionFrame::from_cartesian(&t_res, &atoms, None).expect("frame");
-        frame.quality_q = vec![20; t_res.len()];
-        let len_u16 = u16::try_from(t_res.len()).expect("u16");
-        let resolved = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
-            source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
-                chain_id: pvault_core::types::P3dChainId::new(0).expect("cid"),
-            },
-            structure_source: Some(StructureSource::WwPdb),
-            license: None,
-            chain_residues: t_res.clone(),
-            ensemble: pvault_storage::p3d::StoredEnsemble3D {
-                state0: frame,
-                variant_deltas: Vec::new(),
-            },
-            states_3di: Some(pvault_3d::state3di::extract_3di_sequence(&atoms)),
-            span: CanonicalSpan0::from_raw(0, len_u16),
-            full_chain_len: Some(len_u16),
-            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
-            ref_segments: Vec::new(),
-            seqres_n_lead: 0,
-            seqres_c_tail: 0,
-            mean_plddt: None,
-            mean_b_factor: Some(20.0),
-            resolution_angstroms: Some(1.8),
-            primary_accession: Some(acc.to_owned()),
-            secondary_accession: secondary_acc.map(str::to_owned),
-            bound_cofactors: Vec::new(),
-            cofactor_contact_positions: Vec::new(),
-        };
-        let p3d = Arc::new(PrecomputedCluster3d::new(t_res.clone(), resolved, atoms));
-        let s0 = usize::from(s1 - 1);
-        let e0 = usize::from(e1);
-        let rmap = crate::structural_model::DomainResidueMap::contiguous(s0, e0);
-        let local_slice = rmap.extract_residues(construct_res);
-        let proj = crate::projection::AtomConstructProjection::build(&p3d, &local_slice);
-        let span = ConstructSpan1::from_raw_1based(s1, e1).expect("span");
-        let dto = crate::dto::ProjectedDomainTemplateDto {
-            query_span: span,
-            template_accession: acc.to_owned(),
-            template_source: Some(StructureSource::WwPdb),
-            identity_pct: 99,
-            mapped_residues: u16::try_from(e0 - s0).unwrap_or(u16::MAX),
-        };
-        let topology = crate::structural_model::DomainTopologySpan::from_segments_0based(
-            &[(s0, e0)],
-            construct_res.len(),
-        )
-        .expect("topology");
-        let dom = crate::structural_model::ProjectedDomain3d {
-            topology,
-            residue_map: rmap,
-            template: p3d,
-            projection: proj,
-            vetted_cofactor_contacts: super::holo_propagate::VettedCofactorContactsBuf::default(),
-            verified_cofactor_spans: Vec::new(),
-            propagated_metal_cys_construct_indices: Vec::new(),
-            provenance_segments: vec![dto.clone()],
-            per_res_hse: Vec::new(),
-            max_sap_8a: 0.0,
-            atom_topo_mask: pvault_core::types::FrameMask::from_vec(vec![false; t_res.len()]),
-            fold_authority: crate::crop_3d::GlobularFoldAuthority::GlobularCompact,
-        };
-        (dto, dom)
-    }
 
     #[test]
     fn inv4_exact_interval_union_periodic_repeat_rejects_overlapping_double_count() {

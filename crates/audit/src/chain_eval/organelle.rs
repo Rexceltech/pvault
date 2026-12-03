@@ -784,10 +784,9 @@ pub(crate) fn evaluate_corroborated_organelle_targeting(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn parse_res(seq: &str) -> Vec<Residue> {
-        seq.bytes().filter_map(Residue::from_ascii).collect()
-    }
+    use crate::tests::fixtures::{
+        make_synthetic_p3d_with_quality as make_synthetic_p3d, parse_res,
+    };
 
     #[test]
     fn raykhel_kdelr_signals_fire_strictly_under_eukaryotic_secreted_intent_at_exact_c_terminus() {
@@ -979,64 +978,6 @@ mod tests {
             select_n_most_boundary(&[b, a]).map(|s| s.template_accession.as_str()),
             Some("1AAA_A")
         );
-    }
-
-    fn make_synthetic_p3d(
-        res: &[Residue],
-        source: StructureSource,
-        acc: &str,
-        quality_q: Vec<u8>,
-    ) -> PrecomputedCluster3d {
-        let n = res.len();
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "test synthetic chain length <= 500 fits losslessly in f32"
-        )]
-        let atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
-            .map(|i| {
-                let x = (i as f32) * 3.8;
-                pvault_3d::nerf::BackboneResidueAtoms {
-                    n: [x - 1.2, 0.0, 0.0],
-                    ca: [x, 0.0, 0.0],
-                    c: [x + 1.2, 0.0, 0.0],
-                    o: [x + 1.2, 1.2, 0.0],
-                    cb: [x, -1.5, 0.0],
-                }
-            })
-            .collect();
-        let mut state0 = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(res, &atoms0, None)
-            .expect("valid synthetic frame");
-        state0.quality_q = quality_q;
-        PrecomputedCluster3d::new(
-            res.to_vec(),
-            pvault_storage::p3d::ResolvedSequenceEnsemble3D {
-                source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
-                    chain_id: pvault_core::types::P3dChainId::new(0).expect("valid P3dChainId"),
-                },
-                structure_source: Some(source),
-                license: None,
-                chain_residues: res.to_vec(),
-                ensemble: pvault_storage::p3d::StoredEnsemble3D {
-                    state0,
-                    variant_deltas: Vec::new(),
-                },
-                states_3di: None,
-                span: None,
-                full_chain_len: u16::try_from(n).ok(),
-                termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
-                ref_segments: Vec::new(),
-                seqres_n_lead: 0,
-                seqres_c_tail: 0,
-                mean_plddt: None,
-                mean_b_factor: None,
-                resolution_angstroms: None,
-                primary_accession: Some(acc.to_owned()),
-                secondary_accession: None,
-                bound_cofactors: Vec::new(),
-                cofactor_contact_positions: Vec::new(),
-            },
-            atoms0,
-        )
     }
 
     fn make_synthetic_afdb_track(res: &[Residue], quality_q: Vec<u8>) -> AfdbDisorderTrack {

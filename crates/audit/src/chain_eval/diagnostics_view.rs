@@ -449,22 +449,31 @@ fn resolve_target_core_bounds_0based(
     (s0, e0)
 }
 
-pub(crate) fn has_post_snap_tertiary_packing(
+/// Counts unordered non-local $C_\alpha$ contacts (`<= 8.0 Å`, `polymer_sep >= 6`) between atom
+/// indices `left_indices` and `core_range`, accelerated by [`CaBlockAabb`] with early exit once
+/// `contacts >= stop_at` (`INV-3`).
+fn count_unordered_contacts_to_core_range_capped(
     atoms: &[BackboneResidueAtoms],
     canon_gaps: &[PolymerGapRun],
-    excised_range: core::ops::Range<usize>,
+    left_indices: impl Iterator<Item = usize>,
     core_range: core::ops::Range<usize>,
-) -> bool {
-    let exc_lo = excised_range.start.min(atoms.len());
-    let exc_hi = excised_range.end.min(atoms.len());
+    stop_at: usize,
+) -> usize {
     let core_lo = core_range.start.min(atoms.len());
     let core_hi = core_range.end.min(atoms.len());
-    if exc_lo >= exc_hi || core_lo >= core_hi {
-        return false;
+    if stop_at == 0 || core_lo >= core_hi {
+        return 0;
+    }
+    let mut left_iter = left_indices.peekable();
+    if left_iter.peek().is_none() {
+        return 0;
     }
     let core_blocks = CaBlockAabb::from_points_with(&atoms[core_lo..core_hi], |a| a.ca);
     let mut contacts = 0usize;
-    for (i, atom_i) in atoms.iter().enumerate().take(exc_hi).skip(exc_lo) {
+    for i in left_iter {
+        let Some(atom_i) = atoms.get(i) else {
+            continue;
+        };
         if !is_finite_xyz(atom_i.ca) {
             continue;
         }
@@ -482,14 +491,34 @@ pub(crate) fn has_post_snap_tertiary_packing(
                     && dist_sq(atom_i.ca, atom_j.ca) < SEVERED_FOLD_CA_CUTOFF_SQ_A2
                 {
                     contacts += 1;
-                    if contacts >= SEVERED_FOLD_TERTIARY_CONTACT_CAP {
-                        return true;
+                    if contacts >= stop_at {
+                        return contacts;
                     }
                 }
             }
         }
     }
-    false
+    contacts
+}
+
+pub(crate) fn has_post_snap_tertiary_packing(
+    atoms: &[BackboneResidueAtoms],
+    canon_gaps: &[PolymerGapRun],
+    excised_range: core::ops::Range<usize>,
+    core_range: core::ops::Range<usize>,
+) -> bool {
+    let exc_lo = excised_range.start.min(atoms.len());
+    let exc_hi = excised_range.end.min(atoms.len());
+    if exc_lo >= exc_hi {
+        return false;
+    }
+    count_unordered_contacts_to_core_range_capped(
+        atoms,
+        canon_gaps,
+        exc_lo..exc_hi,
+        core_range,
+        SEVERED_FOLD_TERTIARY_CONTACT_CAP,
+    ) >= SEVERED_FOLD_TERTIARY_CONTACT_CAP
 }
 
 /// Closed 1-byte classification of a candidate 3D DSSP terminal boundary cut relative to
@@ -514,45 +543,20 @@ const _: () = assert!(core::mem::size_of::<Option<TemplateTerminusRelation>>() =
 
 /// Counts unordered non-local $C_\alpha$ contacts (`<= 8.0 Å`, `polymer_sep >= 6`) between atom
 /// indices `left_indices` and `core_range`, accelerated by [`CaBlockAabb`] (`INV-3`).
+#[inline]
 fn count_unordered_contacts_to_core_range(
     atoms: &[BackboneResidueAtoms],
     canon_gaps: &[PolymerGapRun],
     left_indices: &[usize],
     core_range: core::ops::Range<usize>,
 ) -> usize {
-    let core_lo = core_range.start.min(atoms.len());
-    let core_hi = core_range.end.min(atoms.len());
-    if left_indices.is_empty() || core_lo >= core_hi {
-        return 0;
-    }
-    let core_blocks = CaBlockAabb::from_points_with(&atoms[core_lo..core_hi], |a| a.ca);
-    let mut contacts = 0usize;
-    for &i in left_indices {
-        let Some(atom_i) = atoms.get(i) else {
-            continue;
-        };
-        if !is_finite_xyz(atom_i.ca) {
-            continue;
-        }
-        for (b_idx, block) in core_blocks.iter().enumerate() {
-            if block.min_dist_sq_to_point(atom_i.ca) >= SEVERED_FOLD_CA_CUTOFF_SQ_A2 {
-                continue;
-            }
-            let j_lo = core_lo + b_idx * CA_BLOCK_LEN;
-            let j_hi = (j_lo + CA_BLOCK_LEN).min(core_hi);
-            for (j, atom_j) in atoms.iter().enumerate().take(j_hi).skip(j_lo) {
-                if !is_finite_xyz(atom_j.ca) {
-                    continue;
-                }
-                if polymer_sep_slice(canon_gaps, i, j) >= SEVERED_FOLD_MIN_POLYMER_SEP
-                    && dist_sq(atom_i.ca, atom_j.ca) < SEVERED_FOLD_CA_CUTOFF_SQ_A2
-                {
-                    contacts += 1;
-                }
-            }
-        }
-    }
-    contacts
+    count_unordered_contacts_to_core_range_capped(
+        atoms,
+        canon_gaps,
+        left_indices.iter().copied(),
+        core_range,
+        usize::MAX,
+    )
 }
 
 /// Counts canonical Siddiqui & Barton (1995) unordered internal non-local $C_\alpha$ pairs
@@ -914,23 +918,21 @@ impl<'a> DsspChainBoundaryCtx<'a> {
         (prev_mapped + 1 == ref_c0).then_some(ref_c0)
     }
 
-    fn is_mid_element_n_eligible(&self, ref_n0: usize) -> bool {
-        if !has_backbone_peptide_continuity(&self.p3d.atoms0, self.canon_gaps.as_ref(), ref_n0) {
-            return false;
-        }
-        let ez = self.exp_z.as_deref();
-        self.quality.is_globular_structured_at(ez, ref_n0 - 1)
-            && self.quality.is_globular_structured_at(ez, ref_n0)
-    }
-
-    fn is_mid_element_c_eligible(&self, ref_c0: usize) -> bool {
-        if !has_backbone_peptide_continuity(&self.p3d.atoms0, self.canon_gaps.as_ref(), ref_c0 + 1)
+    /// Returns `true` iff the peptide bond `(right_atom - 1, right_atom)` is continuous and both
+    /// flanking atoms are globular-structured (`INV-3`).
+    fn is_mid_element_bond_eligible(&self, right_atom: usize) -> bool {
+        if right_atom == 0
+            || !has_backbone_peptide_continuity(
+                &self.p3d.atoms0,
+                self.canon_gaps.as_ref(),
+                right_atom,
+            )
         {
             return false;
         }
         let ez = self.exp_z.as_deref();
-        self.quality.is_globular_structured_at(ez, ref_c0)
-            && self.quality.is_globular_structured_at(ez, ref_c0 + 1)
+        self.quality.is_globular_structured_at(ez, right_atom - 1)
+            && self.quality.is_globular_structured_at(ez, right_atom)
     }
 
     fn ref_accession_at_atom(&self, atom_idx: usize) -> Option<[u8; 16]> {
@@ -1127,88 +1129,84 @@ impl<'a> DsspChainBoundaryCtx<'a> {
     ) -> Option<u16> {
         let atoms = &self.p3d.atoms0;
         let gaps = self.canon_gaps.as_ref();
-        match cand {
+        let (is_c_term, core_n_cargo0, core_c_cargo0, ref0, local_eval_bound, core_len) = match cand
+        {
             SingleTerminusSnapCandidate::NTerminus {
                 core_n_cargo0,
                 core_c_cargo0,
                 ref_n0,
                 local_eval_s1,
                 core_len,
-            } => {
-                let (_, max_mapped) =
-                    self.mapped_core_atom_extrema(core_n_cargo0, core_c_cargo0)?;
-                for delta in 1..=MAX_DSSP_INWARD_STUB_SNAP_AA {
-                    if core_len.saturating_sub(delta) < MIN_MATURE_CORE_LEN {
-                        break;
-                    }
-                    let q_next = core_n_cargo0.checked_add(delta)?;
-                    let a_next = ref_n0.checked_add(delta)?;
-                    if self.proj.construct_to_atom_usize(q_next) != Some(a_next)
-                        || !has_backbone_peptide_continuity(atoms, gaps, a_next)
-                    {
-                        break;
-                    }
-                    if matches!(
-                        dssp.states.get(a_next),
-                        Some(SecondaryStructure::Turn | SecondaryStructure::Loop)
-                    ) {
-                        if a_next > max_mapped {
-                            return None;
-                        }
-                        let packed = has_post_snap_tertiary_packing(
-                            atoms,
-                            gaps,
-                            0..a_next,
-                            a_next..(max_mapped + 1),
-                        );
-                        return (!packed).then(|| {
-                            local_eval_s1.saturating_add(u16::try_from(delta).unwrap_or(0))
-                        });
-                    }
-                }
-                None
-            }
+            } => (
+                false,
+                core_n_cargo0,
+                core_c_cargo0,
+                ref_n0,
+                local_eval_s1,
+                core_len,
+            ),
             SingleTerminusSnapCandidate::CTerminus {
                 core_n_cargo0,
                 core_c_cargo0,
                 ref_c0,
                 local_eval_e1,
                 core_len,
-            } => {
-                let (min_mapped, _) =
-                    self.mapped_core_atom_extrema(core_n_cargo0, core_c_cargo0)?;
-                for delta in 1..=MAX_DSSP_INWARD_STUB_SNAP_AA {
-                    if core_len.saturating_sub(delta) < MIN_MATURE_CORE_LEN {
-                        break;
+            } => (
+                true,
+                core_n_cargo0,
+                core_c_cargo0,
+                ref_c0,
+                local_eval_e1,
+                core_len,
+            ),
+        };
+        let (min_mapped, max_mapped) =
+            self.mapped_core_atom_extrema(core_n_cargo0, core_c_cargo0)?;
+        for delta in 1..=MAX_DSSP_INWARD_STUB_SNAP_AA {
+            if core_len.saturating_sub(delta) < MIN_MATURE_CORE_LEN {
+                break;
+            }
+            let (q_step, a_step, bond_right_atom) = if is_c_term {
+                let q = core_c_cargo0.checked_sub(delta)?;
+                let a = ref0.checked_sub(delta)?;
+                (q, a, a + 1)
+            } else {
+                let q = core_n_cargo0.checked_add(delta)?;
+                let a = ref0.checked_add(delta)?;
+                (q, a, a)
+            };
+            if self.proj.construct_to_atom_usize(q_step) != Some(a_step)
+                || !has_backbone_peptide_continuity(atoms, gaps, bond_right_atom)
+            {
+                break;
+            }
+            if matches!(
+                dssp.states.get(a_step),
+                Some(SecondaryStructure::Turn | SecondaryStructure::Loop)
+            ) {
+                let (excised_range, core_range) = if is_c_term {
+                    if a_step < min_mapped {
+                        return None;
                     }
-                    let q_prev = core_c_cargo0.checked_sub(delta)?;
-                    let a_prev = ref_c0.checked_sub(delta)?;
-                    if self.proj.construct_to_atom_usize(q_prev) != Some(a_prev)
-                        || !has_backbone_peptide_continuity(atoms, gaps, a_prev + 1)
-                    {
-                        break;
+                    ((a_step + 1)..atoms.len(), min_mapped..(a_step + 1))
+                } else {
+                    if a_step > max_mapped {
+                        return None;
                     }
-                    if matches!(
-                        dssp.states.get(a_prev),
-                        Some(SecondaryStructure::Turn | SecondaryStructure::Loop)
-                    ) {
-                        if a_prev < min_mapped {
-                            return None;
-                        }
-                        let packed = has_post_snap_tertiary_packing(
-                            atoms,
-                            gaps,
-                            (a_prev + 1)..atoms.len(),
-                            min_mapped..(a_prev + 1),
-                        );
-                        return (!packed).then(|| {
-                            local_eval_e1.saturating_sub(u16::try_from(delta).unwrap_or(0))
-                        });
+                    (0..a_step, a_step..(max_mapped + 1))
+                };
+                let packed = has_post_snap_tertiary_packing(atoms, gaps, excised_range, core_range);
+                let delta_u16 = u16::try_from(delta).unwrap_or(0);
+                return (!packed).then(|| {
+                    if is_c_term {
+                        local_eval_bound.saturating_sub(delta_u16)
+                    } else {
+                        local_eval_bound.saturating_add(delta_u16)
                     }
-                }
-                None
+                });
             }
         }
+        None
     }
 
     fn resolve_slice_single_terminus_snaps(
@@ -1352,7 +1350,7 @@ impl<'a> DsspChainBoundaryCtx<'a> {
             .and_then(|(n0, c0)| self.mapped_core_atom_extrema(n0, c0));
 
         let n_cut = anchors.n_cand.and_then(|(ref_n0, anchor_kind)| {
-            if self.is_mid_element_n_eligible(ref_n0)
+            if self.is_mid_element_bond_eligible(ref_n0)
                 && let (Some(prev), Some(curr)) = (
                     dssp.states.get(ref_n0 - 1).copied(),
                     dssp.states.get(ref_n0).copied(),
@@ -1373,7 +1371,7 @@ impl<'a> DsspChainBoundaryCtx<'a> {
                 })
         });
         let c_cut = anchors.c_cand.and_then(|ref_c0| {
-            if self.is_mid_element_c_eligible(ref_c0)
+            if self.is_mid_element_bond_eligible(ref_c0 + 1)
                 && let (Some(curr), Some(next)) = (
                     dssp.states.get(ref_c0).copied(),
                     dssp.states.get(ref_c0 + 1).copied(),
@@ -1457,6 +1455,21 @@ fn build_dssp_ctx_and_upgrade_raw_boundary_caps<'a>(
     Some(ctx)
 }
 
+/// Precomputed cropped-core cleavage profile and isoelectric buffer audit retained across Stage 4
+/// so `prepare_cropped_slice_data` reuses the already-computed `CleavageMatureProfileDto` (and any
+/// rebased C-terminal built-in fusion) when `rec_span` matches instead of recomputing it.
+#[derive(Clone)]
+pub(crate) struct PrecomputedCroppedBufferAudit {
+    pub(super) rec_span: ConstructSpan1,
+    pub(super) cleavage_profile: CleavageMatureProfileDto,
+    pub(super) buffer_audit: IsoelectricBufferAuditDto,
+}
+
+#[inline]
+fn count_cysteines_u16(residues: &[Residue]) -> u16 {
+    u16::try_from(residues.iter().filter(|&&r| r == Residue::C).count()).unwrap_or(u16::MAX)
+}
+
 fn compute_chain_exact_mass_profile(
     expressed_residues: &[Residue],
     expressed_cys_count: u16,
@@ -1475,12 +1488,10 @@ fn compute_chain_exact_mass_profile(
             let e0 = usize::from(span.end_1based()).min(expressed_residues.len());
             if e0 > s0 && (s0 > 0 || e0 < expressed_residues.len()) {
                 let slice = &expressed_residues[s0..e0];
-                let cys = u16::try_from(slice.iter().filter(|&&r| r == Residue::C).count())
-                    .unwrap_or(u16::MAX);
                 (
                     Some(slice),
                     Some((span.start_1based(), span.end_1based())),
-                    cys,
+                    count_cysteines_u16(slice),
                 )
             } else {
                 (None, None, expressed_cys_count)
@@ -1564,7 +1575,7 @@ fn build_initial_chain_viability_dto(
         cleavage_profile: Some(std::mem::take(&mut parts.cleavage_profile)),
         exact_mass,
         buffer_audit: Some(std::mem::take(&mut parts.buffer_audit)),
-        cropped_buffer_audit: parts.cropped_buffer_audit.take(),
+        cropped_buffer_audit: parts.cropped_buffer_audit.as_ref().map(|c| c.buffer_audit),
         boundary_cap_audit: Some(boundary_cap_audit),
         soluble_core_crop: Some(parts.stage3.soluble_core_crop.clone()),
         domains: std::mem::take(&mut parts.domains),
@@ -1575,7 +1586,7 @@ fn build_initial_chain_viability_dto(
             _ => Vec::new(),
         },
         recommended_variants: Vec::new(),
-        violations: parts.stage2.clade_outcome().violations().to_vec(),
+        violations: parts.stage2.anchor.clade_outcome().violations().to_vec(),
         construct_fitness: parts.stage2.fitness_outcome.scored().cloned(),
         surface_audit: parts.stage3.structural_model.surface_audit.take(),
         construct_rescue: materialize_construct_rescue_dto(
@@ -1605,7 +1616,7 @@ fn build_chain_evaluated_summary(parts: &ChainViabilityBuildParts<'_>) -> ChainE
         primary_template_source,
         primary_template_accession,
         buffer_audit: Some(parts.buffer_audit),
-        cropped_buffer_audit: parts.cropped_buffer_audit,
+        cropped_buffer_audit: parts.cropped_buffer_audit.as_ref().map(|c| c.buffer_audit),
         has_truncated_globular_domain: parts
             .stage3
             .structural_model
@@ -1756,7 +1767,6 @@ fn evaluate_slice_post_cleavage_buffer_audit_with_fusion(
     cleavage_opts: CleavageEvalOptions,
     builtin_fusion: Option<BuiltInFusionTagHit>,
 ) -> (CleavageMatureProfileDto, IsoelectricBufferAuditDto) {
-    let slice_residues = slice_poly.residues();
     let mut cleavage_profile =
         evaluate_cleavage_and_mature_profile_with_options(slice_poly, intent, cleavage_opts);
     if let Some(hit) = builtin_fusion
@@ -1774,16 +1784,7 @@ fn evaluate_slice_post_cleavage_buffer_audit_with_fusion(
         ExpressedPolypeptide::new(slice_poly),
         &cleavage_profile,
     )
-    .map_or_else(
-        || {
-            if cleavage_profile.mature_span.is_none() || cleavage_profile.mature_len == 0 {
-                &[][..]
-            } else {
-                slice_residues
-            }
-        },
-        MatureCargoView::residues,
-    );
+    .map_or(&[][..], MatureCargoView::residues);
     let buffer_audit = evaluate_isoelectric_buffer_audit_with_masked_cys(
         mature_slice,
         cleavage_opts.non_titratable_cys_masked,
@@ -1792,16 +1793,9 @@ fn evaluate_slice_post_cleavage_buffer_audit_with_fusion(
 }
 
 fn resolve_proven_3d_expressed_disulfide_pairs(
-    expressed_residues: &[Residue],
+    expressed_cys_count: u16,
     surface_audit: &ChainSurfaceAuditDto,
 ) -> (Vec<(u16, u16)>, u16, u16) {
-    let expressed_cys_count = u16::try_from(
-        expressed_residues
-            .iter()
-            .filter(|&&r| r == Residue::C)
-            .count(),
-    )
-    .unwrap_or(u16::MAX);
     let pairs: Vec<(u16, u16)> = surface_audit
         .disulfide_pairs
         .iter()
@@ -1835,8 +1829,7 @@ fn reconcile_proven_3d_mature_span_a280(
         return;
     }
     let mature_slice = &expressed_residues[s0..e0];
-    let mature_cys = u16::try_from(mature_slice.iter().filter(|&&r| r == Residue::C).count())
-        .unwrap_or(u16::MAX);
+    let mature_cys = count_cysteines_u16(mature_slice);
     let mature_pairs = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
         pairs,
         surface_audit.disulfide_pairs_total_count,
@@ -1850,7 +1843,7 @@ fn reconcile_proven_3d_mature_span_a280(
 }
 
 pub(super) fn evaluate_chain_mature_and_cropped_buffers(
-    construct_slice: PolypeptideSlice<'_>,
+    (construct_slice, expressed_cys_count): (PolypeptideSlice<'_>, u16),
     intent: ConstructCompartmentIntent,
     cleavage_opts: CleavageEvalOptions,
     builtin_fusion: Option<BuiltInFusionTagHit>,
@@ -1861,7 +1854,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
     CleavageMatureProfileDto,
     IsoelectricBufferAuditDto,
     TerminalBoundaryCapAuditDto,
-    Option<IsoelectricBufferAuditDto>,
+    Option<PrecomputedCroppedBufferAudit>,
 ) {
     let proven_3d_surface = (intent != ConstructCompartmentIntent::Cytosolic)
         .then(|| {
@@ -1873,7 +1866,7 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
         .flatten();
     let expressed_residues = construct_slice.residues();
     let proven_3d_state = proven_3d_surface
-        .map(|surf| resolve_proven_3d_expressed_disulfide_pairs(expressed_residues, surf));
+        .map(|surf| resolve_proven_3d_expressed_disulfide_pairs(expressed_cys_count, surf));
     let disulfide_redox = proven_3d_state.as_ref().map_or(
         pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent,
         |&(_, _, expressed_pairs)| {
@@ -1965,7 +1958,7 @@ fn evaluate_cropped_core_buffer_audit(
     builtin_fusion: Option<BuiltInFusionTagHit>,
     soluble_core_crop: &SolubleCoreCropDto,
     cropped_non_titratable_cys_masked: u16,
-) -> Option<IsoelectricBufferAuditDto> {
+) -> Option<PrecomputedCroppedBufferAudit> {
     if !soluble_core_crop.crop_applied {
         return None;
     }
@@ -1979,13 +1972,17 @@ fn evaluate_cropped_core_buffer_audit(
         cleavage_opts.for_cropped_slice(s0, e0, residues.len(), cropped_non_titratable_cys_masked);
     let cropped_c_fusion =
         rebase_builtin_c_fusion_for_cropped_slice(builtin_fusion, s0, e0, residues.len());
-    let (_, buf) = evaluate_slice_post_cleavage_buffer_audit_with_fusion(
+    let (cleavage_profile, buffer_audit) = evaluate_slice_post_cleavage_buffer_audit_with_fusion(
         construct_slice.subslice(s0..e0)?,
         intent,
         cropped_opts,
         cropped_c_fusion,
     );
-    Some(buf)
+    Some(PrecomputedCroppedBufferAudit {
+        rec_span,
+        cleavage_profile,
+        buffer_audit,
+    })
 }
 
 /// Permanently merges raw-tail free cysteines onto `surface_audit` so `ChainViabilityDto::surface_audit`
@@ -2021,16 +2018,17 @@ fn merge_raw_tail_cysteines_and_snapshot_core(
     Some(cropped_core_snapshot)
 }
 
-fn apply_raw_dto_protein_sol_and_ndegron_gates(
+/// Shared DTO gating for `Protein-Sol` (`INV-W2A-MULTIPASS-HINT-HYGIENE-5`,
+/// `INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7`, `INV-HOST-SCI-1`) and cytosolic N-degron
+/// (`INV-PR3-RW16-NDEGRON-CLEAR-8`, `INV-AUDIT-NDEGRON-CLEAVED-ONLY-5`) across both raw and
+/// cropped chain views.
+fn apply_dto_protein_sol_and_ndegron_gates(
     chain_dto: &mut ChainViabilityDto,
     policy: crate::dto::AuditPolicyContext,
     biology: ChainBiologyClass,
     is_unpartitionable_multipass: bool,
     raw_membrane_n_term_topology: MembraneNTermTopology,
 ) {
-    // INV-W2A-MULTIPASS-HINT-HYGIENE-5, INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7 & INV-HOST-SCI-1:
-    // lockstep DTO/diagnostic parity when skipping Protein-Sol on non-(Cytosolic × EColi) pairs,
-    // cytosolic OMP β-barrels, or constructs with active α-helical TM spans.
     if !policy.runs_ecoli_protein_sol()
         || !biology.complexity.is_normal()
         || biology.topology.is_outer_membrane_beta_barrel()
@@ -2039,9 +2037,6 @@ fn apply_raw_dto_protein_sol_and_ndegron_gates(
     {
         chain_dto.protein_sol_score = None;
     }
-    // INV-PR3-RW16-NDEGRON-CLEAR-8 & INV-AUDIT-NDEGRON-CLEAVED-ONLY-5: clear cytosolic N-degron
-    // DTO payloads on sequestered Secreted / Membrane N_out / SP-bearing chains AND on uncleaved
-    // intact native N-termini (`cp.cleavage_pos.is_none()`) in lockstep with `N_DEGRON_SKIPPED`.
     if let Some(ref mut cp) = chain_dto.cleavage_profile
         && (is_cytosolic_n_degron_skipped(policy.intent, biology, raw_membrane_n_term_topology)
             || cp.cleavage_pos.is_none())
@@ -2392,8 +2387,8 @@ fn resolve_raw_crop_and_variants(
             crop_decision: &crop_decision,
             surface_audit: chain_dto.surface_audit.as_ref(),
             construct_rescue: chain_dto.construct_rescue.as_ref(),
-            clade_profile: stage2.clade_profile(),
-            aligned_query_cols: stage2.aligned_query_cols(),
+            clade_profile: stage2.anchor.clade_profile(),
+            aligned_query_cols: stage2.anchor.aligned_query_cols(),
             quaternary_interface_mask: iface_mask_ref,
             cofactor_pocket_mask: pocket_mask_ref,
             include_mutagenic_rescue: crate::rescue::RescueEligibility::resolve(
@@ -2537,30 +2532,22 @@ impl<'a> LazySpCysCalibrator<'a> {
     }
 
     fn ensure_cached(&mut self) -> &CachedSpPosterior {
-        if self.cached.is_none() {
+        let expressed_poly = self.expressed_poly;
+        let raw_topo_spans = self.raw_topo_spans;
+        self.cached.get_or_insert_with(|| {
             let (hmm_resolved, hmm, sp_post) =
                 pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
-                    self.expressed_poly.as_slice(),
+                    expressed_poly.as_slice(),
                     pvault_core::biophysics::SignalPeptideOverride::Predicted,
                 );
-            let mut tm_spans: Vec<(u16, u16)> = self
-                .raw_topo_spans
-                .iter()
-                .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix)
-                .map(|sp| (sp.span.start_1based(), sp.span.end_1based()))
-                .collect();
-            tm_spans.sort_unstable();
-            self.cached = Some(CachedSpPosterior {
+            let tm_spans = super::motifs::sorted_tm_spans_from_topology(raw_topo_spans);
+            CachedSpPosterior {
                 hmm_resolved,
                 hmm,
                 sp_post,
                 tm_spans,
-            });
-        }
-        match self.cached.as_ref() {
-            Some(c) => c,
-            None => unreachable!("cached initialized immediately above"),
-        }
+            }
+        })
     }
 
     fn compute_adjustment_for_slice(
@@ -2681,8 +2668,10 @@ fn emit_raw_slice_for_chain(
         .cleavage_profile
         .as_ref()
         .and_then(|cp| MatureCargoView::from_cleavage_profile(inputs.expressed_poly, cp));
-    let raw_sec = collect_selenocysteine_positions(inputs.expressed_poly.residues(), 0);
-    let raw_pyl = collect_pyrrolysine_positions(inputs.expressed_poly.residues(), 0);
+    let raw_sec =
+        collect_special_residue_positions(inputs.expressed_poly.residues(), Residue::U, 0);
+    let raw_pyl =
+        collect_special_residue_positions(inputs.expressed_poly.residues(), Residue::O, 0);
     let raw_post_sp_cys_count = count_secreted_lumenal_cysteines(
         raw_mature_view,
         inputs.parts.biology.signal_peptide,
@@ -2716,7 +2705,7 @@ fn emit_raw_slice_for_chain(
             quaternary_interface_mask: inputs.iface_mask_ref,
             bayesian_evidence: inputs.parts.bayesian_evidence,
             organelle_audit: &inputs.parts.organelle_audit,
-            clade_outcome: inputs.parts.stage2.clade_outcome(),
+            clade_outcome: inputs.parts.stage2.anchor.clade_outcome(),
             fitness_outcome: &inputs.parts.stage2.fitness_outcome,
             surface_cys_eval: inputs.raw_surface_cys_eval,
             linker_eval: &inputs.parts.linker_eval,
@@ -2767,7 +2756,7 @@ fn attach_variants_and_finalize_diagnostics(
         return (ChainTwoSliceDiagnostics::default(), false);
     };
     chain_dto.recommended_variants = resolved.recommended_variants;
-    apply_raw_dto_protein_sol_and_ndegron_gates(
+    apply_dto_protein_sol_and_ndegron_gates(
         chain_dto,
         parts.input.query.policy(),
         parts.biology,
@@ -2841,14 +2830,6 @@ fn collect_special_residue_positions(
         .collect()
 }
 
-fn collect_selenocysteine_positions(residues: &[Residue], offset: u16) -> Vec<ConstructPos1> {
-    collect_special_residue_positions(residues, Residue::U, offset)
-}
-
-fn collect_pyrrolysine_positions(residues: &[Residue], offset: u16) -> Vec<ConstructPos1> {
-    collect_special_residue_positions(residues, Residue::O, offset)
-}
-
 pub(crate) fn count_post_sp_mature_cysteines(
     mature_view: Option<MatureCargoView<'_>>,
     signal_peptide: super::biology::ResolvedSignalPeptide,
@@ -2856,8 +2837,7 @@ pub(crate) fn count_post_sp_mature_cysteines(
     let Some(view) = mature_view else {
         return 0;
     };
-    let slice = view.post_sp_residues(signal_peptide);
-    u16::try_from(slice.iter().filter(|&&r| r == Residue::C).count()).unwrap_or(u16::MAX)
+    count_cysteines_u16(view.post_sp_residues(signal_peptide))
 }
 
 /// Counts mature post-SP oxidizing-compartment cysteines strictly on extracellular/lumenal
@@ -2883,15 +2863,10 @@ pub(crate) fn count_secreted_lumenal_cysteines(
     {
         return count_post_sp_mature_cysteines(Some(view), signal_peptide);
     }
-    let mut tm_spans: Vec<(u16, u16)> = full_topology_spans
-        .iter()
-        .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix)
-        .map(|sp| (sp.span.start_1based(), sp.span.end_1based()))
-        .collect();
+    let tm_spans = super::motifs::sorted_tm_spans_from_topology(full_topology_spans);
     if tm_spans.is_empty() {
         return count_post_sp_mature_cysteines(Some(view), signal_peptide);
     }
-    tm_spans.sort_unstable();
     let sp_end1 = signal_peptide
         .cleavage_pos()
         .map_or(0u16, ConstructPos1::get);
@@ -2991,10 +2966,36 @@ fn emit_slice_for_parts(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate_cropped_cleavage_and_dssp_cap(
     raw_slice: PolypeptideSlice<'_>,
     cropped_poly: PolypeptideSlice<'_>,
     crop_bounds: (usize, usize),
+    intent: ConstructCompartmentIntent,
+    cleavage_and_refs: (
+        CleavageEvalOptions,
+        Option<BuiltInFusionTagHit>,
+        Option<&[Residue]>,
+    ),
+    non_titratable_cys_masked: u16,
+    dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
+) -> (CleavageMatureProfileDto, TerminalBoundaryCapAuditDto) {
+    evaluate_cropped_cleavage_and_dssp_cap_with_precomputed(
+        (raw_slice, cropped_poly, crop_bounds),
+        intent,
+        cleavage_and_refs,
+        non_titratable_cys_masked,
+        None,
+        dssp_boundary_ctx,
+    )
+}
+
+fn evaluate_cropped_cleavage_and_dssp_cap_with_precomputed(
+    (raw_slice, cropped_poly, crop_bounds): (
+        PolypeptideSlice<'_>,
+        PolypeptideSlice<'_>,
+        (usize, usize),
+    ),
     intent: ConstructCompartmentIntent,
     (cleavage_opts, builtin_fusion, centroid_residues): (
         CleavageEvalOptions,
@@ -3002,6 +3003,7 @@ pub(crate) fn evaluate_cropped_cleavage_and_dssp_cap(
         Option<&[Residue]>,
     ),
     non_titratable_cys_masked: u16,
+    precomputed_cleavage: Option<CleavageMatureProfileDto>,
     dssp_boundary_ctx: Option<&mut DsspChainBoundaryCtx<'_>>,
 ) -> (CleavageMatureProfileDto, TerminalBoundaryCapAuditDto) {
     let (crop_s0, crop_e0) = crop_bounds;
@@ -3011,19 +3013,25 @@ pub(crate) fn evaluate_cropped_cleavage_and_dssp_cap(
         raw_slice.len(),
         non_titratable_cys_masked,
     );
-    let mut cropped_cp =
-        evaluate_cleavage_and_mature_profile_with_options(cropped_poly, intent, cropped_opts);
-    if let Some(c_hit) =
-        rebase_builtin_c_fusion_for_cropped_slice(builtin_fusion, crop_s0, crop_e0, raw_slice.len())
-    {
-        apply_builtin_c_term_fusion_to_cleavage_profile(
-            &mut cropped_cp,
-            cropped_poly,
-            intent,
-            cropped_opts,
-            c_hit,
-        );
-    }
+    let mut cropped_cp = precomputed_cleavage.unwrap_or_else(|| {
+        let mut cp =
+            evaluate_cleavage_and_mature_profile_with_options(cropped_poly, intent, cropped_opts);
+        if let Some(c_hit) = rebase_builtin_c_fusion_for_cropped_slice(
+            builtin_fusion,
+            crop_s0,
+            crop_e0,
+            raw_slice.len(),
+        ) {
+            apply_builtin_c_term_fusion_to_cleavage_profile(
+                &mut cp,
+                cropped_poly,
+                intent,
+                cropped_opts,
+                c_hit,
+            );
+        }
+        cp
+    });
     // INV-AUDIT-CLOSED-LOOP-1 & INV-POLYPEPTIDE-SLICE-TOTALITY-1: evaluate cropped boundary caps
     // with `PolypeptideSlice::full_length` so Met1-initiated cropped cores match standalone re-audit
     // while keeping SP provenance strictly lockstep with `cropped_cp`/`cropped_view` (`crop_s0 > 0`
@@ -3090,34 +3098,23 @@ fn resolve_cropped_polypeptide<'a>(
     Some((rec_span, crop_s0, cropped_poly))
 }
 
-fn resolve_cropped_crop_decision_and_apply_protein_sol_gate(
-    cropped_view: &mut ChainViabilityDto,
+fn resolve_cropped_crop_decision(
+    cropped_view: &ChainViabilityDto,
     policy: crate::dto::AuditPolicyContext,
-    cropped_biology: ChainBiologyClass,
     slice_kind: SliceKind,
 ) -> crate::CropDecision {
     let active_idr_window = resolve_active_idr_window(cropped_view, slice_kind);
-    let Some(crop) = cropped_view.soluble_core_crop.as_ref() else {
-        if !policy.runs_ecoli_protein_sol()
-            || !cropped_biology.complexity.is_normal()
-            || cropped_biology.topology.is_outer_membrane_beta_barrel()
-            || cropped_view.tm_helices >= 1
-        {
-            cropped_view.protein_sol_score = None;
-        }
-        return crate::CropDecision::NotNeeded;
-    };
-    let decision =
-        crate::crop_3d::resolve_intent_crop_decision(crop, policy.intent, None, active_idr_window);
-    if !policy.runs_ecoli_protein_sol()
-        || !cropped_biology.complexity.is_normal()
-        || cropped_biology.topology.is_outer_membrane_beta_barrel()
-        || cropped_view.tm_helices >= 1
-        || decision.is_multipass_unpartitionable()
-    {
-        cropped_view.protein_sol_score = None;
-    }
-    decision
+    cropped_view
+        .soluble_core_crop
+        .as_ref()
+        .map_or(crate::CropDecision::NotNeeded, |crop| {
+            crate::crop_3d::resolve_intent_crop_decision(
+                crop,
+                policy.intent,
+                None,
+                active_idr_window,
+            )
+        })
 }
 
 fn prepare_cropped_view_and_gates(
@@ -3164,22 +3161,14 @@ fn prepare_cropped_view_and_gates(
             parts.biology.complexity
         },
     );
-    let cropped_crop_decision = resolve_cropped_crop_decision_and_apply_protein_sol_gate(
+    let cropped_crop_decision = resolve_cropped_crop_decision(&cropped_view, policy, slice_kind);
+    apply_dto_protein_sol_and_ndegron_gates(
         &mut cropped_view,
         policy,
         cropped_biology,
-        slice_kind,
+        cropped_crop_decision.is_multipass_unpartitionable(),
+        raw_membrane_n_term_topology,
     );
-    if let Some(ref mut cp) = cropped_view.cleavage_profile
-        && (is_cytosolic_n_degron_skipped(
-            policy.intent,
-            cropped_biology,
-            raw_membrane_n_term_topology,
-        ) || cp.cleavage_pos.is_none())
-    {
-        cp.mature_n_degron = None;
-        cp.n_degron_summary = None;
-    }
     (cropped_view, cropped_biology, cropped_crop_decision)
 }
 
@@ -3267,10 +3256,17 @@ fn prepare_cropped_slice_data<'a>(
         cropped_poly,
         parts.cleavage_opts.sp_override,
     );
-    let (cropped_cp, cropped_cap) = evaluate_cropped_cleavage_and_dssp_cap(
-        raw_slice,
-        cropped_poly,
-        (crop_s0, crop_s0 + cropped_slice.len()),
+    let precomputed_cleavage = parts
+        .cropped_buffer_audit
+        .as_ref()
+        .filter(|pre| pre.rec_span == rec_span)
+        .map(|pre| pre.cleavage_profile.clone());
+    let (cropped_cp, cropped_cap) = evaluate_cropped_cleavage_and_dssp_cap_with_precomputed(
+        (
+            raw_slice,
+            cropped_poly,
+            (crop_s0, crop_s0 + cropped_slice.len()),
+        ),
         query.intent,
         (
             parts.cleavage_opts,
@@ -3278,6 +3274,7 @@ fn prepare_cropped_slice_data<'a>(
             parts.centroid_residues,
         ),
         cropped_buf.non_titratable_cys_masked,
+        precomputed_cleavage,
         aux.dssp_boundary_ctx.as_deref_mut(),
     );
     let cropped_nglyc = filter_nglyc_sites_to_mature(aux.nglyc_sites, cropped_cp.mature_span);
@@ -3313,8 +3310,8 @@ fn prepare_cropped_slice_data<'a>(
         cropped_protein_sol_outcome,
         cropped_motifs,
         cropped_nglyc,
-        cropped_sec: collect_selenocysteine_positions(cropped_slice, crop_s0 as u16),
-        cropped_pyl: collect_pyrrolysine_positions(cropped_slice, crop_s0 as u16),
+        cropped_sec: collect_special_residue_positions(cropped_slice, Residue::U, crop_s0 as u16),
+        cropped_pyl: collect_special_residue_positions(cropped_slice, Residue::O, crop_s0 as u16),
         slice_kind,
         rec_span,
     })
@@ -3364,7 +3361,11 @@ fn build_cropped_core_chain_diagnostics(
         &mut aux,
     )?;
     let expressed_poly = ExpressedPolypeptide::from_parsed_chain(parts.input.expressed_chain);
-    let cropped_clade = parts.stage2.clade_outcome().for_cropped_span(prep.rec_span);
+    let cropped_clade = parts
+        .stage2
+        .anchor
+        .clade_outcome()
+        .for_cropped_span(prep.rec_span);
     let cropped_fitness = parts
         .stage2
         .fitness_outcome
@@ -3602,67 +3603,12 @@ fn build_cropped_chain_viability_view(
 #[cfg(test)]
 mod p1_5_excised_sse_and_chaperone_tests {
     use super::*;
+    use crate::tests::fixtures::{
+        make_backbone_atom as make_atom, make_dssp,
+        make_synthetic_p3d_with_ref_segments as make_synthetic_p3d,
+    };
     use pvault_3d::nerf::BackboneResidueAtoms;
-    use pvault_core::types::{Construct, ModelAtom, Pos0, RawRefSeqSegment, StructureSource};
-
-    fn make_synthetic_p3d(
-        residues: Vec<Residue>,
-        atoms0: Vec<BackboneResidueAtoms>,
-        ref_segments: Vec<RawRefSeqSegment>,
-    ) -> PrecomputedCluster3d {
-        let len = residues.len();
-        let len_u16 = u16::try_from(len).expect("u16");
-        let mut frame =
-            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms0, None)
-                .expect("valid frame");
-        frame.quality_q = vec![20u8; len];
-        let resolved = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
-            source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
-                chain_id: pvault_core::types::P3dChainId::new(0).expect("cid"),
-            },
-            structure_source: Some(StructureSource::WwPdb),
-            license: None,
-            chain_residues: residues.clone(),
-            ensemble: pvault_storage::p3d::StoredEnsemble3D {
-                state0: frame,
-                variant_deltas: Vec::new(),
-            },
-            states_3di: Some(pvault_3d::state3di::extract_3di_sequence(&atoms0)),
-            span: pvault_core::types::CanonicalSpan0::from_raw(0, len_u16),
-            full_chain_len: Some(len_u16),
-            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
-            ref_segments,
-            seqres_n_lead: 0,
-            seqres_c_tail: 0,
-            mean_plddt: None,
-            mean_b_factor: Some(20.0),
-            resolution_angstroms: Some(1.5),
-            primary_accession: Some("2QLE_B".to_owned()),
-            secondary_accession: Some("P42212".to_owned()),
-            bound_cofactors: Vec::new(),
-            cofactor_contact_positions: Vec::new(),
-        };
-        PrecomputedCluster3d::new(residues, resolved, atoms0)
-    }
-
-    fn make_dssp(states: Vec<SecondaryStructure>) -> DsspAssignment {
-        DsspAssignment {
-            states,
-            helix_pct: 0.0,
-            sheet_pct: 0.0,
-            coil_pct: 0.0,
-        }
-    }
-
-    fn make_atom(n: [f32; 3], ca: [f32; 3], c: [f32; 3], o: [f32; 3]) -> BackboneResidueAtoms {
-        BackboneResidueAtoms {
-            n,
-            ca,
-            c,
-            o,
-            cb: [ca[0], ca[1], ca[2] + 1.5],
-        }
-    }
+    use pvault_core::types::{Construct, ModelAtom, Pos0, RawRefSeqSegment};
 
     fn make_packed_hairpin_atoms(n_len: usize, core_len: usize) -> Vec<BackboneResidueAtoms> {
         let total = n_len + core_len;
@@ -4060,5 +4006,69 @@ mod p1_5_excised_sse_and_chaperone_tests {
             None,
             "DirectBoundary delta=1 from MIN_MATURE_CORE_LEN must not snap below MIN_MATURE_CORE_LEN"
         );
+    }
+
+    #[test]
+    fn precomputed_cropped_buffer_audit_matches_fresh_recomputation() {
+        let seq = crate::tests::fixtures::parse_res(concat!(
+            "MGSSHHHHHHSSGLVPRGSHM",
+            "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+        ));
+        let raw_poly = PolypeptideSlice::full_length(&seq);
+        let crop_bounds = ConstructSpan1::from_raw_1based(22, 81).expect("crop bounds");
+        let crop_poly = PolypeptideSlice::full_length(&seq[21..81]);
+        let opts = CleavageEvalOptions::default();
+        let mut crop_dto = pvault_core::biophysics::compute_soluble_core_crop(raw_poly);
+        crop_dto.crop_applied = true;
+        crop_dto.recommended_span = Some(crop_bounds);
+
+        let (fresh_cp, fresh_cap) = evaluate_cropped_cleavage_and_dssp_cap_with_precomputed(
+            (raw_poly, crop_poly, (21, 81)),
+            ConstructCompartmentIntent::Cytosolic,
+            (opts, None, None),
+            0,
+            None,
+            None,
+        );
+        let precomputed = evaluate_cropped_core_buffer_audit(
+            raw_poly,
+            ConstructCompartmentIntent::Cytosolic,
+            opts,
+            None,
+            &crop_dto,
+            0,
+        )
+        .expect("precomputed cropped buffer audit");
+        assert_eq!(precomputed.rec_span, crop_bounds);
+
+        // Span match reuses `precomputed.cleavage_profile` directly.
+        let matching_pre =
+            (precomputed.rec_span == crop_bounds).then(|| precomputed.cleavage_profile.clone());
+        let (reused_cp, reused_cap) = evaluate_cropped_cleavage_and_dssp_cap_with_precomputed(
+            (raw_poly, crop_poly, (21, 81)),
+            ConstructCompartmentIntent::Cytosolic,
+            (opts, None, None),
+            0,
+            matching_pre,
+            None,
+        );
+        assert_eq!(reused_cp, fresh_cp);
+        assert_eq!(reused_cap, fresh_cap);
+
+        // Span mismatch falls back to fresh computation with identical output.
+        let mismatched_span = ConstructSpan1::from_raw_1based(22, 80).expect("mismatch span");
+        let fallback_pre =
+            (precomputed.rec_span == mismatched_span).then_some(precomputed.cleavage_profile);
+        assert!(fallback_pre.is_none());
+        let (fallback_cp, fallback_cap) = evaluate_cropped_cleavage_and_dssp_cap_with_precomputed(
+            (raw_poly, crop_poly, (21, 81)),
+            ConstructCompartmentIntent::Cytosolic,
+            (opts, None, None),
+            0,
+            fallback_pre,
+            None,
+        );
+        assert_eq!(fallback_cp, fresh_cp);
+        assert_eq!(fallback_cap, fresh_cap);
     }
 }

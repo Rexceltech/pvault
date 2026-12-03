@@ -81,7 +81,6 @@ pub(crate) use search_seed::{
 pub(crate) use search_seed::{
     EmptyChainSeedSpec, ExactAnchorClusterScope, ExactMemberAnchor, ExactMemberMatchFrame,
     MAX_MODAL_BATCH_SEED_SAMPLES, ParsedBatchCandidate, Pass1CoverUncoveredPlan,
-    group_members_by_exact_cargo,
 };
 
 use chain_eval::frames::{
@@ -852,7 +851,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             prepared.iter().map(|p| p.cargo_chain().clone()).collect();
         let mut search_outcome = self.search_audit_chain_clusters_prepared(
             &prepared,
-            &cargo_chains,
             cluster_pin,
             seeded_unique_member_sid,
             effective_query.pass_mode,
@@ -1304,7 +1302,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 }
                 member_header_cids.sort_unstable_by_key(|c| c.get());
                 member_header_cids.dedup();
-                let exact_subgroups = group_members_by_exact_cargo(&active_members, cargo_chains);
+                let exact_subgroups =
+                    sibling_assembly::group_indices_by_exact_residues(&active_members, |idx| {
+                        cargo_chains[idx].residues.as_slice()
+                    });
                 for (sub_rep_idx, sub_members) in exact_subgroups {
                     let rep_residues = &cargo_chains[sub_rep_idx].residues;
                     let mut pooled_hits = self.resolve_audit_p3d_novelty_hits(
@@ -1445,7 +1446,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             .map(|&orig_idx| input.prepared[orig_idx].clone())
             .collect();
         let rep_outcome = self
-            .search_audit_chain_clusters(
+            .search_audit_chain_clusters_prepared(
                 &rep_prepared,
                 ClusterPin::None,
                 None,
@@ -1550,7 +1551,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             .iter()
             .map(|&orig_idx| input.prepared[orig_idx].clone())
             .collect();
-        if let Ok(rep_outcome) = self.search_audit_chain_clusters(
+        if let Ok(rep_outcome) = self.search_audit_chain_clusters_prepared(
             &rep_prepared,
             ClusterPin::None,
             None,

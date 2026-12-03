@@ -9,34 +9,46 @@
 use pvault_core::biophysics::ProteinSolEvalOutcome;
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 
-/// Closed 2-byte bitflags encoding canonical subcellular compartment hints parsed once in Stage 1
+/// Closed 4-byte bitflags encoding canonical subcellular compartment hints parsed once in Stage 1
 /// (`INV-AUDIT-STAGE-SSOT-2`, `INV-AUDIT-STAGE-SSOT-6`, `INV-AUDIT-ADT-TRUST-2`), eliminating
 /// downstream string scanning and `Vec<String>` cloning across Stages 1–5.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct CompartmentHintFlags(u16);
+pub(crate) struct CompartmentHintFlags(u32);
 
-const _: () = assert!(core::mem::size_of::<CompartmentHintFlags>() == 2);
+const _: () = assert!(core::mem::size_of::<CompartmentHintFlags>() == 4);
 
 impl CompartmentHintFlags {
     pub(crate) const NONE: Self = Self(0);
-    pub(crate) const CYTOPLASM: u16 = 1 << 0;
-    pub(crate) const NUCLEUS: u16 = 1 << 1;
-    pub(crate) const SECRETED: u16 = 1 << 2;
-    pub(crate) const CELL_MEMBRANE: u16 = 1 << 3;
-    pub(crate) const OUTER_MEMBRANE: u16 = 1 << 4;
-    pub(crate) const MITOCHONDRIA: u16 = 1 << 5;
-    pub(crate) const CHLOROPLAST: u16 = 1 << 6;
-    pub(crate) const ER_GOLGI: u16 = 1 << 7;
-    pub(crate) const LYSOSOME: u16 = 1 << 8;
-    pub(crate) const SYNAPTIC: u16 = 1 << 9;
-    pub(crate) const PERIPLASM: u16 = 1 << 10;
-    pub(crate) const METAZOAN_EXPLICIT: u16 = 1 << 11;
-    pub(crate) const PROKARYOTIC_EXPLICIT: u16 = 1 << 12;
+    pub(crate) const NON_EMPTY: u32 = 1 << 0;
+    pub(crate) const CYTOPLASM: u32 = 1 << 1;
+    pub(crate) const INTRACELLULAR_EXPLICIT: u32 = 1 << 2;
+    pub(crate) const NUCLEUS: u32 = 1 << 3;
+    pub(crate) const NUCLEAR_ADJECTIVE: u32 = 1 << 4;
+    pub(crate) const MITOCHONDRIA: u32 = 1 << 5;
+    pub(crate) const CHLOROPLAST: u32 = 1 << 6;
+    pub(crate) const PLASTID_THYLAKOID: u32 = 1 << 7;
+    pub(crate) const PEROXISOME: u32 = 1 << 8;
+    pub(crate) const SECRETED: u32 = 1 << 9;
+    pub(crate) const PERIPLASM: u32 = 1 << 10;
+    pub(crate) const LUMEN: u32 = 1 << 11;
+    pub(crate) const PLASMA_MEMBRANE: u32 = 1 << 12;
+    pub(crate) const OTHER_MEMBRANE: u32 = 1 << 13;
+    pub(crate) const OUTER_MEMBRANE: u32 = 1 << 14;
+    pub(crate) const ER_GOLGI: u32 = 1 << 15;
+    pub(crate) const ER_SHORT_TOKEN: u32 = 1 << 16;
+    pub(crate) const LYSOSOME: u32 = 1 << 17;
+    pub(crate) const SECRETORY_VESICLE_LUMEN: u32 = 1 << 18;
+    pub(crate) const SYNAPTIC: u32 = 1 << 19;
+    pub(crate) const METAZOAN_EXPLICIT: u32 = 1 << 20;
+    pub(crate) const PROKARYOTIC_EXPLICIT: u32 = 1 << 21;
 
-    /// Parses canonical vault / `UniProt` compartment hint strings once into a 2-byte bitmask.
+    /// Parses canonical vault / `UniProt` compartment hint strings once into a 4-byte bitmask.
     #[must_use]
     pub(crate) fn from_hint_strings(hints: &[String]) -> Self {
-        let mut bits = 0u16;
+        if hints.is_empty() {
+            return Self::NONE;
+        }
+        let mut bits = Self::NON_EMPTY;
         for raw in hints {
             let lower = raw.trim().to_ascii_lowercase();
             let s = lower.as_str();
@@ -49,35 +61,55 @@ impl CompartmentHintFlags {
             if s.contains("cytoplasm") || s.contains("cytosol") {
                 bits |= Self::CYTOPLASM;
             }
-            if s.contains("nucleus") || s.contains("nuclear") {
+            if s.contains("intracellular") {
+                bits |= Self::INTRACELLULAR_EXPLICIT;
+            }
+            if s.contains("nucleus") {
                 bits |= Self::NUCLEUS;
             }
+            if s.contains("nuclear") {
+                bits |= Self::NUCLEAR_ADJECTIVE;
+            }
             if s.contains("periplasm") {
-                bits |= Self::PERIPLASM | Self::SECRETED;
-            } else if s.contains("secreted") || s.contains("extracellular") || s.contains("lumen") {
+                bits |= Self::PERIPLASM;
+            }
+            if s.contains("secreted") || s.contains("extracellular") {
                 bits |= Self::SECRETED;
             }
+            if s.contains("lumen") {
+                bits |= Self::LUMEN;
+            }
             if s.contains("cell_membrane")
+                || s.contains("cell membrane")
                 || s.contains("plasma_membrane")
-                || s.contains("membrane")
+                || s.contains("plasma membrane")
             {
-                bits |= Self::CELL_MEMBRANE;
+                bits |= Self::PLASMA_MEMBRANE;
+            } else if s.contains("membrane") {
+                bits |= Self::OTHER_MEMBRANE;
             }
             if s.contains("mitochondr") {
                 bits |= Self::MITOCHONDRIA;
             }
-            if s.contains("chloroplast") || s.contains("plastid") || s.contains("thylakoid") {
+            if s.contains("chloroplast") {
                 bits |= Self::CHLOROPLAST;
             }
-            if s.contains("endoplasmic_reticulum")
-                || s.contains("golgi")
-                || s == "er"
-                || s == "er_golgi"
-            {
+            if s.contains("plastid") || s.contains("thylakoid") {
+                bits |= Self::PLASTID_THYLAKOID;
+            }
+            if s.contains("peroxisom") {
+                bits |= Self::PEROXISOME;
+            }
+            if s.contains("endoplasmic") || s.contains("golgi") {
                 bits |= Self::ER_GOLGI;
+            } else if s == "er" || s == "er_golgi" {
+                bits |= Self::ER_SHORT_TOKEN;
             }
             if s.contains("lysosom") {
                 bits |= Self::LYSOSOME;
+            }
+            if s.contains("vacuole") || s.contains("endosome") || s.contains("exosome") {
+                bits |= Self::SECRETORY_VESICLE_LUMEN;
             }
             if s.contains("synap") {
                 bits |= Self::SYNAPTIC;
@@ -94,8 +126,20 @@ impl CompartmentHintFlags {
 
     #[inline]
     #[must_use]
-    pub(crate) const fn contains(self, flag: u16) -> bool {
+    pub(crate) const fn is_non_empty(self) -> bool {
+        self.contains(Self::NON_EMPTY)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn contains(self, flag: u32) -> bool {
         (self.0 & flag) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_outer_membrane(self) -> Self {
+        Self(self.0 | Self::NON_EMPTY | Self::OUTER_MEMBRANE | Self::OTHER_MEMBRANE)
     }
 
     #[inline]
@@ -110,7 +154,9 @@ impl CompartmentHintFlags {
         (self.0
             & (Self::SECRETED
                 | Self::PERIPLASM
+                | Self::LUMEN
                 | Self::ER_GOLGI
+                | Self::ER_SHORT_TOKEN
                 | Self::LYSOSOME
                 | Self::OUTER_MEMBRANE))
             != 0
@@ -128,11 +174,15 @@ impl CompartmentHintFlags {
     #[inline]
     #[must_use]
     pub(crate) const fn is_pure_cytosolic_or_nuclear(self) -> bool {
-        let cyto_nuc = Self::CYTOPLASM | Self::NUCLEUS;
+        let cyto_nuc = Self::CYTOPLASM | Self::NUCLEUS | Self::NUCLEAR_ADJECTIVE;
         let organelle_or_sec = Self::MITOCHONDRIA
             | Self::CHLOROPLAST
+            | Self::PLASTID_THYLAKOID
             | Self::SECRETED
+            | Self::PERIPLASM
+            | Self::LUMEN
             | Self::ER_GOLGI
+            | Self::ER_SHORT_TOKEN
             | Self::LYSOSOME;
         (self.0 & cyto_nuc) != 0 && (self.0 & organelle_or_sec) == 0
     }
@@ -141,7 +191,44 @@ impl CompartmentHintFlags {
     #[inline]
     #[must_use]
     pub(crate) const fn has_explicit_organelle_hint(self) -> bool {
-        (self.0 & (Self::MITOCHONDRIA | Self::CHLOROPLAST)) != 0
+        (self.0 & (Self::MITOCHONDRIA | Self::CHLOROPLAST | Self::PLASTID_THYLAKOID)) != 0
+    }
+
+    /// Returns `true` iff curated compartment hints describe a peripheral inner-leaflet cytosolic
+    /// protein (explicit plasma/cell membrane + intracellular/organelle localization, zero
+    /// secretory/organelle-lumen/other-membrane hints, zero SP/TM topology, and `< 2` oxidizing 3D
+    /// disulfides; `INV-PR3-RW7-PERIPHERAL-MEMBRANE-5`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_peripheral_inner_leaflet_cytosolic(
+        self,
+        has_sp_or_mem_topology: bool,
+        oxidizing_3d_disulfides: Option<u16>,
+    ) -> bool {
+        if has_sp_or_mem_topology {
+            return false;
+        }
+        if let Some(d) = oxidizing_3d_disulfides
+            && d >= 2
+        {
+            return false;
+        }
+        let disqualifying = Self::SECRETED
+            | Self::PERIPLASM
+            | Self::OUTER_MEMBRANE
+            | Self::ER_GOLGI
+            | Self::LYSOSOME
+            | Self::SECRETORY_VESICLE_LUMEN
+            | Self::OTHER_MEMBRANE;
+        let intracellular = Self::CYTOPLASM
+            | Self::INTRACELLULAR_EXPLICIT
+            | Self::NUCLEUS
+            | Self::MITOCHONDRIA
+            | Self::CHLOROPLAST
+            | Self::PEROXISOME;
+        (self.0 & disqualifying) == 0
+            && (self.0 & Self::PLASMA_MEMBRANE) != 0
+            && (self.0 & intracellular) != 0
     }
 }
 
@@ -804,6 +891,83 @@ impl ChainBiologyClass {
             compartment_flags: self.compartment_flags,
             authoritative_kingdom: self.authoritative_kingdom,
             taxonomic_kingdom: self.taxonomic_kingdom,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linkers_orthologs::CompartmentHintClass;
+
+    #[test]
+    fn compartment_hint_flags_edge_cases_and_bitwise_parity() {
+        let mk = |items: &[&str]| -> CompartmentHintFlags {
+            let owned: Vec<String> = items.iter().map(|s| (*s).to_owned()).collect();
+            CompartmentHintFlags::from_hint_strings(&owned)
+        };
+        let empty = mk(&[]);
+        assert!(!empty.is_non_empty());
+        assert_eq!(
+            CompartmentHintClass::from_flags(empty),
+            CompartmentHintClass::Empty
+        );
+
+        let unknown = mk(&["Unrecognized compartment"]);
+        assert!(unknown.is_non_empty());
+        assert_eq!(
+            CompartmentHintClass::from_flags(unknown),
+            CompartmentHintClass::MixedOrUnknown
+        );
+
+        let er_lumen = mk(&["Endoplasmic reticulum lumen"]);
+        assert!(er_lumen.has_oxidizing_or_secretory_hint());
+        assert!(!er_lumen.is_pure_cytosolic_or_nuclear());
+        assert_eq!(
+            CompartmentHintClass::from_flags(er_lumen),
+            CompartmentHintClass::MembraneOrSecretoryOrganelle
+        );
+
+        // Dual Cytoplasm + Periplasm must NOT classify as pure cytosolic/nuclear.
+        let cyto_peri = mk(&["Cytoplasm", "Periplasm"]);
+        assert!(!cyto_peri.is_pure_cytosolic_or_nuclear());
+        assert!(cyto_peri.has_oxidizing_or_secretory_hint());
+        assert!(cyto_peri.is_prokaryotic_compartment());
+        assert_eq!(
+            CompartmentHintClass::from_flags(cyto_peri),
+            CompartmentHintClass::MixedOrUnknown
+        );
+
+        // Peripheral inner-leaflet cytosolic: plasma/cell membrane + cytoplasm passes,
+        // generic/outer membrane or secretory hints or >=2 oxidizing disulfides fail.
+        let peripheral = mk(&["Cytoplasm", "Cell membrane"]);
+        assert_eq!(
+            CompartmentHintClass::from_flags(peripheral),
+            CompartmentHintClass::MixedOrUnknown
+        );
+        assert!(peripheral.is_peripheral_inner_leaflet_cytosolic(false, Some(0)));
+        assert!(peripheral.is_peripheral_inner_leaflet_cytosolic(false, None));
+        assert!(!peripheral.is_peripheral_inner_leaflet_cytosolic(true, Some(0)));
+        assert!(!peripheral.is_peripheral_inner_leaflet_cytosolic(false, Some(2)));
+
+        let generic_mem = mk(&["Cytoplasm", "Membrane"]);
+        assert!(!generic_mem.is_peripheral_inner_leaflet_cytosolic(false, Some(0)));
+
+        let outer_mem = mk(&["Cytoplasm", "Outer membrane"]);
+        assert!(!outer_mem.is_peripheral_inner_leaflet_cytosolic(false, Some(0)));
+
+        let perox = mk(&["Peroxisome", "Plasma membrane"]);
+        assert!(perox.is_peripheral_inner_leaflet_cytosolic(false, Some(0)));
+
+        let intra = mk(&["Intracellular", "Cell membrane"]);
+        assert!(intra.is_peripheral_inner_leaflet_cytosolic(false, Some(0)));
+
+        for vesicle in ["Vacuole", "Endosome", "Exosome"] {
+            let f = mk(&["Cytoplasm", "Cell membrane", vesicle]);
+            assert!(
+                !f.is_peripheral_inner_leaflet_cytosolic(false, Some(0)),
+                "{vesicle} must disqualify peripheral inner-leaflet cytosolic"
+            );
         }
     }
 }

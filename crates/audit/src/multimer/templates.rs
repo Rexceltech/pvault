@@ -1,7 +1,7 @@
 //! Multimer PDB Stem Resolution, Template Catalog Union, & Heteromer/Homomer Augmentation.
 
 use super::complex_novelty::{
-    PolymerEntityKey, StemPolymerEntity, build_query_equivalence_classes, tm_milli_i32,
+    PolymerEntityKey, StemPolymerEntity, build_query_equivalence_classes_for_indices, tm_milli_i32,
 };
 use super::{
     MAX_AUGMENT_EVAL_CIDS_PER_CLASS, MAX_CATALOG_STEMS_FOR_NOVELTY, MAX_CLUSTER_INTERSECTED_PDBS,
@@ -50,20 +50,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if valid_indices.len() < 2 {
             return;
         }
-        let valid_chains: Vec<ParsedFastaChain> = valid_indices
-            .iter()
-            .map(|&idx| chains[idx].clone())
-            .collect();
-        let (sub_classes, _) = build_query_equivalence_classes(&valid_chains, valid_chains.len());
-        let classes: Vec<Vec<usize>> = sub_classes
-            .into_iter()
-            .map(|cls| {
-                cls.chain_indices
-                    .into_iter()
-                    .map(|sub_i| valid_indices[sub_i])
-                    .collect()
-            })
-            .collect();
+        let classes = valid_query_classes_for_indices(chains, &valid_indices);
         if classes.is_empty() {
             return;
         }
@@ -173,16 +160,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
-pub(super) fn parse_experimental_pdb_id_4(raw_acc: &str, chain_id: u32) -> Option<[u8; 4]> {
-    if raw_acc.is_empty()
-        || raw_acc
-            .get(..3)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AF-"))
-    {
-        return None;
-    }
-    let (stem, _) = split_colabfold_template_and_chain(raw_acc, chain_id);
-    let bytes = stem.as_bytes();
+/// Canonical 4-character ASCII alphanumeric PDB stem parser returning uppercase bytes.
+#[inline]
+#[must_use]
+pub(crate) fn parse_pdb_id_4_upper(raw: &str) -> Option<[u8; 4]> {
+    let bytes = raw.as_bytes();
     if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_alphanumeric) {
         return None;
     }
@@ -192,6 +174,69 @@ pub(super) fn parse_experimental_pdb_id_4(raw_acc: &str, chain_id: u32) -> Optio
         bytes[2].to_ascii_uppercase(),
         bytes[3].to_ascii_uppercase(),
     ])
+}
+
+pub(super) fn parse_experimental_pdb_id_4(raw_acc: &str, chain_id: u32) -> Option<[u8; 4]> {
+    if raw_acc.is_empty()
+        || raw_acc
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AF-"))
+    {
+        return None;
+    }
+    let (stem, _) = split_colabfold_template_and_chain(raw_acc, chain_id);
+    parse_pdb_id_4_upper(&stem)
+}
+
+/// Extracted quality metrics for an experimental `.p3d` chain (`in_assembly1`, `span_len`,
+/// `resolution_nulls_last`) shared across multimer and template catalog rankers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct P3dExpChainQuality {
+    pub(crate) in_assembly1: bool,
+    pub(crate) span_len: u16,
+    pub(crate) resolution_nulls_last: u16,
+}
+
+impl P3dExpChainQuality {
+    /// Extracts quality metrics for `cid` iff its `.p3d` source is experimental.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_view(
+        view: &pvault_storage::p3d::P3dPinnedIndexView<'_>,
+        cid: P3dChainId,
+    ) -> Option<Self> {
+        let soa = view.soa_3d();
+        let c_idx = cid.get() as usize;
+        if !soa
+            .source(c_idx)
+            .is_some_and(StructureSource::is_experimental)
+        {
+            return None;
+        }
+        let in_assembly1 = soa
+            .chain_assembly_meta(c_idx)
+            .is_some_and(RawChainAssemblyMeta::in_assembly1);
+        let span_len = view.chains().get(c_idx).map_or(0, |c| c.span_len);
+        let resolution_nulls_last = soa.resolution(c_idx).map_or(
+            u16::MAX,
+            pvault_core::types::ExperimentalResolution::hundredths,
+        );
+        Some(Self {
+            in_assembly1,
+            span_len,
+            resolution_nulls_last,
+        })
+    }
+}
+
+fn valid_query_classes_for_indices(
+    chains: &[ParsedFastaChain],
+    valid_indices: &[usize],
+) -> Vec<Vec<usize>> {
+    build_query_equivalence_classes_for_indices(chains, valid_indices.iter().copied())
+        .into_iter()
+        .map(|cls| cls.chain_indices)
+        .collect()
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -212,27 +257,14 @@ fn upsert_class_pdb_rep(
     cluster_rank: u16,
 ) {
     let view = p3d.index_view();
-    let soa = view.soa_3d();
-    let c_idx = cid.get() as usize;
-    if !soa
-        .source(c_idx)
-        .is_some_and(StructureSource::is_experimental)
-    {
+    let Some(q) = P3dExpChainQuality::from_view(&view, cid) else {
         return;
-    }
-    let in_asm1 = soa
-        .chain_assembly_meta(c_idx)
-        .is_some_and(RawChainAssemblyMeta::in_assembly1);
-    let span_len = view.chains().get(c_idx).map_or(0, |c| c.span_len);
-    let res_nulls_last = soa.resolution(c_idx).map_or(
-        u16::MAX,
-        pvault_core::types::ExperimentalResolution::hundredths,
-    );
+    };
     let rank = ClassPdbRepRank {
         cluster_rank,
-        inv_in_assembly1: core::cmp::Reverse(in_asm1),
-        inv_span_len: core::cmp::Reverse(span_len),
-        resolution_nulls_last: res_nulls_last,
+        inv_in_assembly1: core::cmp::Reverse(q.in_assembly1),
+        inv_span_len: core::cmp::Reverse(q.span_len),
+        resolution_nulls_last: q.resolution_nulls_last,
         chain_id: cid.get(),
     };
     if let Some(&(cur_rank, _)) = map.get(&pdb_id)
@@ -334,32 +366,30 @@ fn has_any_shared_pdb_stem<V>(class_pdb_maps: &[BTreeMap<[u8; 4], V>]) -> bool {
     false
 }
 
-/// Returns `true` iff `class_ranked_maps` (`len >= 2`) contains at least one experimental PDB
-/// stem present at `cluster_rank == 0` (exact `BySeqHash` or `>= 95% ID / >= 90% cov` direct hit)
-/// in **every** equivalence class with `>= class_ranked_maps.len()` distinct `P3dChainId`s across
-/// classes (`INV-TEMPLATE-UNIFIED-RESOLVER-1`).
-pub(crate) fn has_all_class_distinct_rank0_stem(
-    class_ranked_maps: &[BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)>],
-) -> bool {
-    if class_ranked_maps.len() < 2 {
+/// Shared stem-intersection + distinct-`P3dChainId` predicate across `num_classes >= 2`
+/// equivalence classes: returns `true` iff at least one stem appears in every class AND maps to
+/// `>= num_classes` distinct `P3dChainId`s across classes.
+fn has_shared_stem_with_distinct_cids<F>(num_classes: usize, mut for_each_in_class: F) -> bool
+where
+    F: FnMut(usize, &mut dyn FnMut([u8; 4], u32)),
+{
+    if num_classes < 2 {
         return false;
     }
     let mut shared: Option<BTreeSet<[u8; 4]>> = None;
     let mut stem_distinct_cids: BTreeMap<[u8; 4], BTreeSet<u32>> = BTreeMap::new();
-    for ranked in class_ranked_maps {
-        let mut cls_rank0: BTreeSet<[u8; 4]> = BTreeSet::new();
-        for (&pdb_id, &(rank, cid)) in ranked {
-            if rank.cluster_rank == 0 {
-                cls_rank0.insert(pdb_id);
-                stem_distinct_cids
-                    .entry(pdb_id)
-                    .or_default()
-                    .insert(cid.get());
-            }
-        }
+    for class_idx in 0..num_classes {
+        let mut cls_stems: BTreeSet<[u8; 4]> = BTreeSet::new();
+        for_each_in_class(class_idx, &mut |pdb_id, raw_cid| {
+            cls_stems.insert(pdb_id);
+            stem_distinct_cids
+                .entry(pdb_id)
+                .or_default()
+                .insert(raw_cid);
+        });
         shared = Some(match shared {
-            None => cls_rank0,
-            Some(prev) => prev.intersection(&cls_rank0).copied().collect(),
+            None => cls_stems,
+            Some(prev) => prev.intersection(&cls_stems).copied().collect(),
         });
         if shared.as_ref().is_none_or(BTreeSet::is_empty) {
             return false;
@@ -369,8 +399,24 @@ pub(crate) fn has_all_class_distinct_rank0_stem(
         stems.iter().any(|pdb_id| {
             stem_distinct_cids
                 .get(pdb_id)
-                .is_some_and(|cids| cids.len() >= class_ranked_maps.len())
+                .is_some_and(|cids| cids.len() >= num_classes)
         })
+    })
+}
+
+/// Returns `true` iff `class_ranked_maps` (`len >= 2`) contains at least one experimental PDB
+/// stem present at `cluster_rank == 0` (exact `BySeqHash` or `>= 95% ID / >= 90% cov` direct hit)
+/// in **every** equivalence class with `>= class_ranked_maps.len()` distinct `P3dChainId`s across
+/// classes (`INV-TEMPLATE-UNIFIED-RESOLVER-1`).
+pub(crate) fn has_all_class_distinct_rank0_stem(
+    class_ranked_maps: &[BTreeMap<[u8; 4], (ClassPdbRepRank, P3dChainId)>],
+) -> bool {
+    has_shared_stem_with_distinct_cids(class_ranked_maps.len(), |cls_idx, emit| {
+        for (&pdb_id, &(rank, cid)) in &class_ranked_maps[cls_idx] {
+            if rank.cluster_rank == 0 {
+                emit(pdb_id, cid.get());
+            }
+        }
     })
 }
 
@@ -662,20 +708,7 @@ pub(crate) fn multimer_hits_already_have_exact_shared_stem(
     if valid_indices.len() < 2 {
         return false;
     }
-    let valid_chains: Vec<ParsedFastaChain> = valid_indices
-        .iter()
-        .map(|&idx| cargo_chains[idx].clone())
-        .collect();
-    let (sub_classes, _) = build_query_equivalence_classes(&valid_chains, valid_chains.len());
-    let classes: Vec<Vec<usize>> = sub_classes
-        .into_iter()
-        .map(|cls| {
-            cls.chain_indices
-                .into_iter()
-                .map(|sub_i| valid_indices[sub_i])
-                .collect()
-        })
-        .collect();
+    let classes = valid_query_classes_for_indices(cargo_chains, &valid_indices);
     has_already_solved_exact_shared_stem_in_hits(p3d, &classes, per_chain_hits)
 }
 
@@ -691,11 +724,8 @@ fn has_already_solved_exact_shared_stem_in_hits(
     }
     let soa = p3d.index_view().soa_3d();
     let packed_table = p3d.packed_residue_table();
-    let mut shared: Option<BTreeSet<[u8; 4]>> = None;
-    let mut stem_distinct_cids: BTreeMap<[u8; 4], BTreeSet<u32>> = BTreeMap::new();
-    for c_indices in classes {
-        let mut cls_solved: BTreeSet<[u8; 4]> = BTreeSet::new();
-        for &c_idx in c_indices {
+    has_shared_stem_with_distinct_cids(classes.len(), |cls_idx, emit| {
+        for &c_idx in &classes[cls_idx] {
             for hit in per_chain_hits.hits_for_chain(c_idx) {
                 if hit.pct_id_1d >= 95
                     && hit.cov_query >= 90
@@ -710,28 +740,10 @@ fn has_already_solved_exact_shared_stem_in_hits(
                         cid,
                     )
                 {
-                    cls_solved.insert(pdb_id);
-                    stem_distinct_cids
-                        .entry(pdb_id)
-                        .or_default()
-                        .insert(hit.chain_id);
+                    emit(pdb_id, hit.chain_id);
                 }
             }
         }
-        shared = Some(match shared {
-            None => cls_solved,
-            Some(prev) => prev.intersection(&cls_solved).copied().collect(),
-        });
-        if shared.as_ref().is_none_or(BTreeSet::is_empty) {
-            return false;
-        }
-    }
-    shared.is_some_and(|stems| {
-        stems.iter().any(|pdb_id| {
-            stem_distinct_cids
-                .get(pdb_id)
-                .is_some_and(|cids| cids.len() >= classes.len())
-        })
     })
 }
 
@@ -741,8 +753,6 @@ fn select_permutation_invariant_catalog_stems(
     catalog: &ResolvedTemplateCatalog,
 ) -> Vec<[u8; 4]> {
     let view = p3d.index_view();
-    let soa = view.soa_3d();
-    let chains = view.chains();
     let mut primary_stems: BTreeSet<[u8; 4]> = BTreeSet::new();
     let mut stem_classes: BTreeMap<[u8; 4], (BTreeSet<usize>, bool, u16, u16)> = BTreeMap::new();
 
@@ -757,25 +767,19 @@ fn select_permutation_invariant_catalog_stems(
                 primary_stems.insert(pdb_id);
             }
             for &cid in &entry.experimental_cids {
-                let Some(pdb_id) = stem_for_p3d_chain_id(p3d, cid) else {
+                let (Some(pdb_id), Some(q)) = (
+                    stem_for_p3d_chain_id(p3d, cid),
+                    P3dExpChainQuality::from_view(&view, cid),
+                ) else {
                     continue;
                 };
-                let idx = cid.get() as usize;
-                let in_asm1 = soa
-                    .chain_assembly_meta(idx)
-                    .is_some_and(RawChainAssemblyMeta::in_assembly1);
-                let span_len = chains.get(idx).map_or(0, |c| c.span_len);
-                let res_nulls_last = soa.resolution(idx).map_or(
-                    u16::MAX,
-                    pvault_core::types::ExperimentalResolution::hundredths,
-                );
                 let slot = stem_classes
                     .entry(pdb_id)
                     .or_insert_with(|| (BTreeSet::new(), false, 0, u16::MAX));
                 slot.0.insert(u);
-                slot.1 |= in_asm1;
-                slot.2 = slot.2.max(span_len);
-                slot.3 = slot.3.min(res_nulls_last);
+                slot.1 |= q.in_assembly1;
+                slot.2 = slot.2.max(q.span_len);
+                slot.3 = slot.3.min(q.resolution_nulls_last);
             }
         }
     }
@@ -869,20 +873,7 @@ fn union_multimer_catalog_hits(
     catalog: &ResolvedTemplateCatalog,
     per_chain_hits: &ChainStructuralHitCsr,
 ) -> Option<ChainStructuralHitCsr> {
-    let valid_chains: Vec<ParsedFastaChain> = valid_indices
-        .iter()
-        .map(|&idx| cargo_chains[idx].clone())
-        .collect();
-    let (sub_classes, _) = build_query_equivalence_classes(&valid_chains, valid_chains.len());
-    let classes: Vec<Vec<usize>> = sub_classes
-        .into_iter()
-        .map(|cls| {
-            cls.chain_indices
-                .into_iter()
-                .map(|sub_i| valid_indices[sub_i])
-                .collect()
-        })
-        .collect();
+    let classes = valid_query_classes_for_indices(cargo_chains, valid_indices);
     if classes.is_empty()
         || has_already_solved_exact_shared_stem_in_hits(p3d, &classes, per_chain_hits)
     {
@@ -1009,17 +1000,10 @@ fn evaluate_and_merge_class_proposals_by_exact_cargo(
         if cids.is_empty() {
             continue;
         }
-        let mut sub_groups: Vec<(usize, Vec<usize>)> = Vec::new();
-        for &c_idx in &classes[u] {
-            if let Some(group) = sub_groups
-                .iter_mut()
-                .find(|(rep, _)| chains[*rep].residues == chains[c_idx].residues)
-            {
-                group.1.push(c_idx);
-            } else {
-                sub_groups.push((c_idx, vec![c_idx]));
-            }
-        }
+        let sub_groups =
+            crate::sibling_assembly::group_indices_by_exact_residues(&classes[u], |idx| {
+                chains[idx].residues.as_slice()
+            });
         for (sub_rep, members) in sub_groups {
             let evaluated: Vec<P3dStructuralSearchHitDto> = p3d
                 .evaluate_direct_template_candidates_with_3di(&chains[sub_rep].residues, None, cids)
@@ -1138,28 +1122,25 @@ fn select_homomer_augment_cids(
 ) -> Vec<P3dChainId> {
     let view = p3d.index_view();
     let soa = view.soa_3d();
-    let chains = view.chains();
     let mut ranked: Vec<HomomerPdbRankCandidate> = Vec::new();
     for (&pdb_id, &cid) in class0_pdbs {
         let c_idx = cid.get() as usize;
-        let Some(meta) = soa.chain_assembly_meta(c_idx) else {
+        let (Some(meta), Some(q)) = (
+            soa.chain_assembly_meta(c_idx),
+            P3dExpChainQuality::from_view(&view, cid),
+        ) else {
             continue;
         };
         if !meta.has_assembly1_meta() || meta.assembly1_homomer_copies < 2 {
             continue;
         }
         let copies = meta.assembly1_homomer_copies;
-        let span_len = chains.get(c_idx).map_or(0, |c| c.span_len);
-        let res_nulls_last = soa.resolution(c_idx).map_or(
-            u16::MAX,
-            pvault_core::types::ExperimentalResolution::hundredths,
-        );
         ranked.push(HomomerPdbRankCandidate {
             inv_meets_stoich: core::cmp::Reverse(copies >= required_copies),
             inv_matched_copies: core::cmp::Reverse(copies.min(required_copies)),
-            inv_in_assembly1: core::cmp::Reverse(meta.in_assembly1()),
-            inv_span_len: core::cmp::Reverse(span_len),
-            res_nulls_last,
+            inv_in_assembly1: core::cmp::Reverse(q.in_assembly1),
+            inv_span_len: core::cmp::Reverse(q.span_len),
+            res_nulls_last: q.resolution_nulls_last,
             pdb_id,
             cid,
         });
@@ -1259,4 +1240,87 @@ pub(super) fn select_top_homomer_expansion_stems(
         .take(MAX_HOMOMER_EXPANSION_STEMS)
         .map(|(_, _, _, _, pdb_id)| pdb_id.to_owned())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pdb_id_4_upper_and_experimental_pdb_id_4_validation() {
+        assert_eq!(parse_pdb_id_4_upper("1n8z"), Some(*b"1N8Z"));
+        assert_eq!(parse_pdb_id_4_upper("2FOU"), Some(*b"2FOU"));
+        assert_eq!(parse_pdb_id_4_upper("1N8"), None);
+        assert_eq!(parse_pdb_id_4_upper("1N8Z_A"), None);
+        assert_eq!(parse_pdb_id_4_upper("1N-Z"), None);
+
+        assert_eq!(parse_experimental_pdb_id_4("1n8z_A", 1), Some(*b"1N8Z"));
+        assert_eq!(parse_experimental_pdb_id_4("AF-P04637-F1", 1), None);
+        assert_eq!(parse_experimental_pdb_id_4("", 1), None);
+    }
+
+    #[test]
+    fn p3d_exp_chain_quality_from_view_filters_non_experimental_and_extracts_fields() {
+        use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+        use pvault_3d::state3di::extract_3di_sequence;
+        use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, Residue, TaxId};
+        use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("q.p3d");
+        let res = vec![Residue::A; 32];
+        let pi = std::f32::consts::PI;
+        let angles = vec![(-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi); res.len()];
+        let atoms = synthesize_ideal_backbone(&res, &angles);
+        let frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None).expect("frame");
+        let s3 = extract_3di_sequence(&atoms);
+
+        let mut w = StructureVaultWriter::new();
+        w.add_chain(P3dChainInput {
+            accession: "1N8Z_A".to_owned(),
+            secondary_accession: None,
+            description: "exp".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: res.clone(),
+            span: CanonicalSpan0::from_raw(0, 32).expect("span"),
+            resolution: ExperimentalResolution::from_angstroms(2.15),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 20,
+            col1_worst_quality_q: 20,
+            states_3di: s3.clone(),
+            state0_frame: frame.clone(),
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add exp");
+        w.add_chain(P3dChainInput {
+            accession: "AF-P04637-F1".to_owned(),
+            secondary_accession: None,
+            description: "afdb".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: res,
+            span: CanonicalSpan0::from_raw(0, 32).expect("span"),
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 90,
+            col1_worst_quality_q: 90,
+            states_3di: s3,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add afdb");
+        w.finish(&path).expect("finish");
+
+        let reader = StructureVaultReader::open(LocalP3dMmapStorage::open(&path).expect("mmap"))
+            .expect("open");
+        let view = reader.index_view();
+        let exp_q = P3dExpChainQuality::from_view(&view, P3dChainId::new(0).expect("c0"))
+            .expect("exp quality");
+        assert_eq!(exp_q.span_len, 32);
+        assert_eq!(exp_q.resolution_nulls_last, 215);
+        assert!(P3dExpChainQuality::from_view(&view, P3dChainId::new(1).expect("c1")).is_none());
+    }
 }

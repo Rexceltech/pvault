@@ -16,7 +16,7 @@ use crate::chain_eval;
 use crate::chain_eval::frames::{PreparedChainState, normalize_sequence_for_batch_seeding};
 use crate::dto::{ConstructAuditQuery, ConstructAuditReportDto, ResolvedParentChain};
 use crate::fasta_input::finalize_empty_audit_report;
-use crate::sibling_assembly::{SequenceEquivalencePartition, SubunitEquivalencePartition};
+use crate::sibling_assembly::{SubunitEquivalencePartition, group_indices_by_exact_residues};
 use crate::structural_model;
 use crate::{MAX_AUDIT_RESIDUES, TolerantParsedChains};
 use pvault_core::biophysics::MIN_MATURE_CORE_LEN;
@@ -139,10 +139,7 @@ pub(crate) enum ResolvedClusterMatch {
 /// of the centroid at `>= 60%` identity) while fail-closing on unrelated family pins.
 #[inline]
 #[must_use]
-pub(crate) fn explicit_pin_passes_homology_gate(
-    cid: ClusterId,
-    hit: Option<&TransitiveClusterHit>,
-) -> bool {
+fn explicit_pin_passes_homology_gate(cid: ClusterId, hit: Option<&TransitiveClusterHit>) -> bool {
     let Some(h) = hit else {
         return false;
     };
@@ -242,6 +239,18 @@ pub(crate) struct ExactMemberAnchor {
     pub(crate) seq_id: SeqId,
     pub(crate) match_frame: ExactMemberMatchFrame,
     pub(crate) scope: ExactAnchorClusterScope,
+}
+
+impl ExactMemberAnchor {
+    #[inline]
+    #[must_use]
+    const fn in_primary(seq_id: SeqId, match_frame: ExactMemberMatchFrame) -> Self {
+        Self {
+            seq_id,
+            match_frame,
+            scope: ExactAnchorClusterScope::InPrimaryCluster,
+        }
+    }
 }
 
 /// Cohesive Pass-1 domain-cover indices, effective segment topologies, and complementary uncovered
@@ -347,7 +356,7 @@ const BLOSUM62_BG_PAIR_MU: f64 = compute_blosum62_bg_pair_mu();
 /// admission gating (`INV-5`, `size_of::<CbsRejectionReason>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum CbsRejectionReason {
+enum CbsRejectionReason {
     /// Composition-adjusted bit score $S'_{\text{cbs}} < 30.0\text{ bits}$ or database-wide
     /// Altschul (2001) $E_{\text{cbs}} > 10^{-3}$ on a compositionally biased alignment.
     CompositionInflatedScore = 1,
@@ -364,19 +373,19 @@ const _: () = assert!(core::mem::size_of::<Option<CbsRejectionReason>>() == 1);
 /// (`INV-5`), preserving exact half-bit BLOSUM62 scale, aligned-substitution-column counts, and
 /// `LocalSlidingWindow20` residual deduplication.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) struct CbsAlignmentEval {
-    pub(crate) aligned_sub_cols: usize,
-    pub(crate) query_entropy_bits: f64,
-    pub(crate) target_entropy_bits: f64,
-    pub(crate) query_top4_frac: f64,
-    pub(crate) target_top4_frac: f64,
-    pub(crate) mu_comp: f64,
-    pub(crate) delta_mu_bias: f64,
-    pub(crate) local_bias_deducted_mean: f64,
-    pub(crate) delta_mu_residual: f64,
-    pub(crate) cbs_bit_score: f64,
-    pub(crate) cbs_e_value: f64,
-    pub(crate) id_kappa: f64,
+struct CbsAlignmentEval {
+    aligned_sub_cols: usize,
+    query_entropy_bits: f64,
+    target_entropy_bits: f64,
+    query_top4_frac: f64,
+    target_top4_frac: f64,
+    mu_comp: f64,
+    delta_mu_bias: f64,
+    local_bias_deducted_mean: f64,
+    delta_mu_residual: f64,
+    cbs_bit_score: f64,
+    cbs_e_value: f64,
+    id_kappa: f64,
 }
 
 fn shannon_entropy_and_top4_frac(probs: &[f64; 20]) -> (f64, f64) {
@@ -401,7 +410,7 @@ fn shannon_entropy_and_top4_frac(probs: &[f64; 20]) -> (f64, f64) {
 /// Evaluates target-length-invariant database-wide Altschul (2001) $E_{\text{cbs}}$ directly via
 /// canonical [`compute_e_value_from_bit_score`] (`INV-KA-DB-TARGET-INVARIANCE-1`).
 #[must_use]
-pub(crate) fn compute_cbs_database_e_value(
+fn compute_cbs_database_e_value(
     cbs_bit_score: f64,
     full_query_len: u16,
     target_len: u16,
@@ -498,7 +507,7 @@ fn accumulate_cbs_aligned_sub_columns(
 /// so histograms, `mu_comp`, and pre-deducted `LocalSlidingWindow20` `mean(|delta_Q|)`
 /// share exact 1-to-1 domain parity with `seq_dp.rs`/`pssm_dp.rs` and exhibit strict indel invariance.
 #[must_use]
-pub(crate) fn evaluate_alignment_cbs(
+fn evaluate_alignment_cbs(
     query_residues: &[Residue],
     query_comp_bias: &[i8],
     centroid_residues: &[Residue],
@@ -591,7 +600,7 @@ pub(crate) fn evaluate_alignment_cbs(
 /// Applies the `INV-5` compositional-bias admission decision to an evaluated alignment.
 #[inline]
 #[must_use]
-pub(crate) fn classify_cbs_rejection(eval: &CbsAlignmentEval) -> Option<CbsRejectionReason> {
+fn classify_cbs_rejection(eval: &CbsAlignmentEval) -> Option<CbsRejectionReason> {
     let biased = eval.delta_mu_bias >= CBS_TRIGGER_DELTA_MU_MIN
         && (eval.query_entropy_bits < CBS_TRIGGER_ENTROPY_MAX_BITS
             || eval.target_entropy_bits < CBS_TRIGGER_ENTROPY_MAX_BITS
@@ -872,7 +881,6 @@ fn seed_empty_chains_from_parent(
     has_suite_req: bool,
     has_candidate_seqs: bool,
     cluster_pin: &mut ClusterPin,
-    seeded_from_parent: &mut bool,
     parsed: &mut TolerantParsedChains,
 ) -> anyhow::Result<bool> {
     if has_suite_req {
@@ -895,7 +903,6 @@ fn seed_empty_chains_from_parent(
             residues: p0.residues.clone(),
             termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
         });
-        *seeded_from_parent = true;
         return Ok(true);
     }
     // Direct WT audit via `parent` alone (single accession or multi-chain FASTA) without requiring
@@ -913,7 +920,6 @@ fn seed_empty_chains_from_parent(
             })
             .collect();
         parsed.replace_with_seeded_chains(seeded);
-        *seeded_from_parent = true;
         return Ok(true);
     }
     Ok(false)
@@ -927,7 +933,7 @@ fn seed_empty_chains_from_parent(
 /// (`member_count < 16`) Syncmer leader so WT and 1-aa mutants converge onto the same deep cluster.
 #[inline]
 #[must_use]
-pub(crate) fn is_fragment_or_degraded_centroid_relative_to(
+fn is_fragment_or_degraded_centroid_relative_to(
     exact_hit: &pvault_query::reader::TransitiveClusterHit,
     syncmer_top: &pvault_query::reader::TransitiveClusterHit,
 ) -> bool {
@@ -950,29 +956,10 @@ pub(crate) fn is_fragment_or_degraded_centroid_relative_to(
             && syncmer_top.cov_query >= FRAGMENT_GUARD_SYNCMER_INTACT_COV)
 }
 
-pub(crate) fn group_members_by_exact_cargo(
-    active_members: &[usize],
-    cargo_chains: &[ParsedFastaChain],
-) -> Vec<(usize, Vec<usize>)> {
-    let mut exact_subgroups: Vec<(usize, Vec<usize>)> = Vec::new();
-    for &m in active_members {
-        let seq = cargo_chains[m].residues.as_slice();
-        if let Some((_, members)) = exact_subgroups
-            .iter_mut()
-            .find(|(rep, _)| cargo_chains[*rep].residues.as_slice() == seq)
-        {
-            members.push(m);
-        } else {
-            exact_subgroups.push((m, vec![m]));
-        }
-    }
-    exact_subgroups
-}
-
 /// Shifts every `cargo_chain`-frame [`pvault_query::reader::TransitiveClusterHit`]'s `query_span`
 /// and `query_to_centroid.start_pos` by `+cargo_offset_in_eval` into `eval_chain` coordinates
 /// (`INV-W4C-CARGO-NORM-1`).
-pub(crate) fn rebase_cargo_hits_to_eval_frame(
+fn rebase_cargo_hits_to_eval_frame(
     raw_hits: &[pvault_query::reader::TransitiveClusterHit],
     cargo_offset_in_eval: u16,
     eval_len: usize,
@@ -1162,19 +1149,17 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             )));
         }
 
-        let mut seeded_from_parent = false;
         if !spec.raw_parents.is_empty()
             && seed_empty_chains_from_parent(
                 spec.raw_parents,
                 has_suite_req,
                 query.candidate_seqs.is_some(),
                 cluster_pin,
-                &mut seeded_from_parent,
                 parsed,
             )?
         {
             return Ok(EmptyChainSeedOutcome::Ready {
-                seeded_from_parent,
+                seeded_from_parent: true,
                 seeded_from_cluster_centroid: false,
             });
         }
@@ -1201,13 +1186,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 
         if spec.sampled_batch_candidates.is_empty()
             && let Some(cand_bm) = query.candidate_seqs
-            && let Some(done) = self.try_seed_from_candidate_bitmap(
+            && self.try_seed_from_candidate_bitmap(
                 cand_bm,
                 cluster_pin,
                 seeded_unique_member_sid,
                 parsed,
             )?
-            && done
         {
             return Ok(EmptyChainSeedOutcome::READY_DIRECT);
         }
@@ -1244,7 +1228,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         cluster_pin: &mut ClusterPin,
         seeded_unique_member_sid: &mut Option<SeqId>,
         parsed: &mut TolerantParsedChains,
-    ) -> anyhow::Result<Option<bool>> {
+    ) -> anyhow::Result<bool> {
         if cand_bm.is_empty() {
             anyhow::bail!("candidate_seqs / WHERE filter matched 0 sequences");
         }
@@ -1292,7 +1276,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 termini,
             });
             *seeded_unique_member_sid = Some(sid);
-            return Ok(Some(true));
+            return Ok(true);
         }
 
         if let Some(exp_cid) = cluster_pin.cluster_id() {
@@ -1306,7 +1290,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     exp_cid.get()
                 );
             }
-            return Ok(Some(false));
+            return Ok(false);
         }
 
         let mut inferred_cid: Option<ClusterId> = None;
@@ -1332,22 +1316,31 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         if let Some(cid) = inferred_cid {
             *cluster_pin = ClusterPin::AutoSeededForSuite(cid);
         }
-        Ok(Some(false))
+        Ok(false)
     }
 
     pub(crate) fn build_exact_probe_variants(
         residues: &[Residue],
         blocked_n_p1_prime_scar: bool,
     ) -> Vec<(ExactMemberMatchFrame, Vec<Residue>)> {
+        let push_with_ux = |out: &mut Vec<(ExactMemberMatchFrame, Vec<Residue>)>,
+                            frame: ExactMemberMatchFrame,
+                            slice: &[Residue]| {
+            out.push((frame, slice.to_vec()));
+            if slice.contains(&Residue::U) {
+                let ux: Vec<Residue> = slice
+                    .iter()
+                    .map(|&r| if r == Residue::U { Residue::X } else { r })
+                    .collect();
+                out.push((frame, ux));
+            }
+        };
         let mut variants: Vec<(ExactMemberMatchFrame, Vec<Residue>)> = Vec::with_capacity(6);
-        variants.push((ExactMemberMatchFrame::FullLengthVerbatim, residues.to_vec()));
-        if residues.contains(&Residue::U) {
-            let ux: Vec<Residue> = residues
-                .iter()
-                .map(|&r| if r == Residue::U { Residue::X } else { r })
-                .collect();
-            variants.push((ExactMemberMatchFrame::FullLengthVerbatim, ux));
-        }
+        push_with_ux(
+            &mut variants,
+            ExactMemberMatchFrame::FullLengthVerbatim,
+            residues,
+        );
         // P0-1: When `search_cargo_bounds()` stripped a blocked N-terminal protease motif (e.g.,
         // `MGSSHHHHHHENLYFQ`) leaving a single `P1' == Pro` scar immediately before initiator `M`,
         // probe skipping that leading `P` scar so exact-member lookup resolves WT cargo (e.g.,
@@ -1357,18 +1350,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             && residues[0] == Residue::P
             && residues[1] == Residue::M
         {
-            let scar_stripped = &residues[1..];
-            variants.push((
+            push_with_ux(
+                &mut variants,
                 ExactMemberMatchFrame::NTermCassetteShifted,
-                scar_stripped.to_vec(),
-            ));
-            if scar_stripped.contains(&Residue::U) {
-                let ux: Vec<Residue> = scar_stripped
-                    .iter()
-                    .map(|&r| if r == Residue::U { Residue::X } else { r })
-                    .collect();
-                variants.push((ExactMemberMatchFrame::NTermCassetteShifted, ux));
-            }
+                &residues[1..],
+            );
         }
         let cassette = pvault_core::biophysics::scan_terminal_engineering_cassettes(residues, None);
         let bounds = cassette.search_cargo_bounds(residues);
@@ -1381,14 +1367,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 ExactMemberMatchFrame::CTermCassetteStripped
             };
             let core_slice = &residues[core_s0..core_e0];
-            variants.push((frame, core_slice.to_vec()));
-            if core_slice.contains(&Residue::U) {
-                let core_ux: Vec<Residue> = core_slice
-                    .iter()
-                    .map(|&r| if r == Residue::U { Residue::X } else { r })
-                    .collect();
-                variants.push((frame, core_ux));
-            }
+            push_with_ux(&mut variants, frame, core_slice);
             if bounds.blocked_n_p1_prime_scar
                 && core_slice.len() > MIN_MATURE_CORE_LEN
                 && core_slice[0] == Residue::P
@@ -1419,17 +1398,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     .iter()
                     .any(|(_, seq)| seq.as_slice() == post_leader)
                 {
-                    variants.push((
+                    push_with_ux(
+                        &mut variants,
                         ExactMemberMatchFrame::NTermCassetteShifted,
-                        post_leader.to_vec(),
-                    ));
-                    if post_leader.contains(&Residue::U) {
-                        let ux: Vec<Residue> = post_leader
-                            .iter()
-                            .map(|&r| if r == Residue::U { Residue::X } else { r })
-                            .collect();
-                        variants.push((ExactMemberMatchFrame::NTermCassetteShifted, ux));
-                    }
+                        post_leader,
+                    );
                 }
             }
         }
@@ -1502,14 +1475,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     .is_ok()
                     && scratch.as_slice() == seq.as_slice()
                 {
-                    return Some((
-                        cid,
-                        ExactMemberAnchor {
-                            seq_id: sid,
-                            match_frame: *frame,
-                            scope: ExactAnchorClusterScope::InPrimaryCluster,
-                        },
-                    ));
+                    return Some((cid, ExactMemberAnchor::in_primary(sid, *frame)));
                 }
             }
         }
@@ -1527,14 +1493,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .reader()
                 .find_exact_centroid_seq_id(seq, candidate_seqs)
             {
-                return Some((
-                    cid,
-                    ExactMemberAnchor {
-                        seq_id: sid,
-                        match_frame: *frame,
-                        scope: ExactAnchorClusterScope::InPrimaryCluster,
-                    },
-                ));
+                return Some((cid, ExactMemberAnchor::in_primary(sid, *frame)));
             }
         }
         // Stage 1b: Bounded compact-vault zone-pruned member probe (O(1) skip on > 512k vaults)
@@ -1543,14 +1502,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 .reader()
                 .find_exact_member_in_compact_vault(seq, candidate_seqs)
             {
-                return Some((
-                    cid,
-                    ExactMemberAnchor {
-                        seq_id: sid,
-                        match_frame: *frame,
-                        scope: ExactAnchorClusterScope::InPrimaryCluster,
-                    },
-                ));
+                return Some((cid, ExactMemberAnchor::in_primary(sid, *frame)));
             }
         }
         // Stage 1c: Zero-byte `SeqHash64` + `.p3djoin` reverse-map exact member bridge
@@ -1576,14 +1528,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 self.reader()
                     .find_exact_member_in_clusters(&cand_cids, seq, candidate_seqs)
             {
-                return Some((
-                    cid,
-                    ExactMemberAnchor {
-                        seq_id: sid,
-                        match_frame: *frame,
-                        scope: ExactAnchorClusterScope::InPrimaryCluster,
-                    },
-                ));
+                return Some((cid, ExactMemberAnchor::in_primary(sid, *frame)));
             }
         }
         None
@@ -2129,7 +2074,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     pub(crate) fn search_audit_chain_clusters_prepared(
         self,
         prepared: &[PreparedChainState],
-        cargo_chains: &[ParsedFastaChain],
         cluster_pin: ClusterPin,
         seeded_unique_member_sid: Option<SeqId>,
         pass_mode: HomologSearchPassMode,
@@ -2137,7 +2081,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     ) -> anyhow::Result<ChainAuditSearchOutcome> {
         let n = prepared.len();
         let is_monomer = n == 1;
-        for cargo_chain in cargo_chains {
+        for state in prepared {
+            let cargo_chain = state.cargo_chain();
             if cargo_chain.residues.is_empty() {
                 anyhow::bail!("Query sequence cannot be empty");
             }
@@ -2175,21 +2120,24 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             });
             // RW-13: search once per exact distinct `cargo_chain.residues` sub-group so 1-aa
             // `Met1`-delta members never drop hits during `rebase_cargo_hits_to_eval_frame`.
-            let exact_subgroups = group_members_by_exact_cargo(&active_members, cargo_chains);
+            let exact_subgroups = group_indices_by_exact_residues(&active_members, |idx| {
+                prepared[idx].cargo_chain().residues.as_slice()
+            });
             for (sub_rep_idx, sub_members) in exact_subgroups {
+                let rep_cargo = prepared[sub_rep_idx].cargo_chain();
                 let (search_forced_cid, promote_primary_cid) = if is_multi_copy {
                     (None, None)
                 } else {
                     self.resolve_chain_search_key(
                         sub_rep_idx,
                         is_monomer,
-                        &cargo_chains[sub_rep_idx],
+                        rep_cargo,
                         cluster_pin,
                         seeded_unique_member_sid,
                     )
                 };
                 let (raw_hits, raw_anchor) = self.search_single_audit_chain_clusters(
-                    &cargo_chains[sub_rep_idx].residues,
+                    &rep_cargo.residues,
                     all_blocked_scar,
                     search_forced_cid,
                     promote_primary_cid,
@@ -2262,77 +2210,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         };
         (search_forced_cid, promote_primary_cid)
     }
-
-    pub(crate) fn search_audit_chain_clusters(
-        self,
-        prepared: &[PreparedChainState],
-        cluster_pin: ClusterPin,
-        seeded_unique_member_sid: Option<SeqId>,
-        pass_mode: HomologSearchPassMode,
-        candidate_seqs: Option<&RoaringBitmap>,
-    ) -> anyhow::Result<ChainAuditSearchOutcome> {
-        let parsed_chains: Vec<ParsedFastaChain> =
-            prepared.iter().map(|p| p.cargo_chain().clone()).collect();
-        let mut clusters = ChainClusterHitCsr::with_chain_capacity(parsed_chains.len());
-        let mut exact_member_anchors: Vec<Option<ExactMemberAnchor>> =
-            Vec::with_capacity(parsed_chains.len());
-        let partition = SequenceEquivalencePartition::from_parsed_chains(&parsed_chains);
-        let mut chain_search_keys: Vec<(Option<ClusterId>, Option<ClusterId>)> =
-            Vec::with_capacity(parsed_chains.len());
-        let is_monomer = parsed_chains.len() == 1;
-        for (idx, chain) in parsed_chains.iter().enumerate() {
-            if chain.residues.is_empty() {
-                anyhow::bail!("Query sequence cannot be empty");
-            }
-            if chain.residues.len() > MAX_AUDIT_RESIDUES {
-                anyhow::bail!(
-                    "Query length ({}) exceeds maximum ({MAX_AUDIT_RESIDUES})",
-                    chain.residues.len()
-                );
-            }
-            if !prepared[idx].is_full_protein() {
-                chain_search_keys.push((None, None));
-                clusters.push_chain_hits(Vec::new());
-                exact_member_anchors.push(None);
-                continue;
-            }
-            let search_key = self.resolve_chain_search_key(
-                idx,
-                is_monomer,
-                chain,
-                cluster_pin,
-                seeded_unique_member_sid,
-            );
-            chain_search_keys.push(search_key);
-
-            let rep_idx = partition.chain_to_rep_idx[idx];
-            if rep_idx < idx && chain_search_keys[rep_idx] == search_key {
-                clusters.push_chain_hits(clusters.hits_for_chain(rep_idx).to_vec());
-                exact_member_anchors.push(exact_member_anchors[rep_idx]);
-                continue;
-            }
-
-            let (matched, exact_anchor) = self.search_single_audit_chain_clusters(
-                &chain.residues,
-                false,
-                search_key.0,
-                search_key.1,
-                pass_mode,
-                candidate_seqs,
-            );
-            clusters.push_chain_hits(matched);
-            exact_member_anchors.push(exact_anchor);
-        }
-        Ok(ChainAuditSearchOutcome {
-            clusters,
-            exact_member_anchors,
-        })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::fixtures::parse_res as parse_res_test;
     use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
     use pvault_3d::state3di::extract_3di_sequence;
     use pvault_core::types::{
@@ -2457,10 +2340,6 @@ mod tests {
                 .probe_exact_member_stage1c_p3d_bridge(&mut_variants, None)
                 .is_none()
         );
-    }
-
-    fn parse_res_test(s: &str) -> Vec<Residue> {
-        s.bytes().filter_map(Residue::from_ascii).collect()
     }
 
     fn make_synthetic_hit(

@@ -15,12 +15,11 @@ use crate::chain_eval::frames::{
     is_unmodeled_or_low_complexity_p3d_template,
 };
 use crate::dto::ConstructNoveltyStatus;
+use crate::multimer::{P3dExpChainQuality, parse_pdb_id_4_upper};
 use crate::projection::AtomConstructProjection;
 use crate::surface_and_rescue::{DualTrackTemplateResolveSpec, ResolvedDualTrackTemplates};
 use pvault_core::biophysics::SignalPeptideOverride;
-use pvault_core::types::{
-    ClusterId, Construct, P3dChainId, RawChainAssemblyMeta, Residue, SeqHash64, StructureSource,
-};
+use pvault_core::types::{ClusterId, Construct, P3dChainId, Residue, SeqHash64, StructureSource};
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::service::VaultService;
 use pvault_query::service::discovery::PrecomputedCluster3d;
@@ -103,20 +102,6 @@ struct CatalogExpChainRank {
     inv_span_len: core::cmp::Reverse<u16>,
     resolution_nulls_last: u16,
     chain_id: u32,
-}
-
-#[inline]
-fn parse_pdb_id_4_upper(raw: &str) -> Option<[u8; 4]> {
-    let b = raw.as_bytes();
-    if b.len() != 4 || !b.iter().all(u8::is_ascii_alphanumeric) {
-        return None;
-    }
-    Some([
-        b[0].to_ascii_uppercase(),
-        b[1].to_ascii_uppercase(),
-        b[2].to_ascii_uppercase(),
-        b[3].to_ascii_uppercase(),
-    ])
 }
 
 pub(super) fn extract_solved_promotion_targets(
@@ -251,33 +236,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return Vec::new();
         }
         let view = p3d.index_view();
-        let soa = view.soa_3d();
-        let chains = view.chains();
         let mut ranked: Vec<(CatalogExpChainRank, P3dChainId)> = Vec::new();
         let mut push_if_exp = |cid: P3dChainId| {
             if Some(cid) == primary_exp_cid {
                 return;
             }
-            let c_idx = cid.get() as usize;
-            if !soa
-                .source(c_idx)
-                .is_some_and(StructureSource::is_experimental)
-            {
+            let Some(q) = P3dExpChainQuality::from_view(&view, cid) else {
                 return;
-            }
-            let in_asm1 = soa
-                .chain_assembly_meta(c_idx)
-                .is_some_and(RawChainAssemblyMeta::in_assembly1);
-            let span_len = chains.get(c_idx).map_or(0, |c| c.span_len);
-            let res_nulls_last = soa.resolution(c_idx).map_or(
-                u16::MAX,
-                pvault_core::types::ExperimentalResolution::hundredths,
-            );
+            };
             ranked.push((
                 CatalogExpChainRank {
-                    inv_in_assembly1: core::cmp::Reverse(in_asm1),
-                    inv_span_len: core::cmp::Reverse(span_len),
-                    resolution_nulls_last: res_nulls_last,
+                    inv_in_assembly1: core::cmp::Reverse(q.in_assembly1),
+                    inv_span_len: core::cmp::Reverse(q.span_len),
+                    resolution_nulls_last: q.resolution_nulls_last,
                     chain_id: cid.get(),
                 },
                 cid,
@@ -416,25 +387,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
-    fn group_catalog_members_by_exact_cargo(
-        active_members: &[usize],
-        prepared: &[PreparedChainState],
-    ) -> Vec<(usize, Vec<usize>)> {
-        let mut exact_subgroups: Vec<(usize, Vec<usize>)> = Vec::new();
-        for &m in active_members {
-            let seq = prepared[m].cargo_chain().residues.as_slice();
-            if let Some((_, members)) = exact_subgroups
-                .iter_mut()
-                .find(|(rep, _)| prepared[*rep].cargo_chain().residues.as_slice() == seq)
-            {
-                members.push(m);
-            } else {
-                exact_subgroups.push((m, vec![m]));
-            }
-        }
-        exact_subgroups
-    }
-
     fn append_pooled_pinned_cids(
         self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
@@ -498,7 +450,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             let is_multi_copy = class.is_multi_copy();
             for (sub_rep_idx, sub_members) in
-                Self::group_catalog_members_by_exact_cargo(&active_members, input.prepared)
+                crate::sibling_assembly::group_indices_by_exact_residues(&active_members, |idx| {
+                    input.prepared[idx].cargo_chain().residues.as_slice()
+                })
             {
                 let Some(rep_valid) = input.prepared[sub_rep_idx].as_full_protein() else {
                     continue;

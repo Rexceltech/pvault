@@ -686,8 +686,8 @@ fn wave6_uniprot_header_lookup_sv_glued_suffix_ox_species_credit_and_uniref_pros
 #[test]
 fn schematic_template_mutations_and_domain_bounds_gate() {
     use crate::linkers_orthologs::{
-        LabeledDomainSpan, TemplateMutationReference,
-        evaluate_template_mutations_against_reference, normalize_non_overlapping_labeled_domains,
+        LabeledDomainSpan, evaluate_template_mutations_against_reference,
+        normalize_non_overlapping_labeled_domains,
     };
 
     let wt = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAP";
@@ -711,10 +711,7 @@ fn schematic_template_mutations_and_domain_bounds_gate() {
     assert!(rep.chains[0].template_mutations.is_empty());
 
     let (wt_res, mut_res) = (parse_res(wt), parse_res(&mut_seq));
-    let muts = evaluate_template_mutations_against_reference(
-        &mut_res,
-        TemplateMutationReference::ExperimentalPdbTemplate(&wt_res),
-    );
+    let muts = evaluate_template_mutations_against_reference(&mut_res, &wt_res);
     assert_eq!(muts.len(), 2);
     assert_eq!(
         (
@@ -734,13 +731,7 @@ fn schematic_template_mutations_and_domain_bounds_gate() {
         .map(|i| (i, if wt.as_bytes()[i] == b'A' { b'G' } else { b'A' }))
         .collect();
     let many_res = parse_res(&mutate_ascii(wt, &many_subs));
-    assert!(
-        evaluate_template_mutations_against_reference(
-            &many_res,
-            TemplateMutationReference::ExplicitParent(&wt_res)
-        )
-        .is_empty()
-    );
+    assert!(evaluate_template_mutations_against_reference(&many_res, &wt_res).is_empty());
 
     let norm = normalize_non_overlapping_labeled_domains(
         vec![cspan(25, 40), cspan(1, 20), cspan(15, 30), cspan(50, 999)]
@@ -1564,7 +1555,7 @@ fn run_core_audit(
         .prepare_chain_states_for_audit(&parsed, cluster_pin, None, None)
         .expect("prep");
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters(&prepared, cluster_pin, None, q.pass_mode, None)
+        .search_audit_chain_clusters_prepared(&prepared, cluster_pin, None, q.pass_mode, None)
         .expect("search");
     crate::AuditSvc(svc)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
@@ -5109,7 +5100,7 @@ fn run_core_audit_with_hits(
         .map(PreparedChainState::from_raw_full)
         .collect();
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters(&prepared, ClusterPin::None, None, q.pass_mode, None)
+        .search_audit_chain_clusters_prepared(&prepared, ClusterPin::None, None, q.pass_mode, None)
         .expect("search");
     crate::AuditSvc(svc)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
@@ -5709,7 +5700,7 @@ fn resolve_catalog_primary_accs(
         crate::sibling_assembly::SequenceEquivalencePartition::from_parsed_chains(&cargo_chains);
     let q = ConstructAuditQuery::new(fasta);
     let search = crate::AuditSvc(svc)
-        .search_audit_chain_clusters(&prepared, ClusterPin::None, None, q.pass_mode, None)
+        .search_audit_chain_clusters_prepared(&prepared, ClusterPin::None, None, q.pass_mode, None)
         .expect("search");
     let mut hits = ChainStructuralHitCsr::with_chain_capacity(cargo_chains.len());
     for _ in 0..cargo_chains.len() {

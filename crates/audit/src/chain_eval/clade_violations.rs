@@ -183,37 +183,46 @@ impl FitnessViolationSeverityCap {
     }
 }
 
+/// Canonical deterministic priority comparator for [`ConstructColumnViolationDto`]
+/// (`severity_tier` -> finite `shannon_entropy_bits` -> cofactor-contact priority -> `query_pos`
+/// -> `centroid_col` -> `domain_attribution.cluster_id`). Shared with `diagnostics/surface_and_evolution.rs`.
+#[must_use]
+pub(crate) fn cmp_violation_priority(
+    a: &ConstructColumnViolationDto,
+    b: &ConstructColumnViolationDto,
+) -> std::cmp::Ordering {
+    let a_h = if a.shannon_entropy_bits.is_finite() {
+        a.shannon_entropy_bits
+    } else {
+        f32::INFINITY
+    };
+    let b_h = if b.shannon_entropy_bits.is_finite() {
+        b.shannon_entropy_bits
+    } else {
+        f32::INFINITY
+    };
+    a.severity_tier
+        .cmp(&b.severity_tier)
+        .then_with(|| a_h.total_cmp(&b_h))
+        .then_with(|| (!a.in_cofactor_contact).cmp(&(!b.in_cofactor_contact)))
+        .then_with(|| {
+            a.query_pos_1based
+                .map_or(u16::MAX, ConstructPos1::get)
+                .cmp(&b.query_pos_1based.map_or(u16::MAX, ConstructPos1::get))
+        })
+        .then_with(|| a.centroid_col_1based.cmp(&b.centroid_col_1based))
+        .then_with(|| {
+            a.domain_attribution
+                .as_ref()
+                .map(|d| d.cluster_id.get())
+                .cmp(&b.domain_attribution.as_ref().map(|d| d.cluster_id.get()))
+        })
+}
+
 pub(super) fn sort_construct_violations_by_priority(
     violations: &mut [ConstructColumnViolationDto],
 ) {
-    violations.sort_by(|a, b| {
-        let a_h = if a.shannon_entropy_bits.is_finite() {
-            a.shannon_entropy_bits
-        } else {
-            f32::INFINITY
-        };
-        let b_h = if b.shannon_entropy_bits.is_finite() {
-            b.shannon_entropy_bits
-        } else {
-            f32::INFINITY
-        };
-        a.severity_tier
-            .cmp(&b.severity_tier)
-            .then_with(|| a_h.total_cmp(&b_h))
-            .then_with(|| (!a.in_cofactor_contact).cmp(&(!b.in_cofactor_contact)))
-            .then_with(|| {
-                a.query_pos_1based
-                    .map_or(u16::MAX, ConstructPos1::get)
-                    .cmp(&b.query_pos_1based.map_or(u16::MAX, ConstructPos1::get))
-            })
-            .then_with(|| a.centroid_col_1based.cmp(&b.centroid_col_1based))
-            .then_with(|| {
-                a.domain_attribution
-                    .as_ref()
-                    .map(|d| d.cluster_id.get())
-                    .cmp(&b.domain_attribution.as_ref().map(|d| d.cluster_id.get()))
-            })
-    });
+    violations.sort_by(cmp_violation_priority);
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

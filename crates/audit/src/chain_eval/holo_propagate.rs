@@ -2205,18 +2205,6 @@ fn normalize_canonical_acc_probe(raw: &str) -> Option<&str> {
     Some(base)
 }
 
-fn pdb4_from_acc_str(acc: &str) -> Option<[u8; 4]> {
-    let b = acc.split('_').next().unwrap_or(acc).as_bytes();
-    (b.len() == 4 && b.iter().all(u8::is_ascii_alphanumeric)).then(|| {
-        [
-            b[0].to_ascii_uppercase(),
-            b[1].to_ascii_uppercase(),
-            b[2].to_ascii_uppercase(),
-            b[3].to_ascii_uppercase(),
-        ]
-    })
-}
-
 pub(crate) struct AccessionHoloConsensusCache {
     probes: Vec<String>,
     encoded_probes: Vec<[u8; 16]>,
@@ -2316,7 +2304,8 @@ impl AccessionHoloConsensusCache {
                 ExperimentalEntryKey::AssemblyEntry(eid)
             } else if let Some(sid) = SeqId::new(cid.get())
                 && let Ok(acc) = p3d.metadata().get_accession(sid)
-                && let Some(pdb4) = pdb4_from_acc_str(&acc)
+                && let Some(pdb4) =
+                    crate::multimer::parse_pdb_id_4_upper(acc.split('_').next().unwrap_or(&acc))
             {
                 ExperimentalEntryKey::Pdb4(pdb4)
             } else if let Some(eid) = view.assembly_entry_id(cid) {
@@ -2694,7 +2683,9 @@ fn accept_propagated_holo_candidate_with_consensus(
         .resolved_3d
         .primary_accession
         .as_deref()
-        .and_then(pdb4_from_acc_str)?;
+        .and_then(|acc| {
+            crate::multimer::parse_pdb_id_4_upper(acc.split('_').next().unwrap_or(acc))
+        })?;
     let mut replicated = Vec::new();
     for &code in &prop.verified_cofactors {
         if seen_metal_pdb4s
@@ -3309,7 +3300,7 @@ const COFACTOR_TEXT_GROUP_RULES: &[(&[&str], CanonicalCofactorGroup)] = &[
         ],
         CanonicalCofactorGroup::Heme,
     ),
-    (&["zn2+", "zinc"], CanonicalCofactorGroup::Zinc),
+    (&["zn2+", "zn(2+)", "zinc"], CanonicalCofactorGroup::Zinc),
     (&["fe2+", "fe3+", "iron"], CanonicalCofactorGroup::Iron),
     (&["cu2+", "cu+", "copper"], CanonicalCofactorGroup::Copper),
     (&["mg2+", "magnesium"], CanonicalCofactorGroup::Magnesium),

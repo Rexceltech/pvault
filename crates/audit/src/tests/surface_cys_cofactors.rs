@@ -26,11 +26,10 @@ use crate::chain_eval::{
     ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass, CladeEvalOutcome,
     ComplexStoichiometryKind, ContextualMotifContext, DomainCompleteness, EvaluatedChainKind,
     FitnessEvalOutcome, IgBiologyClass, InterchainDisulfideCoverage, LinkerEvalOutcome,
-    MonomericSecretedCysGuardReason, MotifStructuralExtras, NglycSiteRole, ReferenceAnchor,
-    RescueTrackOutcome, ResolvedSignalPeptide, SurfaceCysEval, SurfaceCysEvalContext,
-    Type1SecretedOrientationInput, UnmodeledSecretedCysGuard, apply_pure_antibody_substrate_gate,
+    MonomericSecretedCysGuardReason, NglycSiteRole, ReferenceAnchor, RescueTrackOutcome,
+    ResolvedSignalPeptide, SurfaceCysEval, SurfaceCysEvalContext, Type1SecretedOrientationInput,
+    UnmodeledSecretedCysGuard, apply_pure_antibody_substrate_gate,
     apply_secreted_type1_cterm_tm_orientation, partition_chain_motifs,
-    partition_chain_motifs_with_posteriors_and_extras,
 };
 use crate::linkers_orthologs::{
     IgClassifyInput, LabeledDomainSpan, PdomFamilySummary, classify_ig_biology_class,
@@ -5723,16 +5722,13 @@ fn w2b_inv7_secreted_nglyc_fab_v_domain_warning_vs_membrane_and_pd1_info() {
         "WNSGALTSGVHTFPAVLQSSGLYSLSSVVTVPSSSLGTQTYICNVNHKPSNTKVDKKVEPKSCDKTHTCPPCP"
     ));
     let c1_span = cspan(121, 215);
-    let part_fab = partition_chain_motifs_with_posteriors_and_extras(
+    let part_fab = partition_chain_motifs(
         &[],
-        &default_motif_ctx(PolypeptideSlice::full_length(&fab_res), Intent::Secreted),
-        &[],
-        MotifStructuralExtras {
+        &ContextualMotifContext {
             pdom_ig_spans: &[c1_span],
-            pdom_v_set_spans: &[],
             pdom_c1_set_spans: &[c1_span],
             ig_class: IgBiologyClass::FullIgHeavy,
-            ..MotifStructuralExtras::default()
+            ..default_motif_ctx(PolypeptideSlice::full_length(&fab_res), Intent::Secreted)
         },
     );
     assert!(
@@ -5787,16 +5783,13 @@ fn w2b_inv7_secreted_nglyc_fab_v_domain_warning_vs_membrane_and_pd1_info() {
     let pd1 = parse_res(
         "MDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSNATDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALV",
     );
-    let part_pd1 = partition_chain_motifs_with_posteriors_and_extras(
+    let part_pd1 = partition_chain_motifs(
         &[],
-        &default_motif_ctx(PolypeptideSlice::full_length(&pd1), Intent::Secreted),
-        &[],
-        MotifStructuralExtras {
+        &ContextualMotifContext {
             pdom_ig_spans: &[cspan(1, 88)],
             pdom_v_set_spans: &[cspan(1, 88)],
-            pdom_c1_set_spans: &[],
             ig_class: IgBiologyClass::OtherIgDomain,
-            ..MotifStructuralExtras::default()
+            ..default_motif_ctx(PolypeptideSlice::full_length(&pd1), Intent::Secreted)
         },
     );
     assert!(
