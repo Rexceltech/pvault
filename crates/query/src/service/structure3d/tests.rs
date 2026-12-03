@@ -2150,3 +2150,107 @@ fn ki11a_monomer_exogenous_partner_filter() {
         );
     }
 }
+
+#[test]
+fn pinned_view_ranking_and_with_coverage_and_identity_exact_parity() {
+    use super::{
+        MonomerAssemblyPreference, TemplateRankKey, TemplateRankingPolicy,
+        chain_has_cross_species_assembly1_partner,
+        chain_has_cross_species_assembly1_partner_in_view,
+    };
+    use pvault_core::types::P3dChainId;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tax = build_ki11a_test_pvtax(tmp.path());
+    let (_seq, reader) = build_ki11a_asm2_test_vault(&tmp.path().join("l6_pinned_parity.p3d"));
+    let p3d_view = reader.index_view();
+    let policy = TemplateRankingPolicy::new(
+        &reader,
+        Some(&tax),
+        MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+    );
+
+    for acc in ["9Q0C_A", "1HMR_A", "1STR_A"] {
+        let sid = reader.metadata().lookup_accession(acc).expect("acc");
+        let cid = P3dChainId::new(sid.get()).expect("cid");
+        assert_eq!(
+            chain_has_cross_species_assembly1_partner(&reader, cid, Some(&tax)),
+            chain_has_cross_species_assembly1_partner_in_view(
+                &p3d_view,
+                reader.metadata(),
+                cid,
+                Some(&tax)
+            ),
+            "pinned-view cross-species check must match reader wrapper for {acc}"
+        );
+        let base = TemplateRankKey::from_p3d_chain_in_view(cid, &p3d_view, 88, 72, 65)
+            .with_ranking_policy_in_view(cid, &p3d_view, policy);
+        let legacy = TemplateRankKey::from_p3d_chain_in_view(cid, &p3d_view, 88, 72, 65)
+            .with_ranking_policy(cid, policy);
+        assert_eq!(base, legacy);
+
+        for &(pct_id, cov, cov_t) in &[
+            (0u8, 0u8, 0u8),
+            (40, 50, 69),
+            (70, 79, 70),
+            (85, 80, 80),
+            (95, 100, 100),
+            (255, 255, 255),
+        ] {
+            let derived = base.with_coverage_and_identity(pct_id, cov, cov_t);
+            let fresh = TemplateRankKey::from_p3d_chain_in_view(cid, &p3d_view, pct_id, cov, cov_t)
+                .with_ranking_policy_in_view(cid, &p3d_view, policy);
+            assert_eq!(
+                derived, fresh,
+                "with_coverage_and_identity must match fresh key for ({pct_id}, {cov}, {cov_t})"
+            );
+        }
+    }
+
+    // Verify JoinEntryRankCtx::select_best_index matches full sort_by_key across all permutations.
+    let entries: Vec<crate::service::P3dJoinEntry> = ["9Q0C_A", "1HMR_A", "1STR_A"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, acc)| {
+            let sid = reader.metadata().lookup_accession(acc).expect("acc");
+            let cid = P3dChainId::new(sid.get()).expect("cid");
+            let len = p3d_view.chain_entry(cid).expect("entry").span_len;
+            crate::service::P3dJoinEntry {
+                pvault_seq_id: 0,
+                chain_id: cid,
+                seq_start_0based: 0,
+                chain_start_0based: 0,
+                chain_atom_len: len.saturating_sub(u16::try_from(i * 2).unwrap_or(0)),
+                flags: if i == 1 {
+                    crate::p3d_join::P3dJoinFlags::NEAR_EXACT_MUTANT
+                } else {
+                    crate::p3d_join::P3dJoinFlags::EXACT_1D_EQUIV
+                },
+            }
+        })
+        .collect();
+    let rank_ctx = super::resolve::JoinEntryRankCtx {
+        p3d_view: &p3d_view,
+        explicit_dom_s0: 0,
+        target_len: Some(60),
+        ref_target: None,
+        contact_pairs: &[],
+    };
+    for perm in [
+        [0usize, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let permuted: Vec<_> = perm.into_iter().map(|i| entries[i]).collect();
+        let best_idx = rank_ctx.select_best_index(&permuted);
+        let mut sorted = permuted.clone();
+        sorted.sort_by_key(|&e| rank_ctx.full_rank_key(e));
+        assert_eq!(
+            permuted[best_idx].chain_id, sorted[0].chain_id,
+            "select_best_index must match sort_by_key winner for perm {perm:?}"
+        );
+    }
+}

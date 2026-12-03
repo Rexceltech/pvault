@@ -2,11 +2,14 @@
 //! and Subunit Sequence Equivalence Partitioning (`pvault_audit::sibling_assembly`).
 
 use pvault_3d::nerf::{BackboneResidueAtoms, dot, sub};
-use pvault_core::search::align_dp::{AlignerScratch, align_pass1_stats};
+use pvault_core::search::align_dp::{
+    AlignerScratch, align_pass1_stats, align_query_to_centroid_into_scratch,
+};
+use pvault_core::simd::MAX_I16_SCORE_ONLY_DP_LEN;
 use pvault_core::types::{P3dChainId, RawAssemblyOp, Residue};
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Resolved structural coordinate source for a PDB assembly chain: either a stored `.p3d` chain
 /// (`se3_op == None`) or a virtual rigid-body $SE(3)$ symmetry/ASU mate (`se3_op == Some(op)`)
@@ -267,6 +270,16 @@ impl SubunitEquivalencePartition {
 /// Maximum cached pair evaluations inside [`SiblingMatchContext`] (`INV-PERF-SIBLING-3`).
 const MAX_SIBLING_MEMO_ENTRIES: usize = 4_096;
 
+/// Maximum per-chain unpacked residue + histogram entries cached inside a request-scoped
+/// [`SiblingMatchContext`] (`INV-L6-REQUEST-SCOPED-5`).
+const MAX_CACHED_SIBLING_CHAINS: usize = 512;
+
+/// Number of non-`X` `Residue` discriminants (`0..25`; `Residue::X == 25`) counted as exact matches
+/// by `align_pass1_stats` (`INV-L6-SIBLING-LCS-LOSSLESS-1`).
+const NON_X_RESIDUE_COUNT: usize = 25;
+
+const _: () = assert!(Residue::X.as_usize() == NON_X_RESIDUE_COUNT && Residue::COUNT == 26);
+
 /// Canonical sequence-entity cache key for symmetric memoization of
 /// `sequences_share_homologous_entity` (`INV-PERF-SIBLING-3`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -289,14 +302,21 @@ impl SiblingSeqKey {
     }
 }
 
-/// Reusable scratch buffers and bounded symmetric sequence-pair memoization table eliminating
-/// redundant unpack and DP evaluations during same-stem sibling matching (`INV-1`, `INV-PERF-SIBLING-3`).
+struct CachedSiblingChain {
+    residues: Vec<Residue>,
+    aa_hist: [u32; NON_X_RESIDUE_COUNT],
+}
+
+/// Reusable scratch buffers and bounded request-scoped memoization tables eliminating
+/// redundant unpack, histogram, and DP evaluations during same-stem sibling matching
+/// (`INV-1`, `INV-PERF-SIBLING-3`, `INV-L6-REQUEST-SCOPED-5`).
 #[derive(Default)]
 pub(crate) struct SiblingMatchContext {
     seed_res: Vec<Residue>,
     cand_res: Vec<Residue>,
     aligner_scratch: AlignerScratch,
     seq_pair_memo: BTreeMap<(SiblingSeqKey, SiblingSeqKey), bool>,
+    chain_cache: BTreeMap<P3dChainId, Option<CachedSiblingChain>>,
 }
 
 #[inline]
@@ -392,27 +412,112 @@ const fn passes_reciprocal_length_floor(len_a: usize, len_b: usize) -> bool {
 
 #[inline]
 const fn min_required_identity_matches(min_len: usize) -> usize {
-    // Exact lossless ceiling of 0.90 * 0.75 * min_len = 6750 / 10000 * min_len.
-    min_len.saturating_mul(6750).div_ceil(10_000)
+    // Exact lossless lower bound on matches for `aligned_cols * 100 >= min_len * 75` and
+    // `(matches * 100) / aligned_cols >= 90` (`INV-L6-SIBLING-LCS-LOSSLESS-1`).
+    let min_aligned_cols = min_len.saturating_mul(75).div_ceil(100);
+    min_aligned_cols.saturating_mul(90).div_ceil(100)
 }
 
-fn aa_histogram(seq: &[Residue]) -> [u32; 20] {
-    let mut hist = [0u32; 20];
+fn aa_histogram(seq: &[Residue]) -> [u32; NON_X_RESIDUE_COUNT] {
+    let mut hist = [0u32; NON_X_RESIDUE_COUNT];
     for &res in seq {
         let idx = res.as_usize();
-        if idx < 20 {
+        if idx < NON_X_RESIDUE_COUNT {
             hist[idx] = hist[idx].saturating_add(1);
         }
     }
     hist
 }
 
-fn histogram_intersection(a: &[u32; 20], b: &[u32; 20]) -> usize {
+fn histogram_intersection(a: &[u32; NON_X_RESIDUE_COUNT], b: &[u32; NON_X_RESIDUE_COUNT]) -> usize {
     let mut sum = 0usize;
-    for k in 0..20 {
+    for k in 0..NON_X_RESIDUE_COUNT {
         sum = sum.saturating_add(a[k].min(b[k]) as usize);
     }
     sum
+}
+
+/// Evaluates whether the exact non-`X` Longest Common Subsequence length `LCS_non_x(a, b)`
+/// is at least `min_required`, using Crochemore–Iliopoulos–Pinzon (2001) / Allison–Dix (1986)
+/// multi-word 64-bit SWAR bit-parallel DP with zero heap allocation and dual early-exit
+/// (`INV-L6-SIBLING-LCS-LOSSLESS-1`).
+fn lcs_non_x_at_least_words<const W: usize>(
+    seq_a: &[Residue],
+    seq_b: &[Residue],
+    min_required: usize,
+) -> bool {
+    if min_required == 0 {
+        return true;
+    }
+    let len_a = seq_a.len();
+    let len_b = seq_b.len();
+    if len_a < min_required || len_b < min_required {
+        return false;
+    }
+    let words = len_b.div_ceil(64);
+    debug_assert!(words <= W);
+    let last_bits = len_b & 63;
+    let last_mask = if last_bits == 0 {
+        u64::MAX
+    } else {
+        (1u64 << last_bits) - 1
+    };
+
+    let mut masks = [[0u64; W]; NON_X_RESIDUE_COUNT];
+    for (col_idx, &res) in seq_b.iter().enumerate() {
+        let idx = res.as_usize();
+        if idx < NON_X_RESIDUE_COUNT {
+            masks[idx][col_idx >> 6] |= 1u64 << (col_idx & 63);
+        }
+    }
+
+    let mut state_v = [u64::MAX; W];
+    state_v[words - 1] = last_mask;
+
+    let mut lcs = 0usize;
+    for (row_idx, &res_a) in seq_a.iter().enumerate() {
+        let idx = res_a.as_usize();
+        if idx < NON_X_RESIDUE_COUNT {
+            let pat = &masks[idx];
+            let mut carry = 0u64;
+            for word_idx in 0..words {
+                let vw = state_v[word_idx];
+                let matched_bits = vw & pat[word_idx];
+                let (s1, c1) = vw.overflowing_add(matched_bits);
+                let (s2, c2) = s1.overflowing_add(carry);
+                carry = u64::from(c1 | c2);
+                state_v[word_idx] = s2 | (vw ^ matched_bits);
+            }
+            let inc = if last_bits == 0 {
+                usize::from(carry != 0)
+            } else {
+                let bit = (state_v[words - 1] >> last_bits) & 1;
+                state_v[words - 1] &= last_mask;
+                usize::from(bit != 0)
+            };
+            lcs += inc;
+            if lcs >= min_required {
+                return true;
+            }
+        }
+        if lcs + (len_a - 1 - row_idx) < min_required {
+            return false;
+        }
+    }
+    lcs >= min_required
+}
+
+#[inline]
+fn lcs_non_x_at_least(a: &[Residue], b: &[Residue], min_required: usize) -> bool {
+    let words = b.len().div_ceil(64);
+    match words {
+        0 => min_required == 0,
+        1..=4 => lcs_non_x_at_least_words::<4>(a, b, min_required),
+        5..=8 => lcs_non_x_at_least_words::<8>(a, b, min_required),
+        9..=16 => lcs_non_x_at_least_words::<16>(a, b, min_required),
+        17..=32 => lcs_non_x_at_least_words::<32>(a, b, min_required),
+        _ => true,
+    }
 }
 
 fn passes_fast_ungapped_shift_identity(canon_a: &[Residue], canon_b: &[Residue]) -> bool {
@@ -689,11 +794,11 @@ fn passes_giant_chain_7mer_identity(canon_a: &[Residue], canon_b: &[Residue]) ->
         && total_matches.saturating_mul(100) >= total_aligned_cols.saturating_mul(90)
 }
 
-/// Permutation-invariant, bounded same-entity sequence identity predicate (`>= 90%` aligned identity
-/// over `>= 75%` of `min(len_a, len_b)` with `>= 50%` reciprocal length floor, `INV-1`).
-pub(crate) fn sequences_share_homologous_entity(
+fn sequences_share_homologous_entity_with_hists(
     seq_a: &[Residue],
+    hist_a: &[u32; NON_X_RESIDUE_COUNT],
     seq_b: &[Residue],
+    hist_b: &[u32; NON_X_RESIDUE_COUNT],
     scratch: &mut AlignerScratch,
 ) -> bool {
     if !passes_reciprocal_length_floor(seq_a.len(), seq_b.len()) {
@@ -706,10 +811,9 @@ pub(crate) fn sequences_share_homologous_entity(
     };
     let min_len = canon_a.len();
     let max_len = canon_b.len();
+    let min_matches = min_required_identity_matches(min_len);
 
-    let hist_a = aa_histogram(canon_a);
-    let hist_b = aa_histogram(canon_b);
-    if histogram_intersection(&hist_a, &hist_b) < min_required_identity_matches(min_len) {
+    if histogram_intersection(hist_a, hist_b) < min_matches {
         return false;
     }
     if passes_fast_ungapped_shift_identity(canon_a, canon_b) {
@@ -717,6 +821,20 @@ pub(crate) fn sequences_share_homologous_entity(
     }
     if max_len > MAX_SIBLING_DP_LEN {
         return passes_giant_chain_7mer_identity(canon_a, canon_b);
+    }
+    // Exact lossless bit-parallel SWAR LCS rejection (`INV-L6-SIBLING-LCS-LOSSLESS-1`).
+    if !lcs_non_x_at_least(canon_a, canon_b, min_matches) {
+        return false;
+    }
+    if max_len <= MAX_I16_SCORE_ONLY_DP_LEN {
+        // Regime-1 $O(L)$ exact corridor-locked prefix/suffix trim + AVX2/NEON/SIMD128 `i16`
+        // Gotoh DP (reuses `scratch` trace slab <= 1.05 MiB, zero allocation after warmup).
+        let aln = align_query_to_centroid_into_scratch(canon_a, canon_b, scratch);
+        let aligned_cols = aln.alignment.as_ref().map_or(0usize, |lca| {
+            usize::from(lca.matches_1d) + usize::from(lca.mismatches_1d)
+        });
+        return aln.pct_id_aligned >= 90
+            && aligned_cols.saturating_mul(100) >= min_len.saturating_mul(75);
     }
     let Some(stats) = align_pass1_stats(canon_a, canon_b, scratch) else {
         return false;
@@ -726,6 +844,21 @@ pub(crate) fn sequences_share_homologous_entity(
         .checked_div(aligned_cols)
         .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
     pct_id_aligned >= 90 && aligned_cols.saturating_mul(100) >= min_len.saturating_mul(75)
+}
+
+/// Permutation-invariant, bounded same-entity sequence identity predicate (`>= 90%` aligned identity
+/// over `>= 75%` of `min(len_a, len_b)` with `>= 50%` reciprocal length floor, `INV-1`).
+pub(crate) fn sequences_share_homologous_entity(
+    seq_a: &[Residue],
+    seq_b: &[Residue],
+    scratch: &mut AlignerScratch,
+) -> bool {
+    if !passes_reciprocal_length_floor(seq_a.len(), seq_b.len()) {
+        return false;
+    }
+    let hist_a = aa_histogram(seq_a);
+    let hist_b = aa_histogram(seq_b);
+    sequences_share_homologous_entity_with_hists(seq_a, &hist_a, seq_b, &hist_b, scratch)
 }
 
 fn canonical_spans_disjoint(start_a: u16, len_a: u16, start_b: u16, len_b: u16) -> bool {
@@ -741,17 +874,108 @@ fn canonical_spans_disjoint(start_a: u16, len_a: u16, start_b: u16, len_b: u16) 
     overlap.saturating_mul(100) < min_len.saturating_mul(50)
 }
 
-fn unpack_p3d_chain_into(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+fn unpack_p3d_chain_into_with_table(
+    packed_table: Option<&pvault_storage::p3d::P3dPackedResidueTable<'_>>,
     cid: P3dChainId,
     span_len: u16,
     out: &mut Vec<Residue>,
 ) -> bool {
     out.clear();
-    let Some(slice) = p3d.resolve_residue_slice(cid, 0, span_len) else {
+    let Some(table) = packed_table else {
+        return false;
+    };
+    let Some(slice) = table.resolve_residue_slice(cid, 0, span_len) else {
         return false;
     };
     slice.unpack_into(out) && !out.is_empty()
+}
+
+fn ensure_cached_sibling_chain(
+    packed_table: Option<&pvault_storage::p3d::P3dPackedResidueTable<'_>>,
+    cid: P3dChainId,
+    span_len: u16,
+    cache: &mut BTreeMap<P3dChainId, Option<CachedSiblingChain>>,
+) {
+    if cache.contains_key(&cid) || cache.len() >= MAX_CACHED_SIBLING_CHAINS {
+        return;
+    }
+    let mut residues = Vec::with_capacity(usize::from(span_len));
+    let loaded = if unpack_p3d_chain_into_with_table(packed_table, cid, span_len, &mut residues) {
+        let aa_hist = aa_histogram(&residues);
+        Some(CachedSiblingChain { residues, aa_hist })
+    } else {
+        None
+    };
+    cache.insert(cid, loaded);
+}
+
+fn evaluate_sibling_chain_pair(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    cid_a: P3dChainId,
+    span_len_a: u16,
+    cid_b: P3dChainId,
+    span_len_b: u16,
+    ctx: &mut SiblingMatchContext,
+) -> Option<bool> {
+    let need_load = !ctx.chain_cache.contains_key(&cid_a) || !ctx.chain_cache.contains_key(&cid_b);
+    let packed_table = need_load.then(|| p3d.packed_residue_table()).flatten();
+    let table_ref = packed_table.as_ref();
+    ensure_cached_sibling_chain(table_ref, cid_a, span_len_a, &mut ctx.chain_cache);
+    ensure_cached_sibling_chain(table_ref, cid_b, span_len_b, &mut ctx.chain_cache);
+
+    match (ctx.chain_cache.get(&cid_a), ctx.chain_cache.get(&cid_b)) {
+        (Some(Some(ca)), Some(Some(cb))) => Some(sequences_share_homologous_entity_with_hists(
+            &ca.residues,
+            &ca.aa_hist,
+            &cb.residues,
+            &cb.aa_hist,
+            &mut ctx.aligner_scratch,
+        )),
+        (Some(None), _) | (_, Some(None)) => None,
+        (Some(Some(ca)), None) => {
+            if !unpack_p3d_chain_into_with_table(table_ref, cid_b, span_len_b, &mut ctx.cand_res) {
+                return None;
+            }
+            let hist_b = aa_histogram(&ctx.cand_res);
+            Some(sequences_share_homologous_entity_with_hists(
+                &ca.residues,
+                &ca.aa_hist,
+                &ctx.cand_res,
+                &hist_b,
+                &mut ctx.aligner_scratch,
+            ))
+        }
+        (None, Some(Some(cb))) => {
+            if !unpack_p3d_chain_into_with_table(table_ref, cid_a, span_len_a, &mut ctx.seed_res) {
+                return None;
+            }
+            let hist_a = aa_histogram(&ctx.seed_res);
+            Some(sequences_share_homologous_entity_with_hists(
+                &ctx.seed_res,
+                &hist_a,
+                &cb.residues,
+                &cb.aa_hist,
+                &mut ctx.aligner_scratch,
+            ))
+        }
+        (None, None) => {
+            if !unpack_p3d_chain_into_with_table(table_ref, cid_a, span_len_a, &mut ctx.seed_res)
+                || !unpack_p3d_chain_into_with_table(
+                    table_ref,
+                    cid_b,
+                    span_len_b,
+                    &mut ctx.cand_res,
+                )
+            {
+                return None;
+            }
+            Some(sequences_share_homologous_entity(
+                &ctx.seed_res,
+                &ctx.cand_res,
+                &mut ctx.aligner_scratch,
+            ))
+        }
+    }
 }
 
 /// Evaluates whether two experimental `.p3d` chains from the same PDB stem belong to the same
@@ -807,17 +1031,132 @@ pub(crate) fn chains_belong_to_same_polymer_entity(
     if let Some(&cached) = ctx.seq_pair_memo.get(&pair_key) {
         return cached;
     }
-    if !unpack_p3d_chain_into(p3d, cid_a, entry_a.span_len, &mut ctx.seed_res)
-        || !unpack_p3d_chain_into(p3d, cid_b, entry_b.span_len, &mut ctx.cand_res)
-    {
+    let Some(matched) =
+        evaluate_sibling_chain_pair(p3d, cid_a, entry_a.span_len, cid_b, entry_b.span_len, ctx)
+    else {
         return false;
-    }
-    let matched =
-        sequences_share_homologous_entity(&ctx.seed_res, &ctx.cand_res, &mut ctx.aligner_scratch);
+    };
     if ctx.seq_pair_memo.len() < MAX_SIBLING_MEMO_ENTRIES {
         ctx.seq_pair_memo.insert(pair_key, matched);
     }
     matched
+}
+
+/// Maximum chains cached inside a request-scoped [`State0CaCache`] (`INV-L6-REQUEST-SCOPED-5`).
+const MAX_STATE0_CA_CACHE_ENTRIES: usize = 512;
+
+/// Compact finite $C_\alpha$ coordinates (`12 B/residue` vs. `60 B/residue` full backbone) and
+/// precomputed finite AABB for Stage-5 physical contact graph evaluation (`INV-L6-CONTACT-UF-2`).
+struct CachedChainCa {
+    finite_ca: Vec<[f32; 3]>,
+    aabb: ([f32; 3], [f32; 3]),
+}
+
+impl CachedChainCa {
+    fn from_backbone(atoms: &[BackboneResidueAtoms]) -> Option<Self> {
+        let mut finite_ca = Vec::with_capacity(atoms.len());
+        let mut min_v = [f32::INFINITY; 3];
+        let mut max_v = [f32::NEG_INFINITY; 3];
+        for a in atoms {
+            if !is_finite_vec3(a.ca) {
+                continue;
+            }
+            finite_ca.push(a.ca);
+            for k in 0..3 {
+                min_v[k] = min_v[k].min(a.ca[k]);
+                max_v[k] = max_v[k].max(a.ca[k]);
+            }
+        }
+        (!finite_ca.is_empty()).then_some(Self {
+            finite_ca,
+            aabb: (min_v, max_v),
+        })
+    }
+
+    fn transform(&self, op: &RawAssemblyOp) -> Option<Self> {
+        let mut finite_ca = Vec::with_capacity(self.finite_ca.len());
+        let mut min_v = [f32::INFINITY; 3];
+        let mut max_v = [f32::NEG_INFINITY; 3];
+        for &ca in &self.finite_ca {
+            let p = op.transform_point(ca);
+            if !is_finite_vec3(p) {
+                continue;
+            }
+            finite_ca.push(p);
+            for k in 0..3 {
+                min_v[k] = min_v[k].min(p[k]);
+                max_v[k] = max_v[k].max(p[k]);
+            }
+        }
+        (!finite_ca.is_empty()).then_some(Self {
+            finite_ca,
+            aabb: (min_v, max_v),
+        })
+    }
+}
+
+/// Bounded, request-scoped cache of reconstructed State-0 finite $C_\alpha$ coordinates
+/// (`INV-L6-CONTACT-UF-2`, `INV-L6-REQUEST-SCOPED-5`).
+#[derive(Default)]
+pub(crate) struct State0CaCache {
+    entries: BTreeMap<P3dChainId, Option<CachedChainCa>>,
+}
+
+impl State0CaCache {
+    fn load_uncached(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        cid: P3dChainId,
+    ) -> Option<CachedChainCa> {
+        let (frame, _, _) = p3d.load_state0_frame(cid).ok()?;
+        let residues = p3d.unpack_chain_residues(cid).ok()?;
+        if residues.len() != frame.len() || residues.is_empty() {
+            return None;
+        }
+        let atoms = frame.reconstruct_full(&residues).ok()?;
+        CachedChainCa::from_backbone(&atoms)
+    }
+
+    fn ensure_loaded(&mut self, p3d: &StructureVaultReader<LocalP3dMmapStorage>, cid: P3dChainId) {
+        if self.entries.contains_key(&cid) || self.entries.len() >= MAX_STATE0_CA_CACHE_ENTRIES {
+            return;
+        }
+        let loaded = Self::load_uncached(p3d, cid);
+        self.entries.insert(cid, loaded);
+    }
+
+    fn resolve_node_ca<'a>(
+        &'a self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        resolved: ResolvedAssemblyChain,
+    ) -> Option<NodeCaCoords<'a>> {
+        if let Some(entry_opt) = self.entries.get(&resolved.source_cid) {
+            let src = entry_opt.as_ref()?;
+            return match resolved.se3_op {
+                Some(op) => src.transform(&op).map(NodeCaCoords::Owned),
+                None => Some(NodeCaCoords::Borrowed(src)),
+            };
+        }
+        let src = Self::load_uncached(p3d, resolved.source_cid)?;
+        match resolved.se3_op {
+            Some(op) => src.transform(&op).map(NodeCaCoords::Owned),
+            None => Some(NodeCaCoords::Owned(src)),
+        }
+    }
+}
+
+enum NodeCaCoords<'a> {
+    Borrowed(&'a CachedChainCa),
+    Owned(CachedChainCa),
+}
+
+impl NodeCaCoords<'_> {
+    #[inline]
+    fn as_ref(&self) -> &CachedChainCa {
+        match self {
+            Self::Borrowed(c) => c,
+            Self::Owned(c) => c,
+        }
+    }
 }
 
 /// Candidate chain node participating in Stage-5 physical connectivity validation (`INV-2`).
@@ -830,82 +1169,145 @@ pub(crate) struct EntityCandidateChains<'a> {
 struct ContactGraphNode<'a> {
     entity_idx: usize,
     pdb_chain: &'a str,
-    atoms: Vec<BackboneResidueAtoms>,
+    ca: NodeCaCoords<'a>,
 }
 
-fn load_state0_atoms_cached(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    cid: P3dChainId,
-    cache: &mut BTreeMap<P3dChainId, Option<Vec<BackboneResidueAtoms>>>,
-) -> Option<Vec<BackboneResidueAtoms>> {
-    if let Some(cached) = cache.get(&cid) {
-        return cached.clone();
-    }
-    let loaded = (|| -> Option<Vec<BackboneResidueAtoms>> {
-        let (frame, _, _) = p3d.load_state0_frame(cid).ok()?;
-        let residues = p3d.unpack_chain_residues(cid).ok()?;
-        if residues.len() != frame.len() || residues.is_empty() {
-            return None;
+struct DisjointSet {
+    parent: Vec<usize>,
+}
+
+impl DisjointSet {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
         }
-        frame.reconstruct_full(&residues).ok()
-    })();
-    cache.insert(cid, loaded.clone());
-    loaded
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
 }
 
-fn find_connected_components(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let n = adj.len();
-    let mut visited = vec![false; n];
-    let mut components = Vec::new();
-    let mut queue = VecDeque::new();
-    for start in 0..n {
-        if visited[start] {
+fn has_min_interchain_ca_contacts_cached(
+    a: &CachedChainCa,
+    b: &CachedChainCa,
+    max_dist_a: f32,
+    min_pairs: usize,
+    b_scratch: &mut Vec<[f32; 3]>,
+) -> bool {
+    if min_pairs == 0 {
+        return true;
+    }
+    if a.finite_ca.is_empty()
+        || b.finite_ca.is_empty()
+        || !max_dist_a.is_finite()
+        || max_dist_a < 0.0
+    {
+        return false;
+    }
+    let (min_a, max_a) = a.aabb;
+    let (min_b, max_b) = b.aabb;
+    for k in 0..3 {
+        if max_a[k] + max_dist_a < min_b[k] || max_b[k] + max_dist_a < min_a[k] {
+            return false;
+        }
+    }
+    let a_min_x = min_a[0] - max_dist_a;
+    let a_max_x = max_a[0] + max_dist_a;
+    let a_min_y = min_a[1] - max_dist_a;
+    let a_max_y = max_a[1] + max_dist_a;
+    let a_min_z = min_a[2] - max_dist_a;
+    let a_max_z = max_a[2] + max_dist_a;
+
+    b_scratch.clear();
+    for &pb in &b.finite_ca {
+        if pb[0] >= a_min_x
+            && pb[0] <= a_max_x
+            && pb[1] >= a_min_y
+            && pb[1] <= a_max_y
+            && pb[2] >= a_min_z
+            && pb[2] <= a_max_z
+        {
+            b_scratch.push(pb);
+        }
+    }
+    if b_scratch.is_empty() {
+        return false;
+    }
+
+    let b_min_x = min_b[0] - max_dist_a;
+    let b_max_x = max_b[0] + max_dist_a;
+    let b_min_y = min_b[1] - max_dist_a;
+    let b_max_y = max_b[1] + max_dist_a;
+    let b_min_z = min_b[2] - max_dist_a;
+    let b_max_z = max_b[2] + max_dist_a;
+    let max_dist_sq = max_dist_a * max_dist_a;
+    let mut count = 0usize;
+    for &pa in &a.finite_ca {
+        if pa[0] < b_min_x
+            || pa[0] > b_max_x
+            || pa[1] < b_min_y
+            || pa[1] > b_max_y
+            || pa[2] < b_min_z
+            || pa[2] > b_max_z
+        {
             continue;
         }
-        visited[start] = true;
-        queue.push_back(start);
-        let mut comp = Vec::new();
-        while let Some(u) = queue.pop_front() {
-            comp.push(u);
-            for &v in &adj[u] {
-                if !visited[v] {
-                    visited[v] = true;
-                    queue.push_back(v);
+        for &pb in b_scratch.iter() {
+            let d = sub(pb, pa);
+            if dot(d, d) <= max_dist_sq {
+                count += 1;
+                if count >= min_pairs {
+                    return true;
                 }
             }
         }
-        components.push(comp);
     }
-    components
+    false
 }
 
 /// Selects the deterministic best physically connected component (edges defined by `>= 10`
-/// inter-chain $C_\alpha$ pairs within `8.0 Å`) across the matched entities of a PDB stem (`INV-2`).
+/// inter-chain $C_\alpha$ pairs within `8.0 Å`) across the matched entities of a PDB stem (`INV-2`,
+/// `INV-L6-CONTACT-UF-2`).
 ///
 /// Returns `BTreeMap<entity_idx, BTreeSet<pdb_chain>>` containing only chains belonging to the
 /// winning connected component. If no component maps `>= 2` query subunits, returns an empty map.
 pub(crate) fn select_physically_connected_assembly_chains(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     assigned_entities: &[EntityCandidateChains<'_>],
-    atoms_cache: &mut BTreeMap<P3dChainId, Option<Vec<BackboneResidueAtoms>>>,
+    ca_cache: &mut State0CaCache,
 ) -> BTreeMap<usize, BTreeSet<String>> {
+    for ent in assigned_entities {
+        for &(_, resolved_opt) in ent.chains.iter().take(MAX_ENTITY_CONTACT_CHAINS) {
+            if let Some(resolved) = resolved_opt {
+                ca_cache.ensure_loaded(p3d, resolved.source_cid);
+            }
+        }
+    }
     let mut required_by_entity: BTreeMap<usize, usize> = BTreeMap::new();
     let mut nodes: Vec<ContactGraphNode<'_>> = Vec::new();
     for ent in assigned_entities {
         required_by_entity.insert(ent.entity_idx, ent.required_copies);
         for &(pdb_chain, resolved_opt) in ent.chains.iter().take(MAX_ENTITY_CONTACT_CHAINS) {
             if let Some(resolved) = resolved_opt
-                && let Some(src_atoms) =
-                    load_state0_atoms_cached(p3d, resolved.source_cid, atoms_cache)
+                && let Some(ca) = ca_cache.resolve_node_ca(p3d, resolved)
             {
-                let atoms = match resolved.se3_op {
-                    Some(op) => transform_backbone_atoms(&src_atoms, &op),
-                    None => src_atoms,
-                };
                 nodes.push(ContactGraphNode {
                     entity_idx: ent.entity_idx,
                     pdb_chain,
-                    atoms,
+                    ca,
                 });
             }
         }
@@ -914,27 +1316,35 @@ pub(crate) fn select_physically_connected_assembly_chains(
     if n < 2 {
         return BTreeMap::new();
     }
-    let mut adj = vec![Vec::new(); n];
+    let mut uf = DisjointSet::new(n);
+    let mut b_scratch: Vec<[f32; 3]> = Vec::new();
     for i in 0..n {
         for j in (i + 1)..n {
-            if has_min_interchain_ca_contacts(
-                &nodes[i].atoms,
-                &nodes[j].atoms,
+            if uf.find(i) == uf.find(j) {
+                continue;
+            }
+            if has_min_interchain_ca_contacts_cached(
+                nodes[i].ca.as_ref(),
+                nodes[j].ca.as_ref(),
                 QUATERNARY_CA_CONTACT_DIST_A,
                 MIN_QUATERNARY_CA_CONTACTS,
+                &mut b_scratch,
             ) {
-                adj[i].push(j);
-                adj[j].push(i);
+                uf.union(i, j);
             }
         }
     }
 
-    let components = find_connected_components(&adj);
+    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for idx in 0..n {
+        components.entry(uf.find(idx)).or_default().push(idx);
+    }
+
     let mut best_score = 0usize;
     let mut best_key: Option<Vec<&str>> = None;
     let mut best_comp: Option<Vec<usize>> = None;
 
-    for comp in components {
+    for comp in components.into_values() {
         let mut counts_by_entity: BTreeMap<usize, usize> = BTreeMap::new();
         for &node_idx in &comp {
             *counts_by_entity
@@ -1013,5 +1423,326 @@ mod tests {
         assert_eq!(blocks.len(), MAX_GIANT_CHAIN_BLOCKS);
         assert_eq!(m, MAX_GIANT_CHAIN_BLOCKS * 15);
         assert_eq!(aln, MAX_GIANT_CHAIN_BLOCKS * 15);
+    }
+
+    fn reference_non_x_lcs(seq_a: &[Residue], seq_b: &[Residue]) -> usize {
+        let mut dp = vec![0usize; seq_b.len() + 1];
+        for &ra in seq_a {
+            let mut prev = 0usize;
+            for (j, &rb) in seq_b.iter().enumerate() {
+                let cur = dp[j + 1];
+                if ra != Residue::X && ra == rb {
+                    dp[j + 1] = prev + 1;
+                } else if dp[j] > cur {
+                    dp[j + 1] = dp[j];
+                }
+                prev = cur;
+            }
+        }
+        dp[seq_b.len()]
+    }
+
+    fn brute_force_align_pass1_predicate(
+        seq_a: &[Residue],
+        seq_b: &[Residue],
+        scratch: &mut AlignerScratch,
+    ) -> bool {
+        if !passes_reciprocal_length_floor(seq_a.len(), seq_b.len()) {
+            return false;
+        }
+        let (canon_a, canon_b) = if (seq_a.len(), seq_a) <= (seq_b.len(), seq_b) {
+            (seq_a, seq_b)
+        } else {
+            (seq_b, seq_a)
+        };
+        let min_len = canon_a.len();
+        if passes_fast_ungapped_shift_identity(canon_a, canon_b) {
+            return true;
+        }
+        let Some(stats) = align_pass1_stats(canon_a, canon_b, scratch) else {
+            return false;
+        };
+        let aligned_cols = usize::from(stats.aligned_cols);
+        let pct_id_aligned = (usize::from(stats.matches) * 100)
+            .checked_div(aligned_cols)
+            .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+        pct_id_aligned >= 90 && aligned_cols.saturating_mul(100) >= min_len.saturating_mul(75)
+    }
+
+    fn residues_from_str(s: &str) -> Vec<Residue> {
+        s.bytes().filter_map(Residue::from_ascii).collect()
+    }
+
+    #[test]
+    fn lcs_non_x_at_least_matches_textbook_dp_across_word_boundaries_and_x_residues() {
+        let alphabet: [Residue; 26] = [
+            Residue::A,
+            Residue::C,
+            Residue::D,
+            Residue::E,
+            Residue::F,
+            Residue::G,
+            Residue::H,
+            Residue::I,
+            Residue::K,
+            Residue::L,
+            Residue::M,
+            Residue::N,
+            Residue::P,
+            Residue::Q,
+            Residue::R,
+            Residue::S,
+            Residue::T,
+            Residue::V,
+            Residue::W,
+            Residue::Y,
+            Residue::B,
+            Residue::Z,
+            Residue::J,
+            Residue::U,
+            Residue::O,
+            Residue::X,
+        ];
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            seed
+        };
+        for &len in &[0usize, 1, 2, 63, 64, 65, 127, 128, 129, 255, 256, 257, 513] {
+            let seq_a: Vec<Residue> = (0..len)
+                .map(|_| alphabet[usize::try_from(next_u64() % 26).unwrap_or(0)])
+                .collect();
+            let seq_b: Vec<Residue> = (0..len)
+                .map(|_| alphabet[usize::try_from(next_u64() % 26).unwrap_or(0)])
+                .collect();
+            let exact = reference_non_x_lcs(&seq_a, &seq_b);
+            assert!(
+                lcs_non_x_at_least(&seq_a, &seq_b, exact),
+                "len={len}: must return true at exact threshold {exact}"
+            );
+            assert!(
+                !lcs_non_x_at_least(&seq_a, &seq_b, exact + 1),
+                "len={len}: must return false at exact + 1 = {}",
+                exact + 1
+            );
+            if exact > 0 {
+                assert!(lcs_non_x_at_least(&seq_a, &seq_b, exact - 1));
+            }
+        }
+        // All-X sequences must have non-X LCS == 0.
+        let all_x = vec![Residue::X; 130];
+        assert!(lcs_non_x_at_least(&all_x, &all_x, 0));
+        assert!(!lcs_non_x_at_least(&all_x, &all_x, 1));
+        // Ambiguous non-X residues (U/O/B/Z/J) must count as exact matches identically to DP.
+        let ambig = vec![Residue::U, Residue::O, Residue::B, Residue::Z, Residue::J];
+        assert!(lcs_non_x_at_least(&ambig, &ambig, 5));
+        assert!(!lcs_non_x_at_least(&ambig, &ambig, 6));
+    }
+
+    #[test]
+    fn sequences_share_homologous_entity_adversarial_parity_with_align_pass1_stats() {
+        let mut scratch_fast = AlignerScratch::default();
+        let mut scratch_ref = AlignerScratch::default();
+        let fab_light = residues_from_str(
+            "DIQMTQSPSSLSASVGDRVTITCRASQDVNTAVAWYQQKPGKAPKLLIYSASFLYSGVPSRFSGSRSGTDFTLTISSLQPEDFATYYCQQHYTTPPTFGQGTKVEIKRTVAAPSVFIFPPSDEQLKSGTASVVCLLNNFYPREAKVQWKVDNALQSGNSQESVTEQDSKDSTYSLSSTLTLSKADYEKHKVYACEVTHQGLSSPVTKSFNRGEC",
+        );
+        let fab_heavy = residues_from_str(
+            "EVQLVESGGGLVQPGGSLRLSCAASGFNIKDTYIHWVRQAPGKGLEWVARIYPTNGYTRYADSVKGRFTISADTSKNTAYLQMNSLRAEDTAVYYCSRWGGDGFYAMDYWGQGTLVTVSSASTKGPSVFPLAPSSKSTSGGTAALGCLVKDYFPEPVTVSWNSGALTSGVHTFPAVLQSSGLYSLSSVVTVPSSSLGTQTYICNVNHKPSNTKVDKKVEPKSC",
+        );
+        assert!(!sequences_share_homologous_entity(
+            &fab_light,
+            &fab_heavy,
+            &mut scratch_fast
+        ));
+        assert!(!brute_force_align_pass1_predicate(
+            &fab_light,
+            &fab_heavy,
+            &mut scratch_ref
+        ));
+
+        // Homologous pair with 2 internal deletions + 1 insertion + 6 substitutions (>90% ID).
+        let mut mut_heavy = fab_heavy.clone();
+        for pos in [12usize, 45, 88, 120, 155, 190] {
+            mut_heavy[pos] = if mut_heavy[pos] == Residue::A {
+                Residue::G
+            } else {
+                Residue::A
+            };
+        }
+        mut_heavy.drain(60..64);
+        mut_heavy.splice(140..140, [Residue::S, Residue::G, Residue::S]);
+        // Add N/C-terminal truncations beyond fast ungapped shift window (>15 aa).
+        let truncated_heavy = mut_heavy[20..mut_heavy.len() - 18].to_vec();
+        let expected =
+            brute_force_align_pass1_predicate(&fab_heavy, &truncated_heavy, &mut scratch_ref);
+        let actual =
+            sequences_share_homologous_entity(&fab_heavy, &truncated_heavy, &mut scratch_fast);
+        assert_eq!(actual, expected);
+        assert!(
+            actual,
+            "90%+ multi-indel truncated homolog must be accepted"
+        );
+
+        // Tandem repeat and selenocysteine/ambiguous pairs.
+        let repeat_a = residues_from_str(&"ACDEFGHIKL".repeat(12));
+        let mut repeat_b = repeat_a[18..repeat_a.len() - 6].to_vec();
+        repeat_b.insert(40, Residue::W);
+        assert_eq!(
+            sequences_share_homologous_entity(&repeat_a, &repeat_b, &mut scratch_fast),
+            brute_force_align_pass1_predicate(&repeat_a, &repeat_b, &mut scratch_ref)
+        );
+
+        // Long pair in (MAX_I16_SCORE_ONLY_DP_LEN..=MAX_SIBLING_DP_LEN] exercising the 1D
+        // `align_pass1_stats` fallback + multi-word (17..=32 words) LCS rejection path.
+        let long_a: Vec<Residue> = fab_heavy.iter().copied().cycle().take(1_100).collect();
+        let mut long_b = long_a[20..long_a.len() - 10].to_vec();
+        long_b.drain(400..405);
+        assert_eq!(
+            sequences_share_homologous_entity(&long_a, &long_b, &mut scratch_fast),
+            brute_force_align_pass1_predicate(&long_a, &long_b, &mut scratch_ref)
+        );
+        let long_unrelated: Vec<Residue> = fab_light.iter().copied().cycle().take(1_100).collect();
+        assert_eq!(
+            sequences_share_homologous_entity(&long_a, &long_unrelated, &mut scratch_fast),
+            brute_force_align_pass1_predicate(&long_a, &long_unrelated, &mut scratch_ref)
+        );
+    }
+
+    #[test]
+    fn contact_graph_compact_ca_cache_handles_nan_and_matches_backbone_contacts() {
+        let make_chain = |offset_x: f32, with_nan: bool| -> Vec<BackboneResidueAtoms> {
+            let mut out: Vec<BackboneResidueAtoms> = (0..12)
+                .map(|i| {
+                    let y = (i as f32) * 3.8;
+                    BackboneResidueAtoms {
+                        n: [offset_x, y, 0.0],
+                        ca: [offset_x, y, 0.0],
+                        c: [offset_x, y, 0.0],
+                        o: [offset_x, y, 0.0],
+                        cb: [offset_x, y, 0.0],
+                    }
+                })
+                .collect();
+            if with_nan {
+                out.push(BackboneResidueAtoms {
+                    n: [f32::NAN; 3],
+                    ca: [f32::NAN; 3],
+                    c: [f32::NAN; 3],
+                    o: [f32::NAN; 3],
+                    cb: [f32::NAN; 3],
+                });
+            }
+            out
+        };
+        let a_atoms = make_chain(0.0, true);
+        let b_atoms = make_chain(5.0, false);
+        let c_atoms = make_chain(50.0, false);
+        let ca_a = CachedChainCa::from_backbone(&a_atoms).expect("finite ca");
+        let ca_b = CachedChainCa::from_backbone(&b_atoms).expect("finite ca");
+        let ca_c = CachedChainCa::from_backbone(&c_atoms).expect("finite ca");
+        let mut scratch = Vec::new();
+        assert_eq!(
+            has_min_interchain_ca_contacts_cached(
+                &ca_a,
+                &ca_b,
+                QUATERNARY_CA_CONTACT_DIST_A,
+                MIN_QUATERNARY_CA_CONTACTS,
+                &mut scratch,
+            ),
+            has_min_interchain_ca_contacts(
+                &a_atoms,
+                &b_atoms,
+                QUATERNARY_CA_CONTACT_DIST_A,
+                MIN_QUATERNARY_CA_CONTACTS,
+            )
+        );
+        assert!(has_min_interchain_ca_contacts_cached(
+            &ca_a,
+            &ca_b,
+            QUATERNARY_CA_CONTACT_DIST_A,
+            MIN_QUATERNARY_CA_CONTACTS,
+            &mut scratch,
+        ));
+        assert!(!has_min_interchain_ca_contacts_cached(
+            &ca_a,
+            &ca_c,
+            QUATERNARY_CA_CONTACT_DIST_A,
+            MIN_QUATERNARY_CA_CONTACTS,
+            &mut scratch,
+        ));
+        assert!(!has_min_interchain_ca_contacts_cached(
+            &ca_a,
+            &ca_b,
+            f32::NAN,
+            1,
+            &mut scratch,
+        ));
+        assert!(has_min_interchain_ca_contacts_cached(
+            &ca_a,
+            &ca_c,
+            QUATERNARY_CA_CONTACT_DIST_A,
+            0,
+            &mut scratch,
+        ));
+        // DisjointSet merges transitive chains identically to BFS.
+        let mut uf = DisjointSet::new(4);
+        uf.union(0, 1);
+        uf.union(1, 2);
+        assert_eq!(uf.find(0), uf.find(2));
+        assert_ne!(uf.find(0), uf.find(3));
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+        #[test]
+        fn proptest_sibling_lcs_filter_exact_parity_with_align_pass1_stats(
+            base_idxs in proptest::collection::vec(0usize..26, 20..140),
+            sub_positions in proptest::collection::vec(0usize..140, 0..18),
+            sub_aas in proptest::collection::vec(0usize..26, 0..18),
+            del_start in 0usize..100,
+            del_len in 0usize..12,
+            ins_pos in 0usize..100,
+            ins_aas in proptest::collection::vec(0usize..26, 0..12),
+            n_trim in 0usize..24,
+            c_trim in 0usize..24,
+        ) {
+            let alphabet: [Residue; 26] = [
+                Residue::A, Residue::C, Residue::D, Residue::E, Residue::F,
+                Residue::G, Residue::H, Residue::I, Residue::K, Residue::L,
+                Residue::M, Residue::N, Residue::P, Residue::Q, Residue::R,
+                Residue::S, Residue::T, Residue::V, Residue::W, Residue::Y,
+                Residue::B, Residue::Z, Residue::J, Residue::U, Residue::O,
+                Residue::X,
+            ];
+            let seq_a: Vec<Residue> = base_idxs.iter().map(|&i| alphabet[i]).collect();
+            let mut seq_b = seq_a.clone();
+            for (&p, &aa) in sub_positions.iter().zip(&sub_aas) {
+                if !seq_b.is_empty() {
+                    let idx = p % seq_b.len();
+                    seq_b[idx] = alphabet[aa];
+                }
+            }
+            if seq_b.len() > del_len + 4 {
+                let s = del_start % (seq_b.len() - del_len);
+                seq_b.drain(s..s + del_len);
+            }
+            if !seq_b.is_empty() && !ins_aas.is_empty() {
+                let p = ins_pos % (seq_b.len() + 1);
+                seq_b.splice(p..p, ins_aas.iter().map(|&i| alphabet[i]));
+            }
+            if seq_b.len() > n_trim + c_trim + 4 {
+                seq_b = seq_b[n_trim..seq_b.len() - c_trim].to_vec();
+            }
+            let mut scratch_fast = AlignerScratch::default();
+            let mut scratch_ref = AlignerScratch::default();
+            let actual = sequences_share_homologous_entity(&seq_a, &seq_b, &mut scratch_fast);
+            let expected = brute_force_align_pass1_predicate(&seq_a, &seq_b, &mut scratch_ref);
+            prop_assert_eq!(actual, expected);
+            // Permutation invariance check.
+            let actual_rev = sequences_share_homologous_entity(&seq_b, &seq_a, &mut scratch_fast);
+            prop_assert_eq!(actual, actual_rev);
+        }
     }
 }

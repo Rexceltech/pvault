@@ -12,10 +12,9 @@ use crate::chain_eval::frames::{
 use crate::dto::canonical_f32_bits;
 use crate::dto::{ConstructNoveltyStatus, PdbSubunitMappingDto, SharedPdbAssemblyDto};
 use crate::sibling_assembly::{
-    EntityCandidateChains, ResolvedAssemblyChain, SiblingMatchContext,
+    EntityCandidateChains, ResolvedAssemblyChain, SiblingMatchContext, State0CaCache,
     chains_belong_to_same_polymer_entity, select_physically_connected_assembly_chains,
 };
-use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::types::{
     ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, MAX_ASSEMBLY1_OPS_PER_ENTRY, P3dChainId,
     RawAssemblyOp, RawChainAssemblyMeta, Residue, SeqHash64,
@@ -85,9 +84,12 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
             hit.cov_query,
             hit.cov_target,
         );
-        let rk = match cid_opt {
-            Some(cid) => base_rk.with_optional_ranking_policy(cid, policy_opt),
-            None => base_rk,
+        let rk = match (cid_opt, view_opt.as_ref()) {
+            (Some(cid), Some(view)) => {
+                base_rk.with_optional_ranking_policy_in_view(cid, view, policy_opt)
+            }
+            (Some(cid), None) => base_rk.with_optional_ranking_policy(cid, policy_opt),
+            (None, _) => base_rk,
         };
         ranked.push(MonomerNoveltyRank {
             is_exact_solved,
@@ -1336,7 +1338,7 @@ fn filter_homomer_crystal_packing_chains(
     classes: &[QueryEquivalenceClass],
     entities: &[StemPolymerEntity],
     assignment: &[(usize, usize)],
-    atoms_cache: &mut BTreeMap<P3dChainId, Option<Vec<BackboneResidueAtoms>>>,
+    ca_cache: &mut State0CaCache,
 ) -> Option<BTreeMap<usize, BTreeSet<String>>> {
     let total_mappable: usize = assignment
         .iter()
@@ -1389,7 +1391,7 @@ fn filter_homomer_crystal_packing_chains(
     Some(select_physically_connected_assembly_chains(
         p3d,
         &candidates,
-        atoms_cache,
+        ca_cache,
     ))
 }
 
@@ -1544,7 +1546,7 @@ fn collect_bipartite_shared_pdb_assemblies(
     };
 
     let mut match_ctx = SiblingMatchContext::default();
-    let mut atoms_cache: BTreeMap<P3dChainId, Option<Vec<BackboneResidueAtoms>>> = BTreeMap::new();
+    let mut ca_cache = State0CaCache::default();
     let mut ranked_shared: Vec<RankedSharedAssembly> = Vec::new();
     let mut resolved_chains: BTreeMap<(String, String), ResolvedAssemblyChain> = BTreeMap::new();
     let mut paralog_witnesses: BTreeMap<(usize, usize), ParalogWitness> = BTreeMap::new();
@@ -1567,7 +1569,7 @@ fn collect_bipartite_shared_pdb_assemblies(
                 &classes,
                 &entities,
                 &assignment,
-                &mut atoms_cache,
+                &mut ca_cache,
             )
         });
         let materialized = materialize_stem_subunit_mappings(

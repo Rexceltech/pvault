@@ -734,6 +734,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let Some(policy) = self.template_ranking_policy(monomer_pref) else {
             return false;
         };
+        let p3d_view = policy.p3d_reader.index_view();
         let inc_cid = PrecomputedCluster3d::chain_id(incumbent);
         let inc_key = TemplateRankKey::from_precomputed_3d(
             incumbent,
@@ -741,14 +742,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             inc_eff_cov,
             inc_cov_target_pct,
         )
-        .with_ranking_policy(inc_cid, policy);
+        .with_ranking_policy_in_view(inc_cid, &p3d_view, policy);
         let cand_key = TemplateRankKey::from_precomputed_3d(
             &best.arc,
             best.pct_id_1d,
             best.eff_cov,
             best.cov_target_pct,
         )
-        .with_ranking_policy(best.target.source_cid, policy);
+        .with_ranking_policy_in_view(best.target.source_cid, &p3d_view, policy);
         let inc_authority = (
             inc_key.pre_species_authority_tier(),
             inc_key.assembly_partner_species_class,

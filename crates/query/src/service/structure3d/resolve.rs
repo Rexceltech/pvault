@@ -295,15 +295,18 @@ fn is_nucleoside_cation_support_ligand(code: CofactorCode) -> bool {
 /// - `not_any_bio_holo == false` when the chain carries any non-glycan, non-inhibitor biological
 ///   cofactor, breaking exact resolution ties (such as apo vs. holo chains of the same PDB entry).
 #[inline]
-fn classify_experimental_holo_priority(is_exp: bool, codes: &[CofactorCode]) -> (bool, bool) {
-    if !is_exp || codes.is_empty() {
+fn classify_experimental_holo_priority_iter<I>(is_exp: bool, codes: I) -> (bool, bool)
+where
+    I: IntoIterator<Item = CofactorCode>,
+{
+    if !is_exp {
         return (true, true);
     }
     let mut has_any_bio = false;
     let mut has_non_monoatomic_bio = false;
     let mut has_catalytic_cation = false;
     let mut has_nucleoside_support = false;
-    for &c in codes {
+    for c in codes {
         if c.is_covalent_glycan_monosaccharide() {
             continue;
         }
@@ -326,6 +329,14 @@ fn classify_experimental_holo_priority(is_exp: bool, codes: &[CofactorCode]) -> 
     let has_physiological_non_salt =
         has_non_monoatomic_bio || (has_catalytic_cation && has_nucleoside_support);
     (!has_physiological_non_salt, !has_any_bio)
+}
+
+#[inline]
+fn classify_experimental_holo_priority(is_exp: bool, codes: &[CofactorCode]) -> (bool, bool) {
+    if !is_exp || codes.is_empty() {
+        return (true, true);
+    }
+    classify_experimental_holo_priority_iter(true, codes.iter().copied())
 }
 
 /// Explicit policy governing which `PV3DASM2` Biological Assembly 1 partner chains are admitted
@@ -429,6 +440,54 @@ pub fn are_same_species_tax_ids(
     })
 }
 
+/// Zero-copy, stack-only pinned-view predicate returning `true` iff `chain_id` participates in a
+/// `PV3DASM2` Biological Assembly 1 heteromer containing at least one sibling chain from a
+/// different canonical species (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+///
+/// Reuses a caller-pinned [`P3dPinnedIndexView`] to avoid repeated section-header revalidation
+/// inside candidate-ranking loops.
+#[must_use]
+pub fn chain_has_cross_species_assembly1_partner_in_view(
+    p3d_view: &P3dPinnedIndexView<'_>,
+    meta_idx: &pvault_storage::metadata::MetadataIndex,
+    chain_id: P3dChainId,
+    tax_reader: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+) -> bool {
+    let Some(meta) = p3d_view.chain_assembly_meta(chain_id) else {
+        return false;
+    };
+    if !meta.has_assembly1_meta()
+        || !meta.in_assembly1()
+        || meta.assembly1_total_chains <= 1
+        || meta.assembly1_homomer_copies >= meta.assembly1_total_chains
+    {
+        return false;
+    }
+    let Some(self_tax) = SeqId::new(chain_id.get())
+        .and_then(|sid| meta_idx.seq_tax_id(sid))
+        .map(pvault_core::types::TaxId::get)
+        .filter(|&t| t != 0)
+    else {
+        return false;
+    };
+    for &op in p3d_view.assembly_ops_for_chain(chain_id) {
+        if (op.flags & pvault_core::types::ASM_OP_BIOMT_ASSEMBLY1) == 0 || !op.is_valid_proper_se3()
+        {
+            continue;
+        }
+        if op.source_chain_id == chain_id.get() {
+            continue;
+        }
+        let partner_tax = SeqId::new(op.source_chain_id)
+            .and_then(|sid| meta_idx.seq_tax_id(sid))
+            .map_or(0, pvault_core::types::TaxId::get);
+        if !are_same_species_tax_ids(self_tax, partner_tax, tax_reader) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Zero-copy, stack-only predicate returning `true` iff `chain_id` participates in a `PV3DASM2`
 /// Biological Assembly 1 heteromer containing at least one sibling chain from a different canonical
 /// species (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
@@ -446,40 +505,13 @@ pub fn chain_has_cross_species_assembly1_partner(
     chain_id: P3dChainId,
     tax_reader: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
 ) -> bool {
-    let Some(meta) = p3d_reader.chain_assembly_meta(chain_id) else {
-        return false;
-    };
-    if !meta.has_assembly1_meta()
-        || !meta.in_assembly1()
-        || meta.assembly1_total_chains <= 1
-        || meta.assembly1_homomer_copies >= meta.assembly1_total_chains
-    {
-        return false;
-    }
-    let meta_idx = p3d_reader.metadata();
-    let Some(self_tax) = SeqId::new(chain_id.get())
-        .and_then(|sid| meta_idx.seq_tax_id(sid))
-        .map(pvault_core::types::TaxId::get)
-        .filter(|&t| t != 0)
-    else {
-        return false;
-    };
-    for &op in p3d_reader.assembly_ops_for_chain(chain_id) {
-        if (op.flags & pvault_core::types::ASM_OP_BIOMT_ASSEMBLY1) == 0 || !op.is_valid_proper_se3()
-        {
-            continue;
-        }
-        if op.source_chain_id == chain_id.get() {
-            continue;
-        }
-        let partner_tax = SeqId::new(op.source_chain_id)
-            .and_then(|sid| meta_idx.seq_tax_id(sid))
-            .map_or(0, pvault_core::types::TaxId::get);
-        if !are_same_species_tax_ids(self_tax, partner_tax, tax_reader) {
-            return true;
-        }
-    }
-    false
+    let p3d_view = p3d_reader.index_view();
+    chain_has_cross_species_assembly1_partner_in_view(
+        &p3d_view,
+        p3d_reader.metadata(),
+        chain_id,
+        tax_reader,
+    )
 }
 
 /// Canonical 6-tier structural authority equivalence class strictly preceding
@@ -592,8 +624,10 @@ impl TemplateRankKey {
         let (accuracy_tier, resolution_hundredths_key) =
             StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_h);
         let (not_physiological_organic_holo, not_any_bio_holo) = if is_exp {
-            let cofs = soa.chain_cofactors(c_idx);
-            classify_experimental_holo_priority(true, &cofs)
+            classify_experimental_holo_priority_iter(
+                true,
+                soa.chain_ligand_entries_iter(c_idx).map(|e| e.code),
+            )
         } else {
             (true, true)
         };
@@ -800,25 +834,97 @@ impl TemplateRankKey {
         }
     }
 
+    /// Re-projects the identity and coverage fields of an already-built [`TemplateRankKey`] in
+    /// $O(1)$ arithmetic while preserving all per-chain `.p3d` metadata, holo priority, resolution,
+    /// and assembly-partner species classification (`INV-L6-RESOLVE-RANK-4`).
+    #[inline]
+    #[must_use]
+    pub const fn with_coverage_and_identity(
+        mut self,
+        pct_id_1d: u8,
+        effective_cov_pct: u8,
+        cov_target_pct: u8,
+    ) -> Self {
+        let clamped_id = if pct_id_1d > 100 { 100 } else { pct_id_1d };
+        let clamped_cov = if effective_cov_pct > 100 {
+            100
+        } else {
+            effective_cov_pct
+        };
+        let clamped_target = if cov_target_pct > 100 {
+            100
+        } else {
+            cov_target_pct
+        };
+        let min_bidir = if clamped_cov <= clamped_target {
+            clamped_cov
+        } else {
+            clamped_target
+        };
+        self.identity_tier = TemplateIdentityTier::from_pct_id(clamped_id);
+        self.coverage_tier = TemplateCoverageTier::from_pct(clamped_cov);
+        self.target_completeness_tier = TargetCompletenessTier::from_pct(clamped_target);
+        self.bidirectional_complete_tier = BidirectionalCompleteTier::from_min_pct(min_bidir);
+        self.neg_min_bidir_cov_pct = core::cmp::Reverse(min_bidir);
+        self.neg_cov_pct = core::cmp::Reverse(clamped_cov);
+        self.neg_pct_id_1d = core::cmp::Reverse(clamped_id);
+        self
+    }
+
+    /// Applies an optional monomer cross-species assembly preference using a caller-pinned
+    /// [`P3dPinnedIndexView`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`, `INV-L6-RESOLVE-RANK-4`).
+    #[inline]
+    #[must_use]
+    pub fn with_ranking_policy_in_view(
+        mut self,
+        cid: P3dChainId,
+        p3d_view: &P3dPinnedIndexView<'_>,
+        policy: TemplateRankingPolicy<'_>,
+    ) -> Self {
+        if policy.monomer_pref == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
+            && !self.is_predicted
+            && chain_has_cross_species_assembly1_partner_in_view(
+                p3d_view,
+                policy.p3d_reader.metadata(),
+                cid,
+                policy.tax_reader,
+            )
+        {
+            self.assembly_partner_species_class =
+                AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
+        }
+        self
+    }
+
+    /// Convenience pinned-view sibling of [`Self::with_optional_ranking_policy`].
+    #[inline]
+    #[must_use]
+    pub fn with_optional_ranking_policy_in_view(
+        self,
+        cid: P3dChainId,
+        p3d_view: &P3dPinnedIndexView<'_>,
+        policy: Option<TemplateRankingPolicy<'_>>,
+    ) -> Self {
+        match policy {
+            Some(p) => self.with_ranking_policy_in_view(cid, p3d_view, p),
+            None => self,
+        }
+    }
+
     /// Applies an optional monomer cross-species assembly preference (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
     ///
     /// Deterministic per-chain property: applying it identically to both branch-and-bound lower-bound
     /// keys and exact keys preserves `lb_key <= exact_key`.
     #[inline]
     #[must_use]
-    pub fn with_ranking_policy(
-        mut self,
-        cid: P3dChainId,
-        policy: TemplateRankingPolicy<'_>,
-    ) -> Self {
-        if policy.monomer_pref == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
-            && !self.is_predicted
-            && chain_has_cross_species_assembly1_partner(policy.p3d_reader, cid, policy.tax_reader)
+    pub fn with_ranking_policy(self, cid: P3dChainId, policy: TemplateRankingPolicy<'_>) -> Self {
+        if policy.monomer_pref != MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
+            || self.is_predicted
         {
-            self.assembly_partner_species_class =
-                AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
+            return self;
         }
-        self
+        let p3d_view = policy.p3d_reader.index_view();
+        self.with_ranking_policy_in_view(cid, &p3d_view, policy)
     }
 
     /// Convenience sibling of [`Self::with_ranking_policy`] for call sites where the `.p3d` vault
@@ -1170,11 +1276,24 @@ impl<S: VaultStorage> VaultService<S> {
         )
     }
 
+    fn try_load_join_entry(
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        entry: P3dJoinEntry,
+        preserve_chimera: bool,
+        explicit_domain: Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
+    ) -> Option<ResolvedSequenceEnsemble3D> {
+        let resolved = p3d.load_chain(entry.chain_id).ok()?;
+        if preserve_chimera && !resolved.ref_segments.is_empty() {
+            return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
+        }
+        Self::try_slice_join_entry_chain(entry, resolved, explicit_domain)
+    }
+
     fn rank_and_load_join_entries(
         &self,
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         ctx: JoinResolutionCtx<'_>,
-        mut run_entries: Vec<P3dJoinEntry>,
+        run_entries: &[P3dJoinEntry],
     ) -> Option<ResolvedSequenceEnsemble3D> {
         if run_entries.is_empty() {
             return None;
@@ -1197,34 +1316,50 @@ impl<S: VaultStorage> VaultService<S> {
                     )
                 })
         });
-        if run_entries.len() > 1 {
-            let p3d_view = p3d.index_view();
-            run_entries.sort_by_key(|&e| {
-                let covers_pairs = join_entry_covers_contact_pairs(
-                    &p3d_view,
-                    e,
-                    explicit_dom_s0,
-                    ref_target,
-                    ctx.contact_pairs,
-                );
-                (
-                    u8::from(!covers_pairs),
-                    TemplateRankKey::from_p3d_join_entry_with_target(
-                        e, &p3d_view, target_len, ref_target,
-                    ),
-                )
-            });
+        if run_entries.len() == 1 {
+            return Self::try_load_join_entry(
+                p3d,
+                run_entries[0],
+                preserve_chimera,
+                ctx.explicit_domain,
+            );
         }
-        for entry in run_entries {
-            let Ok(resolved) = p3d.load_chain(entry.chain_id) else {
-                continue;
-            };
-            if preserve_chimera && !resolved.ref_segments.is_empty() {
-                return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
-            }
-            if let Some(ens) =
-                Self::try_slice_join_entry_chain(entry, resolved, ctx.explicit_domain)
-            {
+        let p3d_view = p3d.index_view();
+        let rank_ctx = JoinEntryRankCtx {
+            p3d_view: &p3d_view,
+            explicit_dom_s0,
+            target_len,
+            ref_target,
+            contact_pairs: ctx.contact_pairs,
+        };
+        let best_idx = rank_ctx.select_best_index(run_entries);
+        if let Some(ens) = Self::try_load_join_entry(
+            p3d,
+            run_entries[best_idx],
+            preserve_chimera,
+            ctx.explicit_domain,
+        ) {
+            return Some(ens);
+        }
+        // Rare fallback when the winning entry fails `load_chain` or canonical slicing:
+        // compute full keys once per remaining entry ($O(N)$) and sort stably.
+        let mut remaining: Vec<(u8, TemplateRankKey, usize)> = run_entries
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| idx != best_idx)
+            .map(|(idx, &entry)| {
+                let (not_covers, key) = rank_ctx.full_rank_key(entry);
+                (not_covers, key, idx)
+            })
+            .collect();
+        remaining.sort_by_key(|&(not_covers, key, _)| (not_covers, key));
+        for (_, _, idx) in remaining {
+            if let Some(ens) = Self::try_load_join_entry(
+                p3d,
+                run_entries[idx],
+                preserve_chimera,
+                ctx.explicit_domain,
+            ) {
                 return Some(ens);
             }
         }
@@ -1256,7 +1391,7 @@ impl<S: VaultStorage> VaultService<S> {
             if let Some(join_idx) = self.p3d_join_bitmaps() {
                 let mut run_entries = Vec::new();
                 join_idx.collect_entries_for_seq(seq_id, &mut run_entries);
-                if let Some(ens) = self.rank_and_load_join_entries(p3d, ctx, run_entries) {
+                if let Some(ens) = self.rank_and_load_join_entries(p3d, ctx, &run_entries) {
                     return Ok(ens);
                 }
             }
@@ -1287,7 +1422,7 @@ impl<S: VaultStorage> VaultService<S> {
                 &mut run_entries,
                 &mut scratch_chain,
             );
-            if let Some(ens) = self.rank_and_load_join_entries(p3d, ctx, run_entries) {
+            if let Some(ens) = self.rank_and_load_join_entries(p3d, ctx, &run_entries) {
                 return Ok(ens);
             }
         }
@@ -1316,6 +1451,128 @@ struct JoinResolutionCtx<'a> {
     contact_pairs: &'a [ResidueContactQuery],
     policy: ChimericResolutionPolicy,
     explicit_domain: Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
+}
+
+/// Exact 7-field lexicographic prefix strictly preceding `not_physiological_organic_holo` in
+/// `(u8::from(!covers_pairs), TemplateRankKey)` (`INV-L6-RESOLVE-RANK-4`).
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct JoinEntryPreCofactorPrefix {
+    not_covers_pairs: u8,
+    identity_tier: TemplateIdentityTier,
+    coverage_tier: TemplateCoverageTier,
+    is_predicted: bool,
+    target_completeness_tier: TargetCompletenessTier,
+    bidirectional_complete_tier: BidirectionalCompleteTier,
+    accuracy_tier: StructuralAccuracyTier,
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct JoinEntryRankCtx<'a> {
+    pub(super) p3d_view: &'a P3dPinnedIndexView<'a>,
+    pub(super) explicit_dom_s0: u16,
+    pub(super) target_len: Option<u16>,
+    pub(super) ref_target: Option<RefSegmentTarget<'a>>,
+    pub(super) contact_pairs: &'a [ResidueContactQuery],
+}
+
+impl JoinEntryRankCtx<'_> {
+    #[inline]
+    fn entry_coverage_and_prefix(
+        self,
+        entry: P3dJoinEntry,
+    ) -> (JoinEntryPreCofactorPrefix, u8, u8, u8) {
+        let covers_pairs = join_entry_covers_contact_pairs(
+            self.p3d_view,
+            entry,
+            self.explicit_dom_s0,
+            self.ref_target,
+            self.contact_pairs,
+        );
+        let pct_id_1d = if entry.flags.is_near_exact_mutant() {
+            95
+        } else {
+            100
+        };
+        let eff_len = match self.ref_target {
+            Some(t) if !self.p3d_view.chain_ref_segments(entry.chain_id).is_empty() => {
+                self.p3d_view.effective_target_atom_len(entry.chain_id, t)
+            }
+            _ => entry.chain_atom_len,
+        };
+        let cov_pct = match self.target_len {
+            Some(tl) => ratio_pct_u8(u32::from(eff_len), u32::from(tl)),
+            None => 100,
+        };
+        let chain_span_len = self
+            .p3d_view
+            .chain_entry(entry.chain_id)
+            .map_or(u32::from(entry.chain_atom_len), |c| u32::from(c.span_len));
+        let cov_target_pct = ratio_pct_u8(u32::from(eff_len), chain_span_len);
+        let c_idx = entry.chain_id.get() as usize;
+        let soa = self.p3d_view.soa_3d();
+        let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
+        let is_exp = src.is_experimental();
+        let res_h = if is_exp {
+            soa.resolution_hundredths_at(c_idx)
+        } else {
+            0
+        };
+        let (accuracy_tier, _) =
+            StructuralAccuracyTier::from_experimental_and_hundredths(is_exp, res_h);
+        let clamped_cov = cov_pct.min(100);
+        let clamped_target = cov_target_pct.min(100);
+        let min_bidir = clamped_cov.min(clamped_target);
+        let prefix = JoinEntryPreCofactorPrefix {
+            not_covers_pairs: u8::from(!covers_pairs),
+            identity_tier: TemplateIdentityTier::from_pct_id(pct_id_1d),
+            coverage_tier: TemplateCoverageTier::from_pct(clamped_cov),
+            is_predicted: !is_exp,
+            target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
+            bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
+            accuracy_tier,
+        };
+        (prefix, pct_id_1d, clamped_cov, clamped_target)
+    }
+
+    #[inline]
+    pub(super) fn full_rank_key(self, entry: P3dJoinEntry) -> (u8, TemplateRankKey) {
+        let (prefix, pct_id_1d, cov_pct, cov_target_pct) = self.entry_coverage_and_prefix(entry);
+        let key = TemplateRankKey::from_p3d_chain_in_view(
+            entry.chain_id,
+            self.p3d_view,
+            pct_id_1d,
+            cov_pct,
+            cov_target_pct,
+        );
+        (prefix.not_covers_pairs, key)
+    }
+
+    /// Selects the index of the lexicographically best `.p3djoin` entry in a single $O(N)$ pass,
+    /// bypassing per-chain cofactor classification whenever the pre-cofactor prefix is dominated
+    /// (`INV-L6-RESOLVE-RANK-4`).
+    pub(super) fn select_best_index(self, run_entries: &[P3dJoinEntry]) -> usize {
+        let mut best: Option<(JoinEntryPreCofactorPrefix, TemplateRankKey, usize)> = None;
+        for (idx, &entry) in run_entries.iter().enumerate() {
+            let (prefix, pct_id_1d, cov_pct, cov_target_pct) =
+                self.entry_coverage_and_prefix(entry);
+            if best.is_some_and(|(bp, _, _)| prefix > bp) {
+                continue;
+            }
+            let key = TemplateRankKey::from_p3d_chain_in_view(
+                entry.chain_id,
+                self.p3d_view,
+                pct_id_1d,
+                cov_pct,
+                cov_target_pct,
+            );
+            if best.is_none_or(|(bp, bk, _)| {
+                (prefix.not_covers_pairs, key) < (bp.not_covers_pairs, bk)
+            }) {
+                best = Some((prefix, key, idx));
+            }
+        }
+        best.map_or(0, |(_, _, idx)| idx)
+    }
 }
 
 impl<S: VaultStorage> VaultService<S> {

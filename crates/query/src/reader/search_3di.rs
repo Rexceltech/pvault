@@ -35,7 +35,7 @@ use pvault_storage::syncmer_index::{
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const SHORTLIST_CAP: usize = 2_000;
 const STAGE3_RERANK_MIN_POOL: usize = 128;
@@ -1807,6 +1807,154 @@ impl<S: VaultStorage> StructureVaultProjectedSearchExt for StructureVaultReader<
     }
 }
 
+/// Equivalence grouping mode for lossless deduplication of direct template candidates prior to
+/// `align_joint_1d_3di_into_scratch` (`INV-L6-3DI-DEDUP-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum DirectDedupMode {
+    /// `!has_real_3di && !target_aa.is_empty()` (`w_1d = 2, w_3di = 0`): DP and
+    /// `finalize_joint_alignment` depend strictly on `(span_len, target_3di_len, target_aa)`.
+    SequenceOnly1D = 0,
+    /// `has_real_3di` (`w_1d = 1, w_3di = 2`) or empty `target_aa` (`w_1d = 0, w_3di = 2`):
+    /// DP and `finalize_joint_alignment` depend on exact `(span_len, target_aa, target_3di)`.
+    Joint1DAnd3Di = 1,
+}
+
+struct DirectCandidateGroup {
+    mode: DirectDedupMode,
+    span_len: u16,
+    target_aa: Vec<Residue>,
+    target_3di: Vec<State3Di>,
+    w_1d: i32,
+    w_3di: i32,
+    members: Vec<(usize, P3dChainId)>,
+}
+
+#[inline]
+fn fnv1a_direct_candidate_key(
+    target_aa: &[Residue],
+    target_3di: &[State3Di],
+    mode: DirectDedupMode,
+) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    for &r in target_aa {
+        h ^= u64::from(r.as_u8());
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h ^= u64::from(mode as u8);
+    h = h.wrapping_mul(FNV_PRIME);
+    if mode == DirectDedupMode::Joint1DAnd3Di {
+        for &s in target_3di {
+            h ^= u64::from(s as u8);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    } else {
+        h ^= u64::try_from(target_3di.len()).unwrap_or(u64::MAX);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+/// Unpacks candidate 3Di + optional 1D residues using hoisted views (`INV-L6-3DI-DEDUP-3`),
+/// preserving bit-for-bit parity with `p3d.unpack_chain_3di` + `p3d.unpack_chain_residues`.
+fn unpack_direct_candidate_from_views(
+    view: &P3dPinnedIndexView<'_>,
+    packed_table: Option<&pvault_storage::p3d::P3dPackedResidueTable<'_>>,
+    cid: P3dChainId,
+    scratch_3di: &mut Vec<State3Di>,
+    scratch_aa: &mut Vec<Residue>,
+) -> Option<u16> {
+    let entry = view.chains().get(cid.get() as usize)?;
+    let (s3di_slice, s3di_len) = view.chain_3di_packed(cid).ok()?;
+    if s3di_len == 0 || !unpack_3di_5bit_into(s3di_slice, s3di_len, scratch_3di) {
+        return None;
+    }
+    if scratch_3di.iter().all(|&s| s == State3Di::Unknown) {
+        return None;
+    }
+    scratch_aa.clear();
+    if let Some(table) = packed_table
+        && let Ok((aa_slice, aa_len)) = table.chain_residues_packed(cid)
+        && aa_len > 0
+        && !unpack_residues_5bit_into(aa_slice, usize::from(aa_len), scratch_aa)
+    {
+        scratch_aa.clear();
+    }
+    Some(entry.span_len)
+}
+
+fn group_direct_candidates<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
+    view: &P3dPinnedIndexView<'_>,
+    has_real_3di: bool,
+    candidate_cids: &[P3dChainId],
+) -> Vec<DirectCandidateGroup> {
+    let packed_table = p3d.packed_residue_table();
+    let mut groups: Vec<DirectCandidateGroup> = Vec::with_capacity(candidate_cids.len().min(64));
+    let mut buckets: HashMap<(DirectDedupMode, u16, u64), Vec<usize>> =
+        HashMap::with_capacity(candidate_cids.len().min(64));
+    let mut scratch_3di: Vec<State3Di> = Vec::new();
+    let mut scratch_aa: Vec<Residue> = Vec::new();
+
+    for (input_pos, &cid) in candidate_cids.iter().enumerate() {
+        let Some(span_len) = unpack_direct_candidate_from_views(
+            view,
+            packed_table.as_ref(),
+            cid,
+            &mut scratch_3di,
+            &mut scratch_aa,
+        ) else {
+            continue;
+        };
+        let (w_1d, w_3di, mode) = match (!scratch_aa.is_empty(), has_real_3di) {
+            (true, true) => (1i32, 2i32, DirectDedupMode::Joint1DAnd3Di),
+            (true, false) => (2i32, 0i32, DirectDedupMode::SequenceOnly1D),
+            (false, _) => (0i32, 2i32, DirectDedupMode::Joint1DAnd3Di),
+        };
+        let hash = fnv1a_direct_candidate_key(&scratch_aa, &scratch_3di, mode);
+        let bucket = buckets.entry((mode, span_len, hash)).or_default();
+        if let Some(&g_idx) = bucket.iter().find(|&&g_idx| {
+            let g = &groups[g_idx];
+            g.mode == mode
+                && g.span_len == span_len
+                && g.target_3di.len() == scratch_3di.len()
+                && g.target_aa.as_slice() == scratch_aa.as_slice()
+                && (mode == DirectDedupMode::SequenceOnly1D
+                    || g.target_3di.as_slice() == scratch_3di.as_slice())
+        }) {
+            groups[g_idx].members.push((input_pos, cid));
+        } else {
+            let g_idx = groups.len();
+            bucket.push(g_idx);
+            groups.push(DirectCandidateGroup {
+                mode,
+                span_len,
+                target_aa: scratch_aa.clone(),
+                target_3di: scratch_3di.clone(),
+                w_1d,
+                w_3di,
+                members: vec![(input_pos, cid)],
+            });
+        }
+    }
+    groups
+}
+
+struct SurvivingDirectGroup {
+    members: Vec<(usize, P3dChainId)>,
+    aln: Joint3DiAlignment,
+    ka: pvault_core::search::KarlinAltschulStats,
+}
+
+struct PositionedDirectHit {
+    input_pos: usize,
+    cid: P3dChainId,
+    aln: Joint3DiAlignment,
+    ka: pvault_core::search::KarlinAltschulStats,
+}
+
 fn align_and_prefilter_direct_candidates<S: VaultStorage>(
     p3d: &StructureVaultReader<S>,
     view: &P3dPinnedIndexView<'_>,
@@ -1818,7 +1966,6 @@ fn align_and_prefilter_direct_candidates<S: VaultStorage>(
     Joint3DiAlignment,
     pvault_core::search::KarlinAltschulStats,
 )> {
-    let chains = view.chains();
     let db_num_seqs = view.header().num_chains.max(1);
     let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
     let has_real_3di = query_3di.is_some_and(|s| s.len() == query_residues.len());
@@ -1832,37 +1979,27 @@ fn align_and_prefilter_direct_candidates<S: VaultStorage>(
         &fallback_3di
     };
 
-    candidate_cids
-        .par_iter()
-        .filter_map(|&cid| {
-            let entry = chains.get(cid.get() as usize)?;
-            let target_3di = p3d.unpack_chain_3di(cid).ok()?;
-            if target_3di.is_empty() {
-                return None;
-            }
-            let target_aa = p3d.unpack_chain_residues(cid).unwrap_or_default();
-            let (w_1d, w_3di) = match (!target_aa.is_empty(), has_real_3di) {
-                (true, true) => (1i32, 2i32),
-                (true, false) => (2i32, 0i32),
-                (false, _) => (0i32, 2i32),
-            };
+    let groups = group_direct_candidates(p3d, view, has_real_3di, candidate_cids);
+    let surviving_groups: Vec<SurvivingDirectGroup> = groups
+        .into_par_iter()
+        .filter_map(|group| {
             let aln = with_tls_aligner_scratch(|scratch| {
                 align_joint_1d_3di_into_scratch(
                     query_residues,
                     active_query_3di,
-                    &target_aa,
-                    &target_3di,
-                    w_1d,
-                    w_3di,
+                    &group.target_aa,
+                    &group.target_3di,
+                    group.w_1d,
+                    group.w_3di,
                     scratch,
                 )
             });
             let lca = aln.alignment.as_ref()?;
-            let ka_params = KarlinAltschulParams::for_joint_weights(w_1d, w_3di);
+            let ka_params = KarlinAltschulParams::for_joint_weights(group.w_1d, group.w_3di);
             let ka = compute_local_pairwise_karlin_altschul_stats(
                 aln.score,
                 query_len_u16,
-                entry.span_len,
+                group.span_len,
                 db_num_seqs,
                 ka_params,
             );
@@ -1871,13 +2008,43 @@ fn align_and_prefilter_direct_candidates<S: VaultStorage>(
                     < min_direct_candidate_bit_score(
                         lca.aln_len.get(),
                         aln.cov_query,
-                        entry.span_len,
+                        group.span_len,
                     )
             {
                 return None;
             }
-            Some((cid, aln, ka))
+            Some(SurvivingDirectGroup {
+                members: group.members,
+                aln,
+                ka,
+            })
         })
+        .collect();
+
+    let total_hits: usize = surviving_groups.iter().map(|g| g.members.len()).sum();
+    let mut positioned: Vec<PositionedDirectHit> = Vec::with_capacity(total_hits);
+    for group in surviving_groups {
+        if let Some((&(last_pos, last_cid), prefix)) = group.members.split_last() {
+            for &(input_pos, cid) in prefix {
+                positioned.push(PositionedDirectHit {
+                    input_pos,
+                    cid,
+                    aln: group.aln.clone(),
+                    ka: group.ka,
+                });
+            }
+            positioned.push(PositionedDirectHit {
+                input_pos: last_pos,
+                cid: last_cid,
+                aln: group.aln,
+                ka: group.ka,
+            });
+        }
+    }
+    positioned.sort_unstable_by_key(|h| h.input_pos);
+    positioned
+        .into_iter()
+        .map(|h| (h.cid, h.aln, h.ka))
         .collect()
 }
 
@@ -2201,5 +2368,105 @@ mod tests {
                 expected.bit_score
             );
         }
+    }
+
+    #[test]
+    fn direct_candidate_dedup_preserves_exact_order_and_mode_parity() -> anyhow::Result<()> {
+        let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let seq_res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+        let n = seq_res.len();
+        let helix_angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); n];
+        let strand_angles = vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); n];
+        let helix_atoms = synthesize_ideal_backbone(&seq_res, &helix_angles);
+        let strand_atoms = synthesize_ideal_backbone(&seq_res, &strand_angles);
+        let helix_frame = AnchoredTorsionFrame::from_cartesian(&seq_res, &helix_atoms, None)?;
+        let strand_frame = AnchoredTorsionFrame::from_cartesian(&seq_res, &strand_atoms, None)?;
+        let helix_3di = extract_3di_sequence(&helix_atoms);
+        let mut perturbed_3di = helix_3di.clone();
+        for s in perturbed_3di.iter_mut().step_by(5) {
+            *s = if *s == State3Di::S0 {
+                State3Di::S10
+            } else {
+                State3Di::S0
+            };
+        }
+        assert_ne!(
+            helix_3di, perturbed_3di,
+            "fixture requires distinct 3Di states for identical AA sequences"
+        );
+        let all_unknown_3di = vec![State3Di::Unknown; n];
+
+        let dir = tempfile::tempdir()?;
+        let p3d_path = dir.path().join("dedup_direct.p3d");
+        let mut writer = StructureVaultWriter::new();
+        writer.add_chain(make_stage3_test_chain(
+            "1DUP_A",
+            "1DUP_A",
+            seq_res.clone(),
+            helix_3di.clone(),
+            helix_frame.clone(),
+        )?)?;
+        writer.add_chain(make_stage3_test_chain(
+            "1DUP_B",
+            "1DUP_B",
+            seq_res.clone(),
+            perturbed_3di,
+            strand_frame,
+        )?)?;
+        writer.add_chain(make_stage3_test_chain(
+            "1DUP_C",
+            "1DUP_C",
+            seq_res.clone(),
+            helix_3di.clone(),
+            helix_frame.clone(),
+        )?)?;
+        writer.add_chain(make_stage3_test_chain(
+            "1UNK_A",
+            "1UNK_A",
+            seq_res.clone(),
+            all_unknown_3di,
+            helix_frame,
+        )?)?;
+        writer.finish(&p3d_path)?;
+
+        let p3d = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path)?)?;
+        let view = p3d.index_view();
+        let c0 = P3dChainId::new(0).ok_or_else(|| anyhow::anyhow!("cid 0"))?;
+        let c1 = P3dChainId::new(1).ok_or_else(|| anyhow::anyhow!("cid 1"))?;
+        let c2 = P3dChainId::new(2).ok_or_else(|| anyhow::anyhow!("cid 2"))?;
+        let c3 = P3dChainId::new(3).ok_or_else(|| anyhow::anyhow!("cid 3"))?;
+        // Include duplicate cid and all-Unknown chain in arbitrary order.
+        let cids = [c2, c3, c1, c0, c2];
+
+        // Mode 1 (`query_3di == None`): c0, c1, c2 collapse into a single SequenceOnly1D group;
+        // c3 (all-Unknown) is dropped; output preserves exact input order `[c2, c1, c0, c2]`.
+        let groups_1d = group_direct_candidates(&p3d, &view, false, &cids);
+        assert_eq!(groups_1d.len(), 1);
+        let hits_1d = align_and_prefilter_direct_candidates(&p3d, &view, &seq_res, None, &cids);
+        let hit_cids_1d: Vec<P3dChainId> = hits_1d.iter().map(|(cid, _, _)| *cid).collect();
+        assert_eq!(hit_cids_1d, vec![c2, c1, c0, c2]);
+        for (_, aln, ka) in &hits_1d[1..] {
+            assert_eq!(aln.score, hits_1d[0].1.score);
+            assert_eq!(aln.pct_id_1d, hits_1d[0].1.pct_id_1d);
+            assert_eq!(aln.pct_id_3di, hits_1d[0].1.pct_id_3di);
+            assert_eq!(ka.bit_score.to_bits(), hits_1d[0].2.bit_score.to_bits());
+        }
+
+        // Mode 2 (`query_3di == Some(helix_3di)`): c0 & c2 merge, while c1 (strand 3Di) stays separate!
+        let groups_joint = group_direct_candidates(&p3d, &view, true, &cids);
+        assert_eq!(groups_joint.len(), 2);
+        let hits_joint =
+            align_and_prefilter_direct_candidates(&p3d, &view, &seq_res, Some(&helix_3di), &cids);
+        let hit_cids_joint: Vec<P3dChainId> = hits_joint.iter().map(|(cid, _, _)| *cid).collect();
+        assert_eq!(hit_cids_joint, vec![c2, c1, c0, c2]);
+        assert_eq!(hits_joint[0].1.score, hits_joint[2].1.score);
+        assert_eq!(hits_joint[0].1.score, hits_joint[3].1.score);
+        assert!(
+            hits_joint[0].1.score > hits_joint[1].1.score,
+            "helix-vs-helix joint 1D+3Di score ({}) must exceed helix-vs-strand ({})",
+            hits_joint[0].1.score,
+            hits_joint[1].1.score
+        );
+        Ok(())
     }
 }
