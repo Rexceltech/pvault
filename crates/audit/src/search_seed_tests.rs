@@ -1,0 +1,327 @@
+use super::*;
+use crate::tests::fixtures::parse_res as parse_res_test;
+use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+use pvault_3d::state3di::extract_3di_sequence;
+use pvault_core::types::{
+    CanonicalSpan0, ExperimentalResolution, StructureSource, TaxId, TopologyMode,
+};
+use pvault_query::reader::VaultReader;
+use pvault_query::service::VaultService;
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::p3d::{
+    LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+};
+use pvault_storage::writer::VaultWriter;
+use pvault_test_utils::parse_stockholm_stream;
+use std::io::Cursor;
+use std::sync::Arc;
+
+#[test]
+fn stage1c_seqhash_p3djoin_bridge_verifies_bytes_and_enforces_tenant_mask() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let target_seq = concat!(
+        "SHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILNNGHAFNVEFDDSQDKAVLK",
+        "GGPLDGTYRLIQFHFHWGSLDGQGSEHTVDKKKYAAELHLVHWNTKYGDFGKAVQQPDGLAVLGIFLKVGSAKPGLQKV"
+    );
+    let centroid_seq = concat!(
+        "AHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILNNGHAFNVEFDDSQDKAVLK",
+        "GGPLDGTYRLIQFHFHWGSLDGQGSEHTVDKKKYAAELHLVHWNTKYGDFGKAVQQPDGLAVLGIFLKVGSAKPGLQKA"
+    );
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID STAGE1C_FAM\nCENT_01 {centroid_seq}\nEXACT_M {target_seq}\n//\n"
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("parse sto");
+    let vault_path = tmp.path().join("s1c.pvault");
+    writer.finish(&vault_path).expect("finish pv");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("open reader"),
+    );
+    let residues: Vec<Residue> = target_seq.bytes().filter_map(Residue::from_ascii).collect();
+    let pi = std::f32::consts::PI;
+    let angles = vec![(-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi); residues.len()];
+    let atoms = synthesize_ideal_backbone(&residues, &angles);
+    let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
+    let len_u16 = u16::try_from(residues.len()).expect("len u16");
+    let p3d_path = tmp.path().join("s1c.p3d");
+    let mut p3d_w = StructureVaultWriter::new();
+    p3d_w
+        .add_chain(P3dChainInput {
+            accession: "2FOU_A".to_owned(),
+            secondary_accession: Some("EXACT_M".to_owned()),
+            description: "Stage 1c test".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: residues.clone(),
+            span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
+            resolution: ExperimentalResolution::from_angstroms(1.8),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 20,
+            col1_worst_quality_q: 20,
+            states_3di: extract_3di_sequence(&atoms),
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add p3d");
+    p3d_w.finish(&p3d_path).expect("finish p3d");
+    let p3d = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
+            .expect("open p3d"),
+    );
+    let svc = VaultService::new(reader).with_structure_vault(p3d);
+    svc.prewarm_p3d_join_index();
+
+    let expected_sid = svc
+        .reader()
+        .metadata()
+        .lookup_accession("EXACT_M")
+        .expect("exact sid");
+    let expected_cid = svc
+        .reader()
+        .index_view()
+        .cluster_id_for_seq(expected_sid)
+        .expect("exact cid");
+    let variants = vec![(ExactMemberMatchFrame::FullLengthVerbatim, residues.clone())];
+
+    // 1. Unfiltered Stage 1c resolves `EXACT_M` directly via SeqHash64 + .p3djoin + byte verify.
+    let found = AuditSvc(&svc).probe_exact_member_stage1c_p3d_bridge(&variants, None);
+    assert_eq!(
+        found,
+        Some((
+            expected_cid,
+            ExactMemberAnchor {
+                seq_id: expected_sid,
+                match_frame: ExactMemberMatchFrame::FullLengthVerbatim,
+                scope: ExactAnchorClusterScope::InPrimaryCluster,
+            },
+        ))
+    );
+
+    // 2. Tenant mask excluding `expected_sid` MUST reject the Stage 1c match.
+    let mut excl_bm = RoaringBitmap::new();
+    let cent_sid = svc
+        .reader()
+        .metadata()
+        .lookup_accession("CENT_01")
+        .expect("cent sid");
+    excl_bm.insert(cent_sid.get());
+    assert!(
+        AuditSvc(&svc)
+            .probe_exact_member_stage1c_p3d_bridge(&variants, Some(&excl_bm))
+            .is_none(),
+        "Stage 1c must strictly honor candidate_seqs tenant isolation"
+    );
+
+    // 3. Single-residue mismatch fails byte-exact verification.
+    let mut mutated = residues;
+    mutated[10] = Residue::W;
+    let mut_variants = vec![(ExactMemberMatchFrame::FullLengthVerbatim, mutated)];
+    assert!(
+        AuditSvc(&svc)
+            .probe_exact_member_stage1c_p3d_bridge(&mut_variants, None)
+            .is_none()
+    );
+}
+
+fn make_synthetic_hit(
+    cluster_id: u32,
+    ops: Vec<DeltaOp>,
+    bit_score: f32,
+    e_value: f64,
+    pct_id_aligned: u8,
+    centroid_len: u16,
+) -> pvault_query::reader::TransitiveClusterHit {
+    pvault_query::reader::TransitiveClusterHit {
+        cluster_id: ClusterId::new(cluster_id).expect("cid"),
+        centroid_seq_id: SeqId::new(1).expect("sid"),
+        centroid_len,
+        member_count: 10,
+        alignment_score: 100,
+        bit_score,
+        e_value,
+        aln_len: u32::from(centroid_len),
+        matches_1d: centroid_len / 3,
+        mismatches_1d: centroid_len / 2,
+        gap_opens: 0,
+        cigar: String::new(),
+        cov_query: 80,
+        cov_target: 80,
+        pct_id_aligned,
+        pct_id_to_query: pct_id_aligned,
+        core_pct_id: pct_id_aligned,
+        query_span: ConstructSpan1::from_raw_1based(1, centroid_len.max(1)).expect("span"),
+        centroid_span: pvault_core::types::CentroidColSpan1::from_raw_1based(
+            1,
+            centroid_len.max(1),
+        )
+        .expect("cspan"),
+        query_to_centroid: pvault_core::types::SequenceDelta { start_pos: 0, ops },
+    }
+}
+
+#[test]
+fn cbs_half_bit_mu_bg_exact_and_db_evalue_target_length_invariant() {
+    assert!(
+        (BLOSUM62_BG_PAIR_MU - (-0.9957)).abs() < 0.01,
+        "BLOSUM62 half-bit background expectation must be ~ -0.9957, got {BLOSUM62_BG_PAIR_MU}"
+    );
+    let e_short = compute_cbs_database_e_value(32.0, 120, 60, 50_000_000, 150_000);
+    let e_long = compute_cbs_database_e_value(32.0, 120, 1_500, 50_000_000, 150_000);
+    assert!(
+        (e_short - e_long).abs() <= 1.0e-12 * e_short.max(1.0),
+        "Database-wide CBS E-value must be invariant to target_len: short={e_short} long={e_long}"
+    );
+}
+
+#[test]
+fn cbs_indel_invariance_and_score_monotonicity() {
+    use core::num::NonZeroU16;
+    use pvault_core::types::SubRank;
+
+    let de_novo_helix = parse_res_test(&"ELEAKLAEKEAKLAEKEAKL".repeat(4));
+    let unrelated_cc = parse_res_test(&"EAELKAAKELEKAAKELEKA".repeat(4));
+    let mut comp_bias = Vec::new();
+    compute_local_composition_bias(&de_novo_helix, &mut comp_bias);
+
+    let sub_ops = vec![DeltaOp::Substitute {
+        ranks: vec![SubRank::from_u8(1).expect("rank"); 80],
+    }];
+    let hit_no_gap = make_synthetic_hit(1, sub_ops, 33.0, 1.0e-4, 25, 80);
+    let eval_no_gap = evaluate_alignment_cbs(
+        &de_novo_helix,
+        &comp_bias,
+        &unrelated_cc,
+        &hit_no_gap,
+        80,
+        (50_000_000, 150_000),
+    )
+    .expect("cbs eval");
+    assert_eq!(eval_no_gap.aligned_sub_cols, 80);
+    assert!(eval_no_gap.query_entropy_bits < 2.2);
+    assert!(eval_no_gap.query_top4_frac > 0.99);
+    assert!(
+        classify_cbs_rejection(&eval_no_gap).is_some(),
+        "Composition-inflated de novo helical hit must be rejected: {eval_no_gap:?}"
+    );
+
+    let mut gapped_q = Vec::new();
+    gapped_q.extend_from_slice(&de_novo_helix[..40]);
+    gapped_q.extend_from_slice(&parse_res_test("WWWWWW"));
+    gapped_q.extend_from_slice(&de_novo_helix[40..]);
+    let mut gapped_t = Vec::new();
+    gapped_t.extend_from_slice(&unrelated_cc[..40]);
+    gapped_t.extend_from_slice(&parse_res_test("CCCCCC"));
+    gapped_t.extend_from_slice(&unrelated_cc[40..]);
+    let mut gapped_bias = Vec::new();
+    gapped_bias.extend_from_slice(&comp_bias[..40]);
+    gapped_bias.extend_from_slice(&[-6i8; 6]);
+    gapped_bias.extend_from_slice(&comp_bias[40..]);
+    let gapped_ops = vec![
+        DeltaOp::Substitute {
+            ranks: vec![SubRank::from_u8(1).expect("rank"); 40],
+        },
+        DeltaOp::Delete {
+            len: NonZeroU16::new(6).expect("6"),
+        },
+        DeltaOp::Insert {
+            residues: parse_res_test("CCCCCC"),
+        },
+        DeltaOp::Substitute {
+            ranks: vec![SubRank::from_u8(1).expect("rank"); 40],
+        },
+    ];
+    let hit_gapped = make_synthetic_hit(1, gapped_ops, 33.0, 1.0e-4, 25, 86);
+    let eval_gapped = evaluate_alignment_cbs(
+        &gapped_q,
+        &gapped_bias,
+        &gapped_t,
+        &hit_gapped,
+        80,
+        (50_000_000, 150_000),
+    )
+    .expect("gapped cbs eval");
+    assert_eq!(eval_gapped.aligned_sub_cols, eval_no_gap.aligned_sub_cols);
+    assert!(
+        (eval_gapped.mu_comp - eval_no_gap.mu_comp).abs() < 1e-12
+            && (eval_gapped.local_bias_deducted_mean - eval_no_gap.local_bias_deducted_mean).abs()
+                < 1e-12
+            && (eval_gapped.cbs_bit_score - eval_no_gap.cbs_bit_score).abs() < 1e-12,
+        "Indel insertion must leave CBS aligned-column quantities invariant"
+    );
+
+    let hit_higher = make_synthetic_hit(
+        1,
+        vec![DeltaOp::Substitute {
+            ranks: vec![SubRank::from_u8(1).expect("rank"); 80],
+        }],
+        45.0,
+        1.0e-8,
+        25,
+        80,
+    );
+    let eval_higher = evaluate_alignment_cbs(
+        &de_novo_helix,
+        &comp_bias,
+        &unrelated_cc,
+        &hit_higher,
+        80,
+        (50_000_000, 150_000),
+    )
+    .expect("higher eval");
+    assert!(eval_higher.cbs_bit_score > eval_no_gap.cbs_bit_score);
+    assert!(eval_higher.cbs_e_value < eval_no_gap.cbs_e_value);
+}
+
+#[test]
+fn cbs_admits_natural_coiled_coil_without_double_penalization() {
+    use core::num::NonZeroU16;
+
+    let nat_cc = parse_res_test(concat!(
+        "MDAIKKKMQMLKLDKENALDRAEQAEADKKAAEDRSKQLEDELVSLQKKLKGTEDELDKYSEALKDAQEKLELAEKKATD",
+        "AEADVASLNRRIQLVEEELDRAQERLATALQKLEEAEKAADESERGMKVIESRAQKDEEKMEIQEIQLKEAKHIAEDADR"
+    ));
+    let mut nat_bias = Vec::new();
+    compute_local_composition_bias(&nat_cc, &mut nat_bias);
+    let nat_hit = make_synthetic_hit(
+        2,
+        vec![DeltaOp::Match {
+            len: NonZeroU16::new(u16::try_from(nat_cc.len()).expect("len")).expect("nz"),
+        }],
+        180.0,
+        1.0e-45,
+        65,
+        u16::try_from(nat_cc.len()).expect("len"),
+    );
+    let nat_eval = evaluate_alignment_cbs(
+        &nat_cc,
+        &nat_bias,
+        &nat_cc,
+        &nat_hit,
+        u16::try_from(nat_cc.len()).expect("len"),
+        (50_000_000, 150_000),
+    )
+    .expect("nat eval");
+    assert!(
+        classify_cbs_rejection(&nat_eval).is_none(),
+        "Natural coiled-coil homolog must remain admitted: {nat_eval:?}"
+    );
+}
+
+#[test]
+fn build_exact_probe_variants_keeps_verbatim_first_and_tags_leader_stripped_shifted() {
+    let cargo = "SHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILNNGHAFNVEFDDSQDKAVLK";
+    let gp67_cargo = format!("MLLVNQSHQGFNKEHTSKMVSAIVLYVLLAAAAHSAFA{cargo}");
+    let res = parse_res_test(&gp67_cargo);
+    let variants = AuditSvc::<LocalMmapStorage>::build_exact_probe_variants(&res, false);
+    assert_eq!(variants[0].0, ExactMemberMatchFrame::FullLengthVerbatim);
+    assert_eq!(variants[0].1, res);
+    let expected_cargo = parse_res_test(cargo);
+    assert!(
+        variants.iter().any(|(frame, seq)| {
+            *frame == ExactMemberMatchFrame::NTermCassetteShifted && *seq == expected_cargo
+        }),
+        "Leader-stripped cargo probe must be tagged strictly as NTermCassetteShifted"
+    );
+}
