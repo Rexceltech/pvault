@@ -64,6 +64,7 @@ pub(crate) use self::domain_cover::{
 pub(crate) use self::frames::ExpressedPolypeptide;
 #[cfg(test)]
 pub(crate) use self::frames::MatureCargoView;
+pub(crate) use self::motifs::is_in_ig_constant_or_tail;
 pub(super) use self::motifs::{ClassifiedNglycSite, NglycSiteRole, StructuredLiabilityMotif};
 #[cfg(test)]
 pub(super) use self::motifs::{
@@ -89,12 +90,12 @@ pub(crate) use self::outcomes::{
     Structural3dRegime, SurfaceCysEval, SurfaceCysEvalContext, SurfaceEvalBounds,
     TradeoffStabilitySignal, UnmodeledSecretedCysGuard, VaultDepthClass,
     evaluate_hydrophobic_surface_3d_outcome, evaluate_protein_sol_audit_outcome,
-    is_cppcp_or_igg_hinge_cys, is_in_ig_constant_or_tail,
     requires_interchain_disulfide_verification,
 };
 pub(crate) use self::spine::AssemblyInterfaceMaskInput;
 #[cfg(test)]
 pub(crate) use self::spine::HeaderTemplatePin;
+pub(crate) use pvault_core::biophysics::immunoglobulin::is_cppcp_or_igg_hinge_cys;
 #[cfg(test)]
 pub(crate) use pvault_core::types::ReferenceAccessionTier;
 

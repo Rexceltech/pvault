@@ -3590,6 +3590,75 @@ pub(crate) fn is_o2_labile_fes_hint(raw: &str) -> bool {
         || lower.contains("rieske")
 }
 
+/// Returns `true` iff a single `'/'`-delimited prosthetic metal label token denotes a soft $d^{10}$
+/// `Zn`/`Cd`/`Cu` (including dinuclear `CUA`) or explicit mononuclear `Fe`-thiolate center
+/// (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`), intentionally excluding generic non-thiolate `"iron"`
+/// prose (e.g., `"non-heme iron"`, `"di-iron"`).
+fn token_is_soft_thiolate_metal(tok: &str, class: CofactorClass) -> bool {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(
+        canonical_cofactor_chemical_group(trimmed, class),
+        Some(CanonicalCofactorGroup::Zinc | CanonicalCofactorGroup::Copper)
+    ) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(lower.as_str(), "cd" | "cua" | "fe" | "fe2")
+        || lower.contains("cd2+")
+        || lower.contains("cadmium")
+        || lower.contains("fe2+")
+        || lower.contains("fe3+")
+        || lower.contains("fe(2+)")
+        || lower.contains("rubredoxin")
+}
+
+/// Exempts soft $d^{10}$ `Zn`/`Cd`/`Cu` and mononuclear `Fe`-thiolate cages from oxidizing
+/// `SHuffle`/`Origami` recommendations (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`).
+#[must_use]
+pub(super) fn has_soft_thiolate_metal_cage(
+    cofactors: &[crate::dto::CofactorAnnotationDto],
+    surf: &crate::dto::ChainSurfaceAuditDto,
+) -> bool {
+    if surf.metal_coordinated_cysteines_count >= 3 {
+        return true;
+    }
+    surf.metal_coordinated_cysteines_count >= 2
+        && cofactors.iter().any(|cf| {
+            cf.cofactor_class == CofactorClass::ProstheticMetalOrRedox
+                && cf
+                    .label
+                    .split('/')
+                    .any(|tok| token_is_soft_thiolate_metal(tok, cf.cofactor_class))
+        })
+}
+
+/// Returns `true` iff `cofactors` contains a flavin prosthetic cofactor (`FAD`, `FMN`, or
+/// `"flavin"`) via canonical chemical-group matching (`RW-7`).
+#[inline]
+#[must_use]
+pub(super) fn has_flavin_prosthetic_cofactor(
+    cofactors: &[crate::dto::CofactorAnnotationDto],
+) -> bool {
+    cofactors.iter().any(|cf| {
+        canonical_cofactor_chemical_group(&cf.label, cf.cofactor_class)
+            == Some(CanonicalCofactorGroup::Flavin)
+    })
+}
+
+/// Returns `true` iff `cofactors` contains a pyridine nucleotide cofactor (`NAD`, `NAP`, `NAI`,
+/// `NDP`, or `"NAD(P)"`) via canonical chemical-group matching (`RW-7`).
+#[inline]
+#[must_use]
+pub(super) fn has_nad_cofactor(cofactors: &[crate::dto::CofactorAnnotationDto]) -> bool {
+    cofactors.iter().any(|cf| {
+        canonical_cofactor_chemical_group(&cf.label, cf.cofactor_class)
+            == Some(CanonicalCofactorGroup::Nad)
+    })
+}
+
 #[cfg(test)]
 mod tier1_molybdopterin_tests {
     use super::*;
@@ -3837,5 +3906,92 @@ mod tier1_molybdopterin_tests {
             fma_linear.to_bits(),
             "FMA/non-FMA 2-ULP rounding must never falsely prune a 10.0 Å boundary neighbor"
         );
+    }
+
+    fn mk_cofactor(
+        label: &str,
+        cofactor_class: CofactorClass,
+    ) -> crate::dto::CofactorAnnotationDto {
+        crate::dto::CofactorAnnotationDto {
+            label: label.to_owned(),
+            cofactor_class,
+            provenance: crate::dto::CofactorProvenance::PdbHolo,
+            verified_3d: false,
+            binding_span: None,
+            chain_ids: Vec::new(),
+            bayesian_posterior: None,
+            pdb_holo_occupancy: None,
+            fe_s_ligation_support: crate::dto::FeSLigationSupport::default(),
+        }
+    }
+
+    #[test]
+    fn soft_thiolate_metal_cage_parity_and_negative_controls() {
+        let surf_2 = crate::tests::fixtures::make_surface_audit(0, 2);
+        let surf_1 = crate::tests::fixtures::make_surface_audit(0, 1);
+        let surf_3 = crate::tests::fixtures::make_surface_audit(0, 3);
+        assert!(has_soft_thiolate_metal_cage(&[], &surf_3));
+        assert!(!has_soft_thiolate_metal_cage(
+            &[mk_cofactor("ZN", CofactorClass::ProstheticMetalOrRedox)],
+            &surf_1
+        ));
+        for pos in [
+            "ZN",
+            "Zn(2+)",
+            "CD",
+            "CU",
+            "CUA",
+            "FE",
+            "Fe2+/Fe3+",
+            "Cu+/Cu2+",
+            "Zn2+/Cu2+",
+            "rubredoxin",
+        ] {
+            let c = [mk_cofactor(pos, CofactorClass::ProstheticMetalOrRedox)];
+            assert!(
+                has_soft_thiolate_metal_cage(&c, &surf_2),
+                "expected soft-thiolate metal match for {pos}"
+            );
+        }
+        // Non-ProstheticMetalOrRedox class must be rejected even for ZN.
+        let transient_zn = [mk_cofactor("ZN", CofactorClass::FoldingEssentialLigand)];
+        assert!(!has_soft_thiolate_metal_cage(&transient_zn, &surf_2));
+
+        // Non-thiolate metals and generic non-heme/di-iron must be rejected.
+        for neg in ["non-heme iron", "di-iron", "iron", "MG", "CA", "MN", "ATP"] {
+            let c = [mk_cofactor(neg, CofactorClass::ProstheticMetalOrRedox)];
+            assert!(
+                !has_soft_thiolate_metal_cage(&c, &surf_2),
+                "unexpected soft-thiolate match for {neg}"
+            );
+        }
+    }
+
+    #[test]
+    fn flavin_and_nad_cofactor_predicates_match_canonical_groups() {
+        assert!(has_flavin_prosthetic_cofactor(&[mk_cofactor(
+            "FAD",
+            CofactorClass::ProstheticMetalOrRedox
+        )]));
+        assert!(has_flavin_prosthetic_cofactor(&[mk_cofactor(
+            "FMN",
+            CofactorClass::ProstheticMetalOrRedox
+        )]));
+        assert!(!has_flavin_prosthetic_cofactor(&[mk_cofactor(
+            "NAD",
+            CofactorClass::FoldingEssentialLigand
+        )]));
+        assert!(has_nad_cofactor(&[mk_cofactor(
+            "NAD",
+            CofactorClass::FoldingEssentialLigand
+        )]));
+        assert!(has_nad_cofactor(&[mk_cofactor(
+            "NAD(P)",
+            CofactorClass::FoldingEssentialLigand
+        )]));
+        assert!(!has_nad_cofactor(&[mk_cofactor(
+            "FAD",
+            CofactorClass::ProstheticMetalOrRedox
+        )]));
     }
 }

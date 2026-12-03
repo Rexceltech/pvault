@@ -1575,6 +1575,57 @@ fn append_sea_autoproteolysis_if_eligible(
     }
 }
 
+/// Returns `true` iff `residues` at `[min(i,j)..=max(i,j)]` (`|i - j| == 5`) matches the canonical
+/// Class I pyridine nucleotide-disulfide oxidoreductase active-site hexapeptide
+/// `C-[VLI]-N-[VLI]-G-C` (PROSITE `PS00076`; Pai & Schulz 1983, *J. Biol. Chem.* 258:1752–1757;
+/// Argyrou & Blanchard 2004, *Prog. Nucleic Acid Res. Mol. Biol.* 78:89–142).
+#[inline]
+#[must_use]
+pub(super) fn matches_class1_oxidoreductase_cxxxxc_hexapeptide(
+    residues: &[Residue],
+    res_i_1based: u16,
+    res_j_1based: u16,
+) -> bool {
+    if res_i_1based.abs_diff(res_j_1based) != 5 {
+        return false;
+    }
+    let lo1 = res_i_1based.min(res_j_1based);
+    let Some(lo0) = usize::from(lo1).checked_sub(1) else {
+        return false;
+    };
+    let Some(win) = residues.get(lo0..=lo0 + 5) else {
+        return false;
+    };
+    win[0] == Residue::C
+        && matches!(win[1], Residue::V | Residue::L | Residue::I)
+        && win[2] == Residue::N
+        && matches!(win[3], Residue::V | Residue::L | Residue::I)
+        && win[4] == Residue::G
+        && win[5] == Residue::C
+}
+
+/// Maximum C-terminal overhang past a `PF07654` (`C1-set`) Pfam domain span that still encompasses
+/// canonical Ig CL/CH1 interchain disulfide cysteines (e.g., kappa `GEC214`, lambda `PTECS`, CH1
+/// `SCDKTHTC`).
+const IG_CONSTANT_CTERM_INTERCHAIN_TAIL_AA: u16 = 8;
+
+/// Returns `true` iff `pos_1based` falls within a `PF07654` (`C1-set`) Ig-constant domain span or
+/// its `<= 8 aa` C-terminal interchain disulfide tail (`RW-1`).
+#[inline]
+#[must_use]
+pub(crate) fn is_in_ig_constant_or_tail(
+    ig_constant_spans: &[ConstructSpan1],
+    pos_1based: pvault_core::types::ConstructPos1,
+) -> bool {
+    let p = pos_1based.get();
+    ig_constant_spans.iter().any(|sp| {
+        p >= sp.start_1based()
+            && p <= sp
+                .end_1based()
+                .saturating_add(IG_CONSTANT_CTERM_INTERCHAIN_TAIL_AA)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1804,5 +1855,41 @@ mod tests {
             part.nglyc_sites[0].loop_sidedness_tier,
             BayesianDecisionTier::AmbiguousAbstain
         );
+    }
+
+    #[test]
+    fn class1_oxidoreductase_cxxxxc_hexapeptide_and_ig_constant_tail_predicates() {
+        let gsr: Vec<Residue> = b"GGTCVNVGCVPK"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        // Order-invariant match at 1-based positions 4..=9 (`CVNVGC`).
+        assert!(matches_class1_oxidoreductase_cxxxxc_hexapeptide(&gsr, 4, 9));
+        assert!(matches_class1_oxidoreductase_cxxxxc_hexapeptide(&gsr, 9, 4));
+        // Wrong spacing, zero/OOB index, and non-matching hexapeptide must return false.
+        assert!(!matches_class1_oxidoreductase_cxxxxc_hexapeptide(
+            &gsr, 4, 8
+        ));
+        assert!(!matches_class1_oxidoreductase_cxxxxc_hexapeptide(
+            &gsr, 0, 5
+        ));
+        assert!(!matches_class1_oxidoreductase_cxxxxc_hexapeptide(
+            &gsr, 8, 13
+        ));
+        let non_match: Vec<Residue> = b"GGTCANAGCVPK"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        assert!(!matches_class1_oxidoreductase_cxxxxc_hexapeptide(
+            &non_match, 4, 9
+        ));
+
+        let sp = ConstructSpan1::from_raw_1based(110, 206).expect("valid span");
+        let pos = |p: u16| pvault_core::types::ConstructPos1::new(p).expect("pos");
+        assert!(!is_in_ig_constant_or_tail(&[sp], pos(109)));
+        assert!(is_in_ig_constant_or_tail(&[sp], pos(110)));
+        assert!(is_in_ig_constant_or_tail(&[sp], pos(206)));
+        assert!(is_in_ig_constant_or_tail(&[sp], pos(214)));
+        assert!(!is_in_ig_constant_or_tail(&[sp], pos(215)));
     }
 }
