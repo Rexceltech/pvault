@@ -353,12 +353,11 @@ fn write_structure_tsv_row(
 fn decode_p3d_chain_seq(p3d: &StructureVaultReader<LocalP3dMmapStorage>, chain_id: u32) -> String {
     SeqId::new(chain_id)
         .and_then(|sid| p3d.companion_p1d().decode_sequence(sid).ok())
-        .map(|rs| {
+        .map_or_else(String::new, |rs| {
             rs.into_iter()
                 .map(|r| char::from(r.to_ascii_upper()))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn write_structure_fasta_row(
@@ -774,12 +773,11 @@ fn decode_vault_record_seq(
         .and_then(|vn| group.targets.iter().find(|(n, _)| n == vn).map(|(_, s)| s))
         .or_else(|| group.targets.first().map(|(_, s)| s));
     svc.and_then(|s| SeqId::new(rec.seq_id).and_then(|sid| s.reader().decode_sequence(sid).ok()))
-        .map(|rs| {
+        .map_or_else(String::new, |rs| {
             rs.into_iter()
                 .map(|r| char::from(r.to_ascii_upper()))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn write_bounded_vaults_json(args: &QueryArgs, rep: &QueryVaultsReportDto) -> anyhow::Result<()> {

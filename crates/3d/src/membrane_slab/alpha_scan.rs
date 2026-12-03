@@ -252,9 +252,9 @@ fn helix_axis_and_bounds(
     let mut sum = [0.0_f64; 3];
     let mut cnt = 0usize;
 
-    for idx in start0..end0 {
-        let p = chain.atoms[idx].ca_rel;
-        if !chain.atoms[idx].valid_structured {
+    for (idx, atom) in chain.atoms.iter().enumerate().take(end0).skip(start0) {
+        let p = atom.ca_rel;
+        if !atom.valid_structured {
             continue;
         }
         cnt += 1;
@@ -389,8 +389,7 @@ fn evaluate_helix_run(
 
     let core_s = start0 + 2;
     let core_e = end0.saturating_sub(2);
-    for idx in start0..end0 {
-        let a = &chain.atoms[idx];
+    for (idx, a) in chain.atoms.iter().enumerate().take(end0).skip(start0) {
         if !a.valid_structured {
             return None;
         }
@@ -482,10 +481,20 @@ fn helices_pack_in_bundle(
         return false;
     }
     let mut contacts = 0usize;
-    for i in a.start0..a.end0 {
-        let pi = chain.atoms[i].ca_rel;
-        for j in b.start0..b.end0 {
-            let pj = chain.atoms[j].ca_rel;
+    for pi in chain
+        .atoms
+        .get(a.start0..a.end0)
+        .into_iter()
+        .flatten()
+        .map(|atom| atom.ca_rel)
+    {
+        for pj in chain
+            .atoms
+            .get(b.start0..b.end0)
+            .into_iter()
+            .flatten()
+            .map(|atom| atom.ca_rel)
+        {
             let dx = pi[0] - pj[0];
             let dy = pi[1] - pj[1];
             let dz = pi[2] - pj[2];
@@ -652,8 +661,7 @@ fn score_protruding_helix_window(
     let mut lipid_e = 0.0_f32;
     let mut ext_cnt = 0usize;
     let mut core_charged = 0usize;
-    for idx in w_s0..w_e0 {
-        let a = &chain.atoms[idx];
+    for (idx, a) in chain.atoms.iter().enumerate().take(w_e0).skip(w_s0) {
         if a.hse_up <= PROTRUDING_TM_MAX_HSE_UP {
             protruding_cnt += 1;
         }
@@ -679,8 +687,8 @@ fn score_protruding_helix_window(
     let centroid = bounds.centroid;
     let mut z_min = f64::INFINITY;
     let mut z_max = f64::NEG_INFINITY;
-    for idx in w_s0..w_e0 {
-        let z = dot_f64(chain.atoms[idx].ca_rel, axis);
+    for atom in chain.atoms.get(w_s0..w_e0).into_iter().flatten() {
+        let z = dot_f64(atom.ca_rel, axis);
         z_min = z_min.min(z);
         z_max = z_max.max(z);
     }

@@ -322,11 +322,11 @@ mod tests {
         let model = RansModel::from_counts(&uniform);
         let sum: u32 = model.freq.iter().map(|&f| u32::from(f)).sum();
         assert_eq!(sum, PROB_SCALE);
-        for s in 0..16 {
-            assert_eq!(model.freq[s], 205, "Expected symbol {s} to receive 205");
+        for (s, &freq) in model.freq.iter().enumerate().take(16) {
+            assert_eq!(freq, 205, "Expected symbol {s} to receive 205");
         }
-        for s in 16..20 {
-            assert_eq!(model.freq[s], 204, "Expected symbol {s} to receive 204");
+        for (s, &freq) in model.freq.iter().enumerate().take(20).skip(16) {
+            assert_eq!(freq, 204, "Expected symbol {s} to receive 204");
         }
 
         // Near-uniform distribution where symbols with larger fractional remainders receive +1 first.

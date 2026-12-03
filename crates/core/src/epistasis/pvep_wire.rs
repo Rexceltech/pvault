@@ -981,8 +981,8 @@ fn decode_pvep_sparse_masks(
             anyhow::bail!("PVEP sparse bitmask coordinate ({col_idx}, {slot}) out of bounds");
         }
         let mask = &mut col_residue_masks[col_idx][slot];
-        for w_idx in 0..hdr.words_per_mask {
-            mask.0[w_idx] = read_u64_le(bytes, word_base + w_idx * 8);
+        for (w_idx, word) in mask.0.iter_mut().enumerate().take(hdr.words_per_mask) {
+            *word = read_u64_le(bytes, word_base + w_idx * 8);
         }
     }
     Ok((col_residue_masks, col_ins_counts))

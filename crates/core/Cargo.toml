@@ -6,7 +6,8 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Core domain types, 5-bit sequence packing, SIMD/SWAR kernels, Gotoh DP, PROSITE NFA, biophysics, and epistasis primitives for pvault."
 publish.workspace = true
 
@@ -24,7 +25,6 @@ bytemuck.workspace = true
 crc32c.workspace = true
 nonmax.workspace = true
 anyhow.workspace = true
-bytes.workspace = true
 serde.workspace = true
 schemars = { workspace = true, optional = true }
 

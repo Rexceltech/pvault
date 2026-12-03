@@ -5,25 +5,38 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   check-and-test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Clippy (pvault-mcp schema)
         run: cargo clippy -p pvault-mcp --features schema --all-targets -- -D warnings
-      - name: Run Workspace Tests (unit, integration & doc)
-        run: cargo test --workspace
+      - name: Run Workspace Tests (cargo-nextest)
+        run: cargo nextest run --workspace --no-fail-fast
+      - name: Run Workspace Doc Tests
+        run: cargo test --workspace --doc
       - name: Run MCP Schema Parity Tests
-        run: cargo test -p pvault-mcp --features schema
+        run: cargo nextest run -p pvault-mcp --features schema
+
+  container-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build distroless pvault container
+        run: docker build -f Containerfile -t pvault:ci .
+      - name: Verify distroless binary entrypoint
+        run: docker run --rm pvault:ci --help

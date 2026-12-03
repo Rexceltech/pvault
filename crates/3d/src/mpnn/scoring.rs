@@ -1903,15 +1903,9 @@ pub fn score_single_mutants_tied_ddg_from_encoded(
         // Multi-layer decoder: layer 0 via tiled 2-pass scatter, intermediate layers across all
         // levels, and final layer strictly at level g = B.
         run_tied_decoder_layer0(&weights.dec_layers[0], encoded, tree_bits, scratch);
-        for li in 1..num_dec {
+        for (li, dec_layer) in weights.dec_layers.iter().enumerate().take(num_dec).skip(1) {
             let is_final = li + 1 == num_dec;
-            run_tied_decoder_higher_layer(
-                &weights.dec_layers[li],
-                encoded,
-                tree_bits,
-                is_final,
-                scratch,
-            );
+            run_tied_decoder_higher_layer(dec_layer, encoded, tree_bits, is_final, scratch);
         }
         let final_base = tree_bits * len * d;
         scratch.h_v_levels_prev[final_base..final_base + len * d].to_vec()
@@ -2745,15 +2739,10 @@ pub fn score_single_mutants_tied_ddg_target_only_from_encoded(
             tree_bits,
             scratch,
         );
-        for li in 1..num_dec {
+        for (li, dec_layer) in weights.dec_layers.iter().enumerate().take(num_dec).skip(1) {
             let is_final = li + 1 == num_dec;
             run_tied_decoder_higher_layer_target_only(
-                &weights.dec_layers[li],
-                encoded,
-                target_len,
-                tree_bits,
-                is_final,
-                scratch,
+                dec_layer, encoded, target_len, tree_bits, is_final, scratch,
             );
         }
         let final_base = tree_bits * target_len * d;

@@ -22,9 +22,6 @@ rust-version = "1.99"
 authors = ["Graham Heffern <graham.heffern@rexceltech.com>"]
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/Rexceltech/pvault"
-homepage = "https://github.com/Rexceltech/pvault"
-readme = "README.md"
-description = "Zero-copy referential compression, indexing, and 3D structural homology engine for protein sequence clusters (.pvault) and conformational ensembles (.p3d)."
 keywords = ["bioinformatics", "proteomics", "structural-biology", "compression", "mcp"]
 categories = ["science", "compression", "command-line-utilities"]
 publish = false
@@ -160,10 +157,7 @@ opt-level = 2
 [profile.dev.package.rand]
 opt-level = 2
 
-[profile.dev.package.rand_chacha]
-opt-level = 2
-
-[profile.dev.package.rand_xoshiro]
+[profile.dev.package.rand_xorshift]
 opt-level = 2
 
 [profile.dev.package.crc32c]

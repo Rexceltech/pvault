@@ -466,10 +466,9 @@ pub fn search_motif_catalog(
     limit: usize,
 ) -> MotifCatalogPageDto {
     let clamped_limit = limit.clamp(1, 500);
-    let q_lower = query
-        .map(str::trim)
-        .map(|s| s.trim_start_matches('@').to_ascii_lowercase())
-        .unwrap_or_default();
+    let q_lower = query.map(str::trim).map_or_else(String::new, |s| {
+        s.trim_start_matches('@').to_ascii_lowercase()
+    });
 
     let include_curated = matches!(source, None | Some(MotifCatalogSource::Curated))
         && category != Some(MotifCategory::PrositeOfficial);
@@ -873,8 +872,8 @@ fn extract_branch_pair_gate(
     }
     let mut pos_mask32 = [0u32; 64];
     let valid_bits = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
-    for aa in 0..Residue::COUNT {
-        let mut bits = (!fwd.char_masks[aa]) & valid_bits;
+    for (aa, &char_mask) in fwd.char_masks.iter().enumerate().take(Residue::COUNT) {
+        let mut bits = (!char_mask) & valid_bits;
         while bits != 0 {
             let p = bits.trailing_zeros() as usize;
             bits &= bits - 1;

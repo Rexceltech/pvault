@@ -904,9 +904,7 @@ impl CoiledCoilHmmWorkspace {
         let term_row = [
             scale_last, scale_last, scale_last, scale_last, scale_last, scale_last, scale_last, 0.0,
         ];
-        for b in 4..COILED_COIL_HMM_BLOCKS {
-            beta_next.blocks[b] = term_row;
-        }
+        beta_next.blocks[4..COILED_COIL_HMM_BLOCKS].fill(term_row);
 
         for t in (0..len).rev() {
             let (p_cc, p_a, p_d, reg) = compute_position_posteriors(&self.alpha[t], &beta_next);

@@ -285,11 +285,9 @@ pub(crate) fn cmd_msa(
 
     let where_spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
     let candidate_bm = service.resolve_candidate_bitmap(&where_spec)?;
-    let q_res: Vec<Residue> = args
-        .query
-        .as_deref()
-        .map(|q| q.bytes().filter_map(Residue::from_ascii).collect())
-        .unwrap_or_default();
+    let q_res: Vec<Residue> = args.query.as_deref().map_or_else(Vec::new, |q| {
+        q.bytes().filter_map(Residue::from_ascii).collect()
+    });
     let mode = if q_res.is_empty() {
         let cols = args
             .cols

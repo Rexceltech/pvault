@@ -4613,8 +4613,8 @@ mod fold_authority_tests {
         // Compact 60-aa core (atoms 0..60) plus 20-aa isolated extended tail (atoms 60..80)
         // with zero long-range contacts on the tail.
         let mut p3d = build_compact_lattice_cluster_3d(80);
-        for idx in 60..80 {
-            p3d.atoms0[idx].ca = [120.0 + ((idx - 60) as f32) * 3.8, 0.0, 0.0];
+        for (idx, atom) in p3d.atoms0.iter_mut().enumerate().take(80).skip(60) {
+            atom.ca = [120.0 + ((idx - 60) as f32) * 3.8, 0.0, 0.0];
         }
         let proj = AtomConstructProjection::identity(80);
         let track = DisorderTemplateTrack::single_track(&p3d, &proj);

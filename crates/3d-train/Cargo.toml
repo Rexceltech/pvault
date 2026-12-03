@@ -6,7 +6,8 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Training and CATH/Pfam evaluation harness for the 18-feature chiral 4D VQ-VAE State3Di-v2 structural alphabet."
 publish.workspace = true
 

@@ -661,8 +661,8 @@ fn find_best_interior_dssp_sse_deletion(
     let mut dom_indices = Vec::with_capacity(dom_atoms.len());
     for dom_id in 0..partition.domain_count {
         dom_indices.clear();
-        for idx in 0..dom_atoms.len() {
-            if partition.domain_of[idx] == dom_id {
+        for (idx, &assigned_dom) in partition.domain_of.iter().enumerate().take(dom_atoms.len()) {
+            if assigned_dom == dom_id {
                 dom_indices.push(idx);
             }
         }

@@ -1753,9 +1753,9 @@ pub(crate) fn prepare_conditioned_ref_context(
         Some(eval) => (Some(eval.ddg), eval.provenance),
         None => (None, MpnnConditioningProvenance::MONOMERIC_AQUEOUS),
     };
-    let ref_to_col = table
-        .map(|t| project_ref_to_centroid_cols(ref_residues, &t.centroid_residues))
-        .unwrap_or_default();
+    let ref_to_col = table.map_or_else(Vec::new, |t| {
+        project_ref_to_centroid_cols(ref_residues, &t.centroid_residues)
+    });
     let msa_patch = table.map(|t| (t, ref_to_col.as_slice()));
     let atom_reliability = cache.build_atom_reliability_for_ref(
         p3d,

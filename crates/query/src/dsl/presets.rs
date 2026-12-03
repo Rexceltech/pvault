@@ -488,10 +488,9 @@ pub fn search_query_presets(
     query: Option<&str>,
     category: Option<QueryPresetCategory>,
 ) -> Vec<QueryPresetDto> {
-    let q_lower = query
-        .map(str::trim)
-        .map(|s| strip_at_preset_prefix(s).to_ascii_lowercase())
-        .unwrap_or_default();
+    let q_lower = query.map(str::trim).map_or_else(String::new, |s| {
+        strip_at_preset_prefix(s).to_ascii_lowercase()
+    });
 
     SCIENTIFIC_QUERY_PLAYBOOK
         .iter()
@@ -502,15 +501,11 @@ pub fn search_query_presets(
             {
                 return false;
             }
-            if !q_lower.is_empty()
-                && !contains_ascii_case_insensitive(entry.id, &q_lower)
-                && !contains_ascii_case_insensitive(entry.title, &q_lower)
-                && !contains_ascii_case_insensitive(entry.where_expr, &q_lower)
-                && !contains_ascii_case_insensitive(entry.description, &q_lower)
-            {
-                return false;
-            }
-            true
+            q_lower.is_empty()
+                || contains_ascii_case_insensitive(entry.id, &q_lower)
+                || contains_ascii_case_insensitive(entry.title, &q_lower)
+                || contains_ascii_case_insensitive(entry.where_expr, &q_lower)
+                || contains_ascii_case_insensitive(entry.description, &q_lower)
         })
         .map(QueryPresetEntry::to_dto)
         .collect()

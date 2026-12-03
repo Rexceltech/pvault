@@ -8,6 +8,8 @@ Copyright (C) 2026 Graham Heffern (`<graham.heffern@rexceltech.com>`).
 
 See [`LICENSE`](LICENSE) for the full text of the GNU Affero General Public License v3.0.
 
+**Commercial Dual Licensing:** Commercial licenses for proprietary or closed-source use without `AGPL-3.0-or-later` copyleft obligations are available from RexCelTech. For commercial licensing inquiries, contact <support@rexceltech.com>.
+
 ---
 
 ## 2. Third-Party Rust Crate Dependencies

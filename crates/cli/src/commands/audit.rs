@@ -258,8 +258,9 @@ fn build_cli_dna_export_records<'a>(
             continue;
         };
         let prot = translate_frame1(dna_str.as_bytes(), opt.transl_table)
-            .map(|tr| tr.residues.iter().map(|r| r.to_char()).collect::<String>())
-            .unwrap_or_default();
+            .map_or_else(String::new, |tr| {
+                tr.residues.iter().map(|r| r.to_char()).collect::<String>()
+            });
         prot_storage.push(prot);
 
         let mut feats = Vec::new();

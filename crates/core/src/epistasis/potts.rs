@@ -963,9 +963,14 @@ pub fn select_potts_active_columns_from_bitmasks(
         .skip(col_lo)
     {
         let mut n_non_gap = 0u32;
-        for w_idx in 0..words_needed {
+        for (w_idx, &word) in masks[NON_GAP_BITMASK_SLOT]
+            .0
+            .iter()
+            .enumerate()
+            .take(words_needed)
+        {
             let valid = valid_row_word_mask(w_idx, n_rows);
-            n_non_gap += (masks[NON_GAP_BITMASK_SLOT].0[w_idx] & valid).count_ones();
+            n_non_gap += (word & valid).count_ones();
         }
         // Exact integer occupancy >= 0.50 check (`2 * n_non_gap >= n_rows`) avoiding f32 rounding drift.
         if n_non_gap < 2 || (n_non_gap as usize).saturating_mul(2) < n_rows {
@@ -977,8 +982,8 @@ pub fn select_potts_active_columns_from_bitmasks(
         let mut entropy = 0.0f32;
         for aa_mask in &masks[..POTTS_NON_GAP_STATES] {
             let mut c = 0u32;
-            for w_idx in 0..words_needed {
-                c += (aa_mask.0[w_idx] & valid_row_word_mask(w_idx, n_rows)).count_ones();
+            for (w_idx, &word) in aa_mask.0.iter().enumerate().take(words_needed) {
+                c += (word & valid_row_word_mask(w_idx, n_rows)).count_ones();
             }
             if c > 0 {
                 active_states += 1;
@@ -1726,8 +1731,7 @@ fn prepare_dual_woodbury_meta(
     for (i, s_slot) in col_s.iter_mut().enumerate().take(k) {
         let mut s_i = 0.0f64;
         let mut q_i = 0.0f64;
-        for a in 0..POTTS_NON_GAP_STATES {
-            let f = freqs.f1[i][a];
+        for &f in &freqs.f1[i][..POTTS_NON_GAP_STATES] {
             s_i += f;
             q_i += f * f;
         }
@@ -1735,8 +1739,7 @@ fn prepare_dual_woodbury_meta(
         gamma += q_i + s_i * s_i;
 
         let delta_sum = s_i - (POTTS_NON_GAP_STATES as f64) * inv_q;
-        for a in 0..POTTS_NON_GAP_STATES {
-            let f = freqs.f1[i][a];
+        for &f in &freqs.f1[i][..POTTS_NON_GAP_STATES] {
             let delta = f - inv_q;
             let vd = scale_a * (delta + delta_sum);
             mu_dot_v_delta += f * vd;

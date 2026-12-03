@@ -26,6 +26,8 @@ cargo test -p pvault-mcp --features schema
 - **Zero-Copy & Memory Hygiene**: Preserve 64-byte alignment (`bytemuck::Pod` / `Zeroable`) for `mmap`-backed `.pvault`, `.p3d`, `.pdom`, and `.pvtax` sections, and avoid copying multi-gigabyte `mmap` slices into anonymous heap buffers.
 - **Commercial-Clean Data**: Any test fixtures or embedded reference tables must come from open, commercial-permissive sources (`CC0-1.0`, `CC-BY-4.0`, `MIT`, `BSD`, `Apache-2.0`) and be attributed in [`NOTICE.md`](NOTICE.md).
 
-## Licensing
+## Licensing & Contributor License Agreement (CLA)
 
-By submitting a contribution to `pvault`, you agree that your contribution will be licensed under the project's license (**GNU Affero General Public License v3.0 or later**, `AGPL-3.0-or-later`; see [`LICENSE`](LICENSE)).
+`pvault` is dual-licensed under **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`; see [`LICENSE`](LICENSE))** and RexCelTech commercial licenses (contact `support@rexceltech.com` for commercial licensing inquiries).
+
+To allow RexCelTech to continue offering both open-source (`AGPL-3.0-or-later`) and commercial licenses, all external contributions are governed by the inbound **Contributor License Agreement** in [`CLA.md`](CLA.md). You retain copyright to your contributions and grant RexCelTech a license to distribute them under both open-source and commercial terms. Submitting a pull request confirms that you have read and agree to [`CLA.md`](CLA.md).

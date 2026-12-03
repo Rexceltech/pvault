@@ -617,14 +617,18 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
             }
             AuditRequestSelector::ClusterId(cid) => {
                 let construct_residues: Vec<pvault_core::types::Residue> = construct_seq
-                    .map(pvault_core::epistasis::extract_construct_residues_clean)
-                    .unwrap_or_default();
+                    .map_or_else(
+                        Vec::new,
+                        pvault_core::epistasis::extract_construct_residues_clean,
+                    );
                 self.resolve_construct_by_cluster_id(cid, &construct_residues, handle_vault_hint)
             }
             AuditRequestSelector::Auto => {
                 let construct_residues: Vec<pvault_core::types::Residue> = construct_seq
-                    .map(pvault_core::epistasis::extract_construct_residues_clean)
-                    .unwrap_or_default();
+                    .map_or_else(
+                        Vec::new,
+                        pvault_core::epistasis::extract_construct_residues_clean,
+                    );
                 if !construct_residues.is_empty() {
                     return self.auto_discover_construct_cluster(&construct_residues);
                 }

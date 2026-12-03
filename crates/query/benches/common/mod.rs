@@ -76,7 +76,7 @@ pub(crate) fn workspace_data_dir() -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         for cand in [
             cwd.join("data"),
-            cwd.parent().map(|p| p.join("data")).unwrap_or_default(),
+            cwd.parent().map_or_default(|p| p.join("data")),
         ] {
             if cand.join("uniref30_2601.pvault").exists()
                 || cand.join("uniref30_2302.pvault").exists()

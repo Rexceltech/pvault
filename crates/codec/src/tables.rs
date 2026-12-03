@@ -334,9 +334,9 @@ impl FrozenStaticCdfTables {
 
         // 3. Calibrate sub_rank[ref_aa][entropy_bin][rank]
         // Rank 0..19 are canonical substitutions ordered by BLOSUM62 score; 20..24 are ambiguous codes.
-        for aa in 0..26 {
-            for ent_bin in 0..4 {
-                for r in 0..25 {
+        for aa_slot in &mut trainer.sub_rank {
+            for (ent_bin, bin_slot) in aa_slot.iter_mut().enumerate() {
+                for (r, rank_slot) in bin_slot.iter_mut().enumerate() {
                     let w = if r >= 20 {
                         1
                     } else {
@@ -349,7 +349,7 @@ impl FrozenStaticCdfTables {
                         };
                         (4000 / decay).max(2)
                     };
-                    trainer.sub_rank[aa][ent_bin][r] = w;
+                    *rank_slot = w;
                 }
             }
         }
@@ -361,19 +361,17 @@ impl FrozenStaticCdfTables {
             24, 41, 47, 39, 55, 66, 53, 68, 11, 29, // M, N, P, Q, R, S, T, V, W, Y
             1, 1, 1, 1, 1, 2, // B, Z, J, U, O, X
         ];
-        for prev in 0..26 {
-            trainer.ins_aa[prev] = bg_weights;
-        }
+        trainer.ins_aa.fill(bg_weights);
 
         // 5. Calibrate torsion_delta[ss][folded_bin]
-        for ss in 0..4 {
-            for bin in 0..64 {
+        for (ss, ss_slot) in trainer.torsion_delta.iter_mut().enumerate() {
+            for (bin, bin_slot) in ss_slot.iter_mut().enumerate() {
                 let b = bin as u64;
                 let w = match ss {
                     0 | 1 => 3000 / ((b + 1).pow(2)), // Helix / Sheet: tight thermal fluctuations
                     _ => 2000 / (b + 2),              // Loop / Turn: broader angular variance
                 };
-                trainer.torsion_delta[ss][bin] = w.max(1);
+                *bin_slot = w.max(1);
             }
         }
 

@@ -428,8 +428,13 @@ impl MultiBranchShiftOr {
             return 0;
         }
         let mut out = 0u16;
-        for b in 0..usize::from(self.branch_count) {
-            if (fired_accept_bits & self.branch_accept_bits[b]) != 0 {
+        for (b, &accept_bits) in self
+            .branch_accept_bits
+            .iter()
+            .enumerate()
+            .take(usize::from(self.branch_count))
+        {
+            if (fired_accept_bits & accept_bits) != 0 {
                 out |= 1u16 << b;
             }
         }

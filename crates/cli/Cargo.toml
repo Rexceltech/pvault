@@ -6,7 +6,8 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Single-node command-line interface and stdio MCP server for building, inspecting, querying, auditing, and searching .pvault and .p3d vaults."
 publish.workspace = true
 

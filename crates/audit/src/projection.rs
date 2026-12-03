@@ -624,8 +624,13 @@ impl<F> AtomConstructProjection<F> {
     fn modeled_construct_bounds(&self, construct_len: usize) -> Option<(usize, usize)> {
         let mut first: Option<usize> = None;
         let mut last: usize = 0;
-        for q_idx in 0..construct_len.min(self.construct_to_atom.len()) {
-            if self.construct_to_atom[q_idx].is_some() {
+        for (q_idx, slot) in self
+            .construct_to_atom
+            .iter()
+            .enumerate()
+            .take(construct_len)
+        {
+            if slot.is_some() {
                 first.get_or_insert(q_idx);
                 last = q_idx;
             }

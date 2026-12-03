@@ -826,8 +826,8 @@ mod tests {
         let atoms = synthesize_ideal_backbone(&seq, &angles);
         let dssp = compute_dssp_secondary_structure(&atoms, Some(&seq));
         assert_eq!(dssp.states.len(), n);
-        for idx in 1..(n - 1) {
-            assert_eq!(dssp.states[idx], SecondaryStructure::Helix);
+        for &state in &dssp.states[1..(n - 1)] {
+            assert_eq!(state, SecondaryStructure::Helix);
         }
 
         // Degenerate coincident/NaN coordinates must never panic or yield NaN.

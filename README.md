@@ -2,7 +2,8 @@
 
 `pvault` is a pure-Rust, zero-copy referential compression, indexing, and structural homology engine for massive protein sequence clusters (`.pvault`) and 3D macromolecular conformational ensembles (`.p3d`).
 
-Licensed under **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**.
+- **Hosted Workbench, REST API & Remote MCP**: Try the hosted instance backed by pre-indexed UniRef30, Pfam, Swiss-Prot, and 3D structure corpora at **[pvault.rexceltech.com](https://pvault.rexceltech.com)**.
+- **Licensing**: Open source under **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. Commercial dual licensing is available for organizations embedding `pvault` in proprietary software or closed-source services — contact **[support@rexceltech.com](mailto:support@rexceltech.com)** for licensing inquiries.
 
 ---
 
@@ -92,8 +93,15 @@ Detailed guides and walkthroughs are located in [`docs/`](docs/README.md):
 
 ---
 
+## Licensing
+
+- **Open Source (`AGPL-3.0-or-later`)**: `pvault` is free software licensed under the **GNU Affero General Public License v3.0 or later** — see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).
+- **Commercial Dual Licensing**: If you want to embed `pvault` inside proprietary software, closed-source SaaS platforms, or commercial products without AGPLv3 copyleft obligations, commercial licenses are available from RexCelTech. Contact **[support@rexceltech.com](mailto:support@rexceltech.com)** with your use case and licensing questions.
+
+---
+
 ## Contributing, Security & Citation
 
-- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for local build, test, and pull-request guidelines.
+- See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CLA.md`](CLA.md) for local build, test, and pull-request guidelines.
 - See [`SECURITY.md`](SECURITY.md) for responsible vulnerability disclosure.
 - See [`NOTICE.md`](NOTICE.md) for software and biological dataset licensing attributions, and [`CITATION.cff`](CITATION.cff) for software citation metadata.

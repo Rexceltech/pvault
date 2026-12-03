@@ -198,6 +198,8 @@ fn compile_tool_schema<P: JsonSchema>(name: &str, description: &str) -> anyhow::
     }))
 }
 
+const _: () = assert!(MAX_LEAN_STDIO_TOOLS_LIST_BYTES <= MAX_MCP_TOOLS_LIST_BYTES);
+
 /// Compiles the canonical lean `tools/list` payload directly from the 8 typed `*Params` structs.
 pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
     let tools = vec![
@@ -237,8 +239,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
     let payload = json!({ "tools": tools });
     let stdio_wire_len = serde_json::to_vec(&payload)?.len();
     anyhow::ensure!(
-        stdio_wire_len < MAX_LEAN_STDIO_TOOLS_LIST_BYTES
-            && stdio_wire_len < MAX_MCP_TOOLS_LIST_BYTES,
+        stdio_wire_len < MAX_LEAN_STDIO_TOOLS_LIST_BYTES,
         "Compiled stdio MCP tools/list minified JSON ({stdio_wire_len} B) exceeds < {MAX_LEAN_STDIO_TOOLS_LIST_BYTES} B lean budget (INV-MCP-LEAN-OPINIONATED-SURFACE-1)"
     );
     let http_payload =

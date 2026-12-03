@@ -4061,17 +4061,15 @@ pub(crate) fn derive_parent_folded_core_cargo_span(
         .filter(|c| c.crop_applied)
         .and_then(|c| c.recommended_span)
         .and_then(|sp| rebase_expressed_span_to_cargo_0based(sp, batch_ref_offset0, cargo_len));
-    let mut rebased_idrs: Vec<(usize, usize)> = crop_opt
-        .map(|c| {
-            c.topology_spans
-                .iter()
-                .filter(|ts| ts.kind == TopologySpanKind::LowComplexityIdr)
-                .filter_map(|ts| {
-                    rebase_expressed_span_to_cargo_0based(ts.span, batch_ref_offset0, cargo_len)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut rebased_idrs: Vec<(usize, usize)> = crop_opt.map_or_else(Vec::new, |c| {
+        c.topology_spans
+            .iter()
+            .filter(|ts| ts.kind == TopologySpanKind::LowComplexityIdr)
+            .filter_map(|ts| {
+                rebase_expressed_span_to_cargo_0based(ts.span, batch_ref_offset0, cargo_len)
+            })
+            .collect()
+    });
     rebased_idrs.sort_unstable();
 
     let has_n_term_idr = rebased_idrs.iter().any(|&(lo, _)| lo == 0);

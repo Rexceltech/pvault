@@ -509,8 +509,7 @@ pub(crate) fn build_executive_summary_under_budget(
     let (batch_leaderboard, omitted_leaderboard_count) = build_compact_leaderboard_rows(report);
     let drill_down = spill
         .report_handle
-        .map(|h| build_audit_drilldown_map(h, report))
-        .unwrap_or_default();
+        .map_or_else(BTreeMap::new, |h| build_audit_drilldown_map(h, report));
     let mut summary = McpAuditExecutiveSummaryResponse {
         vault: report.vault.clone(),
         cluster_id,

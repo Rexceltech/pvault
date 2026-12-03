@@ -1208,7 +1208,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
- "bytes",
  "crc32c",
  "criterion",
  "nonmax",

@@ -3314,12 +3314,12 @@ impl HoistedClusterEpistasisTable {
         let mut last: Option<usize> = None;
         let mut aligned = 0usize;
         let mut exact = 0usize;
-        for c_idx in 0..c_len {
+        for (c_idx, &c_res) in self.centroid_residues.iter().enumerate().take(c_len) {
             if let Some(q_pos) = proj.project_back_raw_0based(c_idx)
                 && let Some(&q_aa) = stripped.get(q_pos.as_usize())
             {
                 aligned += 1;
-                if q_aa == self.centroid_residues[c_idx] {
+                if q_aa == c_res {
                     exact += 1;
                 }
                 first.get_or_insert(c_idx);

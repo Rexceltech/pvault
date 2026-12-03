@@ -139,8 +139,8 @@ fn extract_sheet_strands(chain: &PreparedSlabChain) -> Vec<SheetStrand> {
         }
         let mut aabb_min = [f64::INFINITY; 3];
         let mut aabb_max = [f64::NEG_INFINITY; 3];
-        for idx in s0..e0 {
-            let p = chain.atoms[idx].ca_rel;
+        for atom in chain.atoms.get(s0..e0).into_iter().flatten() {
+            let p = atom.ca_rel;
             for d in 0..3 {
                 aabb_min[d] = aabb_min[d].min(p[d]);
                 aabb_max[d] = aabb_max[d].max(p[d]);
@@ -184,10 +184,20 @@ fn strands_within_sheet_contact(
     if !strands_aabb_overlap(a, b, SHEET_CONTACT_CUTOFF_A) {
         return false;
     }
-    for i in a.start0..a.end0 {
-        let pi = chain.atoms[i].ca_rel;
-        for j in b.start0..b.end0 {
-            let pj = chain.atoms[j].ca_rel;
+    for pi in chain
+        .atoms
+        .get(a.start0..a.end0)
+        .into_iter()
+        .flatten()
+        .map(|atom| atom.ca_rel)
+    {
+        for pj in chain
+            .atoms
+            .get(b.start0..b.end0)
+            .into_iter()
+            .flatten()
+            .map(|atom| atom.ca_rel)
+        {
             let dx = pi[0] - pj[0];
             let dy = pi[1] - pj[1];
             let dz = pi[2] - pj[2];
@@ -364,8 +374,8 @@ fn collect_component_traversing_strands(
         let mut z_min = f64::INFINITY;
         let mut z_max = f64::NEG_INFINITY;
         let mut sum = [0.0_f64; 3];
-        for idx in st.start0..st.end0 {
-            let p = chain.atoms[idx].ca_rel;
+        for (idx, atom) in chain.atoms.iter().enumerate().take(st.end0).skip(st.start0) {
+            let p = atom.ca_rel;
             let z = dot_f64(p, normal);
             if z.is_finite() && z >= z_lo && z <= z_hi {
                 if in_s == usize::MAX {
@@ -440,8 +450,13 @@ fn compute_traversing_ring_centroid(
     let mut ring_sum = [0.0_f64; 3];
     let mut ring_atoms = 0usize;
     for st in traversing {
-        for idx in st.in_slab_start0..st.in_slab_end0 {
-            let p = chain.atoms[idx].ca_rel;
+        for atom in chain
+            .atoms
+            .get(st.in_slab_start0..st.in_slab_end0)
+            .into_iter()
+            .flatten()
+        {
+            let p = atom.ca_rel;
             ring_sum[0] += p[0];
             ring_sum[1] += p[1];
             ring_sum[2] += p[2];
@@ -532,8 +547,13 @@ fn validate_ring_geometry_and_centroid(
     let mut atom_r_sum = 0.0_f64;
     let mut atom_r_sq_sum = 0.0_f64;
     for st in traversing.iter_mut() {
-        for idx in st.in_slab_start0..st.in_slab_end0 {
-            let r_atom_perp = radial_in_plane(chain.atoms[idx].ca_rel, c_ring, normal);
+        for atom in chain
+            .atoms
+            .get(st.in_slab_start0..st.in_slab_end0)
+            .into_iter()
+            .flatten()
+        {
+            let r_atom_perp = radial_in_plane(atom.ca_rel, c_ring, normal);
             let r_atom = dot_f64(r_atom_perp, r_atom_perp).sqrt();
             if !r_atom.is_finite() {
                 return None;
@@ -618,8 +638,12 @@ fn validate_beta_barrel_plane(
 
     for st in &traversing {
         let mut span_out_e = 0.0_f32;
-        for idx in st.in_slab_start0..st.in_slab_end0 {
-            let a = &chain.atoms[idx];
+        for a in chain
+            .atoms
+            .get(st.in_slab_start0..st.in_slab_end0)
+            .into_iter()
+            .flatten()
+        {
             let r_perp = radial_in_plane(a.ca_rel, c_ring, normal);
             let r_len = dot_f64(r_perp, r_perp).sqrt();
             if r_len <= 1e-4 {
@@ -708,8 +732,8 @@ fn evaluate_beta_component(
     let mut tensor = [[0.0_f64; 3]; 3];
     for &s_idx in comp_strands {
         let st = strands[s_idx];
-        for idx in st.start0..st.end0 {
-            let p = chain.atoms[idx].ca_rel;
+        for atom in chain.atoms.get(st.start0..st.end0).into_iter().flatten() {
+            let p = atom.ca_rel;
             sum[0] += p[0];
             sum[1] += p[1];
             sum[2] += p[2];
