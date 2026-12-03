@@ -142,7 +142,37 @@ const MAX_UPSTREAM_PREMATURE_STOPS: usize = 3;
 /// trailing native terminal stop(s)) to classify an upstream-winning CDS as prematurely truncated.
 const MIN_DOWNSTREAM_CONTINUATION_CODONS: usize = 10;
 
-/// Closed 1-byte biological quality tier across `(has_terminal_stop, is_canonical_atg, is_forward)`.
+/// Closed 1-byte ORF 3'-termination state (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum OrfTermination {
+    /// Unterminated 3'-runoff partial amplicon (no in-frame terminal stop codon).
+    Partial = 0,
+    /// Complete CDS terminated by an in-frame stop codon (`TAA`, `TAG`, or `TGA`).
+    CompleteWithStop = 1,
+}
+
+/// Closed 1-byte ORF initiation codon class (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum OrfStartKind {
+    /// Alternative prokaryotic initiation codon (`GTG` or `TTG` under `Bacterial11`).
+    AltStart = 0,
+    /// Canonical `ATG` start codon.
+    CanonicalAtg = 1,
+}
+
+/// Closed 1-byte DNA strand orientation (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum OrfStrand {
+    /// Reverse-complement strand (frames `-1`, `-2`, `-3`).
+    Reverse = 0,
+    /// Forward strand (frames `+1`, `+2`, `+3`).
+    Forward = 1,
+}
+
+/// Closed 1-byte biological quality tier across `(OrfTermination, OrfStartKind, OrfStrand)`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum OrfStrandClass {
@@ -156,18 +186,45 @@ enum OrfStrandClass {
     CompleteFwdAtg = 7,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<Option<OrfTermination>>() == 1);
+    assert!(core::mem::size_of::<Option<OrfStartKind>>() == 1);
+    assert!(core::mem::size_of::<Option<OrfStrand>>() == 1);
+    assert!(core::mem::size_of::<Option<OrfStrandClass>>() == 1);
+};
+
 impl OrfStrandClass {
     #[inline]
-    const fn classify(has_terminal_stop: bool, is_canonical_atg: bool, is_forward: bool) -> Self {
-        match (has_terminal_stop, is_canonical_atg, is_forward) {
-            (true, true, true) => Self::CompleteFwdAtg,
-            (true, true, false) => Self::CompleteRevAtg,
-            (false, true, true) => Self::PartialFwdAtg,
-            (true, false, true) => Self::CompleteFwdAltStart,
-            (false, true, false) => Self::PartialRevAtg,
-            (true, false, false) => Self::CompleteRevAltStart,
-            (false, false, true) => Self::PartialFwdAltStart,
-            (false, false, false) => Self::PartialRevAltStart,
+    const fn classify(
+        termination: OrfTermination,
+        start_kind: OrfStartKind,
+        strand: OrfStrand,
+    ) -> Self {
+        match (termination, start_kind, strand) {
+            (OrfTermination::CompleteWithStop, OrfStartKind::CanonicalAtg, OrfStrand::Forward) => {
+                Self::CompleteFwdAtg
+            }
+            (OrfTermination::CompleteWithStop, OrfStartKind::CanonicalAtg, OrfStrand::Reverse) => {
+                Self::CompleteRevAtg
+            }
+            (OrfTermination::Partial, OrfStartKind::CanonicalAtg, OrfStrand::Forward) => {
+                Self::PartialFwdAtg
+            }
+            (OrfTermination::CompleteWithStop, OrfStartKind::AltStart, OrfStrand::Forward) => {
+                Self::CompleteFwdAltStart
+            }
+            (OrfTermination::Partial, OrfStartKind::CanonicalAtg, OrfStrand::Reverse) => {
+                Self::PartialRevAtg
+            }
+            (OrfTermination::CompleteWithStop, OrfStartKind::AltStart, OrfStrand::Reverse) => {
+                Self::CompleteRevAltStart
+            }
+            (OrfTermination::Partial, OrfStartKind::AltStart, OrfStrand::Forward) => {
+                Self::PartialFwdAltStart
+            }
+            (OrfTermination::Partial, OrfStartKind::AltStart, OrfStrand::Reverse) => {
+                Self::PartialRevAltStart
+            }
         }
     }
 
@@ -193,48 +250,57 @@ impl OrfStrandClass {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct OrfCandidate {
     aa_len: usize,
-    has_terminal_stop: bool,
-    is_canonical_atg: bool,
+    termination: OrfTermination,
+    start_kind: OrfStartKind,
     frame_rank: u8, // 0 = +1, 1 = +2, 2 = +3, 3 = -1, 4 = -2, 5 = -3 (lower is better)
     start_offset0: usize,
-    alt_start_used: bool,
 }
 
 impl OrfCandidate {
     #[inline]
+    const fn strand(self) -> OrfStrand {
+        if self.frame_rank < 3 {
+            OrfStrand::Forward
+        } else {
+            OrfStrand::Reverse
+        }
+    }
+
+    #[inline]
     const fn is_forward(self) -> bool {
-        self.frame_rank < 3
+        matches!(self.strand(), OrfStrand::Forward)
+    }
+
+    #[inline]
+    const fn is_alt_start(self) -> bool {
+        matches!(self.start_kind, OrfStartKind::AltStart)
     }
 
     #[inline]
     fn weighted_score(self) -> u64 {
-        let cls = OrfStrandClass::classify(
-            self.has_terminal_stop,
-            self.is_canonical_atg,
-            self.is_forward(),
-        );
+        let cls = OrfStrandClass::classify(self.termination, self.start_kind, self.strand());
         let len_u64 = u64::try_from(self.aa_len).unwrap_or(u64::MAX);
         len_u64.saturating_mul(cls.length_weight())
     }
 
     /// Strict canonical total order (`INV-DNA-SCI-FIDELITY-4`):
-    /// `weighted_score` desc -> `has_terminal_stop` desc -> `is_canonical_atg` desc ->
-    /// `is_forward` desc -> `aa_len` desc -> `frame_rank` asc (`+1..+3, -1..-3`) -> `start_offset0` asc.
+    /// `weighted_score` desc -> `termination` desc -> `start_kind` desc ->
+    /// `strand` desc -> `aa_len` desc -> `frame_rank` asc (`+1..+3, -1..-3`) -> `start_offset0` asc.
     #[inline]
     fn is_better_than(self, other: Self) -> bool {
         (
             self.weighted_score(),
-            self.has_terminal_stop,
-            self.is_canonical_atg,
-            self.is_forward(),
+            self.termination,
+            self.start_kind,
+            self.strand(),
             self.aa_len,
             core::cmp::Reverse(self.frame_rank),
             core::cmp::Reverse(self.start_offset0),
         ) > (
             other.weighted_score(),
-            other.has_terminal_stop,
-            other.is_canonical_atg,
-            other.is_forward(),
+            other.termination,
+            other.start_kind,
+            other.strand(),
             other.aa_len,
             core::cmp::Reverse(other.frame_rank),
             core::cmp::Reverse(other.start_offset0),
@@ -263,17 +329,21 @@ fn scan_strand_orfs(
             if let Some(c0) = encode_codon(strand[pos], strand[pos + 1], strand[pos + 2])
                 && table.is_start_codon(c0)
             {
-                let is_alt = table.is_alt_start_codon(c0);
+                let start_kind = if table.is_alt_start_codon(c0) {
+                    OrfStartKind::AltStart
+                } else {
+                    OrfStartKind::CanonicalAtg
+                };
                 let mut end = pos + 3;
-                let mut has_stop = false;
+                let mut termination = OrfTermination::Partial;
                 let mut first_nested_atg: Option<usize> = None;
                 while end + 3 <= n {
                     if let Some(c) = encode_codon(strand[end], strand[end + 1], strand[end + 2]) {
                         if is_stop_codon(c) {
-                            has_stop = true;
+                            termination = OrfTermination::CompleteWithStop;
                             break;
                         }
-                        if is_alt
+                        if matches!(start_kind, OrfStartKind::AltStart)
                             && first_nested_atg.is_none()
                             && c == super::transl_tables::CODON_IDX_ATG
                         {
@@ -285,11 +355,10 @@ fn scan_strand_orfs(
                 consider_candidate(
                     OrfCandidate {
                         aa_len: (end - pos) / 3,
-                        has_terminal_stop: has_stop,
-                        is_canonical_atg: !is_alt,
+                        termination,
+                        start_kind,
                         frame_rank,
                         start_offset0: pos,
-                        alt_start_used: is_alt,
                     },
                     best,
                 );
@@ -300,16 +369,18 @@ fn scan_strand_orfs(
                     consider_candidate(
                         OrfCandidate {
                             aa_len: (end - atg_pos) / 3,
-                            has_terminal_stop: has_stop,
-                            is_canonical_atg: true,
+                            termination,
+                            start_kind: OrfStartKind::CanonicalAtg,
                             frame_rank,
                             start_offset0: atg_pos,
-                            alt_start_used: false,
                         },
                         best,
                     );
                 }
-                pos = if has_stop { end + 3 } else { n };
+                pos = match termination {
+                    OrfTermination::CompleteWithStop => end + 3,
+                    OrfTermination::Partial => n,
+                };
                 continue;
             }
             pos += 3;
@@ -512,7 +583,7 @@ pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<Transl
             transl_table: table,
             cds_bp_span: DnaBpSpan1 { start_bp1, end_bp1 },
             original_cds_dna,
-            alt_start_used: winner.alt_start_used,
+            alt_start_used: winner.is_alt_start(),
             internal_stop_count: premature_stop_truncation.map_or(0, |t| t.stop_count),
             trailing_partial_bases: 0,
         },
@@ -592,4 +663,104 @@ pub fn translate_frame1(dna: &[u8], table: DnaTranslTable) -> Option<TranslatedD
         internal_stop_positions1,
         premature_stop_truncation: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orf_strand_class_and_candidate_order_cover_all_8_states() {
+        let tiers = [
+            (
+                OrfTermination::CompleteWithStop,
+                OrfStartKind::CanonicalAtg,
+                OrfStrand::Forward,
+                OrfStrandClass::CompleteFwdAtg,
+                100u64,
+            ),
+            (
+                OrfTermination::CompleteWithStop,
+                OrfStartKind::CanonicalAtg,
+                OrfStrand::Reverse,
+                OrfStrandClass::CompleteRevAtg,
+                50,
+            ),
+            (
+                OrfTermination::Partial,
+                OrfStartKind::CanonicalAtg,
+                OrfStrand::Forward,
+                OrfStrandClass::PartialFwdAtg,
+                30,
+            ),
+            (
+                OrfTermination::CompleteWithStop,
+                OrfStartKind::AltStart,
+                OrfStrand::Forward,
+                OrfStrandClass::CompleteFwdAltStart,
+                25,
+            ),
+            (
+                OrfTermination::Partial,
+                OrfStartKind::CanonicalAtg,
+                OrfStrand::Reverse,
+                OrfStrandClass::PartialRevAtg,
+                15,
+            ),
+            (
+                OrfTermination::CompleteWithStop,
+                OrfStartKind::AltStart,
+                OrfStrand::Reverse,
+                OrfStrandClass::CompleteRevAltStart,
+                10,
+            ),
+            (
+                OrfTermination::Partial,
+                OrfStartKind::AltStart,
+                OrfStrand::Forward,
+                OrfStrandClass::PartialFwdAltStart,
+                8,
+            ),
+            (
+                OrfTermination::Partial,
+                OrfStartKind::AltStart,
+                OrfStrand::Reverse,
+                OrfStrandClass::PartialRevAltStart,
+                4,
+            ),
+        ];
+
+        for w in tiers.windows(2) {
+            let (t_hi, s_hi, st_hi, cls_hi, w_hi) = w[0];
+            let (t_lo, s_lo, st_lo, cls_lo, w_lo) = w[1];
+            assert_eq!(OrfStrandClass::classify(t_hi, s_hi, st_hi), cls_hi);
+            assert_eq!(cls_hi.length_weight(), w_hi);
+            assert_eq!(OrfStrandClass::classify(t_lo, s_lo, st_lo), cls_lo);
+            assert_eq!(cls_lo.length_weight(), w_lo);
+            let cand_hi = OrfCandidate {
+                aa_len: 50,
+                termination: t_hi,
+                start_kind: s_hi,
+                frame_rank: if matches!(st_hi, OrfStrand::Forward) {
+                    0
+                } else {
+                    3
+                },
+                start_offset0: 0,
+            };
+            let cand_lo = OrfCandidate {
+                aa_len: 50,
+                termination: t_lo,
+                start_kind: s_lo,
+                frame_rank: if matches!(st_lo, OrfStrand::Forward) {
+                    0
+                } else {
+                    3
+                },
+                start_offset0: 0,
+            };
+            assert!(cand_hi.is_better_than(cand_lo));
+            assert!(!cand_lo.is_better_than(cand_hi));
+        }
+    }
 }
