@@ -6,19 +6,16 @@ use core::fmt;
 use core::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
 
-/// 256-bit SHA-256 file or Merkle digest with a `NonZeroU64` leading-lane niche
-/// (`size_of::<Sha256Digest>() == 32`, `size_of::<Option<Sha256Digest>>() == 32`).
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Sha256Digest {
+struct NonZeroDigest256 {
     head: NonZeroU64,
     tail: [u64; 3],
 }
 
-impl Sha256Digest {
-    /// Converts a raw 32-byte array into `Option<Sha256Digest>`, treating `[0u8; 32]` as `None`.
+impl NonZeroDigest256 {
     #[inline]
     #[must_use]
-    pub const fn from_raw_bytes(bytes: [u8; 32]) -> Option<Self> {
+    const fn from_raw_bytes(bytes: [u8; 32]) -> Option<Self> {
         let mut i = 0usize;
         let mut any_non_zero = false;
         while i < 32 {
@@ -34,11 +31,9 @@ impl Sha256Digest {
         Some(Self::from_bytes_lossless_non_zero(bytes))
     }
 
-    /// Converts a computed SHA-256 digest into `Sha256Digest`, folding a theoretical all-zero first
-    /// 8-byte lane to `1` so `NonZeroU64` is always inhabited.
     #[inline]
     #[must_use]
-    pub const fn from_bytes_lossless_non_zero(bytes: [u8; 32]) -> Self {
+    const fn from_bytes_lossless_non_zero(bytes: [u8; 32]) -> Self {
         let w0 = u64::from_be_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]);
@@ -63,7 +58,7 @@ impl Sha256Digest {
 
     #[inline]
     #[must_use]
-    pub const fn to_bytes(self) -> [u8; 32] {
+    const fn to_bytes(self) -> [u8; 32] {
         let b0 = self.head.get().to_be_bytes();
         let b1 = self.tail[0].to_be_bytes();
         let b2 = self.tail[1].to_be_bytes();
@@ -76,144 +71,102 @@ impl Sha256Digest {
     }
 
     #[must_use]
-    pub fn to_hex(self) -> String {
+    fn to_hex(self) -> String {
         format_hex_32(&self.to_bytes())
     }
 
     #[must_use]
-    pub fn from_hex(s: &str) -> Option<Self> {
+    fn from_hex(s: &str) -> Option<Self> {
         let bytes = parse_hex_32(s)?;
         Self::from_raw_bytes(bytes)
     }
 }
 
-impl fmt::Debug for Sha256Digest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Sha256Digest({})", self.to_hex())
-    }
-}
+macro_rules! define_nonzero_digest256 {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident;
+        de_error = $de_err:literal;
+    ) => {
+        $(#[$meta])*
+        #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(NonZeroDigest256);
 
-impl fmt::Display for Sha256Digest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
-    }
-}
-
-impl Serialize for Sha256Digest {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for Sha256Digest {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::from_hex(&s).ok_or_else(|| serde::de::Error::custom("Invalid 64-char SHA-256 hex"))
-    }
-}
-
-/// Format-, compression-, and shard-order-independent 256-bit biological content fingerprint
-/// reduced across `(SeqHash64, TaxId, Accession, SeqLen)` (`size_of::<Option<BiologicalContentDigest>>() == 32`).
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BiologicalContentDigest {
-    head: NonZeroU64,
-    tail: [u64; 3],
-}
-
-impl BiologicalContentDigest {
-    #[inline]
-    #[must_use]
-    pub const fn from_raw_bytes(bytes: [u8; 32]) -> Option<Self> {
-        let mut i = 0usize;
-        let mut any_non_zero = false;
-        while i < 32 {
-            if bytes[i] != 0 {
-                any_non_zero = true;
-                break;
+        impl $name {
+            /// Converts a raw 32-byte array into `Option<Self>`, treating `[0u8; 32]` as `None`.
+            #[inline]
+            #[must_use]
+            pub const fn from_raw_bytes(bytes: [u8; 32]) -> Option<Self> {
+                match NonZeroDigest256::from_raw_bytes(bytes) {
+                    Some(inner) => Some(Self(inner)),
+                    None => None,
+                }
             }
-            i += 1;
+
+            /// Converts a computed 256-bit digest into `Self`, folding a theoretical all-zero first
+            /// 8-byte lane to `1` so `NonZeroU64` is always inhabited.
+            #[inline]
+            #[must_use]
+            pub const fn from_bytes_lossless_non_zero(bytes: [u8; 32]) -> Self {
+                Self(NonZeroDigest256::from_bytes_lossless_non_zero(bytes))
+            }
+
+            #[inline]
+            #[must_use]
+            pub const fn to_bytes(self) -> [u8; 32] {
+                self.0.to_bytes()
+            }
+
+            #[must_use]
+            pub fn to_hex(self) -> String {
+                self.0.to_hex()
+            }
+
+            #[must_use]
+            pub fn from_hex(s: &str) -> Option<Self> {
+                NonZeroDigest256::from_hex(s).map(Self)
+            }
         }
-        if !any_non_zero {
-            return None;
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, concat!(stringify!($name), "({})"), self.to_hex())
+            }
         }
-        Some(Self::from_bytes_lossless_non_zero(bytes))
-    }
 
-    #[inline]
-    #[must_use]
-    pub const fn from_bytes_lossless_non_zero(bytes: [u8; 32]) -> Self {
-        let w0 = u64::from_be_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-        let w1 = u64::from_be_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ]);
-        let w2 = u64::from_be_bytes([
-            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-        ]);
-        let w3 = u64::from_be_bytes([
-            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
-        ]);
-        let non_zero = if w0 == 0 { 1 } else { w0 };
-        match NonZeroU64::new(non_zero) {
-            Some(head) => Self {
-                head,
-                tail: [w1, w2, w3],
-            },
-            None => unreachable!(),
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.to_hex())
+            }
         }
-    }
 
-    #[inline]
-    #[must_use]
-    pub const fn to_bytes(self) -> [u8; 32] {
-        let b0 = self.head.get().to_be_bytes();
-        let b1 = self.tail[0].to_be_bytes();
-        let b2 = self.tail[1].to_be_bytes();
-        let b3 = self.tail[2].to_be_bytes();
-        [
-            b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7], b1[0], b1[1], b1[2], b1[3],
-            b1[4], b1[5], b1[6], b1[7], b2[0], b2[1], b2[2], b2[3], b2[4], b2[5], b2[6], b2[7],
-            b3[0], b3[1], b3[2], b3[3], b3[4], b3[5], b3[6], b3[7],
-        ]
-    }
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.to_hex())
+            }
+        }
 
-    #[must_use]
-    pub fn to_hex(self) -> String {
-        format_hex_32(&self.to_bytes())
-    }
-
-    #[must_use]
-    pub fn from_hex(s: &str) -> Option<Self> {
-        let bytes = parse_hex_32(s)?;
-        Self::from_raw_bytes(bytes)
-    }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(deserializer)?;
+                Self::from_hex(&s).ok_or_else(|| serde::de::Error::custom($de_err))
+            }
+        }
+    };
 }
 
-impl fmt::Debug for BiologicalContentDigest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "BiologicalContentDigest({})", self.to_hex())
-    }
+define_nonzero_digest256! {
+    /// 256-bit SHA-256 file or Merkle digest with a `NonZeroU64` leading-lane niche
+    /// (`size_of::<Sha256Digest>() == 32`, `size_of::<Option<Sha256Digest>>() == 32`).
+    pub struct Sha256Digest;
+    de_error = "Invalid 64-char SHA-256 hex";
 }
 
-impl fmt::Display for BiologicalContentDigest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
-    }
-}
-
-impl Serialize for BiologicalContentDigest {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for BiologicalContentDigest {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::from_hex(&s)
-            .ok_or_else(|| serde::de::Error::custom("Invalid 64-char biological digest hex"))
-    }
+define_nonzero_digest256! {
+    /// Format-, compression-, and shard-order-independent 256-bit biological content fingerprint
+    /// reduced across `(SeqHash64, TaxId, Accession, SeqLen)` (`size_of::<Option<BiologicalContentDigest>>() == 32`).
+    pub struct BiologicalContentDigest;
+    de_error = "Invalid 64-char biological digest hex";
 }
 
 const _: () = {
@@ -528,5 +481,44 @@ impl BiologicalContentAccumulator {
             b3[0], b3[1], b3[2], b3[3], b3[4], b3[5], b3[6], b3[7],
         ];
         Some(BiologicalContentDigest::from_bytes_lossless_non_zero(raw))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nonzero_digest256_roundtrip_folding_and_serde_errors() {
+        assert_eq!(Sha256Digest::from_raw_bytes([0u8; 32]), None);
+        assert_eq!(BiologicalContentDigest::from_raw_bytes([0u8; 32]), None);
+
+        // Leading 8-byte lane all-zero with non-zero tail folds w0 to 1.
+        let mut leading_zero = [0u8; 32];
+        leading_zero[31] = 0xAB;
+        let sha = Sha256Digest::from_raw_bytes(leading_zero).expect("non-zero tail");
+        let bio = BiologicalContentDigest::from_raw_bytes(leading_zero).expect("non-zero tail");
+        let mut expected = leading_zero;
+        expected[7] = 1;
+        assert_eq!(sha.to_bytes(), expected);
+        assert_eq!(bio.to_bytes(), expected);
+        assert_eq!(Sha256Digest::from_hex(&sha.to_hex()), Some(sha));
+        assert_eq!(BiologicalContentDigest::from_hex(&bio.to_hex()), Some(bio));
+
+        // Distinct Debug prefixes and Deserialize error messages.
+        assert!(format!("{sha:?}").starts_with("Sha256Digest("));
+        assert!(format!("{bio:?}").starts_with("BiologicalContentDigest("));
+        assert_eq!(format!("{sha}"), sha.to_hex());
+        assert_eq!(format!("{bio}"), bio.to_hex());
+
+        let sha_err = serde_json::from_str::<Sha256Digest>("\"bad\"").expect_err("invalid sha");
+        assert!(sha_err.to_string().contains("Invalid 64-char SHA-256 hex"));
+        let bio_err = serde_json::from_str::<BiologicalContentDigest>("\"bad\"")
+            .expect_err("invalid bio digest");
+        assert!(
+            bio_err
+                .to_string()
+                .contains("Invalid 64-char biological digest hex")
+        );
     }
 }
