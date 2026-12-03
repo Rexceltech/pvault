@@ -214,10 +214,6 @@ fn effective_count_scale(sampled_rows: u16, effective_neff: f32) -> f32 {
     (effective_neff.min(n_f)) / n_f
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Masked row counts <= 1024 fit losslessly in f32 mantissa"
-)]
 fn compute_column_match_info_bits(
     masks: &[SampledRowBitmask; 21],
     valid_mask: SampledRowBitmask,
@@ -312,10 +308,6 @@ fn compute_column_insertion_bits(
 /// Hoists the flat 1D `Vec<ColumnIndelProfile>` table in a single $O(L)$ pass over
 /// `col_residue_masks` and empirical `col_ins_counts` (`INV-EPISTASIS-HMM-INDEL-1`, `INV-S3A-3`).
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Masked row counts <= 1024 fit losslessly in f32 mantissa"
-)]
 pub(super) fn hoist_column_indel_profiles(
     centroid_residues: &[Residue],
     col_residue_masks: &[[SampledRowBitmask; 21]],

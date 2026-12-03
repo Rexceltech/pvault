@@ -254,7 +254,6 @@ fn push_or_merge_topology_span_with_gap(
 
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     reason = "seq_len_u16: u16 bounds 1-based TM span coordinates <= u16::MAX, and dg_mcal in [-20_000, +2_000] is exact in IEEE-754 f32"
 )]
 pub(super) fn append_tm_topology_spans(
@@ -440,10 +439,6 @@ const IDR_MAX_ORDER_RESIDUES: i32 = 5;
 const IDR_GAP_BRIDGE_RESIDUES: u16 = 5;
 
 #[inline]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "sum_q10 <= 117_300 and n_canon in 10..=20 are exact in IEEE-754 f32"
-)]
 fn seg20_canonical_entropy_bits(sum_q10: i32, n_canon: u8) -> f32 {
     let n_u = usize::from(n_canon);
     let h_bits = (SEG20_LOG2_N[n_u] - (sum_q10 as f32) / (f32::from(n_canon) * 1024.0)).max(0.0);
@@ -548,7 +543,6 @@ pub(super) fn append_seg_idr_topology_spans(
 
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     reason = "ctx.seq_len_u16: u16 bounds 1-based positions i + 1 <= u16::MAX, and prop_sum in [-22_100, +24_675] is exact in IEEE-754 f32"
 )]
 pub(super) fn append_idr_propensity_topology_spans(
@@ -806,10 +800,6 @@ pub struct IdrComponentProfile {
     pub top_idp25_score: Vec<f32>,
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "sum_q10 <= 117_300 and n_canon in 10..=20 are exact in IEEE-754 f32"
-)]
 fn fill_seg20_continuous_scores(residues: &[Residue], mature_start: usize, out: &mut [f32]) {
     let seq_len = residues.len().min(out.len());
     if seq_len.saturating_sub(mature_start) < SEG_IDR_WINDOW {
@@ -874,10 +864,6 @@ fn fill_seg20_continuous_scores(residues: &[Residue], mature_start: usize, out: 
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "prop_sum in [-22_100, +24_675] is exact in IEEE-754 f32"
-)]
 fn fill_top_idp25_continuous_scores(residues: &[Residue], mature_start: usize, out: &mut [f32]) {
     let seq_len = residues.len().min(out.len());
     if seq_len.saturating_sub(mature_start) < IDR_PROPENSITY_WINDOW {

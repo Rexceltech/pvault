@@ -813,10 +813,6 @@ fn window19_guarantees_hessa_tm(win: &[Option<u32>]) -> bool {
             dg_hi = dg_hi.max(v_hi);
         }
         sum_dg += dg_hi;
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "Hessa per-residue dg in [-500..=1900] is exact in IEEE-754 f32"
-        )]
         let (f_lo, f_hi) = (dg_lo as f32, dg_hi as f32);
         let s = HESSA_SIN_100[k];
         let c = HESSA_COS_100[k];
@@ -964,10 +960,6 @@ fn compute_both_termini_max_gravy_q(tokens: &[ParsedMotifToken]) -> Option<i8> {
             break;
         }
     }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "|sum_tenths| <= 64 * 45 = 2,880 and total_len * 10 <= 640 are exact in f32"
-    )]
     let max_gravy = (sum_tenths as f32) / ((total_len * 10) as f32);
     Some(quantize_hydropathy_i8((max_gravy + 1e-5).min(4.5)))
 }
@@ -1312,7 +1304,6 @@ pub(super) fn branch_terminal_lower_bounds(
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_possible_wrap,
-            clippy::cast_precision_loss,
             reason = "w_eff and unconstrained counts are <= 64, so casts to i32 and f32 are exact"
         )]
         let (worst_gravy, unc_f32) = {

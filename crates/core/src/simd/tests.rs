@@ -633,10 +633,6 @@ fn eval_u32_adj_diff_range_mask64_matches_scalar_across_bounds_and_active_masks(
 #[test]
 fn fast_exp_f32_scalar_matches_std_exp_within_tight_relative_error() {
     for step in -2500i32..=10_000 {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "bounded loop index [-2500..=10000] is exact in f32"
-        )]
         let u = (step as f32) * 0.001;
         let x = -u;
         let got = fast_exp_f32_scalar(x);

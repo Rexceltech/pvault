@@ -441,7 +441,6 @@ impl AaComposition {
         if len < 2 {
             return 0.0;
         }
-        #[expect(clippy::cast_precision_loss, reason = "len <= 1_310_700 < 2^24 exact")]
         let len_f = len as f32;
         let mut weighted_sum = 0.0f32;
         for (a, &cnt_a) in self.counts.iter().enumerate() {
@@ -668,10 +667,6 @@ impl AaComposition {
         static KNOT_WEIGHTS: std::sync::LazyLock<[KnotWeights; 17]> =
             std::sync::LazyLock::new(|| {
                 core::array::from_fn(|k| {
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "k in 0..17 is exact in IEEE-754 f64"
-                    )]
                     let ph_k = 5.50_f64 + 0.25_f64 * (k as f64);
                     KnotWeights {
                         n_term: core::array::from_fn(|i| {
@@ -878,9 +873,7 @@ impl AaComposition {
         if canon == 0 {
             return 0.0;
         }
-        #[expect(clippy::cast_precision_loss, reason = "|sum| <= 2_949_075 < 2^24")]
         let num = sum_tenths as f32;
-        #[expect(clippy::cast_precision_loss, reason = "canon*10 <= 13_107_000 < 2^24")]
         let den = (canon * 10) as f32;
         num / den
     }
@@ -900,7 +893,6 @@ impl AaComposition {
         if tot == 0 {
             return 0.0;
         }
-        #[expect(clippy::cast_precision_loss, reason = "tot <= 1_376_235 < 2^24")]
         let tot_f = tot as f32;
         (100.0 * f32::from(self.cys_count())) / tot_f
     }
@@ -920,9 +912,7 @@ impl AaComposition {
         let arom = u32::from(self.counts[Residue::F.as_usize()])
             + u32::from(self.counts[Residue::W.as_usize()])
             + u32::from(self.counts[Residue::Y.as_usize()]);
-        #[expect(clippy::cast_precision_loss, reason = "arom <= 196_605 < 2^24")]
         let arom_f = arom as f32;
-        #[expect(clippy::cast_precision_loss, reason = "tot: u32 pct denominator")]
         let tot_f = tot as f32;
         (100.0 * arom_f) / tot_f
     }
@@ -952,7 +942,6 @@ impl AaComposition {
         }
         let lut: &[f32; C_LOG2_C_LUT_LEN] = &C_LOG2_C_LUT;
         let canon_usize = canon as usize;
-        #[expect(clippy::cast_precision_loss, reason = "canon <= 1_310_700 < 2^24")]
         let canon_f32 = canon as f32;
 
         if canon_usize < C_LOG2_C_LUT_LEN {
@@ -1046,7 +1035,6 @@ impl AaComposition {
             + 3.9
                 * (f32::from(self.counts[Residue::I.as_usize()])
                     + f32::from(self.counts[Residue::L.as_usize()]));
-        #[expect(clippy::cast_precision_loss, reason = "canon <= 1_310_700 < 2^24")]
         let canon_f = canon as f32;
         (100.0 * weighted) / canon_f
     }
@@ -1066,7 +1054,6 @@ impl AaComposition {
         if tot == 0 {
             return 0.0;
         }
-        #[expect(clippy::cast_precision_loss, reason = "tot <= 1_376_235 < 2^24")]
         let tot_f = tot as f32;
         (100.0 * f32::from(self.pro_count())) / tot_f
     }
@@ -1154,7 +1141,6 @@ impl AaComposition {
         if mw <= 0.0 {
             return 0.0;
         }
-        #[expect(clippy::cast_precision_loss, reason = "eps <= 458_089_650 / mw_da")]
         let eps_f = eps as f32;
         eps_f / mw
     }
@@ -1185,7 +1171,6 @@ impl AaComposition {
         if mw <= 0.0 {
             return 0.0;
         }
-        #[expect(clippy::cast_precision_loss, reason = "counts <= 65_535 < 2^24 exact")]
         let eps = 5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
         eps / mw
     }
@@ -1207,7 +1192,6 @@ impl AaComposition {
             let a280 = if (n_w == 0 && n_y == 0 && n_c_pairs == 0) || total_len == 0 || mw <= 0.0 {
                 0.0
             } else {
-                #[expect(clippy::cast_precision_loss, reason = "counts <= 65_535 < 2^24 exact")]
                 let eps =
                     5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
                 eps / mw
@@ -1232,9 +1216,7 @@ impl AaComposition {
             sum_c_log2_c += lut[usize::from(cnt) & (C_LOG2_C_LUT_LEN - 1)];
             mass += f32::from(cnt) * RESIDUE_AVERAGE_MASS_DA[i];
         }
-        #[expect(clippy::cast_precision_loss, reason = "canon_len < 4_096 < 2^24 exact")]
         let canon_f32 = canon_len as f32;
-        #[expect(clippy::cast_precision_loss, reason = "|sum_tenths| <= 184_320 < 2^24")]
         let gravy = (sum_tenths as f32) / (canon_f32 * 10.0);
         let entropy_bits = if canon_len <= 1 {
             0.0
@@ -1247,7 +1229,6 @@ impl AaComposition {
         let a280 = if (n_w == 0 && n_y == 0 && n_c_pairs == 0) || total_len == 0 || mass <= 0.0 {
             0.0
         } else {
-            #[expect(clippy::cast_precision_loss, reason = "counts < 4_096 < 2^24 exact")]
             let eps = 5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
             eps / mass
         };
@@ -1270,9 +1251,7 @@ impl AaComposition {
             + u32::from(self.counts[Residue::E.as_usize()])
             + u32::from(self.counts[Residue::K.as_usize()])
             + u32::from(self.counts[Residue::R.as_usize()]);
-        #[expect(clippy::cast_precision_loss, reason = "charged <= 262_140 < 2^24")]
         let charged_f = charged as f32;
-        #[expect(clippy::cast_precision_loss, reason = "tot: u32 denominator")]
         let tot_f = tot as f32;
         charged_f / tot_f
     }
@@ -1285,10 +1264,6 @@ impl AaComposition {
 /// (`INV-KD19-INPLACE-PARITY-6`).
 #[inline]
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "sum_tenths in [-855, 855] is exact in IEEE-754 f32"
-)]
 pub fn max_hydropathy_window_19(residues: &[Residue]) -> f32 {
     let n = residues.len();
     if n == 0 {
@@ -1335,7 +1310,6 @@ pub fn instability_index_residues(residues: &[Residue]) -> f32 {
             sum += GURUPRASAD_DIWV_1990[a][b];
         }
     }
-    #[expect(clippy::cast_precision_loss, reason = "n <= u16::MAX < 2^24")]
     let n_f = n as f32;
     (10.0 / n_f) * sum
 }
@@ -1363,7 +1337,6 @@ pub fn instability_index_packed_5bit(packed_seq: &[u8], seq_len: usize) -> f32 {
         prev_code = Some(cur);
     });
 
-    #[expect(clippy::cast_precision_loss, reason = "seq_len <= u16::MAX < 2^24")]
     let len_f = seq_len as f32;
     (10.0 / len_f) * sum
 }
@@ -1378,10 +1351,6 @@ fn window_tenths_denom(win_len: usize) -> f32 {
 }
 
 #[inline]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "sum_tenths in [-855, 855] < 2^24"
-)]
 fn kd19_window_mean(sum_tenths: i32, denom: f32) -> f32 {
     (sum_tenths as f32) / denom
 }
@@ -1510,10 +1479,6 @@ pub const LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS: f64 = 0.5;
 /// (`sum(p) == 1`) holds by construction and `total <= 26 * u32::MAX < 2^37 < 2^53` fits
 /// losslessly in IEEE-754 `f64`. Returns `0.0` for all-zero histograms.
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "sum of 26 u32 counts is <= 26 * u32::MAX (< 2^37), fitting losslessly in IEEE-754 f64 mantissa (53 bits)"
-)]
 pub fn shannon_entropy_from_counts(counts: &[u32; Residue::COUNT]) -> f64 {
     let total: u64 = counts.iter().map(|&c| u64::from(c)).sum();
     if total == 0 {
@@ -1597,11 +1562,7 @@ pub fn is_low_complexity_sequence(residues: &[Residue]) -> bool {
 mod tests {
     use super::*;
 
-    fn parse_res(seq: &str) -> Vec<Residue> {
-        seq.bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid residue"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq as parse_res;
 
     #[test]
     fn test_short_and_x_masked_hydropathy_window_19_denominator() {

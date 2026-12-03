@@ -66,14 +66,14 @@ const _: () = assert!(core::mem::size_of::<Option<CorridorCertificateResult>>() 
 /// Returns the exact common prefix length of `a` and `b`.
 #[inline]
 #[must_use]
-pub(crate) fn common_prefix_len(a: &[Residue], b: &[Residue]) -> usize {
+fn common_prefix_len(a: &[Residue], b: &[Residue]) -> usize {
     a.iter().zip(b.iter()).take_while(|&(x, y)| x == y).count()
 }
 
 /// Returns the exact common suffix length of `a` and `b`.
 #[inline]
 #[must_use]
-pub(crate) fn common_suffix_len(a: &[Residue], b: &[Residue]) -> usize {
+fn common_suffix_len(a: &[Residue], b: &[Residue]) -> usize {
     a.iter()
         .rev()
         .zip(b.iter().rev())
@@ -1245,11 +1245,7 @@ mod tests {
     use crate::search::align_dp::seq_dp::align_with_trace_untrimmed_reference;
     use proptest::prelude::*;
 
-    fn parse_aa(s: &str) -> Vec<Residue> {
-        s.bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid aa"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq as parse_aa;
 
     fn pairs_from_centroid_alignment(aln: &CentroidAlignment) -> Vec<(u16, u16)> {
         let mut pairs = Vec::new();

@@ -2393,7 +2393,6 @@ fn collect_existing_coupling_distances(
 
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     reason = "Potts active column count K <= 256 fits losslessly in f64 and finite MI bits fit in f32"
 )]
 fn build_potts_ranked_couplings(
@@ -2879,10 +2878,6 @@ impl HoistedClusterEpistasisTable {
     ///
     /// Fails closed to `0.0` when fewer than `5` canonical amino-acid observations exist in `col_idx`.
     #[must_use]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "Bitmask popcounts <= 1024 are exact in IEEE-754 f32"
-    )]
     pub fn column_conservation(&self, col_idx: usize) -> f32 {
         const MIN_CANONICAL_OBS: u32 = 5;
         const LOG2_20: f32 = 4.321_928_f32;
@@ -5321,10 +5316,6 @@ impl HoistedClusterEpistasisTable {
     }
 
     #[inline]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "Row counts c_min <= 1024 fit losslessly in f32 mantissa"
-    )]
     fn double_mutant_synergy_from_cycle(
         c_min: u32,
         pmi_mut: f32,
@@ -6485,10 +6476,6 @@ pub fn strip_non_homologous_terminal_cassette_detailed<'a>(
 
 #[inline]
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Residue alignment counts <= MAX_CONSTRUCT_SEQ_LEN (16384) fit losslessly in f32 mantissa"
-)]
 fn pct_id_from_counts(exact: usize, total: usize) -> f32 {
     if total == 0 {
         0.0

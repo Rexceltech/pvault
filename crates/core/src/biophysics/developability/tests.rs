@@ -4,9 +4,7 @@ use super::super::compute_soluble_core_crop;
 use super::*;
 use crate::types::{PolypeptideSlice, Residue};
 
-fn parse_seq(s: &str) -> Vec<Residue> {
-    s.bytes().filter_map(Residue::from_ascii).collect()
-}
+use crate::test_helpers::parse_seq_lossy as parse_seq;
 
 fn full(seq: &[Residue]) -> PolypeptideSlice<'_> {
     PolypeptideSlice::full_length(seq)

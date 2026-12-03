@@ -440,10 +440,6 @@ pub fn hessa_segment_dg_kcal(residues: &[Residue]) -> Option<f32> {
     if !(HESSA_TM_MIN_LEN..=HESSA_TM_MAX_LEN).contains(&len) {
         return None;
     }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "dg_mcal is in [-20_000, +60_000], completely exact in IEEE-754 f32"
-    )]
     let kcal = (hessa_window_dg_mcal_generic(residues, 0, len) as f32) / 1000.0;
     Some(kcal)
 }
@@ -725,10 +721,6 @@ fn hessa_slice_meets_entropy_floor<T: HessaSeqElem>(sub: &[T]) -> bool {
     for &cnt in &counts {
         sum_c_log2_c += lut[usize::from(cnt)];
     }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "canon <= HESSA_TM_MAX_LEN (23), exact in IEEE-754 f32"
-    )]
     let canon_f32 = canon as f32;
     let entropy = ((lut[canon] - sum_c_log2_c) / canon_f32).max(0.0);
     entropy >= super::super::developability::SEG_APPLICABILITY_MIN_ENTROPY_BITS
@@ -968,10 +960,6 @@ fn extract_cleavage_straddling_hessa_tm1_dg_kcal(
             }
         }
     }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "dg_mcal in [-20_000, 0] is completely exact in IEEE-754 f32"
-    )]
     best_dg_mcal.map(|mcal| (mcal as f32) / 1000.0)
 }
 
@@ -2029,13 +2017,9 @@ pub fn eval_construct_topology_packed_with_sp(
 mod commit5_signalp_hmm_tests {
     use super::*;
     use crate::packed::pack_residues_5bit;
-    use crate::types::{PolypeptideSlice, Residue, SequenceTermini};
+    use crate::types::{PolypeptideSlice, SequenceTermini};
 
-    fn parse(seq: &str) -> Vec<Residue> {
-        seq.bytes()
-            .map(|b| Residue::from_ascii(b).expect("canonical residue"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq as parse;
 
     #[test]
     fn signalp_hmm_resolves_canaries_rejects_cytosolic_and_tm1_and_matches_packed_70() {

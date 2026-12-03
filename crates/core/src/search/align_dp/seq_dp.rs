@@ -162,16 +162,6 @@ fn align_query_to_centroid_with_seq_options_and_profile(
     (aln.pct_id >= opts.min_pct_id && aln.score >= opts.min_score).then_some(aln)
 }
 
-/// Aligns `query` against `scratch.target_aa` with explicit [`SeqAlignmentOptions`].
-#[must_use]
-pub fn align_query_to_scratch_target_with_score_floor(
-    query: &[Residue],
-    opts: SeqAlignmentOptions<'_>,
-    scratch: &mut AlignerScratch,
-) -> Option<CentroidAlignment> {
-    align_query_to_scratch_target_with_striped_profile(query, opts, None, scratch)
-}
-
 /// Aligns `query` against `scratch.target_aa` with explicit [`SeqAlignmentOptions`] and an
 /// optional hoisted [`StripedProfileI32`] for `> MAX_I16_SCORE_ONLY_DP_LEN` Pass-1 score gating
 /// (`INV-SIMD-DP-I32-LONG-1`).
@@ -1067,11 +1057,7 @@ pub fn align_query_local_sw_scratch_target(
 mod tests {
     use super::*;
 
-    fn parse_aa(s: &str) -> Vec<Residue> {
-        s.bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid aa"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq as parse_aa;
 
     #[test]
     fn test_align_pass1_stats_matches_full_traceback_bit_for_bit() {

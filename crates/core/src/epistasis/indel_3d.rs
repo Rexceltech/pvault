@@ -327,7 +327,6 @@ fn ca_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     reason = "Sampled register count <= 64 is exact in f64 and bounded bits fit cleanly in f32"
 )]
 pub(super) fn boltzmann_log_mean_exp_bits(scores: &[f32]) -> f32 {
@@ -839,10 +838,6 @@ impl InsertionScoreRequest<'_> {
 /// Evaluates un-damped Term B + Term C 3D insertion energy (`<= 0.0` bits) and junction confidence
 /// `c_junc` across unbroken `chain_seg_id` flanks with `O(1)`-memory cyclic indexing.
 #[inline]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Inserted residue length <= 16384 fits cleanly in f32"
-)]
 fn score_un_damped_insertion_3d(
     left_col: usize,
     right_col: usize,
@@ -1072,10 +1067,6 @@ pub(super) fn score_mpnn_3d_deletion_run(req: &Mpnn3dDeletionRequest<'_>) -> (f3
 /// `w_3D = c_junc` physical 3D insertion chemistry with `INDEL_MSA_WEIGHT_FLOOR` (`0.10`) on
 /// mapped unbroken junctions and full `1.0` monotonic fallback on unmapped/chain-broken junctions.
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Inserted residue length <= 16384 fits cleanly in f32"
-)]
 pub(super) fn score_mpnn_3d_insertion_run(
     left_r: usize,
     right_r: usize,
@@ -1112,11 +1103,7 @@ mod tests {
         evaluate_mpnn_3d_only_construct_with_options,
     };
 
-    fn parse_seq(s: &str) -> Vec<Residue> {
-        s.bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid residue"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq;
 
     fn uniform_profile(
         del_open: f32,

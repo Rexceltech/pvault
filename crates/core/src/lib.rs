@@ -17,6 +17,8 @@ pub mod search;
 pub mod sha256;
 pub mod simd;
 pub mod sort;
+#[cfg(test)]
+pub(crate) mod test_helpers;
 pub mod types;
 pub mod wire;
 
@@ -35,11 +37,11 @@ pub use biophysics::{
     SEG20_LOW_COMPLEXITY_SUM_Q10, SP_SCAN_WINDOW, SP_UNPACK_WINDOW, SignalPeptideOverride,
     SignalPeptideProvenance, SoaBiophysView, SoaChunk64EvalCtx, SolubleCoreCropDto,
     TerminalBiophysMetrics, TerminalMetricKind, TerminusKind, TopologyComponentMask,
-    TopologySpanDto, TopologySpanKind, black_mould_hydrophobicity,
-    compute_hydropathy_window_19_profile, compute_soluble_core_crop,
-    compute_soluble_core_crop_ignoring_tm, compute_soluble_core_crop_ignoring_tm_with_sp,
-    compute_soluble_core_crop_with_anchors, compute_soluble_core_crop_with_anchors_and_sp,
-    count_coiled_coils_28, count_coiled_coils_28_packed, count_residues_26, count_tm_helices_19,
+    TopologySpanDto, TopologySpanKind, compute_hydropathy_window_19_profile,
+    compute_soluble_core_crop, compute_soluble_core_crop_ignoring_tm,
+    compute_soluble_core_crop_ignoring_tm_with_sp, compute_soluble_core_crop_with_anchors,
+    compute_soluble_core_crop_with_anchors_and_sp, count_coiled_coils_28,
+    count_coiled_coils_28_packed, count_residues_26, count_tm_helices_19,
     count_tm_helices_19_packed_with_sp_hint, count_tm_helices_19_packed_with_sp_override,
     count_tm_helices_19_packed_with_termini, count_tm_helices_19_with_sp,
     counts_are_low_complexity, eval_construct_topology_packed_with_sp,
@@ -63,11 +65,10 @@ pub use search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, DpPathStats, EValueThreshold,
     KarlinAltschulStats, LocalCigarAlignment, MultiQueryKmerScorer, MurphyGroup, PrefilterOutcome,
     PrefilterScore, QueryKmerScorer, SYNCMER_BYPASS_QUERY_LEN, ScoringMode, SeqAlignmentOptions,
-    SyncmerBucketId, align_pssm_to_centroid_with_score_floor,
-    align_pssm_to_scratch_target_with_score_floor, align_query_to_centroid,
+    SyncmerBucketId, align_pssm_to_centroid_with_score_floor, align_query_to_centroid,
     align_query_to_centroid_with_options, align_query_to_centroid_with_seq_options,
-    align_query_to_centroid_with_threshold, align_query_to_scratch_target_with_score_floor,
-    compute_karlin_altschul_stats, compute_local_composition_bias,
-    extract_open_syncmers_packed_5bit, extract_open_syncmers_residues, homolog_centroid_len_bounds,
-    min_raw_score_for_e_value, with_tls_aligner_scratch,
+    align_query_to_centroid_with_threshold, compute_karlin_altschul_stats,
+    compute_local_composition_bias, extract_open_syncmers_packed_5bit,
+    extract_open_syncmers_residues, homolog_centroid_len_bounds, min_raw_score_for_e_value,
+    with_tls_aligner_scratch,
 };

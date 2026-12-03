@@ -2895,11 +2895,7 @@ mod tests {
         }
     }
 
-    fn parse_aa(s: &str) -> Vec<Residue> {
-        s.bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid aa"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq as parse_aa;
 
     fn parse_3di(s: &str) -> Vec<State3Di> {
         s.bytes()

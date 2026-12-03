@@ -4,9 +4,7 @@ use crate::prosite::{
 };
 use crate::types::{ClusterBiophysZone, PolypeptideSlice, SequenceTermini};
 
-fn parse_seq(s: &str) -> Vec<Residue> {
-    s.bytes().filter_map(Residue::from_ascii).collect()
-}
+use crate::test_helpers::parse_seq_lossy as parse_seq;
 
 fn full(seq: &[Residue]) -> PolypeptideSlice<'_> {
     PolypeptideSlice::full_length(seq)

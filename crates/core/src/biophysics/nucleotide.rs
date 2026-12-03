@@ -43,10 +43,6 @@ pub struct NucleotideLikelihoodEvidence {
 /// 5. Positive Neyman–Pearson log-likelihood ratio `sum log2(p_NT(x) / p_AA(x))` against
 ///    Swiss-Prot / Robinson–Robinson background amino-acid frequencies (`BLOSUM62_BG_PROBS`).
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Residue counts are bounded by MAX_SEQ_LEN (65,535) and fit exactly in f64 mantissa"
-)]
 pub fn evaluate_nucleotide_like_sequence(
     residues: &[Residue],
 ) -> Option<NucleotideLikelihoodEvidence> {

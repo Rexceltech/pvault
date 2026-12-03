@@ -261,10 +261,6 @@ fn is_self_complementary(seq: &[u8]) -> bool {
 ///
 /// Returns `None` if `seq` has length `< 2` or contains non-ACGTU bases.
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Primer lengths (2..=60 bp) convert losslessly to f64"
-)]
 pub fn santalucia_1998_tm_c(seq: &[u8], na_molar: f64, primer_conc_molar: f64) -> Option<f64> {
     let n = seq.len();
     if n < 2
@@ -382,10 +378,6 @@ fn free_mg_after_dntp_chelation(mg_total: f64, dntps: f64) -> f64 {
 ///   Owczarzy et al. (2008) Eqs. 16 & 18–20 competitive mixed-ion correction.
 /// - Regime 3 (`[Mon+] == 0` or `R >= 6.0`):
 ///   Owczarzy et al. (2008) Eq. 16 pure divalent `Mg2+` correction.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Oligo length (2..=60 bp) converts losslessly to f64"
-)]
 fn owczarzy_2008_inv_tm_correction(
     mon_molar: f64,
     mg_free_molar: f64,
@@ -440,10 +432,6 @@ fn owczarzy_2008_inv_tm_correction(
 /// Returns `None` if `seq.len() < 2`, contains non-ACGTU bases, or any buffer/thermodynamic bound
 /// is unphysical.
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Oligo length and GC base count (2..=60 bp) convert losslessly to f64"
-)]
 pub fn owczarzy_2008_tm_c(seq: &[u8], buf: PcrBufferConditions) -> Option<f64> {
     if !buf.monovalent_molar.is_finite()
         || buf.monovalent_molar < 0.0
@@ -677,10 +665,6 @@ fn max_3prime_hairpin_stem(primer: &[u8]) -> usize {
 }
 
 #[inline]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Complementarity stem lengths (4..=32 bp) convert losslessly to f64"
-)]
 fn stem_dimer_penalty(stem_bp: usize, both_3p_paired: bool) -> f64 {
     if stem_bp < MIN_DIMER_PENALTY_STEM_BP {
         return 0.0;
@@ -690,10 +674,6 @@ fn stem_dimer_penalty(stem_bp: usize, both_3p_paired: bool) -> f64 {
 }
 
 #[inline]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Hairpin stem lengths (4..=14 bp) convert losslessly to f64"
-)]
 fn hairpin_3prime_penalty(stem_bp: usize) -> f64 {
     if stem_bp < MIN_DIMER_PENALTY_STEM_BP {
         return 0.0;
@@ -734,10 +714,6 @@ fn single_primer_quality_penalty(codes: &[u8], gc_pct: f32) -> f64 {
     pen
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Primer length and GC count (0..=32 bp) convert losslessly to f32"
-)]
 fn enumerate_primer_candidates(template_5_to_3: &[u8]) -> PrimerCandidateList {
     let mut list = PrimerCandidateList::new();
     if template_5_to_3.len() < MIN_PRIMER_LEN {

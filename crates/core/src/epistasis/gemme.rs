@@ -755,10 +755,6 @@ fn quantize_p_dist(mismatches: u32, shared: u32) -> u32 {
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Column non-gap counts and homolog counts <= 4096 fit losslessly in f32 mantissa"
-)]
 fn prepare_normalized_gemme_msa(
     centroid_residues: &[Residue],
     flat_msa: &[u8],
@@ -1050,10 +1046,6 @@ fn fill_subtree_homologs_for_tree(
 
 /// Computes canonical Engelen (2009) all-subtree $T_{\text{JET}}(i) \in [0.0, 1.0]$ across up to
 /// [`MAX_GEMME_SUBTREES`] (`12`) 4-bin-stratified Joint Evolutionary Trees (`INV-GEMME-ALLSUBTREE-TJET-8`).
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Tree counts <= 12 fit losslessly in f32 mantissa"
-)]
 fn compute_joint_evolutionary_trace(
     msa: &PreparedGemmeMsa,
     distance_scope: GemmeDistanceScope,
@@ -1109,10 +1101,6 @@ fn compute_joint_evolutionary_trace(
     t_jet
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Sequence length and shared non-gap counts fit in f32 mantissa"
-)]
 fn fill_subtree_pairwise_distances(
     msa: &PreparedGemmeMsa,
     subtree_homologs: &[(usize, usize)],
@@ -1185,7 +1173,6 @@ fn find_best_upgma_merge_pair(
 /// Builds a compact L1-resident (`< 6 KiB`) deterministic UPGMA tree over `m <= 33` leaves
 /// (`leaf 0` = query) using in-place `33 × 33` active-slot compaction.
 #[expect(
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     reason = "m <= 33 and n_nodes <= 65 fit losslessly in u8/f32"
 )]

@@ -497,7 +497,6 @@ fn altschul_2001_effective_pairwise_area(
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     reason = "bit_score fits in f32 finite range and db_num_seqs is a continuous statistical search space multiplier"
 )]
 pub fn compute_local_pairwise_karlin_altschul_stats(
@@ -533,7 +532,6 @@ pub fn compute_local_pairwise_karlin_altschul_stats(
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     reason = "db_num_seqs is a continuous search space multiplier and clamped raw score fits in i32"
 )]
 pub fn min_local_pairwise_raw_score_for_e_value(
@@ -662,10 +660,6 @@ fn altschul_2001_effective_db_search_space(
 
 #[inline]
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "db_total_residues and db_num_seqs are continuous statistical search space sizes in Karlin-Altschul E-value calculation"
-)]
 fn resolve_db_effective_search_space(
     query_len: u16,
     target_len: u16,
@@ -942,10 +936,6 @@ pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) 
             for (&cnt, &score) in counts.iter().zip(row.iter()) {
                 win_score_sum += i32::from(cnt) * i32::from(score);
             }
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "win_score_sum is bounded by 20 * 11 = 220, exact in f32"
-            )]
             let local_mean = (win_score_sum as f32) / f32::from(canon_in_win - 1);
             let delta_s = (local_mean - BLOSUM62_BG_EXPECTED_SCORE[q_idx]).max(0.0);
             let max_drop = f32::from((row[q_idx] - 1).clamp(0, 6));

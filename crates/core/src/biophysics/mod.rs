@@ -236,19 +236,6 @@ pub const BLACK_MOULD_SHIFTED_HYDROPHOBICITY: [f32; 20] = [
     0.379,  // Y (19)
 ];
 
-/// Returns the glycine-zero-shifted Black & Mould (1991) hydrophobicity $\tilde{h}_a \in [-0.501, +0.499]$
-/// for `res` (`0.000` for `Gly` and non-canonical ambiguity codes such as `X`).
-#[inline]
-#[must_use]
-pub const fn black_mould_hydrophobicity(res: Residue) -> f32 {
-    let idx = res.as_usize();
-    if idx < 20 {
-        BLACK_MOULD_SHIFTED_HYDROPHOBICITY[idx]
-    } else {
-        0.0
-    }
-}
-
 /// Returns `true` iff `res` belongs to the closed nonpolar/aromatic sidechain set
 /// `{Phe, Ile, Trp, Tyr, Leu, Val, Met, Cys}` eligible to nucleate a `SAP-8Å` hydrophobic patch
 /// (excluding `Pro`, `Ala`, `Gly`, and polar/charged residues).
@@ -387,7 +374,6 @@ static C_LOG2_C_LUT: LazyLock<[f32; C_LOG2_C_LUT_LEN]> = LazyLock::new(|| {
             0.0
         } else {
             #[expect(
-                clippy::cast_precision_loss,
                 clippy::cast_possible_truncation,
                 reason = "c in 2..4096 is exact in f64; c * log2(c) <= 49,152 fits in f32 with 0.5 ULP rounding"
             )]
@@ -886,10 +872,6 @@ impl BiophysicsSummaryDto {
             || mw_seq_len_may_overflow(seq_len))
             && let Some(exact_mw) = ovf.lookup_mw_da(seq_id)
         {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "exact_mw for MAX_SEQ_LEN <= 65,535 is <= MAX_SEQ_MW_DA (16.0M Da) < 2^24 (exact in f32)"
-            )]
             {
                 self.mw_da = exact_mw as f32;
             }

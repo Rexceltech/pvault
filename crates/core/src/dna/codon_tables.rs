@@ -562,10 +562,6 @@ const _: () = {
 /// Returns `1.0` when zero degenerate codons exist (`L_deg == 0`).
 #[must_use]
 #[expect(
-    clippy::cast_precision_loss,
-    reason = "Degenerate codon count is bounded by MAX_SEQ_LEN (65,535) and fits exactly in f64"
-)]
-#[expect(
     clippy::cast_possible_truncation,
     reason = "CAI is mathematically bounded in (0.0, 1.0] and converts losslessly to f32"
 )]

@@ -1336,9 +1336,7 @@ mod tests {
         "YKNL"
     );
 
-    fn parse_seq(s: &str) -> Vec<Residue> {
-        s.bytes().filter_map(Residue::from_ascii).collect()
-    }
+    use crate::test_helpers::parse_seq_lossy as parse_seq;
 
     fn detect(seq_str: &str) -> Option<BuiltInFusionTagHit> {
         let res = parse_seq(seq_str);

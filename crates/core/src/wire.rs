@@ -755,10 +755,6 @@ mod tests {
     fn sample_helix_backbone(n: usize, offset_xyz: [f32; 3]) -> Vec<[[f32; 3]; 5]> {
         (0..n)
             .map(|i| {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "test fixture index <= 512 fits exactly in f32"
-                )]
                 let fi = i as f32;
                 let ang = fi * 1.745_329_3_f32;
                 let ca = [

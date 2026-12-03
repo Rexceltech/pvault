@@ -2154,7 +2154,7 @@ fn resolve_c_terminal_cassette(
 /// `MIN_MATURE_CORE_LEN` zero-clamping), used by [`super::fusion_tags`] to separate genuine
 /// biological cargo from opposite-terminus synthetic affinity cassettes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TerminalTagOnlyBounds {
+pub(super) struct TerminalTagOnlyBounds {
     pub n_tag_end: usize,
     pub c_tag_start: usize,
 }
@@ -2163,7 +2163,7 @@ pub(crate) struct TerminalTagOnlyBounds {
 /// `XhoI` `LE` scars before C-terminal poly-His) without protease absorption or `MIN_MATURE_CORE_LEN`
 /// zero-clamping (`INV-SEAM-3`).
 #[must_use]
-pub(crate) fn scan_terminal_tag_only_bounds(
+pub(super) fn scan_terminal_tag_only_bounds(
     residues: &[Residue],
     outer_sp_end: Option<u16>,
 ) -> TerminalTagOnlyBounds {

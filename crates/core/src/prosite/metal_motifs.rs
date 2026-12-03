@@ -226,9 +226,7 @@ pub fn has_canonical_fe_s_ligation_motif(residues: &[Residue]) -> bool {
 mod tests {
     use super::*;
 
-    fn parse(seq: &str) -> Vec<Residue> {
-        seq.bytes().filter_map(Residue::from_ascii).collect()
-    }
+    use crate::test_helpers::parse_seq_lossy as parse;
 
     #[test]
     fn detects_human_mt2a_polynuclear_thiolate_cage_and_rejects_isolated_free_thiols() {

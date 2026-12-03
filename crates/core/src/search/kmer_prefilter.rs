@@ -2217,9 +2217,7 @@ mod multi_scorer_tests {
     use crate::packed::pack_residues_5bit;
     use crate::types::Residue;
 
-    fn parse_seq(s: &str) -> Vec<Residue> {
-        s.bytes().filter_map(Residue::from_ascii).collect()
-    }
+    use crate::test_helpers::parse_seq_lossy as parse_seq;
 
     #[test]
     fn multi_query_kmer_scorer_single_pass_bitwise_parity_with_individual_scorers() {

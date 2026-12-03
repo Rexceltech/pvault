@@ -1168,9 +1168,7 @@ mod tests {
     };
     use crate::types::PolypeptideSlice;
 
-    fn parse_seq(s: &str) -> Vec<Residue> {
-        s.bytes().filter_map(Residue::from_ascii).collect()
-    }
+    use crate::test_helpers::parse_seq_lossy as parse_seq;
 
     #[test]
     fn retired_1d_hydrophobic_overhang_does_not_warn_on_insulin_b_or_gpx4_cropped() {

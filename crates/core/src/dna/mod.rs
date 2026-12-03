@@ -38,13 +38,12 @@ pub use primers::{
     SANTALUCIA_NN_DH_Q10, SANTALUCIA_NN_DS_Q10, TARGET_PRIMER_TM_C, design_cloning_primers,
     owczarzy_2008_tm_c, santalucia_1998_tm_c, validate_custom_overhang,
 };
+use transl_tables::{
+    AA_SYNONYM_COUNT, AA_SYNONYMOUS_CODONS, BASE_DEC_LUT, BASE_ENC_LUT, CODON_STR_TABLE,
+    TRANSL_TABLE_1, TRANSL_TABLE_11,
+};
 pub use transl_tables::{
-    AA_SYNONYM_COUNT, AA_SYNONYMOUS_CODONS, BASE_DEC_LUT, BASE_ENC_LUT, CODON_IDX_ATG,
-    CODON_IDX_GTG, CODON_IDX_TAA, CODON_IDX_TAG, CODON_IDX_TGA, CODON_IDX_TGG, CODON_IDX_TTG,
-    CODON_STOP_BYTE, CODON_STR_TABLE, DnaInputMode, DnaTranslTable, TRANSL_TABLE_1,
-    TRANSL_TABLE_11, codon_gc_count, codon_str, complement_ascii_base, complement_base_code,
-    decode_codon, encode_base, encode_codon, is_iupac_nucleotide_byte, is_stop_codon,
-    synonymous_codons_for_residue, translate_triplet,
+    DnaInputMode, DnaTranslTable, codon_str, is_iupac_nucleotide_byte, translate_triplet,
 };
 
 // Compile-time `< 4 KiB` total `.rodata` LUT ceiling (`INV-DNA-CODON-OPT-1`).
@@ -67,14 +66,10 @@ const _: () = assert!(DNA_RODATA_LUT_TOTAL_BYTES < 4_096);
 
 #[cfg(test)]
 mod tests {
+    use super::transl_tables::*;
     use super::*;
+    use crate::test_helpers::parse_seq as parse_aa;
     use crate::types::Residue;
-
-    fn parse_aa(seq: &str) -> Vec<Residue> {
-        seq.bytes()
-            .map(|b| Residue::from_ascii(b).expect("canonical AA"))
-            .collect()
-    }
 
     #[test]
     fn test_rodata_lut_footprint_strictly_under_4kib() {

@@ -48,8 +48,6 @@ pub use self::evaluator::*;
 pub use self::metal_motifs::{
     DenseCysThiolateCageWindow, detect_dense_cys_thiolate_cages, has_canonical_fe_s_ligation_motif,
 };
-/// Canonical alias for a compiled PROSITE / ELM / 3Di motif automaton (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
-pub type CompiledPrositePattern = PrositePattern;
 use self::parser::{
     MotifAlphabetMode, branch_terminal_lower_bounds, compute_branch_composition_bounds,
     compute_branch_electrostatic_bounds, detect_motif_dialect, expand_motif_alternations,

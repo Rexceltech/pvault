@@ -42,9 +42,6 @@ use super::composition::CoiledCoilOligomerState;
 use crate::types::{ConstructSpan1, Residue};
 use core::cell::RefCell;
 
-/// Total HMM state count (`state 0` background + `9` heptad blocks × `7` registers = `64`).
-pub const COILED_COIL_HMM_STATE_COUNT: usize = 64;
-
 /// Number of contiguous heptad blocks in the Delorenzi & Speed (2002) `MARCOIL` automaton.
 pub const COILED_COIL_HMM_BLOCKS: usize = 9;
 
@@ -521,10 +518,6 @@ fn compute_em_zones_at<T: HmmSeqElem>(seq: &[T], t: usize) -> [[f32; 8]; 4] {
 /// worst-case `O(L * eps_f32)` renormalization drift through `L = 65,535`.
 #[inline]
 fn dominance_gate_threshold(seq_len: usize) -> f64 {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "seq_len <= 65_535 (or realistic protein length < 2^52) is exact in IEEE-754 f64"
-    )]
     let margin = 1.0e-5 + 5.0e-7 * (seq_len as f64);
     core::f64::consts::LN_2 - margin
 }
@@ -533,10 +526,6 @@ fn dominance_gate_threshold(seq_len: usize) -> f64 {
 /// the `f32` transition constant used in both Stage-1 and Stage-2 Forward passes.
 #[inline]
 fn all_bg_log_weight(seq_len: usize) -> f64 {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "seq_len is exact in IEEE-754 f64 for all protein lengths < 2^52"
-    )]
     let len_f64 = seq_len as f64;
     len_f64 * f64::from(MARCOIL_P_BG_STAY).ln()
 }
@@ -1335,11 +1324,7 @@ mod tests {
     use crate::biophysics::coiled_coil_hmm_luts::MARCOIL_BG_FREQ_20;
     use crate::packed::pack_residues_5bit;
 
-    fn parse_seq(s: &str) -> Vec<Residue> {
-        s.bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid ASCII residue"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq;
 
     fn log_add(a: f64, b: f64) -> f64 {
         if a == f64::NEG_INFINITY {

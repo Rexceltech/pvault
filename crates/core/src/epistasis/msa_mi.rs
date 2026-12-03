@@ -81,10 +81,6 @@ impl SampledRowBitmask {
 /// over `n_ij` co-occurring non-gap rows (`RM-52`, `EPI-2`).
 #[inline]
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Row counts <= 1024 fit exactly in f32 mantissa"
-)]
 pub fn dirichlet_epistatic_probs(c_ab: u32, c_a: u32, c_b: u32, n_ij: u32) -> (f32, f32, f32) {
     const LAMBDA: f32 = EPISTASIS_DIRICHLET_LAMBDA;
     const AA_PRIOR: f32 = LAMBDA / 20.0;
@@ -101,10 +97,6 @@ pub fn dirichlet_epistatic_probs(c_ab: u32, c_a: u32, c_b: u32, n_ij: u32) -> (f
 /// and strictly monotonic log-odds across `c_a = 0, 1, 2` whenever `c_ab == 0`.
 #[inline]
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Row counts <= 1024 fit exactly in f32 mantissa"
-)]
 pub fn pairwise_epistatic_log2_bits(c_ab: u32, c_a: u32, c_b: u32, n_ij: u32) -> f32 {
     const LAMBDA: f32 = EPISTASIS_DIRICHLET_LAMBDA;
     const PAIR_PRIOR: f32 = LAMBDA / 400.0;
@@ -126,10 +118,6 @@ struct BitmaskMiLookups {
     count_log2_count: [f64; MAX_EPISTASIS_SAMPLED_ROWS + 1],
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "k <= 1024 fits losslessly in f64"
-)]
 static BITMASK_MI_LOOKUPS: std::sync::LazyLock<BitmaskMiLookups> = std::sync::LazyLock::new(|| {
     let mut log2_count = [0.0f64; MAX_EPISTASIS_SAMPLED_ROWS + 1];
     let mut count_log2_count = [0.0f64; MAX_EPISTASIS_SAMPLED_ROWS + 1];
@@ -312,10 +300,6 @@ pub fn compute_damped_mi_matrix_from_bitmasks(
 }
 
 #[inline]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Popcnt <= 1024 fits exactly in f32 mantissa"
-)]
 fn column_bitmask_shannon_entropy_bits(masks: &[SampledRowBitmask; 21]) -> (usize, f32) {
     let n_non_gap = masks[NON_GAP_BITMASK_SLOT].popcnt();
     if n_non_gap == 0 {
@@ -362,7 +346,6 @@ pub fn compute_apc_marginals_and_coupled_pairs_from_bitmasks(
 /// coupled pairs, and the parallel per-edge `mi_apc_bits` weights aligned 1:1 with `csr.neighbors`.
 #[must_use]
 #[expect(
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     reason = "Active column count m <= 256, column indices <= u16::MAX, and MI values fit in f32/f64"
 )]

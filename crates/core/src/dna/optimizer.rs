@@ -806,10 +806,6 @@ fn five_prime_max_hairpin_stem_bp(dna: &[u8]) -> u8 {
 }
 
 /// Computes overall GC% and 50-bp sliding-window `(min_gc_pct, max_gc_pct)`.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Base counts are bounded by 49,155 bp and fit cleanly in f32"
-)]
 fn compute_gc_window_stats(dna: &[u8]) -> (f32, f32, f32) {
     let n = dna.len();
     if n == 0 {
@@ -1462,10 +1458,6 @@ impl<'a> OptimizerState<'a> {
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Running base counts are bounded by 49,155 bp and fit cleanly in f32"
-)]
 fn choose_initial_codon(
     res: Residue,
     host: DnaCodonHost,

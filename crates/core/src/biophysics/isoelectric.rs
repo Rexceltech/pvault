@@ -295,10 +295,6 @@ impl LinearPiPredicate {
 /// quantization of `pi_q: u8` (`0..=255`, representing `2.00 + 0.05 * pi_q`) with zero runtime `powf` calls.
 static PI_QUANT_CUTPOINTS: LazyLock<[PiCutPoint; 255]> = LazyLock::new(|| {
     core::array::from_fn(|q| {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "q in 0..255 fits in f32 without precision loss"
-        )]
         let cut_ph = 2.025 + 0.05 * (q as f32);
         PiCutPoint::at_ph(cut_ph)
     })
@@ -369,10 +365,6 @@ fn scan_composition_short_le19(residues: &[Residue]) -> CompositionHydroScan {
         - u32::from(non_canonical);
     let mut counts = [0u16; 20];
     counts.copy_from_slice(&bins[..20]);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "window_sum in [-855, 855] and residues.len() * 10 <= 190 are exact in f32"
-    )]
     let max_hydro_19 = if residues.is_empty() {
         0.0
     } else {
@@ -484,10 +476,6 @@ pub(super) fn scan_composition_hydro_and_tm_gate(residues: &[Residue]) -> Compos
         - u32::from(comp.sec_count)
         - u32::from(comp.pyl_count)
         - u32::from(comp.non_canonical);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "max_sum_19 in [-855, 855] is exact in f32"
-    )]
     let max_hydro_19 = (max_sum_19 as f32) / 190.0;
     let tm_gate =
         if min_shifted_diff <= HESSA_TM_INIT_THRESHOLD_MCAL - HESSA_SHIFTED_FLOOR_OFFSET_MIN_MCAL {
@@ -580,7 +568,6 @@ pub fn quantize_centroid_mean_res_mass(centroid: &[Residue]) -> u8 {
     if tot == 0 {
         return 103;
     }
-    #[expect(clippy::cast_precision_loss, reason = "tot <= 65,535 fits in f32")]
     let mean_mass = ((comp.molecular_weight_da() - TERMINAL_WATER_MASS_DA) / (tot as f32))
         .clamp(57.0, 187.769_23);
     #[expect(
@@ -599,10 +586,6 @@ pub(super) const MEAN_RES_MASS_DA_LUT: [f32; 256] = {
     let mut table = [0.0f32; 256];
     let mut q = 0usize;
     while q < 256 {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "q is in 0..256, which is exact in f32"
-        )]
         {
             table[q] = 57.0 + ((q as f32) / 1.95);
         }

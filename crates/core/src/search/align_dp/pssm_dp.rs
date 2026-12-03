@@ -502,10 +502,6 @@ impl ProjectedSeedMsa {
     ///
     /// Index `0` of `weights` is the query sequence; indices `1..=row_meta.len()` correspond to kept rows.
     /// `seed_mean_diversity` has length `row_meta.len()`.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "Sequence and column counts are <= 65535 and fit exactly in f32 mantissa"
-    )]
     fn compute_sequence_weights_and_diversity(&self, query: &[Residue]) -> (Vec<f32>, Vec<f32>) {
         let q_len = query.len();
         let n_rows = self.row_meta.len();
@@ -607,7 +603,6 @@ impl ProjectedSeedMsa {
 
     #[expect(
         clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
         reason = "Derived gap_open is explicitly clamped to [-14.0, -7.0] before casting to i8"
     )]
     fn derive_col_gap_penalties(&self, q_len: usize) -> Vec<QueryColGapPenalty> {
@@ -688,10 +683,6 @@ impl PartialEq for QueryPssmProfile {
 
 impl Eq for QueryPssmProfile {}
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "rows.len() <= 65535 fits in f64 without precision loss"
-)]
 fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
     if rows.is_empty() {
         return BLOSUM62_UNGAPPED_LAMBDA;
@@ -851,7 +842,6 @@ fn extract_profile_column_consensus(row: &[i8; Residue::COUNT]) -> (u8, i8) {
 /// - Bit-exact agreement with single-sequence `compute_local_composition_bias` whenever
 ///   `rows[j] == BLOSUM62_SCORES[query[j]]`.
 #[expect(
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     reason = "win_score_sum (<= 2560) and bg_permil_sum (<= 128000) fit exactly in 24-bit f32 mantissa; clamped delta in [0.0, 6.0] fits in i8"
 )]
@@ -977,10 +967,6 @@ const fn col_gap_lambda_ratio(gap: QueryColGapPenalty) -> f64 {
 /// columns `-14/-2`; equals exact `r(g)` when all `L` columns share uniform softened `gap_open = g`)
 /// while reflecting that localized loop softening flanked by tightened core helices does not cause
 /// the uniform-softening global phase-transition collapse of $\lambda$.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "q_len and n_soft <= 65535 fit exactly in f64 mantissa"
-)]
 fn compute_gap_lambda_attenuation(q_len: usize, col_gaps: &[QueryColGapPenalty]) -> f64 {
     if q_len == 0 {
         return 1.0;
@@ -1460,10 +1446,6 @@ impl QueryPssmProfile {
     /// `g_{c,a} = sum_b f_{c,b} * q(a | b)`, `Q_{c,a} = (alpha * f_{c,a} + beta * g_{c,a}) / (alpha + beta)`,
     /// and log-odds `round(ln(Q_{c,a} / p_a) / lambda_u)` (`lambda_u = 0.3176`) clamped to `[-12, 15]`.
     #[must_use]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "u32 sum of 20 u16 counts is <= 1,310,700 and fits exactly in 24-bit f32 mantissa"
-    )]
     pub fn column_from_counts(
         q_res: Residue,
         col_counts: &[u16; Residue::COUNT],
@@ -1497,10 +1479,6 @@ impl QueryPssmProfile {
     /// Runs in a single $O(L \cdot S)$ pass with `4 * query.len()` bytes of transient scratch and
     /// returns `1.0` when `query` or `seeds` is empty.
     #[must_use]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "Query length <= 65535 and sum of per-column diversities (<= 20 * 65535) fit exactly in f32 mantissa"
-    )]
     pub fn mean_centroid_column_diversity(
         query: &[Residue],
         seeds: &[PssmSeedCentroid<'_>],
@@ -1781,31 +1759,6 @@ pub fn align_pssm_to_centroid_with_score_floor(
         aln.core_pct_id = aln.compute_core_pct_id(query, bins);
     }
     (aln.pct_id >= opts.min_pct_id && aln.score >= effective_min_score).then_some(aln)
-}
-
-/// Aligns `query` using `pssm` against `scratch.target_aa` with an explicit `min_score` Pass-1 gate
-/// and optional precomputed composition bias (`INV-DP-SCORE-GATE-1`).
-#[must_use]
-pub fn align_pssm_to_scratch_target_with_score_floor(
-    query: &[Residue],
-    pssm: &QueryPssmProfile,
-    opts: PssmAlignmentOptions<'_>,
-    min_score: i32,
-    precomputed_comp_bias: Option<&[i8]>,
-    scratch: &mut AlignerScratch,
-) -> Option<CentroidAlignment> {
-    let target_aa = core::mem::take(&mut scratch.target_aa);
-    let res = align_pssm_to_centroid_with_score_floor(
-        query,
-        pssm,
-        &target_aa,
-        opts,
-        min_score,
-        precomputed_comp_bias,
-        scratch,
-    );
-    scratch.target_aa = target_aa;
-    res
 }
 
 #[inline]

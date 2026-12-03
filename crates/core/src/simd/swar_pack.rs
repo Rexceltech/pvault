@@ -12,7 +12,7 @@ pub(super) const LANE12_LSB_5BIT: u64 = 0x0084_2108_4210_8421;
 pub(super) const LANE12_MSB_5BIT: u64 = 0x0842_1084_2108_4210;
 pub(super) const LANE12_LOW4_5BIT: u64 = 0x07BD_EF7B_DEF7_BDEF;
 /// 60-bit mask covering 12 packed 5-bit residue lanes (`12 * 5 = 60` bits) inside a `u64`.
-pub const MASK_60BIT_12LANES: u64 = 0x0FFF_FFFF_FFFF_FFFF;
+pub(crate) const MASK_60BIT_12LANES: u64 = 0x0FFF_FFFF_FFFF_FFFF;
 
 /// Checks in parallel directly on a packed 40-bit (8 x 5-bit lane) word `w` whether all 8 lanes
 /// hold valid `Residue` discriminants (`< 26`) without butterfly unpacking.
@@ -21,7 +21,7 @@ pub const MASK_60BIT_12LANES: u64 = 0x0FFF_FFFF_FFFF_FFFF;
 /// are both `1`, and at least one of bit 2 (`4`) or bit 1 (`2`) is `1`.
 #[inline]
 #[must_use]
-pub const fn packed_8x_5bit_all_below_26(w: u64) -> bool {
+pub(crate) const fn packed_8x_5bit_all_below_26(w: u64) -> bool {
     ((w & (w << 1) & ((w << 2) | (w << 3))) & LANE_MSB_5BIT) == 0
 }
 
@@ -29,7 +29,7 @@ pub const fn packed_8x_5bit_all_below_26(w: u64) -> bool {
 /// 5-bit lanes equals `code` (`0..32`) without butterfly unpacking.
 #[inline]
 #[must_use]
-pub const fn packed_8x_5bit_has_lane_eq(w: u64, code: u8) -> bool {
+pub(crate) const fn packed_8x_5bit_has_lane_eq(w: u64, code: u8) -> bool {
     let x = w ^ (code as u64).wrapping_mul(LANE_LSB_5BIT);
     (x.wrapping_sub(LANE_LSB_5BIT) & !x & LANE_MSB_5BIT) != 0
 }
@@ -39,7 +39,7 @@ pub const fn packed_8x_5bit_has_lane_eq(w: u64, code: u8) -> bool {
 /// with zero cross-lane borrow.
 #[inline]
 #[must_use]
-pub const fn packed_8x_5bit_lane_eq_mask(w: u64, code: u8) -> u64 {
+pub(crate) const fn packed_8x_5bit_lane_eq_mask(w: u64, code: u8) -> u64 {
     let x = w ^ (code as u64).wrapping_mul(LANE_LSB_5BIT);
     !(x | ((x & LANE_LOW4_5BIT).wrapping_add(LANE_LOW4_5BIT))) & LANE_MSB_5BIT
 }
@@ -48,7 +48,7 @@ pub const fn packed_8x_5bit_lane_eq_mask(w: u64, code: u8) -> u64 {
 /// `lane_k(w_lead) == lead_code` AND `lane_k(w_trail) == trail_code` without unpacking.
 #[inline]
 #[must_use]
-pub const fn packed_8x_5bit_has_pair_eq(
+pub(crate) const fn packed_8x_5bit_has_pair_eq(
     w_lead: u64,
     lead_code: u8,
     w_trail: u64,
@@ -63,7 +63,7 @@ pub const fn packed_8x_5bit_has_pair_eq(
 /// `lane_k(w_lead) == lead_code` AND `lane_k(w_trail) == trail_code`, with zero cross-lane borrow.
 #[inline]
 #[must_use]
-pub const fn packed_8x_5bit_pair_eq_mask(
+pub(crate) const fn packed_8x_5bit_pair_eq_mask(
     w_lead: u64,
     lead_code: u8,
     w_trail: u64,
@@ -78,7 +78,7 @@ pub const fn packed_8x_5bit_pair_eq_mask(
 /// the 12 5-bit lanes equals `code` (`0..32`) without unpacking (`INV-SWAR12-5BIT-SAFETY`).
 #[inline]
 #[must_use]
-pub const fn packed_12x_5bit_has_lane_eq(w60: u64, code: u8) -> bool {
+pub(crate) const fn packed_12x_5bit_has_lane_eq(w60: u64, code: u8) -> bool {
     let x = w60 ^ (code as u64).wrapping_mul(LANE12_LSB_5BIT);
     (x.wrapping_sub(LANE12_LSB_5BIT) & !x & LANE12_MSB_5BIT) != 0
 }
@@ -88,7 +88,7 @@ pub const fn packed_12x_5bit_has_lane_eq(w60: u64, code: u8) -> bool {
 /// with zero cross-lane borrow (`INV-SWAR12-5BIT-SAFETY`).
 #[inline]
 #[must_use]
-pub const fn packed_12x_5bit_lane_eq_mask(w60: u64, code: u8) -> u64 {
+pub(crate) const fn packed_12x_5bit_lane_eq_mask(w60: u64, code: u8) -> u64 {
     let x = w60 ^ (code as u64).wrapping_mul(LANE12_LSB_5BIT);
     !(x | ((x & LANE12_LOW4_5BIT).wrapping_add(LANE12_LOW4_5BIT))) & LANE12_MSB_5BIT
 }
@@ -98,7 +98,7 @@ pub const fn packed_12x_5bit_lane_eq_mask(w60: u64, code: u8) -> u64 {
 /// without unpacking (`INV-SWAR12-5BIT-SAFETY`).
 #[inline]
 #[must_use]
-pub const fn packed_12x_5bit_has_pair_eq(
+pub(crate) const fn packed_12x_5bit_has_pair_eq(
     w_lead60: u64,
     lead_code: u8,
     w_trail60: u64,
@@ -114,7 +114,7 @@ pub const fn packed_12x_5bit_has_pair_eq(
 /// `lane_k(w_trail60) == trail_code`, with zero cross-lane borrow (`INV-SWAR12-5BIT-SAFETY`).
 #[inline]
 #[must_use]
-pub const fn packed_12x_5bit_pair_eq_mask(
+pub(crate) const fn packed_12x_5bit_pair_eq_mask(
     w_lead60: u64,
     lead_code: u8,
     w_trail60: u64,
@@ -131,7 +131,7 @@ pub const fn packed_12x_5bit_pair_eq_mask(
 /// Each output byte holds a value in `0..=31` (`0x1F`).
 #[inline]
 #[must_use]
-pub const fn unpack_5bit_8x_swar(w: u64) -> u64 {
+const fn unpack_5bit_8x_swar(w: u64) -> u64 {
     // Keep lowest 40 bits (two 20-bit halves: residues 0..4 and 4..8)
     let x0 = w & 0x0000_00FF_FFFF_FFFF;
     // Step 1: separate the two 20-bit halves into the low 20 bits of each 32-bit dword
@@ -149,14 +149,14 @@ pub const fn unpack_5bit_8x_swar(w: u64) -> u64 {
 /// and `31 + 102 = 133 < 256` never overflows into the next byte.
 #[inline]
 #[must_use]
-pub const fn all_8_residues_valid_swar(unpacked_u64: u64) -> bool {
+const fn all_8_residues_valid_swar(unpacked_u64: u64) -> bool {
     (unpacked_u64.wrapping_add(0x6666_6666_6666_6666) & 0x8080_8080_8080_8080) == 0
 }
 
 /// Decodes 8 consecutive `Residue` values from the low 40 bits of `w` if all 8 5-bit codes are `< 26`.
 #[inline]
 #[must_use]
-pub const fn decode_8_residues_swar(w: u64) -> Option<[Residue; 8]> {
+pub(crate) const fn decode_8_residues_swar(w: u64) -> Option<[Residue; 8]> {
     let unpacked = unpack_5bit_8x_swar(w);
     if !all_8_residues_valid_swar(unpacked) {
         return None;
@@ -186,7 +186,7 @@ pub const fn residue_slice_as_u8(slice: &[Residue]) -> &[u8] {
 /// Zero-copy view of a `&[State3Di]` slice as its underlying `#[repr(u8)]` discriminant bytes (`0..=20`).
 #[inline]
 #[must_use]
-pub const fn state3di_slice_as_u8(slice: &[State3Di]) -> &[u8] {
+pub(crate) const fn state3di_slice_as_u8(slice: &[State3Di]) -> &[u8] {
     // SAFETY: `State3Di` is `#[repr(u8)]` with size 1 and alignment 1 (enforced by compile-time assertions above),
     // and every `State3Di` value is an initialized `u8` in `0..=20`. Reinterpreting `&[State3Di]`
     // of length `slice.len()` as `&[u8]` of the same length and lifetime is sound.
@@ -305,7 +305,7 @@ fn extend_residues_with_lut32(out: &mut Vec<u8>, residues: &[Residue], lut: &[u8
 /// remain, returning the residue index (`0`, `8`, `16`, ...) where block processing stopped so the
 /// caller can process the `< 8` residue tail via [`unpack_residue_at`].
 #[inline]
-pub fn visit_packed_residue_blocks_5bit<B>(packed: &[u8], len: u16, mut on_block: B) -> u16
+pub(crate) fn visit_packed_residue_blocks_5bit<B>(packed: &[u8], len: u16, mut on_block: B) -> u16
 where
     B: FnMut(u16, [Residue; 8]),
 {
@@ -411,7 +411,7 @@ where
 /// into a stack buffer `out: &mut [Residue; 64]` using bit-shifted 8-residue SWAR (`decode_8_residues_swar`).
 #[inline]
 #[must_use]
-pub fn unpack_packed_window_fixed64(
+pub(crate) fn unpack_packed_window_fixed64(
     packed: &[u8],
     win_start: usize,
     win_len: usize,
@@ -553,14 +553,14 @@ pub fn unpack_packed_residue_window_5bit(
 /// (`20 + 107 = 127 < 128`, `21 + 107 = 128`), and `31 + 107 = 138 < 256` never overflows.
 #[inline]
 #[must_use]
-pub const fn all_8_state3di_valid_swar(unpacked_u64: u64) -> bool {
+const fn all_8_state3di_valid_swar(unpacked_u64: u64) -> bool {
     (unpacked_u64.wrapping_add(0x6B6B_6B6B_6B6B_6B6B) & 0x8080_8080_8080_8080) == 0
 }
 
 /// Decodes 8 consecutive `State3Di` values from the low 40 bits of `w` if all 8 5-bit codes are `< 21`.
 #[inline]
 #[must_use]
-pub const fn decode_8_state3di_swar(w: u64) -> Option<[State3Di; 8]> {
+pub(crate) const fn decode_8_state3di_swar(w: u64) -> Option<[State3Di; 8]> {
     let unpacked = unpack_5bit_8x_swar(w);
     if !all_8_state3di_valid_swar(unpacked) {
         return None;
@@ -574,7 +574,11 @@ pub const fn decode_8_state3di_swar(w: u64) -> Option<[State3Di; 8]> {
 
 /// Visits up to `len` 5-bit packed `State3Di` tokens in `packed` in exact sequential order `0..len`.
 #[inline]
-pub fn visit_packed_3di_5bit<F>(packed: &[u8], len: u16, mut visitor: F) -> ControlFlow<(), u16>
+pub(crate) fn visit_packed_3di_5bit<F>(
+    packed: &[u8],
+    len: u16,
+    mut visitor: F,
+) -> ControlFlow<(), u16>
 where
     F: FnMut(u16, State3Di) -> ControlFlow<()>,
 {
@@ -665,7 +669,7 @@ const MUL_5BIT_SHIFT_U16: [u16; 8] = [
 ///
 /// Returns `false` without reading out of bounds if `packed.len() < (out.len() * 5).div_ceil(8)`.
 #[inline]
-pub fn unpack_5bit_to_u8_scalar(packed: &[u8], out: &mut [u8]) -> bool {
+pub(crate) fn unpack_5bit_to_u8_scalar(packed: &[u8], out: &mut [u8]) -> bool {
     let req_bytes = (out.len().saturating_mul(5)).div_ceil(8);
     if packed.len() < req_bytes {
         return false;
@@ -835,7 +839,7 @@ fn unpack_5bit_to_u8_wasm_simd128(packed: &[u8], out: &mut [u8]) -> (usize, usiz
 ///
 /// Returns `false` without reading out of bounds if `packed.len() < (out.len() * 5).div_ceil(8)`.
 #[inline]
-pub fn unpack_5bit_to_u8(packed: &[u8], out: &mut [u8]) -> bool {
+pub(crate) fn unpack_5bit_to_u8(packed: &[u8], out: &mut [u8]) -> bool {
     let req_bytes = (out.len().saturating_mul(5)).div_ceil(8);
     if packed.len() < req_bytes {
         return false;

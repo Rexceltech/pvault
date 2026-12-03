@@ -76,10 +76,6 @@ pub const MIN_POTTS_PSEUDOCOUNT_LAMBDA: f32 = 0.01;
 /// Canonical Morcos et al. (2011) `mfDCA` pseudocount shrinkage weight ($\lambda = 0.5$).
 pub const DEFAULT_POTTS_PSEUDOCOUNT_LAMBDA: f32 = 0.5;
 
-/// Canonical Morcos et al. (2011) / Baldassi et al. (2014) / Hopf et al. (2017) minimum non-gap
-/// column occupancy (`50%`) for automatic Potts active-column selection.
-pub const POTTS_MIN_COL_OCCUPANCY: f32 = 0.50;
-
 /// Strict SPD Cholesky pivot threshold (`1e-10`).
 const POTTS_CHOLESKY_PIVOT_EPS: f64 = 1e-10;
 
@@ -931,7 +927,6 @@ pub fn validate_active_cols_bitmask_support(
 /// (`INV-POTTS-OCC50-SCOPE-4`).
 #[must_use]
 #[expect(
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     reason = "Sampled row counts <= 1024 fit losslessly in f32 and active column indices are filtered to < u16::MAX"
 )]
@@ -1014,7 +1009,6 @@ pub fn select_potts_active_columns_from_bitmasks(
 /// index (`INV-POTTS-OCC50-SCOPE-4`).
 #[must_use]
 #[expect(
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     reason = "Sampled row counts <= 1024 fit losslessly in f32 and active column indices are filtered to < u16::MAX"
 )]
@@ -2210,7 +2204,6 @@ fn solve_dual_woodbury(
 /// the finalized solution into a compact `f32` [`PottsDirectCouplingModel`].
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     reason = "Active column count K <= 256 fits cleanly in f64/u16, and finite zero-sum Potts parameters fit in f32"
 )]
 fn finalize_potts_model(

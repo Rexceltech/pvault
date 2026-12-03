@@ -325,10 +325,7 @@ pub type MemberPos0 = Pos0<Member>;
 pub type MemberPos1 = Pos1<Member>;
 pub type QueryCol0 = Pos0<QueryCol>;
 pub type QueryCol1 = Pos1<QueryCol>;
-pub type CargoPos0 = Pos0<Cargo>;
-pub type CargoPos1 = Pos1<Cargo>;
 pub type CroppedPos0 = Pos0<Cropped>;
-pub type CroppedPos1 = Pos1<Cropped>;
 
 /// Canonical domain-specific `0-based` half-open span aliases (`[start, start + len)`, `4 B`).
 pub type CanonicalSpan0 = Span0<Canonical>;
@@ -337,8 +334,6 @@ pub type ModelAtomSpan0 = Span0<ModelAtom>;
 pub type CentroidColSpan0 = Span0<CentroidCol>;
 pub type MemberSpan0 = Span0<Member>;
 pub type QueryColSpan0 = Span0<QueryCol>;
-pub type CargoSpan0 = Span0<Cargo>;
-pub type CroppedSpan0 = Span0<Cropped>;
 
 /// Canonical domain-specific `1-based` closed span aliases (`[start, end]`, `4 B`).
 pub type CanonicalSpan1 = Span1<Canonical>;
@@ -346,9 +341,6 @@ pub type ConstructSpan1 = Span1<Construct>;
 pub type ModelAtomSpan1 = Span1<ModelAtom>;
 pub type CentroidColSpan1 = Span1<CentroidCol>;
 pub type MemberSpan1 = Span1<Member>;
-pub type QueryColSpan1 = Span1<QueryCol>;
-pub type CargoSpan1 = Span1<Cargo>;
-pub type CroppedSpan1 = Span1<Cropped>;
 
 /// Zero-cost borrowed per-residue boolean mask tagged with coordinate frame `F` (`INV-SEAM-2`).
 pub struct FrameMaskRef<'a, F> {
@@ -2146,12 +2138,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn parse_seq(ascii: &str) -> Vec<Residue> {
-        ascii
-            .bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid residue ASCII"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq;
 
     #[test]
     fn mutagenesis_span_input_deser_errors_distinguish_inverted_zero_and_shape() {

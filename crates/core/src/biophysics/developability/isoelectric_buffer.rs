@@ -37,8 +37,6 @@ pub const EXTREME_ISOELECTRIC_HALF_WIDTH_X100: i32 = 30;
 /// centi-pH = `>= 0.20 pH`, guaranteeing `>= 0.10 pH` operational clearance on both sides of the
 /// midpoint) for cytosolic heteromer co-lysis (`INV-W3B-COMPLEX-BUFFER-BANDS-2`).
 pub const MIN_COMPLEX_SAFE_WINDOW_WIDTH_X100: i32 = 20;
-/// Isoelectric proximity half-width (`|pH - pI| <= 0.50`) in floating-point pH units.
-pub const ISOELECTRIC_CRASH_PI_MARGIN: f64 = 0.50;
 
 /// Closed 1-byte niche classification of physiological `pH 7.40` Bjellqvist isoelectric proximity
 /// (`size_of::<BufferZoneVerdict>() == 1`, `size_of::<Option<BufferZoneVerdict>>() == 1`,
@@ -127,13 +125,6 @@ pub fn classify_buffer_zone_ph74(active_pi: f32) -> BufferZoneVerdict {
 pub fn ph_x100_at_grid_index(m: usize) -> i32 {
     let clamped = m.min(PH_GRID_POINTS - 1);
     i32::from(PH_GRID_MIN_X100) + (clamped as i32) * i32::from(PH_GRID_STEP_X100)
-}
-
-/// Converts grid index `m` (`0..=50`) into exact IEEE-754 `f64` pH (`(600 + 5 * m) / 100.0`).
-#[inline]
-#[must_use]
-pub fn ph_at_grid_index(m: usize) -> f64 {
-    f64::from(ph_x100_at_grid_index(m)) / 100.0_f64
 }
 
 /// Evaluates piecewise-linear IEEE-754 `f64` knot interpolation over `charge_curve_ph55_95`
@@ -419,22 +410,6 @@ pub const fn recommend_goods_buffer_for_ph_x100(ph_x100: i32) -> &'static str {
     } else if ph_x100 < 715 {
         "MOPS"
     } else if ph_x100 < 775 {
-        "HEPES"
-    } else {
-        "EPPS"
-    }
-}
-
-/// Maps a target lysis/IMAC buffer pH in `[5.50, 8.50]` strictly to non-chelating zwitterionic
-/// Good's alkanesulfonate buffers (`MES`, `MOPS`, `HEPES`, `EPPS`).
-#[inline]
-#[must_use]
-pub fn recommend_goods_buffer_for_ph(ph: f32) -> &'static str {
-    if ph < 6.45 {
-        "MES"
-    } else if ph < 7.15 {
-        "MOPS"
-    } else if ph < 7.75 {
         "HEPES"
     } else {
         "EPPS"

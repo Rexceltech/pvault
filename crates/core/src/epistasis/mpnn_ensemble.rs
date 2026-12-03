@@ -1173,10 +1173,6 @@ impl WeightedWelfordPair {
 /// by `apply_msa_plus_mpnn_to_construct_fitness` and `HoistedClusterEpistasisTable::adjust_batch_scores_with_mpnn`.
 #[inline]
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Mutated site counts <= 16384 fit cleanly in IEEE-754 f32"
-)]
 pub(super) fn compute_pairwise_residual_adjust(
     pairwise_residual: f32,
     total_sub_sites: usize,
@@ -1452,7 +1448,6 @@ impl MpnnEnsembleScale {
     /// standard deviation is `< 1e-6`.
     #[must_use]
     #[expect(
-        clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         reason = "Position counts <= 16384 are exact in f32/f64 and positive ratio alpha fits cleanly in f32"
     )]
@@ -2255,10 +2250,6 @@ pub fn evaluate_mpnn_3d_only_construct(
 /// Evaluates `query_residues` directly against `ref_residues` in orphan `Mpnn3dOnly` mode with
 /// optional physics-grounded 3D indel scoring ([`Mpnn3dOnlyOptions`], `INV-INDEL-3D-PHYSICS-1`).
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Sequence lengths <= 16384 are exact in f32"
-)]
 pub fn evaluate_mpnn_3d_only_construct_with_options(
     query_residues: &[Residue],
     ref_residues: &[Residue],
@@ -2513,10 +2504,6 @@ fn score_terminal_mpnn_truncations(
     pen
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Run lengths <= 16384 fit cleanly in f32"
-)]
 fn score_mpnn_internal_gap(
     prev: (usize, usize),
     curr: (usize, usize),
@@ -2901,10 +2888,6 @@ fn score_aligned_candidate_mpnn_3d_only(
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Deleted modeled residue count <= 16384 fits cleanly in f32"
-)]
 fn score_mpnn_deletion_run_detailed(
     start_r: usize,
     end_r: usize,
@@ -3156,7 +3139,6 @@ fn build_raw_mpnn_scored_cand(
 
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     reason = "Batch size <= 128 fits in u16 and alignment counts <= 16384 fit cleanly in f32"
 )]
 fn score_single_mpnn_batch_entry(

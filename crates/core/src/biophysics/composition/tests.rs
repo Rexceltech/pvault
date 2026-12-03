@@ -22,9 +22,7 @@ use crate::biophysics::composition::{
 use crate::packed::pack_residues_5bit;
 use crate::types::{PolypeptideSlice, Residue, SequenceTermini};
 
-fn parse_seq(ascii: &str) -> Vec<Residue> {
-    ascii.bytes().filter_map(Residue::from_ascii).collect()
-}
+use crate::test_helpers::parse_seq_lossy as parse_seq;
 
 #[test]
 fn test_three_surface_reexport_parity() {
@@ -916,18 +914,10 @@ fn reference_slice_meets_entropy_floor(sub: &[u8]) -> bool {
     if canon <= 1 {
         return false;
     }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "reference test window len <= 23 fits exact f32"
-    )]
     let n = canon as f32;
     let mut h = 0.0_f32;
     for &cnt in &counts {
         if cnt > 0 {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "reference test count <= 23 fits exact f32"
-            )]
             let p = (cnt as f32) / n;
             h -= p * p.log2();
         }

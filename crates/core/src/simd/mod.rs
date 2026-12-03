@@ -229,7 +229,18 @@ pub use self::sha256_hw::*;
 pub use self::soa_mask64::*;
 pub use self::stockholm_gap::*;
 pub use self::striped_dp::*;
-pub use self::swar_pack::*;
+pub(crate) use self::swar_pack::{
+    MASK_60BIT_12LANES, decode_8_residues_swar, decode_8_state3di_swar,
+    packed_8x_5bit_all_below_26, packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq,
+    packed_8x_5bit_lane_eq_mask, packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq,
+    packed_12x_5bit_has_pair_eq, packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask,
+    state3di_slice_as_u8, unpack_5bit_to_u8, unpack_packed_window_fixed64, visit_packed_3di_5bit,
+    visit_packed_residue_blocks_5bit,
+};
+pub use self::swar_pack::{
+    extend_residues_ascii_lower, extend_residues_ascii_upper, residue_slice_as_u8,
+    unpack_packed_residue_window_5bit, visit_packed_residues_5bit,
+};
 pub use self::teddy::*;
 pub use self::trace_dp::*;
 

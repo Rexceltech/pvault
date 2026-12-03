@@ -20,10 +20,6 @@ const C_LOG2_C_LUT_LEN: usize = 65_536;
 static C_LOG2_C_SMALL_LUT: LazyLock<[f64; C_LOG2_C_SMALL_LUT_LEN]> = LazyLock::new(|| {
     let mut lut = [0.0f64; C_LOG2_C_SMALL_LUT_LEN];
     for (k, slot) in lut.iter_mut().enumerate().skip(2) {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "k < 256 fits exactly in f64 mantissa"
-        )]
         let kf = k as f64;
         *slot = kf * kf.log2();
     }
@@ -37,10 +33,6 @@ static C_LOG2_C_SMALL_LUT: LazyLock<[f64; C_LOG2_C_SMALL_LUT_LEN]> = LazyLock::n
 static C_LOG2_C_F64_LUT: LazyLock<Box<[f64; C_LOG2_C_LUT_LEN]>> = LazyLock::new(|| {
     let mut lut = vec![0.0f64; C_LOG2_C_LUT_LEN].into_boxed_slice();
     for (k, slot) in lut.iter_mut().enumerate().skip(2) {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "k < 65_536 fits exactly in f64 mantissa"
-        )]
         let kf = k as f64;
         *slot = kf * kf.log2();
     }

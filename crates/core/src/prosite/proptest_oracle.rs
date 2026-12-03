@@ -949,11 +949,7 @@ proptest! {
     }
 }
 
-fn parse_aa(s: &str) -> Vec<Residue> {
-    s.bytes()
-        .map(|b| Residue::from_ascii(b).expect("valid residue"))
-        .collect()
-}
+use crate::test_helpers::parse_seq as parse_aa;
 
 #[test]
 fn test_plan_review_adversarial_counterexamples_soundness() {

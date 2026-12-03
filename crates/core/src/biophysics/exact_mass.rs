@@ -430,18 +430,6 @@ pub fn monoisotopic_mass_delta_da(cand: &[Residue], parent: &[Residue]) -> Optio
     ))
 }
 
-/// Computes exact `f64` neutral average mass delta (`cand - parent`) rounded to `1e-4 Da`,
-/// normalizing `-0.0` to `+0.0`. Returns `None` if either sequence is empty or ambiguous.
-#[inline]
-#[must_use]
-pub fn average_mass_delta_da(cand: &[Residue], parent: &[Residue]) -> Option<f64> {
-    let cand_f = ElementalFormula::from_residues(cand)?;
-    let parent_f = ElementalFormula::from_residues(parent)?;
-    Some(round_mass_da_4dp(
-        cand_f.average_mass_da() - parent_f.average_mass_da(),
-    ))
-}
-
 /// Reconciles 3D disulfide pair counts scoped to an optional 1-based inclusive mature span
 /// `(start1, end1)` without silently truncating at the 16-entry inline `disulfide_pairs` DTO cap
 /// (`INV-EXACT-MASS-HILL-1`).
@@ -492,11 +480,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn parse_seq(s: &str) -> Vec<Residue> {
-        s.bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid residue"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq;
 
     fn parse_hill_formula(s: &str) -> Option<ElementalFormula> {
         let bytes = s.as_bytes();

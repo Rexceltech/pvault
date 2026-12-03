@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Using NCBI TCAG ordering makes complementation a single XOR (`base ^ 2`):
 /// `T(0) <-> A(2)` and `C(1) <-> G(3)`.
-pub const BASE_ENC_LUT: [u8; 256] = {
+pub(super) const BASE_ENC_LUT: [u8; 256] = {
     let mut lut = [0xFFu8; 256];
     lut[b'T' as usize] = 0;
     lut[b't' as usize] = 0;
@@ -28,36 +28,34 @@ pub const BASE_ENC_LUT: [u8; 256] = {
 };
 
 /// Uppercase ASCII DNA base for each 2-bit code (`0=T, 1=C, 2=A, 3=G`).
-pub const BASE_DEC_LUT: [u8; 4] = *b"TCAG";
+pub(super) const BASE_DEC_LUT: [u8; 4] = *b"TCAG";
 
 /// Stop-codon sentinel stored in [`TRANSL_TABLE_1`] / [`TRANSL_TABLE_11`].
-pub const CODON_STOP_BYTE: u8 = b'*';
+pub(super) const CODON_STOP_BYTE: u8 = b'*';
 
 /// 6-bit TCAG codon index for `ATG` (`A=2, T=0, G=3` -> `35`).
-pub const CODON_IDX_ATG: u8 = (2 << 4) | 3;
+pub(super) const CODON_IDX_ATG: u8 = (2 << 4) | 3;
 /// 6-bit TCAG codon index for `GTG` (`G=3, T=0, G=3` -> `51`).
-pub const CODON_IDX_GTG: u8 = (3 << 4) | 3;
+pub(super) const CODON_IDX_GTG: u8 = (3 << 4) | 3;
 /// 6-bit TCAG codon index for `TTG` (`T=0, T=0, G=3` -> `3`).
-pub const CODON_IDX_TTG: u8 = 3;
+pub(super) const CODON_IDX_TTG: u8 = 3;
 /// 6-bit TCAG codon index for `TGG` (Trp, single-codon AA).
-pub const CODON_IDX_TGG: u8 = (3 << 2) | 3;
+pub(super) const CODON_IDX_TGG: u8 = (3 << 2) | 3;
 /// 6-bit TCAG codon index for `TAA` (ochre stop).
-pub const CODON_IDX_TAA: u8 = (2 << 2) | 2;
-/// 6-bit TCAG codon index for `TAG` (amber stop).
-pub const CODON_IDX_TAG: u8 = (2 << 2) | 3;
+pub(super) const CODON_IDX_TAA: u8 = (2 << 2) | 2;
 /// 6-bit TCAG codon index for `TGA` (opal stop).
-pub const CODON_IDX_TGA: u8 = (3 << 2) | 2;
+pub(super) const CODON_IDX_TGA: u8 = (3 << 2) | 2;
 
 /// NCBI `transl_table 1` (Standard Genetic Code, `64 B` `.rodata`) indexed by
 /// `(b0 << 4) | (b1 << 2) | b2` in TCAG order (`TTT = 0 .. GGG = 63`).
-pub const TRANSL_TABLE_1: [u8; 64] =
+pub(super) const TRANSL_TABLE_1: [u8; 64] =
     *b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
 
 /// NCBI `transl_table 11` (Bacterial, Archaeal & Plant Plastid Code, `64 B` `.rodata`).
 ///
 /// Elongation translation matches `transl_table 1`; initiation additionally accepts `GTG` and
 /// `TTG` as `Met1` via [`DnaTranslTable::is_start_codon`].
-pub const TRANSL_TABLE_11: [u8; 64] = TRANSL_TABLE_1;
+pub(super) const TRANSL_TABLE_11: [u8; 64] = TRANSL_TABLE_1;
 
 /// Closed 1-byte NCBI translation table selector (`size_of::<Option<Self>>() == 1`).
 #[repr(u8)]
@@ -226,7 +224,7 @@ impl DnaInputMode {
 /// (`0..=3`), returning `None` for ambiguous or non-nucleotide bytes.
 #[inline]
 #[must_use]
-pub const fn encode_base(b: u8) -> Option<u8> {
+pub(super) const fn encode_base(b: u8) -> Option<u8> {
     let code = BASE_ENC_LUT[b as usize];
     if code < 4 { Some(code) } else { None }
 }
@@ -234,7 +232,7 @@ pub const fn encode_base(b: u8) -> Option<u8> {
 /// Returns the Watson–Crick complement of a 2-bit TCAG base (`T<->A`, `C<->G`).
 #[inline]
 #[must_use]
-pub const fn complement_base_code(code: u8) -> u8 {
+pub(super) const fn complement_base_code(code: u8) -> u8 {
     code ^ 2
 }
 
@@ -242,7 +240,7 @@ pub const fn complement_base_code(code: u8) -> u8 {
 /// ambiguous bases to `b'N'` or preserving complement for standard IUPAC degenerate bases).
 #[inline]
 #[must_use]
-pub const fn complement_ascii_base(b: u8) -> u8 {
+pub(super) const fn complement_ascii_base(b: u8) -> u8 {
     match b.to_ascii_uppercase() {
         b'A' => b'T',
         b'T' | b'U' => b'A',
@@ -266,7 +264,7 @@ pub const fn complement_ascii_base(b: u8) -> u8 {
 /// is ambiguous or invalid.
 #[inline]
 #[must_use]
-pub const fn encode_codon(b0: u8, b1: u8, b2: u8) -> Option<u8> {
+pub(super) const fn encode_codon(b0: u8, b1: u8, b2: u8) -> Option<u8> {
     let c0 = BASE_ENC_LUT[b0 as usize];
     let c1 = BASE_ENC_LUT[b1 as usize];
     let c2 = BASE_ENC_LUT[b2 as usize];
@@ -280,7 +278,7 @@ pub const fn encode_codon(b0: u8, b1: u8, b2: u8) -> Option<u8> {
 /// Decodes a 6-bit TCAG codon index (`0..64`) into its 3 uppercase ASCII DNA bases.
 #[inline]
 #[must_use]
-pub const fn decode_codon(codon_idx: u8) -> [u8; 3] {
+pub(super) const fn decode_codon(codon_idx: u8) -> [u8; 3] {
     let idx = (codon_idx & 63) as usize;
     [
         BASE_DEC_LUT[(idx >> 4) & 3],
@@ -291,7 +289,7 @@ pub const fn decode_codon(codon_idx: u8) -> [u8; 3] {
 
 /// Decodes a 6-bit TCAG codon index into a `&'static str` slice from a contiguous `192 B` `.rodata`
 /// table (zero heap allocation).
-pub const CODON_STR_TABLE: [u8; 192] = {
+pub(super) const CODON_STR_TABLE: [u8; 192] = {
     let mut buf = [0u8; 192];
     let mut i = 0usize;
     while i < 64 {
@@ -320,7 +318,7 @@ pub fn codon_str(codon_idx: u8) -> &'static str {
 /// Returns `true` iff `codon_idx` is a stop codon (`TAA`, `TAG`, `TGA`).
 #[inline]
 #[must_use]
-pub const fn is_stop_codon(codon_idx: u8) -> bool {
+pub(super) const fn is_stop_codon(codon_idx: u8) -> bool {
     codon_idx < 64 && TRANSL_TABLE_1[codon_idx as usize] == CODON_STOP_BYTE
 }
 
@@ -371,7 +369,7 @@ pub fn translate_triplet(
 
 /// Flat stack-indexed synonymous codon table (`120 B` `.rodata`) indexed by canonical
 /// [`Residue::as_u8`] (`0..20`: `A=0..V=19` in alphabetical Residue order).
-pub const AA_SYNONYMOUS_CODONS: [[u8; 6]; 20] = {
+pub(super) const AA_SYNONYMOUS_CODONS: [[u8; 6]; 20] = {
     let mut out = [[0xFFu8; 6]; 20];
     let mut counts = [0usize; 20];
     let mut c = 0usize;
@@ -396,7 +394,7 @@ pub const AA_SYNONYMOUS_CODONS: [[u8; 6]; 20] = {
 };
 
 /// Number of synonymous codons (`1..=6`) per canonical amino acid (`0..20`, `20 B` `.rodata`).
-pub const AA_SYNONYM_COUNT: [u8; 20] = {
+pub(super) const AA_SYNONYM_COUNT: [u8; 20] = {
     let mut counts = [0u8; 20];
     let mut c = 0usize;
     while c < 64 {
@@ -415,7 +413,7 @@ pub const AA_SYNONYM_COUNT: [u8; 20] = {
 /// Maps canonical uppercase ASCII amino-acid byte to `0..20` (`Residue::as_u8()`), or `255`.
 #[inline]
 #[must_use]
-pub const fn canonical_aa_index_const(aa: u8) -> usize {
+pub(super) const fn canonical_aa_index_const(aa: u8) -> usize {
     match Residue::from_ascii(aa) {
         Some(r) if r.is_canonical() => r.as_usize(),
         _ => 255,
@@ -425,7 +423,7 @@ pub const fn canonical_aa_index_const(aa: u8) -> usize {
 /// Returns the slice of synonymous 6-bit TCAG codon indices for a canonical amino acid (`0..20`).
 #[inline]
 #[must_use]
-pub fn synonymous_codons_for_residue(res: Residue) -> &'static [u8] {
+pub(super) fn synonymous_codons_for_residue(res: Residue) -> &'static [u8] {
     let idx = res.as_usize();
     if idx < 20 {
         let n = usize::from(AA_SYNONYM_COUNT[idx]);
@@ -438,7 +436,7 @@ pub fn synonymous_codons_for_residue(res: Residue) -> &'static [u8] {
 /// Returns the number of G or C bases (`0..=3`) in a 6-bit TCAG codon index.
 #[inline]
 #[must_use]
-pub const fn codon_gc_count(codon_idx: u8) -> u8 {
+pub(super) const fn codon_gc_count(codon_idx: u8) -> u8 {
     let b0 = (codon_idx >> 4) & 3;
     let b1 = (codon_idx >> 2) & 3;
     let b2 = codon_idx & 3;
