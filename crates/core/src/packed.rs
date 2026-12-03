@@ -10,13 +10,17 @@ use crate::simd::{decode_8_residues_swar, decode_8_state3di_swar};
 use crate::types::coords::Pos0;
 use crate::types::{EntropyBin, Residue, State3Di};
 
-/// Number of precomputed `c * log2(c)` entries in [`C_LOG2_C_SMALL_LUT`] (`2 KiB` L1d-resident table covering `< 256`-member columns).
-const C_LOG2_C_SMALL_LUT_LEN: usize = 256;
+/// Number of precomputed `c * log2(c)` entries in [`C_LOG2_C_SMALL_LUT`] (`16 KiB` L1d-resident
+/// power-of-two prefix table covering `< 2,048`-member columns and all `<= 1,024`-row bitmask MI counts).
+pub const C_LOG2_C_SMALL_LUT_LEN: usize = 2_048;
 
 /// Number of precomputed `c * log2(c)` entries in [`C_LOG2_C_F64_LUT`] (`64 Ki` entries, covers all `u16` counts with zero bounds checks).
 const C_LOG2_C_LUT_LEN: usize = 65_536;
 
-/// L1d-resident `2 KiB` (`[f64; 256]`) `c * log2(c)` lookup table for columns with `< 256` residues.
+/// L1d-resident `16 KiB` (`[f64; 2_048]`) `c * log2(c)` lookup table shared between small-cluster
+/// entropy quantization (`< 2,048` members; `< 256`-member columns touch only the first `2 KiB`)
+/// and bitmask MI evaluation (`0..=1,024`, touching only the first `8.2 KiB`) without initializing
+/// the `512 KiB` ingest-only [`C_LOG2_C_F64_LUT`].
 static C_LOG2_C_SMALL_LUT: LazyLock<[f64; C_LOG2_C_SMALL_LUT_LEN]> = LazyLock::new(|| {
     let mut lut = [0.0f64; C_LOG2_C_SMALL_LUT_LEN];
     for (k, slot) in lut.iter_mut().enumerate().skip(2) {
@@ -26,14 +30,24 @@ static C_LOG2_C_SMALL_LUT: LazyLock<[f64; C_LOG2_C_SMALL_LUT_LEN]> = LazyLock::n
     lut
 });
 
+/// Returns a `'static` reference to the canonical `16 KiB` L1d-resident `c * log2(c)` (`f64`)
+/// lookup table covering `0..2_048` (`0.0` at indices `0` and `1`).
+#[inline]
+#[must_use]
+pub fn c_log2_c_f64_lut() -> &'static [f64; C_LOG2_C_SMALL_LUT_LEN] {
+    &C_LOG2_C_SMALL_LUT
+}
+
 /// Precomputed `c * log2(c)` lookup table for branchless MSA column Shannon entropy
-/// calculation (`H = (N * log2(N) - sum(c_i * log2(c_i))) / N`) on large clusters (`256..65_536` members).
+/// calculation (`H = (N * log2(N) - sum(c_i * log2(c_i))) / N`) on large clusters (`2,048..65_536` members).
 /// Entries `0` and `1` are `0.0`, eliminating `if c > 0` branches and `libm::__log2_fma` calls
-/// across all 26 amino acid counts whenever `total < 65_536`.
+/// across all 26 amino acid counts whenever `total < 65_536`. Strictly lazy and ingest-only.
 static C_LOG2_C_F64_LUT: LazyLock<Box<[f64; C_LOG2_C_LUT_LEN]>> = LazyLock::new(|| {
     let mut lut = vec![0.0f64; C_LOG2_C_LUT_LEN].into_boxed_slice();
-    for (k, slot) in lut.iter_mut().enumerate().skip(2) {
-        let kf = k as f64;
+    let small = c_log2_c_f64_lut();
+    lut[..C_LOG2_C_SMALL_LUT_LEN].copy_from_slice(small);
+    for (offset, slot) in lut[C_LOG2_C_SMALL_LUT_LEN..].iter_mut().enumerate() {
+        let kf = (C_LOG2_C_SMALL_LUT_LEN + offset) as f64;
         *slot = kf * kf.log2();
     }
     lut.try_into()
@@ -867,6 +881,22 @@ mod tests {
             }
             let unpacked = unpack_3di_5bit(&packed, len).expect("valid 5-bit 3Di buffer");
             assert_eq!(unpacked, states);
+        }
+    }
+
+    #[test]
+    fn test_c_log2_c_f64_lut_zero_ulp_parity() {
+        let lut = c_log2_c_f64_lut();
+        assert_eq!(lut[0].to_bits(), 0.0f64.to_bits());
+        assert_eq!(lut[1].to_bits(), 0.0f64.to_bits());
+        for (k, &entry) in lut.iter().enumerate().skip(2) {
+            let kf = k as f64;
+            let expected = kf * kf.log2();
+            assert_eq!(
+                entry.to_bits(),
+                expected.to_bits(),
+                "0-ULP mismatch at k={k}"
+            );
         }
     }
 }

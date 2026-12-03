@@ -173,22 +173,22 @@ const fn classify_window_hashes(hashes: [u16; 6], bits21: u32) -> SyncmerWindowO
     }
 }
 
-/// Stack-resident rolling 7-residue (`6 x 2-mer`) window in the 3-bit `MurphyGroup` alphabet (`21 bits`)
-/// using [`LUT_2MER_HASH`] for $O(1)$ per-residue updates (`INV-SYNCMER-BIT-IDENTICAL`).
+/// Shared stack-resident rolling 7-symbol (`6 x 2-mer`) state machine over any 3-bit reduced
+/// alphabet (`21 bits`) using [`LUT_2MER_HASH`] for $O(1)$ per-symbol updates (`INV-SYNCMER-BIT-IDENTICAL`).
 #[derive(Copy, Clone, Debug, Default)]
-pub struct Rolling2MerWindow {
+struct RollingGroup7Window {
     bits: u32,
     primed: u8,
     hashes: [u16; 6],
 }
 
-impl Rolling2MerWindow {
-    pub const WINDOW: usize = 7;
+impl RollingGroup7Window {
+    const WINDOW: usize = 7;
     const MASK: u32 = (1 << 21) - 1;
 
     #[inline]
     #[must_use]
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             bits: 0,
             primed: 0,
@@ -197,19 +197,13 @@ impl Rolling2MerWindow {
     }
 
     #[inline]
-    pub fn push(&mut self, res: Residue) -> Option<SyncmerWindowOutcome> {
-        if res == Residue::X {
-            self.bits = 0;
-            self.primed = 0;
-            return None;
-        }
-        self.push_group(MurphyGroup::from_residue(res))
+    fn reset(&mut self) {
+        self.bits = 0;
+        self.primed = 0;
     }
 
-    /// Advances the rolling 7-group window by one 3-bit [`MurphyGroup`] (`INV-MOTIF-MURPHY-SYNCMER-COLLAPSE-6`).
     #[inline]
-    pub fn push_group(&mut self, grp: MurphyGroup) -> Option<SyncmerWindowOutcome> {
-        let grp_bits = u32::from(grp.as_u16());
+    fn push_group_bits(&mut self, grp_bits: u32) -> Option<SyncmerWindowOutcome> {
         let bits = ((self.bits << 3) | grp_bits) & Self::MASK;
         self.bits = bits;
         let h_new = LUT_2MER_HASH[(bits & 0x3F) as usize];
@@ -228,6 +222,130 @@ impl Rolling2MerWindow {
             }
         }
         Some(classify_window_hashes(self.hashes, bits))
+    }
+
+    #[inline]
+    fn push_mapped(&mut self, grp_bits: Option<u32>) -> Option<SyncmerWindowOutcome> {
+        let Some(bits) = grp_bits else {
+            self.reset();
+            return None;
+        };
+        self.push_group_bits(bits)
+    }
+}
+
+#[inline]
+fn record_open_syncmer_outcome(
+    outcome: SyncmerWindowOutcome,
+    out: &mut Vec<SyncmerBucketId>,
+    best_fallback: &mut Option<(u16, SyncmerWindowOutcome)>,
+) {
+    if let Some(b) = outcome.selected_bucket() {
+        out.push(b);
+    } else if out.is_empty() && best_fallback.is_none_or(|(best_h, _)| outcome.min_hash() < best_h)
+    {
+        *best_fallback = Some((outcome.min_hash(), outcome));
+    }
+}
+
+#[inline]
+fn finalize_open_syncmer_buckets(
+    out: &mut Vec<SyncmerBucketId>,
+    best_fallback: Option<(u16, SyncmerWindowOutcome)>,
+) {
+    if out.is_empty()
+        && let Some((_, fb_outcome)) = best_fallback
+    {
+        out.push(fb_outcome.fallback_bucket());
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+#[inline]
+fn extract_open_syncmers_slice<T: Copy>(
+    symbols: &[T],
+    out: &mut Vec<SyncmerBucketId>,
+    mut map_group: impl FnMut(T) -> Option<u32>,
+) {
+    out.clear();
+    if symbols.len() < RollingGroup7Window::WINDOW {
+        return;
+    }
+    let mut roller = RollingGroup7Window::new();
+    let mut best_fallback: Option<(u16, SyncmerWindowOutcome)> = None;
+    for &sym in symbols {
+        if let Some(outcome) = roller.push_mapped(map_group(sym)) {
+            record_open_syncmer_outcome(outcome, out, &mut best_fallback);
+        }
+    }
+    finalize_open_syncmer_buckets(out, best_fallback);
+}
+
+#[inline]
+fn extract_strict_open_syncmers_groups<T: Copy>(
+    groups: &[T],
+    out: &mut Vec<SyncmerBucketId>,
+    mut map_group: impl FnMut(T) -> u32,
+) {
+    out.clear();
+    if groups.len() < RollingGroup7Window::WINDOW {
+        return;
+    }
+    let mut roller = RollingGroup7Window::new();
+    for &grp in groups {
+        if let Some(outcome) = roller.push_group_bits(map_group(grp))
+            && let Some(b) = outcome.selected_bucket()
+        {
+            out.push(b);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+#[inline]
+const fn map_residue_to_murphy_bits(res: Residue) -> Option<u32> {
+    if matches!(res, Residue::X) {
+        None
+    } else {
+        Some(MurphyGroup::from_residue(res).as_u16() as u32)
+    }
+}
+
+#[inline]
+const fn map_state3di_to_group_bits(state: State3Di) -> Option<u32> {
+    if matches!(state, State3Di::Unknown) {
+        None
+    } else {
+        Some(Structural3DiGroup::from_state3di(state) as u32)
+    }
+}
+
+/// Stack-resident rolling 7-residue (`6 x 2-mer`) window in the 3-bit `MurphyGroup` alphabet (`21 bits`)
+/// using [`LUT_2MER_HASH`] for $O(1)$ per-residue updates (`INV-SYNCMER-BIT-IDENTICAL`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Rolling2MerWindow(RollingGroup7Window);
+
+impl Rolling2MerWindow {
+    pub const WINDOW: usize = RollingGroup7Window::WINDOW;
+
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(RollingGroup7Window::new())
+    }
+
+    #[inline]
+    pub fn push(&mut self, res: Residue) -> Option<SyncmerWindowOutcome> {
+        self.0.push_mapped(map_residue_to_murphy_bits(res))
+    }
+
+    /// Advances the rolling 7-group window by one 3-bit [`MurphyGroup`] (`INV-MOTIF-MURPHY-SYNCMER-COLLAPSE-6`).
+    #[inline]
+    pub fn push_group(&mut self, grp: MurphyGroup) -> Option<SyncmerWindowOutcome> {
+        self.0.push_group_bits(u32::from(grp.as_u16()))
     }
 }
 
@@ -264,31 +382,7 @@ pub const fn classify_open_syncmer7(
 /// If a short sequence (`>= 7` residues) contains no `t = 2` Open Syncmer, falls back to emitting the
 /// single 7-mer with the minimum internal 2-mer hash so every sequence of length `>= 7` is indexed.
 pub fn extract_open_syncmers_residues(residues: &[Residue], out: &mut Vec<SyncmerBucketId>) {
-    out.clear();
-    if residues.len() < Rolling2MerWindow::WINDOW {
-        return;
-    }
-    let mut roller = Rolling2MerWindow::new();
-    let mut best_fallback: Option<(u16, SyncmerWindowOutcome)> = None;
-
-    for &res in residues {
-        if let Some(outcome) = roller.push(res) {
-            if let Some(b) = outcome.selected_bucket() {
-                out.push(b);
-            } else if out.is_empty()
-                && best_fallback.is_none_or(|(best_h, _)| outcome.min_hash() < best_h)
-            {
-                best_fallback = Some((outcome.min_hash(), outcome));
-            }
-        }
-    }
-    if out.is_empty()
-        && let Some((_, fb_outcome)) = best_fallback
-    {
-        out.push(fb_outcome.fallback_bucket());
-    }
-    out.sort_unstable();
-    out.dedup();
+    extract_open_syncmers_slice(residues, out, map_residue_to_murphy_bits);
 }
 
 /// Extracts sorted, deduplicated context-free Open Syncmer buckets directly from a 5-bit packed centroid
@@ -299,32 +393,20 @@ pub fn extract_open_syncmers_packed_5bit(
     out: &mut Vec<SyncmerBucketId>,
 ) {
     out.clear();
-    if usize::from(centroid_len) < Rolling2MerWindow::WINDOW {
+    if usize::from(centroid_len) < RollingGroup7Window::WINDOW {
         return;
     }
-    let mut roller = Rolling2MerWindow::new();
+    let mut roller = RollingGroup7Window::new();
     let mut best_fallback: Option<(u16, SyncmerWindowOutcome)> = None;
 
     let _ = visit_packed_residues_5bit(packed_aa, centroid_len, |_idx, res| {
-        if let Some(outcome) = roller.push(res) {
-            if let Some(b) = outcome.selected_bucket() {
-                out.push(b);
-            } else if out.is_empty()
-                && best_fallback.is_none_or(|(best_h, _)| outcome.min_hash() < best_h)
-            {
-                best_fallback = Some((outcome.min_hash(), outcome));
-            }
+        if let Some(outcome) = roller.push_mapped(map_residue_to_murphy_bits(res)) {
+            record_open_syncmer_outcome(outcome, out, &mut best_fallback);
         }
         ControlFlow::Continue(())
     });
 
-    if out.is_empty()
-        && let Some((_, fb_outcome)) = best_fallback
-    {
-        out.push(fb_outcome.fallback_bucket());
-    }
-    out.sort_unstable();
-    out.dedup();
+    finalize_open_syncmer_buckets(out, best_fallback);
 }
 
 /// Extracts strictly context-free (`t = 2`) Open Syncmer buckets directly from a contiguous
@@ -334,20 +416,7 @@ pub fn extract_strict_open_syncmers_murphy_groups(
     groups: &[MurphyGroup],
     out: &mut Vec<SyncmerBucketId>,
 ) {
-    out.clear();
-    if groups.len() < Rolling2MerWindow::WINDOW {
-        return;
-    }
-    let mut roller = Rolling2MerWindow::new();
-    for &grp in groups {
-        if let Some(outcome) = roller.push_group(grp)
-            && let Some(b) = outcome.selected_bucket()
-        {
-            out.push(b);
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
+    extract_strict_open_syncmers_groups(groups, out, |grp| u32::from(grp.as_u16()));
 }
 
 // ============================================================================
@@ -356,91 +425,36 @@ pub fn extract_strict_open_syncmers_murphy_groups(
 
 /// Stack-resident rolling 7-state (`6 x 2-mer`) window in the 3-bit [`Structural3DiGroup`] alphabet
 /// (`21 bits`) using [`LUT_2MER_HASH`] for $O(1)$ per-residue updates (`INV-P3D-3DI-SYNCMER-INDEX-3`).
+#[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default)]
-pub struct Rolling3Di2MerWindow {
-    bits: u32,
-    primed: u8,
-    hashes: [u16; 6],
-}
+pub struct Rolling3Di2MerWindow(RollingGroup7Window);
 
 impl Rolling3Di2MerWindow {
-    pub const WINDOW: usize = 7;
-    const MASK: u32 = (1 << 21) - 1;
+    pub const WINDOW: usize = RollingGroup7Window::WINDOW;
 
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            bits: 0,
-            primed: 0,
-            hashes: [0; 6],
-        }
+        Self(RollingGroup7Window::new())
     }
 
     #[inline]
     pub fn push(&mut self, state: State3Di) -> Option<SyncmerWindowOutcome> {
-        if state == State3Di::Unknown {
-            self.bits = 0;
-            self.primed = 0;
-            return None;
-        }
-        self.push_group(Structural3DiGroup::from_state3di(state))
+        self.0.push_mapped(map_state3di_to_group_bits(state))
     }
 
     /// Advances the rolling 7-group 3Di window by one non-`Unknown` [`Structural3DiGroup`]
     /// (`INV-MOTIF-MURPHY-SYNCMER-COLLAPSE-6`).
     #[inline]
     pub fn push_group(&mut self, grp: Structural3DiGroup) -> Option<SyncmerWindowOutcome> {
-        let grp_bits = u32::from(grp as u16);
-        let bits = ((self.bits << 3) | grp_bits) & Self::MASK;
-        self.bits = bits;
-        let h_new = LUT_2MER_HASH[(bits & 0x3F) as usize];
-        self.hashes = [
-            self.hashes[1],
-            self.hashes[2],
-            self.hashes[3],
-            self.hashes[4],
-            self.hashes[5],
-            h_new,
-        ];
-        if (self.primed as usize) < Self::WINDOW {
-            self.primed += 1;
-            if (self.primed as usize) < Self::WINDOW {
-                return None;
-            }
-        }
-        Some(classify_window_hashes(self.hashes, bits))
+        self.0.push_group_bits(u32::from(grp as u16))
     }
 }
 
 /// Extracts sorted, deduplicated context-free Open Syncmer buckets from an unpacked `&[State3Di]`
 /// structural sequence slice into `out` (clearing `out` first).
 pub fn extract_open_syncmers_3di(states_3di: &[State3Di], out: &mut Vec<SyncmerBucketId>) {
-    out.clear();
-    if states_3di.len() < Rolling3Di2MerWindow::WINDOW {
-        return;
-    }
-    let mut roller = Rolling3Di2MerWindow::new();
-    let mut best_fallback: Option<(u16, SyncmerWindowOutcome)> = None;
-
-    for &st in states_3di {
-        if let Some(outcome) = roller.push(st) {
-            if let Some(b) = outcome.selected_bucket() {
-                out.push(b);
-            } else if out.is_empty()
-                && best_fallback.is_none_or(|(best_h, _)| outcome.min_hash() < best_h)
-            {
-                best_fallback = Some((outcome.min_hash(), outcome));
-            }
-        }
-    }
-    if out.is_empty()
-        && let Some((_, fb_outcome)) = best_fallback
-    {
-        out.push(fb_outcome.fallback_bucket());
-    }
-    out.sort_unstable();
-    out.dedup();
+    extract_open_syncmers_slice(states_3di, out, map_state3di_to_group_bits);
 }
 
 /// Extracts sorted, deduplicated context-free Open Syncmer buckets directly from a 5-bit packed
@@ -451,32 +465,20 @@ pub fn extract_open_syncmers_packed_3di_5bit(
     out: &mut Vec<SyncmerBucketId>,
 ) {
     out.clear();
-    if usize::from(residue_len) < Rolling3Di2MerWindow::WINDOW {
+    if usize::from(residue_len) < RollingGroup7Window::WINDOW {
         return;
     }
-    let mut roller = Rolling3Di2MerWindow::new();
+    let mut roller = RollingGroup7Window::new();
     let mut best_fallback: Option<(u16, SyncmerWindowOutcome)> = None;
 
     let _ = visit_packed_3di_5bit(packed_3di, residue_len, |_idx, st| {
-        if let Some(outcome) = roller.push(st) {
-            if let Some(b) = outcome.selected_bucket() {
-                out.push(b);
-            } else if out.is_empty()
-                && best_fallback.is_none_or(|(best_h, _)| outcome.min_hash() < best_h)
-            {
-                best_fallback = Some((outcome.min_hash(), outcome));
-            }
+        if let Some(outcome) = roller.push_mapped(map_state3di_to_group_bits(st)) {
+            record_open_syncmer_outcome(outcome, out, &mut best_fallback);
         }
         ControlFlow::Continue(())
     });
 
-    if out.is_empty()
-        && let Some((_, fb_outcome)) = best_fallback
-    {
-        out.push(fb_outcome.fallback_bucket());
-    }
-    out.sort_unstable();
-    out.dedup();
+    finalize_open_syncmer_buckets(out, best_fallback);
 }
 
 /// Extracts strictly context-free (`t = 2`) Open Syncmer buckets directly from a contiguous
@@ -486,20 +488,7 @@ pub fn extract_strict_open_syncmers_3di_groups(
     groups: &[Structural3DiGroup],
     out: &mut Vec<SyncmerBucketId>,
 ) {
-    out.clear();
-    if groups.len() < Rolling3Di2MerWindow::WINDOW {
-        return;
-    }
-    let mut roller = Rolling3Di2MerWindow::new();
-    for &grp in groups {
-        if let Some(outcome) = roller.push_group(grp)
-            && let Some(b) = outcome.selected_bucket()
-        {
-            out.push(b);
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
+    extract_strict_open_syncmers_groups(groups, out, |grp| u32::from(grp as u16));
 }
 
 // ============================================================================

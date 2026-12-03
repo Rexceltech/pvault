@@ -2489,17 +2489,16 @@ impl HoistedClusterEpistasisTable {
         );
         let (apc_background, apc_coupled_mi_bits) = match input.apc_init {
             ApcMiInitMode::ComputeIfDeep if effective_neff >= MIN_EPISTASIS_PAIRWISE_NEFF => {
-                let (col_apc_marginal, mean_apc_mi, apc_coupled_pairs, apc_coupled_mi_bits) =
-                    compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(
-                        &input.col_residue_masks,
-                    );
+                let apc = compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(
+                    &input.col_residue_masks,
+                );
                 (
                     ApcBackgroundState::Computed {
-                        col_apc_marginal,
-                        mean_apc_mi,
-                        apc_coupled_pairs,
+                        col_apc_marginal: apc.col_apc_marginal,
+                        mean_apc_mi: apc.mean_apc_mi,
+                        apc_coupled_pairs: apc.apc_coupled_pairs,
                     },
-                    ApcEdgeMiCache(apc_coupled_mi_bits),
+                    ApcEdgeMiCache(apc.apc_coupled_mi_bits),
                 )
             }
             ApcMiInitMode::ComputeIfDeep | ApcMiInitMode::DeferUntilGatingResolved => {
@@ -3029,16 +3028,15 @@ impl HoistedClusterEpistasisTable {
             return;
         }
         if matches!(self.apc_background, ApcBackgroundState::Uncomputed) {
-            let (col_apc_marginal, mean_apc_mi, apc_coupled_pairs, apc_coupled_mi_bits) =
-                compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(
-                    &self.col_residue_masks,
-                );
+            let apc = compute_apc_marginals_and_weighted_coupled_pairs_from_bitmasks(
+                &self.col_residue_masks,
+            );
             self.apc_background = ApcBackgroundState::Computed {
-                col_apc_marginal,
-                mean_apc_mi,
-                apc_coupled_pairs,
+                col_apc_marginal: apc.col_apc_marginal,
+                mean_apc_mi: apc.mean_apc_mi,
+                apc_coupled_pairs: apc.apc_coupled_pairs,
             };
-            self.apc_coupled_mi_bits = ApcEdgeMiCache(apc_coupled_mi_bits);
+            self.apc_coupled_mi_bits = ApcEdgeMiCache(apc.apc_coupled_mi_bits);
         }
     }
 
