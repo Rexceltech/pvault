@@ -32,14 +32,7 @@ pub struct RemovedFunctionalMotifDto {
     pub span: ConstructSpan1,
 }
 
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if requires fn(&T) -> bool signature"
-)]
-const fn is_zero_u16(val: &u16) -> bool {
-    *val == 0
-}
+use crate::wire::serde_skip::is_zero_u16;
 
 /// Deterministic 1-click soluble folded-core crop recommendation and construct topology span audit.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

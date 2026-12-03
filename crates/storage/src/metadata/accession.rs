@@ -1245,11 +1245,7 @@ pub fn strip_uniref_prefix(accession: &str) -> &str {
             .split_once('|')
             .map_or(after_db, |(acc_part, _)| acc_part);
     }
-    accession
-        .strip_prefix("UniRef100_")
-        .or_else(|| accession.strip_prefix("UniRef90_"))
-        .or_else(|| accession.strip_prefix("UniRef50_"))
-        .unwrap_or(accession)
+    pvault_core::types::accession::strip_uniref_page_prefix_opt(accession).unwrap_or(accession)
 }
 
 /// Extracts the base protein identifier stem before version `.v` or domain range `/start-end`

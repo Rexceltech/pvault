@@ -44,14 +44,7 @@ const MAX_REPORT_TOP_ISSUE_CODES: usize = 12;
 
 static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
-const fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
+use pvault_core::wire::serde_skip::{is_false, is_zero_u16, is_zero_usize};
 
 /// Closed 1-byte explanation for why `pvault_evaluate_construct` emitted an inline Executive Summary.
 #[repr(u8)]
@@ -119,26 +112,8 @@ pub(crate) struct McpAuditInlineResponse {
     clippy::trivially_copy_pass_by_ref,
     reason = "serde skip_serializing_if predicate requires &T signature"
 )]
-const fn is_zero_u16(v: &u16) -> bool {
-    *v == 0
-}
-
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
 const fn is_scored_status(status: &BatchVariantStatus) -> bool {
     matches!(status, BatchVariantStatus::Scored)
-}
-
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
-const fn is_false(v: &bool) -> bool {
-    !*v
 }
 
 /// Compact inline leaderboard row emitted inside [`McpAuditExecutiveSummaryResponse`] when a

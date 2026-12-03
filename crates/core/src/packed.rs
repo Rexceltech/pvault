@@ -225,6 +225,35 @@ pub fn pack_residues_5bit_into(seq: &[Residue], out: &mut [u8]) {
     pack_5bit_symbols_into(seq, out);
 }
 
+/// Resizes `out` to `packed_5bit_byte_len(seq.len())` and packs `seq` into `out` at 5 bits/residue.
+#[inline]
+pub fn pack_residues_5bit_into_vec(seq: &[Residue], out: &mut Vec<u8>) {
+    let needed = packed_5bit_byte_len(seq.len());
+    out.resize(needed, 0);
+    pack_residues_5bit_into(seq, out);
+}
+
+/// Unpacks `seq_len` residues from a 5-bit packed slice into `out`, returning structured
+/// diagnostics on truncation or invalid 5-bit discriminants (`26..=31`).
+#[inline]
+pub fn unpack_residues_5bit_into_checked(
+    packed: &[u8],
+    seq_len: usize,
+    out: &mut Vec<Residue>,
+) -> anyhow::Result<()> {
+    let expected_bytes = packed_5bit_byte_len(seq_len);
+    if packed.len() < expected_bytes {
+        anyhow::bail!(
+            "Truncated 5-bit sequence slice: expected {expected_bytes} bytes for {seq_len} residues, got {}",
+            packed.len()
+        );
+    }
+    if !unpack_residues_5bit_into(packed, seq_len, out) {
+        anyhow::bail!("Invalid 5-bit residue discriminant in packed sequence slice");
+    }
+    Ok(())
+}
+
 /// Unpacks a single `Residue` at `pos` in O(1) time with zero allocation from a 5-bit packed buffer.
 #[inline]
 #[must_use]

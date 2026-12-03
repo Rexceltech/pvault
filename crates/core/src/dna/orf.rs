@@ -78,32 +78,7 @@ pub struct TranslatedDnaOrf {
     pub premature_stop_truncation: Option<PrematureStopTruncation>,
 }
 
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
-const fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
-const fn is_zero_u16(v: &u16) -> bool {
-    *v == 0
-}
-
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
-const fn is_zero_u8(v: &u8) -> bool {
-    *v == 0
-}
+use crate::wire::serde_skip::{is_false, is_zero_u8, is_zero_u16};
 
 /// Cleans raw nucleotide input (stripping whitespace, ASCII digits, and `-`/`.` gaps, normalizing
 /// `U/u -> T` and uppercasing) up to `max_bases` bases.

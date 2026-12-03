@@ -1540,10 +1540,7 @@ fn validate_p3djoin_entries(
     Some(ValidatedP3dJoinEntries::LargeMmapBoundsVerified)
 }
 
-#[inline]
-fn align_up_64(offset: usize) -> Option<usize> {
-    offset.checked_add(63).map(|v| v & !63)
-}
+use pvault_core::wire::align_up_64_checked as align_up_64;
 
 fn validate_chain_to_seq_slice(slice: &[u32], pvault_num_seqs: u64) -> bool {
     if slice.is_empty() {

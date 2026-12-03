@@ -20,16 +20,7 @@ pub(crate) fn family_stem(s: &str) -> &str {
     s.split('.').next().unwrap_or(s)
 }
 
-#[inline]
-pub(crate) fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
-    for (ca, cb) in a.bytes().zip(b.bytes()) {
-        match ca.to_ascii_uppercase().cmp(&cb.to_ascii_uppercase()) {
-            std::cmp::Ordering::Equal => {}
-            non_eq => return non_eq,
-        }
-    }
-    a.len().cmp(&b.len())
-}
+pub(crate) use pvault_core::ascii::cmp_ascii_case_insensitive_upper as cmp_ascii_case_insensitive;
 
 /// Bounded-memory Compressed Sparse Row (`CSR`) UTF-8 string table builder.
 ///

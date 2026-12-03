@@ -14,7 +14,8 @@ use super::{
     traceback_local_sw_to_cols,
 };
 use crate::blosum::{
-    BLOSUM62_BG_PROBS, BLOSUM62_CONDITIONAL_PROBS, BLOSUM62_SCORES, BLOSUM62_UNGAPPED_LAMBDA,
+    BLOSUM62_BG_PERMIL, BLOSUM62_BG_PROBS, BLOSUM62_CONDITIONAL_PROBS, BLOSUM62_GAPPED_LAMBDA_11_1,
+    BLOSUM62_SCORES, BLOSUM62_UNGAPPED_LAMBDA,
 };
 use crate::search::stats::{CompositionBiasMode, ScoringMode};
 use crate::simd::{
@@ -738,25 +739,9 @@ fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
     f64::midpoint(lo, hi)
 }
 
-/// Exact integer permil (`* 1000`) representation of canonical Robinson & Robinson (1991)
-/// [`BLOSUM62_BG_PROBS`] (`0..20`), summing to exactly `1000`.
-const BLOSUM62_BG_PERMIL: [i32; 20] = [
-    74, 25, 54, 54, 47, 74, 26, 68, 58, 99, 25, 45, 39, 34, 52, 57, 51, 73, 13, 32,
-];
-
-const _: () = {
-    let mut sum = 0i32;
-    let mut i = 0usize;
-    while i < 20 {
-        sum += BLOSUM62_BG_PERMIL[i];
-        i += 1;
-    }
-    assert!(sum == 1000);
-};
-
 /// Published NCBI BLAST `blast_stat.c` (`blosum62_values`, `gap_ext = -1`; Altschul & Gish 1996;
-/// Altschul et al. 2001) gapped-$\lambda$ reference and softened constants.
-const BLOSUM62_GAPPED_LAMBDA_11_1: f64 = 0.267;
+/// Altschul et al. 2001) softened gapped-$\lambda$ constants (paired with canonical
+/// [`BLOSUM62_GAPPED_LAMBDA_11_1`]).
 const BLOSUM62_GAPPED_LAMBDA_10_1: f64 = 0.243;
 const BLOSUM62_GAPPED_LAMBDA_9_1: f64 = 0.206;
 

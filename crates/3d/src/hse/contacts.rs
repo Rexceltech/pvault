@@ -58,7 +58,7 @@ pub const CONSERVED_SURFACE_PATCH_RESCUE_MIN_NEFF: f32 = 20.0;
 const CONSERVED_SURFACE_PATCH_MIN_OCC: f32 = 0.50;
 
 /// Maximum Shannon entropy over 20 canonical amino acids (`log2(20)` bits).
-const LOG2_20_BITS: f32 = 4.321_928_f32;
+use pvault_core::blosum::LOG2_20_BITS;
 
 /// Per-atom $8.0\text{ \AA}$ surface-only 3D conserved patch clustering output (`8 B`, `Copy`,
 /// `INV-3D-ESCOTT-PATCH-CV-1`).

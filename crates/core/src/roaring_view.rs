@@ -393,23 +393,12 @@ fn container_payload_total_len(
 
 #[inline]
 fn read_u16_le(bytes: &[u8], idx: usize) -> u16 {
-    let off = idx * 2;
-    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+    crate::wire::read_u16_le_at(bytes, idx * 2)
 }
 
 #[inline]
 fn read_u64_le(bytes: &[u8], word_idx: usize) -> u64 {
-    let off = word_idx * 8;
-    u64::from_le_bytes([
-        bytes[off],
-        bytes[off + 1],
-        bytes[off + 2],
-        bytes[off + 3],
-        bytes[off + 4],
-        bytes[off + 5],
-        bytes[off + 6],
-        bytes[off + 7],
-    ])
+    crate::wire::read_u64_le_at(bytes, word_idx * 8)
 }
 
 #[inline]

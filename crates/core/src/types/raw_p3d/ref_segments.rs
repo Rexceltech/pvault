@@ -205,13 +205,7 @@ pub struct RefSeqSubArenaLayout {
     pub padded_byte_len: usize,
 }
 
-#[inline]
-const fn align_up_64(val: usize) -> Option<usize> {
-    match val.checked_add(63) {
-        Some(v) => Some(v & !63),
-        None => None,
-    }
-}
+use crate::wire::align_up_64_checked as align_up_64;
 
 /// Computes exact 64-byte-aligned array offsets for a `PV3DREF1` sub-arena (`None` on overflow).
 #[inline]

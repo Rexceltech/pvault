@@ -1033,33 +1033,10 @@ fn decode_pvep_couplings(
     Ok(top_couplings)
 }
 
-#[inline]
-fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
-    let mut b = [0u8; 2];
-    b.copy_from_slice(&bytes[offset..offset + 2]);
-    u16::from_le_bytes(b)
-}
-
-#[inline]
-fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
-    let mut b = [0u8; 4];
-    b.copy_from_slice(&bytes[offset..offset + 4]);
-    u32::from_le_bytes(b)
-}
-
-#[inline]
-fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&bytes[offset..offset + 8]);
-    u64::from_le_bytes(b)
-}
-
-#[inline]
-fn read_f32_le(bytes: &[u8], offset: usize) -> f32 {
-    let mut b = [0u8; 4];
-    b.copy_from_slice(&bytes[offset..offset + 4]);
-    f32::from_le_bytes(b)
-}
+use crate::wire::{
+    read_f32_le_at as read_f32_le, read_u16_le_at as read_u16_le, read_u32_le_at as read_u32_le,
+    read_u64_le_at as read_u64_le,
+};
 
 /// Encodes a [`HoistedClusterEpistasisTable`] into a `PVEP` v2 binary wire frame (`INV-WIRE-PVEP-SPARSE-1`).
 #[inline]

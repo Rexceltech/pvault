@@ -288,23 +288,7 @@ pub struct DnaOptimizeInput<'a> {
     pub config: DnaOptimizeConfig,
 }
 
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
-const fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
-const fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
+use crate::wire::serde_skip::{is_false, is_zero_u32};
 
 #[derive(Clone, Debug)]
 struct CodonEditNote {

@@ -378,14 +378,7 @@ pub struct BatchEvalOptions<'a> {
     pub invalid_entry_indices: &'a [usize],
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
-#[inline]
-const fn is_false(v: &bool) -> bool {
-    !*v
-}
+use crate::wire::serde_skip::is_false;
 
 /// Ranked candidate construct entry in a hoisted batch leaderboard (`RM-43`, `INV-W3A-3`, `RM-171`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2880,7 +2873,6 @@ impl HoistedClusterEpistasisTable {
     #[must_use]
     pub fn column_conservation(&self, col_idx: usize) -> f32 {
         const MIN_CANONICAL_OBS: u32 = 5;
-        const LOG2_20: f32 = 4.321_928_f32;
         let Some(masks) = self.col_residue_masks.get(col_idx) else {
             return 0.0;
         };
@@ -2902,7 +2894,7 @@ impl HoistedClusterEpistasisTable {
                 entropy_bits -= p * p.log2();
             }
         }
-        (1.0 - entropy_bits / LOG2_20).clamp(0.0, 1.0)
+        (1.0 - entropy_bits / crate::blosum::LOG2_20_BITS).clamp(0.0, 1.0)
     }
 
     /// Recomputes the derived `contact_3d_majority_covered` cache in $O(L)$
@@ -5310,7 +5302,7 @@ impl HoistedClusterEpistasisTable {
                 } else {
                     0.0
                 };
-                (1.0 - (apc_bg / 20.0_f32.log2())).clamp(0.05, 1.0)
+                (1.0 - (apc_bg / crate::blosum::LOG2_20_BITS)).clamp(0.05, 1.0)
             }
         }
     }

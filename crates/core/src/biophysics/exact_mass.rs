@@ -78,14 +78,7 @@ const WATER_ATOMS: ElementalFormula = ElementalFormula {
     se: 0,
 };
 
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
-const fn is_zero_u16(v: &u16) -> bool {
-    *v == 0
-}
+use crate::wire::serde_skip::is_zero_u16;
 
 /// Rounds a finite neutral mass in Daltons to `1e-4 Da` (`0.1 mDa`), normalizing `-0.0` to `+0.0`.
 #[inline]

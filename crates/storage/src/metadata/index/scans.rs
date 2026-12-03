@@ -42,37 +42,7 @@ pub(super) fn contains_with_underscore_at(
     false
 }
 
-#[inline]
-pub(crate) fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
-    let n = needle.len();
-    if n == 0 {
-        return true;
-    }
-    let Some(max_start) = haystack.len().checked_sub(n) else {
-        return false;
-    };
-    let first_u = needle[0].to_ascii_uppercase();
-    let first_l = first_u.to_ascii_lowercase();
-    if n == 1 {
-        return memchr::memchr2(first_u, first_l, haystack).is_some();
-    }
-    let last_u = needle[n - 1].to_ascii_uppercase();
-    let last_l = last_u.to_ascii_lowercase();
-    let mid_needle = &needle[1..n - 1];
-    let search_head = &haystack[..=max_start];
-    let mut i = 0usize;
-    while let Some(rel) = memchr::memchr2(first_u, first_l, &search_head[i..]) {
-        let pos = i + rel;
-        let b_last = haystack[pos + n - 1];
-        if (b_last == last_u || b_last == last_l)
-            && haystack[pos + 1..pos + n - 1].eq_ignore_ascii_case(mid_needle)
-        {
-            return true;
-        }
-        i = pos + 1;
-    }
-    false
-}
+pub(crate) use pvault_core::ascii::contains_ascii_case_insensitive_bytes as contains_ascii_case_insensitive;
 
 #[inline]
 pub(super) fn contains_upper_needle(haystack: &[u8], needle_upper: &[u8]) -> bool {

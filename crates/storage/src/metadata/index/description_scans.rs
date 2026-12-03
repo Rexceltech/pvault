@@ -451,11 +451,7 @@ impl<'a> SlotEvalState<'a> {
         }
         let acc_str = acc_buf.as_str();
         let rep_val = if sents.is_rep_stripped() {
-            acc_str
-                .strip_prefix("UniRef100_")
-                .or_else(|| acc_str.strip_prefix("UniRef90_"))
-                .or_else(|| acc_str.strip_prefix("UniRef50_"))
-                .unwrap_or(acc_str)
+            pvault_core::types::accession::strip_uniref_page_prefix_opt(acc_str).unwrap_or(acc_str)
         } else {
             acc_str
         };

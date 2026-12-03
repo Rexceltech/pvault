@@ -1,6 +1,6 @@
 //! Karlin-Altschul Statistical Significance & Compositional Bias (`pvault_core::search::stats`).
 
-use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
+use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_GAPPED_LAMBDA_11_1, BLOSUM62_SCORES};
 use crate::types::Residue;
 
 const fn compute_blosum62_bg_expected_scores() -> [f32; 20] {
@@ -160,7 +160,7 @@ impl AltschulEdgeCorrection {
     /// Canonical Altschul et al. (2001) / NCBI `blast_stat.c` finite-size parameters for
     /// gapped BLOSUM62 (`-11/-1`): $\alpha = 1.9$, $\lambda = 0.267$, $\beta = -30.0$.
     pub const BLOSUM62_GAPPED: Self = Self {
-        alpha_over_lambda: 1.9 / 0.267,
+        alpha_over_lambda: 1.9 / BLOSUM62_GAPPED_LAMBDA_11_1,
         beta: -30.0,
     };
 
@@ -196,7 +196,7 @@ pub struct KarlinAltschulParams {
 impl KarlinAltschulParams {
     /// Standard NCBI BLAST gapped BLOSUM62 (`-11/-1`, first-gap `-12`) parameters (`Altschul et al., 1997`).
     pub const BLOSUM62_GAPPED: Self = Self {
-        lambda: 0.267,
+        lambda: BLOSUM62_GAPPED_LAMBDA_11_1,
         k: 0.041,
         h: 0.140,
     };

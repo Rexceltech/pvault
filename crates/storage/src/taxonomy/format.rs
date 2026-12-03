@@ -542,10 +542,7 @@ pub(super) struct ParsedTaxNode {
     pub(super) scientific_name: String,
 }
 
-#[inline]
-pub(super) const fn align_up_64(offset: usize) -> usize {
-    (offset + 63) & !63
-}
+pub(super) use pvault_core::wire::align_up_64;
 
 /// Summary statistics returned by [`TaxPvtaxBuilder::build_to_file`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -557,20 +554,7 @@ pub struct TaxPvtaxBuildStats {
     pub total_bytes: u64,
 }
 
-#[inline]
-pub(super) fn cmp_ascii_case_insensitive_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    for (&ba, &bb) in a.iter().zip(b.iter()) {
-        let la = ba.to_ascii_lowercase();
-        let lb = bb.to_ascii_lowercase();
-        match la.cmp(&lb) {
-            std::cmp::Ordering::Equal => {}
-            non_eq => return non_eq,
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
-#[inline]
-pub(super) fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
-    cmp_ascii_case_insensitive_bytes(a.as_bytes(), b.as_bytes())
-}
+pub(super) use pvault_core::ascii::{
+    cmp_ascii_case_insensitive_lower as cmp_ascii_case_insensitive,
+    cmp_ascii_case_insensitive_lower_bytes as cmp_ascii_case_insensitive_bytes,
+};

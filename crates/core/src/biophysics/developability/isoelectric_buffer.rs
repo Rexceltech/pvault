@@ -160,14 +160,7 @@ fn is_zero_charge_curve(curve: &[f32; 17]) -> bool {
     curve.iter().all(|&z| is_zero_f32(z))
 }
 
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if requires fn(&T) -> bool signature"
-)]
-const fn is_zero_u16(val: &u16) -> bool {
-    *val == 0
-}
+use crate::wire::serde_skip::is_zero_u16;
 
 /// Isoelectric precipitation dead-zone check at standard pH 7.4 with crash-checked Good's
 /// alkanesulfonate escape buffer recommendations (`MES`/`MOPS`/`HEPES`/`EPPS`) and 17-knot Bjellqvist

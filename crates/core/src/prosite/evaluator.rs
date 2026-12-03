@@ -2484,19 +2484,7 @@ pub(super) struct PackedAnchorTarget<'a> {
     pub(super) anchor: &'a TeddyAnchorPair,
 }
 
-#[inline]
-pub(super) fn read_u64_le_at(bytes: &[u8], offset: usize) -> u64 {
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&bytes[offset..offset + 8]);
-    u64::from_le_bytes(buf)
-}
-
-#[inline]
-pub(super) fn read_u128_le_at(bytes: &[u8], offset: usize) -> u128 {
-    let mut buf = [0u8; 16];
-    buf.copy_from_slice(&bytes[offset..offset + 16]);
-    u128::from_le_bytes(buf)
-}
+pub(super) use crate::wire::{read_u64_le_at, read_u128_le_at};
 
 /// Loads `rem_lanes` (`1..=7`) 5-bit lanes from `tail_bytes` into a 40-bit SWAR word, filling unused
 /// upper lanes with `0x1F` (`31`) so they never match any valid residue discriminant (`0..26`).

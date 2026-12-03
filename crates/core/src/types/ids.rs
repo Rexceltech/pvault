@@ -1539,15 +1539,7 @@ impl SubcellularLocationSet {
     }
 }
 
-#[inline]
-fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
-        return false;
-    }
-    haystack
-        .windows(needle_lower.len())
-        .any(|win| win.eq_ignore_ascii_case(needle_lower))
-}
+use crate::ascii::contains_ascii_case_insensitive_bytes as contains_ascii_case_insensitive;
 
 /// Stack-allocated ASCII Enzyme Commission (`EC`) number (`1..=16` bytes, e.g. `"2.4.1.15"`,
 /// `"3.4.21.-"`, `"1.14.14.1"`, zero heap allocation) for Section 4 (`MetadataArena`) Tier-0

@@ -1114,36 +1114,6 @@ pub(crate) fn parse_ascii_u16(slice: &[u8]) -> Option<u16> {
     u16::try_from(parse_ascii_u32(slice)?).ok()
 }
 
-/// Losslessly packs a slice of 26-state [`Residue`]s (`0..=25`) at 5 bits per residue (`8 residues per 5 bytes`),
-/// delegating to the canonical 8-symbol word-packed kernel.
-#[inline]
-pub fn pack_residues_5bit(residues: &[Residue], out: &mut Vec<u8>) {
-    let needed = packed_5bit_byte_len(residues.len());
-    out.resize(needed, 0);
-    pvault_core::packed::pack_residues_5bit_into(residues, out);
-}
-
-/// Losslessly unpacks `seq_len` 26-state [`Residue`]s (`0..=25`) from a 5-bit packed byte slice,
-/// delegating to the canonical 8-symbol word-packed kernel.
-#[inline]
-pub fn unpack_residues_5bit(
-    packed: &[u8],
-    seq_len: usize,
-    out: &mut Vec<Residue>,
-) -> anyhow::Result<()> {
-    let expected_bytes = packed_5bit_byte_len(seq_len);
-    if packed.len() < expected_bytes {
-        anyhow::bail!(
-            "Truncated 5-bit sequence slice: expected {expected_bytes} bytes for {seq_len} residues, got {}",
-            packed.len()
-        );
-    }
-    if !pvault_core::packed::unpack_residues_5bit_into(packed, seq_len, out) {
-        anyhow::bail!("Invalid 5-bit residue discriminant in packed sequence slice");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

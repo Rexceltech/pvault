@@ -12,7 +12,6 @@ use super::{PrositeBranch, PrositePattern, TerminalAnchorSpec};
 use crate::biophysics::AaComposition;
 use crate::types::{Construct, ConstructSpan1, Pos1, Residue, SequenceTermini, Span1, State3Di};
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 use std::sync::LazyLock;
 
 /// Closed biological/engineering category for [`CuratedMotifEntry`] and [`NamedMotifDto`] (`INV-DOMAIN-ADT-NICHE-0`).
@@ -251,33 +250,9 @@ pub struct MotifCatalogPageDto {
     pub motifs: Vec<NamedMotifDto>,
 }
 
-#[inline]
-fn cmp_ascii_case_insensitive(a: &str, b: &str) -> Ordering {
-    for (ba, bb) in a.bytes().zip(b.bytes()) {
-        match ba.to_ascii_uppercase().cmp(&bb.to_ascii_uppercase()) {
-            Ordering::Equal => {}
-            non_eq => return non_eq,
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
-#[inline]
-fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    let h_bytes = haystack.as_bytes();
-    let n_bytes = needle_lower.as_bytes();
-    if n_bytes.len() > h_bytes.len() {
-        return false;
-    }
-    h_bytes.windows(n_bytes.len()).any(|win| {
-        win.iter()
-            .zip(n_bytes)
-            .all(|(h, n)| h.to_ascii_lowercase() == *n)
-    })
-}
+use crate::ascii::{
+    cmp_ascii_case_insensitive_upper as cmp_ascii_case_insensitive, contains_ascii_case_insensitive,
+};
 
 /// Resolves a named motif handle (e.g. `"@walker_a"`, `"walker_a"`, `"@PS00028"`, `"@ZINC_FINGER_C2H2_1"`,
 /// or `"@prosite:PS00028"`) against [`CURATED_MOTIFS`] and [`PROSITE_MOTIFS`].

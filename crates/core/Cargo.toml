@@ -23,6 +23,7 @@ schema = ["dep:schemars"]
 [dependencies]
 bytemuck.workspace = true
 crc32c.workspace = true
+memchr.workspace = true
 nonmax.workspace = true
 anyhow.workspace = true
 serde.workspace = true

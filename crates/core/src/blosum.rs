@@ -310,6 +310,25 @@ pub const BLOSUM62_BG_PROBS: [f32; 26] = [
     0.001, // X (25)
 ];
 
+/// Maximum base-2 Shannon entropy over 20 canonical amino acids (`log2(20) ~= 4.321928` bits).
+pub const LOG2_20_BITS: f32 = 4.321_928_f32;
+
+/// Exact integer permil (`* 1000`) representation of canonical Robinson & Robinson (1991)
+/// [`BLOSUM62_BG_PROBS`] (`0..20`), summing to exactly `1000`.
+pub const BLOSUM62_BG_PERMIL: [i32; 20] = [
+    74, 25, 54, 54, 47, 74, 26, 68, 58, 99, 25, 45, 39, 34, 52, 57, 51, 73, 13, 32,
+];
+
+const _: () = {
+    let mut sum = 0i32;
+    let mut i = 0usize;
+    while i < 20 {
+        sum += BLOSUM62_BG_PERMIL[i];
+        i += 1;
+    }
+    assert!(sum == 1000);
+};
+
 /// Standard PSI-BLAST / Henikoff & Henikoff (1996) BLOSUM62 Dirichlet pseudocount concentration
 /// ($\beta = 10.0$, Altschul et al. 1997 *NAR* 25:3389-3402).
 pub const PSI_BLAST_DIRICHLET_BETA: f32 = 10.0;
@@ -318,6 +337,10 @@ pub const PSI_BLAST_DIRICHLET_BETA: f32 = 10.0;
 /// (`lambda_u = 0.3176` nats/score unit, Altschul et al. 1997 *NAR* 25:3389-3402),
 /// satisfying `sum_{a,b in 0..20} p_a * p_b * exp(lambda_u * S_ab) ~= 1.000`.
 pub const BLOSUM62_UNGAPPED_LAMBDA: f64 = 0.3176;
+
+/// Canonical NCBI BLAST gapped BLOSUM62 (`-11/-1`, first-gap `-12`) Karlin-Altschul scale parameter
+/// ($\lambda = 0.267$ nats/score unit; Altschul & Gish 1996; Altschul et al. 1997, 2001).
+pub const BLOSUM62_GAPPED_LAMBDA_11_1: f64 = 0.267;
 
 /// Exact normalized BLOSUM62 conditional transition probabilities `BLOSUM62_CONDITIONAL_PROBS[b][a]`
 /// (`P(a | b) = p_a * exp(BLOSUM62_UNGAPPED_LAMBDA * S(a, b)) / Z_b`, `1,600 B` in `.rodata`,

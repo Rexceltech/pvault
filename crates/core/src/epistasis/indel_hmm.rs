@@ -31,29 +31,6 @@ pub const HMM_PRIOR_II: f32 = 0.50;
 /// Plan-7 prior transition `P_0(I -> M) = 1 - P_0(I -> I)`.
 pub const HMM_PRIOR_IM: f32 = 0.50;
 
-/// Normalized canonical 20-amino-acid Robinson & Robinson background frequencies (`sum == 1.0`).
-const NORMALIZED_BG_PROBS_20: [f32; 20] = {
-    let mut sum = 0.0f64;
-    let mut i = 0usize;
-    while i < 20 {
-        sum += BLOSUM62_BG_PROBS[i] as f64;
-        i += 1;
-    }
-    let mut out = [0.0f32; 20];
-    let mut j = 0usize;
-    while j < 20 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "Normalized canonical background probabilities in (0, 1) fit cleanly in f32"
-        )]
-        {
-            out[j] = ((BLOSUM62_BG_PROBS[j] as f64) / sum) as f32;
-        }
-        j += 1;
-    }
-    out
-};
-
 /// Empirical internal MSA insertion counts observed after a match column across sampled rows
 /// (`8 bytes/col`, `INV-S3A-3`).
 ///
@@ -259,7 +236,7 @@ fn compute_column_match_info_bits(
     for a in 0..20 {
         let p_a = ((m_eff_col * freqs[a]) + (PSI_BLAST_DIRICHLET_BETA * prior[a])) * inv_denom;
         if p_a > 1e-12 {
-            kl_bits += p_a * (p_a / NORMALIZED_BG_PROBS_20[a]).log2();
+            kl_bits += p_a * (p_a / BLOSUM62_BG_PROBS[a]).log2();
         }
     }
     if kl_bits.is_finite() {

@@ -1207,13 +1207,7 @@ fn parse_id_line_seq_len_aa(body: &str) -> u32 {
     0
 }
 
-#[inline]
-fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() {
-        return false;
-    }
-    crate::metadata::index::contains_ascii_case_insensitive(haystack, needle_lower)
-}
+use pvault_core::ascii::contains_ascii_case_insensitive_bytes as contains_ascii_case_insensitive;
 
 /// Returns `true` when a FASTA / `UniProt` / `UniRef` / Stockholm description carries an explicit
 /// `(Fragment)` or `(Fragments)` completeness marker (`INV-TERMINUS-PROVENANCE-1`).

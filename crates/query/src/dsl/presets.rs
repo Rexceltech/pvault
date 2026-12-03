@@ -378,22 +378,7 @@ pub const SCIENTIFIC_QUERY_PLAYBOOK: [QueryPresetEntry; 30] = [
     },
 ];
 
-#[inline]
-fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
-    let n_bytes = needle_lower.as_bytes();
-    let Some((&first, rest)) = n_bytes.split_first() else {
-        return true;
-    };
-    let h_bytes = haystack.as_bytes();
-    if n_bytes.len() > h_bytes.len() {
-        return false;
-    }
-    let last_start = h_bytes.len() - n_bytes.len();
-    let lo = first.to_ascii_lowercase();
-    let hi = first.to_ascii_uppercase();
-    memchr::memchr2_iter(lo, hi, &h_bytes[..=last_start])
-        .any(|pos| h_bytes[pos + 1..pos + 1 + rest.len()].eq_ignore_ascii_case(rest))
-}
+use pvault_core::ascii::contains_ascii_case_insensitive;
 
 /// Strips a leading `'@'` and **at most one** ASCII-case-insensitive `"preset:"` prefix when the
 /// input starts with `'@'`, preventing `@preset:preset:<id>` double-strip while accepting

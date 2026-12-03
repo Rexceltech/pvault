@@ -177,10 +177,7 @@ struct BackboneHBondPrep {
     amide_h: Vec<[f32; 3]>,
 }
 
-#[inline]
-fn is_finite_xyz(p: [f32; 3]) -> bool {
-    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
-}
+use crate::math::is_finite_xyz;
 
 fn prepare_backbone_donors_and_acceptors(
     atoms: &[BackboneResidueAtoms],

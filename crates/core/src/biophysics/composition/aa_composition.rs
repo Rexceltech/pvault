@@ -17,6 +17,13 @@ use crate::packed::{packed_5bit_byte_len, unpack_5bit_residue_at};
 const KD19_WINDOW_TENTHS_DENOM: f32 = 190.0;
 const _: () = assert!(KYTE_DOOLITTLE_TM_WINDOW * 10 == 190);
 
+/// Pace et al. (1995) molar extinction coefficient for Tryptophan at 280 nm ($\text{M}^{-1}\,\text{cm}^{-1}$).
+pub const EPS280_TRP: u32 = 5_500;
+/// Pace et al. (1995) molar extinction coefficient for Tyrosine at 280 nm ($\text{M}^{-1}\,\text{cm}^{-1}$).
+pub const EPS280_TYR: u32 = 1_490;
+/// Pace et al. (1995) molar extinction coefficient per Cystine disulfide bond at 280 nm ($\text{M}^{-1}\,\text{cm}^{-1}$).
+pub const EPS280_CYSTINE: u32 = 125;
+
 #[inline]
 fn accum_packed_w40_bins(bins: &mut [u16; 32], w: u64) {
     bins[(w & 0x1F) as usize] += 1;
@@ -1092,7 +1099,7 @@ impl AaComposition {
         let n_w = self.counts[Residue::W.as_usize()] as u32;
         let n_y = self.counts[Residue::Y.as_usize()] as u32;
         let n_c_pairs = (self.counts[Residue::C.as_usize()] as u32) / 2;
-        n_w * 5500 + n_y * 1490 + n_c_pairs * 125
+        n_w * EPS280_TRP + n_y * EPS280_TYR + n_c_pairs * EPS280_CYSTINE
     }
 
     /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` molar extinction coefficient
@@ -1110,7 +1117,7 @@ impl AaComposition {
         } else {
             max_pairs
         };
-        n_w * 5500 + n_y * 1490 + ss * 125
+        n_w * EPS280_TRP + n_y * EPS280_TYR + ss * EPS280_CYSTINE
     }
 
     /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` molar extinction coefficient
@@ -1122,7 +1129,7 @@ impl AaComposition {
     pub const fn extinction_coeff_280_reduced(&self) -> u32 {
         let n_w = self.counts[Residue::W.as_usize()] as u32;
         let n_y = self.counts[Residue::Y.as_usize()] as u32;
-        n_w * 5500 + n_y * 1490
+        n_w * EPS280_TRP + n_y * EPS280_TYR
     }
 
     /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` specific $\text{UV}_{280}$ extinction coefficient
@@ -1171,7 +1178,9 @@ impl AaComposition {
         if mw <= 0.0 {
             return 0.0;
         }
-        let eps = 5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
+        let eps = (EPS280_TRP as f32) * (n_w as f32)
+            + (EPS280_TYR as f32) * (n_y as f32)
+            + (EPS280_CYSTINE as f32) * (n_c_pairs as f32);
         eps / mw
     }
 
@@ -1192,8 +1201,9 @@ impl AaComposition {
             let a280 = if (n_w == 0 && n_y == 0 && n_c_pairs == 0) || total_len == 0 || mw <= 0.0 {
                 0.0
             } else {
-                let eps =
-                    5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
+                let eps = (EPS280_TRP as f32) * (n_w as f32)
+                    + (EPS280_TYR as f32) * (n_y as f32)
+                    + (EPS280_CYSTINE as f32) * (n_c_pairs as f32);
                 eps / mw
             };
             return (
@@ -1229,7 +1239,9 @@ impl AaComposition {
         let a280 = if (n_w == 0 && n_y == 0 && n_c_pairs == 0) || total_len == 0 || mass <= 0.0 {
             0.0
         } else {
-            let eps = 5500.0 * (n_w as f32) + 1490.0 * (n_y as f32) + 125.0 * (n_c_pairs as f32);
+            let eps = (EPS280_TRP as f32) * (n_w as f32)
+                + (EPS280_TYR as f32) * (n_y as f32)
+                + (EPS280_CYSTINE as f32) * (n_c_pairs as f32);
             eps / mass
         };
         (gravy, entropy_bits, a280, mass)

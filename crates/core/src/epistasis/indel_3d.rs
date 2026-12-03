@@ -29,8 +29,7 @@ use super::mpnn_ensemble::{
 };
 use crate::types::Residue;
 
-/// Maximum base-2 Shannon information content over 20 canonical amino acids (`log2(20)` bits).
-pub const LOG2_20_BITS: f32 = 4.321_928_f32;
+pub use crate::blosum::LOG2_20_BITS;
 
 /// Canonical trans-peptide $C_\alpha(i) - C_\alpha(i+1)$ contour distance (`3.80 Å`, Engh & Huber 1991).
 pub const TRANS_PEPTIDE_CA_CONTOUR_A: f32 = 3.80;

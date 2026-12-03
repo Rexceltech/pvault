@@ -1297,13 +1297,7 @@ pub struct CofactorSubArenaLayout {
     pub padded_byte_len: usize,
 }
 
-#[inline]
-const fn align_up_64_checked(val: usize) -> Option<usize> {
-    match val.checked_add(63) {
-        Some(v) => Some(v & !63),
-        None => None,
-    }
-}
+use crate::wire::align_up_64_checked;
 
 #[inline]
 const fn next_aligned64_extent(
