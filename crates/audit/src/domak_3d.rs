@@ -325,9 +325,9 @@ fn prescan_template_globular_atoms(
     let mut mapped_id_exact = 0usize;
     let mut cur_missing_run = 0usize;
     let mut retained_before_run = 0usize;
-    let mut best_internal_missing_run = 0usize;
-    let mut pending_internal_run = 0usize;
-    let mut retained_after_pending = 0usize;
+    let mut has_pending_internal_run = false;
+    let mut retained_after_first_pending = 0usize;
+    let mut has_qualifying_internal_run = false;
     for (a_idx, atom) in input.atoms.iter().enumerate() {
         let gap_here = has_gap_run_at_slice(gaps, a_idx);
         if !atom.ca.iter().all(|c| c.is_finite())
@@ -353,18 +353,22 @@ fn prescan_template_globular_atoms(
             }
             // Allow a flanking crystal gap immediately after the excised run (at this retained
             // closing anchor), while internal gaps inside the missing run are still broken below.
-            if cur_missing_run >= INTERNAL_CORE_DEL_MIN_MISSING_ATOMS
+            // Latch the *earliest* qualifying internal missing run and never reset
+            // `retained_after_first_pending` on subsequent deletions: any later qualifying run R_k
+            // satisfies `ret_after(R_k) <= ret_after(R_1)`, so monotonic counting from R_1 is an
+            // exact zero-false-negative necessary condition for `find_best_interior_dssp_sse_deletion`.
+            if !has_pending_internal_run
+                && cur_missing_run >= INTERNAL_CORE_DEL_MIN_MISSING_ATOMS
                 && retained_before_run >= INTERNAL_CORE_DEL_MIN_FLANK_RETAINED
             {
-                pending_internal_run = pending_internal_run.max(cur_missing_run);
-                retained_after_pending = 0;
+                has_pending_internal_run = true;
             }
             cur_missing_run = 0;
             retained_count += 1;
-            if pending_internal_run > 0 {
-                retained_after_pending += 1;
-                if retained_after_pending >= INTERNAL_CORE_DEL_MIN_FLANK_RETAINED {
-                    best_internal_missing_run = best_internal_missing_run.max(pending_internal_run);
+            if has_pending_internal_run {
+                retained_after_first_pending += 1;
+                if retained_after_first_pending >= INTERNAL_CORE_DEL_MIN_FLANK_RETAINED {
+                    has_qualifying_internal_run = true;
                 }
             }
         } else {
@@ -385,8 +389,7 @@ fn prescan_template_globular_atoms(
         retained_count,
         missing_count,
         is_high_identity_template,
-        has_candidate_internal_core_del: is_high_identity_template
-            && best_internal_missing_run >= INTERNAL_CORE_DEL_MIN_MISSING_ATOMS,
+        has_candidate_internal_core_del: is_high_identity_template && has_qualifying_internal_run,
     }
 }
 
@@ -2198,9 +2201,14 @@ mod tests {
         assert!(severed_bisect[0] >= MIN_DOMAK_DISCONT_STITCH_CONTACTS);
     }
 
-    #[test]
-    fn test_lane2_single_pass_evaluate_template_completeness_precedence() {
-        let n = 100usize;
+    fn make_compact_helical_template(
+        n: usize,
+    ) -> (
+        Vec<BackboneResidueAtoms>,
+        Vec<Residue>,
+        Vec<u8>,
+        DsspAssignment,
+    ) {
         let residues = vec![Residue::A; n];
         let mut atoms = Vec::with_capacity(n);
         for i in 0..n {
@@ -2222,6 +2230,13 @@ mod tests {
             sheet_pct: 0.0,
             coil_pct: 0.0,
         };
+        (atoms, residues, plddts, dssp_all_helix)
+    }
+
+    #[test]
+    fn test_lane2_single_pass_evaluate_template_completeness_precedence() {
+        let n = 100usize;
+        let (atoms, residues, plddts, dssp_all_helix) = make_compact_helical_template(n);
 
         // Case 1: Interior 30-aa excised helical run (35..65) triggers BOTH InteriorSseDeletion
         // and <75% coverage (70/100); single-pass evaluator MUST return InteriorSseDeletion
@@ -2288,5 +2303,50 @@ mod tests {
                 domain_aa: 100,
             }
         );
+    }
+
+    #[test]
+    fn test_lane2_prescan_two_interior_deletions_monotonic_invariance() {
+        let n = 100usize;
+        let (atoms, residues, plddts, dssp_all_helix) = make_compact_helical_template(n);
+
+        // Two interior 10-aa deletions (60..70 and 80..90) separated by <15 intervening retained
+        // atoms (70..80) with 10 trailing retained atoms (90..100). Deletion #1 has
+        // ret_before=60 >= 15 and ret_after=20 >= 15; prescan MUST NOT reset right-flank counting
+        // at deletion #2, preserving monotonicity and `run_coverage_fallback` invariance.
+        let mut map_two_dels: Vec<Option<ConstructPos0>> = Vec::with_capacity(n);
+        let mut q2 = 0usize;
+        for i in 0..n {
+            if (60..70).contains(&i) || (80..90).contains(&i) {
+                map_two_dels.push(None);
+            } else {
+                map_two_dels.push(ConstructPos0::try_from_usize(q2));
+                q2 += 1;
+            }
+        }
+        let q_res_two_dels = vec![Residue::A; q2];
+        let inp_two_dels = Domak3dInput {
+            atoms: &atoms,
+            residues: Some(&residues),
+            quality: PerResidue3dQuality::PredictedPlddt(&plddts),
+            gap_runs: &[],
+            atom_to_construct: &map_two_dels,
+            construct_len: q2,
+            construct_residues: Some(&q_res_two_dels),
+        };
+        for run_fb in [false, true] {
+            assert_eq!(
+                evaluate_template_completeness(
+                    &inp_two_dels,
+                    DsspSource::Explicit(&dssp_all_helix),
+                    run_fb
+                ),
+                DomainCompleteness::InteriorSseDeletion {
+                    deleted_ss_aa: 10,
+                    deleted_run_aa: 10,
+                },
+                "Two-deletion construct must return InteriorSseDeletion monotonically for run_fb={run_fb}"
+            );
+        }
     }
 }
