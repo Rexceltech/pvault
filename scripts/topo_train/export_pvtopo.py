@@ -1030,6 +1030,8 @@ def _extract_packed_a1_member_tensors(model: Any) -> tuple[dict[str, np.ndarray]
     bb = model.backbone
     if any(blk.se is not None for blk in bb.blocks):
         raise ValueError("PVTOPO01 arch_id=1 (A1) forbids SE gates")
+    if any(getattr(blk, "global_ctx", None) is not None for blk in bb.blocks):
+        raise ValueError("PVTOPO01 arch_id=1 (A1) forbids global context gates")
 
     input_dim = int(bb.stem_conv.in_channels)
     channels = int(bb.stem_conv.out_channels)
@@ -1419,7 +1421,9 @@ def _select_fold0_case_inputs(
             elif nterm_mask > 0:
                 has_3d[: min(nterm_mask, ref.seq_len)] = 0
             msa_clean = np.ascontiguousarray(msa_f32, dtype=np.float32) * has_msa[:, None].astype(np.float32)
-            s3d_clean = np.ascontiguousarray(s3d_f32, dtype=np.float32) * has_3d[:, None].astype(np.float32)
+            # PVTOPO01 consumes the canonical v1 6-channel 3D slice even when sourced from PVTSHD02 (10-ch).
+            s3d_v1 = s3d_f32[:, :STRUCT_3D_CHANNELS]
+            s3d_clean = np.ascontiguousarray(s3d_v1, dtype=np.float32) * has_3d[:, None].astype(np.float32)
             s3d_clean[:, 5] = has_3d.astype(np.float32)
             out.append(
                 {

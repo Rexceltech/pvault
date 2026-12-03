@@ -560,6 +560,153 @@ class TestStage3ExportAndCalibration(unittest.TestCase):
             fixture_obj = json.loads(golden_json.read_text(encoding="utf-8"))
             self.assertEqual(len(fixture_obj["cases"]), 8)
 
+    def test_pvtshd02_oof_eval_and_pvtopo01_export_with_aux_head(self) -> None:
+        from topo_train.constants import (
+            FEATURE_DIM_V2,
+            FeatureConfig,
+            LabelSourceTier,
+            PVTSHD_V2_MAGIC,
+            PVTSHD_V2_VERSION,
+            STRUCT_3D_CHANNELS_V2,
+            TopoProteinClass,
+        )
+        from topo_train.ensemble import evaluate_5fold_oof
+        from topo_train.export_pvtopo import export_pvtopo_from_checkpoints
+        from topo_train.tests.test_dataset import _write_synthetic_shard_dir
+
+        specs: list[dict[str, object]] = []
+        classes = [
+            TopoProteinClass.GLOBULAR,
+            TopoProteinClass.SEC_SPI,
+            TopoProteinClass.ALPHA_TM,
+            TopoProteinClass.MTP,
+            TopoProteinClass.BETA_OMP,
+        ]
+        for fold in range(5):
+            for j, cls in enumerate(classes):
+                idx = fold * len(classes) + j
+                specs.append(
+                    {
+                        "acc": f"P{idx:05d}",
+                        "seq_len": 48 + j * 4,
+                        "seq_hash64": 1000 + idx,
+                        "cluster_id": 100 + idx,
+                        "cv_fold": fold,
+                        "primary_class": int(cls),
+                        "label_tier": int(LabelSourceTier.GOLD_269),
+                    }
+                )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            shards_v2 = tmp / "shards_v2"
+            _write_synthetic_shard_dir(
+                shards_v2,
+                specs,
+                format_magic=PVTSHD_V2_MAGIC,
+                format_version=PVTSHD_V2_VERSION,
+                struct3d_channels=STRUCT_3D_CHANNELS_V2,
+            )
+
+            # 1. 59-ch A1 with training-only aux_cleavage_head on PVTSHD02 (10-ch) shards
+            ckpts_59: list[Path] = []
+            for f in range(5):
+                torch.manual_seed(300 + f)
+                m = build_model(
+                    ArchKind.A1,
+                    self.grammar,
+                    in_channels=FEATURE_DIM,
+                    dropout=0.0,
+                    use_aux_cleavage_head=True,
+                )
+                m.eval()
+                cp = tmp / f"v2_59_f{f}.pt"
+                torch.save(
+                    {
+                        "arch": ArchKind.A1.value,
+                        "in_channels": FEATURE_DIM,
+                        "feature_config": FeatureConfig(
+                            use_slab_channels=False, use_biophys_1d=False
+                        ).to_dict(),
+                        "use_aux_cleavage_head": True,
+                        "dropout": 0.0,
+                        "grammar": self.grammar.to_manifest_dict(),
+                        "model_state_dict": m.state_dict(),
+                        "config": {"val_fold": f, "seed": 42 + f},
+                    },
+                    cp,
+                )
+                ckpts_59.append(cp)
+
+            oof_59 = evaluate_5fold_oof(
+                ckpts_59, shards_v2, threads=1, verify_sha256=True, recompute_transitive_folds=True
+            )
+            self.assertEqual(oof_59["in_channels"], FEATURE_DIM)
+            self.assertEqual(oof_59["total_proteins"], len(specs))
+            self.assertIsNone(oof_59["diagnostic_no_slab_ch"])
+
+            # Export PVTOPO01 + 8-case golden parity directly from PVTSHD02 shards + aux-head checkpoints
+            p1 = tmp / "v2_fold0.pvtopo"
+            p5 = tmp / "v2_5fold.pvtopo"
+            golden = tmp / "v2_golden.json"
+            temps = tuple(float(t) for t in oof_59["temperatures_f32"])
+            export_pvtopo_from_checkpoints([ckpts_59[0]], p1, temperatures_f32=temps)
+            export_pvtopo_from_checkpoints(ckpts_59, p5, temperatures_f32=temps)
+            parity = generate_golden_parity_fixture(
+                fold_checkpoints=ckpts_59,
+                fold0_pvtopo_path=p1,
+                ensemble_pvtopo_path=p5,
+                out_json_path=golden,
+                shards_dir=shards_v2,
+                verify_sha256=True,
+            )
+            self.assertEqual(parity["num_cases"], 8)
+            self.assertTrue(parity["all_viterbi_exact"])
+            self.assertLess(parity["ensemble_max_abs_emissions"], 1.0e-4)
+
+            # 2. 63-ch A1 (slab channels enabled) on PVTSHD02 produces pooled diagnostic_no_slab_ch
+            ckpts_63: list[Path] = []
+            for f in range(5):
+                torch.manual_seed(400 + f)
+                m = build_model(ArchKind.A1, self.grammar, in_channels=FEATURE_DIM_V2, dropout=0.0)
+                m.eval()
+                cp = tmp / f"v2_63_f{f}.pt"
+                torch.save(
+                    {
+                        "arch": ArchKind.A1.value,
+                        "in_channels": FEATURE_DIM_V2,
+                        "feature_config": FeatureConfig(
+                            use_slab_channels=True, use_biophys_1d=False
+                        ).to_dict(),
+                        "dropout": 0.0,
+                        "grammar": self.grammar.to_manifest_dict(),
+                        "model_state_dict": m.state_dict(),
+                        "config": {"val_fold": f, "seed": 42 + f},
+                    },
+                    cp,
+                )
+                ckpts_63.append(cp)
+
+            oof_63 = evaluate_5fold_oof(
+                ckpts_63, shards_v2, threads=1, verify_sha256=True, recompute_transitive_folds=True
+            )
+            self.assertEqual(oof_63["in_channels"], FEATURE_DIM_V2)
+            self.assertIsNotNone(oof_63["diagnostic_no_slab_ch"])
+
+            # 3. Cross-fold FeatureConfig mismatch fails closed
+            with self.assertRaises(ValueError):
+                evaluate_5fold_oof(
+                    [ckpts_59[0], ckpts_63[1], ckpts_59[2], ckpts_59[3], ckpts_59[4]],
+                    shards_v2,
+                    threads=1,
+                    verify_sha256=True,
+                )
+
+            # 4. A1-V2 (global_ctx) rejected fail-closed by PVTOPO01 exporter
+            m_v2 = build_model(ArchKind.A1_V2, self.grammar, in_channels=FEATURE_DIM, dropout=0.0)
+            with self.assertRaises(ValueError):
+                export_pvtopo_from_models([m_v2], tmp / "reject_v2.pvtopo")
+
     def test_export_pvtopo_pure_numpy_imports_zero_torch(self) -> None:
         import os
         import subprocess

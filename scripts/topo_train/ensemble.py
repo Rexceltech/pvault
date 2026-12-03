@@ -16,11 +16,14 @@ import torch
 from .constants import (
     ALL_VALID_CRF_MASK,
     ArchKind,
+    DEFAULT_FEATURE_CONFIG,
+    FeatureConfig,
     ModalityRegime,
     NUM_CRF_STATES,
     NUM_CV_FOLDS,
     PVTOPO_TEMP_MAX,
     PVTOPO_TEMP_MIN,
+    STRUCT_3D_CHANNELS_V2,
     SUPERSTATE_STATE_MASKS,
     TopoProteinClass,
     TopoSuperstate,
@@ -32,7 +35,7 @@ from .dataset import (
     collate_protein_batch,
     make_eval_batches,
 )
-from .evaluate import _check_monotonicity, load_checkpoint
+from .evaluate import _check_monotonicity, infer_feature_config_from_checkpoint, load_checkpoint
 from .metrics import EvaluatedSample, evaluate_predictions, evaluate_stratified
 from .models import TopoCrfModel
 from .train import atomic_write_json, read_peak_rss_mib
@@ -382,6 +385,8 @@ def _collect_fold_oof_emissions_and_samples(
     *,
     fold_idx: int,
     regime: ModalityRegime,
+    feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
+    mask_slab_channels: bool = False,
     max_tokens_per_batch: int = 16384,
 ) -> tuple[list[EvaluatedSample], CachedFoldEmissions]:
     model.eval()
@@ -399,7 +404,13 @@ def _collect_fold_oof_emissions_and_samples(
     res_offsets[0] = 0
 
     for batch_refs in batches:
-        batch = collate_protein_batch(corpus, batch_refs, regime=regime)
+        batch = collate_protein_batch(
+            corpus,
+            batch_refs,
+            regime=regime,
+            feature_cfg=feature_cfg,
+            mask_slab_channels=mask_slab_channels,
+        )
         emissions = model.emit(batch.features, batch.lengths).to(torch.float32)
         paths = model.crf.viterbi_decode(emissions, batch.lengths)
         emit_np = emissions.cpu().numpy()
@@ -460,6 +471,7 @@ def _decode_adversarial_fold(
     glob_refs: list[ProteinIndexRef],
     *,
     regime: ModalityRegime,
+    feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
     mask_aa: int = 30,
 ) -> list[EvaluatedSample]:
     model.eval()
@@ -470,6 +482,7 @@ def _decode_adversarial_fold(
             corpus,
             batch_refs,
             regime=regime,
+            feature_cfg=feature_cfg,
             adversarial_mask_nterm_3d_aa=mask_aa,
         )
         emissions = model.emit(batch.features, batch.lengths).to(torch.float32)
@@ -498,6 +511,9 @@ def evaluate_5fold_oof(
     fold_models: list[TopoCrfModel] = []
     fold_meta: list[dict[str, Any]] = []
     ref_grammar: CrfGrammar | None = None
+    ref_feature_cfg: FeatureConfig | None = None
+    ref_in_channels: int | None = None
+    ref_dilations: tuple[int, ...] | None = None
     seen_folds: set[int] = set()
 
     for expected_fold, ckpt_path in enumerate(fold_checkpoints):
@@ -512,10 +528,27 @@ def evaluate_5fold_oof(
         if ckpt_fold in seen_folds:
             raise ValueError(f"Duplicate val_fold={ckpt_fold} in fold checkpoints")
         seen_folds.add(ckpt_fold)
+        ckpt_feature_cfg = infer_feature_config_from_checkpoint(raw)
         if ref_grammar is None:
             ref_grammar = model.crf.grammar
-        elif model.crf.grammar != ref_grammar:
-            raise ValueError(f"Fold {expected_fold} grammar disagrees with fold 0")
+            ref_feature_cfg = ckpt_feature_cfg
+            ref_in_channels = model.in_channels
+            ref_dilations = model.dilations
+        else:
+            if model.crf.grammar != ref_grammar:
+                raise ValueError(f"Fold {expected_fold} grammar disagrees with fold 0")
+            if ckpt_feature_cfg != ref_feature_cfg:
+                raise ValueError(
+                    f"Fold {expected_fold} feature_config {ckpt_feature_cfg} disagrees with fold 0 {ref_feature_cfg}"
+                )
+            if model.in_channels != ref_in_channels:
+                raise ValueError(
+                    f"Fold {expected_fold} in_channels {model.in_channels} disagrees with fold 0 {ref_in_channels}"
+                )
+            if model.dilations != ref_dilations:
+                raise ValueError(
+                    f"Fold {expected_fold} dilations {model.dilations} disagrees with fold 0 {ref_dilations}"
+                )
         fold_models.append(model)
         fold_meta.append(
             {
@@ -529,8 +562,18 @@ def evaluate_5fold_oof(
         )
 
     assert ref_grammar is not None
+    assert ref_feature_cfg is not None
+    assert ref_in_channels is not None
 
     with TopoShardCorpus(shards_dir, verify_sha256=verify_sha256) as corpus:
+        resolved_dim, effective_s3d, *_ = ref_feature_cfg.resolve_for_shard_channels(
+            corpus.struct3d_channels
+        )
+        if resolved_dim != ref_in_channels:
+            raise ValueError(
+                f"Checkpoint in_channels ({ref_in_channels}) mismatches resolved FeatureConfig "
+                f"dimension ({resolved_dim}) for shard struct3d_channels={corpus.struct3d_channels}"
+            )
         fold_val_refs: list[list[ProteinIndexRef]] = []
         covered_ids: set[tuple[int, int]] = set()
         unique_clusters: set[tuple[int, int]] = set()
@@ -571,6 +614,7 @@ def evaluate_5fold_oof(
                     fold_val_refs[f],
                     fold_idx=f,
                     regime=regime,
+                    feature_cfg=ref_feature_cfg,
                 )
                 fold_strats.append(evaluate_stratified(f_samples, corpus.grammar))
                 pooled_samples.extend(f_samples)
@@ -600,6 +644,23 @@ def evaluate_5fold_oof(
                 flush=True,
             )
 
+        # Pooled anti-circularity diagnostic when PVTSHD02 slab channels are active
+        diagnostic_no_slab_ch: dict[str, Any] | None = None
+        if effective_s3d == STRUCT_3D_CHANNELS_V2:
+            pooled_no_slab: list[EvaluatedSample] = []
+            for f in range(NUM_CV_FOLDS):
+                ns_samples, _ = _collect_fold_oof_emissions_and_samples(
+                    fold_models[f],
+                    corpus,
+                    fold_val_refs[f],
+                    fold_idx=f,
+                    regime=ModalityRegime.SEQ_1D_MSA_3D,
+                    feature_cfg=ref_feature_cfg,
+                    mask_slab_channels=True,
+                )
+                pooled_no_slab.extend(ns_samples)
+            diagnostic_no_slab_ch = evaluate_stratified(pooled_no_slab, corpus.grammar)
+
         # Pooled + per-fold adversarial missing-N-term-3D cytosolic FPR guard
         adv_guard: dict[str, dict[str, Any]] = {}
         for regime in (ModalityRegime.SEQ_1D_3D, ModalityRegime.SEQ_1D_MSA_3D):
@@ -611,7 +672,12 @@ def evaluate_5fold_oof(
                     r for r in fold_val_refs[f] if r.primary_class == int(TopoProteinClass.GLOBULAR)
                 ]
                 m_samples = _decode_adversarial_fold(
-                    fold_models[f], corpus, glob_f, regime=regime, mask_aa=30
+                    fold_models[f],
+                    corpus,
+                    glob_f,
+                    regime=regime,
+                    feature_cfg=ref_feature_cfg,
+                    mask_aa=30,
                 )
                 pooled_masked.extend(m_samples)
                 m_metrics = evaluate_predictions(m_samples, corpus.grammar)
@@ -666,6 +732,9 @@ def evaluate_5fold_oof(
 
         return {
             "arch": ArchKind.A1.value,
+            "in_channels": ref_in_channels,
+            "feature_config": ref_feature_cfg.to_dict(),
+            "dilations": list(ref_dilations) if ref_dilations else None,
             "num_folds": NUM_CV_FOLDS,
             "total_proteins": len(corpus.refs),
             "total_clusters": len(unique_clusters),
@@ -689,6 +758,7 @@ def evaluate_5fold_oof(
             "monotonicity_curated": _check_monotonicity(pooled_regimes, "swissprot_curated"),
             "monotonicity_gold_and_non_rule": _check_monotonicity(pooled_regimes, "gold_and_non_rule"),
             "adversarial_nterm30_3d_guard": adv_guard,
+            "diagnostic_no_slab_ch": diagnostic_no_slab_ch,
             "calibration": calibration_by_regime,
             "per_fold_variance": per_fold_variance,
             "pooled_regimes": pooled_regimes,
