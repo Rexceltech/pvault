@@ -325,6 +325,17 @@ impl ValidPreparedChain {
             builtin_fusion: None,
         }
     }
+
+    /// Returns the 0-based start offset of `cargo_chain` inside `expressed_chain` (combining any
+    /// built-in N-terminal fusion offset with `cargo_offset_in_eval`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn cargo_offset_in_expressed(&self) -> usize {
+        let eval_offset0 = self.builtin_fusion.map_or(0usize, |hit| {
+            usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))
+        });
+        eval_offset0.saturating_add(usize::from(self.cargo_offset_in_eval))
+    }
 }
 
 /// Consuming per-chain Stage-1 typestate replacing `PreparedChain { execution_mode }` + parallel

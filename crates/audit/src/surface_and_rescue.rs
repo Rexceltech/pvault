@@ -47,7 +47,7 @@ pub(crate) use crate::rescue::{
 };
 
 /// Request descriptor for [`crate::VaultAuditExt::evaluate_cluster_3d_surface_and_rescue`].
-pub struct Cluster3dConstructEvalRequest<'a> {
+pub(crate) struct Cluster3dConstructEvalRequest<'a> {
     pub cluster_id: ClusterId,
     pub construct_residues: &'a [Residue],
     pub intent: ConstructCompartmentIntent,
@@ -60,12 +60,12 @@ pub struct Cluster3dConstructEvalRequest<'a> {
 }
 
 /// Unified single-pass 3D surface, cofactor, and optional PROSS/SERp rescue bundle (`INV-AUDIT-PARITY-3`).
-pub struct PreparedCluster3dConstructAudit {
-    pub bound_cofactors: Vec<CofactorCode>,
-    pub cofactor_contact_positions: Vec<CentroidCol0>,
-    pub surface_audit: Option<ChainSurfaceAuditDto>,
-    pub construct_rescue: Option<ConstructRescueReportDto>,
-    pub soluble_core_crop: SolubleCoreCropDto,
+pub(crate) struct PreparedCluster3dConstructAudit {
+    #[cfg(test)]
+    pub(crate) surface_audit: Option<ChainSurfaceAuditDto>,
+    pub(crate) construct_rescue: Option<ConstructRescueReportDto>,
+    #[cfg(test)]
+    pub(crate) soluble_core_crop: SolubleCoreCropDto,
 }
 
 /// Minimum effective MSA depth (`Neff >= 5.0`) required for general evolutionary conservation,
@@ -1502,11 +1502,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         p3d_ctx_arc: Arc<PrecomputedCluster3d>,
         afdb_disorder_track: Option<AfdbDisorderTrack>,
         has_sp: bool,
-    ) -> (
-        PrecomputedChainSpine,
-        Vec<AdmittedDomainTemplate<'a>>,
-        Vec<pvault_core::types::CentroidCol0>,
-    ) {
+    ) -> (PrecomputedChainSpine, Vec<AdmittedDomainTemplate<'a>>) {
         let p3d_ctx = p3d_ctx_arc.as_ref();
         let seq_len = req.construct_residues.len();
         let holo = self.resolve_validated_chain_holo_cofactors(
@@ -1532,12 +1528,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spine_core
             .soluble_core_crop
             .mark_canonical_coiled_coil_heptad_mask(req.construct_residues, &mut cc_mask);
-        let projected_contacts = self.project_cluster_vetted_contacts(
-            req,
-            p3d_ctx,
-            holo.vetted_construct_contacts.as_ref(),
-            holo.vetted_primary_atom_contacts.as_ref(),
-        );
         let proj = spine_core
             .projection
             .clone()
@@ -1579,7 +1569,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             verified_3d_cofactor_spans: holo.verified_cofactor_spans,
             has_shared_3d_co_complex: false,
         };
-        (spine, admitted, projected_contacts)
+        (spine, admitted)
     }
 
     /// Executes a unified single-pass 3D surface, cofactor, and optional PROSS/SERp rescue evaluation
@@ -1611,7 +1601,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             construct_slice,
             SignalPeptideOverride::Predicted,
         );
-        let (spine, admitted, projected_contacts) = self.build_cluster_spine_and_admitted(
+        let (spine, admitted) = self.build_cluster_spine_and_admitted(
             req,
             construct_slice,
             p3d_ctx_arc,
@@ -1658,7 +1648,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pdom: PdomCompletenessContext::default(),
                 resolved_3d_mask,
                 single_track_fold_authority: None,
-                suite: crate::diagnostics::AuditSuiteRequest::StandardOnly,
+                suite: crate::chain_eval::AuditSuiteRequest::StandardOnly,
             },
             &mut mpnn_cache,
         );
@@ -1670,58 +1660,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             )
         });
         PreparedCluster3dConstructAudit {
-            bound_cofactors: unified.structural_model.verified_3d_cofactors,
-            cofactor_contact_positions: projected_contacts,
+            #[cfg(test)]
             surface_audit: unified.structural_model.surface_audit,
             construct_rescue,
+            #[cfg(test)]
             soluble_core_crop,
         }
-    }
-
-    fn project_cluster_vetted_contacts(
-        self,
-        req: &Cluster3dConstructEvalRequest<'_>,
-        p3d_ctx: &PrecomputedCluster3d,
-        vetted_construct_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts<'_>,
-        vetted_primary_atom_contacts: crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts<
-            '_,
-        >,
-    ) -> Vec<pvault_core::types::CentroidCol0> {
-        if vetted_construct_contacts.is_empty() && vetted_primary_atom_contacts.is_empty() {
-            return Vec::new();
-        }
-        let owned_centroid;
-        let centroid_residues: &[Residue] = if let Some((_, hoisted, _, _)) = req.rescue_spec {
-            &hoisted.centroid_residues
-        } else if let Ok(cp) = self.reader().unpack_centroid_profile(req.cluster_id) {
-            owned_centroid = cp.residues;
-            &owned_centroid
-        } else {
-            return Vec::new();
-        };
-        let mut out = pvault_query::reader::project_model_atom_contacts_to_centroid_cols(
-            req.construct_residues,
-            centroid_residues,
-            vetted_construct_contacts.as_slice(),
-        );
-        if !vetted_primary_atom_contacts.is_empty() {
-            let p3d_res = p3d_ctx.active_3d_residues();
-            let p3d_contacts = vetted_primary_atom_contacts.as_slice();
-            if p3d_res != req.construct_residues
-                || p3d_contacts != vetted_construct_contacts.as_slice()
-            {
-                out.extend(
-                    pvault_query::reader::project_model_atom_contacts_to_centroid_cols(
-                        p3d_res,
-                        centroid_residues,
-                        p3d_contacts,
-                    ),
-                );
-                out.sort_unstable();
-                out.dedup();
-            }
-        }
-        out
     }
 }
 
@@ -2023,24 +1967,29 @@ fn build_no_3d_cluster_construct_audit(
     req: &Cluster3dConstructEvalRequest<'_>,
     construct_slice: PolypeptideSlice<'_>,
 ) -> PreparedCluster3dConstructAudit {
-    let construct_residues = construct_slice.residues();
-    let seq_len_u16 = u16::try_from(construct_residues.len()).unwrap_or(u16::MAX);
-    let anchors: Vec<ProtectedCoreAnchor> =
-        pvault_core::prosite::extract_curated_structural_metal_clusters(construct_residues)
-            .into_iter()
-            .map(|s| ProtectedCoreAnchor::metal_cluster(s.start_pos, s.end_pos, seq_len_u16))
-            .collect();
-    let soluble_core_crop = compute_soluble_core_crop_with_anchors_and_sp(
-        construct_slice,
-        &anchors,
-        SignalPeptideOverride::Predicted,
-    );
+    #[cfg(test)]
+    let soluble_core_crop = {
+        let construct_residues = construct_slice.residues();
+        let seq_len_u16 = u16::try_from(construct_residues.len()).unwrap_or(u16::MAX);
+        let anchors: Vec<ProtectedCoreAnchor> =
+            pvault_core::prosite::extract_curated_structural_metal_clusters(construct_residues)
+                .into_iter()
+                .map(|s| ProtectedCoreAnchor::metal_cluster(s.start_pos, s.end_pos, seq_len_u16))
+                .collect();
+        compute_soluble_core_crop_with_anchors_and_sp(
+            construct_slice,
+            &anchors,
+            SignalPeptideOverride::Predicted,
+        )
+    };
+    #[cfg(not(test))]
+    let _ = construct_slice;
     let construct_rescue = req.rescue_spec.map(|_| no_3d_rescue_report());
     PreparedCluster3dConstructAudit {
-        bound_cofactors: Vec::new(),
-        cofactor_contact_positions: Vec::new(),
+        #[cfg(test)]
         surface_audit: None,
         construct_rescue,
+        #[cfg(test)]
         soluble_core_crop,
     }
 }
@@ -2106,7 +2055,7 @@ pub(crate) struct UnifiedDomain3dEvalInput<'a> {
     pub(crate) pdom: PdomCompletenessContext,
     pub(crate) resolved_3d_mask: FrameMask<Construct>,
     pub(crate) single_track_fold_authority: Option<GlobularFoldAuthority>,
-    pub(crate) suite: crate::diagnostics::AuditSuiteRequest,
+    pub(crate) suite: crate::chain_eval::AuditSuiteRequest,
 }
 
 /// Unified Stage 3.3 output replacing separate single-template and `composite_3d.rs` paths.

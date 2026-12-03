@@ -9,7 +9,7 @@ use crate::chain_eval::frames::{
     EvaluatedChainKind, PreparedChainState, is_low_complexity_sequence,
     is_unmodeled_or_low_complexity_p3d_chain_packed,
 };
-use crate::diagnostics::canonical_f32_bits;
+use crate::dto::canonical_f32_bits;
 use crate::dto::{ConstructNoveltyStatus, PdbSubunitMappingDto, SharedPdbAssemblyDto};
 use crate::sibling_assembly::{
     EntityCandidateChains, ResolvedAssemblyChain, SiblingMatchContext,
@@ -108,6 +108,93 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
     ranked.into_iter().map(|r| r.orig_idx).collect()
 }
 
+/// Formats a structured homologous multi-chain PDB complex novelty note with exact `min..max%`
+/// coverage range whenever subunit coverages differ (`INV-TRUST-PDB-COV-PARITY-1`), retiring
+/// post-hoc `replacen` string surgery.
+#[must_use]
+pub(crate) fn format_homolog_complex_novelty_note(
+    shared_count: usize,
+    top: &SharedPdbAssemblyDto,
+    denom_clause: &str,
+) -> String {
+    let min_cov = top
+        .subunit_mappings
+        .iter()
+        .map(|m| m.cov_query)
+        .min()
+        .unwrap_or(top.max_cov_query);
+    let max_cov = top
+        .subunit_mappings
+        .iter()
+        .map(|m| m.cov_query)
+        .max()
+        .unwrap_or(top.max_cov_query);
+    let cov_clause = if top.subunit_mappings.len() >= 2 && min_cov < max_cov {
+        format!("{min_cov}..{max_cov}% query coverage")
+    } else {
+        format!("{}% query coverage", top.max_cov_query)
+    };
+    format!(
+        "{shared_count} homologous multi-chain PDB complex(es) found (top: {} spanning {denom_clause} at {}% max identity, {cov_clause}).",
+        top.pdb_id, top.max_pct_id_1d
+    )
+}
+
+/// Minimum 1D sequence identity (`80%`) on both subunits required for a shared PDB assembly to
+/// qualify as a verified membrane co-complex bridging a soluble accessory partner to a TM-positive
+/// subunit (`INV-AUDIT-ADT-TRUST-7`).
+const VERIFIED_MEMBRANE_COCOMPLEX_MIN_PCT_ID: u8 = 80;
+
+/// Returns canonical 1-based chain IDs of unique 0-TM soluble chains in a `Membrane`-intent
+/// multimer that are NOT bridged to a TM-positive partner by a verified PDB co-complex
+/// (`pct_id_1d >= 80%` on both subunits; `INV-AUDIT-ADT-TRUST-7`).
+#[must_use]
+pub(crate) fn find_unbridged_membrane_soluble_chains(
+    summaries: &[crate::ChainEvaluatedSummary],
+    shared_pdb_assemblies: &[SharedPdbAssemblyDto],
+) -> Vec<u32> {
+    let is_tm_positive = |cid: u32| -> bool {
+        summaries
+            .iter()
+            .find(|s| s.chain_id == cid)
+            .is_some_and(|s| s.biology.topology != crate::chain_eval::ChainTopologyClass::Globular)
+    };
+    let mut unbridged = Vec::new();
+    for raw_summary in summaries {
+        let crate::EvaluatedChainRef::Unique(summary) = raw_summary.as_evaluated_ref() else {
+            continue;
+        };
+        if summary.biology.topology != crate::chain_eval::ChainTopologyClass::Globular {
+            continue;
+        }
+        let bridged = shared_pdb_assemblies.iter().any(|asm| {
+            let mut has_self = false;
+            let mut has_tm_partner = false;
+            for m in &asm.subunit_mappings {
+                if m.pct_id_1d < VERIFIED_MEMBRANE_COCOMPLEX_MIN_PCT_ID {
+                    continue;
+                }
+                let canonical_cid = summaries
+                    .iter()
+                    .find(|s| s.chain_id == m.query_chain_id)
+                    .map_or(m.query_chain_id, |s| {
+                        s.identical_to_chain_id.unwrap_or(s.chain_id)
+                    });
+                if canonical_cid == summary.chain_id {
+                    has_self = true;
+                } else if is_tm_positive(canonical_cid) {
+                    has_tm_partner = true;
+                }
+            }
+            has_self && has_tm_partner
+        });
+        if !bridged {
+            unbridged.push(summary.chain_id);
+        }
+    }
+    unbridged
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Evaluates Stage-5 PDB novelty strictly over the non-short-circuited valid protein chain
     /// subset while preserving each valid chain's original 1-based `chain_id` across
@@ -131,6 +218,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return PdbNoveltyEvaluation {
                 novelty_status: ConstructNoveltyStatus::None,
                 novelty_note: String::new(),
+                homolog_denom_clause: None,
                 shared_pdb_assemblies: Vec::new(),
                 resolved_assembly_chains: BTreeMap::new(),
                 paralog_competitions: Vec::new(),
@@ -152,6 +240,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return PdbNoveltyEvaluation {
                 novelty_status: ConstructNoveltyStatus::None,
                 novelty_note: note.clone(),
+                homolog_denom_clause: None,
                 shared_pdb_assemblies: Vec::new(),
                 resolved_assembly_chains: BTreeMap::new(),
                 paralog_competitions: Vec::new(),
@@ -276,6 +365,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         "Experimental PDB co-complex {} already spans {span_clause} at {id_prefix}{min_pct_id_1d}% sequence identity ({cov_prefix}{min_cov_query}% query coverage).",
                         top.pdb_id
                     ),
+                    homolog_denom_clause: None,
                     shared_pdb_assemblies: shared,
                     resolved_assembly_chains,
                     paralog_competitions,
@@ -291,15 +381,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         top.subunit_mappings.len()
                     )
                 };
+                let novelty_note =
+                    format_homolog_complex_novelty_note(shared.len(), top, &denom_clause);
                 PdbNoveltyEvaluation {
                     novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
-                    novelty_note: format!(
-                        "{} homologous multi-chain PDB complex(es) found (top: {} spanning {denom_clause} at {}% max identity, {}% query coverage).",
-                        shared.len(),
-                        top.pdb_id,
-                        top.max_pct_id_1d,
-                        top.max_cov_query
-                    ),
+                    novelty_note,
+                    homolog_denom_clause: Some(denom_clause),
                     shared_pdb_assemblies: shared,
                     resolved_assembly_chains,
                     paralog_competitions,
@@ -312,6 +399,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 novelty_note:
                     "No shared experimental PDB assembly spans multiple query chains (novel quaternary interface candidate)."
                         .to_owned(),
+                homolog_denom_clause: None,
                 shared_pdb_assemblies: shared,
                 resolved_assembly_chains,
                 paralog_competitions,
@@ -333,6 +421,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 novelty_status: ConstructNoveltyStatus::NovelMonomer,
                 novelty_note: "No close experimental PDB template found in .p3d structure vault."
                     .to_owned(),
+                homolog_denom_clause: None,
                 shared_pdb_assemblies: assemblies,
                 resolved_assembly_chains,
                 paralog_competitions: Vec::new(),
@@ -360,6 +449,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return PdbNoveltyEvaluation {
                 novelty_status: ConstructNoveltyStatus::AlreadySolved,
                 novelty_note,
+                homolog_denom_clause: None,
                 shared_pdb_assemblies: assemblies,
                 resolved_assembly_chains,
                 paralog_competitions: Vec::new(),
@@ -380,6 +470,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         PdbNoveltyEvaluation {
             novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
             novelty_note,
+            homolog_denom_clause: None,
             shared_pdb_assemblies: assemblies,
             resolved_assembly_chains,
             paralog_competitions: Vec::new(),

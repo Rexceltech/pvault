@@ -4,7 +4,6 @@
 //! Pure Stage-0 validation producing closed typed findings ([`BatchValidationFinding`]) with zero
 //! direct wire diagnostic construction.
 
-use crate::chain_eval::frames::PreparedChainState;
 use crate::dto::ConstructAuditQuery;
 use crate::fasta_input::{
     AuditInputSyntax, MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, MIN_PROTEIN_AUDIT_PEPTIDE_LEN,
@@ -181,15 +180,15 @@ pub(crate) fn try_parse_raw_aa_parent_chains(
 }
 
 pub(crate) fn bind_resolved_parents_to_prepared_chains(
-    prepared: &[PreparedChainState],
+    prepared_len: usize,
+    partitions: &SubunitEquivalencePartition,
     raw_parents: Vec<ResolvedParentChain>,
 ) -> anyhow::Result<Vec<Option<ResolvedParentChain>>> {
-    let n = prepared.len();
+    let n = prepared_len;
     let m = raw_parents.len();
     if m == 0 {
         return Ok(vec![None; n]);
     }
-    let partitions = SubunitEquivalencePartition::from_prepared_chains(prepared);
     if m == n {
         for class in partitions.expressed_identity_classes.classes() {
             let rep = class.rep_idx;

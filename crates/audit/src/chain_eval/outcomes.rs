@@ -46,7 +46,7 @@ pub(crate) struct ChainBayesianEvidence {
 /// (`INV-W3-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum CropReason {
+pub(crate) enum CropReason {
     SignalPeptideOnly = 0,
     DisorderedOverhang = 1,
     TransmembraneAnchor = 2,
@@ -61,19 +61,17 @@ const _: () = assert!(core::mem::size_of::<Option<CropReason>>() == 1);
 /// strings in internal Stage-3 → Stage-4 handoffs.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum CropAbstentionKind {
+pub(crate) enum CropAbstentionKind {
     NoLinked3d = 0,
     LacksFoldedCore30 = 1,
     MultiPassMembraneUnpartitionable = 2,
     Type1LacksIntracellularCore = 3,
     BisectsIntactDomain = 4,
     AllIdr = 5,
-    LowComplexity = 6,
-    NonGlobularExtended = 7,
-    MsaConservedMotifAnchor = 8,
-    Moderate3dConfidenceOverhang = 9,
-    CoreAnchorWithinMinTrim = 10,
-    PartialCrystalUnmodeledOverhang = 11,
+    MsaConservedMotifAnchor = 6,
+    Moderate3dConfidenceOverhang = 7,
+    CoreAnchorWithinMinTrim = 8,
+    PartialCrystalUnmodeledOverhang = 9,
 }
 
 const _: () = assert!(core::mem::size_of::<CropAbstentionKind>() == 1);
@@ -212,7 +210,7 @@ impl CropAbstentionReason {
 /// Exhaustive soluble-core cropping outcome replacing flat `crop_applied: bool` + `Option<&str>`
 /// flags across `chain_eval/` and `diagnostics/` (`INV-W3-1`, `INV-AUDIT-STAGE-SSOT-2`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum CropDecision {
+pub(crate) enum CropDecision {
     #[default]
     NotNeeded,
     Abstained {
@@ -1873,9 +1871,10 @@ pub(crate) enum SurfaceCysEval {
         /// Redox-active vicinal catalytic `C-x-x-C` disulfide pairs (`|i - j| == 3`).
         #[cfg(test)]
         catalytic_cxxc_pairs_count: u16,
-        /// Exact 1-based coordinate pairs classified as [`DisulfideClass::CatalyticFlavoproteinCxxxxC`]
-        /// for single-authority diagnostic rendering (count = `flavoprotein_cxxxxc_pairs.len()`).
-        flavoprotein_cxxxxc_pairs: Vec<[ConstructPos1; 2]>,
+        /// Exact pre-classified structural intra-chain disulfide pairs (excluding catalytic
+        /// `C-x-x-C` and verified flavoprotein `C-x(4)-C` dithiols) for zero-reclassification
+        /// Stage-4 diagnostic rendering (`INV-AUDIT-WRITEONLY-SINK-1`).
+        structural_disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto>,
         interchain_disulfide_cys_count: u16,
         metal_coordinated_cys_count: u16,
         buried_free_cys_count: u16,
@@ -2184,10 +2183,9 @@ impl SurfaceCysEval {
         let disulfide_pairs_total_count = s.disulfide_pairs_total_count.max(pairs_len_u16);
         let has_flavin = has_flavin_prosthetic_cofactor(ctx.cofactors);
         let has_nad = has_nad_cofactor(ctx.cofactors);
-        let mut structural_in_vec = 0u16;
+        let mut structural_disulfide_pairs = Vec::new();
         #[cfg(test)]
         let mut catalytic_cxxc_pairs_count = 0u16;
-        let mut flavoprotein_cxxxxc_pairs = Vec::new();
         for pair in &s.disulfide_pairs {
             let redox_ctx = resolve_pair_disulfide_redox_context(
                 has_flavin,
@@ -2202,7 +2200,7 @@ impl SurfaceCysEval {
                 redox_ctx,
             ) {
                 DisulfideClass::Structural => {
-                    structural_in_vec = structural_in_vec.saturating_add(1);
+                    structural_disulfide_pairs.push(*pair);
                 }
                 DisulfideClass::CatalyticVicinalCxxC => {
                     #[cfg(test)]
@@ -2210,11 +2208,10 @@ impl SurfaceCysEval {
                         catalytic_cxxc_pairs_count = catalytic_cxxc_pairs_count.saturating_add(1);
                     }
                 }
-                DisulfideClass::CatalyticFlavoproteinCxxxxC => {
-                    flavoprotein_cxxxxc_pairs.push([pair.res_i_1based, pair.res_j_1based]);
-                }
+                DisulfideClass::CatalyticFlavoproteinCxxxxC => {}
             }
         }
+        let structural_in_vec = u16::try_from(structural_disulfide_pairs.len()).unwrap_or(u16::MAX);
         // Fail closed on DTO truncation (> 16 disulfide pairs): unshown pairs are counted as structural.
         let unshown_overflow = disulfide_pairs_total_count.saturating_sub(pairs_len_u16);
         let structural_disulfide_pairs_count = structural_in_vec.saturating_add(unshown_overflow);
@@ -2240,7 +2237,7 @@ impl SurfaceCysEval {
             structural_disulfide_pairs_count,
             #[cfg(test)]
             catalytic_cxxc_pairs_count,
-            flavoprotein_cxxxxc_pairs,
+            structural_disulfide_pairs,
             interchain_disulfide_cys_count,
             metal_coordinated_cys_count: s.metal_coordinated_cysteines_count,
             buried_free_cys_count: s.buried_free_cysteines_count,
@@ -2370,7 +2367,7 @@ impl LinkerEvalOutcome {
 ///   *Prog. Nucleic Acid Res. Mol. Biol.* 78:89–142), strictly gated on flavoprotein context.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum DisulfideClass {
+pub(crate) enum DisulfideClass {
     /// Non-catalytic structural covalent disulfide bridge.
     Structural = 0,
     /// Vicinal `C-x-x-C` catalytic/redox-active disulfide (`|i - j| == 3`).
@@ -2389,7 +2386,7 @@ const _: () = assert!(core::mem::size_of::<Option<DisulfideClass>>() == 1);
 /// (`size_of::<Option<DisulfideRedoxContext>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub enum DisulfideRedoxContext {
+pub(crate) enum DisulfideRedoxContext {
     /// Standard non-flavoprotein fold (`|i - j| == 5` classifies as `Structural`).
     #[default]
     Standard = 0,
@@ -2411,7 +2408,7 @@ const _: () = assert!(core::mem::size_of::<Option<DisulfideRedoxContext>>() == 1
 /// Strictly order-invariant and overflow-free across all `u16` inputs.
 #[inline]
 #[must_use]
-pub const fn classify_disulfide_pair_with_context(
+pub(crate) const fn classify_disulfide_pair_with_context(
     res_i_1based: u16,
     res_j_1based: u16,
     redox_ctx: DisulfideRedoxContext,
@@ -2429,9 +2426,13 @@ pub const fn classify_disulfide_pair_with_context(
 /// [`DisulfideRedoxContext::Standard`]: [`DisulfideClass::CatalyticVicinalCxxC`] when
 /// `|res_j - res_i| == 3`, otherwise [`DisulfideClass::Structural`]. Order-invariant and
 /// overflow-free.
+#[cfg(test)]
 #[inline]
 #[must_use]
-pub const fn classify_disulfide_pair(res_i_1based: u16, res_j_1based: u16) -> DisulfideClass {
+pub(crate) const fn classify_disulfide_pair(
+    res_i_1based: u16,
+    res_j_1based: u16,
+) -> DisulfideClass {
     classify_disulfide_pair_with_context(
         res_i_1based,
         res_j_1based,
@@ -2444,7 +2445,7 @@ pub const fn classify_disulfide_pair(res_i_1based: u16, res_j_1based: u16) -> Di
 /// and endogenous `"Signal peptidase I"` cleavage so native secretory leaders never classify as
 /// affinity tags.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TagCassetteOutcome {
+pub(crate) enum TagCassetteOutcome {
     /// No engineered affinity/epitope/fusion tags and no synthetic protease cleavage cassette.
     NoSyntheticTags,
     /// Engineered synthetic protease cleavage site present without blocked `P1' == Pro` sites.
@@ -2475,7 +2476,7 @@ impl TagCassetteOutcome {
     /// Derives [`Self`] deterministically from `profile`, filtering out
     /// [`TerminalTagKind::SignalPeptide`] and endogenous `"Signal peptidase I"` cleavage.
     #[must_use]
-    pub fn from_cleavage_profile(profile: &CleavageMatureProfileDto) -> Self {
+    pub(crate) fn from_cleavage_profile(profile: &CleavageMatureProfileDto) -> Self {
         let synthetic_tags: Vec<DetectedTerminalTagDto> = profile
             .detected_tags
             .iter()
@@ -2523,6 +2524,519 @@ impl TagCassetteOutcome {
             Self::RetainedSyntheticTag { synthetic_tags }
         } else {
             Self::NoSyntheticTags
+        }
+    }
+}
+
+/// Closed 1-byte vault evolutionary-depth classification computed once in Stage 0/1 and passed
+/// through `MultimerPairingContext`, `AuditedSlice`, and batch/DMS retry hints
+/// (`INV-W3B-VAULT-AWARE-HINT-4`, `INV-AUDIT-STAGE-SSOT-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum VaultDepthClass {
+    #[default]
+    CuratedReference = 0,
+    DeepHomologOrMetagenomic = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<VaultDepthClass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<VaultDepthClass>>() == 1);
+
+impl VaultDepthClass {
+    /// Classifies an explicit vault name/path after stripping directory prefixes and `.pvault`
+    /// suffixes so parent directory segments never trigger false positives. Returns `None` when
+    /// `vault_name` is absent or blank (allowing Stage-0 metadata fallback).
+    #[must_use]
+    pub(crate) fn classify_name(vault_name: Option<&str>) -> Option<Self> {
+        let raw = vault_name.map(str::trim).filter(|s| !s.is_empty())?;
+        let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+        let stem = base
+            .strip_suffix(".pvault")
+            .or_else(|| base.strip_suffix(".PVAULT"))
+            .unwrap_or(base)
+            .to_ascii_lowercase();
+        let is_deep = stem.contains("uniref")
+            || stem.contains("env")
+            || stem.contains("mgnify")
+            || stem.contains("bfd");
+        Some(if is_deep {
+            Self::DeepHomologOrMetagenomic
+        } else {
+            Self::CuratedReference
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_deep(self) -> bool {
+        matches!(self, Self::DeepHomologOrMetagenomic)
+    }
+}
+
+/// Closed 1-byte bitmask of uniform report-level opt-out `Skipped` diagnostics collapsed from
+/// per-chain slices into one complex-scoped emission on multi-chain reports (`INV-W1C-7`,
+/// `INV-AUDIT-WRITEONLY-SINK-1`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ComplexOptOutCollapseMask(u8);
+
+const _: () = assert!(core::mem::size_of::<ComplexOptOutCollapseMask>() == 1);
+
+impl ComplexOptOutCollapseMask {
+    const PROSS_RESCUE: u8 = 0x01;
+    const SECRETED_NGLYC: u8 = 0x02;
+    const CYTOSOLIC_PROTEIN_SOL: u8 = 0x04;
+    const N_DEGRON: u8 = 0x08;
+    const DEFER_ORGANELLE_SKIP: u8 = 0x10;
+
+    pub(crate) const NONE: Self = Self(0);
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_prepared_and_policy(
+        prepared: &[super::frames::PreparedChainState],
+        non_dup_count: usize,
+        policy: crate::dto::AuditPolicyContext,
+    ) -> Self {
+        if non_dup_count < 2
+            || prepared
+                .iter()
+                .any(super::frames::PreparedChainState::is_short_circuit)
+        {
+            return Self::NONE;
+        }
+        let mut bits = Self::DEFER_ORGANELLE_SKIP;
+        if !policy.include_rescue {
+            bits |= Self::PROSS_RESCUE;
+        }
+        if policy.intent == ConstructCompartmentIntent::Cytosolic
+            || !policy.effective_host.has_eukaryotic_er_ost()
+        {
+            bits |= Self::SECRETED_NGLYC;
+        }
+        if !policy.runs_ecoli_protein_sol() {
+            bits |= Self::CYTOSOLIC_PROTEIN_SOL;
+        }
+        if policy.intent == ConstructCompartmentIntent::Secreted {
+            bits |= Self::N_DEGRON;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn collapses_pross_rescue(self) -> bool {
+        (self.0 & Self::PROSS_RESCUE) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn collapses_secreted_nglyc(self) -> bool {
+        (self.0 & Self::SECRETED_NGLYC) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn collapses_cytosolic_protein_sol(self) -> bool {
+        (self.0 & Self::CYTOSOLIC_PROTEIN_SOL) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn collapses_n_degron(self) -> bool {
+        (self.0 & Self::N_DEGRON) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn defers_organelle_skip(self) -> bool {
+        (self.0 & Self::DEFER_ORGANELLE_SKIP) != 0
+    }
+}
+
+/// Closed Stage-3 posterior SP-cleaved N-terminal cysteine calibration adjustment passed into
+/// `diagnostics::surface_and_evolution` (`INV-S2A-3`, `INV-AUDIT-WRITEONLY-SINK-1`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum SpCleavedCysAdjustment {
+    #[default]
+    None,
+    ExcludeOddSpCleaved,
+    SoftenedAmbiguousSpBand {
+        evidence: Option<pvault_core::biophysics::CalibratedDiagnosticEvidence>,
+    },
+    AttachEvidence(pvault_core::biophysics::CalibratedDiagnosticEvidence),
+}
+
+/// Closed slice identity replacing raw `(is_cropped_slice, raw_has_native_leading_sp)` pairs
+/// across `diagnostics_view`, `diagnostics`, `crop_3d`, and `TerminalArchitecture` (`INV-W4-1`,
+/// `INV-SEAM-4`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SliceKind {
+    #[default]
+    FullConstruct,
+    CroppedCore {
+        crop_span: ConstructSpan1,
+        raw_has_native_leading_sp: bool,
+    },
+}
+
+impl SliceKind {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_cropped(self) -> bool {
+        matches!(self, Self::CroppedCore { .. })
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn crop_span(self) -> Option<ConstructSpan1> {
+        match self {
+            Self::FullConstruct => None,
+            Self::CroppedCore { crop_span, .. } => Some(crop_span),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn suppresses_missing_sp(self) -> bool {
+        matches!(
+            self,
+            Self::CroppedCore {
+                raw_has_native_leading_sp: true,
+                ..
+            }
+        )
+    }
+}
+
+/// Cohesive stack-`Copy` 1D biophysical context passed from `chain_eval` into Stage-4 diagnostics
+/// (`INV-W4B-CROP-INTENT-1`, `INV-W4B-SEG-GATE-5`, `INV-AUDIT-STAGE-SSOT-2`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) struct OneDDiagnosticsContext {
+    pub(crate) mature_post_sp_gravy: Option<f32>,
+    pub(crate) mature_post_sp_len: Option<u16>,
+    pub(crate) protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
+    pub(crate) tract_hazards: super::biology::TractHazards,
+}
+
+/// Closed 1-byte classifier of optional suite extensions attached to an audit request
+/// (`INV-AUDIT-STAGE-SSOT-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum AuditSuiteRequest {
+    #[default]
+    StandardOnly = 0,
+    BatchOnly = 1,
+    DmsOnly = 2,
+    BatchAndDms = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<AuditSuiteRequest>() == 1);
+
+impl AuditSuiteRequest {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_flags(has_batch: bool, has_dms: bool) -> Self {
+        match (has_batch, has_dms) {
+            (false, false) => Self::StandardOnly,
+            (true, false) => Self::BatchOnly,
+            (false, true) => Self::DmsOnly,
+            (true, true) => Self::BatchAndDms,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_batch(self) -> bool {
+        matches!(self, Self::BatchOnly | Self::BatchAndDms)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_dms(self) -> bool {
+        matches!(self, Self::DmsOnly | Self::BatchAndDms)
+    }
+}
+
+/// Closed outcome ADT separating 3D `SAP-8Å` abstention from folded globular soluble pass vs.
+/// extreme-patch warning (carrying the finite `max_sap_8a` directly to eliminate double unwraps;
+/// `INV-AUDIT-GRAVY-UNMODELED-LONG-6`, `INV-AUDIT-ORTHOLOG-RESCUE-GATE-7`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum HydrophobicSurface3dOutcome {
+    Abstained,
+    Pass,
+    Warning(f32),
+}
+
+/// Single-authority 3D `SAP-8Å` hydrophobic surface evaluator (`INV-T1-5`,
+/// `INV-AUDIT-GRAVY-UNMODELED-LONG-6`, `INV-AUDIT-ORTHOLOG-RESCUE-GATE-7`).
+#[inline]
+#[must_use]
+pub(crate) fn evaluate_hydrophobic_surface_3d_outcome(
+    chain: &crate::dto::ChainViabilityDto,
+    policy: crate::dto::AuditPolicyContext,
+    biology: super::biology::ChainBiologyClass,
+    structural_regime: Structural3dRegime,
+) -> HydrophobicSurface3dOutcome {
+    if policy.intent == ConstructCompartmentIntent::Membrane
+        || biology.topology.is_outer_membrane_beta_barrel()
+        || biology.topology.is_multi_pass_tm()
+        || chain.tm_helices > 0
+        || !structural_regime.is_intact_folded_with_surface()
+    {
+        return HydrophobicSurface3dOutcome::Abstained;
+    }
+    let Some(surf) = chain.surface_audit.as_ref() else {
+        return HydrophobicSurface3dOutcome::Abstained;
+    };
+    if !surf.max_sap_8a.is_finite() {
+        return HydrophobicSurface3dOutcome::Abstained;
+    }
+    if surf.max_sap_8a >= pvault_3d::EXTREME_SAP_8A_WARNING_THRESHOLD {
+        HydrophobicSurface3dOutcome::Warning(surf.max_sap_8a)
+    } else {
+        HydrophobicSurface3dOutcome::Pass
+    }
+}
+
+/// Closed applicability-domain outcome for cytosolic *E. coli* `Protein-Sol` diagnostics
+/// (`INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7`, `INV-AUDIT-RETIRE-PSOL-MODERATE-4`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum ProteinSolAuditOutcome {
+    SkippedNonCytosolicIntent(ConstructCompartmentIntent),
+    SkippedNonEcoliHost(pvault_core::biophysics::EffectiveExpressionHost),
+    SkippedOuterMembraneBetaBarrel,
+    SkippedLowComplexity(super::biology::LowComplexityPresentation),
+    SkippedSegLowComplexity { shannon_entropy_bits: f32 },
+    SkippedTooShortCanonical { canonical_len: u16 },
+    SkippedMultiPassTm { tm_helices: u8 },
+    SkippedTmPresent { tm_helices: u8 },
+    SkippedTooShortMature { mature_len: u16 },
+    NonFiniteAbstain,
+    LowSolubility { score: f32 },
+    Pass,
+}
+
+/// Single-authority applicability and threshold evaluator for cytosolic `Protein-Sol` diagnostics.
+#[must_use]
+pub(crate) fn evaluate_protein_sol_audit_outcome(
+    chain: &crate::dto::ChainViabilityDto,
+    policy: crate::dto::AuditPolicyContext,
+    biology: super::biology::ChainBiologyClass,
+    crop_decision: &CropDecision,
+    protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
+) -> ProteinSolAuditOutcome {
+    use pvault_core::biophysics::{PROTEIN_SOL_LOW_THRESHOLD, ProteinSolEvalOutcome};
+
+    if policy.intent != ConstructCompartmentIntent::Cytosolic {
+        return ProteinSolAuditOutcome::SkippedNonCytosolicIntent(policy.intent);
+    }
+    if !policy.effective_host.is_ecoli() {
+        return ProteinSolAuditOutcome::SkippedNonEcoliHost(policy.effective_host);
+    }
+    if biology.topology.is_outer_membrane_beta_barrel() {
+        return ProteinSolAuditOutcome::SkippedOuterMembraneBetaBarrel;
+    }
+    if let Some(low_cx) =
+        super::biology::LowComplexityPresentation::from_complexity(biology.complexity)
+    {
+        return ProteinSolAuditOutcome::SkippedLowComplexity(low_cx);
+    }
+    match protein_sol_outcome {
+        Some(ProteinSolEvalOutcome::SkippedLowComplexity {
+            shannon_entropy_bits,
+        }) => {
+            return ProteinSolAuditOutcome::SkippedSegLowComplexity {
+                shannon_entropy_bits,
+            };
+        }
+        Some(ProteinSolEvalOutcome::SkippedTooShort { canonical_len }) => {
+            return ProteinSolAuditOutcome::SkippedTooShortCanonical { canonical_len };
+        }
+        None | Some(ProteinSolEvalOutcome::Scored(_)) => {}
+    }
+    if crop_decision.is_multipass_unpartitionable() || biology.topology.is_multi_pass_tm() {
+        return ProteinSolAuditOutcome::SkippedMultiPassTm {
+            tm_helices: chain.tm_helices,
+        };
+    }
+    if chain.tm_helices >= 1 {
+        return ProteinSolAuditOutcome::SkippedTmPresent {
+            tm_helices: chain.tm_helices,
+        };
+    }
+    let Some(score) = chain.protein_sol_score else {
+        return ProteinSolAuditOutcome::SkippedTooShortMature {
+            mature_len: chain
+                .cleavage_profile
+                .as_ref()
+                .map_or(0, |cp| cp.mature_len),
+        };
+    };
+    if !score.is_finite() {
+        return ProteinSolAuditOutcome::NonFiniteAbstain;
+    }
+    if score < PROTEIN_SOL_LOW_THRESHOLD {
+        ProteinSolAuditOutcome::LowSolubility { score }
+    } else {
+        ProteinSolAuditOutcome::Pass
+    }
+}
+
+/// Closed 1-byte one-click action policy for `DISULFIDE_IN_CYTOSOLIC` (`INV-S3A-CYTO-SS-ACTION-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DisulfideCytosolicActionPolicy {
+    SwitchToMembrane = 1,
+    SuppressActionMembraneOrOmp = 2,
+    SuppressActionCytosolicAuthority = 3,
+    SwitchToSecreted = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<DisulfideCytosolicActionPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DisulfideCytosolicActionPolicy>>() == 1);
+
+impl DisulfideCytosolicActionPolicy {
+    #[must_use]
+    pub(crate) fn classify(
+        chain: &crate::dto::ChainViabilityDto,
+        biology: super::biology::ChainBiologyClass,
+    ) -> Self {
+        if chain.tm_helices >= 2 {
+            return Self::SwitchToMembrane;
+        }
+        if chain.tm_helices == 1 || biology.topology.is_outer_membrane_beta_barrel() {
+            return Self::SuppressActionMembraneOrOmp;
+        }
+        let has_cytosolic_only_authority = !biology.signal_peptide.is_active()
+            && (crate::linkers_orthologs::is_pure_cytoplasm_compartment_hint(
+                &chain.compartment_hints,
+            ) || matches!(
+                crate::multimer::classify_chain_conflict_compartment(chain),
+                crate::multimer::ChainConflictCompartment::PureIntracellular
+            ));
+        if has_cytosolic_only_authority {
+            Self::SuppressActionCytosolicAuthority
+        } else {
+            Self::SwitchToSecreted
+        }
+    }
+}
+
+/// Exact handshake-lemma covalent cysteine parity audit for unmodeled secreted cysteines
+/// (`INV-1B-5`), shared by Stage-3 lazy SP-Cys calibration and Stage-4 diagnostic emission.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnmodeledOddCysParity {
+    pub(crate) accounted_3d_cys: usize,
+    pub(crate) unmodeled_cys: usize,
+}
+
+impl SurfaceCysEval {
+    /// Evaluates handshake-lemma unmodeled odd-cysteine parity for `Secreted` intent (`INV-1B-5`).
+    /// Returns `Some(UnmodeledOddCysParity)` iff `intent == Secreted` and an odd unmodeled thiol
+    /// remains unaccounted for in 3D.
+    #[must_use]
+    pub(crate) fn evaluate_unmodeled_odd_cys_parity(
+        &self,
+        intent: ConstructCompartmentIntent,
+        post_sp_cys_count: u16,
+    ) -> Option<UnmodeledOddCysParity> {
+        if intent != ConstructCompartmentIntent::Secreted {
+            return None;
+        }
+        let Self::Audited {
+            actionable_exposed_free_cys,
+            actionable_exposed_free_cys_total_count,
+            suppressed_exposed_free_cys_count,
+            putative_disulfide_suppressed_exposed_count,
+            disulfide_pairs_total_count,
+            interchain_disulfide_cys_count,
+            metal_coordinated_cys_count,
+            buried_free_cys_count,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let bonded_3d_cys = usize::from(*disulfide_pairs_total_count)
+            .saturating_mul(2)
+            .saturating_add(usize::from(*interchain_disulfide_cys_count))
+            .saturating_add(usize::from(*metal_coordinated_cys_count));
+        let exposed_free_total = usize::from(*actionable_exposed_free_cys_total_count)
+            .max(actionable_exposed_free_cys.len())
+            .saturating_add(usize::from(*suppressed_exposed_free_cys_count))
+            .saturating_add(usize::from(*putative_disulfide_suppressed_exposed_count));
+        let accounted_3d_cys = bonded_3d_cys
+            .saturating_add(exposed_free_total)
+            .saturating_add(usize::from(*buried_free_cys_count));
+        let post_sp_total = usize::from(post_sp_cys_count);
+        let unmodeled_cys = post_sp_total.saturating_sub(accounted_3d_cys);
+        let unpaired_or_unmodeled_cys = post_sp_total.saturating_sub(bonded_3d_cys);
+        (unmodeled_cys > 0 && unmodeled_cys % 2 == 1 && unpaired_or_unmodeled_cys % 2 == 1)
+            .then_some(UnmodeledOddCysParity {
+                accounted_3d_cys,
+                unmodeled_cys,
+            })
+    }
+}
+
+/// Returns `true` iff inter-chain structural disulfide verification is biochemically applicable
+/// for a cysteine-bearing multimer chain lacking a shared 3D co-complex template
+/// (`INV-W3C-HYGIENE-TOTALITY-3`).
+#[inline]
+#[must_use]
+pub(crate) const fn requires_interchain_disulfide_verification(
+    intent: ConstructCompartmentIntent,
+    biology: super::biology::ChainBiologyClass,
+) -> bool {
+    !matches!(intent, ConstructCompartmentIntent::Cytosolic)
+        || biology.signal_peptide.cleavage_pos().is_some()
+        || !matches!(biology.ig_class, super::biology::IgBiologyClass::None)
+        || biology.compartment_flags.has_oxidizing_or_secretory_hint()
+}
+
+/// Minimum positive apo-backbone stabilization (`> +0.5`) required alongside an active conserved
+/// column violation to trigger `STABILITY_FUNCTION_TRADEOFF` (`INV-A3-TRADEOFF-DIAG-2`).
+const STABILITY_FUNCTION_TRADEOFF_MIN_DDG: f32 = 0.5;
+
+/// Closed unit-safe apo-backbone stabilization signal triggering `STABILITY_FUNCTION_TRADEOFF`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum TradeoffStabilitySignal {
+    MpnnNats(f32),
+    Mpnn3dOnlyBits(f32),
+}
+
+impl TradeoffStabilitySignal {
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_summary(
+        summary: &pvault_core::epistasis::ConstructFitnessSummary,
+    ) -> Option<Self> {
+        if summary.mutated_positions == 0
+            || summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::MsaOnly)
+        {
+            return None;
+        }
+        if let Some(ddg) = summary
+            .mpnn_3d_delta_e
+            .filter(|v| v.is_finite() && *v > STABILITY_FUNCTION_TRADEOFF_MIN_DDG)
+        {
+            return Some(Self::MpnnNats(ddg));
+        }
+        if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
+            && summary.delta_e_total.is_finite()
+            && summary.delta_e_total > STABILITY_FUNCTION_TRADEOFF_MIN_DDG
+        {
+            return Some(Self::Mpnn3dOnlyBits(summary.delta_e_total));
+        }
+        None
+    }
+
+    #[must_use]
+    pub(crate) fn format_ddg(self) -> String {
+        match self {
+            Self::MpnnNats(v) => format!("{v:+.2} nats"),
+            Self::Mpnn3dOnlyBits(v) => format!("{v:+.2} bits"),
         }
     }
 }
@@ -2587,5 +3101,46 @@ mod tests {
                 "unexpected soft-thiolate match for {neg}"
             );
         }
+    }
+
+    #[test]
+    fn vault_depth_class_ssot_distinguishes_deep_stems_and_guards_directory_paths() {
+        for deep in [
+            "uniref30_2601",
+            "uniref30_2601.pvault",
+            "/data/uniref50.PVAULT",
+            "colabfold_envdb_2023.pvault",
+            "mgnify_2024",
+            "bfd_cluster",
+            "metagenomic_env.pvault",
+        ] {
+            assert_eq!(
+                VaultDepthClass::classify_name(Some(deep)),
+                Some(VaultDepthClass::DeepHomologOrMetagenomic),
+                "expected DeepHomologOrMetagenomic for {deep}"
+            );
+        }
+        for blank in ["", "   "] {
+            assert_eq!(
+                VaultDepthClass::classify_name(Some(blank)),
+                None,
+                "expected None for blank {blank:?}"
+            );
+        }
+        for std_name in [
+            "sprot2503",
+            "sprot2503.pvault",
+            "pfam_a.pvault",
+            "/env/data/sprot2503.pvault",
+            "/data/uniref30/sprot2503.pvault",
+            "/srv/envdb/pfam_a.pvault",
+        ] {
+            assert_eq!(
+                VaultDepthClass::classify_name(Some(std_name)),
+                Some(VaultDepthClass::CuratedReference),
+                "expected CuratedReference for {std_name}"
+            );
+        }
+        assert_eq!(VaultDepthClass::classify_name(None), None);
     }
 }

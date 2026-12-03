@@ -2,292 +2,110 @@
 //! (`pvault_query::service::audit::diagnostics::one_d_and_topology`).
 
 use super::sink::DiagnosticSink;
-use super::{
-    AuditIssueCode, AuditPassCode, AuditSkippedCode, AuditedSlice, ComplexOptOutCollapseMask,
-    OneDDiagnosticsContext, SliceKind,
-};
-use crate::TagCassetteOutcome;
+use super::{AuditIssueCode, AuditPassCode, AuditSkippedCode, AuditedSlice, format_capped_preview};
+use crate::chain_eval::outcomes::TagCassetteOutcome;
 use crate::chain_eval::{
-    COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL, ChainBiologyClass, ChainTopologyClass,
-    ClassifiedNglycSite, ComplexStoichiometryKind, CropDecision, ExperimentalNTermOverhangOutcome,
-    LinkerEvalOutcome, NglycSiteRole, OrganelleTargetingAbstention, OrganelleTargetingAudit,
-    SequenceComplexityClass, Structural3dRegime, StructuredLiabilityMotif, TaxonomicKingdom,
+    ChainBiologyClass, ChainTopologyClass, ClassifiedNglycSite, ComplexOptOutCollapseMask,
+    ComplexStoichiometryKind, CropDecision, EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS,
+    EukaryoticInProkaryoticReason, ExperimentalNTermOverhangOutcome, HostBiologySpContext,
+    HostCompatibilityEmitSpans, HostCompatibilityEvalInput, HostCompatibilityOutcome,
+    HydrophobicSurface3dOutcome, LinkerEvalOutcome, LowComplexityPresentation, NglycSiteRole,
+    OneDDiagnosticsContext, OrganelleTargetingAbstention, OrganelleTargetingAudit,
+    ProteinSolAuditOutcome, SequenceComplexityClass, SliceKind, Structural3dRegime,
+    StructuredLiabilityMotif, TaxonomicKingdom, count_confident_mature_nglyc,
+    evaluate_hydrophobic_surface_3d_outcome, evaluate_protein_sol_audit_outcome,
+    is_cytosolic_n_degron_skipped,
 };
-use crate::crop_3d::crop_decision_variant_span;
+use crate::crop_3d::{
+    IdrLocusKind, classify_idr_locus, crop_decision_variant_span,
+    evaluate_crop_interface_disruption, resolve_long_idr_span_and_provenance,
+};
 use crate::dto::{
     AuditIssueDto, AuditIssueSeverity, AuditPolicyContext, ChainViabilityDto, DiagnosticAction,
 };
+use crate::linkers_orthologs::{
+    HydrophobicLinkerOrigin, ProteaseLinkerOrigin, classify_hydrophobic_linker_origin,
+};
 use crate::terminal_arch::{SignalPeptideOrderStatus, TerminalArchitecture};
 use pvault_core::biophysics::{
-    BayesianDecisionTier, CleavageMechanism, ConstructCompartmentIntent,
-    ConstructDiagnosticCategory, DetectedTerminalTagDto, DisorderSpanProvenance,
-    EffectiveExpressionHost, EngineeredProteaseKind, ExpressionHost, ExpressionLeaderKind,
-    LinkerClass, MembraneNTermTopology, NglycOccupancyTier, TagTerminus, TerminalTagKind,
-    TopologySpanKind,
+    BayesianDecisionTier, CleavageMechanism, ConstructCompartmentIntent, DetectedTerminalTagDto,
+    DisorderSpanProvenance, EffectiveExpressionHost, EngineeredProteaseKind, ExpressionHost,
+    ExpressionLeaderKind, LinkerClass, MembraneNTermTopology, NDegronAuditDto, NglycOccupancyTier,
+    TagTerminus, TerminalTagKind,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 
-/// Minimum number of mature `N-{P}-[ST]-{P}` glycosylation sequons identifying an obligate
-/// eukaryotic glycoprotein incompatible with *E. coli* `Secreted` expression
-/// (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`; Baneyx & Mujacic 2004; Rosano & Ceccarelli 2014).
-pub(crate) const EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS: u8 = 2;
-
-/// Closed 1-byte mechanism classifier for [`HostCompatibilityOutcome::EukaryoticSecretedBiologicInProkaryoticHost`]
-/// (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum EukaryoticInProkaryoticReason {
-    /// Construct carries a native non-bacterial eukaryotic signal peptide (`0..=1` mature sequons).
-    NativeSignalPeptideOnly = 1,
-    /// Mature polypeptide carries `>= 2` confident-lumenal `N-{P}-[ST]-{P}` sequons without a
-    /// native eukaryotic SP (e.g., mature `EPO[28:]` or `pelB`-tagged eukaryotic glycoprotein).
-    ObligateNGlycosylationOnly = 2,
-    /// Construct carries BOTH a native non-bacterial eukaryotic SP and `>= 2` mature sequons.
-    NativeSignalPeptideAndObligateNGlycosylation = 3,
+struct NonCanonicalRecodingSpec {
+    code: AuditIssueCode,
+    pos_prefix: &'static str,
+    residue_desc: &'static str,
+    mechanism_clause: &'static str,
+    remediation: &'static str,
 }
 
-const _: () = assert!(core::mem::size_of::<EukaryoticInProkaryoticReason>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<EukaryoticInProkaryoticReason>>() == 1);
+fn append_noncanonical_recoding_diagnostic(
+    chain_id: u32,
+    positions: &[ConstructPos1],
+    spec: &NonCanonicalRecodingSpec,
+    out: &mut DiagnosticSink,
+) {
+    use std::fmt::Write as _;
 
-/// Cohesive stack-`Copy` inputs to [`HostCompatibilityOutcome::evaluate`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HostCompatibilityEvalInput {
-    pub(crate) canonical_leader: Option<ExpressionLeaderKind>,
-    pub(crate) sp_span: Option<ConstructSpan1>,
-    pub(crate) policy: AuditPolicyContext,
-    pub(crate) authoritative_kingdom: TaxonomicKingdom,
-    pub(crate) mature_nglyc_count: u8,
-}
-
-/// Cohesive stack-`Copy` spans used to anchor `HOST_EXPRESSION_INCOMPATIBILITY` diagnostics.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-struct HostCompatibilityEmitSpans {
-    sp_span: Option<ConstructSpan1>,
-    first_nglyc_span: Option<ConstructSpan1>,
-}
-
-/// Preserved leading signal peptide provenance forwarded onto `SliceKind::CroppedCore` strictly
-/// when `CropDecision::Recommended { preserve_native_sp_in_variant: true, .. }` retains the raw
-/// `1..=sp_end` leader on `wt_cropped_core` (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PreservedLeadingSp {
-    pub(crate) span: ConstructSpan1,
-    pub(crate) canonical_leader: Option<ExpressionLeaderKind>,
-}
-
-const _: () = assert!(core::mem::size_of::<PreservedLeadingSp>() <= 6);
-const _: () = assert!(core::mem::size_of::<Option<PreservedLeadingSp>>() <= 6);
-
-/// Cohesive borrowed host-biology context passed into [`append_signal_peptide_diagnostics`].
-#[derive(Copy, Clone, Debug, Default)]
-pub(crate) struct HostBiologySpContext<'a> {
-    pub(crate) authoritative_kingdom: TaxonomicKingdom,
-    pub(crate) nglyc_sites: &'a [ClassifiedNglycSite],
-    pub(crate) sp_posterior: Option<&'a pvault_core::biophysics::NTermSpVsTm1Posterior>,
-    pub(crate) preserved_leading_sp: Option<PreservedLeadingSp>,
-}
-
-/// Closed classification of host-expression compatibility for a construct chain (`P1-1` &
-/// `AUDIT-KI-02`, `INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum HostCompatibilityOutcome {
-    /// Construct leader/biology is compatible with the requested expression host (or `host == Auto`,
-    /// or authoritative taxonomy is absent/non-eukaryotic).
-    Compatible,
-    /// A detected canonical recombinant secretion leader targets a different host than the
-    /// explicit `requested_host` under `Secreted` or `Membrane` intent.
-    CanonicalLeaderHostMismatch {
-        leader_kind: ExpressionLeaderKind,
-        expected_host: ExpressionHost,
-        requested_host: ExpressionHost,
-    },
-    /// Authoritatively eukaryotic secreted biologic requested under explicit `ExpressionHost::EColi`
-    /// and `ConstructCompartmentIntent::Secreted` with a native non-bacterial SP and/or `>= 2`
-    /// mature `N-{P}-[ST]-{P}` glycosylation sequons (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
-    EukaryoticSecretedBiologicInProkaryoticHost {
-        kingdom: TaxonomicKingdom,
-        reason: EukaryoticInProkaryoticReason,
-        mature_nglyc_count: u8,
-    },
-}
-
-const _: () = assert!(core::mem::size_of::<HostCompatibilityOutcome>() <= 4);
-
-impl HostCompatibilityOutcome {
-    /// Evaluates canonical secretion leader compatibility (Wave 1B, takes precedence) and
-    /// cross-kingdom eukaryotic-in-*E. coli* compatibility (Wave 3A `AUDIT-KI-02`, strictly under
-    /// `host == EColi && intent == Secreted && authoritative_kingdom.is_eukaryotic()`).
-    #[inline]
-    #[must_use]
-    pub(crate) const fn evaluate(input: HostCompatibilityEvalInput) -> Self {
-        if matches!(input.policy.intent, ConstructCompartmentIntent::Cytosolic)
-            || matches!(input.policy.host, ExpressionHost::Auto)
-        {
-            return Self::Compatible;
-        }
-        if let Some(leader_kind) = input.canonical_leader {
-            let expected_host = leader_kind.expected_host();
-            if expected_host as u8 != input.policy.host as u8 {
-                return Self::CanonicalLeaderHostMismatch {
-                    leader_kind,
-                    expected_host,
-                    requested_host: input.policy.host,
-                };
-            }
-        }
-        if matches!(input.policy.host, ExpressionHost::EColi)
-            && matches!(input.policy.intent, ConstructCompartmentIntent::Secreted)
-            && input.authoritative_kingdom.is_eukaryotic()
-        {
-            let has_native_euk_sp = input.sp_span.is_some() && input.canonical_leader.is_none();
-            let has_obligate_nglyc =
-                input.mature_nglyc_count >= EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS;
-            let reason = match (has_native_euk_sp, has_obligate_nglyc) {
-                (true, true) => Some(
-                    EukaryoticInProkaryoticReason::NativeSignalPeptideAndObligateNGlycosylation,
-                ),
-                (true, false) => Some(EukaryoticInProkaryoticReason::NativeSignalPeptideOnly),
-                (false, true) => Some(EukaryoticInProkaryoticReason::ObligateNGlycosylationOnly),
-                (false, false) => None,
-            };
-            if let Some(reason) = reason {
-                return Self::EukaryoticSecretedBiologicInProkaryoticHost {
-                    kingdom: input.authoritative_kingdom,
-                    reason,
-                    mature_nglyc_count: input.mature_nglyc_count,
-                };
-            }
-        }
-        Self::Compatible
-    }
-
-    /// Returns `true` iff this outcome invalidates the detected signal peptide itself (suppressing
-    /// `AuditPassCode::SignalPeptideDetected`). `ObligateNGlycosylationOnly` preserves a valid
-    /// bacterial `pelB`/`OmpA` leader pass while emitting `HOST_EXPRESSION_INCOMPATIBILITY` on the
-    /// mature glycosylation sequons.
-    #[inline]
-    #[must_use]
-    const fn suppresses_signal_peptide_pass(self) -> bool {
-        matches!(
-            self,
-            Self::CanonicalLeaderHostMismatch { .. }
-                | Self::EukaryoticSecretedBiologicInProkaryoticHost {
-                    reason: EukaryoticInProkaryoticReason::NativeSignalPeptideOnly
-                        | EukaryoticInProkaryoticReason::NativeSignalPeptideAndObligateNGlycosylation,
-                    ..
-                }
+    let Some(&first_pos) = positions.first() else {
+        return;
+    };
+    let preview = format_capped_preview(positions, 4, |buf, p| {
+        let _ = write!(buf, "{}{}", spec.pos_prefix, p.get());
+    });
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain_id,
+            AuditIssueSeverity::Warning,
+            ConstructSpan1::try_new(first_pos, first_pos),
+            spec.code,
+            format!(
+                "{} {} detected ({preview}): {}",
+                positions.len(),
+                spec.residue_desc,
+                spec.mechanism_clause,
+            ),
         )
-    }
-}
-
-/// Counts confident-lumenal mature `N-{P}-[ST]-{P}` sequons (saturating at `u8::MAX`) and captures
-/// the first sequon span for diagnostic anchoring (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
-#[inline]
-#[must_use]
-fn count_confident_mature_nglyc(
-    nglyc_sites: &[ClassifiedNglycSite],
-) -> (u8, Option<ConstructSpan1>) {
-    let mut count = 0u8;
-    let mut first_span: Option<ConstructSpan1> = None;
-    for site in nglyc_sites {
-        if site.loop_sidedness_tier == BayesianDecisionTier::ConfidentPositive {
-            if first_span.is_none() {
-                first_span = Some(site.span);
-            }
-            count = count.saturating_add(1);
-        }
-    }
-    (count, first_span)
+        .with_remediation(spec.remediation),
+    );
 }
 
 /// Emits an explicit `SELENOCYSTEINE_UGA_STOP_RISK` warning whenever a construct chain encodes
-/// one or more selenocysteine (`U`) residues, which require UGA stop-codon recoding (`SECIS`
-/// hairpin / bacterial `SelB`) in recombinant expression hosts.
+/// one or more selenocysteine (`U`) residues.
 pub(super) fn append_chain_selenocysteine_diagnostic(
     chain: &ChainViabilityDto,
     selenocysteine_positions: &[ConstructPos1],
     out: &mut DiagnosticSink,
 ) {
-    let Some(&first_pos) = selenocysteine_positions.first() else {
-        return;
+    const SPEC: NonCanonicalRecodingSpec = NonCanonicalRecodingSpec {
+        code: AuditIssueCode::SelenocysteineUgaStopRisk,
+        pos_prefix: "Sec",
+        residue_desc: "selenocysteine (U) residue(s)",
+        mechanism_clause: "UGA stop-codon recoding is required for recombinant translation and will prematurely terminate without a compatible SECIS hairpin / SelB machinery.",
+        remediation: "Co-express bacterial SelB/SelA/SelC with an engineered in-frame SECIS element (or eukaryotic 3'-UTR SECIS), or substitute U->C if thiol catalysis is acceptable.",
     };
-    let preview: Vec<String> = selenocysteine_positions
-        .iter()
-        .take(4)
-        .map(|p| format!("Sec{}", p.get()))
-        .collect();
-    let more_suffix = if selenocysteine_positions.len() > preview.len() {
-        format!(
-            " (+{} more)",
-            selenocysteine_positions.len() - preview.len()
-        )
-    } else {
-        String::new()
-    };
-    out.emit_issue(
-        AuditIssueDto::for_chain(
-            chain.chain_id,
-            AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::InputValidation,
-            ConstructSpan1::try_new(first_pos, first_pos),
-            AuditIssueCode::SelenocysteineUgaStopRisk,
-            format!(
-                "{} selenocysteine (U) residue(s) detected ({}{more_suffix}): UGA stop-codon recoding is required for recombinant translation and will prematurely terminate without a compatible SECIS hairpin / SelB machinery.",
-                selenocysteine_positions.len(),
-                preview.join(", "),
-            ),
-        )
-        .with_remediation(
-            "Co-express bacterial SelB/SelA/SelC with an engineered in-frame SECIS element (or eukaryotic 3'-UTR SECIS), or substitute U->C if thiol catalysis is acceptable.",
-        ),
-    );
+    append_noncanonical_recoding_diagnostic(chain.chain_id, selenocysteine_positions, &SPEC, out);
 }
 
 /// Emits an explicit UAG-amber-recoding (`pylT`/`pylS`) warning whenever a construct chain encodes
 /// one or more pyrrolysine (`O`) residues (`INV-S3A-SYN-GUARDS-8`).
-pub(crate) fn append_chain_pyrrolysine_diagnostic(
+pub(super) fn append_chain_pyrrolysine_diagnostic(
     chain: &ChainViabilityDto,
     pyrrolysine_positions: &[ConstructPos1],
     out: &mut DiagnosticSink,
 ) {
-    let Some(&first_pos) = pyrrolysine_positions.first() else {
-        return;
+    const SPEC: NonCanonicalRecodingSpec = NonCanonicalRecodingSpec {
+        code: AuditIssueCode::PyrrolysineUagRecodingRisk,
+        pos_prefix: "Pyl",
+        residue_desc: "pyrrolysine (O) residue(s)",
+        mechanism_clause: "UAG amber stop-codon recoding requires an orthogonal pylT/pylS (tRNA^Pyl/PylRS) translation system and will terminate translation in standard expression hosts.",
+        remediation: "Co-express an orthogonal pylT/pylS (tRNA^Pyl/PylRS) amber-suppression cassette with pyrrolysine or Boc-Lys analog supplementation, or substitute O->K if canonical lysine functionality is acceptable.",
     };
-    let preview: Vec<String> = pyrrolysine_positions
-        .iter()
-        .take(4)
-        .map(|p| format!("Pyl{}", p.get()))
-        .collect();
-    let more_suffix = if pyrrolysine_positions.len() > preview.len() {
-        format!(" (+{} more)", pyrrolysine_positions.len() - preview.len())
-    } else {
-        String::new()
-    };
-    out.emit_issue(
-        AuditIssueDto::for_chain(
-            chain.chain_id,
-            AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::InputValidation,
-            ConstructSpan1::try_new(first_pos, first_pos),
-            AuditIssueCode::PyrrolysineUagRecodingRisk,
-            format!(
-                "{} pyrrolysine (O) residue(s) detected ({}{more_suffix}): UAG amber stop-codon recoding requires an orthogonal pylT/pylS (tRNA^Pyl/PylRS) translation system and will terminate translation in standard expression hosts.",
-                pyrrolysine_positions.len(),
-                preview.join(", "),
-            ),
-        )
-        .with_remediation(
-            "Co-express an orthogonal pylT/pylS (tRNA^Pyl/PylRS) amber-suppression cassette with pyrrolysine or Boc-Lys analog supplementation, or substitute O->K if canonical lysine functionality is acceptable.",
-        ),
-    );
-}
-
-#[inline]
-const fn span_bounds_or_zero(span: Option<ConstructSpan1>) -> (u16, u16) {
-    match span {
-        Some(s) => (s.start_1based(), s.end_1based()),
-        None => (0, 0),
-    }
+    append_noncanonical_recoding_diagnostic(chain.chain_id, pyrrolysine_positions, &SPEC, out);
 }
 
 fn append_blocked_protease_diagnostics(
@@ -356,7 +174,6 @@ fn append_blocked_protease_diagnostics(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::CleavageAndTermini,
                 Some(site.motif_span),
                 AuditIssueCode::BlockedProteaseCleavageSite,
                 message,
@@ -375,7 +192,7 @@ pub(super) fn append_chain_cleavage_tag_diagnostics(
     let Some(cp) = chain.cleavage_profile.as_ref() else {
         return;
     };
-    let (m_start, _m_end) = span_bounds_or_zero(cp.mature_span);
+    let m_start = cp.mature_span.map_or(0, |s| s.start_1based());
     let endogenous_n_only = cp.n_cleavage_mechanism == CleavageMechanism::EndogenousSignalPeptidase
         && cp.c_protease_site.is_none();
     match TagCassetteOutcome::from_cleavage_profile(cp) {
@@ -400,7 +217,6 @@ pub(super) fn append_chain_cleavage_tag_diagnostics(
             out.emit_issue(AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Info,
-                ConstructDiagnosticCategory::CleavageAndTermini,
                 cp.target_core_span,
                 AuditIssueCode::BareAffinityTagCassette,
                 format!(
@@ -490,7 +306,6 @@ fn append_neo_nterm_pyroglutamate_diagnostic(
         AuditIssueDto::for_chain(
             chain.chain_id,
             severity,
-            ConstructDiagnosticCategory::CleavageAndTermini,
             pyro_span,
             AuditIssueCode::NeoNtermPyroglutamate,
             msg,
@@ -519,7 +334,6 @@ fn append_endogenous_protease_liability_diagnostics(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::CleavageAndTermini,
                 first_span,
                 AuditIssueCode::EndogenousProteaseCleavageSite,
                 format!(
@@ -574,7 +388,6 @@ fn append_internal_tag_protease_collision_diagnostics(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::CleavageAndTermini,
             first_span,
             AuditIssueCode::EndogenousProteaseCleavageSite,
             format!(
@@ -643,100 +456,6 @@ pub(super) fn append_chain_linker_diagnostics(
     }
 }
 
-/// Closed 1-byte origin classifier for [`LinkerClass::HydrophobicCollapseRisk`] entries
-/// (`size_of::<Option<Self>>() == 1`), separating native inter-domain hydrophobic hinges
-/// (`Info`) from engineered synthetic hydrophobic linkers (`Warning`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum HydrophobicLinkerOrigin {
-    NaturalDomainGap = 1,
-    EngineeredSynthetic = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<HydrophobicLinkerOrigin>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<HydrophobicLinkerOrigin>>() == 1);
-
-fn classify_hydrophobic_linker_origin(
-    chain: &ChainViabilityDto,
-    lnk: &pvault_core::biophysics::InterDomainLinkerAuditDto,
-) -> HydrophobicLinkerOrigin {
-    let has_synthetic_spacer_motif = lnk.sequence.contains("GGGGS")
-        || lnk.sequence.contains("EAAAK")
-        || lnk.sequence.contains("GSAGSA");
-    if has_synthetic_spacer_motif || chain.domains.len() < 2 {
-        return HydrophobicLinkerOrigin::EngineeredSynthetic;
-    }
-    let mut intervals: Vec<(u16, u16)> = chain
-        .domains
-        .iter()
-        .map(|d| (d.span.start_1based(), d.span.end_1based()))
-        .collect();
-    intervals.sort_unstable();
-    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(intervals.len());
-    for (s, e) in intervals {
-        if let Some(last) = merged.last_mut()
-            && s <= last.1
-        {
-            last.1 = last.1.max(e);
-        } else {
-            merged.push((s, e));
-        }
-    }
-    let in_natural_domain_gap = merged.windows(2).any(|w| {
-        let gap_start = w[0].1.saturating_add(1);
-        let gap_end = w[1].0.saturating_sub(1);
-        let exact_gap = gap_start <= gap_end
-            && lnk.span.start_1based() >= gap_start
-            && lnk.span.end_1based() <= gap_end;
-        // 3D-DSSP domain-boundary tightening (`evaluate_3d_anchored_inter_domain_linkers`) may
-        // widen an inter-domain hinge slightly into the flanking coil ends of `w[0]` / `w[1]`
-        // while remaining strictly interior between the two domain starts/ends.
-        let dssp_tightened_gap = lnk.span.start_1based() > w[0].0
-            && lnk.span.end_1based() < w[1].1
-            && lnk.span.start_1based() <= w[1].0
-            && lnk.span.end_1based() >= w[0].1;
-        exact_gap || dssp_tightened_gap
-    });
-    if in_natural_domain_gap {
-        HydrophobicLinkerOrigin::NaturalDomainGap
-    } else {
-        HydrophobicLinkerOrigin::EngineeredSynthetic
-    }
-}
-
-/// Closed 1-byte severity authority for protease-bearing inter-domain linkers (`AUDIT-KI-04`
-/// Part 1). Because `pvault-core` never stamps `protease_liability` onto
-/// `LinkerClass::NaturalInterdomain`, `COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL` stamped by
-/// Stage 4 (`chain_eval::mod`) is the sole authoritative signal that a non-G/S inter-domain
-/// junction joins distinct composite parent genes/templates.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-enum ProteaseLinkerOrigin {
-    NaturalSingleTemplate = 1,
-    EngineeredOrCompositeChimera = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<ProteaseLinkerOrigin>() == 1);
-
-impl ProteaseLinkerOrigin {
-    #[inline]
-    fn classify(linker_class: LinkerClass, protease_liability: &str) -> Self {
-        match linker_class {
-            LinkerClass::NaturalInterdomain => {
-                if protease_liability == COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL {
-                    Self::EngineeredOrCompositeChimera
-                } else {
-                    Self::NaturalSingleTemplate
-                }
-            }
-            LinkerClass::FlexibleGs
-            | LinkerClass::RigidHelicalEaaak
-            | LinkerClass::RigidProlinePapap
-            | LinkerClass::HydrophobicCollapseRisk => Self::EngineeredOrCompositeChimera,
-        }
-    }
-}
-
 fn append_single_linker_diagnostic(
     chain: &ChainViabilityDto,
     lnk: &pvault_core::biophysics::InterDomainLinkerAuditDto,
@@ -749,7 +468,6 @@ fn append_single_linker_diagnostic(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::CleavageAndTermini,
                 Some(lnk.span),
                 AuditIssueCode::InterDomainLinkerLiability,
                 format!(
@@ -787,7 +505,6 @@ fn append_single_linker_diagnostic(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 sev,
-                ConstructDiagnosticCategory::CleavageAndTermini,
                 Some(lnk.span),
                 AuditIssueCode::InterDomainLinkerLiability,
                 format!(
@@ -800,8 +517,10 @@ fn append_single_linker_diagnostic(
     } else {
         match lnk.linker_class {
             LinkerClass::HydrophobicCollapseRisk => {
-                let (sev, origin_label, rem) = match classify_hydrophobic_linker_origin(chain, lnk)
-                {
+                let (sev, origin_label, rem) = match classify_hydrophobic_linker_origin(
+                    &chain.domains,
+                    lnk,
+                ) {
                     HydrophobicLinkerOrigin::NaturalDomainGap => (
                         AuditIssueSeverity::Info,
                         "Natural inter-domain linker",
@@ -817,7 +536,6 @@ fn append_single_linker_diagnostic(
                     AuditIssueDto::for_chain(
                         chain.chain_id,
                         sev,
-                        ConstructDiagnosticCategory::CleavageAndTermini,
                         Some(lnk.span),
                         AuditIssueCode::InterDomainLinkerLiability,
                         format!(
@@ -838,47 +556,14 @@ fn append_single_linker_diagnostic(
     }
 }
 
-/// Returns `true` iff `ch` is one of the 13 canonical Varshavsky (2024) primary/secondary/tertiary
-/// Arg/N-degron destabilizing N-terminal residues (`R, K, H, L, F, W, Y, I, D, E, N, Q, C`).
-#[inline]
-const fn is_varshavsky_arg_n_degron_char(ch: char) -> bool {
-    matches!(
-        ch,
-        'R' | 'K' | 'H' | 'L' | 'F' | 'W' | 'Y' | 'I' | 'D' | 'E' | 'N' | 'Q' | 'C'
-    )
-}
-
-/// Returns `true` iff bare initiator `Met1` prepending remains destabilizing in eukaryotes
-/// (retaining `Met-Phi`/`Met-basic` or undergoing `MAP` excision to re-expose `Cys`/`Gly` or
-/// `Pro`; `INV-MISSING-MET-NDEGRON-RECONCILE-4`).
-#[inline]
-const fn is_eukaryotic_bare_met_destabilized(
-    first_res: char,
-    nd: Option<&pvault_core::biophysics::NDegronAuditDto>,
-) -> bool {
-    if matches!(
-        first_res,
-        'R' | 'K' | 'L' | 'F' | 'W' | 'Y' | 'I' | 'C' | 'P' | 'G'
-    ) {
-        return true;
-    }
-    match nd {
-        Some(n) => {
-            n.is_p1_prime_proline_degron()
-                || n.is_p2_prime_proline_degron()
-                || n.is_glycine_n_degron()
-        }
-        None => false,
-    }
-}
-
 fn format_missing_initiator_met_remediation(
     first_res: char,
-    nd: Option<&pvault_core::biophysics::NDegronAuditDto>,
+    nd: Option<&NDegronAuditDto>,
     host: EffectiveExpressionHost,
 ) -> &'static str {
     let host_destabilizing = nd.is_some_and(|n| n.is_direct_destabilizing_for_host(host));
-    let arg_or_pro = is_varshavsky_arg_n_degron_char(first_res) || first_res == 'P';
+    let arg_or_pro =
+        NDegronAuditDto::is_varshavsky_arg_n_degron_char(first_res) || first_res == 'P';
     if host.is_ecoli() {
         if first_res == 'P' {
             "Prepend Met-Ala (or subclone behind an N-terminal His6-TEV vector tag with a 2-aa Gly-Ser spacer, ENLYFQ|GS, since P1'=Pro sterically blocks flush cleavage) before direct E. coli cytosolic translation."
@@ -887,13 +572,11 @@ fn format_missing_initiator_met_remediation(
         } else {
             "Prepend initiator Met1 (or subclone behind an N-terminal His6-TEV / His6-SUMO vector tag) before direct E. coli cytosolic translation."
         }
-    } else if first_res == 'P'
-        || nd.is_some_and(pvault_core::biophysics::NDegronAuditDto::is_p1_prime_proline_degron)
-    {
+    } else if first_res == 'P' || nd.is_some_and(NDegronAuditDto::is_p1_prime_proline_degron) {
         "Prepend Met-Ala-Ala with a Kozak consensus context (or subclone behind a cleavable eukaryotic TEV expression vector tag with a 2-aa Gly-Ser spacer, ENLYFQ|GS, to avoid steric cleavage block and eukaryotic GID4 Pro/N-degron recognition) before direct cytosolic translation."
-    } else if nd.is_some_and(pvault_core::biophysics::NDegronAuditDto::is_p2_prime_proline_degron) {
+    } else if nd.is_some_and(NDegronAuditDto::is_p2_prime_proline_degron) {
         "Prepend Met-Ala with a Kozak consensus context (or subclone behind a cleavable eukaryotic TEV expression vector tag leaving a stabilizing Ser/Ala P1' spacer, ENLYFQ|S, rather than flush tag cleavage) before direct cytosolic translation."
-    } else if is_eukaryotic_bare_met_destabilized(first_res, nd) {
+    } else if NDegronAuditDto::is_eukaryotic_bare_met_destabilized(first_res, nd) {
         "Prepend NatA-stabilized Met-Ala or Met-Ser with a Kozak consensus context (or subclone behind a cleavable eukaryotic TEV expression vector tag leaving a stabilizing Ser/Ala P1' spacer, ENLYFQ|S, rather than flush tag cleavage) before direct cytosolic translation."
     } else if arg_or_pro || host_destabilizing {
         "Prepend initiator Met1 with a Kozak consensus context (or subclone behind a cleavable eukaryotic TEV expression vector tag leaving a stabilizing Ser/Ala P1' spacer, ENLYFQ|S, rather than flush tag cleavage) before direct cytosolic translation."
@@ -933,7 +616,9 @@ fn emit_crop_excised_functional_motifs(
     let Some(first) = plausible_removed.first() else {
         return;
     };
-    let (cs, ce) = span_bounds_or_zero(crop.recommended_span);
+    let (cs, ce) = crop
+        .recommended_span
+        .map_or((0, 0), |s| (s.start_1based(), s.end_1based()));
     let summary = plausible_removed
         .iter()
         .map(|m| {
@@ -950,7 +635,6 @@ fn emit_crop_excised_functional_motifs(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::CleavageAndTermini,
             Some(first.span),
             AuditIssueCode::CropExcisesFunctionalMotif,
             format!(
@@ -999,7 +683,6 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Info,
-                ConstructDiagnosticCategory::CleavageAndTermini,
                 met_span,
                 AuditIssueCode::MissingInitiatorMet,
                 format!(
@@ -1037,10 +720,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
     }
 }
 
-fn format_n_degron_half_life_clause(
-    nd: &pvault_core::biophysics::NDegronAuditDto,
-    host: EffectiveExpressionHost,
-) -> String {
+fn format_n_degron_half_life_clause(nd: &NDegronAuditDto, host: EffectiveExpressionHost) -> String {
     match host {
         EffectiveExpressionHost::EColi => {
             format!("E. coli t1/2: {}", nd.ecoli_direct.estimated_half_life)
@@ -1060,7 +740,7 @@ fn format_n_degron_half_life_clause(
 }
 
 fn classify_cleaved_n_degron_risk_severity_and_message(
-    nd: &pvault_core::biophysics::NDegronAuditDto,
+    nd: &NDegronAuditDto,
     host: EffectiveExpressionHost,
 ) -> (AuditIssueSeverity, String) {
     let is_primary_or_secondary = nd.is_primary_or_secondary_for_host(host);
@@ -1091,22 +771,6 @@ fn classify_cleaved_n_degron_risk_severity_and_message(
     }
 }
 
-/// Single-authority predicate governing BOTH `N_DEGRON_SKIPPED` diagnostic emission and
-/// `cleavage_profile.{mature_n_degron, n_degron_summary}` DTO clearing (`INV-PR3-RW16-NDEGRON-CLEAR-8`).
-#[inline]
-#[must_use]
-pub(crate) fn is_cytosolic_n_degron_skipped(
-    intent: ConstructCompartmentIntent,
-    biology: ChainBiologyClass,
-    raw_membrane_n_term_topology: MembraneNTermTopology,
-) -> bool {
-    intent == ConstructCompartmentIntent::Secreted
-        || (intent == ConstructCompartmentIntent::Membrane
-            && (biology.signal_peptide.is_active()
-                || raw_membrane_n_term_topology
-                    == MembraneNTermTopology::LumenalOrPeriplasmicOutside))
-}
-
 fn append_chain_n_degron_diagnostic(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
@@ -1127,8 +791,6 @@ fn append_chain_n_degron_diagnostic(
             ms.start_1based().saturating_add(1).min(ms.end_1based()),
         )
     });
-    // INV-PR3-RW16-NDEGRON-CLEAR-8: check skip predicate BEFORE unwrapping `cp.mature_n_degron`
-    // because sequestered Secreted/Membrane chains clear `mature_n_degron = None`.
     if is_cytosolic_n_degron_skipped(intent, biology, raw_membrane_n_term_topology) {
         if opt_out_collapse_mask.collapses_n_degron()
             && intent == ConstructCompartmentIntent::Secreted
@@ -1154,9 +816,6 @@ fn append_chain_n_degron_diagnostic(
         out.emit_skipped_chain(chain.chain_id, AuditSkippedCode::NDegronSkipped, msg);
         return;
     }
-    // INV-AUDIT-NDEGRON-CLEAVED-ONLY-5: Bachmair/Varshavsky Arg/N-end rule screening applies
-    // strictly to cleaved neo-N-termini (detected N-terminal protease, tag, or SP cleavage);
-    // intact native N-termini are governed by host MetAP and N-terminal acetylation.
     if cp.cleavage_pos.is_none() {
         out.emit_skipped_chain(
             chain.chain_id,
@@ -1207,7 +866,6 @@ fn append_chain_n_degron_diagnostic(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 sev,
-                ConstructDiagnosticCategory::CleavageAndTermini,
                 nterm_span,
                 AuditIssueCode::NDegronHalfLifeRisk,
                 msg,
@@ -1221,10 +879,6 @@ fn append_chain_n_degron_diagnostic(
 
 const MIN_BOUNDARY_CAP_SEQ_LEN: usize = 6;
 
-/// Resolves the intent-safe `CropCore` action span (`1`-based inclusive) for a terminal boundary
-/// cap defect (`P0-5`): under `Secreted`/`Membrane` intent with an intact native leading SP,
-/// NEVER emit a `CropCore` action with `start > 1` that strips the native signal peptide (preserve
-/// `1..=sn_e` if a genuine C-terminal trim exists, or omit the `CropCore` action entirely).
 fn intent_safe_boundary_action_span(
     term_arch: &TerminalArchitecture<'_>,
     cap: &pvault_core::biophysics::TerminalBoundaryCapAuditDto,
@@ -1235,70 +889,36 @@ fn intent_safe_boundary_action_span(
     if !cap.has_actionable_snap(tc_s, tc_e) {
         return None;
     }
-    let (sn_s, sn_e) = span_bounds_or_zero(cap.snapped_span);
+    let snapped = cap.snapped_span?;
     let preserve_leading_sp = matches!(
         term_arch.policy.intent,
         ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
     ) && term_arch.preserves_native_leading_sp();
     if preserve_leading_sp {
-        let action_e = sn_e.min(seq_len_u16);
+        let action_e = snapped.end_1based().min(seq_len_u16);
         if action_e < seq_len_u16 && action_e >= 1 {
             ConstructSpan1::from_raw_1based(1, action_e)
         } else {
             None
         }
     } else {
-        ConstructSpan1::from_raw_1based(sn_s, sn_e)
-    }
-}
-
-/// Disjoint presentation classification for `SequenceComplexityClass::LowComplexity`.
-///
-/// Partitions strictly at `shannon_entropy_milli_bits <= 500` vs `> 500` because
-/// `classify_sequence_complexity` (`biology.rs`) rounds `h in [0.4995, 0.5000)` to `Some(500)`,
-/// while Stage 4's domainless periodic tandem-repeat promotion (`P2-1`) strictly clamps its
-/// `milli_bits` payload to `>= 501`.
-#[derive(Copy, Clone, Debug, PartialEq)]
-enum LowComplexityPresentation {
-    CysHomopolymerBound,
-    LowEntropyHomopolymer { bits: f32 },
-    DomainlessPeriodicTandemRepeat { bits: f32 },
-}
-
-impl LowComplexityPresentation {
-    #[inline]
-    fn from_complexity(complexity: SequenceComplexityClass) -> Option<Self> {
-        let SequenceComplexityClass::LowComplexity {
-            shannon_entropy_milli_bits,
-        } = complexity
-        else {
-            return None;
-        };
-        Some(match shannon_entropy_milli_bits {
-            None => Self::CysHomopolymerBound,
-            Some(milli) if milli <= 500 => Self::LowEntropyHomopolymer {
-                bits: f32::from(milli) / 1000.0,
-            },
-            Some(milli) => Self::DomainlessPeriodicTandemRepeat {
-                bits: f32::from(milli) / 1000.0,
-            },
-        })
+        Some(snapped)
     }
 }
 
 fn format_low_complexity_boundary_cap_skip_reason(
     presentation: LowComplexityPresentation,
 ) -> String {
-    let floor = pvault_core::biophysics::SEG_APPLICABILITY_MIN_ENTROPY_BITS;
+    let clause = presentation.entropy_clause();
     match presentation {
-        LowComplexityPresentation::LowEntropyHomopolymer { bits } => format!(
-            "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits < {floor:.2} bits applicability floor); 1D terminal boundary cap check skipped."
+        LowComplexityPresentation::LowEntropyHomopolymer { .. } => format!(
+            "Extreme low-complexity/homopolymer composition ({clause} applicability floor); 1D terminal boundary cap check skipped."
         ),
         LowComplexityPresentation::CysHomopolymerBound => format!(
-            "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy upper bound H < {floor:.2} bits from Cys homopolymer composition); 1D terminal boundary cap check skipped."
+            "Extreme low-complexity/homopolymer composition ({clause}); 1D terminal boundary cap check skipped."
         ),
-        LowComplexityPresentation::DomainlessPeriodicTandemRepeat { bits } => format!(
-            "Domainless periodic synthetic tandem-repeat composition (no resolved domains or 3D template; Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits); 1D terminal boundary cap check skipped."
+        LowComplexityPresentation::DomainlessPeriodicTandemRepeat { .. } => format!(
+            "Domainless periodic synthetic tandem-repeat composition (no resolved domains or 3D template; {clause}); 1D terminal boundary cap check skipped."
         ),
     }
 }
@@ -1310,7 +930,9 @@ fn append_boundary_cap_defect_diagnostic(
     cap: &pvault_core::biophysics::TerminalBoundaryCapAuditDto,
     out: &mut DiagnosticSink,
 ) {
-    let (tc_s, tc_e) = span_bounds_or_zero(cp.target_core_span);
+    let (tc_s, tc_e) = cp
+        .target_core_span
+        .map_or((0, 0), |s| (s.start_1based(), s.end_1based()));
     let offending_span = cap.offending_span(tc_s, tc_e);
     let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
     let action_span = intent_safe_boundary_action_span(term_arch, cap, tc_s, tc_e, seq_len_u16);
@@ -1330,7 +952,6 @@ fn append_boundary_cap_defect_diagnostic(
     let item = AuditIssueDto::for_chain(
         chain.chain_id,
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::CleavageAndTermini,
         offending_span,
         AuditIssueCode::TerminalBoundaryCap,
         cap.boundary_note.clone().unwrap_or_else(|| {
@@ -1527,7 +1148,6 @@ fn emit_host_compatibility_diagnostic(
                 AuditIssueDto::for_chain(
                     chain.chain_id,
                     AuditIssueSeverity::Warning,
-                    ConstructDiagnosticCategory::TopologyAndIntent,
                     Some(sp_span),
                     AuditIssueCode::HostExpressionIncompatibility,
                     format!(
@@ -1556,7 +1176,6 @@ fn emit_host_compatibility_diagnostic(
                 AuditIssueDto::for_chain(
                     chain.chain_id,
                     AuditIssueSeverity::Warning,
-                    ConstructDiagnosticCategory::TopologyAndIntent,
                     anchor_span,
                     AuditIssueCode::HostExpressionIncompatibility,
                     message,
@@ -1568,6 +1187,70 @@ fn emit_host_compatibility_diagnostic(
     }
 }
 
+fn evaluate_and_emit_host_compatibility(
+    chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
+    sp_span: Option<ConstructSpan1>,
+    canonical_leader: Option<ExpressionLeaderKind>,
+    host_ctx: HostBiologySpContext<'_>,
+    out: &mut DiagnosticSink,
+) -> bool {
+    let (mature_nglyc_count, first_nglyc_span) = count_confident_mature_nglyc(host_ctx.nglyc_sites);
+    let host_outcome = HostCompatibilityOutcome::evaluate(HostCompatibilityEvalInput {
+        canonical_leader,
+        sp_span,
+        policy,
+        authoritative_kingdom: host_ctx.authoritative_kingdom,
+        mature_nglyc_count,
+    });
+    emit_host_compatibility_diagnostic(
+        chain,
+        HostCompatibilityEmitSpans {
+            sp_span,
+            first_nglyc_span,
+        },
+        host_outcome,
+        out,
+    )
+}
+
+fn emit_cytosolic_sp_warning(
+    chain: &ChainViabilityDto,
+    term_arch: &TerminalArchitecture<'_>,
+    crop_decision: &CropDecision,
+    sp_span: ConstructSpan1,
+    message: String,
+    sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    out: &mut DiagnosticSink,
+) {
+    let next_start = sp_span.end_1based().saturating_add(1);
+    let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+    let remediation = build_cytosolic_sp_remediation(
+        chain,
+        term_arch.topology,
+        crop_decision,
+        next_start,
+        end_pos,
+    );
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Warning,
+            Some(sp_span),
+            AuditIssueCode::SignalPeptideInCytosolic,
+            message,
+        )
+        .with_remediation(remediation)
+        .with_opt_typed_action(
+            ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal),
+        )
+        .with_opt_calibrated_evidence(
+            sp_posterior
+                .map(|p| pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(p, false)),
+        ),
+    );
+}
+
 fn emit_native_leading_sp_diagnostic(
     chain: &ChainViabilityDto,
     term_arch: &TerminalArchitecture<'_>,
@@ -1577,59 +1260,31 @@ fn emit_native_leading_sp_diagnostic(
     out: &mut DiagnosticSink,
 ) {
     let sp_end_u16 = sp_span.end_1based();
-    let next_start = sp_end_u16.saturating_add(1);
-    let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
     match term_arch.policy.intent {
         ConstructCompartmentIntent::Cytosolic => {
-            let remediation = build_cytosolic_sp_remediation(
+            emit_cytosolic_sp_warning(
                 chain,
-                term_arch.topology,
+                term_arch,
                 crop_decision,
-                next_start,
-                end_pos,
-            );
-            let mut item = AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                Some(sp_span),
-                AuditIssueCode::SignalPeptideInCytosolic,
+                sp_span,
                 format!(
                     "Cleavable N-terminal signal peptide (1..{sp_end_u16}) retained under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
                 ),
-            )
-            .with_remediation(remediation)
-            .with_opt_typed_action(
-                ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal),
+                host_ctx.sp_posterior,
+                out,
             );
-            if let Some(post) = host_ctx.sp_posterior {
-                item = item.with_calibrated_evidence(
-                    pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
-                );
-            }
-            out.emit_issue(item);
         }
         ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
             let canonical_leader = chain
                 .cleavage_profile
                 .as_ref()
                 .and_then(|cp| cp.canonical_leader);
-            let (mature_nglyc_count, first_nglyc_span) =
-                count_confident_mature_nglyc(host_ctx.nglyc_sites);
-            let host_outcome = HostCompatibilityOutcome::evaluate(HostCompatibilityEvalInput {
-                canonical_leader,
-                sp_span: Some(sp_span),
-                policy: term_arch.policy,
-                authoritative_kingdom: host_ctx.authoritative_kingdom,
-                mature_nglyc_count,
-            });
-            if !emit_host_compatibility_diagnostic(
+            if !evaluate_and_emit_host_compatibility(
                 chain,
-                HostCompatibilityEmitSpans {
-                    sp_span: Some(sp_span),
-                    first_nglyc_span,
-                },
-                host_outcome,
+                term_arch.policy,
+                Some(sp_span),
+                canonical_leader,
+                host_ctx,
                 out,
             ) {
                 out.emit_pass_chain(chain.chain_id, AuditPassCode::SignalPeptideDetected);
@@ -1652,78 +1307,53 @@ fn emit_misordered_sp_diagnostic(
     let tag_end = leading_tag_span.end_1based();
     let next_start = sp_end_u16.saturating_add(1);
     let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
-    let strip_action =
-        ConstructSpan1::from_raw_1based(next_start, end_pos).map(DiagnosticAction::StripSignal);
     match term_arch.policy.intent {
         ConstructCompartmentIntent::Cytosolic => {
-            let remediation = build_cytosolic_sp_remediation(
+            emit_cytosolic_sp_warning(
                 chain,
-                term_arch.topology,
+                term_arch,
                 crop_decision,
-                next_start,
-                end_pos,
-            );
-            let mut item = AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                Some(sp_span),
-                AuditIssueCode::SignalPeptideInCytosolic,
+                sp_span,
                 format!(
                     "Cleavable secretory signal peptide ({sp_start}..{sp_end_u16}) retained behind N-terminal tag cassette (1..{tag_end}) under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
                 ),
-            )
-            .with_remediation(remediation)
-            .with_opt_typed_action(strip_action);
-            if let Some(post) = host_ctx.sp_posterior {
-                item = item.with_calibrated_evidence(
-                    pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
-                );
-            }
-            out.emit_issue(item);
+                host_ctx.sp_posterior,
+                out,
+            );
         }
         ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
             let leader_span = ConstructSpan1::from_raw_1based(1, sp_end_u16);
-            let mut item = AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::TopologyAndIntent,
-                leader_span,
-                AuditIssueCode::MisorderedTagBeforeSignalPeptide,
-                format!(
-                    "N-terminal tag/fusion cassette (1..{tag_end}) precedes secretory signal peptide ({sp_start}..{sp_end_u16}); hydrophilic tags upstream of an ER/periplasmic leader impair SRP/Sec61 translocation or are cleaved off by Signal Peptidase I."
-                ),
-            )
-            .with_remediation(format!(
-                "Place the secretory signal peptide ({sp_start}..{sp_end_u16}) flush at residue 1 ahead of the affinity tag (SP-Tag-Target) or strip 1..={sp_end_u16} ({next_start}..={end_pos}) and supply an exogenous vector leader."
-            ))
-            .with_opt_typed_action(strip_action);
-            if let Some(post) = host_ctx.sp_posterior {
-                item = item.with_calibrated_evidence(
-                    pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, false),
-                );
-            }
-            out.emit_issue(item);
+            out.emit_issue(
+                AuditIssueDto::for_chain(
+                    chain.chain_id,
+                    AuditIssueSeverity::Warning,
+                    leader_span,
+                    AuditIssueCode::MisorderedTagBeforeSignalPeptide,
+                    format!(
+                        "N-terminal tag/fusion cassette (1..{tag_end}) precedes secretory signal peptide ({sp_start}..{sp_end_u16}); hydrophilic tags upstream of an ER/periplasmic leader impair SRP/Sec61 translocation or are cleaved off by Signal Peptidase I."
+                    ),
+                )
+                .with_remediation(format!(
+                    "Place the secretory signal peptide ({sp_start}..{sp_end_u16}) flush at residue 1 ahead of the affinity tag (SP-Tag-Target) or strip 1..={sp_end_u16} ({next_start}..={end_pos}) and supply an exogenous vector leader."
+                ))
+                .with_opt_typed_action(
+                    ConstructSpan1::from_raw_1based(next_start, end_pos)
+                        .map(DiagnosticAction::StripSignal),
+                )
+                .with_opt_calibrated_evidence(host_ctx.sp_posterior.map(|p| {
+                    pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(p, false)
+                })),
+            );
             let canonical_leader = chain
                 .cleavage_profile
                 .as_ref()
                 .and_then(|cp| cp.canonical_leader);
-            let (mature_nglyc_count, first_nglyc_span) =
-                count_confident_mature_nglyc(host_ctx.nglyc_sites);
-            let host_outcome = HostCompatibilityOutcome::evaluate(HostCompatibilityEvalInput {
-                canonical_leader,
-                sp_span: Some(sp_span),
-                policy: term_arch.policy,
-                authoritative_kingdom: host_ctx.authoritative_kingdom,
-                mature_nglyc_count,
-            });
-            let _ = emit_host_compatibility_diagnostic(
+            let _ = evaluate_and_emit_host_compatibility(
                 chain,
-                HostCompatibilityEmitSpans {
-                    sp_span: Some(sp_span),
-                    first_nglyc_span,
-                },
-                host_outcome,
+                term_arch.policy,
+                Some(sp_span),
+                canonical_leader,
+                host_ctx,
                 out,
             );
         }
@@ -1787,21 +1417,20 @@ fn maybe_emit_missing_sp_in_secreted(
             "No N-terminal secretory signal peptide detected under Secreted intent; if expressing a mature secreted insert (e.g., scFv, nanobody, or ectodomain), ensure the expression vector supplies an exogenous secretory leader (e.g., {leader_examples})."
         )
     };
-    let mut item = AuditIssueDto::for_chain(
-        chain.chain_id,
-        AuditIssueSeverity::Info,
-        ConstructDiagnosticCategory::TopologyAndIntent,
-        None,
-        AuditIssueCode::MissingSignalPeptideInSecreted,
-        note,
-    )
-    .with_remediation(host_remediation);
-    if let Some(post) = sp_posterior {
-        item = item.with_calibrated_evidence(
-            pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(post, true),
-        );
-    }
-    out.emit_issue(item);
+    out.emit_issue(
+        AuditIssueDto::for_chain(
+            chain.chain_id,
+            AuditIssueSeverity::Info,
+            None,
+            AuditIssueCode::MissingSignalPeptideInSecreted,
+            note,
+        )
+        .with_remediation(host_remediation)
+        .with_opt_calibrated_evidence(
+            sp_posterior
+                .map(|p| pvault_core::biophysics::project_sp_vs_tm1_diagnostic_evidence(p, true)),
+        ),
+    );
 }
 
 pub(crate) fn append_signal_peptide_diagnostics(
@@ -1836,26 +1465,16 @@ pub(crate) fn append_signal_peptide_diagnostics(
                 host_ctx.sp_posterior,
                 out,
             );
-            let (mature_nglyc_count, first_nglyc_span) =
-                count_confident_mature_nglyc(host_ctx.nglyc_sites);
             let preserved_sp_span = host_ctx.preserved_leading_sp.map(|p| p.span);
             let preserved_canonical_leader = host_ctx
                 .preserved_leading_sp
                 .and_then(|p| p.canonical_leader);
-            let host_outcome = HostCompatibilityOutcome::evaluate(HostCompatibilityEvalInput {
-                canonical_leader: preserved_canonical_leader,
-                sp_span: preserved_sp_span,
-                policy: term_arch.policy,
-                authoritative_kingdom: host_ctx.authoritative_kingdom,
-                mature_nglyc_count,
-            });
-            let _ = emit_host_compatibility_diagnostic(
+            let _ = evaluate_and_emit_host_compatibility(
                 chain,
-                HostCompatibilityEmitSpans {
-                    sp_span: preserved_sp_span,
-                    first_nglyc_span,
-                },
-                host_outcome,
+                term_arch.policy,
+                preserved_sp_span,
+                preserved_canonical_leader,
+                host_ctx,
                 out,
             );
         }
@@ -1871,9 +1490,7 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
     let policy = slice.policy;
     let biology = slice.biology;
     let crop_decision = slice.crop_decision;
-    let quaternary_interface_mask = slice.quaternary_interface_mask;
     let bayesian_evidence = &slice.bayesian_evidence;
-    let intent = policy.intent;
     append_signal_peptide_diagnostics(
         chain,
         term_arch,
@@ -1895,73 +1512,38 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
         bayesian_evidence.strongest_tm_helix.as_ref(),
         out,
     );
-    let Some(crop) = chain.soluble_core_crop.as_ref() else {
-        return;
-    };
-    if let CropDecision::Recommended { span: rec_span, .. } = *crop_decision
-        && !quaternary_interface_mask.is_empty()
-    {
-        let s0 = usize::from(rec_span.start_1based() - 1);
-        let e0 = usize::from(rec_span.end_1based()).min(quaternary_interface_mask.len());
-        let mut removed_interface = 0usize;
-        let mut first_removed_1based = 0u16;
-        let mut last_removed_1based = 0u16;
-        for (idx, &m) in quaternary_interface_mask.as_bool_slice().iter().enumerate() {
-            if !m || (idx >= s0 && idx < e0) {
-                continue;
-            }
-            let pos_1based = u16::try_from(idx + 1).unwrap_or(u16::MAX);
-            if crop.is_soluble_tm_or_leader_exempt(pos_1based, intent) {
-                continue;
-            }
-            if removed_interface == 0 {
-                first_removed_1based = pos_1based;
-            }
-            last_removed_1based = pos_1based;
-            removed_interface += 1;
-        }
-        if removed_interface >= 3 {
-            let has_excised_cc =
-                chain.coiled_coils > 0 && crop.has_excised_coiled_coil_span(chain.seq_len);
-            let (interface_desc, rem_desc) = if has_excised_cc {
-                (
-                    "oligomerization / coiled-coil heptad core residues",
-                    "Retain the oligomerization / coiled-coil interface domain if native multimer assembly is required.",
-                )
-            } else {
-                (
-                    "inter-chain oligomerization interface residues",
-                    "Retain the inter-chain oligomerization interface domain if native multimer assembly is required.",
-                )
-            };
-            out.emit_issue(
-                AuditIssueDto::for_chain(
-                    chain.chain_id,
-                    AuditIssueSeverity::Warning,
-                    ConstructDiagnosticCategory::TopologyAndIntent,
-                    ConstructSpan1::from_raw_1based(first_removed_1based, last_removed_1based),
-                    AuditIssueCode::CropDisruptsOligomerInterface,
-                    format!(
-                        "Recommended soluble core crop ({}..={}) removes {removed_interface} protected {interface_desc}.",
-                        rec_span.start_1based(),
-                        rec_span.end_1based()
-                    ),
-                )
-                .with_remediation(rem_desc),
-            );
-        }
-    }
-}
-
-fn with_opt_tm_posterior(
-    item: AuditIssueDto,
-    tm_posterior: Option<&pvault_core::biophysics::TmHelixPosterior>,
-) -> AuditIssueDto {
-    match tm_posterior {
-        Some(post) => item.with_calibrated_evidence(
-            pvault_core::biophysics::project_tm_helix_diagnostic_evidence(post),
-        ),
-        None => item,
+    if let Some(disruption) = evaluate_crop_interface_disruption(
+        chain,
+        policy.intent,
+        crop_decision,
+        slice.quaternary_interface_mask,
+    ) {
+        let (interface_desc, rem_desc) = if disruption.has_excised_coiled_coil {
+            (
+                "oligomerization / coiled-coil heptad core residues",
+                "Retain the oligomerization / coiled-coil interface domain if native multimer assembly is required.",
+            )
+        } else {
+            (
+                "inter-chain oligomerization interface residues",
+                "Retain the inter-chain oligomerization interface domain if native multimer assembly is required.",
+            )
+        };
+        out.emit_issue(
+            AuditIssueDto::for_chain(
+                chain.chain_id,
+                AuditIssueSeverity::Warning,
+                disruption.span,
+                AuditIssueCode::CropDisruptsOligomerInterface,
+                format!(
+                    "Recommended soluble core crop ({}..={}) removes {} protected {interface_desc}.",
+                    disruption.rec_span.start_1based(),
+                    disruption.rec_span.end_1based(),
+                    disruption.removed_count,
+                ),
+            )
+            .with_remediation(rem_desc),
+        );
     }
 }
 
@@ -1972,7 +1554,6 @@ pub(super) fn build_no_tm_in_membrane_intent_issue(chain_id: u32) -> AuditIssueD
     AuditIssueDto::for_chain(
         chain_id,
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::TopologyAndIntent,
         None,
         AuditIssueCode::NoTmInMembraneIntent,
         "0 α-helical transmembrane helices (Hessa ΔG_app) and no outer-membrane β-barrel signature detected under Membrane intent; sequence has a soluble globular hydropathy profile.".to_owned(),
@@ -1986,7 +1567,7 @@ pub(super) fn build_no_tm_in_membrane_intent_issue(chain_id: u32) -> AuditIssueD
 fn append_chain_tm_diagnostics(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
-    stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
+    stoichiometry: ComplexStoichiometryKind,
     biology: ChainBiologyClass,
     crop_decision: &CropDecision,
     tm_posterior: Option<&pvault_core::biophysics::TmHelixPosterior>,
@@ -1998,8 +1579,10 @@ fn append_chain_tm_diagnostics(
     };
     let action_span = crop_decision_variant_span(crop_decision);
     let can_crop_tm = action_span.is_some() && !crop.contains_transmembrane_helix();
-    let (cs, ce) = span_bounds_or_zero(crop.recommended_span);
-    let (act_s, act_e) = span_bounds_or_zero(action_span);
+    let (cs, ce) = crop
+        .recommended_span
+        .map_or((0, 0), |s| (s.start_1based(), s.end_1based()));
+    let (act_s, act_e) = action_span.map_or((0, 0), |s| (s.start_1based(), s.end_1based()));
     let preserves_native_sp = matches!(
         crop_decision,
         CropDecision::Recommended {
@@ -2013,9 +1596,11 @@ fn append_chain_tm_diagnostics(
         None
     };
     let offending_tm_span = crop.primary_tm_span();
-    let cat = ConstructDiagnosticCategory::TopologyAndIntent;
+    let tm_evidence =
+        tm_posterior.map(pvault_core::biophysics::project_tm_helix_diagnostic_evidence);
     match (intent, chain.tm_helices) {
-        (ConstructCompartmentIntent::Cytosolic, tm) if tm >= 1 => {
+        (_, 0) => append_zero_tm_intent_diagnostics(chain, intent, stoichiometry, biology, out),
+        (ConstructCompartmentIntent::Cytosolic, tm) => {
             let (rem, action) = if let Some(act) = crop_action {
                 (
                     format!(
@@ -2032,21 +1617,22 @@ fn append_chain_tm_diagnostics(
                     )),
                 )
             };
-            let item = AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Error,
-                cat,
-                offending_tm_span,
-                AuditIssueCode::TmInCytosolic,
-                format!(
-                    "{tm} α-helical transmembrane helix/helices detected (Hessa ΔG_app <= 0 kcal/mol) under Cytosolic expression intent."
-                ),
-            )
-            .with_remediation(rem)
-            .with_opt_typed_action(action);
-            out.emit_issue(with_opt_tm_posterior(item, tm_posterior));
+            out.emit_issue(
+                AuditIssueDto::for_chain(
+                    chain.chain_id,
+                    AuditIssueSeverity::Error,
+                    offending_tm_span,
+                    AuditIssueCode::TmInCytosolic,
+                    format!(
+                        "{tm} α-helical transmembrane helix/helices detected (Hessa ΔG_app <= 0 kcal/mol) under Cytosolic expression intent."
+                    ),
+                )
+                .with_remediation(rem)
+                .with_opt_typed_action(action)
+                .with_opt_calibrated_evidence(tm_evidence),
+            );
         }
-        (ConstructCompartmentIntent::Secreted, tm) if tm >= 1 => {
+        (ConstructCompartmentIntent::Secreted, tm) => {
             let rem = if can_crop_tm && preserves_native_sp {
                 format!(
                     "Truncate transmembrane anchor to cloneable secreted ectodomain ({act_s}..={act_e}, retaining native signal peptide; mature ectodomain {cs}..={ce}) for secreted expression."
@@ -2059,43 +1645,40 @@ fn append_chain_tm_diagnostics(
                 "Switch compartment intent to Membrane or truncate transmembrane anchor(s) to a soluble ectodomain."
                     .to_owned()
             };
-            let item = AuditIssueDto::for_chain(
-                chain.chain_id,
-                AuditIssueSeverity::Warning,
-                cat,
-                offending_tm_span,
-                AuditIssueCode::TmAnchorInSecreted,
-                format!(
-                    "{tm} mature-chain transmembrane anchor(s) detected under Secreted intent; construct will remain membrane-tethered."
-                ),
-            )
-            .with_remediation(rem)
-            .with_opt_typed_action(crop_action);
-            out.emit_issue(with_opt_tm_posterior(item, tm_posterior));
+            out.emit_issue(
+                AuditIssueDto::for_chain(
+                    chain.chain_id,
+                    AuditIssueSeverity::Warning,
+                    offending_tm_span,
+                    AuditIssueCode::TmAnchorInSecreted,
+                    format!(
+                        "{tm} mature-chain transmembrane anchor(s) detected under Secreted intent; construct will remain membrane-tethered."
+                    ),
+                )
+                .with_remediation(rem)
+                .with_opt_typed_action(crop_action)
+                .with_opt_calibrated_evidence(tm_evidence),
+            );
         }
-        (ConstructCompartmentIntent::Membrane, tm) if tm >= 1 => {
+        (ConstructCompartmentIntent::Membrane, _) => {
             out.emit_pass_chain(chain.chain_id, AuditPassCode::TmTopologyConfirmed);
         }
-        (_, 0) => append_zero_tm_intent_diagnostics(chain, intent, stoichiometry, biology, out),
-        _ => {}
     }
 }
 
 fn append_zero_tm_intent_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
-    stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
+    stoichiometry: ComplexStoichiometryKind,
     biology: ChainBiologyClass,
     out: &mut DiagnosticSink,
 ) {
-    let cat = ConstructDiagnosticCategory::TopologyAndIntent;
     if biology.topology.is_outer_membrane_beta_barrel() {
         match intent {
             ConstructCompartmentIntent::Cytosolic => out.emit_issue(
                 AuditIssueDto::for_chain(
                     chain.chain_id,
                     AuditIssueSeverity::Warning,
-                    cat,
                     None,
                     AuditIssueCode::OmpBetaBarrelInCytosolic,
                     "Outer-membrane transmembrane β-barrel topology detected (Wimley 2003; PF01389/CL0193/outer_membrane) under Cytosolic intent; 0 α-helical TM spans does not indicate a soluble cytosolic protein.".to_owned(),
@@ -2114,7 +1697,6 @@ fn append_zero_tm_intent_diagnostics(
                 AuditIssueDto::for_chain(
                     chain.chain_id,
                     AuditIssueSeverity::Warning,
-                    cat,
                     None,
                     AuditIssueCode::OmpBetaBarrelInSecreted,
                     "Outer-membrane transmembrane β-barrel topology detected under Secreted intent; β-barrel domains insert into outer membranes or require detergent/liposome refolding rather than soluble secretion.".to_owned(),
@@ -2148,110 +1730,90 @@ fn append_zero_tm_intent_diagnostics(
     }
 }
 
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum IdrLocusKind {
-    ExcisedTerminal = 1,
-    RetainedInternalWithinCrop = 2,
-    RetainedFullLength = 3,
-    RetainedTerminalAbstained = 4,
+enum CropVariantCopyKind {
+    MembraneWithSp {
+        act_s: u16,
+        act_e: u16,
+        cs: u16,
+        ce: u16,
+    },
+    Membrane {
+        act_s: u16,
+        act_e: u16,
+    },
+    SecretedWithSp {
+        act_s: u16,
+        act_e: u16,
+        cs: u16,
+        ce: u16,
+    },
+    CleavedTag {
+        act_s: u16,
+        act_e: u16,
+        mat_span: ConstructSpan1,
+    },
+    Soluble {
+        act_s: u16,
+        act_e: u16,
+    },
 }
 
-const _: () = assert!(core::mem::size_of::<Option<IdrLocusKind>>() == 1);
-
-const TERMINAL_IDR_BOUNDARY_MARGIN_AA: u16 = 10;
-
-/// Resolves the active biological window in full-length 1-based construct coordinates
-/// (`ConstructSpan1`), aligned with `crop_3d::resolve_bio_target_window` and invariant across
-/// raw (`crop.crop_applied == true`) and cropped ([`SliceKind::CroppedCore`]) views
-/// (`INV-IDR-TERMINAL-TRUTHFULNESS-1`).
-pub(crate) fn resolve_active_idr_window(
-    chain: &ChainViabilityDto,
-    slice_kind: SliceKind,
-) -> Option<ConstructSpan1> {
-    let crop = chain.soluble_core_crop.as_ref()?;
-    let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
-    let base = if let Some(crop_span) = slice_kind.crop_span() {
-        crop_span
-    } else if crop.crop_applied {
-        crop.recommended_span?
-    } else {
-        ConstructSpan1::from_raw_1based(1, seq_len_u16)?
-    };
-    let mut win_s = base.start_1based();
-    let mut win_e = base.end_1based();
-    if let Some(tc) = chain
-        .cleavage_profile
-        .as_ref()
-        .and_then(|cp| cp.target_core_span)
-    {
-        let inter_s = win_s.max(tc.start_1based());
-        let inter_e = win_e.min(tc.end_1based());
-        if inter_s <= inter_e {
-            win_s = inter_s;
-            win_e = inter_e;
-        }
-    }
-    if let Some(sp) = chain.signal_peptide_cleavage_pos {
-        let post_sp = sp.get().saturating_add(1);
-        if post_sp > win_s && post_sp <= win_e {
-            win_s = post_sp;
-        }
-    }
-    ConstructSpan1::from_raw_1based(win_s, win_e)
-}
-
-#[inline]
-fn is_idr_adjacent_to_window_terminus(idr: ConstructSpan1, active_win: ConstructSpan1) -> bool {
-    if idr.end_1based() < active_win.start_1based() || idr.start_1based() > active_win.end_1based()
-    {
-        return false;
-    }
-    let s = idr.start_1based().max(active_win.start_1based());
-    let e = idr.end_1based().min(active_win.end_1based());
-    s <= active_win
-        .start_1based()
-        .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
-        || e.saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA) >= active_win.end_1based()
-}
-
-fn classify_idr_locus(
-    chain: &ChainViabilityDto,
-    idr_span: Option<ConstructSpan1>,
-    crop_decision: &CropDecision,
-    slice_kind: SliceKind,
-) -> IdrLocusKind {
-    let crop = chain.soluble_core_crop.as_ref();
-    let active_win = resolve_active_idr_window(chain, slice_kind);
-    let recommended_span = match *crop_decision {
-        CropDecision::Recommended { span, .. } => Some(span),
-        CropDecision::NotNeeded | CropDecision::Abstained { .. } => None,
-    };
-    if recommended_span.is_some() || slice_kind.is_cropped() {
-        let effective_rec = recommended_span
-            .or_else(|| slice_kind.crop_span())
-            .or_else(|| crop.and_then(|c| c.recommended_span));
-        if let (Some(idr), Some(rec)) = (idr_span, effective_rec)
-            && idr.start_1based() >= rec.start_1based()
-            && idr.end_1based() <= rec.end_1based()
-        {
-            if active_win.is_some_and(|win| is_idr_adjacent_to_window_terminus(idr, win)) {
-                return IdrLocusKind::RetainedTerminalAbstained;
-            }
-            return IdrLocusKind::RetainedInternalWithinCrop;
-        }
-        return if slice_kind.is_cropped() {
-            IdrLocusKind::RetainedTerminalAbstained
-        } else {
-            IdrLocusKind::ExcisedTerminal
+impl CropVariantCopyKind {
+    fn classify(
+        chain: &ChainViabilityDto,
+        intent: ConstructCompartmentIntent,
+        crop_decision: &CropDecision,
+        action_span: ConstructSpan1,
+        include_cleaved_tag: bool,
+    ) -> Self {
+        let (act_s, act_e) = (action_span.start_1based(), action_span.end_1based());
+        let (cs, ce) = match *crop_decision {
+            CropDecision::Recommended { span, .. } => (span.start_1based(), span.end_1based()),
+            CropDecision::NotNeeded | CropDecision::Abstained { .. } => chain
+                .soluble_core_crop
+                .as_ref()
+                .and_then(|c| c.recommended_span)
+                .map_or((0, 0), |s| (s.start_1based(), s.end_1based())),
         };
+        let preserve_sp = matches!(
+            crop_decision,
+            CropDecision::Recommended {
+                preserve_native_sp_in_variant: true,
+                ..
+            }
+        );
+        let retains_membrane_tm = intent == ConstructCompartmentIntent::Membrane
+            && chain.soluble_core_crop.as_ref().is_some_and(
+                pvault_core::biophysics::SolubleCoreCropDto::contains_transmembrane_helix,
+            );
+        if retains_membrane_tm && preserve_sp {
+            Self::MembraneWithSp {
+                act_s,
+                act_e,
+                cs,
+                ce,
+            }
+        } else if retains_membrane_tm {
+            Self::Membrane { act_s, act_e }
+        } else if preserve_sp {
+            Self::SecretedWithSp {
+                act_s,
+                act_e,
+                cs,
+                ce,
+            }
+        } else if include_cleaved_tag
+            && let Some(mat_span) = retained_cleaved_mature_span(chain, act_s, act_e)
+        {
+            Self::CleavedTag {
+                act_s,
+                act_e,
+                mat_span,
+            }
+        } else {
+            Self::Soluble { act_s, act_e }
+        }
     }
-    if let (Some(idr), Some(win)) = (idr_span, active_win)
-        && is_idr_adjacent_to_window_terminus(idr, win)
-    {
-        return IdrLocusKind::RetainedTerminalAbstained;
-    }
-    IdrLocusKind::RetainedFullLength
 }
 
 fn format_long_idr_remediation_and_action(
@@ -2261,44 +1823,44 @@ fn format_long_idr_remediation_and_action(
     crop_decision: &CropDecision,
     slice_kind: SliceKind,
 ) -> (String, Option<DiagnosticAction>) {
-    let (cs, ce) = span_bounds_or_zero(
-        chain
-            .soluble_core_crop
-            .as_ref()
-            .and_then(|c| c.recommended_span),
-    );
-    let retains_membrane_tm = intent == ConstructCompartmentIntent::Membrane
-        && chain
-            .soluble_core_crop
-            .as_ref()
-            .is_some_and(pvault_core::biophysics::SolubleCoreCropDto::contains_transmembrane_helix);
+    let (cs, ce) = chain
+        .soluble_core_crop
+        .as_ref()
+        .and_then(|c| c.recommended_span)
+        .map_or((0, 0), |s| (s.start_1based(), s.end_1based()));
     match classify_idr_locus(chain, idr_span, crop_decision, slice_kind) {
         IdrLocusKind::ExcisedTerminal => {
             if let Some(action_span) = crop_decision_variant_span(crop_decision) {
-                let (act_s, act_e) = (action_span.start_1based(), action_span.end_1based());
-                let preserve_sp = matches!(
+                let msg = match CropVariantCopyKind::classify(
+                    chain,
+                    intent,
                     crop_decision,
-                    CropDecision::Recommended {
-                        preserve_native_sp_in_variant: true,
-                        ..
-                    }
-                );
-                let msg = if retains_membrane_tm && preserve_sp {
-                    format!(
+                    action_span,
+                    false,
+                ) {
+                    CropVariantCopyKind::MembraneWithSp {
+                        act_s,
+                        act_e,
+                        cs,
+                        ce,
+                    } => format!(
                         "Crop disordered terminal tail(s) to cloneable membrane core ({act_s}..={act_e}, preserving native signal peptide and transmembrane helix/helices; mature membrane core {cs}..={ce})."
-                    )
-                } else if retains_membrane_tm {
-                    format!(
+                    ),
+                    CropVariantCopyKind::Membrane { act_s, act_e } => format!(
                         "Crop disordered terminal tail(s) to structured membrane core ({act_s}..={act_e}, keeping transmembrane helix/helices intact)."
-                    )
-                } else if preserve_sp {
-                    format!(
+                    ),
+                    CropVariantCopyKind::SecretedWithSp {
+                        act_s,
+                        act_e,
+                        cs,
+                        ce,
+                    } => format!(
                         "Crop disordered terminal tail(s) to cloneable secreted core ({act_s}..={act_e}, preserving native signal peptide; mature core {cs}..={ce})."
-                    )
-                } else {
-                    format!(
+                    ),
+                    CropVariantCopyKind::Soluble { act_s, act_e }
+                    | CropVariantCopyKind::CleavedTag { act_s, act_e, .. } => format!(
                         "Crop disordered terminal tail(s) to structured core ({act_s}..={act_e})."
-                    )
+                    ),
                 };
                 (msg, Some(DiagnosticAction::CropCore(action_span)))
             } else {
@@ -2350,49 +1912,6 @@ fn format_long_idr_remediation_and_action(
             (msg, None)
         }
     }
-}
-
-fn resolve_long_idr_span_and_provenance(
-    crop: &pvault_core::biophysics::SolubleCoreCropDto,
-) -> Option<(ConstructSpan1, DisorderSpanProvenance)> {
-    // Emit `Confirmed3d` (`Warning`) strictly when active `crop.topology_spans` contains a pure
-    // `Confirmed3d` span of length `>= 50 aa`, never absorbing adjacent `Fallback1d` residues
-    // (`INV-1`). Otherwise fall back to the longest contiguous union span `>= 50 aa`, reporting
-    // `Moderate3dWith1dSignal` when covered by moderate/mixed 3D spans without unobserved 1D
-    // fallback spans, else `Fallback1d` (`Info`).
-    let best_confirmed = crop
-        .topology_spans
-        .iter()
-        .filter(|sp| {
-            sp.kind == TopologySpanKind::LowComplexityIdr
-                && sp.provenance == Some(DisorderSpanProvenance::Confirmed3d)
-                && sp.span.len_u16() >= 50
-        })
-        .map(|sp| sp.span)
-        .max_by_key(|s| (s.len_u16(), core::cmp::Reverse(s.start_1based())));
-    if let Some(span) = best_confirmed {
-        return Some((span, DisorderSpanProvenance::Confirmed3d));
-    }
-    crop.longest_idr_span()
-        .filter(|s| s.len_u16() >= 50)
-        .map(|span| {
-            let has_moderate_3d = crop.topology_spans.iter().any(|sp| {
-                sp.kind == TopologySpanKind::LowComplexityIdr
-                    && sp.provenance == Some(DisorderSpanProvenance::Moderate3dWith1dSignal)
-                    && sp.span.overlaps(span)
-            });
-            let has_unobserved_1d = crop.topology_spans.iter().any(|sp| {
-                sp.kind == TopologySpanKind::LowComplexityIdr
-                    && sp.provenance == Some(DisorderSpanProvenance::Fallback1d)
-                    && sp.span.overlaps(span)
-            });
-            let prov = if has_moderate_3d && !has_unobserved_1d {
-                DisorderSpanProvenance::Moderate3dWith1dSignal
-            } else {
-                DisorderSpanProvenance::Fallback1d
-            };
-            (span, prov)
-        })
 }
 
 fn append_long_disordered_segment_diagnostic(
@@ -2483,7 +2002,6 @@ fn append_long_disordered_segment_diagnostic(
         AuditIssueDto::for_chain(
             chain.chain_id,
             severity,
-            ConstructDiagnosticCategory::TopologyAndIntent,
             idr_span,
             AuditIssueCode::LongDisorderedSegment,
             message,
@@ -2491,14 +2009,6 @@ fn append_long_disordered_segment_diagnostic(
         .with_remediation(remediation)
         .with_opt_typed_action(action),
     );
-}
-
-fn is_high_aromatic_molar_absorptivity(chain: &ChainViabilityDto) -> bool {
-    let Some(cp) = chain.cleavage_profile.as_ref() else {
-        return false;
-    };
-    let len = usize::from(cp.mature_len).max(chain.seq_len);
-    len > 0 && usize::try_from(cp.mature_a280_molar).unwrap_or(0) >= len.saturating_mul(1200)
 }
 
 /// Single-authority mature-frame homopolymer & aromatic insolubility guard executing across ALL
@@ -2510,16 +2020,16 @@ fn append_low_complexity_homopolymer_diagnostic(
     one_d_ctx: OneDDiagnosticsContext,
     out: &mut DiagnosticSink,
 ) -> bool {
-    let floor = pvault_core::biophysics::SEG_APPLICABILITY_MIN_ENTROPY_BITS;
     let aromatic_span = one_d_ctx.tract_hazards.aromatic_run_span;
     if let Some(low_cx) = LowComplexityPresentation::from_complexity(complexity) {
-        let is_aromatic = aromatic_span.is_some() || is_high_aromatic_molar_absorptivity(chain);
+        let is_aromatic = one_d_ctx.tract_hazards.is_aromatic_insoluble(chain);
+        let entropy_clause = low_cx.entropy_clause();
         let (msg, rem) = match low_cx {
-            LowComplexityPresentation::DomainlessPeriodicTandemRepeat { bits } => {
+            LowComplexityPresentation::DomainlessPeriodicTandemRepeat { .. } => {
                 if is_aromatic {
                     (
                         format!(
-                            "Domainless periodic aromatic tandem-repeat sequence detected (no resolved Pfam/DOMAK domains or 3D structural template; Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits; GRAVY = {:+.2}): aromatic tandem repeats drive severe π-stacking aggregation and insolubility.",
+                            "Domainless periodic aromatic tandem-repeat sequence detected (no resolved Pfam/DOMAK domains or 3D structural template; {entropy_clause}; GRAVY = {:+.2}): aromatic tandem repeats drive severe π-stacking aggregation and insolubility.",
                             chain.gravy.unwrap_or(0.0)
                         ),
                         "Replace or interrupt the aromatic tandem-repeat tract before recombinant expression.",
@@ -2527,7 +2037,7 @@ fn append_low_complexity_homopolymer_diagnostic(
                 } else {
                     (
                         format!(
-                            "Domainless periodic synthetic tandem-repeat sequence detected (no resolved Pfam/DOMAK domains or 3D structural template; Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits; {} aa): low-complexity engineered linker or repeat tract without a folded globular domain.",
+                            "Domainless periodic synthetic tandem-repeat sequence detected (no resolved Pfam/DOMAK domains or 3D structural template; {entropy_clause}; {} aa): low-complexity engineered linker or repeat tract without a folded globular domain.",
                             chain.seq_len
                         ),
                         "Verify that this sequence is an intentional standalone synthetic linker/repeat tract or attach a folded globular target domain before expression.",
@@ -2536,17 +2046,6 @@ fn append_low_complexity_homopolymer_diagnostic(
             }
             LowComplexityPresentation::LowEntropyHomopolymer { .. }
             | LowComplexityPresentation::CysHomopolymerBound => {
-                let entropy_clause = match low_cx {
-                    LowComplexityPresentation::LowEntropyHomopolymer { bits } => format!(
-                        "Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits < {floor:.2} bits"
-                    ),
-                    LowComplexityPresentation::CysHomopolymerBound => format!(
-                        "Wootton–Federhen 20-AA Shannon entropy upper bound H < {floor:.2} bits from Cys-dominated homopolymer composition"
-                    ),
-                    LowComplexityPresentation::DomainlessPeriodicTandemRepeat { .. } => {
-                        unreachable!()
-                    }
-                };
                 if is_aromatic {
                     (
                         format!(
@@ -2570,7 +2069,6 @@ fn append_low_complexity_homopolymer_diagnostic(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::TopologyAndIntent,
                 aromatic_span,
                 AuditIssueCode::LowComplexityHomopolymer,
                 msg,
@@ -2584,7 +2082,6 @@ fn append_low_complexity_homopolymer_diagnostic(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::TopologyAndIntent,
                 Some(span),
                 AuditIssueCode::LowComplexityHomopolymer,
                 format!(
@@ -2639,25 +2136,22 @@ fn effective_eval_gravy(
     }
 }
 
-/// Single-authority predicate governing BOTH `POSITIVE_GRAVY_HYDROPHOBIC` emission and the 1D
-/// GRAVY trigger in `chain_warrants_ortholog_rescue` (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`):
-/// active strictly on non-Membrane chains with `effective_mature_len >= 50`, NO 3D structural
-/// surface coverage (`surface_audit.is_none()`), and finite `eval_gravy >= +0.10`.
+/// Single-authority predicate for non-Membrane chains governing `POSITIVE_GRAVY_HYDROPHOBIC`
+/// emission (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`): active strictly with
+/// `effective_mature_len >= 50`, NO 3D structural surface coverage (`surface_audit.is_none()`),
+/// and finite `eval_gravy >= +0.10`.
 #[inline]
-#[must_use]
-pub(super) fn is_positive_gravy_hydrophobic_active(
+fn active_non_membrane_positive_gravy(
     chain: &ChainViabilityDto,
-    policy: AuditPolicyContext,
+    intent: ConstructCompartmentIntent,
     one_d_ctx: OneDDiagnosticsContext,
 ) -> Option<f32> {
-    if policy.intent == ConstructCompartmentIntent::Membrane
-        || chain.surface_audit.is_some()
-        || effective_gravy_mature_len(chain, policy.intent, one_d_ctx)
-            < MIN_GRAVY_DIAGNOSTIC_MATURE_LEN
+    if chain.surface_audit.is_some()
+        || effective_gravy_mature_len(chain, intent, one_d_ctx) < MIN_GRAVY_DIAGNOSTIC_MATURE_LEN
     {
         return None;
     }
-    effective_eval_gravy(chain, policy.intent, one_d_ctx).filter(|g| g.is_finite() && *g >= 0.10)
+    effective_eval_gravy(chain, intent, one_d_ctx).filter(|g| g.is_finite() && *g >= 0.10)
 }
 
 fn append_chain_gravy_diagnostic(
@@ -2672,7 +2166,7 @@ fn append_chain_gravy_diagnostic(
     if intent == ConstructCompartmentIntent::Membrane {
         return;
     }
-    if let Some(eval_gravy) = is_positive_gravy_hydrophobic_active(chain, policy, one_d_ctx) {
+    if let Some(eval_gravy) = active_non_membrane_positive_gravy(chain, intent, one_d_ctx) {
         let hydro_tier = if eval_gravy >= 1.0 {
             "strongly hydrophobic / aggregation-prone"
         } else {
@@ -2716,7 +2210,6 @@ fn append_chain_gravy_diagnostic(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Info,
-                ConstructDiagnosticCategory::TopologyAndIntent,
                 None,
                 AuditIssueCode::PositiveGravyHydrophobic,
                 msg,
@@ -2732,20 +2225,17 @@ fn append_chain_gravy_diagnostic(
         return;
     }
     let hydropathy_pass = if chain.surface_audit.is_some() {
-        super::surface_and_evolution::evaluate_hydrophobic_surface_3d_outcome(
+        evaluate_hydrophobic_surface_3d_outcome(
             chain,
             policy,
             slice.biology,
             slice.structural_regime,
-        ) == super::HydrophobicSurface3dOutcome::Pass
+        ) == HydrophobicSurface3dOutcome::Pass
     } else {
         chain.tm_helices == 0
             && !slice.biology.topology.is_multi_pass_tm()
             && !slice.biology.topology.is_outer_membrane_beta_barrel()
-            && !matches!(
-                slice.structural_regime,
-                crate::chain_eval::Structural3dRegime::SeveredGlobularCore
-            )
+            && !slice.structural_regime.is_severed_globular_core()
             && effective_eval_gravy(chain, intent, one_d_ctx)
                 .is_some_and(|g| g.is_finite() && g < 0.10)
     };
@@ -2779,14 +2269,6 @@ fn append_soluble_core_crop_available_diagnostic(
     crop_decision: &CropDecision,
     out: &mut DiagnosticSink,
 ) {
-    let CropDecision::Recommended {
-        span: rec_span,
-        preserve_native_sp_in_variant,
-        ..
-    } = *crop_decision
-    else {
-        return;
-    };
     let Some(action_span) = crop_decision_variant_span(crop_decision) else {
         return;
     };
@@ -2796,15 +2278,19 @@ fn append_soluble_core_crop_available_diagnostic(
     let Some(crop) = chain.soluble_core_crop.as_ref() else {
         return;
     };
-    let (act_s, act_e) = (action_span.start_1based(), action_span.end_1based());
-    let (cs, ce) = (rec_span.start_1based(), rec_span.end_1based());
-    let retains_membrane_tm =
-        intent == ConstructCompartmentIntent::Membrane && crop.contains_transmembrane_helix();
-    let retained_cleaved_mature = (!preserve_native_sp_in_variant)
-        .then(|| retained_cleaved_mature_span(chain, act_s, act_e))
-        .flatten();
-    let (msg, rem) = if retains_membrane_tm && preserve_native_sp_in_variant {
-        (
+    let (msg, rem) = match CropVariantCopyKind::classify(
+        chain,
+        intent,
+        crop_decision,
+        action_span,
+        true,
+    ) {
+        CropVariantCopyKind::MembraneWithSp {
+            act_s,
+            act_e,
+            cs,
+            ce,
+        } => (
             format!(
                 "Recommended cloneable membrane core crop ({act_s}..={act_e}, retaining native signal peptide and transmembrane helix/helices; mature membrane core {cs}..={ce}) trims {} C-term disordered tail residue(s).",
                 crop.trimmed_c_term_residues
@@ -2812,9 +2298,8 @@ fn append_soluble_core_crop_available_diagnostic(
             format!(
                 "Crop construct to cloneable membrane core ({act_s}..={act_e}, preserving native signal peptide and transmembrane helix/helices)."
             ),
-        )
-    } else if retains_membrane_tm {
-        (
+        ),
+        CropVariantCopyKind::Membrane { act_s, act_e } => (
             format!(
                 "Recommended membrane core crop ({act_s}..={act_e}, retaining transmembrane helix/helices) trims {} N-term and {} C-term disordered tail residue(s).",
                 crop.trimmed_n_term_residues, crop.trimmed_c_term_residues
@@ -2822,9 +2307,13 @@ fn append_soluble_core_crop_available_diagnostic(
             format!(
                 "Crop construct to structured membrane core ({act_s}..={act_e}, keeping transmembrane helix/helices intact)."
             ),
-        )
-    } else if preserve_native_sp_in_variant {
-        (
+        ),
+        CropVariantCopyKind::SecretedWithSp {
+            act_s,
+            act_e,
+            cs,
+            ce,
+        } => (
             format!(
                 "Recommended cloneable core crop ({act_s}..={act_e}, retaining native signal peptide; mature core {cs}..={ce}) trims {} C-term disordered/TM overhang residue(s).",
                 crop.trimmed_c_term_residues
@@ -2832,34 +2321,35 @@ fn append_soluble_core_crop_available_diagnostic(
             format!(
                 "Crop construct to cloneable secreted core ({act_s}..={act_e}, preserving native signal peptide)."
             ),
-        )
-    } else if let Some(mat_sp) = retained_cleaved_mature {
-        (
+        ),
+        CropVariantCopyKind::CleavedTag {
+            act_s,
+            act_e,
+            mat_span,
+        } => (
             format!(
                 "Recommended cloneable soluble core crop ({act_s}..={act_e}, retaining cleavable tag; mature core {}..={}) trims {} N-term and {} C-term disordered/terminal overhang residue(s).",
-                mat_sp.start_1based(),
-                mat_sp.end_1based(),
+                mat_span.start_1based(),
+                mat_span.end_1based(),
                 crop.trimmed_n_term_residues,
                 crop.trimmed_c_term_residues
             ),
             format!(
                 "Crop construct to cloneable soluble core ({act_s}..={act_e}, preserving cleavable tag)."
             ),
-        )
-    } else {
-        (
+        ),
+        CropVariantCopyKind::Soluble { act_s, act_e } => (
             format!(
                 "Recommended soluble core crop ({act_s}..={act_e}) trims {} N-term and {} C-term disordered/terminal overhang residue(s).",
                 crop.trimmed_n_term_residues, crop.trimmed_c_term_residues
             ),
             format!("Crop construct to soluble core ({act_s}..={act_e})."),
-        )
+        ),
     };
     out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::TopologyAndIntent,
             Some(action_span),
             AuditIssueCode::SolubleCoreCropAvailable,
             msg,
@@ -2974,7 +2464,6 @@ fn emit_chain_ph74_buffer_diagnostic(
             AuditIssueDto::for_chain(
                 chain_id,
                 sev,
-                ConstructDiagnosticCategory::BufferAndIsoelectric,
                 None,
                 AuditIssueCode::IsoelectricCrashPh74,
                 format!(
@@ -3057,7 +2546,6 @@ fn append_poly_gln_amyloid_diagnostic(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::ChemicalLiability,
             Some(span),
             AuditIssueCode::PolyGlnAmyloidRisk,
             format!(
@@ -3071,90 +2559,19 @@ fn append_poly_gln_amyloid_diagnostic(
     );
 }
 
-fn cytosolic_protein_sol_skip_reason(
-    chain: &ChainViabilityDto,
-    policy: AuditPolicyContext,
-    biology: ChainBiologyClass,
-    crop_decision: &CropDecision,
-    protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
-) -> Option<String> {
-    use pvault_core::biophysics::{
-        PROTEIN_SOL_MIN_RESIDUES, ProteinSolEvalOutcome, SEG_APPLICABILITY_MIN_ENTROPY_BITS,
-    };
-
-    let intent = policy.intent;
-    let topology = biology.topology;
-    if intent != ConstructCompartmentIntent::Cytosolic {
-        return Some(format!(
-            "Expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol (Hebditch et al., 2017) solubility prediction skipped.",
-            intent.as_str()
-        ));
+fn format_protein_sol_low_complexity_skip(low_cx: LowComplexityPresentation) -> String {
+    let clause = low_cx.entropy_clause();
+    match low_cx {
+        LowComplexityPresentation::DomainlessPeriodicTandemRepeat { .. } => format!(
+            "Domainless periodic synthetic tandem-repeat composition (no resolved domains or 3D template; {clause}) is outside the E. coli soluble globular applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped."
+        ),
+        LowComplexityPresentation::LowEntropyHomopolymer { .. } => format!(
+            "Extreme low-complexity/homopolymer composition ({clause} applicability floor); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
+        ),
+        LowComplexityPresentation::CysHomopolymerBound => format!(
+            "Extreme low-complexity/homopolymer composition ({clause}); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
+        ),
     }
-    if !policy.effective_host.is_ecoli() {
-        return Some(format!(
-            "Expression host is '{}' (not E. coli); E. coli cell-free Protein-Sol (Hebditch et al., 2017; Niwa et al., 2009 eSOL) solubility prediction skipped because the model is calibrated strictly for E. coli cytoplasm.",
-            policy.effective_host.display_label()
-        ));
-    }
-    // INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7: outer-membrane β-barrels and constructs with
-    // active transmembrane helix spans are strictly outside E. coli cytosolic Protein-Sol's soluble
-    // globular applicability domain.
-    if topology.is_outer_membrane_beta_barrel() {
-        return Some(
-            "Outer-membrane β-barrel topology is outside the E. coli soluble cytoplasmic applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped."
-                .to_owned(),
-        );
-    }
-    if let Some(low_cx) = LowComplexityPresentation::from_complexity(biology.complexity) {
-        return Some(match low_cx {
-            LowComplexityPresentation::DomainlessPeriodicTandemRepeat { bits } => format!(
-                "Domainless periodic synthetic tandem-repeat composition (no resolved domains or 3D template; Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits) is outside the E. coli soluble globular applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped."
-            ),
-            LowComplexityPresentation::LowEntropyHomopolymer { bits } => format!(
-                "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits < {SEG_APPLICABILITY_MIN_ENTROPY_BITS:.2} bits applicability floor); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
-            ),
-            LowComplexityPresentation::CysHomopolymerBound => format!(
-                "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy upper bound H < {SEG_APPLICABILITY_MIN_ENTROPY_BITS:.2} bits from Cys-dominated homopolymer composition); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
-            ),
-        });
-    }
-    match protein_sol_outcome {
-        Some(ProteinSolEvalOutcome::SkippedLowComplexity {
-            shannon_entropy_bits,
-        }) => {
-            return Some(format!(
-                "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {shannon_entropy_bits:.2} bits < {SEG_APPLICABILITY_MIN_ENTROPY_BITS:.2} bits applicability floor); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
-            ));
-        }
-        Some(ProteinSolEvalOutcome::SkippedTooShort { canonical_len }) => {
-            return Some(format!(
-                "Mature polypeptide canonical length ({canonical_len} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped."
-            ));
-        }
-        None | Some(ProteinSolEvalOutcome::Scored(_)) => {}
-    }
-    if crop_decision.is_multipass_unpartitionable() || topology.is_multi_pass_tm() {
-        return Some(format!(
-            "Multi-pass integral membrane topology ({} α-helical TM spans) is outside the E. coli soluble cytoplasmic applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped.",
-            chain.tm_helices
-        ));
-    }
-    if chain.tm_helices >= 1 {
-        return Some(format!(
-            "Transmembrane topology ({} α-helical TM span(s) present on this slice) is outside the E. coli soluble cytoplasmic applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped.",
-            chain.tm_helices
-        ));
-    }
-    if chain.protein_sol_score.is_some() {
-        return None;
-    }
-    Some(format!(
-        "Mature polypeptide length ({} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped.",
-        chain
-            .cleavage_profile
-            .as_ref()
-            .map_or(0, |cp| cp.mature_len)
-    ))
 }
 
 fn append_cytosolic_protein_sol_diagnostics(
@@ -3165,76 +2582,108 @@ fn append_cytosolic_protein_sol_diagnostics(
     protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
     out: &mut DiagnosticSink,
 ) {
-    use pvault_core::biophysics::{PROTEIN_SOL_LOW_THRESHOLD, PROTEIN_SOL_POP_AVG_SCALED};
+    use pvault_core::biophysics::{
+        PROTEIN_SOL_LOW_THRESHOLD, PROTEIN_SOL_MIN_RESIDUES, PROTEIN_SOL_POP_AVG_SCALED,
+        SEG_APPLICABILITY_MIN_ENTROPY_BITS,
+    };
 
-    let cat = ConstructDiagnosticCategory::BufferAndIsoelectric;
-    if let Some(skip_msg) = cytosolic_protein_sol_skip_reason(
+    let skip_msg = match evaluate_protein_sol_audit_outcome(
         chain,
         policy,
         biology,
         crop_decision,
         protein_sol_outcome,
     ) {
-        out.emit_skipped_chain(
-            chain.chain_id,
-            AuditSkippedCode::CytosolicExpressionSolubilitySkipped,
-            skip_msg,
-        );
-        return;
-    }
-    let Some(score) = chain.protein_sol_score.filter(|s| s.is_finite()) else {
-        return;
-    };
-
-    let mature_span = chain
-        .cleavage_profile
-        .as_ref()
-        .and_then(|cp| cp.mature_span);
-    let attached_enhancer = chain
-        .cleavage_profile
-        .as_ref()
-        .and_then(pvault_core::biophysics::CleavageMatureProfileDto::attached_solubility_enhancer);
-    if score < PROTEIN_SOL_LOW_THRESHOLD {
-        let (severity, msg, rem) = if let Some(enhancer) = attached_enhancer {
-            (
-                AuditIssueSeverity::Info,
-                format!(
-                    "Low predicted E. coli cytosolic solubility for mature cargo: Protein-Sol scaled score = {score:.3} (< {PROTEIN_SOL_LOW_THRESHOLD:.2}; E. coli population average = {PROTEIN_SOL_POP_AVG_SCALED:.2}). Solubility-enhancing fusion partner ({enhancer}) is attached to mitigate inclusion-body formation during expression."
-                ),
-                format!(
-                    "Watch for post-cleavage precipitation once protease removes {enhancer}: keep the carrier attached during functional assays if possible, or screen cleavage buffers/pH/additives (150–300 mM NaCl, 5–10% glycerol, 16–18 °C) before tag removal."
-                ),
-            )
-        } else {
-            (
-                AuditIssueSeverity::Warning,
-                format!(
-                    "Low predicted E. coli cytosolic solubility: Protein-Sol scaled score = {score:.3} (< {PROTEIN_SOL_LOW_THRESHOLD:.2}; E. coli population average = {PROTEIN_SOL_POP_AVG_SCALED:.2})."
-                ),
-                "Fuse to an N-terminal solubility enhancer (His6-MBP, His6-SUMO, or His6-Trx) and express at 16–18 °C (or screen soluble orthologs)."
-                    .to_owned(),
-            )
-        };
-        out.emit_issue(
-            AuditIssueDto::for_chain(
+        ProteinSolAuditOutcome::SkippedNonCytosolicIntent(intent) => format!(
+            "Expression intent is '{}' (not Cytosolic); E. coli cell-free Protein-Sol (Hebditch et al., 2017) solubility prediction skipped.",
+            intent.as_str()
+        ),
+        ProteinSolAuditOutcome::SkippedNonEcoliHost(host) => format!(
+            "Expression host is '{}' (not E. coli); E. coli cell-free Protein-Sol (Hebditch et al., 2017; Niwa et al., 2009 eSOL) solubility prediction skipped because the model is calibrated strictly for E. coli cytoplasm.",
+            host.display_label()
+        ),
+        ProteinSolAuditOutcome::SkippedOuterMembraneBetaBarrel => {
+            "Outer-membrane β-barrel topology is outside the E. coli soluble cytoplasmic applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped."
+                .to_owned()
+        }
+        ProteinSolAuditOutcome::SkippedLowComplexity(low_cx) => {
+            format_protein_sol_low_complexity_skip(low_cx)
+        }
+        ProteinSolAuditOutcome::SkippedSegLowComplexity {
+            shannon_entropy_bits,
+        } => format!(
+            "Extreme low-complexity/homopolymer composition (Wootton–Federhen 20-AA Shannon entropy H = {shannon_entropy_bits:.2} bits < {SEG_APPLICABILITY_MIN_ENTROPY_BITS:.2} bits applicability floor); E. coli globular Protein-Sol (Hebditch et al., 2017) solubility prediction skipped."
+        ),
+        ProteinSolAuditOutcome::SkippedTooShortCanonical { canonical_len } => format!(
+            "Mature polypeptide canonical length ({canonical_len} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped."
+        ),
+        ProteinSolAuditOutcome::SkippedMultiPassTm { tm_helices } => format!(
+            "Multi-pass integral membrane topology ({tm_helices} α-helical TM spans) is outside the E. coli soluble cytoplasmic applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped."
+        ),
+        ProteinSolAuditOutcome::SkippedTmPresent { tm_helices } => format!(
+            "Transmembrane topology ({tm_helices} α-helical TM span(s) present on this slice) is outside the E. coli soluble cytoplasmic applicability domain of Protein-Sol (Hebditch et al., 2017); cytosolic solubility scoring skipped."
+        ),
+        ProteinSolAuditOutcome::SkippedTooShortMature { mature_len } => format!(
+            "Mature polypeptide length ({mature_len} aa) is below the Protein-Sol minimum ({PROTEIN_SOL_MIN_RESIDUES} aa); cytosolic expression solubility prediction skipped."
+        ),
+        ProteinSolAuditOutcome::NonFiniteAbstain => return,
+        ProteinSolAuditOutcome::Pass => {
+            // INV-AUDIT-RETIRE-PSOL-MODERATE-4: binary partition at `PROTEIN_SOL_LOW_THRESHOLD` (0.35);
+            // `0.35..0.45` falls inside 1D regression noise and passes cleanly while keeping numeric
+            // `chain.protein_sol_score` populated on the DTO.
+            out.emit_pass_chain(
                 chain.chain_id,
-                severity,
-                cat,
-                mature_span,
-                AuditIssueCode::CytosolicExpressionSolubilityLow,
-                msg,
-            )
-            .with_remediation(rem),
-        );
-    } else {
-        // INV-AUDIT-RETIRE-PSOL-MODERATE-4: binary partition at `PROTEIN_SOL_LOW_THRESHOLD` (0.35);
-        // `0.35..0.45` falls inside 1D regression noise and passes cleanly while keeping numeric
-        // `chain.protein_sol_score` populated on the DTO.
-        out.emit_pass_chain(
-            chain.chain_id,
-            AuditPassCode::CytosolicExpressionSolubilityPass,
-        );
-    }
+                AuditPassCode::CytosolicExpressionSolubilityPass,
+            );
+            return;
+        }
+        ProteinSolAuditOutcome::LowSolubility { score } => {
+            let mature_span = chain
+                .cleavage_profile
+                .as_ref()
+                .and_then(|cp| cp.mature_span);
+            let attached_enhancer = chain
+                .cleavage_profile
+                .as_ref()
+                .and_then(pvault_core::biophysics::CleavageMatureProfileDto::attached_solubility_enhancer);
+            let (severity, msg, rem) = if let Some(enhancer) = attached_enhancer {
+                (
+                    AuditIssueSeverity::Info,
+                    format!(
+                        "Low predicted E. coli cytosolic solubility for mature cargo: Protein-Sol scaled score = {score:.3} (< {PROTEIN_SOL_LOW_THRESHOLD:.2}; E. coli population average = {PROTEIN_SOL_POP_AVG_SCALED:.2}). Solubility-enhancing fusion partner ({enhancer}) is attached to mitigate inclusion-body formation during expression."
+                    ),
+                    format!(
+                        "Watch for post-cleavage precipitation once protease removes {enhancer}: keep the carrier attached during functional assays if possible, or screen cleavage buffers/pH/additives (150–300 mM NaCl, 5–10% glycerol, 16–18 °C) before tag removal."
+                    ),
+                )
+            } else {
+                (
+                    AuditIssueSeverity::Warning,
+                    format!(
+                        "Low predicted E. coli cytosolic solubility: Protein-Sol scaled score = {score:.3} (< {PROTEIN_SOL_LOW_THRESHOLD:.2}; E. coli population average = {PROTEIN_SOL_POP_AVG_SCALED:.2})."
+                    ),
+                    "Fuse to an N-terminal solubility enhancer (His6-MBP, His6-SUMO, or His6-Trx) and express at 16–18 °C (or screen soluble orthologs)."
+                        .to_owned(),
+                )
+            };
+            out.emit_issue(
+                AuditIssueDto::for_chain(
+                    chain.chain_id,
+                    severity,
+                    mature_span,
+                    AuditIssueCode::CytosolicExpressionSolubilityLow,
+                    msg,
+                )
+                .with_remediation(rem),
+            );
+            return;
+        }
+    };
+    out.emit_skipped_chain(
+        chain.chain_id,
+        AuditSkippedCode::CytosolicExpressionSolubilitySkipped,
+        skip_msg,
+    );
 }
 
 pub(super) const ORGANELLE_NO_EXP_3D_SKIP_REASON: &str = "Mature-PDB N-terminal overhang check skipped: no experimental PDB 3D reference (>=80% id, >=40 aa).";
@@ -3248,10 +2697,9 @@ pub(super) const ORGANELLE_NO_EXP_3D_SKIP_REASON: &str = "Mature-PDB N-terminal 
 pub(super) fn append_chain_organelle_targeting_diagnostic(
     chain: &ChainViabilityDto,
     audit: &OrganelleTargetingAudit,
-    opt_out_collapse_mask: super::ComplexOptOutCollapseMask,
+    opt_out_collapse_mask: ComplexOptOutCollapseMask,
     out: &mut DiagnosticSink,
 ) {
-    let cat = ConstructDiagnosticCategory::TopologyAndIntent;
     match &audit.pdb_n_overhang {
         ExperimentalNTermOverhangOutcome::NotApplicable
         | ExperimentalNTermOverhangOutcome::NoneDetected => {}
@@ -3297,7 +2745,6 @@ pub(super) fn append_chain_organelle_targeting_diagnostic(
                 AuditIssueDto::for_chain(
                     chain.chain_id,
                     severity,
-                    cat,
                     Some(*overhang_span),
                     AuditIssueCode::OrganelleTargetingSignalDetected,
                     msg,
@@ -3321,7 +2768,6 @@ pub(super) fn append_chain_organelle_targeting_diagnostic(
             AuditIssueDto::for_chain(
                 chain.chain_id,
                 AuditIssueSeverity::Warning,
-                cat,
                 Some(hit.motif_span),
                 AuditIssueCode::OrganelleTargetingSignalDetected,
                 msg,
@@ -3329,6 +2775,23 @@ pub(super) fn append_chain_organelle_targeting_diagnostic(
             .with_remediation(rem),
         );
     }
+}
+
+fn select_strongest_nglyc_evidence(
+    sites: &[&ClassifiedNglycSite],
+    fallback: &ClassifiedNglycSite,
+) -> pvault_core::biophysics::CalibratedDiagnosticEvidence {
+    let best = sites
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            a.posterior
+                .p_glycosylated
+                .total_cmp(&b.posterior.p_glycosylated)
+                .then_with(|| b.span.start_1based().cmp(&a.span.start_1based()))
+        })
+        .unwrap_or(fallback);
+    pvault_core::biophysics::project_nglyc_diagnostic_evidence(&best.posterior)
 }
 
 fn append_fc_n297_only_nglyc_diagnostic(
@@ -3341,22 +2804,11 @@ fn append_fc_n297_only_nglyc_diagnostic(
         return;
     };
     let first_span = first_fc.span;
-    let best_site = fc_sites
-        .iter()
-        .copied()
-        .max_by(|a, b| {
-            a.posterior
-                .p_glycosylated
-                .total_cmp(&b.posterior.p_glycosylated)
-                .then_with(|| b.span.start_1based().cmp(&a.span.start_1based()))
-        })
-        .unwrap_or(first_fc);
-    let nglyc_ev = pvault_core::biophysics::project_nglyc_diagnostic_evidence(&best_site.posterior);
+    let nglyc_ev = select_strongest_nglyc_evidence(fc_sites, first_fc);
     out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::ChemicalLiability,
             Some(first_span),
             AuditIssueCode::SecretedNGlycosylation,
             format!(
@@ -3483,23 +2935,11 @@ fn append_standard_or_fab_nglyc_diagnostic(
     } else {
         active_sites.as_slice()
     };
-    let best_nglyc_site = best_pool
-        .iter()
-        .copied()
-        .max_by(|a, b| {
-            a.posterior
-                .p_glycosylated
-                .total_cmp(&b.posterior.p_glycosylated)
-                .then_with(|| b.span.start_1based().cmp(&a.span.start_1based()))
-        })
-        .unwrap_or(first_site);
-    let nglyc_ev =
-        pvault_core::biophysics::project_nglyc_diagnostic_evidence(&best_nglyc_site.posterior);
+    let nglyc_ev = select_strongest_nglyc_evidence(best_pool, first_site);
     out.emit_issue(
         AuditIssueDto::for_chain(
             chain.chain_id,
             severity,
-            ConstructDiagnosticCategory::ChemicalLiability,
             Some(first_span),
             AuditIssueCode::SecretedNGlycosylation,
             message,
@@ -3517,8 +2957,6 @@ fn append_active_nglyc_outcome(
     remediation: &str,
     out: &mut DiagnosticSink,
 ) {
-    use pvault_core::biophysics::BayesianDecisionTier;
-
     let intent_label = match intent {
         ConstructCompartmentIntent::Secreted => "Secreted",
         ConstructCompartmentIntent::Membrane => "Membrane",
@@ -3597,18 +3035,6 @@ fn secreted_nglyc_remediation(
     }
 }
 
-fn push_secreted_nglyc_skipped(
-    chain: &ChainViabilityDto,
-    message: String,
-    out: &mut DiagnosticSink,
-) {
-    out.emit_skipped_chain(
-        chain.chain_id,
-        AuditSkippedCode::SecretedNglycSkipped,
-        message,
-    );
-}
-
 fn format_ecoli_secreted_nglyc_skip_message(
     policy: AuditPolicyContext,
     biology: ChainBiologyClass,
@@ -3646,22 +3072,22 @@ pub(crate) fn append_secreted_nglyc_diagnostics(
         ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
     );
     if !policy.effective_host.has_eukaryotic_er_ost() && is_secreted_or_membrane {
-        push_secreted_nglyc_skipped(
-            chain,
+        out.emit_skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::SecretedNglycSkipped,
             format_ecoli_secreted_nglyc_skip_message(policy, biology, nglyc_sites),
-            out,
         );
         return;
     }
 
     if topology.is_outer_membrane_beta_barrel() && is_secreted_or_membrane {
-        push_secreted_nglyc_skipped(
-            chain,
+        out.emit_skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::SecretedNglycSkipped,
             format!(
                 "Outer-membrane bacterial β-barrel topology detected (Wimley 2003; PF01389/CL0193/outer_membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped ({} N-X-[S/T] motif(s) inactive in Gram-negative outer membranes).",
                 nglyc_sites.len()
             ),
-            out,
         );
         return;
     }
@@ -3675,13 +3101,13 @@ pub(crate) fn append_secreted_nglyc_diagnostics(
                 && chain.tm_helices > 0
                 && raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate
             {
-                push_secreted_nglyc_skipped(
-                    chain,
+                out.emit_skipped_chain(
+                    chain.chain_id,
+                    AuditSkippedCode::SecretedNglycSkipped,
                     format!(
                         "Transmembrane N-linked glycosylation orientation is indeterminate under Secreted intent (equal K+R positive-inside counts without signal peptide); abstaining from lumenal vs. cytosolic sequon assignment ({} TM-cleared N-X-[S/T] motif(s)).",
                         nglyc_sites.len()
                     ),
-                    out,
                 );
             } else {
                 append_active_nglyc_outcome(
@@ -3699,13 +3125,13 @@ pub(crate) fn append_secreted_nglyc_diagnostics(
                 || (!has_confident_lumenal_site
                     && raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate)
             {
-                push_secreted_nglyc_skipped(
-                    chain,
+                out.emit_skipped_chain(
+                    chain.chain_id,
+                    AuditSkippedCode::SecretedNglycSkipped,
                     format!(
                         "Membrane N-linked glycosylation orientation is indeterminate (equal K+R positive-inside counts or 0 TM helices without signal peptide); abstaining from lumenal vs. cytosolic sequon assignment ({} TM-cleared N-X-[S/T] motif(s)).",
                         nglyc_sites.len()
                     ),
-                    out,
                 );
             } else {
                 append_active_nglyc_outcome(
@@ -3719,14 +3145,14 @@ pub(crate) fn append_secreted_nglyc_diagnostics(
             }
         }
         ConstructCompartmentIntent::Cytosolic => {
-            push_secreted_nglyc_skipped(
-                chain,
+            out.emit_skipped_chain(
+                chain.chain_id,
+                AuditSkippedCode::SecretedNglycSkipped,
                 format!(
                     "Expression intent is '{}' (not Secreted/Membrane); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped ({} N-X-[S/T] motif(s) inactive).",
                     intent.as_str(),
                     nglyc_sites.len()
                 ),
-                out,
             );
         }
     }
@@ -3735,6 +3161,7 @@ pub(crate) fn append_secreted_nglyc_diagnostics(
 #[cfg(test)]
 mod wave2_presentation_and_origin_tests {
     use super::*;
+    use crate::chain_eval::COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL;
 
     #[test]
     fn low_complexity_presentation_partitions_disjointly_at_500_milli_bits() {

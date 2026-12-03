@@ -5,7 +5,6 @@ use super::codes::AuditIssueCode;
 use super::sink::DiagnosticSink;
 use crate::dna::ConstructDnaReportDto;
 use crate::dto::{AuditIssueDto, AuditIssueSeverity, ChainViabilityDto};
-use pvault_core::biophysics::ConstructDiagnosticCategory;
 use pvault_core::dna::{DnaEditReason, DnaQcMetricsDto};
 use pvault_core::types::ConstructSpan1;
 
@@ -78,7 +77,6 @@ pub(crate) fn emit_dna_synthesis_hazard_diagnostics(
         let mut issue = AuditIssueDto::for_chain(
             ch.chain_id,
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::InputValidation,
             span,
             AuditIssueCode::DnaSynthesisHazardUnresolved,
             format!(

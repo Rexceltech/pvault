@@ -19,8 +19,12 @@ pub(crate) use self::spine::{
 };
 
 pub(crate) use self::biology::{
-    ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass, IgBiologyClass,
-    ResolvedSignalPeptide, SequenceComplexityClass, TaxonomicKingdom, TractHazards,
+    ChainBiologyClass, ChainCopyStoichiometry, ChainTopologyClass,
+    EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS, EukaryoticInProkaryoticReason, HostBiologySpContext,
+    HostCompatibilityEmitSpans, HostCompatibilityEvalInput, HostCompatibilityOutcome,
+    IgBiologyClass, LowComplexityPresentation, PreservedLeadingSp, ResolvedSignalPeptide,
+    SequenceComplexityClass, TaxonomicKingdom, count_confident_mature_nglyc,
+    is_cytosolic_n_degron_skipped,
 };
 pub(crate) use self::clade_violations::cmp_violation_priority;
 #[cfg(test)]
@@ -75,13 +79,17 @@ pub(crate) use self::outcomes::{
     ResolvedClusterAnchorSpec,
 };
 pub(crate) use self::outcomes::{
-    ChainBayesianEvidence, CladeEvalOutcome, CropDecision, DeepCladeEvidence, DomainCompleteness,
-    FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage, LinkerEvalOutcome,
-    MonomericSecretedCysGuardReason, ProssDeepCladeEvidence, ProtectedMonomericSecretedCys,
-    RescueReportMeta, RescueTrackOutcome, ResolvedClusterAnchor, ShallowCladeReason,
-    SolubleCropAbstentionReason, Structural3dRegime, SurfaceCysEval, SurfaceCysEvalContext,
-    SurfaceEvalBounds, UnmodeledSecretedCysGuard, is_cppcp_or_igg_hinge_cys,
-    is_in_ig_constant_or_tail,
+    AuditSuiteRequest, ChainBayesianEvidence, CladeEvalOutcome, ComplexOptOutCollapseMask,
+    CropDecision, DeepCladeEvidence, DisulfideCytosolicActionPolicy, DomainCompleteness,
+    FitnessEvalOutcome, FitnessVerdict, HydrophobicSurface3dOutcome, InterchainDisulfideCoverage,
+    LinkerEvalOutcome, MonomericSecretedCysGuardReason, OneDDiagnosticsContext,
+    ProssDeepCladeEvidence, ProtectedMonomericSecretedCys, ProteinSolAuditOutcome,
+    RescueReportMeta, RescueTrackOutcome, ResolvedClusterAnchor, ShallowCladeReason, SliceKind,
+    SolubleCropAbstentionReason, SpCleavedCysAdjustment, Structural3dRegime, SurfaceCysEval,
+    SurfaceCysEvalContext, SurfaceEvalBounds, TradeoffStabilitySignal, UnmodeledSecretedCysGuard,
+    VaultDepthClass, evaluate_hydrophobic_surface_3d_outcome, evaluate_protein_sol_audit_outcome,
+    is_cppcp_or_igg_hinge_cys, is_in_ig_constant_or_tail,
+    requires_interchain_disulfide_verification,
 };
 pub(crate) use self::spine::AssemblyInterfaceMaskInput;
 #[cfg(test)]
@@ -98,8 +106,8 @@ use self::domain_cover::ChainDomainArchitecture;
 use self::domain_cover::select_non_overlapping_domain_cover;
 use self::frames::{CargoToExpressedFrame, ExpressedSpContext};
 use self::motifs::{MotifMergePdomInputs, partition_and_merge_chain_motifs};
+use super::diagnostics::ChainTwoSliceDiagnostics;
 use super::diagnostics::input_and_suite::{BatchDmsDiagOutcome, DmsWindowUnalignedOrigin};
-use super::diagnostics::{ChainTwoSliceDiagnostics, ComplexOptOutCollapseMask};
 use super::dto::{
     ChainViabilityDto, CofactorAnnotationDto, ConstructAuditQuery, ConstructDomainSpanDto,
     ConstructTemplateMutationDto,
@@ -308,6 +316,7 @@ pub(crate) struct SingleChainAuditInput<'a> {
     pub(super) chain_kind: EvaluatedChainKind,
     pub(super) stoichiometry: ComplexStoichiometryKind,
     pub(super) opt_out_collapse_mask: ComplexOptOutCollapseMask,
+    pub(super) vault_depth: VaultDepthClass,
     /// Full expressed construct sequence (`1..=L_exp`).
     pub(super) expressed_chain: &'a ParsedFastaChain,
     /// Cargo-frame evaluation chain (`1..=L_cargo`; identical to `expressed_chain` when
@@ -340,55 +349,18 @@ pub(crate) fn build_short_circuit_chain_dto(
     chain: &ParsedFastaChain,
     reason: ShortCircuitReason,
 ) -> ChainViabilityDto {
-    ChainViabilityDto {
-        chain_id: u32::try_from(idx + 1).unwrap_or(1),
-        identical_to_chain_id: None,
-        header: chain.header.clone(),
-        seq_len: chain.residues.len(),
-        matched_accession: None,
-        matched_seq_id: None,
-        cluster_id: None,
-        family_name: None,
-        neff: None,
-        homolog_count: 0,
-        has_signal_peptide: false,
-        signal_peptide_cleavage_pos: None,
-        tm_helices: 0,
-        coiled_coils: 0,
-        longest_idr: 0,
-        max_hydro_19: None,
-        gravy: None,
-        cys_count: 0,
-        aliphatic_index: None,
-        net_charge_ph74: None,
-        protein_sol_score: None,
-        primary_template: None,
-        status: match reason {
-            ShortCircuitReason::TooShortPeptide => ConstructPreFlightStatus::Warning,
-            ShortCircuitReason::NucleotideLikeSequence
-            | ShortCircuitReason::AmbiguousResidueSequence => ConstructPreFlightStatus::Error,
-        },
-        liability_motifs: Vec::new(),
-        compartment_hints: Vec::new(),
-        cofactors: Vec::new(),
-        cleavage_profile: None,
-        exact_mass: None,
-        buffer_audit: None,
-        cropped_buffer_audit: None,
-        boundary_cap_audit: None,
-        soluble_core_crop: None,
-        domains: Vec::new(),
-        template_mutations: Vec::new(),
-        putative_nglyc_positions: Vec::new(),
-        inter_domain_linkers: Vec::new(),
-        recommended_variants: Vec::new(),
-        violations: Vec::new(),
-        construct_fitness: None,
-        surface_audit: None,
-        construct_rescue: None,
-        epistasis_gating_mode: None,
-        epistasis: None,
-    }
+    let status = match reason {
+        ShortCircuitReason::TooShortPeptide => ConstructPreFlightStatus::Warning,
+        ShortCircuitReason::NucleotideLikeSequence
+        | ShortCircuitReason::AmbiguousResidueSequence => ConstructPreFlightStatus::Error,
+    };
+    ChainViabilityDto::new_stub(
+        u32::try_from(idx + 1).unwrap_or(1),
+        None,
+        chain.header.clone(),
+        chain.residues.len(),
+        status,
+    )
 }
 
 pub(super) struct ChainViabilityBuildParts<'a> {
@@ -3163,7 +3135,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 },
                 resolved_3d_mask,
                 single_track_fold_authority: fold_authority,
-                suite: super::diagnostics::AuditSuiteRequest::from_flags(
+                suite: AuditSuiteRequest::from_flags(
                     query.batch_construct_seqs.is_some(),
                     query.dms_span.is_some(),
                 ),
@@ -3195,25 +3167,15 @@ pub(crate) struct BatchAndDmsEvalOutcome {
     pub(crate) diag_outcomes: Vec<BatchDmsDiagOutcome>,
 }
 
-fn is_deep_vault_name(vault_name: Option<&str>) -> bool {
-    vault_name.is_some_and(|v| {
-        let lower = v.trim().to_ascii_lowercase();
-        lower.contains("uniref")
-            || lower.contains("env")
-            || lower.contains("mgnify")
-            || lower.contains("bfd")
-    })
-}
-
 fn format_deeper_vault_retry_hint(
     vault_name: Option<&str>,
-    is_uniref_or_metagenomic: bool,
+    vault_depth: VaultDepthClass,
 ) -> String {
     let vault = vault_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("active vault");
-    if is_uniref_or_metagenomic || is_deep_vault_name(vault_name) {
+    if vault_depth.is_deep() {
         format!(
             "No deeper homologs exist in '{vault}'; supply an explicit multi-sequence cluster_id if an evolutionary family is known."
         )
@@ -3280,7 +3242,7 @@ fn build_batch_dms_skipped_outcomes(
     primary_chain: Option<&ChainViabilityDto>,
     query: &ConstructAuditQuery<'_>,
     sampled_rows: u16,
-    is_uniref_or_metagenomic: bool,
+    vault_depth: VaultDepthClass,
 ) -> Vec<BatchDmsDiagOutcome> {
     let vault = query
         .vault_name
@@ -3303,7 +3265,7 @@ fn build_batch_dms_skipped_outcomes(
             "no homologous multi-sequence cluster matched in vault '{vault}' (orphan/de novo sequence)"
         )
     };
-    let remediation = format_deeper_vault_retry_hint(query.vault_name, is_uniref_or_metagenomic);
+    let remediation = format_deeper_vault_retry_hint(query.vault_name, vault_depth);
     let chain_id = primary_chain.map(|ch| ch.chain_id);
     let mut outcomes = Vec::new();
     if query.batch_construct_seqs.is_some_and(|s| !s.is_empty()) {
@@ -3357,7 +3319,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         hoisted: Option<&HoistedClusterEpistasisTable>,
         primary_chain: Option<&ChainViabilityDto>,
         query: &ConstructAuditQuery<'_>,
-        is_uniref_or_metagenomic: bool,
+        vault_depth: VaultDepthClass,
         mpnn_models: Option<&pvault_query::service::MpnnModelSet>,
         mpnn_handoff: Option<&mut mpnn::PrimaryChainMpnnHandoff>,
     ) -> anyhow::Result<BatchAndDmsEvalOutcome> {
@@ -3367,7 +3329,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             hoisted,
             primary_chain,
             query,
-            is_uniref_or_metagenomic,
+            vault_depth,
             BatchDmsMpnnInput {
                 models: mpnn_models,
                 handoff: mpnn_handoff,
@@ -3381,7 +3343,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         hoisted: Option<&HoistedClusterEpistasisTable>,
         primary_chain: Option<&ChainViabilityDto>,
         query: &ConstructAuditQuery<'_>,
-        is_uniref_or_metagenomic: bool,
+        vault_depth: VaultDepthClass,
         mut mpnn: BatchDmsMpnnInput<'_>,
     ) -> anyhow::Result<BatchAndDmsEvalOutcome> {
         if query.batch_construct_seqs.is_none() && query.dms_span.is_none() {
@@ -3424,7 +3386,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     primary_chain,
                     query,
                     sampled_rows,
-                    is_uniref_or_metagenomic,
+                    vault_depth,
                 ),
             });
         };
@@ -4091,10 +4053,7 @@ pub(crate) fn derive_parent_folded_core_cargo_span(
     if cargo_len < pvault_core::biophysics::MIN_MATURE_CORE_LEN {
         return None;
     }
-    let eval_offset0 = prepared.builtin_fusion.map_or(0usize, |hit| {
-        usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))
-    });
-    let batch_ref_offset0 = eval_offset0.saturating_add(usize::from(prepared.cargo_offset_in_eval));
+    let batch_ref_offset0 = prepared.cargo_offset_in_expressed();
 
     let crop_opt = primary_chain.soluble_core_crop.as_ref();
     let rebased_crop_span = crop_opt

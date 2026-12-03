@@ -1,26 +1,27 @@
 //! Chain Buffer Audits, 3D Surface/Rescue Finalization, and Cropped-Core Diagnostic Views.
 
 use super::ChainViabilityBuildParts;
-use super::biology::{ChainBiologyClass, TractHazards};
+use super::biology::{
+    ChainBiologyClass, PreservedLeadingSp, TractHazards, is_cytosolic_n_degron_skipped,
+};
 use super::frames::{ExpressedPolypeptide, MatureCargoView};
 use super::motifs::{
     ClassifiedNglycSite, StructuredLiabilityMotif, is_position_lumenal_extracellular,
 };
 use super::outcomes::{
-    LinkerEvalOutcome, SurfaceCysEval, UnmodeledSecretedCysGuard, materialize_construct_rescue_dto,
+    AuditSuiteRequest, LinkerEvalOutcome, OneDDiagnosticsContext, SliceKind,
+    SpCleavedCysAdjustment, SurfaceCysEval, UnmodeledSecretedCysGuard,
+    materialize_construct_rescue_dto,
 };
 use crate::ChainEvaluatedSummary;
+use crate::crop_3d::resolve_active_bio_window;
 use crate::diagnostics::{
-    AuditedSlice, ChainTwoSliceDiagnostics, DiagnosticSink, OneDDiagnosticsContext, SliceKind,
-    SpCleavedCysAdjustment, emit_slice_diagnostics, is_cytosolic_n_degron_skipped,
-    resolve_active_idr_window,
+    AuditedSlice, ChainTwoSliceDiagnostics, DiagnosticSink, emit_slice_diagnostics,
 };
 use crate::dto::{ChainSurfaceAuditDto, ChainViabilityDto};
 use crate::multimer::count_oxidizing_3d_disulfides;
 use crate::structural_model::ChainStructuralModel;
-use crate::variants::{
-    VariantProtectedCys, VariantSynthesisContext, synthesize_variant_panel_with_protected_cys,
-};
+use crate::variants::{VariantProtectedCys, VariantSynthesisContext, synthesize_variant_panel};
 use pvault_3d::PerResidue3dQuality;
 use pvault_3d::dssp::DsspAssignment;
 use pvault_3d::math::dist_sq;
@@ -2349,7 +2350,7 @@ fn resolve_raw_crop_and_variants(
     let stage2 = &parts.stage2;
     let stage3 = &parts.stage3;
     let model = &stage3.structural_model;
-    let raw_active_bio_window = resolve_active_idr_window(chain_dto, SliceKind::FullConstruct);
+    let raw_active_bio_window = resolve_active_bio_window(chain_dto, SliceKind::FullConstruct);
     let raw_crop = chain_dto.soluble_core_crop.as_ref()?;
     let crop_decision = crate::crop_3d::resolve_intent_crop_decision(
         raw_crop,
@@ -2377,38 +2378,35 @@ fn resolve_raw_crop_and_variants(
             .then_some(cp.mature_span)
             .flatten()
     });
-    let recommended_variants = synthesize_variant_panel_with_protected_cys(
-        &VariantSynthesisContext {
-            header: &chain_dto.header,
-            raw_residues: expressed_poly.residues(),
-            raw_termini: expressed_poly.termini(),
-            intent: query.intent,
-            soluble_core_crop: raw_crop,
-            crop_decision: &crop_decision,
-            surface_audit: chain_dto.surface_audit.as_ref(),
-            construct_rescue: chain_dto.construct_rescue.as_ref(),
-            clade_profile: stage2.anchor.clade_profile(),
-            aligned_query_cols: stage2.anchor.aligned_query_cols(),
-            quaternary_interface_mask: iface_mask_ref,
-            cofactor_pocket_mask: pocket_mask_ref,
-            include_mutagenic_rescue: crate::rescue::RescueEligibility::resolve(
-                query.include_rescue,
-                query.intent,
-                parts.biology.topology,
-                raw_crop,
-            )
-            .is_eligible(),
-            raw_non_titratable_cys_masked: model.raw_non_titratable_cys_masked,
-            cropped_non_titratable_cys_masked: model.cropped_non_titratable_cys_masked,
-            authoritative_baseline_verdict,
-            cleaved_mature_span,
-        },
-        VariantProtectedCys {
+    let recommended_variants = synthesize_variant_panel(&VariantSynthesisContext {
+        raw_residues: expressed_poly.residues(),
+        raw_termini: expressed_poly.termini(),
+        intent: query.intent,
+        soluble_core_crop: raw_crop,
+        crop_decision: &crop_decision,
+        surface_audit: chain_dto.surface_audit.as_ref(),
+        construct_rescue: chain_dto.construct_rescue.as_ref(),
+        clade_profile: stage2.anchor.clade_profile(),
+        aligned_query_cols: stage2.anchor.aligned_query_cols(),
+        quaternary_interface_mask: iface_mask_ref,
+        cofactor_pocket_mask: pocket_mask_ref,
+        include_mutagenic_rescue: crate::rescue::RescueEligibility::resolve(
+            query.include_rescue,
+            query.intent,
+            parts.biology.topology,
+            raw_crop,
+        )
+        .is_eligible(),
+        raw_non_titratable_cys_masked: model.raw_non_titratable_cys_masked,
+        cropped_non_titratable_cys_masked: model.cropped_non_titratable_cys_masked,
+        authoritative_baseline_verdict,
+        cleaved_mature_span,
+        protected_cys: VariantProtectedCys {
             ig_class: parts.biology.ig_class,
             putative_lowres_conserved_disulfides: &model.putative_lowres_conserved_disulfides,
             monomeric_secreted_protected_cys,
         },
-    );
+    });
     Some(RawCropAndVariants {
         crop_decision,
         is_unpartitionable_multipass,
@@ -2451,33 +2449,9 @@ fn slice_would_emit_odd_secreted_cys(
     }
     match surface_cys_eval {
         SurfaceCysEval::Skipped => post_sp_cys_count % 2 == 1,
-        SurfaceCysEval::Audited {
-            actionable_exposed_free_cys,
-            actionable_exposed_free_cys_total_count,
-            suppressed_exposed_free_cys_count,
-            putative_disulfide_suppressed_exposed_count,
-            disulfide_pairs_total_count,
-            interchain_disulfide_cys_count,
-            metal_coordinated_cys_count,
-            buried_free_cys_count,
-            ..
-        } => {
-            let bonded_3d_cys = usize::from(*disulfide_pairs_total_count)
-                .saturating_mul(2)
-                .saturating_add(usize::from(*interchain_disulfide_cys_count))
-                .saturating_add(usize::from(*metal_coordinated_cys_count));
-            let exposed_free_total = usize::from(*actionable_exposed_free_cys_total_count)
-                .max(actionable_exposed_free_cys.len())
-                .saturating_add(usize::from(*suppressed_exposed_free_cys_count))
-                .saturating_add(usize::from(*putative_disulfide_suppressed_exposed_count));
-            let accounted_3d_cys = bonded_3d_cys
-                .saturating_add(exposed_free_total)
-                .saturating_add(usize::from(*buried_free_cys_count));
-            let post_sp_total = usize::from(post_sp_cys_count);
-            let unmodeled_cys = post_sp_total.saturating_sub(accounted_3d_cys);
-            let unpaired_or_unmodeled_cys = post_sp_total.saturating_sub(bonded_3d_cys);
-            unmodeled_cys > 0 && unmodeled_cys % 2 == 1 && unpaired_or_unmodeled_cys % 2 == 1
-        }
+        SurfaceCysEval::Audited { .. } => surface_cys_eval
+            .evaluate_unmodeled_odd_cys_parity(intent, post_sp_cys_count)
+            .is_some(),
     }
 }
 
@@ -2895,7 +2869,7 @@ struct SliceEmissionSpec<'a> {
     chain: &'a ChainViabilityDto,
     slice_kind: SliceKind,
     biology: ChainBiologyClass,
-    preserved_leading_sp: Option<crate::diagnostics::PreservedLeadingSp>,
+    preserved_leading_sp: Option<PreservedLeadingSp>,
     mature_view: Option<MatureCargoView<'a>>,
     post_sp_cys_count: u16,
     sp_cys_adjustment: &'a SpCleavedCysAdjustment,
@@ -2931,13 +2905,13 @@ fn emit_slice_for_parts(
     emit_slice_diagnostics(&AuditedSlice {
         chain: spec.chain,
         slice_kind: spec.slice_kind,
-        vault_name: query.vault_name,
+        vault_depth: parts.input.vault_depth,
         chain_kind: parts.input.chain_kind,
         policy: query.policy(),
         stoichiometry: parts.input.stoichiometry,
         opt_out_collapse_mask: parts.input.opt_out_collapse_mask,
         sp_cys_adjustment: spec.sp_cys_adjustment,
-        suite: crate::diagnostics::AuditSuiteRequest::from_flags(
+        suite: AuditSuiteRequest::from_flags(
             query.batch_construct_seqs.is_some(),
             query.dms_span.is_some(),
         ),
@@ -3103,7 +3077,7 @@ fn resolve_cropped_crop_decision(
     policy: crate::dto::AuditPolicyContext,
     slice_kind: SliceKind,
 ) -> crate::CropDecision {
-    let active_idr_window = resolve_active_idr_window(cropped_view, slice_kind);
+    let active_idr_window = resolve_active_bio_window(cropped_view, slice_kind);
     cropped_view
         .soluble_core_crop
         .as_ref()
@@ -3322,7 +3296,7 @@ fn resolve_preserved_leading_sp(
     raw_has_native_leading_sp: bool,
     signal_peptide: super::biology::ResolvedSignalPeptide,
     chain_dto: &ChainViabilityDto,
-) -> Option<crate::diagnostics::PreservedLeadingSp> {
+) -> Option<PreservedLeadingSp> {
     if !raw_has_native_leading_sp
         || !matches!(
             crop_decision,
@@ -3340,7 +3314,7 @@ fn resolve_preserved_leading_sp(
         .cleavage_profile
         .as_ref()
         .and_then(|cp| cp.canonical_leader);
-    Some(crate::diagnostics::PreservedLeadingSp {
+    Some(PreservedLeadingSp {
         span,
         canonical_leader,
     })

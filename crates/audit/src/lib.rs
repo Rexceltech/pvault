@@ -37,41 +37,48 @@ mod proptest_metamorphic;
 #[cfg(test)]
 mod tests;
 
-pub use chain_eval::outcomes::{
-    CropDecision, CropReason, DisulfideClass, DisulfideRedoxContext, TagCassetteOutcome,
-    classify_disulfide_pair, classify_disulfide_pair_with_context,
-};
 pub use coherence::{CoherenceViolation, CoherenceViolationKind, check_report_coherence};
 pub use diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 pub use dna::{ChainDnaReportDto, ConstructDnaReportDto};
 pub use domak_3d::{Domak3dInput, segment_domains_domak_3d};
 pub use dto::{
-    AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext,
-    AuditTargetKind, ChainPassedChecksDto, ChainResolvedCodesDto, ChainSurfaceAuditDto,
-    ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance, ComplexViabilityReportDto,
-    ConstructAuditDefaults, ConstructAuditQuery, ConstructAuditReportDto,
-    ConstructColumnViolationDto, ConstructDefectKind, ConstructDomainSource,
-    ConstructDomainSpanDto, ConstructNoveltyStatus, ConstructTemplateMutationDto,
-    DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, DnaEmitMode, DomainAttributionDto,
-    EpistasisResolutionInput, PdbSubunitMappingDto, PostCropDeltaDto, ProjectedDomainTemplateDto,
-    SharedPdbAssemblyDto, SkippedCheckDto, SynthesizedConstructVariantDto, SynthesizedVariantKind,
-    VariantMutationDto, VaultLabel, opt_structure_source_wire,
+    AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditTargetKind,
+    ChainPassedChecksDto, ChainResolvedCodesDto, ChainSurfaceAuditDto, ChainViabilityDto,
+    CofactorAnnotationDto, CofactorProvenance, ComplexViabilityReportDto, ConstructAuditDefaults,
+    ConstructAuditQuery, ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
+    ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
+    ConstructTemplateMutationDto, DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, DnaEmitMode,
+    DomainAttributionDto, EpistasisResolutionInput, PdbSubunitMappingDto, PostCropDeltaDto,
+    ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
+    SynthesizedConstructVariantDto, SynthesizedVariantKind, VariantMutationDto, VaultLabel,
+    opt_structure_source_wire,
 };
 pub use fasta_input::{
-    ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, MAX_DNA_INPUT_BP_PER_CHAIN,
-    MAX_DNA_INPUT_TOTAL_BP, TolerantParsedChains, is_accession_like_sequence_token,
-    parse_audit_chains_tolerant, parse_audit_chains_tolerant_with_dna,
+    ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,
+    parse_audit_chains_tolerant_with_dna,
 };
-pub use multimer::is_o2_labile_fes_hint;
 pub use pvault_core::types::CofactorClass;
-pub use rescue::{ClusterRescueEvalSpec, ProssRescueAbstention};
 pub use search_seed::ClusterPin;
 pub use stage0::{is_stage0_invalid_batch_entry, validate_audit_request_stage0};
-pub use surface_and_rescue::{Cluster3dConstructEvalRequest, PreparedCluster3dConstructAudit};
-pub use variants::{
-    VariantSynthesisContext, synthesize_variant_panel_from_components,
-    synthesize_variant_panel_with_context,
+
+pub(crate) use chain_eval::outcomes::CropDecision;
+pub(crate) use fasta_input::MAX_AUDIT_RESIDUES;
+
+#[cfg(test)]
+pub(crate) use chain_eval::holo_propagate::is_o2_labile_fes_hint;
+#[cfg(test)]
+pub(crate) use chain_eval::outcomes::{
+    DisulfideClass, DisulfideRedoxContext, TagCassetteOutcome, classify_disulfide_pair,
+    classify_disulfide_pair_with_context,
 };
+#[cfg(test)]
+pub(crate) use dto::AuditPolicyContext;
+#[cfg(test)]
+pub(crate) use rescue::ProssRescueAbstention;
+#[cfg(test)]
+pub(crate) use surface_and_rescue::Cluster3dConstructEvalRequest;
+#[cfg(test)]
+pub(crate) use variants::{VariantSynthesisContext, synthesize_variant_panel};
 
 #[cfg(test)]
 pub(crate) use search_seed::{
@@ -89,18 +96,17 @@ use chain_eval::frames::{
     is_low_complexity_sequence, peel_builtin_n_fusion_hit,
 };
 use chain_eval::{
-    AssemblyInterfaceMaskInput, BatchDmsResidues, ComplexStoichiometryKind, SingleChainAuditInput,
+    AssemblyInterfaceMaskInput, BatchDmsResidues, ComplexOptOutCollapseMask,
+    ComplexStoichiometryKind, SingleChainAuditInput, VaultDepthClass,
     build_short_circuit_chain_dto,
 };
 use diagnostics::input_and_suite::{
-    InputValidationFinding, emit_batch_dms_diag_outcomes,
-    emit_batch_heterogeneous_families_warning, emit_batch_validation_findings,
-    emit_input_validation_findings,
+    emit_batch_dms_diag_outcomes, emit_batch_heterogeneous_families_warning,
+    emit_batch_validation_findings, emit_prematerialized_input_issues,
 };
 use diagnostics::{
-    CheckEmission, ComplexOptOutCollapseMask, DiagnosticSink,
-    dedup_all_reconciled_post_crop_diagnostics, emit_complex_opt_out_skipped_diagnostics,
-    partition_check_emissions,
+    CheckEmission, DiagnosticSink, dedup_all_reconciled_post_crop_diagnostics,
+    emit_complex_opt_out_skipped_diagnostics, partition_check_emissions,
 };
 use dto::{ResolvedParentChain, ResolvedParentSource};
 use fasta_input::{ChainIngressClass, MIN_PROTEIN_AUDIT_PEPTIDE_LEN, finalize_normalized_report};
@@ -117,19 +123,18 @@ use pvault_core::types::ConstructSpan1;
 use pvault_core::types::{ClusterId, Residue, SeqId};
 use pvault_query::StructureVaultSearchExt;
 use pvault_query::colabfold::{
-    ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, MultimerChainTaxInput,
-    MultimerPairingSummary, MultimerPairingWithTaxa, ParalogPairingStrategy, ParsedFastaChain,
-    SynthesizedMsaBundle, SynthesizedPairedMsa, collect_paired_species_summary_and_taxa_from_hits,
+    MultimerChainTaxInput, MultimerPairingSummary, MultimerPairingWithTaxa, ParalogPairingStrategy,
+    ParsedFastaChain, SynthesizedMsaBundle, SynthesizedPairedMsa,
+    collect_paired_species_summary_and_taxa_from_hits,
 };
 use pvault_query::reader::{
-    CladeConservationProfile, HoistedClusterEpistasisTable, MsaSubsamplingMode, VaultLookupExt,
-    VaultSearchExt,
+    CladeConservationProfile, HoistedClusterEpistasisTable, VaultLookupExt, VaultSearchExt,
 };
 use pvault_query::service::colabfold::{
     ChainClusterHitCsr, ChainStructuralHitCsr, ColabFoldArchiveBundle, ColabFoldAuditContext,
     ColabFoldSynthesisOptions, boost_shared_quaternary_template_hits,
 };
-use pvault_query::service::{ConstructRescueReportDto, VaultGroup, VaultService};
+use pvault_query::service::{ConstructRescueReportDto, VaultService};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 use sibling_assembly::{
@@ -148,7 +153,7 @@ pub struct AuditedColabFoldBundle {
     pub viability: ComplexViabilityReportDto,
 }
 
-/// Extension trait exposing `audit_construct`, 3D surface/rescue evaluation, and viability-audited
+/// Extension trait exposing `audit_construct`, 3D rescue evaluation, and viability-audited
 /// `ColabFold` synthesis on [`VaultService`].
 pub trait VaultAuditExt<S: VaultStorage> {
     /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-NO-A3M-1`) without
@@ -192,58 +197,8 @@ pub trait VaultAuditExt<S: VaultStorage> {
         max_patches: usize,
     ) -> ConstructRescueReportDto;
 
-    /// Evaluates 3D PROSS/SERp rescue for `spec` with explicit compartment isolation.
-    fn evaluate_construct_rescue_report_for_intent(
-        &self,
-        spec: &ClusterRescueEvalSpec<'_>,
-    ) -> ConstructRescueReportDto;
-
-    /// Executes a unified single-pass 3D surface, cofactor, and optional PROSS/SERp rescue evaluation
-    /// for a cluster-scoped construct (`INV-AUDIT-PARITY-3`).
-    fn evaluate_cluster_3d_surface_and_rescue(
-        &self,
-        req: &Cluster3dConstructEvalRequest<'_>,
-    ) -> PreparedCluster3dConstructAudit;
-
-    /// Computes a [`ComplexViabilityReportDto`] from a [`ColabFoldAuditContext`].
-    fn build_complex_viability_report(
-        &self,
-        audit_ctx: &ColabFoldAuditContext,
-    ) -> ComplexViabilityReportDto;
-
-    /// Synthesizes a `ColabFold` archive bundle alongside its [`ComplexViabilityReportDto`].
-    fn synthesize_colabfold_with_viability(
-        &self,
-        fasta_q: &str,
-        mode: ColabFoldSearchMode,
-        max_seqs: core::num::NonZeroU32,
-        pairing_strategy: ParalogPairingStrategy,
-    ) -> anyhow::Result<AuditedColabFoldBundle>;
-
-    /// Synthesizes a `ColabFold` archive bundle with explicit [`MsaSubsamplingMode`] alongside
-    /// its [`ComplexViabilityReportDto`].
-    fn synthesize_colabfold_with_viability_subsampling(
-        &self,
-        fasta_q: &str,
-        mode: ColabFoldSearchMode,
-        max_seqs: core::num::NonZeroU32,
-        pairing_strategy: ParalogPairingStrategy,
-        subsampling: MsaSubsamplingMode,
-    ) -> anyhow::Result<AuditedColabFoldBundle>;
-
     /// Synthesizes a `ColabFold` archive bundle with explicit [`ColabFoldSynthesisOptions`]
     /// alongside its [`ComplexViabilityReportDto`].
-    fn synthesize_colabfold_with_viability_options(
-        &self,
-        fasta_q: &str,
-        opts: ColabFoldSynthesisOptions,
-    ) -> anyhow::Result<AuditedColabFoldBundle>;
-}
-
-/// Extension trait exposing viability-audited `ColabFold` synthesis on [`VaultGroup`].
-pub trait VaultGroupAuditExt<S: VaultStorage> {
-    /// Synthesizes a `ColabFold` archive bundle with explicit [`ColabFoldSynthesisOptions`] across
-    /// this vault group alongside its [`ComplexViabilityReportDto`].
     fn synthesize_colabfold_with_viability_options(
         &self,
         fasta_q: &str,
@@ -295,74 +250,6 @@ impl<S: VaultStorage> VaultAuditExt<S> for VaultService<S> {
         )
     }
 
-    fn evaluate_construct_rescue_report_for_intent(
-        &self,
-        spec: &ClusterRescueEvalSpec<'_>,
-    ) -> ConstructRescueReportDto {
-        AuditSvc(self).evaluate_construct_rescue_report_for_intent(spec)
-    }
-
-    fn evaluate_cluster_3d_surface_and_rescue(
-        &self,
-        req: &Cluster3dConstructEvalRequest<'_>,
-    ) -> PreparedCluster3dConstructAudit {
-        AuditSvc(self).evaluate_cluster_3d_surface_and_rescue(req)
-    }
-
-    fn build_complex_viability_report(
-        &self,
-        audit_ctx: &ColabFoldAuditContext,
-    ) -> ComplexViabilityReportDto {
-        AuditSvc(self).build_complex_viability_report_with_options(
-            audit_ctx,
-            ParalogPairingStrategy::BestIdentity,
-            HomologSearchPassMode::TwoPassAdaptive,
-        )
-    }
-
-    fn synthesize_colabfold_with_viability(
-        &self,
-        fasta_q: &str,
-        mode: ColabFoldSearchMode,
-        max_seqs: core::num::NonZeroU32,
-        pairing_strategy: ParalogPairingStrategy,
-    ) -> anyhow::Result<AuditedColabFoldBundle> {
-        self.synthesize_colabfold_with_viability_subsampling(
-            fasta_q,
-            mode,
-            max_seqs,
-            pairing_strategy,
-            MsaSubsamplingMode::default(),
-        )
-    }
-
-    fn synthesize_colabfold_with_viability_subsampling(
-        &self,
-        fasta_q: &str,
-        mode: ColabFoldSearchMode,
-        max_seqs: core::num::NonZeroU32,
-        pairing_strategy: ParalogPairingStrategy,
-        subsampling: MsaSubsamplingMode,
-    ) -> anyhow::Result<AuditedColabFoldBundle> {
-        let env_mode = if self.env_vaults().is_empty() || mode == ColabFoldSearchMode::PairedOnly {
-            ColabFoldEnvMode::PrimaryOnly
-        } else {
-            ColabFoldEnvMode::IncludeEnvDb
-        };
-        self.synthesize_colabfold_with_viability_options(
-            fasta_q,
-            ColabFoldSynthesisOptions {
-                mode,
-                env_mode,
-                template_mode: ColabFoldTemplateMode::M8AndCif,
-                max_seqs,
-                pairing_strategy,
-                subsampling,
-                pass_mode: HomologSearchPassMode::TwoPassForced,
-            },
-        )
-    }
-
     fn synthesize_colabfold_with_viability_options(
         &self,
         fasta_q: &str,
@@ -375,17 +262,6 @@ impl<S: VaultStorage> VaultAuditExt<S> for VaultService<S> {
             opts.pass_mode,
         );
         Ok(AuditedColabFoldBundle { bundle, viability })
-    }
-}
-
-impl<S: VaultStorage> VaultGroupAuditExt<S> for VaultGroup<S> {
-    fn synthesize_colabfold_with_viability_options(
-        &self,
-        fasta_q: &str,
-        opts: ColabFoldSynthesisOptions,
-    ) -> anyhow::Result<AuditedColabFoldBundle> {
-        let (_, svc) = self.primary_service_with_env()?;
-        svc.synthesize_colabfold_with_viability_options(fasta_q, opts)
     }
 }
 
@@ -462,6 +338,7 @@ impl<'a, S: VaultStorage> AuditSvc<'a, S> {
 #[derive(Copy, Clone)]
 pub(crate) struct AuditCoreRequest<'a> {
     pub(crate) prepared: &'a [PreparedChainState],
+    pub(crate) precomputed_partitions: Option<&'a PreparedAuditPartitions>,
     pub(crate) primary_clusters: &'a ChainClusterHitCsr,
     pub(crate) exact_member_anchors: &'a [Option<ExactMemberAnchor>],
     pub(crate) resolved_parents: &'a [Option<ResolvedParentChain>],
@@ -474,9 +351,10 @@ pub(crate) struct AuditCoreRequest<'a> {
     pub(crate) explicit_pin_mismatch: Option<&'a search_seed::ExplicitClusterPinMismatch>,
     pub(crate) seeded_unique_member_sid: Option<SeqId>,
     pub(crate) seeded_from_parent: bool,
-    pub(crate) input_findings: &'a [InputValidationFinding],
+    pub(crate) input_issues: &'a [AuditIssueDto],
     pub(crate) batch_findings: &'a [BatchValidationFinding],
     pub(crate) dna_translations: &'a [ChainDnaTranslationRecord],
+    pub(crate) avoid_enzymes: &'a [pvault_core::dna::RestrictionSiteSpec],
     pub(crate) invalid_entry_indices: &'a [usize],
 }
 
@@ -615,20 +493,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )
     }
 
-    fn validate_dna_and_parse_chains(
+    fn resolve_validated_avoid_enzymes(
         query: &ConstructAuditQuery<'_>,
-    ) -> anyhow::Result<TolerantParsedChains> {
+    ) -> anyhow::Result<Vec<pvault_core::dna::RestrictionSiteSpec>> {
         if query.emit_dna.is_enabled() || query.avoid_enzymes.is_some() {
             pvault_core::dna::resolve_avoid_enzymes(query.avoid_enzymes)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        } else {
+            Ok(Vec::new())
         }
+    }
+
+    fn parse_chains_for_audit(query: &ConstructAuditQuery<'_>) -> TolerantParsedChains {
         let transl_table =
             pvault_core::dna::DnaTranslTable::from_effective_host(query.policy().effective_host);
-        Ok(parse_audit_chains_tolerant_with_dna(
-            query.fasta_or_seq,
-            query.dna_input_mode,
-            transl_table,
-        ))
+        parse_audit_chains_tolerant_with_dna(query.fasta_or_seq, query.dna_input_mode, transl_table)
     }
 
     /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-NO-A3M-1`) without
@@ -724,9 +603,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         parsed: &TolerantParsedChains,
         cluster_pin: ClusterPin,
     ) -> anyhow::Result<Option<Vec<String>>> {
-        if query.mutations.is_some() && query.batch_construct_seqs.is_some() {
-            anyhow::bail!("Specify either mutations or construct_seqs, not both");
-        }
         let Some(raw_muts) = query.mutations else {
             return Ok(None);
         };
@@ -792,10 +668,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let sanitized_vault = query.vault_name.and_then(VaultLabel::sanitize);
         let raw_parents = self.resolve_explicit_parent_chains(query)?;
         let raw_is_empty = trim_bom_and_whitespace(query.fasta_or_seq).is_empty();
-        let mut parsed = match pre_parsed {
-            Some(existing) => existing,
-            None => Self::validate_dna_and_parse_chains(query)?,
-        };
+        let avoid_enzymes = Self::resolve_validated_avoid_enzymes(query)?;
+        let mut parsed = pre_parsed.unwrap_or_else(|| Self::parse_chains_for_audit(query));
         let mut cluster_pin =
             self.resolve_initial_cluster_pin(query.cluster_selector, initial_pin)?;
 
@@ -840,15 +714,58 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cluster_pin,
             seeded_unique_member_sid.map_or(pre_query.candidate_seqs, |_| self.0.universe_mask()),
         );
-        let prepared = self.prepare_chain_states_for_audit(
+        let stage1 = self.prepare_search_and_pair_audit_chains(
             &parsed,
+            &effective_query,
+            raw_parents,
+            cluster_pin,
+            seeded_unique_member_sid,
+            seeded_from_cluster_centroid,
+        )?;
+        self.build_construct_audit_report_core(AuditCoreRequest {
+            prepared: &stage1.prepared,
+            precomputed_partitions: Some(&stage1.partitions),
+            primary_clusters: &stage1.search_outcome.clusters,
+            exact_member_anchors: &stage1.search_outcome.exact_member_anchors,
+            resolved_parents: &stage1.resolved_parents,
+            primary_bundles: &[],
+            per_chain_hits: &stage1.per_chain_hits,
+            paired_msa: None,
+            precomputed_paired: stage1.paired_with_taxa.as_ref(),
+            query: &effective_query,
+            cluster_pin: stage1.effective_cluster_pin,
+            explicit_pin_mismatch: stage1.explicit_pin_mismatch.as_ref(),
+            seeded_unique_member_sid,
+            seeded_from_parent,
+            input_issues: &parsed.issues,
+            batch_findings: &batch_entry_findings,
+            dna_translations: &parsed.dna_translations,
+            avoid_enzymes: &avoid_enzymes,
+            invalid_entry_indices: &invalid_entry_indices,
+        })
+    }
+
+    fn prepare_search_and_pair_audit_chains(
+        self,
+        parsed: &TolerantParsedChains,
+        effective_query: &ConstructAuditQuery<'_>,
+        raw_parents: Vec<ResolvedParentChain>,
+        cluster_pin: ClusterPin,
+        seeded_unique_member_sid: Option<SeqId>,
+        seeded_from_cluster_centroid: bool,
+    ) -> anyhow::Result<PreparedStage1SearchState> {
+        let prepared = self.prepare_chain_states_for_audit(
+            parsed,
             cluster_pin,
             seeded_unique_member_sid,
             effective_query.candidate_seqs,
         )?;
-        let resolved_parents = bind_resolved_parents_to_prepared_chains(&prepared, raw_parents)?;
-        let cargo_chains: Vec<ParsedFastaChain> =
-            prepared.iter().map(|p| p.cargo_chain().clone()).collect();
+        let partitions = PreparedAuditPartitions::from_prepared(&prepared);
+        let resolved_parents = bind_resolved_parents_to_prepared_chains(
+            prepared.len(),
+            &partitions.partition,
+            raw_parents,
+        )?;
         let mut search_outcome = self.search_audit_chain_clusters_prepared(
             &prepared,
             cluster_pin,
@@ -864,32 +781,23 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &mut search_outcome,
             );
         let per_chain_hits =
-            self.collect_audit_p3d_novelty_hits(&prepared, &cargo_chains, &search_outcome.clusters);
+            self.collect_audit_p3d_novelty_hits(&prepared, &partitions, &search_outcome.clusters);
         let paired_with_taxa = self.compute_audit_multimer_pairing(
-            &cargo_chains,
+            &partitions.cargo_chains,
             &prepared,
+            &partitions.partition.cargo_core_classes,
             &search_outcome.clusters,
             effective_query.pairing_strategy,
         );
-
-        self.build_construct_audit_report_core(AuditCoreRequest {
-            prepared: &prepared,
-            primary_clusters: &search_outcome.clusters,
-            exact_member_anchors: &search_outcome.exact_member_anchors,
-            resolved_parents: &resolved_parents,
-            primary_bundles: &[],
-            per_chain_hits: &per_chain_hits,
-            paired_msa: None,
-            precomputed_paired: paired_with_taxa.as_ref(),
-            query: &effective_query,
-            cluster_pin: effective_cluster_pin,
-            explicit_pin_mismatch: explicit_pin_mismatch.as_ref(),
-            seeded_unique_member_sid,
-            seeded_from_parent,
-            input_findings: &parsed.findings,
-            batch_findings: &batch_entry_findings,
-            dna_translations: &parsed.dna_translations,
-            invalid_entry_indices: &invalid_entry_indices,
+        Ok(PreparedStage1SearchState {
+            prepared,
+            partitions,
+            resolved_parents,
+            search_outcome,
+            effective_cluster_pin,
+            explicit_pin_mismatch,
+            per_chain_hits,
+            paired_with_taxa,
         })
     }
 
@@ -900,6 +808,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         report.vault = sanitized_vault.map(VaultLabel::into_string);
         assert_stage5_report_coherence(&report, ClusterPin::None, "empty_report");
         report
+    }
+
+    fn validate_chain_residue_len(len: usize) -> anyhow::Result<()> {
+        if len == 0 {
+            anyhow::bail!("Query sequence cannot be empty");
+        }
+        if len > MAX_AUDIT_RESIDUES {
+            anyhow::bail!("Query length ({len}) exceeds maximum ({MAX_AUDIT_RESIDUES})");
+        }
+        Ok(())
     }
 
     fn prepare_chain_states_for_audit(
@@ -919,6 +837,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let is_monomer = parsed.chains.len() == 1;
         let mut items = Vec::with_capacity(parsed.chains.len());
         for (idx, chain) in parsed.chains.iter().enumerate() {
+            Self::validate_chain_residue_len(chain.residues.len())?;
             let ingress = parsed
                 .chain_ingress
                 .get(idx)
@@ -926,15 +845,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .unwrap_or(ChainIngressClass::ValidProtein);
             match ingress {
                 ChainIngressClass::ShortCircuited(reason) => {
-                    if chain.residues.is_empty() {
-                        anyhow::bail!("Query sequence cannot be empty");
-                    }
-                    if chain.residues.len() > MAX_AUDIT_RESIDUES {
-                        anyhow::bail!(
-                            "Query length ({}) exceeds maximum ({MAX_AUDIT_RESIDUES})",
-                            chain.residues.len()
-                        );
-                    }
                     items.push(PreparedChainState::ShortCircuited {
                         expressed_chain: chain.clone(),
                         reason,
@@ -945,15 +855,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         && chain.residues.len() < pvault_core::search::SYNCMER_BYPASS_QUERY_LEN
                         && !(idx == 0 && anchored_chain0);
                     if is_short_1d {
-                        if chain.residues.is_empty() {
-                            anyhow::bail!("Query sequence cannot be empty");
-                        }
-                        if chain.residues.len() > MAX_AUDIT_RESIDUES {
-                            anyhow::bail!(
-                                "Query length ({}) exceeds maximum ({MAX_AUDIT_RESIDUES})",
-                                chain.residues.len()
-                            );
-                        }
                         items.push(PreparedChainState::ShortPeptide1d(Box::new(
                             ValidPreparedChain::from_raw(chain.clone()),
                         )));
@@ -1139,15 +1040,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         forced_cid: Option<ClusterId>,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> anyhow::Result<ValidPreparedChain> {
-        if chain.residues.is_empty() {
-            anyhow::bail!("Query sequence cannot be empty");
-        }
-        if chain.residues.len() > MAX_AUDIT_RESIDUES {
-            anyhow::bail!(
-                "Query length ({}) exceeds maximum ({MAX_AUDIT_RESIDUES})",
-                chain.residues.len()
-            );
-        }
+        Self::validate_chain_residue_len(chain.residues.len())?;
         let (eval_chain, builtin_fusion) = Self::resolve_builtin_fusion_eval_chain(chain);
         let eval_len = eval_chain.residues.len();
         // P0-1: Strip BOTH cleavable and sterically blocked (`P1' == Pro`) terminal affinity/protease
@@ -1208,6 +1101,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .collect();
         self.build_construct_audit_report_core(AuditCoreRequest {
             prepared: &prepared,
+            precomputed_partitions: None,
             primary_clusters: &audit_ctx.primary_clusters,
             exact_member_anchors: &[],
             resolved_parents: &[],
@@ -1220,9 +1114,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             explicit_pin_mismatch: None,
             seeded_unique_member_sid: None,
             seeded_from_parent: false,
-            input_findings: &[],
+            input_issues: &[],
             batch_findings: &[],
             dna_translations: &[],
+            avoid_enzymes: &[],
             invalid_entry_indices: &[],
         })
         .unwrap_or_default()
@@ -1260,7 +1155,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     fn collect_audit_p3d_novelty_hits(
         self,
         prepared: &[PreparedChainState],
-        cargo_chains: &[ParsedFastaChain],
+        partitions: &PreparedAuditPartitions,
         primary_clusters: &ChainClusterHitCsr,
     ) -> ChainStructuralHitCsr {
         let Some(p3d) = self.structure_vault() else {
@@ -1269,8 +1164,8 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let n = prepared.len();
         let valid_protein_count = prepared.iter().filter(|p| p.is_valid_protein()).count();
         let is_multimer = valid_protein_count >= 2;
-        let cargo_partition =
-            SubunitEquivalencePartition::from_prepared_chains(prepared).cargo_core_classes;
+        let cargo_chains = partitions.cargo_chains.as_slice();
+        let cargo_partition = &partitions.partition.cargo_core_classes;
         let mut hit_slots: Vec<Vec<pvault_storage::p3d::P3dStructuralSearchHitDto>> =
             vec![Vec::new(); n];
 
@@ -1372,6 +1267,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         self,
         chains: &[ParsedFastaChain],
         prepared: &[PreparedChainState],
+        full_cargo_partition: &SequenceEquivalencePartition,
         primary_clusters: &ChainClusterHitCsr,
         pairing_strategy: pvault_query::colabfold::ParalogPairingStrategy,
     ) -> Option<MultimerPairingWithTaxa> {
@@ -1386,11 +1282,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             return None;
         }
         let unique_valid_orig_indices: Vec<usize> = if valid_indices.len() == chains.len() {
-            let partition = SequenceEquivalencePartition::from_cargo_chains(chains);
-            if partition.is_pure_homomer() {
+            if full_cargo_partition.is_pure_homomer() {
                 return None;
             }
-            partition.unique_rep_indices
+            full_cargo_partition.unique_rep_indices.clone()
         } else {
             let valid_chains: Vec<ParsedFastaChain> = valid_indices
                 .iter()
@@ -1428,14 +1323,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         ))
     }
 
-    fn resolve_mixed_stoichiometry_reduced_clusters_pairing(
+    fn search_unique_rep_clusters(
         self,
         input: &AuditCoreRequest<'_>,
-        eval_chains: &[ParsedFastaChain],
         valid_indices: &[usize],
         valid_partition: &SequenceEquivalencePartition,
-        shared_pdb_assemblies: &[SharedPdbAssemblyDto],
-    ) -> Option<MultimerPairingWithTaxa> {
+    ) -> Option<(Vec<usize>, search_seed::ChainAuditSearchOutcome)> {
         let rep_orig_indices: Vec<usize> = valid_partition
             .unique_rep_indices
             .iter()
@@ -1454,6 +1347,19 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 input.query.candidate_seqs,
             )
             .ok()?;
+        Some((rep_orig_indices, rep_outcome))
+    }
+
+    fn resolve_mixed_stoichiometry_reduced_clusters_pairing(
+        self,
+        input: &AuditCoreRequest<'_>,
+        eval_chains: &[ParsedFastaChain],
+        valid_indices: &[usize],
+        valid_partition: &SequenceEquivalencePartition,
+        shared_pdb_assemblies: &[SharedPdbAssemblyDto],
+    ) -> Option<MultimerPairingWithTaxa> {
+        let (rep_orig_indices, rep_outcome) =
+            self.search_unique_rep_clusters(input, valid_indices, valid_partition)?;
         let tax_inputs: Vec<MultimerChainTaxInput<'_>> = rep_orig_indices
             .iter()
             .enumerate()
@@ -1541,24 +1447,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             );
             return;
         }
-        let rep_orig_indices: Vec<usize> = ctx
-            .valid_partition
-            .unique_rep_indices
-            .iter()
-            .map(|&sub_idx| ctx.valid_indices[sub_idx])
-            .collect();
-        let rep_prepared: Vec<PreparedChainState> = rep_orig_indices
-            .iter()
-            .map(|&orig_idx| input.prepared[orig_idx].clone())
-            .collect();
-        if let Ok(rep_outcome) = self.search_audit_chain_clusters_prepared(
-            &rep_prepared,
-            ClusterPin::None,
-            None,
-            input.query.pass_mode,
-            input.query.candidate_seqs,
-        ) {
-            let per_unique_hits: Vec<_> = (0..rep_prepared.len())
+        if let Some((rep_orig_indices, rep_outcome)) =
+            self.search_unique_rep_clusters(input, ctx.valid_indices, ctx.valid_partition)
+        {
+            let per_unique_hits: Vec<_> = (0..rep_orig_indices.len())
                 .map(|rep_slot| rep_outcome.clusters.hits_for_chain(rep_slot))
                 .collect();
             self.apply_p1_9_clade_breadth_pairing_guard(
@@ -1575,6 +1467,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         self,
         input: &AuditCoreRequest<'_>,
         eval_chains: &[ParsedFastaChain],
+        full_cargo_partition: &SequenceEquivalencePartition,
         valid_indices: &[usize],
         valid_partition: &SequenceEquivalencePartition,
         shared_pdb_assemblies: &[SharedPdbAssemblyDto],
@@ -1600,6 +1493,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 self.compute_audit_multimer_pairing(
                     eval_chains,
                     input.prepared,
+                    full_cargo_partition,
                     input.primary_clusters,
                     input.query.pairing_strategy,
                 )
@@ -1779,6 +1673,7 @@ impl ChainEvaluatedSummary {
 
 struct ComplexEvalInputs<'a> {
     audit: &'a AuditCoreRequest<'a>,
+    vault_depth: VaultDepthClass,
     valid_subset: &'a ValidProteinSubsetSummary,
     full_partition: &'a SequenceEquivalencePartition,
     effective_paired_counts: Option<MultimerPairingSummary>,
@@ -1905,7 +1800,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             );
         let pairing_ctx = MultimerPairingContext {
             vault_name: ctx.audit.query.vault_name,
-            is_uniref_vault: self.is_uniref_or_metagenomic_vault(ctx.audit.query.vault_name),
+            vault_depth: ctx.vault_depth,
             has_paralog_competition: !novelty_eval.paralog_competitions.is_empty(),
             unique_subunit_count: ctx.valid_subset.unique_count(ctx.full_partition),
             total_chain_count: ctx.valid_subset.valid_indices.len(),
@@ -1953,6 +1848,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     fn finalize_optional_primary_batch_and_dms(
         self,
         input: &AuditCoreRequest<'_>,
+        vault_depth: VaultDepthClass,
         primary_hoisted: Option<&HoistedClusterEpistasisTable>,
         primary_cofactor_pocket_mask: Option<&[bool]>,
         primary_chain: Option<&ChainViabilityDto>,
@@ -2013,10 +1909,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             }
             let batch_ref = explicit_primary_cargo?;
             if batch_ref == p.cargo_chain.residues.as_slice() {
-                let eval_offset0 = p.builtin_fusion.map_or(0usize, |hit| {
-                    usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))
-                });
-                let s0 = eval_offset0.saturating_add(usize::from(p.cargo_offset_in_eval));
+                let s0 = p.cargo_offset_in_expressed();
                 let e0 = s0.saturating_add(batch_ref.len());
                 if e0 <= track.entries.len() {
                     return Some(pvault_core::epistasis::PerResidue3dSiteTrack {
@@ -2026,7 +1919,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             }
             None
         });
-        let is_uniref_or_metagenomic = self.is_uniref_or_metagenomic_vault(input.query.vault_name);
         Self::evaluate_optional_batch_and_dms_with_cofactor_locks(
             BatchDmsResidues {
                 batch_ref: explicit_primary_cargo,
@@ -2041,7 +1933,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             primary_hoisted,
             primary_chain,
             input.query,
-            is_uniref_or_metagenomic,
+            vault_depth,
             chain_eval::BatchDmsMpnnInput {
                 models: self.mpnn_models(),
                 handoff: primary_mpnn_handoff,
@@ -2130,7 +2022,15 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
         let mut primary_mpnn_handoff: Option<chain_eval::mpnn::PrimaryChainMpnnHandoff> = None;
 
-        let partitions = PreparedAuditPartitions::from_prepared(input.prepared);
+        let vault_depth = self.classify_vault_depth(input.query.vault_name);
+        let owned_partitions = input
+            .precomputed_partitions
+            .is_none()
+            .then(|| PreparedAuditPartitions::from_prepared(input.prepared));
+        let partitions = input
+            .precomputed_partitions
+            .or(owned_partitions.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("audit partitions missing"))?;
         let cargo_classes = &partitions.partition.cargo_core_classes;
         let expressed_classes = &partitions.partition.expressed_identity_classes;
         let valid_subset = ValidProteinSubsetSummary::from_prepared(input.prepared, cargo_classes);
@@ -2148,6 +2048,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let effective_paired_counts = self.resolve_effective_pairing_and_taxa(
             &input,
             &partitions.cargo_chains,
+            cargo_classes,
             &valid_subset.valid_indices,
             valid_subset.partition(cargo_classes),
             &novelty_eval.shared_pdb_assemblies,
@@ -2165,6 +2066,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 chain_spines: &chain_spines,
                 stoichiometry: valid_subset.stoichiometry,
                 opt_out_collapse_mask,
+                vault_depth,
             },
             &mut AuditChainsEvalOutputs {
                 chains: &mut chains,
@@ -2175,13 +2077,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             },
         );
 
-        reconcile_shared_pdb_assembly_coverage_with_chains(
-            &chains,
-            &mut novelty_eval.shared_pdb_assemblies,
-        );
+        reconcile_homolog_complex_novelty_after_chains(&chains, &mut novelty_eval);
         let complex_eval = self.finalize_complex_level_evaluation(
             &ComplexEvalInputs {
                 audit: &input,
+                vault_depth,
                 valid_subset: &valid_subset,
                 full_partition: cargo_classes,
                 effective_paired_counts,
@@ -2194,12 +2094,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 
         let batch_dms = self.finalize_optional_primary_batch_and_dms(
             &input,
+            vault_depth,
             primary_hoisted.as_ref(),
             primary_cofactor_pocket_mask.as_deref(),
             chains.first(),
             primary_mpnn_handoff.as_mut(),
         )?;
-        finalize_diagnostics_and_assemble_report(
+        Ok(finalize_diagnostics_and_assemble_report(
             &input,
             batch_dms,
             NormalizedReportAssembly {
@@ -2207,7 +2108,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 pairing_eval: complex_eval.pairing_eval,
                 cofactors: complex_eval.cofactors,
                 chains,
-                batch_dms: chain_eval::BatchAndDmsEvalOutcome::default(),
                 raw_sink,
                 non_dup_chain_count: expressed_classes.unique_count(),
                 opt_out_collapse_mask,
@@ -2215,7 +2115,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 post_crop_resolved_codes: complex_eval.post_crop_resolved_codes,
                 cropped_chain_ids,
             },
-        )
+        ))
     }
 
     fn populate_short_circuit_class_slots(
@@ -2302,6 +2202,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             chain_kind,
             stoichiometry: eval_ctx.stoichiometry,
             opt_out_collapse_mask: eval_ctx.opt_out_collapse_mask,
+            vault_depth: eval_ctx.vault_depth,
             expressed_chain: &rep_valid.expressed_chain,
             chain: &rep_valid.eval_chain,
             search_cargo_residues: &rep_valid.cargo_chain.residues,
@@ -2449,7 +2350,7 @@ fn collect_unique_orig_hits<'a>(
 ///    multimer pairing, and symmetric cargo-aligned spine quaternary mask union.
 /// 2. `partition.expressed_identity_classes`: single full evaluation per identical expressed
 ///    class with bit-identical `identical_to_chain_id` copy projection.
-struct PreparedAuditPartitions {
+pub(crate) struct PreparedAuditPartitions {
     cargo_chains: Vec<ParsedFastaChain>,
     partition: SubunitEquivalencePartition,
 }
@@ -2472,18 +2373,51 @@ pub(crate) struct AuditChainsEvalContext<'a> {
     pub(crate) chain_spines: &'a [chain_eval::PrecomputedChainSpine],
     pub(crate) stoichiometry: ComplexStoichiometryKind,
     pub(crate) opt_out_collapse_mask: ComplexOptOutCollapseMask,
+    pub(crate) vault_depth: VaultDepthClass,
+}
+
+/// Owned Stage-1 chain preparation, search, novelty-hit, and multimer-pairing state passed into
+/// [`AuditSvc::build_construct_audit_report_core`].
+struct PreparedStage1SearchState {
+    prepared: Vec<PreparedChainState>,
+    partitions: PreparedAuditPartitions,
+    resolved_parents: Vec<Option<ResolvedParentChain>>,
+    search_outcome: search_seed::ChainAuditSearchOutcome,
+    effective_cluster_pin: ClusterPin,
+    explicit_pin_mismatch: Option<search_seed::ExplicitClusterPinMismatch>,
+    per_chain_hits: ChainStructuralHitCsr,
+    paired_with_taxa: Option<MultimerPairingWithTaxa>,
 }
 
 /// Reconciles `shared_pdb_assemblies[].subunit_mappings[].cov_query` (and `max_cov_query`)
 /// against each matching chain's `surface_audit.template_coverage_pct` when the PDB chain
 /// accession matches, preventing conflicting coverage percentages in the same report
-/// (`INV-TRUST-PDB-COV-PARITY-1`).
+/// (`INV-TRUST-PDB-COV-PARITY-1`), and refreshes `novelty_note` for `HomologComplexKnown`.
+fn reconcile_homolog_complex_novelty_after_chains(
+    chains: &[ChainViabilityDto],
+    novelty_eval: &mut multimer::PdbNoveltyEvaluation,
+) {
+    if reconcile_shared_pdb_assembly_coverage_with_chains(
+        chains,
+        &mut novelty_eval.shared_pdb_assemblies,
+    ) && novelty_eval.novelty_status == ConstructNoveltyStatus::HomologComplexKnown
+        && let Some(denom_clause) = novelty_eval.homolog_denom_clause.as_deref()
+        && let Some(top_asm) = novelty_eval.shared_pdb_assemblies.first()
+    {
+        novelty_eval.novelty_note = multimer::format_homolog_complex_novelty_note(
+            novelty_eval.shared_pdb_assemblies.len(),
+            top_asm,
+            denom_clause,
+        );
+    }
+}
+
 fn reconcile_shared_pdb_assembly_coverage_with_chains(
     chains: &[ChainViabilityDto],
     assemblies: &mut [SharedPdbAssemblyDto],
-) {
+) -> bool {
     if chains.is_empty() || assemblies.is_empty() {
-        return;
+        return false;
     }
     let resolve_chain = |cid: u32| -> Option<&ChainViabilityDto> {
         let ch = chains.iter().find(|c| c.chain_id == cid)?;
@@ -2491,7 +2425,8 @@ fn reconcile_shared_pdb_assembly_coverage_with_chains(
             .and_then(|rep_id| chains.iter().find(|c| c.chain_id == rep_id))
             .or(Some(ch))
     };
-    for asm in assemblies {
+    let mut top_updated = false;
+    for (asm_idx, asm) in assemblies.iter_mut().enumerate() {
         let mut updated = false;
         for m in &mut asm.subunit_mappings {
             if let Some(ch) = resolve_chain(m.query_chain_id)
@@ -2511,21 +2446,12 @@ fn reconcile_shared_pdb_assembly_coverage_with_chains(
                 .map(|m| m.cov_query)
                 .max()
                 .unwrap_or(0);
+            if asm_idx == 0 {
+                top_updated = true;
+            }
         }
     }
-}
-
-fn project_copy_chain_dto(
-    rep_dto: &ChainViabilityDto,
-    _rep_header: &str,
-    copy_idx: usize,
-    copy_header: &str,
-) -> ChainViabilityDto {
-    let mut copy = rep_dto.clone();
-    copy.chain_id = u32::try_from(copy_idx + 1).unwrap_or(1);
-    copy_header.clone_into(&mut copy.header);
-    copy.identical_to_chain_id = Some(rep_dto.chain_id);
-    copy
+    top_updated
 }
 
 /// Constructs a tag-masked [`chain_eval::DmsConstructFrame`] in expressed 1-based coordinates by
@@ -2549,12 +2475,7 @@ fn build_dms_construct_frame<'a>(
             None,
         );
     }
-    let eval_offset0 = prepared.builtin_fusion.map_or(0usize, |hit| {
-        usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1))
-    });
-    let mut s0 = eval_offset0
-        .saturating_add(usize::from(prepared.cargo_offset_in_eval))
-        .min(expressed_len);
+    let mut s0 = prepared.cargo_offset_in_expressed().min(expressed_len);
     let mut e0 = s0
         .saturating_add(prepared.cargo_chain.residues.len())
         .min(expressed_len);
@@ -2597,7 +2518,6 @@ struct NormalizedReportAssembly {
     pairing_eval: multimer::ComplexPairingEvaluation,
     cofactors: Vec<CofactorAnnotationDto>,
     chains: Vec<ChainViabilityDto>,
-    batch_dms: chain_eval::BatchAndDmsEvalOutcome,
     raw_sink: DiagnosticSink,
     non_dup_chain_count: usize,
     opt_out_collapse_mask: ComplexOptOutCollapseMask,
@@ -2634,20 +2554,23 @@ fn populate_evaluated_class_slots(
 ) {
     let rep_idx = class.rep_idx;
     let rep_chain_id = rep_summary.chain_id;
+    let rep_seq_len = rep_dto.seq_len;
     for &m in &class.member_indices {
         if m == rep_idx {
             continue;
         }
-        let copy = project_copy_chain_dto(
-            &rep_dto,
-            &rep_dto.header,
-            m,
-            &targets.prepared[m].expressed_chain().header,
+        let copy_chain_id = u32::try_from(m + 1).unwrap_or(1);
+        let copy = ChainViabilityDto::new_stub(
+            copy_chain_id,
+            Some(rep_chain_id),
+            targets.prepared[m].expressed_chain().header.clone(),
+            rep_seq_len,
+            rep_dto.status,
         );
         if rep_was_cropped {
-            targets.cropped_chain_ids.push(copy.chain_id);
+            targets.cropped_chain_ids.push(copy_chain_id);
         }
-        targets.summary_slots[m] = Some(rep_summary.for_copy(copy.chain_id, rep_chain_id));
+        targets.summary_slots[m] = Some(rep_summary.for_copy(copy_chain_id, rep_chain_id));
         targets.chain_slots[m] = Some(copy);
     }
     targets.summary_slots[rep_idx] = Some(rep_summary);
@@ -2658,12 +2581,12 @@ fn finalize_diagnostics_and_assemble_report(
     input: &AuditCoreRequest<'_>,
     batch_dms: chain_eval::BatchAndDmsEvalOutcome,
     mut parts: NormalizedReportAssembly,
-) -> anyhow::Result<ConstructAuditReportDto> {
+) -> ConstructAuditReportDto {
     emit_batch_dms_diag_outcomes(&batch_dms.diag_outcomes, &mut parts.raw_sink);
     if let Some(ref entries) = batch_dms.batch_leaderboard {
         emit_batch_heterogeneous_families_warning(entries, &mut parts.raw_sink);
     }
-    emit_input_validation_findings(input.input_findings, &mut parts.raw_sink);
+    emit_prematerialized_input_issues(input.input_issues, &mut parts.raw_sink);
     emit_batch_validation_findings(input.batch_findings, &mut parts.raw_sink);
     emit_complex_opt_out_skipped_diagnostics(
         parts.non_dup_chain_count,
@@ -2671,35 +2594,28 @@ fn finalize_diagnostics_and_assemble_report(
         input.query.policy(),
         &mut parts.raw_sink,
     );
-    let mut dna_report = dna::build_construct_dna_report(
+    let dna_report = dna::build_construct_dna_report(
         input.query,
         input.prepared,
         &parts.chains,
         input.dna_translations,
-    )?;
-    if let Some(ref mut dna) = dna_report {
+        input.avoid_enzymes,
+    );
+    if let Some(ref dna) = dna_report {
         diagnostics::dna::emit_dna_synthesis_hazard_diagnostics(
             dna,
             &parts.chains,
             &mut parts.raw_sink,
         );
-        if input.query.detail == AuditDetailLevel::Summary {
-            dna::compact_dna_report_for_summary(dna);
-        }
     }
-    parts.batch_dms = batch_dms;
-    Ok(assemble_and_finalize_audit_report(
-        input.query,
-        input.cluster_pin,
-        parts,
-        dna_report,
-    ))
+    assemble_and_finalize_audit_report(input.query, input.cluster_pin, parts, batch_dms, dna_report)
 }
 
 fn assemble_and_finalize_audit_report(
     query: &ConstructAuditQuery<'_>,
     cluster_pin: ClusterPin,
     mut parts: NormalizedReportAssembly,
+    batch_dms: chain_eval::BatchAndDmsEvalOutcome,
     dna_report: Option<ConstructDnaReportDto>,
 ) -> ConstructAuditReportDto {
     let (issues, checks) = partition_check_emissions(parts.raw_sink.into_emissions());
@@ -2721,16 +2637,8 @@ fn assemble_and_finalize_audit_report(
     };
 
     let mut report = ConstructAuditReportDto {
-        vault: query
-            .vault_name
-            .and_then(VaultLabel::sanitize)
-            .map(VaultLabel::into_string),
+        vault: query.vault_name.map(str::to_owned),
         status: ConstructPreFlightStatus::Unverified,
-        error_count: 0,
-        warning_count: 0,
-        info_count: 0,
-        skipped_count: 0,
-        pass_count: 0,
         intent: query.intent,
         host: query.host,
         novelty_status: parts.novelty_eval.novelty_status,
@@ -2747,10 +2655,11 @@ fn assemble_and_finalize_audit_report(
         checks,
         post_crop,
         chains: parts.chains,
-        batch_leaderboard_meta: parts.batch_dms.batch_leaderboard_meta,
-        batch_leaderboard: parts.batch_dms.batch_leaderboard,
-        dms_window: parts.batch_dms.dms_window,
+        batch_leaderboard_meta: batch_dms.batch_leaderboard_meta,
+        batch_leaderboard: batch_dms.batch_leaderboard,
+        dms_window: batch_dms.dms_window,
         dna: dna_report,
+        ..Default::default()
     };
     finalize_normalized_report(&mut report, query.detail, query.include_curves);
     assert_stage5_report_coherence(&report, cluster_pin, "assemble_and_finalize_audit_report");

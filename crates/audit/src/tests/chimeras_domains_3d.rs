@@ -44,7 +44,8 @@ use super::fixtures::{
     compact_alpha_hairpin_turn, cpos, cspan, default_stub_chain, default_transitive_hit,
     derive_test_biology_class, make_deep_cluster_sto, make_minimal_chain_dto, make_minimal_report,
     make_pdb_hit, mutate_ascii, nz16, open_sto_p3d_vault_unwarmed, open_sto_vault, parse_res,
-    place_atom_with_cb, shift_atoms, synthesize_compact_globular_backbone, topo_span,
+    place_atom_with_cb, shift_atoms, synthesize_colabfold_with_viability,
+    synthesize_compact_globular_backbone, topo_span,
 };
 use super::{TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::frames::{
@@ -542,16 +543,14 @@ fn wave6_p3d_seqhash64_homodimer_copy_multiplicity_and_colabfold() {
         "PARALOGOUS_SUBUNIT_COMPETITION",
         "homodimer",
     );
-    let cf_hom = fx
-        .handle
-        .service
-        .synthesize_colabfold_with_viability(
-            &hom_fasta,
-            ColabFoldSearchMode::UnpairedAndPaired,
-            NonZeroU32::new(64).expect("64"),
-            ParalogPairingStrategy::BestIdentity,
-        )
-        .expect("cf_hom");
+    let cf_hom = synthesize_colabfold_with_viability(
+        &fx.handle.service,
+        &hom_fasta,
+        ColabFoldSearchMode::UnpairedAndPaired,
+        NonZeroU32::new(64).expect("64"),
+        ParalogPairingStrategy::BestIdentity,
+    )
+    .expect("cf_hom");
     assert_eq!(
         cf_hom.viability.novelty_status,
         ConstructNoveltyStatus::AlreadySolved
@@ -613,16 +612,14 @@ fn wave6_p3d_seqhash64_heteroparalog_permutation_invariance() {
         .collect();
     assert_eq!(comp.len(), 1);
     assert!(comp[0].message.contains("Chain #1") && comp[0].message.contains("Chain #2"));
-    let cf_fwd = fx
-        .handle
-        .service
-        .synthesize_colabfold_with_viability(
-            &fasta_fwd,
-            ColabFoldSearchMode::UnpairedAndPaired,
-            NonZeroU32::new(64).expect("64"),
-            ParalogPairingStrategy::BestIdentity,
-        )
-        .expect("cf_fwd");
+    let cf_fwd = synthesize_colabfold_with_viability(
+        &fx.handle.service,
+        &fasta_fwd,
+        ColabFoldSearchMode::UnpairedAndPaired,
+        NonZeroU32::new(64).expect("64"),
+        ParalogPairingStrategy::BestIdentity,
+    )
+    .expect("cf_fwd");
     assert_has_code_str(
         &cf_fwd.viability.all_diagnostics(),
         "PARALOGOUS_SUBUNIT_COMPETITION",
@@ -816,15 +813,14 @@ fn batch4_multimer_already_solved_requires_all_subunits_and_operon_ignores_raw_s
     let fasta = format!(">Q1\n{seq_a}\n>Q2\n{seq_b}\n");
     let rep = audit_fasta(&h.service, &fasta);
     assert_eq!((rep.paired_species_count, rep.operon_pair_count), (1, 0));
-    let cf = h
-        .service
-        .synthesize_colabfold_with_viability(
-            &fasta,
-            ColabFoldSearchMode::UnpairedAndPaired,
-            NonZeroU32::new(16).expect("16"),
-            ParalogPairingStrategy::BestIdentity,
-        )
-        .expect("cf");
+    let cf = synthesize_colabfold_with_viability(
+        &h.service,
+        &fasta,
+        ColabFoldSearchMode::UnpairedAndPaired,
+        NonZeroU32::new(16).expect("16"),
+        ParalogPairingStrategy::BestIdentity,
+    )
+    .expect("cf");
     assert_eq!(
         (
             cf.viability.paired_species_count,
@@ -1560,7 +1556,8 @@ fn run_core_audit(
     crate::AuditSvc(svc)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
             prepared: &prepared,
-            input_findings: &[],
+            precomputed_partitions: None,
+            input_issues: &[],
             batch_findings: &[],
             dna_translations: &[],
             primary_clusters: &search.clusters,
@@ -1570,6 +1567,7 @@ fn run_core_audit(
             paired_msa: None,
             precomputed_paired: None,
             query: &q,
+            avoid_enzymes: &[],
             cluster_pin,
             explicit_pin_mismatch: None,
             seeded_unique_member_sid: None,
@@ -2363,7 +2361,7 @@ fn w3_unified_n1_partial_surface_abstains_and_preserves_cofactors() {
             pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask: FrameMask::falses(seq.len()),
             single_track_fold_authority: None,
-            suite: crate::diagnostics::AuditSuiteRequest::default(),
+            suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
         &mut mpnn_cache,
     );
@@ -2437,7 +2435,7 @@ fn w3_unified_n1_valid_surface_populates_template_without_projected_domains() {
             pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask: FrameMask::from_vec(vec![true; seq.len()]),
             single_track_fold_authority: None,
-            suite: crate::diagnostics::AuditSuiteRequest::default(),
+            suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
         &mut mpnn_cache,
     );
@@ -3927,7 +3925,7 @@ fn eval_composite_with_poisoned_spine(
             pdom: crate::surface_and_rescue::PdomCompletenessContext::default(),
             resolved_3d_mask,
             single_track_fold_authority: None,
-            suite: crate::diagnostics::AuditSuiteRequest::default(),
+            suite: crate::chain_eval::AuditSuiteRequest::default(),
         },
         &mut mpnn_cache,
     )
@@ -4303,14 +4301,14 @@ fn preproinsulin_and_canonical_123aa_his6_before_sp_ins_prefer_nmr_2kqp_and_pres
             (Some("2KQP_A"), 3, 0)
         );
     }
-    let ce = h
-        .service
-        .evaluate_cluster_3d_surface_and_rescue(&Cluster3dConstructEvalRequest {
+    let ce = crate::AuditSvc(&h.service).evaluate_cluster_3d_surface_and_rescue(
+        &Cluster3dConstructEvalRequest {
             cluster_id: ClusterId::new(0).expect("cid0"),
             construct_residues: &ins_res,
             intent: ConstructCompartmentIntent::Secreted,
             rescue_spec: None,
-        });
+        },
+    );
     let csurf = ce.surface_audit.expect("cluster surf");
     assert_eq!(
         (
@@ -5105,7 +5103,8 @@ fn run_core_audit_with_hits(
     crate::AuditSvc(svc)
         .build_construct_audit_report_core(crate::AuditCoreRequest {
             prepared: &prepared,
-            input_findings: &[],
+            precomputed_partitions: None,
+            input_issues: &[],
             batch_findings: &[],
             dna_translations: &[],
             primary_clusters: &search.clusters,
@@ -5115,6 +5114,7 @@ fn run_core_audit_with_hits(
             paired_msa: None,
             precomputed_paired: None,
             query: &q,
+            avoid_enzymes: &[],
             cluster_pin: ClusterPin::None,
             explicit_pin_mismatch: None,
             seeded_unique_member_sid: None,

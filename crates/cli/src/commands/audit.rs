@@ -1488,7 +1488,7 @@ mod tests {
         AuditChecksSummaryDto, AuditIssueCode, AuditIssueDto, AuditIssueSeverity, AuditPassCode,
         ChainResolvedCodesDto, ChainSurfaceAuditDto, PostCropDeltaDto,
     };
-    use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructPreFlightStatus};
+    use pvault_core::biophysics::ConstructPreFlightStatus;
     use pvault_core::types::StructureSource;
 
     fn make_minimal_audit_args() -> crate::AuditArgs {
@@ -1531,7 +1531,6 @@ mod tests {
         let prob_issue = AuditIssueDto::for_chain(
             1,
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::TopologyAndIntent,
             None,
             AuditIssueCode::TmInCytosolic,
             "1 predicted transmembrane helix detected.".to_owned(),
@@ -1554,7 +1553,6 @@ mod tests {
         let det_issue = AuditIssueDto::for_chain(
             1,
             AuditIssueSeverity::Error,
-            ConstructDiagnosticCategory::InputValidation,
             None,
             AuditIssueCode::InternalStopCodon,
             "Internal stop codon '*' found.".to_owned(),
@@ -1605,7 +1603,6 @@ mod tests {
         let args = make_minimal_audit_args();
         let raw_issue = AuditIssueDto::for_complex(
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
             AuditIssueCode::ComplexBufferPhConflict,
             "Raw subunit crashes at pH 7.40.".to_owned(),
         );
@@ -1753,25 +1750,21 @@ mod tests {
             issues: vec![
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
-                    ConstructDiagnosticCategory::EvolutionaryEpistasis,
                     AuditIssueCode::EvolutionaryFitnessDestabilizing,
                     "Severely destabilizing ΔE.".to_owned(),
                 ),
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
-                    ConstructDiagnosticCategory::EvolutionaryEpistasis,
                     AuditIssueCode::TruncatedGlobularDomain,
                     "Missing core domain.".to_owned(),
                 ),
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
-                    ConstructDiagnosticCategory::ChemicalLiability,
                     AuditIssueCode::PolyGlnAmyloidRisk,
                     "Poly-Q tract >= 36 Q.".to_owned(),
                 ),
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
-                    ConstructDiagnosticCategory::EvolutionaryEpistasis,
                     AuditIssueCode::BatchHeterogeneousFamiliesWarn,
                     "Batch contains unrelated families.".to_owned(),
                 ),

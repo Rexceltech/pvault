@@ -8,8 +8,9 @@ mod domains_linkers;
 
 pub(crate) use domains_linkers::{
     ChainDomainsAndLinkers, ChainVaultAnnotations, CompartmentHintClass, DomainEvalChainContext,
-    IgClassifyInput, ImgtVTriadCoord, LabeledDomainSpan, PdomFamilySummary, PdomSpanOrigin,
-    PreDomakPdomResult, VaultAnnotationLookupSpec, classify_ig_biology_class,
+    HydrophobicLinkerOrigin, IgClassifyInput, ImgtVTriadCoord, LabeledDomainSpan,
+    PdomFamilySummary, PdomSpanOrigin, PreDomakPdomResult, ProteaseLinkerOrigin,
+    VaultAnnotationLookupSpec, classify_hydrophobic_linker_origin, classify_ig_biology_class,
     evaluate_3d_anchored_inter_domain_linkers, extract_pre_domak_pdom_annotations,
     has_imgt_v_domain_framework_triad, is_ig_c1_set_pfam_family_name, is_ig_pfam_family_name,
     is_ig_v_or_c1_pfam_family_name, is_ig_v_set_pfam_family_name, is_igg_core_hinge_cys,

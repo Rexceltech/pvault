@@ -21,15 +21,15 @@ use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTabl
 use pvault_query::service::ConstructRescueReportDto;
 use pvault_storage::backend::VaultStorage;
 
-/// Request descriptor for [`crate::VaultAuditExt::evaluate_construct_rescue_report_for_intent`].
-pub struct ClusterRescueEvalSpec<'a> {
-    pub cluster_id: ClusterId,
-    pub construct_residues: &'a [Residue],
-    pub intent: ConstructCompartmentIntent,
-    pub clade_profile: &'a CladeConservationProfile,
-    pub hoisted: &'a HoistedClusterEpistasisTable,
-    pub max_mutations: usize,
-    pub max_patches: usize,
+/// Request descriptor for [`crate::AuditSvc::evaluate_construct_rescue_report_for_intent`].
+pub(crate) struct ClusterRescueEvalSpec<'a> {
+    pub(crate) cluster_id: ClusterId,
+    pub(crate) construct_residues: &'a [Residue],
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) clade_profile: &'a CladeConservationProfile,
+    pub(crate) hoisted: &'a HoistedClusterEpistasisTable,
+    pub(crate) max_mutations: usize,
+    pub(crate) max_patches: usize,
 }
 
 /// Minimum effective MSA depth (`Neff >= 20.0`) required to emit Goldenzweig et al. (2016)
@@ -43,7 +43,7 @@ pub(crate) const MIN_PROSS_MSA_NEFF: f32 = 20.0;
 /// domains, and standalone orphan fallback (`INV-SCI-EXTERNAL-ORACLE-1`,
 /// `INV-D2-PROSS-COLLOIDAL-GUARD-6`, `INV-W1B-IGV-PROSS-5`).
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub enum ProssRescueAbstention {
+pub(crate) enum ProssRescueAbstention {
     NoLinked3d,
     ShallowClade {
         clade_neff: f32,

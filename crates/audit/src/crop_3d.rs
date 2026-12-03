@@ -3278,6 +3278,218 @@ fn apply_confirmed_3d_idr_spans(
     confirmed_spans
 }
 
+/// Minimum number of excised protected quaternary interface residues required to warn that a
+/// soluble-core crop disrupts oligomer assembly.
+const CROP_DISRUPTS_OLIGOMER_MIN_RESIDUES: usize = 3;
+
+/// Stage-3 quaternary interface crop disruption finding evaluated out of `quaternary_interface_mask`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CropInterfaceDisruption {
+    pub(crate) rec_span: ConstructSpan1,
+    pub(crate) removed_count: usize,
+    pub(crate) span: Option<ConstructSpan1>,
+    pub(crate) has_excised_coiled_coil: bool,
+}
+
+/// Evaluates whether a recommended soluble-core crop excises `>= 3` protected quaternary interface
+/// residues outside soluble/TM/leader exemptions.
+#[must_use]
+pub(crate) fn evaluate_crop_interface_disruption(
+    chain: &crate::dto::ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    crop_decision: &crate::chain_eval::CropDecision,
+    quaternary_interface_mask: pvault_core::types::FrameMaskRef<'_, pvault_core::types::Construct>,
+) -> Option<CropInterfaceDisruption> {
+    let crop = chain.soluble_core_crop.as_ref()?;
+    let crate::chain_eval::CropDecision::Recommended { span: rec_span, .. } = *crop_decision else {
+        return None;
+    };
+    if quaternary_interface_mask.is_empty() {
+        return None;
+    }
+    let s0 = usize::from(rec_span.start_1based() - 1);
+    let e0 = usize::from(rec_span.end_1based()).min(quaternary_interface_mask.len());
+    let mut removed_count = 0usize;
+    let mut first_removed_1based = 0u16;
+    let mut last_removed_1based = 0u16;
+    for (idx, &m) in quaternary_interface_mask.as_bool_slice().iter().enumerate() {
+        if !m || (idx >= s0 && idx < e0) {
+            continue;
+        }
+        let pos_1based = u16::try_from(idx + 1).unwrap_or(u16::MAX);
+        if crop.is_soluble_tm_or_leader_exempt(pos_1based, intent) {
+            continue;
+        }
+        if removed_count == 0 {
+            first_removed_1based = pos_1based;
+        }
+        last_removed_1based = pos_1based;
+        removed_count += 1;
+    }
+    if removed_count < CROP_DISRUPTS_OLIGOMER_MIN_RESIDUES {
+        return None;
+    }
+    let has_excised_coiled_coil =
+        chain.coiled_coils > 0 && crop.has_excised_coiled_coil_span(chain.seq_len);
+    Some(CropInterfaceDisruption {
+        rec_span,
+        removed_count,
+        span: ConstructSpan1::from_raw_1based(first_removed_1based, last_removed_1based),
+        has_excised_coiled_coil,
+    })
+}
+
+/// Closed 1-byte IDR locus classification relative to the active biological window and crop decision.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IdrLocusKind {
+    ExcisedTerminal = 1,
+    RetainedInternalWithinCrop = 2,
+    RetainedFullLength = 3,
+    RetainedTerminalAbstained = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<IdrLocusKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<IdrLocusKind>>() == 1);
+
+/// Resolves the active biological window in full-length 1-based construct coordinates
+/// (`ConstructSpan1`), aligned with [`resolve_bio_target_window`] and invariant across raw
+/// (`crop.crop_applied == true`) and cropped ([`crate::chain_eval::SliceKind::CroppedCore`]) views
+/// (`INV-IDR-TERMINAL-TRUTHFULNESS-1`).
+#[must_use]
+pub(crate) fn resolve_active_bio_window(
+    chain: &crate::dto::ChainViabilityDto,
+    slice_kind: crate::chain_eval::SliceKind,
+) -> Option<ConstructSpan1> {
+    let crop = chain.soluble_core_crop.as_ref()?;
+    let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+    let base = if let Some(crop_span) = slice_kind.crop_span() {
+        crop_span
+    } else if crop.crop_applied {
+        crop.recommended_span?
+    } else {
+        ConstructSpan1::from_raw_1based(1, seq_len_u16)?
+    };
+    let mut win_s = base.start_1based();
+    let mut win_e = base.end_1based();
+    if let Some(tc) = chain
+        .cleavage_profile
+        .as_ref()
+        .and_then(|cp| cp.target_core_span)
+    {
+        let inter_s = win_s.max(tc.start_1based());
+        let inter_e = win_e.min(tc.end_1based());
+        if inter_s <= inter_e {
+            win_s = inter_s;
+            win_e = inter_e;
+        }
+    }
+    if let Some(sp) = chain.signal_peptide_cleavage_pos {
+        let post_sp = sp.get().saturating_add(1);
+        if post_sp > win_s && post_sp <= win_e {
+            win_s = post_sp;
+        }
+    }
+    ConstructSpan1::from_raw_1based(win_s, win_e)
+}
+
+#[inline]
+fn is_idr_adjacent_to_window_terminus(idr: ConstructSpan1, active_win: ConstructSpan1) -> bool {
+    if idr.end_1based() < active_win.start_1based() || idr.start_1based() > active_win.end_1based()
+    {
+        return false;
+    }
+    let s = idr.start_1based().max(active_win.start_1based());
+    let e = idr.end_1based().min(active_win.end_1based());
+    s <= active_win
+        .start_1based()
+        .saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA)
+        || e.saturating_add(TERMINAL_IDR_BOUNDARY_MARGIN_AA) >= active_win.end_1based()
+}
+
+/// Classifies a long disordered segment relative to the chain's active biological window and crop
+/// decision (`INV-IDR-TERMINAL-TRUTHFULNESS-1`).
+#[must_use]
+pub(crate) fn classify_idr_locus(
+    chain: &crate::dto::ChainViabilityDto,
+    idr_span: Option<ConstructSpan1>,
+    crop_decision: &crate::chain_eval::CropDecision,
+    slice_kind: crate::chain_eval::SliceKind,
+) -> IdrLocusKind {
+    let crop = chain.soluble_core_crop.as_ref();
+    let active_win = resolve_active_bio_window(chain, slice_kind);
+    let recommended_span = match *crop_decision {
+        crate::chain_eval::CropDecision::Recommended { span, .. } => Some(span),
+        crate::chain_eval::CropDecision::NotNeeded
+        | crate::chain_eval::CropDecision::Abstained { .. } => None,
+    };
+    if recommended_span.is_some() || slice_kind.is_cropped() {
+        let effective_rec = recommended_span
+            .or_else(|| slice_kind.crop_span())
+            .or_else(|| crop.and_then(|c| c.recommended_span));
+        if let (Some(idr), Some(rec)) = (idr_span, effective_rec)
+            && idr.start_1based() >= rec.start_1based()
+            && idr.end_1based() <= rec.end_1based()
+        {
+            if active_win.is_some_and(|win| is_idr_adjacent_to_window_terminus(idr, win)) {
+                return IdrLocusKind::RetainedTerminalAbstained;
+            }
+            return IdrLocusKind::RetainedInternalWithinCrop;
+        }
+        return if slice_kind.is_cropped() {
+            IdrLocusKind::RetainedTerminalAbstained
+        } else {
+            IdrLocusKind::ExcisedTerminal
+        };
+    }
+    if let (Some(idr), Some(win)) = (idr_span, active_win)
+        && is_idr_adjacent_to_window_terminus(idr, win)
+    {
+        return IdrLocusKind::RetainedTerminalAbstained;
+    }
+    IdrLocusKind::RetainedFullLength
+}
+
+/// Resolves the canonical `>= 50 aa` IDR span and its 3D/1D provenance (`INV-1`).
+#[must_use]
+pub(crate) fn resolve_long_idr_span_and_provenance(
+    crop: &SolubleCoreCropDto,
+) -> Option<(ConstructSpan1, DisorderSpanProvenance)> {
+    let best_confirmed = crop
+        .topology_spans
+        .iter()
+        .filter(|sp| {
+            sp.kind == TopologySpanKind::LowComplexityIdr
+                && sp.provenance == Some(DisorderSpanProvenance::Confirmed3d)
+                && sp.span.len_u16() >= 50
+        })
+        .map(|sp| sp.span)
+        .max_by_key(|s| (s.len_u16(), core::cmp::Reverse(s.start_1based())));
+    if let Some(span) = best_confirmed {
+        return Some((span, DisorderSpanProvenance::Confirmed3d));
+    }
+    crop.longest_idr_span()
+        .filter(|s| s.len_u16() >= 50)
+        .map(|span| {
+            let has_moderate_3d = crop.topology_spans.iter().any(|sp| {
+                sp.kind == TopologySpanKind::LowComplexityIdr
+                    && sp.provenance == Some(DisorderSpanProvenance::Moderate3dWith1dSignal)
+                    && sp.span.overlaps(span)
+            });
+            let has_unobserved_1d = crop.topology_spans.iter().any(|sp| {
+                sp.kind == TopologySpanKind::LowComplexityIdr
+                    && sp.provenance == Some(DisorderSpanProvenance::Fallback1d)
+                    && sp.span.overlaps(span)
+            });
+            let prov = if has_moderate_3d && !has_unobserved_1d {
+                DisorderSpanProvenance::Moderate3dWith1dSignal
+            } else {
+                DisorderSpanProvenance::Fallback1d
+            };
+            (span, prov)
+        })
+}
+
 /// Synthesizes `Confirmed3d` `LowComplexityIdr` spans (`>= 15 aa` terminal overhang, `>= 20 aa`
 /// internal loop, bridging `<= 3 aa` un-excluded non-structured micro-gaps) under the Two-Branch
 /// 3D Disorder Authority and merges them into `crop.topology_spans` with strict per-residue

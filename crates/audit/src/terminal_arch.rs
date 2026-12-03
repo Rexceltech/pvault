@@ -6,8 +6,7 @@
 //! `INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`). All wire diagnostic emission lives exclusively in
 //! `crate::diagnostics::one_d_and_topology`.
 
-use crate::chain_eval::{ChainTopologyClass, ResolvedSignalPeptide};
-use crate::diagnostics::SliceKind;
+use crate::chain_eval::{ChainTopologyClass, ResolvedSignalPeptide, SliceKind};
 use crate::dto::{AuditPolicyContext, ChainViabilityDto};
 use pvault_core::biophysics::{
     BlockedProteaseSiteDto, ConstructCompartmentIntent, DetectedTerminalTagDto, TerminalTagKind,

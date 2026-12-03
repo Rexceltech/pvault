@@ -1,4 +1,8 @@
-use super::super::diagnostics::{AuditedSlice, SliceKind, emit_slice_diagnostics};
+use super::super::chain_eval::{
+    AuditSuiteRequest, ComplexOptOutCollapseMask, OneDDiagnosticsContext, SliceKind,
+    SpCleavedCysAdjustment, VaultDepthClass,
+};
+use super::super::diagnostics::{AuditedSlice, emit_slice_diagnostics};
 use super::super::surface_and_rescue::build_single_sequence_clade_and_hoisted;
 use super::super::*;
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
@@ -6,13 +10,53 @@ use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructDiagnosticSev
 use pvault_core::types::{
     CanonicalSpan0, CentroidCol0, ClusterId, ConstructPos1, Residue, TopologyMode,
 };
-use pvault_query::reader::VaultReader;
+use pvault_query::colabfold::{
+    ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, ParalogPairingStrategy,
+};
+use pvault_query::reader::{MsaSubsamplingMode, VaultReader};
+use pvault_query::service::colabfold::ColabFoldSynthesisOptions;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
 use std::io::Cursor;
 use std::sync::Arc;
+
+pub(super) fn test_stub_chain(chain_id: u32, header: &str, seq_len: usize) -> ChainViabilityDto {
+    ChainViabilityDto::new_stub(
+        chain_id,
+        None,
+        header.to_owned(),
+        seq_len,
+        ConstructPreFlightStatus::Unverified,
+    )
+}
+
+pub(super) fn synthesize_colabfold_with_viability<S: pvault_storage::backend::VaultStorage>(
+    svc: &pvault_query::service::VaultService<S>,
+    fasta_q: &str,
+    mode: ColabFoldSearchMode,
+    max_seqs: core::num::NonZeroU32,
+    pairing_strategy: ParalogPairingStrategy,
+) -> anyhow::Result<AuditedColabFoldBundle> {
+    let env_mode = if svc.env_vaults().is_empty() || mode == ColabFoldSearchMode::PairedOnly {
+        ColabFoldEnvMode::PrimaryOnly
+    } else {
+        ColabFoldEnvMode::IncludeEnvDb
+    };
+    svc.synthesize_colabfold_with_viability_options(
+        fasta_q,
+        ColabFoldSynthesisOptions {
+            mode,
+            env_mode,
+            template_mode: ColabFoldTemplateMode::M8AndCif,
+            max_seqs,
+            pairing_strategy,
+            subsampling: MsaSubsamplingMode::default(),
+            pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassForced,
+        },
+    )
+}
 
 pub(super) fn cpos(v: u16) -> ConstructPos1 {
     ConstructPos1::new(v).expect("valid 1-based construct pos")
@@ -259,13 +303,13 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
         &emit_slice_diagnostics(&AuditedSlice {
             chain,
             slice_kind: SliceKind::FullConstruct,
-            vault_name: None,
+            vault_depth: VaultDepthClass::CuratedReference,
             chain_kind: crate::chain_eval::EvaluatedChainKind::FullProtein,
             policy: crate::AuditPolicyContext::new(intent, host, include_rescue, false),
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
-            opt_out_collapse_mask: crate::diagnostics::ComplexOptOutCollapseMask::NONE,
-            sp_cys_adjustment: &crate::diagnostics::SpCleavedCysAdjustment::None,
-            suite: crate::diagnostics::AuditSuiteRequest::default(),
+            opt_out_collapse_mask: ComplexOptOutCollapseMask::NONE,
+            sp_cys_adjustment: &SpCleavedCysAdjustment::None,
+            suite: AuditSuiteRequest::default(),
             has_explicit_parent: false,
             structural_regime: crate::chain_eval::Structural3dRegime::resolve(
                 chain.surface_audit.is_some(),
@@ -278,7 +322,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             ),
             biology: derive_test_biology_class(chain),
             preserved_leading_sp: None,
-            one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
+            one_d_ctx: OneDDiagnosticsContext::default(),
             post_sp_cys_count: chain.cys_count,
             raw_membrane_n_term_topology:
                 pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
@@ -1657,12 +1701,12 @@ pub(super) struct TestDiagFixtureSpec<'a> {
     pub(super) host: pvault_core::biophysics::ExpressionHost,
     pub(super) include_rescue: bool,
     pub(super) stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
-    pub(super) opt_out_collapse_mask: crate::diagnostics::ComplexOptOutCollapseMask,
-    pub(super) suite: crate::diagnostics::AuditSuiteRequest,
+    pub(super) opt_out_collapse_mask: ComplexOptOutCollapseMask,
+    pub(super) suite: AuditSuiteRequest,
     pub(super) has_explicit_parent: bool,
     pub(super) biology: Option<crate::chain_eval::ChainBiologyClass>,
     pub(super) structural_regime: Option<crate::chain_eval::Structural3dRegime>,
-    pub(super) one_d_ctx: crate::diagnostics::OneDDiagnosticsContext,
+    pub(super) one_d_ctx: OneDDiagnosticsContext,
     pub(super) post_sp_cys_count: Option<u16>,
     pub(super) raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology,
     pub(super) liability_motifs: &'a [super::super::chain_eval::StructuredLiabilityMotif],
@@ -1703,12 +1747,12 @@ impl<'a> TestDiagFixtureSpec<'a> {
             host: pvault_core::biophysics::ExpressionHost::Auto,
             include_rescue: false,
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
-            opt_out_collapse_mask: crate::diagnostics::ComplexOptOutCollapseMask::NONE,
-            suite: crate::diagnostics::AuditSuiteRequest::default(),
+            opt_out_collapse_mask: ComplexOptOutCollapseMask::NONE,
+            suite: AuditSuiteRequest::default(),
             has_explicit_parent: false,
             biology: None,
             structural_regime: None,
-            one_d_ctx: crate::diagnostics::OneDDiagnosticsContext::default(),
+            one_d_ctx: OneDDiagnosticsContext::default(),
             post_sp_cys_count: None,
             raw_membrane_n_term_topology:
                 pvault_core::biophysics::MembraneNTermTopology::Indeterminate,
@@ -1765,10 +1809,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
         self
     }
 
-    pub(super) fn opt_out_collapse_mask(
-        mut self,
-        mask: crate::diagnostics::ComplexOptOutCollapseMask,
-    ) -> Self {
+    pub(super) fn opt_out_collapse_mask(mut self, mask: ComplexOptOutCollapseMask) -> Self {
         self.opt_out_collapse_mask = mask;
         self
     }
@@ -1799,7 +1840,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
         self
     }
 
-    pub(super) fn one_d_ctx(mut self, ctx: crate::diagnostics::OneDDiagnosticsContext) -> Self {
+    pub(super) fn one_d_ctx(mut self, ctx: OneDDiagnosticsContext) -> Self {
         self.one_d_ctx = ctx;
         self
     }
@@ -1949,7 +1990,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
         emit_slice_diagnostics(&AuditedSlice {
             chain: self.chain,
             slice_kind: self.slice_kind,
-            vault_name: self.vault_name,
+            vault_depth: VaultDepthClass::classify_name(self.vault_name).unwrap_or_default(),
             chain_kind: self.chain_kind,
             policy: crate::AuditPolicyContext::new(
                 self.intent,
@@ -1959,7 +2000,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             ),
             stoichiometry: self.stoichiometry,
             opt_out_collapse_mask: self.opt_out_collapse_mask,
-            sp_cys_adjustment: &crate::diagnostics::SpCleavedCysAdjustment::None,
+            sp_cys_adjustment: &SpCleavedCysAdjustment::None,
             suite: self.suite,
             has_explicit_parent: self.has_explicit_parent,
             structural_regime: self.structural_regime.unwrap_or_else(|| {

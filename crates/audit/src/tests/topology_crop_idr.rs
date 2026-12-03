@@ -13,11 +13,11 @@ use crate::chain_eval::outcomes::{CropDecision, CropReason};
 use crate::chain_eval::{
     ChainBiologyClass, ChainTopologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
     ContextualMotifContext, FitnessEvalOutcome, InterchainDisulfideCoverage, LinkerEvalOutcome,
-    MultiDomainFitnessAccumulator, PrecomputedChainSpine, ProssDeepCladeEvidence,
-    RescueTrackOutcome, SolubleCropAbstentionReason, SurfaceCysEval, Tm3dChainEvalCache,
-    TmSpan3dEnvironment, apply_3d_tm_corroboration_and_globular_filter,
-    classify_tm_helix_3d_slab_evidence, compute_domain_cover_windows, partition_chain_motifs,
-    scan_sequence_motifs_with_projected_3di,
+    MultiDomainFitnessAccumulator, OneDDiagnosticsContext, PrecomputedChainSpine,
+    ProssDeepCladeEvidence, RescueTrackOutcome, SliceKind, SolubleCropAbstentionReason,
+    SurfaceCysEval, Tm3dChainEvalCache, TmSpan3dEnvironment,
+    apply_3d_tm_corroboration_and_globular_filter, classify_tm_helix_3d_slab_evidence,
+    compute_domain_cover_windows, partition_chain_motifs, scan_sequence_motifs_with_projected_3di,
 };
 use crate::crop_3d::{
     FourLayerCropInput, GlobularFoldAuthority, PredictedSpClampOutcome, Tm3dTemplateTrack,
@@ -28,9 +28,7 @@ use crate::crop_3d::{
     resolve_intent_crop_decision, score_nterm_cut_candidate,
 };
 use crate::diagnostics::complex_buffer::emit_multimer_buffer_and_colysis_diagnostics;
-use crate::diagnostics::{
-    CheckEmission, DiagnosticSink, OneDDiagnosticsContext, SliceKind, dedup_post_crop_against_raw,
-};
+use crate::diagnostics::{CheckEmission, DiagnosticSink, dedup_post_crop_against_raw};
 use crate::domak_3d::{Domak3dInput, segment_domains_domak_3d};
 use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance,
@@ -53,11 +51,11 @@ use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto, ProssRescueMutationDto, 
 use pvault_core::biophysics::ExpressionHost;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageEvalOptions, CleavageMatureProfileDto,
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, DisorderSpanProvenance, IsoelectricBufferAuditDto,
-    MembraneNTermTopology, NglycOccupancyTier, ProtectedCoreAnchor, RemovedFunctionalMotifDto,
-    SignalPeptideOverride, SolubleCoreCropDto, SolubleCoreCropRequest, TerminalBoundaryCapAuditDto,
-    Tm3dSlabEvidence, TmSpanOverride, TopologySpanDto, TopologySpanKind, compute_soluble_core_crop,
+    ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
+    DisorderSpanProvenance, IsoelectricBufferAuditDto, MembraneNTermTopology, NglycOccupancyTier,
+    ProtectedCoreAnchor, RemovedFunctionalMotifDto, SignalPeptideOverride, SolubleCoreCropDto,
+    SolubleCoreCropRequest, TerminalBoundaryCapAuditDto, Tm3dSlabEvidence, TmSpanOverride,
+    TopologySpanDto, TopologySpanKind, compute_soluble_core_crop,
     compute_soluble_core_crop_with_anchors_sp_and_intent, compute_soluble_core_crop_with_request,
     evaluate_isoelectric_buffer_audit, is_within_tm_clearance_1based,
     predict_membrane_n_term_topology,
@@ -310,7 +308,7 @@ fn make_holo_p3d_ctx(
 }
 
 fn synth_panel(
-    header: &str,
+    _header: &str,
     raw: &[Residue],
     intent: ConstructCompartmentIntent,
     crop: &SolubleCoreCropDto,
@@ -319,8 +317,7 @@ fn synth_panel(
     clade_and_cols: Option<(&CladeConservationProfile, &[Option<CentroidCol0>])>,
 ) -> Vec<crate::dto::SynthesizedConstructVariantDto> {
     let crop_decision = resolve_intent_crop_decision(crop, intent, None, None);
-    synthesize_variant_panel_with_context(&VariantSynthesisContext {
-        header,
+    synthesize_variant_panel(&VariantSynthesisContext {
         raw_residues: raw,
         raw_termini: SequenceTermini::BOTH_INTACT,
         intent,
@@ -337,6 +334,7 @@ fn synth_panel(
         authoritative_baseline_verdict: None,
         cleaved_mature_span: None,
         crop_decision: &crop_decision,
+        protected_cys: crate::variants::VariantProtectedCys::NONE,
     })
 }
 
@@ -719,12 +717,14 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
         ],
         Vec::new(),
     );
-    let panel = synthesize_variant_panel_from_components(
+    let panel = synth_panel(
         "test_crop_rebase",
         &raw_residues,
+        ConstructCompartmentIntent::Cytosolic,
         &crop,
         Some(&surf),
         Some(&rescue),
+        None,
     );
     let cons = panel
         .iter()
@@ -1536,11 +1536,10 @@ fn edge_case_1b_1c_surface_audit_raw_cys_alignment_and_cropped_complex_ph_sweep(
 #[test]
 fn wave1c_dedup_post_crop_anchor_and_presence_only_pass_exemption() {
     let ch = make_idr_test_chain(150, (1, 30), true, (31, 150), None);
-    let mk_issue = |sev, cat, span, code, msg: &str| {
+    let mk_issue = |sev, span, code, msg: &str| {
         CheckEmission::from_issue(AuditIssueDto::for_chain(
             ch.chain_id,
             sev,
-            cat,
             span,
             code,
             msg.to_owned(),
@@ -1553,7 +1552,6 @@ fn wave1c_dedup_post_crop_anchor_and_presence_only_pass_exemption() {
     let raw_warn = vec![
         mk_issue(
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::CleavageAndTermini,
             Some(cspan(5, 10)),
             AuditIssueCode::EndogenousProteaseCleavageSite,
             "Tail Furin site",
@@ -5693,7 +5691,7 @@ fn nit3_prokaryotic_eukaryotic_nuclear_motif_suppression_and_dto_issue_lockstep(
     let mut ch = minimal_chain_dto(120);
     ch.soluble_core_crop = Some(crop);
     let diags = TestDiagFixtureSpec::new(&ch)
-        .slice_kind(crate::diagnostics::SliceKind::CroppedCore {
+        .slice_kind(crate::chain_eval::SliceKind::CroppedCore {
             crop_span: cspan(35, 120),
             raw_has_native_leading_sp: false,
         })

@@ -5,11 +5,11 @@
 //! mutating state or performing I/O (`INV-W4-7`, `INV-COH-41-ORPHAN-CLUSTER-DMS-EXCLUSIVITY-1`,
 //! `INV-W3B-BUFFER-SSOT-1`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`).
 
-use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode, canonical_f32_bits};
+use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode, issue_multisets_equal};
 use crate::dto::{
     AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditReportDto,
-    ConstructDomainSource, DiagnosticAction, DiagnosticActionKind, SharedPdbAssemblyDto,
-    SynthesizedConstructVariantDto, SynthesizedVariantKind,
+    ConstructDomainSource, DiagnosticAction, SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
+    SynthesizedVariantKind,
 };
 use crate::multimer::{ChainConflictCompartment, classify_chain_conflict_compartment};
 use pvault_3d::{SERP_TREVINO_GUARD_MEAN_SAP_THRESHOLD, is_trevino_forbidden_mutation};
@@ -20,7 +20,7 @@ use pvault_core::biophysics::{
 use pvault_core::epistasis::{
     BatchRankingMode, BatchVariantStatus, FitnessScope, FitnessSource, MutationalEffectClass,
 };
-use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
+use pvault_core::types::{ConstructPos1, Residue};
 use std::collections::HashSet;
 
 use CoherenceViolationKind as K;
@@ -919,54 +919,6 @@ fn check_multimer_stoichiometry_and_buffer(report: &ConstructAuditReportDto, out
     }
 }
 
-type WireIssueKey<'a> = (
-    AuditIssueSeverity,
-    u8,
-    Option<ConstructSpan1>,
-    &'a str,
-    Option<&'a str>,
-    Option<&'static str>,
-    Option<&'a str>,
-    Option<u32>,
-    [Option<(&'a str, u32, &'a str)>; pvault_core::biophysics::MAX_DIAGNOSTIC_EVIDENCE_TERMS],
-);
-
-fn wire_issue_key(d: &AuditIssueDto) -> WireIssueKey<'_> {
-    let mut terms = [None; pvault_core::biophysics::MAX_DIAGNOSTIC_EVIDENCE_TERMS];
-    for (slot, t) in terms.iter_mut().zip(d.evidence_terms.iter()) {
-        *slot = Some((
-            t.source.as_str(),
-            canonical_f32_bits(t.delta_log_odds),
-            t.detail.as_str(),
-        ));
-    }
-    (
-        d.severity,
-        d.category as u8,
-        d.span,
-        d.message.as_str(),
-        d.remediation.as_deref(),
-        d.action_kind.map(DiagnosticActionKind::as_str),
-        d.action_payload.as_deref(),
-        d.posterior_probability.map(canonical_f32_bits),
-        terms,
-    )
-}
-
-fn wire_issue_multisets_equal(raw_rows: &[&AuditIssueDto], post_rows: &[&AuditIssueDto]) -> bool {
-    if raw_rows.len() != post_rows.len() {
-        return false;
-    }
-    if raw_rows.len() == 1 {
-        return wire_issue_key(raw_rows[0]) == wire_issue_key(post_rows[0]);
-    }
-    let mut r: Vec<_> = raw_rows.iter().map(|d| wire_issue_key(d)).collect();
-    let mut p: Vec<_> = post_rows.iter().map(|d| wire_issue_key(d)).collect();
-    r.sort_unstable();
-    p.sort_unstable();
-    r == p
-}
-
 fn check_post_crop_headers(
     report: &ConstructAuditReportDto,
     pc: &crate::dto::PostCropDeltaDto,
@@ -1058,7 +1010,7 @@ fn check_post_crop_parity(report: &ConstructAuditReportDto, out: &mut Out) {
             .iter()
             .filter(|d| d.chain_id == Some(cid) && d.code == code)
             .collect();
-        if raw_rows.is_empty() || !wire_issue_multisets_equal(&raw_rows, &post_rows) {
+        if raw_rows.is_empty() || !issue_multisets_equal(&raw_rows, &post_rows) {
             continue;
         }
         let raw_has_ew = report.issues.iter().any(|d| {

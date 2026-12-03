@@ -47,10 +47,7 @@ use crate::surface_and_rescue::{
 use crate::tests::fixtures::{
     Chain3dSurfaceAndContacts, RescueEval3dContext, evaluate_standalone_3d_rescue_without_cluster,
 };
-use crate::variants::{
-    VariantProtectedCys, synthesize_chain_variant_panel,
-    synthesize_variant_panel_with_protected_cys,
-};
+use crate::variants::{VariantProtectedCys, synthesize_chain_variant_panel};
 use pvault_3d::nerf::{BackboneResidueAtoms, PolymerGapRun, synthesize_ideal_backbone};
 use pvault_3d::{CysRedoxState, DisulfideCysPairDto, ExposedFreeCysDto, ResidueSpatialHotspot};
 use pvault_core::biophysics::{
@@ -834,18 +831,29 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
             .any(|c| c.residue_1based.get() == 10)
     );
     let crop_dto = compute_soluble_core_crop(PolypeptideSlice::cropped(&cropped_689));
-    let no_clade = synthesize_variant_panel_from_components(
-        "DAG1_30_718",
-        &cropped_689,
-        &crop_dto,
-        Some(&surf),
-        None,
-    );
+    let no_clade = synthesize_variant_panel(&VariantSynthesisContext {
+        raw_residues: &cropped_689,
+        raw_termini: PolypeptideSlice::cropped(&cropped_689).termini(),
+        intent: Intent::Cytosolic,
+        soluble_core_crop: &crop_dto,
+        surface_audit: Some(&surf),
+        construct_rescue: None,
+        clade_profile: None,
+        aligned_query_cols: None,
+        quaternary_interface_mask: FrameMaskRef::empty(),
+        cofactor_pocket_mask: FrameMaskRef::empty(),
+        include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
+        crop_decision: &CropDecision::NotNeeded,
+        protected_cys: VariantProtectedCys::NONE,
+    });
     assert!(!no_clade.iter().any(|v| v.variant_id == "cys_scrubbed"));
 
     let (clade, aligned_cols) = make_unconserved_cys_clade(&cropped_689);
-    let variants = synthesize_variant_panel_with_context(&VariantSynthesisContext {
-        header: "DAG1_30_718",
+    let variants = synthesize_variant_panel(&VariantSynthesisContext {
         raw_residues: &cropped_689,
         raw_termini: PolypeptideSlice::cropped(&cropped_689).termini(),
         intent: Intent::Cytosolic,
@@ -862,6 +870,7 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
         authoritative_baseline_verdict: None,
         cleaved_mature_span: None,
         crop_decision: &CropDecision::NotNeeded,
+        protected_cys: VariantProtectedCys::NONE,
     });
     let cys_seq = variants
         .iter()
@@ -1225,12 +1234,14 @@ fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_sl
             AuditIssueCode::LongDisorderedSegment,
             "rigid idr",
         );
-        let ce = svc_rigid.evaluate_cluster_3d_surface_and_rescue(&Cluster3dConstructEvalRequest {
-            cluster_id: ClusterId::ZERO,
-            construct_residues: &residues,
-            intent,
-            rescue_spec: None,
-        });
+        let ce = crate::AuditSvc(&svc_rigid).evaluate_cluster_3d_surface_and_rescue(
+            &Cluster3dConstructEvalRequest {
+                cluster_id: ClusterId::ZERO,
+                construct_residues: &residues,
+                intent,
+                rescue_spec: None,
+            },
+        );
         assert!(
             !ce.soluble_core_crop
                 .topology_spans
@@ -1304,12 +1315,14 @@ fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchor
                 || d.message.contains("uncleaved hydrophobic signal peptide"))
     );
 
-    let ce = svc.evaluate_cluster_3d_surface_and_rescue(&Cluster3dConstructEvalRequest {
-        cluster_id: ClusterId::ZERO,
-        construct_residues: &parse_res(sp_mimic_dom),
-        intent: Intent::Cytosolic,
-        rescue_spec: None,
-    });
+    let ce = crate::AuditSvc(&svc).evaluate_cluster_3d_surface_and_rescue(
+        &Cluster3dConstructEvalRequest {
+            cluster_id: ClusterId::ZERO,
+            construct_residues: &parse_res(sp_mimic_dom),
+            intent: Intent::Cytosolic,
+            rescue_spec: None,
+        },
+    );
     assert_eq!(ce.soluble_core_crop.signal_peptide_cleavage_pos, None);
 
     let rep_raw0 = audit_fasta(&svc, sp_mimic_dom);
@@ -1517,7 +1530,7 @@ fn make_wave3_metal_atom(
 }
 
 fn synth_cys_panel(
-    header: &str,
+    _header: &str,
     seq: &[Residue],
     surf: &ChainSurfaceAuditDto,
     clade: &CladeConservationProfile,
@@ -1525,8 +1538,7 @@ fn synth_cys_panel(
     iface_mask: &[bool],
 ) -> Vec<SynthesizedConstructVariantDto> {
     let crop = compute_soluble_core_crop(PolypeptideSlice::full_length(seq));
-    synthesize_variant_panel_with_context(&VariantSynthesisContext {
-        header,
+    synthesize_variant_panel(&VariantSynthesisContext {
         raw_residues: seq,
         raw_termini: SequenceTermini::BOTH_INTACT,
         intent: Intent::Cytosolic,
@@ -1543,6 +1555,7 @@ fn synth_cys_panel(
         authoritative_baseline_verdict: None,
         cleaved_mature_span: None,
         crop_decision: &CropDecision::NotNeeded,
+        protected_cys: VariantProtectedCys::NONE,
     })
 }
 
@@ -3210,8 +3223,7 @@ fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_
     let (clade, aligned_cols) = make_unconserved_cys_clade(&seq);
     let mut pocket_mask = vec![false; seq.len()];
     pocket_mask[5] = true;
-    let panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
-        header: "NAD_ACTIVE_CYS",
+    let panel = synthesize_variant_panel(&VariantSynthesisContext {
         raw_residues: &seq,
         raw_termini: SequenceTermini::BOTH_INTACT,
         intent: Intent::Cytosolic,
@@ -3228,6 +3240,7 @@ fn pr3_cys_scrubbed_respects_cofactor_pocket_mask_and_short_low_plddt_preserves_
         authoritative_baseline_verdict: None,
         cleaved_mature_span: None,
         crop_decision: &CropDecision::NotNeeded,
+        protected_cys: VariantProtectedCys::NONE,
     });
     let cys_var = panel
         .iter()
@@ -3867,8 +3880,7 @@ fn edge_case_4_trimmed_terminal_disulfide_masks_only_cropped_cys_in_wt_cropped_c
 
     let crop_dec =
         crate::crop_3d::resolve_intent_crop_decision(&crop, Intent::Cytosolic, None, None);
-    let panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
-        header: "TRIM_SS_TEST",
+    let panel = synthesize_variant_panel(&VariantSynthesisContext {
         raw_residues: &raw_seq2,
         raw_termini: SequenceTermini::BOTH_INTACT,
         intent: Intent::Cytosolic,
@@ -3885,6 +3897,7 @@ fn edge_case_4_trimmed_terminal_disulfide_masks_only_cropped_cys_in_wt_cropped_c
         authoritative_baseline_verdict: None,
         cleaved_mature_span: None,
         crop_decision: &crop_dec,
+        protected_cys: VariantProtectedCys::NONE,
     });
     let wt_crop = panel
         .iter()
@@ -5341,32 +5354,29 @@ fn w2b_inv1_rw1_mixed_protected_and_genuine_free_cys_scrubbed_parity() {
 
     let (prof, aligned_cols) = make_clade_profile(seq.len(), 25.0, &[], 20);
     let crop = empty_crop_dto();
-    let vars = synthesize_variant_panel_with_protected_cys(
-        &VariantSynthesisContext {
-            header: "TRASTUZUMAB_HC",
-            raw_residues: &seq,
-            raw_termini: SequenceTermini::BOTH_INTACT,
-            intent: Intent::Secreted,
-            soluble_core_crop: &crop,
-            crop_decision: &CropDecision::NotNeeded,
-            surface_audit: Some(&surf_mix),
-            construct_rescue: None,
-            clade_profile: Some(&prof),
-            aligned_query_cols: Some(&aligned_cols),
-            quaternary_interface_mask: FrameMaskRef::empty(),
-            cofactor_pocket_mask: FrameMaskRef::empty(),
-            include_mutagenic_rescue: true,
-            raw_non_titratable_cys_masked: 0,
-            cropped_non_titratable_cys_masked: 0,
-            authoritative_baseline_verdict: None,
-            cleaved_mature_span: None,
-        },
-        VariantProtectedCys {
+    let vars = synthesize_variant_panel(&VariantSynthesisContext {
+        raw_residues: &seq,
+        raw_termini: SequenceTermini::BOTH_INTACT,
+        intent: Intent::Secreted,
+        soluble_core_crop: &crop,
+        crop_decision: &CropDecision::NotNeeded,
+        surface_audit: Some(&surf_mix),
+        construct_rescue: None,
+        clade_profile: Some(&prof),
+        aligned_query_cols: Some(&aligned_cols),
+        quaternary_interface_mask: FrameMaskRef::empty(),
+        cofactor_pocket_mask: FrameMaskRef::empty(),
+        include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
+        protected_cys: VariantProtectedCys {
             ig_class: IgBiologyClass::FullIgHeavy,
             putative_lowres_conserved_disulfides: &[],
             monomeric_secreted_protected_cys: &[ch1_cys220, hinge_c226, hinge_c229],
         },
-    );
+    });
     let mutated: Vec<ConstructPos1> = vars
         .iter()
         .find(|v| v.variant_id == "cys_scrubbed")
@@ -5427,7 +5437,6 @@ fn w2b_inv1_rw1_coherence_rule32_multicopy_and_h1l1() {
     let mut hinge_iss = AuditIssueDto::for_chain(
         1,
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::SurfaceAndDisulfide,
         None,
         AuditIssueCode::ExposedFreeCysteine3d,
         "Verified exposed free Cys180; protected IgG hinge [Cys226, Cys229].".to_owned(),
@@ -5482,7 +5491,6 @@ fn w2b_inv1_rw1_coherence_rule32_composite_h2l2() {
     let mut comp_iss = AuditIssueDto::for_chain(
         1,
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::SurfaceAndDisulfide,
         None,
         AuditIssueCode::ExposedFreeCysteine3d,
         "Verified exposed free Cys180; protected monomeric [Cys260].".to_owned(),
@@ -6307,33 +6315,30 @@ fn wave2_pr4_req3a_igg1_h1l1_cys_scrubbed_excludes_hinge_and_rule32_catches_viol
 
     let (prof, aligned_cols) = make_clade_profile(450, 25.0, &[], 20);
     let crop = empty_crop_dto();
-    let synth = |header: &str, surf: &ChainSurfaceAuditDto| {
-        synthesize_variant_panel_with_protected_cys(
-            &VariantSynthesisContext {
-                header,
-                raw_residues: &hc,
-                raw_termini: SequenceTermini::BOTH_INTACT,
-                intent: Intent::Secreted,
-                soluble_core_crop: &crop,
-                crop_decision: &CropDecision::NotNeeded,
-                surface_audit: Some(surf),
-                construct_rescue: None,
-                clade_profile: Some(&prof),
-                aligned_query_cols: Some(&aligned_cols),
-                quaternary_interface_mask: FrameMaskRef::empty(),
-                cofactor_pocket_mask: FrameMaskRef::empty(),
-                include_mutagenic_rescue: true,
-                raw_non_titratable_cys_masked: 0,
-                cropped_non_titratable_cys_masked: 0,
-                authoritative_baseline_verdict: None,
-                cleaved_mature_span: None,
-            },
-            VariantProtectedCys {
+    let synth = |_header: &str, surf: &ChainSurfaceAuditDto| {
+        synthesize_variant_panel(&VariantSynthesisContext {
+            raw_residues: &hc,
+            raw_termini: SequenceTermini::BOTH_INTACT,
+            intent: Intent::Secreted,
+            soluble_core_crop: &crop,
+            crop_decision: &CropDecision::NotNeeded,
+            surface_audit: Some(surf),
+            construct_rescue: None,
+            clade_profile: Some(&prof),
+            aligned_query_cols: Some(&aligned_cols),
+            quaternary_interface_mask: FrameMaskRef::empty(),
+            cofactor_pocket_mask: FrameMaskRef::empty(),
+            include_mutagenic_rescue: true,
+            raw_non_titratable_cys_masked: 0,
+            cropped_non_titratable_cys_masked: 0,
+            authoritative_baseline_verdict: None,
+            cleaved_mature_span: None,
+            protected_cys: VariantProtectedCys {
                 ig_class: IgBiologyClass::FullIgHeavy,
                 putative_lowres_conserved_disulfides: &[],
                 monomeric_secreted_protected_cys: &[],
             },
-        )
+        })
     };
 
     let mut surf = ChainSurfaceAuditDto {
@@ -7462,8 +7467,7 @@ fn audit_ki01_membrane_intent_retires_cys_scrubbed_while_preserving_wt_cropped_c
 
     // Even when a direct caller passes `include_mutagenic_rescue = true` under `Membrane` intent,
     // `cys_scrubbed` is strictly suppressed while `wt_cropped_core` is preserved.
-    let mem_panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
-        header: "BETA2AR_MEM",
+    let mem_panel = synthesize_variant_panel(&VariantSynthesisContext {
         raw_residues: &seq,
         raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
         intent: Intent::Membrane,
@@ -7480,6 +7484,7 @@ fn audit_ki01_membrane_intent_retires_cys_scrubbed_while_preserving_wt_cropped_c
         cropped_non_titratable_cys_masked: 0,
         authoritative_baseline_verdict: None,
         cleaved_mature_span: None,
+        protected_cys: VariantProtectedCys::NONE,
     });
     assert!(
         mem_panel.iter().any(|v| v.variant_id == "wt_cropped_core"),
@@ -7491,8 +7496,7 @@ fn audit_ki01_membrane_intent_retires_cys_scrubbed_while_preserving_wt_cropped_c
     );
 
     // Control: the identical fixture under Cytosolic intent still synthesizes `cys_scrubbed`.
-    let cyto_panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
-        header: "CYTO_CTRL",
+    let cyto_panel = synthesize_variant_panel(&VariantSynthesisContext {
         raw_residues: &seq,
         raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
         intent: Intent::Cytosolic,
@@ -7509,6 +7513,7 @@ fn audit_ki01_membrane_intent_retires_cys_scrubbed_while_preserving_wt_cropped_c
         cropped_non_titratable_cys_masked: 0,
         authoritative_baseline_verdict: None,
         cleaved_mature_span: None,
+        protected_cys: VariantProtectedCys::NONE,
     });
     assert!(
         cyto_panel.iter().any(|v| v.variant_id == "cys_scrubbed"),

@@ -4624,6 +4624,103 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
+/// Closed 1-byte origin classifier for [`pvault_core::biophysics::LinkerClass::HydrophobicCollapseRisk`]
+/// entries (`size_of::<Option<Self>>() == 1`), separating native inter-domain hydrophobic hinges
+/// (`Info`) from engineered synthetic hydrophobic linkers (`Warning`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HydrophobicLinkerOrigin {
+    NaturalDomainGap = 1,
+    EngineeredSynthetic = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<HydrophobicLinkerOrigin>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<HydrophobicLinkerOrigin>>() == 1);
+
+/// Classifies a `HydrophobicCollapseRisk` inter-domain linker as either an engineered synthetic
+/// spacer or a native domain-gap hydrophobic hinge.
+#[must_use]
+pub(crate) fn classify_hydrophobic_linker_origin(
+    domains: &[crate::dto::ConstructDomainSpanDto],
+    lnk: &pvault_core::biophysics::InterDomainLinkerAuditDto,
+) -> HydrophobicLinkerOrigin {
+    let has_synthetic_spacer_motif = lnk.sequence.contains("GGGGS")
+        || lnk.sequence.contains("EAAAK")
+        || lnk.sequence.contains("GSAGSA");
+    if has_synthetic_spacer_motif || domains.len() < 2 {
+        return HydrophobicLinkerOrigin::EngineeredSynthetic;
+    }
+    let mut intervals: Vec<(u16, u16)> = domains
+        .iter()
+        .map(|d| (d.span.start_1based(), d.span.end_1based()))
+        .collect();
+    intervals.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    let in_natural_domain_gap = merged.windows(2).any(|w| {
+        let gap_start = w[0].1.saturating_add(1);
+        let gap_end = w[1].0.saturating_sub(1);
+        let exact_gap = gap_start <= gap_end
+            && lnk.span.start_1based() >= gap_start
+            && lnk.span.end_1based() <= gap_end;
+        let dssp_tightened_gap = lnk.span.start_1based() > w[0].0
+            && lnk.span.end_1based() < w[1].1
+            && lnk.span.start_1based() <= w[1].0
+            && lnk.span.end_1based() >= w[0].1;
+        exact_gap || dssp_tightened_gap
+    });
+    if in_natural_domain_gap {
+        HydrophobicLinkerOrigin::NaturalDomainGap
+    } else {
+        HydrophobicLinkerOrigin::EngineeredSynthetic
+    }
+}
+
+/// Closed 1-byte severity authority for protease-bearing inter-domain linkers (`AUDIT-KI-04`
+/// Part 1).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum ProteaseLinkerOrigin {
+    NaturalSingleTemplate = 1,
+    EngineeredOrCompositeChimera = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ProteaseLinkerOrigin>() == 1);
+
+impl ProteaseLinkerOrigin {
+    #[inline]
+    #[must_use]
+    pub(crate) fn classify(
+        linker_class: pvault_core::biophysics::LinkerClass,
+        protease_liability: &str,
+    ) -> Self {
+        use pvault_core::biophysics::LinkerClass;
+
+        match linker_class {
+            LinkerClass::NaturalInterdomain => {
+                if protease_liability == crate::chain_eval::COMPOSITE_CHIMERA_FURIN_LIABILITY_LABEL
+                {
+                    Self::EngineeredOrCompositeChimera
+                } else {
+                    Self::NaturalSingleTemplate
+                }
+            }
+            LinkerClass::FlexibleGs
+            | LinkerClass::RigidHelicalEaaak
+            | LinkerClass::RigidProlinePapap
+            | LinkerClass::HydrophobicCollapseRisk => Self::EngineeredOrCompositeChimera,
+        }
+    }
+}
+
 #[cfg(test)]
 mod pdom_truncation_tests {
     use super::*;

@@ -1330,14 +1330,11 @@ mod pass1_batch_tests {
         with_evidence: bool,
     ) -> pvault_audit::AuditIssueDto {
         use pvault_audit::{AuditIssueCode, AuditIssueDto, AuditIssueSeverity};
-        use pvault_core::biophysics::{
-            CalibratedDiagnosticEvidence, ConstructDiagnosticCategory, DiagnosticEvidenceTermDto,
-        };
+        use pvault_core::biophysics::{CalibratedDiagnosticEvidence, DiagnosticEvidenceTermDto};
 
         let issue = AuditIssueDto::for_chain(
             1,
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::TopologyAndIntent,
             None,
             AuditIssueCode::TmInCytosolic,
             format!("TM helix #{idx} detected: {}", "m".repeat(msg_pad)),

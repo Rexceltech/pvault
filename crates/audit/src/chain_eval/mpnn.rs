@@ -3,7 +3,7 @@
 //! `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`).
 
 use super::outcomes::{FitnessEvalOutcome, ReferenceAnchor};
-use crate::diagnostics::canonical_f32_bits;
+use crate::dto::canonical_f32_bits;
 #[cfg(test)]
 use pvault_3d::compute_spatial_conservation_and_hse;
 use pvault_3d::hse::{

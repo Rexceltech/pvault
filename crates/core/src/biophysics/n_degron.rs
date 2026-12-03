@@ -356,6 +356,39 @@ pub struct NDegronAuditDto {
 }
 
 impl NDegronAuditDto {
+    /// Returns `true` iff `ch` is one of the 13 canonical Varshavsky (2024) primary/secondary/tertiary
+    /// Arg/N-degron destabilizing N-terminal residues (`R, K, H, L, F, W, Y, I, D, E, N, Q, C`).
+    #[inline]
+    #[must_use]
+    pub const fn is_varshavsky_arg_n_degron_char(ch: char) -> bool {
+        matches!(
+            ch,
+            'R' | 'K' | 'H' | 'L' | 'F' | 'W' | 'Y' | 'I' | 'D' | 'E' | 'N' | 'Q' | 'C'
+        )
+    }
+
+    /// Returns `true` iff bare initiator `Met1` prepending remains destabilizing in eukaryotes
+    /// (retaining `Met-Phi`/`Met-basic` or undergoing `MAP` excision to re-expose `Cys`/`Gly` or
+    /// `Pro`; `INV-MISSING-MET-NDEGRON-RECONCILE-4`).
+    #[inline]
+    #[must_use]
+    pub const fn is_eukaryotic_bare_met_destabilized(first_res: char, nd: Option<&Self>) -> bool {
+        if matches!(
+            first_res,
+            'R' | 'K' | 'L' | 'F' | 'W' | 'Y' | 'I' | 'C' | 'P' | 'G'
+        ) {
+            return true;
+        }
+        match nd {
+            Some(n) => {
+                n.is_p1_prime_proline_degron()
+                    || n.is_p2_prime_proline_degron()
+                    || n.is_glycine_n_degron()
+            }
+            None => false,
+        }
+    }
+
     /// Returns `true` iff direct expression exposes a destabilizing N-degron in either *E. coli*
     /// or eukaryotic hosts.
     #[inline]

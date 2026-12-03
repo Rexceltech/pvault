@@ -860,7 +860,6 @@ mod tests {
     use super::*;
     use crate::handle_store::AuditReportStore;
     use pvault_audit::{AuditIssueDto, ChainViabilityDto};
-    use pvault_core::biophysics::ConstructDiagnosticCategory;
     use serde_json::json;
 
     fn make_synthetic_report(
@@ -919,7 +918,6 @@ mod tests {
             issues.push(AuditIssueDto::for_chain(
                 cid,
                 AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::BufferAndIsoelectric,
                 None,
                 AuditIssueCode::IsoelectricCrashPh74,
                 format!(
@@ -1086,7 +1084,6 @@ mod tests {
                 AuditIssueDto::for_chain(
                     cid,
                     AuditIssueSeverity::Warning,
-                    ConstructDiagnosticCategory::TopologyAndIntent,
                     None,
                     AuditIssueCode::TmInCytosolic,
                     format!("Predicted TM helix #{idx} detected in cytosolic intent."),

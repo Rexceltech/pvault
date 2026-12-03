@@ -2,7 +2,9 @@
 //! (`pvault_query::service::audit::variants`).
 
 use super::chain_eval::{CropDecision, IgBiologyClass};
-use super::crop_3d::{crop_decision_variant_span, resolve_intent_crop_decision};
+use super::crop_3d::crop_decision_variant_span;
+#[cfg(test)]
+use super::crop_3d::resolve_intent_crop_decision;
 #[cfg(test)]
 use super::dto::ChainViabilityDto;
 use super::dto::{
@@ -29,49 +31,65 @@ pub(super) fn synthesize_chain_variant_panel(
     let Some(crop) = chain.soluble_core_crop.as_ref() else {
         return Vec::new();
     };
-    synthesize_variant_panel_from_components(
-        &chain.header,
+    let decision =
+        resolve_intent_crop_decision(crop, ConstructCompartmentIntent::Cytosolic, None, None);
+    synthesize_variant_panel(&VariantSynthesisContext {
         raw_residues,
-        crop,
-        chain.surface_audit.as_ref(),
-        chain.construct_rescue.as_ref(),
-    )
+        raw_termini: SequenceTermini::BOTH_INTACT,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        soluble_core_crop: crop,
+        crop_decision: &decision,
+        surface_audit: chain.surface_audit.as_ref(),
+        construct_rescue: chain.construct_rescue.as_ref(),
+        clade_profile: None,
+        aligned_query_cols: None,
+        quaternary_interface_mask: FrameMaskRef::empty(),
+        cofactor_pocket_mask: FrameMaskRef::empty(),
+        include_mutagenic_rescue: true,
+        raw_non_titratable_cys_masked: 0,
+        cropped_non_titratable_cys_masked: 0,
+        authoritative_baseline_verdict: None,
+        cleaved_mature_span: None,
+        protected_cys: VariantProtectedCys::default(),
+    })
 }
 
 /// Shared borrowed context for conservation-, metal-, and interface-gated construct variant
 /// synthesis (`INV-WAVE3-MUTABILITY-GATE-2`, `INV-SEAM-6`).
-pub struct VariantSynthesisContext<'a> {
-    pub header: &'a str,
-    pub raw_residues: &'a [Residue],
-    pub raw_termini: SequenceTermini,
-    pub intent: ConstructCompartmentIntent,
-    pub soluble_core_crop: &'a SolubleCoreCropDto,
+pub(crate) struct VariantSynthesisContext<'a> {
+    pub(crate) raw_residues: &'a [Residue],
+    pub(crate) raw_termini: SequenceTermini,
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) soluble_core_crop: &'a SolubleCoreCropDto,
     /// Single-source pre-resolved [`CropDecision`] shared with diagnostics (`INV-SEAM-6`).
-    pub crop_decision: &'a CropDecision,
-    pub surface_audit: Option<&'a ChainSurfaceAuditDto>,
-    pub construct_rescue: Option<&'a ConstructRescueReportDto>,
-    pub clade_profile: Option<&'a CladeConservationProfile>,
-    pub aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
-    pub quaternary_interface_mask: FrameMaskRef<'a, Construct>,
+    pub(crate) crop_decision: &'a CropDecision,
+    pub(crate) surface_audit: Option<&'a ChainSurfaceAuditDto>,
+    pub(crate) construct_rescue: Option<&'a ConstructRescueReportDto>,
+    pub(crate) clade_profile: Option<&'a CladeConservationProfile>,
+    pub(crate) aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
+    pub(crate) quaternary_interface_mask: FrameMaskRef<'a, Construct>,
     /// Non-metal biological cofactor pocket residues (`PV3DCOF1` / `pdb100`-propagated) protected
     /// from mutagenic rescue (`PROSS`/`cys_scrubbed`) without inflating monomeric
     /// `protected_interface_residues_count`.
-    pub cofactor_pocket_mask: FrameMaskRef<'a, Construct>,
+    pub(crate) cofactor_pocket_mask: FrameMaskRef<'a, Construct>,
     /// When `false` (`ConstructAuditQuery.include_rescue == false`), only the non-mutating
     /// `wt_cropped_core` variant is emitted (`INV-WAVE5-OPTION-A-RESCUE-OPTIN-6`).
-    pub include_mutagenic_rescue: bool,
+    pub(crate) include_mutagenic_rescue: bool,
     /// Number of non-titratable disulfide/metal-coordinated cysteines masked in the full-length
     /// construct (`INV-4`).
-    pub raw_non_titratable_cys_masked: u16,
+    pub(crate) raw_non_titratable_cys_masked: u16,
     /// Number of non-titratable disulfide/metal-coordinated cysteines masked strictly inside
     /// `soluble_core_crop.recommended_span` (`INV-4`).
-    pub cropped_non_titratable_cys_masked: u16,
+    pub(crate) cropped_non_titratable_cys_masked: u16,
     /// Authoritative uncropped chain baseline buffer verdict (`cropped_buffer_audit.or(buffer_audit)`)
     /// keeping `coherence.rs` Rule 5 in exact lockstep whenever `wt_cropped_core` is omitted.
-    pub authoritative_baseline_verdict: Option<BufferZoneVerdict>,
+    pub(crate) authoritative_baseline_verdict: Option<BufferZoneVerdict>,
     /// Post-cleavage mature span when N- or C-terminal proteolytic/signal-peptide cleavage
     /// occurred, enabling lockstep precursor + mature colloidal protection on uncropped chains.
-    pub cleaved_mature_span: Option<ConstructSpan1>,
+    pub(crate) cleaved_mature_span: Option<ConstructSpan1>,
+    /// Native `IgG` core-hinge, low-res putative conserved disulfide, and monomeric-guarded
+    /// cysteines excluded from `Cys -> Ser/Ala` scrubbing (`INV-HINGE-CYS-SCRUB-EXCLUSION-3`).
+    pub(crate) protected_cys: VariantProtectedCys<'a>,
 }
 
 /// Resolved variant composition frame derived once from [`crate::chain_eval::CropDecision`]
@@ -235,6 +253,15 @@ pub(crate) struct VariantProtectedCys<'a> {
     pub(crate) monomeric_secreted_protected_cys: &'a [ConstructPos1],
 }
 
+#[cfg(test)]
+impl VariantProtectedCys<'static> {
+    pub(crate) const NONE: Self = Self {
+        ig_class: IgBiologyClass::None,
+        putative_lowres_conserved_disulfides: &[],
+        monomeric_secreted_protected_cys: &[],
+    };
+}
+
 fn collect_gated_cys_scrub_candidates(
     ctx: &VariantSynthesisContext<'_>,
     surf: &ChainSurfaceAuditDto,
@@ -303,61 +330,14 @@ fn collect_gated_cys_scrub_candidates(
 }
 
 /// Synthesizes up to 5 actionable construct variants (`wt_cropped_core`, `cys_scrubbed`,
-/// `pross_conservative`, `pross_aggressive`, `serp_crystallography`) from 1D/3D/evolutionary audit outputs (`RM-116`).
-#[must_use]
-pub fn synthesize_variant_panel_from_components(
-    header: &str,
-    raw_residues: &[Residue],
-    soluble_core_crop: &SolubleCoreCropDto,
-    surface_audit: Option<&ChainSurfaceAuditDto>,
-    construct_rescue: Option<&ConstructRescueReportDto>,
-) -> Vec<SynthesizedConstructVariantDto> {
-    let decision = resolve_intent_crop_decision(
-        soluble_core_crop,
-        ConstructCompartmentIntent::Cytosolic,
-        None,
-        None,
-    );
-    synthesize_variant_panel_with_context(&VariantSynthesisContext {
-        header,
-        raw_residues,
-        raw_termini: SequenceTermini::BOTH_INTACT,
-        intent: ConstructCompartmentIntent::Cytosolic,
-        soluble_core_crop,
-        crop_decision: &decision,
-        surface_audit,
-        construct_rescue,
-        clade_profile: None,
-        aligned_query_cols: None,
-        quaternary_interface_mask: FrameMaskRef::empty(),
-        cofactor_pocket_mask: FrameMaskRef::empty(),
-        include_mutagenic_rescue: true,
-        raw_non_titratable_cys_masked: 0,
-        cropped_non_titratable_cys_masked: 0,
-        authoritative_baseline_verdict: None,
-        cleaved_mature_span: None,
-    })
-}
-
-/// Synthesizes up to 5 actionable construct variants (`wt_cropped_core`, `cys_scrubbed`,
 /// `pross_conservative`, `pross_aggressive`, `serp_crystallography`) enforcing clade conservation,
 /// 3D metal coordination, quaternary interface mutability gates (`INV-WAVE3-MUTABILITY-GATE-2`),
-/// intent-safe [`crate::chain_eval::CropDecision`] boundaries, and cropped-core rescue composition
-/// (`INV-W4B-VARIANT-COMPOSE-2`).
+/// intent-safe [`crate::chain_eval::CropDecision`] boundaries, cropped-core rescue composition
+/// (`INV-W4B-VARIANT-COMPOSE-2`), and [`VariantProtectedCys`] exclusions
+/// (`INV-HINGE-CYS-SCRUB-EXCLUSION-3`, `INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
 #[must_use]
-pub fn synthesize_variant_panel_with_context(
+pub(crate) fn synthesize_variant_panel(
     ctx: &VariantSynthesisContext<'_>,
-) -> Vec<SynthesizedConstructVariantDto> {
-    synthesize_variant_panel_with_protected_cys(ctx, VariantProtectedCys::default())
-}
-
-/// Internal entry point honoring [`VariantProtectedCys`] (native `IgG` core-hinge cysteines and
-/// low-resolution putative conserved disulfide pairs; `INV-HINGE-CYS-SCRUB-EXCLUSION-3`,
-/// `INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
-#[must_use]
-pub(crate) fn synthesize_variant_panel_with_protected_cys(
-    ctx: &VariantSynthesisContext<'_>,
-    protected_cys: VariantProtectedCys<'_>,
 ) -> Vec<SynthesizedConstructVariantDto> {
     let raw_residues = ctx.raw_residues;
     if raw_residues.is_empty() {
@@ -394,7 +374,13 @@ pub(crate) fn synthesize_variant_panel_with_protected_cys(
     if !ctx.include_mutagenic_rescue {
         return panel;
     }
-    append_cys_scrubbed_variant(ctx, colloidal_gate, wt_baseline, protected_cys, &mut panel);
+    append_cys_scrubbed_variant(
+        ctx,
+        colloidal_gate,
+        wt_baseline,
+        ctx.protected_cys,
+        &mut panel,
+    );
 
     if let Some(rescue) = ctx.construct_rescue {
         append_pross_and_serp_variants(

@@ -582,6 +582,30 @@ pub(crate) struct TractHazards {
     pub(crate) aromatic_run_span: Option<ConstructSpan1>,
 }
 
+impl TractHazards {
+    /// Returns `true` iff the chain's mature `A280` molar absorptivity exceeds `1200 M^-1 cm^-1 / aa`
+    /// (extreme Trp/Tyr-enriched aromatic composition).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_high_aromatic_molar_absorptivity(
+        chain: &crate::dto::ChainViabilityDto,
+    ) -> bool {
+        let Some(cp) = chain.cleavage_profile.as_ref() else {
+            return false;
+        };
+        let len = usize::from(cp.mature_len).max(chain.seq_len);
+        len > 0 && usize::try_from(cp.mature_a280_molar).unwrap_or(0) >= len.saturating_mul(1200)
+    }
+
+    /// Returns `true` iff either an explicit `[FWY]` homopolymer run or high aromatic molar
+    /// absorptivity indicates aromatic π-stacking insolubility.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_aromatic_insoluble(self, chain: &crate::dto::ChainViabilityDto) -> bool {
+        self.aromatic_run_span.is_some() || Self::is_high_aromatic_molar_absorptivity(chain)
+    }
+}
+
 /// Maximum cargo residue length (`< 120 aa`) below which an outer-membrane compartment hint
 /// lacking an explicit β-barrel Pfam domain (`PF01389`/`CL0193`) is guarded against short
 /// α-helical coiled-coil or Signal Peptidase II lipobox outer-membrane lipoproteins (e.g.
@@ -891,6 +915,240 @@ impl ChainBiologyClass {
             compartment_flags: self.compartment_flags,
             authoritative_kingdom: self.authoritative_kingdom,
             taxonomic_kingdom: self.taxonomic_kingdom,
+        }
+    }
+}
+
+/// Minimum number of mature confident-lumenal `N-{P}-[ST]-{P}` sequons triggering eukaryotic
+/// glycoprotein host-incompatibility guidance under explicit `ExpressionHost::EColi`
+/// (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+pub(crate) const EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS: u8 = 2;
+
+/// Closed 1-byte mechanism classifier for
+/// [`HostCompatibilityOutcome::EukaryoticSecretedBiologicInProkaryoticHost`]
+/// (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EukaryoticInProkaryoticReason {
+    NativeSignalPeptideOnly = 1,
+    ObligateNGlycosylationOnly = 2,
+    NativeSignalPeptideAndObligateNGlycosylation = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<EukaryoticInProkaryoticReason>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<EukaryoticInProkaryoticReason>>() == 1);
+
+/// Cohesive stack-`Copy` inputs to [`HostCompatibilityOutcome::evaluate`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostCompatibilityEvalInput {
+    pub(crate) canonical_leader: Option<pvault_core::biophysics::ExpressionLeaderKind>,
+    pub(crate) sp_span: Option<ConstructSpan1>,
+    pub(crate) policy: crate::dto::AuditPolicyContext,
+    pub(crate) authoritative_kingdom: TaxonomicKingdom,
+    pub(crate) mature_nglyc_count: u8,
+}
+
+/// Cohesive stack-`Copy` spans used to anchor `HOST_EXPRESSION_INCOMPATIBILITY` diagnostics.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostCompatibilityEmitSpans {
+    pub(crate) sp_span: Option<ConstructSpan1>,
+    pub(crate) first_nglyc_span: Option<ConstructSpan1>,
+}
+
+/// Preserved leading signal peptide provenance forwarded onto `SliceKind::CroppedCore` strictly
+/// when `CropDecision::Recommended { preserve_native_sp_in_variant: true, .. }` retains the raw
+/// `1..=sp_end` leader on `wt_cropped_core` (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PreservedLeadingSp {
+    pub(crate) span: ConstructSpan1,
+    pub(crate) canonical_leader: Option<pvault_core::biophysics::ExpressionLeaderKind>,
+}
+
+const _: () = assert!(core::mem::size_of::<PreservedLeadingSp>() <= 6);
+const _: () = assert!(core::mem::size_of::<Option<PreservedLeadingSp>>() <= 6);
+
+/// Cohesive borrowed host-biology context passed into signal-peptide diagnostics.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct HostBiologySpContext<'a> {
+    pub(crate) authoritative_kingdom: TaxonomicKingdom,
+    pub(crate) nglyc_sites: &'a [super::motifs::ClassifiedNglycSite],
+    pub(crate) sp_posterior: Option<&'a pvault_core::biophysics::NTermSpVsTm1Posterior>,
+    pub(crate) preserved_leading_sp: Option<PreservedLeadingSp>,
+}
+
+/// Closed classification of host-expression compatibility for a construct chain (`P1-1` &
+/// `AUDIT-KI-02`, `INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HostCompatibilityOutcome {
+    Compatible,
+    CanonicalLeaderHostMismatch {
+        leader_kind: pvault_core::biophysics::ExpressionLeaderKind,
+        expected_host: pvault_core::biophysics::ExpressionHost,
+        requested_host: pvault_core::biophysics::ExpressionHost,
+    },
+    EukaryoticSecretedBiologicInProkaryoticHost {
+        kingdom: TaxonomicKingdom,
+        reason: EukaryoticInProkaryoticReason,
+        mature_nglyc_count: u8,
+    },
+}
+
+const _: () = assert!(core::mem::size_of::<HostCompatibilityOutcome>() <= 4);
+
+impl HostCompatibilityOutcome {
+    /// Evaluates canonical secretion leader compatibility (takes precedence) and cross-kingdom
+    /// eukaryotic-in-*E. coli* compatibility (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn evaluate(input: HostCompatibilityEvalInput) -> Self {
+        use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
+
+        if matches!(input.policy.intent, ConstructCompartmentIntent::Cytosolic)
+            || matches!(input.policy.host, ExpressionHost::Auto)
+        {
+            return Self::Compatible;
+        }
+        if let Some(leader_kind) = input.canonical_leader {
+            let expected_host = leader_kind.expected_host();
+            if expected_host as u8 != input.policy.host as u8 {
+                return Self::CanonicalLeaderHostMismatch {
+                    leader_kind,
+                    expected_host,
+                    requested_host: input.policy.host,
+                };
+            }
+        }
+        if matches!(input.policy.host, ExpressionHost::EColi)
+            && matches!(input.policy.intent, ConstructCompartmentIntent::Secreted)
+            && input.authoritative_kingdom.is_eukaryotic()
+        {
+            let has_native_euk_sp = input.sp_span.is_some() && input.canonical_leader.is_none();
+            let has_obligate_nglyc =
+                input.mature_nglyc_count >= EUKARYOTIC_OBLIGATE_NGLYC_MIN_SEQUONS;
+            let reason = match (has_native_euk_sp, has_obligate_nglyc) {
+                (true, true) => Some(
+                    EukaryoticInProkaryoticReason::NativeSignalPeptideAndObligateNGlycosylation,
+                ),
+                (true, false) => Some(EukaryoticInProkaryoticReason::NativeSignalPeptideOnly),
+                (false, true) => Some(EukaryoticInProkaryoticReason::ObligateNGlycosylationOnly),
+                (false, false) => None,
+            };
+            if let Some(reason) = reason {
+                return Self::EukaryoticSecretedBiologicInProkaryoticHost {
+                    kingdom: input.authoritative_kingdom,
+                    reason,
+                    mature_nglyc_count: input.mature_nglyc_count,
+                };
+            }
+        }
+        Self::Compatible
+    }
+
+    /// Returns `true` iff this outcome invalidates the detected signal peptide itself (suppressing
+    /// `AuditPassCode::SignalPeptideDetected`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn suppresses_signal_peptide_pass(self) -> bool {
+        matches!(
+            self,
+            Self::CanonicalLeaderHostMismatch { .. }
+                | Self::EukaryoticSecretedBiologicInProkaryoticHost {
+                    reason: EukaryoticInProkaryoticReason::NativeSignalPeptideOnly
+                        | EukaryoticInProkaryoticReason::NativeSignalPeptideAndObligateNGlycosylation,
+                    ..
+                }
+        )
+    }
+}
+
+/// Counts confident-lumenal mature `N-{P}-[ST]-{P}` sequons (saturating at `u8::MAX`) and captures
+/// the first sequon span for diagnostic anchoring (`INV-AUDIT-KI02-CROSS-KINGDOM-HOST-1`).
+#[inline]
+#[must_use]
+pub(crate) fn count_confident_mature_nglyc(
+    nglyc_sites: &[super::motifs::ClassifiedNglycSite],
+) -> (u8, Option<ConstructSpan1>) {
+    let mut count = 0u8;
+    let mut first_span: Option<ConstructSpan1> = None;
+    for site in nglyc_sites {
+        if site.loop_sidedness_tier
+            == pvault_core::biophysics::BayesianDecisionTier::ConfidentPositive
+        {
+            if first_span.is_none() {
+                first_span = Some(site.span);
+            }
+            count = count.saturating_add(1);
+        }
+    }
+    (count, first_span)
+}
+
+/// Single-authority predicate governing BOTH `N_DEGRON_SKIPPED` diagnostic emission and
+/// `cleavage_profile.{mature_n_degron, n_degron_summary}` DTO clearing (`INV-PR3-RW16-NDEGRON-CLEAR-8`).
+#[inline]
+#[must_use]
+pub(crate) fn is_cytosolic_n_degron_skipped(
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    biology: ChainBiologyClass,
+    raw_membrane_n_term_topology: pvault_core::biophysics::MembraneNTermTopology,
+) -> bool {
+    intent == pvault_core::biophysics::ConstructCompartmentIntent::Secreted
+        || (intent == pvault_core::biophysics::ConstructCompartmentIntent::Membrane
+            && (biology.signal_peptide.is_active()
+                || raw_membrane_n_term_topology
+                    == pvault_core::biophysics::MembraneNTermTopology::LumenalOrPeriplasmicOutside))
+}
+
+/// Disjoint presentation classification for [`SequenceComplexityClass::LowComplexity`].
+///
+/// Partitions strictly at `shannon_entropy_milli_bits <= 500` vs `> 500` because
+/// `classify_sequence_complexity` rounds `h in [0.4995, 0.5000)` to `Some(500)`, while Stage 4's
+/// domainless periodic tandem-repeat promotion clamps its `milli_bits` payload to `>= 501`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum LowComplexityPresentation {
+    CysHomopolymerBound,
+    LowEntropyHomopolymer { bits: f32 },
+    DomainlessPeriodicTandemRepeat { bits: f32 },
+}
+
+impl LowComplexityPresentation {
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_complexity(complexity: SequenceComplexityClass) -> Option<Self> {
+        let SequenceComplexityClass::LowComplexity {
+            shannon_entropy_milli_bits,
+        } = complexity
+        else {
+            return None;
+        };
+        Some(match shannon_entropy_milli_bits {
+            None => Self::CysHomopolymerBound,
+            Some(milli) if milli <= 500 => Self::LowEntropyHomopolymer {
+                bits: f32::from(milli) / 1000.0,
+            },
+            Some(milli) => Self::DomainlessPeriodicTandemRepeat {
+                bits: f32::from(milli) / 1000.0,
+            },
+        })
+    }
+
+    /// Formats the canonical Wootton–Federhen 20-AA Shannon entropy clause shared across
+    /// boundary-cap, low-complexity homopolymer, and Protein-Sol skip diagnostics.
+    #[must_use]
+    pub(crate) fn entropy_clause(self) -> String {
+        let floor = pvault_core::biophysics::SEG_APPLICABILITY_MIN_ENTROPY_BITS;
+        match self {
+            Self::LowEntropyHomopolymer { bits } => {
+                format!(
+                    "Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits < {floor:.2} bits"
+                )
+            }
+            Self::CysHomopolymerBound => format!(
+                "Wootton–Federhen 20-AA Shannon entropy upper bound H < {floor:.2} bits from Cys-dominated homopolymer composition"
+            ),
+            Self::DomainlessPeriodicTandemRepeat { bits } => {
+                format!("Wootton–Federhen 20-AA Shannon entropy H = {bits:.2} bits")
+            }
         }
     }
 }

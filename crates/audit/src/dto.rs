@@ -21,6 +21,19 @@ use pvault_query::service::ConstructRescueReportDto;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
+/// Canonical IEEE-754 `f32` bit pattern collapsing `-0.0` to `+0.0` and all `NaN`s to `u32::MAX`.
+#[inline]
+#[must_use]
+pub(crate) const fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        u32::MAX
+    } else if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
 /// Canonical zero-allocation lowercase wire serde codec for `Option<StructureSource>` mapping
 /// every [`StructureSource::ALL`] variant 1-to-1 with [`StructureSource::as_str`] (`INV-SEAM-1`).
 pub mod opt_structure_source_wire {
@@ -49,59 +62,24 @@ pub mod opt_structure_source_wire {
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<StructureSource>, D::Error> {
-        struct OptVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for OptVisitor {
-            type Value = Option<StructureSource>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("null or a canonical lowercase StructureSource token")
-            }
-
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_some<D: Deserializer<'de>>(
-                self,
-                deserializer: D,
-            ) -> Result<Self::Value, D::Error> {
-                deserializer.deserialize_str(StrVisitor).map(Some)
-            }
-        }
-
-        struct StrVisitor;
-
-        impl serde::de::Visitor<'_> for StrVisitor {
-            type Value = StructureSource;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a canonical lowercase StructureSource token")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                parse_wire_token(v).ok_or_else(|| {
-                    E::unknown_variant(
-                        v,
-                        &[
-                            "pdb100",
-                            "afdb_swissprot",
-                            "esmfold",
-                            "afdb_proteome",
-                            "boltz",
-                            "alphafold3",
-                            "custom",
-                        ],
-                    )
-                })
-            }
-        }
-
-        deserializer.deserialize_option(OptVisitor)
+        use serde::Deserialize as _;
+        let Some(raw) = Option::<std::borrow::Cow<'de, str>>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        parse_wire_token(&raw).map(Some).ok_or_else(|| {
+            serde::de::Error::unknown_variant(
+                &raw,
+                &[
+                    "pdb100",
+                    "afdb_swissprot",
+                    "esmfold",
+                    "afdb_proteome",
+                    "boltz",
+                    "alphafold3",
+                    "custom",
+                ],
+            )
+        })
     }
 }
 
@@ -466,7 +444,7 @@ impl CofactorAnnotationDto {
     #[inline]
     #[must_use]
     pub(crate) fn is_actionable_o2_labile_fes(&self) -> bool {
-        crate::multimer::is_o2_labile_fes_hint(&self.label)
+        crate::chain_eval::holo_propagate::is_o2_labile_fes_hint(&self.label)
             && (self.provenance != CofactorProvenance::Motif1d
                 || self.fe_s_ligation_support == FeSLigationSupport::VerifiedOrMotifSupported)
     }
@@ -687,21 +665,6 @@ impl DiagnosticActionKind {
             Self::CropSolubleCore => "crop_soluble_core",
         }
     }
-
-    /// Parses a wire string token into a typed [`DiagnosticActionKind`].
-    #[inline]
-    #[must_use]
-    pub fn from_str_token(raw: &str) -> Option<Self> {
-        match raw {
-            "crop_core" => Some(Self::CropCore),
-            "strip_signal" => Some(Self::StripSignal),
-            "switch_intent" => Some(Self::SwitchIntent),
-            "apply_pross" => Some(Self::ApplyPross),
-            "open_pdb" => Some(Self::OpenPdb),
-            "crop_soluble_core" => Some(Self::CropSolubleCore),
-            _ => None,
-        }
-    }
 }
 
 impl_str_backed_enum_traits!(DiagnosticActionKind);
@@ -769,11 +732,7 @@ impl DiagnosticAction {
                 }
             }
             DiagnosticActionKind::ApplyPross => Some(Self::ApplyPross(payload.to_owned())),
-            DiagnosticActionKind::OpenPdb => {
-                let b = payload.trim().as_bytes();
-                (b.len() == 4 && b.iter().all(u8::is_ascii_alphanumeric))
-                    .then(|| Self::OpenPdb([b[0], b[1], b[2], b[3]]))
-            }
+            DiagnosticActionKind::OpenPdb => Self::open_pdb_from_str(payload),
         }
     }
 
@@ -964,16 +923,22 @@ impl ChainViabilityDto {
             || self.primary_template.is_some()
     }
 
-    /// Projects a sequence-identical homomer copy (`identical_to_chain_id.is_some()`) into a
-    /// compact wire stub carrying strictly `{ chain_id, identical_to_chain_id, header, seq_len,
-    /// status }` (`INV-AUDIT-HOMOMER-STUB-3`).
+    /// Constructs a compact 5-field stub [`ChainViabilityDto`] carrying strictly
+    /// `{ chain_id, identical_to_chain_id, header, seq_len, status }` (`INV-AUDIT-HOMOMER-STUB-3`),
+    /// shared by direct homomer-copy emission, Stage-0 short-circuited chains, and `to_homomer_stub`.
     #[must_use]
-    pub fn to_homomer_stub(&self) -> Self {
+    pub(crate) fn new_stub(
+        chain_id: u32,
+        identical_to_chain_id: Option<u32>,
+        header: String,
+        seq_len: usize,
+        status: ConstructPreFlightStatus,
+    ) -> Self {
         Self {
-            chain_id: self.chain_id,
-            identical_to_chain_id: self.identical_to_chain_id,
-            header: self.header.clone(),
-            seq_len: self.seq_len,
+            chain_id,
+            identical_to_chain_id,
+            header,
+            seq_len,
             matched_accession: None,
             matched_seq_id: None,
             cluster_id: None,
@@ -992,7 +957,7 @@ impl ChainViabilityDto {
             net_charge_ph74: None,
             protein_sol_score: None,
             primary_template: None,
-            status: self.status,
+            status,
             liability_motifs: Vec::new(),
             compartment_hints: Vec::new(),
             cofactors: Vec::new(),
@@ -1014,6 +979,20 @@ impl ChainViabilityDto {
             epistasis_gating_mode: None,
             epistasis: None,
         }
+    }
+
+    /// Projects a sequence-identical homomer copy (`identical_to_chain_id.is_some()`) into a
+    /// compact wire stub carrying strictly `{ chain_id, identical_to_chain_id, header, seq_len,
+    /// status }` (`INV-AUDIT-HOMOMER-STUB-3`).
+    #[must_use]
+    pub fn to_homomer_stub(&self) -> Self {
+        Self::new_stub(
+            self.chain_id,
+            self.identical_to_chain_id,
+            self.header.clone(),
+            self.seq_len,
+            self.status,
+        )
     }
 }
 
@@ -1089,21 +1068,21 @@ impl AuditIssueDto {
         self.chain_id == Some(chain_id) || self.chain_ids.contains(&chain_id)
     }
 
-    /// Constructs a chain-scoped actionable issue.
+    /// Constructs an actionable issue scoped to `chain_id` (`Some(cid)` or complex `None`),
+    /// deriving `category` from [`AuditIssueCode::category`] (`INV-AUDIT-STAGE-SSOT-4`).
     #[inline]
     #[must_use]
-    pub fn for_chain(
-        chain_id: u32,
+    pub fn for_scope(
+        chain_id: Option<u32>,
         severity: AuditIssueSeverity,
-        category: ConstructDiagnosticCategory,
         span: Option<ConstructSpan1>,
         code: AuditIssueCode,
         message: String,
     ) -> Self {
         Self {
             severity,
-            category,
-            chain_id: Some(chain_id),
+            category: code.category(),
+            chain_id,
             chain_ids: Vec::new(),
             span,
             code,
@@ -1116,29 +1095,29 @@ impl AuditIssueDto {
         }
     }
 
-    /// Constructs an assembly/report-scoped actionable issue (`chain_id: None`).
+    /// Constructs a chain-scoped actionable issue deriving `category` from [`AuditIssueCode::category`].
+    #[inline]
+    #[must_use]
+    pub fn for_chain(
+        chain_id: u32,
+        severity: AuditIssueSeverity,
+        span: Option<ConstructSpan1>,
+        code: AuditIssueCode,
+        message: String,
+    ) -> Self {
+        Self::for_scope(Some(chain_id), severity, span, code, message)
+    }
+
+    /// Constructs an assembly/report-scoped actionable issue (`chain_id: None`) deriving `category`
+    /// from [`AuditIssueCode::category`].
     #[inline]
     #[must_use]
     pub fn for_complex(
         severity: AuditIssueSeverity,
-        category: ConstructDiagnosticCategory,
         code: AuditIssueCode,
         message: String,
     ) -> Self {
-        Self {
-            severity,
-            category,
-            chain_id: None,
-            chain_ids: Vec::new(),
-            span: None,
-            code,
-            message,
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-            posterior_probability: None,
-            evidence_terms: Vec::new(),
-        }
+        Self::for_scope(None, severity, None, code, message)
     }
 
     /// Attaches normalized (non-zero, ascending, deduplicated) 1-based chain IDs referenced by
@@ -1166,15 +1145,6 @@ impl AuditIssueDto {
     #[must_use]
     pub fn with_opt_remediation(mut self, remediation: Option<String>) -> Self {
         self.remediation = remediation;
-        self
-    }
-
-    /// Attaches a typed one-click remediation action and payload.
-    #[inline]
-    #[must_use]
-    pub fn with_action(mut self, kind: DiagnosticActionKind, payload: impl Into<String>) -> Self {
-        self.action_kind = Some(kind);
-        self.action_payload = Some(payload.into());
         self
     }
 
@@ -1217,6 +1187,19 @@ impl AuditIssueDto {
         self.posterior_probability = evidence.posterior_probability;
         self.evidence_terms = evidence.evidence_terms;
         self
+    }
+
+    /// Attaches optional calibrated glass-box posterior probability and `<= 4` evidence terms.
+    #[inline]
+    #[must_use]
+    pub fn with_opt_calibrated_evidence(
+        self,
+        evidence: Option<pvault_core::biophysics::CalibratedDiagnosticEvidence>,
+    ) -> Self {
+        match evidence {
+            Some(ev) => self.with_calibrated_evidence(ev),
+            None => self,
+        }
     }
 }
 
@@ -1293,6 +1276,24 @@ pub struct AuditChecksSummaryDto {
 }
 
 impl AuditChecksSummaryDto {
+    /// Sorts and deduplicates `passed`, `chain_passed`, and `skipped` in canonical wire order.
+    pub(crate) fn sort_and_dedup(&mut self) {
+        self.passed.sort_unstable();
+        self.passed.dedup();
+        for entry in &mut self.chain_passed {
+            entry.codes.sort_unstable();
+            entry.codes.dedup();
+        }
+        self.chain_passed.retain(|e| !e.codes.is_empty());
+        self.chain_passed.sort_by_key(|e| e.chain_id);
+        self.skipped.sort_by(|a, b| {
+            a.chain_id
+                .cmp(&b.chain_id)
+                .then_with(|| a.code.cmp(&b.code))
+                .then_with(|| a.reason.cmp(&b.reason))
+        });
+    }
+
     /// Returns `true` iff no complex passed, per-chain passed, or skipped checks are recorded.
     #[inline]
     #[must_use]
@@ -1535,7 +1536,7 @@ pub type ComplexViabilityReportDto = ConstructAuditReportDto;
 /// Guarantees by construction that `effective_host == host.resolve_effective(intent)` across
 /// all diagnostic, DTO gating, wire normalization, and multimer stages.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct AuditPolicyContext {
+pub(crate) struct AuditPolicyContext {
     pub intent: ConstructCompartmentIntent,
     pub host: ExpressionHost,
     pub effective_host: EffectiveExpressionHost,
@@ -1547,7 +1548,7 @@ impl AuditPolicyContext {
     /// Constructs a policy context deriving `effective_host` deterministically from `(host, intent)`.
     #[inline]
     #[must_use]
-    pub const fn new(
+    pub(crate) const fn new(
         intent: ConstructCompartmentIntent,
         host: ExpressionHost,
         include_rescue: bool,
@@ -1563,16 +1564,17 @@ impl AuditPolicyContext {
     }
 
     /// Shorthand for default `Auto` host with rescue and epistasis disabled.
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub const fn for_intent(intent: ConstructCompartmentIntent) -> Self {
+    pub(crate) const fn for_intent(intent: ConstructCompartmentIntent) -> Self {
         Self::new(intent, ExpressionHost::Auto, false, false)
     }
 
     /// Derives an [`AuditPolicyContext`] directly from a [`ConstructAuditQuery`].
     #[inline]
     #[must_use]
-    pub const fn from_query(query: &ConstructAuditQuery<'_>) -> Self {
+    pub(crate) const fn from_query(query: &ConstructAuditQuery<'_>) -> Self {
         Self::new(
             query.intent,
             query.host,
@@ -1584,7 +1586,7 @@ impl AuditPolicyContext {
     /// Returns `true` iff the Hebditch et al. (2017) *E. coli* `Protein-Sol` model applies.
     #[inline]
     #[must_use]
-    pub const fn runs_ecoli_protein_sol(self) -> bool {
+    pub(crate) const fn runs_ecoli_protein_sol(self) -> bool {
         self.effective_host.runs_ecoli_protein_sol(self.intent)
     }
 }
@@ -1957,7 +1959,7 @@ impl<'a> ConstructAuditQuery<'a> {
     /// Returns the derived [`AuditPolicyContext`] for this query.
     #[inline]
     #[must_use]
-    pub const fn policy(&self) -> AuditPolicyContext {
+    pub(crate) const fn policy(&self) -> AuditPolicyContext {
         AuditPolicyContext::from_query(self)
     }
 

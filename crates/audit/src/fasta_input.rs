@@ -2,11 +2,10 @@
 
 use super::chain_eval::ShortCircuitReason;
 use super::diagnostics::input_and_suite::{
-    InputValidationFinding, materialize_input_validation_issues,
+    InputValidationFinding, SequenceOrigin, materialize_input_validation_issues,
 };
 use super::dto::{
-    AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, ChainViabilityDto,
-    ConstructAuditReportDto, ConstructNoveltyStatus,
+    AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, ChainViabilityDto, ConstructAuditReportDto,
 };
 use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructPreFlightStatus};
 use pvault_core::types::Residue;
@@ -16,15 +15,15 @@ use pvault_query::colabfold::{ParsedFastaChain, sanitize_glued_sv_suffix};
 pub const MAX_AUDIT_CHAINS: usize = 16;
 
 /// Maximum total amino-acid residues supported across all chains in a single Construct Audit request (`16,384`).
-pub const MAX_AUDIT_RESIDUES: usize = 16_384;
+pub(crate) const MAX_AUDIT_RESIDUES: usize = 16_384;
 
 /// Maximum cleaned nucleotide bases accepted per chain prior to ORF/Frame1 translation
 /// (`16,384 aa * 3 + 3 bp stop = 49,155 bp`; `INV-DNA-PRE-RESIDUE-STAGE-3`).
-pub const MAX_DNA_INPUT_BP_PER_CHAIN: usize = MAX_AUDIT_RESIDUES * 3 + 3;
+pub(crate) const MAX_DNA_INPUT_BP_PER_CHAIN: usize = MAX_AUDIT_RESIDUES * 3 + 3;
 
 /// Maximum cumulative cleaned nucleotide bases accepted across all chains prior to ORF scanning
 /// (`256 KiB`; `INV-DNA-PRE-RESIDUE-STAGE-3`).
-pub const MAX_DNA_INPUT_TOTAL_BP: usize = 256 * 1024;
+pub(crate) const MAX_DNA_INPUT_TOTAL_BP: usize = 256 * 1024;
 
 /// Per-chain DNA translation record produced in the pre-residue stage (`INV-DNA-PRE-RESIDUE-STAGE-3`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,25 +40,23 @@ pub(crate) enum ChainIngressClass {
 }
 
 /// Parsed multi-chain FASTA / raw amino-acid result alongside non-fatal input validation issues,
-/// typed Stage-0 findings, per-chain ingress classifications, and optional pre-residue DNA
-/// translation records.
+/// per-chain ingress classifications, and optional pre-residue DNA translation records.
 #[derive(Clone, Debug)]
 pub struct TolerantParsedChains {
     pub chains: Vec<ParsedFastaChain>,
     pub issues: Vec<AuditIssueDto>,
     pub dna_translations: Vec<ChainDnaTranslationRecord>,
-    pub(crate) findings: Vec<InputValidationFinding>,
     pub(crate) chain_ingress: Vec<ChainIngressClass>,
 }
 
 impl TolerantParsedChains {
     fn from_parts(
         chains: Vec<ParsedFastaChain>,
-        findings: Vec<InputValidationFinding>,
+        findings: &[InputValidationFinding],
         dna_translations: Vec<ChainDnaTranslationRecord>,
     ) -> Self {
         let mut chain_ingress = vec![ChainIngressClass::ValidProtein; chains.len()];
-        for finding in &findings {
+        for finding in findings {
             if let Some((cid_1based, reason)) = finding.short_circuit_trigger()
                 && let Some(idx) = usize::try_from(cid_1based.saturating_sub(1)).ok()
                 && let Some(slot) = chain_ingress.get_mut(idx)
@@ -73,30 +70,25 @@ impl TolerantParsedChains {
                 }
             }
         }
-        let issues = materialize_input_validation_issues(&findings);
+        let issues = materialize_input_validation_issues(findings);
         Self {
             chains,
             issues,
             dna_translations,
-            findings,
             chain_ingress,
         }
     }
 
     /// Replaces empty/invalid parsed state with a single auto-seeded chain (parent/batch/bitmap
-    /// seeding), clearing prior Stage-0 findings and keeping `chain_ingress` synchronized.
+    /// seeding), clearing prior Stage-0 issues and keeping `chain_ingress` synchronized.
     pub(crate) fn replace_with_seeded_chain(&mut self, chain: ParsedFastaChain) {
-        self.issues.clear();
-        self.findings.clear();
-        self.chains.push(chain);
-        self.chain_ingress.push(ChainIngressClass::ValidProtein);
+        self.replace_with_seeded_chains(vec![chain]);
     }
 
     /// Replaces empty/invalid parsed state with one or more auto-seeded WT chains from `parent`
-    /// (`INV-T1-B8`), clearing prior Stage-0 findings and keeping `chain_ingress` synchronized.
+    /// (`INV-T1-B8`), clearing prior Stage-0 issues and keeping `chain_ingress` synchronized.
     pub(crate) fn replace_with_seeded_chains(&mut self, chains: Vec<ParsedFastaChain>) {
         self.issues.clear();
-        self.findings.clear();
         self.chain_ingress.resize(
             self.chains.len() + chains.len(),
             ChainIngressClass::ValidProtein,
@@ -285,7 +277,7 @@ fn is_underscore_identifier_token(tok: &str) -> bool {
 /// (e.g., `"P42212"`, `"1BZ1_A"`, `"UniRef100_..."`, `"PF00069"`, `"sp|P00918|CAH2_HUMAN"`)
 /// rather than a protein/nucleotide sequence (`INV-AUDIT-STAGE-SSOT-1`).
 #[must_use]
-pub fn is_accession_like_sequence_token(raw: &str) -> bool {
+pub(crate) fn is_accession_like_sequence_token(raw: &str) -> bool {
     let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(raw);
     if trimmed.is_empty() || trimmed.starts_with('>') || trimmed.contains('\n') {
         return false;
@@ -448,57 +440,19 @@ fn classify_numbered_line(line: &str) -> Option<ParsedNumberedLine<'_>> {
     })
 }
 
-fn validate_lead_indices(lines: &[ParsedNumberedLine<'_>]) -> bool {
-    let mut indexed: Vec<(u32, usize, bool, bool)> = Vec::new();
-    for ln in lines {
-        if let ParsedNumberedLine::Sequence {
-            lead_idx: Some(idx),
-            body_tokens,
-            body_aa_count,
-            has_interior_digit_tok,
-            body_uniform_block,
-            ..
-        } = ln
-        {
-            if *has_interior_digit_tok || *body_aa_count == 0 {
-                return false;
-            }
-            indexed.push((
-                *idx,
-                *body_aa_count,
-                *body_uniform_block,
-                body_tokens_are_ten_aa_blocks(body_tokens),
-            ));
-        }
-    }
-    match indexed.as_slice() {
-        [] => false,
-        [(idx, aa_cnt, _, is_ten_blocks)] => *is_ten_blocks || (*idx == 1 && *aa_cnt >= 10),
-        many => {
-            for (pos, &(idx, aa_cnt, uniform, _)) in many.iter().enumerate() {
-                let is_last = pos + 1 == many.len();
-                if !is_last && !uniform {
-                    return false;
-                }
-                if let Some(&(next_idx, _, _, _)) = many.get(pos + 1) {
-                    let Some(delta) = next_idx.checked_sub(idx) else {
-                        return false;
-                    };
-                    if usize::try_from(delta).ok() != Some(aa_cnt) {
-                        return false;
-                    }
-                }
-            }
-            true
-        }
-    }
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NumberedIndexSide {
+    Lead = 0,
+    Trail = 1,
 }
 
-fn validate_trail_indices(lines: &[ParsedNumberedLine<'_>]) -> bool {
+fn validate_line_indices(lines: &[ParsedNumberedLine<'_>], side: NumberedIndexSide) -> bool {
     let mut indexed: Vec<(u32, usize, bool, bool)> = Vec::new();
     for ln in lines {
         if let ParsedNumberedLine::Sequence {
-            trail_idx: Some(idx),
+            lead_idx,
+            trail_idx,
             body_tokens,
             body_aa_count,
             has_interior_digit_tok,
@@ -506,36 +460,47 @@ fn validate_trail_indices(lines: &[ParsedNumberedLine<'_>]) -> bool {
             ..
         } = ln
         {
-            if *has_interior_digit_tok || *body_aa_count == 0 {
-                return false;
+            let idx_opt = match side {
+                NumberedIndexSide::Lead => *lead_idx,
+                NumberedIndexSide::Trail => *trail_idx,
+            };
+            if let Some(idx) = idx_opt {
+                if *has_interior_digit_tok || *body_aa_count == 0 {
+                    return false;
+                }
+                indexed.push((
+                    idx,
+                    *body_aa_count,
+                    *body_uniform_block,
+                    body_tokens_are_ten_aa_blocks(body_tokens),
+                ));
             }
-            indexed.push((
-                *idx,
-                *body_aa_count,
-                *body_uniform_block,
-                body_tokens_are_ten_aa_blocks(body_tokens),
-            ));
         }
     }
     match indexed.as_slice() {
         [] => false,
-        [(idx, aa_cnt, _, is_ten_blocks)] => {
-            usize::try_from(*idx).ok() == Some(*aa_cnt) && (*is_ten_blocks || *aa_cnt >= 10)
-        }
+        [(idx, aa_cnt, _, is_ten_blocks)] => match side {
+            NumberedIndexSide::Lead => *is_ten_blocks || (*idx == 1 && *aa_cnt >= 10),
+            NumberedIndexSide::Trail => {
+                usize::try_from(*idx).ok() == Some(*aa_cnt) && (*is_ten_blocks || *aa_cnt >= 10)
+            }
+        },
         many => {
             for (pos, &(idx, aa_cnt, uniform, _)) in many.iter().enumerate() {
                 let is_last = pos + 1 == many.len();
                 if !is_last && !uniform {
                     return false;
                 }
-                if pos > 0 {
-                    let prev_idx = many[pos - 1].0;
-                    let Some(delta) = idx.checked_sub(prev_idx) else {
-                        return false;
-                    };
-                    if usize::try_from(delta).ok() != Some(aa_cnt) {
-                        return false;
-                    }
+                let delta_opt = match side {
+                    NumberedIndexSide::Lead => many
+                        .get(pos + 1)
+                        .map(|&(next_idx, _, _, _)| next_idx.checked_sub(idx)),
+                    NumberedIndexSide::Trail => (pos > 0).then(|| idx.checked_sub(many[pos - 1].0)),
+                };
+                if let Some(delta) = delta_opt
+                    && delta.and_then(|d| usize::try_from(d).ok()) != Some(aa_cnt)
+                {
+                    return false;
                 }
             }
             true
@@ -627,10 +592,10 @@ fn is_clean_uniform_sequence_block_layout(trimmed: &str, alphabet: RawInputAlpha
             }
         )
     });
-    if has_any_lead && !validate_lead_indices(&lines) {
+    if has_any_lead && !validate_line_indices(&lines, NumberedIndexSide::Lead) {
         return false;
     }
-    if has_any_trail && !validate_trail_indices(&lines) {
+    if has_any_trail && !validate_line_indices(&lines, NumberedIndexSide::Trail) {
         return false;
     }
     let has_numbering = has_any_lead || has_any_trail || has_ruler;
@@ -954,7 +919,7 @@ pub fn parse_audit_chains_tolerant_with_dna(
     if trimmed.is_empty() {
         return TolerantParsedChains::from_parts(
             Vec::new(),
-            vec![InputValidationFinding::EmptyAuditInput],
+            &[InputValidationFinding::EmptyAuditInput],
             Vec::new(),
         );
     }
@@ -1027,7 +992,7 @@ pub fn parse_audit_chains_tolerant_with_dna(
     );
     append_truncation_findings(raw_chain_count, residue_budget_truncated, &mut findings);
 
-    TolerantParsedChains::from_parts(chains, findings, dna_translations)
+    TolerantParsedChains::from_parts(chains, &findings, dna_translations)
 }
 
 /// Closed pre-residue DNA intake outcome (`INV-DNA-PRE-RESIDUE-STAGE-3`, `INV-DNA-FAIL-CLOSED-1`).
@@ -1176,6 +1141,18 @@ fn validate_and_clean_explicit_dna(
     Some(cleaned)
 }
 
+#[inline]
+const fn is_excessively_ambiguous(
+    residues_len: usize,
+    ambiguous_count: usize,
+    canonical_count: usize,
+) -> bool {
+    ambiguous_count.saturating_mul(2) > residues_len
+        || (residues_len >= MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS
+            && ambiguous_count > 0
+            && canonical_count < MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS)
+}
+
 /// Pre-residue DNA detection and ORF/Frame1 translation stage (`INV-DNA-PRE-RESIDUE-STAGE-3`).
 fn try_translate_raw_record_as_dna(
     raw_record_idx: usize,
@@ -1188,9 +1165,11 @@ fn try_translate_raw_record_as_dna(
 ) -> DnaIntakeOutcome {
     use pvault_core::dna::{DnaInputMode, translate_frame1, translate_longest_orf};
 
-    if dna_mode == DnaInputMode::Off {
-        return DnaIntakeOutcome::ProteinModeOff;
-    }
+    let is_frame1 = match dna_mode {
+        DnaInputMode::Off => return DnaIntakeOutcome::ProteinModeOff,
+        DnaInputMode::Frame1 => true,
+        DnaInputMode::LongestOrf => false,
+    };
     let Some(cleaned) = validate_and_clean_explicit_dna(
         raw_record_idx,
         record,
@@ -1201,36 +1180,32 @@ fn try_translate_raw_record_as_dna(
         return DnaIntakeOutcome::RejectedFailClosed;
     };
 
-    let translated = match dna_mode {
-        DnaInputMode::Off => return DnaIntakeOutcome::ProteinModeOff,
-        DnaInputMode::Frame1 => {
-            let Some(orf) = translate_frame1(&cleaned, transl_table) else {
-                push_dna_fail_closed_finding(
-                    raw_record_idx,
-                    record.header.as_str(),
-                    dna_mode,
-                    "Frame +1 translation produced zero sense amino-acid codons (all stop codons).",
-                    "Verify the coding frame or supply a valid protein-coding DNA sequence.",
-                    findings,
-                );
-                return DnaIntakeOutcome::RejectedFailClosed;
-            };
-            orf
-        }
-        DnaInputMode::LongestOrf => {
-            let Some(orf) = translate_longest_orf(&cleaned, transl_table) else {
-                push_dna_fail_closed_finding(
-                    raw_record_idx,
-                    record.header.as_str(),
-                    dna_mode,
-                    "no valid start-initiated open reading frame (ORF) was found across all 6 reading frames.",
-                    "Supply a DNA sequence containing a valid start codon (ATG, or GTG/TTG under Bacterial11), or submit the pre-translated protein sequence for a headless CDS fragment.",
-                    findings,
-                );
-                return DnaIntakeOutcome::RejectedFailClosed;
-            };
-            orf
-        }
+    let translated = if is_frame1 {
+        let Some(orf) = translate_frame1(&cleaned, transl_table) else {
+            push_dna_fail_closed_finding(
+                raw_record_idx,
+                record.header.as_str(),
+                dna_mode,
+                "Frame +1 translation produced zero sense amino-acid codons (all stop codons).",
+                "Verify the coding frame or supply a valid protein-coding DNA sequence.",
+                findings,
+            );
+            return DnaIntakeOutcome::RejectedFailClosed;
+        };
+        orf
+    } else {
+        let Some(orf) = translate_longest_orf(&cleaned, transl_table) else {
+            push_dna_fail_closed_finding(
+                raw_record_idx,
+                record.header.as_str(),
+                dna_mode,
+                "no valid start-initiated open reading frame (ORF) was found across all 6 reading frames.",
+                "Supply a DNA sequence containing a valid start codon (ATG, or GTG/TTG under Bacterial11), or submit the pre-translated protein sequence for a headless CDS fragment.",
+                findings,
+            );
+            return DnaIntakeOutcome::RejectedFailClosed;
+        };
+        orf
     };
 
     *remaining_dna_bp = remaining_dna_bp.saturating_sub(cleaned.len());
@@ -1281,7 +1256,8 @@ fn append_translated_dna_anomaly_findings(
             frame: translated.metadata.frame,
         });
     } else if stats.internal_stop_count > 0 {
-        findings.push(InputValidationFinding::DnaInternalStopCodons {
+        findings.push(InputValidationFinding::InternalStopCodons {
+            origin: SequenceOrigin::TranslatedDna,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             stop_count: stats.internal_stop_count,
@@ -1289,27 +1265,32 @@ fn append_translated_dna_anomaly_findings(
             positions_label: stats.internal_stop_positions_label(),
         });
     }
-    let is_excessively_ambiguous = stats.ambiguous_count.saturating_mul(2) > residues_len
-        || (residues_len >= MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS
-            && stats.ambiguous_count > 0
-            && stats.canonical_20_count < MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS);
-    if is_excessively_ambiguous {
-        findings.push(InputValidationFinding::DnaExcessiveAmbiguity {
+    if is_excessively_ambiguous(
+        residues_len,
+        stats.ambiguous_count,
+        stats.canonical_20_count,
+    ) {
+        findings.push(InputValidationFinding::ExcessiveAmbiguity {
+            origin: SequenceOrigin::TranslatedDna,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             residues_len,
             ambiguous_count: stats.ambiguous_count,
             canonical_count: stats.canonical_20_count,
+            letters_label: None,
         });
     } else if stats.ambiguous_count > 0 {
-        findings.push(InputValidationFinding::DnaPartialAmbiguity {
+        findings.push(InputValidationFinding::PartialAmbiguity {
+            origin: SequenceOrigin::TranslatedDna,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             ambiguous_count: stats.ambiguous_count,
             first_pos1: stats.first_ambiguous_pos1,
+            letters_label: None,
         });
     } else if (1..MIN_PROTEIN_AUDIT_PEPTIDE_LEN).contains(&residues_len) {
-        findings.push(InputValidationFinding::DnaTooShortPeptide {
+        findings.push(InputValidationFinding::TooShortPeptide {
+            origin: SequenceOrigin::TranslatedDna,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             residues_len,
@@ -1574,7 +1555,8 @@ fn append_post_parse_multimer_and_short_peptide_findings(
         {
             continue;
         }
-        findings.push(InputValidationFinding::ProteinTooShortPeptide {
+        findings.push(InputValidationFinding::TooShortPeptide {
+            origin: SequenceOrigin::Protein,
             chain_id: cid,
             header: ch.header.clone(),
             residues_len: len,
@@ -1621,7 +1603,8 @@ fn append_parsed_chain_sequence_anomalies(
 ) {
     let residues_len = residues.len();
     if stats.internal_stop_count > 0 {
-        findings.push(InputValidationFinding::ProteinInternalStopCodons {
+        findings.push(InputValidationFinding::InternalStopCodons {
+            origin: SequenceOrigin::Protein,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             stop_count: stats.internal_stop_count,
@@ -1629,26 +1612,28 @@ fn append_parsed_chain_sequence_anomalies(
             positions_label: stats.internal_stop_positions_label(),
         });
     }
-    let is_excessively_ambiguous = stats.ambiguous_count.saturating_mul(2) > residues_len
-        || (residues_len >= MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS
-            && stats.ambiguous_count > 0
-            && stats.canonical_20_count < MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS);
-    if is_excessively_ambiguous {
-        findings.push(InputValidationFinding::ProteinExcessiveAmbiguity {
+    if is_excessively_ambiguous(
+        residues_len,
+        stats.ambiguous_count,
+        stats.canonical_20_count,
+    ) {
+        findings.push(InputValidationFinding::ExcessiveAmbiguity {
+            origin: SequenceOrigin::Protein,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             residues_len,
             ambiguous_count: stats.ambiguous_count,
             canonical_count: stats.canonical_20_count,
-            letters_label: stats.ambiguous_letters_label(),
+            letters_label: Some(stats.ambiguous_letters_label()),
         });
     } else if stats.ambiguous_count > 0 {
-        findings.push(InputValidationFinding::ProteinPartialAmbiguity {
+        findings.push(InputValidationFinding::PartialAmbiguity {
+            origin: SequenceOrigin::Protein,
             chain_id: chain_id_1based,
             header: hdr.to_owned(),
             ambiguous_count: stats.ambiguous_count,
             first_pos1: stats.first_ambiguous_pos1,
-            letters_label: stats.ambiguous_letters_label(),
+            letters_label: Some(stats.ambiguous_letters_label()),
         });
     }
     append_nucleotide_like_anomaly(chain_id_1based, hdr, residues, findings);
@@ -1863,8 +1848,8 @@ fn parse_single_audit_chain_record(
     let has_seq_lines = parsed_lines
         .iter()
         .any(|l| matches!(l, ParsedNumberedLine::Sequence { .. }));
-    let strip_leads = validate_lead_indices(&parsed_lines);
-    let strip_trails = validate_trail_indices(&parsed_lines);
+    let strip_leads = validate_line_indices(&parsed_lines, NumberedIndexSide::Lead);
+    let strip_trails = validate_line_indices(&parsed_lines, NumberedIndexSide::Trail);
     for line in &parsed_lines {
         match line {
             ParsedNumberedLine::Ruler { token_count } => {
@@ -1932,30 +1917,11 @@ pub(super) fn finalize_empty_audit_report(
     issues: Vec<AuditIssueDto>,
 ) -> ConstructAuditReportDto {
     let mut rep = ConstructAuditReportDto {
-        vault: None,
         status: ConstructPreFlightStatus::Error,
-        error_count: 0,
-        warning_count: 0,
-        info_count: 0,
-        skipped_count: 0,
-        pass_count: 0,
         intent: policy.intent,
         host: policy.host,
-        novelty_status: ConstructNoveltyStatus::None,
-        paired_species_count: 0,
-        operon_pair_count: 0,
-        compartment_conflict: false,
-        compartment_summary: String::new(),
-        cofactors: Vec::new(),
-        shared_pdb_assemblies: Vec::new(),
         issues,
-        checks: AuditChecksSummaryDto::default(),
-        post_crop: None,
-        chains: Vec::new(),
-        batch_leaderboard_meta: None,
-        batch_leaderboard: None,
-        dms_window: None,
-        dna: None,
+        ..Default::default()
     };
     recompute_normalized_report_counts_and_sort(&mut rep);
     rep
@@ -2153,13 +2119,9 @@ fn strip_unverified_vacuous_passes(report: &mut ConstructAuditReportDto, verifie
     if unverified_chain_ids.is_empty() {
         return;
     }
-    for entry in &mut report.checks.chain_passed {
-        if unverified_chain_ids.contains(&entry.chain_id) {
-            entry.codes.retain(|&c| !is_vacuous_unverified_pass(c));
-        }
-    }
-    if let Some(ref mut pc) = report.post_crop {
-        for entry in &mut pc.checks.chain_passed {
+    let post_crop_checks = report.post_crop.as_mut().map(|pc| &mut pc.checks);
+    for checks in core::iter::once(&mut report.checks).chain(post_crop_checks) {
+        for entry in &mut checks.chain_passed {
             if unverified_chain_ids.contains(&entry.chain_id) {
                 entry.codes.retain(|&c| !is_vacuous_unverified_pass(c));
             }
@@ -2182,20 +2144,7 @@ pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut Construct
         .collect();
     strip_unverified_vacuous_passes(report, &verified_flags);
 
-    report.checks.passed.sort_unstable();
-    report.checks.passed.dedup();
-    for entry in &mut report.checks.chain_passed {
-        entry.codes.sort_unstable();
-        entry.codes.dedup();
-    }
-    report.checks.chain_passed.retain(|e| !e.codes.is_empty());
-    report.checks.chain_passed.sort_by_key(|e| e.chain_id);
-    report.checks.skipped.sort_by(|a, b| {
-        a.chain_id
-            .cmp(&b.chain_id)
-            .then_with(|| a.code.cmp(&b.code))
-            .then_with(|| a.reason.cmp(&b.reason))
-    });
+    report.checks.sort_and_dedup();
     if let Some(ref mut pc) = report.post_crop {
         sort_issues_slice(&mut pc.issues);
         for entry in &mut pc.resolved_codes {
@@ -2204,20 +2153,7 @@ pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut Construct
         }
         pc.resolved_codes.retain(|e| !e.codes.is_empty());
         pc.resolved_codes.sort_by_key(|e| e.chain_id);
-        pc.checks.passed.sort_unstable();
-        pc.checks.passed.dedup();
-        for entry in &mut pc.checks.chain_passed {
-            entry.codes.sort_unstable();
-            entry.codes.dedup();
-        }
-        pc.checks.chain_passed.retain(|e| !e.codes.is_empty());
-        pc.checks.chain_passed.sort_by_key(|e| e.chain_id);
-        pc.checks.skipped.sort_by(|a, b| {
-            a.chain_id
-                .cmp(&b.chain_id)
-                .then_with(|| a.code.cmp(&b.code))
-                .then_with(|| a.reason.cmp(&b.reason))
-        });
+        pc.checks.sort_and_dedup();
         pc.evaluated_chain_ids.sort_unstable();
         pc.evaluated_chain_ids.dedup();
     }

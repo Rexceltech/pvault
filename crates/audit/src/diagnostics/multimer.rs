@@ -9,9 +9,9 @@ use crate::dto::{
 };
 use crate::multimer::{
     ComplexPairingDiagOutcome, ComplexPairingEvaluation, MonomerAssemblyOutcome,
-    ParalogCompetitionFinding, PdbNoveltyEvaluation,
+    ParalogCompetitionFinding, PdbNoveltyEvaluation, find_unbridged_membrane_soluble_chains,
 };
-use pvault_core::biophysics::{ConstructDiagnosticCategory, EffectiveExpressionHost};
+use pvault_core::biophysics::EffectiveExpressionHost;
 
 /// Emits complex pairing / compartment co-localization diagnostics from frozen Stage-4
 /// [`ComplexPairingEvaluation`] into `sink`.
@@ -19,7 +19,6 @@ pub(crate) fn emit_complex_pairing_diagnostic(
     eval: &ComplexPairingEvaluation,
     sink: &mut DiagnosticSink,
 ) {
-    let cat = ConstructDiagnosticCategory::MultimerCoEvolution;
     match &eval.diag_outcome {
         ComplexPairingDiagOutcome::MonomerSkipped { chain_id } => {
             if let Some(cid) = *chain_id {
@@ -42,7 +41,6 @@ pub(crate) fn emit_complex_pairing_diagnostic(
             sink.emit_issue(
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Info,
-                    cat,
                     AuditIssueCode::MultimerCompartmentConflict,
                     eval.compartment_summary.clone(),
                 )
@@ -56,7 +54,6 @@ pub(crate) fn emit_complex_pairing_diagnostic(
             sink.emit_issue(
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Error,
-                    cat,
                     AuditIssueCode::MultimerCompartmentConflict,
                     eval.compartment_summary.clone(),
                 )
@@ -70,7 +67,6 @@ pub(crate) fn emit_complex_pairing_diagnostic(
             sink.emit_issue(
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Info,
-                    cat,
                     AuditIssueCode::MultimerZeroPairedSpecies,
                     eval.compartment_summary.clone(),
                 )
@@ -91,7 +87,6 @@ pub(crate) fn emit_complex_pairing_diagnostic(
             sink.emit_issue(
                 AuditIssueDto::for_complex(
                     severity,
-                    cat,
                     AuditIssueCode::MultimerZeroPairedSpecies,
                     eval.compartment_summary.clone(),
                 )
@@ -311,6 +306,28 @@ fn partition_cofactor_buckets(
     b
 }
 
+struct CofactorBucketEmitSpec<'a> {
+    severity: AuditIssueSeverity,
+    code: AuditIssueCode,
+    message: String,
+    remediation: &'a str,
+    chain_ids: Vec<u32>,
+    posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
+}
+
+fn emit_cofactor_bucket_issue(spec: CofactorBucketEmitSpec<'_>, sink: &mut DiagnosticSink) {
+    let evidence = spec
+        .posterior
+        .as_ref()
+        .map(pvault_core::biophysics::project_cofactor_diagnostic_evidence);
+    sink.emit_issue(
+        AuditIssueDto::for_complex(spec.severity, spec.code, spec.message)
+            .with_chain_ids(spec.chain_ids)
+            .with_remediation(spec.remediation)
+            .with_opt_calibrated_evidence(evidence),
+    );
+}
+
 /// Emits complex cofactor supplementation / buffer-stability / substrate / Fe-S / skipped
 /// diagnostics from aggregated complex [`CofactorAnnotationDto`] records into `sink`.
 pub(crate) fn emit_complex_cofactor_diagnostics(
@@ -341,92 +358,70 @@ pub(crate) fn emit_classified_cofactor_diagnostics_with_host(
         } else {
             "Supplement expression media with bioavailable iron/cysteine, maintain reducing/anaerobic purification conditions (1-5 mM TCEP/DTT, degassed buffers), and avoid oxidizing secretory compartments to protect O2-labile Fe-S clusters."
         };
-        let mut item = AuditIssueDto::for_complex(
-            AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::ChemicalLiability,
-            AuditIssueCode::FeSClusterO2LabileWarn,
-            format!(
-                "O2-labile iron-sulfur / Radical SAM prosthetic cofactor(s) detected: {}.",
-                buckets.fes_labels.join(", ")
-            ),
-        )
-        .with_chain_ids(buckets.fes_chain_ids.clone())
-        .with_remediation(fes_remediation);
-        if let Some(post) = buckets.fes_posterior {
-            item = item.with_calibrated_evidence(
-                pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
-            );
-        }
-        sink.emit_issue(item);
-    }
-    if !buckets.prosthetic.is_empty() {
-        let message = buckets.prosthetic.format_message(
-            "Structurally coordinated prosthetic metal / redox cofactor(s) verified",
-            "3D-geometry-inferred prosthetic metal / redox cofactor candidate(s) (apo coordination geometry, no crystallographic holo ligand)",
-            "Prosthetic metal / redox cofactor candidate(s) detected (1D motif/Pfam, unverified in 3D)",
+        emit_cofactor_bucket_issue(
+            CofactorBucketEmitSpec {
+                severity: AuditIssueSeverity::Warning,
+                code: AuditIssueCode::FeSClusterO2LabileWarn,
+                message: format!(
+                    "O2-labile iron-sulfur / Radical SAM prosthetic cofactor(s) detected: {}.",
+                    buckets.fes_labels.join(", ")
+                ),
+                remediation: fes_remediation,
+                chain_ids: buckets.fes_chain_ids,
+                posterior: buckets.fes_posterior,
+            },
+            sink,
         );
-        let mut item = AuditIssueDto::for_complex(
-            AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::ChemicalLiability,
+    }
+
+    let standard_buckets = [
+        (
+            buckets.prosthetic,
             AuditIssueCode::CofactorSupplementationHint,
-            message,
-        )
-        .with_chain_ids(buckets.prosthetic.chain_ids.clone())
-        .with_remediation(
+            (
+                "Structurally coordinated prosthetic metal / redox cofactor(s) verified",
+                "3D-geometry-inferred prosthetic metal / redox cofactor candidate(s) (apo coordination geometry, no crystallographic holo ligand)",
+                "Prosthetic metal / redox cofactor candidate(s) detected (1D motif/Pfam, unverified in 3D)",
+            ),
             "Supplement expression media and lysis/purification buffers with the required prosthetic metal ions or tight redox cofactors (omit EDTA for metalloproteins).",
-        );
-        if let Some(post) = buckets.prosthetic.best_posterior {
-            item = item.with_calibrated_evidence(
-                pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
-            );
-        }
-        sink.emit_issue(item);
-    }
-    if !buckets.folding.is_empty() {
-        let message = buckets.folding.format_message(
-            "3D-verified folding-essential ligand(s) detected",
-            "3D-geometry-inferred folding-essential ligand candidate(s) (apo coordination geometry, no crystallographic holo ligand)",
-            "Folding-essential ligand candidate(s) detected (1D motif/Pfam, unverified in 3D)",
-        );
-        let mut item = AuditIssueDto::for_complex(
-            AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::ChemicalLiability,
+        ),
+        (
+            buckets.folding,
             AuditIssueCode::CofactorBufferStabilityHint,
-            message,
-        )
-        .with_chain_ids(buckets.folding.chain_ids.clone())
-        .with_remediation(
+            (
+                "3D-verified folding-essential ligand(s) detected",
+                "3D-geometry-inferred folding-essential ligand candidate(s) (apo coordination geometry, no crystallographic holo ligand)",
+                "Folding-essential ligand candidate(s) detected (1D motif/Pfam, unverified in 3D)",
+            ),
             "Include required fold-stabilizing divalent cations (e.g., 1-5 mM Mg2+/Mn2+/Ca2+, omitting EDTA) or tight nucleotide stabilizers (e.g., GDP/GTP) in lysis and purification buffers.",
-        );
-        if let Some(post) = buckets.folding.best_posterior {
-            item = item.with_calibrated_evidence(
-                pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
-            );
-        }
-        sink.emit_issue(item);
-    }
-    if !buckets.substrate.is_empty() {
-        let message = buckets.substrate.format_message(
-            "3D-observed reversible catalytic substrate / co-substrate(s)",
-            "3D-geometry-inferred reversible catalytic substrate / co-substrate candidate(s) (apo geometry, no crystallographic holo ligand)",
-            "Reversible catalytic substrate / co-substrate motif(s) (unverified in 3D)",
-        );
-        let mut item = AuditIssueDto::for_complex(
-            AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::ChemicalLiability,
+        ),
+        (
+            buckets.substrate,
             AuditIssueCode::CofactorSubstrateNote,
-            message,
-        )
-        .with_chain_ids(buckets.substrate.chain_ids.clone())
-        .with_remediation(
+            (
+                "3D-observed reversible catalytic substrate / co-substrate(s)",
+                "3D-geometry-inferred reversible catalytic substrate / co-substrate candidate(s) (apo geometry, no crystallographic holo ligand)",
+                "Reversible catalytic substrate / co-substrate motif(s) (unverified in 3D)",
+            ),
             "Reversible catalytic substrate observed in PDB (pocket protected from mutagenesis); typically omitted from expression media unless intentionally added as a folding/stabilization chaperone.",
-        );
-        if let Some(post) = buckets.substrate.best_posterior {
-            item = item.with_calibrated_evidence(
-                pvault_core::biophysics::project_cofactor_diagnostic_evidence(&post),
-            );
+        ),
+    ];
+
+    for (bucket, code, (pdb_p, geom_p, motif_p), remediation) in standard_buckets {
+        if bucket.is_empty() {
+            continue;
         }
-        sink.emit_issue(item);
+        emit_cofactor_bucket_issue(
+            CofactorBucketEmitSpec {
+                severity: AuditIssueSeverity::Info,
+                code,
+                message: bucket.format_message(pdb_p, geom_p, motif_p),
+                remediation,
+                chain_ids: bucket.chain_ids,
+                posterior: bucket.best_posterior,
+            },
+            sink,
+        );
     }
 }
 
@@ -455,7 +450,6 @@ fn emit_paralog_competition_findings(
         sink.emit_issue(
             AuditIssueDto::for_complex(
                 AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::StructuralNovelty,
                 AuditIssueCode::ParalogousSubunitCompetition,
                 format!(
                     "Non-identical paralogous subunits Chain #{} ('{}') and Chain #{} ('{}') compete for the same PDB polymer entity {}_{} ({copy_noun}); subunits may represent mutually exclusive alternative isoforms rather than a simultaneous stoichiometric assembly.",
@@ -506,7 +500,6 @@ fn emit_monomer_assembly_outcome(outcome: &MonomerAssemblyOutcome, sink: &mut Di
                 AuditIssueDto::for_chain(
                     *chain_id,
                     AuditIssueSeverity::Info,
-                    ConstructDiagnosticCategory::StructuralNovelty,
                     None,
                     AuditIssueCode::PdbNativeHomooligomerInfo,
                     message,
@@ -514,36 +507,6 @@ fn emit_monomer_assembly_outcome(outcome: &MonomerAssemblyOutcome, sink: &mut Di
                 .with_remediation(remediation),
             );
         }
-    }
-}
-
-pub(crate) fn format_homolog_complex_coverage_range_note(
-    novelty_note: &str,
-    top_assembly: Option<&SharedPdbAssemblyDto>,
-) -> String {
-    let Some(top) = top_assembly.filter(|a| a.subunit_mappings.len() >= 2) else {
-        return novelty_note.to_owned();
-    };
-    let min_cov = top
-        .subunit_mappings
-        .iter()
-        .map(|m| m.cov_query)
-        .min()
-        .unwrap_or(top.max_cov_query);
-    let max_cov = top
-        .subunit_mappings
-        .iter()
-        .map(|m| m.cov_query)
-        .max()
-        .unwrap_or(top.max_cov_query);
-    if min_cov >= max_cov {
-        return novelty_note.to_owned();
-    }
-    let needle = format!("{}% query coverage", top.max_cov_query);
-    if novelty_note.contains(&needle) {
-        novelty_note.replacen(&needle, &format!("{min_cov}..{max_cov}% query coverage"), 1)
-    } else {
-        novelty_note.to_owned()
     }
 }
 
@@ -564,7 +527,6 @@ pub(crate) fn append_novelty_diagnostics(
             sink.emit_issue(
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Info,
-                    ConstructDiagnosticCategory::StructuralNovelty,
                     AuditIssueCode::PdbAlreadySolved,
                     novelty_note.to_owned(),
                 )
@@ -579,16 +541,11 @@ pub(crate) fn append_novelty_diagnostics(
                 )
             });
             let action = top_pdb.and_then(DiagnosticAction::open_pdb_from_str);
-            let message = format_homolog_complex_coverage_range_note(
-                novelty_note,
-                shared_pdb_assemblies.first(),
-            );
             sink.emit_issue(
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Info,
-                    ConstructDiagnosticCategory::StructuralNovelty,
                     AuditIssueCode::PdbHomologTemplateAvailable,
-                    message,
+                    novelty_note.to_owned(),
                 )
                 .with_opt_remediation(rem)
                 .with_opt_typed_action(action),
@@ -620,22 +577,15 @@ pub(crate) fn emit_pdb_novelty_and_assembly_diagnostics(
     );
 }
 
-/// Minimum 1D sequence identity (`80%`) on both subunits required for a shared PDB assembly to
-/// qualify as a verified membrane co-complex bridging a soluble accessory partner to a TM-positive
-/// subunit (`INV-AUDIT-ADT-TRUST-7`).
-const VERIFIED_MEMBRANE_COCOMPLEX_MIN_PCT_ID: u8 = 80;
-
 /// Emits deferred multimer `NO_TM_IN_MEMBRANE_INTENT` warnings post-Stage-3 and strictly BEFORE
-/// `dedup_all_reconciled_post_crop_diagnostics` (`INV-AUDIT-ADT-TRUST-7`), purely suppressing the
-/// warning on a 0-TM soluble chain when a verified PDB co-complex (`pct_id_1d >= 80%` on both
-/// subunits) bridges it to at least one TM-positive partner in the same request (e.g., `HLA-A` +
-/// `B2M`), guaranteeing 100% chain-order permutation invariance and strict `post_crop` parity.
+/// `dedup_all_reconciled_post_crop_diagnostics` (`INV-AUDIT-ADT-TRUST-7`), consuming the
+/// Stage-3/multimer unbridged soluble chain IDs from [`find_unbridged_membrane_soluble_chains`].
 pub(crate) fn emit_complex_membrane_intent_diagnostics(
     summaries: &[crate::ChainEvaluatedSummary],
     stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
     shared_pdb_assemblies: &[SharedPdbAssemblyDto],
     cropped_chain_ids: &[u32],
-    policy: super::AuditPolicyContext,
+    policy: crate::dto::AuditPolicyContext,
     raw_sink: &mut DiagnosticSink,
     pre_dedup_post_crop_sink: &mut DiagnosticSink,
 ) {
@@ -644,46 +594,9 @@ pub(crate) fn emit_complex_membrane_intent_diagnostics(
     {
         return;
     }
-    let is_tm_positive = |cid: u32| -> bool {
-        summaries
-            .iter()
-            .find(|s| s.chain_id == cid)
-            .is_some_and(|s| s.biology.topology != crate::chain_eval::ChainTopologyClass::Globular)
-    };
-    for raw_summary in summaries {
-        let crate::EvaluatedChainRef::Unique(summary) = raw_summary.as_evaluated_ref() else {
-            continue;
-        };
-        if summary.biology.topology != crate::chain_eval::ChainTopologyClass::Globular {
-            continue;
-        }
-        let bridged_to_tm_partner = shared_pdb_assemblies.iter().any(|asm| {
-            let mut has_self = false;
-            let mut has_tm_partner = false;
-            for m in &asm.subunit_mappings {
-                if m.pct_id_1d < VERIFIED_MEMBRANE_COCOMPLEX_MIN_PCT_ID {
-                    continue;
-                }
-                let canonical_cid = summaries
-                    .iter()
-                    .find(|s| s.chain_id == m.query_chain_id)
-                    .map_or(m.query_chain_id, |s| {
-                        s.identical_to_chain_id.unwrap_or(s.chain_id)
-                    });
-                if canonical_cid == summary.chain_id {
-                    has_self = true;
-                } else if is_tm_positive(canonical_cid) {
-                    has_tm_partner = true;
-                }
-            }
-            has_self && has_tm_partner
-        });
-        if bridged_to_tm_partner {
-            continue;
-        }
-        let issue =
-            super::one_d_and_topology::build_no_tm_in_membrane_intent_issue(summary.chain_id);
-        if cropped_chain_ids.contains(&summary.chain_id) {
+    for chain_id in find_unbridged_membrane_soluble_chains(summaries, shared_pdb_assemblies) {
+        let issue = super::one_d_and_topology::build_no_tm_in_membrane_intent_issue(chain_id);
+        if cropped_chain_ids.contains(&chain_id) {
             pre_dedup_post_crop_sink.emit_issue(issue.clone());
         }
         raw_sink.emit_issue(issue);
@@ -700,7 +613,7 @@ pub(crate) fn emit_complex_membrane_intent_diagnostics(
 /// otherwise emits exact per-chain skips into `raw_sink` and `pre_dedup_post_crop_sink`.
 pub(crate) fn emit_deferred_organelle_skipped_diagnostics(
     summaries: &[crate::ChainEvaluatedSummary],
-    opt_out_collapse_mask: super::ComplexOptOutCollapseMask,
+    opt_out_collapse_mask: crate::chain_eval::ComplexOptOutCollapseMask,
     cropped_chain_ids: &[u32],
     raw_sink: &mut DiagnosticSink,
     pre_dedup_post_crop_sink: &mut DiagnosticSink,

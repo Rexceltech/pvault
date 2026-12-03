@@ -221,19 +221,21 @@ impl DiagnosticSink {
         self.emissions.is_empty()
     }
 
+    #[inline]
+    fn record_issue_metadata(&mut self, issue: &AuditIssueDto) {
+        self.preflight_status = merge_preflight_status(
+            self.preflight_status,
+            severity_to_preflight_status(issue.severity),
+        );
+        if issue.action_kind == Some(DiagnosticActionKind::CropCore) {
+            self.has_crop_core_action = true;
+        }
+    }
+
     #[cfg(test)]
     #[inline]
     pub(crate) fn push_test_emission(&mut self, emission: CheckEmission) {
-        if let Some(issue) = emission.as_issue() {
-            self.preflight_status = merge_preflight_status(
-                self.preflight_status,
-                severity_to_preflight_status(issue.severity),
-            );
-            if issue.action_kind == Some(DiagnosticActionKind::CropCore) {
-                self.has_crop_core_action = true;
-            }
-        }
-        self.emissions.push(emission);
+        self.emit(emission);
     }
 
     /// Returns the monotonic worst-case preflight status across all issues emitted into this sink
@@ -285,13 +287,7 @@ impl DiagnosticSink {
     #[inline]
     pub(in crate::diagnostics) fn emit(&mut self, emission: CheckEmission) {
         if let CheckEmissionInner::Issue(ref issue) = emission.0 {
-            self.preflight_status = merge_preflight_status(
-                self.preflight_status,
-                severity_to_preflight_status(issue.severity),
-            );
-            if issue.action_kind == Some(DiagnosticActionKind::CropCore) {
-                self.has_crop_core_action = true;
-            }
+            self.record_issue_metadata(issue);
         }
         self.emissions.push(emission);
     }
@@ -310,13 +306,7 @@ impl DiagnosticSink {
         if is_duplicate {
             return;
         }
-        self.preflight_status = merge_preflight_status(
-            self.preflight_status,
-            severity_to_preflight_status(issue.severity),
-        );
-        if issue.action_kind == Some(DiagnosticActionKind::CropCore) {
-            self.has_crop_core_action = true;
-        }
+        self.record_issue_metadata(&issue);
         self.emissions
             .push(CheckEmission(CheckEmissionInner::Issue(issue)));
     }
@@ -352,6 +342,19 @@ impl DiagnosticSink {
         self.emissions
             .push(CheckEmission::skipped_complex(code, reason));
     }
+
+    #[inline]
+    pub(in crate::diagnostics) fn emit_skipped_scoped(
+        &mut self,
+        chain_id: Option<u32>,
+        code: AuditSkippedCode,
+        reason: impl Into<String>,
+    ) {
+        match chain_id {
+            Some(cid) => self.emit_skipped_chain(cid, code, reason),
+            None => self.emit_skipped_complex(code, reason),
+        }
+    }
 }
 
 /// Partitions finalized Stage-4 [`CheckEmission`] records into sorted, deduplicated wire
@@ -377,30 +380,14 @@ pub(crate) fn partition_check_emissions(
     }
 
     sort_issues_slice(&mut issues);
-    complex_passed.sort_unstable();
-    complex_passed.dedup();
-    let chain_passed: Vec<ChainPassedChecksDto> = chain_passed_map
-        .into_iter()
-        .map(|(chain_id, mut codes)| {
-            codes.sort_unstable();
-            codes.dedup();
-            ChainPassedChecksDto { chain_id, codes }
-        })
-        .filter(|entry| !entry.codes.is_empty())
-        .collect();
-    skipped.sort_by(|a, b| {
-        a.chain_id
-            .cmp(&b.chain_id)
-            .then_with(|| a.code.cmp(&b.code))
-            .then_with(|| a.reason.cmp(&b.reason))
-    });
-
-    (
-        issues,
-        AuditChecksSummaryDto {
-            passed: complex_passed,
-            chain_passed,
-            skipped,
-        },
-    )
+    let mut checks = AuditChecksSummaryDto {
+        passed: complex_passed,
+        chain_passed: chain_passed_map
+            .into_iter()
+            .map(|(chain_id, codes)| ChainPassedChecksDto { chain_id, codes })
+            .collect(),
+        skipped,
+    };
+    checks.sort_and_dedup();
+    (issues, checks)
 }

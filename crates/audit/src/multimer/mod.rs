@@ -7,9 +7,9 @@ mod templates;
 
 pub(crate) use complex_novelty::{
     MAX_WIRE_SHARED_PDB_ASSEMBLIES, assembly_covered_chain_subset,
+    find_unbridged_membrane_soluble_chains, format_homolog_complex_novelty_note,
     rank_monomer_pdb_novelty_hit_indices, select_subset_diverse_wire_assemblies,
 };
-pub use pairing_and_cofactors::is_o2_labile_fes_hint;
 pub(crate) use pairing_and_cofactors::{
     ChainConflictCompartment, classify_chain_conflict_compartment, count_oxidizing_3d_disulfides,
 };
@@ -109,6 +109,9 @@ pub(crate) enum MonomerAssemblyOutcome {
 pub(crate) struct PdbNoveltyEvaluation {
     pub(crate) novelty_status: ConstructNoveltyStatus,
     pub(crate) novelty_note: String,
+    /// Structured multimer denominator clause preserved for refreshing `novelty_note` after
+    /// `reconcile_shared_pdb_assembly_coverage_with_chains` without post-hoc `replacen` surgery.
+    pub(crate) homolog_denom_clause: Option<String>,
     pub(crate) shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
     pub(crate) resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
     pub(crate) paralog_competitions: Vec<ParalogCompetitionFinding>,
@@ -152,7 +155,7 @@ pub(crate) struct ComplexPairingEvaluation {
 #[derive(Copy, Clone)]
 pub(super) struct MultimerPairingContext<'a> {
     pub(super) vault_name: Option<&'a str>,
-    pub(super) is_uniref_vault: bool,
+    pub(super) vault_depth: crate::chain_eval::VaultDepthClass,
     pub(super) has_paralog_competition: bool,
     pub(super) unique_subunit_count: usize,
     pub(super) total_chain_count: usize,

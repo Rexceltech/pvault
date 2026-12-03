@@ -9,7 +9,7 @@ use crate::dto::{ChainViabilityDto, ConstructAuditQuery};
 use crate::fasta_input::ChainDnaTranslationRecord;
 use pvault_core::dna::{
     DnaCodonHost, DnaInputMode, DnaOptimizationResultDto, DnaOptimizeConfig, DnaOptimizeInput,
-    DnaTranslationMetadataDto, optimize_coding_dna, resolve_avoid_enzymes,
+    DnaTranslationMetadataDto, RestrictionSiteSpec, optimize_coding_dna,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,24 +43,21 @@ pub struct ConstructDnaReportDto {
 
 /// Builds the optional [`ConstructDnaReportDto`] for a finalized construct audit.
 ///
-/// Returns `Ok(None)` with zero allocations when `translations` is empty and `query.emit_dna` is
-/// `false`.
+/// Returns `None` with zero allocations when `translations` is empty and `query.emit_dna` is
+/// `false`. Accepts pre-resolved `avoid_enzymes` from Stage-0 validation so enzyme resolution
+/// never runs twice.
 pub(crate) fn build_construct_dna_report(
     query: &ConstructAuditQuery<'_>,
     prepared: &[PreparedChainState],
     report_chains: &[ChainViabilityDto],
     translations: &[ChainDnaTranslationRecord],
-) -> anyhow::Result<Option<ConstructDnaReportDto>> {
+    avoid_enzymes: &[RestrictionSiteSpec],
+) -> Option<ConstructDnaReportDto> {
     let emit_dna = query.emit_dna.is_enabled();
     if !emit_dna && translations.is_empty() {
-        return Ok(None);
+        return None;
     }
 
-    let avoid_enzymes = if emit_dna {
-        resolve_avoid_enzymes(query.avoid_enzymes).map_err(|e| anyhow::anyhow!("{e}"))?
-    } else {
-        Vec::new()
-    };
     let host = DnaCodonHost::from_effective_host(query.policy().effective_host);
 
     let mut out_chains = Vec::with_capacity(report_chains.len());
@@ -94,7 +91,7 @@ pub(crate) fn build_construct_dna_report(
                     wt_protein_residues: None,
                     config: DnaOptimizeConfig {
                         host,
-                        avoid_enzymes: avoid_enzymes.clone(),
+                        avoid_enzymes: avoid_enzymes.to_vec(),
                         include_stop_codon: true,
                         ..DnaOptimizeConfig::default()
                     },
@@ -125,14 +122,14 @@ pub(crate) fn build_construct_dna_report(
     }
 
     if out_chains.is_empty() {
-        return Ok(None);
+        return None;
     }
 
-    Ok(Some(ConstructDnaReportDto {
+    Some(ConstructDnaReportDto {
         input_mode: query.dna_input_mode,
         chains: out_chains,
         dna_resource_uri: None,
-    }))
+    })
 }
 
 /// Compacts a [`ConstructDnaReportDto`] in-place for [`crate::dto::AuditDetailLevel::Summary`]

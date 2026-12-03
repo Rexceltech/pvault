@@ -7,11 +7,12 @@ use crate::chain_eval::holo_propagate::upsert_cofactor_annotation_canonical;
 use crate::chain_eval::{
     ChainBiologyClass, ChainTopologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
     CropDecision, DsspChainBoundaryCtx, DsspSliceBoundarySpec, EvaluatedChainKind,
-    FitnessEvalOutcome, LinkerEvalOutcome, PrecomputedChainSpine, ReferenceAccessionTier,
-    RescueTrackOutcome, ResolvedSignalPeptide, SingleChainAuditInput, SurfaceCysEval,
-    evaluate_cropped_cleavage_and_dssp_cap, has_post_snap_tertiary_packing,
+    FitnessEvalOutcome, HostBiologySpContext, LinkerEvalOutcome, PrecomputedChainSpine,
+    ReferenceAccessionTier, RescueTrackOutcome, ResolvedSignalPeptide, SingleChainAuditInput,
+    SliceKind, SurfaceCysEval, VaultDepthClass, evaluate_cropped_cleavage_and_dssp_cap,
+    has_post_snap_tertiary_packing,
 };
-use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode, SliceKind};
+use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 use crate::dto::{
     CofactorAnnotationDto, CofactorProvenance, ConstructAuditQuery, ConstructDomainSource,
 };
@@ -140,7 +141,8 @@ fn make_monomer_audit_input<'a>(
         idx: 0,
         chain_kind: EvaluatedChainKind::FullProtein,
         stoichiometry: ComplexStoichiometryKind::Monomer,
-        opt_out_collapse_mask: crate::diagnostics::ComplexOptOutCollapseMask::NONE,
+        vault_depth: VaultDepthClass::CuratedReference,
+        opt_out_collapse_mask: crate::chain_eval::ComplexOptOutCollapseMask::NONE,
         expressed_chain,
         chain,
         search_cargo_residues: &chain.residues,
@@ -747,7 +749,6 @@ fn pass1_p0_7_reference_accession_tier_prefers_reviewed_swissprot_over_uniparc()
 fn pass1_p1_1_affects_chain_rolls_complex_diagnostics_into_chain_status() {
     let diag = crate::AuditIssueDto::for_complex(
         crate::AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::ChemicalLiability,
         AuditIssueCode::FeSClusterO2LabileWarn,
         "Fe-S cluster is O2-labile".to_owned(),
     )
@@ -757,7 +758,6 @@ fn pass1_p1_1_affects_chain_rolls_complex_diagnostics_into_chain_status() {
     let single = crate::AuditIssueDto::for_chain(
         1,
         crate::AuditIssueSeverity::Error,
-        ConstructDiagnosticCategory::InputValidation,
         None,
         AuditIssueCode::NucleotideLikeSequence,
         "DNA".to_owned(),
@@ -2968,9 +2968,8 @@ fn canary_p2_4_cropped_variant_mutations_strictly_full_expressed_1based() {
         None,
         None,
     );
-    let panel = crate::variants::synthesize_variant_panel_with_context(
-        &crate::variants::VariantSynthesisContext {
-            header: "CROP_CANARY",
+    let panel =
+        crate::variants::synthesize_variant_panel(&crate::variants::VariantSynthesisContext {
             raw_residues: &raw,
             raw_termini: SequenceTermini::BOTH_INTACT,
             intent: ConstructCompartmentIntent::Cytosolic,
@@ -2987,8 +2986,8 @@ fn canary_p2_4_cropped_variant_mutations_strictly_full_expressed_1based() {
             authoritative_baseline_verdict: None,
             cleaved_mature_span: None,
             crop_decision: &crop_decision,
-        },
-    );
+            protected_cys: crate::variants::VariantProtectedCys::NONE,
+        });
 
     for vid in ["cys_scrubbed", "pross_conservative", "serp_crystallography"] {
         let var = panel
@@ -3501,7 +3500,7 @@ fn misordered_sp_clamps_unclamped_topology_span_to_cleavage_pos() {
         &chain,
         &arch,
         &CropDecision::NotNeeded,
-        crate::diagnostics::HostBiologySpContext::default(),
+        HostBiologySpContext::default(),
         &mut diags,
     );
     let flat_diags = flatten_check_emissions(&diags.into_emissions(), std::slice::from_ref(&chain));

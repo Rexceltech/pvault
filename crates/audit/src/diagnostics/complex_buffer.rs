@@ -13,14 +13,14 @@
 //!   carries a non-finite `active_pi`) and no `>= 0.20 pH` shared window exists across `6.00..=8.50`.
 //! - Emits nothing for `Secreted`, `Membrane`, monomers, or `Homomer`s.
 
-use super::sink::{CheckEmission, CheckEmissionInner, DiagnosticSink};
-use super::{AuditIssueCode, AuditPassCode};
+use super::sink::{CheckEmission, DiagnosticSink};
+use super::{AuditIssueCode, AuditPassCode, format_capped_preview};
 use crate::ChainEvaluatedSummary;
 use crate::chain_eval::ComplexStoichiometryKind;
 use crate::dto::{AuditIssueDto, AuditIssueSeverity};
 use pvault_core::biophysics::{
     ComplexColysisBandEvaluation, ComplexSubunitPiInput, ConstructCompartmentIntent,
-    ConstructDiagnosticCategory, IsoelectricBufferAuditDto, evaluate_complex_colysis_bands,
+    IsoelectricBufferAuditDto, evaluate_complex_colysis_bands,
 };
 
 const MAX_INLINE_OFFENDING_CHAIN_IDS: usize = 8;
@@ -38,19 +38,11 @@ pub(crate) fn format_offending_chain_ids(raw_ids: &[u32]) -> String {
     }
     ids.sort_unstable();
     ids.dedup();
-    let shown = ids.len().min(MAX_INLINE_OFFENDING_CHAIN_IDS);
-    let mut out = String::with_capacity(8 + shown * 5 + 12);
-    out.push_str(if ids.len() == 1 { "chain " } else { "chains " });
-    for (idx, id) in ids.iter().take(shown).enumerate() {
-        if idx > 0 {
-            out.push_str(", ");
-        }
-        let _ = write!(out, "#{id}");
-    }
-    if ids.len() > shown {
-        let _ = write!(out, " (+{} more)", ids.len() - shown);
-    }
-    out
+    let prefix = if ids.len() == 1 { "chain " } else { "chains " };
+    let preview = format_capped_preview(&ids, MAX_INLINE_OFFENDING_CHAIN_IDS, |buf, id| {
+        let _ = write!(buf, "#{id}");
+    });
+    format!("{prefix}{preview}")
 }
 
 fn format_centi_ph(x100: i32) -> String {
@@ -58,15 +50,8 @@ fn format_centi_ph(x100: i32) -> String {
 }
 
 fn build_cytosolic_heteromer_buffer_emission(
-    intent: ConstructCompartmentIntent,
-    stoichiometry: ComplexStoichiometryKind,
     distinct_subunits: &[ComplexSubunitPiInput],
 ) -> Option<CheckEmission> {
-    if intent != ConstructCompartmentIntent::Cytosolic
-        || stoichiometry != ComplexStoichiometryKind::Heteromer
-    {
-        return None;
-    }
     let eval = evaluate_complex_colysis_bands(distinct_subunits);
     let neutral_remediation = "Screen lysis/purification buffer pH and ionic strength (e.g., 300-500 mM NaCl + 5-10% glycerol or stabilizing additives) to minimize electrostatic precipitation during co-purification.";
     match eval {
@@ -96,7 +81,6 @@ fn build_cytosolic_heteromer_buffer_emission(
             Some(CheckEmission::issue(
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Info,
-                    ConstructDiagnosticCategory::BufferAndIsoelectric,
                     AuditIssueCode::ComplexBufferPhConflict,
                     format!(
                         "Standard pH 7.40 intersects the Bjellqvist isoelectric proximity zone (|pH - pI| <= 0.50) for cytosolic heteromer subunit(s){id_clause} (pI {min_pi}..{max_pi}); shared safe co-lysis window available at pH {win_lo}..={win_hi} (optimal {} pH {opt_ph}, min |pH - pI| = {margin}).",
@@ -152,7 +136,6 @@ fn build_cytosolic_heteromer_buffer_emission(
             Some(CheckEmission::issue(
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
-                    ConstructDiagnosticCategory::BufferAndIsoelectric,
                     AuditIssueCode::ComplexBufferPhConflict,
                     message,
                 )
@@ -160,26 +143,6 @@ fn build_cytosolic_heteromer_buffer_emission(
                 .with_remediation(neutral_remediation),
             ))
         }
-    }
-}
-
-fn colysis_emissions_unchanged(
-    raw: Option<&CheckEmission>,
-    cropped: Option<&CheckEmission>,
-) -> bool {
-    match (raw.map(|e| &e.0), cropped.map(|e| &e.0)) {
-        (None, None) => true,
-        (Some(CheckEmissionInner::Pass(a)), Some(CheckEmissionInner::Pass(b))) => a == b,
-        (Some(CheckEmissionInner::Skipped(a)), Some(CheckEmissionInner::Skipped(b))) => {
-            a.code == b.code
-        }
-        (Some(CheckEmissionInner::Issue(a)), Some(CheckEmissionInner::Issue(b))) => {
-            a.code == b.code
-                && a.severity == b.severity
-                && a.message == b.message
-                && a.remediation == b.remediation
-        }
-        _ => false,
     }
 }
 
@@ -204,6 +167,9 @@ fn collect_distinct_subunit_buffers(
 /// Emits raw and post-crop complex buffer compatibility diagnostics strictly for
 /// `ConstructCompartmentIntent::Cytosolic` heteromers into write-only [`DiagnosticSink`]s
 /// (`INV-W3B-COMPLEX-BUFFER-BANDS-2`, `INV-AUDIT-WRITEONLY-SINK-1`).
+///
+/// Post-crop deduplication against `raw_sink` is handled uniformly downstream by
+/// [`super::dedup_all_reconciled_post_crop_diagnostics`].
 pub(crate) fn emit_multimer_buffer_and_colysis_diagnostics(
     summaries: &[ChainEvaluatedSummary],
     stoichiometry: ComplexStoichiometryKind,
@@ -220,27 +186,19 @@ pub(crate) fn emit_multimer_buffer_and_colysis_diagnostics(
     if raw_subunits.len() < 2 {
         return;
     }
-    let raw_diag =
-        build_cytosolic_heteromer_buffer_emission(policy.intent, stoichiometry, &raw_subunits);
+    if let Some(diag) = build_cytosolic_heteromer_buffer_emission(&raw_subunits) {
+        raw_sink.emit(diag);
+    }
 
     let any_cropped = summaries
         .iter()
         .any(|s| s.identical_to_chain_id.is_none() && s.cropped_buffer_audit.is_some());
     if !any_cropped {
-        if let Some(diag) = raw_diag {
-            raw_sink.emit(diag);
-        }
         return;
     }
 
     let cropped_subunits = collect_distinct_subunit_buffers(summaries, true);
-    let cropped_diag =
-        build_cytosolic_heteromer_buffer_emission(policy.intent, stoichiometry, &cropped_subunits);
-    let unchanged = colysis_emissions_unchanged(raw_diag.as_ref(), cropped_diag.as_ref());
-    if let Some(diag) = raw_diag {
-        raw_sink.emit(diag);
-    }
-    if !unchanged && let Some(diag) = cropped_diag {
+    if let Some(diag) = build_cytosolic_heteromer_buffer_emission(&cropped_subunits) {
         post_crop_sink.emit(diag);
     }
 }

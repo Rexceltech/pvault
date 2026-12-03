@@ -8,20 +8,20 @@ use crate::ChainEvaluatedSummary;
 use crate::chain_eval::SequenceComplexityClass;
 use crate::chain_eval::{
     ChainBiologyClass, ChainTopologyClass, CladeAlignmentStats, CladeEvalOutcome,
-    ComplexStoichiometryKind, CropAbstentionReason, CropDecision, CropReason, DeepCladeEvidence,
-    DomainCompleteness, ExpressedPolypeptide, FitnessEvalOutcome, FitnessVerdict,
-    LinkerEvalOutcome, MatureCargoView, PreparedChainState, RescueTrackOutcome,
-    ResolvedSignalPeptide, StructuredLiabilityMotif, SurfaceCysEval,
+    ComplexOptOutCollapseMask, ComplexStoichiometryKind, CropAbstentionReason, CropDecision,
+    CropReason, DeepCladeEvidence, DomainCompleteness, ExpressedPolypeptide, FitnessEvalOutcome,
+    FitnessVerdict, LinkerEvalOutcome, MatureCargoView, OneDDiagnosticsContext, PreparedChainState,
+    RescueTrackOutcome, ResolvedSignalPeptide, SliceKind, StructuredLiabilityMotif, SurfaceCysEval,
+    VaultDepthClass,
 };
 use crate::coherence::{CoherenceViolationKind, check_report_coherence};
 use crate::diagnostics::complex_buffer::{
     emit_multimer_buffer_and_colysis_diagnostics, format_offending_chain_ids,
 };
 use crate::diagnostics::{
-    AuditIssueCode, AuditPassCode, AuditSkippedCode, CheckEmission, ComplexOptOutCollapseMask,
-    DiagnosticSink, OneDDiagnosticsContext, SliceKind, append_chain_boundary_cap_diagnostic,
-    append_secreted_nglyc_diagnostics, dedup_post_crop_against_raw, partition_check_emissions,
-    test_stub_chain,
+    AuditIssueCode, AuditPassCode, AuditSkippedCode, CheckEmission, DiagnosticSink,
+    append_chain_boundary_cap_diagnostic, append_secreted_nglyc_diagnostics,
+    dedup_post_crop_against_raw, partition_check_emissions,
 };
 use crate::dto::{
     AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditPolicyContext,
@@ -183,7 +183,6 @@ fn seed_cytosolic_buffer_passes(rep: &mut ConstructAuditReportDto) {
             rep.issues.push(AuditIssueDto::for_chain(
                 cid,
                 AuditIssueSeverity::Warning,
-                ConstructDiagnosticCategory::BufferAndIsoelectric,
                 None,
                 AuditIssueCode::IsoelectricCrashPh74,
                 "Test pH 7.40 precipitation crash.".to_owned(),
@@ -398,7 +397,6 @@ fn coherence_empty_clean_rule2_and_rule5() {
     c3.compartment_hints = vec!["Cytoplasm".to_owned()];
     let conflict = AuditIssueDto::for_complex(
         AuditIssueSeverity::Error,
-        ConstructDiagnosticCategory::MultimerCoEvolution,
         AuditIssueCode::MultimerCompartmentConflict,
         "Compartment mismatch".to_owned(),
     )
@@ -485,12 +483,11 @@ fn coherence_rule_9_strip_signal_cleavage_boundary() {
         AuditIssueDto::for_chain(
             1,
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::TopologyAndIntent,
             Some(cspan(1, 25)),
             AuditIssueCode::MisorderedTagBeforeSignalPeptide,
             "Misordered".to_owned(),
         )
-        .with_action(DiagnosticActionKind::StripSignal, "30:154"),
+        .with_typed_action(crate::dto::DiagnosticAction::StripSignal(cspan(30, 154))),
     );
     sync_counts(&mut rep_r9);
     let v9 = check_report_coherence(&rep_r9);
@@ -504,12 +501,11 @@ fn coherence_rule_9_strip_signal_cleavage_boundary() {
         AuditIssueDto::for_chain(
             1,
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::TopologyAndIntent,
             Some(cspan(1, 25)),
             AuditIssueCode::SignalPeptideInCytosolic,
             "SP retained".to_owned(),
         )
-        .with_action(DiagnosticActionKind::StripSignal, "27:154"),
+        .with_typed_action(crate::dto::DiagnosticAction::StripSignal(cspan(27, 154))),
     );
     sync_counts(&mut rep_cyto);
     let v9c = check_report_coherence(&rep_cyto);
@@ -744,7 +740,6 @@ fn coherence_rules_37_38_and_39_wire_contracts() {
     r37.issues.push(AuditIssueDto::for_chain(
         1,
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::CleavageAndTermini,
         None,
         AuditIssueCode::BlockedProteaseCleavageSite,
         "Blocked protease cleavage site".to_owned(),
@@ -766,7 +761,6 @@ fn coherence_rules_37_38_and_39_wire_contracts() {
     r38.issues.push(AuditIssueDto::for_chain(
         1,
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::CleavageAndTermini,
         Some(cspan(10, 150)),
         AuditIssueCode::BlockedProteaseCleavageSite,
         "OOB".to_owned(),
@@ -793,7 +787,6 @@ fn coherence_rules_37_38_and_39_wire_contracts() {
     r39.chains[1].identical_to_chain_id = Some(1);
     r39.issues.push(AuditIssueDto::for_complex(
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::BufferAndIsoelectric,
         AuditIssueCode::ComplexBufferPhConflict,
         "Conflict".to_owned(),
     ));
@@ -827,7 +820,6 @@ fn coherence_rule_40_post_crop_presence_pass_and_bare_tag() {
     r40.issues = vec![AuditIssueDto::for_chain(
         1,
         AuditIssueSeverity::Info,
-        ConstructDiagnosticCategory::CleavageAndTermini,
         Some(cspan(1, 8)),
         AuditIssueCode::EndogenousProteaseCleavageSite,
         "Cleavage".to_owned(),
@@ -845,7 +837,6 @@ fn coherence_rule_40_post_crop_whole_code_and_anchor_fallback() {
     let warn_a = AuditIssueDto::for_chain(
         1,
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::CleavageAndTermini,
         Some(cspan(10, 15)),
         AuditIssueCode::BlockedProteaseCleavageSite,
         "Site A".to_owned(),
@@ -853,7 +844,6 @@ fn coherence_rule_40_post_crop_whole_code_and_anchor_fallback() {
     let warn_b = AuditIssueDto::for_chain(
         1,
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::CleavageAndTermini,
         Some(cspan(50, 55)),
         AuditIssueCode::BlockedProteaseCleavageSite,
         "Site B".to_owned(),
@@ -877,7 +867,6 @@ fn coherence_rule_40_post_crop_whole_code_and_anchor_fallback() {
     let sp_warn = AuditIssueDto::for_chain(
         1,
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::TopologyAndIntent,
         Some(cspan(1, 20)),
         AuditIssueCode::SignalPeptideInCytosolic,
         "SP".to_owned(),
@@ -969,7 +958,6 @@ fn coherence_rules_42_and_43_buffer_ssot_and_complex_pass_parity() {
         .push(AuditIssueDto::for_chain(
             1,
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
             None,
             AuditIssueCode::IsoelectricCrashPh74,
             "Cropped core crashes at pH 7.40.".to_owned(),
@@ -1007,7 +995,6 @@ fn coherence_rule_43_complex_buffer_pass_contradicts_ph74_crash() {
         issues: vec![AuditIssueDto::for_chain(
             1,
             AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
             None,
             AuditIssueCode::IsoelectricCrashPh74,
             "TPS11 crashes at pH 7.40.".to_owned(),
@@ -1054,7 +1041,6 @@ fn coherence_rule_43_complex_buffer_pass_contradicts_ph74_crash() {
         issues: vec![AuditIssueDto::for_chain(
             1,
             AuditIssueSeverity::Info,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
             None,
             AuditIssueCode::IsoelectricCrashPh74,
             "Cropped subunit crashes at pH 7.40.".to_owned(),
@@ -1659,14 +1645,14 @@ fn phase_a_alpha2_beta2_bridged_tetramer_pairing_and_cleaved_polyprotein_separat
         ColabFoldSearchMode::UnpairedAndPaired,
         ColabFoldSearchMode::PairedOnly,
     ] {
-        let cf = svc
-            .synthesize_colabfold_with_viability(
-                &fasta,
-                mode,
-                NonZeroU32::new(64).expect("64"),
-                ParalogPairingStrategy::BestIdentity,
-            )
-            .expect("cf");
+        let cf = synthesize_colabfold_with_viability(
+            &svc,
+            &fasta,
+            mode,
+            NonZeroU32::new(64).expect("64"),
+            ParalogPairingStrategy::BestIdentity,
+        )
+        .expect("cf");
         assert_eq!(
             (
                 cf.viability.paired_species_count,
@@ -1934,7 +1920,8 @@ fn evaluate_homomer_with_synthetic_mask(
     let mut summaries = Vec::new();
     let core_in = crate::AuditCoreRequest {
         prepared: &prepared,
-        input_findings: &[],
+        precomputed_partitions: None,
+        input_issues: &[],
         batch_findings: &[],
         dna_translations: &[],
         primary_clusters: &clusters.clusters,
@@ -1944,6 +1931,7 @@ fn evaluate_homomer_with_synthetic_mask(
         paired_msa: None,
         precomputed_paired: None,
         query: &query,
+        avoid_enzymes: &[],
         cluster_pin: ClusterPin::None,
         explicit_pin_mismatch: None,
         seeded_unique_member_sid: None,
@@ -1963,6 +1951,7 @@ fn evaluate_homomer_with_synthetic_mask(
             cargo_partition: &partition,
             chain_spines: &spines,
             stoichiometry: ComplexStoichiometryKind::Homomer,
+            vault_depth: VaultDepthClass::CuratedReference,
             opt_out_collapse_mask: ComplexOptOutCollapseMask::NONE,
         },
         &mut crate::AuditChainsEvalOutputs {
@@ -2876,36 +2865,31 @@ fn rw19_post_crop_dedup_omits_unchanged_and_tracks_resolved() {
     // 6. RW-19 dedup omits unchanged, records resolved, keeps whole-code fallback anchor
     let seq40 = parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV");
     let ch_d = make_minimal_chain_dto(&seq40);
-    let mk_w = |cat, sp, code, msg: &str| {
+    let mk_w = |sp, code, msg: &str| {
         CheckEmission::from_issue(AuditIssueDto::for_chain(
             ch_d.chain_id,
             AuditIssueSeverity::Warning,
-            cat,
             Some(sp),
             code,
             msg.to_owned(),
         ))
     };
     let unch = mk_w(
-        ConstructDiagnosticCategory::SurfaceAndDisulfide,
         cspan(12, 12),
         AuditIssueCode::ExposedFreeCysteine3d,
         "1 exposed free Cys",
     );
     let resv = mk_w(
-        ConstructDiagnosticCategory::TopologyAndIntent,
         cspan(1, 20),
         AuditIssueCode::SignalPeptideInCytosolic,
         "Signal peptide retained",
     );
     let mod_r = mk_w(
-        ConstructDiagnosticCategory::CleavageAndTermini,
         cspan(5, 10),
         AuditIssueCode::EndogenousProteaseCleavageSite,
         "2 internal TEV sites",
     );
     let mod_p = mk_w(
-        ConstructDiagnosticCategory::CleavageAndTermini,
         cspan(25, 31),
         AuditIssueCode::EndogenousProteaseCleavageSite,
         "1 internal TEV site",
@@ -2916,13 +2900,11 @@ fn rw19_post_crop_dedup_omits_unchanged_and_tracks_resolved() {
         (vec![mod_p], vec![AuditIssueCode::SignalPeptideInCytosolic])
     );
     let ma = mk_w(
-        ConstructDiagnosticCategory::CleavageAndTermini,
         cspan(10, 15),
         AuditIssueCode::BlockedProteaseCleavageSite,
         "Site A",
     );
     let mb = mk_w(
-        ConstructDiagnosticCategory::CleavageAndTermini,
         cspan(30, 35),
         AuditIssueCode::BlockedProteaseCleavageSite,
         "Site B",
@@ -2981,7 +2963,7 @@ fn eval_pairing_for_test(
         None,
         MultimerPairingContext {
             vault_name: Some(vname),
-            is_uniref_vault: false,
+            vault_depth: VaultDepthClass::CuratedReference,
             has_paralog_competition: false,
             unique_subunit_count: uniq,
             total_chain_count: sums.len(),
@@ -3412,32 +3394,46 @@ fn domain_adts_preserve_snake_case_wire_representation() {
         assert_eq!((d.as_str(), d.to_string().as_str(), &*d), (exp, exp, exp));
         assert_eq!(d, exp);
     }
-    for (act, exp) in [
-        (DiagnosticActionKind::CropCore, "crop_core"),
-        (DiagnosticActionKind::StripSignal, "strip_signal"),
-        (DiagnosticActionKind::SwitchIntent, "switch_intent"),
-        (DiagnosticActionKind::ApplyPross, "apply_pross"),
-        (DiagnosticActionKind::OpenPdb, "open_pdb"),
+    for (typed_action, act, exp) in [
+        (
+            crate::dto::DiagnosticAction::CropCore(cspan(1, 50)),
+            DiagnosticActionKind::CropCore,
+            "crop_core",
+        ),
+        (
+            crate::dto::DiagnosticAction::StripSignal(cspan(20, 50)),
+            DiagnosticActionKind::StripSignal,
+            "strip_signal",
+        ),
+        (
+            crate::dto::DiagnosticAction::SwitchIntent(ConstructCompartmentIntent::Secreted),
+            DiagnosticActionKind::SwitchIntent,
+            "switch_intent",
+        ),
+        (
+            crate::dto::DiagnosticAction::ApplyPross("pross_conservative".to_owned()),
+            DiagnosticActionKind::ApplyPross,
+            "apply_pross",
+        ),
+        (
+            crate::dto::DiagnosticAction::open_pdb_from_str("1FIN").expect("valid pdb"),
+            DiagnosticActionKind::OpenPdb,
+            "open_pdb",
+        ),
     ] {
         assert_eq!(
-            (
-                act.as_str(),
-                act.to_string().as_str(),
-                &*act,
-                DiagnosticActionKind::from_str_token(exp)
-            ),
-            (exp, exp, exp, Some(act))
+            (act.as_str(), act.to_string().as_str(), &*act),
+            (exp, exp, exp)
         );
         assert_eq!(act, exp);
         let item = AuditIssueDto::for_chain(
             ch.chain_id,
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::TopologyAndIntent,
             None,
             AuditIssueCode::SignalPeptideInCytosolic,
             "test".to_owned(),
         )
-        .with_action(act, "");
+        .with_typed_action(typed_action);
         assert_eq!(
             (
                 item.action_kind.map(DiagnosticActionKind::as_str),
@@ -4013,7 +4009,7 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
         Some(&sh_hoist),
         Some(&sh_ch),
         &q_dms,
-        false,
+        VaultDepthClass::CuratedReference,
         None,
         None,
     )
@@ -4057,7 +4053,7 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
         Some(&sh_hoist),
         Some(&sh_ch),
         &q_oob,
-        false,
+        VaultDepthClass::CuratedReference,
         None,
         None,
     )
@@ -5579,7 +5575,7 @@ fn eval_compartment_conflict_case(
         None,
         MultimerPairingContext {
             vault_name: Some("sprot2503.pvault"),
-            is_uniref_vault: false,
+            vault_depth: VaultDepthClass::CuratedReference,
             has_paralog_competition: false,
             unique_subunit_count: sums.len(),
             total_chain_count: sums.len(),
@@ -6707,7 +6703,6 @@ fn coherence_rule41_orphan_cluster_dms_exclusivity_summary_negatives() {
     rep_clean_orphan.issues.push(AuditIssueDto::for_chain(
         1,
         AuditIssueSeverity::Info,
-        ConstructDiagnosticCategory::StructuralNovelty,
         None,
         AuditIssueCode::OrphanUnverifiedNovelFold,
         "Orphan / de novo construct".to_owned(),
@@ -6754,7 +6749,6 @@ fn coherence_rule41_orphan_cluster_dms_exclusivity_summary_negatives() {
         rep_ex.issues.push(AuditIssueDto::for_chain(
             1,
             AuditIssueSeverity::Warning,
-            ConstructDiagnosticCategory::EvolutionaryEpistasis,
             None,
             code,
             "Explicit pin / empty filter".to_owned(),
@@ -6783,7 +6777,6 @@ fn p2_3b_multimer_compartment_conflict_preserves_clean_cytosolic_chain_status() 
 
     let conflict = AuditIssueDto::for_complex(
         AuditIssueSeverity::Error,
-        ConstructDiagnosticCategory::MultimerCoEvolution,
         AuditIssueCode::MultimerCompartmentConflict,
         "Subcellular compartment conflict across chains".to_owned(),
     )
@@ -7627,7 +7620,7 @@ fn wave3c_part3_organelle_skip_never_fabricates_post_crop_on_uncropped_secreted_
     s2_sum.organelle_skip =
         crate::chain_eval::organelle::OrganelleSkipFlags::from_slices(true, true);
     let (mut raw_sink, mut pc_sink) = (DiagnosticSink::new(), DiagnosticSink::new());
-    let defer_mask = crate::diagnostics::ComplexOptOutCollapseMask::from_prepared_and_policy(
+    let defer_mask = crate::chain_eval::ComplexOptOutCollapseMask::from_prepared_and_policy(
         &[],
         2,
         AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted),
@@ -7665,7 +7658,7 @@ fn tier1_pross_all_gated_out_honesty() {
     );
     let skip_msg = crate::diagnostics::surface_and_evolution::format_pross_skip_message(
         &outcome,
-        Some("sprot2503"),
+        VaultDepthClass::CuratedReference,
         true,
     )
     .expect("skip message");
@@ -7836,7 +7829,6 @@ fn audit_ki13_mixed_multimer_warning_override_and_empty_rollup() {
     rep_mixed.issues.push(AuditIssueDto::for_chain(
         2,
         AuditIssueSeverity::Warning,
-        ConstructDiagnosticCategory::TopologyAndIntent,
         None,
         AuditIssueCode::TooShortPeptide,
         "short unverified fragment".to_owned(),
@@ -8110,7 +8102,7 @@ fn chainsaw_items_15_16_17_18_9c_rollup_post_crop_provenance_and_pdb_cov() {
         .crop_decision(CropDecision::NotNeeded)
         .emit_raw();
     let pc_em = TestDiagFixtureSpec::new(&ch_sap)
-        .slice_kind(crate::diagnostics::SliceKind::CroppedCore {
+        .slice_kind(crate::chain_eval::SliceKind::CroppedCore {
             crop_span: cspan(10, 55),
             raw_has_native_leading_sp: false,
         })

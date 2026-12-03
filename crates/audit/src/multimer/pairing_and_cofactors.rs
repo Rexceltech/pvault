@@ -114,7 +114,7 @@ fn format_zero_paired_species_prose(
         "chains"
     };
     let message = if has_partial_subset {
-        if ctx.is_uniref_vault {
+        if ctx.vault_depth.is_deep() {
             let reason = if ctx.has_paralog_competition {
                 "competing paralogous subunits or lineage-restricted family members prevent full N-way co-occurrence"
             } else {
@@ -143,7 +143,7 @@ fn format_zero_paired_species_prose(
     let active_vault_clause = sanitized_vault
         .as_deref()
         .map_or_else(String::new, |v| format!(" in active vault '{v}'"));
-    let remediation = match (ctx.is_uniref_vault, ctx.has_paralog_competition) {
+    let remediation = match (ctx.vault_depth.is_deep(), ctx.has_paralog_competition) {
         (true, true) => format!(
             "Partition competing paralogous isoforms{active_vault_clause} into separate stoichiometric sub-complexes, or verify lineage-restricted accessory subunit pairing."
         ),
@@ -540,16 +540,15 @@ pub(crate) fn has_multimer_compartment_conflict(chains: &[ChainViabilityDto]) ->
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    pub(crate) fn is_uniref_or_metagenomic_vault(self, query_vault_name: Option<&str>) -> bool {
-        if let Some(v) = query_vault_name {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                let lower = trimmed.to_ascii_lowercase();
-                return lower.contains("uniref")
-                    || lower.contains("env")
-                    || lower.contains("mgnify")
-                    || lower.contains("bfd");
-            }
+    /// Single-authority Stage 0/1 vault evolutionary-depth classification (`INV-W3B-VAULT-AWARE-HINT-4`,
+    /// `INV-AUDIT-STAGE-SSOT-4`): inspects sanitized vault stem first, falling back to probing the
+    /// first `1..=8` sequence accessions for `"UniRef"` when no vault name is provided.
+    pub(crate) fn classify_vault_depth(
+        self,
+        query_vault_name: Option<&str>,
+    ) -> crate::chain_eval::VaultDepthClass {
+        if let Some(depth) = crate::chain_eval::VaultDepthClass::classify_name(query_vault_name) {
+            return depth;
         }
         let meta = self.reader().metadata();
         for raw_sid in 1..=8_u32 {
@@ -557,10 +556,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 && let Ok(acc) = meta.get_accession(sid)
                 && acc.starts_with("UniRef")
             {
-                return true;
+                return crate::chain_eval::VaultDepthClass::DeepHomologOrMetagenomic;
             }
         }
-        false
+        crate::chain_eval::VaultDepthClass::CuratedReference
     }
 
     pub(crate) fn evaluate_complex_pairing_and_compartments(
@@ -927,27 +926,4 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             pairing.summary.paired_species_count = pairing.paired_tax_ids.len();
         }
     }
-}
-
-/// Returns `true` when a cofactor label denotes an O2-labile Fe-S cluster that triggers
-/// `FE_S_CLUSTER_O2_LABILE_WARN` (`INV-SEAM-7`, `INV-W2A-FES-3CYS-4` single source of truth).
-///
-/// Explicitly excludes aerobic mu-oxo-diiron (`FEO`, e.g. RNR R2 / hemerythrin / sMMO), which
-/// requires dioxygen rather than being O2-labile.
-#[inline]
-#[must_use]
-pub fn is_o2_labile_fes_hint(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if let Some(code) = pvault_core::types::CofactorCode::from_ascii_trimmed(trimmed)
-        && code.is_polynuclear_fe_s_cluster()
-        && code.as_str() != "FEO"
-    {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.contains("radical sam")
-        || lower.contains("4fe-4s")
-        || lower.contains("3fe-4s")
-        || lower.contains("2fe-2s")
-        || lower.contains("rieske")
 }
