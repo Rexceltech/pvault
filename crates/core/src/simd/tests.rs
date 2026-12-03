@@ -1,3 +1,4 @@
+use super::bitmask_counter::SimdBitmaskCounter16;
 use super::*;
 
 #[test]

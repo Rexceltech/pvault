@@ -2,7 +2,8 @@
 
 use crate::blosum::{BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
 use crate::packed::{unpack_3di_5bit_into, unpack_residue_at, unpack_residues_5bit_into};
-use crate::simd::{SimdBitmaskCounter16, max_u16_64, visit_packed_residue_blocks_5bit};
+use crate::simd::bitmask_counter::SimdBitmaskCounter16;
+use crate::simd::{max_u16_64, visit_packed_residue_blocks_5bit};
 use crate::types::{CentroidCol0, ModelAtomIdx0, QueryCol0, Residue, State3Di};
 use core::num::NonZeroU16;
 

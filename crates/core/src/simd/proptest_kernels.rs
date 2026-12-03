@@ -1,5 +1,6 @@
 //! Differential SIMD vs. scalar reference property tests for `pvault_core::simd` (`RM-122` Wave 3 & `RM-110` `INV-SIMD-AARCH64-PARITY`).
 
+use super::bitmask_counter::SimdBitmaskCounter16;
 use super::soa_mask64::{
     a3m_match_identity_pct, count_shared_non_gap_and_matches, eval_u8_coupled_lut32_ge_mask64,
     eval_u8_range_mask16_exact, eval_u8_range_mask64, eval_u16_range_mask16_exact,
@@ -11,10 +12,10 @@ use super::stockholm_gap::{
 };
 use super::striped_dp::{
     JointLocalSwScratch, JointLocalSwSimdParams, NEG_INF_I16, NEG_INF_I32, PrecomputedSimdRowI16,
-    ScoreOnlySimdRowParams, ScoreOnlySimdRowState, SimdBitmaskCounter16, StripedProfileI32,
-    StripedPssmProfileI16, score_local_sw_joint_1d_3di_simd, score_local_sw_joint_i32_scalar,
-    score_striped_i32_scalar, score_striped_i32_simd, score_striped_pssm_i16_scalar,
-    score_striped_pssm_i16_simd, score_uniform_i16_matrix_scalar, score_uniform_i16_matrix_simd,
+    ScoreOnlySimdRowParams, ScoreOnlySimdRowState, StripedProfileI32, StripedPssmProfileI16,
+    score_local_sw_joint_1d_3di_simd, score_local_sw_joint_i32_scalar, score_striped_i32_scalar,
+    score_striped_i32_simd, score_striped_pssm_i16_scalar, score_striped_pssm_i16_simd,
+    score_uniform_i16_matrix_scalar, score_uniform_i16_matrix_simd,
     score_uniform_i32_matrix_scalar, score_uniform_i32_matrix_simd,
     step_score_only_row_uniform_scalar, step_score_only_row_uniform_simd,
 };

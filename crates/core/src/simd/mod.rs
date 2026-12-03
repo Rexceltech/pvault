@@ -211,6 +211,7 @@ pub(super) fn max_u16_64_sse2(bins: &[u16; 64]) -> u16 {
     }
 }
 
+pub(crate) mod bitmask_counter;
 pub mod blis_gemm;
 pub mod ekeberg;
 pub mod gaussian_splat;
