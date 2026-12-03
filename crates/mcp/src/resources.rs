@@ -996,7 +996,7 @@ fn read_audit_dna_view(
     let doc: Value = serde_json::from_str(&stored.raw_json)?;
     let Some(dna_val) = doc.get("dna") else {
         anyhow::bail!(
-            "Audit handle @{} has no DNA section (re-run with emit_dna=true or dna_input_mode != off)",
+            "Audit handle @{} has no DNA section (re-run with emit_dna=true or translate_dna=true)",
             stored.handle_id
         );
     };

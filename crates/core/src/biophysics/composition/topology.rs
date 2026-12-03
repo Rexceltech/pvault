@@ -1102,6 +1102,15 @@ fn resolve_sp_decision_from_posteriors(
                 && valid_mass >= 0.50)
                 .then_some(best_valid_c)
                 .flatten();
+            if hmm_localized.is_none()
+                && super::super::signalp_hmm::detect_prokaryotic_lipobox_cys_pos1(prefix).is_some()
+            {
+                return ResolvedSignalPeptide {
+                    has_signal_peptide: false,
+                    cleavage_end: 0,
+                    provenance,
+                };
+            }
             let localized = hmm_localized
                 .or_else(|| signal_peptide_conditional_mle_from_codes(prefix))
                 .map_or(0, u16::from);
@@ -1305,6 +1314,64 @@ pub fn count_tm_helices_19(slice: crate::types::PolypeptideSlice<'_>) -> u8 {
     count_tm_helices_19_with_sp(slice, SignalPeptideOverride::Predicted)
 }
 
+/// Returns the 0-based start offset for Hessa et al. (2007) $\alpha$-TM scanning after excising
+/// either a resolved `Sec/SPI` signal peptide (`sp.cleavage_end`) or a prokaryotic `Sec/SPII`
+/// lipoprotein presequence (`0..(cys_pos1 - 1)`) on an intact N-terminus so bacterial lipoproteins
+/// (`Lpp`, `P69776`) abstain from both `Sec/SPI` mis-cleavage and false `TM1` calls
+/// (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`).
+#[inline]
+#[must_use]
+fn tm_n_term_exclusion_end_codes(
+    prefix_codes: &[u8],
+    full_seq_len: usize,
+    has_intact_n_term: bool,
+    sp: ResolvedSignalPeptide,
+    sp_override: SignalPeptideOverride,
+) -> usize {
+    let sp_end = usize::from(sp.cleavage_end).min(full_seq_len);
+    if sp_end > 0
+        || !has_intact_n_term
+        || matches!(
+            sp_override,
+            SignalPeptideOverride::Curated {
+                has_signal_peptide: false,
+                ..
+            }
+        )
+    {
+        return sp_end;
+    }
+    super::super::signalp_hmm::detect_prokaryotic_lipobox_cys_pos1(prefix_codes)
+        .map_or(0, |cys1| cys1.saturating_sub(1).min(full_seq_len))
+}
+
+/// Residue-slice counterpart of [`tm_n_term_exclusion_end_codes`] (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`).
+#[inline]
+#[must_use]
+pub(in crate::biophysics) fn tm_n_term_exclusion_end_residues(
+    slice: crate::types::PolypeptideSlice<'_>,
+    sp_end: u16,
+    sp_override: SignalPeptideOverride,
+) -> usize {
+    let residues = slice.residues();
+    let seq_len = residues.len();
+    let base = usize::from(sp_end).min(seq_len);
+    if base > 0
+        || !slice.termini().has_intact_n_term()
+        || matches!(
+            sp_override,
+            SignalPeptideOverride::Curated {
+                has_signal_peptide: false,
+                ..
+            }
+        )
+    {
+        return base;
+    }
+    super::super::signalp_hmm::detect_prokaryotic_lipobox_cys_pos1_residues(residues)
+        .map_or(0, |cys1| cys1.saturating_sub(1).min(seq_len))
+}
+
 /// Counts non-overlapping Hessa et al. (2007) $\alpha$-helical transmembrane domains (`L = 19..=23`)
 /// on `slice` honoring an explicit [`SignalPeptideOverride`].
 #[inline]
@@ -1315,8 +1382,8 @@ pub fn count_tm_helices_19_with_sp(
 ) -> u8 {
     let residues = slice.residues();
     let sp = resolve_signal_peptide_residues(slice, sp_override);
-    let sp_end = usize::from(sp.cleavage_end).min(residues.len());
-    count_tm_helices_19_from_slice(&residues[sp_end..])
+    let tm_start = tm_n_term_exclusion_end_residues(slice, sp.cleavage_end, sp_override);
+    count_tm_helices_19_from_slice(&residues[tm_start..])
 }
 
 #[inline]
@@ -1392,14 +1459,21 @@ pub fn count_tm_helices_19_packed_with_sp_override(
         return 0;
     }
     with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
+        let prefix = &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)];
         let sp = resolve_signal_peptide_from_codes(
-            &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)],
+            prefix,
             seq_len,
             termini.has_intact_n_term(),
             sp_override,
         );
-        let sp_end = usize::from(sp.cleavage_end).min(seq_len);
-        count_tm_helices_from_codes(&codes[sp_end..])
+        let tm_start = tm_n_term_exclusion_end_codes(
+            prefix,
+            seq_len,
+            termini.has_intact_n_term(),
+            sp,
+            sp_override,
+        );
+        count_tm_helices_from_codes(&codes[tm_start..])
     })
 }
 
@@ -1870,10 +1944,11 @@ pub(in crate::biophysics) fn eval_construct_topology_residues_with_sp_and_tm_hin
     }
     let sp = resolve_signal_peptide_residues(slice, sp_override);
     let sp_end = usize::from(sp.cleavage_end).min(residues.len());
+    let tm_start = tm_n_term_exclusion_end_residues(slice, sp.cleavage_end, sp_override);
     let mature = &residues[sp_end..];
     let tm_helices = match tm_gate {
         HessaTmGate::ProvenAbsent => 0,
-        HessaTmGate::MayHaveTm => count_tm_helices_19_from_slice(mature),
+        HessaTmGate::MayHaveTm => count_tm_helices_19_from_slice(&residues[tm_start..]),
     };
     let coiled_coils = count_coiled_coils_28(mature);
     let longest_idr = longest_idr_seg20_from_slice(mature);
@@ -1918,14 +1993,22 @@ pub fn eval_construct_topology_packed_with_sp(
         return ConstructTopologyMetrics::default();
     }
     with_unpacked_5bit_codes(packed_seq, seq_len, |codes| {
+        let prefix = &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)];
         let sp = resolve_signal_peptide_from_codes(
-            &codes[..seq_len.min(SP_HMM_UNPACK_WINDOW)],
+            prefix,
             seq_len,
             termini.has_intact_n_term(),
             sp_override,
         );
         let sp_end = usize::from(sp.cleavage_end).min(seq_len);
-        let tm_helices = count_tm_helices_from_codes(&codes[sp_end..]);
+        let tm_start = tm_n_term_exclusion_end_codes(
+            prefix,
+            seq_len,
+            termini.has_intact_n_term(),
+            sp,
+            sp_override,
+        );
+        let tm_helices = count_tm_helices_from_codes(&codes[tm_start..]);
         let coiled_coils =
             super::super::coiled_coil_hmm::count_coiled_coil_segments_codes(&codes[sp_end..]);
         let mut idr_state = SegIdrRingState::new();

@@ -331,7 +331,7 @@ fn format_dna_stop_and_reject_issue(finding: &InputValidationFinding) -> AuditIs
                 detail,
             )
             .with_remediation(
-                "Inspect the premature stop codon for nonsense/frameshift mutations, repair the coding sequence, or re-run in dna_input_mode='frame1' to view all in-frame stops.",
+                "Inspect the premature stop codon for nonsense/frameshift mutations, repair the coding sequence, or inspect all in-frame stops via CLI/REST frame1 mode.",
             )
         }
         InputValidationFinding::DnaInternalStopCodons {

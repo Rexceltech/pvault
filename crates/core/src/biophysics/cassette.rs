@@ -711,21 +711,6 @@ pub fn recombinant_mf_alpha_cargo_strip_offset(residues: &[Residue]) -> Option<u
     Some(off)
 }
 
-#[inline]
-fn is_prokaryotic_lipobox_sec_spi_abstain(
-    residues: &[Residue],
-    sp_override: SignalPeptideOverride,
-) -> bool {
-    matches!(
-        sp_override,
-        SignalPeptideOverride::Predicted
-            | SignalPeptideOverride::Curated {
-                has_signal_peptide: true,
-                cleavage_end: None,
-            }
-    ) && super::signalp_hmm::detect_prokaryotic_lipobox_cys_pos1_residues(residues).is_some()
-}
-
 /// Single-source construct-level N-terminal signal-peptide cleavage end resolver combining
 /// canonical recombinant expression leaders with `resolve_signal_peptide_residues`, honoring
 /// intact-N-terminus gating and curated-negative overrides without mutating SignalP-HMM (`INV-2`).
@@ -749,9 +734,6 @@ pub fn resolve_construct_sp_cleavage_end(
         CanonicalLeaderCoreMatch::MatchedWithCore(leader) => return Some(leader.cleavage_end),
         CanonicalLeaderCoreMatch::MatchedBareWithoutCore => return None,
         CanonicalLeaderCoreMatch::NotMatched => {}
-    }
-    if is_prokaryotic_lipobox_sec_spi_abstain(slice.residues(), sp_override) {
-        return None;
     }
     let resolved = resolve_signal_peptide_residues(slice, sp_override);
     (resolved.cleavage_end > 0).then_some(resolved.cleavage_end)
@@ -780,9 +762,6 @@ pub fn has_construct_signal_peptide(
         CanonicalLeaderCoreMatch::MatchedWithCore(_) => true,
         CanonicalLeaderCoreMatch::MatchedBareWithoutCore => false,
         CanonicalLeaderCoreMatch::NotMatched => {
-            if is_prokaryotic_lipobox_sec_spi_abstain(slice.residues(), sp_override) {
-                return false;
-            }
             resolve_signal_peptide_residues(slice, sp_override).has_signal_peptide
         }
     }
@@ -2261,17 +2240,13 @@ fn resolve_post_tag_sp_cleavage_end(
         }
         CanonicalLeaderCoreMatch::MatchedBareWithoutCore => PostTagSpResolution::default(),
         CanonicalLeaderCoreMatch::NotMatched => {
-            let cleavage_end = if is_prokaryotic_lipobox_sec_spi_abstain(suffix, sp_override) {
-                None
-            } else {
-                signal_peptide_cleavage_pos_raw(suffix).and_then(|rel| {
-                    let full_end =
-                        u16::try_from(n_tag_core_s0.saturating_add(usize::from(rel))).ok()?;
-                    sp_clamp
-                        .apply_to_cleavage_end(sp_override, full_end)
-                        .filter(|&clamped| usize::from(clamped) > n_tag_core_s0)
-                })
-            };
+            let cleavage_end = signal_peptide_cleavage_pos_raw(suffix).and_then(|rel| {
+                let full_end =
+                    u16::try_from(n_tag_core_s0.saturating_add(usize::from(rel))).ok()?;
+                sp_clamp
+                    .apply_to_cleavage_end(sp_override, full_end)
+                    .filter(|&clamped| usize::from(clamped) > n_tag_core_s0)
+            });
             PostTagSpResolution {
                 cleavage_end,
                 canonical_leader: None,
@@ -2309,9 +2284,6 @@ pub fn localize_tag_aware_signal_peptide(
         );
     let resolve_hmm_outer_sp = || {
         slice.subslice(0..seq_len).and_then(|sub| {
-            if is_prokaryotic_lipobox_sec_spi_abstain(sub.residues(), sp_override) {
-                return None;
-            }
             let resolved = resolve_signal_peptide_residues(sub, sp_override);
             sp_clamp.apply_to_cleavage_end(sp_override, resolved.cleavage_end)
         })

@@ -803,6 +803,7 @@ pub fn is_within_tm_clearance_1based(pos_1based: u16, topology_spans: &[Topology
 fn collect_construct_topology_spans_and_anchors(
     residues: &[Residue],
     sp_end: u16,
+    tm_scan_start: usize,
     seq_len_u16: u16,
     explicit_anchors: &[ProtectedCoreAnchor],
     tm_override: TmSpanOverride<'_>,
@@ -820,7 +821,7 @@ fn collect_construct_topology_spans_and_anchors(
             heptad_stutters: None,
         });
     }
-    let mature_start = usize::from(sp_end).min(seq_len);
+    let mature_start = tm_scan_start.max(usize::from(sp_end)).min(seq_len);
     match tm_override {
         TmSpanOverride::Predicted1d => {
             append_tm_topology_spans(residues, mature_start, seq_len_u16, &mut spans);
@@ -1906,10 +1907,13 @@ fn compute_soluble_core_crop_impl(
     }
 
     let sp_end = sp_cleave.unwrap_or(0);
+    let tm_scan_start =
+        super::topology::tm_n_term_exclusion_end_residues(slice, sp_end, sp_override);
 
     let (topology_spans, soluble_anchors) = collect_construct_topology_spans_and_anchors(
         residues,
         sp_end,
+        tm_scan_start,
         seq_len,
         explicit_anchors,
         tm_override,

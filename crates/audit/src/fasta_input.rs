@@ -2055,14 +2055,10 @@ pub(crate) fn report_chain_has_verification_coverage(
     if resolved.matched_accession.is_none() {
         return false;
     }
-    let conservation_ran = !report.checks.chain_skipped_has(
+    !report.checks.chain_skipped_has(
         resolved.chain_id,
         AuditSkippedCode::CladeConservationSkipped,
-    );
-    let fitness_ran = !report
-        .checks
-        .chain_skipped_has(resolved.chain_id, AuditSkippedCode::EpistasisFitnessSkipped);
-    conservation_ran || fitness_ran
+    )
 }
 
 /// Returns `true` for 1D heuristic pass codes that must be suppressed on unverified chains so

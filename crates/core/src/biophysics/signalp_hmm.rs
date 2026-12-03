@@ -571,6 +571,11 @@ fn eval_hmm_prefix_codes(codes: &[u8]) -> SignalPeptideHmmPosterior {
     let mut cur_ala_run: u8 = 0;
     let mut max_ala_run: u8 = 0;
     let mut bulky_hydrophobic_count: u8 = 0;
+    // Block Sec/SPI cleavage inside or downstream of a prokaryotic Sec/SPII lipobox
+    // `[LVI][ASTVI][GAS]C` (`cys_pos1 - 3 ..= lim`) while preserving any upstream pre-lipobox cut
+    // and strict `t = 0` initiator-Met invariance (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`).
+    let lipobox_cut_block_from =
+        detect_prokaryotic_lipobox_cys_pos1(codes).map(|cys1| cys1.saturating_sub(3));
 
     for t in 1..lim {
         let cd = usize::from(codes[t] & 0x1F);
@@ -591,8 +596,9 @@ fn eval_hmm_prefix_codes(codes: &[u8]) -> SignalPeptideHmmPosterior {
         if (SIGNALP_HMM_MIN_CLEAVAGE_POS..=SIGNALP_HMM_MAX_CLEAVAGE_POS).contains(&cleave_pos1)
             && t + 2 < lim
         {
-            if max_ala_run >= POLY_ALA_SP_GUARD_MIN_RUN
-                && bulky_hydrophobic_count <= POLY_ALA_SP_GUARD_MAX_BULKY_HYDROPHOBIC
+            if (max_ala_run >= POLY_ALA_SP_GUARD_MIN_RUN
+                && bulky_hydrophobic_count <= POLY_ALA_SP_GUARD_MAX_BULKY_HYDROPHOBIC)
+                || lipobox_cut_block_from.is_some_and(|blk| cleave_pos1 >= blk)
             {
                 site_mass[cleave_pos1] = 0.0;
                 continue;
@@ -1128,7 +1134,9 @@ mod tests {
     #[test]
     fn prokaryotic_lipobox_guard_abstains_lpp_without_hurting_sec_spi_recall() {
         use crate::biophysics::{
-            SignalPeptideOverride, has_construct_signal_peptide, resolve_construct_sp_cleavage_end,
+            SignalPeptideOverride, count_tm_helices_19, eval_construct_topology_residues,
+            has_construct_signal_peptide, resolve_construct_sp_cleavage_end,
+            signal_peptide_cleavage_pos,
         };
         // E. coli Braun's lipoprotein Lpp (P69776): canonical Sec/SPII lipobox `LAG|C21`
         let lpp = "MKATKLVLGAVILGSTLLAGCSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
@@ -1140,15 +1148,39 @@ mod tests {
             "Lpp must detect canonical [LVI][ASTVI][GAS]C21 lipobox"
         );
         let lpp_poly = PolypeptideSlice::full_length(&lpp_res);
+        let post_lpp = evaluate_signal_peptide_hmm(lpp_poly);
+        assert!(
+            post_lpp.p_sp < 0.50,
+            "Lpp Sec/SPII lipoprotein must abstain in SignalP-HMM SSOT: p_sp={}, map={:?}",
+            post_lpp.p_sp,
+            post_lpp.map_cleavage_pos
+        );
+        assert_eq!(
+            signal_peptide_cleavage_pos(lpp_poly),
+            None,
+            "signal_peptide_cleavage_pos must abstain on Lpp"
+        );
         assert_eq!(
             resolve_construct_sp_cleavage_end(lpp_poly, SignalPeptideOverride::Predicted),
             None,
             "Lpp Sec/SPII lipoprotein must abstain from Sec/SPI cleavage past Cys21"
         );
+        assert_eq!(
+            resolve_construct_sp_cleavage_end(lpp_poly, SignalPeptideOverride::curated_flag(true)),
+            None,
+            "Unlocalized curated SIGNAL bit on Lpp must abstain from Sec/SPI cleavage"
+        );
         assert!(
             !has_construct_signal_peptide(lpp_poly, SignalPeptideOverride::Predicted),
             "Lpp Sec/SPII lipoprotein must abstain from Sec/SPI presence call"
         );
+        assert_eq!(
+            count_tm_helices_19(lpp_poly),
+            0,
+            "Lpp Sec/SPII presequence must not trigger false Hessa TM1 helix"
+        );
+        let topo_lpp = eval_construct_topology_residues(lpp_poly);
+        assert!(!topo_lpp.has_signal_peptide && topo_lpp.tm_helices == 0);
         // Non-lipoprotein bacterial Sec/SPI controls retain full cleavage recall
         let ompa =
             "MKKTAIAIAVALAGFATVAQAAPKDNTWYTGAKLGWSQYHDTGFINNNGPTHENQLGAGAFGGYQVNPYVGFEMGYDWL";

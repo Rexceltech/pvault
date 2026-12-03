@@ -8171,3 +8171,91 @@ fn chainsaw_items_15_16_17_18_9c_rollup_post_crop_provenance_and_pdb_cov() {
     assert_eq!(asms[0].subunit_mappings[0].cov_query, 81);
     assert_eq!(asms[0].max_cov_query, 81);
 }
+
+#[test]
+fn chainsaw_r1_review_remediation_unverified_clade_only_and_excised_tag_disulfide_a280() {
+    use crate::diagnostics::{AuditPassCode, AuditSkippedCode};
+    use pvault_core::biophysics::{
+        AaComposition, CleavageDisulfideRedoxPolicy, CleavageEvalOptions,
+        ConstructCompartmentIntent, evaluate_cleavage_and_mature_profile_with_options,
+    };
+
+    // 1. INV-TRUST-UNVERIFIED-5: matched_accession = Some(...) + surface_audit = None +
+    //    CladeConservationSkipped + NO EpistasisFitnessSkipped (FitnessEvalOutcome::NotApplicable)
+    //    must STILL resolve to Unverified with pass_count == 0 across all detail tiers.
+    let seq60_res = parse_res(&("M".to_owned() + &"ADEGKLNQRSTV".repeat(5)));
+    for detail in [
+        AuditDetailLevel::Full,
+        AuditDetailLevel::Standard,
+        AuditDetailLevel::Summary,
+    ] {
+        let mut ch = make_minimal_chain_dto(&seq60_res);
+        ch.matched_accession = Some("P99999".to_owned());
+        ch.surface_audit = None;
+        ch.primary_template = None;
+        let mut rep = ConstructAuditReportDto {
+            vault: Some("test".to_owned()),
+            status: ConstructPreFlightStatus::NoIssuesFound,
+            chains: vec![ch],
+            ..ConstructAuditReportDto::default()
+        };
+        rep.checks.skipped.push(SkippedCheckDto::for_chain(
+            1,
+            AuditSkippedCode::CladeConservationSkipped,
+            "sparse cluster",
+        ));
+        rep.checks.chain_passed.push(ChainPassedChecksDto {
+            chain_id: 1,
+            codes: vec![AuditPassCode::BufferSolubilityPh74Pass],
+        });
+        crate::fasta_input::finalize_normalized_report(&mut rep, detail, false);
+        assert_eq!(
+            rep.status,
+            ConstructPreFlightStatus::Unverified,
+            "Chain with CladeConservationSkipped and no 3D must be Unverified even without EpistasisFitnessSkipped ({detail:?})"
+        );
+        assert_eq!(
+            rep.pass_count, 0,
+            "Vacuous 1D pass must be stripped on unverified chain ({detail:?})"
+        );
+    }
+
+    // 2. INV-TRUST-REDOX-1: Secreted construct carrying a 3D disulfide in an excised N-terminal
+    //    His6-Cys-tag-TEV propeptide and 2 free reduced Cys in the mature cargo reconciles
+    //    `mature_a280_molar` to reduced extinction (0 mature disulfides) with `mature_a280_molar_reduced == None`.
+    let tag_with_ss = "MGSSHHHHHHCGSCGGENLYFQ";
+    let mature_cargo = "SADEGKLNQRSTVWYGCAADEGKLNQRSTVYGCADEGKLNQRSTV";
+    let full_seq = format!("{tag_with_ss}{mature_cargo}");
+    let full_res = parse_res(&full_seq);
+    let mature_res = parse_res(mature_cargo);
+    let mut cp = evaluate_cleavage_and_mature_profile_with_options(
+        PolypeptideSlice::full_length(&full_res),
+        ConstructCompartmentIntent::Secreted,
+        CleavageEvalOptions {
+            disulfide_redox: CleavageDisulfideRedoxPolicy::Proven3d {
+                expressed_pairs: 1,
+                mature_pairs: 1,
+            },
+            ..CleavageEvalOptions::default()
+        },
+    );
+    let span = cp.mature_span.expect("TEV cleavage produces mature_span");
+    assert_eq!(usize::from(span.start_1based()), tag_with_ss.len() + 1);
+    let pairs = [(11u16, 14u16)];
+    let mature_pairs = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
+        &pairs,
+        1,
+        Some((span.start_1based(), span.end_1based())),
+        4,
+        2,
+    );
+    assert_eq!(mature_pairs, 0);
+    cp.reconcile_proven_3d_mature_a280(&mature_res, ConstructCompartmentIntent::Secreted, 0);
+    let expected_reduced = AaComposition::from_residues(&mature_res).extinction_coeff_280_reduced();
+    assert_eq!(cp.mature_a280_molar, expected_reduced);
+    assert_eq!(cp.mature_a280_molar_reduced, None);
+    assert_eq!(
+        cp.expressed_a280_molar,
+        AaComposition::from_residues(&full_res).extinction_coeff_280_with_disulfides(1)
+    );
+}

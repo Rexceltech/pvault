@@ -1417,6 +1417,28 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
     }
 }
 
+impl CleavageMatureProfileDto {
+    /// Reconciles `mature_a280_molar` and `mature_a280_molar_reduced` against an authoritative
+    /// span-reconciled 3D disulfide pair count inside `mature_span` so excised tag/signal-peptide
+    /// disulfides never inflate mature $\varepsilon_{280}$ (`INV-TRUST-REDOX-1`).
+    pub fn reconcile_proven_3d_mature_a280(
+        &mut self,
+        mature_residues: &[crate::types::Residue],
+        intent: ConstructCompartmentIntent,
+        mature_pairs: u16,
+    ) {
+        let mature_comp = AaComposition::from_residues(mature_residues);
+        self.mature_a280_molar =
+            compute_molar_extinction_280_with_disulfides(&mature_comp, intent, Some(mature_pairs));
+        self.mature_a280_molar_reduced =
+            compute_optional_reduced_molar_extinction_280_with_disulfides(
+                &mature_comp,
+                intent,
+                Some(mature_pairs),
+            );
+    }
+}
+
 impl CleavageDisulfideRedoxPolicy {
     #[inline]
     const fn proven_pair_counts(self) -> (Option<u16>, Option<u16>) {

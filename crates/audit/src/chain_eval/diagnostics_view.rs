@@ -1805,6 +1805,64 @@ fn evaluate_slice_post_cleavage_buffer_audit_with_fusion(
     (cleavage_profile, buffer_audit)
 }
 
+fn resolve_proven_3d_expressed_disulfide_pairs(
+    expressed_residues: &[Residue],
+    surface_audit: &ChainSurfaceAuditDto,
+) -> (Vec<(u16, u16)>, u16, u16) {
+    let expressed_cys_count = u16::try_from(
+        expressed_residues
+            .iter()
+            .filter(|&&r| r == Residue::C)
+            .count(),
+    )
+    .unwrap_or(u16::MAX);
+    let pairs: Vec<(u16, u16)> = surface_audit
+        .disulfide_pairs
+        .iter()
+        .map(|p| (p.res_i_1based.get(), p.res_j_1based.get()))
+        .collect();
+    let expressed_pairs = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
+        &pairs,
+        surface_audit.disulfide_pairs_total_count,
+        None,
+        expressed_cys_count,
+        expressed_cys_count,
+    );
+    (pairs, expressed_cys_count, expressed_pairs)
+}
+
+fn reconcile_proven_3d_mature_span_a280(
+    cleavage_profile: &mut CleavageMatureProfileDto,
+    expressed_residues: &[Residue],
+    intent: ConstructCompartmentIntent,
+    surface_audit: &ChainSurfaceAuditDto,
+    pairs: &[(u16, u16)],
+    expressed_cys_count: u16,
+    expressed_pairs: u16,
+) {
+    let Some(span) = cleavage_profile.mature_span else {
+        return;
+    };
+    let s0 = usize::from(span.start_1based().saturating_sub(1)).min(expressed_residues.len());
+    let e0 = usize::from(span.end_1based()).min(expressed_residues.len());
+    if e0 <= s0 || (s0 == 0 && e0 == expressed_residues.len()) {
+        return;
+    }
+    let mature_slice = &expressed_residues[s0..e0];
+    let mature_cys = u16::try_from(mature_slice.iter().filter(|&&r| r == Residue::C).count())
+        .unwrap_or(u16::MAX);
+    let mature_pairs = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
+        pairs,
+        surface_audit.disulfide_pairs_total_count,
+        Some((span.start_1based(), span.end_1based())),
+        expressed_cys_count,
+        mature_cys,
+    );
+    if mature_pairs != expressed_pairs {
+        cleavage_profile.reconcile_proven_3d_mature_a280(mature_slice, intent, mature_pairs);
+    }
+}
+
 pub(super) fn evaluate_chain_mature_and_cropped_buffers(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
@@ -1819,27 +1877,32 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
     TerminalBoundaryCapAuditDto,
     Option<IsoelectricBufferAuditDto>,
 ) {
-    let disulfide_redox = if intent != ConstructCompartmentIntent::Cytosolic
-        && structural_model
-            .surface_audit
-            .as_ref()
-            .is_some_and(|sa| sa.template_coverage_pct.unwrap_or(100) >= 70)
-    {
-        let proven_pairs = u16::try_from(structural_model.disulfide_bonded_cys_1based.len() / 2)
-            .unwrap_or(u16::MAX);
-        pvault_core::biophysics::CleavageDisulfideRedoxPolicy::Proven3d {
-            expressed_pairs: proven_pairs,
-            mature_pairs: proven_pairs,
-        }
-    } else {
-        pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent
-    };
+    let proven_3d_surface = (intent != ConstructCompartmentIntent::Cytosolic)
+        .then(|| {
+            structural_model
+                .surface_audit
+                .as_ref()
+                .filter(|sa| sa.template_coverage_pct.unwrap_or(100) >= 70)
+        })
+        .flatten();
+    let expressed_residues = construct_slice.residues();
+    let proven_3d_state = proven_3d_surface
+        .map(|surf| resolve_proven_3d_expressed_disulfide_pairs(expressed_residues, surf));
+    let disulfide_redox = proven_3d_state.as_ref().map_or(
+        pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent,
+        |&(_, _, expressed_pairs)| {
+            pvault_core::biophysics::CleavageDisulfideRedoxPolicy::Proven3d {
+                expressed_pairs,
+                mature_pairs: expressed_pairs,
+            }
+        },
+    );
     let raw_opts = CleavageEvalOptions {
         non_titratable_cys_masked: structural_model.raw_non_titratable_cys_masked,
         disulfide_redox,
         ..cleavage_opts
     };
-    let (cleavage_profile, buffer_audit, boundary_cap_audit) =
+    let (mut cleavage_profile, buffer_audit, boundary_cap_audit) =
         evaluate_mature_buffer_and_boundary_caps_with_fusion(
             construct_slice,
             intent,
@@ -1847,6 +1910,19 @@ pub(super) fn evaluate_chain_mature_and_cropped_buffers(
             builtin_fusion,
             centroid_residues,
         );
+    if let (Some(surf), Some((pairs, expressed_cys_count, expressed_pairs))) =
+        (proven_3d_surface, proven_3d_state.as_ref())
+    {
+        reconcile_proven_3d_mature_span_a280(
+            &mut cleavage_profile,
+            expressed_residues,
+            intent,
+            surf,
+            pairs,
+            *expressed_cys_count,
+            *expressed_pairs,
+        );
+    }
     let cropped_buffer_audit = evaluate_cropped_core_buffer_audit(
         construct_slice,
         intent,
