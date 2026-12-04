@@ -92,7 +92,15 @@ fn split_colabfold_template_and_chain_extracts_pdb_chain_suffix() {
     );
     assert_eq!(
         split_colabfold_template_and_chain("2LZM:c", 7),
-        ("2lzm".to_owned(), "C".to_owned())
+        ("2lzm".to_owned(), "c".to_owned())
+    );
+    assert_eq!(
+        split_colabfold_template_and_chain("7ABC_a", 7),
+        ("7abc".to_owned(), "a".to_owned())
+    );
+    assert_eq!(
+        split_colabfold_template_and_chain("9XYZ_A1b2", 7),
+        ("9xyz".to_owned(), "A1b2".to_owned())
     );
     assert_eq!(
         split_colabfold_template_and_chain("P0A6F5", 7),
@@ -1819,4 +1827,132 @@ fn colabfold_homotetramer_dedup_arc_sharing_and_nofilter_passthrough() -> anyhow
     assert_eq!(paired_nf.slab.len(), 10);
     assert!(bundle_nf.pair_a3m.as_ref().is_some_and(|p| !p.is_empty()));
     Ok(())
+}
+
+fn build_case_and_afdb_p3d_chain(
+    acc: &str,
+    src: StructureSource,
+    salt: usize,
+) -> pvault_storage::p3d::format::P3dChainInput {
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, TaxId};
+
+    let len = 40;
+    let mut residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .cycle()
+        .skip(salt)
+        .take(len)
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    if let Some(last) = residues.last_mut() {
+        *last = if salt.is_multiple_of(2) {
+            Residue::A
+        } else {
+            Residue::W
+        };
+    }
+    let angles = vec![(-1.05f32, -0.78f32, std::f32::consts::PI); len];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+    let states_3di = extract_3di_sequence(&atoms);
+    let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
+    pvault_storage::p3d::format::P3dChainInput {
+        accession: acc.to_owned(),
+        secondary_accession: None,
+        description: format!("Chain {acc}"),
+        tax_id: TaxId::new(9606),
+        span: CanonicalSpan0::from_raw(0, 40).expect("span"),
+        resolution: src
+            .is_experimental()
+            .then(|| pvault_core::types::ExperimentalResolution::from_hundredths(180))
+            .flatten(),
+        source: src,
+        col0_quality_q: 40,
+        col1_worst_quality_q: 44,
+        residues,
+        states_3di,
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    }
+}
+
+#[test]
+fn emit_p3d_templates_preserves_lowercase_chain_roundtrip_and_filters_non_pdb_stems_in_m8_only() {
+    use super::template_resolver::{PdbTemplateId, export_p3d_templates_tar_gz};
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+
+    type VaultSvc = VaultService<pvault_storage::backend::LocalMmapStorage>;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d_path = dir.path().join("case_and_afdb.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+    for (acc, src, salt) in [
+        ("1RIB_A", StructureSource::WwPdb, 0),
+        ("1RIB_a", StructureSource::WwPdb, 3),
+        ("AF-P04637-F1", StructureSource::AfdbSwissProt, 5),
+        ("P0A6F5", StructureSource::AfdbSwissProt, 7),
+        ("___", StructureSource::WwPdb, 9),
+    ] {
+        writer
+            .add_chain(build_case_and_afdb_p3d_chain(acc, src, salt))
+            .expect(acc);
+    }
+    writer.finish(&p3d_path).expect("finish");
+
+    let p3d = StructureVaultReader::open_path(&p3d_path).expect("open p3d");
+    let cid_of = |acc: &str| p3d.metadata().lookup_accession(acc).expect(acc).get();
+
+    let mut afdb_hit = make_cf_test_hit(cid_of("AF-P04637-F1"), "AF-P04637-F1", 1, 40, 1, 40);
+    afdb_hit.source = "AfdbSwissProt".to_owned();
+    let mut uniprot_hit = make_cf_test_hit(cid_of("P0A6F5"), "P0A6F5", 1, 40, 1, 40);
+    uniprot_hit.source = "AfdbSwissProt".to_owned();
+    let hits = vec![
+        make_cf_test_hit(cid_of("1RIB_A"), "1RIB_A", 1, 40, 1, 40),
+        make_cf_test_hit(cid_of("1RIB_a"), "1RIB_a", 1, 40, 1, 40),
+        afdb_hit,
+        uniprot_hit,
+        make_cf_test_hit(cid_of("___"), "___", 1, 40, 1, 40),
+    ];
+
+    let mut m8_only = Vec::new();
+    let mut st_only = ColabFoldTemplateBundleState::default();
+    assert!(VaultSvc::emit_p3d_templates_for_chain(
+        &p3d,
+        "101",
+        &hits,
+        ColabFoldTemplateMode::M8Only,
+        &mut m8_only,
+        &mut st_only,
+    ));
+    let m8_str = std::str::from_utf8(&m8_only).expect("utf8");
+    let targets: Vec<&str> = m8_str
+        .lines()
+        .map(|l| l.split('\t').nth(1).expect("target col"))
+        .collect();
+    assert_eq!(
+        targets,
+        vec!["1rib_A", "1rib_a"],
+        "M8Only must preserve chain case (1rib_A vs 1rib_a) and filter AFDB/unmapped stems"
+    );
+
+    // Every emitted M8Only target must round-trip cleanly into PdbTemplateId & export_p3d_templates_tar_gz
+    let parsed_ids: Vec<PdbTemplateId> = targets
+        .iter()
+        .map(|t| PdbTemplateId::parse_wire_id(t).expect("wire-valid PdbTemplateId"))
+        .collect();
+    assert_eq!(parsed_ids[0].chain_id(), Some("A"));
+    assert_eq!(parsed_ids[1].chain_id(), Some("a"));
+
+    let exported = export_p3d_templates_tar_gz(&p3d, &parsed_ids).expect("export templates");
+    assert_eq!(exported.requested_count, 2);
+    assert_eq!(exported.matched_count, 2);
+    assert!(exported.missing_ids.is_empty());
+    let tar_entries = parse_test_ustar_gz(&exported.tarball_gz);
+    assert_eq!(tar_entries.len(), 1);
+    assert_eq!(tar_entries[0].0, "1rib.cif");
+    let cif_text = std::str::from_utf8(&tar_entries[0].1).expect("cif utf8");
+    assert!(cif_text.contains(" A "), "expected chain A in 1rib.cif");
+    assert!(cif_text.contains(" a "), "expected chain a in 1rib.cif");
 }

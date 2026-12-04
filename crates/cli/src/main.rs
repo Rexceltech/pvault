@@ -14,7 +14,7 @@ use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
 use pvault_ingest::a3m_ingest::IngestFormat;
-use pvault_query::colabfold::ParalogPairingStrategy;
+use pvault_query::colabfold::{DEFAULT_OPERON_MAX_RANK_DELTA, ParalogPairingStrategy};
 use pvault_query::reader::{ClusterSelector, MsaHeaderFormat};
 use pvault_storage::config::{CliResourceOverrides, PvaultResourceConfig};
 use pvault_storage::metadata::HeaderPageCodec;
@@ -296,7 +296,8 @@ impl From<CliPairingStrategy> for ParalogPairingStrategy {
         match s {
             CliPairingStrategy::Greedy => Self::BestIdentity,
             CliPairingStrategy::Operon => Self::OperonProximity {
-                max_rank_delta: NonZeroU32::new(50).unwrap_or(NonZeroU32::MIN),
+                max_rank_delta: NonZeroU32::new(DEFAULT_OPERON_MAX_RANK_DELTA)
+                    .unwrap_or(NonZeroU32::MIN),
             },
         }
     }

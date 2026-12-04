@@ -45,24 +45,34 @@ where
     }
 }
 
-/// Parses a single- or multi-chain FASTA string (or raw amino acid sequence, including `:` chain
-/// separators used by `ColabFold`) into validated [`ParsedFastaChain`] records.
+/// Parses a single- or multi-chain FASTA string (with optional leading `#` cardinality/comment
+/// headers and `:` chain separators inside FASTA records or raw amino acid sequences, as used by
+/// `ColabFold`) into validated [`ParsedFastaChain`] records.
 pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain>> {
     let trimmed = raw_q.trim();
     if trimmed.is_empty() {
         anyhow::bail!("Empty ColabFold query sequence");
     }
 
+    let normalized: std::borrow::Cow<'_, str> =
+        if trimmed.contains("\\n") || trimmed.contains("\\r") {
+            std::borrow::Cow::Owned(trimmed.replace("\\r\\n", "\n").replace("\\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+
+    let first_content_line = normalized
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'));
+    let Some(first_line) = first_content_line else {
+        anyhow::bail!("No valid protein chains found in query");
+    };
+
     let mut chains: Vec<ParsedFastaChain> = Vec::new();
     let mut total_residues = 0usize;
 
-    if trimmed.starts_with('>') {
-        let normalized: std::borrow::Cow<'_, str> =
-            if trimmed.contains("\\n") || trimmed.contains("\\r") {
-                std::borrow::Cow::Owned(trimmed.replace("\\r\\n", "\n").replace("\\n", "\n"))
-            } else {
-                std::borrow::Cow::Borrowed(trimmed)
-            };
+    if first_line.starts_with('>') {
         let mut current_header: Option<(String, String)> = None;
         let mut current_seq = String::new();
 
@@ -73,7 +83,7 @@ pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain
             }
             if let Some(hdr) = line.strip_prefix('>') {
                 if let Some((prev_clean, prev_raw)) = current_header.take() {
-                    push_parsed_chain(
+                    push_fasta_record_chains(
                         &mut chains,
                         &prev_clean,
                         &prev_raw,
@@ -94,7 +104,7 @@ pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain
             }
         }
         if let Some((last_clean, last_raw)) = current_header.take() {
-            push_parsed_chain(
+            push_fasta_record_chains(
                 &mut chains,
                 &last_clean,
                 &last_raw,
@@ -103,8 +113,16 @@ pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain
             )?;
         }
     } else {
-        // Raw sequence or colon-delimited multimer (`SEQ_A:SEQ_B`)
-        for (idx, part) in trimmed.split(':').enumerate() {
+        // Raw sequence or colon-delimited multimer (`SEQ_A:SEQ_B`), ignoring comment lines.
+        let mut joined = String::with_capacity(normalized.len());
+        for line in normalized.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            joined.push_str(line);
+        }
+        for (idx, part) in joined.split(':').enumerate() {
             let hdr = format!("{}", 101 + idx);
             push_parsed_chain(&mut chains, &hdr, &hdr, part, &mut total_residues)?;
         }
@@ -113,13 +131,36 @@ pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain
     if chains.is_empty() {
         anyhow::bail!("No valid protein chains found in query");
     }
-    if chains.len() > MAX_COLABFOLD_CHAINS {
-        anyhow::bail!(
-            "Query chain count ({}) exceeds maximum ({MAX_COLABFOLD_CHAINS})",
-            chains.len()
-        );
-    }
     Ok(chains)
+}
+
+fn push_fasta_record_chains(
+    chains: &mut Vec<ParsedFastaChain>,
+    clean_header: &str,
+    raw_header: &str,
+    raw_seq: &str,
+    total_residues: &mut usize,
+) -> anyhow::Result<()> {
+    if !raw_seq.contains(':') {
+        return push_parsed_chain(chains, clean_header, raw_header, raw_seq, total_residues);
+    }
+    let desc_suffix = raw_header
+        .find(char::is_whitespace)
+        .map_or("", |ws_idx| &raw_header[ws_idx..]);
+    for (sub_idx, segment) in raw_seq.split(':').enumerate() {
+        let sub_clean = if clean_header.is_empty() {
+            format!("{}", 101 + chains.len())
+        } else {
+            format!("{clean_header}_{}", sub_idx + 1)
+        };
+        let sub_raw = if desc_suffix.is_empty() {
+            sub_clean.clone()
+        } else {
+            format!("{sub_clean}{desc_suffix}")
+        };
+        push_parsed_chain(chains, &sub_clean, &sub_raw, segment, total_residues)?;
+    }
+    Ok(())
 }
 
 /// Sanitizes glued `SV=<digits>_<annotation>` tokens in descriptive FASTA headers (e.g.
@@ -225,6 +266,9 @@ fn push_parsed_chain(
     raw_seq: &str,
     total_residues: &mut usize,
 ) -> anyhow::Result<()> {
+    if chains.len() >= MAX_COLABFOLD_CHAINS {
+        anyhow::bail!("Query chain count exceeds maximum ({MAX_COLABFOLD_CHAINS})");
+    }
     // Strip trailing stop codon marker(s) (`*`) and trailing whitespace while rejecting internal `*`.
     let trimmed_seq = raw_seq.trim_end_matches(|c: char| c.is_ascii_whitespace() || c == '*');
     let mut residues = Vec::with_capacity(trimmed_seq.len());

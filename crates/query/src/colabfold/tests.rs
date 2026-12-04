@@ -1024,3 +1024,131 @@ fn colabfold_nofilter_mode_retains_pruned_rows_and_honors_32768_ceiling() -> any
     assert_eq!(super::MAX_COLABFOLD_NOFILTER_MSA_ROWS, 32_768);
     Ok(())
 }
+
+#[test]
+fn test_colabfold_wire_mode_pair_nofilter_variants_and_operon_ssot() {
+    use super::{
+        ColabFoldEnvMode, ColabFoldFilterMode, ColabFoldWireMode, DEFAULT_OPERON_MAX_RANK_DELTA,
+        MultimerPairCoverage,
+    };
+
+    assert_eq!(DEFAULT_OPERON_MAX_RANK_DELTA, 20);
+
+    for (token, expected_mode, expected_env, expected_cov) in [
+        (
+            "pairgreedy-nofilter",
+            ColabFoldWireMode::PairGreedyNoFilter,
+            ColabFoldEnvMode::PrimaryOnly,
+            MultimerPairCoverage::Greedy,
+        ),
+        (
+            "nofilter-pairgreedy",
+            ColabFoldWireMode::PairGreedyNoFilter,
+            ColabFoldEnvMode::PrimaryOnly,
+            MultimerPairCoverage::Greedy,
+        ),
+        (
+            "paircomplete-nofilter",
+            ColabFoldWireMode::PairCompleteNoFilter,
+            ColabFoldEnvMode::PrimaryOnly,
+            MultimerPairCoverage::Complete,
+        ),
+        (
+            "pairgreedy-env-nofilter",
+            ColabFoldWireMode::PairGreedyEnvNoFilter,
+            ColabFoldEnvMode::IncludeEnvDb,
+            MultimerPairCoverage::Greedy,
+        ),
+        (
+            "paircomplete-env-nofilter",
+            ColabFoldWireMode::PairCompleteEnvNoFilter,
+            ColabFoldEnvMode::IncludeEnvDb,
+            MultimerPairCoverage::Complete,
+        ),
+        (
+            "env-paircomplete-nofilter",
+            ColabFoldWireMode::PairCompleteEnvNoFilter,
+            ColabFoldEnvMode::IncludeEnvDb,
+            MultimerPairCoverage::Complete,
+        ),
+    ] {
+        let parsed = ColabFoldWireMode::parse(token).expect(token);
+        assert_eq!(parsed, expected_mode, "wire token {token}");
+        let res = parsed.resolve(2);
+        assert_eq!(res.search_mode, ColabFoldSearchMode::PairedOnly);
+        assert_eq!(res.env_mode, expected_env);
+        assert_eq!(res.filter_mode, ColabFoldFilterMode::NoFilter);
+        assert_eq!(res.pair_coverage, expected_cov);
+    }
+    assert!(ColabFoldWireMode::parse("invalid-mode").is_none());
+}
+
+#[test]
+fn test_parse_colabfold_fasta_leading_hash_and_colon_multimer() {
+    // Leading `#` cardinality header (as emitted by pvault standalone A3M) before FASTA `>`
+    let with_card =
+        parse_colabfold_fasta("#10\t1\n>101\nACDEFGHIKL\n").expect("cardinality header");
+    assert_eq!(with_card.len(), 1);
+    assert_eq!(with_card[0].header, "101");
+    assert_eq!(with_card[0].residues.len(), 10);
+
+    // Escaped newlines with leading `#` cardinality header
+    let escaped_card =
+        parse_colabfold_fasta(r"#10\t1\n>101\nACDEFGHIKL").expect("escaped cardinality");
+    assert_eq!(escaped_card.len(), 1);
+    assert_eq!(escaped_card[0].header, "101");
+    assert_eq!(escaped_card[0].residues.len(), 10);
+
+    // Leading `#` comment before headerless sequence and `:` multimer
+    let headerless_hash =
+        parse_colabfold_fasta("#5,5\t1,1\nACDEF:GHIKL\n").expect("headerless with hash");
+    assert_eq!(headerless_hash.len(), 2);
+    assert_eq!(headerless_hash[0].residues.len(), 5);
+    assert_eq!(headerless_hash[1].residues.len(), 5);
+
+    // Standard ColabFold multimer FASTA `>complex\nCHAINA:CHAINB` (including wrapped lines around `:`)
+    let colon_fasta =
+        parse_colabfold_fasta(">complex desc\nACDEF\n:GHIKL:\nMNPQR\n").expect("colon fasta");
+    assert_eq!(colon_fasta.len(), 3);
+    assert_eq!(colon_fasta[0].header, "complex_1");
+    assert_eq!(colon_fasta[0].raw_header, "complex_1 desc");
+    assert_eq!(colon_fasta[1].header, "complex_2");
+    assert_eq!(colon_fasta[2].header, "complex_3");
+    assert_eq!(colon_fasta[0].residues.len(), 5);
+    assert_eq!(colon_fasta[1].residues.len(), 5);
+    assert_eq!(colon_fasta[2].residues.len(), 5);
+
+    // Mixed multi-record FASTA with `:` inside one record
+    let mixed = parse_colabfold_fasta("# header\n>A\nACDEF:GHIKL\n>B\nMNPQR\n").expect("mixed");
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(mixed[0].header, "A_1");
+    assert_eq!(mixed[1].header, "A_2");
+    assert_eq!(mixed[2].header, "B");
+
+    // Comment-only input rejected cleanly
+    assert!(parse_colabfold_fasta("#76\t1\n# only comments\n").is_err());
+
+    // Empty colon segments rejected cleanly in FASTA and headerless forms
+    for bad in [
+        ">complex\n:ACDEF",
+        ">complex\nACDEF:",
+        ">complex\nACDEF::GHIKL",
+        ":ACDEF",
+        "ACDEF:",
+        "ACDEF::GHIKL",
+    ] {
+        assert!(
+            parse_colabfold_fasta(bad).is_err(),
+            "expected empty colon segment error for {bad:?}"
+        );
+    }
+
+    // Exceeding MAX_COLABFOLD_CHAINS rejected eagerly via `:` split
+    let too_many_fasta = format!(
+        ">complex\n{}",
+        vec!["ACDEF"; super::MAX_COLABFOLD_CHAINS + 1].join(":")
+    );
+    assert!(parse_colabfold_fasta(&too_many_fasta).is_err());
+    let too_many_raw = vec!["ACDEF"; super::MAX_COLABFOLD_CHAINS + 1].join(":");
+    assert!(parse_colabfold_fasta(&too_many_raw).is_err());
+}
