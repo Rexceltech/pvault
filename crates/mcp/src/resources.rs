@@ -741,7 +741,7 @@ fn render_stored_dna_export_text(
     format: &str,
 ) -> anyhow::Result<String> {
     use pvault_core::dna::{
-        DnaExportRecord, format_dna_fasta, format_dna_genbank, format_dna_twist_idt_csv,
+        DnaExportRecord, format_dna_fasta, format_dna_genbank, format_dna_order_csv,
         translate_frame1,
     };
 
@@ -779,7 +779,7 @@ fn render_stored_dna_export_text(
             transl_table: opt.transl_table,
             cai: opt.after_qc.cai,
             gc_pct: opt.after_qc.gc_pct,
-            synthesis_ready: opt.after_qc.twist_idt_ready,
+            synthesis_ready: opt.after_qc.synthesis_ready,
             features: &[],
         })
         .collect();
@@ -792,7 +792,7 @@ fn render_stored_dna_export_text(
             }
             combined
         }
-        "csv" => format_dna_twist_idt_csv(&records),
+        "csv" => format_dna_order_csv(&records),
         other => anyhow::bail!(
             "Unsupported DNA export format '{other}'; expected 'json', 'fna', 'gb', or 'csv'"
         ),
@@ -2103,7 +2103,7 @@ mod tests {
                         homopolymer_runs: 0,
                         direct_repeat_hits: 0,
                         five_prime_hairpin_stem_bp: 3,
-                        twist_idt_ready: true,
+                        synthesis_ready: true,
                         screened_enzymes: Vec::new(),
                     },
                     edits_total_count: 0,

@@ -716,7 +716,7 @@ pub(crate) struct AuditArgs {
     /// Coding DNA/RNA input translation policy (`off`, `longest_orf`, or `frame1`; default `off`)
     #[arg(long, value_enum, ignore_case = true, default_value_t = CliDnaInputMode::Off)]
     pub(crate) dna_input_mode: CliDnaInputMode,
-    /// Opt-in synthesis-ready synonymous codon optimization, Twist/IDT QC, glass-box edits, and PCR primers
+    /// Opt-in synthesis-ready synonymous codon optimization, gene-synthesis QC, glass-box edits, and PCR primers
     #[arg(long)]
     pub(crate) emit_dna: bool,
     /// Optional comma-separated restriction enzymes or 4..=12 bp ACGT motifs to avoid when `--emit-dna` is enabled (defaults to BsaI,BsmBI,BbsI,EcoRI,NdeI,XhoI,BamHI,HindIII)
@@ -725,7 +725,7 @@ pub(crate) struct AuditArgs {
     /// Optional output path to write a Benchling/`SnapGene`-compatible `GenBank` (`.gb`) file atomically (implies `--emit-dna`)
     #[arg(long)]
     pub(crate) emit_dna_gb: Option<PathBuf>,
-    /// Optional output path to write a Twist/IDT order-ready `.csv` file atomically (implies `--emit-dna`)
+    /// Optional output path to write a gene-synthesis order-ready `.csv` file atomically (implies `--emit-dna`)
     #[arg(long)]
     pub(crate) emit_dna_csv: Option<PathBuf>,
     /// Explicitly disable fail-closed 3D MPNN inverse-folding weight loading when `.p3d` structures are attached (env: `PVAULT_ALLOW_NO_MPNN=1`)

@@ -156,15 +156,14 @@ pub fn eval_terminal_biophysics_packed(
 const TERMINAL_Q74_SCALE: f64 = 8_388_608.0; // 2^23
 const TERMINAL_KD_BIAS: i32 = 45;
 
-/// Precomputed branchless affine `(1.0 / (10.0 * n), -4.5)` FMA factors for `n in 0..=255`
-/// (`(0.0, 0.0)` at `n == 0`), replacing `canon_count * 45`, `canon_count == 0` branching, and
-/// runtime `divss` on the critical path of [`finalize_terminal_metrics`] with a single `f64::mul_add`.
-const TERMINAL_GRAVY_AFFINE_F64_256: [(f64, f64); 256] = {
-    let mut lut = [(0.0f64, 0.0f64); 256];
+/// Precomputed branchless reciprocal `1.0 / (10.0 * n)` table for `n in 0..=255` (`0.0` at
+/// `n == 0`), replacing runtime `divsd` on the critical path of [`finalize_terminal_metrics`]
+/// while keeping exact `0.0` whenever the unbiased Kyte-Doolittle sum is zero (e.g., all-`X`/`U`).
+const TERMINAL_GRAVY_INV_DENOM_F64_256: [f64; 256] = {
+    let mut lut = [0.0f64; 256];
     let mut n = 1usize;
     while n < 256 {
-        let denom = 10.0 * (n as f64);
-        lut[n] = (1.0 / denom, -4.5);
+        lut[n] = 1.0 / (10.0 * (n as f64));
         n += 1;
     }
     lut
@@ -173,33 +172,26 @@ const TERMINAL_GRAVY_AFFINE_F64_256: [(f64, f64); 256] = {
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "For canonical codes 0..20, is_canon=1 and KYTE_DOOLITTLE_TENTHS_32 in -45..=45 gives kd_biased in 0..=90 (sum <= 255*90 = 22_950 < 2^16); for non-canonical codes 20..32, is_canon=0 and kd_biased=0; Q74_SIDECHAIN_32 in [-0.9997, +0.9999] gives q_biased in 2_652..=16_777_084 (sum <= 255*16_777_084 < 2^32)"
+    reason = "For all 5-bit codes 0..32, KYTE_DOOLITTLE_TENTHS_32 in -45..=45 (0 for non-canonical 20..32) gives kd_biased in 0..=90 (sum <= 255*90 = 22_950 < 2^16); Q74_SIDECHAIN_32 in [-0.9997, +0.9999] gives q_biased in 2_652..=16_777_084 (sum <= 255*16_777_084 < 2^32)"
 )]
 const fn build_terminal_biophys_lut_32() -> [u64; 32] {
     let mut lut = [0u64; 32];
     let mut i = 0;
     while i < 32 {
-        let (is_canon, kd_biased) = if i < 20 {
-            (
-                1u64,
-                (KYTE_DOOLITTLE_TENTHS_32[i] as i32 + TERMINAL_KD_BIAS) as u64,
-            )
-        } else {
-            (0u64, 0u64)
-        };
+        let kd_biased = (KYTE_DOOLITTLE_TENTHS_32[i] as i32 + TERMINAL_KD_BIAS) as u64;
         let q_biased = ((Q74_SIDECHAIN_32[i] + 1.0) as f64 * TERMINAL_Q74_SCALE + 0.5) as u64;
-        lut[i] = (is_canon << 48) | (kd_biased << 32) | q_biased;
+        lut[i] = (kd_biased << 32) | q_biased;
         i += 1;
     }
     lut
 }
 
-/// Combined 64-bit 3-lane SWAR lookup table packing canonical residue indicator (`1` for `0..20`,
-/// `0` for `20..32` in bits `48..56`), biased Kyte-Doolittle hydropathy (`kd_tenths + 45` for
-/// canonical residues, `0` for non-canonical residues in bits `32..48`), and Q8.23 fixed-point
-/// biased side-chain charge (`round((q74 + 1.0) * 2^23)` in bits `0..32`) so each residue
-/// accumulates canonical count, GRAVY numerator, and pH 7.4 charge in a single associative `u64`
-/// integer add with zero inter-lane carry for all `w_len <= 255`.
+/// Combined 64-bit 2-lane SWAR lookup table packing biased Kyte-Doolittle hydropathy
+/// (`kd_tenths + 45` across all `0..32` codes, treating non-canonical `U`/`O`/`X` as `0.0`
+/// hydropathy -> `45` in bits `32..48`) and Q8.23 fixed-point biased side-chain charge
+/// (`round((q74 + 1.0) * 2^23)` in bits `0..32`) so each residue accumulates GRAVY numerator
+/// and pH 7.4 charge in a single associative `u64` integer add with zero inter-lane carry for
+/// all `w_len <= 255` (matching `AaComposition::gravy()` total-length denominator).
 const TERMINAL_BIOPHYS_LUT_32: [u64; 32] = build_terminal_biophys_lut_32();
 
 const fn build_terminal_biophys_pair_lut_1024() -> [u64; 1024] {
@@ -385,13 +377,15 @@ fn finalize_terminal_metrics(input: TerminalFinalizeInput) -> TerminalBiophysMet
 
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "w_len <= 255 (from window_len: u8), so canon_count <= 255 fits in bits 48..56, kd_biased_sum <= 255 * 90 = 22_950 fits in bits 32..48 (u16/u32), q_biased_sum <= 255 * 16_777_084 = 4_278_156_420 < u32::MAX (bits 0..32), and bounded GRAVY/charge fit finite f32"
+        clippy::cast_possible_wrap,
+        reason = "w_len <= 255 (from window_len: u8), so kd_biased_sum <= 255 * 90 = 22_950 fits in bits 32..48 (u16/i32), q_biased_sum <= 255 * 16_777_084 = 4_278_156_420 < u32::MAX (bits 0..32), and bounded GRAVY/charge fit finite f32"
     )]
     let (gravy, net_charge_ph74) = {
-        let canon_count = (input.acc >> 48) as u8;
-        let kd_biased_sum = ((input.acc >> 32) & 0xFFFF) as u32;
-        let (inv_denom, offset) = TERMINAL_GRAVY_AFFINE_F64_256[usize::from(canon_count)];
-        let gravy = f64::from(kd_biased_sum).mul_add(inv_denom, offset) as f32;
+        let w_clamped = input.w_len.min(255);
+        let kd_biased_sum = ((input.acc >> 32) & 0xFFFF) as i32;
+        let kd_sum = kd_biased_sum - (w_clamped as i32) * TERMINAL_KD_BIAS;
+        let inv_denom = TERMINAL_GRAVY_INV_DENOM_F64_256[w_clamped];
+        let gravy = (f64::from(kd_sum) * inv_denom) as f32;
         let q_biased_sum = (input.acc & 0xFFFF_FFFF) as u32;
         let sidechain_charge =
             f64::from(q_biased_sum) * (1.0 / TERMINAL_Q74_SCALE) - (input.w_len as f64);

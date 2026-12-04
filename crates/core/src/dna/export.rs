@@ -1,5 +1,5 @@
 //! Pure-Rust Zero-Dependency Synthesis DNA Exporters: FASTA (`.fna`), Benchling / `SnapGene`
-//! `GenBank` (`.gb`), and Twist / IDT Order-Ready CSV (`.csv`) (`pvault_core::dna::export`).
+//! `GenBank` (`.gb`), and Gene-Synthesis Order-Ready CSV (`.csv`) (`pvault_core::dna::export`).
 
 use super::codon_tables::DnaCodonHost;
 use super::transl_tables::DnaTranslTable;
@@ -200,9 +200,9 @@ pub fn format_dna_genbank(rec: &DnaExportRecord<'_>) -> String {
     out
 }
 
-/// Formats one or more DNA records as a Twist / IDT order-ready CSV table (`.csv`).
+/// Formats one or more DNA records as a gene-synthesis order-ready CSV table (`.csv`).
 #[must_use]
-pub fn format_dna_twist_idt_csv(records: &[DnaExportRecord<'_>]) -> String {
+pub fn format_dna_order_csv(records: &[DnaExportRecord<'_>]) -> String {
     let mut out = String::from("Name,Sequence,Length_bp,Host,CAI,GC_pct,Synthesis_Ready\n");
     for rec in records {
         let _ = writeln!(

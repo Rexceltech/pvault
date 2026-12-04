@@ -189,16 +189,22 @@ fn apply_builtin_c_term_fusion_to_cleavage_profile(
     let mature_comp = AaComposition::from_residues(mature_slice);
     let (mature_pi, mature_charge_ph74) =
         mature_comp.masked_ph74_pi_and_charge(cleavage_opts.non_titratable_cys_masked);
-    cp.mature_len = mature_slice.len() as u16;
-    cp.mature_mw_da = round_2dp(mature_comp.molecular_weight_da());
-    cp.mature_pi = mature_pi;
-    cp.mature_charge_ph74 = mature_charge_ph74;
     let mature_proven_pairs = match cleavage_opts.disulfide_redox {
         pvault_core::biophysics::CleavageDisulfideRedoxPolicy::DefaultByIntent => None,
         pvault_core::biophysics::CleavageDisulfideRedoxPolicy::Proven3d {
             mature_pairs, ..
         } => Some(mature_pairs),
     };
+    cp.mature_len = mature_slice.len() as u16;
+    cp.mature_mw_da = round_2dp(
+        pvault_core::biophysics::compute_molecular_weight_da_with_disulfides(
+            &mature_comp,
+            intent,
+            mature_proven_pairs,
+        ),
+    );
+    cp.mature_pi = mature_pi;
+    cp.mature_charge_ph74 = mature_charge_ph74;
     cp.mature_a280_molar = pvault_core::biophysics::compute_molar_extinction_280_with_disulfides(
         &mature_comp,
         intent,
@@ -1493,6 +1499,8 @@ fn compute_chain_exact_mass_profile(
             active_cys_count,
         )
     });
+    let interchain_disulfide_cysteines_count =
+        surface_audit.map_or(0u16, |surf| surf.interchain_disulfide_cysteines_count);
     let map_outcome = cleavage_profile
         .mature_n_degron
         .as_ref()
@@ -1503,6 +1511,7 @@ fn compute_chain_exact_mass_profile(
             mature_residues,
             has_n_cleavage: cleavage_profile.cleavage_pos.is_some(),
             active_disulfide_bonds,
+            interchain_disulfide_cysteines_count,
             map_outcome,
             nt_pyroglutamate_risk: cleavage_profile.nt_pyroglutamate_risk,
         },

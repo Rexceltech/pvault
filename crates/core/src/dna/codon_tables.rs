@@ -140,8 +140,8 @@ impl DnaCodonHost {
         }
     }
 
-    /// Target coding GC percentage band `(min_pct, ideal_pct, max_pct)` compatible with Twist/IDT
-    /// synthesis (`25..=65%`) and native host mRNA composition.
+    /// Target coding GC percentage band `(min_pct, ideal_pct, max_pct)` compatible with standard
+    /// gene-synthesis bounds (`25..=65%`) and native host mRNA composition.
     #[inline]
     #[must_use]
     pub const fn target_gc_band(self) -> (f32, f32, f32) {

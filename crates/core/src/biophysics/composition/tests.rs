@@ -334,14 +334,15 @@ fn test_terminal_charge_terminus_intactness_gating_on_short_truncated_fragments(
 }
 
 #[test]
-fn test_terminal_gravy_canon_count_parity_with_non_canonical_and_all_x_windows() {
+fn test_terminal_gravy_total_len_parity_with_non_canonical_and_all_x_windows() {
     // Mixed canonical + non-canonical (`X`, `U`, `B`, `Z`, `J`, `O`): terminal GRAVY MUST divide
-    // strictly by canonical residue count (`AaComposition::gravy()` parity), never total `w_len`.
+    // by total window length `w_len` (treating non-canonical residues as 0.0 hydropathy, matching
+    // `AaComposition::gravy()`, `max_hydropathy_window_19`, and `ExPASy` `ProtParam`).
     let mixed = parse_seq("IIIIXXXXUUUUIIIIXXXXUUUU");
     let mixed_packed = pack_residues_5bit(&mixed);
     let comp_mixed = AaComposition::from_residues(&mixed);
-    // 8 Ile (+4.5) and 16 non-canonical -> canonical GRAVY is exactly +4.5, NOT +1.5.
-    assert!((comp_mixed.gravy() - 4.5).abs() < 1e-6);
+    // 8 Ile (+4.5) and 16 non-canonical (0.0) over 24 total residues -> GRAVY is exactly +1.5.
+    assert!((comp_mixed.gravy() - 1.5).abs() < 1e-6);
     for term in [TerminusKind::NTerm, TerminusKind::CTerm] {
         let m_res =
             eval_terminal_biophysics_residues(&mixed, term, 24, SequenceTermini::BOTH_INTACT);

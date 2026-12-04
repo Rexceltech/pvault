@@ -139,6 +139,16 @@ impl DnaTranslTable {
         }
     }
 
+    /// Returns `true` iff raw ASCII DNA/RNA `triplet` encodes an accepted ORF start codon under `self`.
+    #[inline]
+    #[must_use]
+    pub const fn is_start_triplet(self, triplet: [u8; 3]) -> bool {
+        match encode_codon(triplet[0], triplet[1], triplet[2]) {
+            Some(c) => self.is_start_codon(c),
+            None => false,
+        }
+    }
+
     /// Returns `true` iff `codon_idx` is a bacterial alternative initiator (`GTG` or `TTG`)
     /// under `Bacterial11`.
     #[inline]

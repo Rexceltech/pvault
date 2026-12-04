@@ -326,7 +326,11 @@ pub(crate) fn build_audit_drilldown_map(
             format!("pvault://audit/@{handle}/post_crop"),
         );
     }
-    if report.dna.is_some() {
+    if report.dna.as_ref().is_some_and(|d| {
+        d.chains
+            .iter()
+            .any(|c| c.optimization.is_some() || c.translation.is_some())
+    }) {
         map.insert("dna".to_owned(), format!("pvault://audit/@{handle}/dna"));
     }
     map.insert(
@@ -1216,6 +1220,7 @@ mod tests {
             met1_excised_avg_da: Some(8433.6492),
             pyroglu_mono_da: None,
             pyroglu_avg_da: None,
+            interchain_disulfide_mass_note: None,
         };
 
         // 1. Sub-mDa precision survives MCP JSON float normalization verbatim.
@@ -1266,5 +1271,67 @@ mod tests {
         let mut sum_rep = rep;
         pvault_audit::project_report_for_detail(&mut sum_rep, AuditDetailLevel::Summary, false);
         assert!(sum_rep.chains.iter().all(|c| c.exact_mass.is_none()));
+    }
+
+    #[test]
+    fn mcp_executive_summary_surfaces_dna_optimization_skipped_and_omits_empty_dna_drilldown() {
+        let mut rep = make_synthetic_report(1, 0);
+        rep.status = ConstructPreFlightStatus::Warning;
+        rep.warning_count = 1;
+        rep.chains[0].status = ConstructPreFlightStatus::Warning;
+        rep.issues.push(AuditIssueDto::for_chain(
+            1,
+            AuditIssueSeverity::Warning,
+            None,
+            AuditIssueCode::DnaOptimizationSkipped,
+            "Codon optimization skipped for chain 'GPX4' (#1): Cannot codon-optimize non-canonical residue 'U' at position 46".to_owned(),
+        ));
+        rep.dna = Some(pvault_audit::ConstructDnaReportDto {
+            input_mode: pvault_core::dna::DnaInputMode::Off,
+            chains: vec![pvault_audit::ChainDnaReportDto {
+                chain_id: 1,
+                header: "GPX4".to_owned(),
+                translation: None,
+                optimization: None,
+                skipped_reason: Some(
+                    "Cannot codon-optimize non-canonical residue 'U' at position 46".to_owned(),
+                ),
+            }],
+            dna_resource_uri: None,
+        });
+
+        let handle = AuditReportHandleId::new(7).expect("handle");
+        let drill = build_audit_drilldown_map(handle, &rep);
+        assert!(
+            !drill.contains_key("dna"),
+            "Skipped-only DNA section with no optimization or translation must not emit drill_down['dna']: {drill:?}"
+        );
+
+        let summary_val = build_executive_summary_under_budget(
+            &rep,
+            None,
+            AuditSummaryReason::PayloadExceededBudget,
+            AuditSpillPointers {
+                report_handle: Some(handle),
+                report_path: None,
+                download_url: None,
+                report_bytes: 25_000,
+            },
+            &json!(1),
+        )
+        .expect("executive summary");
+        assert_eq!(summary_val["status"], json!("warning"));
+        assert_eq!(summary_val["summary_counts"]["warning_count"], json!(1));
+        assert!(
+            summary_val["top_issue_codes"]
+                .as_array()
+                .expect("top_issue_codes")
+                .contains(&json!("DNA_OPTIMIZATION_SKIPPED")),
+            "Executive summary must surface DNA_OPTIMIZATION_SKIPPED: {summary_val}"
+        );
+        assert!(
+            summary_val["drill_down"].get("dna").is_none(),
+            "Executive summary must omit drill_down['dna'] when all chains skipped DNA optimization"
+        );
     }
 }

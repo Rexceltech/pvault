@@ -1,5 +1,5 @@
 //! Zero-Corpus `< 4 KiB` `.rodata` DNA Sequence I/O, Synonymous Codon Optimization,
-//! `SantaLucia` (1998) PCR Primer Design & Benchling/Twist Export Engine (`pvault_core::dna`).
+//! `SantaLucia` (1998) PCR Primer Design & Gene-Synthesis Export Engine (`pvault_core::dna`).
 //!
 //! Enforces `INV-DNA-CODON-OPT-1`, `INV-DNA-COMPLEXITY-2`, and `INV-DNA-SCI-FIDELITY-4`.
 
@@ -17,7 +17,7 @@ pub use codon_tables::{
 };
 pub use export::{
     DnaExportRecord, GenBankFeatureAnnotation, escape_csv_cell_safe, format_dna_fasta,
-    format_dna_genbank, format_dna_twist_idt_csv,
+    format_dna_genbank, format_dna_order_csv,
 };
 pub use optimizer::{
     DEFAULT_AVOID_ENZYMES, DIRECT_REPEAT_GLOBAL_MIN_LEN, DIRECT_REPEAT_LOCAL_WINDOW_BP,

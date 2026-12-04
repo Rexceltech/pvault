@@ -882,16 +882,22 @@ impl AaComposition {
         (sum_tenths, canon)
     }
 
-    /// Computes Kyte-Doolittle (1982) Grand Average of Hydropathy (`GRAVY`).
+    /// Computes Kyte-Doolittle (1982) Grand Average of Hydropathy (`GRAVY`), dividing by
+    /// `total_len()` (treating non-canonical residues such as `U`/`O`/`X` as `0.0` hydropathy,
+    /// matching `ExPASy` `ProtParam` and [`max_hydropathy_window_19`]).
     #[inline]
     #[must_use]
     pub fn gravy(&self) -> f32 {
         let (sum_tenths, canon) = self.gravy_tenths_sum();
-        if canon == 0 {
+        let tot = canon
+            + u32::from(self.sec_count)
+            + u32::from(self.pyl_count)
+            + u32::from(self.non_canonical);
+        if tot == 0 {
             return 0.0;
         }
         let num = sum_tenths as f32;
-        let den = (canon * 10) as f32;
+        let den = (tot * 10) as f32;
         num / den
     }
 
@@ -1035,16 +1041,17 @@ impl AaComposition {
     }
 
     /// Computes Ikai (1980) Aliphatic Index (`aliphatic_index`, thermostability proxy in $[0.0, 390.0]$):
-    /// $\text{AI} = \frac{100}{L_{\text{canon}}}\left(n_{\text{Ala}} + 2.9\,n_{\text{Val}} + 3.9\,(n_{\text{Ile}} + n_{\text{Leu}})\right)$.
+    /// $\text{AI} = \frac{100}{L_{\text{total}}}\left(n_{\text{Ala}} + 2.9\,n_{\text{Val}} + 3.9\,(n_{\text{Ile}} + n_{\text{Leu}})\right)$,
+    /// matching `ExPASy` `ProtParam` on sequences containing `U`/`O`/non-canonical residues.
     #[inline]
     #[must_use]
     pub fn aliphatic_index(&self) -> f32 {
-        self.aliphatic_index_with_canon(self.canonical_len())
+        self.aliphatic_index_with_total(self.total_len())
     }
 
     #[inline]
-    pub(in crate::biophysics) fn aliphatic_index_with_canon(&self, canon: u32) -> f32 {
-        if canon == 0 {
+    pub(in crate::biophysics) fn aliphatic_index_with_total(&self, total_len: u32) -> f32 {
+        if total_len == 0 {
             return 0.0;
         }
         let weighted = f32::from(self.counts[Residue::A.as_usize()])
@@ -1052,8 +1059,8 @@ impl AaComposition {
             + 3.9
                 * (f32::from(self.counts[Residue::I.as_usize()])
                     + f32::from(self.counts[Residue::L.as_usize()]));
-        let canon_f = canon as f32;
-        (100.0 * weighted) / canon_f
+        let total_f = total_len as f32;
+        (100.0 * weighted) / total_f
     }
 
     /// Returns raw Proline (`P`) residue count.
@@ -1238,7 +1245,11 @@ impl AaComposition {
             mass += f32::from(cnt) * RESIDUE_AVERAGE_MASS_DA[i];
         }
         let canon_f32 = canon_len as f32;
-        let gravy = (sum_tenths as f32) / (canon_f32 * 10.0);
+        let gravy = if total_len == 0 {
+            0.0
+        } else {
+            (sum_tenths as f32) / ((total_len as f32) * 10.0)
+        };
         let entropy_bits = if canon_len <= 1 {
             0.0
         } else {

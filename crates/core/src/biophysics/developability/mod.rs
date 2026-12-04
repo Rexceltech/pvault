@@ -646,6 +646,52 @@ pub enum CleavageDisulfideRedoxPolicy {
     },
 }
 
+/// Standard average mass loss (`2 * H_avg = 2.01588 Da`) per oxidized intra-chain disulfide bond
+/// (`2 Cys-SH -> Cys-S-S-Cys + 2H`), matching [`super::exact_mass::ATOMIC_AVG_H_DA`].
+pub const DISULFIDE_BOND_AVG_MASS_LOSS_DA: f64 = 2.0 * super::exact_mass::ATOMIC_AVG_H_DA;
+
+/// Resolves the active intra-chain disulfide bond count (`n_ss`) governing both Pace et al. (1995)
+/// $\varepsilon_{280}$ and oxidized polypeptide molecular weight under `(intent, proven_disulfide_pairs)`.
+#[inline]
+#[must_use]
+pub const fn active_disulfide_bond_count(
+    comp: &AaComposition,
+    intent: ConstructCompartmentIntent,
+    proven_disulfide_pairs: Option<u16>,
+) -> u16 {
+    if matches!(intent, ConstructCompartmentIntent::Cytosolic) {
+        return 0;
+    }
+    let max_pairs = comp.cys_count() / 2;
+    match proven_disulfide_pairs {
+        Some(pairs) if pairs < max_pairs => pairs,
+        Some(_) | None => max_pairs,
+    }
+}
+
+/// Computes polypeptide average molecular weight (Da) under `(intent, proven_disulfide_pairs)`,
+/// deducting `2.01588 Da * n_ss` whenever oxidized intra-chain disulfides are active so
+/// `CleavageMatureProfileDto` MW and $\varepsilon_{280}$ share one consistent redox state.
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Bounded polypeptide average molecular weight fits finite IEEE-754 f32 before 2dp rounding"
+)]
+pub fn compute_molecular_weight_da_with_disulfides(
+    comp: &AaComposition,
+    intent: ConstructCompartmentIntent,
+    proven_disulfide_pairs: Option<u16>,
+) -> f32 {
+    let reduced_mw = f64::from(comp.molecular_weight_da());
+    if reduced_mw <= 0.0 {
+        return 0.0;
+    }
+    let n_ss = active_disulfide_bond_count(comp, intent, proven_disulfide_pairs);
+    let mw = (reduced_mw - f64::from(n_ss) * DISULFIDE_BOND_AVG_MASS_LOSS_DA).max(0.0);
+    mw as f32
+}
+
 /// Computes Pace et al. (1995) molar extinction coefficient $\varepsilon_{280}$ under
 /// `(intent, proven_disulfide_pairs)` (`INV-TRUST-REDOX-1`).
 #[inline]
@@ -655,13 +701,8 @@ pub const fn compute_molar_extinction_280_with_disulfides(
     intent: ConstructCompartmentIntent,
     proven_disulfide_pairs: Option<u16>,
 ) -> u32 {
-    if matches!(intent, ConstructCompartmentIntent::Cytosolic) {
-        comp.extinction_coeff_280_reduced()
-    } else if let Some(pairs) = proven_disulfide_pairs {
-        comp.extinction_coeff_280_with_disulfides(pairs)
-    } else {
-        comp.extinction_coeff_280_oxidized()
-    }
+    let n_ss = active_disulfide_bond_count(comp, intent, proven_disulfide_pairs);
+    comp.extinction_coeff_280_with_disulfides(n_ss)
 }
 
 /// Returns `Some(reduced_a280)` iff `active_a280` differs from reduced `A280` (i.e., oxidizing
@@ -1305,9 +1346,44 @@ fn resolve_cleavage_and_core_bounds(
 /// [`CleavageEvalOptions`] (signal-peptide override, Bjellqvist non-titratable Cys masking,
 /// exact-wild-type `C-tag` guard, and `.pdom`-verified N-terminal large fusion tag cleavage).
 #[must_use]
+struct SliceBiophysSnapshot {
+    len: u16,
+    mw_da: f32,
+    pi: f32,
+    charge_ph74: f32,
+    a280_molar: u32,
+    a280_molar_reduced: Option<u32>,
+}
+
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Sequence indices/lengths are clamped to <= u16::MAX and bounded polypeptide net charge fits finite IEEE-754 f32"
+    reason = "Slice length is clamped to <= u16::MAX and bounded polypeptide net charge fits finite IEEE-754 f32"
+)]
+fn evaluate_slice_biophys_snapshot(
+    slice: &[crate::types::Residue],
+    intent: ConstructCompartmentIntent,
+    masked_cys: u16,
+    proven_ss: Option<u16>,
+) -> SliceBiophysSnapshot {
+    let comp = AaComposition::from_residues(slice);
+    let (titratable, _) = comp.without_titratable_cys(masked_cys);
+    SliceBiophysSnapshot {
+        len: slice.len() as u16,
+        mw_da: round_2dp(compute_molecular_weight_da_with_disulfides(
+            &comp, intent, proven_ss,
+        )),
+        pi: round_2dp(titratable.isoelectric_point()),
+        charge_ph74: round_2dp(titratable.net_charge_at_ph_f64(7.40) as f32),
+        a280_molar: compute_molar_extinction_280_with_disulfides(&comp, intent, proven_ss),
+        a280_molar_reduced: compute_optional_reduced_molar_extinction_280_with_disulfides(
+            &comp, intent, proven_ss,
+        ),
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence span indices are clamped to <= u16::MAX"
 )]
 pub fn evaluate_cleavage_and_mature_profile_with_options(
     polypeptide: crate::types::PolypeptideSlice<'_>,
@@ -1355,19 +1431,25 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
         effective_large_n_fusion,
     );
 
-    let expressed_comp = AaComposition::from_residues(slice);
-    let (expressed_titratable, _) =
-        expressed_comp.without_titratable_cys(options.non_titratable_cys_masked);
     let mature_slice = &slice[bounds.mature_start..bounds.mature_end];
-    let mature_comp = AaComposition::from_residues(mature_slice);
-    let (mature_titratable, _) =
-        mature_comp.without_titratable_cys(options.non_titratable_cys_masked);
     let neo_n = mature_slice.first().map_or('-', |r| r.to_char());
     let was_n_cleaved = bounds.cleavage_pos_1based.is_some();
     let nt_pyroglutamate_risk = (was_n_cleaved && matches!(neo_n, 'Q' | 'E'))
         || (!was_n_cleaved && polypeptide.termini().has_intact_n_term() && neo_n == 'Q');
 
     let (expressed_proven_ss, mature_proven_ss) = options.disulfide_redox.proven_pair_counts();
+    let exp = evaluate_slice_biophys_snapshot(
+        slice,
+        intent,
+        options.non_titratable_cys_masked,
+        expressed_proven_ss,
+    );
+    let mat = evaluate_slice_biophys_snapshot(
+        mature_slice,
+        intent,
+        options.non_titratable_cys_masked,
+        mature_proven_ss,
+    );
 
     CleavageMatureProfileDto {
         detected_tags: bounds.detected_tags,
@@ -1387,29 +1469,17 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
             (bounds.core_s0 + 1) as u16,
             bounds.core_e0 as u16,
         ),
-        expressed_len: seq_len as u16,
-        expressed_mw_da: round_2dp(expressed_comp.molecular_weight_da()),
-        expressed_pi: round_2dp(expressed_titratable.isoelectric_point()),
-        expressed_charge_ph74: round_2dp(expressed_titratable.net_charge_at_ph_f64(7.40) as f32),
-        expressed_a280_molar: compute_molar_extinction_280_with_disulfides(
-            &expressed_comp,
-            intent,
-            expressed_proven_ss,
-        ),
-        mature_len: mature_slice.len() as u16,
-        mature_mw_da: round_2dp(mature_comp.molecular_weight_da()),
-        mature_pi: round_2dp(mature_titratable.isoelectric_point()),
-        mature_charge_ph74: round_2dp(mature_titratable.net_charge_at_ph_f64(7.40) as f32),
-        mature_a280_molar: compute_molar_extinction_280_with_disulfides(
-            &mature_comp,
-            intent,
-            mature_proven_ss,
-        ),
-        mature_a280_molar_reduced: compute_optional_reduced_molar_extinction_280_with_disulfides(
-            &mature_comp,
-            intent,
-            mature_proven_ss,
-        ),
+        expressed_len: exp.len,
+        expressed_mw_da: exp.mw_da,
+        expressed_pi: exp.pi,
+        expressed_charge_ph74: exp.charge_ph74,
+        expressed_a280_molar: exp.a280_molar,
+        mature_len: mat.len,
+        mature_mw_da: mat.mw_da,
+        mature_pi: mat.pi,
+        mature_charge_ph74: mat.charge_ph74,
+        mature_a280_molar: mat.a280_molar,
+        mature_a280_molar_reduced: mat.a280_molar_reduced,
         neo_n_terminus: neo_n,
         nt_pyroglutamate_risk,
         mature_n_degron: Some(evaluate_n_degron_audit(mature_slice)),
@@ -1418,9 +1488,10 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
 }
 
 impl CleavageMatureProfileDto {
-    /// Reconciles `mature_a280_molar` and `mature_a280_molar_reduced` against an authoritative
-    /// span-reconciled 3D disulfide pair count inside `mature_span` so excised tag/signal-peptide
-    /// disulfides never inflate mature $\varepsilon_{280}$ (`INV-TRUST-REDOX-1`).
+    /// Reconciles `mature_mw_da`, `mature_a280_molar`, and `mature_a280_molar_reduced` against an
+    /// authoritative span-reconciled 3D disulfide pair count inside `mature_span` so excised
+    /// tag/signal-peptide disulfides never inflate mature $\varepsilon_{280}$ or distort oxidized
+    /// molecular weight (`INV-TRUST-REDOX-1`).
     pub fn reconcile_proven_3d_mature_a280(
         &mut self,
         mature_residues: &[crate::types::Residue],
@@ -1428,6 +1499,11 @@ impl CleavageMatureProfileDto {
         mature_pairs: u16,
     ) {
         let mature_comp = AaComposition::from_residues(mature_residues);
+        self.mature_mw_da = round_2dp(compute_molecular_weight_da_with_disulfides(
+            &mature_comp,
+            intent,
+            Some(mature_pairs),
+        ));
         self.mature_a280_molar =
             compute_molar_extinction_280_with_disulfides(&mature_comp, intent, Some(mature_pairs));
         self.mature_a280_molar_reduced =

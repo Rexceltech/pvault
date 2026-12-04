@@ -1660,6 +1660,14 @@ fn pr1_req1_multimer_already_solved_promotes_cocomplex_template_and_interchain_d
         lc_surf.interchain_disulfide_cysteines_count >= 1
             && !rep.has_issue_code(AuditIssueCode::OddCysteineCountSecreted)
     );
+    let lc_mass = rep.chains[1].exact_mass.as_ref().expect("lc_exact_mass");
+    let lc_note = lc_mass
+        .interchain_disulfide_mass_note
+        .as_deref()
+        .expect("inter-chain disulfide mass caveat note must be populated on 5DK3_L");
+    assert!(lc_note.contains("intra-chain disulfides only"));
+    assert!(lc_note.contains("-1.008 Da"));
+    assert!(lc_note.contains("+62.5 M^-1 cm^-1"));
     assert_coherent(&rep, "reconciled_multimer");
 }
 

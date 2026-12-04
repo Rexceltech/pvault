@@ -329,7 +329,7 @@ fn build_cli_dna_export_records<'a>(
             transl_table: opt.transl_table,
             cai: opt.after_qc.cai,
             gc_pct: opt.after_qc.gc_pct,
-            synthesis_ready: opt.after_qc.twist_idt_ready,
+            synthesis_ready: opt.after_qc.synthesis_ready,
             features: feature_storage[store_idx].as_slice(),
         });
         store_idx += 1;
@@ -359,7 +359,7 @@ fn write_optional_cli_dna_exports(
         write_atomic_text_file(gb_path, &combined)?;
     }
     if let Some(ref csv_path) = args.emit_dna_csv {
-        let csv = pvault_core::dna::format_dna_twist_idt_csv(&records);
+        let csv = pvault_core::dna::format_dna_order_csv(&records);
         write_atomic_text_file(csv_path, &csv)?;
     }
     Ok(())
@@ -813,7 +813,7 @@ fn append_dna_audit_text(out: &mut String, dna_sec: &pvault_audit::ConstructDnaR
         if let Some(ref opt) = ch.optimization {
             let _ = writeln!(
                 out,
-                "      Optimized DNA ({}, {} bp): CAI={:.3}, GC={:.1}% (50bp {:.1}..{:.1}%), stalls={}, RE={}, cryptic={}, homopol={}, Twist/IDT={}",
+                "      Optimized DNA ({}, {} bp): CAI={:.3}, GC={:.1}% (50bp {:.1}..{:.1}%), stalls={}, RE={}, cryptic={}, homopol={}, synthesis_ready={}",
                 opt.host.display_label(),
                 opt.length_bp,
                 opt.after_qc.cai,
@@ -824,7 +824,7 @@ fn append_dna_audit_text(out: &mut String, dna_sec: &pvault_audit::ConstructDnaR
                 opt.after_qc.restriction_hits,
                 opt.after_qc.cryptic_motif_hits,
                 opt.after_qc.homopolymer_runs,
-                opt.after_qc.twist_idt_ready
+                opt.after_qc.synthesis_ready
             );
         } else if let Some(ref reason) = ch.skipped_reason {
             let _ = writeln!(out, "      DNA skipped: {reason}");
@@ -1308,6 +1308,9 @@ fn append_exact_mass_profile_text(
             notes.push(format!("pyroGlu={pg:.4} Da"));
         }
         let _ = writeln!(out, "    LC-MS Proteoforms: {}", notes.join(", "));
+    }
+    if let Some(ref note) = em.interchain_disulfide_mass_note {
+        let _ = writeln!(out, "    Note: {note}");
     }
 }
 

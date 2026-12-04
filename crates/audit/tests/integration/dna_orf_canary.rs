@@ -286,7 +286,7 @@ fn canary_dna_synthesis_hazard_surfaces_in_issues_and_homomer_status() {
     );
     let dna = report.dna.as_ref().expect("dna report present");
     let opt = dna.chains[0].optimization.as_ref().expect("chain 1 opt");
-    assert!(!opt.after_qc.twist_idt_ready);
+    assert!(!opt.after_qc.synthesis_ready);
     assert!(opt.after_qc.restriction_hits >= 1);
 
     let hazard_issue = report
@@ -407,4 +407,96 @@ fn canary_heg_cai_vs_cocoputs_and_owczarzy_2008_pcr_tm_properties() {
         .expect("primers");
     assert!(fwd.expect("fwd").annealing_length_bp <= 24);
     assert!(rev.expect("rev").annealing_length_bp <= 24);
+}
+
+#[test]
+fn canary_emit_dna_missing_start_codon_and_selenocysteine_skip_warnings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = build_minimal_service(dir.path());
+
+    // 1. Non-Met N-terminus ("AQIF...") with emit_dna=true keeps synthesis_ready=true
+    //    AND emits Warning DNA_MISSING_START_CODON so top-level status is Warning (not NoIssuesFound).
+    let non_met_seq = format!("A{}", &UBIQ_76[1..]);
+    let non_met_fa = format!(">Insert_NoMet\n{non_met_seq}");
+    let rep_nomet = svc
+        .audit_construct(
+            &ConstructAuditQuery::new(&non_met_fa)
+                .with_host(ExpressionHost::EColi)
+                .with_emit_dna(true),
+        )
+        .expect("audit non-met emit_dna");
+    assert!(
+        check_report_coherence(&rep_nomet).is_empty(),
+        "Coherence violations: {:?}",
+        check_report_coherence(&rep_nomet)
+    );
+    let nomet_opt = rep_nomet.dna.as_ref().expect("dna").chains[0]
+        .optimization
+        .as_ref()
+        .expect("opt");
+    assert!(nomet_opt.after_qc.synthesis_ready);
+    assert!(
+        !nomet_opt
+            .edits
+            .iter()
+            .any(|e| e.detail.contains("around start codon"))
+    );
+    let missing_start = rep_nomet
+        .issues
+        .iter()
+        .find(|i| i.code == AuditIssueCode::DnaMissingStartCodon)
+        .expect("DNA_MISSING_START_CODON warning must be emitted");
+    assert_eq!(missing_start.severity, AuditIssueSeverity::Warning);
+    assert!(missing_start.message.contains("(A)"));
+    assert!(missing_start.message.contains("ATG"));
+    assert_eq!(rep_nomet.status, ConstructPreFlightStatus::Warning);
+
+    // 2. Selenocysteine ('U') homodimer with emit_dna=true emits DNA_OPTIMIZATION_SKIPPED
+    //    Warning covering both representative Chain #1 and homomer copy Chain #2.
+    let sec_seq = format!("{}U{}", &UBIQ_76[..30], &UBIQ_76[31..]);
+    let sec_fa = format!(">GPX4_Like_A\n{sec_seq}\n>GPX4_Like_B\n{sec_seq}");
+    let rep_sec = svc
+        .audit_construct(
+            &ConstructAuditQuery::new(&sec_fa)
+                .with_host(ExpressionHost::EColi)
+                .with_emit_dna(true),
+        )
+        .expect("audit selenocysteine emit_dna");
+    assert!(
+        check_report_coherence(&rep_sec).is_empty(),
+        "Coherence violations: {:?}",
+        check_report_coherence(&rep_sec)
+    );
+    let sec_dna = rep_sec.dna.as_ref().expect("dna section");
+    assert!(sec_dna.chains[0].optimization.is_none());
+    assert!(
+        sec_dna.chains[0]
+            .skipped_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("'U'") && r.contains("31"))
+    );
+    let skip_issue = rep_sec
+        .issues
+        .iter()
+        .find(|i| i.code == AuditIssueCode::DnaOptimizationSkipped)
+        .expect("DNA_OPTIMIZATION_SKIPPED warning must be emitted for selenocysteine");
+    assert_eq!(skip_issue.severity, AuditIssueSeverity::Warning);
+    assert!(skip_issue.affects_chain(1));
+    assert!(skip_issue.affects_chain(2));
+    assert!(skip_issue.message.contains("'U'"));
+    assert!(skip_issue.message.contains("31"));
+    assert_ne!(rep_sec.status, ConstructPreFlightStatus::NoIssuesFound);
+
+    // 3. Clean Met homodimer must NOT emit DNA_OPTIMIZATION_SKIPPED for homomer copy Chain #2.
+    let clean_hom = format!(">Ubiq_A\n{UBIQ_76}\n>Ubiq_B\n{UBIQ_76}");
+    let rep_hom = svc
+        .audit_construct(
+            &ConstructAuditQuery::new(&clean_hom)
+                .with_host(ExpressionHost::EColi)
+                .with_emit_dna(true),
+        )
+        .expect("audit clean homodimer emit_dna");
+    assert!(check_report_coherence(&rep_hom).is_empty());
+    assert!(!rep_hom.has_issue_code(AuditIssueCode::DnaOptimizationSkipped));
+    assert!(!rep_hom.has_issue_code(AuditIssueCode::DnaMissingStartCodon));
 }

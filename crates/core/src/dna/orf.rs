@@ -156,10 +156,14 @@ enum OrfTermination {
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum OrfStartKind {
-    /// Alternative prokaryotic initiation codon (`GTG` or `TTG` under `Bacterial11`).
+    /// Alternative prokaryotic initiation codon (`GTG` or `TTG` under `Bacterial11`) at
+    /// `start_offset0 > 0` or on the reverse strand.
     AltStart = 0,
+    /// Alternative prokaryotic initiation codon (`GTG` or `TTG` under `Bacterial11`) initiating
+    /// directly at bp 1 (`start_offset0 == 0`, forward frame `+1`).
+    Bp1AltStart = 1,
     /// Canonical `ATG` start codon.
-    CanonicalAtg = 1,
+    CanonicalAtg = 2,
 }
 
 /// Closed 1-byte DNA strand orientation (`size_of::<Option<Self>>() == 1`).
@@ -183,7 +187,8 @@ enum OrfStrandClass {
     CompleteFwdAltStart = 4,
     PartialFwdAtg = 5,
     CompleteRevAtg = 6,
-    CompleteFwdAtg = 7,
+    CompleteFwdBp1AltStart = 7,
+    CompleteFwdAtg = 8,
 }
 
 const _: () = {
@@ -204,6 +209,9 @@ impl OrfStrandClass {
             (OrfTermination::CompleteWithStop, OrfStartKind::CanonicalAtg, OrfStrand::Forward) => {
                 Self::CompleteFwdAtg
             }
+            (OrfTermination::CompleteWithStop, OrfStartKind::Bp1AltStart, OrfStrand::Forward) => {
+                Self::CompleteFwdBp1AltStart
+            }
             (OrfTermination::CompleteWithStop, OrfStartKind::CanonicalAtg, OrfStrand::Reverse) => {
                 Self::CompleteRevAtg
             }
@@ -216,26 +224,32 @@ impl OrfStrandClass {
             (OrfTermination::Partial, OrfStartKind::CanonicalAtg, OrfStrand::Reverse) => {
                 Self::PartialRevAtg
             }
-            (OrfTermination::CompleteWithStop, OrfStartKind::AltStart, OrfStrand::Reverse) => {
-                Self::CompleteRevAltStart
-            }
-            (OrfTermination::Partial, OrfStartKind::AltStart, OrfStrand::Forward) => {
-                Self::PartialFwdAltStart
-            }
-            (OrfTermination::Partial, OrfStartKind::AltStart, OrfStrand::Reverse) => {
-                Self::PartialRevAltStart
-            }
+            (
+                OrfTermination::CompleteWithStop,
+                OrfStartKind::AltStart | OrfStartKind::Bp1AltStart,
+                OrfStrand::Reverse,
+            ) => Self::CompleteRevAltStart,
+            (
+                OrfTermination::Partial,
+                OrfStartKind::AltStart | OrfStartKind::Bp1AltStart,
+                OrfStrand::Forward,
+            ) => Self::PartialFwdAltStart,
+            (
+                OrfTermination::Partial,
+                OrfStartKind::AltStart | OrfStartKind::Bp1AltStart,
+                OrfStrand::Reverse,
+            ) => Self::PartialRevAltStart,
         }
     }
 
     /// Exact integer length multiplier yielding a strictly transitive, cycle-free total order that
-    /// ranks complete forward canonical `ATG` CDSs decisively ahead of unterminated or antisense
-    /// alt-start (`TTG`/`GTG`) plasmid shadows while preserving legitimate reverse-complement full
-    /// CDSs and partial 3'-runoff amplicons.
+    /// ranks complete forward canonical `ATG` and bp-1 (`start_offset0 == 0`) bacterial `GTG`/`TTG`
+    /// CDSs decisively ahead of unterminated or antisense alt-start plasmid shadows while preserving
+    /// plasmid/5'-UTR protection whenever `start_offset0 > 0`.
     #[inline]
     const fn length_weight(self) -> u64 {
         match self {
-            Self::CompleteFwdAtg => 100,
+            Self::CompleteFwdAtg | Self::CompleteFwdBp1AltStart => 100,
             Self::CompleteRevAtg => 50,
             Self::PartialFwdAtg => 30,
             Self::CompleteFwdAltStart => 25,
@@ -273,7 +287,10 @@ impl OrfCandidate {
 
     #[inline]
     const fn is_alt_start(self) -> bool {
-        matches!(self.start_kind, OrfStartKind::AltStart)
+        matches!(
+            self.start_kind,
+            OrfStartKind::AltStart | OrfStartKind::Bp1AltStart
+        )
     }
 
     #[inline]
@@ -330,7 +347,11 @@ fn scan_strand_orfs(
                 && table.is_start_codon(c0)
             {
                 let start_kind = if table.is_alt_start_codon(c0) {
-                    OrfStartKind::AltStart
+                    if base_frame_rank == 0 && pos == 0 {
+                        OrfStartKind::Bp1AltStart
+                    } else {
+                        OrfStartKind::AltStart
+                    }
                 } else {
                     OrfStartKind::CanonicalAtg
                 };
@@ -343,8 +364,10 @@ fn scan_strand_orfs(
                             termination = OrfTermination::CompleteWithStop;
                             break;
                         }
-                        if matches!(start_kind, OrfStartKind::AltStart)
-                            && first_nested_atg.is_none()
+                        if matches!(
+                            start_kind,
+                            OrfStartKind::AltStart | OrfStartKind::Bp1AltStart
+                        ) && first_nested_atg.is_none()
                             && c == super::transl_tables::CODON_IDX_ATG
                         {
                             first_nested_atg = Some(end);
@@ -388,17 +411,22 @@ fn scan_strand_orfs(
     }
 }
 
-/// Finds the first stop-free canonical `ATG` at byte offset `<= MAX_CDS_LEADER_BP` in forward frame
-/// `frame_offset` (`0, 1, 2`). Returns `None` if a stop codon precedes the first `ATG` or no `ATG`
-/// occurs within the leader window.
-fn find_leading_forward_atg(dna: &[u8], frame_offset: usize) -> Option<usize> {
+/// Finds the first stop-free start codon at byte offset `<= MAX_CDS_LEADER_BP` in forward frame
+/// `frame_offset` (`0, 1, 2`), recognizing table-permitted alternative starts (`GTG`/`TTG` under
+/// `Bacterial11`) strictly at bp 1 (`pos == 0`) and canonical `ATG` across `0..=MAX_CDS_LEADER_BP`.
+/// Returns `None` if a stop codon precedes the first qualifying start or none occurs in the leader.
+fn find_leading_forward_start(
+    dna: &[u8],
+    frame_offset: usize,
+    table: DnaTranslTable,
+) -> Option<usize> {
     let mut pos = frame_offset;
     while pos + 3 <= dna.len() && pos <= MAX_CDS_LEADER_BP {
         if let Some(c) = encode_codon(dna[pos], dna[pos + 1], dna[pos + 2]) {
             if is_stop_codon(c) {
                 return None;
             }
-            if c == super::transl_tables::CODON_IDX_ATG {
+            if c == super::transl_tables::CODON_IDX_ATG || (pos == 0 && table.is_start_codon(c)) {
                 return Some(pos);
             }
         }
@@ -435,17 +463,18 @@ fn frame_effective_end_bp0(dna: &[u8], frame_offset: usize) -> usize {
 ///   by `>= 10` uninterrupted sense codons up to the 3' terminal-stop-stripped end of the frame.
 fn detect_premature_stop_truncation(
     dna: &[u8],
+    table: DnaTranslTable,
     winner: OrfCandidate,
 ) -> Option<PrematureStopTruncation> {
     // Branch A: winner shifted downstream within its own forward reading frame.
     if winner.is_forward() {
         let frame_offset = usize::from(winner.frame_rank);
-        if let Some(first_atg) = find_leading_forward_atg(dna, frame_offset)
-            && first_atg < winner.start_offset0
+        if let Some(first_start) = find_leading_forward_start(dna, frame_offset, table)
+            && first_start < winner.start_offset0
         {
             let mut first_stop_bp0: Option<usize> = None;
             let mut stop_count = 0usize;
-            let mut pos = first_atg + 3;
+            let mut pos = first_start + 3;
             while pos + 3 <= winner.start_offset0 {
                 if let Some(c) = encode_codon(dna[pos], dna[pos + 1], dna[pos + 2])
                     && is_stop_codon(c)
@@ -462,7 +491,8 @@ fn detect_premature_stop_truncation(
             {
                 return Some(PrematureStopTruncation {
                     stop_bp1: u32::try_from(s_bp0 + 1).unwrap_or(u32::MAX),
-                    stop_codon_pos1: u16::try_from((s_bp0 - first_atg) / 3 + 1).unwrap_or(u16::MAX),
+                    stop_codon_pos1: u16::try_from((s_bp0 - first_start) / 3 + 1)
+                        .unwrap_or(u16::MAX),
                     stop_count: u16::try_from(stop_count).unwrap_or(u16::MAX),
                     shifted_to_downstream_orf: true,
                 });
@@ -470,7 +500,7 @@ fn detect_premature_stop_truncation(
         }
     }
 
-    // Branch B: leading forward ATG truncated early while >= 10 uninterrupted in-frame sense
+    // Branch B: leading forward start truncated early while >= 10 uninterrupted in-frame sense
     // codons continue to the 3' terminal-stop-stripped end of that reading frame.
     let candidate_frames: [usize; 2] = if winner.is_forward() {
         [usize::from(winner.frame_rank), 0]
@@ -483,16 +513,16 @@ fn detect_premature_stop_truncation(
         1
     };
     for &frame_offset in &candidate_frames[..n_frames] {
-        let Some(first_atg) = find_leading_forward_atg(dna, frame_offset) else {
+        let Some(first_start) = find_leading_forward_start(dna, frame_offset, table) else {
             continue;
         };
         let eff_end = frame_effective_end_bp0(dna, frame_offset);
-        if eff_end <= first_atg + 3 {
+        if eff_end <= first_start + 3 {
             continue;
         }
         let mut first_stop_bp0: Option<usize> = None;
         let mut stop_count = 0usize;
-        let mut pos = first_atg + 3;
+        let mut pos = first_start + 3;
         while pos + 3 <= eff_end {
             if let Some(c) = encode_codon(dna[pos], dna[pos + 1], dna[pos + 2])
                 && is_stop_codon(c)
@@ -510,7 +540,7 @@ fn detect_premature_stop_truncation(
         {
             return Some(PrematureStopTruncation {
                 stop_bp1: u32::try_from(s_bp0 + 1).unwrap_or(u32::MAX),
-                stop_codon_pos1: u16::try_from((s_bp0 - first_atg) / 3 + 1).unwrap_or(u16::MAX),
+                stop_codon_pos1: u16::try_from((s_bp0 - first_start) / 3 + 1).unwrap_or(u16::MAX),
                 stop_count: 1,
                 shifted_to_downstream_orf: false,
             });
@@ -538,7 +568,7 @@ pub fn translate_longest_orf(dna: &[u8], table: DnaTranslTable) -> Option<Transl
     scan_strand_orfs(&rev, table, 3, &mut best);
 
     let winner = best?;
-    let premature_stop_truncation = detect_premature_stop_truncation(dna, winner);
+    let premature_stop_truncation = detect_premature_stop_truncation(dna, table, winner);
     let is_rev = winner.frame_rank >= 3;
     let strand = if is_rev { &rev } else { dna };
     let cds_bp_len = winner.aa_len * 3;
@@ -670,7 +700,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn orf_strand_class_and_candidate_order_cover_all_8_states() {
+    fn orf_strand_class_and_candidate_order_cover_all_9_states() {
         let tiers = [
             (
                 OrfTermination::CompleteWithStop,
@@ -678,6 +708,13 @@ mod tests {
                 OrfStrand::Forward,
                 OrfStrandClass::CompleteFwdAtg,
                 100u64,
+            ),
+            (
+                OrfTermination::CompleteWithStop,
+                OrfStartKind::Bp1AltStart,
+                OrfStrand::Forward,
+                OrfStrandClass::CompleteFwdBp1AltStart,
+                100,
             ),
             (
                 OrfTermination::CompleteWithStop,
@@ -730,6 +767,18 @@ mod tests {
             ),
         ];
 
+        let make_cand = |termination, start_kind, strand| OrfCandidate {
+            aa_len: 50,
+            termination,
+            start_kind,
+            frame_rank: if matches!(strand, OrfStrand::Forward) {
+                0
+            } else {
+                3
+            },
+            start_offset0: 0,
+        };
+
         for w in tiers.windows(2) {
             let (t_hi, s_hi, st_hi, cls_hi, w_hi) = w[0];
             let (t_lo, s_lo, st_lo, cls_lo, w_lo) = w[1];
@@ -737,30 +786,30 @@ mod tests {
             assert_eq!(cls_hi.length_weight(), w_hi);
             assert_eq!(OrfStrandClass::classify(t_lo, s_lo, st_lo), cls_lo);
             assert_eq!(cls_lo.length_weight(), w_lo);
-            let cand_hi = OrfCandidate {
-                aa_len: 50,
-                termination: t_hi,
-                start_kind: s_hi,
-                frame_rank: if matches!(st_hi, OrfStrand::Forward) {
-                    0
-                } else {
-                    3
-                },
-                start_offset0: 0,
-            };
-            let cand_lo = OrfCandidate {
-                aa_len: 50,
-                termination: t_lo,
-                start_kind: s_lo,
-                frame_rank: if matches!(st_lo, OrfStrand::Forward) {
-                    0
-                } else {
-                    3
-                },
-                start_offset0: 0,
-            };
+            let cand_hi = make_cand(t_hi, s_hi, st_hi);
+            let cand_lo = make_cand(t_lo, s_lo, st_lo);
             assert!(cand_hi.is_better_than(cand_lo));
             assert!(!cand_lo.is_better_than(cand_hi));
         }
+    }
+
+    #[test]
+    fn bp1_complete_fwd_alt_start_beats_shorter_nested_atg() {
+        let bp1_alt = OrfCandidate {
+            aa_len: 120,
+            termination: OrfTermination::CompleteWithStop,
+            start_kind: OrfStartKind::Bp1AltStart,
+            frame_rank: 0,
+            start_offset0: 0,
+        };
+        let nested_atg = OrfCandidate {
+            aa_len: 43,
+            termination: OrfTermination::CompleteWithStop,
+            start_kind: OrfStartKind::CanonicalAtg,
+            frame_rank: 0,
+            start_offset0: 77 * 3,
+        };
+        assert!(bp1_alt.is_better_than(nested_atg));
+        assert!(!nested_atg.is_better_than(bp1_alt));
     }
 }

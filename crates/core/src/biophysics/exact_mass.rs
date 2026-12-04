@@ -313,6 +313,11 @@ pub struct ConstructExactMassProfileDto {
     pub pyroglu_mono_da: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pyroglu_avg_da: Option<f64>,
+    /// Concise caveat note populated strictly when 3D structural auditing detects `>= 1`
+    /// inter-chain disulfide cysteine on this chain, stating that per-chain `exact_mass` and
+    /// `A280` reflect intra-chain disulfides only and exclude inter-chain covalent cross-links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interchain_disulfide_mass_note: Option<String>,
 }
 
 /// Cohesive inputs for constructing a [`ConstructExactMassProfileDto`] (`INV-EXACT-MASS-HILL-1`).
@@ -324,8 +329,10 @@ pub struct ConstructExactMassInput<'a> {
     /// True iff N-terminal cleavage (protease or signal peptide) occurred, disabling co-translational
     /// `MAP` `-Met1` excision on the post-cleavage chain.
     pub has_n_cleavage: bool,
-    /// Reconciled 3D-verified disulfide pair count strictly scoped to the active mature/expressed span.
+    /// Reconciled 3D-verified intra-chain disulfide pair count strictly scoped to the active mature/expressed span.
     pub active_disulfide_bonds: u16,
+    /// Count of 3D-verified inter-chain disulfide cysteines detected on this chain (`0` when absent).
+    pub interchain_disulfide_cysteines_count: u16,
     /// Co-translational `MAP` outcome on the nascent chain (ignored when `has_n_cleavage`).
     pub map_outcome: Option<MapExcisionOutcome>,
     /// True iff N-terminal `Q`/`E` pyroglutamate cyclization risk is active on the active polypeptide.
@@ -335,8 +342,9 @@ pub struct ConstructExactMassInput<'a> {
 /// Computes a [`ConstructExactMassProfileDto`] from `input`, returning `None` fail-closed if the
 /// expressed sequence is empty or contains ambiguous residues (`B/Z/J/X`).
 ///
-/// Both `met1_excised_*` and `pyroglu_*` report neutral masses relative to the **reduced** active
-/// mature/expressed baseline (matching reduced intact LC-MS deconvolution).
+/// Both `met1_excised_*` and `pyroglu_*` report neutral masses relative to the active intact
+/// baseline: `mature_oxidized` when `disulfide_bonds > 0` (matching intact oxidized LC-MS),
+/// otherwise the reduced active mature/expressed baseline.
 #[must_use]
 pub fn compute_construct_exact_mass_profile(
     input: ConstructExactMassInput<'_>,
@@ -355,13 +363,13 @@ pub fn compute_construct_exact_mass_profile(
 
     let active_cys = active_comp.counts[Residue::C.as_usize()];
     let disulfide_bonds = input.active_disulfide_bonds.min(active_cys / 2);
-    let mature_oxidized = if disulfide_bonds > 0 {
-        active_formula
-            .with_disulfide_bonds(disulfide_bonds, active_cys)
-            .map(ElementalFormula::to_summary_dto)
+    let oxidized_formula = if disulfide_bonds > 0 {
+        active_formula.with_disulfide_bonds(disulfide_bonds, active_cys)
     } else {
         None
     };
+    let mature_oxidized = oxidized_formula.map(ElementalFormula::to_summary_dto);
+    let intact_formula = oxidized_formula.unwrap_or(active_formula);
 
     let (met1_excised_mono_da, met1_excised_avg_da) = if !input.has_n_cleavage
         && active_comp.total_len() > 1
@@ -370,7 +378,7 @@ pub fn compute_construct_exact_mass_profile(
             input.map_outcome,
             Some(MapExcisionOutcome::Cleaved | MapExcisionOutcome::Partial)
         ) {
-        if let Some(f) = active_formula.with_met1_excised() {
+        if let Some(f) = intact_formula.with_met1_excised() {
             (
                 Some(round_mass_da_4dp(f.monoisotopic_mass_da())),
                 Some(round_mass_da_4dp(f.average_mass_da())),
@@ -384,7 +392,7 @@ pub fn compute_construct_exact_mass_profile(
 
     let (pyroglu_mono_da, pyroglu_avg_da) = if input.nt_pyroglutamate_risk
         && let Some(n_term) = active_comp.n_term
-        && let Some(f) = active_formula.with_pyroglutamate_from(n_term)
+        && let Some(f) = intact_formula.with_pyroglutamate_from(n_term)
     {
         (
             Some(round_mass_da_4dp(f.monoisotopic_mass_da())),
@@ -399,6 +407,12 @@ pub fn compute_construct_exact_mass_profile(
     } else {
         0
     };
+    let interchain_disulfide_mass_note = (input.interchain_disulfide_cysteines_count > 0).then(|| {
+        let n = input.interchain_disulfide_cysteines_count;
+        format!(
+            "Per-chain exact_mass and A280 reflect intra-chain disulfides only and exclude {n} detected inter-chain disulfide Cys (-1.008 Da / +62.5 M^-1 cm^-1 per half-cystine in the intact covalent complex)."
+        )
+    });
     Some(ConstructExactMassProfileDto {
         expressed: expressed_formula.to_summary_dto(),
         mature_reduced,
@@ -408,6 +422,7 @@ pub fn compute_construct_exact_mass_profile(
         met1_excised_avg_da,
         pyroglu_mono_da,
         pyroglu_avg_da,
+        interchain_disulfide_mass_note,
     })
 }
 
@@ -617,6 +632,7 @@ mod tests {
             mature_residues: Some(mature_ma),
             has_n_cleavage: true,
             active_disulfide_bonds: 0,
+            interchain_disulfide_cysteines_count: 0,
             map_outcome: Some(MapExcisionOutcome::Cleaved),
             nt_pyroglutamate_risk: false,
         })
@@ -624,6 +640,80 @@ mod tests {
         assert!(prof.mature_reduced.is_some());
         assert!(prof.met1_excised_mono_da.is_none());
         assert!(prof.met1_excised_avg_da.is_none());
+        assert!(prof.interchain_disulfide_mass_note.is_none());
+    }
+
+    #[test]
+    fn exact_mass_pyroglu_and_met1_use_oxidized_baseline_and_emit_interchain_note() {
+        // Fab-HC-like secreted mature chain: N-term Glu ('E') + 4 Cys forming 2 intra-chain SS
+        // plus 1 inter-chain Cys. Previously pyroglu_avg_da came from reduced formula (+4.03 Da off).
+        let fab_hc_mature = parse_seq(
+            "EVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTISRDNSKNTLYLQMNSLRAEDTAVYYCAKDRGTTVTDYWGQGTLVTVSSASTKGPSVFPLAPSSKSTSGGTAALGCLVKDYFPEPVTVSWNSGALTSGVHTFPAVLQSSGLYSLSSVVTVPSSSLGTQTYICNVNHKPSNTKVDKKVEPKSCDKTHT",
+        );
+        let prof = compute_construct_exact_mass_profile(ConstructExactMassInput {
+            expressed_residues: &fab_hc_mature,
+            mature_residues: None,
+            has_n_cleavage: true,
+            active_disulfide_bonds: 2,
+            interchain_disulfide_cysteines_count: 1,
+            map_outcome: None,
+            nt_pyroglutamate_risk: true,
+        })
+        .expect("fab hc profile");
+        assert_eq!(prof.disulfide_bonds, 2);
+        let ox = prof.mature_oxidized.as_ref().expect("oxidized baseline");
+        let h2o_mono = ElementalFormula::WATER.monoisotopic_mass_da();
+        let h2o_avg = ElementalFormula::WATER.average_mass_da();
+        let pyro_mono = prof.pyroglu_mono_da.expect("pyroglu_mono_da");
+        let pyro_avg = prof.pyroglu_avg_da.expect("pyroglu_avg_da");
+        assert!(
+            ((ox.monoisotopic_da - pyro_mono) - h2o_mono).abs() < 2e-4,
+            "pyroglu_mono_da must subtract H2O from mature_oxidized: ox={} pyro={}",
+            ox.monoisotopic_da,
+            pyro_mono
+        );
+        assert!(
+            ((ox.average_da - pyro_avg) - h2o_avg).abs() < 2e-4,
+            "pyroglu_avg_da must subtract H2O from mature_oxidized (no +4.03 Da offset): ox={} pyro={}",
+            ox.average_da,
+            pyro_avg
+        );
+        let note = prof
+            .interchain_disulfide_mass_note
+            .as_deref()
+            .expect("inter-chain disulfide caveat note");
+        assert!(note.contains("intra-chain disulfides only"));
+        assert!(note.contains("1 detected inter-chain disulfide Cys"));
+        assert!(note.contains("-1.008 Da"));
+        assert!(note.contains("+62.5 M^-1 cm^-1"));
+
+        // Oxidized intact protein starting with Met1-Ala2 (e.g., mature periplasmic/refolded scFv)
+        // derives met1_excised_* from oxidized formula as well.
+        let met_ox = parse_seq("MAQVQLVESGGGLVQPGGSLRLSCAASGFTFSCAK");
+        let prof_m1 = compute_construct_exact_mass_profile(ConstructExactMassInput {
+            expressed_residues: &met_ox,
+            mature_residues: None,
+            has_n_cleavage: false,
+            active_disulfide_bonds: 1,
+            interchain_disulfide_cysteines_count: 0,
+            map_outcome: Some(MapExcisionOutcome::Cleaved),
+            nt_pyroglutamate_risk: false,
+        })
+        .expect("met_ox profile");
+        let f_ox = ElementalFormula::from_residues(&met_ox)
+            .expect("f")
+            .with_disulfide_bonds(1, 2)
+            .expect("1 ss");
+        let f_ox_m1 = f_ox.with_met1_excised().expect("-Met1");
+        assert_eq!(
+            prof_m1.met1_excised_mono_da,
+            Some(round_mass_da_4dp(f_ox_m1.monoisotopic_mass_da()))
+        );
+        assert_eq!(
+            prof_m1.met1_excised_avg_da,
+            Some(round_mass_da_4dp(f_ox_m1.average_mass_da()))
+        );
+        assert!(prof_m1.interchain_disulfide_mass_note.is_none());
     }
 
     #[test]

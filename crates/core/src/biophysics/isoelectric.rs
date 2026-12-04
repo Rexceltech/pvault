@@ -928,7 +928,7 @@ impl RawSeqBiophys {
             gravy_q: quantize_i8_sign_preserving(fused.gravy, 25.0),
             charge_q,
             entropy_q: quantize_u8_sign_preserving(fused.entropy_bits, 50.0, 216),
-            ai_q: quantize_u8_sign_preserving(comp.aliphatic_index_with_canon(canon_len), 0.5, 195),
+            ai_q: quantize_u8_sign_preserving(comp.aliphatic_index_with_total(total_len), 0.5, 195),
             cys,
             pro,
             trp_tyr,

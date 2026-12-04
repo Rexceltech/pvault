@@ -3106,3 +3106,44 @@ fn aa_composition_masked_ph74_pi_and_charge_parity() {
         assert!((f64::from(z74) - exp_z74).abs() < 1e-5);
     }
 }
+
+#[test]
+fn gravy_and_aliphatic_index_include_sec_and_non_canonical_in_denominator() {
+    // 1. Canonical 20-AA sequence (total_len == canonical_len): direct and fused paths match identically.
+    let canon = parse_seq("AAVVILLKKDD");
+    let comp_canon = AaComposition::from_residues(&canon);
+    assert_eq!(comp_canon.canonical_len(), comp_canon.total_len());
+    // KD tenths: 2*18 + 2*42 + 45 + 2*38 + 2*(-39) + 2*(-35) = 36 + 84 + 45 + 76 - 78 - 70 = 93 -> 93 / 110
+    assert!((comp_canon.gravy() - (93.0 / 110.0)).abs() < 1e-6);
+    // AI: 100 * (2 + 2.9*2 + 3.9*3) / 11 = 100 * 19.5 / 11
+    assert!((comp_canon.aliphatic_index() - (1950.0 / 11.0)).abs() < 1e-4);
+
+    // 2. Human GPX4-like Selenocysteine ('U') sequence: ProtParam divides by total_len (incl. U).
+    let with_u =
+        parse_seq("MCASRDDWRCARSMHEFSAKDIDGHMVNLDKYRGFVCIVTNVASQUGKTEVNYTQLVDLHARYAECGLRILAFPCNQF");
+    let comp_u = AaComposition::from_residues(&with_u);
+    assert_eq!(comp_u.sec_count(), 1);
+    assert_eq!(comp_u.total_len(), comp_u.canonical_len() + 1);
+    let (sum_tenths, _canon_len) = comp_u.gravy_tenths_sum();
+    let expected_gravy = (sum_tenths as f32) / ((comp_u.total_len() * 10) as f32);
+    assert!((comp_u.gravy() - expected_gravy).abs() < 1e-6);
+    let fused =
+        comp_u.gravy_entropy_a280_and_mw_with_totals(comp_u.canonical_len(), comp_u.total_len());
+    assert!((fused.gravy - expected_gravy).abs() < 1e-6);
+
+    let counts = comp_u.canonical_counts();
+    let ai_weighted = f32::from(counts[Residue::A.as_usize()])
+        + 2.9 * f32::from(counts[Residue::V.as_usize()])
+        + 3.9
+            * (f32::from(counts[Residue::I.as_usize()]) + f32::from(counts[Residue::L.as_usize()]));
+    let expected_ai = (100.0 * ai_weighted) / (comp_u.total_len() as f32);
+    assert!((comp_u.aliphatic_index() - expected_ai).abs() < 1e-4);
+    assert!((comp_u.aliphatic_index_with_total(comp_u.total_len()) - expected_ai).abs() < 1e-4);
+
+    // 3. Degenerate all-U and empty sequences return 0.0 (never NaN/Inf).
+    let only_u = AaComposition::from_residues(&[Residue::U, Residue::U, Residue::U]);
+    assert_eq!(only_u.gravy(), 0.0);
+    assert_eq!(only_u.aliphatic_index(), 0.0);
+    assert_eq!(AaComposition::EMPTY.gravy(), 0.0);
+    assert_eq!(AaComposition::EMPTY.aliphatic_index(), 0.0);
+}

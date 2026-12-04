@@ -287,7 +287,7 @@ fn test_r1_review_regressions_repeats_cai_alignment_and_export_sanitization() {
         qc.direct_repeat_hits >= 2,
         "Both inverse-key-order direct repeats must be detected: {qc:?}"
     );
-    assert!(!qc.twist_idt_ready);
+    assert!(!qc.synthesis_ready);
 
     // 2. Ambiguous codon 0 (`NNN`) must NOT shift codon 1 (`GTG`) into Met1 exclusion!
     let nnn_gtg = "NNNGTGGCT";
@@ -312,7 +312,7 @@ fn test_r1_review_regressions_repeats_cai_alignment_and_export_sanitization() {
         synthesis_ready: false,
         features: &[],
     };
-    let csv = format_dna_twist_idt_csv(core::slice::from_ref(&rec));
+    let csv = format_dna_order_csv(core::slice::from_ref(&rec));
     assert!(csv.contains("'=CMD()"));
     assert!(csv.contains("'=HYPERLINK("));
     let gb = format_dna_genbank(&rec);
@@ -353,8 +353,8 @@ fn test_codon_optimizer_all_six_hosts_bijection_and_constraints() {
         assert_eq!(res.after_qc.cryptic_motif_hits, 0);
         assert_eq!(res.after_qc.homopolymer_runs, 0);
         assert!(
-            res.after_qc.twist_idt_ready,
-            "Host {host:?} not Twist/IDT ready: {:?}",
+            res.after_qc.synthesis_ready,
+            "Host {host:?} not synthesis ready: {:?}",
             res.after_qc
         );
     }
@@ -431,7 +431,7 @@ fn test_optimizer_500aa_performance_under_5ms_and_exports() {
         transl_table: DnaTranslTable::Bacterial11,
         cai: res.after_qc.cai,
         gc_pct: res.after_qc.gc_pct,
-        synthesis_ready: res.after_qc.twist_idt_ready,
+        synthesis_ready: res.after_qc.synthesis_ready,
         features: &[GenBankFeatureAnnotation {
             label: "Domain 1".to_owned(),
             feature_key: "misc_feature".to_owned(),
@@ -448,7 +448,7 @@ fn test_optimizer_500aa_performance_under_5ms_and_exports() {
     assert!(gb.ends_with("//\n"));
     assert!(!gb.contains("\"\""));
 
-    let csv = format_dna_twist_idt_csv(std::slice::from_ref(&rec));
+    let csv = format_dna_order_csv(std::slice::from_ref(&rec));
     assert!(csv.starts_with("Name,Sequence,Length_bp,Host,CAI,GC_pct,Synthesis_Ready\n"));
     assert!(csv.contains("'=MALICIOUS"));
 
@@ -929,13 +929,13 @@ fn test_wave1_pr2_pet_plasmid_canonical_orf_ranking_and_premature_stop_tracking(
         "Plasmid backbone upstream stops must NOT false-positive premature stop truncation"
     );
 
-    // 2. Upstream in-frame TTG in 5' MCS before real ATG under Bacterial11 must still discover
-    //    the canonical nested ATG ORF in a single O(N) pass.
-    let mcs_nested = format!("TTGGCTCTGATG{}TAA", "GCTCTGATC".repeat(15));
+    // 2. Upstream in-frame TTG in 5' MCS (start_offset0 > 0) before real ATG under Bacterial11
+    //    must still discover the canonical nested ATG ORF in a single O(N) pass.
+    let mcs_nested = format!("GAATTCTTGGCTCTGATG{}TAA", "GCTCTGATC".repeat(15));
     let nested_orf =
         translate_longest_orf(mcs_nested.as_bytes(), DnaTranslTable::Bacterial11).expect("orf");
     assert!(!nested_orf.metadata.alt_start_used);
-    assert_eq!(nested_orf.metadata.cds_bp_span.start_bp1, 10);
+    assert_eq!(nested_orf.metadata.cds_bp_span.start_bp1, 16);
     assert_eq!(nested_orf.residues.len(), 46);
 
     // 3. Legitimate reverse-complemented 60-aa full CDS with a short accidental 10-aa forward
@@ -1221,8 +1221,8 @@ fn test_rw5a_spcas9_1368aa_non_repetitive_zero_direct_repeat_hits_and_ready() {
             res.after_qc
         );
         assert!(
-            res.after_qc.twist_idt_ready,
-            "SpCas9 ({host:?}) must be Twist/IDT synthesis ready: {:?}",
+            res.after_qc.synthesis_ready,
+            "SpCas9 ({host:?}) must be synthesis ready: {:?}",
             res.after_qc
         );
         let fwd = res.forward_primer.as_ref().expect("fwd");
@@ -1326,7 +1326,7 @@ fn test_rw5a_two_tier_direct_repeat_repair_local_and_global() {
         "Distant 18-bp repeat must be broken via synonymous substitution: {:?}",
         res_dist.after_qc
     );
-    assert!(res_dist.after_qc.twist_idt_ready);
+    assert!(res_dist.after_qc.synthesis_ready);
 
     // Local 18-bp repeat (within 30 bp) breaks cleanly without leaving a residual 10-bp repeat.
     let local_18bp_aa = parse_aa(&format!("M{motif_6aa}APEFQ{motif_6aa}K"));
@@ -1525,4 +1525,131 @@ fn dna_qc_metrics_explicitly_reports_screened_enzymes() {
         .map(|(name, _)| (*name).to_owned())
         .collect();
     assert_eq!(res.after_qc.screened_enzymes, expected);
+}
+
+#[test]
+fn test_bacterial11_bp1_gtg_ttg_complete_cds_beats_internal_atg_and_detects_premature_stop() {
+    // 1. Direct bp-1 GTG and TTG bacterial CDS (120 aa) with an internal ATG at codon 78
+    //    must translate full-length starting with M (`alt_start_used: true`, `start_bp1: 1`).
+    for start_codon in ["GTG", "TTG"] {
+        let prefix = "GCTCTGATC".repeat(25); // 75 codons (codons 2..=76)
+        let suffix = "GCTCTGATC".repeat(14); // 42 codons (codons 79..=120)
+        // codon 1 = GTG/TTG, codons 2..=76 (75), codon 77 = GCT, codon 78 = ATG, codons 79..=120 (42) -> 120 aa
+        let cds = format!("{start_codon}{prefix}GCTATG{suffix}TAA");
+        let orf = translate_longest_orf(cds.as_bytes(), DnaTranslTable::Bacterial11)
+            .expect("bp-1 bacterial alt-start CDS");
+        assert_eq!(orf.metadata.frame, 1);
+        assert_eq!(orf.metadata.transl_table, DnaTranslTable::Bacterial11);
+        assert!(
+            orf.metadata.alt_start_used,
+            "{start_codon} at bp 1 must set alt_start_used=true"
+        );
+        assert_eq!(orf.metadata.cds_bp_span.start_bp1, 1);
+        assert_eq!(orf.metadata.cds_bp_span.end_bp1, 360);
+        assert_eq!(orf.residues.len(), 120);
+        assert_eq!(orf.residues[0], Residue::M);
+        assert_eq!(orf.residues[77], Residue::M);
+        assert!(orf.premature_stop_truncation.is_none());
+    }
+
+    // 2. Plasmid / 5'-UTR sequence with upstream GTG at start_offset0 > 0 ahead of a real ATG CDS
+    //    still selects the canonical ATG CDS (no regression on plasmid/UTR protection).
+    let utr_gtg = format!("GCCGTGGCTCTGATG{}TAA", "GCTCTGATC".repeat(20));
+    let utr_orf =
+        translate_longest_orf(utr_gtg.as_bytes(), DnaTranslTable::Bacterial11).expect("utr orf");
+    assert!(!utr_orf.metadata.alt_start_used);
+    assert_eq!(utr_orf.metadata.cds_bp_span.start_bp1, 13);
+    assert_eq!(utr_orf.residues.len(), 61);
+
+    // 3. Table-aware premature stop truncation recognizes bp-1 GTG/TTG starts under Bacterial11
+    //    (both Branch A downstream shift and Branch B late stop).
+    let branch_a = format!(
+        "GTG{}TAA{}ATG{}TAA",
+        "GCTCTGATC".repeat(3), // 9 codons -> stop at codon 11
+        "GCTCTG",
+        "GCTCTGATC".repeat(20),
+    );
+    let orf_a =
+        translate_longest_orf(branch_a.as_bytes(), DnaTranslTable::Bacterial11).expect("branch a");
+    let trunc_a = orf_a
+        .premature_stop_truncation
+        .expect("bp-1 GTG Branch A premature stop must be detected under Bacterial11");
+    assert!(trunc_a.shifted_to_downstream_orf);
+    assert_eq!(trunc_a.stop_codon_pos1, 11);
+
+    let branch_b = format!(
+        "TTG{}TAG{}TAA",
+        "GCTCTGATC".repeat(12), // 36 codons -> stop at codon 38
+        "GCTCTGATC".repeat(5),  // 15 sense codons downstream (>= 10)
+    );
+    let orf_b =
+        translate_longest_orf(branch_b.as_bytes(), DnaTranslTable::Bacterial11).expect("branch b");
+    let trunc_b = orf_b
+        .premature_stop_truncation
+        .expect("bp-1 TTG Branch B premature stop must be detected under Bacterial11");
+    assert!(!trunc_b.shifted_to_downstream_orf);
+    assert_eq!(trunc_b.stop_codon_pos1, 38);
+    // Standard1 does not recognize bp-1 TTG as a start codon -> no false positive truncation.
+    assert!(translate_longest_orf(branch_b.as_bytes(), DnaTranslTable::Standard1).is_none());
+
+    // 4. Upstream 5'-leader GTG at pos > 0 followed by a stop before the real ATG must NOT trigger
+    //    a false-positive premature stop truncation.
+    let leader_gtg = format!("AAAGTGTAAATG{}TAA", "GCTCTGATC".repeat(20));
+    let leader_orf = translate_longest_orf(leader_gtg.as_bytes(), DnaTranslTable::Bacterial11)
+        .expect("leader orf");
+    assert!(!leader_orf.metadata.alt_start_used);
+    assert!(leader_orf.premature_stop_truncation.is_none());
+}
+
+#[test]
+fn test_five_prime_hairpin_edit_note_respects_start_codon_presence() {
+    // High-GC 5' end triggering relax_five_prime_hairpin:
+    // Non-Met N-terminus ("APG...") must emit "... at 5' end", NEVER "... around start codon".
+    let non_met = parse_aa("APGGPGGPGAPGGPGGPGALVKTLTGKTITLEVEPSDTIENVKAKIQDKEG");
+    let res_non_met = optimize_coding_dna(&DnaOptimizeInput {
+        protein_residues: &non_met,
+        original_cds_dna: None,
+        wt_protein_residues: None,
+        config: DnaOptimizeConfig {
+            host: DnaCodonHost::Hek293,
+            ..DnaOptimizeConfig::default()
+        },
+    })
+    .expect("optimize non-met");
+    assert!(
+        res_non_met
+            .edits
+            .iter()
+            .any(|e| e.detail == "Relaxed 5' mRNA hairpin / GC at 5' end"),
+        "Expected 5' end hairpin edit note for non-Met sequence, got {:?}",
+        res_non_met.edits
+    );
+    assert!(
+        !res_non_met
+            .edits
+            .iter()
+            .any(|e| e.detail.contains("around start codon")),
+        "Non-Met sequence must never claim 'around start codon'"
+    );
+
+    // Met-starting sequence triggers "... around start codon".
+    let with_met = parse_aa("MPGGPGGPGAPGGPGGPGALVKTLTGKTITLEVEPSDTIENVKAKIQDKEG");
+    let res_met = optimize_coding_dna(&DnaOptimizeInput {
+        protein_residues: &with_met,
+        original_cds_dna: None,
+        wt_protein_residues: None,
+        config: DnaOptimizeConfig {
+            host: DnaCodonHost::Hek293,
+            ..DnaOptimizeConfig::default()
+        },
+    })
+    .expect("optimize met");
+    assert!(
+        res_met
+            .edits
+            .iter()
+            .any(|e| e.detail == "Relaxed 5' mRNA hairpin / GC around start codon"),
+        "Expected 'around start codon' edit note for Met-starting sequence, got {:?}",
+        res_met.edits
+    );
 }

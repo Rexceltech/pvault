@@ -2435,3 +2435,42 @@ fn cleavage_mature_profile_emits_reduced_a280_only_when_oxidized_differs() {
         None
     );
 }
+
+#[test]
+fn cleavage_mature_profile_mw_is_redox_consistent_with_oxidized_disulfides() {
+    // Mature BPTI (58 aa, 6 Cys = 3 intra-chain disulfides):
+    // Reduced avg MW ~= 6517.52 Da; oxidized (3 SS, -6H = -6.04764 Da) ~= 6511.47 Da.
+    let bpti = parse_seq("RPDFCLEPPYTGPCKARIIRYFYNAKAGLCQTFVYGGCRAKRNNFKSAEDCMRTCGGA");
+    let bpti_comp = AaComposition::from_residues(&bpti);
+    let reduced_mw = round_2dp(bpti_comp.molecular_weight_da());
+    let expected_ox_mw_f64 =
+        f64::from(bpti_comp.molecular_weight_da()) - 3.0 * DISULFIDE_BOND_AVG_MASS_LOSS_DA;
+
+    let prof_cyto =
+        evaluate_cleavage_and_mature_profile(full(&bpti), ConstructCompartmentIntent::Cytosolic);
+    assert_eq!(prof_cyto.expressed_mw_da, reduced_mw);
+    assert_eq!(prof_cyto.mature_mw_da, reduced_mw);
+
+    let prof_sec =
+        evaluate_cleavage_and_mature_profile(full(&bpti), ConstructCompartmentIntent::Secreted);
+    assert!((f64::from(prof_sec.expressed_mw_da) - expected_ox_mw_f64).abs() < 0.01);
+    assert!((f64::from(prof_sec.mature_mw_da) - expected_ox_mw_f64).abs() < 0.01);
+    assert!(
+        ((reduced_mw - prof_sec.mature_mw_da) - 6.05).abs() < 0.02,
+        "Expected ~6.05 Da loss for 3 disulfides, got {} -> {}",
+        reduced_mw,
+        prof_sec.mature_mw_da
+    );
+
+    // Reconciling proven 3D mature pairs from 3 down to 2 must update BOTH mature_a280_molar
+    // and mature_mw_da consistently (+2.02 Da, -125 M^-1 cm^-1).
+    let mut prof_reconciled = prof_sec.clone();
+    prof_reconciled.reconcile_proven_3d_mature_a280(&bpti, ConstructCompartmentIntent::Secreted, 2);
+    let expected_2ss_mw_f64 =
+        f64::from(bpti_comp.molecular_weight_da()) - 2.0 * DISULFIDE_BOND_AVG_MASS_LOSS_DA;
+    assert!((f64::from(prof_reconciled.mature_mw_da) - expected_2ss_mw_f64).abs() < 0.01);
+    assert_eq!(
+        prof_sec.mature_a280_molar - prof_reconciled.mature_a280_molar,
+        125
+    );
+}

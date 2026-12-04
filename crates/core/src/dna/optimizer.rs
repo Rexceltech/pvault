@@ -17,7 +17,7 @@ use std::borrow::Cow;
 
 /// Maximum protein residues supported by the codon optimizer (`16,384 aa` = `49,152 bp` CDS).
 pub const MAX_DNA_OPTIMIZE_AA: usize = 16_384;
-/// Sliding window width (`50 bp`) for Twist/IDT local GC% bounds (`25%..=65%`).
+/// Sliding window width (`50 bp`) for standard gene-synthesis local GC% bounds (`25%..=65%`).
 pub const LOCAL_GC_WINDOW_BP: usize = 50;
 /// Minimum homopolymer run length flagged as a synthesis hazard (`>= 6 bp`).
 pub const HOMOPOLYMER_HAZARD_LEN: usize = 6;
@@ -199,8 +199,8 @@ pub struct DnaQcMetricsDto {
     pub direct_repeat_hits: u16,
     /// Longest self-complementary stem (`bp`, loop `3..=12 bp`) inside the first `36 bp` (5' mRNA).
     pub five_prime_hairpin_stem_bp: u8,
-    /// `true` iff all Twist/IDT synthesis & host regulatory constraints are satisfied cleanly.
-    pub twist_idt_ready: bool,
+    /// `true` iff all standard gene-synthesis & host regulatory constraints are satisfied cleanly.
+    pub synthesis_ready: bool,
     /// Canonical list of restriction enzyme names / ACGT motifs screened for `restriction_hits`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub screened_enzymes: Vec<String>,
@@ -779,7 +779,7 @@ fn merge_two_tier_repeats(
     merged
 }
 
-/// Finds Twist/IDT-aligned two-tier exact non-overlapping direct repeats in $O(L \log L)$ using a
+/// Finds standard gene-synthesis two-tier exact non-overlapping direct repeats in $O(L \log L)$ using a
 /// single primary 20-bit rolling 10-mer sort (`INV-DNA-COMPLEXITY-2`, `INV-W1A-REPEAT-TWOTIER-1`):
 /// - Tier 1 (`Local10Bp`): exact `>= 10 bp` repeats within `<= 160 bp` separation.
 /// - Tier 2 (`Global18Bp`): exact `>= 18 bp` repeats anywhere in the full CDS.
@@ -980,7 +980,7 @@ pub fn evaluate_dna_qc(
     let direct_repeat_hits = u16::try_from(find_direct_repeats(dna).len()).unwrap_or(u16::MAX);
     let five_prime_hairpin_stem_bp = five_prime_max_hairpin_stem_bp(dna);
 
-    let twist_idt_ready = restriction_hits == 0
+    let synthesis_ready = restriction_hits == 0
         && cryptic_motif_hits == 0
         && homopolymer_runs == 0
         && direct_repeat_hits == 0
@@ -1001,7 +1001,7 @@ pub fn evaluate_dna_qc(
         homopolymer_runs,
         direct_repeat_hits,
         five_prime_hairpin_stem_bp,
-        twist_idt_ready,
+        synthesis_ready,
         screened_enzymes,
     }
 }
@@ -1163,12 +1163,21 @@ impl<'a> OptimizerState<'a> {
                 self.set_codon(idx, orig, None);
             }
             if let Some((_, idx, cand)) = best_move {
+                let starts_with_start_codon = self
+                    .codons
+                    .first()
+                    .is_some_and(|&c| self.host.default_transl_table().is_start_codon(c));
+                let detail = if starts_with_start_codon {
+                    "Relaxed 5' mRNA hairpin / GC around start codon"
+                } else {
+                    "Relaxed 5' mRNA hairpin / GC at 5' end"
+                };
                 self.set_codon(
                     idx,
                     cand,
                     Some(CodonEditNote {
                         reason: DnaEditReason::SynthesisHazard,
-                        detail: "Relaxed 5' mRNA hairpin / GC around start codon".to_owned(),
+                        detail: detail.to_owned(),
                     }),
                 );
             } else {
@@ -1349,7 +1358,7 @@ impl<'a> OptimizerState<'a> {
     }
 
     /// Returns `true` iff every 50-bp sliding window overlapping codon `idx` remains within
-    /// Twist/IDT local GC bounds (`13..=32` GC bases, i.e. `26%..=64%`).
+    /// standard gene-synthesis local GC bounds (`13..=32` GC bases, i.e. `26%..=64%`).
     fn codon_keeps_local_gc_windows_in_bounds(&self, idx: usize) -> bool {
         let n = self.dna.len();
         if n < LOCAL_GC_WINDOW_BP {
@@ -1451,7 +1460,7 @@ impl<'a> OptimizerState<'a> {
     /// Breaks two-tier exact direct repeats (Tier 1 local `>= 10 bp` within `<= 160 bp`; Tier 2
     /// global `>= 18 bp`) by mutating a synonymous codon inside either copy.
     ///
-    /// Prioritizes substitutions that keep overlapping 50-bp GC windows within Twist/IDT bounds
+    /// Prioritizes substitutions that keep overlapping 50-bp GC windows within standard gene-synthesis bounds
     /// (`26%..=64%`), prefers central breaks on `18 bp` repeats that also clear all `10 bp` local
     /// sub-repeats in one edit, and uses a deterministic `(second_pos, pass_idx)` diversity offset
     /// across top non-rare synonyms so multi-copy tandem repeats diversify without oscillating
@@ -1876,7 +1885,7 @@ fn push_unresolved_span(
     });
 }
 
-/// Runs deterministic multi-objective synonymous codon optimization, Twist/IDT synthesis QC,
+/// Runs deterministic multi-objective synonymous codon optimization, gene-synthesis QC,
 /// glass-box edit annotation, and `Owczarzy` (2008) / `SantaLucia` (1998) PCR cloning primer
 /// design (`INV-DNA-CODON-OPT-1`).
 ///

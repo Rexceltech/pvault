@@ -8,7 +8,7 @@
 //! 1. Exact round-trip: `translate(optimized_dna) == input_aa + "*"` (`len == 3*(L+1)`),
 //!    zero internal stop codons.
 //! 2. Every `DnaEditSpanDto` lies strictly in `1..=length_bp` with `start_bp1 <= end_bp1`.
-//! 3. End-to-end audit `DNA_SYNTHESIS_HAZARD_UNRESOLVED` honesty (`!after_qc.twist_idt_ready`
+//! 3. End-to-end audit `DNA_SYNTHESIS_HAZARD_UNRESOLVED` honesty (`!after_qc.synthesis_ready`
 //!    <=> hazard warning emitted) and strict `1..=expressed_len` issue spans.
 
 use crate::coherence::check_report_coherence;
@@ -249,15 +249,15 @@ proptest! {
         let translated = translate_coding_dna_exact(dna).expect("audit dna round-trip");
         prop_assert_eq!(translated, protein);
 
-        // Honesty invariant: DNA_SYNTHESIS_HAZARD_UNRESOLVED iff !after_qc.twist_idt_ready
+        // Honesty invariant: DNA_SYNTHESIS_HAZARD_UNRESOLVED iff !after_qc.synthesis_ready
         let has_hazard_issue = report
             .issues
             .iter()
             .any(|i| i.code == AuditIssueCode::DnaSynthesisHazardUnresolved);
         prop_assert_eq!(
             has_hazard_issue,
-            !opt.after_qc.twist_idt_ready,
-            "DNA_SYNTHESIS_HAZARD_UNRESOLVED must exactly mirror !after_qc.twist_idt_ready"
+            !opt.after_qc.synthesis_ready,
+            "DNA_SYNTHESIS_HAZARD_UNRESOLVED must exactly mirror !after_qc.synthesis_ready"
         );
         for iss in &report.issues {
             if let Some(sp) = iss.span {

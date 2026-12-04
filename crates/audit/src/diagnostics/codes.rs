@@ -233,6 +233,8 @@ define_closed_code_enum! {
             DisulfideInCytosolic => ("DISULFIDE_IN_CYTOSOLIC", ReEvaluatedOnCrop, SurfaceAndDisulfide),
             DmsEpistasisNoActivePairs => ("DMS_EPISTASIS_NO_ACTIVE_PAIRS", RawOnlyInvariant, EvolutionaryEpistasis),
             DmsWindowUnaligned => ("DMS_WINDOW_UNALIGNED", RawOnlyInvariant, EvolutionaryEpistasis),
+            DnaMissingStartCodon => ("DNA_MISSING_START_CODON", RawOnlyInvariant, InputValidation),
+            DnaOptimizationSkipped => ("DNA_OPTIMIZATION_SKIPPED", RawOnlyInvariant, InputValidation),
             DnaSynthesisHazardUnresolved => ("DNA_SYNTHESIS_HAZARD_UNRESOLVED", RawOnlyInvariant, InputValidation),
             DuplicateChainHeader => ("DUPLICATE_CHAIN_HEADER", RawOnlyInvariant, InputValidation),
             EmptySequence => ("EMPTY_SEQUENCE", RawOnlyInvariant, InputValidation),
@@ -376,7 +378,7 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditIssueCode::ALL.len(), 75);
+        assert_eq!(AuditIssueCode::ALL.len(), 77);
         assert_eq!(AuditPassCode::ALL.len(), 18);
         assert_eq!(AuditSkippedCode::ALL.len(), 21);
         assert!(AuditIssueCode::WIRE_NAMES.windows(2).all(|w| w[0] < w[1]));
