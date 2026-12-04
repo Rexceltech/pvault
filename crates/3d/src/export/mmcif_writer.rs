@@ -17,6 +17,9 @@ use super::{
     sanitize_structure_header_text,
 };
 use crate::pdb_residues::residue_to_three_letter;
+use crate::sidechain::{
+    frame_has_authentic_sidechain_chis, reconstruct_modeled_residue_heavy_atoms,
+};
 use pvault_core::types::{ExperimentalResolution, Residue};
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -488,15 +491,18 @@ fn append_mmcif_provenance_lines(
     }
 }
 
-/// Formats reconstructed Cartesian `(N, CA, C, O, CB)` coordinates into a standards-compliant
-/// `mmCIF` (`.cif`) template file for `ColabFold` / `AlphaFold2` using default metadata
-/// (`revision_date = "1970-01-01"`, `_refine.ls_d_res_high = ?`).
+/// Formats reconstructed Cartesian heavy-atom coordinates (backbone + $C_\beta$ plus strictly
+/// modeled contiguous sidechain `chi_1..chi_k` prefixes, with zero hallucinated Dunbrack
+/// fallbacks) into a standards-compliant `mmCIF` (`.cif`) template file for `ColabFold` /
+/// `AlphaFold2` using default metadata (`revision_date = "1970-01-01"`, `_refine.ls_d_res_high = ?`).
 pub fn format_mmcif_template(spec: &MmcifTemplateExportSpec<'_>) -> anyhow::Result<String> {
     format_mmcif_template_with_metadata(spec, MmcifTemplateMetadata::default())
 }
 
-/// Formats reconstructed Cartesian `(N, CA, C, O, CB)` coordinates into a standards-compliant
-/// `mmCIF` (`.cif`) template file with explicit [`MmcifTemplateMetadata`].
+/// Formats reconstructed Cartesian heavy-atom coordinates (backbone + $C_\beta$ plus strictly
+/// modeled contiguous sidechain `chi_1..chi_k` prefixes, with zero hallucinated Dunbrack
+/// fallbacks) into a standards-compliant `mmCIF` (`.cif`) template file with explicit
+/// [`MmcifTemplateMetadata`].
 pub fn format_mmcif_template_with_metadata(
     spec: &MmcifTemplateExportSpec<'_>,
     metadata: MmcifTemplateMetadata<'_>,
@@ -523,6 +529,7 @@ fn append_mmcif_template_chain_atoms(
     segments: &[ReconstructedMmcifSegment],
 ) {
     let base_auth_seq = u32::from(chain.span_start_1based.max(1));
+    let chain_len = chain.residues.len();
 
     for seg in segments {
         for (rel_idx, bb) in seg.atoms.iter().enumerate() {
@@ -531,31 +538,31 @@ fn append_mmcif_template_chain_atoms(
             let comp = residue_to_three_letter(res);
             let b_val = chain.temp_factors.value_at(idx0);
             let label_seq = idx0 + 1;
+            let col_u16 = u16::try_from(idx0).unwrap_or(u16::MAX);
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "0-based chain residue index fits in u32 (max chain len <= u16::MAX)"
             )]
             let auth_seq = base_auth_seq + (idx0 as u32);
 
-            let emit_row = |buf: &mut String,
-                            ser: &mut u32,
-                            atom_name: &str,
-                            elem: &str,
-                            xyz: [f32; 3]| {
+            let heavy = reconstruct_modeled_residue_heavy_atoms(
+                res,
+                col_u16,
+                bb,
+                chain.frame,
+                chain_len,
+                idx0,
+            );
+            for atom in heavy.atom_slice() {
+                let elem = atom.element.symbol();
+                let atom_name = atom.cif_name;
+                let xyz = atom.pos;
                 let _ = writeln!(
-                    buf,
-                    "ATOM {ser} {elem} {atom_name} . {comp} {sanitized_chain_id} {entity_id} {label_seq} ? {:.3} {:.3} {:.3} 1.00 {b_val:.2} {auth_seq} {comp} {sanitized_chain_id} {atom_name} 1",
+                    out,
+                    "ATOM {serial} {elem} {atom_name} . {comp} {sanitized_chain_id} {entity_id} {label_seq} ? {:.3} {:.3} {:.3} 1.00 {b_val:.2} {auth_seq} {comp} {sanitized_chain_id} {atom_name} 1",
                     xyz[0], xyz[1], xyz[2]
                 );
-                *ser += 1;
-            };
-
-            emit_row(out, serial, "N", "N", bb.n);
-            emit_row(out, serial, "CA", "C", bb.ca);
-            emit_row(out, serial, "C", "C", bb.c);
-            emit_row(out, serial, "O", "O", bb.o);
-            if res != Residue::G {
-                emit_row(out, serial, "CB", "C", bb.cb);
+                *serial += 1;
             }
         }
     }
@@ -563,8 +570,10 @@ fn append_mmcif_template_chain_atoms(
 
 /// Formats one or more chains sharing a 4-character PDB `template_id` into a single
 /// `AlphaFold2` `mmcif_parsing.py`-compliant multi-chain `mmCIF` (`.cif`) template file
-/// using default metadata (`revision_date = "1970-01-01"`, `_refine.ls_d_res_high = ?`)
-/// (`INV-CF-QUATERNARY-EXP-5`, `INV-CF-CIF-FULL-POLYMER-SEQ-1`, `INV-MMCIF-AF2-SCHEMA-1`).
+/// emitting backbone + $C_\beta$ plus strictly modeled contiguous sidechain heavy-atom prefixes
+/// (zero hallucinated Dunbrack rotamers) using default metadata (`revision_date = "1970-01-01"`,
+/// `_refine.ls_d_res_high = ?`) (`INV-CF-QUATERNARY-EXP-5`, `INV-CF-CIF-FULL-POLYMER-SEQ-1`,
+/// `INV-MMCIF-AF2-SCHEMA-1`, `INV-CF-TEMPLATE-MODELED-SIDECHAINS-1`).
 pub fn format_multichain_mmcif_template(
     template_id: &str,
     chains: &[MmcifChainSliceSpec<'_>],
@@ -578,8 +587,11 @@ pub fn format_multichain_mmcif_template(
 
 /// Formats one or more chains sharing a 4-character PDB `template_id` into a single
 /// `AlphaFold2` `mmcif_parsing.py`-compliant multi-chain `mmCIF` (`.cif`) template file
-/// with explicit [`MmcifTemplateMetadata`] (`_refine.ls_d_res_high`, `_pdbx_audit_revision_history`)
-/// (`INV-MMCIF-AF2-SCHEMA-1`, `INV-MMCIF-REVDATE-AND-RES-2`).
+/// emitting backbone + $C_\beta$ plus strictly modeled contiguous sidechain heavy-atom prefixes
+/// (zero hallucinated Dunbrack rotamers) with explicit [`MmcifTemplateMetadata`]
+/// (`_refine.ls_d_res_high`, `_pdbx_audit_revision_history`)
+/// (`INV-MMCIF-AF2-SCHEMA-1`, `INV-MMCIF-REVDATE-AND-RES-2`,
+/// `INV-CF-TEMPLATE-MODELED-SIDECHAINS-1`).
 pub fn format_multichain_mmcif_template_with_metadata(
     template_id: &str,
     chains: &[MmcifChainSliceSpec<'_>],
@@ -607,8 +619,14 @@ pub fn format_multichain_mmcif_template_with_metadata(
         reconstructed.push(segments);
     }
 
+    let has_modeled_sidechains = chains
+        .iter()
+        .any(|c| frame_has_authentic_sidechain_chis(c.frame, c.residues.len()));
+    let bytes_per_residue = if has_modeled_sidechains { 800 } else { 480 };
     let full_poly_rows: usize = chains.iter().map(|c| c.residues.len()).sum();
-    let mut out = String::with_capacity(1536 + full_poly_rows * 20 + total_modeled_residues * 480);
+    let mut out = String::with_capacity(
+        1536 + full_poly_rows * 20 + total_modeled_residues * bytes_per_residue,
+    );
     write_mmcif_template_preamble(
         &mut out,
         template_id,

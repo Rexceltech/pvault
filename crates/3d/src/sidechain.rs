@@ -764,6 +764,141 @@ pub(crate) fn reconstruct_residue_heavy_backbone(
     out
 }
 
+/// Closed 2-variant build policy governing whether [`append_sidechain_beyond_cb`] fills unmodeled
+/// dihedrals via Dunbrack (2011) modal fallbacks or emits strictly the contiguous modeled prefix.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SidechainBuildMode {
+    /// Emit all canonical heavy atoms, snapping non-closing Proline rings to Dunbrack `Cγ-endo`.
+    FullWithDunbrackFallback,
+    /// Emit strictly heavy atoms uniquely determined by contiguous modeled `chi_1..chi_k` (`0..=4`),
+    /// never synthesizing Dunbrack fallbacks and verifying finite coordinates before pushing.
+    StrictModeledPrefix { modeled_chis: u8 },
+}
+
+impl SidechainBuildMode {
+    #[inline]
+    const fn modeled_prefix_len(self) -> u8 {
+        match self {
+            Self::FullWithDunbrackFallback => 4,
+            Self::StrictModeledPrefix { modeled_chis } => modeled_chis,
+        }
+    }
+
+    #[inline]
+    const fn is_strict(self) -> bool {
+        matches!(self, Self::StrictModeledPrefix { .. })
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ModeledChiPrefix {
+    chis: [f32; 4],
+    len: u8,
+}
+
+#[inline]
+fn is_valid_sidechain_triad(n: [f32; 3], ca: [f32; 3], cb: [f32; 3]) -> bool {
+    if !is_finite_vec3(n)
+        || !is_finite_vec3(ca)
+        || !is_finite_vec3(cb)
+        || dist_sq(n, ca) <= 1e-6
+        || dist_sq(cb, ca) < 0.25
+    {
+        return false;
+    }
+    let triad = cross(sub(ca, n), sub(cb, ca));
+    let sq = dot(triad, triad);
+    sq.is_finite() && sq > 1e-6
+}
+
+#[inline]
+fn accept_sidechain_group(mode: SidechainBuildMode, pts: &[[f32; 3]]) -> bool {
+    !mode.is_strict() || pts.iter().all(|&p| is_finite_vec3(p))
+}
+
+#[inline]
+fn extract_contiguous_modeled_chi_prefix(
+    res: Residue,
+    frame: &AnchoredTorsionFrame,
+    expected_chain_len: usize,
+    idx0: usize,
+) -> ModeledChiPrefix {
+    let mut out = ModeledChiPrefix {
+        chis: [0.0_f32; 4],
+        len: 0,
+    };
+    let max_for_res = ChiMask::for_residue(res).count();
+    if max_for_res == 0 {
+        return out;
+    }
+    let Some(q_slice) = safe_frame_chi_slice(frame, expected_chain_len, idx0) else {
+        return out;
+    };
+    let limit = q_slice.len().min(max_for_res).min(4);
+    for &q in q_slice.iter().take(limit) {
+        match q.to_chi_model_state() {
+            ChiModelState::Modeled(rad) if rad.is_finite() => {
+                let slot = usize::from(out.len);
+                out.chis[slot] = rad;
+                out.len += 1;
+            }
+            ChiModelState::Modeled(_) | ChiModelState::Unmodeled => break,
+        }
+    }
+    out
+}
+
+/// Reconstructs heavy backbone (`N, CA, C, O`), $C_\beta$ (`CB` for non-Glycine), and strictly the
+/// sidechain heavy atoms uniquely determined by the maximal contiguous modeled prefix `chi_1..chi_k`
+/// stored in `frame` at `idx0` (`INV-CF-TEMPLATE-MODELED-SIDECHAINS-1`).
+///
+/// Unlike [`reconstruct_residue_heavy_atoms`], this zero-allocation builder **never** synthesizes
+/// Dunbrack (2011) modal rotamer fallbacks for unmodeled dihedrals or non-closing Proline rings,
+/// restricts ambiguous/non-canonical codes (`B, Z, J, O, X`) strictly to backbone + `CB`, and
+/// validates finite coordinates before emitting any sidechain atom group.
+#[must_use]
+pub fn reconstruct_modeled_residue_heavy_atoms(
+    res: Residue,
+    col_idx: u16,
+    bb: &BackboneResidueAtoms,
+    frame: &AnchoredTorsionFrame,
+    expected_chain_len: usize,
+    idx0: usize,
+) -> ResidueAllAtoms {
+    let mut out = ResidueAllAtoms::new();
+    let (n_idx, ca_idx) = push_backbone_heavy_atoms(&mut out, col_idx, bb);
+    let Some((cb_idx, cb_pos)) = push_non_gly_cb(&mut out, res, col_idx, ca_idx, bb) else {
+        return out;
+    };
+    if matches!(
+        res,
+        Residue::A | Residue::B | Residue::Z | Residue::J | Residue::O | Residue::X
+    ) {
+        return out;
+    }
+
+    let prefix = extract_contiguous_modeled_chi_prefix(res, frame, expected_chain_len, idx0);
+    if prefix.len == 0 || !is_valid_sidechain_triad(bb.n, bb.ca, cb_pos) {
+        return out;
+    }
+
+    let parent = SidechainBranchParent {
+        res,
+        col: col_idx,
+        n_idx,
+        cb_idx,
+        n: bb.n,
+        ca: bb.ca,
+        cb: cb_pos,
+        chis: prefix.chis,
+        mode: SidechainBuildMode::StrictModeledPrefix {
+            modeled_chis: prefix.len,
+        },
+    };
+    append_sidechain_beyond_cb(&mut out, &parent);
+    out
+}
+
 /// Reconstructs all canonical heavy atoms and intra-residue covalent bonds for a single residue.
 ///
 /// If `res != Residue::G` and `bb.cb` is collapsed onto `bb.ca` (e.g., when threading a non-Gly
@@ -799,15 +934,18 @@ pub fn reconstruct_residue_heavy_atoms(
         }
     }
 
-    append_sidechain_beyond_cb(
-        &mut out,
+    let parent = SidechainBranchParent {
         res,
-        col_idx,
-        [n_idx, ca_idx, cb_idx],
-        cb_pos,
-        bb,
+        col: col_idx,
+        n_idx,
+        cb_idx,
+        n: bb.n,
+        ca: bb.ca,
+        cb: cb_pos,
         chis,
-    );
+        mode: SidechainBuildMode::FullWithDunbrackFallback,
+    };
+    append_sidechain_beyond_cb(&mut out, &parent);
     out
 }
 
@@ -850,93 +988,26 @@ fn resolve_non_gly_cb(res: Residue, bb: &BackboneResidueAtoms) -> [f32; 3] {
     }
 }
 
-fn append_sidechain_beyond_cb(
-    out: &mut ResidueAllAtoms,
-    res: Residue,
-    col: u16,
-    backbone_slots: [u8; 3],
-    cb: [f32; 3],
-    bb: &BackboneResidueAtoms,
-    chis: [f32; 4],
-) {
-    let [n_idx, _ca_idx, cb_idx] = backbone_slots;
-    let (n, ca) = (bb.n, bb.ca);
-    let parent = SidechainBranchParent {
-        res,
-        col,
-        cb_idx,
-        n,
-        ca,
-        cb,
-        chis,
-    };
-    match res {
-        Residue::S => {
-            let og = place(n, ca, cb, 1.417, 110.8, chis[0]);
-            let og_i = out.push_atom(side_atom(og, " OG ", "OG", AtomElement::Oxygen, col));
-            out.push_bond(cb_idx, og_i, false);
+fn append_sidechain_beyond_cb(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    if parent.mode.modeled_prefix_len() == 0 {
+        return;
+    }
+    match parent.res {
+        Residue::S | Residue::C | Residue::U | Residue::V | Residue::T => {
+            append_single_chi_sidechain(out, parent);
         }
-        Residue::C => {
-            let sg = place(n, ca, cb, CYS_CB_SG_LEN_A, CYS_CA_CB_SG_ANGLE_DEG, chis[0]);
-            let sg_i = out.push_atom(side_atom(sg, " SG ", "SG", AtomElement::Sulfur, col));
-            out.push_bond(cb_idx, sg_i, false);
+        Residue::I | Residue::L => {
+            append_branched_aliphatic_sidechain(out, parent);
         }
-        Residue::U => {
-            let se = place(n, ca, cb, 1.950, 114.0, chis[0]);
-            let se_i = out.push_atom(side_atom(se, " SE ", "SE", AtomElement::Selenium, col));
-            out.push_bond(cb_idx, se_i, false);
-        }
-        Residue::V => {
-            // IUPAC (2S)-Valine: CG1 (pro-R) at chi_1; CG2 (pro-S) at chi_1 + 122.6 deg
-            let cg1 = place(n, ca, cb, 1.521, 110.5, chis[0]);
-            let cg2 = place(n, ca, cb, 1.521, 110.5, chis[0] + TETRA_BRANCH_RAD);
-            let cg1_i = out.push_atom(side_atom(cg1, " CG1", "CG1", AtomElement::Carbon, col));
-            let cg2_i = out.push_atom(side_atom(cg2, " CG2", "CG2", AtomElement::Carbon, col));
-            out.push_bond(cb_idx, cg1_i, false);
-            out.push_bond(cb_idx, cg2_i, false);
-        }
-        Residue::T => {
-            // IUPAC (2S,3R)-Threonine: OG1 at chi_1; CG2 at chi_1 - 122.6 deg
-            let og1 = place(n, ca, cb, 1.433, 109.6, chis[0]);
-            let cg2 = place(n, ca, cb, 1.521, 110.5, chis[0] - TETRA_BRANCH_RAD);
-            let og1_i = out.push_atom(side_atom(og1, " OG1", "OG1", AtomElement::Oxygen, col));
-            let cg2_i = out.push_atom(side_atom(cg2, " CG2", "CG2", AtomElement::Carbon, col));
-            out.push_bond(cb_idx, og1_i, false);
-            out.push_bond(cb_idx, cg2_i, false);
-        }
-        Residue::I => {
-            // IUPAC (2S,3S)-Isoleucine: CG1 at chi_1; CG2 at chi_1 - 122.6 deg; CD1 at chi_2
-            let cg1 = place(n, ca, cb, 1.530, 110.4, chis[0]);
-            let cg2 = place(n, ca, cb, 1.521, 110.5, chis[0] - TETRA_BRANCH_RAD);
-            let cd1 = place(ca, cb, cg1, 1.516, 113.9, chis[1]);
-            let cg1_i = out.push_atom(side_atom(cg1, " CG1", "CG1", AtomElement::Carbon, col));
-            let cg2_i = out.push_atom(side_atom(cg2, " CG2", "CG2", AtomElement::Carbon, col));
-            let cd1_i = out.push_atom(side_atom(cd1, " CD1", "CD1", AtomElement::Carbon, col));
-            out.push_bond(cb_idx, cg1_i, false);
-            out.push_bond(cb_idx, cg2_i, false);
-            out.push_bond(cg1_i, cd1_i, false);
-        }
-        Residue::L => {
-            // IUPAC (2S)-Leucine: CD1 (pro-R) at chi_2; CD2 (pro-S) at chi_2 + 122.6 deg
-            let cg = place(n, ca, cb, 1.530, 114.1, chis[0]);
-            let cd1 = place(ca, cb, cg, 1.521, 110.7, chis[1]);
-            let cd2 = place(ca, cb, cg, 1.521, 110.7, chis[1] + TETRA_BRANCH_RAD);
-            let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
-            let cd1_i = out.push_atom(side_atom(cd1, " CD1", "CD1", AtomElement::Carbon, col));
-            let cd2_i = out.push_atom(side_atom(cd2, " CD2", "CD2", AtomElement::Carbon, col));
-            out.push_bond(cb_idx, cg_i, false);
-            out.push_bond(cg_i, cd1_i, false);
-            out.push_bond(cg_i, cd2_i, false);
-        }
-        Residue::P => append_proline_ring(out, col, [n_idx, cb_idx], n, ca, cb, chis),
+        Residue::P => append_proline_ring(out, parent),
         Residue::D | Residue::N | Residue::E | Residue::Q => {
-            append_carboxyl_or_amide_sidechain(out, &parent);
+            append_carboxyl_or_amide_sidechain(out, parent);
         }
         Residue::M | Residue::K | Residue::R => {
-            append_linear_basic_or_thioether_sidechain(out, &parent);
+            append_linear_basic_or_thioether_sidechain(out, parent);
         }
         Residue::F | Residue::Y | Residue::H | Residue::W => {
-            append_aromatic_ring_sidechain(out, &parent);
+            append_aromatic_ring_sidechain(out, parent);
         }
         _ => {}
     }
@@ -946,24 +1017,164 @@ fn append_sidechain_beyond_cb(
 struct SidechainBranchParent {
     res: Residue,
     col: u16,
+    n_idx: u8,
     cb_idx: u8,
     n: [f32; 3],
     ca: [f32; 3],
     cb: [f32; 3],
     chis: [f32; 4],
+    mode: SidechainBuildMode,
 }
 
-fn append_proline_ring(
-    out: &mut ResidueAllAtoms,
-    col: u16,
-    slots: [u8; 2],
-    n: [f32; 3],
-    ca: [f32; 3],
-    cb: [f32; 3],
-    chis: [f32; 4],
-) {
-    let [n_idx, cb_idx] = slots;
+fn append_single_chi_sidechain(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    let &SidechainBranchParent {
+        res,
+        col,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+        mode,
+        ..
+    } = parent;
+    match res {
+        Residue::S => {
+            let og = place(n, ca, cb, 1.417, 110.8, chis[0]);
+            if accept_sidechain_group(mode, &[og]) {
+                let og_i = out.push_atom(side_atom(og, " OG ", "OG", AtomElement::Oxygen, col));
+                out.push_bond(cb_idx, og_i, false);
+            }
+        }
+        Residue::C => {
+            let sg = place(n, ca, cb, CYS_CB_SG_LEN_A, CYS_CA_CB_SG_ANGLE_DEG, chis[0]);
+            if accept_sidechain_group(mode, &[sg]) {
+                let sg_i = out.push_atom(side_atom(sg, " SG ", "SG", AtomElement::Sulfur, col));
+                out.push_bond(cb_idx, sg_i, false);
+            }
+        }
+        Residue::U => {
+            let se = place(n, ca, cb, 1.950, 114.0, chis[0]);
+            if accept_sidechain_group(mode, &[se]) {
+                let se_i = out.push_atom(side_atom(se, " SE ", "SE", AtomElement::Selenium, col));
+                out.push_bond(cb_idx, se_i, false);
+            }
+        }
+        Residue::V => {
+            // IUPAC (2S)-Valine: CG1 (pro-R) at chi_1; CG2 (pro-S) at chi_1 + 122.6 deg
+            let cg1 = place(n, ca, cb, 1.521, 110.5, chis[0]);
+            let cg2 = place(n, ca, cb, 1.521, 110.5, chis[0] + TETRA_BRANCH_RAD);
+            if accept_sidechain_group(mode, &[cg1, cg2]) {
+                let cg1_i = out.push_atom(side_atom(cg1, " CG1", "CG1", AtomElement::Carbon, col));
+                let cg2_i = out.push_atom(side_atom(cg2, " CG2", "CG2", AtomElement::Carbon, col));
+                out.push_bond(cb_idx, cg1_i, false);
+                out.push_bond(cb_idx, cg2_i, false);
+            }
+        }
+        Residue::T => {
+            // IUPAC (2S,3R)-Threonine: OG1 at chi_1; CG2 at chi_1 - 122.6 deg
+            let og1 = place(n, ca, cb, 1.433, 109.6, chis[0]);
+            let cg2 = place(n, ca, cb, 1.521, 110.5, chis[0] - TETRA_BRANCH_RAD);
+            if accept_sidechain_group(mode, &[og1, cg2]) {
+                let og1_i = out.push_atom(side_atom(og1, " OG1", "OG1", AtomElement::Oxygen, col));
+                let cg2_i = out.push_atom(side_atom(cg2, " CG2", "CG2", AtomElement::Carbon, col));
+                out.push_bond(cb_idx, og1_i, false);
+                out.push_bond(cb_idx, cg2_i, false);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn append_branched_aliphatic_sidechain(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    let &SidechainBranchParent {
+        res,
+        col,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+        mode,
+        ..
+    } = parent;
+    let k = mode.modeled_prefix_len();
+    match res {
+        Residue::I => {
+            // IUPAC (2S,3S)-Isoleucine: CG1 at chi_1; CG2 at chi_1 - 122.6 deg; CD1 at chi_2
+            let cg1 = place(n, ca, cb, 1.530, 110.4, chis[0]);
+            let cg2 = place(n, ca, cb, 1.521, 110.5, chis[0] - TETRA_BRANCH_RAD);
+            if !accept_sidechain_group(mode, &[cg1, cg2]) {
+                return;
+            }
+            let cg1_i = out.push_atom(side_atom(cg1, " CG1", "CG1", AtomElement::Carbon, col));
+            let cg2_i = out.push_atom(side_atom(cg2, " CG2", "CG2", AtomElement::Carbon, col));
+            out.push_bond(cb_idx, cg1_i, false);
+            out.push_bond(cb_idx, cg2_i, false);
+            if k >= 2 {
+                let cd1 = place(ca, cb, cg1, 1.516, 113.9, chis[1]);
+                if accept_sidechain_group(mode, &[cd1]) {
+                    let cd1_i =
+                        out.push_atom(side_atom(cd1, " CD1", "CD1", AtomElement::Carbon, col));
+                    out.push_bond(cg1_i, cd1_i, false);
+                }
+            }
+        }
+        Residue::L => {
+            // IUPAC (2S)-Leucine: CD1 (pro-R) at chi_2; CD2 (pro-S) at chi_2 + 122.6 deg
+            let cg = place(n, ca, cb, 1.530, 114.1, chis[0]);
+            if !accept_sidechain_group(mode, &[cg]) {
+                return;
+            }
+            let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
+            out.push_bond(cb_idx, cg_i, false);
+            if k >= 2 {
+                let cd1 = place(ca, cb, cg, 1.521, 110.7, chis[1]);
+                let cd2 = place(ca, cb, cg, 1.521, 110.7, chis[1] + TETRA_BRANCH_RAD);
+                if accept_sidechain_group(mode, &[cd1, cd2]) {
+                    let cd1_i =
+                        out.push_atom(side_atom(cd1, " CD1", "CD1", AtomElement::Carbon, col));
+                    let cd2_i =
+                        out.push_atom(side_atom(cd2, " CD2", "CD2", AtomElement::Carbon, col));
+                    out.push_bond(cg_i, cd1_i, false);
+                    out.push_bond(cg_i, cd2_i, false);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn append_proline_ring(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    let &SidechainBranchParent {
+        col,
+        n_idx,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+        mode,
+        ..
+    } = parent;
     let mut cg = place(n, ca, cb, 1.492, 104.5, chis[0]);
+    if mode.is_strict() {
+        if !is_finite_vec3(cg) {
+            return;
+        }
+        let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
+        out.push_bond(cb_idx, cg_i, false);
+        if mode.modeled_prefix_len() >= 2 {
+            let cd = place(ca, cb, cg, 1.503, 106.1, chis[1]);
+            if is_finite_vec3(cd) && (1.35..=1.62).contains(&dist(cd, n)) {
+                let cd_i = out.push_atom(side_atom(cd, " CD ", "CD", AtomElement::Carbon, col));
+                out.push_bond(cg_i, cd_i, false);
+                out.push_bond(cd_i, n_idx, false);
+            }
+        }
+        return;
+    }
+
     let mut cd = place(ca, cb, cg, 1.503, 106.1, chis[1]);
     let cd_n_dist = dist(cd, n);
     if !(1.35..=1.62).contains(&cd_n_dist) {
@@ -987,51 +1198,86 @@ fn append_carboxyl_or_amide_sidechain(out: &mut ResidueAllAtoms, parent: &Sidech
         ca,
         cb,
         chis,
+        mode,
+        ..
     } = parent;
+    let k = mode.modeled_prefix_len();
     match res {
         Residue::D | Residue::N => {
             let cg = place(n, ca, cb, 1.516, 112.6, chis[0]);
+            if !accept_sidechain_group(mode, &[cg]) {
+                return;
+            }
             let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
             out.push_bond(cb_idx, cg_i, false);
+            if k < 2 {
+                return;
+            }
             if res == Residue::D {
                 let od1 = place(ca, cb, cg, 1.250, 118.5, chis[1]);
                 let od2 = place(ca, cb, cg, 1.250, 118.5, chis[1] + PI);
-                let od1_i = out.push_atom(side_atom(od1, " OD1", "OD1", AtomElement::Oxygen, col));
-                let od2_i = out.push_atom(side_atom(od2, " OD2", "OD2", AtomElement::Oxygen, col));
-                out.push_bond(cg_i, od1_i, false);
-                out.push_bond(cg_i, od2_i, false);
+                if accept_sidechain_group(mode, &[od1, od2]) {
+                    let od1_i =
+                        out.push_atom(side_atom(od1, " OD1", "OD1", AtomElement::Oxygen, col));
+                    let od2_i =
+                        out.push_atom(side_atom(od2, " OD2", "OD2", AtomElement::Oxygen, col));
+                    out.push_bond(cg_i, od1_i, false);
+                    out.push_bond(cg_i, od2_i, false);
+                }
             } else {
                 let od1 = place(ca, cb, cg, 1.231, 120.8, chis[1]);
                 let nd2 = place(ca, cb, cg, 1.328, 116.5, chis[1] + PI);
-                let od1_i = out.push_atom(side_atom(od1, " OD1", "OD1", AtomElement::Oxygen, col));
-                let nd2_i =
-                    out.push_atom(side_atom(nd2, " ND2", "ND2", AtomElement::Nitrogen, col));
-                out.push_bond(cg_i, od1_i, false);
-                out.push_bond(cg_i, nd2_i, false);
+                if accept_sidechain_group(mode, &[od1, nd2]) {
+                    let od1_i =
+                        out.push_atom(side_atom(od1, " OD1", "OD1", AtomElement::Oxygen, col));
+                    let nd2_i =
+                        out.push_atom(side_atom(nd2, " ND2", "ND2", AtomElement::Nitrogen, col));
+                    out.push_bond(cg_i, od1_i, false);
+                    out.push_bond(cg_i, nd2_i, false);
+                }
             }
         }
         Residue::E | Residue::Q => {
             let cg = place(n, ca, cb, 1.520, 114.1, chis[0]);
-            let cd = place(ca, cb, cg, 1.516, 112.6, chis[1]);
+            if !accept_sidechain_group(mode, &[cg]) {
+                return;
+            }
             let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
-            let cd_i = out.push_atom(side_atom(cd, " CD ", "CD", AtomElement::Carbon, col));
             out.push_bond(cb_idx, cg_i, false);
+            if k < 2 {
+                return;
+            }
+            let cd = place(ca, cb, cg, 1.516, 112.6, chis[1]);
+            if !accept_sidechain_group(mode, &[cd]) {
+                return;
+            }
+            let cd_i = out.push_atom(side_atom(cd, " CD ", "CD", AtomElement::Carbon, col));
             out.push_bond(cg_i, cd_i, false);
+            if k < 3 {
+                return;
+            }
             if res == Residue::E {
                 let oe1 = place(cb, cg, cd, 1.250, 118.5, chis[2]);
                 let oe2 = place(cb, cg, cd, 1.250, 118.5, chis[2] + PI);
-                let oe1_i = out.push_atom(side_atom(oe1, " OE1", "OE1", AtomElement::Oxygen, col));
-                let oe2_i = out.push_atom(side_atom(oe2, " OE2", "OE2", AtomElement::Oxygen, col));
-                out.push_bond(cd_i, oe1_i, false);
-                out.push_bond(cd_i, oe2_i, false);
+                if accept_sidechain_group(mode, &[oe1, oe2]) {
+                    let oe1_i =
+                        out.push_atom(side_atom(oe1, " OE1", "OE1", AtomElement::Oxygen, col));
+                    let oe2_i =
+                        out.push_atom(side_atom(oe2, " OE2", "OE2", AtomElement::Oxygen, col));
+                    out.push_bond(cd_i, oe1_i, false);
+                    out.push_bond(cd_i, oe2_i, false);
+                }
             } else {
                 let oe1 = place(cb, cg, cd, 1.231, 120.8, chis[2]);
                 let ne2 = place(cb, cg, cd, 1.328, 116.5, chis[2] + PI);
-                let oe1_i = out.push_atom(side_atom(oe1, " OE1", "OE1", AtomElement::Oxygen, col));
-                let ne2_i =
-                    out.push_atom(side_atom(ne2, " NE2", "NE2", AtomElement::Nitrogen, col));
-                out.push_bond(cd_i, oe1_i, false);
-                out.push_bond(cd_i, ne2_i, false);
+                if accept_sidechain_group(mode, &[oe1, ne2]) {
+                    let oe1_i =
+                        out.push_atom(side_atom(oe1, " OE1", "OE1", AtomElement::Oxygen, col));
+                    let ne2_i =
+                        out.push_atom(side_atom(ne2, " NE2", "NE2", AtomElement::Nitrogen, col));
+                    out.push_bond(cd_i, oe1_i, false);
+                    out.push_bond(cd_i, ne2_i, false);
+                }
             }
         }
         _ => {}
@@ -1042,66 +1288,159 @@ fn append_linear_basic_or_thioether_sidechain(
     out: &mut ResidueAllAtoms,
     parent: &SidechainBranchParent,
 ) {
-    let &SidechainBranchParent {
-        res,
-        col,
-        cb_idx,
-        n,
-        ca,
-        cb,
-        chis,
-    } = parent;
-    match res {
-        Residue::M => {
-            let cg = place(n, ca, cb, 1.520, 114.1, chis[0]);
-            let sd = place(ca, cb, cg, 1.807, 112.7, chis[1]);
-            let ce = place(cb, cg, sd, 1.791, 100.9, chis[2]);
-            let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
-            let sd_i = out.push_atom(side_atom(sd, " SD ", "SD", AtomElement::Sulfur, col));
-            let ce_i = out.push_atom(side_atom(ce, " CE ", "CE", AtomElement::Carbon, col));
-            out.push_bond(cb_idx, cg_i, false);
-            out.push_bond(cg_i, sd_i, false);
-            out.push_bond(sd_i, ce_i, false);
-        }
-        Residue::K => {
-            let cg = place(n, ca, cb, 1.520, 114.1, chis[0]);
-            let cd = place(ca, cb, cg, 1.520, 111.6, chis[1]);
-            let ce = place(cb, cg, cd, 1.520, 111.6, chis[2]);
-            let nz = place(cg, cd, ce, 1.489, 111.9, chis[3]);
-            let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
-            let cd_i = out.push_atom(side_atom(cd, " CD ", "CD", AtomElement::Carbon, col));
-            let ce_i = out.push_atom(side_atom(ce, " CE ", "CE", AtomElement::Carbon, col));
-            let nz_i = out.push_atom(side_atom(nz, " NZ ", "NZ", AtomElement::Nitrogen, col));
-            out.push_bond(cb_idx, cg_i, false);
-            out.push_bond(cg_i, cd_i, false);
-            out.push_bond(cd_i, ce_i, false);
-            out.push_bond(ce_i, nz_i, false);
-        }
-        Residue::R => {
-            let cg = place(n, ca, cb, 1.520, 114.1, chis[0]);
-            let cd = place(ca, cb, cg, 1.520, 111.6, chis[1]);
-            let ne = place(cb, cg, cd, 1.461, 112.0, chis[2]);
-            let cz = place(cg, cd, ne, 1.329, 124.2, chis[3]);
-            let nh1 = place(cd, ne, cz, 1.326, 120.0, 0.0);
-            let nh2 = place(cd, ne, cz, 1.326, 120.0, PI);
-            let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
-            let cd_i = out.push_atom(side_atom(cd, " CD ", "CD", AtomElement::Carbon, col));
-            let ne_i = out.push_atom(side_atom(ne, " NE ", "NE", AtomElement::Nitrogen, col));
-            let cz_i = out.push_atom(side_atom(cz, " CZ ", "CZ", AtomElement::Carbon, col));
-            let nh1_i = out.push_atom(side_atom(nh1, " NH1", "NH1", AtomElement::Nitrogen, col));
-            let nh2_i = out.push_atom(side_atom(nh2, " NH2", "NH2", AtomElement::Nitrogen, col));
-            out.push_bond(cb_idx, cg_i, false);
-            out.push_bond(cg_i, cd_i, false);
-            out.push_bond(cd_i, ne_i, false);
-            out.push_bond(ne_i, cz_i, false);
-            out.push_bond(cz_i, nh1_i, false);
-            out.push_bond(cz_i, nh2_i, false);
-        }
+    match parent.res {
+        Residue::M => append_methionine_sidechain(out, parent),
+        Residue::K => append_lysine_sidechain(out, parent),
+        Residue::R => append_arginine_sidechain(out, parent),
         _ => {}
     }
 }
 
+fn append_methionine_sidechain(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    let &SidechainBranchParent {
+        col,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+        mode,
+        ..
+    } = parent;
+    let k = mode.modeled_prefix_len();
+    let cg = place(n, ca, cb, 1.520, 114.1, chis[0]);
+    if !accept_sidechain_group(mode, &[cg]) {
+        return;
+    }
+    let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
+    out.push_bond(cb_idx, cg_i, false);
+    if k < 2 {
+        return;
+    }
+    let sd = place(ca, cb, cg, 1.807, 112.7, chis[1]);
+    if !accept_sidechain_group(mode, &[sd]) {
+        return;
+    }
+    let sd_i = out.push_atom(side_atom(sd, " SD ", "SD", AtomElement::Sulfur, col));
+    out.push_bond(cg_i, sd_i, false);
+    if k < 3 {
+        return;
+    }
+    let ce = place(cb, cg, sd, 1.791, 100.9, chis[2]);
+    if accept_sidechain_group(mode, &[ce]) {
+        let ce_i = out.push_atom(side_atom(ce, " CE ", "CE", AtomElement::Carbon, col));
+        out.push_bond(sd_i, ce_i, false);
+    }
+}
+
+fn append_lysine_sidechain(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    let &SidechainBranchParent {
+        col,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+        mode,
+        ..
+    } = parent;
+    let k = mode.modeled_prefix_len();
+    let cg = place(n, ca, cb, 1.520, 114.1, chis[0]);
+    if !accept_sidechain_group(mode, &[cg]) {
+        return;
+    }
+    let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
+    out.push_bond(cb_idx, cg_i, false);
+    if k < 2 {
+        return;
+    }
+    let cd = place(ca, cb, cg, 1.520, 111.6, chis[1]);
+    if !accept_sidechain_group(mode, &[cd]) {
+        return;
+    }
+    let cd_i = out.push_atom(side_atom(cd, " CD ", "CD", AtomElement::Carbon, col));
+    out.push_bond(cg_i, cd_i, false);
+    if k < 3 {
+        return;
+    }
+    let ce = place(cb, cg, cd, 1.520, 111.6, chis[2]);
+    if !accept_sidechain_group(mode, &[ce]) {
+        return;
+    }
+    let ce_i = out.push_atom(side_atom(ce, " CE ", "CE", AtomElement::Carbon, col));
+    out.push_bond(cd_i, ce_i, false);
+    if k < 4 {
+        return;
+    }
+    let nz = place(cg, cd, ce, 1.489, 111.9, chis[3]);
+    if accept_sidechain_group(mode, &[nz]) {
+        let nz_i = out.push_atom(side_atom(nz, " NZ ", "NZ", AtomElement::Nitrogen, col));
+        out.push_bond(ce_i, nz_i, false);
+    }
+}
+
+fn append_arginine_sidechain(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    let &SidechainBranchParent {
+        col,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+        mode,
+        ..
+    } = parent;
+    let k = mode.modeled_prefix_len();
+    let cg = place(n, ca, cb, 1.520, 114.1, chis[0]);
+    if !accept_sidechain_group(mode, &[cg]) {
+        return;
+    }
+    let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
+    out.push_bond(cb_idx, cg_i, false);
+    if k < 2 {
+        return;
+    }
+    let cd = place(ca, cb, cg, 1.520, 111.6, chis[1]);
+    if !accept_sidechain_group(mode, &[cd]) {
+        return;
+    }
+    let cd_i = out.push_atom(side_atom(cd, " CD ", "CD", AtomElement::Carbon, col));
+    out.push_bond(cg_i, cd_i, false);
+    if k < 3 {
+        return;
+    }
+    let ne = place(cb, cg, cd, 1.461, 112.0, chis[2]);
+    if !accept_sidechain_group(mode, &[ne]) {
+        return;
+    }
+    let ne_i = out.push_atom(side_atom(ne, " NE ", "NE", AtomElement::Nitrogen, col));
+    out.push_bond(cd_i, ne_i, false);
+    if k < 4 {
+        return;
+    }
+    let cz = place(cg, cd, ne, 1.329, 124.2, chis[3]);
+    let nh1 = place(cd, ne, cz, 1.326, 120.0, 0.0);
+    let nh2 = place(cd, ne, cz, 1.326, 120.0, PI);
+    if accept_sidechain_group(mode, &[cz, nh1, nh2]) {
+        let cz_i = out.push_atom(side_atom(cz, " CZ ", "CZ", AtomElement::Carbon, col));
+        let nh1_i = out.push_atom(side_atom(nh1, " NH1", "NH1", AtomElement::Nitrogen, col));
+        let nh2_i = out.push_atom(side_atom(nh2, " NH2", "NH2", AtomElement::Nitrogen, col));
+        out.push_bond(ne_i, cz_i, false);
+        out.push_bond(cz_i, nh1_i, false);
+        out.push_bond(cz_i, nh2_i, false);
+    }
+}
+
 fn append_aromatic_ring_sidechain(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    match parent.res {
+        Residue::F | Residue::Y => append_phe_or_tyr_ring(out, parent),
+        Residue::H => append_his_ring(out, parent),
+        Residue::W => append_trp_indole_ring(out, parent),
+        _ => {}
+    }
+}
+
+fn append_phe_or_tyr_ring(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
     let &SidechainBranchParent {
         res,
         col,
@@ -1110,89 +1449,143 @@ fn append_aromatic_ring_sidechain(out: &mut ResidueAllAtoms, parent: &SidechainB
         ca,
         cb,
         chis,
+        mode,
+        ..
     } = parent;
-    match res {
-        Residue::F | Residue::Y => {
-            let cg = place(n, ca, cb, 1.507, 113.8, chis[0]);
-            let cd1 = place(ca, cb, cg, 1.390, 120.0, chis[1]);
-            let cd2 = place(ca, cb, cg, 1.390, 120.0, chis[1] + PI);
-            let ce1 = place(cb, cg, cd1, 1.390, 120.0, PI);
-            let ce2 = place(cb, cg, cd2, 1.390, 120.0, PI);
-            let cz = place(cg, cd1, ce1, 1.390, 120.0, 0.0);
-            let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
-            let cd1_i = out.push_atom(side_atom(cd1, " CD1", "CD1", AtomElement::Carbon, col));
-            let cd2_i = out.push_atom(side_atom(cd2, " CD2", "CD2", AtomElement::Carbon, col));
-            let ce1_i = out.push_atom(side_atom(ce1, " CE1", "CE1", AtomElement::Carbon, col));
-            let ce2_i = out.push_atom(side_atom(ce2, " CE2", "CE2", AtomElement::Carbon, col));
-            let cz_i = out.push_atom(side_atom(cz, " CZ ", "CZ", AtomElement::Carbon, col));
-            out.push_bond(cb_idx, cg_i, false);
-            out.push_bond(cg_i, cd1_i, false);
-            out.push_bond(cg_i, cd2_i, false);
-            out.push_bond(cd1_i, ce1_i, false);
-            out.push_bond(cd2_i, ce2_i, false);
-            out.push_bond(ce1_i, cz_i, false);
-            out.push_bond(ce2_i, cz_i, false);
-            if res == Residue::Y {
-                let oh = place(cd1, ce1, cz, 1.376, 120.0, PI);
-                let oh_i = out.push_atom(side_atom(oh, " OH ", "OH", AtomElement::Oxygen, col));
-                out.push_bond(cz_i, oh_i, false);
-            }
-        }
-        Residue::H => {
-            let HisRingAtoms {
-                cg,
-                nd1,
-                cd2,
-                ce1,
-                ne2,
-            } = place_his_ring_atoms(n, ca, cb, chis[0], chis[1]);
-            let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
-            let nd1_i = out.push_atom(side_atom(nd1, " ND1", "ND1", AtomElement::Nitrogen, col));
-            let cd2_i = out.push_atom(side_atom(cd2, " CD2", "CD2", AtomElement::Carbon, col));
-            let ce1_i = out.push_atom(side_atom(ce1, " CE1", "CE1", AtomElement::Carbon, col));
-            let ne2_i = out.push_atom(side_atom(ne2, " NE2", "NE2", AtomElement::Nitrogen, col));
-            out.push_bond(cb_idx, cg_i, false);
-            out.push_bond(cg_i, nd1_i, false);
-            out.push_bond(cg_i, cd2_i, false);
-            out.push_bond(nd1_i, ce1_i, false);
-            out.push_bond(cd2_i, ne2_i, false);
-            out.push_bond(ce1_i, ne2_i, false);
-        }
-        Residue::W => {
-            // Engh & Huber (1991) Acta Cryst. A47:392-400 Table 2 & 3 Trp indole geometry:
-            // closes NE1-CE2 to 1.372 A (canonical 1.370 A) and CZ3-CH2 to 1.403 A (canonical 1.400 A).
-            let cg = place(n, ca, cb, 1.498, 113.8, chis[0]);
-            let cd1 = place(ca, cb, cg, 1.365, 126.9, chis[1]);
-            let cd2 = place(ca, cb, cg, 1.433, 126.8, chis[1] + PI);
-            let ne1 = place(cb, cg, cd1, 1.374, 110.2, PI);
-            let ce2 = place(cb, cg, cd2, 1.409, 107.2, PI);
-            let ce3 = place(cb, cg, cd2, 1.398, 134.0, 0.0);
-            let cz2 = place(cg, cd2, ce2, 1.394, 122.4, PI);
-            let cz3 = place(cg, cd2, ce3, 1.382, 118.8, PI);
-            let ch2 = place(cd2, ce2, cz2, 1.368, 117.5, 0.0);
-            let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
-            let cd1_i = out.push_atom(side_atom(cd1, " CD1", "CD1", AtomElement::Carbon, col));
-            let cd2_i = out.push_atom(side_atom(cd2, " CD2", "CD2", AtomElement::Carbon, col));
-            let ne1_i = out.push_atom(side_atom(ne1, " NE1", "NE1", AtomElement::Nitrogen, col));
-            let ce2_i = out.push_atom(side_atom(ce2, " CE2", "CE2", AtomElement::Carbon, col));
-            let ce3_i = out.push_atom(side_atom(ce3, " CE3", "CE3", AtomElement::Carbon, col));
-            let cz2_i = out.push_atom(side_atom(cz2, " CZ2", "CZ2", AtomElement::Carbon, col));
-            let cz3_i = out.push_atom(side_atom(cz3, " CZ3", "CZ3", AtomElement::Carbon, col));
-            let ch2_i = out.push_atom(side_atom(ch2, " CH2", "CH2", AtomElement::Carbon, col));
-            out.push_bond(cb_idx, cg_i, false);
-            out.push_bond(cg_i, cd1_i, false);
-            out.push_bond(cg_i, cd2_i, false);
-            out.push_bond(cd1_i, ne1_i, false);
-            out.push_bond(ne1_i, ce2_i, false);
-            out.push_bond(cd2_i, ce2_i, false);
-            out.push_bond(cd2_i, ce3_i, false);
-            out.push_bond(ce2_i, cz2_i, false);
-            out.push_bond(ce3_i, cz3_i, false);
-            out.push_bond(cz2_i, ch2_i, false);
-            out.push_bond(cz3_i, ch2_i, false);
-        }
-        _ => {}
+    let k = mode.modeled_prefix_len();
+    let cg = place(n, ca, cb, 1.507, 113.8, chis[0]);
+    if !accept_sidechain_group(mode, &[cg]) {
+        return;
     }
+    let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
+    out.push_bond(cb_idx, cg_i, false);
+    if k < 2 {
+        return;
+    }
+    let cd1 = place(ca, cb, cg, 1.390, 120.0, chis[1]);
+    let cd2 = place(ca, cb, cg, 1.390, 120.0, chis[1] + PI);
+    let ce1 = place(cb, cg, cd1, 1.390, 120.0, PI);
+    let ce2 = place(cb, cg, cd2, 1.390, 120.0, PI);
+    let cz = place(cg, cd1, ce1, 1.390, 120.0, 0.0);
+    let oh_opt = (res == Residue::Y).then(|| place(cd1, ce1, cz, 1.376, 120.0, PI));
+    if !accept_sidechain_group(mode, &[cd1, cd2, ce1, ce2, cz])
+        || oh_opt.is_some_and(|oh| !accept_sidechain_group(mode, &[oh]))
+    {
+        return;
+    }
+    let cd1_i = out.push_atom(side_atom(cd1, " CD1", "CD1", AtomElement::Carbon, col));
+    let cd2_i = out.push_atom(side_atom(cd2, " CD2", "CD2", AtomElement::Carbon, col));
+    let ce1_i = out.push_atom(side_atom(ce1, " CE1", "CE1", AtomElement::Carbon, col));
+    let ce2_i = out.push_atom(side_atom(ce2, " CE2", "CE2", AtomElement::Carbon, col));
+    let cz_i = out.push_atom(side_atom(cz, " CZ ", "CZ", AtomElement::Carbon, col));
+    out.push_bond(cg_i, cd1_i, false);
+    out.push_bond(cg_i, cd2_i, false);
+    out.push_bond(cd1_i, ce1_i, false);
+    out.push_bond(cd2_i, ce2_i, false);
+    out.push_bond(ce1_i, cz_i, false);
+    out.push_bond(ce2_i, cz_i, false);
+    if let Some(oh) = oh_opt {
+        let oh_i = out.push_atom(side_atom(oh, " OH ", "OH", AtomElement::Oxygen, col));
+        out.push_bond(cz_i, oh_i, false);
+    }
+}
+
+fn append_his_ring(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    let &SidechainBranchParent {
+        col,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+        mode,
+        ..
+    } = parent;
+    if mode.modeled_prefix_len() < 2 {
+        let cg = place(n, ca, cb, HIS_CB_CG_LEN_A, HIS_CA_CB_CG_ANGLE_DEG, chis[0]);
+        if accept_sidechain_group(mode, &[cg]) {
+            let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
+            out.push_bond(cb_idx, cg_i, false);
+        }
+        return;
+    }
+    let HisRingAtoms {
+        cg,
+        nd1,
+        cd2,
+        ce1,
+        ne2,
+    } = place_his_ring_atoms(n, ca, cb, chis[0], chis[1]);
+    if !accept_sidechain_group(mode, &[cg]) {
+        return;
+    }
+    let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
+    out.push_bond(cb_idx, cg_i, false);
+    if !accept_sidechain_group(mode, &[nd1, cd2, ce1, ne2]) {
+        return;
+    }
+    let nd1_i = out.push_atom(side_atom(nd1, " ND1", "ND1", AtomElement::Nitrogen, col));
+    let cd2_i = out.push_atom(side_atom(cd2, " CD2", "CD2", AtomElement::Carbon, col));
+    let ce1_i = out.push_atom(side_atom(ce1, " CE1", "CE1", AtomElement::Carbon, col));
+    let ne2_i = out.push_atom(side_atom(ne2, " NE2", "NE2", AtomElement::Nitrogen, col));
+    out.push_bond(cg_i, nd1_i, false);
+    out.push_bond(cg_i, cd2_i, false);
+    out.push_bond(nd1_i, ce1_i, false);
+    out.push_bond(cd2_i, ne2_i, false);
+    out.push_bond(ce1_i, ne2_i, false);
+}
+
+fn append_trp_indole_ring(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    let &SidechainBranchParent {
+        col,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+        mode,
+        ..
+    } = parent;
+    // Engh & Huber (1991) Acta Cryst. A47:392-400 Table 2 & 3 Trp indole geometry:
+    // closes NE1-CE2 to 1.372 A (canonical 1.370 A) and CZ3-CH2 to 1.403 A (canonical 1.400 A).
+    let cg = place(n, ca, cb, 1.498, 113.8, chis[0]);
+    if !accept_sidechain_group(mode, &[cg]) {
+        return;
+    }
+    let cg_i = out.push_atom(side_atom(cg, " CG ", "CG", AtomElement::Carbon, col));
+    out.push_bond(cb_idx, cg_i, false);
+    if mode.modeled_prefix_len() < 2 {
+        return;
+    }
+    let cd1 = place(ca, cb, cg, 1.365, 126.9, chis[1]);
+    let cd2 = place(ca, cb, cg, 1.433, 126.8, chis[1] + PI);
+    let ne1 = place(cb, cg, cd1, 1.374, 110.2, PI);
+    let ce2 = place(cb, cg, cd2, 1.409, 107.2, PI);
+    let ce3 = place(cb, cg, cd2, 1.398, 134.0, 0.0);
+    let cz2 = place(cg, cd2, ce2, 1.394, 122.4, PI);
+    let cz3 = place(cg, cd2, ce3, 1.382, 118.8, PI);
+    let ch2 = place(cd2, ce2, cz2, 1.368, 117.5, 0.0);
+    if !accept_sidechain_group(mode, &[cd1, cd2, ne1, ce2, ce3, cz2, cz3, ch2]) {
+        return;
+    }
+    let cd1_i = out.push_atom(side_atom(cd1, " CD1", "CD1", AtomElement::Carbon, col));
+    let cd2_i = out.push_atom(side_atom(cd2, " CD2", "CD2", AtomElement::Carbon, col));
+    let ne1_i = out.push_atom(side_atom(ne1, " NE1", "NE1", AtomElement::Nitrogen, col));
+    let ce2_i = out.push_atom(side_atom(ce2, " CE2", "CE2", AtomElement::Carbon, col));
+    let ce3_i = out.push_atom(side_atom(ce3, " CE3", "CE3", AtomElement::Carbon, col));
+    let cz2_i = out.push_atom(side_atom(cz2, " CZ2", "CZ2", AtomElement::Carbon, col));
+    let cz3_i = out.push_atom(side_atom(cz3, " CZ3", "CZ3", AtomElement::Carbon, col));
+    let ch2_i = out.push_atom(side_atom(ch2, " CH2", "CH2", AtomElement::Carbon, col));
+    out.push_bond(cg_i, cd1_i, false);
+    out.push_bond(cg_i, cd2_i, false);
+    out.push_bond(cd1_i, ne1_i, false);
+    out.push_bond(ne1_i, ce2_i, false);
+    out.push_bond(cd2_i, ce2_i, false);
+    out.push_bond(cd2_i, ce3_i, false);
+    out.push_bond(ce2_i, cz2_i, false);
+    out.push_bond(ce3_i, cz3_i, false);
+    out.push_bond(cz2_i, ch2_i, false);
+    out.push_bond(cz3_i, ch2_i, false);
 }
 
 /// Reconstructs all heavy atoms, covalent bonds, and $O(M)$ spatial-hash burial Ambient Occlusion
@@ -1866,6 +2259,470 @@ mod tests {
         assert!(
             (cg_nd1_ce1 - 109.3).abs() < 0.1,
             "His CG-ND1-CE1 angle must be 109.3 deg, got {cg_nd1_ce1:.2} deg"
+        );
+    }
+
+    fn atom_cif_names(res: &ResidueAllAtoms) -> Vec<&'static str> {
+        res.atom_slice().iter().map(|a| a.cif_name).collect()
+    }
+
+    fn single_res_frame_with_chis(
+        res: Residue,
+        bb: &BackboneResidueAtoms,
+        chis_rad: [f32; 4],
+    ) -> AnchoredTorsionFrame {
+        AnchoredTorsionFrame::from_cartesian(&[res], &[*bb], Some(&[chis_rad]))
+            .expect("single-residue torsion frame")
+    }
+
+    fn assert_strict_prefix_case(res: Residue, bb: &BackboneResidueAtoms, expected: &[&[&str]]) {
+        // Non-modal test angles (authentic +60 deg on chi1, -90, +120, -140; valid Pro Cg-exo).
+        let sample_chis = if res == Residue::P {
+            [-25.4 * DEG_TO_RAD, 34.4 * DEG_TO_RAD, 0.0, 0.0]
+        } else {
+            [
+                60.0 * DEG_TO_RAD,
+                -90.0 * DEG_TO_RAD,
+                120.0 * DEG_TO_RAD,
+                -140.0 * DEG_TO_RAD,
+            ]
+        };
+        for (k, &exp_names) in expected.iter().enumerate() {
+            let mut chis = [f32::NAN; 4];
+            chis[..k].copy_from_slice(&sample_chis[..k]);
+            let frame = single_res_frame_with_chis(res, bb, chis);
+            let built = reconstruct_modeled_residue_heavy_atoms(res, 0, bb, &frame, 1, 0);
+            assert_eq!(
+                atom_cif_names(&built),
+                exp_names,
+                "strict prefix mismatch for {res:?} at k={k}"
+            );
+            for atom in built.atom_slice() {
+                assert!(
+                    is_finite_vec3(atom.pos),
+                    "non-finite atom {} on {res:?} k={k}",
+                    atom.cif_name
+                );
+            }
+        }
+    }
+
+    const STRICT_PREFIX_MATRIX: &[(Residue, &[&[&str]])] = &[
+        (Residue::G, &[&["N", "CA", "C", "O"]]),
+        (Residue::A, &[&["N", "CA", "C", "O", "CB"]]),
+        (
+            Residue::S,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "OG"],
+            ],
+        ),
+        (
+            Residue::C,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "SG"],
+            ],
+        ),
+        (
+            Residue::U,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "SE"],
+            ],
+        ),
+        (
+            Residue::V,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG1", "CG2"],
+            ],
+        ),
+        (
+            Residue::T,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "OG1", "CG2"],
+            ],
+        ),
+        (
+            Residue::I,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG1", "CG2"],
+                &["N", "CA", "C", "O", "CB", "CG1", "CG2", "CD1"],
+            ],
+        ),
+        (
+            Residue::L,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &["N", "CA", "C", "O", "CB", "CG", "CD1", "CD2"],
+            ],
+        ),
+        (
+            Residue::P,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &["N", "CA", "C", "O", "CB", "CG", "CD"],
+            ],
+        ),
+        (
+            Residue::D,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &["N", "CA", "C", "O", "CB", "CG", "OD1", "OD2"],
+            ],
+        ),
+        (
+            Residue::N,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &["N", "CA", "C", "O", "CB", "CG", "OD1", "ND2"],
+            ],
+        ),
+        (
+            Residue::F,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &[
+                    "N", "CA", "C", "O", "CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ",
+                ],
+            ],
+        ),
+        (
+            Residue::Y,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &[
+                    "N", "CA", "C", "O", "CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ", "OH",
+                ],
+            ],
+        ),
+        (
+            Residue::H,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &["N", "CA", "C", "O", "CB", "CG", "ND1", "CD2", "CE1", "NE2"],
+            ],
+        ),
+        (
+            Residue::W,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &[
+                    "N", "CA", "C", "O", "CB", "CG", "CD1", "CD2", "NE1", "CE2", "CE3", "CZ2",
+                    "CZ3", "CH2",
+                ],
+            ],
+        ),
+        (
+            Residue::E,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &["N", "CA", "C", "O", "CB", "CG", "CD"],
+                &["N", "CA", "C", "O", "CB", "CG", "CD", "OE1", "OE2"],
+            ],
+        ),
+        (
+            Residue::Q,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &["N", "CA", "C", "O", "CB", "CG", "CD"],
+                &["N", "CA", "C", "O", "CB", "CG", "CD", "OE1", "NE2"],
+            ],
+        ),
+        (
+            Residue::M,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &["N", "CA", "C", "O", "CB", "CG", "SD"],
+                &["N", "CA", "C", "O", "CB", "CG", "SD", "CE"],
+            ],
+        ),
+        (
+            Residue::K,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &["N", "CA", "C", "O", "CB", "CG", "CD"],
+                &["N", "CA", "C", "O", "CB", "CG", "CD", "CE"],
+                &["N", "CA", "C", "O", "CB", "CG", "CD", "CE", "NZ"],
+            ],
+        ),
+        (
+            Residue::R,
+            &[
+                &["N", "CA", "C", "O", "CB"],
+                &["N", "CA", "C", "O", "CB", "CG"],
+                &["N", "CA", "C", "O", "CB", "CG", "CD"],
+                &["N", "CA", "C", "O", "CB", "CG", "CD", "NE"],
+                &[
+                    "N", "CA", "C", "O", "CB", "CG", "CD", "NE", "CZ", "NH1", "NH2",
+                ],
+            ],
+        ),
+    ];
+
+    #[test]
+    fn test_reconstruct_modeled_prefix_all_canonical_and_sec_residue_classes() {
+        let seq: Vec<Residue> = STRICT_PREFIX_MATRIX.iter().map(|&(r, _)| r).collect();
+        let angles = vec![(-62.0 * DEG_TO_RAD, 145.0 * DEG_TO_RAD, PI); seq.len()];
+        let bb_list = synthesize_ideal_backbone(&seq, &angles);
+
+        for (idx, &(res, expected)) in STRICT_PREFIX_MATRIX.iter().enumerate() {
+            assert_strict_prefix_case(res, &bb_list[idx], expected);
+        }
+
+        // Verify SEC SE carries AtomElement::Selenium ("SE").
+        let sec_idx = seq.iter().position(|&r| r == Residue::U).expect("SEC idx");
+        let sec_frame = single_res_frame_with_chis(
+            Residue::U,
+            &bb_list[sec_idx],
+            [60.0 * DEG_TO_RAD, 0.0, 0.0, 0.0],
+        );
+        let sec_built = reconstruct_modeled_residue_heavy_atoms(
+            Residue::U,
+            0,
+            &bb_list[sec_idx],
+            &sec_frame,
+            1,
+            0,
+        );
+        let se_atom = sec_built
+            .atom_slice()
+            .iter()
+            .find(|a| a.cif_name == "SE")
+            .expect("SEC SE atom");
+        assert_eq!(se_atom.element, AtomElement::Selenium);
+        assert_eq!(se_atom.element.symbol(), "SE");
+    }
+
+    #[test]
+    fn test_reconstruct_modeled_prefix_proline_guard_and_chi_holes() {
+        let pro_bb = synthesize_ideal_backbone(
+            &[Residue::P],
+            &[(-62.0 * DEG_TO_RAD, 145.0 * DEG_TO_RAD, PI)],
+        );
+        for (chi1_deg, chi2_deg) in [(60.0_f32, 60.0_f32), (180.0_f32, 180.0_f32)] {
+            let bad_pro_frame = single_res_frame_with_chis(
+                Residue::P,
+                &pro_bb[0],
+                [chi1_deg * DEG_TO_RAD, chi2_deg * DEG_TO_RAD, 0.0, 0.0],
+            );
+            let strict_pro = reconstruct_modeled_residue_heavy_atoms(
+                Residue::P,
+                0,
+                &pro_bb[0],
+                &bad_pro_frame,
+                1,
+                0,
+            );
+            assert_eq!(
+                atom_cif_names(&strict_pro),
+                ["N", "CA", "C", "O", "CB", "CG"],
+                "non-closing Pro ({chi1_deg}, {chi2_deg}) must omit CD and avoid Dunbrack snap"
+            );
+            let measured_chi1 = crate::nerf::dihedral_angle(
+                pro_bb[0].n,
+                pro_bb[0].ca,
+                find_atom_pos(&strict_pro, "CB"),
+                find_atom_pos(&strict_pro, "CG"),
+            )
+            .to_degrees();
+            let mut delta = (measured_chi1 - chi1_deg).abs();
+            if delta > 180.0 {
+                delta = (delta - 360.0).abs();
+            }
+            assert!(
+                delta < 0.2,
+                "strict Pro CG must preserve authentic chi1={chi1_deg} deg (got {measured_chi1:.2} deg)"
+            );
+        }
+
+        let kr_bb = synthesize_ideal_backbone(
+            &[Residue::K, Residue::R],
+            &[(-60.0 * DEG_TO_RAD, -45.0 * DEG_TO_RAD, PI); 2],
+        );
+        let hole_frame = AnchoredTorsionFrame::from_cartesian(
+            &[Residue::K, Residue::R],
+            &kr_bb,
+            Some(&[
+                [
+                    60.0 * DEG_TO_RAD,
+                    f32::NAN,
+                    120.0 * DEG_TO_RAD,
+                    -140.0 * DEG_TO_RAD,
+                ],
+                [
+                    60.0 * DEG_TO_RAD,
+                    -90.0 * DEG_TO_RAD,
+                    f32::NAN,
+                    -140.0 * DEG_TO_RAD,
+                ],
+            ]),
+        )
+        .expect("hole frame");
+        let k_hole =
+            reconstruct_modeled_residue_heavy_atoms(Residue::K, 0, &kr_bb[0], &hole_frame, 2, 0);
+        assert_eq!(atom_cif_names(&k_hole), ["N", "CA", "C", "O", "CB", "CG"]);
+        let r_hole =
+            reconstruct_modeled_residue_heavy_atoms(Residue::R, 1, &kr_bb[1], &hole_frame, 2, 1);
+        assert_eq!(
+            atom_cif_names(&r_hole),
+            ["N", "CA", "C", "O", "CB", "CG", "CD"]
+        );
+    }
+
+    #[test]
+    fn test_reconstruct_modeled_prefix_ambiguous_codes_emit_backbone_and_cb_only() {
+        let ambig = [Residue::B, Residue::Z, Residue::J, Residue::O, Residue::X];
+        let ambig_bb =
+            synthesize_ideal_backbone(&ambig, &[(-60.0 * DEG_TO_RAD, -45.0 * DEG_TO_RAD, PI); 5]);
+        let ambig_chis = [[
+            60.0 * DEG_TO_RAD,
+            -90.0 * DEG_TO_RAD,
+            120.0 * DEG_TO_RAD,
+            -140.0 * DEG_TO_RAD,
+        ]; 5];
+        let ambig_frame =
+            AnchoredTorsionFrame::from_cartesian(&ambig, &ambig_bb, Some(&ambig_chis))
+                .expect("ambig frame");
+        for (idx, &res) in ambig.iter().enumerate() {
+            let built = reconstruct_modeled_residue_heavy_atoms(
+                res,
+                u16::try_from(idx).unwrap_or(0),
+                &ambig_bb[idx],
+                &ambig_frame,
+                ambig.len(),
+                idx,
+            );
+            assert_eq!(
+                atom_cif_names(&built),
+                ["N", "CA", "C", "O", "CB"],
+                "ambiguous {res:?} must emit strictly backbone+CB"
+            );
+        }
+    }
+
+    #[test]
+    fn test_reconstruct_modeled_prefix_corrupt_and_degenerate_frames_fail_closed() {
+        let kr_bb = synthesize_ideal_backbone(
+            &[Residue::K, Residue::U],
+            &[(-60.0 * DEG_TO_RAD, -45.0 * DEG_TO_RAD, PI); 2],
+        );
+        let full_frame = AnchoredTorsionFrame::from_cartesian(
+            &[Residue::K, Residue::U],
+            &kr_bb,
+            Some(&[
+                [
+                    60.0 * DEG_TO_RAD,
+                    -90.0 * DEG_TO_RAD,
+                    120.0 * DEG_TO_RAD,
+                    -140.0 * DEG_TO_RAD,
+                ],
+                [60.0 * DEG_TO_RAD, f32::NAN, f32::NAN, f32::NAN],
+            ]),
+        )
+        .expect("full frame");
+        let bb_cb = ["N", "CA", "C", "O", "CB"];
+
+        assert_eq!(
+            atom_cif_names(&reconstruct_modeled_residue_heavy_atoms(
+                Residue::K,
+                0,
+                &kr_bb[0],
+                &full_frame,
+                99,
+                0,
+            )),
+            bb_cb
+        );
+        assert_eq!(
+            atom_cif_names(&reconstruct_modeled_residue_heavy_atoms(
+                Residue::K,
+                0,
+                &kr_bb[0],
+                &full_frame,
+                2,
+                5,
+            )),
+            bb_cb
+        );
+
+        let mut empty_slab_frame = full_frame.clone();
+        empty_slab_frame.chi_slab.clear();
+        assert_eq!(
+            atom_cif_names(&reconstruct_modeled_residue_heavy_atoms(
+                Residue::K,
+                0,
+                &kr_bb[0],
+                &empty_slab_frame,
+                2,
+                0,
+            )),
+            bb_cb
+        );
+
+        let mut overflow_frame = full_frame.clone();
+        overflow_frame.chi_offsets[0] = u32::MAX;
+        assert_eq!(
+            atom_cif_names(&reconstruct_modeled_residue_heavy_atoms(
+                Residue::K,
+                0,
+                &kr_bb[0],
+                &overflow_frame,
+                2,
+                0,
+            )),
+            bb_cb
+        );
+
+        // Legacy .p3d v4 SEC with chi_mask == 0 must fail closed to backbone+CB without OOB.
+        let mut legacy_sec_frame = full_frame.clone();
+        legacy_sec_frame.torsions[1].packed_meta = legacy_sec_frame.torsions[1]
+            .packed_meta
+            .with_chi_mask(ChiMask(0));
+        assert_eq!(
+            atom_cif_names(&reconstruct_modeled_residue_heavy_atoms(
+                Residue::U,
+                1,
+                &kr_bb[1],
+                &legacy_sec_frame,
+                2,
+                1,
+            )),
+            bb_cb
+        );
+
+        let collinear = BackboneResidueAtoms {
+            n: [0.0, 0.0, 0.0],
+            ca: [1.458, 0.0, 0.0],
+            c: [2.0, 1.4, 0.0],
+            o: [2.0, 2.6, 0.0],
+            cb: [2.979, 0.0, 0.0],
+        };
+        assert_eq!(
+            atom_cif_names(&reconstruct_modeled_residue_heavy_atoms(
+                Residue::K,
+                0,
+                &collinear,
+                &full_frame,
+                2,
+                0,
+            )),
+            bb_cb
         );
     }
 }

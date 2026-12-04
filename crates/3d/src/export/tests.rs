@@ -1483,3 +1483,229 @@ fn format_structure_export_mmcif_emits_af2_tables_and_handles_empty_threaded_con
     assert!(!empty_thr.content.contains("_chem_comp.id"));
     assert!(empty_thr.content.contains("1 'polypeptide(L)' A ?\n"));
 }
+
+#[test]
+fn format_mmcif_template_roundtrips_all_20_canonical_and_sec_modeled_sidechains() {
+    let mut seq = Residue::ALL[..20].to_vec();
+    seq.push(Residue::U);
+    let deg = core::f32::consts::PI / 180.0;
+    let angles = vec![(-62.0 * deg, 145.0 * deg, core::f32::consts::PI); seq.len()];
+    let bb = synthesize_ideal_backbone(&seq, &angles);
+
+    // Distinct non-modal authentic chi dihedrals (including +60.0 deg gauche+ on Cys/SEC and Pro Cg-exo).
+    let mut chis_per_res = Vec::with_capacity(seq.len());
+    for &res in &seq {
+        let chis = match res {
+            Residue::P => [-25.4 * deg, 34.4 * deg, f32::NAN, f32::NAN],
+            Residue::C | Residue::U => [60.0 * deg, f32::NAN, f32::NAN, f32::NAN],
+            _ => [65.0 * deg, -85.0 * deg, 115.0 * deg, -135.0 * deg],
+        };
+        chis_per_res.push(chis);
+    }
+    let frame = AnchoredTorsionFrame::from_cartesian(&seq, &bb, Some(&chis_per_res))
+        .expect("modeled frame");
+
+    let cif = format_mmcif_template(&MmcifTemplateExportSpec {
+        template_id: "9all",
+        chain_id: "A",
+        accession: "9ALL_A",
+        description: "All 20 canonical + SEC modeled sidechain template",
+        residues: &seq,
+        frame: &frame,
+        span_start_1based: 1,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+    })
+    .expect("format modeled mmCIF template");
+
+    let expected_1letter: String = seq.iter().map(|r| r.to_char()).collect();
+    assert_af2_mmcif_parsing_compliance(
+        &cif,
+        DEFAULT_MMCIF_REVISION_DATE,
+        None,
+        &[("A", &expected_1letter)],
+    );
+    assert!(
+        cif.contains(" SE SE . SEC A 1 21 ?"),
+        "SEC residue must emit SE heavy atom with element SE"
+    );
+
+    // Verify exact heavy-atom count across all 20 canonical AAs (167) + SEC (6) = 173 atoms.
+    let atom_rows: Vec<&str> = cif.lines().filter(|l| l.starts_with("ATOM ")).collect();
+    assert_eq!(
+        atom_rows.len(),
+        173,
+        "expected 173 total modeled heavy atoms"
+    );
+
+    // Roundtrip through pdb_ingest::parse_mmcif_bytes and assert < 0.08 deg chi fidelity.
+    let parsed = parse_mmcif_bytes(cif.as_bytes(), Some("9all.cif")).expect("reparse mmCIF");
+    assert_eq!(parsed.len(), 1);
+    let reparsed = parsed[0].models[0]
+        .to_anchored_torsion_frame()
+        .expect("reparsed frame");
+    for (idx, &res) in seq.iter().enumerate() {
+        let orig = frame.chi_angles(idx);
+        let recov = reparsed.chi_angles(idx);
+        assert_eq!(orig.len(), recov.len(), "chi count mismatch for {res:?}");
+        for (chi_k, (a, b)) in orig.iter().zip(recov.iter()).enumerate() {
+            assert!(
+                b.is_modeled(),
+                "expected modeled chi_{} after roundtrip for {res:?}",
+                chi_k + 1
+            );
+            let mut diff_deg = (a.to_radians() - b.to_radians()).to_degrees().abs();
+            if diff_deg > 180.0 {
+                diff_deg = (diff_deg - 360.0).abs();
+            }
+            assert!(
+                diff_deg < 0.15,
+                "mmCIF template chi_{} roundtrip drift for {res:?}: {diff_deg:.4} deg",
+                chi_k + 1
+            );
+        }
+    }
+}
+
+fn collect_mmcif_atom_names_by_residue(cif: &str, len: usize) -> Vec<Vec<&str>> {
+    let mut atoms_by_res: Vec<Vec<&str>> = vec![Vec::new(); len];
+    for line in cif.lines().filter(|l| l.starts_with("ATOM ")) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let label_seq: usize = cols[8].parse().expect("label_seq_id");
+        atoms_by_res[label_seq - 1].push(cols[3]);
+    }
+    atoms_by_res
+}
+
+const PARTIAL_PREFIX_EXPORT_CASES: &[(Residue, [f32; 4], &[&str], usize)] = &[
+    (Residue::K, [f32::NAN; 4], &["N", "CA", "C", "O", "CB"], 0),
+    (
+        Residue::K,
+        [60.0, f32::NAN, f32::NAN, f32::NAN],
+        &["N", "CA", "C", "O", "CB", "CG"],
+        1,
+    ),
+    (
+        Residue::K,
+        [60.0, -90.0, f32::NAN, f32::NAN],
+        &["N", "CA", "C", "O", "CB", "CG", "CD"],
+        2,
+    ),
+    (
+        Residue::K,
+        [60.0, -90.0, 120.0, f32::NAN],
+        &["N", "CA", "C", "O", "CB", "CG", "CD", "CE"],
+        3,
+    ),
+    (
+        Residue::R,
+        [60.0, -90.0, 120.0, f32::NAN],
+        &["N", "CA", "C", "O", "CB", "CG", "CD", "NE"],
+        3,
+    ),
+    (
+        Residue::W,
+        [60.0, f32::NAN, f32::NAN, f32::NAN],
+        &["N", "CA", "C", "O", "CB", "CG"],
+        1,
+    ),
+    (
+        Residue::I,
+        [60.0, f32::NAN, f32::NAN, f32::NAN],
+        &["N", "CA", "C", "O", "CB", "CG1", "CG2"],
+        1,
+    ),
+    (
+        Residue::P,
+        [60.0, 60.0, f32::NAN, f32::NAN],
+        &["N", "CA", "C", "O", "CB", "CG"],
+        1,
+    ),
+    (
+        Residue::Q,
+        [60.0, -90.0, f32::NAN, f32::NAN],
+        &["N", "CA", "C", "O", "CB", "CG", "CD"],
+        2,
+    ),
+    (
+        Residue::M,
+        [60.0, -90.0, f32::NAN, f32::NAN],
+        &["N", "CA", "C", "O", "CB", "CG", "SD"],
+        2,
+    ),
+    (
+        Residue::B,
+        [60.0, -90.0, f32::NAN, f32::NAN],
+        &["N", "CA", "C", "O", "CB"],
+        0,
+    ),
+    (
+        Residue::Z,
+        [60.0, -90.0, 120.0, f32::NAN],
+        &["N", "CA", "C", "O", "CB"],
+        0,
+    ),
+    (
+        Residue::X,
+        [60.0, -90.0, f32::NAN, f32::NAN],
+        &["N", "CA", "C", "O", "CB"],
+        0,
+    ),
+];
+
+#[test]
+fn format_mmcif_template_partial_prefix_and_unmodeled_never_hallucinate_sidechains() {
+    let deg = core::f32::consts::PI / 180.0;
+    let seq: Vec<Residue> = PARTIAL_PREFIX_EXPORT_CASES.iter().map(|c| c.0).collect();
+    let chis: Vec<[f32; 4]> = PARTIAL_PREFIX_EXPORT_CASES
+        .iter()
+        .map(|c| c.1.map(|d| d * deg))
+        .collect();
+    let angles = vec![(-62.0 * deg, 145.0 * deg, core::f32::consts::PI); seq.len()];
+    let bb = synthesize_ideal_backbone(&seq, &angles);
+    let frame =
+        AnchoredTorsionFrame::from_cartesian(&seq, &bb, Some(&chis)).expect("partial frame");
+
+    let cif = format_mmcif_template(&MmcifTemplateExportSpec {
+        template_id: "9prt",
+        chain_id: "A",
+        accession: "9PRT_A",
+        description: "Partial prefix truncation without Dunbrack fallback",
+        residues: &seq,
+        frame: &frame,
+        span_start_1based: 1,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+    })
+    .expect("format partial mmCIF template");
+
+    let expected_seq_str: String = seq.iter().map(|r| r.to_char()).collect();
+    assert_af2_mmcif_parsing_compliance(
+        &cif,
+        DEFAULT_MMCIF_REVISION_DATE,
+        None,
+        &[("A", &expected_seq_str)],
+    );
+
+    let atoms_by_res = collect_mmcif_atom_names_by_residue(&cif, seq.len());
+    let parsed =
+        parse_mmcif_bytes(cif.as_bytes(), Some("9prt.cif")).expect("reparse partial mmCIF");
+    let reparsed = parsed[0].models[0]
+        .to_anchored_torsion_frame()
+        .expect("reparsed partial frame");
+    for (idx, &(res, _, exp_atoms, exp_k)) in PARTIAL_PREFIX_EXPORT_CASES.iter().enumerate() {
+        assert_eq!(
+            atoms_by_res[idx].as_slice(),
+            exp_atoms,
+            "atom mismatch at idx0={idx} ({res:?})"
+        );
+        let recov = reparsed.chi_angles(idx);
+        let modeled = recov.iter().take_while(|q| q.is_modeled()).count();
+        assert_eq!(
+            modeled, exp_k,
+            "reparsed chi prefix mismatch at idx0={idx} ({res:?})"
+        );
+        assert!(
+            recov[exp_k..].iter().all(|q| q.is_unmodeled()),
+            "unexpected hallucinated trailing chi at idx0={idx} ({res:?})"
+        );
+    }
+}

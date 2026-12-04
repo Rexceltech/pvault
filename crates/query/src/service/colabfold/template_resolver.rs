@@ -1240,4 +1240,251 @@ mod template_archive_tests {
         assert_eq!(svc_entries.len(), 1);
         assert_eq!(svc_entries[0].0, "1ubq.cif");
     }
+
+    #[test]
+    fn export_p3d_templates_tar_gz_emits_modeled_sidechains_without_hallucinating_unmodeled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d_path = dir.path().join("sidechain_templates.p3d");
+        let seq = [Residue::K, Residue::W, Residue::C, Residue::G];
+        let deg = core::f32::consts::PI / 180.0;
+        let angles = vec![(-60.0 * deg, -45.0 * deg, core::f32::consts::PI); seq.len()];
+        let atoms = synthesize_ideal_backbone(&seq, &angles);
+        let state3di = extract_3di_sequence(&atoms);
+
+        let modeled_chis = [
+            [60.0 * deg, -90.0 * deg, 120.0 * deg, -140.0 * deg],
+            [60.0 * deg, f32::NAN, f32::NAN, f32::NAN], // W truncated at CG
+            [60.0 * deg, f32::NAN, f32::NAN, f32::NAN], // C full SG
+            [f32::NAN; 4],
+        ];
+        let frame_modeled = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, Some(&modeled_chis))
+            .expect("modeled frame");
+        let frame_unmodeled =
+            AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None).expect("unmodeled frame");
+
+        let mut writer = StructureVaultWriter::new();
+        for (acc, desc, frame0) in [
+            ("9MOD_A", "Modeled sidechain chain", frame_modeled),
+            ("9UNM_A", "Unmodeled sidechain chain", frame_unmodeled),
+        ] {
+            writer
+                .add_chain(P3dChainInput {
+                    accession: acc.to_owned(),
+                    secondary_accession: None,
+                    description: desc.to_owned(),
+                    tax_id: TaxId::new(9606),
+                    span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len()).expect("u16"))
+                        .expect("span"),
+                    resolution: ExperimentalResolution::from_hundredths(180),
+                    source: StructureSource::WwPdb,
+                    col0_quality_q: 40,
+                    col1_worst_quality_q: 60,
+                    residues: seq.to_vec(),
+                    states_3di: state3di.clone(),
+                    state0_frame: frame0,
+                    variants: Vec::new(),
+                    bound_cofactors: Vec::new(),
+                    cofactor_contact_positions: Vec::new(),
+                })
+                .expect("add chain");
+        }
+        writer.finish(&p3d_path).expect("finish p3d");
+
+        let p3d = StructureVaultReader::open_path(&p3d_path).expect("open p3d");
+        let ids = vec![
+            PdbTemplateId::parse_wire_id("9mod_A").expect("9mod_A"),
+            PdbTemplateId::parse_wire_id("9unm_A").expect("9unm_A"),
+        ];
+        let archive = export_p3d_templates_tar_gz(&p3d, &ids).expect("export archive");
+        let entries = extract_ustar_gz(&archive.tarball_gz);
+        assert_eq!(entries.len(), 2);
+
+        let mod_cif = &entries.iter().find(|e| e.0 == "9mod.cif").expect("9mod").1;
+        let unm_cif = &entries.iter().find(|e| e.0 == "9unm.cif").expect("9unm").1;
+        // 9mod: K(9) + W(6, CG only) + C(6) + G(4) = 25 atoms
+        assert_eq!(
+            mod_cif.lines().filter(|l| l.starts_with("ATOM ")).count(),
+            25
+        );
+        assert!(mod_cif.contains(" N NZ . LYS A 1 1 ?"));
+        assert!(mod_cif.contains(" C CG . TRP A 1 2 ?"));
+        assert!(!mod_cif.contains(" C CD1 . TRP A 1 2 ?"));
+        assert!(mod_cif.contains(" S SG . CYS A 1 3 ?"));
+        // 9unm: K(5) + W(5) + C(5) + G(4) = 19 atoms (zero Dunbrack hallucination)
+        assert_eq!(
+            unm_cif.lines().filter(|l| l.starts_with("ATOM ")).count(),
+            19
+        );
+        assert!(!unm_cif.contains(" NZ "));
+        assert!(!unm_cif.contains(" SG "));
+    }
+
+    fn verify_and_log_production_p3d_chain(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        raw_id: &str,
+    ) {
+        let pid = PdbTemplateId::parse_wire_id(raw_id).expect("valid wire id");
+        let archive = export_p3d_templates_tar_gz(p3d, &[pid]).expect("export template");
+        let entries = extract_ustar_gz(&archive.tarball_gz);
+        assert_eq!(entries.len(), 1, "expected 1 cif for {raw_id}");
+        let (fname, cif) = &entries[0];
+        assert!(cif.len() < MAX_COLABFOLD_TEMPLATE_UNCOMPRESSED_BYTES);
+
+        let parsed = pvault_3d::pdb_ingest::parse_mmcif_bytes(cif.as_bytes(), Some(fname.as_str()))
+            .expect("clean parse_mmcif_bytes roundtrip");
+        assert_eq!(parsed.len(), 1);
+        let total_res = parsed[0].models[0].residues.len();
+        let mut per_res_atoms = vec![0usize; total_res];
+        for line in cif.lines().filter(|l| l.starts_with("ATOM ")) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            let seq_id: usize = cols[8].parse().expect("label_seq_id");
+            if seq_id >= 1 && seq_id <= total_res {
+                per_res_atoms[seq_id - 1] += 1;
+            }
+        }
+        let total_atoms: usize = per_res_atoms.iter().sum();
+        let with_sc = per_res_atoms.iter().filter(|&&n| n > 5).count();
+        let bb_only = total_res.saturating_sub(with_sc);
+        let mut gz_encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz_encoder, cif.as_bytes()).expect("gz write");
+        let gz_bytes = gz_encoder.finish().expect("gz finish").len();
+
+        let cid = resolve_explicit_pdb_chain(p3d, pid, pid.chain_id().unwrap_or("A"))
+            .expect("resolve chain");
+        let loaded = p3d.load_chain(cid).expect("load chain");
+        let spec = pvault_3d::export::MmcifTemplateExportSpec {
+            template_id: pid.pdb_code(),
+            chain_id: pid.chain_id().unwrap_or("A"),
+            accession: loaded.accession.as_str(),
+            description: loaded.description.as_str(),
+            residues: loaded.residues.as_slice(),
+            frame: &loaded.ensemble.state0,
+            span_start_1based: loaded.span.start_1based(),
+            temp_factors: ExportTempFactorTrack::from_frame_and_scalars(
+                &loaded.ensemble.state0,
+                loaded.source.is_experimental(),
+                loaded.mean_plddt,
+                loaded.mean_b_factor,
+            ),
+        };
+        let mut durs_us = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            let out = pvault_3d::export::format_mmcif_template(&spec).expect("format");
+            std::hint::black_box(out.len());
+            durs_us.push(t0.elapsed().as_micros());
+        }
+        durs_us.sort_unstable();
+        let med_us = durs_us[durs_us.len() / 2];
+
+        let mut chi_capable = 0usize;
+        let mut genuine_unmodeled_bb = 0usize;
+        for (idx, &r) in loaded.residues.iter().enumerate() {
+            if pvault_3d::nerf::ChiMask::for_residue(r).count() > 0 {
+                chi_capable += 1;
+                if loaded.ensemble.state0.chi_model_state(idx, 0)
+                    == pvault_3d::nerf::ChiModelState::Unmodeled
+                {
+                    assert!(
+                        per_res_atoms[idx] <= 5,
+                        "{raw_id} idx0={idx} ({r:?}) unmodeled chi1 must stay backbone+CB only"
+                    );
+                    genuine_unmodeled_bb += 1;
+                }
+            }
+        }
+        let atoms_per_res = f64::from(u32::try_from(total_atoms).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(total_res.max(1)).unwrap_or(1));
+        let cap_pct = f64::from(u32::try_from(cif.len()).unwrap_or(u32::MAX)) * 100.0
+            / f64::from(
+                u32::try_from(MAX_COLABFOLD_TEMPLATE_UNCOMPRESSED_BYTES).unwrap_or(u32::MAX),
+            );
+        eprintln!(
+            "SMOKE {raw_id} ({fname}): res={total_res} chi_capable={chi_capable} modeled_sc={with_sc} bb_only={bb_only} genuine_unmodeled_sc={genuine_unmodeled_bb} atoms={total_atoms} ({atoms_per_res:.2} atoms/res) raw={} B gz={gz_bytes} B cap_pct={cap_pct:.4}% median_us={med_us}",
+            cif.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local structures.p3d corpus (set PVAULT_TEST_P3D or mount ../data/structures.p3d)"]
+    fn smoke_production_p3d_template_sidechain_export_and_latency() {
+        let p3d_path = std::env::var("PVAULT_TEST_P3D")
+            .unwrap_or_else(|_| "../data/structures.p3d".to_owned());
+        let p3d = StructureVaultReader::open_path(std::path::Path::new(&p3d_path))
+            .expect("open production structures.p3d");
+        let mut checked = 0usize;
+        for raw_id in ["1ubq_A", "2lzm_A", "1m17_A", "2rh1_A", "1a3n_A", "1crn_A"] {
+            let pid = PdbTemplateId::parse_wire_id(raw_id).expect("valid wire id");
+            if resolve_explicit_pdb_chain(&p3d, pid, pid.chain_id().unwrap_or("A")).is_some() {
+                verify_and_log_production_p3d_chain(&p3d, raw_id);
+                checked += 1;
+            }
+        }
+
+        // Auto-discover real wwPDB chains: (1) a 300..=400 aa chain, and (2) a chain with mixed
+        // modeled + genuinely unmodeled sidechains (low-res X-ray/cryo-EM).
+        let mut found_300_400 = false;
+        let mut found_mixed_unmodeled = false;
+        let view = p3d.index_view();
+        for raw_cid in 0..view.chains().len().min(50_000) {
+            if found_300_400 && found_mixed_unmodeled {
+                break;
+            }
+            let Some(cid) = P3dChainId::new(u32::try_from(raw_cid).expect("u32")) else {
+                continue;
+            };
+            let Some(entry) = view.chain_entry(cid) else {
+                continue;
+            };
+            let n = usize::from(entry.span_len);
+            if !(100..=450).contains(&n) {
+                continue;
+            }
+            let Ok(loaded) = p3d.load_chain(cid) else {
+                continue;
+            };
+            if !loaded.source.is_experimental() {
+                continue;
+            }
+            let Some(pid) = PdbTemplateId::parse_wire_id(&loaded.accession) else {
+                continue;
+            };
+            if pid.chain_id().is_none() {
+                continue;
+            }
+            let mut unmodeled_chi_res = 0usize;
+            let mut modeled_chi_res = 0usize;
+            for (idx, &r) in loaded.residues.iter().enumerate() {
+                if pvault_3d::nerf::ChiMask::for_residue(r).count() > 0 {
+                    if loaded.ensemble.state0.chi_model_state(idx, 0)
+                        == pvault_3d::nerf::ChiModelState::Unmodeled
+                    {
+                        unmodeled_chi_res += 1;
+                    } else {
+                        modeled_chi_res += 1;
+                    }
+                }
+            }
+            if !found_300_400 && (300..=400).contains(&n) && modeled_chi_res > 200 {
+                verify_and_log_production_p3d_chain(&p3d, &loaded.accession);
+                found_300_400 = true;
+                checked += 1;
+            } else if !found_mixed_unmodeled
+                && (100..=450).contains(&n)
+                && modeled_chi_res >= 50
+                && unmodeled_chi_res >= 5
+            {
+                verify_and_log_production_p3d_chain(&p3d, &loaded.accession);
+                found_mixed_unmodeled = true;
+                checked += 1;
+            }
+        }
+        assert!(checked >= 3, "expected >= 3 real wwPDB chains verified");
+        assert!(found_300_400, "expected a real 300..=400 aa wwPDB chain");
+        assert!(
+            found_mixed_unmodeled,
+            "expected a real wwPDB chain with mixed modeled + unmodeled sidechains"
+        );
+    }
 }
