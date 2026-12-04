@@ -556,6 +556,26 @@ class TestModelLossesAndResumeTorch(unittest.TestCase):
             max_diff = max(max_diff, diff)
         self.assertLess(max_diff, 1.0e-6)
 
+        # Verify post-init model.to(dtype) live parameter tracking: foreach -> fallback -> foreach
+        model.to(dtype=torch.bfloat16)
+        with torch.no_grad():
+            for p in model.parameters():
+                p.add_(0.25)
+        ema_fast.update(model)
+        self.assertFalse(ema_fast._can_foreach)
+        d_bf16 = ema_fast.effective_decay(ema_fast.num_updates)
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if name in ref_shadow:
+                    ref_shadow[name].mul_(d_bf16).add_(p.detach().to(torch.float32), alpha=1.0 - d_bf16)
+        for name, ref_t in ref_shadow.items():
+            self.assertLess(float((ema_fast.shadow[name] - ref_t).abs().max().item()), 1.0e-5)
+
+        # Restoring fp32 re-enables foreach fast path automatically
+        model.to(dtype=torch.float32)
+        ema_fast.update(model)
+        self.assertTrue(ema_fast._can_foreach)
+
     def test_persistent_workers_advance_epoch_rng(self) -> None:
         """INV-VEP-PERSIST-EPOCH-1: persistent_workers=True (num_workers=2) advances epoch & RNG across Epochs 1->2->3."""
         import multiprocessing as mp

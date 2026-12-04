@@ -91,20 +91,24 @@ class ModelEma:
             if param.requires_grad
         }
         self._bound_model_id: int = -1
+        self._bound_param_device: torch.device | None = None
+        self._bound_param_dtype: torch.dtype | None = None
         self._shadow_list: list[Tensor] = []
-        self._param_list: list[Tensor] = []
+        self._param_list: list[nn.Parameter] = []
         self._can_foreach: bool = False
         self._bind_model(unwrapped)
 
     def _bind_model(self, unwrapped: nn.Module) -> None:
         shadows: list[Tensor] = []
-        params: list[Tensor] = []
+        params: list[nn.Parameter] = []
         for name, param in unwrapped.named_parameters():
             sp = self.shadow.get(name)
             if sp is not None:
                 shadows.append(sp)
-                params.append(param.detach())
+                params.append(param)
         self._bound_model_id = id(unwrapped)
+        self._bound_param_device = params[0].device if params else None
+        self._bound_param_dtype = params[0].dtype if params else None
         self._shadow_list = shadows
         self._param_list = params
         self._can_foreach = (
@@ -126,11 +130,10 @@ class ModelEma:
         one_minus_d = 1.0 - d_eff
         unwrapped = unwrap_model(model)
         if id(unwrapped) != self._bound_model_id or (
-            self._can_foreach
-            and self._shadow_list
+            self._param_list
             and (
-                self._shadow_list[0].device != self._param_list[0].device
-                or self._shadow_list[0].dtype != self._param_list[0].dtype
+                self._param_list[0].device != self._bound_param_device
+                or self._param_list[0].dtype != self._bound_param_dtype
             )
         ):
             self._bind_model(unwrapped)
