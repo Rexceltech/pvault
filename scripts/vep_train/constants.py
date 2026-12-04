@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Bit-exact PVVSHD01 binary layout constants, numpy dtypes, domain enums, and CRC-32C."""
+
+from __future__ import annotations
+
+from enum import IntEnum, IntFlag
+import struct
+import numpy as np
+
+PVVSHD_MAGIC: bytes = b"PVVSHD01"
+PVVSHD_VERSION: int = 1
+PVVSHD_SECTION_ALIGN: int = 64
+PVVSHD_HEADER_BYTES: int = 1024
+PVVSHD_RECORD_BYTES: int = 192
+PVVSHD_SECTION_DESC_BYTES: int = 24
+PVVSHD_NUM_SECTIONS: int = 20
+
+MIN_VEP_SEQ_LEN: int = 32
+MAX_VEP_SEQ_LEN: int = 2048
+MAX_CONFORMERS: int = 4
+MAX_HOMOLOGS: int = 8
+TOP_K_APCMI: int = 32
+NUM_DEPTH_TIERS: int = 3
+NUM_PHYLO_SHELLS: int = 3
+NUM_AA_CHANNELS: int = 20
+NUM_AUX_CONT_CHANNELS: int = 4
+NUM_TIER_SCALAR_CHANNELS: int = 4
+NUM_KINGDOM_RATE_CHANNELS: int = 2
+NUM_PVTOPO_STATES: int = 13
+BACKBONE_COORD_FLOATS: int = 12
+NUM_CV_FOLDS: int = 5
+UNMAPPED_CLUSTER_ID: int = 0xFFFF_FFFF
+NO_OFFSET: int = 0xFFFF_FFFF_FFFF_FFFF
+NO_TIER_SLOT: int = 0xFF
+
+HEADER_PREFIX_STRUCT = struct.Struct("<8sIIIIIIQQQQ32s28sI")
+SECTION_DESC_STRUCT = struct.Struct("<QQII")
+assert HEADER_PREFIX_STRUCT.size == 128
+assert SECTION_DESC_STRUCT.size == PVVSHD_SECTION_DESC_BYTES
+assert 128 + PVVSHD_NUM_SECTIONS * PVVSHD_SECTION_DESC_BYTES + 416 == PVVSHD_HEADER_BYTES
+
+SECTION_NAMES: tuple[str, ...] = (
+    "records",
+    "accession_offsets",
+    "accession_bytes",
+    "aa_u8",
+    "aux_site_flags_u8",
+    "aux_cont_f16",
+    "coord_n_ca_c_o_f32",
+    "coord_mask_u8",
+    "coord_qual_f16",
+    "sec_conf_n_ca_c_o_f32",
+    "sec_conf_mask_u8",
+    "phylo_shells_u8",
+    "phylo_tier_scalars_f16",
+    "deep_aa_target_f16",
+    "phylo_kingdom_rate_f16",
+    "homolog_aa_u8",
+    "apc_mi_row_offsets_u32",
+    "apc_mi_edge_dst_u16",
+    "apc_mi_edge_val_f16",
+    "pvtopo_posteriors_f16",
+)
+assert len(SECTION_NAMES) == PVVSHD_NUM_SECTIONS
+
+RAW_VEP_RECORD_DTYPE = np.dtype(
+    [
+        ("res_offset", "<u8"),
+        ("coord_offset", "<u8"),
+        ("sec_conf_offset", "<u8"),
+        ("msa_res_offset", "<u8"),
+        ("shell_block_offset", "<u8"),
+        ("tier_scalar_offset", "<u8"),
+        ("homolog_offset", "<u8"),
+        ("apc_row_offset", "<u8"),
+        ("pvtopo_offset", "<u8"),
+        ("seq_hash64", "<u8"),
+        ("cath_h_key", "<u8"),
+        ("u30_cid", "<u4"),
+        ("sprot_cid", "<u4"),
+        ("pfam_fam_id", "<u4"),
+        ("pfam_clan_id", "<u4"),
+        ("tax_id", "<u4"),
+        ("msa_depth_full", "<u4"),
+        ("aux_flags", "<u4"),
+        ("seq_len", "<u2"),
+        ("resolution_hundredths", "<u2"),
+        ("mean_plddt_x100", "<u2"),
+        ("shell_present_mask", "<u2"),
+        ("n_eff_tier_f16", "<f2", (NUM_DEPTH_TIERS,)),
+        ("shell_log1p_neff_f16", "<f2", (NUM_DEPTH_TIERS * NUM_PHYLO_SHELLS,)),
+        ("fold_id", "u1"),
+        ("stratum", "u1"),
+        ("modality", "u1"),
+        ("num_conformers", "u1"),
+        ("num_distinct_tiers", "u1"),
+        ("tier_dedup_map", "u1", (NUM_DEPTH_TIERS,)),
+        ("homolog_count", "u1"),
+        ("kingdom_breadth_mask", "u1"),
+        ("coarse_tax", "u1"),
+        ("msa_source", "u1"),
+        ("reserved", "u1", (32,)),
+    ],
+    align=False,
+)
+assert RAW_VEP_RECORD_DTYPE.itemsize == PVVSHD_RECORD_BYTES
+
+
+class VepCorpusStratum(IntEnum):
+    PDB100 = 1
+    AFDB_SWISSPROT = 2
+    MSA_ONLY = 3
+
+
+class StructureModality(IntEnum):
+    NONE = 0
+    EXPERIMENTAL = 1
+    ALPHAFOLD = 2
+
+
+class MsaDepthTier(IntEnum):
+    SHALLOW = 0
+    MID = 1
+    FULL = 2
+
+
+class MsaSourceKind(IntEnum):
+    NONE = 0
+    UNIREF30 = 1
+    PFAM_A = 2
+    UNIREF30_PLUS_PFAM_A = 3
+
+
+class AuxPresenceFlags(IntFlag):
+    NONE = 0
+    HAS_3D_COORDS = 1 << 0
+    CONFORMER_RMSF = 1 << 1
+    NORM_BFACTOR = 1 << 2
+    BIOASSEMBLY_INTERFACE = 1 << 3
+    BIOLIP2_LIGAND_METAL = 1 << 4
+    SPROT_ACTIVE_SITE = 1 << 5
+    PVTOPO_V2 = 1 << 6
+    PHYLO_KINGDOM_RATE = 1 << 7
+    HAS_MSA = 1 << 8
+    HAS_HOMOLOGS = 1 << 9
+    HAS_POSITIVE_INTERFACE = 1 << 10
+    HAS_POSITIVE_LIGAND_OR_METAL = 1 << 11
+    HAS_POSITIVE_SPROT_SITE = 1 << 12
+
+
+class ResidueAuxBits(IntFlag):
+    BIOASSEMBLY_INTERFACE = 1 << 0
+    BIOLIP2_LIGAND = 1 << 1
+    BIOLIP2_METAL = 1 << 2
+    SPROT_ACT_SITE = 1 << 3
+    SPROT_BINDING = 1 << 4
+    RMSF_VALID = 1 << 5
+    BFACTOR_VALID = 1 << 6
+    HAS_MSA_COL = 1 << 7
+
+
+def _build_crc32c_tables() -> tuple[list[int], list[list[int]]]:
+    """Builds Castagnoli CRC-32C slicing-by-8 lookup tables (pure Python, zero C deps)."""
+    poly = 0x82F63B78
+    t0 = [0] * 256
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ poly if (c & 1) else (c >> 1)
+        t0[i] = c
+    tables = [t0]
+    for _ in range(7):
+        prev = tables[-1]
+        tables.append([t0[val & 0xFF] ^ (val >> 8) for val in prev])
+    return t0, tables
+
+
+_CRC32C_T0, _CRC32C_S8 = _build_crc32c_tables()
+
+
+def crc32c(data: bytes | bytearray | memoryview, init: int = 0) -> int:
+    """Computes exact Castagnoli CRC-32C matching Rust `crc32c::crc32c`."""
+    try:
+        import google_crc32c  # type: ignore[import-not-found]
+
+        return int(google_crc32c.value(data, init))
+    except ImportError:
+        pass
+
+    view = memoryview(data)
+    n = len(view)
+    crc = (~init) & 0xFFFF_FFFF
+    t0, t1, t2, t3, t4, t5, t6, t7 = _CRC32C_S8
+    rem = n & 7
+    n8 = n - rem
+    if n8 > 0:
+        for lo, hi in struct.iter_unpack("<II", view[:n8]):
+            lo ^= crc
+            crc = (
+                t7[lo & 0xFF]
+                ^ t6[(lo >> 8) & 0xFF]
+                ^ t5[(lo >> 16) & 0xFF]
+                ^ t4[(lo >> 24) & 0xFF]
+                ^ t3[hi & 0xFF]
+                ^ t2[(hi >> 8) & 0xFF]
+                ^ t1[(hi >> 16) & 0xFF]
+                ^ t0[(hi >> 24) & 0xFF]
+            )
+    for b in view[n8:]:
+        crc = t0[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return (~crc) & 0xFFFF_FFFF

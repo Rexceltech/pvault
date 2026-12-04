@@ -246,6 +246,39 @@ fn test_cli_measure_3d_and_pairing_aliases() {
 }
 
 #[test]
+fn test_extract_vep_train_cli_flags() {
+    let vep_parsed = Cli::try_parse_from([
+        "pvault",
+        "extract-vep-train",
+        "--p3d",
+        "structures.p3d",
+        "--u30-vault",
+        "u30.pvault",
+        "--sprot-vault",
+        "sprot.pvault",
+        "--tax",
+        "tax.pvtax",
+        "--out-dir",
+        "vep_shards",
+        "--limit",
+        "1000",
+        "--threads",
+        "6",
+        "--json",
+    ]);
+    match vep_parsed.map(|c| c.command) {
+        Ok(Commands::ExtractVepTrain(args)) => {
+            assert_eq!(args.limit, Some(1000));
+            assert_eq!(args.threads, 6);
+            assert!(args.json);
+            assert_eq!(args.min_seq_len, 32);
+            assert_eq!(args.max_seq_len, 2_048);
+        }
+        other => panic!("expected ExtractVepTrain subcommand, got {other:?}"),
+    }
+}
+
+#[test]
 fn test_all_cli_subcommands_documented_in_oss_docs() {
     use clap::CommandFactory;
     let cli_guide = include_str!("../../../docs/cli-guide.md");
@@ -265,7 +298,7 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
         );
     }
-    assert_eq!(count, 19, "Expected 19 canonical pvault CLI subcommands");
+    assert_eq!(count, 20, "Expected 20 canonical pvault CLI subcommands");
 
     let topo_parsed = Cli::try_parse_from([
         "pvault",

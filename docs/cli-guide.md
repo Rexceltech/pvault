@@ -275,4 +275,4 @@ pvault score-dms \
   --out-dir scores_standalone_no_mpnn/
 ```
 
-For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, and `extract-topo-train`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).
+For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, `extract-topo-train`, and `extract-vep-train`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).

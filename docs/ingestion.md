@@ -139,3 +139,26 @@ pvault extract-topo-train \
   --out-dir topo_shards/ \
   --json
 ```
+
+---
+
+## 6. Extracting Unsupervised Multimodal VEP Training Shards (`pvault extract-vep-train`)
+
+Extract 64-byte-aligned zero-copy `mmap` `PVVSHD01` binary training shards (`shard_<gen>_NNN.pvvshd` + `manifest.json`) for purely unsupervised multimodal variant effect prediction (zero DMS or clinical labels read). Includes 3 stratified corpora (`pdb100` experimental structures with up to 4 Kabsch-aligned conformers, non-overlapping `afdb_swissprot`, and viral/disordered/long `msa_only` clusters), 5-fold unseen-fold transitive CV (`uniref30`, `sprot`, `seq_hash64`, `CATH v4.3.0` H-superfamily, and `Pfam-A` clan/family with `> 2%` hub-cap guard), 3 nested phylogenetic MSA depth tiers (`Shallow <= 16 ⊆ Mid <= 64 ⊆ Full <= 512`) with 3 distance shells, bounded sparse CSR APC-MI edges, diverse homologs, clade-balanced deep AA + indel targets, and masked training-only auxiliary targets (`BioAssembly` 1 oligomer interfaces, `BioLiP2` ligand/metal sites, Swiss-Prot active/binding sites, multi-conformer Cα RMSF / z-scored B-factors, `PVTOPO01` v2 13-state posteriors, and `tax.pvtax` cross-kingdom conservation & evolutionary rate):
+
+```bash
+pvault extract-vep-train \
+  --p3d structures.p3d \
+  --u30-vault uniref30.pvault \
+  --sprot-vault sprot.pvault \
+  --tax tax.pvtax \
+  --pfam-vault pfam_a.pvault \
+  --pfam-pdom pfam_a.pdom \
+  --pfam-clans Pfam-A.clans.tsv.gz \
+  --cath-dir cath/ \
+  --sprot-dat uniprot_sprot.dat.gz \
+  --pvtopo-weights pvtopo01_v2.pvtopo \
+  --out-dir vep_shards/ \
+  --threads 6 \
+  --json
+```

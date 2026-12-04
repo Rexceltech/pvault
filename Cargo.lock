@@ -1185,6 +1185,7 @@ dependencies = [
  "pvault-storage",
  "pvault-test-utils",
  "pvault-topo-train",
+ "pvault-vep-train",
  "serde_json",
  "tempfile",
  "tikv-jemallocator",
@@ -1353,6 +1354,29 @@ dependencies = [
  "pvault-query",
  "pvault-storage",
  "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "pvault-vep-train"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "bytes",
+ "crc32c",
+ "flate2",
+ "pvault-3d",
+ "pvault-3d-train",
+ "pvault-codec",
+ "pvault-core",
+ "pvault-ingest",
+ "pvault-query",
+ "pvault-storage",
+ "rayon",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

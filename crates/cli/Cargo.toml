@@ -24,6 +24,7 @@ pvault-core.workspace = true
 pvault-3d.workspace = true
 pvault-3d-train.workspace = true
 pvault-topo-train.workspace = true
+pvault-vep-train.workspace = true
 pvault-storage.workspace = true
 pvault-ingest.workspace = true
 pvault-query.workspace = true

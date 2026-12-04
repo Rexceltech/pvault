@@ -5,8 +5,8 @@ mod commands_search;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
-    cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_topo_train, cmd_ingest, cmd_ingest_3d,
-    cmd_ingest_taxonomy, cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query,
+    cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_topo_train, cmd_extract_vep_train, cmd_ingest,
+    cmd_ingest_3d, cmd_ingest_taxonomy, cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query,
     cmd_refresh_pdom, cmd_score_dms, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
@@ -1300,6 +1300,79 @@ pub(crate) struct ExtractTopoTrainArgs {
     pub(crate) json: bool,
 }
 
+#[derive(Args, Debug)]
+pub(crate) struct ExtractVepTrainArgs {
+    /// Structural `.p3d` vault path (`pdb100` + `afdb_swissprot` coordinates, `BioAssembly` 1, `BioLiP2`)
+    #[arg(long)]
+    pub(crate) p3d: PathBuf,
+    /// Primary `<30%`-ID `UniRef30` `.pvault` path (clustering, MSA shells, coevolution, MSA-only stratum)
+    #[arg(long)]
+    pub(crate) u30_vault: PathBuf,
+    /// Reviewed Swiss-Prot `.pvault` path (fallback clustering & sequence decoding)
+    #[arg(long)]
+    pub(crate) sprot_vault: PathBuf,
+    /// NCBI Taxonomy `.pvtax` side-table path (clade-balanced targets & cross-kingdom conservation)
+    #[arg(long)]
+    pub(crate) tax: PathBuf,
+    /// Optional `Pfam-A` `.pvault` path (1:N Pfam domain CV grouping & low-Neff MSA fallback)
+    #[arg(long)]
+    pub(crate) pfam_vault: Option<PathBuf>,
+    /// Optional companion `pfam_a.pdom` domain architecture sidecar path (verified against `--pfam-vault`)
+    #[arg(long)]
+    pub(crate) pfam_pdom: Option<PathBuf>,
+    /// Optional 5-column `Pfam-A.clans.tsv.gz` path mapping `PFxxxxx -> CLxxxx` clans for CV closure
+    #[arg(long)]
+    pub(crate) pfam_clans: Option<PathBuf>,
+    /// Optional `CATH v4.3.0` directory (`cath-domain-list-v4_3_0.txt` + `cath-domain-boundaries-seqreschopping-v4_3_0.txt`)
+    #[arg(long)]
+    pub(crate) cath_dir: Option<PathBuf>,
+    /// Optional `uniprot_sprot.dat.gz` path for reviewed `FT ACT_SITE` / `FT BINDING` auxiliary masks
+    #[arg(long)]
+    pub(crate) sprot_dat: Option<PathBuf>,
+    /// Optional `PVTOPO01` v2 binary weights file for 13-state orientation posterior targets
+    #[arg(long)]
+    pub(crate) pvtopo_weights: Option<PathBuf>,
+    /// Output directory where generation-scoped 64B-aligned `PVVSHD01` shards and `manifest.json` are committed atomically
+    #[arg(long)]
+    pub(crate) out_dir: PathBuf,
+    /// Target `pdb100` experimental cluster count (default `25000`)
+    #[arg(long, default_value_t = 25_000)]
+    pub(crate) target_pdb_clusters: usize,
+    /// Target non-overlapping `afdb_swissprot` cluster count (default `68000`)
+    #[arg(long, default_value_t = 68_000)]
+    pub(crate) target_afdb_clusters: usize,
+    /// Target viral/disordered/long `msa_only` cluster count (default `22000`)
+    #[arg(long, default_value_t = 22_000)]
+    pub(crate) target_msa_only_clusters: usize,
+    /// Optional total cluster limit proportionally scaling all 3 strata (e.g. `--limit 1000` for smoke tests)
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
+    /// Minimum sequence length (`32..=2048`, default `32`)
+    #[arg(long, default_value_t = 32)]
+    pub(crate) min_seq_len: u16,
+    /// Maximum sequence length (`32..=2048`, default `2048`)
+    #[arg(long, default_value_t = 2_048)]
+    pub(crate) max_seq_len: u16,
+    /// Maximum experimental PDB resolution in hundredths of an Angstrom (default `350` = `3.50 A`)
+    #[arg(long, default_value_t = 350)]
+    pub(crate) max_pdb_res_hundredths: u16,
+    /// Minimum AFDB mean pLDDT (`0..=100`, default `70`)
+    #[arg(long, default_value_t = 70)]
+    pub(crate) min_afdb_plddt: u8,
+    /// Maximum percentage of corpus clusters linked by a single Pfam clan/family or CATH H-superfamily before hub-capping (default `2`)
+    #[arg(long, default_value_t = 2)]
+    pub(crate) max_hub_pct: usize,
+    /// Maximum uncompressed size in MiB per flushed `PVVSHD01` shard (default `512`)
+    #[arg(long, default_value_t = 512)]
+    pub(crate) max_shard_mb: u64,
+    /// Worker thread count for bounded Rayon feature extraction waves (default `6`)
+    #[arg(long, default_value_t = 6)]
+    pub(crate) threads: usize,
+    /// Emit structured JSON manifest summary to stdout
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
@@ -1348,6 +1421,9 @@ enum Commands {
     /// Extract zero-leakage, 64B-aligned `PVTSHD01` tri-modal (1D + MSA + full-length AFDB 3D) topology training shards and optional 3D membrane-slab bias audit
     #[command(name = "extract-topo-train", visible_alias = "extract_topo_train")]
     ExtractTopoTrain(ExtractTopoTrainArgs),
+    /// Extract commercial-clean unsupervised 64B-aligned `PVVSHD01` multimodal VEP training shards with 5-fold unseen-fold transitive CV
+    #[command(name = "extract-vep-train", visible_alias = "extract_vep_train")]
+    ExtractVepTrain(ExtractVepTrainArgs),
     /// Score `ProteinGym`-compatible DMS or clinical substitution/indel manifests in standalone (`.a2m`/`.pdb`) or live vault mode
     #[command(name = "score-dms", visible_alias = "score_dms")]
     ScoreDms(ScoreDmsArgs),
@@ -1396,6 +1472,7 @@ fn main() -> anyhow::Result<()> {
         Commands::ServeMcp(ref args) => cmd_serve_mcp(args, explicit_p3d, explicit_mpnn_dir),
         Commands::Train3di(ref args) => cmd_train_3di(args),
         Commands::ExtractTopoTrain(ref args) => cmd_extract_topo_train(args),
+        Commands::ExtractVepTrain(ref args) => cmd_extract_vep_train(args),
         Commands::ScoreDms(ref args) => cmd_score_dms(args, explicit_p3d, explicit_mpnn_dir),
     }
 }
