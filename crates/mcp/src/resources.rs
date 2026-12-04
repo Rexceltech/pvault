@@ -196,6 +196,12 @@ pub fn list_resource_templates_payload() -> Value {
                 "description": "Read paginated full batch_leaderboard rows (?offset, ?limit; default 32, max 64) from cached audit {handle}."
             },
             {
+                "uriTemplate": "pvault://audit/{handle}/dms",
+                "name": "Audit Windowed DMS Report",
+                "mimeType": "application/json",
+                "description": "Read full dms_window (top_single_mutants & top_double_mutants; optional ?offset, ?limit) from cached audit {handle}."
+            },
+            {
                 "uriTemplate": "pvault://audit/{handle}/issues",
                 "name": "Audit Issues & Checks",
                 "mimeType": "application/json",
@@ -471,6 +477,9 @@ fn read_audit_chain_view(
         .into_iter()
         .flatten()
         .filter(|s| {
+            if crate::tools::construct_wire::is_unrequested_pross_rescue_skip_json(s) {
+                return false;
+            }
             let cid = s.get("chain_id").and_then(Value::as_u64);
             cid.is_none() || cid == Some(u64::from(chain_id)) || cid == Some(u64::from(rep_id))
         })
@@ -571,6 +580,19 @@ fn read_audit_variants_view(
     }
 }
 
+fn sanitize_mcp_checks_json(checks: &Value) -> Value {
+    let mut out = checks.clone();
+    if let Some(skipped) = out.get_mut("skipped").and_then(Value::as_array_mut) {
+        skipped.retain(|s| !crate::tools::construct_wire::is_unrequested_pross_rescue_skip_json(s));
+        if skipped.is_empty()
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.remove("skipped");
+        }
+    }
+    out
+}
+
 fn read_audit_issues_view(
     stored: &StoredAuditReport,
     uri: &str,
@@ -630,7 +652,10 @@ fn read_audit_issues_view(
             payload["next_offset"] = json!(end);
         }
         if include_checks && let Some(checks) = doc.get("checks") {
-            payload["checks"] = checks.clone();
+            let sanitized = sanitize_mcp_checks_json(checks);
+            if sanitized.as_object().is_some_and(|m| !m.is_empty()) {
+                payload["checks"] = sanitized;
+            }
         }
         if fits_audit_resource_budget(uri, &payload)? {
             return wrap_audit_resource_contents(uri, &payload);
@@ -672,9 +697,20 @@ fn read_audit_post_crop_view(stored: &StoredAuditReport, uri: &str) -> anyhow::R
             }
         }
     }
+    let mut post_crop = doc.get("post_crop").cloned().unwrap_or(Value::Null);
+    if let Some(pc_obj) = post_crop.as_object_mut()
+        && let Some(checks) = pc_obj.get("checks")
+    {
+        let sanitized = sanitize_mcp_checks_json(checks);
+        if sanitized.as_object().is_some_and(|m| !m.is_empty()) {
+            pc_obj.insert("checks".to_owned(), sanitized);
+        } else {
+            pc_obj.remove("checks");
+        }
+    }
     let mut payload = json!({
         "handle": stored.handle_id.to_string(),
-        "post_crop": doc.get("post_crop").cloned().unwrap_or(Value::Null),
+        "post_crop": post_crop,
         "chains": chain_crops,
     });
     if !fits_audit_resource_budget(uri, &payload)? {
@@ -1041,8 +1077,9 @@ fn read_audit_dna_view(
     }
 }
 
-/// Resolves a session-scoped Construct Audit drill-down URI (`pvault://audit/{handle}/*`)
-/// against `store`, strictly enforcing `<= MAX_MCP_CONSTRUCT_AUDIT_BYTES` (`24,576 B`).
+/// Resolves a session-scoped Construct Audit leaderboard drill-down URI
+/// (`pvault://audit/{handle}/leaderboard`) against `store`, strictly enforcing
+/// `<= MAX_MCP_AUDIT_RESOURCE_BYTES` (`16,383 B`, `INV-5.1`).
 fn read_audit_leaderboard_view(
     stored: &StoredAuditReport,
     uri: &str,
@@ -1084,6 +1121,76 @@ fn read_audit_leaderboard_view(
     }
 }
 
+/// Resolves a session-scoped Construct Audit windowed-DMS drill-down URI
+/// (`pvault://audit/{handle}/dms`) against `store`, supporting optional `?offset=<N>&limit=<K>`
+/// paging while strictly enforcing `<= MAX_MCP_AUDIT_RESOURCE_BYTES` (`16,383 B`, `INV-5.1`).
+fn read_audit_dms_view(
+    stored: &StoredAuditReport,
+    uri: &str,
+    query: &str,
+) -> anyhow::Result<Value> {
+    let offset = parse_query_usize(query, "offset")?.unwrap_or(0);
+    let mut limit = parse_query_usize(query, "limit")?
+        .unwrap_or(64)
+        .clamp(1, 256);
+    let doc: Value = serde_json::from_str(&stored.raw_json)?;
+    let Some(dms_obj) = doc.get("dms_window").and_then(Value::as_object) else {
+        let payload = json!({
+            "handle": stored.handle_id.to_string(),
+            "offset": offset,
+            "total_single_count": 0,
+            "returned_single_count": 0,
+            "total_double_count": 0,
+            "returned_double_count": 0,
+            "has_more": false,
+            "dms_window": Value::Null,
+        });
+        return wrap_audit_resource_contents(uri, &payload);
+    };
+    let singles = dms_obj
+        .get("top_single_mutants")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let doubles = dms_obj
+        .get("top_double_mutants")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let total_single_count = singles.len();
+    let total_double_count = doubles.len();
+    let start_single = offset.min(total_single_count);
+    let start_double = offset.min(total_double_count);
+
+    loop {
+        let end_single = start_single.saturating_add(limit).min(total_single_count);
+        let end_double = start_double.saturating_add(limit).min(total_double_count);
+        let single_slice = &singles[start_single..end_single];
+        let double_slice = &doubles[start_double..end_double];
+        let has_more = end_single < total_single_count || end_double < total_double_count;
+
+        let mut dms_page = dms_obj.clone();
+        dms_page.insert("top_single_mutants".to_owned(), json!(single_slice));
+        dms_page.insert("top_double_mutants".to_owned(), json!(double_slice));
+
+        let mut payload = json!({
+            "handle": stored.handle_id.to_string(),
+            "offset": offset,
+            "total_single_count": total_single_count,
+            "returned_single_count": single_slice.len(),
+            "total_double_count": total_double_count,
+            "returned_double_count": double_slice.len(),
+            "has_more": has_more,
+            "dms_window": Value::Object(dms_page),
+        });
+        if has_more {
+            payload["next_offset"] = json!(offset.saturating_add(limit));
+        }
+        if fits_audit_resource_budget(uri, &payload)? || limit <= 1 {
+            return wrap_audit_resource_contents(uri, &payload);
+        }
+        limit = (limit / 2).max(1);
+    }
+}
+
 pub fn read_audit_resource_payload(
     store: &mut AuditReportStore,
     raw_uri: &str,
@@ -1103,7 +1210,7 @@ pub fn read_audit_resource_payload_with_policy(
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let Some((raw_handle, sub_path)) = path.split_once('/') else {
         anyhow::bail!(
-            "Incomplete audit resource URI '{uri}' (expected 'pvault://audit/@a_xxxx/<chain|variants|leaderboard|issues|post_crop|dna|raw>')"
+            "Incomplete audit resource URI '{uri}' (expected 'pvault://audit/@a_xxxx/<chain|variants|leaderboard|dms|issues|post_crop|dna|raw>')"
         );
     };
     let handle_id: AuditReportHandleId = raw_handle.parse().map_err(|_| {
@@ -1124,12 +1231,13 @@ pub fn read_audit_resource_payload_with_policy(
         match trimmed_sub {
             "variants" => read_audit_variants_view(&stored, uri, query),
             "leaderboard" => read_audit_leaderboard_view(&stored, uri, query),
+            "dms" => read_audit_dms_view(&stored, uri, query),
             "issues" | "diagnostics" => read_audit_issues_view(&stored, uri, query),
             "post_crop" => read_audit_post_crop_view(&stored, uri),
             "dna" => read_audit_dna_view(&stored, uri, query),
             "raw" => read_audit_raw_slice(&stored, uri, query),
             other => anyhow::bail!(
-                "Unknown audit resource sub-path '{other}'. Supported: chain/<chain_id>, variants, leaderboard, issues, diagnostics, post_crop, dna, raw"
+                "Unknown audit resource sub-path '{other}'. Supported: chain/<chain_id>, variants, leaderboard, dms, issues, diagnostics, post_crop, dna, raw"
             ),
         }
     }
@@ -1749,7 +1857,7 @@ fn read_workflows_guide() -> Value {
                     "Step 1: Call pvault_lookup_accession(query='<uniprot_id>') -> obtain cluster_id and full wild-type sequence.",
                     "Step 2: Call pvault_inspect_cluster(target=<cid>) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
                     "Step 3 (Batch Mutations): Call pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01=S100R','V02=A42V:K89E','V03=del54-56']) -> scores 1..=128 variants in 1 call via MSA+MPNN ΔE (drill down >8KiB via drill_down['leaderboard']).",
-                    "Step 4 (Windowed DMS): Call pvault_evaluate_construct(cluster=<cid>, sequence='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}, include_epistasis=true) -> audit ΔE fitness penalties and rank rescue mutations."
+                    "Step 4 (Windowed DMS): Call pvault_evaluate_construct(cluster=<cid>, sequence='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}, include_epistasis=true) -> audit ΔE fitness penalties and rank stabilizing single/double mutants (drill down >8KiB via drill_down['dms'])."
                 ]
             },
             {
@@ -1782,9 +1890,9 @@ fn read_scientific_accuracy_guide() -> Value {
         },
         "construct_audit_caveats": {
             "cofactors_3d_vs_apo": "3D-backed BioLiP2 holo-ligands: 90.9% prec, 93.8% rec, F1=0.923, 9.4% FPR. Apo/no-3D Pfam-EB + curated PROSITE: 95.8% prec, 71.9% rec, F1=0.821, 3.1% FPR — apo absence never rules out binding.",
-            "sap_8a": "Exposure-weighted Black & Mould surface hydrophobic triage (PROSS/SERp ranking; rho=0.316 vs Jain 2017 mAb HIC). Not a standalone mAb HIC/viscosity/developability classifier.",
+            "sap_8a": "Exposure-weighted Black & Mould surface hydrophobic patch triage (rho=0.316 vs Jain 2017 mAb HIC). Not a standalone mAb HIC/viscosity/developability classifier.",
             "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.492, 5.0% oversplit FPR); 30.8% recall on discontinuous/inserted domains.",
-            "evolution_and_indels": "Demand-gated CPU GEMME + Durbin HMM ensembled with ProteinMPNN 3D tied_ddg (fitness_source: msa_only | mpnn_3d_only | msa_plus_mpnn_3d; <=2,048 aa), closed-form mfDCA direct contacts, & SolubleMPNN PROSS rescue (pross_rescue_source). Abstains on missing 3D+MSA.",
+            "evolution_and_indels": "Demand-gated CPU GEMME + Durbin HMM ensembled with ProteinMPNN 3D tied_ddg (fitness_source: msa_only | mpnn_3d_only | msa_plus_mpnn_3d; <=2,048 aa) and closed-form mfDCA direct contacts. Abstains on missing 3D+MSA.",
             "n_degron": "Warning strictly on cleaved cytosolic neo-N-termini; intact Met1 is Info-only (Timms GPS rho=0.284, AUROC=0.682, MCC=0.216; 0% secreted FPR).",
             "host_compatibility": "HOST_EXPRESSION_INCOMPATIBILITY warns on explicit host mismatch for canonical leaders (Secreted/Membrane) and eukaryotic biologics with >=2 mature N-glyc sequons or native non-bacterial SP under e_coli+Secreted (requires tax.pvtax; silent on host=auto or missing taxonomy).",
             "state3di_v2": "Held-out CATH-S40 structural-search ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118."
@@ -1826,7 +1934,13 @@ mod tests {
             .as_array()
             .expect("resourceTemplates array")
             .clone();
-        assert_eq!(templates.len(), 13);
+        assert_eq!(templates.len(), 14);
+        assert!(
+            templates
+                .iter()
+                .any(|t| t["uriTemplate"].as_str() == Some("pvault://audit/{handle}/dms")),
+            "resources/templates/list must include pvault://audit/{{handle}}/dms"
+        );
         for tmpl in &templates {
             let uri_tmpl = tmpl["uriTemplate"].as_str().expect("uriTemplate");
             assert!(
@@ -2264,6 +2378,177 @@ mod tests {
             assert!(
                 acc_json.contains(required),
                 "pvault://guides/scientific-accuracy missing expected metric/caveat '{required}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mcp_guides_omit_retired_pross_serp_rescue_advertisements() {
+        let wf_json = serde_json::to_string(&read_workflows_guide())
+            .expect("workflows json")
+            .to_ascii_lowercase();
+        assert!(
+            !wf_json.contains("rescue") && !wf_json.contains("pross"),
+            "pvault://guides/workflows must not advertise retired PROSS rescue: {wf_json}"
+        );
+        let acc_json = serde_json::to_string(&read_scientific_accuracy_guide())
+            .expect("accuracy json")
+            .to_ascii_lowercase();
+        assert!(
+            !acc_json.contains("pross")
+                && !acc_json.contains("serp")
+                && !acc_json.contains("pross_rescue_source"),
+            "pvault://guides/scientific-accuracy must not advertise retired PROSS/SERp rescue: {acc_json}"
+        );
+    }
+
+    #[test]
+    fn test_audit_dms_resource_reads_lossless_and_paginates_under_16k() {
+        let mut singles = Vec::new();
+        let mut doubles = Vec::new();
+        for idx in 0..80usize {
+            let pos = (idx % 60) + 1;
+            singles.push(json!({
+                "rank": idx + 1,
+                "centroid_col": pos,
+                "construct_pos": pos,
+                "wt_aa": "A",
+                "mut_aa": "V",
+                "mutation_code": format!("A{pos}V"),
+                "composite_score": 2.5 - (idx as f64) * 0.01,
+                "msa_delta_e": 1.2,
+                "epistatic_penalty": 0.3,
+                "mpnn_3d_delta_e": 1.0,
+                "ultraconserved": false
+            }));
+            doubles.push(json!({
+                "rank": idx + 1,
+                "centroid_col_i": pos,
+                "construct_pos_i": pos,
+                "wt_i": "A",
+                "mut_i": "V",
+                "centroid_col_j": pos + 1,
+                "construct_pos_j": pos + 1,
+                "wt_j": "L",
+                "mut_j": "I",
+                "mutation_code": format!("A{pos}V+L{}I", pos + 1),
+                "composite_score": 3.0 - (idx as f64) * 0.01,
+                "delta_log_odds": 1.5,
+                "epistatic_synergy": 1.5 - (idx as f64) * 0.01,
+                "mutual_info_apc_bits": 0.42
+            }));
+        }
+        let doc = json!({
+            "vault": "sprot2503",
+            "dms_window": {
+                "coordinate_frame": "construct",
+                "span": { "start": 1, "end": 60 },
+                "window_cols": 60,
+                "evaluated_single_mutants": 1140,
+                "evaluated_double_mutants": 400,
+                "mutable_columns_count": 60,
+                "locked_columns_count": 0,
+                "top_single_mutants": singles,
+                "top_double_mutants": doubles,
+                "fitness_source": "msa_plus_mpnn_3d"
+            }
+        });
+        let mut store = AuditReportStore::new();
+        let handle = store
+            .insert(
+                Some("sprot2503".to_owned()),
+                Some(1),
+                1,
+                "no_issues_found".to_owned(),
+                std::sync::Arc::from(serde_json::to_string(&doc).expect("serialize")),
+            )
+            .expect("register");
+
+        let mut offset = 0usize;
+        let mut seen_singles = 0usize;
+        let mut seen_doubles = 0usize;
+        loop {
+            let uri = format!("pvault://audit/@{handle}/dms?offset={offset}");
+            let resp = read_audit_resource_payload(&mut store, &uri).expect("read dms page");
+            let encoded = serde_json::to_string(&JsonRpcResponse {
+                jsonrpc: "2.0".to_owned(),
+                id: json!(1),
+                result: Some(resp.clone()),
+                error: None,
+            })
+            .expect("encode rpc");
+            assert!(
+                encoded.len() < crate::MAX_MCP_RESPONSE_BYTES,
+                "dms resource frame {} B exceeded < 16,384 B ceiling",
+                encoded.len()
+            );
+            let body: Value =
+                serde_json::from_str(resp["contents"][0]["text"].as_str().expect("text"))
+                    .expect("parse dms page");
+            assert_eq!(body["total_single_count"], json!(80));
+            assert_eq!(body["total_double_count"], json!(80));
+            seen_singles += body["dms_window"]["top_single_mutants"]
+                .as_array()
+                .expect("singles")
+                .len();
+            seen_doubles += body["dms_window"]["top_double_mutants"]
+                .as_array()
+                .expect("doubles")
+                .len();
+            if body["has_more"].as_bool() == Some(true) {
+                offset = usize::try_from(body["next_offset"].as_u64().expect("next_offset"))
+                    .expect("usize");
+            } else {
+                break;
+            }
+        }
+        assert_eq!(seen_singles, 80);
+        assert_eq!(seen_doubles, 80);
+    }
+
+    #[test]
+    fn test_audit_issues_and_chain_views_filter_unrequested_pross_rescue_skipped() {
+        let doc = json!({
+            "vault": "sprot2503",
+            "chains": [{ "chain_id": 1, "header": "C1", "status": "no_issues_found" }],
+            "issues": [],
+            "checks": {
+                "skipped": [
+                    {
+                        "chain_id": 1,
+                        "code": "PROSS_RESCUE_SKIPPED",
+                        "reason": "Mutagenic 3D PROSS/SERp rescue variants not requested."
+                    },
+                    {
+                        "chain_id": 1,
+                        "code": "SURFACE_3D_SKIPPED",
+                        "reason": "No linked .p3d 3D structure resolved."
+                    }
+                ]
+            }
+        });
+        let mut store = AuditReportStore::new();
+        let handle = store
+            .insert(
+                Some("sprot2503".to_owned()),
+                None,
+                1,
+                "no_issues_found".to_owned(),
+                std::sync::Arc::from(serde_json::to_string(&doc).expect("serialize")),
+            )
+            .expect("register");
+
+        for suffix in ["issues", "chain/1"] {
+            let uri = format!("pvault://audit/@{handle}/{suffix}");
+            let resp = read_audit_resource_payload(&mut store, &uri).expect("read view");
+            let text = resp["contents"][0]["text"].as_str().expect("text");
+            assert!(
+                !text.contains("PROSS_RESCUE_SKIPPED"),
+                "{suffix} drill-down must omit unrequested PROSS_RESCUE_SKIPPED: {text}"
+            );
+            assert!(
+                text.contains("SURFACE_3D_SKIPPED"),
+                "{suffix} drill-down must preserve non-PROSS skipped checks: {text}"
             );
         }
     }

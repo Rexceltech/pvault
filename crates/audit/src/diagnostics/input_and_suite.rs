@@ -740,7 +740,7 @@ impl BatchDmsDiagOutcome {
                 span,
                 origin: DmsWindowUnalignedOrigin::SpanOutsideAlignedCore,
             })
-        } else if dms.top_single_mutants.is_empty() {
+        } else if dms.evaluated_single_mutants == 0 {
             Some(Self::DmsWindowAllLockedOrUnscoreable {
                 chain_id,
                 span,

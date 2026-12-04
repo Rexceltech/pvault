@@ -1620,7 +1620,10 @@ fn append_destabilizing_fitness_warning(
     };
     let score_clause = if summary.delta_e_total.is_finite() && summary.delta_e_total < -1.0 {
         format!("ΔE = {:+.2} < -1.00", summary.delta_e_total)
-    } else if let Some(mpnn_ddg) = summary.mpnn_3d_delta_e.filter(|m| m.is_finite() && *m < -1.0) {
+    } else if let Some(mpnn_ddg) = summary
+        .mpnn_3d_delta_e
+        .filter(|m| m.is_finite() && *m < -1.0)
+    {
         format!(
             "ΔE = {:+.2}, 3D MPNN ΔΔG = {mpnn_ddg:+.2} < -1.00",
             summary.delta_e_total

@@ -489,10 +489,10 @@ impl<S: VaultStorage> McpServer<S> {
 
     /// Tool 7: `pvault_evaluate_construct`
     /// Delegates monomer, multimer, *de novo*, batch-leaderboard, and windowed-DMS construct
-    /// evaluation directly to [`VaultService::audit_construct`], returning the normalized report
-    /// **100% untouched** when `<= 24,576 B` (`INV-MCP-AUDIT-24K-LOSSLESS-4`) or spilling the full
-    /// untouched JSON (`report_path` / `download_url` + session-scoped `@a_xxxx` drill-down handle)
-    /// alongside a `< 8,192 B` Executive Summary when `> 24,576 B` or `detail == "summary"`.
+    /// evaluation directly to [`VaultService::audit_construct`], returning the trimmed inline report
+    /// when `<= 8,192 B` (`INV-MCP-AUDIT-8K-COMPACT-3`) or spilling the full untouched JSON
+    /// (`report_path` / `download_url` + session-scoped `@a_xxxx` drill-down handle) alongside a
+    /// `<= 6,144 B` Executive Summary when `> 8,192 B` or `detail == "summary"`.
     pub(crate) fn tool_evaluate_construct_wire_for_id(
         &mut self,
         args: &Value,
@@ -1052,9 +1052,8 @@ fn try_stage1_and_stage2_inline_compaction(
                 ConstructAuditWirePayload::InlineEvidenceTrimmed(stage1_val)
             }));
         }
-        // `INV-MCP-AUDIT-24K-LOSSLESS-4`: once Stage-1 removes all `evidence_terms`, a non-DNA
-        // report whose base payload lands in `(16_383 B, 24_576 B]` retains its lossless 24 KiB
-        // inline ceiling rather than degrading to an `< 8,192 B` `ExecutiveSummary`.
+        // Once Stage-1 removes `evidence_terms`, retry the `<= 8,192 B` inline ceiling before
+        // degrading to the `<= 6,144 B` `ExecutiveSummary`.
         if !has_dna
             && wrap_lossless_tool_call_response(
                 req_id.clone(),

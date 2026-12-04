@@ -21,7 +21,8 @@ use crate::handle_store::{AuditHandlePolicy, AuditReportHandleId};
 #[cfg(test)]
 use pvault_audit::AuditDetailLevel;
 use pvault_audit::{
-    AuditIssueCode, AuditIssueSeverity, ConstructAuditReportDto, ConstructNoveltyStatus,
+    AuditChecksSummaryDto, AuditIssueCode, AuditIssueSeverity, AuditSkippedCode,
+    ConstructAuditReportDto, ConstructNoveltyStatus, SkippedCheckDto,
 };
 use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
 use pvault_core::dna::DnaEditReason;
@@ -117,15 +118,19 @@ const fn is_scored_status(status: &BatchVariantStatus) -> bool {
 }
 
 /// Compact inline leaderboard row emitted inside [`McpAuditExecutiveSummaryResponse`] when a
-/// large batch audit spills past `24,576 B` (`INV-MCP-BATCH-LEADERBOARD-DELIVERY-4`, `RM-171`).
+/// large batch audit spills past `8,192 B` (`INV-MCP-BATCH-LEADERBOARD-DELIVERY-4`, `RM-171`).
+///
+/// Serialized JSON field names match [`pvault_core::epistasis::ConstructBatchRankEntry`] 1:1
+/// (`construct_label`, `composite_score`, `effect_class`, `ultraconserved_violations`) so crossing
+/// the `8 KiB` inline cutoff never renames keys.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct CompactBatchRankRowDto {
     pub(crate) rank: u16,
-    pub(crate) label: String,
+    pub(crate) construct_label: String,
     #[serde(skip_serializing_if = "is_scored_status")]
     pub(crate) status: BatchVariantStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) score: Option<f32>,
+    pub(crate) composite_score: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) msa_delta_e: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,9 +138,9 @@ pub(crate) struct CompactBatchRankRowDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mpnn_3d_delta_e: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) effect: Option<MutationalEffectClass>,
+    pub(crate) effect_class: Option<MutationalEffectClass>,
     #[serde(skip_serializing_if = "is_zero_u16")]
-    pub(crate) violations: u16,
+    pub(crate) ultraconserved_violations: u16,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) unscored_positions: Vec<ConstructPos1>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,8 +213,59 @@ pub(crate) struct McpAuditInlineTrimConfig {
     pub(crate) compact_batch_or_dms_parent: bool,
 }
 
+/// Returns `true` iff `entry` is an opt-out `PROSS_RESCUE_SKIPPED` ("not requested") abstention.
+///
+/// `include_rescue` is intentionally retired from the lean MCP surface (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`),
+/// so MCP projections suppress this unrequestable skip while CLI/REST canonical reports retain it.
+#[inline]
+#[must_use]
+pub(crate) fn is_unrequested_pross_rescue_skip(entry: &SkippedCheckDto) -> bool {
+    entry.code == AuditSkippedCode::ProssRescueSkipped
+        && entry.reason.to_ascii_lowercase().contains("not requested")
+}
+
+/// JSON-level counterpart of [`is_unrequested_pross_rescue_skip`] for MCP `resources/read` views.
+#[inline]
+#[must_use]
+pub(crate) fn is_unrequested_pross_rescue_skip_json(entry: &Value) -> bool {
+    entry.get("code").and_then(Value::as_str) == Some(AuditSkippedCode::ProssRescueSkipped.as_str())
+        && entry
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.to_ascii_lowercase().contains("not requested"))
+}
+
+/// Filters unrequested `PROSS_RESCUE_SKIPPED` entries from `checks.skipped` (and `post_crop.checks.skipped`)
+/// on an MCP-projected [`ConstructAuditReportDto`], keeping `skipped_count` coherent.
+pub(crate) fn strip_unrequested_pross_rescue_skips(report: &mut ConstructAuditReportDto) {
+    let before = report.checks.skipped.len();
+    report
+        .checks
+        .skipped
+        .retain(|s| !is_unrequested_pross_rescue_skip(s));
+    let removed = before.saturating_sub(report.checks.skipped.len());
+    report.skipped_count = report.skipped_count.saturating_sub(removed);
+    if let Some(ref mut pc) = report.post_crop {
+        pc.checks
+            .skipped
+            .retain(|s| !is_unrequested_pross_rescue_skip(s));
+    }
+}
+
+#[inline]
+#[must_use]
+fn has_mcp_visible_checks(checks: &AuditChecksSummaryDto) -> bool {
+    !checks.passed.is_empty()
+        || !checks.chain_passed.is_empty()
+        || checks
+            .skipped
+            .iter()
+            .any(|s| !is_unrequested_pross_rescue_skip(s))
+}
+
 /// Applies the default MCP inline wire trim to a cloned [`ConstructAuditReportDto`]:
-/// 1. Omits repetitive `checks.chain_passed` (keeping `checks.skipped` always-on & `pass_count` intact).
+/// 1. Omits repetitive `checks.chain_passed` and unrequestable MCP `PROSS_RESCUE_SKIPPED` ("not requested")
+///    entries (keeping all other `checks.skipped`, `skipped_count`, and `pass_count` coherent).
 /// 2. Omits `chains[].epistasis` unless `cfg.explicit_include_epistasis == true`.
 /// 3. On batch/DMS calls (`cfg.compact_batch_or_dms_parent`), compacts bulky parent chain
 ///    sub-objects (`surface_audit`, `buffer_audit`, `cleavage_profile`, `domains`, `cofactors`,
@@ -224,6 +280,7 @@ pub(crate) fn apply_default_mcp_inline_trim(
     if let Some(ref mut pc) = report.post_crop {
         pc.checks.chain_passed.clear();
     }
+    strip_unrequested_pross_rescue_skips(report);
     for ch in &mut report.chains {
         if let Some(ref mut buf) = ch.buffer_audit {
             buf.strip_titration_curves();
@@ -294,7 +351,7 @@ pub(crate) fn build_audit_drilldown_map(
             format!("pvault://audit/@{handle}/chain/{{chain_id}}"),
         );
     }
-    if !report.issues.is_empty() || !report.checks.is_empty() {
+    if !report.issues.is_empty() || has_mcp_visible_checks(&report.checks) {
         map.insert(
             "issues".to_owned(),
             format!("pvault://audit/@{handle}/issues?offset=0"),
@@ -319,6 +376,9 @@ pub(crate) fn build_audit_drilldown_map(
             "leaderboard".to_owned(),
             format!("pvault://audit/@{handle}/leaderboard?offset=0"),
         );
+    }
+    if report.dms_window.is_some() {
+        map.insert("dms".to_owned(), format!("pvault://audit/@{handle}/dms"));
     }
     if report.post_crop.is_some() {
         map.insert(
@@ -429,17 +489,17 @@ fn build_compact_leaderboard_rows(
         .take(take_n)
         .map(|entry| CompactBatchRankRowDto {
             rank: entry.rank,
-            label: truncate_header_utf8(
+            construct_label: truncate_header_utf8(
                 &entry.construct_label,
                 MAX_SUMMARY_LEADERBOARD_LABEL_CHARS,
             ),
             status: entry.status,
-            score: entry.composite_score,
+            composite_score: entry.composite_score,
             msa_delta_e: entry.msa_delta_e,
             epistatic_penalty: entry.epistatic_penalty,
             mpnn_3d_delta_e: entry.mpnn_3d_delta_e,
-            effect: entry.effect_class,
-            violations: entry.ultraconserved_violations,
+            effect_class: entry.effect_class,
+            ultraconserved_violations: entry.ultraconserved_violations,
             unscored_positions: entry.unscored_positions.clone(),
             top_defect: entry.top_defect.clone(),
             site: entry.site.clone(),
@@ -489,6 +549,13 @@ pub(crate) fn build_executive_summary_under_budget(
     let drill_down = spill
         .report_handle
         .map_or_else(BTreeMap::new, |h| build_audit_drilldown_map(h, report));
+    let unrequested_pross_skips = report
+        .checks
+        .skipped
+        .iter()
+        .filter(|s| is_unrequested_pross_rescue_skip(s))
+        .count();
+    let mcp_skipped_count = report.skipped_count.saturating_sub(unrequested_pross_skips);
     let mut summary = McpAuditExecutiveSummaryResponse {
         vault: report.vault.clone(),
         cluster_id,
@@ -503,7 +570,7 @@ pub(crate) fn build_executive_summary_under_budget(
             warnings: report.warning_count,
             info: report.info_count,
             passed: report.pass_count,
-            skipped: report.skipped_count,
+            skipped: mcp_skipped_count,
         },
         top_issue_codes: collect_top_issue_codes(report, None, MAX_REPORT_TOP_ISSUE_CODES),
         chains: build_chain_summaries(report),
@@ -781,9 +848,9 @@ pub(crate) fn compact_dna_report_for_inline_budget(
     }
 }
 
-/// Decides whether `inline_resp` can be returned untouched under its active envelope ceiling
-/// (`<= 16,383 B` when `report.dna.is_some()` or `report_has_evidence_terms(&report)`, `<= 24,576 B`
-/// otherwise) or must spill (`INV-MCP-AUDIT-24K-LOSSLESS-4`, `INV-DNA-MCP-BUDGET-5`, `INV-5.1`).
+/// Decides whether `inline_resp` can be returned untouched under its active `<= 8,192 B` envelope
+/// ceiling (`MAX_MCP_CONSTRUCT_AUDIT_BYTES`) or must spill (`INV-MCP-AUDIT-8K-COMPACT-3`,
+/// `INV-DNA-MCP-BUDGET-5`, `INV-5.1`).
 #[cfg(test)]
 pub(crate) fn evaluate_inline_or_spill(
     inline_resp: &McpAuditInlineResponse,
@@ -1333,5 +1400,312 @@ mod tests {
             summary_val["drill_down"].get("dna").is_none(),
             "Executive summary must omit drill_down['dna'] when all chains skipped DNA optimization"
         );
+    }
+
+    fn make_synthetic_batch_report(count: usize) -> ConstructAuditReportDto {
+        use pvault_core::epistasis::{
+            BatchLeaderboardMeta, BatchRankingMode, ConstructBatchRankEntry, FitnessSource,
+        };
+
+        let mut rep = make_synthetic_report(1, 0);
+        rep.batch_leaderboard_meta = Some(BatchLeaderboardMeta {
+            ranking_mode: BatchRankingMode::ParentAnchored,
+            fitness_source: FitnessSource::MsaPlusMpnn3d,
+            neff: Some(42.0),
+            mpnn_model: Some("ProteinMPNN".to_owned()),
+            multi_mutant_mode: None,
+        });
+        rep.batch_leaderboard = Some(
+            (0..count)
+                .map(|idx| ConstructBatchRankEntry {
+                    rank: u16::try_from(idx + 1).expect("rank"),
+                    construct_idx: u16::try_from(idx).expect("idx"),
+                    construct_label: format!("V{idx:02}_S100R"),
+                    status: BatchVariantStatus::Scored,
+                    mutated_sites: 1,
+                    composite_score: Some(1.25 - (idx as f32) * 0.05),
+                    msa_delta_e: Some(0.8),
+                    epistatic_penalty: Some(-0.1),
+                    mpnn_3d_delta_e: Some(0.55),
+                    ultraconserved_violations: 1,
+                    effect_class: Some(MutationalEffectClass::Beneficial),
+                    unscored_positions: Vec::new(),
+                    top_defect: None,
+                    site: Some("100:buried".to_owned()),
+                    delta_mass_da: Some(69.0691),
+                    breaks_3d_disulfide: false,
+                    mpnn_3d_status: None,
+                    unmodeled_3d_sites: Vec::new(),
+                })
+                .collect(),
+        );
+        rep
+    }
+
+    #[test]
+    fn batch_leaderboard_canonical_keys_identical_across_inline_spilled_and_resource() {
+        let rep = make_synthetic_batch_report(40);
+        let mut small_rep = rep.clone();
+        small_rep
+            .batch_leaderboard
+            .as_mut()
+            .expect("lb")
+            .truncate(2);
+        let mk_inline = |report| McpAuditInlineResponse {
+            cluster_id: Some(10),
+            report_handle: None,
+            report_path: None,
+            download_url: None,
+            report_bytes: None,
+            report,
+        };
+        let (inline_val, _) =
+            serialize_normalized_audit_json(&mk_inline(small_rep)).expect("inline json");
+        let (_, full_raw) =
+            serialize_normalized_audit_json(&mk_inline(rep.clone())).expect("full json");
+
+        let mut store = AuditReportStore::new();
+        let handle = maybe_register_audit_handle(
+            AuditHandlePolicy::Enabled,
+            &mut store,
+            &rep,
+            Some(10),
+            Arc::from(full_raw.as_str()),
+        )
+        .expect("handle");
+        let summary_val = build_executive_summary_under_budget(
+            &rep,
+            Some(10),
+            AuditSummaryReason::PayloadExceededBudget,
+            AuditSpillPointers {
+                report_handle: Some(handle),
+                report_path: None,
+                download_url: None,
+                report_bytes: full_raw.len(),
+            },
+            &json!(11),
+        )
+        .expect("summary");
+        let wrapped = wrap_lossless_tool_call_response(
+            json!(11),
+            summary_val.clone(),
+            MAX_MCP_AUDIT_SUMMARY_BYTES,
+        )
+        .expect("wrap")
+        .expect("summary fits <= 6,144 B");
+        assert!(wrapped.len() <= MAX_MCP_AUDIT_SUMMARY_BYTES);
+
+        let res_resp = crate::resources::read_audit_resource_payload(
+            &mut store,
+            &format!("pvault://audit/@{handle}/leaderboard?offset=0&limit=4"),
+        )
+        .expect("read leaderboard");
+        let res_val: Value =
+            serde_json::from_str(res_resp["contents"][0]["text"].as_str().expect("text"))
+                .expect("parse leaderboard");
+
+        for (surface, row) in [
+            ("inline", &inline_val["batch_leaderboard"][0]),
+            ("spilled_summary", &summary_val["batch_leaderboard"][0]),
+            ("resource_leaderboard", &res_val["batch_leaderboard"][0]),
+        ] {
+            assert_eq!(row["construct_label"], json!("V00_S100R"), "{surface}");
+            assert!(row["composite_score"].as_f64().is_some(), "{surface}");
+            assert_eq!(row["effect_class"], json!("beneficial"), "{surface}");
+            assert_eq!(row["ultraconserved_violations"], json!(1), "{surface}");
+            for forbidden in ["label", "score", "effect", "violations"] {
+                assert!(
+                    row.get(forbidden).is_none(),
+                    "{surface} must never emit legacy renamed key '{forbidden}': {row}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_projection_suppresses_unrequested_pross_rescue_skipped_with_count_coherence() {
+        let mut rep = make_synthetic_report(1, 0);
+        rep.checks.skipped = vec![
+            SkippedCheckDto {
+                chain_id: Some(1),
+                code: AuditSkippedCode::ProssRescueSkipped,
+                reason: "Mutagenic 3D PROSS/SERp rescue variants not requested.".to_owned(),
+            },
+            SkippedCheckDto {
+                chain_id: None,
+                code: AuditSkippedCode::ProssRescueSkipped,
+                reason:
+                    "All 2 unique chains: mutagenic 3D PROSS/SERp rescue variants not requested."
+                        .to_owned(),
+            },
+            SkippedCheckDto {
+                chain_id: Some(1),
+                code: AuditSkippedCode::Surface3dSkipped,
+                reason: "No linked .p3d 3D structure resolved.".to_owned(),
+            },
+        ];
+        rep.skipped_count = rep.checks.skipped.len();
+
+        let mut trimmed = rep.clone();
+        let _ = apply_default_mcp_inline_trim(&mut trimmed, McpAuditInlineTrimConfig::default());
+        assert_eq!(trimmed.checks.skipped.len(), 1);
+        assert_eq!(trimmed.skipped_count, 1);
+        assert_eq!(
+            trimmed.checks.skipped[0].code,
+            AuditSkippedCode::Surface3dSkipped
+        );
+
+        let handle = AuditReportHandleId::new(12).expect("handle");
+        let summary = build_executive_summary_under_budget(
+            &rep,
+            None,
+            AuditSummaryReason::RequestedSummary,
+            AuditSpillPointers {
+                report_handle: Some(handle),
+                report_path: None,
+                download_url: None,
+                report_bytes: 9_000,
+            },
+            &json!(12),
+        )
+        .expect("summary");
+        assert_eq!(summary["summary_counts"]["skipped_count"], json!(1));
+        assert!(
+            !serde_json::to_string(&summary)
+                .expect("ser")
+                .contains("PROSS_RESCUE_SKIPPED")
+        );
+    }
+
+    fn make_synthetic_dms_report(n_singles: usize, n_doubles: usize) -> ConstructAuditReportDto {
+        use pvault_core::epistasis::{
+            DmsDoubleMutantEntry, DmsSingleMutantEntry, DmsWindowTarget, FitnessSource,
+        };
+        use pvault_core::types::{CentroidCol1, ConstructSpan1};
+
+        let mut rep = make_synthetic_report(1, 0);
+        let singles: Vec<DmsSingleMutantEntry> = (0..n_singles)
+            .map(|i| {
+                let p = u16::try_from((i % 20) + 1).expect("pos");
+                DmsSingleMutantEntry {
+                    rank: u16::try_from(i + 1).expect("rank"),
+                    centroid_col: CentroidCol1::new(p),
+                    construct_pos: ConstructPos1::new(p),
+                    wt_aa: 'A',
+                    mut_aa: 'V',
+                    mutation_code: format!("A{p}V"),
+                    composite_score: 2.0 - (i as f32) * 0.02,
+                    msa_delta_e: Some(1.1),
+                    epistatic_penalty: Some(0.2),
+                    mpnn_3d_delta_e: Some(0.7),
+                    ultraconserved: false,
+                    redox_cys_warning: false,
+                }
+            })
+            .collect();
+        let doubles: Vec<DmsDoubleMutantEntry> = (0..n_doubles)
+            .map(|i| {
+                let p = u16::try_from((i % 18) + 1).expect("pos");
+                DmsDoubleMutantEntry {
+                    rank: u16::try_from(i + 1).expect("rank"),
+                    centroid_col_i: CentroidCol1::new(p).expect("ci"),
+                    construct_pos_i: ConstructPos1::new(p),
+                    wt_i: 'A',
+                    mut_i: 'V',
+                    centroid_col_j: CentroidCol1::new(p + 1).expect("cj"),
+                    construct_pos_j: ConstructPos1::new(p + 1),
+                    wt_j: 'L',
+                    mut_j: 'I',
+                    mutation_code: format!("A{p}V+L{}I", p + 1),
+                    composite_score: 2.8 - (i as f32) * 0.03,
+                    delta_log_odds: 1.5,
+                    epistatic_synergy: 1.3 - (i as f32) * 0.03,
+                    mutual_info_apc_bits: 0.35,
+                    redox_cys_warning: false,
+                }
+            })
+            .collect();
+        rep.dms_window = Some(WindowedDmsReport {
+            target: DmsWindowTarget::Construct {
+                span: ConstructSpan1::from_raw_1based(1, 20).expect("span"),
+            },
+            centroid_span: None,
+            window_cols: 20,
+            evaluated_single_mutants: 380,
+            evaluated_double_mutants: 200,
+            mutable_columns_count: 20,
+            locked_columns_count: 0,
+            locked_positions: Vec::new(),
+            unaligned_positions: Vec::new(),
+            top_single_mutants: singles,
+            top_double_mutants: doubles,
+            fitness_source: Some(FitnessSource::MsaPlusMpnn3d),
+            oxidizing_redox_cys_note: None,
+        });
+        rep
+    }
+
+    #[test]
+    fn spilled_dms_summary_populates_dms_drilldown_and_reads_lossless_under_16k() {
+        let rep = make_synthetic_dms_report(36, 18);
+        let full_resp = McpAuditInlineResponse {
+            cluster_id: Some(10),
+            report_handle: None,
+            report_path: None,
+            download_url: None,
+            report_bytes: None,
+            report: rep.clone(),
+        };
+        let (_, full_raw) = serialize_normalized_audit_json(&full_resp).expect("full raw");
+        let mut store = AuditReportStore::new();
+        let handle = maybe_register_audit_handle(
+            AuditHandlePolicy::Enabled,
+            &mut store,
+            &rep,
+            Some(10),
+            Arc::from(full_raw.as_str()),
+        )
+        .expect("handle");
+
+        let summary_val = build_executive_summary_under_budget(
+            &rep,
+            Some(10),
+            AuditSummaryReason::PayloadExceededBudget,
+            AuditSpillPointers {
+                report_handle: Some(handle),
+                report_path: None,
+                download_url: None,
+                report_bytes: full_raw.len(),
+            },
+            &json!(13),
+        )
+        .expect("summary");
+        assert!(
+            summary_val["omitted_dms_count"].as_u64().unwrap_or(0) > 0,
+            "large DMS report must trim entries in executive summary: {summary_val}"
+        );
+        let expected_dms_uri = format!("pvault://audit/@{handle}/dms");
+        assert_eq!(summary_val["drill_down"]["dms"], json!(expected_dms_uri));
+
+        let dms_res = crate::resources::read_audit_resource_payload(&mut store, &expected_dms_uri)
+            .expect("read dms drill-down");
+        let dms_raw = serde_json::to_string(&dms_res).expect("ser");
+        assert!(dms_raw.len() < crate::MAX_MCP_RESPONSE_BYTES);
+        let dms_body: Value =
+            serde_json::from_str(dms_res["contents"][0]["text"].as_str().expect("text"))
+                .expect("parse dms");
+        assert_eq!(
+            dms_body["dms_window"]["top_single_mutants"]
+                .as_array()
+                .map(Vec::len),
+            Some(36)
+        );
+        assert_eq!(
+            dms_body["dms_window"]["top_double_mutants"]
+                .as_array()
+                .map(Vec::len),
+            Some(18)
+        );
+        assert_eq!(dms_body["has_more"], json!(false));
     }
 }

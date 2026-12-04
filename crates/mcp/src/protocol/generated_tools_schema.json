@@ -301,7 +301,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Audit WT/mutant constructs (sequence/parent/cluster), score 1..=128 mutations (batch_leaderboard), scan DMS (dms_window), or synthesize rescue/DNA.",
+      "description": "Audit WT/mutant constructs (sequence/parent/cluster), score 1..=128 mutations (batch_leaderboard), scan DMS (dms_window), or synthesize codon-optimized DNA.",
       "inputSchema": {
         "properties": {
           "cluster": {

@@ -2064,12 +2064,25 @@ fn test_s3a_non_canonical_residues_abstain_without_tyrosine_aliasing() {
         assert_eq!(wt_delta.delta_e_indep, 0.0);
         assert_eq!(wt_delta.delta_e_total, 0.0);
 
-        // 4. Windowed DMS with non-canonical ref residue must use 0.0 baseline (never -(-9.5) = +9.5)
+        // 4. Windowed DMS with non-canonical ref residue must use 0.0 baseline (never -(-9.5) = +9.5):
+        //    unfiltered sweep scores `non_canon -> WT` as 0.0 (not +9.5), and public `top_single_mutants`
+        //    is empty because no substitution is strictly stabilizing (> 0.0).
         let dms_rep = table
             .scan_windowed_dms(Some(&seq_1to1), 4, 4, 20)
             .expect("dms with non-canonical ref");
-        let to_wt = dms_rep
-            .top_single_mutants
+        assert!(
+            dms_rep.top_single_mutants.is_empty(),
+            "non-canonical {non_canon:?} must not alias to Y (-9.5) and emit spurious stabilizing mutations"
+        );
+        let raw_singles = table
+            .sweep_window_single_mutants_unfiltered(
+                Some(&seq_1to1),
+                4,
+                4,
+                WindowedDmsScanOptions::default(),
+            )
+            .expect("raw sweep");
+        let to_wt = raw_singles
             .iter()
             .find(|m| m.mut_aa == centroid[3].to_char())
             .expect("wt candidate");
@@ -4088,23 +4101,34 @@ fn rw1_dms_mutable_only_singles_doubles_prefilter_over_24_and_mpnn_3d_only() {
 
     // 1. Mixed window (1..=12): locked cols 1..=8 excluded from BOTH singles and doubles, AND
     //    pre-cap filtering preserves mutable double mutants on cols 9..=12 despite 28 locked pairs!
+    //    Introduce one suboptimal residue at mutable col 10 (index 9) so stabilizing singles (> 0.0)
+    //    surface alongside the coupled double mutants on cols 9..=12.
+    let mut query_mixed = centroid.clone();
+    query_mixed[9] = if centroid[9] == Residue::W {
+        Residue::P
+    } else {
+        Residue::W
+    };
     let rep = table
-        .scan_windowed_dms_with_extra_locks(Some(&centroid), 1, 12, 16, Some(&pocket_lock))
+        .scan_windowed_dms_with_extra_locks(Some(&query_mixed), 1, 12, 16, Some(&pocket_lock))
         .expect("dms mixed");
     assert_eq!(rep.locked_columns_count, 8);
     assert_eq!(rep.mutable_columns_count, 4);
     assert_eq!(rep.locked_positions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(!rep.top_single_mutants.is_empty());
+    assert!(rep.top_single_mutants.iter().all(|e| {
+        !e.ultraconserved
+            && e.composite_score > 0.0
+            && e.construct_pos.is_some_and(|p| p.get() >= 9)
+    }));
+    let rep_coupled = table
+        .scan_windowed_dms_with_extra_locks(Some(&centroid), 1, 12, 16, Some(&pocket_lock))
+        .expect("dms mixed centroid");
     assert!(
-        rep.top_single_mutants
-            .iter()
-            .all(|e| { !e.ultraconserved && e.construct_pos.is_some_and(|p| p.get() >= 9) })
-    );
-    assert!(
-        !rep.top_double_mutants.is_empty(),
+        !rep_coupled.top_double_mutants.is_empty(),
         "Pre-cap locked-pair filtering must preserve mutable coupled pairs on cols 9..=12 even with 28 locked pairs"
     );
-    assert!(rep.top_double_mutants.iter().all(|e| {
+    assert!(rep_coupled.top_double_mutants.iter().all(|e| {
         e.construct_pos_i.is_some_and(|p| p.get() >= 9)
             && e.construct_pos_j.is_some_and(|p| p.get() >= 9)
     }));
@@ -4511,11 +4535,18 @@ fn rm153_cross_surface_single_mutation_parity() {
         msa_sum.delta_e_epistatic,
         batch_ctx,
     );
-    let dms_rep = table
-        .scan_windowed_dms_with_options(Some(&centroid), pos1, pos1, 20, None, Some(batch_ctx))
-        .expect("dms window");
-    let dms_entry = dms_rep
-        .top_single_mutants
+    let dms_raw = table
+        .sweep_window_single_mutants_unfiltered(
+            Some(&centroid),
+            pos1,
+            pos1,
+            WindowedDmsScanOptions {
+                mpnn_context: Some(batch_ctx),
+                ..WindowedDmsScanOptions::default()
+            },
+        )
+        .expect("dms window raw");
+    let dms_entry = dms_raw
         .iter()
         .find(|e| e.mut_aa == 'W')
         .expect("W entry in DMS window");
@@ -4524,6 +4555,13 @@ fn rm153_cross_surface_single_mutation_parity() {
     assert!((fit_ens.delta_e_total - expected).abs() < 1e-5);
     assert!(((b_ind + b_epi) - expected).abs() < 1e-5);
     assert!((dms_entry.composite_score - expected).abs() < 1e-5);
+    let dms_rep = table
+        .scan_windowed_dms_with_options(Some(&centroid), pos1, pos1, 20, None, Some(batch_ctx))
+        .expect("dms window");
+    assert_eq!(
+        dms_rep.top_single_mutants.iter().any(|e| e.mut_aa == 'W'),
+        expected > 0.0
+    );
 }
 
 #[test]
@@ -5335,22 +5373,19 @@ fn a3_cross_surface_four_way_parity_wt_eq_centroid() {
             )
             .expect("batch")
             .entries;
-        let dms_rep = fx
+        let dms_raw = fx
             .table
-            .scan_windowed_dms_with_options(
+            .sweep_window_single_mutants_unfiltered(
                 Some(&fx.centroid),
                 pos1,
                 pos1,
-                20,
-                None,
-                Some(batch_ctx),
+                WindowedDmsScanOptions {
+                    mpnn_context: Some(batch_ctx),
+                    ..WindowedDmsScanOptions::default()
+                },
             )
-            .expect("dms");
-        let dms_entry = dms_rep
-            .top_single_mutants
-            .iter()
-            .find(|e| e.mut_aa == 'W')
-            .expect("W entry");
+            .expect("dms raw");
+        let dms_entry = dms_raw.iter().find(|e| e.mut_aa == 'W').expect("W entry");
         let expected = c_ind + c_epi;
         assert!(((wt_i + wt_e) - expected).abs() < 1e-5);
         assert!((fit_ens.delta_e_total - expected).abs() < 1e-5);
@@ -5542,13 +5577,22 @@ fn a3_dms_coupled_double_opposite_sign_matches_single_sum() {
     let rep = coupled_table
         .scan_windowed_dms_with_options(Some(&centroid), 5, 11, 200, None, Some(batch_ctx))
         .expect("dms coupled");
-    let s_a = rep
-        .top_single_mutants
+    let raw_singles = coupled_table
+        .sweep_window_single_mutants_unfiltered(
+            Some(&centroid),
+            5,
+            11,
+            WindowedDmsScanOptions {
+                mpnn_context: Some(batch_ctx),
+                ..WindowedDmsScanOptions::default()
+            },
+        )
+        .expect("dms raw singles");
+    let s_a = raw_singles
         .iter()
         .find(|e| e.construct_pos.map(ConstructPos1::get) == Some(5) && e.mut_aa == mut_a.to_char())
         .expect("single a");
-    let s_b = rep
-        .top_single_mutants
+    let s_b = raw_singles
         .iter()
         .find(|e| {
             e.construct_pos.map(ConstructPos1::get) == Some(11) && e.mut_aa == mut_b.to_char()
@@ -7015,10 +7059,12 @@ fn tier1_oxidizing_dms_redox_cys_warning_and_metal_site_token() {
 
     // OxidizingDisulfide DMS flags unpaired `-> Cys` across MsaOnly and Mpnn3dOnly
     // while keeping raw mpnn_3d_delta_e transparent and clamping positive apo-MPNN boost on pos 7 (idx 6).
+    let mut subopt_seq = fx.centroid.clone();
+    subopt_seq[6] = Residue::W;
     let dms_msa = fx
         .table
         .scan_windowed_dms_with_safety(
-            Some(&fx.centroid),
+            Some(&subopt_seq),
             7,
             7,
             20,
@@ -7028,22 +7074,42 @@ fn tier1_oxidizing_dms_redox_cys_warning_and_metal_site_token() {
             },
         )
         .expect("msa-only oxidizing dms");
-    assert!(dms_msa.oxidizing_redox_cys_note.is_some());
+    // Unfiltered sweep checks redox flag on `-> C` even if C is not in top-3 stabilizing choices
+    let raw_msa_ox = fx
+        .table
+        .sweep_window_single_mutants_unfiltered(
+            Some(&subopt_seq),
+            7,
+            7,
+            WindowedDmsScanOptions {
+                redox_regime: CompartmentRedoxRegime::OxidizingDisulfide,
+                ..WindowedDmsScanOptions::default()
+            },
+        )
+        .expect("raw msa ox");
     assert!(
-        dms_msa
-            .top_single_mutants
+        raw_msa_ox
             .iter()
             .any(|e| e.mut_aa == 'C' && e.redox_cys_warning)
     );
     assert!(
-        dms_msa
-            .top_single_mutants
+        raw_msa_ox
             .iter()
             .filter(|e| e.mut_aa != 'C')
             .all(|e| !e.redox_cys_warning)
     );
+    assert_eq!(
+        dms_msa.oxidizing_redox_cys_note.is_some(),
+        dms_msa
+            .top_single_mutants
+            .iter()
+            .any(|e| e.redox_cys_warning)
+    );
 
-    let dms_3d = scan_windowed_dms_mpnn_3d_only_with_safety(
+    // Mpnn3dOnly: positive apo-MPNN boost on cofactor-blind pos 7 (idx 6) is clamped to 0.0,
+    // so W does not enter stabilizing `top_single_mutants` (> 0.0), while a non-blind site with
+    // positive `-> C` emits `redox_cys_warning` and `oxidizing_redox_cys_note`.
+    let dms_3d_blind = scan_windowed_dms_mpnn_3d_only_with_safety(
         &fx.centroid,
         &fx.mapping,
         &fx.mpnn,
@@ -7052,20 +7118,31 @@ fn tier1_oxidizing_dms_redox_cys_warning_and_metal_site_token() {
         safety,
     )
     .expect("mpnn3d oxidizing + cofactor-blind dms");
-    let w_3d = dms_3d
-        .top_single_mutants
-        .iter()
-        .find(|e| e.mut_aa == 'W')
-        .expect("W entry");
-    assert_eq!(
-        w_3d.composite_score, 0.0,
-        "Positive apo-MPNN clamped in 3d-only"
-    );
     assert!(
-        w_3d.mpnn_3d_delta_e.is_some_and(|v| v > 1.0),
-        "Raw mpnn_3d_delta_e telemetry stays transparent"
+        !dms_3d_blind
+            .top_single_mutants
+            .iter()
+            .any(|e| e.mut_aa == 'W'),
+        "Positive apo-MPNN clamped to 0.0 on cofactor-blind site must not surface as stabilizing"
     );
-    assert!(dms_3d.oxidizing_redox_cys_note.is_some());
+    let mut mpnn_cys = fx.mpnn.clone();
+    mpnn_cys[5][Residue::C.as_usize()] = mpnn_cys[5][fx.centroid[5].as_usize()] + 2.5;
+    let dms_3d_cys = scan_windowed_dms_mpnn_3d_only_with_safety(
+        &fx.centroid,
+        &fx.mapping,
+        &mpnn_cys,
+        (6, 6, 20),
+        None,
+        safety,
+    )
+    .expect("mpnn3d oxidizing -> C");
+    assert!(
+        dms_3d_cys
+            .top_single_mutants
+            .iter()
+            .any(|e| e.mut_aa == 'C' && e.redox_cys_warning)
+    );
+    assert!(dms_3d_cys.oxidizing_redox_cys_note.is_some());
 
     // 3. Site1dFlags::METAL_LIGAND renders "metal" token in site context string.
     let mut track = PerResidue3dSiteTrack::empty(4);
@@ -7396,15 +7473,7 @@ fn assert_ki08_five_way_parity_site(
         assert_eq!(cand_row.mpnn_3d_delta_e, None);
     }
 
-    let dms = table
-        .scan_windowed_dms_with_options(Some(parent_wt), pos1, pos1, 20, None, Some(batch_ctx))
-        .expect("dms");
-    let dms_score = dms
-        .top_single_mutants
-        .iter()
-        .find(|e| e.mut_aa == 'W')
-        .expect("W dms")
-        .composite_score;
+    let dms_score = raw_dms_single_w_score(table, parent_wt, pos1, batch_ctx);
     for (surf, got) in [
         ("wt_delta", wt_i + wt_e),
         ("construct", fit_ens.delta_e_total),
@@ -7416,6 +7485,29 @@ fn assert_ki08_five_way_parity_site(
             "[{label} pos={pos0} {surf}] got={got} expected={expected}"
         );
     }
+}
+
+fn raw_dms_single_w_score(
+    table: &HoistedClusterEpistasisTable,
+    parent_wt: &[Residue],
+    pos1: u16,
+    batch_ctx: BatchMpnnContext<'_>,
+) -> f32 {
+    table
+        .sweep_window_single_mutants_unfiltered(
+            Some(parent_wt),
+            pos1,
+            pos1,
+            WindowedDmsScanOptions {
+                mpnn_context: Some(batch_ctx),
+                ..WindowedDmsScanOptions::default()
+            },
+        )
+        .expect("dms raw")
+        .iter()
+        .find(|e| e.mut_aa == 'W')
+        .expect("W dms")
+        .composite_score
 }
 
 fn assert_ki08_coupled_double_plddt_attenuation(
@@ -7815,19 +7907,25 @@ fn nit1_batch_and_dms_idr_and_low_plddt_epistatic_zero_and_fused_top_defect_pari
             .is_some_and(|td| td.starts_with(&expected_core_code))
     );
 
-    let dms = fx
+    let dms_raw = fx
         .table
-        .scan_windowed_dms_with_options(Some(&fx.wt), 3, 7, 120, None, Some(batch_ctx))
-        .expect("dms");
-    let dms_idr = dms
-        .top_single_mutants
+        .sweep_window_single_mutants_unfiltered(
+            Some(&fx.wt),
+            3,
+            7,
+            WindowedDmsScanOptions {
+                mpnn_context: Some(batch_ctx),
+                ..WindowedDmsScanOptions::default()
+            },
+        )
+        .expect("dms raw");
+    let dms_idr = dms_raw
         .iter()
         .find(|e| e.mutation_code == format!("{}3{}", fx.wt[2].to_char(), alt0.to_char()))
         .expect("dms idr");
     assert_eq!(dms_idr.epistatic_penalty, Some(0.0));
     assert!((dms_idr.composite_score - idr_comp).abs() < 1e-4);
-    let dms_low = dms
-        .top_single_mutants
+    let dms_low = dms_raw
         .iter()
         .find(|e| e.mutation_code == format!("{}4{}", fx.wt[3].to_char(), alt1.to_char()))
         .expect("dms low");

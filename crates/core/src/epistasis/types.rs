@@ -528,8 +528,14 @@ pub struct DmsDoubleMutantEntry {
     pub wt_j: char,
     pub mut_j: char,
     pub mutation_code: String,
+    /// Total double-mutant score: `delta_log_odds + epistatic_synergy` (additive single-site
+    /// baseline plus strictly MSA pairwise coevolutionary synergy).
     pub composite_score: f32,
+    /// Additive single-site baseline (`ΔE_i + ΔE_j`, blending single-site `ProteinMPNN` 3D when
+    /// mapped under `msa_plus_mpnn_3d`, or pure MSA under `msa_only`).
     pub delta_log_odds: f32,
+    /// Strictly MSA pairwise coevolutionary synergy (`ΔΔPMI_ij`, bits); `ProteinMPNN` 3D is
+    /// single-site only (no $O(W^2)$ pairwise 3D repacking).
     pub epistatic_synergy: f32,
     pub mutual_info_apc_bits: f32,
     /// `true` iff either mutation introduces an unpaired `Cys` inside an oxidizing / disulfide-
@@ -560,9 +566,16 @@ pub struct WindowedDmsReport {
     /// Sorted ascending `1-based` requested positions covered by neither MSA nor reliable 3D (`window_cols + unaligned_positions.len() == span.len()`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unaligned_positions: Vec<u16>,
+    /// Stabilizing single-point substitutions (`composite_score > 0.0`, capped at `<= 3` per site,
+    /// sorted descending by `composite_score`; empty when no substitution in the window is stabilizing).
     pub top_single_mutants: Vec<DmsSingleMutantEntry>,
+    /// Synergistic coupled double-point substitutions (additive single-site baseline `delta_log_odds`
+    /// plus strictly MSA pairwise `epistatic_synergy > 0.0`, capped at `<= 3` per column pair).
     pub top_double_mutants: Vec<DmsDoubleMutantEntry>,
     /// Scoring modality provenance (`msa_only` | `mpnn_3d_only` | `msa_plus_mpnn_3d`).
+    /// `msa_plus_mpnn_3d` is stamped strictly when at least one evaluated mutable column in the
+    /// scanned window received finite `ProteinMPNN` 3D scoring alongside MSA scoring; unmodeled
+    /// IDR windows under an active 3D model report `msa_only`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitness_source: Option<FitnessSource>,
     /// Concise redox advisory emitted strictly when at least one reported DMS single or double

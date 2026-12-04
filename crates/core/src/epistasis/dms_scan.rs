@@ -25,6 +25,33 @@ use crate::types::{
     FrameProjection, Residue,
 };
 
+/// Maximum stabilizing single mutants retained per distinct window site in `top_single_mutants`
+/// (mirroring the `<= 3` per-pair diversity cap on `top_double_mutants`).
+pub(super) const MAX_DMS_SINGLES_PER_SITE: usize = 3;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DmsSiteKey {
+    Construct(ConstructPos1),
+    Centroid(CentroidCol1),
+}
+
+impl DmsSiteKey {
+    #[inline]
+    fn from_entry(entry: &DmsSingleMutantEntry) -> Option<Self> {
+        entry
+            .construct_pos
+            .map(Self::Construct)
+            .or_else(|| entry.centroid_col.map(Self::Centroid))
+    }
+}
+
+struct DmsSingleSweepOutcome {
+    singles: Vec<DmsSingleMutantEntry>,
+    evaluated: u32,
+    any_msa_scored: bool,
+    any_mpnn_3d_scored: bool,
+}
+
 #[derive(Copy, Clone)]
 pub(super) struct DmsMpnnColumn<'a> {
     pub(super) scale: MpnnEnsembleScale,
@@ -227,8 +254,14 @@ impl HoistedClusterEpistasisTable {
         let locked_count = locked_positions.len() as u16;
         let mutable_count = window_cols.saturating_sub(locked_count);
 
-        let (mut single_mutants, evaluated_single_mutants) =
-            self.sweep_window_single_mutants(&ctx, opts);
+        let single_sweep = self.sweep_window_single_mutants(&ctx, opts);
+        let mut single_mutants = single_sweep.singles;
+        let evaluated_single_mutants = single_sweep.evaluated;
+        let fitness_source = match (single_sweep.any_msa_scored, single_sweep.any_mpnn_3d_scored) {
+            (true, true) => FitnessSource::MsaPlusMpnn3d,
+            (false, true) => FitnessSource::Mpnn3dOnly,
+            (_, false) => FitnessSource::MsaOnly,
+        };
         sort_truncate_and_rank_dms_singles(&mut single_mutants, effective_k);
 
         let (mut double_mutants, evaluated_double_mutants) =
@@ -264,11 +297,7 @@ impl HoistedClusterEpistasisTable {
             unaligned_positions: ctx.unaligned_positions,
             top_single_mutants: single_mutants,
             top_double_mutants: double_mutants,
-            fitness_source: Some(if mpnn_context.is_some() {
-                FitnessSource::MsaPlusMpnn3d
-            } else {
-                FitnessSource::MsaOnly
-            }),
+            fitness_source: Some(fitness_source),
             oxidizing_redox_cys_note,
         })
     }
@@ -505,98 +534,45 @@ impl HoistedClusterEpistasisTable {
         &self,
         ctx: &PreparedDmsWindowContext,
         opts: WindowedDmsScanOptions<'_>,
-    ) -> (Vec<DmsSingleMutantEntry>, u32) {
+    ) -> DmsSingleSweepOutcome {
         if ctx.targets.is_empty() {
-            return (Vec::new(), 0);
+            return DmsSingleSweepOutcome {
+                singles: Vec::new(),
+                evaluated: 0,
+                any_msa_scored: false,
+                any_mpnn_3d_scored: false,
+            };
         }
         let extra_locked_construct_mask = opts.extra_locked_construct_mask;
         let mpnn_context = opts.mpnn_context;
         let redox_regime = opts.redox_regime;
 
         let mut singles = Vec::with_capacity(ctx.targets.len() * 19);
+        let mut any_msa_scored = false;
+        let mut any_mpnn_3d_scored = false;
         for target in &ctx.targets {
             if self.is_dms_target_locked(target, extra_locked_construct_mask) {
                 continue;
             }
             let ref_aa = target.ref_aa;
-            let ref_char = ref_aa.to_char();
 
             if let Some(col_idx) = target.col_idx
                 && let Some(col_1idx) = target.col_1based
             {
-                let (ref_indep, ref_epi) = self.site_delta_e_parts(col_idx, ref_aa);
-                let display_pos = target
-                    .construct_pos
-                    .map_or(col_1idx.get(), ConstructPos1::get);
-                let site_fusion = self.resolve_dms_site_fusion(mpnn_context, col_idx);
-                let mapped_ref_ddg = match site_fusion {
-                    DmsSiteFusion::Mapped3d(col) => {
-                        mpnn_row_ref_baseline(col.row, ref_aa).into_finite()
-                    }
-                    DmsSiteFusion::MsaOnly | DmsSiteFusion::UnmodeledIdrIn3d(_) => None,
-                };
-
-                for &cand_aa in &Residue::ALL[..20] {
-                    if cand_aa == ref_aa {
-                        continue;
-                    }
-                    let (cand_indep, cand_epi) = self.site_delta_e_parts(col_idx, cand_aa);
-                    let raw_indep = cand_indep - ref_indep;
-                    let raw_epi = cand_epi - ref_epi;
-                    let (composite_score, mpnn_3d_delta_e, reported_epi) = match site_fusion {
-                        DmsSiteFusion::MsaOnly => (raw_indep + raw_epi, None, raw_epi),
-                        DmsSiteFusion::UnmodeledIdrIn3d(base) => {
-                            let epi_w = base.msa_eff_epi();
-                            (
-                                base.msa_eff * raw_indep + epi_w * raw_epi,
-                                None,
-                                if epi_w == 0.0 { 0.0 } else { raw_epi },
-                            )
-                        }
-                        DmsSiteFusion::Mapped3d(col) => match mapped_ref_ddg.and_then(|ref_ddg| {
-                            mpnn_relative_ddg_from_baseline(col.row, ref_ddg, cand_aa.as_usize())
-                                .into_finite()
-                        }) {
-                            Some(ddg) => {
-                                let terms = col.scale.asymmetric_terms_from_baseline(
-                                    col.baseline,
-                                    raw_indep,
-                                    raw_epi,
-                                    ddg,
-                                );
-                                let fused = (terms.msa_eff_indep * raw_indep
-                                    + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
-                                    + terms.msa_eff_epi * raw_epi;
-                                let eff_epi = if terms.msa_eff_epi == 0.0 {
-                                    0.0
-                                } else {
-                                    raw_epi
-                                };
-                                (fused, Some(ddg), eff_epi)
-                            }
-                            None => (raw_indep + raw_epi, None, raw_epi),
-                        },
-                    };
-                    let mut_char = cand_aa.to_char();
-                    singles.push(DmsSingleMutantEntry {
-                        rank: 0,
-                        centroid_col: Some(col_1idx),
-                        construct_pos: target.construct_pos,
-                        wt_aa: ref_char,
-                        mut_aa: mut_char,
-                        mutation_code: format!("{ref_char}{display_pos}{mut_char}"),
-                        composite_score,
-                        msa_delta_e: Some(raw_indep),
-                        epistatic_penalty: Some(reported_epi),
-                        mpnn_3d_delta_e,
-                        ultraconserved: false,
-                        redox_cys_warning: redox_regime.flags_unpaired_cys(ref_aa, cand_aa),
-                    });
-                }
+                any_msa_scored = true;
+                any_mpnn_3d_scored |= self.sweep_dms_aligned_column_singles(
+                    *target,
+                    col_idx,
+                    col_1idx,
+                    mpnn_context,
+                    redox_regime,
+                    &mut singles,
+                );
             } else if let Some(atom_idx) = target.mpnn_atom_override
                 && let Some(mpnn) = mpnn_context
                 && let Some(pos1) = target.construct_pos
             {
+                let before_len = singles.len();
                 Self::sweep_dms_overhang_target_singles(
                     ref_aa,
                     pos1,
@@ -605,10 +581,120 @@ impl HoistedClusterEpistasisTable {
                     redox_regime,
                     &mut singles,
                 );
+                if singles.len() > before_len {
+                    any_mpnn_3d_scored = true;
+                }
             }
         }
         let evaluated = singles.len() as u32;
-        (singles, evaluated)
+        DmsSingleSweepOutcome {
+            singles,
+            evaluated,
+            any_msa_scored,
+            any_mpnn_3d_scored,
+        }
+    }
+
+    /// Test-only helper exposing the pre-filter single-mutant sweep for white-box cross-surface
+    /// numerical parity checks on deliberately destabilizing (`composite_score <= 0.0`) mutations.
+    #[cfg(test)]
+    pub(super) fn sweep_window_single_mutants_unfiltered(
+        &self,
+        base_residues: Option<&[Residue]>,
+        span_start_1idx: u16,
+        span_end_1idx: u16,
+        opts: WindowedDmsScanOptions<'_>,
+    ) -> anyhow::Result<Vec<DmsSingleMutantEntry>> {
+        let ctx = self.prepare_dms_window_context(
+            base_residues,
+            span_start_1idx,
+            span_end_1idx,
+            opts.mpnn_context,
+        )?;
+        Ok(self.sweep_window_single_mutants(&ctx, opts).singles)
+    }
+
+    fn sweep_dms_aligned_column_singles(
+        &self,
+        target: DmsWindowTargetSite,
+        col_idx: usize,
+        col_1idx: CentroidCol1,
+        mpnn_context: Option<BatchMpnnContext<'_>>,
+        redox_regime: CompartmentRedoxRegime,
+        singles: &mut Vec<DmsSingleMutantEntry>,
+    ) -> bool {
+        let ref_aa = target.ref_aa;
+        let ref_char = ref_aa.to_char();
+        let (ref_indep, ref_epi) = self.site_delta_e_parts(col_idx, ref_aa);
+        let display_pos = target
+            .construct_pos
+            .map_or(col_1idx.get(), ConstructPos1::get);
+        let site_fusion = self.resolve_dms_site_fusion(mpnn_context, col_idx);
+        let mapped_ref_ddg = match site_fusion {
+            DmsSiteFusion::Mapped3d(col) => mpnn_row_ref_baseline(col.row, ref_aa).into_finite(),
+            DmsSiteFusion::MsaOnly | DmsSiteFusion::UnmodeledIdrIn3d(_) => None,
+        };
+        let mut any_mpnn_3d_scored = false;
+
+        for &cand_aa in &Residue::ALL[..20] {
+            if cand_aa == ref_aa {
+                continue;
+            }
+            let (cand_indep, cand_epi) = self.site_delta_e_parts(col_idx, cand_aa);
+            let raw_indep = cand_indep - ref_indep;
+            let raw_epi = cand_epi - ref_epi;
+            let (composite_score, mpnn_3d_delta_e, reported_epi) = match site_fusion {
+                DmsSiteFusion::MsaOnly => (raw_indep + raw_epi, None, raw_epi),
+                DmsSiteFusion::UnmodeledIdrIn3d(base) => {
+                    let epi_w = base.msa_eff_epi();
+                    (
+                        base.msa_eff * raw_indep + epi_w * raw_epi,
+                        None,
+                        if epi_w == 0.0 { 0.0 } else { raw_epi },
+                    )
+                }
+                DmsSiteFusion::Mapped3d(col) => match mapped_ref_ddg.and_then(|ref_ddg| {
+                    mpnn_relative_ddg_from_baseline(col.row, ref_ddg, cand_aa.as_usize())
+                        .into_finite()
+                }) {
+                    Some(ddg) => {
+                        any_mpnn_3d_scored = true;
+                        let terms = col.scale.asymmetric_terms_from_baseline(
+                            col.baseline,
+                            raw_indep,
+                            raw_epi,
+                            ddg,
+                        );
+                        let fused = (terms.msa_eff_indep * raw_indep
+                            + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
+                            + terms.msa_eff_epi * raw_epi;
+                        let eff_epi = if terms.msa_eff_epi == 0.0 {
+                            0.0
+                        } else {
+                            raw_epi
+                        };
+                        (fused, Some(ddg), eff_epi)
+                    }
+                    None => (raw_indep + raw_epi, None, raw_epi),
+                },
+            };
+            let mut_char = cand_aa.to_char();
+            singles.push(DmsSingleMutantEntry {
+                rank: 0,
+                centroid_col: Some(col_1idx),
+                construct_pos: target.construct_pos,
+                wt_aa: ref_char,
+                mut_aa: mut_char,
+                mutation_code: format!("{ref_char}{display_pos}{mut_char}"),
+                composite_score,
+                msa_delta_e: Some(raw_indep),
+                epistatic_penalty: Some(reported_epi),
+                mpnn_3d_delta_e,
+                ultraconserved: false,
+                redox_cys_warning: redox_regime.flags_unpaired_cys(ref_aa, cand_aa),
+            });
+        }
+        any_mpnn_3d_scored
     }
 
     fn sweep_dms_overhang_target_singles(
@@ -1221,12 +1307,13 @@ pub(super) const fn effective_dms_top_k(top_k: usize) -> usize {
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "effective_k <= MAX_DMS_WINDOW_COLS * 19 (1216) fits in u16"
+    reason = "effective_k <= MAX_DMS_WINDOW_COLS * 19 (1216) fits in u16; per-site cap <= 3 fits in u8"
 )]
 pub(super) fn sort_truncate_and_rank_dms_singles(
     singles: &mut Vec<DmsSingleMutantEntry>,
     effective_k: usize,
 ) {
+    singles.retain(|entry| entry.composite_score.is_finite() && entry.composite_score > 0.0);
     singles.sort_by(|a, b| {
         b.composite_score
             .total_cmp(&a.composite_score)
@@ -1234,10 +1321,30 @@ pub(super) fn sort_truncate_and_rank_dms_singles(
             .then_with(|| a.centroid_col.cmp(&b.centroid_col))
             .then_with(|| a.mut_aa.cmp(&b.mut_aa))
     });
-    singles.truncate(effective_k);
-    for (idx, item) in singles.iter_mut().enumerate() {
+    let max_per_site = MAX_DMS_SINGLES_PER_SITE as u8;
+    let mut kept = Vec::with_capacity(singles.len().min(effective_k));
+    let mut site_counts: Vec<(DmsSiteKey, u8)> =
+        Vec::with_capacity(usize::from(MAX_DMS_WINDOW_COLS));
+    for entry in singles.drain(..) {
+        if kept.len() >= effective_k {
+            break;
+        }
+        if let Some(site_key) = DmsSiteKey::from_entry(&entry) {
+            if let Some((_, count)) = site_counts.iter_mut().find(|(k, _)| *k == site_key) {
+                if *count >= max_per_site {
+                    continue;
+                }
+                *count += 1;
+            } else {
+                site_counts.push((site_key, 1));
+            }
+        }
+        kept.push(entry);
+    }
+    for (idx, item) in kept.iter_mut().enumerate() {
         item.rank = (idx + 1) as u16;
     }
+    *singles = kept;
 }
 
 #[inline]
@@ -1465,5 +1572,87 @@ mod dms_scan_tests {
             finalize_dms_redox_cys_note(CompartmentRedoxRegime::ReducingCytosol, &singles, &[]),
             None
         );
+    }
+
+    #[test]
+    fn dms_singles_enforce_positive_only_filter_and_per_site_cap() {
+        let pos1 = ConstructPos1::new(10).expect("pos1");
+        let pos2 = ConstructPos1::new(11).expect("pos2");
+        let mk = |pos: ConstructPos1, mut_aa: char, score: f32| DmsSingleMutantEntry {
+            rank: 0,
+            centroid_col: None,
+            construct_pos: Some(pos),
+            wt_aa: 'L',
+            mut_aa,
+            mutation_code: format!("L{}{mut_aa}", pos.get()),
+            composite_score: score,
+            msa_delta_e: None,
+            epistatic_penalty: None,
+            mpnn_3d_delta_e: Some(score),
+            ultraconserved: false,
+            redox_cys_warning: false,
+        };
+
+        // (a) Single suboptimal site with 6 strongly positive mutations is capped at <= 3,
+        // allowing lower-scoring stabilizing mutations at pos2 to surface, while <= 0 / NaN / Inf drop.
+        let mut mixed = vec![
+            mk(pos1, 'A', 5.0),
+            mk(pos1, 'V', 4.5),
+            mk(pos1, 'I', 4.0),
+            mk(pos1, 'M', 3.5),
+            mk(pos1, 'F', 3.0),
+            mk(pos1, 'W', 2.5),
+            mk(pos2, 'D', 1.2),
+            mk(pos2, 'E', 0.8),
+            mk(pos2, 'K', 0.0),
+            mk(pos2, 'R', -0.0),
+            mk(pos2, 'P', -1.5),
+            mk(pos2, 'G', f32::NAN),
+            mk(pos2, 'S', f32::INFINITY),
+        ];
+        sort_truncate_and_rank_dms_singles(&mut mixed, 16);
+        assert_eq!(mixed.len(), 5);
+        assert_eq!(
+            mixed
+                .iter()
+                .filter(|e| e.construct_pos == Some(pos1))
+                .count(),
+            MAX_DMS_SINGLES_PER_SITE
+        );
+        assert_eq!(
+            mixed
+                .iter()
+                .filter(|e| e.construct_pos == Some(pos2))
+                .count(),
+            2
+        );
+        assert!(
+            mixed
+                .iter()
+                .all(|e| e.composite_score.is_finite() && e.composite_score > 0.0)
+        );
+        assert_eq!(
+            mixed
+                .iter()
+                .map(|e| (e.rank, e.mutation_code.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, "L10A"),
+                (2, "L10V"),
+                (3, "L10I"),
+                (4, "L11D"),
+                (5, "L11E"),
+            ]
+        );
+
+        // (b) All-negative / zero window returns an empty Vec.
+        let mut all_neg = vec![
+            mk(pos1, 'A', -0.1),
+            mk(pos1, 'V', 0.0),
+            mk(pos2, 'D', -3.2),
+            mk(pos2, 'E', f32::NEG_INFINITY),
+        ];
+        sort_truncate_and_rank_dms_singles(&mut all_neg, 16);
+        assert!(all_neg.is_empty());
     }
 }

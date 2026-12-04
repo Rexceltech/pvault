@@ -3579,8 +3579,14 @@ fn audit_construct_epistasis_dms_and_batch_seed_contracts() {
     }
     assert_eq!(active, vec![4, 10]);
 
-    // 2. dms_top_k decoupled from epistasis top_k
-    let mut q_dec = ConstructAuditQuery::new(&seqs[0]);
+    // 2. dms_top_k decoupled from epistasis top_k (use suboptimal residues across 4 positions
+    //    so > 3 stabilizing single mutants surface while epistasis top_k remains capped at 3)
+    let mut subopt_seq = seqs[0].as_bytes().to_vec();
+    for slot in subopt_seq.iter_mut().take(5) {
+        *slot = if *slot == b'W' { b'P' } else { b'W' };
+    }
+    let subopt_str = String::from_utf8(subopt_seq).expect("ascii");
+    let mut q_dec = ConstructAuditQuery::new(&subopt_str);
     q_dec.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
     q_dec.include_epistasis = true;
     q_dec.top_k = 3;
@@ -3591,8 +3597,12 @@ fn audit_construct_epistasis_dms_and_batch_seed_contracts() {
     let dms = rep_dec.dms_window.expect("dms");
     assert!(
         ep.top_couplings.len() <= 3
-            && dms.top_single_mutants.len() == 45
             && dms.top_single_mutants.len() > ep.top_couplings.len()
+            && dms.top_single_mutants.len() <= 15
+            && dms
+                .top_single_mutants
+                .iter()
+                .all(|m| m.composite_score > 0.0)
     );
 
     // 3. Malformed batch / DMS bounds fail closed; orphan + empty clade degrade gracefully; batch[0] auto-discovers cluster 0

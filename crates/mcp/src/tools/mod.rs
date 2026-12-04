@@ -5,7 +5,7 @@
 //! co-evolutionary epistasis, and phylogenetic subclade slicing to [`VaultService<S>`] while keeping
 //! stateful `ResultSetStore` handle registration in the MCP session layer.
 
-mod construct_wire;
+pub(crate) mod construct_wire;
 mod export_formats;
 mod filter_overview;
 mod formatting;

@@ -1108,7 +1108,7 @@ fn test_mcp_jsonrpc_resources_templates_and_schema_reads() -> anyhow::Result<()>
             .as_array()
             .unwrap()
             .len(),
-        13
+        14
     );
 
     for uri in [

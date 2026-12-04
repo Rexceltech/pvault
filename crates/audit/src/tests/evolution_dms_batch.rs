@@ -2536,8 +2536,9 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
         (dms.fitness_source, dms.window_cols),
         (Some(FitnessSource::Mpnn3dOnly), 10)
     );
-    assert!(!dms.top_single_mutants.is_empty());
+    assert_eq!(dms.evaluated_single_mutants, 190);
     for entry in &dms.top_single_mutants {
+        assert!(entry.composite_score > 0.0);
         let pos1 = usize::from(entry.construct_pos.expect("pos").get());
         assert!((21..=30).contains(&pos1));
         let expected_wt = expressed_res[pos1 - 1].to_char();
@@ -5327,7 +5328,16 @@ fn lane1a_3_dms_tag_only_ctag_oob_and_overlapping_cargo_coord_and_lock_mask_reba
             .contains("Invalid scan_mutagenesis_span")
     );
 
-    let rep_ov = run_dms(&tagged_n, 10, 35).expect("overlap");
+    // Introduce a suboptimal non-consensus substitution inside the overlapping cargo window
+    // (cargo pos 5 -> expressed pos 25) so stabilizing consensus reversions surface (> 0.0)
+    // and exercise exact construct/centroid coordinate rebasing (`p - 20`).
+    let mut trxa_subopt: Vec<u8> = TRXA_SEQ.as_bytes().to_vec();
+    trxa_subopt[4] = if trxa_subopt[4] == b'W' { b'P' } else { b'W' };
+    let tagged_n_subopt = format!(
+        ">His6_TEV_TrxA_subopt\nMGSSHHHHHHSSGENLYFQG{}\n",
+        String::from_utf8(trxa_subopt).expect("ascii")
+    );
+    let rep_ov = run_dms(&tagged_n_subopt, 10, 35).expect("overlap");
     let dms_ov = rep_ov.dms_window.as_ref().expect("ov dms");
     assert_eq!(
         (dms_ov.target, dms_ov.window_cols),
@@ -5340,6 +5350,7 @@ fn lane1a_3_dms_tag_only_ctag_oob_and_overlapping_cargo_coord_and_lock_mask_reba
     );
     assert!(!dms_ov.top_single_mutants.is_empty());
     for m in &dms_ov.top_single_mutants {
+        assert!(m.composite_score > 0.0);
         let p = m.construct_pos.expect("pos").get();
         assert!((21..=35).contains(&p));
         assert_eq!(m.centroid_col.expect("col").get(), p - 20);

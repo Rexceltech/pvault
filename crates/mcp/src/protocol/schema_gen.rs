@@ -233,7 +233,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         )?,
         compile_tool_schema::<EvaluateConstructParams>(
             "pvault_evaluate_construct",
-            "Audit WT/mutant constructs (sequence/parent/cluster), score 1..=128 mutations (batch_leaderboard), scan DMS (dms_window), or synthesize rescue/DNA.",
+            "Audit WT/mutant constructs (sequence/parent/cluster), score 1..=128 mutations (batch_leaderboard), scan DMS (dms_window), or synthesize codon-optimized DNA.",
         )?,
     ];
     let payload = json!({ "tools": tools });

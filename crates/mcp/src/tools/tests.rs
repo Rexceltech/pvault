@@ -425,7 +425,14 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
     );
     let dms = &exported_val["dms_window"];
     assert_eq!(dms["mutable_columns_count"].as_u64(), Some(2));
-    assert_eq!(dms["top_single_mutants"].as_array().map(Vec::len), Some(38));
+    assert_eq!(dms["evaluated_single_mutants"].as_u64(), Some(38));
+    let dms_singles = dms["top_single_mutants"].as_array().expect("dms singles");
+    assert!(dms_singles.len() <= 6);
+    assert!(
+        dms_singles
+            .iter()
+            .all(|e| e["composite_score"].as_f64().is_some_and(|v| v > 0.0))
+    );
     assert!(
         exported_val["chains"][0]["construct_rescue"]
             .get("n_degron_audit")
@@ -2934,10 +2941,18 @@ fn test_mcp_chainsaw_include_rescue_rejected_and_charge_curve_stripped() -> anyh
         "backup_orthologs",
         "fasta_snippet",
         "n_to_c_charge_dipole_1d",
+        "PROSS_RESCUE_SKIPPED",
     ] {
         assert!(
             !wire.contains(forbidden),
             "MCP evaluate_construct wire payload must omit '{forbidden}'"
+        );
+    }
+    if let Some(skipped_arr) = resp["checks"]["skipped"].as_array() {
+        assert_eq!(
+            resp["skipped_count"].as_u64(),
+            Some(skipped_arr.len() as u64),
+            "MCP inline skipped_count must match filtered checks.skipped.len()"
         );
     }
     Ok(())

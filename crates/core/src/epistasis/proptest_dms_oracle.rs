@@ -210,9 +210,22 @@ fn assert_dms_accounting_invariants(
             "unaligned pos {p} out of span {span_start}..={span_end}"
         );
     }
-    // Single mutant invariants
+    // Single mutant invariants: strictly stabilizing (> 0.0), finite, <= 3 per site, valid coords
+    let mut single_site_counts: BTreeMap<u16, usize> = BTreeMap::new();
     for entry in &report.top_single_mutants {
+        prop_assert!(
+            entry.composite_score.is_finite() && entry.composite_score > 0.0,
+            "top_single_mutants entry {} has non-stabilizing score {}",
+            entry.mutation_code,
+            entry.composite_score
+        );
         let pos1 = entry.construct_pos.expect("construct_pos present").get();
+        let site_cnt = single_site_counts.entry(pos1).or_insert(0);
+        *site_cnt += 1;
+        prop_assert!(
+            *site_cnt <= 3,
+            "site {pos1} exceeded <= 3 top_single_mutants cap (count={site_cnt})"
+        );
         prop_assert!(
             (span_start..=span_end).contains(&pos1),
             "single mutant pos {pos1} outside {span_start}..={span_end}"
@@ -501,16 +514,17 @@ fn make_overhang_mpnn_fixture() -> OverhangMpnnFixture {
     let core = table.centroid_residues.clone();
     let mut base = vec![Residue::G, Residue::S, Residue::H];
     base.extend_from_slice(&core);
-    let ref_to_atom: Vec<Option<usize>> = (0..base.len()).map(Some).collect();
-    let col_to_atom: Vec<Option<usize>> = (0..core.len()).map(|c| Some(c + 3)).collect();
-    let mut ddg = vec![[3.40_f32; 20]; base.len()];
-    let aligned_cand = if base[3] == Residue::W {
+    let aligned_cand = core[0];
+    base[3] = if core[0] == Residue::W {
         Residue::A
     } else {
         Residue::W
     };
-    ddg[3][aligned_cand.as_usize()] = -1.75;
-    ddg[0][Residue::W.as_usize()] = -1.75;
+    let ref_to_atom: Vec<Option<usize>> = (0..base.len()).map(Some).collect();
+    let col_to_atom: Vec<Option<usize>> = (0..core.len()).map(|c| Some(c + 3)).collect();
+    let mut ddg = vec![[-3.40_f32; 20]; base.len()];
+    ddg[3][aligned_cand.as_usize()] = 1.75;
+    ddg[0][Residue::W.as_usize()] = 1.75;
     let scale = MpnnEnsembleScale {
         sigma_msa: 1.4,
         sigma_mpnn: 1.1,
@@ -595,14 +609,14 @@ fn regression_windowed_dms_and_batch_subtract_nonzero_ref_mpnn_baseline() {
             .expect("batch row");
         assert!(
             hit.mpnn_3d_delta_e
-                .is_some_and(|v| (v - (-5.15)).abs() <= 1e-4),
-            "{label} DMS must emit relative ΔΔG = -5.15, got {:?}",
+                .is_some_and(|v| (v - 5.15).abs() <= 1e-4),
+            "{label} DMS must emit relative ΔΔG = +5.15, got {:?}",
             hit.mpnn_3d_delta_e
         );
         assert!(
             brow.mpnn_3d_delta_e
-                .is_some_and(|v| (v - (-5.15)).abs() <= 1e-4),
-            "{label} Batch must emit relative ΔΔG = -5.15, got {:?}",
+                .is_some_and(|v| (v - 5.15).abs() <= 1e-4),
+            "{label} Batch must emit relative ΔΔG = +5.15, got {:?}",
             brow.mpnn_3d_delta_e
         );
         assert!(
@@ -625,8 +639,8 @@ fn regression_windowed_dms_and_batch_subtract_nonzero_ref_mpnn_baseline() {
     assert!(
         hit_3d
             .mpnn_3d_delta_e
-            .is_some_and(|v| (v - (-5.15)).abs() <= 1e-4),
-        "Mpnn3dOnly DMS must emit relative ΔΔG = -5.15, got {:?}",
+            .is_some_and(|v| (v - 5.15).abs() <= 1e-4),
+        "Mpnn3dOnly DMS must emit relative ΔΔG = +5.15, got {:?}",
         hit_3d.mpnn_3d_delta_e
     );
 }
@@ -716,16 +730,67 @@ fn regression_windowed_dms_non_canonical_ref_aa_does_not_panic_with_mpnn() {
         usize::from(dms.window_cols) + dms.unaligned_positions.len(),
         4
     );
-    // Aligned U (pos 4) must fall back cleanly to MSA-only (mpnn_3d_delta_e == None, finite score).
+    // Aligned U (pos 4) must fall back cleanly to MSA-only (mpnn_3d_delta_e == None, finite score),
+    // evaluating all 20 canonical substitutions while capping stabilizing top_single_mutants at <= 3.
+    assert!(dms.evaluated_single_mutants >= 20);
     let pos4_muts: Vec<_> = dms
         .top_single_mutants
         .iter()
         .filter(|e| e.construct_pos.map(crate::types::ConstructPos1::get) == Some(4))
         .collect();
-    assert_eq!(pos4_muts.len(), 20);
+    assert!(pos4_muts.len() <= 3);
+    assert!(pos4_muts.iter().all(|e| e.mpnn_3d_delta_e.is_none()
+        && e.composite_score.is_finite()
+        && e.composite_score > 0.0));
+}
+
+#[test]
+fn regression_windowed_dms_unmodeled_idr_reports_msa_only_fitness_source() {
+    let table = dms_oracle_table();
+    let OverhangMpnnFixture {
+        base,
+        col_to_atom,
+        ddg,
+        scale,
+        ..
+    } = make_overhang_mpnn_fixture();
+    // Simulate an active 3D model where the scanned window (aligned core positions 4..=10,
+    // centroid cols 0..=6) lies in an unmodeled IDR (`col_to_mpnn_atom == None`).
+    let mut idr_col_to_atom = col_to_atom.clone();
+    for slot in idr_col_to_atom.iter_mut().take(8) {
+        *slot = None;
+    }
+    let idr_ctx = BatchMpnnContext {
+        scale,
+        col_to_mpnn_atom: &idr_col_to_atom,
+        ref_to_mpnn_atom: None,
+        ddg_log_odds: &ddg,
+        atom_reliability: None,
+        model_label: Some("ProteinMPNN"),
+        site_safety: EpistasisSiteSafetyContext::default(),
+    };
+    let dms_idr = table
+        .scan_windowed_dms_with_options(Some(&base), 4, 10, 16, None, Some(idr_ctx))
+        .expect("unmodeled idr dms");
+    assert_eq!(
+        dms_idr.fitness_source,
+        Some(crate::epistasis::FitnessSource::MsaOnly),
+        "Window with zero 3D-mapped columns must report MsaOnly even when mpnn_context is Some"
+    );
     assert!(
-        pos4_muts
+        dms_idr
+            .top_single_mutants
             .iter()
-            .all(|e| e.mpnn_3d_delta_e.is_none() && e.composite_score.is_finite())
+            .all(|m| m.mpnn_3d_delta_e.is_none())
+    );
+
+    // Scanning a 3D-mapped region (positions 12..=18, centroid cols 8..=14) reports MsaPlusMpnn3d.
+    let dms_folded = table
+        .scan_windowed_dms_with_options(Some(&base), 12, 18, 16, None, Some(idr_ctx))
+        .expect("folded 3d dms");
+    assert_eq!(
+        dms_folded.fitness_source,
+        Some(crate::epistasis::FitnessSource::MsaPlusMpnn3d),
+        "Window with modeled 3D columns must report MsaPlusMpnn3d"
     );
 }

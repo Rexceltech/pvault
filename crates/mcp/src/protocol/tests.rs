@@ -154,6 +154,16 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
             assert!(!props.contains_key("include_rescue"));
         }
     }
+    let stdio_str = String::from_utf8(stdio_bytes).expect("utf8 stdio tools/list");
+    assert!(
+        !stdio_str.to_ascii_lowercase().contains("rescue"),
+        "MCP tools/list must not advertise retired PROSS/SERp rescue: {stdio_str}"
+    );
+    let http_str = String::from_utf8(http_bytes).expect("utf8 http tools/list");
+    assert!(
+        !http_str.to_ascii_lowercase().contains("rescue"),
+        "HTTP MCP tools/list must not advertise retired PROSS/SERp rescue: {http_str}"
+    );
     assert_eq!(
         stdio_param_count, 47,
         "stdio tools/list must advertise exactly 47 params"
