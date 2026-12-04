@@ -1650,7 +1650,7 @@ fn orphan_a2_bypasses_fast_deep_high_id_short_and_external_seeds() -> anyhow::Re
         pct_id_aligned: 100,
         member_count: 2,
     };
-    let bridged_seeds = vec![dummy_seed; 32];
+    let bridged_seeds = vec![dummy_seed.clone(); 32];
     let p_bridged = HomologSearchParams {
         external_seed_centroids: &bridged_seeds,
         ..base_params.clone()
@@ -1677,6 +1677,109 @@ fn orphan_a2_bypasses_fast_deep_high_id_short_and_external_seeds() -> anyhow::Re
 
     // 6. OrphanFallbackPolicy::Disabled (sub-window) skips A2.
     assert_skipped(&query, &base_params, OrphanFallbackPolicy::Disabled);
+    Ok(())
+}
+
+fn make_synthetic_orphan_hits(
+    query_len: usize,
+    delta: &pvault_core::types::SequenceDelta,
+    count: usize,
+    total_members: u32,
+) -> Vec<super::TransitiveClusterHit> {
+    use pvault_core::types::{CentroidColSpan1, ClusterId, ConstructSpan1, SeqId};
+    let count_u32 = u32::try_from(count).expect("count");
+    let base_m = total_members / count_u32;
+    let rem = total_members % count_u32;
+    let q_len_u16 = u16::try_from(query_len).expect("len");
+    (0..count)
+        .map(|i| {
+            let idx_u32 = u32::try_from(i).expect("idx");
+            super::TransitiveClusterHit {
+                cluster_id: ClusterId::new(idx_u32).expect("valid cid"),
+                centroid_seq_id: SeqId::new(idx_u32).expect("valid sid"),
+                alignment_score: 100,
+                bit_score: 50.0,
+                e_value: 1e-10,
+                pct_id_to_query: 30,
+                pct_id_aligned: 30,
+                core_pct_id: 30,
+                cov_query: 80,
+                cov_target: 80,
+                query_span: ConstructSpan1::from_raw_1based(1, q_len_u16).expect("span"),
+                centroid_span: CentroidColSpan1::from_raw_1based(1, q_len_u16).expect("cspan"),
+                centroid_len: q_len_u16,
+                member_count: base_m + u32::from(idx_u32 < rem),
+                aln_len: u32::from(q_len_u16),
+                matches_1d: 20,
+                mismatches_1d: 20,
+                gap_opens: 0,
+                cigar: String::new(),
+                query_to_centroid: delta.clone(),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn orphan_a2_sparse_member_and_bridged_seed_boundaries() -> anyhow::Result<()> {
+    use super::dp_refine::OrphanFallbackPolicy;
+    use super::{HomologSearchContext, HomologSearchParams, SeedCentroidEntry};
+    use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode};
+    use pvault_core::types::{DeltaOp, SequenceDelta};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let (query, _) = make_zero_syncmer_twilight_pair(true);
+    let base_params = HomologSearchParams {
+        min_pct_id: 20,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::TwoPassForced,
+        ..HomologSearchParams::default()
+    };
+    let bounds = base_params.resolved_centroid_len_bounds(query.len());
+    let tmp_deep = tempfile::tempdir()?;
+    let vault_deep = build_orphan_a2_test_vault(tmp_deep.path(), &vec![query.clone(); 32], &[])?;
+    let reader_deep = VaultReader::open(LocalMmapStorage::open(&vault_deep)?)?;
+    let delta = SequenceDelta {
+        start_pos: 0,
+        ops: vec![DeltaOp::Match {
+            len: std::num::NonZeroU16::new(u16::try_from(query.len()).expect("len")).expect("nz"),
+        }],
+    };
+    let make_seed = |member_count: u32| SeedCentroidEntry {
+        residues: query.clone(),
+        query_to_centroid: delta.clone(),
+        pct_id_aligned: 100,
+        member_count,
+    };
+
+    for mode in [
+        HomologSearchPassMode::TwoPassForced,
+        HomologSearchPassMode::ThreePassIterative,
+    ] {
+        let eval = |ext_seeds: &[SeedCentroidEntry], hit_count: usize, local_members: u32| {
+            let p = HomologSearchParams {
+                pass_mode: mode,
+                external_seed_centroids: ext_seeds,
+                ..base_params.clone()
+            };
+            let ctx = HomologSearchContext::new_with_bounds_and_full_len(
+                &reader_deep,
+                &query,
+                &p,
+                bounds,
+                query.len(),
+            );
+            let hits = make_synthetic_orphan_hits(query.len(), &delta, hit_count, local_members);
+            ctx.should_run_orphan_centroid_scan(&hits, OrphanFallbackPolicy::Enabled)
+        };
+        assert!(eval(&[], 32, 2_999));
+        assert!(!eval(&[], 32, 3_000));
+        assert!(eval(&[], 255, 255));
+        assert!(!eval(&[], 256, 256));
+        assert!(!eval(&[make_seed(1_500), make_seed(1_500)], 32, 64));
+        assert!(eval(&[make_seed(1_467), make_seed(1_467)], 32, 65));
+    }
     Ok(())
 }
 

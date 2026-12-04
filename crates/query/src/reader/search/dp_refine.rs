@@ -1874,15 +1874,21 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let total_hits = hits
             .len()
             .saturating_add(self.params.external_seed_centroids.len());
+        let total_members = hits
+            .iter()
+            .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
+            .saturating_add(
+                self.params
+                    .external_seed_centroids
+                    .iter()
+                    .fold(0u32, |acc, s| acc.saturating_add(s.member_count)),
+            );
         let is_orphan_sparse = total_hits < ORPHAN_FALLBACK_RANGE_A_HIT_CEILING;
         let is_twilight_member_sparse = matches!(
             self.params.pass_mode,
             HomologSearchPassMode::TwoPassForced | HomologSearchPassMode::ThreePassIterative
         ) && total_hits < ORPHAN_FALLBACK_SPARSE_MEMBER_HIT_CEILING
-            && hits
-                .iter()
-                .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
-                < ORPHAN_FALLBACK_SPARSE_MEMBER_CEILING;
+            && total_members < ORPHAN_FALLBACK_SPARSE_MEMBER_CEILING;
         if !is_orphan_sparse && !is_twilight_member_sparse {
             return false;
         }
