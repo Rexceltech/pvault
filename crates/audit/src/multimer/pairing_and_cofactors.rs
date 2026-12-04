@@ -10,7 +10,8 @@ use pvault_query::colabfold::{
 };
 use pvault_storage::backend::VaultStorage;
 
-use crate::coherence::VERIFIED_COCOMPLEX_MIN_PCT_ID;
+/// Minimum 1D sequence identity (`>= 80%`) for a verified co-complex experimental PDB assembly.
+pub(crate) const VERIFIED_COCOMPLEX_MIN_PCT_ID: u8 = 80;
 
 /// Minimum per-subunit 1D sequence identity (`>= 50%`) required for an experimental PDB
 /// co-complex assembly covering ALL unique valid subunits to bypass the `P1-9` deep-family
@@ -178,8 +179,8 @@ fn collect_compartment_conflict_summary(
     if intra_ids.is_empty() || extra_ids.is_empty() {
         return None;
     }
-    let intra_label = crate::diagnostics::complex_buffer::format_offending_chain_ids(&intra_ids);
-    let extra_label = crate::diagnostics::complex_buffer::format_offending_chain_ids(&extra_ids);
+    let intra_label = crate::diagnostics::format_offending_chain_ids(&intra_ids);
+    let extra_label = crate::diagnostics::format_offending_chain_ids(&extra_ids);
     let mut chain_ids = intra_ids;
     chain_ids.extend(extra_ids);
     chain_ids.sort_unstable();

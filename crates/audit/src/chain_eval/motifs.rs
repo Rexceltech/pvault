@@ -7,12 +7,10 @@ use super::holo_propagate::{
 use super::{ChainHomologyStage2, ChainStructureStage3, SingleChainAuditInput};
 use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto, CofactorProvenance};
 use crate::projection::AtomConstructProjection;
-use crate::structural_model::ChainStructuralModel;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
-    MembraneNTermTopology, Nglyc3dStericEvidence, NglycOccupancyTier, NglycOstSiteInput,
-    SolubleCoreCropDto, TopologySpanDto, TopologySpanKind, classify_nglyc_ost_site,
-    is_extreme_low_complexity_homopolymer, is_within_tm_clearance_1based,
+    MembraneNTermTopology, TopologySpanDto, TopologySpanKind,
+    is_extreme_low_complexity_homopolymer,
 };
 use pvault_core::types::{
     CofactorCode, ConstructPos1, ConstructSpan1, PfamObligateCofactor, PolypeptideSlice, Residue,
@@ -211,42 +209,10 @@ impl StructuredLiabilityMotif {
     }
 }
 
-/// Closed 1-byte biological role classification for an active ER-lumenal `N-{P}-[ST]-{P}`
-/// glycosylation sequon (`INV-3`, `size_of::<NglycSiteRole>() == 1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum NglycSiteRole {
-    /// Ordinary accessible ER-lumenal `N-{P}-[ST]-{P}` sequon (`Info` PTM inventory).
-    #[default]
-    Standard = 0,
-    /// Strictly conserved IgG1/2/3/4 Fc CH2 domain `N297` sequon double-keyed by canonical
-    /// `E-[EDQ]-Q-[YF]-N-[ST]-T-[YF]-R` consensus and Ig/C1-set/Fc structural or domain authority
-    /// (`Info` PTM inventory).
-    ConservedIgGFcCh2N297 = 1,
-    /// Secreted Ig Fab variable-domain sequon on an antibody V-domain chain (`Warning`: Fab
-    /// antigen-binding / glycan heterogeneity liability).
-    IgFabVariableDomain = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<NglycSiteRole>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<NglycSiteRole>>() == 1);
-
-/// Classified canonical `N-{P}-[ST]-{P}` glycosylation site carrying its published 1D ER OST
-/// occupancy tier, closed-form Bayesian posterior (`fuse_nglyc_site_occupancy`), and biological
-/// role (`NglycSiteRole`).
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) struct ClassifiedNglycSite {
-    pub(crate) span: ConstructSpan1,
-    pub(crate) tier: NglycOccupancyTier,
-    pub(crate) posterior: pvault_core::biophysics::NglycBayesianPosterior,
-    pub(crate) loop_sidedness_tier: pvault_core::biophysics::BayesianDecisionTier,
-    pub(crate) role: NglycSiteRole,
-}
-
 pub(crate) struct PartitionedChainMotifs {
     pub(crate) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(crate) cofactors: Vec<CofactorAnnotationDto>,
-    pub(crate) nglyc_sites: Vec<ClassifiedNglycSite>,
+    pub(crate) nglyc_sequon_spans: Vec<ConstructSpan1>,
 }
 
 pub(crate) struct ContextualMotifContext<'a> {
@@ -256,14 +222,12 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) sp_cleavage_pos: Option<ConstructPos1>,
     pub(crate) tm_helices: u8,
     pub(crate) raw_membrane_n_term_topology: MembraneNTermTopology,
-    pub(crate) loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
     pub(crate) target_core_bounds: Option<ConstructSpan1>,
     pub(crate) mature_span: Option<ConstructSpan1>,
     pub(crate) topology_spans: &'a [TopologySpanDto],
     pub(crate) atoms0: Option<&'a [pvault_3d::nerf::BackboneResidueAtoms]>,
     pub(crate) gap_runs: &'a [pvault_3d::PolymerGapRun],
     pub(crate) projection: Option<&'a AtomConstructProjection>,
-    pub(crate) structural_model: Option<&'a ChainStructuralModel>,
     pub(crate) refuted_3d_metal_spans: &'a [(&'static str, ConstructSpan1)],
     pub(crate) metal_coordinated_residues: &'a [ConstructPos1],
     pub(crate) disulfide_bonded_residues: &'a [ConstructPos1],
@@ -274,13 +238,9 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) has_full_cov_exp_pdb: bool,
     pub(crate) verified_3d_cofactors: &'a [CofactorCode],
     pub(crate) pdom_sea_spans: &'a [ConstructSpan1],
-    pub(crate) pdom_ig_spans: &'a [ConstructSpan1],
-    pub(crate) pdom_v_set_spans: &'a [ConstructSpan1],
-    pub(crate) pdom_c1_set_spans: &'a [ConstructSpan1],
     pub(crate) pdom_znf_spans: &'a [ConstructSpan1],
     pub(crate) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(crate) has_cytochrome_c_pdom: bool,
-    pub(crate) ig_class: super::biology::IgBiologyClass,
 }
 
 pub(crate) fn scan_sequence_motifs_with_projected_3di(
@@ -407,35 +367,29 @@ fn merge_extra_cofactors(
 
 pub(super) struct MotifMergePdomInputs<'a> {
     pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
-    pub(super) loop_sidedness_posteriors: &'a [pvault_core::biophysics::LoopSidednessPosterior],
     pub(super) pdom_sea_spans: &'a [ConstructSpan1],
-    pub(super) pdom_ig_spans: &'a [ConstructSpan1],
-    pub(super) pdom_v_set_spans: &'a [ConstructSpan1],
-    pub(super) pdom_c1_set_spans: &'a [ConstructSpan1],
     pub(super) pdom_znf_spans: &'a [ConstructSpan1],
     pub(super) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(super) has_cytochrome_c_pdom: bool,
-    pub(super) ig_class: super::biology::IgBiologyClass,
 }
 
 pub(super) fn partition_and_merge_chain_motifs(
     input: &SingleChainAuditInput<'_>,
     bio: &BiophysicsSummaryDto,
-    (soluble_core_crop, cleavage_profile): (&SolubleCoreCropDto, &CleavageMatureProfileDto),
+    (sp_cleavage_pos, topology_spans, cleavage_profile): (
+        Option<ConstructPos1>,
+        &[TopologySpanDto],
+        &CleavageMatureProfileDto,
+    ),
     raw_cofactor_hints: Vec<String>,
     (stage2, stage3): (&ChainHomologyStage2, &ChainStructureStage3),
     pdom: &MotifMergePdomInputs<'_>,
 ) -> PartitionedChainMotifs {
-    let sp_cleavage_pos = soluble_core_crop.signal_peptide_cleavage_pos;
     let model = &stage3.structural_model;
     let active_surface = model.surface_audit.as_ref();
     let metal_coordinated_residues =
         active_surface.map_or(&[][..], |s| s.metal_coordinated_residues.as_slice());
     let is_composite = model.is_composite();
-    // Phase 3C (`Plan §1.3`): `ChainStructuralModel` is the exclusive Stage 3 authority for
-    // untruncated disulfides, redox-occupied Cys, verified 3D cofactors, and experimental coverage
-    // flags; on composite multi-domain chains, suppress superseded single-template spine coordinates
-    // and metal refutations.
     let pre_resolved_3d = (!is_composite)
         .then_some(input.spine.pre_resolved_3d.as_deref())
         .flatten();
@@ -446,10 +400,9 @@ pub(super) fn partition_and_merge_chain_motifs(
         sp_cleavage_pos,
         tm_helices: bio.tm_helices,
         raw_membrane_n_term_topology: pdom.raw_membrane_n_term_topology,
-        loop_sidedness_posteriors: pdom.loop_sidedness_posteriors,
         target_core_bounds: cleavage_profile.target_core_span,
         mature_span: cleavage_profile.mature_span,
-        topology_spans: &soluble_core_crop.topology_spans,
+        topology_spans,
         atoms0: pre_resolved_3d.map(|p3d| p3d.atoms0.as_slice()),
         gap_runs: pre_resolved_3d.map_or(&[], |p3d| {
             p3d.resolved_3d.ensemble.state0.gap_runs.as_slice()
@@ -457,7 +410,6 @@ pub(super) fn partition_and_merge_chain_motifs(
         projection: (!is_composite)
             .then_some(input.spine.core.projection.as_ref())
             .flatten(),
-        structural_model: Some(model),
         refuted_3d_metal_spans: if is_composite {
             &[]
         } else {
@@ -469,13 +421,9 @@ pub(super) fn partition_and_merge_chain_motifs(
         has_full_cov_exp_pdb: model.has_full_cov_exp_pdb,
         verified_3d_cofactors: &model.verified_3d_cofactors,
         pdom_sea_spans: pdom.pdom_sea_spans,
-        pdom_ig_spans: pdom.pdom_ig_spans,
-        pdom_v_set_spans: pdom.pdom_v_set_spans,
-        pdom_c1_set_spans: pdom.pdom_c1_set_spans,
         pdom_znf_spans: pdom.pdom_znf_spans,
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
-        ig_class: pdom.ig_class,
     };
     let mut motifs = partition_chain_motifs(&input.spine.matched_motifs, &ctx);
     if model.verified_3d_cofactor_spans.is_empty() {
@@ -592,284 +540,33 @@ pub(super) fn is_position_lumenal_extracellular(
     }
 }
 
-fn resolve_nglyc_loop_sidedness(
-    ctx: &ContextualMotifContext<'_>,
-    start_1based: u16,
-    tm_spans: &[(u16, u16)],
-    loop_sidedness_posteriors: &[pvault_core::biophysics::LoopSidednessPosterior],
-) -> (f32, pvault_core::biophysics::BayesianDecisionTier) {
-    use pvault_core::biophysics::BayesianDecisionTier;
-
-    if ctx.intent == ConstructCompartmentIntent::Cytosolic {
-        return (1.0, BayesianDecisionTier::ConfidentPositive);
-    }
-    if tm_spans.is_empty() {
-        return match ctx.intent {
-            ConstructCompartmentIntent::Membrane => (0.5, BayesianDecisionTier::AmbiguousAbstain),
-            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Cytosolic => {
-                (1.0, BayesianDecisionTier::ConfidentPositive)
-            }
-        };
-    }
-    let loop_idx = tm_spans
-        .iter()
-        .filter(|&&(_, tm_e)| tm_e < start_1based)
-        .count();
-    if let Some(lp) = loop_sidedness_posteriors.get(loop_idx) {
-        return (lp.p_lumenal, lp.tier);
-    }
-    if ctx.raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate {
-        return (0.5, BayesianDecisionTier::AmbiguousAbstain);
-    }
-    if is_position_lumenal_extracellular(start_1based, tm_spans, ctx.raw_membrane_n_term_topology) {
-        (1.0, BayesianDecisionTier::ConfidentPositive)
-    } else {
-        (0.0, BayesianDecisionTier::ConfidentNegative)
-    }
-}
-
-struct NglycSequonScanEnv<'a> {
-    ctx: &'a ContextualMotifContext<'a>,
-    imgt_v_windows: &'a [ConstructSpan1],
-    tm_spans: &'a [(u16, u16)],
-    cargo_c_end_1based: u16,
-}
-
-/// Returns `true` iff `residues` at 0-based `asn_q0` matches the strictly conserved IgG1/2/3/4
-/// Fc CH2 `N297` flanking consensus `E-[EDQ]-Q-[YF]-N-[ST]-T-[YF]-R` (EU `293..=301`).
-#[inline]
-#[must_use]
-fn matches_igg_fc_ch2_n297_consensus(residues: &[Residue], asn_q0: usize) -> bool {
-    if asn_q0 < 4 || asn_q0 + 4 >= residues.len() {
-        return false;
-    }
-    residues[asn_q0 - 4] == Residue::E
-        && matches!(residues[asn_q0 - 3], Residue::E | Residue::D | Residue::Q)
-        && residues[asn_q0 - 2] == Residue::Q
-        && matches!(residues[asn_q0 - 1], Residue::Y | Residue::F)
-        && residues[asn_q0] == Residue::N
-        && matches!(residues[asn_q0 + 1], Residue::S | Residue::T)
-        && residues[asn_q0 + 2] == Residue::T
-        && matches!(residues[asn_q0 + 3], Residue::Y | Residue::F)
-        && residues[asn_q0 + 4] == Residue::R
-}
-
-/// Returns `true` iff `asn_pos_1based` has authoritative Ig / C1-set / Fc corroboration via
-/// `IgBiologyClass`, overlapping `.pdom` Ig/C1-set domain, or canonical 3D CH2 intrachain
-/// disulfide bracketing (`C261–C321`, `50 <= c_j - c_i <= 70` spanning `asn_pos_1based`, `INV-3`).
-fn has_igg_fc_ch2_corroboration(env: &NglycSequonScanEnv<'_>, asn_pos_1based: u16) -> bool {
-    if env.ctx.ig_class != super::biology::IgBiologyClass::None {
-        return true;
-    }
-    if env
-        .ctx
-        .pdom_ig_spans
-        .iter()
-        .any(|sp| asn_pos_1based >= sp.start_1based() && asn_pos_1based <= sp.end_1based())
-    {
-        return true;
-    }
-    if let Some(surf) = env
-        .ctx
-        .structural_model
-        .and_then(|m| m.surface_audit.as_ref())
-    {
-        let has_ch2_bracket = surf.disulfide_pairs.iter().any(|pair| {
-            let ci = pair.res_i_1based.get();
-            let cj = pair.res_j_1based.get();
-            let sep = cj.saturating_sub(ci);
-            ci < asn_pos_1based && asn_pos_1based < cj && (50..=70).contains(&sep)
-        });
-        if has_ch2_bracket {
-            return true;
-        }
-    }
-    false
-}
-
-/// Expands IMGT V-domain framework triad spans (`Cys23..=Y[YF]C104`) to cover full FR1 (`-24 aa`
-/// upstream) and full VH/VL CDR3+FR4 (`+40 aa` downstream or canonical `[WF]-G-x-G` FR4 J-segment
-/// anchor `+10 aa`), strictly clamped before any downstream `PF07654` (`C1-set`) constant domain.
-fn expand_imgt_v_domain_windows(
+/// Scans the mature post-signal-peptide / post-cleavable-tag slice (`mature_s0..mature_e0`) for
+/// canonical `N-{P}-[ST]-{P}` N-glycosylation sequons and returns neutral factual 3-residue
+/// `[asn, ser_or_thr]` 1-based expressed-construct spans sorted ascending.
+pub(crate) fn scan_mature_nglyc_sequon_spans(
     residues: &[Residue],
-    triad_spans: &[ConstructSpan1],
-    pdom_c1_set_spans: &[ConstructSpan1],
+    sp_cleavage_pos: Option<ConstructPos1>,
+    mature_span: Option<ConstructSpan1>,
 ) -> Vec<ConstructSpan1> {
-    const IMGT_FR1_UPSTREAM_AA: u16 = 24;
-    const IMGT_CDR3_FR4_MAX_DOWNSTREAM_AA: u16 = 40;
-    const IMGT_FR4_TAIL_AFTER_ANCHOR_AA: usize = 10;
-
-    let seq_len = u16::try_from(residues.len()).unwrap_or(u16::MAX);
-    if seq_len == 0 {
+    let (mature_s0, mature_e0) =
+        resolve_mature_post_sp_slice_bounds(residues.len(), sp_cleavage_pos, mature_span);
+    if mature_e0.saturating_sub(mature_s0) < 4 {
         return Vec::new();
     }
-    let mut windows = Vec::with_capacity(triad_spans.len());
-    for &triad in triad_spans {
-        let start1 = triad
-            .start_1based()
-            .saturating_sub(IMGT_FR1_UPSTREAM_AA)
-            .max(1);
-        let c104_1 = triad.end_1based();
-        let default_end1 = c104_1
-            .saturating_add(IMGT_CDR3_FR4_MAX_DOWNSTREAM_AA)
-            .min(seq_len);
-        let scan_s0 = usize::from(c104_1).min(residues.len());
-        let scan_e0 = usize::from(default_end1).min(residues.len());
-        let mut end1 = default_end1;
-        if scan_e0 >= scan_s0.saturating_add(4) {
-            for idx in scan_s0..=(scan_e0 - 4) {
-                if matches!(residues[idx], Residue::W | Residue::F)
-                    && residues[idx + 1] == Residue::G
-                    && residues[idx + 3] == Residue::G
-                {
-                    let fr4_end0 = idx
-                        .saturating_add(IMGT_FR4_TAIL_AFTER_ANCHOR_AA)
-                        .saturating_add(1)
-                        .min(residues.len());
-                    end1 = u16::try_from(fr4_end0).unwrap_or(seq_len).min(seq_len);
-                    break;
-                }
-            }
-        }
-        // Clamp strictly before the earliest downstream PF07654 (C1-set) constant domain.
-        for c1 in pdom_c1_set_spans {
-            if c1.start_1based() > c104_1 {
-                end1 = end1.min(c1.start_1based().saturating_sub(1));
-            }
-        }
-        if let Some(sp) = ConstructSpan1::from_raw_1based(start1, end1.max(c104_1)) {
-            windows.push(sp);
-        }
-    }
-    windows
-}
-
-fn classify_nglyc_site_role(
-    env: &NglycSequonScanEnv<'_>,
-    asn_q0: usize,
-    cand_span: ConstructSpan1,
-) -> NglycSiteRole {
-    let asn_pos_1based = cand_span.start_1based();
-    if matches_igg_fc_ch2_n297_consensus(env.ctx.construct_slice.residues(), asn_q0)
-        && has_igg_fc_ch2_corroboration(env, asn_pos_1based)
-    {
-        return NglycSiteRole::ConservedIgGFcCh2N297;
-    }
-    // Strictly require Secreted intent AND explicit antibody V-domain authority so non-antibody
-    // PF07686 (V-set) immune receptors (PD-1, PD-L1, CTLA-4, CD4, SIRPα) stay at Info.
-    let has_antibody_v_authority =
-        env.ctx.ig_class.is_canonical_antibody_format() || !env.imgt_v_windows.is_empty();
-    if env.ctx.intent == ConstructCompartmentIntent::Secreted
-        && has_antibody_v_authority
-        && !env
-            .ctx
-            .pdom_c1_set_spans
-            .iter()
-            .any(|c1| c1.overlaps(cand_span))
-        && (env
-            .ctx
-            .pdom_v_set_spans
-            .iter()
-            .any(|v| v.overlaps(cand_span))
-            || env.imgt_v_windows.iter().any(|v| v.overlaps(cand_span)))
-    {
-        return NglycSiteRole::IgFabVariableDomain;
-    }
-    NglycSiteRole::Standard
-}
-
-fn evaluate_single_nglyc_sequon(
-    env: &NglycSequonScanEnv<'_>,
-    asn_q0: usize,
-    x_res: Residue,
-    st_res: Residue,
-    sites: &mut Vec<ClassifiedNglycSite>,
-) {
-    use pvault_core::biophysics::{
-        BayesianDecisionTier, DecisionCostProfile, NglycBayesianInput, fuse_nglyc_site_occupancy,
-    };
-
-    let Ok(start_1based) = u16::try_from(asn_q0 + 1) else {
-        return;
-    };
-    let end_1based = start_1based.saturating_add(3);
-    let Some(cand_span) = ConstructSpan1::from_raw_1based(start_1based, end_1based) else {
-        return;
-    };
-    let in_sp = env
-        .ctx
-        .topology_spans
-        .iter()
-        .any(|sp| sp.kind == TopologySpanKind::SignalPeptide && sp.span.overlaps(cand_span));
-    if in_sp || is_within_tm_clearance_1based(start_1based, env.ctx.topology_spans) {
-        return;
-    }
-    let (p_lumenal, loop_sidedness_tier) = resolve_nglyc_loop_sidedness(
-        env.ctx,
-        start_1based,
-        env.tm_spans,
-        env.ctx.loop_sidedness_posteriors,
-    );
-    if loop_sidedness_tier == BayesianDecisionTier::ConfidentNegative {
-        return;
-    }
-    let c_term_dist_aa = env.cargo_c_end_1based.saturating_sub(start_1based);
-    let tier = classify_nglyc_ost_site(NglycOstSiteInput {
-        x_res,
-        st_res,
-        c_term_dist_aa,
-        steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
-    });
-    let posterior = fuse_nglyc_site_occupancy(NglycBayesianInput {
-        x_res,
-        st_res,
-        c_term_dist_aa,
-        steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
-        p_lumenal,
-        cost_profile: DecisionCostProfile::LowCostInfoHint,
-    });
-    let role = classify_nglyc_site_role(env, asn_q0, cand_span);
-    sites.push(ClassifiedNglycSite {
-        span: cand_span,
-        tier,
-        posterior,
-        loop_sidedness_tier,
-        role,
-    });
-}
-
-fn scan_classified_nglyc_sites(
-    ctx: &ContextualMotifContext<'_>,
-    tm_spans: &[(u16, u16)],
-    imgt_v_windows: &[ConstructSpan1],
-) -> Vec<ClassifiedNglycSite> {
-    let residues = ctx.construct_slice.residues();
-    let (mature_s0, mature_e0) =
-        resolve_mature_post_sp_slice_bounds(residues.len(), ctx.sp_cleavage_pos, ctx.mature_span);
-    let seq_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
-    // INV-W4C-CARGO-NORM-1: compute C-terminal distance relative to tag-stripped cargo boundary.
-    let cargo_c_end_1based = ctx
-        .target_core_bounds
-        .or(ctx.mature_span)
-        .map_or(seq_len_u16, |sp| sp.end_1based());
-    let env = NglycSequonScanEnv {
-        ctx,
-        imgt_v_windows,
-        tm_spans,
-        cargo_c_end_1based,
-    };
-
-    let mut sites = Vec::new();
+    let mut spans = Vec::new();
     for (rel_i, w) in residues[mature_s0..mature_e0].windows(4).enumerate() {
         if w[0] == Residue::N
             && w[1] != Residue::P
             && matches!(w[2], Residue::S | Residue::T)
             && w[3] != Residue::P
+            && let Ok(start_1based) = u16::try_from(mature_s0 + rel_i + 1)
+            && let Some(end_1based) = start_1based.checked_add(2)
+            && let Some(sp) = ConstructSpan1::from_raw_1based(start_1based, end_1based)
         {
-            evaluate_single_nglyc_sequon(&env, mature_s0 + rel_i, w[1], w[2], &mut sites);
+            spans.push(sp);
         }
     }
-    sites
+    spans
 }
 
 /// Builds sorted 1-based `(start, end)` `TransmembraneHelix` intervals from `topology_spans`.
@@ -922,19 +619,10 @@ fn is_span_refuted_in_3d(
     })
 }
 
-/// Projects canonical Lefranc et al. (2003) IMGT V-domain framework triad coordinates from
-/// `linkers_orthologs::scan_imgt_v_domain_triad_coords` into 1-based construct spans.
-fn collect_imgt_v_domain_triad_spans(residues: &[Residue]) -> Vec<ConstructSpan1> {
-    crate::linkers_orthologs::scan_imgt_v_domain_triad_coords(residues)
-        .into_iter()
-        .filter_map(crate::linkers_orthologs::ImgtVTriadCoord::construct_span)
-        .collect()
-}
-
 fn append_curated_liability_motifs(
     ctx: &ContextualMotifContext<'_>,
     active_metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
-    nglyc_sites: &[ClassifiedNglycSite],
+    nglyc_sequon_spans: &[ConstructSpan1],
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
 ) {
     let purely_cytosolic = ctx.intent == ConstructCompartmentIntent::Cytosolic
@@ -962,7 +650,9 @@ fn append_curated_liability_motifs(
             }
             if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::NLinkedGlycosylation
                 && ctx.intent != ConstructCompartmentIntent::Cytosolic
-                && !nglyc_sites.iter().any(|s| s.span == sp)
+                && !nglyc_sequon_spans
+                    .iter()
+                    .any(|s| s.start_1based() == sp.start_1based())
             {
                 continue;
             }
@@ -1173,13 +863,8 @@ pub(crate) fn partition_chain_motifs(
     let seg_low_complexity_cargo =
         is_extreme_low_complexity_homopolymer(resolve_seg_cargo_slice(ctx));
     let sorted_tm_spans = sorted_tm_spans_from_topology(ctx.topology_spans);
-    let imgt_v_windows = if ctx.intent == ConstructCompartmentIntent::Secreted {
-        let triads = collect_imgt_v_domain_triad_spans(residues);
-        expand_imgt_v_domain_windows(residues, &triads, ctx.pdom_c1_set_spans)
-    } else {
-        Vec::new()
-    };
-    let nglyc_sites = scan_classified_nglyc_sites(ctx, &sorted_tm_spans, &imgt_v_windows);
+    let nglyc_sequon_spans =
+        scan_mature_nglyc_sequon_spans(residues, ctx.sp_cleavage_pos, ctx.mature_span);
     let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
 
     let active_metal_spans: Vec<pvault_core::prosite::StructuralMetalMotifSpan> =
@@ -1252,14 +937,14 @@ pub(crate) fn partition_chain_motifs(
     append_curated_liability_motifs(
         ctx,
         &active_metal_spans,
-        &nglyc_sites,
+        &nglyc_sequon_spans,
         &mut liability_motifs,
     );
     append_sea_autoproteolysis_if_eligible(ctx, &ploop_spans, &mut liability_motifs);
     PartitionedChainMotifs {
         liability_motifs,
         cofactors,
-        nglyc_sites,
+        nglyc_sequon_spans,
     }
 }
 
@@ -1607,10 +1292,12 @@ pub(super) fn matches_class1_oxidoreductase_cxxxxc_hexapeptide(
 /// Maximum C-terminal overhang past a `PF07654` (`C1-set`) Pfam domain span that still encompasses
 /// canonical Ig CL/CH1 interchain disulfide cysteines (e.g., kappa `GEC214`, lambda `PTECS`, CH1
 /// `SCDKTHTC`).
+#[cfg(test)]
 const IG_CONSTANT_CTERM_INTERCHAIN_TAIL_AA: u16 = 8;
 
 /// Returns `true` iff `pos_1based` falls within a `PF07654` (`C1-set`) Ig-constant domain span or
 /// its `<= 8 aa` C-terminal interchain disulfide tail (`RW-1`).
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) fn is_in_ig_constant_or_tail(

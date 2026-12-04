@@ -548,7 +548,6 @@ fn build_audit_query<'a>(fasta_or_seq: &'a str, vault_name: &'a str) -> Construc
         top_k: 5,
         dms_top_k: None,
         include_epistasis: false,
-        include_rescue: false,
         detail: pvault_audit::AuditDetailLevel::Standard,
         include_curves: false,
         batch_construct_seqs: None,
@@ -837,20 +836,13 @@ fn test_wave_a2_cross_vault_pdom_multitile_projection_and_3producer_holo_metal_p
             (65, 110)
         );
         assert!(!doms[0].label.starts_with("Domain "));
-        let lnks = &rep.chains[0].inter_domain_linkers;
-        assert_eq!(lnks.len(), 1);
-        assert_eq!(lnks[0].span.start_1based(), 50);
-        assert_eq!(lnks[0].span.end_1based(), 64);
     }
 
     let mylk_crop_fasta = format!(">Q15746\n{}", residues_to_string(&mylk_seq[1449..1610]));
     let mylk_rep = base_pfam
         .audit_construct(&build_audit_query(&mylk_crop_fasta, "pfam_a"))
         .unwrap();
-    let mylk_lnks = &mylk_rep.chains[0].inter_domain_linkers;
-    assert_eq!(mylk_lnks.len(), 1);
-    assert_eq!(mylk_lnks[0].span.start_1based(), 71);
-    assert_eq!(mylk_lnks[0].span.end_1based(), 85);
+    assert_eq!(mylk_rep.chains[0].domains.len(), 2);
 
     assert_3producer_holo_zn_parity(&sprot_from_a, &zn_seq);
     assert_multidomain_ranged_selection(&sprot_from_a, &base_pfam);
@@ -1414,14 +1406,6 @@ fn test_wave_a2_seeded_unique_member_promotes_own_cluster_and_exact_parent_domai
         ),
         (70, 109)
     );
-    assert_eq!(rep.chains[0].inter_domain_linkers.len(), 1);
-    assert_eq!(
-        (
-            rep.chains[0].inter_domain_linkers[0].span.start_1based(),
-            rep.chains[0].inter_domain_linkers[0].span.end_1based()
-        ),
-        (60, 69)
-    );
 
     // 2. Cropped construct FASTA with `>sp|P12931|SRC_HUMAN_crop` header (`residues 15..119`, 105 aa) where
     //    `FGR_FSVGR` (`110 aa >= 109`) competes in Tier 1: `resolve_preferred_exact_chain_sid` prefers
@@ -1487,14 +1471,10 @@ fn test_wave_a2_chimeric_fusion_and_mislabeled_header_domain_projection_guards()
         ),
         (20, 59)
     );
-    assert!(
-        fusion_rep.chains[0].inter_domain_linkers.is_empty(),
-        "single surviving SH3 domain in chimeric fusion must emit 0 phantom linkers"
-    );
 
     // (b) Stale/mislabeled exact FASTA header `>sp|P04637|P53_HUMAN` on SRC_HUMAN residues (where P04637
     //     is in sprot_src.pvault AND P53_HUMAN has 2 .pdom domains in pfam_src.pdom!) -> rejects P04637
-    //     and resolves homologous [20, 59] + [70, 109] domains and [60, 69] linker!
+    //     and resolves homologous [20, 59] + [70, 109] domains!
     let mislabeled_fasta = format!(">sp|P04637|P53_HUMAN\n{}", residues_to_string(&src_human));
     let mis_rep = sprot_svc
         .audit_construct(&build_audit_query(&mislabeled_fasta, "sprot"))
@@ -1513,15 +1493,5 @@ fn test_wave_a2_chimeric_fusion_and_mislabeled_header_domain_projection_guards()
             mis_rep.chains[0].domains[1].span.end_1based()
         ),
         (70, 109)
-    );
-    assert_eq!(mis_rep.chains[0].inter_domain_linkers.len(), 1);
-    assert_eq!(
-        (
-            mis_rep.chains[0].inter_domain_linkers[0]
-                .span
-                .start_1based(),
-            mis_rep.chains[0].inter_domain_linkers[0].span.end_1based()
-        ),
-        (60, 69)
     );
 }

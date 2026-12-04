@@ -10,33 +10,23 @@ use pvault_core::biophysics::{
 use pvault_core::types::{ConstructSpan1, PolypeptideSlice, Residue};
 use std::borrow::Cow;
 
-/// Rebuilds a `SolubleCoreCropDto` with `TmSpanOverride::Corroborated3d(tm_spans)` and applies
-/// 3D structured-region subtraction to IDR spans when a disorder track is available.
-pub(super) fn rebuild_crop_with_3d_tms_and_idr(
+/// Rebuilds an internal read-only `SolubleCoreCropDto` topology carrier with
+/// `TmSpanOverride::Corroborated3d(tm_spans)` (strictly for 1D/3D TM span tracking; never emitted
+/// on wire).
+pub(super) fn rebuild_topology_with_3d_tms(
     construct_slice: PolypeptideSlice<'_>,
     anchors: &[pvault_core::biophysics::ProtectedCoreAnchor],
     effective_sp_override: SignalPeptideOverride,
     intent: ConstructCompartmentIntent,
     tm_spans: &[TopologySpanDto],
-    spine: &PrecomputedChainSpine,
 ) -> SolubleCoreCropDto {
-    let mut crop = compute_soluble_core_crop_with_request(
+    compute_soluble_core_crop_with_request(
         &SolubleCoreCropRequest::new(construct_slice)
             .with_anchors(anchors)
             .with_sp_override(effective_sp_override)
             .with_intent(intent)
             .with_tm_override(TmSpanOverride::Corroborated3d(tm_spans)),
-    );
-    if let Some(track) = spine.disorder_track() {
-        crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
-            &mut crop,
-            construct_slice.len(),
-            track,
-            anchors,
-            None,
-        );
-    }
-    crop
+    )
 }
 
 /// Returns `true` iff a polymer chain break (`PolymerGapRun::atom_idx`, the 0-based `ModelAtomIdx0`
@@ -90,13 +80,12 @@ fn corroborate_crop_tm_spans_with_spine_3d(
     if !outcome.modified() {
         return (false, rescued_spans);
     }
-    *crop = rebuild_crop_with_3d_tms_and_idr(
+    *crop = rebuild_topology_with_3d_tms(
         construct_slice,
         &spine.core.anchors,
         effective_sp_override,
         intent,
         &outcome.tm_spans,
-        spine,
     );
     (true, rescued_spans)
 }
@@ -912,13 +901,12 @@ fn filter_globular_false_tm_spans_bayesian<'a>(
     if kept.iter().all(|s| s.peak_score < 0.0) {
         kept.clear();
     }
-    *crop = rebuild_crop_with_3d_tms_and_idr(
+    *crop = rebuild_topology_with_3d_tms(
         construct_slice,
         &spine.core.anchors,
         effective_sp_override,
         intent,
         &kept,
-        spine,
     );
     None
 }

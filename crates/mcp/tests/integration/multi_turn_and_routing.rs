@@ -529,11 +529,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
                     .iter()
                     .any(|d| d["code"].as_str() == Some("EPISTASIS_FITNESS_SKIPPED")))
     );
-    assert!(
-        violations_payload["chains"][0]["violations"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-    );
+    assert!(violations_payload["chains"][0].get("violations").is_none());
 
     let epistasis_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -1108,7 +1104,7 @@ fn test_mcp_jsonrpc_resources_templates_and_schema_reads() -> anyhow::Result<()>
             .as_array()
             .unwrap()
             .len(),
-        14
+        12
     );
 
     for uri in [

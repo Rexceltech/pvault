@@ -87,24 +87,6 @@ const FLZ13_SEQ: &str = concat!(
     "RSVQIMNDERQEQCKTQVSRNADVLSSPYAAGQRLSAGVFVF"
 );
 
-const DAG1_HUMAN_SEQ: &str = concat!(
-    "MRMSVGLSLLLPLSGRTFLLLLSVVMAQSHWPSEPSEAVRDWENQLEASMHSVLSDLHEA",
-    "VPTVVGIPDGTAVVGRSFRVTIPTDLIASSGDIIKVSAAGKEALPSWLHWDSQSHTLEGL",
-    "PLDTDKGVHYISVSATRLGANGSHIPQTSSVFSIEVYPEDHSELQSVRTASPDPGEVVSS",
-    "ACAADEPVTVLTVILDADLTKMTPKQRIDLLHRMRSFSEVELHNMKLVPVVNNRLFDMSA",
-    "FMAGPGNAKKVVENGALLSWKLGCSLNQNSVPDIHGVEAPAREGAMSAQLGYPVVGWHIA",
-    "NKKPPLPKRVRRQIHATPTPVTAIGPPTTAIQEPPSRIVPTPTSPAIAPPTETMAPPVRD",
-    "PVPGKPTVTIRTRGAIIQTPTLGPIQPTRVSEAGTTVPGQIRPTMTIPGYVEPTAVATPP",
-    "TTTTKKPRVSTPKPATPSTDSTTTTTRRPTKKPRTPRPVPRVTTKVSITRLETASPPTRI",
-    "RTTTSGVPRGGEPNQRPELKNHIDRVDAWVGTYFEVKIPSDTFYDHEDTTTDKLKLTLKL",
-    "REQQLVGEKSWVQFNSNSQLMYGLPDSSHVGKHEYFMHATDKGGLSAVDAFEIHVHRRPQ",
-    "GDRAPARFKAKFVGDPALVLNDIHKKIALVKKLAFAFGDRNCSTITLQNITRGSIVVEWT",
-    "NNTLPLEPCPKEQIAGLSRRIAEDDGKPRPAFSNALEPDFKATSITVTGSGSCRHLQFIP",
-    "VVPPRRVPSEAPPTEVPDRDPEKSSEDDVYLHTVIPAVVVAAILLIAGIIAMICYRKKRK",
-    "GKLTLEDQATFIKKGVPIIFADELDDSKPPPSSSMPLILQEEKAPLPPPEYPNQSVPETT",
-    "PLNQDTMGEYTPLRDEDPNAPPYQPPPPFTAPMEGKGSRPKNMTPYRSPPPYVPP"
-);
-
 fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
@@ -337,18 +319,9 @@ fn build_wave4_arath_6chain_service(dir: &Path) -> VaultService<LocalMmapStorage
 
 fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditReportDto) {
     let flz1 = &rep.chains[4];
-    let (flz1_cp, flz1_buf, flz1_crop) = (
+    let (flz1_cp, flz1_buf) = (
         flz1.cleavage_profile.as_ref().expect("cp"),
         flz1.buffer_audit.as_ref().expect("buf"),
-        flz1.soluble_core_crop.as_ref().expect("crop"),
-    );
-    // In this uniform high-pLDDT (`quality_q = 100`) synthetic fixture, 1D IDR tail auto-cropping abstains (`1..=177`).
-    assert_eq!(
-        flz1_crop
-            .recommended_span
-            .map(|s| (s.start_1based(), s.end_1based())),
-        Some((1, 177)),
-        "Uniform high-pLDDT FLZ1 fixture must abstain from 1D IDR tail cropping, got {flz1_crop:?}"
     );
     let flz1_surf = flz1.surface_audit.as_ref().expect("FLZ1 3D surface audit");
     assert_eq!(flz1_surf.metal_coordinated_cysteines_count, 4);
@@ -372,23 +345,6 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
         "FLZ1 3D-corroborated C4 ZnF must carry Geometry3d provenance (verified_3d: false), got {:?}",
         flz1.cofactors
     );
-    assert!(
-        !flz1
-            .recommended_variants
-            .iter()
-            .any(|v| v.variant_id == "cys_scrubbed")
-    );
-    assert!(
-        !rep.issues
-            .iter()
-            .any(|d| d.chain_id == Some(5) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D")
-    );
-    assert!(
-        !rep.issues.iter().any(|d| d.chain_id == Some(5)
-            && d.code.as_str() == "LONG_DISORDERED_SEGMENT"
-            && d.severity == pvault_audit::AuditIssueSeverity::Warning),
-        "Uniform/unannotated FLZ1 fixture without low-pLDDT 3D confirmation must not emit Warning LONG_DISORDERED_SEGMENT"
-    );
 
     let flz13 = &rep.chains[5];
     let flz13_surf = flz13
@@ -410,17 +366,12 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
         flz13_exp.contains(&154) || flz13_exp.contains(&155),
         "Supernumerary SSCCLC cysteine must remain exposed as a free thiol: {flz13_exp:?}"
     );
-    let flz13_cys_diag = rep
-        .issues
-        .iter()
-        .find(|d| d.chain_id == Some(6) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D")
-        .expect("FLZ13 EXPOSED_FREE_CYSTEINE_3D for C87, supernumerary SSCCLC Cys, & C194");
     assert!(
-        flz13_cys_diag
-            .message
-            .contains("3 unpaired solvent-exposed")
+        !rep.issues
+            .iter()
+            .any(|d| d.chain_id == Some(6) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D"),
+        "Retired prescriptive EXPOSED_FREE_CYSTEINE_3D must not be emitted"
     );
-    assert!(flz13_cys_diag.message.contains("4 metal-coordinated Cys"));
 }
 
 #[test]
@@ -598,16 +549,6 @@ fn wave4_unmodeled_partial_p3d_template_preserves_unrefuted_znf_anchor_and_cofac
     q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).unwrap()));
     let rep = svc.audit_construct(&q).unwrap();
     let ch = &rep.chains[0];
-    assert!(!ch.soluble_core_crop.as_ref().expect("crop").crop_applied);
-    assert_eq!(
-        ch.soluble_core_crop
-            .as_ref()
-            .expect("crop")
-            .recommended_span
-            .map(|s| (s.start_1based(), s.end_1based())),
-        Some((1, 177)),
-        "Partial .p3d template leaving 61..=177 unmodeled must abstain from IDR cropping at 1..=177"
-    );
     assert!(
         ch.cofactors
             .iter()
@@ -803,135 +744,6 @@ fn wave4_active_site_and_lipase_triad_errors() {
     );
 }
 
-fn build_dag1_human_test_service(dir: &std::path::Path) -> VaultService<LocalMmapStorage> {
-    let vault_path = dir.join("dag1.pvault");
-    let p3d_path = dir.join("structures.p3d");
-
-    let sto = format!(
-        "# STOCKHOLM 1.0\n#=GF ID DAG1_Fam\n#=GF AC PF01083.1\n#=GS Q14118/1-895 DE DAG1 TaxID=9606\nQ14118/1-895 {DAG1_HUMAN_SEQ}\n//\n"
-    );
-    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
-    writer.finish(&vault_path).unwrap();
-
-    // Synthesize DAG1 backbone with authentic beta-dystroglycan Cys669-Cys713 disulfide bridge (`d_CA = 5.5 Å, d_CB = 3.85 Å`)
-    let dag1_res = parse_aa(DAG1_HUMAN_SEQ);
-    let angles =
-        compact_angles_outside_ext_ranges(dag1_res.len(), &[(313, 485), (778, dag1_res.len())]);
-    let mut dag1_atoms = synthesize_ideal_backbone(&dag1_res, &angles);
-    let c669 = dag1_atoms[668];
-    dag1_atoms[712] = BackboneResidueAtoms {
-        n: [c669.n[0], c669.n[1] + 5.5, c669.n[2]],
-        ca: [c669.ca[0], c669.ca[1] + 5.5, c669.ca[2]],
-        c: [c669.c[0], c669.c[1] + 5.5, c669.c[2]],
-        o: [c669.o[0], c669.o[1] + 5.5, c669.o[2]],
-        cb: [c669.cb[0], c669.cb[1] + 3.85, c669.cb[2]],
-    };
-    let mut p3d_writer = StructureVaultWriter::new();
-    let mut q = vec![92u8; dag1_res.len()];
-    q[313..485].fill(35); // AFDB low-pLDDT mucin stalk (3D-confirmed internal IDR)
-    q[778..].fill(35); // AFDB low-pLDDT cytosolic tail
-    let dag1_chain = TestP3dChainSpec::from_residues("Q14118/1-895", dag1_res)
-        .secondary("Q14118")
-        .description("Q14118/1-895")
-        .no_resolution()
-        .source(pvault_core::types::StructureSource::AfdbSwissProt)
-        .geometry(TestBackboneGeometry::CustomAtoms(dag1_atoms))
-        .quality(82)
-        .worst_quality(35)
-        .quality_vec(q)
-        .build();
-    p3d_writer
-        .add_chain(dag1_chain)
-        .expect("add DAG1 p3d chain");
-    p3d_writer.finish(&p3d_path).unwrap();
-
-    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
-    let p3d_reader = Arc::new(
-        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).unwrap()).unwrap(),
-    );
-    VaultService::new(reader).with_structure_vault(p3d_reader)
-}
-
-#[test]
-fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
-    let dir = tempfile::tempdir().unwrap();
-    let svc = build_dag1_human_test_service(dir.path());
-
-    let dag1_fasta = format!(">sp|Q14118|DAG1_HUMAN\n{DAG1_HUMAN_SEQ}\n");
-    // Under Cytosolic intent, Type-I DAG1_HUMAN has a disordered cytosolic tail (779..=895)
-    // and must abstain cleanly rather than leaking the extracellular ectodomain (28..=753).
-    let mut q_cyto = ConstructAuditQuery::new(&dag1_fasta);
-    q_cyto.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).unwrap()));
-    let rep_cyto = svc.audit_construct(&q_cyto).expect("audit DAG1_HUMAN cyto");
-    assert!(
-        !rep_cyto.chains[0]
-            .soluble_core_crop
-            .as_ref()
-            .expect("crop")
-            .crop_applied,
-        "Cytosolic intent on Type-I DAG1_HUMAN with disordered tail must not leak ectodomain: {:?}",
-        rep_cyto.chains[0].soluble_core_crop
-    );
-    assert!(
-        rep_cyto
-            .checks
-            .skipped
-            .iter()
-            .any(|d| d.code.as_str() == "SOLUBLE_CORE_CROP_SKIPPED"),
-        "Cytosolic Type-I abstention must emit SOLUBLE_CORE_CROP_SKIPPED: {:?}",
-        rep_cyto.checks
-    );
-
-    // Under Secreted intent, DAG1_HUMAN retains the 28..=753 soluble ectodomain crop.
-    let mut q = ConstructAuditQuery::new(&dag1_fasta);
-    q.intent = pvault_core::biophysics::ConstructCompartmentIntent::Secreted;
-    q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).unwrap()));
-    let rep = svc.audit_construct(&q).expect("audit DAG1_HUMAN secreted");
-
-    let ch = &rep.chains[0];
-    assert_eq!(
-        ch.soluble_core_crop
-            .as_ref()
-            .expect("crop")
-            .recommended_span
-            .map(|s| (s.start_1based(), s.end_1based())),
-        Some((28, 753)),
-        "DAG1_HUMAN must retain 28..=753 soluble ectodomain crop protecting Cys669-Cys713 disulfide, got {:?}",
-        ch.soluble_core_crop
-    );
-    assert!(
-        !rep.checks
-            .any_passed_has(pvault_audit::AuditPassCode::TerminalBoundaryCapPass),
-        "TERMINAL_BOUNDARY_CAP_PASS must be suppressed on MatureRaw when crop_applied == true"
-    );
-    assert!(
-        rep.checks
-            .skipped
-            .iter()
-            .any(|d| d.code.as_str() == "TERMINAL_BOUNDARY_CAP_SKIPPED"),
-        "TERMINAL_BOUNDARY_CAP_SKIPPED must be emitted in raw checks.skipped when crop_applied == true"
-    );
-    let idr_diag = rep
-        .issues
-        .iter()
-        .find(|d| d.code.as_str() == "LONG_DISORDERED_SEGMENT")
-        .expect("DAG1 mucin LONG_DISORDERED_SEGMENT");
-    assert_eq!(idr_diag.severity, pvault_audit::AuditIssueSeverity::Warning);
-    assert!(
-        idr_diag.action_kind.is_none() && idr_diag.action_payload.is_none(),
-        "Internal mucin IDR inside 28..=753 must NOT emit a terminal crop_core button: {idr_diag:?}"
-    );
-    assert!(
-        idr_diag
-            .remediation
-            .as_deref()
-            .unwrap_or("")
-            .contains("sits inside soluble core (28..=753)"),
-        "Expected RetainedInternalWithinCrop guidance, got: {idr_diag:?}"
-    );
-}
-
 fn push_afdb_low_plddt_chain(
     p3d_writer: &mut StructureVaultWriter,
     acc: &str,
@@ -959,7 +771,7 @@ fn push_afdb_low_plddt_chain(
 }
 
 #[test]
-fn req6_arath_cropped_only_companion_diagnostics_for_tps11_and_kinb2_core_liabilities() {
+fn req6_arath_afdb_low_plddt_tails_populate_factual_unmodeled_3d_spans() {
     let dir = tempfile::tempdir().unwrap();
     let vault_path = dir.path().join("arath_cropped_companions.pvault");
     let p3d_path = dir.path().join("structures.p3d");
@@ -1008,36 +820,23 @@ fn req6_arath_cropped_only_companion_diagnostics_for_tps11_and_kinb2_core_liabil
         .audit_construct(&ConstructAuditQuery::new(&fasta))
         .expect("audit TPS11 + KINB2");
 
-    assert!(
+    assert_eq!(
         rep.chains[0]
-            .soluble_core_crop
-            .as_ref()
-            .expect("crop")
-            .crop_applied
-    );
-    assert!(
-        rep.chains[1]
-            .soluble_core_crop
-            .as_ref()
-            .expect("crop")
-            .crop_applied
-    );
-    let post_crop = rep.post_crop.as_ref().expect("post_crop delta");
-    assert!(
-        post_crop
-            .issues
+            .unmodeled_3d_spans
             .iter()
-            .any(|d| d.chain_id == Some(1) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D"),
-        "TPS11 surviving core Cys must emit post-crop EXPOSED_FREE_CYSTEINE_3D: {post_crop:?}"
+            .map(|s| (s.start_1based(), s.end_1based()))
+            .collect::<Vec<_>>(),
+        vec![(1, 52), (839, 862)]
     );
-    assert!(
-        post_crop.issues.iter().any(|d| {
-            d.chain_id == Some(2)
-                && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D"
-                && d.message.contains("Cys109")
-        }),
-        "KINB2 surviving core Cys109 must emit post-crop EXPOSED_FREE_CYSTEINE_3D: {post_crop:?}"
+    assert_eq!(
+        rep.chains[1]
+            .unmodeled_3d_spans
+            .iter()
+            .map(|s| (s.start_1based(), s.end_1based()))
+            .collect::<Vec<_>>(),
+        vec![(1, 98)]
     );
+    assert!(rep.chains[1].surface_audit.is_some());
     // 1:1 count invariant on raw normalized issues + checks
     assert_eq!(
         rep.error_count + rep.warning_count + rep.info_count,

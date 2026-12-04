@@ -22,7 +22,6 @@
 //!   3. Heterotagged homodimers (`His6-TEV-A + Strep-A`) preserve distinct expressed masses
 //!      while matching identical mature cargo length & exact mature mass.
 
-use crate::coherence::check_report_coherence;
 use crate::{ChainViabilityDto, ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt};
 use proptest::prelude::*;
 use pvault_core::biophysics::{ConstructCompartmentIntent, ElementalFormula};
@@ -119,11 +118,6 @@ fn assert_all_report_spans_and_masses_valid(
     report: &ConstructAuditReportDto,
     expected_seqs: &[&str],
 ) -> Result<(), TestCaseError> {
-    let violations = check_report_coherence(report);
-    prop_assert!(
-        violations.is_empty(),
-        "coherence violations on generated report: {violations:?}"
-    );
     prop_assert_eq!(report.chains.len(), expected_seqs.len());
 
     let mut len_by_chain: BTreeMap<u32, usize> = BTreeMap::new();
@@ -143,21 +137,11 @@ fn assert_all_report_spans_and_masses_valid(
                 check_span_in_bounds(b.motif_span, ch.seq_len, "blocked_protease")?;
             }
         }
-        if let Some(ref crop) = ch.soluble_core_crop {
-            if let Some(rs) = crop.recommended_span {
-                check_span_in_bounds(rs, ch.seq_len, "recommended_span")?;
-            }
-            for ts in &crop.topology_spans {
-                check_span_in_bounds(ts.span, ch.seq_len, "topology_span")?;
-            }
-            for rm in &crop.removed_functional_motifs {
-                check_span_in_bounds(rm.span, ch.seq_len, "removed_motif")?;
-            }
+        for sp in &ch.unmodeled_3d_spans {
+            check_span_in_bounds(*sp, ch.seq_len, "unmodeled_3d_span")?;
         }
-        if let Some(ref bc) = ch.boundary_cap_audit
-            && let Some(ss) = bc.snapped_span
-        {
-            check_span_in_bounds(ss, ch.seq_len, "snapped_span")?;
+        for sp in &ch.nglyc_sequon_spans {
+            check_span_in_bounds(*sp, ch.seq_len, "nglyc_sequon_span")?;
         }
         for d in &ch.domains {
             check_span_in_bounds(d.span, ch.seq_len, "domain_span")?;
@@ -195,15 +179,6 @@ fn assert_all_report_spans_and_masses_valid(
             && let Some(&clen) = len_by_chain.get(&cid)
         {
             check_span_in_bounds(sp, clen, iss.code.as_str())?;
-        }
-    }
-    if let Some(ref pc) = report.post_crop {
-        for iss in &pc.issues {
-            if let (Some(cid), Some(sp)) = (iss.chain_id, iss.span)
-                && let Some(&clen) = len_by_chain.get(&cid)
-            {
-                check_span_in_bounds(sp, clen, iss.code.as_str())?;
-            }
         }
     }
     Ok(())
@@ -304,29 +279,6 @@ proptest! {
                 usize::from(ms.end_1based()),
                 tagged_core.len(),
                 "His6-TEV mature_span must end at tagged_core.len()"
-            );
-        }
-        // TM topology spans shift by exact +K
-        if let (Some(cb), Some(ct)) = (&ch_base.soluble_core_crop, &ch_tag.soluble_core_crop) {
-            let base_tms: Vec<(u16, u16)> = cb
-                .topology_spans
-                .iter()
-                .filter(|t| t.kind == pvault_core::biophysics::TopologySpanKind::TransmembraneHelix)
-                .map(|t| (t.span.start_1based(), t.span.end_1based()))
-                .collect();
-            let tag_tms: Vec<(u16, u16)> = ct
-                .topology_spans
-                .iter()
-                .filter(|t| t.kind == pvault_core::biophysics::TopologySpanKind::TransmembraneHelix)
-                .map(|t| (t.span.start_1based(), t.span.end_1based()))
-                .collect();
-            let shifted_base: Vec<(u16, u16)> =
-                base_tms.iter().map(|&(s, e)| (s + k, e + k)).collect();
-            prop_assert_eq!(
-                tag_tms,
-                shifted_base,
-                "TM helix topology spans must shift by exact +{} under N-terminal His6-TEV",
-                k
             );
         }
     }

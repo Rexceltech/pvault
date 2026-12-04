@@ -171,61 +171,6 @@ fn test_apo_oxidizing_1_span_level_cytosolic_sidedness_guard() {
 }
 
 #[test]
-fn bayesian_nglyc_respects_loop_sidedness_posteriors_and_disjoint_3d_cofactor_merge() {
-    use pvault_core::biophysics::{BayesianDecisionTier, EvidenceTrail, LoopSidednessPosterior};
-
-    // 150-aa single-pass membrane protein with two N-X-T sequons:
-    // aa 20..22 (loop 0, N-side) and aa 100..102 (loop 1, C-side) across TM 50..70.
-    let mut seq = vec![Residue::A; 150];
-    seq[19] = Residue::N;
-    seq[20] = Residue::G;
-    seq[21] = Residue::T;
-    seq[99] = Residue::N;
-    seq[100] = Residue::G;
-    seq[101] = Residue::T;
-    let tm = [TopologySpanDto {
-        kind: TopologySpanKind::TransmembraneHelix,
-        span: ConstructSpan1::from_raw_1based(50, 70).expect("valid tm"),
-        peak_score: 2.0,
-        provenance: None,
-        oligomer_state: None,
-        heptad_stutters: None,
-    }];
-    // Loop 0: AmbiguousAbstain (p=0.50); Loop 1: ConfidentNegative (p=0.05, cytosolic)
-    let loop_posts = [
-        LoopSidednessPosterior {
-            p_lumenal: 0.50,
-            log_odds: 0.0,
-            tier: BayesianDecisionTier::AmbiguousAbstain,
-            evidence_terms: EvidenceTrail::new(),
-        },
-        LoopSidednessPosterior {
-            p_lumenal: 0.05,
-            log_odds: -2.94,
-            tier: BayesianDecisionTier::ConfidentNegative,
-            evidence_terms: EvidenceTrail::new(),
-        },
-    ];
-    let ctx = ContextualMotifContext {
-        construct_slice: PolypeptideSlice::full_length(&seq),
-        intent: ConstructCompartmentIntent::Membrane,
-        tm_helices: 1,
-        raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
-        topology_spans: &tm,
-        loop_sidedness_posteriors: &loop_posts,
-        ..ContextualMotifContext::default()
-    };
-    let part = partition_chain_motifs(&[], &ctx);
-    // Loop 1 cytosolic site excluded; Loop 0 uncertain site retained with AmbiguousAbstain
-    assert_eq!(part.nglyc_sites.len(), 1);
-    assert_eq!(part.nglyc_sites[0].span.start_1based(), 20);
-    assert_eq!(
-        part.nglyc_sites[0].loop_sidedness_tier,
-        BayesianDecisionTier::AmbiguousAbstain
-    );
-}
-
-#[test]
 fn class1_oxidoreductase_cxxxxc_hexapeptide_and_ig_constant_tail_predicates() {
     let gsr: Vec<Residue> = b"GGTCVNVGCVPK"
         .iter()

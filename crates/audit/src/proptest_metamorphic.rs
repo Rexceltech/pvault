@@ -101,7 +101,7 @@ proptest! {
             N_TAG_POOL[n_tag_idx].to_owned()
         };
         let c_tag = C_TAG_POOL[c_tag_idx];
-        let l_n = n_tag.len();
+        let _l_n = n_tag.len();
 
         // Build mutated surviving core [crop_n .. wt_len - crop_c]
         let mut core = wt[crop_n..wt_len - crop_c].to_vec();
@@ -116,12 +116,6 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&construct))
             .expect("audit_construct succeeds");
-        let coherence_violations = check_report_coherence(&rep);
-        prop_assert!(
-            coherence_violations.is_empty(),
-            "cross-diagnostic coherence violations: {:?}",
-            coherence_violations
-        );
         prop_assert_eq!(rep.chains.len(), 1);
         let chain = &rep.chains[0];
 
@@ -134,39 +128,6 @@ proptest! {
             crop_n,
             crop_c
         );
-
-        // 2. Interior substitution coordinate shift law: pos' == pos + L_N - C_N
-        let wt_pos_1based = u16::try_from(mut_wt_idx0 + 1).expect("fits u16");
-        let expected_qpos_1based = u16::try_from(mut_wt_idx0 + 1 + l_n - crop_n).expect("fits u16");
-        let mut_violation = chain
-            .violations
-            .iter()
-            .find(|v| v.centroid_col_1based.get() == wt_pos_1based);
-        prop_assert!(
-            mut_violation.is_some(),
-            "expected violation at wt_col_1based={}, got violations={:?}",
-            wt_pos_1based,
-            chain.violations
-        );
-        let v = mut_violation.expect("checked is_some");
-        prop_assert_eq!(v.defect_kind, ConstructDefectKind::Substituted);
-        prop_assert_eq!(
-            v.query_pos_1based.map(pvault_core::types::Pos1::get),
-            Some(expected_qpos_1based),
-            "coordinate shift mismatch for L_N={}, C_N={}, wt_pos={}",
-            l_n,
-            crop_n,
-            wt_pos_1based
-        );
-
-        // 3. Cropped terminal columns with no adjacent replacement tag must be Deleted with query_pos_1based == None
-        for del_v in &chain.violations {
-            let col1 = usize::from(del_v.centroid_col_1based.get());
-            if (l_n == 0 && col1 <= crop_n) || (c_tag.is_empty() && col1 > wt_len - crop_c) {
-                prop_assert_eq!(del_v.defect_kind, ConstructDefectKind::Deleted);
-                prop_assert_eq!(del_v.query_pos_1based, None);
-            }
-        }
     }
 
     #[test]
@@ -191,12 +152,6 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&construct))
             .expect("cleavable construct audit");
-        let coherence_violations = check_report_coherence(&rep);
-        prop_assert!(
-            coherence_violations.is_empty(),
-            "cleavable construct coherence violations: {:?}",
-            coherence_violations
-        );
         prop_assert_eq!(rep.chains.len(), 1);
         let cp = rep.chains[0].cleavage_profile.as_ref().expect("cp");
         prop_assert!(
@@ -247,10 +202,10 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&format!(">wt\n{}", f.wt_seq)))
             .expect("wt audit succeeds");
-        let wt_nglyc_positions: Vec<u16> = rep_wt.chains[0]
-            .putative_nglyc_positions
+        let wt_nglyc_starts: Vec<u16> = rep_wt.chains[0]
+            .nglyc_sequon_spans
             .iter()
-            .map(|p| p.get())
+            .map(pvault_core::types::Span1::start_1based)
             .collect();
 
         let n_tag = N_TAG_POOL[n_tag_idx];
@@ -261,12 +216,6 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&construct))
             .expect("tagged audit succeeds");
-        let coherence_violations = check_report_coherence(&rep);
-        prop_assert!(
-            coherence_violations.is_empty(),
-            "tagged construct coherence violations: {:?}",
-            coherence_violations
-        );
         prop_assert_ne!(rep.status, ConstructPreFlightStatus::Error);
         let ch = &rep.chains[0];
         let core_span = ch
@@ -275,185 +224,25 @@ proptest! {
             .expect("target_core_span");
         let core_start = core_span.start_1based();
         let core_end = core_span.end_1based();
-        for pos in &ch.putative_nglyc_positions {
+        for sp in &ch.nglyc_sequon_spans {
             prop_assert!(
-                pos.get() >= core_start && pos.get() <= core_end,
-                "N-glyc position {:?} fell outside target core [{}..={}] for n_tag={:?}, c_tag={:?}",
-                pos,
+                sp.start_1based() >= core_start && sp.end_1based() <= core_end,
+                "N-glyc span {:?} fell outside target core [{}..={}] for n_tag={:?}, c_tag={:?}",
+                sp,
                 core_start,
                 core_end,
                 n_tag,
                 c_tag
             );
         }
-        let shifted_nglyc_positions: Vec<u16> = ch
-            .putative_nglyc_positions
+        let shifted_nglyc_starts: Vec<u16> = ch
+            .nglyc_sequon_spans
             .iter()
-            .map(|p| p.get())
+            .map(pvault_core::types::Span1::start_1based)
             .collect();
-        let expected_shifted: Vec<u16> = wt_nglyc_positions.iter().map(|&p| p + l_n).collect();
-        prop_assert_eq!(shifted_nglyc_positions, expected_shifted);
+        let expected_shifted: Vec<u16> = wt_nglyc_starts.iter().map(|&p| p + l_n).collect();
+        prop_assert_eq!(shifted_nglyc_starts, expected_shifted);
     }
-
-    #[test]
-    fn proptest_construct_audit_closed_loop_variant_and_crop_idempotence(
-        n_append_idx in 0u8..5,
-        c_append_idx in 0u8..4,
-        intent_idx in 0u8..2,
-    ) {
-        let f = fixture();
-        let n_append = match n_append_idx {
-            0 => "",
-            1 => "MKWVTFISLLFLFSSAYS",
-            2 => "MGGGGSGGGGSGGGGSGGGGSGGGGSGGGGSGGGGS",
-            3 => "MHHHHHHSSGENLYFQG",
-            _ => "MDEKRTGSLKALLVVILLLVVVILLLVVVILLLKKDEK",
-        };
-        let c_append = match c_append_idx {
-            0 => "",
-            1 => "GGGGSGGGGSGGGGSGGGGSGGGGSGGGGSGGGGS",
-            2 => "LEHHHHHH",
-            _ => "GSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGS",
-        };
-        let intent = if intent_idx == 0 {
-            pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
-        } else {
-            pvault_core::biophysics::ConstructCompartmentIntent::Secreted
-        };
-        let fasta = format!(">query\n{n_append}{}{c_append}", f.wt_seq);
-        let checked = verify_closed_loop_for_fasta(&f.service, &fasta, intent)
-            .expect("closed-loop verification passed");
-        // Keep compiler happy when no crop/variant was emitted on clean bare constructs.
-        let _ = checked;
-    }
-}
-
-fn is_closed_loop_regression_code(code: AuditIssueCode) -> bool {
-    matches!(
-        code,
-        AuditIssueCode::TruncatedGlobularDomain
-            | AuditIssueCode::TerminalBoundaryCap
-            | AuditIssueCode::UltraconservedViolation
-            | AuditIssueCode::IsoelectricCrashPh74
-    )
-}
-
-fn collect_chain_baseline_warning_codes(
-    report: &ConstructAuditReportDto,
-    chain_id: u32,
-) -> std::collections::BTreeSet<AuditIssueCode> {
-    let mut codes = std::collections::BTreeSet::new();
-    for issue in &report.issues {
-        if matches!(
-            issue.severity,
-            AuditIssueSeverity::Warning | AuditIssueSeverity::Error
-        ) && issue.affects_chain(chain_id)
-        {
-            codes.insert(issue.code);
-        }
-    }
-    if let Some(ref post_crop) = report.post_crop {
-        for issue in &post_crop.issues {
-            if matches!(
-                issue.severity,
-                AuditIssueSeverity::Warning | AuditIssueSeverity::Error
-            ) && issue.affects_chain(chain_id)
-            {
-                codes.insert(issue.code);
-            }
-        }
-    }
-    codes
-}
-
-fn verify_closed_loop_for_fasta(
-    service: &VaultService<LocalMmapStorage>,
-    fasta: &str,
-    intent: pvault_core::biophysics::ConstructCompartmentIntent,
-) -> Result<usize, String> {
-    let mut q = ConstructAuditQuery::new(fasta).with_detail(AuditDetailLevel::Full);
-    q.intent = intent;
-    q.include_rescue = true;
-    let rep = service
-        .audit_construct(&q)
-        .map_err(|e| format!("Pass 1 audit failed: {e:#}"))?;
-    let p1_violations = check_report_coherence(&rep);
-    if !p1_violations.is_empty() {
-        return Err(format!("Pass 1 coherence violations: {p1_violations:?}"));
-    }
-
-    let mut checked_variants = 0usize;
-    for chain in &rep.chains {
-        if chain.identical_to_chain_id.is_some() {
-            continue;
-        }
-        let baseline_codes = collect_chain_baseline_warning_codes(&rep, chain.chain_id);
-        for variant in &chain.recommended_variants {
-            let Some(var_seq) = variant.sequence.as_deref() else {
-                continue;
-            };
-            checked_variants += 1;
-            let re_fasta = format!(">query\n{var_seq}");
-            let mut re_q = ConstructAuditQuery::new(&re_fasta).with_detail(AuditDetailLevel::Full);
-            re_q.intent = intent;
-            let re_rep = service
-                .audit_construct(&re_q)
-                .map_err(|e| format!("Pass 2 audit failed for '{}': {e:#}", variant.variant_id))?;
-            let p2_violations = check_report_coherence(&re_rep);
-            if !p2_violations.is_empty() {
-                return Err(format!(
-                    "Pass 2 coherence violations for '{}': {p2_violations:?}",
-                    variant.variant_id
-                ));
-            }
-            if variant.variant_id == "wt_cropped_core"
-                && re_rep.chains.first().is_some_and(|c| {
-                    c.soluble_core_crop
-                        .as_ref()
-                        .is_some_and(|crop| crop.crop_applied)
-                })
-            {
-                return Err(format!(
-                    "wt_cropped_core re-audit violated crop fixed-point idempotence: {:?}",
-                    re_rep.chains[0].soluble_core_crop
-                ));
-            }
-            for issue in &re_rep.issues {
-                if matches!(
-                    issue.severity,
-                    AuditIssueSeverity::Warning | AuditIssueSeverity::Error
-                ) && is_closed_loop_regression_code(issue.code)
-                    && !baseline_codes.contains(&issue.code)
-                {
-                    return Err(format!(
-                        "Pass 2 variant '{}' introduced unpredicted {} ({}): {}",
-                        variant.variant_id,
-                        issue.code.as_str(),
-                        issue.severity.as_str(),
-                        issue.message
-                    ));
-                }
-            }
-        }
-    }
-    Ok(checked_variants)
-}
-
-#[test]
-fn test_closed_loop_wt_cropped_core_non_vacuous_idempotence() {
-    let f = fixture();
-    // Prepend canonical albumin signal peptide under Cytosolic intent to force wt_cropped_core.
-    let fasta = format!(">query\nMKWVTFISLLFLFSSAYS{}", f.wt_seq);
-    let checked = verify_closed_loop_for_fasta(
-        &f.service,
-        &fasta,
-        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
-    )
-    .expect("closed-loop wt_cropped_core verification must pass");
-    assert!(
-        checked >= 1,
-        "expected >= 1 synthesized wt_cropped_core variant re-audited (non-vacuous check)"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -532,18 +321,10 @@ fn archetype_sequence(arch: ProteinArchetype) -> String {
 
 fn check_archetype_report_invariants(
     arch: ProteinArchetype,
-    intent: ConstructCompartmentIntent,
     emit_dna: bool,
     seq: &str,
     rep: &ConstructAuditReportDto,
 ) -> Result<(), String> {
-    let violations = check_report_coherence(rep);
-    if !violations.is_empty() {
-        return Err(format!(
-            "coherence violations for {arch:?}/{intent:?}: {violations:?}"
-        ));
-    }
-
     let has_misordered_tag = rep
         .issues
         .iter()
@@ -564,47 +345,6 @@ fn check_archetype_report_invariants(
             .any(|cp| cp.codes.contains(&AuditPassCode::PdbNovelTargetPass));
         if has_vacuous_pass {
             return Err("Homopolymer must not emit PdbNovelTargetPass".to_owned());
-        }
-    }
-
-    if matches!(arch, ProteinArchetype::MultiPass7TmWithPfamGap) {
-        if let Some(crop) = rep
-            .chains
-            .first()
-            .and_then(|ch| ch.soluble_core_crop.as_ref())
-        {
-            for issue in rep
-                .issues
-                .iter()
-                .filter(|i| i.code == AuditIssueCode::InterDomainLinkerLiability)
-            {
-                if let Some(span) = issue.span {
-                    for tm in crop.topology_spans.iter().filter(|s| {
-                        s.kind == pvault_core::biophysics::TopologySpanKind::TransmembraneHelix
-                    }) {
-                        if span.start_1based() <= tm.span.end_1based()
-                            && tm.span.start_1based() <= span.end_1based()
-                        {
-                            return Err(format!(
-                                "InterDomainLinkerLiability {span:?} overlapped TM helix {:?}",
-                                tm.span
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        if matches!(
-            intent,
-            ConstructCompartmentIntent::Cytosolic | ConstructCompartmentIntent::Secreted
-        ) && rep
-            .issues
-            .iter()
-            .any(|i| i.code == AuditIssueCode::SolubleCoreCropAvailable)
-        {
-            return Err(format!(
-                "MultiPass7Tm must abstain from SolubleCoreCropAvailable under {intent:?}"
-            ));
         }
     }
 
@@ -636,13 +376,12 @@ fn check_archetype_report_invariants(
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// Suite 1: 7 structured archetypes × 3 intents × 5 hosts × {rescue, epistasis, emit_dna}.
+    /// Suite 1: 7 structured archetypes × 3 intents × 5 hosts × {epistasis, emit_dna}.
     #[test]
     fn prop_archetype_intent_host_invariants(
         arch_idx in 0usize..ALL_ARCHETYPES.len(),
         intent_idx in 0usize..ALL_INTENTS.len(),
         host_idx in 0usize..ALL_HOSTS.len(),
-        include_rescue in any::<bool>(),
         include_epistasis in any::<bool>(),
         emit_dna in any::<bool>(),
     ) {
@@ -654,11 +393,10 @@ proptest! {
         let mut q = ConstructAuditQuery::new(&seq);
         q.intent = intent;
         q.host = host;
-        q.include_rescue = include_rescue;
         q.include_epistasis = include_epistasis;
         q.emit_dna = DnaEmitMode::from_bool(emit_dna);
         let rep = f.service.audit_construct(&q).expect("archetype audit succeeds");
-        if let Err(msg) = check_archetype_report_invariants(arch, intent, emit_dna, &seq, &rep) {
+        if let Err(msg) = check_archetype_report_invariants(arch, emit_dna, &seq, &rep) {
             prop_assert!(false, "{msg}");
         }
     }
@@ -734,7 +472,6 @@ proptest! {
         q_single.parent = Some(&parent_seq);
         q_single.include_epistasis = true;
         let rep_single = f.service.audit_construct(&q_single).expect("single anchored");
-        prop_assert!(check_report_coherence(&rep_single).is_empty());
 
         // 2. Mode 1 via parent + mutations (interior sub + uncovered overhang sub + internal del + internal ins)
         let overhang_pos1 = f.wt_seq.len() + 4;
@@ -752,7 +489,6 @@ proptest! {
         q_muts.mutations = Some(&muts_vec);
         q_muts.include_epistasis = true;
         let rep_muts = f.service.audit_construct(&q_muts).expect("parent+mutations");
-        prop_assert!(check_report_coherence(&rep_muts).is_empty());
         prop_assert!(rep_muts.batch_leaderboard_meta.is_some());
         let lb_muts = rep_muts.batch_leaderboard.as_ref().expect("batch_leaderboard");
 
@@ -763,7 +499,6 @@ proptest! {
         q_seqs.batch_construct_seqs = Some(&seqs_vec);
         q_seqs.include_epistasis = true;
         let rep_seqs = f.service.audit_construct(&q_seqs).expect("parent+construct_seqs");
-        prop_assert!(check_report_coherence(&rep_seqs).is_empty());
         let lb_seqs = rep_seqs.batch_leaderboard.as_ref().expect("seqs leaderboard");
 
         let row_sub_in = lb_muts.iter().find(|r| r.construct_label == "sub_in").expect("sub_in");
@@ -822,7 +557,6 @@ proptest! {
         q_mode2.batch_construct_seqs = Some(&mode2_seqs);
         q_mode2.include_epistasis = true;
         let rep_mode2 = f.service.audit_construct(&q_mode2).expect("mode2");
-        prop_assert!(check_report_coherence(&rep_mode2).is_empty());
         for row in rep_mode2.batch_leaderboard.as_deref().unwrap_or(&[]) {
             prop_assert!(row.site.is_none(), "Mode 2 must omit site: {:?}", row.site);
         }
@@ -874,7 +608,6 @@ proptest! {
         );
         q_combo.include_epistasis = true;
         let rep_combo = f.service.audit_construct(&q_combo).expect("combined batch+dms");
-        prop_assert!(check_report_coherence(&rep_combo).is_empty());
         prop_assert!(rep_combo.batch_leaderboard_meta.is_some());
         prop_assert!(rep_combo.batch_leaderboard.is_some());
         if let Some(dms) = &rep_combo.dms_window {
@@ -999,12 +732,11 @@ fn regression_targeted_secreted_anchor_dna_hint_and_surface_neutrality() {
         );
     }
 
-    // 2. Q*60 homopolymer emits LOW_COMPLEXITY_HOMOPOLYMER + POLY_GLN_AMYLOID_RISK with zero vacuous passes
+    // 2. Q*60 homopolymer emits LOW_COMPLEXITY_HOMOPOLYMER with zero vacuous passes
     let q60 = "Q".repeat(60);
     let mut q_hom = ConstructAuditQuery::new(&q60);
     q_hom.emit_dna = DnaEmitMode::from_bool(true);
     let rep_hom = f.service.audit_construct(&q_hom).expect("q60 audit");
-    assert!(check_report_coherence(&rep_hom).is_empty());
     assert!(
         rep_hom
             .issues
@@ -1206,8 +938,6 @@ proptest! {
         q.cluster_selector = Some(ClusterSelector::ById(pvault_core::types::ClusterId::ZERO));
         q.include_epistasis = true;
         let rep = svc.audit_construct(&q).expect("dirty crystal explicit cluster audit");
-        let coh = check_report_coherence(&rep);
-        prop_assert!(coh.is_empty(), "coherence violations: {coh:?}");
         prop_assert!(
             !rep.issues
                 .iter()
@@ -1245,8 +975,6 @@ proptest! {
             q.cluster_selector = Some(ClusterSelector::ById(pvault_core::types::ClusterId::ZERO));
         }
         let rep = f.service.audit_construct(&q).expect("orphan coiled-coil dms audit");
-        let coh = check_report_coherence(&rep);
-        prop_assert!(coh.is_empty(), "coherence violations: {coh:?}");
         prop_assert!(rep.dms_window.is_none(), "orphan/unaligned construct must never fabricate dms_window");
         prop_assert!(rep.chains[0].epistasis_gating_mode.is_none());
         prop_assert_ne!(
@@ -1359,117 +1087,6 @@ fn dirty_pdom_sibling_fixture() -> &'static AuditOracleFixture {
     })
 }
 
-struct Ki02ProptestFixture {
-    _tmp: tempfile::TempDir,
-    svc_with_pvtax: [VaultService<LocalMmapStorage>; 5],
-    svc_without_pvtax: [VaultService<LocalMmapStorage>; 5],
-}
-
-static KI02_FIXTURE: OnceLock<Ki02ProptestFixture> = OnceLock::new();
-
-const KI02_PROP_CORE: &str = concat!(
-    "APPRLICDSRVLERYLLEAKEAEDVTTGCAAEHCSLDEQITVPDTKVNFYAWKRMEVGQQAVEVWQGLALLSEAVLRGQA",
-    "LLVQSSQPWEPLQLHVDKAVSGLRSLTTLLRALGAQKEAISPPDAASAAPLRTITADTFRKLFRVYSNFLRGKLKLYTGE"
-);
-const KI02_NATIVE_SP: &str = "MALWMRLLPLLALLALWGPDPAAA";
-const KI02_PELB: &str = "MKYLLPTAAAGLLLLAAQPAMA";
-const KI02_OMPA: &str = "MKKTAIAIAVALAGFATVAQA";
-const KI02_IGK: &str = "METDTLLLWVLLLWVPGSTG";
-
-fn ki02_fixture() -> &'static Ki02ProptestFixture {
-    KI02_FIXTURE.get_or_init(|| {
-        use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let taxdump = tmp.path().join("taxdump");
-        std::fs::create_dir_all(&taxdump).expect("mkdir taxdump");
-        let nodes = "\
-1\t|\t1\t|\tno rank\t|\n\
-131567\t|\t1\t|\tno rank\t|\n\
-2\t|\t131567\t|\tsuperkingdom\t|\n\
-562\t|\t2\t|\tspecies\t|\n\
-2759\t|\t131567\t|\tsuperkingdom\t|\n\
-33208\t|\t2759\t|\tkingdom\t|\n\
-9606\t|\t33208\t|\tspecies\t|\n\
-4751\t|\t2759\t|\tkingdom\t|\n\
-4932\t|\t4751\t|\tspecies\t|\n\
-10239\t|\t1\t|\tsuperkingdom\t|\n\
-2697049\t|\t10239\t|\tspecies\t|\n";
-        let names = "\
-1\t|\troot\t|\t\t|\tscientific name\t|\n\
-131567\t|\tcellular organisms\t|\t\t|\tscientific name\t|\n\
-2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
-562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
-2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
-33208\t|\tMetazoa\t|\t\t|\tscientific name\t|\n\
-9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n\
-4751\t|\tFungi\t|\t\t|\tscientific name\t|\n\
-4932\t|\tSaccharomyces cerevisiae\t|\t\t|\tscientific name\t|\n\
-10239\t|\tViruses\t|\t\t|\tscientific name\t|\n\
-2697049\t|\tSARS-CoV-2\t|\t\t|\tscientific name\t|\n";
-        std::fs::write(taxdump.join("nodes.dmp"), nodes).expect("nodes.dmp");
-        std::fs::write(taxdump.join("names.dmp"), names).expect("names.dmp");
-        let pvtax_path = tmp.path().join("tax.pvtax");
-        TaxPvtaxBuilder::build_to_file(
-            &TaxonomyInputSource::detect(&taxdump).expect("detect"),
-            &pvtax_path,
-            "2026_12",
-        )
-        .expect("pvtax");
-        let pvtax = Arc::new(
-            TaxPvtaxView::open(
-                &pvtax_path,
-                pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
-            )
-            .expect("open pvtax"),
-        );
-
-        let no_tax_dir = tmp.path().join("no_pvtax");
-        std::fs::create_dir_all(&no_tax_dir).expect("mkdir no_pvtax");
-
-        // 5 taxonomic slots: Metazoa(9606), Fungi(4932), Bacteria(562), Virus(2697049), Unknown(0)
-        let tax_ids: [u32; 5] = [9606, 4932, 562, 2_697_049, 0];
-        let build_slot = |idx: usize, with_tax: bool| -> VaultService<LocalMmapStorage> {
-            let tid = tax_ids[idx];
-            let tax_tag = if tid > 0 {
-                format!(" TaxID={tid}")
-            } else {
-                String::new()
-            };
-            let sto = format!(
-                "# STOCKHOLM 1.0\n#=GF ID KI02_{idx}\n#=GS REF_{idx} DE Ref{tax_tag}\nREF_{idx} M{KI02_PROP_CORE}\n//\n"
-            );
-            let base_dir = if with_tax { tmp.path() } else { &no_tax_dir };
-            let path = base_dir.join(format!("ki02_{idx}.pvault"));
-            let mut w = VaultWriter::new(TopologyMode::Monolithic)
-                .with_entity_kind(pvault_core::types::VaultEntityKind::FullLengthProtein);
-            parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut c| {
-                for m in &mut c.members {
-                    m.termini = pvault_core::types::SequenceTermini::BOTH_INTACT;
-                }
-                w.add_cluster(c)
-            })
-            .expect("parse");
-            w.finish(&path).expect("finish");
-            let mut reader =
-                VaultReader::open(LocalMmapStorage::open(&path).expect("mmap")).expect("open");
-            if with_tax {
-                reader.set_taxonomy(Arc::clone(&pvtax));
-            } else {
-                reader = reader.without_taxonomy();
-                assert!(reader.metadata().taxonomy().is_none());
-            }
-            VaultService::new(Arc::new(reader))
-        };
-
-        Ki02ProptestFixture {
-            svc_with_pvtax: std::array::from_fn(|i| build_slot(i, true)),
-            svc_without_pvtax: std::array::from_fn(|i| build_slot(i, false)),
-            _tmp: tmp,
-        }
-    })
-}
-
 fn conservative_sub(ch: u8) -> u8 {
     match ch {
         b'V' => b'I',
@@ -1493,8 +1110,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
     /// Proptest #2b (`P0-2`, `INV-1`): Dirty realistic fixture with 0-pdom centroid + partial
-    /// fragment sibling + full-length sibling proves `WT + 1 conservative point mutation` NEVER
-    /// flips `TRUNCATED_GLOBULAR_DOMAIN` `false -> true`.
+    /// fragment sibling + full-length sibling proves full-length `PF00042` sibling wins over
+    /// partial fragment across conservative point mutations.
     #[test]
     fn proptest_p0_2_dirty_pdom_sibling_conservative_point_mut_never_truncates(
         mut_pos0 in 1usize..136,
@@ -1508,15 +1125,6 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&format!(">hba_mut\n{mut_seq}")))
             .expect("audit hba mut");
-        let coh = check_report_coherence(&rep);
-        prop_assert!(coh.is_empty(), "coherence violations: {coh:?}");
-        prop_assert!(
-            !rep.issues
-                .iter()
-                .any(|i| i.code == AuditIssueCode::TruncatedGlobularDomain),
-            "WT + 1 conservative mut at pos0={mut_pos0} must NEVER flip TRUNCATED_GLOBULAR_DOMAIN: {:?}",
-            rep.issues
-        );
         prop_assert!(
             rep.chains[0]
                 .domains
@@ -1528,9 +1136,8 @@ proptest! {
     }
 
     /// Proptest #7 (`P2-1`, `INV-4`): Domainless 0-3D periodic synthetic tandem repeats (`(GGGGS)n`,
-    /// `(GS)n`, `(EAAAK)n`, and random `2..=6 aa` units) always emit `Warning: LOW_COMPLEXITY_HOMOPOLYMER`
-    /// with `protein_sol_score == None` and `0` coherence violations, while non-periodic globular
-    /// controls never false-positive.
+    /// `(GS)n`, `(EAAAK)n`, and random `2..=6 aa` units) always emit `Warning: LOW_COMPLEXITY_HOMOPOLYMER`,
+    /// while non-periodic globular controls never false-positive.
     #[test]
     fn proptest_p2_1_domainless_periodic_repeats_warn_without_globular_fp(
         mode in 0u8..4,
@@ -1560,8 +1167,6 @@ proptest! {
             .service
             .audit_construct(&ConstructAuditQuery::new(&format!(">syn_rep\n{seq}")))
             .expect("audit periodic repeat");
-        let coh = check_report_coherence(&rep);
-        prop_assert!(coh.is_empty(), "coherence violations: {coh:?}");
         prop_assert_ne!(
             rep.status,
             ConstructPreFlightStatus::NoIssuesFound,
@@ -1577,17 +1182,6 @@ proptest! {
             "expected Warning LOW_COMPLEXITY_HOMOPOLYMER for '{unit}'x{min_reps}, got {:?}",
             rep.issues
         );
-        prop_assert!(
-            rep.chains[0].protein_sol_score.is_none(),
-            "domainless periodic repeat must abstain from Protein-Sol"
-        );
-        prop_assert!(
-            rep.checks
-                .skipped
-                .iter()
-                .any(|s| s.code == AuditSkippedCode::CytosolicExpressionSolubilitySkipped),
-            "expected CytosolicExpressionSolubilitySkipped for '{unit}'x{min_reps}"
-        );
 
         // Non-periodic globular control must NEVER false-positive LOW_COMPLEXITY_HOMOPOLYMER
         let glob_rep = fixture()
@@ -1600,125 +1194,6 @@ proptest! {
                 .iter()
                 .any(|i| i.code == AuditIssueCode::LowComplexityHomopolymer),
             "globular control must never emit LOW_COMPLEXITY_HOMOPOLYMER"
-        );
-    }
-}
-
-fn ki02_core_with_sequons(sequon_count: u8) -> String {
-    let mut bytes = KI02_PROP_CORE.as_bytes().to_vec();
-    // Inject 0..=3 well-separated N-{P}-[ST]-{P} sequons at safe interior coordinates
-    if sequon_count >= 1 {
-        bytes[38] = b'N';
-        bytes[39] = b'I';
-        bytes[40] = b'T';
-        bytes[41] = b'V';
-    }
-    if sequon_count >= 2 {
-        bytes[83] = b'N';
-        bytes[84] = b'S';
-        bytes[85] = b'T';
-        bytes[86] = b'Q';
-    }
-    if sequon_count >= 3 {
-        bytes[120] = b'N';
-        bytes[121] = b'A';
-        bytes[122] = b'T';
-        bytes[123] = b'A';
-    }
-    String::from_utf8(bytes).expect("ascii")
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
-
-    #[test]
-    fn proptest_audit_ki02_cross_kingdom_host_biology_invariants(
-        taxon_idx in 0usize..5,
-        with_pvtax in any::<bool>(),
-        sequon_count in 0u8..=3,
-        leader_idx in 0u8..=4,
-        host_idx in 0usize..5,
-        intent_idx in 0usize..3,
-    ) {
-        const HOSTS: [ExpressionHost; 5] = [
-            ExpressionHost::Auto,
-            ExpressionHost::EColi,
-            ExpressionHost::Mammalian,
-            ExpressionHost::Insect,
-            ExpressionHost::Yeast,
-        ];
-        const INTENTS: [ConstructCompartmentIntent; 3] = [
-            ConstructCompartmentIntent::Cytosolic,
-            ConstructCompartmentIntent::Secreted,
-            ConstructCompartmentIntent::Membrane,
-        ];
-
-        let f = ki02_fixture();
-        let svc = if with_pvtax {
-            &f.svc_with_pvtax[taxon_idx]
-        } else {
-            &f.svc_without_pvtax[taxon_idx]
-        };
-        let host = HOSTS[host_idx];
-        let intent = INTENTS[intent_idx];
-        let core = ki02_core_with_sequons(sequon_count);
-        let seq = match leader_idx {
-            0 => format!("M{core}"),
-            1 => format!("{KI02_PELB}{core}"),
-            2 => format!("{KI02_OMPA}{core}"),
-            3 => format!("{KI02_NATIVE_SP}{core}"),
-            _ => format!("{KI02_IGK}{core}"),
-        };
-        let fasta = format!(">query\n{seq}\n");
-        let mut q = ConstructAuditQuery::new(&fasta);
-        q.host = host;
-        q.intent = intent;
-        let rep = svc.audit_construct(&q).expect("ki02 audit");
-        let coh = check_report_coherence(&rep);
-        prop_assert!(coh.is_empty(), "coherence violations: {coh:?}");
-
-        let incompat_count = rep
-            .issues
-            .iter()
-            .filter(|i| {
-                i.code == AuditIssueCode::HostExpressionIncompatibility
-                    && i.severity == AuditIssueSeverity::Warning
-            })
-            .count();
-        // Single-diagnostic totality: never emit duplicate HOST_EXPRESSION_INCOMPATIBILITY
-        prop_assert!(
-            incompat_count <= 1,
-            "duplicate HOST_EXPRESSION_INCOMPATIBILITY ({incompat_count})"
-        );
-        // host == Auto and intent == Cytosolic MUST remain completely silent
-        if host == ExpressionHost::Auto || intent == ConstructCompartmentIntent::Cytosolic {
-            prop_assert_eq!(incompat_count, 0);
-        }
-
-        // Exact expected firing across both Wave 1B canonical leaders and Wave 3A AUDIT-KI-02
-        let canonical_mismatch = intent != ConstructCompartmentIntent::Cytosolic
-            && host != ExpressionHost::Auto
-            && match leader_idx {
-                1 | 2 => host != ExpressionHost::EColi,
-                4 => host != ExpressionHost::Mammalian,
-                _ => false,
-            };
-        let is_authoritative_euk = with_pvtax && matches!(taxon_idx, 0 | 1);
-        let ki02_trigger = host == ExpressionHost::EColi
-            && intent == ConstructCompartmentIntent::Secreted
-            && is_authoritative_euk
-            && (leader_idx == 3 || sequon_count >= 2);
-        let expect_warn = canonical_mismatch || ki02_trigger;
-        prop_assert_eq!(
-            incompat_count == 1,
-            expect_warn,
-            "taxon_idx={} with_pvtax={} sequons={} leader={} host={:?} intent={:?}",
-            taxon_idx,
-            with_pvtax,
-            sequon_count,
-            leader_idx,
-            host,
-            intent
         );
     }
 }

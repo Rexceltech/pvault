@@ -1,16 +1,12 @@
-//! Unified Pre-Flight Construct Audit & Wet-Lab Developability Engine
-//! (`pvault_audit`).
+//! Unified Pre-Flight Construct Audit & Factual Developability Engine (`pvault_audit`).
 //!
-//! Consolidates 1D biophysical profiling, pre-/post-cleavage mature tag stripping, N-degron
-//! half-life stability, pH 7.4 isoelectric buffer crash detection, coil/3D-gated chemical
-//! degradation motifs, terminal boundary cap checks, 3D surface (`HSE-up` / `SAP-8Å` / `Cys`
-//! redox) auditing, `PROSS`/`SERp` rescue, multimer species/operon pairing, and PDB novelty
-//! into a single fast pre-flight pass (`INV-AUDIT-NO-A3M-1`, `INV-AUDIT-DEVELOPABILITY-2`,
-//! `INV-AUDIT-PARITY-3`).
+//! Consolidates deterministic 1D biophysical profiling, exact mass, pre-/post-cleavage mature tag
+//! stripping, pH 7.4 isoelectric buffer curves, 3D surface (`HSE-up` / `SAP-8Å` / `Cys` redox)
+//! observations, DNA translation/codon optimization, evolutionary fitness & DMS/batch scoring,
+//! multimer species/operon pairing, and PDB novelty into a single fast pre-flight pass
+//! (`INV-AUDIT-NO-A3M-1`, `INV-AUDIT-DEVELOPABILITY-2`, `INV-AUDIT-PARITY-3`).
 
 mod chain_eval;
-mod coherence;
-mod crop_3d;
 mod diagnostics;
 mod dna;
 mod domak_3d;
@@ -19,14 +15,12 @@ mod fasta_input;
 mod linkers_orthologs;
 mod multimer;
 mod projection;
-mod rescue;
 mod search_seed;
 mod sibling_assembly;
 mod stage0;
 mod structural_model;
 mod surface_and_rescue;
 mod terminal_arch;
-mod variants;
 
 #[cfg(test)]
 mod proptest_dna_roundtrip;
@@ -37,19 +31,17 @@ mod proptest_metamorphic;
 #[cfg(test)]
 mod tests;
 
-pub use coherence::{CoherenceViolation, CoherenceViolationKind, check_report_coherence};
 pub use diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 pub use dna::{ChainDnaReportDto, ConstructDnaReportDto};
 pub use dto::{
-    AuditChecksSummaryDto, AuditDetailLevel, AuditIssueDto, AuditIssueSeverity, AuditTargetKind,
-    ChainPassedChecksDto, ChainResolvedCodesDto, ChainSurfaceAuditDto, ChainViabilityDto,
-    CofactorAnnotationDto, CofactorProvenance, ComplexViabilityReportDto, ConstructAuditDefaults,
-    ConstructAuditQuery, ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
-    ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
-    ConstructTemplateMutationDto, DiagnosticActionKind, DnaEmitMode, DomainAttributionDto,
-    EpistasisResolutionInput, PdbSubunitMappingDto, PostCropDeltaDto, ProjectedDomainTemplateDto,
-    SharedPdbAssemblyDto, SkippedCheckDto, SynthesizedConstructVariantDto, SynthesizedVariantKind,
-    VariantMutationDto, VaultLabel, opt_structure_source_wire,
+    AuditChecksSummaryDto, AuditCleavageProfileDto, AuditDetailLevel, AuditIssueDto,
+    AuditIssueSeverity, AuditTargetKind, ChainPassedChecksDto, ChainSurfaceAuditDto,
+    ChainViabilityDto, CofactorAnnotationDto, CofactorProvenance, ComplexViabilityReportDto,
+    ConstructAuditDefaults, ConstructAuditQuery, ConstructAuditReportDto, ConstructDomainSource,
+    ConstructDomainSpanDto, ConstructNoveltyStatus, ConstructTemplateMutationDto,
+    DiagnosticActionKind, DnaEmitMode, EpistasisResolutionInput, PdbSubunitMappingDto,
+    ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto, VaultLabel,
+    opt_structure_source_wire,
 };
 pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,
@@ -59,7 +51,6 @@ pub use pvault_core::types::CofactorClass;
 pub use search_seed::ClusterPin;
 pub use stage0::{is_stage0_invalid_batch_entry, validate_audit_request_stage0};
 
-pub(crate) use chain_eval::outcomes::CropDecision;
 pub(crate) use fasta_input::MAX_AUDIT_RESIDUES;
 
 #[cfg(test)]
@@ -70,12 +61,6 @@ pub(crate) use chain_eval::outcomes::{
 };
 #[cfg(test)]
 pub(crate) use dto::AuditPolicyContext;
-#[cfg(test)]
-pub(crate) use rescue::ProssRescueAbstention;
-#[cfg(test)]
-pub(crate) use surface_and_rescue::Cluster3dConstructEvalRequest;
-#[cfg(test)]
-pub(crate) use variants::{VariantSynthesisContext, synthesize_variant_panel};
 
 #[cfg(test)]
 pub(crate) use search_seed::{
@@ -93,18 +78,14 @@ use chain_eval::frames::{
     has_cluster_conserved_cterm_epea, is_low_complexity_sequence, peel_builtin_n_fusion_hit,
 };
 use chain_eval::{
-    AssemblyInterfaceMaskInput, BatchDmsResidues, ComplexOptOutCollapseMask,
-    ComplexStoichiometryKind, SingleChainAuditInput, VaultDepthClass,
-    build_short_circuit_chain_dto,
+    AssemblyInterfaceMaskInput, BatchDmsResidues, ComplexStoichiometryKind, SingleChainAuditInput,
+    VaultDepthClass, build_short_circuit_chain_dto,
 };
 use diagnostics::input_and_suite::{
     emit_batch_dms_diag_outcomes, emit_batch_heterogeneous_families_warning,
     emit_batch_validation_findings, emit_prematerialized_input_issues,
 };
-use diagnostics::{
-    CheckEmission, DiagnosticSink, dedup_all_reconciled_post_crop_diagnostics,
-    emit_complex_opt_out_skipped_diagnostics, partition_check_emissions,
-};
+use diagnostics::{DiagnosticSink, partition_check_emissions};
 use dto::{ResolvedParentChain, ResolvedParentSource};
 use fasta_input::{ChainIngressClass, MIN_PROTEIN_AUDIT_PEPTIDE_LEN, finalize_normalized_report};
 use multimer::MultimerPairingContext;
@@ -124,14 +105,12 @@ use pvault_query::colabfold::{
     ParsedFastaChain, SynthesizedMsaBundle, SynthesizedPairedMsa,
     collect_paired_species_summary_and_taxa_from_hits,
 };
-use pvault_query::reader::{
-    CladeConservationProfile, HoistedClusterEpistasisTable, VaultLookupExt, VaultSearchExt,
-};
+use pvault_query::reader::{HoistedClusterEpistasisTable, VaultLookupExt, VaultSearchExt};
+use pvault_query::service::VaultService;
 use pvault_query::service::colabfold::{
     ChainClusterHitCsr, ChainStructuralHitCsr, ColabFoldArchiveBundle, ColabFoldAuditContext,
     ColabFoldSynthesisOptions, boost_shared_quaternary_template_hits,
 };
-use pvault_query::service::{ConstructRescueReportDto, VaultService};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 use sibling_assembly::{
@@ -181,19 +160,6 @@ pub trait VaultAuditExt<S: VaultStorage> {
         parsed: TolerantParsedChains,
     ) -> anyhow::Result<ConstructAuditReportDto>;
 
-    /// Evaluates the unified wet-lab construct rescue & expression advisor report (`E16` PROSS/SolubleMPNN
-    /// surface solubilization, `E18` `SERp` crystallization patch advisor, and `E19` multi-branch
-    /// N-Degron & `MAP` half-life audit).
-    fn evaluate_construct_rescue_report(
-        &self,
-        cluster_id: ClusterId,
-        construct_residues: &[Residue],
-        clade_profile: &CladeConservationProfile,
-        hoisted: &HoistedClusterEpistasisTable,
-        max_mutations: usize,
-        max_patches: usize,
-    ) -> ConstructRescueReportDto;
-
     /// Synthesizes a `ColabFold` archive bundle with explicit [`ColabFoldSynthesisOptions`]
     /// alongside its [`ComplexViabilityReportDto`].
     fn synthesize_colabfold_with_viability_options(
@@ -226,25 +192,6 @@ impl<S: VaultStorage> VaultAuditExt<S> for VaultService<S> {
         parsed: TolerantParsedChains,
     ) -> anyhow::Result<ConstructAuditReportDto> {
         AuditSvc(self).audit_construct_with_cluster_pin_and_parsed(query, initial_pin, Some(parsed))
-    }
-
-    fn evaluate_construct_rescue_report(
-        &self,
-        cluster_id: ClusterId,
-        construct_residues: &[Residue],
-        clade_profile: &CladeConservationProfile,
-        hoisted: &HoistedClusterEpistasisTable,
-        max_mutations: usize,
-        max_patches: usize,
-    ) -> ConstructRescueReportDto {
-        AuditSvc(self).evaluate_construct_rescue_report(
-            cluster_id,
-            construct_residues,
-            clade_profile,
-            hoisted,
-            max_mutations,
-            max_patches,
-        )
     }
 
     fn synthesize_colabfold_with_viability_options(
@@ -373,19 +320,6 @@ pub fn project_report_for_detail(
     include_curves: bool,
 ) {
     finalize_normalized_report(report, detail, include_curves);
-}
-
-#[inline]
-fn assert_stage5_report_coherence(
-    report: &ConstructAuditReportDto,
-    cluster_pin: ClusterPin,
-    boundary: &str,
-) {
-    debug_assert!(
-        coherence::check_report_coherence(report).is_empty(),
-        "INV-SEAM-COHERENCE-HOOK-1: Stage-5 coherence violation at {boundary} (pin={cluster_pin:?}): {:?}",
-        coherence::check_report_coherence(report)
-    );
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -802,7 +736,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         sanitized_vault: Option<VaultLabel>,
     ) -> ConstructAuditReportDto {
         report.vault = sanitized_vault.map(VaultLabel::into_string);
-        assert_stage5_report_coherence(&report, ClusterPin::None, "empty_report");
         report
     }
 
@@ -1603,17 +1536,14 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) cleavage_mechanism: pvault_core::biophysics::CleavageMechanism,
     pub(crate) primary_template_source: Option<pvault_core::types::StructureSource>,
     pub(crate) primary_template_accession: Option<String>,
-    pub(crate) buffer_audit: Option<pvault_core::biophysics::IsoelectricBufferAuditDto>,
-    pub(crate) cropped_buffer_audit: Option<pvault_core::biophysics::IsoelectricBufferAuditDto>,
     pub(crate) has_truncated_globular_domain: bool,
-    pub(crate) organelle_skip: chain_eval::organelle::OrganelleSkipFlags,
     pub(crate) compartment_hints: Vec<String>,
     pub(crate) oxidizing_3d_disulfides: Option<u16>,
     pub(crate) cofactors: Vec<dto::CofactorAnnotationDto>,
 }
 
 /// Typed Stage 4–5 view separating canonical evaluated chains from identical duplicate copies,
-/// retiring ad-hoc `identical_to_chain_id.is_some()` skips across `coherence.rs` and `diagnostics/`.
+/// retiring ad-hoc `identical_to_chain_id.is_some()` skips across `diagnostics/`.
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum EvaluatedChainRef<'a, T> {
     Unique(&'a T),
@@ -1642,10 +1572,7 @@ impl ChainEvaluatedSummary {
             cleavage_mechanism: self.cleavage_mechanism,
             primary_template_source: self.primary_template_source,
             primary_template_accession: self.primary_template_accession.clone(),
-            buffer_audit: self.buffer_audit,
-            cropped_buffer_audit: self.cropped_buffer_audit,
             has_truncated_globular_domain: self.has_truncated_globular_domain,
-            organelle_skip: self.organelle_skip,
             compartment_hints: self.compartment_hints.clone(),
             oxidizing_3d_disulfides: self.oxidizing_3d_disulfides,
             cofactors: self.cofactors.clone(),
@@ -1662,10 +1589,7 @@ impl ChainEvaluatedSummary {
             cleavage_mechanism: pvault_core::biophysics::CleavageMechanism::None,
             primary_template_source: None,
             primary_template_accession: None,
-            buffer_audit: None,
-            cropped_buffer_audit: None,
             has_truncated_globular_domain: false,
-            organelle_skip: chain_eval::organelle::OrganelleSkipFlags::NONE,
             compartment_hints: Vec::new(),
             oxidizing_3d_disulfides: None,
             cofactors: Vec::new(),
@@ -1680,20 +1604,11 @@ struct ComplexEvalInputs<'a> {
     full_partition: &'a SequenceEquivalencePartition,
     effective_paired_counts: Option<MultimerPairingSummary>,
     chain_summaries: &'a [ChainEvaluatedSummary],
-    opt_out_collapse_mask: ComplexOptOutCollapseMask,
-}
-
-struct ReportDiagnosticOutputs<'a> {
-    raw_sink: &'a mut DiagnosticSink,
-    pre_dedup_post_crop_sink: &'a mut DiagnosticSink,
-    cropped_chain_ids: &'a mut Vec<u32>,
 }
 
 struct ComplexEvalOutcome {
     pairing_eval: multimer::ComplexPairingEvaluation,
     cofactors: Vec<dto::CofactorAnnotationDto>,
-    post_crop_diagnostics: Vec<CheckEmission>,
-    post_crop_resolved_codes: Vec<ChainResolvedCodesDto>,
 }
 
 /// P0-3b: Downgrades monomer `AlreadySolved` -> `HomologComplexKnown` whenever DOMAK 3D detected a
@@ -1738,7 +1653,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         self,
         ctx: &ComplexEvalInputs<'_>,
         novelty_eval: &mut multimer::PdbNoveltyEvaluation,
-        out: &mut ReportDiagnosticOutputs<'_>,
+        raw_sink: &mut DiagnosticSink,
     ) -> ComplexEvalOutcome {
         if ctx.valid_subset.valid_indices.is_empty() {
             return ComplexEvalOutcome {
@@ -1752,8 +1667,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     },
                 },
                 cofactors: Vec::new(),
-                post_crop_diagnostics: Vec::new(),
-                post_crop_resolved_codes: Vec::new(),
             };
         }
         let valid_summaries_owned = (!ctx.valid_subset.all_chains_valid).then(|| {
@@ -1767,39 +1680,13 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             .as_deref()
             .unwrap_or(ctx.chain_summaries);
         let policy = ctx.audit.query.policy();
-        diagnostics::complex_buffer::emit_multimer_buffer_and_colysis_diagnostics(
-            valid_summaries,
-            ctx.valid_subset.stoichiometry,
-            policy,
-            out.raw_sink,
-            out.pre_dedup_post_crop_sink,
-        );
         diagnostics::multimer::emit_complex_membrane_intent_diagnostics(
             valid_summaries,
             ctx.valid_subset.stoichiometry,
             &novelty_eval.shared_pdb_assemblies,
-            out.cropped_chain_ids,
             policy,
-            out.raw_sink,
-            out.pre_dedup_post_crop_sink,
+            raw_sink,
         );
-        diagnostics::multimer::emit_deferred_organelle_skipped_diagnostics(
-            valid_summaries,
-            ctx.opt_out_collapse_mask,
-            out.cropped_chain_ids,
-            out.raw_sink,
-            out.pre_dedup_post_crop_sink,
-        );
-        // INV-PR3-RW9-INLINE-COLYSIS-PH-6, INV-PR3-RW19-POST-CROP-DELTA-10 & INV-AUDIT-WRITEONLY-SINK-1:
-        // Deduplicate per-chain pre-dedup post_crop diagnostics strictly AFTER deferred multimer
-        // buffer + complex co-lysis pH diagnostics have been emitted into both sinks, and strictly
-        // BEFORE non-buffer complex/novelty-phase diagnostics (such as `PDB_NATIVE_HOMOOLIGOMER_INFO`
-        // or `MULTIMER_PAIRING_SKIPPED` carrying `chain_id: Some(1)`) are appended to `out.raw_sink`.
-        let (post_crop_diagnostics, post_crop_resolved_codes) =
-            dedup_all_reconciled_post_crop_diagnostics(
-                out.raw_sink,
-                std::mem::take(out.pre_dedup_post_crop_sink),
-            );
         let pairing_ctx = MultimerPairingContext {
             vault_name: ctx.audit.query.vault_name,
             vault_depth: ctx.vault_depth,
@@ -1816,12 +1703,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             ctx.effective_paired_counts,
             pairing_ctx,
         );
-        diagnostics::multimer::emit_complex_pairing_diagnostic(&pairing_eval, out.raw_sink);
+        diagnostics::multimer::emit_complex_pairing_diagnostic(&pairing_eval, raw_sink);
         let cofactors = Self::collect_complex_cofactors_aggregated(valid_summaries);
         diagnostics::multimer::emit_complex_cofactor_diagnostics(
             &cofactors,
             policy.effective_host,
-            out.raw_sink,
+            raw_sink,
         );
         downgrade_truncated_monomer_novelty(
             ctx.valid_subset.stoichiometry,
@@ -1837,13 +1724,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         diagnostics::multimer::emit_pdb_novelty_and_assembly_diagnostics(
             novelty_eval,
             allow_novel_target_pass,
-            out.raw_sink,
+            raw_sink,
         );
         ComplexEvalOutcome {
             pairing_eval,
             cofactors,
-            post_crop_diagnostics,
-            post_crop_resolved_codes,
         }
     }
 
@@ -2017,8 +1902,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         input: AuditCoreRequest<'_>,
     ) -> anyhow::Result<ConstructAuditReportDto> {
         let mut raw_sink = DiagnosticSink::new();
-        let mut pre_dedup_post_crop_sink = DiagnosticSink::new();
-        let mut cropped_chain_ids = Vec::new();
         let mut chains = Vec::with_capacity(input.prepared.len());
         let mut chain_summaries = Vec::with_capacity(input.prepared.len());
         let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
@@ -2036,11 +1919,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let cargo_classes = &partitions.partition.cargo_core_classes;
         let expressed_classes = &partitions.partition.expressed_identity_classes;
         let valid_subset = ValidProteinSubsetSummary::from_prepared(input.prepared, cargo_classes);
-        let opt_out_collapse_mask = ComplexOptOutCollapseMask::from_prepared_and_policy(
-            input.prepared,
-            expressed_classes.unique_count(),
-            input.query.policy(),
-        );
 
         let (mut novelty_eval, chain_spines) = self.resolve_catalog_novelty_and_spines(
             &input,
@@ -2055,11 +1933,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             valid_subset.partition(cargo_classes),
             &novelty_eval.shared_pdb_assemblies,
         );
-        let mut diag_out = ReportDiagnosticOutputs {
-            raw_sink: &mut raw_sink,
-            pre_dedup_post_crop_sink: &mut pre_dedup_post_crop_sink,
-            cropped_chain_ids: &mut cropped_chain_ids,
-        };
         let primary_cofactor_pocket_mask = self.evaluate_all_audit_chains(
             &input,
             &AuditChainsEvalContext {
@@ -2067,13 +1940,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 cargo_partition: cargo_classes,
                 chain_spines: &chain_spines,
                 stoichiometry: valid_subset.stoichiometry,
-                opt_out_collapse_mask,
                 vault_depth,
             },
             &mut AuditChainsEvalOutputs {
                 chains: &mut chains,
                 chain_summaries: &mut chain_summaries,
-                diag_out: &mut diag_out,
+                raw_sink: &mut raw_sink,
                 primary_hoisted: &mut primary_hoisted,
                 primary_mpnn_handoff: &mut primary_mpnn_handoff,
             },
@@ -2088,10 +1960,9 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 full_partition: cargo_classes,
                 effective_paired_counts,
                 chain_summaries: &chain_summaries,
-                opt_out_collapse_mask,
             },
             &mut novelty_eval,
-            &mut diag_out,
+            &mut raw_sink,
         );
 
         let batch_dms = self.finalize_optional_primary_batch_and_dms(
@@ -2111,11 +1982,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 cofactors: complex_eval.cofactors,
                 chains,
                 raw_sink,
-                non_dup_chain_count: expressed_classes.unique_count(),
-                opt_out_collapse_mask,
-                post_crop_diagnostics: complex_eval.post_crop_diagnostics,
-                post_crop_resolved_codes: complex_eval.post_crop_resolved_codes,
-                cropped_chain_ids,
             },
         ))
     }
@@ -2156,10 +2022,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
 }
 
 /// Mutable output buffers collected across Stage 3 per-chain evaluation (`INV-SEAM-5`).
-pub(crate) struct AuditChainsEvalOutputs<'a, 'd> {
+pub(crate) struct AuditChainsEvalOutputs<'a> {
     pub(crate) chains: &'a mut Vec<ChainViabilityDto>,
     pub(crate) chain_summaries: &'a mut Vec<ChainEvaluatedSummary>,
-    pub(crate) diag_out: &'a mut ReportDiagnosticOutputs<'d>,
+    pub(crate) raw_sink: &'a mut DiagnosticSink,
     pub(crate) primary_hoisted: &'a mut Option<HoistedClusterEpistasisTable>,
     pub(crate) primary_mpnn_handoff: &'a mut Option<chain_eval::mpnn::PrimaryChainMpnnHandoff>,
 }
@@ -2204,7 +2070,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             idx: rep_idx,
             chain_kind,
             stoichiometry: eval_ctx.stoichiometry,
-            opt_out_collapse_mask: eval_ctx.opt_out_collapse_mask,
             vault_depth: eval_ctx.vault_depth,
             expressed_chain: &rep_valid.expressed_chain,
             chain: &rep_valid.eval_chain,
@@ -2250,7 +2115,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         self,
         input: &AuditCoreRequest<'_>,
         eval_ctx: &AuditChainsEvalContext<'_>,
-        out: &mut AuditChainsEvalOutputs<'_, '_>,
+        out: &mut AuditChainsEvalOutputs<'_>,
     ) -> Option<Vec<bool>> {
         let n = input.prepared.len();
         let mut chain_slots: Vec<Option<ChainViabilityDto>> = vec![None; n];
@@ -2310,26 +2175,17 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 });
                 primary_cofactor_pocket_mask = expressed_cofactor_pocket_mask;
             }
-            let rep_was_cropped = rep_diags.has_post_crop;
-            out.diag_out.raw_sink.extend_from_sink(rep_diags.raw);
-            out.diag_out
-                .pre_dedup_post_crop_sink
-                .extend_from_sink(rep_diags.full_post_crop);
-            if rep_was_cropped {
-                out.diag_out.cropped_chain_ids.push(rep_dto.chain_id);
-            }
+            out.raw_sink.extend_from_sink(rep_diags);
 
             populate_evaluated_class_slots(
                 &mut EvaluatedClassSlotTargets {
                     prepared: input.prepared,
-                    cropped_chain_ids: out.diag_out.cropped_chain_ids,
                     chain_slots: &mut chain_slots,
                     summary_slots: &mut summary_slots,
                 },
                 class,
                 rep_dto,
                 rep_summary,
-                rep_was_cropped,
             );
         }
 
@@ -2391,7 +2247,6 @@ pub(crate) struct AuditChainsEvalContext<'a> {
     pub(crate) cargo_partition: &'a SequenceEquivalencePartition,
     pub(crate) chain_spines: &'a [chain_eval::PrecomputedChainSpine],
     pub(crate) stoichiometry: ComplexStoichiometryKind,
-    pub(crate) opt_out_collapse_mask: ComplexOptOutCollapseMask,
     pub(crate) vault_depth: VaultDepthClass,
 }
 
@@ -2492,11 +2347,6 @@ struct NormalizedReportAssembly {
     cofactors: Vec<CofactorAnnotationDto>,
     chains: Vec<ChainViabilityDto>,
     raw_sink: DiagnosticSink,
-    non_dup_chain_count: usize,
-    opt_out_collapse_mask: ComplexOptOutCollapseMask,
-    post_crop_diagnostics: Vec<CheckEmission>,
-    post_crop_resolved_codes: Vec<ChainResolvedCodesDto>,
-    cropped_chain_ids: Vec<u32>,
 }
 
 fn ensure_single_chain_for_batch_or_dms(
@@ -2513,7 +2363,6 @@ fn ensure_single_chain_for_batch_or_dms(
 
 struct EvaluatedClassSlotTargets<'a> {
     prepared: &'a [PreparedChainState],
-    cropped_chain_ids: &'a mut Vec<u32>,
     chain_slots: &'a mut [Option<ChainViabilityDto>],
     summary_slots: &'a mut [Option<ChainEvaluatedSummary>],
 }
@@ -2523,7 +2372,6 @@ fn populate_evaluated_class_slots(
     class: &SubunitEquivalenceClass,
     rep_dto: ChainViabilityDto,
     rep_summary: ChainEvaluatedSummary,
-    rep_was_cropped: bool,
 ) {
     let rep_idx = class.rep_idx;
     let rep_chain_id = rep_summary.chain_id;
@@ -2540,9 +2388,6 @@ fn populate_evaluated_class_slots(
             rep_seq_len,
             rep_dto.status,
         );
-        if rep_was_cropped {
-            targets.cropped_chain_ids.push(copy_chain_id);
-        }
         targets.summary_slots[m] = Some(rep_summary.for_copy(copy_chain_id, rep_chain_id));
         targets.chain_slots[m] = Some(copy);
     }
@@ -2561,12 +2406,6 @@ fn finalize_diagnostics_and_assemble_report(
     }
     emit_prematerialized_input_issues(input.input_issues, &mut parts.raw_sink);
     emit_batch_validation_findings(input.batch_findings, &mut parts.raw_sink);
-    emit_complex_opt_out_skipped_diagnostics(
-        parts.non_dup_chain_count,
-        parts.opt_out_collapse_mask,
-        input.query.policy(),
-        &mut parts.raw_sink,
-    );
     let dna_report = dna::build_construct_dna_report(
         input.query,
         input.prepared,
@@ -2581,34 +2420,16 @@ fn finalize_diagnostics_and_assemble_report(
             &mut parts.raw_sink,
         );
     }
-    assemble_and_finalize_audit_report(input.query, input.cluster_pin, parts, batch_dms, dna_report)
+    assemble_and_finalize_audit_report(input.query, parts, batch_dms, dna_report)
 }
 
 fn assemble_and_finalize_audit_report(
     query: &ConstructAuditQuery<'_>,
-    cluster_pin: ClusterPin,
-    mut parts: NormalizedReportAssembly,
+    parts: NormalizedReportAssembly,
     batch_dms: chain_eval::BatchAndDmsEvalOutcome,
     dna_report: Option<ConstructDnaReportDto>,
 ) -> ConstructAuditReportDto {
     let (issues, checks) = partition_check_emissions(parts.raw_sink.into_emissions());
-    parts.cropped_chain_ids.sort_unstable();
-    parts.cropped_chain_ids.dedup();
-    let post_crop = if parts.cropped_chain_ids.is_empty()
-        && parts.post_crop_diagnostics.is_empty()
-        && parts.post_crop_resolved_codes.is_empty()
-    {
-        None
-    } else {
-        let (pc_issues, pc_checks) = partition_check_emissions(parts.post_crop_diagnostics);
-        Some(PostCropDeltaDto {
-            issues: pc_issues,
-            resolved_codes: parts.post_crop_resolved_codes,
-            checks: pc_checks,
-            evaluated_chain_ids: parts.cropped_chain_ids,
-        })
-    };
-
     let mut report = ConstructAuditReportDto {
         vault: query.vault_name.map(str::to_owned),
         status: ConstructPreFlightStatus::Unverified,
@@ -2626,7 +2447,6 @@ fn assemble_and_finalize_audit_report(
         ),
         issues,
         checks,
-        post_crop,
         chains: parts.chains,
         batch_leaderboard_meta: batch_dms.batch_leaderboard_meta,
         batch_leaderboard: batch_dms.batch_leaderboard,
@@ -2635,6 +2455,5 @@ fn assemble_and_finalize_audit_report(
         ..Default::default()
     };
     finalize_normalized_report(&mut report, query.detail, query.include_curves);
-    assert_stage5_report_coherence(&report, cluster_pin, "assemble_and_finalize_audit_report");
     report
 }

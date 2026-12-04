@@ -1841,7 +1841,7 @@ pub(crate) fn report_chain_has_verification_coverage(
     report: &ConstructAuditReportDto,
     chain_id: u32,
 ) -> bool {
-    use crate::diagnostics::{AuditPassCode, AuditSkippedCode};
+    use crate::diagnostics::AuditPassCode;
     let Some(resolved) = report.resolve_chain(chain_id) else {
         return false;
     };
@@ -1853,95 +1853,14 @@ pub(crate) fn report_chain_has_verification_coverage(
     if has_3d {
         return true;
     }
-    if resolved.matched_accession.is_none() {
-        return false;
-    }
-    !report.checks.chain_skipped_has(
-        resolved.chain_id,
-        AuditSkippedCode::CladeConservationSkipped,
-    )
+    resolved.has_verification_coverage()
 }
 
 /// Returns `true` for 1D heuristic pass codes that must be suppressed on unverified chains so
 /// unverified sequences (`MWCHYNFQPK × 14`) never inflate `pass_count` (`INV-TRUST-UNVERIFIED-5`).
 #[inline]
 const fn is_vacuous_unverified_pass(code: crate::diagnostics::AuditPassCode) -> bool {
-    use crate::diagnostics::AuditPassCode;
-    matches!(
-        code,
-        AuditPassCode::BufferSolubilityPh74Pass
-            | AuditPassCode::CytosolicExpressionSolubilityPass
-            | AuditPassCode::GlobularOrderAndHydropathyPass
-            | AuditPassCode::TerminalBoundaryCapPass
-            | AuditPassCode::Cysteine1dCountPass
-    )
-}
-
-fn rollup_uniform_n_degron_skipped(report: &mut ConstructAuditReportDto) {
-    use crate::diagnostics::AuditSkippedCode;
-    if report
-        .checks
-        .skipped
-        .iter()
-        .any(|s| s.chain_id.is_none() && s.code == AuditSkippedCode::NDegronSkipped)
-    {
-        return;
-    }
-    let unique_valid_ids: Vec<u32> = report
-        .chains
-        .iter()
-        .filter(|ch| {
-            ch.identical_to_chain_id.is_none()
-                && !report.issues.iter().any(|i| {
-                    i.chain_id == Some(ch.chain_id)
-                        && i.severity == AuditIssueSeverity::Error
-                        && i.category == ConstructDiagnosticCategory::InputValidation
-                })
-        })
-        .map(|ch| ch.chain_id)
-        .collect();
-    if unique_valid_ids.len() < 2 {
-        return;
-    }
-    let mut uniform_reason: Option<String> = None;
-    for &cid in &unique_valid_ids {
-        let Some(entry) = report
-            .checks
-            .skipped
-            .iter()
-            .find(|s| s.chain_id == Some(cid) && s.code == AuditSkippedCode::NDegronSkipped)
-        else {
-            return;
-        };
-        match &uniform_reason {
-            None => uniform_reason = Some(entry.reason.clone()),
-            Some(prev) if prev == &entry.reason => {}
-            Some(_) => return,
-        }
-    }
-    let Some(reason) = uniform_reason else {
-        return;
-    };
-    report.checks.skipped.retain(|s| {
-        !(s.code == AuditSkippedCode::NDegronSkipped
-            && s.chain_id
-                .is_some_and(|cid| unique_valid_ids.contains(&cid)))
-    });
-    let body = if let Some(first) = reason.chars().next() {
-        let mut s = String::with_capacity(reason.len());
-        for lc in first.to_lowercase() {
-            s.push(lc);
-        }
-        s.push_str(&reason[first.len_utf8()..]);
-        s
-    } else {
-        reason
-    };
-    report.checks.skipped.push(crate::dto::SkippedCheckDto {
-        chain_id: None,
-        code: AuditSkippedCode::NDegronSkipped,
-        reason: format!("All {} unique chains: {body}", unique_valid_ids.len()),
-    });
+    matches!(code, crate::diagnostics::AuditPassCode::Cysteine1dCountPass)
 }
 
 fn strip_unverified_vacuous_passes(report: &mut ConstructAuditReportDto, verified_flags: &[bool]) {
@@ -1954,12 +1873,9 @@ fn strip_unverified_vacuous_passes(report: &mut ConstructAuditReportDto, verifie
     if unverified_chain_ids.is_empty() {
         return;
     }
-    let post_crop_checks = report.post_crop.as_mut().map(|pc| &mut pc.checks);
-    for checks in core::iter::once(&mut report.checks).chain(post_crop_checks) {
-        for entry in &mut checks.chain_passed {
-            if unverified_chain_ids.contains(&entry.chain_id) {
-                entry.codes.retain(|&c| !is_vacuous_unverified_pass(c));
-            }
+    for entry in &mut report.checks.chain_passed {
+        if unverified_chain_ids.contains(&entry.chain_id) {
+            entry.codes.retain(|&c| !is_vacuous_unverified_pass(c));
         }
     }
     report
@@ -1970,7 +1886,6 @@ fn strip_unverified_vacuous_passes(report: &mut ConstructAuditReportDto, verifie
 
 pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut ConstructAuditReportDto) {
     sort_issues_slice(&mut report.issues);
-    rollup_uniform_n_degron_skipped(report);
 
     let verified_flags: Vec<bool> = report
         .chains
@@ -1980,18 +1895,6 @@ pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut Construct
     strip_unverified_vacuous_passes(report, &verified_flags);
 
     report.checks.sort_and_dedup();
-    if let Some(ref mut pc) = report.post_crop {
-        sort_issues_slice(&mut pc.issues);
-        for entry in &mut pc.resolved_codes {
-            entry.codes.sort_unstable();
-            entry.codes.dedup();
-        }
-        pc.resolved_codes.retain(|e| !e.codes.is_empty());
-        pc.resolved_codes.sort_by_key(|e| e.chain_id);
-        pc.checks.sort_and_dedup();
-        pc.evaluated_chain_ids.sort_unstable();
-        pc.evaluated_chain_ids.dedup();
-    }
 
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
@@ -2034,59 +1937,20 @@ pub(crate) fn recompute_normalized_report_counts_and_sort(report: &mut Construct
 
 fn project_chain_for_detail(
     chain: &mut ChainViabilityDto,
-    intent: pvault_core::biophysics::ConstructCompartmentIntent,
     detail: AuditDetailLevel,
     effective_include_curves: bool,
-    effective_host: pvault_core::biophysics::EffectiveExpressionHost,
 ) {
-    if let Some(ref mut rescue) = chain.construct_rescue
-        && rescue.normalize_and_is_wire_empty()
-    {
-        chain.construct_rescue = None;
-    }
-
     if chain.identical_to_chain_id.is_some() {
         *chain = chain.to_homomer_stub();
         return;
     }
 
-    if intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic {
-        chain.putative_nglyc_positions.clear();
-    }
-    if chain
-        .boundary_cap_audit
-        .as_ref()
-        .is_some_and(pvault_core::biophysics::TerminalBoundaryCapAuditDto::is_noop)
-    {
-        chain.boundary_cap_audit = None;
-    }
-    if chain
-        .soluble_core_crop
-        .as_ref()
-        .is_some_and(pvault_core::biophysics::SolubleCoreCropDto::is_wire_noop)
-    {
-        chain.soluble_core_crop = None;
-    }
-
-    if !effective_include_curves {
-        if let Some(ref mut buf) = chain.buffer_audit {
-            buf.strip_titration_curves();
-        }
-        if let Some(ref mut cbuf) = chain.cropped_buffer_audit {
-            cbuf.strip_titration_curves();
-        }
+    if !effective_include_curves && let Some(ref mut buf) = chain.buffer_audit {
+        buf.strip_titration_curves();
     }
 
     match detail {
-        AuditDetailLevel::Full => {}
-        AuditDetailLevel::Standard => {
-            for v in &mut chain.recommended_variants {
-                v.sequence = None;
-            }
-            if let Some(ref mut cp) = chain.cleavage_profile {
-                cp.compact_stable_n_degron_for_host(effective_host);
-            }
-        }
+        AuditDetailLevel::Full | AuditDetailLevel::Standard => {}
         AuditDetailLevel::Summary => {
             chain.primary_template = chain
                 .surface_audit
@@ -2096,18 +1960,12 @@ fn project_chain_for_detail(
             chain.cleavage_profile = None;
             chain.exact_mass = None;
             chain.buffer_audit = None;
-            chain.cropped_buffer_audit = None;
-            chain.boundary_cap_audit = None;
-            chain.soluble_core_crop = None;
             chain.domains.clear();
             chain.template_mutations.clear();
-            chain.putative_nglyc_positions.clear();
-            chain.inter_domain_linkers.clear();
-            chain.recommended_variants.clear();
-            chain.violations.clear();
+            chain.unmodeled_3d_spans.clear();
+            chain.nglyc_sequon_spans.clear();
             chain.construct_fitness = None;
             chain.surface_audit = None;
-            chain.construct_rescue = None;
             chain.epistasis_gating_mode = None;
             chain.epistasis = None;
         }
@@ -2124,16 +1982,8 @@ pub(super) fn finalize_normalized_report(
 ) {
     recompute_normalized_report_counts_and_sort(report);
     let effective_include_curves = detail != AuditDetailLevel::Summary && include_curves;
-    let effective_host = report.host.resolve_effective(report.intent);
-    let intent = report.intent;
     for chain in &mut report.chains {
-        project_chain_for_detail(
-            chain,
-            intent,
-            detail,
-            effective_include_curves,
-            effective_host,
-        );
+        project_chain_for_detail(chain, detail, effective_include_curves);
     }
     if detail == AuditDetailLevel::Summary
         && let Some(ref mut dna_report) = report.dna

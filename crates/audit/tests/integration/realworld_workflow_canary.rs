@@ -16,17 +16,16 @@
 use super::common::{
     LigandContactSpec, TestBackboneGeometry, TestP3dChainSpec, TestP3dChainSpecExt,
     build_deep_stockholm_cluster_cys_preserved as build_deep_stockholm_cluster,
-    build_sto_p3d_service as build_service, make_experimental_p3d_chain,
-    make_lig_contact as make_lig_contact_spec, mutate_ascii, parse_res,
-    place_atom_with_cb as place_atom_cb, synthesize_compact_globular_backbone,
+    build_sto_p3d_service as build_service, check_report_invariants as check_report_coherence,
+    make_experimental_p3d_chain, make_lig_contact as make_lig_contact_spec, mutate_ascii,
+    parse_res, place_atom_with_cb as place_atom_cb, synthesize_compact_globular_backbone,
     write_p3d_vault_with_ligands, write_stockholm_pvault,
 };
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_audit::{
     AuditDetailLevel, AuditIssueCode, AuditIssueSeverity, ClusterPin, ConstructAuditQuery,
-    ConstructNoveltyStatus, DnaEmitMode, VaultAuditExt, check_report_coherence,
-    parse_audit_chains_tolerant,
+    ConstructNoveltyStatus, DnaEmitMode, VaultAuditExt, parse_audit_chains_tolerant,
 };
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructPreFlightStatus, ExpressionHost,
@@ -353,17 +352,6 @@ fn canary_cleavable_tags_and_multidomain_scar_free_clade_violations() {
             core_span.start_1based() > 1,
             "{tag_name} must trim N-terminal cleavage cassette (got {core_span:?})"
         );
-        for v in &ch.violations {
-            if let Some(qpos) = v.query_pos_1based {
-                assert!(
-                    qpos.get() >= core_span.start_1based() && qpos.get() <= core_span.end_1based(),
-                    "{tag_name}: violation at pos {} leaked outside target_core_span {}..={}",
-                    qpos.get(),
-                    core_span.start_1based(),
-                    core_span.end_1based()
-                );
-            }
-        }
         assert!(
             check_report_coherence(&rep).is_empty(),
             "{tag_name} coherence failed: {:?}",
@@ -385,17 +373,7 @@ fn canary_cleavable_tags_and_multidomain_scar_free_clade_violations() {
         .as_ref()
         .and_then(|cp| cp.target_core_span.or(cp.mature_span))
         .expect("chimera target_core_span");
-    for v in &ch_m.violations {
-        if let Some(qpos) = v.query_pos_1based {
-            assert!(
-                qpos.get() >= core_span.start_1based() && qpos.get() <= core_span.end_1based(),
-                "multi-domain chimera violation at pos {} leaked outside target_core_span {}..={}",
-                qpos.get(),
-                core_span.start_1based(),
-                core_span.end_1based()
-            );
-        }
-    }
+    assert!(core_span.start_1based() > 1);
     assert!(
         check_report_coherence(&rep_multi).is_empty(),
         "tagged multi-domain chimera coherence failed: {:?}",
@@ -568,36 +546,16 @@ fn canary_rw1_rw2_rw12_secreted_antibody_chimera_mirror_and_clade_neff() {
         ],
     );
 
-    // 1. RW-1: Secreted Trastuzumab HC monomer with rescue enabled passes coherence and never
-    //    scrubs hinge (`C-x(2)-C`) or CH1 Cys in `cys_scrubbed`.
+    // 1. RW-1: Secreted Trastuzumab HC monomer passes invariants.
     let trast_fa = format!(">Trast_HC\n{trast_hc}\n");
     let mut q_hc = ConstructAuditQuery::new(&trast_fa);
     q_hc.intent = ConstructCompartmentIntent::Secreted;
-    q_hc.include_rescue = true;
     let rep_hc = svc.audit_construct(&q_hc).expect("trast hc");
     assert!(
         check_report_coherence(&rep_hc).is_empty(),
         "RW-1 coherence failed: {:?}",
         check_report_coherence(&rep_hc)
     );
-    let hinge_cys_1b: Vec<u16> = trast_hc
-        .bytes()
-        .enumerate()
-        .filter_map(|(i, b)| (b == b'C' && i >= 215).then_some(u16::try_from(i + 1).expect("pos")))
-        .collect();
-    if let Some(scrub) = rep_hc.chains[0]
-        .recommended_variants
-        .iter()
-        .find(|v| v.variant_id == "cys_scrubbed")
-    {
-        for m in &scrub.mutations_applied {
-            assert!(
-                !hinge_cys_1b.contains(&m.expressed_pos.get()),
-                "RW-1: cys_scrubbed must never scrub IgG hinge/interchain Cys at {}",
-                m.expressed_pos.get()
-            );
-        }
-    }
 
     // 2. RW-2: eGFP-(GGGGS)3-CAH2 vs CAH2-(GGGGS)3-eGFP mirror symmetry.
     let fwd = format!(">EGFP_CAH2\n{egfp}GGGGSGGGGSGGGGS{CAH2_WT_259}\n");
@@ -881,29 +839,26 @@ fn canary_rw4_rw6_rw11_spike_ctail_p53_crop_and_orphan_novel_fold() {
     let sto = build_deep_stockholm_cluster("P53_FAM", "P04637", &p53_like, &[100, 101]);
     let svc = build_service(tmp.path(), &sto, vec![p53_afdb]);
 
-    // 1. RW-4: Spike-like Type-I C-term TM secreted audit retains lumenal N-glycs & passes coherence
+    // 1. RW-4: Spike-like Type-I C-term TM secreted audit retains factual N-glyc sequon inventory
     let spike_fa = format!(">P0DTC2_LIKE\n{spike_like}\n");
     let mut q_spike = ConstructAuditQuery::new(&spike_fa);
     q_spike.intent = ConstructCompartmentIntent::Secreted;
     let rep_spike = svc.audit_construct(&q_spike).expect("spike");
     assert!(
-        rep_spike.chains[0].putative_nglyc_positions.len() >= 18,
-        "RW-4: secreted spike-like ectodomain must keep lumenal N-glyc sites (got {})",
-        rep_spike.chains[0].putative_nglyc_positions.len()
+        rep_spike.chains[0].nglyc_sequon_spans.len() >= 18,
+        "RW-4: secreted spike-like ectodomain must keep factual N-glyc sequon spans (got {})",
+        rep_spike.chains[0].nglyc_sequon_spans.len()
     );
     assert!(check_report_coherence(&rep_spike).is_empty());
 
-    // 2. RW-6: P53 single-pass crop trims disordered tails & keeps folded core intact
+    // 2. RW-6: P53 AFDB model reports factual unmodeled_3d_spans for low-pLDDT tails
     let rep_p53 = svc
         .audit_construct(&ConstructAuditQuery::new(&format!(">P53\n{p53_like}\n")))
         .expect("p53");
-    let crop = rep_p53.chains[0]
-        .soluble_core_crop
-        .as_ref()
-        .expect("p53 crop");
-    assert!(crop.crop_applied, "RW-6: P53 disordered tails must crop");
-    let span = crop.recommended_span.expect("crop span");
-    assert!(span.start_1based() >= 50 && span.end_1based() <= 215);
+    assert!(
+        !rep_p53.chains[0].unmodeled_3d_spans.is_empty(),
+        "RW-6: P53 AFDB low-pLDDT disordered tails must populate unmodeled_3d_spans"
+    );
     assert!(check_report_coherence(&rep_p53).is_empty());
 
     // 3. RW-11: Long orphan emits ORPHAN_UNVERIFIED_NOVEL_FOLD, short peptide does not

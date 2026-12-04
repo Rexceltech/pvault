@@ -188,7 +188,6 @@ pub(super) fn build_cli_audit_report_and_json(
         top_k: inline_top_k,
         dms_top_k,
         include_epistasis,
-        include_rescue: args.include_rescue,
         detail: dna_detail_plan.engine_detail,
         include_curves: dna_detail_plan.engine_include_curves,
         batch_construct_seqs: batch_seqs.as_deref(),
@@ -498,7 +497,6 @@ pub(super) fn attach_cli_hoisted_suite(
             let poly = pvault_core::types::PolypeptideSlice::full_length(res);
             let biophys = pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(poly);
             let sp_cleavage_pos = pvault_core::biophysics::signal_peptide_cleavage_pos(poly);
-            let soluble_core_crop = pvault_core::biophysics::compute_soluble_core_crop(poly);
             obj.insert(
                 "construct_topology".to_owned(),
                 serde_json::json!({
@@ -507,12 +505,7 @@ pub(super) fn attach_cli_hoisted_suite(
                     "signal_peptide_cleavage_pos": sp_cleavage_pos,
                     "tm_helices": biophys.tm_helices,
                     "coiled_coils": biophys.coiled_coils,
-                    "longest_idr": biophys.longest_idr,
                 }),
-            );
-            obj.insert(
-                "soluble_core_crop".to_owned(),
-                serde_json::to_value(&soluble_core_crop)?,
             );
         }
     }
@@ -539,16 +532,6 @@ fn epistasis_frame_label(frame: pvault_core::epistasis::EpistasisCoordinateFrame
 
 fn mutational_effect_label(class: pvault_core::epistasis::MutationalEffectClass) -> &'static str {
     class.as_str()
-}
-
-fn map_outcome_label(outcome: pvault_query::service::MapExcisionOutcome) -> &'static str {
-    use pvault_query::service::MapExcisionOutcome;
-    match outcome {
-        MapExcisionOutcome::Cleaved => "cleaved",
-        MapExcisionOutcome::Partial => "partial",
-        MapExcisionOutcome::Retained => "retained",
-        MapExcisionOutcome::NotMetInitiated => "not_met_initiated",
-    }
 }
 
 fn resolve_chain_header(chains: &[ChainViabilityDto], chain_id: u32) -> &str {
@@ -713,35 +696,6 @@ pub(super) fn format_audit_construct_text(
         &report.checks,
         &report.chains,
     );
-    if let Some(ref pc) = report.post_crop {
-        append_issue_lines_text(
-            &mut out,
-            "Post-Crop Preview Issues",
-            &pc.issues,
-            &report.chains,
-            args.output_opts.verbose,
-        );
-        if !pc.resolved_codes.is_empty() {
-            let _ = writeln!(out, "  Post-Crop Resolved Issues:");
-            for entry in &pc.resolved_codes {
-                let codes: Vec<&str> = entry.codes.iter().map(|c| c.as_str()).collect();
-                match entry.chain_id {
-                    Some(cid) => {
-                        let _ = writeln!(out, "    - Chain #{cid}: {}", codes.join(", "));
-                    }
-                    None => {
-                        let _ = writeln!(out, "    - Complex: {}", codes.join(", "));
-                    }
-                }
-            }
-        }
-        append_checks_summary_text(
-            &mut out,
-            "Post-Crop Preview Checks",
-            &pc.checks,
-            &report.chains,
-        );
-    }
     append_report_cofactors_text(&mut out, &report.cofactors);
     append_shared_pdb_assemblies_text(&mut out, &report.shared_pdb_assemblies);
     for ch in &report.chains {
@@ -976,31 +930,6 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
     if let Some(ref buf) = ch.buffer_audit {
         append_chain_buffer_audit_text(out, "Buffer & Isoelectric", buf);
     }
-    if let Some(psol) = ch.protein_sol_score {
-        let _ = writeln!(out, "  Protein-Sol (E. coli): {psol:.3} (pop avg 0.45)");
-    }
-    if let Some(ref cropped_buf) = ch.cropped_buffer_audit {
-        append_chain_buffer_audit_text(out, "Cropped Core Buffer", cropped_buf);
-    }
-    if let Some(ref crop) = ch.soluble_core_crop
-        && !crop.removed_functional_motifs.is_empty()
-    {
-        let motifs_str = crop
-            .removed_functional_motifs
-            .iter()
-            .map(|m| {
-                format!(
-                    "{} ({}..={})",
-                    m.motif_id,
-                    m.span.start_1based(),
-                    m.span.end_1based()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(out, "  Excised Terminal Motifs: {motifs_str}");
-    }
-    append_synthesized_variants_text(out, &ch.recommended_variants);
     append_chain_fitness_and_epistasis_text(out, ch);
     if let Some(ref cp) = ch.cleavage_profile {
         append_cleavage_profile_text(out, cp);
@@ -1010,27 +939,33 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
     }
     let _ = writeln!(
         out,
-        "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
+        "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={}",
         ch.has_signal_peptide,
         ch.signal_peptide_cleavage_pos
             .map(pvault_core::types::Pos1::get),
         ch.tm_helices,
         ch.coiled_coils,
-        ch.longest_idr,
     );
+    if !ch.unmodeled_3d_spans.is_empty() {
+        let spans = ch
+            .unmodeled_3d_spans
+            .iter()
+            .map(|s| format!("{}..={}", s.start_1based(), s.end_1based()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  Unmodeled / Low-Confidence 3D Spans: {spans}");
+    }
+    if !ch.nglyc_sequon_spans.is_empty() {
+        let spans = ch
+            .nglyc_sequon_spans
+            .iter()
+            .map(|s| format!("{}..={}", s.start_1based(), s.end_1based()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  N-Glycosylation Sequons (N-X-S/T): {spans}");
+    }
     if let Some(ref surf) = ch.surface_audit {
         append_surface_audit_provenance_text(out, surf);
-    }
-    if let Some(rescue) = ch.construct_rescue.as_ref() {
-        let nd_opt = ch
-            .cleavage_profile
-            .as_ref()
-            .and_then(|cp| cp.mature_n_degron.as_ref());
-        let nd_summary = ch
-            .cleavage_profile
-            .as_ref()
-            .and_then(|cp| cp.n_degron_summary.as_deref());
-        append_construct_rescue_text(out, rescue, nd_opt, nd_summary);
     }
 }
 
@@ -1149,37 +1084,6 @@ fn append_surface_audit_provenance_text(
     }
 }
 
-fn append_synthesized_variants_text(
-    out: &mut String,
-    variants: &[pvault_audit::SynthesizedConstructVariantDto],
-) {
-    use std::fmt::Write as _;
-
-    if variants.is_empty() {
-        return;
-    }
-    let _ = writeln!(
-        out,
-        "  Synthesized Construct Variants ({}):",
-        variants.len()
-    );
-    for v in variants {
-        let mw_clause = v
-            .delta_mw_da
-            .map_or_else(String::new, |dm| format!(", dMW={dm:+.4} Da"));
-        let _ = writeln!(
-            out,
-            "    - {} ({}) [muts={}, dSAP={:+.2}, pI={:.2}, GRAVY={:+.2}{mw_clause}]",
-            v.variant_id,
-            v.label,
-            v.mutation_count,
-            v.predicted_delta_sap_8a,
-            v.isoelectric_point,
-            v.gravy,
-        );
-    }
-}
-
 fn append_chain_buffer_audit_text(
     out: &mut String,
     label: &str,
@@ -1214,10 +1118,7 @@ fn append_chain_buffer_audit_text(
     );
 }
 
-fn append_cleavage_profile_text(
-    out: &mut String,
-    cp: &pvault_query::service::CleavageMatureProfileDto,
-) {
+fn append_cleavage_profile_text(out: &mut String, cp: &pvault_audit::AuditCleavageProfileDto) {
     use std::fmt::Write as _;
 
     if cp.detected_tags.is_empty()
@@ -1410,92 +1311,15 @@ fn append_dms_window_text(
     }
 }
 
-fn append_construct_rescue_text(
-    out: &mut String,
-    rescue: &pvault_query::service::ConstructRescueReportDto,
-    nd: Option<&pvault_core::biophysics::NDegronAuditDto>,
-    nd_summary: Option<&str>,
-) {
-    use std::fmt::Write as _;
-
-    if let Some(nd) = nd {
-        let rec = nd.recommendation.as_deref().unwrap_or("none");
-        let _ = writeln!(
-            out,
-            "  Wet-Lab Construct Rescue (E16/E18/E19): N-term={}{}, MAP={} ({}%), recommendation={rec}",
-            nd.first_residue,
-            nd.penultimate_residue,
-            map_outcome_label(nd.map_outcome),
-            nd.map_excision_probability_pct,
-        );
-    } else if let Some(summary) = nd_summary {
-        let _ = writeln!(
-            out,
-            "  Wet-Lab Construct Rescue (E16/E18/E19): N-degron={summary}"
-        );
-    } else {
-        let _ = writeln!(out, "  Wet-Lab Construct Rescue (E16/E18/E19):");
-    }
-    if !rescue.pross_rescue_mutations.is_empty() {
-        let src_clause = rescue
-            .pross_rescue_source
-            .map_or_else(String::new, |s| format!(" [{}]", s.as_str()));
-        let _ = writeln!(
-            out,
-            "    PROSS Surface Rescue Mutations ({}){src_clause}:",
-            rescue.pross_rescue_mutations.len()
-        );
-        for m in &rescue.pross_rescue_mutations {
-            let msa_clause = match (m.homolog_freq_pct, m.pssm_log2_odds) {
-                (Some(freq), Some(odds)) => format!(", freq={freq}%, log2_odds={odds:+.2}"),
-                _ => String::new(),
-            };
-            let mpnn_clause = m
-                .mpnn_ddg_log_odds
-                .map_or_else(String::new, |ddg| format!(", mpnn_ddg={ddg:+.2}"));
-            let _ = writeln!(
-                out,
-                "      {}{}{} (SAP={:.2}, dSAP={:+.2}{msa_clause}{mpnn_clause})",
-                m.wt_aa, m.position_1based, m.target_aa, m.wt_sap_8a, m.predicted_delta_sap_8a,
-            );
-        }
-    }
-    if !rescue.serp_patches.is_empty() {
-        let _ = writeln!(
-            out,
-            "    SERP Crystallization Patches ({}):",
-            rescue.serp_patches.len()
-        );
-        for p in &rescue.serp_patches {
-            let subs = if p.suggested_substitutions.is_empty() {
-                "-".to_owned()
-            } else {
-                p.suggested_substitutions.join("+")
-            };
-            let _ = writeln!(
-                out,
-                "      {} [motif={} {}..={}, H={:.2} bits, mean_SAP={:.2}, trevino_guarded={}]",
-                subs,
-                p.motif,
-                p.span.start_1based(),
-                p.span.end_1based(),
-                p.mean_shannon_entropy_bits,
-                p.mean_sap_8a,
-                p.trevino_solubility_guarded,
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pvault_audit::{
-        AuditChecksSummaryDto, AuditIssueCode, AuditIssueDto, AuditIssueSeverity, AuditPassCode,
-        ChainResolvedCodesDto, ChainSurfaceAuditDto, PostCropDeltaDto,
+        AuditCleavageProfileDto, AuditIssueCode, AuditIssueDto, AuditIssueSeverity,
+        ChainSurfaceAuditDto,
     };
     use pvault_core::biophysics::ConstructPreFlightStatus;
-    use pvault_core::types::StructureSource;
+    use pvault_core::types::{ConstructSpan1, StructureSource};
 
     fn make_minimal_audit_args() -> crate::AuditArgs {
         crate::AuditArgs {
@@ -1515,7 +1339,6 @@ mod tests {
             max_active_cols: None,
             top_k: 16,
             include_epistasis: None,
-            include_rescue: false,
             detail: crate::CliAuditDetail::Standard,
             include_curves: None,
             dna_input_mode: crate::CliDnaInputMode::Off,
@@ -1606,46 +1429,31 @@ mod tests {
     }
 
     #[test]
-    fn format_audit_text_renders_post_crop_preview_and_3d_template_provenance() {
+    fn format_audit_text_renders_factual_spans_and_3d_template_provenance() {
         let args = make_minimal_audit_args();
-        let raw_issue = AuditIssueDto::for_complex(
-            AuditIssueSeverity::Warning,
-            AuditIssueCode::ComplexBufferPhConflict,
-            "Raw subunit crashes at pH 7.40.".to_owned(),
-        );
-        let mut report = ConstructAuditReportDto {
+        let mut chain = make_wave5a_test_chain();
+        chain.unmodeled_3d_spans = vec![ConstructSpan1::from_raw_1based(1, 18).expect("span")];
+        chain.nglyc_sequon_spans = vec![ConstructSpan1::from_raw_1based(42, 44).expect("span")];
+        let report = ConstructAuditReportDto {
             status: ConstructPreFlightStatus::Warning,
             warning_count: 1,
-            issues: vec![raw_issue],
-            post_crop: Some(PostCropDeltaDto {
-                issues: Vec::new(),
-                checks: AuditChecksSummaryDto {
-                    passed: vec![AuditPassCode::ComplexBufferPhPass],
-                    chain_passed: Vec::new(),
-                    skipped: Vec::new(),
-                },
-                resolved_codes: vec![ChainResolvedCodesDto {
-                    chain_id: Some(1),
-                    codes: vec![AuditIssueCode::EndogenousProteaseCleavageSite],
-                }],
-                evaluated_chain_ids: vec![1, 2],
-            }),
+            issues: vec![AuditIssueDto::for_chain(
+                1,
+                AuditIssueSeverity::Warning,
+                None,
+                AuditIssueCode::DisulfideInCytosolic,
+                "3D disulfide detected under cytosolic intent.".to_owned(),
+            )],
+            chains: vec![chain],
             ..ConstructAuditReportDto::default()
         };
 
-        let text_with_post = format_audit_construct_text(&args, None, &report);
-        assert!(text_with_post.contains("Pre-Flight Issues (1):"));
-        assert!(text_with_post.contains("COMPLEX_BUFFER_PH_CONFLICT"));
-        assert!(text_with_post.contains("Post-Crop Preview Checks:"));
-        assert!(text_with_post.contains("COMPLEX_BUFFER_PH_PASS"));
-        assert!(text_with_post.contains("Post-Crop Resolved Issues:"));
-        assert!(text_with_post.contains("ENDOGENOUS_PROTEASE_CLEAVAGE_SITE"));
-        assert!(!text_with_post.contains("[raw_only]"));
-        assert!(!text_with_post.contains("[cropped_only]"));
-
-        report.post_crop = None;
-        let text_no_post = format_audit_construct_text(&args, None, &report);
-        assert!(!text_no_post.contains("Post-Crop Preview"));
+        let text = format_audit_construct_text(&args, None, &report);
+        assert!(text.contains("Pre-Flight Issues (1):"));
+        assert!(text.contains("DISULFIDE_IN_CYTOSOLIC"));
+        assert!(text.contains("Unmodeled / Low-Confidence 3D Spans: 1..=18"));
+        assert!(text.contains("N-Glycosylation Sequons (N-X-S/T): 42..=44"));
+        assert!(!text.contains("Post-Crop Preview"));
 
         let mut surf_out = String::new();
         append_surface_audit_provenance_text(
@@ -1676,74 +1484,46 @@ mod tests {
 
     fn make_wave5a_test_chain() -> pvault_audit::ChainViabilityDto {
         use pvault_core::biophysics::{
-            ConstructCompartmentIntent, compute_soluble_core_crop,
-            evaluate_cleavage_and_mature_profile, evaluate_isoelectric_buffer_audit,
-            evaluate_terminal_boundary_caps,
+            ConstructCompartmentIntent, evaluate_cleavage_and_mature_profile,
+            evaluate_isoelectric_buffer_audit,
         };
         use pvault_core::epistasis::EpistasisCoordinateFrame;
         use pvault_core::types::PolypeptideSlice;
         use pvault_query::reader::ColumnEpistasisReport;
 
         let empty_poly = PolypeptideSlice::full_length(&[]);
-        pvault_audit::ChainViabilityDto {
-            chain_id: 1,
-            identical_to_chain_id: None,
-            header: "Q9WAVE4".to_owned(),
-            seq_len: 100,
-            matched_accession: None,
-            matched_seq_id: None,
-            cluster_id: Some(3),
-            family_name: None,
-            neff: Some(32.0),
-            homolog_count: 64,
-            has_signal_peptide: false,
-            signal_peptide_cleavage_pos: None,
-            tm_helices: 0,
-            coiled_coils: 0,
-            longest_idr: 0,
-            max_hydro_19: Some(0.0),
-            gravy: Some(-0.2),
-            cys_count: 0,
-            aliphatic_index: Some(80.0),
-            net_charge_ph74: Some(-3.0),
-            protein_sol_score: None,
-            primary_template: None,
-            status: ConstructPreFlightStatus::Warning,
-            liability_motifs: Vec::new(),
-            compartment_hints: Vec::new(),
-            cofactors: Vec::new(),
-            cleavage_profile: Some(evaluate_cleavage_and_mature_profile(
-                empty_poly,
-                ConstructCompartmentIntent::Cytosolic,
-            )),
-            exact_mass: None,
-            buffer_audit: Some(evaluate_isoelectric_buffer_audit(&[])),
-            cropped_buffer_audit: None,
-            boundary_cap_audit: Some(evaluate_terminal_boundary_caps(empty_poly, 0, 0)),
-            soluble_core_crop: Some(compute_soluble_core_crop(empty_poly)),
-            domains: Vec::new(),
-            template_mutations: Vec::new(),
-            putative_nglyc_positions: Vec::new(),
-            inter_domain_linkers: Vec::new(),
-            recommended_variants: Vec::new(),
-            violations: Vec::new(),
-            construct_fitness: None,
-            surface_audit: Some(ChainSurfaceAuditDto {
-                template_accession: Some("2SRC_A".to_owned()),
-                template_source: Some(StructureSource::WwPdb),
-                template_coverage_pct: Some(72),
-                ..ChainSurfaceAuditDto::default()
-            }),
-            construct_rescue: None,
-            epistasis_gating_mode: None,
-            epistasis: Some(ColumnEpistasisReport {
-                cluster_id: ClusterId::new(3).expect("cid"),
-                evaluated_seqs: 64,
-                active_columns: 24,
-                coordinate_frame: EpistasisCoordinateFrame::Construct,
-                top_couplings: Vec::new(),
-            }),
-        }
+        let mut ch = pvault_audit::ChainViabilityDto::new_stub(
+            1,
+            None,
+            "Q9WAVE4".to_owned(),
+            100,
+            ConstructPreFlightStatus::Warning,
+        );
+        ch.cluster_id = Some(3);
+        ch.neff = Some(32.0);
+        ch.homolog_count = 64;
+        ch.max_hydro_19 = Some(0.0);
+        ch.gravy = Some(-0.2);
+        ch.aliphatic_index = Some(80.0);
+        ch.net_charge_ph74 = Some(-3.0);
+        ch.cleavage_profile = Some(AuditCleavageProfileDto::from(
+            evaluate_cleavage_and_mature_profile(empty_poly, ConstructCompartmentIntent::Cytosolic),
+        ));
+        ch.buffer_audit = Some(evaluate_isoelectric_buffer_audit(&[]));
+        ch.surface_audit = Some(ChainSurfaceAuditDto {
+            template_accession: Some("2SRC_A".to_owned()),
+            template_source: Some(StructureSource::WwPdb),
+            template_coverage_pct: Some(72),
+            ..ChainSurfaceAuditDto::default()
+        });
+        ch.epistasis = Some(ColumnEpistasisReport {
+            cluster_id: ClusterId::new(3).expect("cid"),
+            evaluated_seqs: 64,
+            active_columns: 24,
+            coordinate_frame: EpistasisCoordinateFrame::Construct,
+            top_couplings: Vec::new(),
+        });
+        ch
     }
 
     #[test]
@@ -1753,7 +1533,7 @@ mod tests {
 
         let report = ConstructAuditReportDto {
             status: ConstructPreFlightStatus::Warning,
-            warning_count: 4,
+            warning_count: 3,
             issues: vec![
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
@@ -1762,13 +1542,8 @@ mod tests {
                 ),
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
-                    AuditIssueCode::TruncatedGlobularDomain,
-                    "Missing core domain.".to_owned(),
-                ),
-                AuditIssueDto::for_complex(
-                    AuditIssueSeverity::Warning,
-                    AuditIssueCode::PolyGlnAmyloidRisk,
-                    "Poly-Q tract >= 36 Q.".to_owned(),
+                    AuditIssueCode::LowComplexityHomopolymer,
+                    "Low-complexity tract detected.".to_owned(),
                 ),
                 AuditIssueDto::for_complex(
                     AuditIssueSeverity::Warning,
@@ -1791,13 +1566,12 @@ mod tests {
         );
         for code in [
             "EVOLUTIONARY_FITNESS_DESTABILIZING",
-            "TRUNCATED_GLOBULAR_DOMAIN",
-            "POLY_GLN_AMYLOID_RISK",
+            "LOW_COMPLEXITY_HOMOPOLYMER",
             "BATCH_HETEROGENEOUS_FAMILIES_WARN",
         ] {
             assert!(
                 text.contains(code),
-                "Expected Wave 4 diagnostic code {code} in CLI output: {text}"
+                "Expected diagnostic code {code} in CLI output: {text}"
             );
         }
     }

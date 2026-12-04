@@ -5,7 +5,6 @@ use super::parent_scope::detect_synthetic_initiator_m1_vs_ref;
 use super::{
     MIN_DOMAIN_SCOPED_SPAN_AA, MIN_PARENT_FITNESS_IDENTITY_PCT, MIN_UNCOVERED_DOMAIN_SEGMENT_LEN,
 };
-use crate::dto::DomainAttributionDto;
 use crate::linkers_orthologs::PreDomakPdomResult;
 use crate::structural_model::{DomainResidueMap, DomainTopologySpan};
 use pvault_core::biophysics::TopologySpanDto;
@@ -36,7 +35,6 @@ pub(crate) struct DomainCoverSegment<'a> {
     pub(crate) topology: DomainTopologySpan,
     pub(crate) residue_map: DomainResidueMap,
     pub(crate) is_primary: bool,
-    pub(crate) label: String,
 }
 
 /// Stage 2 single-source-of-truth domain architecture constructed once per chain immediately after
@@ -78,18 +76,6 @@ impl<'a> ChainDomainArchitecture<'a> {
             let s0 = usize::from(dom.span.start_1based().saturating_sub(1));
             let e0 = usize::from(dom.span.end_1based());
             (e0.saturating_sub(s0) >= MIN_DOMAIN_SCOPED_SPAN_AA).then_some((s0, e0))
-        })
-    }
-
-    /// Returns `Some(DomainAttributionDto)` iff `seg` originates from a non-primary domain cluster
-    /// (`Some(seg.hit.cluster_id) != self.primary_cluster_id`, `INV-PR4-DOMAIN-ATTR-3`).
-    pub(super) fn attribution_for_segment(
-        &self,
-        seg: &DomainCoverSegment<'_>,
-    ) -> Option<DomainAttributionDto> {
-        (Some(seg.hit.cluster_id) != self.primary_cluster_id).then(|| DomainAttributionDto {
-            cluster_id: seg.hit.cluster_id,
-            label: seg.label.clone(),
         })
     }
 }
@@ -1302,7 +1288,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Constructs the Stage 2 single-source-of-truth [`ChainDomainArchitecture`] once per chain
     /// immediately after cover + `.pdom` resolution (`INV-PR4-DOMAIN-ARCH-SSOT-4`).
     pub(in crate::chain_eval) fn build_chain_domain_architecture(
-        self,
         primary_cluster_id: Option<ClusterId>,
         domain_cover: Vec<&TransitiveClusterHit>,
         pre_domak_pdom: PreDomakPdomResult,
@@ -1318,7 +1303,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 topology,
                 residue_map,
                 is_primary: k == 0,
-                label: self.resolve_cluster_domain_label(hit.cluster_id),
             })
             .collect();
         ChainDomainArchitecture {
@@ -1327,22 +1311,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             segments,
             pre_domak_pdom,
         }
-    }
-
-    fn resolve_cluster_domain_label(self, cluster_id: ClusterId) -> String {
-        if let Some((_, name)) = self.reader().family_for_cluster(cluster_id) {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-        if let Some(acc) = self.lookup_cluster_centroid_accession(cluster_id) {
-            let trimmed = acc.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-        format!("cluster_{}", cluster_id.get())
     }
 
     fn lookup_cluster_centroid_accession(self, cluster_id: ClusterId) -> Option<String> {

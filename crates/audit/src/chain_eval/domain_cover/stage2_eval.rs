@@ -1,6 +1,12 @@
 //! Single-Chain & Multi-Domain Stage-2 Homology, Clade Conservation & Mutational Fitness
 //! Orchestration (`pvault_audit::chain_eval::domain_cover::stage2_eval`).
 
+use super::fitness_guards::{
+    FitnessAnchoringMode, FitnessUnanchoredGuard, FitnessViolationSeverityCap,
+    InternalConservationDefect, apply_clade_violation_cap_to_fitness_outcome,
+    build_buried_structured_core_centroid_states, has_high_confidence_core_deletion,
+    sort_defects_by_priority,
+};
 use super::intervals::{
     ChainDomainArchitecture, ClusterParentMatch, ClusterParentMatchSpec, DomainCoverSegment,
     aligned_identity_pct_from_counts, aligned_intervals_from_cols,
@@ -20,11 +26,6 @@ use super::parent_scope::{
 use super::{
     MIN_DOMAIN_SCOPED_SPAN_AA, MIN_PARENT_FITNESS_IDENTITY_PCT, MIN_UNCOVERED_DOMAIN_SEGMENT_LEN,
 };
-use crate::chain_eval::clade_violations::{
-    FitnessAnchoringMode, FitnessUnanchoredGuard, FitnessViolationSeverityCap,
-    apply_clade_violation_cap_to_fitness_outcome, build_buried_structured_core_centroid_states,
-    has_high_confidence_core_deletion, sort_construct_violations_by_priority,
-};
 use crate::chain_eval::frames::{ExpressedPolypeptide, TargetCoreView};
 use crate::chain_eval::outcomes::{
     CladeAlignmentStats, CladeEvalOutcome, DeepCladeEvidence, FitnessEvalOutcome, ReferenceAnchor,
@@ -33,9 +34,7 @@ use crate::chain_eval::outcomes::{
 use crate::chain_eval::{
     ChainBiologyStage1, ChainHomologyStage2, SingleChainAuditInput, Stage1ClusterMetadata,
 };
-use crate::dto::{
-    ConstructAuditQuery, ConstructColumnViolationDto, DomainAttributionDto, ResolvedParentChain,
-};
+use crate::dto::{ConstructAuditQuery, ResolvedParentChain};
 use crate::structural_model::DomainResidueMap;
 use crate::surface_and_rescue::CLADE_MIN_NEFF;
 use pvault_core::biophysics::TopologySpanDto;
@@ -233,7 +232,6 @@ pub(crate) const fn initial_primary_pool_pass2_policy(
     explicit_parent: Option<&ResolvedParentChain>,
 ) -> EpistasisPoolPass2Policy {
     if query.include_epistasis
-        || query.include_rescue
         || explicit_parent.is_some()
         || query.cluster_selector.is_some()
         || query.batch_construct_seqs.is_some()
@@ -269,7 +267,6 @@ pub(crate) fn resolve_segment_pool_pass2_policy(
         return initial_primary_pool_pass2_policy(ctx.query, ctx.explicit_parent);
     }
     let deep_secondary_requested = ctx.query.include_epistasis
-        || ctx.query.include_rescue
         || ctx.explicit_parent.is_some()
         || ctx.query.cluster_selector.is_some();
     if !deep_secondary_requested {
@@ -633,7 +630,6 @@ pub(crate) struct CachedDomainEvoEntry {
     pub(crate) residue_map: DomainResidueMap,
     pub(crate) cluster_id: ClusterId,
     pub(crate) clade_profile: CladeConservationProfile,
-    pub(crate) hoisted: HoistedClusterEpistasisTable,
     pub(crate) aligned_win_cols: Option<Vec<Option<CentroidCol0>>>,
 }
 
@@ -710,7 +706,7 @@ impl PrimaryDomainEvoBundle {
 
 #[derive(Default)]
 pub(in crate::chain_eval) struct MultiDomainEvalState {
-    pub(in crate::chain_eval) merged_violations: Vec<ConstructColumnViolationDto>,
+    pub(in crate::chain_eval) merged_defects: Vec<InternalConservationDefect>,
     pub(in crate::chain_eval) acc_fitness: MultiDomainFitnessAccumulator,
     pub(in crate::chain_eval) total_exact: usize,
     pub(in crate::chain_eval) total_denom: usize,
@@ -741,7 +737,6 @@ pub(in crate::chain_eval) struct MultidomainWindowEvalInput<'a> {
     pub(in crate::chain_eval) cluster_id: ClusterId,
     pub(in crate::chain_eval) residue_map: &'a DomainResidueMap,
     pub(in crate::chain_eval) is_primary: bool,
-    pub(in crate::chain_eval) domain_attribution: Option<DomainAttributionDto>,
     pub(in crate::chain_eval) clade_profile: &'a CladeConservationProfile,
     pub(in crate::chain_eval) hoisted: &'a HoistedClusterEpistasisTable,
     pub(in crate::chain_eval) filtered_seqs: Option<&'a roaring::RoaringBitmap>,
@@ -769,7 +764,7 @@ struct SingleChainFitnessInput<'a> {
     parent_match: &'a ClusterParentMatch,
     explicit_parent: Option<&'a ResolvedParentChain>,
     centroid_acc: Option<String>,
-    violations: &'a [ConstructColumnViolationDto],
+    defects: &'a [InternalConservationDefect],
     unanchored_guard: FitnessUnanchoredGuard,
     include_epistasis: bool,
     mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
@@ -1147,8 +1142,8 @@ fn evaluate_and_finalize_non_exact_single_fitness(
     let eval_lo = usize::from(m1_exempt.is_exempt());
     let eval_mature: &[Residue] = &mature.residues()[eval_lo..];
     let has_core_del =
-        has_high_confidence_core_deletion(inp.violations, inp.unanchored_guard.anchoring);
-    let violation_cap = FitnessViolationSeverityCap::from_violations(inp.violations);
+        has_high_confidence_core_deletion(inp.defects, inp.unanchored_guard.anchoring);
+    let violation_cap = FitnessViolationSeverityCap::from_defects(inp.defects);
     let has_ultra_err = violation_cap == FitnessViolationSeverityCap::UltraconservedError;
     let has_violation_escalation =
         has_ultra_err || has_core_del || inp.unanchored_guard.has_unanchored_impossible_site;
@@ -1310,35 +1305,35 @@ fn resolve_explicit_parent_single_chain_fitness_outcome(
         Ok(scope) => scope,
         Err(abstained) => return abstained,
     };
-    let scoped_guard = build_scoped_explicit_parent_guard(inp.violations, effective_scope);
+    let scoped_guard = build_scoped_explicit_parent_guard(inp.defects, effective_scope);
     apply_explicit_parent_fitness_lockstep(&mut fit, scoped_guard);
     let aligned_u16 = u16::try_from(parent_scored_cols).unwrap_or(u16::MAX);
     FitnessEvalOutcome::scored_with_aligned_cols(fit, anchor, aligned_u16)
 }
 
 fn build_scoped_explicit_parent_guard(
-    violations: &[ConstructColumnViolationDto],
+    defects: &[InternalConservationDefect],
     fitness_scope: FitnessScope,
 ) -> FitnessUnanchoredGuard {
-    let scoped_viols: Vec<ConstructColumnViolationDto> = match fitness_scope {
-        FitnessScope::DomainScoped { scored_span, .. } => violations
+    let scoped_defects: Vec<InternalConservationDefect> = match fitness_scope {
+        FitnessScope::DomainScoped { scored_span, .. } => defects
             .iter()
             .filter(|v| {
                 v.query_pos_1based.is_some_and(|p| {
                     p.get() >= scored_span.start_1based() && p.get() <= scored_span.end_1based()
                 })
             })
-            .cloned()
+            .copied()
             .collect(),
-        FitnessScope::WholeCargo => violations.to_vec(),
+        FitnessScope::WholeCargo => defects.to_vec(),
     };
     FitnessUnanchoredGuard {
         anchoring: FitnessAnchoringMode::ExplicitParent,
         has_unanchored_ultraconserved_deletion: has_high_confidence_core_deletion(
-            &scoped_viols,
+            &scoped_defects,
             FitnessAnchoringMode::ExplicitParent,
         ),
-        violation_cap: FitnessViolationSeverityCap::from_violations(&scoped_viols),
+        violation_cap: FitnessViolationSeverityCap::from_defects(&scoped_defects),
         has_unanchored_impossible_site: false,
     }
 }
@@ -1393,7 +1388,7 @@ fn resolve_single_chain_fitness_outcome(
 
 fn build_multidomain_clade_outcome(
     is_empty_where: bool,
-    state: &mut MultiDomainEvalState,
+    state: &MultiDomainEvalState,
     aligned_pct_id: f32,
     aligned_span_val: Option<ConstructSpan1>,
     unaudited_val: Vec<ConstructSpan1>,
@@ -1411,7 +1406,7 @@ fn build_multidomain_clade_outcome(
                 aligned_homologs: state.max_domain_matched_seqs,
                 aligned_neff: state.max_domain_neff,
             },
-            std::mem::take(&mut state.merged_violations),
+            &state.merged_defects,
         )
     };
     attach_clade_span_metadata(&mut clade_outcome, aligned_span_val, unaudited_val);
@@ -1624,9 +1619,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let will_score_fitness = input.explicit_parent.is_some()
             || ctx.has_explicit_reference_parent
             || state.any_unanchored_impossible_site
-            || FitnessViolationSeverityCap::from_violations(&state.merged_violations)
+            || FitnessViolationSeverityCap::from_defects(&state.merged_defects)
                 == FitnessViolationSeverityCap::UltraconservedError
-            || has_high_confidence_core_deletion(&state.merged_violations, anchoring);
+            || has_high_confidence_core_deletion(&state.merged_defects, anchoring);
 
         for pending in pending_windows {
             let seg = &segments[pending.seg_idx];
@@ -1644,7 +1639,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 cluster_id: seg.hit.cluster_id,
                 residue_map: &pending.residue_map,
                 is_primary: seg.is_primary,
-                domain_attribution: ctx.stage1.domain_arch.attribution_for_segment(seg),
                 clade_profile: &entry.clade_profile,
                 hoisted: &entry.hoisted,
                 filtered_seqs: query.candidate_seqs,
@@ -1680,7 +1674,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 residue_map: seg.residue_map.clone(),
                 cluster_id: seg.hit.cluster_id,
                 clade_profile: entry.clade_profile.clone(),
-                hoisted: entry.hoisted.clone(),
                 aligned_win_cols: projected_cache_cols,
             });
             if seg.is_primary {
@@ -1740,10 +1733,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .has_ultraconserved_deletion,
             }
         } else {
-            FitnessUnanchoredGuard::from_violations(
+            FitnessUnanchoredGuard::from_defects(
                 ctx.has_explicit_reference_parent,
                 state.any_unanchored_impossible_site,
-                &state.merged_violations,
+                &state.merged_defects,
             )
         }
     }
@@ -1829,7 +1822,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &chain.residues,
                 mature_bounds,
                 &covered_intervals,
-                Some(&ctx.stage1.base_crop.topology_spans),
+                Some(&ctx.stage1.topology_spans),
             );
         state.scope_guards.has_well_covered_annotated_domain = has_well_covered_annotated_domain(
             arch,
@@ -1860,11 +1853,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             parent_scored_span: state.parent_scored_span,
             parent_m1_exempt: state.parent_m1_exempt,
         });
-        sort_construct_violations_by_priority(&mut state.merged_violations);
-        state.merged_violations.truncate(16);
+        sort_defects_by_priority(&mut state.merged_defects);
+        state.merged_defects.truncate(16);
         let clade_outcome = build_multidomain_clade_outcome(
             is_empty_where,
-            &mut state,
+            &state,
             aligned_pct_id,
             aligned_span_val,
             unaudited_val,
@@ -1977,7 +1970,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 query,
                 explicit_parent: input.explicit_parent,
                 mature_bounds: ctx.mature_bounds,
-                stage1_topology_spans: Some(&ctx.stage1.base_crop.topology_spans),
+                stage1_topology_spans: Some(&ctx.stage1.topology_spans),
             },
             pre_resolved_3d.is_some(),
             segments,
@@ -2012,7 +2005,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 TargetCoreView::full_expressed(ExpressedPolypeptide::from_parsed_chain(chain))
             });
             let win_cols_opt = effective_core.and_then(|tc| {
-                self.collect_multidomain_window_violations(
+                self.collect_multidomain_window_fitness_guards(
                     state,
                     tc,
                     &MultidomainWindowEvalInput {
@@ -2021,7 +2014,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         cluster_id: seg.hit.cluster_id,
                         residue_map: &clamped_map,
                         is_primary: seg.is_primary,
-                        domain_attribution: ctx.stage1.domain_arch.attribution_for_segment(seg),
                         clade_profile: &entry.clade_profile,
                         hoisted: &entry.hoisted,
                         filtered_seqs: query.candidate_seqs,
@@ -2288,7 +2280,7 @@ struct SingleChainCladeResolved<'a> {
 fn build_single_chain_clade_outcome(
     ctx: &Stage2WindowCtx<'_>,
     resolved: &SingleChainCladeResolved<'_>,
-    violations: Vec<ConstructColumnViolationDto>,
+    defects: &[InternalConservationDefect],
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> (CladeEvalOutcome, FitnessEvalOutcome) {
     if resolved.is_empty_where {
@@ -2323,7 +2315,7 @@ fn build_single_chain_clade_outcome(
             &input.chain.residues,
             ctx.mature_bounds,
             &covered_intervals,
-            Some(&ctx.stage1.base_crop.topology_spans),
+            Some(&ctx.stage1.topology_spans),
         )
     };
     let has_well_covered_annotated_domain = resolved.aligned_query_cols.is_some_and(|cols| {
@@ -2344,7 +2336,7 @@ fn build_single_chain_clade_outcome(
             parent_match: resolved.parent_match,
             explicit_parent: input.explicit_parent,
             centroid_acc: resolved.centroid_acc.clone(),
-            violations: &violations,
+            defects,
             unanchored_guard: resolved.unanchored_guard,
             include_epistasis: input.query.include_epistasis,
             mpnn_models: resolved.mpnn_models,
@@ -2361,7 +2353,7 @@ fn build_single_chain_clade_outcome(
                 .unwrap_or(usize::MAX),
             aligned_neff: resolved.clade_profile.neff,
         },
-        violations,
+        defects,
     );
     attach_clade_span_metadata(&mut outcome, aligned_span_val, unaudited_val);
     let msa_fitness = outcome.reconcile_msa_fitness(raw_fitness_outcome);
@@ -2378,7 +2370,7 @@ fn build_single_chain_clade_outcome(
         },
         mpnn_cache,
     );
-    apply_clade_violation_cap_to_fitness_outcome(&mut final_fitness, outcome.violations());
+    apply_clade_violation_cap_to_fitness_outcome(&mut final_fitness, defects);
     (outcome, final_fitness)
 }
 
@@ -2419,7 +2411,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         Some((parent_match, centroid.residues.len()))
     }
 
-    fn collect_single_chain_violations_for_parent(
+    fn collect_single_chain_fitness_guards_for_parent(
         self,
         ctx: &Stage2WindowCtx<'_>,
         cid: ClusterId,
@@ -2427,7 +2419,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         clade_profile: &CladeConservationProfile,
         parent_match: &ClusterParentMatch,
     ) -> (
-        Vec<ConstructColumnViolationDto>,
+        Vec<InternalConservationDefect>,
         Option<Vec<Option<CentroidCol0>>>,
         bool,
     ) {
@@ -2448,7 +2440,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         eff_target_core.map_or_else(
             || (Vec::new(), None, false),
             |tc| {
-                Self::collect_clustered_single_chain_violations(
+                Self::collect_clustered_single_chain_fitness_guards(
                     input,
                     tc,
                     centroid_residues,
@@ -2617,18 +2609,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         };
         let parent_match = parent_opt.unwrap_or(ClusterParentMatch::CentroidOnly { pct_id: 0.0 });
-        let (violations, aligned_query_cols, has_unanchored_impossible_site) = self
-            .collect_single_chain_violations_for_parent(
+        let (defects, aligned_query_cols, has_unanchored_impossible_site) = self
+            .collect_single_chain_fitness_guards_for_parent(
                 ctx,
                 cid,
                 &hoisted.centroid_residues,
                 &clade_profile,
                 &parent_match,
             );
-        let unanchored_guard = FitnessUnanchoredGuard::from_violations(
+        let unanchored_guard = FitnessUnanchoredGuard::from_defects(
             ctx.has_explicit_reference_parent || input.explicit_parent.is_some(),
             has_unanchored_impossible_site,
-            &violations,
+            &defects,
         );
         let (clade_outcome, fitness_outcome) = build_single_chain_clade_outcome(
             ctx,
@@ -2643,7 +2635,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 is_empty_where,
                 mpnn_models,
             },
-            violations,
+            &defects,
             mpnn_cache,
         );
         let gating = hoisted.gating_mode;

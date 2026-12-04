@@ -14,7 +14,7 @@ use super::fixtures::{
 };
 use pvault_core::biophysics::{
     ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
-    CoreAnchorKind, ExpressionHost, ProtectedCoreAnchor, compute_soluble_core_crop_with_anchors,
+    ExpressionHost,
 };
 use pvault_core::dna::{DnaCodonHost, DnaInputMode, DnaTranslTable};
 use pvault_core::epistasis::{BatchRankingMode, parse_batch_fasta_constructs};
@@ -794,12 +794,7 @@ fn three_layer_x_unk_guard_and_mixed_multimer() {
             && x_ch.cofactors.is_empty()
             && x_rep.cofactors.is_empty()
     );
-    assert!(
-        x_ch.cleavage_profile.is_none()
-            && x_ch.buffer_audit.is_none()
-            && x_ch.boundary_cap_audit.is_none()
-            && x_ch.soluble_core_crop.is_none()
-    );
+    assert!(x_ch.cleavage_profile.is_none() && x_ch.buffer_audit.is_none());
     assert!(!format!("{x_rep:?}").contains('\0'));
 
     let p_err = parse_audit_chains_tolerant(&format!(">len15\n{}X", "A".repeat(14)));
@@ -886,12 +881,7 @@ fn nucleotide_short_circuit_monomer_and_multimer() {
         )
     );
     assert!(mono.cofactors.is_empty() && mono.chains[0].cofactors.is_empty());
-    assert!(
-        mono.chains[0].cleavage_profile.is_none()
-            && mono.chains[0].buffer_audit.is_none()
-            && mono.chains[0].boundary_cap_audit.is_none()
-            && mono.chains[0].soluble_core_crop.is_none()
-    );
+    assert!(mono.chains[0].cleavage_profile.is_none() && mono.chains[0].buffer_audit.is_none());
     assert!(
         mono.all_diagnostics()
             .iter()
@@ -924,11 +914,6 @@ fn nucleotide_short_circuit_monomer_and_multimer() {
     assert_no_code(
         &plus_one.all_diagnostics(),
         AuditIssueCode::MultimerZeroPairedSpecies,
-        "dna+1",
-    );
-    assert_no_code(
-        &plus_one.all_diagnostics(),
-        AuditPassCode::ComplexBufferPhPass,
         "dna+1",
     );
 
@@ -1120,11 +1105,6 @@ fn ultra_short_peptide_precedence_pure_linker_and_uncropped_anchors() {
         AuditIssueCode::TmInCytosolic,
         "7aa",
     );
-    assert_no_code(
-        &rep_short.all_diagnostics(),
-        AuditPassCode::BufferSolubilityPh74Pass,
-        "7aa",
-    );
 
     let rep_amb = svc_gfp
         .audit_construct(&ConstructAuditQuery::new(">AMBIG7\nXXXXXXX\n"))
@@ -1139,41 +1119,6 @@ fn ultra_short_peptide_precedence_pure_linker_and_uncropped_anchors() {
         AuditIssueCode::TooShortPeptide,
         "amb7",
     );
-
-    let rep_link = svc_gfp
-        .audit_construct(&ConstructAuditQuery::new(&format!(
-            ">L\nM{}",
-            "GGGGS".repeat(20)
-        )))
-        .expect("linker");
-    assert_has_code(
-        &rep_link.all_diagnostics(),
-        AuditSkippedCode::InterDomainLinkerSkipped,
-        "pure linker",
-    );
-    assert_no_code(
-        &rep_link.all_diagnostics(),
-        AuditIssueCode::InterDomainLinkerLiability,
-        "pure linker",
-    );
-
-    let raw_gfp = parse_res(CANONICAL_EGFP);
-    let len_u16 = u16::try_from(raw_gfp.len()).expect("len");
-    let put = ProtectedCoreAnchor::putative_pocket(10, 40, len_u16);
-    assert_eq!(put.kind, CoreAnchorKind::PutativePocketAnchor);
-    for anchor in [put, ProtectedCoreAnchor::metal_cluster(10, 40, len_u16)] {
-        let crop = compute_soluble_core_crop_with_anchors(
-            pvault_core::types::PolypeptideSlice::full_length(&raw_gfp),
-            &[anchor],
-        );
-        assert!(
-            !crop.crop_applied
-                && !crop
-                    .rationale
-                    .iter()
-                    .any(|r| r.contains("structural metal-coordination core"))
-        );
-    }
 }
 
 #[test]

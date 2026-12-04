@@ -36,9 +36,7 @@ use super::common::{
     TestBackboneGeometry, TestP3dChainSpec, TestP3dChainSpecExt, assert_coherent,
     build_sto_vault_service,
 };
-use pvault_audit::{
-    AuditIssueCode, AuditIssueSeverity, AuditSkippedCode, ConstructAuditQuery, VaultAuditExt,
-};
+use pvault_audit::{AuditIssueCode, AuditIssueSeverity, ConstructAuditQuery, VaultAuditExt};
 use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
 use pvault_core::types::StructureSource;
 use pvault_query::reader::VaultReader;
@@ -173,7 +171,6 @@ fn canary_req1_gp67_secreted_cytosolic_and_exogenous_cah2_isolation() {
             .map(pvault_core::types::Pos1::get),
         Some(38)
     );
-    assert!(!gp67_sec.has_issue_code(AuditIssueCode::MissingSignalPeptideInSecreted));
     assert!(!gp67_sec.issues.iter().any(|i| {
         i.remediation.as_deref().is_some_and(|r| {
             r.to_ascii_lowercase().contains("subclone behind") && r.contains("gp67")
@@ -215,7 +212,6 @@ fn canary_req1_gp67_secreted_cytosolic_and_exogenous_cah2_isolation() {
             .map(pvault_core::types::Pos1::get),
         Some(38)
     );
-    assert!(!rep_cah2.has_issue_code(AuditIssueCode::MissingSignalPeptideInSecreted));
 }
 
 #[test]
@@ -258,7 +254,7 @@ fn canary_req1_melittin_igk_pelb_ompa_post_leader_tags_and_mfa_prepro_nglyc_clea
                 .is_some_and(|s| s.contains("TEV")),
             "{name} must detect post-leader TEV cleavage"
         );
-        assert!(!rep.has_issue_code(AuditIssueCode::SecretedNGlycosylation));
+        assert!(rep.chains[0].nglyc_sequon_spans.is_empty());
     }
 
     for (name, leader, expected_end, host) in [
@@ -284,7 +280,6 @@ fn canary_req1_melittin_igk_pelb_ompa_post_leader_tags_and_mfa_prepro_nglyc_clea
             Some(expected_end),
             "{name} cleavage_end"
         );
-        assert!(!rep.has_issue_code(AuditIssueCode::MissingSignalPeptideInSecreted));
     }
 
     for (name, leader, expected_end) in [
@@ -312,8 +307,7 @@ fn canary_req1_melittin_igk_pelb_ompa_post_leader_tags_and_mfa_prepro_nglyc_clea
             .and_then(|cp| cp.mature_span)
             .expect("mature_span");
         assert_eq!(mature_span.start_1based(), expected_end + 1);
-        assert!(rep.chains[0].putative_nglyc_positions.is_empty());
-        assert!(!rep.has_issue_code(AuditIssueCode::SecretedNGlycosylation));
+        assert!(rep.chains[0].nglyc_sequon_spans.is_empty());
     }
 }
 
@@ -331,7 +325,7 @@ fn build_igg_fc_test_service(dir: &Path) -> VaultService<LocalMmapStorage> {
 }
 
 #[test]
-fn canary_req2_igg_fc_ch2_n297_info_and_fab_cooccurrence_warning() {
+fn canary_req2_igg_fc_factual_nglyc_sequon_spans_without_prescriptions() {
     let dir = tempfile::tempdir().expect("tempdir");
     let svc = build_igg_fc_test_service(dir.path());
 
@@ -345,22 +339,14 @@ fn canary_req2_igg_fc_ch2_n297_info_and_fab_cooccurrence_warning() {
             ))
             .expect("audit Fc");
         assert_coherent(name, &rep);
-        let nglyc = rep
-            .issues
-            .iter()
-            .find(|i| i.code == AuditIssueCode::SecretedNGlycosylation)
-            .unwrap_or_else(|| panic!("{name} must emit SECRETED_N_GLYCOSYLATION"));
-        assert_eq!(nglyc.severity, AuditIssueSeverity::Info);
-        assert!(nglyc.message.contains("N297") && nglyc.message.contains("CH2"));
-        assert!(
-            nglyc
-                .remediation
-                .as_deref()
-                .is_some_and(|r| r.contains("N297A") && r.contains("Retain"))
+        assert_eq!(
+            rep.chains[0].nglyc_sequon_spans.len(),
+            1,
+            "{name} must report 1 factual N297 N-glyc sequon span"
         );
     }
 
-    // Fab VH carries an extra accessible `NIT` sequon alongside Fc CH2 `N297` -> Warning on Fab!
+    // Fab VH carries an extra `NIT` sequon alongside Fc CH2 `N297` -> 2 factual sequon spans
     let fab_with_nit = "EVQLVESGGGLVQPGGSLRLSCAASGFTFSNYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTISRDNSKNITLYLQMNSLRAEDTAVYYCAK";
     let mab_fasta = format!(">mAb_Fab_Fc_Heavy\n{IGK_LEADER}{fab_with_nit}{IGG1_FC_SEQ}");
     let rep_mab = svc
@@ -371,56 +357,10 @@ fn canary_req2_igg_fc_ch2_n297_info_and_fab_cooccurrence_warning() {
         ))
         .expect("audit mAb");
     assert_coherent("mab_fab_plus_fc", &rep_mab);
-    let mab_nglyc = rep_mab
-        .issues
-        .iter()
-        .find(|i| i.code == AuditIssueCode::SecretedNGlycosylation)
-        .expect("mAb with Fab sequon must emit SECRETED_N_GLYCOSYLATION");
-    assert_eq!(mab_nglyc.severity, AuditIssueSeverity::Warning);
-    assert!(
-        mab_nglyc
-            .remediation
-            .as_deref()
-            .is_some_and(|r| r.contains("N297"))
-    );
-}
-
-#[test]
-fn canary_req2_non_fc_warning_and_ecoli_skip() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let svc = build_igg_fc_test_service(dir.path());
-
-    let non_fc_seq = format!("{IGK_LEADER}{CLEAN_CARGO}EEQYNSTYR{CLEAN_CARGO}");
-    let rep_non_fc = svc
-        .audit_construct(&make_query(
-            &format!(">NonFc_Globular\n{non_fc_seq}"),
-            ConstructCompartmentIntent::Secreted,
-            ExpressionHost::Mammalian,
-        ))
-        .expect("audit non-Fc");
-    assert_coherent("non_fc_random_nst", &rep_non_fc);
-    let non_fc_nglyc = rep_non_fc
-        .issues
-        .iter()
-        .find(|i| i.code == AuditIssueCode::SecretedNGlycosylation)
-        .expect("non-Fc sequon must emit SECRETED_N_GLYCOSYLATION");
-    assert_eq!(non_fc_nglyc.severity, AuditIssueSeverity::Info);
-
-    let rep_ecoli = svc
-        .audit_construct(&make_query(
-            &format!(">IgG1_Fc_EColi\n{PELB_LEADER}{IGG1_FC_SEQ}"),
-            ConstructCompartmentIntent::Secreted,
-            ExpressionHost::EColi,
-        ))
-        .expect("audit Fc EColi");
-    assert_coherent("igg1_fc_ecoli", &rep_ecoli);
-    assert!(!rep_ecoli.has_issue_code(AuditIssueCode::SecretedNGlycosylation));
-    assert!(
-        rep_ecoli
-            .checks
-            .skipped
-            .iter()
-            .any(|s| s.code == AuditSkippedCode::SecretedNglycSkipped)
+    assert_eq!(
+        rep_mab.chains[0].nglyc_sequon_spans.len(),
+        2,
+        "mAb with Fab NIT + Fc N297 must report 2 factual nglyc_sequon_spans"
     );
 }
 
@@ -512,9 +452,9 @@ fn build_organelle_test_services(
 }
 
 #[test]
-fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
+fn canary_req3_experimental_3d_overhang_reports_factual_unmodeled_3d_spans() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_, exp_svc, _) = build_organelle_test_services(dir.path());
+    let (apo_svc, exp_svc, _) = build_organelle_test_services(dir.path());
     let sod2_full = format!("{SOD2_MTS}{SOD2_MATURE}");
     let fer1_full = format!("{FER1_CTP}{FER1_MATURE}");
 
@@ -526,20 +466,14 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
         ))
         .expect("audit SOD2 exp");
     assert_coherent("sod2_exp_overhang", &rep_sod2);
-    let sod2_issue = rep_sod2
-        .issues
-        .iter()
-        .find(|i| i.code == AuditIssueCode::OrganelleTargetingSignalDetected)
-        .expect("SOD2 with mature experimental PDB must emit ORGANELLE_TARGETING_SIGNAL_DETECTED");
-    assert_eq!(sod2_issue.severity, AuditIssueSeverity::Info);
-    assert!(
-        sod2_issue.message.contains("1LUV_A") && sod2_issue.message.contains("aa 1..=24"),
-        "expected objective PDB ID and range in: {}",
-        sod2_issue.message
-    );
     assert_eq!(
-        sod2_issue.span.map(|s| (s.start_1based(), s.end_1based())),
-        Some((1, 24))
+        rep_sod2.chains[0]
+            .unmodeled_3d_spans
+            .iter()
+            .map(|s| (s.start_1based(), s.end_1based()))
+            .collect::<Vec<_>>(),
+        vec![(1, 24)],
+        "SOD2 with mature experimental PDB must report factual unmodeled_3d_spans 1..=24"
     );
 
     let rep_fer1 = exp_svc
@@ -550,113 +484,28 @@ fn canary_req3_experimental_3d_overhang_detects_sod2_fer1_and_cd59() {
         ))
         .expect("audit FER1 exp");
     assert_coherent("fer1_exp_overhang", &rep_fer1);
-    let fer1_issue = rep_fer1
-        .issues
-        .iter()
-        .find(|i| i.code == AuditIssueCode::OrganelleTargetingSignalDetected)
-        .unwrap_or_else(|| {
-            panic!(
-                "FER1 with mature experimental PDB must emit ORGANELLE_TARGETING_SIGNAL_DETECTED (has_sp={}, sp_pos={:?}, tpl={:?}, issues={:?}, skipped={:?})",
-                rep_fer1.chains[0].has_signal_peptide,
-                rep_fer1.chains[0].signal_peptide_cleavage_pos,
-                rep_fer1.chains[0].primary_template,
-                rep_fer1.issues,
-                rep_fer1.checks.skipped,
-            )
-        });
-    assert_eq!(fer1_issue.severity, AuditIssueSeverity::Warning);
-    assert!(
-        fer1_issue.message.contains("1A70_A") && fer1_issue.message.contains("aa 1..=48"),
-        "expected objective PDB ID and range in: {}",
-        fer1_issue.message
-    );
     assert_eq!(
-        fer1_issue.span.map(|s| (s.start_1based(), s.end_1based())),
-        Some((1, 48))
+        rep_fer1.chains[0]
+            .unmodeled_3d_spans
+            .iter()
+            .map(|s| (s.start_1based(), s.end_1based()))
+            .collect::<Vec<_>>(),
+        vec![(1, 48)],
+        "FER1 with mature experimental PDB must report factual unmodeled_3d_spans 1..=48"
     );
 
-    // Eukaryotic Secreted C-terminal KDEL ER-retention warning (`NEW-08`), silent under EColi.
-    let secreted_kdel = format!("{CD59_SP}{CD59_MATURE}KDEL");
-    let rep_kdel = exp_svc
+    let rep_apo = apo_svc
         .audit_construct(&make_query(
-            &format!(">ER_RETAINED\n{secreted_kdel}"),
-            ConstructCompartmentIntent::Secreted,
-            ExpressionHost::Mammalian,
+            &format!(">SOD2_apo\n{sod2_full}"),
+            ConstructCompartmentIntent::Cytosolic,
+            ExpressionHost::Auto,
         ))
-        .expect("audit KDEL");
-    assert_coherent("secreted_kdel", &rep_kdel);
-    let kdel_issue = rep_kdel
-        .issues
-        .iter()
-        .find(|i| i.code == AuditIssueCode::OrganelleTargetingSignalDetected)
-        .expect("Eukaryotic Secreted KDEL must emit ORGANELLE_TARGETING_SIGNAL_DETECTED");
-    assert_eq!(kdel_issue.severity, AuditIssueSeverity::Warning);
-    assert!(kdel_issue.message.contains("KDEL"));
-    let rep_kdel_ecoli = exp_svc
-        .audit_construct(&make_query(
-            &format!(">ER_RETAINED\n{secreted_kdel}"),
-            ConstructCompartmentIntent::Secreted,
-            ExpressionHost::EColi,
-        ))
-        .expect("audit KDEL ecoli");
+        .expect("audit apo");
+    assert_coherent("sod2_apo", &rep_apo);
     assert!(
-        !rep_kdel_ecoli.issues.iter().any(|i| i.code
-            == AuditIssueCode::OrganelleTargetingSignalDetected
-            && i.message.contains("KDEL")),
-        "E. coli Secreted intent must NOT emit eukaryotic KDEL ER-retention warning"
+        rep_apo.chains[0].unmodeled_3d_spans.is_empty(),
+        "Apo chain with no 3D template must omit unmodeled_3d_spans"
     );
-}
-
-#[test]
-fn canary_req3_apo_and_afdb_abstain_with_explicit_skipped_record() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (apo_svc, _, afdb_svc) = build_organelle_test_services(dir.path());
-    let sod2_full = format!("{SOD2_MTS}{SOD2_MATURE}");
-    let fer1_full = format!("{FER1_CTP}{FER1_MATURE}");
-    let cd59_full = format!("{CD59_SP}{CD59_MATURE}{CD59_GPI_TAIL}");
-
-    for (label, svc, fasta, intent) in [
-        (
-            "sod2_apo",
-            &apo_svc,
-            format!(">SOD2_apo\n{sod2_full}"),
-            ConstructCompartmentIntent::Cytosolic,
-        ),
-        (
-            "sod2_afdb_only",
-            &afdb_svc,
-            format!(">SOD2_afdb\n{sod2_full}"),
-            ConstructCompartmentIntent::Cytosolic,
-        ),
-        (
-            "fer1_apo",
-            &apo_svc,
-            format!(">FER1_apo\n{fer1_full}"),
-            ConstructCompartmentIntent::Cytosolic,
-        ),
-        (
-            "cd59_apo",
-            &apo_svc,
-            format!(">CD59_apo\n{cd59_full}"),
-            ConstructCompartmentIntent::Secreted,
-        ),
-    ] {
-        let rep = svc
-            .audit_construct(&make_query(&fasta, intent, ExpressionHost::Auto))
-            .expect("audit apo/afdb");
-        assert_coherent(label, &rep);
-        assert!(
-            !rep.has_issue_code(AuditIssueCode::OrganelleTargetingSignalDetected),
-            "[{label}] Must NEVER emit uncorroborated 1D ORGANELLE_TARGETING_SIGNAL_DETECTED"
-        );
-        assert!(
-            rep.checks
-                .skipped
-                .iter()
-                .any(|s| s.code == AuditSkippedCode::OrganelleTargetingCheckSkipped),
-            "[{label}] Must emit explicit INV-SCI-EXTERNAL-ORACLE-1 SKIPPED abstention"
-        );
-    }
 }
 
 #[test]
@@ -720,10 +569,6 @@ fn canary_req4_cbs_rejects_de_novo_helical_bundle_while_admitting_natural_coiled
         "De novo E/K/L/A helical bundle must be rejected from unrelated PF20607 coiled-coil decoy, got cluster={:?} family={:?}",
         rep_dn.chains[0].cluster_id,
         rep_dn.chains[0].family_name
-    );
-    assert!(
-        rep_dn.chains[0].violations.is_empty(),
-        "Rejected de novo helical bundle must emit zero spurious evolutionary violations"
     );
 
     // 2. Natural coiled-coil homolog (~62% identity mutant of TPM1 — strictly below 70% CBS

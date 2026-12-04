@@ -7,7 +7,7 @@ use crate::handle_store::{
     AuditHandlePolicy, AuditReportHandleId, AuditReportStore, StoredAuditReport,
     TextArtifactHandleId, TextArtifactStore,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 /// Execution cost tiers of the 67-field `WHERE` DSL (`INV-DSL-CANONICAL-FIELDS-1`, `Option<WhereDslTier>` is 1 byte).
 #[repr(u8)]
@@ -136,7 +136,7 @@ pub fn list_resources_payload() -> Value {
                 "uri": "pvault://guides/scientific-accuracy",
                 "name": "Scientific Accuracy, Scope & Trade-Offs (Required Reading)",
                 "mimeType": "application/json",
-                "description": "Exactness tiers, headline oracle benchmarks, base-rate/blind-spot rules (coiled_coils, longest_idr, tm_helices, signal peptides, 3D vs apo cofactors, SAP-8A, DOMAK, dE/indels, N-degron), and SKIPPED/Info semantics."
+                "description": "Exactness tiers, headline oracle benchmarks, base-rate/blind-spot rules (coiled_coils, longest_idr, tm_helices, signal peptides, 3D vs apo cofactors, SAP-8A, DOMAK, dE/indels), and SKIPPED/Info semantics."
             }
         ]
     })
@@ -184,12 +184,6 @@ pub fn list_resource_templates_payload() -> Value {
                 "description": "Read full resolved chain, issues, and checks for 1-based {chain_id} in cached audit {handle} (@a_xxxx)."
             },
             {
-                "uriTemplate": "pvault://audit/{handle}/variants",
-                "name": "Audit Synthesized Variants",
-                "mimeType": "application/json",
-                "description": "Read paginated synthesized variants (?chain_id, ?offset, ?limit) from cached audit {handle}."
-            },
-            {
                 "uriTemplate": "pvault://audit/{handle}/leaderboard",
                 "name": "Audit Batch/Mutations Leaderboard",
                 "mimeType": "application/json",
@@ -206,12 +200,6 @@ pub fn list_resource_templates_payload() -> Value {
                 "name": "Audit Issues & Checks",
                 "mimeType": "application/json",
                 "description": "Read paginated issues & checks (?severity, ?chain_id, ?offset, ?limit; alias /diagnostics) from {handle}."
-            },
-            {
-                "uriTemplate": "pvault://audit/{handle}/post_crop",
-                "name": "Audit Post-Crop Delta",
-                "mimeType": "application/json",
-                "description": "Read post-crop delta issues, checks, and per-chain crop/buffer summaries from {handle}."
             },
             {
                 "uriTemplate": "pvault://audit/{handle}/dna",
@@ -477,9 +465,6 @@ fn read_audit_chain_view(
         .into_iter()
         .flatten()
         .filter(|s| {
-            if crate::tools::construct_wire::is_unrequested_pross_rescue_skip_json(s) {
-                return false;
-            }
             let cid = s.get("chain_id").and_then(Value::as_u64);
             cid.is_none() || cid == Some(u64::from(chain_id)) || cid == Some(u64::from(rep_id))
         })
@@ -505,92 +490,10 @@ fn read_audit_chain_view(
         "issue_count": issues.len(),
         "drilldown_uris": [
             format!("pvault://audit/@{}/issues?chain_id={chain_id}", stored.handle_id),
-            format!("pvault://audit/@{}/variants?chain_id={chain_id}", stored.handle_id),
             format!("pvault://audit/@{}/raw?offset=0&limit=12288", stored.handle_id),
         ]
     });
     wrap_audit_resource_contents(uri, &compact_pointer)
-}
-
-fn read_audit_variants_view(
-    stored: &StoredAuditReport,
-    uri: &str,
-    query: &str,
-) -> anyhow::Result<Value> {
-    let filter_chain = parse_query_u32(query, "chain_id")?;
-    let offset = parse_query_usize(query, "offset")?.unwrap_or(0);
-    let mut limit = parse_query_usize(query, "limit")?
-        .unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT)
-        .clamp(1, 200);
-    let doc: Value = serde_json::from_str(&stored.raw_json)?;
-    let chains = doc
-        .get("chains")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    let mut all_variants = Vec::new();
-    for ch in chains {
-        let cid = ch
-            .get("chain_id")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        if filter_chain.is_some_and(|want| want != cid) {
-            continue;
-        }
-        let header = ch
-            .get("header")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let resolved = resolve_chain_json_with_rep(chains, cid).unwrap_or_else(|| ch.clone());
-        if let Some(vars) = resolved
-            .get("recommended_variants")
-            .and_then(Value::as_array)
-        {
-            for v in vars {
-                all_variants.push(json!({
-                    "chain_id": cid,
-                    "header": header,
-                    "variant": v,
-                }));
-            }
-        }
-    }
-    let total_count = all_variants.len();
-    let start = offset.min(total_count);
-    loop {
-        let end = start.saturating_add(limit).min(total_count);
-        let slice = &all_variants[start..end];
-        let has_more = end < total_count;
-        let mut payload = json!({
-            "handle": stored.handle_id.to_string(),
-            "total_count": total_count,
-            "offset": start,
-            "returned_count": slice.len(),
-            "has_more": has_more,
-            "variants": slice,
-        });
-        if has_more {
-            payload["next_offset"] = json!(end);
-        }
-        if fits_audit_resource_budget(uri, &payload)? || limit <= 1 {
-            return wrap_audit_resource_contents(uri, &payload);
-        }
-        limit = (limit / 2).max(1);
-    }
-}
-
-fn sanitize_mcp_checks_json(checks: &Value) -> Value {
-    let mut out = checks.clone();
-    if let Some(skipped) = out.get_mut("skipped").and_then(Value::as_array_mut) {
-        skipped.retain(|s| !crate::tools::construct_wire::is_unrequested_pross_rescue_skip_json(s));
-        if skipped.is_empty()
-            && let Some(obj) = out.as_object_mut()
-        {
-            obj.remove("skipped");
-        }
-    }
-    out
 }
 
 fn read_audit_issues_view(
@@ -651,11 +554,11 @@ fn read_audit_issues_view(
         if has_more {
             payload["next_offset"] = json!(end);
         }
-        if include_checks && let Some(checks) = doc.get("checks") {
-            let sanitized = sanitize_mcp_checks_json(checks);
-            if sanitized.as_object().is_some_and(|m| !m.is_empty()) {
-                payload["checks"] = sanitized;
-            }
+        if include_checks
+            && let Some(checks) = doc.get("checks")
+            && checks.as_object().is_some_and(|m| !m.is_empty())
+        {
+            payload["checks"] = checks.clone();
         }
         if fits_audit_resource_budget(uri, &payload)? {
             return wrap_audit_resource_contents(uri, &payload);
@@ -669,54 +572,6 @@ fn read_audit_issues_view(
         }
         limit = (limit / 2).max(1);
     }
-}
-
-fn read_audit_post_crop_view(stored: &StoredAuditReport, uri: &str) -> anyhow::Result<Value> {
-    let doc: Value = serde_json::from_str(&stored.raw_json)?;
-    let mut chain_crops = Vec::new();
-    if let Some(chains) = doc.get("chains").and_then(Value::as_array) {
-        for ch in chains {
-            let mut row = Map::new();
-            if let Some(cid) = ch.get("chain_id") {
-                row.insert("chain_id".to_owned(), cid.clone());
-            }
-            if let Some(hdr) = ch.get("header") {
-                row.insert("header".to_owned(), hdr.clone());
-            }
-            if let Some(id_to) = ch.get("identical_to_chain_id") {
-                row.insert("identical_to_chain_id".to_owned(), id_to.clone());
-            }
-            if let Some(crop) = ch.get("soluble_core_crop") {
-                row.insert("soluble_core_crop".to_owned(), crop.clone());
-            }
-            if let Some(cbuf) = ch.get("cropped_buffer_audit") {
-                row.insert("cropped_buffer_audit".to_owned(), cbuf.clone());
-            }
-            if row.contains_key("soluble_core_crop") || row.contains_key("cropped_buffer_audit") {
-                chain_crops.push(Value::Object(row));
-            }
-        }
-    }
-    let mut post_crop = doc.get("post_crop").cloned().unwrap_or(Value::Null);
-    if let Some(pc_obj) = post_crop.as_object_mut()
-        && let Some(checks) = pc_obj.get("checks")
-    {
-        let sanitized = sanitize_mcp_checks_json(checks);
-        if sanitized.as_object().is_some_and(|m| !m.is_empty()) {
-            pc_obj.insert("checks".to_owned(), sanitized);
-        } else {
-            pc_obj.remove("checks");
-        }
-    }
-    let mut payload = json!({
-        "handle": stored.handle_id.to_string(),
-        "post_crop": post_crop,
-        "chains": chain_crops,
-    });
-    if !fits_audit_resource_budget(uri, &payload)? {
-        payload["chains"] = json!([]);
-    }
-    wrap_audit_resource_contents(uri, &payload)
 }
 
 fn slice_utf8_chunk_under_budget<F>(
@@ -1210,7 +1065,7 @@ pub fn read_audit_resource_payload_with_policy(
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let Some((raw_handle, sub_path)) = path.split_once('/') else {
         anyhow::bail!(
-            "Incomplete audit resource URI '{uri}' (expected 'pvault://audit/@a_xxxx/<chain|variants|leaderboard|dms|issues|post_crop|dna|raw>')"
+            "Incomplete audit resource URI '{uri}' (expected 'pvault://audit/@a_xxxx/<chain|leaderboard|dms|issues|dna|raw>')"
         );
     };
     let handle_id: AuditReportHandleId = raw_handle.parse().map_err(|_| {
@@ -1229,15 +1084,13 @@ pub fn read_audit_resource_payload_with_policy(
         read_audit_chain_view(&stored, uri, chain_id_str)
     } else {
         match trimmed_sub {
-            "variants" => read_audit_variants_view(&stored, uri, query),
             "leaderboard" => read_audit_leaderboard_view(&stored, uri, query),
             "dms" => read_audit_dms_view(&stored, uri, query),
             "issues" | "diagnostics" => read_audit_issues_view(&stored, uri, query),
-            "post_crop" => read_audit_post_crop_view(&stored, uri),
             "dna" => read_audit_dna_view(&stored, uri, query),
             "raw" => read_audit_raw_slice(&stored, uri, query),
             other => anyhow::bail!(
-                "Unknown audit resource sub-path '{other}'. Supported: chain/<chain_id>, variants, leaderboard, dms, issues, diagnostics, post_crop, dna, raw"
+                "Unknown audit resource sub-path '{other}'. Supported: chain/<chain_id>, leaderboard, dms, issues, diagnostics, dna, raw"
             ),
         }
     }
@@ -1893,8 +1746,6 @@ fn read_scientific_accuracy_guide() -> Value {
             "sap_8a": "Exposure-weighted Black & Mould surface hydrophobic patch triage (rho=0.316 vs Jain 2017 mAb HIC). Not a standalone mAb HIC/viscosity/developability classifier.",
             "domak_3d": "Contiguous single-cut domain boundaries only (MCC=0.492, 5.0% oversplit FPR); 30.8% recall on discontinuous/inserted domains.",
             "evolution_and_indels": "Demand-gated CPU GEMME + Durbin HMM ensembled with ProteinMPNN 3D tied_ddg (fitness_source: msa_only | mpnn_3d_only | msa_plus_mpnn_3d; <=2,048 aa) and closed-form mfDCA direct contacts. Abstains on missing 3D+MSA.",
-            "n_degron": "Warning strictly on cleaved cytosolic neo-N-termini; intact Met1 is Info-only (Timms GPS rho=0.284, AUROC=0.682, MCC=0.216; 0% secreted FPR).",
-            "host_compatibility": "HOST_EXPRESSION_INCOMPATIBILITY warns on explicit host mismatch for canonical leaders (Secreted/Membrane) and eukaryotic biologics with >=2 mature N-glyc sequons or native non-bacterial SP under e_coli+Secreted (requires tax.pvtax; silent on host=auto or missing taxonomy).",
             "state3di_v2": "Held-out CATH-S40 structural-search ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118."
         },
         "interpretation_rules": {
@@ -1934,7 +1785,7 @@ mod tests {
             .as_array()
             .expect("resourceTemplates array")
             .clone();
-        assert_eq!(templates.len(), 14);
+        assert_eq!(templates.len(), 12);
         assert!(
             templates
                 .iter()
@@ -2507,18 +2358,13 @@ mod tests {
     }
 
     #[test]
-    fn test_audit_issues_and_chain_views_filter_unrequested_pross_rescue_skipped() {
+    fn test_audit_retired_variants_and_post_crop_subpaths_fail_closed() {
         let doc = json!({
             "vault": "sprot2503",
             "chains": [{ "chain_id": 1, "header": "C1", "status": "no_issues_found" }],
             "issues": [],
             "checks": {
                 "skipped": [
-                    {
-                        "chain_id": 1,
-                        "code": "PROSS_RESCUE_SKIPPED",
-                        "reason": "Mutagenic 3D PROSS/SERp rescue variants not requested."
-                    },
                     {
                         "chain_id": 1,
                         "code": "SURFACE_3D_SKIPPED",
@@ -2538,17 +2384,13 @@ mod tests {
             )
             .expect("register");
 
-        for suffix in ["issues", "chain/1"] {
-            let uri = format!("pvault://audit/@{handle}/{suffix}");
-            let resp = read_audit_resource_payload(&mut store, &uri).expect("read view");
-            let text = resp["contents"][0]["text"].as_str().expect("text");
+        for retired in ["variants", "post_crop"] {
+            let uri = format!("pvault://audit/@{handle}/{retired}");
+            let err = read_audit_resource_payload(&mut store, &uri)
+                .expect_err("retired sub-path must fail closed");
             assert!(
-                !text.contains("PROSS_RESCUE_SKIPPED"),
-                "{suffix} drill-down must omit unrequested PROSS_RESCUE_SKIPPED: {text}"
-            );
-            assert!(
-                text.contains("SURFACE_3D_SKIPPED"),
-                "{suffix} drill-down must preserve non-PROSS skipped checks: {text}"
+                err.to_string().contains("Unknown audit resource sub-path"),
+                "unexpected error for {retired}: {err}"
             );
         }
     }

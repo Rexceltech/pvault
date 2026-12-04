@@ -1,12 +1,11 @@
 //! `.pdom` Domain Projection/Ranking, DOMAK Backfill, & Pfam Large-N-Fusion Tag Resolution
 //! (`pvault_audit::linkers_orthologs::pdom_projection`).
 
-use super::linkers_3d::evaluate_3d_anchored_inter_domain_linkers;
 use super::orthologs::ChainVaultAnnotations;
 use crate::chain_eval::PrecomputedChainSpine;
 use crate::domak_3d::segment_construct_domains_domak_3d;
 use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto, ConstructTemplateMutationDto};
-use pvault_core::biophysics::{ConstructCompartmentIntent, InterDomainLinkerAuditDto};
+use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::blosum::BLOSUM62_SCORES;
 use pvault_core::types::{
     Canonical, CanonicalPos1, ClusterId, Construct, ConstructSpan1, FamilyId, FrameProjection,
@@ -1344,7 +1343,6 @@ pub(crate) struct ChainDomainsAndLinkers {
     pub(crate) pdom_cofactors: Vec<&'static pvault_core::types::PfamObligateCofactor>,
     pub(crate) pdom_summary: PdomFamilySummary,
     pub(crate) template_mutations: Vec<ConstructTemplateMutationDto>,
-    pub(crate) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
 }
 
 #[inline]
@@ -1722,13 +1720,6 @@ pub(crate) fn is_ig_v_set_pfam_family_name(name: &str) -> bool {
 #[inline]
 pub(crate) fn is_ig_c1_set_pfam_family_name(name: &str) -> bool {
     matches_pfam_family_in_delimited_label(name, &["PF07654"], &["C1-set"])
-}
-
-/// Returns `true` iff `name` matches an authoritative canonical Ig-fold V-set (`PF07686`) or
-/// C1-set (`PF07654`) Pfam family accession or short ID (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
-#[inline]
-pub(crate) fn is_ig_v_or_c1_pfam_family_name(name: &str) -> bool {
-    matches_pfam_family_in_delimited_label(name, &["PF07686", "PF07654"], &["V-set", "C1-set"])
 }
 
 /// Returns `true` iff `name` matches an authoritative Pfam immunoglobulin family accession
@@ -2727,29 +2718,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let projected_spans: Vec<pvault_core::types::ConstructSpan1> =
             normalized.iter().map(|d| d.span).collect();
 
-        // Suppress superseded single-template 3D coordinates and template_mutations on composite
-        // multi-domain chains (`Plan §1.3`).
-        let p3d_and_proj = (!is_composite_3d)
-            .then(|| {
-                spine
-                    .pre_resolved_3d
-                    .as_deref()
-                    .zip(spine.core.projection.as_ref())
-            })
-            .flatten();
-        let mut linkers = evaluate_3d_anchored_inter_domain_linkers(
-            &chain.residues,
-            &projected_spans,
-            p3d_and_proj,
-            ctx.intent,
-            tm_spans,
-        );
-        if let Some(core) = target_core_bounds {
-            linkers.retain(|lnk| {
-                lnk.span.start_1based() >= core.start_1based()
-                    && lnk.span.end_1based() <= core.end_1based()
-            });
-        }
+        let _ = (projected_spans, ctx.intent, tm_spans, target_core_bounds);
         let template_mutations = if is_composite_3d {
             Vec::new()
         } else {
@@ -2774,7 +2743,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             pdom_cofactors,
             pdom_summary,
             template_mutations,
-            inter_domain_linkers: linkers,
         }
     }
 

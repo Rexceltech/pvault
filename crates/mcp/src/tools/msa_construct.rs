@@ -566,7 +566,6 @@ impl<S: VaultStorage> McpServer<S> {
             top_k: pvault_core::epistasis::DEFAULT_DMS_TOP_K,
             dms_top_k,
             include_epistasis,
-            include_rescue: false,
             detail: pvault_audit::AuditDetailLevel::Standard,
             include_curves: false,
             batch_construct_seqs: validated_batch_seqs,
@@ -1035,7 +1034,7 @@ fn try_stage1_and_stage2_inline_compaction(
 
     // Stage-1 (`INV-5.1` / `RM-128` Phase 2B): strip `evidence_terms` FIRST while keeping every
     // issue and calibrated `posterior_probability` intact inline. Full `evidence_terms` stay 100%
-    // intact in the spilled report and `pvault://audit/@a_xxxx/{issues,post_crop}` drill-down.
+    // intact in the spilled report and `pvault://audit/@a_xxxx/issues` drill-down.
     let evidence_stripped = strip_evidence_terms_for_inline_budget(&mut compacted.report) > 0;
     if evidence_stripped {
         let (stage1_val, _) = serialize_normalized_audit_json(&compacted)?;

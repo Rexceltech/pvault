@@ -20,17 +20,18 @@ use crate::chain_eval::{
     CachedDomainEvoEntry, ChainBiologyStage1, ChainHomologyStage2, DomainCompleteness,
     DomainCoverSegment, PrecomputedChainSpine,
 };
-use crate::crop_3d::GlobularFoldAuthority;
 use crate::dto::{ChainSurfaceAuditDto, ConstructAuditQuery, ProjectedDomainTemplateDto};
 use crate::projection::AtomConstructProjection;
 use crate::surface_and_rescue::{AfdbDisorderTrack, DualTrackTemplateResolveSpec};
+use pvault_3d::GlobularFoldAuthority;
+use pvault_3d::math::is_finite_xyz;
 use pvault_core::biophysics::SignalPeptideOverride;
 use pvault_core::types::{
     CentroidCol0, ClusterId, CofactorCode, Construct, ConstructPos1, ConstructSpan1, FrameMask,
-    ModelAtom, PolypeptideSlice, Residue, StructureSource,
+    PolypeptideSlice, Residue, StructureSource,
 };
+use pvault_query::reader::CladeConservationProfile;
 use pvault_query::reader::search::spans1_overlap;
-use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
 use std::borrow::Cow;
@@ -415,6 +416,7 @@ impl DomainResidueMap {
     /// segment (no internal excision seam between `local_lo` and `local_hi`).
     #[inline]
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn are_contiguous_in_construct(&self, local_lo: usize, local_hi: usize) -> bool {
         if local_lo > local_hi {
             return false;
@@ -544,11 +546,6 @@ pub(crate) struct ProjectedDomain3d {
     pub(crate) propagated_metal_cys_construct_indices: Vec<usize>,
     pub(crate) provenance_segments: Vec<ProjectedDomainTemplateDto>,
     pub(crate) per_res_hse: Vec<pvault_3d::ResidueSpatialHotspot>,
-    /// Canonical `INV-SAP-MAX-PATCH-PARITY-1` maximum exposed hydrophobic patch `SAP-8Å`
-    /// computed via `update_max_sap_center` (excluding buried `hse_up > 12`, quaternary-interface,
-    /// topology-excluded, unmapped, and non-patch-center residues).
-    pub(crate) max_sap_8a: f32,
-    pub(crate) atom_topo_mask: FrameMask<ModelAtom>,
     pub(crate) fold_authority: GlobularFoldAuthority,
 }
 
@@ -601,7 +598,6 @@ impl ProjectedDomain3d {
 #[derive(Copy, Clone)]
 pub(crate) struct DomainEvoView<'evo> {
     pub(crate) clade_profile: &'evo CladeConservationProfile,
-    pub(crate) hoisted: &'evo HoistedClusterEpistasisTable,
     pub(crate) aligned_cols: Option<&'evo [Option<CentroidCol0>]>,
 }
 
@@ -611,7 +607,6 @@ impl<'evo> DomainEvoView<'evo> {
     fn from_cached(entry: &'evo CachedDomainEvoEntry) -> Self {
         Self {
             clade_profile: &entry.clade_profile,
-            hoisted: &entry.hoisted,
             aligned_cols: entry.aligned_win_cols.as_deref(),
         }
     }
@@ -620,10 +615,9 @@ impl<'evo> DomainEvoView<'evo> {
     #[must_use]
     fn from_primary_stage2(stage2: &'evo ChainHomologyStage2) -> Option<Self> {
         let clade_profile = stage2.anchor.clade_profile()?;
-        let (_, _, hoisted) = stage2.anchor.hoisted_tuple()?;
+        let _ = stage2.anchor.hoisted_tuple()?;
         Some(Self {
             clade_profile,
-            hoisted,
             aligned_cols: stage2.anchor.aligned_query_cols(),
         })
     }
@@ -706,15 +700,6 @@ pub(crate) struct ChainStructuralModel {
     /// Untruncated sorted, deduplicated 1-based construct coordinates of every Cys proven
     /// covalently disulfide-bridged or 3D metal-coordinated (`INV-COF-SSOT-REDOX-3`).
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
-    /// Putative conserved intrachain disulfide pairs detected on lower-resolution (`> 2.2 Å`) or
-    /// homolog (`< 98%` ID) templates (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`). Never
-    /// fabricated into `surface_audit.disulfide_pairs` or `non_titratable_cys_masked`.
-    pub(crate) putative_lowres_conserved_disulfides:
-        Vec<crate::surface_and_rescue::PutativeConservedDisulfidePair>,
-    /// Sorted, deduplicated 1-based construct coordinates of retained solvent-exposed cysteines
-    /// that formed covalent SG–SG intrachain disulfides in the intact 3D template whose partner
-    /// cysteine was excised/unmapped by construct truncation.
-    pub(crate) truncated_native_disulfide_cys_1based: Vec<ConstructPos1>,
     /// `true` iff the authoritative 3D structural model provides full (`>= 70%`) experimental PDB
     /// coverage without requiring `resolution_angstroms.is_some()` (preserving NMR parity).
     pub(crate) has_full_cov_exp_pdb: bool,
@@ -728,9 +713,6 @@ pub(crate) struct ChainStructuralModel {
     /// allocations) driving `RM-171` compact `site` annotation (`INV-AUDIT-STAGE-SSOT-3`).
     pub(crate) site_track: pvault_core::epistasis::PerResidue3dSiteTrack,
     pub(crate) raw_non_titratable_cys_masked: u16,
-    pub(crate) cropped_non_titratable_cys_masked: u16,
-    pub(crate) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
-    pub(crate) raw_tail_buried_free_cysteines_count: u16,
 }
 
 impl ChainStructuralModel {
@@ -908,14 +890,6 @@ impl ChainStructuralModel {
         if let Some(ref mut surf) = self.surface_audit {
             rebase_surface_audit_positions(surf, offset0, max_len);
         }
-        self.raw_tail_exposed_free_cysteines.retain_mut(|cys| {
-            if let Some(pos) = shift_pos1(cys.residue_1based, offset0, max_len) {
-                cys.residue_1based = pos;
-                true
-            } else {
-                false
-            }
-        });
         self.vetted_cofactor_contacts = self.vetted_cofactor_contacts.shift_by(offset0, max_len);
         self.verified_3d_cofactor_spans = self
             .verified_3d_cofactor_spans
@@ -934,32 +908,104 @@ impl ChainStructuralModel {
             .copied()
             .filter_map(|p| shift_pos1(p, offset0, max_len))
             .collect();
-        self.truncated_native_disulfide_cys_1based = self
-            .truncated_native_disulfide_cys_1based
-            .iter()
-            .copied()
-            .filter_map(|p| shift_pos1(p, offset0, max_len))
-            .collect();
-        self.putative_lowres_conserved_disulfides
-            .retain_mut(|pair| {
-                let (Some(ri), Some(rj)) = (
-                    shift_pos1(pair.res_i_1based, offset0, max_len),
-                    shift_pos1(pair.res_j_1based, offset0, max_len),
-                ) else {
-                    return false;
-                };
-                if ri < rj {
-                    pair.res_i_1based = ri;
-                    pair.res_j_1based = rj;
-                    true
-                } else {
-                    false
-                }
-            });
         rebase_construct_frame_mask(&mut self.cofactor_pocket_mask, offset0, max_len);
         rebase_construct_frame_mask(&mut self.resolved_3d_mask, offset0, max_len);
         rebase_site_track(&mut self.site_track, offset0, max_len);
     }
+
+    /// Computes factual 1-based closed expressed-construct spans absent from resolved 3D coordinates
+    /// (for experimental domains) or absent / explicitly annotated `pLDDT < 50` (for predicted
+    /// domains), unioning coverage across all projected domains (`INV-1`, `INV-2`).
+    ///
+    /// Returns an empty `Vec` when `seq_len == 0` or no 3D domain is resolved (`surface_audit.is_none()`
+    /// or `domains.is_empty()`), never falling back to 1D disorder guesses.
+    #[must_use]
+    pub(crate) fn compute_unmodeled_3d_spans(&self, seq_len: usize) -> Vec<ConstructSpan1> {
+        if seq_len == 0 || self.domains.is_empty() || self.surface_audit.is_none() {
+            return Vec::new();
+        }
+        let mut modeled = vec![false; seq_len];
+        for dom in &self.domains {
+            let is_experimental = dom
+                .template
+                .resolved_3d
+                .structure_source
+                .is_some_and(StructureSource::is_experimental);
+            let quality = dom.template.quality_track();
+            let atoms0 = &dom.template.atoms0;
+            for seg in dom.residue_map.segments() {
+                for rel in 0..seg.len {
+                    let q0 = seg.construct_start0 + rel;
+                    if q0 >= seq_len || modeled[q0] {
+                        continue;
+                    }
+                    let local_q0 = seg.local_start0 + rel;
+                    let Some(a_idx) = dom.projection.construct_to_atom_usize(local_q0) else {
+                        continue;
+                    };
+                    let Some(atom) = atoms0.get(a_idx) else {
+                        continue;
+                    };
+                    if !is_finite_xyz(atom.ca) {
+                        continue;
+                    }
+                    if is_experimental || is_predicted_atom_modeled(quality, a_idx) {
+                        modeled[q0] = true;
+                    }
+                }
+            }
+        }
+        merge_unmodeled_mask_to_spans1(&modeled)
+    }
+}
+
+/// Canonical `AlphaFold2` very-low-confidence cutoff (Jumper et al. 2021): `pLDDT < 50` is
+/// unmodeled; `50..=100`, `UNANNOTATED_PLDDT_SENTINEL` (`> 100`), truncated `quality_q`, and
+/// `PerResidue3dQuality::Unannotated` are treated as coordinate-present modeled (`INV-2`).
+#[inline]
+#[must_use]
+fn is_predicted_atom_modeled(quality: pvault_3d::PerResidue3dQuality<'_>, a_idx: usize) -> bool {
+    match quality {
+        pvault_3d::PerResidue3dQuality::PredictedPlddt(q) => q
+            .get(a_idx)
+            .and_then(|&raw| pvault_core::types::decode_predicted_plddt_q(raw))
+            .is_none_or(|plddt| plddt >= 50),
+        pvault_3d::PerResidue3dQuality::Unannotated
+        | pvault_3d::PerResidue3dQuality::ExperimentalHalfBFactor(_) => true,
+    }
+}
+
+/// Merges contiguous `false` runs in `modeled` into strictly sorted, disjoint, non-adjacent
+/// 1-based closed [`ConstructSpan1`] intervals bounded within `1..=modeled.len()`.
+#[must_use]
+fn merge_unmodeled_mask_to_spans1(modeled: &[bool]) -> Vec<ConstructSpan1> {
+    let mut spans = Vec::new();
+    let mut idx = 0usize;
+    let len = modeled.len();
+    while idx < len {
+        if modeled[idx] {
+            idx += 1;
+            continue;
+        }
+        let start0 = idx;
+        while idx < len && !modeled[idx] {
+            idx += 1;
+        }
+        if let (Ok(s1), Ok(e1)) = (u16::try_from(start0 + 1), u16::try_from(idx))
+            && let Some(span) = ConstructSpan1::from_raw_1based(s1, e1)
+        {
+            spans.push(span);
+        }
+    }
+    spans
+}
+
+/// Classifies the 3D tertiary packing authority (`GlobularCompact` vs. `NonGlobularExtended`)
+/// for a precomputed 3D template via its request-scoped memoized `disorder_contacts()`.
+#[inline]
+#[must_use]
+pub(crate) fn classify_3d_fold_authority(p3d_ctx: &PrecomputedCluster3d) -> GlobularFoldAuthority {
+    p3d_ctx.disorder_contacts().fold_authority
 }
 
 fn rebase_site_track(

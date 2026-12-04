@@ -5,6 +5,7 @@ mod evolution_dms_batch;
 pub(crate) mod fixtures;
 mod ingress_and_dna;
 mod multimer_and_wire;
+mod scope_cut_invariants;
 mod surface_cys_cofactors;
 mod tags_cleavage_degron;
 mod topology_crop_idr;
@@ -104,20 +105,17 @@ pub(crate) struct TestDiagnosticItem {
 fn category_for_pass(code: AuditPassCode) -> ConstructDiagnosticCategory {
     use AuditPassCode as P;
     match code {
-        P::CladeConservationPass => ConstructDiagnosticCategory::EvolutionaryEpistasis,
-        P::SecretedNglycPass => ConstructDiagnosticCategory::ChemicalLiability,
         P::Cysteine1dCountPass | P::Surface3dAndCysPass => {
             ConstructDiagnosticCategory::SurfaceAndDisulfide
         }
-        P::BufferSolubilityPh74Pass
-        | P::ComplexBufferPhPass
-        | P::CytosolicExpressionSolubilityPass => ConstructDiagnosticCategory::BufferAndIsoelectric,
-        P::InterDomainLinkerPass
-        | P::NTermHalfLifePass
-        | P::RetainedAffinityTagDetected
-        | P::TerminalBoundaryCapPass => ConstructDiagnosticCategory::CleavageAndTermini,
+        P::CleavableTagDetected | P::RetainedAffinityTagDetected => {
+            ConstructDiagnosticCategory::CleavageAndTermini
+        }
         P::PdbNovelTargetPass => ConstructDiagnosticCategory::StructuralNovelty,
-        _ => ConstructDiagnosticCategory::TopologyAndIntent,
+        P::OmpBetaBarrelTopologyConfirmed
+        | P::SecretedEctodomainTopologyPass
+        | P::SignalPeptideDetected
+        | P::TmTopologyConfirmed => ConstructDiagnosticCategory::TopologyAndIntent,
     }
 }
 
@@ -125,29 +123,15 @@ fn category_for_skipped(code: AuditSkippedCode) -> ConstructDiagnosticCategory {
     use AuditSkippedCode as S;
     match code {
         S::BatchRankingSkipped
-        | S::CladeConservationSkipped
         | S::DmsSkipped
         | S::EpistasisFitnessSkipped
         | S::Mpnn3dDisabledByFlagSkipped
         | S::ParentMutationsOutsideScoredDomainSkipped
-        | S::ProssRescueSkipped
-        | S::SerpRescueSkipped
         | S::ShortPeptideHomologySkipped => ConstructDiagnosticCategory::EvolutionaryEpistasis,
-        S::CofactorCheckSkipped | S::SecretedNglycSkipped => {
-            ConstructDiagnosticCategory::ChemicalLiability
-        }
+        S::CofactorCheckSkipped => ConstructDiagnosticCategory::ChemicalLiability,
         S::Surface3dSkipped => ConstructDiagnosticCategory::SurfaceAndDisulfide,
-        S::CytosolicExpressionSolubilitySkipped => {
-            ConstructDiagnosticCategory::BufferAndIsoelectric
-        }
-        S::InterDomainLinkerSkipped | S::NDegronSkipped | S::TerminalBoundaryCapSkipped => {
-            ConstructDiagnosticCategory::CleavageAndTermini
-        }
         S::HomomerCoevolutionSkipped | S::MultimerPairingSkipped | S::PdbNoveltySkipped => {
             ConstructDiagnosticCategory::MultimerCoEvolution
-        }
-        S::OrganelleTargetingCheckSkipped | S::SolubleCoreCropSkipped => {
-            ConstructDiagnosticCategory::TopologyAndIntent
         }
     }
 }
@@ -327,13 +311,5 @@ impl ConstructAuditReportDto {
     #[must_use]
     pub(crate) fn all_diagnostics(&self) -> Vec<TestDiagnosticItem> {
         reconstruct_slice_diagnostics(&self.issues, &self.checks, &self.chains)
-    }
-
-    /// Reconstructs a flat post-crop diagnostic view from normalized `post_crop` in unit tests.
-    #[must_use]
-    pub(crate) fn all_post_crop_diagnostics(&self) -> Vec<TestDiagnosticItem> {
-        self.post_crop.as_ref().map_or_else(Vec::new, |pc| {
-            reconstruct_slice_diagnostics(&pc.issues, &pc.checks, &self.chains)
-        })
     }
 }

@@ -8,7 +8,7 @@
 
 use super::biology::ResolvedSignalPeptide;
 use super::motifs::PartitionedChainMotifs;
-use super::outcomes::{CladeEvalOutcome, RescueTrackOutcome};
+use super::outcomes::CladeEvalOutcome;
 use super::{ChainHomologyStage2, ChainStructureStage3};
 use crate::ExactMemberAnchor;
 use crate::ExactMemberMatchFrame;
@@ -17,13 +17,13 @@ use crate::linkers_orthologs::ChainDomainsAndLinkers;
 use crate::surface_and_rescue::ResolvedDualTrackTemplates;
 use pvault_core::biophysics::{
     BuiltInFusionTagHit, CleavageMatureProfileDto, ExtremeCTagPolicy, FusionTagTerminus,
-    MIN_MATURE_CORE_LEN, ProteaseCutHit, SignalPeptideOverride, SolubleCoreCropDto,
-    TopologySpanDto, TopologySpanKind, detect_builtin_fusion_tag, peel_chained_n_terminal_protease,
+    MIN_MATURE_CORE_LEN, ProteaseCutHit, SignalPeptideOverride, TopologySpanDto, TopologySpanKind,
+    detect_builtin_fusion_tag, peel_chained_n_terminal_protease,
     scan_terminal_engineering_cassettes_with_policy,
 };
 use pvault_core::types::{
     CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameMaskRef,
-    FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SeqId, SequenceTermini,
+    FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SeqId,
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::VaultLookupExt;
@@ -386,12 +386,6 @@ impl PreparedChainState {
     pub(crate) const fn is_valid_protein(&self) -> bool {
         matches!(self, Self::FullProtein(_) | Self::ShortPeptide1d(_))
     }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_short_circuit(&self) -> bool {
-        matches!(self, Self::ShortCircuited { .. })
-    }
 }
 
 /// Pre-resolved per-chain 3D template entry produced once in Phase A (`resolve_chain_template_catalog`)
@@ -681,12 +675,6 @@ impl<'a> ExpressedPolypeptide<'a> {
 
     #[inline]
     #[must_use]
-    pub(crate) const fn termini(self) -> SequenceTermini {
-        self.0.termini()
-    }
-
-    #[inline]
-    #[must_use]
     pub(crate) fn subslice(self, range: Range<usize>) -> Option<PolypeptideSlice<'a>> {
         self.0.subslice(range)
     }
@@ -913,7 +901,6 @@ pub(crate) struct ExpressedSpContext {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CargoToExpressedFrame {
     offset0: u16,
-    cargo_len: usize,
     expressed_len: usize,
     is_bifurcated: bool,
 }
@@ -932,18 +919,14 @@ impl CargoToExpressedFrame {
         match builtin_fusion {
             Some(hit) => {
                 let offset0 = hit.cargo_span_1based.start_1based().saturating_sub(1);
-                let cargo_len = usize::from(hit.cargo_span_1based.len_u16())
-                    .min(expressed_len.saturating_sub(usize::from(offset0)));
                 Self {
                     offset0,
-                    cargo_len,
                     expressed_len,
                     is_bifurcated: true,
                 }
             }
             None => Self {
                 offset0: 0,
-                cargo_len: expressed_len,
                 expressed_len,
                 is_bifurcated: false,
             },
@@ -1014,128 +997,46 @@ impl CargoToExpressedFrame {
         out
     }
 
-    /// Rebases a cargo-frame [`SolubleCoreCropDto`] into expressed-construct `1..=expressed_len`
-    /// coordinates while preserving healthy contiguous N- or C-terminal built-in fusion tags and
-    /// upholding exact frame accounting (`RW-10`, `COH-CROP-FRAME-2`):
-    /// `recommended_span.len() + trimmed_n_term_residues + trimmed_c_term_residues == expressed_len`.
-    pub(super) fn rebase_cargo_crop_to_cloneable(
+    /// Rebases cargo-frame internal topology spans and signal-peptide cleavage position into
+    /// expressed-construct `1..=expressed_len` coordinates, preserving cassette-masked leaders
+    /// (`sp_start > 1`) for `MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE`.
+    pub(super) fn rebase_cargo_topology_to_expressed(
         self,
-        crop: &mut SolubleCoreCropDto,
+        topology_spans: &mut Vec<TopologySpanDto>,
+        signal_peptide_cleavage_pos: &mut Option<ConstructPos1>,
         expressed_sp: Option<&ExpressedSpContext>,
-        expressed_residues: &[Residue],
-        builtin_fusion: Option<BuiltInFusionTagHit>,
-    ) {
-        if self.offset0 > 0 {
-            for ts in &mut crop.topology_spans {
-                ts.span = self.shift_span(ts.span);
-            }
-            for motif in &mut crop.removed_functional_motifs {
-                motif.span = self.shift_span(motif.span);
-            }
-            for rat in &mut crop.rationale {
-                if let Some(shifted) = shift_text_aa_coords(rat, self.offset0) {
-                    *rat = shifted;
-                }
-            }
-            if let Some(sp_ctx) = expressed_sp
-                && sp_ctx.has_signal_peptide
-            {
-                crop.topology_spans.retain(|ts| {
-                    if ts.kind == TopologySpanKind::SignalPeptide {
-                        return false;
-                    }
-                    if ts.kind == TopologySpanKind::TransmembraneHelix
-                        && let Some(sp_ts) = sp_ctx.topology_span
-                    {
-                        let overlaps = ts.span.start_1based() <= sp_ts.span.end_1based()
-                            && sp_ts.span.start_1based() <= ts.span.end_1based();
-                        return !overlaps;
-                    }
-                    true
-                });
-                crop.signal_peptide_cleavage_pos = sp_ctx.cleavage_pos;
-                if let Some(sp_span) = sp_ctx.topology_span {
-                    crop.topology_spans.insert(0, sp_span);
-                }
-            } else {
-                // Preserve any shifted cargo SignalPeptide span (at sp_start == offset0 + 1 > 1)
-                // so `TerminalArchitecture` emits `MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE` (`P0-5`)
-                // on N-terminal fusion constructs such as `MBP-TEV-SP-Cargo`.
-                crop.signal_peptide_cleavage_pos =
-                    crop.signal_peptide_cleavage_pos.map(|p| self.shift_pos(p));
-            }
-        }
-        let exp_len_u16 =
-            u16::try_from(self.expressed_len.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
-        if exp_len_u16 == 0 {
-            return;
-        }
-        if !crop.crop_applied {
-            crop.recommended_span = ConstructSpan1::from_raw_1based(1, exp_len_u16);
-            crop.trimmed_n_term_residues = 0;
-            crop.trimmed_c_term_residues = 0;
-            return;
-        }
-        let Some(cargo_rec) = crop.recommended_span else {
-            return;
-        };
-        let cargo_trimmed_n = crop.trimmed_n_term_residues;
-        let cargo_trimmed_c = crop.trimmed_c_term_residues;
-        let mat_span = self.shift_span(cargo_rec);
-        let mat_s = mat_span.start_1based().min(exp_len_u16);
-        let mat_e = mat_span.end_1based().min(exp_len_u16).max(mat_s);
-
-        let cassette = scan_terminal_engineering_cassettes_with_policy(
-            expressed_residues,
-            None,
-            ExtremeCTagPolicy::SuppressExactWildType,
-        );
-        let has_n_fusion = self.offset0 > 0;
-        let has_c_fusion =
-            usize::from(self.offset0).saturating_add(self.cargo_len) < self.expressed_len;
-        let has_misordered_sp = has_n_fusion
-            && crop
-                .topology_spans
-                .iter()
-                .any(|ts| ts.kind == TopologySpanKind::SignalPeptide && ts.span.start_1based() > 1);
-        let has_blocked_n_protease = cassette.n_protease.is_blocked()
-            || builtin_fusion.is_some_and(|hit| {
-                hit.terminus == FusionTagTerminus::NTerm
-                    && expressed_residues.get(hit.scissile_cut_0based) == Some(&Residue::P)
-            });
-        let has_blocked_c_protease = cassette.c_protease.is_blocked()
-            || builtin_fusion.is_some_and(|hit| {
-                hit.terminus == FusionTagTerminus::CTerm
-                    && expressed_residues.get(hit.scissile_cut_0based) == Some(&Residue::P)
-            });
-
-        let preserve_n_fusion =
-            has_n_fusion && cargo_trimmed_n == 0 && !has_misordered_sp && !has_blocked_n_protease;
-        let preserve_c_fusion = has_c_fusion && cargo_trimmed_c == 0 && !has_blocked_c_protease;
-
-        let clone_s = if preserve_n_fusion { 1 } else { mat_s };
-        let clone_e = if preserve_c_fusion {
-            exp_len_u16
-        } else {
-            mat_e
-        };
-        crop.recommended_span = ConstructSpan1::from_raw_1based(clone_s, clone_e);
-        crop.trimmed_n_term_residues = clone_s.saturating_sub(1);
-        crop.trimmed_c_term_residues = exp_len_u16.saturating_sub(clone_e);
-        crop.crop_applied = crop.trimmed_n_term_residues > 0 || crop.trimmed_c_term_residues > 0;
-    }
-
-    pub(super) fn rebase_crop_abstention_reason(
-        self,
-        reason: &mut Option<(super::outcomes::CropAbstentionKind, Cow<'static, str>)>,
     ) {
         if self.offset0 == 0 {
             return;
         }
-        if let Some((_, cow)) = reason.as_mut()
-            && let Some(shifted) = shift_text_aa_coords(cow.as_ref(), self.offset0)
+        for ts in topology_spans.iter_mut() {
+            ts.span = self.shift_span(ts.span);
+        }
+        if let Some(sp_ctx) = expressed_sp
+            && sp_ctx.has_signal_peptide
         {
-            *cow = Cow::Owned(shifted);
+            topology_spans.retain(|ts| {
+                if ts.kind == TopologySpanKind::SignalPeptide {
+                    return false;
+                }
+                if ts.kind == TopologySpanKind::TransmembraneHelix
+                    && let Some(sp_ts) = sp_ctx.topology_span
+                {
+                    let overlaps = ts.span.start_1based() <= sp_ts.span.end_1based()
+                        && sp_ts.span.start_1based() <= ts.span.end_1based();
+                    return !overlaps;
+                }
+                true
+            });
+            *signal_peptide_cleavage_pos = sp_ctx.cleavage_pos;
+            if let Some(sp_span) = sp_ctx.topology_span {
+                topology_spans.insert(0, sp_span);
+            }
+        } else {
+            // Preserve any shifted cargo SignalPeptide span (at sp_start == offset0 + 1 > 1)
+            // so `TerminalArchitecture` emits `MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE` (`P0-5`)
+            // on N-terminal fusion constructs such as `MBP-TEV-SP-Cargo`.
+            *signal_peptide_cleavage_pos = signal_peptide_cleavage_pos.map(|p| self.shift_pos(p));
         }
     }
 
@@ -1179,7 +1080,7 @@ impl CargoToExpressedFrame {
             if let CladeEvalOutcome::Audited {
                 ref mut aligned_span,
                 ref mut unaudited_segments,
-                ref mut violations,
+                ref mut tradeoff_signal,
                 ..
             } = *stage2.anchor.clade_outcome_mut()
             {
@@ -1187,26 +1088,10 @@ impl CargoToExpressedFrame {
                 for seg in unaudited_segments {
                     *seg = self.shift_span(*seg);
                 }
-                for viol in violations {
-                    viol.query_pos_1based = viol.query_pos_1based.map(|p| self.shift_pos(p));
-                }
+                *tradeoff_signal =
+                    tradeoff_signal.shift_by(usize::from(self.offset0), self.expressed_len);
             }
             self.rebase_fitness_outcome(&mut stage2.fitness_outcome);
-            if let RescueTrackOutcome::Proposed(ref mut muts) = stage3.pross_outcome {
-                for m in muts {
-                    m.position_1based = self.shift_pos(m.position_1based);
-                }
-            }
-            if let RescueTrackOutcome::Proposed(ref mut patches) = stage3.serp_outcome {
-                for patch in patches {
-                    patch.span = self.shift_span(patch.span);
-                    for tok in &mut patch.suggested_substitutions {
-                        if let Some(shifted) = shift_substitution_token(tok, self.offset0) {
-                            *tok = shifted;
-                        }
-                    }
-                }
-            }
         }
         stage3
             .structural_model
@@ -1224,9 +1109,6 @@ impl CargoToExpressedFrame {
         }
         for dom in &mut dl.domains {
             dom.span = self.shift_span(dom.span);
-        }
-        for lnk in &mut dl.inter_domain_linkers {
-            lnk.span = self.shift_span(lnk.span);
         }
         for m in &mut dl.template_mutations {
             m.pos_1based = self.shift_pos(m.pos_1based);
@@ -1247,91 +1129,13 @@ impl CargoToExpressedFrame {
                 m.span = Some(new_sp);
             }
         }
-        for site in &mut motifs.nglyc_sites {
-            site.span = self.shift_span(site.span);
+        for span in &mut motifs.nglyc_sequon_spans {
+            *span = self.shift_span(*span);
         }
         for cof in &mut motifs.cofactors {
             cof.binding_span = cof.binding_span.map(|sp| self.shift_span(sp));
         }
     }
-}
-
-fn shift_substitution_token(token: &str, offset0: u16) -> Option<String> {
-    if offset0 == 0 {
-        return None;
-    }
-    let (wt, pos1, alt) =
-        pvault_3d::parse_serp_substitution_token::<pvault_core::types::Construct>(token)?;
-    let shifted = pos1.get().checked_add(offset0)?;
-    Some(format!("{}{shifted}{}", wt.to_char(), alt.to_char()))
-}
-
-fn parse_u16_prefix(s: &str) -> Option<(u16, usize)> {
-    let end = s.bytes().take_while(u8::is_ascii_digit).count();
-    if end == 0 {
-        return None;
-    }
-    let val = s[..end].parse::<u16>().ok()?;
-    Some((val, end))
-}
-
-fn shift_text_aa_coords(text: &str, offset0: u16) -> Option<String> {
-    if offset0 == 0 || (!text.contains("aa ") && !text.contains("micro-snap at ")) {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut i = 0usize;
-    let mut changed = false;
-
-    while i < bytes.len() {
-        let at_word_boundary = i == 0 || matches!(bytes[i - 1], b'(' | b' ' | b',' | b'[');
-        if at_word_boundary
-            && text[i..].starts_with("aa ")
-            && let Some((start_pos, digits_len)) = parse_u16_prefix(&text[i + 3..])
-            && let Some(shifted_start) = start_pos.checked_add(offset0)
-        {
-            out.push_str("aa ");
-            out.push_str(&shifted_start.to_string());
-            let mut next = i + 3 + digits_len;
-            if let Some(sep) = if text[next..].starts_with("..=") {
-                Some("..=")
-            } else if text[next..].starts_with("..") {
-                Some("..")
-            } else {
-                None
-            } && let Some((end_pos, end_digits)) = parse_u16_prefix(&text[next + sep.len()..])
-                && let Some(shifted_end) = end_pos.checked_add(offset0)
-            {
-                out.push_str(sep);
-                out.push_str(&shifted_end.to_string());
-                next += sep.len() + end_digits;
-            }
-            i = next;
-            changed = true;
-            continue;
-        }
-        if text[i..].starts_with("micro-snap at ") {
-            let prefix_len = "micro-snap at ".len();
-            let rest = &text[i + prefix_len..];
-            if let Some(first_b) = rest.as_bytes().first().copied()
-                && first_b.is_ascii_uppercase()
-                && let Some((pos, digits_len)) = parse_u16_prefix(&rest[1..])
-                && let Some(shifted) = pos.checked_add(offset0)
-            {
-                out.push_str("micro-snap at ");
-                out.push(char::from(first_b));
-                out.push_str(&shifted.to_string());
-                i += prefix_len + 1 + digits_len;
-                changed = true;
-                continue;
-            }
-        }
-        let ch = text[i..].chars().next()?;
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    changed.then_some(out)
 }
 
 /// Read-only reviewed Swiss-Prot reference metadata resolved via exact-sequence lookup against

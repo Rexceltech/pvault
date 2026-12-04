@@ -17,10 +17,10 @@
 //! 6. Owczarzy et al. (2008) divalent Mg2+ + excess-primer heteroduplex PCR primer `Tm` &
 //!    palindromic heteroduplex non-jump verification.
 
-use super::common::{build_sto_vault_service, parse_res};
-use pvault_audit::{
-    AuditIssueCode, AuditIssueSeverity, ConstructAuditQuery, VaultAuditExt, check_report_coherence,
+use super::common::{
+    build_sto_vault_service, check_report_invariants as check_report_coherence, parse_res,
 };
+use pvault_audit::{AuditIssueCode, AuditIssueSeverity, ConstructAuditQuery, VaultAuditExt};
 use pvault_core::biophysics::{ConstructPreFlightStatus, ExpressionHost};
 use pvault_core::dna::{
     COCOPUTS_FREQ_Q10, CaiReferenceBasis, DnaCodonHost, DnaInputMode, DnaOptimizeConfig,

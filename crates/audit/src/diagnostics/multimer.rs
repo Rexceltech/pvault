@@ -570,17 +570,15 @@ pub(crate) fn emit_pdb_novelty_and_assembly_diagnostics(
     );
 }
 
-/// Emits deferred multimer `NO_TM_IN_MEMBRANE_INTENT` warnings post-Stage-3 and strictly BEFORE
-/// `dedup_all_reconciled_post_crop_diagnostics` (`INV-AUDIT-ADT-TRUST-7`), consuming the
-/// Stage-3/multimer unbridged soluble chain IDs from [`find_unbridged_membrane_soluble_chains`].
+/// Emits deferred multimer `NO_TM_IN_MEMBRANE_INTENT` warnings post-Stage-3 (`INV-AUDIT-ADT-TRUST-7`),
+/// consuming the Stage-3/multimer unbridged soluble chain IDs from
+/// [`find_unbridged_membrane_soluble_chains`].
 pub(crate) fn emit_complex_membrane_intent_diagnostics(
     summaries: &[crate::ChainEvaluatedSummary],
     stoichiometry: crate::chain_eval::ComplexStoichiometryKind,
     shared_pdb_assemblies: &[SharedPdbAssemblyDto],
-    cropped_chain_ids: &[u32],
     policy: crate::dto::AuditPolicyContext,
     raw_sink: &mut DiagnosticSink,
-    pre_dedup_post_crop_sink: &mut DiagnosticSink,
 ) {
     if policy.intent != pvault_core::biophysics::ConstructCompartmentIntent::Membrane
         || !stoichiometry.is_multimer()
@@ -589,62 +587,6 @@ pub(crate) fn emit_complex_membrane_intent_diagnostics(
     }
     for chain_id in find_unbridged_membrane_soluble_chains(summaries, shared_pdb_assemblies) {
         let issue = super::one_d_and_topology::build_no_tm_in_membrane_intent_issue(chain_id);
-        if cropped_chain_ids.contains(&chain_id) {
-            pre_dedup_post_crop_sink.emit_issue(issue.clone());
-        }
         raw_sink.emit_issue(issue);
-    }
-}
-
-/// Emits deferred `ORGANELLE_TARGETING_CHECK_SKIPPED` records strictly BEFORE
-/// `dedup_all_reconciled_post_crop_diagnostics` (`INV-AUDIT-WRITEONLY-SINK-1`,
-/// `INV-W3C-HYGIENE-TOTALITY-3`).
-///
-/// When `opt_out_collapse_mask.defers_organelle_skip()` holds and every unique chain in the
-/// complex skipped under `NoExperimental3dReference` (e.g., an all-AFDB multi-chain complex),
-/// emits a single complex-scoped (`chain_id: None`) entry instead of `N` duplicate per-chain rows;
-/// otherwise emits exact per-chain skips into `raw_sink` and `pre_dedup_post_crop_sink`.
-pub(crate) fn emit_deferred_organelle_skipped_diagnostics(
-    summaries: &[crate::ChainEvaluatedSummary],
-    opt_out_collapse_mask: crate::chain_eval::ComplexOptOutCollapseMask,
-    cropped_chain_ids: &[u32],
-    raw_sink: &mut DiagnosticSink,
-    pre_dedup_post_crop_sink: &mut DiagnosticSink,
-) {
-    if !opt_out_collapse_mask.defers_organelle_skip() {
-        return;
-    }
-    let unique: Vec<&crate::ChainEvaluatedSummary> = summaries
-        .iter()
-        .filter_map(|s| match s.as_evaluated_ref() {
-            crate::EvaluatedChainRef::Unique(u) => Some(u),
-            crate::EvaluatedChainRef::IdenticalCopy => None,
-        })
-        .collect();
-    if unique.len() >= 2 && unique.iter().all(|s| s.organelle_skip.raw_skipped()) {
-        raw_sink.emit_skipped_complex(
-            AuditSkippedCode::OrganelleTargetingCheckSkipped,
-            format!(
-                "All {} unique chains: mature-PDB N-terminal overhang check skipped (no experimental PDB 3D reference >=80% id, >=40 aa).",
-                unique.len()
-            ),
-        );
-        return;
-    }
-    for s in unique {
-        if s.organelle_skip.raw_skipped() {
-            raw_sink.emit_skipped_chain(
-                s.chain_id,
-                AuditSkippedCode::OrganelleTargetingCheckSkipped,
-                super::one_d_and_topology::ORGANELLE_NO_EXP_3D_SKIP_REASON,
-            );
-        }
-        if s.organelle_skip.cropped_skipped() && cropped_chain_ids.contains(&s.chain_id) {
-            pre_dedup_post_crop_sink.emit_skipped_chain(
-                s.chain_id,
-                AuditSkippedCode::OrganelleTargetingCheckSkipped,
-                super::one_d_and_topology::ORGANELLE_NO_EXP_3D_SKIP_REASON,
-            );
-        }
     }
 }

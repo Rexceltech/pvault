@@ -21,7 +21,6 @@ use pvault_core::epistasis::{
 };
 use pvault_core::types::ConstructSpan1;
 
-pub(super) const EXPLICIT_PARENT_MISMATCH_REMEDIATION: &str = "Verify that the explicit parent matches the submitted construct's protein family (aligned indel-consistent identity must be >= 90.0% for engineered variant ΔE scoring), or omit parent for unanchored auditing.";
 const EXPLICIT_DMS_UNALIGNED_REMEDIATION: &str = "Shift scan_mutagenesis_span onto the aligned mature domain core (see cleavage_profile.mature_span or domains[]).";
 
 /// Closed 1-byte origin tag distinguishing direct protein FASTA/AA inputs from pre-residue

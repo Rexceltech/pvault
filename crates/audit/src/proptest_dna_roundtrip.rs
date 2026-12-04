@@ -11,7 +11,6 @@
 //! 3. End-to-end audit `DNA_SYNTHESIS_HAZARD_UNRESOLVED` honesty (`!after_qc.synthesis_ready`
 //!    <=> hazard warning emitted) and strict `1..=expressed_len` issue spans.
 
-use crate::coherence::check_report_coherence;
 use crate::{AuditIssueCode, ConstructAuditQuery, DnaEmitMode, VaultAuditExt};
 use proptest::prelude::*;
 use pvault_core::biophysics::ExpressionHost;
@@ -236,9 +235,6 @@ proptest! {
         q.host = expr_host_from_u8(host_raw);
         q.emit_dna = DnaEmitMode::from_bool(true);
         let report = svc.audit_construct(&q).expect("audit with emit_dna");
-
-        let coherence = check_report_coherence(&report);
-        prop_assert!(coherence.is_empty(), "coherence violations: {coherence:?}");
 
         let dna_sec = report.dna.as_ref().expect("dna section emitted");
         let opt = dna_sec.chains[0]

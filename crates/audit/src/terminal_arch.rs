@@ -6,11 +6,10 @@
 //! `INV-AUDIT-CHAIN-OUTCOME-TYPESTATE-2`). All wire diagnostic emission lives exclusively in
 //! `crate::diagnostics::one_d_and_topology`.
 
-use crate::chain_eval::{ChainTopologyClass, ResolvedSignalPeptide, SliceKind};
+use crate::chain_eval::{ChainTopologyClass, ResolvedSignalPeptide};
 use crate::dto::{AuditPolicyContext, ChainViabilityDto};
 use pvault_core::biophysics::{
-    BlockedProteaseSiteDto, ConstructCompartmentIntent, DetectedTerminalTagDto, TerminalTagKind,
-    TopologySpanKind,
+    BlockedProteaseSiteDto, ConstructCompartmentIntent, TerminalTagKind,
 };
 use pvault_core::types::ConstructSpan1;
 
@@ -35,10 +34,8 @@ pub(crate) enum SignalPeptideOrderStatus {
 pub(crate) struct TerminalArchitecture<'a> {
     pub(crate) policy: AuditPolicyContext,
     pub(crate) topology: ChainTopologyClass,
-    pub(crate) detected_tags: &'a [DetectedTerminalTagDto],
     pub(crate) blocked_protease_sites: &'a [BlockedProteaseSiteDto],
     pub(crate) signal_peptide: SignalPeptideOrderStatus,
-    pub(crate) slice_kind: SliceKind,
 }
 
 impl<'a> TerminalArchitecture<'a> {
@@ -49,40 +46,18 @@ impl<'a> TerminalArchitecture<'a> {
         policy: AuditPolicyContext,
         topology: ChainTopologyClass,
         resolved_sp: ResolvedSignalPeptide,
-        slice_kind: SliceKind,
     ) -> Self {
         let signal_peptide = resolve_signal_peptide_order_status(chain, resolved_sp);
-        let (detected_tags, blocked_protease_sites) =
-            chain
-                .cleavage_profile
-                .as_ref()
-                .map_or((&[][..], &[][..]), |cp| {
-                    (
-                        cp.detected_tags.as_slice(),
-                        cp.blocked_protease_sites.as_slice(),
-                    )
-                });
+        let blocked_protease_sites = chain
+            .cleavage_profile
+            .as_ref()
+            .map_or(&[][..], |cp| cp.blocked_protease_sites.as_slice());
         Self {
             policy,
             topology,
-            detected_tags,
             blocked_protease_sites,
             signal_peptide,
-            slice_kind,
         }
-    }
-
-    /// Returns `true` iff this slice must preserve a native leading secretory signal peptide
-    /// (`P0-5`, `INV-SEAM-4`), honoring both localized [`SignalPeptideOrderStatus::NativeLeading`]
-    /// and raw-parent native SP provenance carried on [`SliceKind::CroppedCore`].
-    #[inline]
-    #[must_use]
-    pub(crate) const fn preserves_native_leading_sp(&self) -> bool {
-        self.slice_kind.suppresses_missing_sp()
-            || matches!(
-                self.signal_peptide,
-                SignalPeptideOrderStatus::NativeLeading { .. }
-            )
     }
 
     /// Returns `true` iff this chain has an N-terminal tag/fusion preceding a secretory SP.
@@ -116,9 +91,6 @@ fn resolve_signal_peptide_order_status(
     match resolved_sp {
         ResolvedSignalPeptide::Absent => SignalPeptideOrderStatus::Absent,
         ResolvedSignalPeptide::Active { cleavage_pos } => {
-            // INV-S3A-SP-CLAMP-1 / Rule 9: prefer clamped `detected_tags` over raw
-            // `crop.topology_spans` and unconditionally clamp the resolved end to `cleavage_pos`
-            // so `strip_signal` `action_payload` never overshoots `cleavage_pos + 1` into mature domains.
             let raw_sp_span = chain
                 .cleavage_profile
                 .as_ref()
@@ -127,14 +99,6 @@ fn resolve_signal_peptide_order_status(
                         .iter()
                         .find(|t| t.kind == TerminalTagKind::SignalPeptide)
                         .map(|t| t.span)
-                })
-                .or_else(|| {
-                    chain.soluble_core_crop.as_ref().and_then(|crop| {
-                        crop.topology_spans
-                            .iter()
-                            .find(|s| s.kind == TopologySpanKind::SignalPeptide)
-                            .map(|s| s.span)
-                    })
                 })
                 .unwrap_or_else(|| ConstructSpan1::prefix_to(cleavage_pos));
             let clamped_end = raw_sp_span.end_1based().min(cleavage_pos.get());

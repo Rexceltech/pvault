@@ -116,8 +116,7 @@ fn build_wave3_mcp_kinb2_server(
 }
 
 #[test]
-fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_parity()
--> anyhow::Result<()> {
+fn test_wave3_mcp_evaluate_construct_domain_envelope_and_cys_scrub_parity() -> anyhow::Result<()> {
     let kinb2 = concat!(
         "MGNVNAREEANSNNASAVEDEDAEICSREAMSAASDGNHVAPPELMGQSPPHSPRATQSP",
         "LMFAPQVPVLPLQRPDEIHIPNPSWMQSPSSLYEEASNEQGIPTMITWCHGGKEIAVEGS",
@@ -129,12 +128,6 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
         "MNSQNPDDHEDTTVVGFEVPVSPVSSYNNVYSSTEDETRDPPAVPPHLQHSLLGNQGSME",
         "LAYAPQNVVLNHLYIENRDAPRSVVALGFSHRFRTKFVTVVIYKPVQRRGSANV"
     );
-    let flz1 = concat!(
-        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
-        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
-        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
-    );
-    let gcn4 = "IEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKE";
 
     let tmp = tempfile::tempdir()?;
     let mut server = build_wave3_mcp_kinb2_server(tmp.path(), kinb2)?;
@@ -155,63 +148,13 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
         &json!({ "cluster": 0, "sequence": kinb3 }),
     )?;
     assert!(kinb3_val["chains"][0].get("violations").is_none());
-
-    let kinb2_del = format!("{}{}", &kinb2[..139], &kinb2[155..]);
-    let del_val = server.call_tool(
-        "pvault_evaluate_construct",
-        &json!({ "cluster": 0, "sequence": kinb2_del }),
-    )?;
-    let viols_val = if let Some(handle) = del_val["report_handle"].as_str() {
-        let (_, ch_rpc) = read_mcp_resource_json(
-            &mut server,
-            166,
-            &format!("pvault://audit/@{handle}/chain/1"),
-        )?;
-        let ch_doc: Value = serde_json::from_str(
-            ch_rpc["result"]["contents"][0]["text"]
-                .as_str()
-                .expect("chain 1 text"),
-        )?;
-        ch_doc["chain"]["violations"].clone()
-    } else {
-        del_val["chains"][0]["violations"].clone()
-    };
-    let viols = viols_val.as_array().expect("violations array");
-    assert!(!viols.is_empty());
-    assert!(viols.iter().any(|v| {
-        v["defect_kind"].as_str() == Some("deleted")
-            && v["query_pos_1based"]
-                .as_u64()
-                .is_some_and(|p| (1..=(kinb2_del.len() as u64)).contains(&p))
-    }));
-
-    let gcn4_val = server.call_tool(
-        "pvault_evaluate_construct",
-        &json!({ "cluster": 0, "sequence": gcn4 }),
-    )?;
-    assert_eq!(
-        gcn4_val["chains"][0]["longest_idr"].as_u64().unwrap_or(0),
-        0
-    );
-    let idr_1d = format!("PEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEP{flz1}");
-    let flz1_val = server.call_tool(
-        "pvault_evaluate_construct",
-        &json!({ "cluster": 0, "sequence": idr_1d }),
-    )?;
-    assert!(flz1_val["chains"][0]["longest_idr"].as_u64().unwrap_or(0) >= 45);
-    assert!(
-        flz1_val["issues"]
-            .as_array()
-            .expect("issues")
-            .iter()
-            .any(|d| d["code"].as_str() == Some("LONG_DISORDERED_SEGMENT")
-                && d["severity"].as_str() == Some("info"))
-    );
+    assert!(kinb3_val["chains"][0].get("longest_idr").is_none());
+    assert!(kinb3_val["chains"][0].get("soluble_core_crop").is_none());
     Ok(())
 }
 
 #[test]
-fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> anyhow::Result<()> {
+fn test_wave4_mcp_evaluate_construct_factual_wire_parity() -> anyhow::Result<()> {
     let flz1 = concat!(
         "PEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEPKSEDSQEP",
         "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
@@ -221,45 +164,12 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
     let tmp = tempfile::tempdir()?;
     let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
 
-    // 1. Deep-clade (`neff >= 25`) conservative S9->T substitution (`!is_exact_vault_member`):
-    // MUST emit status == "warning", error_count == 0, diagnostic CONSERVED_COLUMN_VIOLATIONS ("warning")!
-    let mut seq_cons = seq0.into_bytes();
-    seq_cons[8] = b'T';
-    let seq_cons_str = String::from_utf8(seq_cons.clone())?;
-    let raw_warn = server.handle_jsonrpc(JsonRpcRequest {
-        jsonrpc: "2.0".to_owned(),
-        id: json!(401),
-        method: "tools/call".to_owned(),
-        params: json!({
-            "name": "pvault_evaluate_construct",
-            "arguments": { "cluster": 0, "sequence": seq_cons_str }
-        }),
-    })?;
-    assert!(raw_warn.len() < MAX_MCP_RESPONSE_BYTES);
-    let warn_val = server.call_tool(
-        "pvault_evaluate_construct",
-        &json!({ "cluster": 0, "sequence": seq_cons_str }),
-    )?;
-    assert_eq!(warn_val["status"].as_str(), Some("warning"));
-    assert_eq!(warn_val["error_count"].as_u64(), Some(0));
-    assert!(
-        warn_val["chains"][0]["violations"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-    );
-    let warn_issues = warn_val["issues"].as_array().expect("issues");
-    assert!(warn_issues.iter().any(|d| {
-        d["code"].as_str() == Some("CONSERVED_COLUMN_VIOLATION")
-            && d["severity"].as_str() == Some("warning")
-    }));
-
-    // 2. Catalytic `@kinase_dfg` Asp14 -> Glu (`BLOSUM62 = +2` on DFG active site):
-    // MUST emit status == "error", error_count >= 1, diagnostic ULTRACONSERVED_VIOLATION ("error")!
-    let mut seq_dfg_mut = seq_cons;
-    seq_dfg_mut[8] = b'S';
+    // 1. Catalytic `@kinase_dfg` Asp14 -> Glu: zero retired clade-violation codes on wire,
+    //    while factual fitness summary stays populated.
+    let mut seq_dfg_mut = seq0.into_bytes();
     seq_dfg_mut[13] = b'E';
     let seq_dfg_str = String::from_utf8(seq_dfg_mut)?;
-    let raw_err = server.handle_jsonrpc(JsonRpcRequest {
+    let raw_dfg = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_owned(),
         id: json!(402),
         method: "tools/call".to_owned(),
@@ -268,20 +178,25 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
             "arguments": { "cluster": 0, "sequence": seq_dfg_str }
         }),
     })?;
-    assert!(raw_err.len() < MAX_MCP_RESPONSE_BYTES);
-    let err_val = server.call_tool(
+    assert!(raw_dfg.len() < MAX_MCP_RESPONSE_BYTES);
+    let dfg_val = server.call_tool(
         "pvault_evaluate_construct",
         &json!({ "cluster": 0, "sequence": seq_dfg_str }),
     )?;
-    assert_eq!(err_val["status"].as_str(), Some("error"));
-    assert!(err_val["error_count"].as_u64().unwrap_or(0) >= 1);
-    let err_issues = err_val["issues"].as_array().expect("issues");
-    assert!(err_issues.iter().any(|d| {
-        d["code"].as_str() == Some("ULTRACONSERVED_VIOLATION")
-            && d["severity"].as_str() == Some("error")
+    assert!(dfg_val["chains"][0].get("violations").is_none());
+    let empty_issues = Vec::new();
+    let dfg_issues = dfg_val
+        .get("issues")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty_issues);
+    assert!(!dfg_issues.iter().any(|d| {
+        matches!(
+            d["code"].as_str(),
+            Some("CONSERVED_COLUMN_VIOLATION" | "ULTRACONSERVED_VIOLATION")
+        )
     }));
 
-    // 3. FLZ1 (cluster 1, 1D-only without .p3d): hard-abstains from IDR cropping (1..=177) + emits SOLUBLE_CORE_CROP_SKIPPED!
+    // 2. FLZ1 (cluster 1, 1D-only without .p3d): zero 1D disorder/crop fabrication (`unmodeled_3d_spans` absent).
     let raw_flz1 = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_owned(),
         id: json!(403),
@@ -296,27 +211,8 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
         "pvault_evaluate_construct",
         &json!({ "cluster": 1, "sequence": flz1 }),
     )?;
-    assert!(
-        !flz1_mcp["chains"][0]["soluble_core_crop"]["crop_applied"]
-            .as_bool()
-            .unwrap_or(false),
-        "1D FLZ1 without .p3d must abstain from cropping"
-    );
-    assert_eq!(
-        flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["start"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(
-        flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["end"].as_u64(),
-        Some(232)
-    );
-    assert!(
-        flz1_mcp["checks"]["skipped"]
-            .as_array()
-            .expect("checks.skipped")
-            .iter()
-            .any(|d| d["code"].as_str() == Some("SOLUBLE_CORE_CROP_SKIPPED"))
-    );
+    assert!(flz1_mcp["chains"][0].get("soluble_core_crop").is_none());
+    assert!(flz1_mcp["chains"][0].get("unmodeled_3d_spans").is_none());
     Ok(())
 }
 
@@ -395,7 +291,7 @@ fn read_chain1_inline_or_spilled(
 }
 
 #[test]
-fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyhow::Result<()> {
+fn test_wave6_mcp_evaluate_construct_3d_unmodeled_spans_and_buffer_audit() -> anyhow::Result<()> {
     use pvault_3d::nerf::AnchoredTorsionFrame;
     use pvault_3d::state3di::extract_3di_sequence;
     use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId};
@@ -455,42 +351,37 @@ fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyho
         "MCP evaluate_construct payload must stay <= 8,192 B"
     );
     let flz1_3d_chain0 = read_chain1_inline_or_spilled(&mut server_3d, &flz1_3d_mcp, 421)?;
-    assert_eq!(
-        flz1_3d_chain0["soluble_core_crop"]["crop_applied"].as_bool(),
-        Some(true)
-    );
-    assert_eq!(
-        flz1_3d_chain0["soluble_core_crop"]["recommended_span"]["start"].as_u64(),
-        Some(66),
-        "micro-snap steps N-terminus from Tyr68 to Ser66 to avoid aromatic N-degron"
-    );
-    assert_eq!(
-        flz1_3d_chain0["soluble_core_crop"]["recommended_span"]["end"].as_u64(),
-        Some(135),
-        "micro-snap steps C-terminus from Glu134 (penultimate Ile133) to Arg135 to avoid hydrophobic C-plug"
-    );
-    assert!(flz1_3d_chain0["cropped_buffer_audit"]["charge_epps_ph85"].is_number());
+    let unmodeled = flz1_3d_chain0["unmodeled_3d_spans"]
+        .as_array()
+        .expect("factual AFDB low-pLDDT unmodeled_3d_spans");
+    assert_eq!(unmodeled.len(), 2);
+    assert_eq!(unmodeled[0]["start"].as_u64(), Some(1));
+    assert_eq!(unmodeled[0]["end"].as_u64(), Some(73));
+    assert_eq!(unmodeled[1]["start"].as_u64(), Some(129));
+    assert_eq!(unmodeled[1]["end"].as_u64(), Some(177));
+    assert!(flz1_3d_chain0["buffer_audit"]["charge_epps_ph85"].is_number());
+    assert!(flz1_3d_chain0.get("soluble_core_crop").is_none());
+    assert!(flz1_3d_chain0.get("cropped_buffer_audit").is_none());
+    assert!(flz1_3d_chain0.get("protein_sol_score").is_none());
     assert!(
-        flz1_3d_chain0["protein_sol_score"].is_number(),
-        "Cytosolic >= 20 aa construct must expose Protein-Sol score on MCP wire"
-    );
-    assert!(
-        flz1_3d_chain0["cropped_buffer_audit"]
+        flz1_3d_chain0["buffer_audit"]
             .get("charge_curve_ph55_95")
             .is_none(),
-        "Default MCP wire omits charge_curve_ph55_95 unless include_curves=true"
+        "Default MCP wire omits charge_curve_ph55_95"
     );
     let flz1_3d_full: serde_json::Value = serde_json::from_slice(&std::fs::read(&flz1_3d_out)?)?;
     assert_eq!(
-        flz1_3d_full["chains"][0]["soluble_core_crop"]["crop_applied"].as_bool(),
-        Some(true),
-        "output_path JSON export must preserve full normalized report"
+        flz1_3d_full["chains"][0]["unmodeled_3d_spans"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "output_path JSON export must preserve factual unmodeled_3d_spans"
     );
     Ok(())
 }
 
 #[test]
-fn test_service_vs_mcp_evaluate_construct_pdom_linker_parity() -> anyhow::Result<()> {
+fn test_service_vs_mcp_evaluate_construct_pdom_domains_parity() -> anyhow::Result<()> {
     use pvault_audit::ConstructAuditQuery;
 
     let dom1 = "ACDEFGHIKLMNPQRSTVWY";
@@ -516,7 +407,7 @@ fn test_service_vs_mcp_evaluate_construct_pdom_linker_parity() -> anyhow::Result
     q.include_epistasis = true;
     q.max_active_cols = 8;
     let svc_report = svc.audit_construct(&q)?;
-    assert_eq!(svc_report.chains[0].inter_domain_linkers.len(), 1);
+    assert_eq!(svc_report.chains[0].domains.len(), 2);
 
     let mcp_reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
     let mut mcp = McpServer::new(mcp_reader);
@@ -527,14 +418,14 @@ fn test_service_vs_mcp_evaluate_construct_pdom_linker_parity() -> anyhow::Result
             "include_epistasis": true,
         }),
     )?;
-    let svc_linkers = serde_json::to_value(&svc_report.chains[0].inter_domain_linkers)?;
-    assert_eq!(mcp_val["chains"][0]["inter_domain_linkers"], svc_linkers);
+    let svc_domains = serde_json::to_value(&svc_report.chains[0].domains)?;
+    assert_eq!(mcp_val["chains"][0]["domains"], svc_domains);
     assert_eq!(mcp_val["status"], serde_json::to_value(svc_report.status)?);
     Ok(())
 }
 
 #[test]
-fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> anyhow::Result<()> {
+fn test_wave5_mcp_unanchored_and_16_chain_budget() -> anyhow::Result<()> {
     let flz1 = concat!(
         "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
         "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
@@ -543,9 +434,8 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
     let tmp = tempfile::tempdir()?;
     let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
 
-    // 1a. Unanchored single-point catalytic D14->E knockout (`98.3%` aligned-span ID, 1 sub,
-    //     non-vault-member, H_emp = 0.00, occ = 1.00, functional @kinase_dfg site): under
-    //     `INV-PR3-UNANCHORED-ACTIVE-SITE-4` (RW-2), escalates to `error_count == 1`.
+    // 1. Unanchored single-point catalytic D14->E knockout: zero retired clade-violation codes,
+    //    stays strictly under MCP ceiling, resolves cluster 0.
     let mut unanchored_bytes = seq0.clone().into_bytes();
     unanchored_bytes[13] = b'E';
     let unanchored_seq = String::from_utf8(unanchored_bytes)?;
@@ -564,37 +454,7 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
         "pvault_evaluate_construct",
         &json!({ "sequence": unanchored_fasta }),
     )?;
-    assert_eq!(unanchored_val["error_count"].as_u64(), Some(1));
     assert_eq!(unanchored_val["cluster_id"].as_u64(), Some(0));
-
-    // 1b. Unanchored diverged natural homolog / pseudoenzyme (~78% aligned-span ID, >5 subs,
-    //     carrying D14->E): 3-part WT guard blocks escalation (`error_count == 0`, `info_count >= 1`).
-    let mut diverged_bytes = seq0.into_bytes();
-    diverged_bytes[13] = b'E';
-    for pos in [20, 23, 26, 29, 32, 35, 38, 41, 44, 47, 50, 53] {
-        diverged_bytes[pos] = if diverged_bytes[pos] == b'A' {
-            b'G'
-        } else {
-            b'A'
-        };
-    }
-    let diverged_seq = String::from_utf8(diverged_bytes)?;
-    let diverged_fasta = format!(">unanchored_homolog [COFACTOR=Mg(2+)]\n{diverged_seq}");
-    let diverged_val = server.call_tool(
-        "pvault_evaluate_construct",
-        &json!({ "sequence": diverged_fasta }),
-    )?;
-    assert_eq!(diverged_val["error_count"].as_u64(), Some(0));
-    assert!(diverged_val["info_count"].as_u64().unwrap_or(0) >= 1);
-    assert!(
-        diverged_val["issues"]
-            .as_array()
-            .expect("diverged issues")
-            .iter()
-            .any(|d| d["code"].as_str() == Some("CONSERVED_CLADE_DIVERGENCE_INFO")),
-        "diverged homolog must still emit CONSERVED_CLADE_DIVERGENCE_INFO"
-    );
-    assert_eq!(diverged_val["cluster_id"].as_u64(), Some(0));
 
     // 2. 16-chain heterocomplex stays strictly below 16,384 B (`INV-5.1`) over JSON-RPC.
     let mut fasta_16 = String::new();
@@ -659,9 +519,7 @@ fn assert_audit_drilldown_resources(
         format!("pvault://audit/@{handle}/chain/1"),
         format!("pvault://audit/@{handle}/issues"),
         format!("pvault://audit/@{handle}/diagnostics"),
-        format!("pvault://audit/@{handle}/variants"),
         format!("pvault://audit/@{handle}/leaderboard?offset=0&limit=32"),
-        format!("pvault://audit/@{handle}/post_crop"),
         format!("pvault://audit/@{handle}/raw"),
         format!("pvault://audit/@{handle}/raw?offset=0&limit=512"),
     ] {

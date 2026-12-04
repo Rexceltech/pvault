@@ -1,13 +1,12 @@
 //! Precomputed Per-Chain 3D Spines, Guarded Quaternary Interface Masks, and Homolog TM Refutation.
 
 mod catalog;
-mod crop_tm;
 mod interfaces;
 mod templates;
 mod tm_3d_bayes;
+mod tm_homolog;
 mod tm_slab;
 
-pub(super) use self::crop_tm::InitialCropTmSpec;
 pub(crate) use self::interfaces::AssemblyInterfaceMaskInput;
 #[cfg(test)]
 pub(crate) use self::interfaces::order_shared_assemblies_for_interface_projection;
@@ -23,6 +22,7 @@ pub(crate) use self::tm_3d_bayes::{
     TmSpan3dEnvironment, apply_3d_tm_corroboration_and_globular_filter,
     classify_tm_helix_3d_slab_evidence,
 };
+pub(super) use self::tm_homolog::InitialTopologyTmSpec;
 pub(crate) use self::tm_slab::{DualTrackMembraneSlabs3d, Tm3dTemplateTrack};
 #[cfg(test)]
 pub(crate) use self::tm_slab::{Tm3dCorroborationOutcome, corroborate_tm_spans_with_cached_slabs};
@@ -170,14 +170,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             track
         });
-        let secondary_experimental_ref = resolved.secondary_experimental_ref.map(|mut sec_ref| {
-            if needs_rebase {
-                sec_ref.projection = sec_ref
-                    .projection
-                    .rebase_into_eval_frame(cargo_offset0, eval_len);
-            }
-            sec_ref
-        });
         let holo = self.resolve_spine_holo_in_eval_frame(
             spec,
             resolved.primary_3d.as_deref(),
@@ -195,7 +187,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             afdb_disorder_track,
             sp_override: SignalPeptideOverride::Predicted,
             propagated_metal_cys_construct_indices: &holo.propagated_metal_cys_construct_indices,
-            vetted_cofactor_contacts: holo.vetted_construct_contacts.as_ref(),
             vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts.as_ref(),
             direct_primary_verified_cofactors: &holo.direct_primary_verified_cofactors,
         });
@@ -207,7 +198,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         PrecomputedChainSpine {
             matched_motifs,
             pre_resolved_3d: resolved.primary_3d,
-            secondary_experimental_ref,
             core,
             quaternary_interface_mask: FrameMask::falses(eval_len),
             interchain_3d_mask: FrameMask::falses(0),

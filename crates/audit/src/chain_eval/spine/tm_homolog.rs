@@ -1,8 +1,13 @@
-//! Type-I Intent-Oriented Soluble Core Cropping, Effective-SP Crop Rebuild, & Homolog TM Refutation.
+//! Effective-SP 3D TM Corroboration & Homolog TM Refutation (`pvault_audit::chain_eval::spine::tm_homolog`).
+//!
+//! Uses `pvault_core::biophysics::compute_soluble_core_crop_with_request` strictly as an internal
+//! read-only 1D `topology_spans` (Hessa/Kyte-Doolittle TM, SP, coiled-coil) extractor so 1D TM
+//! segmentation stays in SSOT lockstep with `pvault-core`, while NEVER applying crop cuts or
+//! emitting `SolubleCoreCropDto` / `post_crop` / `oligomer_state` on any wire surface.
 
 use super::tm_3d_bayes::{
     Tm3dChainEvalCache, apply_3d_tm_corroboration_and_globular_filter,
-    classify_tm_helix_3d_slab_evidence, rebuild_crop_with_3d_tms_and_idr,
+    classify_tm_helix_3d_slab_evidence, rebuild_topology_with_3d_tms,
 };
 use crate::chain_eval::PrecomputedChainSpine;
 use crate::surface_and_rescue::{Tm3dRefutationOutcome, collect_non_signal_tm_spans};
@@ -17,112 +22,7 @@ use pvault_core::types::{
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_storage::backend::VaultStorage;
 
-/// Applies intent-oriented Type-I (`SP + 1 TM`) soluble core cropping
-/// (`INV-D2-TYPE1-CROP-ORIENTATION-9`, `INV-S3B-COMPARTMENT-TOPOLOGY-3`):
-/// - Strictly gated on an active `SignalPeptide` span in `crop.topology_spans` so retracted
-///   predicted-SP single-TM chains (e.g., Type-IV tail-anchored proteins) never enter Type-I logic.
-/// - `Secreted` targets the pre-TM1 ectodomain.
-/// - `Cytosolic` targets the post-TM1 intracellular domain when folded (`>= 40 aa`), anchoring
-///   3D-confirmed folded intracellular cores (`CoreAnchorKind::Folded3dCore`) against false 1D IDR
-///   overlap, and deterministically abstaining (`SolubleCropAbstentionReason::NoFoldedCytosolicCore`,
-///   uncropped full-length `recommended_span`) instead of leaking the pre-TM1 ectodomain when the
-///   intracellular tail is short or disordered (e.g., `DAG1_HUMAN`).
-fn apply_type1_intent_oriented_crop(
-    construct_slice: PolypeptideSlice<'_>,
-    intent: ConstructCompartmentIntent,
-    effective_sp_override: SignalPeptideOverride,
-    spine: &PrecomputedChainSpine,
-    crop: &mut SolubleCoreCropDto,
-) -> Option<crate::chain_eval::SolubleCropAbstentionReason> {
-    let has_active_sp = matches!(
-        effective_sp_override,
-        SignalPeptideOverride::Curated {
-            has_signal_peptide: true,
-            ..
-        }
-    ) || crop
-        .topology_spans
-        .iter()
-        .any(|s| s.kind == TopologySpanKind::SignalPeptide);
-    if !has_active_sp {
-        return None;
-    }
-    let tm1_span = crop
-        .topology_spans
-        .iter()
-        .find(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-        .map(|s| s.span)?;
-    let seq_len_u16 = u16::try_from(construct_slice.len()).unwrap_or(u16::MAX);
-    let mut anchors_with_3d_ic: Option<Vec<pvault_core::biophysics::ProtectedCoreAnchor>> = None;
-    match intent {
-        ConstructCompartmentIntent::Secreted => {}
-        ConstructCompartmentIntent::Cytosolic => {
-            let intra_start_1b = tm1_span.end_1based().saturating_add(1);
-            let fold_3d = spine.disorder_track().map_or(
-                crate::crop_3d::Type1Intracellular3dFold::Insufficient3dCoverage,
-                |track| {
-                    crate::crop_3d::resolve_folded_3d_intracellular_core_span(
-                        track,
-                        construct_slice.len(),
-                        intra_start_1b,
-                        &spine.core.anchors,
-                    )
-                },
-            );
-            match fold_3d {
-                crate::crop_3d::Type1Intracellular3dFold::DisorderedOrShortTail => {
-                    crop.recommended_span =
-                        pvault_core::types::ConstructSpan1::from_raw_1based(1, seq_len_u16);
-                    crop.crop_applied = false;
-                    crop.trimmed_n_term_residues = 0;
-                    crop.trimmed_c_term_residues = 0;
-                    crop.rationale.clear();
-                    crop.rationale.push(
-                        "Type I single-pass transmembrane receptor post-TM1 intracellular tail is disordered or < 40 aa in 3D; cytosolic cropping abstained (use Secreted intent for ectodomain or Membrane intent)".to_owned(),
-                    );
-                    return Some(
-                        crate::chain_eval::SolubleCropAbstentionReason::NoFoldedCytosolicCore,
-                    );
-                }
-                crate::crop_3d::Type1Intracellular3dFold::FoldedCore(ic_span) => {
-                    let mut v = spine.core.anchors.clone();
-                    v.push(
-                        pvault_core::biophysics::ProtectedCoreAnchor::folded_3d_core(
-                            ic_span.start_1based(),
-                            ic_span.end_1based(),
-                            seq_len_u16,
-                        ),
-                    );
-                    anchors_with_3d_ic = Some(v);
-                }
-                crate::crop_3d::Type1Intracellular3dFold::Insufficient3dCoverage => {}
-            }
-        }
-        ConstructCompartmentIntent::Membrane => return None,
-    }
-    let existing_tms: Vec<TopologySpanDto> = crop
-        .topology_spans
-        .iter()
-        .copied()
-        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-        .collect();
-    let anchors_ref = anchors_with_3d_ic.as_deref().unwrap_or(&spine.core.anchors);
-    *crop = rebuild_crop_with_3d_tms_and_idr(
-        construct_slice,
-        anchors_ref,
-        effective_sp_override,
-        intent,
-        &existing_tms,
-        spine,
-    );
-    if intent == ConstructCompartmentIntent::Cytosolic && !crop.crop_applied {
-        Some(crate::chain_eval::SolubleCropAbstentionReason::NoFoldedCytosolicCore)
-    } else {
-        None
-    }
-}
-
-fn rebuild_spine_crop_for_effective_sp(
+fn rebuild_spine_topology_for_effective_sp(
     construct_slice: PolypeptideSlice<'_>,
     spine: &PrecomputedChainSpine,
     effective_sp_override: SignalPeptideOverride,
@@ -130,25 +30,14 @@ fn rebuild_spine_crop_for_effective_sp(
     if let (Some(primary_track), _) = spine.tm_3d_tracks() {
         let p3d_ctx = primary_track.p3d_ctx;
         let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
-        let (mut crop, tm_refutation) =
-            crate::surface_and_rescue::build_spine_crop_with_3d_tm_guard(
-                construct_slice,
-                &spine.core.anchors,
-                (&p3d_ctx.atoms0, gap_runs),
-                primary_track.proj,
-                (&spine.core.membrane_slabs_3d, Some(primary_track)),
-                effective_sp_override,
-            );
-        if let Some(track) = spine.disorder_track() {
-            crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
-                &mut crop,
-                construct_slice.len(),
-                track,
-                &spine.core.anchors,
-                None,
-            );
-        }
-        return (crop, tm_refutation);
+        return crate::surface_and_rescue::build_spine_crop_with_3d_tm_guard(
+            construct_slice,
+            &spine.core.anchors,
+            (&p3d_ctx.atoms0, gap_runs),
+            primary_track.proj,
+            (&spine.core.membrane_slabs_3d, Some(primary_track)),
+            effective_sp_override,
+        );
     }
     let mut req = SolubleCoreCropRequest::new(construct_slice)
         .with_anchors(&spine.core.anchors)
@@ -156,11 +45,11 @@ fn rebuild_spine_crop_for_effective_sp(
     if spine.core.tm_refutation == Tm3dRefutationOutcome::All {
         req = req.ignoring_tm();
     }
-    let crop = compute_soluble_core_crop_with_request(&req);
-    (crop, spine.core.tm_refutation)
+    let topo = compute_soluble_core_crop_with_request(&req);
+    (topo, spine.core.tm_refutation)
 }
 
-pub(in crate::chain_eval) struct InitialCropTmSpec<'a, 's> {
+pub(in crate::chain_eval) struct InitialTopologyTmSpec<'a, 's> {
     pub(in crate::chain_eval) construct_slice: PolypeptideSlice<'a>,
     pub(in crate::chain_eval) intent: ConstructCompartmentIntent,
     pub(in crate::chain_eval) effective_sp_override: SignalPeptideOverride,
@@ -170,10 +59,9 @@ pub(in crate::chain_eval) struct InitialCropTmSpec<'a, 's> {
     pub(in crate::chain_eval) spine: &'s PrecomputedChainSpine,
 }
 
-pub(in crate::chain_eval) struct InitialCropTmResolution<'s> {
-    pub(in crate::chain_eval) crop: SolubleCoreCropDto,
-    pub(in crate::chain_eval) pre_abstention_reason:
-        Option<crate::chain_eval::SolubleCropAbstentionReason>,
+pub(in crate::chain_eval) struct InitialTopologyTmResolution<'s> {
+    /// Internal read-only 1D/3D-corroborated topology carrier (never serialized on wire).
+    pub(in crate::chain_eval) topology: SolubleCoreCropDto,
     pub(in crate::chain_eval) rescued_tm_spans: Vec<pvault_core::types::ConstructSpan1>,
     pub(in crate::chain_eval) tm_3d_cache: Option<Tm3dChainEvalCache<'s>>,
 }
@@ -189,7 +77,7 @@ struct HomologTmRefuteSpec<'a, 's> {
 
 #[inline]
 fn tm_span_covered_by_hit(
-    tm_span: pvault_core::biophysics::TopologySpanDto,
+    tm_span: TopologySpanDto,
     hit_span: pvault_core::types::ConstructSpan1,
 ) -> bool {
     let ts = tm_span.span.start_1based();
@@ -207,23 +95,23 @@ fn tm_span_covered_by_hit(
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    pub(in crate::chain_eval) fn resolve_initial_crop_and_tm_refutation<'s>(
+    pub(in crate::chain_eval) fn resolve_initial_topology_and_tm_refutation<'s>(
         self,
-        spec: &InitialCropTmSpec<'_, 's>,
+        spec: &InitialTopologyTmSpec<'_, 's>,
         bio: &mut BiophysicsSummaryDto,
-    ) -> InitialCropTmResolution<'s> {
+    ) -> InitialTopologyTmResolution<'s> {
         let construct_slice = spec.construct_slice;
         let intent = spec.intent;
         let effective_sp_override = spec.effective_sp_override;
         let spine = spec.spine;
         if intent == ConstructCompartmentIntent::Membrane {
-            let mut crop = compute_soluble_core_crop_with_request(
+            let mut topology = compute_soluble_core_crop_with_request(
                 &SolubleCoreCropRequest::new(construct_slice)
                     .with_anchors(&spine.core.anchors)
                     .with_sp_override(effective_sp_override)
                     .with_intent(intent),
             );
-            if crop.signal_peptide_cleavage_pos.is_some() {
+            if topology.signal_peptide_cleavage_pos.is_some() {
                 bio.has_signal_peptide = true;
             }
             let (rescued_tm_spans, tm_3d_cache) = apply_3d_tm_corroboration_and_globular_filter(
@@ -232,41 +120,38 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 effective_sp_override,
                 spec.pre_domak_pdom,
                 spine,
-                &mut crop,
+                &mut topology,
                 bio,
             );
-            return InitialCropTmResolution {
-                crop,
-                pre_abstention_reason: None,
+            return InitialTopologyTmResolution {
+                topology,
                 rescued_tm_spans,
                 tm_3d_cache,
             };
         }
-        // INV-W0-2: when upstream `.pdom`/3D SP retraction overrides `spine.core.sp_override`,
-        // rebuild with full 3D TM-guard and 3D structured-IDR subtraction parity.
-        let (mut crop, base_tm_refutation) = if effective_sp_override == spine.core.sp_override {
+        let (mut topology, base_tm_refutation) = if effective_sp_override == spine.core.sp_override
+        {
             (
                 spine.core.soluble_core_crop.clone(),
                 spine.core.tm_refutation,
             )
         } else {
-            rebuild_spine_crop_for_effective_sp(construct_slice, spine, effective_sp_override)
+            rebuild_spine_topology_for_effective_sp(construct_slice, spine, effective_sp_override)
         };
-        if crop.signal_peptide_cleavage_pos.is_some() {
+        if topology.signal_peptide_cleavage_pos.is_some() {
             bio.has_signal_peptide = true;
         }
         match base_tm_refutation {
             Tm3dRefutationOutcome::All => {
                 bio.tm_helices = 0;
-                return InitialCropTmResolution {
-                    crop,
-                    pre_abstention_reason: None,
+                return InitialTopologyTmResolution {
+                    topology,
                     rescued_tm_spans: Vec::new(),
                     tm_3d_cache: None,
                 };
             }
             Tm3dRefutationOutcome::Partial => {
-                let tm_count = crop
+                let tm_count = topology
                     .topology_spans
                     .iter()
                     .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
@@ -281,52 +166,38 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             effective_sp_override,
             spec.pre_domak_pdom,
             spine,
-            &mut crop,
+            &mut topology,
             bio,
         );
-        let mut pre_abstention = None;
-        if bio.has_signal_peptide && bio.tm_helices == 1 {
-            pre_abstention = apply_type1_intent_oriented_crop(
-                construct_slice,
-                intent,
-                effective_sp_override,
-                spine,
-                &mut crop,
-            );
-        }
-        if self.apply_homolog_tm_refutation_to_crop(
+        if self.apply_homolog_tm_refutation_to_topology(
             spec,
             &rescued_tm_spans,
             &mut tm_3d_cache,
-            &mut crop,
+            &mut topology,
             bio,
         ) {
-            return InitialCropTmResolution {
-                crop,
-                pre_abstention_reason: None,
+            return InitialTopologyTmResolution {
+                topology,
                 rescued_tm_spans: Vec::new(),
                 tm_3d_cache: None,
             };
         }
-        InitialCropTmResolution {
-            crop,
-            pre_abstention_reason: pre_abstention,
+        InitialTopologyTmResolution {
+            topology,
             rescued_tm_spans,
             tm_3d_cache,
         }
     }
 
-    /// Applies per-span homolog TM refutation to `crop` and synchronizes `bio.tm_helices`.
-    /// Returns `true` iff all candidate TM spans were refuted (`bio.tm_helices == 0`).
-    fn apply_homolog_tm_refutation_to_crop<'s>(
+    fn apply_homolog_tm_refutation_to_topology<'s>(
         self,
-        spec: &InitialCropTmSpec<'_, 's>,
+        spec: &InitialTopologyTmSpec<'_, 's>,
         rescued_tm_spans: &[pvault_core::types::ConstructSpan1],
         tm_3d_cache: &mut Option<Tm3dChainEvalCache<'s>>,
-        crop: &mut SolubleCoreCropDto,
+        topology: &mut SolubleCoreCropDto,
         bio: &mut BiophysicsSummaryDto,
     ) -> bool {
-        let mut candidate_tms = collect_non_signal_tm_spans(crop);
+        let mut candidate_tms = collect_non_signal_tm_spans(topology);
         let Some(hit) = (!candidate_tms.is_empty() && !bio.has_signal_peptide)
             .then_some(spec.top_hit)
             .flatten()
@@ -349,7 +220,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         *tm_3d_cache = None;
         if kept.is_empty() {
-            *crop = compute_soluble_core_crop_with_request(
+            *topology = compute_soluble_core_crop_with_request(
                 &SolubleCoreCropRequest::new(spec.construct_slice)
                     .with_anchors(&spec.spine.core.anchors)
                     .with_sp_override(spec.effective_sp_override)
@@ -358,13 +229,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             bio.tm_helices = 0;
             return true;
         }
-        *crop = rebuild_crop_with_3d_tms_and_idr(
+        *topology = rebuild_topology_with_3d_tms(
             spec.construct_slice,
             &spec.spine.core.anchors,
             spec.effective_sp_override,
             spec.intent,
             &kept,
-            spec.spine,
         );
         bio.tm_helices = u8::try_from(kept.len()).unwrap_or(u8::MAX);
         false
@@ -437,8 +307,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if decoded >= 3 && zero_tm.saturating_mul(4) >= decoded.saturating_mul(3) {
             return true;
         }
-        // Curated Swiss-Prot pure-intracellular ortholog corroboration (e.g. Huntingtin P42858
-        // backed by 0-TM Takifugu ortholog P51112 in a small curated cluster).
         curated_sp
             && decoded >= 1
             && curated_zero_tm == decoded
@@ -489,7 +357,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return None;
         }
         let ineligible_count = spec.tm_spans.len().saturating_sub(eligible_count);
-        // Multi-pass membrane safety cap: abstain when >= 3 TM spans include >= 2 strong/terminal/3D-bundle helices.
         if spec.tm_spans.len() >= 3 && ineligible_count >= 2 {
             return None;
         }
@@ -500,7 +367,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ) {
             return None;
         }
-        let kept: Vec<pvault_core::biophysics::TopologySpanDto> = spec
+        let kept: Vec<TopologySpanDto> = spec
             .tm_spans
             .iter()
             .zip(eligible)

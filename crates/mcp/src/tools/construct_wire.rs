@@ -21,8 +21,8 @@ use crate::handle_store::{AuditHandlePolicy, AuditReportHandleId};
 #[cfg(test)]
 use pvault_audit::AuditDetailLevel;
 use pvault_audit::{
-    AuditChecksSummaryDto, AuditIssueCode, AuditIssueSeverity, AuditSkippedCode,
-    ConstructAuditReportDto, ConstructNoveltyStatus, SkippedCheckDto,
+    AuditChecksSummaryDto, AuditIssueCode, AuditIssueSeverity, ConstructAuditReportDto,
+    ConstructNoveltyStatus,
 };
 use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
 use pvault_core::dna::DnaEditReason;
@@ -213,63 +213,20 @@ pub(crate) struct McpAuditInlineTrimConfig {
     pub(crate) compact_batch_or_dms_parent: bool,
 }
 
-/// Returns `true` iff `entry` is an opt-out `PROSS_RESCUE_SKIPPED` ("not requested") abstention.
-///
-/// `include_rescue` is intentionally retired from the lean MCP surface (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`),
-/// so MCP projections suppress this unrequestable skip while CLI/REST canonical reports retain it.
-#[inline]
-#[must_use]
-pub(crate) fn is_unrequested_pross_rescue_skip(entry: &SkippedCheckDto) -> bool {
-    entry.code == AuditSkippedCode::ProssRescueSkipped
-        && entry.reason.to_ascii_lowercase().contains("not requested")
-}
-
-/// JSON-level counterpart of [`is_unrequested_pross_rescue_skip`] for MCP `resources/read` views.
-#[inline]
-#[must_use]
-pub(crate) fn is_unrequested_pross_rescue_skip_json(entry: &Value) -> bool {
-    entry.get("code").and_then(Value::as_str) == Some(AuditSkippedCode::ProssRescueSkipped.as_str())
-        && entry
-            .get("reason")
-            .and_then(Value::as_str)
-            .is_some_and(|r| r.to_ascii_lowercase().contains("not requested"))
-}
-
-/// Filters unrequested `PROSS_RESCUE_SKIPPED` entries from `checks.skipped` (and `post_crop.checks.skipped`)
-/// on an MCP-projected [`ConstructAuditReportDto`], keeping `skipped_count` coherent.
-pub(crate) fn strip_unrequested_pross_rescue_skips(report: &mut ConstructAuditReportDto) {
-    let before = report.checks.skipped.len();
-    report
-        .checks
-        .skipped
-        .retain(|s| !is_unrequested_pross_rescue_skip(s));
-    let removed = before.saturating_sub(report.checks.skipped.len());
-    report.skipped_count = report.skipped_count.saturating_sub(removed);
-    if let Some(ref mut pc) = report.post_crop {
-        pc.checks
-            .skipped
-            .retain(|s| !is_unrequested_pross_rescue_skip(s));
-    }
-}
-
 #[inline]
 #[must_use]
 fn has_mcp_visible_checks(checks: &AuditChecksSummaryDto) -> bool {
-    !checks.passed.is_empty()
-        || !checks.chain_passed.is_empty()
-        || checks
-            .skipped
-            .iter()
-            .any(|s| !is_unrequested_pross_rescue_skip(s))
+    !checks.passed.is_empty() || !checks.chain_passed.is_empty() || !checks.skipped.is_empty()
 }
 
 /// Applies the default MCP inline wire trim to a cloned [`ConstructAuditReportDto`]:
-/// 1. Omits repetitive `checks.chain_passed` and unrequestable MCP `PROSS_RESCUE_SKIPPED` ("not requested")
-///    entries (keeping all other `checks.skipped`, `skipped_count`, and `pass_count` coherent).
+/// 1. Omits repetitive `checks.chain_passed` (keeping `checks.skipped`, `skipped_count`, and
+///    `pass_count` coherent).
 /// 2. Omits `chains[].epistasis` unless `cfg.explicit_include_epistasis == true`.
 /// 3. On batch/DMS calls (`cfg.compact_batch_or_dms_parent`), compacts bulky parent chain
 ///    sub-objects (`surface_audit`, `buffer_audit`, `cleavage_profile`, `domains`, `cofactors`,
-///    `violations`, `post_crop`, etc.) while keeping core parent summary scalars and `primary_template`.
+///    `unmodeled_3d_spans`, `nglyc_sequon_spans`, etc.) while keeping core parent summary scalars
+///    and `primary_template`.
 ///
 /// Returns `true` iff step 3 actually stripped at least one non-empty parent detail section.
 pub(crate) fn apply_default_mcp_inline_trim(
@@ -277,16 +234,9 @@ pub(crate) fn apply_default_mcp_inline_trim(
     cfg: McpAuditInlineTrimConfig,
 ) -> bool {
     report.checks.chain_passed.clear();
-    if let Some(ref mut pc) = report.post_crop {
-        pc.checks.chain_passed.clear();
-    }
-    strip_unrequested_pross_rescue_skips(report);
     for ch in &mut report.chains {
         if let Some(ref mut buf) = ch.buffer_audit {
             buf.strip_titration_curves();
-        }
-        if let Some(ref mut cbuf) = ch.cropped_buffer_audit {
-            cbuf.strip_titration_curves();
         }
         if !cfg.explicit_include_epistasis {
             ch.epistasis = None;
@@ -295,7 +245,7 @@ pub(crate) fn apply_default_mcp_inline_trim(
     if !cfg.compact_batch_or_dms_parent {
         return false;
     }
-    let mut stripped_parent = report.post_crop.take().is_some();
+    let mut stripped_parent = false;
     for ch in &mut report.chains {
         if let Some(surf) = ch.surface_audit.take() {
             if ch.primary_template.is_none() {
@@ -304,28 +254,22 @@ pub(crate) fn apply_default_mcp_inline_trim(
             stripped_parent = true;
         }
         stripped_parent |= ch.buffer_audit.take().is_some()
-            | ch.cropped_buffer_audit.take().is_some()
             | ch.cleavage_profile.take().is_some()
-            | ch.boundary_cap_audit.take().is_some()
-            | ch.soluble_core_crop.take().is_some()
-            | ch.exact_mass.take().is_some()
-            | ch.construct_rescue.take().is_some();
+            | ch.exact_mass.take().is_some();
         stripped_parent |= !ch.domains.is_empty()
             | !ch.template_mutations.is_empty()
-            | !ch.putative_nglyc_positions.is_empty()
-            | !ch.inter_domain_linkers.is_empty()
+            | !ch.unmodeled_3d_spans.is_empty()
+            | !ch.nglyc_sequon_spans.is_empty()
             | !ch.liability_motifs.is_empty()
             | !ch.compartment_hints.is_empty()
-            | !ch.cofactors.is_empty()
-            | !ch.violations.is_empty();
+            | !ch.cofactors.is_empty();
         ch.domains.clear();
         ch.template_mutations.clear();
-        ch.putative_nglyc_positions.clear();
-        ch.inter_domain_linkers.clear();
+        ch.unmodeled_3d_spans.clear();
+        ch.nglyc_sequon_spans.clear();
         ch.liability_motifs.clear();
         ch.compartment_hints.clear();
         ch.cofactors.clear();
-        ch.violations.clear();
     }
     stripped_parent
 }
@@ -358,16 +302,6 @@ pub(crate) fn build_audit_drilldown_map(
         );
     }
     if report
-        .chains
-        .iter()
-        .any(|c| !c.recommended_variants.is_empty())
-    {
-        map.insert(
-            "variants".to_owned(),
-            format!("pvault://audit/@{handle}/variants?offset=0"),
-        );
-    }
-    if report
         .batch_leaderboard
         .as_ref()
         .is_some_and(|v| !v.is_empty())
@@ -379,12 +313,6 @@ pub(crate) fn build_audit_drilldown_map(
     }
     if report.dms_window.is_some() {
         map.insert("dms".to_owned(), format!("pvault://audit/@{handle}/dms"));
-    }
-    if report.post_crop.is_some() {
-        map.insert(
-            "post_crop".to_owned(),
-            format!("pvault://audit/@{handle}/post_crop"),
-        );
     }
     if report.dna.as_ref().is_some_and(|d| {
         d.chains
@@ -549,13 +477,6 @@ pub(crate) fn build_executive_summary_under_budget(
     let drill_down = spill
         .report_handle
         .map_or_else(BTreeMap::new, |h| build_audit_drilldown_map(h, report));
-    let unrequested_pross_skips = report
-        .checks
-        .skipped
-        .iter()
-        .filter(|s| is_unrequested_pross_rescue_skip(s))
-        .count();
-    let mcp_skipped_count = report.skipped_count.saturating_sub(unrequested_pross_skips);
     let mut summary = McpAuditExecutiveSummaryResponse {
         vault: report.vault.clone(),
         cluster_id,
@@ -570,7 +491,7 @@ pub(crate) fn build_executive_summary_under_budget(
             warnings: report.warning_count,
             info: report.info_count,
             passed: report.pass_count,
-            skipped: mcp_skipped_count,
+            skipped: report.skipped_count,
         },
         top_issue_codes: collect_top_issue_codes(report, None, MAX_REPORT_TOP_ISSUE_CODES),
         chains: build_chain_summaries(report),
@@ -723,19 +644,15 @@ impl ConstructAuditWirePayload {
     }
 }
 
-/// Returns `true` iff any raw or post-crop issue carries glass-box `evidence_terms`.
+/// Returns `true` iff any issue carries glass-box `evidence_terms`.
 #[must_use]
 pub(crate) fn report_has_evidence_terms(report: &ConstructAuditReportDto) -> bool {
     report.issues.iter().any(|i| !i.evidence_terms.is_empty())
-        || report
-            .post_crop
-            .as_ref()
-            .is_some_and(|pc| pc.issues.iter().any(|i| !i.evidence_terms.is_empty()))
 }
 
-/// Stage-1 MCP compaction (`INV-5.1` / `RM-128` Phase 2B): strips `evidence_terms` FIRST across raw
-/// and post-crop issues while preserving every issue and calibrated `posterior_probability` intact
-/// inline. Returns the total number of evidence terms removed (`0` if none were present).
+/// Stage-1 MCP compaction (`INV-5.1` / `RM-128` Phase 2B): strips `evidence_terms` FIRST across
+/// issues while preserving every issue and calibrated `posterior_probability` intact inline.
+/// Returns the total number of evidence terms removed (`0` if none were present).
 pub(crate) fn strip_evidence_terms_for_inline_budget(
     report: &mut ConstructAuditReportDto,
 ) -> usize {
@@ -743,12 +660,6 @@ pub(crate) fn strip_evidence_terms_for_inline_budget(
     for issue in &mut report.issues {
         removed = removed.saturating_add(issue.evidence_terms.len());
         issue.evidence_terms.clear();
-    }
-    if let Some(ref mut pc) = report.post_crop {
-        for issue in &mut pc.issues {
-            removed = removed.saturating_add(issue.evidence_terms.len());
-            issue.evidence_terms.clear();
-        }
     }
     removed
 }
@@ -915,58 +826,33 @@ mod tests {
         let mut issues = Vec::new();
         for idx in 0..num_chains {
             let cid = u32::try_from(idx + 1).expect("chain id");
-            chains.push(ChainViabilityDto {
-                chain_id: cid,
-                identical_to_chain_id: None,
-                header: format!("CHAIN_{cid}_{}", "X".repeat(80)),
-                seq_len: 250,
-                matched_accession: Some(format!("P{cid:05}")),
-                matched_seq_id: Some(cid),
-                cluster_id: Some(10),
-                family_name: Some("TestFam".to_owned()),
-                neff: Some(42.0),
-                homolog_count: 100,
-                has_signal_peptide: false,
-                signal_peptide_cleavage_pos: None,
-                tm_helices: 0,
-                coiled_coils: 0,
-                longest_idr: 0,
-                max_hydro_19: Some(0.5),
-                gravy: Some(-0.2),
-                cys_count: 2,
-                aliphatic_index: Some(82.0),
-                net_charge_ph74: Some(-3.0),
-                protein_sol_score: Some(0.62),
-                primary_template: Some("1ABC_A".to_owned()),
-                status: ConstructPreFlightStatus::Warning,
-                liability_motifs: Vec::new(),
-                compartment_hints: Vec::new(),
-                cofactors: Vec::new(),
-                cleavage_profile: None,
-                exact_mass: None,
-                buffer_audit: None,
-                cropped_buffer_audit: None,
-                boundary_cap_audit: None,
-                soluble_core_crop: None,
-                domains: Vec::new(),
-                template_mutations: Vec::new(),
-                putative_nglyc_positions: Vec::new(),
-                inter_domain_linkers: Vec::new(),
-                recommended_variants: Vec::new(),
-                violations: Vec::new(),
-                construct_fitness: None,
-                surface_audit: None,
-                construct_rescue: None,
-                epistasis_gating_mode: None,
-                epistasis: None,
-            });
+            let mut ch = ChainViabilityDto::new_stub(
+                cid,
+                None,
+                format!("CHAIN_{cid}_{}", "X".repeat(80)),
+                250,
+                ConstructPreFlightStatus::Warning,
+            );
+            ch.matched_accession = Some(format!("P{cid:05}"));
+            ch.matched_seq_id = Some(cid);
+            ch.cluster_id = Some(10);
+            ch.family_name = Some("TestFam".to_owned());
+            ch.neff = Some(42.0);
+            ch.homolog_count = 100;
+            ch.max_hydro_19 = Some(0.5);
+            ch.gravy = Some(-0.2);
+            ch.cys_count = 2;
+            ch.aliphatic_index = Some(82.0);
+            ch.net_charge_ph74 = Some(-3.0);
+            ch.primary_template = Some("1ABC_A".to_owned());
+            chains.push(ch);
             issues.push(AuditIssueDto::for_chain(
                 cid,
                 AuditIssueSeverity::Warning,
                 None,
-                AuditIssueCode::IsoelectricCrashPh74,
+                AuditIssueCode::DisulfideInCytosolic,
                 format!(
-                    "Chain #{cid} pH 7.4 crash {}",
+                    "Chain #{cid} cytosolic disulfide {}",
                     "a".repeat(message_pad_bytes)
                 ),
             ));
@@ -990,7 +876,6 @@ mod tests {
             shared_pdb_assemblies: Vec::new(),
             issues,
             checks: pvault_audit::AuditChecksSummaryDto::default(),
-            post_crop: None,
             chains,
             batch_leaderboard_meta: None,
             batch_leaderboard: None,
@@ -1520,61 +1405,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn mcp_projection_suppresses_unrequested_pross_rescue_skipped_with_count_coherence() {
-        let mut rep = make_synthetic_report(1, 0);
-        rep.checks.skipped = vec![
-            SkippedCheckDto {
-                chain_id: Some(1),
-                code: AuditSkippedCode::ProssRescueSkipped,
-                reason: "Mutagenic 3D PROSS/SERp rescue variants not requested.".to_owned(),
-            },
-            SkippedCheckDto {
-                chain_id: None,
-                code: AuditSkippedCode::ProssRescueSkipped,
-                reason:
-                    "All 2 unique chains: mutagenic 3D PROSS/SERp rescue variants not requested."
-                        .to_owned(),
-            },
-            SkippedCheckDto {
-                chain_id: Some(1),
-                code: AuditSkippedCode::Surface3dSkipped,
-                reason: "No linked .p3d 3D structure resolved.".to_owned(),
-            },
-        ];
-        rep.skipped_count = rep.checks.skipped.len();
-
-        let mut trimmed = rep.clone();
-        let _ = apply_default_mcp_inline_trim(&mut trimmed, McpAuditInlineTrimConfig::default());
-        assert_eq!(trimmed.checks.skipped.len(), 1);
-        assert_eq!(trimmed.skipped_count, 1);
-        assert_eq!(
-            trimmed.checks.skipped[0].code,
-            AuditSkippedCode::Surface3dSkipped
-        );
-
-        let handle = AuditReportHandleId::new(12).expect("handle");
-        let summary = build_executive_summary_under_budget(
-            &rep,
-            None,
-            AuditSummaryReason::RequestedSummary,
-            AuditSpillPointers {
-                report_handle: Some(handle),
-                report_path: None,
-                download_url: None,
-                report_bytes: 9_000,
-            },
-            &json!(12),
-        )
-        .expect("summary");
-        assert_eq!(summary["summary_counts"]["skipped_count"], json!(1));
-        assert!(
-            !serde_json::to_string(&summary)
-                .expect("ser")
-                .contains("PROSS_RESCUE_SKIPPED")
-        );
     }
 
     fn make_synthetic_dms_report(n_singles: usize, n_doubles: usize) -> ConstructAuditReportDto {

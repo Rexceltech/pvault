@@ -1,24 +1,31 @@
-//! Scar-Free Clade Conservation & Column Violation Scanning (`pvault_audit::chain_eval::clade_violations`).
+//! Internal-Only Evolutionary Fitness Conservation Guardrails
+//! (`pvault_audit::chain_eval::domain_cover::fitness_guards`).
 //!
-//! Extracted from `domain_cover.rs` (`INV-SEAM-TARGET-CORE-5`, `INV-SEAM-MODULAR-HYGIENE-6`) so
-//! both single-chain and multi-domain clade conservation / column-violation scanners strictly
-//! accept [`TargetCoreView`] (post-cleavage, scar-stripped biological core), making pre-cleavage
-//! affinity tag or protease scar leakage (`DDDDK`, `IEGR`, `TEV`, `HRV-3C`, `Thrombin`, `SUMO`)
-//! into `violations[]` unrepresentable by construction.
+//! Evaluates `pvault_query::reader::ConstructViolation` strictly in-memory inside Stage 2
+//! (`construct_fitness`) — NEVER serialized on wire, NEVER stored on `ChainViabilityDto`, and
+//! NEVER emitting `CONSERVED_COLUMN_VIOLATION`, `ULTRACONSERVED_VIOLATION`,
+//! `CONSERVED_CLADE_DIVERGENCE_INFO`, `CLADE_CONSERVATION_PASS`, or
+//! `CLADE_CONSERVATION_SKIPPED` — exclusively to preserve three evolutionary fitness invariants:
+//! 1. `has_high_confidence_core_deletion` (`INV-W3B-BURIED-CORE-DELETION-3`),
+//! 2. `FitnessViolationSeverityCap` (preventing apo-backbone `ProteinMPNN` ΔΔG from labeling
+//!    catalytic/ultraconserved-site knockouts as `Beneficial`), and
+//! 3. `TradeoffConservationSignal` (`INV-A3-TRADEOFF-DIAG-2`, `INV-DIAG-OFFENDING-SPAN-1`).
 
-use super::SingleChainAuditInput;
-use super::domain_cover::{
-    ClusterParentMatch, ClusterParentMatchSpec, InitiatorMet1Exemption, MultiDomainEvalState,
-    MultidomainWindowEvalInput, align_query_slice_to_explicit_parent,
-    compute_window_aligned_identity_counts, detect_synthetic_initiator_m1_vs_ref,
-    drop_leading_residue_from_map, expand_window_cols_to_construct,
+use super::intervals::{
+    ClusterParentMatch, ClusterParentMatchSpec, compute_window_aligned_identity_counts,
+    expand_window_cols_to_construct,
 };
-use super::frames::TargetCoreView;
+use super::parent_scope::{
+    InitiatorMet1Exemption, align_query_slice_to_explicit_parent,
+    detect_synthetic_initiator_m1_vs_ref, drop_leading_residue_from_map,
+};
+use super::stage2_eval::{MultiDomainEvalState, MultidomainWindowEvalInput};
+use crate::chain_eval::SingleChainAuditInput;
+use crate::chain_eval::frames::TargetCoreView;
 use crate::chain_eval::outcomes::FitnessEvalOutcome;
-use crate::dto::{ConstructColumnViolationDto, ConstructDefectKind, DomainAttributionDto};
 use crate::structural_model::DomainResidueMap;
 use pvault_core::epistasis::MutationalEffectClass;
-use pvault_core::types::{CentroidCol0, ConstructDefect, ConstructPos1, Residue};
+use pvault_core::types::{CentroidCol0, ClusterId, ConstructDefect, ConstructPos1, Residue};
 use pvault_query::reader::{
     Centroid3dCoreState, CladeConservationProfile, ConstructViolationEvalSpec,
     ViolationSeverityTier, evaluate_construct_domain_violations_with_3d_core,
@@ -27,7 +34,97 @@ use pvault_query::reader::{
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
 
-struct WindowViolationEvalArgs<'a> {
+/// Compact internal-only conservation defect kind (never serialized on wire).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InternalDefectKind {
+    Deleted = 1,
+    Substituted = 2,
+}
+
+/// Strictly internal Stage 2 conservation defect record used solely for fitness severity capping,
+/// buried-core deletion guards, and `StabilityFunctionTradeoff` offending-site attribution.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct InternalConservationDefect {
+    pub(crate) centroid_col_1based: u16,
+    pub(crate) shannon_entropy_bits: f32,
+    pub(crate) in_cofactor_contact: bool,
+    pub(crate) defect_kind: InternalDefectKind,
+    pub(crate) query_pos_1based: Option<ConstructPos1>,
+    pub(crate) severity_tier: ViolationSeverityTier,
+    pub(crate) domain_cluster_id: Option<ClusterId>,
+}
+
+/// Compact `Copy` Stage 2 summary powering `STABILITY_FUNCTION_TRADEOFF` (`INV-A3-TRADEOFF-DIAG-2`,
+/// `INV-DIAG-OFFENDING-SPAN-1`) without exposing wire `violations[]`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TradeoffConservationSignal {
+    #[default]
+    None,
+    /// At least one escalated (`UltraconservedError` or `ConservativeWarning`) conservation defect
+    /// was observed during Stage 2 fitness evaluation, carrying the highest-priority offending
+    /// 1-based construct site (`None` for unmapped deletions lacking a construct anchor).
+    EscalatedDefect {
+        top_site_1based: Option<ConstructPos1>,
+    },
+}
+
+impl TradeoffConservationSignal {
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_sorted_defects(defects: &[InternalConservationDefect]) -> Self {
+        let Some(top) = defects.iter().find(|d| {
+            matches!(
+                d.severity_tier,
+                ViolationSeverityTier::UltraconservedError
+                    | ViolationSeverityTier::ConservativeWarning
+            )
+        }) else {
+            return Self::None;
+        };
+        Self::EscalatedDefect {
+            top_site_1based: top.query_pos_1based,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_escalated_defect(self) -> bool {
+        matches!(self, Self::EscalatedDefect { .. })
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn top_site_1based(self) -> Option<ConstructPos1> {
+        match self {
+            Self::None => None,
+            Self::EscalatedDefect { top_site_1based } => top_site_1based,
+        }
+    }
+
+    /// Shifts `top_site_1based` forward by `offset0` clamped to `1..=max_len` during
+    /// `CargoToExpressedFrame::rebase_stage2_and_stage3`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn shift_by(self, offset0: usize, max_len: usize) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::EscalatedDefect { top_site_1based } => {
+                let rebased = top_site_1based.and_then(|pos| {
+                    let shifted = usize::from(pos.get()).saturating_add(offset0);
+                    (shifted <= max_len)
+                        .then(|| ConstructPos1::try_from_usize(shifted))
+                        .flatten()
+                });
+                Self::EscalatedDefect {
+                    top_site_1based: rebased,
+                }
+            }
+        }
+    }
+}
+
+struct WindowGuardEvalArgs<'a> {
     pub(super) centroid_res: &'a [Residue],
     pub(super) window_res: &'a [Residue],
     pub(super) full_chain_len: usize,
@@ -41,20 +138,16 @@ struct WindowViolationEvalArgs<'a> {
     pub(super) explicit_parent_residues: Option<&'a [Residue]>,
     pub(super) explicit_parent_m1_exemption: Option<InitiatorMet1Exemption>,
     pub(super) best_parent_member_residues: Option<&'a [Residue]>,
-    pub(super) domain_attribution: Option<&'a DomainAttributionDto>,
+    pub(super) domain_cluster_id: Option<ClusterId>,
 }
 
-/// Projects vetted holo cofactor contacts onto `0-based` centroid columns by unioning
-/// construct-frame `vetted_contacts` (mapped into domain-local space via `residue_map`) with
-/// direct-primary model-atom `vetted_primary_atom_contacts` (preserving indel fidelity on deleted
-/// direct-primary pocket residues, `INV-COF-SSOT-1`, `INV-STAGE23-DOMAIN-MAP-TOTALITY`).
 fn project_vetted_cofactor_contacts_to_centroid_cols(
     window_res: &[Residue],
     residue_map: &DomainResidueMap,
     centroid_residues: &[Residue],
     p3d_opt: Option<&PrecomputedCluster3d>,
-    vetted_contacts: super::holo_propagate::VettedCofactorContacts<'_>,
-    vetted_primary_atom_contacts: super::holo_propagate::VettedPrimaryAtomContacts<'_>,
+    vetted_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts<'_>,
+    vetted_primary_atom_contacts: crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts<'_>,
 ) -> Vec<CentroidCol0> {
     if vetted_contacts.is_empty() && vetted_primary_atom_contacts.is_empty() {
         return Vec::new();
@@ -84,8 +177,6 @@ fn project_vetted_cofactor_contacts_to_centroid_cols(
     {
         let p3d_res = p3d.active_3d_residues();
         let p3d_contacts = vetted_primary_atom_contacts.as_slice();
-        // Fast path: avoid a duplicate NW alignment when direct-primary model residues and
-        // contact indices are already identical to the projected construct window.
         if p3d_res != window_res || p3d_contacts != local_contacts.as_slice() {
             projected.extend(project_model_atom_contacts_to_centroid_cols(
                 p3d_res,
@@ -133,9 +224,9 @@ pub(crate) fn build_buried_structured_core_centroid_states(
     project_model_atom_core_states_to_centroid_cols(active_res, centroid_residues, &atom_states)
 }
 
-fn merge_window_violations(
-    acc: &mut Vec<ConstructColumnViolationDto>,
-    incoming: Vec<ConstructColumnViolationDto>,
+fn merge_window_defects(
+    acc: &mut Vec<InternalConservationDefect>,
+    incoming: Vec<InternalConservationDefect>,
 ) {
     for v in incoming {
         if let Some(qpos) = v.query_pos_1based
@@ -152,16 +243,16 @@ fn merge_window_violations(
     }
 }
 
-/// Closed 1-byte severity cap summarizing active conservation violations for fitness lockstep
+/// Closed 1-byte severity cap summarizing internal conservation defects for fitness lockstep
 /// (`size_of::<FitnessViolationSeverityCap>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FitnessViolationSeverityCap {
     #[default]
     None = 0,
-    /// Active `CONSERVED_COLUMN_VIOLATION` warning: caps `Beneficial` down to `NearlyNeutral`.
+    /// Active conserved-column defect: caps `Beneficial` down to `NearlyNeutral`.
     ConservedWarning = 1,
-    /// Blocking `ULTRACONSERVED_VIOLATION` error: promotes `effect_class` to `Destabilizing`.
+    /// Blocking ultraconserved defect: promotes `effect_class` to `Destabilizing`.
     UltraconservedError = 2,
 }
 
@@ -169,10 +260,10 @@ const _: () = assert!(core::mem::size_of::<FitnessViolationSeverityCap>() == 1);
 
 impl FitnessViolationSeverityCap {
     #[inline]
-    pub(super) fn from_violations(violations: &[ConstructColumnViolationDto]) -> Self {
+    pub(crate) fn from_defects(defects: &[InternalConservationDefect]) -> Self {
         let mut cap = Self::None;
-        for v in violations {
-            let tier_cap = match v.severity_tier {
+        for d in defects {
+            let tier_cap = match d.severity_tier {
                 ViolationSeverityTier::UltraconservedError => Self::UltraconservedError,
                 ViolationSeverityTier::ConservativeWarning => Self::ConservedWarning,
                 ViolationSeverityTier::CladeDivergenceInfo => Self::None,
@@ -183,13 +274,11 @@ impl FitnessViolationSeverityCap {
     }
 }
 
-/// Canonical deterministic priority comparator for [`ConstructColumnViolationDto`]
-/// (`severity_tier` -> finite `shannon_entropy_bits` -> cofactor-contact priority -> `query_pos`
-/// -> `centroid_col` -> `domain_attribution.cluster_id`). Shared with `diagnostics/surface_and_evolution.rs`.
+/// Canonical deterministic priority comparator for [`InternalConservationDefect`].
 #[must_use]
-pub(crate) fn cmp_violation_priority(
-    a: &ConstructColumnViolationDto,
-    b: &ConstructColumnViolationDto,
+pub(crate) fn cmp_defect_priority(
+    a: &InternalConservationDefect,
+    b: &InternalConservationDefect,
 ) -> std::cmp::Ordering {
     let a_h = if a.shannon_entropy_bits.is_finite() {
         a.shannon_entropy_bits
@@ -212,17 +301,14 @@ pub(crate) fn cmp_violation_priority(
         })
         .then_with(|| a.centroid_col_1based.cmp(&b.centroid_col_1based))
         .then_with(|| {
-            a.domain_attribution
-                .as_ref()
-                .map(|d| d.cluster_id.get())
-                .cmp(&b.domain_attribution.as_ref().map(|d| d.cluster_id.get()))
+            a.domain_cluster_id
+                .map(ClusterId::get)
+                .cmp(&b.domain_cluster_id.map(ClusterId::get))
         })
 }
 
-pub(super) fn sort_construct_violations_by_priority(
-    violations: &mut [ConstructColumnViolationDto],
-) {
-    violations.sort_by(cmp_violation_priority);
+pub(super) fn sort_defects_by_priority(defects: &mut [InternalConservationDefect]) {
+    defects.sort_by(cmp_defect_priority);
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -257,36 +343,32 @@ pub(crate) struct FitnessUnanchoredGuard {
 
 impl FitnessUnanchoredGuard {
     #[inline]
-    pub(super) fn from_violations(
+    pub(super) fn from_defects(
         has_explicit_reference_parent: bool,
         has_unanchored_impossible_site: bool,
-        violations: &[ConstructColumnViolationDto],
+        defects: &[InternalConservationDefect],
     ) -> Self {
         let anchoring = FitnessAnchoringMode::from_explicit(has_explicit_reference_parent);
         Self {
             anchoring,
             has_unanchored_impossible_site,
             has_unanchored_ultraconserved_deletion: has_high_confidence_core_deletion(
-                violations, anchoring,
+                defects, anchoring,
             ),
-            violation_cap: FitnessViolationSeverityCap::from_violations(violations),
+            violation_cap: FitnessViolationSeverityCap::from_defects(defects),
         }
     }
 }
 
 /// Anchor-scoped high-confidence internal core deletion predicate (`INV-W3B-BURIED-CORE-DELETION-3`,
-/// `INV-COF-SSOT-UNANCHORED-2`):
-/// - Under `ExplicitParent`: requires `UltraconservedError` deletion (never promotes single-col
-///   moderate `ConservativeWarning` deletions).
-/// - Under `Unanchored`: matches `ConservativeWarning` (the retired unanchored cap for high-confidence
-///   core deletions) or `UltraconservedError`.
+/// `INV-COF-SSOT-UNANCHORED-2`).
 #[inline]
 pub(crate) fn has_high_confidence_core_deletion(
-    violations: &[ConstructColumnViolationDto],
+    defects: &[InternalConservationDefect],
     anchoring: FitnessAnchoringMode,
 ) -> bool {
-    violations.iter().any(|v| {
-        v.defect_kind == ConstructDefectKind::Deleted
+    defects.iter().any(|v| {
+        v.defect_kind == InternalDefectKind::Deleted
             && match anchoring {
                 FitnessAnchoringMode::ExplicitParent => {
                     v.severity_tier == ViolationSeverityTier::UltraconservedError
@@ -300,9 +382,9 @@ pub(crate) fn has_high_confidence_core_deletion(
     })
 }
 
-pub(super) fn apply_clade_violation_cap_to_fitness_outcome(
+pub(crate) fn apply_clade_violation_cap_to_fitness_outcome(
     fitness: &mut FitnessEvalOutcome,
-    violations: &[ConstructColumnViolationDto],
+    defects: &[InternalConservationDefect],
 ) {
     let FitnessEvalOutcome::Scored {
         summary, verdict, ..
@@ -310,7 +392,7 @@ pub(super) fn apply_clade_violation_cap_to_fitness_outcome(
     else {
         return;
     };
-    match FitnessViolationSeverityCap::from_violations(violations) {
+    match FitnessViolationSeverityCap::from_defects(defects) {
         FitnessViolationSeverityCap::UltraconservedError => {
             let is_mpnn_only =
                 summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly);
@@ -350,15 +432,15 @@ fn accumulate_multidomain_window_outcome(
     has_explicit_parent_slice: bool,
     win_impossible: bool,
     win_cols_opt: Option<&[Option<CentroidCol0>]>,
-    win_viols: Vec<ConstructColumnViolationDto>,
+    win_defects: Vec<InternalConservationDefect>,
 ) {
     if has_explicit_parent_slice {
         state.parent_guard_flags.violation_cap = state
             .parent_guard_flags
             .violation_cap
-            .max(FitnessViolationSeverityCap::from_violations(&win_viols));
+            .max(FitnessViolationSeverityCap::from_defects(&win_defects));
         state.parent_guard_flags.has_ultraconserved_deletion |=
-            has_high_confidence_core_deletion(&win_viols, FitnessAnchoringMode::ExplicitParent);
+            has_high_confidence_core_deletion(&win_defects, FitnessAnchoringMode::ExplicitParent);
     }
     state.any_unanchored_impossible_site |= win_impossible;
     state.total_aligned_cols +=
@@ -367,16 +449,14 @@ fn accumulate_multidomain_window_outcome(
         compute_window_aligned_identity_counts(win_slice, centroid_residues, win_cols_opt);
     state.total_exact += w_exact;
     state.total_denom += w_denom;
-    merge_window_violations(&mut state.merged_violations, win_viols);
+    merge_window_defects(&mut state.merged_defects, win_defects);
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
-    /// Evaluates single-chain clade conservation and column violations strictly inside the
-    /// scar-stripped [`TargetCoreView`], expanding `aligned_query_cols` back to full eval-frame
-    /// length (`eval_in.chain.residues.len()`) so downstream alignment/fitness indexing stays
-    /// invariant while pre-cleavage affinity tags and protease scars (`DDDDK`, `IEGR`, `TEV`,
-    /// `HRV-3C`, `Thrombin`, `SUMO`) can never leak into `violations[]` (`INV-SEAM-TARGET-CORE-5`).
-    pub(super) fn collect_clustered_single_chain_violations(
+    /// Evaluates internal single-chain conservation guardrails strictly inside the scar-stripped
+    /// [`TargetCoreView`], returning internal defects (for fitness capping & tradeoff signaling),
+    /// full-frame `aligned_query_cols`, and `has_unanchored_impossible_site`.
+    pub(super) fn collect_clustered_single_chain_fitness_guards(
         input: &SingleChainAuditInput<'_>,
         target_core: TargetCoreView<'_>,
         centroid_residues: &[Residue],
@@ -385,7 +465,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         is_exact_vault_member: bool,
         explicit_cluster_selector: bool,
     ) -> (
-        Vec<ConstructColumnViolationDto>,
+        Vec<InternalConservationDefect>,
         Option<Vec<Option<CentroidCol0>>>,
         bool,
     ) {
@@ -420,8 +500,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             spine.vetted_cofactor_contacts.as_ref(),
             spine.vetted_primary_atom_contacts.as_ref(),
         );
-        let (mut violations, core_cols_opt, has_unanchored_impossible_site) =
-            Self::collect_window_column_violations(&WindowViolationEvalArgs {
+        let (mut defects, core_cols_opt, has_unanchored_impossible_site) =
+            Self::collect_window_fitness_guards(&WindowGuardEvalArgs {
                 centroid_res: centroid_residues,
                 window_res: core_res,
                 full_chain_len: chain.residues.len(),
@@ -435,22 +515,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 explicit_parent_residues: explicit_parent_slice,
                 explicit_parent_m1_exemption,
                 best_parent_member_residues,
-                domain_attribution: None,
+                domain_cluster_id: None,
             });
-        sort_construct_violations_by_priority(&mut violations);
+        sort_defects_by_priority(&mut defects);
         let aligned_query_cols =
             expand_window_cols_to_construct(core_cols_opt, &core_map, chain.residues.len());
-        (
-            violations,
-            aligned_query_cols,
-            has_unanchored_impossible_site,
-        )
+        (defects, aligned_query_cols, has_unanchored_impossible_site)
     }
 
     /// Evaluates a multi-domain cover window strictly within the `TargetCoreView`-clamped
     /// `args.residue_map` (`INV-SEAM-TARGET-CORE-5`), returning aligned columns indexed in
-    /// `args.residue_map`'s local coordinate frame (`len == args.residue_map.domain_len()`).
-    pub(super) fn collect_multidomain_window_violations(
+    /// `args.residue_map`'s local coordinate frame.
+    pub(super) fn collect_multidomain_window_fitness_guards(
         self,
         state: &mut MultiDomainEvalState,
         target_core: TargetCoreView<'_>,
@@ -462,7 +538,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .segments()
                 .iter()
                 .all(|seg| seg.construct_start0 >= core_s0 && seg.construct_end0() <= core_e0),
-            "INV-SEAM-TARGET-CORE-5: multidomain violation map must be clamped inside TargetCoreView"
+            "INV-SEAM-TARGET-CORE-5: multidomain fitness-guard map must be clamped inside TargetCoreView"
         );
         let win_residues = args.residue_map.extract_residues(&args.chain.residues);
         let win_slice: &[Residue] = &win_residues;
@@ -509,11 +585,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             if args.is_primary {
                 args.vetted_primary_atom_contacts
             } else {
-                super::holo_propagate::VettedPrimaryAtomContacts::empty()
+                crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts::empty()
             },
         );
-        let (win_viols, win_cols_opt, win_impossible) =
-            Self::collect_window_column_violations(&WindowViolationEvalArgs {
+        let (win_defects, win_cols_opt, win_impossible) =
+            Self::collect_window_fitness_guards(&WindowGuardEvalArgs {
                 centroid_res: &args.hoisted.centroid_residues,
                 window_res: win_slice,
                 full_chain_len: args.chain.residues.len(),
@@ -527,7 +603,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 explicit_parent_residues: explicit_parent_aln.map(|(s, _)| s),
                 explicit_parent_m1_exemption: explicit_parent_aln.map(|(_, ex)| ex),
                 best_parent_member_residues,
-                domain_attribution: args.domain_attribution.as_ref(),
+                domain_cluster_id: (!args.is_primary).then_some(args.cluster_id),
             });
         if let Some(ref cols) = win_cols_opt {
             debug_assert_eq!(cols.len(), args.residue_map.domain_len());
@@ -539,21 +615,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             explicit_parent_aln.is_some(),
             win_impossible,
             win_cols_opt.as_deref(),
-            win_viols,
+            win_defects,
         );
         win_cols_opt
     }
 
-    fn collect_window_column_violations(
-        args: &WindowViolationEvalArgs<'_>,
+    fn collect_window_fitness_guards(
+        args: &WindowGuardEvalArgs<'_>,
     ) -> (
-        Vec<ConstructColumnViolationDto>,
+        Vec<InternalConservationDefect>,
         Option<Vec<Option<CentroidCol0>>>,
         bool,
     ) {
-        // Strict reference-anchor precedence (`INV-AUDIT-SYNTHETIC-M1-EXEMPT-4`): when an
-        // explicit `--parent` aligned, exemption is determined exclusively against full
-        // `parent.residues`; otherwise against `best_parent_member_residues.unwrap_or(centroid)`.
         let m1_exempt = args.explicit_parent_m1_exemption.unwrap_or_else(|| {
             detect_synthetic_initiator_m1_vs_ref(
                 args.window_res,
@@ -592,50 +665,41 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return (Vec::new(), None, false);
         };
         let has_unanchored_impossible_site = eval.has_unanchored_impossible_site;
-        // Derive `boundary_anchor` strictly from the UNSHIFTED `args.residue_map` so exempting
-        // leading `Met1` never distorts single-chain `boundary_anchor` from `None` to `Some(2)`.
         let boundary_anchor = args
             .residue_map
             .local_to_construct1(0)
             .filter(|&p| p.get() > 1);
         let first_aligned_c = eval.envelope.anchored_centroid_span.map(|(fc, _)| fc);
-        let dtos = eval
+        let defects = eval
             .violations
             .into_iter()
             .filter(|v| {
-                // Preserve `viewport.rs`'s `query.first() == Some(&Residue::M)` N-terminal deletion
-                // guard when `window_res[1..]` shifts `eval_query.first()` off `Met` on `first_c < 25`.
                 !(m1_exempt.is_exempt()
                     && matches!(v.defect, ConstructDefect::Deleted { .. })
                     && first_aligned_c.is_some_and(|fc| v.centroid_col.as_usize() < fc))
             })
             .take(16)
             .map(|v| {
-                let (defect_kind, query_pos_1based, actual_residue) = match v.defect {
+                let (defect_kind, query_pos_1based) = match v.defect {
                     ConstructDefect::Deleted { junction_query_pos } => (
-                        ConstructDefectKind::Deleted,
+                        InternalDefectKind::Deleted,
                         junction_query_pos
                             .and_then(|qp| active_map.local_to_construct1(qp.as_usize()))
                             .or(boundary_anchor),
-                        None,
                     ),
-                    ConstructDefect::Substituted { query_pos, actual } => (
-                        ConstructDefectKind::Substituted,
+                    ConstructDefect::Substituted { query_pos, .. } => (
+                        InternalDefectKind::Substituted,
                         active_map.local_to_construct1(query_pos.as_usize()),
-                        Some(actual),
                     ),
                 };
-                ConstructColumnViolationDto {
-                    centroid_col_1based: v.centroid_col.to_1based(),
-                    conserved_residue: v.conserved_residue,
+                InternalConservationDefect {
+                    centroid_col_1based: v.centroid_col.to_1based().get(),
                     shannon_entropy_bits: v.shannon_entropy_bits,
-                    clade_occupancy: v.clade_occupancy,
                     in_cofactor_contact: args.contact_positions.contains(&v.centroid_col),
                     defect_kind,
                     query_pos_1based,
-                    actual_residue,
                     severity_tier: v.severity_tier,
-                    domain_attribution: args.domain_attribution.cloned(),
+                    domain_cluster_id: args.domain_cluster_id,
                 }
             })
             .collect();
@@ -648,7 +712,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             eval.query_to_centroid_col
         };
         (
-            dtos,
+            defects,
             Some(aligned_query_cols),
             has_unanchored_impossible_site,
         )

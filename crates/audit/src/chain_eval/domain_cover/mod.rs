@@ -1,6 +1,7 @@
 //! Non-Overlapping Multi-Domain Cover Selection, Window Clamping, and Clade/Epistasis Evaluation
 //! (`pvault_audit::chain_eval::domain_cover`).
 
+pub(crate) mod fitness_guards;
 mod intervals;
 mod parent_scope;
 mod stage2_eval;
@@ -29,34 +30,27 @@ pub(crate) use self::intervals::{
     find_uncovered_domain_segments, is_flank_idr_or_sp_tm_overhang,
     select_non_overlapping_domain_cover,
 };
-pub(super) use self::intervals::{
-    ClusterParentMatch, ClusterParentMatchSpec, compute_window_aligned_identity_counts,
-    expand_window_cols_to_construct,
-};
 
+pub(crate) use self::parent_scope::InitiatorMet1Exemption;
 #[cfg(test)]
 pub(crate) use self::parent_scope::{
     DomainScopedFitnessGuards, FitnessScopeCandidate, compute_mature_scored_span_and_count,
-    partition_parent_mutations_by_scored_span, resolve_fitness_scope,
+    detect_synthetic_initiator_m1_vs_ref, partition_parent_mutations_by_scored_span,
+    resolve_fitness_scope,
 };
-pub(crate) use self::parent_scope::{InitiatorMet1Exemption, detect_synthetic_initiator_m1_vs_ref};
 pub(super) use self::parent_scope::{
-    ParentDomainScopeInput, align_query_slice_to_explicit_parent,
-    align_query_slice_to_explicit_parent_with_proj, aligned_coverage_pct,
-    apply_parent_domain_scope_to_summary, drop_leading_residue_from_map,
-    resolve_explicit_parent_fitness_scope,
+    ParentDomainScopeInput, align_query_slice_to_explicit_parent_with_proj, aligned_coverage_pct,
+    apply_parent_domain_scope_to_summary, resolve_explicit_parent_fitness_scope,
 };
 
 pub(crate) use self::stage2_eval::CachedDomainEvoEntry;
 #[cfg(test)]
 pub(crate) use self::stage2_eval::MultiDomainFitnessAccumulator;
+pub(super) use self::stage2_eval::is_exact_wt_zero_point;
 #[cfg(test)]
 pub(crate) use self::stage2_eval::{
     CachedDomainTableEntry, DomainTableCacheRequest, MultiDomainFitnessInput,
     SegmentPass2PolicyCtx, build_multidomain_fitness_outcome, initial_potts_solve_policy,
     initial_primary_pool_pass2_policy, pre_reduce_multidomain_cluster_plans,
     resolve_segment_pool_pass2_policy,
-};
-pub(super) use self::stage2_eval::{
-    MultiDomainEvalState, MultidomainWindowEvalInput, is_exact_wt_zero_point,
 };

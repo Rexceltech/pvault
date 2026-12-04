@@ -16,20 +16,15 @@
 //!    12-chain `MULTIMER_COMPARTMENT_CONFLICT` (`Error`).
 
 use super::common::{
-    ExperimentalP3dChainSpec, GlobularLobeLayout, TestBackboneGeometry, TestP3dChainSpec,
-    TestP3dChainSpecExt, build_deep_stockholm_cluster,
-    build_dense_globular_lobe as build_globular_lobe, make_experimental_chain_from_atoms,
+    ExperimentalP3dChainSpec, build_deep_stockholm_cluster,
+    check_report_invariants as check_report_coherence, make_experimental_chain_from_atoms,
     parse_res, shift_atoms, synthesize_globular_backbone, write_p3d_vault, write_stockholm_pvault,
 };
-use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_audit::{
     CofactorProvenance, ConstructAuditQuery, ConstructNoveltyStatus, VaultAuditExt,
-    check_report_coherence,
 };
-use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ConstructPreFlightStatus, TopologySpanKind,
-};
-use pvault_core::types::{CanonicalSpan0, ClusterId, CofactorCode, ConstructSpan1, TopologyMode};
+use pvault_core::biophysics::{ConstructCompartmentIntent, ConstructPreFlightStatus};
+use pvault_core::types::{CanonicalSpan0, ClusterId, CofactorCode, TopologyMode};
 use pvault_query::reader::{ClusterSelector, VaultReader};
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
@@ -61,9 +56,6 @@ const UBQ_MONOMER_76: &str =
 
 /// Clean von Heijne 20-aa eukaryotic signal peptide (Ala-X-Ala cleavage after pos 20).
 const SIGNAL_PEPTIDE_20: &str = "MKWVTFISLLFLFSSAYSAQ";
-
-/// Clean 22-aa Hessa hydrophobic transmembrane alpha-helix (`DeltaG_app << 0`).
-const HESSA_TM_22: &str = "IIVLLVLLVLLVLLVLLVLLII";
 
 /// Compact 110-aa Fab light chain & 115-aa Fab heavy chain for neutral-header heteromer tests.
 const FAB_L_110: &str = concat!(
@@ -102,31 +94,6 @@ fn make_experimental_chain(
     })
 }
 
-fn make_afdb_core_tail_chain(
-    acc: &str,
-    seq: &str,
-    core_start_1based: usize,
-    core_end_1based: usize,
-) -> P3dChainInput {
-    let residues = parse_res(seq);
-    let s0 = core_start_1based.saturating_sub(1);
-    let e0 = core_end_1based.min(residues.len());
-    let q = (0..residues.len())
-        .map(|i| if i >= s0 && i < e0 { 90u8 } else { 32u8 })
-        .collect();
-    TestP3dChainSpec::afdb(acc, seq)
-        .secondary(acc)
-        .description(&format!("AFDB {acc}"))
-        .geometry(TestBackboneGeometry::CoreWithExtendedTails {
-            core_start0: s0,
-            core_end0_excl: e0,
-        })
-        .quality(80)
-        .worst_quality(32)
-        .quality_vec(q)
-        .build()
-}
-
 fn build_synthetic_service(
     dir: &Path,
     sto: &str,
@@ -143,7 +110,13 @@ fn build_synthetic_service(
 #[test]
 fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let sto = build_deep_stockholm_cluster("GFP_FAM", "P42212", CANONICAL_GFP, &[56, 64, 65, 66]);
+    let sto = pvault_test_utils::StockholmClusterSpec::deep_polymorphic(
+        "GFP_FAM",
+        "P42212",
+        CANONICAL_GFP,
+        &[56, 64, 65, 66],
+    )
+    .build();
     let p3d = vec![make_experimental_chain(
         "1GFL_A",
         Some("P42212"),
@@ -210,11 +183,11 @@ fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
     let sab_rep = svc.audit_construct(&sab_q).expect("sabotage audit");
     assert_ne!(sab_rep.status, ConstructPreFlightStatus::NoIssuesFound);
     assert!(
-        sab_rep.issues.iter().any(|d| {
-            d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"
-                || d.code.as_str() == "ULTRACONSERVED_VIOLATION"
-        }),
-        "Sabotaged core mutant must emit fitness/conservation violation: {:?}",
+        sab_rep
+            .issues
+            .iter()
+            .any(|d| d.code.as_str() == "EVOLUTIONARY_FITNESS_DESTABILIZING"),
+        "Sabotaged core mutant must emit EVOLUTIONARY_FITNESS_DESTABILIZING: {:?}",
         sab_rep
             .issues
             .iter()
@@ -223,182 +196,8 @@ fn wave5_crosslane_4tag_normalization_and_parent_anchored_sabotage() {
     );
 }
 
-fn build_dense_globular_lobe(n: usize, origin: [f32; 3]) -> Vec<BackboneResidueAtoms> {
-    build_globular_lobe(n, origin, GlobularLobeLayout::FoldedGreekKey5x5)
-}
-
 #[test]
-fn wave5_crosslane_domak_bisection_vs_intact_globular_domain() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let lobe_seq = &CANONICAL_GFP[..140];
-    let sto = build_deep_stockholm_cluster("LOBE_DOM", "P42212", lobe_seq, &[]);
-    let residues = parse_res(lobe_seq);
-    let atoms = build_dense_globular_lobe(residues.len(), [0.0, 0.0, 0.0]);
-    let p3d = vec![
-        TestP3dChainSpec::afdb("P42212", lobe_seq)
-            .secondary("P42212")
-            .description("Dense globular 140-aa lobe")
-            .geometry(TestBackboneGeometry::CustomAtoms(atoms))
-            .quality(92)
-            .build(),
-    ];
-    let svc = build_synthetic_service(dir.path(), &sto, p3d);
-
-    let full_fasta = format!(">query\n{lobe_seq}\n");
-    let full_rep = svc
-        .audit_construct(&ConstructAuditQuery::new(&full_fasta))
-        .expect("full audit");
-    assert!(
-        !full_rep
-            .issues
-            .iter()
-            .any(|d| d.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN"),
-        "Intact globular domain must not emit TRUNCATED_GLOBULAR_DOMAIN"
-    );
-
-    let half_seq = &lobe_seq[..70];
-    let half_fasta = format!(">query\n{half_seq}\n");
-    let half_rep = svc
-        .audit_construct(&ConstructAuditQuery::new(&half_fasta))
-        .expect("bisected audit");
-    assert_ne!(
-        half_rep.status,
-        ConstructPreFlightStatus::NoIssuesFound,
-        "half_rep issues: {:?}, surface: {:?}",
-        half_rep
-            .issues
-            .iter()
-            .map(|d| d.code.as_str())
-            .collect::<Vec<_>>(),
-        half_rep.chains[0]
-            .surface_audit
-            .as_ref()
-            .map(|s| (&s.template_accession, s.template_coverage_pct))
-    );
-    assert!(
-        half_rep
-            .issues
-            .iter()
-            .any(|d| d.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN"),
-        "50%-bisected globular domain must emit TRUNCATED_GLOBULAR_DOMAIN: {:?}",
-        half_rep
-            .issues
-            .iter()
-            .map(|d| d.code.as_str())
-            .collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn wave5_crosslane_intent_safe_crop_and_rescue_composition() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let sp_only_seq = format!("{SIGNAL_PEPTIDE_20}{}", &CANONICAL_GFP[..110]);
-    let disordered_tail = "GSGSGGSGGSGSGGSGGSGSGGSGGSGSGGSGGSGSGGSGGSGSGGSGGSGSGGSGGSG";
-    let type1_seq = format!(
-        "{SIGNAL_PEPTIDE_20}{}{HESSA_TM_22}{disordered_tail}",
-        &CANONICAL_GFP[..120]
-    );
-    let sto = format!(
-        "{}{}",
-        build_deep_stockholm_cluster("SP_ONLY", "Q90001", &sp_only_seq, &[]),
-        build_deep_stockholm_cluster("TYPE1_REC", "Q90002", &type1_seq, &[]),
-    );
-    let p3d = vec![
-        make_afdb_core_tail_chain("Q90001", &sp_only_seq, 21, sp_only_seq.len()),
-        make_afdb_core_tail_chain("Q90002", &type1_seq, 21, 140),
-    ];
-    let svc = build_synthetic_service(dir.path(), &sto, p3d);
-
-    // 1. SP-only secreted protein must NOT emit spurious SP-only soluble core crop.
-    let sp_fasta = format!(">query\n{sp_only_seq}\n");
-    let mut sp_q = ConstructAuditQuery::new(&sp_fasta);
-    sp_q.intent = ConstructCompartmentIntent::Secreted;
-    let sp_rep = svc.audit_construct(&sp_q).expect("sp-only secreted audit");
-    assert!(
-        !sp_rep.chains[0]
-            .soluble_core_crop
-            .as_ref()
-            .expect("crop")
-            .crop_applied,
-        "Secreted SP-only construct must NOT trigger soluble core crop"
-    );
-
-    // 2. Type-I SP+TM+disordered-tail under Secreted intent crops TM/tail while keeping native SP
-    //    in cloneable wt_cropped_core and composing rescue variants strictly within the crop span.
-    let t1_fasta = format!(">query\n{type1_seq}\n");
-    let mut t1_q = ConstructAuditQuery::new(&t1_fasta);
-    t1_q.intent = ConstructCompartmentIntent::Secreted;
-    t1_q.include_rescue = true;
-    t1_q.detail = pvault_audit::AuditDetailLevel::Full;
-    let t1_rep = svc.audit_construct(&t1_q).expect("type1 secreted audit");
-    let ch = &t1_rep.chains[0];
-    assert!(
-        ch.soluble_core_crop.as_ref().expect("crop").crop_applied,
-        "Type-I receptor should crop TM/tail"
-    );
-    let wt_crop = ch
-        .recommended_variants
-        .iter()
-        .find(|v| v.variant_id == "wt_cropped_core")
-        .expect("wt_cropped_core variant emitted");
-    assert_eq!(
-        wt_crop.crop_span.start_1based(),
-        1,
-        "Secreted Type-I crop variant must retain native N-terminal SP starting at pos 1"
-    );
-    assert!(
-        wt_crop
-            .sequence
-            .as_deref()
-            .is_some_and(|s| s.starts_with(SIGNAL_PEPTIDE_20)),
-        "Secreted Type-I crop variant sequence must start with native signal peptide"
-    );
-    for v in &ch.recommended_variants {
-        assert_eq!(
-            v.crop_span, wt_crop.crop_span,
-            "All rescue variants ({}) must compose onto the recommended crop span",
-            v.variant_id
-        );
-    }
-
-    // 3. Membrane intent on Type-I receptor preserves TM helix cleanly without excising it.
-    let mut mem_q = ConstructAuditQuery::new(&t1_fasta);
-    mem_q.intent = ConstructCompartmentIntent::Membrane;
-    let mem_rep = svc.audit_construct(&mem_q).expect("type1 membrane audit");
-    let mem_ch = &mem_rep.chains[0];
-    if mem_ch
-        .soluble_core_crop
-        .as_ref()
-        .expect("crop")
-        .crop_applied
-    {
-        let rec = mem_ch
-            .soluble_core_crop
-            .as_ref()
-            .expect("crop")
-            .recommended_span
-            .expect("recommended span when crop_applied");
-        for tm in mem_ch
-            .soluble_core_crop
-            .as_ref()
-            .expect("crop")
-            .topology_spans
-            .iter()
-            .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-        {
-            assert!(
-                tm.span.start_1based() >= rec.start_1based()
-                    && tm.span.end_1based() <= rec.end_1based(),
-                "Membrane crop {:?} must preserve TM helix {:?}",
-                rec,
-                tm.span
-            );
-        }
-    }
-}
-
-#[test]
-fn wave5_crosslane_seg_homopolymers_polyq_and_polyala_guard() {
+fn wave5_crosslane_seg_homopolymers_and_polyala_guard() {
     let dir = tempfile::tempdir().expect("tempdir");
     let poly_ala = "A".repeat(80);
     let sto = build_deep_stockholm_cluster("NORMAL_FAM", "P42212", CANONICAL_GFP, &[]);
@@ -412,46 +211,19 @@ fn wave5_crosslane_seg_homopolymers_polyq_and_polyala_guard() {
     )];
     let svc = build_synthetic_service(dir.path(), &sto, p3d);
 
-    // 1. Q*50 & His6-TEV-Q*50 emit POLY_GLN_AMYLOID_RISK (expressed-frame rebased) + Protein-Sol abstention.
+    // 1. Q*50 emits LOW_COMPLEXITY_HOMOPOLYMER.
     let q50 = "Q".repeat(50);
     let q50_rep = svc
         .audit_construct(&ConstructAuditQuery::new(&format!(">query\n{q50}\n")))
         .expect("Q50 audit");
-    assert!(q50_rep.chains[0].protein_sol_score.is_none());
-    assert!(
-        q50_rep
-            .checks
-            .skipped
-            .iter()
-            .any(|d| d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED")
-    );
     assert!(
         q50_rep
             .issues
             .iter()
-            .any(|d| d.code.as_str() == "POLY_GLN_AMYLOID_RISK")
+            .any(|d| d.code.as_str() == "LOW_COMPLEXITY_HOMOPOLYMER")
     );
 
-    let tagged_q50 = format!("{HIS6_TEV_PREFIX}{q50}");
-    let tq50_rep = svc
-        .audit_construct(&ConstructAuditQuery::new(&format!(
-            ">query\n{tagged_q50}\n"
-        )))
-        .expect("tagged Q50 audit");
-    let poly_q_diag = tq50_rep
-        .issues
-        .iter()
-        .find(|d| d.code.as_str() == "POLY_GLN_AMYLOID_RISK")
-        .expect("tagged Q50 POLY_GLN_AMYLOID_RISK");
-    let expected_start = u16::try_from(HIS6_TEV_PREFIX.len() + 1).expect("u16");
-    let expected_end = u16::try_from(HIS6_TEV_PREFIX.len() + 50).expect("u16");
-    assert_eq!(
-        poly_q_diag.span,
-        ConstructSpan1::from_raw_1based(expected_start, expected_end),
-        "POLY_GLN_AMYLOID_RISK span must be rebased to expressed coordinates"
-    );
-
-    // 2. A*80, G*60, C*80, His6-TEV-C*80 abstain on Protein-Sol, emit 0 Motif1d cofactors,
+    // 2. A*80, G*60, C*80, His6-TEV-C*80 emit 0 Motif1d cofactors,
     //    and A*80 rejects the cryo-EM poly-ALA .p3d template.
     for (name, seq) in [
         ("A80", poly_ala),
@@ -465,17 +237,6 @@ fn wave5_crosslane_seg_homopolymers_polyq_and_polyala_guard() {
         let rep = svc
             .audit_construct(&ConstructAuditQuery::new(&format!(">query\n{seq}\n")))
             .expect("homopolymer audit");
-        assert!(
-            rep.chains[0].protein_sol_score.is_none(),
-            "{name}: Protein-Sol must abstain"
-        );
-        assert!(
-            rep.checks
-                .skipped
-                .iter()
-                .any(|d| d.code.as_str() == "CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"),
-            "{name}: must emit CYTOSOLIC_EXPRESSION_SOLUBILITY_SKIPPED"
-        );
         assert!(
             rep.cofactors
                 .iter()
@@ -826,29 +587,13 @@ fn wave2_real_protein_p0_2_hba_p1_3_insulin_and_p2_1_repeats() {
             }),
             "{lbl} must warn LOW_COMPLEXITY_HOMOPOLYMER"
         );
-        assert!(rep.chains[0].protein_sol_score.is_none());
     }
 }
 
 #[test]
-fn wave2_real_protein_p1_5_gfp_nchop20_and_composite_furin() {
+fn wave2_real_protein_composite_furin() {
     let dir = tempfile::tempdir().expect("tempdir");
     let svc = build_wave2_canary_service(dir.path());
-
-    // P1-5: M + GFP[20:] chops packed N-terminal secondary structure -> Warning TERMINAL_BOUNDARY_CAP
-    let gfp_n20 = format!(">gfp_n20\nM{}", &CANONICAL_GFP[20..]);
-    let gfp_rep = svc
-        .audit_construct(&ConstructAuditQuery::new(&gfp_n20))
-        .unwrap();
-    assert!(check_report_coherence(&gfp_rep).is_empty());
-    assert!(
-        gfp_rep.issues.iter().any(|i| {
-            i.code.as_str() == "TERMINAL_BOUNDARY_CAP"
-                && i.severity == pvault_audit::AuditIssueSeverity::Warning
-        }),
-        "GFP N-chop 20 must emit Warning TERMINAL_BOUNDARY_CAP: {:?}",
-        gfp_rep.issues
-    );
 
     // AUDIT-KI-04 Part 1: T4L-KRRKRR-UBQ warns under Secreted, abstains under Cytosolic & KRRKRP
     let furin_sec_fasta = format!(">chim\n{T4L_WT_164}KRRKRR{UBQ_MONOMER_76}");
@@ -857,12 +602,27 @@ fn wave2_real_protein_p1_5_gfp_nchop20_and_composite_furin() {
     let furin_sec = svc.audit_construct(&furin_sec_q).unwrap();
     assert!(check_report_coherence(&furin_sec).is_empty());
     assert!(
-        furin_sec.issues.iter().any(|i| {
-            i.code.as_str() == "INTER_DOMAIN_LINKER_LIABILITY"
-                && i.severity == pvault_audit::AuditIssueSeverity::Warning
-        }),
-        "T4L-KRRKRR-UBQ (Secreted) must emit Warning INTER_DOMAIN_LINKER_LIABILITY: {:?}",
+        furin_sec
+            .issues
+            .iter()
+            .any(|i| i.code.as_str() == "MULTIDOMAIN_COMPOSITE_3D_PROJECTION"),
+        "T4L-KRRKRR-UBQ must project composite 3D domains: {:?}",
         furin_sec.issues
+    );
+    assert!(
+        !furin_sec
+            .issues
+            .iter()
+            .any(|i| i.code.as_str() == "INTER_DOMAIN_LINKER_LIABILITY"),
+        "Retired prescriptive INTER_DOMAIN_LINKER_LIABILITY must not emit"
+    );
+    assert!(
+        furin_sec.chains[0]
+            .unmodeled_3d_spans
+            .iter()
+            .any(|sp| sp.start_1based() == 165 && sp.end_1based() == 170),
+        "Composite 3D projection must report factual unmodeled linker span 165..=170: {:?}",
+        furin_sec.chains[0].unmodeled_3d_spans
     );
     let furin_cyt = svc
         .audit_construct(&ConstructAuditQuery::new(&format!(

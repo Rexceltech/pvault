@@ -24,7 +24,7 @@ use pvault_3d::mpnn::{
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_3d::state3di::{CA_BLOCK_LEN, CaBlockAabb};
-use pvault_3d::{PerResidue3dQuality, ResidueEvolutionaryPrior, SURFACE_LIABILITY_HSE_UP_MAX};
+use pvault_3d::{PerResidue3dQuality, SURFACE_LIABILITY_HSE_UP_MAX};
 use pvault_core::epistasis::{
     CompartmentRedoxRegime, ConstructFitnessSummary, EpistasisSiteSafetyContext, FitnessSource,
     HoistedClusterEpistasisTable, Indel3dAtomSite, Indel3dContext, IndelSsClass, Mpnn3dOnlyOptions,
@@ -717,12 +717,13 @@ enum MpnnCacheSlot {
 }
 
 impl MpnnCacheSlot {
+    #[cfg(test)]
     #[inline]
     const fn from_model_kind(kind: MpnnModelKind) -> Self {
         match kind {
+            MpnnModelKind::ProteinMpnn | MpnnModelKind::ThermoDdgHead => Self::Protein020,
             MpnnModelKind::SolubleMpnn => Self::Soluble,
             MpnnModelKind::MembraneMpnn => Self::Membrane,
-            MpnnModelKind::ProteinMpnn | MpnnModelKind::ThermoDdgHead => Self::Protein020,
         }
     }
 
@@ -1113,6 +1114,27 @@ impl ChainMpnnCache {
         }
     }
 
+    #[cfg(test)]
+    fn get_or_eval_tied_ddg(
+        &mut self,
+        weights: &MappedMpnnWeights,
+        p3d: &PrecomputedCluster3d,
+        conditioning_residues: &[Residue],
+    ) -> Option<Arc<MpnnTiedDdgOutput>> {
+        let slot = MpnnCacheSlot::from_model_kind(weights.model_kind());
+        let key = PreparedSliceKey::prepare(EvalBackboneSlice::single_chain(
+            p3d,
+            conditioning_residues,
+            None,
+        ))?;
+        self.get_or_eval_tied_ddg_in_slot(&SlotDdgQuery {
+            slot,
+            weights,
+            key: &key,
+            prepared: None,
+        })
+    }
+
     fn get_or_eval_tied_ddg_in_slot(
         &mut self,
         query: &SlotDdgQuery<'_>,
@@ -1182,29 +1204,6 @@ impl ChainMpnnCache {
     /// Evaluates or fetches cached Dutton (2024) `score_single_mutants_tied_ddg` conditioned on
     /// `conditioning_residues` (`len == p3d.atoms0.len()`) over `p3d` using `weights`.
     ///
-    /// Fails closed to `None` when `p3d.atoms0` is empty, exceeds `MAX_MPNN_RESIDUES`, has
-    /// non-finite `(n, ca, c, o)` coordinates, has an out-of-bounds `PolymerGapRun`, has
-    /// mismatched `conditioning_residues.len()`, or inference returns an error.
-    fn get_or_eval_tied_ddg(
-        &mut self,
-        weights: &MappedMpnnWeights,
-        p3d: &PrecomputedCluster3d,
-        conditioning_residues: &[Residue],
-    ) -> Option<Arc<MpnnTiedDdgOutput>> {
-        let slot = MpnnCacheSlot::from_model_kind(weights.model_kind());
-        let key = PreparedSliceKey::prepare(EvalBackboneSlice::single_chain(
-            p3d,
-            conditioning_residues,
-            None,
-        ))?;
-        self.get_or_eval_tied_ddg_in_slot(&SlotDdgQuery {
-            slot,
-            weights,
-            key: &key,
-            prepared: None,
-        })
-    }
-
     fn eval_protein_mpnn_aqueous(
         &mut self,
         set: &MpnnModelSet,
@@ -1425,18 +1424,6 @@ impl ChainMpnnCache {
             EvalBackboneSlice::single_chain(p3d, conditioning_residues, atom_membrane_labels);
         self.eval_protein_mpnn_on_slice(set, slice, MpnnComplexConditioningMode::MonomericFallback)
     }
-
-    /// Convenience wrapper running `SolubleMPNN` (falling back to `ProteinMPNN`) for `PROSS` rescue.
-    pub(crate) fn eval_rescue_mpnn(
-        &mut self,
-        models: Option<&MpnnModelSet>,
-        p3d: &PrecomputedCluster3d,
-        conditioning_residues: &[Residue],
-    ) -> Option<(Arc<MpnnTiedDdgOutput>, MpnnModelKind)> {
-        let (weights, kind) = models?.rescue_weights()?;
-        let out = self.get_or_eval_tied_ddg(weights, p3d, conditioning_residues)?;
-        Some((out, kind))
-    }
 }
 
 /// Primary-chain 3D + MPNN cache handoff from `evaluate_all_audit_chains` into
@@ -1473,27 +1460,6 @@ fn overlay_reference_onto_p3d_template(
         }
     }
     Some((overlaid, ref_to_atom))
-}
-
-/// Overlays construct wild-type residues from `priors` onto `p3d.active_3d_residues()` for
-/// `PROSS` conditioning (`Q_overlaid`) without repeating sequence alignment.
-#[must_use]
-pub(crate) fn overlay_priors_onto_p3d_template(
-    p3d: &PrecomputedCluster3d,
-    priors: &[ResidueEvolutionaryPrior],
-) -> Option<Vec<Residue>> {
-    let n_atoms = p3d.atoms0.len();
-    let active_3d = p3d.active_3d_residues();
-    if n_atoms == 0 || active_3d.len() != n_atoms {
-        return None;
-    }
-    let mut overlaid = active_3d.to_vec();
-    for (idx, prior) in priors.iter().enumerate().take(n_atoms) {
-        if prior.construct_pos.is_some() {
-            overlaid[idx] = prior.wt_residue;
-        }
-    }
-    Some(overlaid)
 }
 
 /// Builds a `0..ref_residues.len()` -> `Option<centroid_col0>` mapping against `table.centroid_residues`.

@@ -3,21 +3,21 @@
 
 use crate::diagnostics::{AuditIssueCode, AuditPassCode, AuditSkippedCode};
 use pvault_core::biophysics::{
-    CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
-    ConstructPreFlightStatus, EffectiveExpressionHost, ExpressionHost, InterDomainLinkerAuditDto,
-    IsoelectricBufferAuditDto, SolubleCoreCropDto, TerminalBoundaryCapAuditDto,
+    BlockedProteaseSiteDto, CleavageMatureProfileDto, CleavageMechanism,
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructPreFlightStatus,
+    DetectedTerminalTagDto, EffectiveExpressionHost, ExpressionHost, ExpressionLeaderKind,
+    IsoelectricBufferAuditDto,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    CentroidCol1, ClusterId, CofactorClass, ConstructPos1, ConstructSpan1, P3dChainId, Residue,
-    SeqId, StructureSource,
+    ClusterId, CofactorClass, ConstructPos1, ConstructSpan1, P3dChainId, Residue, SeqId,
+    StructureSource,
 };
 use pvault_query::colabfold::ParalogPairingStrategy;
 use pvault_query::reader::{
     BatchLeaderboardMeta, ClusterSelector, ColumnEpistasisReport, ConstructBatchRankEntry,
-    ConstructFitnessSummary, EpistasisGatingMode, ViolationSeverityTier, WindowedDmsReport,
+    ConstructFitnessSummary, EpistasisGatingMode, WindowedDmsReport,
 };
-use pvault_query::service::ConstructRescueReportDto;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
@@ -141,12 +141,12 @@ macro_rules! impl_str_backed_enum_traits {
 pub enum AuditDetailLevel {
     /// Executive overview omitting heavy per-chain sub-audits, raw sequences, and titration curves.
     Summary = 1,
-    /// Full normalized actionable audit omitting raw variant/ortholog sequences, curves (unless
-    /// requested), and clean-default sub-audit boilerplate.
+    /// Full normalized actionable audit omitting titration curves (unless requested) and
+    /// clean-default sub-audit boilerplate.
     #[default]
     Standard = 2,
-    /// Complete lossless audit including variant `sequence`/`fasta_snippet`, backup ortholog
-    /// `sequence`, full `mature_n_degron`, and 17-point titration curves (unless disabled).
+    /// Complete lossless audit including 17-point titration curves (unless disabled) and clean
+    /// sub-audit profiles.
     Full = 3,
 }
 
@@ -180,9 +180,9 @@ impl AuditDetailLevel {
 
 impl_str_backed_enum_traits!(AuditDetailLevel);
 
-/// Actionable issue severity emitted in [`ConstructAuditReportDto::issues`] and
-/// [`PostCropDeltaDto::issues`], making `Pass` and `Skipped` structurally unrepresentable inside
-/// `issues[]` (`INV-AUDIT-CHECKS-ISSUES-2`, `size_of::<Option<AuditIssueSeverity>>() == 1`).
+/// Actionable issue severity emitted in [`ConstructAuditReportDto::issues`], making `Pass` and
+/// `Skipped` structurally unrepresentable inside `issues[]` (`INV-AUDIT-CHECKS-ISSUES-2`,
+/// `size_of::<Option<AuditIssueSeverity>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -416,111 +416,142 @@ impl CofactorAnnotationDto {
     }
 }
 
-/// Typed point substitution applied to a synthesized construct variant, strictly anchored in
-/// **full expressed-construct 1-based coordinates** (`ConstructPos1`, `INV-SEAM-1`, `INV-SEAM-6`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct VariantMutationDto {
-    pub expressed_pos: ConstructPos1,
-    pub wt: Residue,
-    pub alt: Residue,
+/// Pre-/post-cleavage mature tag-stripping profile emitted on [`ChainViabilityDto::cleavage_profile`],
+/// structurally omitting retired audit N-degron fields (`mature_n_degron`, `n_degron_summary`)
+/// from wire JSON and generated `OpenAPI` / TypeScript / Python schemas while keeping
+/// `pvault-core::biophysics::CleavageMatureProfileDto` untouched for WASM/core.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "CleavageMatureProfileDto")
+)]
+pub struct AuditCleavageProfileDto {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_tags: Vec<DetectedTerminalTagDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_protease_sites: Vec<BlockedProteaseSiteDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_protease_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_protease_site: Option<String>,
+    #[serde(default, skip_serializing_if = "CleavageMechanism::is_none")]
+    pub n_cleavage_mechanism: CleavageMechanism,
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub canonical_leader: Option<ExpressionLeaderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bare_cassette_protease_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleavage_pos: Option<ConstructPos1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_cleavage_pos: Option<ConstructPos1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mature_span: Option<ConstructSpan1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_core_span: Option<ConstructSpan1>,
+    pub expressed_len: u16,
+    pub expressed_mw_da: f32,
+    pub expressed_pi: f32,
+    pub expressed_charge_ph74: f32,
+    pub expressed_a280_molar: u32,
+    pub mature_len: u16,
+    pub mature_mw_da: f32,
+    pub mature_pi: f32,
+    pub mature_charge_ph74: f32,
+    pub mature_a280_molar: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mature_a280_molar_reduced: Option<u32>,
+    pub neo_n_terminus: char,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub nt_pyroglutamate_risk: bool,
 }
 
-const _: () = assert!(core::mem::size_of::<VariantMutationDto>() == 4);
-
-impl VariantMutationDto {
-    /// Formats this substitution in compact canonical short notation (e.g., `"C42S"`, `"E183A"`)
-    /// using full expressed-construct 1-based numbering.
-    #[inline]
-    #[must_use]
-    pub fn to_hgvs_short(self) -> String {
-        format!(
-            "{}{}{}",
-            self.wt.to_char(),
-            self.expressed_pos.get(),
-            self.alt.to_char()
-        )
-    }
-}
-
-impl std::fmt::Display for VariantMutationDto {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}{}{}",
-            self.wt.to_char(),
-            self.expressed_pos.get(),
-            self.alt.to_char()
-        )
-    }
-}
-
-/// Closed 1-byte kind identifier for synthesized construct variants emitted by the `RM-116`
-/// Variant Panel Compiler (`INV-AUDIT-STAGE-SSOT-4`). Preserves exact `snake_case` wire strings.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SynthesizedVariantKind {
-    WtCroppedCore = 1,
-    CysScrubbed = 2,
-    ProssConservative = 3,
-    ProssAggressive = 4,
-    SerpCrystallography = 5,
-}
-
-const _: () = assert!(core::mem::size_of::<SynthesizedVariantKind>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<SynthesizedVariantKind>>() == 1);
-
-impl SynthesizedVariantKind {
-    /// Returns the canonical lowercase `snake_case` wire string for this variant kind.
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::WtCroppedCore => "wt_cropped_core",
-            Self::CysScrubbed => "cys_scrubbed",
-            Self::ProssConservative => "pross_conservative",
-            Self::ProssAggressive => "pross_aggressive",
-            Self::SerpCrystallography => "serp_crystallography",
+impl From<CleavageMatureProfileDto> for AuditCleavageProfileDto {
+    fn from(src: CleavageMatureProfileDto) -> Self {
+        Self {
+            detected_tags: src.detected_tags,
+            blocked_protease_sites: src.blocked_protease_sites,
+            n_protease_site: src.n_protease_site,
+            c_protease_site: src.c_protease_site,
+            n_cleavage_mechanism: src.n_cleavage_mechanism,
+            canonical_leader: src.canonical_leader,
+            bare_cassette_protease_site: src.bare_cassette_protease_site,
+            cleavage_pos: src.cleavage_pos,
+            c_cleavage_pos: src.c_cleavage_pos,
+            mature_span: src.mature_span,
+            target_core_span: src.target_core_span,
+            expressed_len: src.expressed_len,
+            expressed_mw_da: src.expressed_mw_da,
+            expressed_pi: src.expressed_pi,
+            expressed_charge_ph74: src.expressed_charge_ph74,
+            expressed_a280_molar: src.expressed_a280_molar,
+            mature_len: src.mature_len,
+            mature_mw_da: src.mature_mw_da,
+            mature_pi: src.mature_pi,
+            mature_charge_ph74: src.mature_charge_ph74,
+            mature_a280_molar: src.mature_a280_molar,
+            mature_a280_molar_reduced: src.mature_a280_molar_reduced,
+            neo_n_terminus: src.neo_n_terminus,
+            nt_pyroglutamate_risk: src.nt_pyroglutamate_risk,
         }
     }
 }
 
-impl_str_backed_enum_traits!(SynthesizedVariantKind);
+impl AuditCleavageProfileDto {
+    #[inline]
+    #[must_use]
+    pub const fn has_any_protease_site(&self) -> bool {
+        self.n_protease_site.is_some() || self.c_protease_site.is_some()
+    }
 
-/// Ready-to-order synthesized construct variant generated by the `RM-116` Variant Panel Compiler.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct SynthesizedConstructVariantDto {
-    pub variant_id: SynthesizedVariantKind,
-    pub label: String,
-    pub rationale: String,
-    pub crop_span: ConstructSpan1,
-    /// Cleaved mature biophysical evaluation span when distinct from `crop_span` (e.g., when a
-    /// retained native secretory signal peptide or cleavable tag is present on the cloneable
-    /// construct); omitted when equal to `crop_span` (`P1-3`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mature_span: Option<ConstructSpan1>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mutations_applied: Vec<VariantMutationDto>,
-    #[serde(default, skip_serializing_if = "is_zero_u16")]
-    pub mutation_count: u16,
-    pub predicted_delta_sap_8a: f32,
-    pub mw_da: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub monoisotopic_mw_da: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delta_mw_da: Option<f64>,
-    pub isoelectric_point: f32,
-    pub net_charge_ph74: f32,
-    pub gravy: f32,
-    pub delta_gravy: f32,
-    #[serde(default, skip_serializing_if = "is_zero_u8")]
-    pub remaining_exposed_free_cys: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<String>,
+    #[must_use]
+    pub fn display_protease_sites(&self) -> Option<String> {
+        let n = self
+            .n_protease_site
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let c = self
+            .c_protease_site
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (n, c) {
+            (Some(n_lbl), Some(c_lbl)) => Some(format!("{n_lbl} + C-term {c_lbl}")),
+            (Some(n_lbl), None) => Some(n_lbl.to_owned()),
+            (None, Some(c_lbl)) => Some(format!("C-term {c_lbl}")),
+            (None, None) => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_untagged_and_stable(&self) -> bool {
+        self.detected_tags.is_empty()
+            && self.blocked_protease_sites.is_empty()
+            && self.n_protease_site.is_none()
+            && self.c_protease_site.is_none()
+            && self.bare_cassette_protease_site.is_none()
+            && self.cleavage_pos.is_none()
+            && self.c_cleavage_pos.is_none()
+            && !self.nt_pyroglutamate_risk
+    }
 }
+
+/// Summary-invariant Stage 2 homology verification state (`INV-TRUST-UNVERIFIED-5`).
+///
+/// Strictly internal (`#[serde(skip)]`, `0 B` on wire) so `AuditDetailLevel::Summary` stripping
+/// never alters `ConstructPreFlightStatus` (`Unverified` vs `NoIssuesFound`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum CladeVerificationState {
+    #[default]
+    Unverified = 0,
+    QualifiedDeepClade = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<CladeVerificationState>() == 1);
 
 /// Experimental PDB quaternary/monomeric novelty tier (`INV-AUDIT-PARITY-3`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,40 +583,14 @@ impl ConstructNoveltyStatus {
 
 impl_str_backed_enum_traits!(ConstructNoveltyStatus);
 
-/// Conserved column defect classification (`Deleted` vs. `Substituted`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ConstructDefectKind {
-    Deleted,
-    Substituted,
-}
-
-impl ConstructDefectKind {
-    /// Returns the canonical lowercase `snake_case` wire string for this column defect kind.
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Deleted => "deleted",
-            Self::Substituted => "substituted",
-        }
-    }
-}
-
-impl_str_backed_enum_traits!(ConstructDefectKind);
-
 /// One-click remediation action kind emitted on [`AuditIssueDto`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticActionKind {
-    CropCore,
     StripSignal,
     SwitchIntent,
-    ApplyPross,
     OpenPdb,
-    CropSolubleCore,
 }
 
 impl DiagnosticActionKind {
@@ -594,27 +599,20 @@ impl DiagnosticActionKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::CropCore => "crop_core",
             Self::StripSignal => "strip_signal",
             Self::SwitchIntent => "switch_intent",
-            Self::ApplyPross => "apply_pross",
             Self::OpenPdb => "open_pdb",
-            Self::CropSolubleCore => "crop_soluble_core",
         }
     }
 }
 
 impl_str_backed_enum_traits!(DiagnosticActionKind);
 
-/// Typed internal remediation action avoiding `"start:end"` string formatting and `.split_once(':')`
-/// reparsing across emitters and `coherence.rs` (`INV-AUDIT-STAGE-SSOT-4`).
+/// Typed internal remediation action avoiding ad-hoc string formatting (`INV-AUDIT-STAGE-SSOT-4`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DiagnosticAction {
     StripSignal(ConstructSpan1),
-    CropCore(ConstructSpan1),
-    CropSolubleCore(ConstructSpan1),
     SwitchIntent(ConstructCompartmentIntent),
-    ApplyPross(String),
     OpenPdb([u8; 4]),
 }
 
@@ -627,49 +625,14 @@ impl DiagnosticAction {
                 DiagnosticActionKind::StripSignal,
                 format!("{}:{}", span.start_1based(), span.end_1based()),
             ),
-            Self::CropCore(span) => (
-                DiagnosticActionKind::CropCore,
-                format!("{}:{}", span.start_1based(), span.end_1based()),
-            ),
-            Self::CropSolubleCore(span) => (
-                DiagnosticActionKind::CropSolubleCore,
-                format!("{}:{}", span.start_1based(), span.end_1based()),
-            ),
             Self::SwitchIntent(intent) => (
                 DiagnosticActionKind::SwitchIntent,
                 intent.as_str().to_owned(),
             ),
-            Self::ApplyPross(payload) => (DiagnosticActionKind::ApplyPross, payload),
             Self::OpenPdb(pdb_id) => {
                 let s = std::str::from_utf8(&pdb_id).unwrap_or("0000").to_owned();
                 (DiagnosticActionKind::OpenPdb, s)
             }
-        }
-    }
-
-    /// Parses a wire `(action_kind, action_payload)` pair back into a typed [`DiagnosticAction`].
-    #[must_use]
-    fn parse_wire(kind: DiagnosticActionKind, payload: &str) -> Option<Self> {
-        let parse_span = |raw: &str| -> Option<ConstructSpan1> {
-            let (s_raw, e_raw) = raw.split_once(':')?;
-            let s = s_raw.parse::<u16>().ok()?;
-            let e = e_raw.parse::<u16>().ok()?;
-            ConstructSpan1::from_raw_1based(s, e)
-        };
-        match kind {
-            DiagnosticActionKind::StripSignal => parse_span(payload).map(Self::StripSignal),
-            DiagnosticActionKind::CropCore => parse_span(payload).map(Self::CropCore),
-            DiagnosticActionKind::CropSolubleCore => parse_span(payload).map(Self::CropSolubleCore),
-            DiagnosticActionKind::SwitchIntent => {
-                match payload.trim().to_ascii_lowercase().as_str() {
-                    "cytosolic" => Some(Self::SwitchIntent(ConstructCompartmentIntent::Cytosolic)),
-                    "secreted" => Some(Self::SwitchIntent(ConstructCompartmentIntent::Secreted)),
-                    "membrane" => Some(Self::SwitchIntent(ConstructCompartmentIntent::Membrane)),
-                    _ => None,
-                }
-            }
-            DiagnosticActionKind::ApplyPross => Some(Self::ApplyPross(payload.to_owned())),
-            DiagnosticActionKind::OpenPdb => Self::open_pdb_from_str(payload),
         }
     }
 
@@ -680,39 +643,6 @@ impl DiagnosticAction {
         (b.len() == 4 && b.iter().all(u8::is_ascii_alphanumeric))
             .then(|| Self::OpenPdb([b[0], b[1], b[2], b[3]]))
     }
-}
-
-/// Non-primary domain cluster provenance stamped onto a [`ConstructColumnViolationDto`]
-/// whenever a multi-domain cover violation originates from a cluster distinct from the
-/// chain's primary `cluster_id` (`RW-20`, `INV-PR4-DOMAIN-ATTR-3`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct DomainAttributionDto {
-    pub cluster_id: pvault_core::types::ClusterId,
-    pub label: String,
-}
-
-/// Conserved MSA or cofactor-contact column defect detected on a construct chain.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct ConstructColumnViolationDto {
-    pub centroid_col_1based: CentroidCol1,
-    pub conserved_residue: Residue,
-    pub shannon_entropy_bits: f32,
-    pub clade_occupancy: f32,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub in_cofactor_contact: bool,
-    pub defect_kind: ConstructDefectKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub query_pos_1based: Option<ConstructPos1>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actual_residue: Option<Residue>,
-    /// Non-primary domain cluster provenance (`None` and omitted on wire when originating from
-    /// the chain's primary cluster; `INV-PR4-DOMAIN-ATTR-3`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain_attribution: Option<DomainAttributionDto>,
-    #[serde(skip)]
-    pub severity_tier: ViolationSeverityTier,
 }
 
 /// Provenance source for a resolved construct domain span (`INV-SCHEMATIC-2`).
@@ -747,7 +677,7 @@ pub struct ConstructTemplateMutationDto {
     pub hgvs_short: String,
 }
 
-/// Per-chain biophysics, wet-lab developability, topology, 3D surface, evolutionary fitness, and ortholog-rescue assessment.
+/// Per-chain factual biophysics, topology, 3D surface, and evolutionary fitness assessment.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ChainViabilityDto {
@@ -776,8 +706,6 @@ pub struct ChainViabilityDto {
     pub tm_helices: u8,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub coiled_coils: u8,
-    #[serde(default, skip_serializing_if = "is_zero_u16")]
-    pub longest_idr: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hydro_19: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -788,11 +716,6 @@ pub struct ChainViabilityDto {
     pub aliphatic_index: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_charge_ph74: Option<f32>,
-    /// Hebditch et al. (2017) *Bioinformatics* `Protein-Sol` scaled *E. coli* cytosolic solubility
-    /// score (`0.0..=1.0`, population average `0.45`), populated strictly under
-    /// [`ConstructCompartmentIntent::Cytosolic`] when the mature polypeptide has `>= 20` residues.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protein_sol_score: Option<f32>,
     /// Primary 3D template accession surfaced in `Summary` mode when `surface_audit` is omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_template: Option<String>,
@@ -803,10 +726,11 @@ pub struct ChainViabilityDto {
     pub compartment_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactors: Vec<CofactorAnnotationDto>,
-    /// Pre-/post-cleavage biophysical profile; omitted (`None`) on short-circuit rejected chains
-    /// (`P1-9`), homomer stubs (`INV-AUDIT-HOMOMER-STUB-3`), or clean untagged chains in `Standard`.
+    /// Pre-/post-cleavage biophysical profile (N-degron fields omitted); omitted (`None`) on
+    /// short-circuit rejected chains (`P1-9`), homomer stubs (`INV-AUDIT-HOMOMER-STUB-3`), or
+    /// clean untagged chains in `Standard`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cleavage_profile: Option<CleavageMatureProfileDto>,
+    pub cleavage_profile: Option<AuditCleavageProfileDto>,
     /// Exact `f64` neutral monoisotopic/average mass, Hill formula, and LC-MS state deltas (`RM-136`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_mass: Option<pvault_core::biophysics::ConstructExactMassProfileDto>,
@@ -814,57 +738,52 @@ pub struct ChainViabilityDto {
     /// rejected chains (`P1-9`) or homomer stubs (`INV-AUDIT-HOMOMER-STUB-3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buffer_audit: Option<IsoelectricBufferAuditDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
-    /// N/C-terminal boundary-cap audit; omitted (`None`) on short-circuit rejected chains (`P1-9`),
-    /// homomer stubs, or defect-free chains in `Standard`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub boundary_cap_audit: Option<TerminalBoundaryCapAuditDto>,
-    /// Soluble-core cropping recommendation; omitted (`None`) on short-circuit rejected chains
-    /// (`P1-9`), homomer stubs, or uncropped no-op chains in `Standard`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub soluble_core_crop: Option<SolubleCoreCropDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<ConstructDomainSpanDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub template_mutations: Vec<ConstructTemplateMutationDto>,
+    /// Factual 1-based closed expressed-construct spans absent from resolved 3D coordinates (or
+    /// `pLDDT < 50` on predicted-only domains), omitted when empty or when no 3D template resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub putative_nglyc_positions: Vec<ConstructPos1>,
+    pub unmodeled_3d_spans: Vec<ConstructSpan1>,
+    /// Neutral factual 1-based closed expressed-construct 3-residue spans `[asn, ser_or_thr]` for
+    /// canonical mature `N-{P}-[ST]-{P}` sequons, omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recommended_variants: Vec<SynthesizedConstructVariantDto>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub violations: Vec<ConstructColumnViolationDto>,
+    pub nglyc_sequon_spans: Vec<ConstructSpan1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub construct_fitness: Option<ConstructFitnessSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_audit: Option<ChainSurfaceAuditDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub construct_rescue: Option<ConstructRescueReportDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epistasis_gating_mode: Option<EpistasisGatingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epistasis: Option<ColumnEpistasisReport>,
+    /// Summary-invariant Stage 2 homology verification state (`INV-TRUST-UNVERIFIED-5`).
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub(crate) clade_verification: CladeVerificationState,
 }
 
 impl ChainViabilityDto {
-    /// Returns `true` iff this chain is backed by real homology (`matched_accession`) or 3D
-    /// template coverage (`surface_audit` or `Summary`-preserved `primary_template`)
-    /// (`AUDIT-KI-13`, `INV-KI13-HONEST-4STATE-STATUS-1`).
+    /// Returns `true` iff this chain is backed by qualified deep-clade homology or 3D template
+    /// coverage (`AUDIT-KI-13`, `INV-KI13-HONEST-4STATE-STATUS-1`, `INV-TRUST-UNVERIFIED-5`).
     #[inline]
     #[must_use]
     pub const fn has_verification_coverage(&self) -> bool {
-        self.matched_accession.is_some()
-            || self.surface_audit.is_some()
+        self.surface_audit.is_some()
             || self.primary_template.is_some()
+            || (self.matched_accession.is_some()
+                && matches!(
+                    self.clade_verification,
+                    CladeVerificationState::QualifiedDeepClade
+                ))
     }
 
     /// Constructs a compact 5-field stub [`ChainViabilityDto`] carrying strictly
     /// `{ chain_id, identical_to_chain_id, header, seq_len, status }` (`INV-AUDIT-HOMOMER-STUB-3`),
     /// shared by direct homomer-copy emission, Stage-0 short-circuited chains, and `to_homomer_stub`.
     #[must_use]
-    pub(crate) fn new_stub(
+    pub fn new_stub(
         chain_id: u32,
         identical_to_chain_id: Option<u32>,
         header: String,
@@ -886,13 +805,11 @@ impl ChainViabilityDto {
             signal_peptide_cleavage_pos: None,
             tm_helices: 0,
             coiled_coils: 0,
-            longest_idr: 0,
             max_hydro_19: None,
             gravy: None,
             cys_count: 0,
             aliphatic_index: None,
             net_charge_ph74: None,
-            protein_sol_score: None,
             primary_template: None,
             status,
             liability_motifs: Vec::new(),
@@ -901,20 +818,15 @@ impl ChainViabilityDto {
             cleavage_profile: None,
             exact_mass: None,
             buffer_audit: None,
-            cropped_buffer_audit: None,
-            boundary_cap_audit: None,
-            soluble_core_crop: None,
             domains: Vec::new(),
             template_mutations: Vec::new(),
-            putative_nglyc_positions: Vec::new(),
-            inter_domain_linkers: Vec::new(),
-            recommended_variants: Vec::new(),
-            violations: Vec::new(),
+            unmodeled_3d_spans: Vec::new(),
+            nglyc_sequon_spans: Vec::new(),
             construct_fitness: None,
             surface_audit: None,
-            construct_rescue: None,
             epistasis_gating_mode: None,
             epistasis: None,
+            clade_verification: CladeVerificationState::Unverified,
         }
     }
 
@@ -1105,15 +1017,6 @@ impl AuditIssueDto {
         }
     }
 
-    /// Parses this issue's wire action pair back into a typed [`DiagnosticAction`], if present.
-    #[inline]
-    #[must_use]
-    pub(crate) fn parsed_action(&self) -> Option<DiagnosticAction> {
-        let kind = self.action_kind?;
-        let payload = self.action_payload.as_deref()?;
-        DiagnosticAction::parse_wire(kind, payload)
-    }
-
     /// Attaches calibrated glass-box posterior probability and `<= 4` evidence terms.
     #[inline]
     #[must_use]
@@ -1182,17 +1085,6 @@ impl SkippedCheckDto {
 pub struct ChainPassedChecksDto {
     pub chain_id: u32,
     pub codes: Vec<AuditPassCode>,
-}
-
-/// Deduplicated sorted list of raw [`AuditIssueCode`] values completely resolved on a cropped
-/// chain slice (or at complex scope when `chain_id == None`, e.g., `COMPLEX_BUFFER_PH_CONFLICT`;
-/// `INV-PR3-RW19-POST-CROP-DELTA-10`, `INV-AUDIT-STAGE-SSOT-4`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct ChainResolvedCodesDto {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chain_id: Option<u32>,
-    pub codes: Vec<AuditIssueCode>,
 }
 
 /// Fact-normalized summary of passing and skipped audit checks (`INV-AUDIT-CHECKS-ISSUES-2`,
@@ -1305,42 +1197,6 @@ impl AuditChecksSummaryDto {
     }
 }
 
-/// Post-crop soluble-core evaluation delta emitted on [`ConstructAuditReportDto::post_crop`]
-/// when at least one chain has a recommended soluble-core crop (`INV-AUDIT-CHECKS-ISSUES-2`,
-/// `INV-AUDIT-STAGE-SSOT-4`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct PostCropDeltaDto {
-    /// Active `Error`/`Warning`/`Info` delta issues on the cropped slice (changed or newly
-    /// introduced relative to raw; unchanged active raw issues are omitted, `INV-PR3-RW19-POST-CROP-DELTA-10`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub issues: Vec<AuditIssueDto>,
-    /// Per-chain raw `Error`/`Warning`/`Info` issue codes that were completely resolved on
-    /// the cropped slice, enabling lossless bijection between `raw + post_crop` (`INV-PR3-RW19-POST-CROP-DELTA-10`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub resolved_codes: Vec<ChainResolvedCodesDto>,
-    /// Post-crop complex `passed`, per-chain `chain_passed` (including presence-only passes and
-    /// newly resolved check codes), and `skipped` deltas.
-    #[serde(default, skip_serializing_if = "AuditChecksSummaryDto::is_empty")]
-    pub checks: AuditChecksSummaryDto,
-    /// Sorted ascending 1-based chain IDs whose cropped slice was evaluated, unambiguously
-    /// distinguishing a clean post-crop `PASS` from an unevaluated chain.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evaluated_chain_ids: Vec<u32>,
-}
-
-impl PostCropDeltaDto {
-    /// Returns `true` iff this delta has no issues, no resolved codes, no check changes, and no evaluated chains.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.issues.is_empty()
-            && self.resolved_codes.is_empty()
-            && self.checks.is_empty()
-            && self.evaluated_chain_ids.is_empty()
-    }
-}
-
 /// Unified Pre-Flight Construct Audit report returned across REST, CLI, MCP, Python SDK, and Web Workbench.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1373,8 +1229,6 @@ pub struct ConstructAuditReportDto {
     pub issues: Vec<AuditIssueDto>,
     #[serde(default, skip_serializing_if = "AuditChecksSummaryDto::is_empty")]
     pub checks: AuditChecksSummaryDto,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub post_crop: Option<PostCropDeltaDto>,
     pub chains: Vec<ChainViabilityDto>,
     /// Hoisted batch leaderboard metadata (`ranking_mode`, `fitness_source`, `neff`, `mpnn_model`)
     /// emitted strictly alongside [`Self::batch_leaderboard`] (`RM-171`, `INV-BATCH-3AXIS-SITE-CTX-1`).
@@ -1477,7 +1331,6 @@ pub(crate) struct AuditPolicyContext {
     pub intent: ConstructCompartmentIntent,
     pub host: ExpressionHost,
     pub effective_host: EffectiveExpressionHost,
-    pub include_rescue: bool,
     pub include_epistasis: bool,
 }
 
@@ -1488,14 +1341,12 @@ impl AuditPolicyContext {
     pub(crate) const fn new(
         intent: ConstructCompartmentIntent,
         host: ExpressionHost,
-        include_rescue: bool,
         include_epistasis: bool,
     ) -> Self {
         Self {
             intent,
             host,
             effective_host: host.resolve_effective(intent),
-            include_rescue,
             include_epistasis,
         }
     }
@@ -1504,19 +1355,7 @@ impl AuditPolicyContext {
     #[inline]
     #[must_use]
     pub(crate) const fn from_query(query: &ConstructAuditQuery<'_>) -> Self {
-        Self::new(
-            query.intent,
-            query.host,
-            query.include_rescue,
-            query.include_epistasis,
-        )
-    }
-
-    /// Returns `true` iff the Hebditch et al. (2017) *E. coli* `Protein-Sol` model applies.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn runs_ecoli_protein_sol(self) -> bool {
-        self.effective_host.runs_ecoli_protein_sol(self.intent)
+        Self::new(query.intent, query.host, query.include_epistasis)
     }
 }
 
@@ -1565,7 +1404,6 @@ pub struct ConstructAuditQuery<'a> {
     pub top_k: usize,
     pub dms_top_k: Option<usize>,
     pub include_epistasis: bool,
-    pub include_rescue: bool,
     pub detail: AuditDetailLevel,
     pub include_curves: bool,
     pub batch_construct_seqs: Option<&'a [String]>,
@@ -1686,7 +1524,6 @@ impl ConstructAuditDefaults {
     pub const TOP_K: usize = 16;
     pub const MCP_TOP_K: usize = 8;
     pub const INCLUDE_EPISTASIS: bool = false;
-    pub const INCLUDE_RESCUE: bool = false;
     pub const DETAIL: AuditDetailLevel = AuditDetailLevel::Standard;
     pub const DNA_INPUT_MODE: pvault_core::dna::DnaInputMode = pvault_core::dna::DnaInputMode::Off;
     pub const EMIT_DNA: bool = false;
@@ -1836,7 +1673,6 @@ impl<'a> ConstructAuditQuery<'a> {
             top_k: ConstructAuditDefaults::TOP_K,
             dms_top_k: None,
             include_epistasis: ConstructAuditDefaults::INCLUDE_EPISTASIS,
-            include_rescue: ConstructAuditDefaults::INCLUDE_RESCUE,
             detail: ConstructAuditDefaults::DETAIL,
             include_curves: ConstructAuditDefaults::default_include_curves(
                 ConstructAuditDefaults::DETAIL,

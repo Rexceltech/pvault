@@ -1,38 +1,25 @@
 //! Exhaustive Evaluation Outcome ADTs (`pvault_audit::chain_eval::outcomes`).
 //!
-//! Replaces flat `Option`/`Vec` bags in `ChainEvolutionaryAnd3dExtras` and `ChainDiagnosticsInput`
-//! with closed, exhaustive ADTs that make contradictory audit states unrepresentable at compile
-//! time (`INV-W0-3`, `INV-W0-4`, `INV-W3-1`):
-//! - [`CropReason`], [`CropAbstentionReason`], [`CropDecision`]
-//! - [`FitnessVerdict`], [`FitnessEvalOutcome`]
-//! - [`DomainCompleteness`]
-//! - [`DeepCladeEvidence`]
-//! - [`CladeEvalOutcome`]
-//! - [`RescueTrackOutcome`]
-//! - [`SurfaceCysEval`]
-//! - [`LinkerEvalOutcome`]
+//! Closed, exhaustive ADTs that make contradictory audit states unrepresentable at compile time
+//! (`INV-W0-3`, `INV-W0-4`, `INV-W3-1`).
 
+use super::domain_cover::fitness_guards::{InternalConservationDefect, TradeoffConservationSignal};
 use super::holo_propagate::{
     has_flavin_prosthetic_cofactor, has_nad_cofactor, has_soft_thiolate_metal_cage,
 };
-use super::is_cppcp_or_igg_hinge_cys;
-use super::motifs::{is_in_ig_constant_or_tail, matches_class1_oxidoreductase_cxxxxc_hexapeptide};
+use super::motifs::matches_class1_oxidoreductase_cxxxxc_hexapeptide;
 use crate::dto::{
-    ChainSurfaceAuditDto, ChainViabilityDto, CofactorAnnotationDto, ConstructColumnViolationDto,
-    ConstructDomainSpanDto,
+    AuditCleavageProfileDto, ChainSurfaceAuditDto, CladeVerificationState, CofactorAnnotationDto,
 };
 use crate::linkers_orthologs::ChainVaultAnnotations;
-use crate::rescue::MIN_PROSS_MSA_NEFF;
 use crate::surface_and_rescue::CLADE_MIN_NEFF;
+use pvault_3d::GlobularFoldAuthority;
 use pvault_core::biophysics::{
-    BlockedProteaseSiteDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
-    DetectedTerminalTagDto, InterDomainLinkerAuditDto, SolubleCoreCropDto, TerminalTagKind,
-    TopologySpanKind,
+    BlockedProteaseSiteDto, ConstructCompartmentIntent, DetectedTerminalTagDto, TerminalTagKind,
 };
 use pvault_core::epistasis::ConstructFitnessSummary;
 use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, Residue};
 use pvault_query::reader::CladeConservationProfile;
-use pvault_query::service::ConstructRescueReportDto;
 
 /// Stack-`Copy` per-chain Bayesian glass-box posterior evidence carrier threaded from
 /// `chain_eval/` into `diagnostics/` (`RM-128` Phase 2B, `INV-AUDIT-BAYESIAN-CALIBRATION-1`).
@@ -47,41 +34,6 @@ pub(crate) struct ChainBayesianEvidence {
     pub(crate) strongest_tm_helix: Option<pvault_core::biophysics::TmHelixPosterior>,
 }
 
-/// Closed 1-byte classification of why soluble-core cropping trimmed terminal overhang(s)
-/// (`INV-W3-1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum CropReason {
-    SignalPeptideOnly = 0,
-    DisorderedOverhang = 1,
-    TransmembraneAnchor = 2,
-    MixedOverhang = 3,
-}
-
-const _: () = assert!(core::mem::size_of::<CropReason>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<CropReason>>() == 1);
-
-/// Closed 1-byte classification of every Stage-3 soluble-core crop abstention cause
-/// (`INV-AUDIT-STAGE-SSOT-2`, `INV-AUDIT-STAGE-SSOT-6`), replacing free-text `Cow<'static, str>`
-/// strings in internal Stage-3 → Stage-4 handoffs.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum CropAbstentionKind {
-    NoLinked3d = 0,
-    LacksFoldedCore30 = 1,
-    MultiPassMembraneUnpartitionable = 2,
-    Type1LacksIntracellularCore = 3,
-    BisectsIntactDomain = 4,
-    AllIdr = 5,
-    MsaConservedMotifAnchor = 6,
-    Moderate3dConfidenceOverhang = 7,
-    CoreAnchorWithinMinTrim = 8,
-    PartialCrystalUnmodeledOverhang = 9,
-}
-
-const _: () = assert!(core::mem::size_of::<CropAbstentionKind>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<CropAbstentionKind>>() == 1);
-
 /// Closed Stage-3 3D structural regime finalized once after Stage 3.1/3.2 and consumed by Stage-4
 /// positive-precondition `Pass` gating (`INV-AUDIT-STAGE-SSOT-4`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -92,7 +44,7 @@ pub(crate) enum Structural3dRegime {
     SeveredGlobularCore,
     IntactFolded3d {
         folded_surface_residues: u16,
-        authority: crate::crop_3d::GlobularFoldAuthority,
+        authority: GlobularFoldAuthority,
     },
 }
 
@@ -107,7 +59,7 @@ impl Structural3dRegime {
         has_surface_audit: bool,
         folded_surface_residues: u16,
         domain_completeness: DomainCompleteness,
-        fold_authority: Option<crate::crop_3d::GlobularFoldAuthority>,
+        fold_authority: Option<GlobularFoldAuthority>,
     ) -> Self {
         if domain_completeness.is_truncated() {
             return Self::SeveredGlobularCore;
@@ -117,13 +69,10 @@ impl Structural3dRegime {
         }
         let authority = match fold_authority {
             Some(a) => a,
-            None => crate::crop_3d::GlobularFoldAuthority::GlobularCompact,
+            None => GlobularFoldAuthority::GlobularCompact,
         };
         if folded_surface_residues == 0
-            || matches!(
-                authority,
-                crate::crop_3d::GlobularFoldAuthority::NonGlobularExtended
-            )
+            || matches!(authority, GlobularFoldAuthority::NonGlobularExtended)
         {
             Self::AllDisordered3d
         } else {
@@ -144,12 +93,6 @@ impl Structural3dRegime {
                 ..
             }
         )
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_severed_globular_core(self) -> bool {
-        matches!(self, Self::SeveredGlobularCore)
     }
 }
 
@@ -178,171 +121,6 @@ impl SurfaceEvalBounds {
         } else {
             Self::FullSubmitted
         }
-    }
-}
-
-/// Structured abstention reason payload when soluble-core cropping abstains (`INV-W3-1`,
-/// `INV-AUDIT-STAGE-SSOT-2`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CropAbstentionReason {
-    pub(crate) kind: CropAbstentionKind,
-    pub(crate) message: String,
-    pub(crate) span: Option<ConstructSpan1>,
-}
-
-impl CropAbstentionReason {
-    #[inline]
-    #[must_use]
-    pub(crate) fn new(
-        kind: CropAbstentionKind,
-        message: impl Into<String>,
-        span: Option<ConstructSpan1>,
-    ) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-            span,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    fn into_parts(self) -> (CropAbstentionKind, String, Option<ConstructSpan1>) {
-        (self.kind, self.message, self.span)
-    }
-}
-
-/// Exhaustive soluble-core cropping outcome replacing flat `crop_applied: bool` + `Option<&str>`
-/// flags across `chain_eval/` and `diagnostics/` (`INV-W3-1`, `INV-AUDIT-STAGE-SSOT-2`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CropDecision {
-    #[default]
-    NotNeeded,
-    Abstained {
-        kind: CropAbstentionKind,
-        reason: String,
-        span: Option<ConstructSpan1>,
-    },
-    Recommended {
-        span: ConstructSpan1,
-        reason: CropReason,
-        preserve_native_sp_in_variant: bool,
-        emit_variant: bool,
-    },
-}
-
-impl CropDecision {
-    /// Builds an [`Self::Abstained`] decision from a structured [`CropAbstentionReason`].
-    #[inline]
-    #[must_use]
-    pub(crate) fn abstained(abstention: CropAbstentionReason) -> Self {
-        let (kind, reason, span) = abstention.into_parts();
-        Self::Abstained { kind, reason, span }
-    }
-
-    /// Derives a closed [`Self`] from the evaluated [`SolubleCoreCropDto`] and optional typed
-    /// abstention. Fails closed to [`Self::NotNeeded`] when `crop.crop_applied` is set without a
-    /// valid `recommended_span`.
-    #[must_use]
-    pub(crate) fn from_crop_dto(
-        crop: &SolubleCoreCropDto,
-        abstention: Option<(CropAbstentionKind, &str)>,
-    ) -> Self {
-        if let Some((kind, reason)) = abstention {
-            return Self::abstained(CropAbstentionReason::new(
-                kind,
-                reason,
-                crop.longest_idr_span(),
-            ));
-        }
-        if crop.crop_applied
-            && let Some(span) = crop.recommended_span
-        {
-            let reason = classify_crop_reason(crop, span);
-            return Self::Recommended {
-                span,
-                reason,
-                preserve_native_sp_in_variant: false,
-                emit_variant: true,
-            };
-        }
-        Self::NotNeeded
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn abstention_reason(&self) -> Option<&str> {
-        match self {
-            Self::Abstained { reason, .. } => Some(reason.as_str()),
-            Self::NotNeeded | Self::Recommended { .. } => None,
-        }
-    }
-
-    /// Returns `true` iff cropping abstained because a multi-pass transmembrane protein is
-    /// unpartitionable under a non-`Membrane` expression intent (`INV-AUDIT-STAGE-SSOT-2`).
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_multipass_unpartitionable(&self) -> bool {
-        matches!(
-            self,
-            Self::Abstained {
-                kind: CropAbstentionKind::MultiPassMembraneUnpartitionable,
-                ..
-            }
-        )
-    }
-}
-
-fn classify_crop_reason(crop: &SolubleCoreCropDto, rec_span: ConstructSpan1) -> CropReason {
-    let rs = rec_span.start_1based();
-    let re = rec_span.end_1based();
-    let mut excised_sp_end = crop
-        .signal_peptide_cleavage_pos
-        .filter(|sp| sp.get() < rs)
-        .map_or(0, pvault_core::types::ConstructPos1::get);
-    let mut trims_n_tm = false;
-    let mut trims_c_tm = false;
-    for ts in &crop.topology_spans {
-        match ts.kind {
-            TopologySpanKind::SignalPeptide if ts.span.end_1based() < rs => {
-                excised_sp_end = excised_sp_end.max(ts.span.end_1based());
-            }
-            TopologySpanKind::TransmembraneHelix => {
-                if ts.span.end_1based() < rs {
-                    trims_n_tm = true;
-                }
-                if ts.span.start_1based() > re {
-                    trims_c_tm = true;
-                }
-            }
-            TopologySpanKind::SignalPeptide
-            | TopologySpanKind::LowComplexityIdr
-            | TopologySpanKind::CoiledCoil => {}
-        }
-    }
-    let trims_sp = excised_sp_end > 0;
-    let trims_tm = trims_n_tm || trims_c_tm;
-    let mut trims_idr = false;
-    for ts in &crop.topology_spans {
-        if ts.kind == TopologySpanKind::LowComplexityIdr
-            && (ts.span.end_1based() > re
-                || (ts.span.start_1based() < rs && rs > excised_sp_end.saturating_add(1)))
-        {
-            trims_idr = true;
-        }
-    }
-    let trims_extra_n = if trims_sp {
-        rs > excised_sp_end.saturating_add(1) && !trims_n_tm
-    } else {
-        (crop.trimmed_n_term_residues > 0 || rs > 1) && !trims_n_tm
-    };
-    let trims_extra_c = crop.trimmed_c_term_residues > 0 && !trims_c_tm;
-    let trims_overhang = trims_idr || trims_extra_n || trims_extra_c;
-    match (trims_sp, trims_tm, trims_overhang) {
-        (true, false, false) => CropReason::SignalPeptideOnly,
-        (false, true, false) => CropReason::TransmembraneAnchor,
-        (false, false, _) => CropReason::DisorderedOverhang,
-        _ => CropReason::MixedOverhang,
     }
 }
 
@@ -471,56 +249,6 @@ impl DeepCladeEvidence {
             Some(Self { neff, sampled_rows })
         } else {
             None
-        }
-    }
-}
-
-/// Proof token attesting that clade evolutionary depth meets Goldenzweig et al. (2016)
-/// *Mol. Cell* 63:337–346 PROSS depth (`neff >= MIN_PROSS_MSA_NEFF (20.0) && sampled_rows >= 5`)
-/// without synthetic 3Di pseudocount blending (`INV-S3B-PROSS-DEPTH-AND-REBASE-1`).
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) struct ProssDeepCladeEvidence {
-    neff: f32,
-    sampled_rows: usize,
-}
-
-const _: () = assert!(core::mem::size_of::<ProssDeepCladeEvidence>() <= 16);
-
-impl ProssDeepCladeEvidence {
-    #[inline]
-    #[must_use]
-    pub(crate) fn try_new(neff: f32, sampled_rows: usize) -> Option<Self> {
-        if neff.is_finite()
-            && neff >= MIN_PROSS_MSA_NEFF
-            && sampled_rows >= DeepCladeEvidence::MIN_SAMPLED_ROWS
-        {
-            Some(Self { neff, sampled_rows })
-        } else {
-            None
-        }
-    }
-}
-
-/// Closed 1-byte abstention reason for pre-4-layer soluble core cropping (`INV-S3B-COMPARTMENT-TOPOLOGY-3`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum SolubleCropAbstentionReason {
-    /// Type-I (`SP + 1 TM`) receptor audited under `Cytosolic` intent whose post-TM1 intracellular
-    /// segment lacks a folded `>= 40 aa` core; abstains instead of leaking the extracellular ectodomain.
-    NoFoldedCytosolicCore = 1,
-}
-
-const _: () = assert!(core::mem::size_of::<SolubleCropAbstentionReason>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<SolubleCropAbstentionReason>>() == 1);
-
-impl SolubleCropAbstentionReason {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn as_message(self) -> &'static str {
-        match self {
-            Self::NoFoldedCytosolicCore => {
-                "Type I single-pass transmembrane receptor lacks a folded >= 40 aa intracellular cytosolic core; soluble-core cropping abstained to avoid proposing the extracellular ectodomain under Cytosolic intent (switch to Secreted intent for the ectodomain or Membrane intent)."
-            }
         }
     }
 }
@@ -807,183 +535,6 @@ impl FitnessEvalOutcome {
             | Self::NotApplicable => None,
         }
     }
-
-    /// Returns `true` iff this outcome originated from standalone 3D `Mpnn3dOnly` scoring or a
-    /// `ReferenceAnchor::StructureTemplate` (`INV-PR3-ANCHOR-COMPILE-TIME-1`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_mpnn_3d_only(&self) -> bool {
-        match self {
-            Self::Scored {
-                summary, reference, ..
-            } => {
-                summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Mpnn3dOnly)
-                    || reference.is_structure_template()
-            }
-            Self::AbstainedLowIdentity { reference, .. }
-            | Self::AbstainedLowCoverage { reference, .. }
-            | Self::AbstainedUnanchoredOrtholog { reference, .. }
-            | Self::AbstainedParentMutationsOutsideDomain { reference, .. } => {
-                reference.is_structure_template()
-            }
-            Self::ExplicitParentMismatch(_)
-            | Self::AbstainedShallowClade { .. }
-            | Self::NotApplicable => false,
-        }
-    }
-
-    /// Returns `true` iff this fitness outcome is anchored to an explicit user-supplied parent
-    /// sequence (`RW-8` / `INV-3`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_explicit_parent_anchored(&self) -> bool {
-        match self {
-            Self::ExplicitParentMismatch(_) => true,
-            Self::Scored { reference, .. }
-            | Self::AbstainedLowIdentity { reference, .. }
-            | Self::AbstainedLowCoverage { reference, .. }
-            | Self::AbstainedUnanchoredOrtholog { reference, .. }
-            | Self::AbstainedParentMutationsOutsideDomain { reference, .. } => {
-                matches!(reference, ReferenceAnchor::ExplicitParent { .. })
-            }
-            Self::AbstainedShallowClade { .. } | Self::NotApplicable => false,
-        }
-    }
-
-    /// Projects [`Self`] onto a `CroppedCore` span (`rec_span`), degrading non-`Mpnn3dOnly`
-    /// outcomes lockstep to [`Self::AbstainedShallowClade`] whenever the cropped clade degraded to
-    /// [`CladeEvalOutcome::ShallowClade`].
-    #[must_use]
-    pub(crate) fn for_cropped_span_with_clade(
-        &self,
-        rec_span: ConstructSpan1,
-        cropped_clade: &CladeEvalOutcome,
-    ) -> Self {
-        if matches!(self, Self::ExplicitParentMismatch(_)) {
-            return self.clone();
-        }
-        if !self.is_mpnn_3d_only()
-            && let CladeEvalOutcome::ShallowClade {
-                neff,
-                aligned_pct_id,
-                reason,
-                ..
-            } = cropped_clade
-        {
-            return Self::AbstainedShallowClade {
-                neff: *neff,
-                aligned_pct_id: *aligned_pct_id,
-                reason: *reason,
-            };
-        }
-        self.for_cropped_span(rec_span)
-    }
-
-    /// Projects [`Self`] onto a `CroppedCore` span (`rec_span`) without inflating coverage across
-    /// internal gaps or leaking excised `unscored_out_of_domain_positions` (`INV-PR4-FITNESS-SCOPE-1`).
-    #[must_use]
-    pub(crate) fn for_cropped_span(&self, rec_span: ConstructSpan1) -> Self {
-        if let Self::AbstainedParentMutationsOutsideDomain {
-            unscored_positions,
-            reference,
-        } = self
-        {
-            let rs = rec_span.start_1based();
-            let re = rec_span.end_1based();
-            let retained: Vec<ConstructPos1> = unscored_positions
-                .iter()
-                .copied()
-                .filter(|p| {
-                    let v = p.get();
-                    v >= rs && v <= re
-                })
-                .collect();
-            return if retained.is_empty() {
-                Self::NotApplicable
-            } else {
-                Self::AbstainedParentMutationsOutsideDomain {
-                    unscored_positions: retained,
-                    reference: reference.clone(),
-                }
-            };
-        }
-        let Self::Scored {
-            summary,
-            verdict,
-            reference,
-            aligned_cols_in_mature,
-        } = self
-        else {
-            return self.clone();
-        };
-        let Some(pvault_core::epistasis::FitnessScope::DomainScoped { scored_span, .. }) =
-            summary.fitness_scope
-        else {
-            return self.clone();
-        };
-        let rs = rec_span.start_1based();
-        let re = rec_span.end_1based();
-        let Some(clipped_span) = ConstructSpan1::from_raw_1based(
-            scored_span.start_1based().max(rs),
-            scored_span.end_1based().min(re),
-        ) else {
-            return Self::NotApplicable;
-        };
-        let trimmed_from_scored = clipped_span
-            .start_1based()
-            .saturating_sub(scored_span.start_1based())
-            .saturating_add(
-                scored_span
-                    .end_1based()
-                    .saturating_sub(clipped_span.end_1based()),
-            );
-        let base_aligned = if *aligned_cols_in_mature > 0 {
-            *aligned_cols_in_mature
-        } else {
-            scored_span.len_u16()
-        };
-        let cropped_aligned_cols = base_aligned
-            .saturating_sub(trimmed_from_scored)
-            .min(clipped_span.len_u16());
-        let glocal_min = pvault_core::epistasis::GLOCAL_MIN_DOMAIN_LEN;
-        if clipped_span.len_u16() < glocal_min || cropped_aligned_cols < glocal_min {
-            return Self::NotApplicable;
-        }
-        let cs = clipped_span.start_1based();
-        let ce = clipped_span.end_1based();
-        let filtered_unscored: Vec<ConstructPos1> = summary
-            .unscored_out_of_domain_positions
-            .iter()
-            .copied()
-            .filter(|p| {
-                let v = p.get();
-                v >= rs && v <= re && (v < cs || v > ce)
-            })
-            .collect();
-        let cropped_cov_pct = ((f32::from(cropped_aligned_cols) * 100.0
-            / f32::from(rec_span.len_u16().max(1)))
-        .clamp(0.1, 100.0)
-            * 10.0)
-            .round()
-            / 10.0;
-        let next_scope = if filtered_unscored.is_empty() && cropped_cov_pct >= 75.0 {
-            pvault_core::epistasis::FitnessScope::WholeCargo
-        } else {
-            pvault_core::epistasis::FitnessScope::DomainScoped {
-                scored_span: clipped_span,
-                cargo_coverage_pct: cropped_cov_pct,
-            }
-        };
-        let mut updated = summary.as_ref().clone();
-        updated.fitness_scope = Some(next_scope);
-        updated.unscored_out_of_domain_positions = filtered_unscored;
-        Self::Scored {
-            summary: Box::new(updated),
-            verdict: *verdict,
-            reference: reference.clone(),
-            aligned_cols_in_mature: cropped_aligned_cols,
-        }
-    }
 }
 
 /// Fail-closed, mutually exclusive clade conservation outcome (`INV-W0-3`, `INV-W4A-7`,
@@ -998,23 +549,18 @@ pub(crate) enum CladeEvalOutcome {
     #[default]
     NoCluster,
     EmptyWhereFilter,
-    UnalignedMismatch {
-        aligned_cols: usize,
-        aligned_pct_id: f32,
-    },
+    UnalignedMismatch,
     /// User-explicit `--cluster-id`/`--family` pin failed the Karlin–Altschul homology admission
     /// gate against the submitted construct (`INV-AUDIT-ADT-TRUST-3`).
     UnrelatedExplicitPin(crate::search_seed::ExplicitClusterPinMismatch),
     ShallowClade {
         cluster_homologs: usize,
-        aligned_homologs: usize,
         neff: f32,
         aligned_pct_id: f32,
         reason: ShallowCladeReason,
     },
     Audited {
         cluster_homologs: usize,
-        aligned_homologs: usize,
         aligned_cols: u16,
         neff: f32,
         aligned_pct_id: f32,
@@ -1023,7 +569,10 @@ pub(crate) enum CladeEvalOutcome {
         /// Uncovered non-tag globular flanks (`>= 45 aa`) that remained unaligned after bounded
         /// iterative search (`P0-4`), emitted as `Info: UNAUDITED_UNALIGNED_SEGMENT`.
         unaudited_segments: Vec<ConstructSpan1>,
-        violations: Vec<ConstructColumnViolationDto>,
+        /// Internal-only Stage 2 conservation guardrail signal powering `STABILITY_FUNCTION_TRADEOFF`.
+        tradeoff_signal: TradeoffConservationSignal,
+        /// Internal-only flag recording whether an active-site / cofactor-contact defect was found.
+        has_confirmed_active_site_defect: bool,
     },
 }
 
@@ -1039,14 +588,14 @@ pub(crate) struct CladeAlignmentStats {
 
 impl CladeEvalOutcome {
     pub(crate) const MIN_ALIGNED_IDENTITY_PCT: f32 = 15.0;
-    /// Safe structural homology floor (`40.0%`; Rost 1999 twilight zone / Sander & Schneider 1991)
-    /// below which zero-violation clade conservation requires [`DeepCladeEvidence`]
-    /// (`neff >= 5.0 && aligned_homologs >= 5`, `INV-W4A-7`).
     pub(crate) const TWILIGHT_ZONE_DEEP_CLADE_ID_PCT: f32 = 40.0;
+    /// Minimum target-core alignment coverage (`>= 60%`) required for qualified deep-clade
+    /// verification (`INV-TRUST-UNVERIFIED-5`).
+    pub(crate) const VERIFICATION_MIN_CORE_COV_PCT: usize = 60;
+    /// Minimum aligned sequence identity (`>= 30.0%`) required for qualified deep-clade
+    /// verification (`INV-TRUST-UNVERIFIED-5`).
+    pub(crate) const VERIFICATION_MIN_ALIGNED_PCT_ID: f32 = 30.0;
 
-    /// Clamps any non-empty aligned clade's effective depth to a finite value `>= 1.0`
-    /// (`INV-W3-RW12-NEFF-2`: since the weighted sum of any non-empty alignment is `>= 1.0`, an audited
-    /// or shallow aligned clade can never carry `neff == 0.0` or `NaN`).
     #[inline]
     #[must_use]
     pub(crate) fn sanitize_aligned_neff(raw_neff: f32) -> f32 {
@@ -1057,12 +606,9 @@ impl CladeEvalOutcome {
         }
     }
 
-    /// Evaluates whether a zero-violation clade fails closed into [`Self::ShallowClade`] and
-    /// returns the exact [`ShallowCladeReason`]. Shared identically by [`Self::from_alignment`]
-    /// and [`Self::for_cropped_span`] (`INV-W4A-7`).
     #[inline]
     #[must_use]
-    fn classify_zero_violation_shallow_reason(
+    fn classify_zero_defect_shallow_reason(
         aligned_homologs: usize,
         neff: f32,
         aligned_pct_id: f32,
@@ -1078,10 +624,6 @@ impl CladeEvalOutcome {
         }
     }
 
-    /// Single-authority evaluated clade sequence count (`INV-W3C-HOMOLOG-NEFF-PARITY-1`),
-    /// returning `Some(cluster_homologs)` for [`Self::Audited`] and [`Self::ShallowClade`] and
-    /// `None` otherwise so `ChainViabilityDto.homolog_count` matches the exact clade set that
-    /// produced `neff`.
     #[inline]
     #[must_use]
     pub(crate) const fn cluster_homologs(&self) -> Option<usize> {
@@ -1099,8 +641,6 @@ impl CladeEvalOutcome {
         }
     }
 
-    /// Single-authority effective clade depth (`INV-W3-RW12-NEFF-2`), returning `Some(neff >= 1.0)`
-    /// for [`Self::Audited`] and [`Self::ShallowClade`] and `None` otherwise.
     #[inline]
     #[must_use]
     pub(crate) fn neff(&self) -> Option<f32> {
@@ -1115,44 +655,27 @@ impl CladeEvalOutcome {
         }
     }
 
-    /// Builds [`Self`] from alignment statistics, discarding any raw violations whenever the chain
-    /// fails the `15.0%` identity / non-empty alignment gate (`UnalignedMismatch`) or is a
-    /// singleton (`aligned_homologs < 2`).
-    ///
-    /// For multi-sequence low-diversity (`neff <= 1.5`) or low-identity twilight-zone
-    /// shallow clades (`aligned_pct_id < 40.0%` and `DeepCladeEvidence::try_new == None`),
-    /// zero-violation queries fail closed into [`Self::ShallowClade`] (never emitting a false-green
-    /// `CLADE_CONSERVATION_PASS`), while explicit conserved-column violations stay [`Self::Audited`]
-    /// with a guaranteed finite `neff >= 1.0` (`INV-W3-RW12-NEFF-2`).
     #[must_use]
     pub(crate) fn from_alignment(
         stats: CladeAlignmentStats,
-        violations: Vec<ConstructColumnViolationDto>,
+        defects: &[InternalConservationDefect],
     ) -> Self {
         if stats.aligned_cols == 0
             || !stats.aligned_pct_id.is_finite()
             || stats.aligned_pct_id < Self::MIN_ALIGNED_IDENTITY_PCT
         {
-            Self::UnalignedMismatch {
-                aligned_cols: stats.aligned_cols,
-                aligned_pct_id: if stats.aligned_pct_id.is_finite() {
-                    stats.aligned_pct_id
-                } else {
-                    0.0
-                },
-            }
+            Self::UnalignedMismatch
         } else if stats.aligned_homologs < 2 || !stats.aligned_neff.is_finite() {
             Self::ShallowClade {
                 cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
-                aligned_homologs: stats.aligned_homologs,
                 neff: Self::sanitize_aligned_neff(stats.aligned_neff),
                 aligned_pct_id: stats.aligned_pct_id,
                 reason: ShallowCladeReason::SingletonOrLowNeff,
             }
         } else {
             let safe_neff = Self::sanitize_aligned_neff(stats.aligned_neff);
-            if violations.is_empty()
-                && let Some(reason) = Self::classify_zero_violation_shallow_reason(
+            if defects.is_empty()
+                && let Some(reason) = Self::classify_zero_defect_shallow_reason(
                     stats.aligned_homologs,
                     safe_neff,
                     stats.aligned_pct_id,
@@ -1160,30 +683,33 @@ impl CladeEvalOutcome {
             {
                 Self::ShallowClade {
                     cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
-                    aligned_homologs: stats.aligned_homologs,
                     neff: safe_neff,
                     aligned_pct_id: stats.aligned_pct_id,
                     reason,
                 }
             } else {
+                let tradeoff_signal = TradeoffConservationSignal::from_sorted_defects(defects);
+                let has_confirmed_active_site_defect = defects.iter().any(|v| {
+                    v.severity_tier
+                        == pvault_query::reader::ViolationSeverityTier::UltraconservedError
+                        || (v.severity_tier
+                            == pvault_query::reader::ViolationSeverityTier::ConservativeWarning
+                            && v.in_cofactor_contact)
+                });
                 Self::Audited {
                     cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
-                    aligned_homologs: stats.aligned_homologs,
                     aligned_cols: u16::try_from(stats.aligned_cols).unwrap_or(u16::MAX),
                     neff: safe_neff,
                     aligned_pct_id: stats.aligned_pct_id,
                     aligned_span: None,
                     unaudited_segments: Vec::new(),
-                    violations,
+                    tradeoff_signal,
+                    has_confirmed_active_site_defect,
                 }
             }
         }
     }
 
-    /// Reconciles an MSA-origin [`FitnessEvalOutcome`] against the finalized [`CladeEvalOutcome`]
-    /// so `ShallowClade` / `neff <= 1.5` clades always map to
-    /// [`FitnessEvalOutcome::AbstainedShallowClade`] and `NoCluster`/`UnalignedMismatch`/
-    /// `EmptyWhereFilter` map to [`FitnessEvalOutcome::NotApplicable`].
     #[must_use]
     pub(crate) fn reconcile_msa_fitness(
         &self,
@@ -1223,118 +749,58 @@ impl CladeEvalOutcome {
         }
     }
 
-    /// Returns `true` iff any clade violation on this chain was actually escalated to a blocking
-    /// `UltraconservedError` or a `ConservativeWarning` at a 3D-verified cofactor-contact site
-    /// (never `CladeDivergenceInfo`, preventing self-contradictory `EPISTASIS_FITNESS_SKIPPED`
-    /// prose claiming a confirmed violation was reported above).
     #[inline]
     #[must_use]
-    pub(crate) fn has_confirmed_active_site_defect(&self) -> bool {
-        self.violations().iter().any(|v| {
-            v.severity_tier == pvault_query::reader::ViolationSeverityTier::UltraconservedError
-                || (v.severity_tier
-                    == pvault_query::reader::ViolationSeverityTier::ConservativeWarning
-                    && v.in_cofactor_contact)
-        })
-    }
-
-    /// Returns `true` iff any clade violation on this chain was escalated to
-    /// `UltraconservedError` or `ConservativeWarning` (including cofactor-contact violations,
-    /// excluding `CladeDivergenceInfo`; `INV-A3-TRADEOFF-DIAG-2`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn has_escalated_conservation_violation(&self) -> bool {
-        self.violations().iter().any(|v| {
-            matches!(
-                v.severity_tier,
-                pvault_query::reader::ViolationSeverityTier::UltraconservedError
-                    | pvault_query::reader::ViolationSeverityTier::ConservativeWarning
-            )
-        })
-    }
-
-    #[must_use]
-    pub(crate) fn violations(&self) -> &[ConstructColumnViolationDto] {
+    pub(crate) const fn has_confirmed_active_site_defect(&self) -> bool {
         match self {
-            Self::Audited { violations, .. } => violations.as_slice(),
+            Self::Audited {
+                has_confirmed_active_site_defect,
+                ..
+            } => *has_confirmed_active_site_defect,
             Self::NoCluster
             | Self::EmptyWhereFilter
             | Self::UnalignedMismatch { .. }
             | Self::UnrelatedExplicitPin(_)
-            | Self::ShallowClade { .. } => &[],
+            | Self::ShallowClade { .. } => false,
         }
     }
 
-    /// Projects [`Self`] onto a `CroppedCore` span, filtering `Audited.violations` to `span`.
-    /// If cropping removes all violations from a low-diversity (`neff <= 1.5`) or
-    /// twilight-zone shallow (`aligned_pct_id < 40.0%`, `DeepCladeEvidence == None`) cluster,
-    /// degrades to [`Self::ShallowClade`] so `CroppedCore` never emits a false-green PASS
-    /// (`INV-W4A-7`).
+    #[inline]
     #[must_use]
-    pub(crate) fn for_cropped_span(&self, span: ConstructSpan1) -> Self {
-        let cs = span.start_1based();
-        let ce = span.end_1based();
+    pub(crate) const fn tradeoff_conservation_signal(&self) -> TradeoffConservationSignal {
         match self {
             Self::Audited {
-                cluster_homologs,
-                aligned_homologs,
+                tradeoff_signal, ..
+            } => *tradeoff_signal,
+            Self::NoCluster
+            | Self::EmptyWhereFilter
+            | Self::UnalignedMismatch { .. }
+            | Self::UnrelatedExplicitPin(_)
+            | Self::ShallowClade { .. } => TradeoffConservationSignal::None,
+        }
+    }
+
+    /// Computes the Summary-invariant homology verification state (`INV-TRUST-UNVERIFIED-5`).
+    ///
+    /// Strictly requires `Self::Audited` with `target_core_len > 0`, `>= 60%` target-core
+    /// alignment coverage, and finite `>= 30.0%` aligned identity.
+    #[inline]
+    #[must_use]
+    pub(crate) fn verification_state(&self, target_core_len: usize) -> CladeVerificationState {
+        match self {
+            Self::Audited {
                 aligned_cols,
-                neff,
                 aligned_pct_id,
-                aligned_span,
-                unaudited_segments,
-                violations,
-            } => {
-                let safe_neff = Self::sanitize_aligned_neff(*neff);
-                let cropped_violations: Vec<_> = violations
-                    .iter()
-                    .filter(|v| {
-                        v.query_pos_1based
-                            .is_none_or(|p| p.get() >= cs && p.get() <= ce)
-                    })
-                    .cloned()
-                    .collect();
-                let cropped_aligned_span = aligned_span.and_then(|sp| sp.intersect(span));
-                let cropped_aligned_cols = match (aligned_span, cropped_aligned_span) {
-                    (Some(_), Some(c)) => (*aligned_cols).min(c.len_u16()),
-                    (Some(_), None) => 0,
-                    (None, _) => (*aligned_cols).min(span.len_u16()),
-                };
-                let cropped_unaudited: Vec<_> = unaudited_segments
-                    .iter()
-                    .filter_map(|&sp| {
-                        let clipped = sp.intersect(span)?;
-                        (usize::from(clipped.len_u16()) >= 45).then_some(clipped)
-                    })
-                    .collect();
-                if cropped_violations.is_empty()
-                    && let Some(reason) = Self::classify_zero_violation_shallow_reason(
-                        *aligned_homologs,
-                        safe_neff,
-                        *aligned_pct_id,
-                    )
-                {
-                    Self::ShallowClade {
-                        cluster_homologs: (*cluster_homologs).max(*aligned_homologs),
-                        aligned_homologs: *aligned_homologs,
-                        neff: safe_neff,
-                        aligned_pct_id: *aligned_pct_id,
-                        reason,
-                    }
-                } else {
-                    Self::Audited {
-                        cluster_homologs: *cluster_homologs,
-                        aligned_homologs: *aligned_homologs,
-                        aligned_cols: cropped_aligned_cols,
-                        neff: safe_neff,
-                        aligned_pct_id: *aligned_pct_id,
-                        aligned_span: cropped_aligned_span,
-                        unaudited_segments: cropped_unaudited,
-                        violations: cropped_violations,
-                    }
-                }
+                ..
+            } if target_core_len > 0
+                && usize::from(*aligned_cols).saturating_mul(100)
+                    >= target_core_len.saturating_mul(Self::VERIFICATION_MIN_CORE_COV_PCT)
+                && aligned_pct_id.is_finite()
+                && *aligned_pct_id >= Self::VERIFICATION_MIN_ALIGNED_PCT_ID =>
+            {
+                CladeVerificationState::QualifiedDeepClade
             }
-            other => other.clone(),
+            _ => CladeVerificationState::Unverified,
         }
     }
 }
@@ -1421,7 +887,7 @@ impl ResolvedClusterAnchor {
                     clade_outcome,
                 }
             }
-            CladeEvalOutcome::UnalignedMismatch { .. } if !is_explicitly_anchored => {
+            CladeEvalOutcome::UnalignedMismatch if !is_explicitly_anchored => {
                 clear_cluster_identity_annotations(&mut annotations);
                 annotations.compartment_hints.clear();
                 Self::UnmatchedOrphan {
@@ -1429,7 +895,7 @@ impl ResolvedClusterAnchor {
                     clade_outcome: CladeEvalOutcome::NoCluster,
                 }
             }
-            CladeEvalOutcome::UnalignedMismatch { .. } => {
+            CladeEvalOutcome::UnalignedMismatch => {
                 Self::MatchedCluster(Box::new(MatchedClusterAnchorState {
                     annotations,
                     raw_cofactor_hints,
@@ -1568,88 +1034,6 @@ impl ResolvedClusterAnchor {
     }
 }
 
-/// Closed outcome ADT for a single mutagenic rescue track (`PROSS` or `SERp`).
-///
-/// Enforces the non-empty [`Self::Proposed`] invariant through [`Self::from_proposals`] and
-/// [`Self::from_optional_abstention`] so silent empty rescue vectors cannot occur (`INV-W0-3`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum RescueTrackOutcome<T, R> {
-    #[default]
-    NotRequested,
-    Skipped(R),
-    NoneNeeded,
-    Proposed(Vec<T>),
-}
-
-impl<T, R> RescueTrackOutcome<T, R> {
-    /// Maps an empty proposal list to [`Self::NoneNeeded`] and a non-empty list to
-    /// [`Self::Proposed`].
-    #[must_use]
-    pub(crate) fn from_proposals(items: Vec<T>) -> Self {
-        if items.is_empty() {
-            Self::NoneNeeded
-        } else {
-            Self::Proposed(items)
-        }
-    }
-
-    /// Resolves an optional abstention reason first; otherwise delegates to [`Self::from_proposals`].
-    #[must_use]
-    pub(crate) fn from_optional_abstention(items: Vec<T>, abstention: Option<R>) -> Self {
-        match abstention {
-            Some(reason) => Self::Skipped(reason),
-            None => Self::from_proposals(items),
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_skipped(&self) -> bool {
-        matches!(self, Self::Skipped(_))
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn proposals(&self) -> &[T] {
-        match self {
-            Self::Proposed(items) => items.as_slice(),
-            Self::NotRequested | Self::Skipped(_) | Self::NoneNeeded => &[],
-        }
-    }
-}
-
-/// Companion non-mutagenic metadata carried alongside `pross_outcome` and `serp_outcome` so
-/// `ConstructRescueReportDto` is materialized from a single source of truth.
-#[derive(Clone, Debug)]
-pub(crate) struct RescueReportMeta {
-    pub(crate) rescue_note: Option<String>,
-    pub(crate) pross_rescue_source: Option<pvault_3d::ProssRescueSource>,
-}
-
-/// Materializes the wire [`ConstructRescueReportDto`] directly from `pross_outcome`,
-/// `serp_outcome`, and `meta`.
-#[must_use]
-pub(super) fn materialize_construct_rescue_dto(
-    pross_outcome: &RescueTrackOutcome<
-        pvault_3d::ProssRescueMutationDto,
-        crate::rescue::ProssRescueAbstention,
-    >,
-    serp_outcome: &RescueTrackOutcome<pvault_3d::SerpPatchDto, crate::rescue::SerpRescueAbstention>,
-    meta: Option<&RescueReportMeta>,
-) -> Option<ConstructRescueReportDto> {
-    let meta = meta?;
-    let pross_rescue_mutations = pross_outcome.proposals().to_vec();
-    let pross_rescue_source = (!pross_rescue_mutations.is_empty())
-        .then_some(meta.pross_rescue_source)
-        .flatten();
-    Some(ConstructRescueReportDto {
-        pross_rescue_mutations,
-        pross_rescue_source,
-        serp_patches: serp_outcome.proposals().to_vec(),
-        rescue_note: meta.rescue_note.clone(),
-    })
-}
-
 /// Closed 1-byte inter-chain 3D disulfide evaluation coverage state (`INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -1684,129 +1068,41 @@ impl InterchainDisulfideCoverage {
     }
 }
 
-/// Closed 1-byte classifier of why a solvent-exposed free cysteine is protected under the
-/// universal secreted-monomer cysteine invariant (`RW-1`, `size_of::<Option<Self>>() == 1`),
-/// preventing `Cys -> Ser/Ala` mutation advice and `cys_scrubbed` mutations regardless of
-/// `SingleCopy` vs `MultiCopy`.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum MonomericSecretedCysGuardReason {
-    /// Single-copy `FullIgHeavy` (`H1` / `H1L1`) canonical core-hinge `C-x(2)-C` HC–HC disulfide
-    /// cysteine (advises full `H2L2` stoichiometry submission instead of `Ser/Ala` mutation).
-    IgGCoreHingeSingleCopy = 1,
-    /// `Secreted`-intent cysteine on a monomeric template residing in an Ig-constant fold
-    /// (`PF07654` / `C1-set` + `<= 8 aa` C-terminal interchain tail) or `IgG` hinge motif
-    /// (`CPPCP` / `is_igg_core_hinge_cys`), regardless of `SingleCopy` vs `MultiCopy`.
-    IgConstantOrHingeMonomeric = 2,
-    /// `Secreted`-intent cysteine on a monomeric predicted template whose modeled residue has
-    /// decoded `pLDDT < 70` (low-confidence flexible/interchain loop).
-    LowPlddtLoopMonomeric = 3,
-    /// Retained solvent-exposed cysteine whose native covalent intrachain disulfide partner in
-    /// the intact 3D template was excised/unmapped by construct truncation (stoichiometry-
-    /// independent across all non-`Membrane` intents; advises extending construct boundaries to
-    /// restore the excised native disulfide partner rather than mutating to `Ser/Ala`).
-    TruncatedNativeDisulfidePartner = 4,
-}
-
-const _: () = assert!(core::mem::size_of::<MonomericSecretedCysGuardReason>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<MonomericSecretedCysGuardReason>>() == 1);
-
-/// Protected solvent-exposed cysteine entry paired with its closed [`MonomericSecretedCysGuardReason`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ProtectedMonomericSecretedCys {
-    pub(crate) pos: ConstructPos1,
-    pub(crate) reason: MonomericSecretedCysGuardReason,
-}
-
-/// Closed 1-byte guard governing `ODD_CYSTEINE_COUNT_SECRETED` remediation when unmodeled
-/// secreted cysteines reside on a monomeric template (`RW-1`, `size_of::<Option<Self>>() == 1`).
+/// Closed 1-byte guard for `ODD_CYSTEINE_COUNT_SECRETED` when a secreted chain is evaluated on a
+/// monomeric 3D template whose unmodeled cysteines reside in an Ig-constant/hinge region or
+/// unmodeled terminal/flexible loop (`RW-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum UnmodeledSecretedCysGuard {
-    /// Standard unmodeled secreted cysteine parity warning.
     #[default]
     None = 0,
-    /// Unmodeled secreted cysteine(s) on a monomeric Ig-constant/hinge or unmodeled-loop template:
-    /// emit `Info` quaternary/loop verification guidance rather than `Cys -> Ser/Ala` mutation.
     MonomericIgOrUnmodeledLoop = 1,
 }
 
 const _: () = assert!(core::mem::size_of::<UnmodeledSecretedCysGuard>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<UnmodeledSecretedCysGuard>>() == 1);
 
-/// Cohesive borrowed input context for [`SurfaceCysEval::from_surface_audit_with_context`]
-/// (`RW-1`, `RW-3`, `RW-7`), avoiding positional multi-argument / multi-boolean proliferation.
+/// Cohesive borrowed input context for [`SurfaceCysEval::from_surface_audit_with_context`].
 #[derive(Copy, Clone)]
 pub(crate) struct SurfaceCysEvalContext<'a> {
     pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) cofactors: &'a [CofactorAnnotationDto],
     pub(crate) interchain_disulfide_coverage: InterchainDisulfideCoverage,
-    pub(crate) ig_class: super::biology::IgBiologyClass,
-    pub(crate) copy_stoichiometry: super::biology::ChainCopyStoichiometry,
     pub(crate) expressed_residues: &'a [Residue],
-    pub(crate) putative_lowres_conserved_disulfides:
-        &'a [crate::surface_and_rescue::PutativeConservedDisulfidePair],
-    /// Active 1-based slice bounds (`None` on full-length raw views; `Some(rec_span)` on
-    /// `post_crop` views) used to filter `putative_lowres_conserved_disulfides` strictly to
-    /// pairs whose both endpoints reside within the active slice.
-    pub(crate) active_slice_span: Option<ConstructSpan1>,
-    /// Sorted 1-based exposed free Cys positions modeled on a monomeric domain/template (used on
-    /// composite chains where one sibling domain is co-complex experimental while another is
-    /// monomeric; when `interchain_disulfide_coverage != CoComplexEvaluated`, all positions are
-    /// monomeric automatically).
-    pub(crate) monomeric_exposed_cys_1based: &'a [ConstructPos1],
-    /// Sorted 1-based exposed free Cys positions whose modeled predicted-template residue has
-    /// decoded `pLDDT < 70` (`RW-1`).
-    pub(crate) low_plddt_exposed_cys_1based: &'a [ConstructPos1],
-    /// Sorted `PF07654` / `C1-set` Ig-constant domain spans on this chain (`RW-1`).
-    pub(crate) ig_constant_spans: &'a [ConstructSpan1],
-    /// Monomeric-template unmodeled-loop/Ig-constant guard for `ODD_CYSTEINE_COUNT_SECRETED` (`RW-1`).
     pub(crate) unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
-    /// Sorted 1-based expressed positions of retained solvent-exposed cysteines that formed
-    /// covalent SG–SG intrachain disulfides in the intact 3D template with an excised/unmapped
-    /// partner cysteine (`TruncatedNativeDisulfidePartner`).
-    pub(crate) truncated_native_disulfide_cys_1based: &'a [ConstructPos1],
 }
 
 /// Single-authority 3D surface & cysteine redox evaluation outcome (`INV-W0-4`,
-/// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-S3B-DOMAK-FURIN-LINKER-MULTIMER-4`,
-/// `RW-1`, `RW-3`, `RW-7`).
-///
-/// Separates actionable exposed free cysteines from membrane/intent-suppressed exposed free
-/// cysteines, tags universal secreted-monomer protected cysteines (low-pLDDT `< 70` loop,
-/// `PF07654` Ig-constant/tail, or `CPPCP`/`IgG` hinge across `SingleCopy` and `MultiCopy`) so
-/// neither diagnostics nor `cys_scrubbed` advise `Cys -> Ser/Ala`, and precomputes cytosolic
-/// disulfide actionability strictly outside `diagnostics/`.
+/// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`).
 #[derive(Clone, Debug, Default)]
 pub(crate) enum SurfaceCysEval {
     #[default]
     Skipped,
     Audited {
-        actionable_exposed_free_cys: Vec<pvault_3d::ExposedFreeCysDto>,
-        actionable_exposed_free_cys_total_count: u16,
-        suppressed_exposed_free_cys_count: u16,
-        /// Unique `ExposedFreeThiol` endpoints suppressed by `putative_lowres_conserved_disulfides`
-        /// (strictly disjoint from `suppressed_exposed_free_cys_count` membrane suppression; `0`
-        /// under `Membrane` intent; `1` for Exposed+Buried, `2` for Exposed+Exposed).
-        putative_disulfide_suppressed_exposed_count: u16,
-        /// Putative conserved intrachain disulfide pairs in the active slice on lower-resolution
-        /// (`> 2.2 Å`) or homolog (`< 98%` ID) templates (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
-        putative_lowres_conserved_disulfides:
-            Vec<crate::surface_and_rescue::PutativeConservedDisulfidePair>,
-        /// Subset of `actionable_exposed_free_cys` protected from `Cys -> Ser/Ala` mutation under
-        /// `RW-1` (monomeric low-pLDDT `< 70` loops, Ig-constant `PF07654` + tail, and `IgG` hinge
-        /// `CPPCP` across both `SingleCopy` and `MultiCopy`).
-        protected_monomeric_secreted_cys: Vec<ProtectedMonomericSecretedCys>,
-        /// Monomeric-template unmodeled-loop/Ig-constant guard for `ODD_CYSTEINE_COUNT_SECRETED`.
+        exposed_free_cys_total_count: u16,
         unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
         disulfide_pairs_total_count: u16,
-        /// Structural intra-chain disulfide pairs (excluding catalytic `C-x-x-C` and verified
-        /// flavoprotein `C-x(4)-C` dithiols), plus any untruncated overflow beyond the 16-entry
-        /// `disulfide_pairs` DTO counted conservatively as structural.
         structural_disulfide_pairs_count: u16,
-        /// Exact pre-classified structural intra-chain disulfide pairs (excluding catalytic
-        /// `C-x-x-C` and verified flavoprotein `C-x(4)-C` dithiols) for zero-reclassification
-        /// Stage-4 diagnostic rendering (`INV-AUDIT-WRITEONLY-SINK-1`).
         structural_disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto>,
         interchain_disulfide_cys_count: u16,
         metal_coordinated_cys_count: u16,
@@ -1838,144 +1134,7 @@ fn resolve_pair_disulfide_redox_context(
     }
 }
 
-fn collect_protected_monomeric_secreted_cys(
-    actionable_exposed_free_cys: &[pvault_3d::ExposedFreeCysDto],
-    ctx: &SurfaceCysEvalContext<'_>,
-) -> Vec<ProtectedMonomericSecretedCys> {
-    if ctx.intent == ConstructCompartmentIntent::Membrane {
-        return Vec::new();
-    }
-    let single_copy_full_hc = ctx.ig_class.is_full_ig_heavy()
-        && ctx.copy_stoichiometry == super::biology::ChainCopyStoichiometry::SingleCopy;
-    let whole_chain_monomeric =
-        ctx.interchain_disulfide_coverage != InterchainDisulfideCoverage::CoComplexEvaluated;
-
-    let mut protected = Vec::new();
-    for c in actionable_exposed_free_cys {
-        let pos = c.residue_1based;
-        if ctx
-            .truncated_native_disulfide_cys_1based
-            .binary_search(&pos)
-            .is_ok()
-        {
-            protected.push(ProtectedMonomericSecretedCys {
-                pos,
-                reason: MonomericSecretedCysGuardReason::TruncatedNativeDisulfidePartner,
-            });
-            continue;
-        }
-        if single_copy_full_hc
-            && crate::linkers_orthologs::is_igg_core_hinge_cys(ctx.expressed_residues, pos)
-        {
-            protected.push(ProtectedMonomericSecretedCys {
-                pos,
-                reason: MonomericSecretedCysGuardReason::IgGCoreHingeSingleCopy,
-            });
-            continue;
-        }
-        if ctx.intent != ConstructCompartmentIntent::Secreted {
-            continue;
-        }
-        let is_monomeric =
-            whole_chain_monomeric || ctx.monomeric_exposed_cys_1based.binary_search(&pos).is_ok();
-        if !is_monomeric {
-            continue;
-        }
-        if is_cppcp_or_igg_hinge_cys(ctx.expressed_residues, pos)
-            || is_in_ig_constant_or_tail(ctx.ig_constant_spans, pos)
-        {
-            protected.push(ProtectedMonomericSecretedCys {
-                pos,
-                reason: MonomericSecretedCysGuardReason::IgConstantOrHingeMonomeric,
-            });
-        } else if ctx.low_plddt_exposed_cys_1based.binary_search(&pos).is_ok() {
-            protected.push(ProtectedMonomericSecretedCys {
-                pos,
-                reason: MonomericSecretedCysGuardReason::LowPlddtLoopMonomeric,
-            });
-        }
-    }
-    protected
-}
-
-struct PartitionedExposedFreeCys {
-    actionable: Vec<pvault_3d::ExposedFreeCysDto>,
-    actionable_total_count: u16,
-    suppressed_count: u16,
-    putative_suppressed_count: u16,
-    active_putative: Vec<crate::surface_and_rescue::PutativeConservedDisulfidePair>,
-}
-
-fn partition_exposed_free_cys(
-    s: &ChainSurfaceAuditDto,
-    ctx: &SurfaceCysEvalContext<'_>,
-) -> PartitionedExposedFreeCys {
-    let total_exposed = s
-        .exposed_free_cysteines_total_count
-        .max(u16::try_from(s.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
-    if ctx.intent == ConstructCompartmentIntent::Membrane {
-        // Under Membrane intent all `total_exposed` Cys are already membrane-suppressed;
-        // keep `putative_suppressed_count = 0` so handshake-lemma parity never double-counts
-        // suppressed endpoints (`INV-3D-PUTATIVE-CONSERVED-DISULFIDE-LOWRES-2`).
-        return PartitionedExposedFreeCys {
-            actionable: Vec::new(),
-            actionable_total_count: 0,
-            suppressed_count: total_exposed,
-            putative_suppressed_count: 0,
-            active_putative: Vec::new(),
-        };
-    }
-    let active_putative: Vec<crate::surface_and_rescue::PutativeConservedDisulfidePair> = ctx
-        .putative_lowres_conserved_disulfides
-        .iter()
-        .copied()
-        .filter(|pair| {
-            ctx.active_slice_span.is_none_or(|span| {
-                span.contains(pair.res_i_1based) && span.contains(pair.res_j_1based)
-            })
-        })
-        .collect();
-    let mut putative_exposed_endpoints: Vec<ConstructPos1> =
-        Vec::with_capacity(active_putative.len().saturating_mul(2));
-    for pair in &active_putative {
-        if pair.res_i_exposed {
-            putative_exposed_endpoints.push(pair.res_i_1based);
-        }
-        if pair.res_j_exposed {
-            putative_exposed_endpoints.push(pair.res_j_1based);
-        }
-    }
-    putative_exposed_endpoints.sort_unstable();
-    putative_exposed_endpoints.dedup();
-    let putative_suppressed_exposed = u16::try_from(putative_exposed_endpoints.len())
-        .unwrap_or(u16::MAX)
-        .min(total_exposed);
-    let actionable: Vec<pvault_3d::ExposedFreeCysDto> = s
-        .exposed_free_cysteines
-        .iter()
-        .copied()
-        .filter(|c| {
-            !active_putative
-                .iter()
-                .any(|pair| pair.contains(c.residue_1based))
-        })
-        .collect();
-    let filtered_len_u16 = u16::try_from(actionable.len()).unwrap_or(u16::MAX);
-    let actionable_total_count = total_exposed
-        .saturating_sub(putative_suppressed_exposed)
-        .max(filtered_len_u16);
-    PartitionedExposedFreeCys {
-        actionable,
-        actionable_total_count,
-        suppressed_count: 0,
-        putative_suppressed_count: total_exposed.saturating_sub(actionable_total_count),
-        active_putative,
-    }
-}
-
 impl SurfaceCysEval {
-    /// Derives [`Self`] in expressed coordinates from the active `surface_audit` and cohesive
-    /// [`SurfaceCysEvalContext`] (`RW-3`, `RW-7`).
     #[must_use]
     pub(crate) fn from_surface_audit_with_context(
         surf: Option<&ChainSurfaceAuditDto>,
@@ -1984,9 +1143,9 @@ impl SurfaceCysEval {
         let Some(s) = surf else {
             return Self::Skipped;
         };
-        let exposed = partition_exposed_free_cys(s, ctx);
-        let protected_monomeric_secreted_cys =
-            collect_protected_monomeric_secreted_cys(&exposed.actionable, ctx);
+        let exposed_free_cys_total_count = s
+            .exposed_free_cysteines_total_count
+            .max(u16::try_from(s.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
         let pairs_len_u16 = u16::try_from(s.disulfide_pairs.len()).unwrap_or(u16::MAX);
         let disulfide_pairs_total_count = s.disulfide_pairs_total_count.max(pairs_len_u16);
         let has_flavin = has_flavin_prosthetic_cofactor(ctx.cofactors);
@@ -2012,7 +1171,6 @@ impl SurfaceCysEval {
             }
         }
         let structural_in_vec = u16::try_from(structural_disulfide_pairs.len()).unwrap_or(u16::MAX);
-        // Fail closed on DTO truncation (> 16 disulfide pairs): unshown pairs are counted as structural.
         let unshown_overflow = disulfide_pairs_total_count.saturating_sub(pairs_len_u16);
         let structural_disulfide_pairs_count = structural_in_vec.saturating_add(unshown_overflow);
         let interchain_disulfide_cys_count = s.interchain_disulfide_cysteines_count;
@@ -2026,12 +1184,7 @@ impl SurfaceCysEval {
             && !has_fes
             && !has_soft_thiolate_metal_cage(ctx.cofactors, s);
         Self::Audited {
-            actionable_exposed_free_cys: exposed.actionable,
-            actionable_exposed_free_cys_total_count: exposed.actionable_total_count,
-            suppressed_exposed_free_cys_count: exposed.suppressed_count,
-            putative_disulfide_suppressed_exposed_count: exposed.putative_suppressed_count,
-            putative_lowres_conserved_disulfides: exposed.active_putative,
-            protected_monomeric_secreted_cys,
+            exposed_free_cys_total_count,
             unmodeled_secreted_cys_guard: ctx.unmodeled_secreted_cys_guard,
             disulfide_pairs_total_count,
             structural_disulfide_pairs_count,
@@ -2041,75 +1194,6 @@ impl SurfaceCysEval {
             buried_free_cys_count: s.buried_free_cysteines_count,
             disulfide_in_cytosolic_actionable,
             interchain_disulfide_coverage: ctx.interchain_disulfide_coverage,
-        }
-    }
-}
-
-/// Exhaustive outcome ADT for inter-domain linker auditing (`INV-W0-4`).
-///
-/// Distinguishes adjacent/overlapping domain pairs (`max_gap_aa < 4`) from multi-domain chains
-/// that have a gap `>= 4 aa` whose candidate linkers were filtered out by target-core/3D boundary
-/// or length (`4..=60 aa`) rules.
-#[derive(Clone, Debug, Default)]
-pub(crate) enum LinkerEvalOutcome {
-    #[default]
-    Unannotated,
-    SingleDomain {
-        label: String,
-        span: ConstructSpan1,
-    },
-    AdjacentOrOverlapping {
-        domain_count: usize,
-    },
-    FilteredOut {
-        domain_count: usize,
-        max_gap_aa: u16,
-    },
-    Audited(Vec<InterDomainLinkerAuditDto>),
-}
-
-impl LinkerEvalOutcome {
-    const MIN_INTER_DOMAIN_GAP_AA: u16 = 4;
-
-    /// Builds [`Self`] from resolved domains and surviving inter-domain linkers using
-    /// permutation-invariant sorted span gap calculation.
-    #[must_use]
-    pub(crate) fn from_domains_and_linkers(
-        domains: &[ConstructDomainSpanDto],
-        linkers: Vec<InterDomainLinkerAuditDto>,
-    ) -> Self {
-        if !linkers.is_empty() {
-            return Self::Audited(linkers);
-        }
-        match domains {
-            [] => Self::Unannotated,
-            [single] => Self::SingleDomain {
-                label: single.label.clone(),
-                span: single.span,
-            },
-            many => {
-                let mut spans: Vec<ConstructSpan1> = many.iter().map(|d| d.span).collect();
-                spans.sort_unstable_by_key(|s| (s.start_1based(), s.end_1based()));
-                let mut running_max_end = spans[0].end_1based();
-                let mut max_gap_aa = 0u16;
-                for span in &spans[1..] {
-                    let gap = span
-                        .start_1based()
-                        .saturating_sub(running_max_end.saturating_add(1));
-                    max_gap_aa = max_gap_aa.max(gap);
-                    running_max_end = running_max_end.max(span.end_1based());
-                }
-                if max_gap_aa >= Self::MIN_INTER_DOMAIN_GAP_AA {
-                    Self::FilteredOut {
-                        domain_count: many.len(),
-                        max_gap_aa,
-                    }
-                } else {
-                    Self::AdjacentOrOverlapping {
-                        domain_count: many.len(),
-                    }
-                }
-            }
         }
     }
 }
@@ -2214,7 +1298,7 @@ impl TagCassetteOutcome {
     /// Derives [`Self`] deterministically from `profile`, filtering out
     /// [`TerminalTagKind::SignalPeptide`] and endogenous `"Signal peptidase I"` cleavage.
     #[must_use]
-    pub(crate) fn from_cleavage_profile(profile: &CleavageMatureProfileDto) -> Self {
+    pub(crate) fn from_cleavage_profile(profile: &AuditCleavageProfileDto) -> Self {
         let synthetic_tags: Vec<DetectedTerminalTagDto> = profile
             .detected_tags
             .iter()
@@ -2310,18 +1394,6 @@ impl VaultDepthClass {
         matches!(self, Self::DeepHomologOrMetagenomic)
     }
 
-    /// Concise trailing retry clause shared across PROSS/SERp rescue skip messages
-    /// (`INV-W3B-VAULT-AWARE-HINT-4`).
-    #[inline]
-    #[must_use]
-    pub(crate) const fn deeper_vault_retry_clause(self) -> &'static str {
-        if self.is_deep() {
-            ""
-        } else {
-            "; retry against a deeper homologous vault (e.g. 'uniref30_2601')"
-        }
-    }
-
     /// Standalone remediation sentence for shallow/missing clade batch/DMS skips
     /// (`INV-W3B-VAULT-AWARE-HINT-4`).
     #[must_use]
@@ -2340,87 +1412,6 @@ impl VaultDepthClass {
     }
 }
 
-/// Closed 1-byte bitmask of uniform report-level opt-out `Skipped` diagnostics collapsed from
-/// per-chain slices into one complex-scoped emission on multi-chain reports (`INV-W1C-7`,
-/// `INV-AUDIT-WRITEONLY-SINK-1`).
-#[repr(transparent)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct ComplexOptOutCollapseMask(u8);
-
-const _: () = assert!(core::mem::size_of::<ComplexOptOutCollapseMask>() == 1);
-
-impl ComplexOptOutCollapseMask {
-    const PROSS_RESCUE: u8 = 0x01;
-    const SECRETED_NGLYC: u8 = 0x02;
-    const CYTOSOLIC_PROTEIN_SOL: u8 = 0x04;
-    const N_DEGRON: u8 = 0x08;
-    const DEFER_ORGANELLE_SKIP: u8 = 0x10;
-
-    pub(crate) const NONE: Self = Self(0);
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn from_prepared_and_policy(
-        prepared: &[super::frames::PreparedChainState],
-        non_dup_count: usize,
-        policy: crate::dto::AuditPolicyContext,
-    ) -> Self {
-        if non_dup_count < 2
-            || prepared
-                .iter()
-                .any(super::frames::PreparedChainState::is_short_circuit)
-        {
-            return Self::NONE;
-        }
-        let mut bits = Self::DEFER_ORGANELLE_SKIP;
-        if !policy.include_rescue {
-            bits |= Self::PROSS_RESCUE;
-        }
-        if policy.intent == ConstructCompartmentIntent::Cytosolic
-            || !policy.effective_host.has_eukaryotic_er_ost()
-        {
-            bits |= Self::SECRETED_NGLYC;
-        }
-        if !policy.runs_ecoli_protein_sol() {
-            bits |= Self::CYTOSOLIC_PROTEIN_SOL;
-        }
-        if policy.intent == ConstructCompartmentIntent::Secreted {
-            bits |= Self::N_DEGRON;
-        }
-        Self(bits)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn collapses_pross_rescue(self) -> bool {
-        (self.0 & Self::PROSS_RESCUE) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn collapses_secreted_nglyc(self) -> bool {
-        (self.0 & Self::SECRETED_NGLYC) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn collapses_cytosolic_protein_sol(self) -> bool {
-        (self.0 & Self::CYTOSOLIC_PROTEIN_SOL) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn collapses_n_degron(self) -> bool {
-        (self.0 & Self::N_DEGRON) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn defers_organelle_skip(self) -> bool {
-        (self.0 & Self::DEFER_ORGANELLE_SKIP) != 0
-    }
-}
-
 /// Closed Stage-3 posterior SP-cleaved N-terminal cysteine calibration adjustment passed into
 /// `diagnostics::surface_and_evolution` (`INV-S2A-3`, `INV-AUDIT-WRITEONLY-SINK-1`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2432,48 +1423,6 @@ pub(crate) enum SpCleavedCysAdjustment {
         evidence: Option<pvault_core::biophysics::CalibratedDiagnosticEvidence>,
     },
     AttachEvidence(pvault_core::biophysics::CalibratedDiagnosticEvidence),
-}
-
-/// Closed slice identity replacing raw `(is_cropped_slice, raw_has_native_leading_sp)` pairs
-/// across `diagnostics_view`, `diagnostics`, `crop_3d`, and `TerminalArchitecture` (`INV-W4-1`,
-/// `INV-SEAM-4`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SliceKind {
-    #[default]
-    FullConstruct,
-    CroppedCore {
-        crop_span: ConstructSpan1,
-        raw_has_native_leading_sp: bool,
-    },
-}
-
-impl SliceKind {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_cropped(self) -> bool {
-        matches!(self, Self::CroppedCore { .. })
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn crop_span(self) -> Option<ConstructSpan1> {
-        match self {
-            Self::FullConstruct => None,
-            Self::CroppedCore { crop_span, .. } => Some(crop_span),
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn suppresses_missing_sp(self) -> bool {
-        matches!(
-            self,
-            Self::CroppedCore {
-                raw_has_native_leading_sp: true,
-                ..
-            }
-        )
-    }
 }
 
 /// Cohesive stack-`Copy` 1D biophysical context passed from `chain_eval` into Stage-4 diagnostics
@@ -2522,260 +1471,6 @@ impl AuditSuiteRequest {
     #[must_use]
     pub(crate) const fn has_dms(self) -> bool {
         matches!(self, Self::DmsOnly | Self::BatchAndDms)
-    }
-}
-
-/// Closed outcome ADT separating 3D `SAP-8Å` abstention from folded globular soluble pass vs.
-/// extreme-patch warning (carrying the finite `max_sap_8a` directly to eliminate double unwraps;
-/// `INV-AUDIT-GRAVY-UNMODELED-LONG-6`, `INV-AUDIT-ORTHOLOG-RESCUE-GATE-7`).
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) enum HydrophobicSurface3dOutcome {
-    Abstained,
-    Pass,
-    Warning(f32),
-}
-
-/// Minimum mature polypeptide length (`>= 50 aa`) required to emit 1D Kyte–Doolittle
-/// `POSITIVE_GRAVY_HYDROPHOBIC` or `GLOBULAR_ORDER_AND_HYDROPATHY_PASS`
-/// (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`).
-const MIN_GRAVY_DIAGNOSTIC_MATURE_LEN: usize = 50;
-
-#[inline]
-fn effective_gravy_mature_len(
-    chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    one_d_ctx: OneDDiagnosticsContext,
-) -> usize {
-    if intent == ConstructCompartmentIntent::Secreted
-        && let Some(post_sp_len) = one_d_ctx.mature_post_sp_len
-    {
-        usize::from(post_sp_len)
-    } else {
-        chain
-            .cleavage_profile
-            .as_ref()
-            .map_or(chain.seq_len, |cp| usize::from(cp.mature_len))
-    }
-}
-
-#[inline]
-fn effective_eval_gravy(
-    chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    one_d_ctx: OneDDiagnosticsContext,
-) -> Option<f32> {
-    if intent == ConstructCompartmentIntent::Secreted {
-        one_d_ctx.mature_post_sp_gravy.or(chain.gravy)
-    } else {
-        chain.gravy
-    }
-}
-
-/// Single-authority predicate for non-Membrane chains governing `POSITIVE_GRAVY_HYDROPHOBIC`
-/// emission (`INV-AUDIT-GRAVY-UNMODELED-LONG-6`): active strictly with
-/// `effective_mature_len >= 50`, NO 3D structural surface coverage (`surface_audit.is_none()`),
-/// and finite `eval_gravy >= +0.10`.
-#[inline]
-fn active_non_membrane_positive_gravy(
-    chain: &ChainViabilityDto,
-    intent: ConstructCompartmentIntent,
-    one_d_ctx: OneDDiagnosticsContext,
-) -> Option<f32> {
-    if chain.surface_audit.is_some()
-        || effective_gravy_mature_len(chain, intent, one_d_ctx) < MIN_GRAVY_DIAGNOSTIC_MATURE_LEN
-    {
-        return None;
-    }
-    effective_eval_gravy(chain, intent, one_d_ctx).filter(|g| g.is_finite() && *g >= 0.10)
-}
-
-/// Cohesive borrowed input for Stage-1 pre-evaluation of [`PositiveGravyOutcome`] inside
-/// `chain_eval/` (`INV-AUDIT-WRITEONLY-SINK-1`, `INV-AUDIT-GRAVY-UNMODELED-LONG-6`).
-#[derive(Copy, Clone)]
-pub(crate) struct PositiveGravyEvalInput<'a> {
-    pub(crate) chain: &'a ChainViabilityDto,
-    pub(crate) policy: crate::dto::AuditPolicyContext,
-    pub(crate) biology: super::biology::ChainBiologyClass,
-    pub(crate) structural_regime: Structural3dRegime,
-    pub(crate) one_d_ctx: OneDDiagnosticsContext,
-}
-
-/// Closed 8-byte outcome ADT pre-evaluating non-membrane positive GRAVY warning vs.
-/// `GLOBULAR_ORDER_AND_HYDROPATHY_PASS` in `chain_eval/` so Stage-4 `diagnostics/` performs
-/// 100% pure rendering (`INV-AUDIT-WRITEONLY-SINK-1`, `INV-AUDIT-GRAVY-UNMODELED-LONG-6`).
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub(crate) enum PositiveGravyOutcome {
-    #[default]
-    Abstained,
-    PositiveGravyWarning {
-        eval_gravy: f32,
-    },
-    GlobularOrderAndHydropathyPass,
-}
-
-const _: () = assert!(core::mem::size_of::<PositiveGravyOutcome>() <= 8);
-
-impl PositiveGravyOutcome {
-    /// Pre-evaluates [`Self`] with exact precedence: `Membrane` abstains, then unmodeled
-    /// `>= 50 aa` finite `eval_gravy >= +0.10` takes precedence over IDR/low-complexity checks,
-    /// and remaining `>= 50 aa` ordered non-homopolymer chains pass via 3D `SAP-8Å` or 1D GRAVY.
-    #[must_use]
-    pub(crate) fn evaluate(input: &PositiveGravyEvalInput<'_>) -> Self {
-        let intent = input.policy.intent;
-        if intent == ConstructCompartmentIntent::Membrane {
-            return Self::Abstained;
-        }
-        if let Some(eval_gravy) =
-            active_non_membrane_positive_gravy(input.chain, intent, input.one_d_ctx)
-        {
-            return Self::PositiveGravyWarning { eval_gravy };
-        }
-        let is_low_complexity_homopolymer =
-            super::biology::LowComplexityPresentation::from_complexity(input.biology.complexity)
-                .is_some()
-                || input.one_d_ctx.tract_hazards.aromatic_run_span.is_some();
-        if effective_gravy_mature_len(input.chain, intent, input.one_d_ctx)
-            < MIN_GRAVY_DIAGNOSTIC_MATURE_LEN
-            || input.chain.longest_idr >= 50
-            || is_low_complexity_homopolymer
-        {
-            return Self::Abstained;
-        }
-        let hydropathy_pass = if input.chain.surface_audit.is_some() {
-            evaluate_hydrophobic_surface_3d_outcome(
-                input.chain,
-                input.policy,
-                input.biology,
-                input.structural_regime,
-            ) == HydrophobicSurface3dOutcome::Pass
-        } else {
-            input.chain.tm_helices == 0
-                && !input.biology.topology.is_multi_pass_tm()
-                && !input.biology.topology.is_outer_membrane_beta_barrel()
-                && !input.structural_regime.is_severed_globular_core()
-                && effective_eval_gravy(input.chain, intent, input.one_d_ctx)
-                    .is_some_and(|g| g.is_finite() && g < 0.10)
-        };
-        if hydropathy_pass {
-            Self::GlobularOrderAndHydropathyPass
-        } else {
-            Self::Abstained
-        }
-    }
-}
-
-/// Single-authority 3D `SAP-8Å` hydrophobic surface evaluator (`INV-T1-5`,
-/// `INV-AUDIT-GRAVY-UNMODELED-LONG-6`, `INV-AUDIT-ORTHOLOG-RESCUE-GATE-7`).
-#[inline]
-#[must_use]
-pub(crate) fn evaluate_hydrophobic_surface_3d_outcome(
-    chain: &crate::dto::ChainViabilityDto,
-    policy: crate::dto::AuditPolicyContext,
-    biology: super::biology::ChainBiologyClass,
-    structural_regime: Structural3dRegime,
-) -> HydrophobicSurface3dOutcome {
-    if policy.intent == ConstructCompartmentIntent::Membrane
-        || biology.topology.is_outer_membrane_beta_barrel()
-        || biology.topology.is_multi_pass_tm()
-        || chain.tm_helices > 0
-        || !structural_regime.is_intact_folded_with_surface()
-    {
-        return HydrophobicSurface3dOutcome::Abstained;
-    }
-    let Some(surf) = chain.surface_audit.as_ref() else {
-        return HydrophobicSurface3dOutcome::Abstained;
-    };
-    if !surf.max_sap_8a.is_finite() {
-        return HydrophobicSurface3dOutcome::Abstained;
-    }
-    if surf.max_sap_8a >= pvault_3d::EXTREME_SAP_8A_WARNING_THRESHOLD {
-        HydrophobicSurface3dOutcome::Warning(surf.max_sap_8a)
-    } else {
-        HydrophobicSurface3dOutcome::Pass
-    }
-}
-
-/// Closed applicability-domain outcome for cytosolic *E. coli* `Protein-Sol` diagnostics
-/// (`INV-PR3-RW15-CYTOSOLIC-MEMBRANE-RECONCILE-7`, `INV-AUDIT-RETIRE-PSOL-MODERATE-4`).
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) enum ProteinSolAuditOutcome {
-    SkippedNonCytosolicIntent(ConstructCompartmentIntent),
-    SkippedNonEcoliHost(pvault_core::biophysics::EffectiveExpressionHost),
-    SkippedOuterMembraneBetaBarrel,
-    SkippedLowComplexity(super::biology::LowComplexityPresentation),
-    SkippedSegLowComplexity { shannon_entropy_bits: f32 },
-    SkippedTooShortCanonical { canonical_len: u16 },
-    SkippedMultiPassTm { tm_helices: u8 },
-    SkippedTmPresent { tm_helices: u8 },
-    SkippedTooShortMature { mature_len: u16 },
-    NonFiniteAbstain,
-    LowSolubility { score: f32 },
-    Pass,
-}
-
-/// Single-authority applicability and threshold evaluator for cytosolic `Protein-Sol` diagnostics.
-#[must_use]
-pub(crate) fn evaluate_protein_sol_audit_outcome(
-    chain: &crate::dto::ChainViabilityDto,
-    policy: crate::dto::AuditPolicyContext,
-    biology: super::biology::ChainBiologyClass,
-    crop_decision: &CropDecision,
-    protein_sol_outcome: Option<pvault_core::biophysics::ProteinSolEvalOutcome>,
-) -> ProteinSolAuditOutcome {
-    use pvault_core::biophysics::{PROTEIN_SOL_LOW_THRESHOLD, ProteinSolEvalOutcome};
-
-    if policy.intent != ConstructCompartmentIntent::Cytosolic {
-        return ProteinSolAuditOutcome::SkippedNonCytosolicIntent(policy.intent);
-    }
-    if !policy.effective_host.is_ecoli() {
-        return ProteinSolAuditOutcome::SkippedNonEcoliHost(policy.effective_host);
-    }
-    if biology.topology.is_outer_membrane_beta_barrel() {
-        return ProteinSolAuditOutcome::SkippedOuterMembraneBetaBarrel;
-    }
-    if let Some(low_cx) =
-        super::biology::LowComplexityPresentation::from_complexity(biology.complexity)
-    {
-        return ProteinSolAuditOutcome::SkippedLowComplexity(low_cx);
-    }
-    match protein_sol_outcome {
-        Some(ProteinSolEvalOutcome::SkippedLowComplexity {
-            shannon_entropy_bits,
-        }) => {
-            return ProteinSolAuditOutcome::SkippedSegLowComplexity {
-                shannon_entropy_bits,
-            };
-        }
-        Some(ProteinSolEvalOutcome::SkippedTooShort { canonical_len }) => {
-            return ProteinSolAuditOutcome::SkippedTooShortCanonical { canonical_len };
-        }
-        None | Some(ProteinSolEvalOutcome::Scored(_)) => {}
-    }
-    if crop_decision.is_multipass_unpartitionable() || biology.topology.is_multi_pass_tm() {
-        return ProteinSolAuditOutcome::SkippedMultiPassTm {
-            tm_helices: chain.tm_helices,
-        };
-    }
-    if chain.tm_helices >= 1 {
-        return ProteinSolAuditOutcome::SkippedTmPresent {
-            tm_helices: chain.tm_helices,
-        };
-    }
-    let Some(score) = chain.protein_sol_score else {
-        return ProteinSolAuditOutcome::SkippedTooShortMature {
-            mature_len: chain
-                .cleavage_profile
-                .as_ref()
-                .map_or(0, |cp| cp.mature_len),
-        };
-    };
-    if !score.is_finite() {
-        return ProteinSolAuditOutcome::NonFiniteAbstain;
-    }
-    if score < PROTEIN_SOL_LOW_THRESHOLD {
-        ProteinSolAuditOutcome::LowSolubility { score }
-    } else {
-        ProteinSolAuditOutcome::Pass
     }
 }
 
@@ -2907,10 +1602,7 @@ impl SurfaceCysEval {
             return None;
         }
         let Self::Audited {
-            actionable_exposed_free_cys,
-            actionable_exposed_free_cys_total_count,
-            suppressed_exposed_free_cys_count,
-            putative_disulfide_suppressed_exposed_count,
+            exposed_free_cys_total_count,
             disulfide_pairs_total_count,
             interchain_disulfide_cys_count,
             metal_coordinated_cys_count,
@@ -2924,12 +1616,8 @@ impl SurfaceCysEval {
             .saturating_mul(2)
             .saturating_add(usize::from(*interchain_disulfide_cys_count))
             .saturating_add(usize::from(*metal_coordinated_cys_count));
-        let exposed_free_total = usize::from(*actionable_exposed_free_cys_total_count)
-            .max(actionable_exposed_free_cys.len())
-            .saturating_add(usize::from(*suppressed_exposed_free_cys_count))
-            .saturating_add(usize::from(*putative_disulfide_suppressed_exposed_count));
         let accounted_3d_cys = bonded_3d_cys
-            .saturating_add(exposed_free_total)
+            .saturating_add(usize::from(*exposed_free_cys_total_count))
             .saturating_add(usize::from(*buried_free_cys_count));
         let post_sp_total = usize::from(post_sp_cys_count);
         let unmodeled_cys = post_sp_total.saturating_sub(accounted_3d_cys);
@@ -3046,104 +1734,5 @@ mod tests {
             );
         }
         assert_eq!(VaultDepthClass::classify_name(None), None);
-    }
-
-    #[test]
-    fn positive_gravy_outcome_enforces_precedence_nan_secreted_override_and_3d_gate() {
-        use crate::chain_eval::biology::{
-            ChainBiologyClass, SequenceComplexityClass, TractHazards,
-        };
-        use crate::dto::AuditPolicyContext;
-
-        let mut base = crate::tests::fixtures::test_stub_chain(1, "gravy_test", 120);
-        base.gravy = Some(0.25);
-        base.longest_idr = 60;
-        let cyto = AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic);
-        let mem = AuditPolicyContext::for_intent(ConstructCompartmentIntent::Membrane);
-        let sec = AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted);
-        let normal_bio = ChainBiologyClass::default();
-
-        // 1. Membrane always abstains.
-        assert_eq!(
-            PositiveGravyOutcome::evaluate(&PositiveGravyEvalInput {
-                chain: &base,
-                policy: mem,
-                biology: normal_bio,
-                structural_regime: Structural3dRegime::UnmodeledNo3d,
-                one_d_ctx: OneDDiagnosticsContext::default(),
-            }),
-            PositiveGravyOutcome::Abstained
-        );
-
-        // 2. Positive GRAVY >= +0.10 takes precedence even when longest_idr >= 50 and low-complexity.
-        let mut low_cx_bio = normal_bio;
-        low_cx_bio.complexity = SequenceComplexityClass::LowComplexity {
-            shannon_entropy_milli_bits: Some(400),
-        };
-        assert_eq!(
-            PositiveGravyOutcome::evaluate(&PositiveGravyEvalInput {
-                chain: &base,
-                policy: cyto,
-                biology: low_cx_bio,
-                structural_regime: Structural3dRegime::UnmodeledNo3d,
-                one_d_ctx: OneDDiagnosticsContext {
-                    tract_hazards: TractHazards {
-                        aromatic_run_span: ConstructSpan1::from_raw_1based(10, 25),
-                        ..TractHazards::default()
-                    },
-                    ..OneDDiagnosticsContext::default()
-                },
-            }),
-            PositiveGravyOutcome::PositiveGravyWarning { eval_gravy: 0.25 }
-        );
-
-        // 3. Non-finite GRAVY abstains (neither warning nor pass).
-        let mut nan_chain = base.clone();
-        nan_chain.gravy = Some(f32::NAN);
-        nan_chain.longest_idr = 0;
-        assert_eq!(
-            PositiveGravyOutcome::evaluate(&PositiveGravyEvalInput {
-                chain: &nan_chain,
-                policy: cyto,
-                biology: normal_bio,
-                structural_regime: Structural3dRegime::UnmodeledNo3d,
-                one_d_ctx: OneDDiagnosticsContext::default(),
-            }),
-            PositiveGravyOutcome::Abstained
-        );
-
-        // 4. Short mature length (< 50 aa) abstains under Secreted post-SP length override.
-        assert_eq!(
-            PositiveGravyOutcome::evaluate(&PositiveGravyEvalInput {
-                chain: &base,
-                policy: sec,
-                biology: normal_bio,
-                structural_regime: Structural3dRegime::UnmodeledNo3d,
-                one_d_ctx: OneDDiagnosticsContext {
-                    mature_post_sp_gravy: Some(0.45),
-                    mature_post_sp_len: Some(49),
-                    ..OneDDiagnosticsContext::default()
-                },
-            }),
-            PositiveGravyOutcome::Abstained
-        );
-
-        // 5. Ordered 1D soluble chain with Secreted post-SP GRAVY < 0.10 passes.
-        let mut ordered = base;
-        ordered.longest_idr = 0;
-        assert_eq!(
-            PositiveGravyOutcome::evaluate(&PositiveGravyEvalInput {
-                chain: &ordered,
-                policy: sec,
-                biology: normal_bio,
-                structural_regime: Structural3dRegime::UnmodeledNo3d,
-                one_d_ctx: OneDDiagnosticsContext {
-                    mature_post_sp_gravy: Some(-0.20),
-                    mature_post_sp_len: Some(90),
-                    ..OneDDiagnosticsContext::default()
-                },
-            }),
-            PositiveGravyOutcome::GlobularOrderAndHydropathyPass
-        );
     }
 }

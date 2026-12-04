@@ -434,16 +434,14 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
             .all(|e| e["composite_score"].as_f64().is_some_and(|v| v > 0.0))
     );
     assert!(
-        exported_val["chains"][0]["construct_rescue"]
-            .get("n_degron_audit")
-            .is_none(),
-        "duplicate construct_rescue.n_degron_audit must be omitted on wire"
+        exported_val["chains"][0].get("construct_rescue").is_none(),
+        "retired construct_rescue must be absent on wire"
     );
     assert!(
         exported_val["chains"][0]["cleavage_profile"]
             .get("mature_n_degron")
             .is_none(),
-        "uncleaved native N-terminus must omit mature_n_degron (`INV-AUDIT-NDEGRON-CLEAVED-ONLY-5`)"
+        "retired mature_n_degron must be absent on wire"
     );
     assert!(
         exported_val["chains"][0]["epistasis"]["top_couplings"]
@@ -508,22 +506,11 @@ fn assert_wave2_tm_span_and_crop<S: pvault_storage::backend::VaultStorage>(
     } else {
         "TM_ANCHOR_IN_SECRETED"
     };
-    let (issues_val, crop_obj, skipped_val) = if let Some(handle) =
-        payload["report_handle"].as_str()
-    {
+    let issues_val = if let Some(handle) = payload["report_handle"].as_str() {
         let iss = read_mcp_resource_json_doc(mcp, &format!("pvault://audit/@{handle}/issues"))?;
-        let ch1 = read_mcp_resource_json_doc(mcp, &format!("pvault://audit/@{handle}/chain/1"))?;
-        (
-            iss["issues"].clone(),
-            ch1["chain"]["soluble_core_crop"].clone(),
-            ch1["skipped_checks"].clone(),
-        )
+        iss["issues"].clone()
     } else {
-        (
-            payload["issues"].clone(),
-            payload["chains"][0]["soluble_core_crop"].clone(),
-            payload["checks"]["skipped"].clone(),
-        )
+        payload["issues"].clone()
     };
     let issues = issues_val.as_array().expect("issues array");
     let tm_diag = issues
@@ -535,23 +522,6 @@ fn assert_wave2_tm_span_and_crop<S: pvault_storage::backend::VaultStorage>(
         tm_diag["span"]["end"].as_u64().expect("end"),
     );
     assert!(s0 >= 130 && s1 <= 170 && s0 <= s1, "bad TM span: {tm_diag}");
-    if intent == "secreted" {
-        let crop_end = crop_obj["recommended_span"]["end"].as_u64().expect("end");
-        assert!(s0 > crop_end, "TM span [{s0}, {s1}] must follow {crop_end}");
-        assert_eq!(
-            tm_diag["action_payload"].as_str(),
-            Some(format!("1:{crop_end}").as_str())
-        );
-    } else {
-        assert!(!crop_obj["crop_applied"].as_bool().unwrap_or(false));
-        assert!(
-            skipped_val
-                .as_array()
-                .expect("checks.skipped")
-                .iter()
-                .any(|d| d["code"].as_str() == Some("SOLUBLE_CORE_CROP_SKIPPED"))
-        );
-    }
     Ok(())
 }
 
@@ -780,11 +750,11 @@ fn test_evaluate_construct_de_novo_and_cluster_parity() -> anyhow::Result<()> {
     assert!(denovo_val.get("cluster_id").is_none());
     assert_eq!(denovo_val["chains"].as_array().map(Vec::len), Some(1));
     assert!(
-        denovo_val["checks"]["skipped"]
+        denovo_val["issues"]
             .as_array()
-            .expect("checks.skipped")
+            .expect("issues")
             .iter()
-            .any(|d| d["code"].as_str() == Some("CLADE_CONSERVATION_SKIPPED"))
+            .any(|d| d["code"].as_str() == Some("ORPHAN_UNVERIFIED_NOVEL_FOLD"))
     );
 
     let ep_val = mcp.call_tool(
@@ -2911,7 +2881,7 @@ fn test_mcp_chainsaw_include_rescue_rejected_and_charge_curve_stripped() -> anyh
     let mut mcp = crate::McpServer::with_shared(std::sync::Arc::clone(&fix.reader))
         .with_structure_vault(std::sync::Arc::clone(&fix.p3d));
 
-    // 1. Item 11: MCP rejects benched `include_rescue` with an explicit migration hint
+    // 1. MCP rejects retired `include_rescue` with a non-REST migration hint
     let err = mcp
         .call_tool(
             "pvault_evaluate_construct",
@@ -2920,11 +2890,13 @@ fn test_mcp_chainsaw_include_rescue_rejected_and_charge_curve_stripped() -> anyh
                 "include_rescue": true,
             }),
         )
-        .expect_err("MCP must reject benched include_rescue");
+        .expect_err("MCP must reject retired include_rescue");
     let err_msg = err.to_string();
     assert!(
-        err_msg.contains("include_rescue") && err_msg.contains("REST"),
-        "expected migration hint mentioning include_rescue + REST, got: {err_msg}"
+        err_msg.contains("include_rescue")
+            && err_msg.contains("removed")
+            && !err_msg.contains("REST"),
+        "expected non-REST removal hint mentioning include_rescue, got: {err_msg}"
     );
 
     // 2. Item 25 + 10 + 21 + 24: MCP evaluate_construct wire output omits charge_curve_ph55_95,

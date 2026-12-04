@@ -705,9 +705,6 @@ pub(crate) struct AuditArgs {
     /// Opt-in co-evolutionary APC epistasis & 3D/MSA fitness scoring (default `false` for sequence audits, `true` for cluster-only lookups; accepts `--include-epistasis[=true|false]`)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub(crate) include_epistasis: Option<bool>,
-    /// Include sequence-mutating construct rescue variants (`E16` PROSS/SolubleMPNN, `E18` `SERp`, `Cys`-scrub)
-    #[arg(long, visible_alias = "rescue")]
-    pub(crate) include_rescue: bool,
     /// Detail verbosity tier (`summary`, `standard`, or `full`; default `standard`)
     #[arg(long, value_enum, ignore_case = true, default_value_t = CliAuditDetail::Standard)]
     pub(crate) detail: CliAuditDetail,

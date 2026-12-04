@@ -7,8 +7,7 @@
 
 use super::codes::{AuditPassCode, AuditSkippedCode};
 use crate::dto::{
-    AuditChecksSummaryDto, AuditIssueDto, AuditIssueSeverity, ChainPassedChecksDto,
-    DiagnosticActionKind, SkippedCheckDto,
+    AuditChecksSummaryDto, AuditIssueDto, AuditIssueSeverity, ChainPassedChecksDto, SkippedCheckDto,
 };
 use crate::fasta_input::sort_issues_slice;
 use pvault_core::biophysics::ConstructPreFlightStatus;
@@ -37,12 +36,6 @@ pub(in crate::diagnostics) enum CheckEmissionInner {
 pub(crate) struct CheckEmission(pub(in crate::diagnostics) CheckEmissionInner);
 
 impl CheckEmission {
-    #[inline]
-    #[must_use]
-    pub(in crate::diagnostics) const fn issue(issue: AuditIssueDto) -> Self {
-        Self(CheckEmissionInner::Issue(issue))
-    }
-
     #[inline]
     #[must_use]
     pub(in crate::diagnostics) const fn pass_chain(chain_id: u32, code: AuditPassCode) -> Self {
@@ -100,16 +93,6 @@ impl CheckEmission {
         reason: impl Into<String>,
     ) -> Self {
         Self::skipped_chain(chain_id, code, reason)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn chain_id(&self) -> Option<u32> {
-        match &self.0 {
-            CheckEmissionInner::Issue(issue) => issue.chain_id,
-            CheckEmissionInner::Pass(pass) => pass.chain_id,
-            CheckEmissionInner::Skipped(skip) => skip.chain_id,
-        }
     }
 
     #[inline]
@@ -193,7 +176,6 @@ const fn severity_to_preflight_status(sev: AuditIssueSeverity) -> ConstructPreFl
 pub(crate) struct DiagnosticSink {
     emissions: Vec<CheckEmission>,
     preflight_status: ConstructPreFlightStatus,
-    has_crop_core_action: bool,
 }
 
 impl Default for DiagnosticSink {
@@ -210,7 +192,6 @@ impl DiagnosticSink {
         Self {
             emissions: Vec::new(),
             preflight_status: ConstructPreFlightStatus::NoIssuesFound,
-            has_crop_core_action: false,
         }
     }
 
@@ -227,9 +208,6 @@ impl DiagnosticSink {
             self.preflight_status,
             severity_to_preflight_status(issue.severity),
         );
-        if issue.action_kind == Some(DiagnosticActionKind::CropCore) {
-            self.has_crop_core_action = true;
-        }
     }
 
     #[cfg(test)]
@@ -246,22 +224,6 @@ impl DiagnosticSink {
         self.preflight_status
     }
 
-    /// Returns `true` iff any issue emitted into this sink carried `DiagnosticActionKind::CropCore`
-    /// ($O(1)$ monotonic flag inside `crate::diagnostics`).
-    #[inline]
-    #[must_use]
-    pub(in crate::diagnostics) const fn has_crop_core_action(&self) -> bool {
-        self.has_crop_core_action
-    }
-
-    /// Read-only slice access restricted strictly to `crate::diagnostics` (used by post-crop
-    /// deduplication before complex-phase emissions are appended to `raw`).
-    #[inline]
-    #[must_use]
-    pub(in crate::diagnostics) fn as_slice(&self) -> &[CheckEmission] {
-        &self.emissions
-    }
-
     #[cfg(test)]
     #[inline]
     #[must_use]
@@ -273,7 +235,6 @@ impl DiagnosticSink {
     pub(crate) fn extend_from_sink(&mut self, other: Self) {
         self.preflight_status =
             merge_preflight_status(self.preflight_status, other.preflight_status);
-        self.has_crop_core_action |= other.has_crop_core_action;
         self.emissions.extend(other.emissions);
     }
 
@@ -284,6 +245,7 @@ impl DiagnosticSink {
         self.emissions
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::diagnostics) fn emit(&mut self, emission: CheckEmission) {
         if let CheckEmissionInner::Issue(ref issue) = emission.0 {

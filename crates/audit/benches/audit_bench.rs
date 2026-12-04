@@ -365,12 +365,6 @@ fn bench_pfam_seed_audit(c: &mut Criterion, data: &Path) {
         let q = ConstructAuditQuery::new(&fx.fasta).with_vault_name("pfam_a");
         run_query_iter(b, &fx.svc, &q);
     });
-    grp.bench_function("pfam_seed_audit_construct_with_3d_rescue", |b| {
-        let fx = pfam_seed_fixture();
-        let mut q = ConstructAuditQuery::new(&fx.fasta).with_vault_name("pfam_a");
-        q.include_rescue = true;
-        run_query_iter(b, &fx.svc, &q);
-    });
     grp.bench_function("pfam_seed_audit_construct_with_3d_epistasis", |b| {
         let fx = pfam_seed_fixture();
         let mut q = ConstructAuditQuery::new(&fx.fasta).with_vault_name("pfam_a");
@@ -394,22 +388,9 @@ fn bench_sprot_monomer_audit(c: &mut Criterion, data: &Path) {
         let q = ConstructAuditQuery::new(&fx.p53_monomer_fasta).with_vault_name("sprot2503");
         run_query_iter(b, &fx.svc, &q);
     });
-    grp.bench_function("p53_rescue", |b| {
-        let fx = sprot_fixture();
-        let mut q = ConstructAuditQuery::new(&fx.p53_monomer_fasta).with_vault_name("sprot2503");
-        q.include_rescue = true;
-        run_query_iter(b, &fx.svc, &q);
-    });
     grp.bench_function("p53_epistasis", |b| {
         let fx = sprot_fixture();
         let mut q = ConstructAuditQuery::new(&fx.p53_monomer_fasta).with_vault_name("sprot2503");
-        q.include_epistasis = true;
-        run_query_iter(b, &fx.svc, &q);
-    });
-    grp.bench_function("p53_rescue_and_epistasis", |b| {
-        let fx = sprot_fixture();
-        let mut q = ConstructAuditQuery::new(&fx.p53_monomer_fasta).with_vault_name("sprot2503");
-        q.include_rescue = true;
         q.include_epistasis = true;
         run_query_iter(b, &fx.svc, &q);
     });
@@ -431,13 +412,6 @@ fn bench_sprot_multimer_audit(c: &mut Criterion, data: &Path) {
         q.intent = ConstructCompartmentIntent::Secreted;
         run_query_iter(b, &fx.svc, &q);
     });
-    grp.bench_function("heterodimer_1n8z_fab_rescue", |b| {
-        let fx = sprot_fixture();
-        let mut q = ConstructAuditQuery::new(&fx.fab_1n8z_fasta).with_vault_name("sprot2503");
-        q.intent = ConstructCompartmentIntent::Secreted;
-        q.include_rescue = true;
-        run_query_iter(b, &fx.svc, &q);
-    });
     grp.bench_function("heterodimer_1n8z_fab_epistasis", |b| {
         let fx = sprot_fixture();
         let mut q = ConstructAuditQuery::new(&fx.fab_1n8z_fasta).with_vault_name("sprot2503");
@@ -450,21 +424,9 @@ fn bench_sprot_multimer_audit(c: &mut Criterion, data: &Path) {
         let q = ConstructAuditQuery::new(&fx.hb_a2b2_fasta).with_vault_name("sprot2503");
         run_query_iter(b, &fx.svc, &q);
     });
-    grp.bench_function("heterotetramer_hb_a2b2_rescue", |b| {
-        let fx = sprot_fixture();
-        let mut q = ConstructAuditQuery::new(&fx.hb_a2b2_fasta).with_vault_name("sprot2503");
-        q.include_rescue = true;
-        run_query_iter(b, &fx.svc, &q);
-    });
     grp.bench_function("homodimer_sod1_default", |b| {
         let fx = sprot_fixture();
         let q = ConstructAuditQuery::new(&fx.sod1_homodimer_fasta).with_vault_name("sprot2503");
-        run_query_iter(b, &fx.svc, &q);
-    });
-    grp.bench_function("homodimer_sod1_rescue", |b| {
-        let fx = sprot_fixture();
-        let mut q = ConstructAuditQuery::new(&fx.sod1_homodimer_fasta).with_vault_name("sprot2503");
-        q.include_rescue = true;
         run_query_iter(b, &fx.svc, &q);
     });
     grp.finish();

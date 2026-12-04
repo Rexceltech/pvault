@@ -100,7 +100,6 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         max_active_cols: None,
         top_k: 8,
         include_epistasis: None,
-        include_rescue: true,
         detail: crate::CliAuditDetail::Standard,
         include_curves: None,
         dna_input_mode: crate::CliDnaInputMode::Off,
@@ -195,7 +194,6 @@ fn cmd_audit_formats_info_count_multimer_chain_attribution_and_clean_fitness() {
     let (_tmp, vault_path) = write_test_cli_vault();
     let mut multi_args = default_audit_args(vault_path);
     multi_args.cluster_id = Some(0);
-    multi_args.include_rescue = false;
     multi_args.fasta = Some(
         ">subA [COFACTOR=Zn(2+)]\nMKVLWALLVTFLAGACDEFGHIKW\n>subB\nMADEELLKKADEELLKKADEELLK"
             .to_owned(),

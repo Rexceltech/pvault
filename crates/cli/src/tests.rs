@@ -346,10 +346,10 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "MKTIILSYL",
             flag,
         ]);
-        match parsed.map(|c| c.command) {
-            Ok(Commands::Audit(args)) => assert!(args.include_rescue),
-            other => panic!("expected Audit subcommand for {flag}, got {other:?}"),
-        }
+        assert!(
+            parsed.is_err(),
+            "retired rescue flag {flag} must be rejected by CLI parser"
+        );
     }
 
     let refresh_parsed = Cli::try_parse_from([
