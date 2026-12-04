@@ -12,7 +12,9 @@ use super::{
     with_tls_aligner_scratch,
 };
 use crate::blosum::BLOSUM62_SCORES;
-use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
+use crate::search::stats::{
+    CompositionBiasMode, ScoringMode, TargetCompBiasMode, compute_local_composition_bias,
+};
 use crate::simd::{MAX_I16_SCORE_ONLY_DP_LEN, StripedProfileI32};
 use crate::types::{EntropyBin, Residue};
 
@@ -26,6 +28,15 @@ pub struct SeqAlignmentOptions<'a> {
     pub scoring_mode: ScoringMode,
     pub centroid_entropy_bins: Option<&'a [EntropyBin]>,
     pub precomputed_comp_bias: Option<&'a [i8]>,
+}
+
+/// Cohesive parameter bundle for two-pass Local Smith–Waterman Gotoh alignment of a 1D BLOSUM62
+/// sequence query against a cluster centroid (`INV-DP-SCORE-GATE-1`, `INV-SIMD-DP-I32-LONG-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct SeqLocalCentroidSpec<'a> {
+    pub opts: SeqAlignmentOptions<'a>,
+    pub pass1_profile: Option<LocalSwPass1Profile<'a>>,
+    pub target_comp_bias: TargetCompBiasMode,
 }
 
 /// Two-pass thresholded affine-gap BLOSUM62 aligner with optional local composition bias
@@ -470,13 +481,13 @@ pub fn score_pass1_seq_local_sw(
 
 /// Aligns `query` against `centroid` via true two-pass Local Smith–Waterman Gotoh BLOSUM62 DP
 /// (`(-11, -1)` affine gaps) with optional hoisted Pass-1 striped profile (`INV-DP-SCORE-GATE-1`,
-/// `INV-SIMD-DP-I32-LONG-1`) and lossless local `SequenceDelta` reconstruction.
+/// `INV-SIMD-DP-I32-LONG-1`), optional target-side `SEG-20` + Hauser (2016) bias rescoring, and
+/// lossless local `SequenceDelta` reconstruction.
 #[must_use]
 pub fn align_query_local_sw_centroid(
     query: &[Residue],
     centroid: &[Residue],
-    opts: SeqAlignmentOptions<'_>,
-    pass1_profile: Option<LocalSwPass1Profile<'_>>,
+    spec: SeqLocalCentroidSpec<'_>,
     scratch: &mut AlignerScratch,
 ) -> Option<CentroidAlignment> {
     let query_len = query.len().min(usize::from(u16::MAX));
@@ -487,6 +498,7 @@ pub fn align_query_local_sw_centroid(
 
     let query_slice = &query[..query_len];
     let centroid_slice = &centroid[..centroid_len];
+    let opts = spec.opts;
 
     if opts.precomputed_comp_bias.is_none() {
         if opts.comp_bias == CompositionBiasMode::LocalSlidingWindow20 {
@@ -506,8 +518,9 @@ pub fn align_query_local_sw_centroid(
                 min_score: opts.min_score,
                 min_pct_id: opts.min_pct_id,
                 comp_bias: bias,
+                target_comp_bias: spec.target_comp_bias,
                 centroid_entropy_bins: opts.centroid_entropy_bins,
-                pass1_profile,
+                pass1_profile: spec.pass1_profile,
                 gate_mode: Pass1GateMode::WhenThresholdOrProfile,
             },
             scratch,
@@ -522,8 +535,9 @@ pub fn align_query_local_sw_centroid(
                 min_score: opts.min_score,
                 min_pct_id: opts.min_pct_id,
                 comp_bias: &comp_bias,
+                target_comp_bias: spec.target_comp_bias,
                 centroid_entropy_bins: opts.centroid_entropy_bins,
-                pass1_profile,
+                pass1_profile: spec.pass1_profile,
                 gate_mode: Pass1GateMode::WhenThresholdOrProfile,
             },
             scratch,
@@ -534,16 +548,15 @@ pub fn align_query_local_sw_centroid(
 }
 
 /// Aligns `query` against `scratch.target_aa` via true two-pass Local Smith–Waterman Gotoh
-/// BLOSUM62 DP with optional hoisted Pass-1 striped profile.
+/// BLOSUM62 DP with optional hoisted Pass-1 striped profile and target-side bias rescoring.
 #[must_use]
 pub fn align_query_local_sw_scratch_target(
     query: &[Residue],
-    opts: SeqAlignmentOptions<'_>,
-    pass1_profile: Option<LocalSwPass1Profile<'_>>,
+    spec: SeqLocalCentroidSpec<'_>,
     scratch: &mut AlignerScratch,
 ) -> Option<CentroidAlignment> {
     let target_aa = core::mem::take(&mut scratch.target_aa);
-    let res = align_query_local_sw_centroid(query, &target_aa, opts, pass1_profile, scratch);
+    let res = align_query_local_sw_centroid(query, &target_aa, spec, scratch);
     scratch.target_aa = target_aa;
     res
 }
@@ -1062,15 +1075,18 @@ mod tests {
         let aln = align_query_local_sw_centroid(
             &query,
             &target,
-            SeqAlignmentOptions {
-                min_pct_id: 30,
-                min_score: 1,
-                comp_bias: CompositionBiasMode::Disabled,
-                scoring_mode: ScoringMode::StandardBlosum62,
-                centroid_entropy_bins: None,
-                precomputed_comp_bias: None,
+            SeqLocalCentroidSpec {
+                opts: SeqAlignmentOptions {
+                    min_pct_id: 30,
+                    min_score: 1,
+                    comp_bias: CompositionBiasMode::Disabled,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: None,
+                    precomputed_comp_bias: None,
+                },
+                pass1_profile: Some(LocalSwPass1Profile::I16(&striped)),
+                target_comp_bias: TargetCompBiasMode::Disabled,
             },
-            Some(LocalSwPass1Profile::I16(&striped)),
             &mut scratch,
         )
         .expect("local SW seq hit");
@@ -1160,15 +1176,18 @@ mod tests {
                 let aln = align_query_local_sw_centroid(
                     &query,
                     &target,
-                    SeqAlignmentOptions {
-                        min_pct_id: 0,
-                        min_score: 1,
-                        comp_bias: mode,
-                        scoring_mode: ScoringMode::StandardBlosum62,
-                        centroid_entropy_bins: None,
-                        precomputed_comp_bias: Some(active_bias),
+                    SeqLocalCentroidSpec {
+                        opts: SeqAlignmentOptions {
+                            min_pct_id: 0,
+                            min_score: 1,
+                            comp_bias: mode,
+                            scoring_mode: ScoringMode::StandardBlosum62,
+                            centroid_entropy_bins: None,
+                            precomputed_comp_bias: Some(active_bias),
+                        },
+                        pass1_profile: Some(LocalSwPass1Profile::I32(&s32)),
+                        target_comp_bias: TargetCompBiasMode::Disabled,
                     },
-                    Some(LocalSwPass1Profile::I32(&s32)),
                     &mut scratch,
                 )
                 .expect("local SW hit");
@@ -1182,18 +1201,347 @@ mod tests {
             align_query_local_sw_centroid(
                 &poly_x,
                 &poly_x,
-                SeqAlignmentOptions {
+                SeqLocalCentroidSpec {
+                    opts: SeqAlignmentOptions {
+                        min_pct_id: 0,
+                        min_score: 1,
+                        comp_bias: CompositionBiasMode::Disabled,
+                        scoring_mode: ScoringMode::StandardBlosum62,
+                        centroid_entropy_bins: None,
+                        precomputed_comp_bias: None,
+                    },
+                    pass1_profile: None,
+                    target_comp_bias: TargetCompBiasMode::Disabled,
+                },
+                &mut scratch,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn target_seg20_and_comp_bias_rejects_sponges_and_short_homopolymers() {
+        use crate::search::stats::{TargetMaskAndBiasState, prepare_target_seg20_and_comp_bias};
+
+        // Normal-complexity acidic/polar helical query (H_20 > 2.8 bits, resembling TFIIE / 5GPY_B)
+        let query =
+            parse_aa("MKELDEQVRKLEEQEITPENQKRALQEMVSKYQHEIEELKDRQTFENQELAGKMPQRYDEVIQELHKEQPD");
+        let mut q_bias = Vec::new();
+        compute_local_composition_bias(&query, &mut q_bias);
+        for b in &mut q_bias {
+            *b = b.saturating_add(1).min(0);
+        }
+        let mut scratch = AlignerScratch::new();
+        let make_spec = |target_comp_bias, min_score| SeqLocalCentroidSpec {
+            opts: SeqAlignmentOptions {
+                min_pct_id: 0,
+                min_score,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: None,
+                precomputed_comp_bias: Some(&q_bias),
+            },
+            pass1_profile: None,
+            target_comp_bias,
+        };
+
+        // 1. Poly-E, Poly-Q, and biased E/K/L coiled-coil sponges must be crushed under target masking
+        for (label, decoy) in [
+            ("poly_e", vec![Residue::E; 45]),
+            ("poly_q", vec![Residue::Q; 45]),
+            (
+                "ekl_sponge",
+                parse_aa("LEEEDEKLEEKKLKEELEEELEEKEKFEELKEEELEKLKKEELKELD"),
+            ),
+        ] {
+            let unmasked = align_query_local_sw_centroid(
+                &query,
+                &decoy,
+                make_spec(TargetCompBiasMode::Disabled, 1),
+                &mut scratch,
+            );
+            assert!(
+                unmasked.as_ref().is_some_and(|a| a.score >= 20),
+                "{label} decoy should score >= 20 without target masking"
+            );
+            let masked = align_query_local_sw_centroid(
+                &query,
+                &decoy,
+                make_spec(TargetCompBiasMode::Seg20AndLocalSlidingWindow20, 20),
+                &mut scratch,
+            );
+            assert!(
+                masked.is_none(),
+                "{label} decoy must be rejected under Seg20AndLocalSlidingWindow20, got {masked:?}"
+            );
+        }
+
+        // 2. Short (<20 aa) poly-E target triggers BiasOnly (no SEG-20 window) and drops score
+        let short_poly_e = vec![Residue::E; 14];
+        let mut tmp_b = Vec::new();
+        assert_eq!(
+            prepare_target_seg20_and_comp_bias(&short_poly_e, &mut tmp_b),
+            TargetMaskAndBiasState::BiasOnly
+        );
+        let short_disabled = align_query_local_sw_centroid(
+            &query,
+            &short_poly_e,
+            make_spec(TargetCompBiasMode::Disabled, 1),
+            &mut scratch,
+        )
+        .expect("short poly-E raw score");
+        let short_biased = align_query_local_sw_centroid(
+            &query,
+            &short_poly_e,
+            make_spec(TargetCompBiasMode::Seg20AndLocalSlidingWindow20, 1),
+            &mut scratch,
+        );
+        assert!(
+            short_biased.map_or(0, |a| a.score) < short_disabled.score,
+            "short <20 aa poly-E target must be penalized by Hauser target bias"
+        );
+    }
+
+    #[test]
+    fn target_seg20_preserves_hybrid_lossless_delta_homologs_and_1d_2d_parity() {
+        use super::super::dp_driver::{
+            fill_local_sw_trace_scalar_with_target_bias, score_pass1_local_sw_with_target_bias,
+        };
+        use crate::delta::decode_sequence;
+        use crate::search::stats::{TargetMaskAndBiasState, prepare_target_seg20_and_comp_bias};
+
+        let query =
+            parse_aa("MKELDAQVRKLEEWGITPENFKRALQDMVSKYGHEIAELKDRVTFENQSLAGKMPWRYDEVIQALHKEFPD");
+        let mut q_bias = Vec::new();
+        compute_local_composition_bias(&query, &mut q_bias);
+        for b in &mut q_bias {
+            *b = b.saturating_add(1).min(0);
+        }
+        let mut scratch = AlignerScratch::new();
+        let make_spec = |target_comp_bias, min_score| SeqLocalCentroidSpec {
+            opts: SeqAlignmentOptions {
+                min_pct_id: 0,
+                min_score,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: None,
+                precomputed_comp_bias: Some(&q_bias),
+            },
+            pass1_profile: None,
+            target_comp_bias,
+        };
+
+        // 1. Hybrid target (poly-E flanks + homologous globular core): aligns to core & lossless decode
+        let mut hybrid = vec![Residue::E; 35];
+        hybrid.extend_from_slice(&query[10..55]);
+        hybrid.extend_from_slice(&[Residue::E; 35]);
+        let hyb_aln = align_query_local_sw_centroid(
+            &query,
+            &hybrid,
+            make_spec(TargetCompBiasMode::Seg20AndLocalSlidingWindow20, 40),
+            &mut scratch,
+        )
+        .expect("hybrid target must align homologous core");
+        let lca = hyb_aln.alignment.as_ref().expect("hybrid CIGAR");
+        assert!(lca.target_span.start_1based() >= 35 && lca.target_span.end_1based() <= 81);
+        assert_eq!(
+            decode_sequence(&query, &hyb_aln.query_to_centroid).expect("lossless hybrid decode"),
+            hybrid
+        );
+
+        // 2. Genuine globular homolog passes cleanly with identical score when Clean
+        let homolog =
+            parse_aa("MKDLNAAVRQLEDFGVSPDNFRRSLQEMITRFGHDIADLKERVSFENQTIAGKLPWRYDDVLQSLHREFPE");
+        let hom_disabled = align_query_local_sw_centroid(
+            &query,
+            &homolog,
+            make_spec(TargetCompBiasMode::Disabled, 40),
+            &mut scratch,
+        )
+        .expect("homolog disabled");
+        let hom_enabled = align_query_local_sw_centroid(
+            &query,
+            &homolog,
+            make_spec(TargetCompBiasMode::Seg20AndLocalSlidingWindow20, 40),
+            &mut scratch,
+        )
+        .expect("homolog enabled");
+        assert!(hom_enabled.score >= hom_disabled.score - 5);
+
+        // 3. 1D/2D bit-exact parity under target bias + scratch capacity reuse & trim
+        let mut tmp_b = Vec::new();
+        let state = prepare_target_seg20_and_comp_bias(&hybrid, &mut tmp_b);
+        assert!(matches!(
+            state,
+            TargetMaskAndBiasState::MaskedOnly | TargetMaskAndBiasState::MaskedAndBiased
+        ));
+        let p1 = score_pass1_local_sw_with_target_bias(
+            &SeqQueryView(&query),
+            &hybrid,
+            &q_bias,
+            &tmp_b,
+            &mut scratch,
+        );
+        let peak = fill_local_sw_trace_scalar_with_target_bias(
+            &SeqQueryView(&query),
+            &hybrid,
+            &q_bias,
+            &tmp_b,
+            &mut scratch,
+        );
+        assert_eq!(p1, peak.score);
+        assert!(scratch.target_comp_bias.capacity() >= hybrid.len());
+        scratch.reset_and_trim_high_water();
+        assert!(scratch.target_comp_bias.is_empty());
+    }
+
+    #[test]
+    fn target_comp_bias_symmetric_envelope_avoids_double_penalization_on_matched_tm_and_coiled_coil()
+     {
+        use crate::search::stats::{TargetMaskAndBiasState, prepare_target_seg20_and_comp_bias};
+
+        // Moderately biased natural hydrophobic TM / amphipathic sequence (H_20 > 2.20, non-zero bias)
+        let biased_domain =
+            parse_aa("LLIAVFLVIALVGLLIAVFMLLIAVFLVIALVGLLIAVFMLLIAVFLVIALVGLLIAVFM");
+        let mut tmp_b = Vec::new();
+        let state = prepare_target_seg20_and_comp_bias(&biased_domain, &mut tmp_b);
+        assert_eq!(
+            state,
+            TargetMaskAndBiasState::BiasOnly,
+            "natural hydrophobic TM domain (H_20 > 2.20) must not trigger SEG-20 masking"
+        );
+        assert!(
+            tmp_b.iter().any(|&b| b < 0),
+            "TM domain must exercise non-zero Hauser target composition bias"
+        );
+        // Every canonical self-match must remain strictly positive (>= +1)
+        for (idx, &res) in biased_domain.iter().enumerate() {
+            let self_score =
+                i32::from(BLOSUM62_SCORES[res.as_usize()][res.as_usize()]) + i32::from(tmp_b[idx]);
+            assert!(
+                self_score >= 1,
+                "canonical self-match must stay >= +1 at pos {idx}, got {self_score}"
+            );
+        }
+
+        // Self-alignment with both query & target bias must equal single-sided query bias (0x double-subtraction)
+        let mut scratch = AlignerScratch::new();
+        let q_only = align_query_local_sw_centroid(
+            &biased_domain,
+            &biased_domain,
+            SeqLocalCentroidSpec {
+                opts: SeqAlignmentOptions {
                     min_pct_id: 0,
                     min_score: 1,
-                    comp_bias: CompositionBiasMode::Disabled,
+                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: None,
+                    precomputed_comp_bias: Some(&tmp_b),
+                },
+                pass1_profile: None,
+                target_comp_bias: TargetCompBiasMode::Disabled,
+            },
+            &mut scratch,
+        )
+        .expect("q-only self alignment");
+        let symmetric = align_query_local_sw_centroid(
+            &biased_domain,
+            &biased_domain,
+            SeqLocalCentroidSpec {
+                opts: SeqAlignmentOptions {
+                    min_pct_id: 0,
+                    min_score: 1,
+                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: None,
+                    precomputed_comp_bias: Some(&tmp_b),
+                },
+                pass1_profile: None,
+                target_comp_bias: TargetCompBiasMode::Seg20AndLocalSlidingWindow20,
+            },
+            &mut scratch,
+        )
+        .expect("symmetric self alignment");
+        assert_eq!(
+            symmetric.score, q_only.score,
+            "symmetric min(Δs_Q, Δs_T) envelope must not double-subtract on matched-composition self-alignment"
+        );
+    }
+
+    #[test]
+    fn soft_masked_simd_traceback_preserves_multidomain_internal_linker_cigar() {
+        // Two ~216-aa conserved globular domains separated by a 20-aa SEG-20 low-complexity linker:
+        // masked drop is < 9.1% of rescored globular homology, so soft-masked SIMD traceback
+        // preserves the clean ungapped internal linker CIGAR while reporting the penalized score.
+        let dom_a = concat!(
+            "MKVTGWDLCHNPQRSYFEIAVLKRTDGHWPCNYFMQISAETVWGKLPDRHCFNYQIMKAV",
+            "RPDWHGFYCMILKNQTVASDEFLRWGHPKCYMNIQTVASDGWRLKPFYHCMNQEIVTSAK",
+            "WPCFHYNMQIGKTVRDALSYEWHGCFMPNQRITVDAGKLPDRHCFNYQIMKAVRPDWHGF",
+            "YCMILKNQTVASDEFLRWGHPKCYMNIQTVASDGWR"
+        );
+        let dom_b = concat!(
+            "CYFMNWQPRGHIKLTAVDSEFWMKPCGYNHQRTLIVDASEFKMWGPHCRYNQITLVDASE",
+            "HNPQRSYFEIAVLKRTDGHWPCNYFMQISAETVWGKLPDRHCFNYQIMKAVRPDWHGFYC",
+            "QMWYFHNGPRKTVLSIDACEWYKFHGMNQRPTVDSLGPHCRYNQITLVDASEHNPQRSYF",
+            "EIAVLKRTDGHWPCNYFMQISAETVWGKLPDRHCFN"
+        );
+        let linker = "EEEEEEEEEEEEEEEEEEEE"; // 20 aa -> SEG-20 fires
+        let full_seq = parse_aa(&format!("{dom_a}{linker}{dom_b}"));
+
+        let mut scratch = AlignerScratch::new();
+        let unmasked = align_query_local_sw_centroid(
+            &full_seq,
+            &full_seq,
+            SeqLocalCentroidSpec {
+                opts: SeqAlignmentOptions {
+                    min_pct_id: 20,
+                    min_score: 1,
+                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
                     scoring_mode: ScoringMode::StandardBlosum62,
                     centroid_entropy_bins: None,
                     precomputed_comp_bias: None,
                 },
-                None,
-                &mut scratch,
-            )
-            .is_none()
+                pass1_profile: None,
+                target_comp_bias: TargetCompBiasMode::Disabled,
+            },
+            &mut scratch,
+        )
+        .expect("unmasked multidomain self-alignment");
+
+        let soft_masked = align_query_local_sw_centroid(
+            &full_seq,
+            &full_seq,
+            SeqLocalCentroidSpec {
+                opts: SeqAlignmentOptions {
+                    min_pct_id: 20,
+                    min_score: 1,
+                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: None,
+                    precomputed_comp_bias: None,
+                },
+                pass1_profile: None,
+                target_comp_bias: TargetCompBiasMode::Seg20AndLocalSlidingWindow20,
+            },
+            &mut scratch,
+        )
+        .expect("soft-masked multidomain self-alignment");
+
+        assert!(
+            soft_masked.score < unmasked.score,
+            "reported score must reflect the penalized SEG-20 1D rescore ({} < {})",
+            soft_masked.score,
+            unmasked.score
+        );
+        let unmasked_aln = unmasked.alignment.as_ref().expect("unmasked cigar");
+        let soft_aln = soft_masked.alignment.as_ref().expect("soft cigar");
+        assert_eq!(
+            soft_aln.cigar, unmasked_aln.cigar,
+            "soft-masked SIMD traceback must preserve the clean internal linker CIGAR on high-homology multi-domain alignments"
+        );
+        assert_eq!(
+            soft_aln.query_span, unmasked_aln.query_span,
+            "full multi-domain query span must be preserved"
         );
     }
 }

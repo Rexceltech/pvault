@@ -18,7 +18,7 @@ use pvault_core::delta::transcode_to_a3m;
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
     CompositionBiasMode, PssmAlignmentOptions, PssmLocalCentroidSpec, PssmSeedCentroid,
-    QueryPssmProfile, ScoringMode, SeqAlignmentOptions,
+    QueryPssmProfile, ScoringMode, SeqAlignmentOptions, SeqLocalCentroidSpec, TargetCompBiasMode,
     align_pssm_local_sw_scratch_target_centroid, align_query_local_sw_scratch_target,
     with_tls_aligner_scratch,
 };
@@ -1293,6 +1293,7 @@ pub(crate) fn align_centroid_for_projection_slices(
                     },
                     min_score: 1,
                     precomputed_comp_bias: None,
+                    target_comp_bias: TargetCompBiasMode::Disabled,
                 },
                 scratch,
             )
@@ -1301,15 +1302,18 @@ pub(crate) fn align_centroid_for_projection_slices(
         }
         align_query_local_sw_scratch_target(
             q_res,
-            SeqAlignmentOptions {
-                min_pct_id: 0,
-                min_score: 1,
-                comp_bias: CompositionBiasMode::Disabled,
-                scoring_mode: ScoringMode::StandardBlosum62,
-                centroid_entropy_bins: Some(&profile.entropy_bins),
-                precomputed_comp_bias: None,
+            SeqLocalCentroidSpec {
+                opts: SeqAlignmentOptions {
+                    min_pct_id: 0,
+                    min_score: 1,
+                    comp_bias: CompositionBiasMode::Disabled,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: Some(&profile.entropy_bins),
+                    precomputed_comp_bias: None,
+                },
+                pass1_profile: None,
+                target_comp_bias: TargetCompBiasMode::Disabled,
             },
-            None,
             scratch,
         )
         .map(|aln| aln.query_to_centroid)
@@ -1592,6 +1596,7 @@ pub(crate) fn realign_projected_member_if_beneficial<S: VaultStorage>(
                 },
                 min_score: 1,
                 precomputed_comp_bias: None,
+                target_comp_bias: TargetCompBiasMode::Disabled,
             },
             scratch,
         ) else {

@@ -4,9 +4,9 @@
 #[cfg(test)]
 use super::dp_driver::fill_local_sw_trace_scalar;
 use super::dp_driver::{
-    LocalSwCentroidDriverSpec, Pass1GateMode, PrecomputedRowReuse, align_local_sw_centroid,
-    align_with_trace_into_scratch_with_options as align_rows_with_trace, fill_local_sw_trace,
-    score_pass1_local_sw, score_pass1_with_options,
+    LocalSwCentroidDriverSpec, LocalSwTargetRescoreSpec, Pass1GateMode, PrecomputedRowReuse,
+    align_local_sw_centroid, align_with_trace_into_scratch_with_options as align_rows_with_trace,
+    rescore_and_fill_local_sw_trace, score_pass1_local_sw, score_pass1_with_options,
 };
 #[cfg(test)]
 use super::joint_3di_dp::LocalSwPeak;
@@ -19,7 +19,7 @@ use crate::blosum::{
     BLOSUM62_BG_PERMIL, BLOSUM62_BG_PROBS, BLOSUM62_CONDITIONAL_PROBS, BLOSUM62_GAPPED_LAMBDA_11_1,
     BLOSUM62_SCORES, BLOSUM62_UNGAPPED_LAMBDA,
 };
-use crate::search::stats::{CompositionBiasMode, ScoringMode};
+use crate::search::stats::{CompositionBiasMode, ScoringMode, TargetCompBiasMode};
 use crate::simd::{
     PrecomputedSimdRowI16, StripedLocalSwProfileI32, StripedProfileI32, StripedPssmProfileI16,
 };
@@ -1868,6 +1868,7 @@ pub struct PssmLocalCentroidSpec<'a> {
     pub opts: PssmAlignmentOptions<'a>,
     pub min_score: i32,
     pub precomputed_comp_bias: Option<&'a [i8]>,
+    pub target_comp_bias: TargetCompBiasMode,
 }
 
 /// Aligns `query` using `pssm` against `centroid` via true two-pass Local Smith–Waterman Gotoh DP
@@ -1900,6 +1901,7 @@ pub fn align_pssm_local_sw_centroid(
             min_score: spec.min_score,
             min_pct_id: spec.opts.min_pct_id,
             comp_bias: resolved_bias,
+            target_comp_bias: spec.target_comp_bias,
             centroid_entropy_bins: spec.opts.centroid_entropy_bins,
             pass1_profile: None,
             gate_mode: Pass1GateMode::Always,
@@ -1930,6 +1932,7 @@ pub struct PssmLocalSwOptions<'a> {
     pub min_score: i32,
     pub precomputed_comp_bias: Option<&'a [i8]>,
     pub striped_pass1: Option<&'a StripedLocalSwPssmI16>,
+    pub target_comp_bias: TargetCompBiasMode,
 }
 
 /// Aligns `query` using `pssm` against `target` via two-pass Local Smith-Waterman Gotoh DP
@@ -1964,10 +1967,17 @@ pub fn align_pssm_local_sw_with_score_floor(
         return None;
     }
 
-    let peak = fill_local_sw_trace(&pssm, target, resolved_bias, scratch);
-    if peak.score < effective_min {
-        return None;
-    }
+    let peak = rescore_and_fill_local_sw_trace(
+        &pssm,
+        &target[..target_len],
+        LocalSwTargetRescoreSpec {
+            comp_bias: resolved_bias,
+            effective_min,
+            pass1_score: Some(pass1_score),
+            target_comp_bias: opts.target_comp_bias,
+        },
+        scratch,
+    )?;
     let stride = target_len + 1;
     let trace_len = (query_len + 1) * stride;
     let (aligned_pairs, clipped_cigar) =
@@ -2048,8 +2058,8 @@ fn find_aligned_query_col_bounds(a3m_row: &[u8], q_len: usize) -> Option<(usize,
 mod tests {
     use super::{
         AlignerScratch, CompositionBiasMode, PssmAlignmentOptions, PssmSeedCentroid,
-        QueryColGapPenalty, QueryPssmProfile, ScoringMode, align_pssm_to_centroid_with_score_floor,
-        score_pass1_pssm_with_options,
+        QueryColGapPenalty, QueryPssmProfile, ScoringMode, TargetCompBiasMode,
+        align_pssm_to_centroid_with_score_floor, score_pass1_pssm_with_options,
     };
     use crate::blosum::{BLOSUM62_CONDITIONAL_PROBS, BLOSUM62_SCORES, BLOSUM62_UNGAPPED_LAMBDA};
     use crate::search::align_dp::align_query_to_centroid;
@@ -3085,6 +3095,7 @@ mod tests {
                     min_score: 1,
                     precomputed_comp_bias: Some(comp_bias),
                     striped_pass1: Some(&striped),
+                    target_comp_bias: TargetCompBiasMode::Disabled,
                 },
                 &mut scratch,
             )
@@ -3117,6 +3128,7 @@ mod tests {
                 min_score: 1,
                 precomputed_comp_bias: Some(&[]),
                 striped_pass1: None,
+                target_comp_bias: TargetCompBiasMode::Disabled,
             },
             &mut scratch,
         )
@@ -3163,6 +3175,7 @@ mod tests {
                     min_score: 1,
                     precomputed_comp_bias: Some(&[]),
                     striped_pass1: None,
+                    target_comp_bias: TargetCompBiasMode::Disabled,
                 },
                 &mut scratch,
             )
@@ -3515,6 +3528,7 @@ mod tests {
                 },
                 min_score: 1,
                 precomputed_comp_bias: None,
+                target_comp_bias: TargetCompBiasMode::Disabled,
             },
             &mut scratch,
         )
@@ -3634,6 +3648,7 @@ mod tests {
                 },
                 min_score: 1,
                 precomputed_comp_bias: None,
+                target_comp_bias: TargetCompBiasMode::Disabled,
             },
             scratch,
         )
@@ -3719,6 +3734,7 @@ mod tests {
                 },
                 min_score: 1,
                 precomputed_comp_bias: None,
+                target_comp_bias: TargetCompBiasMode::Disabled,
             },
             &mut scratch,
         )
@@ -3746,6 +3762,7 @@ mod tests {
                     },
                     min_score: 1,
                     precomputed_comp_bias: None,
+                    target_comp_bias: TargetCompBiasMode::Disabled,
                 },
                 &mut scratch,
             )
@@ -3790,6 +3807,7 @@ mod tests {
                 },
                 min_score: 1,
                 precomputed_comp_bias: None,
+                target_comp_bias: TargetCompBiasMode::Disabled,
             },
             &mut scratch,
         )
@@ -3853,10 +3871,177 @@ mod tests {
                 },
                 min_score: 1,
                 precomputed_comp_bias: Some(prefix_bias),
+                target_comp_bias: TargetCompBiasMode::Disabled,
             },
             &mut scratch,
         )
         .expect("prefix subslice Local SW alignment");
         assert_eq!(aln.score, expected);
+    }
+
+    #[test]
+    fn pssm_target_seg20_and_comp_bias_rejects_sponges_and_preserves_homologs() {
+        use super::{
+            PssmLocalCentroidSpec, PssmLocalSwOptions, align_pssm_local_sw_centroid,
+            align_pssm_local_sw_with_score_floor,
+        };
+        use crate::delta::decode_sequence;
+
+        let parse = |s: &str| -> Vec<Residue> {
+            s.bytes()
+                .map(|b| Residue::from_ascii(b).expect("valid aa"))
+                .collect()
+        };
+        let query =
+            parse("MKELDAQVRKLEEWGITPENFKRALQDMVSKYGHEIAELKDRVTFENQSLAGKMPWRYDEVIQALHKEFPD");
+        let pssm = QueryPssmProfile::from_query_blosum62_prior(&query);
+        let mut scratch = AlignerScratch::new();
+
+        for (label, decoy) in [
+            ("poly_e", vec![Residue::E; 45]),
+            ("poly_q", vec![Residue::Q; 45]),
+            (
+                "ekl_sponge",
+                parse("LEEEDEKLEEKKLKEELEEELEEKEKFEELKEEELEKLKKEELKELD"),
+            ),
+        ] {
+            let centroid_masked = align_pssm_local_sw_centroid(
+                &query,
+                &pssm,
+                &decoy,
+                PssmLocalCentroidSpec {
+                    opts: PssmAlignmentOptions {
+                        min_pct_id: 0,
+                        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                        scoring_mode: ScoringMode::StandardBlosum62,
+                        centroid_entropy_bins: None,
+                    },
+                    min_score: 20,
+                    precomputed_comp_bias: None,
+                    target_comp_bias: TargetCompBiasMode::Seg20AndLocalSlidingWindow20,
+                },
+                &mut scratch,
+            );
+            assert!(
+                centroid_masked.is_none(),
+                "PSSM centroid Local SW must reject {label} decoy"
+            );
+
+            let template_masked = align_pssm_local_sw_with_score_floor(
+                &query,
+                &pssm,
+                &decoy,
+                PssmLocalSwOptions {
+                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                    min_score: 20,
+                    precomputed_comp_bias: None,
+                    striped_pass1: pssm.striped_local_sw_local_bias(),
+                    target_comp_bias: TargetCompBiasMode::Seg20AndLocalSlidingWindow20,
+                },
+                &mut scratch,
+            );
+            assert!(
+                template_masked.is_none(),
+                "PSSM template Local SW must reject {label} decoy"
+            );
+        }
+
+        // Hybrid target (poly-E flanks + globular core) passes with lossless SequenceDelta
+        let mut hybrid = vec![Residue::E; 35];
+        hybrid.extend_from_slice(&query[10..55]);
+        hybrid.extend_from_slice(&[Residue::E; 35]);
+        let hyb = align_pssm_local_sw_centroid(
+            &query,
+            &pssm,
+            &hybrid,
+            PssmLocalCentroidSpec {
+                opts: PssmAlignmentOptions {
+                    min_pct_id: 0,
+                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: None,
+                },
+                min_score: 40,
+                precomputed_comp_bias: None,
+                target_comp_bias: TargetCompBiasMode::Seg20AndLocalSlidingWindow20,
+            },
+            &mut scratch,
+        )
+        .expect("PSSM hybrid target must recover homologous core");
+        assert_eq!(
+            decode_sequence(&query, &hyb.query_to_centroid).expect("lossless PSSM hybrid decode"),
+            hybrid
+        );
+    }
+
+    #[test]
+    fn pssm_target_seg20_masking_is_strictly_monotonic_without_mismatch_inflation() {
+        use super::{PssmLocalCentroidSpec, align_pssm_local_sw_centroid};
+
+        let parse = |s: &str| -> Vec<Residue> {
+            s.bytes()
+                .map(|b| Residue::from_ascii(b).expect("valid aa"))
+                .collect()
+        };
+        let mut scratch = AlignerScratch::new();
+        // Strict non-inflation monotonicity: conserved hydrophobic PSSM bridged by a SEG-20 poly-E
+        // tract in target must NEVER score higher under Seg20AndLocalSlidingWindow20 than Disabled.
+        let mut bridge_q = parse("MKWVFISLLFLFSSAYSRGVFRR");
+        bridge_q.extend_from_slice(&parse("WWWWWWWWWWCCCCCCCCCC"));
+        bridge_q.extend_from_slice(&parse("CPQWRTYHNMKDFGLVASTIWYQ"));
+        let mut bridge_t = parse("MKWVFISLLFLFSSAYSRGVFRR");
+        bridge_t.extend_from_slice(&[Residue::E; 20]);
+        bridge_t.extend_from_slice(&parse("CPQWRTYHNMKDFGLVASTIWYQ"));
+        let mut rows: Vec<[i8; Residue::COUNT]> = bridge_q
+            .iter()
+            .map(|&r| BLOSUM62_SCORES[r.as_usize()])
+            .collect();
+        for row in rows.iter_mut().skip(23).take(20) {
+            row[Residue::E.as_usize()] = -10;
+        }
+        let col_gaps = vec![QueryColGapPenalty::DEFAULT; bridge_q.len()];
+        let sharp_pssm = QueryPssmProfile::from_rows_and_gaps(&bridge_q, rows, col_gaps);
+        let unmasked = align_pssm_local_sw_centroid(
+            &bridge_q,
+            &sharp_pssm,
+            &bridge_t,
+            PssmLocalCentroidSpec {
+                opts: PssmAlignmentOptions {
+                    min_pct_id: 0,
+                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: None,
+                },
+                min_score: 1,
+                precomputed_comp_bias: None,
+                target_comp_bias: TargetCompBiasMode::Disabled,
+            },
+            &mut scratch,
+        )
+        .expect("unmasked bridge");
+        let masked = align_pssm_local_sw_centroid(
+            &bridge_q,
+            &sharp_pssm,
+            &bridge_t,
+            PssmLocalCentroidSpec {
+                opts: PssmAlignmentOptions {
+                    min_pct_id: 0,
+                    comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                    scoring_mode: ScoringMode::StandardBlosum62,
+                    centroid_entropy_bins: None,
+                },
+                min_score: 1,
+                precomputed_comp_bias: None,
+                target_comp_bias: TargetCompBiasMode::Seg20AndLocalSlidingWindow20,
+            },
+            &mut scratch,
+        )
+        .expect("masked bridge");
+        assert!(
+            masked.score <= unmasked.score,
+            "SEG-20 masking must never inflate negative PSSM mismatches: masked={} > unmasked={}",
+            masked.score,
+            unmasked.score
+        );
     }
 }

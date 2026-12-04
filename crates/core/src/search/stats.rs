@@ -39,6 +39,53 @@ pub enum CompositionBiasMode {
 
 const _: () = assert!(core::mem::size_of::<Option<CompositionBiasMode>>() == 1);
 
+/// Target-side low-complexity masking and local composition-bias policy for Local Smith–Waterman
+/// homology alignment (`1 byte`, non-zero niche: `size_of::<Option<TargetCompBiasMode>>() == 1`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetCompBiasMode {
+    /// Zero target-side `SEG-20` masking or target-side composition-bias correction.
+    #[default]
+    Disabled = 1,
+    /// Wootton & Federhen (1993) `SEG-20` target low-complexity masking (`H_20 <= 2.20 bits`)
+    /// paired with Hauser et al. (2016) local sliding-window (`radius = 10`, 1-half-bit deadzone)
+    /// target composition-bias correction under the symmetric non-double-counting envelope
+    /// `min(q_bias[i], target_bias[j])`.
+    Seg20AndLocalSlidingWindow20 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<TargetCompBiasMode>>() == 1);
+
+impl TargetCompBiasMode {
+    /// Derives the target-side policy corresponding to a query [`CompositionBiasMode`].
+    #[inline]
+    #[must_use]
+    pub const fn from_query_comp_bias(mode: CompositionBiasMode) -> Self {
+        match mode {
+            CompositionBiasMode::Disabled => Self::Disabled,
+            CompositionBiasMode::LocalSlidingWindow20 => Self::Seg20AndLocalSlidingWindow20,
+        }
+    }
+}
+
+/// Closed 4-state classification emitted by [`prepare_target_seg20_and_comp_bias`] for zero-overhead
+/// SIMD vs. scalar target-biased DP dispatch (`1 byte`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TargetMaskAndBiasState {
+    /// Normal globular target: zero `SEG-20` masked columns and zero non-zero target bias.
+    Clean = 0,
+    /// At least one `SEG-20` masked column in `out_masked`; zero residual non-zero bias on unmasked positions.
+    MaskedOnly = 1,
+    /// Zero `SEG-20` masked columns; at least one negative entry in `out_target_bias`.
+    BiasOnly = 2,
+    /// Both `SEG-20` masked columns (`out_masked`) and negative unmasked entries (`out_target_bias`).
+    MaskedAndBiased = 3,
+}
+
 /// Alignment substitution & gap weighting mode (`1 byte`, non-zero niche: `size_of::<Option<ScoringMode>>() == 1`).
 #[repr(u8)]
 #[derive(
@@ -949,6 +996,89 @@ pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) 
     }
 }
 
+/// Sentinel stored in target composition-bias slices for columns masked by Wootton & Federhen
+/// (1993) `SEG-20` ($H_{20} \le 2.20\text{ bits}$). DP cells at a masked column evaluate
+/// `min(scores_q[t_j], scores_q[Residue::X]) + q_bias <= 0`, crushing spurious positive matches
+/// without ever inflating negative mismatch penalties (`-12..-2`) up to `scores_q[X]` (`-1..0`).
+pub const TARGET_BIAS_SEG20_MASKED: i8 = i8::MIN;
+
+/// Minimum summed deadzoned target composition-bias penalty (`half-bits`) required on a short
+/// unmasked (`!any_masked`) target to dispatch to target-biased DP rather than
+/// [`TargetMaskAndBiasState::Clean`]. Combined with the scale-invariant `target.len() / 20`
+/// density floor (`>= 0.05` half-bits/residue), this eliminates scalar fallback and random
+/// finite-window score drift on unbiased globular proteins of any length (`60..4,096 aa`) while
+/// retaining full sensitivity on homopolymers (via `SEG-20`), short biased peptides (`>= 5`
+/// half-bits), and coiled-coil / acidic tracts.
+pub const TARGET_BIAS_MIN_TOTAL_PENALTY: i32 = 5;
+
+/// Denominator for the scale-invariant unmasked target composition-bias density floor
+/// (`min_unmasked_penalty = (target.len() / TARGET_BIAS_LENGTH_DENOM).max(TARGET_BIAS_MIN_TOTAL_PENALTY)`).
+const TARGET_BIAS_LENGTH_DENOM: usize = 20;
+
+/// Evaluates canonical Wootton & Federhen (1993) `SEG-20` target low-complexity masking
+/// ($H_{20} \le 2.20\text{ bits}$, `n_canon >= 10`, pure Shannon entropy without IDR hydrophobicity
+/// exemption) and Hauser et al. (2016) local sliding-window (`radius = 10`, 1-half-bit deadzone,
+/// range `[-5, 0]`) target composition bias in a single zero-allocation pass reusing
+/// `out_target_bias`.
+///
+/// - Every `SEG-20`-masked position is encoded as [`TARGET_BIAS_SEG20_MASKED`] (`i8::MIN`).
+/// - Every unmasked position holds its deadzoned Hauser (2016) bias in `[-5, 0]`.
+#[must_use]
+pub fn prepare_target_seg20_and_comp_bias(
+    target: &[Residue],
+    out_target_bias: &mut Vec<i8>,
+) -> TargetMaskAndBiasState {
+    use crate::biophysics::composition::{
+        SEG20_LOW_COMPLEXITY_THRESHOLD_Q10, for_each_seg20_window,
+    };
+
+    if target.is_empty() {
+        out_target_bias.clear();
+        return TargetMaskAndBiasState::Clean;
+    }
+
+    compute_local_composition_bias(target, out_target_bias);
+    for slot in out_target_bias.iter_mut() {
+        *slot = slot.saturating_add(1).min(0);
+    }
+
+    let mut any_masked = false;
+    let mut masked_until = 0usize;
+    for_each_seg20_window::<false, _>(target, 0, |win| {
+        if win.sum_q10 >= SEG20_LOW_COMPLEXITY_THRESHOLD_Q10[usize::from(win.n_canon)] {
+            any_masked = true;
+            let fill_start = win.win_start.max(masked_until);
+            if fill_start < win.win_end {
+                out_target_bias[fill_start..win.win_end].fill(TARGET_BIAS_SEG20_MASKED);
+                masked_until = win.win_end;
+            }
+        }
+    });
+
+    let total_unmasked_penalty: i32 = out_target_bias.iter().fold(0i32, |acc, &b| {
+        if b < 0 && b != TARGET_BIAS_SEG20_MASKED {
+            acc.saturating_add(-i32::from(b))
+        } else {
+            acc
+        }
+    });
+    let min_unmasked_penalty = i32::try_from(target.len() / TARGET_BIAS_LENGTH_DENOM)
+        .unwrap_or(i32::MAX)
+        .max(TARGET_BIAS_MIN_TOTAL_PENALTY);
+    let any_bias = if any_masked {
+        total_unmasked_penalty > 0
+    } else {
+        total_unmasked_penalty >= min_unmasked_penalty
+    };
+
+    match (any_masked, any_bias) {
+        (false, false) => TargetMaskAndBiasState::Clean,
+        (true, false) => TargetMaskAndBiasState::MaskedOnly,
+        (false, true) => TargetMaskAndBiasState::BiasOnly,
+        (true, true) => TargetMaskAndBiasState::MaskedAndBiased,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1329,5 +1459,51 @@ mod tests {
                 f64::INFINITY
             );
         }
+    }
+
+    #[test]
+    fn prepare_target_seg20_and_comp_bias_scales_unmasked_noise_floor_with_length() {
+        // Construct a long (~600 aa) diverse globular sequence with a tiny 6-aa acidic bump
+        // (total unmasked deadzoned penalty > 5 but well below len/20 = 30, and 0 SEG-20 windows).
+        let globular_block = b"ACDEFGHIKLMNPQRSTVWYMKVTGWDLCHNPQRSYFEIAVLKRTDGHWPCNYFMQISAE";
+        let mut long_globular: Vec<Residue> = globular_block
+            .iter()
+            .cycle()
+            .take(600)
+            .map(|&b| Residue::from_ascii(b).expect("valid amino acid"))
+            .collect();
+        for slot in &mut long_globular[250..258] {
+            *slot = Residue::E;
+        }
+        let mut bias = Vec::new();
+        let state = super::prepare_target_seg20_and_comp_bias(&long_globular, &mut bias);
+        assert_eq!(
+            state,
+            super::TargetMaskAndBiasState::Clean,
+            "long diverse globular protein with tiny localized noise must stay Clean"
+        );
+
+        // Short 18-aa poly-E peptide (< 20 aa so SEG-20 does not fire) must still trigger BiasOnly
+        let short_polye = vec![Residue::E; 18];
+        let short_state = super::prepare_target_seg20_and_comp_bias(&short_polye, &mut bias);
+        assert_eq!(
+            short_state,
+            super::TargetMaskAndBiasState::BiasOnly,
+            "short <20 aa poly-E peptide must trigger BiasOnly via TARGET_BIAS_MIN_TOTAL_PENALTY"
+        );
+
+        // Long 600-aa globular protein with a 24-aa poly-E tract MUST still trigger SEG-20 masking
+        for slot in &mut long_globular[250..274] {
+            *slot = Residue::E;
+        }
+        let masked_state = super::prepare_target_seg20_and_comp_bias(&long_globular, &mut bias);
+        assert!(
+            matches!(
+                masked_state,
+                super::TargetMaskAndBiasState::MaskedOnly
+                    | super::TargetMaskAndBiasState::MaskedAndBiased
+            ),
+            "long globular protein with 24-aa poly-E tract must still fire SEG-20 masking, got {masked_state:?}"
+        );
     }
 }

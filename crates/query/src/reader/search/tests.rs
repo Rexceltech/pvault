@@ -2217,7 +2217,8 @@ fn excised_host_containment_zero_overhead_guards_on_domain_slice_and_long_querie
         "DomainSlice vault must not trigger Pass-1b host expansion"
     );
 
-    let long_q = make_random_decoy_seq(0x1234_5678_9ABC_DEF0, 180);
+    let mid_q = make_random_decoy_seq(0x1234_5678_9ABC_DEF0, 180);
+    let max_q = make_random_decoy_seq(0x5678_9ABC_DEF0_1234, 2_048);
     let full_path = tmp.path().join("full_guards.pvault");
     let mut full_writer = VaultWriter::new(TopologyMode::Monolithic);
     parse_stockholm_stream(Cursor::new(sto_dom.as_bytes()), |c| {
@@ -2226,9 +2227,16 @@ fn excised_host_containment_zero_overhead_guards_on_domain_slice_and_long_querie
     full_writer.finish(&full_path)?;
     let full_reader = VaultReader::open(LocalMmapStorage::open(&full_path)?)?;
     assert!(
-        HomologSearchContext::new(&full_reader, &long_q, &adaptive)
+        HomologSearchContext::new(&full_reader, &mid_q, &adaptive)
             .eligible_host_containment_config(&[])
-            .is_none()
+            .is_some(),
+        "L=180 excised domain (native_max=360 < 4096) must be eligible when sparse"
+    );
+    assert!(
+        HomologSearchContext::new(&full_reader, &max_q, &adaptive)
+            .eligible_host_containment_config(&[])
+            .is_none(),
+        "L=2048 (native_max=4096 == max_host_len) has empty widened window and must be ineligible"
     );
     let sub_ctx = HomologSearchContext::new_with_bounds_and_full_len(
         &full_reader,
@@ -2303,6 +2311,207 @@ fn excised_host_containment_small_vault_disjointness_and_audit_singleton_rescue(
     assert!(
         hit_accs.iter().any(|a| a.starts_with("HOST_PARENT")),
         "Audit search must not starve Pass-1b host rescue on a singleton native fragment (got {hit_accs:?})"
+    );
+    Ok(())
+}
+
+#[test]
+fn excised_host_containment_rescues_177_and_300aa_domains_with_monotonic_dp_budget()
+-> anyhow::Result<()> {
+    use super::{
+        CentroidLengthPolicy, ExcisedHostContainmentConfig, HomologSearchParams, VaultSearchExt,
+    };
+    use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode};
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    // 1. 177 aa excised domain (like 5GPY_A) embedded in 439 aa host + 300 aa domain in 900 aa host
+    let q177 = make_random_decoy_seq(0x5691_A001_5691_A002, 177);
+    let mut host439 = make_random_decoy_seq(0x5691_B001_5691_B002, 130);
+    host439.extend_from_slice(&q177);
+    host439.extend_from_slice(&make_random_decoy_seq(0x5691_C001_5691_C002, 132));
+    assert_eq!(host439.len(), 439);
+
+    let q300 = make_random_decoy_seq(0x3000_A001_3000_A002, 300);
+    let mut host900 = make_random_decoy_seq(0x3000_B001_3000_B002, 300);
+    host900.extend_from_slice(&q300);
+    host900.extend_from_slice(&make_random_decoy_seq(0x3000_C001_3000_C002, 300));
+    assert_eq!(host900.len(), 900);
+
+    let sto = [
+        make_excised_host_cluster_sto("PF_H439", "TFIIE_HOST439", &host439, &[]),
+        make_excised_host_cluster_sto("PF_H900", "KINASE_HOST900", &host900, &[]),
+    ]
+    .concat();
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("excised_177_300.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&path)?)?;
+
+    let adaptive = HomologSearchParams {
+        min_pct_id: 20,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::SinglePassFast,
+        centroid_len_policy: CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+            ExcisedHostContainmentConfig::COLABFOLD_DEFAULT,
+        ),
+        ..HomologSearchParams::default()
+    };
+    let hits177 = reader.search_homologous_clusters_with_params(&q177, &adaptive);
+    assert_eq!(
+        hits177.len(),
+        1,
+        "177 aa excised domain must rescue 439 aa host"
+    );
+    assert_eq!(hits177[0].centroid_len, 439);
+
+    let hits300 = reader.search_homologous_clusters_with_params(&q300, &adaptive);
+    assert_eq!(
+        hits300.len(),
+        1,
+        "300 aa excised domain must rescue 900 aa host"
+    );
+    assert_eq!(hits300[0].centroid_len, 900);
+
+    // 2. Dense 177 aa family pays zero widened pass (host_439 excluded when native hits >= trigger)
+    let mut dense_sto = make_excised_host_cluster_sto("PF_H439", "TFIIE_HOST439", &host439, &[]);
+    let extra_names: Vec<String> = (0..18).map(|m| format!("MEM_{m}")).collect();
+    let extra_members: Vec<(&str, Vec<pvault_core::types::Residue>)> = extra_names
+        .iter()
+        .map(|name| (name.as_str(), q177.clone()))
+        .collect();
+    for idx in 0..16 {
+        dense_sto.push_str(&make_excised_host_cluster_sto(
+            &format!("PF_N{idx}"),
+            &format!("NAT177_{idx}"),
+            &q177,
+            &extra_members,
+        ));
+    }
+    let dense_path = tmp.path().join("dense_177.pvault");
+    let mut dense_writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(dense_sto.as_bytes()), |c| {
+        dense_writer.add_cluster(c)
+    })?;
+    dense_writer.finish(&dense_path)?;
+    let dense_reader = VaultReader::open(LocalMmapStorage::open(&dense_path)?)?;
+    let dense_params = HomologSearchParams {
+        centroid_len_policy: CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+            ExcisedHostContainmentConfig::DISCOVERY_AND_AUDIT_DEFAULT,
+        ),
+        ..adaptive
+    };
+    let dense_hits = dense_reader.search_homologous_clusters_with_params(&q177, &dense_params);
+    assert!(
+        dense_hits.iter().all(|h| h.centroid_len == 177),
+        "dense 177 aa family must not pay widened Pass-1b host containment"
+    );
+    Ok(())
+}
+
+#[test]
+fn widened_host_shortlist_cap_is_monotonic_and_respects_lane_factor() {
+    use super::{
+        SHORTLIST_CAP_SINGLE_PASS, SHORTLIST_CAP_SPARSE_QUERY, SHORTLIST_CAP_TWO_PASS,
+        WIDENED_HOST_PASS1_CELL_BUDGET, WIDENED_HOST_PASS2_SPARSE_CELL_BUDGET,
+        widened_host_shortlist_cap,
+    };
+    use pvault_core::search::homolog_centroid_len_bounds;
+
+    let mut prev_p1 = usize::MAX;
+    let mut prev_p2 = usize::MAX;
+    for q_len in [100usize, 177, 300, 600, 1_024, 1_025, 1_500, 2_047] {
+        let native_max = homolog_centroid_len_bounds(q_len).1;
+        let cap_p1 = widened_host_shortlist_cap(
+            q_len,
+            native_max,
+            4_096,
+            WIDENED_HOST_PASS1_CELL_BUDGET,
+            SHORTLIST_CAP_SINGLE_PASS,
+            SHORTLIST_CAP_TWO_PASS,
+        );
+        let cap_p2 = widened_host_shortlist_cap(
+            q_len,
+            native_max,
+            4_096,
+            WIDENED_HOST_PASS2_SPARSE_CELL_BUDGET,
+            512,
+            SHORTLIST_CAP_SPARSE_QUERY,
+        );
+        assert!(cap_p1 <= prev_p1 && cap_p1 >= SHORTLIST_CAP_SINGLE_PASS);
+        assert!(cap_p2 <= prev_p2 && cap_p2 >= 512);
+        prev_p1 = cap_p1;
+        prev_p2 = cap_p2;
+    }
+    assert!(prev_p1 <= 512 && prev_p2 <= 1_024);
+}
+
+#[test]
+fn certify_primary_self_skip_fails_closed_on_seg20_homopolymer_and_multidomain_linker()
+-> anyhow::Result<()> {
+    use super::dp_refine::certify_primary_self_skip;
+    use super::{HomologSearchContext, HomologSearchParams};
+    use pvault_core::search::CompositionBiasMode;
+    use pvault_core::types::{ClusterId, Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let clean_globular = make_random_decoy_seq(0x1111_2222_3333_4444, 80);
+    let homopolymer = vec![Residue::A; 45];
+    let mut multidomain_linker = make_random_decoy_seq(0xAAAA_BBBB_CCCC_DDDD, 45);
+    multidomain_linker.extend_from_slice(&[Residue::E; 28]);
+    multidomain_linker.extend_from_slice(&make_random_decoy_seq(0xEEEE_FFFF_1234_5678, 45));
+
+    let sto = [
+        make_excised_host_cluster_sto("PF_CLEAN", "CLEAN_GLOB", &clean_globular, &[]),
+        make_excised_host_cluster_sto("PF_POLY", "POLY_A", &homopolymer, &[]),
+        make_excised_host_cluster_sto("PF_LINK", "DOM_POLY_DOM", &multidomain_linker, &[]),
+    ]
+    .concat();
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("self_skip_seg20.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&path)?)?;
+
+    let biased_params = HomologSearchParams {
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        ..HomologSearchParams::default()
+    };
+
+    let c0 = ClusterId::new(0).expect("cid 0");
+    let c1 = ClusterId::new(1).expect("cid 1");
+    let c2 = ClusterId::new(2).expect("cid 2");
+
+    let ctx_clean = HomologSearchContext::new(&reader, &clean_globular, &biased_params);
+    assert_eq!(
+        certify_primary_self_skip(&ctx_clean, Some(c0), true),
+        Some(c0),
+        "clean globular anchor must certify primary self-skip"
+    );
+
+    let ctx_poly = HomologSearchContext::new(&reader, &homopolymer, &biased_params);
+    assert_eq!(
+        certify_primary_self_skip(&ctx_poly, Some(c1), true),
+        None,
+        "homopolymer anchor must fail closed in certify_primary_self_skip under SEG-20 masking"
+    );
+
+    let ctx_linker = HomologSearchContext::new(&reader, &multidomain_linker, &biased_params);
+    assert_eq!(
+        certify_primary_self_skip(&ctx_linker, Some(c2), true),
+        None,
+        "multi-domain anchor with internal SEG-20 poly-E linker must fail closed in certify_primary_self_skip"
     );
     Ok(())
 }

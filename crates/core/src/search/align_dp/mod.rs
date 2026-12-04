@@ -219,6 +219,7 @@ pub struct AlignerScratch {
     pub(super) striped_e_i32: Vec<crate::simd::SimdVecI32>,
     pub(super) trace: Vec<u8>,
     pub(super) comp_bias: Vec<i8>,
+    pub(super) target_comp_bias: Vec<i8>,
     pub(super) corridor_h: Vec<i32>,
     pub(super) corridor_f: Vec<i32>,
     /// Reusable unpacked target residue buffer for zero-allocation Stage-2 candidate evaluation.
@@ -452,6 +453,7 @@ impl AlignerScratch {
             striped_e_i32: Vec::new(),
             trace: Vec::new(),
             comp_bias: Vec::new(),
+            target_comp_bias: Vec::new(),
             corridor_h: Vec::new(),
             corridor_f: Vec::new(),
             target_aa: Vec::new(),
@@ -475,11 +477,28 @@ impl AlignerScratch {
             striped_e_i32: Vec::new(),
             trace: Vec::with_capacity((max_query_len + 1) * stride),
             comp_bias: Vec::with_capacity(max_query_len),
+            target_comp_bias: Vec::new(),
             corridor_h: Vec::new(),
             corridor_f: Vec::new(),
             target_aa: Vec::with_capacity(max_centroid_len),
             target_3di: Vec::with_capacity(max_centroid_len),
         }
+    }
+
+    /// Evaluates canonical `SEG-20` masking and Hauser (2016) local target composition bias into
+    /// this scratch workspace (zero heap allocations in steady state) and returns the closed
+    /// [`crate::search::stats::TargetMaskAndBiasState`] alongside the populated target bias slice.
+    #[inline]
+    #[must_use]
+    pub fn prepare_target_seg20_and_comp_bias(
+        &mut self,
+        target: &[Residue],
+    ) -> (crate::search::stats::TargetMaskAndBiasState, &[i8]) {
+        let state = crate::search::stats::prepare_target_seg20_and_comp_bias(
+            target,
+            &mut self.target_comp_bias,
+        );
+        (state, self.target_comp_bias.as_slice())
     }
 
     /// Clears all internal DP and target residue vectors, shrinking any buffer whose capacity
@@ -497,6 +516,7 @@ impl AlignerScratch {
         clear_and_trim_vec(&mut self.striped_e_i32, MAX_TLS_ROW_CAP / 8);
         clear_and_trim_vec(&mut self.trace, MAX_TLS_TRACE_CAP);
         clear_and_trim_vec(&mut self.comp_bias, MAX_TLS_ROW_CAP);
+        clear_and_trim_vec(&mut self.target_comp_bias, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.corridor_h, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.corridor_f, MAX_TLS_ROW_CAP);
         clear_and_trim_vec(&mut self.target_aa, MAX_TLS_ROW_CAP);
