@@ -11,6 +11,7 @@ use super::{
     MAX_UNCOVERED_DOMAIN_SPANS, MIN_UNCOVERED_DOMAIN_LEN, MULTIDOMAIN_UNIT_MAX_E_VALUE,
     ORPHAN_FALLBACK_MAX_MIN_PCT_ID, ORPHAN_FALLBACK_MIN_DIAG_SCORE, ORPHAN_FALLBACK_MIN_QUERY_LEN,
     ORPHAN_FALLBACK_RANGE_A_HIT_CEILING, ORPHAN_FALLBACK_RANGE_B_HIT_CEILING,
+    ORPHAN_FALLBACK_SPARSE_MEMBER_CEILING, ORPHAN_FALLBACK_SPARSE_MEMBER_HIT_CEILING,
     PASS2_DEEP_TWILIGHT_MAX_E_VALUE, PASS2_SHORT_QUERY_MAX_E_VALUE, PASS2_TWILIGHT_MAX_E_VALUE,
     PASS2_TWILIGHT_MIN_COV, PASS2_TWILIGHT_MIN_PCT_ID, PASS2_TWILIGHT_MIN_QUERY_COV,
     SeedCentroidEntry, TransitiveClusterHit, VaultSearchExt, spans1_overlap,
@@ -1862,15 +1863,27 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             || matches!(self.params.pass_mode, HomologSearchPassMode::SinglePassFast)
             || self.query.len() < ORPHAN_FALLBACK_MIN_QUERY_LEN
             || self.params.min_pct_id >= ORPHAN_FALLBACK_MAX_MIN_PCT_ID
-            || hits
-                .len()
-                .saturating_add(self.params.external_seed_centroids.len())
-                >= ORPHAN_FALLBACK_RANGE_A_HIT_CEILING
+            || self.params.external_seed_centroids.len() >= ORPHAN_FALLBACK_RANGE_A_HIT_CEILING
             || self
                 .params
                 .candidate_seqs
                 .is_some_and(RoaringBitmap::is_empty)
         {
+            return false;
+        }
+        let total_hits = hits
+            .len()
+            .saturating_add(self.params.external_seed_centroids.len());
+        let is_orphan_sparse = total_hits < ORPHAN_FALLBACK_RANGE_A_HIT_CEILING;
+        let is_twilight_member_sparse = matches!(
+            self.params.pass_mode,
+            HomologSearchPassMode::TwoPassForced | HomologSearchPassMode::ThreePassIterative
+        ) && total_hits < ORPHAN_FALLBACK_SPARSE_MEMBER_HIT_CEILING
+            && hits
+                .iter()
+                .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
+                < ORPHAN_FALLBACK_SPARSE_MEMBER_CEILING;
+        if !is_orphan_sparse && !is_twilight_member_sparse {
             return false;
         }
         let view = self.reader.index_view();

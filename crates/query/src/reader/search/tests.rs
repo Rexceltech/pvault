@@ -1593,11 +1593,28 @@ fn orphan_a2_bypasses_fast_deep_high_id_short_and_external_seeds() -> anyhow::Re
     };
     let bounds = base_params.resolved_centroid_len_bounds(query.len());
 
-    // 1. Deep query (`>= 32` existing hits) bypasses A2 completely.
+    // 1a. Adaptive mode with `>= 32` hits bypasses A2 completely.
     let tmp_deep = tempfile::tempdir()?;
     let vault_deep = build_orphan_a2_test_vault(tmp_deep.path(), &vec![query.clone(); 32], &[])?;
     let reader_deep = VaultReader::open(LocalMmapStorage::open(&vault_deep)?)?;
-    let (deep_hits, deep_stats) = run_window_homolog_search_with_stats(
+    let adaptive_params = HomologSearchParams {
+        pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+        ..base_params.clone()
+    };
+    let (adaptive_hits, adaptive_stats) = run_window_homolog_search_with_stats(
+        &reader_deep,
+        &query,
+        &adaptive_params,
+        bounds,
+        query.len(),
+        OrphanFallbackPolicy::Enabled,
+    );
+    assert!(adaptive_hits.len() >= 32);
+    assert_eq!(adaptive_stats.coverage, OrphanScanCoverage::Skipped);
+
+    // 1b. TwoPassForced with `32..256` sparse-member hits (`< 3,000` members) scans Range A ONLY
+    // (multi-member centroids), strictly skipping Range B singletons (`hits >= 8`).
+    let (sparse_hits, sparse_stats) = run_window_homolog_search_with_stats(
         &reader_deep,
         &query,
         &base_params,
@@ -1605,8 +1622,8 @@ fn orphan_a2_bypasses_fast_deep_high_id_short_and_external_seeds() -> anyhow::Re
         query.len(),
         OrphanFallbackPolicy::Enabled,
     );
-    assert!(deep_hits.len() >= 32);
-    assert_eq!(deep_stats.coverage, OrphanScanCoverage::Skipped);
+    assert!(sparse_hits.len() >= 32);
+    assert_eq!(sparse_stats.coverage, OrphanScanCoverage::RangeAOnly);
 
     // Shallow vault (1 zero-syncmer homolog) for all remaining bypass checks.
     let tmp_shallow = tempfile::tempdir()?;
