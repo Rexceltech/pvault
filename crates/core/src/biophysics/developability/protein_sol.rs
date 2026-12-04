@@ -187,9 +187,7 @@ pub fn protein_sol_scaled_solubility(residues: &[Residue]) -> f32 {
 mod tests {
     use super::*;
 
-    fn parse_seq(s: &str) -> Vec<Residue> {
-        s.bytes().filter_map(Residue::from_ascii).collect()
-    }
+    use crate::test_helpers::parse_seq_lossy as parse_seq;
 
     #[test]
     fn test_protein_sol_matches_manchester_published_reference_vectors() {

@@ -163,10 +163,6 @@ const TERMINAL_GRAVY_AFFINE_F64_256: [(f64, f64); 256] = {
     let mut lut = [(0.0f64, 0.0f64); 256];
     let mut n = 1usize;
     while n < 256 {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "n in 1..=255 fits losslessly in IEEE-754 f64"
-        )]
         let denom = 10.0 * (n as f64);
         lut[n] = (1.0 / denom, -4.5);
         n += 1;
@@ -389,7 +385,6 @@ fn finalize_terminal_metrics(input: TerminalFinalizeInput) -> TerminalBiophysMet
 
     #[expect(
         clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
         reason = "w_len <= 255 (from window_len: u8), so canon_count <= 255 fits in bits 48..56, kd_biased_sum <= 255 * 90 = 22_950 fits in bits 32..48 (u16/u32), q_biased_sum <= 255 * 16_777_084 = 4_278_156_420 < u32::MAX (bits 0..32), and bounded GRAVY/charge fit finite f32"
     )]
     let (gravy, net_charge_ph74) = {

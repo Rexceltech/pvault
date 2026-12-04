@@ -3,12 +3,16 @@
 
 use super::{
     BorrowedHeaderView, BufferedFileStream, DEFAULT_MAX_DENSE_MEM_ID,
-    DEFAULT_MAX_IN_MEMORY_ARENA_BYTES, has_ext_ci, open_buffered_stream, pack_residues_5bit,
-    packed_5bit_byte_len, parse_ascii_u32, trim_ascii_slice, unpack_residues_5bit,
+    DEFAULT_MAX_IN_MEMORY_ARENA_BYTES, has_ext_ci, open_buffered_stream, packed_5bit_byte_len,
+    parse_ascii_u32, trim_ascii_slice,
 };
 use core::cell::Cell;
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use memmap2::{Advice, Mmap};
+use pvault_core::packed::{
+    pack_residues_5bit_into_vec as pack_residues_5bit,
+    unpack_residues_5bit_into_checked as unpack_residues_5bit,
+};
 use pvault_core::types::{
     PolypeptideSlice, RawSeqBiophys, Residue, SequenceTermini, TaxId, VaultEntityKind,
 };

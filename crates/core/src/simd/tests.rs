@@ -1,3 +1,4 @@
+use super::bitmask_counter::SimdBitmaskCounter16;
 use super::*;
 
 #[test]
@@ -168,16 +169,13 @@ fn packed_8x_5bit_lane_eq_mask_is_exact_without_cross_lane_borrow() {
 
 #[test]
 fn find_teddy_pair_candidates_matches_scalar_across_all_residues_and_lengths() {
-    let mut lead = [false; Residue::COUNT];
-    let mut trail = [false; Residue::COUNT];
+    use crate::prosite::ResidueMask;
     // Include both low-nibble (< 16) and high-nibble (16..26) residues to verify cross-nibble matching:
-    lead[Residue::C.as_usize()] = true; // < 16
-    lead[Residue::W.as_usize()] = true; // >= 16
-    trail[Residue::H.as_usize()] = true; // < 16
-    trail[Residue::Y.as_usize()] = true; // >= 16
+    let lead = ResidueMask::from_residue(Residue::C) | ResidueMask::from_residue(Residue::W);
+    let trail = ResidueMask::from_residue(Residue::H) | ResidueMask::from_residue(Residue::Y);
 
     for delta in [1u8, 3, 7, 13, 16, 31] {
-        let masks = TeddyAnchorMasks::new(&lead, &trail, delta);
+        let masks = TeddyAnchorMasks::new(lead, trail, delta);
         for len in [0usize, 1, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 97] {
             let mut buf = vec![Residue::A.as_u8(); len];
             assert_eq!(
@@ -212,7 +210,7 @@ fn find_teddy_pair_candidates_matches_scalar_across_all_residues_and_lengths() {
     }
 
     // Also test delta = 0 (single-position anchor where lead == trail):
-    let masks0 = TeddyAnchorMasks::new(&lead, &lead, 0);
+    let masks0 = TeddyAnchorMasks::new(lead, lead, 0);
     for len in [1usize, 16, 32, 65] {
         let mut buf = vec![Residue::A.as_u8(); len];
         for pos in 0..len {
@@ -589,114 +587,6 @@ fn simd_bitmask_counter_16_accumulates_all_lanes_and_bit_patterns() {
 }
 
 #[test]
-fn step_score_only_row_uniform_i16_simd_matches_scalar_and_i32_across_lengths() {
-    const NEG_INF_32: i32 = -1_000_000_000;
-    let mut scores_q = [0i8; Residue::COUNT];
-    for (i, slot) in scores_q.iter_mut().enumerate() {
-        *slot = i8::try_from((i % 19).cast_signed() - 9).unwrap_or(0);
-    }
-    for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 64, 97, 256] {
-        let centroid: Vec<Residue> = (0..len)
-            .map(|i| Residue::ALL[(i * 7 + 3) % Residue::COUNT])
-            .collect();
-        for q_bias in [-3i8, 0, 2] {
-            let mut h_i16_simd = vec![0i16; len + 1];
-            let mut f_i16_simd = vec![NEG_INF_I16; len + 1];
-            for (c, slot) in h_i16_simd.iter_mut().enumerate().skip(1) {
-                *slot = -11 - i16::try_from(c - 1).unwrap_or(0);
-            }
-            let mut h_i16_scalar = h_i16_simd.clone();
-            let mut f_i16_scalar = f_i16_simd.clone();
-            let mut h_i32_scalar: Vec<i32> = h_i16_simd.iter().map(|&v| i32::from(v)).collect();
-            let mut f_i32_scalar = vec![NEG_INF_32; len + 1];
-
-            let params16 = ScoreOnlySimdRowParamsI16 {
-                scores_q: &scores_q,
-                q_bias,
-                gap_open: -11,
-                gap_ext: -1,
-                e_open: -11,
-                e_ext: -1,
-                neg_inf: NEG_INF_I16,
-            };
-            let mut st16_simd = ScoreOnlySimdRowStateI16 {
-                prev_h_diag: 0,
-                e_val: NEG_INF_I16,
-                h_left: -1,
-                h_row: &mut h_i16_simd,
-                f_row: &mut f_i16_simd,
-            };
-            let mut st16_scalar = ScoreOnlySimdRowStateI16 {
-                prev_h_diag: 0,
-                e_val: NEG_INF_I16,
-                h_left: -1,
-                h_row: &mut h_i16_scalar,
-                f_row: &mut f_i16_scalar,
-            };
-            let params32 = ScoreOnlySimdRowParams {
-                scores_q: &scores_q,
-                q_bias,
-                gap_open: -11,
-                gap_ext: -1,
-                e_open: -11,
-                e_ext: -1,
-                neg_inf: NEG_INF_32,
-            };
-            let mut st32_scalar = ScoreOnlySimdRowState {
-                prev_h_diag: 0,
-                e_val: NEG_INF_32,
-                h_left: -1,
-                h_row: &mut h_i32_scalar,
-                f_row: &mut f_i32_scalar,
-            };
-
-            step_score_only_row_uniform_i16_simd(&centroid, params16, &mut st16_simd);
-            step_score_only_row_uniform_i16_scalar(&centroid, params16, &mut st16_scalar);
-            step_score_only_row_uniform_scalar(&centroid, params32, &mut st32_scalar);
-
-            let exp_diag = st16_scalar.prev_h_diag;
-            let exp_e = st16_scalar.e_val;
-            let exp_h_left = st16_scalar.h_left;
-            assert_eq!(st16_simd.prev_h_diag, exp_diag);
-            assert_eq!(st16_simd.e_val, exp_e);
-            assert_eq!(st16_simd.h_left, exp_h_left);
-            assert_eq!(h_i16_simd, h_i16_scalar);
-            assert_eq!(f_i16_simd, f_i16_scalar);
-            for c in 1..=len {
-                assert_eq!(i32::from(h_i16_simd[c]), h_i32_scalar[c]);
-                assert_eq!(i32::from(f_i16_simd[c]), f_i32_scalar[c]);
-            }
-
-            // Also verify the +16 padded AVX2 tail path (INV-DP-AVX2-PADDED-TAIL) preserves
-            // exact state, columns 1..=len, and sentinel column len + 1.
-            let mut h_padded = vec![-123i16; len + 18];
-            let mut f_padded = vec![-456i16; len + 18];
-            h_padded[0] = 0;
-            f_padded[0] = NEG_INF_I16;
-            for c in 1..=len {
-                h_padded[c] = -11 - i16::try_from(c - 1).unwrap_or(0);
-                f_padded[c] = NEG_INF_I16;
-            }
-            let mut st16_padded = ScoreOnlySimdRowStateI16 {
-                prev_h_diag: 0,
-                e_val: NEG_INF_I16,
-                h_left: -1,
-                h_row: &mut h_padded,
-                f_row: &mut f_padded,
-            };
-            step_score_only_row_uniform_i16_simd(&centroid, params16, &mut st16_padded);
-            assert_eq!(st16_padded.prev_h_diag, exp_diag);
-            assert_eq!(st16_padded.e_val, exp_e);
-            assert_eq!(st16_padded.h_left, exp_h_left);
-            assert_eq!(&h_padded[..=len], &h_i16_scalar[..=len]);
-            assert_eq!(&f_padded[..=len], &f_i16_scalar[..=len]);
-            assert_eq!(h_padded[len + 1], -123i16);
-            assert_eq!(f_padded[len + 1], -456i16);
-        }
-    }
-}
-
-#[test]
 fn eval_u32_adj_diff_range_mask64_matches_scalar_across_bounds_and_active_masks() {
     let mut offsets = [0u32; 65];
     let mut acc = 0u32;
@@ -741,10 +631,6 @@ fn eval_u32_adj_diff_range_mask64_matches_scalar_across_bounds_and_active_masks(
 #[test]
 fn fast_exp_f32_scalar_matches_std_exp_within_tight_relative_error() {
     for step in -2500i32..=10_000 {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "bounded loop index [-2500..=10000] is exact in f32"
-        )]
         let u = (step as f32) * 0.001;
         let x = -u;
         let got = fast_exp_f32_scalar(x);
@@ -1004,4 +890,126 @@ fn ekeberg_pair_ge_80pct_simd_matches_scalar_across_lengths_bytes_and_thresholds
         ekeberg_pair_ge_80pct(&mixed_a, &mixed_b, 32, 24),
         ekeberg_pair_ge_80pct_scalar(&mixed_a, &mixed_b, 32, 24)
     );
+}
+
+#[test]
+fn minmax_raw_seq_biophys_matches_scalar_across_lengths() {
+    assert_eq!(
+        minmax_raw_seq_biophys(&[]),
+        (RawSeqBiophys::default(), RawSeqBiophys::default())
+    );
+
+    let make_record = |idx: usize| -> RawSeqBiophys {
+        let mut bytes = [0u8; 14];
+        let mut state = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+        for b in &mut bytes {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            *b = (state >> 56) as u8;
+        }
+        bytemuck::pod_read_unaligned(&bytes)
+    };
+
+    for len in (0usize..=35).chain([63, 64, 65, 512, 1025]) {
+        let records: Vec<RawSeqBiophys> = (0..len).map(make_record).collect();
+        assert_eq!(
+            minmax_raw_seq_biophys(&records),
+            minmax_raw_seq_biophys_scalar(&records),
+            "minmax_raw_seq_biophys mismatch at len={len}"
+        );
+    }
+}
+
+#[test]
+fn minmax_raw_seq_biophys_matches_scalar_on_extremes_and_topology_bits() {
+    let extremes = [
+        RawSeqBiophys {
+            pi_q: 0,
+            gravy_q: i8::MIN,
+            charge_q: i8::MAX,
+            entropy_q: 0,
+            ai_q: u8::MAX,
+            cys: 0,
+            pro: u8::MAX,
+            trp_tyr: 127,
+            aromatic_pct_q: 128,
+            fcr_q: 0,
+            a280_q: u8::MAX,
+            max_hydro_19_q: -1,
+            topology_q: 0x0F, // tm=15, cc=0, sp=0
+            longest_idr: 0,
+        },
+        RawSeqBiophys {
+            pi_q: u8::MAX,
+            gravy_q: i8::MAX,
+            charge_q: i8::MIN,
+            entropy_q: u8::MAX,
+            ai_q: 0,
+            cys: u8::MAX,
+            pro: 0,
+            trp_tyr: 128,
+            aromatic_pct_q: 127,
+            fcr_q: u8::MAX,
+            a280_q: 0,
+            max_hydro_19_q: 0,
+            topology_q: 0x70, // tm=0, cc=7, sp=0
+            longest_idr: u8::MAX,
+        },
+        RawSeqBiophys {
+            pi_q: 127,
+            gravy_q: -1,
+            charge_q: 0,
+            entropy_q: 128,
+            ai_q: 127,
+            cys: 128,
+            pro: 127,
+            trp_tyr: 0,
+            aromatic_pct_q: u8::MAX,
+            fcr_q: 127,
+            a280_q: 128,
+            max_hydro_19_q: i8::MIN,
+            topology_q: 0x80, // tm=0, cc=0, sp=1
+            longest_idr: 128,
+        },
+        RawSeqBiophys {
+            pi_q: 128,
+            gravy_q: 0,
+            charge_q: -1,
+            entropy_q: 127,
+            ai_q: 128,
+            cys: 127,
+            pro: 128,
+            trp_tyr: u8::MAX,
+            aromatic_pct_q: 0,
+            fcr_q: 128,
+            a280_q: 127,
+            max_hydro_19_q: i8::MAX,
+            topology_q: 0x25, // tm=5, cc=2, sp=0
+            longest_idr: 127,
+        },
+    ];
+    for len in 1usize..=17 {
+        let mut buf = Vec::with_capacity(len);
+        for i in 0..len {
+            buf.push(extremes[i % extremes.len()]);
+        }
+        let (min_b, max_b) = minmax_raw_seq_biophys(&buf);
+        let (exp_min, exp_max) = minmax_raw_seq_biophys_scalar(&buf);
+        assert_eq!(
+            (min_b, max_b),
+            (exp_min, exp_max),
+            "extreme mismatch at len={len}"
+        );
+        if len >= 4 {
+            assert_eq!(min_b.gravy_q, i8::MIN);
+            assert_eq!(max_b.gravy_q, i8::MAX);
+            assert_eq!(min_b.charge_q, i8::MIN);
+            assert_eq!(max_b.charge_q, i8::MAX);
+            assert_eq!(min_b.max_hydro_19_q, i8::MIN);
+            assert_eq!(max_b.max_hydro_19_q, i8::MAX);
+            assert_eq!(min_b.topology_q, 0x00);
+            assert_eq!(max_b.topology_q, 0xFF);
+        }
+    }
 }

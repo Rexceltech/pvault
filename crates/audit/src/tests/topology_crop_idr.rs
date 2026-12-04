@@ -53,9 +53,8 @@ use pvault_core::biophysics::{
     ProtectedCoreAnchor, RemovedFunctionalMotifDto, SignalPeptideOverride, SolubleCoreCropDto,
     SolubleCoreCropRequest, TerminalBoundaryCapAuditDto, Tm3dSlabEvidence, TmSpanOverride,
     TopologySpanDto, TopologySpanKind, compute_soluble_core_crop,
-    compute_soluble_core_crop_with_anchors_sp_and_intent, compute_soluble_core_crop_with_request,
-    evaluate_isoelectric_buffer_audit, is_within_tm_clearance_1based,
-    predict_membrane_n_term_topology,
+    compute_soluble_core_crop_with_request, evaluate_isoelectric_buffer_audit,
+    is_within_tm_clearance_1based, predict_membrane_n_term_topology,
 };
 use pvault_core::epistasis::{ConstructFitnessSummary, MutationalEffectClass};
 use pvault_core::types::{
@@ -3159,13 +3158,11 @@ fn w2a_beta_sheet_cooperative_tm_refuted_restores_type1_crop_and_respects_primar
         ),
     ];
     let crop_with = |tms: &[TopologySpanDto]| {
-        compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-            slice: PolypeptideSlice::full_length(&seq),
-            explicit_anchors: &[],
-            sp_override: SignalPeptideOverride::Predicted,
-            intent: ConstructCompartmentIntent::Cytosolic,
-            tm_override: TmSpanOverride::Corroborated3d(tms),
-        })
+        compute_soluble_core_crop_with_request(
+            &SolubleCoreCropRequest::new(PolypeptideSlice::full_length(&seq))
+                .with_intent(ConstructCompartmentIntent::Cytosolic)
+                .with_tm_override(TmSpanOverride::Corroborated3d(tms)),
+        )
     };
     let crop_2tm = crop_with(&base_tms);
     assert_eq!(tm_count(&crop_2tm), 2);
@@ -3261,13 +3258,11 @@ fn w2a_p1_7_gpcr_tm7_rescue_helix8_rejection_gap_non_bridging_and_nglyc_parity()
     );
     assert_eq!(gapped_out.rescued_multipass_count, 0);
 
-    let crop_7tm = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-        slice: PolypeptideSlice::full_length(&gpcr.seq),
-        explicit_anchors: &[],
-        sp_override: SignalPeptideOverride::Predicted,
-        intent: ConstructCompartmentIntent::Membrane,
-        tm_override: TmSpanOverride::Corroborated3d(&outcome.tm_spans),
-    });
+    let crop_7tm = compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(PolypeptideSlice::full_length(&gpcr.seq))
+            .with_intent(ConstructCompartmentIntent::Membrane)
+            .with_tm_override(TmSpanOverride::Corroborated3d(&outcome.tm_spans)),
+    );
     let n_term_topo = predict_membrane_n_term_topology(&gpcr.seq, &crop_7tm.topology_spans, false);
     assert_eq!(
         n_term_topo,
@@ -3349,13 +3344,11 @@ fn w2a_p1_7_so3_orthogonal_two_tm_spectral_gap_rejection() {
             3.0,
         ),
     ];
-    let crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-        slice: PolypeptideSlice::full_length(&seq),
-        explicit_anchors: &[],
-        sp_override: SignalPeptideOverride::Predicted,
-        intent: ConstructCompartmentIntent::Membrane,
-        tm_override: TmSpanOverride::Corroborated3d(&tms),
-    });
+    let crop = compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(PolypeptideSlice::full_length(&seq))
+            .with_intent(ConstructCompartmentIntent::Membrane)
+            .with_tm_override(TmSpanOverride::Corroborated3d(&tms)),
+    );
     let p3d = build_synthetic_precomputed_3d(&seq, rot, None);
     let proj = identity_proj(seq.len());
     let out = corroborate_tm_spans_with_3d(
@@ -4537,19 +4530,17 @@ fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
     type1.extend(parse_res(&"ILVFYADKGT".repeat(6)));
     let poly = PolypeptideSlice::full_length(&type1);
     let sp_ov = SignalPeptideOverride::curated_flag(true);
-    let sp_sec = compute_soluble_core_crop_with_anchors_sp_and_intent(
-        poly,
-        &[],
-        sp_ov,
-        ConstructCompartmentIntent::Secreted,
+    let sp_sec = compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(poly)
+            .with_sp_override(sp_ov)
+            .with_intent(ConstructCompartmentIntent::Secreted),
     )
     .recommended_span
     .expect("sec");
-    let sp_cyto = compute_soluble_core_crop_with_anchors_sp_and_intent(
-        poly,
-        &[],
-        sp_ov,
-        ConstructCompartmentIntent::Cytosolic,
+    let sp_cyto = compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(poly)
+            .with_sp_override(sp_ov)
+            .with_intent(ConstructCompartmentIntent::Cytosolic),
     )
     .recommended_span
     .expect("cyto");
@@ -4888,19 +4879,17 @@ fn s3b_type1_cytosolic_non_leakage_and_type4_tail_anchored_topology() {
     let sp_ov = SignalPeptideOverride::curated_with_end(true, 18);
     let poly = PolypeptideSlice::full_length(&seq);
     assert!(
-        !compute_soluble_core_crop_with_anchors_sp_and_intent(
-            poly,
-            &[],
-            sp_ov,
-            ConstructCompartmentIntent::Cytosolic
+        !compute_soluble_core_crop_with_request(
+            &SolubleCoreCropRequest::new(poly)
+                .with_sp_override(sp_ov)
+                .with_intent(ConstructCompartmentIntent::Cytosolic),
         )
         .crop_applied
     );
-    let crop_sec = compute_soluble_core_crop_with_anchors_sp_and_intent(
-        poly,
-        &[],
-        sp_ov,
-        ConstructCompartmentIntent::Secreted,
+    let crop_sec = compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(poly)
+            .with_sp_override(sp_ov)
+            .with_intent(ConstructCompartmentIntent::Secreted),
     );
     assert!(
         crop_sec.crop_applied

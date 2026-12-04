@@ -435,7 +435,6 @@ fn test_flat_csr_3d_contacts_bit_exact_and_strictly_sorted() {
             if i % 9 == 4 {
                 None
             } else {
-                #[expect(clippy::cast_precision_loss, reason = "test idx < 64")]
                 let t = (i as f32) * 0.45;
                 Some([
                     8.0 * t.cos(),
@@ -1236,11 +1235,7 @@ fn test_inv_perf_apc_1_deferred_init_and_bidirectional_bijection() {
     assert_eq!(promoted, deferred);
 }
 
-fn parse_test_aa(s: &str) -> Vec<Residue> {
-    s.bytes()
-        .map(|b| Residue::from_ascii(b).expect("valid aa"))
-        .collect()
-}
+use crate::test_helpers::parse_seq as parse_test_aa;
 
 fn build_contact_gated_table_from_rows(
     centroid: &[Residue],

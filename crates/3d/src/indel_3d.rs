@@ -51,10 +51,7 @@ pub struct Indel3dProfileInput<'a> {
     pub mpnn_ddg_nats: Option<&'a [[f32; 20]]>,
 }
 
-#[inline]
-fn is_finite_xyz(p: [f32; 3]) -> bool {
-    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
-}
+use crate::math::is_finite_xyz;
 
 /// Computes monotonic `u32` unbroken polymer segment IDs (`len == atoms.len()`), incrementing
 /// across every `PolymerGapRun`, physical peptide break (`dist_sq(C_{i-1}, N_i) > 6.25 Å²`), and

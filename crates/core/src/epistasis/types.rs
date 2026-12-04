@@ -1,0 +1,1040 @@
+//! Public Epistasis DTOs, Coordinate Frames, and Scoring Policy Types (`pvault_core::epistasis::types`).
+
+use super::FitnessSource;
+use super::contacts_csr::HoistedColumn3dContacts;
+use super::indel_3d::Indel3dContext;
+use super::indel_hmm::{ColumnIndelProfile, construct_pos1_from_offset, score_deletion_run};
+use super::mpnn_ensemble::{BatchMpnnContext, CompartmentRedoxRegime};
+use super::msa_mi::SampledRowBitmask;
+use super::site_context::{
+    BatchLeaderboardMeta, BatchMpnn3dStatus, BatchVariantStatus, PerResidue3dSiteTrack,
+};
+use crate::types::{
+    CentroidCol0, CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1,
+    ConstructSpan1, FrameProjection, Residue,
+};
+use serde::{Deserialize, Serialize};
+
+/// Minimum aligned match-column count (`>= 50 aa`) required before Durbin et al. (1998) Ch. 5
+/// glocal entry/exit (`B -> M_i`, `M_j -> E`) zero-penalty overhang transitions activate
+/// (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`). Short `< 50 aa` fragments remain strictly global so
+/// truncation decoys cannot evade affine deletion penalties.
+pub const GLOCAL_MIN_DOMAIN_LEN: u16 = 50;
+
+/// Profile-HMM alignment frame mode for terminal overhang scoring (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignmentFrameMode {
+    /// Full end-to-end global scoring: all unaligned centroid columns pay Durbin affine deletion
+    /// log-odds (used by standalone chunk-invariant `evaluate_construct_batch`).
+    #[default]
+    Global = 1,
+    /// Durbin et al. (1998) Ch. 5 glocal entry/exit transitions: external terminal overhangs
+    /// strictly outside the aligned domain envelope `[first..=last]` pay `0` penalty when
+    /// `aligned_positions >= GLOCAL_MIN_DOMAIN_LEN` (`50 aa`), while internal deletions strictly
+    /// inside `(first..last)` pay full Durbin affine deletion log-odds.
+    GlocalDomainOverhang = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<AlignmentFrameMode>>() == 1);
+
+/// Internal deletion-scoring envelope applied by `accumulate_deletion_runs`.
+#[derive(Copy, Clone, Debug)]
+pub(super) enum DeletionFrameScope {
+    /// Charge full Durbin affine deletion log-odds on every unaligned centroid column.
+    Global,
+    /// Zero terminal deletion runs strictly outside the construct's own `[first..=last]` aligned
+    /// span when `aligned_positions >= GLOCAL_MIN_DOMAIN_LEN`.
+    SelfGlocal,
+    /// Zero terminal deletion runs strictly outside a fixed reference envelope `(ref_first, ref_last)`
+    /// (for audit-driven batch ranking against a known primary construct).
+    FixedReferenceEnvelope(usize, usize),
+}
+
+/// Closed 4-state zero-shot mutational effect classification (`1 byte`, non-zero niche,
+/// `AUDIT-KI-14`, `INV-KI14-4STATE-EFFECT-CLASS-2`).
+///
+/// Ordered from most severe to most favorable (`Destabilizing3d < EvolutionarilyIntolerant <
+/// NearlyNeutral < Beneficial`) so `.min()` preserves the worst deleterious classification.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MutationalEffectClass {
+    /// $\Delta E < -1.0$ AND 3D `ProteinMPNN` confirms thermodynamic fold destabilization
+    /// (`mpnn_3d_delta_e < -1.0`, or pure `Mpnn3dOnly` mode with $\Delta E < -1.0$).
+    #[serde(rename = "destabilizing_3d")]
+    Destabilizing3d = 1,
+    /// $\Delta E < -1.0$ driven by evolutionary conservation / MSA constraint without confirmed 3D
+    /// fold unfolding (`MsaOnly`, or `mpnn_3d_delta_e >= -1.0` / `None`, e.g., catalytic/DNA-contact
+    /// residues, gain-of-function mutants, or unmodeled IDR sites).
+    EvolutionarilyIntolerant = 2,
+    /// $-1.0 \le \Delta E \le +0.5$: tolerated / nearly neutral polymorphism.
+    NearlyNeutral = 3,
+    /// $\Delta E > +0.5$: reversion toward clade consensus / predicted beneficial.
+    Beneficial = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<MutationalEffectClass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MutationalEffectClass>>() == 1);
+
+impl MutationalEffectClass {
+    /// Classifies a deleterious variant as [`Self::Destabilizing3d`] when 3D `ProteinMPNN`
+    /// confirms thermodynamic fold destabilization (`mpnn_3d_delta_e < -1.0` or pure `Mpnn3dOnly`),
+    /// otherwise [`Self::EvolutionarilyIntolerant`] (`INV-KI14-4STATE-EFFECT-CLASS-2`).
+    #[inline]
+    #[must_use]
+    pub fn deleterious_for_mpnn(mpnn_3d_delta_e: Option<f32>, is_mpnn_3d_only: bool) -> Self {
+        if is_mpnn_3d_only || mpnn_3d_delta_e.is_some_and(|m| m < -1.0) {
+            Self::Destabilizing3d
+        } else {
+            Self::EvolutionarilyIntolerant
+        }
+    }
+
+    /// Classifies `delta_e` into the 4-state taxonomy using 3D `ProteinMPNN` confirmation context
+    /// (`INV-KI14-4STATE-EFFECT-CLASS-2`). Non-finite `delta_e` fails closed to [`Self::NearlyNeutral`];
+    /// non-finite `mpnn_3d_delta_e` fails closed to [`Self::EvolutionarilyIntolerant`].
+    #[inline]
+    #[must_use]
+    pub fn from_delta_e_and_mpnn(
+        delta_e: f32,
+        mpnn_3d_delta_e: Option<f32>,
+        is_mpnn_3d_only: bool,
+    ) -> Self {
+        if delta_e < -1.0 {
+            Self::deleterious_for_mpnn(mpnn_3d_delta_e, is_mpnn_3d_only)
+        } else if delta_e > 0.5 {
+            Self::Beneficial
+        } else {
+            Self::NearlyNeutral
+        }
+    }
+
+    /// Returns `true` iff this class is deleterious (`Destabilizing3d` or `EvolutionarilyIntolerant`).
+    #[inline]
+    #[must_use]
+    pub const fn is_deleterious(self) -> bool {
+        matches!(self, Self::Destabilizing3d | Self::EvolutionarilyIntolerant)
+    }
+
+    /// Returns the canonical lowercase `snake_case` wire string.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Destabilizing3d => "destabilizing_3d",
+            Self::EvolutionarilyIntolerant => "evolutionarily_intolerant",
+            Self::NearlyNeutral => "nearly_neutral",
+            Self::Beneficial => "beneficial",
+        }
+    }
+}
+
+/// Closed 4-surface coverage scope ADT governing whether a [`ConstructFitnessSummary`] scores
+/// the whole mature cargo (`>= 75.0%` aligned) or a validated globular domain span
+/// (`INV-PR4-FITNESS-SCOPE-1`, `RW-12`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FitnessScope {
+    /// Aligned mature-cargo coverage is `>= 75.0%` (`MIN_PARENT_FITNESS_COVERAGE_PCT`).
+    WholeCargo,
+    /// Aligned mature-cargo coverage is `< 75.0%` (e.g., IDR-flanked or variable-loop protein)
+    /// while meeting the `>= GLOCAL_MIN_DOMAIN_LEN` (`50 aa`) glocal-regime, zero-unaudited-chimera,
+    /// and `>= 90.0%` parent-identity domain-scoped gates.
+    DomainScoped {
+        /// 1-based inclusive expressed-frame envelope of scored mature residues (`⊆ mature_span`).
+        scored_span: ConstructSpan1,
+        /// Percentage of mature cargo aligned inside `scored_span` (`(0.0, 100.0]`, 1 decimal place).
+        cargo_coverage_pct: f32,
+    },
+}
+
+/// Cohesive zero-shot epistatic construct fitness summary with explicit parent-reference provenance (`INV-AUDIT-CLADE-VS-PARENT-FITNESS-1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "ConstructFitnessDto")
+)]
+pub struct ConstructFitnessSummary {
+    pub mutated_positions: u16,
+    pub delta_e_indep: f32,
+    pub delta_e_epistatic: f32,
+    pub delta_e_total: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_class: Option<MutationalEffectClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_accession: Option<String>,
+    #[serde(default)]
+    pub reference_pct_id: f32,
+    /// Raw additive Dutton (2024) `ProteinMPNN` 3D single-mutant log-odds in nats; `None` when MPNN did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpnn_3d_delta_e: Option<f32>,
+    /// Scoring modality provenance (`msa_only` | `mpnn_3d_only` | `msa_plus_mpnn_3d`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitness_source: Option<FitnessSource>,
+    /// Coverage scope provenance (`whole_cargo` vs. `domain_scoped`, `INV-PR4-FITNESS-SCOPE-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitness_scope: Option<FitnessScope>,
+    /// Sorted, deduplicated 1-based expressed-frame positions where the query differs from the
+    /// matched reference parent strictly outside `FitnessScope::DomainScoped.scored_span`
+    /// (`<= 32` entries; always empty and omitted for `WholeCargo`, `INV-PR4-FITNESS-SCOPE-1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unscored_out_of_domain_positions: Vec<ConstructPos1>,
+}
+
+impl Default for ConstructFitnessSummary {
+    fn default() -> Self {
+        Self {
+            mutated_positions: 0,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            delta_e_total: 0.0,
+            effect_class: None,
+            reference_accession: None,
+            reference_pct_id: 0.0,
+            mpnn_3d_delta_e: None,
+            fitness_source: None,
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
+        }
+    }
+}
+
+/// Two-mode batch construct ranking regime (`INV-W3A-3`, `1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BatchRankingMode {
+    /// Mode 1: Anchored relative to a clade-valid parent (`ContextualParent`,
+    /// `ForcedVariantParent`, or aligned `construct_seqs[0]`) with `effect_class: Some(...)`
+    /// emitted on every aligned candidate.
+    #[default]
+    ParentAnchored = 1,
+    /// Mode 2: Centered relative to the aligned batch median with `effect_class: None`
+    /// so divergent natural orthologs are never mislabeled `"destabilizing"`.
+    DivergentOrtholog = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<BatchRankingMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BatchRankingMode>>() == 1);
+
+impl BatchRankingMode {
+    /// Returns the canonical lowercase `snake_case` wire string for this ranking mode.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ParentAnchored => "parent_anchored",
+            Self::DivergentOrtholog => "divergent_ortholog",
+        }
+    }
+}
+
+/// Parent anchor resolution policy for [`HoistedClusterEpistasisTable::evaluate_construct_batch_with_options`]
+/// (`INV-W3A-3`).
+#[derive(Copy, Clone, Debug, Default)]
+pub enum BatchParentPolicy<'a> {
+    /// Infer Mode 1 (`ParentAnchored` to `construct_seqs[0]`) when `construct_seqs[0]` is aligned
+    /// and all aligned candidates share `>= 90.0%` pairwise identity with it; else Mode 2.
+    #[default]
+    Auto,
+    /// Contextual primary construct (e.g., `audit_construct` / `evaluate_suite`): enters Mode 1
+    /// anchored to this parent iff the parent passes clade validity (`>= 15%` centroid identity)
+    /// AND every aligned batch candidate shares `>= 90.0%` pairwise identity with it; otherwise
+    /// falls back cleanly to Mode 2 (`DivergentOrtholog`, `effect_class: None`) or `Auto` if the
+    /// parent itself is unaligned.
+    ContextualParent(&'a [Residue]),
+    /// Explicit variant-panel parent (e.g., chunked `ProteinGym` indel benchmarks): requires the
+    /// parent to pass clade validity and anchors all aligned candidates to that parent in Mode 1
+    /// regardless of deletion size, preserving cross-chunk score invariance.
+    ForcedVariantParent(&'a [Residue]),
+}
+
+/// Policy controlling Durbin et al. (1998) deletion run scoring in batch construct ranking
+/// (`RW-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchDeletionPolicy {
+    /// Optional parent folded-core centroid column interval `(core_first_col, core_last_col)`
+    /// (`0-based` inclusive). Terminal deletion runs strictly outside this interval are attenuated
+    /// via [`attenuate_terminal_idr_deletion`]; internal deletions and core-overlapping terminal
+    /// deletions pay 100% unattenuated Durbin HMM log-odds penalty.
+    pub parent_folded_core_cols: Option<(usize, usize)>,
+}
+
+/// Result of peeling non-homologous synthetic terminal tags/protease cassettes from a construct.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TerminalCassetteStripResult<'a> {
+    pub slice: &'a [Residue],
+    pub offset0: usize,
+    pub stripped_n_cassette: bool,
+    pub stripped_c_cassette: bool,
+}
+
+/// Smooth, strictly monotonic rational attenuation for terminal deletions strictly outside the
+/// parent's folded core (`RW-3`):
+///
+/// $$f(p) = \frac{0.10 \cdot p}{1 + \frac{0.10 \cdot |p|}{0.45}} \in (-0.45, 0.0]$$
+///
+/// Guarantees $f(0) = 0$, $f'(0) = 0.10$, strict monotonicity for all $p < 0$, and keeps both
+/// single-terminus (`> -0.45`) and simultaneous N+C (`> -0.90`) terminal IDR crops strictly
+/// inside [`MutationalEffectClass::NearlyNeutral`] ($\Delta E \ge -1.0$).
+#[inline]
+#[must_use]
+pub fn attenuate_terminal_idr_deletion(raw_penalty: f32) -> f32 {
+    const SMALL_SIGNAL_SLOPE: f32 = 0.10;
+    const ASYMPTOTE_ABS: f32 = 0.45;
+    if !raw_penalty.is_finite() || raw_penalty >= 0.0 {
+        return 0.0;
+    }
+    let scaled = SMALL_SIGNAL_SLOPE * raw_penalty;
+    scaled / (1.0 + scaled.abs() / ASYMPTOTE_ABS)
+}
+
+/// Canonical single source of truth for scoring a deletion run `[scored_start..=scored_end]`
+/// within `env_bounds = (env_lo, env_hi)` under `policy` (`RW-3`).
+#[must_use]
+pub fn score_batch_deletion_run_with_policy(
+    profiles: &[ColumnIndelProfile],
+    scored_start: usize,
+    scored_end: usize,
+    env_bounds: (usize, usize),
+    policy: BatchDeletionPolicy,
+) -> f32 {
+    let raw = score_deletion_run(profiles, scored_start, scored_end);
+    let Some((core_lo, core_hi)) = policy.parent_folded_core_cols else {
+        return raw;
+    };
+    let (env_lo, env_hi) = env_bounds;
+    let is_outside_n = scored_start == env_lo && scored_end < core_lo;
+    let is_outside_c = scored_end == env_hi && scored_start > core_hi;
+    if is_outside_n || is_outside_c {
+        attenuate_terminal_idr_deletion(raw)
+    } else {
+        raw
+    }
+}
+
+/// Cohesive domain options for [`HoistedClusterEpistasisTable::evaluate_construct_batch_with_options`]
+/// (`INV-W3A-3`, `INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-INDEL-3D-PHYSICS-1`, `RW-3`, `RM-171`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct BatchEvalOptions<'a> {
+    pub parent_policy: BatchParentPolicy<'a>,
+    pub reference_envelope: Option<(usize, usize)>,
+    pub mpnn_context: Option<BatchMpnnContext<'a>>,
+    pub indel_3d_context: Option<Indel3dContext<'a>>,
+    pub parent_folded_core_cols: Option<(usize, usize)>,
+    pub site_track: Option<&'a PerResidue3dSiteTrack>,
+    /// Optional expressed parent sequence used strictly for `RM-136` `delta_mass_da` when the
+    /// scoring parent in `parent_policy` is a cleaved cargo or cropped core.
+    pub expressed_parent_residues: Option<&'a [Residue]>,
+    pub invalid_entry_indices: &'a [usize],
+}
+
+use crate::wire::serde_skip::is_false;
+
+/// Ranked candidate construct entry in a hoisted batch leaderboard (`RM-43`, `INV-W3A-3`, `RM-171`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ConstructBatchRankEntry {
+    pub rank: u16,
+    pub construct_idx: u16,
+    pub construct_label: String,
+    pub status: BatchVariantStatus,
+    pub mutated_sites: u16,
+    /// Authoritative scalar score used for ranking and `effect_class` (`None` iff `status != Scored`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composite_score: Option<f32>,
+    /// Pure unblended independent MSA $\Delta E$ in bits (`None` under `Mpnn3dOnly`, non-`Scored`, or `M > 0 && S_MSA == ∅`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_delta_e: Option<f32>,
+    /// Pure unblended additive sum of per-site GEMME global-epistasis $\Delta E$ terms in bits
+    /// (does NOT include cross-site pairwise `A:B` coupling $J_{ij}$ when
+    /// `batch_leaderboard_meta.multi_mutant_mode == "additive_single_site"`; `None` under
+    /// `Mpnn3dOnly`, non-`Scored`, or `M > 0 && S_MSA == ∅`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epistatic_penalty: Option<f32>,
+    /// Pure unblended additive Dutton (2024) `ProteinMPNN` 3D $\Delta\Delta G$ in nats (`None` under `MsaOnly`, non-`Scored`, non-finite MPNN, or `M > 0 && S_3D == ∅`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpnn_3d_delta_e: Option<f32>,
+    pub ultraconserved_violations: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_class: Option<MutationalEffectClass>,
+    /// Mutated `1-based` construct positions covered by neither MSA nor reliable 3D (`omitted` when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unscored_positions: Vec<ConstructPos1>,
+    /// Construct-frame worst single-site or indel defect (`None` for `Outlier` / `UnscoredOutsideCoverage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_defect: Option<String>,
+    /// Bounded `RM-171` 3D/1D site context (`<= 4` sites; strictly `None` on Mode 2, WT, or non-`Scored`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// Exact `f64` neutral monoisotopic mass shift (`cand - expressed_parent`) in Daltons (`RM-136`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_mass_da: Option<f64>,
+    /// Non-scoring structural safety flag: `true` iff this `ParentAnchored` variant mutates away
+    /// or deletes at least one verified 3D disulfide-bonded cysteine (`INV-TRUST-DISULFIDE-LOCK-1`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub breaks_3d_disulfide: bool,
+    /// Non-scoring 3D `ProteinMPNN` coverage flag when active 3D scoring encountered an unmodeled
+    /// backbone gap (e.g., `HETATM` chromophore or missing loop) on any mutated site
+    /// (`INV-TRUST-BATCH-UNMODELED-3D-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpnn_3d_status: Option<BatchMpnn3dStatus>,
+    /// Sorted `1-based` construct positions of mutated sites lacking a modeled 3D atom when
+    /// `ProteinMPNN` 3D scoring is active (`omitted` when empty, `INV-TRUST-BATCH-UNMODELED-3D-1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmodeled_3d_sites: Vec<ConstructPos1>,
+}
+
+/// Coordinate frame of a [`WindowedDmsReport`] (`INV-DMS-FRAME-PARITY-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DmsCoordinateFrame {
+    /// Construct-native `1-based` coordinates (`1..=L_construct`, emitted when `base_residues` is supplied).
+    Construct = 1,
+    /// Cluster centroid `1-based` match-column coordinates (`1..=M`, emitted when cluster-only).
+    #[default]
+    Centroid = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<DmsCoordinateFrame>>() == 1);
+
+impl DmsCoordinateFrame {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Construct => "construct",
+            Self::Centroid => "centroid",
+        }
+    }
+}
+
+/// Requested coordinate frame and closed `1-based` target interval of a [`WindowedDmsReport`] (`INV-DMS-FRAME-PARITY-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "coordinate_frame", rename_all = "snake_case")]
+pub enum DmsWindowTarget {
+    /// Construct-native `1-based` coordinates (`1..=L_construct`, emitted when `base_residues` is supplied).
+    Construct { span: ConstructSpan1 },
+    /// Cluster centroid `1-based` match-column coordinates (`1..=M`, emitted when cluster-only).
+    Centroid { span: CentroidColSpan1 },
+}
+
+impl DmsWindowTarget {
+    #[inline]
+    #[must_use]
+    pub const fn coordinate_frame(self) -> DmsCoordinateFrame {
+        match self {
+            Self::Construct { .. } => DmsCoordinateFrame::Construct,
+            Self::Centroid { .. } => DmsCoordinateFrame::Centroid,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn start_1based(self) -> u16 {
+        match self {
+            Self::Construct { span } => span.start_1based(),
+            Self::Centroid { span } => span.start_1based(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn end_1based(self) -> u16 {
+        match self {
+            Self::Construct { span } => span.end_1based(),
+            Self::Centroid { span } => span.end_1based(),
+        }
+    }
+}
+
+/// Ranked single-point substitution entry in a windowed in-silico DMS scan (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DmsSingleMutantEntry {
+    pub rank: u16,
+    /// `1-based` cluster centroid column (`1..=M`); `None` in orphan `Mpnn3dOnly` or 3D-only overhang sites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centroid_col: Option<CentroidCol1>,
+    /// `1-based` construct residue position (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construct_pos: Option<ConstructPos1>,
+    pub wt_aa: char,
+    pub mut_aa: char,
+    pub mutation_code: String,
+    pub composite_score: f32,
+    /// Pure unblended independent MSA $\Delta E$ in bits (`None` on 3D-only overhangs and `Mpnn3dOnly`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_delta_e: Option<f32>,
+    /// Pure unblended epistatic MSA $\Delta E$ in bits (`None` on 3D-only overhangs and `Mpnn3dOnly`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epistatic_penalty: Option<f32>,
+    /// Pure unblended raw `ProteinMPNN` $\Delta\Delta G$ in nats when 3D is active and modeled at this site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpnn_3d_delta_e: Option<f32>,
+    pub ultraconserved: bool,
+    /// `true` iff this substitution introduces an unpaired `Cys` (`wt_aa != 'C' && mut_aa == 'C'`)
+    /// inside an oxidizing / disulfide-bonded compartment (`INV-T1-8`).
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub redox_cys_warning: bool,
+}
+
+/// Ranked epistatically coupled double-mutant entry in a windowed in-silico DMS scan (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DmsDoubleMutantEntry {
+    pub rank: u16,
+    /// `1-based` cluster centroid column `i` (`1..=M`).
+    pub centroid_col_i: CentroidCol1,
+    /// `1-based` construct position `i` (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construct_pos_i: Option<ConstructPos1>,
+    pub wt_i: char,
+    pub mut_i: char,
+    /// `1-based` cluster centroid column `j` (`1..=M`).
+    pub centroid_col_j: CentroidCol1,
+    /// `1-based` construct position `j` (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construct_pos_j: Option<ConstructPos1>,
+    pub wt_j: char,
+    pub mut_j: char,
+    pub mutation_code: String,
+    pub composite_score: f32,
+    pub delta_log_odds: f32,
+    pub epistatic_synergy: f32,
+    pub mutual_info_apc_bits: f32,
+    /// `true` iff either mutation introduces an unpaired `Cys` inside an oxidizing / disulfide-
+    /// bonded compartment (`INV-T1-8`).
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub redox_cys_warning: bool,
+}
+
+/// Windowed in-silico saturation mutagenesis report (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WindowedDmsReport {
+    #[serde(flatten)]
+    pub target: DmsWindowTarget,
+    /// Aligned `1-based` centroid column span `[min_col, max_col]` evaluated (`None` iff `window_cols == 0`,
+    /// e.g. when 100% of a construct window falls inside an unaligned terminal tag).
+    #[serde(default)]
+    pub centroid_span: Option<CentroidColSpan1>,
+    /// Exact count of evaluated aligned columns (`<= 64`, `mutable_columns_count + locked_columns_count == window_cols`).
+    pub window_cols: u16,
+    pub evaluated_single_mutants: u32,
+    pub evaluated_double_mutants: u32,
+    pub mutable_columns_count: u16,
+    pub locked_columns_count: u16,
+    /// Sorted ascending `1-based` locked positions in `coordinate_frame` (`locked_positions.len() == locked_columns_count`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locked_positions: Vec<u16>,
+    /// Sorted ascending `1-based` requested positions covered by neither MSA nor reliable 3D (`window_cols + unaligned_positions.len() == span.len()`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unaligned_positions: Vec<u16>,
+    pub top_single_mutants: Vec<DmsSingleMutantEntry>,
+    pub top_double_mutants: Vec<DmsDoubleMutantEntry>,
+    /// Scoring modality provenance (`msa_only` | `mpnn_3d_only` | `msa_plus_mpnn_3d`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitness_source: Option<FitnessSource>,
+    /// Concise redox advisory emitted strictly when at least one reported DMS single or double
+    /// mutant carries `redox_cys_warning == true` under an oxidizing/disulfide compartment (`INV-T1-8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oxidizing_redox_cys_note: Option<String>,
+}
+
+impl WindowedDmsReport {
+    #[inline]
+    #[must_use]
+    pub const fn coordinate_frame(&self) -> DmsCoordinateFrame {
+        self.target.coordinate_frame()
+    }
+}
+
+/// Frame-tagged residue coordinate carried in [`ColumnEpistasisCoupling`] (`2 bytes`,
+/// `#[serde(transparent)]`).
+///
+/// Interpreted strictly according to [`ColumnEpistasisReport::coordinate_frame`]:
+/// - [`EpistasisCoordinateFrame::Centroid`]: `0-based` cluster centroid column (`CentroidCol0`, `0..M`).
+/// - [`EpistasisCoordinateFrame::Construct`]: `1-based` construct residue position (`ConstructPos1`, `1..=L`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EpistasisColIndex(u16);
+
+const _: () = assert!(core::mem::size_of::<EpistasisColIndex>() == 2);
+
+impl EpistasisColIndex {
+    /// Wraps a `0-based` cluster centroid column (`CentroidCol0`) for `Centroid`-frame reports.
+    #[inline]
+    #[must_use]
+    pub const fn from_centroid_col0(col: CentroidCol0) -> Self {
+        Self(col.get())
+    }
+
+    /// Wraps a `1-based` construct residue position (`ConstructPos1`) for `Construct`-frame reports.
+    #[inline]
+    #[must_use]
+    pub const fn from_construct_pos1(pos: ConstructPos1) -> Self {
+        Self(pos.get())
+    }
+
+    /// Raw underlying `u16` coordinate integer (0-based in `Centroid` frame, 1-based in `Construct` frame).
+    #[inline]
+    #[must_use]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    /// Raw coordinate as `usize`.
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Returns `Some(CentroidCol0)` strictly when `frame == EpistasisCoordinateFrame::Centroid`.
+    #[inline]
+    #[must_use]
+    pub const fn as_centroid_col0(self, frame: EpistasisCoordinateFrame) -> Option<CentroidCol0> {
+        match frame {
+            EpistasisCoordinateFrame::Centroid => CentroidCol0::new(self.0),
+            EpistasisCoordinateFrame::Construct => None,
+        }
+    }
+
+    /// Returns `Some(ConstructPos1)` strictly when `frame == EpistasisCoordinateFrame::Construct`.
+    #[inline]
+    #[must_use]
+    pub const fn as_construct_pos1(self, frame: EpistasisCoordinateFrame) -> Option<ConstructPos1> {
+        match frame {
+            EpistasisCoordinateFrame::Construct => ConstructPos1::new(self.0),
+            EpistasisCoordinateFrame::Centroid => None,
+        }
+    }
+}
+
+/// Single APC-corrected mutual information co-evolutionary coupling pair `(col_i, col_j)`.
+///
+/// Coordinates are interpreted according to [`ColumnEpistasisReport::coordinate_frame`]:
+/// `0-based` [`CentroidCol0`] in `Centroid` frame, or `1-based` [`ConstructPos1`] in `Construct` frame.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "EpistasisCouplingDto")
+)]
+pub struct ColumnEpistasisCoupling {
+    /// Coordinate `i` (`0-based` centroid column in `Centroid` frame, `1-based` construct residue in `Construct` frame).
+    pub col_i: EpistasisColIndex,
+    /// Coordinate `j` (`0-based` centroid column in `Centroid` frame, `1-based` construct residue in `Construct` frame).
+    pub col_j: EpistasisColIndex,
+    pub raw_mi_bits: f32,
+    pub mi_apc_bits: f32,
+    /// APC-corrected Potts coupling Frobenius norm (`Some` when direct Potts ranking is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub potts_frob_apc: Option<f32>,
+    pub distance_angstroms: Option<f32>,
+}
+
+impl ColumnEpistasisCoupling {
+    /// Explicit `1-based` coordinate `i` (`col_i + 1` in `Centroid` frame; `col_i` in `Construct` frame).
+    #[inline]
+    #[must_use]
+    pub const fn pos_i_1based(self, frame: EpistasisCoordinateFrame) -> Option<u16> {
+        match frame {
+            EpistasisCoordinateFrame::Centroid => match self.col_i.as_centroid_col0(frame) {
+                Some(c) => Some(c.to_1based().get()),
+                None => None,
+            },
+            EpistasisCoordinateFrame::Construct => match self.col_i.as_construct_pos1(frame) {
+                Some(p) => Some(p.get()),
+                None => None,
+            },
+        }
+    }
+
+    /// Explicit `1-based` coordinate `j` (`col_j + 1` in `Centroid` frame; `col_j` in `Construct` frame).
+    #[inline]
+    #[must_use]
+    pub const fn pos_j_1based(self, frame: EpistasisCoordinateFrame) -> Option<u16> {
+        match frame {
+            EpistasisCoordinateFrame::Centroid => match self.col_j.as_centroid_col0(frame) {
+                Some(c) => Some(c.to_1based().get()),
+                None => None,
+            },
+            EpistasisCoordinateFrame::Construct => match self.col_j.as_construct_pos1(frame) {
+                Some(p) => Some(p.get()),
+                None => None,
+            },
+        }
+    }
+}
+
+/// Coordinate frame for residue column indices carried in [`ColumnEpistasisReport::top_couplings`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EpistasisCoordinateFrame {
+    /// `0-based` cluster centroid column coordinates (`CentroidCol0`, `0..M`).
+    #[default]
+    Centroid = 0,
+    /// `1-based` query construct residue coordinates (`ConstructPos1`, `1..=L_construct`).
+    Construct = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<EpistasisCoordinateFrame>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<EpistasisCoordinateFrame>>() == 1);
+
+/// Co-evolutionary epistasis report ($MI_{ij}^{\text{APC}}$) for a cluster or clade.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "EpistasisReportDto")
+)]
+pub struct ColumnEpistasisReport {
+    pub cluster_id: ClusterId,
+    pub evaluated_seqs: u32,
+    pub active_columns: u16,
+    #[serde(default)]
+    pub coordinate_frame: EpistasisCoordinateFrame,
+    pub top_couplings: Vec<ColumnEpistasisCoupling>,
+}
+
+impl ColumnEpistasisReport {
+    /// Projects `Centroid`-frame `top_couplings` onto `1-based` construct residue coordinates
+    /// (`1..=L_construct`) using `aligned_query_cols` (`query_idx -> Option<CentroidCol0>`) and
+    /// `expressed_offset0` (`0` for non-fusion chains; cargo start offset for bifurcated fusions).
+    ///
+    /// Drops any coupling pair where either centroid column is unmapped in the construct,
+    /// canonicalizes `col_i < col_j`, and sets `coordinate_frame = EpistasisCoordinateFrame::Construct`
+    /// (`INV-W4A-8`).
+    #[must_use]
+    pub fn project_to_construct_1based(
+        &self,
+        centroid_len: usize,
+        aligned_query_cols: &[Option<CentroidCol0>],
+        expressed_offset0: usize,
+    ) -> Self {
+        let mut projected = self.clone();
+        if projected.coordinate_frame != EpistasisCoordinateFrame::Centroid {
+            return projected;
+        }
+        projected.coordinate_frame = EpistasisCoordinateFrame::Construct;
+        if projected.top_couplings.is_empty() || centroid_len == 0 || aligned_query_cols.is_empty()
+        {
+            projected.top_couplings.clear();
+            return projected;
+        }
+        let mut col_to_pos1: Vec<Option<ConstructPos1>> = vec![None; centroid_len];
+        for (q_idx, &opt_col) in aligned_query_cols.iter().enumerate() {
+            if let Some(col) = opt_col
+                && let Some(slot) = col_to_pos1.get_mut(col.as_usize())
+                && slot.is_none()
+            {
+                *slot = construct_pos1_from_offset(expressed_offset0, q_idx);
+            }
+        }
+        let mut mapped: Vec<ColumnEpistasisCoupling> =
+            Vec::with_capacity(projected.top_couplings.len());
+        for c in &projected.top_couplings {
+            let Some(ci) = c.col_i.as_centroid_col0(EpistasisCoordinateFrame::Centroid) else {
+                continue;
+            };
+            let Some(cj) = c.col_j.as_centroid_col0(EpistasisCoordinateFrame::Centroid) else {
+                continue;
+            };
+            let Some(pi) = col_to_pos1.get(ci.as_usize()).copied().flatten() else {
+                continue;
+            };
+            let Some(pj) = col_to_pos1.get(cj.as_usize()).copied().flatten() else {
+                continue;
+            };
+            if pi == pj {
+                continue;
+            }
+            let (lo, hi) = if pi < pj { (pi, pj) } else { (pj, pi) };
+            mapped.push(ColumnEpistasisCoupling {
+                col_i: EpistasisColIndex::from_construct_pos1(lo),
+                col_j: EpistasisColIndex::from_construct_pos1(hi),
+                raw_mi_bits: c.raw_mi_bits,
+                mi_apc_bits: c.mi_apc_bits,
+                potts_frob_apc: c.potts_frob_apc,
+                distance_angstroms: c.distance_angstroms,
+            });
+        }
+        projected.top_couplings = mapped;
+        projected
+    }
+
+    /// Shifts `Construct`-frame `1-based` coupling coordinates forward by `offset0` (e.g., cargo-to-expressed
+    /// N-terminal fusion rebasing), dropping any pair that would exceed `u16::MAX` (`INV-W4A-8`).
+    pub fn shift_construct_positions(&mut self, offset0: usize) {
+        if self.coordinate_frame != EpistasisCoordinateFrame::Construct || offset0 == 0 {
+            return;
+        }
+        self.top_couplings.retain_mut(|c| {
+            let Some(pi) = c
+                .col_i
+                .as_construct_pos1(EpistasisCoordinateFrame::Construct)
+            else {
+                return false;
+            };
+            let Some(pj) = c
+                .col_j
+                .as_construct_pos1(EpistasisCoordinateFrame::Construct)
+            else {
+                return false;
+            };
+            let Some(new_i) = usize::from(pi.get())
+                .checked_add(offset0)
+                .and_then(ConstructPos1::try_from_usize)
+            else {
+                return false;
+            };
+            let Some(new_j) = usize::from(pj.get())
+                .checked_add(offset0)
+                .and_then(ConstructPos1::try_from_usize)
+            else {
+                return false;
+            };
+            c.col_i = EpistasisColIndex::from_construct_pos1(new_i);
+            c.col_j = EpistasisColIndex::from_construct_pos1(new_j);
+            true
+        });
+    }
+}
+
+/// Unified request parameters for evaluating a single construct, a batch of candidate
+/// constructs, and/or a windowed in-silico DMS scan against a [`HoistedClusterEpistasisTable`].
+#[derive(Clone, Debug, Default)]
+pub struct HoistedConstructSuiteRequest<'a> {
+    pub base_residues: Option<&'a [Residue]>,
+    pub include_single_fitness: bool,
+    pub batch_construct_seqs: Option<&'a [String]>,
+    pub dms_span: Option<crate::types::ConstructSpan1>,
+    pub dms_top_k: usize,
+}
+
+/// Cohesive evaluation report produced by [`HoistedClusterEpistasisTable::evaluate_suite`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HoistedConstructSuiteReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub construct_fitness: Option<ConstructFitnessSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_evaluated_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_leaderboard_meta: Option<BatchLeaderboardMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dms_window: Option<WindowedDmsReport>,
+}
+
+impl HoistedConstructSuiteReport {
+    /// Truncates `batch_leaderboard` (preserving `batch_evaluated_count`) and
+    /// `dms_window` mutant lists to satisfy inline response byte budgets (`INV-5.1`).
+    pub fn truncate_inline(&mut self, max_leaderboard: usize, max_dms_entries: usize) {
+        if let Some(ref mut lb) = self.batch_leaderboard {
+            lb.truncate(max_leaderboard);
+        }
+        if let Some(ref mut dms) = self.dms_window {
+            dms.top_single_mutants.truncate(max_dms_entries);
+            dms.top_double_mutants.truncate(max_dms_entries);
+        }
+    }
+}
+
+/// Initialization policy governing whether Dunn et al. (2008) APC background marginals and
+/// coupled-pair CSR are computed eagerly during table construction or deferred until 3D contact
+/// gating resolves (`INV-PERF-APC-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ApcMiInitMode {
+    /// Compute APC background immediately iff `effective_neff >= MIN_EPISTASIS_PAIRWISE_NEFF`.
+    /// Default for standalone `VaultReader` and public `build_pooled_epistasis_table` callers.
+    #[default]
+    ComputeIfDeep,
+    /// Defer APC MI computation until 3D contact gating completes (`VaultService` orchestration),
+    /// then materialize strictly if `gating_mode == ApcBackgroundCorrected && effective_neff >= 64.0`.
+    DeferUntilGatingResolved,
+}
+
+/// Encapsulated APC background MI marginals and coupled-pair CSR (`INV-PERF-APC-1`).
+///
+/// Canonical bijection invariant:
+/// - `Contact3dGated` or `effective_neff < MIN_EPISTASIS_PAIRWISE_NEFF` (`64.0`) => `Uncomputed`.
+/// - Finalized `ApcBackgroundCorrected` with `effective_neff >= 64.0` => `Computed`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ApcBackgroundState {
+    #[default]
+    Uncomputed,
+    Computed {
+        col_apc_marginal: Vec<f32>,
+        mean_apc_mi: f32,
+        apc_coupled_pairs: Option<HoistedColumn3dContacts>,
+    },
+}
+
+/// Cohesive domain input bundle for constructing a [`HoistedClusterEpistasisTable`].
+#[derive(Clone, Debug)]
+pub struct HoistedEpistasisBuildInput {
+    pub centroid_residues: Vec<Residue>,
+    pub sampled_rows: u16,
+    pub effective_neff: f32,
+    pub col_residue_masks: Vec<[SampledRowBitmask; 21]>,
+    pub dms_delta_e: Vec<[f32; 20]>,
+    pub ultraconserved_flags: Vec<bool>,
+    pub dominant_residues: Vec<Residue>,
+    pub epistasis_report: ColumnEpistasisReport,
+    pub apc_init: ApcMiInitMode,
+}
+
+/// Exact indel-consistent pairwise sequence identity & mutation counts (`INV-W4A-1`).
+///
+/// Upholds the exact algebraic conservation law:
+/// `exact_matches + total_mutated_positions == alignment_denominator`, where
+/// `alignment_denominator == aligned_positions + internal_indel_positions`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PairwiseIndelIdentity {
+    pub exact_matches: u16,
+    pub aligned_positions: u16,
+    pub internal_indel_positions: u16,
+    pub total_mutated_positions: u16,
+}
+
+impl PairwiseIndelIdentity {
+    /// Indel-consistent alignment denominator (`aligned_positions + internal_indel_positions`).
+    #[inline]
+    #[must_use]
+    pub const fn alignment_denominator(self) -> u16 {
+        self.aligned_positions
+            .saturating_add(self.internal_indel_positions)
+    }
+
+    /// Indel-consistent pairwise identity percentage rounded to 1 decimal place (`0.0..=100.0`).
+    #[inline]
+    #[must_use]
+    pub fn pct_id_rounded_1dp(self) -> f32 {
+        let denom = self.alignment_denominator();
+        if denom == 0 {
+            0.0
+        } else {
+            ((f32::from(self.exact_matches) * 100.0 / f32::from(denom)) * 10.0).round() / 10.0
+        }
+    }
+
+    /// Unrounded indel-consistent pairwise identity percentage (`0.0..=100.0`).
+    #[inline]
+    #[must_use]
+    pub fn pct_id(self) -> f32 {
+        let denom = self.alignment_denominator();
+        if denom == 0 {
+            0.0
+        } else {
+            f32::from(self.exact_matches) * 100.0 / f32::from(denom)
+        }
+    }
+}
+
+/// Computes exact indel-consistent glocal pairwise identity and mutation counts between `query`
+/// and `reference` via [`FrameProjection`], counting only internal deletions/insertions strictly
+/// between the first and last aligned columns (`INV-W4A-1`).
+#[must_use]
+pub fn compute_pairwise_indel_consistent_identity(
+    query: &[Residue],
+    reference: &[Residue],
+) -> PairwiseIndelIdentity {
+    if query.is_empty() || reference.is_empty() {
+        return PairwiseIndelIdentity::default();
+    }
+    let proj = FrameProjection::<Construct, Construct>::build(query, reference);
+    if proj.is_exact_sequence_identity() {
+        let n = u16::try_from(query.len()).unwrap_or(u16::MAX);
+        return PairwiseIndelIdentity {
+            exact_matches: n,
+            aligned_positions: n,
+            internal_indel_positions: 0,
+            total_mutated_positions: 0,
+        };
+    }
+    if proj.is_one_to_one() {
+        let n = query.len().min(reference.len());
+        let mut exact = 0u16;
+        for (&a, &b) in query.iter().zip(reference.iter()).take(n) {
+            if a == b {
+                exact = exact.saturating_add(1);
+            }
+        }
+        let aligned = u16::try_from(n).unwrap_or(u16::MAX);
+        return PairwiseIndelIdentity {
+            exact_matches: exact,
+            aligned_positions: aligned,
+            internal_indel_positions: 0,
+            total_mutated_positions: aligned.saturating_sub(exact),
+        };
+    }
+    let mut exact = 0u16;
+    let mut aligned = 0u16;
+    let mut internal_indels = 0u16;
+    let mut prev: Option<(usize, usize)> = None;
+    for (r_idx, &ref_aa) in reference.iter().enumerate() {
+        let Some(q_pos) = proj.project_back_raw_0based(r_idx) else {
+            continue;
+        };
+        let q_idx = q_pos.as_usize();
+        let Some(&q_aa) = query.get(q_idx) else {
+            continue;
+        };
+        aligned = aligned.saturating_add(1);
+        if q_aa == ref_aa {
+            exact = exact.saturating_add(1);
+        }
+        if let Some((prev_q, prev_r)) = prev {
+            let del_gap = r_idx.saturating_sub(prev_r + 1);
+            let ins_gap = q_idx.saturating_sub(prev_q + 1);
+            internal_indels = internal_indels
+                .saturating_add(u16::try_from(del_gap).unwrap_or(u16::MAX))
+                .saturating_add(u16::try_from(ins_gap).unwrap_or(u16::MAX));
+        }
+        prev = Some((q_idx, r_idx));
+    }
+    let subs = aligned.saturating_sub(exact);
+    PairwiseIndelIdentity {
+        exact_matches: exact,
+        aligned_positions: aligned,
+        internal_indel_positions: internal_indels,
+        total_mutated_positions: subs.saturating_add(internal_indels),
+    }
+}
+
+/// Cohesive optional inputs for [`HoistedClusterEpistasisTable::scan_windowed_dms_with_safety`]
+/// (`INV-DMS-COFACTOR-LOCK-1`, `INV-T1-8`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct WindowedDmsScanOptions<'a> {
+    pub extra_locked_construct_mask: Option<&'a [bool]>,
+    pub mpnn_context: Option<BatchMpnnContext<'a>>,
+    pub redox_regime: CompartmentRedoxRegime,
+}
+
+/// WT-relative independent and epistatic fitness delta returned by
+/// [`HoistedWtEpistasisContext::evaluate_wt_delta_construct_mutations`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct WtDeltaFitness {
+    /// $\Delta E_{\text{indep}}(\text{variant}) - \Delta E_{\text{indep}}(\text{WT})$.
+    pub delta_e_indep: f32,
+    /// $\Delta E_{\text{epistatic}}(\text{variant}) - \Delta E_{\text{epistatic}}(\text{WT})$.
+    pub delta_e_epistatic: f32,
+    /// $\Delta E_{\text{total}}(\text{variant}) - \Delta E_{\text{total}}(\text{WT})$.
+    pub delta_e_total: f32,
+    /// Number of requested construct substitutions that mapped onto a centroid column.
+    pub mapped_mutations: u16,
+}

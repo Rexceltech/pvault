@@ -9,6 +9,106 @@ use crate::types::{
     Percentage, QueryCol0, Residue, RowWindow, SeqId, TaxId,
 };
 
+/// Canonical `#[serde(skip_serializing_if = "...")]` predicates shared across all `pvault` DTOs.
+pub mod serde_skip {
+    /// Returns `true` iff `*v` is `false`.
+    #[inline]
+    #[must_use]
+    pub const fn is_false(v: &bool) -> bool {
+        !*v
+    }
+
+    /// Returns `true` iff `*v == 0`.
+    #[inline]
+    #[must_use]
+    pub const fn is_zero_u8(v: &u8) -> bool {
+        *v == 0
+    }
+
+    /// Returns `true` iff `*v == 0`.
+    #[inline]
+    #[must_use]
+    pub const fn is_zero_u16(v: &u16) -> bool {
+        *v == 0
+    }
+
+    /// Returns `true` iff `*v == 0`.
+    #[inline]
+    #[must_use]
+    pub const fn is_zero_u32(v: &u32) -> bool {
+        *v == 0
+    }
+
+    /// Returns `true` iff `*v == 0`.
+    #[inline]
+    #[must_use]
+    pub const fn is_zero_usize(v: &usize) -> bool {
+        *v == 0
+    }
+}
+
+/// Rounds `val` up to the next 64-byte cache-line boundary (`None` on `usize` overflow).
+#[inline]
+#[must_use]
+pub const fn align_up_64_checked(val: usize) -> Option<usize> {
+    match val.checked_add(63) {
+        Some(v) => Some(v & !63),
+        None => None,
+    }
+}
+
+/// Rounds `val` up to the next 64-byte cache-line boundary (`(val + 63) & !63`).
+#[inline]
+#[must_use]
+pub const fn align_up_64(val: usize) -> usize {
+    (val + 63) & !63
+}
+
+/// Reads an unaligned little-endian `u16` from `bytes` starting at byte offset `offset`.
+#[inline]
+#[must_use]
+pub(crate) fn read_u16_le_at(bytes: &[u8], offset: usize) -> u16 {
+    let mut buf = [0u8; 2];
+    buf.copy_from_slice(&bytes[offset..offset + 2]);
+    u16::from_le_bytes(buf)
+}
+
+/// Reads an unaligned little-endian `u32` from `bytes` starting at byte offset `offset`.
+#[inline]
+#[must_use]
+pub(crate) fn read_u32_le_at(bytes: &[u8], offset: usize) -> u32 {
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(&bytes[offset..offset + 4]);
+    u32::from_le_bytes(buf)
+}
+
+/// Reads an unaligned little-endian `u64` from `bytes` starting at byte offset `offset`.
+#[inline]
+#[must_use]
+pub(crate) fn read_u64_le_at(bytes: &[u8], offset: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&bytes[offset..offset + 8]);
+    u64::from_le_bytes(buf)
+}
+
+/// Reads an unaligned little-endian `f32` from `bytes` starting at byte offset `offset`.
+#[inline]
+#[must_use]
+pub(crate) fn read_f32_le_at(bytes: &[u8], offset: usize) -> f32 {
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(&bytes[offset..offset + 4]);
+    f32::from_le_bytes(buf)
+}
+
+/// Reads an unaligned little-endian `u128` from `bytes` starting at byte offset `offset`.
+#[inline]
+#[must_use]
+pub(crate) fn read_u128_le_at(bytes: &[u8], offset: usize) -> u128 {
+    let mut buf = [0u8; 16];
+    buf.copy_from_slice(&bytes[offset..offset + 16]);
+    u128::from_le_bytes(buf)
+}
+
 /// 4-byte magic tag for binary Clade Conservation Profile frames (`"PVCP"`).
 pub const WIRE_MAGIC_PROFILE: [u8; 4] = *b"PVCP";
 
@@ -507,9 +607,11 @@ fn decode_binary_member_rows(
     Ok(rows)
 }
 
+/// Returns `true` iff all three Cartesian coordinates of `p` are finite (neither `NaN` nor `+/-Inf`).
 #[inline]
-fn is_finite_xyz(v: [f32; 3]) -> bool {
-    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+#[must_use]
+pub const fn is_finite_xyz(p: [f32; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
 }
 
 #[inline]
@@ -755,10 +857,6 @@ mod tests {
     fn sample_helix_backbone(n: usize, offset_xyz: [f32; 3]) -> Vec<[[f32; 3]; 5]> {
         (0..n)
             .map(|i| {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "test fixture index <= 512 fits exactly in f32"
-                )]
                 let fi = i as f32;
                 let ang = fi * 1.745_329_3_f32;
                 let ca = [
@@ -926,5 +1024,33 @@ mod tests {
         let mut over_cap = encode_structure_pvs1(0, WireStructureCoords::CaOnly(&[])).expect("e");
         over_cap[8..12].copy_from_slice(&(PVS1_MAX_RESIDUES + 1).to_le_bytes());
         assert!(decode_structure_pvs1(&over_cap).is_err());
+    }
+
+    #[test]
+    fn shared_wire_primitives_align_serde_skip_and_finite_xyz() {
+        assert_eq!(align_up_64(0), 0);
+        assert_eq!(align_up_64(1), 64);
+        assert_eq!(align_up_64(64), 64);
+        assert_eq!(align_up_64(65), 128);
+        assert_eq!(align_up_64_checked(0), Some(0));
+        assert_eq!(align_up_64_checked(65), Some(128));
+        assert_eq!(align_up_64_checked(usize::MAX - 62), None);
+        assert_eq!(align_up_64_checked(usize::MAX), None);
+
+        assert!(is_finite_xyz([1.0, -2.5, 0.0]));
+        assert!(!is_finite_xyz([f32::NAN, 0.0, 0.0]));
+        assert!(!is_finite_xyz([0.0, f32::INFINITY, 0.0]));
+        assert!(!is_finite_xyz([0.0, 0.0, f32::NEG_INFINITY]));
+
+        assert!(serde_skip::is_false(&false));
+        assert!(!serde_skip::is_false(&true));
+        assert!(serde_skip::is_zero_u8(&0));
+        assert!(!serde_skip::is_zero_u8(&1));
+        assert!(serde_skip::is_zero_u16(&0));
+        assert!(!serde_skip::is_zero_u16(&1));
+        assert!(serde_skip::is_zero_u32(&0));
+        assert!(!serde_skip::is_zero_u32(&1));
+        assert!(serde_skip::is_zero_usize(&0));
+        assert!(!serde_skip::is_zero_usize(&1));
     }
 }

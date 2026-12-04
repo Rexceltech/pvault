@@ -74,10 +74,6 @@ pub fn splat_gaussian_density_row_scalar(
         .min(best_contrib_row.len())
         .min(nearest_atom_row.len());
     for idx in 0..len {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "volumetric grid X dimension is bounded (<= 72 voxels), exact in f32"
-        )]
         let dx = params.dx0 + (idx as f32) * params.step;
         let r2 = (dx * dx) + params.r2_yz;
         if r2 <= params.cutoff2 {
@@ -240,10 +236,6 @@ fn splat_gaussian_density_row_avx2(
     }
 
     if idx < len {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "volumetric grid X dimension is bounded (<= 72 voxels), exact in f32"
-        )]
         let tail_dx0 = params.dx0 + (idx as f32) * params.step;
         let tail_params = GaussianRowSplatParams {
             dx0: tail_dx0,
@@ -360,10 +352,6 @@ fn splat_gaussian_density_row_sse2(
     }
 
     if idx < len {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "volumetric grid X dimension is bounded (<= 72 voxels), exact in f32"
-        )]
         let tail_dx0 = params.dx0 + (idx as f32) * params.step;
         splat_gaussian_density_row_scalar(
             GaussianRowSplatParams {
@@ -471,10 +459,6 @@ fn splat_gaussian_density_row_neon(
     }
 
     if idx < len {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "volumetric grid X dimension is bounded (<= 72 voxels), exact in f32"
-        )]
         let tail_dx0 = params.dx0 + (idx as f32) * params.step;
         splat_gaussian_density_row_scalar(
             GaussianRowSplatParams {
@@ -583,10 +567,6 @@ fn splat_gaussian_density_row_wasm_simd128(
     }
 
     if idx < len {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "volumetric grid X dimension is bounded (<= 72 voxels), exact in f32"
-        )]
         let tail_dx0 = params.dx0 + (idx as f32) * params.step;
         splat_gaussian_density_row_scalar(
             GaussianRowSplatParams {

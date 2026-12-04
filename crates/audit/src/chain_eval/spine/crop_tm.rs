@@ -8,8 +8,8 @@ use crate::chain_eval::PrecomputedChainSpine;
 use crate::surface_and_rescue::{Tm3dRefutationOutcome, collect_non_signal_tm_spans};
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ConstructCompartmentIntent, SignalPeptideOverride, SolubleCoreCropDto,
-    TopologySpanDto, TopologySpanKind, compute_soluble_core_crop_ignoring_tm_with_sp,
-    compute_soluble_core_crop_with_anchors_sp_and_intent, count_tm_helices_19_with_sp,
+    SolubleCoreCropRequest, TopologySpanDto, TopologySpanKind,
+    compute_soluble_core_crop_with_request, count_tm_helices_19_with_sp,
 };
 use pvault_core::types::{
     PolypeptideSlice, Residue, SeqId, TOPOLOGY_TM_SENTINEL, unpack_topology_sp, unpack_topology_tm,
@@ -150,19 +150,13 @@ fn rebuild_spine_crop_for_effective_sp(
         }
         return (crop, tm_refutation);
     }
-    let crop = if spine.core.tm_refutation == Tm3dRefutationOutcome::All {
-        compute_soluble_core_crop_ignoring_tm_with_sp(
-            construct_slice,
-            &spine.core.anchors,
-            effective_sp_override,
-        )
-    } else {
-        pvault_core::biophysics::compute_soluble_core_crop_with_anchors_and_sp(
-            construct_slice,
-            &spine.core.anchors,
-            effective_sp_override,
-        )
-    };
+    let mut req = SolubleCoreCropRequest::new(construct_slice)
+        .with_anchors(&spine.core.anchors)
+        .with_sp_override(effective_sp_override);
+    if spine.core.tm_refutation == Tm3dRefutationOutcome::All {
+        req = req.ignoring_tm();
+    }
+    let crop = compute_soluble_core_crop_with_request(&req);
     (crop, spine.core.tm_refutation)
 }
 
@@ -223,11 +217,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let effective_sp_override = spec.effective_sp_override;
         let spine = spec.spine;
         if intent == ConstructCompartmentIntent::Membrane {
-            let mut crop = compute_soluble_core_crop_with_anchors_sp_and_intent(
-                construct_slice,
-                &spine.core.anchors,
-                effective_sp_override,
-                intent,
+            let mut crop = compute_soluble_core_crop_with_request(
+                &SolubleCoreCropRequest::new(construct_slice)
+                    .with_anchors(&spine.core.anchors)
+                    .with_sp_override(effective_sp_override)
+                    .with_intent(intent),
             );
             if crop.signal_peptide_cleavage_pos.is_some() {
                 bio.has_signal_peptide = true;
@@ -355,10 +349,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         *tm_3d_cache = None;
         if kept.is_empty() {
-            *crop = compute_soluble_core_crop_ignoring_tm_with_sp(
-                spec.construct_slice,
-                &spec.spine.core.anchors,
-                spec.effective_sp_override,
+            *crop = compute_soluble_core_crop_with_request(
+                &SolubleCoreCropRequest::new(spec.construct_slice)
+                    .with_anchors(&spec.spine.core.anchors)
+                    .with_sp_override(spec.effective_sp_override)
+                    .ignoring_tm(),
             );
             bio.tm_helices = 0;
             return true;

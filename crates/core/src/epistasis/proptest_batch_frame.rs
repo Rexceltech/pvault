@@ -111,7 +111,6 @@ fn make_dense_site_track(len: usize) -> PerResidue3dSiteTrack {
 }
 
 fn make_indel_3d_sites(len: usize) -> Vec<Indel3dAtomSite> {
-    #[expect(clippy::cast_precision_loss, reason = "test len <= 128 fits in f32")]
     (0..len)
         .map(|i| Indel3dAtomSite {
             ca_xyz: [(i as f32) * 3.8, 0.0, 0.0],

@@ -841,11 +841,7 @@ pub fn materialize_mutation_specs(
 mod tests {
     use super::*;
 
-    fn to_res(s: &str) -> Vec<Residue> {
-        s.bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid residue"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq as to_res;
 
     #[test]
     fn mutation_spec_supports_subs_dels_ins_multimutants_and_labels() {

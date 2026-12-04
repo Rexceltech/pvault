@@ -183,10 +183,7 @@ fn decode_validated_seqres_metrics(
     }
 }
 
-#[inline]
-pub(super) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
-    crate::metadata::index::contains_ascii_case_insensitive(haystack.as_bytes(), needle.as_bytes())
-}
+pub(super) use pvault_core::ascii::contains_ascii_case_insensitive;
 
 /// Zero-copy query and cross-table join engine over an orthogonal `.p3d` Structural Vault.
 pub struct StructureVaultReader<S: VaultStorage = LocalP3dMmapStorage> {

@@ -60,48 +60,57 @@ pub struct Cargo;
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cropped;
 
+/// Generates `Copy`, `Clone`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, and `Hash` for phantom-typed
+/// coordinate and span value wrappers without requiring trait bounds on the phantom frame tag `S`.
+macro_rules! impl_phantom_value_traits {
+    ($ty:ident < $param:ident > ; $first:tt $(, $rest:tt)* $(,)?) => {
+        impl<$param> Copy for $ty<$param> {}
+
+        impl<$param> Clone for $ty<$param> {
+            #[inline]
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
+
+        impl<$param> PartialEq for $ty<$param> {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                self.$first == other.$first $(&& self.$rest == other.$rest)*
+            }
+        }
+
+        impl<$param> Eq for $ty<$param> {}
+
+        impl<$param> PartialOrd for $ty<$param> {
+            #[inline]
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl<$param> Ord for $ty<$param> {
+            #[inline]
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.$first.cmp(&other.$first) $(.then_with(|| self.$rest.cmp(&other.$rest)))*
+            }
+        }
+
+        impl<$param> Hash for $ty<$param> {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.$first.hash(state);
+                $(self.$rest.hash(state);)*
+            }
+        }
+    };
+}
+
 /// Zero-cost `0-based` coordinate in space `S` (`0..=65,534`, `u16::MAX` reserved as compiler niche).
 #[repr(transparent)]
 pub struct Pos0<S>(NonMaxU16, PhantomData<fn() -> S>);
 
-impl<S> Copy for Pos0<S> {}
-
-impl<S> Clone for Pos0<S> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<S> PartialEq for Pos0<S> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl<S> Eq for Pos0<S> {}
-
-impl<S> PartialOrd for Pos0<S> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<S> Ord for Pos0<S> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.cmp(&other.0)
-    }
-}
-
-impl<S> Hash for Pos0<S> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
+impl_phantom_value_traits!(Pos0<S>; 0);
 
 impl<S> fmt::Debug for Pos0<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -193,44 +202,7 @@ impl<S> Pos0<S> {
 #[repr(transparent)]
 pub struct Pos1<S>(NonZeroU16, PhantomData<fn() -> S>);
 
-impl<S> Copy for Pos1<S> {}
-
-impl<S> Clone for Pos1<S> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<S> PartialEq for Pos1<S> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl<S> Eq for Pos1<S> {}
-
-impl<S> PartialOrd for Pos1<S> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<S> Ord for Pos1<S> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.cmp(&other.0)
-    }
-}
-
-impl<S> Hash for Pos1<S> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
+impl_phantom_value_traits!(Pos1<S>; 0);
 
 impl<S> fmt::Debug for Pos1<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -325,10 +297,7 @@ pub type MemberPos0 = Pos0<Member>;
 pub type MemberPos1 = Pos1<Member>;
 pub type QueryCol0 = Pos0<QueryCol>;
 pub type QueryCol1 = Pos1<QueryCol>;
-pub type CargoPos0 = Pos0<Cargo>;
-pub type CargoPos1 = Pos1<Cargo>;
 pub type CroppedPos0 = Pos0<Cropped>;
-pub type CroppedPos1 = Pos1<Cropped>;
 
 /// Canonical domain-specific `0-based` half-open span aliases (`[start, start + len)`, `4 B`).
 pub type CanonicalSpan0 = Span0<Canonical>;
@@ -337,8 +306,6 @@ pub type ModelAtomSpan0 = Span0<ModelAtom>;
 pub type CentroidColSpan0 = Span0<CentroidCol>;
 pub type MemberSpan0 = Span0<Member>;
 pub type QueryColSpan0 = Span0<QueryCol>;
-pub type CargoSpan0 = Span0<Cargo>;
-pub type CroppedSpan0 = Span0<Cropped>;
 
 /// Canonical domain-specific `1-based` closed span aliases (`[start, end]`, `4 B`).
 pub type CanonicalSpan1 = Span1<Canonical>;
@@ -346,9 +313,6 @@ pub type ConstructSpan1 = Span1<Construct>;
 pub type ModelAtomSpan1 = Span1<ModelAtom>;
 pub type CentroidColSpan1 = Span1<CentroidCol>;
 pub type MemberSpan1 = Span1<Member>;
-pub type QueryColSpan1 = Span1<QueryCol>;
-pub type CargoSpan1 = Span1<Cargo>;
-pub type CroppedSpan1 = Span1<Cropped>;
 
 /// Zero-cost borrowed per-residue boolean mask tagged with coordinate frame `F` (`INV-SEAM-2`).
 pub struct FrameMaskRef<'a, F> {
@@ -689,48 +653,7 @@ pub struct Span0<S> {
     len: NonZeroU16,
 }
 
-impl<S> Copy for Span0<S> {}
-
-impl<S> Clone for Span0<S> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<S> PartialEq for Span0<S> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.start == other.start && self.len == other.len
-    }
-}
-
-impl<S> Eq for Span0<S> {}
-
-impl<S> PartialOrd for Span0<S> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<S> Ord for Span0<S> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        match self.start.cmp(&other.start) {
-            Ordering::Equal => self.len.cmp(&other.len),
-            ord => ord,
-        }
-    }
-}
-
-impl<S> Hash for Span0<S> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.start.hash(state);
-        self.len.hash(state);
-    }
-}
+impl_phantom_value_traits!(Span0<S>; start, len);
 
 impl<S> fmt::Debug for Span0<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -901,48 +824,7 @@ pub struct Span1<S> {
     end: Pos1<S>,
 }
 
-impl<S> Copy for Span1<S> {}
-
-impl<S> Clone for Span1<S> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<S> PartialEq for Span1<S> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.start == other.start && self.end == other.end
-    }
-}
-
-impl<S> Eq for Span1<S> {}
-
-impl<S> PartialOrd for Span1<S> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<S> Ord for Span1<S> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        match self.start.cmp(&other.start) {
-            Ordering::Equal => self.end.cmp(&other.end),
-            ord => ord,
-        }
-    }
-}
-
-impl<S> Hash for Span1<S> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.start.hash(state);
-        self.end.hash(state);
-    }
-}
+impl_phantom_value_traits!(Span1<S>; start, end);
 
 impl<S> fmt::Debug for Span1<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2146,12 +2028,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn parse_seq(ascii: &str) -> Vec<Residue> {
-        ascii
-            .bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid residue ASCII"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq;
 
     #[test]
     fn mutagenesis_span_input_deser_errors_distinguish_inverted_zero_and_shape() {
@@ -2527,5 +2404,38 @@ mod tests {
         assert_eq!(a.clamp_to_len(10), ConstructSpan1::from_raw_1based(10, 10));
         assert_eq!(a.clamp_to_len(25), ConstructSpan1::from_raw_1based(10, 25));
         assert_eq!(a.clamp_to_len(100), Some(a));
+    }
+
+    #[test]
+    fn phantom_value_traits_do_not_require_marker_bounds() {
+        use std::collections::HashSet;
+
+        struct UnDerivedMarker;
+
+        let p0_a = Pos0::<UnDerivedMarker>::new(3).expect("p0_a");
+        let p0_b = Pos0::<UnDerivedMarker>::new(5).expect("p0_b");
+        assert!(p0_a < p0_b);
+        assert_eq!(p0_a, p0_a);
+
+        let p1_a = Pos1::<UnDerivedMarker>::new(4).expect("p1_a");
+        let p1_b = Pos1::<UnDerivedMarker>::new(6).expect("p1_b");
+        assert!(p1_a < p1_b);
+
+        let s0_a = Span0::<UnDerivedMarker>::from_raw(2, 3).expect("s0_a");
+        let s0_b = Span0::<UnDerivedMarker>::from_raw(2, 5).expect("s0_b");
+        let s0_c = Span0::<UnDerivedMarker>::from_raw(3, 1).expect("s0_c");
+        assert!(s0_a < s0_b && s0_b < s0_c);
+
+        let s1_a = Span1::<UnDerivedMarker>::from_raw_1based(2, 4).expect("s1_a");
+        let s1_b = Span1::<UnDerivedMarker>::from_raw_1based(2, 6).expect("s1_b");
+        let s1_c = Span1::<UnDerivedMarker>::from_raw_1based(3, 3).expect("s1_c");
+        assert!(s1_a < s1_b && s1_b < s1_c);
+
+        let mut set0 = HashSet::new();
+        set0.insert(s0_a);
+        assert!(set0.contains(&s0_a));
+        let mut set1 = HashSet::new();
+        set1.insert(s1_a);
+        assert!(set1.contains(&s1_a));
     }
 }

@@ -1311,6 +1311,30 @@ impl<'a> AssemblySubArenaView<'a> {
     }
 }
 
+/// Validation depth for Section 4 optional sub-arenas (`INV-P3D-VALIDATED-VIEW-O1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SubArenaValidationMode {
+    /// Full open-time integrity verification across headers, padding, and CSR monotonicity.
+    FullValidation = 0,
+    /// Pre-validated $O(1)$ slice constructor skipping linear contact/padding scans.
+    PreValidatedO1 = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<SubArenaValidationMode>>() == 1);
+
+/// Presence of the explicit 7th `LicenseKind` `u8` column in `.p3d` Section 4.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LegacyLicenseColumnMode {
+    /// Modern 7-column `SoaStructure3dView` layout (`hdr.license_col_offset != 0`).
+    ExplicitColumn = 0,
+    /// Legacy 6-column `.p3d` layout (`hdr.license_col_offset == 0`); derive `LicenseKind` from `SourceKind`.
+    LegacyDerivedFromSource = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<LegacyLicenseColumnMode>>() == 1);
+
 struct ParsedOptionalSubArenas<'a> {
     cofactors: CofactorSubArenaView<'a>,
     polymer_gaps: PolymerGapSubArenaView<'a>,
@@ -1325,7 +1349,7 @@ pub struct SoaStructure3dView<'a> {
     num_chains: usize,
     u8_columns: [&'a [u8]; Structure3dColumnId::COUNT],
     u8_columns_padded: [&'a [u8]; Structure3dColumnId::COUNT],
-    has_explicit_license_col: bool,
+    license_mode: LegacyLicenseColumnMode,
     resolution_hundredths: &'a [u16],
     conf_counts: &'a [u16],
     pub(super) cofactors: CofactorSubArenaView<'a>,
@@ -1344,7 +1368,7 @@ impl<'a> SoaStructure3dView<'a> {
             num_chains: 0,
             u8_columns: [&[]; Structure3dColumnId::COUNT],
             u8_columns_padded: [&[]; Structure3dColumnId::COUNT],
-            has_explicit_license_col: false,
+            license_mode: LegacyLicenseColumnMode::LegacyDerivedFromSource,
             resolution_hundredths: &[],
             conf_counts: &[],
             cofactors: CofactorSubArenaView::empty(),
@@ -1362,7 +1386,11 @@ impl<'a> SoaStructure3dView<'a> {
     /// vaults (`license_col_offset == 0`) with zero migration.
     #[must_use]
     pub fn from_bytes(section_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
-        Self::parse_bytes(section_bytes, expected_num_chains, true)
+        Self::parse_bytes(
+            section_bytes,
+            expected_num_chains,
+            SubArenaValidationMode::FullValidation,
+        )
     }
 
     /// Zero-copy $O(1)$ constructor over a pre-validated Section 1 / Section 4 `SoaStructure3dView`
@@ -1377,13 +1405,17 @@ impl<'a> SoaStructure3dView<'a> {
         section_bytes: &'a [u8],
         expected_num_chains: usize,
     ) -> Option<Self> {
-        Self::parse_bytes(section_bytes, expected_num_chains, false)
+        Self::parse_bytes(
+            section_bytes,
+            expected_num_chains,
+            SubArenaValidationMode::PreValidatedO1,
+        )
     }
 
     fn parse_bytes(
         section_bytes: &'a [u8],
         expected_num_chains: usize,
-        full_cofactor_validation: bool,
+        validation: SubArenaValidationMode,
     ) -> Option<Self> {
         let hdr_size = core::mem::size_of::<RawSoaStructure3dHeader>();
         if section_bytes.len() < hdr_size {
@@ -1409,9 +1441,13 @@ impl<'a> SoaStructure3dView<'a> {
             u8_columns_padded[i] = section_bytes.get(start..padded_end)?;
         }
 
-        let has_explicit_license_col = hdr.license_col_offset != 0;
+        let license_mode = if hdr.license_col_offset != 0 {
+            LegacyLicenseColumnMode::ExplicitColumn
+        } else {
+            LegacyLicenseColumnMode::LegacyDerivedFromSource
+        };
         let lic_idx = Structure3dColumnId::LicenseKind.as_usize();
-        if has_explicit_license_col {
+        if matches!(license_mode, LegacyLicenseColumnMode::ExplicitColumn) {
             let start = hdr.license_col_offset as usize;
             let end = start.checked_add(expected_num_chains)?;
             let padded_end = start.checked_add(u8_padded_len)?;
@@ -1443,8 +1479,8 @@ impl<'a> SoaStructure3dView<'a> {
             section_bytes,
             hdr,
             expected_num_chains,
-            has_explicit_license_col,
-            full_cofactor_validation,
+            license_mode,
+            validation,
         )?;
         let tail_len = section_bytes.len().checked_sub(sub_arenas.tail_offset)?;
         if !is_valid_soa_section4_tail_len(tail_len) {
@@ -1462,7 +1498,7 @@ impl<'a> SoaStructure3dView<'a> {
             num_chains: expected_num_chains,
             u8_columns,
             u8_columns_padded,
-            has_explicit_license_col,
+            license_mode,
             resolution_hundredths,
             conf_counts,
             cofactors: sub_arenas.cofactors,
@@ -1477,7 +1513,7 @@ impl<'a> SoaStructure3dView<'a> {
         section_bytes: &'a [u8],
         after_asm: usize,
         expected_num_chains: usize,
-        full_sub_arena_validation: bool,
+        validation: SubArenaValidationMode,
     ) -> Option<(RefSeqSubArenaView<'a>, usize)> {
         let Some(magic_probe) = section_bytes.get(after_asm..after_asm.checked_add(8)?) else {
             return Some((RefSeqSubArenaView::empty(), after_asm));
@@ -1502,10 +1538,13 @@ impl<'a> SoaStructure3dView<'a> {
         }
         let ref_end = after_asm.checked_add(ref_len)?;
         let sub_slice = section_bytes.get(after_asm..ref_end)?;
-        let view = if full_sub_arena_validation {
-            RefSeqSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
-        } else {
-            RefSeqSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+        let view = match validation {
+            SubArenaValidationMode::FullValidation => {
+                RefSeqSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+            }
+            SubArenaValidationMode::PreValidatedO1 => {
+                RefSeqSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+            }
         };
         Some((view, ref_end))
     }
@@ -1514,7 +1553,7 @@ impl<'a> SoaStructure3dView<'a> {
         section_bytes: &'a [u8],
         after_gap: usize,
         expected_num_chains: usize,
-        full_sub_arena_validation: bool,
+        validation: SubArenaValidationMode,
     ) -> Option<(AssemblySubArenaView<'a>, usize)> {
         let Some(magic_probe) = section_bytes.get(after_gap..after_gap.checked_add(8)?) else {
             return Some((AssemblySubArenaView::empty(), after_gap));
@@ -1540,10 +1579,13 @@ impl<'a> SoaStructure3dView<'a> {
         }
         let asm_end = after_gap.checked_add(asm_len)?;
         let sub_slice = section_bytes.get(after_gap..asm_end)?;
-        let view = if full_sub_arena_validation {
-            AssemblySubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
-        } else {
-            AssemblySubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+        let view = match validation {
+            SubArenaValidationMode::FullValidation => {
+                AssemblySubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+            }
+            SubArenaValidationMode::PreValidatedO1 => {
+                AssemblySubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+            }
         };
         Some((view, asm_end))
     }
@@ -1552,8 +1594,8 @@ impl<'a> SoaStructure3dView<'a> {
         section_bytes: &'a [u8],
         hdr: &RawSoaStructure3dHeader,
         expected_num_chains: usize,
-        has_explicit_license_col: bool,
-        full_sub_arena_validation: bool,
+        license_mode: LegacyLicenseColumnMode,
+        validation: SubArenaValidationMode,
     ) -> Option<ParsedOptionalSubArenas<'a>> {
         let (cofactors, after_cofactor) = if hdr.cofactor_arena_offset != 0 {
             let cof_start = hdr.cofactor_arena_offset as usize;
@@ -1564,20 +1606,26 @@ impl<'a> SoaStructure3dView<'a> {
                 return None;
             }
             let sub_slice = section_bytes.get(cof_start..cof_end)?;
-            let view = if full_sub_arena_validation {
-                CofactorSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
-            } else {
-                CofactorSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+            let view = match validation {
+                SubArenaValidationMode::FullValidation => {
+                    CofactorSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+                }
+                SubArenaValidationMode::PreValidatedO1 => {
+                    CofactorSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+                }
             };
             (view, cof_end)
         } else {
             if hdr.cofactor_index_byte_len != 0 {
                 return None;
             }
-            let base_end = if has_explicit_license_col {
-                expected_soa_structure3d_byte_len(expected_num_chains)
-            } else {
-                expected_legacy_soa_structure3d_byte_len(expected_num_chains)
+            let base_end = match license_mode {
+                LegacyLicenseColumnMode::ExplicitColumn => {
+                    expected_soa_structure3d_byte_len(expected_num_chains)
+                }
+                LegacyLicenseColumnMode::LegacyDerivedFromSource => {
+                    expected_legacy_soa_structure3d_byte_len(expected_num_chains)
+                }
             };
             (CofactorSubArenaView::default(), base_end)
         };
@@ -1597,10 +1645,16 @@ impl<'a> SoaStructure3dView<'a> {
             }
             let gap_end = gap_start.checked_add(gap_len)?;
             let sub_slice = section_bytes.get(gap_start..gap_end)?;
-            let view = if full_sub_arena_validation {
-                PolymerGapSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
-            } else {
-                PolymerGapSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+            let view = match validation {
+                SubArenaValidationMode::FullValidation => {
+                    PolymerGapSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+                }
+                SubArenaValidationMode::PreValidatedO1 => {
+                    PolymerGapSubArenaView::from_validated_sub_slice(
+                        sub_slice,
+                        expected_num_chains,
+                    )?
+                }
             };
             (view, gap_end)
         } else {
@@ -1611,14 +1665,14 @@ impl<'a> SoaStructure3dView<'a> {
             section_bytes,
             after_gap,
             expected_num_chains,
-            full_sub_arena_validation,
+            validation,
         )?;
 
         let (ref_segments, tail_offset) = Self::parse_ref_seq_sub_arena(
             section_bytes,
             after_asm,
             expected_num_chains,
-            full_sub_arena_validation,
+            validation,
         )?;
 
         Some(ParsedOptionalSubArenas {
@@ -1881,7 +1935,7 @@ impl<'a> SoaStructure3dView<'a> {
     #[inline]
     #[must_use]
     pub const fn has_explicit_license_column(&self) -> bool {
-        self.has_explicit_license_col
+        matches!(self.license_mode, LegacyLicenseColumnMode::ExplicitColumn)
     }
 
     #[inline]
@@ -2066,7 +2120,7 @@ impl<'a> SoaStructure3dView<'a> {
     #[must_use]
     pub fn summarize_licenses(&self) -> Vec<(LicenseKind, u64)> {
         let mut counts = [0u64; 256];
-        if self.has_explicit_license_col {
+        if self.has_explicit_license_column() {
             let lic_col = self.u8_columns[Structure3dColumnId::LicenseKind.as_usize()];
             let src_col = self.u8_columns[Structure3dColumnId::SourceKind.as_usize()];
             for (&raw_lic, &raw_src) in lic_col.iter().zip(src_col.iter()) {
@@ -2100,7 +2154,7 @@ impl<'a> SoaStructure3dView<'a> {
     #[inline]
     #[must_use]
     pub const fn license_kind_raw(&self, chain_idx: usize) -> u8 {
-        if self.has_explicit_license_col {
+        if self.has_explicit_license_column() {
             let raw = self.u8_columns[Structure3dColumnId::LicenseKind.as_usize()][chain_idx];
             if raw != 0 {
                 return raw;

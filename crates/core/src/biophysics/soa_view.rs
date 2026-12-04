@@ -1,11 +1,12 @@
 //! Zero-copy Structure-of-Arrays (`SoaBiophysView`) and 64B planar zone-map evaluation.
 
 use super::{
-    BiophysicsColumnId, CompiledBiophysPredicate, CompiledBiophysRepr, ConstructTopologyMetrics,
+    BIOPHYS_COUNT_SENTINEL_U8, BIOPHYS_MW_SENTINEL_U16, BiophysicsColumnId,
+    CompiledBiophysPredicate, CompiledBiophysRepr, ConstructTopologyMetrics,
     MW_OVERFLOW_MIN_ZONE_DECA, MwEvalSpec, PVSOA_BIOPHYS_MAGIC, RawSeqBiophys, RawSoaBiophysHeader,
     SoaChunk64EvalCtx, ZoneMatch, cluster_seq_len_bounds_from_mw, eval_pct_sentinel_member,
     eval_u8_range_mask64, eval_u8_range_mask64_exact, eval_u16_range_mask64, i8_to_u8_biased,
-    member_cys_pct_q, member_mw_deca_da, member_pro_pct_q, mw_seq_len_may_overflow,
+    member_cys_pct_q, member_mw_deca_da, member_pro_pct_q, mw_deca_exact, mw_seq_len_may_overflow,
     pct_lut_contains,
 };
 use crate::types::{
@@ -1119,7 +1120,7 @@ impl<'a> SoaBiophysView<'a> {
     fn mw_zone_needs_member_check(&self, c_idx: usize, z_min: u16, z_max: u16) -> bool {
         match self.overflow {
             Some(ovf) if !ovf.mw_da_entries().0.is_empty() => {
-                z_max == u16::MAX
+                mw_deca_exact(z_max).is_none()
                     || (z_max >= MW_OVERFLOW_MIN_ZONE_DECA
                         && mw_seq_len_may_overflow(
                             cluster_seq_len_bounds_from_mw(
@@ -1130,7 +1131,7 @@ impl<'a> SoaBiophysView<'a> {
                             .1,
                         ))
             }
-            None => z_max == u16::MAX,
+            None => mw_deca_exact(z_max).is_none(),
             Some(_) => false,
         }
     }
@@ -1152,7 +1153,8 @@ impl<'a> SoaBiophysView<'a> {
                 let col = col_id.as_usize();
                 let lo = self.zone_min_cols[col][c_idx];
                 let hi = if *col_id == BiophysicsColumnId::CysPct
-                    && self.zone_max_cols[BiophysicsColumnId::CysCount.as_usize()][c_idx] == u8::MAX
+                    && self.zone_max_cols[BiophysicsColumnId::CysCount.as_usize()][c_idx]
+                        == BIOPHYS_COUNT_SENTINEL_U8
                 {
                     200
                 } else {
@@ -1249,7 +1251,8 @@ impl<'a> SoaBiophysView<'a> {
                 let col = col_id.as_usize();
                 let lo_i = i32::from(self.zone_min_cols[col][c_idx]);
                 let hi_u8 = if *col_id == BiophysicsColumnId::CysPct
-                    && self.zone_max_cols[BiophysicsColumnId::CysCount.as_usize()][c_idx] == u8::MAX
+                    && self.zone_max_cols[BiophysicsColumnId::CysCount.as_usize()][c_idx]
+                        == BIOPHYS_COUNT_SENTINEL_U8
                 {
                     200
                 } else {
@@ -1465,7 +1468,11 @@ impl<'a> SoaBiophysView<'a> {
         {
             let cys_max_slice = &self.zone_max_cols[BiophysicsColumnId::CysCount.as_usize()]
                 [base_cluster..base_cluster + n];
-            let sat = eval_u8_range_mask64(cys_max_slice, u8::MAX, u8::MAX) & alive_mask;
+            let sat = eval_u8_range_mask64(
+                cys_max_slice,
+                BIOPHYS_COUNT_SENTINEL_U8,
+                BIOPHYS_COUNT_SENTINEL_U8,
+            ) & alive_mask;
             self.patch_zone_chunk64_from_scalar(
                 cp,
                 base_cluster,
@@ -1523,11 +1530,12 @@ impl<'a> SoaBiophysView<'a> {
                         Some(ovf) if !ovf.mw_da_entries().0.is_empty() => {
                             Some(MW_OVERFLOW_MIN_ZONE_DECA)
                         }
-                        None => Some(u16::MAX),
+                        None => Some(BIOPHYS_MW_SENTINEL_U16),
                         Some(_) => None,
                     };
                     if let Some(thresh) = min_ovf_deca {
-                        let cand = eval_u16_range_mask64(max_mw, thresh, u16::MAX) & alive_mask;
+                        let cand = eval_u16_range_mask64(max_mw, thresh, BIOPHYS_MW_SENTINEL_U16)
+                            & alive_mask;
                         self.patch_zone_chunk64_from_scalar(
                             cp,
                             base_cluster,
@@ -1812,7 +1820,8 @@ impl<'a> SoaBiophysView<'a> {
                 } => {
                     let val = self.columns[col_id.as_usize()][seq_idx];
                     if *col_id == BiophysicsColumnId::CysPct
-                        && self.columns[BiophysicsColumnId::CysCount.as_usize()][seq_idx] == u8::MAX
+                        && self.columns[BiophysicsColumnId::CysCount.as_usize()][seq_idx]
+                            == BIOPHYS_COUNT_SENTINEL_U8
                     {
                         eval_pct_sentinel_member(
                             self,
@@ -1886,7 +1895,7 @@ impl<'a> SoaBiophysView<'a> {
                     return false;
                 };
                 let q = member_pro_pct_q(pro, seq_len);
-                if pro == u8::MAX {
+                if pro == BIOPHYS_COUNT_SENTINEL_U8 {
                     eval_pct_sentinel_member(
                         self,
                         false,
@@ -1912,7 +1921,7 @@ impl<'a> SoaBiophysView<'a> {
                 ) else {
                     return false;
                 };
-                if cys == u8::MAX {
+                if cys == BIOPHYS_COUNT_SENTINEL_U8 {
                     eval_pct_sentinel_member(
                         self,
                         true,

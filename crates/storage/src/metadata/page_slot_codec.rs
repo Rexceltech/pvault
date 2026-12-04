@@ -118,12 +118,7 @@ where
     anyhow::bail!("Target slot {target_slot} not reached in prose header page")
 }
 
-#[inline]
-fn strip_uniref_prefix(acc: &str) -> Option<&str> {
-    acc.strip_prefix("UniRef100_")
-        .or_else(|| acc.strip_prefix("UniRef90_"))
-        .or_else(|| acc.strip_prefix("UniRef50_"))
-}
+use pvault_core::types::accession::strip_uniref_page_prefix_opt as strip_uniref_prefix;
 
 #[inline]
 fn find_eq_tag_in_bytes(bytes: &[u8], start: usize, tag_before_eq: &[u8]) -> Option<usize> {

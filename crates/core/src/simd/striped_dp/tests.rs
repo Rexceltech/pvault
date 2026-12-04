@@ -1,6 +1,7 @@
 //! Unit tests for `pvault_core::simd::striped_dp`.
 
 use super::*;
+use crate::simd::bitmask_counter::SimdBitmaskCounter16;
 
 #[test]
 fn score_uniform_i16_matrix_simd_matches_scalar_across_lengths_and_overhang_modes() {

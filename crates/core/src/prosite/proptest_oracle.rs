@@ -178,7 +178,10 @@ fn oracle_match_exact_slice<T: Copy>(
                 if rep >= min_r {
                     next[pos + rep] = true;
                 }
-                if rep < max_r && pos + rep < m && tok.allowed[sym_idx(seq[pos + rep])] {
+                if rep < max_r
+                    && pos + rep < m
+                    && tok.allowed.contains_code(sym_idx(seq[pos + rep]))
+                {
                     continue;
                 }
                 break;
@@ -464,8 +467,9 @@ fn synthesize_matching_seq(
             usize::from(rep_choices[ti % rep_choices.len()]) % (span + 1)
         };
         let reps = tok.quantifier.min_usize() + extra;
-        let allowed_list: Vec<Residue> = (0..Residue::COUNT)
-            .filter(|&i| tok.allowed[i])
+        let allowed_list: Vec<Residue> = tok
+            .allowed
+            .iter_indices()
             .map(|i| Residue::ALL[i])
             .collect();
         for _ in 0..reps {
@@ -746,10 +750,9 @@ proptest! {
                 let reps = lo + usize::from(rep_choices[t_idx % rep_choices.len()]) % span;
                 let allowed_codes: Vec<u8> = tok
                     .allowed
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, &ok)| ok && i < 21)
-                    .map(|(i, _)| u8::try_from(i).expect("code < 21"))
+                    .iter_indices()
+                    .filter(|&i| i < 21)
+                    .map(|i| u8::try_from(i).expect("code < 21"))
                     .collect();
                 if allowed_codes.is_empty() {
                     break;
@@ -949,11 +952,7 @@ proptest! {
     }
 }
 
-fn parse_aa(s: &str) -> Vec<Residue> {
-    s.bytes()
-        .map(|b| Residue::from_ascii(b).expect("valid residue"))
-        .collect()
-}
+use crate::test_helpers::parse_seq as parse_aa;
 
 #[test]
 fn test_plan_review_adversarial_counterexamples_soundness() {

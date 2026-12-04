@@ -259,10 +259,6 @@ fn resolve_anchor_pair_distance_a(anchor_ca_pair: Option<([f32; 3], [f32; 3])>) 
 /// Engh–Huber/Zhou geometric tautness (`dist >= 3.80 * (L + 1)`), and secreted Furin liability
 /// (`R-x-[RK]-R-{P}`). Returns `None` if `span` exceeds `residues.len()`.
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Linker length bounded by MAX_SEQ_LEN <= u16::MAX (< 2^24) is exact in IEEE-754 f32 mantissa"
-)]
 pub fn build_engineered_linker_audit_dto(
     residues: &[Residue],
     span: ConstructSpan1,

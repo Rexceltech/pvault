@@ -127,7 +127,7 @@ use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructPreFlightStatus, ExtremeCTagPolicy,
     IsoelectricBufferAuditDto, MembraneNTermTopology, PredictedSpClampPolicy,
     SignalPeptideOverride, SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanKind,
-    compute_soluble_core_crop_with_anchors_and_sp,
+    compute_soluble_core_crop,
 };
 use pvault_core::epistasis::{
     BatchEvalOptions, BatchEvalResult, BatchLeaderboardMeta, BatchParentPolicy,
@@ -791,11 +791,7 @@ fn extract_expressed_sp_context(
         expressed_slice,
         SignalPeptideOverride::Predicted,
     );
-    let expressed_crop = compute_soluble_core_crop_with_anchors_and_sp(
-        expressed_slice,
-        &[],
-        SignalPeptideOverride::Predicted,
-    );
+    let expressed_crop = compute_soluble_core_crop(expressed_slice);
     let mut cleavage_pos = expressed_crop.signal_peptide_cleavage_pos;
     let mut topology_span = expressed_crop
         .topology_spans
@@ -808,11 +804,7 @@ fn extract_expressed_sp_context(
     // leader directly on the cargo N-terminus and project it into expressed coordinates.
     if !has_signal_peptide && frame.is_shifted() && !cargo_residues.is_empty() {
         let cargo_full = PolypeptideSlice::full_length(cargo_residues);
-        let cargo_crop = compute_soluble_core_crop_with_anchors_and_sp(
-            cargo_full,
-            &[],
-            SignalPeptideOverride::Predicted,
-        );
+        let cargo_crop = compute_soluble_core_crop(cargo_full);
         if let Some(cargo_sp_end) = cargo_crop.signal_peptide_cleavage_pos {
             has_signal_peptide = true;
             cleavage_pos = Some(frame.shift_pos(cargo_sp_end));
@@ -2603,11 +2595,12 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
     {
         return None;
     }
-    let (hmm_resolved, _, sp_post) =
-        pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
-            input.expressed_chain.as_polypeptide_slice(),
-            SignalPeptideOverride::Predicted,
-        );
+    let sp_bundle = pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
+        input.expressed_chain.as_polypeptide_slice(),
+        SignalPeptideOverride::Predicted,
+    );
+    let hmm_resolved = sp_bundle.resolved;
+    let sp_post = sp_bundle.posterior;
     let sp_retracted_or_blocked = !resolved_sp.is_active()
         && (hmm_resolved.has_signal_peptide
             || sp_post.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);

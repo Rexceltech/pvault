@@ -5,7 +5,7 @@
 //! ordered by decreasing BLOSUM62 log-odds substitution score (with deterministic tie-breaking).
 //! `decode_sub_rank(ref_aa, rank) -> Residue` is the exact inverse bijection.
 
-use crate::types::{Residue, State3Di, SubRank};
+use crate::types::{Residue, SubRank};
 
 /// Symmetric $21 \times 21$ `State3Di-v2` structural log-odds substitution matrix ($S(a, b) = \text{round}(2 \cdot \text{log2}(P(a, b) / (P(a) P(b)))) \in [-14, +10]$).
 /// Indexed by `State3Di as usize` (`S0..=S19` at `0..20` ordered by `Structural3DiGroup` equivalence buckets, `Unknown = 20`).
@@ -74,13 +74,6 @@ pub const FOLDSEEK_3DI_SCORES: [[i8; 21]; 21] = [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ],
 ];
-
-/// Returns the structural log-odds substitution score between two [`State3Di`] tokens.
-#[inline]
-#[must_use]
-pub const fn foldseek_3di_score(a: State3Di, b: State3Di) -> i8 {
-    FOLDSEEK_3DI_SCORES[a as usize][b as usize]
-}
 
 /// Standard 26x26 BLOSUM62 log-odds matrix indexed by `Residue as usize`:
 /// `A(0), C(1), D(2), E(3), F(4), G(5), H(6), I(7), K(8), L(9), M(10), N(11), P(12), Q(13), R(14), S(15), T(16), V(17), W(18), Y(19), B(20), Z(21), J(22), U(23), O(24), X(25)`
@@ -317,6 +310,25 @@ pub const BLOSUM62_BG_PROBS: [f32; 26] = [
     0.001, // X (25)
 ];
 
+/// Maximum base-2 Shannon entropy over 20 canonical amino acids (`log2(20) ~= 4.321928` bits).
+pub const LOG2_20_BITS: f32 = 4.321_928_f32;
+
+/// Exact integer permil (`* 1000`) representation of canonical Robinson & Robinson (1991)
+/// [`BLOSUM62_BG_PROBS`] (`0..20`), summing to exactly `1000`.
+pub const BLOSUM62_BG_PERMIL: [i32; 20] = [
+    74, 25, 54, 54, 47, 74, 26, 68, 58, 99, 25, 45, 39, 34, 52, 57, 51, 73, 13, 32,
+];
+
+const _: () = {
+    let mut sum = 0i32;
+    let mut i = 0usize;
+    while i < 20 {
+        sum += BLOSUM62_BG_PERMIL[i];
+        i += 1;
+    }
+    assert!(sum == 1000);
+};
+
 /// Standard PSI-BLAST / Henikoff & Henikoff (1996) BLOSUM62 Dirichlet pseudocount concentration
 /// ($\beta = 10.0$, Altschul et al. 1997 *NAR* 25:3389-3402).
 pub const PSI_BLAST_DIRICHLET_BETA: f32 = 10.0;
@@ -325,6 +337,10 @@ pub const PSI_BLAST_DIRICHLET_BETA: f32 = 10.0;
 /// (`lambda_u = 0.3176` nats/score unit, Altschul et al. 1997 *NAR* 25:3389-3402),
 /// satisfying `sum_{a,b in 0..20} p_a * p_b * exp(lambda_u * S_ab) ~= 1.000`.
 pub const BLOSUM62_UNGAPPED_LAMBDA: f64 = 0.3176;
+
+/// Canonical NCBI BLAST gapped BLOSUM62 (`-11/-1`, first-gap `-12`) Karlin-Altschul scale parameter
+/// ($\lambda = 0.267$ nats/score unit; Altschul & Gish 1996; Altschul et al. 1997, 2001).
+pub const BLOSUM62_GAPPED_LAMBDA_11_1: f64 = 0.267;
 
 /// Exact normalized BLOSUM62 conditional transition probabilities `BLOSUM62_CONDITIONAL_PROBS[b][a]`
 /// (`P(a | b) = p_a * exp(BLOSUM62_UNGAPPED_LAMBDA * S(a, b)) / Z_b`, `1,600 B` in `.rodata`,

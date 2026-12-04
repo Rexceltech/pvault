@@ -478,15 +478,7 @@ impl DeltaEncoder {
     pub fn finish(self, centroid_len: usize) -> EncodedMemberDelta {
         let matches = usize::try_from(self.matches).unwrap_or(usize::MAX);
         let subs = usize::try_from(self.subs).unwrap_or(usize::MAX);
-        let aligned_cols = matches.saturating_add(subs);
-        let (pct_id, cov) = if let Some(cov_raw) = (aligned_cols * 100).checked_div(centroid_len) {
-            let pid = (matches * 100)
-                .checked_div(aligned_cols)
-                .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
-            (pid, u8::try_from(cov_raw.min(100)).unwrap_or(100))
-        } else {
-            (100, 100)
-        };
+        let (pct_id, cov) = compute_pct_id_cov(matches, subs, centroid_len);
         EncodedMemberDelta {
             delta: SequenceDelta {
                 start_pos: self.phase.start_pos(),
@@ -497,6 +489,137 @@ impl DeltaEncoder {
             cov,
         }
     }
+}
+
+#[inline]
+fn compute_pct_id_cov(matches: usize, subs: usize, centroid_len: usize) -> (u8, u8) {
+    let aligned_cols = matches.saturating_add(subs);
+    if let Some(cov_raw) = (aligned_cols * 100).checked_div(centroid_len) {
+        let pid = (matches * 100)
+            .checked_div(aligned_cols)
+            .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+        (pid, u8::try_from(cov_raw.min(100)).unwrap_or(100))
+    } else {
+        (100, 100)
+    }
+}
+
+/// Zero-cost monomorphized sink unifying [`decode_cigar_to_delta_into`] and
+/// [`decode_cigar_to_compact_delta_into`] over a single validated CIGAR run-decoding loop.
+trait CigarDeltaSink {
+    fn emit_match_or_sub_slice<C: ColumnCountSlice + ?Sized>(
+        &mut self,
+        ref_slice: &[Residue],
+        target_slice: &[Residue],
+        col_counts: &mut C,
+        c_offset: usize,
+    ) -> anyhow::Result<()>;
+
+    fn emit_delete_run(&mut self, len: NonZeroU16);
+
+    fn emit_insert_slice(&mut self, residues: &[Residue]) -> anyhow::Result<()>;
+}
+
+impl CigarDeltaSink for DeltaEncoder {
+    #[inline]
+    fn emit_match_or_sub_slice<C: ColumnCountSlice + ?Sized>(
+        &mut self,
+        ref_slice: &[Residue],
+        target_slice: &[Residue],
+        col_counts: &mut C,
+        c_offset: usize,
+    ) -> anyhow::Result<()> {
+        Self::emit_match_or_sub_slice(self, ref_slice, target_slice, col_counts, c_offset)
+    }
+
+    #[inline]
+    fn emit_delete_run(&mut self, len: NonZeroU16) {
+        Self::emit_delete_run(self, len);
+    }
+
+    #[inline]
+    fn emit_insert_slice(&mut self, residues: &[Residue]) -> anyhow::Result<()> {
+        Self::emit_insert_slice(self, residues)
+    }
+}
+
+#[inline]
+fn decode_cigar_into_sink<C: ColumnCountSlice + ?Sized, S: CigarDeltaSink>(
+    centroid: &[Residue],
+    member_slice: &[Residue],
+    q_start: u16,
+    cigar_bytes: &[u8],
+    col_counts: &mut C,
+    sink: &mut S,
+) -> anyhow::Result<()> {
+    let mut q_idx = usize::from(q_start);
+    let mut t_idx = 0usize;
+
+    for op_res in CigarParser::new(cigar_bytes) {
+        match op_res? {
+            CigarOp::MatchOrSub { len } => {
+                let count = usize::from(len.get());
+                let q_end = q_idx
+                    .checked_add(count)
+                    .ok_or_else(|| anyhow::anyhow!("CIGAR M q_idx overflow"))?;
+                let t_end = t_idx
+                    .checked_add(count)
+                    .ok_or_else(|| anyhow::anyhow!("CIGAR M t_idx overflow"))?;
+                let ref_sub = centroid.get(q_idx..q_end).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "CIGAR M q_idx {}..{} exceeds centroid length {}",
+                        q_idx,
+                        q_end,
+                        centroid.len()
+                    )
+                })?;
+                let tgt_sub = member_slice.get(t_idx..t_end).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "CIGAR M t_idx {}..{} exceeds member slice length {}",
+                        t_idx,
+                        t_end,
+                        member_slice.len()
+                    )
+                })?;
+                sink.emit_match_or_sub_slice(ref_sub, tgt_sub, col_counts, q_idx)?;
+                q_idx = q_end;
+                t_idx = t_end;
+            }
+            CigarOp::CentroidDelete { len } => {
+                let count = usize::from(len.get());
+                let q_end = q_idx
+                    .checked_add(count)
+                    .ok_or_else(|| anyhow::anyhow!("CIGAR I q_idx overflow"))?;
+                if q_end > centroid.len() {
+                    anyhow::bail!(
+                        "CIGAR I q_idx {}..{} exceeds centroid length {}",
+                        q_idx,
+                        q_end,
+                        centroid.len()
+                    );
+                }
+                sink.emit_delete_run(len);
+                q_idx = q_end;
+            }
+            CigarOp::MemberInsert { len } => {
+                let count = usize::from(len.get());
+                let t_end = t_idx
+                    .checked_add(count)
+                    .ok_or_else(|| anyhow::anyhow!("CIGAR D t_idx overflow"))?;
+                let ins_sub = member_slice.get(t_idx..t_end).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "CIGAR D t_idx {}..{} exceeds member slice length {}",
+                        t_idx,
+                        t_end,
+                        member_slice.len()
+                    )
+                })?;
+                sink.emit_insert_slice(ins_sub)?;
+                t_idx = t_end;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Summary metadata returned by [`decode_cigar_to_delta_into`] while populating a reusable `Vec<DeltaOp>`.
@@ -530,73 +653,14 @@ pub fn decode_cigar_to_delta_into<C: ColumnCountSlice + ?Sized>(
         subs: 0,
         seq_len: 0,
     };
-    let mut q_idx = usize::from(q_start);
-    let mut t_idx = 0usize;
-
-    for op_res in CigarParser::new(cigar_bytes) {
-        match op_res? {
-            CigarOp::MatchOrSub { len } => {
-                let count = usize::from(len.get());
-                let q_end = q_idx
-                    .checked_add(count)
-                    .ok_or_else(|| anyhow::anyhow!("CIGAR M q_idx overflow"))?;
-                let t_end = t_idx
-                    .checked_add(count)
-                    .ok_or_else(|| anyhow::anyhow!("CIGAR M t_idx overflow"))?;
-                let ref_sub = centroid.get(q_idx..q_end).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "CIGAR M q_idx {}..{} exceeds centroid length {}",
-                        q_idx,
-                        q_end,
-                        centroid.len()
-                    )
-                })?;
-                let tgt_sub = member_slice.get(t_idx..t_end).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "CIGAR M t_idx {}..{} exceeds member slice length {}",
-                        t_idx,
-                        t_end,
-                        member_slice.len()
-                    )
-                })?;
-                encoder.emit_match_or_sub_slice(ref_sub, tgt_sub, col_counts, q_idx)?;
-                q_idx = q_end;
-                t_idx = t_end;
-            }
-            CigarOp::CentroidDelete { len } => {
-                let count = usize::from(len.get());
-                let q_end = q_idx
-                    .checked_add(count)
-                    .ok_or_else(|| anyhow::anyhow!("CIGAR I q_idx overflow"))?;
-                if q_end > centroid.len() {
-                    anyhow::bail!(
-                        "CIGAR I q_idx {}..{} exceeds centroid length {}",
-                        q_idx,
-                        q_end,
-                        centroid.len()
-                    );
-                }
-                encoder.emit_delete_run(len);
-                q_idx = q_end;
-            }
-            CigarOp::MemberInsert { len } => {
-                let count = usize::from(len.get());
-                let t_end = t_idx
-                    .checked_add(count)
-                    .ok_or_else(|| anyhow::anyhow!("CIGAR D t_idx overflow"))?;
-                let ins_sub = member_slice.get(t_idx..t_end).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "CIGAR D t_idx {}..{} exceeds member slice length {}",
-                        t_idx,
-                        t_end,
-                        member_slice.len()
-                    )
-                })?;
-                encoder.emit_insert_slice(ins_sub)?;
-                t_idx = t_end;
-            }
-        }
-    }
+    decode_cigar_into_sink(
+        centroid,
+        member_slice,
+        q_start,
+        cigar_bytes,
+        col_counts,
+        &mut encoder,
+    )?;
 
     if encoder.seq_len > u32::from(u16::MAX) {
         anyhow::bail!("Member sequence length exceeds u16::MAX");
@@ -839,16 +903,7 @@ impl<'a> CompactDeltaBuilder<'a> {
     fn finish(self) -> anyhow::Result<DecodedCompactCigarStats> {
         let matches = usize::from(self.matches);
         let subs = usize::from(self.subs);
-        let aligned_cols = matches + subs;
-        let (pct_id, cov) =
-            if let Some(cov_raw) = (aligned_cols * 100).checked_div(self.centroid_len) {
-                let pid = (matches * 100)
-                    .checked_div(aligned_cols)
-                    .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
-                (pid, u8::try_from(cov_raw.min(100)).unwrap_or(100))
-            } else {
-                (100, 100)
-            };
+        let (pct_id, cov) = compute_pct_id_cov(matches, subs, self.centroid_len);
         let ops_start = u32::try_from(self.ops_start)?;
         let ops_end = u32::try_from(self.arena.ops.len())?;
         Ok(DecodedCompactCigarStats {
@@ -859,6 +914,29 @@ impl<'a> CompactDeltaBuilder<'a> {
             pct_id,
             cov,
         })
+    }
+}
+
+impl CigarDeltaSink for CompactDeltaBuilder<'_> {
+    #[inline]
+    fn emit_match_or_sub_slice<C: ColumnCountSlice + ?Sized>(
+        &mut self,
+        ref_slice: &[Residue],
+        target_slice: &[Residue],
+        col_counts: &mut C,
+        c_offset: usize,
+    ) -> anyhow::Result<()> {
+        Self::emit_match_or_sub_slice(self, ref_slice, target_slice, col_counts, c_offset)
+    }
+
+    #[inline]
+    fn emit_delete_run(&mut self, len: NonZeroU16) {
+        Self::emit_delete_run(self, len);
+    }
+
+    #[inline]
+    fn emit_insert_slice(&mut self, residues: &[Residue]) -> anyhow::Result<()> {
+        Self::emit_insert_slice(self, residues)
     }
 }
 
@@ -874,74 +952,14 @@ pub fn decode_cigar_to_compact_delta_into<C: ColumnCountSlice + ?Sized>(
     arena: &mut DeltaOpArena,
 ) -> anyhow::Result<DecodedCompactCigarStats> {
     let mut builder = CompactDeltaBuilder::new(arena, q_start, centroid.len());
-    let mut q_idx = usize::from(q_start);
-    let mut t_idx = 0usize;
-
-    for op_res in CigarParser::new(cigar_bytes) {
-        match op_res? {
-            CigarOp::MatchOrSub { len } => {
-                let count = usize::from(len.get());
-                let q_end = q_idx
-                    .checked_add(count)
-                    .ok_or_else(|| anyhow::anyhow!("CIGAR M q_idx overflow"))?;
-                let t_end = t_idx
-                    .checked_add(count)
-                    .ok_or_else(|| anyhow::anyhow!("CIGAR M t_idx overflow"))?;
-                let ref_sub = centroid.get(q_idx..q_end).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "CIGAR M q_idx {}..{} exceeds centroid length {}",
-                        q_idx,
-                        q_end,
-                        centroid.len()
-                    )
-                })?;
-                let tgt_sub = member_slice.get(t_idx..t_end).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "CIGAR M t_idx {}..{} exceeds member slice length {}",
-                        t_idx,
-                        t_end,
-                        member_slice.len()
-                    )
-                })?;
-                builder.emit_match_or_sub_slice(ref_sub, tgt_sub, col_counts, q_idx)?;
-                q_idx = q_end;
-                t_idx = t_end;
-            }
-            CigarOp::CentroidDelete { len } => {
-                let count = usize::from(len.get());
-                let q_end = q_idx
-                    .checked_add(count)
-                    .ok_or_else(|| anyhow::anyhow!("CIGAR I q_idx overflow"))?;
-                if q_end > centroid.len() {
-                    anyhow::bail!(
-                        "CIGAR I q_idx {}..{} exceeds centroid length {}",
-                        q_idx,
-                        q_end,
-                        centroid.len()
-                    );
-                }
-                builder.emit_delete_run(len);
-                q_idx = q_end;
-            }
-            CigarOp::MemberInsert { len } => {
-                let count = usize::from(len.get());
-                let t_end = t_idx
-                    .checked_add(count)
-                    .ok_or_else(|| anyhow::anyhow!("CIGAR D t_idx overflow"))?;
-                let ins_sub = member_slice.get(t_idx..t_end).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "CIGAR D t_idx {}..{} exceeds member slice length {}",
-                        t_idx,
-                        t_end,
-                        member_slice.len()
-                    )
-                })?;
-                builder.emit_insert_slice(ins_sub)?;
-                t_idx = t_end;
-            }
-        }
-    }
-
+    decode_cigar_into_sink(
+        centroid,
+        member_slice,
+        q_start,
+        cigar_bytes,
+        col_counts,
+        &mut builder,
+    )?;
     builder.finish()
 }
 
@@ -1212,5 +1230,93 @@ mod tests {
             project_delta_columns(&centroid, &delta_overhang, &mut col_res, &mut col_ins);
         assert_eq!(n_term_overhang, 2);
         assert_eq!(col_ins, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn cigar_delta_sink_parity_between_vec_and_compact_arena() {
+        let centroid = crate::test_helpers::parse_seq("MKLAFVSTGR");
+        let member = crate::test_helpers::parse_seq("KLGGSTVR");
+        let cigar = b"1I2M2D2I4M";
+        let mut counts_vec = vec![[0u16; Residue::COUNT]; centroid.len()];
+        let mut counts_compact = vec![[0u16; Residue::COUNT]; centroid.len()];
+        let mut ops_out = Vec::new();
+        let mut arena = DeltaOpArena::default();
+
+        let vec_stats =
+            decode_cigar_to_delta_into(&centroid, &member, 0, cigar, &mut counts_vec, &mut ops_out)
+                .expect("vec decode");
+        let compact_stats = decode_cigar_to_compact_delta_into(
+            &centroid,
+            &member,
+            0,
+            cigar,
+            &mut counts_compact,
+            &mut arena,
+        )
+        .expect("compact decode");
+
+        assert_eq!(vec_stats.start_pos, compact_stats.start_pos);
+        assert_eq!(vec_stats.seq_len, compact_stats.seq_len);
+        assert_eq!(vec_stats.pct_id, compact_stats.pct_id);
+        assert_eq!(vec_stats.cov, compact_stats.cov);
+        assert_eq!(counts_vec, counts_compact);
+        assert_eq!(
+            ops_out.len(),
+            (compact_stats.ops_end - compact_stats.ops_start) as usize
+        );
+
+        let rebuilt_ops: Vec<DeltaOp> = arena.ops
+            [compact_stats.ops_start as usize..compact_stats.ops_end as usize]
+            .iter()
+            .map(|op| {
+                let len = op.run_len.get() as usize;
+                let off = op.payload_offset as usize;
+                match op.kind {
+                    CompactDeltaOpKind::Match => DeltaOp::Match { len: op.run_len },
+                    CompactDeltaOpKind::Delete => DeltaOp::Delete { len: op.run_len },
+                    CompactDeltaOpKind::Substitute => DeltaOp::Substitute {
+                        ranks: arena.sub_ranks[off..off + len].to_vec(),
+                    },
+                    CompactDeltaOpKind::Insert => DeltaOp::Insert {
+                        residues: arena.ins_residues[off..off + len].to_vec(),
+                    },
+                }
+            })
+            .collect();
+        assert_eq!(ops_out, rebuilt_ops);
+
+        let decoded = decode_sequence(
+            &centroid,
+            &SequenceDelta {
+                start_pos: vec_stats.start_pos,
+                ops: ops_out,
+            },
+        )
+        .expect("decode sequence");
+        assert_eq!(decoded, member);
+
+        // Bounds error parity across both sinks
+        assert!(
+            decode_cigar_to_delta_into(
+                &centroid,
+                &member,
+                0,
+                b"99M",
+                &mut counts_vec,
+                &mut Vec::new()
+            )
+            .is_err()
+        );
+        assert!(
+            decode_cigar_to_compact_delta_into(
+                &centroid,
+                &member,
+                0,
+                b"99M",
+                &mut counts_compact,
+                &mut arena
+            )
+            .is_err()
+        );
     }
 }

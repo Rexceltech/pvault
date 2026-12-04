@@ -2009,63 +2009,35 @@ fn try_eval_p3d_motif_fast_path(
             return None;
         };
         let len_usize = usize::from(len);
-        let sp_override = ctx.sp_override(seq_id);
+        let packed_input = if ctx.curated_sp {
+            pvault_core::biophysics::PackedTopologyInput::with_termini(
+                packed_5bit,
+                len_usize,
+                termini,
+            )
+            .with_sp_override(ctx.sp_override(seq_id))
+        } else {
+            let may_have_sp = termini.has_intact_n_term() && ctx.has_signal_peptide(seq_id);
+            pvault_core::biophysics::PackedTopologyInput::with_sp_hint(
+                packed_5bit,
+                len_usize,
+                may_have_sp,
+            )
+        };
         if !ctx.tm_helices_preds.is_empty() {
-            let tm = if ctx.curated_sp {
-                pvault_core::biophysics::count_tm_helices_19_packed_with_sp_override(
-                    packed_5bit,
-                    len_usize,
-                    termini,
-                    sp_override,
-                )
-            } else {
-                let may_have_sp = termini.has_intact_n_term() && ctx.has_signal_peptide(seq_id);
-                pvault_core::biophysics::count_tm_helices_19_packed_with_sp_hint(
-                    packed_5bit,
-                    len_usize,
-                    may_have_sp,
-                )
-            };
+            let tm = pvault_core::biophysics::count_tm_helices_19_packed(packed_input);
             if !ctx.tm_helices_preds.iter().all(|np| np.matches_ord(tm)) {
                 return Some(false);
             }
         }
         if !ctx.coiled_coils_preds.is_empty() {
-            let cc = if ctx.curated_sp {
-                pvault_core::biophysics::count_coiled_coils_28_packed_with_sp_override(
-                    packed_5bit,
-                    len_usize,
-                    termini,
-                    sp_override,
-                )
-            } else {
-                let may_have_sp = termini.has_intact_n_term() && ctx.has_signal_peptide(seq_id);
-                pvault_core::biophysics::count_coiled_coils_28_packed_with_sp_hint(
-                    packed_5bit,
-                    len_usize,
-                    may_have_sp,
-                )
-            };
+            let cc = pvault_core::biophysics::count_coiled_coils_28_packed(packed_input);
             if !ctx.coiled_coils_preds.iter().all(|np| np.matches_ord(cc)) {
                 return Some(false);
             }
         }
         if !ctx.longest_idr_preds.is_empty() {
-            let idr = if ctx.curated_sp {
-                pvault_core::biophysics::longest_idr_seg20_packed_with_sp_override(
-                    packed_5bit,
-                    len_usize,
-                    termini,
-                    sp_override,
-                )
-            } else {
-                let may_have_sp = termini.has_intact_n_term() && ctx.has_signal_peptide(seq_id);
-                pvault_core::biophysics::longest_idr_seg20_packed_with_sp_hint(
-                    packed_5bit,
-                    len_usize,
-                    may_have_sp,
-                )
-            };
+            let idr = pvault_core::biophysics::longest_idr_seg20_packed(packed_input);
             if !ctx.longest_idr_preds.iter().all(|np| np.matches_ord(idr)) {
                 return Some(false);
             }
@@ -2184,38 +2156,26 @@ impl MemberMotifChunkScratch {
                 return false;
             }
         }
-        let sp_override = ctx.sp_override(seq_id);
+        let packed_input = pvault_core::biophysics::PackedTopologyInput::with_termini(
+            aa_slice, len_usize, termini,
+        )
+        .with_sp_override(ctx.sp_override(seq_id));
         let tm_ok = if ctx.tm_helices_preds.is_empty() {
             true
         } else {
-            let tm = pvault_core::biophysics::count_tm_helices_19_packed_with_sp_override(
-                aa_slice,
-                len_usize,
-                termini,
-                sp_override,
-            );
+            let tm = pvault_core::biophysics::count_tm_helices_19_packed(packed_input);
             ctx.tm_helices_preds.iter().all(|np| np.matches_ord(tm))
         };
         let cc_ok = if ctx.coiled_coils_preds.is_empty() {
             true
         } else {
-            let cc = pvault_core::biophysics::count_coiled_coils_28_packed_with_sp_override(
-                aa_slice,
-                len_usize,
-                termini,
-                sp_override,
-            );
+            let cc = pvault_core::biophysics::count_coiled_coils_28_packed(packed_input);
             ctx.coiled_coils_preds.iter().all(|np| np.matches_ord(cc))
         };
         let idr_ok = if ctx.longest_idr_preds.is_empty() {
             true
         } else {
-            let idr = pvault_core::biophysics::longest_idr_seg20_packed_with_sp_override(
-                aa_slice,
-                len_usize,
-                termini,
-                sp_override,
-            );
+            let idr = pvault_core::biophysics::longest_idr_seg20_packed(packed_input);
             ctx.longest_idr_preds.iter().all(|np| np.matches_ord(idr))
         };
         tm_ok

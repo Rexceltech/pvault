@@ -332,11 +332,7 @@ pub fn is_cppcp_or_igg_hinge_cys(residues: &[Residue], pos_1based: ConstructPos1
 mod tests {
     use super::*;
 
-    fn parse_res(seq: &str) -> Vec<Residue> {
-        seq.bytes()
-            .map(|b| Residue::from_ascii(b).expect("valid residue"))
-            .collect()
-    }
+    use crate::test_helpers::parse_seq as parse_res;
 
     const CAMELID_VHH: &str = concat!(
         "QVQLVESGGGLVQAGGSLRLSCAASGRTFSSYAMGWFRQAPGKEREFVAAISWSGGSTYY",

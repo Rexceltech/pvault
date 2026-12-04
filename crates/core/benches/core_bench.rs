@@ -6,9 +6,10 @@
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_core::biophysics::{
-    AaComposition, BiophysicsMetric, CompiledBiophysPredicate, LinearPiPredicate, SoaBiophysView,
-    TerminusKind, count_coiled_coils_28, count_coiled_coils_28_packed,
-    eval_terminal_biophysics_packed, mark_coiled_coil_heptad_core_mask, max_hydropathy_window_19,
+    AaComposition, BiophysicsMetric, CompiledBiophysPredicate, LinearPiPredicate,
+    PackedTopologyInput, SoaBiophysView, TerminusKind, count_coiled_coils_28,
+    count_coiled_coils_28_packed, eval_terminal_biophysics_packed,
+    mark_coiled_coil_heptad_core_mask, max_hydropathy_window_19,
 };
 use pvault_core::delta::compose_delta;
 use pvault_core::epistasis::{
@@ -833,8 +834,11 @@ fn register_coiled_coil_benches(
     group.bench_function("coiled_coil_pos_tpm1_284aa_packed", |b| {
         b.iter(|| {
             black_box(count_coiled_coils_28_packed(
-                black_box(&tpm1_packed),
-                tpm1.len(),
+                PackedTopologyInput::with_termini(
+                    black_box(&tpm1_packed),
+                    tpm1.len(),
+                    pvault_core::types::SequenceTermini::NONE,
+                ),
             ))
         });
     });
@@ -854,8 +858,11 @@ fn register_coiled_coil_benches(
     group.bench_function("coiled_coil_neg_globular_400aa_packed", |b| {
         b.iter(|| {
             black_box(count_coiled_coils_28_packed(
-                black_box(&globular_packed),
-                globular.len(),
+                PackedTopologyInput::with_termini(
+                    black_box(&globular_packed),
+                    globular.len(),
+                    pvault_core::types::SequenceTermini::NONE,
+                ),
             ))
         });
     });

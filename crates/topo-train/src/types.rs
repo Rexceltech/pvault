@@ -692,8 +692,6 @@ impl CanonicalClusterKey {
 }
 
 /// Rounds `len` up to the next multiple of [`PVTSHD_SECTION_ALIGN`] (`64`).
-#[inline]
-#[must_use]
-pub const fn align_up_64(len: usize) -> usize {
-    (len + (PVTSHD_SECTION_ALIGN - 1)) & !(PVTSHD_SECTION_ALIGN - 1)
-}
+const _: () = assert!(PVTSHD_SECTION_ALIGN == 64);
+
+pub use pvault_core::wire::align_up_64;

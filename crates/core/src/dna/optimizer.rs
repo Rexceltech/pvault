@@ -288,23 +288,7 @@ pub struct DnaOptimizeInput<'a> {
     pub config: DnaOptimizeConfig,
 }
 
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
-const fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires &T signature"
-)]
-const fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
+use crate::wire::serde_skip::{is_false, is_zero_u32};
 
 #[derive(Clone, Debug)]
 struct CodonEditNote {
@@ -502,12 +486,117 @@ struct DirectRepeatHit {
     tier: DirectRepeatTier,
 }
 
+/// Closed 1-byte synonym rarity class for repeat-repair candidates (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CodonUsageClass {
+    Rare = 0,
+    NonRare = 1,
+}
+
+/// Closed 1-byte local 50-bp GC-window safety classification (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LocalGcSafety {
+    OutOfBounds = 0,
+    Safe = 1,
+}
+
+/// Closed 1-byte indicator of whether an 18-bp repeat break also clears all internal 10-bp
+/// sub-repeats in one edit (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SubrepeatClearance {
+    Partial = 0,
+    ClearsAll10Bp = 1,
+}
+
+/// Closed 1-byte ordered priority tier folding `(CodonUsageClass, LocalGcSafety, SubrepeatClearance)`
+/// into a single byte comparison (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum RepeatRepairQuality {
+    #[default]
+    RareFallback = 0,
+    RareClearsSubrepeats = 1,
+    RareGcSafe = 2,
+    RareGcSafeClearsSubrepeats = 3,
+    NonRare = 4,
+    NonRareClearsSubrepeats = 5,
+    NonRareGcSafe = 6,
+    NonRareGcSafeClearsSubrepeats = 7,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Option<CodonUsageClass>>() == 1);
+    assert!(core::mem::size_of::<Option<LocalGcSafety>>() == 1);
+    assert!(core::mem::size_of::<Option<SubrepeatClearance>>() == 1);
+    assert!(core::mem::size_of::<Option<RepeatRepairQuality>>() == 1);
+};
+
+impl RepeatRepairQuality {
+    #[inline]
+    const fn classify(
+        usage: CodonUsageClass,
+        gc_safety: LocalGcSafety,
+        subrepeat_clearance: SubrepeatClearance,
+    ) -> Self {
+        match (usage, gc_safety, subrepeat_clearance) {
+            (CodonUsageClass::NonRare, LocalGcSafety::Safe, SubrepeatClearance::ClearsAll10Bp) => {
+                Self::NonRareGcSafeClearsSubrepeats
+            }
+            (CodonUsageClass::NonRare, LocalGcSafety::Safe, SubrepeatClearance::Partial) => {
+                Self::NonRareGcSafe
+            }
+            (
+                CodonUsageClass::NonRare,
+                LocalGcSafety::OutOfBounds,
+                SubrepeatClearance::ClearsAll10Bp,
+            ) => Self::NonRareClearsSubrepeats,
+            (CodonUsageClass::NonRare, LocalGcSafety::OutOfBounds, SubrepeatClearance::Partial) => {
+                Self::NonRare
+            }
+            (CodonUsageClass::Rare, LocalGcSafety::Safe, SubrepeatClearance::ClearsAll10Bp) => {
+                Self::RareGcSafeClearsSubrepeats
+            }
+            (CodonUsageClass::Rare, LocalGcSafety::Safe, SubrepeatClearance::Partial) => {
+                Self::RareGcSafe
+            }
+            (
+                CodonUsageClass::Rare,
+                LocalGcSafety::OutOfBounds,
+                SubrepeatClearance::ClearsAll10Bp,
+            ) => Self::RareClearsSubrepeats,
+            (CodonUsageClass::Rare, LocalGcSafety::OutOfBounds, SubrepeatClearance::Partial) => {
+                Self::RareFallback
+            }
+        }
+    }
+
+    #[inline]
+    const fn is_non_rare(self) -> bool {
+        matches!(
+            self,
+            Self::NonRare
+                | Self::NonRareClearsSubrepeats
+                | Self::NonRareGcSafe
+                | Self::NonRareGcSafeClearsSubrepeats
+        )
+    }
+
+    #[inline]
+    const fn is_non_rare_gc_safe(self) -> bool {
+        matches!(
+            self,
+            Self::NonRareGcSafe | Self::NonRareGcSafeClearsSubrepeats
+        )
+    }
+}
+
 /// Cohesive stack-allocated repair candidate for breaking a direct repeat via synonymous codon edit.
 #[derive(Copy, Clone, Debug, Default)]
 struct RepeatRepairCandidate {
-    non_rare: bool,
-    gc_safe: bool,
-    clears_local_subrepeats: bool,
+    quality: RepeatRepairQuality,
     weight_q10000: u16,
     codon_idx: usize,
     codon: u8,
@@ -806,10 +895,6 @@ fn five_prime_max_hairpin_stem_bp(dna: &[u8]) -> u8 {
 }
 
 /// Computes overall GC% and 50-bp sliding-window `(min_gc_pct, max_gc_pct)`.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Base counts are bounded by 49,155 bp and fit cleanly in f32"
-)]
 fn compute_gc_window_stats(dna: &[u8]) -> (f32, f32, f32) {
     let n = dna.len();
     if n == 0 {
@@ -1314,7 +1399,11 @@ impl<'a> OptimizerState<'a> {
                         continue;
                     }
                     let w = self.host.weight_q10000(cand);
-                    let non_rare = w >= RARE_CODON_WEIGHT_Q10000;
+                    let usage = if w >= RARE_CODON_WEIGHT_Q10000 {
+                        CodonUsageClass::NonRare
+                    } else {
+                        CodonUsageClass::Rare
+                    };
                     self.set_codon(idx, cand, None);
                     // Require the substitution to strictly break the full repeat span so split
                     // boundary codons never admit out-of-window wobble no-ops (`INV-DNA-WINDOW-CLIP-1`).
@@ -1325,13 +1414,24 @@ impl<'a> OptimizerState<'a> {
                         && self.local_hazard_penalty(idx) <= orig_pen
                         && n_cand < candidates.len()
                     {
-                        let clears_local_subrepeats = hit.tier == DirectRepeatTier::Global18Bp
-                            && breaks_all_10bp_subrepeats(lhs, rhs);
-                        let gc_safe = self.codon_keeps_local_gc_windows_in_bounds(idx);
+                        let subrepeat_clearance = if hit.tier == DirectRepeatTier::Global18Bp
+                            && breaks_all_10bp_subrepeats(lhs, rhs)
+                        {
+                            SubrepeatClearance::ClearsAll10Bp
+                        } else {
+                            SubrepeatClearance::Partial
+                        };
+                        let gc_safety = if self.codon_keeps_local_gc_windows_in_bounds(idx) {
+                            LocalGcSafety::Safe
+                        } else {
+                            LocalGcSafety::OutOfBounds
+                        };
                         candidates[n_cand] = RepeatRepairCandidate {
-                            non_rare,
-                            gc_safe,
-                            clears_local_subrepeats,
+                            quality: RepeatRepairQuality::classify(
+                                usage,
+                                gc_safety,
+                                subrepeat_clearance,
+                            ),
                             weight_q10000: w,
                             codon_idx: idx,
                             codon: cand,
@@ -1341,7 +1441,7 @@ impl<'a> OptimizerState<'a> {
                 }
                 self.set_codon(idx, orig, None);
             }
-            if candidates[..n_cand].iter().any(|c| c.non_rare) {
+            if candidates[..n_cand].iter().any(|c| c.quality.is_non_rare()) {
                 break;
             }
         }
@@ -1371,18 +1471,19 @@ impl<'a> OptimizerState<'a> {
             let (mut candidates, n_cand) = self.collect_repeat_repair_candidates(hit);
             if n_cand > 0 {
                 candidates[..n_cand].sort_unstable_by(|a, b| {
-                    b.non_rare
-                        .cmp(&a.non_rare)
-                        .then(b.gc_safe.cmp(&a.gc_safe))
-                        .then(b.clears_local_subrepeats.cmp(&a.clears_local_subrepeats))
+                    b.quality
+                        .cmp(&a.quality)
                         .then(b.weight_q10000.cmp(&a.weight_q10000))
                         .then(a.codon_idx.cmp(&b.codon_idx))
                 });
                 let non_rare_gc_cnt = candidates[..n_cand]
                     .iter()
-                    .filter(|c| c.non_rare && c.gc_safe)
+                    .filter(|c| c.quality.is_non_rare_gc_safe())
                     .count();
-                let non_rare_cnt = candidates[..n_cand].iter().filter(|c| c.non_rare).count();
+                let non_rare_cnt = candidates[..n_cand]
+                    .iter()
+                    .filter(|c| c.quality.is_non_rare())
+                    .count();
                 // Prefer non-rare synonyms with diversity across top_k <= 4; when no non-rare
                 // synonym can break the repeat (e.g. E. coli HEG `N-L-I` or `L-Q-N`), fall back
                 // deterministically to the single highest-weight synonym (`top_k = 1`, matching
@@ -1462,10 +1563,6 @@ impl<'a> OptimizerState<'a> {
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Running base counts are bounded by 49,155 bp and fit cleanly in f32"
-)]
 fn choose_initial_codon(
     res: Residue,
     host: DnaCodonHost,
@@ -1862,4 +1959,62 @@ pub fn optimize_coding_dna(
         forward_primer,
         reverse_primer,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_repair_quality_order_matches_priority_hierarchy() {
+        let ordered = [
+            RepeatRepairQuality::classify(
+                CodonUsageClass::Rare,
+                LocalGcSafety::OutOfBounds,
+                SubrepeatClearance::Partial,
+            ),
+            RepeatRepairQuality::classify(
+                CodonUsageClass::Rare,
+                LocalGcSafety::OutOfBounds,
+                SubrepeatClearance::ClearsAll10Bp,
+            ),
+            RepeatRepairQuality::classify(
+                CodonUsageClass::Rare,
+                LocalGcSafety::Safe,
+                SubrepeatClearance::Partial,
+            ),
+            RepeatRepairQuality::classify(
+                CodonUsageClass::Rare,
+                LocalGcSafety::Safe,
+                SubrepeatClearance::ClearsAll10Bp,
+            ),
+            RepeatRepairQuality::classify(
+                CodonUsageClass::NonRare,
+                LocalGcSafety::OutOfBounds,
+                SubrepeatClearance::Partial,
+            ),
+            RepeatRepairQuality::classify(
+                CodonUsageClass::NonRare,
+                LocalGcSafety::OutOfBounds,
+                SubrepeatClearance::ClearsAll10Bp,
+            ),
+            RepeatRepairQuality::classify(
+                CodonUsageClass::NonRare,
+                LocalGcSafety::Safe,
+                SubrepeatClearance::Partial,
+            ),
+            RepeatRepairQuality::classify(
+                CodonUsageClass::NonRare,
+                LocalGcSafety::Safe,
+                SubrepeatClearance::ClearsAll10Bp,
+            ),
+        ];
+        for w in ordered.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+        assert!(ordered[..4].iter().all(|q| !q.is_non_rare()));
+        assert!(ordered[4..].iter().all(|q| q.is_non_rare()));
+        assert!(ordered[..6].iter().all(|q| !q.is_non_rare_gc_safe()));
+        assert!(ordered[6..].iter().all(|q| q.is_non_rare_gc_safe()));
+    }
 }

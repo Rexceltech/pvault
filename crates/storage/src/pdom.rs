@@ -180,53 +180,7 @@ impl CompactStemInterner {
     }
 }
 
-#[inline]
-const fn is_upper_alnum(b: u8) -> bool {
-    b.is_ascii_uppercase() || b.is_ascii_digit()
-}
-
-#[inline]
-const fn is_non_opq_upper(b: u8) -> bool {
-    b.is_ascii_uppercase() && !matches!(b, b'O' | b'P' | b'Q')
-}
-
-/// Returns `true` iff `s` matches the official 6- or 10-character `UniProtKB` accession syntax
-/// (`[OPQ][0-9][A-Z0-9]{3}[0-9]` or `[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2}`).
-#[inline]
-#[must_use]
-pub const fn is_canonical_uniprot_accession(s: &str) -> bool {
-    let b = s.as_bytes();
-    match b.len() {
-        6 => {
-            let opq_form = matches!(b[0], b'O' | b'P' | b'Q')
-                && b[1].is_ascii_digit()
-                && is_upper_alnum(b[2])
-                && is_upper_alnum(b[3])
-                && is_upper_alnum(b[4])
-                && b[5].is_ascii_digit();
-            let alpha_form = is_non_opq_upper(b[0])
-                && b[1].is_ascii_digit()
-                && b[2].is_ascii_uppercase()
-                && is_upper_alnum(b[3])
-                && is_upper_alnum(b[4])
-                && b[5].is_ascii_digit();
-            opq_form || alpha_form
-        }
-        10 => {
-            is_non_opq_upper(b[0])
-                && b[1].is_ascii_digit()
-                && b[2].is_ascii_uppercase()
-                && is_upper_alnum(b[3])
-                && is_upper_alnum(b[4])
-                && b[5].is_ascii_digit()
-                && b[6].is_ascii_uppercase()
-                && is_upper_alnum(b[7])
-                && is_upper_alnum(b[8])
-                && b[9].is_ascii_digit()
-        }
-        _ => false,
-    }
-}
+pub use pvault_core::types::accession::is_canonical_uniprot_accession;
 
 /// Extracts the canonical parent `UniProt` protein stem from an accession string
 /// (stripping Pfam `/start-end` domain coordinates, `sp|...|` / `tr|...|` / `UniRef*_` prefixes,

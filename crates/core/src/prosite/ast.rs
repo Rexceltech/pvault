@@ -1,9 +1,10 @@
 //! Motif dialect, terminal anchor, quantifier, and composition bound AST types.
 
 use super::{
-    AaComposition, NonZeroU16, Residue, TeddyAnchorMasks, quantize_hydropathy_i8,
+    AaComposition, NonZeroU16, Residue, State3Di, TeddyAnchorMasks, quantize_hydropathy_i8,
     quantize_net_charge_ph74_i8, quantize_pi_q_with_total, quantize_u8_sign_preserving,
 };
+use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 
 /// Maximum number of top-level or inline alternation branches (`(A|B)`) supported in a single
 /// [`PrositePattern`] (`INV-MOTIF-DIALECT-1`, `INV-MOTIF-MULTIBRANCH-GUARD-1`).
@@ -728,8 +729,417 @@ pub struct MotifSpan {
 const _: () = assert!(core::mem::size_of::<MotifSpan>() == 4);
 const _: () = assert!(core::mem::size_of::<Option<MotifSpan>>() == 4);
 
+/// Compact 4-byte (`u32`) bitmask over the 26-code [`Residue`] alphabet (`bits 0..26`; upper bits
+/// `26..32` are guaranteed `0`). Replaces 26-byte `[bool; Residue::COUNT]` arrays across the
+/// PROSITE compiler, Shift-Or automaton, and SIMD Teddy prefilter.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ResidueMask(u32);
+
+const _: () = assert!(core::mem::size_of::<ResidueMask>() == 4);
+
+impl ResidueMask {
+    /// Empty residue set (`0` allowed residues).
+    pub const EMPTY: Self = Self(0);
+    /// All 20 canonical amino acids (`A..Y`, bits `0..20`).
+    pub const ALL_CANONICAL: Self = Self((1u32 << 20) - 1);
+    /// Full 26-code [`Residue`] alphabet (`A..Y` + `B, Z, J, U, O, X`, bits `0..26`).
+    pub const ALL_26: Self = Self((1u32 << Residue::COUNT) - 1);
+
+    /// Wraps a raw `u32` bitset, masking off bits `>= 26` to uphold the bit-range invariant.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw_masked(bits: u32) -> Self {
+        Self(bits & Self::ALL_26.0)
+    }
+
+    /// Returns the raw 26-bit mask (`bits 26..32` guaranteed `0`).
+    #[inline]
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Constructs a singleton mask containing only `r`.
+    #[inline]
+    #[must_use]
+    pub const fn from_residue(r: Residue) -> Self {
+        Self(1u32 << r.as_u8())
+    }
+
+    /// Constructs a singleton mask from a 5-bit residue code (`0..26`), returning `None` out of range.
+    #[inline]
+    #[must_use]
+    pub const fn from_code_u8(code: u8) -> Option<Self> {
+        if (code as usize) < Residue::COUNT {
+            Some(Self(1u32 << code))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff `idx < Residue::COUNT` and bit `idx` is set.
+    #[inline]
+    #[must_use]
+    pub const fn contains_code(self, idx: usize) -> bool {
+        idx < Residue::COUNT && ((self.0 >> idx) & 1) != 0
+    }
+
+    /// Returns `true` iff `r` is permitted by this mask.
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, r: Residue) -> bool {
+        ((self.0 >> r.as_u8()) & 1) != 0
+    }
+
+    /// Sets or clears bit `idx` (no-op if `idx >= Residue::COUNT`).
+    #[inline]
+    pub const fn set_code(&mut self, idx: usize, allow: bool) {
+        if idx < Residue::COUNT {
+            let bit = 1u32 << idx;
+            if allow {
+                self.0 |= bit;
+            } else {
+                self.0 &= !bit;
+            }
+        }
+    }
+
+    /// Sets or clears `r` in this mask.
+    #[inline]
+    pub const fn set(&mut self, r: Residue, allow: bool) {
+        let bit = 1u32 << r.as_u8();
+        if allow {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    /// Inserts `r` into this mask.
+    #[inline]
+    pub const fn insert(&mut self, r: Residue) {
+        self.0 |= 1u32 << r.as_u8();
+    }
+
+    /// Removes `r` from this mask.
+    #[inline]
+    pub const fn remove(&mut self, r: Residue) {
+        self.0 &= !(1u32 << r.as_u8());
+    }
+
+    /// Number of permitted codes (`0..=26`) via single-instruction `popcnt`.
+    #[inline]
+    #[must_use]
+    pub const fn count(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    /// Number of permitted canonical amino acids (`0..=20`).
+    #[inline]
+    #[must_use]
+    pub const fn canonical_count(self) -> u32 {
+        (self.0 & Self::ALL_CANONICAL.0).count_ones()
+    }
+
+    /// Returns `true` iff zero residues are permitted.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` iff all 26 [`Residue`] codes are permitted.
+    #[inline]
+    #[must_use]
+    pub const fn is_wildcard(self) -> bool {
+        self.0 == Self::ALL_26.0
+    }
+
+    /// Returns `true` iff no non-canonical residue (`B, Z, J, U, O, X`, bits `20..26`) is permitted.
+    #[inline]
+    #[must_use]
+    pub const fn is_canonical_only(self) -> bool {
+        (self.0 & !Self::ALL_CANONICAL.0) == 0
+    }
+
+    /// Returns `true` iff at least one non-canonical residue (`bits 20..26`) is permitted.
+    #[inline]
+    #[must_use]
+    pub const fn has_non_canonical(self) -> bool {
+        (self.0 & !Self::ALL_CANONICAL.0) != 0
+    }
+
+    /// Returns `true` iff every bit set in `self` is also set in `other`.
+    #[inline]
+    #[must_use]
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        (self.0 & !other.0) == 0
+    }
+
+    /// Returns `true` iff `self` and `other` share at least one permitted residue.
+    #[inline]
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Returns the bitwise union of `self` and `other`.
+    #[inline]
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns the bitwise intersection of `self` and `other`.
+    #[inline]
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Returns the 26-bit complement of `self` (`ALL_26 & !self`).
+    #[inline]
+    #[must_use]
+    pub const fn complement(self) -> Self {
+        Self((!self.0) & Self::ALL_26.0)
+    }
+
+    /// If exactly one residue code is permitted, returns its 5-bit code (`0..26`).
+    #[inline]
+    #[must_use]
+    pub const fn single_code(self) -> Option<u8> {
+        if self.0.is_power_of_two() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "self.0 has only bits 0..26 set, so trailing_zeros() < 26 fits in u8"
+            )]
+            Some(self.0.trailing_zeros() as u8)
+        } else {
+            None
+        }
+    }
+
+    /// If exactly one residue is permitted, returns that [`Residue`].
+    #[inline]
+    #[must_use]
+    pub const fn single_residue(self) -> Option<Residue> {
+        match self.single_code() {
+            Some(code) => Residue::from_u8(code),
+            None => None,
+        }
+    }
+
+    /// Zero-allocation iterator over all set bit indices (`0..26`) using `trailing_zeros` / `blsr`.
+    #[inline]
+    #[must_use]
+    pub const fn iter_indices(self) -> ResidueMaskIter {
+        ResidueMaskIter(self.0)
+    }
+
+    /// Zero-allocation iterator over set canonical amino acid indices (`0..20`).
+    #[inline]
+    #[must_use]
+    pub const fn iter_canonical_indices(self) -> ResidueMaskIter {
+        ResidueMaskIter(self.0 & Self::ALL_CANONICAL.0)
+    }
+}
+
+impl BitOr for ResidueMask {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for ResidueMask {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for ResidueMask {
+    type Output = Self;
+
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl BitAndAssign for ResidueMask {
+    #[inline]
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl Not for ResidueMask {
+    type Output = Self;
+
+    #[inline]
+    fn not(self) -> Self {
+        self.complement()
+    }
+}
+
+/// Zero-allocation bitset iterator over set indices in a [`ResidueMask`] (`trailing_zeros` + `blsr`).
+#[derive(Clone, Debug)]
+pub struct ResidueMaskIter(u32);
+
+impl Iterator for ResidueMaskIter {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let idx = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1;
+        Some(idx)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.0.count_ones() as usize;
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for ResidueMaskIter {}
+
+/// Compact 4-byte (`u32`) bitmask over the 21-code Foldseek [`State3Di`] alphabet (`bits 0..21`;
+/// upper bits `21..32` guaranteed `0`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct State3DiMask(u32);
+
+const _: () = assert!(core::mem::size_of::<State3DiMask>() == 4);
+
+impl State3DiMask {
+    /// Empty 3Di state set.
+    pub const EMPTY: Self = Self(0);
+    /// All 20 canonical Foldseek 3Di states (`bits 0..20`, excluding [`State3Di::Unknown`]).
+    pub const ALL_CANONICAL: Self = Self((1u32 << 20) - 1);
+    /// All 21 [`State3Di`] codes including [`State3Di::Unknown`] (`bits 0..21`).
+    pub const ALL_21: Self = Self((1u32 << State3Di::COUNT) - 1);
+
+    /// Wraps a raw `u32` bitset, masking off bits `>= 21`.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw_masked(bits: u32) -> Self {
+        Self(bits & Self::ALL_21.0)
+    }
+
+    /// Returns the raw 21-bit mask.
+    #[inline]
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Sets or clears 3Di state bit `idx` (no-op if `idx >= State3Di::COUNT`).
+    #[inline]
+    pub const fn set_code(&mut self, idx: usize, allow: bool) {
+        if idx < State3Di::COUNT {
+            let bit = 1u32 << idx;
+            if allow {
+                self.0 |= bit;
+            } else {
+                self.0 &= !bit;
+            }
+        }
+    }
+
+    /// Returns `true` iff `idx < State3Di::COUNT` and bit `idx` is set.
+    #[inline]
+    #[must_use]
+    pub const fn contains_code(self, idx: usize) -> bool {
+        idx < State3Di::COUNT && ((self.0 >> idx) & 1) != 0
+    }
+
+    /// Number of permitted 3Di state codes (`0..=21`).
+    #[inline]
+    #[must_use]
+    pub const fn count(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    /// Widens this 21-bit 3Di mask into the shared 26-bit [`ResidueMask`] carrier (`bits 21..26 = 0`).
+    #[inline]
+    #[must_use]
+    pub const fn to_residue_mask(self) -> ResidueMask {
+        ResidueMask(self.0)
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) struct ParsedMotifToken {
-    pub(super) allowed: [bool; Residue::COUNT],
+    pub(super) allowed: ResidueMask,
     pub(super) quantifier: MotifQuantifier,
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+
+    #[test]
+    fn residue_mask_bit_invariants_iteration_and_bounds() {
+        assert_eq!(ResidueMask::EMPTY.count(), 0);
+        assert!(ResidueMask::EMPTY.is_empty());
+        assert_eq!(ResidueMask::EMPTY.single_code(), None);
+        assert_eq!(ResidueMask::EMPTY.single_residue(), None);
+
+        assert_eq!(ResidueMask::ALL_CANONICAL.count(), 20);
+        assert!(ResidueMask::ALL_CANONICAL.is_canonical_only());
+        assert!(!ResidueMask::ALL_CANONICAL.is_wildcard());
+
+        assert_eq!(ResidueMask::ALL_26.count(), 26);
+        assert!(ResidueMask::ALL_26.is_wildcard());
+        assert!(ResidueMask::ALL_26.has_non_canonical());
+        assert_eq!(ResidueMask::from_raw_masked(u32::MAX), ResidueMask::ALL_26);
+
+        // Out-of-range codes are rejected / no-op without panic or upper-bit leakage.
+        assert_eq!(ResidueMask::from_code_u8(26), None);
+        assert_eq!(ResidueMask::from_code_u8(255), None);
+        let mut m = ResidueMask::EMPTY;
+        m.set_code(26, true);
+        m.set_code(99, true);
+        assert!(m.is_empty());
+        assert!(!m.contains_code(26));
+
+        // Singleton & bitwise composition.
+        let c_mask = ResidueMask::from_residue(Residue::C);
+        assert_eq!(c_mask.count(), 1);
+        assert_eq!(c_mask.single_residue(), Some(Residue::C));
+        assert_eq!(c_mask.single_code(), Some(Residue::C.as_u8()));
+
+        let ch_mask = c_mask | ResidueMask::from_residue(Residue::H);
+        assert_eq!(ch_mask.count(), 2);
+        assert_eq!(ch_mask.single_residue(), None);
+        let indices: Vec<usize> = ch_mask.iter_indices().collect();
+        assert_eq!(indices, vec![Residue::C.as_usize(), Residue::H.as_usize()]);
+        assert_eq!((!ch_mask).count(), 24);
+        assert!(!(!ch_mask).contains(Residue::C));
+        assert!(!(!ch_mask).contains(Residue::H));
+    }
+
+    #[test]
+    fn state3di_mask_invariants_and_widening() {
+        assert_eq!(State3DiMask::ALL_CANONICAL.count(), 20);
+        assert_eq!(State3DiMask::ALL_21.count(), 21);
+        assert_eq!(
+            State3DiMask::from_raw_masked(u32::MAX),
+            State3DiMask::ALL_21
+        );
+        let widened = State3DiMask::ALL_21.to_residue_mask();
+        assert_eq!(widened.count(), 21);
+        assert!(!widened.is_wildcard());
+        assert!(widened.contains_code(State3Di::Unknown.as_usize()));
+        assert!(!widened.contains_code(State3Di::COUNT));
+    }
 }

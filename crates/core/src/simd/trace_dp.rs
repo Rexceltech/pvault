@@ -26,10 +26,19 @@ use super::striped_dp::{
 use super::striped_dp::{kogge_stone_e_scan_avx2, kogge_stone_e_scan_i16_avx2};
 use crate::types::Residue;
 
-const TRACE_PRED_DELETE: u8 = 1;
-const TRACE_PRED_INSERT: u8 = 2;
-const TRACE_EXTEND_E: u8 = 1 << 2;
-const TRACE_EXTEND_F: u8 = 1 << 3;
+/// Packed direction trace bitflags per DP matrix cell `(q_idx, c_idx)`.
+///
+/// - Bits `0..2` (`TRACE_PREDECESSOR_MASK = 0b0011`): `H` predecessor state
+///   (`0 = MatchOrSub`, `1 = DeleteFromQuery`, `2 = InsertInCentroid`, `3 = Stop`).
+/// - Bit `2` (`TRACE_EXTEND_E = 0b0100`): `E` came from extending `E` (`1`) vs opening from `H` (`0`).
+/// - Bit `3` (`TRACE_EXTEND_F = 0b1000`): `F` came from extending `F` (`1`) vs opening from `H` (`0`).
+pub(crate) const TRACE_PRED_MATCH_OR_SUB: u8 = 0;
+pub(crate) const TRACE_PRED_DELETE_FROM_QUERY: u8 = 1;
+pub(crate) const TRACE_PRED_INSERT_IN_CENTROID: u8 = 2;
+pub(crate) const TRACE_PRED_STOP: u8 = 3;
+pub(crate) const TRACE_PREDECESSOR_MASK: u8 = 0b0011;
+pub(crate) const TRACE_EXTEND_E: u8 = 1 << 2;
+pub(crate) const TRACE_EXTEND_F: u8 = 1 << 3;
 
 /// Cohesive row parameters for a 32-bit `i32` vectorized Pass-2 uniform-gap Gotoh traceback sweep
 /// (`INV-SIMD-PASS2-TRACE-EXACT-1`).
@@ -65,8 +74,20 @@ pub struct TraceMatrixI16Scratch<'a> {
     pub trace: &'a mut [u8],
 }
 
+macro_rules! pack_trace_byte_body {
+    ($diag:expr, $best_gap:expr, $f_curr:expr, $e_curr:expr, $ext_e:expr, $ext_f:expr) => {{
+        let is_gap = ($diag < $best_gap) as u8;
+        let is_ins = ($f_curr < $e_curr) as u8;
+        let pred = is_gap + (is_gap & is_ins);
+        pred | (($ext_e as u8) << 2) | (($ext_f as u8) << 3)
+    }};
+}
+
+/// Branchlessly encodes the Gotoh `H` predecessor state (`0 = MatchOrSub`, `1 = DeleteFromQuery`,
+/// `2 = InsertInCentroid`) and `(ext_e, ext_f)` trace bitflags into a single `u8`.
 #[inline]
-const fn pack_trace_byte_i32(
+#[must_use]
+pub(crate) const fn pack_trace_byte_i32(
     diag: i32,
     best_gap: i32,
     f_curr: i32,
@@ -74,14 +95,14 @@ const fn pack_trace_byte_i32(
     ext_e: bool,
     ext_f: bool,
 ) -> u8 {
-    let is_gap = (diag < best_gap) as u8;
-    let is_ins = (f_curr < e_curr) as u8;
-    let pred = is_gap + (is_gap & is_ins);
-    pred | ((ext_e as u8) << 2) | ((ext_f as u8) << 3)
+    pack_trace_byte_body!(diag, best_gap, f_curr, e_curr, ext_e, ext_f)
 }
 
+/// Branchlessly encodes 16-bit Gotoh `H` predecessor and `(ext_e, ext_f)` trace bitflags into a
+/// single `u8` using the shared `pack_trace_byte_body!` SSOT without `i16 -> i32` widening.
 #[inline]
-const fn pack_trace_byte_i16(
+#[must_use]
+pub(crate) const fn pack_trace_byte_i16(
     diag: i16,
     best_gap: i16,
     f_curr: i16,
@@ -89,10 +110,7 @@ const fn pack_trace_byte_i16(
     ext_e: bool,
     ext_f: bool,
 ) -> u8 {
-    let is_gap = (diag < best_gap) as u8;
-    let is_ins = (f_curr < e_curr) as u8;
-    let pred = is_gap + (is_gap & is_ins);
-    pred | ((ext_e as u8) << 2) | ((ext_f as u8) << 3)
+    pack_trace_byte_body!(diag, best_gap, f_curr, e_curr, ext_e, ext_f)
 }
 
 /// Verifies closed-form `i64` non-saturation and sentinel headroom preconditions required for
@@ -181,9 +199,9 @@ fn init_trace_matrix_first_row_i16(scratch: &mut TraceMatrixI16Scratch<'_>, cent
     scratch.f_row.fill(NEG_INF_I16);
     scratch.trace[0] = 0;
     if centroid_len >= 1 {
-        scratch.trace[1] = TRACE_PRED_INSERT;
+        scratch.trace[1] = TRACE_PRED_INSERT_IN_CENTROID;
         if centroid_len >= 2 {
-            scratch.trace[2..=centroid_len].fill(TRACE_PRED_INSERT | TRACE_EXTEND_E);
+            scratch.trace[2..=centroid_len].fill(TRACE_PRED_INSERT_IN_CENTROID | TRACE_EXTEND_E);
         }
     }
 }
@@ -191,9 +209,9 @@ fn init_trace_matrix_first_row_i16(scratch: &mut TraceMatrixI16Scratch<'_>, cent
 #[inline]
 const fn col0_trace_byte(row_1b: usize) -> u8 {
     if row_1b > 1 {
-        TRACE_PRED_DELETE | TRACE_EXTEND_F
+        TRACE_PRED_DELETE_FROM_QUERY | TRACE_EXTEND_F
     } else {
-        TRACE_PRED_DELETE
+        TRACE_PRED_DELETE_FROM_QUERY
     }
 }
 

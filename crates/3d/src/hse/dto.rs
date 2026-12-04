@@ -741,14 +741,7 @@ pub struct HotspotResidueDto<S = Construct> {
     pub contact_entropy_8a: f32,
 }
 
-#[inline]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if predicate requires fn(&T) -> bool signature"
-)]
-const fn is_zero_u16(val: &u16) -> bool {
-    *val == 0
-}
+use pvault_core::wire::serde_skip::is_zero_u16;
 
 /// Whole-structure 3D spatial conservation, `HSE × H` hotspot, continuous `SAP-8Å` peak
 /// (for 3D ribbon coloring & PROSS rescue), and Cysteine disulfide/free-thiol/metal summary DTO.

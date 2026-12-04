@@ -237,10 +237,7 @@ pub(crate) struct PreparedSlabChain {
     pub(crate) beta_possible: bool,
 }
 
-#[inline]
-const fn is_finite_xyz_f32(p: [f32; 3]) -> bool {
-    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
-}
+use crate::math::is_finite_xyz as is_finite_xyz_f32;
 
 fn compute_structured_mask_and_centroid(
     atoms_slice: &[BackboneResidueAtoms],

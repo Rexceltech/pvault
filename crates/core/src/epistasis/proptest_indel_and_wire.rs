@@ -47,7 +47,6 @@ fn make_extended_sites(
     plddt_vals: &[u8],
     mpnn_q8: &[u8],
 ) -> Vec<Indel3dAtomSite> {
-    #[expect(clippy::cast_precision_loss, reason = "test len <= 64 fits in f32")]
     (0..len)
         .map(|i| {
             let plddt = plddt_vals[i % plddt_vals.len()] % 101;
@@ -72,7 +71,6 @@ fn make_extended_sites(
 
 fn mirror_sites(sites: &[Indel3dAtomSite]) -> Vec<Indel3dAtomSite> {
     let n = sites.len();
-    #[expect(clippy::cast_precision_loss, reason = "test len <= 64 fits in f32")]
     let max_x = ((n.saturating_sub(1)) as f32) * 3.8;
     sites
         .iter()

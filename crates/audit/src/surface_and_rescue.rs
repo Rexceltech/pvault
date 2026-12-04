@@ -26,9 +26,8 @@ use crate::structural_model::{
 use pvault_3d::math::dist_sq;
 use pvault_core::biophysics::{
     CleavageEvalOptions, CleavageMatureProfileDto, ConstructCompartmentIntent, CoreAnchorKind,
-    ProtectedCoreAnchor, SignalPeptideOverride, SolubleCoreCropDto,
-    compute_soluble_core_crop_ignoring_tm_with_sp, compute_soluble_core_crop_with_anchors_and_sp,
-    evaluate_cleavage_and_mature_profile_with_options,
+    ProtectedCoreAnchor, SignalPeptideOverride, SolubleCoreCropDto, SolubleCoreCropRequest,
+    compute_soluble_core_crop_with_request, evaluate_cleavage_and_mature_profile_with_options,
 };
 use pvault_core::types::{
     CentroidCol0, ClusterId, CofactorCode, Construct, ConstructPos1, ConstructSpan1, FrameMask,
@@ -449,8 +448,11 @@ impl PrecomputedChainSpineCore {
             .iter()
             .map(|s| ProtectedCoreAnchor::metal_cluster(s.start_pos, s.end_pos, seq_len_u16))
             .collect();
-        let soluble_core_crop =
-            compute_soluble_core_crop_with_anchors_and_sp(construct_slice, &anchors, sp_override);
+        let soluble_core_crop = compute_soluble_core_crop_with_request(
+            &SolubleCoreCropRequest::new(construct_slice)
+                .with_anchors(&anchors)
+                .with_sp_override(sp_override),
+        );
         Self {
             sp_override,
             projection: None,
@@ -780,7 +782,11 @@ pub(crate) fn build_spine_crop_with_3d_tm_guard(
 ) -> (SolubleCoreCropDto, Tm3dRefutationOutcome) {
     let (membrane_slabs, primary_track) = slab_ctx;
     let construct_residues = construct_slice.residues();
-    let crop = compute_soluble_core_crop_with_anchors_and_sp(construct_slice, anchors, sp_override);
+    let crop = compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(construct_slice)
+            .with_anchors(anchors)
+            .with_sp_override(sp_override),
+    );
     let tm_spans = collect_non_signal_tm_spans(&crop);
     if tm_spans.is_empty() || tm_spans.len() > MAX_3D_TM_BURIAL_SPANS {
         return (crop, Tm3dRefutationOutcome::None);
@@ -847,18 +853,23 @@ pub(crate) fn build_spine_crop_with_3d_tm_guard(
         (crop, Tm3dRefutationOutcome::None)
     } else if kept.is_empty() {
         (
-            compute_soluble_core_crop_ignoring_tm_with_sp(construct_slice, anchors, sp_override),
+            compute_soluble_core_crop_with_request(
+                &SolubleCoreCropRequest::new(construct_slice)
+                    .with_anchors(anchors)
+                    .with_sp_override(sp_override)
+                    .ignoring_tm(),
+            ),
             Tm3dRefutationOutcome::All,
         )
     } else {
-        let rebuilt = pvault_core::biophysics::compute_soluble_core_crop_with_request(
-            &pvault_core::biophysics::SolubleCoreCropRequest {
-                slice: construct_slice,
-                explicit_anchors: anchors,
-                sp_override,
-                intent: ConstructCompartmentIntent::Cytosolic,
-                tm_override: pvault_core::biophysics::TmSpanOverride::Corroborated3d(&kept),
-            },
+        let rebuilt = compute_soluble_core_crop_with_request(
+            &SolubleCoreCropRequest::new(construct_slice)
+                .with_anchors(anchors)
+                .with_sp_override(sp_override)
+                .with_intent(ConstructCompartmentIntent::Cytosolic)
+                .with_tm_override(pvault_core::biophysics::TmSpanOverride::Corroborated3d(
+                    &kept,
+                )),
         );
         (rebuilt, Tm3dRefutationOutcome::Partial)
     }

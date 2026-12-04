@@ -295,10 +295,6 @@ impl LinearPiPredicate {
 /// quantization of `pi_q: u8` (`0..=255`, representing `2.00 + 0.05 * pi_q`) with zero runtime `powf` calls.
 static PI_QUANT_CUTPOINTS: LazyLock<[PiCutPoint; 255]> = LazyLock::new(|| {
     core::array::from_fn(|q| {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "q in 0..255 fits in f32 without precision loss"
-        )]
         let cut_ph = 2.025 + 0.05 * (q as f32);
         PiCutPoint::at_ph(cut_ph)
     })
@@ -369,10 +365,6 @@ fn scan_composition_short_le19(residues: &[Residue]) -> CompositionHydroScan {
         - u32::from(non_canonical);
     let mut counts = [0u16; 20];
     counts.copy_from_slice(&bins[..20]);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "window_sum in [-855, 855] and residues.len() * 10 <= 190 are exact in f32"
-    )]
     let max_hydro_19 = if residues.is_empty() {
         0.0
     } else {
@@ -484,10 +476,6 @@ pub(super) fn scan_composition_hydro_and_tm_gate(residues: &[Residue]) -> Compos
         - u32::from(comp.sec_count)
         - u32::from(comp.pyl_count)
         - u32::from(comp.non_canonical);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "max_sum_19 in [-855, 855] is exact in f32"
-    )]
     let max_hydro_19 = (max_sum_19 as f32) / 190.0;
     let tm_gate =
         if min_shifted_diff <= HESSA_TM_INIT_THRESHOLD_MCAL - HESSA_SHIFTED_FLOOR_OFFSET_MIN_MCAL {
@@ -580,7 +568,6 @@ pub fn quantize_centroid_mean_res_mass(centroid: &[Residue]) -> u8 {
     if tot == 0 {
         return 103;
     }
-    #[expect(clippy::cast_precision_loss, reason = "tot <= 65,535 fits in f32")]
     let mean_mass = ((comp.molecular_weight_da() - TERMINAL_WATER_MASS_DA) / (tot as f32))
         .clamp(57.0, 187.769_23);
     #[expect(
@@ -599,10 +586,6 @@ pub(super) const MEAN_RES_MASS_DA_LUT: [f32; 256] = {
     let mut table = [0.0f32; 256];
     let mut q = 0usize;
     while q < 256 {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "q is in 0..256, which is exact in f32"
-        )]
         {
             table[q] = 57.0 + ((q as f32) / 1.95);
         }
@@ -691,7 +674,7 @@ pub fn cluster_seq_len_bounds_from_mw(
             approx.saturating_sub(1).max(1)
         }
     };
-    let max_len = if max_mw_deca_da == u16::MAX {
+    let max_len = if mw_deca_exact(max_mw_deca_da).is_none() {
         u16::MAX
     } else if max_mw_deca_da == 0 {
         0
@@ -737,12 +720,36 @@ pub fn cluster_pro_pct_q_bounds(
     };
     let hi_pct_q = if max_pro == 0 {
         0
-    } else if max_pro == u8::MAX || min_len == 0 {
+    } else if max_pro == BIOPHYS_COUNT_SENTINEL_U8 || min_len == 0 {
         200
     } else {
         member_pro_pct_q(max_pro, min_len)
     };
     (lo_pct_q, hi_pct_q.max(lo_pct_q))
+}
+
+/// Saturation sentinel (`255`) for `u8` residue count columns (`RawSeqBiophys::{cys, pro, trp_tyr}`).
+pub const BIOPHYS_COUNT_SENTINEL_U8: u8 = u8::MAX;
+
+/// Saturation sentinel (`255`) for `RawSeqBiophys::a280_q` (`>= 5.10`, `A280 * 50`).
+pub const BIOPHYS_A280_SENTINEL_U8: u8 = u8::MAX;
+
+/// Saturation sentinel (`65_535`) for deca-Dalton molecular weight (`member_mw_deca_da`, `>= 655_350 Da`).
+pub const BIOPHYS_MW_SENTINEL_U16: u16 = u16::MAX;
+
+/// Absolute saturation sentinel (`127`) for `RawSeqBiophys::charge_q` (`|charge_q| >= 127`).
+pub const BIOPHYS_CHARGE_ABS_SENTINEL_U8: u8 = 127;
+
+/// Returns `Some(mw_deca_da)` when `mw_deca_da` is exact (below [`BIOPHYS_MW_SENTINEL_U16`]),
+/// or `None` when saturated and requiring overflow lookup.
+#[inline]
+#[must_use]
+pub const fn mw_deca_exact(mw_deca_da: u16) -> Option<u16> {
+    if mw_deca_da == BIOPHYS_MW_SENTINEL_U16 {
+        None
+    } else {
+        Some(mw_deca_da)
+    }
 }
 
 impl RawSeqBiophys {
@@ -753,21 +760,100 @@ impl RawSeqBiophys {
         crate::types::unpack_topology_sp(self.topology_q)
     }
 
+    /// Returns `Some(cys)` when exact (`< BIOPHYS_COUNT_SENTINEL_U8`), or `None` when saturated.
+    #[inline]
+    #[must_use]
+    pub const fn cys_exact(self) -> Option<u8> {
+        if self.cys == BIOPHYS_COUNT_SENTINEL_U8 {
+            None
+        } else {
+            Some(self.cys)
+        }
+    }
+
+    /// Returns `Some(pro)` when exact (`< BIOPHYS_COUNT_SENTINEL_U8`), or `None` when saturated.
+    #[inline]
+    #[must_use]
+    pub const fn pro_exact(self) -> Option<u8> {
+        if self.pro == BIOPHYS_COUNT_SENTINEL_U8 {
+            None
+        } else {
+            Some(self.pro)
+        }
+    }
+
+    /// Returns `Some(trp_tyr)` when exact (`< BIOPHYS_COUNT_SENTINEL_U8`), or `None` when saturated.
+    #[inline]
+    #[must_use]
+    pub const fn trp_tyr_exact(self) -> Option<u8> {
+        if self.trp_tyr == BIOPHYS_COUNT_SENTINEL_U8 {
+            None
+        } else {
+            Some(self.trp_tyr)
+        }
+    }
+
+    /// Returns `Some(a280_q)` when exact (`< BIOPHYS_A280_SENTINEL_U8`), or `None` when saturated.
+    #[inline]
+    #[must_use]
+    pub const fn a280_q_exact(self) -> Option<u8> {
+        if self.a280_q == BIOPHYS_A280_SENTINEL_U8 {
+            None
+        } else {
+            Some(self.a280_q)
+        }
+    }
+
+    /// Returns `true` iff `self.cys` hit its saturation sentinel (`BIOPHYS_COUNT_SENTINEL_U8`).
+    #[inline]
+    #[must_use]
+    pub const fn is_cys_saturated(self) -> bool {
+        self.cys_exact().is_none()
+    }
+
+    /// Returns `true` iff `self.pro` hit its saturation sentinel (`BIOPHYS_COUNT_SENTINEL_U8`).
+    #[inline]
+    #[must_use]
+    pub const fn is_pro_saturated(self) -> bool {
+        self.pro_exact().is_none()
+    }
+
+    /// Returns `true` iff `self.trp_tyr` hit its saturation sentinel (`BIOPHYS_COUNT_SENTINEL_U8`).
+    #[inline]
+    #[must_use]
+    pub const fn is_trp_tyr_saturated(self) -> bool {
+        self.trp_tyr_exact().is_none()
+    }
+
+    /// Returns `true` iff `self.a280_q` hit its saturation sentinel (`BIOPHYS_A280_SENTINEL_U8`).
+    #[inline]
+    #[must_use]
+    pub const fn is_a280_saturated(self) -> bool {
+        self.a280_q_exact().is_none()
+    }
+
+    /// Returns `true` iff `self.charge_q` hit its saturation sentinel (`|charge_q| >= 127`).
+    #[inline]
+    #[must_use]
+    pub const fn is_charge_saturated(self) -> bool {
+        self.charge_q.unsigned_abs() >= BIOPHYS_CHARGE_ABS_SENTINEL_U8
+    }
+
     /// Returns `true` iff any of the 8 per-sequence quantized columns (`cys`, `pro`, `trp_tyr`,
     /// `longest_idr`, `a280_q`, `tm_helices`, `coiled_coils`, `charge_q`) hit its saturation sentinel.
     #[inline]
     #[must_use]
     pub const fn has_any_overflow_sentinel(self) -> bool {
-        self.cys == u8::MAX
-            || self.pro == u8::MAX
-            || self.trp_tyr == u8::MAX
+        self.is_cys_saturated()
+            || self.is_pro_saturated()
+            || self.is_trp_tyr_saturated()
             || self.longest_idr == crate::types::TOPOLOGY_IDR_SENTINEL
-            || self.a280_q == u8::MAX
+            || self.is_a280_saturated()
             || crate::types::unpack_topology_tm(self.topology_q)
                 == crate::types::TOPOLOGY_TM_SENTINEL
             || crate::types::unpack_topology_cc(self.topology_q)
                 == crate::types::TOPOLOGY_CC_SENTINEL
-            || self.charge_q.unsigned_abs() >= 127
+            || self.is_charge_saturated()
     }
 
     /// Computes the 14-byte [`RawSeqBiophys`] record from a [`crate::types::PolypeptideSlice`]
@@ -822,14 +908,13 @@ impl RawSeqBiophys {
         let exact_cys = comp.cys_count();
         let exact_pro = comp.pro_count();
         let exact_trp_tyr = comp.trp_tyr_count();
-        let cys = u8::try_from(exact_cys).unwrap_or(255);
-        let pro = u8::try_from(exact_pro).unwrap_or(255);
-        let trp_tyr = u8::try_from(exact_trp_tyr).unwrap_or(255);
-        let (gravy, entropy_bits, a280, exact_mw_da_f) =
-            comp.gravy_entropy_a280_and_mw_with_totals(canon_len, total_len);
+        let cys = u8::try_from(exact_cys).unwrap_or(BIOPHYS_COUNT_SENTINEL_U8);
+        let pro = u8::try_from(exact_pro).unwrap_or(BIOPHYS_COUNT_SENTINEL_U8);
+        let trp_tyr = u8::try_from(exact_trp_tyr).unwrap_or(BIOPHYS_COUNT_SENTINEL_U8);
+        let fused = comp.gravy_entropy_a280_and_mw_with_totals(canon_len, total_len);
         let exact_charge = comp.net_charge_ph74_with_total(total_len);
         let charge_q = quantize_i8_sign_preserving(exact_charge, 2.0);
-        let a280_q = quantize_u8_sign_preserving(a280, 50.0, 255);
+        let a280_q = quantize_u8_sign_preserving(fused.a280_01pct, 50.0, BIOPHYS_A280_SENTINEL_U8);
         let topo = super::eval_construct_topology_residues_with_sp_and_tm_hint(
             slice,
             sp_override,
@@ -840,9 +925,9 @@ impl RawSeqBiophys {
 
         let raw = Self {
             pi_q: quantize_pi_q_with_total(&comp, total_len),
-            gravy_q: quantize_i8_sign_preserving(gravy, 25.0),
+            gravy_q: quantize_i8_sign_preserving(fused.gravy, 25.0),
             charge_q,
-            entropy_q: quantize_u8_sign_preserving(entropy_bits, 50.0, 216),
+            entropy_q: quantize_u8_sign_preserving(fused.entropy_bits, 50.0, 216),
             ai_q: quantize_u8_sign_preserving(comp.aliphatic_index_with_canon(canon_len), 0.5, 195),
             cys,
             pro,
@@ -875,8 +960,8 @@ impl RawSeqBiophys {
             exact_pro,
             exact_trp_tyr,
             topo,
-            a280,
-            exact_mw_da_f,
+            a280: fused.a280_01pct,
+            exact_mw_da_f: fused.mw_da,
             exact_charge,
             need_mw,
         });
@@ -888,15 +973,15 @@ impl RawSeqBiophys {
         use crate::types::BiophysOverflowTableId as Tbl;
         let raw = input.raw;
         let mut ovf = super::SeqBiophysOverflow::default();
-        if raw.cys == u8::MAX {
+        if raw.is_cys_saturated() {
             ovf.present_mask |= Tbl::Cys.bit();
             ovf.cys = input.exact_cys;
         }
-        if raw.pro == u8::MAX {
+        if raw.is_pro_saturated() {
             ovf.present_mask |= Tbl::Pro.bit();
             ovf.pro = input.exact_pro;
         }
-        if raw.trp_tyr == u8::MAX {
+        if raw.is_trp_tyr_saturated() {
             ovf.present_mask |= Tbl::TrpTyr.bit();
             ovf.trp_tyr = input.exact_trp_tyr;
         }
@@ -904,7 +989,7 @@ impl RawSeqBiophys {
             ovf.present_mask |= Tbl::LongestIdr.bit();
             ovf.longest_idr = input.topo.longest_idr;
         }
-        if raw.a280_q == u8::MAX {
+        if raw.is_a280_saturated() {
             ovf.present_mask |= Tbl::A280X100.bit();
             ovf.a280_x100 = super::quantize_a280_x100(input.a280);
         }
@@ -920,7 +1005,7 @@ impl RawSeqBiophys {
             ovf.present_mask |= Tbl::MwDa.bit();
             ovf.mw_da = super::quantize_mw_da(input.exact_mw_da_f);
         }
-        if raw.charge_q.unsigned_abs() >= 127 {
+        if raw.is_charge_saturated() {
             ovf.present_mask |= Tbl::ChargeX10.bit();
             ovf.charge_x10 = super::quantize_charge_x10(input.exact_charge);
         }

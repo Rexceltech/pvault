@@ -1,11 +1,6 @@
 //! Shared Inline 3D Euclidean Vector, Distance & Orthonormal Basis Primitives (`pvault_3d::math`).
 
-/// Returns `true` iff all three Cartesian coordinates of `p` are finite (neither `NaN` nor `+/-Inf`).
-#[inline]
-#[must_use]
-pub const fn is_finite_xyz(p: [f32; 3]) -> bool {
-    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
-}
+pub use pvault_core::wire::is_finite_xyz;
 
 /// Computes the squared Euclidean distance between two 3D points, returning `None` if either
 /// point contains non-finite coordinates or the squared distance overflows to infinity.

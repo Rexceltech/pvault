@@ -28,12 +28,11 @@ use pvault_core::biophysics::{
     CleavageMatureProfileDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, ConstructPreFlightStatus, DetectedTerminalTagDto,
     DsspTerminalCutEvidence, DsspTerminusCut, EffectiveExpressionHost, ExpressionHost,
-    FusionTagTerminus, MembraneNTermTopology, PredictedSpClampPolicy, ProteinSolEvalOutcome,
-    SignalPeptideOverride, SolubleCoreCropDto, TagTerminus, TerminalTagKind, TopologySpanKind,
+    FusionTagTerminus, MembraneNTermTopology, ProteinSolEvalOutcome, SignalPeptideOverride,
+    SolubleCoreCropDto, TagTerminus, TerminalCapEvalRequest, TerminalTagKind, TopologySpanKind,
     evaluate_cleavage_and_mature_profile_with_options, evaluate_isoelectric_buffer_audit,
-    evaluate_protein_sol_with_seg_gate,
-    evaluate_target_core_boundary_caps_with_reference_and_sp_clamp,
-    evaluate_target_core_boundary_caps_with_sp_and_clamp, scan_terminal_engineering_cassettes,
+    evaluate_protein_sol_with_seg_gate, evaluate_target_core_boundary_caps,
+    scan_terminal_engineering_cassettes,
 };
 use pvault_core::epistasis::{
     BatchRankingMode, MutationalEffectClass, parse_labeled_construct_sequence_tolerant,
@@ -219,12 +218,9 @@ fn wave3b_dssp_detects_polar_both_termini_cut_where_1d_heuristic_misses() {
         ConstructCompartmentIntent::Cytosolic,
         CleavageEvalOptions::default(),
     );
-    let mut cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
-        trunc_chain.as_polypeptide_slice(),
-        &cp,
-        Some(&tpl_seq),
-        SignalPeptideOverride::Predicted,
-        PredictedSpClampPolicy::Unclamped,
+    let mut cap = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(trunc_chain.as_polypeptide_slice(), &cp)
+            .with_reference(Some(&tpl_seq)),
     );
     assert!(!cap.cuts_structured_element, "1D misses polar helix cut");
     let p3d = make_p3d_with_quality_and_gaps(&tpl_seq, tpl_atoms, vec![92u8; 60], Vec::new());
@@ -453,12 +449,9 @@ fn post_crop_cap_parity_matches_standalone_full_length_audit_on_gpx4_and_met1_cr
             ConstructCompartmentIntent::Cytosolic,
             CleavageEvalOptions::default(),
         );
-        let standalone_cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
-            standalone_poly,
-            &standalone_cp,
-            Some(ref_seq),
-            SignalPeptideOverride::Predicted,
-            PredictedSpClampPolicy::Unclamped,
+        let standalone_cap = evaluate_target_core_boundary_caps(
+            &TerminalCapEvalRequest::new(standalone_poly, &standalone_cp)
+                .with_reference(Some(ref_seq)),
         );
         assert!(!post_cap.has_cap_defect() && !standalone_cap.has_cap_defect());
     };
@@ -721,11 +714,8 @@ fn pass1_p0_5_insulin_secreted_sp_junction_preserves_sp_and_no_27_110_crop() {
             ..CleavageEvalOptions::default()
         },
     );
-    let cap = evaluate_target_core_boundary_caps_with_sp_and_clamp(
-        poly,
-        &clv,
-        sp,
-        PredictedSpClampPolicy::Unclamped,
+    let cap = evaluate_target_core_boundary_caps(
+        &TerminalCapEvalRequest::new(poly, &clv).with_sp_override(sp),
     );
     assert!(!cap.hydrophobic_overhang);
     assert_eq!(cap.snapped_span.map(|s| s.start_1based()), Some(1));
@@ -971,12 +961,10 @@ fn pass1_p0_5_secreted_native_sp_junction_exempts_ref_truncation_and_clamps_crop
             ConstructCompartmentIntent::Secreted,
             sp_ov,
         );
-        let cap = evaluate_target_core_boundary_caps_with_reference_and_sp_clamp(
-            poly,
-            &clv,
-            Some(&res),
-            sp_ov,
-            PredictedSpClampPolicy::Unclamped,
+        let cap = evaluate_target_core_boundary_caps(
+            &TerminalCapEvalRequest::new(poly, &clv)
+                .with_reference(Some(&res))
+                .with_sp_override(sp_ov),
         );
         (res, clv, cap)
     };

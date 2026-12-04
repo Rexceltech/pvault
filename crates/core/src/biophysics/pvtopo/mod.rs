@@ -17,7 +17,8 @@ pub mod types;
 mod tests;
 
 pub use crf::{
-    CrfPotentials, CrfScratch, crf_forward_backward, crf_viterbi_decode, decode_path_metadata,
+    CrfPotentials, CrfScratch, DecodedCrfPathMetadata, crf_forward_backward, crf_viterbi_decode,
+    decode_path_metadata,
 };
 pub use format::{
     AlignedPvTopoBuf, PvTopoBlockView, PvTopoConfig, PvTopoGrammar, PvTopoMemberView,

@@ -601,13 +601,6 @@ impl<'a> BiophysOverflowView<'a> {
     #[inline]
     #[must_use]
     pub fn lookup_charge(&self, seq_id: u32) -> Option<f32> {
-        self.lookup_charge_x10(seq_id).map(|v| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "exact_charge_x10 for MAX_SEQ_LEN <= 65,535 is bounded by |655,350| < 2^24 (exact in f32)"
-            )]
-            let out = (v as f32) * 0.1;
-            out
-        })
+        self.lookup_charge_x10(seq_id).map(|v| (v as f32) * 0.1)
     }
 }

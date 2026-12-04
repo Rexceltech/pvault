@@ -236,19 +236,6 @@ pub const BLACK_MOULD_SHIFTED_HYDROPHOBICITY: [f32; 20] = [
     0.379,  // Y (19)
 ];
 
-/// Returns the glycine-zero-shifted Black & Mould (1991) hydrophobicity $\tilde{h}_a \in [-0.501, +0.499]$
-/// for `res` (`0.000` for `Gly` and non-canonical ambiguity codes such as `X`).
-#[inline]
-#[must_use]
-pub const fn black_mould_hydrophobicity(res: Residue) -> f32 {
-    let idx = res.as_usize();
-    if idx < 20 {
-        BLACK_MOULD_SHIFTED_HYDROPHOBICITY[idx]
-    } else {
-        0.0
-    }
-}
-
 /// Returns `true` iff `res` belongs to the closed nonpolar/aromatic sidechain set
 /// `{Phe, Ile, Trp, Tyr, Leu, Val, Met, Cys}` eligible to nucleate a `SAP-8Å` hydrophobic patch
 /// (excluding `Pro`, `Ala`, `Gly`, and polar/charged residues).
@@ -387,7 +374,6 @@ static C_LOG2_C_LUT: LazyLock<[f32; C_LOG2_C_LUT_LEN]> = LazyLock::new(|| {
             0.0
         } else {
             #[expect(
-                clippy::cast_precision_loss,
                 clippy::cast_possible_truncation,
                 reason = "c in 2..4096 is exact in f64; c * log2(c) <= 49,152 fits in f32 with 0.5 ULP rounding"
             )]
@@ -759,15 +745,15 @@ impl BiophysicsSummaryDto {
         }
         let cys_pct = if raw.cys == 0 {
             0.0
-        } else if raw.cys < 255 {
-            (((f32::from(raw.cys) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0
+        } else if let Some(exact_cys) = raw.cys_exact() {
+            (((f32::from(exact_cys) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0
         } else {
             0.5 * f32::from(cys_pct_q)
         };
         let pro_pct = if raw.pro == 0 {
             0.0
-        } else if raw.pro < 255 {
-            (((f32::from(raw.pro) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0
+        } else if let Some(exact_pro) = raw.pro_exact() {
+            (((f32::from(exact_pro) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0
         } else {
             0.5 * f32::from(member_pro_pct_q(raw.pro, seq_len))
         };
@@ -848,26 +834,26 @@ impl BiophysicsSummaryDto {
         mean_res_mass_q: u8,
         ovf: &BiophysOverflowView<'_>,
     ) {
-        if raw.cys == u8::MAX
+        if raw.is_cys_saturated()
             && let Some(exact_cys) = ovf.lookup_cys(seq_id)
         {
             self.cys_count = exact_cys;
             self.cys_pct =
                 (((f32::from(exact_cys) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0;
         }
-        if raw.pro == u8::MAX
+        if raw.is_pro_saturated()
             && let Some(exact_pro) = ovf.lookup_pro(seq_id)
         {
             self.pro_count = exact_pro;
             self.pro_pct =
                 (((f32::from(exact_pro) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0;
         }
-        if raw.trp_tyr == u8::MAX
+        if raw.is_trp_tyr_saturated()
             && let Some(exact_wy) = ovf.lookup_trp_tyr(seq_id)
         {
             self.trp_tyr_count = exact_wy;
         }
-        if raw.a280_q == u8::MAX
+        if raw.is_a280_saturated()
             && let Some(exact_a280) = ovf.lookup_a280(seq_id)
         {
             self.a280_01pct = exact_a280;
@@ -882,19 +868,15 @@ impl BiophysicsSummaryDto {
         {
             self.coiled_coils = exact_cc;
         }
-        if (member_mw_deca_da(seq_len, mean_res_mass_q) == u16::MAX
+        if (mw_deca_exact(member_mw_deca_da(seq_len, mean_res_mass_q)).is_none()
             || mw_seq_len_may_overflow(seq_len))
             && let Some(exact_mw) = ovf.lookup_mw_da(seq_id)
         {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "exact_mw for MAX_SEQ_LEN <= 65,535 is <= MAX_SEQ_MW_DA (16.0M Da) < 2^24 (exact in f32)"
-            )]
             {
                 self.mw_da = exact_mw as f32;
             }
         }
-        if raw.charge_q.unsigned_abs() >= 127
+        if raw.is_charge_saturated()
             && let Some(exact_charge) = ovf.lookup_charge(seq_id)
         {
             self.net_charge_ph74 = exact_charge;

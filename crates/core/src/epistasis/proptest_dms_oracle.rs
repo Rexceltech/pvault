@@ -67,10 +67,6 @@ fn dms_oracle_table() -> &'static HoistedClusterEpistasisTable {
                 if a == wt.as_usize() {
                     *slot = 0.0;
                 } else {
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "small synthetic column/aa indices <= 64 fit in f32"
-                    )]
                     let val = -0.15 * (((c * 7 + a * 3) % 19 + 1) as f32);
                     *slot = val;
                 }
@@ -133,10 +129,6 @@ fn synthetic_mpnn_ddg(ref_seq: &[Residue]) -> Vec<[f32; 20]> {
         .map(|(i, &wt)| {
             let mut row = [0.0_f32; 20];
             for (a, slot) in row.iter_mut().enumerate() {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "small synthetic atom/aa indices <= 64 fit in f32"
-                )]
                 let v = -2.2 + 0.18 * (((i * 5 + a * 11) % 23) as f32);
                 *slot = v;
             }

@@ -102,10 +102,6 @@ impl ByteBudget {
 
     /// Formats the byte budget into a compact human-readable binary string (e.g. `"64.00 MiB"`).
     #[must_use]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "Human-readable display formatting only"
-    )]
     pub fn to_human_string(self) -> String {
         const KIB: u64 = 1024;
         const MIB: u64 = 1024 * 1024;
@@ -163,7 +159,6 @@ impl FromStr for ByteBudget {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
         reason = "Explicit range, sign, and finiteness checks guard fractional byte conversion"
     )]
     fn from_str(raw: &str) -> Result<Self, Self::Err> {

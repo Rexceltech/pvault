@@ -1550,23 +1550,178 @@ impl ProteaseScanScope {
     }
 }
 
+/// Closed typed classifier for a single or two-stage chained N-terminal site-specific protease
+/// cleavage (`C2`, `INV-W1A-ITERATIVE-N-PEEL-3`), deriving canonical wire/display labels directly
+/// with zero string parsing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProteaseChainKind {
+    /// Single site-specific protease cleavage.
+    Single(ProteaseKind),
+    /// Two-stage chained N-terminal cleavage (e.g., `Ulp1 -> TEV` on `His6-SUMO-TEV-cargo`).
+    Chained {
+        outer: ProteaseKind,
+        inner: ProteaseKind,
+    },
+}
+
+const _: () = assert!(core::mem::size_of::<ProteaseChainKind>() <= 3);
+
+impl ProteaseChainKind {
+    /// Advances an outer cleavage kind by an immediately downstream `inner` protease cleavage.
+    /// Produces `Chained { outer, inner }` iff `self` is `Single(outer)` and `(outer, inner)` is
+    /// one of the 12 canonical double-cleavage pairs; otherwise collapses to `Single(inner)`.
+    #[inline]
+    #[must_use]
+    pub const fn chain(self, inner: ProteaseKind) -> Self {
+        match self {
+            Self::Single(outer) if Self::canonical_chain_label(outer, inner).is_some() => {
+                Self::Chained { outer, inner }
+            }
+            _ => Self::Single(inner),
+        }
+    }
+
+    /// Returns the innermost (terminal-cargo-adjacent) [`ProteaseKind`].
+    #[inline]
+    #[must_use]
+    pub const fn inner_kind(self) -> ProteaseKind {
+        match self {
+            Self::Single(kind) => kind,
+            Self::Chained { inner, .. } => inner,
+        }
+    }
+
+    /// Canonical static label for a 2-stage `(outer, inner)` N-terminal protease chain, if
+    /// recognized in the 12 canonical double-cleavage pairs.
+    #[inline]
+    #[must_use]
+    const fn canonical_chain_label(
+        outer: ProteaseKind,
+        inner: ProteaseKind,
+    ) -> Option<&'static str> {
+        match (outer, inner) {
+            (ProteaseKind::Ulp1Sumo, ProteaseKind::Tev) => {
+                Some("Ulp1 (SUMO GG↓X) -> TEV (ENLYFQ↓X)")
+            }
+            (ProteaseKind::Ulp1Sumo, ProteaseKind::Hrv3c) => {
+                Some("Ulp1 (SUMO GG↓X) -> HRV-3C (LEVLFQ↓GP)")
+            }
+            (ProteaseKind::Ulp1Sumo, ProteaseKind::Thrombin) => {
+                Some("Ulp1 (SUMO GG↓X) -> Thrombin (LVPR↓GS)")
+            }
+            (ProteaseKind::Ulp1Sumo, ProteaseKind::FactorXa) => {
+                Some("Ulp1 (SUMO GG↓X) -> Factor Xa (IEGR↓X)")
+            }
+            (ProteaseKind::Ulp1Sumo, ProteaseKind::Enterokinase) => {
+                Some("Ulp1 (SUMO GG↓X) -> Enterokinase (DDDDK↓X)")
+            }
+            (ProteaseKind::Ulp1Sumo, ProteaseKind::Welqut) => {
+                Some("Ulp1 (SUMO GG↓X) -> WELQut (WELQ↓X)")
+            }
+            (ProteaseKind::Thrombin, ProteaseKind::Tev) => {
+                Some("Thrombin (LVPR↓GS) -> TEV (ENLYFQ↓X)")
+            }
+            (ProteaseKind::Thrombin, ProteaseKind::Hrv3c) => {
+                Some("Thrombin (LVPR↓GS) -> HRV-3C (LEVLFQ↓GP)")
+            }
+            (ProteaseKind::Tev, ProteaseKind::Hrv3c) => {
+                Some("TEV (ENLYFQ↓X) -> HRV-3C (LEVLFQ↓GP)")
+            }
+            (ProteaseKind::Hrv3c, ProteaseKind::Tev) => {
+                Some("HRV-3C (LEVLFQ↓GP) -> TEV (ENLYFQ↓X)")
+            }
+            (ProteaseKind::FactorXa, ProteaseKind::Tev) => {
+                Some("Factor Xa (IEGR↓X) -> TEV (ENLYFQ↓X)")
+            }
+            (ProteaseKind::Enterokinase, ProteaseKind::Tev) => {
+                Some("Enterokinase (DDDDK↓X) -> TEV (ENLYFQ↓X)")
+            }
+            _ => None,
+        }
+    }
+
+    /// Canonical wire/display label derived directly with zero string parsing.
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Single(kind) => kind.label(),
+            Self::Chained { outer, inner } => match Self::canonical_chain_label(outer, inner) {
+                Some(label) => label,
+                None => inner.label(),
+            },
+        }
+    }
+}
+
+/// Typed site-specific protease cleavage hit carrying [`ProteaseChainKind`] directly without
+/// `&'static str` round-tripping (`C2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TypedProteaseCutHit {
+    pub kind: ProteaseChainKind,
+    pub motif_start: usize,
+    pub scissile_cut: usize,
+    pub motif_recognition_end: usize,
+}
+
+impl TypedProteaseCutHit {
+    #[inline]
+    #[must_use]
+    pub const fn single(
+        kind: ProteaseKind,
+        motif_start: usize,
+        scissile_cut: usize,
+        motif_recognition_end: usize,
+    ) -> Self {
+        Self {
+            kind: ProteaseChainKind::Single(kind),
+            motif_start,
+            scissile_cut,
+            motif_recognition_end,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        self.kind.label()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_cut_hit(self) -> ProteaseCutHit {
+        ProteaseCutHit {
+            label: self.kind.label(),
+            motif_start: self.motif_start,
+            scissile_cut: self.scissile_cut,
+            motif_recognition_end: self.motif_recognition_end,
+        }
+    }
+}
+
 /// Unified single-pass outcome of matching a site-specific protease at `0`-based index `pos`
 /// (`P1-2`, retiring the duplicated `match_protease_at` + `match_blocked_protease_at` split).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProteaseMatch {
-    Cleavable {
-        kind: ProteaseKind,
-        hit: ProteaseCutHit,
-    },
+    Cleavable(TypedProteaseCutHit),
     Blocked(BlockedProteaseCandidate),
 }
 
 impl ProteaseMatch {
     #[inline]
     #[must_use]
+    pub(crate) const fn cleavable_typed(self) -> Option<TypedProteaseCutHit> {
+        match self {
+            Self::Cleavable(hit) => Some(hit),
+            Self::Blocked(_) => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) const fn cleavable(self) -> Option<ProteaseCutHit> {
         match self {
-            Self::Cleavable { hit, .. } => Some(hit),
+            Self::Cleavable(hit) => Some(hit.to_cut_hit()),
             Self::Blocked(_) => None,
         }
     }
@@ -1576,62 +1731,90 @@ impl ProteaseMatch {
     pub(crate) const fn blocked(self) -> Option<BlockedProteaseCandidate> {
         match self {
             Self::Blocked(blk) => Some(blk),
-            Self::Cleavable { .. } => None,
+            Self::Cleavable(_) => None,
         }
     }
 }
 
-/// Combines an outer and inner N-terminal protease cleavage label into a zero-allocation static
-/// chain description when iterative N-terminal cleavage peeling advances past a double-cleavage
-/// cassette such as `His6-SUMO-TEV-GFP` (`INV-W1A-ITERATIVE-N-PEEL-3`).
+/// Combines an outer and inner N-terminal [`ProteaseKind`] into a zero-allocation static chain
+/// description when iterative N-terminal cleavage peeling advances past a double-cleavage cassette
+/// such as `His6-SUMO-TEV-GFP` (`INV-W1A-ITERATIVE-N-PEEL-3`, zero string parsing).
 #[inline]
 #[must_use]
-pub fn chained_n_protease_label(outer: &'static str, inner: &'static str) -> &'static str {
-    if outer == inner {
-        return inner;
+pub const fn chained_n_protease_label(outer: ProteaseKind, inner: ProteaseKind) -> &'static str {
+    ProteaseChainKind::Single(outer).chain(inner).label()
+}
+
+/// Finds the next downstream cleavable canonical site-specific N-terminal protease within
+/// `[win_start, win_end)` guarding short 4-aa motifs to `{G,S,A,T,P}` polylinkers.
+fn find_next_peelable_n_protease(
+    residues: &[Residue],
+    win_start: usize,
+    effective_max: usize,
+) -> Option<TypedProteaseCutHit> {
+    if win_start >= effective_max {
+        return None;
     }
-    match (
-        ProteaseKind::from_label(outer),
-        ProteaseKind::from_label(inner),
-    ) {
-        (Some(ProteaseKind::Ulp1Sumo), Some(ProteaseKind::Tev)) => {
-            "Ulp1 (SUMO GG↓X) -> TEV (ENLYFQ↓X)"
+    let win_end = win_start
+        .saturating_add(MAX_N_CLEAVAGE_PEEL_WINDOW)
+        .min(effective_max);
+    for pos in win_start..win_end {
+        let Some(cand) =
+            match_protease_site_at(residues, pos, ProteaseScanScope::NTerminalCassette)
+                .and_then(ProteaseMatch::cleavable_typed)
+        else {
+            continue;
+        };
+        if cand.motif_recognition_end > effective_max
+            || effective_max.saturating_sub(cand.motif_recognition_end) < MIN_MATURE_CORE_LEN
+            || residues.len().saturating_sub(cand.scissile_cut) < MIN_MATURE_CORE_LEN
+        {
+            continue;
         }
-        (Some(ProteaseKind::Ulp1Sumo), Some(ProteaseKind::Hrv3c)) => {
-            "Ulp1 (SUMO GG↓X) -> HRV-3C (LEVLFQ↓GP)"
+        let motif_len = cand.motif_recognition_end.saturating_sub(cand.motif_start);
+        if motif_len <= 4 {
+            let spacer = &residues[win_start..pos];
+            let spacer_is_linker = spacer.len() <= MAX_INTRA_CASSETTE_POLYLINKER
+                && spacer.iter().all(|&r| {
+                    matches!(
+                        r,
+                        Residue::G | Residue::S | Residue::A | Residue::T | Residue::P
+                    )
+                });
+            if !spacer_is_linker {
+                continue;
+            }
         }
-        (Some(ProteaseKind::Ulp1Sumo), Some(ProteaseKind::Thrombin)) => {
-            "Ulp1 (SUMO GG↓X) -> Thrombin (LVPR↓GS)"
-        }
-        (Some(ProteaseKind::Ulp1Sumo), Some(ProteaseKind::FactorXa)) => {
-            "Ulp1 (SUMO GG↓X) -> Factor Xa (IEGR↓X)"
-        }
-        (Some(ProteaseKind::Ulp1Sumo), Some(ProteaseKind::Enterokinase)) => {
-            "Ulp1 (SUMO GG↓X) -> Enterokinase (DDDDK↓X)"
-        }
-        (Some(ProteaseKind::Ulp1Sumo), Some(ProteaseKind::Welqut)) => {
-            "Ulp1 (SUMO GG↓X) -> WELQut (WELQ↓X)"
-        }
-        (Some(ProteaseKind::Thrombin), Some(ProteaseKind::Tev)) => {
-            "Thrombin (LVPR↓GS) -> TEV (ENLYFQ↓X)"
-        }
-        (Some(ProteaseKind::Thrombin), Some(ProteaseKind::Hrv3c)) => {
-            "Thrombin (LVPR↓GS) -> HRV-3C (LEVLFQ↓GP)"
-        }
-        (Some(ProteaseKind::Tev), Some(ProteaseKind::Hrv3c)) => {
-            "TEV (ENLYFQ↓X) -> HRV-3C (LEVLFQ↓GP)"
-        }
-        (Some(ProteaseKind::Hrv3c), Some(ProteaseKind::Tev)) => {
-            "HRV-3C (LEVLFQ↓GP) -> TEV (ENLYFQ↓X)"
-        }
-        (Some(ProteaseKind::FactorXa), Some(ProteaseKind::Tev)) => {
-            "Factor Xa (IEGR↓X) -> TEV (ENLYFQ↓X)"
-        }
-        (Some(ProteaseKind::Enterokinase), Some(ProteaseKind::Tev)) => {
-            "Enterokinase (DDDDK↓X) -> TEV (ENLYFQ↓X)"
-        }
-        _ => inner,
+        return Some(cand);
     }
+    None
+}
+
+/// Iteratively peels immediately downstream canonical site-specific N-terminal proteases
+/// (`TEV`, `HRV-3C`, `Thrombin`, `Factor Xa`, `Enterokinase`, `WELQut`) using typed
+/// [`ProteaseChainKind`] transitions with zero string parsing (`INV-W1A-ITERATIVE-N-PEEL-3`).
+#[must_use]
+pub fn peel_chained_n_terminal_protease_typed(
+    residues: &[Residue],
+    initial: TypedProteaseCutHit,
+    max_end0: usize,
+) -> TypedProteaseCutHit {
+    let effective_max = max_end0.min(residues.len());
+    let mut cur = initial;
+    for _ in 0..MAX_N_CLEAVAGE_PEEL_ITERS {
+        let Some(inner) =
+            find_next_peelable_n_protease(residues, cur.motif_recognition_end, effective_max)
+        else {
+            break;
+        };
+        cur = TypedProteaseCutHit {
+            kind: cur.kind.chain(inner.kind.inner_kind()),
+            motif_start: inner.motif_start,
+            scissile_cut: inner.scissile_cut,
+            motif_recognition_end: inner.motif_recognition_end,
+        };
+    }
+    cur
 }
 
 /// Iteratively peels immediately downstream canonical site-specific N-terminal proteases
@@ -1647,55 +1830,40 @@ pub fn peel_chained_n_terminal_protease(
     initial: ProteaseCutHit,
     max_end0: usize,
 ) -> ProteaseCutHit {
+    if let Some(kind) = ProteaseKind::from_label(initial.label) {
+        return peel_chained_n_terminal_protease_typed(
+            residues,
+            TypedProteaseCutHit::single(
+                kind,
+                initial.motif_start,
+                initial.scissile_cut,
+                initial.motif_recognition_end,
+            ),
+            max_end0,
+        )
+        .to_cut_hit();
+    }
     let effective_max = max_end0.min(residues.len());
-    let mut cur = initial;
-    for _ in 0..MAX_N_CLEAVAGE_PEEL_ITERS {
-        let win_start = cur.motif_recognition_end;
-        if win_start >= effective_max {
-            break;
-        }
-        let win_end = win_start
-            .saturating_add(MAX_N_CLEAVAGE_PEEL_WINDOW)
-            .min(effective_max);
-        let mut next_hit: Option<ProteaseCutHit> = None;
-        for pos in win_start..win_end {
-            let Some(cand) = match_site_specific_protease_at(residues, pos) else {
-                continue;
-            };
-            if cand.motif_recognition_end > effective_max
-                || effective_max.saturating_sub(cand.motif_recognition_end) < MIN_MATURE_CORE_LEN
-                || residues.len().saturating_sub(cand.scissile_cut) < MIN_MATURE_CORE_LEN
-            {
-                continue;
-            }
-            let motif_len = cand.motif_recognition_end.saturating_sub(cand.motif_start);
-            if motif_len <= 4 {
-                let spacer = &residues[win_start..pos];
-                let spacer_is_linker = spacer.len() <= MAX_INTRA_CASSETTE_POLYLINKER
-                    && spacer.iter().all(|&r| {
-                        matches!(
-                            r,
-                            Residue::G | Residue::S | Residue::A | Residue::T | Residue::P
-                        )
-                    });
-                if !spacer_is_linker {
-                    continue;
-                }
-            }
-            next_hit = Some(cand);
-            break;
-        }
-        let Some(inner) = next_hit else {
+    let Some(first_inner) =
+        find_next_peelable_n_protease(residues, initial.motif_recognition_end, effective_max)
+    else {
+        return initial;
+    };
+    let mut cur = first_inner;
+    for _ in 1..MAX_N_CLEAVAGE_PEEL_ITERS {
+        let Some(inner) =
+            find_next_peelable_n_protease(residues, cur.motif_recognition_end, effective_max)
+        else {
             break;
         };
-        cur = ProteaseCutHit {
-            label: chained_n_protease_label(cur.label, inner.label),
+        cur = TypedProteaseCutHit {
+            kind: cur.kind.chain(inner.kind.inner_kind()),
             motif_start: inner.motif_start,
             scissile_cut: inner.scissile_cut,
             motif_recognition_end: inner.motif_recognition_end,
         };
     }
-    cur
+    cur.to_cut_hit()
 }
 
 /// Matches canonical site-specific recombinant N-terminal cleavage proteases (`TEV`, `HRV-3C`,
@@ -1727,15 +1895,12 @@ fn match_sortase_at(residues: &[Residue], pos: usize) -> Option<ProteaseMatch> {
         && rem[3] == Residue::T
         && rem[4] == Residue::G
     {
-        Some(ProteaseMatch::Cleavable {
-            kind: ProteaseKind::SortaseA,
-            hit: ProteaseCutHit {
-                label: ProteaseKind::SortaseA.label(),
-                motif_start: pos,
-                scissile_cut: pos + 4,
-                motif_recognition_end: pos + 5,
-            },
-        })
+        Some(ProteaseMatch::Cleavable(TypedProteaseCutHit::single(
+            ProteaseKind::SortaseA,
+            pos,
+            pos + 4,
+            pos + 5,
+        )))
     } else {
         None
     }
@@ -1758,15 +1923,12 @@ fn classify_p1_prime_protease(
             p1_prime,
         })
     } else {
-        ProteaseMatch::Cleavable {
+        ProteaseMatch::Cleavable(TypedProteaseCutHit::single(
             kind,
-            hit: ProteaseCutHit {
-                label: kind.label(),
-                motif_start: pos,
-                scissile_cut: pos + core_len,
-                motif_recognition_end: pos + core_len + cleavable_scar_extra,
-            },
-        }
+            pos,
+            pos + core_len,
+            pos + core_len + cleavable_scar_extra,
+        ))
     }
 }
 
@@ -1778,15 +1940,12 @@ fn match_hrv3c_site_at(rem: &[Residue], pos: usize) -> Option<ProteaseMatch> {
     let &p1_prime = rem.get(6)?;
     let p2_prime = rem.get(7).copied();
     if p1_prime == Residue::G && p2_prime == Some(Residue::P) {
-        return Some(ProteaseMatch::Cleavable {
-            kind: ProteaseKind::Hrv3c,
-            hit: ProteaseCutHit {
-                label: ProteaseKind::Hrv3c.label(),
-                motif_start: pos,
-                scissile_cut: pos + 6,
-                motif_recognition_end: pos + 8,
-            },
-        });
+        return Some(ProteaseMatch::Cleavable(TypedProteaseCutHit::single(
+            ProteaseKind::Hrv3c,
+            pos,
+            pos + 6,
+            pos + 8,
+        )));
     }
     if ProteaseKind::Hrv3c.is_p1_prime_blocked(p1_prime, p2_prime) {
         let motif_end = if p1_prime == Residue::P {
@@ -1829,15 +1988,12 @@ pub(crate) fn match_protease_site_at(
         return Some(hrv_match);
     }
     if matches_prefix(rem, &THROMBIN_FULL) {
-        return Some(ProteaseMatch::Cleavable {
-            kind: ProteaseKind::Thrombin,
-            hit: ProteaseCutHit {
-                label: ProteaseKind::Thrombin.label(),
-                motif_start: pos,
-                scissile_cut: pos + 4,
-                motif_recognition_end: pos + 6,
-            },
-        });
+        return Some(ProteaseMatch::Cleavable(TypedProteaseCutHit::single(
+            ProteaseKind::Thrombin,
+            pos,
+            pos + 4,
+            pos + 6,
+        )));
     }
     if rem.len() >= 5
         && rem[0] == Residue::I
@@ -1934,25 +2090,36 @@ fn is_n_short_protease_anchored(
     preceded_by_tag || lead_clean || sp_anchored
 }
 
+enum DetectedNProtease {
+    Cleavable(TypedProteaseCutHit),
+    Status(ProteaseSiteStatus),
+}
+
 fn detect_innermost_n_protease(
     residues: &[Residue],
     scan_end: usize,
     anchor_base: usize,
     n_tags: &[CandidateTagSpan],
-) -> (ProteaseSiteStatus, Option<&'static str>) {
+) -> (DetectedNProtease, Option<&'static str>) {
     let seq_len = residues.len();
-    let mut best_cleavable: Option<ProteaseCutHit> = None;
+    let mut best_cleavable: Option<TypedProteaseCutHit> = None;
     let mut best_blocked: Option<BlockedProteaseCandidate> = None;
     let mut best_bare_cassette: Option<&'static str> = None;
     for pos in 0..scan_end {
         match match_protease_site_at(residues, pos, ProteaseScanScope::NTerminalCassette) {
-            Some(ProteaseMatch::Cleavable { kind, hit }) => {
+            Some(ProteaseMatch::Cleavable(hit)) => {
                 if hit.motif_recognition_end > scan_end {
                     continue;
                 }
                 let motif_len = hit.motif_recognition_end - hit.motif_start;
                 let allowed = if motif_len <= 5 {
-                    is_n_short_protease_anchored(residues, pos, kind, anchor_base, n_tags)
+                    is_n_short_protease_anchored(
+                        residues,
+                        pos,
+                        hit.kind.inner_kind(),
+                        anchor_base,
+                        n_tags,
+                    )
                 } else {
                     true
                 };
@@ -1960,7 +2127,7 @@ fn detect_innermost_n_protease(
                     continue;
                 }
                 if seq_len.saturating_sub(hit.scissile_cut) < MIN_MATURE_CORE_LEN {
-                    best_bare_cassette = Some(hit.label);
+                    best_bare_cassette = Some(hit.label());
                 } else {
                     best_cleavable = Some(hit);
                 }
@@ -1985,11 +2152,17 @@ fn detect_innermost_n_protease(
         }
     }
     if let Some(hit) = best_cleavable {
-        (ProteaseSiteStatus::Cleavable(hit), None)
+        (DetectedNProtease::Cleavable(hit), None)
     } else if let Some(blk) = best_blocked {
-        (blk.to_status().unwrap_or(ProteaseSiteStatus::None), None)
+        (
+            DetectedNProtease::Status(blk.to_status().unwrap_or(ProteaseSiteStatus::None)),
+            None,
+        )
     } else {
-        (ProteaseSiteStatus::None, best_bare_cassette)
+        (
+            DetectedNProtease::Status(ProteaseSiteStatus::None),
+            best_bare_cassette,
+        )
     }
 }
 
@@ -2003,7 +2176,7 @@ fn detect_innermost_c_protease(
     let mut first_blocked: Option<BlockedProteaseCandidate> = None;
     for pos in c_scan_start.max(min_start)..seq_len {
         match match_protease_site_at(residues, pos, ProteaseScanScope::CTerminalCassette) {
-            Some(ProteaseMatch::Cleavable { kind, hit }) => {
+            Some(ProteaseMatch::Cleavable(hit)) => {
                 if hit.motif_start < min_start {
                     continue;
                 }
@@ -2011,7 +2184,7 @@ fn detect_innermost_c_protease(
                     t.start >= hit.scissile_cut
                         && t.start <= hit.motif_recognition_end + MAX_INTRA_CASSETTE_POLYLINKER
                 });
-                let allowed = if kind == ProteaseKind::SortaseA {
+                let allowed = if hit.kind.inner_kind() == ProteaseKind::SortaseA {
                     let near_cterm = seq_len.saturating_sub(hit.motif_start) <= 12;
                     let in_sortase_zone = seq_len.saturating_sub(hit.motif_start) <= 24;
                     in_sortase_zone && (near_cterm || followed_by_tag)
@@ -2019,7 +2192,7 @@ fn detect_innermost_c_protease(
                     followed_by_tag
                 };
                 if allowed {
-                    return ProteaseSiteStatus::Cleavable(hit);
+                    return ProteaseSiteStatus::Cleavable(hit.to_cut_hit());
                 }
             }
             Some(ProteaseMatch::Blocked(blk))
@@ -2065,10 +2238,10 @@ fn resolve_n_terminal_cassette(
     let (detected_protease, mut bare_cassette_protease_site) =
         detect_innermost_n_protease(residues, n_scan_end, anchor_base, &n_tags);
     let mut n_protease = match detected_protease {
-        ProteaseSiteStatus::Cleavable(np) => {
-            ProteaseSiteStatus::Cleavable(peel_chained_n_terminal_protease(residues, np, seq_len))
-        }
-        other => other,
+        DetectedNProtease::Cleavable(np) => ProteaseSiteStatus::Cleavable(
+            peel_chained_n_terminal_protease_typed(residues, np, seq_len).to_cut_hit(),
+        ),
+        DetectedNProtease::Status(other) => other,
     };
 
     if let Some(np) = n_protease.cleavable() {
@@ -2154,7 +2327,7 @@ fn resolve_c_terminal_cassette(
 /// `MIN_MATURE_CORE_LEN` zero-clamping), used by [`super::fusion_tags`] to separate genuine
 /// biological cargo from opposite-terminus synthetic affinity cassettes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TerminalTagOnlyBounds {
+pub(super) struct TerminalTagOnlyBounds {
     pub n_tag_end: usize,
     pub c_tag_start: usize,
 }
@@ -2163,7 +2336,7 @@ pub(crate) struct TerminalTagOnlyBounds {
 /// `XhoI` `LE` scars before C-terminal poly-His) without protease absorption or `MIN_MATURE_CORE_LEN`
 /// zero-clamping (`INV-SEAM-3`).
 #[must_use]
-pub(crate) fn scan_terminal_tag_only_bounds(
+pub(super) fn scan_terminal_tag_only_bounds(
     residues: &[Residue],
     outer_sp_end: Option<u16>,
 ) -> TerminalTagOnlyBounds {
@@ -2256,7 +2429,7 @@ fn resolve_post_tag_sp_cleavage_end(
 }
 
 /// Single-source tag-aware N-terminal signal-peptide localization + terminal engineering cassette
-/// scan shared across [`super::composition::compute_soluble_core_crop_with_anchors_and_sp`] and
+/// scan shared across [`super::composition::compute_soluble_core_crop_with_request`] and
 /// [`super::developability::evaluate_cleavage_and_mature_profile_with_options`] (`INV-SEAM-4`).
 #[must_use]
 pub fn localize_tag_aware_signal_peptide(
@@ -3038,6 +3211,89 @@ mod tests {
             assert!(
                 match_protease_site_at(truncated, 0, ProteaseScanScope::FusionJunction).is_none()
             );
+        }
+    }
+
+    #[test]
+    fn protease_chain_kind_derives_all_canonical_labels_without_string_parsing() {
+        let canonical_pairs = [
+            (
+                ProteaseKind::Ulp1Sumo,
+                ProteaseKind::Tev,
+                "Ulp1 (SUMO GG↓X) -> TEV (ENLYFQ↓X)",
+            ),
+            (
+                ProteaseKind::Ulp1Sumo,
+                ProteaseKind::Hrv3c,
+                "Ulp1 (SUMO GG↓X) -> HRV-3C (LEVLFQ↓GP)",
+            ),
+            (
+                ProteaseKind::Ulp1Sumo,
+                ProteaseKind::Thrombin,
+                "Ulp1 (SUMO GG↓X) -> Thrombin (LVPR↓GS)",
+            ),
+            (
+                ProteaseKind::Ulp1Sumo,
+                ProteaseKind::FactorXa,
+                "Ulp1 (SUMO GG↓X) -> Factor Xa (IEGR↓X)",
+            ),
+            (
+                ProteaseKind::Ulp1Sumo,
+                ProteaseKind::Enterokinase,
+                "Ulp1 (SUMO GG↓X) -> Enterokinase (DDDDK↓X)",
+            ),
+            (
+                ProteaseKind::Ulp1Sumo,
+                ProteaseKind::Welqut,
+                "Ulp1 (SUMO GG↓X) -> WELQut (WELQ↓X)",
+            ),
+            (
+                ProteaseKind::Thrombin,
+                ProteaseKind::Tev,
+                "Thrombin (LVPR↓GS) -> TEV (ENLYFQ↓X)",
+            ),
+            (
+                ProteaseKind::Thrombin,
+                ProteaseKind::Hrv3c,
+                "Thrombin (LVPR↓GS) -> HRV-3C (LEVLFQ↓GP)",
+            ),
+            (
+                ProteaseKind::Tev,
+                ProteaseKind::Hrv3c,
+                "TEV (ENLYFQ↓X) -> HRV-3C (LEVLFQ↓GP)",
+            ),
+            (
+                ProteaseKind::Hrv3c,
+                ProteaseKind::Tev,
+                "HRV-3C (LEVLFQ↓GP) -> TEV (ENLYFQ↓X)",
+            ),
+            (
+                ProteaseKind::FactorXa,
+                ProteaseKind::Tev,
+                "Factor Xa (IEGR↓X) -> TEV (ENLYFQ↓X)",
+            ),
+            (
+                ProteaseKind::Enterokinase,
+                ProteaseKind::Tev,
+                "Enterokinase (DDDDK↓X) -> TEV (ENLYFQ↓X)",
+            ),
+        ];
+        for (outer, inner, expected) in canonical_pairs {
+            let chained = ProteaseChainKind::Single(outer).chain(inner);
+            assert_eq!(chained, ProteaseChainKind::Chained { outer, inner });
+            assert_eq!(chained.label(), expected);
+            assert_eq!(chained_n_protease_label(outer, inner), expected);
+            assert_eq!(chained.inner_kind(), inner);
+            // A 3rd peel collapses back to Single(third), matching legacy chained label behavior.
+            let third = chained.chain(ProteaseKind::Welqut);
+            assert_eq!(third, ProteaseChainKind::Single(ProteaseKind::Welqut));
+            assert_eq!(third.label(), ProteaseKind::Welqut.label());
+        }
+        // Self-chaining collapses to Single(kind).
+        for kind in ProteaseKind::ALL {
+            let self_chained = ProteaseChainKind::Single(kind).chain(kind);
+            assert_eq!(self_chained, ProteaseChainKind::Single(kind));
+            assert_eq!(self_chained.label(), kind.label());
         }
     }
 }

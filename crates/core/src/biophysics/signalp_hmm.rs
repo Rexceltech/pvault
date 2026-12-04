@@ -713,9 +713,7 @@ mod tests {
     use super::*;
     use crate::types::Residue;
 
-    fn parse_seq(s: &str) -> Vec<Residue> {
-        s.bytes().filter_map(Residue::from_ascii).collect()
-    }
+    use crate::test_helpers::parse_seq_lossy as parse_seq;
 
     fn hazards_to_pmf(hazards: &[f64]) -> Vec<f64> {
         let mut surv = 1.0_f64;

@@ -2,6 +2,7 @@
 
 use super::residue_slice_as_u8;
 use super::{Residue, packed_8x_5bit_lane_eq_mask, packed_12x_5bit_lane_eq_mask};
+use crate::prosite::ResidueMask;
 
 // ============================================================================
 // Cross-ISA 2-Position SIMD Teddy Nibble-LUT Motif Prefilter (`INV-MOTIF-TEDDY-SIMD-3`)
@@ -29,32 +30,28 @@ impl SmallClassCodes {
     /// Extracts a [`SmallClassCodes`] if `allowed` has between `1` and `4` permitted residues (`None` otherwise).
     #[inline]
     #[must_use]
-    pub const fn from_allowed(allowed: &[bool; Residue::COUNT]) -> Option<Self> {
-        let mut codes = [0u8; 4];
-        let mut count = 0usize;
-        let mut idx = 0usize;
-        while idx < Residue::COUNT {
-            if allowed[idx] {
-                if count >= 4 {
-                    return None;
-                }
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "idx < Residue::COUNT (26), which fits in u8"
-                )]
-                {
-                    codes[count] = idx as u8;
-                }
-                count += 1;
-            }
-            idx += 1;
-        }
-        if count == 0 {
+    pub const fn from_mask(allowed: ResidueMask) -> Option<Self> {
+        let count = allowed.count();
+        if count == 0 || count > 4 {
             return None;
+        }
+        let mut codes = [0u8; 4];
+        let mut m = allowed.raw();
+        let mut out_idx = 0usize;
+        while m != 0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "ResidueMask only sets bits 0..26, so trailing_zeros() < 26 fits in u8"
+            )]
+            {
+                codes[out_idx] = m.trailing_zeros() as u8;
+            }
+            m &= m - 1;
+            out_idx += 1;
         }
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "count is in 1..=4, which fits in u8"
+            reason = "count is checked in 1..=4, which fits in u8"
         )]
         Some(Self {
             codes,
@@ -142,54 +139,26 @@ impl TeddyAnchorMasks {
     /// Builds `TeddyAnchorMasks` for two residue character classes separated by fixed offset `delta`.
     #[inline]
     #[must_use]
-    pub const fn new(
-        lead_allowed: &[bool; Residue::COUNT],
-        trail_allowed: &[bool; Residue::COUNT],
-        delta: u8,
-    ) -> Self {
+    pub const fn new(lead_allowed: ResidueMask, trail_allowed: ResidueMask, delta: u8) -> Self {
+        let lead_mask32 = lead_allowed.raw();
+        let trail_mask32 = trail_allowed.raw();
         let mut lead_lut = [0u8; 16];
         let mut trail_lut = [0u8; 16];
-        let mut lead_mask32 = 0u32;
-        let mut trail_mask32 = 0u32;
-        let mut lead_count = 0u8;
-        let mut trail_count = 0u8;
-        let mut lead_last = 0u8;
-        let mut trail_last = 0u8;
 
-        let mut idx = 0usize;
-        while idx < Residue::COUNT {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "idx < Residue::COUNT (26), which fits in u8"
-            )]
-            let code = idx as u8;
-            if lead_allowed[idx] {
-                lead_mask32 |= 1u32 << idx;
-                lead_count += 1;
-                lead_last = code;
-            }
-            if trail_allowed[idx] {
-                trail_mask32 |= 1u32 << idx;
-                trail_count += 1;
-                trail_last = code;
-            }
-            idx += 1;
-        }
-
+        // Because `ResidueMask` guarantees bits 26..32 are 0, `(mask >> (k + 16)) & 1` is
+        // branchlessly 0 for k in 10..16 and matches code `k + 16` for k in 0..10.
         let mut k = 0usize;
         while k < 16 {
-            let mut l_bits = if lead_allowed[k] { 1u8 } else { 0u8 };
-            let mut t_bits = if trail_allowed[k] { 1u8 } else { 0u8 };
-            if k + 16 < Residue::COUNT {
-                if lead_allowed[k + 16] {
-                    l_bits |= 2u8;
-                }
-                if trail_allowed[k + 16] {
-                    t_bits |= 2u8;
-                }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Bit expressions yield values in 0..=3, which fit in u8"
+            )]
+            {
+                lead_lut[k] =
+                    (((lead_mask32 >> k) & 1) | (((lead_mask32 >> (k + 16)) & 1) << 1)) as u8;
+                trail_lut[k] =
+                    (((trail_mask32 >> k) & 1) | (((trail_mask32 >> (k + 16)) & 1) << 1)) as u8;
             }
-            lead_lut[k] = l_bits;
-            trail_lut[k] = t_bits;
             k += 1;
         }
 
@@ -199,18 +168,10 @@ impl TeddyAnchorMasks {
             lead_mask32,
             trail_mask32,
             delta,
-            lead_single_code: if lead_count == 1 {
-                Some(lead_last)
-            } else {
-                None
-            },
-            trail_single_code: if trail_count == 1 {
-                Some(trail_last)
-            } else {
-                None
-            },
-            lead_small_class: SmallClassCodes::from_allowed(lead_allowed),
-            trail_small_class: SmallClassCodes::from_allowed(trail_allowed),
+            lead_single_code: lead_allowed.single_code(),
+            trail_single_code: trail_allowed.single_code(),
+            lead_small_class: SmallClassCodes::from_mask(lead_allowed),
+            trail_small_class: SmallClassCodes::from_mask(trail_allowed),
         }
     }
 }

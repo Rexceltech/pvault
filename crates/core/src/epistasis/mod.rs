@@ -214,8 +214,10 @@ pub const MIN_BATCH_CLADE_HOMOLOGY_PCT: f32 = 30.0;
 /// required for an explicit parent or `aligned_centroid_envelope` to pass clade validity (`INV-W3A-3`).
 pub const MIN_BATCH_PARENT_CLADE_BRIDGE_PCT: f32 = 15.0;
 
+mod batch_eval;
 mod batch_frame;
 mod contacts_csr;
+mod dms_scan;
 mod evaluator;
 mod gemme;
 pub mod indel_3d;
@@ -223,11 +225,17 @@ mod indel_hmm;
 pub mod mpnn_ensemble;
 mod msa_mi;
 pub mod mutation_spec;
+mod parent_projection;
 mod parsers;
 mod potts;
 mod pvep_wire;
 pub mod site_context;
+mod types;
 
+pub use self::batch_eval::*;
+pub use self::batch_frame::{
+    strip_non_homologous_terminal_cassette, strip_non_homologous_terminal_cassette_detailed,
+};
 pub use self::contacts_csr::*;
 pub use self::evaluator::*;
 pub use self::gemme::*;
@@ -268,6 +276,7 @@ pub use self::mutation_spec::{
     MAX_MUTATION_LABEL_BYTES, MutationEditOp, MutationSpecError, ParsedMutationSpec,
     apply_mutation_edits, materialize_mutation_specs, parse_mutation_spec,
 };
+pub use self::parent_projection::*;
 pub use self::parsers::*;
 pub use self::potts::*;
 pub use self::pvep_wire::*;
@@ -277,6 +286,7 @@ pub use self::site_context::{
     PerResidue3dSiteTrack, Residue3dSiteEntry, ResidueBurialClass, ResidueDsspClass, Site1dFlags,
     SmallAsciiTag, format_bounded_site_context,
 };
+pub use self::types::*;
 
 #[cfg(test)]
 mod proptest_batch_frame;

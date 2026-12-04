@@ -1,5 +1,6 @@
 //! Differential SIMD vs. scalar reference property tests for `pvault_core::simd` (`RM-122` Wave 3 & `RM-110` `INV-SIMD-AARCH64-PARITY`).
 
+use super::bitmask_counter::SimdBitmaskCounter16;
 use super::soa_mask64::{
     a3m_match_identity_pct, count_shared_non_gap_and_matches, eval_u8_coupled_lut32_ge_mask64,
     eval_u8_range_mask16_exact, eval_u8_range_mask64, eval_u16_range_mask16_exact,
@@ -11,13 +12,11 @@ use super::stockholm_gap::{
 };
 use super::striped_dp::{
     JointLocalSwScratch, JointLocalSwSimdParams, NEG_INF_I16, NEG_INF_I32, PrecomputedSimdRowI16,
-    ScoreOnlySimdRowParams, ScoreOnlySimdRowParamsI16, ScoreOnlySimdRowState,
-    ScoreOnlySimdRowStateI16, SimdBitmaskCounter16, StripedProfileI32, StripedPssmProfileI16,
+    ScoreOnlySimdRowParams, ScoreOnlySimdRowState, StripedProfileI32, StripedPssmProfileI16,
     score_local_sw_joint_1d_3di_simd, score_local_sw_joint_i32_scalar, score_striped_i32_scalar,
     score_striped_i32_simd, score_striped_pssm_i16_scalar, score_striped_pssm_i16_simd,
     score_uniform_i16_matrix_scalar, score_uniform_i16_matrix_simd,
     score_uniform_i32_matrix_scalar, score_uniform_i32_matrix_simd,
-    step_score_only_row_uniform_i16_scalar, step_score_only_row_uniform_i16_simd,
     step_score_only_row_uniform_scalar, step_score_only_row_uniform_simd,
 };
 use super::swar_pack::{unpack_5bit_to_u8, unpack_5bit_to_u8_scalar};
@@ -312,43 +311,7 @@ proptest! {
         prop_assert_eq!(h32_simd, h32_scalar);
         prop_assert_eq!(f32_simd, f32_scalar);
 
-        // 2. i16 uniform score-only row step
-        let mut h16_simd = init_h[..=len].to_vec();
-        let mut f16_simd = vec![NEG_INF_I16; len + 1];
-        let mut h16_scalar = h16_simd.clone();
-        let mut f16_scalar = f16_simd.clone();
-        let params16 = ScoreOnlySimdRowParamsI16 {
-            scores_q: &scores_q,
-            q_bias,
-            gap_open,
-            gap_ext,
-            e_open: e_open_i16,
-            e_ext: e_ext_i16,
-            neg_inf: NEG_INF_I16,
-        };
-        let mut st16_simd = ScoreOnlySimdRowStateI16 {
-            prev_h_diag: 0,
-            e_val: NEG_INF_I16,
-            h_left: h16_simd[0],
-            h_row: &mut h16_simd,
-            f_row: &mut f16_simd,
-        };
-        let mut st16_scalar = ScoreOnlySimdRowStateI16 {
-            prev_h_diag: 0,
-            e_val: NEG_INF_I16,
-            h_left: h16_scalar[0],
-            h_row: &mut h16_scalar,
-            f_row: &mut f16_scalar,
-        };
-        step_score_only_row_uniform_i16_simd(&centroid, params16, &mut st16_simd);
-        step_score_only_row_uniform_i16_scalar(&centroid, params16, &mut st16_scalar);
-        prop_assert_eq!(st16_simd.prev_h_diag, st16_scalar.prev_h_diag);
-        prop_assert_eq!(st16_simd.e_val, st16_scalar.e_val);
-        prop_assert_eq!(st16_simd.h_left, st16_scalar.h_left);
-        prop_assert_eq!(h16_simd, h16_scalar);
-        prop_assert_eq!(f16_simd, f16_scalar);
-
-        // 3. SimdBitmaskCounter16 (single + 8-batched) vs scalar lane accumulation
+        // 2. SimdBitmaskCounter16 (single + 8-batched) vs scalar lane accumulation
         let mut counter_single = SimdBitmaskCounter16::new();
         let mut counter_batched = SimdBitmaskCounter16::new();
         let mut expected = [0u16; 16];

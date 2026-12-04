@@ -1139,11 +1139,66 @@ fn resolve_hit_seed_credit_candidate(
     None
 }
 
+/// Maximum Karlin-Altschul E-value (`1e-5`) for statistically verified twilight/domain-unit
+/// or excised-host clusters whose members may rescue species absent from `Primary` pairing.
+const PAIRING_VERIFIED_DOMAIN_MAX_E_VALUE: f64 = 1e-5;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PairingMemberTier {
+    /// Full-coverage (`composite_qcov >= 50`) or high-identity domain (`>= 35 aa`, `>= 35%` id).
+    Primary,
+    /// Statistically verified (`E <= 1e-5`) twilight domain-unit (`hit_qcov >= 30`, `mem_cov >= 50`)
+    /// or excised-domain host-centroid member; strictly additive for species missing from `Primary`
+    /// so lower-coverage paralogs never displace full-coverage orthologs.
+    SecondaryVerified,
+    /// Low-coverage (`25..50%`) emergency fallback used only when a chain has `< 32` total taxa.
+    Fallback,
+    Reject,
+}
+
+#[inline]
+fn classify_pairing_member_admission(
+    query_len: u16,
+    centroid_len: u16,
+    hit_qcov: u16,
+    hit_e_value: f64,
+    mem_cov: u16,
+    composite_qid: u8,
+) -> PairingMemberTier {
+    let composite_qcov = u8::try_from(((hit_qcov * mem_cov) / 100).min(100)).unwrap_or(100);
+    let hit_aligned_residues = (u32::from(query_len) * u32::from(hit_qcov)) / 100;
+    let aligned_domain_residues = (hit_aligned_residues * u32::from(mem_cov)) / 100;
+
+    if composite_qcov >= 50 || (aligned_domain_residues >= 35 && composite_qid >= 35) {
+        return PairingMemberTier::Primary;
+    }
+
+    let statistically_verified =
+        hit_e_value.is_finite() && hit_e_value <= PAIRING_VERIFIED_DOMAIN_MAX_E_VALUE;
+    let verified_domain_unit =
+        statistically_verified && hit_qcov >= 30 && mem_cov >= 50 && aligned_domain_residues >= 35;
+    let excised_host_member = statistically_verified
+        && hit_qcov >= 50
+        && centroid_len > query_len.saturating_mul(2)
+        && ((u32::from(centroid_len) * u32::from(mem_cov)) / 100)
+            >= (hit_aligned_residues / 2).max(35);
+
+    if verified_domain_unit || excised_host_member {
+        PairingMemberTier::SecondaryVerified
+    } else if composite_qcov >= 25 {
+        PairingMemberTier::Fallback
+    } else {
+        PairingMemberTier::Reject
+    }
+}
+
 #[derive(Default)]
 struct CollectedTaxBuckets {
     pairs: Vec<(TaxId, ChainTaxCandidate)>,
+    secondary_pairs: Vec<(TaxId, ChainTaxCandidate)>,
     fallback_pairs: Vec<(TaxId, ChainTaxCandidate)>,
     lca_entries: Vec<NarrowCladeLcaEntry>,
+    secondary_lca_entries: Vec<NarrowCladeLcaEntry>,
     fallback_lca_entries: Vec<NarrowCladeLcaEntry>,
 }
 
@@ -1151,27 +1206,66 @@ impl CollectedTaxBuckets {
     fn record(
         &mut self,
         taxon_kind: ClassifiedMemberTaxon,
-        is_primary: bool,
+        tier: PairingMemberTier,
         cand: ChainTaxCandidate,
     ) {
-        match (taxon_kind, is_primary) {
-            (ClassifiedMemberTaxon::Species(sp_tid), true) => self.pairs.push((sp_tid, cand)),
-            (ClassifiedMemberTaxon::Species(sp_tid), false) => {
+        match (taxon_kind, tier) {
+            (ClassifiedMemberTaxon::Species(sp_tid), PairingMemberTier::Primary) => {
+                self.pairs.push((sp_tid, cand));
+            }
+            (ClassifiedMemberTaxon::Species(sp_tid), PairingMemberTier::SecondaryVerified) => {
+                self.secondary_pairs.push((sp_tid, cand));
+            }
+            (ClassifiedMemberTaxon::Species(sp_tid), PairingMemberTier::Fallback) => {
                 self.fallback_pairs.push((sp_tid, cand));
             }
-            (ClassifiedMemberTaxon::NarrowCladeLca(lca_tid), true) => {
+            (ClassifiedMemberTaxon::NarrowCladeLca(lca_tid), PairingMemberTier::Primary) => {
                 self.lca_entries.push(NarrowCladeLcaEntry {
                     tax_id: lca_tid,
                     cand,
                 });
             }
-            (ClassifiedMemberTaxon::NarrowCladeLca(lca_tid), false) => {
+            (
+                ClassifiedMemberTaxon::NarrowCladeLca(lca_tid),
+                PairingMemberTier::SecondaryVerified,
+            ) => {
+                self.secondary_lca_entries.push(NarrowCladeLcaEntry {
+                    tax_id: lca_tid,
+                    cand,
+                });
+            }
+            (ClassifiedMemberTaxon::NarrowCladeLca(lca_tid), PairingMemberTier::Fallback) => {
                 self.fallback_lca_entries.push(NarrowCladeLcaEntry {
                     tax_id: lca_tid,
                     cand,
                 });
             }
-            (ClassifiedMemberTaxon::Excluded, _) => {}
+            (ClassifiedMemberTaxon::Excluded, _) | (_, PairingMemberTier::Reject) => {}
+        }
+    }
+
+    /// Merges `SecondaryVerified` candidates strictly for `TaxId`s absent from `Primary`,
+    /// guaranteeing zero displacement of existing full-coverage orthologs.
+    fn merge_secondary_missing_taxa(&mut self) {
+        if !self.secondary_pairs.is_empty() {
+            let mut primary_tids: Vec<TaxId> = self.pairs.iter().map(|(t, _)| *t).collect();
+            primary_tids.sort_unstable();
+            primary_tids.dedup();
+            for (tid, cand) in self.secondary_pairs.drain(..) {
+                if primary_tids.binary_search(&tid).is_err() {
+                    self.pairs.push((tid, cand));
+                }
+            }
+        }
+        if !self.secondary_lca_entries.is_empty() {
+            let mut primary_lcas: Vec<TaxId> = self.lca_entries.iter().map(|e| e.tax_id).collect();
+            primary_lcas.sort_unstable();
+            primary_lcas.dedup();
+            for entry in self.secondary_lca_entries.drain(..) {
+                if primary_lcas.binary_search(&entry.tax_id).is_err() {
+                    self.lca_entries.push(entry);
+                }
+            }
         }
     }
 }
@@ -1233,14 +1327,15 @@ fn build_chain_tax_csr_from_input(
             };
             let composite_qid =
                 u8::try_from(((hit_qid * mem_id) / 100).clamp(1, 100)).unwrap_or(100);
-            let composite_qcov = u8::try_from(((hit_qcov * mem_cov) / 100).min(100)).unwrap_or(100);
-            let aligned_domain_residues =
-                ((u32::from(input.query_len) * u32::from(hit_qcov)) / 100 * u32::from(mem_cov))
-                    / 100;
-            let is_primary =
-                composite_qcov >= 50 || (aligned_domain_residues >= 35 && composite_qid >= 35);
-            let is_fallback = !is_primary && composite_qcov >= 25;
-            if !is_primary && !is_fallback {
+            let tier = classify_pairing_member_admission(
+                input.query_len,
+                meta.centroid_len,
+                hit_qcov,
+                hit.e_value,
+                mem_cov,
+                composite_qid,
+            );
+            if tier == PairingMemberTier::Reject {
                 continue;
             }
             let taxon_kind = classify_member_taxon(meta_index, pvtax, &clade_cache, seq_id);
@@ -1249,11 +1344,12 @@ fn build_chain_tax_csr_from_input(
             }
             buckets.record(
                 taxon_kind,
-                is_primary,
+                tier,
                 ChainTaxCandidate::without_operon_serial(seq_id, hit.cluster_id, composite_qid),
             );
         }
     }
+    buckets.merge_secondary_missing_taxa();
     if buckets.pairs.len() + buckets.lca_entries.len() < 32 {
         buckets.pairs.extend(buckets.fallback_pairs);
         buckets.lca_entries.extend(buckets.fallback_lca_entries);
@@ -2703,4 +2799,93 @@ fn select_best_identity_paralog_tuple(
         chosen[chain_idx] = best;
     }
     Some(sum_pct)
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::{
+        ChainTaxCandidate, ClassifiedMemberTaxon, CollectedTaxBuckets, PairingMemberTier,
+        classify_pairing_member_admission,
+    };
+    use pvault_core::types::{ClusterId, SeqId, TaxId};
+
+    #[test]
+    fn admits_verified_twilight_domain_orthologs_as_secondary_without_displacing_primary() {
+        // Mirrors 3U73_AU c1 (269 aa) Chordata orthologs: E <= 1e-12, cov_q = 30..55%, mem_cov = 80..90%, qid ~24%
+        assert_eq!(
+            classify_pairing_member_admission(269, 210, 50, 1.4e-20, 80, 24),
+            PairingMemberTier::SecondaryVerified
+        );
+        assert_eq!(
+            classify_pairing_member_admission(269, 180, 30, 3.2e-12, 85, 22),
+            PairingMemberTier::SecondaryVerified
+        );
+        // Low-coverage (<30%) partial domain hit or weak E-value must NOT be promoted to SecondaryVerified
+        assert_ne!(
+            classify_pairing_member_admission(269, 180, 20, 1e-6, 85, 22),
+            PairingMemberTier::SecondaryVerified
+        );
+        assert_ne!(
+            classify_pairing_member_admission(269, 180, 30, 0.05, 85, 22),
+            PairingMemberTier::SecondaryVerified
+        );
+
+        // Verify strictly additive species rescue: existing Primary species keeps only Primary candidate
+        let mut buckets = CollectedTaxBuckets::default();
+        let sp_existing = TaxId::new(9606).expect("taxid");
+        let sp_missing = TaxId::new(7955).expect("taxid");
+        let c_primary = ChainTaxCandidate::without_operon_serial(
+            SeqId::new(1).expect("seq"),
+            ClusterId::new(1).expect("cid"),
+            28,
+        );
+        let c_secondary_dup = ChainTaxCandidate::without_operon_serial(
+            SeqId::new(2).expect("seq"),
+            ClusterId::new(2).expect("cid"),
+            34,
+        );
+        let c_secondary_new = ChainTaxCandidate::without_operon_serial(
+            SeqId::new(3).expect("seq"),
+            ClusterId::new(2).expect("cid"),
+            24,
+        );
+        buckets.record(
+            ClassifiedMemberTaxon::Species(sp_existing),
+            PairingMemberTier::Primary,
+            c_primary,
+        );
+        buckets.record(
+            ClassifiedMemberTaxon::Species(sp_existing),
+            PairingMemberTier::SecondaryVerified,
+            c_secondary_dup,
+        );
+        buckets.record(
+            ClassifiedMemberTaxon::Species(sp_missing),
+            PairingMemberTier::SecondaryVerified,
+            c_secondary_new,
+        );
+        buckets.merge_secondary_missing_taxa();
+        assert_eq!(buckets.pairs.len(), 2);
+        assert_eq!(buckets.pairs[0], (sp_existing, c_primary));
+        assert_eq!(buckets.pairs[1], (sp_missing, c_secondary_new));
+    }
+
+    #[test]
+    fn admits_excised_domain_members_on_multidomain_host_centroid() {
+        // Mirrors 1NLW_BA (76 aa bHLH) hitting 500 aa host centroid at cov_q = 97%, mem_cov = 19% (~95 aa)
+        assert_eq!(
+            classify_pairing_member_admission(76, 500, 97, 1e-10, 19, 30),
+            PairingMemberTier::SecondaryVerified
+        );
+        // Tiny fragment (mem_cov = 5% of 500 aa = 25 aa < 35 aa) still rejected
+        assert_eq!(
+            classify_pairing_member_admission(76, 500, 97, 1e-10, 5, 30),
+            PairingMemberTier::Reject
+        );
+        // Non-finite E-value rejected
+        assert_eq!(
+            classify_pairing_member_admission(76, 500, 97, f64::NAN, 19, 30),
+            PairingMemberTier::Reject
+        );
+    }
 }

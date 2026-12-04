@@ -670,18 +670,6 @@ impl Default for NDegronAuditDto {
     }
 }
 
-/// Returns `(map_probability_pct, MapExcisionOutcome)` for a penultimate (`P1'`) residue
-/// following initiator `Met1` based on Hirel et al. (*PNAS* 1989) empirical cleavage efficiency
-/// without `P2'` context.
-#[inline]
-#[must_use]
-pub const fn map_excision_for_penultimate(p1_prime: Residue) -> (u8, MapExcisionOutcome) {
-    map_excision_for_context(MapCleavageContext {
-        p1_prime,
-        p2_prime: None,
-    })
-}
-
 /// Returns `(map_probability_pct, MapExcisionOutcome)` for initiator `Met1` given both `P1'`
 /// (Hirel et al., *PNAS* 1989) and optional `P2'` steric context (Frottin et al., *Mol. Cell.
 /// Proteomics* 2006 `P2' = Pro` `MetAP` inhibition of `Met-Val-Pro` / `Met-Thr-Pro` and dampening

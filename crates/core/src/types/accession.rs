@@ -30,11 +30,7 @@ impl ReferenceAccessionTier {
         let Some(raw) = accession.map(str::trim).filter(|s| !s.is_empty()) else {
             return Self::UniParcUpi;
         };
-        let bare = raw
-            .strip_prefix("UniRef100_")
-            .or_else(|| raw.strip_prefix("UniRef90_"))
-            .or_else(|| raw.strip_prefix("UniRef50_"))
-            .unwrap_or(raw);
+        let bare = strip_uniref_page_prefix_opt(raw).unwrap_or(raw);
         if bare.starts_with("UPI") {
             return Self::UniParcUpi;
         }
@@ -162,15 +158,27 @@ pub const fn is_canonical_uniprot_accession(s: &str) -> bool {
     }
 }
 
+/// Strips a canonical `PVAULT30`/`PVAULT31` `HeaderPage` `UniRef` prefix (`UniRef100_`,
+/// `UniRef90_`, or `UniRef50_`) without trimming whitespace, returning `None` if absent.
+///
+/// Matches `PagePrefixKind` and `REP_ID_STRIPPED_SENTINEL_BYTE` (`0x03`) byte-for-byte
+/// (`INV-DESC-COMPONENT-ISOLATED-ZERO-COPY`, `INV-LANE1-ZERO-OND-LAYOUT-DRIFT-1`).
 #[inline]
-fn strip_uniref_prefix(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed
-        .strip_prefix("UniRef100_")
-        .or_else(|| trimmed.strip_prefix("UniRef90_"))
-        .or_else(|| trimmed.strip_prefix("UniRef50_"))
-        .or_else(|| trimmed.strip_prefix("UniRef30_"))
-        .unwrap_or(trimmed)
+#[must_use]
+pub fn strip_uniref_page_prefix_opt(raw: &str) -> Option<&str> {
+    raw.strip_prefix("UniRef100_")
+        .or_else(|| raw.strip_prefix("UniRef90_"))
+        .or_else(|| raw.strip_prefix("UniRef50_"))
+}
+
+/// Strips an optional `UniRef100_`, `UniRef90_`, `UniRef50_`, or `UniRef30_` cluster prefix
+/// without trimming whitespace, returning `raw` unchanged if none is present.
+#[inline]
+#[must_use]
+pub fn strip_uniref_prefix(raw: &str) -> &str {
+    strip_uniref_page_prefix_opt(raw)
+        .or_else(|| raw.strip_prefix("UniRef30_"))
+        .unwrap_or(raw)
 }
 
 #[inline]
@@ -217,7 +225,7 @@ fn extract_afdb_ac_slice(raw: &str) -> Option<&str> {
 #[inline]
 #[must_use]
 pub fn extract_canonical_uniprot_stem(raw: &str) -> Option<&str> {
-    let cleaned = strip_uniref_prefix(raw);
+    let cleaned = strip_uniref_prefix(raw.trim());
     if let Some(af_ac) = extract_afdb_ac_slice(cleaned)
         && is_canonical_uniprot_accession(af_ac)
     {
@@ -626,5 +634,24 @@ mod tests {
         assert!(is_pasted_accession_input("AF-P04637-F1-model_v4"));
         assert!(is_pasted_accession_input("sp|P00918|CAH2_HUMAN"));
         assert!(!is_pasted_accession_input("ACDEFGHIKLMNPQRSTVWY"));
+
+        assert_eq!(
+            strip_uniref_page_prefix_opt("UniRef100_P00533"),
+            Some("P00533")
+        );
+        assert_eq!(
+            strip_uniref_page_prefix_opt("UniRef90_P00533"),
+            Some("P00533")
+        );
+        assert_eq!(
+            strip_uniref_page_prefix_opt("UniRef50_P00533"),
+            Some("P00533")
+        );
+        // On-disk HeaderPage 0x03 sentinel domain strictly excludes UniRef30_.
+        assert_eq!(strip_uniref_page_prefix_opt("UniRef30_P00533"), None);
+        assert_eq!(strip_uniref_page_prefix_opt(" UniRef100_P00533"), None);
+        assert_eq!(strip_uniref_prefix("UniRef30_P00533"), "P00533");
+        assert_eq!(strip_uniref_prefix("UniRef100_P00533"), "P00533");
+        assert_eq!(strip_uniref_prefix("P00533"), "P00533");
     }
 }

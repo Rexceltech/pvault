@@ -1210,6 +1210,7 @@ dependencies = [
  "bytemuck",
  "crc32c",
  "criterion",
+ "memchr",
  "nonmax",
  "proptest",
  "rayon",

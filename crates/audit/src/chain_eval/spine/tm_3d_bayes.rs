@@ -20,13 +20,13 @@ pub(super) fn rebuild_crop_with_3d_tms_and_idr(
     tm_spans: &[TopologySpanDto],
     spine: &PrecomputedChainSpine,
 ) -> SolubleCoreCropDto {
-    let mut crop = compute_soluble_core_crop_with_request(&SolubleCoreCropRequest {
-        slice: construct_slice,
-        explicit_anchors: anchors,
-        sp_override: effective_sp_override,
-        intent,
-        tm_override: TmSpanOverride::Corroborated3d(tm_spans),
-    });
+    let mut crop = compute_soluble_core_crop_with_request(
+        &SolubleCoreCropRequest::new(construct_slice)
+            .with_anchors(anchors)
+            .with_sp_override(effective_sp_override)
+            .with_intent(intent)
+            .with_tm_override(TmSpanOverride::Corroborated3d(tm_spans)),
+    );
     if let Some(track) = spine.disorder_track() {
         crate::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             &mut crop,
@@ -1001,10 +1001,11 @@ fn resolve_loop_bp_sp_posterior(input: &ChainLoopSidednessInput<'_, '_>) -> f32 
     };
 
     let has_sp = input.resolved_sp.is_active();
-    let (_, _, post) = resolve_signal_peptide_posterior_residues(
+    let post = resolve_signal_peptide_posterior_residues(
         input.expressed_slice,
         input.expressed_sp_override,
-    );
+    )
+    .posterior;
     if has_sp {
         post.p_sp.max(0.80)
     } else if post.p_sp >= CHOW_LOW_COST_INFO_POSITIVE_MIN {
