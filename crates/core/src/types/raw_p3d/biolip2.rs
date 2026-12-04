@@ -136,7 +136,9 @@ pub const BIOLIP2_BIOLOGICAL_RESCUE_CODES: [CofactorCode; 1] =
 ///
 /// Strictly ascending and disjoint from [`BIOLIP2_ARTIFACT_CODES`], [`WATER_AND_UNKNOWN_CCD_CODES`],
 /// [`CofactorClass::ProstheticMetalOrRedox`], and [`CofactorClass::FoldingEssentialLigand`].
-pub const ENDOGENOUS_SUBSTRATE_CCD_CODES: [CofactorCode; 55] = [
+/// Excludes crystallographic buffer/cryoprotectant sugars (`FRU`, `TRE`) so soaked crystallization
+/// additives cannot promote mutant crystals into physiological organic holo priority.
+pub const ENDOGENOUS_SUBSTRATE_CCD_CODES: [CofactorCode; 53] = [
     CofactorCode::from_ascii_const(b"5GP"),
     CofactorCode::from_ascii_const(b"ACO"),
     CofactorCode::from_ascii_const(b"ACP"),
@@ -157,7 +159,6 @@ pub const ENDOGENOUS_SUBSTRATE_CCD_CODES: [CofactorCode; 55] = [
     CofactorCode::from_ascii_const(b"CTP"),
     CofactorCode::from_ascii_const(b"F6P"),
     CofactorCode::from_ascii_const(b"FBP"),
-    CofactorCode::from_ascii_const(b"FRU"),
     CofactorCode::from_ascii_const(b"FUC"),
     CofactorCode::from_ascii_const(b"FUM"),
     CofactorCode::from_ascii_const(b"G1P"),
@@ -184,7 +185,6 @@ pub const ENDOGENOUS_SUBSTRATE_CCD_CODES: [CofactorCode; 55] = [
     CofactorCode::from_ascii_const(b"SAM"),
     CofactorCode::from_ascii_const(b"SIA"),
     CofactorCode::from_ascii_const(b"TMP"),
-    CofactorCode::from_ascii_const(b"TRE"),
     CofactorCode::from_ascii_const(b"TTP"),
     CofactorCode::from_ascii_const(b"U5P"),
     CofactorCode::from_ascii_const(b"UD1"),

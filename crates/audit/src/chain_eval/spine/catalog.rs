@@ -715,12 +715,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 
     /// Guards single-chain monomer Phase-C reconciliation (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
-    /// `INV-PR1-TEMPLATE-AUTHORITY-1`) using the canonical 6-tier
-    /// [`TemplateRankKey::pre_species_authority_tier`] + `assembly_partner_species_class` tuple:
+    /// `INV-PR1-TEMPLATE-AUTHORITY-1`) using the canonical [`TemplateRankKey::monomer_authority_tier`]
+    /// (`PreSpeciesAuthorityTier`, `AssemblyPartnerSpeciesClass`, `neg_pct_id_1d`):
     /// prevents a `SharedAssembly` target from regressing Phase-A `primary_3d` on standalone-vs-fusion,
-    /// bidirectional completeness, resolution tier, or physiological organic holo priority, and
-    /// prevents a cross-species heterologous target from overwriting a clean monomeric, homomeric,
-    /// or same-species Phase-A `primary_3d` within the same 6-tier equivalence class.
+    /// bidirectional completeness, resolution tier, physiological organic holo priority, cross-species
+    /// heterologous partner status, or exact 1D sequence identity (`100%`-WT vs `95..99%` mutants).
     fn monomer_cross_species_blocks_shared_promotion(
         self,
         monomer_pref: MonomerAssemblyPreference,
@@ -750,14 +749,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             best.cov_target_pct,
         )
         .with_ranking_policy_in_view(best.target.source_cid, &p3d_view, policy);
-        let inc_authority = (
-            inc_key.pre_species_authority_tier(),
-            inc_key.assembly_partner_species_class,
-        );
-        let cand_authority = (
-            cand_key.pre_species_authority_tier(),
-            cand_key.assembly_partner_species_class,
-        );
-        cand_authority > inc_authority
+        cand_key.monomer_authority_tier() > inc_key.monomer_authority_tier()
     }
 }

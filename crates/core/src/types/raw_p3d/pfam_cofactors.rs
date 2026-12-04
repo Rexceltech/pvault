@@ -7056,8 +7056,9 @@ mod tests {
         assert!(CofactorCode::from_ascii_const(b"FUC").is_covalent_glycan_monosaccharide());
         assert!(!CofactorCode::from_ascii_const(b"HEM").is_covalent_glycan_monosaccharide());
         assert!(!CofactorCode::from_ascii_const(b"ATP").is_covalent_glycan_monosaccharide());
-        // Verify BioLiP2 artifact and substrate tables remain untouched (Oracle 8 parity)
+        // Verify BioLiP2 artifact table remains untouched (Oracle 8 parity) and endogenous
+        // substrates exclude crystallographic buffer sugars (`FRU`, `TRE`).
         assert_eq!(BIOLIP2_ARTIFACT_CODES.len(), 463);
-        assert_eq!(ENDOGENOUS_SUBSTRATE_CCD_CODES.len(), 55);
+        assert_eq!(ENDOGENOUS_SUBSTRATE_CCD_CODES.len(), 53);
     }
 }

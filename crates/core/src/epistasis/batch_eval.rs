@@ -1887,6 +1887,9 @@ pub(super) struct ScoredBatchEntrySpec {
 pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBatchRankEntry {
     let mpnn_3d_status =
         (!spec.unmodeled_3d_sites.is_empty()).then_some(BatchMpnn3dStatus::UnmodeledBackboneGap);
+    let effect_class = spec
+        .effect_class
+        .map(|ec| ec.with_3d_disulfide_break(spec.site_annotation.breaks_3d_disulfide));
     ConstructBatchRankEntry {
         rank: 0,
         construct_idx: spec.construct_idx,
@@ -1898,7 +1901,7 @@ pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBa
         epistatic_penalty: spec.scores.epistatic_penalty,
         mpnn_3d_delta_e: spec.scores.mpnn_3d_delta_e,
         ultraconserved_violations: spec.ultraconserved_violations,
-        effect_class: spec.effect_class,
+        effect_class,
         unscored_positions: spec.unscored_positions,
         top_defect: spec.top_defect,
         site: spec.site_annotation.site,
@@ -2027,12 +2030,6 @@ fn build_parent_anchored_entry(
             unmodeled_3d_sites: diff.unmodeled_3d_sites,
         });
     };
-    let is_mpnn_3d_only = diff.s_msa_count == 0 && diff.s_3d_count > 0;
-    let effect_class = Some(MutationalEffectClass::from_delta_e_and_mpnn(
-        composite_score,
-        scores.mpnn_3d_delta_e,
-        is_mpnn_3d_only,
-    ));
     let site_annotation = resolve_batch_site_annotation(
         ctx.site_track,
         &diff.events,
@@ -2042,6 +2039,15 @@ fn build_parent_anchored_entry(
             cargo_offset0: frame.strip_offset0,
             cargo_len: frame.stripped.len(),
         },
+    );
+    let is_mpnn_3d_only = diff.s_msa_count == 0 && diff.s_3d_count > 0;
+    let effect_class = Some(
+        MutationalEffectClass::from_delta_e_and_mpnn(
+            composite_score,
+            scores.mpnn_3d_delta_e,
+            is_mpnn_3d_only,
+        )
+        .with_3d_disulfide_break(site_annotation.breaks_3d_disulfide),
     );
 
     scored_batch_rank_entry(ScoredBatchEntrySpec {
@@ -2149,6 +2155,41 @@ fn build_ranked_batch_entries(
         .collect()
 }
 
+/// Monotonic 1-byte safety partition applied ahead of `composite_score` on `batch_leaderboard`
+/// so disulfide-breaking (`breaks_3d_disulfide`) and deleterious (`Destabilizing3d` /
+/// `EvolutionarilyIntolerant`) mutations can never outrank safe (`Beneficial`, `WT`,
+/// `NearlyNeutral`) variants while preserving exact `composite_score` values and strict
+/// `composite_score DESC` monotonicity within each tier (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BatchSafetyTier {
+    /// Safe variants (`Beneficial`, `NearlyNeutral`, `WT`) and `DivergentOrtholog` entries
+    /// (`effect_class == None`) with `breaks_3d_disulfide == false`.
+    NonDeleterious = 1,
+    /// Variants that disrupt an intramolecular 3D disulfide bond or carry a deleterious
+    /// [`MutationalEffectClass`] (`Destabilizing3d` or `EvolutionarilyIntolerant`).
+    Deleterious = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<BatchSafetyTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<BatchSafetyTier>>() == 1);
+
+impl BatchSafetyTier {
+    #[inline]
+    #[must_use]
+    const fn from_entry(entry: &ConstructBatchRankEntry) -> Self {
+        let is_deleterious = match entry.effect_class {
+            Some(ec) => ec.is_deleterious(),
+            None => false,
+        };
+        if entry.breaks_3d_disulfide || is_deleterious {
+            Self::Deleterious
+        } else {
+            Self::NonDeleterious
+        }
+    }
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Batch size <= MAX_CONSTRUCT_BATCH_SIZE (128) fits in u16"
@@ -2158,11 +2199,13 @@ pub(super) fn sort_and_rank_batch_entries(entries: &mut [ConstructBatchRankEntry
         a.status
             .sort_rank()
             .cmp(&b.status.sort_rank())
+            .then_with(|| BatchSafetyTier::from_entry(a).cmp(&BatchSafetyTier::from_entry(b)))
             .then_with(|| {
                 b.composite_score
                     .unwrap_or(f32::NEG_INFINITY)
                     .total_cmp(&a.composite_score.unwrap_or(f32::NEG_INFINITY))
             })
+            .then_with(|| a.breaks_3d_disulfide.cmp(&b.breaks_3d_disulfide))
             .then_with(|| {
                 a.ultraconserved_violations
                     .cmp(&b.ultraconserved_violations)
@@ -2361,5 +2404,101 @@ mod batch_eval_tests {
         });
         assert_eq!(outlier_entry.mpnn_3d_status, None);
         assert!(outlier_entry.unmodeled_3d_sites.is_empty());
+    }
+
+    #[test]
+    fn issue_2_1_tem1_c75a_disulfide_and_3d_destabilizing_guardrail_preserves_scores_and_monotonicity()
+     {
+        let mk_entry = |idx: u16,
+                        label: &str,
+                        comp: f32,
+                        mpnn: Option<f32>,
+                        breaks_disulfide: bool,
+                        is_mpnn_only: bool| {
+            let ec = MutationalEffectClass::from_delta_e_and_mpnn(comp, mpnn, is_mpnn_only);
+            scored_batch_rank_entry(ScoredBatchEntrySpec {
+                construct_idx: idx,
+                construct_label: label.to_owned(),
+                mutated_sites: u16::from(label != "WT"),
+                scores: ParentAnchoredAxisScores {
+                    msa_delta_e: (!is_mpnn_only).then_some(comp),
+                    epistatic_penalty: (!is_mpnn_only).then_some(0.0),
+                    mpnn_3d_delta_e: mpnn,
+                    composite_score: Some(comp),
+                },
+                ultraconserved_violations: 0,
+                effect_class: Some(ec),
+                unscored_positions: Vec::new(),
+                top_defect: None,
+                site_annotation: BatchSiteAnnotation {
+                    site: breaks_disulfide.then(|| "75:SS".to_owned()),
+                    breaks_3d_disulfide: breaks_disulfide,
+                },
+                delta_mass_da: None,
+                unmodeled_3d_sites: Vec::new(),
+            })
+        };
+
+        let mut entries = vec![
+            // TEM-1 C75A-like: positive composite_score > 0.5, mpnn < -1.0, breaks 3D disulfide.
+            mk_entry(0, "C75A", 0.82, Some(-1.075), true, false),
+            // Disulfide break with benign MPNN score (also covers orphan Mpnn3dOnly path via scored_batch_rank_entry).
+            mk_entry(1, "C123S_orphan", 0.65, Some(-0.20), true, true),
+            // Non-disulfide 3D destabilizing variant with positive composite_score.
+            mk_entry(2, "L40P_3d_destab", 0.60, Some(-1.25), false, false),
+            // Safe variants: Beneficial, WT, NearlyNeutral.
+            mk_entry(3, "M182T_safe_ben", 0.95, Some(0.30), false, false),
+            mk_entry(4, "WT", 0.00, Some(0.00), false, false),
+            mk_entry(5, "A184V_safe_neut", -0.35, Some(-0.15), false, false),
+            // Monotonicity check within Deleterious tier: mild Destabilizing3d (-1.10) must
+            // outrank severe EvolutionarilyIntolerant active-site knockout (-8.50).
+            mk_entry(6, "S70A_evo_severe", -8.50, Some(-0.20), false, false),
+            mk_entry(7, "V90A_mild_3d", -1.10, Some(-1.05), false, false),
+        ];
+
+        // Verify composite_score values remain untouched and classifications enforce guardrails.
+        assert_eq!(entries[0].composite_score, Some(0.82));
+        assert_eq!(
+            entries[0].effect_class,
+            Some(MutationalEffectClass::Destabilizing3d)
+        );
+        assert_eq!(entries[1].composite_score, Some(0.65));
+        assert_eq!(
+            entries[1].effect_class,
+            Some(MutationalEffectClass::Destabilizing3d)
+        );
+        assert_eq!(
+            entries[2].effect_class,
+            Some(MutationalEffectClass::Destabilizing3d)
+        );
+        assert_eq!(
+            entries[6].effect_class,
+            Some(MutationalEffectClass::EvolutionarilyIntolerant)
+        );
+        assert_eq!(
+            entries[7].effect_class,
+            Some(MutationalEffectClass::Destabilizing3d)
+        );
+
+        sort_and_rank_batch_entries(&mut entries);
+        let ordered_labels: Vec<&str> =
+            entries.iter().map(|e| e.construct_label.as_str()).collect();
+        assert_eq!(
+            ordered_labels,
+            vec![
+                "M182T_safe_ben",
+                "WT",
+                "A184V_safe_neut",
+                "C75A",
+                "C123S_orphan",
+                "L40P_3d_destab",
+                "V90A_mild_3d",
+                "S70A_evo_severe",
+            ],
+            "All safe variants must outrank C75A/disulfide/3D-destabilizing variants while preserving strict composite_score DESC monotonicity within each tier"
+        );
+        for (i, e) in entries.iter().enumerate() {
+            assert_eq!(usize::from(e.rank), i + 1);
+        }
     }
 }

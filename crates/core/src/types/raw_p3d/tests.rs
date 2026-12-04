@@ -884,6 +884,18 @@ fn test_biolip2_463_artifact_table_invariants() {
         assert!(code.is_crystallographic_solvent_or_buffer());
         assert_eq!(code.classify_cofactor(), None);
     }
+    // Crystallographic buffer/cryoprotectant sugars (`FRU`, `TRE`) stay orthogonal to the 463-code
+    // BioLiP2 artifact table while being excluded from `ENDOGENOUS_SUBSTRATE_CCD_CODES` so they
+    // classify as non-cofactor small molecules rather than physiological organic holo substrates.
+    for buffer_sugar in ["FRU", "TRE"] {
+        let code = CofactorCode::from_ascii_trimmed(buffer_sugar).expect("valid code");
+        assert!(ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(&code).is_err());
+        assert!(!code.is_crystallographic_solvent_or_buffer());
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
+        );
+    }
 }
 
 #[test]

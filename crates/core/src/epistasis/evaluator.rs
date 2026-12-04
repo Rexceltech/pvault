@@ -2878,7 +2878,34 @@ mod wave_d2_glocal_tests {
                 matches!(lbl, "C10A" | "C10A_C30A" | "delC10"),
                 "breaks_3d_disulfide on {lbl}"
             );
+            if b.breaks_3d_disulfide {
+                assert_eq!(
+                    b.effect_class,
+                    Some(MutationalEffectClass::Destabilizing3d),
+                    "disulfide-breaking variant {lbl} must classify as Destabilizing3d"
+                );
+            }
         }
+        assert_eq!(
+            flagged_res.entries[0].construct_label, "WT",
+            "WT (NonDeleterious) must rank #1 ahead of deleterious and disulfide-breaking variants"
+        );
+        let y5a_rank = flagged_res
+            .entries
+            .iter()
+            .find(|e| e.construct_label == "Y5A")
+            .expect("Y5A")
+            .rank;
+        let c10a_rank = flagged_res
+            .entries
+            .iter()
+            .find(|e| e.construct_label == "C10A")
+            .expect("C10A")
+            .rank;
+        assert!(
+            y5a_rank < c10a_rank,
+            "On equal composite_score tie, non-disulfide Y5A (rank {y5a_rank}) must outrank disulfide-breaking C10A (rank {c10a_rank})"
+        );
         let single_only = table
             .evaluate_construct_batch_with_options(
                 &batch[..2],

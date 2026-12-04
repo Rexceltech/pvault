@@ -24,29 +24,30 @@ use pvault_query::service::colabfold::{
     hit_raw_accession_source, normalize_colabfold_template_id, split_colabfold_template_and_chain,
 };
 use pvault_query::service::structure3d::{
-    AssemblyPartnerSpeciesClass, MonomerAssemblyPreference, PreSpeciesAuthorityTier,
-    TemplateRankKey, TemplateRankingPolicy,
+    MonomerAssemblyPreference, MonomerAuthorityTier, TemplatePostIdentityTieKey, TemplateRankKey,
+    TemplateRankingPolicy,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
 use pvault_storage::taxonomy::TaxPvtaxView;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord)]
 struct MonomerNoveltyRank {
-    is_exact_solved: bool,
-    is_solved: bool,
-    pre_species_tier: PreSpeciesAuthorityTier,
-    partner_species_class: AssemblyPartnerSpeciesClass,
+    is_exact_solved: core::cmp::Reverse<bool>,
+    is_solved: core::cmp::Reverse<bool>,
+    authority: MonomerAuthorityTier,
+    tie: TemplatePostIdentityTieKey,
     orig_idx: usize,
 }
 
 /// Ranks eligible experimental monomer hits in strict lockstep with Phase-A [`TemplateRankKey`]
 /// and Phase-B `MonomerNoveltyHitRankKey`, ordering by `(is_exact_solved, is_solved,
-/// pre_species_tier, partner_species_class, orig_idx)` so
+/// MonomerAuthorityTier, TemplatePostIdentityTieKey, orig_idx)` so
 /// [`MonomerAssemblyPreference::PreferSameSpeciesOrMonomer`] places clean monomeric, homomeric,
-/// or same-species crystals ahead of cross-species heterologous complexes strictly within the
-/// identical 6-tier [`PreSpeciesAuthorityTier`] equivalence class (`INV-PR1-TEMPLATE-AUTHORITY-1`,
+/// or same-species crystals ahead of cross-species heterologous complexes within equal
+/// `PreSpeciesAuthorityTier`, and exact `100%`-WT crystals strictly ahead of `95..99%` point
+/// mutants ahead of sub-tier resolution or input order (`INV-PR1-TEMPLATE-AUTHORITY-1`,
 /// `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
 pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
     hits: &[P3dStructuralSearchHitDto],
@@ -92,21 +93,14 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
             (None, _) => base_rk,
         };
         ranked.push(MonomerNoveltyRank {
-            is_exact_solved,
-            is_solved,
-            pre_species_tier: rk.pre_species_authority_tier(),
-            partner_species_class: rk.assembly_partner_species_class,
+            is_exact_solved: core::cmp::Reverse(is_exact_solved),
+            is_solved: core::cmp::Reverse(is_solved),
+            authority: rk.monomer_authority_tier(),
+            tie: rk.post_identity_tie_key(),
             orig_idx,
         });
     }
-    ranked.sort_by(|a, b| {
-        b.is_exact_solved
-            .cmp(&a.is_exact_solved)
-            .then_with(|| b.is_solved.cmp(&a.is_solved))
-            .then_with(|| a.pre_species_tier.cmp(&b.pre_species_tier))
-            .then_with(|| a.partner_species_class.cmp(&b.partner_species_class))
-            .then_with(|| a.orig_idx.cmp(&b.orig_idx))
-    });
+    ranked.sort_unstable();
     ranked.into_iter().map(|r| r.orig_idx).collect()
 }
 

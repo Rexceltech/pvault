@@ -588,13 +588,15 @@ fn template_rank_key_coarse_tiers_and_nmr_priority() {
     let k_x18 = rank_test_hit(TestHitSpec {
         cid: 1,
         src: "pdb100",
-        pct_id: 99,
+        pct_id: 100,
         cov: 90,
         res: Some(1.80),
         b_fac: Some(20.0),
         plddt: None,
         tm: 0.90,
     });
+    let mut k_x18_mut99 = k_x18;
+    k_x18_mut99.neg_pct_id_1d = core::cmp::Reverse(99);
     let k_x24 = rank_test_hit(TestHitSpec {
         cid: 2,
         src: "pdb100",
@@ -653,7 +655,13 @@ fn template_rank_key_coarse_tiers_and_nmr_priority() {
         StructuralAccuracyTier::OtherExperimental
     );
     assert_eq!(k_afdb.accuracy_tier, StructuralAccuracyTier::Predicted);
-    assert!(k_x18 < k_x24 && k_x24 < k_x30 && k_x30 < k_nmr && k_nmr < k_afdb);
+    assert!(
+        k_x18 < k_x24
+            && k_x24 < k_x18_mut99
+            && k_x18_mut99 < k_x30
+            && k_x30 < k_nmr
+            && k_nmr < k_afdb
+    );
 }
 
 #[test]
@@ -840,61 +848,65 @@ fn resolve_sequence_ensemble_3d_prefers_high_res_mutant_and_nmr_proinsulin_over_
     assert_eq!(ens2.primary_accession.as_deref(), Some("AF-P90003-F1"));
 }
 
-#[test]
-fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_metal_ties() {
+fn make_holo_rank_test_ctx(
+    cid: u32,
+    res_a: f32,
+    cofactors: &[&[u8]],
+) -> crate::service::discovery::PrecomputedCluster3d {
     use pvault_core::types::{CofactorCode, P3dChainId};
     use pvault_storage::p3d::{
         EnsembleResolutionSource, ResolvedSequenceEnsemble3D, StoredEnsemble3D,
     };
 
-    let make_ctx = |cid: u32, res_a: f32, cofactors: &[&[u8]]| {
-        let resolved = ResolvedSequenceEnsemble3D {
-            source: EnsembleResolutionSource::LinkedStructureVault {
-                chain_id: P3dChainId::new(cid).unwrap(),
+    let resolved = ResolvedSequenceEnsemble3D {
+        source: EnsembleResolutionSource::LinkedStructureVault {
+            chain_id: P3dChainId::new(cid).unwrap(),
+        },
+        structure_source: Some(StructureSource::WwPdb),
+        license: None,
+        chain_residues: Vec::new(),
+        ensemble: StoredEnsemble3D {
+            state0: pvault_3d::nerf::AnchoredTorsionFrame {
+                anchors: Vec::new(),
+                anchor_residues: Vec::new(),
+                gap_runs: Vec::new(),
+                torsions: Vec::new(),
+                chi_offsets: Vec::new(),
+                chi_slab: Vec::new(),
+                bond_residuals: Vec::new(),
+                quality_q: Vec::new(),
             },
-            structure_source: Some(StructureSource::WwPdb),
-            license: None,
-            chain_residues: Vec::new(),
-            ensemble: StoredEnsemble3D {
-                state0: pvault_3d::nerf::AnchoredTorsionFrame {
-                    anchors: Vec::new(),
-                    anchor_residues: Vec::new(),
-                    gap_runs: Vec::new(),
-                    torsions: Vec::new(),
-                    chi_offsets: Vec::new(),
-                    chi_slab: Vec::new(),
-                    bond_residuals: Vec::new(),
-                    quality_q: Vec::new(),
-                },
-                variant_deltas: Vec::new(),
-            },
-            states_3di: None,
-            span: None,
-            full_chain_len: Some(120),
-            termini: pvault_core::types::SequenceTermini::NONE,
-            ref_segments: Vec::new(),
-            seqres_n_lead: 0,
-            seqres_c_tail: 0,
-            mean_plddt: None,
-            mean_b_factor: Some(20.0),
-            resolution_angstroms: Some(res_a),
-            primary_accession: Some(format!("1TST_{cid}")),
-            secondary_accession: None,
-            bound_cofactors: cofactors
-                .iter()
-                .map(|b| CofactorCode::from_ascii_const(b))
-                .collect(),
-            cofactor_contact_positions: Vec::new(),
-        };
-        crate::service::discovery::PrecomputedCluster3d::new(Vec::new(), resolved, Vec::new())
+            variant_deltas: Vec::new(),
+        },
+        states_3di: None,
+        span: None,
+        full_chain_len: Some(120),
+        termini: pvault_core::types::SequenceTermini::NONE,
+        ref_segments: Vec::new(),
+        seqres_n_lead: 0,
+        seqres_c_tail: 0,
+        mean_plddt: None,
+        mean_b_factor: Some(20.0),
+        resolution_angstroms: Some(res_a),
+        primary_accession: Some(format!("1TST_{cid}")),
+        secondary_accession: None,
+        bound_cofactors: cofactors
+            .iter()
+            .map(|b| CofactorCode::from_ascii_const(b))
+            .collect(),
+        cofactor_contact_positions: Vec::new(),
     };
+    crate::service::discovery::PrecomputedCluster3d::new(Vec::new(), resolved, Vec::new())
+}
 
-    let apo_18 = make_ctx(1, 1.8, &[]);
-    let akg_20 = make_ctx(2, 2.0, &[b"AKG".as_slice()]);
-    let adp_mg_21 = make_ctx(3, 2.1, &[b"ADP".as_slice(), b"MG".as_slice()]);
-    let bare_mg_20 = make_ctx(4, 2.0, &[b"MG".as_slice()]);
-    let bare_mg_18 = make_ctx(5, 1.8, &[b"MG".as_slice()]);
-    let inhibitor_20 = make_ctx(6, 2.0, &[b"OAS".as_slice()]);
+#[test]
+fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_metal_ties() {
+    let apo_18 = make_holo_rank_test_ctx(1, 1.8, &[]);
+    let akg_20 = make_holo_rank_test_ctx(2, 2.0, &[b"AKG".as_slice()]);
+    let adp_mg_21 = make_holo_rank_test_ctx(3, 2.1, &[b"ADP".as_slice(), b"MG".as_slice()]);
+    let bare_mg_20 = make_holo_rank_test_ctx(4, 2.0, &[b"MG".as_slice()]);
+    let bare_mg_18 = make_holo_rank_test_ctx(5, 1.8, &[b"MG".as_slice()]);
+    let inhibitor_20 = make_holo_rank_test_ctx(6, 2.0, &[b"OAS".as_slice()]);
 
     let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 95, 100);
     let k_akg_20 = super::TemplateRankKey::from_precomputed_3d(&akg_20, 100, 95, 100);
@@ -922,6 +934,73 @@ fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_meta
     assert!(
         k_apo_18 < k_inhib_20,
         "Inhibitor-only OAS crystal (2.0 A) must NOT outrank apo (1.8 A)"
+    );
+}
+
+#[test]
+fn issue_1_3_template_rank_key_wt_beats_fru_tre_mutant_and_preserves_holo() {
+    let apo_18 = make_holo_rank_test_ctx(1, 1.8, &[]);
+    let akg_20 = make_holo_rank_test_ctx(2, 2.0, &[b"AKG".as_slice()]);
+    let adp_mg_21 = make_holo_rank_test_ctx(3, 2.1, &[b"ADP".as_slice(), b"MG".as_slice()]);
+    let mutant_4ywp_145 = make_holo_rank_test_ctx(
+        7,
+        1.45,
+        &[b"FRU".as_slice(), b"GLC".as_slice(), b"ZN".as_slice()],
+    );
+    let mutant_4ywp_110 = make_holo_rank_test_ctx(
+        8,
+        1.10,
+        &[b"FRU".as_slice(), b"GLC".as_slice(), b"ZN".as_slice()],
+    );
+    let mutant_tre_110 = make_holo_rank_test_ctx(9, 1.10, &[b"TRE".as_slice(), b"ZN".as_slice()]);
+    let wt_2fou_099 = make_holo_rank_test_ctx(
+        10,
+        0.99,
+        &[b"B22".as_slice(), b"CU".as_slice(), b"ZN".as_slice()],
+    );
+    let wt_2fou_180 = make_holo_rank_test_ctx(
+        11,
+        1.80,
+        &[b"B22".as_slice(), b"CU".as_slice(), b"ZN".as_slice()],
+    );
+    let holo_hem_20 = make_holo_rank_test_ctx(12, 2.00, &[b"HEM".as_slice()]);
+
+    let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 95, 100);
+    let k_4ywp_145 = super::TemplateRankKey::from_precomputed_3d(&mutant_4ywp_145, 97, 98, 98);
+    let k_4ywp_110 = super::TemplateRankKey::from_precomputed_3d(&mutant_4ywp_110, 97, 98, 98);
+    let k_tre_110 = super::TemplateRankKey::from_precomputed_3d(&mutant_tre_110, 97, 98, 98);
+    let k_2fou_099 = super::TemplateRankKey::from_precomputed_3d(&wt_2fou_099, 100, 100, 100);
+    let k_2fou_180 = super::TemplateRankKey::from_precomputed_3d(&wt_2fou_180, 100, 100, 100);
+    let k_akg_mut_97 = super::TemplateRankKey::from_precomputed_3d(&akg_20, 97, 98, 98);
+    let k_adp_mg_mut_97 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 97, 98, 98);
+    let k_hem_mut_97 = super::TemplateRankKey::from_precomputed_3d(&holo_hem_20, 97, 98, 98);
+
+    assert!(k_4ywp_145.not_physiological_organic_holo);
+    assert!(k_tre_110.not_physiological_organic_holo);
+    assert!(k_2fou_099.not_physiological_organic_holo);
+    assert!(
+        k_2fou_099 < k_4ywp_145,
+        "100%-WT 2FOU_A (0.99 A, B22+CU+ZN) must beat 97%-mutant 4YWP_A (1.45 A, FRU+GLC+ZN)"
+    );
+    assert!(
+        k_2fou_180 < k_4ywp_110,
+        "100%-WT 2FOU_A (1.80 A, B22+CU+ZN) must beat higher-res 97%-mutant 4YWP_A (1.10 A, FRU+GLC+ZN)"
+    );
+    assert!(
+        k_2fou_180 < k_tre_110,
+        "100%-WT 2FOU_A (1.80 A) must beat higher-res 97%-mutant carrying cryoprotectant TRE (1.10 A)"
+    );
+    assert!(
+        k_akg_mut_97 < k_apo_18,
+        "Genuine physiological organic holo AKG (97% catalytic-dead mutant, 2.0 A) must still beat apo WT (1.8 A)"
+    );
+    assert!(
+        k_adp_mg_mut_97 < k_apo_18,
+        "Genuine nucleotide-chelated ADP+MG holo (97% mutant, 2.1 A) must still beat apo WT (1.8 A)"
+    );
+    assert!(
+        k_hem_mut_97 < k_apo_18,
+        "Genuine prosthetic HEM holo (97% mutant, 2.0 A) must still beat apo WT (1.8 A)"
     );
 }
 

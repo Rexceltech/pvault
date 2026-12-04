@@ -1083,3 +1083,98 @@ fn canary_rw8_syn1_syn2_syn3_syn6_ingress_batch06_and_parent_warnings() {
     }));
     assert!(check_report_coherence(&rep_tag_dms).is_empty());
 }
+
+#[test]
+fn issue_1_3_wt_2fou_beats_fru_mutant_4ywp_and_preserves_true_physiological_holo() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sto = build_deep_stockholm_cluster("CAH2_FAM", "P00918", CAH2_WT_259, &[]);
+    // 7-point mutant (~97.3% ID) with slightly trimmed C-terminus (~98% cov), mirroring `4YWP_A`.
+    let cah2_7mut_full = mutate_ascii(
+        CAH2_WT_259,
+        &[
+            (10, b'A'),
+            (30, b'E'),
+            (55, b'K'),
+            (80, b'Q'),
+            (120, b'R'),
+            (165, b'D'),
+            (210, b'T'),
+        ],
+    );
+    let cah2_4ywp_seq = &cah2_7mut_full[..CAH2_WT_259.len() - 5];
+    let ccd = |s: &str| CofactorCode::from_ascii_trimmed(s).expect("valid ccd");
+    let make_cof_chain = |acc: &str, seq: &str, res_a: f32, cofs: &[&str]| {
+        TestP3dChainSpec::new(acc, seq)
+            .secondary("P00918")
+            .description(&format!("Experimental {acc}"))
+            .resolution(res_a)
+            .geometry(TestBackboneGeometry::CylindricalGlobular)
+            .cofactors(cofs.iter().map(|c| ccd(c)).collect(), vec![60, 90, 94, 118])
+            .build()
+    };
+
+    // Case A: Exact live bug setup (`4YWP_A` registered first at 1.45 A with FRU/GLC/ZN vs
+    // `2FOU_A` at 0.99 A with B22/CU/ZN) AND Case B: harder sub-tier resolution inversion
+    // (`4YWP_A` at 1.10 A vs `2FOU_A` at 1.80 A).
+    for (label, res_4ywp, res_2fou) in [
+        ("live_099_vs_145", 1.45f32, 0.99f32),
+        ("harder_180_vs_110", 1.10, 1.80),
+    ] {
+        let dir = tmp.path().join(label);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let svc = build_service(
+            &dir,
+            &sto,
+            vec![
+                make_cof_chain("4YWP_A", cah2_4ywp_seq, res_4ywp, &["FRU", "GLC", "ZN"]),
+                make_cof_chain("2FOU_A", CAH2_WT_259, res_2fou, &["B22", "CU", "ZN"]),
+            ],
+        );
+        let wt_fasta = format!(">CAH2_WT\n{CAH2_WT_259}\n");
+        let rep = svc
+            .audit_construct(&ConstructAuditQuery::new(&wt_fasta))
+            .expect("wt audit");
+        assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+        assert_promoted_clean_template(&rep, "2FOU_A", label);
+        assert_eq!(
+            rep.shared_pdb_assemblies.first().map(|a| a.pdb_id.as_str()),
+            Some("2FOU"),
+            "{label}: Stage-5 shared_pdb_assemblies[0] must be 100%-WT 2FOU, not FRU mutant 4YWP"
+        );
+        assert!(check_report_coherence(&rep).is_empty());
+    }
+
+    // Case C: Genuine physiological organic holo crystal (`AKG` at 2.0 A, 97% catalytic-dead
+    // mutant) MUST still beat an apo WT crystal (`1.8 A`) so legitimate holo preference holds.
+    let holo_dir = tmp.path().join("genuine_holo");
+    std::fs::create_dir_all(&holo_dir).expect("mkdir");
+    let svc_holo = build_service(
+        &holo_dir,
+        &sto,
+        vec![
+            make_cof_chain("2APO_A", CAH2_WT_259, 1.80, &[]),
+            make_cof_chain("5AKG_A", cah2_4ywp_seq, 2.00, &["AKG", "ZN"]),
+        ],
+    );
+    let rep_holo = svc_holo
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">CAH2_WT\n{CAH2_WT_259}\n"
+        )))
+        .expect("holo audit");
+    assert_eq!(
+        rep_holo.chains[0]
+            .surface_audit
+            .as_ref()
+            .and_then(|s| s.template_accession.as_deref()),
+        Some("5AKG_A"),
+        "genuine physiological AKG holo must win primary template over apo WT 2APO_A"
+    );
+    assert_eq!(
+        rep_holo
+            .shared_pdb_assemblies
+            .first()
+            .map(|a| a.pdb_id.as_str()),
+        Some("5AKG")
+    );
+    assert!(check_report_coherence(&rep_holo).is_empty());
+}

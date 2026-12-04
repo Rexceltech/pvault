@@ -26,8 +26,8 @@ use pvault_query::service::colabfold::{
     split_colabfold_template_and_chain,
 };
 use pvault_query::service::structure3d::{
-    AssemblyPartnerSpeciesClass, MonomerAssemblyPreference, PreSpeciesAuthorityTier,
-    TemplateRankKey, TemplateRankingPolicy,
+    MonomerAssemblyPreference, MonomerAuthorityTier, TemplatePostIdentityTieKey, TemplateRankKey,
+    TemplateRankingPolicy,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
@@ -498,11 +498,8 @@ fn augment_class_pdb_maps_with_p1d_fallback(
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct MonomerNoveltyHitRankKey {
     solved_tier: core::cmp::Reverse<bool>,
-    pre_species_tier: PreSpeciesAuthorityTier,
-    partner_species_class: AssemblyPartnerSpeciesClass,
-    pct_id_1d: core::cmp::Reverse<u8>,
-    min_bidir_cov: core::cmp::Reverse<u8>,
-    cov_query: core::cmp::Reverse<u8>,
+    authority: MonomerAuthorityTier,
+    tie: TemplatePostIdentityTieKey,
     tm_milli: core::cmp::Reverse<i32>,
     chain_id: u32,
 }
@@ -513,7 +510,6 @@ fn monomer_novelty_hit_rank_key(
     tax_opt: Option<&TaxPvtaxView>,
 ) -> MonomerNoveltyHitRankKey {
     let solved_tier = hit.pct_id_1d >= 85 && hit.cov_query >= 80;
-    let min_bidir_cov = hit.cov_query.min(hit.cov_target);
     let cid_opt = P3dChainId::new(hit.chain_id);
     let view = p3d.index_view();
     let policy = TemplateRankingPolicy {
@@ -529,11 +525,8 @@ fn monomer_novelty_hit_rank_key(
     };
     MonomerNoveltyHitRankKey {
         solved_tier: core::cmp::Reverse(solved_tier),
-        pre_species_tier: rk.pre_species_authority_tier(),
-        partner_species_class: rk.assembly_partner_species_class,
-        pct_id_1d: core::cmp::Reverse(hit.pct_id_1d),
-        min_bidir_cov: core::cmp::Reverse(min_bidir_cov),
-        cov_query: core::cmp::Reverse(hit.cov_query),
+        authority: rk.monomer_authority_tier(),
+        tie: rk.post_identity_tie_key(),
         tm_milli: core::cmp::Reverse(tm_milli_i32(hit.tm_score)),
         chain_id: hit.chain_id,
     }

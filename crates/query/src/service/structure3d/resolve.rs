@@ -533,6 +533,36 @@ pub struct PreSpeciesAuthorityTier {
     pub not_physiological_organic_holo: bool,
 }
 
+/// Canonical monomer template authority tuple shared identically across Phase A
+/// ([`TemplateRankKey`]), Phase B (`MonomerNoveltyHitRankKey`), Stage 5 (`MonomerNoveltyRank`),
+/// and Phase C (`monomer_cross_species_blocks_shared_promotion`).
+///
+/// Places exact 1D sequence identity (`neg_pct_id_1d`) immediately after
+/// `(PreSpeciesAuthorityTier, AssemblyPartnerSpeciesClass)` and strictly ahead of sub-tier
+/// resolution (`resolution_hundredths_key`) and bare metal/bio-holo ties (`not_any_bio_holo`),
+/// ensuring `100%`-WT crystals strictly beat `95..99%` point mutants while preserving genuine
+/// physiological organic holo crystals (`not_physiological_organic_holo == false`) and
+/// `INV-3D-MONOMER-EXOGENOUS-GUARD-1` clean-monomer precedence.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MonomerAuthorityTier {
+    pub pre_species: PreSpeciesAuthorityTier,
+    pub partner_species_class: AssemblyPartnerSpeciesClass,
+    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
+}
+
+/// Shared post-identity coverage, resolution, and biological-holo tie-breaker tuple shared across
+/// Phase B (`MonomerNoveltyHitRankKey`) and Stage 5 (`MonomerNoveltyRank`), placing bidirectional
+/// completeness (`neg_min_bidir_cov_pct`, `neg_cov_pct`) ahead of sub-tier resolution so exact
+/// untagged WT crystals (`100%` target coverage) outrank tagged crystals (`92%` target coverage)
+/// while breaking equal-coverage ties by `(resolution_hundredths_key, not_any_bio_holo)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TemplatePostIdentityTieKey {
+    pub neg_min_bidir_cov_pct: core::cmp::Reverse<u8>,
+    pub neg_cov_pct: core::cmp::Reverse<u8>,
+    pub resolution_hundredths_key: u16,
+    pub not_any_bio_holo: bool,
+}
+
 /// Deterministic, dimensionally homogeneous lexicographic priority key for 3D structural template
 /// selection across `.p3d` join resolution, construct audits, and Stage-5 structural fallback
 /// (`INV-3D-TEMPLATE-TIER-RANK-1`, `P0-3a`, `P1-4`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
@@ -540,8 +570,10 @@ pub struct PreSpeciesAuthorityTier {
 /// Lower keys compare better. `is_predicted` precedes `target_completeness_tier` and
 /// `bidirectional_complete_tier` so experimental structures (including multi-domain PDBs matching
 /// isolated single-domain constructs or 78% NMR `2KQP`) strictly outrank predicted AFDB models,
-/// while standalone experimental templates (`3FI5_A`) beat crystallization fusions (`4WTV_A`) and
-/// full-length experimental templates (`1XQ8_A`) beat partial-coverage fibrils (`9IC7_n`).
+/// while standalone experimental templates (`3FI5_A`) beat crystallization fusions (`4WTV_A`),
+/// full-length experimental templates (`1XQ8_A`) beat partial-coverage fibrils (`9IC7_n`), and
+/// within equal `(PreSpeciesAuthorityTier, AssemblyPartnerSpeciesClass)`, exact `100%`-WT crystals
+/// strictly beat `95..99%` point mutants ahead of sub-tier resolution or bare metal ties.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TemplateRankKey {
     pub identity_tier: TemplateIdentityTier,
@@ -562,20 +594,21 @@ pub struct TemplateRankKey {
     /// Biological Assembly 1 contains a cross-species exogenous partner chain
     /// (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
     pub assembly_partner_species_class: AssemblyPartnerSpeciesClass,
+    /// Higher exact 1D identity preferred strictly ahead of sub-tier resolution and bare metal
+    /// ties so `100%`-WT crystals beat `95..99%` mutants within equal authority and species tiers.
+    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
     /// Quantized Å resolution (`1..=250` in `HighResExperimental`; `> 250` or `u16::MAX` for
     /// NMR/unannotated in `OtherExperimental`; `u16::MAX` in `Predicted`).
     pub resolution_hundredths_key: u16,
     /// `false` (`0`) for experimental chains carrying any non-inhibitor biological cofactor,
-    /// breaking exact `(accuracy_tier, resolution_hundredths_key)` ties ahead of apo chains.
+    /// breaking exact `(neg_pct_id_1d, resolution_hundredths_key)` ties ahead of apo chains.
     pub not_any_bio_holo: bool,
     /// Dataset priority (`WwPdb (0) < AfdbSwissProt (1) < ...`).
     pub source_rank: u8,
-    /// Higher bidirectional `min(eff_cov, cov_target)` preferred within equal tier & resolution.
+    /// Higher bidirectional `min(eff_cov, cov_target)` preferred within equal tier, identity & resolution.
     pub neg_min_bidir_cov_pct: core::cmp::Reverse<u8>,
-    /// Higher effective coverage preferred within equal tier & resolution.
+    /// Higher effective coverage preferred within equal tier, identity & resolution.
     pub neg_cov_pct: core::cmp::Reverse<u8>,
-    /// Higher exact 1D identity preferred within equal tier, resolution & coverage.
-    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
     /// Modality-pure quality tie-breaker: positive `mean_b_factor_half` (`1..=255`) or `u16::MAX`
     /// for experimental chains; `100 - mean_plddt` (`0..=100`) or `u16::MAX` for predicted chains.
     pub secondary_quality_key: u16,
@@ -599,6 +632,30 @@ impl TemplateRankKey {
             bidirectional_complete_tier: self.bidirectional_complete_tier,
             accuracy_tier: self.accuracy_tier,
             not_physiological_organic_holo: self.not_physiological_organic_holo,
+        }
+    }
+
+    /// Extracts the canonical monomer template authority tuple shared across Phase A, Phase B,
+    /// Stage 5, and Phase C (`PreSpeciesAuthorityTier` -> `AssemblyPartnerSpeciesClass` -> `neg_pct_id_1d`).
+    #[inline]
+    #[must_use]
+    pub const fn monomer_authority_tier(self) -> MonomerAuthorityTier {
+        MonomerAuthorityTier {
+            pre_species: self.pre_species_authority_tier(),
+            partner_species_class: self.assembly_partner_species_class,
+            neg_pct_id_1d: self.neg_pct_id_1d,
+        }
+    }
+
+    /// Extracts the canonical post-identity resolution, bio-holo, and coverage tie-breaker tuple.
+    #[inline]
+    #[must_use]
+    pub const fn post_identity_tie_key(self) -> TemplatePostIdentityTieKey {
+        TemplatePostIdentityTieKey {
+            resolution_hundredths_key: self.resolution_hundredths_key,
+            not_any_bio_holo: self.not_any_bio_holo,
+            neg_min_bidir_cov_pct: self.neg_min_bidir_cov_pct,
+            neg_cov_pct: self.neg_cov_pct,
         }
     }
 
@@ -652,12 +709,12 @@ impl TemplateRankKey {
             accuracy_tier,
             not_physiological_organic_holo,
             assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
+            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
             resolution_hundredths_key,
             not_any_bio_holo,
             source_rank: src.priority_rank(),
             neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
             neg_cov_pct: core::cmp::Reverse(clamped_cov),
-            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
             secondary_quality_key,
             neg_tm_milli: u16::MAX,
             chain_id: cid.get(),
@@ -761,12 +818,12 @@ impl TemplateRankKey {
             accuracy_tier,
             not_physiological_organic_holo: true,
             assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
+            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
             resolution_hundredths_key,
             not_any_bio_holo: true,
             source_rank,
             neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
             neg_cov_pct: core::cmp::Reverse(clamped_cov),
-            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
             secondary_quality_key,
             neg_tm_milli,
             chain_id: hit.chain_id,
@@ -822,12 +879,12 @@ impl TemplateRankKey {
             accuracy_tier,
             not_physiological_organic_holo,
             assembly_partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
+            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
             resolution_hundredths_key,
             not_any_bio_holo,
             source_rank: src.priority_rank(),
             neg_min_bidir_cov_pct: core::cmp::Reverse(min_bidir),
             neg_cov_pct: core::cmp::Reverse(clamped_cov),
-            neg_pct_id_1d: core::cmp::Reverse(clamped_id),
             secondary_quality_key,
             neg_tm_milli: u16::MAX,
             chain_id,

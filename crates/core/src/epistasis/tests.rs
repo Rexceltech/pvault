@@ -3960,9 +3960,21 @@ fn audit_ki14_4state_mutational_effect_class_matrix() {
         MutationalEffectClass::from_delta_e_and_mpnn(-1.5, None, true),
         MutationalEffectClass::Destabilizing3d
     );
-    // 5. Boundary & NaN fail-closed checks.
+    // 5. Boundary, unconditional 3D MPNN destabilization, disulfide guardrail & NaN fail-closed checks.
     assert_eq!(
         MutationalEffectClass::from_delta_e_and_mpnn(-1.0, Some(-3.0), false),
+        MutationalEffectClass::Destabilizing3d
+    );
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(0.8, Some(-1.075), false),
+        MutationalEffectClass::Destabilizing3d
+    );
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(-1.0, Some(-1.0), false),
+        MutationalEffectClass::NearlyNeutral
+    );
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(-1.0, Some(f32::NEG_INFINITY), false),
         MutationalEffectClass::NearlyNeutral
     );
     assert_eq!(
@@ -3978,8 +3990,28 @@ fn audit_ki14_4state_mutational_effect_class_matrix() {
         MutationalEffectClass::NearlyNeutral
     );
     assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(f32::INFINITY, Some(-5.0), false),
+        MutationalEffectClass::NearlyNeutral
+    );
+    assert_eq!(
         MutationalEffectClass::from_delta_e_and_mpnn(-2.5, Some(f32::NAN), false),
         MutationalEffectClass::EvolutionarilyIntolerant
+    );
+    assert_eq!(
+        MutationalEffectClass::from_delta_e_and_mpnn(-2.5, Some(f32::NEG_INFINITY), false),
+        MutationalEffectClass::EvolutionarilyIntolerant
+    );
+    assert_eq!(
+        MutationalEffectClass::Beneficial.with_3d_disulfide_break(true),
+        MutationalEffectClass::Destabilizing3d
+    );
+    assert_eq!(
+        MutationalEffectClass::NearlyNeutral.with_3d_disulfide_break(true),
+        MutationalEffectClass::Destabilizing3d
+    );
+    assert_eq!(
+        MutationalEffectClass::Beneficial.with_3d_disulfide_break(false),
+        MutationalEffectClass::Beneficial
     );
     // 6. Ordering (.min() preserves worst deleterious class), wire strings, and is_deleterious().
     assert!(
@@ -7801,4 +7833,117 @@ fn nit1_batch_and_dms_idr_and_low_plddt_epistatic_zero_and_fused_top_defect_pari
         .expect("dms low");
     assert_eq!(dms_low.epistatic_penalty, Some(0.0));
     assert!((dms_low.composite_score - low_comp).abs() < 1e-4);
+}
+
+fn batch_entry_by_label<'a>(
+    res: &'a crate::epistasis::BatchEvalResult,
+    lbl: &str,
+) -> &'a ConstructBatchRankEntry {
+    res.entries
+        .iter()
+        .find(|e| e.construct_label == lbl)
+        .expect(lbl)
+}
+
+#[test]
+fn issue_2_1_evaluate_construct_batch_tem1_c75a_disulfide_and_mpnn_guardrail() {
+    use crate::epistasis::site_context::{PerResidue3dSiteTrack, Site1dFlags};
+
+    let mut fx = build_a3_parity_fixture(12);
+    let (consensus4, consensus8) = (fx.centroid[4], fx.centroid[8]);
+    let mut parent = fx.centroid.clone();
+    parent[4] = if consensus4 == Residue::C {
+        Residue::W
+    } else {
+        Residue::C
+    };
+    parent[8] = if consensus8 == Residue::Q {
+        Residue::E
+    } else {
+        Residue::Q
+    };
+    fx.table.dms_delta_e[4][parent[4].as_usize()] = -2.0;
+    fx.table.dms_delta_e_epistatic[4][parent[4].as_usize()] = 0.0;
+    fx.table.dms_delta_e[8][parent[8].as_usize()] = -1.5;
+    fx.table.dms_delta_e_epistatic[8][parent[8].as_usize()] = 0.0;
+
+    let mut mpnn = fx.mpnn.clone();
+    mpnn[4][parent[4].as_usize()] = 0.0;
+    mpnn[4][consensus4.as_usize()] = -1.075;
+    mpnn[8][parent[8].as_usize()] = 0.0;
+    mpnn[8][consensus8.as_usize()] = 0.25;
+
+    let mut scale = fx.scale;
+    scale.alpha = 0.25;
+    let batch_ctx = BatchMpnnContext {
+        scale,
+        col_to_mpnn_atom: &fx.mapping,
+        ref_to_mpnn_atom: Some(&fx.mapping),
+        ddg_log_odds: &mpnn,
+        atom_reliability: Some(&fx.rel),
+        model_label: Some("ProteinMPNN"),
+        site_safety: EpistasisSiteSafetyContext::default(),
+    };
+    let mut site_track = PerResidue3dSiteTrack::empty(parent.len());
+    site_track.entries[4].flags.set(Site1dFlags::DISULFIDE);
+
+    let to_s = |v: &[Residue]| v.iter().map(|r| r.to_char()).collect::<String>();
+    let mut c75a_seq = parent.clone();
+    c75a_seq[4] = consensus4;
+    let mut safe_seq = parent.clone();
+    safe_seq[8] = consensus8;
+    let batch = vec![
+        format!("WT:{}", to_s(&parent)),
+        format!("C75A_like:{}", to_s(&c75a_seq)),
+        format!("SAFE_REV:{}", to_s(&safe_seq)),
+    ];
+
+    let run = |track: Option<&PerResidue3dSiteTrack>| {
+        fx.table
+            .evaluate_construct_batch_with_options(
+                &batch,
+                BatchEvalOptions {
+                    parent_policy: BatchParentPolicy::ForcedVariantParent(&parent),
+                    mpnn_context: Some(batch_ctx),
+                    site_track: track,
+                    ..BatchEvalOptions::default()
+                },
+            )
+            .expect("batch")
+    };
+    let (without_track, with_track) = (run(None), run(Some(&site_track)));
+
+    for lbl in ["WT", "C75A_like", "SAFE_REV"] {
+        assert_eq!(
+            batch_entry_by_label(&without_track, lbl)
+                .composite_score
+                .map(f32::to_bits),
+            batch_entry_by_label(&with_track, lbl)
+                .composite_score
+                .map(f32::to_bits),
+            "site_track disulfide flag must cause ZERO composite_score drift on {lbl}"
+        );
+    }
+
+    let c75a = batch_entry_by_label(&with_track, "C75A_like");
+    assert!(c75a.composite_score.is_some_and(|s| s > 0.5));
+    assert!(
+        c75a.mpnn_3d_delta_e
+            .is_some_and(|m| (m - (-1.075)).abs() < 1e-4)
+    );
+    assert!(c75a.breaks_3d_disulfide);
+    assert_eq!(
+        c75a.effect_class,
+        Some(MutationalEffectClass::Destabilizing3d)
+    );
+    assert_eq!(
+        batch_entry_by_label(&without_track, "C75A_like").effect_class,
+        Some(MutationalEffectClass::Destabilizing3d)
+    );
+    let ordered: Vec<&str> = with_track
+        .entries
+        .iter()
+        .map(|e| e.construct_label.as_str())
+        .collect();
+    assert_eq!(ordered, vec!["SAFE_REV", "WT", "C75A_like"]);
 }

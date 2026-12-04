@@ -81,12 +81,12 @@ const _: () = assert!(core::mem::size_of::<Option<MutationalEffectClass>>() == 1
 
 impl MutationalEffectClass {
     /// Classifies a deleterious variant as [`Self::Destabilizing3d`] when 3D `ProteinMPNN`
-    /// confirms thermodynamic fold destabilization (`mpnn_3d_delta_e < -1.0` or pure `Mpnn3dOnly`),
-    /// otherwise [`Self::EvolutionarilyIntolerant`] (`INV-KI14-4STATE-EFFECT-CLASS-2`).
+    /// confirms thermodynamic fold destabilization (finite `mpnn_3d_delta_e < -1.0` or pure
+    /// `Mpnn3dOnly`), otherwise [`Self::EvolutionarilyIntolerant`] (`INV-KI14-4STATE-EFFECT-CLASS-2`).
     #[inline]
     #[must_use]
     pub fn deleterious_for_mpnn(mpnn_3d_delta_e: Option<f32>, is_mpnn_3d_only: bool) -> Self {
-        if is_mpnn_3d_only || mpnn_3d_delta_e.is_some_and(|m| m < -1.0) {
+        if is_mpnn_3d_only || mpnn_3d_delta_e.is_some_and(|m| m.is_finite() && m < -1.0) {
             Self::Destabilizing3d
         } else {
             Self::EvolutionarilyIntolerant
@@ -94,8 +94,11 @@ impl MutationalEffectClass {
     }
 
     /// Classifies `delta_e` into the 4-state taxonomy using 3D `ProteinMPNN` confirmation context
-    /// (`INV-KI14-4STATE-EFFECT-CLASS-2`). Non-finite `delta_e` fails closed to [`Self::NearlyNeutral`];
-    /// non-finite `mpnn_3d_delta_e` fails closed to [`Self::EvolutionarilyIntolerant`].
+    /// (`INV-KI14-4STATE-EFFECT-CLASS-2`). Non-finite `delta_e` fails closed to
+    /// [`Self::NearlyNeutral`]; finite `mpnn_3d_delta_e < -1.0` unconditionally classifies as
+    /// [`Self::Destabilizing3d`] regardless of `delta_e` sign; non-finite `mpnn_3d_delta_e` fails
+    /// closed (does not trigger `Destabilizing3d` and falls back to [`Self::EvolutionarilyIntolerant`]
+    /// when `delta_e < -1.0` unless `is_mpnn_3d_only`).
     #[inline]
     #[must_use]
     pub fn from_delta_e_and_mpnn(
@@ -103,12 +106,30 @@ impl MutationalEffectClass {
         mpnn_3d_delta_e: Option<f32>,
         is_mpnn_3d_only: bool,
     ) -> Self {
+        if !delta_e.is_finite() {
+            return Self::NearlyNeutral;
+        }
+        if mpnn_3d_delta_e.is_some_and(|m| m.is_finite() && m < -1.0) {
+            return Self::Destabilizing3d;
+        }
         if delta_e < -1.0 {
             Self::deleterious_for_mpnn(mpnn_3d_delta_e, is_mpnn_3d_only)
         } else if delta_e > 0.5 {
             Self::Beneficial
         } else {
             Self::NearlyNeutral
+        }
+    }
+
+    /// Applies the 3D disulfide-break structural safety guardrail: any scored variant that
+    /// disrupts an intramolecular 3D disulfide bond is classified as [`Self::Destabilizing3d`].
+    #[inline]
+    #[must_use]
+    pub const fn with_3d_disulfide_break(self, breaks_3d_disulfide: bool) -> Self {
+        if breaks_3d_disulfide {
+            Self::Destabilizing3d
+        } else {
+            self
         }
     }
 
