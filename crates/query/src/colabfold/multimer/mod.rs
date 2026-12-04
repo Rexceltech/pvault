@@ -36,8 +36,13 @@ pub use tarball::{TarArchiveEntry, build_colabfold_tar_gz};
 /// Maximum number of disjoint operon-proximal paralog tuples extracted per species (`TaxId`).
 const MAX_OPERON_TUPLES_PER_SPECIES: usize = 8;
 
-/// Maximum number of candidate paralog tuples buffered per ambiguous multi-paralog species.
-const MAX_CANDIDATE_TUPLES_PER_SPECIES: usize = 4;
+/// Maximum number of candidate paralog tuples buffered per ambiguous multi-paralog species
+/// (1 permutation-invariant primary tuple + up to 4 symmetrically allocated alternative tuples).
+const MAX_CANDIDATE_TUPLES_PER_SPECIES: usize = 5;
+
+/// Maximum number of runner-up candidates buffered per varying unique chain per species
+/// (at most 3 distinct pre-decode candidates per chain: primary + 2 runner-ups).
+const MAX_ALT_CANDIDATES_PER_CHAIN: usize = 2;
 
 /// Maximum number of conserved anchor columns per chain used for inter-chain PMI scoring.
 const MAX_ANCHOR_COLS_PER_CHAIN: usize = 16;
@@ -118,7 +123,7 @@ pub(crate) fn synthesize_paired_msa_with_precomputed<S: VaultStorage>(
         .collect();
 
     // Stage 2: Intersect TaxIds across unique sequence groups via monotonic CSR cursors + sub-order LCA climb.
-    let grouping = pairing::ChainGroupingPlan::from_chain_plan(&chain_plan);
+    let grouping = pairing::ChainGroupingPlan::from_chain_plan_with_queries(&chain_plan, chains);
     let (mut winning, mut ambiguous, _max_subset) = pairing::intersect_species_paralog_tuples(
         &unique_tax_csrs,
         meta_index,

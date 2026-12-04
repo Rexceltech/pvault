@@ -7,11 +7,14 @@ use super::super::{
     front_load_diverse_projected_indices, realign_projected_member_if_beneficial,
 };
 use super::pairing::{
-    AmbiguousSpeciesCsr, AmbiguousSpeciesMeta, ChainTaxCandidate, ChainTaxCsr, WinningParalogSet,
+    AmbiguousSpeciesCsr, AmbiguousSpeciesMeta, ChainTaxCandidate, ChainTaxCsr,
+    MAX_DISJOINT_ASSIGN_NODES, OperonTaxonomyEligibility, WinningParalogSet,
+    classify_operon_taxonomy_eligibility, compute_operon_span_diameter,
 };
 use super::{MAX_ANCHOR_COLS_PER_CHAIN, MIN_PMI_SEED_ROWS, write_u32_decimal_into};
 use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
 use bytes::Bytes;
+use pvault_core::blosum::BLOSUM62_SCORES;
 use pvault_core::search::{QueryPssmProfile, align_query_to_centroid};
 use pvault_core::types::{
     ClusterId, EmittedRowSpan, Percentage, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
@@ -19,6 +22,19 @@ use pvault_core::types::{
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+
+/// Canonical NCBI BLAST gapped BLOSUM62 affine gap-open penalty (`Altschul et al. 1997`, NAR 25:3389).
+const BLOSUM62_GAP_OPEN: i32 = -11;
+
+/// Canonical NCBI BLAST gapped BLOSUM62 affine gap-extension penalty (`Altschul et al. 1997`).
+const BLOSUM62_GAP_EXT: i32 = -1;
+
+/// Calibrated coupling weight (`pct-pts / bit`) combining leave-pair-out APC-weighted inter-chain
+/// PMI (`[-2.0, +2.0]` bits) with dimensionless `BSR_100` (`(-inf, 100.0]` pct-pts).
+const PMI_LOG_ODDS_WEIGHT_PCT_PER_BIT: f32 = 8.0;
+
+/// Maximum top BSR-ranked candidates per active unique chain evaluated during Stage-3 PMI re-ranking.
+const MAX_PMI_RERANK_PER_CHAIN: usize = 3;
 
 /// Keyed by `(unique_seq_idx, ClusterId)` so identical homomer chains reuse cached cluster profiles
 /// and alignments without redundant work (`INV-CF-CHAIN-PLAN-DEDUP-4`).
@@ -251,6 +267,133 @@ fn project_present_chain_into<S: VaultStorage>(
     Ok(span)
 }
 
+#[inline]
+fn passes_post_decode_overlap_guard(q_len: usize, a3m_slice: &[u8]) -> bool {
+    if q_len == 0 {
+        return true;
+    }
+    let matched_cols = a3m_slice
+        .iter()
+        .filter(|&&b| b.is_ascii_uppercase())
+        .count();
+    !(matched_cols.saturating_mul(100) < q_len.saturating_mul(25) && matched_cols < 35)
+}
+
+#[inline]
+fn find_aligned_a3m_query_bounds(a3m_ascii: &[u8], q_len: usize) -> Option<(usize, usize)> {
+    let mut emitted_q_cols = 0usize;
+    let mut first_q: Option<usize> = None;
+    let mut last_q = 0usize;
+    for &b in a3m_ascii {
+        if b.is_ascii_uppercase() {
+            if emitted_q_cols < q_len {
+                if first_q.is_none() {
+                    first_q = Some(emitted_q_cols);
+                }
+                last_q = emitted_q_cols;
+            }
+            emitted_q_cols += 1;
+        } else if b == b'-' {
+            emitted_q_cols += 1;
+        }
+    }
+    first_q.map(|fq| (fq, last_q))
+}
+
+/// Computes the exact local core-span BLOSUM62 affine-gap Score Ratio (`BSR_100`, Henikoff &
+/// Henikoff 1992; Altschul et al. 1997; Rasko et al. 2005) and query-normalized canonical
+/// percentage identity (`true_pct_id`) of a projected A3M chain alignment against `query`
+/// (`INV-PARALOG-SCORE-1`).
+///
+/// Local core-span gap bounds match `QueryPssmProfile::score_a3m_row_gotoh_unbiased` identically:
+/// internal deletions (`'-'`) incur `(-11, -1)` strictly for `first_q < q < last_q`, and internal
+/// lowercase insertions incur `(-11, -1)` strictly for `first_q < emitted_q_cols <= last_q`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "query length <= MAX_COLABFOLD_QUERY_RESIDUES and BLOSUM62 half-bit scores fit accurately in f32"
+)]
+pub(super) fn score_projected_a3m_blosum62_bsr(query: &[Residue], a3m_ascii: &[u8]) -> (f32, u8) {
+    let q_len = query.len();
+    if q_len == 0 || a3m_ascii.is_empty() {
+        return (0.0, 0);
+    }
+    let Some((first_q, last_q)) = find_aligned_a3m_query_bounds(a3m_ascii, q_len) else {
+        return (0.0, 0);
+    };
+
+    let self_score: i32 = query
+        .iter()
+        .map(|r| i32::from(BLOSUM62_SCORES[r.as_usize()][r.as_usize()]).max(1))
+        .fold(0i32, i32::saturating_add);
+
+    let mut raw_score = 0i32;
+    let mut exact_matches = 0usize;
+    let mut emitted_q_cols = 0usize;
+    let mut in_del_run = false;
+    let mut idx = 0usize;
+
+    while idx < a3m_ascii.len() {
+        let b = a3m_ascii[idx];
+        if b.is_ascii_uppercase() {
+            let q = emitted_q_cols;
+            emitted_q_cols += 1;
+            in_del_run = false;
+            if q < q_len
+                && let Some(res) = Residue::from_ascii(b)
+            {
+                let q_res = query[q];
+                raw_score = raw_score
+                    .saturating_add(i32::from(BLOSUM62_SCORES[q_res.as_usize()][res.as_usize()]));
+                if res == q_res && res.as_u8() < 20 {
+                    exact_matches += 1;
+                }
+            }
+            idx += 1;
+        } else if b == b'-' {
+            let q = emitted_q_cols;
+            emitted_q_cols += 1;
+            if q > first_q && q < last_q {
+                if !in_del_run {
+                    raw_score = raw_score.saturating_add(BLOSUM62_GAP_OPEN);
+                    in_del_run = true;
+                }
+                raw_score = raw_score.saturating_add(BLOSUM62_GAP_EXT);
+            } else {
+                in_del_run = false;
+            }
+            idx += 1;
+        } else if b.is_ascii_lowercase() {
+            let run_start = idx;
+            while idx < a3m_ascii.len() && a3m_ascii[idx].is_ascii_lowercase() {
+                idx += 1;
+            }
+            if emitted_q_cols > first_q && emitted_q_cols <= last_q {
+                let k = i32::try_from(idx - run_start).unwrap_or(i32::MAX);
+                raw_score = raw_score
+                    .saturating_add(BLOSUM62_GAP_OPEN)
+                    .saturating_add(k.saturating_mul(BLOSUM62_GAP_EXT));
+                in_del_run = false;
+            }
+        } else {
+            idx += 1;
+        }
+    }
+
+    let bsr_100 = (raw_score as f32) * 100.0 / (self_score.max(1) as f32);
+    let true_pct_id =
+        u8::try_from(((exact_matches.saturating_mul(100) + (q_len / 2)) / q_len).min(100))
+            .unwrap_or(100);
+    (bsr_100, true_pct_id)
+}
+
+#[inline]
+fn rounded_mean_pct(sum_pct: u32, present_count: u32, fallback: u8) -> u8 {
+    sum_pct
+        .saturating_add(present_count / 2)
+        .checked_div(present_count)
+        .map_or(fallback, |v| u8::try_from(v.min(100)).unwrap_or(100))
+}
+
 fn project_candidate_tuple_row_into<S: VaultStorage>(
     proj_ctx: &RowProjectionContext<'_, S>,
     row_meta: ProjectedRowMeta,
@@ -284,15 +427,7 @@ fn project_candidate_tuple_row_into<S: VaultStorage>(
         // Post-decode overlap guard: when a member from a multi-domain host centroid
         // (`centroid_len > 2 * query_len`) turns out to align strictly to a non-overlapping domain,
         // roll back the partial tuple rather than emitting an all-gap chain slice into `pair.a3m`.
-        let matched_cols = slab.buf[chain_seq_start..]
-            .iter()
-            .filter(|&&b| b.is_ascii_uppercase())
-            .count();
-        let q_len = q_res.len();
-        if q_len > 0
-            && matched_cols.saturating_mul(100) < q_len.saturating_mul(25)
-            && matched_cols < 35
-        {
+        if !passes_post_decode_overlap_guard(q_res.len(), &slab.buf[chain_seq_start..]) {
             slab.buf.truncate(seq_start);
             slab.row_chain_seq_ends.truncate(ends_start);
             slab.member_seq_ids.truncate(ids_start);
@@ -488,6 +623,275 @@ fn decode_winning_species_chunks<S: VaultStorage>(
         .collect()
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RealignmentState {
+    TransitiveOnly,
+    DirectPssmRealigned,
+}
+
+#[derive(Copy, Clone)]
+struct ScoredChainCandidate {
+    cand: ChainTaxCandidate,
+    a3m_start: usize,
+    a3m_end: usize,
+    ref_cols_start: usize,
+    ref_cols_end: usize,
+    row_span: EmittedRowSpan,
+    bsr_100: f32,
+    true_pct_id: u8,
+    realign_state: RealignmentState,
+}
+
+/// Chunk-scoped reusable flat 1D arenas for Stage-3 ambiguous paralog projection and scoring
+/// (`INV-PARALOG-SCORE-3`: zero per-species heap allocations, bounded to `<= 52` surviving entries).
+struct AmbiguousDecodeScratch {
+    cand_a3m_buf: Vec<u8>,
+    scored_cands: Vec<ScoredChainCandidate>,
+    slot_ranges: [(usize, usize); MAX_PAIRING_CHAINS],
+    ref_cols_pool: Vec<u8>,
+    concat_ref_cols: Vec<u8>,
+    distinct_cands: Vec<ChainTaxCandidate>,
+    chain_col_offsets: Vec<usize>,
+    total_q_len: usize,
+}
+
+impl AmbiguousDecodeScratch {
+    fn new(chains: &[ChainQuery<'_>], max_chain_len: usize) -> Self {
+        let mut chain_col_offsets = Vec::with_capacity(chains.len());
+        let mut total_q_len = 0usize;
+        for chain in chains {
+            chain_col_offsets.push(total_q_len);
+            total_q_len += chain.residues.len();
+        }
+        Self {
+            cand_a3m_buf: Vec::with_capacity(max_chain_len.saturating_mul(16).max(256)),
+            scored_cands: Vec::with_capacity(16),
+            slot_ranges: [(0, 0); MAX_PAIRING_CHAINS],
+            ref_cols_pool: Vec::with_capacity(max_chain_len.saturating_mul(16)),
+            concat_ref_cols: Vec::with_capacity(total_q_len),
+            distinct_cands: Vec::with_capacity(12),
+            chain_col_offsets,
+            total_q_len,
+        }
+    }
+
+    fn reset_species(&mut self) {
+        self.cand_a3m_buf.clear();
+        self.scored_cands.clear();
+        self.ref_cols_pool.clear();
+        self.distinct_cands.clear();
+    }
+}
+
+struct ActiveUniqueSpeciesPlan {
+    num_active_unique: usize,
+    present_chains: u32,
+    unique_indices: [usize; MAX_PAIRING_CHAINS],
+    rep_chain_indices: [usize; MAX_PAIRING_CHAINS],
+    slot_multiplicities: [u32; MAX_PAIRING_CHAINS],
+    canonical_slot_order: [usize; MAX_PAIRING_CHAINS],
+    operon_gate: OperonTaxonomyEligibility,
+}
+
+impl ActiveUniqueSpeciesPlan {
+    fn build<S: VaultStorage>(
+        proj_ctx: &RowProjectionContext<'_, S>,
+        sp: &AmbiguousSpeciesMeta,
+    ) -> Self {
+        let unique_reps = proj_ctx.chain_plan.unique_rep_chain_indices();
+        let num_chains = proj_ctx.chains.len().min(MAX_PAIRING_CHAINS);
+        let mut unique_indices = [0usize; MAX_PAIRING_CHAINS];
+        let mut rep_chain_indices = [0usize; MAX_PAIRING_CHAINS];
+        let mut slot_multiplicities = [0u32; MAX_PAIRING_CHAINS];
+        let mut num_active_unique = 0usize;
+
+        for (u_idx, &rep_c) in unique_reps.iter().enumerate() {
+            if rep_c >= num_chains || (sp.present_chain_mask & (1u32 << rep_c)) == 0 {
+                continue;
+            }
+            let mut mult = 0u32;
+            for c_idx in 0..num_chains {
+                if (sp.present_chain_mask & (1u32 << c_idx)) != 0
+                    && proj_ctx.chain_plan.unique_seq_idx(c_idx) == u_idx
+                {
+                    mult += 1;
+                }
+            }
+            if mult > 0 && num_active_unique < MAX_PAIRING_CHAINS {
+                unique_indices[num_active_unique] = u_idx;
+                rep_chain_indices[num_active_unique] = rep_c;
+                slot_multiplicities[num_active_unique] = mult;
+                num_active_unique += 1;
+            }
+        }
+
+        let mut canonical_slot_order: [usize; MAX_PAIRING_CHAINS] = core::array::from_fn(|i| i);
+        canonical_slot_order[..num_active_unique].sort_unstable_by(|&a, &b| {
+            let seq_a = proj_ctx.chains[rep_chain_indices[a]].residues;
+            let seq_b = proj_ctx.chains[rep_chain_indices[b]].residues;
+            seq_a.len().cmp(&seq_b.len()).then_with(|| seq_a.cmp(seq_b))
+        });
+
+        let pvtax = proj_ctx
+            .reader
+            .metadata()
+            .taxonomy()
+            .map(std::sync::Arc::as_ref);
+        let operon_gate = classify_operon_taxonomy_eligibility(pvtax, sp.tax_id);
+        let present_chains = u32::from(sp.present_chains).max(1);
+
+        Self {
+            num_active_unique,
+            present_chains,
+            unique_indices,
+            rep_chain_indices,
+            slot_multiplicities,
+            canonical_slot_order,
+            operon_gate,
+        }
+    }
+
+    #[inline]
+    fn slot_for_unique(&self, u_idx: usize) -> Option<usize> {
+        self.unique_indices[..self.num_active_unique]
+            .iter()
+            .position(|&u| u == u_idx)
+    }
+}
+
+#[inline]
+fn sanitize_score(v: f32) -> f32 {
+    if v.is_finite() { v } else { f32::NEG_INFINITY }
+}
+
+#[derive(Copy, Clone)]
+struct AssignmentScoreKey {
+    combined_score: f32,
+    weighted_true_pct: u32,
+    weighted_pre_pct: u32,
+    operon_span_diameter: Option<u64>,
+    canonical_seq_ids: [u32; MAX_PAIRING_CHAINS],
+    assignment: [usize; MAX_PAIRING_CHAINS],
+}
+
+fn eval_assignment_operon_span<S: VaultStorage>(
+    proj_ctx: &RowProjectionContext<'_, S>,
+    plan: &ActiveUniqueSpeciesPlan,
+    scored_cands: &[ScoredChainCandidate],
+    assignment: &[usize; MAX_PAIRING_CHAINS],
+) -> u64 {
+    if !(2..=MAX_PAIRING_CHAINS).contains(&plan.num_active_unique) {
+        return u64::MAX;
+    }
+    let first_cand = scored_cands[assignment[0]].cand;
+    let mut dense = [first_cand; MAX_PAIRING_CHAINS];
+    for slot in 0..plan.num_active_unique {
+        dense[slot] = scored_cands[assignment[slot]].cand;
+    }
+    compute_operon_span_diameter(
+        &dense[..plan.num_active_unique],
+        Some(proj_ctx.reader.metadata()),
+    )
+}
+
+fn is_candidate_assignment_better<S: VaultStorage>(
+    proj_ctx: &RowProjectionContext<'_, S>,
+    plan: &ActiveUniqueSpeciesPlan,
+    scored_cands: &[ScoredChainCandidate],
+    best: &mut AssignmentScoreKey,
+    cand: &mut AssignmentScoreKey,
+) -> bool {
+    let ord = sanitize_score(cand.combined_score)
+        .total_cmp(&sanitize_score(best.combined_score))
+        .then_with(|| cand.weighted_true_pct.cmp(&best.weighted_true_pct))
+        .then_with(|| cand.weighted_pre_pct.cmp(&best.weighted_pre_pct));
+    match ord {
+        std::cmp::Ordering::Greater => return true,
+        std::cmp::Ordering::Less => return false,
+        std::cmp::Ordering::Equal => {}
+    }
+
+    if plan.operon_gate.is_eligible() {
+        let best_span = *best.operon_span_diameter.get_or_insert_with(|| {
+            eval_assignment_operon_span(proj_ctx, plan, scored_cands, &best.assignment)
+        });
+        let cand_span = *cand.operon_span_diameter.get_or_insert_with(|| {
+            eval_assignment_operon_span(proj_ctx, plan, scored_cands, &cand.assignment)
+        });
+        match cand_span.cmp(&best_span) {
+            std::cmp::Ordering::Less => return true,
+            std::cmp::Ordering::Greater => return false,
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+
+    cand.canonical_seq_ids[..plan.num_active_unique]
+        < best.canonical_seq_ids[..plan.num_active_unique]
+}
+
+fn build_assignment_score_key(
+    plan: &ActiveUniqueSpeciesPlan,
+    scored_cands: &[ScoredChainCandidate],
+    assignment: [usize; MAX_PAIRING_CHAINS],
+    pmi_bonus: f32,
+) -> AssignmentScoreKey {
+    let mut weighted_bsr = 0.0f32;
+    let mut weighted_true_pct = 0u32;
+    let mut weighted_pre_pct = 0u32;
+    let mut canonical_seq_ids = [u32::MAX; MAX_PAIRING_CHAINS];
+
+    // Accumulate strictly in `canonical_slot_order` so `f32` addition is bit-identical across all
+    // $M!$ FASTA chain permutations (`INV-PARALOG-SCORE-4`).
+    for (d, &slot) in plan.canonical_slot_order[..plan.num_active_unique]
+        .iter()
+        .enumerate()
+    {
+        let sc = scored_cands[assignment[slot]];
+        let mult = plan.slot_multiplicities[slot];
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "chain multiplicity <= MAX_PAIRING_CHAINS (32) fits exactly in f32"
+        )]
+        {
+            weighted_bsr += sanitize_score(sc.bsr_100) * (mult as f32);
+        }
+        weighted_true_pct = weighted_true_pct.saturating_add(u32::from(sc.true_pct_id) * mult);
+        weighted_pre_pct = weighted_pre_pct.saturating_add(u32::from(sc.cand.pct_id) * mult);
+        canonical_seq_ids[d] = sc.cand.seq_id.get();
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "present_chains <= MAX_PAIRING_CHAINS (32) fits exactly in f32"
+    )]
+    let mean_bsr = weighted_bsr / (plan.present_chains as f32);
+    AssignmentScoreKey {
+        combined_score: sanitize_score(mean_bsr + pmi_bonus),
+        weighted_true_pct,
+        weighted_pre_pct,
+        operon_span_diameter: None,
+        canonical_seq_ids,
+        assignment,
+    }
+}
+
+fn extract_reference_column_residues_append(a3m_ascii: &[u8], chain_len: usize, out: &mut Vec<u8>) {
+    let start = out.len();
+    for &b in a3m_ascii {
+        if !b.is_ascii_lowercase() {
+            let up = b.to_ascii_uppercase();
+            let aa = Residue::from_ascii(up).map_or(u8::MAX, Residue::as_u8);
+            let idx = if aa < 20 { aa } else { u8::MAX };
+            out.push(idx);
+            if out.len() - start == chain_len {
+                break;
+            }
+        }
+    }
+    while out.len() - start < chain_len {
+        out.push(u8::MAX);
+    }
+}
+
 fn decode_ambiguous_species_chunks<S: VaultStorage>(
     proj_ctx: &RowProjectionContext<'_, S>,
     ambiguous: &AmbiguousSpeciesCsr,
@@ -508,6 +912,7 @@ fn decode_ambiguous_species_chunks<S: VaultStorage>(
                 .row_chain_seq_ends
                 .reserve(chunk.len() * n_chains);
             let mut row_scratch = TupleRowScratch::with_chain_capacity(n_chains, max_chain_len);
+            let mut amb_scratch = AmbiguousDecodeScratch::new(proj_ctx.chains, max_chain_len);
             for sp in chunk {
                 resolve_ambiguous_species_row_into(
                     proj_ctx,
@@ -516,6 +921,7 @@ fn decode_ambiguous_species_chunks<S: VaultStorage>(
                     pmi_model,
                     &mut chunk_slab,
                     &mut row_scratch,
+                    &mut amb_scratch,
                 )?;
             }
             Ok(chunk_slab)
@@ -591,6 +997,648 @@ fn finalize_paired_slab_order_and_cap(
     slab.row_chain_seq_ends = sorted_ends;
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CandidateOverlapPolicy {
+    TransitiveOnly,
+    AllowDirectPssmRescue,
+}
+
+#[derive(Copy, Clone)]
+struct CandidateProjectionTarget {
+    rep_chain_idx: usize,
+    u_idx: usize,
+    cand: ChainTaxCandidate,
+    need_ref_cols: bool,
+    overlap_policy: CandidateOverlapPolicy,
+}
+
+fn project_single_ambiguous_candidate<S: VaultStorage>(
+    proj_ctx: &RowProjectionContext<'_, S>,
+    target: CandidateProjectionTarget,
+    amb_scratch: &mut AmbiguousDecodeScratch,
+    direct_a3m: &mut Vec<u8>,
+) -> anyhow::Result<Option<ScoredChainCandidate>> {
+    let q_res = proj_ctx.chains[target.rep_chain_idx].residues;
+    let cand = target.cand;
+    let u_idx = target.u_idx;
+    let meta: RawClusterMeta = ctx_meta(proj_ctx.view, cand.cluster_id)?;
+    let (profile, q_to_c, block_bytes) = proj_ctx
+        .cluster_cache
+        .get(&(u_idx, cand.cluster_id))
+        .ok_or_else(|| anyhow::anyhow!("Missing cached cluster state"))?;
+    let tctx = TransitiveQueryContext {
+        cluster_id: cand.cluster_id,
+        meta: &meta,
+        profile,
+        query: q_res,
+        q_to_c,
+        block_bytes,
+    };
+
+    let a3m_start = amb_scratch.cand_a3m_buf.len();
+    let (_, raw_row_span) = proj_ctx.reader.project_member_to_query_a3m_into(
+        &tctx,
+        cand.seq_id,
+        None,
+        &mut amb_scratch.cand_a3m_buf,
+    )?;
+    let mut row_span = clip_a3m_terminal_target_overhangs_in_place(
+        &mut amb_scratch.cand_a3m_buf,
+        a3m_start,
+        q_res.len(),
+        raw_row_span,
+    );
+
+    let mut realign_state = RealignmentState::TransitiveOnly;
+    if !passes_post_decode_overlap_guard(q_res.len(), &amb_scratch.cand_a3m_buf[a3m_start..]) {
+        if target.overlap_policy == CandidateOverlapPolicy::AllowDirectPssmRescue
+            && cand.seq_id.get() != meta.first_seq_id
+            && let Some(pssm) = proj_ctx.unique_pssms.get(u_idx).copied().flatten()
+        {
+            let seq_len_aa = proj_ctx
+                .view
+                .seq_entry(cand.seq_id)
+                .map_or(0, |e| e.seq_len);
+            let trans_profile = compute_projected_indel_profile(
+                q_res.len(),
+                &amb_scratch.cand_a3m_buf[a3m_start..],
+            );
+            let _ = realign_projected_member_if_beneficial(
+                &DirectPssmRealignSpec {
+                    reader: proj_ctx.reader,
+                    tctx: &tctx,
+                    pssm,
+                    domain_span_0based: None,
+                    seq_id: cand.seq_id,
+                    seq_len: seq_len_aa,
+                },
+                trans_profile,
+                &mut amb_scratch.cand_a3m_buf,
+                a3m_start,
+                &mut row_span,
+                direct_a3m,
+            );
+            realign_state = RealignmentState::DirectPssmRealigned;
+        }
+        if !passes_post_decode_overlap_guard(q_res.len(), &amb_scratch.cand_a3m_buf[a3m_start..]) {
+            amb_scratch.cand_a3m_buf.truncate(a3m_start);
+            return Ok(None);
+        }
+    }
+
+    let a3m_end = amb_scratch.cand_a3m_buf.len();
+    let (bsr_100, true_pct_id) =
+        score_projected_a3m_blosum62_bsr(q_res, &amb_scratch.cand_a3m_buf[a3m_start..a3m_end]);
+    let (ref_cols_start, ref_cols_end) = if target.need_ref_cols {
+        let rc_start = amb_scratch.ref_cols_pool.len();
+        extract_reference_column_residues_append(
+            &amb_scratch.cand_a3m_buf[a3m_start..a3m_end],
+            q_res.len(),
+            &mut amb_scratch.ref_cols_pool,
+        );
+        (rc_start, amb_scratch.ref_cols_pool.len())
+    } else {
+        (0, 0)
+    };
+
+    Ok(Some(ScoredChainCandidate {
+        cand,
+        a3m_start,
+        a3m_end,
+        ref_cols_start,
+        ref_cols_end,
+        row_span,
+        bsr_100,
+        true_pct_id,
+        realign_state,
+    }))
+}
+
+fn decode_and_score_ambiguous_slots<S: VaultStorage>(
+    proj_ctx: &RowProjectionContext<'_, S>,
+    ambiguous: &AmbiguousSpeciesCsr,
+    plan: &ActiveUniqueSpeciesPlan,
+    species_idx: u32,
+    need_ref_cols: bool,
+    amb_scratch: &mut AmbiguousDecodeScratch,
+    direct_a3m: &mut Vec<u8>,
+) -> anyhow::Result<bool> {
+    amb_scratch.reset_species();
+    let t_range = ambiguous.tuple_range(species_idx);
+
+    for slot in 0..plan.num_active_unique {
+        let rep_c = plan.rep_chain_indices[slot];
+        let u_idx = plan.unique_indices[slot];
+        amb_scratch.distinct_cands.clear();
+        for t_idx in t_range.clone() {
+            if let Some(cand) = ambiguous.tuple_slice(t_idx).get(rep_c).copied().flatten() {
+                amb_scratch.distinct_cands.push(cand);
+            }
+        }
+        amb_scratch.distinct_cands.sort_unstable_by(|a, b| {
+            a.seq_id
+                .get()
+                .cmp(&b.seq_id.get())
+                .then_with(|| b.pct_id.cmp(&a.pct_id))
+                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+        });
+        amb_scratch.distinct_cands.dedup_by_key(|c| c.seq_id);
+
+        let slot_start = amb_scratch.scored_cands.len();
+        let n_distinct = amb_scratch.distinct_cands.len();
+        for i in 0..n_distinct {
+            let cand = amb_scratch.distinct_cands[i];
+            if let Some(scored) = project_single_ambiguous_candidate(
+                proj_ctx,
+                CandidateProjectionTarget {
+                    rep_chain_idx: rep_c,
+                    u_idx,
+                    cand,
+                    need_ref_cols,
+                    overlap_policy: CandidateOverlapPolicy::TransitiveOnly,
+                },
+                amb_scratch,
+                direct_a3m,
+            )? {
+                amb_scratch.scored_cands.push(scored);
+            }
+        }
+        // Only invoke expensive direct Gotoh PSSM overlap-rescue when ZERO candidates in the slot
+        // passed fast transitive overlap, keeping normal scoring strictly Gotoh-free.
+        if amb_scratch.scored_cands.len() == slot_start {
+            for i in 0..n_distinct {
+                let cand = amb_scratch.distinct_cands[i];
+                if let Some(scored) = project_single_ambiguous_candidate(
+                    proj_ctx,
+                    CandidateProjectionTarget {
+                        rep_chain_idx: rep_c,
+                        u_idx,
+                        cand,
+                        need_ref_cols,
+                        overlap_policy: CandidateOverlapPolicy::AllowDirectPssmRescue,
+                    },
+                    amb_scratch,
+                    direct_a3m,
+                )? {
+                    amb_scratch.scored_cands.push(scored);
+                }
+            }
+        }
+        let slot_end = amb_scratch.scored_cands.len();
+        if slot_end == slot_start {
+            return Ok(false);
+        }
+        amb_scratch.scored_cands[slot_start..slot_end].sort_unstable_by(|a, b| {
+            sanitize_score(b.bsr_100)
+                .total_cmp(&sanitize_score(a.bsr_100))
+                .then_with(|| b.true_pct_id.cmp(&a.true_pct_id))
+                .then_with(|| b.cand.pct_id.cmp(&a.cand.pct_id))
+                .then_with(|| a.cand.seq_id.get().cmp(&b.cand.seq_id.get()))
+        });
+        amb_scratch.slot_ranges[slot] = (slot_start, slot_end);
+    }
+
+    Ok(true)
+}
+
+struct BsrDisjointSearch<'a, S: VaultStorage> {
+    proj_ctx: &'a RowProjectionContext<'a, S>,
+    plan: &'a ActiveUniqueSpeciesPlan,
+    amb_scratch: &'a AmbiguousDecodeScratch,
+    suffix_max_weighted_bsr: [f32; MAX_PAIRING_CHAINS + 1],
+    assigned: [usize; MAX_PAIRING_CHAINS],
+    nodes_visited: usize,
+    best: Option<AssignmentScoreKey>,
+}
+
+impl<S: VaultStorage> BsrDisjointSearch<'_, S> {
+    fn search(&mut self, depth: usize, cur_weighted_bsr: f32) {
+        if self.nodes_visited >= MAX_DISJOINT_ASSIGN_NODES {
+            return;
+        }
+        self.nodes_visited += 1;
+
+        if let Some(best) = &self.best {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "present_chains <= MAX_PAIRING_CHAINS (32) fits exactly in f32"
+            )]
+            let max_possible_mean = (cur_weighted_bsr + self.suffix_max_weighted_bsr[depth])
+                / (self.plan.present_chains as f32);
+            if max_possible_mean + 1e-3 < best.combined_score {
+                return;
+            }
+        }
+
+        if depth == self.plan.num_active_unique {
+            let mut key = build_assignment_score_key(
+                self.plan,
+                &self.amb_scratch.scored_cands,
+                self.assigned,
+                0.0,
+            );
+            match &mut self.best {
+                None => self.best = Some(key),
+                Some(best) => {
+                    if is_candidate_assignment_better(
+                        self.proj_ctx,
+                        self.plan,
+                        &self.amb_scratch.scored_cands,
+                        best,
+                        &mut key,
+                    ) {
+                        *best = key;
+                    }
+                }
+            }
+            return;
+        }
+
+        let slot = self.plan.canonical_slot_order[depth];
+        let (s, e) = self.amb_scratch.slot_ranges[slot];
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "slot multiplicity <= MAX_PAIRING_CHAINS (32) fits exactly in f32"
+        )]
+        let mult_f = self.plan.slot_multiplicities[slot] as f32;
+
+        for cand_idx in s..e {
+            if self.nodes_visited >= MAX_DISJOINT_ASSIGN_NODES {
+                break;
+            }
+            let seq_id = self.amb_scratch.scored_cands[cand_idx].cand.seq_id;
+            if self.is_seq_id_assigned(seq_id, depth) {
+                continue;
+            }
+            self.assigned[slot] = cand_idx;
+            let next_bsr = cur_weighted_bsr
+                + sanitize_score(self.amb_scratch.scored_cands[cand_idx].bsr_100) * mult_f;
+            self.search(depth + 1, next_bsr);
+        }
+    }
+
+    #[inline]
+    fn is_seq_id_assigned(&self, seq_id: SeqId, depth: usize) -> bool {
+        for d in 0..depth {
+            let prev_slot = self.plan.canonical_slot_order[d];
+            if self.amb_scratch.scored_cands[self.assigned[prev_slot]]
+                .cand
+                .seq_id
+                == seq_id
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn find_bsr_optimal_disjoint_assignment<S: VaultStorage>(
+    proj_ctx: &RowProjectionContext<'_, S>,
+    plan: &ActiveUniqueSpeciesPlan,
+    amb_scratch: &AmbiguousDecodeScratch,
+) -> Option<[usize; MAX_PAIRING_CHAINS]> {
+    let n = plan.num_active_unique;
+    if n == 0 {
+        return None;
+    }
+
+    // Fast O(U) path when top-1 BSR candidates across slots are pairwise distinct and no slot has
+    // a prokaryotic exact-(bsr, true_pct, pre_pct) tie at top-1.
+    let mut fast_assign = [0usize; MAX_PAIRING_CHAINS];
+    let mut fast_ok = true;
+    for slot in 0..n {
+        let (s, e) = amb_scratch.slot_ranges[slot];
+        let top = amb_scratch.scored_cands[s];
+        if plan.operon_gate.is_eligible() && s + 1 < e {
+            let next = amb_scratch.scored_cands[s + 1];
+            if sanitize_score(next.bsr_100).to_bits() == sanitize_score(top.bsr_100).to_bits()
+                && next.true_pct_id == top.true_pct_id
+                && next.cand.pct_id == top.cand.pct_id
+            {
+                fast_ok = false;
+                break;
+            }
+        }
+        for prev in 0..slot {
+            if amb_scratch.scored_cands[fast_assign[prev]].cand.seq_id == top.cand.seq_id {
+                fast_ok = false;
+                break;
+            }
+        }
+        if !fast_ok {
+            break;
+        }
+        fast_assign[slot] = s;
+    }
+    if fast_ok {
+        return Some(fast_assign);
+    }
+
+    let mut suffix_max = [0.0f32; MAX_PAIRING_CHAINS + 1];
+    for d in (0..n).rev() {
+        let slot = plan.canonical_slot_order[d];
+        let top_bsr =
+            sanitize_score(amb_scratch.scored_cands[amb_scratch.slot_ranges[slot].0].bsr_100);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "slot multiplicity <= MAX_PAIRING_CHAINS (32) fits exactly in f32"
+        )]
+        {
+            suffix_max[d] = suffix_max[d + 1] + top_bsr * (plan.slot_multiplicities[slot] as f32);
+        }
+    }
+
+    let mut searcher = BsrDisjointSearch {
+        proj_ctx,
+        plan,
+        amb_scratch,
+        suffix_max_weighted_bsr: suffix_max,
+        assigned: [0usize; MAX_PAIRING_CHAINS],
+        nodes_visited: 0,
+        best: None,
+    };
+    searcher.search(0, 0.0);
+    searcher.best.map(|b| b.assignment)
+}
+
+fn score_assignment_with_pmi<S: VaultStorage>(
+    proj_ctx: &RowProjectionContext<'_, S>,
+    plan: &ActiveUniqueSpeciesPlan,
+    model: &InterChainPmiModel,
+    assignment: [usize; MAX_PAIRING_CHAINS],
+    amb_scratch: &mut AmbiguousDecodeScratch,
+) -> AssignmentScoreKey {
+    let num_chains = proj_ctx.chains.len().min(MAX_PAIRING_CHAINS);
+    for c_idx in 0..num_chains {
+        let u_idx = proj_ctx.chain_plan.unique_seq_idx(c_idx);
+        let Some(slot) = plan.slot_for_unique(u_idx) else {
+            continue;
+        };
+        let sc = amb_scratch.scored_cands[assignment[slot]];
+        let col_off = amb_scratch.chain_col_offsets[c_idx];
+        let src = &amb_scratch.ref_cols_pool[sc.ref_cols_start..sc.ref_cols_end];
+        amb_scratch.concat_ref_cols[col_off..col_off + src.len()].copy_from_slice(src);
+    }
+    let pmi_score = model.score_concatenated_row(&amb_scratch.concat_ref_cols);
+    build_assignment_score_key(
+        plan,
+        &amb_scratch.scored_cands,
+        assignment,
+        pmi_score * PMI_LOG_ODDS_WEIGHT_PCT_PER_BIT,
+    )
+}
+
+fn rerank_disjoint_assignments_with_pmi<S: VaultStorage>(
+    proj_ctx: &RowProjectionContext<'_, S>,
+    plan: &ActiveUniqueSpeciesPlan,
+    model: &InterChainPmiModel,
+    base_assignment: [usize; MAX_PAIRING_CHAINS],
+    amb_scratch: &mut AmbiguousDecodeScratch,
+) -> [usize; MAX_PAIRING_CHAINS] {
+    // Reset full `concat_ref_cols` to `u8::MAX` per species so absent chains under `Greedy`
+    // never observe stale residue bytes from earlier species in the Rayon chunk (`INV-PARALOG-SCORE-3`).
+    amb_scratch.concat_ref_cols.clear();
+    amb_scratch
+        .concat_ref_cols
+        .resize(amb_scratch.total_q_len, u8::MAX);
+
+    // Unconditionally seed with the globally BSR-optimal disjoint base tuple so neutral `PMI == 0`
+    // matches `pmi_model.is_none()` identically (`INV-PARALOG-SCORE-2`).
+    let mut best = score_assignment_with_pmi(proj_ctx, plan, model, base_assignment, amb_scratch);
+
+    if plan.num_active_unique == 2 {
+        let (s0, e0) = amb_scratch.slot_ranges[0];
+        let (s1, e1) = amb_scratch.slot_ranges[1];
+        let lim0 = (s0 + MAX_PMI_RERANK_PER_CHAIN).min(e0);
+        let lim1 = (s1 + MAX_PMI_RERANK_PER_CHAIN).min(e1);
+        for i0 in s0..lim0 {
+            let sid0 = amb_scratch.scored_cands[i0].cand.seq_id;
+            for i1 in s1..lim1 {
+                if amb_scratch.scored_cands[i1].cand.seq_id == sid0 {
+                    continue;
+                }
+                let mut cand_assign = base_assignment;
+                cand_assign[0] = i0;
+                cand_assign[1] = i1;
+                if cand_assign[..2] == base_assignment[..2] {
+                    continue;
+                }
+                let mut cand_key =
+                    score_assignment_with_pmi(proj_ctx, plan, model, cand_assign, amb_scratch);
+                if is_candidate_assignment_better(
+                    proj_ctx,
+                    plan,
+                    &amb_scratch.scored_cands,
+                    &mut best,
+                    &mut cand_key,
+                ) {
+                    best = cand_key;
+                }
+            }
+        }
+        return best.assignment;
+    }
+
+    for &slot in &plan.canonical_slot_order[..plan.num_active_unique] {
+        let (s, e) = amb_scratch.slot_ranges[slot];
+        let lim = (s + MAX_PMI_RERANK_PER_CHAIN).min(e);
+        for alt_idx in s..lim {
+            if alt_idx == base_assignment[slot] {
+                continue;
+            }
+            let alt_sid = amb_scratch.scored_cands[alt_idx].cand.seq_id;
+            let collides = (0..plan.num_active_unique).any(|other| {
+                other != slot
+                    && amb_scratch.scored_cands[base_assignment[other]].cand.seq_id == alt_sid
+            });
+            if collides {
+                continue;
+            }
+            let mut cand_assign = base_assignment;
+            cand_assign[slot] = alt_idx;
+            let mut cand_key =
+                score_assignment_with_pmi(proj_ctx, plan, model, cand_assign, amb_scratch);
+            if is_candidate_assignment_better(
+                proj_ctx,
+                plan,
+                &amb_scratch.scored_cands,
+                &mut best,
+                &mut cand_key,
+            ) {
+                best = cand_key;
+            }
+        }
+    }
+    best.assignment
+}
+
+fn emit_single_winning_chain<S: VaultStorage>(
+    proj_ctx: &RowProjectionContext<'_, S>,
+    chain_idx: usize,
+    u_idx: usize,
+    winner: ScoredChainCandidate,
+    cand_a3m_buf: &[u8],
+    out_slab: &mut PairedMsaSlab,
+    row_scratch: &mut TupleRowScratch,
+) -> anyhow::Result<EmittedRowSpan> {
+    if let Some(prior) = row_scratch.find_prior_copy(u_idx, winner.cand.seq_id) {
+        out_slab
+            .buf
+            .extend_from_within(prior.buf_start..prior.buf_end);
+        return Ok(prior.row_span);
+    }
+
+    let q_res = proj_ctx.chains[chain_idx].residues;
+    let chain_seq_start = out_slab.buf.len();
+    let trans_slice = &cand_a3m_buf[winner.a3m_start..winner.a3m_end];
+    out_slab.buf.extend_from_slice(trans_slice);
+    let mut span = winner.row_span;
+
+    if winner.realign_state == RealignmentState::TransitiveOnly {
+        let meta: RawClusterMeta = ctx_meta(proj_ctx.view, winner.cand.cluster_id)?;
+        if winner.cand.seq_id.get() != meta.first_seq_id
+            && let Some(pssm) = proj_ctx.unique_pssms.get(u_idx).copied().flatten()
+        {
+            let (profile, q_to_c, block_bytes) = proj_ctx
+                .cluster_cache
+                .get(&(u_idx, winner.cand.cluster_id))
+                .ok_or_else(|| anyhow::anyhow!("Missing cached cluster state"))?;
+            let tctx = TransitiveQueryContext {
+                cluster_id: winner.cand.cluster_id,
+                meta: &meta,
+                profile,
+                query: q_res,
+                q_to_c,
+                block_bytes,
+            };
+            let seq_len_aa = proj_ctx
+                .view
+                .seq_entry(winner.cand.seq_id)
+                .map_or(0, |e| e.seq_len);
+            let trans_profile =
+                compute_projected_indel_profile(q_res.len(), &out_slab.buf[chain_seq_start..]);
+            let realigned = realign_projected_member_if_beneficial(
+                &DirectPssmRealignSpec {
+                    reader: proj_ctx.reader,
+                    tctx: &tctx,
+                    pssm,
+                    domain_span_0based: None,
+                    seq_id: winner.cand.seq_id,
+                    seq_len: seq_len_aa,
+                },
+                trans_profile,
+                &mut out_slab.buf,
+                chain_seq_start,
+                &mut span,
+                &mut row_scratch.direct_a3m,
+            );
+            if realigned
+                && !passes_post_decode_overlap_guard(q_res.len(), &out_slab.buf[chain_seq_start..])
+            {
+                out_slab.buf.truncate(chain_seq_start);
+                out_slab.buf.extend_from_slice(trans_slice);
+                span = winner.row_span;
+            }
+        }
+    }
+
+    row_scratch.record_copy(ProjectedCopyCacheEntry {
+        unique_seq_idx: u_idx,
+        seq_id: winner.cand.seq_id,
+        buf_start: chain_seq_start,
+        buf_end: out_slab.buf.len(),
+        row_span: span,
+    });
+    Ok(span)
+}
+
+fn emit_winning_ambiguous_assignment<S: VaultStorage>(
+    proj_ctx: &RowProjectionContext<'_, S>,
+    sp: &AmbiguousSpeciesMeta,
+    plan: &ActiveUniqueSpeciesPlan,
+    winning_assignment: [usize; MAX_PAIRING_CHAINS],
+    amb_scratch: &AmbiguousDecodeScratch,
+    out_slab: &mut PairedMsaSlab,
+    row_scratch: &mut TupleRowScratch,
+) -> anyhow::Result<()> {
+    let num_chains = proj_ctx.chains.len().min(MAX_PAIRING_CHAINS);
+    row_scratch.row_spans.clear();
+    row_scratch.projected_copy_count = 0;
+
+    let seq_start = out_slab.buf.len();
+    let ends_start = out_slab.row_chain_seq_ends.len();
+    let ids_start = out_slab.member_seq_ids.len();
+    let mut emitted_tuple: [Option<ChainTaxCandidate>; MAX_PAIRING_CHAINS] =
+        [None; MAX_PAIRING_CHAINS];
+    let mut sum_pre_pct = 0u32;
+    let mut present_count = 0u32;
+
+    for chain_idx in 0..num_chains {
+        let q_res = proj_ctx.chains[chain_idx].residues;
+        if (sp.present_chain_mask & (1u32 << chain_idx)) == 0 {
+            out_slab.buf.resize(out_slab.buf.len() + q_res.len(), b'-');
+            let rel_end = u32::try_from(out_slab.buf.len() - seq_start)
+                .map_err(|_| anyhow::anyhow!("PairedMsaSlab row_chain_seq_end exceeds u32::MAX"))?;
+            out_slab.row_chain_seq_ends.push(rel_end);
+            out_slab.member_seq_ids.push(None);
+            row_scratch.row_spans.push(EmittedRowSpan::full_length(0));
+            continue;
+        }
+
+        let u_idx = proj_ctx.chain_plan.unique_seq_idx(chain_idx);
+        let Some(slot) = plan.slot_for_unique(u_idx) else {
+            out_slab.buf.truncate(seq_start);
+            out_slab.row_chain_seq_ends.truncate(ends_start);
+            out_slab.member_seq_ids.truncate(ids_start);
+            return Ok(());
+        };
+        let winner = amb_scratch.scored_cands[winning_assignment[slot]];
+        emitted_tuple[chain_idx] = Some(winner.cand);
+
+        let row_span = emit_single_winning_chain(
+            proj_ctx,
+            chain_idx,
+            u_idx,
+            winner,
+            &amb_scratch.cand_a3m_buf,
+            out_slab,
+            row_scratch,
+        )?;
+        sum_pre_pct += u32::from(winner.cand.pct_id);
+        present_count += 1;
+        let rel_end = u32::try_from(out_slab.buf.len() - seq_start)
+            .map_err(|_| anyhow::anyhow!("PairedMsaSlab row_chain_seq_end exceeds u32::MAX"))?;
+        out_slab.row_chain_seq_ends.push(rel_end);
+        out_slab.member_seq_ids.push(Some(winner.cand.seq_id));
+        row_scratch.row_spans.push(row_span);
+    }
+
+    let seq_len = out_slab.buf.len() - seq_start;
+    let header_start = out_slab.buf.len();
+    write_paired_row_header_into(
+        proj_ctx,
+        sp.tax_id,
+        &emitted_tuple[..num_chains],
+        &row_scratch.row_spans,
+        &mut out_slab.buf,
+    );
+    let header_len = out_slab.buf.len() - header_start;
+
+    let row_mean_pct = rounded_mean_pct(sum_pre_pct, present_count, sp.best_mean_pct_id);
+
+    out_slab.push_checked_span(PairedRowSpanInput {
+        tax_id: sp.tax_id,
+        mean_pct_id: Percentage::new(row_mean_pct).unwrap_or(Percentage::FULL),
+        present_chains: sp.present_chains,
+        present_chain_mask: sp.present_chain_mask,
+        header_start,
+        header_len,
+        seq_start,
+        seq_len,
+    })
+}
+
 fn resolve_ambiguous_species_row_into<S: VaultStorage>(
     proj_ctx: &RowProjectionContext<'_, S>,
     ambiguous: &AmbiguousSpeciesCsr,
@@ -598,41 +1646,17 @@ fn resolve_ambiguous_species_row_into<S: VaultStorage>(
     pmi_model: Option<&InterChainPmiModel>,
     out_slab: &mut PairedMsaSlab,
     row_scratch: &mut TupleRowScratch,
+    amb_scratch: &mut AmbiguousDecodeScratch,
 ) -> anyhow::Result<()> {
     let t_range = ambiguous.tuple_range(sp.species_idx);
-    if pmi_model.is_none() || t_range.len() <= 1 {
-        for t_idx in t_range {
-            let tuple = ambiguous.tuple_slice(t_idx);
-            let mean_pct = ambiguous.tuple_mean_pct_ids[t_idx];
-            if project_candidate_tuple_row_into(
-                proj_ctx,
-                ProjectedRowMeta {
-                    tax_id: sp.tax_id,
-                    mean_pct_id: mean_pct,
-                    present_chains: sp.present_chains,
-                    present_chain_mask: sp.present_chain_mask,
-                },
-                tuple,
-                out_slab,
-                row_scratch,
-            )? {
-                return Ok(());
-            }
-        }
+    if t_range.is_empty() {
         return Ok(());
     }
-
-    let model = pmi_model.unwrap_or_else(|| unreachable!());
-    let total_q_len: usize = proj_ctx.chains.iter().map(|c| c.residues.len()).sum();
-    let mut best_ord_tuple: Option<(f32, usize)> = None;
-    let mut cand_slab = PairedMsaSlab::with_num_chains(out_slab.num_chains);
-    let mut ref_cols = Vec::with_capacity(total_q_len);
-
-    for (ord, t_idx) in t_range.enumerate() {
+    if t_range.len() == 1 {
+        let t_idx = t_range.start;
         let tuple = ambiguous.tuple_slice(t_idx);
         let mean_pct = ambiguous.tuple_mean_pct_ids[t_idx];
-        let row_idx = cand_slab.len();
-        if !project_candidate_tuple_row_into(
+        let _ = project_candidate_tuple_row_into(
             proj_ctx,
             ProjectedRowMeta {
                 tax_id: sp.tax_id,
@@ -641,47 +1665,53 @@ fn resolve_ambiguous_species_row_into<S: VaultStorage>(
                 present_chain_mask: sp.present_chain_mask,
             },
             tuple,
-            &mut cand_slab,
+            out_slab,
             row_scratch,
-        )? {
-            continue;
-        }
-        extract_reference_column_residues(cand_slab.row_seq(row_idx), total_q_len, &mut ref_cols);
-        let pmi_score = model.score_concatenated_row(&ref_cols);
-        // Combine mean sequence identity with inter-chain co-evolutionary PMI score; small ordinal tie-breaker favors BestIdentity tuple 0.
-        #[expect(clippy::cast_precision_loss, reason = "ord <= 4 fits in f32")]
-        let combined = f32::from(mean_pct) + pmi_score * 8.0 - (ord as f32) * 1e-4;
-        if best_ord_tuple.is_none_or(|(best_s, _)| combined > best_s) {
-            best_ord_tuple = Some((combined, row_idx));
-        }
+        )?;
+        return Ok(());
     }
 
-    let Some((_, best_idx)) = best_ord_tuple else {
+    let plan = ActiveUniqueSpeciesPlan::build(proj_ctx, sp);
+    if plan.num_active_unique == 0 {
+        return Ok(());
+    }
+    if !decode_and_score_ambiguous_slots(
+        proj_ctx,
+        ambiguous,
+        &plan,
+        sp.species_idx,
+        pmi_model.is_some(),
+        amb_scratch,
+        &mut row_scratch.direct_a3m,
+    )? {
+        return Ok(());
+    }
+
+    let Some(base_assignment) = find_bsr_optimal_disjoint_assignment(proj_ctx, &plan, amb_scratch)
+    else {
         return Ok(());
     };
-    let best_span = cand_slab.rows[best_idx];
-    let hdr = cand_slab.row_header(best_idx).as_bytes();
-    let seq = cand_slab.row_seq(best_idx);
-    let seq_start = out_slab.buf.len();
-    out_slab.buf.extend_from_slice(seq);
-    let hdr_start = out_slab.buf.len();
-    out_slab.buf.extend_from_slice(hdr);
-    out_slab
-        .member_seq_ids
-        .extend_from_slice(cand_slab.row_member_seq_ids(best_idx));
-    out_slab
-        .row_chain_seq_ends
-        .extend_from_slice(cand_slab.row_chain_seq_ends_slice(best_idx));
-    out_slab.push_checked_span(PairedRowSpanInput {
-        tax_id: best_span.tax_id,
-        mean_pct_id: best_span.mean_pct_id,
-        present_chains: best_span.present_chains,
-        present_chain_mask: best_span.present_chain_mask,
-        header_start: hdr_start,
-        header_len: hdr.len(),
-        seq_start,
-        seq_len: seq.len(),
-    })
+
+    let winning_assignment = match pmi_model {
+        Some(model) => rerank_disjoint_assignments_with_pmi(
+            proj_ctx,
+            &plan,
+            model,
+            base_assignment,
+            amb_scratch,
+        ),
+        None => base_assignment,
+    };
+
+    emit_winning_ambiguous_assignment(
+        proj_ctx,
+        sp,
+        &plan,
+        winning_assignment,
+        amb_scratch,
+        out_slab,
+        row_scratch,
+    )
 }
 
 pub(super) fn extract_reference_column_residues(
