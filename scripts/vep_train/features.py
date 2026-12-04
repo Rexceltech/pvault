@@ -30,6 +30,7 @@ from .constants import (
     NO_TIER_SLOT,
     NUM_AA_CHANNELS,
     NUM_AUX_CONT_CHANNELS,
+    NUM_DEPTH_TIERS,
     NUM_KINGDOM_RATE_CHANNELS,
     NUM_PHYLO_SHELLS,
     NUM_PVTOPO_STATES,
@@ -780,10 +781,12 @@ def build_compact_sample_numpy(
             off += NUM_AA_CHANNELS
         # Advance past shell_present (3) which was written at shell_present_base
         off += NUM_PHYLO_SHELLS
-        # shell_log1p_neff (3)
-        for sh in range(NUM_PHYLO_SHELLS):
-            val = float(shell_log1p_all[t_idx * NUM_PHYLO_SHELLS + sh])
-            base_node[:, off + sh] = min(max(val, 0.0) / 6.0, 2.0) * col_f
+        # shell_log1p_neff (3) — indexed strictly by deduplicated tier slot `dt_idx = tier_dedup_map[t_idx]`
+        dt_idx = int(rec["tier_dedup_map"][t_idx])
+        if dt_idx != NO_TIER_SLOT and 0 <= dt_idx < NUM_DEPTH_TIERS:
+            for sh in range(NUM_PHYLO_SHELLS):
+                val = float(shell_log1p_all[dt_idx * NUM_PHYLO_SHELLS + sh])
+                base_node[:, off + sh] = min(max(val, 0.0) / 6.0, 2.0) * col_f
         off += NUM_PHYLO_SHELLS
         # tier_log1p_neff (1)
         base_node[:, off] = tier_log1p_scaled * col_f

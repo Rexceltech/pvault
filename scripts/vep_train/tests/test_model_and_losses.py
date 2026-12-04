@@ -192,7 +192,18 @@ class TestFeaturesAndDualGraphNoTorch(unittest.TestCase):
                 for ep in range(20):
                     c = build_compact_sample_numpy(s_3d_only, is_training=True, rng=make_sample_rng(42, ep, 0))
                     self.assertEqual(c.regime, ModalityRegime.STRUCT_3D_ONLY)
-                del s0, s_msa_only, s_3d_only, rec_no3d, rec_nomsa
+
+                # Regression: deduplicated tier_dedup_map=[0,0,0] must read shell_log1p_neff_f16[0:3] under FULL tier!
+                rec_dedup = s0.record.copy()
+                rec_dedup["tier_dedup_map"] = np.array([0, 0, 0], dtype=np.uint8)
+                rec_dedup["shell_log1p_neff_f16"] = np.array([3.0, 2.4, 1.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float16)
+                s_dedup = replace(s0, record=rec_dedup)
+                c_dedup = build_compact_sample_numpy(s_dedup, is_training=False, forced_regime=ModalityRegime.DUAL_3D_MSA)
+                # shell_log1p_neff channels live at offset 35 (3D) + 60 (shells) + 3 (present) = 98..101
+                self.assertAlmostEqual(float(c_dedup.base_node_feat[0, 98]), 3.0 / 6.0, places=3)
+                self.assertAlmostEqual(float(c_dedup.base_node_feat[0, 99]), 2.4 / 6.0, places=3)
+                self.assertAlmostEqual(float(c_dedup.base_node_feat[0, 100]), 1.2 / 6.0, places=3)
+                del s0, s_msa_only, s_3d_only, s_dedup, rec_no3d, rec_nomsa, rec_dedup
 
 
 @unittest.skipUnless(_HAS_TORCH, "PyTorch not installed")
@@ -482,7 +493,9 @@ class TestModelLossesAndResumeTorch(unittest.TestCase):
                     device=torch.device("cpu"), resume_path=out_dir / "last.pt",
                 )
 
-            # Resuming from best.pt (which lacks ema_meta) MUST preserve EMA weights rather than random init!
+            # Resuming from best.pt (which lacks ema_meta) MUST preserve EMA weights & ema.num_updates >= global_step!
+            best_loaded = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
+            prev_step = int(best_loaded["global_step"])
             tcfg3 = VepTrainConfig(
                 val_fold=1, epochs=3, lr=1e-3, lr_min=1e-4, warmup_steps=2,
                 ema_decay=0.9, amp="none", num_workers=0, seed=999,
@@ -494,6 +507,8 @@ class TestModelLossesAndResumeTorch(unittest.TestCase):
             )
             self.assertEqual(res3["epochs_completed"], 3)
             self.assertTrue(np.isfinite(res3["best_val_nll"]))
+            last3 = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
+            self.assertGreater(int(last3["ema_meta"]["num_updates"]), prev_step)
 
     def test_vectorized_auroc_with_ties(self) -> None:
         from vep_train.evaluate import compute_auroc_numpy

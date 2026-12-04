@@ -617,12 +617,14 @@ def train_vep_model(
                 for name, sp in ema.shadow.items():
                     if name in ema_sd:
                         sp.copy_(ema_sd[name].to(dtype=torch.float32, device=device))
+                ema.num_updates = max(int(ckpt.get("global_step", 0)), 0)
             else:
                 # Sync EMA shadow from loaded model weights so untrained random init never leaks into EMA
                 for name, param in unwrap_model(model).named_parameters():
                     sp = ema.shadow.get(name)
                     if sp is not None:
                         sp.copy_(param.detach().to(dtype=torch.float32, device=device))
+                ema.num_updates = max(int(ckpt.get("global_step", 0)), 0)
         if ckpt.get("optimizer_state_dict") is not None:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         if ckpt.get("scheduler_state_dict") is not None:
