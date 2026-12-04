@@ -450,9 +450,6 @@ pub(super) fn step_score_only_row_uniform_wasm_simd128(
         let v_2e_ext = i32x4_splat(params.e_ext.saturating_mul(2));
         let v_neg_inf = i32x4_splat(params.neg_inf);
 
-        // SAFETY: `c + 4 <= inner_len` and `inner_len <= min(h_row.len() - 1, f_row.len() - 1)`
-        // guarantee that `h_ptr` and `f_ptr` have at least `c + 5` initialized `i32` elements,
-        // so 4-lane `v128_load` / `v128_store` at `c` and `c + 1` and `*h_ptr.add(c + 4)` are in-bounds.
         while c + 4 <= inner_len {
             let v_sub = i32x4(
                 sub_lut[centroid_inner[c].as_usize()],
@@ -460,6 +457,9 @@ pub(super) fn step_score_only_row_uniform_wasm_simd128(
                 sub_lut[centroid_inner[c + 2].as_usize()],
                 sub_lut[centroid_inner[c + 3].as_usize()],
             );
+            // SAFETY: `c + 4 <= inner_len` and `inner_len <= min(h_row.len() - 1, f_row.len() - 1)`
+            // guarantee that `h_ptr` and `f_ptr` have at least `c + 5` initialized `i32` elements,
+            // so 4-lane `v128_load` / `v128_store` at `c` and `c + 1` and `*h_ptr.add(c + 4)` are in-bounds.
             unsafe {
                 let next_prev_h_diag = *h_ptr.add(c + 4);
                 let h_diag_raw = v128_load(h_ptr.add(c).cast::<v128>());

@@ -279,15 +279,18 @@ pub const fn first_mismatch_offset_scalar(a: &[u8], b: &[u8]) -> usize {
 
 /// Returns the index of the first differing byte between `a` and `b` (or `a.len().min(b.len())`
 /// if all bytes match) using 32-byte `AVX2` (`_mm256_cmpeq_epi8` + `trailing_zeros`), 16-byte
-/// `aarch64` `NEON` (`veorq_u8` + `vmaxvq_u32`), and 8-byte `u64` SWAR word comparisons
-/// (`(wa ^ wb).trailing_zeros() / 8`).
+/// `aarch64` `NEON` (`veorq_u8` + `vmaxvq_u32`), 16-byte `wasm32` `simd128` (`i8x16_eq` +
+/// `i8x16_bitmask`), and 8-byte `u64` SWAR word comparisons (`(wa ^ wb).trailing_zeros() / 8`).
 #[inline]
 #[must_use]
 #[cfg_attr(
-    all(target_arch = "x86_64", target_feature = "avx2"),
+    any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ),
     expect(
         clippy::cast_ptr_alignment,
-        reason = "_mm256_loadu_si256 supports arbitrary unaligned byte addresses"
+        reason = "_mm256_loadu_si256 and v128_load support arbitrary unaligned byte addresses"
     )
 )]
 pub fn first_mismatch_offset(a: &[u8], b: &[u8]) -> usize {
@@ -348,6 +351,23 @@ pub fn first_mismatch_offset(a: &[u8], b: &[u8]) -> usize {
         }
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, v128, v128_load};
+        while idx + 16 <= n {
+            // SAFETY: `idx + 16 <= n` guarantees 16 readable bytes at `pa.add(idx)` and `pb.add(idx)`.
+            let eq_mask = unsafe {
+                let va = v128_load(pa.add(idx).cast::<v128>());
+                let vb = v128_load(pb.add(idx).cast::<v128>());
+                i8x16_bitmask(i8x16_eq(va, vb))
+            };
+            if eq_mask != u16::MAX {
+                return idx + (!eq_mask).trailing_zeros() as usize;
+            }
+            idx += 16;
+        }
+    }
+
     while idx + 8 <= n {
         // SAFETY: `idx + 8 <= n` guarantees 8 readable bytes at `pa.add(idx)` and `pb.add(idx)`.
         let diff = unsafe {
@@ -374,6 +394,144 @@ pub fn first_mismatch_offset(a: &[u8], b: &[u8]) -> usize {
 // Cross-ISA Cluster Biophysics Envelope Reduction (`minmax_raw_seq_biophys`)
 // ============================================================================
 
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+const _: () = {
+    assert!(core::mem::size_of::<RawSeqBiophys>() == 14);
+    assert!(core::mem::align_of::<RawSeqBiophys>() == 1);
+    assert!(core::mem::offset_of!(RawSeqBiophys, pi_q) == 0);
+    assert!(core::mem::offset_of!(RawSeqBiophys, gravy_q) == 1);
+    assert!(core::mem::offset_of!(RawSeqBiophys, charge_q) == 2);
+    assert!(core::mem::offset_of!(RawSeqBiophys, entropy_q) == 3);
+    assert!(core::mem::offset_of!(RawSeqBiophys, ai_q) == 4);
+    assert!(core::mem::offset_of!(RawSeqBiophys, cys) == 5);
+    assert!(core::mem::offset_of!(RawSeqBiophys, pro) == 6);
+    assert!(core::mem::offset_of!(RawSeqBiophys, trp_tyr) == 7);
+    assert!(core::mem::offset_of!(RawSeqBiophys, aromatic_pct_q) == 8);
+    assert!(core::mem::offset_of!(RawSeqBiophys, fcr_q) == 9);
+    assert!(core::mem::offset_of!(RawSeqBiophys, a280_q) == 10);
+    assert!(core::mem::offset_of!(RawSeqBiophys, max_hydro_19_q) == 11);
+    assert!(core::mem::offset_of!(RawSeqBiophys, topology_q) == 12);
+    assert!(core::mem::offset_of!(RawSeqBiophys, longest_idr) == 13);
+};
+
+// Fan `topology_q` (byte 12) out into spare lanes 14 and 15 so `tm` (`0x0F`), `cc` (`0x70`),
+// and `sp` (`0x80`) reduce independently alongside all 13 scalar fields in one 16-byte SIMD lane.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+const BIOPHYS_SHUF_TOPO: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 12, 12];
+
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+const BIOPHYS_MASK_TOPO: [u8; 16] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0xFF, 0x70, 0x80,
+];
+
+// Order-preserving `i8 -> u8` bias (`^ 0x80`) on signed lanes `1 (gravy_q)`, `2 (charge_q)`,
+// and `11 (max_hydro_19_q)`.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+const BIOPHYS_SIGN_FLIP: [u8; 16] = [0, 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0];
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm_loadu_si128 and _mm_storeu_si128 support arbitrary unaligned byte addresses"
+)]
+unsafe fn minmax_raw_seq_biophys_avx2(members: &[RawSeqBiophys]) -> (RawSeqBiophys, RawSeqBiophys) {
+    use core::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_max_epu8, _mm_min_epu8, _mm_storeu_si128, _mm_xor_si128,
+        _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi128_si256,
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_max_epu8,
+        _mm256_min_epu8, _mm256_shuffle_epi8, _mm256_xor_si256,
+    };
+
+    let n = members.len();
+    debug_assert!(n >= 3);
+    let base = members.as_ptr().cast::<u8>();
+    let mut min_buf = [0u8; 16];
+    let mut max_buf = [0u8; 16];
+    let mut i = 2usize;
+
+    // SAFETY: Caller guarantees `target_feature = "avx2"` and `n >= 3`, so `members` spans
+    // `14 * n >= 42` contiguous initialized bytes. For every pair `(k, k + 1)` with `k + 2 < n`,
+    // `(k + 1) * 14 + 16 <= (n - 2) * 14 + 16 = 14 * n - 12 < 14 * n`, so both 16-byte unaligned
+    // loads (`base.add(k * 14)` and `base.add((k + 1) * 14)`) are strictly in-bounds.
+    unsafe {
+        let v_shuf128 = _mm_loadu_si128(BIOPHYS_SHUF_TOPO.as_ptr().cast::<__m128i>());
+        let v_mask128 = _mm_loadu_si128(BIOPHYS_MASK_TOPO.as_ptr().cast::<__m128i>());
+        let v_sign128 = _mm_loadu_si128(BIOPHYS_SIGN_FLIP.as_ptr().cast::<__m128i>());
+        let v_shuf256 = _mm256_broadcastsi128_si256(v_shuf128);
+        let v_mask256 = _mm256_broadcastsi128_si256(v_mask128);
+        let v_sign256 = _mm256_broadcastsi128_si256(v_sign128);
+
+        let lo0 = _mm_loadu_si128(base.cast::<__m128i>());
+        let hi0 = _mm_loadu_si128(base.add(14).cast::<__m128i>());
+        let pair0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo0), hi0);
+        let first = _mm256_xor_si256(
+            _mm256_and_si256(_mm256_shuffle_epi8(pair0, v_shuf256), v_mask256),
+            v_sign256,
+        );
+        let mut v_min = first;
+        let mut v_max = first;
+
+        while i + 2 < n {
+            let lo = _mm_loadu_si128(base.add(i * 14).cast::<__m128i>());
+            let hi = _mm_loadu_si128(base.add((i + 1) * 14).cast::<__m128i>());
+            let pair = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+            let cur = _mm256_xor_si256(
+                _mm256_and_si256(_mm256_shuffle_epi8(pair, v_shuf256), v_mask256),
+                v_sign256,
+            );
+            v_min = _mm256_min_epu8(v_min, cur);
+            v_max = _mm256_max_epu8(v_max, cur);
+            i += 2;
+        }
+
+        let min_128 = _mm_xor_si128(
+            _mm_min_epu8(
+                _mm256_castsi256_si128(v_min),
+                _mm256_extracti128_si256::<1>(v_min),
+            ),
+            v_sign128,
+        );
+        let max_128 = _mm_xor_si128(
+            _mm_max_epu8(
+                _mm256_castsi256_si128(v_max),
+                _mm256_extracti128_si256::<1>(v_max),
+            ),
+            v_sign128,
+        );
+        _mm_storeu_si128(min_buf.as_mut_ptr().cast::<__m128i>(), min_128);
+        _mm_storeu_si128(max_buf.as_mut_ptr().cast::<__m128i>(), max_128);
+    }
+
+    min_buf[12] |= min_buf[14] | min_buf[15];
+    max_buf[12] |= max_buf[14] | max_buf[15];
+    let mut min_b: RawSeqBiophys = bytemuck::pod_read_unaligned(&min_buf[..14]);
+    let mut max_b: RawSeqBiophys = bytemuck::pod_read_unaligned(&max_buf[..14]);
+    for &tail in &members[i..] {
+        min_b = min_b.min_elem(tail);
+        max_b = max_b.max_elem(tail);
+    }
+    (min_b, max_b)
+}
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline]
 #[must_use]
@@ -381,36 +539,6 @@ fn minmax_raw_seq_biophys_neon(members: &[RawSeqBiophys]) -> (RawSeqBiophys, Raw
     use core::arch::aarch64::{
         vandq_u8, veorq_u8, vld1q_u8, vmaxq_u8, vminq_u8, vqtbl1q_u8, vst1q_u8,
     };
-
-    const _: () = {
-        assert!(core::mem::size_of::<RawSeqBiophys>() == 14);
-        assert!(core::mem::align_of::<RawSeqBiophys>() == 1);
-        assert!(core::mem::offset_of!(RawSeqBiophys, pi_q) == 0);
-        assert!(core::mem::offset_of!(RawSeqBiophys, gravy_q) == 1);
-        assert!(core::mem::offset_of!(RawSeqBiophys, charge_q) == 2);
-        assert!(core::mem::offset_of!(RawSeqBiophys, entropy_q) == 3);
-        assert!(core::mem::offset_of!(RawSeqBiophys, ai_q) == 4);
-        assert!(core::mem::offset_of!(RawSeqBiophys, cys) == 5);
-        assert!(core::mem::offset_of!(RawSeqBiophys, pro) == 6);
-        assert!(core::mem::offset_of!(RawSeqBiophys, trp_tyr) == 7);
-        assert!(core::mem::offset_of!(RawSeqBiophys, aromatic_pct_q) == 8);
-        assert!(core::mem::offset_of!(RawSeqBiophys, fcr_q) == 9);
-        assert!(core::mem::offset_of!(RawSeqBiophys, a280_q) == 10);
-        assert!(core::mem::offset_of!(RawSeqBiophys, max_hydro_19_q) == 11);
-        assert!(core::mem::offset_of!(RawSeqBiophys, topology_q) == 12);
-        assert!(core::mem::offset_of!(RawSeqBiophys, longest_idr) == 13);
-    };
-
-    // Fan `topology_q` (byte 12) out into spare lanes 14 and 15 so tm (`0x0F`), cc (`0x70`),
-    // and sp (`0x80`) reduce independently alongside all 13 scalar fields in one NEON vector.
-    const SHUF_TOPO: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 12, 12];
-    const MASK_TOPO: [u8; 16] = [
-        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0xFF, 0x70,
-        0x80,
-    ];
-    // Order-preserving `i8 -> u8` bias (`^ 0x80`) on signed lanes `1 (gravy_q)`, `2 (charge_q)`,
-    // and `11 (max_hydro_19_q)`.
-    const SIGN_FLIP: [u8; 16] = [0, 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0];
 
     let n = members.len();
     debug_assert!(n >= 2);
@@ -422,9 +550,9 @@ fn minmax_raw_seq_biophys_neon(members: &[RawSeqBiophys]) -> (RawSeqBiophys, Raw
     // For every `i in 0..(n - 1)`, `i * 14 + 16 <= (n - 2) * 14 + 16 = n * 14 - 12 < n * 14`,
     // so every 16-byte `vld1q_u8` read at `base.add(i * 14)` is strictly in-bounds.
     unsafe {
-        let v_shuf = vld1q_u8(SHUF_TOPO.as_ptr());
-        let v_mask = vld1q_u8(MASK_TOPO.as_ptr());
-        let v_sign = vld1q_u8(SIGN_FLIP.as_ptr());
+        let v_shuf = vld1q_u8(BIOPHYS_SHUF_TOPO.as_ptr());
+        let v_mask = vld1q_u8(BIOPHYS_MASK_TOPO.as_ptr());
+        let v_sign = vld1q_u8(BIOPHYS_SIGN_FLIP.as_ptr());
 
         let first = veorq_u8(vandq_u8(vqtbl1q_u8(vld1q_u8(base), v_shuf), v_mask), v_sign);
         let mut v_min = first;
@@ -453,17 +581,78 @@ fn minmax_raw_seq_biophys_neon(members: &[RawSeqBiophys]) -> (RawSeqBiophys, Raw
     (min_b.min_elem(last), max_b.max_elem(last))
 }
 
-/// Computes the element-wise `(min, max)` envelope across a non-empty slice of [`RawSeqBiophys`] records.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
 #[must_use]
-pub fn minmax_raw_seq_biophys(members: &[RawSeqBiophys]) -> (RawSeqBiophys, RawSeqBiophys) {
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "v128_load and v128_store support arbitrary unaligned byte addresses"
+)]
+fn minmax_raw_seq_biophys_wasm_simd128(
+    members: &[RawSeqBiophys],
+) -> (RawSeqBiophys, RawSeqBiophys) {
+    use core::arch::wasm32::{
+        i8x16_swizzle, u8x16_max, u8x16_min, v128, v128_and, v128_load, v128_store, v128_xor,
+    };
+
+    let n = members.len();
+    debug_assert!(n >= 2);
+    let base = members.as_ptr().cast::<u8>();
+    let mut min_buf = [0u8; 16];
+    let mut max_buf = [0u8; 16];
+
+    // SAFETY: `n >= 2` guarantees `members` spans `n * 14 >= 28` contiguous initialized bytes.
+    // For every `i in 0..(n - 1)`, `i * 14 + 16 <= (n - 2) * 14 + 16 = n * 14 - 12 < n * 14`,
+    // so every 16-byte `v128_load` read at `base.add(i * 14)` is strictly in-bounds.
+    unsafe {
+        let v_shuf = v128_load(BIOPHYS_SHUF_TOPO.as_ptr().cast::<v128>());
+        let v_mask = v128_load(BIOPHYS_MASK_TOPO.as_ptr().cast::<v128>());
+        let v_sign = v128_load(BIOPHYS_SIGN_FLIP.as_ptr().cast::<v128>());
+
+        let first = v128_xor(
+            v128_and(
+                i8x16_swizzle(v128_load(base.cast::<v128>()), v_shuf),
+                v_mask,
+            ),
+            v_sign,
+        );
+        let mut v_min = first;
+        let mut v_max = first;
+
+        let mut i = 1usize;
+        while i + 1 < n {
+            let cur = v128_xor(
+                v128_and(
+                    i8x16_swizzle(v128_load(base.add(i * 14).cast::<v128>()), v_shuf),
+                    v_mask,
+                ),
+                v_sign,
+            );
+            v_min = u8x16_min(v_min, cur);
+            v_max = u8x16_max(v_max, cur);
+            i += 1;
+        }
+
+        v128_store(min_buf.as_mut_ptr().cast::<v128>(), v128_xor(v_min, v_sign));
+        v128_store(max_buf.as_mut_ptr().cast::<v128>(), v128_xor(v_max, v_sign));
+    }
+
+    min_buf[12] |= min_buf[14] | min_buf[15];
+    max_buf[12] |= max_buf[14] | max_buf[15];
+    let min_b: RawSeqBiophys = bytemuck::pod_read_unaligned(&min_buf[..14]);
+    let max_b: RawSeqBiophys = bytemuck::pod_read_unaligned(&max_buf[..14]);
+    let last = members[n - 1];
+    (min_b.min_elem(last), max_b.max_elem(last))
+}
+
+/// Scalar reference implementation for computing the element-wise `(min, max)` envelope across a
+/// slice of [`RawSeqBiophys`] records.
+#[inline]
+#[must_use]
+pub fn minmax_raw_seq_biophys_scalar(members: &[RawSeqBiophys]) -> (RawSeqBiophys, RawSeqBiophys) {
     let Some(&first) = members.first() else {
         return (RawSeqBiophys::default(), RawSeqBiophys::default());
     };
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    if members.len() >= 2 {
-        return minmax_raw_seq_biophys_neon(members);
-    }
     let mut min_b = first;
     let mut max_b = first;
     for &b in &members[1..] {
@@ -471,6 +660,35 @@ pub fn minmax_raw_seq_biophys(members: &[RawSeqBiophys]) -> (RawSeqBiophys, RawS
         max_b = max_b.max_elem(b);
     }
     (min_b, max_b)
+}
+
+/// Computes the element-wise `(min, max)` envelope across a non-empty slice of [`RawSeqBiophys`]
+/// records using `x86_64` `AVX2`, `aarch64` `NEON`, `wasm32` `simd128`, or scalar reduction.
+#[inline]
+#[must_use]
+pub fn minmax_raw_seq_biophys(members: &[RawSeqBiophys]) -> (RawSeqBiophys, RawSeqBiophys) {
+    if members.is_empty() {
+        return (RawSeqBiophys::default(), RawSeqBiophys::default());
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if members.len() >= 3 {
+        // SAFETY: `target_feature = "avx2"` is enabled on this build and `members.len() >= 3`.
+        return unsafe { minmax_raw_seq_biophys_avx2(members) };
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    if members.len() >= 3 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime `avx2` support verified via `is_x86_feature_detected!` and `members.len() >= 3`.
+        return unsafe { minmax_raw_seq_biophys_avx2(members) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if members.len() >= 2 {
+        return minmax_raw_seq_biophys_neon(members);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if members.len() >= 2 {
+        return minmax_raw_seq_biophys_wasm_simd128(members);
+    }
+    minmax_raw_seq_biophys_scalar(members)
 }
 
 // ============================================================================
@@ -1531,7 +1749,7 @@ pub(super) fn eval_u32_adj_diff_range_mask64_exact_neon(
         let v_span = vdupq_n_u32(hi.wrapping_sub(lo));
         let v_bits = vld1q_u32(BIT_WEIGHTS_U32.as_ptr());
         while q < 16 {
-            let nib_active = ((active_mask >> (q * 4)) as u8) & 0x0F;
+            let nib_active = u8::try_from((active_mask >> (q * 4)) & 0x0F).unwrap_or(0);
             if nib_active != 0 {
                 let base = q * 4;
                 let v_cur = vld1q_u32(ptr.add(base));
@@ -1572,7 +1790,7 @@ pub(super) fn eval_u32_adj_diff_range_mask64_exact_wasm(
     // `ptr.add(base)` and `ptr.add(base + 1)` each address 4 initialized `u32` lanes.
     unsafe {
         while q < 16 {
-            let nib_active = ((active_mask >> (q * 4)) as u8) & 0x0F;
+            let nib_active = u8::try_from((active_mask >> (q * 4)) & 0x0F).unwrap_or(0);
             if nib_active != 0 {
                 let base = q * 4;
                 let v_cur = v128_load(ptr.add(base).cast::<v128>());

@@ -74,6 +74,15 @@ pub struct TraceMatrixI16Scratch<'a> {
     pub trace: &'a mut [u8],
 }
 
+macro_rules! pack_trace_byte_body {
+    ($diag:expr, $best_gap:expr, $f_curr:expr, $e_curr:expr, $ext_e:expr, $ext_f:expr) => {{
+        let is_gap = ($diag < $best_gap) as u8;
+        let is_ins = ($f_curr < $e_curr) as u8;
+        let pred = is_gap + (is_gap & is_ins);
+        pred | (($ext_e as u8) << 2) | (($ext_f as u8) << 3)
+    }};
+}
+
 /// Branchlessly encodes the Gotoh `H` predecessor state (`0 = MatchOrSub`, `1 = DeleteFromQuery`,
 /// `2 = InsertInCentroid`) and `(ext_e, ext_f)` trace bitflags into a single `u8`.
 #[inline]
@@ -86,17 +95,14 @@ pub(crate) const fn pack_trace_byte_i32(
     ext_e: bool,
     ext_f: bool,
 ) -> u8 {
-    let is_gap = (diag < best_gap) as u8;
-    let is_ins = (f_curr < e_curr) as u8;
-    let pred = is_gap + (is_gap & is_ins);
-    pred | ((ext_e as u8) << 2) | ((ext_f as u8) << 3)
+    pack_trace_byte_body!(diag, best_gap, f_curr, e_curr, ext_e, ext_f)
 }
 
 /// Branchlessly encodes 16-bit Gotoh `H` predecessor and `(ext_e, ext_f)` trace bitflags into a
-/// single `u8` by forwarding to [`pack_trace_byte_i32`].
+/// single `u8` using the shared `pack_trace_byte_body!` SSOT without `i16 -> i32` widening.
 #[inline]
 #[must_use]
-pub(crate) fn pack_trace_byte_i16(
+pub(crate) const fn pack_trace_byte_i16(
     diag: i16,
     best_gap: i16,
     f_curr: i16,
@@ -104,14 +110,7 @@ pub(crate) fn pack_trace_byte_i16(
     ext_e: bool,
     ext_f: bool,
 ) -> u8 {
-    pack_trace_byte_i32(
-        i32::from(diag),
-        i32::from(best_gap),
-        i32::from(f_curr),
-        i32::from(e_curr),
-        ext_e,
-        ext_f,
-    )
+    pack_trace_byte_body!(diag, best_gap, f_curr, e_curr, ext_e, ext_f)
 }
 
 /// Verifies closed-form `i64` non-saturation and sentinel headroom preconditions required for

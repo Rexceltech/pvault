@@ -891,3 +891,125 @@ fn ekeberg_pair_ge_80pct_simd_matches_scalar_across_lengths_bytes_and_thresholds
         ekeberg_pair_ge_80pct_scalar(&mixed_a, &mixed_b, 32, 24)
     );
 }
+
+#[test]
+fn minmax_raw_seq_biophys_matches_scalar_across_lengths() {
+    assert_eq!(
+        minmax_raw_seq_biophys(&[]),
+        (RawSeqBiophys::default(), RawSeqBiophys::default())
+    );
+
+    let make_record = |idx: usize| -> RawSeqBiophys {
+        let mut bytes = [0u8; 14];
+        let mut state = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+        for b in &mut bytes {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            *b = (state >> 56) as u8;
+        }
+        bytemuck::pod_read_unaligned(&bytes)
+    };
+
+    for len in (0usize..=35).chain([63, 64, 65, 512, 1025]) {
+        let records: Vec<RawSeqBiophys> = (0..len).map(make_record).collect();
+        assert_eq!(
+            minmax_raw_seq_biophys(&records),
+            minmax_raw_seq_biophys_scalar(&records),
+            "minmax_raw_seq_biophys mismatch at len={len}"
+        );
+    }
+}
+
+#[test]
+fn minmax_raw_seq_biophys_matches_scalar_on_extremes_and_topology_bits() {
+    let extremes = [
+        RawSeqBiophys {
+            pi_q: 0,
+            gravy_q: i8::MIN,
+            charge_q: i8::MAX,
+            entropy_q: 0,
+            ai_q: u8::MAX,
+            cys: 0,
+            pro: u8::MAX,
+            trp_tyr: 127,
+            aromatic_pct_q: 128,
+            fcr_q: 0,
+            a280_q: u8::MAX,
+            max_hydro_19_q: -1,
+            topology_q: 0x0F, // tm=15, cc=0, sp=0
+            longest_idr: 0,
+        },
+        RawSeqBiophys {
+            pi_q: u8::MAX,
+            gravy_q: i8::MAX,
+            charge_q: i8::MIN,
+            entropy_q: u8::MAX,
+            ai_q: 0,
+            cys: u8::MAX,
+            pro: 0,
+            trp_tyr: 128,
+            aromatic_pct_q: 127,
+            fcr_q: u8::MAX,
+            a280_q: 0,
+            max_hydro_19_q: 0,
+            topology_q: 0x70, // tm=0, cc=7, sp=0
+            longest_idr: u8::MAX,
+        },
+        RawSeqBiophys {
+            pi_q: 127,
+            gravy_q: -1,
+            charge_q: 0,
+            entropy_q: 128,
+            ai_q: 127,
+            cys: 128,
+            pro: 127,
+            trp_tyr: 0,
+            aromatic_pct_q: u8::MAX,
+            fcr_q: 127,
+            a280_q: 128,
+            max_hydro_19_q: i8::MIN,
+            topology_q: 0x80, // tm=0, cc=0, sp=1
+            longest_idr: 128,
+        },
+        RawSeqBiophys {
+            pi_q: 128,
+            gravy_q: 0,
+            charge_q: -1,
+            entropy_q: 127,
+            ai_q: 128,
+            cys: 127,
+            pro: 128,
+            trp_tyr: u8::MAX,
+            aromatic_pct_q: 0,
+            fcr_q: 128,
+            a280_q: 127,
+            max_hydro_19_q: i8::MAX,
+            topology_q: 0x25, // tm=5, cc=2, sp=0
+            longest_idr: 127,
+        },
+    ];
+    for len in 1usize..=17 {
+        let mut buf = Vec::with_capacity(len);
+        for i in 0..len {
+            buf.push(extremes[i % extremes.len()]);
+        }
+        let (min_b, max_b) = minmax_raw_seq_biophys(&buf);
+        let (exp_min, exp_max) = minmax_raw_seq_biophys_scalar(&buf);
+        assert_eq!(
+            (min_b, max_b),
+            (exp_min, exp_max),
+            "extreme mismatch at len={len}"
+        );
+        if len >= 4 {
+            assert_eq!(min_b.gravy_q, i8::MIN);
+            assert_eq!(max_b.gravy_q, i8::MAX);
+            assert_eq!(min_b.charge_q, i8::MIN);
+            assert_eq!(max_b.charge_q, i8::MAX);
+            assert_eq!(min_b.max_hydro_19_q, i8::MIN);
+            assert_eq!(max_b.max_hydro_19_q, i8::MAX);
+            assert_eq!(min_b.topology_q, 0x00);
+            assert_eq!(max_b.topology_q, 0xFF);
+        }
+    }
+}
