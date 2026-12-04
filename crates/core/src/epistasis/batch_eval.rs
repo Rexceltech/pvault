@@ -1,0 +1,2365 @@
+//! Hoisted Construct Batch Evaluation, Parent Anchoring, and Shared Leaderboard Assembly
+//! (`pvault_core::epistasis::batch_eval`).
+
+use super::batch_frame::{
+    CandFrameSlices, ParentConstructFrame, analyze_parent_anchored_construct_diff,
+    strip_non_homologous_terminal_cassette_detailed,
+};
+use super::dms_scan::DmsSiteFusion;
+use super::evaluator::{
+    HoistedClusterEpistasisTable, InitiatorMetNormalization, ScratchMutationScanParams,
+};
+use super::indel_3d::Indel3dContext;
+use super::indel_hmm::IndelRunSpan;
+use super::mpnn_ensemble::{
+    BatchMpnnContext, MpnnRelativeDdg, SiteFusionBaseline, mpnn_relative_ddg,
+};
+use super::parent_projection::{ParentCentroidProjection, ParentMediatedProjectionMode};
+use super::parsers::{format_top_defect, parse_labeled_construct_sequence_tolerant_into};
+use super::site_context::{
+    BatchEvalResult, BatchLeaderboardMeta, BatchMpnn3dStatus, BatchMultiMutantMode,
+    BatchOutlierKind, BatchVariantStatus, PerResidue3dSiteTrack, events_break_3d_disulfide_aligned,
+    format_bounded_site_context_aligned,
+};
+use super::types::{
+    BatchDeletionPolicy, BatchEvalOptions, BatchParentPolicy, BatchRankingMode,
+    ConstructBatchRankEntry, DeletionFrameScope, GLOCAL_MIN_DOMAIN_LEN, MutationalEffectClass,
+    TerminalCassetteStripResult,
+};
+use super::{
+    FitnessSource, MAX_CONSTRUCT_BATCH_SIZE, MIN_BATCH_CLADE_HOMOLOGY_PCT,
+    MIN_BATCH_PARENT_CLADE_BRIDGE_PCT, MIN_BATCH_PARENT_IDENTITY_PCT, canonical_aa_index,
+};
+use crate::search::align_dp::{AlignerScratch, ParentGotohCheckpointCache};
+use crate::types::{ConstructPos1, Residue};
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
+
+#[derive(Copy, Clone)]
+struct BatchMpnnAdjustInput<'a> {
+    at_col: &'a [Option<Residue>],
+    parent_at_col: Option<&'a [Option<Residue>]>,
+    raw_indep: f32,
+    raw_epistatic: f32,
+    mpnn: BatchMpnnContext<'a>,
+    hoisted_coeffs: Option<&'a [SiteFusionBaseline]>,
+}
+
+/// Closed 1-byte classifier recording whether every parent-relative column difference of a batch
+/// candidate lies strictly on zero-epistasis-gated (`msa_eff_epi == 0.0`) substitution sites
+/// (`INV-BATCH-DISPLAY-COHERENCE-1`), eliminating `f32` `2^-16` cancellation artifacts when
+/// subtracting large parent-vs-centroid epistatic totals (`cand.effective_msa_epi - anc_epi`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum BatchParentEpiGating {
+    #[default]
+    ActiveOrUnanchored = 0,
+    AllParentDiffsZeroGated = 1,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct BatchMpnnAdjustOutcome {
+    adj_indep: f32,
+    adj_epi: f32,
+    effective_msa_epi: f32,
+    parent_epi_gating: BatchParentEpiGating,
+    mpnn_raw_nats: f32,
+}
+
+#[derive(Default)]
+struct BatchMpnnAdjustAccum {
+    indep_adjust: f32,
+    epi_site_adjust: f32,
+    sum_all_site_epi: f32,
+    zero_gated_site_epi: f32,
+    mpnn_raw_nats: f32,
+    mpnn_poisoned: bool,
+    parent_diff_has_active_epi: bool,
+    total_sub_sites: usize,
+    mapped_sub_sites: usize,
+    active_epi_sub_sites: usize,
+    sum_mapped_w_base: f32,
+    sum_mapped_w_rebal: f32,
+}
+
+impl BatchMpnnAdjustAccum {
+    #[inline]
+    fn record_active_epi(&mut self, is_canonical_sub: bool, parent_differs: bool) {
+        if is_canonical_sub {
+            self.active_epi_sub_sites += 1;
+        }
+        if parent_differs {
+            self.parent_diff_has_active_epi = true;
+        }
+    }
+
+    fn finalize(
+        self,
+        raw_indep: f32,
+        raw_epistatic: f32,
+        has_parent_at_col: bool,
+    ) -> BatchMpnnAdjustOutcome {
+        let pairwise_residual = raw_epistatic - self.sum_all_site_epi;
+        let sum_mapped_w = if pairwise_residual < 0.0 {
+            self.sum_mapped_w_rebal
+        } else {
+            self.sum_mapped_w_base
+        };
+        let pairwise_adjust = super::mpnn_ensemble::compute_pairwise_residual_adjust(
+            pairwise_residual,
+            self.total_sub_sites,
+            self.mapped_sub_sites,
+            sum_mapped_w,
+        );
+        let effective_msa_epi = if self.active_epi_sub_sites == 0 {
+            0.0
+        } else {
+            raw_epistatic - self.zero_gated_site_epi
+        };
+        let parent_epi_gating = if has_parent_at_col && !self.parent_diff_has_active_epi {
+            BatchParentEpiGating::AllParentDiffsZeroGated
+        } else {
+            BatchParentEpiGating::ActiveOrUnanchored
+        };
+        BatchMpnnAdjustOutcome {
+            adj_indep: raw_indep + self.indep_adjust,
+            adj_epi: raw_epistatic + self.epi_site_adjust + pairwise_adjust,
+            effective_msa_epi,
+            parent_epi_gating,
+            mpnn_raw_nats: if self.mpnn_poisoned {
+                f32::NAN
+            } else {
+                self.mpnn_raw_nats
+            },
+        }
+    }
+}
+
+struct EvaluatedBatchParent {
+    at_col: Vec<Option<Residue>>,
+    pure_msa_indep: f32,
+    effective_msa_epi: f32,
+    fused_total: f32,
+    mpnn_raw_nats: Option<f32>,
+}
+
+/// Minimum batch size before fanning out across native Rayon workers (`INV-BATCH-EVAL-FASTPATH-3`).
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_BATCH_THRESHOLD: usize = 16;
+
+/// Reusable per-worker workspace eliminating per-variant Gotoh DP and projection heap churn
+/// during high-throughput batch evaluation (`INV-BATCH-EVAL-FASTPATH-2`).
+#[derive(Clone, Debug, Default)]
+pub struct BatchEvalScratch {
+    pub(super) aligner: AlignerScratch,
+    pub(super) residues_buf: Vec<Residue>,
+    pub(super) pairs_buf: Vec<(u16, u16)>,
+    pub(super) cand_parent_pairs_buf: Vec<(u16, u16)>,
+    pub(super) at_col_buf: Vec<Option<Residue>>,
+    pub(super) pos_at_col_buf: Vec<Option<ConstructPos1>>,
+    pub(super) insertions_buf: Vec<IndelRunSpan>,
+}
+
+impl BatchEvalScratch {
+    /// Creates an empty reusable batch evaluation workspace.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            aligner: AlignerScratch::new(),
+            residues_buf: Vec::new(),
+            pairs_buf: Vec::new(),
+            cand_parent_pairs_buf: Vec::new(),
+            at_col_buf: Vec::new(),
+            pos_at_col_buf: Vec::new(),
+            insertions_buf: Vec::new(),
+        }
+    }
+}
+
+/// Immutable, `Send + Sync` hoisted batch construct evaluator prepared once for a fixed
+/// [`HoistedClusterEpistasisTable`] + [`BatchEvalOptions`] (`INV-BATCH-EVAL-FASTPATH-1..3`).
+///
+/// Amortizes parent cassette stripping, parent alignment/scoring, MPNN column fusion coefficients,
+/// and bounded (`<= 8.5 MiB`) [`ParentGotohCheckpointCache`] construction across all candidates
+/// and streaming chunks while guaranteeing bit-identical scores to full-length Gotoh DP.
+pub struct PreparedBatchEvaluator<'a> {
+    table: &'a HoistedClusterEpistasisTable,
+    effective_policy: BatchParentPolicy<'a>,
+    scope: DeletionFrameScope,
+    deletion_policy: BatchDeletionPolicy,
+    min_aligned_cols: u16,
+    validated_parent: Option<EvaluatedBatchParent>,
+    parent_projection: Option<ParentCentroidProjection>,
+    parent_raw_residues: Option<&'a [Residue]>,
+    parent_stripped: Option<TerminalCassetteStripResult<'a>>,
+    parent_gotoh_cache: Option<ParentGotohCheckpointCache>,
+    mpnn_context: Option<BatchMpnnContext<'a>>,
+    indel_3d_context: Option<Indel3dContext<'a>>,
+    hoisted_mpnn_coeffs: Option<Vec<SiteFusionBaseline>>,
+    site_track: Option<&'a PerResidue3dSiteTrack>,
+    expressed_parent_residues: Option<&'a [Residue]>,
+    invalid_entry_indices: &'a [usize],
+    initiator_col: usize,
+    ref_initiator_aa: Option<Residue>,
+}
+
+impl PreparedBatchEvaluator<'_> {
+    /// Returns `true` iff a clade-valid [`BatchParentPolicy::ForcedVariantParent`] anchor is active
+    /// (i.e. did not downgrade to [`BatchParentPolicy::Auto`]).
+    #[inline]
+    #[must_use]
+    pub fn is_forced_parent_active(&self) -> bool {
+        matches!(
+            self.effective_policy,
+            BatchParentPolicy::ForcedVariantParent(_)
+        ) && self.validated_parent.is_some()
+    }
+
+    #[inline]
+    fn projection_mode(&self) -> ParentMediatedProjectionMode {
+        match self.effective_policy {
+            BatchParentPolicy::ForcedVariantParent(_) => {
+                ParentMediatedProjectionMode::StrictParentAnchored
+            }
+            BatchParentPolicy::ContextualParent(_) | BatchParentPolicy::Auto => {
+                ParentMediatedProjectionMode::ContextualOrAuto
+            }
+        }
+    }
+
+    #[inline]
+    fn candidate_eval_ctx<'b>(
+        &'b self,
+        batch_parent_cache: Option<&'b ParentGotohCheckpointCache>,
+        auto_parent_projection: Option<&'b ParentCentroidProjection>,
+    ) -> BatchCandidateEvalCtx<'b> {
+        BatchCandidateEvalCtx {
+            scope: self.scope,
+            deletion_policy: self.deletion_policy,
+            min_aligned_cols: self.min_aligned_cols,
+            validated_parent: self.validated_parent.as_ref(),
+            parent_projection: self.parent_projection.as_ref().or(auto_parent_projection),
+            projection_mode: self.projection_mode(),
+            parent_raw_residues: self.parent_raw_residues,
+            parent_stripped: self.parent_stripped,
+            parent_gotoh_cache: self.parent_gotoh_cache.as_ref().or(batch_parent_cache),
+            mpnn_context: self.mpnn_context,
+            indel_3d_context: self.indel_3d_context,
+            hoisted_mpnn_coeffs: self.hoisted_mpnn_coeffs.as_deref(),
+            invalid_entry_indices: self.invalid_entry_indices,
+            initiator_col: self.initiator_col,
+            ref_initiator_aa: self.ref_initiator_aa,
+        }
+    }
+
+    /// Evaluates a bounded batch (`1..=MAX_CONSTRUCT_BATCH_SIZE`) with deterministic leaderboard
+    /// ordering, bit-identical to [`HoistedClusterEpistasisTable::evaluate_construct_batch_with_options`].
+    pub fn evaluate_batch(&self, construct_seqs: &[String]) -> anyhow::Result<BatchEvalResult> {
+        validate_batch_construct_seqs(construct_seqs)?;
+
+        let auto_parent_projection =
+            if self.parent_projection.is_none() && construct_seqs.len() >= 2 {
+                self.table
+                    .resolve_auto_batch_parent_projection(construct_seqs, self.min_aligned_cols)
+            } else {
+                None
+            };
+
+        let auto_parent_cache = if self.parent_gotoh_cache.is_none() && construct_seqs.len() >= 8 {
+            auto_parent_projection.as_ref().and_then(|proj| {
+                ParentGotohCheckpointCache::build(
+                    proj.parent_slice(),
+                    &self.table.centroid_residues,
+                )
+            })
+        } else {
+            None
+        };
+
+        let batch_ctx =
+            self.candidate_eval_ctx(auto_parent_cache.as_ref(), auto_parent_projection.as_ref());
+        let raw_candidates = self.evaluate_raw_candidates(construct_seqs, &batch_ctx)?;
+
+        let parent_ref = self.validated_parent.as_ref();
+        let ResolvedBatchAnchor {
+            ranking_mode,
+            anchor,
+            auto_anchor_cand_idx,
+        } = resolve_batch_mode_and_anchor(&raw_candidates, self.effective_policy, parent_ref);
+        let batch_fitness_source = if self.mpnn_context.is_some() {
+            FitnessSource::MsaPlusMpnn3d
+        } else {
+            FitnessSource::MsaOnly
+        };
+
+        let auto_anchor_raw_owned = (ranking_mode == BatchRankingMode::ParentAnchored
+            && self.parent_raw_residues.is_none())
+        .then(|| {
+            auto_anchor_cand_idx
+                .and_then(|i| raw_candidates.get(i))
+                .map(|c| c.raw_residues.clone())
+        })
+        .flatten();
+        let parent_frame = self.build_parent_construct_frame(
+            ranking_mode,
+            auto_anchor_raw_owned.as_deref(),
+            auto_parent_projection.as_ref(),
+        );
+        let (rank_mpnn_context, rank_site_track) =
+            self.resolve_rank_mpnn_and_site_track(auto_anchor_raw_owned.is_some());
+        let expressed_parent_mono_da =
+            self.resolve_expressed_parent_mono_da(ranking_mode, auto_anchor_raw_owned.as_deref());
+        let mut entries = build_ranked_batch_entries(
+            self.table,
+            raw_candidates,
+            BatchRankBuildCtx {
+                ranking_mode,
+                anchor,
+                auto_anchor_cand_idx,
+                parent_frame: parent_frame.as_ref(),
+                mpnn_context: rank_mpnn_context,
+                site_track: rank_site_track,
+                expressed_parent_mono_da,
+            },
+        );
+        sort_and_rank_batch_entries(&mut entries);
+        let multi_mutant_mode = detect_batch_multi_mutant_mode(&entries);
+        Ok(BatchEvalResult {
+            meta: self.build_batch_leaderboard_meta(
+                ranking_mode,
+                batch_fitness_source,
+                multi_mutant_mode,
+            ),
+            entries,
+        })
+    }
+
+    fn resolve_rank_mpnn_and_site_track(
+        &self,
+        auto_built_from_first: bool,
+    ) -> (Option<BatchMpnnContext<'_>>, Option<&PerResidue3dSiteTrack>) {
+        // When `parent_frame` was auto-built from `construct_seqs[0]` (`parent_raw_residues` was
+        // absent), `ref_to_mpnn_atom` and `site_track` were built against a different reference
+        // frame (centroid or rejected contextual parent), so drop them to prevent cross-frame
+        // indexing on overhang sites.
+        if auto_built_from_first {
+            (
+                self.mpnn_context.map(|mut m| {
+                    m.ref_to_mpnn_atom = None;
+                    m
+                }),
+                None,
+            )
+        } else {
+            (self.mpnn_context, self.site_track)
+        }
+    }
+
+    fn resolve_expressed_parent_mono_da(
+        &self,
+        ranking_mode: BatchRankingMode,
+        auto_anchor_raw: Option<&[Residue]>,
+    ) -> Option<f64> {
+        if ranking_mode != BatchRankingMode::ParentAnchored {
+            return None;
+        }
+        let parent_slice = auto_anchor_raw
+            .or(self.expressed_parent_residues)
+            .or(self.parent_raw_residues)?;
+        monoisotopic_mass_da_for_residues(parent_slice)
+    }
+
+    fn build_batch_leaderboard_meta(
+        &self,
+        ranking_mode: BatchRankingMode,
+        fitness_source: FitnessSource,
+        multi_mutant_mode: Option<BatchMultiMutantMode>,
+    ) -> BatchLeaderboardMeta {
+        BatchLeaderboardMeta {
+            ranking_mode,
+            fitness_source,
+            neff: self
+                .table
+                .effective_neff
+                .is_finite()
+                .then_some(self.table.effective_neff),
+            mpnn_model: self
+                .mpnn_context
+                .and_then(|m| m.model_label)
+                .map(str::to_owned),
+            multi_mutant_mode,
+        }
+    }
+
+    fn build_parent_construct_frame<'b>(
+        &'b self,
+        ranking_mode: BatchRankingMode,
+        auto_anchor_raw: Option<&'b [Residue]>,
+        auto_parent_projection: Option<&ParentCentroidProjection>,
+    ) -> Option<ParentConstructFrame<'b>> {
+        if ranking_mode != BatchRankingMode::ParentAnchored {
+            return None;
+        }
+        let c_len = self.table.centroid_residues.len();
+        if let (Some(p_raw), Some(p_strip), Some(p_proj)) = (
+            self.parent_raw_residues,
+            self.parent_stripped,
+            self.parent_projection.as_ref(),
+        ) {
+            if !p_strip.stripped_n_cassette
+                && !p_strip.stripped_c_cassette
+                && let Some(exp) = self.expressed_parent_residues
+                && exp.len() > p_raw.len()
+                && let Some(exp_offset0) = exp.windows(p_raw.len()).position(|w| w == p_raw)
+            {
+                return Some(
+                    ParentConstructFrame::from_pairs(
+                        exp,
+                        p_strip.slice,
+                        exp_offset0.saturating_add(p_strip.offset0),
+                        exp_offset0 > 0,
+                        exp_offset0.saturating_add(p_raw.len()) < exp.len(),
+                        p_proj.parent_pairs(),
+                        c_len,
+                    )
+                    .with_parent_raw_offset0(exp_offset0),
+                );
+            }
+            return Some(ParentConstructFrame::from_pairs(
+                p_raw,
+                p_strip.slice,
+                p_strip.offset0,
+                p_strip.stripped_n_cassette,
+                p_strip.stripped_c_cassette,
+                p_proj.parent_pairs(),
+                c_len,
+            ));
+        }
+        let p_raw = auto_anchor_raw?;
+        if p_raw.is_empty() {
+            return None;
+        }
+        let p_strip =
+            strip_non_homologous_terminal_cassette_detailed(p_raw, &self.table.centroid_residues);
+        let owned_proj;
+        let pairs = if let Some(proj) = auto_parent_projection
+            && proj.parent_slice() == p_strip.slice
+        {
+            proj.parent_pairs()
+        } else {
+            owned_proj =
+                ParentCentroidProjection::build(p_strip.slice, &self.table.centroid_residues)?;
+            owned_proj.parent_pairs()
+        };
+        Some(ParentConstructFrame::from_pairs(
+            p_raw,
+            p_strip.slice,
+            p_strip.offset0,
+            p_strip.stripped_n_cassette,
+            p_strip.stripped_c_cassette,
+            pairs,
+            c_len,
+        ))
+    }
+
+    /// Streams an arbitrary-length slice of candidate sequences under an active clade-valid
+    /// [`BatchParentPolicy::ForcedVariantParent`] anchor, appending `f64::from(composite_score)` in
+    /// exact input index order into `out_scores` with zero per-variant `at_col`/`top_defect` retention.
+    ///
+    /// Fails closed with `Err` if [`Self::is_forced_parent_active`] is `false`.
+    pub fn evaluate_forced_parent_scores_into(
+        &self,
+        seqs: &[String],
+        out_scores: &mut Vec<f64>,
+    ) -> anyhow::Result<()> {
+        if !self.is_forced_parent_active() {
+            anyhow::bail!(
+                "evaluate_forced_parent_scores_into requires an active clade-valid ForcedVariantParent anchor"
+            );
+        }
+        let Some(parent) = self.validated_parent.as_ref() else {
+            anyhow::bail!("Missing validated parent for ForcedVariantParent batch scoring");
+        };
+        if seqs.is_empty() {
+            return Ok(());
+        }
+        let anchor = BatchScoreAnchor {
+            pure_msa_indep: parent.pure_msa_indep,
+            effective_msa_epi: parent.effective_msa_epi,
+            fused_total: parent.fused_total,
+            mpnn_raw_nats: parent.mpnn_raw_nats,
+        };
+        let ctx = self.candidate_eval_ctx(None, None);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let chunk_scores: Vec<f64> = if seqs.len() >= PARALLEL_BATCH_THRESHOLD {
+            seqs.par_iter()
+                .enumerate()
+                .map_init(BatchEvalScratch::new, |scratch, (idx, raw_entry)| {
+                    self.score_single_forced_parent_entry(idx, raw_entry, &ctx, anchor, scratch)
+                })
+                .collect::<anyhow::Result<Vec<f64>>>()?
+        } else {
+            let mut scratch = BatchEvalScratch::new();
+            let mut scores = Vec::with_capacity(seqs.len());
+            for (idx, raw_entry) in seqs.iter().enumerate() {
+                scores.push(self.score_single_forced_parent_entry(
+                    idx,
+                    raw_entry,
+                    &ctx,
+                    anchor,
+                    &mut scratch,
+                )?);
+            }
+            scores
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        let chunk_scores: Vec<f64> = {
+            let mut scratch = BatchEvalScratch::new();
+            let mut scores = Vec::with_capacity(seqs.len());
+            for (idx, raw_entry) in seqs.iter().enumerate() {
+                scores.push(self.score_single_forced_parent_entry(
+                    idx,
+                    raw_entry,
+                    &ctx,
+                    anchor,
+                    &mut scratch,
+                )?);
+            }
+            scores
+        };
+
+        out_scores.extend_from_slice(&chunk_scores);
+        Ok(())
+    }
+
+    fn score_single_forced_parent_entry(
+        &self,
+        idx: usize,
+        raw_entry: &str,
+        ctx: &BatchCandidateEvalCtx<'_>,
+        anchor: BatchScoreAnchor,
+        scratch: &mut BatchEvalScratch,
+    ) -> anyhow::Result<f64> {
+        let _ = parse_labeled_construct_sequence_tolerant_into(
+            raw_entry,
+            idx,
+            &mut scratch.residues_buf,
+        )?;
+        let residues = core::mem::take(&mut scratch.residues_buf);
+        let outcome = self
+            .table
+            .evaluate_batch_candidate_core(idx, &residues, ctx, scratch);
+        scratch.residues_buf = residues;
+        let score = match outcome.outlier_kind {
+            Some(kind) if kind.is_degenerate_zero_score() => 0.0,
+            Some(_) => {
+                let pos_anchor = if anchor.fused_total > 0.0 {
+                    anchor.fused_total
+                } else {
+                    0.0
+                };
+                outcome.fused_total - pos_anchor
+            }
+            None => outcome.fused_total - anchor.fused_total,
+        };
+        Ok(f64::from(score))
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Batch size <= MAX_CONSTRUCT_BATCH_SIZE (128) fits in u16"
+    )]
+    fn evaluate_raw_candidates(
+        &self,
+        construct_seqs: &[String],
+        batch_ctx: &BatchCandidateEvalCtx<'_>,
+    ) -> anyhow::Result<Vec<EvaluatedBatchCandidate>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if construct_seqs.len() >= PARALLEL_BATCH_THRESHOLD {
+            return construct_seqs
+                .par_iter()
+                .enumerate()
+                .map_init(BatchEvalScratch::new, |scratch, (idx, raw_entry)| {
+                    let label = parse_labeled_construct_sequence_tolerant_into(
+                        raw_entry,
+                        idx,
+                        &mut scratch.residues_buf,
+                    )?;
+                    let residues = core::mem::take(&mut scratch.residues_buf);
+                    let cand = self.table.evaluate_batch_candidate_with_scratch(
+                        idx as u16, label, &residues, batch_ctx, scratch,
+                    );
+                    scratch.residues_buf = residues;
+                    Ok(cand)
+                })
+                .collect();
+        }
+
+        let mut scratch = BatchEvalScratch::new();
+        let mut raw_candidates = Vec::with_capacity(construct_seqs.len());
+        for (idx, raw_entry) in construct_seqs.iter().enumerate() {
+            let label = parse_labeled_construct_sequence_tolerant_into(
+                raw_entry,
+                idx,
+                &mut scratch.residues_buf,
+            )?;
+            let residues = core::mem::take(&mut scratch.residues_buf);
+            raw_candidates.push(self.table.evaluate_batch_candidate_with_scratch(
+                idx as u16,
+                label,
+                &residues,
+                batch_ctx,
+                &mut scratch,
+            ));
+            scratch.residues_buf = residues;
+        }
+        Ok(raw_candidates)
+    }
+}
+
+/// Cohesive resolved parent state returned by [`HoistedClusterEpistasisTable::resolve_batch_parent_and_envelope`].
+struct ResolvedBatchParent<'a> {
+    validated_parent: Option<EvaluatedBatchParent>,
+    parent_projection: Option<ParentCentroidProjection>,
+    parent_raw_residues: Option<&'a [Residue]>,
+    parent_stripped: Option<TerminalCassetteStripResult<'a>>,
+    effective_policy: BatchParentPolicy<'a>,
+    effective_env: Option<(usize, usize)>,
+}
+
+/// Minimal per-candidate scalar evaluation outcome shared by `evaluate_batch` and
+/// `evaluate_forced_parent_scores_into` (`INV-BATCH-EVAL-FASTPATH-2`).
+struct CandidateCoreOutcome {
+    mutated_sites: u16,
+    pure_msa_indep: f32,
+    effective_msa_epi: f32,
+    parent_epi_gating: BatchParentEpiGating,
+    fused_total: f32,
+    mpnn_raw_nats: Option<f32>,
+    ultraconserved_violations: u16,
+    outlier_kind: Option<BatchOutlierKind>,
+    stripped_n_cassette: bool,
+    stripped_c_cassette: bool,
+    scan_indel_penalty: Option<f32>,
+    top_defect: Option<String>,
+}
+
+#[derive(Copy, Clone)]
+struct BatchCandidateEvalCtx<'a> {
+    scope: DeletionFrameScope,
+    deletion_policy: BatchDeletionPolicy,
+    min_aligned_cols: u16,
+    validated_parent: Option<&'a EvaluatedBatchParent>,
+    parent_projection: Option<&'a ParentCentroidProjection>,
+    projection_mode: ParentMediatedProjectionMode,
+    parent_raw_residues: Option<&'a [Residue]>,
+    parent_stripped: Option<TerminalCassetteStripResult<'a>>,
+    parent_gotoh_cache: Option<&'a ParentGotohCheckpointCache>,
+    mpnn_context: Option<BatchMpnnContext<'a>>,
+    indel_3d_context: Option<Indel3dContext<'a>>,
+    hoisted_mpnn_coeffs: Option<&'a [SiteFusionBaseline]>,
+    invalid_entry_indices: &'a [usize],
+    initiator_col: usize,
+    ref_initiator_aa: Option<Residue>,
+}
+
+struct EvaluatedBatchCandidate {
+    construct_idx: u16,
+    construct_label: String,
+    at_col: Vec<Option<Residue>>,
+    raw_residues: Vec<Residue>,
+    stripped_offset0: usize,
+    stripped_len: usize,
+    stripped_n_cassette: bool,
+    stripped_c_cassette: bool,
+    mutated_sites: u16,
+    pure_msa_indep: f32,
+    effective_msa_epi: f32,
+    parent_epi_gating: BatchParentEpiGating,
+    fused_total: f32,
+    mpnn_raw_nats: Option<f32>,
+    ultraconserved_violations: u16,
+    outlier_kind: Option<BatchOutlierKind>,
+    scan_indel_penalty: Option<f32>,
+    top_defect: Option<String>,
+}
+
+impl HoistedClusterEpistasisTable {
+    /// Scores a batch of `1..=128` candidate construct sequences against the hoisted table in a single pass
+    /// under [`BatchParentPolicy::Auto`] and returns a deterministic leaderboard sorted with aligned
+    /// candidates first (descending `composite_score`) and unaligned outliers strictly last (`INV-W3A-3`).
+    pub fn evaluate_construct_batch(
+        &self,
+        construct_seqs: &[String],
+    ) -> anyhow::Result<BatchEvalResult> {
+        self.evaluate_construct_batch_with_options(construct_seqs, BatchEvalOptions::default())
+    }
+
+    /// Scores a batch of `1..=128` candidate construct sequences against the hoisted table using an
+    /// optional fixed primary-construct `reference_envelope = Some((first_col, last_col))`
+    /// (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`, `INV-W3A-3`).
+    pub fn evaluate_construct_batch_with_reference_envelope(
+        &self,
+        construct_seqs: &[String],
+        reference_envelope: Option<(usize, usize)>,
+    ) -> anyhow::Result<BatchEvalResult> {
+        self.evaluate_construct_batch_with_options(
+            construct_seqs,
+            BatchEvalOptions {
+                parent_policy: BatchParentPolicy::Auto,
+                reference_envelope,
+                ..BatchEvalOptions::default()
+            },
+        )
+    }
+
+    /// Prepares a reusable, `Send + Sync` [`PreparedBatchEvaluator`] hoisting parent alignment,
+    /// MPNN fusion coefficients, and bounded (`<= 8.5 MiB`) [`ParentGotohCheckpointCache`]
+    /// checkpoints once across all candidates or streaming chunks (`INV-BATCH-EVAL-FASTPATH-1..3`).
+    #[must_use]
+    pub fn prepare_batch_evaluator<'a>(
+        &'a self,
+        opts: BatchEvalOptions<'a>,
+    ) -> PreparedBatchEvaluator<'a> {
+        let c_len = self.centroid_residues.len();
+        let min_aligned_cols_global = min_batch_aligned_cols(c_len);
+        let hoisted_mpnn_coeffs = opts
+            .mpnn_context
+            .map(|mpnn| self.hoist_batch_mpnn_col_coeffs(mpnn));
+        let ResolvedBatchParent {
+            validated_parent,
+            parent_projection,
+            parent_raw_residues,
+            parent_stripped,
+            effective_policy,
+            effective_env,
+        } = self.resolve_batch_parent_and_envelope(
+            &opts,
+            min_aligned_cols_global,
+            hoisted_mpnn_coeffs.as_deref(),
+        );
+
+        let (scope, ref_span_len) = match effective_env {
+            Some((first, last))
+                if last >= first && last - first + 1 >= usize::from(GLOCAL_MIN_DOMAIN_LEN) =>
+            {
+                (
+                    DeletionFrameScope::FixedReferenceEnvelope(first, last),
+                    last - first + 1,
+                )
+            }
+            _ => (DeletionFrameScope::Global, c_len),
+        };
+        let min_aligned_cols = min_batch_aligned_cols(ref_span_len);
+        let deletion_policy = BatchDeletionPolicy {
+            parent_folded_core_cols: opts.parent_folded_core_cols,
+        };
+        let initiator_col = validated_parent
+            .as_ref()
+            .and_then(|parent| parent.at_col.iter().position(Option::is_some))
+            .unwrap_or(0);
+        let ref_initiator_aa = match validated_parent.as_ref() {
+            Some(parent) => parent.at_col.get(initiator_col).copied().flatten(),
+            None => self.centroid_residues.get(initiator_col).copied(),
+        };
+        let parent_gotoh_cache = parent_stripped
+            .and_then(|ps| ParentGotohCheckpointCache::build(ps.slice, &self.centroid_residues));
+
+        PreparedBatchEvaluator {
+            table: self,
+            effective_policy,
+            scope,
+            deletion_policy,
+            min_aligned_cols,
+            validated_parent,
+            parent_projection,
+            parent_raw_residues,
+            parent_stripped,
+            parent_gotoh_cache,
+            mpnn_context: opts.mpnn_context,
+            indel_3d_context: opts.indel_3d_context,
+            hoisted_mpnn_coeffs,
+            site_track: opts.site_track,
+            expressed_parent_residues: opts.expressed_parent_residues,
+            invalid_entry_indices: opts.invalid_entry_indices,
+            initiator_col,
+            ref_initiator_aa,
+        }
+    }
+
+    /// Canonical two-mode batch construct ranking kernel (`INV-W3A-2`, `INV-W3A-3`, `RM-171`).
+    pub fn evaluate_construct_batch_with_options(
+        &self,
+        construct_seqs: &[String],
+        opts: BatchEvalOptions<'_>,
+    ) -> anyhow::Result<BatchEvalResult> {
+        self.prepare_batch_evaluator(opts)
+            .evaluate_batch(construct_seqs)
+    }
+
+    fn hoist_batch_mpnn_col_coeffs(&self, mpnn: BatchMpnnContext<'_>) -> Vec<SiteFusionBaseline> {
+        let len = self.centroid_residues.len();
+        let mut out = Vec::with_capacity(len);
+        for col_idx in 0..len {
+            let col_cons = self.column_conservation(col_idx);
+            let baseline = match mpnn
+                .col_to_mpnn_atom
+                .get(col_idx)
+                .copied()
+                .flatten()
+                .filter(|&atom_idx| atom_idx < mpnn.ddg_log_odds.len())
+            {
+                Some(atom_idx) => {
+                    let site_rel = mpnn
+                        .atom_reliability
+                        .and_then(|rel| rel.get(atom_idx).copied());
+                    let cofactor_blind = mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
+                    mpnn.scale
+                        .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind)
+                }
+                None => mpnn.scale.unmodeled_site_fusion_baseline(col_cons),
+            };
+            out.push(baseline);
+        }
+        out
+    }
+
+    /// Selects the canonical `BatchParentPolicy::Auto` anchor matching
+    /// `resolve_batch_mode_and_anchor` (first non-`EmptySequence` entry iff non-`NucleotideLike`
+    /// and clade-valid against the centroid), returning its raw residues and hoisted
+    /// [`ParentCentroidProjection`] (`INV-3`).
+    #[must_use]
+    pub fn resolve_auto_batch_parent_with_raw(
+        &self,
+        construct_seqs: &[String],
+        min_aligned_cols: u16,
+    ) -> Option<(Vec<Residue>, ParentCentroidProjection)> {
+        let c_len = self.centroid_residues.len();
+        if c_len == 0 {
+            return None;
+        }
+        let mut res = Vec::new();
+        for (idx, raw_entry) in construct_seqs.iter().enumerate() {
+            if parse_labeled_construct_sequence_tolerant_into(raw_entry, idx, &mut res).is_err() {
+                continue;
+            }
+            if res.is_empty() {
+                continue;
+            }
+            if crate::biophysics::evaluate_nucleotide_like_sequence(&res).is_some() {
+                return None;
+            }
+            let stripped =
+                strip_non_homologous_terminal_cassette_detailed(&res, &self.centroid_residues);
+            let proj = ParentCentroidProjection::build(stripped.slice, &self.centroid_residues)?;
+            let aligned_cols = proj.parent_pairs().len();
+            if aligned_cols < usize::from(min_aligned_cols) {
+                return None;
+            }
+            let exact = proj
+                .parent_pairs()
+                .iter()
+                .filter(|&&(p, c)| {
+                    stripped
+                        .slice
+                        .get(usize::from(p))
+                        .zip(self.centroid_residues.get(usize::from(c)))
+                        .is_some_and(|(a, b)| a == b)
+                })
+                .count();
+            if pct_id_from_counts(exact, aligned_cols) < MIN_BATCH_CLADE_HOMOLOGY_PCT {
+                return None;
+            }
+            return Some((res, proj));
+        }
+        None
+    }
+
+    fn resolve_auto_batch_parent_projection(
+        &self,
+        construct_seqs: &[String],
+        min_aligned_cols: u16,
+    ) -> Option<ParentCentroidProjection> {
+        self.resolve_auto_batch_parent_with_raw(construct_seqs, min_aligned_cols)
+            .map(|(_, proj)| proj)
+    }
+
+    fn resolve_batch_parent_and_envelope<'a>(
+        &self,
+        opts: &BatchEvalOptions<'a>,
+        min_aligned_cols_global: u16,
+        hoisted_mpnn_coeffs: Option<&[SiteFusionBaseline]>,
+    ) -> ResolvedBatchParent<'a> {
+        let parent_residues = match opts.parent_policy {
+            BatchParentPolicy::Auto => {
+                return ResolvedBatchParent {
+                    validated_parent: None,
+                    parent_projection: None,
+                    parent_raw_residues: None,
+                    parent_stripped: None,
+                    effective_policy: BatchParentPolicy::Auto,
+                    effective_env: opts.reference_envelope,
+                };
+            }
+            BatchParentPolicy::ContextualParent(r) | BatchParentPolicy::ForcedVariantParent(r) => r,
+        };
+        let preliminary_scope = match opts.reference_envelope {
+            Some((first, last))
+                if last >= first && last - first + 1 >= usize::from(GLOCAL_MIN_DOMAIN_LEN) =>
+            {
+                DeletionFrameScope::FixedReferenceEnvelope(first, last)
+            }
+            _ => DeletionFrameScope::Global,
+        };
+        let stripped = strip_non_homologous_terminal_cassette_detailed(
+            parent_residues,
+            &self.centroid_residues,
+        );
+        let deletion_policy = BatchDeletionPolicy {
+            parent_folded_core_cols: opts.parent_folded_core_cols,
+        };
+        let initiator_norm = InitiatorMetNormalization {
+            enabled: stripped.stripped_n_cassette,
+            initiator_col: 0,
+            ref_initiator_aa: self.centroid_residues.first().copied(),
+        };
+        let mut scratch = BatchEvalScratch::new();
+        let scan = self.scan_construct_mutations_into_scratch(
+            stripped.slice,
+            ScratchMutationScanParams {
+                scope: preliminary_scope,
+                construct_offset_0based: stripped.offset0,
+                deletion_policy,
+                initiator_norm,
+                parent_cache: None,
+                parent_projection: None,
+                projection_mode: ParentMediatedProjectionMode::ContextualOrAuto,
+                min_aligned_cols: min_aligned_cols_global,
+                parent_at_col: None,
+                indel_3d_context: opts.indel_3d_context,
+                use_self_as_parent_ref: true,
+            },
+            &mut scratch,
+        );
+        let at_col = scratch.at_col_buf;
+        let is_clade_valid = scan.aligned_positions >= min_aligned_cols_global
+            && scan.aligned_pct_id() >= MIN_BATCH_PARENT_CLADE_BRIDGE_PCT;
+        if !is_clade_valid {
+            // Clade-invalid explicit parent: reject anchor, discard any derived envelope so
+            // truncation decoys cannot evade Global Durbin deletion penalties, and fall back to Auto.
+            return ResolvedBatchParent {
+                validated_parent: None,
+                parent_projection: None,
+                parent_raw_residues: None,
+                parent_stripped: None,
+                effective_policy: BatchParentPolicy::Auto,
+                effective_env: None,
+            };
+        }
+        let parent_projection = ParentCentroidProjection::from_pairs_or_one_to_one(
+            stripped.slice,
+            self.centroid_residues.len(),
+            &scratch.pairs_buf,
+        );
+        let totals = self.evaluate_batch_mpnn_or_msa_totals(
+            &at_col,
+            Some(&at_col),
+            scan.delta_e_indep,
+            scan.delta_e_epistatic,
+            opts.mpnn_context,
+            hoisted_mpnn_coeffs,
+        );
+        ResolvedBatchParent {
+            validated_parent: Some(EvaluatedBatchParent {
+                at_col,
+                pure_msa_indep: scan.delta_e_indep,
+                effective_msa_epi: totals.effective_msa_epi,
+                fused_total: totals.fused_total,
+                mpnn_raw_nats: totals.mpnn_raw_nats,
+            }),
+            parent_projection,
+            parent_raw_residues: Some(parent_residues),
+            parent_stripped: Some(stripped),
+            effective_policy: opts.parent_policy,
+            effective_env: opts.reference_envelope,
+        }
+    }
+
+    fn evaluate_batch_mpnn_or_msa_totals(
+        &self,
+        at_col: &[Option<Residue>],
+        parent_at_col: Option<&[Option<Residue>]>,
+        raw_indep: f32,
+        raw_epistatic: f32,
+        mpnn_context: Option<BatchMpnnContext<'_>>,
+        hoisted_coeffs: Option<&[SiteFusionBaseline]>,
+    ) -> BatchMpnnOrMsaTotals {
+        match mpnn_context {
+            Some(mpnn) => {
+                let adj = self.adjust_batch_scores_with_mpnn_hoisted(BatchMpnnAdjustInput {
+                    at_col,
+                    parent_at_col,
+                    raw_indep,
+                    raw_epistatic,
+                    mpnn,
+                    hoisted_coeffs,
+                });
+                BatchMpnnOrMsaTotals {
+                    fused_total: adj.adj_indep + adj.adj_epi,
+                    effective_msa_epi: adj.effective_msa_epi,
+                    parent_epi_gating: adj.parent_epi_gating,
+                    mpnn_raw_nats: adj.mpnn_raw_nats.is_finite().then_some(adj.mpnn_raw_nats),
+                }
+            }
+            None => BatchMpnnOrMsaTotals {
+                fused_total: raw_indep + raw_epistatic,
+                effective_msa_epi: raw_epistatic,
+                parent_epi_gating: BatchParentEpiGating::ActiveOrUnanchored,
+                mpnn_raw_nats: None,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn adjust_batch_scores_with_mpnn(
+        &self,
+        at_col: &[Option<Residue>],
+        raw_indep: f32,
+        raw_epistatic: f32,
+        mpnn: BatchMpnnContext<'_>,
+    ) -> (f32, f32, f32) {
+        let out = self.adjust_batch_scores_with_mpnn_hoisted(BatchMpnnAdjustInput {
+            at_col,
+            parent_at_col: None,
+            raw_indep,
+            raw_epistatic,
+            mpnn,
+            hoisted_coeffs: None,
+        });
+        (out.adj_indep, out.adj_epi, out.mpnn_raw_nats)
+    }
+
+    /// Evaluates the fused single-site contribution to `composite_score` for an MSA-covered
+    /// substitution (`INV-BATCH-DISPLAY-COHERENCE-1`), matching `combine_single_site`,
+    /// `adjust_batch_scores_with_mpnn_hoisted`, and `scan_windowed_dms_with_options` bit-for-bit.
+    ///
+    /// Returns `(site_delta_e, has_finite_3d_site)`.
+    pub(super) fn fused_single_site_delta_e_for_defect(
+        &self,
+        col_idx: usize,
+        ref_aa: Residue,
+        cand_aa: Residue,
+        mpnn_context: Option<BatchMpnnContext<'_>>,
+    ) -> (f32, bool) {
+        let (ci, ce) = self.site_delta_e_parts(col_idx, cand_aa);
+        let (pi, pe) = self.site_delta_e_parts(col_idx, ref_aa);
+        let rel_indep = ci - pi;
+        let rel_epi = ce - pe;
+        let Some(mpnn) = mpnn_context else {
+            return (rel_indep + rel_epi, false);
+        };
+        match self.resolve_dms_site_fusion(Some(mpnn), col_idx) {
+            DmsSiteFusion::MsaOnly => (rel_indep + rel_epi, false),
+            DmsSiteFusion::UnmodeledIdrIn3d(base) => (
+                base.msa_eff * rel_indep + base.msa_eff_epi() * rel_epi,
+                false,
+            ),
+            DmsSiteFusion::Mapped3d(col) => {
+                match mpnn_relative_ddg(col.row, ref_aa, cand_aa).into_finite() {
+                    Some(ddg) => {
+                        let terms = col.scale.asymmetric_terms_from_baseline(
+                            col.baseline,
+                            rel_indep,
+                            rel_epi,
+                            ddg,
+                        );
+                        let fused = (terms.msa_eff_indep * rel_indep
+                            + terms.w_eff * (col.scale.alpha * terms.ddg_eff))
+                            + terms.msa_eff_epi * rel_epi;
+                        (fused, true)
+                    }
+                    None => (rel_indep + rel_epi, false),
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve_batch_site_fusion_baseline(
+        &self,
+        inp: &BatchMpnnAdjustInput<'_>,
+        col_idx: usize,
+        atom_idx: usize,
+    ) -> SiteFusionBaseline {
+        if let Some(b) = inp
+            .hoisted_coeffs
+            .and_then(|slice| slice.get(col_idx).copied())
+        {
+            return b;
+        }
+        let site_rel = inp
+            .mpnn
+            .atom_reliability
+            .and_then(|rel| rel.get(atom_idx).copied());
+        let col_cons = self.column_conservation(col_idx);
+        let cofactor_blind = inp.mpnn.site_safety.is_cofactor_blind_atom(atom_idx);
+        inp.mpnn
+            .scale
+            .site_fusion_baseline_with_safety(site_rel, col_cons, cofactor_blind)
+    }
+
+    #[inline]
+    fn resolve_batch_unmodeled_baseline(
+        &self,
+        inp: &BatchMpnnAdjustInput<'_>,
+        col_idx: usize,
+    ) -> SiteFusionBaseline {
+        if let Some(b) = inp
+            .hoisted_coeffs
+            .and_then(|slice| slice.get(col_idx).copied())
+        {
+            return b;
+        }
+        inp.mpnn
+            .scale
+            .unmodeled_site_fusion_baseline(self.column_conservation(col_idx))
+    }
+
+    fn adjust_batch_scores_with_mpnn_hoisted(
+        &self,
+        inp: BatchMpnnAdjustInput<'_>,
+    ) -> BatchMpnnAdjustOutcome {
+        let len = self.centroid_residues.len().min(inp.at_col.len());
+        let mut acc = BatchMpnnAdjustAccum::default();
+        for (col_idx, &opt_aa) in inp.at_col.iter().enumerate().take(len) {
+            let Some(cand_aa) = opt_aa else {
+                if inp
+                    .parent_at_col
+                    .and_then(|p| p.get(col_idx).copied())
+                    .flatten()
+                    .is_some()
+                {
+                    acc.parent_diff_has_active_epi = true;
+                }
+                continue;
+            };
+            self.accumulate_batch_mpnn_column(&inp, col_idx, cand_aa, &mut acc);
+        }
+        acc.finalize(
+            inp.raw_indep,
+            inp.raw_epistatic,
+            inp.parent_at_col.is_some(),
+        )
+    }
+
+    fn accumulate_batch_mpnn_column(
+        &self,
+        inp: &BatchMpnnAdjustInput<'_>,
+        col_idx: usize,
+        cand_aa: Residue,
+        acc: &mut BatchMpnnAdjustAccum,
+    ) {
+        let cent_aa = self.centroid_residues[col_idx];
+        let parent_opt = inp
+            .parent_at_col
+            .and_then(|p| p.get(col_idx).copied())
+            .flatten();
+        if inp.parent_at_col.is_some() && parent_opt.is_none() {
+            acc.parent_diff_has_active_epi = true;
+        }
+        let ref_aa = parent_opt.unwrap_or(cent_aa);
+        let (ci, ce) = self.site_delta_e_parts(col_idx, cand_aa);
+        let (ri, re) = self.site_delta_e_parts(col_idx, cent_aa);
+        let (pi, pe) = if ref_aa == cent_aa {
+            (ri, re)
+        } else {
+            self.site_delta_e_parts(col_idx, ref_aa)
+        };
+        let (base_indep, base_epi) = (pi - ri, pe - re);
+        let (rel_indep, rel_epi) = (ci - pi, ce - pe);
+        acc.sum_all_site_epi += ce - re;
+
+        let is_canonical_sub = cand_aa != cent_aa && canonical_aa_index(cand_aa).is_some();
+        let is_ref_sub = cand_aa != ref_aa && canonical_aa_index(cand_aa).is_some();
+        let parent_differs = parent_opt.is_some_and(|p_aa| cand_aa != p_aa);
+        if is_canonical_sub {
+            acc.total_sub_sites += 1;
+        }
+        if let Some(atom_idx) = inp.mpnn.col_to_mpnn_atom.get(col_idx).copied().flatten()
+            && let Some(row) = inp.mpnn.ddg_log_odds.get(atom_idx)
+        {
+            let ddg = match mpnn_relative_ddg(row, ref_aa, cand_aa) {
+                MpnnRelativeDdg::NonCanonicalResidue => {
+                    if parent_differs {
+                        acc.parent_diff_has_active_epi = true;
+                    }
+                    return;
+                }
+                MpnnRelativeDdg::NonFiniteTensor => {
+                    acc.mpnn_poisoned = true;
+                    if parent_differs {
+                        acc.parent_diff_has_active_epi = true;
+                    }
+                    return;
+                }
+                MpnnRelativeDdg::Finite(d) => d,
+            };
+            if !is_canonical_sub && !is_ref_sub && ddg == 0.0 {
+                return;
+            }
+            let base = self.resolve_batch_site_fusion_baseline(inp, col_idx, atom_idx);
+            let terms = inp
+                .mpnn
+                .scale
+                .asymmetric_terms_from_baseline(base, rel_indep, rel_epi, ddg);
+            if is_canonical_sub {
+                acc.mapped_sub_sites += 1;
+                acc.sum_mapped_w_base += 1.0 - base.msa_eff;
+                acc.sum_mapped_w_rebal += 1.0 - terms.msa_eff_rebal;
+            }
+            acc.mpnn_raw_nats += ddg;
+            acc.indep_adjust += (base.msa_eff - 1.0) * base_indep
+                + (terms.msa_eff_indep - 1.0) * rel_indep
+                + terms.w_eff * (inp.mpnn.scale.alpha * terms.ddg_eff);
+            acc.epi_site_adjust +=
+                (base.msa_eff_epi() - 1.0) * base_epi + (terms.msa_eff_epi - 1.0) * rel_epi;
+            if base.msa_eff_epi() == 0.0 {
+                acc.zero_gated_site_epi += base_epi;
+            }
+            if terms.msa_eff_epi == 0.0 {
+                acc.zero_gated_site_epi += rel_epi;
+            } else {
+                acc.record_active_epi(is_canonical_sub, parent_differs);
+            }
+        } else if is_canonical_sub || is_ref_sub {
+            // Genuinely unmodeled IDR column inside active MsaPlusMpnn3d
+            // (`INV-KI08-IDR-FUSION-SCALE-1`, `INV-KI08-5WAY-SSOT-PARITY-3`,
+            // `INV-BATCH-DISPLAY-COHERENCE-1`).
+            let base = self.resolve_batch_unmodeled_baseline(inp, col_idx);
+            acc.indep_adjust += (base.msa_eff - 1.0) * (base_indep + rel_indep);
+            acc.epi_site_adjust += (base.msa_eff_epi() - 1.0) * (base_epi + rel_epi);
+            if base.msa_eff_epi() == 0.0 {
+                acc.zero_gated_site_epi += base_epi + rel_epi;
+            } else {
+                acc.record_active_epi(is_canonical_sub, parent_differs);
+            }
+        } else if parent_differs {
+            acc.parent_diff_has_active_epi = true;
+        }
+    }
+
+    fn outlier_core_outcome(
+        kind: BatchOutlierKind,
+        scratch: &mut BatchEvalScratch,
+    ) -> CandidateCoreOutcome {
+        scratch.at_col_buf.clear();
+        CandidateCoreOutcome {
+            mutated_sites: 0,
+            pure_msa_indep: 0.0,
+            effective_msa_epi: 0.0,
+            parent_epi_gating: BatchParentEpiGating::ActiveOrUnanchored,
+            fused_total: 0.0,
+            mpnn_raw_nats: None,
+            ultraconserved_violations: 0,
+            outlier_kind: Some(kind),
+            stripped_n_cassette: false,
+            stripped_c_cassette: false,
+            scan_indel_penalty: None,
+            top_defect: None,
+        }
+    }
+
+    fn evaluate_batch_candidate_core(
+        &self,
+        entry_idx: usize,
+        residues: &[Residue],
+        ctx: &BatchCandidateEvalCtx<'_>,
+        scratch: &mut BatchEvalScratch,
+    ) -> CandidateCoreOutcome {
+        if ctx.invalid_entry_indices.binary_search(&entry_idx).is_ok() {
+            return Self::outlier_core_outcome(BatchOutlierKind::InvalidSequenceInput, scratch);
+        }
+        if residues.is_empty() {
+            return Self::outlier_core_outcome(BatchOutlierKind::EmptySequence, scratch);
+        }
+        if crate::biophysics::evaluate_nucleotide_like_sequence(residues).is_some() {
+            return Self::outlier_core_outcome(BatchOutlierKind::NucleotideLike, scratch);
+        }
+        let stripped = match (ctx.parent_raw_residues, ctx.parent_stripped) {
+            (Some(p_raw), Some(p_strip)) if residues == p_raw => p_strip,
+            _ => strip_non_homologous_terminal_cassette_detailed(residues, &self.centroid_residues),
+        };
+        let initiator_norm = InitiatorMetNormalization {
+            enabled: stripped.stripped_n_cassette,
+            initiator_col: ctx.initiator_col,
+            ref_initiator_aa: ctx.ref_initiator_aa,
+        };
+        let scan = self.scan_construct_mutations_into_scratch(
+            stripped.slice,
+            ScratchMutationScanParams {
+                scope: ctx.scope,
+                construct_offset_0based: stripped.offset0,
+                deletion_policy: ctx.deletion_policy,
+                initiator_norm,
+                parent_cache: ctx.parent_gotoh_cache,
+                parent_projection: ctx.parent_projection,
+                projection_mode: ctx.projection_mode,
+                min_aligned_cols: ctx.min_aligned_cols,
+                parent_at_col: ctx.validated_parent.map(|p| p.at_col.as_slice()),
+                indel_3d_context: ctx.indel_3d_context,
+                use_self_as_parent_ref: false,
+            },
+            scratch,
+        );
+        let clade_pct_id = scan.aligned_pct_id();
+        let parent_pct_id = ctx.validated_parent.map(|parent| {
+            aligned_column_pairwise_identity_pct(&scratch.at_col_buf, &parent.at_col)
+        });
+        let is_unaligned_outlier = scan.aligned_positions < ctx.min_aligned_cols
+            || (clade_pct_id < MIN_BATCH_CLADE_HOMOLOGY_PCT
+                && parent_pct_id.is_none_or(|p| p < MIN_BATCH_CLADE_HOMOLOGY_PCT));
+        let outlier_kind = is_unaligned_outlier.then_some(BatchOutlierKind::UnalignedOutlier);
+        let top_defect = (!is_unaligned_outlier)
+            .then(|| format_top_defect(&scan.sites, scan.worst_single, scan.worst_indel));
+        let totals = if is_unaligned_outlier {
+            BatchMpnnOrMsaTotals {
+                fused_total: scan.delta_e_indep + scan.delta_e_epistatic,
+                effective_msa_epi: scan.delta_e_epistatic,
+                parent_epi_gating: BatchParentEpiGating::ActiveOrUnanchored,
+                mpnn_raw_nats: None,
+            }
+        } else {
+            self.evaluate_batch_mpnn_or_msa_totals(
+                &scratch.at_col_buf,
+                ctx.validated_parent.map(|p| p.at_col.as_slice()),
+                scan.delta_e_indep,
+                scan.delta_e_epistatic,
+                ctx.mpnn_context,
+                ctx.hoisted_mpnn_coeffs,
+            )
+        };
+        CandidateCoreOutcome {
+            mutated_sites: scan.total_mutated_positions,
+            pure_msa_indep: scan.delta_e_indep,
+            effective_msa_epi: totals.effective_msa_epi,
+            parent_epi_gating: totals.parent_epi_gating,
+            fused_total: totals.fused_total,
+            mpnn_raw_nats: totals.mpnn_raw_nats,
+            ultraconserved_violations: scan.ultraconserved_violations,
+            outlier_kind,
+            stripped_n_cassette: stripped.stripped_n_cassette,
+            stripped_c_cassette: stripped.stripped_c_cassette,
+            scan_indel_penalty: scan.worst_indel.map(|w| w.penalty_bits),
+            top_defect,
+        }
+    }
+
+    fn evaluate_batch_candidate_with_scratch(
+        &self,
+        construct_idx: u16,
+        construct_label: String,
+        residues: &[Residue],
+        ctx: &BatchCandidateEvalCtx<'_>,
+        scratch: &mut BatchEvalScratch,
+    ) -> EvaluatedBatchCandidate {
+        let core =
+            self.evaluate_batch_candidate_core(usize::from(construct_idx), residues, ctx, scratch);
+        let (at_col, raw_residues, stripped_offset0, stripped_len) = match core.outlier_kind {
+            Some(kind) if kind.is_degenerate_zero_score() => (Vec::new(), Vec::new(), 0, 0),
+            Some(_) => (scratch.at_col_buf.clone(), Vec::new(), 0, 0),
+            None => {
+                let stripped = match (ctx.parent_raw_residues, ctx.parent_stripped) {
+                    (Some(p_raw), Some(p_strip)) if residues == p_raw => p_strip,
+                    _ => strip_non_homologous_terminal_cassette_detailed(
+                        residues,
+                        &self.centroid_residues,
+                    ),
+                };
+                (
+                    scratch.at_col_buf.clone(),
+                    residues.to_vec(),
+                    stripped.offset0,
+                    stripped.slice.len(),
+                )
+            }
+        };
+        EvaluatedBatchCandidate {
+            construct_idx,
+            construct_label,
+            at_col,
+            raw_residues,
+            stripped_offset0,
+            stripped_len,
+            stripped_n_cassette: core.stripped_n_cassette,
+            stripped_c_cassette: core.stripped_c_cassette,
+            mutated_sites: core.mutated_sites,
+            pure_msa_indep: core.pure_msa_indep,
+            effective_msa_epi: core.effective_msa_epi,
+            parent_epi_gating: core.parent_epi_gating,
+            fused_total: core.fused_total,
+            mpnn_raw_nats: core.mpnn_raw_nats,
+            ultraconserved_violations: core.ultraconserved_violations,
+            outlier_kind: core.outlier_kind,
+            scan_indel_penalty: core.scan_indel_penalty,
+            top_defect: core.top_defect,
+        }
+    }
+}
+
+#[inline]
+#[must_use]
+pub(super) fn pct_id_from_counts(exact: usize, total: usize) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        (exact as f32) * 100.0 / (total as f32)
+    }
+}
+
+#[inline]
+#[must_use]
+fn min_batch_aligned_cols(ref_span_len: usize) -> u16 {
+    u16::try_from((ref_span_len / 4).clamp(1, 20)).unwrap_or(20)
+}
+
+#[inline]
+#[must_use]
+fn aligned_column_pairwise_identity_pct(a: &[Option<Residue>], b: &[Option<Residue>]) -> f32 {
+    let mut shared_matches = 0usize;
+    let mut union_cols = 0usize;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        match (lhs, rhs) {
+            (Some(ra), Some(rb)) => {
+                union_cols += 1;
+                if ra == rb {
+                    shared_matches += 1;
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                union_cols += 1;
+            }
+            (None, None) => {}
+        }
+    }
+    pct_id_from_counts(shared_matches, union_cols)
+}
+
+/// Computes pairwise identity percentage over the shared aligned overlap `[shared_lo..=shared_hi]`
+/// including internal non-terminal indels while excluding clean N-/C-terminal truncations
+/// (`RW-3`). Used by `resolve_batch_mode_and_anchor` so parent truncation panels (e.g.,
+/// `KRAS 1-169`, `p53 DBD 94-312`) remain in `BatchRankingMode::ParentAnchored`, while divergent
+/// orthologs (`< 90%` shared+internal identity) route cleanly to `DivergentOrtholog`.
+#[inline]
+#[must_use]
+fn shared_and_internal_pairwise_identity_pct(a: &[Option<Residue>], b: &[Option<Residue>]) -> f32 {
+    let len = a.len().min(b.len());
+    let mut shared_lo: Option<usize> = None;
+    let mut shared_hi = 0usize;
+    for i in 0..len {
+        if a[i].is_some() && b[i].is_some() {
+            shared_lo.get_or_insert(i);
+            shared_hi = i;
+        }
+    }
+    let Some(lo) = shared_lo else {
+        return 0.0;
+    };
+    let mut shared_matches = 0usize;
+    let mut internal_union = 0usize;
+    for i in lo..=shared_hi {
+        match (a[i], b[i]) {
+            (Some(ra), Some(rb)) => {
+                internal_union += 1;
+                if ra == rb {
+                    shared_matches += 1;
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                internal_union += 1;
+            }
+            (None, None) => {}
+        }
+    }
+    pct_id_from_counts(shared_matches, internal_union)
+}
+
+#[derive(Copy, Clone, Debug)]
+struct BatchScoreAnchor {
+    pure_msa_indep: f32,
+    effective_msa_epi: f32,
+    fused_total: f32,
+    mpnn_raw_nats: Option<f32>,
+}
+
+pub(super) fn median_f32_slice(mut vals: Vec<f32>) -> Option<f32> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f32::total_cmp);
+    let m = vals.len() / 2;
+    let med = if vals.len() % 2 == 1 {
+        vals[m]
+    } else {
+        f32::midpoint(vals[m - 1], vals[m])
+    };
+    med.is_finite().then_some(med)
+}
+
+fn aligned_median_anchor(candidates: &[EvaluatedBatchCandidate]) -> Option<BatchScoreAnchor> {
+    let aligned_fused: Vec<f32> = candidates
+        .iter()
+        .filter(|c| c.outlier_kind.is_none())
+        .map(|c| c.fused_total)
+        .collect();
+    if aligned_fused.is_empty() {
+        return None;
+    }
+    let fused_total = median_f32_slice(aligned_fused).unwrap_or(0.0);
+    let pure_msa_indep = median_f32_slice(
+        candidates
+            .iter()
+            .filter(|c| c.outlier_kind.is_none())
+            .map(|c| c.pure_msa_indep)
+            .collect(),
+    )
+    .unwrap_or(0.0);
+    let effective_msa_epi = median_f32_slice(
+        candidates
+            .iter()
+            .filter(|c| c.outlier_kind.is_none())
+            .map(|c| c.effective_msa_epi)
+            .collect(),
+    )
+    .unwrap_or(0.0);
+    let mpnn_raw_nats = candidates
+        .iter()
+        .filter(|c| c.outlier_kind.is_none())
+        .map(|c| c.mpnn_raw_nats.filter(|v| v.is_finite()))
+        .collect::<Option<Vec<f32>>>()
+        .and_then(median_f32_slice);
+    Some(BatchScoreAnchor {
+        pure_msa_indep,
+        effective_msa_epi,
+        fused_total,
+        mpnn_raw_nats,
+    })
+}
+
+struct ResolvedBatchAnchor {
+    ranking_mode: BatchRankingMode,
+    anchor: Option<BatchScoreAnchor>,
+    auto_anchor_cand_idx: Option<usize>,
+}
+
+fn anchor_from_parent(parent: &EvaluatedBatchParent) -> BatchScoreAnchor {
+    BatchScoreAnchor {
+        pure_msa_indep: parent.pure_msa_indep,
+        effective_msa_epi: parent.effective_msa_epi,
+        fused_total: parent.fused_total,
+        mpnn_raw_nats: parent.mpnn_raw_nats,
+    }
+}
+
+fn resolve_batch_mode_and_anchor(
+    candidates: &[EvaluatedBatchCandidate],
+    policy: BatchParentPolicy<'_>,
+    validated_parent: Option<&EvaluatedBatchParent>,
+) -> ResolvedBatchAnchor {
+    let aligned_count = candidates
+        .iter()
+        .filter(|c| c.outlier_kind.is_none())
+        .count();
+    if aligned_count == 0 {
+        return match (policy, validated_parent) {
+            (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => ResolvedBatchAnchor {
+                ranking_mode: BatchRankingMode::ParentAnchored,
+                anchor: Some(anchor_from_parent(parent)),
+                auto_anchor_cand_idx: None,
+            },
+            _ => ResolvedBatchAnchor {
+                ranking_mode: BatchRankingMode::DivergentOrtholog,
+                anchor: None,
+                auto_anchor_cand_idx: None,
+            },
+        };
+    }
+
+    match (policy, validated_parent) {
+        (BatchParentPolicy::ForcedVariantParent(_), Some(parent)) => ResolvedBatchAnchor {
+            ranking_mode: BatchRankingMode::ParentAnchored,
+            anchor: Some(anchor_from_parent(parent)),
+            auto_anchor_cand_idx: None,
+        },
+        (BatchParentPolicy::ContextualParent(_), Some(parent)) => {
+            let all_near_parent = candidates
+                .iter()
+                .filter(|c| c.outlier_kind.is_none())
+                .all(|c| {
+                    shared_and_internal_pairwise_identity_pct(&c.at_col, &parent.at_col)
+                        >= MIN_BATCH_PARENT_IDENTITY_PCT
+                });
+            if all_near_parent {
+                ResolvedBatchAnchor {
+                    ranking_mode: BatchRankingMode::ParentAnchored,
+                    anchor: Some(anchor_from_parent(parent)),
+                    auto_anchor_cand_idx: None,
+                }
+            } else {
+                ResolvedBatchAnchor {
+                    ranking_mode: BatchRankingMode::DivergentOrtholog,
+                    anchor: aligned_median_anchor(candidates),
+                    auto_anchor_cand_idx: None,
+                }
+            }
+        }
+        _ => {
+            let anchor0 = candidates
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.outlier_kind != Some(BatchOutlierKind::EmptySequence))
+                .filter(|(_, c)| c.outlier_kind.is_none());
+            if let Some((first_idx, first)) = anchor0 {
+                let all_near_first =
+                    candidates
+                        .iter()
+                        .filter(|c| c.outlier_kind.is_none())
+                        .all(|c| {
+                            shared_and_internal_pairwise_identity_pct(&c.at_col, &first.at_col)
+                                >= MIN_BATCH_PARENT_IDENTITY_PCT
+                        });
+                if all_near_first {
+                    return ResolvedBatchAnchor {
+                        ranking_mode: BatchRankingMode::ParentAnchored,
+                        anchor: Some(BatchScoreAnchor {
+                            pure_msa_indep: first.pure_msa_indep,
+                            effective_msa_epi: first.effective_msa_epi,
+                            fused_total: first.fused_total,
+                            mpnn_raw_nats: first.mpnn_raw_nats,
+                        }),
+                        auto_anchor_cand_idx: Some(first_idx),
+                    };
+                }
+            }
+            let single_aligned_idx = {
+                let mut iter = candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.outlier_kind.is_none());
+                match (iter.next(), iter.next()) {
+                    (Some((idx, _)), None) => Some(idx),
+                    _ => None,
+                }
+            };
+            ResolvedBatchAnchor {
+                ranking_mode: BatchRankingMode::DivergentOrtholog,
+                anchor: aligned_median_anchor(candidates),
+                auto_anchor_cand_idx: single_aligned_idx,
+            }
+        }
+    }
+}
+
+/// Named 4-axis return ADT for [`compute_parent_anchored_axis_scores`], eliminating positional
+/// tuple transposition risk across MSA independent, MSA epistatic, MPNN 3D, and composite axes.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(super) struct ParentAnchoredAxisScores {
+    pub(super) msa_delta_e: Option<f32>,
+    pub(super) epistatic_penalty: Option<f32>,
+    pub(super) mpnn_3d_delta_e: Option<f32>,
+    pub(super) composite_score: Option<f32>,
+}
+
+/// Named return ADT for [`HoistedClusterEpistasisTable::evaluate_batch_mpnn_or_msa_totals`],
+/// pairing fused composite total, effective MSA epistasis, parent gating classifier, and raw
+/// finite MPNN nats without positional tuple ambiguity.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(super) struct BatchMpnnOrMsaTotals {
+    pub(super) fused_total: f32,
+    pub(super) effective_msa_epi: f32,
+    pub(super) parent_epi_gating: BatchParentEpiGating,
+    pub(super) mpnn_raw_nats: Option<f32>,
+}
+
+/// Validates batch candidate slice bounds (`1..=MAX_CONSTRUCT_BATCH_SIZE`) identically across
+/// MSA/MSA+MPNN and orphan `Mpnn3dOnly` batch evaluators.
+pub(super) fn validate_batch_construct_seqs(construct_seqs: &[String]) -> anyhow::Result<()> {
+    if construct_seqs.is_empty() {
+        anyhow::bail!("construct_seqs must contain at least 1 candidate sequence");
+    }
+    if construct_seqs.len() > MAX_CONSTRUCT_BATCH_SIZE {
+        anyhow::bail!(
+            "construct_seqs batch size {} exceeds maximum allowed ({MAX_CONSTRUCT_BATCH_SIZE})",
+            construct_seqs.len()
+        );
+    }
+    Ok(())
+}
+
+/// Detects whether any `Scored` batch entry mutates `>= 2` sites (`BatchMultiMutantMode::AdditiveSingleSite`).
+#[inline]
+#[must_use]
+pub(super) fn detect_batch_multi_mutant_mode(
+    entries: &[ConstructBatchRankEntry],
+) -> Option<BatchMultiMutantMode> {
+    entries
+        .iter()
+        .any(|e| e.status == BatchVariantStatus::Scored && e.mutated_sites >= 2)
+        .then_some(BatchMultiMutantMode::AdditiveSingleSite)
+}
+
+#[inline]
+pub(super) fn clean_zero_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+#[inline]
+pub(super) fn subtract_finite_mpnn_nats(
+    cand_nats: Option<f32>,
+    anchor_nats: Option<f32>,
+) -> Option<f32> {
+    let raw = cand_nats.filter(|v| v.is_finite())?;
+    let anc = anchor_nats.filter(|v| v.is_finite())?;
+    let diff = raw - anc;
+    diff.is_finite().then(|| clean_zero_f32(diff))
+}
+
+#[derive(Copy, Clone)]
+struct BatchRankBuildCtx<'a> {
+    ranking_mode: BatchRankingMode,
+    anchor: Option<BatchScoreAnchor>,
+    auto_anchor_cand_idx: Option<usize>,
+    parent_frame: Option<&'a ParentConstructFrame<'a>>,
+    mpnn_context: Option<BatchMpnnContext<'a>>,
+    site_track: Option<&'a PerResidue3dSiteTrack>,
+    expressed_parent_mono_da: Option<f64>,
+}
+
+#[inline]
+#[must_use]
+pub(super) fn monoisotopic_mass_da_for_residues(residues: &[Residue]) -> Option<f64> {
+    crate::biophysics::ElementalFormula::from_residues(residues)
+        .map(crate::biophysics::ElementalFormula::monoisotopic_mass_da)
+}
+
+#[inline]
+#[must_use]
+pub(super) fn compute_delta_mass_da_from_mono(
+    cand_mono_da: Option<f64>,
+    expressed_parent_mono_da: Option<f64>,
+) -> Option<f64> {
+    cand_mono_da
+        .zip(expressed_parent_mono_da)
+        .map(|(cm, pm)| crate::biophysics::round_mass_da_4dp(cm - pm))
+}
+
+#[inline]
+#[must_use]
+pub(super) fn compute_cand_delta_mass_da(
+    cand_raw: &[Residue],
+    expressed_parent_mono_da: Option<f64>,
+) -> Option<f64> {
+    let parent_mono = expressed_parent_mono_da?;
+    let cand_mono = monoisotopic_mass_da_for_residues(cand_raw)?;
+    Some(crate::biophysics::round_mass_da_4dp(
+        cand_mono - parent_mono,
+    ))
+}
+
+/// Parent raw/cargo coordinate frame bounds for bounded `RM-171` site-context formatting and
+/// 3D disulfide break detection.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct SiteTrackFrameSpan {
+    pub(super) raw_parent_len: usize,
+    pub(super) cargo_offset0: usize,
+    pub(super) cargo_len: usize,
+}
+
+/// Unified bounded `RM-171` site-context string and 3D disulfide break flag for a scored
+/// `ParentAnchored` batch entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct BatchSiteAnnotation {
+    pub(super) site: Option<String>,
+    pub(super) breaks_3d_disulfide: bool,
+}
+
+pub(super) fn resolve_batch_site_annotation(
+    site_track: Option<&PerResidue3dSiteTrack>,
+    events: &[super::site_context::ConstructMutationEvent],
+    mutated_sites: u16,
+    span: SiteTrackFrameSpan,
+) -> BatchSiteAnnotation {
+    let Some(track) = site_track.filter(|_| mutated_sites > 0) else {
+        return BatchSiteAnnotation::default();
+    };
+    let site = format_bounded_site_context_aligned(
+        track,
+        events,
+        span.raw_parent_len,
+        span.cargo_offset0,
+        span.cargo_len,
+    );
+    let breaks_3d_disulfide = events_break_3d_disulfide_aligned(
+        track,
+        events,
+        span.raw_parent_len,
+        span.cargo_offset0,
+        span.cargo_len,
+    );
+    BatchSiteAnnotation {
+        site,
+        breaks_3d_disulfide,
+    }
+}
+
+/// Canonical fail-closed status when a mutated/non-finite candidate has no finite composite score.
+#[inline]
+#[must_use]
+pub(super) const fn fallback_unscored_batch_status(
+    unscored_positions: &[ConstructPos1],
+) -> BatchVariantStatus {
+    if unscored_positions.is_empty() {
+        BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier)
+    } else {
+        BatchVariantStatus::UnscoredOutsideCoverage
+    }
+}
+
+pub(super) struct UnscoredBatchEntrySpec {
+    pub(super) construct_idx: u16,
+    pub(super) construct_label: String,
+    pub(super) status: BatchVariantStatus,
+    pub(super) mutated_sites: u16,
+    pub(super) ultraconserved_violations: u16,
+    pub(super) unscored_positions: Vec<ConstructPos1>,
+    pub(super) delta_mass_da: Option<f64>,
+    pub(super) unmodeled_3d_sites: Vec<ConstructPos1>,
+}
+
+pub(super) fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> ConstructBatchRankEntry {
+    let mpnn_3d_status = (!spec.status.is_outlier() && !spec.unmodeled_3d_sites.is_empty())
+        .then_some(BatchMpnn3dStatus::UnmodeledBackboneGap);
+    let unmodeled_3d_sites = if mpnn_3d_status.is_some() {
+        spec.unmodeled_3d_sites
+    } else {
+        Vec::new()
+    };
+    ConstructBatchRankEntry {
+        rank: 0,
+        construct_idx: spec.construct_idx,
+        construct_label: spec.construct_label,
+        status: spec.status,
+        mutated_sites: spec.mutated_sites,
+        composite_score: None,
+        msa_delta_e: None,
+        epistatic_penalty: None,
+        mpnn_3d_delta_e: None,
+        ultraconserved_violations: spec.ultraconserved_violations,
+        effect_class: None,
+        unscored_positions: spec.unscored_positions,
+        top_defect: None,
+        site: None,
+        delta_mass_da: spec.delta_mass_da,
+        breaks_3d_disulfide: false,
+        mpnn_3d_status,
+        unmodeled_3d_sites,
+    }
+}
+
+/// Cohesive specification for assembling a `Scored` [`ConstructBatchRankEntry`] shared across
+/// MSA/MSA+MPNN (`batch_eval.rs`) and orphan 3D-only MPNN (`mpnn_ensemble.rs`).
+pub(super) struct ScoredBatchEntrySpec {
+    pub(super) construct_idx: u16,
+    pub(super) construct_label: String,
+    pub(super) mutated_sites: u16,
+    pub(super) scores: ParentAnchoredAxisScores,
+    pub(super) ultraconserved_violations: u16,
+    pub(super) effect_class: Option<MutationalEffectClass>,
+    pub(super) unscored_positions: Vec<ConstructPos1>,
+    pub(super) top_defect: Option<String>,
+    pub(super) site_annotation: BatchSiteAnnotation,
+    pub(super) delta_mass_da: Option<f64>,
+    pub(super) unmodeled_3d_sites: Vec<ConstructPos1>,
+}
+
+pub(super) fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBatchRankEntry {
+    let mpnn_3d_status =
+        (!spec.unmodeled_3d_sites.is_empty()).then_some(BatchMpnn3dStatus::UnmodeledBackboneGap);
+    ConstructBatchRankEntry {
+        rank: 0,
+        construct_idx: spec.construct_idx,
+        construct_label: spec.construct_label,
+        status: BatchVariantStatus::Scored,
+        mutated_sites: spec.mutated_sites,
+        composite_score: spec.scores.composite_score,
+        msa_delta_e: spec.scores.msa_delta_e,
+        epistatic_penalty: spec.scores.epistatic_penalty,
+        mpnn_3d_delta_e: spec.scores.mpnn_3d_delta_e,
+        ultraconserved_violations: spec.ultraconserved_violations,
+        effect_class: spec.effect_class,
+        unscored_positions: spec.unscored_positions,
+        top_defect: spec.top_defect,
+        site: spec.site_annotation.site,
+        delta_mass_da: spec.delta_mass_da,
+        breaks_3d_disulfide: spec.site_annotation.breaks_3d_disulfide,
+        mpnn_3d_status,
+        unmodeled_3d_sites: spec.unmodeled_3d_sites,
+    }
+}
+
+fn compute_parent_anchored_axis_scores(
+    cand: &EvaluatedBatchCandidate,
+    diff: &super::batch_frame::ConstructDiffOutcome,
+    ctx: BatchRankBuildCtx<'_>,
+) -> ParentAnchoredAxisScores {
+    if diff.mutated_sites == 0 {
+        return ParentAnchoredAxisScores {
+            msa_delta_e: Some(0.0),
+            epistatic_penalty: Some(0.0),
+            mpnn_3d_delta_e: ctx.mpnn_context.map(|_| 0.0),
+            composite_score: Some(0.0),
+        };
+    }
+    let (anc_indep, anc_epi, anc_fused, anc_mpnn) = ctx.anchor.map_or((0.0, 0.0, 0.0, None), |a| {
+        (
+            a.pure_msa_indep,
+            a.effective_msa_epi,
+            a.fused_total,
+            a.mpnn_raw_nats,
+        )
+    });
+    let msa_delta_e =
+        (diff.s_msa_count > 0).then(|| clean_zero_f32(cand.pure_msa_indep - anc_indep));
+    let epistatic_penalty = (diff.s_msa_count > 0).then(|| {
+        if matches!(
+            cand.parent_epi_gating,
+            BatchParentEpiGating::AllParentDiffsZeroGated
+        ) && diff
+            .events
+            .iter()
+            .all(|e| matches!(e, super::site_context::ConstructMutationEvent::Sub { .. }))
+        {
+            0.0
+        } else {
+            clean_zero_f32(cand.effective_msa_epi - anc_epi)
+        }
+    });
+    let mpnn_3d_delta_e =
+        if ctx.mpnn_context.is_none() || diff.s_3d_count == 0 || diff.mpnn_overhang_poisoned {
+            None
+        } else if diff.s_msa_count == 0 {
+            diff.overhang_mpnn_nats
+                .is_finite()
+                .then(|| clean_zero_f32(diff.overhang_mpnn_nats))
+        } else {
+            subtract_finite_mpnn_nats(
+                cand.mpnn_raw_nats.map(|v| v + diff.overhang_mpnn_nats),
+                anc_mpnn,
+            )
+        };
+    let raw_comp = (cand.fused_total - anc_fused) + diff.overhang_composite_bits;
+    let composite_score = raw_comp.is_finite().then(|| clean_zero_f32(raw_comp));
+    ParentAnchoredAxisScores {
+        msa_delta_e,
+        epistatic_penalty,
+        mpnn_3d_delta_e,
+        composite_score,
+    }
+}
+
+fn build_parent_anchored_entry(
+    table: &HoistedClusterEpistasisTable,
+    cand: EvaluatedBatchCandidate,
+    frame: &ParentConstructFrame<'_>,
+    ctx: BatchRankBuildCtx<'_>,
+) -> ConstructBatchRankEntry {
+    let s_end = cand
+        .stripped_offset0
+        .saturating_add(cand.stripped_len)
+        .min(cand.raw_residues.len());
+    let stripped_slice = cand
+        .raw_residues
+        .get(cand.stripped_offset0..s_end)
+        .unwrap_or(&cand.raw_residues);
+    let anc_indep_for_diff = ctx.anchor.map_or(0.0, |a| a.pure_msa_indep);
+    let diff = analyze_parent_anchored_construct_diff(
+        table,
+        CandFrameSlices {
+            raw: &cand.raw_residues,
+            stripped: stripped_slice,
+            stripped_offset0: cand.stripped_offset0,
+            stripped_n: cand.stripped_n_cassette,
+            stripped_c: cand.stripped_c_cassette,
+            scan_indel_penalty: cand.scan_indel_penalty,
+            rel_msa_indep_delta: clean_zero_f32(cand.pure_msa_indep - anc_indep_for_diff),
+        },
+        frame,
+        ctx.mpnn_context,
+    );
+    let delta_mass_da =
+        compute_cand_delta_mass_da(&cand.raw_residues, ctx.expressed_parent_mono_da);
+    if diff.mutated_sites > 0 && diff.s_msa_count == 0 && diff.s_3d_count == 0 {
+        return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+            construct_idx: cand.construct_idx,
+            construct_label: cand.construct_label,
+            status: BatchVariantStatus::UnscoredOutsideCoverage,
+            mutated_sites: diff.mutated_sites,
+            ultraconserved_violations: 0,
+            unscored_positions: diff.unscored_positions,
+            delta_mass_da,
+            unmodeled_3d_sites: diff.unmodeled_3d_sites,
+        });
+    }
+
+    let scores = compute_parent_anchored_axis_scores(&cand, &diff, ctx);
+    let Some(composite_score) = scores.composite_score else {
+        let status = fallback_unscored_batch_status(&diff.unscored_positions);
+        return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+            construct_idx: cand.construct_idx,
+            construct_label: cand.construct_label,
+            status,
+            mutated_sites: diff.mutated_sites,
+            ultraconserved_violations: cand.ultraconserved_violations,
+            unscored_positions: diff.unscored_positions,
+            delta_mass_da: (!status.is_outlier()).then_some(delta_mass_da).flatten(),
+            unmodeled_3d_sites: diff.unmodeled_3d_sites,
+        });
+    };
+    let is_mpnn_3d_only = diff.s_msa_count == 0 && diff.s_3d_count > 0;
+    let effect_class = Some(MutationalEffectClass::from_delta_e_and_mpnn(
+        composite_score,
+        scores.mpnn_3d_delta_e,
+        is_mpnn_3d_only,
+    ));
+    let site_annotation = resolve_batch_site_annotation(
+        ctx.site_track,
+        &diff.events,
+        diff.mutated_sites,
+        SiteTrackFrameSpan {
+            raw_parent_len: frame.raw.len(),
+            cargo_offset0: frame.strip_offset0,
+            cargo_len: frame.stripped.len(),
+        },
+    );
+
+    scored_batch_rank_entry(ScoredBatchEntrySpec {
+        construct_idx: cand.construct_idx,
+        construct_label: cand.construct_label,
+        mutated_sites: diff.mutated_sites,
+        scores,
+        ultraconserved_violations: cand.ultraconserved_violations,
+        effect_class,
+        unscored_positions: diff.unscored_positions,
+        top_defect: diff.top_defect,
+        site_annotation,
+        delta_mass_da,
+        unmodeled_3d_sites: diff.unmodeled_3d_sites,
+    })
+}
+
+fn build_ranked_batch_entries(
+    table: &HoistedClusterEpistasisTable,
+    candidates: Vec<EvaluatedBatchCandidate>,
+    ctx: BatchRankBuildCtx<'_>,
+) -> Vec<ConstructBatchRankEntry> {
+    candidates
+        .into_iter()
+        .map(|cand| {
+            if let Some(kind) = cand.outlier_kind {
+                return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+                    construct_idx: cand.construct_idx,
+                    construct_label: cand.construct_label,
+                    status: BatchVariantStatus::Outlier(kind),
+                    mutated_sites: cand.mutated_sites,
+                    ultraconserved_violations: cand.ultraconserved_violations,
+                    unscored_positions: Vec::new(),
+                    delta_mass_da: None,
+                    unmodeled_3d_sites: Vec::new(),
+                });
+            }
+            if ctx.ranking_mode == BatchRankingMode::ParentAnchored
+                && let Some(frame) = ctx.parent_frame
+            {
+                return build_parent_anchored_entry(table, cand, frame, ctx);
+            }
+
+            let (anc_indep, anc_epi, anc_fused, anc_mpnn) =
+                ctx.anchor.map_or((0.0, 0.0, 0.0, None), |a| {
+                    (
+                        a.pure_msa_indep,
+                        a.effective_msa_epi,
+                        a.fused_total,
+                        a.mpnn_raw_nats,
+                    )
+                });
+            let msa_i = clean_zero_f32(cand.pure_msa_indep - anc_indep);
+            let msa_e = clean_zero_f32(cand.effective_msa_epi - anc_epi);
+            let comp = clean_zero_f32(cand.fused_total - anc_fused);
+            if !comp.is_finite() {
+                return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+                    construct_idx: cand.construct_idx,
+                    construct_label: cand.construct_label,
+                    status: BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier),
+                    mutated_sites: cand.mutated_sites,
+                    ultraconserved_violations: cand.ultraconserved_violations,
+                    unscored_positions: Vec::new(),
+                    delta_mass_da: None,
+                    unmodeled_3d_sites: Vec::new(),
+                });
+            }
+            let mpnn_3d_delta_e = subtract_finite_mpnn_nats(cand.mpnn_raw_nats, anc_mpnn);
+            let effect_class = (ctx.ranking_mode == BatchRankingMode::ParentAnchored).then(|| {
+                MutationalEffectClass::from_delta_e_and_mpnn(comp, mpnn_3d_delta_e, false)
+            });
+            let top_defect = if ctx.ranking_mode == BatchRankingMode::DivergentOrtholog
+                && ctx.auto_anchor_cand_idx == Some(usize::from(cand.construct_idx))
+            {
+                Some("ANCHOR".to_owned())
+            } else if cand.mutated_sites == 0 {
+                Some("WT".to_owned())
+            } else {
+                cand.top_defect
+            };
+            let delta_mass_da = (ctx.ranking_mode == BatchRankingMode::ParentAnchored)
+                .then(|| {
+                    compute_cand_delta_mass_da(&cand.raw_residues, ctx.expressed_parent_mono_da)
+                })
+                .flatten();
+            scored_batch_rank_entry(ScoredBatchEntrySpec {
+                construct_idx: cand.construct_idx,
+                construct_label: cand.construct_label,
+                mutated_sites: cand.mutated_sites,
+                scores: ParentAnchoredAxisScores {
+                    msa_delta_e: msa_i.is_finite().then_some(msa_i),
+                    epistatic_penalty: msa_e.is_finite().then_some(msa_e),
+                    mpnn_3d_delta_e,
+                    composite_score: Some(comp),
+                },
+                ultraconserved_violations: cand.ultraconserved_violations,
+                effect_class,
+                unscored_positions: Vec::new(),
+                top_defect,
+                site_annotation: BatchSiteAnnotation::default(),
+                delta_mass_da,
+                unmodeled_3d_sites: Vec::new(),
+            })
+        })
+        .collect()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Batch size <= MAX_CONSTRUCT_BATCH_SIZE (128) fits in u16"
+)]
+pub(super) fn sort_and_rank_batch_entries(entries: &mut [ConstructBatchRankEntry]) {
+    entries.sort_by(|a, b| {
+        a.status
+            .sort_rank()
+            .cmp(&b.status.sort_rank())
+            .then_with(|| {
+                b.composite_score
+                    .unwrap_or(f32::NEG_INFINITY)
+                    .total_cmp(&a.composite_score.unwrap_or(f32::NEG_INFINITY))
+            })
+            .then_with(|| {
+                a.ultraconserved_violations
+                    .cmp(&b.ultraconserved_violations)
+            })
+            .then_with(|| a.mutated_sites.cmp(&b.mutated_sites))
+            .then_with(|| a.construct_idx.cmp(&b.construct_idx))
+    });
+    for (i, entry) in entries.iter_mut().enumerate() {
+        entry.rank = (i + 1) as u16;
+    }
+}
+
+#[cfg(test)]
+mod batch_eval_tests {
+    use super::super::mpnn_ensemble::MsaFusionContext;
+    use super::*;
+
+    fn make_c4_test_candidate() -> EvaluatedBatchCandidate {
+        EvaluatedBatchCandidate {
+            construct_idx: 1,
+            construct_label: "V1".to_owned(),
+            at_col: Vec::new(),
+            raw_residues: crate::test_helpers::parse_seq("ACDEFGHIKLMNPQRSTVWY"),
+            stripped_offset0: 0,
+            stripped_len: 20,
+            stripped_n_cassette: false,
+            stripped_c_cassette: false,
+            mutated_sites: 1,
+            pure_msa_indep: -3.25,
+            effective_msa_epi: -1.75,
+            parent_epi_gating: BatchParentEpiGating::ActiveOrUnanchored,
+            fused_total: -4.5,
+            mpnn_raw_nats: Some(-2.25),
+            ultraconserved_violations: 0,
+            outlier_kind: None,
+            scan_indel_penalty: None,
+            top_defect: None,
+        }
+    }
+
+    #[test]
+    fn c4_parent_anchored_axis_scores_preserve_distinct_axes_without_transposition() {
+        use super::super::batch_frame::ConstructDiffOutcome;
+        use super::super::mpnn_ensemble::{EpistasisSiteSafetyContext, MpnnEnsembleScale};
+        use super::super::site_context::ConstructMutationEvent;
+
+        let ddg = [[0.0f32; 20]; 1];
+        let col_map = [Some(0usize)];
+        let mpnn_ctx = BatchMpnnContext {
+            scale: MpnnEnsembleScale {
+                sigma_msa: 1.0,
+                sigma_mpnn: 1.0,
+                alpha: 1.0,
+                shared_pairs: 20,
+                mapped_positions: 1,
+                total_aligned_positions: 1,
+                msa_context: MsaFusionContext::new_sanitized(100.0, 1.0),
+                gemme_w_epi: 0.0,
+            },
+            col_to_mpnn_atom: &col_map,
+            ref_to_mpnn_atom: None,
+            ddg_log_odds: &ddg,
+            atom_reliability: None,
+            model_label: None,
+            site_safety: EpistasisSiteSafetyContext::default(),
+        };
+        let base_cand = make_c4_test_candidate();
+        let anchor = BatchScoreAnchor {
+            pure_msa_indep: -1.0,
+            effective_msa_epi: -0.5,
+            fused_total: -1.25,
+            mpnn_raw_nats: Some(-0.25),
+        };
+        let ctx = BatchRankBuildCtx {
+            ranking_mode: BatchRankingMode::ParentAnchored,
+            anchor: Some(anchor),
+            auto_anchor_cand_idx: None,
+            parent_frame: None,
+            mpnn_context: Some(mpnn_ctx),
+            site_track: None,
+            expressed_parent_mono_da: None,
+        };
+
+        let wt_scores =
+            compute_parent_anchored_axis_scores(&base_cand, &ConstructDiffOutcome::default(), ctx);
+        assert_eq!(wt_scores.msa_delta_e, Some(0.0));
+        assert_eq!(wt_scores.epistatic_penalty, Some(0.0));
+        assert_eq!(wt_scores.mpnn_3d_delta_e, Some(0.0));
+        assert_eq!(wt_scores.composite_score, Some(0.0));
+
+        let sub_diff = ConstructDiffOutcome {
+            mutated_sites: 1,
+            s_msa_count: 1,
+            s_3d_count: 1,
+            overhang_composite_bits: -0.5,
+            overhang_mpnn_nats: -0.5,
+            events: vec![ConstructMutationEvent::Sub {
+                pos1: ConstructPos1::new(2).expect("pos"),
+            }],
+            ..ConstructDiffOutcome::default()
+        };
+        let scores = compute_parent_anchored_axis_scores(&base_cand, &sub_diff, ctx);
+        assert_eq!(scores.msa_delta_e, Some(-2.25));
+        assert_eq!(scores.epistatic_penalty, Some(-1.25));
+        assert_eq!(scores.mpnn_3d_delta_e, Some(-2.5));
+        assert_eq!(scores.composite_score, Some(-3.75));
+
+        let zero_gated_cand = EvaluatedBatchCandidate {
+            parent_epi_gating: BatchParentEpiGating::AllParentDiffsZeroGated,
+            ..base_cand
+        };
+        let zero_gated_scores =
+            compute_parent_anchored_axis_scores(&zero_gated_cand, &sub_diff, ctx);
+        assert_eq!(zero_gated_scores.epistatic_penalty, Some(0.0));
+        assert_eq!(zero_gated_scores.msa_delta_e, Some(-2.25));
+
+        let overhang_diff = ConstructDiffOutcome {
+            mutated_sites: 1,
+            s_msa_count: 0,
+            s_3d_count: 1,
+            overhang_composite_bits: -1.5,
+            overhang_mpnn_nats: -1.125,
+            ..ConstructDiffOutcome::default()
+        };
+        let overhang_scores =
+            compute_parent_anchored_axis_scores(&zero_gated_cand, &overhang_diff, ctx);
+        assert_eq!(overhang_scores.msa_delta_e, None);
+        assert_eq!(overhang_scores.epistatic_penalty, None);
+        assert_eq!(overhang_scores.mpnn_3d_delta_e, Some(-1.125));
+        assert_eq!(overhang_scores.composite_score, Some(-4.75));
+    }
+
+    #[test]
+    fn c4_shared_batch_helpers_enforce_bounds_and_parity() {
+        use super::super::site_context::{
+            ConstructMutationEvent, PerResidue3dSiteTrack, Residue3dSiteEntry, ResidueBurialClass,
+            ResidueDsspClass, Site1dFlags,
+        };
+
+        assert!(validate_batch_construct_seqs(&[]).is_err());
+        assert!(validate_batch_construct_seqs(&["ACDEF".to_owned()]).is_ok());
+        let oversized = vec!["ACDEF".to_owned(); MAX_CONSTRUCT_BATCH_SIZE + 1];
+        assert!(validate_batch_construct_seqs(&oversized).is_err());
+
+        let wt = crate::test_helpers::parse_seq("ACDEFGHIKLMNPQRSTVWY");
+        let mut mut_seq = wt.clone();
+        mut_seq[1] = Residue::A;
+        let wt_mono = monoisotopic_mass_da_for_residues(&wt);
+        let mut_mono = monoisotopic_mass_da_for_residues(&mut_seq);
+        assert_eq!(
+            compute_cand_delta_mass_da(&mut_seq, wt_mono),
+            compute_delta_mass_da_from_mono(mut_mono, wt_mono)
+        );
+
+        let mut entries = vec![
+            Residue3dSiteEntry {
+                dssp: Some(ResidueDsspClass::Helix),
+                burial: Some(ResidueBurialClass::Core),
+                ..Residue3dSiteEntry::default()
+            };
+            wt.len()
+        ];
+        entries[1].flags = Site1dFlags::DISULFIDE;
+        let track = PerResidue3dSiteTrack { entries };
+        let pos2 = ConstructPos1::new(2).expect("pos2");
+        let events = vec![ConstructMutationEvent::Sub { pos1: pos2 }];
+        let span = SiteTrackFrameSpan {
+            raw_parent_len: wt.len(),
+            cargo_offset0: 0,
+            cargo_len: wt.len(),
+        };
+        let ann = resolve_batch_site_annotation(Some(&track), &events, 1, span);
+        assert!(ann.breaks_3d_disulfide);
+        assert!(ann.site.is_some());
+        let wt_ann = resolve_batch_site_annotation(Some(&track), &events, 0, span);
+        assert!(!wt_ann.breaks_3d_disulfide);
+        assert_eq!(wt_ann.site, None);
+
+        assert_eq!(
+            fallback_unscored_batch_status(&[]),
+            BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier)
+        );
+        assert_eq!(
+            fallback_unscored_batch_status(&[pos2]),
+            BatchVariantStatus::UnscoredOutsideCoverage
+        );
+        let outlier_entry = unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+            construct_idx: 0,
+            construct_label: "OUT".to_owned(),
+            status: BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier),
+            mutated_sites: 1,
+            ultraconserved_violations: 0,
+            unscored_positions: Vec::new(),
+            delta_mass_da: None,
+            unmodeled_3d_sites: vec![pos2],
+        });
+        assert_eq!(outlier_entry.mpnn_3d_status, None);
+        assert!(outlier_entry.unmodeled_3d_sites.is_empty());
+    }
+}

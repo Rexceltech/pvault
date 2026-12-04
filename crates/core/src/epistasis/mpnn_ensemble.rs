@@ -6,18 +6,19 @@
 //! windowed in-silico DMS) and external `ProteinGym` DMS evaluators to eliminate formula
 //! drift across evaluation surfaces.
 
-use super::evaluator::{
-    BatchRankingMode, BatchSiteAnnotation, ConstructBatchRankEntry, ConstructFitnessSummary,
-    DmsSingleMutantEntry, DmsWindowTarget, HoistedClusterEpistasisTable, HoistedWtEpistasisContext,
-    MutationalEffectClass, ParentAnchoredAxisScores, ScoredBatchEntrySpec, SiteTrackFrameSpan,
-    UnscoredBatchEntrySpec, WindowedDmsReport, clean_zero_f32, compute_delta_mass_da_from_mono,
-    compute_pairwise_indel_consistent_identity, detect_batch_multi_mutant_mode,
-    effective_dms_top_k, fallback_unscored_batch_status, finalize_dms_redox_cys_note,
-    median_f32_slice, monoisotopic_mass_da_for_residues, resolve_batch_site_annotation,
-    scored_batch_rank_entry, sort_and_rank_batch_entries, sort_truncate_and_rank_dms_singles,
-    subtract_finite_mpnn_nats, unscored_batch_rank_entry, validate_batch_construct_seqs,
+use super::batch_eval::{
+    BatchSiteAnnotation, ParentAnchoredAxisScores, ScoredBatchEntrySpec, SiteTrackFrameSpan,
+    UnscoredBatchEntrySpec, clean_zero_f32, compute_delta_mass_da_from_mono,
+    detect_batch_multi_mutant_mode, fallback_unscored_batch_status, median_f32_slice,
+    monoisotopic_mass_da_for_residues, resolve_batch_site_annotation, scored_batch_rank_entry,
+    sort_and_rank_batch_entries, subtract_finite_mpnn_nats, unscored_batch_rank_entry,
+    validate_batch_construct_seqs,
+};
+use super::dms_scan::{
+    effective_dms_top_k, finalize_dms_redox_cys_note, sort_truncate_and_rank_dms_singles,
     validate_dms_window_span,
 };
+use super::evaluator::{HoistedClusterEpistasisTable, HoistedWtEpistasisContext};
 use super::indel_3d::{
     Indel3dAtomSite, Mpnn3dDeletionRequest, score_mpnn_3d_deletion_run, score_mpnn_3d_insertion_run,
 };
@@ -25,6 +26,11 @@ use super::parsers::parse_labeled_construct_sequence_tolerant;
 use super::site_context::{
     BatchEvalResult, BatchLeaderboardMeta, BatchOutlierKind, BatchVariantStatus,
     ConstructMutationEvent, PerResidue3dSiteTrack,
+};
+use super::types::{
+    BatchRankingMode, ConstructBatchRankEntry, ConstructFitnessSummary, DmsSingleMutantEntry,
+    DmsWindowTarget, MutationalEffectClass, WindowedDmsReport,
+    compute_pairwise_indel_consistent_identity,
 };
 use super::{
     EpistaticFitnessModel, FitnessSource, MIN_BATCH_PARENT_IDENTITY_PCT, canonical_aa_index,
@@ -1994,7 +2000,7 @@ impl MpnnEnsembleScale {
     }
 }
 
-/// Optional borrowed `ProteinMPNN` 3D context attached to [`super::evaluator::BatchEvalOptions`]
+/// Optional borrowed `ProteinMPNN` 3D context attached to [`super::types::BatchEvalOptions`]
 /// so [`HoistedClusterEpistasisTable::evaluate_construct_batch_with_options`] applies exact
 /// adaptive `MsaPlusMpnn3d` scoring BEFORE `DivergentOrtholog` batch-median centering
 /// (`INV-MPNN-WAVE2-ENSEMBLE-MATH-4`, `INV-DMS-ADAPTIVE-MSA-MPNN-1`).
@@ -3639,14 +3645,12 @@ pub fn scan_windowed_dms_mpnn_3d_only_with_safety(
 #[cfg(test)]
 mod rm162_tests {
     use super::*;
-    use crate::epistasis::evaluator::{
-        ApcMiInitMode, BatchDeletionPolicy, HoistedEpistasisBuildInput,
-    };
     use crate::epistasis::indel_3d::{
         DeletionScoreRequest, Indel3dAtomSite, Indel3dContext, IndelSsClass,
         score_deletion_run_boltzmann_with_3d,
     };
     use crate::epistasis::indel_hmm::ColumnIndelProfile;
+    use crate::epistasis::types::{ApcMiInitMode, BatchDeletionPolicy, HoistedEpistasisBuildInput};
     use crate::epistasis::{ColumnEpistasisReport, EpistasisCoordinateFrame};
     use crate::types::ClusterId;
 

@@ -4,6 +4,7 @@
 use super::evaluator::HoistedClusterEpistasisTable;
 use super::mpnn_ensemble::{BatchMpnnContext, MpnnRelativeDdg, mpnn_relative_ddg};
 use super::site_context::ConstructMutationEvent;
+use super::types::TerminalCassetteStripResult;
 use crate::types::{Construct, ConstructPos1, FrameProjection, Residue};
 
 /// Parent construct reference frame used for `ParentAnchored` batch diffing and 3D-only overhang
@@ -1275,4 +1276,158 @@ pub(super) fn analyze_parent_anchored_construct_diff(
         mpnn_context,
     );
     acc.into_outcome()
+}
+
+/// Strips detected synthetic terminal engineering cassettes and built-in solubility fusion tags
+/// (e.g., `His6-TEV`, `His6-3C`, `His6-SUMO`, `His6-MBP-TEV`, `C-term Strep-II`) from a batch
+/// candidate prior to centroid projection (`INV-D2-GLOCAL-HMM-AND-CORE-DEL-7`, `INV-W3A-2`,
+/// `INV-BATCH-TAG-PEEL-1`), returning `(stripped_slice, construct_offset_0based)`.
+#[must_use]
+pub fn strip_non_homologous_terminal_cassette<'a>(
+    residues: &'a [Residue],
+    centroid: &[Residue],
+) -> (&'a [Residue], usize) {
+    let res = strip_non_homologous_terminal_cassette_detailed(residues, centroid);
+    (res.slice, res.offset0)
+}
+
+/// Detailed terminal cassette peeling returning both the cargo slice/offset and explicit flags
+/// indicating whether an N-terminal or C-terminal synthetic cassette was stripped (`RW-3`).
+///
+/// - Built-in large fusions and un-proteased bare affinity runs are stripped **only** when the
+///   overhang is non-homologous (`< 60%` exact identity) to the centroid's corresponding terminus,
+///   protecting native SUMO/MBP/GST/Trx domains and native poly-His tracts.
+/// - Explicit cleavable terminal protease cassettes (`n_protease.is_cleavable()` /
+///   `c_protease.is_cleavable()`, e.g., `MGSSHHHHHHSSGENLYFQG`, `LEVLFQGP`, `LVPRGS`) are peeled
+///   unconditionally so a PDB-contaminated cluster centroid carrying an engineered tag never
+///   penalizes tagged vs. untagged WT constructs in parent-anchored or cold-batch mode.
+#[must_use]
+pub fn strip_non_homologous_terminal_cassette_detailed<'a>(
+    residues: &'a [Residue],
+    centroid: &[Residue],
+) -> TerminalCassetteStripResult<'a> {
+    const MIN_CORE_AFTER_STRIP: usize = 15;
+    if residues.len() <= MIN_CORE_AFTER_STRIP || centroid.is_empty() {
+        return TerminalCassetteStripResult {
+            slice: residues,
+            offset0: 0,
+            stripped_n_cassette: false,
+            stripped_c_cassette: false,
+        };
+    }
+    let mut slice = residues;
+    let mut offset0 = 0usize;
+    let mut stripped_n_cassette = false;
+    let mut stripped_c_cassette = false;
+
+    // Step A: Built-in large solubility fusions (His6-SUMO, His6-MBP-TEV, GST, Trx, NusA, GB1)
+    // guarded by centroid terminus non-homology so native fusion-homolog families stay intact.
+    if let Some(hit) = crate::biophysics::detect_builtin_fusion_tag(
+        crate::types::PolypeptideSlice::full_length(slice),
+        crate::biophysics::SignalPeptideOverride::Predicted,
+    ) {
+        let mut s0 =
+            usize::from(hit.cargo_span_1based.start_1based().saturating_sub(1)).min(slice.len());
+        let e0 = usize::from(hit.cargo_span_1based.end_1based())
+            .min(slice.len())
+            .max(s0);
+        if hit.terminus == crate::biophysics::FusionTagTerminus::NTerm {
+            let peeled = crate::biophysics::peel_chained_n_terminal_protease(
+                slice,
+                crate::biophysics::ProteaseCutHit {
+                    label: hit.protease_label,
+                    motif_start: hit.scissile_cut_0based,
+                    scissile_cut: hit.scissile_cut_0based,
+                    motif_recognition_end: hit.motif_recognition_end_0based,
+                },
+                e0,
+            );
+            if peeled.motif_recognition_end > hit.motif_recognition_end_0based {
+                s0 = peeled.motif_recognition_end.min(e0);
+            }
+        }
+        let is_n_term = hit.terminus == crate::biophysics::FusionTagTerminus::NTerm;
+        let overhang = if is_n_term {
+            &slice[..s0]
+        } else {
+            &slice[e0..]
+        };
+        if !overhang.is_empty()
+            && e0.saturating_sub(s0) >= MIN_CORE_AFTER_STRIP
+            && !prefix_matches_terminus(overhang, centroid, is_n_term)
+        {
+            slice = &slice[s0..e0];
+            offset0 = offset0.saturating_add(s0);
+            if is_n_term {
+                stripped_n_cassette = true;
+            } else {
+                stripped_c_cassette = true;
+            }
+        }
+    }
+
+    // Step B: Small terminal affinity / protease cassettes. Explicit cleavable protease cassettes
+    // peel unconditionally; bare affinity runs retain the `< 60%` centroid non-homology guard.
+    let cassette = crate::biophysics::scan_terminal_engineering_cassettes(slice, None);
+    let mut s0 = cassette.n_synthetic_end.min(slice.len());
+    let mut e0 = cassette.c_synthetic_start.min(slice.len()).max(s0);
+    if s0 == 0 && e0 == slice.len() {
+        return TerminalCassetteStripResult {
+            slice,
+            offset0,
+            stripped_n_cassette,
+            stripped_c_cassette,
+        };
+    }
+    if s0 > 0
+        && !cassette.n_protease.is_cleavable()
+        && prefix_matches_terminus(&slice[..s0], centroid, true)
+    {
+        s0 = 0;
+    }
+    if e0 < slice.len()
+        && !cassette.c_protease.is_cleavable()
+        && prefix_matches_terminus(&slice[e0..], centroid, false)
+    {
+        e0 = slice.len();
+    }
+    if e0.saturating_sub(s0) >= MIN_CORE_AFTER_STRIP && (s0 > 0 || e0 < slice.len()) {
+        if s0 > 0 {
+            stripped_n_cassette = true;
+        }
+        if e0 < slice.len() {
+            stripped_c_cassette = true;
+        }
+        TerminalCassetteStripResult {
+            slice: &slice[s0..e0],
+            offset0: offset0.saturating_add(s0),
+            stripped_n_cassette,
+            stripped_c_cassette,
+        }
+    } else {
+        TerminalCassetteStripResult {
+            slice,
+            offset0,
+            stripped_n_cassette,
+            stripped_c_cassette,
+        }
+    }
+}
+
+fn prefix_matches_terminus(overhang: &[Residue], centroid: &[Residue], is_n_term: bool) -> bool {
+    let ov_len = overhang.len();
+    if ov_len == 0 || centroid.len() < ov_len {
+        return false;
+    }
+    let cent_slice = if is_n_term {
+        &centroid[..ov_len]
+    } else {
+        &centroid[centroid.len() - ov_len..]
+    };
+    let exact = overhang
+        .iter()
+        .zip(cent_slice.iter())
+        .filter(|&(a, b)| a == b)
+        .count();
+    exact.saturating_mul(5) >= ov_len.saturating_mul(3)
 }
