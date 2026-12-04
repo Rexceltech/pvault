@@ -171,6 +171,7 @@ def evaluate_cohort_regime(
     num_workers: int = 0,
     use_bf16: bool = False,
     compute_aux_metrics: bool = True,
+    multiprocessing_context: Any = None,
 ) -> dict[str, Any]:
     """Evaluates `model` on a cohort under a fixed `ModalityRegime` with uncropped `<= 2048` chains."""
     acc = _RegimeAccumulator()
@@ -201,6 +202,7 @@ def evaluate_cohort_regime(
         num_workers=num_workers,
         collate_fn=collate_vep_batch,
         pin_memory=(device.type == "cuda"),
+        multiprocessing_context=(multiprocessing_context if num_workers > 0 else None),
     )
 
     was_training = model.training
@@ -362,6 +364,7 @@ def evaluate_three_regimes(
     max_batch_size: int = 32,
     num_workers: int = 0,
     use_bf16: bool = False,
+    multiprocessing_context: Any = None,
 ) -> dict[str, Any]:
     """Runs 3-regime evaluation isolating bimodal monotonicity cohort from unimodal strata."""
     bimodal = [m for m in val_metas if m.has_3d and m.has_msa]
@@ -373,18 +376,21 @@ def evaluate_three_regimes(
         regime=ModalityRegime.DUAL_3D_MSA, device=device, graph_cfg=graph_cfg,
         eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
         num_workers=num_workers, use_bf16=use_bf16,
+        multiprocessing_context=multiprocessing_context,
     )
     res_3d = evaluate_cohort_regime(
         model, shard_dir, shard_files, bimodal,
         regime=ModalityRegime.STRUCT_3D_ONLY, device=device, graph_cfg=graph_cfg,
         eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
         num_workers=num_workers, use_bf16=use_bf16,
+        multiprocessing_context=multiprocessing_context,
     )
     res_msa = evaluate_cohort_regime(
         model, shard_dir, shard_files, bimodal,
         regime=ModalityRegime.MSA_ONLY, device=device, graph_cfg=graph_cfg,
         eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
         num_workers=num_workers, use_bf16=use_bf16,
+        multiprocessing_context=multiprocessing_context,
     )
 
     unimodal: dict[str, Any] = {}
@@ -394,6 +400,7 @@ def evaluate_three_regimes(
             regime=ModalityRegime.MSA_ONLY, device=device, graph_cfg=graph_cfg,
             eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
             num_workers=num_workers, use_bf16=use_bf16,
+            multiprocessing_context=multiprocessing_context,
         )
     if orphan_3d_cohort:
         unimodal["orphan_3d_native"] = evaluate_cohort_regime(
@@ -401,6 +408,7 @@ def evaluate_three_regimes(
             regime=ModalityRegime.STRUCT_3D_ONLY, device=device, graph_cfg=graph_cfg,
             eval_max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
             num_workers=num_workers, use_bf16=use_bf16,
+            multiprocessing_context=multiprocessing_context,
         )
 
     dual_nll = float(res_dual["wt_nll"])

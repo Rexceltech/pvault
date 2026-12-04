@@ -250,7 +250,9 @@ def crc32c(data: bytes | bytearray | memoryview, init: int = 0) -> int:
     try:
         import google_crc32c  # type: ignore[import-not-found]
 
-        return int(google_crc32c.value(data, init))
+        if init == 0:
+            return int(google_crc32c.value(data))
+        return int(google_crc32c.extend(init, data))
     except ImportError:
         pass
 

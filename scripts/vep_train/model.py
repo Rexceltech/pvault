@@ -26,9 +26,11 @@ from .constants import (
     VEP_NODE_IN_DIM,
     VEP_NUM_FUNC_SITE_CHANNELS,
     VEP_NUM_INDEL_CHANNELS,
+    VEP_RBF_D_MAX,
+    VEP_RBF_D_MIN,
     compute_vep_edge_in_dim,
 )
-from .features import compute_geom_features_torch
+from .features import PAIR_25_DST_ATOM, PAIR_25_SRC_ATOM, compute_geom_features_torch
 
 _NEG_POOL_FILL: float = -1.0e9
 
@@ -363,6 +365,15 @@ class VepPottsGnn(nn.Module):
         self.head_j2 = nn.Linear(cfg.j_head_hidden, NUM_AA_CHANNELS * NUM_AA_CHANNELS)
         self.head_indel = nn.Linear(d, VEP_NUM_INDEL_CHANNELS)
 
+        # Non-persistent device-resident geometry buffers (zero state_dict/export impact, avoids H2D copies & compile breaks)
+        self.register_buffer("_pair_src_atoms", torch.tensor(PAIR_25_SRC_ATOM, dtype=torch.long), persistent=False)
+        self.register_buffer("_pair_dst_atoms", torch.tensor(PAIR_25_DST_ATOM, dtype=torch.long), persistent=False)
+        self.register_buffer(
+            "_rbf_mu",
+            torch.linspace(VEP_RBF_D_MIN, VEP_RBF_D_MAX, cfg.num_rbf, dtype=torch.float32),
+            persistent=False,
+        )
+
         # 5 training-only privileged auxiliary heads (STRICTLY dropped at export!)
         self.aux_interface = nn.Linear(d, 1)
         self.aux_func_sites = nn.Linear(d, VEP_NUM_FUNC_SITE_CHANNELS)
@@ -394,6 +405,9 @@ class VepPottsGnn(nn.Module):
             apc_mi_val=apc_mi_val,
             num_rbf=self.cfg.num_rbf,
             max_rel_pos=self.cfg.max_rel_pos,
+            pair_src_atoms=self._pair_src_atoms,
+            pair_dst_atoms=self._pair_dst_atoms,
+            rbf_mu=self._rbf_mu,
         )
         res_mask_f = res_mask.unsqueeze(-1).to(base_node_feat.dtype)
         edge_mask_f = edge_mask.unsqueeze(-1).to(edge_in.dtype)

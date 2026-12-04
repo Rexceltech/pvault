@@ -530,6 +530,20 @@ def train_vep_model(
     out_p.mkdir(parents=True, exist_ok=True)
     sweep_orphan_temps(out_p)
 
+    # Prime a clean single-threaded forkserver BEFORE CUDA initialization and
+    # before starting SingleFlightHfSyncer, avoiding POSIX fork() deadlocks in
+    # multi-worker DataLoaders once background upload threads are active.
+    mp_ctx = None
+    if train_cfg.num_workers > 0:
+        import multiprocessing as mp
+
+        if "forkserver" in mp.get_all_start_methods():
+            from multiprocessing import forkserver
+
+            mp_ctx = mp.get_context("forkserver")
+            mp_ctx.set_forkserver_preload(["numpy", "torch"])
+            forkserver.ensure_running()
+
     seed_everything(train_cfg.seed)
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -664,6 +678,7 @@ def train_vep_model(
                 collate_fn=collate_vep_batch,
                 pin_memory=(device.type == "cuda"),
                 persistent_workers=False,
+                multiprocessing_context=(mp_ctx if train_cfg.num_workers > 0 else None),
             )
 
             model.train()
@@ -759,6 +774,7 @@ def train_vep_model(
                     max_batch_size=train_cfg.batch.max_batch_size,
                     num_workers=train_cfg.num_workers,
                     use_bf16=amp_enabled,
+                    multiprocessing_context=mp_ctx,
                 )
 
             dual_nll = float(last_eval["bimodal_regimes"]["3d_plus_msa"]["wt_nll"])

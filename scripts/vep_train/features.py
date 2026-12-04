@@ -1066,6 +1066,9 @@ def compute_geom_features_torch(
     *,
     num_rbf: int = VEP_DEFAULT_NUM_RBF,
     max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+    pair_src_atoms: Any = None,
+    pair_dst_atoms: Any = None,
+    rbf_mu: Any = None,
 ) -> tuple[Any, Any]:
     """Exact fp32 PyTorch on-device geometry matching `compute_geom_features_numpy` (< 1e-6)."""
     import torch
@@ -1119,15 +1122,27 @@ def compute_geom_features_torch(
         h3d_f = has_3d_edge.to(torch.float32)
         em_f = edge_mask.to(torch.float32)
 
-        src_atoms = torch.tensor(PAIR_25_SRC_ATOM, device=device, dtype=torch.long)
-        dst_atoms = torch.tensor(PAIR_25_DST_ATOM, device=device, dtype=torch.long)
+        src_atoms = (
+            pair_src_atoms
+            if pair_src_atoms is not None
+            else torch.tensor(PAIR_25_SRC_ATOM, device=device, dtype=torch.long)
+        )
+        dst_atoms = (
+            pair_dst_atoms
+            if pair_dst_atoms is not None
+            else torch.tensor(PAIR_25_DST_ATOM, device=device, dtype=torch.long)
+        )
         atoms_i = atoms5[:, :, src_atoms, :].unsqueeze(2)  # [B, L, 1, 25, 3]
         atoms_j_all = atoms5[b_idx, safe_j]  # [B, L, K, 5, 3]
         atoms_j = atoms_j_all[:, :, :, dst_atoms, :]  # [B, L, K, 25, 3]
         diff = atoms_i - atoms_j
         dists = torch.sqrt((diff * diff).sum(dim=-1) + _FRAME_EPS)  # [B, L, K, 25]
 
-        d_mu = torch.linspace(VEP_RBF_D_MIN, VEP_RBF_D_MAX, num_rbf, device=device, dtype=torch.float32)
+        d_mu = (
+            rbf_mu
+            if rbf_mu is not None
+            else torch.linspace(VEP_RBF_D_MIN, VEP_RBF_D_MAX, num_rbf, device=device, dtype=torch.float32)
+        )
         d_sigma = (VEP_RBF_D_MAX - VEP_RBF_D_MIN) / float(num_rbf)
         rbf = torch.exp(-(((dists.unsqueeze(-1) - d_mu) / d_sigma) ** 2))
         rbf = rbf.reshape(bsz, seq_len, k, 25 * num_rbf) * h3d_f.unsqueeze(-1)
