@@ -962,29 +962,52 @@ const fn canonicalize_sidechain_residue(res: Residue) -> Residue {
 }
 
 #[inline]
+fn has_non_degenerate_ncac_triad(bb: &BackboneResidueAtoms) -> bool {
+    if !is_finite_vec3(bb.n)
+        || !is_finite_vec3(bb.ca)
+        || !is_finite_vec3(bb.c)
+        || dist_sq(bb.n, bb.ca) <= 1e-6
+        || dist_sq(bb.c, bb.ca) <= 1e-6
+    {
+        return false;
+    }
+    let triad_nc = cross(sub(bb.n, bb.ca), sub(bb.c, bb.ca));
+    let sq = dot(triad_nc, triad_nc);
+    sq.is_finite() && sq > 1e-6
+}
+
+#[inline]
 fn resolve_non_gly_cb(res: Residue, bb: &BackboneResidueAtoms) -> [f32; 3] {
     if res == Residue::P {
-        let geom = NerfBondGeometry::from_bond(BOND_LEN_CA_CB_PRO, BOND_ANGLE_N_C_CA_CB);
-        let (sin_d, cos_d) = DIHEDRAL_N_C_CA_CB_PRO.sin_cos();
-        let ideal_pro_cb = nerf_place_atom_with_sincos(bb.n, bb.c, bb.ca, geom, sin_d, cos_d);
-        if dist_sq(bb.cb, bb.ca) < 0.25 {
-            return ideal_pro_cb;
+        let valid_existing_cb = is_finite_vec3(bb.cb) && dist_sq(bb.cb, bb.ca) >= 0.25;
+        if valid_existing_cb
+            && is_finite_vec3(bb.n)
+            && is_finite_vec3(bb.ca)
+            && dist_sq(bb.n, bb.ca) > 1e-6
+        {
+            // Preserve authentic experimental/NeRF Proline CB unless it was placed with wide acyclic angle
+            let cos_ncacb = dot(
+                crate::nerf::normalize(sub(bb.n, bb.ca)),
+                crate::nerf::normalize(sub(bb.cb, bb.ca)),
+            )
+            .clamp(-1.0, 1.0);
+            if cos_ncacb.acos() <= (107.5 * DEG_TO_RAD) {
+                return bb.cb;
+            }
         }
-        // Preserve authentic experimental/NeRF Proline CB unless it was placed with wide acyclic angle
-        let cos_ncacb = dot(
-            crate::nerf::normalize(sub(bb.n, bb.ca)),
-            crate::nerf::normalize(sub(bb.cb, bb.ca)),
-        )
-        .clamp(-1.0, 1.0);
-        if cos_ncacb.acos() > (107.5 * DEG_TO_RAD) {
-            return ideal_pro_cb;
+        if has_non_degenerate_ncac_triad(bb) {
+            let geom = NerfBondGeometry::from_bond(BOND_LEN_CA_CB_PRO, BOND_ANGLE_N_C_CA_CB);
+            let (sin_d, cos_d) = DIHEDRAL_N_C_CA_CB_PRO.sin_cos();
+            return nerf_place_atom_with_sincos(bb.n, bb.c, bb.ca, geom, sin_d, cos_d);
         }
         return bb.cb;
     }
-    if dist_sq(bb.cb, bb.ca) >= 0.25 {
+    if is_finite_vec3(bb.cb) && dist_sq(bb.cb, bb.ca) >= 0.25 {
         bb.cb
-    } else {
+    } else if has_non_degenerate_ncac_triad(bb) {
         place(bb.n, bb.c, bb.ca, 1.521, 110.5, 122.5 * DEG_TO_RAD)
+    } else {
+        bb.cb
     }
 }
 
@@ -2724,5 +2747,76 @@ mod tests {
             )),
             bb_cb
         );
+    }
+
+    #[test]
+    fn test_reconstruct_modeled_prefix_unrecoverable_cb_triads_fail_closed() {
+        let seq = [Residue::K, Residue::P];
+        let ideal_bb =
+            synthesize_ideal_backbone(&seq, &[(-62.0 * DEG_TO_RAD, 145.0 * DEG_TO_RAD, PI); 2]);
+        let frame = AnchoredTorsionFrame::from_cartesian(
+            &seq,
+            &ideal_bb,
+            Some(&[
+                [
+                    60.0 * DEG_TO_RAD,
+                    -90.0 * DEG_TO_RAD,
+                    120.0 * DEG_TO_RAD,
+                    -140.0 * DEG_TO_RAD,
+                ],
+                [-25.4 * DEG_TO_RAD, 34.4 * DEG_TO_RAD, f32::NAN, f32::NAN],
+            ]),
+        )
+        .expect("modeled K/P frame");
+        let bb_cb = ["N", "CA", "C", "O", "CB"];
+
+        // (a) Collapsed CB + collapsed C (bb.cb == bb.ca && bb.c == bb.ca)
+        let collapsed_c = BackboneResidueAtoms {
+            n: [0.0, 0.0, 0.0],
+            ca: [1.458, 0.0, 0.0],
+            c: [1.458, 0.0, 0.0],
+            o: [1.458, 1.231, 0.0],
+            cb: [1.458, 0.0, 0.0],
+        };
+        // (b) Collapsed CB + NaN C
+        let nan_c = BackboneResidueAtoms {
+            c: [f32::NAN; 3],
+            ..collapsed_c
+        };
+        // (c) Collapsed CB + collinear (N, CA, C)
+        let collinear_ncac = BackboneResidueAtoms {
+            n: [0.0, 0.0, 0.0],
+            ca: [1.458, 0.0, 0.0],
+            c: [2.983, 0.0, 0.0],
+            o: [2.983, 1.231, 0.0],
+            cb: [1.458, 0.0, 0.0],
+        };
+        // (d) Non-finite CB + degenerate C
+        let nan_cb_and_c = BackboneResidueAtoms {
+            cb: [f32::NAN; 3],
+            ..collapsed_c
+        };
+
+        for (label, bad_bb) in [
+            ("collapsed_c", collapsed_c),
+            ("nan_c", nan_c),
+            ("collinear_ncac", collinear_ncac),
+            ("nan_cb_and_c", nan_cb_and_c),
+        ] {
+            let k_res =
+                reconstruct_modeled_residue_heavy_atoms(Residue::K, 0, &bad_bb, &frame, 2, 0);
+            assert_eq!(
+                atom_cif_names(&k_res),
+                bb_cb,
+                "Lys under {label} must fail closed without fabricating sidechain atoms"
+            );
+            let p_res =
+                reconstruct_modeled_residue_heavy_atoms(Residue::P, 1, &bad_bb, &frame, 2, 1);
+            assert_eq!(
+                atom_cif_names(&p_res),
+                bb_cb,
+                "Pro under {label} must fail closed without fabricating sidechain atoms"
+            );
+        }
     }
 }
