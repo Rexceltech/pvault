@@ -129,9 +129,11 @@ fn project_candidate_tuple_row_into<S: VaultStorage>(
     tuple: &[ChainTaxCandidate],
     slab: &mut PairedMsaSlab,
     scratch: &mut TupleRowScratch,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     scratch.row_spans.clear();
     let seq_start = slab.buf.len();
+    let ends_start = slab.row_chain_seq_ends.len();
+    let ids_start = slab.member_seq_ids.len();
 
     for (chain_idx, cand) in tuple.iter().enumerate() {
         let meta: RawClusterMeta = ctx_meta(proj_ctx.view, cand.cluster_id)?;
@@ -189,6 +191,24 @@ fn project_candidate_tuple_row_into<S: VaultStorage>(
             );
         }
 
+        // Post-decode overlap guard: when a member from a multi-domain host centroid
+        // (`centroid_len > 2 * query_len`) turns out to align strictly to a non-overlapping domain,
+        // roll back the partial tuple rather than emitting an all-gap chain slice into `pair.a3m`.
+        let matched_cols = slab.buf[chain_seq_start..]
+            .iter()
+            .filter(|&&b| b.is_ascii_uppercase())
+            .count();
+        let q_len = q_res.len();
+        if q_len > 0
+            && matched_cols.saturating_mul(100) < q_len.saturating_mul(25)
+            && matched_cols < 35
+        {
+            slab.buf.truncate(seq_start);
+            slab.row_chain_seq_ends.truncate(ends_start);
+            slab.member_seq_ids.truncate(ids_start);
+            return Ok(false);
+        }
+
         let rel_end = u32::try_from(slab.buf.len() - seq_start)
             .map_err(|_| anyhow::anyhow!("PairedMsaSlab row_chain_seq_end exceeds u32::MAX"))?;
         slab.row_chain_seq_ends.push(rel_end);
@@ -208,7 +228,8 @@ fn project_candidate_tuple_row_into<S: VaultStorage>(
         header_len,
         seq_start,
         seq_len,
-    )
+    )?;
+    Ok(true)
 }
 
 fn write_paired_row_header_into<S: VaultStorage>(
@@ -345,7 +366,7 @@ fn decode_winning_species_chunks<S: VaultStorage>(
             let mut row_scratch = TupleRowScratch::with_chain_capacity(n_chains, max_chain_len);
             for sp in chunk {
                 let tuple = winning.tuple_slice(sp.tuple_idx);
-                project_candidate_tuple_row_into(
+                let _ = project_candidate_tuple_row_into(
                     proj_ctx,
                     sp.tax_id,
                     sp.mean_pct_id,
@@ -441,17 +462,21 @@ fn resolve_ambiguous_species_row_into<S: VaultStorage>(
 ) -> anyhow::Result<()> {
     let t_range = ambiguous.tuple_range(sp.species_idx);
     if pmi_model.is_none() || t_range.len() <= 1 {
-        let first_t = t_range.start;
-        let tuple = ambiguous.tuple_slice(first_t);
-        let mean_pct = ambiguous.tuple_mean_pct_ids[first_t];
-        return project_candidate_tuple_row_into(
-            proj_ctx,
-            sp.tax_id,
-            mean_pct,
-            tuple,
-            out_slab,
-            row_scratch,
-        );
+        for t_idx in t_range {
+            let tuple = ambiguous.tuple_slice(t_idx);
+            let mean_pct = ambiguous.tuple_mean_pct_ids[t_idx];
+            if project_candidate_tuple_row_into(
+                proj_ctx,
+                sp.tax_id,
+                mean_pct,
+                tuple,
+                out_slab,
+                row_scratch,
+            )? {
+                return Ok(());
+            }
+        }
+        return Ok(());
     }
 
     let model = pmi_model.unwrap_or_else(|| unreachable!());
@@ -464,14 +489,16 @@ fn resolve_ambiguous_species_row_into<S: VaultStorage>(
         let tuple = ambiguous.tuple_slice(t_idx);
         let mean_pct = ambiguous.tuple_mean_pct_ids[t_idx];
         let row_idx = cand_slab.len();
-        project_candidate_tuple_row_into(
+        if !project_candidate_tuple_row_into(
             proj_ctx,
             sp.tax_id,
             mean_pct,
             tuple,
             &mut cand_slab,
             row_scratch,
-        )?;
+        )? {
+            continue;
+        }
         extract_reference_column_residues(cand_slab.row_seq(row_idx), total_q_len, &mut ref_cols);
         let pmi_score = model.score_concatenated_row(&ref_cols);
         // Combine mean sequence identity with inter-chain co-evolutionary PMI score; small ordinal tie-breaker favors BestIdentity tuple 0.
@@ -482,8 +509,9 @@ fn resolve_ambiguous_species_row_into<S: VaultStorage>(
         }
     }
 
-    let (_, best_idx) =
-        best_ord_tuple.ok_or_else(|| anyhow::anyhow!("Empty ambiguous candidate tuple range"))?;
+    let Some((_, best_idx)) = best_ord_tuple else {
+        return Ok(());
+    };
     let best_span = cand_slab.rows[best_idx];
     let hdr = cand_slab.row_header(best_idx).as_bytes();
     let seq = cand_slab.row_seq(best_idx);
