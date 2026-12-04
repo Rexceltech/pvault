@@ -3853,50 +3853,6 @@ fn audit_adt_trust_complex_membrane_intent_permutation_invariance() {
 fn phase2_pdb_holo_occupancy_overflow_free_display_guard_and_commutative_merge() {
     use crate::chain_eval::holo_propagate::{PdbHoloOccupancy, merge_pdb_holo_occupancy};
 
-    // Exact widened u32 boundary checks including deep PDB families (N > 655, no u16 overflow!)
-    assert!(
-        !PdbHoloOccupancy {
-            holo_entries: 9,
-            total_entries: 100
-        }
-        .meets_floor()
-    );
-    assert!(
-        PdbHoloOccupancy {
-            holo_entries: 10,
-            total_entries: 100
-        }
-        .meets_floor()
-    );
-    assert!(
-        PdbHoloOccupancy {
-            holo_entries: 1,
-            total_entries: 9
-        }
-        .meets_floor()
-    );
-    assert!(
-        PdbHoloOccupancy {
-            holo_entries: 850,
-            total_entries: 900
-        }
-        .meets_floor()
-    );
-    assert!(
-        !PdbHoloOccupancy {
-            holo_entries: 89,
-            total_entries: 900
-        }
-        .meets_floor()
-    );
-    assert!(
-        PdbHoloOccupancy {
-            holo_entries: 90,
-            total_entries: 900
-        }
-        .meets_floor()
-    );
-
     // Strict display guard: never 0/N or 1/1; strictly 1 <= k <= N && N >= 2
     assert!(
         !PdbHoloOccupancy {
@@ -5166,9 +5122,11 @@ fn chainsaw_r1_review_remediation_unverified_and_excised_tag_disulfide_a280() {
     let expected_reduced = AaComposition::from_residues(&mature_res).extinction_coeff_280_reduced();
     assert_eq!(cp.mature_a280_molar, expected_reduced);
     assert_eq!(cp.mature_a280_molar_reduced, None);
+    // Bug 1.3 (`INV-CORE-EXPRESSED-REDUCED-2`): `expressed_a280_molar` is strictly reduced
+    // (0 disulfides), matching `exact_mass.expressed` even when Proven3d pairs are supplied.
     assert_eq!(
         cp.expressed_a280_molar,
-        AaComposition::from_residues(&full_res).extinction_coeff_280_with_disulfides(1)
+        AaComposition::from_residues(&full_res).extinction_coeff_280_reduced()
     );
 }
 

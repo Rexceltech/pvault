@@ -932,21 +932,21 @@ impl EvaluateConstructParams {
             || self.mutations.as_ref().is_some_and(|v| !v.is_empty())
             || self.scan_mutagenesis_span.is_some();
         let has_cluster = self.cluster.is_some();
-        let target = pvault_audit::AuditTargetKind::classify(
-            !pvault_core::epistasis::trim_bom_and_whitespace(fasta_or_seq).is_empty(),
-            has_batch_or_dms,
-            has_cluster,
-        );
         let has_explicit_parent = self
             .parent
             .as_deref()
             .is_some_and(|s| !pvault_core::epistasis::trim_bom_and_whitespace(s).is_empty());
+        let target = pvault_audit::AuditTargetKind::classify(
+            !pvault_core::epistasis::trim_bom_and_whitespace(fasta_or_seq).is_empty()
+                || has_explicit_parent,
+            has_batch_or_dms,
+            has_cluster,
+        );
         pvault_audit::ConstructAuditDefaults::resolve_include_epistasis(
             pvault_audit::EpistasisResolutionInput {
                 explicit_include_epistasis: self.include_epistasis,
                 target,
                 has_explicit_max_active_cols: false,
-                has_explicit_parent,
             },
         )
     }

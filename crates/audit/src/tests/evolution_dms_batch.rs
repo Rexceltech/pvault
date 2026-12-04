@@ -901,20 +901,21 @@ fn pr3_req2_end_to_end_unanchored_cofactor_knockout_escalates_without_self_contr
 
 #[test]
 fn pr3_req3_auto_epistasis_defaults_with_explicit_parent() {
-    assert!(ConstructAuditDefaults::resolve_include_epistasis(
+    // INV-CORE-UNIFIED-PIPELINE-7: Both `sequence=` and `parent=` classify as
+    // `AuditTargetKind::Sequence` and default `include_epistasis == false` (Potts DCA is opt-in,
+    // while `FullAdaptive` + ProteinMPNN 3D run unconditionally on both).
+    assert!(!ConstructAuditDefaults::resolve_include_epistasis(
         EpistasisResolutionInput {
             explicit_include_epistasis: None,
             target: AuditTargetKind::Sequence,
             has_explicit_max_active_cols: false,
-            has_explicit_parent: true,
         }
     ));
-    assert!(!ConstructAuditDefaults::resolve_include_epistasis(
+    assert!(ConstructAuditDefaults::resolve_include_epistasis(
         EpistasisResolutionInput {
-            explicit_include_epistasis: Some(false),
+            explicit_include_epistasis: Some(true),
             target: AuditTargetKind::Sequence,
             has_explicit_max_active_cols: false,
-            has_explicit_parent: true,
         }
     ));
 }
@@ -3153,18 +3154,20 @@ fn test_pool_pass2_policy_matrix() {
     let mut lazy_topo = None;
     assert_eq!(
         initial_primary_pool_pass2_policy(&q_def, None),
-        EpistasisPoolPass2Policy::Pass1Only
+        EpistasisPoolPass2Policy::FullAdaptive
     );
     assert_eq!(
         resolve_segment_pool_pass2_policy(&ctx_def, &map_long, true, &mut lazy_topo),
-        EpistasisPoolPass2Policy::Pass1Only
-    );
-    assert_eq!(
-        resolve_segment_pool_pass2_policy(&ctx_def, &map_long, false, &mut lazy_topo),
-        EpistasisPoolPass2Policy::Pass1Only
+        EpistasisPoolPass2Policy::FullAdaptive
     );
     assert!(lazy_topo.is_none());
+    assert_eq!(
+        resolve_segment_pool_pass2_policy(&ctx_def, &map_long, false, &mut lazy_topo),
+        EpistasisPoolPass2Policy::FullAdaptive
+    );
+    assert!(lazy_topo.is_some());
 
+    let mut lazy_topo_dms = None;
     let mut q_dms = ConstructAuditQuery::new(&fasta);
     q_dms.dms_span = Some(cspan(1, 10));
     let ctx_dms = SegmentPass2PolicyCtx {
@@ -3175,15 +3178,17 @@ fn test_pool_pass2_policy_matrix() {
         stage1_topology_spans: None,
     };
     assert_eq!(
-        resolve_segment_pool_pass2_policy(&ctx_dms, &map_long, true, &mut lazy_topo),
+        resolve_segment_pool_pass2_policy(&ctx_dms, &map_long, true, &mut lazy_topo_dms),
         EpistasisPoolPass2Policy::FullAdaptive
     );
+    assert!(lazy_topo_dms.is_none());
     assert_eq!(
-        resolve_segment_pool_pass2_policy(&ctx_dms, &map_long, false, &mut lazy_topo),
-        EpistasisPoolPass2Policy::Pass1Only
+        resolve_segment_pool_pass2_policy(&ctx_dms, &map_long, false, &mut lazy_topo_dms),
+        EpistasisPoolPass2Policy::FullAdaptive
     );
-    assert!(lazy_topo.is_none());
+    assert!(lazy_topo_dms.is_some());
 
+    let mut lazy_topo_epi = None;
     let mut q_epi = ConstructAuditQuery::new(&fasta);
     q_epi.include_epistasis = true;
     let ctx_epi = SegmentPass2PolicyCtx {
@@ -3194,19 +3199,19 @@ fn test_pool_pass2_policy_matrix() {
         stage1_topology_spans: None,
     };
     assert_eq!(
-        resolve_segment_pool_pass2_policy(&ctx_epi, &map_short, false, &mut lazy_topo),
+        resolve_segment_pool_pass2_policy(&ctx_epi, &map_short, false, &mut lazy_topo_epi),
         EpistasisPoolPass2Policy::Pass1Only
     );
     assert_eq!(
-        resolve_segment_pool_pass2_policy(&ctx_epi, &map_tag, false, &mut lazy_topo),
+        resolve_segment_pool_pass2_policy(&ctx_epi, &map_tag, false, &mut lazy_topo_epi),
         EpistasisPoolPass2Policy::Pass1Only
     );
-    assert!(lazy_topo.is_none());
+    assert!(lazy_topo_epi.is_none());
     assert_eq!(
-        resolve_segment_pool_pass2_policy(&ctx_epi, &map_long, false, &mut lazy_topo),
+        resolve_segment_pool_pass2_policy(&ctx_epi, &map_long, false, &mut lazy_topo_epi),
         EpistasisPoolPass2Policy::FullAdaptive
     );
-    assert!(lazy_topo.is_some());
+    assert!(lazy_topo_epi.is_some());
 }
 
 #[test]

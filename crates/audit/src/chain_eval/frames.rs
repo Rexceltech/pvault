@@ -249,10 +249,11 @@ pub(crate) struct ValidPreparedChain {
     pub(crate) cargo_chain: ParsedFastaChain,
     pub(crate) cargo_offset_in_eval: u16,
     pub(crate) cassette_strip_kind: CassetteStripKind,
-    /// `true` iff `cargo_chain` starts at the `P1' == Pro` blocking residue immediately after a
-    /// stripped blocked N-terminal protease motif (`P0-1`), enabling safe 1-aa `P`-scar probing
-    /// before initiator `M` during exact-member lookup.
-    pub(crate) blocked_n_p1_prime_scar: bool,
+    /// Indicates whether `cargo_chain` starts at a 1-aa N-terminal protease `P1'` scar
+    /// (`BlockedPro` after a sterically blocked site, or `CleavableNonGs` after a cleavable
+    /// non-`G/S` `P1'` site such as `ENLYFQ↓R`), enabling safe `&residues[1..]` search/3D probing
+    /// strictly after verbatim full-length probing (`INV-CORE-UNIFIED-PIPELINE-7`).
+    pub(crate) n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar,
     pub(crate) builtin_fusion: Option<BuiltInFusionTagHit>,
     /// Stage-1 memoized conserved C-terminal `EPEA` verdict for `eval_chain.residues` when
     /// evaluated verbatim (`n_s0 == 0 && c_e0_no_epea == eval_len`, `INV-L9-EPEA-CACHE-1`).
@@ -268,7 +269,7 @@ impl ValidPreparedChain {
             cargo_chain: chain,
             cargo_offset_in_eval: 0,
             cassette_strip_kind: CassetteStripKind::None,
-            blocked_n_p1_prime_scar: false,
+            n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar::None,
             builtin_fusion: None,
             conserved_cterm_epea_cache: None,
         }
@@ -1200,7 +1201,7 @@ fn extract_reviewed_compartment_hints(
     hints
 }
 
-fn resolve_pdom_family_label<S: VaultStorage>(
+pub(super) fn resolve_pdom_family_label<S: VaultStorage>(
     reader: &VaultReader<S>,
     family_id: u32,
     seq_id: SeqId,

@@ -1379,3 +1379,53 @@ fn apo_metal_3d_selection_fails_closed_on_oob_indices_and_partial_nan_fallback()
         ApoMetalSpanSelection::Refuted
     );
 }
+
+#[test]
+fn untrusted_disulfide_cys_abstains_adjacent_wt_partner_from_free_thiol() {
+    let mut seq = vec![Residue::A; 20];
+    seq[2] = Residue::C; // WT disulfide partner (e.g., C77)
+    seq[10] = Residue::C; // Mutant-template site (e.g., A95C marked untrusted)
+    seq[18] = Residue::C; // Distant unrelated free thiol (> 20 A away)
+    let mut atoms = scaffold_atoms(seq.len());
+    // Place Cys 2 and Cys 10 within relaxed mutant disulfide backbone geometry (CA=5.8 A, CB=4.5 A).
+    atoms[2] = BackboneResidueAtoms {
+        n: [-1.2, 0.0, 0.0],
+        ca: [0.0, 0.0, 0.0],
+        c: [1.2, 0.0, 0.0],
+        o: [1.2, -1.2, 0.0],
+        cb: [0.0, 1.5, 0.0],
+    };
+    atoms[10] = BackboneResidueAtoms {
+        n: [-1.2, 5.8, 0.0],
+        ca: [0.0, 5.8, 0.0],
+        c: [1.2, 5.8, 0.0],
+        o: [1.2, 7.0, 0.0],
+        cb: [0.0, 4.3, 0.0],
+    };
+    atoms[18] = BackboneResidueAtoms {
+        n: [38.8, 0.0, 0.0],
+        ca: [40.0, 0.0, 0.0],
+        c: [41.2, 0.0, 0.0],
+        o: [41.2, -1.2, 0.0],
+        cb: [40.0, 1.5, 0.0],
+    };
+    let mut untrusted = vec![false; seq.len()];
+    untrusted[10] = true;
+    let (per_res, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        disulfide_register_untrusted_mask: Some(&untrusted),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(per_res[10].cys_redox_state, None);
+    assert_eq!(
+        per_res[2].cys_redox_state, None,
+        "WT partner Cys 2 adjacent to untrusted mutant Cys 10 must abstain rather than be flagged as free thiol"
+    );
+    assert_eq!(
+        per_res[18].cys_redox_state,
+        Some(CysRedoxState::ExposedFreeThiol),
+        "Distant unrelated free Cys 18 must still be classified as ExposedFreeThiol"
+    );
+    assert_eq!(summary.exposed_free_cysteines_total_count, 1);
+    assert_eq!(summary.buried_free_cysteines_count, 0);
+}

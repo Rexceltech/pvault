@@ -141,6 +141,18 @@ const MAX_UPSTREAM_PREMATURE_STOPS: usize = 3;
 /// Minimum uninterrupted in-frame sense codons downstream of an internal stop (after stripping
 /// trailing native terminal stop(s)) to classify an upstream-winning CDS as prematurely truncated.
 const MIN_DOWNSTREAM_CONTINUATION_CODONS: usize = 10;
+/// Maximum peptide length (`aa`) of a 5' UTR upstream ORF (uORF) excluded from Branch A premature
+/// stop truncation when separated by a 5' UTR spacer from a much longer complete main CDS
+/// (`INV-CORE-UORF-STOP-8`; Calvo et al. 2009 *PNAS*).
+const MAX_FIVE_PRIME_UORF_AA: usize = 25;
+/// Minimum inter-ORF 5' UTR spacer length (`bp`, `>= 4` codons) separating a uORF stop codon from
+/// the downstream complete main CDS `ATG` (`INV-CORE-UORF-STOP-8`).
+const MIN_FIVE_PRIME_UORF_SPACER_BP: usize = 12;
+/// Minimum complete downstream main CDS length (`aa`) required for Branch A 5' UTR uORF abstention.
+const MIN_MAIN_CDS_AFTER_UORF_AA: usize = 60;
+/// Minimum length ratio (`winner.aa_len >= 6 * uorf_aa_len`) separating a short regulatory 5' UTR
+/// uORF from a full-length downstream main CDS.
+const MIN_MAIN_TO_UORF_LEN_RATIO: usize = 6;
 
 /// Closed 1-byte ORF 3'-termination state (`size_of::<Option<Self>>() == 1`).
 #[repr(u8)]
@@ -455,96 +467,177 @@ fn frame_effective_end_bp0(dna: &[u8], frame_offset: usize) -> usize {
     end
 }
 
+/// Returns `true` iff `start_offset0` carries a canonical eukaryotic Kozak initiation context
+/// (`[AG]..ATG[G]` or `>= 3` consensus matches in `[-6..-1]` against `GCCACC` ending in `C`;
+/// Kozak 1987 *Nucleic Acids Res.*).
+fn has_kozak_before(dna: &[u8], start_offset0: usize) -> bool {
+    if start_offset0 >= 3
+        && matches!(dna[start_offset0 - 3], b'A' | b'G')
+        && dna.get(start_offset0 + 3) == Some(&b'G')
+    {
+        return true;
+    }
+    if start_offset0 >= 3 && dna[start_offset0 - 1] == b'C' {
+        const KOZAK6: [u8; 6] = *b"GCCACC";
+        let lookback = start_offset0.min(6);
+        let prefix = &dna[start_offset0 - lookback..start_offset0];
+        let target = &KOZAK6[6 - lookback..6];
+        let matches = prefix
+            .iter()
+            .zip(target.iter())
+            .filter(|(a, b)| a == b)
+            .count();
+        if matches >= 3 && matches!(dna[start_offset0 - 2], b'C' | b'A') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff a canonical prokaryotic Shine-Dalgarno purine core (`AGGAG`/`GGAGG`/`AGGA`/`GAGG`)
+/// sits in `[-18..-3]` upstream of `start_offset0` (Shine & Dalgarno 1974).
+fn has_shine_dalgarno_before(dna: &[u8], start_offset0: usize) -> bool {
+    if start_offset0 < 7 {
+        return false;
+    }
+    let lo = start_offset0.saturating_sub(18);
+    let hi = start_offset0.saturating_sub(3);
+    if hi <= lo + 3 {
+        return false;
+    }
+    dna[lo..hi]
+        .windows(4)
+        .any(|w| matches!(w, b"AGGA" | b"GAGG" | b"GGAG"))
+}
+
+/// Returns `true` iff a Branch A upstream `ATG...STOP` preceding `winner` exhibits the structural
+/// hallmarks of a 5' UTR upstream ORF (uORF) rather than a premature nonsense truncation of a CDS
+/// (`INV-CORE-UORF-STOP-8`).
+fn is_five_prime_uorf_leader(
+    dna: &[u8],
+    first_start: usize,
+    first_stop_bp0: usize,
+    last_stop_bp0: usize,
+    winner: OrfCandidate,
+) -> bool {
+    if winner.termination != OrfTermination::CompleteWithStop
+        || winner.start_kind != OrfStartKind::CanonicalAtg
+    {
+        return false;
+    }
+    let uorf_aa_len = (first_stop_bp0.saturating_sub(first_start)) / 3;
+    let inter_orf_bp = winner.start_offset0.saturating_sub(last_stop_bp0 + 3);
+    if uorf_aa_len > MAX_FIVE_PRIME_UORF_AA
+        || inter_orf_bp < MIN_FIVE_PRIME_UORF_SPACER_BP
+        || winner.aa_len < MIN_MAIN_CDS_AFTER_UORF_AA
+        || winner.aa_len < uorf_aa_len.saturating_mul(MIN_MAIN_TO_UORF_LEN_RATIO)
+    {
+        return false;
+    }
+    let non_kozak_upstream_utr = first_start >= 3 && !has_kozak_before(dna, first_start);
+    let downstream_has_init_motif = has_kozak_before(dna, winner.start_offset0)
+        || has_shine_dalgarno_before(dna, winner.start_offset0);
+    non_kozak_upstream_utr || downstream_has_init_motif
+}
+
+/// Branch B check on a single forward reading frame `frame_offset` starting at `first_start`:
+/// detects a single premature internal stop followed by `>= MIN_DOWNSTREAM_CONTINUATION_CODONS`
+/// uninterrupted in-frame sense codons up to the 3' terminal-stop-stripped end of that frame.
+fn detect_branch_b_truncation_in_frame(
+    dna: &[u8],
+    frame_offset: usize,
+    first_start: usize,
+) -> Option<PrematureStopTruncation> {
+    let eff_end = frame_effective_end_bp0(dna, frame_offset);
+    if eff_end <= first_start + 3 {
+        return None;
+    }
+    let mut first_stop_bp0: Option<usize> = None;
+    let mut stop_count = 0usize;
+    let mut pos = first_start + 3;
+    while pos + 3 <= eff_end {
+        if let Some(c) = encode_codon(dna[pos], dna[pos + 1], dna[pos + 2])
+            && is_stop_codon(c)
+        {
+            if first_stop_bp0.is_none() {
+                first_stop_bp0 = Some(pos);
+            }
+            stop_count += 1;
+        }
+        pos += 3;
+    }
+    if stop_count == 1
+        && let Some(s_bp0) = first_stop_bp0
+        && (eff_end - (s_bp0 + 3)) / 3 >= MIN_DOWNSTREAM_CONTINUATION_CODONS
+    {
+        return Some(PrematureStopTruncation {
+            stop_bp1: u32::try_from(s_bp0 + 1).unwrap_or(u32::MAX),
+            stop_codon_pos1: u16::try_from((s_bp0 - first_start) / 3 + 1).unwrap_or(u16::MAX),
+            stop_count: 1,
+            shifted_to_downstream_orf: false,
+        });
+    }
+    None
+}
+
 /// Detects whether a forward `ATG`-initiated coding sequence (`first_atg <= MAX_CDS_LEADER_BP`)
-/// suffered premature internal-stop truncation (`R8_04`):
-/// - Branch A (`shifted_to_downstream_orf = true`): winner is a downstream ORF in the same forward
-///   frame separated from the leading `ATG` by `1..=3` in-frame stops.
-/// - Branch B (`shifted_to_downstream_orf = false`): leading `ATG` hits an internal stop followed
-///   by `>= 10` uninterrupted sense codons up to the 3' terminal-stop-stripped end of the frame.
+/// suffered premature internal-stop truncation (`R8_04`, `INV-CORE-UORF-STOP-8`):
+/// - For forward winners, Branch A (`first_start < winner.start_offset0`) and Branch B
+///   (`first_start == winner.start_offset0`) are strictly mutually exclusive within `winner.frame_rank`
+///   (zero cross-frame `+1` leak into `+2`/`+3` complete CDSs, and zero Branch A -> Branch B
+///   fall-through on abstained 5' UTR uORFs).
+/// - For reverse-strand winners, Branch B inspects forward frame `0` only so severely truncated
+///   forward bp-1 CDSs overshadowed by a reverse-strand ORF remain caught.
 fn detect_premature_stop_truncation(
     dna: &[u8],
     table: DnaTranslTable,
     winner: OrfCandidate,
 ) -> Option<PrematureStopTruncation> {
-    // Branch A: winner shifted downstream within its own forward reading frame.
-    if winner.is_forward() {
-        let frame_offset = usize::from(winner.frame_rank);
-        if let Some(first_start) = find_leading_forward_start(dna, frame_offset, table)
-            && first_start < winner.start_offset0
-        {
-            let mut first_stop_bp0: Option<usize> = None;
-            let mut stop_count = 0usize;
-            let mut pos = first_start + 3;
-            while pos + 3 <= winner.start_offset0 {
-                if let Some(c) = encode_codon(dna[pos], dna[pos + 1], dna[pos + 2])
-                    && is_stop_codon(c)
-                {
-                    if first_stop_bp0.is_none() {
-                        first_stop_bp0 = Some(pos);
-                    }
-                    stop_count += 1;
-                }
-                pos += 3;
-            }
-            if let Some(s_bp0) = first_stop_bp0
-                && (1..=MAX_UPSTREAM_PREMATURE_STOPS).contains(&stop_count)
-            {
-                return Some(PrematureStopTruncation {
-                    stop_bp1: u32::try_from(s_bp0 + 1).unwrap_or(u32::MAX),
-                    stop_codon_pos1: u16::try_from((s_bp0 - first_start) / 3 + 1)
-                        .unwrap_or(u16::MAX),
-                    stop_count: u16::try_from(stop_count).unwrap_or(u16::MAX),
-                    shifted_to_downstream_orf: true,
-                });
-            }
-        }
+    if !winner.is_forward() {
+        let first_start = find_leading_forward_start(dna, 0, table)?;
+        return detect_branch_b_truncation_in_frame(dna, 0, first_start);
     }
 
-    // Branch B: leading forward start truncated early while >= 10 uninterrupted in-frame sense
-    // codons continue to the 3' terminal-stop-stripped end of that reading frame.
-    let candidate_frames: [usize; 2] = if winner.is_forward() {
-        [usize::from(winner.frame_rank), 0]
-    } else {
-        [0, 0]
-    };
-    let n_frames = if winner.is_forward() && winner.frame_rank != 0 {
-        2
-    } else {
-        1
-    };
-    for &frame_offset in &candidate_frames[..n_frames] {
-        let Some(first_start) = find_leading_forward_start(dna, frame_offset, table) else {
-            continue;
-        };
-        let eff_end = frame_effective_end_bp0(dna, frame_offset);
-        if eff_end <= first_start + 3 {
-            continue;
-        }
+    let frame_offset = usize::from(winner.frame_rank);
+    let first_start = find_leading_forward_start(dna, frame_offset, table)?;
+
+    // Branch A: winner shifted downstream within its own forward reading frame (`first_start < winner`).
+    // Mutually exclusive with Branch B: returning `None` on uORF abstention never falls through.
+    if first_start < winner.start_offset0 {
         let mut first_stop_bp0: Option<usize> = None;
+        let mut last_stop_bp0 = 0usize;
         let mut stop_count = 0usize;
         let mut pos = first_start + 3;
-        while pos + 3 <= eff_end {
+        while pos + 3 <= winner.start_offset0 {
             if let Some(c) = encode_codon(dna[pos], dna[pos + 1], dna[pos + 2])
                 && is_stop_codon(c)
             {
                 if first_stop_bp0.is_none() {
                     first_stop_bp0 = Some(pos);
                 }
+                last_stop_bp0 = pos;
                 stop_count += 1;
             }
             pos += 3;
         }
-        if stop_count == 1
-            && let Some(s_bp0) = first_stop_bp0
-            && (eff_end - (s_bp0 + 3)) / 3 >= MIN_DOWNSTREAM_CONTINUATION_CODONS
+        let s_bp0 = first_stop_bp0?;
+        if !(1..=MAX_UPSTREAM_PREMATURE_STOPS).contains(&stop_count)
+            || is_five_prime_uorf_leader(dna, first_start, s_bp0, last_stop_bp0, winner)
         {
-            return Some(PrematureStopTruncation {
-                stop_bp1: u32::try_from(s_bp0 + 1).unwrap_or(u32::MAX),
-                stop_codon_pos1: u16::try_from((s_bp0 - first_start) / 3 + 1).unwrap_or(u16::MAX),
-                stop_count: 1,
-                shifted_to_downstream_orf: false,
-            });
+            return None;
         }
+        return Some(PrematureStopTruncation {
+            stop_bp1: u32::try_from(s_bp0 + 1).unwrap_or(u32::MAX),
+            stop_codon_pos1: u16::try_from((s_bp0 - first_start) / 3 + 1).unwrap_or(u16::MAX),
+            stop_count: u16::try_from(stop_count).unwrap_or(u16::MAX),
+            shifted_to_downstream_orf: true,
+        });
+    }
+
+    // Branch B: leading forward start IS the winning ORF itself (`first_start == winner.start_offset0`),
+    // truncated early while >= 10 uninterrupted in-frame sense codons continue to the 3' end.
+    if first_start == winner.start_offset0 {
+        return detect_branch_b_truncation_in_frame(dna, frame_offset, first_start);
     }
     None
 }

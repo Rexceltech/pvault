@@ -833,12 +833,23 @@ pub(super) fn audit_3d_cysteines(
         };
     }
 
-    // Step 4: Classify remaining unassigned cysteines into ExposedFreeThiol vs. BuriedFreeThiol.
+    let canon_gaps = canonicalize_polymer_gap_runs(input.polymer_gap_runs, input.atoms.len());
+
+    // Step 4: Classify remaining unassigned cysteines into ExposedFreeThiol vs. BuriedFreeThiol,
+    // abstaining on register-untrusted Cys and their candidate disulfide partners (`INV-CORE-TEMPLATE-MUT-COMP-3`).
     let mut exposed_free_cysteines = Vec::new();
     let (mut exposed_free_cysteines_total_count, mut buried_free_cysteines_count) = (0u16, 0u16);
     for entry in &cys_entries {
         let i = entry.atom_idx;
-        if per_residue_state[i].is_some() || is_mask_set(input.disulfide_register_untrusted_mask, i)
+        if per_residue_state[i].is_some()
+            || is_mask_set(input.disulfide_register_untrusted_mask, i)
+            || super::cys_metal_solver::has_adjacent_untrusted_disulfide_partner(
+                input.atoms,
+                canon_gaps.as_ref(),
+                *entry,
+                &cys_entries,
+                input.disulfide_register_untrusted_mask,
+            )
         {
             continue;
         }

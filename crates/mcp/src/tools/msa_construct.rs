@@ -957,6 +957,11 @@ impl<S: VaultStorage> McpServer<S> {
             .as_deref()
             .map(pvault_core::epistasis::trim_bom_and_whitespace)
             .filter(|s| !s.is_empty());
+        let parent_seq_hint = seq_hint
+            .is_none()
+            .then(|| parent_trimmed.and_then(extract_parent_seq_hint))
+            .flatten();
+        let selector_seq_hint = seq_hint.or(parent_seq_hint.as_deref());
 
         let target = match spec.selector {
             AuditRequestSelector::ClusterId(cid) => {
@@ -979,10 +984,10 @@ impl<S: VaultStorage> McpServer<S> {
 
         match target {
             EvaluateConstructTarget::ExplicitCluster(cid) => {
-                self.resolve_explicit_selector_target(params, Some(cid), None, seq_hint)
+                self.resolve_explicit_selector_target(params, Some(cid), None, selector_seq_hint)
             }
             EvaluateConstructTarget::ExplicitFamily(fam) => {
-                self.resolve_explicit_selector_target(params, None, Some(fam), seq_hint)
+                self.resolve_explicit_selector_target(params, None, Some(fam), selector_seq_hint)
             }
             EvaluateConstructTarget::Multichain => {
                 let (vault_name, svc) =

@@ -225,22 +225,14 @@ pub(crate) const fn initial_potts_solve_policy(
 }
 
 /// Resolves the [`EpistasisPoolPass2Policy`] for a primary chain or single-chain audit
-/// (`INV-POOL-PASS2-POLICY-1`).
+/// (`INV-POOL-PASS2-POLICY-1`, `INV-CORE-UNIFIED-PIPELINE-7`): both `sequence=` and `parent=`
+/// execute `FullAdaptive` MSA pooling unconditionally.
 #[inline]
 pub(crate) const fn initial_primary_pool_pass2_policy(
-    query: &ConstructAuditQuery<'_>,
-    explicit_parent: Option<&ResolvedParentChain>,
+    _query: &ConstructAuditQuery<'_>,
+    _explicit_parent: Option<&ResolvedParentChain>,
 ) -> EpistasisPoolPass2Policy {
-    if query.include_epistasis
-        || explicit_parent.is_some()
-        || query.cluster_selector.is_some()
-        || query.batch_construct_seqs.is_some()
-        || query.dms_span.is_some()
-    {
-        EpistasisPoolPass2Policy::FullAdaptive
-    } else {
-        EpistasisPoolPass2Policy::Pass1Only
-    }
+    EpistasisPoolPass2Policy::FullAdaptive
 }
 
 /// Cohesive chain-level context for resolving per-segment [`EpistasisPoolPass2Policy`]
@@ -256,7 +248,8 @@ pub(crate) struct SegmentPass2PolicyCtx<'a> {
 
 /// Resolves the [`EpistasisPoolPass2Policy`] for a multi-domain cover segment, reusing Stage 1
 /// `topology_spans` when provided (and lazily computing them at most once per chain in standalone
-/// test callers; `INV-POOL-PASS2-POLICY-1`, `INV-POOL-PASS2-LAZY-TOPO-2`).
+/// test callers; `INV-POOL-PASS2-POLICY-1`, `INV-POOL-PASS2-LAZY-TOPO-2`,
+/// `INV-CORE-UNIFIED-PIPELINE-7`).
 pub(crate) fn resolve_segment_pool_pass2_policy(
     ctx: &SegmentPass2PolicyCtx<'_>,
     residue_map: &DomainResidueMap,
@@ -265,12 +258,6 @@ pub(crate) fn resolve_segment_pool_pass2_policy(
 ) -> EpistasisPoolPass2Policy {
     if is_primary {
         return initial_primary_pool_pass2_policy(ctx.query, ctx.explicit_parent);
-    }
-    let deep_secondary_requested = ctx.query.include_epistasis
-        || ctx.explicit_parent.is_some()
-        || ctx.query.cluster_selector.is_some();
-    if !deep_secondary_requested {
-        return EpistasisPoolPass2Policy::Pass1Only;
     }
     if residue_map.domain_len() < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN {
         return EpistasisPoolPass2Policy::Pass1Only;
@@ -743,11 +730,10 @@ pub(in crate::chain_eval) struct MultidomainWindowEvalInput<'a> {
     pub(in crate::chain_eval) p3d_opt: Option<&'a PrecomputedCluster3d>,
     pub(in crate::chain_eval) vetted_contacts:
         crate::chain_eval::holo_propagate::VettedCofactorContacts<'a>,
-    pub(in crate::chain_eval) vetted_primary_atom_contacts:
-        crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts<'a>,
+    pub(in crate::chain_eval) vetted_primary_metal_atom_contacts:
+        crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContacts<'a>,
     pub(in crate::chain_eval) has_explicit_reference_parent: bool,
     pub(in crate::chain_eval) explicit_parent: Option<&'a ResolvedParentChain>,
-    pub(in crate::chain_eval) include_epistasis: bool,
     pub(in crate::chain_eval) mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
 }
 
@@ -766,7 +752,6 @@ struct SingleChainFitnessInput<'a> {
     centroid_acc: Option<String>,
     defects: &'a [InternalConservationDefect],
     unanchored_guard: FitnessUnanchoredGuard,
-    include_epistasis: bool,
     mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
 }
 
@@ -888,7 +873,6 @@ struct WindowMsaMpnnEvalSpec<'a> {
     ref_mode: WindowFitnessRefMode<'a>,
     p3d_opt: Option<&'a PrecomputedCluster3d>,
     mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
-    include_epistasis: bool,
 }
 
 struct MsaPlusMpnnAttempt<'a> {
@@ -898,16 +882,12 @@ struct MsaPlusMpnnAttempt<'a> {
     ref_residues: &'a [Residue],
     p3d_opt: Option<&'a PrecomputedCluster3d>,
     mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
-    include_epistasis: bool,
 }
 
 fn maybe_apply_msa_plus_mpnn(
     attempt: &MsaPlusMpnnAttempt<'_>,
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> Option<ConstructFitnessSummary> {
-    if !attempt.include_epistasis {
-        return None;
-    }
     let (Some(p3d), Some(models)) = (attempt.p3d_opt, attempt.mpnn_models) else {
         return None;
     };
@@ -945,7 +925,7 @@ fn evaluate_window_msa_and_mpnn_fitness(
                 ref_residues,
                 p3d,
                 spec.mpnn_models,
-                spec.include_epistasis,
+                true,
                 mpnn_cache,
             )
         })
@@ -978,7 +958,6 @@ fn evaluate_window_msa_and_mpnn_fitness(
             ref_residues,
             p3d_opt: spec.p3d_opt,
             mpnn_models: spec.mpnn_models,
-            include_epistasis: spec.include_epistasis,
         },
         mpnn_cache,
     ) {
@@ -1031,7 +1010,6 @@ fn resolve_exact_member_fitness_outcome(
             ref_residues: mature.residues(),
             p3d_opt: inp.p3d_opt,
             mpnn_models: inp.mpnn_models,
-            include_epistasis: inp.include_epistasis,
         },
         mpnn_cache,
     ) {
@@ -1187,7 +1165,6 @@ fn evaluate_and_finalize_non_exact_single_fitness(
             ref_mode,
             p3d_opt: inp.p3d_opt,
             mpnn_models: inp.mpnn_models,
-            include_epistasis: inp.include_epistasis,
         },
         mpnn_cache,
     );
@@ -1284,7 +1261,6 @@ fn resolve_explicit_parent_single_chain_fitness_outcome(
             ref_mode: WindowFitnessRefMode::Parent(parent_sub),
             p3d_opt: inp.p3d_opt,
             mpnn_models: inp.mpnn_models,
-            include_epistasis: inp.include_epistasis,
         },
         mpnn_cache,
     );
@@ -1452,7 +1428,6 @@ fn accumulate_window_explicit_parent_fitness(
             ref_mode: WindowFitnessRefMode::Parent(parent_mature_win),
             p3d_opt: args.p3d_opt,
             mpnn_models: args.mpnn_models,
-            include_epistasis: args.include_epistasis,
         },
         mpnn_cache,
     );
@@ -1559,7 +1534,6 @@ fn process_window_mature_fitness_or_coverage(
                 ref_mode: WindowFitnessRefMode::Centroid,
                 p3d_opt: args.p3d_opt,
                 mpnn_models: args.mpnn_models,
-                include_epistasis: args.include_epistasis,
             },
             mpnn_cache,
         );
@@ -1644,10 +1618,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 filtered_seqs: query.candidate_seqs,
                 p3d_opt,
                 vetted_contacts: input.spine.vetted_cofactor_contacts.as_ref(),
-                vetted_primary_atom_contacts: input.spine.vetted_primary_atom_contacts.as_ref(),
+                vetted_primary_metal_atom_contacts: input
+                    .spine
+                    .vetted_primary_metal_atom_contacts
+                    .as_ref(),
                 has_explicit_reference_parent: ctx.has_explicit_reference_parent,
                 explicit_parent: input.explicit_parent,
-                include_epistasis: query.include_epistasis,
                 mpnn_models,
             };
             let mode = if will_score_fitness {
@@ -1868,7 +1844,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             is_empty_where,
             true,
             &Mpnn3dFallbackArgs {
-                include_epistasis: query.include_epistasis,
                 target_core,
                 p3d_opt: input.spine.pre_resolved_3d.as_deref(),
                 mpnn_models: self.mpnn_models(),
@@ -2019,13 +1994,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         filtered_seqs: query.candidate_seqs,
                         p3d_opt,
                         vetted_contacts: input.spine.vetted_cofactor_contacts.as_ref(),
-                        vetted_primary_atom_contacts: input
+                        vetted_primary_metal_atom_contacts: input
                             .spine
-                            .vetted_primary_atom_contacts
+                            .vetted_primary_metal_atom_contacts
                             .as_ref(),
                         has_explicit_reference_parent: ctx.has_explicit_reference_parent,
                         explicit_parent: input.explicit_parent,
-                        include_epistasis: query.include_epistasis,
                         mpnn_models,
                     },
                 )
@@ -2192,7 +2166,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 }
 
 struct Mpnn3dFallbackArgs<'a> {
-    include_epistasis: bool,
     target_core: Option<TargetCoreView<'a>>,
     p3d_opt: Option<&'a PrecomputedCluster3d>,
     mpnn_models: Option<&'a pvault_query::service::MpnnModelSet>,
@@ -2203,9 +2176,6 @@ fn maybe_eval_mpnn_3d_only(
     args: &Mpnn3dFallbackArgs<'_>,
     mpnn_cache: &mut crate::chain_eval::mpnn::ChainMpnnCache,
 ) -> Option<FitnessEvalOutcome> {
-    if !args.include_epistasis {
-        return None;
-    }
     let (Some(mature), Some(p3d), Some(models)) =
         (args.target_core, args.p3d_opt, args.mpnn_models)
     else {
@@ -2338,7 +2308,6 @@ fn build_single_chain_clade_outcome(
             centroid_acc: resolved.centroid_acc.clone(),
             defects,
             unanchored_guard: resolved.unanchored_guard,
-            include_epistasis: input.query.include_epistasis,
             mpnn_models: resolved.mpnn_models,
         },
         mpnn_cache,
@@ -2362,7 +2331,6 @@ fn build_single_chain_clade_outcome(
         matches!(outcome, CladeEvalOutcome::EmptyWhereFilter),
         false,
         &Mpnn3dFallbackArgs {
-            include_epistasis: input.query.include_epistasis,
             target_core: ctx.target_core,
             p3d_opt,
             mpnn_models: resolved.mpnn_models,
@@ -2498,7 +2466,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         } else {
             maybe_eval_mpnn_3d_only(
                 &Mpnn3dFallbackArgs {
-                    include_epistasis: input.query.include_epistasis,
                     target_core: ctx.target_core,
                     p3d_opt: input.spine.pre_resolved_3d.as_deref(),
                     mpnn_models,

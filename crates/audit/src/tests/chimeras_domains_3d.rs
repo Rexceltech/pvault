@@ -234,7 +234,6 @@ fn composite_p1d_fallback_upgrades_holo_pdb_and_preserves_zn() {
     );
     let holo = audit1.resolve_window_holo_vetting(
         best.0.as_ref(),
-        best.1.as_ref().map(|t| t.p3d.as_ref()),
         &dom_res,
         &id_map,
         dom_res.len(),
@@ -1198,7 +1197,7 @@ fn make_projected_dom_fixture(
         },
         vetted_cofactor_contacts: VettedCofactorContactsBuf::default(),
         verified_cofactor_spans: Vec::new(),
-        propagated_metal_cys_construct_indices: vec![s0 + 2],
+        direct_fes_cys_construct_indices: vec![s0 + 2],
         provenance_segments: vec![ProjectedDomainTemplateDto {
             query_span: span,
             template_accession: acc.to_owned(),
@@ -1275,8 +1274,8 @@ fn test_structural_model_composite_rebase_and_coherence() {
     );
     assert_eq!(
         (
-            &model.domains[0].propagated_metal_cys_construct_indices,
-            &model.domains[1].propagated_metal_cys_construct_indices
+            &model.domains[0].direct_fes_cys_construct_indices,
+            &model.domains[1].direct_fes_cys_construct_indices
         ),
         (&vec![42], &vec![157])
     );
@@ -2126,7 +2125,7 @@ fn w3_unified_n1_partial_surface_abstains_and_preserves_cofactors() {
     let mut spine = PrecomputedChainSpine::empty_short_circuit(seq.len());
     (
         spine.verified_3d_cofactors,
-        spine.propagated_metal_cys_construct_indices,
+        spine.direct_fes_cys_construct_indices,
         spine.core,
     ) = (
         vec![zn],
@@ -3883,6 +3882,7 @@ fn dual_track_afdb_primary_and_distant_afdb_abstention() {
             header: ">AF_ONLY",
             construct_slice: poly,
             sp_override: SignalPeptideOverride::Predicted,
+            leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
             target_cid: ClusterId::new(0),
             exact_member_anchor: None,
             structural_hits: &[],
@@ -3923,6 +3923,7 @@ fn dual_track_afdb_primary_and_distant_afdb_abstention() {
             header: ">DISTANT",
             construct_slice: poly,
             sp_override: SignalPeptideOverride::Predicted,
+            leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
             target_cid: ClusterId::new(0),
             exact_member_anchor: None,
             structural_hits: &[],
@@ -4000,6 +4001,7 @@ fn dual_track_stage5_fallback_prefers_full_length_afdb_over_distant_or_partial_p
             header: ">NOVEL_STAGE5_QUERY",
             construct_slice: poly,
             sp_override: SignalPeptideOverride::Predicted,
+            leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
             target_cid: None,
             exact_member_anchor: None,
             structural_hits: &hits_s5,
@@ -4062,6 +4064,7 @@ fn dual_track_gapped_projection_defeats_inflated_query_span() {
             header: ">PREPROINSULIN_STAGE5_GAPPED",
             construct_slice: PolypeptideSlice::full_length(&ins_mut),
             sp_override: SignalPeptideOverride::Predicted,
+            leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
             target_cid: None,
             exact_member_anchor: None,
             structural_hits: &hits_gap,
@@ -4117,6 +4120,7 @@ fn dual_track_chimeric_by_accession_fusions_never_starve_stage5_nmr() {
             header: ">INS_HUMAN",
             construct_slice: PolypeptideSlice::full_length(&ins_res),
             sp_override: SignalPeptideOverride::Predicted,
+            leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
             target_cid: ClusterId::new(0),
             exact_member_anchor: None,
             structural_hits: &hits_chim,
@@ -4297,7 +4301,7 @@ fn giant_3144aa_homolog_and_uncovered_16384aa_and_chimera_recall_end_to_end() {
     let chim_res = parse_res(&format!("{dom_a_2100}GGGGSGGGGSGGGGSGGGGS{dom_b_240}"));
     let (hits, _, _) = AuditSvc(&h.service).search_single_audit_chain_clusters(
         &chim_res,
-        false,
+        pvault_core::biophysics::NProteaseP1PrimeScar::None,
         None,
         None,
         HomologSearchPassMode::TwoPassAdaptive,
@@ -5655,19 +5659,20 @@ fn d3_5_deterministic_large_n_fusion_tag_detection_and_zero_native_fp() {
 fn d3_6_exact_probe_variants_distinguish_verbatim_cterm_and_nterm_frames() {
     type Svc<'a> = crate::AuditSvc<'a, LocalMmapStorage>;
     let wt = parse_res(SYUA_HUMAN_WT);
+    let no_scar = pvault_core::biophysics::NProteaseP1PrimeScar::None;
     assert_eq!(
-        Svc::build_exact_probe_variants(&wt, false)[0].0,
+        Svc::build_exact_probe_variants(&wt, no_scar)[0].0,
         ExactMemberMatchFrame::FullLengthVerbatim
     );
     let his_c = parse_res(&format!("{SYUA_HUMAN_WT}HHHHHH"));
     assert!(
-        Svc::build_exact_probe_variants(&his_c, false)
+        Svc::build_exact_probe_variants(&his_c, no_scar)
             .iter()
             .any(|(f, s)| *f == ExactMemberMatchFrame::CTermCassetteStripped && *s == wt)
     );
     let tev_n = parse_res(&format!("MGSSHHHHHHSSGENLYFQG{SYUA_HUMAN_WT}"));
     assert!(
-        Svc::build_exact_probe_variants(&tev_n, false)
+        Svc::build_exact_probe_variants(&tev_n, no_scar)
             .iter()
             .any(|(f, _)| *f == ExactMemberMatchFrame::NTermCassetteShifted)
     );
@@ -6059,7 +6064,7 @@ fn ki11a_profile_chain_specs(profile: Ki11aFixtureProfile, eid_cross: u32) -> Ve
                 2,
                 Some(eid_cross),
                 false,
-                vec![CofactorCode::from_ascii_const(b"NAD")],
+                vec![CofactorCode::from_ascii_const(b"FAD")],
             ),
             spec("5HOL_B", 1901, 185, 2, Some(eid_cross), false, Vec::new()),
             spec("1XPB_A", 562, 190, 1, None, false, Vec::new()),
@@ -6217,6 +6222,7 @@ fn ki11a_monomer_phase_a_stage5_phase_c_lockstep_prefers_monomer_over_cross_spec
             header: ">TEM1",
             construct_slice: poly,
             sp_override: SignalPeptideOverride::Predicted,
+            leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
             target_cid: Some(ClusterId::ZERO),
             exact_member_anchor: None,
             structural_hits: &hits,
@@ -6236,6 +6242,7 @@ fn ki11a_monomer_phase_a_stage5_phase_c_lockstep_prefers_monomer_over_cross_spec
             header: ">TEM1",
             construct_slice: poly,
             sp_override: SignalPeptideOverride::Predicted,
+            leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
             target_cid: Some(ClusterId::ZERO),
             exact_member_anchor: None,
             structural_hits: &hits,

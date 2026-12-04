@@ -628,7 +628,6 @@ fn defaults_vault_label_and_explicit_invalid_input_no_centroid_sub() {
             explicit_include_epistasis: None,
             target: AuditTargetKind::Empty,
             has_explicit_max_active_cols: false,
-            has_explicit_parent: false,
         }
     ));
     assert!(!ConstructAuditDefaults::resolve_include_epistasis(
@@ -636,7 +635,6 @@ fn defaults_vault_label_and_explicit_invalid_input_no_centroid_sub() {
             explicit_include_epistasis: None,
             target: AuditTargetKind::Sequence,
             has_explicit_max_active_cols: false,
-            has_explicit_parent: false,
         }
     ));
     assert!(ConstructAuditDefaults::resolve_include_epistasis(
@@ -644,7 +642,6 @@ fn defaults_vault_label_and_explicit_invalid_input_no_centroid_sub() {
             explicit_include_epistasis: None,
             target: AuditTargetKind::ClusterOrWhereOnly,
             has_explicit_max_active_cols: false,
-            has_explicit_parent: false,
         }
     ));
     assert!(!ConstructAuditDefaults::resolve_include_epistasis(
@@ -652,7 +649,6 @@ fn defaults_vault_label_and_explicit_invalid_input_no_centroid_sub() {
             explicit_include_epistasis: Some(false),
             target: AuditTargetKind::ClusterOrWhereOnly,
             has_explicit_max_active_cols: true,
-            has_explicit_parent: false,
         }
     ));
 

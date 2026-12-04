@@ -30,9 +30,11 @@ use pvault_storage::p3d::{
     AccessionDomainQuery, AfdbModelSelector, CrossTableJoinKey, LocalP3dMmapStorage,
     P3dChainSelector, P3dStructuralSearchHitDto, StructureVaultReader,
 };
-use std::borrow::Cow;
 
 const MAX_EXP_PROMOTION_CANDIDATES: usize = 8;
+/// Bounded WT-seek scan cap (`<= 32` distinct `(seq_hash64, span_len)` sequences) used strictly
+/// while the incumbent is not yet a `100%`-WT experimental crystal (`INV-CORE-CANDIDATE-NO-STARVE-2`).
+const MAX_EXP_PROMOTION_CANDIDATES_WT_SEEK: usize = 32;
 const MAX_AFDB_DISORDER_CANDIDATE_LOADS: usize = 2;
 
 /// Closed 3-state FASTA header 3D template pinning classification (`INV-3D-TEMPLATE-TIER-RANK-1`,
@@ -230,31 +232,6 @@ fn evaluate_precomputed_rank_key(
         sp_cleavage_pos,
     );
     compute_template_rank_key(p3d_ctx, cov, None, policy)
-}
-
-pub(super) fn filter_non_poly_unknown_holo_hits<'a>(
-    p3d: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
-    structural_hits: &'a [P3dStructuralSearchHitDto],
-) -> Cow<'a, [P3dStructuralSearchHitDto]> {
-    let Some(packed_table) = p3d.and_then(StructureVaultReader::packed_residue_table) else {
-        return Cow::Borrowed(structural_hits);
-    };
-    let is_bad = |hit: &P3dStructuralSearchHitDto| {
-        hit.pct_id_1d >= crate::chain_eval::holo_propagate::HOLO_PROPAGATION_MIN_PCT_ID
-            && P3dChainId::new(hit.chain_id).is_some_and(|cid| {
-                is_unmodeled_or_low_complexity_p3d_chain_with_table(Some(&packed_table), cid)
-            })
-    };
-    if !structural_hits.iter().any(is_bad) {
-        return Cow::Borrowed(structural_hits);
-    }
-    Cow::Owned(
-        structural_hits
-            .iter()
-            .filter(|hit| !is_bad(hit))
-            .cloned()
-            .collect(),
-    )
 }
 
 struct ProjectedPromotionEval {
@@ -615,7 +592,7 @@ impl ProjectionCovMemo {
     }
 
     fn record(&mut self, loaded: &PrecomputedCluster3d, cov: ProjectedIdentityCoverage) {
-        if self.entries.len() >= MAX_EXP_PROMOTION_CANDIDATES {
+        if self.entries.len() >= MAX_EXP_PROMOTION_CANDIDATES_WT_SEEK {
             return;
         }
         let atoms_len = loaded.atoms0.len();
@@ -801,6 +778,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         certified.sort_unstable_by_key(|c| c.sort_key);
         unverified.sort_unstable_by_key(|c| (c.cid.get(), c.lb_key));
         unverified.dedup_by_key(|c| c.cid);
+        // INV-CORE-CANDIDATE-NO-STARVE-2: collapse duplicate chains sharing the exact same
+        // `(seq_hash64, span_len)` (retaining the lowest `lb_key` representative per unique
+        // sequence) so dozens of copies of an ultra-high-res mutant cannot exhaust the WT-seek
+        // budget before a `100%`-WT crystal (`1ERM_A`/`1XPB_A`) is evaluated.
+        let chains = p3d_view.chains();
+        let seq_dedup_key = |cid: P3dChainId| -> (u64, u16, u32) {
+            chains
+                .get(cid.get() as usize)
+                .map_or((0, 0, cid.get()), |e| {
+                    if e.seq_hash64 != 0 {
+                        (e.seq_hash64, e.span_len, 0)
+                    } else {
+                        (0, e.span_len, cid.get())
+                    }
+                })
+        };
+        unverified.sort_unstable_by_key(|c| (seq_dedup_key(c.cid), c.lb_key));
+        unverified.dedup_by_key(|c| seq_dedup_key(c.cid));
         unverified.sort_unstable_by_key(|c| c.lb_key);
         PartitionedExpCandidates {
             certified,
@@ -828,6 +823,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             SeqHashProbePolicy::RawAndSpMature {
                 sp_cleavage_override: (rank_ctx.sp_cleavage_pos > 0)
                     .then_some(rank_ctx.sp_cleavage_pos),
+                leading_trim: spec.leading_trim,
             },
             |cid| {
                 push_exp_cid_candidate(
@@ -928,13 +924,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let packed_table = self
             .structure_vault()
             .and_then(|p3d| p3d.packed_residue_table());
-        for cand in candidates.into_iter().take(MAX_EXP_PROMOTION_CANDIDATES) {
+        let mut inspected = 0usize;
+        for cand in candidates {
+            let has_exact_wt_exp = state
+                .best_key
+                .is_some_and(|bk| !bk.is_predicted && bk.neg_pct_id_1d.0 == 100);
+            let cap = if has_exact_wt_exp {
+                MAX_EXP_PROMOTION_CANDIDATES
+            } else {
+                MAX_EXP_PROMOTION_CANDIDATES_WT_SEEK
+            };
+            if inspected >= cap {
+                break;
+            }
             if state.best_key.is_some_and(|bk| cand.lb_key >= bk) {
                 if order == ExpCandidateOrder::ByLowerBound {
                     break;
                 }
                 continue;
             }
+            inspected += 1;
             if is_unmodeled_or_low_complexity_p3d_chain_with_table(packed_table.as_ref(), cand.cid)
             {
                 continue;

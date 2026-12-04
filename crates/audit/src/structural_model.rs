@@ -14,7 +14,7 @@
 
 use crate::chain_eval::holo_propagate::{
     SecretoryRedoxContext, VerifiedHoloCofactor, VettedCofactorContactsBuf,
-    VettedPrimaryAtomContactsBuf, upsert_verified_holo_cofactor_span,
+    VettedPrimaryMetalAtomContactsBuf, upsert_verified_holo_cofactor_span,
 };
 use crate::chain_eval::{
     CachedDomainEvoEntry, ChainBiologyStage1, ChainHomologyStage2, DomainCompleteness,
@@ -543,7 +543,7 @@ pub(crate) struct ProjectedDomain3d {
     pub(crate) projection: AtomConstructProjection,
     pub(crate) vetted_cofactor_contacts: VettedCofactorContactsBuf,
     pub(crate) verified_cofactor_spans: Vec<VerifiedHoloCofactor>,
-    pub(crate) propagated_metal_cys_construct_indices: Vec<usize>,
+    pub(crate) direct_fes_cys_construct_indices: Vec<usize>,
     pub(crate) provenance_segments: Vec<ProjectedDomainTemplateDto>,
     pub(crate) per_res_hse: Vec<pvault_3d::ResidueSpatialHotspot>,
     pub(crate) fold_authority: GlobularFoldAuthority,
@@ -629,10 +629,10 @@ impl<'evo> DomainEvoView<'evo> {
 pub(crate) struct WindowHoloVetting {
     pub(crate) verified_cofactors: Vec<CofactorCode>,
     pub(crate) local_cofactor_pocket_mask: Vec<bool>,
-    pub(crate) local_propagated_metal_cys: Vec<usize>,
-    pub(crate) construct_propagated_metal_cys: Vec<usize>,
+    pub(crate) local_direct_fes_cys: Vec<usize>,
+    pub(crate) construct_direct_fes_cys: Vec<usize>,
     pub(crate) construct_vetted_contacts: VettedCofactorContactsBuf,
-    pub(crate) vetted_primary_atom_contacts: VettedPrimaryAtomContactsBuf,
+    pub(crate) vetted_primary_metal_atom_contacts: VettedPrimaryMetalAtomContactsBuf,
     pub(crate) direct_primary_verified_cofactors: Vec<CofactorCode>,
     pub(crate) construct_verified_cofactor_spans: Vec<VerifiedHoloCofactor>,
 }
@@ -713,6 +713,11 @@ pub(crate) struct ChainStructuralModel {
     /// allocations) driving `RM-171` compact `site` annotation (`INV-AUDIT-STAGE-SSOT-3`).
     pub(crate) site_track: pvault_core::epistasis::PerResidue3dSiteTrack,
     pub(crate) raw_non_titratable_cys_masked: u16,
+    /// `true` iff any surface-evaluated domain produced a non-empty
+    /// `disulfide_register_untrusted_atom_mask` (e.g., template-mutated Cys such as `1HNL_A`
+    /// `A95` vs WT `C95`), causing `diagnostics_view` to abstain from asserting an exhaustive
+    /// `CleavageDisulfideRedoxPolicy::Proven3d` disulfide-count ceiling (`INV-CORE-TEMPLATE-MUT-COMP-3`).
+    pub(crate) has_untrusted_disulfide_register: bool,
 }
 
 impl ChainStructuralModel {
@@ -875,7 +880,7 @@ impl ChainStructuralModel {
                 .iter()
                 .map(|v| v.shift_by(offset0, max_len))
                 .collect();
-            for q0 in &mut dom.propagated_metal_cys_construct_indices {
+            for q0 in &mut dom.direct_fes_cys_construct_indices {
                 *q0 = q0.saturating_add(offset0).min(max_len.saturating_sub(1));
             }
             dom.provenance_segments.retain_mut(|seg| {
@@ -1522,6 +1527,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 header: "",
                 construct_slice: PolypeptideSlice::cropped(win_slice),
                 sp_override: SignalPeptideOverride::curated_flag(false),
+                leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
                 target_cid,
                 exact_member_anchor: None,
                 structural_hits,
@@ -1600,19 +1606,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(crate) fn resolve_window_holo_vetting(
         self,
         p3d: &PrecomputedCluster3d,
-        afdb_disorder_3d: Option<&PrecomputedCluster3d>,
         win_slice: &[Residue],
         residue_map: &DomainResidueMap,
         full_len: usize,
         parent_redox_ctx: SecretoryRedoxContext,
     ) -> WindowHoloVetting {
-        let holo = self.resolve_validated_chain_holo_cofactors(
-            win_slice,
-            Some(p3d),
-            afdb_disorder_3d,
-            &[],
-            parent_redox_ctx,
-        );
+        let holo =
+            self.resolve_validated_chain_holo_cofactors(win_slice, Some(p3d), parent_redox_ctx);
         let mut construct_verified_cofactor_spans =
             Vec::with_capacity(holo.verified_cofactor_spans.len());
         for entry in holo.verified_cofactor_spans {
@@ -1626,22 +1626,22 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let construct_vetted_contacts = holo
             .vetted_construct_contacts
             .project_with_map(residue_map, full_len);
-        let mut construct_propagated_metal_cys =
-            Vec::with_capacity(holo.propagated_metal_cys_construct_indices.len());
-        for &local_q in &holo.propagated_metal_cys_construct_indices {
+        let mut construct_direct_fes_cys =
+            Vec::with_capacity(holo.direct_fes_cys_construct_indices.len());
+        for &local_q in &holo.direct_fes_cys_construct_indices {
             if let Some(q0) = residue_map.local_to_construct0(local_q) {
-                construct_propagated_metal_cys.push(q0);
+                construct_direct_fes_cys.push(q0);
             }
         }
-        construct_propagated_metal_cys.sort_unstable();
-        construct_propagated_metal_cys.dedup();
+        construct_direct_fes_cys.sort_unstable();
+        construct_direct_fes_cys.dedup();
         WindowHoloVetting {
             verified_cofactors: holo.verified_cofactors,
             local_cofactor_pocket_mask: holo.cofactor_pocket_mask.into_vec(),
-            local_propagated_metal_cys: holo.propagated_metal_cys_construct_indices,
-            construct_propagated_metal_cys,
+            local_direct_fes_cys: holo.direct_fes_cys_construct_indices,
+            construct_direct_fes_cys,
             construct_vetted_contacts,
-            vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts,
+            vetted_primary_metal_atom_contacts: holo.vetted_primary_metal_atom_contacts,
             direct_primary_verified_cofactors: holo.direct_primary_verified_cofactors,
             construct_verified_cofactor_spans,
         }
@@ -1726,10 +1726,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // candidates pay zero holo propagation cost and Stage 3.2/3.3 reuse the result directly.
         for dom in &mut admitted {
             let win_res = dom.residue_map.extract_residues(construct_residues);
-            let afdb_disorder = dom.afdb_disorder_track.as_ref().map(|t| t.p3d.as_ref());
             dom.holo = Some(self.resolve_window_holo_vetting(
                 dom.p3d.as_ref(),
-                afdb_disorder,
                 &win_res,
                 &dom.residue_map,
                 construct_len,

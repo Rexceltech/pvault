@@ -1653,3 +1653,91 @@ fn test_five_prime_hairpin_edit_note_respects_start_codon_presence() {
         res_met.edits
     );
 }
+
+#[test]
+fn gap2_9a_five_prime_utr_uorf_vs_premature_nonsense_truncation() {
+    let main_cds_body = "GCTCTGATC".repeat(40); // 120 sense codons (360 bp) -> 121 aa with ATG
+
+    // 1. Cross-frame 5' UTR uORF in frame +1 (ATG + 3 sense codons + TAA) preceding a complete
+    //    downstream main CDS in frame +2 (+1 nt shift) must NOT leak Branch B into frame +1.
+    let cross_frame_f2 = format!("ATGGCTCTGATCTAAACGAATG{main_cds_body}TAA");
+    let orf_f2 = translate_longest_orf(cross_frame_f2.as_bytes(), DnaTranslTable::Standard1)
+        .expect("frame +2 main CDS");
+    assert_eq!(orf_f2.metadata.frame, 2);
+    assert_eq!(orf_f2.residues.len(), 121);
+    assert!(
+        orf_f2.premature_stop_truncation.is_none(),
+        "Cross-frame +1 5' UTR uORF must NOT trigger INTERNAL_STOP_CODON on +2 main CDS: {:?}",
+        orf_f2.premature_stop_truncation
+    );
+
+    // 2. Cross-frame 5' UTR uORF in frame +1 preceding a complete main CDS in frame +3 (+2 nt shift).
+    let cross_frame_f3 = format!("ATGGCTCTGATCTAACGTACATG{main_cds_body}TAA");
+    let orf_f3 = translate_longest_orf(cross_frame_f3.as_bytes(), DnaTranslTable::Standard1)
+        .expect("frame +3 main CDS");
+    assert_eq!(orf_f3.metadata.frame, 3);
+    assert_eq!(orf_f3.residues.len(), 121);
+    assert!(
+        orf_f3.premature_stop_truncation.is_none(),
+        "Cross-frame +1 5' UTR uORF must NOT trigger INTERNAL_STOP_CODON on +3 main CDS"
+    );
+
+    // 3. In-frame 5' UTR uORF with non-Kozak 5' UTR leader + 15-bp spacer + complete main CDS
+    //    must abstain in Branch A AND must NEVER fall through into Branch B.
+    let inframe_utr_uorf = format!(
+        "TTTAAATTATGCGTCGATAA{}ATG{main_cds_body}TAA",
+        "CCGTTACGTCCGGCT" // 15-bp 5' UTR spacer (5 codons)
+    );
+    let orf_inframe = translate_longest_orf(inframe_utr_uorf.as_bytes(), DnaTranslTable::Standard1)
+        .expect("in-frame main CDS");
+    assert_eq!(orf_inframe.metadata.frame, 3);
+    assert_eq!(orf_inframe.residues.len(), 121);
+    assert!(
+        orf_inframe.premature_stop_truncation.is_none(),
+        "In-frame 5' UTR uORF must NOT trigger INTERNAL_STOP_CODON: {:?}",
+        orf_inframe.premature_stop_truncation
+    );
+
+    // 4. Bp-1 uORF followed by 18-bp spacer ending in canonical Kozak GCCACC before main CDS.
+    let inframe_kozak_uorf = format!("ATGGCTGCTTAAACTGCTCATGCCACCATG{main_cds_body}TAA");
+    let orf_kozak = translate_longest_orf(inframe_kozak_uorf.as_bytes(), DnaTranslTable::Standard1)
+        .expect("Kozak main CDS");
+    assert_eq!(orf_kozak.residues.len(), 121);
+    assert!(
+        orf_kozak.premature_stop_truncation.is_none(),
+        "Bp-1 uORF + spacer + Kozak main CDS must NOT trigger INTERNAL_STOP_CODON: {:?}",
+        orf_kozak.premature_stop_truncation
+    );
+
+    // 5. Genuine premature nonsense stop (Q10* at bp-1 CDS with next internal Met at M25,
+    //    42-bp coding region between stop and M25, NO Kozak/RBS) MUST still fire Branch A.
+    let true_nonsense_m25 = format!(
+        "ATG{}TAA{}ATG{main_cds_body}TAA",
+        "GCTCTGATC".repeat(3),    // 9 sense codons -> stop at codon 11
+        "GCTCTGATCCGT".repeat(3)  // 12 sense codons (36 bp), no Kozak/RBS before ATG
+    );
+    let orf_nonsense =
+        translate_longest_orf(true_nonsense_m25.as_bytes(), DnaTranslTable::Standard1)
+            .expect("truncated CDS");
+    let trunc = orf_nonsense
+        .premature_stop_truncation
+        .expect("True bp-1 premature nonsense stop before internal M25 must be caught");
+    assert!(trunc.shifted_to_downstream_orf);
+    assert_eq!(trunc.stop_codon_pos1, 11);
+
+    // 6. Genuine premature nonsense stop in a Kozak-initiated CDS (GCCACCATG at bp 7, Q10*,
+    //    no Kozak at downstream internal Met) MUST still fire Branch A.
+    let kozak_nonsense = format!(
+        "GCCACCATG{}TAA{}ATG{main_cds_body}TAA",
+        "GCTCTGATC".repeat(3),
+        "GCTCTGATCCGT".repeat(3)
+    );
+    let orf_kn = translate_longest_orf(kozak_nonsense.as_bytes(), DnaTranslTable::Standard1)
+        .expect("kozak truncated CDS");
+    assert!(
+        orf_kn
+            .premature_stop_truncation
+            .is_some_and(|t| t.shifted_to_downstream_orf && t.stop_codon_pos1 == 11),
+        "Kozak-led CDS premature nonsense stop must still be caught"
+    );
+}

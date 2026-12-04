@@ -280,7 +280,7 @@ impl<'a, S: VaultStorage> AuditSvc<'a, S> {
 struct EvalCargoSearchBounds {
     n_s0: usize,
     c_e0: usize,
-    blocked_n_scar: bool,
+    n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar,
     conserved_cterm_epea_cache: Option<ConservedCtermEpeaCache>,
 }
 
@@ -907,8 +907,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
         let search_bounds = scan_with_epea.search_cargo_bounds(&eval_chain.residues);
         let n_s0 = search_bounds.start.max(mf_alpha_strip_end).min(eval_len);
-        let blocked_n_scar =
-            search_bounds.blocked_n_p1_prime_scar && search_bounds.start >= mf_alpha_strip_end;
+        let n_p1_prime_scar = if search_bounds.start >= mf_alpha_strip_end {
+            search_bounds.n_p1_prime_scar
+        } else {
+            pvault_core::biophysics::NProteaseP1PrimeScar::None
+        };
         let c_e0_with_epea = search_bounds.end.min(eval_len).max(n_s0);
         let mut conserved_cterm_epea_cache = None;
         let c_e0 = if has_terminal_epea
@@ -949,7 +952,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         EvalCargoSearchBounds {
             n_s0,
             c_e0,
-            blocked_n_scar,
+            n_p1_prime_scar,
             conserved_cterm_epea_cache,
         }
     }
@@ -969,25 +972,25 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let EvalCargoSearchBounds {
             n_s0,
             c_e0,
-            blocked_n_scar,
+            n_p1_prime_scar: detected_n_scar,
             conserved_cterm_epea_cache,
         } = self.resolve_eval_chain_search_cargo_bounds(&eval_chain, forced_cid, candidate_seqs);
         let can_strip =
             (n_s0 > 0 || c_e0 < eval_len) && c_e0.saturating_sub(n_s0) >= MIN_MATURE_CORE_LEN;
-        let (cargo_residues, cargo_offset_in_eval, cassette_strip_kind, blocked_n_p1_prime_scar) =
+        let (cargo_residues, cargo_offset_in_eval, cassette_strip_kind, n_p1_prime_scar) =
             if can_strip {
                 (
                     eval_chain.residues[n_s0..c_e0].to_vec(),
                     u16::try_from(n_s0).unwrap_or(u16::MAX),
                     CassetteStripKind::from_flags(n_s0 > 0, c_e0 < eval_len),
-                    blocked_n_scar,
+                    detected_n_scar,
                 )
             } else {
                 (
                     eval_chain.residues.clone(),
                     0,
                     CassetteStripKind::None,
-                    false,
+                    pvault_core::biophysics::NProteaseP1PrimeScar::None,
                 )
             };
         let cargo_chain = ParsedFastaChain {
@@ -1003,7 +1006,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cargo_chain,
             cargo_offset_in_eval,
             cassette_strip_kind,
-            blocked_n_p1_prime_scar,
+            n_p1_prime_scar,
             builtin_fusion,
             conserved_cterm_epea_cache,
         })

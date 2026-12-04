@@ -24,6 +24,9 @@ mod dna_orf_canary;
 #[path = "integration/fitness_batch_canary.rs"]
 mod fitness_batch_canary;
 
+#[path = "integration/phase2_audit_core_fixes.rs"]
+mod phase2_audit_core_fixes;
+
 #[path = "integration/realworld_workflow_canary.rs"]
 mod realworld_workflow_canary;
 

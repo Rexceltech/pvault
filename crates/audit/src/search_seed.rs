@@ -927,9 +927,11 @@ fn seed_empty_chains_from_parent(
         });
         return Ok(true);
     }
-    // Direct WT audit via `parent` alone (single accession or multi-chain FASTA) without requiring
-    // redundant `fasta`, `mutations`, or `dms_window` (`INV-T1-B8`).
-    if !cluster_pin.is_pinned() && !has_candidate_seqs {
+    // Direct WT audit via `parent` (with or without pinned `cluster`, single accession or
+    // multi-chain FASTA) without requiring redundant `fasta`, `mutations`, or `dms_window`
+    // (`INV-T1-B8`, `INV-CORE-PARENT-CLUSTER-PREC-5`). Keeping `seeded_from_cluster_centroid = false`
+    // ensures `ClusterHomologyMismatch` validates the pinned cluster against `parent`'s sequence.
+    if !has_candidate_seqs {
         let seeded: Vec<ParsedFastaChain> = raw_parents
             .iter()
             .enumerate()
@@ -1341,9 +1343,26 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         Ok(false)
     }
 
+    #[inline]
+    fn should_probe_1aa_n_scar(
+        scar: pvault_core::biophysics::NProteaseP1PrimeScar,
+        slice: &[Residue],
+    ) -> bool {
+        if slice.len() <= MIN_MATURE_CORE_LEN {
+            return false;
+        }
+        match scar {
+            pvault_core::biophysics::NProteaseP1PrimeScar::None => false,
+            pvault_core::biophysics::NProteaseP1PrimeScar::BlockedPro => {
+                slice[0] == Residue::P && slice[1] == Residue::M
+            }
+            pvault_core::biophysics::NProteaseP1PrimeScar::CleavableNonGs => true,
+        }
+    }
+
     pub(crate) fn build_exact_probe_variants(
         residues: &[Residue],
-        blocked_n_p1_prime_scar: bool,
+        n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar,
     ) -> Vec<(ExactMemberMatchFrame, Vec<Residue>)> {
         let push_with_ux = |out: &mut Vec<(ExactMemberMatchFrame, Vec<Residue>)>,
                             frame: ExactMemberMatchFrame,
@@ -1363,15 +1382,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             ExactMemberMatchFrame::FullLengthVerbatim,
             residues,
         );
-        // P0-1: When `search_cargo_bounds()` stripped a blocked N-terminal protease motif (e.g.,
-        // `MGSSHHHHHHENLYFQ`) leaving a single `P1' == Pro` scar immediately before initiator `M`,
-        // probe skipping that leading `P` scar so exact-member lookup resolves WT cargo (e.g.,
-        // `P0A910` OmpA) directly onto its canonical cluster without misclassifying native `PM...`.
-        if blocked_n_p1_prime_scar
-            && residues.len() > MIN_MATURE_CORE_LEN
-            && residues[0] == Residue::P
-            && residues[1] == Residue::M
-        {
+        // P0-1 & Gap 2.9b (`INV-CORE-UNIFIED-PIPELINE-7`): When `search_cargo_bounds()` stripped
+        // an N-terminal protease motif leaving a 1-aa `P1'` scar (`BlockedPro` before initiator
+        // `M`, or `CleavableNonGs` such as `ENLYFQ↓R` + cargo), probe `&residues[1..]` strictly
+        // AFTER `FullLengthVerbatim` so native `R...`/`P...` proteins match verbatim first while
+        // `His6-TEV-R-<cargo>` and `His6-TEV-G-<cargo>` resolve the identical WT anchor/cluster.
+        if Self::should_probe_1aa_n_scar(n_p1_prime_scar, residues) {
             push_with_ux(
                 &mut variants,
                 ExactMemberMatchFrame::NTermCassetteShifted,
@@ -1390,15 +1406,12 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             };
             let core_slice = &residues[core_s0..core_e0];
             push_with_ux(&mut variants, frame, core_slice);
-            if bounds.blocked_n_p1_prime_scar
-                && core_slice.len() > MIN_MATURE_CORE_LEN
-                && core_slice[0] == Residue::P
-                && core_slice[1] == Residue::M
-            {
-                variants.push((
+            if Self::should_probe_1aa_n_scar(bounds.n_p1_prime_scar, core_slice) {
+                push_with_ux(
+                    &mut variants,
                     ExactMemberMatchFrame::NTermCassetteShifted,
-                    core_slice[1..].to_vec(),
-                ));
+                    &core_slice[1..],
+                );
             }
         }
         // INV-2: When an exogenous canonical recombinant expression leader (gp67, melittin, IgK,
@@ -1660,7 +1673,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
     pub(crate) fn search_single_audit_chain_clusters(
         self,
         residues: &[Residue],
-        blocked_n_p1_prime_scar: bool,
+        n_p1_prime_scar: pvault_core::biophysics::NProteaseP1PrimeScar,
         search_forced_cid: Option<ClusterId>,
         promote_primary_cid: Option<ClusterId>,
         pass_mode: HomologSearchPassMode,
@@ -1670,7 +1683,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         Option<ExactMemberAnchor>,
         bool,
     ) {
-        let probe_variants = Self::build_exact_probe_variants(residues, blocked_n_p1_prime_scar);
+        let probe_variants = Self::build_exact_probe_variants(residues, n_p1_prime_scar);
         let mut exact_found = self.probe_exact_member_stage1(&probe_variants, candidate_seqs);
 
         let (mut matched, raw_pass1_only) = self
@@ -1727,11 +1740,21 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     is_pure_pass1 = false;
                 }
             } else {
+                let before_top = matched.first().map(|h| h.cluster_id);
                 self.stabilize_shallow_cluster_with_near_exact_member(
                     residues,
                     candidate_seqs,
                     &mut matched,
                 );
+                if matched.first().map(|h| h.cluster_id) == before_top
+                    && Self::should_probe_1aa_n_scar(n_p1_prime_scar, residues)
+                {
+                    self.stabilize_shallow_cluster_with_near_exact_member(
+                        &residues[1..],
+                        candidate_seqs,
+                        &mut matched,
+                    );
+                }
             }
         }
 
@@ -2112,6 +2135,31 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         false
     }
 
+    /// INV-SEAM-5: preserve multi-copy permutation invariance by only enabling 1-aa `P1'` scar
+    /// probing when ALL active copies in the equivalence class share the identical scar.
+    fn shared_class_n_p1_prime_scar(
+        active_members: &[usize],
+        prepared: &[PreparedChainState],
+    ) -> pvault_core::biophysics::NProteaseP1PrimeScar {
+        let first_scar = active_members
+            .first()
+            .and_then(|&m| prepared[m].as_full_protein())
+            .map_or(pvault_core::biophysics::NProteaseP1PrimeScar::None, |v| {
+                v.n_p1_prime_scar
+            });
+        if first_scar.is_present()
+            && active_members.iter().all(|&m| {
+                prepared[m]
+                    .as_full_protein()
+                    .is_some_and(|v| v.n_p1_prime_scar == first_scar)
+            })
+        {
+            first_scar
+        } else {
+            pvault_core::biophysics::NProteaseP1PrimeScar::None
+        }
+    }
+
     pub(crate) fn search_audit_chain_clusters_prepared(
         self,
         prepared: &[PreparedChainState],
@@ -2154,13 +2202,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 continue;
             }
             let is_multi_copy = class.is_multi_copy();
-            // INV-SEAM-5: preserve multi-copy permutation invariance by only enabling blocked
-            // P1'==Pro scar probing when ALL active copies in the equivalence class carry that scar.
-            let all_blocked_scar = active_members.iter().all(|&m| {
-                prepared[m]
-                    .as_full_protein()
-                    .is_some_and(|v| v.blocked_n_p1_prime_scar)
-            });
+            let class_n_scar = Self::shared_class_n_p1_prime_scar(&active_members, prepared);
             // RW-13: search once per exact distinct `cargo_chain.residues` sub-group so 1-aa
             // `Met1`-delta members never drop hits during `rebase_cargo_hits_to_eval_frame`.
             let exact_subgroups = group_indices_by_exact_residues(&active_members, |idx| {
@@ -2182,7 +2224,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 let (raw_hits, raw_anchor, raw_pure_pass1) = self
                     .search_single_audit_chain_clusters(
                         &rep_cargo.residues,
-                        all_blocked_scar,
+                        class_n_scar,
                         search_forced_cid,
                         promote_primary_cid,
                         pass_mode,

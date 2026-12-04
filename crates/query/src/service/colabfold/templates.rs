@@ -1003,9 +1003,7 @@ impl<S: VaultStorage> VaultService<S> {
         extend_buf_with_seq_hash_candidates(
             p3d,
             query_residues,
-            SeqHashProbePolicy::RawAndSpMature {
-                sp_cleavage_override: None,
-            },
+            SeqHashProbePolicy::raw_and_sp_mature(None),
             &mut buf,
         );
         let q_min_len = if q_id.contains('/') {
@@ -1739,19 +1737,16 @@ impl<S: VaultStorage> VaultService<S> {
         );
         let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
         let min_template_len = (query_len_u16 / 5).max(1);
+        // INV-CORE-CANDIDATE-NO-STARVE-2: probe exact `BySeqHash` (raw + SP mature + 1-aa
+        // neo-N-term trimmed), verified header `ByAccession`, and `.p3djoin` / `matched_clusters`
+        // strictly BEFORE raw 1D syncmers so mutant syncmer hits never fill `max_direct_candidates`
+        // and starve exact-WT `.p3djoin` / `ByAccession` candidates.
         extend_buf_with_seq_hash_candidates(
             p3d,
             query_residues,
-            SeqHashProbePolicy::RawAndSpMature {
-                sp_cleavage_override: None,
-            },
+            SeqHashProbePolicy::raw_and_sp_mature(None),
             &mut buf,
         );
-        buf.extend(p3d.query_1d_syncmer_candidates(
-            query_residues,
-            source_filter,
-            max_direct_candidates.saturating_mul(4),
-        ));
         let q_min_len = if q_id.contains('/') {
             query_len_u16
         } else {
@@ -1791,6 +1786,11 @@ impl<S: VaultStorage> VaultService<S> {
                 buf.extend(p3d.resolve_matching_chain_ids_for_accession(&c_acc, c_len));
             }
         }
+        buf.extend(p3d.query_1d_syncmer_candidates(
+            query_residues,
+            source_filter,
+            max_direct_candidates.saturating_mul(4),
+        ));
         buf.finalize(max_direct_candidates)
     }
 

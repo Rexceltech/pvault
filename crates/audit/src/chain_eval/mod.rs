@@ -188,8 +188,9 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) interchain_disulfide_mask: FrameMask<Construct>,
     pub(super) cofactor_pocket_mask: FrameMask<Construct>,
     pub(super) vetted_cofactor_contacts: holo_propagate::VettedCofactorContactsBuf,
-    pub(super) vetted_primary_atom_contacts: holo_propagate::VettedPrimaryAtomContactsBuf,
-    pub(super) propagated_metal_cys_construct_indices: Vec<usize>,
+    pub(super) vetted_primary_metal_atom_contacts:
+        holo_propagate::VettedPrimaryMetalAtomContactsBuf,
+    pub(super) direct_fes_cys_construct_indices: Vec<usize>,
     pub(super) verified_3d_cofactors: Vec<CofactorCode>,
     pub(super) verified_3d_cofactor_spans: Vec<holo_propagate::VerifiedHoloCofactor>,
     pub(super) has_shared_3d_co_complex: bool,
@@ -206,8 +207,9 @@ impl PrecomputedChainSpine {
             interchain_disulfide_mask: FrameMask::falses(seq_len),
             cofactor_pocket_mask: FrameMask::falses(seq_len),
             vetted_cofactor_contacts: holo_propagate::VettedCofactorContactsBuf::empty(),
-            vetted_primary_atom_contacts: holo_propagate::VettedPrimaryAtomContactsBuf::empty(),
-            propagated_metal_cys_construct_indices: Vec::new(),
+            vetted_primary_metal_atom_contacts:
+                holo_propagate::VettedPrimaryMetalAtomContactsBuf::empty(),
+            direct_fes_cys_construct_indices: Vec::new(),
             verified_3d_cofactors: Vec::new(),
             verified_3d_cofactor_spans: Vec::new(),
             has_shared_3d_co_complex: false,
@@ -3085,12 +3087,17 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
     );
     let buried_mask = handoff.mpnn_cache.buried_core_atom_mask(p3d);
     let cofactor_blind_mask = handoff.mpnn_cache.cofactor_blind_atom_mask(p3d);
+    let (cofactor_blind_mask, scoring_ddg_out) = mpnn::apply_mutant_backbone_guard_for_scoring(
+        cofactor_blind_mask,
+        &ctx.mutant_backbone_atom_mask,
+        &ddg_out,
+    );
     let (batch_leaderboard_meta, batch_leaderboard) = eval_orphan_mpnn_batch_leaderboard(
         query,
         residues,
         ref_residues,
         &ref_to_atom,
-        &ddg_out.ddg_log_odds,
+        &scoring_ddg_out.ddg_log_odds,
         (
             &buried_mask,
             &indel_3d_sites,
@@ -3114,7 +3121,7 @@ fn try_evaluate_orphan_mpnn_3d_batch_and_dms(
                 residues.dms_frame,
                 span,
                 (p3d, ref_residues),
-                (&ref_to_atom, &ddg_out.ddg_log_odds),
+                (&ref_to_atom, &scoring_ddg_out.ddg_log_odds),
                 dms_top_k,
                 cargo_cofactor_pocket_mask,
                 site_safety,

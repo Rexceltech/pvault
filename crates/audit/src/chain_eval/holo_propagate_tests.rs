@@ -21,8 +21,6 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
     assert!(is_organic_non_heme_cofactor(code_pgd));
     assert!(!is_organic_non_heme_cofactor(code_6mo));
 
-    // 12-residue synthetic pocket: Ser5 coordinates 6MO, atoms 0..8 coordinate PGD (spatially
-    // co-localized within 4.5 A), and atom 11 is far away (60 A) for a standalone 6MO check.
     let mut atoms0 = Vec::new();
     for i in 0..11 {
         atoms0.push(make_atom((i as f32) * 1.5, 0.0, 0.0));
@@ -50,8 +48,7 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         template_sg_disulfide_mask: &template_sg_disulfide_mask,
         construct_residues: &seq,
         proj: &proj,
-        is_propagated_template: false,
-        gsh_guard: GshRedoxGuard::default(),
+        redox_ctx: SecretoryRedoxContext::ReducingIntracellular,
         ca_blocks: std::cell::OnceCell::new(),
     };
 
@@ -75,13 +72,10 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         "PGD pterin site must validate: {accepted_coloc:?}"
     );
     assert!(
-        accepted_coloc
-            .iter()
-            .any(|a| a.code == code_6mo && a.co_assisted_only),
+        accepted_coloc.iter().any(|a| a.code == code_6mo),
         "Co-localized 1-ligand Ser192-style 6MO must validate alongside PGD: {accepted_coloc:?}"
     );
 
-    // Standalone distant 6MO without a spatially co-localized pterin MUST NOT validate.
     let distant_6mo = ResolvedLigandSite {
         code: code_6mo,
         chemistry: RawLigandChemistryDesc::default(),
@@ -106,217 +100,125 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
     );
 }
 
-#[test]
-fn metal_valence_delegation_matches_classify_and_lazily_checks_organic_co_assist() {
+fn make_2fou_like_sites() -> (
+    Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    Vec<Residue>,
+    Vec<ResolvedLigandSite<'static>>,
+) {
+    let b22 = CofactorCode::from_ascii_trimmed("B22").expect("B22");
     let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
-    let mg = CofactorCode::from_ascii_trimmed("MG").expect("MG");
-    let fad = CofactorCode::from_ascii_trimmed("FAD").expect("FAD");
-    let unknown = RawLigandChemistryDesc {
-        min_dist_tenth_a: LIGAND_MIN_DIST_UNKNOWN,
-        ..RawLigandChemistryDesc::default()
-    };
-    let strong_3 = RawLigandChemistryDesc {
-        min_dist_tenth_a: 21,
-        donor_atom_count: 3,
-        his_asp_glu_donors: 2,
-        ..RawLigandChemistryDesc::default()
-    };
-    let weak_1 = RawLigandChemistryDesc {
-        min_dist_tenth_a: 22,
-        donor_atom_count: 1,
-        his_asp_glu_donors: 1,
-        ..RawLigandChemistryDesc::default()
-    };
-    let zero = RawLigandChemistryDesc {
-        min_dist_tenth_a: 22,
-        ..RawLigandChemistryDesc::default()
-    };
-    let check = |code, chem, assist_val: bool, expect_ok: bool, expect_probed: bool| {
-        let mut probed = false;
-        let got = metal_entry_qualifies_with_lazy_co_assist(code, chem, || {
-            probed = true;
-            assist_val
-        });
-        assert_eq!(got, expect_ok, "code={code:?} assist={assist_val}");
-        assert_eq!(probed, expect_probed, "lazy probe mismatch for {code:?}");
-    };
-    check(fad, zero, false, true, false);
-    check(mg, unknown, false, true, false);
-    check(mg, strong_3, false, true, false);
-    check(zn, strong_3, false, true, false);
-    check(zn, weak_1, true, false, false);
-    check(mg, zero, true, false, false);
-    check(mg, weak_1, true, true, true);
-    check(mg, weak_1, false, false, true);
-}
-
-#[test]
-fn alkaline_ca_neighbors_10a_block_aabb_matches_linear_scan_large_and_nonfinite() {
-    let n = 450usize;
-    let mut atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
-        .map(|i| {
-            let angle = (i as f32) * 0.37;
-            let r = ((i % 19) as f32) * 2.4;
-            let z = ((i / 19) as f32) * 3.9;
-            let ca = [r * angle.cos(), r * angle.sin(), z];
-            pvault_3d::nerf::BackboneResidueAtoms {
-                n: [ca[0] - 1.0, ca[1], ca[2]],
-                ca,
-                c: [ca[0] + 1.0, ca[1], ca[2]],
-                o: [ca[0] + 1.0, ca[1] + 1.0, ca[2]],
-                cb: [ca[0], ca[1] + 1.5, ca[2]],
-            }
-        })
-        .collect();
-    // Exact 10.0 Å boundary neighbor plus NaN/Inf atoms inside populated blocks.
-    atoms0[300].ca = [atoms0[40].ca[0] + 10.0, atoms0[40].ca[1], atoms0[40].ca[2]];
-    atoms0[45].ca = [f32::NAN, 1.0, 2.0];
-    atoms0[180].ca = [f32::NEG_INFINITY, 0.0, 0.0];
-    let blocks = pvault_3d::state3di::CaBlockAabb::from_points_with(&atoms0, |a| a.ca);
-
-    let donors = [40usize, 120, 240, 399];
-    let linear = compute_alkaline_mean_ca_neighbors_10a(&atoms0, &donors, None);
-    let pruned = compute_alkaline_mean_ca_neighbors_10a(&atoms0, &donors, Some(&blocks));
-    assert_eq!(
-        pruned.to_bits(),
-        linear.to_bits(),
-        "0-ULP CaBlockAabb parity failed: pruned={pruned} linear={linear}"
-    );
-    assert!(pruned > 0.0);
-
-    // Non-finite donor anchor must return exact 0.0 in both modes.
-    let nonfinite_donors = [40usize, 45];
-    assert_eq!(
-        compute_alkaline_mean_ca_neighbors_10a(&atoms0, &nonfinite_donors, Some(&blocks)).to_bits(),
-        0.0f32.to_bits()
-    );
-    assert_eq!(
-        compute_alkaline_mean_ca_neighbors_10a(&atoms0, &nonfinite_donors, None).to_bits(),
-        0.0f32.to_bits()
-    );
-
-    // Regression test for FMA (dist_sq) vs. non-FMA (CaBlockAabb::min_dist_sq_to_point)
-    // 2-ULP rounding divergence right on the 100.0 Å² boundary:
-    //   dist_sq(b, origin) == 100.0 (0x42c8_0000), while non-FMA block distance == 100.000015 (0x42c8_0002).
-    let origin = [0.0_f32, 0.0, 0.0];
-    let fma_boundary = [
-        f32::from_bits(0x40b8_c075),
-        f32::from_bits(0x40b8_c089),
-        f32::from_bits(0x40b8_c09d),
+    let cu = CofactorCode::from_ascii_trimmed("CU").expect("CU");
+    // Construct mirroring CA2 (`2FOU_A`):
+    // - Atoms 0..3: N-terminal pocket contacting inhibitor `B22` + crystal-soaked 1-donor `CU` (`His0`, `His1`)
+    // - Atoms 6..9: Catalytic `ZN` triad (`His6`, `His7`, `His8`)
+    let atoms0 = vec![
+        make_atom(0.0, 0.0, 0.0),  // 0: H (B22 + CU contact)
+        make_atom(3.2, 0.0, 0.0),  // 1: H (B22 contact)
+        make_atom(1.6, 2.5, 0.0),  // 2: D (B22 contact)
+        make_atom(10.0, 0.0, 0.0), // 3: A
+        make_atom(15.0, 0.0, 0.0), // 4: A
+        make_atom(20.0, 0.0, 0.0), // 5: A
+        make_atom(30.0, 0.0, 0.0), // 6: H (ZN catalytic triad)
+        make_atom(33.5, 0.0, 0.0), // 7: H (ZN catalytic triad)
+        make_atom(31.7, 3.0, 0.0), // 8: H (ZN catalytic triad)
     ];
-    assert!(
-        dist_sq(fma_boundary, origin) <= ALKALINE_BURIAL_CA_RADIUS_SQ,
-        "FMA dist_sq must accept exact 100.0 boundary counterexample"
-    );
-    let far = [1000.0_f32, 1000.0, 1000.0];
-    let mut fma_atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..n)
-        .map(|_| pvault_3d::nerf::BackboneResidueAtoms {
-            n: far,
-            ca: far,
-            c: far,
-            o: far,
-            cb: far,
-        })
-        .collect();
-    fma_atoms[40].ca = origin;
-    // Isolate the FMA boundary point in its own 16-atom block (block 25 = atoms 400..416)
-    // with all other block atoms >= fma_boundary so block.min == fma_boundary.
-    fma_atoms[400].ca = fma_boundary;
-    let fma_blocks = pvault_3d::state3di::CaBlockAabb::from_points_with(&fma_atoms, |a| a.ca);
-    assert!(
-        fma_blocks[25].min_dist_sq_to_point(origin) > ALKALINE_BURIAL_CA_RADIUS_SQ,
-        "block 25 non-FMA min_dist_sq_to_point must exceed 100.0 to exercise FMA prune margin"
-    );
-    let fma_linear = compute_alkaline_mean_ca_neighbors_10a(&fma_atoms, &[40], None);
-    let fma_pruned = compute_alkaline_mean_ca_neighbors_10a(&fma_atoms, &[40], Some(&fma_blocks));
-    assert_eq!(fma_linear.to_bits(), 1.0_f32.to_bits());
+    let seq = vec![
+        Residue::H,
+        Residue::H,
+        Residue::D,
+        Residue::A,
+        Residue::A,
+        Residue::A,
+        Residue::H,
+        Residue::H,
+        Residue::H,
+    ];
+    let sites = vec![
+        ResolvedLigandSite {
+            code: b22,
+            chemistry: RawLigandChemistryDesc {
+                donor_atom_count: 3,
+                cys_donors: 0,
+                his_asp_glu_donors: 2,
+                min_dist_tenth_a: 25,
+                flags: 0,
+                reserved: 0,
+            },
+            atoms: Cow::Owned(vec![0, 1, 2]),
+            originally_empty_contacts: false,
+        },
+        ResolvedLigandSite {
+            code: cu,
+            chemistry: RawLigandChemistryDesc {
+                donor_atom_count: 1,
+                cys_donors: 0,
+                his_asp_glu_donors: 1,
+                min_dist_tenth_a: 22,
+                flags: 0,
+                reserved: 0,
+            },
+            atoms: Cow::Owned(vec![0, 1]),
+            originally_empty_contacts: false,
+        },
+        ResolvedLigandSite {
+            code: zn,
+            chemistry: RawLigandChemistryDesc {
+                donor_atom_count: 3,
+                cys_donors: 0,
+                his_asp_glu_donors: 3,
+                min_dist_tenth_a: 21,
+                flags: pvault_core::types::LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+                reserved: 0,
+            },
+            atoms: Cow::Owned(vec![6, 7, 8]),
+            originally_empty_contacts: false,
+        },
+    ];
+    (atoms0, seq, sites)
+}
+
+#[test]
+fn gap2_4_inhibitor_b22_excluded_from_metal_atom_contacts_and_cu_coassistance() {
+    let b22 = CofactorCode::from_ascii_trimmed("B22").expect("B22");
+    let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+    let cu = CofactorCode::from_ascii_trimmed("CU").expect("CU");
     assert_eq!(
-        fma_pruned.to_bits(),
-        fma_linear.to_bits(),
-        "FMA/non-FMA 2-ULP rounding must never falsely prune a 10.0 Å boundary neighbor"
+        b22.classify_cofactor(),
+        Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
     );
-}
-
-fn mk_cofactor(label: &str, cofactor_class: CofactorClass) -> crate::dto::CofactorAnnotationDto {
-    crate::dto::CofactorAnnotationDto {
-        label: label.to_owned(),
-        cofactor_class,
-        provenance: crate::dto::CofactorProvenance::PdbHolo,
-        verified_3d: false,
-        binding_span: None,
-        chain_ids: Vec::new(),
-        bayesian_posterior: None,
-        pdb_holo_occupancy: None,
-        fe_s_ligation_support: crate::dto::FeSLigationSupport::default(),
-    }
-}
-
-#[test]
-fn soft_thiolate_metal_cage_parity_and_negative_controls() {
-    let surf_2 = crate::tests::fixtures::make_surface_audit(0, 2);
-    let surf_1 = crate::tests::fixtures::make_surface_audit(0, 1);
-    let surf_3 = crate::tests::fixtures::make_surface_audit(0, 3);
-    assert!(has_soft_thiolate_metal_cage(&[], &surf_3));
-    assert!(!has_soft_thiolate_metal_cage(
-        &[mk_cofactor("ZN", CofactorClass::ProstheticMetalOrRedox)],
-        &surf_1
-    ));
-    for pos in [
-        "ZN",
-        "Zn(2+)",
-        "CD",
-        "CU",
-        "CUA",
-        "FE",
-        "Fe2+/Fe3+",
-        "Cu+/Cu2+",
-        "Zn2+/Cu2+",
-        "rubredoxin",
-    ] {
-        let c = [mk_cofactor(pos, CofactorClass::ProstheticMetalOrRedox)];
-        assert!(
-            has_soft_thiolate_metal_cage(&c, &surf_2),
-            "expected soft-thiolate metal match for {pos}"
-        );
-    }
-    // Non-ProstheticMetalOrRedox class must be rejected even for ZN.
-    let transient_zn = [mk_cofactor("ZN", CofactorClass::FoldingEssentialLigand)];
-    assert!(!has_soft_thiolate_metal_cage(&transient_zn, &surf_2));
-
-    // Non-thiolate metals and generic non-heme/di-iron must be rejected.
-    for neg in ["non-heme iron", "di-iron", "iron", "MG", "CA", "MN", "ATP"] {
-        let c = [mk_cofactor(neg, CofactorClass::ProstheticMetalOrRedox)];
-        assert!(
-            !has_soft_thiolate_metal_cage(&c, &surf_2),
-            "unexpected soft-thiolate match for {neg}"
-        );
-    }
-}
-
-#[test]
-fn flavin_and_nad_cofactor_predicates_match_canonical_groups() {
-    assert!(has_flavin_prosthetic_cofactor(&[mk_cofactor(
-        "FAD",
-        CofactorClass::ProstheticMetalOrRedox
-    )]));
-    assert!(has_flavin_prosthetic_cofactor(&[mk_cofactor(
-        "FMN",
-        CofactorClass::ProstheticMetalOrRedox
-    )]));
-    assert!(!has_flavin_prosthetic_cofactor(&[mk_cofactor(
-        "NAD",
-        CofactorClass::FoldingEssentialLigand
-    )]));
-    assert!(has_nad_cofactor(&[mk_cofactor(
-        "NAD",
-        CofactorClass::FoldingEssentialLigand
-    )]));
-    assert!(has_nad_cofactor(&[mk_cofactor(
-        "NAD(P)",
-        CofactorClass::FoldingEssentialLigand
-    )]));
-    assert!(!has_nad_cofactor(&[mk_cofactor(
-        "FAD",
-        CofactorClass::ProstheticMetalOrRedox
-    )]));
+    let (atoms0, seq, sites) = make_2fou_like_sites();
+    let proj = AtomConstructProjection::<Construct>::identity(seq.len());
+    let template_sg_disulfide_mask = vec![false; seq.len()];
+    let env = SiteEvalEnv {
+        atoms0: &atoms0,
+        template_residues: &seq,
+        template_sg_disulfide_mask: &template_sg_disulfide_mask,
+        construct_residues: &seq,
+        proj: &proj,
+        redox_ctx: SecretoryRedoxContext::ReducingIntracellular,
+        ca_blocks: std::cell::OnceCell::new(),
+    };
+    let (accepted, coassist_organic) = evaluate_resolved_sites(&sites, &env);
+    assert!(
+        coassist_organic.is_empty(),
+        "SmallMoleculeLigandOrInhibitor B22 must NEVER enter organic co-assist list: {coassist_organic:?}"
+    );
+    assert!(
+        !accepted.iter().any(|a| a.code == cu),
+        "Crystal-soaked 1-donor CU must NOT be co-assisted by inhibitor B22: {accepted:?}"
+    );
+    let mut out = ValidatedHoloCofactorResult::empty(seq.len());
+    finalize_accepted_sites(&sites, &accepted, &env, &mut out);
+    assert!(out.verified_cofactors.contains(&zn));
+    assert!(out.verified_cofactors.contains(&b22));
+    assert!(!out.verified_cofactors.contains(&cu));
+    assert_eq!(
+        out.vetted_primary_metal_atom_contacts.as_slice(),
+        &[6, 7, 8],
+        "vetted_primary_metal_atom_contacts must contain ONLY catalytic ZN atoms [6, 7, 8], excluding B22 atoms [0, 1, 2]"
+    );
+    assert_eq!(
+        out.vetted_construct_contacts.as_slice(),
+        &[0, 1, 2, 6, 7, 8]
+    );
 }

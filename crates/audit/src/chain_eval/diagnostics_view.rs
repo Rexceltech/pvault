@@ -843,7 +843,8 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
     builtin_fusion: Option<BuiltInFusionTagHit>,
     structural_model: &ChainStructuralModel,
 ) -> (CleavageMatureProfileDto, IsoelectricBufferAuditDto) {
-    let proven_3d_surface = (intent != ConstructCompartmentIntent::Cytosolic)
+    let proven_3d_surface = (intent != ConstructCompartmentIntent::Cytosolic
+        && !structural_model.has_untrusted_disulfide_register)
         .then(|| {
             structural_model
                 .surface_audit
@@ -993,10 +994,9 @@ fn emit_slice_for_parts(
     let has_resolved_3d_template = spec.chain.surface_audit.is_some()
         || spec.chain.primary_template.is_some()
         || !matches!(spec.surface_cys_eval, SurfaceCysEval::Skipped);
-    let requests_mpnn_eval = query.include_epistasis
-        || query.batch_construct_seqs.is_some()
-        || query.mutations.is_some()
-        || query.dms_span.is_some();
+    // Single-chain construct audits now run `FullAdaptive` + ProteinMPNN 3D unconditionally
+    // whenever a 3D template is resolved (`INV-CORE-UNIFIED-PIPELINE-7`).
+    let requests_mpnn_eval = true;
     let mpnn_3d_skip = if parts.input.mpnn_status.is_disabled_by_flag()
         && has_resolved_3d_template
         && requests_mpnn_eval

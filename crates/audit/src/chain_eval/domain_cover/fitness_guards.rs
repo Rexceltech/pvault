@@ -147,9 +147,9 @@ fn project_vetted_cofactor_contacts_to_centroid_cols(
     centroid_residues: &[Residue],
     p3d_opt: Option<&PrecomputedCluster3d>,
     vetted_contacts: crate::chain_eval::holo_propagate::VettedCofactorContacts<'_>,
-    vetted_primary_atom_contacts: crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts<'_>,
+    vetted_primary_metal_atom_contacts: crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContacts<'_>,
 ) -> Vec<CentroidCol0> {
-    if vetted_contacts.is_empty() && vetted_primary_atom_contacts.is_empty() {
+    if vetted_contacts.is_empty() && vetted_primary_metal_atom_contacts.is_empty() {
         return Vec::new();
     }
     let mut projected = Vec::new();
@@ -173,10 +173,10 @@ fn project_vetted_cofactor_contacts_to_centroid_cols(
         ));
     }
     if let Some(p3d) = p3d_opt
-        && !vetted_primary_atom_contacts.is_empty()
+        && !vetted_primary_metal_atom_contacts.is_empty()
     {
         let p3d_res = p3d.active_3d_residues();
-        let p3d_contacts = vetted_primary_atom_contacts.as_slice();
+        let p3d_contacts = vetted_primary_metal_atom_contacts.as_slice();
         if p3d_res != window_res || p3d_contacts != local_contacts.as_slice() {
             projected.extend(project_model_atom_contacts_to_centroid_cols(
                 p3d_res,
@@ -498,7 +498,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             centroid_residues,
             pre_resolved_3d,
             spine.vetted_cofactor_contacts.as_ref(),
-            spine.vetted_primary_atom_contacts.as_ref(),
+            spine.vetted_primary_metal_atom_contacts.as_ref(),
         );
         let (mut defects, core_cols_opt, has_unanchored_impossible_site) =
             Self::collect_window_fitness_guards(&WindowGuardEvalArgs {
@@ -583,9 +583,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             args.p3d_opt,
             args.vetted_contacts,
             if args.is_primary {
-                args.vetted_primary_atom_contacts
+                args.vetted_primary_metal_atom_contacts
             } else {
-                crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts::empty()
+                crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContacts::empty()
             },
         );
         let (win_defects, win_cols_opt, win_impossible) =

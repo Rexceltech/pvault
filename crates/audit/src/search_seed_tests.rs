@@ -314,7 +314,10 @@ fn build_exact_probe_variants_keeps_verbatim_first_and_tags_leader_stripped_shif
     let cargo = "SHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILNNGHAFNVEFDDSQDKAVLK";
     let gp67_cargo = format!("MLLVNQSHQGFNKEHTSKMVSAIVLYVLLAAAAHSAFA{cargo}");
     let res = parse_res_test(&gp67_cargo);
-    let variants = AuditSvc::<LocalMmapStorage>::build_exact_probe_variants(&res, false);
+    let variants = AuditSvc::<LocalMmapStorage>::build_exact_probe_variants(
+        &res,
+        pvault_core::biophysics::NProteaseP1PrimeScar::None,
+    );
     assert_eq!(variants[0].0, ExactMemberMatchFrame::FullLengthVerbatim);
     assert_eq!(variants[0].1, res);
     let expected_cargo = parse_res_test(cargo);

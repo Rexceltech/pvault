@@ -5,8 +5,8 @@ use super::fixtures::{
     CAMELID_VHH, CANONICAL_GST, CANONICAL_MBP, KRAS_188, LigandContactSpec, TRASTUZUMAB_VH,
     TRASTUZUMAB_VL, TestBackboneGeometry, TestDiagFixtureSpec, TestP3dChainSpec,
     TestP3dChainSpecExt, TestVaultHandle, assert_coherent, assert_has_code, assert_has_code_sev,
-    assert_has_code_str, assert_has_issue, assert_no_code, assert_no_code_str, assert_no_issue,
-    audit_fasta, audit_with_intent, build_polymorphic_audit_test_service, build_service_in_dir,
+    assert_has_issue, assert_no_code, assert_no_code_str, assert_no_issue, audit_fasta,
+    audit_with_intent, build_polymorphic_audit_test_service, build_service_in_dir,
     build_synthetic_precomputed_3d, build_test_chain_diagnostics,
     build_test_chain_diagnostics_with_motifs, build_wave6_p3d_vault_chain, classify_disulfide_pair,
     cpos, cspan, dag1_human_residues, default_motif_ctx, default_stub_chain, default_surface_audit,
@@ -15,14 +15,10 @@ use super::fixtures::{
     mutate_ascii, open_sto_p3d_vault_unwarmed, open_sto_vault, parse_res, place_atom_with_cb,
     scan_and_partition_chain_motifs, shift_atoms, summary_from_test_chain,
     synthesize_compact_core_with_extended_tails, synthesize_compact_globular_backbone, topo_span,
-    validate_holo_chain_cofactors, validate_holo_chain_cofactors_with_gsh_guard,
-    write_p3d_vault_with_ligands, write_stockholm_pvault,
+    validate_holo_chain_cofactors, write_p3d_vault_with_ligands, write_stockholm_pvault,
 };
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
-use crate::chain_eval::holo_propagate::{
-    CanonicalCofactorGroup, CanonicalDomainSpan, ConsensusCofactorKey, SpanHoloConsensus,
-    is_crystallographic_buffer_sugar,
-};
+use crate::chain_eval::holo_propagate::is_crystallographic_buffer_sugar;
 use crate::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, ContextualMotifContext, EvaluatedChainKind,
     FitnessEvalOutcome, IgBiologyClass, InterchainDisulfideCoverage, ResolvedSignalPeptide,
@@ -266,7 +262,7 @@ fn rw17_post_3d_redox_reconciliation_disulfide_over_16_metal_bifurcated_and_seco
     );
 
     let mut spine = PrecomputedChainSpine::empty_short_circuit(80);
-    spine.propagated_metal_cys_construct_indices = vec![10, 13];
+    spine.direct_fes_cys_construct_indices = vec![10, 13];
     let (mut ss, mut collected) = (Vec::new(), Vec::new());
     super::super::surface_and_rescue::collect_spine_disulfide_and_redox_cys(
         &spine,
@@ -311,8 +307,8 @@ fn direct_primary_heme_and_mn_retain_metal_masking_and_inhibitor_stays_isolated(
             pre_resolved_3d: Some(p),
             afdb_disorder_track: None,
             sp_override: SignalPeptideOverride::Predicted,
-            propagated_metal_cys_construct_indices: &[],
-            vetted_primary_atom_contacts: holo.vetted_primary_atom_contacts.as_ref(),
+            direct_fes_cys_construct_indices: &[],
+            vetted_primary_metal_atom_contacts: holo.vetted_primary_metal_atom_contacts.as_ref(),
             direct_primary_verified_cofactors: &holo.direct_primary_verified_cofactors,
         });
         (holo, core)
@@ -323,7 +319,7 @@ fn direct_primary_heme_and_mn_retain_metal_masking_and_inhibitor_stays_isolated(
         holo.direct_primary_verified_cofactors
             .contains(&CofactorCode::from_ascii_const(b"HEM"))
     );
-    assert!(!holo.vetted_primary_atom_contacts.as_ref().is_empty());
+    assert!(!holo.vetted_primary_metal_atom_contacts.as_ref().is_empty());
     assert!(
         core.motif_metal_ligand_mask[10] || core.motif_metal_ligand_mask[13],
         "HEM masks Cys"
@@ -2404,26 +2400,50 @@ fn req3_small_molecule_ligand_routing_motif1d_provenance_and_pocket_mask() {
 }
 
 #[test]
-fn req3_small_molecule_inhibitor_populates_pocket_mask_and_rescues_mg() {
+fn req3_small_molecule_inhibitor_populates_pocket_mask_without_coassisting_salt_mg() {
     let mut seq40 = parse_res(&"A".repeat(40));
     (seq40[5], seq40[6]) = (Residue::D, Residue::E);
     let mut atoms: Vec<BackboneResidueAtoms> = (0..40)
         .map(|i| place_atom_with_cb([(i as f32) * 18.0, 0.0, 0.0]))
         .collect();
     atoms[6].cb = [atoms[5].cb[0] + 4.0, 0.0, 0.0];
-    let mut p3d = build_synthetic_precomputed_3d(&seq40, atoms, None);
+    let mut p3d = build_synthetic_precomputed_3d(&seq40, atoms.clone(), None);
     p3d.resolved_3d.bound_cofactors = vec![
         CofactorCode::from_ascii_const(b"VDO"),
         CofactorCode::from_ascii_const(b"MG"),
     ];
     p3d.resolved_3d.cofactor_contact_positions = vec![5, 6];
     let res = validate_holo_chain_cofactors(&p3d, &seq40, false);
+    // Gap 2.4 (`INV-CORE-METAL-INHIBITOR-ISO-4`): small-molecule inhibitor `VDO` still populates
+    // `verified_cofactors` and `cofactor_pocket_mask`, but MUST NOT co-assist a 2-donor salt `MG`.
     assert!(
         res.verified_cofactors.iter().any(|c| c.as_str() == "VDO")
-            && res.verified_cofactors.iter().any(|c| c.as_str() == "MG")
+            && !res.verified_cofactors.iter().any(|c| c.as_str() == "MG"),
+        "SmallMoleculeLigandOrInhibitor VDO must not co-assist 2-donor MG: {:?}",
+        res.verified_cofactors
     );
     assert!(
         res.cofactor_pocket_mask.as_bool_slice()[5] && res.cofactor_pocket_mask.as_bool_slice()[6]
+    );
+    // Conversely, a genuine nucleotide cofactor (`ATP`) DOES co-assist `MG` in the same pocket.
+    let mut p3d_atp = build_synthetic_precomputed_3d(&seq40, atoms, None);
+    p3d_atp.resolved_3d.bound_cofactors = vec![
+        CofactorCode::from_ascii_const(b"ATP"),
+        CofactorCode::from_ascii_const(b"MG"),
+    ];
+    p3d_atp.resolved_3d.cofactor_contact_positions = vec![5, 6];
+    let res_atp = validate_holo_chain_cofactors(&p3d_atp, &seq40, false);
+    assert!(
+        res_atp
+            .verified_cofactors
+            .iter()
+            .any(|c| c.as_str() == "ATP")
+            && res_atp
+                .verified_cofactors
+                .iter()
+                .any(|c| c.as_str() == "MG"),
+        "Physiological ATP must still co-assist catalytic MG: {:?}",
+        res_atp.verified_cofactors
     );
 }
 
@@ -2502,10 +2522,9 @@ fn eb_pfam_cofactor_table_dedup_totality_and_active_ccd_parity() {
 }
 
 #[test]
-fn cmm3_stage1_gsh_redox_buffer_guard_and_occupancy_fail_safe() {
+fn cmm3_stage1_gsh_redox_buffer_guard_direct_template() {
     use crate::chain_eval::holo_propagate::{
-        AccessionHoloConsensusCache, GshExperimentalOccupancy as Occ, GshRedoxGuard,
-        SecretoryRedoxContext as Redox,
+        SecretoryRedoxContext as Redox, validate_direct_template_cofactors,
     };
 
     let mut seq = parse_res(&"A".repeat(40));
@@ -2522,62 +2541,14 @@ fn cmm3_stage1_gsh_redox_buffer_guard_and_occupancy_fail_safe() {
     p3d_ctx.resolved_3d.bound_cofactors = vec![CofactorCode::from_ascii_const(b"GSH")];
     p3d_ctx.resolved_3d.cofactor_contact_positions = vec![9, 10, 11];
 
-    for (redox_ctx, occupancy, expect_kept) in [
-        (Redox::OxidizingSecretory, Occ::SparseObserved, false),
-        (Redox::ReducingIntracellular, Occ::SparseObserved, true),
-        (
-            Redox::OxidizingSecretory,
-            Occ::UnverifiableOrRecurrent,
-            true,
-        ),
+    for (redox_ctx, expect_kept) in [
+        (Redox::OxidizingSecretory, false),
+        (Redox::ReducingIntracellular, true),
     ] {
-        let res = validate_holo_chain_cofactors_with_gsh_guard(
-            &p3d_ctx,
-            &seq,
-            false,
-            GshRedoxGuard {
-                redox_ctx,
-                occupancy,
-            },
-        );
+        let res = validate_direct_template_cofactors(&p3d_ctx, None, &seq, redox_ctx, false);
         assert_eq!(
             res.verified_cofactors.iter().any(|c| c.as_str() == "GSH"),
             expect_kept
-        );
-    }
-
-    // Occupancy classification & fail-safe join miss
-    let seq_str: String = seq.iter().map(|r| char::from(r.to_ascii_upper())).collect();
-    let tmp = tempfile::tempdir().expect("gsh occ tmp");
-    let p3d_path = tmp.path().join("gsh_occ.p3d");
-    let mut pw = StructureVaultWriter::new();
-    for (acc, sec) in [
-        ("1KCG_C", "Q9BZM4"),
-        ("2REC_A", "P88888"),
-        ("2REC_B", "P88888"),
-        ("3REC_A", "P88888"),
-        ("4REC_A", "P88888"),
-    ] {
-        let mut ch = make_experimental_pdb_chain(&seq_str, p3d_ctx.atoms0.clone(), Vec::new());
-        (ch.accession, ch.secondary_accession) = (acc.to_owned(), Some(sec.to_owned()));
-        ch.bound_cofactors = vec![CofactorCode::from_ascii_const(b"GSH")];
-        ch.cofactor_contact_positions = vec![9, 10, 11];
-        pw.add_chain(ch).expect("add");
-    }
-    pw.finish(&p3d_path).expect("finish");
-    let p3d = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("mmap"))
-        .expect("open");
-    let span = CanonicalDomainSpan { start: 0, len: 40 };
-    for (acc, exp) in [
-        ("Q9BZM4", Occ::SparseObserved),
-        ("P88888", Occ::UnverifiableOrRecurrent),
-        ("UNINDEXED_ACC", Occ::UnverifiableOrRecurrent),
-    ] {
-        p3d_ctx.resolved_3d.secondary_accession = Some(acc.to_owned());
-        assert_eq!(
-            AccessionHoloConsensusCache::new(Some(&p3d_ctx), None)
-                .classify_gsh_occupancy_for_span(&p3d, span),
-            exp
         );
     }
 }
@@ -3610,17 +3581,11 @@ fn wave2_pr4_req1_unified_resolver_sp_policy_dedup_and_multimer_rank0_short_circ
 
     let short = parse_res("MKVLLLLLLLLLLAAA");
     assert_eq!(
-        SeqHashProbePolicy::RawAndSpMature {
-            sp_cleavage_override: None
-        }
-        .resolve_sp_mature_cut(&short),
+        SeqHashProbePolicy::raw_and_sp_mature(None).resolve_sp_mature_cut(&short),
         None
     );
     assert_eq!(
-        SeqHashProbePolicy::RawAndSpMature {
-            sp_cleavage_override: Some(5)
-        }
-        .resolve_sp_mature_cut(&short),
+        SeqHashProbePolicy::raw_and_sp_mature(Some(5)).resolve_sp_mature_cut(&short),
         None
     );
 
@@ -3628,10 +3593,7 @@ fn wave2_pr4_req1_unified_resolver_sp_policy_dedup_and_multimer_rank0_short_circ
         "METDTLLLWVLLLWVPGSTGDIQMTQSPSSLSASVGDRVTITCRASQDVNTAVAWYQQKPGKAPKLLIYSASFLYSGVPSRFSGSRSG",
     );
     assert_eq!(
-        SeqHashProbePolicy::RawAndSpMature {
-            sp_cleavage_override: Some(20)
-        }
-        .resolve_sp_mature_cut(&sp_fab),
+        SeqHashProbePolicy::raw_and_sp_mature(Some(20)).resolve_sp_mature_cut(&sp_fab),
         Some(20)
     );
     assert_eq!(
@@ -3977,128 +3939,57 @@ fn mutate_n_positions(seq: &str, count: usize) -> String {
 }
 
 #[test]
-fn holo_consensus_monotonicity_span_coverage_and_chemical_group_pooling_unit() {
-    let grp = ConsensusCofactorKey::Group;
-    let [hem, hec, atp, ags, zn, mg, sf4, sti] = [
-        b"HEM".as_slice(),
-        b"HEC",
-        b"ATP",
-        b"AGS",
-        b"ZN",
-        b"MG",
-        b"SF4",
-        b"STI",
-    ]
-    .map(CofactorCode::from_ascii_const);
-    for (code, expected) in [
-        (hem, Some(grp(CanonicalCofactorGroup::Heme))),
-        (hec, Some(grp(CanonicalCofactorGroup::Heme))),
-        (atp, Some(grp(CanonicalCofactorGroup::AdenineNucleotide))),
-        (ags, Some(grp(CanonicalCofactorGroup::AdenineNucleotide))),
-        (zn, Some(grp(CanonicalCofactorGroup::Zinc))),
-        (mg, Some(grp(CanonicalCofactorGroup::Magnesium))),
-        (sf4, None),
-        (sti, None),
-    ] {
-        assert_eq!(ConsensusCofactorKey::from_code(code), expected);
-    }
-
-    let mut decisions = vec![
-        (grp(CanonicalCofactorGroup::Heme), false),
-        (grp(CanonicalCofactorGroup::AdenineNucleotide), true),
-        (grp(CanonicalCofactorGroup::Zinc), false),
-        (grp(CanonicalCofactorGroup::Magnesium), true),
-    ];
-    decisions.sort_unstable_by_key(|&(k, _)| k);
-    let active_100 = SpanHoloConsensus::KeyDecisions(decisions);
-    assert!(!active_100.admits_code(hem) && !active_100.admits_code(hec));
-    assert!(active_100.admits_code(atp) && active_100.admits_code(ags));
-    assert!(!active_100.admits_code(zn) && active_100.admits_code(mg));
-    assert!(active_100.admits_code(sf4) && active_100.admits_code(sti));
-    assert!(
-        SpanHoloConsensus::Inactive.admits_code(hem)
-            && SpanHoloConsensus::Inactive.admits_code(atp)
-            && SpanHoloConsensus::Inactive.admits_code(zn)
-    );
-
-    let sparse_9 = SpanHoloConsensus::KeyDecisions(vec![(grp(CanonicalCofactorGroup::Heme), true)]);
-    assert!(sparse_9.admits_code(hem));
-
-    let full = CanonicalDomainSpan { start: 0, len: 800 };
-    let catalytic = CanonicalDomainSpan {
-        start: 500,
-        len: 250,
-    };
-    let nterm_dom = CanonicalDomainSpan { start: 0, len: 200 };
-    let epitope = CanonicalDomainSpan {
-        start: 100,
-        len: 20,
-    };
-    let mature_albu = CanonicalDomainSpan {
-        start: 24,
-        len: 585,
-    };
-    let pre_albu = CanonicalDomainSpan { start: 0, len: 609 };
-    assert!(full.covers_queried_span(catalytic) && mature_albu.covers_queried_span(pre_albu));
-    assert!(
-        !nterm_dom.covers_queried_span(full)
-            && !epitope.covers_queried_span(full)
-            && !nterm_dom.covers_queried_span(catalytic)
-    );
-}
-
-#[test]
-fn holo_consensus_demotes_rare_additives_and_carrier_heme() {
+fn direct_template_holo_reader_reads_primary_template_without_cross_homolog_propagation() {
+    // Gap 2.4: direct-template prosthetic metal/cofactor reader strictly reads the resolved
+    // primary template without cross-homolog propagation or consensus-cache overrides.
     let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
     let sto = format!(
-        "# STOCKHOLM 1.0\n#=GF ID LyscFam\nP00698 {seq}\n//\n\
-         # STOCKHOLM 1.0\n#=GF ID AlbuFam\nP02768 {seq}\n//\n"
+        "# STOCKHOLM 1.0\n#=GF ID DirectHoloFam\nP00698 {seq}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID DirectApoFam\nP02768 {seq}\n//\n"
     );
-    let mut p3d = vec![holo_exp_entry(
-        "8AAZ_A",
-        Some("P00698"),
-        seq,
-        0,
-        1.10,
-        b"ATP",
-        &[5, 6, 7, 8],
-    )];
-    p3d.extend(
-        (1..12u32).map(|i| plain_exp_entry(&format!("1L{i:02}_A"), Some("P00698"), seq, 0, 1.80)),
-    );
-    for (acc, res) in [("1N5U_A", 1.20), ("1O9X_A", 1.30)] {
-        p3d.push(holo_exp_entry(
-            acc,
+    let p3d = vec![
+        // Primary template for P00698 has direct HEM cofactor at high resolution.
+        holo_exp_entry(
+            "1N5U_A",
+            Some("P00698"),
+            seq,
+            0,
+            1.20,
+            b"HEM",
+            &[16, 17, 18],
+        ),
+        plain_exp_entry("1L01_A", Some("P00698"), seq, 0, 1.80),
+        // Primary template for P02768 is AFDB (apo), while a sibling PDB has SF4 — direct-template
+        // mode must NOT propagate SF4 across entries onto an explicitly pinned apo AFDB model.
+        TestP3dEntry {
+            chain: TestP3dChainSpec::afdb("AF-P02768-F1", seq)
+                .secondary("P02768")
+                .quality(92)
+                .build(),
+            asm: None,
+        },
+        holo_exp_entry(
+            "2H01_A",
             Some("P02768"),
             seq,
             0,
-            res,
-            b"HEM",
+            2.40,
+            b"SF4",
             &[16, 17, 18],
-        ));
-    }
-    p3d.extend(
-        (1..20u32).map(|i| plain_exp_entry(&format!("2A{i:02}_A"), Some("P02768"), seq, 0, 2.00)),
-    );
+        ),
+    ];
     let h = build_service_with_entries(&sto, &[], p3d);
-    let rep_lysc = audit_fasta(&h.service, &format!(">P00698\n{seq}\n"));
-    assert!(!rep_lysc.cofactors.iter().any(|c| c.label == "ATP"));
-    assert_has_code_str(
-        &rep_lysc.all_diagnostics(),
-        "COFACTOR_CHECK_SKIPPED",
-        "lysc_demoted",
-    );
+    let rep_holo = audit_fasta(&h.service, &format!(">P00698\n{seq}\n"));
     assert!(
-        !audit_fasta(&h.service, &format!(">P02768\n{seq}\n"))
-            .cofactors
-            .iter()
-            .any(|c| c.label == "HEM")
+        rep_holo.cofactors.iter().any(|c| c.label == "HEM"),
+        "direct primary-template HEM must be preserved: {:?}",
+        rep_holo.cofactors
     );
+    let rep_afdb = audit_fasta(&h.service, &format!(">AF-P02768-F1\n{seq}\n"));
     assert!(
-        !audit_fasta(&h.service, &format!(">2A01_A\n{seq}\n"))
-            .cofactors
-            .iter()
-            .any(|c| c.label == "HEM")
+        !rep_afdb.cofactors.iter().any(|c| c.label == "SF4"),
+        "apo primary template must not cross-propagate SF4 from sibling entries: {:?}",
+        rep_afdb.cofactors
     );
 }
 
@@ -4279,9 +4170,12 @@ fn holo_consensus_asymmetric_span_scoping_and_soa_prefilter_anti_starvation() {
             .any(|c| c.label == "HEM")
     );
     let rep_s = audit_fasta(&h.service, &format!(">AF-P99100-F1\n{seq_starve}\n"));
+    // Gap 2.4: direct-template mode does not cross-propagate ligands from sibling PDBs onto an
+    // explicitly pinned apo AFDB primary template.
     assert!(
-        !rep_s.cofactors.iter().any(|c| c.label == "HEM")
-            && rep_s.cofactors.iter().any(|c| c.label == "SF4")
+        !rep_s.cofactors.iter().any(|c| c.label == "HEM"),
+        "apo AFDB primary must not inherit sibling HEM: {:?}",
+        rep_s.cofactors
     );
 }
 
@@ -4609,90 +4503,6 @@ fn unannotated_legacy_pdb_per_chain_eids_collapse_to_single_entry_below_ten() {
         rep.cofactors.iter().any(|c| c.label == "HEM"),
         "9 entries keep HEM: {:?}",
         rep.cofactors
-    );
-}
-
-#[test]
-fn pv3dcof2_monoatomic_metal_consensus_valence_and_coassisted_overlap_guard() {
-    use crate::chain_eval::holo_propagate::AccessionHoloConsensusCache;
-    use pvault_core::types::LIGAND_FLAG_COORD_VALENCE_VERIFIED;
-
-    let seq = "MKTAYCHCHAHCHSFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEV";
-    let tmp = tempfile::tempdir().expect("tmp");
-    let path = tmp.path().join("metal_cons.p3d");
-    let mut pw = StructureVaultWriter::new();
-    let mk = |acc: &str, sec: &str| build_compact_zn_entry(acc, Some(sec), seq, 1.80).chain;
-
-    pw.add_chain_with_ligand_contacts(
-        mk("1ZV0_A", "P9M001"),
-        vec![mk_lig_contact(
-            b"ZN",
-            (4, 2, 2),
-            22,
-            LIGAND_FLAG_COORD_VALENCE_VERIFIED,
-            vec![5, 7, 9, 11],
-        )],
-    )
-    .expect("valid zn");
-    for i in 1..=5u32 {
-        pw.add_chain_with_ligand_contacts(
-            mk(&format!("1ZS{i}_A"), "P9M001"),
-            vec![mk_lig_contact(b"ZN", (2, 0, 1), 25, 0, vec![5, 7, 9, 11])],
-        )
-        .expect("salt zn");
-    }
-    for i in 0..6u32 {
-        pw.add_chain(plain_exp_entry(&format!("1ZA{i}_A"), Some("P9M001"), seq, 0, 1.9).chain)
-            .expect("apo");
-    }
-    pw.add_chain_with_ligand_contacts(
-        mk("2MG0_A", "P9M002"),
-        vec![
-            mk_lig_contact(b"ATP", (8, 0, 2), 27, 0, vec![5, 7, 9]),
-            mk_lig_contact(b"MG", (1, 0, 1), 21, 0, vec![5, 7]),
-        ],
-    )
-    .expect("co-mg");
-    for i in 1..=9u32 {
-        pw.add_chain_with_ligand_contacts(
-            mk(&format!("2MD{i}_A"), "P9M002"),
-            vec![
-                mk_lig_contact(b"ATP", (8, 0, 2), 27, 0, vec![40, 41, 42]),
-                mk_lig_contact(b"MG", (1, 0, 1), 21, 0, vec![5, 7]),
-            ],
-        )
-        .expect("disjoint mg");
-    }
-    pw.finish(&path).expect("finish");
-    let p3d =
-        StructureVaultReader::open(LocalP3dMmapStorage::open(&path).expect("mmap")).expect("open");
-
-    let span = CanonicalDomainSpan {
-        start: 0,
-        len: u16::try_from(seq.len()).expect("len"),
-    };
-    let (zn, mg) = (
-        CofactorCode::from_ascii_const(b"ZN"),
-        CofactorCode::from_ascii_const(b"MG"),
-    );
-    let res = parse_res(seq);
-    let mut dummy =
-        build_synthetic_precomputed_3d(&res, synthesize_compact_globular_backbone(&res), None);
-
-    dummy.resolved_3d.secondary_accession = Some("P9M001".to_owned());
-    let mut c1 = AccessionHoloConsensusCache::new(Some(&dummy), None);
-    assert_eq!(c1.count_group_occupancy_for_span(&p3d, span, zn), (1, 12));
-    assert!(
-        !c1.build_span_consensus_for_codes(&p3d, span, &[zn])
-            .admits_code(zn)
-    );
-
-    dummy.resolved_3d.secondary_accession = Some("P9M002".to_owned());
-    let mut c2 = AccessionHoloConsensusCache::new(Some(&dummy), None);
-    assert_eq!(c2.count_group_occupancy_for_span(&p3d, span, mg), (1, 10));
-    assert!(
-        c2.build_span_consensus_for_codes(&p3d, span, &[mg])
-            .admits_code(mg)
     );
 }
 

@@ -256,7 +256,10 @@ fn pass1_p0_1_blocked_protease_search_cargo_strips_tag_and_marks_p1_prime_scar()
     let tagged = format!("MGSSHHHHHHENLYFQP{CANONICAL_T4L}");
     let res = parse_res(&tagged);
     let bounds = scan_terminal_engineering_cassettes(&res, None).search_cargo_bounds(&res);
-    assert!(bounds.blocked_n_p1_prime_scar);
+    assert_eq!(
+        bounds.n_p1_prime_scar,
+        pvault_core::biophysics::NProteaseP1PrimeScar::BlockedPro
+    );
     assert_eq!((bounds.start, bounds.end), (16, res.len()));
     assert_eq!(
         (res[bounds.start], res[bounds.start + 1]),
@@ -264,10 +267,11 @@ fn pass1_p0_1_blocked_protease_search_cargo_strips_tag_and_marks_p1_prime_scar()
     );
 
     let native_pm = parse_res(&format!("P{CANONICAL_T4L}"));
-    assert!(
-        !scan_terminal_engineering_cassettes(&native_pm, None)
+    assert_eq!(
+        scan_terminal_engineering_cassettes(&native_pm, None)
             .search_cargo_bounds(&native_pm)
-            .blocked_n_p1_prime_scar
+            .n_p1_prime_scar,
+        pvault_core::biophysics::NProteaseP1PrimeScar::None
     );
 
     let svc = TestVaultBuilder::new()

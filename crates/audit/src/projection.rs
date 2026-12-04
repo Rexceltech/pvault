@@ -464,6 +464,13 @@ impl<F> AtomConstructProjection<F> {
         if q_idx >= c_len || a_idx >= t_len || seg_q_bounds.1 <= seg_q_bounds.0 {
             return false;
         }
+        // Fail closed when the template carries a substitution at the query Cys site itself
+        // (e.g., `1HNL_A` `A95` aligned to WT `P61626` `C95`), marking `a_idx` untrusted so
+        // `hse::cys_metal` abstains on its disulfide partner and `diagnostics_view` abstains from
+        // an exhaustive `Proven3d` disulfide-count ceiling (`INV-CORE-TEMPLATE-MUT-COMP-3`).
+        if template_residues.get(a_idx) != construct_residues.get(q_idx) {
+            return false;
+        }
         let eff_lo = seg_q_bounds.0.max(modeled_q_bounds.0);
         let eff_hi = seg_q_bounds
             .1

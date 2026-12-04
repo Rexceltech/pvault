@@ -5,10 +5,11 @@
 //! modular and well under the 900-line ceiling.
 
 use super::cys_metal::{IndexedCys, effective_cys_metal_sep, evaluate_disulfide_pair_candidate};
-use super::dto::CysRedoxState;
-use super::saturating_1based_u16;
+use super::dto::{CysRedoxState, DISULFIDE_CA_CUTOFF_A, DISULFIDE_CB_NERF_MAX_A};
+use super::{is_mask_set, saturating_1based_u16};
 use crate::nerf::{BackboneResidueAtoms, cross, dist_sq, dot, sub};
 use crate::sidechain::HisDonorAtoms;
+use crate::state3di::resolve_residue_cb;
 use pvault_core::types::PolymerGapRun;
 
 /// Canonical mononuclear $\text{Zn}^{2+}$/$\text{Fe}$–$S_\gamma$ distance bounds
@@ -767,4 +768,40 @@ pub(super) fn detect_metal_cliques_3(
         }
     }
     commit_disjoint_metal_cliques(cliques3, state);
+}
+
+/// Returns `true` iff unassigned `Cys` `entry` sits within candidate disulfide backbone geometry
+/// of a `disulfide_register_untrusted_mask` `Cys` (such as a template-mutated `A95C` site in
+/// `1HNL_A`), requiring Step 4 to abstain cleanly rather than falsely flagging its WT disulfide
+/// partner as an `ExposedFreeThiol` / `BuriedFreeThiol` (`INV-CORE-TEMPLATE-MUT-COMP-3`).
+pub(super) fn has_adjacent_untrusted_disulfide_partner(
+    atoms: &[BackboneResidueAtoms],
+    canon_gaps: &[PolymerGapRun],
+    entry: IndexedCys,
+    cys_entries: &[IndexedCys],
+    untrusted_mask: Option<&[bool]>,
+) -> bool {
+    let Some(mask) = untrusted_mask else {
+        return false;
+    };
+    let i = entry.atom_idx;
+    let cb_i = resolve_residue_cb(&atoms[i]);
+    let ca_max_sq = DISULFIDE_CA_CUTOFF_A * DISULFIDE_CA_CUTOFF_A;
+    let cb_max_sq = DISULFIDE_CB_NERF_MAX_A * DISULFIDE_CB_NERF_MAX_A;
+    for &other in cys_entries {
+        let j = other.atom_idx;
+        if j == i || !is_mask_set(Some(mask), j) {
+            continue;
+        }
+        let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+        if effective_cys_metal_sep(atoms, canon_gaps, lo, hi) < 2 {
+            continue;
+        }
+        let ca_sq = dist_sq(atoms[i].ca, atoms[j].ca);
+        let cb_sq = dist_sq(cb_i, resolve_residue_cb(&atoms[j]));
+        if ca_sq.is_finite() && cb_sq.is_finite() && ca_sq <= ca_max_sq && cb_sq <= cb_max_sq {
+            return true;
+        }
+    }
+    false
 }

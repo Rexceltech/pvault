@@ -1083,7 +1083,10 @@ fn tier1_cofactor_blind_atom_mask_respects_mixed_cofactor_shell_gate_and_experim
         &[0, 1, 2, 3, 8, 9],
         StructureSource::WwPdb,
     );
-    let mask_mixed = compute_cofactor_blind_atom_mask(&p3d_mixed);
+    let mask_mixed = compute_cofactor_blind_atom_mask(
+        &p3d_mixed,
+        None::<&StructureVaultReader<LocalP3dMmapStorage>>,
+    );
     assert!(
         mask_mixed[0] && mask_mixed[1] && mask_mixed[2] && mask_mixed[3],
         "Compact ZN shell atoms 0..4 must be marked cofactor-blind: {mask_mixed:?}"
@@ -1119,7 +1122,10 @@ fn tier1_cofactor_blind_atom_mask_respects_mixed_cofactor_shell_gate_and_experim
         &[1],
         StructureSource::WwPdb,
     );
-    let mask_hem = compute_cofactor_blind_atom_mask(&p3d_hem);
+    let mask_hem = compute_cofactor_blind_atom_mask(
+        &p3d_hem,
+        None::<&StructureVaultReader<LocalP3dMmapStorage>>,
+    );
     assert!(
         mask_hem[1],
         "HEM axial Cys1 must remain marked cofactor-blind: {mask_hem:?}"
@@ -1179,4 +1185,167 @@ fn cached_buried_core_atom_mask_exact_bijection_across_quality_modalities() {
             "buried_core_atom_mask mismatch for modality {label}"
         );
     }
+}
+
+#[test]
+fn bug1_1_mutant_backbone_guard_zeroes_mismatched_site_without_poisoning_calibration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models = load_tiny_models(dir.path());
+    // WT reference has `C` at 0-based index 10; mutant template carries `A` at index 10 (mirroring
+    // lysozyme `1HNL_A` `A95` vs WT `C95`).
+    let wt_ref = parse_seq("ACDEFGHIKLCNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
+    let mut mut_tpl = wt_ref.clone();
+    mut_tpl[10] = Residue::A;
+    let atoms = make_helix_atoms(&mut_tpl);
+    let p3d = make_p3d_from_atoms(
+        &mut_tpl,
+        atoms,
+        Vec::new(),
+        StructureSource::WwPdb,
+        vec![40u8; mut_tpl.len()],
+    );
+    let mut cache = ChainMpnnCache::default();
+    let cond = prepare_conditioned_ref_context(
+        &p3d,
+        &wt_ref,
+        None,
+        Some(&models),
+        ConditionedMpnnMode::Required,
+        &mut cache,
+    )
+    .expect("conditioned ref context");
+    assert_eq!(cond.mutant_backbone_atom_mask.len(), mut_tpl.len());
+    assert!(
+        cond.mutant_backbone_atom_mask[10],
+        "mutant backbone site 10 (template A vs ref C) must be flagged untrusted"
+    );
+    assert!(
+        cond.mutant_backbone_atom_mask
+            .iter()
+            .enumerate()
+            .all(|(i, &m)| m == (i == 10)),
+        "only mismatched site 10 should be masked"
+    );
+
+    // Scoring guard zeroes mismatched atom row 10 while leaving raw calibration log-odds unzeroed.
+    let (guarded_mask, guarded_ddg) = apply_mutant_backbone_guard_for_scoring(
+        vec![false; mut_tpl.len()],
+        &cond.mutant_backbone_atom_mask,
+        cond.ddg_out.as_ref().expect("ddg_out"),
+    );
+    assert!(guarded_mask[10] && !guarded_mask[5]);
+    assert!(
+        guarded_ddg.ddg_log_odds[10].iter().all(|&v| v == 0.0),
+        "mutant-backbone site 10 scoring row must be zeroed to prevent false stabilizing C->S"
+    );
+    assert!(
+        guarded_ddg.ddg_log_odds[5].iter().any(|&v| v != 0.0),
+        "WT-matched site 5 must preserve non-zero MPNN log-odds"
+    );
+    // Scoring `C11S` on guarded output returns strictly `0.0` finite delta-E.
+    let s_idx = usize::from(Residue::S as u8);
+    assert_eq!(guarded_ddg.ddg_log_odds[10][s_idx], 0.0);
+    // Raw unzeroed `cond.ddg_out` retains full finite distribution for scale calibration.
+    assert!(
+        cond.ddg_out
+            .as_ref()
+            .expect("ddg_out")
+            .ddg_log_odds
+            .iter()
+            .all(|row| row.iter().all(|v| v.is_finite()))
+    );
+}
+
+#[test]
+fn gap2_4_cofactor_blind_atom_mask_isolates_pv3dcof2_zn_from_b22_and_keys_cache_by_chain_id() {
+    use pvault_core::types::{CofactorCode, RawLigandChemistryDesc};
+    use pvault_storage::p3d::P3dLigandContactInput;
+    use pvault_test_utils::{TestBackboneGeometry, TestP3dChainSpec, write_p3d_vault_with_ligands};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seq_str = "HHDAACHHHAA";
+    let seq = parse_seq(seq_str);
+    let mut atoms = make_helix_atoms(&seq);
+    // Cluster 0..=2 (His0/His1/Asp2) tightly together, separated from catalytic Zn triad 6..=8.
+    atoms[0] = translate_atom(atoms[0], [0.0, 0.0, 0.0]);
+    atoms[1] = translate_atom(atoms[0], [3.5, 0.0, 0.0]);
+    atoms[2] = translate_atom(atoms[0], [1.7, 2.8, 0.0]);
+    atoms[6] = translate_atom(atoms[0], [30.0, 0.0, 0.0]);
+    atoms[7] = translate_atom(atoms[0], [33.5, 0.0, 0.0]);
+    atoms[8] = translate_atom(atoms[0], [31.7, 2.8, 0.0]);
+
+    let zn = CofactorCode::from_ascii_const(b"ZN");
+    let b22 = CofactorCode::from_ascii_const(b"B22");
+    let chain_2fou = TestP3dChainSpec::new("2FOU_A", seq_str)
+        .resolution(1.10)
+        .geometry(TestBackboneGeometry::CustomAtoms(atoms.clone()))
+        .cofactors(vec![b22, zn], vec![0, 1, 2, 6, 7, 8])
+        .try_build()
+        .expect("2FOU_A spec");
+    let ligs_2fou = vec![
+        P3dLigandContactInput {
+            code: b22,
+            chemistry: RawLigandChemistryDesc::default(),
+            contact_positions: vec![0, 1, 2],
+        },
+        P3dLigandContactInput {
+            code: zn,
+            chemistry: RawLigandChemistryDesc::default(),
+            contact_positions: vec![6, 7, 8],
+        },
+    ];
+    let chain_2alt = TestP3dChainSpec::new("2ALT_A", seq_str)
+        .resolution(1.10)
+        .geometry(TestBackboneGeometry::CustomAtoms(atoms.clone()))
+        .cofactors(vec![zn], vec![0, 1, 2])
+        .try_build()
+        .expect("2ALT_A spec");
+    let ligs_2alt = vec![P3dLigandContactInput {
+        code: zn,
+        chemistry: RawLigandChemistryDesc::default(),
+        contact_positions: vec![0, 1, 2],
+    }];
+    let reader = write_p3d_vault_with_ligands(
+        dir.path(),
+        "gap2_4_test",
+        vec![(chain_2fou, ligs_2fou), (chain_2alt, ligs_2alt)],
+    )
+    .expect("write p3d");
+
+    let seq_len_u16 = u16::try_from(seq.len()).expect("len");
+    let cid_2fou = reader.resolve_matching_chain_ids_for_accession("2FOU_A", seq_len_u16)[0];
+    let cid_2alt = reader.resolve_matching_chain_ids_for_accession("2ALT_A", seq_len_u16)[0];
+    let mk_p3d = |cid: P3dChainId, cofs: Vec<CofactorCode>, flat: Vec<u16>| {
+        let mut p3d = make_p3d_from_atoms(
+            &seq,
+            atoms.clone(),
+            Vec::new(),
+            StructureSource::WwPdb,
+            vec![30u8; seq.len()],
+        );
+        p3d.resolved_3d.source = EnsembleResolutionSource::LinkedStructureVault { chain_id: cid };
+        p3d.resolved_3d.bound_cofactors = cofs;
+        p3d.resolved_3d.cofactor_contact_positions = flat;
+        p3d
+    };
+    let p3d_2fou = mk_p3d(cid_2fou, vec![b22, zn], vec![0, 1, 2, 6, 7, 8]);
+    let p3d_2alt = mk_p3d(cid_2alt, vec![zn], vec![0, 1, 2]);
+
+    // Verify both PV3DCOF2 metal-only isolation AND cache differentiation across identical backbones.
+    let mut cache =
+        ChainMpnnCache::with_p3d_and_policy(Some(reader), None, AssemblyPartnerFilter::default());
+    let mask_2fou = cache.cofactor_blind_atom_mask(&p3d_2fou);
+    let mask_2alt = cache.cofactor_blind_atom_mask(&p3d_2alt);
+    assert!(
+        mask_2fou[6] && mask_2fou[7] && mask_2fou[8],
+        "2FOU_A catalytic ZN triad (6..=8) must be cofactor-blind: {mask_2fou:?}"
+    );
+    assert!(
+        !mask_2fou[0] && !mask_2fou[1] && !mask_2fou[2],
+        "2FOU_A B22-contacting N-term His0/His1 must NOT be tagged metal/cofactor-blind: {mask_2fou:?}"
+    );
+    assert!(
+        mask_2alt[0] && mask_2alt[1] && mask_2alt[2] && !mask_2alt[6],
+        "2ALT_A must bypass 2FOU_A cache entry by chain_id tag: {mask_2alt:?}"
+    );
 }

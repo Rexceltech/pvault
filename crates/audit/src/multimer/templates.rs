@@ -297,9 +297,7 @@ fn collect_class_experimental_pdb_map<S: VaultStorage>(
         for_each_seq_hash_p3d_candidate(
             p3d,
             &chains[c_idx].residues,
-            SeqHashProbePolicy::RawAndSpMature {
-                sp_cleavage_override: None,
-            },
+            SeqHashProbePolicy::raw_and_sp_mature(None),
             |cid| {
                 if let Some(sid) = SeqId::new(cid.get())
                     && let Ok(acc) = p3d.metadata().get_accession(sid)

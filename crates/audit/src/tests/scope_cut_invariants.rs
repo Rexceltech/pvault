@@ -162,7 +162,7 @@ fn make_projected_domain(
         vetted_cofactor_contacts:
             crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::default(),
         verified_cofactor_spans: Vec::new(),
-        propagated_metal_cys_construct_indices: Vec::new(),
+        direct_fes_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
         fold_authority: pvault_3d::hse::GlobularFoldAuthority::GlobularCompact,

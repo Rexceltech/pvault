@@ -1077,6 +1077,37 @@ pub struct ProteaseCutHit {
     pub motif_recognition_end: usize,
 }
 
+/// Closed 1-byte classifier of a 1-aa N-terminal protease `P1'` scar immediately following a
+/// stripped N-terminal engineering cassette (`INV-CORE-UNIFIED-PIPELINE-7`, `P0-1`).
+///
+/// Enables exact-member lookup, `SeqHash64` 3D template probing, and shallow-cluster stabilization
+/// to probe `&residues[1..]` cleanly while keeping physical `mature_span` (and MW/pI/charge/N-degron)
+/// anchored at the true post-cleavage residue.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NProteaseP1PrimeScar {
+    /// No 1-aa N-terminal protease `P1'` scar remains at `residues[start]`.
+    #[default]
+    None = 1,
+    /// Stripped blocked N-terminal protease motif whose blocking `P1' == Pro` residue sits at `residues[start]`.
+    BlockedPro = 2,
+    /// Stripped cleavable N-terminal protease motif whose non-consumed `P1'` residue (e.g. TEV `ENLYFQ↓R`)
+    /// sits at `residues[start]` (`n_synthetic_end == scissile_cut == motif_recognition_end`).
+    CleavableNonGs = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<NProteaseP1PrimeScar>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<NProteaseP1PrimeScar>>() == 1);
+
+impl NProteaseP1PrimeScar {
+    /// Returns `true` iff a 1-aa `P1'` scar (blocked or cleavable non-`G/S`) sits at `start`.
+    #[inline]
+    #[must_use]
+    pub const fn is_present(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// Zero-based homology/3D search cargo slice bounds stripped of both cleavable and sterically
 /// blocked (`P1' == Pro`) terminal affinity/protease cassettes (`P0-1`), leaving the expressed
 /// construct's physical `mature_span` and `BLOCKED_PROTEASE_CLEAVAGE_SITE` untouched.
@@ -1086,10 +1117,8 @@ pub struct SearchCargoBounds {
     pub start: usize,
     /// `0`-based exclusive end index of the search cargo inside full `residues`.
     pub end: usize,
-    /// `true` iff `start` immediately follows a stripped blocked N-terminal protease motif whose
-    /// blocking `P1' == Pro` residue sits at `residues[start]`, allowing exact-member lookup to
-    /// safely probe skipping that 1-aa `P` scar before initiator `M` without altering native `PM...`.
-    pub blocked_n_p1_prime_scar: bool,
+    /// Classification of any 1-aa N-terminal protease `P1'` scar at `residues[start]`.
+    pub n_p1_prime_scar: NProteaseP1PrimeScar,
 }
 
 /// Deterministic N- and C-terminal engineering cassette scan result.
@@ -1122,17 +1151,32 @@ impl TerminalCassetteScan {
     #[must_use]
     pub fn search_cargo_bounds(&self, residues: &[Residue]) -> SearchCargoBounds {
         let seq_len = residues.len();
-        let (n_start, blocked_n_p1_prime_scar) =
-            if let Some((_, motif_span, _)) = self.n_protease.blocked() {
-                let blk_end = usize::from(motif_span.end_1based()).min(seq_len);
-                if blk_end > self.n_synthetic_end {
-                    (blk_end, true)
-                } else {
-                    (self.n_synthetic_end.min(seq_len), false)
-                }
+        let (n_start, n_p1_prime_scar) = if let Some((_, motif_span, _)) = self.n_protease.blocked()
+        {
+            let blk_end = usize::from(motif_span.end_1based()).min(seq_len);
+            if blk_end > self.n_synthetic_end {
+                (blk_end, NProteaseP1PrimeScar::BlockedPro)
             } else {
-                (self.n_synthetic_end.min(seq_len), false)
-            };
+                (
+                    self.n_synthetic_end.min(seq_len),
+                    NProteaseP1PrimeScar::None,
+                )
+            }
+        } else if let Some(cleavable) = self.n_protease.cleavable()
+            && self.n_synthetic_end == cleavable.scissile_cut
+            && cleavable.motif_recognition_end == cleavable.scissile_cut
+            && self.n_synthetic_end < seq_len
+        {
+            (
+                self.n_synthetic_end.min(seq_len),
+                NProteaseP1PrimeScar::CleavableNonGs,
+            )
+        } else {
+            (
+                self.n_synthetic_end.min(seq_len),
+                NProteaseP1PrimeScar::None,
+            )
+        };
         let c_end = if let Some((_, motif_span, _)) = self.c_protease.blocked() {
             let blk_start = usize::from(motif_span.start_1based())
                 .saturating_sub(1)
@@ -1147,13 +1191,13 @@ impl TerminalCassetteScan {
             SearchCargoBounds {
                 start: 0,
                 end: seq_len,
-                blocked_n_p1_prime_scar: false,
+                n_p1_prime_scar: NProteaseP1PrimeScar::None,
             }
         } else {
             SearchCargoBounds {
                 start: n_start,
                 end: c_end,
-                blocked_n_p1_prime_scar,
+                n_p1_prime_scar,
             }
         }
     }
@@ -2694,7 +2738,30 @@ mod tests {
         assert_eq!(p1p, Residue::P);
         let bounds = n_scan.search_cargo_bounds(&n_blk);
         assert_eq!(bounds.start, 19);
-        assert!(bounds.blocked_n_p1_prime_scar);
+        assert_eq!(bounds.n_p1_prime_scar, NProteaseP1PrimeScar::BlockedPro);
+
+        // Cleavable non-G/S TEV P1' scar (ENLYFQ|R) sets CleavableNonGs while TEV ENLYFQ|G sets None.
+        let n_tev_r_str = format!("MGSSHHHHHHSSGENLYFQR{cargo}");
+        let n_tev_r: Vec<Residue> = n_tev_r_str
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let tev_r_bounds =
+            scan_terminal_engineering_cassettes(&n_tev_r, None).search_cargo_bounds(&n_tev_r);
+        assert_eq!(tev_r_bounds.start, 19);
+        assert_eq!(
+            tev_r_bounds.n_p1_prime_scar,
+            NProteaseP1PrimeScar::CleavableNonGs
+        );
+        let n_tev_g_str = format!("MGSSHHHHHHSSGENLYFQG{cargo}");
+        let n_tev_g: Vec<Residue> = n_tev_g_str
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let tev_g_bounds =
+            scan_terminal_engineering_cassettes(&n_tev_g, None).search_cargo_bounds(&n_tev_g);
+        assert_eq!(tev_g_bounds.start, 20);
+        assert_eq!(tev_g_bounds.n_p1_prime_scar, NProteaseP1PrimeScar::None);
 
         // C-terminal blocked HRV-3C (LEVLFQ|P followed by His6)
         let c_blk_str = format!("{cargo}GGSLEVLFQPHHHHHH");

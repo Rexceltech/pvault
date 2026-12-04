@@ -33,28 +33,56 @@ use std::collections::{HashMap, HashSet};
 /// before issuing a secondary mature `BySeqHash` `.p3d` probe.
 pub const MIN_SP_MATURE_PROBE_LEN: usize = 16;
 
+/// Closed 1-byte policy controlling whether exact `BySeqHash` `.p3d` lookup also probes
+/// `&residues[1..]` to bypass a 1-aa N-terminal protease `P1'` scar (e.g. `ENLYFQ↓R` or blocked `P`)
+/// without altering physical construct coordinates (`INV-CORE-UNIFIED-PIPELINE-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum NeoNTermTrimProbe {
+    #[default]
+    None = 1,
+    TrimLeading1Aa = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<NeoNTermTrimProbe>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<NeoNTermTrimProbe>>() == 1);
+
 /// Policy governing exact `BySeqHash` `.p3d` candidate probing (`INV-TEMPLATE-UNIFIED-RESOLVER-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SeqHashProbePolicy {
     /// Probe only the full input slice `residues`.
     RawOnly,
-    /// Probe the full input slice `residues` AND, when an N-terminal signal peptide cleavage
-    /// position `cut` leaves `>= MIN_SP_MATURE_PROBE_LEN` mature residues, also probe
-    /// `&residues[cut..]` (skipping the second `.p3d` lookup if both hashes collide).
+    /// Probe the full input slice `residues`, optional `&residues[1..]` under `leading_trim`,
+    /// AND when an N-terminal signal peptide cleavage position `cut` leaves
+    /// `>= MIN_SP_MATURE_PROBE_LEN` mature residues, also probe `&residues[cut..]` and 1-aa
+    /// neo-N-term trimmed `&residues[cut + 1..]` (e.g. `D21` scar in `IgK-TEM-1`).
     RawAndSpMature {
         /// Optional pre-resolved 0-based post-SP start index (e.g., cassette-aware SP cleavage
         /// from `spine/templates.rs`); falls back to `signal_peptide_cleavage_pos` when `None`.
         sp_cleavage_override: Option<usize>,
+        /// Optional 1-aa N-terminal protease `P1'` scar probe (`&residues[1..]`).
+        leading_trim: NeoNTermTrimProbe,
     },
 }
 
 impl SeqHashProbePolicy {
+    /// Convenience constructor for `RawAndSpMature` with no leading 1-aa protease scar trim.
+    #[inline]
+    #[must_use]
+    pub const fn raw_and_sp_mature(sp_cleavage_override: Option<usize>) -> Self {
+        Self::RawAndSpMature {
+            sp_cleavage_override,
+            leading_trim: NeoNTermTrimProbe::None,
+        }
+    }
+
     /// Resolves the validated 0-based post-signal-peptide cut index (`cut > 0` with
     /// `cut + MIN_SP_MATURE_PROBE_LEN <= residues.len()`) when mature probing is enabled.
     #[must_use]
     pub fn resolve_sp_mature_cut(self, residues: &[Residue]) -> Option<usize> {
         let Self::RawAndSpMature {
             sp_cleavage_override,
+            ..
         } = self
         else {
             return None;
@@ -70,7 +98,7 @@ impl SeqHashProbePolicy {
 }
 
 /// Visits every `.p3d` chain matching `residues` under `policy` via $O(1)$ `BySeqHash` lookups
-/// (`INV-TEMPLATE-UNIFIED-RESOLVER-1`), deduplicating identical raw/mature hashes automatically.
+/// (`INV-TEMPLATE-UNIFIED-RESOLVER-1`), deduplicating identical raw/scar/mature hashes automatically.
 pub fn for_each_seq_hash_p3d_candidate(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     residues: &[Residue],
@@ -80,16 +108,40 @@ pub fn for_each_seq_hash_p3d_candidate(
     if residues.is_empty() {
         return;
     }
-    let raw_hash = SeqHash64::compute(residues);
-    for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(raw_hash)) {
-        f(cid);
+    let mut seen_hashes = [None::<SeqHash64>; 4];
+    let mut seen_len = 0usize;
+    let mut probe_slice = |slice: &[Residue]| {
+        if slice.is_empty() {
+            return;
+        }
+        let h = SeqHash64::compute(slice);
+        if seen_hashes[..seen_len].contains(&Some(h)) {
+            return;
+        }
+        if seen_len < seen_hashes.len() {
+            seen_hashes[seen_len] = Some(h);
+            seen_len += 1;
+        }
+        for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(h)) {
+            f(cid);
+        }
+    };
+    probe_slice(residues);
+    if matches!(
+        policy,
+        SeqHashProbePolicy::RawAndSpMature {
+            leading_trim: NeoNTermTrimProbe::TrimLeading1Aa,
+            ..
+        }
+    ) && residues.len() > MIN_SP_MATURE_PROBE_LEN
+    {
+        probe_slice(&residues[1..]);
     }
     if let Some(cut) = policy.resolve_sp_mature_cut(residues) {
-        let mature_hash = SeqHash64::compute(&residues[cut..]);
-        if mature_hash != raw_hash {
-            for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(mature_hash)) {
-                f(cid);
-            }
+        probe_slice(&residues[cut..]);
+        let trimmed_cut = cut.saturating_add(1);
+        if trimmed_cut.saturating_add(MIN_SP_MATURE_PROBE_LEN) <= residues.len() {
+            probe_slice(&residues[trimmed_cut..]);
         }
     }
 }

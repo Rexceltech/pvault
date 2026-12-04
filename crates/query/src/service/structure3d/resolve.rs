@@ -322,7 +322,9 @@ where
         has_any_bio = true;
         if c.is_catalytic_alkaline_earth_cation() {
             has_catalytic_cation = true;
-        } else if !c.is_structural_transition_metal() {
+        } else if cls != CofactorClass::ReversibleCatalyticSubstrate
+            && !c.is_structural_transition_metal()
+        {
             has_non_monoatomic_bio = true;
         }
     }
@@ -514,15 +516,15 @@ pub fn chain_has_cross_species_assembly1_partner(
     )
 }
 
-/// Canonical 6-tier structural authority equivalence class strictly preceding
+/// Canonical 7-tier structural authority equivalence class strictly preceding
 /// `assembly_partner_species_class` inside [`TemplateRankKey`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
-/// `INV-PR1-TEMPLATE-AUTHORITY-1`).
+/// `INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-CORE-WT-RANK-1`).
 ///
 /// Shared as the single source of truth across Phase-A [`TemplateRankKey`], Phase-B
 /// `MonomerNoveltyHitRankKey`, Stage-5 `MonomerNoveltyRank`, and Phase-C
-/// `reconcile_solved_primary_template`, guaranteeing that standalone-vs-fusion (`P0-3a`),
-/// bidirectional completeness (`P1-4`), resolution accuracy, and physiological organic holo
-/// precedence are preserved identically ahead of cross-species partner deprioritization.
+/// `reconcile_solved_primary_template`, placing exact 1D sequence identity (`neg_pct_id_1d`)
+/// strictly ahead of `not_physiological_organic_holo` and `assembly_partner_species_class` so
+/// `100%`-WT crystals always outrank `< 100%` point mutants regardless of bound holo ligands.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PreSpeciesAuthorityTier {
     pub identity_tier: TemplateIdentityTier,
@@ -530,24 +532,17 @@ pub struct PreSpeciesAuthorityTier {
     pub target_completeness_tier: TargetCompletenessTier,
     pub bidirectional_complete_tier: BidirectionalCompleteTier,
     pub accuracy_tier: StructuralAccuracyTier,
+    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
     pub not_physiological_organic_holo: bool,
 }
 
 /// Canonical monomer template authority tuple shared identically across Phase A
 /// ([`TemplateRankKey`]), Phase B (`MonomerNoveltyHitRankKey`), Stage 5 (`MonomerNoveltyRank`),
 /// and Phase C (`monomer_cross_species_blocks_shared_promotion`).
-///
-/// Places exact 1D sequence identity (`neg_pct_id_1d`) immediately after
-/// `(PreSpeciesAuthorityTier, AssemblyPartnerSpeciesClass)` and strictly ahead of sub-tier
-/// resolution (`resolution_hundredths_key`) and bare metal/bio-holo ties (`not_any_bio_holo`),
-/// ensuring `100%`-WT crystals strictly beat `95..99%` point mutants while preserving genuine
-/// physiological organic holo crystals (`not_physiological_organic_holo == false`) and
-/// `INV-3D-MONOMER-EXOGENOUS-GUARD-1` clean-monomer precedence.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MonomerAuthorityTier {
     pub pre_species: PreSpeciesAuthorityTier,
     pub partner_species_class: AssemblyPartnerSpeciesClass,
-    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
 }
 
 /// Shared post-identity coverage, resolution, and biological-holo tie-breaker tuple shared across
@@ -565,15 +560,15 @@ pub struct TemplatePostIdentityTieKey {
 
 /// Deterministic, dimensionally homogeneous lexicographic priority key for 3D structural template
 /// selection across `.p3d` join resolution, construct audits, and Stage-5 structural fallback
-/// (`INV-3D-TEMPLATE-TIER-RANK-1`, `P0-3a`, `P1-4`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+/// (`INV-3D-TEMPLATE-TIER-RANK-1`, `P0-3a`, `P1-4`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
+/// `INV-CORE-WT-RANK-1`).
 ///
 /// Lower keys compare better. `is_predicted` precedes `target_completeness_tier` and
-/// `bidirectional_complete_tier` so experimental structures (including multi-domain PDBs matching
-/// isolated single-domain constructs or 78% NMR `2KQP`) strictly outrank predicted AFDB models,
-/// while standalone experimental templates (`3FI5_A`) beat crystallization fusions (`4WTV_A`),
-/// full-length experimental templates (`1XQ8_A`) beat partial-coverage fibrils (`9IC7_n`), and
-/// within equal `(PreSpeciesAuthorityTier, AssemblyPartnerSpeciesClass)`, exact `100%`-WT crystals
-/// strictly beat `95..99%` point mutants ahead of sub-tier resolution or bare metal ties.
+/// `bidirectional_complete_tier` so experimental structures strictly outrank predicted AFDB models,
+/// while exact 1D sequence identity (`neg_pct_id_1d`) strictly outranks holo-ligand tie-breakers
+/// (`not_physiological_organic_holo`), cross-species partner deprioritization, and sub-tier
+/// resolution so `100%`-WT crystals (`2NWD_X`, `1ERM_A`) always beat `95..99%` point mutants
+/// (`1HNL_A`, `1M40_A`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TemplateRankKey {
     pub identity_tier: TemplateIdentityTier,
@@ -585,18 +580,20 @@ pub struct TemplateRankKey {
     /// Full bidirectional match (`min(eff_cov, cov_target) >= 85%`) ahead of partial fragments (`P1-4`).
     pub bidirectional_complete_tier: BidirectionalCompleteTier,
     pub accuracy_tier: StructuralAccuracyTier,
-    /// `false` (`0`) for experimental holo structures carrying non-salt physiological cofactors
-    /// (heme, Fe-S, organic coenzymes/cosubstrates, or nucleotide-chelated catalytic cations);
-    /// `true` (`1`) for apo crystals, inhibitor-only structures, bare monoatomic cations, or AFDB.
+    /// Higher exact 1D identity preferred strictly ahead of holo-ligand tie-breakers, species
+    /// assembly preference, and sub-tier resolution so `100%`-WT crystals always beat `< 100%`
+    /// mutants (`INV-CORE-WT-RANK-1`).
+    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
+    /// `false` (`0`) for experimental holo structures carrying obligate prosthetic/folding-essential
+    /// non-salt cofactors (heme, Fe-S, FAD/FMN/PLP/GTP, or nucleotide-chelated catalytic cations);
+    /// `true` (`1`) for apo crystals, reversible catalytic substrates (`GSH`/`AKG`), inhibitor-only
+    /// structures, bare monoatomic cations, or AFDB.
     pub not_physiological_organic_holo: bool,
     /// `SameSpeciesOrMonomer` (`0`) for monomeric, homomeric, same-species, predicted, or
     /// neutral-policy templates; `CrossSpeciesHeteromer` (`1`) on single-chain monomer audits when
     /// Biological Assembly 1 contains a cross-species exogenous partner chain
     /// (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
     pub assembly_partner_species_class: AssemblyPartnerSpeciesClass,
-    /// Higher exact 1D identity preferred strictly ahead of sub-tier resolution and bare metal
-    /// ties so `100%`-WT crystals beat `95..99%` mutants within equal authority and species tiers.
-    pub neg_pct_id_1d: core::cmp::Reverse<u8>,
     /// Quantized Å resolution (`1..=250` in `HighResExperimental`; `> 250` or `u16::MAX` for
     /// NMR/unannotated in `OtherExperimental`; `u16::MAX` in `Predicted`).
     pub resolution_hundredths_key: u16,
@@ -620,8 +617,8 @@ pub struct TemplateRankKey {
 }
 
 impl TemplateRankKey {
-    /// Extracts the canonical 6-tier pre-species structural authority tuple strictly preceding
-    /// `assembly_partner_species_class` (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
+    /// Extracts the canonical 7-tier pre-species structural authority tuple strictly preceding
+    /// `assembly_partner_species_class` (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`, `INV-CORE-WT-RANK-1`).
     #[inline]
     #[must_use]
     pub const fn pre_species_authority_tier(self) -> PreSpeciesAuthorityTier {
@@ -631,19 +628,19 @@ impl TemplateRankKey {
             target_completeness_tier: self.target_completeness_tier,
             bidirectional_complete_tier: self.bidirectional_complete_tier,
             accuracy_tier: self.accuracy_tier,
+            neg_pct_id_1d: self.neg_pct_id_1d,
             not_physiological_organic_holo: self.not_physiological_organic_holo,
         }
     }
 
     /// Extracts the canonical monomer template authority tuple shared across Phase A, Phase B,
-    /// Stage 5, and Phase C (`PreSpeciesAuthorityTier` -> `AssemblyPartnerSpeciesClass` -> `neg_pct_id_1d`).
+    /// Stage 5, and Phase C (`PreSpeciesAuthorityTier` -> `AssemblyPartnerSpeciesClass`).
     #[inline]
     #[must_use]
     pub const fn monomer_authority_tier(self) -> MonomerAuthorityTier {
         MonomerAuthorityTier {
             pre_species: self.pre_species_authority_tier(),
             partner_species_class: self.assembly_partner_species_class,
-            neg_pct_id_1d: self.neg_pct_id_1d,
         }
     }
 

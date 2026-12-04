@@ -160,7 +160,8 @@ pub(super) fn build_cli_audit_report_and_json(
     let include_curves =
         pvault_audit::ConstructAuditDefaults::resolve_include_curves(args.include_curves, detail);
     let target_kind = pvault_audit::AuditTargetKind::classify(
-        !pvault_core::epistasis::trim_bom_and_whitespace(effective_fasta).is_empty(),
+        !pvault_core::epistasis::trim_bom_and_whitespace(effective_fasta).is_empty()
+            || parent_opt.is_some(),
         batch_seqs.is_some() || mutations.is_some() || dms_span.is_some(),
         explicit_cid.is_some(),
     );
@@ -169,7 +170,6 @@ pub(super) fn build_cli_audit_report_and_json(
             explicit_include_epistasis: args.include_epistasis,
             target: target_kind,
             has_explicit_max_active_cols: args.max_active_cols.is_some(),
-            has_explicit_parent: parent_opt.is_some(),
         },
     );
     let emit_dna = args.emit_dna || args.emit_dna_gb.is_some() || args.emit_dna_csv.is_some();

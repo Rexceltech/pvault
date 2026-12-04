@@ -503,16 +503,19 @@ pub struct CleavageMatureProfileDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_core_span: Option<ConstructSpan1>,
     pub expressed_len: u16,
-    /// Reduced (all-free-thiol) average molecular weight (Da) of the expressed polypeptide.
+    /// Reduced (all-free-thiol) average molecular weight (Da) of the expressed polypeptide,
+    /// matching `exact_mass.expressed.average_da` within `<= 0.01 Da`.
     pub expressed_mw_da: f32,
+    /// Reduced (all-free-thiol, `0` masked Cys) isoelectric point of the expressed polypeptide.
     pub expressed_pi: f32,
+    /// Reduced (all-free-thiol, `0` masked Cys) net charge at pH 7.4 of the expressed polypeptide.
     pub expressed_charge_ph74: f32,
-    /// Molar extinction coefficient at 280 nm (M^-1 cm^-1): reduced under `Cytosolic` intent,
-    /// oxidized (all Cys paired as cystines) under `Secreted`/`Membrane` intent.
+    /// Reduced (all-free-thiol, `0` disulfides) molar extinction coefficient at 280 nm (M^-1 cm^-1)
+    /// of the expressed polypeptide.
     pub expressed_a280_molar: u32,
     pub mature_len: u16,
-    /// Reduced (all-free-thiol) average molecular weight (Da) of the mature polypeptide
-    /// (subtract `2.016 Da` per intramolecular disulfide bond for oxidized intact MS).
+    /// Active-compartment average molecular weight (Da) of the mature polypeptide
+    /// (reduced under `Cytosolic`; oxidized `-2.01588 Da`/disulfide under `Secreted`/`Membrane`).
     pub mature_mw_da: f32,
     pub mature_pi: f32,
     pub mature_charge_ph74: f32,
@@ -1437,13 +1440,13 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
     let nt_pyroglutamate_risk = (was_n_cleaved && matches!(neo_n, 'Q' | 'E'))
         || (!was_n_cleaved && polypeptide.termini().has_intact_n_term() && neo_n == 'Q');
 
-    let (expressed_proven_ss, mature_proven_ss) = options.disulfide_redox.proven_pair_counts();
-    let exp = evaluate_slice_biophys_snapshot(
-        slice,
-        intent,
-        options.non_titratable_cys_masked,
-        expressed_proven_ss,
-    );
+    let (_, mature_proven_ss) = options.disulfide_redox.proven_pair_counts();
+    // INV-CORE-EXPRESSED-REDUCED-6: expressed_* metrics strictly report the reduced
+    // (all-free-thiol, 0 disulfides, 0 masked Cys) nascent polypeptide state, matching
+    // `exact_mass.expressed.average_da` within <= 0.01 Da across all compartments/templates.
+    // Oxidized disulfide adjustments and non-titratable Cys masking apply strictly to `mature_*`.
+    let exp =
+        evaluate_slice_biophys_snapshot(slice, ConstructCompartmentIntent::Cytosolic, 0, Some(0));
     let mat = evaluate_slice_biophys_snapshot(
         mature_slice,
         intent,

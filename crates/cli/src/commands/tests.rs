@@ -495,24 +495,25 @@ fn pr3_cli_parent_flag_forwards_auto_enables_epistasis_and_rejects_unknown() {
     };
     assert_eq!(cli_args.parent.as_deref(), Some("seq1/1-24"));
 
-    // 2. `--parent` auto-enables epistasis when `--include-epistasis` is omitted, while
-    //    `--include-epistasis=false` explicitly disables it.
+    // 2. Bug 1.5 (`INV-CORE-UNIFIED-PIPELINE-3`): `--parent` no longer auto-enables Potts DCA
+    //    `include_epistasis` when omitted (matches bare `--construct-seq`); explicit
+    //    `--include-epistasis=true` enables it.
     let mut with_parent = default_audit_args(vault_path.clone());
     with_parent.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKW".to_owned());
     with_parent.parent = Some("seq1/1-24".to_owned());
-    let (_, rep_auto, _) =
+    let (_, rep_default, _) =
         build_cli_audit_report_and_json(&with_parent, None, None).expect("cli --parent");
     assert!(
-        rep_auto.chains[0].epistasis.is_some(),
-        "CLI --parent must auto-enable include_epistasis when omitted"
+        rep_default.chains[0].epistasis.is_none(),
+        "CLI --parent must keep Potts DCA include_epistasis off by default"
     );
 
-    with_parent.include_epistasis = Some(false);
-    let (_, rep_opt_out, _) =
-        build_cli_audit_report_and_json(&with_parent, None, None).expect("cli --parent opt-out");
+    with_parent.include_epistasis = Some(true);
+    let (_, rep_opt_in, _) =
+        build_cli_audit_report_and_json(&with_parent, None, None).expect("cli --parent opt-in");
     assert!(
-        rep_opt_out.chains[0].epistasis.is_none(),
-        "CLI --include-epistasis=false must override --parent auto-epistasis"
+        rep_opt_in.chains[0].epistasis.is_some(),
+        "CLI --include-epistasis=true must enable Potts DCA on --parent"
     );
 
     // 3. Unknown `--parent` accession fails closed with clear error.

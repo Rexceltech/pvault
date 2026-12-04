@@ -2436,55 +2436,7 @@ fn d2_9_and_d2_10_type1_crop_orientation_and_omp_beta_barrel_wording() {
 }
 
 #[test]
-fn d2_r1_holo_propagate_cross_pdb_metal_replication_and_extended_helix_fold_authority() {
-    let mut seq = vec![Residue::A; 40];
-    (seq[10], seq[12], seq[14], seq[16]) = (Residue::C, Residue::H, Residue::D, Residue::E);
-    let atoms: Vec<BackboneResidueAtoms> = (0..40)
-        .map(|i| {
-            let ca = match i {
-                10 => [1.5, 0.0, 0.0],
-                12 => [-1.5, 0.0, 0.0],
-                14 => [0.0, 1.5, 0.0],
-                16 => [0.0, -1.5, 0.0],
-                _ => {
-                    let x = 20.0 + (i as f32) * 3.8;
-                    [x, 0.0, 0.0]
-                }
-            };
-            atom_at_ca(ca, 0.8)
-        })
-        .collect();
-    let (ca, zn, mg) = (
-        CofactorCode::from_ascii_const(b"CA"),
-        CofactorCode::from_ascii_const(b"ZN"),
-        CofactorCode::from_ascii_const(b"MG"),
-    );
-    let mut seen = Vec::new();
-    let mk = |acc, codes: &[CofactorCode]| {
-        make_holo_p3d_ctx(&seq, atoms.clone(), acc, codes, &[10, 12, 14, 16])
-    };
-
-    assert!(
-        accept_propagated_holo_candidate(&mk(None, &[zn]), &seq, true, &mut seen).is_none()
-            && seen.is_empty()
-    );
-    assert!(
-        accept_propagated_holo_candidate(&mk(Some("1AAA_A"), &[ca]), &seq, true, &mut seen)
-            .is_none()
-    );
-    assert!(
-        accept_propagated_holo_candidate(&mk(Some("2BBB_A"), &[zn]), &seq, true, &mut seen)
-            .is_none()
-    );
-    assert!(
-        accept_propagated_holo_candidate(&mk(Some("2BBB_B"), &[zn]), &seq, true, &mut seen)
-            .is_none()
-    );
-    let accepted =
-        accept_propagated_holo_candidate(&mk(Some("3CCC_A"), &[zn, mg]), &seq, true, &mut seen)
-            .expect("ZN replicated");
-    assert_eq!(accepted.verified_cofactors, vec![zn]);
-
+fn d2_r1_extended_helix_fold_authority() {
     // Unannotated extended 90-aa helix classifies NonGlobularExtended
     let ext_seq = vec![Residue::A; 90];
     let ext_ctx =
@@ -2496,7 +2448,7 @@ fn d2_r1_holo_propagate_cross_pdb_metal_replication_and_extended_helix_fold_auth
 }
 
 #[test]
-fn d2_r2_propagated_mixed_cofactor_preserves_subcore_isolation() {
+fn d2_r2_direct_mixed_cofactor_preserves_subcore_isolation() {
     let mut seq = vec![Residue::A; 45];
     for i in [5usize, 7, 9, 11, 20] {
         seq[i] = Residue::C;
@@ -2527,133 +2479,24 @@ fn d2_r2_propagated_mixed_cofactor_preserves_subcore_isolation() {
         &[zn, CofactorCode::from_ascii_const(b"NAD")],
         &[5, 7, 9, 11, 15, 20],
     );
-    let res = validate_holo_chain_cofactors(&ctx, &seq, true);
+    let res = validate_holo_chain_cofactors(&ctx, &seq, false);
     assert!(res.verified_cofactors.contains(&zn));
+    let masks =
+        pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
+            atoms: &ctx.atoms0,
+            template_residues: ctx.active_3d_residues(),
+            construct_atom_residues: Some(&seq),
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: &[],
+            bound_cofactors: &ctx.resolved_3d.bound_cofactors,
+            raw_cofactor_contacts_0based: res.vetted_primary_metal_atom_contacts.as_slice(),
+        });
     assert!(
         [5usize, 7, 9, 11]
             .iter()
-            .all(|idx| res.propagated_metal_cys_construct_indices.contains(idx))
+            .all(|idx| masks.motif_metal_ligand_mask[*idx])
     );
-    assert!(
-        !res.propagated_metal_cys_construct_indices
-            .contains(&20usize)
-    );
-}
-
-fn make_disjoint_pocket_ctx(
-    seq: &[Residue],
-    acc: &str,
-    codes: &[CofactorCode],
-    contacts: &[u16],
-) -> PrecomputedCluster3d {
-    let atoms: Vec<BackboneResidueAtoms> = (0..seq.len())
-        .map(|i| {
-            let ca = match i {
-                10 => [1.5, 0.0, 0.0],
-                12 => [-1.5, 0.0, 0.0],
-                14 => [0.0, 1.5, 0.0],
-                0 => [4.0, 3.0, 0.0],
-                1 => [-4.0, 3.0, 0.0],
-                2 => [4.0, -3.0, 0.0],
-                3 => [-4.0, -3.0, 0.0],
-                4 => [0.0, 0.0, 4.5],
-                5 => [0.0, 0.0, -4.5],
-                25 => [41.5, 0.0, 0.0],
-                27 => [38.5, 0.0, 0.0],
-                29 => [40.0, 1.5, 0.0],
-                31 => [40.0, -1.5, 0.0],
-                _ => {
-                    let x = 100.0 + (i as f32) * 3.8;
-                    [x, 0.0, 0.0]
-                }
-            };
-            atom_at_ca(ca, 0.6)
-        })
-        .collect();
-    make_holo_p3d_ctx(seq, atoms, Some(acc), codes, contacts)
-}
-
-#[test]
-fn d2_r2_and_r3_replicated_metal_subset_recomputes_pocket_mask_and_preserves_atp_mg() {
-    let (ca, atp, mg, zn) = (
-        CofactorCode::from_ascii_const(b"CA"),
-        CofactorCode::from_ascii_const(b"ATP"),
-        CofactorCode::from_ascii_const(b"MG"),
-        CofactorCode::from_ascii_const(b"ZN"),
-    );
-
-    // 1. CA replicated across 1AAA and 2BBB; unreplicated ZN pocket/Cys cleared
-    let mut seq_ca = vec![Residue::A; 45];
-    (seq_ca[10], seq_ca[12], seq_ca[14]) = (Residue::D, Residue::E, Residue::D);
-    (seq_ca[25], seq_ca[27], seq_ca[29], seq_ca[31]) =
-        (Residue::C, Residue::C, Residue::H, Residue::H);
-    let mut seen_ca = Vec::new();
-    assert!(
-        accept_propagated_holo_candidate(
-            &make_disjoint_pocket_ctx(&seq_ca, "1AAA_A", &[ca], &[10, 12, 14]),
-            &seq_ca,
-            true,
-            &mut seen_ca
-        )
-        .is_none()
-    );
-    let acc_ca = accept_propagated_holo_candidate(
-        &make_disjoint_pocket_ctx(&seq_ca, "2BBB_A", &[ca, zn], &[10, 12, 14, 25, 27, 29, 31]),
-        &seq_ca,
-        true,
-        &mut seen_ca,
-    )
-    .expect("CA accepted");
-    assert_eq!(acc_ca.verified_cofactors, vec![ca]);
-    assert!(acc_ca.propagated_metal_cys_construct_indices.is_empty());
-    assert!(
-        [10, 12, 14]
-            .iter()
-            .all(|&i| acc_ca.cofactor_pocket_mask.as_bool_slice()[i])
-    );
-    assert!(
-        [25, 27, 29, 31]
-            .iter()
-            .all(|&i| !acc_ca.cofactor_pocket_mask.as_bool_slice()[i])
-    );
-
-    // 2. ATP-supported MG replicated across 1AAA and 2BBB survives metal subset recompute
-    let mut seq_mg = seq_ca;
-    (seq_mg[12], seq_mg[14]) = (Residue::G, Residue::K);
-    let mut seen_mg = Vec::new();
-    assert!(
-        accept_propagated_holo_candidate(
-            &make_disjoint_pocket_ctx(&seq_mg, "1AAA_A", &[atp, mg], &[10, 12, 14]),
-            &seq_mg,
-            true,
-            &mut seen_mg
-        )
-        .is_none()
-    );
-    let acc_mg = accept_propagated_holo_candidate(
-        &make_disjoint_pocket_ctx(
-            &seq_mg,
-            "2BBB_A",
-            &[atp, mg, zn],
-            &[10, 12, 14, 25, 27, 29, 31],
-        ),
-        &seq_mg,
-        true,
-        &mut seen_mg,
-    )
-    .expect("MG accepted");
-    assert_eq!(acc_mg.verified_cofactors, vec![mg]);
-    assert!(acc_mg.propagated_metal_cys_construct_indices.is_empty());
-    assert!(
-        [10, 12, 14]
-            .iter()
-            .all(|&i| acc_mg.cofactor_pocket_mask.as_bool_slice()[i])
-    );
-    assert!(
-        [25, 27, 29, 31]
-            .iter()
-            .all(|&i| !acc_mg.cofactor_pocket_mask.as_bool_slice()[i])
-    );
+    assert!(!masks.motif_metal_ligand_mask[20]);
 }
 
 // =============================================================================

@@ -2453,7 +2453,40 @@ fn cleavage_mature_profile_mw_is_redox_consistent_with_oxidized_disulfides() {
 
     let prof_sec =
         evaluate_cleavage_and_mature_profile(full(&bpti), ConstructCompartmentIntent::Secreted);
-    assert!((f64::from(prof_sec.expressed_mw_da) - expected_ox_mw_f64).abs() < 0.01);
+    // INV-CORE-EXPRESSED-REDUCED-6: expressed_* metrics stay strictly reduced (all-free-thiol,
+    // 0 disulfides, 0 masked Cys) matching `exact_mass.expressed.average_da`, while mature_*
+    // carries oxidized disulfide adjustments (-2.01588 Da/bond, +125 M^-1 cm^-1/bond).
+    assert_eq!(prof_sec.expressed_mw_da, reduced_mw);
+    assert_eq!(
+        prof_sec.expressed_a280_molar,
+        prof_cyto.expressed_a280_molar
+    );
+    assert_eq!(
+        prof_sec.expressed_charge_ph74.to_bits(),
+        prof_cyto.expressed_charge_ph74.to_bits()
+    );
+    assert_eq!(
+        prof_sec.expressed_pi.to_bits(),
+        prof_cyto.expressed_pi.to_bits()
+    );
+    let exact_mass = crate::biophysics::compute_construct_exact_mass_profile(
+        crate::biophysics::ConstructExactMassInput {
+            expressed_residues: &bpti,
+            mature_residues: None,
+            has_n_cleavage: false,
+            active_disulfide_bonds: 3,
+            interchain_disulfide_cysteines_count: 0,
+            map_outcome: None,
+            nt_pyroglutamate_risk: false,
+        },
+    )
+    .expect("exact mass profile");
+    assert!(
+        (f64::from(prof_sec.expressed_mw_da) - exact_mass.expressed.average_da).abs() <= 0.01,
+        "expressed_mw_da ({}) must match exact_mass.expressed.average_da ({}) within 0.01 Da",
+        prof_sec.expressed_mw_da,
+        exact_mass.expressed.average_da
+    );
     assert!((f64::from(prof_sec.mature_mw_da) - expected_ox_mw_f64).abs() < 0.01);
     assert!(
         ((reduced_mw - prof_sec.mature_mw_da) - 6.05).abs() < 0.02,

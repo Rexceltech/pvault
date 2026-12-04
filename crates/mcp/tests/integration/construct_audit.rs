@@ -1115,3 +1115,44 @@ fn test_wave2_pr6_mcp_dna_summary_drilldown_uses_actual_chain_id_for_mixed_multi
     }
     Ok(())
 }
+
+#[test]
+fn test_bug1_2_mcp_parent_plus_mismatched_cluster_audits_parent_and_emits_mismatch()
+-> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ubq = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
+    let (mut server, _seq0) = build_wave4_mcp_server(tmp.path(), ubq)?;
+
+    // Cluster 0 is a 60-aa kinase (`HOM_00/1-60`); Cluster 1 is 76-aa `Q9FGQ9/1-177`.
+    // Supplying `parent="Q9FGQ9/1-177"` + mismatched `cluster=0` MUST audit the 76-aa parent
+    // sequence and emit `CLUSTER_HOMOLOGY_MISMATCH` rather than silently auditing Cluster 0.
+    let call_raw = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(708),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": {
+                "parent": "Q9FGQ9/1-177",
+                "cluster": 0
+            }
+        }),
+    })?;
+    assert!(call_raw.len() < pvault_mcp::MAX_MCP_RESPONSE_BYTES);
+    let payload = unwrap_rpc_payload(&call_raw)?;
+    let chains = payload["chains"].as_array().expect("chains array");
+    assert_eq!(
+        chains[0]["seq_len"].as_u64(),
+        Some(ubq.len() as u64),
+        "MCP parent+cluster must audit Q9FGQ9 parent len {}, not cluster 0 centroid: {payload}",
+        ubq.len()
+    );
+    let issues = payload["issues"].as_array().expect("issues array");
+    assert!(
+        issues
+            .iter()
+            .any(|i| i["code"].as_str() == Some("CLUSTER_HOMOLOGY_MISMATCH")),
+        "MCP parent+mismatched cluster must emit CLUSTER_HOMOLOGY_MISMATCH: {issues:?}"
+    );
+    Ok(())
+}

@@ -2280,9 +2280,15 @@ fn test_bjellqvist_masked_cys_analytical_differential_and_cleavage_parity() {
         masked_prof.mature_charge_ph74.to_bits(),
         buf_audit.net_charge_ph74.to_bits()
     );
+    // INV-CORE-EXPRESSED-REDUCED-6: expressed_* stays strictly reduced (0 masked Cys),
+    // while mature_* matches the masked-Cys buffer audit.
     assert_eq!(
         masked_prof.expressed_charge_ph74.to_bits(),
-        buf_audit.net_charge_ph74.to_bits()
+        unmasked_prof.expressed_charge_ph74.to_bits()
+    );
+    assert_eq!(
+        masked_prof.expressed_pi.to_bits(),
+        unmasked_prof.expressed_pi.to_bits()
     );
 }
 

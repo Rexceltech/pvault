@@ -1099,37 +1099,53 @@ fn issue_1_3_wt_2fou_beats_fru_mutant_4ywp_and_preserves_true_physiological_holo
         assert!(check_report_coherence(&rep).is_empty());
     }
 
-    // Case C: Genuine physiological organic holo crystal (`AKG` at 2.0 A, 97% catalytic-dead
-    // mutant) MUST still beat an apo WT crystal (`1.8 A`) so legitimate holo preference holds.
-    let holo_dir = tmp.path().join("genuine_holo");
-    std::fs::create_dir_all(&holo_dir).expect("mkdir");
-    let svc_holo = build_service(
-        &holo_dir,
-        &sto,
-        vec![
-            make_cof_chain("2APO_A", CAH2_WT_259, 1.80, &[]),
-            make_cof_chain("5AKG_A", cah2_4ywp_seq, 2.00, &["AKG", "ZN"]),
-        ],
-    );
-    let rep_holo = svc_holo
-        .audit_construct(&ConstructAuditQuery::new(&format!(
-            ">CAH2_WT\n{CAH2_WT_259}\n"
-        )))
-        .expect("holo audit");
-    assert_eq!(
-        rep_holo.chains[0]
-            .surface_audit
-            .as_ref()
-            .and_then(|s| s.template_accession.as_deref()),
-        Some("5AKG_A"),
-        "genuine physiological AKG holo must win primary template over apo WT 2APO_A"
-    );
-    assert_eq!(
-        rep_holo
-            .shared_pdb_assemblies
-            .first()
-            .map(|a| a.pdb_id.as_str()),
-        Some("5AKG")
-    );
-    assert!(check_report_coherence(&rep_holo).is_empty());
+    // Case C: Bug 1.1 (`INV-CORE-WT-RANK-1`): 100%-WT apo (`2APO_A`) beats 97% mutant holo
+    // (`5AKG_A`), while at equal 100%-WT identity an obligate prosthetic (`5FAD_A`, `FAD`) wins.
+    let wt_fasta = format!(">CAH2_WT\n{CAH2_WT_259}\n");
+    for (dir_name, rival_acc, rival_seq, rival_cofs, expected_acc, expected_pdb) in [
+        (
+            "wt_beats_mutant_holo",
+            "5AKG_A",
+            cah2_4ywp_seq,
+            &["AKG", "ZN"][..],
+            "2APO_A",
+            "2APO",
+        ),
+        (
+            "equal_wt_obligate_prosthetic",
+            "5FAD_A",
+            CAH2_WT_259,
+            &["FAD"][..],
+            "5FAD_A",
+            "5FAD",
+        ),
+    ] {
+        let dir = tmp.path().join(dir_name);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let svc = build_service(
+            &dir,
+            &sto,
+            vec![
+                make_cof_chain("2APO_A", CAH2_WT_259, 1.80, &[]),
+                make_cof_chain(rival_acc, rival_seq, 2.00, rival_cofs),
+            ],
+        );
+        let rep = svc
+            .audit_construct(&ConstructAuditQuery::new(&wt_fasta))
+            .expect(dir_name);
+        assert_eq!(
+            rep.chains[0]
+                .surface_audit
+                .as_ref()
+                .and_then(|s| s.template_accession.as_deref()),
+            Some(expected_acc),
+            "{dir_name}: unexpected primary template"
+        );
+        assert_eq!(
+            rep.shared_pdb_assemblies.first().map(|a| a.pdb_id.as_str()),
+            Some(expected_pdb),
+            "{dir_name}: unexpected shared_pdb_assemblies[0]"
+        );
+        assert!(check_report_coherence(&rep).is_empty());
+    }
 }

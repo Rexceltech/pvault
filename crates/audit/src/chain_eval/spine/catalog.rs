@@ -86,6 +86,7 @@ const SOLVED_TEMPLATE_PROMOTION_COV_TOLERANCE_PCT: u8 = 10;
 /// Cohesive parameter bundle for [`AuditSvc::build_fresh_catalog_entry`].
 struct FreshCatalogEntrySpec<'a> {
     cargo_chain: &'a ParsedFastaChain,
+    leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe,
     header_override: Option<&'a str>,
     target_cid: Option<ClusterId>,
     exact_anchor: Option<ExactMemberAnchor>,
@@ -338,6 +339,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 header: spec.header_override.unwrap_or(&spec.cargo_chain.header),
                 construct_slice: spec.cargo_chain.as_polypeptide_slice(),
                 sp_override: SignalPeptideOverride::Predicted,
+                leading_trim: spec.leading_trim,
                 target_cid: spec.target_cid,
                 exact_member_anchor: spec.exact_anchor,
                 structural_hits: spec.structural_hits,
@@ -473,8 +475,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .get(sub_rep_idx)
                     .copied()
                     .flatten();
+                let all_scar = sub_members.iter().all(|&m| {
+                    input.prepared[m]
+                        .as_full_protein()
+                        .is_some_and(|v| v.n_p1_prime_scar.is_present())
+                });
+                let leading_trim = if all_scar {
+                    pvault_query::service::colabfold::NeoNTermTrimProbe::TrimLeading1Aa
+                } else {
+                    pvault_query::service::colabfold::NeoNTermTrimProbe::None
+                };
                 let mut rep_entry = self.build_fresh_catalog_entry(&FreshCatalogEntrySpec {
                     cargo_chain: &rep_valid.cargo_chain,
+                    leading_trim,
                     header_override: is_multi_copy.then_some(""),
                     target_cid,
                     exact_anchor: rep_anchor,

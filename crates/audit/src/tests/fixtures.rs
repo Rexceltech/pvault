@@ -1634,10 +1634,10 @@ impl crate::surface_and_rescue::PrecomputedChainSpineCore {
             pre_resolved_3d,
             afdb_disorder_track: None,
             sp_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
-            propagated_metal_cys_construct_indices: &[],
-            vetted_primary_atom_contacts: direct_holo.as_ref().map_or(
-                crate::chain_eval::holo_propagate::VettedPrimaryAtomContacts::empty(),
-                |h| h.vetted_primary_atom_contacts.as_ref(),
+            direct_fes_cys_construct_indices: &[],
+            vetted_primary_metal_atom_contacts: direct_holo.as_ref().map_or(
+                crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContacts::empty(),
+                |h| h.vetted_primary_metal_atom_contacts.as_ref(),
             ),
             direct_primary_verified_cofactors: direct_holo
                 .as_ref()
@@ -1782,51 +1782,14 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
 pub(crate) fn validate_holo_chain_cofactors(
     holo_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
     construct_residues: &[Residue],
-    is_propagated_template: bool,
+    _is_propagated_template: bool,
 ) -> crate::chain_eval::holo_propagate::ValidatedHoloCofactorResult {
-    crate::chain_eval::holo_propagate::validate_holo_chain_cofactors_filtered(
+    crate::chain_eval::holo_propagate::validate_direct_template_cofactors(
         holo_ctx,
         None,
         construct_residues,
-        is_propagated_template,
-        crate::chain_eval::holo_propagate::HoloValidationFilter::default(),
-        None,
-    )
-}
-
-pub(crate) fn validate_holo_chain_cofactors_with_gsh_guard(
-    holo_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
-    construct_residues: &[Residue],
-    is_propagated_template: bool,
-    gsh_guard: crate::chain_eval::holo_propagate::GshRedoxGuard,
-) -> crate::chain_eval::holo_propagate::ValidatedHoloCofactorResult {
-    crate::chain_eval::holo_propagate::validate_holo_chain_cofactors_filtered(
-        holo_ctx,
-        None,
-        construct_residues,
-        is_propagated_template,
-        crate::chain_eval::holo_propagate::HoloValidationFilter {
-            gsh_guard,
-            ..crate::chain_eval::holo_propagate::HoloValidationFilter::default()
-        },
-        None,
-    )
-}
-
-pub(crate) fn accept_propagated_holo_candidate(
-    holo_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
-    construct_residues: &[Residue],
-    is_primary_apo_exp: bool,
-    seen_metal_pdb4s: &mut Vec<(pvault_core::types::CofactorCode, [u8; 4])>,
-) -> Option<crate::chain_eval::holo_propagate::ValidatedHoloCofactorResult> {
-    crate::chain_eval::holo_propagate::accept_propagated_holo_candidate_with_consensus(
-        holo_ctx,
-        None,
-        construct_residues,
-        is_primary_apo_exp,
-        crate::chain_eval::holo_propagate::HoloValidationFilter::default(),
-        None,
-        seen_metal_pdb4s,
+        crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
+        false,
     )
 }
 

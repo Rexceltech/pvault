@@ -1481,15 +1481,16 @@ const _: () = assert!(core::mem::size_of::<Option<AuditTargetKind>>() == 1);
 
 impl AuditTargetKind {
     /// Classifies Stage 0 audit target presence with canonical precedence:
-    /// `Sequence` > `BatchOrDms` > `ClusterOrWhereOnly` > `Empty`.
+    /// `Sequence` (non-empty `sequence` OR `parent`) > `BatchOrDms` > `ClusterOrWhereOnly` > `Empty`
+    /// (`INV-CORE-UNIFIED-PIPELINE-7`).
     #[inline]
     #[must_use]
     pub const fn classify(
-        has_sequence: bool,
+        has_sequence_or_parent: bool,
         has_batch_or_dms: bool,
         has_cluster_or_where: bool,
     ) -> Self {
-        if has_sequence {
+        if has_sequence_or_parent {
             Self::Sequence
         } else if has_batch_or_dms {
             Self::BatchOrDms
@@ -1502,13 +1503,12 @@ impl AuditTargetKind {
 }
 
 /// Cohesive stack-only `Copy` input descriptor for [`ConstructAuditDefaults::resolve_include_epistasis`]
-/// (`INV-PR2-DEFAULTS-SSOT-1`, `INV-MPNN-WAVE2-LANE-ISOLATION-7`, `INV-PR3-PARENT-EXACT-DIFF-5`).
+/// (`INV-PR2-DEFAULTS-SSOT-1`, `INV-MPNN-WAVE2-LANE-ISOLATION-7`, `INV-CORE-UNIFIED-PIPELINE-7`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EpistasisResolutionInput {
     pub explicit_include_epistasis: Option<bool>,
     pub target: AuditTargetKind,
     pub has_explicit_max_active_cols: bool,
-    pub has_explicit_parent: bool,
 }
 
 /// Canonical Stage 0 Single Source of Truth for Construct Audit defaults across CLI, MCP, REST,
@@ -1548,10 +1548,13 @@ impl ConstructAuditDefaults {
     }
 
     /// Resolves `include_epistasis` across all 4 surfaces and HTTP/MCP quota admission classifiers:
-    /// - Explicit `Some(v)` always wins (including `Some(false)` on cluster-only or `parent` requests).
-    /// - When omitted (`None`), activates iff `has_explicit_max_active_cols`, `has_explicit_parent`,
-    ///   or `target == AuditTargetKind::ClusterOrWhereOnly` (so unanchored sequence, batch/DMS, and
-    ///   empty/blank payloads stay fast with `include_epistasis == false`).
+    /// - Explicit `Some(v)` always wins (including `Some(false)` on cluster-only requests).
+    /// - When omitted (`None`), activates iff `has_explicit_max_active_cols` or
+    ///   `target == AuditTargetKind::ClusterOrWhereOnly`. Both `sequence=` and `parent=` classify
+    ///   as `AuditTargetKind::Sequence` and default `include_epistasis == false` (reserving
+    ///   `include_epistasis` strictly for Potts DCA `top_couplings`, while `FullAdaptive` +
+    ///   `ProteinMPNN` 3D run unconditionally on both `sequence=` and `parent=`;
+    ///   `INV-CORE-UNIFIED-PIPELINE-7`).
     #[inline]
     #[must_use]
     pub const fn resolve_include_epistasis(input: EpistasisResolutionInput) -> bool {
@@ -1559,7 +1562,6 @@ impl ConstructAuditDefaults {
             Some(v) => v,
             None => {
                 input.has_explicit_max_active_cols
-                    || input.has_explicit_parent
                     || matches!(input.target, AuditTargetKind::ClusterOrWhereOnly)
             }
         }

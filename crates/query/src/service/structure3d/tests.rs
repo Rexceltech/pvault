@@ -902,26 +902,42 @@ fn make_holo_rank_test_ctx(
 #[test]
 fn template_rank_key_prefers_physiological_organic_holo_and_breaks_same_res_metal_ties() {
     let apo_18 = make_holo_rank_test_ctx(1, 1.8, &[]);
-    let akg_20 = make_holo_rank_test_ctx(2, 2.0, &[b"AKG".as_slice()]);
+    let hem_20 = make_holo_rank_test_ctx(2, 2.0, &[b"HEM".as_slice()]);
     let adp_mg_21 = make_holo_rank_test_ctx(3, 2.1, &[b"ADP".as_slice(), b"MG".as_slice()]);
     let bare_mg_20 = make_holo_rank_test_ctx(4, 2.0, &[b"MG".as_slice()]);
     let bare_mg_18 = make_holo_rank_test_ctx(5, 1.8, &[b"MG".as_slice()]);
     let inhibitor_20 = make_holo_rank_test_ctx(6, 2.0, &[b"OAS".as_slice()]);
+    let gsh_20 = make_holo_rank_test_ctx(7, 2.0, &[b"GSH".as_slice()]);
+    let gsh_18 = make_holo_rank_test_ctx(8, 1.8, &[b"GSH".as_slice()]);
 
     let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 95, 100);
-    let k_akg_20 = super::TemplateRankKey::from_precomputed_3d(&akg_20, 100, 95, 100);
+    let k_hem_20 = super::TemplateRankKey::from_precomputed_3d(&hem_20, 100, 95, 100);
     let k_adp_mg_21 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 100, 95, 100);
     let k_bare_mg_20 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_20, 100, 95, 100);
     let k_bare_mg_18 = super::TemplateRankKey::from_precomputed_3d(&bare_mg_18, 100, 95, 100);
     let k_inhib_20 = super::TemplateRankKey::from_precomputed_3d(&inhibitor_20, 100, 95, 100);
+    let k_gsh_20 = super::TemplateRankKey::from_precomputed_3d(&gsh_20, 100, 95, 100);
+    let k_gsh_18 = super::TemplateRankKey::from_precomputed_3d(&gsh_18, 100, 95, 100);
 
     assert!(
-        k_akg_20 < k_apo_18,
-        "High-res physiological AKG cosubstrate holo (2.0 A) must beat apo (1.8 A)"
+        k_hem_20 < k_apo_18,
+        "High-res WT obligate prosthetic HEM holo (2.0 A) must beat WT apo (1.8 A)"
     );
     assert!(
         k_adp_mg_21 < k_apo_18,
-        "High-res nucleotide-chelated ADP+MG holo (2.1 A) must beat apo (1.8 A)"
+        "High-res WT nucleotide-chelated ADP+MG holo (2.1 A) must beat WT apo (1.8 A)"
+    );
+    assert!(
+        k_gsh_20.not_physiological_organic_holo && !k_gsh_20.not_any_bio_holo,
+        "ReversibleCatalyticSubstrate GSH must NOT set has_non_monoatomic_bio (only same-res bio tie-breaker)"
+    );
+    assert!(
+        k_apo_18 < k_gsh_20,
+        "ReversibleCatalyticSubstrate GSH (2.0 A) must NOT outrank better-resolution WT apo (1.8 A)"
+    );
+    assert!(
+        k_gsh_18 < k_apo_18,
+        "ReversibleCatalyticSubstrate GSH (1.8 A) still breaks exact same-resolution ties ahead of apo"
     );
     assert!(
         k_apo_18 < k_bare_mg_20,
@@ -964,6 +980,8 @@ fn issue_1_3_template_rank_key_wt_beats_fru_tre_mutant_and_preserves_holo() {
         &[b"B22".as_slice(), b"CU".as_slice(), b"ZN".as_slice()],
     );
     let holo_hem_20 = make_holo_rank_test_ctx(12, 2.00, &[b"HEM".as_slice()]);
+    let wt_2nwd_104 = make_holo_rank_test_ctx(13, 1.04, &[]);
+    let mut_1hnl_180 = make_holo_rank_test_ctx(14, 1.80, &[b"GSH".as_slice()]);
 
     let k_apo_18 = super::TemplateRankKey::from_precomputed_3d(&apo_18, 100, 95, 100);
     let k_4ywp_145 = super::TemplateRankKey::from_precomputed_3d(&mutant_4ywp_145, 97, 98, 98);
@@ -974,10 +992,19 @@ fn issue_1_3_template_rank_key_wt_beats_fru_tre_mutant_and_preserves_holo() {
     let k_akg_mut_97 = super::TemplateRankKey::from_precomputed_3d(&akg_20, 97, 98, 98);
     let k_adp_mg_mut_97 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 97, 98, 98);
     let k_hem_mut_97 = super::TemplateRankKey::from_precomputed_3d(&holo_hem_20, 97, 98, 98);
+    let k_hem_wt_20 = super::TemplateRankKey::from_precomputed_3d(&holo_hem_20, 100, 95, 100);
+    let k_adp_mg_wt_21 = super::TemplateRankKey::from_precomputed_3d(&adp_mg_21, 100, 95, 100);
+    let k_2nwd_wt_104 = super::TemplateRankKey::from_precomputed_3d(&wt_2nwd_104, 100, 100, 100);
+    let k_1hnl_mut_99 = super::TemplateRankKey::from_precomputed_3d(&mut_1hnl_180, 99, 100, 100);
 
     assert!(k_4ywp_145.not_physiological_organic_holo);
     assert!(k_tre_110.not_physiological_organic_holo);
     assert!(k_2fou_099.not_physiological_organic_holo);
+    assert!(k_1hnl_mut_99.not_physiological_organic_holo);
+    assert!(
+        k_2nwd_wt_104 < k_1hnl_mut_99,
+        "Bug 1.1: 100%-WT 2NWD_X (1.04 A, apo) must strictly beat 99% C77A mutant 1HNL_A (1.80 A, GSH)"
+    );
     assert!(
         k_2fou_099 < k_4ywp_145,
         "100%-WT 2FOU_A (0.99 A, B22+CU+ZN) must beat 97%-mutant 4YWP_A (1.45 A, FRU+GLC+ZN)"
@@ -990,17 +1017,15 @@ fn issue_1_3_template_rank_key_wt_beats_fru_tre_mutant_and_preserves_holo() {
         k_2fou_180 < k_tre_110,
         "100%-WT 2FOU_A (1.80 A) must beat higher-res 97%-mutant carrying cryoprotectant TRE (1.10 A)"
     );
+    // INV-CORE-WT-RANK-1: 100%-WT apo strictly beats < 100% mutant holo crystals, while within
+    // equal 100%-WT identity genuine prosthetic/nucleotide-chelated holo crystals still beat apo.
     assert!(
-        k_akg_mut_97 < k_apo_18,
-        "Genuine physiological organic holo AKG (97% catalytic-dead mutant, 2.0 A) must still beat apo WT (1.8 A)"
+        k_apo_18 < k_akg_mut_97 && k_apo_18 < k_adp_mg_mut_97 && k_apo_18 < k_hem_mut_97,
+        "100%-WT apo must strictly outrank 97% mutant crystals regardless of bound ligands"
     );
     assert!(
-        k_adp_mg_mut_97 < k_apo_18,
-        "Genuine nucleotide-chelated ADP+MG holo (97% mutant, 2.1 A) must still beat apo WT (1.8 A)"
-    );
-    assert!(
-        k_hem_mut_97 < k_apo_18,
-        "Genuine prosthetic HEM holo (97% mutant, 2.0 A) must still beat apo WT (1.8 A)"
+        k_hem_wt_20 < k_apo_18 && k_adp_mg_wt_21 < k_apo_18,
+        "Within 100%-WT, genuine prosthetic HEM and nucleotide-chelated ADP+MG holo must beat apo"
     );
 }
 
