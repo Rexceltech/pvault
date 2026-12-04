@@ -1676,17 +1676,17 @@ fn seg20_counts_are_non_hydrophobic_low_complexity(
 
 /// Single 20-residue sliding-window sample emitted by [`for_each_seg20_window`].
 #[derive(Copy, Clone, Debug)]
-pub(super) struct Seg20WindowSample {
+pub(crate) struct Seg20WindowSample {
     /// `0`-based inclusive window start index in `residues`.
-    pub(super) win_start: usize,
+    pub(crate) win_start: usize,
     /// `0`-based exclusive window end index in `residues` (`win_start + SEG_IDR_WINDOW`).
-    pub(super) win_end: usize,
+    pub(crate) win_end: usize,
     /// Incremental Wootton-Federhen Q10 entropy deficit numerator (`sum(c * log2(c)) * 1024`).
-    pub(super) sum_q10: i32,
+    pub(crate) sum_q10: i32,
     /// Exact window Kyte-Doolittle hydropathy sum in tenths (maintained when `TRACK_KD == true`).
     pub(super) kd_sum: i32,
     /// Canonical amino-acid count (`0..=20`) in the current window.
-    pub(super) n_canon: u8,
+    pub(crate) n_canon: u8,
     counts: [u8; 20],
 }
 
@@ -1726,7 +1726,7 @@ impl Seg20WindowSample {
 /// When `TRACK_KD` is `false`, `kd_sum` is omitted from the per-residue inner loop and evaluated
 /// lazily only on low-complexity windows via [`Seg20WindowSample::is_non_hydrophobic_low_complexity`].
 #[inline]
-pub(super) fn for_each_seg20_window<const TRACK_KD: bool, F>(
+pub(crate) fn for_each_seg20_window<const TRACK_KD: bool, F>(
     residues: &[Residue],
     mature_start: usize,
     mut on_window: F,

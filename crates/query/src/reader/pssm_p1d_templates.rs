@@ -14,7 +14,7 @@ use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
     CompositionBiasMode, KarlinAltschulParams, KarlinAltschulStats, LocalCigarAlignment,
     Pssm3MerDiagonalPrefilter, PssmLocalSwOptions, QueryPssmProfile, StripedLocalSwPssmI16,
-    align_pssm_local_sw_scratch_target_with_score_floor,
+    TargetCompBiasMode, align_pssm_local_sw_scratch_target_with_score_floor,
     compute_local_pairwise_karlin_altschul_stats, homolog_centroid_len_bounds,
     min_local_pairwise_raw_score_for_e_value, with_tls_aligner_scratch,
 };
@@ -495,6 +495,7 @@ fn score_stage1_pssm_candidate(
                 min_score: min_raw_score,
                 precomputed_comp_bias: Some(ctx.comp_bias),
                 striped_pass1: ctx.striped_pass1,
+                target_comp_bias: TargetCompBiasMode::Seg20AndLocalSlidingWindow20,
             },
             scratch,
         )?;

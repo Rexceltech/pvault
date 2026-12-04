@@ -62,10 +62,11 @@ pub use search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, DpPathStats, EValueThreshold,
     KarlinAltschulStats, LocalCigarAlignment, MultiQueryKmerScorer, MurphyGroup, PrefilterOutcome,
     PrefilterScore, QueryKmerScorer, SYNCMER_BYPASS_QUERY_LEN, ScoringMode, SeqAlignmentOptions,
-    SyncmerBucketId, align_pssm_to_centroid_with_score_floor, align_query_to_centroid,
+    SeqLocalCentroidSpec, SyncmerBucketId, TargetCompBiasMode, TargetMaskAndBiasState,
+    align_pssm_to_centroid_with_score_floor, align_query_to_centroid,
     align_query_to_centroid_with_options, align_query_to_centroid_with_seq_options,
     align_query_to_centroid_with_threshold, compute_karlin_altschul_stats,
     compute_local_composition_bias, extract_open_syncmers_packed_5bit,
     extract_open_syncmers_residues, homolog_centroid_len_bounds, min_raw_score_for_e_value,
-    with_tls_aligner_scratch,
+    prepare_target_seg20_and_comp_bias, with_tls_aligner_scratch,
 };

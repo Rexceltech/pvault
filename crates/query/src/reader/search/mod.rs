@@ -21,7 +21,7 @@ use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
     KarlinAltschulStats, LocalSwPass1Profile, ScoringMode, StripedLocalSwPssmI16,
-    compute_local_composition_bias, homolog_centroid_len_bounds,
+    TargetCompBiasMode, compute_local_composition_bias, homolog_centroid_len_bounds,
     min_raw_score_for_e_value_with_num_seqs,
 };
 use pvault_core::simd::{MAX_I16_SCORE_ONLY_DP_LEN, StripedLocalSwProfileI32};
@@ -125,7 +125,7 @@ pub(super) const MAX_PASS2_STAGE1_CANDIDATES: usize = 131_072;
 pub(super) const PASS2_TWILIGHT_MIN_PCT_ID: u8 = 10;
 pub(super) const PASS2_TWILIGHT_MIN_QUERY_COV: u8 = 40;
 pub(super) const PASS2_TWILIGHT_MIN_COV: u8 = 50;
-pub(super) const PASS2_DEEP_TWILIGHT_MAX_E_VALUE: f64 = 1.0e-2;
+pub(super) const PASS2_DEEP_TWILIGHT_MAX_E_VALUE: f64 = 1.0e-3;
 pub(super) const PASS2_TWILIGHT_MAX_E_VALUE: f64 = 1.0e-1;
 pub(super) const PASS2_SHORT_QUERY_MAX_E_VALUE: f64 = 10.0;
 pub(super) const MULTIDOMAIN_UNIT_MAX_E_VALUE: f64 = 1.0e-3;
@@ -253,6 +253,58 @@ pub struct SeedCentroidEntry {
 /// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
 pub const EXCISED_HOST_MAX_E_VALUE: f64 = 1e-2;
 
+/// Worst-case widened-host DP cell budget for disjoint Pass-1b host containment, bounding latency
+/// smoothly on long (`300..2,047 aa`) sparse/orphan queries while preserving full recall on
+/// `<= 200 aa` excised domains (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+pub(super) const WIDENED_HOST_PASS1_CELL_BUDGET: u64 = 1_600_000_000;
+
+/// Worst-case widened-host DP cell budget for sparse Pass-2b/3b host profile refinement.
+pub(super) const WIDENED_HOST_PASS2_SPARSE_CELL_BUDGET: u64 = 3_200_000_000;
+
+/// Computes the monotonic DP-cell-budgeted shortlist cap for widened multi-domain host passes
+/// (`active_host_containment.is_some() && max_centroid_len > native_max_centroid_len`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Clamped to <= native_cap (<= 8_192), strictly fitting in usize on all 32/64-bit targets"
+)]
+pub(super) const fn widened_host_shortlist_cap(
+    query_len: usize,
+    native_max_centroid_len: u16,
+    max_host_len: u16,
+    cell_budget: u64,
+    min_cap: usize,
+    native_cap: usize,
+) -> usize {
+    if query_len == 0 || native_cap <= min_cap {
+        return native_cap;
+    }
+    let avg_host_len = u64::midpoint(native_max_centroid_len as u64, max_host_len as u64);
+    let lane_factor: u64 = if query_len > MAX_I16_SCORE_ONLY_DP_LEN {
+        2
+    } else {
+        1
+    };
+    let cells_per_cand = (query_len as u64)
+        .saturating_mul(if avg_host_len > 0 { avg_host_len } else { 1 })
+        .saturating_mul(lane_factor);
+    let denom = if cells_per_cand > 0 {
+        cells_per_cand
+    } else {
+        1
+    };
+    let budget_cap = cell_budget / denom;
+    let clamped_u64 = if budget_cap < (min_cap as u64) {
+        min_cap as u64
+    } else if budget_cap > (native_cap as u64) {
+        native_cap as u64
+    } else {
+        budget_cap
+    };
+    clamped_u64 as usize
+}
+
 /// Vault entity-kind scope eligible for adaptive excised-domain multi-domain host containment
 /// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -284,8 +336,6 @@ impl ExcisedHostVaultScope {
 pub struct ExcisedHostContainmentConfig {
     /// Vault entity kinds eligible for Pass-1b host expansion.
     pub vault_scope: ExcisedHostVaultScope,
-    /// Maximum query length eligible for excised-domain host containment.
-    pub max_query_len: u16,
     /// Upper centroid length ceiling for multi-domain hosts (`<= 4_096`).
     pub max_host_len: u16,
     /// Native Pass-1 cluster count below which disjoint Pass-1b host expansion triggers.
@@ -302,7 +352,6 @@ impl ExcisedHostContainmentConfig {
     /// Canonical preset for `ColabFold` unpaired MSA & multimer pairing (`uniref30`, `envdb`).
     pub const COLABFOLD_DEFAULT: Self = Self {
         vault_scope: ExcisedHostVaultScope::FullLengthProteinOnly,
-        max_query_len: 160,
         max_host_len: 4_096,
         trigger_min_clusters: 64,
         trigger_min_members: 4_000,
@@ -313,7 +362,6 @@ impl ExcisedHostContainmentConfig {
     /// Canonical preset for 4-surface homolog discovery (CLI, MCP, REST/Web, SDK) & Construct Audit.
     pub const DISCOVERY_AND_AUDIT_DEFAULT: Self = Self {
         vault_scope: ExcisedHostVaultScope::FullLengthProteinOnly,
-        max_query_len: 160,
         max_host_len: 4_096,
         trigger_min_clusters: 16,
         trigger_min_members: 256,
@@ -329,7 +377,7 @@ impl ExcisedHostContainmentConfig {
         entity_kind: VaultEntityKind,
     ) -> bool {
         query_len > 0
-            && query_len <= (self.max_query_len as usize)
+            && homolog_centroid_len_bounds(query_len).1 < self.max_host_len
             && self.vault_scope.allows(entity_kind)
     }
 
@@ -739,12 +787,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             self.db_num_seqs,
             PASS2_TWILIGHT_MAX_E_VALUE,
         );
-        if centroid_len <= self.full_query_len_u16 {
-            let min_len_scaled_score = i32::from(self.full_query_len_u16 / 3).max(28);
-            ev_floor.min(min_len_scaled_score).max(1)
-        } else {
-            ev_floor.max(1)
-        }
+        ev_floor.max(1)
     }
 
     #[inline]
@@ -807,8 +850,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             self.db_num_seqs,
             max_possible_ev,
         );
-        let min_len_scaled_score = i32::from(self.full_query_len_u16 / 3).max(28);
-        ev_floor.min(min_len_scaled_score).max(1)
+        ev_floor.max(1)
     }
 
     #[inline]
@@ -855,18 +897,58 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     }
 
     #[inline]
+    pub(super) const fn target_comp_bias_mode(&self) -> TargetCompBiasMode {
+        TargetCompBiasMode::from_query_comp_bias(self.params.comp_bias)
+    }
+
+    #[inline]
+    pub(super) const fn is_in_widened_host_pass(&self) -> bool {
+        self.active_host_containment.is_some()
+            && self.max_centroid_len > self.native_max_centroid_len
+    }
+
+    #[inline]
     pub(super) const fn budget_tier(&self) -> GiantQueryBudgetTier {
         GiantQueryBudgetTier::from_query_len(self.query.len())
     }
 
     #[inline]
     pub(super) const fn shortlist_cap(&self) -> usize {
-        self.budget_tier().pass1_cap(self.params.pass_mode)
+        let native_cap = self.budget_tier().pass1_cap(self.params.pass_mode);
+        if self.is_in_widened_host_pass() {
+            widened_host_shortlist_cap(
+                self.query.len(),
+                self.native_max_centroid_len,
+                self.max_centroid_len,
+                WIDENED_HOST_PASS1_CELL_BUDGET,
+                SHORTLIST_CAP_SINGLE_PASS,
+                native_cap,
+            )
+        } else {
+            native_cap
+        }
     }
 
     #[inline]
     pub(super) const fn pass2_sparse_shortlist_cap(&self) -> usize {
-        self.budget_tier().pass2_sparse_cap(self.params.pass_mode)
+        let native_cap = self.budget_tier().pass2_sparse_cap(self.params.pass_mode);
+        if self.is_in_widened_host_pass() {
+            let min_cap = if SHORTLIST_CAP_SINGLE_PASS > 512 {
+                SHORTLIST_CAP_SINGLE_PASS
+            } else {
+                512
+            };
+            widened_host_shortlist_cap(
+                self.query.len(),
+                self.native_max_centroid_len,
+                self.max_centroid_len,
+                WIDENED_HOST_PASS2_SPARSE_CELL_BUDGET,
+                min_cap,
+                native_cap,
+            )
+        } else {
+            native_cap
+        }
     }
 }
 

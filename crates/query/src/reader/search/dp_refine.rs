@@ -28,6 +28,7 @@ use pvault_core::search::{
     PSSM_PROJECTED_GAP_BYTE, Pssm3MerDiagonalPrefilter, PssmAlignmentOptions,
     PssmLocalCentroidSpec, PssmProjectedMemberSlab, PssmProjectedRowMeta, PssmSeedCentroid,
     QueryKmerScorer, QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN, SeqAlignmentOptions,
+    SeqLocalCentroidSpec, TargetCompBiasMode, TargetMaskAndBiasState,
     align_pssm_local_sw_scratch_target_centroid, align_query_local_sw_scratch_target,
     compute_karlin_altschul_stats_with_num_seqs, homolog_centroid_len_bounds,
     with_tls_aligner_scratch,
@@ -750,9 +751,7 @@ struct OrphanSweepCtx<'a> {
 struct Pass2EvGateInput {
     centroid_len: u16,
     ka_e_value: f64,
-    scaled_score: i32,
     effective_pct: u8,
-    full_cov_query: u8,
     pct_id_aligned: u8,
     passes_global_cov: bool,
     policy: TwilightAcceptancePolicy,
@@ -882,17 +881,13 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 return None;
             }
         } else if self.params.min_pct_id > 0 && self.full_query_len >= 40 {
-            let min_len_scaled_score = i32::from(self.full_query_len_u16 / 3).max(28);
-            let passes_len_scaled_homolog = meta.centroid_len <= self.full_query_len_u16
-                && full_cov_query >= 60
-                && scaled_score >= min_len_scaled_score;
             let passes_global_twilight = full_cov_query >= PASS2_TWILIGHT_MIN_COV
                 && ka.e_value <= PASS2_TWILIGHT_MAX_E_VALUE;
             let passes_domain_unit = is_sub_unit_regime
                 && aln.cov_target >= 60
                 && aligned_cols >= 25
                 && ka.e_value <= MULTIDOMAIN_UNIT_MAX_E_VALUE;
-            if !passes_len_scaled_homolog && !passes_global_twilight && !passes_domain_unit {
+            if !passes_global_twilight && !passes_domain_unit {
                 return None;
             }
         } else if self.params.min_pct_id > 0 && self.full_query_len < 40 {
@@ -944,12 +939,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let twilight_ev_cap =
             if self.full_query_len < 40 && input.effective_pct >= self.params.min_pct_id {
                 PASS2_SHORT_QUERY_MAX_E_VALUE
-            } else if input.effective_pct >= self.params.min_pct_id
-                || (input.full_cov_query >= 60 && input.pct_id_aligned >= 15)
-                || (matches!(input.policy, TwilightAcceptancePolicy::PssmShortlistFloor)
-                    && input.full_cov_query >= 50
-                    && input.pct_id_aligned >= 12)
-            {
+            } else if input.pct_id_aligned >= self.params.min_pct_id {
                 PASS2_TWILIGHT_MAX_E_VALUE
             } else {
                 PASS2_DEEP_TWILIGHT_MAX_E_VALUE
@@ -959,11 +949,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         } else if !input.passes_global_cov {
             input.ka_e_value <= MULTIDOMAIN_UNIT_MAX_E_VALUE
         } else {
-            let min_len_scaled_score = i32::from(self.full_query_len_u16 / 3).max(28);
-            let passes_len_scaled_homolog = input.full_cov_query >= 60
-                && input.effective_pct >= self.params.min_pct_id
-                && input.scaled_score >= min_len_scaled_score;
-            passes_len_scaled_homolog || input.ka_e_value <= twilight_ev_cap
+            input.ka_e_value <= twilight_ev_cap
         }
     }
 
@@ -1035,9 +1021,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         if !self.passes_pass2_e_value_gate(&Pass2EvGateInput {
             centroid_len: meta.centroid_len,
             ka_e_value: ka.e_value,
-            scaled_score,
             effective_pct,
-            full_cov_query,
             pct_id_aligned: aln.pct_id_aligned,
             passes_global_cov,
             policy,
@@ -1061,15 +1045,18 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let min_score = self.min_pass1_score_for_len(meta.centroid_len);
         let aln = align_query_local_sw_scratch_target(
             self.query,
-            SeqAlignmentOptions {
-                min_pct_id: self.params.min_pct_id,
-                min_score,
-                comp_bias: self.params.comp_bias,
-                scoring_mode: self.params.scoring_mode,
-                centroid_entropy_bins: ent_bins.as_deref(),
-                precomputed_comp_bias: self.precomputed_comp_bias(),
+            SeqLocalCentroidSpec {
+                opts: SeqAlignmentOptions {
+                    min_pct_id: self.params.min_pct_id,
+                    min_score,
+                    comp_bias: self.params.comp_bias,
+                    scoring_mode: self.params.scoring_mode,
+                    centroid_entropy_bins: ent_bins.as_deref(),
+                    precomputed_comp_bias: self.precomputed_comp_bias(),
+                },
+                pass1_profile: self.hoisted_query_local_sw_pass1(),
+                target_comp_bias: self.target_comp_bias_mode(),
             },
-            self.hoisted_query_local_sw_pass1(),
             scratch,
         )?;
         self.finalize_hit(c_idx, meta, &aln, ent_bins.as_deref())
@@ -1088,17 +1075,21 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let c_len = meta.centroid_len as usize;
         let ent_bins = self.unpack_centroid_entropy(c_idx, c_len);
         let min_score = self.min_pass1_score_for_len(meta.centroid_len);
+        let target_comp_bias = self.target_comp_bias_mode();
         let Some(aln) = align_query_local_sw_scratch_target(
             self.query,
-            SeqAlignmentOptions {
-                min_pct_id: self.params.min_pct_id,
-                min_score,
-                comp_bias: self.params.comp_bias,
-                scoring_mode: self.params.scoring_mode,
-                centroid_entropy_bins: ent_bins.as_deref(),
-                precomputed_comp_bias: self.precomputed_comp_bias(),
+            SeqLocalCentroidSpec {
+                opts: SeqAlignmentOptions {
+                    min_pct_id: self.params.min_pct_id,
+                    min_score,
+                    comp_bias: self.params.comp_bias,
+                    scoring_mode: self.params.scoring_mode,
+                    centroid_entropy_bins: ent_bins.as_deref(),
+                    precomputed_comp_bias: self.precomputed_comp_bias(),
+                },
+                pass1_profile: self.hoisted_query_local_sw_pass1(),
+                target_comp_bias,
             },
-            self.hoisted_query_local_sw_pass1(),
             scratch,
         ) else {
             return;
@@ -1131,15 +1122,18 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             let sub_bias = self.precomputed_comp_bias().map(|b| &b[seg_s0..seg_e0]);
             let Some(sub_aln) = align_query_local_sw_scratch_target(
                 sub_q,
-                SeqAlignmentOptions {
-                    min_pct_id: self.params.min_pct_id,
-                    min_score,
-                    comp_bias: self.params.comp_bias,
-                    scoring_mode: self.params.scoring_mode,
-                    centroid_entropy_bins: ent_bins.as_deref(),
-                    precomputed_comp_bias: sub_bias,
+                SeqLocalCentroidSpec {
+                    opts: SeqAlignmentOptions {
+                        min_pct_id: self.params.min_pct_id,
+                        min_score,
+                        comp_bias: self.params.comp_bias,
+                        scoring_mode: self.params.scoring_mode,
+                        centroid_entropy_bins: ent_bins.as_deref(),
+                        precomputed_comp_bias: sub_bias,
+                    },
+                    pass1_profile: None,
+                    target_comp_bias,
                 },
-                None,
                 scratch,
             ) else {
                 continue;
@@ -1638,6 +1632,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                     opts,
                     min_score: min_raw_score,
                     precomputed_comp_bias: None,
+                    target_comp_bias: self.target_comp_bias_mode(),
                 },
                 scratch,
             ) else {
@@ -1707,6 +1702,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                     opts: spec.opts,
                     min_score: sub_min_raw_score,
                     precomputed_comp_bias: None,
+                    target_comp_bias: self.target_comp_bias_mode(),
                 },
                 scratch,
             ) else {
@@ -2756,10 +2752,41 @@ fn build_validated_reused_hit_index<S: VaultStorage>(
     deduped
 }
 
+#[inline]
+fn sum_self_diagonal_score(
+    query: &[Residue],
+    comp_bias: Option<&[i8]>,
+    target_bias: Option<&[i8]>,
+) -> Option<i32> {
+    let mut s_self = 0i32;
+    for (i, &res) in query.iter().enumerate() {
+        let code = res.as_usize();
+        if code >= 20 {
+            return None;
+        }
+        let q_bias = comp_bias.and_then(|b| b.get(i).copied()).unwrap_or(0);
+        let eff_bias = match target_bias {
+            Some(tb) => q_bias.min(tb.get(i).copied().unwrap_or(0)),
+            None => q_bias,
+        };
+        let d_i = i32::from(BLOSUM62_SCORES[code][code]) + i32::from(eff_bias);
+        if d_i <= 0 {
+            return None;
+        }
+        s_self = s_self.checked_add(d_i)?;
+    }
+    Some(s_self)
+}
+
 /// Certifies whether `exact_primary_anchor_cid` is algebraically guaranteed to achieve the unique
 /// global maximum Local Smith–Waterman score along the ungapped `[0, L)` self-diagonal and clear
 /// `finalize_hit` (`INV-LANE7-POOL-REDUNDANCY-ELIM-2`).
-fn certify_primary_self_skip<S: VaultStorage>(
+///
+/// When [`TargetCompBiasMode::Seg20AndLocalSlidingWindow20`] is active, fails closed (`None`)
+/// whenever any `SEG-20` low-complexity window fires on `ctx.query` (since DP masks those columns
+/// to `Residue::X`), and checks the exact symmetric envelope `min(bias_Q[i], bias_T[i])` across
+/// all `0..L`.
+pub(super) fn certify_primary_self_skip<S: VaultStorage>(
     ctx: &HomologSearchContext<'_, S>,
     exact_primary_anchor_cid: Option<ClusterId>,
     primary_in_candidates: bool,
@@ -2777,19 +2804,23 @@ fn certify_primary_self_skip<S: VaultStorage>(
         return None;
     }
     let comp_bias = ctx.precomputed_comp_bias();
-    let mut s_self = 0i32;
-    for (i, &res) in ctx.query.iter().enumerate() {
-        let code = res.as_usize();
-        if code >= 20 {
-            return None;
-        }
-        let bias = comp_bias.and_then(|b| b.get(i).copied()).unwrap_or(0);
-        let d_i = i32::from(BLOSUM62_SCORES[code][code]) + i32::from(bias);
-        if d_i <= 0 {
-            return None;
-        }
-        s_self = s_self.checked_add(d_i)?;
-    }
+    let s_self = match ctx.target_comp_bias_mode() {
+        TargetCompBiasMode::Disabled => sum_self_diagonal_score(ctx.query, comp_bias, None)?,
+        TargetCompBiasMode::Seg20AndLocalSlidingWindow20 => with_tls_aligner_scratch(|scratch| {
+            let (state, target_bias) = scratch.prepare_target_seg20_and_comp_bias(ctx.query);
+            match state {
+                TargetMaskAndBiasState::MaskedOnly | TargetMaskAndBiasState::MaskedAndBiased => {
+                    None
+                }
+                TargetMaskAndBiasState::Clean => {
+                    sum_self_diagonal_score(ctx.query, comp_bias, None)
+                }
+                TargetMaskAndBiasState::BiasOnly => {
+                    sum_self_diagonal_score(ctx.query, comp_bias, Some(target_bias))
+                }
+            }
+        })?,
+    };
     if s_self < ctx.min_pass1_score_for_len(l_u16).max(1) {
         return None;
     }
