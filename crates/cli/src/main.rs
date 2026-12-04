@@ -5,7 +5,8 @@ mod commands_search;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
-    cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_topo_train, cmd_extract_vep_train, cmd_ingest,
+    cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_topo_train, cmd_extract_vep_targets,
+    cmd_extract_vep_train, cmd_ingest,
     cmd_ingest_3d, cmd_ingest_taxonomy, cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query,
     cmd_refresh_pdom, cmd_score_dms, cmd_train_3di,
 };
@@ -1370,6 +1371,40 @@ pub(crate) struct ExtractVepTrainArgs {
     pub(crate) json: bool,
 }
 
+#[derive(Args, Debug)]
+pub(crate) struct ExtractVepTargetsArgs {
+    /// Tab-separated targets list (`accession\tseq\tp3d_hint\tuniprot_ac\ttax_id`)
+    #[arg(long)]
+    pub(crate) targets_tsv: PathBuf,
+    /// Structural `.p3d` vault path (`structures.p3d`)
+    #[arg(long)]
+    pub(crate) p3d: PathBuf,
+    /// Primary `UniRef30` `.pvault` path (MSA shells, coevolution, deep targets)
+    #[arg(long)]
+    pub(crate) u30_vault: PathBuf,
+    /// Reviewed Swiss-Prot `.pvault` path (provenance cluster lookup)
+    #[arg(long)]
+    pub(crate) sprot_vault: PathBuf,
+    /// NCBI Taxonomy `.pvtax` side-table path
+    #[arg(long)]
+    pub(crate) tax: PathBuf,
+    /// Optional `Pfam-A` `.pvault` path (low-Neff MSA fallback)
+    #[arg(long)]
+    pub(crate) pfam_vault: Option<PathBuf>,
+    /// Output directory where 64B-aligned `PVVSHD01` shards, `manifest.json`, and `targets_report.json` are committed
+    #[arg(long)]
+    pub(crate) out_dir: PathBuf,
+    /// Maximum uncompressed size in MiB per flushed `PVVSHD01` shard (default `512`)
+    #[arg(long, default_value_t = 512)]
+    pub(crate) max_shard_mb: u64,
+    /// Worker thread count for parallel feature extraction (default `6`)
+    #[arg(long, default_value_t = 6)]
+    pub(crate) threads: usize,
+    /// Emit structured JSON resolution report to stdout
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
@@ -1421,6 +1456,9 @@ enum Commands {
     /// Extract commercial-clean unsupervised 64B-aligned `PVVSHD01` multimodal VEP training shards with 5-fold unseen-fold transitive CV
     #[command(name = "extract-vep-train", visible_alias = "extract_vep_train")]
     ExtractVepTrain(ExtractVepTrainArgs),
+    /// Extract a 64B-aligned `PVVSHD01` multimodal shard for an explicit list of target proteins (`--targets-tsv`)
+    #[command(name = "extract-vep-targets", visible_alias = "extract_vep_targets")]
+    ExtractVepTargets(ExtractVepTargetsArgs),
     /// Score `ProteinGym`-compatible DMS or clinical substitution/indel manifests in standalone (`.a2m`/`.pdb`) or live vault mode
     #[command(name = "score-dms", visible_alias = "score_dms")]
     ScoreDms(ScoreDmsArgs),
@@ -1470,6 +1508,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Train3di(ref args) => cmd_train_3di(args),
         Commands::ExtractTopoTrain(ref args) => cmd_extract_topo_train(args),
         Commands::ExtractVepTrain(ref args) => cmd_extract_vep_train(args),
+        Commands::ExtractVepTargets(ref args) => cmd_extract_vep_targets(args),
         Commands::ScoreDms(ref args) => cmd_score_dms(args, explicit_p3d, explicit_mpnn_dir),
     }
 }

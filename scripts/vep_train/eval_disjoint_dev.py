@@ -1,0 +1,865 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Turnkey 3-regime evaluator for the non-ProteinGym Disjoint Mutation Dev Set
+(Axis 1: S669 experimental ddG; Axis 2: Disjoint ClinVar 50 human genes).
+
+Supports scoring EITHER:
+  - A zero-copy 64B-aligned exported `.pvvep` binary (`MmapPvvepModel` + pure-NumPy BLIS
+    inference — strictly zero top-level or runtime `torch` imports!), OR
+  - A PyTorch `.pt` checkpoint (`best.pt` / `last.pt`, using EMA weights by default).
+
+Evaluates all 3 regimes (`3d_plus_msa`, `3d_only`, `msa_only`) on the identical bimodal
+cohort (`has_3d && has_msa`) and reports sliced metrics for:
+  - `all`: full ProteinGym-disjoint dev panel (`max_id_to_proteingym < 0.30`)
+  - `unseen_fold_only`: proteins in `fold_1_val` or `not_in_pvvshd01`
+  - `unseen_strict_30pct`: `unseen_fold_only` AND `max_id_to_train_folds < 0.30`
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import csv
+from dataclasses import dataclass
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+
+from .constants import (
+    AA_ALPHABET,
+    AuxPresenceFlags,
+    ModalityRegime,
+    NUM_AA_CHANNELS,
+)
+from .dataset import PvvshdCorpus
+from .export_pvvep import (
+    MmapPvvepModel,
+    load_checkpoint_weights_for_export,
+    numpy_infer_pvvep,
+    numpy_single_mutant_delta_e,
+)
+from .features import (
+    CompactSampleRecord,
+    DualGraphConfig,
+    ModalityDropoutConfig,
+    build_compact_sample_numpy,
+)
+
+AA_TO_IDX: dict[str, int] = {aa: i for i, aa in enumerate(AA_ALPHABET)}
+
+REGIME_SPECS: tuple[tuple[str, ModalityRegime], ...] = (
+    ("3d_plus_msa", ModalityRegime.DUAL_3D_MSA),
+    ("3d_only", ModalityRegime.STRUCT_3D_ONLY),
+    ("msa_only", ModalityRegime.MSA_ONLY),
+)
+
+
+# ---------------------------------------------------------------------------
+# Pure-NumPy Ranking, Correlation, Calibration & Classification Metrics
+# ---------------------------------------------------------------------------
+
+
+def _average_ranks_numpy(x: np.ndarray) -> np.ndarray:
+    """Computes exact 1-based average ranks handling ties in O(N log N) pure NumPy."""
+    arr = np.asarray(x, dtype=np.float64)
+    n = arr.size
+    order = np.argsort(arr, kind="mergesort")
+    sorted_vals = arr[order]
+    edges = np.flatnonzero(
+        np.concatenate(([True], sorted_vals[1:] != sorted_vals[:-1], [True]))
+    )
+    avg_ranks = 0.5 * (edges[:-1] + edges[1:] - 1) + 1.0
+    ranks_sorted = np.repeat(avg_ranks, np.diff(edges))
+    ranks = np.empty(n, dtype=np.float64)
+    ranks[order] = ranks_sorted
+    return ranks
+
+
+def compute_pearson_numpy(x: np.ndarray, y: np.ndarray) -> float | None:
+    """Computes exact Pearson r in pure NumPy; returns None if <2 finite points or zero variance."""
+    a = np.asarray(x, dtype=np.float64)
+    b = np.asarray(y, dtype=np.float64)
+    valid = np.isfinite(a) & np.isfinite(b)
+    a = a[valid]
+    b = b[valid]
+    if a.size < 2:
+        return None
+    da = a - float(a.mean())
+    db = b - float(b.mean())
+    denom = math.sqrt(float(np.dot(da, da)) * float(np.dot(db, db)))
+    if denom <= 0.0 or not math.isfinite(denom):
+        return None
+    return float(np.clip(float(np.dot(da, db)) / denom, -1.0, 1.0))
+
+
+def compute_spearman_numpy(x: np.ndarray, y: np.ndarray) -> float | None:
+    """Computes exact tie-corrected Spearman rho in pure NumPy."""
+    a = np.asarray(x, dtype=np.float64)
+    b = np.asarray(y, dtype=np.float64)
+    valid = np.isfinite(a) & np.isfinite(b)
+    a = a[valid]
+    b = b[valid]
+    if a.size < 2:
+        return None
+    ra = _average_ranks_numpy(a)
+    rb = _average_ranks_numpy(b)
+    return compute_pearson_numpy(ra, rb)
+
+
+def compute_rmse_numpy(pred: np.ndarray, target: np.ndarray) -> float | None:
+    """Computes raw root-mean-square error over finite pairs."""
+    p = np.asarray(pred, dtype=np.float64)
+    t = np.asarray(target, dtype=np.float64)
+    valid = np.isfinite(p) & np.isfinite(t)
+    if not bool(valid.any()):
+        return None
+    diff = p[valid] - t[valid]
+    return float(math.sqrt(float(np.mean(diff * diff))))
+
+
+def compute_zscore_rmse_numpy(pred: np.ndarray, target: np.ndarray) -> float | None:
+    """Computes scale-free RMSE between z-scored predictions and z-scored targets
+    (equals `sqrt(2 * (1 - r))`, directly reflecting sign-consistent linear agreement)."""
+    p = np.asarray(pred, dtype=np.float64)
+    t = np.asarray(target, dtype=np.float64)
+    valid = np.isfinite(p) & np.isfinite(t)
+    p = p[valid]
+    t = t[valid]
+    if p.size < 2:
+        return None
+    sp = float(p.std())
+    st = float(t.std())
+    if sp <= 0.0 or st <= 0.0:
+        return None
+    zp = (p - float(p.mean())) / sp
+    zt = (t - float(t.mean())) / st
+    diff = zp - zt
+    return float(math.sqrt(float(np.mean(diff * diff))))
+
+
+def compute_auroc_numpy(scores: np.ndarray, labels: np.ndarray) -> float | None:
+    """Vectorized exact tie-corrected Mann-Whitney U AUROC in pure NumPy."""
+    y = np.asarray(labels, dtype=np.bool_)
+    s = np.asarray(scores, dtype=np.float64)
+    valid = np.isfinite(s)
+    y = y[valid]
+    s = s[valid]
+    n_pos = int(y.sum())
+    n_neg = int(y.size - n_pos)
+    if n_pos == 0 or n_neg == 0:
+        return None
+    ranks = _average_ranks_numpy(s)
+    pos_rank_sum = float(ranks[y].sum())
+    auc = (pos_rank_sum - 0.5 * n_pos * (n_pos + 1)) / float(n_pos * n_neg)
+    return float(np.clip(auc, 0.0, 1.0))
+
+
+def compute_auprc_numpy(scores: np.ndarray, labels: np.ndarray) -> float | None:
+    """Exact tie-safe Average Precision (AUPRC) matching `sklearn.metrics.average_precision_score`."""
+    y = np.asarray(labels, dtype=np.bool_)
+    s = np.asarray(scores, dtype=np.float64)
+    valid = np.isfinite(s)
+    y = y[valid]
+    s = s[valid]
+    n_pos = int(y.sum())
+    if n_pos == 0 or n_pos == y.size:
+        return None
+    # Sort descending by score; aggregate tied-score groups identically to sklearn precision_recall_curve
+    order = np.argsort(-s, kind="mergesort")
+    s_desc = s[order]
+    y_desc = y[order].astype(np.float64)
+    distinct = np.flatnonzero(np.concatenate((s_desc[:-1] != s_desc[1:], [True])))
+    tps = np.cumsum(y_desc)[distinct]
+    totals = (distinct + 1).astype(np.float64)
+    precision = tps / totals
+    recall = tps / float(n_pos)
+    recall_prev = np.concatenate(([0.0], recall[:-1]))
+    ap = float(np.sum((recall - recall_prev) * precision))
+    return float(np.clip(ap, 0.0, 1.0))
+
+
+# ---------------------------------------------------------------------------
+# Dev Panel Data Structures & Loader
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DevProteinMeta:
+    accession: str
+    axis: str  # "s669" or "clinvar"
+    gene_or_protein: str
+    uniprot_ac: str
+    seq_len: int
+    has_3d: bool
+    has_msa: bool
+    pvvshd01_fold: str
+    is_fold_held_out: bool
+    max_id_to_train_folds: float
+    is_unseen_strict: bool
+    max_id_to_proteingym: float
+
+
+@dataclass(frozen=True)
+class S669Mutation:
+    accession: str
+    wt_aa: str
+    pos_1based: int
+    mut_aa: str
+    ddg_exp: float
+
+
+@dataclass(frozen=True)
+class ClinVarMutation:
+    accession: str
+    gene: str
+    wt_aa: str
+    pos_1based: int
+    mut_aa: str
+    label: int  # 1 = Pathogenic, 0 = Benign
+    star_tier: int
+
+
+@dataclass(frozen=True)
+class DisjointDevDataset:
+    dev_dir: Path
+    pvvshd01_dir: Path
+    manifest: dict[str, Any]
+    proteins: dict[str, DevProteinMeta]
+    s669_mutations: tuple[S669Mutation, ...]
+    clinvar_mutations: tuple[ClinVarMutation, ...]
+
+
+def load_disjoint_dev_dataset(dev_dir: str | Path) -> DisjointDevDataset:
+    """Loads `manifest.json`, `dev_proteins.csv`, `s669_disjoint.csv`, and `clinvar_disjoint_50.csv`."""
+    root = Path(dev_dir)
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing dev set manifest: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    pvvshd_rel = manifest.get("pvvshd01_shards_dir", "pvvshd01")
+    pvvshd_dir = root / pvvshd_rel
+    if not (pvvshd_dir / "manifest.json").is_file():
+        raise FileNotFoundError(f"Missing pre-extracted PVVSHD01 shard dir: {pvvshd_dir}")
+
+    proteins: dict[str, DevProteinMeta] = {}
+    with (root / "dev_proteins.csv").open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            acc = row["accession"].strip()
+            proteins[acc] = DevProteinMeta(
+                accession=acc,
+                axis=row["axis"].strip(),
+                gene_or_protein=row["gene_or_protein"].strip(),
+                uniprot_ac=row["uniprot_ac"].strip(),
+                seq_len=int(row["seq_len"]),
+                has_3d=bool(int(row["has_3d"])),
+                has_msa=bool(int(row["has_msa"])),
+                pvvshd01_fold=row["pvvshd01_fold"].strip(),
+                is_fold_held_out=bool(int(row["is_fold_held_out"])),
+                max_id_to_train_folds=float(row["max_id_to_train_folds"]),
+                is_unseen_strict=bool(int(row["is_unseen_strict"])),
+                max_id_to_proteingym=float(row["max_id_to_proteingym"]),
+            )
+
+    s669_muts: list[S669Mutation] = []
+    with (root / "s669_disjoint.csv").open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            s669_muts.append(
+                S669Mutation(
+                    accession=row["accession"].strip(),
+                    wt_aa=row["wt_aa"].strip().upper(),
+                    pos_1based=int(row["pos_1based"]),
+                    mut_aa=row["mut_aa"].strip().upper(),
+                    ddg_exp=float(row["ddg_exp"]),
+                )
+            )
+
+    clin_muts: list[ClinVarMutation] = []
+    with (root / "clinvar_disjoint_50.csv").open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            clin_muts.append(
+                ClinVarMutation(
+                    accession=row["accession"].strip(),
+                    gene=row["gene"].strip(),
+                    wt_aa=row["wt_aa"].strip().upper(),
+                    pos_1based=int(row["pos_1based"]),
+                    mut_aa=row["mut_aa"].strip().upper(),
+                    label=int(row["label"]),
+                    star_tier=int(row.get("star_tier", 1)),
+                )
+            )
+
+    return DisjointDevDataset(
+        dev_dir=root,
+        pvvshd01_dir=pvvshd_dir,
+        manifest=manifest,
+        proteins=proteins,
+        s669_mutations=tuple(s669_muts),
+        clinvar_mutations=tuple(clin_muts),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Dual-Backend Single-Mutant Delta-E Scorers (Zero-PyTorch .pvvep OR .pt)
+# ---------------------------------------------------------------------------
+
+
+def _score_samples_pvvep_numpy(
+    mmap_model: MmapPvvepModel,
+    samples: list[CompactSampleRecord],
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Scores every protein via pure-NumPy `MmapPvvepModel`, returning `{acc: (delta_e[L,20], aa_u8[L])}`."""
+    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for sample in samples:
+        h_np, j_np, _ = numpy_infer_pvvep(mmap_model, sample)
+        de = numpy_single_mutant_delta_e(h_np, j_np, sample.nbr_idx, sample.edge_mask, sample.aa_u8)
+        out[sample.accession] = (de, sample.aa_u8.copy())
+    return out
+
+
+def _load_pytorch_checkpoint_model(
+    ckpt_path: Path,
+    *,
+    use_raw_weights: bool = False,
+    device_str: str = "auto",
+    amp_mode: str = "none",
+) -> tuple[Any, Any, dict[str, Any]]:
+    """Lazily imports PyTorch and loads `VepPottsGnn` once (EMA weights by default)."""
+    import torch
+
+    from .model import VepModelConfig, VepPottsGnn
+
+    if device_str == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(device_str)
+
+    payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ref_cfg, np_sd = load_checkpoint_weights_for_export(ckpt_path, use_raw_weights=use_raw_weights)
+    cfg = VepModelConfig.from_dict(ref_cfg)
+    model = VepPottsGnn(cfg)
+    missing, unexpected = model.load_state_dict(
+        {k: torch.from_numpy(v.copy()) for k, v in np_sd.items()},
+        strict=False,
+    )
+    non_aux_missing = [k for k in missing if not k.startswith("aux_")]
+    if non_aux_missing or unexpected:
+        raise ValueError(
+            f"Checkpoint weight mismatch: missing={non_aux_missing}, unexpected={unexpected}"
+        )
+    model.to(device)
+    model.eval()
+
+    weights_source = (
+        "raw"
+        if use_raw_weights or payload.get("ema_state_dict") is None
+        else "ema"
+    )
+    model_meta = {
+        "backend": "pytorch_checkpoint",
+        "path": str(ckpt_path),
+        "weights_source": weights_source,
+        "epoch": payload.get("epoch"),
+        "global_step": payload.get("global_step"),
+        "device": str(device),
+        "amp": amp_mode,
+        "model_config": ref_cfg,
+    }
+    return model, device, model_meta
+
+
+def _score_samples_pytorch_model(
+    model: Any,
+    device: Any,
+    samples: list[CompactSampleRecord],
+    *,
+    amp_mode: str = "none",
+    max_tokens: int = 8_192,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Scores length-sorted token-budgeted batches with an already-loaded `VepPottsGnn`."""
+    import torch
+
+    from .features import collate_vep_batch
+    from .model import score_single_mutant_delta_e
+
+    ordered = sorted(samples, key=lambda s: s.seq_len)
+    batches: list[list[CompactSampleRecord]] = []
+    cur: list[CompactSampleRecord] = []
+    for s in ordered:
+        new_max = max((x.seq_len for x in cur), default=0)
+        new_max = max(new_max, s.seq_len)
+        if cur and (len(cur) + 1) * new_max > max_tokens:
+            batches.append(cur)
+            cur = [s]
+        else:
+            cur.append(s)
+    if cur:
+        batches.append(cur)
+
+    use_bf16 = amp_mode == "bf16" and device.type == "cuda"
+    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    with torch.no_grad():
+        for b_samples in batches:
+            batch_cpu = collate_vep_batch(b_samples)
+            batch = {
+                k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+                for k, v in batch_cpu.items()
+            }
+            with torch.amp.autocast(
+                device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16
+            ):
+                outputs = model(batch, return_aux=False)
+            de_batch = score_single_mutant_delta_e(
+                outputs.h_i.to(torch.float32),
+                outputs.J_ij.to(torch.float32),
+                batch["nbr_idx"],
+                batch["edge_mask"],
+                batch["aa_u8"],
+            ).cpu().numpy()
+            for bi, s in enumerate(b_samples):
+                out[s.accession] = (de_batch[bi, : s.seq_len].copy(), s.aa_u8.copy())
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Axis Scoring & Cohort Slicing
+# ---------------------------------------------------------------------------
+
+
+def _evaluate_s669_slice(
+    mutations: list[S669Mutation],
+    score_map: dict[str, tuple[np.ndarray, np.ndarray]],
+    allowed_accs: set[str],
+) -> dict[str, Any]:
+    """Evaluates S669 thermostability mutations (`+delta_e` vs `ddg_exp`, higher = more stable)."""
+    by_prot: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    pooled_pred: list[float] = []
+    pooled_ddg: list[float] = []
+    wt_mismatches = 0
+
+    for m in mutations:
+        if m.accession not in allowed_accs or m.accession not in score_map:
+            continue
+        de_mat, aa_u8 = score_map[m.accession]
+        pos0 = m.pos_1based - 1
+        wt_idx = AA_TO_IDX.get(m.wt_aa, -1)
+        mut_idx = AA_TO_IDX.get(m.mut_aa, -1)
+        if not (0 <= pos0 < de_mat.shape[0]) or wt_idx < 0 or mut_idx < 0:
+            wt_mismatches += 1
+            continue
+        if int(aa_u8[pos0]) != wt_idx:
+            wt_mismatches += 1
+            continue
+        pred = float(de_mat[pos0, mut_idx])
+        by_prot[m.accession].append((pred, m.ddg_exp))
+        pooled_pred.append(pred)
+        pooled_ddg.append(m.ddg_exp)
+
+    if wt_mismatches > 0:
+        raise ValueError(f"S669 WT residue mismatch count={wt_mismatches} (must be 0)")
+
+    p_arr = np.asarray(pooled_pred, dtype=np.float64)
+    y_arr = np.asarray(pooled_ddg, dtype=np.float64)
+
+    per_prot_rho: list[float] = []
+    per_prot_r: list[float] = []
+    for pairs in by_prot.values():
+        if len(pairs) < 3:
+            continue
+        px = np.asarray([u[0] for u in pairs], dtype=np.float64)
+        py = np.asarray([u[1] for u in pairs], dtype=np.float64)
+        rho = compute_spearman_numpy(px, py)
+        if rho is not None:
+            per_prot_rho.append(rho)
+        rr = compute_pearson_numpy(px, py)
+        if rr is not None:
+            per_prot_r.append(rr)
+
+    return {
+        "num_proteins": len(by_prot),
+        "num_proteins_ge3_muts": len(per_prot_rho),
+        "num_mutations": int(p_arr.size),
+        "spearman_pooled": compute_spearman_numpy(p_arr, y_arr),
+        "spearman_per_protein_mean": (
+            float(np.mean(per_prot_rho)) if per_prot_rho else None
+        ),
+        "pearson_pooled": compute_pearson_numpy(p_arr, y_arr),
+        "pearson_per_protein_mean": float(np.mean(per_prot_r)) if per_prot_r else None,
+        "rmse_raw": compute_rmse_numpy(p_arr, y_arr),
+        "rmse_zscored": compute_zscore_rmse_numpy(p_arr, y_arr),
+    }
+
+
+def _evaluate_clinvar_slice(
+    mutations: list[ClinVarMutation],
+    score_map: dict[str, tuple[np.ndarray, np.ndarray]],
+    allowed_accs: set[str],
+) -> dict[str, Any]:
+    """Evaluates Disjoint ClinVar (`-delta_e` pathogenicity score vs `label=1 Pathogenic / 0 Benign`)."""
+    by_gene: dict[str, list[tuple[float, int]]] = defaultdict(list)
+    pooled_score: list[float] = []
+    pooled_label: list[int] = []
+    wt_mismatches = 0
+
+    for m in mutations:
+        if m.accession not in allowed_accs or m.accession not in score_map:
+            continue
+        de_mat, aa_u8 = score_map[m.accession]
+        pos0 = m.pos_1based - 1
+        wt_idx = AA_TO_IDX.get(m.wt_aa, -1)
+        mut_idx = AA_TO_IDX.get(m.mut_aa, -1)
+        if not (0 <= pos0 < de_mat.shape[0]) or wt_idx < 0 or mut_idx < 0:
+            wt_mismatches += 1
+            continue
+        if int(aa_u8[pos0]) != wt_idx:
+            wt_mismatches += 1
+            continue
+        path_score = -float(de_mat[pos0, mut_idx])
+        by_gene[m.accession].append((path_score, m.label))
+        pooled_score.append(path_score)
+        pooled_label.append(m.label)
+
+    if wt_mismatches > 0:
+        raise ValueError(f"ClinVar WT residue mismatch count={wt_mismatches} (must be 0)")
+
+    s_arr = np.asarray(pooled_score, dtype=np.float64)
+    y_arr = np.asarray(pooled_label, dtype=np.int64)
+
+    per_gene_auroc: list[float] = []
+    per_gene_auprc: list[float] = []
+    per_gene_rho: list[float] = []
+    for pairs in by_gene.values():
+        gs = np.asarray([u[0] for u in pairs], dtype=np.float64)
+        gy = np.asarray([u[1] for u in pairs], dtype=np.int64)
+        auc = compute_auroc_numpy(gs, gy)
+        if auc is not None:
+            per_gene_auroc.append(auc)
+        ap = compute_auprc_numpy(gs, gy)
+        if ap is not None:
+            per_gene_auprc.append(ap)
+        rho = compute_spearman_numpy(gs, gy)
+        if rho is not None:
+            per_gene_rho.append(rho)
+
+    return {
+        "num_genes": len(by_gene),
+        "num_genes_evaluable_auroc": len(per_gene_auroc),
+        "num_variants": int(y_arr.size),
+        "num_pathogenic": int((y_arr == 1).sum()),
+        "num_benign": int((y_arr == 0).sum()),
+        "auroc_per_gene_mean": float(np.mean(per_gene_auroc)) if per_gene_auroc else None,
+        "auroc_pooled": compute_auroc_numpy(s_arr, y_arr),
+        "auprc_per_gene_mean": float(np.mean(per_gene_auprc)) if per_gene_auprc else None,
+        "auprc_pooled": compute_auprc_numpy(s_arr, y_arr),
+        "spearman_per_gene_mean": float(np.mean(per_gene_rho)) if per_gene_rho else None,
+        "spearman_pooled": compute_spearman_numpy(s_arr, y_arr),
+    }
+
+
+def evaluate_disjoint_dev(
+    *,
+    dev_dir: str | Path,
+    pvvep_path: str | Path | None = None,
+    checkpoint_path: str | Path | None = None,
+    use_raw_weights: bool = False,
+    device: str = "auto",
+    amp: str = "none",
+    max_tokens: int = 8_192,
+    out_preds_csv: str | Path | None = None,
+) -> dict[str, Any]:
+    """Runs full 3-regime evaluation across S669 and Disjoint ClinVar 50 on the identical bimodal cohort."""
+    if (pvvep_path is None) == (checkpoint_path is None):
+        raise ValueError("Provide exactly one of `pvvep_path` or `checkpoint_path`")
+
+    t0 = time.perf_counter()
+    ds = load_disjoint_dev_dataset(dev_dir)
+
+    # Determine DualGraphConfig directly from the model header / config
+    torch_model: Any = None
+    torch_device: Any = None
+    if pvvep_path is not None:
+        mmap_model = MmapPvvepModel(pvvep_path)
+        hdr = mmap_model.header
+        graph_cfg = DualGraphConfig.for_k(
+            k_neighbors=hdr.k_neighbors,
+            num_rbf=hdr.num_rbf,
+            max_rel_pos=hdr.max_rel_pos,
+        )
+        model_meta: dict[str, Any] = {
+            "backend": "pvvep01_numpy_mmap",
+            "path": str(Path(pvvep_path)),
+            "num_members": hdr.num_members,
+            "hidden_dim": hdr.hidden_dim,
+            "num_layers": hdr.num_layers,
+            "k_neighbors": hdr.k_neighbors,
+            "payload_sha256_hex": hdr.payload_sha256.hex(),
+        }
+    else:
+        assert checkpoint_path is not None
+        mmap_model = None
+        torch_model, torch_device, model_meta = _load_pytorch_checkpoint_model(
+            Path(checkpoint_path),
+            use_raw_weights=use_raw_weights,
+            device_str=device,
+            amp_mode=amp,
+        )
+        ref_cfg = model_meta["model_config"]
+        graph_cfg = DualGraphConfig.for_k(
+            k_neighbors=int(ref_cfg["k_neighbors"]),
+            num_rbf=int(ref_cfg["num_rbf"]),
+            max_rel_pos=int(ref_cfg["max_rel_pos"]),
+        )
+
+    # Materialize compact samples for all 3 regimes on the IDENTICAL bimodal cohort (has_3d && has_msa)
+    bimodal_accs: set[str] = set()
+    samples_by_regime: dict[str, list[CompactSampleRecord]] = {r: [] for r, _ in REGIME_SPECS}
+    drop_cfg = ModalityDropoutConfig()
+
+    try:
+        with PvvshdCorpus(ds.pvvshd01_dir) as corpus:
+            for idx in range(len(corpus)):
+                view = corpus[idx]
+                acc = view.accession
+                flags = int(view.record["aux_flags"])
+                has_3d = (flags & int(AuxPresenceFlags.HAS_3D_COORDS)) != 0
+                has_msa = (flags & int(AuxPresenceFlags.HAS_MSA)) != 0
+                if acc in ds.proteins and has_3d and has_msa:
+                    bimodal_accs.add(acc)
+                    for r_name, r_enum in REGIME_SPECS:
+                        samples_by_regime[r_name].append(
+                            build_compact_sample_numpy(
+                                view,
+                                is_training=False,
+                                forced_regime=r_enum,
+                                graph_cfg=graph_cfg,
+                                dropout_cfg=drop_cfg,
+                            )
+                        )
+                del view
+
+        # Cohort slices (all intersected with the identical bimodal cohort!)
+        s669_slices = {
+            "all": {
+                acc for acc in bimodal_accs if ds.proteins[acc].axis == "s669"
+            },
+            "unseen_fold_only": {
+                acc
+                for acc in bimodal_accs
+                if ds.proteins[acc].axis == "s669" and ds.proteins[acc].is_fold_held_out
+            },
+            "unseen_strict_30pct": {
+                acc
+                for acc in bimodal_accs
+                if ds.proteins[acc].axis == "s669" and ds.proteins[acc].is_unseen_strict
+            },
+        }
+        clin_slices = {
+            "all": {
+                acc for acc in bimodal_accs if ds.proteins[acc].axis == "clinvar"
+            },
+            "unseen_fold_only": {
+                acc
+                for acc in bimodal_accs
+                if ds.proteins[acc].axis == "clinvar" and ds.proteins[acc].is_fold_held_out
+            },
+            "unseen_strict_30pct": {
+                acc
+                for acc in bimodal_accs
+                if ds.proteins[acc].axis == "clinvar" and ds.proteins[acc].is_unseen_strict
+            },
+        }
+
+        regime_results: dict[str, Any] = {}
+        regime_score_maps: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
+
+        for r_name, _ in REGIME_SPECS:
+            tr = time.perf_counter()
+            if mmap_model is not None:
+                smap = _score_samples_pvvep_numpy(mmap_model, samples_by_regime[r_name])
+            else:
+                smap = _score_samples_pytorch_model(
+                    torch_model,
+                    torch_device,
+                    samples_by_regime[r_name],
+                    amp_mode=amp,
+                    max_tokens=max_tokens,
+                )
+            regime_score_maps[r_name] = smap
+            regime_results[r_name] = {
+                "elapsed_secs": round(time.perf_counter() - tr, 3),
+                "s669": {
+                    sl_name: _evaluate_s669_slice(
+                        list(ds.s669_mutations), smap, sl_accs
+                    )
+                    for sl_name, sl_accs in s669_slices.items()
+                },
+                "clinvar_disjoint_50": {
+                    sl_name: _evaluate_clinvar_slice(
+                        list(ds.clinvar_mutations), smap, sl_accs
+                    )
+                    for sl_name, sl_accs in clin_slices.items()
+                },
+            }
+    finally:
+        if mmap_model is not None:
+            mmap_model.close()
+
+    if out_preds_csv is not None:
+        _write_predictions_csv(Path(out_preds_csv), ds, bimodal_accs, regime_score_maps)
+
+    return {
+        "schema_version": "VEP_DISJOINT_DEV_EVAL_V1",
+        "dev_dir": str(ds.dev_dir),
+        "model": model_meta,
+        "strictly_non_proteingym": True,
+        "max_id_to_proteingym_overall": ds.manifest.get("max_id_to_proteingym_overall"),
+        "bimodal_cohort_counts": {
+            "s669_all": len(s669_slices["all"]),
+            "s669_unseen_fold_only": len(s669_slices["unseen_fold_only"]),
+            "s669_unseen_strict_30pct": len(s669_slices["unseen_strict_30pct"]),
+            "clinvar_all": len(clin_slices["all"]),
+            "clinvar_unseen_fold_only": len(clin_slices["unseen_fold_only"]),
+            "clinvar_unseen_strict_30pct": len(clin_slices["unseen_strict_30pct"]),
+        },
+        "sign_conventions": ds.manifest.get("sign_conventions", {}),
+        "total_elapsed_secs": round(time.perf_counter() - t0, 3),
+        "regimes": regime_results,
+    }
+
+
+def _write_predictions_csv(
+    out_path: Path,
+    ds: DisjointDevDataset,
+    bimodal_accs: set[str],
+    regime_score_maps: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]],
+) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow([
+            "axis", "accession", "gene_or_protein", "mutation", "target_value",
+            "pvvshd01_fold", "is_fold_held_out", "is_unseen_strict",
+            "delta_e_3d_plus_msa", "delta_e_3d_only", "delta_e_msa_only",
+        ])
+        for m in ds.s669_mutations:
+            if m.accession not in bimodal_accs:
+                continue
+            pm = ds.proteins[m.accession]
+            pos0 = m.pos_1based - 1
+            mi = AA_TO_IDX[m.mut_aa]
+            vals = [float(regime_score_maps[r][m.accession][0][pos0, mi]) for r, _ in REGIME_SPECS]
+            w.writerow([
+                "s669", m.accession, pm.gene_or_protein, f"{m.wt_aa}{m.pos_1based}{m.mut_aa}",
+                f"{m.ddg_exp:.5f}", pm.pvvshd01_fold, int(pm.is_fold_held_out), int(pm.is_unseen_strict),
+                *(f"{v:.6f}" for v in vals),
+            ])
+        for m in ds.clinvar_mutations:
+            if m.accession not in bimodal_accs:
+                continue
+            pm = ds.proteins[m.accession]
+            pos0 = m.pos_1based - 1
+            mi = AA_TO_IDX[m.mut_aa]
+            vals = [float(regime_score_maps[r][m.accession][0][pos0, mi]) for r, _ in REGIME_SPECS]
+            w.writerow([
+                "clinvar", m.accession, pm.gene_or_protein, f"{m.wt_aa}{m.pos_1based}{m.mut_aa}",
+                str(m.label), pm.pvvshd01_fold, int(pm.is_fold_held_out), int(pm.is_unseen_strict),
+                *(f"{v:.6f}" for v in vals),
+            ])
+
+
+def _fmt(v: float | None, digits: int = 4) -> str:
+    return "   N/A" if v is None else f"{v:+.{digits}f}" if digits == 4 and v < 0 else f"{v:.{digits}f}"
+
+
+def _print_summary_table(report: dict[str, Any]) -> None:
+    m = report["model"]
+    print(
+        f"\n=== PVVEP01 Disjoint Mutation Dev Set Evaluation "
+        f"({m.get('backend')}, {report['total_elapsed_secs']:.2f}s) ==="
+    )
+    print(f"  Model:   {m.get('path')}")
+    print(f"  Dev Dir: {report['dev_dir']} (max_id_to_proteingym={report['max_id_to_proteingym_overall']})")
+
+    print("\n--- Axis 1: Disjoint S669 Thermostability (+delta_e vs ddG_unfolding) ---")
+    print(
+        f"{'Regime':<13} {'Slice':<20} {'Prots':>5} {'Muts':>5} "
+        f"{'Sp(pool)':>9} {'Sp(mean)':>9} {'r(pool)':>9} {'RMSE(z)':>8}"
+    )
+    for r_name, _ in REGIME_SPECS:
+        for sl in ("all", "unseen_fold_only", "unseen_strict_30pct"):
+            s = report["regimes"][r_name]["s669"][sl]
+            print(
+                f"{r_name:<13} {sl:<20} {s['num_proteins']:5d} {s['num_mutations']:5d} "
+                f"{_fmt(s['spearman_pooled']):>9} {_fmt(s['spearman_per_protein_mean']):>9} "
+                f"{_fmt(s['pearson_pooled']):>9} {_fmt(s['rmse_zscored']):>8}"
+            )
+
+    print("\n--- Axis 2: Disjoint ClinVar 50 Human Genes (-delta_e vs Pathogenic=1/Benign=0) ---")
+    print(
+        f"{'Regime':<13} {'Slice':<20} {'Genes':>5} {'Vars':>5} "
+        f"{'AUROC(g)':>9} {'AUROC(p)':>9} {'AUPRC(g)':>9} {'Sp(g)':>9}"
+    )
+    for r_name, _ in REGIME_SPECS:
+        for sl in ("all", "unseen_fold_only", "unseen_strict_30pct"):
+            c = report["regimes"][r_name]["clinvar_disjoint_50"][sl]
+            print(
+                f"{r_name:<13} {sl:<20} {c['num_genes']:5d} {c['num_variants']:5d} "
+                f"{_fmt(c['auroc_per_gene_mean']):>9} {_fmt(c['auroc_pooled']):>9} "
+                f"{_fmt(c['auprc_per_gene_mean']):>9} {_fmt(c['spearman_per_gene_mean']):>9}"
+            )
+
+
+def _cli() -> None:
+    parser = argparse.ArgumentParser(
+        description="Evaluate a PVVEP01 .pvvep binary or .pt checkpoint on the non-ProteinGym Disjoint Mutation Dev Set."
+    )
+    parser.add_argument(
+        "--dev-dir",
+        required=True,
+        help="Path to vep_disjoint_dev directory containing manifest.json, CSVs, and pvvshd01/",
+    )
+    grp = parser.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--pvvep", default=None, help="Exported zero-copy .pvvep binary (zero PyTorch required)")
+    grp.add_argument("--checkpoint", default=None, help="PyTorch .pt checkpoint (uses EMA weights by default)")
+    grp.add_argument("--model", default=None, help="Auto-dispatch .pvvep or .pt by file extension")
+    parser.add_argument("--use-raw-weights", action="store_true", help="For .pt checkpoints: use raw weights instead of EMA")
+    parser.add_argument("--device", default="auto", help="For .pt checkpoints: auto | cpu | cuda")
+    parser.add_argument("--amp", choices=("none", "bf16"), default="none", help="For .pt checkpoints: autocast mode")
+    parser.add_argument("--max-tokens", type=int, default=8_192, help="For .pt checkpoints: padded token budget per batch")
+    parser.add_argument("--out-json", default=None, help="Optional path to write full JSON metrics report")
+    parser.add_argument("--out-preds-csv", default=None, help="Optional path to write per-variant delta_e CSV")
+    parser.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of summary table")
+    args = parser.parse_args()
+
+    pvvep_p = args.pvvep
+    ckpt_p = args.checkpoint
+    if args.model is not None:
+        if str(args.model).endswith(".pvvep"):
+            pvvep_p = args.model
+        else:
+            ckpt_p = args.model
+
+    report = evaluate_disjoint_dev(
+        dev_dir=args.dev_dir,
+        pvvep_path=pvvep_p,
+        checkpoint_path=ckpt_p,
+        use_raw_weights=args.use_raw_weights,
+        device=args.device,
+        amp=args.amp,
+        max_tokens=args.max_tokens,
+        out_preds_csv=args.out_preds_csv,
+    )
+    if args.out_json is not None:
+        out_p = Path(args.out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        _print_summary_table(report)
+
+
+if __name__ == "__main__":
+    _cli()

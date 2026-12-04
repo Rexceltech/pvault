@@ -1,10 +1,45 @@
 //! CLI subcommand handler for `pvault extract-vep-train`.
 
-use crate::ExtractVepTrainArgs;
+use crate::{ExtractVepTargetsArgs, ExtractVepTrainArgs};
 use pvault_vep_train::candidate_select::CorpusSelectionBudgets;
+use pvault_vep_train::extract_targets::{
+    VepExtractTargetsConfig, run_vep_extract_targets_pipeline,
+};
 use pvault_vep_train::shard_io::VepTrainManifest;
 use pvault_vep_train::types::FoldSplitPolicy;
 use pvault_vep_train::{VepExtractConfig, run_vep_extract_pipeline};
+
+pub(crate) fn cmd_extract_vep_targets(args: &ExtractVepTargetsArgs) -> anyhow::Result<()> {
+    if args.max_shard_mb == 0 {
+        anyhow::bail!("--max-shard-mb must be >= 1");
+    }
+    let cfg = VepExtractTargetsConfig {
+        targets_tsv: &args.targets_tsv,
+        p3d_vault: &args.p3d,
+        u30_vault: &args.u30_vault,
+        sprot_vault: &args.sprot_vault,
+        tax_pvtax: &args.tax,
+        pfam_vault: args.pfam_vault.as_deref(),
+        out_dir: &args.out_dir,
+        max_shard_bytes: args.max_shard_mb.saturating_mul(1024 * 1024),
+        threads: args.threads,
+    };
+    let (_manifest, report) = run_vep_extract_targets_pipeline(&cfg)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Extracted PVVSHD01 targeted panel ({} targets: 3D={}, MSA={}, bimodal 3D+MSA={}) in {:.2}s -> {}",
+            report.extracted_targets,
+            report.with_3d,
+            report.with_msa,
+            report.with_both_3d_and_msa,
+            report.elapsed_secs,
+            args.out_dir.display()
+        );
+    }
+    Ok(())
+}
 
 pub(crate) fn cmd_extract_vep_train(args: &ExtractVepTrainArgs) -> anyhow::Result<()> {
     if args.min_seq_len == 0 || args.min_seq_len > args.max_seq_len {

@@ -14,6 +14,7 @@
 #![deny(unsafe_code)]
 
 pub mod candidate_select;
+pub mod extract_targets;
 pub mod folds;
 pub mod phylo_msa;
 pub mod shard_io;
